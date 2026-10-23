@@ -15,6 +15,7 @@
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/avtp/avtp_stream_common.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -180,8 +181,32 @@ auto aaf_stream_serialize(
     if (!is_valid_aaf_serialize_params<MaxChannels, MaxSamples>(samples_per_channel, ctx.channel_count, bps)) {
         return 0;
     }
-    std::array<float, MaxChannels * MaxSamples> scratch{};
-    return aaf_stream_serialize_with(ctx, pdu, payload, samples_per_channel, gptp_now_ns, get_audio, scratch);
+
+    size_t const required = static_cast<size_t>(samples_per_channel) * channels * bps;
+    if (payload.size() < required) {
+        return 0;
+    }
+
+    ctx.build_packet_header(pdu, samples_per_channel, gptp_now_ns);
+
+    // Collect float samples from source into per-channel scratch buffers. Only the region the
+    // encoder reads is zeroed (the array lives on the real-time stack), so unfilled dest is silence.
+    std::array<std::array<float, MaxSamples>, MaxChannels> scratch;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+    for (uint16_t ch = 0; ch < channels; ++ch) {
+        std::fill_n(scratch[ch].data(), samples_per_channel, 0.0F);
+        get_audio(static_cast<uint8_t>(ch), std::span<float>{scratch[ch].data(), samples_per_channel});
+    }
+
+    // Encode as channel-interleaved big-endian samples
+    size_t offset = 0;
+    for (uint16_t s = 0; s < samples_per_channel; ++s) {
+        for (uint16_t ch = 0; ch < channels; ++ch) {
+            (void)encode_aaf_sample(scratch[ch][s], payload, offset, ctx.format);
+            offset += bps;
+        }
+    }
+
+    return required;
 }
 
 /// aaf_stream_serialize() told the time as a signed Nanoseconds value.
