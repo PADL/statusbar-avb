@@ -15,6 +15,7 @@ statusbar_add_module(
   avb_entity_ptp4l_grandmaster.cpp
   avb_entity_talker_transit_times.cpp
   avb_entity_kit.cpp
+  avb_entity_persistent_state.cpp
   avb_entity_upkeep.cpp
   avb_entity_stream_counters.cpp
   avb_entity_stream_spec.cpp
@@ -45,6 +46,7 @@ statusbar_add_module(
   statusbar::stats
   statusbar::status
   statusbar::stun
+  statusbar::toml
   statusbar::tsn
   statusbar::udptun
   TESTS
@@ -81,6 +83,7 @@ statusbar_add_module(
   avb_entity_max_transit_times_file_test.cpp
   avb_entity_milan_settings_file_test.cpp
   avb_entity_listener_bindings_test.cpp
+  avb_entity_persistent_state_test.cpp
   avb_entity_listener_vlan_test.cpp
   avb_entity_crf_clock_recovery_test.cpp
   avb_entity_bridge_lane_test.cpp
