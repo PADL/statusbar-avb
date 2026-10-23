@@ -111,29 +111,13 @@ using atdecc::aem::SignalSource;
 class DescriptorStorageHandler : public AemEntityHandler
 {
   public:
-    /// Serve the descriptors of @p storage. The run-time tables (selections, current values,
-    /// formats, names) get their room now, from @p resource, for what the model declares: each
-    /// table is allocated here and nothing is allocated after. A change the model leaves no room
-    /// for is refused, as a full table of fixed size refused one.
-    explicit DescriptorStorageHandler(
-        DescriptorStorage storage, std::pmr::memory_resource* const resource = std::pmr::get_default_resource())
-        : selector_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_SIGNAL_SELECTOR), resource}
-        , clock_domain_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN), resource}
-        , avb_interface_runtime_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_AVB_INTERFACE), resource}
-        , control_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_CONTROL), resource}
-        , control_bytes_{resource}
-        , control_knowledge_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_CONTROL), resource}
-        , matrix_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_MATRIX), resource}
-        , matrix_bytes_{resource}
-        , mixer_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_MIXER), resource}
-        , stream_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_STREAM_INPUT) + storage.distinct_indexes(atdecc::aem::DESCRIPTOR_STREAM_OUTPUT), resource}
-        , sampling_rate_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_AUDIO_UNIT), resource}
-        , storage_{storage}
-        , object_names_{nameable_descriptors(storage), resource}
-    {
-        lay_out_control_values();
-        lay_out_matrix_values();
-    }
+    /// STREAM_INPUT + STREAM_OUTPUT descriptors with runtime state: 32 per direction, as the
+    /// ACMP contexts hold (MAX_STREAMS). A stream past the table answers NO_SUCH_DESCRIPTOR.
+    static constexpr size_t MAX_STREAM_STATES = 64;
+
+    explicit DescriptorStorageHandler(DescriptorStorage storage) noexcept
+        : storage_{storage}
+    {}
 
     /// Expose the backing blob so the dispatch can resolve descriptor symbols.
     [[nodiscard]] auto descriptor_storage() const noexcept -> DescriptorStorage const* override { return &storage_; }
