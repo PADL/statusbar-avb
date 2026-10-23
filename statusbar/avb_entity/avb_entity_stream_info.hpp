@@ -15,6 +15,8 @@
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
 #include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/srp/srp_msrp.hpp"
+#include "statusbar/tsn/tsn.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,23 +42,21 @@ inline constexpr unsigned stream_output_timestamp_uncertain_bit = 4;
 inline constexpr unsigned stream_output_signal_presence_0_31_bit = 23;
 inline constexpr unsigned stream_output_signal_presence_32_59_bit = 22;
 
-/// Copy a stream descriptor's current_format into @p out (read from the blob
-/// via the symbol-aware host); true when the descriptor exists.
-[[nodiscard]] inline auto fill_stream_format(
-    AvbEntityHost const& host,
-    uint16_t const descriptor_type,
-    uint16_t const descriptor_index,
-    atdecc::aem::AemStreamInfoPayload& out) -> bool
+/// What GET_STREAM_INFO reports of a talker stream beyond its ACMP identity:
+/// the entity's profile and the stream's MSRP and Milan state.
+struct TalkerStreamStatus
 {
-    auto const desc = host.get_descriptor(descriptor_type, descriptor_index);
-    if (!desc.has_value()) {
-        return false;
-    }
-    atdecc::aem::DescriptorStream stream_desc{};
-    span_load_padded(stream_desc, *desc);
-    span_copy(make_span(out.stream_format), stream_desc.current_format.span());
-    return true;
-}
+    bool milan{true};
+    /// Declaring its Talker Advertise.
+    bool declaring{false};
+    /// The Listener declaration registered for it (Ignore: none).
+    srp::msrp::ListenerDeclaration listener{srp::msrp::ListenerDeclaration::Ignore};
+    /// Milan v1.2 Section 5.4.2.10.2: an output's msrp_accumulated_latency is
+    /// its presentation time offset.
+    uint32_t presentation_offset_ns{2'000'000};
+    /// Stopped by STOP_STREAMING: STREAMING_WAIT (IEEE 1722.1-2021 Table 7-145).
+    bool stopped{false};
+};
 
 /// IEEE 1722.1-2021 Table 7-145 flags for a talker stream: the identity
 /// fields a talker always knows, the format when its descriptor exists, the
@@ -131,8 +131,12 @@ inline void withhold_talker_address(atdecc::aem::AemStreamInfoPayload& out) noex
     bool const stopped,
     atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
-    auto const stream = host.components().talker_stream(descriptor_index);
-    if (!stream.has_value()) {
+    using atdecc::aem::DESCRIPTOR_STREAM_OUTPUT;
+    namespace stream_info_flags = atdecc::aem::stream_info_flags;
+    using srp::msrp::ListenerDeclaration;
+
+    auto const* stream = host.components().acmp_talker.get_stream(descriptor_index);
+    if (stream == nullptr) {
         return false;
     }
     bool const format_valid = fill_stream_format(host, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, descriptor_index, out);
@@ -331,16 +335,68 @@ inline auto fill_milan_sink_stream_info(MilanSinkStreamInfo const& sink, atdecc:
     std::optional<MilanSinkStreamInfo> const& milan,
     atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
-    auto const sink = host.components().listener_sink(descriptor_index);
-    if (!sink.has_value()) {
+    using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
+    namespace stream_info_flags = atdecc::aem::stream_info_flags;
+    namespace probing_status = atdecc::aem::probing_status;
+
+    auto const& listener = host.components().acmp_listener;
+    auto const* sink = listener.get_stream(descriptor_index);
+    if (sink == nullptr) {
         return false;
     }
-    uint32_t const format = fill_stream_format(host, atdecc::aem::DESCRIPTOR_STREAM_INPUT, descriptor_index, out)
-        ? atdecc::aem::stream_info_flags::STREAM_FORMAT_VALID
-        : 0U;
-    uint32_t const state =
-        milan.has_value() ? fill_milan_sink_stream_info(*milan, out) : fill_ieee_sink_stream_info(*sink, stopped, out);
-    out.flags = ieee::quadlet_t{format | state};
+
+    uint32_t flags = 0;
+
+    if (auto const desc = host.get_descriptor(DESCRIPTOR_STREAM_INPUT, descriptor_index); desc.has_value()) {
+        atdecc::aem::DescriptorStream stream_desc{};
+        span_load_padded(stream_desc, *desc);
+        span_copy(make_span(out.stream_format), stream_desc.current_format.span());
+        flags |= stream_info_flags::STREAM_FORMAT_VALID;
+    }
+
+    // A connected sink knows the talker's stream identity.
+    if (sink->connected) {
+        flags |= stream_info_flags::CONNECTED | stream_info_flags::STREAM_ID_VALID | stream_info_flags::STREAM_DEST_MAC_VALID;
+        out.stream_id = sink->stream_id;
+        out.stream_dest_mac = sink->stream_dest_mac;
+        if (sink->stream_vlan_id != 0) {
+            flags |= stream_info_flags::STREAM_VLAN_ID_VALID;
+            out.stream_vlan_id = ieee::doublet_t{sink->stream_vlan_id};
+        }
+    }
+
+    if (milan) {
+        auto const goals = listener.fast_connect_goals();
+        bool const goal =
+            std::ranges::any_of(goals, [descriptor_index](auto const& g) { return g.listener_unique_id == descriptor_index; });
+        bool const bound = sink->connected || goal;
+        if (bound) {
+            flags |= stream_info_flags::BOUND | stream_info_flags::FAST_CONNECT | stream_info_flags::SAVED_STATE;
+        }
+        ext.set_probing(
+            sink->connected ? probing_status::COMPLETED : (bound ? probing_status::ACTIVE : probing_status::DISABLED), 0);
+        bool registering = false;
+        if (sink->connected) {
+            statusbar::tsn::StreamId sid{};
+            (void)statusbar::tsn::load_unchecked(sink->stream_id.span(), &sid);
+            auto const& msrp = host.components().msrp_handler;
+            if (auto const* failed = msrp.registered_talker_failed(sid); failed != nullptr) {
+                registering = true;
+                flags |= stream_info_flags::REGISTERING_FAILED | stream_info_flags::MSRP_FAILURE_VALID;
+                out.msrp_failure_code = failed->failure_code;
+                out.msrp_failure_bridge_id = failed->failure_bridge_id;
+                out.msrp_accumulated_latency = failed->advertise.accumulated_latency;
+            } else if (auto const* advertise = msrp.registered_talker_advertise(sid); advertise != nullptr) {
+                registering = true;
+                out.msrp_accumulated_latency = advertise->accumulated_latency;
+            }
+        }
+        if (registering) {
+            flags |= stream_info_flags::MSRP_ACC_LAT_VALID;
+        }
+        ext.flags_ex = ieee::quadlet_t{registering ? atdecc::aem::stream_info_flags_ex::REGISTERING : 0U};
+    }
+    out.flags = ieee::quadlet_t{flags};
     return true;
 }
 
