@@ -573,7 +573,7 @@ void AvbEntityAudioIO::emit_packet(
     // Each slot gates on ITS OWN ACMP connection + reservation and emits per
     // its kind (AM824 direct, AAF reframed, CRF decimated).
     for (auto& slot : kit_.talker().slots_) {
-        kit_.talker().transmit_if_due(slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now.time_since_epoch().count()), samples, audio_buffer_);
+        kit_.talker().transmit_if_due(slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now), samples, audio_buffer_);
     }
     kit_.talker().flush_tx();
 }
