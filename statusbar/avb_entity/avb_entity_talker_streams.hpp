@@ -414,6 +414,24 @@ struct TalkerStreams
         size_t samples,
         std::span<float const> src);
 
+    /// How long AVTP tu stays set after a grandmaster change (Milan v1.2 Section 4.3.5.2, Annex
+    /// B.1.1); tu is also set while no grandmaster is known. Reactor thread writes, media thread
+    /// reads; an entity that never reports gPTP state never sets tu.
+    static constexpr int64_t TU_AFTER_GM_CHANGE_NS = 250'000'000;
+    /// A grandmaster was found or changed at steady-clock time @p now_ns.
+    void note_grandmaster_changed(int64_t const now_ns) noexcept
+    {
+        tu_until_ns_.store(now_ns + TU_AFTER_GM_CHANGE_NS, std::memory_order_relaxed);
+        gptp_lost_.store(false, std::memory_order_relaxed);
+    }
+    /// No grandmaster is known (the Announces stopped).
+    void note_grandmaster_lost() noexcept { gptp_lost_.store(true, std::memory_order_relaxed); }
+    /// Whether a PDU stamped at steady-clock time @p now_ns carries tu = 1.
+    [[nodiscard]] auto timestamp_uncertain(int64_t const now_ns) const noexcept -> bool
+    {
+        return gptp_lost_.load(std::memory_order_relaxed) || now_ns < tu_until_ns_.load(std::memory_order_relaxed);
+    }
+
     /// STOP_STREAMING gate for one STREAM_OUTPUT descriptor index (kit
     /// phase 5): a stopped stream is treated as gate-closed by
     /// transmit_if_due (AAF FIFO cleared, CRF phase reset). Reactor thread
@@ -576,37 +594,10 @@ struct TalkerStreams
     /// The VLAN tag each AVB interface's stream frames carry: the configured one until
     /// set_vlan_on() moves it (a Domain adopted from the wire, Milan 4.2.7.2.1).
     /// Atomics: written from the control thread, read per frame on the media thread.
-    std::array<std::atomic<uint16_t>, nanoavb::MAX_AVB_INTERFACES> vlan_ids_{};
-    std::array<std::atomic<uint8_t>, nanoavb::MAX_AVB_INTERFACES> stream_pcps_{};
-    FramesChangedFn on_frames_changed_{};
-    /// When the AVTPDUs carry tu (notify_grandmaster_*): the reactor writes, the media thread reads.
-    itc::SeqlockValue<TimestampUncertainty> uncertainty_{};
-    /// The media wake now being served (tell_wake_time). Media thread only.
-    RawTimePoint wake_now_{};
-    /// set_tx_spreading(): the window, and per AVB interface the frames sent in the wake paced_wake_
-    /// (next_departure). Media thread.
-    int64_t pacing_window_ns_{0};
-    RawTimePoint paced_wake_{};
-    std::array<uint32_t, nanoavb::MAX_AVB_INTERFACES> paced_frames_{};
-    /// The open stream outputs on AVB interface @p avb_interface.
-    [[nodiscard]] auto streams_on(uint16_t avb_interface) const noexcept -> uint32_t;
-    /// A spread frame waiting for its departure: its destination, the pcap tap's gPTP stamp, the AVTPDU.
-    struct HeldFrame
-    {
-        ieee::Eui48 dest_mac{};
-        uint64_t tap_gptp_ns{0};
-        uint16_t length{0};
-        std::array<uint8_t, std::max({MAX_AM824_FRAME, MAX_AAF_FRAME, MAX_CRF_FRAME})> bytes{};
-    };
-    /// Spread frames per AVB interface, in departure order: the media thread holds, the kicking thread
-    /// sends what is due. Room for a few wakes of a port's streams.
-    static constexpr size_t HELD_FRAMES = 16;
-    std::array<itc::MessagePipe<HeldFrame, HELD_FRAMES, itc::Policy::Timestamped>, nanoavb::MAX_AVB_INTERFACES> held_{};
-    std::atomic<uint64_t> held_overflows_{0};
-    /// The held frames of AVB interface @p avb_interface due by @p now_ns, committed on @p port. The kicking thread.
-    void send_held(uint16_t avb_interface, StreamPort& port, uint64_t now_ns);
-    /// @p payload of @p slot held until its departure; false, counted, when it cannot be (its hold full).
-    [[nodiscard]] auto hold(TalkerStreamSlot const& slot, std::span<uint8_t const> payload) noexcept -> bool;
+    std::atomic<uint16_t> vlan_id_{config_.vlan_id};
+    std::atomic<uint8_t> stream_pcp_{config_.stream_pcp};
+    std::atomic<int64_t> tu_until_ns_{0};  ///< steady-clock end of the post-GM-change tu window
+    std::atomic<bool> gptp_lost_{false};   ///< no grandmaster known: tu on every PDU
     ptpclient::MediaClockGenerator const& media_clock_;
     std::atomic<int64_t> const& last_gptp_ns_;
     std::pmr::memory_resource* mem_resource_;
@@ -680,7 +671,8 @@ struct TalkerStreams
     uint16_t frames,
     uint64_t first_index,
     uint64_t pts_ns,
-    StreamRawRenderFn const& render) -> size_t;
+    StreamRawRenderFn const& render,
+    bool timestamp_uncertain = false) -> size_t;
 
 // ---------------------------------------------------------------------------
 // CRF timestamp math (pure, socket-free -- unit-testable in isolation).
@@ -763,7 +755,10 @@ void fill_crf_timestamps(
 /// and sequence, and the tu and mr bits given. Returns the length (counters advanced), or 0 with @p ctx
 /// untouched for a count other than ctx.timestamps_per_packet (or zero) or a short @p frame. Pure.
 [[nodiscard]] auto serialize_crf_raw(
-    avtp::CrfStreamOutputContext& ctx, std::span<uint8_t> frame, std::span<uint64_t const> timestamps) -> size_t;
+    avtp::CrfStreamOutputContext& ctx,
+    std::span<uint8_t> frame,
+    std::span<uint64_t const> timestamps,
+    bool timestamp_uncertain = false) -> size_t;
 
 /// The same with every timestamp moved by @p shift_ns: a stream with a presentation time offset of
 /// its own (TalkerStreams::set_presentation_shift).
