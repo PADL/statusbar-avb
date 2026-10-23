@@ -356,7 +356,9 @@ class NanoAvbAcmpListener
     /// How often tick() starts a fast-connect attempt at most; the
     /// disconnected goals take turns.
     static constexpr auto FAST_CONNECT_RETRY = std::chrono::seconds{2};
-    static constexpr size_t MAX_FAST_CONNECT_GOALS = std::max<size_t>(16, statusbar::srp::MAX_ENTITY_STREAMS);
+    /// One goal per listener stream: the 32 streams the ACMP listener context
+    /// holds (atdecc::ListenerContext::MAX_STREAMS).
+    static constexpr size_t MAX_FAST_CONNECT_GOALS = 32;
 
     /// Fast connect, the Fast Connect mode of IEEE 1722.1-2013 (IEEE
     /// 1722.1-2021 keeps its FAST_CONNECT flag only as a reserved bit, Table
