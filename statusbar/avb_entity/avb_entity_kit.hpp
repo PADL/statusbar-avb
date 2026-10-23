@@ -61,7 +61,7 @@
 
 #include <array>
 #include <atomic>
-#include <bitset>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -73,6 +73,24 @@
 #include <utility>
 
 namespace statusbar::avb_entity {
+
+// The control-plane collaborators the kit hands its stream tables to are sized
+// in nanoavb/atdecc/srp; each must hold MAX_ENTITY_STREAMS per direction.
+static_assert(
+    atdecc::TalkerContext<>::MAX_STREAMS >= MAX_ENTITY_STREAMS && atdecc::ListenerContext<>::MAX_STREAMS >= MAX_ENTITY_STREAMS,
+    "ACMP talker/listener contexts: one entry per STREAM_OUTPUT/STREAM_INPUT");
+static_assert(
+    nanoavb::DescriptorStorageHandler::MAX_STREAM_STATES >= 2 * MAX_ENTITY_STREAMS,
+    "AEM stream runtime state (SET_STREAM_FORMAT, START/STOP_STREAMING): inputs and outputs share the table");
+static_assert(
+    nanoavb::NanoAvbAcmpListener::MAX_FAST_CONNECT_GOALS >= MAX_ENTITY_STREAMS,
+    "fast-connect goals and persisted listener bindings: one per STREAM_INPUT");
+static_assert(
+    srp::msrp::DefaultMsrpLimits::max_talker_advertise >= 2 * MAX_ENTITY_STREAMS &&
+        srp::msrp::DefaultMsrpLimits::max_listeners >= 2 * MAX_ENTITY_STREAMS &&
+        srp::msrp::DefaultMsrpLimits::max_talker_failed >= MAX_ENTITY_STREAMS,
+    "MSRP tables (nanoavb::entity_msrp_config): room to reserve our own declarations plus the bound peers', per "
+    "direction; other stations' propagated advertises only get the remainder");
 
 class AvbEntityKit
 {
@@ -224,18 +242,15 @@ class AvbEntityKit
     void end_cycle(int64_t now_ns);
 
     // --- Media-thread (RT) calls ----------------------------------------------
-    /// Whether talker stream @p idx should put its AVTP stream on the wire this
-    /// tick (gating disabled, or a downstream listener is ready/connected), told
-    /// the wake's CLOCK_MONOTONIC_RAW instant @p now (the gate's grace clock).
-    /// Also gated on MAAP-address readiness in "maap" mode, and closed while a
-    /// controller has the stream STOP_STREAMING'd.
-    [[nodiscard]] auto talker_should_transmit(uint16_t const idx, realtime::MonotonicRawClock::time_point const now) noexcept
-        -> bool
+
+    /// Whether talker stream @p idx transmits this tick: admitted (or gating off),
+    /// its MAAP address ready in "maap" mode, and not STOP_STREAMING'd.
+    [[nodiscard]] auto talker_should_transmit(uint16_t const idx, int64_t const now_ns) const noexcept -> bool
     {
         if (!maap_.ready() || talker_->stream_stopped(idx)) {
             return false;
         }
-        return gate_.should_transmit(idx, now);
+        return gate_.should_transmit(idx, now_ns);
     }
 
     // --- Talker admission (reactor thread) ------------------------------------
@@ -692,7 +707,8 @@ class AvbEntityKit
 
   private:
     /// Attach the stream-specific control-plane behavior to the host: MSRP
-    /// advertise/withdraw, the ACMP talker log + transmit-gate publication,
+    /// advertise/withdraw (+ the transmit gate's MSRP listener feed), the
+    /// ACMP talker connection log,
     /// the ACMP listener connect/disconnect drive, and the AEM
     /// GET_COUNTERS / GET_STREAM_INFO fills.
     void wire_stream_callbacks();
@@ -1180,9 +1196,15 @@ class AvbEntityKit
     void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
     void advertise_talker_streams(TimePoint time);
     [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
-    /// Recompute the admitted set after a gate input changed; fire
-    /// on_admission_changed_ when it differs from the last one.
-    void note_admission();
+    /// Recompute the admitted set at steady-clock @p now_ns after a gate input
+    /// changed (or time passed); fire on_admission_changed_ when it differs
+    /// from the last one.
+    void note_admission(int64_t now_ns);
+    /// The steady clock in ns: the gate's time base (grace window stamps).
+    [[nodiscard]] static auto steady_now_ns() noexcept -> int64_t
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     /// The stream kind of talker stream @p index ("other" when not in the table).
     [[nodiscard]] auto talker_kind_of(uint16_t index) const noexcept -> StreamKind;
 
@@ -1210,7 +1232,7 @@ class AvbEntityKit
     /// blob, 4 max listeners per talker stream.
     AvbEntityHost host_;
 
-    /// Per-stream transmit gate (ACMP-AND-MSRP + grace). Binds config_ + components.
+    /// Per-stream transmit gate (MSRP listener declaration + grace). Binds config_ + components.
     TalkerGate gate_;
     /// The admitted set last reported, and its listener.
     AdmittedStreams admitted_{};
