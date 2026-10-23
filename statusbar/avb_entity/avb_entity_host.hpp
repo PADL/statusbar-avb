@@ -247,14 +247,17 @@ class AvbEntityHost
     /// is written anywhere the configuration did not name.
     void enable_listener_binding_persistence(std::string path);
 
-    /// Called after any Milan sink's binding parameters changed (a bind, an
-    /// unbind, a started/stopped change), once they are saved where they are
-    /// saved at all, and before the controller is answered. For what follows
-    /// a binding beside its file: the kit's stopped state of each stream
-    /// input. Reactor thread.
-    void set_on_milan_bindings_changed(statusbar::sg14::inplace_function<void(), 64> fn)
+    /// Serve local ATDECC controllers on an AF_UNIX datagram socket at @p path with
+    /// file mode @p mode. Call before start_control_plane(); empty disables. A socket
+    /// that will not open is a warning: the entity still serves the network.
+    void set_local_atdecc_socket(std::string path, int mode = 0660)
     {
-        on_milan_bindings_changed_ = std::move(fn);
+        local_atdecc_socket_ = nanoavb::AtdeccLocalPort::Config{.path = std::move(path), .mode = mode};
+    }
+    /// The local ATDECC port while the control plane is up, or nullptr.
+    [[nodiscard]] auto local_atdecc_port() noexcept -> nanoavb::AtdeccLocalPort*
+    {
+        return net_handlers_ != nullptr ? net_handlers_->local_port() : nullptr;
     }
 
     // --- Logging -----------------------------------------------------------------
@@ -502,6 +505,8 @@ class AvbEntityHost
     void install_net_handlers(net::MessageReactor& reactor);
     void wire_net_handlers(net::MessageReactor& reactor);
     void join_reactor(net::MessageReactor& reactor);
+    /// The net handlers' loggers: the local ATDECC socket's, the ATDECC handler's and MSRP's.
+    void set_net_loggers();
     /// The IEEE 1722.1 and the Milan halves of enable_listener_binding_persistence().
     void enable_fast_connect_persistence();
     void enable_milan_binding_persistence();
@@ -598,7 +603,7 @@ class AvbEntityHost
     /// Each AVB interface's propagation delay as set_propagation_delay_ns() told it.
     std::array<std::optional<uint32_t>, nanoavb::MAX_AVB_INTERFACES> propagation_delay_told_ns_{};
     std::string listener_bindings_path_{};  ///< see enable_listener_binding_persistence
-    statusbar::sg14::inplace_function<void(), 64> on_milan_bindings_changed_{};
+    nanoavb::AtdeccLocalPort::Config local_atdecc_socket_{};  ///< see set_local_atdecc_socket
     bool running_{false};
 
     // Each of AVB interface @p i:
