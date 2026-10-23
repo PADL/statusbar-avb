@@ -16,4 +16,4 @@
 | LinkDown | -x- | -x- | -> Down | -> Down | -> Down |
 | GptpLocked | -x- | -x- | enter_ready()<br/>-> Ready | -x- | report_relocked()<br/>-> Ready |
 | GptpLost | -x- | -x- | -x- | report_degraded()<br/>-> Degraded | -x- |
-| Timeout | -x- | -x- | timeout_gptp()<br/>-> Down | -x- | -x- |
+| Timeout | -x- | -x- | timeout_gptp()<br/>-> Init | -x- | -x- |

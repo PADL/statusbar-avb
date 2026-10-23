@@ -46,7 +46,10 @@ struct Context
 //
 //   Down --LinkUp--> Init (gPTP starting) --GptpLocked--> Ready (SRP+streaming)
 //   Ready --GptpLost--> Degraded --GptpLocked--> Ready   (dynamic re-lock)
-//   any --LinkDown--> Down;  Init --Timeout--> Down       (gPTP-lock watchdog)
+//   any --LinkDown--> Down;  Init --Timeout--> Init       (gPTP-lock watchdog)
+//
+// The watchdog only reports: without gPTP the entity keeps advertising and waits for a lock,
+// which still brings it to Ready (Milan v1.3 Section 5.6.3, IEEE 1722.1-2021 Clause 6.2.2.16).
 //
 // Degraded is a reported state only: SRP and the streams stay up through a
 // grandmaster loss (Milan v1.3 Annex B.1: the media clocks hold over across a
@@ -89,8 +92,7 @@ using Actions = DslActions<Def, init_iface, start_protocols, enter_ready, report
 
 inline constexpr auto table = parse_transition_table<Def, Actions>(R"(
     # Every arrival in Down stops all protocols. Also fires after init_iface
-    # on the initial UCT edge (a no-op on a fresh context) and after
-    # timeout_gptp (which does not stop anything itself).
+    # on the initial UCT edge (a no-op on a fresh context).
     state Down { entry: stop_all }
 
     Start    -> Down     : UCT        / init_iface
@@ -103,7 +105,7 @@ inline constexpr auto table = parse_transition_table<Def, Actions>(R"(
     # gPTP lock alone enables SRP + streaming (no VLAN-registration gate).
     Init     -> Ready    : GptpLocked / enter_ready
     Init     -> Down     : LinkDown
-    Init     -> Down     : Timeout    / timeout_gptp     # gPTP lock timeout
+    Init     -> Init     : Timeout    / timeout_gptp     # gPTP lock timeout: report, keep waiting
 
     # The grandmaster went away: report it; SRP and the streams stay up.
     Ready    -> Degraded : GptpLost   / report_degraded
