@@ -7,9 +7,12 @@ from __future__ import annotations
 import zlib
 from dataclasses import dataclass, fields, is_dataclass
 
-from .control_values import count_values
+from .control_values import CONTROL_TYPE_NAMES, count_values
 from .model import (
+    DESCRIPTOR_INVALID,
     AUDIO_MAP_MAX_MAPPINGS,
+    DESCRIPTOR_TYPE_NAMES,
+    DESCRIPTOR_TYPE_VALUES,
     DESCRIPTOR_ENTITY,
     DESCRIPTOR_CONFIGURATION,
     DESCRIPTOR_AUDIO_UNIT,
@@ -534,6 +537,15 @@ def _serialize_audio_map(am: AudioMap, desc_index: int) -> bytes:
 
 def _serialize_control(ctrl: Control, desc_index: int) -> bytes:
     """Serialize CONTROL descriptor (104 + L bytes)."""
+    # Whatever the model came from (JSON, AEMXML): an IDENTIFY control has
+    # no signal (IEEE 1722.1-2021 7.2.22, as la_avdecc checks it).
+    if ctrl.control_type == CONTROL_TYPE_NAMES["IDENTIFY"] and (
+        ctrl.signal_type != DESCRIPTOR_INVALID or ctrl.signal_index != 0
+    ):
+        raise ValueError(
+            f"CONTROL {desc_index} ({ctrl.object_name!r}): an IDENTIFY control's "
+            f"signal_type is INVALID and its signal_index 0 (IEEE 1722.1-2021 7.2.22)"
+        )
     val_len = len(ctrl.value_details)
     parts = [
         pack_u16(DESCRIPTOR_CONTROL),
@@ -1360,18 +1372,10 @@ def _flatten_walk(entity: Entity) -> tuple[list[FlatDescriptor], list[FlatSymbol
         add_count(DESCRIPTOR_TIMING, len(config.timings))
         add_count(DESCRIPTOR_PTP_INSTANCE, len(config.ptp_instances))
 
-        # A count is of the descriptors the configuration owns itself: IEEE
-        # 1722.1-2021 7.2.2 has descriptor_counts hold "the counts of the top
-        # level descriptors". A CONTROL of a CONTROL_BLOCK, a unit, a port or
-        # an AVB_INTERFACE, and a CONTROL_BLOCK of a unit, belong to that
-        # owner alone and are reached through its base index and count, as
-        # are STRINGS, the ports, the clusters, the maps and the PTP_PORTs (a
-        # LOCALE's base_strings, a unit's base_stream_input_port, a stream
-        # port's base_cluster and base_map, a PTP_INSTANCE's base_ptp_port).
-        # A count of any of them here would give it a second parent.
-        #
-        # The configuration's own CONTROLs and CONTROL_BLOCKs are emitted
-        # first, so a count of N means the indices 0 to N-1 of that type.
+        # Only top-level descriptors (IEEE 1722.1-2021 7.2.2): stream,
+        # external and internal ports, clusters, maps, STRINGS and PTP_PORTs
+        # are reached through their owners' base/count fields, and a
+        # controller (la_avdecc) flags an entity that lists them here.
 
         # Serialize configuration descriptor
         descriptors.append(
