@@ -161,14 +161,14 @@ class AvbEntityKit
     void on_link_down(TimePoint const time) { on_link_down(0, time); }
     /// Whether the kit has seen a Link Up of AVB interface @p avb_interface since start(), stop() or its last
     /// Link Down: the state on_link_up() tells a repeat from a bounce by.
-    [[nodiscard]] auto link_up(uint16_t const avb_interface = 0) const noexcept -> bool { return link_up_.at(avb_interface); }
-    void on_gptp_announce(uint16_t const avb_interface, TimePoint const time, bool const has_grandmaster)
-    {
-        host_.on_gptp_announce(avb_interface, time, has_grandmaster);
-    }
-    void on_gptp_announce(TimePoint const time, bool const has_grandmaster) { on_gptp_announce(0, time, has_grandmaster); }
-    void on_timeout(uint16_t const avb_interface, TimePoint const time) { host_.on_timeout(avb_interface, time); }
-    void on_timeout(TimePoint const time) { on_timeout(0, time); }
+    [[nodiscard]] auto link_up() const noexcept -> bool { return link_up_; }
+    /// gPTP grandmaster found or changed / lost (EntityUpkeep wires these to
+    /// the Announce handler): drives the talker streams' AVTP tu bit (Milan
+    /// v1.2 Section 4.3.5.2, Annex B.1.1). Reactor thread.
+    void note_grandmaster_changed() noexcept { talker_->note_grandmaster_changed(steady_now_ns()); }
+    void note_grandmaster_lost() noexcept { talker_->note_grandmaster_lost(); }
+    void on_gptp_announce(TimePoint time, bool has_grandmaster) { host_.on_gptp_announce(time, has_grandmaster); }
+    void on_timeout(TimePoint time) { host_.on_timeout(time); }
 
     /// How long the loop driving the reactor may wait this cycle: @p max_ms,
     /// or less when a MAAP probe or announce, an MRP timer or the admission
