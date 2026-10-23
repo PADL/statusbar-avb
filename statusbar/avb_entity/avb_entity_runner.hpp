@@ -897,6 +897,34 @@ class EntityMainLoop
                 handlers->gptp_handler().set_callbacks(grandmaster_callbacks(i, handlers));
             }
         }
+    }));
+
+    constexpr auto GPTP_LOCK_TIMEOUT = std::chrono::seconds{10};
+    auto last_state_change_time = std::chrono::steady_clock::now();
+    auto last_state = entity.state_string();
+    bool lock_timeout_reported = false;  // the gPTP watchdog fired in this stay in the state
+    auto last_telemetry_time = std::chrono::steady_clock::now();
+
+    if (net_handlers != nullptr) {
+        net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
+            .grandmaster_id_changed =
+                [&entity](int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
+                    std::string gm_str;
+                    gptp::format_to(std::back_inserter(gm_str), grandmaster_id);
+                    std::print(
+                        "gPTP: Grandmaster changed to {} (priority1={}, priority2={})\n",
+                        gm_str,
+                        announce.grandmaster_priority1.get(),
+                        announce.grandmaster_priority2.get());
+                    nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
+                    auto const sm_now = std::chrono::steady_clock::now();
+                    entity.on_gptp_announce(sm_now, true);
+                },
+            .grandmaster_lost =
+                [&entity](int64_t /*now_ns*/) {
+                    std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
+                    nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
+                }});
     }
 
     /// What AVB interface @p i's Announce handler (of @p handlers) tells: a grandmaster changed, logged and
@@ -997,6 +1025,7 @@ class EntityMainLoop
                 logging::console().status("State: {} -> {}", logging::static_str(last_state), logging::static_str(current_state));
             }
             last_state = current_state;
+            lock_timeout_reported = false;
         }
     }
 
@@ -1042,12 +1071,14 @@ class EntityMainLoop
     {
         reactor_cycle();
         auto const now = std::chrono::steady_clock::now();
-        watch_state();
-        // Each interface's grandmaster edge and lock timeout, here on the reactor/main thread (NOT the
-        // SCHED_FIFO media-timer callback) so the non-atomic SM/MSRP stack is only ever driven from one
-        // thread. First-acquire is also handled promptly by the grandmaster_id_changed callback.
-        interface_watch->cycle(now);
-        follow_interface_1_clock(now);
+        auto const current_state = watch_state(now);
+        poll_grandmaster_edge(TimePoint{now.time_since_epoch()});
+        // The gPTP watchdog reports once per stay in Init (as EntityUpkeep): on_timeout
+        // leaves the entity in Init, so re-arming it would log the timeout every period.
+        if (current_state == "Init" && !lock_timeout_reported && now - last_state_change_time > GPTP_LOCK_TIMEOUT) {
+            entity.on_timeout(TimePoint{now.time_since_epoch()});
+            lock_timeout_reported = true;
+        }
         print_telemetry(timer, now);
     }
 
@@ -1136,6 +1167,7 @@ class EntityMainLoop
 
     // What the loop last saw of the entity; set by begin_monitoring() after the link is up.
     decltype(std::declval<Entity&>().state_string()) last_state{};
+    bool lock_timeout_reported{false};  // the gPTP watchdog fired in this stay in the state
     std::chrono::steady_clock::time_point last_telemetry_time{};
 
     logging::LogCollector<4> log_collector;
