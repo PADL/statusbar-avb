@@ -365,28 +365,36 @@ TEST(nanoavb_srp_msrp, on_talker_listener_fires_when_listener_ready)
     EXPECT_FALSE(fired_for_other);
 }
 
-// The hook for an attached listener's state may be installed by itself, the other hooks left as they are.
-TEST(nanoavb_srp_msrp, the_listener_state_hook_can_be_installed_alone)
+// on_talker_listener permits transmission for Listener Ready or Ready Failed, not Asking Failed,
+// and stops once the registrar leaves (Milan v1.2 Section 5.3.7.3).
+TEST(nanoavb_srp_msrp, on_talker_listener_permits_ready_and_ready_failed_only)
 {
+    using statusbar::srp::msrp::ListenerDeclaration;
     using statusbar::srp::msrp::MsrpConfig;
-    statusbar::tsn::StreamId sid;
-    sid.set_system_address(Eui48{0x00, 0x01, 0x02, 0x03, 0x04, 0x05});
-    sid.set_unique_id(9);
-    TimePoint now{};
+
+    TimePoint now{std::chrono::seconds{1}};
     std::vector<std::vector<uint8_t>> talker_out;
-    std::vector<ListenerReservationState> told;
-    int sent = 0;
+    std::vector<std::vector<uint8_t>> listener_out;
     MsrpHandler<> talker{MsrpConfig{}, MsrpCallbacks{.send_packet = [&talker_out](std::span<uint8_t const> p) {
                              talker_out.emplace_back(p.begin(), p.end());
                              return true;
                          }}};
-    MsrpHandler<> listener{MsrpConfig{}, MsrpCallbacks{.send_packet = [&sent](std::span<uint8_t const>) {
-                               ++sent;
-                               return true;
-                           }}};
-    listener.set_on_listener_state_change(
-        [&told](StreamId const&, ListenerReservationState const state, TimePoint) { told.push_back(state); });
-    EXPECT_TRUE(listener.listener_attach(sid, now).has_value());
+    statusbar::srp::msrp::MsrpParticipant listener{MsrpConfig{}};
+    listener.set_send_pdu([&listener_out](std::span<uint8_t const> p) {
+        listener_out.emplace_back(p.begin(), p.end());
+        return true;
+    });
+    listener.start(now);
+
+    statusbar::tsn::StreamId sid;
+    sid.set_system_address(Eui48{0x00, 0x01, 0x02, 0x03, 0x04, 0x05});
+    sid.set_unique_id(7);
+    std::optional<bool> permits;
+    talker.set_on_talker_listener([&](StreamId const& s, bool ready, TimePoint) {
+        if (s == sid) {
+            permits = ready;
+        }
+    });
     TalkerStreamSrpInfo info;
     info.stream_id = sid;
     info.max_frame_size = 416;
@@ -882,6 +890,63 @@ TEST(nanoavb_srp_msrp, listener_asking_failed)
     auto const* stored = handler.get_listener_stream(stream_id);
     EXPECT_TRUE(stored != nullptr);
     EXPECT_EQ(stored->state, ListenerReservationState::AskingFailed);
+}
+
+// A full Talker Advertise table: the declaration fails, and the local
+// reservation entry is rolled back -- a new entry dropped (so listener events
+// for it are not forwarded as ours), an existing one restored.
+TEST(nanoavb_srp_msrp, talker_advertise_failure_leaves_no_reservation)
+{
+    statusbar::srp::msrp::MsrpConfig config{};
+    config.max_talker_advertise = 1;
+    config.max_interesting_stream_ids = 1;  // validate(): no more than the Advertise table
+    MsrpHandler<> handler{config};
+    auto const info = [](uint16_t unique) {
+        TalkerStreamSrpInfo i;
+        i.stream_id.set_system_address(Eui48{0x00, 0x01, 0x02, 0x03, 0x04, 0x05});
+        i.stream_id.set_unique_id(unique);
+        i.max_frame_size = 416;
+        i.max_interval_frames = 1;
+        return i;
+    };
+    TimePoint const now{std::chrono::seconds{1}};
+
+    EXPECT_TRUE(handler.talker_advertise(info(1), now).has_value());
+    EXPECT_FALSE(handler.talker_advertise(info(2), now).has_value());
+    EXPECT_TRUE(handler.get_talker_stream(info(2).stream_id) == nullptr);
+    EXPECT_EQ(handler.talker_streams().size(), size_t{1});
+    EXPECT_EQ(handler.get_talker_stream(info(1).stream_id)->state, TalkerReservationState::Advertising);
+    // Re-advertising the declared stream still works.
+    EXPECT_TRUE(handler.talker_advertise(info(1), now).has_value());
+}
+
+// A full Listener attribute table: the declaration fails, and the local
+// reservation entry must not stay marked as if it had been declared -- a new
+// entry is dropped, an existing one keeps its previous state.
+TEST(nanoavb_srp_msrp, listener_declare_failure_leaves_no_reservation)
+{
+    statusbar::srp::msrp::MsrpConfig config{};
+    config.max_listeners = 1;
+    MsrpHandler<> handler{config};
+    auto const sid = [](uint16_t unique) {
+        statusbar::tsn::StreamId stream_id;
+        stream_id.set_system_address(Eui48{0x00, 0x01, 0x02, 0x03, 0x04, 0x05});
+        stream_id.set_unique_id(unique);
+        return stream_id;
+    };
+    TimePoint const now{std::chrono::seconds{1}};
+
+    EXPECT_TRUE(handler.listener_ready(sid(1), now).has_value());
+    EXPECT_FALSE(handler.listener_ready(sid(2), now).has_value());
+    EXPECT_TRUE(handler.get_listener_stream(sid(2)) == nullptr);
+    EXPECT_FALSE(handler.listener_asking_failed(sid(3), now).has_value());
+    EXPECT_TRUE(handler.get_listener_stream(sid(3)) == nullptr);
+    EXPECT_EQ(handler.listener_streams().size(), size_t{1});
+
+    // The declared stream is untouched, and re-declaring it still works.
+    EXPECT_EQ(handler.get_listener_stream(sid(1))->state, ListenerReservationState::Ready);
+    EXPECT_TRUE(handler.listener_asking_failed(sid(1), now).has_value());
+    EXPECT_EQ(handler.get_listener_stream(sid(1))->state, ListenerReservationState::AskingFailed);
 }
 
 TEST(nanoavb_srp_msrp, listener_withdraw)

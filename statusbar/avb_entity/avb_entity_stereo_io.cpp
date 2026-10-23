@@ -207,9 +207,8 @@ void AvbEntityStereoIO::wire_stream_callbacks()
     host_.set_withdraw_streams(
         [this](TimePoint time) { (void)host_.components().msrp_handler.talker_withdraw(make_talker_srp_info().stream_id, time); });
 
-    // (The ACMP talker connection callbacks are registered once, in start(),
-    // where the gate publish is wired in — a second log-only registration
-    // here would just be overwritten.)
+    // (The ACMP talker connection callbacks are registered once, in start() —
+    // a second registration here would just be overwritten.)
 }
 
 //
@@ -359,36 +358,14 @@ void AvbEntityStereoIO::attach_stream_rx(net::MessageReactor& reactor)
     }
 }
 
-void AvbEntityStereoIO::wire_data_plane_callbacks()
-{
-    // The per-stream transmit gate tracks MSRP Listener Ready + the ACMP connection count.
-    host_.set_on_listener_ready(
-        [this](nanoavb::StreamId const& stream_id, bool ready) { gate_.note_listener_ready(stream_id, ready); });
-    wire_talker_connections();
-    // Listener connect/disconnect: MSRP attach (Ready / AskingFailed per the
-    // talker's registration) + multicast join/leave, via ListenerStreams.
-    host_.components().acmp_listener.set_connection_callbacks(
-        [this](uint16_t stream_index, ieee::Eui64 const& stream_id, ieee::Eui48 dest_mac, TimePoint now) {
-            listener_->on_listener_connected(stream_index, stream_id, dest_mac, now);
-        },
-        [this](uint16_t stream_index, TimePoint now) {
-            listener_->on_listener_disconnected(stream_index, now, StreamInputLoss::released);
-        });
-    // AECP GET_COUNTERS: expose the IEEE 1722.1 STREAM_INPUT health counters
-    // (Clause 7.4.42) for our single AM824 listener stream (index 0).
-    host_.components().aem_handler.set_get_counters(
-        [this](uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
-            if (descriptor_type == DESCRIPTOR_STREAM_INPUT) {
-                return listener_ != nullptr && listener_->fill_stream_input_counters(descriptor_index, valid, counters);
-            }
-            return false;
-        });
-}
-
-void AvbEntityStereoIO::wire_talker_connections()
-{
-    // The ACMP talker connection log, adding the gate publish -- the media timer
-    // never reads the reactor-mutated connection list directly.
+    // The per-stream transmit gate tracks the MSRP listener declaration (Ready /
+    // Ready Failed); ACMP connections are only logged.
+    host_.set_on_listener_ready([this](nanoavb::StreamId const& stream_id, bool ready) {
+        gate_.note_listener_ready(
+            stream_id,
+            ready,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    });
     host_.components().acmp_talker.set_connection_callbacks(
         [this](uint16_t stream_index, ieee::Eui64 listener_entity_id, uint16_t listener_unique_id) {
             host_.ctl_log().status(
@@ -396,8 +373,6 @@ void AvbEntityStereoIO::wire_talker_connections()
                 stream_index,
                 listener_entity_id.to_uint64(),
                 listener_unique_id);
-            gate_.note_acmp_connections(
-                stream_index, static_cast<uint32_t>(host_.components().acmp_talker.connection_count(stream_index)));
         },
         [this](uint16_t stream_index, ieee::Eui64 listener_entity_id, uint16_t listener_unique_id) {
             host_.ctl_log().status(
@@ -405,8 +380,6 @@ void AvbEntityStereoIO::wire_talker_connections()
                 stream_index,
                 listener_entity_id.to_uint64(),
                 listener_unique_id);
-            gate_.note_acmp_connections(
-                stream_index, static_cast<uint32_t>(host_.components().acmp_talker.connection_count(stream_index)));
         });
 }
 
@@ -565,7 +538,7 @@ void AvbEntityStereoIO::process_audio(TimePoint time, realtime::MonotonicRawCloc
 
     // The gate is told this wake's RAW instant (its grace window's clock); decide
     // it once per wake.
-    bool const gate_open = gate_.should_transmit(0, raw_now);
+    bool const gate_open = gate_.should_transmit(0, raw_now.time_since_epoch().count());
 
     // Reclock every loopback block whose gPTP presentation time has elapsed onto our
     // local media clock. Both ends run 48 kHz gPTP so the pipe is naturally rate-matched
