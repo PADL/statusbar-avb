@@ -338,6 +338,7 @@ class MainLoop
     void start_rx_timer(RxTimer& rx_timer)
     {
         if (config.entity.stream_rx_rt_timer) {
+            rx_timer.set_thread_name("stream-rx");
             if (auto const rs = rx_timer.start(); !rs) {
                 entity.rx_to_reactor(reactor);
                 std::print(
