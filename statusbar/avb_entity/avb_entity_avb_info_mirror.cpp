@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <array>
 
 namespace statusbar::avb_entity {
 
@@ -256,9 +257,13 @@ AvbInfoMirrorPort::AvbInfoMirrorPort(std::string_view const interface_name, AvbI
               return context_.send(&dest, packet).has_value();
           }}
 {
-    // A constructor has nobody to hand the result to: it is kept, with the error that says
-    // why, for open_status(). AvbEntityHost::open_mirror_port() reads that and warns.
-    opened_ = context_.open(interface_name, avtp::AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
+    // A constructor has nobody to hand the result to. valid() says whether the
+    // socket opened, and AvbEntityHost::open_mirror_port() reads it and warns.
+    (void)context_.open(interface_name, avtp::AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
+    // ADP and AECP only (AvbInfoMirror::receive_frame): not woken by every
+    // AVB stream frame on the segment.
+    static constexpr std::array<uint8_t, 2> mirror_subtypes{avtp::AvtpSubtype::adp, avtp::AvtpSubtype::aecp};
+    (void)context_.set_subtype_filter(mirror_subtypes);
 }
 
 void AvbInfoMirrorPort::on_ready(int64_t const now_ns)

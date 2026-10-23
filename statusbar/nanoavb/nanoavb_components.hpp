@@ -280,10 +280,13 @@ class MaapNetHandler : public net::Pollable
     MaapNetHandler(std::string_view interface_name, std::unique_ptr<avtp::MaapHandler> handler)
         : handler_{std::move(handler)}
     {
-        // A constructor has nobody to hand the result to: it is kept, with the
-        // error that says why, for open_status(). The owner reads that before the
-        // handler goes to the reactor: a set-up whose socket did not open fails.
-        opened_ = context_.open(interface_name, ETHERTYPE_AVTP, &MAAP_MULTICAST_MAC);
+        // A constructor has nobody to hand the result to. valid() says whether
+        // the socket opened, and the owner reads it before the handler goes to
+        // the reactor: a set-up whose socket did not open fails.
+        (void)context_.open(interface_name, ETHERTYPE_AVTP, &MAAP_MULTICAST_MAC);
+        // MAAP only: not woken by every AVB stream frame on the segment.
+        static constexpr std::array<uint8_t, 1> maap_subtype{avtp::AvtpSubtype::maap};
+        (void)context_.set_subtype_filter(maap_subtype);
         // The handler names each PDU's destination: the MAAP group for a PROBE or
         // an ANNOUNCE, the prober for a DEFEND (IEEE 1722-2025 B.2.1).
         handler_->set_send([this](ieee::Eui48 const& dest, std::span<uint8_t const> bytes) -> bool {
@@ -370,7 +373,7 @@ class AtdeccNetHandler : public net::Pollable
     static constexpr int PROTOCOL_TICK_PERIOD_MS = 10;
     /// Periodic-status interval, wall clock. (Was a tick-count modulus that
     /// assumed a 10 ms tick — reactors tick ~1 kHz, which made this line spam
-    /// journald ~10x/second.)
+    /// journald ~10x/second.) The line is pure telemetry, logged at Debug.
     static constexpr int64_t STATUS_INTERVAL_NS = 1'000'000'000;
 
     /// @param interface_name The network interface name
@@ -389,10 +392,15 @@ class AtdeccNetHandler : public net::Pollable
         , acmp_listener_{acmp_listener}
         , aem_handler_{aem_handler}
     {
-        // A constructor has nobody to hand the result to: it is kept, with the
-        // error that says why, for open_status(). NanoAvbNetHandlers::add_to_reactor()
-        // reads that: a handler that did not open stays off the reactor and is warned of.
-        opened_ = context_.open(interface_name, ETHERTYPE_AVTP, &atdecc::ATDECC_MULTICAST_MAC);
+        // A constructor has nobody to hand the result to. valid() says whether
+        // the socket opened, and NanoAvbNetHandlers::add_to_reactor() reads it:
+        // a handler that did not open stays off the reactor and is warned of.
+        (void)context_.open(interface_name, ETHERTYPE_AVTP, &atdecc::ATDECC_MULTICAST_MAC);
+        // ADP, AECP and ACMP only (dispatch_frame): not woken by every AVB
+        // stream frame on the segment.
+        static constexpr std::array<uint8_t, 3> atdecc_subtypes{
+            avtp::AvtpSubtype::adp, avtp::AvtpSubtype::aecp, avtp::AvtpSubtype::acmp};
+        (void)context_.set_subtype_filter(atdecc_subtypes);
     }
 
     /// Whether the handler can send and receive: success, or the error its socket's open gave
