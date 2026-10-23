@@ -140,16 +140,22 @@ auto AvbEntityHost::add_avb_interface(std::string_view const interface_name) -> 
 
 void AvbEntityHost::install_net_handlers(net::MessageReactor& reactor)
 {
-    for (uint16_t i = 0; i < run_count_; ++i) {
-        auto& r = run(i);
-        r.net_handlers = std::make_unique<nanoavb::NanoAvbNetHandlers>(r.interface_name, components_, i);
-        r.net_handlers->add_to_reactor(reactor);
-        r.net_handlers->print_warnings(r.interface_name);
-        // Reactor-thread logging for the ATDECC handler's once-per-second status
-        // and the MSRP participant's Debug-level MRP diagnostics.
-        r.net_handlers->atdecc_handler().set_logger(ctl_log());
-        components_.msrp(i).set_logger(ctl_log());
+    net_handlers_ = std::make_unique<nanoavb::NanoAvbNetHandlers>(interface_name_, components_);
+    net_handlers_->set_local_port_config(local_atdecc_socket_);
+    net_handlers_->add_to_reactor(reactor);
+    net_handlers_->print_warnings(interface_name_);
+    set_net_loggers();
+}
+
+void AvbEntityHost::set_net_loggers()
+{
+    // Reactor-thread logging for the local ATDECC socket, the ATDECC handler's once-per-second
+    // status and the MSRP participant's Debug-level MRP diagnostics.
+    if (auto* local = net_handlers_->local_port(); local != nullptr) {
+        local->set_logger(ctl_log());
     }
+    net_handlers_->atdecc_handler().set_logger(ctl_log());
+    components_.msrp_handler.set_logger(ctl_log());
 }
 
 void AvbEntityHost::wire_net_handlers(net::MessageReactor& reactor)
@@ -200,10 +206,9 @@ void AvbEntityHost::release_net_handlers()
     // The senders first: they reach into the net handlers, and a Leave or
     // re-declaration falling due after this has nowhere stale to go. The
     // next start_control_plane() installs the new ones.
-    for (uint16_t i = 0; i < run_count_; ++i) {
-        components_.msrp(i).drop_sender();
-        components_.mvrp(i).drop_sender();
-    }
+    components_.msrp_handler.drop_sender();
+    components_.mvrp_handler.drop_sender();
+    net_handlers_->close_local_port();
     detach_ptp4l();
     for (auto& r : runs_) {
         r.net_handlers.reset();
