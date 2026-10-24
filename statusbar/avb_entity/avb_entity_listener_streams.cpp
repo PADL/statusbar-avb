@@ -1278,35 +1278,7 @@ void ListenerStreams::update_stream_input_counters(
         ts_sparse,
         now.count(),
         lock_tolerance_ns_,
-        sample_rate_);
-    drop_lock_of_a_lost_stream(slot);
-}
-
-void ListenerStreams::tally_rejected_pdu(
-    ListenerStreamSlot& slot, std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
-{
-    // find_slot_for_frame() has matched the stream_id of a stream's subtype, so the frame holds the header's
-    // first twelve octets; the version says whether sequence_num and mr are where version 0 has them.
-    auto const seq = avtp::avtp_get_sequence_num(frame);
-    auto const mr = avtp::avtp_get_mr(frame);
-    if (avtp::avtp_get_version(frame) != uint8_t{0} || !seq.has_value() || !mr.has_value()) {
-        update_stream_input_counters(slot, 0, 0, false, false, false, /*format_ok=*/false, 0, /*ts_sparse=*/false, now);
-        return;
-    }
-    tally_rejected_stream_input_packet(slot.counters, *seq, *mr);
-    drop_lock_of_a_lost_stream(slot);
-}
-
-void ListenerStreams::drop_lock_of_a_lost_stream(ListenerStreamSlot& slot)
-{
-    // An AVTPDU taken up just before the input lost its stream may lock it
-    // after the reactor thread has dropped the lock (on_listener_disconnected).
-    // The reactor clears the stream id first and the lock after, so a lock
-    // set after that sees the id gone here, and is dropped; the run restarts,
-    // so this AVTPDU is not the one the next stream's first is compared with.
-    if (slot.rx_stream_id.load() == 0) {
-        restart_stream_input(slot.counters);
-    }
+        slot.spec.format.sample_rate_hz);
 }
 
 namespace {
