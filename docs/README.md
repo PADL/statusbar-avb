@@ -26,6 +26,10 @@ Release notes are in the statusbar umbrella repository, under
 |---|---|
 | [ENTITY_CONSTRUCTION_KIT.md](ENTITY_CONSTRUCTION_KIT.md) | The entity kit: profiles, counters, the talker gate, clock sources and media clock recovery (CRF and AM824), the AM824 <-> AAF bridge, saved state |
 | [AEM_ENTITY_MODEL.md](AEM_ENTITY_MODEL.md) | The AEM entity model in C++ and where the descriptor blobs come from |
+| [AVB_ENTITY_KIT.md](AVB_ENTITY_KIT.md) | The `avb_entity` kit at run time |
+| [PERSISTENT_STATE.md](PERSISTENT_STATE.md) | The entity's persistent state file |
+| [SHAPER.md](SHAPER.md) | Talker traffic shaping and the listener VLAN |
+| [STREAM_PORTS.md](STREAM_PORTS.md) | The AVTP frame transport (rawnet, mmap, AF_XDP; launch time) |
 | [NANOAVB_ARCHITECTURE.md](NANOAVB_ARCHITECTURE.md) | The nanoavb stack under every entity: its components, the supervisor, start-up and threading |
 | [ATDECC_DESCRIPTOR_2013_COMPAT.md](ATDECC_DESCRIPTOR_2013_COMPAT.md) | IEEE 1722.1-2013 and -2021 descriptor lengths, and the zero-copy cast |
 | [PTP_WAKE_TIMING.md](PTP_WAKE_TIMING.md) | Sleeping to a PTP deadline: the wake, the spin and the clocks involved |
@@ -36,6 +40,8 @@ Release notes are in the statusbar umbrella repository, under
 |---|---|
 | [ACMP_STATE_MACHINES.md](ACMP_STATE_MACHINES.md) | IEEE 1722.1-2021 connection management: controller, talker and listener machines |
 | [MILAN_ACMP.md](MILAN_ACMP.md) | Milan v1.3 connection management, the second implementation beside IEEE 1722.1 |
+| [MILAN_TALKER.md](MILAN_TALKER.md) | The Milan talker: ACMP, declarations and the transmit gate |
+| [MVU.md](MVU.md) | Milan Vendor Unique commands |
 | [MRP_STATE_MACHINES.md](MRP_STATE_MACHINES.md) | MRP, MSRP and MVRP |
 | [GPTP_STATE_MACHINES.md](GPTP_STATE_MACHINES.md) | The IEEE 802.1AS follower |
 | [GPTP_LINUX_PHC.md](GPTP_LINUX_PHC.md) | The gPTP follower on Linux: raw sockets, the PHC and `statusbar-gptp-slave` |
