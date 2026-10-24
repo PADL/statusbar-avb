@@ -442,11 +442,9 @@ void AvbEntityHost::attach_mirror(net::MessageReactor& reactor)
 
 void AvbEntityHost::set_propagation_delay_ns(uint32_t const ns, uint16_t const avb_interface)
 {
-    if (avb_interface >= propagation_delay_told_ns_.size()) {
-        return;
-    }
-    propagation_delay_told_ns_.at(avb_interface) = ns;
-    follow_link(avb_interface, ptp4l_.at(avb_interface).link);
+    propagation_delay_override_ = true;
+    propagation_delay_override_ns_ = ns;
+    refresh_avb_info();  // a change notifies GET_AVB_INFO's subscribers
 }
 
 void AvbEntityHost::on_mirror_update(
