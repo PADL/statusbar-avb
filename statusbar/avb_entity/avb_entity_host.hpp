@@ -427,11 +427,9 @@ class AvbEntityHost
     /// for an interface the model lacks. Reactor thread.
     [[nodiscard]] auto as_path(uint16_t index, nanoavb::AsPath& path) const -> bool;
 
-    /// The propagation delay (ns) AVB interface @p avb_interface reports in the observed (non-mirrored)
-    /// state, for an owner that measures it itself; it stands before the one the interface's ptp4l tells
-    /// (follow_ptp4l_grandmaster with a port_interface). Controllers are notified when it has moved
-    /// LINK_DELAY_NOTIFY_NS or more from what they last heard (Milan v1.3 Table 5.20). Reactor thread.
-    void set_propagation_delay_ns(uint32_t ns, uint16_t avb_interface = 0);
+    /// Propagation delay (ns) to report in the observed (non-mirrored) state
+    /// (e.g. the gPTP port's neighborPropDelay); a change is notified (Clause 7.4.40).
+    void set_propagation_delay_ns(uint32_t ns);
 
     /// Whether this end declares @p vlan_id over MVRP.
     [[nodiscard]] auto mvrp_declares(uint16_t const vlan_id) const noexcept -> bool
