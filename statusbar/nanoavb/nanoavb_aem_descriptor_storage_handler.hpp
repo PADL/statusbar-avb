@@ -58,6 +58,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -154,10 +155,14 @@ class DescriptorStorageHandler : public AemEntityHandler
     // and it resets to the seed on restart. To make it survive a restart, set the change
     // callback and persist there, then seed manage_entity_name() from that store at boot.
 
-    /// Enable built-in entity-name get/set, seeded with @p initial.
+    /// Enable built-in entity-name get/set, seeded with @p initial, the
+    /// configured name at the first call: a SET_NAME with an empty name goes back to it.
     void manage_entity_name(AtdeccString initial) noexcept
     {
         entity_name_ = initial;
+        if (!manage_entity_name_) {
+            configured_entity_name_ = initial;  // a later call (a saved name back in force) keeps the configured one
+        }
         manage_entity_name_ = true;
     }
 
@@ -184,6 +189,12 @@ class DescriptorStorageHandler : public AemEntityHandler
     // with an empty name clears back to the authored name.
 
     void manage_object_names() noexcept { manage_object_names_ = true; }
+
+    /// Told after every name this handler changes but the group_name (the authored one again
+    /// when an override is cleared), whoever changed it. An empty function removes it.
+    using NameChangedFn =
+        statusbar::sg14::inplace_function<void(uint16_t descriptor_type, uint16_t descriptor_index, AtdeccString const& name), 32>;
+    void set_on_name_changed(NameChangedFn fn) noexcept { on_name_changed_ = std::move(fn); }
 
     // ---- User names (Milan v1.3 5.3.13) -----------------------------------
     //
@@ -268,9 +279,14 @@ class DescriptorStorageHandler : public AemEntityHandler
     auto on_set_name(DescriptorId id, uint16_t const name_index, AtdeccString const& name) -> uint8_t override
     {
         if (manages_entity_name_field(id.ref, name_index)) {
-            uint8_t const status = on_entity_name_changed_ ? on_entity_name_changed_(name) : atdecc::AEM_STATUS_SUCCESS;
+            // An empty name clears a controller's: the configured one again.
+            AtdeccString const effective = name.length() == 0 ? configured_entity_name_ : name;
+            uint8_t const status = on_entity_name_changed_ ? on_entity_name_changed_(effective) : atdecc::AEM_STATUS_SUCCESS;
             if (status == atdecc::AEM_STATUS_SUCCESS) {
-                entity_name_ = name;
+                entity_name_ = effective;
+                if (on_name_changed_) {
+                    on_name_changed_(id.ref.descriptor_type, id.ref.descriptor_index, entity_name_);
+                }
             }
             return status;
         }
@@ -279,7 +295,15 @@ class DescriptorStorageHandler : public AemEntityHandler
             return told_names_changed(atdecc::AEM_STATUS_SUCCESS);
         }
         if (manages_object_name_field(id.ref, name_index)) {
-            return told_names_changed(apply_object_name_override(id.ref, name));
+            uint8_t const status = told_names_changed(apply_object_name_override(id.ref, name));
+            if (status == atdecc::AEM_STATUS_SUCCESS && on_name_changed_) {
+                auto const* over = object_name_override(id.ref.descriptor_type, id.ref.descriptor_index);
+                on_name_changed_(
+                    id.ref.descriptor_type,
+                    id.ref.descriptor_index,
+                    over != nullptr ? *over : authored_object_name(id.ref).value_or(AtdeccString{}));
+            }
+            return status;
         }
         return atdecc::AEM_STATUS_NOT_IMPLEMENTED;
     }
@@ -2053,6 +2077,7 @@ class DescriptorStorageHandler : public AemEntityHandler
 
     DescriptorStorage storage_;
     AtdeccString entity_name_{};
+    AtdeccString configured_entity_name_{};  ///< manage_entity_name()'s seed
     bool manage_entity_name_{false};
     bool manage_object_names_{false};
     bool manage_user_names_{false};
@@ -2061,6 +2086,7 @@ class DescriptorStorageHandler : public AemEntityHandler
     uint32_t added_entity_capabilities_{0};
     statusbar::sg14::inplace_vector<ObjectNameState, MAX_OBJECT_NAMES> object_names_;
     statusbar::sg14::inplace_function<uint8_t(AtdeccString const&), 64> on_entity_name_changed_{};
+    NameChangedFn on_name_changed_{};
 };
 
 }  // namespace statusbar::nanoavb
