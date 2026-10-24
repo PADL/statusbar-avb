@@ -105,177 +105,12 @@ AvbEntityKit::AvbEntityKit(
     , media_gptp_ns_{last_gptp_ns}
     , admitted_{admitted_talker_streams(RawTimePoint{})}  // a new gate has no stamp: any instant will do
 {
-    add_further_interfaces();
-    adopt_saved_state(initial_clock_source, crf_clock_source_index);
-    make_listener_streams(last_gptp_ns, audio_sink);
-    configure_control_plane();
-    seed_talker_streams();
-    install_hooks();
-}
-
-void AvbEntityKit::add_further_interfaces()
-{
-    for (auto const& further : config_.further_interfaces) {
-        if (auto const added = host_.add_avb_interface(further.name); !added) {
-            interfaces_error_ = added.error();
-            break;
-        }
-    }
-    route_streams_by_interface();
-}
-
-void AvbEntityKit::route_streams_by_interface()
-{
-    // ACMP is taken and answered on the interface of its stream (Milan v1.3 8.3.2.5). A stream on an
-    // interface the host does not run stays on 0, and start() refuses the entity (check_avb_interfaces).
-    auto& components = host_.components();
-    auto const count = host_.avb_interface_count();
-    for (auto const& spec : talker_specs_) {
-        components.set_talker_stream_interface(spec.index, spec.avb_interface_index < count ? spec.avb_interface_index : 0);
-    }
-    for (auto const& spec : listener_specs_) {
-        components.set_listener_stream_interface(spec.index, spec.avb_interface_index < count ? spec.avb_interface_index : 0);
-    }
-}
-
-auto AvbEntityKit::check_avb_interfaces() -> Status
-{
-    if (interfaces_error_) {
-        host_.ctl_log().error("interfaces: the further AVB interfaces cannot run (error {})", interfaces_error_.value());
-        return failure(interfaces_error_);
-    }
-    if (auto status = check_distinct_interfaces(); !status) {
-        return status;
-    }
-    for (auto const* const specs : {&talker_specs_, &listener_specs_}) {
-        for (auto const& spec : *specs) {
-            if (spec.avb_interface_index >= host_.avb_interface_count()) {
-                host_.ctl_log().error(
-                    "interfaces: stream {} is on AVB_INTERFACE {}, which no network interface is configured for",
-                    spec.index,
-                    spec.avb_interface_index);
-                return failure(std::make_error_code(std::errc::invalid_argument));
-            }
-        }
-    }
-    return success();
-}
-
-auto AvbEntityKit::known_interface_mac(uint16_t const avb_interface) const -> std::optional<ieee::Eui48>
-{
-    bool const first = avb_interface == 0 || avb_interface > config_.further_interfaces.size();
-    auto const& told = first ? config_.interface_mac : config_.further_interfaces[avb_interface - 1U].mac;
-    return told.has_value() ? told : net::read_interface_mac(interface_name(avb_interface));
-}
-
-auto AvbEntityKit::check_distinct_interfaces() -> Status
-{
-    // Milan v1.3 8.3.1: an entity on two AVB interfaces has two Ethernet ports, and "The Primary AVB
-    // Interface of the R-PAAD shall not use the same MAC address as the Secondary AVB Interface". One
-    // network interface named twice would also run two gPTP, ADP and SRP participants on one port.
-    // The interfaces the configuration names: one a host added by itself has no name here to compare.
-    for (uint16_t i = 1; i <= config_.further_interfaces.size(); ++i) {
-        auto const mac = known_interface_mac(i);
-        bool const same_port = interface_name(i) == interface_name(0);
-        if (same_port || (mac.has_value() && mac == known_interface_mac(0))) {
-            host_.ctl_log().error(
-                "interfaces: AVB_INTERFACE {} is on the same {} as AVB_INTERFACE 0",
-                i,
-                same_port ? logging::lit("network interface") : logging::lit("MAC address"));
-            return failure(std::make_error_code(std::errc::invalid_argument));
-        }
-    }
-    return success();
-}
-
-auto AvbEntityKit::talker_msrp(uint16_t const index) noexcept -> nanoavb::MsrpHandler<>&
-{
-    return host_.components().msrp(host_.components().talker_stream_interface(index));
-}
-
-auto AvbEntityKit::talker_msrp(uint16_t const index) const noexcept -> nanoavb::MsrpHandler<> const&
-{
-    return host_.components().msrp(host_.components().talker_stream_interface(index));
-}
-
-auto AvbEntityKit::msrp_of_stream_id(nanoavb::StreamId const& stream_id) noexcept -> nanoavb::MsrpHandler<>&
-{
-    auto const* const spec =
-        std::ranges::find_if(talker_specs_, [&](StreamSpec const& s) { return make_talker_srp_info(s).stream_id == stream_id; });
-    return talker_msrp(spec != talker_specs_.end() ? spec->index : uint16_t{0xFFFF});
-}
-
-auto AvbEntityKit::stream_base_mac(uint16_t const avb_interface) const -> ieee::Eui48
-{
-    if (avb_interface == 0 || avb_interface > config_.further_interfaces.size()) {
-        return stream_base_mac_for(config_.interface_mac, config_.interface_name, config_.entity_id);
-    }
-    auto const& further = config_.further_interfaces[avb_interface - 1U];
-    return stream_base_mac_for(further.mac, further.name, config_.entity_id);
-}
-
-auto AvbEntityKit::runs_redundant_streams() const noexcept -> bool
-{
-    auto const paired = [](StreamSpec const& spec) { return spec.redundant_peer.has_value(); };
-    return host_.avb_interface_count() > 1 &&
-        (std::ranges::any_of(talker_specs_, paired) || std::ranges::any_of(listener_specs_, paired));
-}
-
-void AvbEntityKit::on_link_up(uint16_t const avb_interface, TimePoint const time)
-{
-    // MAAP first, the host after: the host's Link Up starts ADP, held while
-    // the block is being probed (a first acquisition, or a bounce re-probing
-    // the range held), its TMR_DELAY running meanwhile. The first
-    // ENTITY_AVAILABLE goes out once the addresses are defended, from the
-    // acquirer's ready callback, so no listener probes a talker whose
-    // destination address is not yet its own. A repeat (the link already up)
-    // reaches neither MAAP nor the hold. Each interface has its own acquirer, on its own link.
-    auto& maap = maaps_.at(avb_interface);
-    if (!std::exchange(link_up_.at(avb_interface), true)) {
-        maap.port_operational(time);
-    }
-    if (avb_interface == 0) {
-        count_link(true);
-    }
-    host_.hold_adp(avb_interface, !maap.ready());
-    host_.on_link_up(avb_interface, time);
-}
-
-void AvbEntityKit::on_link_down(uint16_t const avb_interface, TimePoint const time)
-{
-    link_up_.at(avb_interface) = false;
-    if (avb_interface == 0) {
-        count_link(false);
-    }
-    host_.on_link_down(avb_interface, time);
-}
-
-void AvbEntityKit::adopt_saved_state(uint16_t const initial_clock_source, std::optional<uint16_t> const crf_clock_source_index)
-{
-    // The saved files are made this model's before the first of them, the clock sources, is read.
-    settle_state_for_model();
-    adopt_clock_sources(initial_clock_source, crf_clock_source_index);
-}
-
-void AvbEntityKit::adopt_clock_sources(uint16_t const initial_clock_source, std::optional<uint16_t> const crf_clock_source_index)
-{
     active_clock_source_.store(initial_clock_source, std::memory_order_relaxed);
     crf_clock_source_index_ = crf_clock_source_index;
-    auto const crf_input = crf_clock_source_input();
-    auto const peer = crf_input ? redundant_peer_of(DESCRIPTOR_STREAM_INPUT, *crf_input) : std::nullopt;
-    crf_pair_clock_source_ = peer ? find_input_stream_clock_source(storage_handler_.storage(), *peer) : std::nullopt;
-    am824_clock_source_ = find_am824_clock_source();
-}
-
-void AvbEntityKit::install_hooks()
-{
-    install_storage_hooks();
-    watch_audio_mappings();
-    host_.components().aem_handler.set_redundant_peer_of(
-        [this](uint16_t const type, uint16_t const index) { return redundant_peer_of(type, index); });
-    host_.components().aem_handler.set_stream_running(
-        [this](uint16_t const type, uint16_t const index) { return stream_running(type, index); });
-}
+    if (!listener_specs_.empty()) {
+        listener_ = std::make_unique<ListenerStreams>(config_.lock_tolerance_ns, host_.components(), last_gptp_ns, audio_sink);
+        listener_->set_presentation_offset_ns(config_.presentation_offset_ns);
+    }
 
 void AvbEntityKit::make_listener_streams(std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* const audio_sink)
 {
@@ -534,6 +369,14 @@ void AvbEntityKit::install_storage_hooks()
         }
     }
     reset_input_mappings();
+    // Dynamic output ports carry the kit's identity map while their stream is at the unit's rate.
+    for (uint16_t port = 0; port < UINT16_MAX && host_.get_descriptor(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT, port).has_value();
+         ++port) {
+        if (aem.has_dynamic_output_map(port)) {
+            dynamic_output_ports_.push_back(port);
+        }
+    }
+    refresh_output_mappings();
     aem.set_on_audio_mappings_changed(
         [this](uint16_t const port_type, uint16_t const port_index, std::span<nanoavb::DynamicAudioMapping const> const mappings) -> uint8_t {
             if (port_type != atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT || !on_input_mappings_changed_) {
@@ -554,12 +397,30 @@ auto AvbEntityKit::input_mappings(uint16_t const port_index) const -> nanoavb::D
     return host_.components().aem_handler.dynamic_audio_maps().port(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index);
 }
 
+auto AvbEntityKit::output_mappings(uint16_t const port_index) const -> nanoavb::DynamicAudioMaps::Mappings
+{
+    return host_.components().aem_handler.output_audio_maps().port(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT, port_index);
+}
+
 auto AvbEntityKit::default_input_mappings(uint16_t const port_index) const -> nanoavb::DynamicAudioMaps::Mappings
 {
+    return identity_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index);
+}
+
+auto AvbEntityKit::default_output_mappings(uint16_t const port_index) const -> nanoavb::DynamicAudioMaps::Mappings
+{
+    return identity_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT, port_index);
+}
+
+auto AvbEntityKit::identity_mappings(uint16_t const port_type, uint16_t const port_index) const
+    -> nanoavb::DynamicAudioMaps::Mappings
+{
     nanoavb::DynamicAudioMaps::Mappings out{};
-    auto const* spec = std::ranges::find(listener_specs_, port_index, &StreamSpec::index);
-    auto const port_blob = host_.get_descriptor(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index);
-    if (spec == listener_specs_.end() || !port_blob.has_value()) {
+    auto const& specs = port_type == atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT ? talker_specs_ : listener_specs_;
+    auto const* spec = std::ranges::find(specs, port_index, &StreamSpec::index);
+    auto const port_blob = host_.get_descriptor(port_type, port_index);
+    // Milan v1.2 Section 5.4.2.27: none for a stream at another rate than the unit's.
+    if (spec == specs.end() || !port_blob.has_value() || spec->format.sample_rate_hz != sample_rate_) {
         return out;
     }
     atdecc::aem::DescriptorStreamPort port{};
@@ -645,6 +506,19 @@ void AvbEntityKit::reset_input_mappings()
     }
 }
 
+void AvbEntityKit::refresh_output_mappings()
+{
+    auto& aem = host_.components().aem_handler;
+    for (auto const port : dynamic_output_ports_) {
+        if (auto const status = aem.set_output_mappings(port, default_output_mappings(port));
+            status != atdecc::AEM_STATUS_SUCCESS) {
+            host_.ctl_log().warning(
+                "kit: STREAM_PORT_OUTPUT {}: its identity mappings were refused (status {}): unmapped", port, status);
+            (void)aem.set_output_mappings(port, {});
+        }
+    }
+}
+
 void AvbEntityKit::apply_saved_audio_maps(PersistentState const& saved)
 {
     auto& aem = host_.components().aem_handler;
@@ -701,11 +575,16 @@ void AvbEntityKit::apply_saved_audio_maps(PersistentState const& saved)
 
 auto AvbEntityKit::output_static_map_channels(uint16_t const stream_index) const -> uint16_t
 {
-    // Every STREAM_PORT_OUTPUT's static AUDIO_MAPs (the model's): the
-    // channels of STREAM_OUTPUT @p stream_index they name.
+    return static_map_channels(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT, stream_index);
+}
+
+auto AvbEntityKit::static_map_channels(uint16_t const port_type, uint16_t const stream_index) const -> uint16_t
+{
+    // Every such port's static AUDIO_MAPs (the model's): the channels of
+    // stream @p stream_index of the port's direction they name.
     uint16_t needed = 0;
     for (uint16_t p = 0; p < UINT16_MAX; ++p) {
-        auto const port_blob = host_.get_descriptor(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT, p);
+        auto const port_blob = host_.get_descriptor(port_type, p);
         if (!port_blob.has_value()) {
             break;
         }
@@ -728,6 +607,22 @@ auto AvbEntityKit::output_static_map_channels(uint16_t const stream_index) const
         }
     }
     return needed;
+}
+
+auto AvbEntityKit::stream_mapped(bool const output, uint16_t const index) const -> bool
+{
+    if (static_map_channels(
+            output ? atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT : atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, index) != 0) {
+        return true;
+    }
+    bool named = false;
+    if (!output) {
+        host_.components().aem_handler.dynamic_audio_maps().for_each(
+            [&named, index](uint16_t const port_type, uint16_t /*port_index*/, nanoavb::DynamicAudioMapping const& m) {
+                named = named || (port_type == atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT && m.stream_index == index);
+            });
+    }
+    return named;
 }
 
 auto AvbEntityKit::input_running(uint16_t const idx) const noexcept -> bool
@@ -765,17 +660,20 @@ auto AvbEntityKit::change_stream_format(uint16_t const type, uint16_t const inde
     if (spec->format_word == format) {
         return atdecc::AEM_STATUS_SUCCESS;
     }
-    // The stream's kind, at the kit's one media-clock rate (SET_SAMPLING_RATE
-    // moves every stream to another): an audio stream's format changes, a
-    // CRF's never.
+    // The stream's kind, at any rate: an audio stream's format changes, a CRF's never.
     auto const updated = with_format(*spec, format);
     bool const audio = updated.format.kind == StreamKind::aaf || updated.format.kind == StreamKind::am824;
-    if (!audio || updated.format.kind != spec->format.kind || updated.format.sample_rate_hz != sample_rate_) {
+    if (!audio || updated.format.kind != spec->format.kind) {
         return atdecc::AEM_STATUS_NOT_SUPPORTED;
     }
     // Milan v1.2 Section 5.4.2.7.
     if (output ? output_streaming(index, steady_now_ns()) : input_running(index)) {
         return atdecc::AEM_STATUS_STREAM_IS_RUNNING;
+    }
+    // Milan v1.2 Sections 5.4.2.7, 5.4.2.27: no port maps a stream at another rate than the
+    // unit's, so it accepts one only while no map names it (the kit's own output identity goes).
+    if (updated.format.sample_rate_hz != sample_rate_ && stream_mapped(output, index)) {
+        return atdecc::AEM_STATUS_BAD_ARGUMENTS;
     }
     // ... and no mapped channel of the stream may go: an output's static
     // map is the model's (the generator lists no narrower format; this is
@@ -815,6 +713,12 @@ auto AvbEntityKit::change_stream_format(uint16_t const type, uint16_t const inde
         return status;
     }
     *spec = updated;
+    if (output) {
+        // The handler records the format after this hook; the identity it maps is checked against it.
+        (void)storage_handler_.set_runtime_stream_format(
+            {.configuration_index = 0, .descriptor_type = type, .descriptor_index = index}, ieee::Eui64{}.from_uint64(format));
+        refresh_output_mappings();
+    }
     host_.ctl_log().status(
         "aem: {} stream {} format {:016x} -> {:016x}",
         output ? logging::lit("talker") : logging::lit("listener"),
@@ -832,8 +736,8 @@ auto AvbEntityKit::retimed_formats(uint32_t const rate) const -> StatusValue<Ret
     RetimedFormats out{};
     for (auto const type : {DESCRIPTOR_STREAM_OUTPUT, DESCRIPTOR_STREAM_INPUT}) {
         for (auto const& spec : type == DESCRIPTOR_STREAM_OUTPUT ? talker_specs_ : listener_specs_) {
-            if (spec.format.kind == StreamKind::crf) {
-                continue;  // its format stays
+            if (spec.format.kind == StreamKind::crf || spec.format.sample_rate_hz != sample_rate_) {
+                continue;  // its format stays: a CRF's, or one at another rate than the unit's
             }
             auto const word = aaf_format_at_rate(spec.format_word, rate);
             ieee::Eui64 value{};
@@ -875,8 +779,8 @@ auto AvbEntityKit::change_sampling_rate(uint16_t const audio_unit, uint32_t cons
     if (audio_unit != 0) {
         return atdecc::AEM_STATUS_NOT_SUPPORTED;  // the kit's one media clock is AUDIO_UNIT 0's
     }
-    // Every audio stream follows: its current format at the new rate must be
-    // one it lists (an AM824 stream cannot be re-timed).
+    // Every audio stream at the unit's rate follows: its current format at the
+    // new rate must be one it lists (an AM824 stream cannot be re-timed).
     auto const retimed = retimed_formats(rate);
     if (!retimed) {
         return atdecc::AEM_STATUS_NOT_SUPPORTED;
@@ -924,9 +828,6 @@ void AvbEntityKit::set_streams_rate(uint32_t const rate)
 {
     sample_rate_ = rate;
     talker_->set_sample_rate(rate);
-    if (listener_ != nullptr) {
-        listener_->set_sample_rate(rate);
-    }
 }
 
 void AvbEntityKit::restore_streams(uint32_t const rate, StreamSpecs const& talkers, StreamSpecs const& listeners)
@@ -950,6 +851,7 @@ void AvbEntityKit::restore_streams(uint32_t const rate, StreamSpecs const& talke
             declared = declared || (output && declarations_.declared(saved.index));
         }
     }
+    refresh_output_mappings();
     if (declared) {
         update_talker_declarations(steady_now_ns(), true);
     }
@@ -991,6 +893,7 @@ auto AvbEntityKit::apply_sampling_rate(uint32_t const rate) -> bool
             (void)format_notifications_.try_push_back({type, index});
         }
     }
+    refresh_output_mappings();
     host_.ctl_log().status("aem: sampling rate {} -> {} Hz: {} stream format(s) re-timed", before, rate, retimed->size());
     if (declared) {
         update_talker_declarations(steady_now_ns(), true);  // their TSpecs

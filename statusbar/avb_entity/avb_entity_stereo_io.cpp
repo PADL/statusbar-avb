@@ -289,16 +289,21 @@ auto AvbEntityStereoIO::open_talker_slot() -> Status
     media_clock_ = ptpclient::MediaClockGenerator{ptpclient::MediaClockGenerator::Config{
         .sample_rate_hz = static_cast<double>(SAMPLE_RATE), .presentation_offset_ns = 1'000'000}};
     // Single AM824 TX slot at 48 kHz stereo (stream 0; no AAF/CRF).
-    return talker_.open_stream(am824_stream_spec(), sid, stream_dest_mac_);
-}
-
-auto AvbEntityStereoIO::open_listener_slot() -> Status
-{
-    // Shared listener RX path: one AM824 input slot; the decoded per-channel
-    // floats re-assemble the interleaved loopback block, published to the reclock
-    // pipe at its presentation time.
-    listener_ = std::make_unique<ListenerStreams>(
-        config_.lock_tolerance_ns, SAMPLE_RATE, host_.components(), last_gptp_ns_, /*audio_sink=*/nullptr);
+    StreamSpec am824_spec{};
+    am824_spec.index = 0;
+    am824_spec.format.kind = StreamKind::am824;
+    am824_spec.format.sample_rate_hz = SAMPLE_RATE;
+    am824_spec.format.channels = CHANNELS;
+    am824_spec.format.bit_depth = 24;
+    if (auto status = talker_.open_stream(am824_spec, sid, stream_dest_mac_); !status) {
+        return status;
+    }
+    // Shared listener RX path (refactor phase B — replaces this entity's
+    // hand-rolled drain/deserialize/counter copy): one AM824 input slot;
+    // the decoded per-channel floats re-assemble the interleaved loopback
+    // block, published to the reclock pipe at its presentation time.
+    listener_ =
+        std::make_unique<ListenerStreams>(config_.lock_tolerance_ns, host_.components(), last_gptp_ns_, /*audio_sink=*/nullptr);
     listener_->set_logger(host_.ctl_log());
     if (auto status = listener_->open_stream(am824_stream_spec()); !status) {
         return status;
