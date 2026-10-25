@@ -320,9 +320,10 @@ struct TalkerStreams
     /// MAX_CRF_TIMESTAMPS_PER_PDU, or more than MAX_ENTITY_STREAMS slots.
     auto open_stream(StreamSpec const& spec, tsn::StreamId stream_id, ieee::Eui48 dest_mac) -> Status;
 
-    /// Re-shape the slot of @p spec.index for @p spec (new format, same stream id and destination,
-    /// fresh sequence). Reactor thread; the slot is locked (SlotGuard) so the media thread skips it.
-    /// Errors (slot unchanged): no such slot, a kind change, or a format open_stream would refuse.
+    /// Re-shape the slot of @p spec.index for @p spec (new format, AAF or AM824, same stream id,
+    /// destination, sequence and sample count). Reactor thread; the slot is locked (SlotGuard) so the
+    /// media thread skips it. Errors (slot unchanged): no such slot, a kind change to or from CRF, or
+    /// a format open_stream would refuse.
     auto reformat_stream(StreamSpec const& spec) -> Status;
 
     /// The slot whose spec.index == @p stream_index (the STREAM_OUTPUT
@@ -707,6 +708,15 @@ void fill_crf_timestamps(
     uint32_t sample_stride,
     std::span<uint64_t> timestamps) noexcept;
 
+/// The same with every timestamp moved by @p shift_ns: a stream with a presentation time offset of
+/// its own (TalkerStreams::set_presentation_shift).
+void fill_crf_timestamps(
+    ptpclient::MediaClockGenerator const& media_clock,
+    uint64_t base_index,
+    uint32_t sample_stride,
+    int64_t shift_ns,
+    std::span<uint64_t> timestamps) noexcept;
+
 /// Build one CRF frame into @p frame carrying @p timestamps verbatim with @p ctx's stream id, type
 /// and sequence, and the tu and mr bits given. Returns the length (counters advanced), or 0 with @p ctx
 /// untouched for a count other than ctx.timestamps_per_packet (or zero) or a short @p frame. Pure.
@@ -715,16 +725,6 @@ void fill_crf_timestamps(
     std::span<uint8_t> frame,
     std::span<uint64_t const> timestamps,
     bool timestamp_uncertain = false) -> size_t;
-
-/// The same with every timestamp moved by @p shift_ns: a stream with a presentation time offset of
-/// its own (TalkerStreams::set_presentation_shift).
-void fill_crf_timestamps(
-    ptpclient::MediaClockGenerator const& media_clock,
-    uint64_t base_index,
-    uint32_t sample_stride,
-    uint16_t n_ts,
-    int64_t shift_ns,
-    std::span<uint8_t> ts_data) noexcept;
 
 //
 // Stream frame templates (pure, socket-free)
