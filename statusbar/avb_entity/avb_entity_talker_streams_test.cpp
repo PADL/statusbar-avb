@@ -98,14 +98,14 @@ TEST(crf_math, a_shift_moves_every_timestamp_of_the_pdu_by_as_much)
     uint64_t const base = advance_media_clock(mc, /*t0_ns=*/1'000'000'000ULL, /*nominal=*/12, /*ticks=*/100);
     uint32_t const stride = crf_sample_stride(kInterval, kCrfBase, kAudioRate);
     constexpr uint16_t n_ts = 3;
-    std::array<uint8_t, static_cast<size_t>(n_ts) * avtp::CrfPdu::TIMESTAMP_SIZE> later{};
-    std::array<uint8_t, static_cast<size_t>(n_ts) * avtp::CrfPdu::TIMESTAMP_SIZE> earlier{};
-    fill_crf_timestamps(mc, base, stride, n_ts, 250'000, later);
-    fill_crf_timestamps(mc, base, stride, n_ts, -1'000'000, earlier);
+    std::array<uint64_t, n_ts> later{};
+    std::array<uint64_t, n_ts> earlier{};
+    fill_crf_timestamps(mc, base, stride, 250'000, later);
+    fill_crf_timestamps(mc, base, stride, -1'000'000, earlier);
     for (uint16_t i = 0; i < n_ts; ++i) {
         uint64_t const own = mc.timestamp_for(base + (static_cast<uint64_t>(i) * stride));
-        EXPECT_EQ(*avtp::crf_get_timestamp(later, i), own + 250'000U);
-        EXPECT_EQ(*avtp::crf_get_timestamp(earlier, i), own - 1'000'000U);
+        EXPECT_EQ(later[i], own + 250'000U);
+        EXPECT_EQ(earlier[i], own - 1'000'000U);
     }
 }
 
