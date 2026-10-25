@@ -206,7 +206,7 @@ auto TalkerStreams::reformat_stream(StreamSpec const& spec) -> Status
     if (slot == nullptr) {
         return failure(std::errc::no_such_device);
     }
-    if (spec.format.kind != slot->spec.format.kind) {
+    if (!kind_change_allowed(slot->spec.format.kind, spec.format.kind)) {
         return failure(std::errc::invalid_argument);
     }
     if (spec.format.kind == StreamKind::crf || spec.format.kind == StreamKind::other) {
@@ -220,8 +220,20 @@ auto TalkerStreams::reformat_stream(StreamSpec const& spec) -> Status
         return status;
     }
     SlotGuard::Lock const lock{guards_[spec.index]};
+    // The stream goes on: its sequence number and sample count (the AM824 DBC) carry over.
+    uint8_t const sequence = slot->aaf ? slot->aaf->sequence_num : slot->am824 ? slot->am824->sequence_num : 0;
+    uint32_t const samples = slot->aaf ? slot->aaf->running_sample_count : slot->am824 ? slot->am824->running_dbc : 0;
+    if (trial.aaf) {
+        trial.aaf->sequence_num = sequence;
+        trial.aaf->running_sample_count = samples;
+    }
+    if (trial.am824) {
+        trial.am824->sequence_num = sequence;
+        trial.am824->running_dbc = samples;
+    }
     slot->am824 = trial.am824;
     slot->aaf = trial.aaf;
+    slot->aaf_samples = trial.aaf_samples;
     slot->reframer = std::move(trial.reframer);
     // The index stays (slot_for reads it unlocked); the format is the new one.
     slot->spec.format_word = spec.format_word;
@@ -471,16 +483,15 @@ void fill_crf_timestamps(
     uint32_t const sample_stride,
     std::span<uint64_t> const timestamps) noexcept
 {
-    fill_crf_timestamps(media_clock, base_index, sample_stride, n_ts, 0, ts_data);
+    fill_crf_timestamps(media_clock, base_index, sample_stride, 0, timestamps);
 }
 
 void fill_crf_timestamps(
     ptpclient::MediaClockGenerator const& media_clock,
     uint64_t const base_index,
     uint32_t const sample_stride,
-    uint16_t const n_ts,
     int64_t const shift_ns,
-    std::span<uint8_t> ts_data) noexcept
+    std::span<uint64_t> const timestamps) noexcept
 {
     // Timestamps come from the media clock, so the CRF conveys exactly our media
     // clock (event times, evenly spaced by sample_stride in the SAMPLE_RATE domain).
