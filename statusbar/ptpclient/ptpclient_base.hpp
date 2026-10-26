@@ -103,7 +103,7 @@ struct BridgeSamplingParams
     /// latency on the timer's core; ~15-20us suffices on an isolated core (docs/LINUXPTP.md).
     /// PtpTimer::wake_headroom() reports the margin actually left.
     int64_t wake_refine_spin_ns = 50'000;
-    int min_samples_for_healthy = 16;       ///< Minimum samples before declaring healthy
+    int min_samples_for_healthy = 16;  ///< Minimum samples before declaring healthy
 
     /// The least time between two sched_yield()s of the spin before a wake
     /// (wake_refine_spin_ns), in nanoseconds; 0 for none. A yield is a system
