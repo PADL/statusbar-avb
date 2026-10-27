@@ -24,18 +24,11 @@ namespace statusbar::avb_entity {
 
 namespace {
 
-/// The identity of a NIC whose MAC is @p mac (ptp4l derives its clockIdentity
-/// from the MAC the same way); nothing known without one.
-auto nic_runtime(std::optional<ieee::Eui48> const& mac) -> nanoavb::AvbInterfaceRuntime
+/// The Class A (traffic class 0) priority and VID of @p info; zeros when it has none.
+auto class_a_mapping(nanoavb::AvbInfo const& info) -> std::pair<uint8_t, uint16_t>
 {
-    nanoavb::AvbInterfaceRuntime rt{};
-    if (mac.has_value()) {
-        rt.identity_valid = true;
-        rt.mac_address = *mac;
-        rt.clock_identity = mac->to_modified_eui64();
-        rt.port_number = 1;
-    }
-    return rt;
+    auto const* const m = std::ranges::find_if(info.msrp_mappings, [](auto const& x) { return x.traffic_class == 0; });
+    return m != info.msrp_mappings.end() ? std::pair{m->priority, m->vlan_id} : std::pair<uint8_t, uint16_t>{};
 }
 
 }  // namespace
@@ -378,14 +371,11 @@ void AvbEntityHost::refresh_avb_info()
     }
     using atdecc::aem::avb_info_flags::AS_CAPABLE;
     auto const info = avb_info(0);
-    auto const class_a = [](nanoavb::AvbInfo const& i) -> std::pair<uint8_t, uint16_t> {
-        auto const* const m = std::ranges::find_if(i.msrp_mappings, [](auto const& x) { return x.traffic_class == 0; });
-        return m != i.msrp_mappings.end() ? std::pair{m->priority, m->vlan_id} : std::pair<uint8_t, uint16_t>{};
-    };
     bool const changed = info.gptp_grandmaster_id != last_avb_info_.gptp_grandmaster_id ||
         info.propagation_delay != last_avb_info_.propagation_delay ||
         info.gptp_domain_number != last_avb_info_.gptp_domain_number ||
-        (info.flags & AS_CAPABLE) != (last_avb_info_.flags & AS_CAPABLE) || class_a(info) != class_a(last_avb_info_);
+        (info.flags & AS_CAPABLE) != (last_avb_info_.flags & AS_CAPABLE) ||
+        class_a_mapping(info) != class_a_mapping(last_avb_info_);
     last_avb_info_ = info;
     if (changed) {
         (void)components_.aem_handler.notify_avb_info_changed(0);
@@ -775,14 +765,19 @@ auto AvbEntityHost::release_clock_domain_lock(uint16_t const index) -> bool
     if (!has_clock_domain(index)) {
         return false;
     }
-    auto& domain = clock_domain_locks_[index];
-    if (!domain.entity_driven) {
-        return true;
+    if (clock_domain_locks_[index].entity_driven) {
+        hand_back_clock_domain(index);
     }
+    return true;
+}
+
+void AvbEntityHost::hand_back_clock_domain(uint16_t const index)
+{
+    auto& domain = clock_domain_locks_[index];
     if (index == 0) {
         domain.entity_driven = false;
         count_clock_domain_lock(0, gptp_locked());
-        return true;
+        return;
     }
     bool const was_locked = domain.locked;
     count_clock_domain_lock(index, false);  // a released domain is unlocked: its next lock counts
@@ -790,7 +785,6 @@ auto AvbEntityHost::release_clock_domain_lock(uint16_t const index) -> bool
     if (!was_locked) {
         (void)components_.aem_handler.notify_counters_changed(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, index);
     }
-    return true;
 }
 
 auto AvbEntityHost::fill_counters(
