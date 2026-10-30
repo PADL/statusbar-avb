@@ -24,6 +24,7 @@
 #include "statusbar/nanoavb/nanoavb_local_port.hpp"
 #include "statusbar/nanoavb/nanoavb_mvu_handler.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
+#include "statusbar/nanoavb/nanoavb_srp_net.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
 #include "statusbar/sg14/inplace_function.h"
@@ -56,186 +57,6 @@ using ieee::protocols::ETHERTYPE_MVRP;
 using ieee::protocols::MAAP_MULTICAST_MAC;
 using ieee::protocols::MSRP_MULTICAST_MAC;
 using ieee::protocols::MVRP_MULTICAST_MAC;
-
-//
-// The raw socket of the MVRP, MSRP and ATDECC handlers
-//
-
-/// A handler's raw socket, which a test may stand in for. With a send tap set
-/// a frame goes to the tap and not to the socket, and the handler counts as
-/// open: what it sends can be read with no network, for an interface that
-/// does not exist.
-class TappableRawnetContext
-{
-  public:
-    /// Takes a frame in place of the socket: true when it was "sent".
-    using SendTapFn = statusbar::sg14::inplace_function<bool(ieee::Eui48 const& dest, std::span<uint8_t const> payload), 32>;
-
-    template <typename... Args>
-    auto open(Args&&... args)
-    {
-        return raw_.open(std::forward<Args>(args)...);
-    }
-
-    template <typename... Args>
-    auto recv(Args&&... args)
-    {
-        return raw_.recv(std::forward<Args>(args)...);
-    }
-
-    [[nodiscard]] auto send(ieee::Eui48 const* const dest, std::span<uint8_t const> const payload) -> StatusValue<ssize_t>
-    {
-        if (!tap_) {
-            return raw_.send(dest, payload);
-        }
-        return tap_(*dest, payload) ? StatusValue<ssize_t>{static_cast<ssize_t>(payload.size())}
-                                    : StatusValue<ssize_t>{failure(std::errc::io_error)};
-    }
-
-    [[nodiscard]] auto valid() const noexcept -> bool { return raw_.valid() || static_cast<bool>(tap_); }
-    [[nodiscard]] auto fd() const noexcept -> int { return raw_.fd(); }
-    void set_send_tap(SendTapFn tap) noexcept { tap_ = std::move(tap); }
-
-  private:
-    net::RawnetContext raw_{};
-    SendTapFn tap_{};
-};
-
-//
-// MVRP Network Handler
-//
-
-/// MVRP Network Handler - receives/sends MVRP packets via Pollable interface.
-/// Handles periodic ticks for MVRP state machine.
-///
-/// Threading: All methods (on_ready, tick) are called from
-/// the reactor's poll thread. Must not block — long operations should
-/// be deferred. Must not throw — errors should be logged and dropped.
-class MvrpNetHandler : public net::Pollable
-{
-  public:
-    static constexpr int PROTOCOL_TICK_PERIOD_MS = 10;
-
-    /// @param interface_name The network interface name
-    /// @param handler Reference to the MVRP protocol handler
-    MvrpNetHandler(std::string_view interface_name, MvrpHandler& handler)
-        : handler_{handler}
-    {
-        (void)context_.open(interface_name, ETHERTYPE_MVRP, &MVRP_MULTICAST_MAC);
-    }
-
-    /// Check if the handler is valid (socket opened successfully)
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
-
-    /// A test's stand-in for the socket (TappableRawnetContext).
-    void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
-
-    /// Send a frame directly
-    [[nodiscard]] auto send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>
-    {
-        return context_.send(&dest_mac, payload);
-    }
-
-    // -- Pollable interface --
-
-    [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
-
-    void on_ready(int64_t now_ns) override
-    {
-        ieee::Eui48 src_mac{};
-        ieee::Eui48 dest_mac{};
-        while (true) {
-            auto result = context_.recv(&src_mac, &dest_mac, payload_buf_);
-            if (!result || *result <= 0) {
-                break;
-            }
-            auto const len = static_cast<size_t>(*result);
-            auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-            handler_.receive_packet({payload_buf_.data(), len}, sm_now);
-        }
-    }
-
-    void tick(int64_t now_ns) override
-    {
-        auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-        handler_.tick(sm_now);
-    }
-
-    [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
-
-  private:
-    TappableRawnetContext context_{};
-    MvrpHandler& handler_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
-    std::array<uint8_t, 2048> payload_buf_{};
-};
-
-//
-// MSRP Network Handler
-//
-
-/// MSRP Network Handler - receives/sends MSRP packets via Pollable interface.
-/// Handles periodic ticks for MSRP state machine.
-///
-/// Threading: All methods (on_ready, tick) are called from
-/// the reactor's poll thread. Must not block — long operations should
-/// be deferred. Must not throw — errors should be logged and dropped.
-class MsrpNetHandler : public net::Pollable
-{
-  public:
-    static constexpr int PROTOCOL_TICK_PERIOD_MS = 10;
-
-    /// @param interface_name The network interface name
-    /// @param handler Reference to the MSRP protocol handler
-    MsrpNetHandler(std::string_view interface_name, MsrpHandler<>& handler)
-        : handler_{handler}
-    {
-        (void)context_.open(interface_name, ETHERTYPE_MSRP, &MSRP_MULTICAST_MAC);
-    }
-
-    /// Check if the handler is valid (socket opened successfully)
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
-
-    /// A test's stand-in for the socket (TappableRawnetContext).
-    void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
-
-    /// Send a frame directly
-    [[nodiscard]] auto send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>
-    {
-        return context_.send(&dest_mac, payload);
-    }
-
-    // -- Pollable interface --
-
-    [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
-
-    void on_ready(int64_t now_ns) override
-    {
-        ieee::Eui48 src_mac{};
-        ieee::Eui48 dest_mac{};
-        while (true) {
-            auto result = context_.recv(&src_mac, &dest_mac, payload_buf_);
-            if (!result || *result <= 0) {
-                break;
-            }
-            auto const len = static_cast<size_t>(*result);
-            auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-            handler_.receive_packet({payload_buf_.data(), len}, sm_now);
-        }
-    }
-
-    void tick(int64_t now_ns) override
-    {
-        auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-        handler_.tick(sm_now);
-    }
-
-    [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
-
-  private:
-    TappableRawnetContext context_{};
-    MsrpHandler<>& handler_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
-    std::array<uint8_t, 2048> payload_buf_{};
-};
 
 //
 // MAAP Network Handler
@@ -896,23 +717,6 @@ struct NanoAvbComponents
     std::array<uint8_t, statusbar::srp::MAX_ENTITY_STREAMS> listener_interfaces_{};  ///< see set_listener_stream_interface
     std::optional<uint16_t> acmp_arrival_{};                                         ///< see note_acmp_arrival
 };
-
-/// The MSRP participant's tables for an entity's components, at full capacity, with part of
-/// each reserved for this entity's own streams and their peers so other stations' attributes
-/// never refuse ours with attribute_table_full (docs/NANOAVB_ARCHITECTURE.md).
-[[nodiscard]] constexpr auto entity_msrp_config(size_t const talker_streams, size_t const listener_streams) noexcept
-    -> statusbar::srp::msrp::MsrpConfig
-{  // NOLINT(statusbar-block-statements): the MSRP table limits, field by field
-    using Limits = statusbar::srp::msrp::DefaultMsrpLimits;
-    statusbar::srp::msrp::MsrpConfig config{};
-    config.max_talker_advertise = Limits::max_talker_advertise;
-    config.max_talker_failed = Limits::max_talker_failed;
-    config.max_listeners = Limits::max_listeners;
-    config.reserved_talker_advertise = std::min(talker_streams + listener_streams, config.max_talker_advertise);
-    config.reserved_talker_failed = std::min(listener_streams, config.max_talker_failed);
-    config.reserved_listeners = std::min(talker_streams + listener_streams, config.max_listeners);
-    return config;
-}
 
 //
 // NanoAvbComponentsBuilder - Fluent builder for NanoAvbComponents
