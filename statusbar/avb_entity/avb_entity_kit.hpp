@@ -1536,9 +1536,9 @@ class AvbEntityKit
         uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) const -> bool;
     /// Stream @p index's identity (ACMP), VLAN and priority (the domain in force) into @p info.
     void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
-    /// Hand MSRP of AVB interface @p avb_interface the talker streams on it, once their addresses are final.
-    void advertise_talker_streams(uint16_t avb_interface, TimePoint time);
-    /// The same on each AVB interface whose streams are up (AvbEntityHost::streams_up).
+    /// The AccumulatedLatency every Talker Advertise declares, ns: none of the talker's own
+    /// (IEEE 802.1Q-2022 Clause 35.2.2.8.6); the bridges add theirs.
+    static constexpr uint32_t TALKER_ACCUMULATED_LATENCY_NS = 0;
     void advertise_talker_streams(TimePoint time);
     void withdraw_talker_streams(TimePoint time);
     /// One pass of update_talker_declarations over the talker streams.
