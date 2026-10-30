@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
@@ -46,6 +47,8 @@ inline constexpr unsigned stream_output_signal_presence_32_59_bit = 22;
 struct TalkerStreamStatus
 {
     bool milan{true};
+    /// The response form, which gives msrp_accumulated_latency its meaning.
+    atdecc::aem::StreamInfoLayout layout{atdecc::aem::StreamInfoLayout::milan_v1_2};
     /// Declaring its Talker Advertise.
     bool declaring{false};
     /// The Listener declaration registered for it (Ignore: none).
@@ -53,6 +56,9 @@ struct TalkerStreamStatus
     /// Milan v1.2 Section 5.4.2.10.2: an output's msrp_accumulated_latency is
     /// its presentation time offset.
     uint32_t presentation_offset_ns{2'000'000};
+    /// The AccumulatedLatency its Talker Advertise declares, ns: the IEEE 1722.1-2021
+    /// layout's msrp_accumulated_latency (Milan v1.3 Section 5.4.2.10.2).
+    uint32_t accumulated_latency_ns{0};
     /// Stopped by STOP_STREAMING: STREAMING_WAIT (IEEE 1722.1-2021 Table 7-145).
     bool stopped{false};
 };
@@ -110,10 +116,6 @@ inline void copy_talker_identity(TalkerStream const& stream, uint64_t const late
     bool const stopped,
     atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
-    using atdecc::aem::DESCRIPTOR_STREAM_OUTPUT;
-    namespace stream_info_flags = atdecc::aem::stream_info_flags;
-    using srp::msrp::ListenerDeclaration;
-
     auto const* stream = host.components().acmp_talker.get_stream(descriptor_index);
     if (stream == nullptr) {
         return false;
