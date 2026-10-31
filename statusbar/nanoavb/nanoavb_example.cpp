@@ -929,10 +929,17 @@ auto run_with_reactor(
     return run_loops(config, components, net_handlers, supervised, reactor, ptp_wake_count, *ctx_result);
 }
 
-// Add network handlers to reactor, and set up signal handlers for clean shutdown
-void prepare_reactor(statusbar::nanoavb::NanoAvbNetHandlers& net_handlers, statusbar::net::MessageReactor& reactor)
+// Add network handlers to reactor first (the callbacks reach the handlers it opens),
+// wire up the callbacks between components and handlers, set up signal handlers
+void prepare_reactor(
+    Config const& config,
+    statusbar::nanoavb::NanoAvbComponents& components,
+    statusbar::nanoavb::NanoAvbNetHandlers& net_handlers,
+    statusbar::net::MessageReactor& reactor)
 {
     net_handlers.add_to_reactor(reactor);
+    net_handlers.print_warnings(config.interface_name);
+    statusbar::nanoavb::setup_nanoavb_callbacks(components, net_handlers);
     statusbar::realtime::setup_shutdown_signal_handlers();
 }
 
@@ -947,7 +954,7 @@ auto run_supervised(
     // Create message reactor with shutdown flag and monotonic clock
     statusbar::itc::StopToken shutdown_flag{};
     statusbar::net::MessageReactor reactor{shutdown_flag, statusbar::net::monotonic_ns, 10};
-    prepare_reactor(net_handlers, reactor);
+    prepare_reactor(config, components, net_handlers, reactor);
     return run_with_reactor(config, components, net_handlers, supervised, reactor);
 }
 
@@ -961,10 +968,6 @@ auto run_example(Config& config) -> int
 
     // Create network handlers
     statusbar::nanoavb::NanoAvbNetHandlers net_handlers{config.interface_name, components};
-    net_handlers.print_warnings(config.interface_name);
-
-    // Wire up all callbacks between components and network handlers
-    statusbar::nanoavb::setup_nanoavb_callbacks(components, net_handlers);
     return run_supervised(config, components, net_handlers);
 }
 

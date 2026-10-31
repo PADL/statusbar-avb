@@ -912,39 +912,41 @@ class EntityMainLoop
 
     void watch_grandmaster()
     {
-        for (uint16_t i = 0; i < avb_interfaces_of(entity); ++i) {
-            if (auto* const handlers = entity_net_handlers(entity, i); handlers != nullptr) {
-                handlers->gptp_handler().set_callbacks(grandmaster_callbacks(i, handlers));
-            }
+        if (net_handlers != nullptr) {
+            net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
+                .grandmaster_id_changed =
+                    [&entity = entity](
+                        int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
+                        auto const id = grandmaster_id.span();
+                        logging::console().status(
+                            "gPTP: Grandmaster changed to {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} "
+                            "(priority1={}, priority2={})",
+                            id[0],
+                            id[1],
+                            id[2],
+                            id[3],
+                            id[4],
+                            id[5],
+                            id[6],
+                            id[7],
+                            announce.grandmaster_priority1.get(),
+                            announce.grandmaster_priority2.get());
+                        nanoavb::report_grandmaster(
+                            entity.components(),
+                            grandmaster_id,
+                            announce.header.domain_number.get(),
+                            std::chrono::steady_clock::now());
+                        auto const sm_now = std::chrono::steady_clock::now();
+                        entity.on_gptp_announce(sm_now, true);
+                    },
+                .grandmaster_lost =
+                    [&entity = entity, handlers = net_handlers](int64_t /*now_ns*/) {
+                        logging::console().status(
+                            "gPTP: Grandmaster lost ({})", logging::static_str(handlers->gptp_handler().grandmaster_lost_reason()));
+                        nanoavb::report_grandmaster(
+                            entity.components(), gptp::ClockIdentity{}, 0, std::chrono::steady_clock::now());
+                    }});
         }
-    }));
-
-    constexpr auto GPTP_LOCK_TIMEOUT = std::chrono::seconds{10};
-    auto last_state_change_time = std::chrono::steady_clock::now();
-    auto last_state = entity.state_string();
-    bool lock_timeout_reported = false;  // the gPTP watchdog fired in this stay in the state
-    auto last_telemetry_time = std::chrono::steady_clock::now();
-
-    if (net_handlers != nullptr) {
-        net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
-            .grandmaster_id_changed =
-                [&entity](int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
-                    std::string gm_str;
-                    gptp::format_to(std::back_inserter(gm_str), grandmaster_id);
-                    std::print(
-                        "gPTP: Grandmaster changed to {} (priority1={}, priority2={})\n",
-                        gm_str,
-                        announce.grandmaster_priority1.get(),
-                        announce.grandmaster_priority2.get());
-                    nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
-                    auto const sm_now = std::chrono::steady_clock::now();
-                    entity.on_gptp_announce(sm_now, true);
-                },
-            .grandmaster_lost =
-                [&entity](int64_t /*now_ns*/) {
-                    std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
-                    nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
-                }});
     }
 
     /// What AVB interface @p i's Announce handler (of @p handlers) tells: a grandmaster changed, logged and
