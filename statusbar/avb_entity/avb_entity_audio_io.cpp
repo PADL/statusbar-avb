@@ -231,6 +231,7 @@ AvbEntityAudioIO::AvbEntityAudioIO(
           udptun_.get(),
           mem_resource_}
 {
+    handler_.set_serial_number(config_.serial_number);
     start_tones();
 }
 
