@@ -570,7 +570,7 @@ class AvbEntityHost
     bool adp_held_{false};  ///< see hold_adp()
     bool adp_owed_{false};  ///< a Link Up under the hold holds the first ENTITY_AVAILABLE for release_adp()
 
-    /// Start the ADP advertiser, the failure logged.
+    /// The ADP advertiser told the link is up: it advertises after TMR_DELAY (Milan v1.2 Section 5.6.3.5.3).
     void start_adp(TimePoint time);
     /// At Down: ADP pauses when the link went down, and stops (ENTITY_DEPARTING) when it is up (stop_all).
     void leave_adp(TimePoint time);
