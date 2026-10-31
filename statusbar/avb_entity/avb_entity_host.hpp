@@ -668,11 +668,8 @@ class AvbEntityHost
     nanoavb::AtdeccLocalPort::Config local_atdecc_socket_{};  ///< see set_local_atdecc_socket
     bool running_{false};
 
-    // Each of AVB interface @p i:
-    /// Start the ADP advertiser, the failure logged.
-    void start_adp(uint16_t i, TimePoint time);
-    /// start_adp() on a Link Up: held for the talker addresses when hold_adp() asked for it.
-    void start_adp_under_hold(uint16_t i, TimePoint time);
+    /// The ADP advertiser told the link is up: it advertises after TMR_DELAY (Milan v1.2 Section 5.6.3.5.3).
+    void start_adp(TimePoint time);
     /// At Down: ADP pauses when the link went down, and stops (ENTITY_DEPARTING) when it is up (stop_all).
     void leave_adp(uint16_t i, TimePoint time);
     /// At Down: the gPTP, MVRP and MSRP state machines start again from the beginning.
