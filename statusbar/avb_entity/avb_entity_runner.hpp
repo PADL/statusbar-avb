@@ -645,44 +645,21 @@ class EntityMainLoop
                             gm_str,
                             announce.grandmaster_priority1.get(),
                             announce.grandmaster_priority2.get());
-                        nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
+                        nanoavb::report_grandmaster(
+                            entity.components(),
+                            grandmaster_id,
+                            announce.header.domain_number.get(),
+                            std::chrono::steady_clock::now());
                         auto const sm_now = std::chrono::steady_clock::now();
                         entity.on_gptp_announce(sm_now, true);
                     },
                 .grandmaster_lost =
                     [&entity = entity](int64_t /*now_ns*/) {
                         std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
-                        nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
+                        nanoavb::report_grandmaster(
+                            entity.components(), gptp::ClockIdentity{}, 0, std::chrono::steady_clock::now());
                     }});
         }
-    }));
-
-    constexpr auto GPTP_LOCK_TIMEOUT = std::chrono::seconds{10};
-    auto last_state_change_time = std::chrono::steady_clock::now();
-    auto last_state = entity.state_string();
-    bool lock_timeout_reported = false;  // the gPTP watchdog fired in this stay in the state
-    auto last_telemetry_time = std::chrono::steady_clock::now();
-
-    if (net_handlers != nullptr) {
-        net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
-            .grandmaster_id_changed =
-                [&entity](int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
-                    std::string gm_str;
-                    gptp::format_to(std::back_inserter(gm_str), grandmaster_id);
-                    std::print(
-                        "gPTP: Grandmaster changed to {} (priority1={}, priority2={})\n",
-                        gm_str,
-                        announce.grandmaster_priority1.get(),
-                        announce.grandmaster_priority2.get());
-                    nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
-                    auto const sm_now = std::chrono::steady_clock::now();
-                    entity.on_gptp_announce(sm_now, true);
-                },
-            .grandmaster_lost =
-                [&entity](int64_t /*now_ns*/) {
-                    std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
-                    nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
-                }});
     }
 
     // Drain the entity's SPSC log channels (ctl = reactor thread, media = RT
