@@ -13,8 +13,10 @@
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
+#include "statusbar/avb_entity/avb_entity_audio_mappings_file.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
+#include "statusbar/avb_entity/avb_entity_milan_settings_file.hpp"
 #include "statusbar/avb_entity/avb_entity_shaper.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
@@ -3245,6 +3247,33 @@ auto mapping(uint16_t const stream_ch, uint16_t const cluster) -> nanoavb::Dynam
     return {.stream_index = 0, .stream_channel = stream_ch, .cluster_offset = cluster, .cluster_channel = 0};
 }
 
+/// A copy of the mappings in force on STREAM_PORT_INPUT 0, or STREAM_PORT_OUTPUT 0.
+auto held_input(AvbEntityKit const& kit) -> std::vector<nanoavb::DynamicAudioMapping>
+{
+    auto const held = kit.audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0);
+    return {held.begin(), held.end()};
+}
+auto held_output(AvbEntityKit const& kit) -> std::vector<nanoavb::DynamicAudioMapping>
+{
+    auto const held = kit.audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT, 0);
+    return {held.begin(), held.end()};
+}
+
+/// The mappings the audio-mappings file beside the persistent state @p path keeps for
+/// STREAM_PORT_INPUT 0; nullopt when there is no file or it does not name the port.
+auto saved_input_mappings(std::string const& path) -> std::optional<std::vector<nanoavb::DynamicAudioMapping>>
+{
+    auto const saved =
+        load_audio_mappings((std::filesystem::path{path}.parent_path() / entity_state_file::AUDIO_MAPPINGS).string());
+    if (!saved) {
+        return std::nullopt;
+    }
+    auto const port = std::ranges::find_if(*saved, [](SavedPortMappings const& p) {
+        return p.port_type == atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT && p.port_index == 0;
+    });
+    return port != saved->end() ? std::optional{port->mappings} : std::nullopt;
+}
+
 }  // namespace
 
 // Milan v1.2 Section 5.3.13: every kept name is settable, notified, saved,
@@ -3615,10 +3644,11 @@ TEST(avb_entity_kit_mixed_rates, a_dynamic_output_identity_follows_the_rate)
     EXPECT_TRUE((output_map(m) == std::pair{atdecc::AEM_STATUS_SUCCESS, uint16_t{4}}));
 }
 
-// A static output map names its stream: no format at another rate while it does
+// A static output map names its stream: no format at another rate while it does (the default)
 TEST(avb_entity_kit_mixed_rates, a_static_output_map_keeps_the_unit_rate)
 {
     RateKit m{{}, 0x79, true};
+    EXPECT_FALSE(m.kit.output_mappings_across_rates());
     EXPECT_TRUE(m.start_ready());
     EXPECT_FALSE(m.kit.has_dynamic_output_map(0));
     EXPECT_EQ(
@@ -3626,6 +3656,94 @@ TEST(avb_entity_kit_mixed_rates, a_static_output_map_keeps_the_unit_rate)
         atdecc::AEM_STATUS_BAD_ARGUMENTS);
     EXPECT_TRUE(m.formats.empty());
     EXPECT_TRUE((output_map(m) == std::pair{atdecc::AEM_STATUS_NOT_SUPPORTED, uint16_t{0}}));  // its AUDIO_MAP says it
+}
+
+// Opted out of Milan v1.2 Section 5.4.2.27's rate should: an output under a static identity
+// map accepts a listed format at another rate, still mapped; its channels still bound it (Section 5.4.2.7)
+TEST(avb_entity_kit_mixed_rates, a_static_output_map_holds_across_rates_when_opted_in)
+{
+    RateKit m{{}, 0x7A, true};
+    m.kit.set_output_mappings_across_rates(true);
+    EXPECT_TRUE(m.kit.output_mappings_across_rates());
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_EQ(
+        m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, INT24_8CH_96K)),
+        atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(m.formats.size() == 1 && m.formats.back().fields.sample_rate_hz == 96000U);
+    EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), INT24_8CH_96K);
+    EXPECT_EQ(m.kit.output_static_map_channels(0), uint16_t{8});
+    EXPECT_EQ(m.kit.sample_rate(), 48000U);
+    EXPECT_TRUE((output_map(m) == std::pair{atdecc::AEM_STATUS_NOT_SUPPORTED, uint16_t{0}}));
+    EXPECT_EQ(
+        m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(96000, 2))),
+        atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(
+        m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, INT24_8CH_48K)),
+        atdecc::AEM_STATUS_SUCCESS);
+}
+
+// Opted out, an output's saved 96 kHz format is restored under its static map after a restart;
+// a kit that follows the should refuses it at restore and keeps the model's format
+TEST(avb_entity_kit_mixed_rates, a_saved_off_rate_output_format_is_restored_when_opted_in)
+{
+    auto const dir = state_dir("mixed-output-restore");
+    auto const path = (dir / "avb-state.toml").string();
+    {
+        RateKit m{path, 0x7D, true};
+        m.kit.set_output_mappings_across_rates(true);
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_EQ(
+            m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, INT24_8CH_96K)),
+            atdecc::AEM_STATUS_SUCCESS);
+        auto const saved = load_persistent_state(path, 0, {}).state;
+        EXPECT_TRUE(saved.stream_formats.size() == 1 && saved.stream_formats[0].format == INT24_8CH_96K);
+    }
+    {
+        RateKit m{path, 0x7D, true};
+        m.kit.set_output_mappings_across_rates(true);
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), INT24_8CH_96K);
+        EXPECT_EQ(m.kit.talker().slot_for(0)->spec.format.sample_rate_hz, 96000U);
+        EXPECT_EQ(m.kit.output_static_map_channels(0), uint16_t{8});
+        EXPECT_EQ(m.kit.sample_rate(), 48000U);
+    }
+    {
+        RateKit m{path, 0x7D, true};
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), INT24_8CH_48K);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// Opted out, a dynamic output port keeps the kit's identity at another rate: nothing removed or told
+TEST(avb_entity_kit_mixed_rates, a_dynamic_output_identity_holds_across_rates_when_opted_in)
+{
+    RateKit m{{}, 0x7B, false, true};
+    m.kit.set_output_mappings_across_rates(true);
+    EXPECT_TRUE(m.start_ready());
+    register_other_controller(m);
+    EXPECT_EQ(
+        m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, INT24_8CH_96K)),
+        atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(unsolicited(m.aem, atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS).empty());
+    EXPECT_EQ(held_output(m.kit).size(), size_t{8});
+    EXPECT_TRUE(std::ranges::equal(held_output(m.kit), m.kit.default_output_mappings(0)));
+    EXPECT_TRUE((output_map(m) == std::pair{atdecc::AEM_STATUS_SUCCESS, uint16_t{8}}));
+}
+
+// The switch covers outputs only: a mapped input still keeps the unit's rate
+TEST(avb_entity_kit_mixed_rates, a_mapped_input_keeps_the_unit_rate_when_outputs_opt_in)
+{
+    RateKit m{{}, 0x7C, true};
+    m.kit.set_output_mappings_across_rates(true);
+    m.kit.set_on_audio_mappings_changed(
+        [](uint16_t, uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_SUCCESS; });
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_EQ(held_input(m.kit).size(), size_t{8});
+    EXPECT_EQ(
+        m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_INPUT, 0, INT24_8CH_96K)),
+        atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_TRUE(m.formats.empty());
 }
 
 // --- An audio stream's kind (AAF, AM824) ---------------------------------------
