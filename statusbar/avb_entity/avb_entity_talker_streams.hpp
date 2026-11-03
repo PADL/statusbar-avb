@@ -47,8 +47,7 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
-#include <utility>
-#include <vector>
+#include <system_error>
 
 namespace statusbar::avb_entity {
 
