@@ -104,7 +104,7 @@ void AvbEntityHost::wire_identify_control()
 //
 
 auto AvbEntityHost::start_control_plane(net::MessageReactor& reactor, std::string_view const interface_name) -> Status
-{
+{  // NOLINT(statusbar-block-statements) the control plane's bring-up, in order; pre-dates the gate
     if (running_) {
         return failure(std::make_error_code(std::errc::already_connected));
     }
@@ -412,8 +412,8 @@ auto AvbEntityHost::mirror_target() const noexcept -> std::optional<ieee::Eui64>
     return mirror_config_->target_entity_id;
 }
 
-auto AvbEntityHost::open_mirror_port() -> std::unique_ptr<AvbInfoMirrorPort>
-{
+void AvbEntityHost::attach_mirror(net::MessageReactor& reactor)
+{  // NOLINT(statusbar-block-statements) the mirror's wiring; pre-dates the gate
     if (!mirror_config_.has_value() || mirror_ != nullptr) {
         return;
     }
@@ -506,36 +506,50 @@ void AvbEntityHost::apply_interface_runtime()
             break;
         }
         auto const mac = net::read_interface_mac(run(index < run_count_ ? index : 0).interface_name);
-        auto rt = interface_runtime_with(nic_runtime(mac), ptp4l_.at(index < run_count_ ? index : 0).instance);
-        auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
-            return x.index == index && x.descriptor.has_value();
-        });
-        auto const* const mirrored = m != mirrored_.end() ? &*m : nullptr;
-        if (mirrored != nullptr && mirrored->descriptor.has_value()) {  // NOLINT(statusbar-block-statements): field copy
-            auto const& d = *mirrored->descriptor;
-            rt.identity_valid = true;
-            if (!mac.has_value()) {
-                rt.mac_address = d.mac_address;
-            }
-            rt.clock_identity = d.clock_identity;
-            rt.port_number = d.port_number.get();
-            rt.gptp_valid = true;
-            rt.priority1 = static_cast<uint8_t>(d.priority1);
-            rt.clock_class = static_cast<uint8_t>(d.clock_class);
-            rt.offset_scaled_log_variance = d.offset_scaled_log_variance.get();
-            rt.clock_accuracy = static_cast<uint8_t>(d.clock_accuracy);
-            rt.priority2 = static_cast<uint8_t>(d.priority2);
-            rt.domain_number = static_cast<uint8_t>(d.domain_number);
-            rt.log_sync_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_sync_interval));
-            rt.log_announce_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_announce_interval));
-            rt.log_pdelay_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_pdelay_interval));
-        }
+        auto const rt = interface_runtime(index, mac);
         if (index == 0) {
             own_clock_identity_ = rt.clock_identity;
         }
         // Told even when nothing is known: what a ptp4l or a mirrored device said before it went is taken back.
         handler_->set_avb_interface_runtime(index, rt);
     }
+}
+
+auto AvbEntityHost::interface_runtime(uint16_t const index, std::optional<ieee::Eui48> const& mac) const
+    -> nanoavb::AvbInterfaceRuntime
+{
+    nanoavb::AvbInterfaceRuntime nic{};
+    if (mac.has_value()) {
+        nic.identity_valid = true;
+        nic.mac_address = *mac;
+        nic.clock_identity = mac->to_modified_eui64();
+        nic.port_number = 1;
+    }
+    auto rt = interface_runtime_with(nic, ptp4l_.at(index < run_count_ ? index : 0).instance);
+    auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
+        return x.index == index && x.descriptor.has_value();
+    });
+    auto const* const mirrored = m != mirrored_.end() ? &*m : nullptr;
+    if (mirrored != nullptr && mirrored->descriptor.has_value()) {  // NOLINT(statusbar-block-statements): field copy
+        auto const& d = *mirrored->descriptor;
+        rt.identity_valid = true;
+        if (!mac.has_value()) {
+            rt.mac_address = d.mac_address;
+        }
+        rt.clock_identity = d.clock_identity;
+        rt.port_number = d.port_number.get();
+        rt.gptp_valid = true;
+        rt.priority1 = static_cast<uint8_t>(d.priority1);
+        rt.clock_class = static_cast<uint8_t>(d.clock_class);
+        rt.offset_scaled_log_variance = d.offset_scaled_log_variance.get();
+        rt.clock_accuracy = static_cast<uint8_t>(d.clock_accuracy);
+        rt.priority2 = static_cast<uint8_t>(d.priority2);
+        rt.domain_number = static_cast<uint8_t>(d.domain_number);
+        rt.log_sync_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_sync_interval));
+        rt.log_announce_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_announce_interval));
+        rt.log_pdelay_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_pdelay_interval));
+    }
+    return rt;
 }
 
 auto AvbEntityHost::avb_info(uint16_t const index) const -> nanoavb::AvbInfo

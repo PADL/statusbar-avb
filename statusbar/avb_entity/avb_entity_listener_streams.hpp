@@ -435,9 +435,59 @@ struct ListenerStreams
     /// its LATE/EARLY classification and its own consumers are given. Reactor/RX thread.
     void on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns);
 
-    /// on_stream_rx_frame() told the receive time as avtp::Nanoseconds, a count
-    /// on the stream timeline that is never below zero.
-    void on_stream_rx_frame(std::span<uint8_t const> frame, avtp::Nanoseconds now);
+    /// The stream kind @p frame's AVTP subtype carries (other: none a listener receives).
+    [[nodiscard]] static auto subtype_kind(std::span<uint8_t const> frame) noexcept -> StreamKind;
+    /// The slot @p frame is for: its kind and its connected stream_id; nullptr when none.
+    [[nodiscard]] auto rx_slot_for(std::span<uint8_t const> frame) -> ListenerStreamSlot*;
+    /// One AM824, AAF or CRF frame into @p slot (held under its guard): checked, delivered, counted.
+    void receive_am824(ListenerStreamSlot& slot, std::span<uint8_t const> frame, int64_t gptp_now_ns);
+    void receive_aaf(ListenerStreamSlot& slot, std::span<uint8_t const> frame, int64_t gptp_now_ns);
+    void receive_crf(ListenerStreamSlot& slot, std::span<uint8_t const> frame, int64_t gptp_now_ns);
+    /// An accepted packet's audio to the timed sink raw, or decoded to the slot's consumer: its samples per channel.
+    [[nodiscard]] auto deliver_am824(
+        ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, int64_t gptp_now_ns) -> uint64_t;
+    [[nodiscard]] auto deliver_aaf(
+        ListenerStreamSlot& slot, avtp::AafPdu const& pdu, std::span<uint8_t const> audio, int64_t gptp_now_ns) -> uint64_t;
+    /// The float decode to the slot's consumer, then the timed sink: the samples per channel.
+    [[nodiscard]] auto decode_am824(
+        ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, int64_t gptp_now_ns) -> uint64_t;
+    [[nodiscard]] auto decode_aaf(
+        ListenerStreamSlot& slot,
+        avtp::AafStreamInputContext& ctx,
+        avtp::AafPdu const& pdu,
+        std::span<uint8_t const> audio,
+        int64_t gptp_now_ns) -> uint64_t;
+    /// An accepted audio packet counted.
+    static void count_received(ListenerStreamSlot& slot, uint64_t samples);
+    /// The decode of decode_am824() and decode_aaf() with the channels handed on as @p sources say:
+    /// the samples per channel, and @p pts_first set to the packet's presentation time.
+    [[nodiscard]] static auto decode_routed_am824(
+        ListenerStreamSlot& slot,
+        avtp::Am824StreamInputContext& ctx,
+        avtp::Am824Pdu const& pdu,
+        std::span<uint8_t const> audio,
+        int64_t gptp_now_ns,
+        InputChannelSources const& sources,
+        uint64_t& pts_first) -> uint64_t;
+    [[nodiscard]] static auto decode_routed_aaf(
+        ListenerStreamSlot& slot,
+        avtp::AafStreamInputContext& ctx,
+        avtp::AafPdu const& pdu,
+        std::span<uint8_t const> audio,
+        int64_t gptp_now_ns,
+        InputChannelSources const& sources,
+        uint64_t& pts_first) -> uint64_t;
+    /// The accepted AM824 audio to the raw sink, by the input's channel table when it has one.
+    void offer_am824_to_sink(ListenerStreamSlot const& slot, std::span<uint8_t const> audio);
+    /// @p audio, frames of @p carried samples each as long as @p silence, to the raw sink as
+    /// frames of the slot's opened width by @p sources.
+    void offer_routed_to_sink(
+        ListenerStreamSlot const& slot,
+        StreamAudioFormat format,
+        std::span<uint8_t const> audio,
+        uint16_t carried,
+        std::span<uint8_t const> silence,
+        InputChannelSources const& sources);
 
     /// True if @p frame belongs to the stream currently connected to STREAM_INPUT
     /// @p stream_index: the slot's published connection is set and the
@@ -478,10 +528,6 @@ struct ListenerStreams
     /// consumer if it moved the anchor: the samples it carried. RX thread.
     [[nodiscard]] auto take_am824_audio(
         ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds now) -> uint64_t;
-
-    /// The slot a received frame belongs to (its kind matches the AVTP subtype and
-    /// its stream_id the stream connected to that input), or nullptr.
-    [[nodiscard]] auto find_slot_for_frame(std::span<uint8_t const> frame) -> ListenerStreamSlot*;
 
     /// Update STREAM_INPUT counters for one received packet (delegates to the pure,
     /// unit-tested tally_stream_input_packet). See the entity-level doc for ts_sparse.
