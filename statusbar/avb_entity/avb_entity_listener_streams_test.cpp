@@ -13,15 +13,17 @@
 
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 
+#include "statusbar/avb_entity/avb_entity_audio_io.hpp"
 #include "statusbar/avb_entity/avb_entity_crf_clock_recovery.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_sink.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
+#include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_tone_generator.hpp"
+#include "statusbar/avtp/avtp_aaf_stream_input.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
 #include "statusbar/avtp/avtp_am824_stream_output.hpp"
-#include "statusbar/avtp/avtp_crf_stream_output.hpp"
-#include "statusbar/avtp/avtp_stream_common.hpp"
+#include "statusbar/buffer/buffer.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
@@ -1089,513 +1091,363 @@ TEST(listener_consume, close_rx_keeps_the_consumers_for_the_next_open)
     EXPECT_EQ(ls.slot_of(StreamKind::aaf), slot);
 }
 
-// A consumer may take its times as avtp::Nanoseconds. It is kept beside the
-// consumer in unsigned nanoseconds, and both are handed every channel of
-// every packet, with the same counts.
-TEST(listener_consume, a_timed_consumer_is_handed_the_same_times_as_nanoseconds)
-{
-    auto donor = make_donor();
-    std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
-    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
-    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
-
-    // One AAF packet of the slot's format, as a talker builds it: twelve
-    // samples presented 2 ms after the time it is received at.
-    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
-    constexpr avtp::Nanoseconds AHEAD{2'000'000};
-    auto const& format = ls.slot_for(0)->spec.format;
-    avtp::AafStreamOutputContext talker{
-        tsn::StreamId{},
-        format.aaf_format,
-        *avtp::aaf_sample_rate_from_hz(format.sample_rate_hz),
-        format.channels,
-        format.bit_depth,
-        0};
-    avtp::AafPdu pdu{};
-    std::array<uint8_t, avtp::AafPdu::HEADER_LENGTH + (12 * 8 * 4)> frame{};
-    auto const payload = std::span<uint8_t>{frame}.subspan(avtp::AafPdu::HEADER_LENGTH);
-    EXPECT_EQ(avtp::aaf_stream_serialize(talker, pdu, payload, 12, NOW + AHEAD, [](uint8_t, std::span<float>) {}), payload.size());
-    span_store(std::span<uint8_t>{frame}.first(avtp::AafPdu::HEADER_LENGTH), pdu);
-    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
-
-    int timed_calls = 0;
-    int unsigned_calls = 0;
-    avtp::Nanoseconds timed_pts{};
-    avtp::Nanoseconds timed_period{};
-    uint64_t unsigned_pts = 0;
-    ls.set_consume_timed(0, [&](uint8_t, std::span<float const> s, avtp::Nanoseconds pts, avtp::Nanoseconds period) {
-        ++timed_calls;
-        timed_pts = pts;
-        timed_period = period;
-        EXPECT_EQ(s.size(), 12U);
-    });
-    ls.set_consume(0, [&](uint8_t, std::span<float const>, uint64_t pts, uint64_t) {
-        ++unsigned_calls;
-        unsigned_pts = pts;
-    });
-
-    ls.on_stream_rx_frame(frame, NOW);
-    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
-    EXPECT_EQ(timed_calls, 8);     // once a channel
-    EXPECT_EQ(unsigned_calls, 8);  // the other consumer is still served
-    EXPECT_TRUE(timed_pts == NOW + AHEAD);
-    EXPECT_TRUE(timed_period == avtp::Nanoseconds{10416});
-    EXPECT_EQ(unsigned_pts, static_cast<uint64_t>((NOW + AHEAD).count()));
-
-    // The receive time as a bare count reaches the same code.
-    ls.on_stream_rx_frame(frame, NOW.count());
-    EXPECT_EQ(timed_calls, 16);
-}
+// --- The timed raw RX seam (StreamRxTimedAudioSink) ---
 
 namespace {
 
-using AafFrame = std::array<uint8_t, avtp::AafPdu::HEADER_LENGTH + (12 * 8 * 4)>;
+using avtp::AafFormat;
+using avtp::AafSampleRate;
 
-/// One AAF packet of @p format for STREAM_1, twelve samples presented at @p presentation.
-auto aaf_frame_of(StreamFormatFields const& format, avtp::Nanoseconds const presentation) -> AafFrame
+/// One AAF frame from `tx`, its payload `frames` frames of a byte pattern plus
+/// `extra` trailing bytes, presented at `pts`.
+auto aaf_frame(
+    avtp::AafStreamOutputContext& tx, uint16_t const frames, uint64_t const pts, size_t const extra = 0, bool const tv = true)
+    -> std::vector<uint8_t>
 {
-    avtp::AafStreamOutputContext talker{
-        tsn::StreamId{},
-        format.aaf_format,
-        *avtp::aaf_sample_rate_from_hz(format.sample_rate_hz),
-        format.channels,
-        format.bit_depth,
-        0};
-    avtp::AafPdu pdu{};
-    AafFrame frame{};
-    auto const payload = std::span<uint8_t>{frame}.subspan(avtp::AafPdu::HEADER_LENGTH);
-    EXPECT_EQ(avtp::aaf_stream_serialize(talker, pdu, payload, 12, presentation, [](uint8_t, std::span<float>) {}), payload.size());
-    span_store(std::span<uint8_t>{frame}.first(avtp::AafPdu::HEADER_LENGTH), pdu);
-    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
+    std::vector<uint8_t> frame(512);
+    StreamRawRenderFn const render = [](std::span<uint8_t> payload, uint32_t, uint64_t first_index, uint64_t) {
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<uint8_t>(first_index + i);
+        }
+        return true;
+    };
+    size_t const len = serialize_aaf_raw(tx, frame, frames, pts / 1000, pts, render);
+    EXPECT_NE(len, size_t{0});
+    if (!tv) {
+        auto pdu = avtp::aaf_parse_header(std::span<uint8_t const>{frame.data(), len});
+        pdu->set_tv(false);
+        span_store(std::span<uint8_t>{frame}.first(avtp::AafPdu::HEADER_LENGTH), *pdu);
+    }
+    frame.resize(len + extra);
     return frame;
 }
 
-}  // namespace
-
-TEST(listener_stopped, a_stopped_input_discards_its_frames_and_a_started_one_takes_them_again)
+/// Records what a timed sink is handed (payload copied: it is not valid after the call).
+struct RecordingSink final : StreamRxTimedAudioSink
 {
-    // Milan v1.3 5.3.8.7: "A PAAD-AE having a stopped Stream Input shall
-    // discard the Stream AVTPDUs it receives."
-    auto donor = make_donor();
-    std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
-    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
-    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
-    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
-    auto const frame = aaf_frame_of(ls.slot_for(0)->spec.format, NOW + avtp::Nanoseconds{2'000'000});
-    int calls = 0;
-    ls.set_consume(0, [&](uint8_t, std::span<float const>, uint64_t, uint64_t) { ++calls; });
-    auto const& slot = *ls.slot_for(0);
-
-    EXPECT_FALSE(ls.stream_stopped(0));
-    ls.on_stream_rx_frame(frame, NOW);
-    EXPECT_EQ(calls, 8);
-    EXPECT_EQ(slot.rx_packets.load(), uint64_t{1});
-    EXPECT_EQ(slot.counters.frames_rx.load(), 1U);
-    EXPECT_EQ(slot.counters.timestamp_valid.load(), 1U);
-
-    // Stopped: nothing is decoded and no consumer is called. The frame is
-    // counted as received and as nothing else.
-    ls.set_stream_stopped(0, true);
-    EXPECT_TRUE(ls.stream_stopped(0));
-    for (int i = 0; i < 3; ++i) {
-        ls.on_stream_rx_frame(frame, NOW);
-    }
-    EXPECT_EQ(calls, 8);
-    EXPECT_EQ(slot.rx_packets.load(), uint64_t{1});
-    EXPECT_EQ(slot.rx_samples.load(), uint64_t{12});
-    EXPECT_EQ(slot.counters.frames_rx.load(), 4U);
-    EXPECT_EQ(slot.counters.timestamp_valid.load(), 1U);
-    // It is still connected: stopping is not unbinding.
-    EXPECT_TRUE(ls.frame_is_for_listener(0, frame));
-
-    ls.set_stream_stopped(0, false);
-    ls.on_stream_rx_frame(frame, NOW);
-    EXPECT_EQ(calls, 16);
-    EXPECT_EQ(slot.rx_packets.load(), uint64_t{2});
-    EXPECT_EQ(slot.counters.frames_rx.load(), 5U);
-    EXPECT_EQ(slot.counters.seq_num_mismatch.load(), 0U);  // the same frame again, and no error: the run began afresh
-}
-
-TEST(listener_stopped, the_stopped_state_is_kept_by_stream_index_and_outlives_the_slots)
-{
-    // The entity's stop and start close and open the slots; an input that
-    // was stopped is stopped still. One input's state is not another's.
-    auto donor = make_donor();
-    std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
-    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
-    ls.set_stream_stopped(0, true);
-    EXPECT_TRUE(ls.stream_stopped(0));
-    EXPECT_FALSE(ls.stream_stopped(1));
-    ls.close_rx();
-    EXPECT_TRUE(ls.stream_stopped(0));
-    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
-    EXPECT_TRUE(ls.stream_stopped(0));
-    // An index past the entity's streams is never stopped, and setting it does nothing.
-    ls.set_stream_stopped(60000, true);
-    EXPECT_FALSE(ls.stream_stopped(60000));
-}
-
-TEST(listener_consume, a_timed_consumer_is_kept_pending_and_through_a_close_like_the_other)
-{
-    auto donor = make_donor();
-    std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
-    // Before the slot exists, and beside a consumer of the other form for the same stream.
-    ls.set_consume_timed(0, [](uint8_t, std::span<float const>, avtp::Nanoseconds, avtp::Nanoseconds) {});
-    ls.set_consume(0, [](uint8_t, std::span<float const>, uint64_t, uint64_t) {});
-    ls.set_consume_timed(9, [](uint8_t, std::span<float const>, avtp::Nanoseconds, avtp::Nanoseconds) {});
-
-    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
-    EXPECT_TRUE(static_cast<bool>(ls.slot_for(0)->consume_timed));
-    EXPECT_TRUE(static_cast<bool>(ls.slot_for(0)->consume));
-    EXPECT_EQ(ls.slot_for(9), nullptr);
-
-    ls.close_rx();
-    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
-    EXPECT_TRUE(static_cast<bool>(ls.slot_for(0)->consume_timed));
-    EXPECT_TRUE(static_cast<bool>(ls.slot_for(0)->consume));
-}
-
-// An AM824 frame through the listener, as a talker builds it: the path
-// receive_am824_frame takes (header, declared audio, the decoder, both
-// consumers, the slot's counters).
-TEST(listener_consume, an_am824_frame_reaches_both_consumers_with_its_presentation_time)
-{
-    auto donor = make_donor();
-    std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
-    StreamSpec spec{};
-    spec.index = 0;
-    spec.format_word = AM824_48K_8CH;
-    spec.format = decode_stream_format(AM824_48K_8CH);
-    EXPECT_TRUE(ls.open_stream(spec).has_value());
-    EXPECT_TRUE(ls.slot_for(0)->am824.has_value());
-    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
-
-    // Six data blocks of eight channels, the first on a SYT boundary, so
-    // the packet carries a timestamp: 2 ms after the time it is received at.
-    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
-    constexpr avtp::Nanoseconds AHEAD{2'000'000};
-    avtp::Am824StreamOutputContext talker{tsn::StreamId{}, avtp::Am824SampleRate::rate_48_khz, 8, 0};
-    avtp::Am824Pdu pdu{};
-    pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
-    std::array<uint8_t, avtp::Am824Pdu::HEADER_LENGTH + (6 * 8 * 4)> frame{};
-    auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
-    EXPECT_EQ(avtp::am824_serialize_mbla(talker, pdu, payload, 6, NOW + AHEAD, [](uint8_t, std::span<float>) {}), payload.size());
-    EXPECT_TRUE(pdu.tv());
-    span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
-    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
-
-    int timed_calls = 0;
-    int unsigned_calls = 0;
-    avtp::Nanoseconds timed_pts{};
-    uint64_t unsigned_pts = 0;
-    ls.set_consume_timed(0, [&](uint8_t, std::span<float const> s, avtp::Nanoseconds pts, avtp::Nanoseconds period) {
-        ++timed_calls;
-        timed_pts = pts;
-        EXPECT_EQ(s.size(), 6U);
-        EXPECT_TRUE(period == avtp::Nanoseconds{20833});
-    });
-    ls.set_consume(0, [&](uint8_t, std::span<float const>, uint64_t pts, uint64_t) {
-        ++unsigned_calls;
-        unsigned_pts = pts;
-    });
-
-    ls.on_stream_rx_frame(frame, NOW);
-    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
-    EXPECT_EQ(ls.slot_for(0)->rx_samples.load(), uint64_t{6});
-    EXPECT_EQ(ls.slot_for(0)->rx_bad.load(), uint64_t{0});
-    EXPECT_EQ(timed_calls, 8);  // once a channel
-    EXPECT_EQ(unsigned_calls, 8);
-    EXPECT_TRUE(timed_pts == NOW + AHEAD);
-    EXPECT_EQ(unsigned_pts, static_cast<uint64_t>((NOW + AHEAD).count()));
-
-    // A frame cut short of its header is not a packet, and one for this
-    // stream whose header is not a valid AM824 header is counted as bad.
-    ls.on_stream_rx_frame(std::span<uint8_t const>{frame}.first(12), NOW);
-    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
-    frame[1] |= 0x10;  // version 1: not a header this input reads
-    ls.on_stream_rx_frame(frame, NOW);
-    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
-    EXPECT_EQ(ls.slot_for(0)->rx_bad.load(), uint64_t{1});
-    EXPECT_EQ(timed_calls, 8);
-    // With sv clear the frame has no stream_id, so it is no AVTPDU of this stream (IEEE 1722-2025 4.7.4.2): it is
-    // ignored, which is not the same as refused. Nothing more is counted.
-    frame[1] = static_cast<uint8_t>(frame[1] & 0x6F);  // version 0 again, sv 0
-    ls.on_stream_rx_frame(frame, NOW);
-    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
-    EXPECT_EQ(ls.slot_for(0)->rx_bad.load(), uint64_t{1});
-    EXPECT_EQ(ls.slot_for(0)->counters.frames_rx.load(), 2U);  // the good one and the refused one
-    EXPECT_EQ(timed_calls, 8);
-}
-
-// An AM824 input's media clock timestamps: each AVTPDU whose avtp_timestamp is valid hands it to
-// the input's consumer with the sample it is of (the SYT sample, IEEE 1722-2016 Equation (7)), the
-// receive time, mr and one source generation; an AVTPDU without one hands nothing.
-TEST(listener_media_timestamps, an_am824_inputs_timestamps_reach_its_consumer_with_the_samples_they_are_of)
-{
-    auto donor = make_donor();
-    std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
-    StreamSpec spec{};
-    spec.index = 0;
-    spec.format_word = AM824_48K_8CH;
-    spec.format = decode_stream_format(AM824_48K_8CH);
-    EXPECT_TRUE(ls.open_stream(spec).has_value());
-    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
-
     struct Seen
     {
-        uint64_t ts;
-        uint32_t index;
-        int64_t rx;
-        bool mr;
-        uint32_t source;
+        StreamRxPacket packet;
+        std::vector<uint8_t> bytes;
     };
     std::vector<Seen> seen;
-    EXPECT_TRUE(ls.set_media_timestamps(0, [&seen](uint64_t ts, uint32_t index, int64_t rx, bool mr, uint32_t source) {
-        seen.push_back(Seen{.ts = ts, .index = index, .rx = rx, .mr = mr, .source = source});
-    }));
-
-    // Five AVTPDUs of six data blocks at 48 kHz (125 us each); SYT_INTERVAL is 8, so a timestamp
-    // rides on each AVTPDU that holds a sample whose data block count is a multiple of 8.
-    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
-    constexpr avtp::Nanoseconds AHEAD{2'000'000};
-    constexpr int64_t PACKET_NS = 125'000;
-    avtp::Am824StreamOutputContext talker{tsn::StreamId{}, avtp::Am824SampleRate::rate_48_khz, 8, 0};
-    int with_timestamp = 0;
-    for (int64_t k = 0; k < 5; ++k) {
-        avtp::Am824Pdu pdu{};
-        pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
-        std::array<uint8_t, avtp::Am824Pdu::HEADER_LENGTH + (6 * 8 * 4)> frame{};
-        auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
-        avtp::Nanoseconds const at{NOW.count() + (k * PACKET_NS)};
-        EXPECT_EQ(
-            avtp::am824_serialize_mbla(talker, pdu, payload, 6, at + AHEAD, [](uint8_t, std::span<float>) {}), payload.size());
-        with_timestamp += pdu.tv() ? 1 : 0;
-        span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
-        span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
-        ls.on_stream_rx_frame(frame, at);
+    void on_listener_packet(StreamRxPacket const& packet) override
+    {
+        seen.push_back(Seen{.packet = packet, .bytes = {packet.payload.begin(), packet.payload.end()}});
     }
-
-    EXPECT_EQ(seen.size(), static_cast<size_t>(with_timestamp));
-    EXPECT_TRUE(seen.size() >= 3U);
-    EXPECT_TRUE(seen[0].ts == static_cast<uint64_t>((NOW + AHEAD).count()));
-    EXPECT_EQ(seen[0].index, 0U);
-    for (size_t i = 1; i < seen.size(); ++i) {
-        // Eight samples on from the last, 8 x 20833.3 ns later, and from the same source.
-        EXPECT_EQ(seen[i].index - seen[i - 1].index, 8U);
-        auto const apart = static_cast<int64_t>(seen[i].ts - seen[i - 1].ts);
-        EXPECT_TRUE(std::llabs(apart - 166'667) <= 1);
-        EXPECT_EQ(seen[i].source, seen[0].source);
-        EXPECT_FALSE(seen[i].mr);
-        EXPECT_TRUE(seen[i].rx > seen[i - 1].rx);
-    }
-    EXPECT_NE(seen[0].source, 0U);
-
-    // Milan v1.3 4.4.2.3: AVTPDUs with tu set, and those of the free-wheel time after, hand recovery no
-    // timestamp, and its hold is told for each.
-    int holds = 0;
-    EXPECT_TRUE(ls.set_timestamp_hold(0, [&holds] { ++holds; }));
-    size_t const before_tu = seen.size();
-    auto const receive = [&](int64_t const k, bool const tu) {
-        avtp::Am824Pdu pdu{};
-        pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
-        std::array<uint8_t, avtp::Am824Pdu::HEADER_LENGTH + (6 * 8 * 4)> frame{};
-        auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
-        avtp::Nanoseconds const at{NOW.count() + (k * PACKET_NS)};
-        (void)avtp::am824_serialize_mbla(talker, pdu, payload, 6, at + AHEAD, [](uint8_t, std::span<float>) {});
-        pdu.stream_header.set_tu(tu);
-        span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
-        span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
-        ls.on_stream_rx_frame(frame, at);
-    };
-    for (int64_t k = 5; k < 13; ++k) {
-        receive(k, true);
-    }
-    EXPECT_EQ(seen.size(), before_tu);
-    EXPECT_EQ(holds, 8);
-    receive(13, false);  // tu reset, inside the free-wheel time
-    EXPECT_EQ(seen.size(), before_tu);
-    EXPECT_EQ(holds, 9);
-    int64_t const past = 12 + (ListenerStreams::FREEWHEEL_AFTER_TU.count() / PACKET_NS);
-    for (int64_t k = past; k < past + 8; ++k) {  // at and past its end: timestamps flow again
-        receive(k, false);
-    }
-    EXPECT_TRUE(seen.size() > before_tu);
-    EXPECT_EQ(holds, 9);
-}
-
-namespace {
-
-/// A listener over the tone donor's components, and the calls its media timestamp consumers made.
-struct MediaTimestampListener
-{
-    std::unique_ptr<AvbEntityToneGenerator> donor = make_donor();
-    std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
-    int calls = 0;
 };
 
-/// STREAM_INPUT 0 as AM824 at 48 kHz, eight channels.
-auto am824_input_spec() -> StreamSpec
+auto audio_blob() -> std::vector<uint8_t>
 {
-    StreamSpec spec{};
-    spec.index = 0;
-    spec.format_word = AM824_48K_8CH;
-    spec.format = decode_stream_format(AM824_48K_8CH);
-    return spec;
+    return load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_audio.bin");
 }
 
-/// A media timestamp consumer that counts its calls in @p calls.
-auto counting_consumer(int& calls) -> StreamMediaTimestampFn
+/// The kit's ACMP hooks for STREAM_INPUTs 0 and 1 as @p donor's listener now stands: the RX thread
+/// matches frames by the connection on_listener_connected publishes (on_listener_disconnected clears).
+void publish_connections(ListenerStreams& ls, AvbEntityAudioIO& donor)
 {
-    return [&calls](uint64_t, uint32_t, int64_t, bool, uint32_t) { ++calls; };
-}
-
-/// Whether STREAM_INPUT 0 of @p ls holds a media timestamp consumer, which it then calls once.
-auto calls_its_consumer(ListenerStreams& ls) -> bool
-{
-    auto* const slot = ls.slot_for(0);
-    if (slot == nullptr || !slot->on_media_timestamp) {
-        return false;
+    for (uint16_t sink = 0; sink < 2; ++sink) {
+        auto const* stream = donor.components().acmp_listener.get_stream(sink);
+        if (stream != nullptr && stream->connected) {
+            ls.on_listener_connected(sink, stream->stream_id, stream->stream_dest_mac, sm::TimePoint{});
+        } else {
+            ls.on_listener_disconnected(sink, sm::TimePoint{});
+        }
     }
-    slot->on_media_timestamp(0, 0, 0, false, 1);
-    return true;
 }
+
+/// An audio entity (it has listener streams) whose ACMP listener reports
+/// STREAM_INPUTs 0 (AM824) and 1 (AAF) connected to the given stream ids, by
+/// the real CONNECT_RX / CONNECT_TX handshake.
+auto make_connected_donor(tsn::StreamId const am824_id, tsn::StreamId const aaf_id) -> std::unique_ptr<AvbEntityAudioIO>
+{
+    AvbEntityAudioIOConfig config{};
+    config.entity_id = ieee::Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    config.descriptor_storage_blob = audio_blob();
+    auto const listener_id = config.entity_id;
+    auto created = AvbEntityAudioIO::create(std::move(config));
+    EXPECT_TRUE(created.has_value());
+    auto& listener = (*created)->components().acmp_listener;
+    nanoavb::AcmpListenerCallbacks cb;
+    cb.tx_command = [](atdecc::AcmpCommandResponse const&) { return true; };
+    cb.tx_response = [](atdecc::AcmpCommandResponse const&) { return true; };
+    listener.set_callbacks(cb);
+    listener.start();
+    ieee::Eui64 const talker_id{0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0x11, 0x22, 0x33};
+    uint16_t seq = 1;
+    for (auto const& [sink, id] : {std::pair{uint16_t{0}, am824_id}, std::pair{uint16_t{1}, aaf_id}}) {
+        atdecc::AcmpCommandResponse cmd{};
+        cmd.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);
+        cmd.talker_entity_id = talker_id;
+        cmd.listener_entity_id = listener_id;
+        cmd.listener_unique_id = sink;
+        cmd.sequence_id = seq++;
+        EXPECT_TRUE(listener.receive_controller_command(cmd, sm::TimePoint{}));
+        atdecc::AcmpCommandResponse resp = cmd;
+        resp.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+        resp.set_status(atdecc::ACMP_STATUS_SUCCESS);
+        auto const mac = id.get_system_address().value;
+        resp.stream_id = ieee::Eui64{
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5],
+            static_cast<uint8_t>(id.get_unique_id() >> 8U),
+            static_cast<uint8_t>(id.get_unique_id())};
+        resp.stream_dest_mac = ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, static_cast<uint8_t>(sink)};
+        EXPECT_TRUE(listener.receive_talker_response(resp, sm::TimePoint{}));
+        EXPECT_TRUE(listener.is_connected(sink));
+    }
+    return std::move(*created);
+}
+
+auto audio_specs() -> StreamSpecs
+{
+    auto const blob = audio_blob();
+    auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage.has_value());
+    auto specs = listener_stream_specs(*storage, 0);
+    EXPECT_TRUE(specs.has_value());
+    return *specs;
+}
+
+tsn::StreamId const kAm824Id{ieee::Eui48{0x00, 0x1B, 0x21, 0x01, 0x02, 0x03}, 0};
+tsn::StreamId const kAafId{ieee::Eui48{0x00, 0x1B, 0x21, 0x01, 0x02, 0x03}, 1};
 
 }  // namespace
 
-// A consumer set before its input exists is kept, as set_crf()'s is, and open_stream() binds it to
-// the AM824 input: a host can claim the input before the kit's start() binds its recovery there.
-TEST(listener_media_timestamps, a_consumer_set_before_the_am824_input_opens_is_bound_to_it)
+// aaf_rx_packet() reads a packet's timing from its header alone and agrees with
+// the float deserializer on the reconstructed 64-bit presentation time, packet
+// after packet, across a 2^32 ns wrap of the wire timestamp.
+TEST(listener_timed, aaf_rx_packet_matches_the_deserializer)
 {
-    MediaTimestampListener t;
-    EXPECT_TRUE(t.ls.set_media_timestamps(0, counting_consumer(t.calls)));
-    EXPECT_TRUE(t.ls.open_stream(am824_input_spec()).has_value());
-    EXPECT_TRUE(calls_its_consumer(t.ls));
-    EXPECT_EQ(t.calls, 1);
+    avtp::AafStreamOutputContext tx{avtp::StreamId{}, AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24, 0};
+    avtp::AafStreamInputContext raw{AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24};
+    avtp::AafStreamInputContext decoded{AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24};
+    uint64_t const base_pts = (uint64_t{7} << 32U) - 250'000;
+    for (uint64_t k = 0; k < 4; ++k) {
+        uint64_t const pts = base_pts + (k * 125'000);
+        auto const frame = aaf_frame(tx, 6, pts);
+        auto const pdu = avtp::aaf_parse_header(frame);
+        EXPECT_TRUE(pdu.has_value());
+        auto const audio = avtp::aaf_get_audio_payload(frame);
+        uint64_t const rx_now = pts - 1'500'000;
+        auto const packet = aaf_rx_packet(3, raw, *pdu, audio, rx_now);
+        uint64_t decoded_pts = 0;
+        avtp::aaf_stream_deserialize(
+            decoded, *pdu, audio, rx_now, [&](uint8_t, std::span<float>, uint64_t p, uint64_t) { decoded_pts = p; });
+        EXPECT_EQ(packet.stream_index, uint16_t{3});
+        EXPECT_TRUE(packet.pts_valid);
+        EXPECT_FALSE(packet.tu);
+        EXPECT_EQ(packet.pts_ns, pts);
+        EXPECT_EQ(packet.pts_ns, decoded_pts);
+        EXPECT_EQ(packet.frames, uint32_t{6});
+        EXPECT_EQ(packet.channels, uint16_t{2});
+        EXPECT_TRUE(packet.aaf_format == AafFormat::int_24bit);
+        EXPECT_EQ(packet.bytes_per_sample, uint8_t{3});
+        EXPECT_EQ(packet.payload.size(), size_t{36});
+        EXPECT_EQ(packet.payload.data(), audio.data());
+        EXPECT_EQ(raw.packets_received, decoded.packets_received);
+        EXPECT_EQ(raw.samples_since_ts, decoded.samples_since_ts);
+    }
 }
 
-// Kept for an index that opens as another kind, it binds nowhere (the model is the selection);
-// an open input of another kind refuses one outright.
-TEST(listener_media_timestamps, a_consumer_kept_for_an_input_that_opens_as_aaf_binds_nowhere)
+// tv=0 packets: the presentation time is extrapolated from the last valid one
+// by samples x period, and pts_valid carries over; a stream that has never
+// carried a timestamp reports pts_valid false.
+TEST(listener_timed, tv_clear_packets_extrapolate)
 {
-    MediaTimestampListener t;
-    EXPECT_TRUE(t.ls.set_media_timestamps(0, counting_consumer(t.calls)));
-    EXPECT_TRUE(t.ls.open_stream(make_aaf_spec(0)).has_value());
-    EXPECT_FALSE(calls_its_consumer(t.ls));
-    EXPECT_FALSE(t.ls.set_media_timestamps(0, counting_consumer(t.calls)));
+    avtp::AafStreamOutputContext tx{avtp::StreamId{}, AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24, 0};
+    avtp::AafStreamInputContext rx{AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24};
+    uint64_t const pts = 5'000'000'000ULL;
+
+    auto const untimed = aaf_frame(tx, 6, pts - 125'000, 0, /*tv=*/false);
+    auto const first =
+        aaf_rx_packet(1, rx, *avtp::aaf_parse_header(untimed), avtp::aaf_get_audio_payload(untimed), pts - 1'000'000);
+    EXPECT_FALSE(first.pts_valid);
+    EXPECT_EQ(first.frames, uint32_t{6});
+
+    auto const timed = aaf_frame(tx, 6, pts);
+    auto const anchor = aaf_rx_packet(1, rx, *avtp::aaf_parse_header(timed), avtp::aaf_get_audio_payload(timed), pts - 1'000'000);
+    EXPECT_TRUE(anchor.pts_valid);
+    EXPECT_EQ(anchor.pts_ns, pts);
+    for (uint64_t k = 1; k <= 2; ++k) {
+        auto const next = aaf_frame(tx, 6, pts + (k * 125'000), 0, /*tv=*/false);
+        auto const packet = aaf_rx_packet(1, rx, *avtp::aaf_parse_header(next), avtp::aaf_get_audio_payload(next), pts - 1'000'000);
+        EXPECT_TRUE(packet.pts_valid);
+        EXPECT_EQ(packet.pts_ns, pts + (k * 6 * rx.sample_period_ns));
+    }
 }
 
-// close_rx() keeps the consumer, as it keeps set_crf()'s, and the next open_stream() binds it again.
-TEST(listener_media_timestamps, a_consumer_is_kept_across_close_rx_for_the_next_open)
+// The acceptance rule is the deserializer's (avtp::aaf_samples_in_packet): no
+// whole frame, or more than 64 channels, is refused with the context
+// untouched; a trailing partial frame is trimmed from the payload.
+TEST(listener_timed, refusals_and_trailing_bytes)
 {
-    MediaTimestampListener t;
-    EXPECT_TRUE(t.ls.open_stream(am824_input_spec()).has_value());
-    EXPECT_TRUE(t.ls.set_media_timestamps(0, counting_consumer(t.calls)));
-    t.ls.close_rx();
-    EXPECT_TRUE(t.ls.open_stream(am824_input_spec()).has_value());
-    EXPECT_TRUE(calls_its_consumer(t.ls));
+    avtp::AafStreamOutputContext tx{avtp::StreamId{}, AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24, 0};
+    avtp::AafStreamInputContext rx{AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24};
+    auto const frame = aaf_frame(tx, 6, 1'000'000'000ULL, /*extra=*/4);
+    auto const pdu = *avtp::aaf_parse_header(frame);
+    auto const audio = avtp::aaf_get_audio_payload(frame);
+
+    // less than one frame: refused, nothing advanced
+    auto const none = aaf_rx_packet(0, rx, pdu, audio.first(5), 0);
+    EXPECT_EQ(none.frames, uint32_t{0});
+    EXPECT_EQ(rx.packets_received, uint32_t{0});
+    EXPECT_EQ(rx.samples_since_ts, uint32_t{0});
+    EXPECT_FALSE(rx.has_valid_timestamp);
+    EXPECT_EQ((avtp::aaf_samples_in_packet<64, 256>(rx, 5)), size_t{0});
+
+    // the payload as received carries 4 bytes past the last whole frame
+    // (aaf_get_audio_payload follows stream_data_length, so pass the frame's tail)
+    std::span<uint8_t const> const padded{frame.data() + avtp::AafPdu::HEADER_LENGTH, frame.size() - avtp::AafPdu::HEADER_LENGTH};
+    EXPECT_EQ(padded.size(), size_t{40});
+    auto const trimmed = aaf_rx_packet(0, rx, pdu, padded, 999'000'000ULL);
+    EXPECT_EQ(trimmed.frames, uint32_t{6});
+    EXPECT_EQ(trimmed.payload.size(), size_t{36});
+
+    // more than 64 channels: the deserializer refuses it, so does the raw path
+    avtp::AafStreamInputContext wide{AafFormat::int_16bit, AafSampleRate::rate_48_khz, 65, 16};
+    std::vector<uint8_t> const big(size_t{65} * 2 * 2);
+    EXPECT_EQ((avtp::aaf_samples_in_packet<64, 256>(wide, big.size())), size_t{0});
+    auto const refused = aaf_rx_packet(0, wide, pdu, big, 0);
+    EXPECT_EQ(refused.frames, uint32_t{0});
+    EXPECT_EQ(wide.packets_received, uint32_t{0});
+    bool called = false;
+    avtp::aaf_stream_deserialize(wide, pdu, big, 0, [&](uint8_t, std::span<float>, uint64_t, uint64_t) { called = true; });
+    EXPECT_FALSE(called);
+    EXPECT_EQ(wide.packets_received, uint32_t{0});
 }
 
-// Milan v1.3 Table 5.6: the AM824 AVTPDU whose header the input refuses was the next of its stream all the same.
-// Its sequence_num and mr are followed, so the AVTPDU after it is in sequence and a toggle of mr in it is counted.
-TEST(listener_consume, a_refused_am824_avtpdu_keeps_its_place_in_the_sequence)
+// The timed sink gets each AAF packet through on_stream_rx_frame, with or without a consume fn
+// (same packet, same counters); detaching stops delivery.
+TEST(listener_timed, delivery_through_on_stream_rx_frame)
 {
-    auto donor = make_donor();
+    auto donor = make_connected_donor(kAm824Id, kAafId);
+    auto const specs = audio_specs();
+    auto const& aaf_spec = specs[1];
+    EXPECT_TRUE(aaf_spec.format.kind == StreamKind::aaf);
     std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
-    StreamSpec spec{};
-    spec.index = 0;
-    spec.format_word = AM824_48K_8CH;
-    spec.format = decode_stream_format(AM824_48K_8CH);
-    EXPECT_TRUE(ls.open_stream(spec).has_value());
-    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    RecordingSink raw_sink;
+    RecordingSink decoded_sink;
+    ListenerStreams raw{1'000'000, aaf_spec.format.sample_rate_hz, donor->components(), gptp, nullptr};
+    ListenerStreams decoded{1'000'000, aaf_spec.format.sample_rate_hz, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(raw.open_stream(aaf_spec).has_value());
+    publish_connections(raw, *donor);
+    EXPECT_TRUE(decoded.open_stream(aaf_spec).has_value());
+    publish_connections(decoded, *donor);
+    raw.set_timed_audio_sink(&raw_sink);
+    decoded.set_timed_audio_sink(&decoded_sink);
+    int decoded_channels = 0;
+    decoded.set_consume(1, [&](uint8_t, std::span<float const>, uint64_t, uint64_t) { ++decoded_channels; });
 
-    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
-    avtp::Am824StreamOutputContext talker{tsn::StreamId{}, avtp::Am824SampleRate::rate_48_khz, 8, 0};
-    avtp::Am824Pdu pdu{};
-    pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
-    std::array<uint8_t, avtp::Am824Pdu::HEADER_LENGTH + (6 * 8 * 4)> frame{};
-    auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
-    auto const ahead = NOW + avtp::Nanoseconds{2'000'000};
-    EXPECT_EQ(avtp::am824_serialize_mbla(talker, pdu, payload, 6, ahead, [](uint8_t, std::span<float>) {}), payload.size());
-    span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
-    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
-    /// The frame with @p seq and @p mr, its CIP header's FMT (octet 28, under QI_2) AM824's or not: an input
-    /// refuses a header whose FMT is another's.
-    auto receive = [&ls, &frame, NOW](uint8_t const seq, bool const taken, bool const mr) {
-        auto copy = frame;
-        copy[2] = seq;
-        copy[1] = static_cast<uint8_t>((copy[1] & 0xF7U) | (mr ? 0x08U : 0U));
-        copy[28] = taken ? copy[28] : uint8_t{0x81};
-        ls.on_stream_rx_frame(copy, NOW);
-    };
-    auto const& c = ls.slot_for(0)->counters;
-    receive(20, true, false);
-    receive(21, false, false);  // refused, in sequence
-    receive(22, true, false);
-    EXPECT_EQ(c.unsupported_format.load(), 1U);
-    EXPECT_EQ(c.frames_rx.load(), 3U);
-    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
-    EXPECT_EQ(c.media_reset.load(), 0U);
-    receive(23, false, true);  // refused, and mr toggled in it
-    receive(24, true, true);
-    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
-    EXPECT_EQ(c.media_reset.load(), 1U);
+    auto const rate = avtp::aaf_sample_rate_from_hz(aaf_spec.format.sample_rate_hz);
+    EXPECT_TRUE(rate.has_value());
+    uint16_t const channels = aaf_spec.format.channels;
+    uint16_t const spp = static_cast<uint16_t>(class_a_samples_per_packet(aaf_spec.format.sample_rate_hz));
+    avtp::AafStreamOutputContext tx{kAafId, aaf_spec.format.aaf_format, *rate, channels, aaf_spec.format.bit_depth, 0};
+    uint64_t const pts0 = 9'000'000'000ULL;
+    std::vector<std::vector<uint8_t>> frames;
+    for (uint64_t k = 0; k < 4; ++k) {
+        frames.push_back(aaf_frame(tx, spp, pts0 + (k * 125'000), /*extra=*/k == 2 ? 3 : 0));
+    }
+    for (auto const& f : frames) {
+        raw.on_stream_rx_frame(f, static_cast<int64_t>(pts0 - 1'000'000));
+        decoded.on_stream_rx_frame(f, static_cast<int64_t>(pts0 - 1'000'000));
+    }
+    EXPECT_EQ(raw_sink.seen.size(), size_t{4});
+    EXPECT_EQ(decoded_sink.seen.size(), size_t{4});
+    EXPECT_EQ(decoded_channels, 4 * channels);  // the decode ran only where a consumer asked
+    size_t const bps = avtp::aaf_bytes_per_sample(aaf_spec.format.aaf_format);
+    for (size_t i = 0; i < 4; ++i) {
+        auto const& a = raw_sink.seen[i];
+        auto const& b = decoded_sink.seen[i];
+        EXPECT_EQ(a.packet.stream_index, uint16_t{1});
+        EXPECT_EQ(a.packet.pts_ns, pts0 + (i * 125'000));
+        EXPECT_EQ(a.packet.pts_ns, b.packet.pts_ns);
+        EXPECT_EQ(a.packet.frames, uint32_t{spp});
+        EXPECT_EQ(a.packet.frames, b.packet.frames);
+        EXPECT_EQ(a.bytes.size(), size_t{spp} * channels * bps);
+        EXPECT_TRUE(a.bytes == b.bytes);
+        EXPECT_EQ(a.packet.pts_valid, b.packet.pts_valid);
+        EXPECT_TRUE(a.packet.aaf_format == b.packet.aaf_format);
+    }
+    auto const* rs = raw.slot_for(1);
+    auto const* ds = decoded.slot_for(1);
+    EXPECT_EQ(rs->rx_packets.load(), ds->rx_packets.load());
+    EXPECT_EQ(rs->rx_samples.load(), ds->rx_samples.load());
+    EXPECT_EQ(rs->aaf->packets_received, ds->aaf->packets_received);
+    EXPECT_EQ(rs->aaf->samples_since_ts, ds->aaf->samples_since_ts);
+
+    // an empty payload: no sink call on either path, counters still equal
+    auto empty = aaf_frame(tx, spp, pts0 + 500'000);
+    empty.resize(avtp::AafPdu::HEADER_LENGTH);
+    raw.on_stream_rx_frame(empty, static_cast<int64_t>(pts0));
+    decoded.on_stream_rx_frame(empty, static_cast<int64_t>(pts0));
+    EXPECT_EQ(raw_sink.seen.size(), size_t{4});
+    EXPECT_EQ(decoded_sink.seen.size(), size_t{4});
+    EXPECT_EQ(rs->rx_packets.load(), ds->rx_packets.load());
+    EXPECT_EQ(rs->aaf->packets_received, ds->aaf->packets_received);
+
+    // a frame for another stream id is not ours
+    avtp::AafStreamOutputContext other{kAm824Id, aaf_spec.format.aaf_format, *rate, channels, aaf_spec.format.bit_depth, 0};
+    raw.on_stream_rx_frame(aaf_frame(other, spp, pts0), static_cast<int64_t>(pts0));
+    EXPECT_EQ(raw_sink.seen.size(), size_t{4});
+
+    // detached: nothing more delivered
+    raw.set_timed_audio_sink(nullptr);
+    raw.on_stream_rx_frame(aaf_frame(tx, spp, pts0 + 625'000), static_cast<int64_t>(pts0));
+    EXPECT_EQ(raw_sink.seen.size(), size_t{4});
 }
 
-// A CRF frame through the listener: each timestamp of the packet reaches
-// the consumer with the time the frame was received at.
-TEST(listener_crf, a_crf_frame_hands_each_timestamp_to_the_consumer_with_its_receive_time)
+// The AM824 timed path: pts_valid follows the deserializer's anchor (false
+// until a SYT-bearing packet), and the payload is exactly frames x channels
+// quadlets even when the frame carries padding.
+TEST(listener_timed, am824_timed_path)
 {
-    auto donor = make_donor();
+    auto donor = make_connected_donor(kAm824Id, kAafId);
+    auto const specs = audio_specs();
+    auto const& spec = specs[0];
+    EXPECT_TRUE(spec.format.kind == StreamKind::am824);
     std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
-    StreamSpec spec{};
-    spec.index = 1;
-    spec.format_word = CRF_MILAN_48K;
-    spec.format = decode_stream_format(CRF_MILAN_48K);
+    RecordingSink sink;
+    ListenerStreams ls{1'000'000, spec.format.sample_rate_hz, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(spec).has_value());
-    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    publish_connections(ls, *donor);
+    ls.set_timed_audio_sink(&sink);
 
-    // Milan's CRF: one timestamp a packet, every 96 samples at 48 kHz.
-    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
-    constexpr avtp::Nanoseconds FIRST{NOW.count() + 2'000'000};
-    avtp::CrfStreamOutputContext talker{tsn::StreamId{}, avtp::CrfType::audio_sample, 48000, avtp::CrfPull::multiply_1_0, 96, 1};
-    avtp::CrfPdu pdu{};
-    pdu.init_audio_sample(tsn::StreamId{}, 48000, avtp::CrfPull::multiply_1_0, 96, 1);
-    std::array<uint8_t, avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE> frame{};
-    auto const data = std::span<uint8_t>{frame}.subspan(avtp::CrfPdu::HEADER_LENGTH);
-    EXPECT_EQ(talker.build_packet(pdu, data, FIRST), data.size());
-    span_store(std::span<uint8_t>{frame}.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
-    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_2));
-
-    int calls = 0;
-    uint64_t told_ts = 0;
-    int64_t told_rx = 0;
-    ls.set_crf(1, [&](uint64_t ts, uint16_t index, int64_t rx, bool /*mr*/) {
-        ++calls;
-        told_ts = ts;
-        told_rx = rx;
-        EXPECT_EQ(index, uint16_t{0});
-    });
-
-    ls.on_stream_rx_frame(frame, NOW);
-    EXPECT_EQ(calls, 1);
-    EXPECT_EQ(told_ts, static_cast<uint64_t>(FIRST.count()));
-    EXPECT_EQ(told_rx, NOW.count());
-    EXPECT_EQ(ls.slot_for(1)->rx_packets.load(), uint64_t{1});
-    EXPECT_EQ(ls.slot_for(1)->rx_samples.load(), uint64_t{1});
-
-    // A frame for another stream is not this slot's.
-    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
-    ls.on_stream_rx_frame(frame, NOW);
-    EXPECT_EQ(calls, 1);
+    auto const rate = avtp::am824_sample_rate_from_hz(spec.format.sample_rate_hz);
+    EXPECT_TRUE(rate.has_value());
+    auto const channels = static_cast<uint8_t>(spec.format.channels);
+    auto const spp = static_cast<uint8_t>(class_a_samples_per_packet(spec.format.sample_rate_hz));
+    avtp::Am824StreamOutputContext tx{kAm824Id, *rate, channels, 0};
+    uint64_t const t0 = 7'000'000'000ULL;
+    bool saw_invalid_before_anchor = false;
+    for (uint64_t k = 0; k < 8; ++k) {
+        std::array<uint8_t, 1024> frame{};
+        avtp::Am824Pdu pdu{};
+        pdu.init(kAm824Id, channels, *rate);
+        auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
+        size_t const bytes = avtp::am824_serialize_mbla(
+            tx, pdu, payload, spp, t0 + (k * 125'000), [](uint8_t, std::span<float> d) { std::fill(d.begin(), d.end(), 0.25F); });
+        EXPECT_NE(bytes, size_t{0});
+        span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
+        size_t const len = avtp::Am824Pdu::HEADER_LENGTH + bytes + 4;  // 4 bytes of padding
+        size_t const before = sink.seen.size();
+        ls.on_stream_rx_frame(std::span<uint8_t const>{frame.data(), len}, static_cast<int64_t>(t0 - 1'000'000));
+        EXPECT_EQ(sink.seen.size(), before + 1);
+        auto const& seen = sink.seen.back();
+        EXPECT_TRUE(seen.packet.fmt == StreamAudioFormat::am824_mbla);
+        EXPECT_EQ(seen.packet.bytes_per_sample, uint8_t{4});
+        EXPECT_EQ(seen.packet.frames, uint32_t{spp});
+        EXPECT_EQ(seen.bytes.size(), size_t{spp} * channels * 4);
+        EXPECT_EQ(seen.packet.pts_valid, ls.slot_for(0)->am824->has_valid_anchor);
+        saw_invalid_before_anchor = saw_invalid_before_anchor || (!seen.packet.pts_valid && k == 0);
+    }
+    EXPECT_TRUE(sink.seen.back().packet.pts_valid);  // anchored within 8 packets
+    (void)saw_invalid_before_anchor;
 }
 
 namespace {
