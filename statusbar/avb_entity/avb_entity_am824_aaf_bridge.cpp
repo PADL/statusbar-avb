@@ -246,7 +246,7 @@ void AvbEntityAm824AafBridge::transmit(
                 src.first(std::min(src.size(), frames * CHANNELS)));
         }
     }
-    kit_.talker().flush_tx();
+    (void)kit_.talker().flush_tx();
 }
 
 }  // namespace statusbar::avb_entity
