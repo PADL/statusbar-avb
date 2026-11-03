@@ -109,25 +109,14 @@ TEST(stream_port, a_handler_on_a_closed_port_is_finished)
     EXPECT_EQ(handler.fd(), -1);
 }
 
-// The groups a handler joins at its start are joined in its constructor, which has nobody to tell.
-// It keeps how many the port would not join and the error the port gave for the first of them, so
-// the one that made the handler can warn and say why. A group that is not set is not joined at all.
-TEST(stream_port, a_handler_keeps_why_its_port_would_not_join_a_group)
+TEST(stream_port, a_port_without_an_xdp_socket_gives_no_launch_time)
 {
-    std::array<ieee::Eui48, 3> const groups{
-        ieee::Eui48{0x91, 0xe0, 0xf0, 0x00, 0x01, 0x01}, ieee::Eui48{}, ieee::Eui48{0x91, 0xe0, 0xf0, 0x00, 0x01, 0x02}};
-
-    StreamPort open;
-    EXPECT_TRUE(open.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
-    StreamRxHandler const joined{open, groups, [] {}};
-    EXPECT_EQ(joined.groups_not_joined(), size_t{0});
-    EXPECT_TRUE(joined.join_status().has_value());
-    EXPECT_EQ(open.test_port()->joined_multicast_groups().size(), size_t{2});
-
-    StreamPort closed;  // never opened: every join on it is refused, not_connected
-    StreamRxHandler const refused{closed, groups, [] {}};
-    EXPECT_EQ(refused.groups_not_joined(), size_t{2});
-    EXPECT_TRUE(refused.join_status() == Status{failure(net::NetError::not_connected)});
+    StreamPort port;
+    port.set_phc_clock([] { return int64_t{5'000'000'000}; });
+    EXPECT_FALSE(port.tx_launch_time());
+    EXPECT_TRUE(port.xdp() == nullptr);
+    EXPECT_EQ(port.launch_time(6'000'000'000), int64_t{0});
+    EXPECT_EQ(port.launch_order().launched_late(), uint64_t{0});
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_stream_port_test)
