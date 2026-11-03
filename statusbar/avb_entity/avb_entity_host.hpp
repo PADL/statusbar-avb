@@ -524,6 +524,10 @@ class AvbEntityHost
     /// The link GET_AVB_INFO reports for AVB interface @p i: its ptp4l's, the delay an owner told before it.
     [[nodiscard]] auto reported_link(uint16_t i) const noexcept -> Ptp4lLink;
     void apply_interface_runtime();
+    /// AVB_INTERFACE @p index's runtime fields: the NIC's identity from @p mac, the gPTP fields
+    /// from a mirrored device's descriptor when there is one.
+    [[nodiscard]] auto interface_runtime(uint16_t index, std::optional<ieee::Eui48> const& mac) const
+        -> nanoavb::AvbInterfaceRuntime;
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
 
     /// stop_control_plane's first half: the MSRP reservations and the MVRP
