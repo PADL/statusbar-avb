@@ -289,7 +289,7 @@ void AvbEntityAm824AafBridge::transmit(
                 src.first(std::min(src.size(), frames * CHANNELS)));
         }
     }
-    kit_.talker().flush_tx();
+    (void)kit_.talker().flush_tx();
 }
 
 auto AvbEntityAm824AafBridge::audio_for(StreamKind const kind) const noexcept -> std::span<float const>

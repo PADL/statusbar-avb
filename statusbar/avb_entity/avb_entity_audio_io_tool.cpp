@@ -460,8 +460,8 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
             note_rx(cb_t0, n, wake_info->error_ns());
             if (kick_in_rx) {  // the drain released the port guard; the kick needs none
                 auto const k0 = std::chrono::steady_clock::now();
-                entity.kick_stream_tx(wake_info->actual_raw);
-                note_kick(k0, wake_info->error_ns());
+                (void)entity.kick_stream_tx();
+                note_kick(k0, wake_info->error_ns);
             }
         },
         ctx.compensation_ns,
@@ -484,8 +484,8 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
                 return;
             }
             auto const cb_t0 = std::chrono::steady_clock::now();
-            entity.kick_stream_tx(wake_info->actual_raw);
-            note_kick(cb_t0, wake_info->error_ns());
+            (void)entity.kick_stream_tx();
+            note_kick(cb_t0, wake_info->error_ns);
         },
         ctx.compensation_ns,
         ctx.enable_realtime,
