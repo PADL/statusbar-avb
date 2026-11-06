@@ -577,149 +577,18 @@ struct NanoAvbComponents
 
     void print_info() const;
 
+    /// The Milan version a Milan entity implements (EntityProfile::milan_version): set before the
+    /// entity is advertised, as GET_MILAN_INFO may not change (Milan v1.3 Section 5.4.4.1).
+    void set_milan_version(MilanVersion version) noexcept;
+
     /// Get total talker connection count
     [[nodiscard]] auto talker_connection_count() const -> size_t;
 
-    /// The protocols that run once per AVB interface: its ADP advertiser (the
-    /// entity's ENTITY_ID, its own interface_index and gPTP grandmaster,
-    /// IEEE 1722.1-2021 6.2.2.16-6.2.2.20), its MVRP and its MSRP, with no
-    /// MVRP or MSRP between interfaces (Milan v1.3 8.3.3, 8.3.5).
-    struct InterfaceProtocols
-    {
-        InterfaceProtocols(DescriptorEntity const& entity, AdpAdvertiserConfig const& adp_config, uint16_t avb_interface);
-
-        NanoAvbAdpAdvertiser adp;
-        MvrpHandler mvrp;
-        MsrpHandler<> msrp;
-    };
-
-    /// Run the protocols of one more AVB interface, the next index: a start-up
-    /// choice, before the net handlers of that interface are made. Interface 0
-    /// is adp_advertiser, mvrp_handler and msrp_handler; a further one is made
-    /// here, once, Milan's advertising included when use_milan_acmp() was
-    /// called, and the IDENTIFY control interface 0 advertises, when it was
-    /// set there first. Errors: result_out_of_range past MAX_AVB_INTERFACES.
-    [[nodiscard]] auto add_avb_interface() -> StatusValue<uint16_t>;
-
-    /// The AVB interfaces whose protocols run: 1 until add_avb_interface().
-    [[nodiscard]] auto avb_interface_count() const noexcept -> size_t { return 1 + further_count_; }
-
-    /// Sends an ATDECC PDU to a destination out of one AVB interface.
-    using AtdeccSendFn = statusbar::sg14::inplace_function<bool(Eui48 const& dest, std::span<uint8_t const> pdu), 32>;
-
-    /// The sender of AVB interface @p avb_interface's ATDECC handler, set by
-    /// setup_nanoavb_callbacks(): what send_atdecc() routes to.
-    void set_atdecc_sender(uint16_t avb_interface, AtdeccSendFn send) noexcept;
-
-    /// Send @p pdu to @p dest out of AVB interface @p avb_interface (Milan v1.3
-    /// 8.3.2.5: an answer leaves by the interface its command came in on).
-    /// False for an interface without a sender, or a send that failed.
-    [[nodiscard]] auto send_atdecc(uint16_t avb_interface, Eui48 const& dest, std::span<uint8_t const> pdu) -> bool;
-
-    /// Which AVB interface talker stream (STREAM_OUTPUT) or listener stream
-    /// (STREAM_INPUT) @p stream is on: its avb_interface_index. 0 until set,
-    /// and for a stream past the table.
-    void set_talker_stream_interface(uint16_t stream, uint16_t avb_interface) noexcept;
-    void set_listener_stream_interface(uint16_t stream, uint16_t avb_interface) noexcept;
-    [[nodiscard]] auto talker_stream_interface(uint16_t stream) const noexcept -> uint16_t;
-    [[nodiscard]] auto listener_stream_interface(uint16_t stream) const noexcept -> uint16_t;
-
-    /// Whether ACMP PDU @p pdu, received on AVB interface @p avb_interface, is
-    /// that interface's to dispatch (Milan v1.3 8.3.2.5). A command to one of
-    /// our talker streams, and a talker's response to one of our listener
-    /// streams, are its stream's interface's. A controller's command to one of
-    /// our listener streams is any interface's under the Milan profile ("the
-    /// same way, no matter whether they arrive on the Primary or Secondary"),
-    /// its response going back out of the interface it came in on
-    /// (note_acmp_arrival); under IEEE 1722.1 it is its stream's interface's.
-    /// ACMP addressed to none of ours is interface 0's.
-    [[nodiscard]] auto acmp_received_on(atdecc::AcmpCommandResponse const& pdu, uint16_t avb_interface) const noexcept -> bool;
-    /// acmp_received_on() for ACMP addressed to our listener: nullopt for a PDU neither a command to
-    /// one of our listener streams nor a talker's response to one.
-    [[nodiscard]] auto listener_acmp_received_on(atdecc::AcmpCommandResponse const& pdu, uint16_t avb_interface) const noexcept
-        -> std::optional<bool>;
-
-    /// The AVB interface ACMP PDU @p pdu, which this entity sends, goes out of:
-    /// its talker stream's for a talker's response, its listener stream's for
-    /// the commands and responses of a listener.
-    [[nodiscard]] auto acmp_interface_for(atdecc::AcmpCommandResponse const& pdu) const noexcept -> uint16_t;
-
-    /// The AVB interface the ACMP PDU being dispatched came in on, nullopt between two.
-    void note_acmp_arrival(std::optional<uint16_t> const avb_interface) noexcept { acmp_arrival_ = avb_interface; }
-
-    /// Send @p pdu to the ACMP multicast address, in the 56-octet Layer 2 form,
-    /// out of acmp_interface_for(@p pdu); under the Milan profile, a listener's
-    /// response to a controller sent while the command is dispatched goes out of
-    /// the interface the command came in on (Milan v1.3 8.3.2.5).
-    [[nodiscard]] auto send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool;
-
-    /// The ADP advertiser, MVRP and MSRP of AVB interface @p avb_interface,
-    /// below avb_interface_count(): interface 0's are the members above.
-    [[nodiscard]] auto adp(uint16_t avb_interface) noexcept -> NanoAvbAdpAdvertiser&;
-    [[nodiscard]] auto adp(uint16_t avb_interface) const noexcept -> NanoAvbAdpAdvertiser const&;
-    [[nodiscard]] auto mvrp(uint16_t avb_interface) noexcept -> MvrpHandler&;
-    [[nodiscard]] auto msrp(uint16_t avb_interface) noexcept -> MsrpHandler<>&;
-    [[nodiscard]] auto mvrp(uint16_t avb_interface) const noexcept -> MvrpHandler const&;
-    [[nodiscard]] auto msrp(uint16_t avb_interface) const noexcept -> MsrpHandler<> const&;
-
-    /// Run Milan v1.3 connection management (section 5.5) in place of IEEE
-    /// 1722.1-2021's. A start-up choice: call it before the stream outputs
-    /// are configured and before the net handlers are created. The two
-    /// objects are made here, once, so an entity that never asks carries
-    /// two null pointers and nothing else. Calling it again does nothing.
-    ///
-    /// It is where an entity becomes one of the Milan profile, so its
-    /// discovery follows: adp_advertiser then advertises as Milan v1.3 5.6
-    /// asks (NanoAvbAdpAdvertiser::use_milan_advertise()).
-    void use_milan_acmp();
-
-    /// True once use_milan_acmp() has been called.
-    [[nodiscard]] auto acmp_is_milan() const noexcept -> bool { return milan_acmp_talker != nullptr; }
-
-    /// ACMP's picture of one stream output: what a PROBE_TX or
-    /// CONNECT_TX response and GET_STREAM_INFO carry.
-    struct TalkerStream
-    {
-        Eui64 stream_id{};
-        Eui48 stream_dest_mac{};
-        uint16_t stream_vlan_id{0};
-    };
-
-    /// ACMP's picture of one stream input. connected is IEEE 1722.1's
-    /// "connected" or Milan's "settled": the stream fields are the talker's.
-    struct ListenerSink
-    {
-        bool connected{false};
-        Eui64 talker_entity_id{};
-        uint16_t talker_unique_id{0};
-        Eui64 stream_id{};
-        Eui48 stream_dest_mac{};
-        uint16_t stream_vlan_id{0};
-    };
-
-    /// Set stream output @p stream_index's parameters in the ACMP talker that runs.
-    [[nodiscard]] auto configure_talker_stream(uint16_t stream_index, Eui64 stream_id, Eui48 dest_mac, uint16_t vlan_id) -> Status;
-
-    /// Stream output @p stream_index as the ACMP talker that runs has it, nullopt when there is none.
-    [[nodiscard]] auto talker_stream(uint16_t stream_index) const noexcept -> std::optional<TalkerStream>;
-
-    /// Stream input @p stream_index as the ACMP listener that runs has it, nullopt when there is none.
-    [[nodiscard]] auto listener_sink(uint16_t stream_index) const noexcept -> std::optional<ListenerSink>;
-
   private:
-    /// What a further AVB interface's ADP advertiser is made from (add_avb_interface()).
-    DescriptorEntity entity_;
-    AdpAdvertiserConfig adp_config_;
-    /// The protocols of AVB interfaces 1.., made by add_avb_interface().
-    std::array<std::unique_ptr<InterfaceProtocols>, MAX_AVB_INTERFACES - 1> further_{};
-    size_t further_count_{0};
-    /// @p further, the advertiser of an interface just added, advertises as interface 0's does:
-    /// as Milan does when the entity is a Milan one, and naming the IDENTIFY control found.
-    void advertise_as_the_first_does(NanoAvbAdpAdvertiser& further);
-    std::array<AtdeccSendFn, MAX_AVB_INTERFACES> atdecc_senders_{};                  ///< see set_atdecc_sender
-    std::array<uint8_t, statusbar::srp::MAX_ENTITY_STREAMS> talker_interfaces_{};    ///< see set_talker_stream_interface
-    std::array<uint8_t, statusbar::srp::MAX_ENTITY_STREAMS> listener_interfaces_{};  ///< see set_listener_stream_interface
-    std::optional<uint16_t> acmp_arrival_{};                                         ///< see note_acmp_arrival
+    /// Every reader of profile told it (both constructors, set_milan_version); each install is idempotent.
+    void wire_profile();
+    /// The AEM and MVU handlers' profile, and the MVU handler on the Milan sinks (Milan v1.3 Sections 5.4.4.6-8).
+    void wire_mvu_binding();
 };
 
 //
