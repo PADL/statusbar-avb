@@ -924,7 +924,7 @@ void AvbEntityHost::wire_talker_listener_bridge()
 
         // The entity's transmit gate tracks readiness (TalkerGate::note_listener_ready).
         if (on_listener_ready_) {
-            on_listener_ready_(stream_id, ready);
+            on_listener_ready_(stream_id, ready, now);
         }
     });
 }
