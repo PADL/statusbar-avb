@@ -6,6 +6,7 @@
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avtp/avtp_am824.hpp"
 #include "statusbar/avtp/avtp_crf.hpp"
+#include "statusbar/avtp/avtp_stream_format.hpp"
 
 #include <system_error>
 
@@ -15,8 +16,18 @@ namespace {
 
 using atdecc::aem::DescriptorStream;
 
-/// The nsr bits of an AAF format word's second octet (IEEE 1722-2016 Clause 7.3.4).
-constexpr uint8_t AAF_NSR_MASK = 0x0F;
+/// The StreamSpec of STREAM descriptor @p desc at @p index: its current_format (an authored up-to
+/// word at its widest), clock domain and interface.
+auto stream_spec_of(uint16_t const index, atdecc::aem::DescriptorStream const& desc) noexcept -> StreamSpec
+{
+    uint64_t const word = avtp::stream_format_widest(desc.current_format.to_uint64());
+    return StreamSpec{
+        .index = index,
+        .format_word = word,
+        .format = decode_stream_format(word),
+        .clock_domain_index = desc.clock_domain_index,
+        .avb_interface_index = desc.avb_interface_index};
+}
 
 /// The StreamSpec of descriptor @p index, @p desc.
 auto spec_of(uint16_t const index, DescriptorStream const& desc) -> StreamSpec
@@ -64,7 +75,7 @@ auto stream_table(atdecc::aem::DescriptorStorage const& storage, uint16_t const 
             // than silently shaping the entity smaller than its model claims.
             return failure(std::errc::result_out_of_range);
         }
-        specs.push_back(spec_of(index, *desc));
+        specs.push_back(stream_spec_of(index, *desc));
     }
     return success(specs);
 }
