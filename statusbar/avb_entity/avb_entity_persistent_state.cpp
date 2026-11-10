@@ -251,7 +251,7 @@ auto append_scalars(std::string& out, PersistentState const& state) -> void
     }
 }
 
-/// The [[name]], [[stream_format]], [[clock_source]] and [[presentation_offset]] tables
+/// The [[name]], [[stream_format]], [[sampling_rate]], [[clock_source]] and [[presentation_offset]] tables
 auto append_descriptor_tables(std::string& out, PersistentState const& state) -> void
 {
     for (auto const& name : state.names) {
@@ -268,6 +268,9 @@ auto append_descriptor_tables(std::string& out, PersistentState const& state) ->
             format.descriptor_type,
             format.descriptor_index,
             toml_hex(format.format));
+    }
+    for (auto const& rate : state.sampling_rates) {
+        out += std::format("\n[[sampling_rate]]\naudio_unit = {}\nrate = {}\n", rate.audio_unit, rate.rate);
     }
     for (auto const& source : state.clock_sources) {
         out += std::format("\n[[clock_source]]\nclock_domain = {}\nclock_source = {}\n", source.clock_domain, source.clock_source);
@@ -296,34 +299,11 @@ auto append_listener_binding(std::string& out, PersistedListenerBinding const& b
     }
 }
 
-/// One [[audio_map]] table, its mappings inline
-auto append_audio_map(std::string& out, PersistedAudioMap const& map) -> void
-{
-    out += std::format(
-        "\n[[audio_map]]\ndescriptor_type = {}\ndescriptor_index = {}\nmappings = [", map.descriptor_type, map.descriptor_index);
-    for (size_t i = 0; i < map.mappings.size(); ++i) {
-        auto const& m = map.mappings[i];
-        out += std::format(
-            "{}[{}, {}, {}, {}]", i == 0 ? "" : ", ", m.stream_index, m.stream_channel, m.cluster_offset, m.cluster_channel);
-    }
-    out += "]\n";
-}
-
-/// The [[listener_binding]], [[media_clock_reference]] and [[audio_map]] tables
+/// The [[listener_binding]] tables
 auto append_stream_tables(std::string& out, PersistentState const& state) -> void
 {
     for (auto const& binding : state.listener_bindings) {
         append_listener_binding(out, binding);
-    }
-    for (auto const& mcr : state.media_clock_references) {
-        out += std::format(
-            "\n[[media_clock_reference]]\nclock_domain = {}\nuser_priority = {}\ndomain_name = {}\n",
-            mcr.clock_domain,
-            mcr.user_priority,
-            toml_string(mcr.domain_name));
-    }
-    for (auto const& map : state.audio_maps) {
-        append_audio_map(out, map);
     }
 }
 
@@ -423,6 +403,17 @@ struct DescriptorKey
         return false;
     }
     state.stream_formats.push_back({.descriptor_type = key->type, .descriptor_index = key->index, .format = *format});
+    return true;
+}
+
+[[nodiscard]] auto load_sampling_rate(Table const& t, PersistentState& state) -> bool
+{
+    auto const unit = u16_at(t, "audio_unit");
+    auto const rate = u32_at(t, "rate");
+    if (!unit || !rate) {
+        return false;
+    }
+    state.sampling_rates.push_back({.audio_unit = *unit, .rate = *rate});
     return true;
 }
 
@@ -527,11 +518,9 @@ struct DescriptorKey
 [[nodiscard]] auto parse_tables(Table const& root, PersistentState& state) -> bool
 {
     return each_table(root, "name", state, load_name) && each_table(root, "stream_format", state, load_stream_format) &&
+        each_table(root, "sampling_rate", state, load_sampling_rate) &&
         each_table(root, "clock_source", state, load_clock_source) &&
-        each_table(root, "presentation_offset", state, load_presentation_offset) &&
-        each_table(root, "listener_binding", state, load_listener_binding) &&
-        each_table(root, "audio_map", state, load_audio_map) &&
-        each_table(root, "media_clock_reference", state, load_media_clock_reference);
+        each_table(root, "listener_binding", state, load_listener_binding);
 }
 
 //
