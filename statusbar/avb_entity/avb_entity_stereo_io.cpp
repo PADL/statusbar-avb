@@ -205,7 +205,7 @@ void AvbEntityStereoIO::wire_stream_callbacks()
     // listener hook here -- this entity's readiness is the host's generic SM drive.
     host_.set_advertise_streams([this](TimePoint time) { advertise_talker_stream(time); });
     host_.set_withdraw_streams(
-        [this](TimePoint time) { (void)host_.components().msrp_handler.talker_withdraw(make_talker_srp_info().stream_id, time); });
+        [this](TimePoint time) { (void)host_.components().msrp_handler.talker_withdraw(talker_stream_id(), time); });
 
     // (The ACMP talker connection callbacks are registered once, in start() —
     // a second registration here would just be overwritten.)
@@ -466,6 +466,15 @@ void AvbEntityStereoIO::print_state() const
 //
 // MSRP talker reservation
 //
+
+auto AvbEntityStereoIO::talker_stream_id() const noexcept -> nanoavb::StreamId
+{
+    nanoavb::StreamId stream_id{};
+    if (auto const* stream = host_.components().acmp_talker.get_stream(0); stream != nullptr) {
+        (void)statusbar::tsn::load_unchecked(stream->stream_id.span(), &stream_id);
+    }
+    return stream_id;
+}
 
 auto AvbEntityStereoIO::make_talker_srp_info() const -> nanoavb::TalkerStreamSrpInfo
 {  // NOLINT(statusbar-block-statements): the Talker Advertise's fields, one by one
