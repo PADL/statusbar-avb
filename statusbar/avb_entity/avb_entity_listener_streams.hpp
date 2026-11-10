@@ -429,7 +429,7 @@ struct ListenerStreams
         bool format_ok,
         uint64_t samples_per_ch,
         bool ts_sparse,
-        avtp::Nanoseconds now);
+        int64_t gptp_now_ns);
 
     /// Fill the GET_COUNTERS bitmap + values for a STREAM_INPUT index (true if it is
     /// one of our stream inputs). Control plane (AEM handler).
