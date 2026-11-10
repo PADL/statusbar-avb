@@ -1442,8 +1442,8 @@ TEST(listener_timed, am824_raw_delivery_through_on_stream_rx_frame)
 }
 
 // An AAF input re-shaped to AM824 and back (reformat_stream): each kind's frames land while it is the
-// slot's, the other kind's are not matched (none parsed as the wrong kind), and a frame arriving while
-// the reactor holds the slot is dropped.
+// slot's, the other kind's count in UNSUPPORTED_FORMAT (none parsed as the wrong kind), and a frame
+// arriving while the reactor holds the slot is dropped.
 TEST(listener_kind, frames_follow_a_change_between_aaf_and_am824)
 {
     auto donor = make_connected_donor(kAm824Id, kAafId);
@@ -1511,7 +1511,145 @@ TEST(listener_kind, frames_follow_a_change_between_aaf_and_am824)
     }
     EXPECT_EQ(slot->rx_packets.load(), uint64_t{4});
     EXPECT_EQ(slot->rx_bad.load(), uint64_t{0});
-    EXPECT_EQ(slot->counters.unsupported_format.load(), uint32_t{0});
+    EXPECT_EQ(slot->counters.unsupported_format.load(), uint32_t{3});
+}
+
+// An AM824 input's media clock timestamps: each AVTPDU whose avtp_timestamp is valid hands it to
+// the input's consumer with the sample it is of (the SYT sample, IEEE 1722-2016 Equation (7)), the
+// receive time, mr and one source generation; an AVTPDU without one hands nothing.
+TEST(listener_media_timestamps, an_am824_inputs_timestamps_reach_its_consumer_with_the_samples_they_are_of)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    StreamSpec spec{};
+    spec.index = 0;
+    spec.format_word = AM824_48K_8CH;
+    spec.format = decode_stream_format(AM824_48K_8CH);
+    EXPECT_TRUE(ls.open_stream(spec).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+
+    struct Seen
+    {
+        uint64_t ts;
+        uint32_t index;
+        int64_t rx;
+        bool mr;
+        uint32_t source;
+    };
+    std::vector<Seen> seen;
+    EXPECT_TRUE(ls.set_media_timestamps(0, [&seen](uint64_t ts, uint32_t index, int64_t rx, bool mr, uint32_t source) {
+        seen.push_back(Seen{.ts = ts, .index = index, .rx = rx, .mr = mr, .source = source});
+    }));
+
+    // Five AVTPDUs of six data blocks at 48 kHz (125 us each); SYT_INTERVAL is 8, so a timestamp
+    // rides on each AVTPDU that holds a sample whose data block count is a multiple of 8.
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr avtp::Nanoseconds AHEAD{2'000'000};
+    constexpr int64_t PACKET_NS = 125'000;
+    avtp::Am824StreamOutputContext talker{tsn::StreamId{}, avtp::Am824SampleRate::rate_48_khz, 8, 0};
+    int with_timestamp = 0;
+    for (int64_t k = 0; k < 5; ++k) {
+        avtp::Am824Pdu pdu{};
+        pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
+        std::array<uint8_t, avtp::Am824Pdu::HEADER_LENGTH + (6 * 8 * 4)> frame{};
+        auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
+        avtp::Nanoseconds const at{NOW.count() + (k * PACKET_NS)};
+        EXPECT_EQ(
+            avtp::am824_serialize_mbla(talker, pdu, payload, 6, at + AHEAD, [](uint8_t, std::span<float>) {}), payload.size());
+        with_timestamp += pdu.tv() ? 1 : 0;
+        span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
+        span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
+        ls.on_stream_rx_frame(frame, at);
+    }
+
+    EXPECT_EQ(seen.size(), static_cast<size_t>(with_timestamp));
+    EXPECT_TRUE(seen.size() >= 3U);
+    EXPECT_TRUE(seen[0].ts == static_cast<uint64_t>((NOW + AHEAD).count()));
+    EXPECT_EQ(seen[0].index, 0U);
+    for (size_t i = 1; i < seen.size(); ++i) {
+        // Eight samples on from the last, 8 x 20833.3 ns later, and from the same source.
+        EXPECT_EQ(seen[i].index - seen[i - 1].index, 8U);
+        auto const apart = static_cast<int64_t>(seen[i].ts - seen[i - 1].ts);
+        EXPECT_TRUE(std::llabs(apart - 166'667) <= 1);
+        EXPECT_EQ(seen[i].source, seen[0].source);
+        EXPECT_FALSE(seen[i].mr);
+        EXPECT_TRUE(seen[i].rx > seen[i - 1].rx);
+    }
+    EXPECT_NE(seen[0].source, 0U);
+}
+
+namespace {
+
+/// A listener over the tone donor's components, and the calls its media timestamp consumers made.
+struct MediaTimestampListener
+{
+    std::unique_ptr<AvbEntityToneGenerator> donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    int calls = 0;
+};
+
+/// STREAM_INPUT 0 as AM824 at 48 kHz, eight channels.
+auto am824_input_spec() -> StreamSpec
+{
+    StreamSpec spec{};
+    spec.index = 0;
+    spec.format_word = AM824_48K_8CH;
+    spec.format = decode_stream_format(AM824_48K_8CH);
+    return spec;
+}
+
+/// A media timestamp consumer that counts its calls in @p calls.
+auto counting_consumer(int& calls) -> StreamMediaTimestampFn
+{
+    return [&calls](uint64_t, uint32_t, int64_t, bool, uint32_t) { ++calls; };
+}
+
+/// Whether STREAM_INPUT 0 of @p ls holds a media timestamp consumer, which it then calls once.
+auto calls_its_consumer(ListenerStreams& ls) -> bool
+{
+    auto* const slot = ls.slot_for(0);
+    if (slot == nullptr || !slot->on_media_timestamp) {
+        return false;
+    }
+    slot->on_media_timestamp(0, 0, 0, false, 1);
+    return true;
+}
+
+}  // namespace
+
+// A consumer set before its input exists is kept, as set_crf()'s is, and open_stream() binds it to
+// the AM824 input: a host can claim the input before the kit's start() binds its recovery there.
+TEST(listener_media_timestamps, a_consumer_set_before_the_am824_input_opens_is_bound_to_it)
+{
+    MediaTimestampListener t;
+    EXPECT_TRUE(t.ls.set_media_timestamps(0, counting_consumer(t.calls)));
+    EXPECT_TRUE(t.ls.open_stream(am824_input_spec()).has_value());
+    EXPECT_TRUE(calls_its_consumer(t.ls));
+    EXPECT_EQ(t.calls, 1);
+}
+
+// Kept for an index that opens as another kind, it binds nowhere (the model is the selection);
+// an open input of another kind refuses one outright.
+TEST(listener_media_timestamps, a_consumer_kept_for_an_input_that_opens_as_aaf_binds_nowhere)
+{
+    MediaTimestampListener t;
+    EXPECT_TRUE(t.ls.set_media_timestamps(0, counting_consumer(t.calls)));
+    EXPECT_TRUE(t.ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_FALSE(calls_its_consumer(t.ls));
+    EXPECT_FALSE(t.ls.set_media_timestamps(0, counting_consumer(t.calls)));
+}
+
+// close_rx() keeps the consumer, as it keeps set_crf()'s, and the next open_stream() binds it again.
+TEST(listener_media_timestamps, a_consumer_is_kept_across_close_rx_for_the_next_open)
+{
+    MediaTimestampListener t;
+    EXPECT_TRUE(t.ls.open_stream(am824_input_spec()).has_value());
+    EXPECT_TRUE(t.ls.set_media_timestamps(0, counting_consumer(t.calls)));
+    t.ls.close_rx();
+    EXPECT_TRUE(t.ls.open_stream(am824_input_spec()).has_value());
+    EXPECT_TRUE(calls_its_consumer(t.ls));
 }
 
 // Milan v1.3 Table 5.6: the AM824 AVTPDU whose header the input refuses was the next of its stream all the same.
