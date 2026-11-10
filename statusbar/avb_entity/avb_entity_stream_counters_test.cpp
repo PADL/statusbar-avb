@@ -161,6 +161,16 @@ TEST(stream_counters, sequence_gap_is_flagged)
     EXPECT_EQ(c.seq_num_mismatch.load(), 1U);
 }
 
+// Milan v1.3 Section 5.3.8.10: SEQ_NUM_MISMATCH covers every Stream Data AVTPDU, a refused one too.
+TEST(stream_counters, a_gap_between_refused_avtpdus_is_flagged)
+{
+    StreamInputCounters c;
+    tally_rejected_stream_input_packet(c, 0, /*mr=*/false);
+    tally_rejected_stream_input_packet(c, 2, /*mr=*/false);
+    EXPECT_EQ(c.unsupported_format.load(), 2U);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 1U);
+}
+
 TEST(stream_counters, media_locks_on_steady_step)
 {
     StreamInputCounters c;

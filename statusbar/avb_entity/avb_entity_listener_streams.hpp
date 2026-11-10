@@ -460,12 +460,15 @@ struct ListenerStreams
     [[nodiscard]] auto source_for(ListenerStreamSlot& slot, uint64_t stream_id) noexcept -> uint32_t;
     /// An AM824 AVTPDU whose timestamp moved the input's anchor (its timestamp_updates past
     /// @p anchors_before) to the input's media timestamp consumer, if it has one. RX thread.
-    void deliver_media_timestamp(
-        ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, avtp::Nanoseconds now, uint32_t anchors_before);
-    /// An AM824 AVTPDU's audio decoded and delivered, and its timestamp to the media timestamp
+    void deliver_media_timestamp(ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, int64_t gptp_now_ns, uint32_t anchors_before);
+    /// An AM824 AVTPDU's audio delivered (deliver_am824()), and its timestamp to the media timestamp
     /// consumer if it moved the anchor: the samples it carried. RX thread.
     [[nodiscard]] auto take_am824_audio(
-        ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds now) -> uint64_t;
+        ListenerStreamSlot& slot,
+        avtp::Am824StreamInputContext& ctx,
+        avtp::Am824Pdu const& pdu,
+        std::span<uint8_t const> audio,
+        int64_t gptp_now_ns) -> uint64_t;
 
     /// Update STREAM_INPUT counters for one received packet (delegates to the pure,
     /// unit-tested tally_stream_input_packet). See the entity-level doc for ts_sparse.
@@ -479,7 +482,7 @@ struct ListenerStreams
         bool format_ok,
         uint64_t samples_per_ch,
         bool ts_sparse,
-        avtp::Nanoseconds now);
+        int64_t gptp_now_ns);
 
     /// Fill the GET_COUNTERS bitmap + values for a STREAM_INPUT index (true if it is
     /// one of our stream inputs). Control plane (AEM handler).
