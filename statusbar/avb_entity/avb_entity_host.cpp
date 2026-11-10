@@ -443,7 +443,13 @@ void AvbEntityHost::attach_mirror(net::MessageReactor& reactor)
     ctl_log().status("avb info mirror: following entity {:016x}", cfg.target_entity_id.to_uint64());
 }
 
-void AvbEntityHost::set_propagation_delay_ns(uint32_t const ns, uint16_t const avb_interface)
+void AvbEntityHost::note_port_as_capable(bool const as_capable)
+{
+    port_as_capable_ = as_capable;
+    refresh_avb_info();  // a change notifies GET_AVB_INFO's subscribers
+}
+
+void AvbEntityHost::set_propagation_delay_ns(uint32_t const ns)
 {
     propagation_delay_override_ = true;
     propagation_delay_override_ns_ = ns;
@@ -612,11 +618,7 @@ void AvbEntityHost::add_gptp_state(uint16_t const i, nanoavb::AvbInfo& info) con
             info.gptp_domain_number = last->header.domain_number.get();
         }
     }
-    // The link's delay and asCapable are its ptp4l's when it tells them (IEEE 1722.1-2021 7.4.40.2). A
-    // ptp4l before 4.3 tells no asCapable, and an interface with no ptp4l none of it: then the interface
-    // is asCapable once its gPTP state says so or its time is locked.
-    auto const link = reported_link(i);
-    if (link.as_capable.value_or(run(i).gptp_ctx.as_capable || run(i).gptp_ctx.time_locked)) {
+    if (port_as_capable_.value_or(gptp_ctx_.as_capable || gptp_ctx_.time_locked)) {
         info.flags |= AS_CAPABLE;
     }
     info.propagation_delay = link.propagation_delay_ns.value_or(0);
