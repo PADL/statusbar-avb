@@ -284,6 +284,7 @@ void tally_stream_input_packet(
     if (c.restart_run.load(relaxed) && c.restart_run.exchange(false, relaxed)) {
         c.locked_run = 0;
         c.have_prev_delta = false;
+        c.have_prev = false;  // a new talker's first frame is not compared with the last one's
     }
     c.frames_rx.fetch_add(1, relaxed);
     if (!format_ok) {
