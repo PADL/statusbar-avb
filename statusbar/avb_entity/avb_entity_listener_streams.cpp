@@ -709,12 +709,9 @@ void ListenerStreams::end_port_cycle()
 void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns)
 {
     auto const kind = subtype_kind(frame);
-    if (kind == StreamKind::other) {
-        return;
-    }
     // Every input connected to the frame's stream receives it: several may share one talker stream.
     for (auto& slot : slots_) {
-        if (rx_slot_matches(slot, kind, frame)) {
+        if (rx_slot_matches(slot, frame)) {
             receive_into(slot, kind, frame, gptp_now_ns);
         }
     }
@@ -727,8 +724,12 @@ void ListenerStreams::receive_into(
         return;
     }
     std::unique_lock const entry{slot.guard, std::try_to_lock};
-    if (!entry.owns_lock() || slot.kind.load(std::memory_order_relaxed) != kind) {
-        return;  // being re-shaped (reformat_stream), or re-shaped to another kind since matched
+    if (!entry.owns_lock()) {
+        return;  // being re-shaped (reformat_stream)
+    }
+    if (slot.kind.load(std::memory_order_relaxed) != kind) {
+        tally_rejected_pdu(slot, frame, gptp_now_ns);  // another subtype on its stream_id
+        return;
     }
     if (slot.am824) {
         receive_am824(slot, *slot.am824, frame, gptp_now_ns);
@@ -750,8 +751,7 @@ auto ListenerStreams::subtype_kind(std::span<uint8_t const> const frame) noexcep
                                                          : StreamKind::other;
 }
 
-auto ListenerStreams::rx_slot_matches(
-    ListenerStreamSlot const& slot, StreamKind const kind, std::span<uint8_t const> const frame) const -> bool
+auto ListenerStreams::rx_slot_matches(ListenerStreamSlot const& slot, std::span<uint8_t const> const frame) const -> bool
 {
     // The frame carries the slot's connected stream_id, whatever its subtype (the socket also sees our
     // own TX and other streams); several inputs may be connected to one stream.
@@ -947,7 +947,7 @@ void ListenerStreams::receive_aaf(
     auto const pdu = accepted_aaf_pdu(slot, frame, now);
     if (!pdu) {
         slot.rx_bad.add(1);
-        update_stream_input_counters(slot, 0, 0, false, false, false, /*format_ok=*/false, 0, /*ts_sparse=*/false, gptp_now_ns);
+        tally_rejected_pdu(slot, frame, gptp_now_ns);
         return;
     }
     // Milan v1.2 Section 4.4.2.2: a mismatched format is discarded, counted in UNSUPPORTED_FORMAT.
@@ -1020,8 +1020,36 @@ auto ListenerStreams::decode_aaf(
     return samples;
 }
 
-void ListenerStreams::count_received(
-    ListenerStreamSlot& slot, uint64_t const samples, StreamAudioFormat const format, std::span<uint8_t const> const audio)
+void ListenerStreams::offer_routed_to_sink(
+    ListenerStreamSlot const& slot,
+    StreamAudioFormat const format,
+    std::span<uint8_t const> const audio,
+    uint16_t const carried,
+    std::span<uint8_t const> const silence,
+    InputChannelSources const& sources)
+{
+    std::array<uint8_t, SINK_SCRATCH_OCTETS> routed{};
+    size_t const width = std::min<size_t>(slot.spec.format.channels, sources.size());
+    size_t const octets = route_frames(audio, carried, std::span{sources}.first(width), silence, routed);
+    if (octets != 0) {
+        audio_sink_->on_listener_audio(slot.spec.index, format, std::span{routed}.first(octets));
+    }
+}
+
+void ListenerStreams::offer_am824_to_sink(ListenerStreamSlot const& slot, std::span<uint8_t const> const audio)
+{
+    // The accepted audio to the RX sink, which decides whether to consume it.
+    if (audio_sink_ == nullptr || audio.empty() || !slot.am824.has_value()) {
+        return;
+    }
+    if (auto const sources = channel_sources(slot.spec.index)) {
+        offer_routed_to_sink(slot, StreamAudioFormat::am824_mbla, audio, slot.am824->config.channel_count, SILENT_MBLA, *sources);
+        return;
+    }
+    audio_sink_->on_listener_audio(slot.spec.index, StreamAudioFormat::am824_mbla, audio);
+}
+
+void ListenerStreams::count_received(ListenerStreamSlot& slot, uint64_t const samples)
 {
     slot.rx_packets.add(1);
     slot.rx_samples.add(samples);
@@ -1031,16 +1059,10 @@ void ListenerStreams::count_received(
     }
 }
 
-void ListenerStreams::receive_crf(
-    ListenerStreamSlot& slot, avtp::CrfStreamInputContext& ctx, std::span<uint8_t const> const frame, int64_t const gptp_now_ns)
-{  // NOLINT(statusbar-block-statements) a CRF frame's checks, then counted and delivered
-    if (frame.size() < avtp::CrfPdu::HEADER_LENGTH) {
-        return;
-    }
-    avtp::CrfPdu pdu{};
-    span_load(pdu, frame.first(avtp::CrfPdu::HEADER_LENGTH));
-    if (!pdu.is_valid()) {
-        slot.rx_bad.add(1);
+void ListenerStreams::receive_crf(ListenerStreamSlot& slot, std::span<uint8_t const> const frame, int64_t const gptp_now_ns)
+{
+    auto const pdu = accepted_crf_pdu(slot, frame, gptp_now_ns);
+    if (!pdu) {
         return;
     }
     deliver_crf_timestamps(slot, *pdu, frame.subspan(avtp::CrfPdu::HEADER_LENGTH), gptp_now_ns);
@@ -1049,12 +1071,72 @@ void ListenerStreams::receive_crf(
 
 auto ListenerStreams::parse_crf_frame(ListenerStreamSlot& /*slot*/, std::span<uint8_t const> frame) -> std::optional<avtp::CrfPdu>
 {
-    // Media lock on the first timestamps' step, timestamp_interval x timestamps_per_pdu
-    // events apart (IEEE 1722-2016 Clause 10.4); no AVTP timestamp to call late or early.
-    auto const first_ts = avtp::crf_get_timestamp(ts_data, 0);
-    uint64_t const events_per_pdu = uint64_t{pdu.timestamp_interval()} * pdu.timestamp_count();
-    update_stream_input_counters(
-        slot,
+    if (frame.size() < avtp::CrfPdu::HEADER_LENGTH) {
+        return std::nullopt;
+    }
+    avtp::CrfPdu pdu{};
+    span_load(pdu, frame.first(avtp::CrfPdu::HEADER_LENGTH));
+    return pdu.is_valid() ? std::optional{pdu} : std::nullopt;
+}
+
+auto ListenerStreams::accepted_crf_pdu(ListenerStreamSlot& slot, std::span<uint8_t const> frame, int64_t const gptp_now_ns)
+    -> std::optional<avtp::CrfPdu>
+{
+    auto const pdu = parse_crf_frame(slot, frame);
+    if (pdu && crf_pdu_is_of_format(slot.spec.format, *pdu, frame.size() - avtp::CrfPdu::HEADER_LENGTH)) {
+        return pdu;
+    }
+    slot.rx_bad.add(1);
+    tally_rejected_pdu(slot, frame, gptp_now_ns);
+    return std::nullopt;
+}
+
+void ListenerStreams::deliver_crf_timestamps(
+    ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> const timestamp_data, int64_t const gptp_now_ns)
+{
+    if (!slot.crf) {
+        return;  // no CRF input: the dispatcher sends none here, and a direct caller gets nothing
+    }
+    uint32_t const source = crf_source_for(slot, pdu);
+    slot.crf->process_packet(pdu, timestamp_data, [&slot, gptp_now_ns, mr = pdu.mr(), source](uint64_t ts_ns, uint16_t index) {
+        // Each (CRF timestamp, local receive time) pair feeds media-clock
+        // recovery via the registered consumer, with the PDU's mr and source.
+        if (slot.on_crf) {
+            slot.on_crf(ts_ns, index, gptp_now_ns, mr, source);
+        }
+    });
+    slot.rx_packets.add(1);
+    slot.rx_samples.add(slot.crf->last_timestamp_count);
+}
+
+auto ListenerStreams::crf_media_clock_events(uint16_t const stream_index) const noexcept -> std::optional<uint32_t>
+{
+    auto const* const slot = slot_for(stream_index);
+    if (slot == nullptr || !slot->crf) {
+        return std::nullopt;
+    }
+    auto const& c = slot->counters;
+    return c.media_reset.load(std::memory_order_relaxed) + c.stream_interrupted.load(std::memory_order_relaxed) +
+        slot->stream_changes.load(std::memory_order_acquire);
+}
+
+auto ListenerStreams::crf_source_for(ListenerStreamSlot& slot, avtp::CrfPdu const& pdu) noexcept -> uint32_t
+{
+    uint64_t const stream_id = pdu.stream_id().to_uint64();
+    uint32_t const change = slot.stream_changes.load(std::memory_order_acquire);
+    if (slot.crf_source == 0 || stream_id != slot.crf_stream_id || change != slot.crf_stream_change) {
+        slot.crf_stream_id = stream_id;
+        slot.crf_stream_change = change;
+        slot.crf_source = ++crf_sources_;
+    }
+    return slot.crf_source;
+}
+
+void ListenerStreams::tally_crf_pdu(ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, int64_t const gptp_now_ns)
+{
+    auto const& format = slot.spec.format;
+    tally_stream_input_packet(
+        slot.counters,
         pdu.get_sequence_num(),
         static_cast<uint32_t>(slot.crf->first_timestamp_ns),  // the low 32 bits, which an avtp_timestamp is of gPTP time
         /*tv=*/true,
