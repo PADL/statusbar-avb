@@ -1819,6 +1819,8 @@ class AvbEntityKit
     [[nodiscard]] auto restore_milan_binding(PersistedListenerBinding const& binding) -> bool;
     void collect_entity_settings(PersistentState& state) const;
     void collect_stream_settings(PersistentState& state) const;
+    /// With AUDIO_UNIT 0 off its authored rate, every audio stream of it not yet in @p state, at its format.
+    void collect_unit_formats(PersistentState& state) const;
     void collect_listener_bindings(PersistentState& state) const;
 
     AvbEntityAudioIOConfig const& config_;
@@ -1854,6 +1856,8 @@ class AvbEntityKit
     AvbEntityHost host_;
     /// AUDIO_UNIT 0 as the blob has it (its clock domain); nullopt without one.
     std::optional<atdecc::aem::DescriptorAudioUnit> unit_zero_;
+    /// Another AUDIO_UNIT is in unit 0's clock domain: no stream is unit 0's alone, so its rate stays.
+    bool unit_zero_shares_domain_{false};
 
     /// Per-stream transmit gate (MSRP listener declaration + grace). Binds config_ + components.
     TalkerGate gate_;
