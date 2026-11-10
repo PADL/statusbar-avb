@@ -149,22 +149,14 @@ LeaveAll periods. The kit's own timer runs the declarations at each deadline (a
 probe window closing, a hold ending).
 
 A Talker Advertise's AccumulatedLatency is the talker port's portTcMaxLatency
-(IEEE 802.1Q-2022 Clause 35.2.2.8.6), `talker_port_latency_ns()`: item a), the
-other talker streams' frames of one interval in class A's queue
-(`interval_wire_octets()`, as the shaper sizes them); item b), one frame of the
-port's MTU (`set_mtu`, 1500 until set); the stream's own frame; and item d),
-500 ns of propagation. Without a cbs every frame leaves at the link speed
-(`set_link_mbps`, 1000 until set). Under the shaper's cbs (`set_class_a_cbs`),
-whose idleSlope is the streams' bandwidth (Annex L), the other streams' frames
-are spread over the interval: they take their share of 125 us. Twelve 8-channel
-24-bit 48 kHz AAF talkers at 1 Gbit/s declare 129.1 us each under the cbs
-(14.0 us at the link speed, 114.6 us at idleSlope, 0.5 us), 33.1 us unshaped.
-Configured streams count, not only admitted ones: an upper bound that does not
-move with each connection. GET_STREAM_INFO reports the value the MSRP handler
-holds while declared, else the one it would declare; a changed link speed,
-MTU or format applies when a stream is next declared. Item c), the entity's
-time before a frame is queued, is the presentation time offset's, not the
-network's, and is not counted.
+(IEEE 802.1Q-2022 Clause 35.2.2.8.6), `talker_accumulated_latency_ns()` over
+`port_tc_max_latency_ns()` (docs/ENTITY_CONSTRUCTION_KIT.md): one interval's frames
+of every talker stream (their TSpecs, `talker_tspec()`), one 1542-octet frame of
+other traffic at the link speed the loop told (`tell_link_speed`, 100 Mbit/s
+untold), the configured internal share and 800 ns of link. Configured streams
+count, not only admitted ones. GET_STREAM_INFO reports the value the stream
+declares in the IEEE 1722.1-2021 layout and the presentation time offset in the
+older ones.
 
 The admitted set changes after an MSRP listener declaration for a talker stream
 is registered or withdrawn, after the Talker declarations are withdrawn, or
