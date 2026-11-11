@@ -199,19 +199,19 @@ class AvbEntityKit
     [[nodiscard]] auto link_up() const noexcept -> bool { return link_up_; }
     /// gPTP grandmaster @p grandmaster found or changed / lost (EntityUpkeep wires these to the Announce
     /// handler): drives AVTP tu (Milan v1.2 Section 4.3.5.2, Annex B.1.1); GPTP_GM_CHANGED follows the
-    /// grandmaster in force (AvbEntityHost::note_grandmaster_lost). Reactor thread.
-    void note_grandmaster_changed(gptp::ClockIdentity const& grandmaster)
+    /// grandmaster in force (AvbEntityHost::notify_grandmaster_lost). Reactor thread.
+    void notify_grandmaster_changed(gptp::ClockIdentity const& grandmaster)
     {
-        host_.note_grandmaster_changed(grandmaster);
-        talker_->note_grandmaster_changed(net::monotonic_ns());  // the tu window runs on the talker's clock
+        host_.notify_grandmaster_changed(grandmaster);
+        talker_->notify_grandmaster_changed(net::monotonic_ns());  // the tu window runs on the talker's clock
     }
-    void note_grandmaster_lost()
+    void notify_grandmaster_lost()
     {
-        talker_->note_grandmaster_lost();
-        host_.note_grandmaster_lost();
+        talker_->notify_grandmaster_lost();
+        host_.notify_grandmaster_lost();
     }
     /// The Announces' gPTP path trace changed (GET_AS_PATH). Reactor thread.
-    void note_as_path_changed() { host_.note_as_path_changed(); }
+    void notify_as_path_changed() { host_.notify_as_path_changed(); }
     void on_gptp_announce(TimePoint time, bool has_grandmaster) { host_.on_gptp_announce(time, has_grandmaster); }
     void on_timeout(TimePoint time) { host_.on_timeout(time); }
 
@@ -778,10 +778,10 @@ class AvbEntityKit
     /// list). Notified and saved; answers the AEM status. Reactor thread.
     [[nodiscard]] auto request_clock_source(uint16_t clock_domain_index, uint16_t clock_source_index) -> uint8_t;
     /// CLOCK_DOMAIN @p clock_domain_index locked to its source or lost it: its LOCKED/UNLOCKED counters
-    /// (AvbEntityHost::note_clock_domain_locked). False for a domain the model lacks. Reactor thread.
-    [[nodiscard]] auto note_clock_domain_locked(uint16_t const clock_domain_index, bool const locked) -> bool
+    /// (AvbEntityHost::notify_clock_domain_locked). False for a domain the model lacks. Reactor thread.
+    [[nodiscard]] auto notify_clock_domain_locked(uint16_t const clock_domain_index, bool const locked) -> bool
     {
-        return host_.note_clock_domain_locked(clock_domain_index, locked);
+        return host_.notify_clock_domain_locked(clock_domain_index, locked);
     }
     /// The entity stops reporting CLOCK_DOMAIN @p clock_domain_index; domain 0 follows gPTP again
     /// (AvbEntityHost::release_clock_domain_lock). False for a domain the model lacks. Reactor thread.
@@ -1495,7 +1495,7 @@ class AvbEntityKit
     [[nodiscard]] auto default_presentation_offset_ns() const noexcept -> uint32_t;
     /// Recompute the admitted set at @p now after a gate input changed (or time
     /// passed); fire on_admission_changed_ when it differs from the last one.
-    void note_admission(GateTimePoint now);
+    void notify_admission(GateTimePoint now);
     /// Arm the admission deadline at the earliest grace end after @p now (none: disarmed).
     void arm_admission_deadline(GateTimePoint now) noexcept;
     /// The storage handler's SET_STREAM_FORMAT and SET_SAMPLING_RATE hooks (the latter re-times AUDIO_UNIT 0's
@@ -1579,7 +1579,7 @@ class AvbEntityKit
     /// The talker streams' ACMP identities, address validity and presentation offsets.
     void configure_talker_streams();
     /// Record STREAM_OUTPUT @p index's avb_interface_index (Milan PROBE_TX check).
-    void note_talker_interface(uint16_t index);
+    void notify_talker_interface(uint16_t index);
     /// The AEM and SRP behaviour the configured atdecc_profile selects (classic or milan13).
     void configure_profile();
     /// MVRP/MSRP for the configured Class A VLAN, and following a Domain's VID.
@@ -1693,7 +1693,7 @@ class AvbEntityKit
     /// Save every later AEM and MVU settings change.
     void save_settings_changes();
     /// Log what loading found; false when the file must not be applied nor overwritten.
-    [[nodiscard]] auto note_persistent_state_outcome(LoadedPersistentState const& loaded) -> bool;
+    [[nodiscard]] auto notify_persistent_state_outcome(LoadedPersistentState const& loaded) -> bool;
     void apply_saved_descriptor_values(PersistentState const& saved);
     void apply_saved_sampling_rates(PersistentState const& saved);
     /// Arm each saved binding and drop them; how many were armed.
