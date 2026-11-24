@@ -262,12 +262,6 @@ class AvbEntityAudioIO
     /// Register a per-stream RX consumer (decoded floats + PTS, kit phase 2).
     /// Menu/selection: an index the model never declares stays inert.
     void set_consume(uint16_t stream_index, StreamConsumeFn fn) { kit_.listener()->set_consume(stream_index, std::move(fn)); }
-    /// set_consume() for a consumer that takes its times as avtp::Nanoseconds;
-    /// kept beside a set_consume() consumer for the same stream.
-    void set_consume_timed(uint16_t stream_index, StreamTimedConsumeFn fn)
-    {
-        kit_.listener()->set_consume_timed(stream_index, std::move(fn));
-    }
 
     /// Every part the entity holds, the entity object first (MemoryMap; avb/docs/MEMORY_BUDGET.md).
     void map_memory(nanoavb::MemoryMap& map) const;
