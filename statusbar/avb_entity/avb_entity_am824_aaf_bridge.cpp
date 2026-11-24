@@ -169,14 +169,12 @@ AvbEntityAm824AafBridge::~AvbEntityAm824AafBridge()
 void AvbEntityAm824AafBridge::connect_lanes()
 {
     auto* const listener = kit_.listener();
-    listener->set_consume_timed(
-        streams_.am824_in, [this](uint8_t ch, std::span<float const> s, avtp::Nanoseconds pts, avtp::Nanoseconds) {
-            am824_to_aaf_.on_channel(ch, s, pts.count());
-        });
-    listener->set_consume_timed(
-        streams_.aaf_in, [this](uint8_t ch, std::span<float const> s, avtp::Nanoseconds pts, avtp::Nanoseconds) {
-            aaf_to_am824_.on_channel(ch, s, pts.count());
-        });
+    listener->set_consume(streams_.am824_in, [this](uint8_t ch, std::span<float const> s, uint64_t pts_ns, uint64_t) {
+        am824_to_aaf_.on_channel(ch, s, static_cast<int64_t>(pts_ns));
+    });
+    listener->set_consume(streams_.aaf_in, [this](uint8_t ch, std::span<float const> s, uint64_t pts_ns, uint64_t) {
+        aaf_to_am824_.on_channel(ch, s, static_cast<int64_t>(pts_ns));
+    });
 }
 
 auto AvbEntityAm824AafBridge::start(net::MessageReactor& reactor, TimePoint const now) -> Status
