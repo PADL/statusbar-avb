@@ -238,8 +238,9 @@ void AvbEntityStereoIO::wire_stream_callbacks()
         // and nothing is declared for that one: there is nothing to undo.
         [this](TimePoint time) { (void)host_.components().msrp_handler.talker_withdraw(talker_stream_id(), time); });
 
-    // (The ACMP talker connection callbacks are registered once, in start() —
-    // a second registration here would just be overwritten.)
+    // (The ACMP talker connection callbacks are registered once, in start(),
+    // where the gate publish is wired in — a second log-only registration
+    // here would just be overwritten.)
 }
 
 //
@@ -394,8 +395,10 @@ void AvbEntityStereoIO::attach_stream_rx(net::MessageReactor& reactor)
     }
 }
 
-    // The per-stream transmit gate tracks the MSRP listener declaration (Ready /
-    // Ready Failed); ACMP connections are only logged.
+    // The per-stream transmit gate tracks MSRP Listener Ready + the ACMP connection
+    // count. (Re-sets the acmp_talker callbacks wire_stream_callbacks installed for
+    // logging, adding the gate publish -- the media timer never reads the reactor-
+    // mutated connection list directly.)
     host_.set_on_listener_ready(
         [this](nanoavb::StreamId const& stream_id, bool ready, TimePoint) { gate_.note_listener_ready(stream_id, ready); });
     host_.components().acmp_talker.set_connection_callbacks(
@@ -405,6 +408,8 @@ void AvbEntityStereoIO::attach_stream_rx(net::MessageReactor& reactor)
                 stream_index,
                 listener_entity_id.to_uint64(),
                 listener_unique_id);
+            gate_.note_acmp_connections(
+                stream_index, static_cast<uint32_t>(host_.components().acmp_talker.connection_count(stream_index)));
         },
         [this](uint16_t stream_index, ieee::Eui64 listener_entity_id, uint16_t listener_unique_id) {
             host_.ctl_log().status(
@@ -412,6 +417,8 @@ void AvbEntityStereoIO::attach_stream_rx(net::MessageReactor& reactor)
                 stream_index,
                 listener_entity_id.to_uint64(),
                 listener_unique_id);
+            gate_.note_acmp_connections(
+                stream_index, static_cast<uint32_t>(host_.components().acmp_talker.connection_count(stream_index)));
         });
 }
 
