@@ -176,8 +176,8 @@ void AvbEntityAm824IO::wire_stream_callbacks()
     host_.set_withdraw_streams(
         [this](TimePoint time) { (void)host_.components().msrp_handler.talker_withdraw(talker_stream_id(), time); });
 
-    // ACMP talker connection callbacks are wired once, in start(): the
-    // connection log (a second registration here would just be overwritten).
+    // ACMP talker connection callbacks are wired once, in start(): the log +
+    // gate-publish pair (a second registration here would just be overwritten).
 }
 
 //
@@ -303,8 +303,11 @@ void AvbEntityAm824IO::attach_stream_rx(net::MessageReactor& reactor)
     }
 }
 
-    // The per-stream gate tracks the MSRP listener declaration; ACMP connections
-    // are only logged. Gating is off by default here (gate_talker_on_listener).
+    // The per-stream transmit gate tracks MSRP Listener Ready + the ACMP connection
+    // count. Re-sets the acmp_talker callbacks wire_stream_callbacks installed for
+    // logging, MERGING the gate publish -- the media timer never reads the reactor-
+    // mutated connection list directly. (Gating is disabled by default for this bench
+    // entity, so the gate is effectively a no-op unless gate_talker_on_listener is set.)
     host_.set_on_listener_ready(
         [this](nanoavb::StreamId const& stream_id, bool ready, TimePoint) { gate_.note_listener_ready(stream_id, ready); });
     host_.components().acmp_talker.set_connection_callbacks(
@@ -314,6 +317,8 @@ void AvbEntityAm824IO::attach_stream_rx(net::MessageReactor& reactor)
                 stream_index,
                 listener_entity_id.to_uint64(),
                 listener_unique_id);
+            gate_.note_acmp_connections(
+                stream_index, static_cast<uint32_t>(host_.components().acmp_talker.connection_count(stream_index)));
         },
         [this](uint16_t stream_index, ieee::Eui64 listener_entity_id, uint16_t listener_unique_id) {
             host_.ctl_log().status(
@@ -321,6 +326,8 @@ void AvbEntityAm824IO::attach_stream_rx(net::MessageReactor& reactor)
                 stream_index,
                 listener_entity_id.to_uint64(),
                 listener_unique_id);
+            gate_.note_acmp_connections(
+                stream_index, static_cast<uint32_t>(host_.components().acmp_talker.connection_count(stream_index)));
         });
 }
 
