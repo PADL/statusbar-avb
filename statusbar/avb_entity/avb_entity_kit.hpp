@@ -1552,6 +1552,19 @@ class AvbEntityKit
     void save_settings_changes();
     /// Log what loading found; false when the file must not be applied nor overwritten.
     [[nodiscard]] auto notify_persistent_state_outcome(LoadedPersistentState const& loaded) -> bool;
+    /// A Milan listener's bindings file after loading found @p outcome: emptied when the persistent state is another
+    /// model's, kept when no model can be known (none, or corrupt), and the persistent state saved for this model.
+    void follow_model_for_milan_bindings(PersistentStateOutcome outcome);
+    /// Whether @p outcome leaves the model of the state directory's own Milan bindings file unknown (none, or corrupt).
+    [[nodiscard]] auto milan_bindings_model_unknown(PersistentStateOutcome outcome) const noexcept -> bool;
+    /// Empty the Milan listener's bindings file at @p path durably, saying so once, when it holds any; false when it
+    /// could not be emptied.
+    [[nodiscard]] auto discard_milan_bindings(std::string const& path) -> bool;
+    /// The Milan listener's bindings file, made or not; empty with no Milan listener or nowhere to keep it.
+    [[nodiscard]] auto milan_bindings_file() const -> std::string;
+    /// Before @p saved's formats or rates go back: the dynamic input ports emptied, which name channels of
+    /// the formats in force; restore_audio_mappings() gives them their mappings again. Nothing without either.
+    void restore_formats_unmapped(PersistentState const& saved);
     void apply_saved_descriptor_values(PersistentState const& saved);
     void apply_saved_sampling_rates(PersistentState const& saved);
     /// Arm each saved binding and drop them; how many were armed.
@@ -1633,6 +1646,8 @@ class AvbEntityKit
     /// last written (persist() skips an unchanged state).
     std::vector<PersistedListenerBinding> saved_bindings_{};
     std::string persisted_text_{};
+    /// The persistent state's file: entity-state in the entity's state directory, empty without one.
+    std::string persistent_state_path_{};
     bool persistence_active_{false};   ///< a state path is configured
     bool persistence_blocked_{false};  ///< the file did not read at start: nothing written this run
     bool persist_pending_{false};      ///< a listener goal changed this reactor pass
@@ -1648,6 +1663,8 @@ class AvbEntityKit
     std::array<StreamOutputIntervals, MAX_ENTITY_STREAMS> output_counters_{};
     std::optional<int64_t> next_counters_fold_ns_{};
     std::array<bool, MAX_ENTITY_STREAMS> input_bound_{};
+    /// entity_state_dir()'s answer once asked for; unset before.
+    std::optional<std::string> entity_state_dir_{};
     /// Start or stop each talker stream's STREAM_START/STREAM_STOP at @p now:
     /// streaming while it may transmit (talker_should_transmit).
     void update_output_streaming(GateTimePoint now);
@@ -1679,8 +1696,6 @@ class AvbEntityKit
     MaapAddressAcquirer maap_{};
     UpstreamTransitFn on_upstream_transit_{};              ///< set_on_upstream_max_transit_time()
     std::unique_ptr<TalkerTransitTimes> transit_times_{};  ///< this start's, its senders on its handler
-    /// entity_state_dir()'s answer once asked for; unset before.
-    std::optional<std::string> entity_state_dir_{};
     bool link_up_{false};
 
     /// CRF-input media-clock recovery: fed by the CRF stream input's
