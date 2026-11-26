@@ -131,54 +131,11 @@ statusbar_add_module(
   log_sweep_generator_test.cpp
   FUNCTIONAL_TESTS
   avb_entity_kit_functional_test.cpp
-  avb_entity_talker_streams_functional_test.cpp
-  avb_entity_tones_equivalence_functional_test.cpp
-  avb_entity_input_mix_functional_test.cpp
+  avb_entity_io_gate_functional_test.cpp
   FUNCTIONAL_TEST_DATA
   testdata/entity_tone.bin
   testdata/entity_audio.bin
-  testdata/entity_audio_tones_aaf.bin)
-
-# The memory map of an entity (avb/docs/MEMORY_BUDGET.md): built on every
-# platform, as it opens no network. Its tests make the tones model's tones
-# entity, and the audio entity of the same model, and fail when the map's total
-# and the heap the tool counts differ by more than its tolerance, or a part
-# holds more than its budget for this build (skipped for another build).
-statusbar_choice_source(_allocation_count avb_entity_allocation_count
-                        STATUSBAR_ALLOCATION_COUNT)
-add_executable(avb_entity_memory_map_tool avb_entity_memory_map_tool.cpp
-                                          ${_allocation_count})
-target_link_libraries(avb_entity_memory_map_tool PRIVATE statusbar)
-set_target_properties(avb_entity_memory_map_tool
-                      PROPERTIES OUTPUT_NAME statusbar-avb-memory-map)
-set_property(GLOBAL APPEND PROPERTY STATUSBAR_INSTALL_TARGETS
-                                    avb_entity_memory_map_tool)
-# A budget is for one platform: the map's code is told which this build is for.
-set_source_files_properties(
-  avb_entity_memory_map.cpp
-  PROPERTIES COMPILE_DEFINITIONS
-             STATUSBAR_MEMORY_MAP_PLATFORM="${CMAKE_SYSTEM_NAME}")
-set(_tones_blob ${CMAKE_CURRENT_SOURCE_DIR}/testdata/entity_audio_tones_aaf.bin)
-foreach(_entity tones audio-io)
-  add_test(NAME statusbar/avb/memory_map_${_entity}_counted
-           COMMAND avb_entity_memory_map_tool ${_tones_blob}
-                   --entity=${_entity} --check)
-  set_tests_properties(statusbar/avb/memory_map_${_entity}_counted
-                       PROPERTIES SKIP_RETURN_CODE 77)
-endforeach()
-foreach(_budget tones-if2 tones-if1 audio-io-if2)
-  string(REGEX REPLACE "-if[0-9]$" "" _entity ${_budget})
-  set(_file
-      ${CMAKE_CURRENT_SOURCE_DIR}/testdata/memory_budget_${_budget}-${CMAKE_SYSTEM_NAME}.csv
-  )
-  if(EXISTS ${_file})
-    add_test(NAME statusbar/avb/memory_budget_${_budget}
-             COMMAND avb_entity_memory_map_tool ${_tones_blob}
-                     --entity=${_entity} --budget=${_file})
-    set_tests_properties(statusbar/avb/memory_budget_${_budget}
-                         PROPERTIES SKIP_RETURN_CODE 77)
-  endif()
-endforeach()
+  testdata/simple2.bin)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(avb_entity_stereo_io_tool avb_entity_stereo_io_tool.cpp)
