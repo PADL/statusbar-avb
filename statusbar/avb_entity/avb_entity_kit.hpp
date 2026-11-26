@@ -160,32 +160,10 @@ class AvbEntityKit
 #endif
 
     // --- Event handlers (drive the shared SM stack) ---------------------------
-    /// The link is up: the control plane's Link Up, and MAAP's
-    /// PortOperational! (IEEE 1722-2025 B.3.5.9) — the first begins acquiring
-    /// the stream addresses, a later one re-probes the range held. A Link Up
-    /// while the link is already up is a repeat, not a bounce (a runner that
-    /// drives the start-up Link Up itself and then installs a link monitor
-    /// reporting the first state it sees raises two within milliseconds):
-    /// the supervisor's table has no row for it, and MAAP is not told, or the
-    /// second one would restart the probe sequence the first began (five
-    /// PROBEs for four). A Link Down, or stop(), ends the link-up state, so a
-    /// genuine bounce and the Link Up after a restart both go through.
-    void on_link_up(TimePoint time)
-    {
-        // MAAP first, the host after: the host's Link Up starts ADP, held
-        // while the block is being probed (a first acquisition, or a bounce
-        // re-probing the range held), its TMR_DELAY running meanwhile. The
-        // first ENTITY_AVAILABLE goes out once the addresses are defended,
-        // from the acquirer's ready callback, so no listener probes a talker
-        // whose destination address is not yet its own. A repeat (the link
-        // already up) reaches neither MAAP nor the hold.
-        if (!link_up_) {
-            maap_.port_operational(time);
-        }
-        link_up_ = true;
-        host_.hold_adp(!maap_.ready());
-        host_.on_link_up(time);
-    }
+    /// A link up: the control plane's Link Up and MAAP's PortOperational! (IEEE 1722-2025 B.3.5.9), ADP held
+    /// until the block is defended; an unshaped port's speed and MTU read again (IEEE 802.1Q-2022 35.2.2.8.6).
+    /// Idempotent while the link is up (the probe is not restarted); a Link Down, or stop(), ends that state.
+    void on_link_up(TimePoint time);
     void on_link_down(TimePoint time)
     {
         link_up_ = false;
