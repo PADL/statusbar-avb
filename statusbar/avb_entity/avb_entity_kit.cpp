@@ -2798,9 +2798,6 @@ void AvbEntityKit::restore_bindings()
     // Sections 5.3.8.10, 5.3.8.7): its unbind is then no interruption.
     follow_inputs_bound();
     apply_input_stopped_states();
-    if (!config_.kit_data_plane) {
-        restore_input_formats();  // each input's format, saved when a controller last set it (Section 5.3.8.1)
-    }
 }
 
 auto AvbEntityKit::open_listener_streams() -> Status
