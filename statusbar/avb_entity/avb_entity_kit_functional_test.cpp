@@ -16,13 +16,17 @@
 #include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
 #include "statusbar/avb_entity/avb_entity_kit.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_bindings.hpp"
+#include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
-#include "statusbar/avtp/avtp_aaf_stream_output.hpp"
+#include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
+#include "statusbar/avtp/avtp_common_header.hpp"
+#include "statusbar/avtp/avtp_crf.hpp"
+#include "statusbar/avtp/avtp_crf_stream_output.hpp"
 #include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/gptp/gptp.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -3175,116 +3179,133 @@ TEST(avb_entity_kit_input_vlan, an_input_probed_without_a_vlan_joins_its_talker_
 #endif
 
 //
-// GET_STREAM_INFO of a Milan stream input (Milan v1.3 5.4.2.10.1, Table 5.8)
-// and the notifications of its changes (Table 5.20).
+// A Milan input's counters - Milan v1.3 Section 5.3.8.10, Table 5.16
 //
 
 namespace {
 
-namespace info_flag = atdecc::aem::stream_info_flags;
-constexpr uint32_t INFO_BOUND = info_flag::FAST_CONNECT | info_flag::SAVED_STATE | info_flag::CONNECTED;
-constexpr uint32_t INFO_SETTLED = info_flag::STREAM_ID_VALID | info_flag::STREAM_DEST_MAC_VALID | info_flag::STREAM_VLAN_ID_VALID;
-constexpr Eui64 ABSENT_TALKER{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x7E};
+// examples/dual.json: STREAM_INPUT 2 and STREAM_OUTPUT 2 are the CRF pair, 48 kHz, 96 events a timestamp.
+constexpr uint16_t CRF_STREAM = 2;
 
-/// GET_STREAM_INFO of @p stream, as a controller reads it.
-auto stream_info_of(StreamOf const stream) -> atdecc::aem::AemStreamInfoPayload
+/// GET_COUNTERS of STREAM_INPUT @p index of @p kit.
+auto input_counters(KitUnderTest& kit, uint16_t const index) -> atdecc::aem::AemCountersPayload
 {
     atdecc::AemDu header{};
-    header.init_command(atdecc::AEM_COMMAND_GET_STREAM_INFO, atdecc::aem::AemGetStreamInfoCommandPayload::LENGTH);
+    header.init_command(atdecc::AEM_COMMAND_GET_COUNTERS, atdecc::AemDu::AEM_DATA_LENGTH + 4);
     header.controller_entity_id = CONTROLLER_ID;
-    atdecc::aem::AemGetStreamInfoCommandPayload const asked{.descriptor_type = stream.type, .descriptor_index = stream.index};
+    std::array<uint8_t, 4> const body{0x00, 0x05, 0x00, static_cast<uint8_t>(index)};
     std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    auto const result = stream.kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out);
-    EXPECT_EQ(result.status, atdecc::AEM_STATUS_SUCCESS);
-    atdecc::aem::AemStreamInfoPayload info{};
-    span_load(info, std::span<uint8_t const>{out}.first(atdecc::aem::AemStreamInfoPayload::LENGTH));
-    return info;
+    EXPECT_EQ(kit->host().components().aem_handler.handle_command(header, body, out).status, atdecc::AEM_STATUS_SUCCESS);
+    atdecc::aem::AemCountersPayload counters{};
+    span_load(counters, std::span<uint8_t const>{out}.first(sizeof(atdecc::aem::AemCountersPayload)));
+    return counters;
 }
 
-/// A controller registered for a kit's notifications: the GET_STREAM_INFO ones it is sent for
-/// the streams of one descriptor type, the stream inputs unless told otherwise.
-struct StreamInfoWatcher
+// Table 5.16's positions in the counters block.
+constexpr size_t MEDIA_LOCKED = 0;
+constexpr size_t MEDIA_UNLOCKED = 1;
+constexpr size_t STREAM_INTERRUPTED = 2;
+constexpr size_t SEQ_NUM_MISMATCH = 3;
+constexpr size_t TIMESTAMP_UNCERTAIN = 5;
+constexpr size_t UNSUPPORTED_FORMAT = 8;
+constexpr size_t FRAMES_RX = 11;
+
+/// A KitPair with the listener's CRF input bound to the talker's CRF output, settled and reserved.
+struct CrfPair
 {
-    std::vector<atdecc::aem::AemStreamInfoPayload> notified{};
-    uint16_t type{atdecc::aem::DESCRIPTOR_STREAM_INPUT};
+    KitPair pair{"milan13"};
+    ListenerStreams* inputs{nullptr};
+    avtp::CrfStreamOutputContext tx;
+    std::array<uint8_t, avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE> frame{};
+    uint64_t ts{9'000'000'000ULL};
+    int64_t poll_ns{1'000'000'000};
 
-    explicit StreamInfoWatcher(
-        KitUnderTest& kit, Eui64 const& entity = LISTENER_ID, uint16_t const of_type = atdecc::aem::DESCRIPTOR_STREAM_INPUT)
-        : type{of_type}
+    CrfPair()
+        : tx{crf_context(96)}
     {
-        auto& aem = kit->host().components().aem_handler;
-        aem.set_send_response([this](Eui48 const&, std::span<uint8_t const> const frame) {
-            note(frame);
-            return true;
-        });
-        atdecc::AemDu reg{};
-        reg.init_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, atdecc::AemDu::AEM_DATA_LENGTH);
-        reg.target_entity_id = entity;
-        reg.controller_entity_id = OTHER_CONTROLLER_ID;
-        std::array<uint8_t, atdecc::AemDu::LENGTH> frame{};
-        span_store(frame, reg);
-        (void)aem.process_packet(Eui48{0x02, 0, 0, 0, 0, 0x99}, frame, entity);
+        pair.source = CRF_STREAM;
+        pair.sink = CRF_STREAM;
+        pair.bind();
+        pair.run(2 * ROUNDS_PER_SECOND);
+        inputs = pair.listener->listener();
+        EXPECT_TRUE(inputs != nullptr && inputs->slot_for(CRF_STREAM) != nullptr);
+        pair.listener->poll_counters(poll_ns);  // the first interval starts
     }
-    StreamInfoWatcher(StreamInfoWatcher const&) = delete;
-    auto operator=(StreamInfoWatcher const&) -> StreamInfoWatcher& = delete;
+    CrfPair(CrfPair const&) = delete;
+    auto operator=(CrfPair const&) -> CrfPair& = delete;
+    ~CrfPair() = default;
 
-    void note(std::span<uint8_t const> const frame)
+    /// Both kits stopped.
+    void stop()
     {
-        atdecc::AemDu header{};
-        span_load(header, frame);
-        if (!header.is_unsolicited() || header.command_code() != atdecc::AEM_COMMAND_GET_STREAM_INFO) {
-            return;
-        }
-        atdecc::aem::AemStreamInfoPayload body{};
-        span_load(body, frame.subspan(atdecc::AemDu::LENGTH).first(atdecc::aem::AemStreamInfoPayload::LENGTH));
-        if (body.descriptor_type.get() == type) {
-            notified.push_back(body);
-        }
+        EXPECT_TRUE(pair.listener.stop(pair.now));
+        EXPECT_TRUE(pair.talker.stop(pair.now));
     }
 
-    /// The flags of the last notification, the format's bit left out; 0 with none.
-    [[nodiscard]] auto last_flags() const -> uint32_t
+    /// The talker's CRF stream as a sender at @p interval events a timestamp.
+    [[nodiscard]] auto crf_context(uint16_t const interval) -> avtp::CrfStreamOutputContext
     {
-        return notified.empty() ? 0U : notified.back().flags.get() & ~info_flag::STREAM_FORMAT_VALID;
+        StreamSpec const* spec = nullptr;
+        for (auto const& s : pair.talker.talker_specs()) {
+            spec = s.index == CRF_STREAM ? &s : spec;
+        }
+        auto const sid = spec != nullptr ? pair.talker->make_talker_srp_info(*spec).stream_id : nanoavb::StreamId{};
+        return {sid, avtp::CrfType::audio_sample, 48'000, avtp::CrfPull::multiply_1_0, interval, 1};
+    }
+
+    /// The next PDU of @p ctx, its header changed by @p edit, @p length octets of it received.
+    template <typename Edit>
+    void send(avtp::CrfStreamOutputContext& ctx, Edit&& edit, size_t const length)
+    {
+        std::array<uint64_t, 1> const one{ts};
+        EXPECT_EQ(serialize_crf_raw(ctx, frame, one), frame.size());
+        avtp::CrfPdu pdu{};
+        span_load(pdu, std::span<uint8_t const>{frame}.first(avtp::CrfPdu::HEADER_LENGTH));
+        std::forward<Edit>(edit)(pdu);
+        span_store(std::span{frame}.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
+        inputs->on_stream_rx_frame(std::span{frame}.first(length), static_cast<int64_t>(ts) - 2'000'000);
+        ts += 2'000'000;  // 96 events at 48 kHz
+    }
+    void send()
+    {
+        send(tx, [](avtp::CrfPdu&) {}, frame.size());
+    }
+
+    /// The counters a second on, as GET_COUNTERS answers them.
+    auto counters_after_a_second() -> atdecc::aem::AemCountersPayload
+    {
+        pair.listener->poll_counters(poll_ns += AvbEntityKit::COUNTERS_INTERVAL_NS);
+        return input_counters(pair.listener, CRF_STREAM);
     }
 };
 
-/// The listener kit's cycle ends at the pair's time: what changed since the last one is told.
-void end_cycle(KitPair& pair)
-{
-    pair.listener->end_cycle(ns_of(pair.now));
-}
-
 }  // namespace
 
-TEST(avb_entity_kit_stream_info, a_milan_stream_input_reads_as_table_5_8_has_it_from_unbound_to_registered)
+TEST(avb_entity_kit_input_counters, a_bind_zeroes_an_inputs_counters_and_an_unbind_keeps_them)
 {
+    // Milan v1.3 Section 5.3.8.10: zeroed when the input becomes bound, not when it is unbound.
     KitPair pair{"milan13"};
-    auto const input = aaf_input_of(pair);
+    auto* const slot = pair.listener->listener()->slot_for(pair.sink);
+    EXPECT_TRUE(slot != nullptr);
+    int64_t t = 1'000'000'000;
+    pair.listener->poll_counters(t);
+    slot->counters.frames_rx.store(10);
+    slot->counters.seq_num_mismatch.store(3);
+    pair.listener->poll_counters(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
+    auto counters = input_counters(pair.listener, pair.sink);
+    EXPECT_EQ(counters.counters_valid.get(), StreamInputIntervals::VALID);
+    EXPECT_EQ(counters.counters[FRAMES_RX].get(), 1U);  // one interval
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 1U);
 
-    // Not bound: the format, and nothing else.
-    auto info = stream_info_of(input);
-    EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID);
-    EXPECT_EQ(info.stream_id, Eui64{});
-
-    // Bound to a talker that is not there: bound, never settled.
-    pair.controller_sends(
-        controller_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND, ABSENT_TALKER, pair.source, LISTENER_ID, pair.sink));
-    info = stream_info_of(input);
-    EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID | INFO_BOUND | info_flag::NOT_REGISTERING_SRP);
-    EXPECT_EQ(info.stream_id, Eui64{});
-    EXPECT_EQ(info.stream_dest_mac, Eui48{});
-    EXPECT_EQ(info.stream_vlan_id.get(), 0);
-
-    // Bound to the pair's talker, which answers the probe: settled, its Talker attribute not yet registered.
     pair.bind();
-    auto const source = pair.talker->host().components().talker_stream(pair.source);
-    info = stream_info_of(input);
-    EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID | INFO_BOUND | INFO_SETTLED | info_flag::NOT_REGISTERING_SRP);
-    EXPECT_EQ(info.stream_id, source->stream_id);
-    EXPECT_EQ(info.stream_dest_mac, source->stream_dest_mac);
-    EXPECT_EQ(info.stream_vlan_id.get(), source->stream_vlan_id);
-    EXPECT_EQ(info.msrp_accumulated_latency.get(), 0U);
+    counters = input_counters(pair.listener, pair.sink);
+    EXPECT_EQ(counters.counters[FRAMES_RX].get(), 0U);
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 0U);
+    slot->counters.frames_rx.store(20);
+    pair.listener->poll_counters(t += AvbEntityKit::COUNTERS_INTERVAL_NS - 1);  // not yet a second
+    EXPECT_EQ(input_counters(pair.listener, pair.sink).counters[FRAMES_RX].get(), 0U);
+    pair.listener->poll_counters(t += 1);
+    EXPECT_EQ(input_counters(pair.listener, pair.sink).counters[FRAMES_RX].get(), 1U);
 
     // MSRP runs: the matching Talker Advertise is registered, and its latency is the talker's.
     pair.run(2 * ROUNDS_PER_SECOND);
@@ -3301,10 +3322,9 @@ TEST(avb_entity_kit_stream_info, a_milan_stream_input_reads_as_table_5_8_has_it_
     EXPECT_TRUE((stream_info_of(input).flags.get() & info_flag::STREAMING_WAIT) != 0);
     pair.controller_sends(
         controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
-    info = stream_info_of(input);
-    EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID);
-    EXPECT_EQ(info.stream_id, Eui64{});
-    EXPECT_EQ(info.msrp_accumulated_latency.get(), 0U);
+    EXPECT_EQ(input_counters(pair.listener, pair.sink).counters[FRAMES_RX].get(), 1U);
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
 // set_on_upstream_max_transit_time(), set before start: a Milan sink that settles has its talker's offset read and
@@ -3339,1386 +3359,97 @@ TEST(avb_entity_kit_stream_info, a_settled_sink_s_talker_offset_is_read_through_
 
 TEST(avb_entity_kit_stream_info, each_change_of_a_milan_stream_input_is_told_once_at_the_end_of_its_cycle)
 {
+    // An offload data plane's reception of an input counts as the kit's own: Table 5.16's
+    // interval counters, MEDIA_LOCKED from its check of the lock.
     KitPair pair{"milan13"};
-    auto const input = aaf_input_of(pair);
-    StreamInfoWatcher watcher{pair.listener};
-    end_cycle(pair);  // the first look only looks
-    end_cycle(pair);
-    EXPECT_TRUE(watcher.notified.empty());
-
-    // Bound and settled inside one cycle: one notification, of the state at its end.
-    pair.bind();
-    EXPECT_TRUE(watcher.notified.empty());
-    end_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 1U);
-    EXPECT_EQ(watcher.notified.back().descriptor_index.get(), input.index);
-    EXPECT_EQ(watcher.last_flags(), INFO_BOUND | INFO_SETTLED | info_flag::NOT_REGISTERING_SRP);
-    end_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 1U);
-
-    // The Talker attribute registers: its registration state changed.
-    pair.run(2 * ROUNDS_PER_SECOND);
-    end_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 2U);
-    EXPECT_EQ(watcher.last_flags(), INFO_BOUND | INFO_SETTLED | info_flag::MSRP_ACC_LAT_VALID);
-
-    // STOP_STREAMING is told as it is answered, and not a second time at the end of the cycle.
-    EXPECT_EQ(streaming_command(input, atdecc::AEM_COMMAND_STOP_STREAMING), atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(watcher.notified.size(), 3U);
-    EXPECT_TRUE((watcher.last_flags() & info_flag::STREAMING_WAIT) != 0);
-    end_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 3U);
-
-    // Unbound: connected state, stream ID, address, VLAN and registration all go in one notification.
-    pair.controller_sends(
-        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
-    end_cycle(pair);
-    EXPECT_EQ(watcher.last_flags(), 0U);
-    EXPECT_EQ(watcher.notified.back().stream_id, Eui64{});
-    auto const told = watcher.notified.size();
-    end_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), told);
-}
-
-TEST(avb_entity_kit_stream_info, a_format_change_alone_is_not_told_as_stream_info)
-{
-    KitPair pair{"milan13"};
-    auto const input = unmapped_aaf_input_of(pair);
-    StreamInfoWatcher watcher{pair.listener};
-    end_cycle(pair);
-    EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_SUCCESS);
-    end_cycle(pair);
-    EXPECT_TRUE(watcher.notified.empty());
-}
-
-// IEEE 1722.1-2021 7.5.2: "An unsolicited notification is generated when the ATDECC Entity internally, either through
-// a front panel interface or its normal operation, updates an object in a similar way to one of the above commands",
-// SET_STREAM_INFO among them. A connection made or lost changes what GET_STREAM_INFO of the input answers.
-TEST(avb_entity_kit_stream_info, each_change_of_a_classic_stream_input_is_told_once_at_the_end_of_its_cycle)
-{
-    KitPair pair{"classic"};
-    auto const input = aaf_input_of(pair);
-    StreamInfoWatcher watcher{pair.listener};
-    end_cycle(pair);  // the first look only looks
-    end_cycle(pair);
-    EXPECT_TRUE(watcher.notified.empty());
-
-    pair.bind();
-    pair.run(2 * ROUNDS_PER_SECOND);
-    EXPECT_TRUE(watcher.notified.empty());  // nothing is told before the cycle ends
-    end_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 1U);
-    EXPECT_EQ(watcher.notified.back().descriptor_index.get(), input.index);
-    uint32_t const connected = watcher.last_flags();
-    EXPECT_TRUE((connected & info_flag::CONNECTED) != 0 && (connected & info_flag::STREAM_ID_VALID) != 0);
-    EXPECT_TRUE(watcher.notified.back().stream_id != Eui64{});
-    end_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 1U);  // told once
-
-    pair.controller_sends(
-        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
-    pair.run(ROUNDS_PER_SECOND);
-    end_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 2U);
-    EXPECT_EQ(watcher.last_flags() & info_flag::CONNECTED, 0U);
-    end_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 2U);
+    int64_t t = 1'000'000'000;
+    pair.listener->poll_counters(t);
+    EXPECT_TRUE(pair.listener->listener()->notify_offload_received(
+        pair.sink,
+        {.frames_rx = 8, .seq_num_mismatch = 1, .timestamp_uncertain = 2, .timestamp_valid = 8, .media_locked = true},
+        48));
+    pair.listener->poll_counters(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
+    auto const counters = input_counters(pair.listener, pair.sink);
+    EXPECT_EQ(counters.counters[MEDIA_LOCKED].get(), 1U);
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 1U);  // one interval
+    EXPECT_EQ(counters.counters[TIMESTAMP_UNCERTAIN].get(), 1U);
+    EXPECT_EQ(counters.counters[FRAMES_RX].get(), 1U);
     EXPECT_TRUE(pair.listener.stop(pair.now));
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
-//
-// GET_STREAM_INFO of a stream output - Milan v1.3 5.4.2.10.2, Table 5.9, Table 5.20
-//
-
-namespace {
-
-/// What Table 5.9 marks valid for a stream output at any time: its id, address, VLAN and latency.
-constexpr uint32_t OUTPUT_KNOWN =
-    info_flag::STREAM_ID_VALID | info_flag::STREAM_DEST_MAC_VALID | info_flag::STREAM_VLAN_ID_VALID | info_flag::MSRP_ACC_LAT_VALID;
-
-/// The AAF output of the talker kit of a pair, with the pair's bind aimed at it.
-auto aaf_output_of(KitPair& pair) -> StreamOf
+TEST(avb_entity_kit_input_counters, a_crf_input_counts_media_lock_from_its_timestamps)
 {
-    (void)aaf_input_of(pair);
-    return StreamOf{.kit = pair.talker, .index = pair.source, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
-}
-
-/// The controller unbinds the pair's input.
-void unbind(KitPair& pair)
-{
-    pair.controller_sends(
-        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
-}
-
-/// The talker kit's cycle ends at the pair's time.
-void end_talker_cycle(KitPair& pair)
-{
-    pair.talker->end_cycle(ns_of(pair.now));
-}
-
-}  // namespace
-
-TEST(avb_entity_kit_stream_info, a_milan_stream_output_reads_as_table_5_9_has_it_from_undeclared_to_connected)
-{
-    KitPair pair{"milan13"};
-    pair.no_leave_alls();  // the test times the departure of a Listener attribute
-    auto const output = aaf_output_of(pair);
-    auto const source = pair.talker->host().components().talker_stream(pair.source);
-    auto const declared = pair.talker->make_talker_srp_info(pair.talker.talker_specs()[pair.source]);
-
-    // No listener wants the stream, so nothing is declared (4.3.3.1). The stream's own
-    // parameters are known all the same, and the latency it will declare.
-    auto info = stream_info_of(output);
-    EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN);
-    EXPECT_EQ(info.stream_id, source->stream_id);
-    EXPECT_EQ(info.stream_dest_mac, source->stream_dest_mac);
-    EXPECT_EQ(info.stream_vlan_id.get(), source->stream_vlan_id);
-    EXPECT_EQ(info.msrp_accumulated_latency.get(), declared.accumulated_latency);
-
-    // A listener probed: the Talker Advertise is declared, and no Listener attribute registered yet.
-    pair.bind();
-    info = stream_info_of(output);
-    EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN | info_flag::NOT_REGISTERING_SRP);
-
-    // MSRP runs: the listener's Listener Ready is registered.
-    pair.run(2 * ROUNDS_PER_SECOND);
-    info = stream_info_of(output);
-    EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN | info_flag::CONNECTED);
-    EXPECT_EQ(info.msrp_accumulated_latency.get(), declared.accumulated_latency);
-    // The entity declares no Talker Failed: no failure is ever marked valid.
-    EXPECT_EQ(info.msrp_failure_code.get(), 0);
-    EXPECT_EQ(info.msrp_failure_bridge_id, Eui64{});
-
-    // Unbound: the Listener attribute goes, the Talker Advertise stays while the probe is recent.
-    unbind(pair);
-    pair.run(ROUNDS_PER_SECOND);
-    EXPECT_EQ(stream_info_of(output).flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN | info_flag::NOT_REGISTERING_SRP);
-
-    // Fifteen seconds after the last probe nobody wants the stream: nothing is declared.
-    pair.run(16 * ROUNDS_PER_SECOND);
-    EXPECT_EQ(stream_info_of(output).flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN);
-}
-
-TEST(avb_entity_kit_stream_info, each_change_of_a_milan_stream_output_is_told_once_at_the_end_of_its_cycle)
-{
-    KitPair pair{"milan13"};
-    pair.no_leave_alls();  // the test times the departure of a Listener attribute
-    auto const output = aaf_output_of(pair);
-    StreamInfoWatcher watcher{pair.talker, TALKER_ID, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
-    end_talker_cycle(pair);  // the first look only looks
-    end_talker_cycle(pair);
-    EXPECT_TRUE(watcher.notified.empty());
-
-    // Table 5.20, "MSRP Talker attribute declaration state (Stream Output only)".
-    pair.bind();
-    EXPECT_TRUE(watcher.notified.empty());
-    end_talker_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 1U);
-    EXPECT_EQ(watcher.notified.back().descriptor_index.get(), output.index);
-    EXPECT_EQ(watcher.last_flags(), OUTPUT_KNOWN | info_flag::NOT_REGISTERING_SRP);
-    end_talker_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 1U);
-
-    // "MSRP Listener attribute registration state (Stream Output only)".
-    pair.run(2 * ROUNDS_PER_SECOND);
-    end_talker_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 2U);
-    EXPECT_EQ(watcher.last_flags(), OUTPUT_KNOWN | info_flag::CONNECTED);
-
-    // The Listener attribute withdrawn, then the declaration: one notification each.
-    unbind(pair);
-    pair.run(ROUNDS_PER_SECOND);
-    end_talker_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 3U);
-    EXPECT_EQ(watcher.last_flags(), OUTPUT_KNOWN | info_flag::NOT_REGISTERING_SRP);
-    pair.run(16 * ROUNDS_PER_SECOND);
-    end_talker_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 4U);
-    EXPECT_EQ(watcher.last_flags(), OUTPUT_KNOWN);
-    end_talker_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 4U);
-}
-
-TEST(avb_entity_kit_stream_info, a_classic_stream_output_keeps_its_ieee_flags_and_tells_each_change_of_them)
-{
-    KitPair pair{"classic"};
-    auto const output = aaf_output_of(pair);
-    StreamInfoWatcher watcher{pair.talker, TALKER_ID, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
-    end_talker_cycle(pair);  // the first look only looks
-    end_talker_cycle(pair);
-    EXPECT_TRUE(watcher.notified.empty());
-    // IEEE 1722.1-2021 7.5.2: "An unsolicited notification is generated when the ATDECC Entity internally ... or its
-    // normal operation, updates an object in a similar way to one of the above commands." A connection is one.
-    pair.bind();
-    pair.run(2 * ROUNDS_PER_SECOND);
-    end_talker_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 1U);
-    EXPECT_EQ(watcher.notified.back().descriptor_index.get(), output.index);
-    EXPECT_EQ(watcher.last_flags(), OUTPUT_KNOWN | info_flag::CONNECTED);
-    end_talker_cycle(pair);
-    EXPECT_EQ(watcher.notified.size(), 1U);  // told once
-    // Table 7-145: CONNECTED is the ACMP connection, and no flag is made of MSRP.
-    uint32_t const flags = stream_info_of(output).flags.get();
-    EXPECT_EQ(flags, info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN | info_flag::CONNECTED);
-    // The 48 octets of IEEE 1722.1-2013 carry the presentation time offset in the latency field.
-    EXPECT_EQ(stream_info_of(output).msrp_accumulated_latency.get(), pair.talker->presentation_offset_ns(output.index));
-}
-
-TEST(avb_entity_kit_stream_info, an_output_that_answers_in_84_octets_reports_the_latency_it_declares_whatever_its_acmp)
-{
-    // IEEE 1722.1-2021 7.4.16.2: in its layout the field "is the value that is being advertised by the Talker
-    // itself". The layout decides, not the connection management: here IEEE 1722.1's, answering in 84 octets.
-    KitPair pair{"classic"};
-    auto const output = aaf_output_of(pair);
-    pair.talker->host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
-    EXPECT_NE(pair.talker->talker_accumulated_latency_ns(), pair.talker->presentation_offset_ns(output.index));
-    EXPECT_EQ(stream_info_of(output).msrp_accumulated_latency.get(), pair.talker->talker_accumulated_latency_ns());
-    EXPECT_TRUE(pair.listener.stop(pair.now));
-    EXPECT_TRUE(pair.talker.stop(pair.now));
-}
-
-//
-// Clock sources: which the entity runs, and the one chosen kept across a
-// restart (Milan v1.3 5.3.11.1). The model is examples/crf-generator.json.
-//
-
-namespace {
-
-constexpr uint16_t LOCAL_SOURCE = 0;
-constexpr uint16_t GPTP_SOURCE = 1;
-constexpr uint16_t SYSTEM_SOURCE = 2;
-constexpr uint16_t PTP_SOURCE = 3;
-
-/// The configuration of a kit over the CRF generator model, with the state directory @p state.
-auto crf_generator_config(std::string state_dir = {}) -> AvbEntityAudioIOConfig
-{
-    auto config = make_config(2, "classic");
-    config.descriptor_storage_blob =
-        load_file(statusbar::test::functional_test_data(__FILE__, "testdata/entity_crf_generator.bin"));
-    config.state_dir = std::move(state_dir);
-    return config;
-}
-
-/// A state directory of this process's own, removed with the object.
-struct OwnStateDir
-{
-    std::filesystem::path state{
-        std::filesystem::temp_directory_path() / ("statusbar_clock_sources_test_" + std::to_string(::getpid()))};
-
-    OwnStateDir()
-    {
-        std::filesystem::remove_all(state);
-        std::filesystem::create_directories(state);
+    // A CRF input locks on a steady timestamp step (IEEE 1722-2016 Clause 10.4) and unlocks on a
+    // lost PDU; a PDU of another format is discarded and counted in UNSUPPORTED_FORMAT.
+    CrfPair crf;
+    for (int k = 0; k < 20; ++k) {
+        crf.send();
     }
-    OwnStateDir(OwnStateDir const&) = delete;
-    auto operator=(OwnStateDir const&) -> OwnStateDir& = delete;
-    ~OwnStateDir() { std::filesystem::remove_all(state); }
+    auto counters = crf.counters_after_a_second();
+    EXPECT_EQ(counters.counters[MEDIA_LOCKED].get(), 1U);
+    EXPECT_EQ(counters.counters[MEDIA_UNLOCKED].get(), 0U);
+    EXPECT_EQ(counters.counters[FRAMES_RX].get(), 1U);  // one interval, however many PDUs
+    EXPECT_EQ(counters.counters[UNSUPPORTED_FORMAT].get(), 0U);
 
-    /// The file a kit of crf_generator_config() saves its clock sources in.
-    [[nodiscard]] auto file() const -> std::filesystem::path
-    {
-        return state / entity_state_dir_name(crf_generator_config().entity_id) / entity_state_file::CLOCK_SOURCES;
-    }
-
-    /// Put @p text where an earlier run would have saved its clock sources.
-    void save(std::string_view const text) const
-    {
-        std::filesystem::create_directories(file().parent_path());
-        std::ofstream{file(), std::ios::binary} << text;
-    }
-
-    [[nodiscard]] auto saved() const -> std::string
-    {
-        std::ifstream in(file(), std::ios::binary);
-        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    }
-};
-
-/// SET_CLOCK_SOURCE of clock domain 0 to @p source, as a controller asks it; the status answered.
-auto ask_clock_source(KitUnderTest& kit, uint16_t const source) -> uint8_t
-{
-    atdecc::AemDu header{};
-    header.init_command(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, atdecc::aem::AemClockSourcePayload::LENGTH);
-    header.controller_entity_id = CONTROLLER_ID;
-    atdecc::aem::AemClockSourcePayload const asked{
-        .descriptor_type = atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, .descriptor_index = 0, .clock_source_index = source};
-    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    return kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out).status;
+    crf.ts += 2'000'000;  // one PDU lost
+    crf.send();
+    auto other = crf.crf_context(160);
+    crf.send(other, [](avtp::CrfPdu&) {}, crf.frame.size());
+    counters = crf.counters_after_a_second();
+    EXPECT_EQ(counters.counters[MEDIA_UNLOCKED].get(), 1U);
+    EXPECT_EQ(counters.counters[STREAM_INTERRUPTED].get(), 1U);
+    EXPECT_EQ(counters.counters[UNSUPPORTED_FORMAT].get(), 1U);
+    crf.stop();
 }
 
-/// The clock source GET_CLOCK_SOURCE reports for clock domain 0.
-auto reported_clock_source(KitUnderTest& kit) -> uint16_t
+TEST(avb_entity_kit_input_counters, a_rejected_crf_pdu_is_unsupported_and_keeps_its_place_in_the_sequence)
 {
-    atdecc::AemDu header{};
-    header.init_command(atdecc::AEM_COMMAND_GET_CLOCK_SOURCE, atdecc::aem::AemGetClockSourceCommandPayload::LENGTH);
-    header.controller_entity_id = CONTROLLER_ID;
-    atdecc::aem::AemGetClockSourceCommandPayload const asked{
-        .descriptor_type = atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, .descriptor_index = 0};
-    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    auto const result = kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out);
-    EXPECT_EQ(result.status, atdecc::AEM_STATUS_SUCCESS);
-    atdecc::aem::AemClockSourcePayload answered{};
-    span_load(answered, std::span<uint8_t const>{out}.first(atdecc::aem::AemClockSourcePayload::LENGTH));
-    return answered.clock_source_index.get();
+    // Milan v1.3 Section 5.3.8.10: a CRF PDU the input rejects is still a Stream Data AVTPDU of the
+    // stream, one with sv=0 as well (tally_rejected_pdu): each is counted in the interval it came in.
+    CrfPair crf;
+    auto const typed = [](uint8_t const type, bool const sv) {
+        return [type, sv](avtp::CrfPdu& pdu) {
+            pdu.set_type(type);
+            pdu.set_sv(sv);
+        };
+    };
+    crf.send(crf.tx, typed(1, true), crf.frame.size());
+    crf.send(crf.tx, typed(7, true), crf.frame.size());  // a CRF type IEEE 1722-2016 does not define
+    crf.send(crf.tx, typed(1, true), crf.frame.size());
+    auto counters = crf.counters_after_a_second();
+    EXPECT_EQ(counters.counters[UNSUPPORTED_FORMAT].get(), 1U);
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 0U);
+    crf.send(crf.tx, typed(1, false), crf.frame.size());
+    EXPECT_EQ(crf.counters_after_a_second().counters[UNSUPPORTED_FORMAT].get(), 2U);  // the sv=0 one too
+    crf.stop();
 }
 
-constexpr TimePoint CLOCK_TEST_START{std::chrono::seconds{1}};
-
-}  // namespace
-
-TEST(avb_entity_kit_clock_source, the_kit_knows_what_each_clock_source_of_the_model_is)
+TEST(avb_entity_kit_input_counters, a_short_crf_pdu_is_unsupported_and_keeps_its_place_in_the_sequence)
 {
-    KitUnderTest kit{crf_generator_config()};
-    EXPECT_TRUE(kit->clock_source_kind(LOCAL_SOURCE) == ClockSourceKind::Internal);
-    EXPECT_TRUE(kit->clock_source_kind(GPTP_SOURCE) == ClockSourceKind::Gptp);
-    EXPECT_TRUE(kit->clock_source_kind(SYSTEM_SOURCE) == ClockSourceKind::External);
-    EXPECT_TRUE(kit->clock_source_kind(PTP_SOURCE) == ClockSourceKind::External);
-    EXPECT_FALSE(kit->clock_source_kind(4).has_value());
-    EXPECT_TRUE(kit->clock_source_runs(LOCAL_SOURCE));
-    EXPECT_TRUE(kit->clock_source_runs(GPTP_SOURCE));
-    EXPECT_FALSE(kit->clock_source_runs(SYSTEM_SOURCE));
-    EXPECT_FALSE(kit->clock_source_runs(PTP_SOURCE));
+    CrfPair crf;
+    crf.send();
+    crf.send(crf.tx, [](avtp::CrfPdu&) {}, avtp::AVTP_COMMON_HEADER_LENGTH + 4);  // the common header, then cut short
+    crf.send();
+    auto const counters = crf.counters_after_a_second();
+    EXPECT_EQ(counters.counters[UNSUPPORTED_FORMAT].get(), 1U);
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 0U);
+    crf.stop();
 }
 
-TEST(avb_entity_kit_clock_source, a_source_nothing_can_follow_is_refused_not_supported_and_the_source_in_force_stays)
+TEST(avb_entity_kit_input_counters, a_frame_of_another_subtype_on_an_inputs_stream_is_an_unsupported_format)
 {
-    KitUnderTest kit{crf_generator_config()};
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-    EXPECT_EQ(ask_clock_source(kit, GPTP_SOURCE), atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_TRUE(kit->active_clock_source_kind() == ClockSourceKind::Gptp);
-
-    // IEEE 1722.1-2021 7.4.23: the response carries the old value when the command fails.
-    for (uint16_t const refused : {SYSTEM_SOURCE, PTP_SOURCE}) {
-        EXPECT_EQ(ask_clock_source(kit, refused), atdecc::AEM_STATUS_NOT_SUPPORTED);
-        EXPECT_EQ(reported_clock_source(kit), GPTP_SOURCE);
-        EXPECT_EQ(kit->active_clock_source(), GPTP_SOURCE);
-    }
-    // A source that is not of the clock domain's list is another matter.
-    EXPECT_EQ(ask_clock_source(kit, 4), atdecc::AEM_STATUS_BAD_ARGUMENTS);
-
-    EXPECT_EQ(ask_clock_source(kit, LOCAL_SOURCE), atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(reported_clock_source(kit), LOCAL_SOURCE);
-    EXPECT_TRUE(kit->active_clock_source_kind() == ClockSourceKind::Internal);
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_clock_source, a_source_the_entity_names_by_its_symbol_is_taken)
-{
-    KitUnderTest kit{crf_generator_config()};
-    kit->run_clock_source("system_clock");
-    kit->run_clock_source("no_such_symbol");  // the blob has none: nothing bound
-    kit->run_clock_source("crf_out");         // a stream output's symbol is no clock source
-    EXPECT_TRUE(kit->clock_source_runs(SYSTEM_SOURCE));
-    EXPECT_FALSE(kit->clock_source_runs(PTP_SOURCE));
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-
-    EXPECT_EQ(ask_clock_source(kit, SYSTEM_SOURCE), atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(reported_clock_source(kit), SYSTEM_SOURCE);
-    EXPECT_TRUE(kit->active_clock_source_kind() == ClockSourceKind::External);
-    EXPECT_EQ(ask_clock_source(kit, PTP_SOURCE), atdecc::AEM_STATUS_NOT_SUPPORTED);
-    EXPECT_EQ(reported_clock_source(kit), SYSTEM_SOURCE);
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_clock_source, the_chosen_source_is_saved_and_in_force_again_after_a_restart)
-{
-    OwnStateDir const dir;
-    {
-        KitUnderTest kit{crf_generator_config(dir.state.string())};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_FALSE(std::filesystem::exists(dir.file()));  // nothing chosen, nothing saved
-        EXPECT_EQ(ask_clock_source(kit, GPTP_SOURCE), atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(dir.saved(), std::string{"statusbar-clock-sources v1\ndomain 0 1\n"});
-        // A refused source saves nothing.
-        EXPECT_EQ(ask_clock_source(kit, PTP_SOURCE), atdecc::AEM_STATUS_NOT_SUPPORTED);
-        EXPECT_EQ(dir.saved(), std::string{"statusbar-clock-sources v1\ndomain 0 1\n"});
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    // Another process: the fixture builds its kit on source 0 until the start restores the saved one.
-    KitUnderTest again{crf_generator_config(dir.state.string())};
-    EXPECT_EQ(again->active_clock_source(), LOCAL_SOURCE);
-    EXPECT_TRUE(again.start(CLOCK_TEST_START));
-    EXPECT_EQ(again->active_clock_source(), GPTP_SOURCE);
-    EXPECT_TRUE(again->active_clock_source_kind() == ClockSourceKind::Gptp);
-    EXPECT_EQ(reported_clock_source(again), GPTP_SOURCE);
-
-    // And the next choice replaces the saved one.
-    EXPECT_EQ(ask_clock_source(again, LOCAL_SOURCE), atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(dir.saved(), std::string{"statusbar-clock-sources v1\ndomain 0 0\n"});
-    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_clock_source, a_saved_source_the_entity_names_is_restored_and_one_nothing_follows_is_not)
-{
-    OwnStateDir const dir;
-    dir.save("statusbar-clock-sources v1\ndomain 0 2\n");
-    {
-        // Nothing follows the system time here: the model's authored source, gPTP, stays reported.
-        KitUnderTest kit{crf_generator_config(dir.state.string())};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_EQ(kit->active_clock_source(), LOCAL_SOURCE);  // as the fixture built it
-        EXPECT_EQ(reported_clock_source(kit), GPTP_SOURCE);
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    KitUnderTest follows{crf_generator_config(dir.state.string())};
-    follows->run_clock_source("system_clock");
-    EXPECT_TRUE(follows.start(CLOCK_TEST_START));
-    EXPECT_EQ(follows->active_clock_source(), SYSTEM_SOURCE);
-    EXPECT_EQ(reported_clock_source(follows), SYSTEM_SOURCE);
-    EXPECT_TRUE(follows.stop(CLOCK_TEST_START));
-}
-
-//
-// The value of a CONTROL the entity keeps is saved, no more than once a second, and is the control's again
-// after a restart (AvbEntityKit::keep_control_value)
-//
-
-namespace {
-
-/// CONTROL 1 and CONTROL 2 of examples/audio-tones-aaf.json: tone 1's frequency (20 to 20000 Hz, 1000 in the
-/// model) and its gain, each one LINEAR_FLOAT value.
-constexpr uint16_t TONE_FREQUENCY = 1;
-constexpr uint16_t TONE_GAIN = 2;
-constexpr std::string_view TONE_FREQUENCY_SYMBOL{"tone_1_frequency_hz"};
-
-auto tones_config(std::string state_dir) -> AvbEntityAudioIOConfig
-{
-    auto config = make_config(2, "classic");
-    config.descriptor_storage_blob =
-        load_file(statusbar::test::functional_test_data(__FILE__, "testdata/entity_audio_tones_aaf.bin"));
-    config.state_dir = std::move(state_dir);
-    return config;
-}
-
-/// A state directory of this process's own for the control values, removed with the object.
-struct ControlValuesDir
-{
-    std::filesystem::path state{
-        std::filesystem::temp_directory_path() / ("statusbar_control_values_test_" + std::to_string(::getpid()))};
-
-    ControlValuesDir()
-    {
-        std::filesystem::remove_all(state);
-        std::filesystem::create_directories(state);
-    }
-    ControlValuesDir(ControlValuesDir const&) = delete;
-    auto operator=(ControlValuesDir const&) -> ControlValuesDir& = delete;
-    ~ControlValuesDir() { std::filesystem::remove_all(state); }
-
-    [[nodiscard]] auto file() const -> std::filesystem::path
-    {
-        return state / entity_state_dir_name(tones_config({}).entity_id) / entity_state_file::CONTROL_VALUES;
-    }
-    void save(std::string_view const text) const
-    {
-        std::filesystem::create_directories(file().parent_path());
-        std::ofstream{file(), std::ios::binary} << text;
-    }
-    [[nodiscard]] auto saved() const -> std::string
-    {
-        std::ifstream in(file(), std::ios::binary);
-        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    }
-};
-
-/// A SET_CONTROL of CONTROL @p index to the one float @p value, as a controller asks it; the status answered.
-auto set_float_control(KitUnderTest& kit, uint16_t const index, float const value) -> uint8_t
-{
-    atdecc::aem::AemControlPayloadHeader const payload{
-        .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index};
-    std::vector<uint8_t> body(atdecc::aem::AemControlPayloadHeader::LENGTH + sizeof(float), 0);
-    span_store(std::span<uint8_t>{body}, payload);
-    span_store(
-        std::span<uint8_t>{body}.subspan(atdecc::aem::AemControlPayloadHeader::LENGTH),
-        ieee::quadlet_t{std::bit_cast<uint32_t>(value)});
-    atdecc::AemDu header{};
-    header.init_command(atdecc::AEM_COMMAND_SET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
-    header.controller_entity_id = CONTROLLER_ID;
-    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    return kit->host().components().aem_handler.handle_command(header, body, out).status;
-}
-
-/// The one float a GET_CONTROL of CONTROL @p index answers; 0 when it answers anything else.
-auto get_float_control(KitUnderTest& kit, uint16_t const index) -> float
-{
-    atdecc::aem::AemControlPayloadHeader const payload{
-        .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index};
-    std::vector<uint8_t> body(atdecc::aem::AemControlPayloadHeader::LENGTH, 0);
-    span_store(std::span<uint8_t>{body}, payload);
-    atdecc::AemDu header{};
-    header.init_command(atdecc::AEM_COMMAND_GET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
-    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    auto const response = kit->host().components().aem_handler.handle_command(header, body, out);
-    auto const values = std::span<uint8_t const>{out}.first(response.size).subspan(atdecc::aem::AemControlPayloadHeader::LENGTH);
-    ieee::quadlet_t raw{};
-    if (values.size() != sizeof(float)) {
-        return 0.0F;
-    }
-    span_load(raw, values);
-    return std::bit_cast<float>(raw.get());
-}
-
-/// A frequency the model's control allows and KeepingKit's handler refuses.
-constexpr float REFUSED_HZ = 666.0F;
-
-/// A kit of the tones model that keeps tone 1's frequency, and says what its handler was last handed.
-struct KeepingKit
-{
-    KitUnderTest kit;
-    float handed{0.0F};
-
-    explicit KeepingKit(std::string state_dir)
-        : kit{tones_config(std::move(state_dir))}
-    {
-        kit->on_control_symbol(symbol_code(TONE_FREQUENCY_SYMBOL), [this](std::span<uint8_t const> const value) -> uint8_t {
-            ieee::quadlet_t raw{};
-            span_load(raw, value);
-            handed = std::bit_cast<float>(raw.get());
-            return handed == REFUSED_HZ ? atdecc::AEM_STATUS_BAD_ARGUMENTS : atdecc::AEM_STATUS_SUCCESS;
-        });
-        kit->keep_control_value(symbol_code(TONE_FREQUENCY_SYMBOL));
-    }
-};
-
-constexpr int64_t CONTROL_TEST_NS = 5'000'000'000;
-constexpr int64_t CONTROL_TEST_MS = 1'000'000;
-constexpr int64_t CONTROL_TEST_SECOND = 1'000'000'000;
-constexpr std::string_view SAVED_440{"statusbar-control-values v1\ncontrol 1 43dc0000\n"};
-constexpr std::string_view SAVED_442{"statusbar-control-values v1\ncontrol 1 43dd0000\n"};
-constexpr std::string_view SAVED_443{"statusbar-control-values v1\ncontrol 1 43dd8000\n"};
-
-}  // namespace
-
-TEST(avb_entity_kit_control_values, a_kept_controls_value_is_saved_at_the_end_of_the_cycle_it_was_set_in)
-{
-    ControlValuesDir const dir;
-    KeepingKit keeping{dir.state.string()};
-    auto& kit = keeping.kit;
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-    kit->end_cycle(CONTROL_TEST_NS);
-    EXPECT_FALSE(std::filesystem::exists(dir.file()));  // nothing set, nothing saved
-
-    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 440.0F), atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(keeping.handed, 440.0F);
-    EXPECT_FALSE(std::filesystem::exists(dir.file()));  // the command saves nothing itself
-    kit->end_cycle(CONTROL_TEST_NS + (10 * CONTROL_TEST_MS));
-    EXPECT_EQ(dir.saved(), std::string{SAVED_440});
-
-    // A control the entity does not keep is set and not saved; a value refused saves nothing, be it by
-    // the model's range or by the control's handler.
-    EXPECT_EQ(set_float_control(kit, TONE_GAIN, -6.0F), atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 5.0F), atdecc::AEM_STATUS_BAD_ARGUMENTS);
-    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, REFUSED_HZ), atdecc::AEM_STATUS_BAD_ARGUMENTS);
-    EXPECT_EQ(get_float_control(kit, TONE_FREQUENCY), 440.0F);
-    std::filesystem::remove(dir.file());
-    kit->end_cycle(CONTROL_TEST_NS + (5 * CONTROL_TEST_SECOND));
-    EXPECT_FALSE(std::filesystem::exists(dir.file()));
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    EXPECT_FALSE(std::filesystem::exists(dir.file()));  // nothing waited at the stop
-}
-
-TEST(avb_entity_kit_control_values, values_set_within_a_second_of_a_save_are_saved_once_when_the_second_is_over)
-{
-    ControlValuesDir const dir;
-    KeepingKit keeping{dir.state.string()};
-    auto& kit = keeping.kit;
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 440.0F), atdecc::AEM_STATUS_SUCCESS);
-    kit->end_cycle(CONTROL_TEST_NS);
-    EXPECT_EQ(dir.saved(), std::string{SAVED_440});
-
-    // A value every 10 ms, as a moving slider gives them: none is written until a second after the save.
-    int writes = 0;
-    for (int64_t ms = 10; ms < 1000; ms += 10) {
-        EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 441.0F + static_cast<float>(ms)), atdecc::AEM_STATUS_SUCCESS);
-        kit->end_cycle(CONTROL_TEST_NS + (ms * CONTROL_TEST_MS));
-        writes += dir.saved() == SAVED_440 ? 0 : 1;
-    }
-    EXPECT_EQ(writes, 0);
-    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 442.0F), atdecc::AEM_STATUS_SUCCESS);
-    kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_SECOND - 1);
-    EXPECT_EQ(dir.saved(), std::string{SAVED_440});
-    // The second is over: the last value set is the one saved, with no further command.
-    kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_SECOND);
-    EXPECT_EQ(dir.saved(), std::string{SAVED_442});
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_control_values, a_value_that_waits_at_a_stop_is_saved_and_is_the_controls_after_a_restart)
-{
-    ControlValuesDir const dir;
-    {
-        KeepingKit keeping{dir.state.string()};
-        auto& kit = keeping.kit;
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 440.0F), atdecc::AEM_STATUS_SUCCESS);
-        kit->end_cycle(CONTROL_TEST_NS);
-        EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 443.0F), atdecc::AEM_STATUS_SUCCESS);
-        kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_MS);
-        EXPECT_EQ(dir.saved(), std::string{SAVED_440});  // held back by the pacer
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-        EXPECT_EQ(dir.saved(), std::string{SAVED_443});  // a stop is not
-    }
-    // Another process: the model's 1000 Hz until the start puts the saved value back, through the handler.
-    KeepingKit again{dir.state.string()};
-    EXPECT_EQ(get_float_control(again.kit, TONE_FREQUENCY), 1000.0F);
-    EXPECT_TRUE(again.kit.start(CLOCK_TEST_START));
-    EXPECT_EQ(again.handed, 443.0F);
-    EXPECT_EQ(get_float_control(again.kit, TONE_FREQUENCY), 443.0F);
-    // Putting it back was no change: nothing is written again.
-    std::filesystem::remove(dir.file());
-    again.kit->end_cycle(CONTROL_TEST_NS);
-    EXPECT_FALSE(std::filesystem::exists(dir.file()));
-    EXPECT_TRUE(again.kit.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_control_values, a_saved_value_is_put_back_only_where_the_entity_keeps_it_and_the_model_takes_it)
-{
-    ControlValuesDir const dir;
-    // 5 Hz, below the control's range, for the kept control; -6 dBFS for one nobody keeps.
-    dir.save("statusbar-control-values v1\ncontrol 1 40a00000\ncontrol 2 c0c00000\n");
-    {
-        KeepingKit keeping{dir.state.string()};
-        EXPECT_TRUE(keeping.kit.start(CLOCK_TEST_START));
-        EXPECT_EQ(keeping.handed, 0.0F);
-        EXPECT_EQ(get_float_control(keeping.kit, TONE_FREQUENCY), 1000.0F);
-        EXPECT_EQ(get_float_control(keeping.kit, TONE_GAIN), -20.0F);
-        EXPECT_TRUE(keeping.kit.stop(CLOCK_TEST_START));
-    }
-    // A file that is not one: the model's values, and the kit starts.
-    dir.save("statusbar-control-values v1\ncontrol 1 zz\n");
-    KeepingKit corrupt{dir.state.string()};
-    EXPECT_TRUE(corrupt.kit.start(CLOCK_TEST_START));
-    EXPECT_EQ(get_float_control(corrupt.kit, TONE_FREQUENCY), 1000.0F);
-    EXPECT_TRUE(corrupt.kit.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_control_values, with_no_state_directory_a_kept_control_is_set_and_nothing_is_saved)
-{
-    ControlValuesDir const dir;
-    KeepingKit keeping{std::string{}};
-    auto& kit = keeping.kit;
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 440.0F), atdecc::AEM_STATUS_SUCCESS);
-    kit->end_cycle(CONTROL_TEST_NS);
-    EXPECT_EQ(get_float_control(kit, TONE_FREQUENCY), 440.0F);
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    EXPECT_TRUE(std::filesystem::is_empty(dir.state));
-}
-
-//
-// The entity name a controller set is kept across a restart (Milan v1.3 5.3.13)
-//
-
-namespace {
-
-/// The file a kit of crf_generator_config() saves its entity name in.
-auto entity_name_file_of(OwnStateDir const& dir) -> std::filesystem::path
-{
-    return dir.state / entity_state_dir_name(crf_generator_config().entity_id) / entity_state_file::ENTITY_NAME;
-}
-
-auto text_of(std::filesystem::path const& file) -> std::string
-{
-    std::ifstream in(file, std::ios::binary);
-    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-}
-
-/// One name of a descriptor: its type, its index and the name's index in it.
-struct NameOf
-{
-    uint16_t type{atdecc::aem::DESCRIPTOR_ENTITY};
-    uint16_t index{0};
-    uint16_t name_index{0};
-};
-
-/// SET_NAME (or GET_NAME, with no @p name) of @p which, as a controller sends it: the status and
-/// the name in the answer.
-auto name_command(KitUnderTest& kit, NameOf const which, std::optional<std::string_view> const name = std::nullopt)
-    -> std::pair<uint8_t, std::string>
-{
-    // descriptor_type, descriptor_index, name_index, configuration_index 0, then the name.
-    std::array<uint8_t, 8 + atdecc::aem::AtdeccString::LENGTH> body{
-        static_cast<uint8_t>(which.type >> 8U),
-        static_cast<uint8_t>(which.type),
-        static_cast<uint8_t>(which.index >> 8U),
-        static_cast<uint8_t>(which.index),
-        0,
-        static_cast<uint8_t>(which.name_index)};
-    atdecc::aem::AtdeccString const sent{name.value_or(std::string_view{})};
-    std::ranges::copy(sent.value, body.begin() + 8);
-    std::span<uint8_t const> const payload{body.data(), name.has_value() ? body.size() : size_t{8}};
-    atdecc::AemDu header{};
-    header.init_command(
-        name.has_value() ? atdecc::AEM_COMMAND_SET_NAME : atdecc::AEM_COMMAND_GET_NAME,
-        static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + payload.size()));
-    header.controller_entity_id = CONTROLLER_ID;
-    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    auto const r = kit->host().components().aem_handler.handle_command(header, payload, out);
-    atdecc::aem::AtdeccString answered{};
-    std::copy_n(out.begin() + 8, atdecc::aem::AtdeccString::LENGTH, answered.value.begin());
-    return {r.status, std::string{reinterpret_cast<char const*>(answered.value.data()), answered.length()}};
-}
-
-/// The same for the entity name.
-auto entity_name_command(KitUnderTest& kit, std::optional<std::string_view> const name = std::nullopt)
-    -> std::pair<uint8_t, std::string>
-{
-    return name_command(kit, NameOf{}, name);
-}
-
-/// The object_name READ_DESCRIPTOR shows for descriptor @p index of @p type; empty when it is not read.
-auto read_object_name(KitUnderTest& kit, uint16_t const type, uint16_t const index) -> std::string
-{
-    std::array<uint8_t, 8> const asked{
-        0,
-        0,
-        0,
-        0,
-        static_cast<uint8_t>(type >> 8U),
-        static_cast<uint8_t>(type),
-        static_cast<uint8_t>(index >> 8U),
-        static_cast<uint8_t>(index)};
-    atdecc::AemDu header{};
-    header.init_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + asked.size()));
-    header.controller_entity_id = CONTROLLER_ID;
-    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    auto const r = kit->host().components().aem_handler.handle_command(header, asked, out);
-    // The answer: configuration_index, reserved, then the descriptor, whose object_name is 4 octets in.
-    atdecc::aem::AtdeccString name{};
-    std::copy_n(out.begin() + 8, atdecc::aem::AtdeccString::LENGTH, name.value.begin());
-    bool const read = r.status == atdecc::AEM_STATUS_SUCCESS;
-    return read ? std::string{reinterpret_cast<char const*>(name.value.data()), name.length()} : std::string{};
-}
-
-/// The group_name READ_DESCRIPTOR shows in the ENTITY descriptor.
-auto read_group_name(KitUnderTest& kit) -> std::string
-{
-    std::array<uint8_t, 8> const asked{};  // configuration 0, ENTITY 0
-    atdecc::AemDu header{};
-    header.init_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + asked.size()));
-    header.controller_entity_id = CONTROLLER_ID;
-    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    (void)kit->host().components().aem_handler.handle_command(header, asked, out);
-    atdecc::aem::DescriptorEntity entity{};
-    span_load(entity, std::span<uint8_t const>{out}.subspan(4));
-    return std::string{reinterpret_cast<char const*>(entity.group_name.value.data()), entity.group_name.length()};
-}
-
-/// The file a kit of crf_generator_config() saves its group name and object names in.
-auto user_names_file_of(OwnStateDir const& dir) -> std::filesystem::path
-{
-    return dir.state / entity_state_dir_name(crf_generator_config().entity_id) / entity_state_file::USER_NAMES;
-}
-
-constexpr NameOf GROUP_NAME{.name_index = 1};
-
-}  // namespace
-
-//
-// The sampling rate a controller set is kept across a restart (Milan v1.3 5.3.5.1)
-//
-
-namespace {
-
-/// The configuration of a kit over the model whose AUDIO_UNIT 0 lists 48, 96 and 192 kHz
-/// (testdata/entity_rates.bin), with the state directory @p state.
-auto rates_config(std::string state_dir = {}) -> AvbEntityAudioIOConfig
-{
-    auto config = make_config(2, "classic");
-    config.descriptor_storage_blob = load_file(statusbar::test::functional_test_data(__FILE__, "testdata/entity_rates.bin"));
-    config.state_dir = std::move(state_dir);
-    return config;
-}
-
-/// The file a kit of rates_config() saves its sampling rate in.
-auto sampling_rates_file_of(OwnStateDir const& dir) -> std::filesystem::path
-{
-    return dir.state / entity_state_dir_name(rates_config().entity_id) / entity_state_file::SAMPLING_RATES;
-}
-
-/// SET_SAMPLING_RATE of AUDIO_UNIT 0 (or GET_SAMPLING_RATE, with no @p rate), as a controller
-/// sends it: the status and the rate in the answer.
-auto rate_command(KitUnderTest& kit, std::optional<uint32_t> const rate = std::nullopt) -> std::pair<uint8_t, uint32_t>
-{
-    std::array<uint8_t, atdecc::aem::AemSamplingRatePayload::LENGTH> body{};
-    span_store(
-        std::span{body},
-        atdecc::aem::AemSamplingRatePayload{
-            .descriptor_type = atdecc::aem::DESCRIPTOR_AUDIO_UNIT, .descriptor_index = 0, .sampling_rate = rate.value_or(0U)});
-    std::span<uint8_t const> const payload{body.data(), rate.has_value() ? body.size() : size_t{4}};
-    atdecc::AemDu header{};
-    header.init_command(
-        rate.has_value() ? atdecc::AEM_COMMAND_SET_SAMPLING_RATE : atdecc::AEM_COMMAND_GET_SAMPLING_RATE,
-        static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + payload.size()));
-    header.controller_entity_id = CONTROLLER_ID;
-    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    auto const r = kit->host().components().aem_handler.handle_command(header, payload, out);
-    atdecc::aem::AemSamplingRatePayload answer{};
-    span_load(answer, std::span<uint8_t const>{out}.first(atdecc::aem::AemSamplingRatePayload::LENGTH));
-    return {r.status, answer.sampling_rate.get()};
-}
-
-/// The entity's data plane: the rates it was asked to run at, each taken or refused with `answer`.
-struct UnitRateHook
-{
-    std::vector<uint32_t> asked{};
-    uint8_t answer{atdecc::AEM_STATUS_SUCCESS};
-
-    void install(KitUnderTest& kit)
-    {
-        kit->set_on_unit_rate_changed([this](uint32_t const rate, std::span<AvbEntityKit::RetimedFormat const>) {
-            asked.push_back(rate);
-            return answer;
-        });
-    }
-};
-
-}  // namespace
-
-TEST(avb_entity_kit_rate_kept, a_rate_a_controller_sets_is_saved_and_asked_of_the_data_plane_again_at_the_next_start)
-{
-    OwnStateDir const dir;
-    {
-        KitUnderTest kit{rates_config(dir.state.string())};
-        UnitRateHook data_plane;
-        data_plane.install(kit);
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_TRUE(data_plane.asked.empty());  // nothing saved, nothing asked
-        EXPECT_FALSE(std::filesystem::exists(sampling_rates_file_of(dir)));
-        EXPECT_EQ(rate_command(kit, 96'000).first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(text_of(sampling_rates_file_of(dir)), std::string{"statusbar-sampling-rates v1\nunit 0 96000\n"});
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    KitUnderTest again{rates_config(dir.state.string())};
-    UnitRateHook data_plane;
-    data_plane.install(again);
-    EXPECT_EQ(rate_command(again).second, 48'000U);  // the model's, before the start
-    EXPECT_TRUE(again.start(CLOCK_TEST_START));
-    EXPECT_TRUE(data_plane.asked == std::vector<uint32_t>{96'000});
-    EXPECT_EQ(rate_command(again).second, 96'000U);
-    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_rate_kept, a_rate_the_data_plane_refuses_is_not_saved_and_a_saved_one_it_refuses_is_not_in_force)
-{
-    OwnStateDir const dir;
-    {
-        KitUnderTest kit{rates_config(dir.state.string())};
-        UnitRateHook data_plane;
-        data_plane.answer = atdecc::AEM_STATUS_NOT_SUPPORTED;
-        data_plane.install(kit);
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_NE(rate_command(kit, 96'000).first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_FALSE(std::filesystem::exists(sampling_rates_file_of(dir)));
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    std::filesystem::create_directories(sampling_rates_file_of(dir).parent_path());
-    std::ofstream{sampling_rates_file_of(dir), std::ios::binary} << "statusbar-sampling-rates v1\nunit 0 96000\n";
-    KitUnderTest again{rates_config(dir.state.string())};
-    UnitRateHook data_plane;
-    data_plane.answer = atdecc::AEM_STATUS_NOT_SUPPORTED;
-    data_plane.install(again);
-    EXPECT_TRUE(again.start(CLOCK_TEST_START));
-    EXPECT_TRUE(data_plane.asked == std::vector<uint32_t>{96'000});
-    EXPECT_EQ(rate_command(again).second, 48'000U);
-    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_rate_kept, a_saved_rate_is_left_by_an_entity_with_no_rate_hook_or_when_the_file_is_not_one)
-{
-    for (std::string_view const text :
-         {"statusbar-sampling-rates v1\nunit 0 96000\n", "not the file\n", "statusbar-sampling-rates v1\nunit 0 44100\n"}) {
-        OwnStateDir const dir;
-        std::filesystem::create_directories(sampling_rates_file_of(dir).parent_path());
-        std::ofstream{sampling_rates_file_of(dir), std::ios::binary} << text;
-        KitUnderTest kit{rates_config(dir.state.string())};
-        UnitRateHook data_plane;
-        if (text.ends_with("44100\n")) {
-            data_plane.install(kit);  // a rate the model does not list is not asked of the data plane at all
-        }
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_TRUE(data_plane.asked.empty());
-        EXPECT_EQ(rate_command(kit).second, 48'000U);
-        EXPECT_EQ(text_of(sampling_rates_file_of(dir)), std::string{text});  // and the file is as it was
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-}
-
-TEST(avb_entity_kit_rate_kept, a_rate_put_back_at_a_start_is_told_to_no_controller)
-{
-    OwnStateDir const dir;
-    std::filesystem::create_directories(sampling_rates_file_of(dir).parent_path());
-    std::ofstream{sampling_rates_file_of(dir), std::ios::binary} << "statusbar-sampling-rates v1\nunit 0 96000\n";
-    KitUnderTest kit{rates_config(dir.state.string())};
-    UnitRateHook data_plane;
-    data_plane.install(kit);
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-    EXPECT_EQ(rate_command(kit).second, 96'000U);
-
-    // The re-timed streams were notified at the start, to nobody: a controller that registers
-    // afterwards is sent no SET_STREAM_FORMAT held over from it.
-    int stream_format_notices = 0;
-    auto& aem = kit->host().components().aem_handler;
-    aem.set_send_response([&](Eui48 const&, std::span<uint8_t const> const frame) {
-        atdecc::AemDu header{};
-        span_load(header, frame);
-        stream_format_notices += header.is_unsolicited() && header.command_code() == atdecc::AEM_COMMAND_SET_STREAM_FORMAT ? 1 : 0;
-        return true;
-    });
-    atdecc::AemDu reg{};
-    reg.init_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, atdecc::AemDu::AEM_DATA_LENGTH);
-    reg.target_entity_id = rates_config().entity_id;
-    reg.controller_entity_id = OTHER_CONTROLLER_ID;
-    std::array<uint8_t, atdecc::AemDu::LENGTH> frame{};
-    span_store(frame, reg);
-    (void)aem.process_packet(Eui48{0x02, 0, 0, 0, 0, 0x99}, frame, reg.target_entity_id);
-    (void)rate_command(kit);
-    EXPECT_EQ(stream_format_notices, 0);
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-}
-
-//
-// What the Milan vendor unique commands set is kept across a restart (Milan v1.3 5.4.4.2, 5.4.4.4)
-//
-
-namespace {
-
-/// A Milan device over the tone generator's model, with the state directory @p state.
-auto milan_device_config(std::string state_dir = {}) -> AvbEntityAudioIOConfig
-{
-    auto config = make_config(2, "milan13", true);
-    config.state_dir = std::move(state_dir);
-    return config;
-}
-
-/// The file a kit of milan_device_config() saves its Milan settings in.
-auto milan_settings_file_of(OwnStateDir const& dir) -> std::filesystem::path
-{
-    return dir.state / entity_state_dir_name(milan_device_config().entity_id) / entity_state_file::MILAN_SETTINGS;
-}
-
-/// A controller sends MVU @p command with @p body to @p kit.
-void send_mvu(KitUnderTest& kit, uint16_t const command, std::span<uint8_t const> const body)
-{
-    Eui64 const entity = milan_device_config().entity_id;
-    atdecc::AecpMvuDu cmd{};
-    cmd.init_command(command, static_cast<uint16_t>(body.size()));
-    cmd.protocol_id = atdecc::MVU_PROTOCOL_ID;
-    cmd.common.target_entity_id = entity;
-    cmd.common.controller_entity_id = CONTROLLER_ID;
-    std::vector<uint8_t> packet(atdecc::AecpMvuDu::LENGTH + body.size());
-    span_copy(std::span<uint8_t>{packet}.first(atdecc::AecpMvuDu::LENGTH), make_const_span(cmd));
-    std::ranges::copy(body, packet.begin() + static_cast<std::ptrdiff_t>(atdecc::AecpMvuDu::LENGTH));
-    (void)kit->host().components().aem_handler.process_packet(Eui48{0x02, 0, 0, 0, 0, 0x99}, packet, entity);
-}
-
-/// SET_MEDIA_CLOCK_REFERENCE_INFO of clock domain 0: the user priority and the domain name, or
-/// the fields @p flags mark.
-void set_media_clock_reference(
-    KitUnderTest& kit,
-    uint8_t const priority,
-    std::string_view const name,
-    uint8_t const flags = atdecc::MVU_MCR_FLAGS_MEDIA_CLOCK_REFERENCE_PRIORITY_VALID |
-        atdecc::MVU_MCR_FLAGS_MEDIA_CLOCK_DOMAIN_NAME_VALID)
-{
-    atdecc::MvuMediaClockReferenceInfoPayload payload{};
-    payload.flags = flags;
-    payload.user_mcr_prio = priority;
-    payload.media_clock_domain_name = atdecc::aem::AtdeccString{name};
-    send_mvu(kit, atdecc::MVU_COMMAND_SET_MEDIA_CLOCK_REFERENCE_INFO, make_const_span(payload));
-}
-
-void set_system_unique_id(KitUnderTest& kit, uint64_t const id, std::string_view const name)
-{
-    atdecc::MvuSystemUniqueIdPayload const payload{.system_unique_id = id, .system_name = atdecc::aem::AtdeccString{name}};
-    send_mvu(kit, atdecc::MVU_COMMAND_SET_SYSTEM_UNIQUE_ID, make_const_span(payload));
-}
-
-}  // namespace
-
-TEST(avb_entity_kit_milan_settings, what_a_controller_sets_is_saved_and_in_force_again_after_a_restart)
-{
-    OwnStateDir const dir;
-    {
-        KitUnderTest kit{milan_device_config(dir.state.string())};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_FALSE(std::filesystem::exists(milan_settings_file_of(dir)));  // nothing set, nothing kept
-        set_media_clock_reference(kit, 200, "Stage");
-        EXPECT_EQ(text_of(milan_settings_file_of(dir)), std::string{"statusbar-milan-settings v1\ndomain 0 200 5374616765\n"});
-        set_system_unique_id(kit, 0x1122334455667788ULL, "Hall");
-        EXPECT_EQ(
-            text_of(milan_settings_file_of(dir)),
-            std::string{"statusbar-milan-settings v1\nsystem 1122334455667788 48616c6c\ndomain 0 200 5374616765\n"});
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    KitUnderTest again{milan_device_config(dir.state.string())};
-    EXPECT_TRUE(again.start(CLOCK_TEST_START));
-    auto const& aem = again->host().components().aem_handler;
-    EXPECT_EQ(aem.media_clock_reference_info(0).user_mcr_prio.get(), 200);
-    EXPECT_TRUE(aem.media_clock_reference_info(0).media_clock_domain_name.as_string_view() == "Stage");
-    EXPECT_EQ(aem.system_unique_id().system_unique_id.get(), 0x1122334455667788ULL);
-    EXPECT_TRUE(aem.system_unique_id().system_name.as_string_view() == "Hall");
-    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_milan_settings, a_saved_file_that_cannot_be_read_leaves_the_defaults)
-{
-    OwnStateDir const dir;
-    std::filesystem::create_directories(milan_settings_file_of(dir).parent_path());
-    std::ofstream{milan_settings_file_of(dir), std::ios::binary} << "not the file\n";
-    KitUnderTest kit{milan_device_config(dir.state.string())};
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-    auto const& aem = kit->host().components().aem_handler;
-    EXPECT_TRUE(aem.media_clock_reference_info(0).media_clock_domain_name.as_string_view() == "DEFAULT");
-    EXPECT_FALSE(aem.user_mcr_priority(0).has_value());
-    EXPECT_EQ(aem.system_unique_id().system_unique_id.get(), uint64_t{0});
-    // A setting is still taken, and saved over what was there: a name with no user priority.
-    set_media_clock_reference(kit, 64, "Pit", atdecc::MVU_MCR_FLAGS_MEDIA_CLOCK_DOMAIN_NAME_VALID);
-    EXPECT_EQ(text_of(milan_settings_file_of(dir)), std::string{"statusbar-milan-settings v1\ndomain 0 - 506974\n"});
-    // A system with a name and the id 0 is kept too.
-    set_system_unique_id(kit, 0, "Hall");
-    EXPECT_EQ(
-        text_of(milan_settings_file_of(dir)),
-        std::string{"statusbar-milan-settings v1\nsystem 0000000000000000 48616c6c\ndomain 0 - 506974\n"});
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-}
-
-//
-// The presentation time offset a controller set is kept across a restart (Milan v1.3 5.3.7.6)
-//
-
-namespace {
-
-/// The file a kit of crf_generator_config() saves its presentation time offsets in.
-auto max_transit_times_file_of(OwnStateDir const& dir) -> std::filesystem::path
-{
-    return dir.state / entity_state_dir_name(crf_generator_config().entity_id) / entity_state_file::MAX_TRANSIT_TIMES;
-}
-
-}  // namespace
-
-TEST(avb_entity_kit_max_transit_time, an_offset_a_controller_sets_is_saved_and_in_force_again_after_a_restart)
-{
-    OwnStateDir const dir;
-    uint16_t index = 0;
-    {
-        KitUnderTest kit{crf_generator_config(dir.state.string())};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        index = kit.talker_specs().front().index;
-        EXPECT_FALSE(std::filesystem::exists(max_transit_times_file_of(dir)));  // nothing set, nothing kept
-        EXPECT_EQ(
-            transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 1'500'000).first,
-            atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(
-            text_of(max_transit_times_file_of(dir)),
-            "statusbar-max-transit-times v1\noutput " + std::to_string(index) + " 1500000\n");
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    KitUnderTest again{crf_generator_config(dir.state.string())};
-    EXPECT_TRUE(again.start(CLOCK_TEST_START));
-    EXPECT_EQ(again->presentation_offset_ns(index), 1'500'000U);
-    EXPECT_EQ(transit_time_command(again, atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME, index).second, uint64_t{1'500'000});
-    EXPECT_EQ(again->talker().presentation_shift(index), 500'000);  // the model is not Milan: 1 ms configured
-    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_max_transit_time, a_saved_file_that_cannot_be_read_or_names_no_stream_output_leaves_the_configured_offset)
-{
-    for (std::string_view const text : {"not the file\n", "statusbar-max-transit-times v1\noutput 7 1500000\n"}) {
-        OwnStateDir const dir;
-        std::filesystem::create_directories(max_transit_times_file_of(dir).parent_path());
-        std::ofstream{max_transit_times_file_of(dir), std::ios::binary} << text;
-        KitUnderTest kit{crf_generator_config(dir.state.string())};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        uint16_t const index = kit.talker_specs().front().index;
-        EXPECT_EQ(kit->presentation_offset_ns(index), 1'000'000U);
-        EXPECT_EQ(kit->talker().presentation_shift(index), 0);
-        EXPECT_EQ(kit->talker().presentation_shift(7), 0);  // no stream output 7: nothing is shifted for it
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-}
-
-TEST(avb_entity_kit_max_transit_time, only_the_stream_outputs_a_controller_set_have_a_line)
-{
-    // The tone generator's model has two stream outputs.
-    OwnStateDir const dir;
-    auto config = make_config(2, "classic");
-    config.state_dir = dir.state.string();
-    KitUnderTest kit{config};
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-    uint16_t const index = kit.talker_specs().back().index;
-    EXPECT_NE(index, kit.talker_specs().front().index);
-    EXPECT_EQ(
-        transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 3'000'000).first, atdecc::AEM_STATUS_SUCCESS);
-    auto const file = dir.state / entity_state_dir_name(config.entity_id) / entity_state_file::MAX_TRANSIT_TIMES;
-    EXPECT_EQ(text_of(file), "statusbar-max-transit-times v1\noutput " + std::to_string(index) + " 3000000\n");
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-}
-
-//
-// The other names of Milan v1.3 5.3.13: the group name and the object names
-//
-
-TEST(avb_entity_kit_user_names, each_kind_of_object_the_model_has_takes_a_name_and_read_descriptor_shows_it)
-{
-    using namespace atdecc::aem;
-    KitUnderTest kit{crf_generator_config()};
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-    int named = 0;
-    for (uint16_t const type :
-         {DESCRIPTOR_CONFIGURATION,
-          DESCRIPTOR_AUDIO_UNIT,
-          DESCRIPTOR_STREAM_INPUT,
-          DESCRIPTOR_STREAM_OUTPUT,
-          DESCRIPTOR_AVB_INTERFACE,
-          DESCRIPTOR_CLOCK_SOURCE,
-          DESCRIPTOR_AUDIO_CLUSTER,
-          DESCRIPTOR_CLOCK_DOMAIN,
-          DESCRIPTOR_CONTROL,
-          DESCRIPTOR_TIMING,
-          DESCRIPTOR_PTP_INSTANCE,
-          DESCRIPTOR_PTP_PORT}) {
-        NameOf const object{.type = type};
-        if (name_command(kit, object).first != atdecc::AEM_STATUS_SUCCESS) {
-            continue;  // the model has no such descriptor
-        }
-        std::string const name = "Object " + std::to_string(type);
-        EXPECT_EQ(name_command(kit, object, name).first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(name_command(kit, object).second, name);
-        EXPECT_EQ(read_object_name(kit, type, 0), name);
-        ++named;
-    }
-    // The CRF generator's model has nine of the twelve kinds: no audio unit, stream input or audio cluster.
-    EXPECT_EQ(named, 9);
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-
-    // The tone generator's model has those three.
-    KitUnderTest tone{make_config(2, "milan13")};
-    EXPECT_TRUE(tone.start(CLOCK_TEST_START));
-    for (uint16_t const type : {DESCRIPTOR_AUDIO_UNIT, DESCRIPTOR_STREAM_INPUT, DESCRIPTOR_AUDIO_CLUSTER}) {
-        EXPECT_EQ(name_command(tone, NameOf{.type = type}, "Renamed").first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(read_object_name(tone, type, 0), std::string{"Renamed"});
-    }
-    EXPECT_TRUE(tone.stop(CLOCK_TEST_START));
-}
-
-// Milan v1.3 5.4.2.11: "The PAAD-AE shall support setting all the names contained in the descriptors it
-// implements." 5.4.2.12 says it of GET_NAME. A jack's name is none of 5.3.13's list.
-TEST(avb_entity_kit_user_names, a_jack_takes_a_name_too_and_keeps_it_over_a_restart)
-{
-    using namespace atdecc::aem;
-    OwnStateDir const dir;
-    auto config = make_io_config(LISTENER_ID, "milan13");
-    config.state_dir = dir.state.string();
-    {
-        KitUnderTest kit{config};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        for (uint16_t const type : {DESCRIPTOR_JACK_INPUT, DESCRIPTOR_JACK_OUTPUT}) {
-            NameOf const jack{.type = type};
-            EXPECT_EQ(name_command(kit, jack).first, atdecc::AEM_STATUS_SUCCESS);
-            EXPECT_FALSE(name_command(kit, jack).second.empty());  // the model's
-            std::string const name = "Jack " + std::to_string(type);
-            EXPECT_EQ(name_command(kit, jack, name).first, atdecc::AEM_STATUS_SUCCESS);
-            EXPECT_EQ(name_command(kit, jack).second, name);
-            EXPECT_EQ(read_object_name(kit, type, 0), name);
-        }
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    KitUnderTest again{config};
-    EXPECT_TRUE(again.start(CLOCK_TEST_START));
-    EXPECT_EQ(name_command(again, NameOf{.type = DESCRIPTOR_JACK_INPUT}).second, std::string{"Jack 7"});
-    EXPECT_EQ(read_object_name(again, DESCRIPTOR_JACK_OUTPUT, 0), std::string{"Jack 8"});
-    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
-}
-
-// Every kind of node on one interface has the same entity ID. What a controller set on one model is
-// not applied to another, and is there again when the first model is back.
-TEST(avb_entity_kit_user_names, a_name_saved_for_one_model_is_not_given_to_another_model_of_the_same_entity)
-{
-    using namespace atdecc::aem;
-    OwnStateDir const dir;
-    NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
-    auto audio = make_io_config(LISTENER_ID, "milan13");
-    audio.state_dir = dir.state.string();
-    auto generator = crf_generator_config(dir.state.string());
-    generator.entity_id = LISTENER_ID;
-    // Neither is given a model ID: each has the one derived from its model, as the tools' entities do.
-    audio.entity_model_id = Eui64{};
-    generator.entity_model_id = Eui64{};
-    EXPECT_NE(entity_model_id_of(audio), entity_model_id_of(generator));
-    auto const entity_dir = dir.state / entity_state_dir_name(LISTENER_ID);
-    {
-        KitUnderTest kit{audio};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_EQ(name_command(kit, output, "Mix out").first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    EXPECT_EQ(text_of(entity_dir / "model"), entity_state_dir_name(entity_model_id_of(audio)) + "\n");
-    {
-        KitUnderTest kit{generator};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_NE(name_command(kit, output).second, std::string{"Mix out"});
-        EXPECT_FALSE(name_command(kit, output).second.empty());  // the generator model's own
-        EXPECT_EQ(name_command(kit, output, "Clock out").first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    EXPECT_EQ(text_of(entity_dir / "model"), entity_state_dir_name(entity_model_id_of(generator)) + "\n");
-    EXPECT_TRUE(std::filesystem::exists(entity_dir / ("model-" + entity_state_dir_name(entity_model_id_of(audio))) / "user-names"));
-    KitUnderTest again{audio};
-    EXPECT_TRUE(again.start(CLOCK_TEST_START));
-    EXPECT_EQ(name_command(again, output).second, std::string{"Mix out"});
-    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_user_names, the_group_name_and_object_names_are_saved_and_in_force_again_after_a_restart)
-{
-    using namespace atdecc::aem;
-    OwnStateDir const dir;
-    NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
-    NameOf const domain{.type = DESCRIPTOR_CLOCK_DOMAIN};
-    std::string authored_output;
-    std::string authored_group;
-    {
-        KitUnderTest kit{crf_generator_config(dir.state.string())};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        authored_output = name_command(kit, output).second;
-        authored_group = name_command(kit, GROUP_NAME).second;
-        EXPECT_FALSE(std::filesystem::exists(user_names_file_of(dir)));  // nothing renamed, nothing kept
-        EXPECT_EQ(name_command(kit, GROUP_NAME, "Band").first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(name_command(kit, output, "Clock out").first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(name_command(kit, domain, "House").first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(
-            text_of(user_names_file_of(dir)),
-            std::string{"statusbar-user-names v1\ngroup 42616e64\nobject 6 0 436c6f636b206f7574\nobject 36 0 486f757365\n"});
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    KitUnderTest again{crf_generator_config(dir.state.string())};
-    EXPECT_TRUE(again.start(CLOCK_TEST_START));
-    EXPECT_EQ(name_command(again, GROUP_NAME).second, std::string{"Band"});
-    EXPECT_EQ(read_group_name(again), std::string{"Band"});
-    EXPECT_EQ(name_command(again, output).second, std::string{"Clock out"});
-    EXPECT_EQ(read_object_name(again, DESCRIPTOR_STREAM_OUTPUT, 0), std::string{"Clock out"});
-    EXPECT_EQ(name_command(again, domain).second, std::string{"House"});
-
-    // An empty name is the authored one again, and its line goes.
-    EXPECT_EQ(name_command(again, output, "").first, atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(name_command(again, output).second, authored_output);
-    EXPECT_EQ(name_command(again, GROUP_NAME, "").first, atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(name_command(again, GROUP_NAME).second, authored_group);
-    EXPECT_EQ(read_group_name(again), authored_group);
-    EXPECT_EQ(text_of(user_names_file_of(dir)), std::string{"statusbar-user-names v1\nobject 36 0 486f757365\n"});
-    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_user_names, a_name_that_is_none_of_the_list_is_still_refused)
-{
-    using namespace atdecc::aem;
-    KitUnderTest kit{crf_generator_config()};
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-    // A second name of a stream output, a third of the entity, a stream output the model has not.
-    EXPECT_NE(name_command(kit, NameOf{.type = DESCRIPTOR_STREAM_OUTPUT, .name_index = 1}, "x").first, atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_NE(name_command(kit, NameOf{.name_index = 2}, "x").first, atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_NE(name_command(kit, NameOf{.type = DESCRIPTOR_STREAM_OUTPUT, .index = 99}, "x").first, atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_user_names, a_saved_file_that_cannot_be_read_or_names_objects_now_gone_leaves_the_models_names)
-{
-    using namespace atdecc::aem;
-    NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
-    KitUnderTest plain{crf_generator_config()};
-    EXPECT_TRUE(plain.start(CLOCK_TEST_START));
-    std::string const authored = name_command(plain, output).second;
-    EXPECT_TRUE(plain.stop(CLOCK_TEST_START));
-    for (std::string_view const text : {"not the file\n", "statusbar-user-names v1\nobject 6 99 4141\nobject 77 0 4141\n"}) {
-        OwnStateDir const dir;
-        std::filesystem::create_directories(user_names_file_of(dir).parent_path());
-        std::ofstream{user_names_file_of(dir), std::ios::binary} << text;
-        KitUnderTest kit{crf_generator_config(dir.state.string())};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_EQ(name_command(kit, output).second, authored);
-        // The entity still takes a name, and saves what is in force over what was there.
-        EXPECT_EQ(name_command(kit, output, "Pit").first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(text_of(user_names_file_of(dir)), std::string{"statusbar-user-names v1\nobject 6 0 506974\n"});
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-}
-
-TEST(avb_entity_kit_entity_name, a_name_a_controller_sets_is_saved_and_the_entitys_again_after_a_restart)
-{
-    OwnStateDir const dir;
-    std::string configured;
-    {
-        KitUnderTest kit{crf_generator_config(dir.state.string())};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        configured = entity_name_command(kit).second;
-        EXPECT_FALSE(configured.empty());
-        // An entity nobody named keeps no file.
-        EXPECT_FALSE(std::filesystem::exists(entity_name_file_of(dir)));
-        EXPECT_EQ(entity_name_command(kit, "Stage left").first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(entity_name_command(kit).second, std::string{"Stage left"});
-        EXPECT_EQ(text_of(entity_name_file_of(dir)), std::string{"statusbar-entity-name v1\nname 5374616765206c656674\n"});
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    KitUnderTest again{crf_generator_config(dir.state.string())};
-    EXPECT_TRUE(again.start(CLOCK_TEST_START));
-    EXPECT_EQ(entity_name_command(again).second, std::string{"Stage left"});
-    // A later name replaces the one kept.
-    EXPECT_EQ(entity_name_command(again, "Stage right").first, atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(text_of(entity_name_file_of(dir)), serialize_entity_name(atdecc::aem::AtdeccString{"Stage right"}));
-    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
-    EXPECT_NE(configured, std::string{"Stage left"});
-}
-
-TEST(avb_entity_kit_entity_name, a_saved_name_that_cannot_be_read_leaves_the_configured_one)
-{
-    OwnStateDir const dir;
-    std::filesystem::create_directories(entity_name_file_of(dir).parent_path());
-    std::ofstream{entity_name_file_of(dir), std::ios::binary} << "not the file\n";
-    KitUnderTest kit{crf_generator_config(dir.state.string())};
-    KitUnderTest plain{crf_generator_config()};
-    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-    EXPECT_TRUE(plain.start(CLOCK_TEST_START));
-    EXPECT_EQ(entity_name_command(kit).second, entity_name_command(plain).second);
-    // The entity still takes a name, and saves it over what was there.
-    EXPECT_EQ(entity_name_command(kit, "Pit").first, atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(text_of(entity_name_file_of(dir)), std::string{"statusbar-entity-name v1\nname 506974\n"});
-    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    EXPECT_TRUE(plain.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_entity_name, with_no_state_directory_a_name_is_taken_and_not_kept)
-{
-    {
-        KitUnderTest kit{crf_generator_config()};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_EQ(entity_name_command(kit, "Stage left").first, atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(entity_name_command(kit).second, std::string{"Stage left"});
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
-    KitUnderTest again{crf_generator_config()};
-    EXPECT_TRUE(again.start(CLOCK_TEST_START));
-    EXPECT_NE(entity_name_command(again).second, std::string{"Stage left"});
-    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
-}
-
-TEST(avb_entity_kit_clock_source, a_saved_file_that_names_no_source_of_the_model_or_cannot_be_read_changes_nothing)
-{
-    for (std::string_view const text :
-         {"statusbar-clock-sources v1\ndomain 0 9\n", "statusbar-clock-sources v1\ndomain 3 1\n", "not the file\n"}) {
-        OwnStateDir const dir;
-        dir.save(text);
-        KitUnderTest kit{crf_generator_config(dir.state.string())};
-        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
-        EXPECT_EQ(kit->active_clock_source(), LOCAL_SOURCE);
-        EXPECT_EQ(reported_clock_source(kit), GPTP_SOURCE);
-        // The entity still takes a choice, and saves it over what was there.
-        EXPECT_EQ(ask_clock_source(kit, LOCAL_SOURCE), atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(dir.saved(), std::string{"statusbar-clock-sources v1\ndomain 0 0\n"});
-        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
-    }
+    // A frame of another AVTP subtype carrying the input's stream_id is a Stream Data AVTPDU of that
+    // stream in a format it does not accept (Milan v1.3 Section 5.3.8.10).
+    CrfPair crf;
+    auto const subtype = [](uint8_t const value) { return [value](avtp::CrfPdu& pdu) { pdu.subtype = value; }; };
+    crf.send(crf.tx, subtype(avtp::AvtpSubtype::crf), crf.frame.size());
+    crf.send(crf.tx, subtype(avtp::AvtpSubtype::aaf), crf.frame.size());
+    crf.send(crf.tx, subtype(avtp::AvtpSubtype::crf), crf.frame.size());
+    auto const counters = crf.counters_after_a_second();
+    EXPECT_EQ(counters.counters[UNSUPPORTED_FORMAT].get(), 1U);
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 0U);
+    crf.stop();
 }
 
 //
