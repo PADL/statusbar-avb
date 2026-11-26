@@ -30,39 +30,10 @@ auto stream_spec_of(uint16_t const index, atdecc::aem::DescriptorStream const& d
         .avb_interface_index = desc.avb_interface_index};
 }
 
-/// The StreamSpec of descriptor @p index, @p desc.
-auto spec_of(uint16_t const index, DescriptorStream const& desc) -> StreamSpec
-{
-    auto const format_word = desc.current_format.to_uint64();
-    auto const peers = desc.used_redundant_streams();
-    return StreamSpec{
-        .index = index,
-        .format_word = format_word,
-        .format = decode_stream_format(format_word),
-        .clock_domain_index = desc.clock_domain_index,
-        .avb_interface_index = desc.avb_interface_index,
-        .redundant_peer = peers.empty() ? std::nullopt : std::optional<uint16_t>{peers.front()}};
-}
+/// The nsr bits of an AAF format word's second octet (IEEE 1722-2016 Clause 7.3.4).
+constexpr uint8_t AAF_NSR_MASK = 0x0F;
 
-/// The AVB_INTERFACE descriptors of configuration @p config_idx: their indices are dense from 0.
-auto avb_interface_count(atdecc::aem::DescriptorStorage const& storage, uint16_t const config_idx) -> size_t
-{
-    uint16_t count = 0;
-    while (storage.get_descriptor(config_idx, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, count).has_value()) {
-        ++count;
-    }
-    return count;
-}
-
-/// Every stream of @p specs is on one of the @p interfaces AVB_INTERFACEs; a configuration with none (a model
-/// that declares no AVB_INTERFACE) is not held to it.
-auto streams_on_known_interfaces(StreamSpecs const& specs, size_t const interfaces) -> bool
-{
-    return interfaces == 0 ||
-        std::ranges::all_of(specs, [interfaces](StreamSpec const& s) { return s.avb_interface_index < interfaces; });
-}
-
-auto stream_table(atdecc::aem::DescriptorStorage const& storage, uint16_t const config_idx, uint16_t const descriptor_type)
+auto stream_specs(atdecc::aem::DescriptorStorage const& storage, uint16_t const config_idx, uint16_t const descriptor_type)
     -> StatusValue<StreamSpecs>
 {
     StreamSpecs specs{};
@@ -210,10 +181,10 @@ auto aaf_format_at_rate(uint64_t const word, uint32_t const rate_hz) noexcept ->
         return std::nullopt;
     }
     auto fields = avtp::AafStreamFormat::from_u64(word);
-    fields.nsr_field.set_bits(uint8_t{0x0F}, 0, static_cast<uint8_t>(*nsr));
+    fields.nsr_field.set_bits(AAF_NSR_MASK, 0, static_cast<uint8_t>(*nsr));
     if (fields.samples_per_frame() != 0) {
         fields.packing.set_bits(
-            avtp::AafStreamFormat::SAMPLES_MASK, avtp::AafStreamFormat::SAMPLES_SHIFT, class_a_samples_per_packet(rate_hz));
+            avtp::AafStreamFormat::SAMPLES_MASK, avtp::AafStreamFormat::SAMPLES_SHIFT, aaf_table_samples_per_pdu(rate_hz));
     }
     return std::bit_cast<ieee::octlet_t>(fields).get();
 }
