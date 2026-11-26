@@ -1068,48 +1068,131 @@ class AvbEntityKit
 
     /// The VLAN the streams use now: the adopted one, else the configured one.
     [[nodiscard]] auto current_vlan_id() const noexcept -> uint16_t;
-    // The constructor's steps.
-    void make_listener_streams(std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* audio_sink);
-    /// The AEM handler's options, the profile, and the SRP handler's defaults.
-    void configure_control_plane();
-    /// Everything the profile decides (milan_profile()).
-    void apply_profile();
-    /// Which ACMP runs: IEEE 1722.1-2021's, or under the Milan profile
-    /// Milan v1.3's (NanoAvbComponents::use_milan_acmp), with the transmit
-    /// gate to match.
-    void apply_acmp_profile(bool milan);
-    void apply_srp_profile(bool milan);
-    /// Each stream output's stream id and static destination address into ACMP's picture.
-    void seed_talker_streams();
-    /// The file a kind of saved state goes in: @p named when the
-    /// configuration names one; else, when @p wanted, the file @p name of
-    /// the entity's state directory (avb_entity_state_dir.hpp); else empty.
-    [[nodiscard]] auto state_file(std::string const& named, std::string_view name, bool wanted) -> std::string;
-    /// The entity's own state directory, made at the first call that needs
-    /// it; empty when the machine has no state directory or it may not be
-    /// written, which one status line then says.
-    [[nodiscard]] auto entity_state_dir() -> std::string const&;
-    [[nodiscard]] auto static_dest_mac_for(StreamKind kind) const noexcept -> ieee::Eui48;
-    /// The descriptor storage handler's CONTROL, streaming and clock source hooks.
-    void install_storage_hooks();
+    /// The MRP timers of both SRP handlers: Milan v1.3 Table 4.3's under the
+    /// Milan profile, IEEE 802.1Q Table 10-7's otherwise.
+    void apply_mrp_timers(bool milan);
+    /// Give the AEM handler the GET_MILAN_INFO answer a Milan model makes, or
+    /// none for any other model.
+    void install_milan_info();
+    /// Say in the ENTITY descriptor and in ADP what a Milan PAAD-AE is held
+    /// to say of itself (Milan v1.3 5.3.3.1, 5.6.2).
+    void advertise_milan_capabilities();
+    /// The features_flags of GET_MILAN_INFO: the configuration's, with MVU_BINDING set under
+    /// the Milan profile and clear under any other, and signal presence when reported.
+    [[nodiscard]] auto milan_features_flags() const noexcept -> uint32_t;
+    /// The CLOCK_DOMAINs the model has, at most AemCommandHandler::MAX_CLOCK_DOMAINS.
+    [[nodiscard]] auto clock_domain_count() const -> size_t;
+    /// @p text as a Milan version word, or @p fallback (logged against the
+    /// configuration key @p key) when it is not dotted numbers.
+    [[nodiscard]] auto milan_version_or(std::string const& text, uint32_t fallback, std::string_view key) -> uint32_t;
+    /// Let go of the data plane start() built: the RX handler kept for an RX
+    /// timer, the talker's and the listener's slots, then the port. What the
+    /// next start() opens is then the whole of it, as on a first start.
+    void close_streams() noexcept;
+    /// What this start alone holds let go at stop(): its Link Up seen, its upstream offsets' reader.
+    void end_start() noexcept;
+    /// Stream @p index's identity (ACMP), VLAN and priority (the domain in force) into @p info.
+    void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
+    /// talker_port_latency_ns for @p spec among every talker stream's frames of one interval (class A's
+    /// queue), at link_mbps(), the port's MTU and its cbs: what its Talker Advertise declares now.
+    [[nodiscard]] auto talker_port_latency(StreamSpec const& spec) const noexcept -> uint32_t;
+    /// The AccumulatedLatency the MSRP handler holds for talker @p idx while it is declared, ns.
+    [[nodiscard]] auto declared_talker_latency_ns(uint16_t idx) const noexcept -> std::optional<uint32_t>;
+    /// Talker @p idx's AccumulatedLatency, ns: what its Talker Advertise declares, else what it would
+    /// (talker_port_latency_ns at link_mbps(); IEEE 802.1Q-2022 Clause 35.2.2.8.6).
+    [[nodiscard]] auto talker_accumulated_latency_ns(uint16_t idx) const noexcept -> uint32_t;
+    void advertise_talker_streams(TimePoint time);
+    void withdraw_talker_streams(TimePoint time);
+    /// One pass of update_talker_declarations over the talker streams.
+    void run_talker_declarations(int64_t now_ns, RefreshSet refresh);
+    /// One talker stream's turn of run_talker_declarations: declare, withdraw or leave it.
+    void run_talker_declaration(StreamSpec const& spec, int64_t now_ns, bool refresh);
+    /// Advertise @p spec's Talker; on success note it, re-learn the gate and announce it.
+    void declare_talker(
+        StreamSpec const& spec,
+        nanoavb::TalkerStreamSrpInfo const& info,
+        TalkerDeclarations::Params const& params,
+        bool was_declared,
+        int64_t now_ns);
+    /// Log a first declaration and notify GET_STREAM_INFO when it or the Listener changed.
+    void announce_talker_declared(StreamSpec const& spec, bool was_declared, bool listener_changed);
+    /// Withdraw @p spec's Talker Advertise and close its transmit gate.
+    void withdraw_talker(StreamSpec const& spec, nanoavb::TalkerStreamSrpInfo const& info, int64_t now_ns);
+    /// SET_STREAM_INFO / SET_MAX_TRANSIT_TIME's offset @p offset_ns for talker @p idx: its AEM status.
+    [[nodiscard]] auto change_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// Apply a changed offset through on_presentation_offset_changed_: its AEM status.
+    [[nodiscard]] auto commit_presentation_offset(uint16_t idx, uint32_t before, uint32_t offset_ns) -> uint8_t;
+    /// The ACMP talker's Milan hooks, the AEM presentation offset store and
+    /// the GET_STREAM_INFO fills.
+    void wire_milan_talker();
+    /// The Milan listener's sink hooks (persistence, stopped inputs,
+    /// GET_STREAM_INFO notifications) and its MSRP talker registration feed.
+    void wire_milan_listener();
+    /// Report settled Milan sink @p index's Talker registration (Section
+    /// 5.5.3.3: matching stream ID, destination address and VLAN ID).
+    void refresh_sink_registration(uint16_t index, TimePoint now);
+    /// A settled Milan input's VID joins MVRP and the NIC's VLAN filter at @p now (refcounted;
+    /// the Class A VID is the host's), and leaves both when the last such input goes.
+    void join_sink_vlan(uint16_t vid, TimePoint now);
+    void leave_sink_vlan(uint16_t vid, TimePoint now);
+    /// Re-read talker stream @p idx's registered Listener; true when it changed (GET_STREAM_INFO
+    /// follows it, and a change runs the declaration passes).
+    [[nodiscard]] auto refresh_talker_listener(uint16_t idx) -> bool;
+    /// The talker spec index for @p stream_id, or nullopt.
+    [[nodiscard]] auto talker_index_of(nanoavb::StreamId const& stream_id) const noexcept -> std::optional<uint16_t>;
+    [[nodiscard]] auto is_talker_index(uint16_t idx) const noexcept -> bool;
+    /// Fires the unsolicited GET_STREAM_INFO for talker stream @p idx.
+    void notify_talker_stream_info(uint16_t idx);
+    [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
+    /// start(): load the persistent state and apply all but the listener
+    /// bindings (kept for apply_saved_listener_bindings).
+    void load_persistent_state();
+    /// Apply one saved setting, logging (and dropping) what the model refuses.
+    void apply_saved_settings(PersistentState const& saved);
+    /// start(), the listener up: arm the saved classic bindings as fast-connect goals
+    /// and save every change of them.
+    void apply_saved_listener_bindings();
+    /// The entity model id controllers see (the ENTITY descriptor served).
+    [[nodiscard]] auto served_entity_model_id() const -> uint64_t;
+    /// The presentation offset a talker stream starts with.
+    [[nodiscard]] auto default_presentation_offset_ns() const noexcept -> uint32_t;
+    /// Recompute the admitted set at @p now after a gate input changed (or time
+    /// passed); fire on_admission_changed_ when it differs from the last one.
+    void notify_admission(GateTimePoint now);
+    /// Arm the admission deadline at the earliest grace end after @p now (none: disarmed).
+    void arm_admission_deadline(RawTimePoint now) noexcept;
+    /// At or past the admission deadline (@p now on the gate's clock), re-evaluate admission, so a
+    /// grace that runs out with no MSRP or ACMP event still leaves the set and is told to the hook.
+    /// Before it, nothing. end_cycle() calls it.
+    void on_admission_timer(RawTimePoint now);
+    /// Evaluate each talker stream's gate (evaluate_talker_gate()); tell on_talker_gate_changed_ each that moved.
+    void notify_talker_gates() noexcept;
+    /// Whether talker stream @p idx streams by the reactor's state: slot open, MAAP ready, admitted, not stopped.
+    [[nodiscard]] auto evaluate_talker_gate(uint16_t idx) const noexcept -> bool;
     /// SET_CLOCK_SOURCE asked for @p source in clock domain @p domain. NOT_SUPPORTED, and nothing
-    /// changed, for a source of domain 0 the entity cannot run (clock_source_runs()). Otherwise
-    /// SUCCESS: domain 0's active source is @p source, its streams' media clock restarted when
-    /// that is another, and the choice is saved.
+    /// changed, for a source of domain 0 the entity cannot run (clock_source_runs()); then the
+    /// entity's hook's answer. On SUCCESS domain 0's active source is @p source, its streams'
+    /// media clock restarted when that is another, and the choice saved.
     [[nodiscard]] auto change_clock_source(uint16_t domain, uint16_t source) -> uint8_t;
+    /// The entity's clock source hook's answer to @p source in @p domain; SUCCESS without one or
+    /// for a local request (request_clock_source).
+    [[nodiscard]] auto ask_clock_source_hook(uint16_t domain, uint16_t source) -> uint8_t;
     /// The file the clock domains' chosen sources are saved in (Milan v1.3 5.3.11.1), empty when
     /// the machine has no state directory. To save, @p make the entity's own directory when it is
-    /// not there; to load, only name the file.
+    /// not there; to load, only name the file. kit_data_plane keeps them in the entity-state instead.
     [[nodiscard]] auto clock_sources_file(bool make) -> std::string;
     /// Save every clock domain's source in force, clock domain @p domain's as @p source: the one
     /// a SET_CLOCK_SOURCE being answered is about to put in force.
     void save_clock_sources(uint16_t domain, uint16_t source);
     /// The clock sources saved before the last stop, back in force.
     void restore_clock_sources();
+    /// What the state directory kept of the last run and a start reads back: the names, the
+    /// presentation offsets, the clock sources, and the Talker Advertises a changed stream has to wait out.
+    void restore_saved_state(TimePoint now);
 
     // --- The entity name a controller set (Milan v1.3 5.3.13) ----------------
     /// The file the entity name is saved in, empty when the machine has no state directory;
-    /// @p make as for clock_sources_file().
+    /// @p make as for clock_sources_file(). kit_data_plane keeps it in the entity-state instead.
     [[nodiscard]] auto entity_name_file(bool make) -> std::string;
     /// A SET_NAME gave the entity the name @p name: it is saved, and accepted whether the save
     /// worked or not (an error line says when it did not).
@@ -1192,290 +1275,13 @@ class AvbEntityKit
     /// ListenerStreams::crf_media_clock_events() of the CRF input the media clock follows, nullopt
     /// while it follows none: the CRF clock source is not the one in force, or locates no CRF input.
     [[nodiscard]] auto crf_media_clock_events() const -> std::optional<uint32_t>;
-    /// START_STREAMING or STOP_STREAMING was accepted for a stream.
-    [[nodiscard]] auto on_streaming_changed(uint16_t type, uint16_t index, bool streaming) -> uint8_t;
-    /// START_STREAMING (@p stopped false) or STOP_STREAMING for STREAM_OUTPUT
-    /// @p index: the talker's stream stopped or started under IEEE 1722.1,
-    /// NOT_SUPPORTED and nothing changed under the Milan profile. The status
-    /// of the command.
-    [[nodiscard]] auto start_or_stop_output(uint16_t index, bool stopped) -> uint8_t;
-    /// START_STREAMING (@p stopped false) or STOP_STREAMING for STREAM_INPUT
-    /// @p index: to its Milan sink, or straight to the input under IEEE 1722.1.
-    void start_or_stop_input(uint16_t index, bool stopped);
-    /// Whether STREAM_INPUT @p index is to discard its frames: a Milan
-    /// sink bound with the stopped state (5.3.8.7), or an IEEE 1722.1 input
-    /// after STOP_STREAMING.
-    [[nodiscard]] auto input_stopped(uint16_t index) const noexcept -> bool;
-    /// The input's stopped state set, logged and notified (GET_STREAM_INFO), when it changes.
-    void set_input_stopped(uint16_t index, bool stopped);
-    /// Every stream input given the stopped state input_stopped() says.
-    void apply_input_stopped_states();
-    /// A Milan sink's binding changed: each input's stopped state, and its
-    /// counters zeroed when it became bound.
-    void follow_milan_bindings();
-    void follow_inputs_bound();
-    void follow_input_bound(uint16_t index);
-    /// End the stream counters' observation interval once COUNTERS_INTERVAL_NS has passed since
-    /// the last, at reactor-clock @p now_ns; under the Milan profile, at every COUNTERS_NOTIFY_FOLDS-th
-    /// end, notify each stream descriptor whose counters changed since it was last told (GET_COUNTERS).
-    /// The first call starts the first interval. end_cycle() calls it.
-    /// The counters' fold when due, the CRF media clock, then the clock domain's lock, in that order.
-    void follow_media_clock(int64_t now_ns);
-    void poll_counters(int64_t now_ns);
-    /// End the observation interval of every stream's counters, and at every
-    /// COUNTERS_NOTIFY_FOLDS-th one notify those that changed.
-    void fold_stream_counters();
-    /// The stream outputs' and the stream inputs' halves of fold_stream_counters():
-    /// each notes which descriptors' counters changed.
-    void fold_output_counters();
-    void fold_input_counters();
-    /// Notify each stream descriptor whose counters changed since it was last
-    /// told, under the Milan profile, and forget the changes under either.
-    void notify_changed_counters();
-    /// Whether the counters of stream descriptor @p index, noted in @p changed, are to be told now:
-    /// they changed and the profile is Milan's. The note is cleared.
-    [[nodiscard]] auto take_counters_change(std::array<bool, MAX_ENTITY_STREAMS>& changed, uint16_t index) const noexcept -> bool;
-    /// Keep the signal presence STREAM_OUTPUT @p spec reports now, within its channels, as this
-    /// fold's; true when it changed.
-    [[nodiscard]] auto fold_output_presence(StreamSpec const& spec) noexcept -> bool;
-    /// The channels of STREAM_OUTPUT @p index's format, 0 for an index the entity has no output for.
-    [[nodiscard]] auto output_channels(uint16_t index) const noexcept -> uint16_t;
-    /// SET_STREAM_FORMAT named, for a stream, a format its descriptor
-    /// describes: the status of the command. A stream input takes another
-    /// channel count (change_input_format); a stream output keeps the one
-    /// format its serializer was made for, and any other is NOT_SUPPORTED.
-    [[nodiscard]] auto on_stream_format_changed(uint16_t type, uint16_t index, uint64_t format) -> uint8_t;
-    /// STREAM_INPUT @p index to @p format: STREAM_IS_RUNNING while the input
-    /// runs (input_running), NOT_SUPPORTED for a format the listener cannot
-    /// be brought to; else the listener takes it and the inputs' formats
-    /// are saved.
-    [[nodiscard]] auto change_input_format(uint16_t index, uint64_t format) -> uint8_t;
-    /// The GET_STREAM_INFO answer for a stream: the talker's or the
-    /// listener's picture of it, with the format now in force. False for a
-    /// stream the entity does not have.
-    [[nodiscard]] auto stream_info(uint16_t type, uint16_t index, atdecc::aem::AemStreamInfoPayload& out) -> bool;
-    /// stream_info() of STREAM_OUTPUT @p index: the latency field by the layout the response goes
-    /// out in, and no destination address claimed while an IEEE 1722.1 talker's is being probed.
-    [[nodiscard]] auto output_stream_info(uint16_t index, atdecc::aem::AemStreamInfoPayload& out) -> bool;
-    /// The current format of a stream as its descriptor has it; 0 for a stream the model does not have.
-    [[nodiscard]] auto current_stream_format(uint16_t type, uint16_t index) -> uint64_t;
-    /// The file the streams' current formats are saved in (Milan v1.3
-    /// 5.3.7.1, 5.3.8.1), empty when the machine has no state directory.
-    /// To save, @p make the entity's own directory when it is not there;
-    /// to load, only name the file.
-    [[nodiscard]] auto stream_formats_file(bool make) -> std::string;
-    /// Save every stream input's current format, STREAM_INPUT @p index
-    /// having @p format: its descriptor takes that once the command's hook
-    /// has returned.
-    void save_input_formats(uint16_t index, uint64_t format);
-    /// The formats saved before the last stop, back to the stream inputs.
-    void restore_input_formats();
-
-    /// The constructor's hooks: the storage handler's, then the audio mappings'.
-    void install_hooks();
-    /// What a start puts back for the stream inputs, in the order each needs the one before:
-    /// the unit's rate, the inputs' formats, the ports' audio mappings.
-    void restore_input_state();
-    /// Give the AEM handler the store of the dynamic mappings and the hook each change of them
-    /// goes through (change_audio_mappings).
-    void watch_audio_mappings();
-    /// A port's new mappings to the data plane, the entity's or the kit's; saved once in force.
-    [[nodiscard]] auto change_audio_mappings(
-        uint16_t port_type, uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings) -> uint8_t;
-    /// The kit's data plane for them: the listener hands stream input @p port_index on as they say.
-    [[nodiscard]] auto route_port_mappings(
-        uint16_t port_type, uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings) -> uint8_t;
-    /// The listener's channel table for stream input @p port_index, from its port's @p mappings.
-    void follow_input_mappings(uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings);
-    /// @p fn(port_type, port_index) for each stream port of the configuration that has dynamic mappings.
-    template <typename Fn>
-    void for_each_dynamic_port(Fn const& fn) const;
-    /// Whether the AEM handler's store of dynamic mappings is still the kit's. An entity that gave
-    /// the handler its own (set_dynamic_audio_maps on components().aem_handler) keeps its
-    /// mappings itself: the kit then seeds none and saves none.
-    [[nodiscard]] auto keeps_audio_mappings() const noexcept -> bool;
-    /// At a start, once the stream inputs have their formats: every dynamic port has the mappings
-    /// saved for it, or those it has before a controller sets any (first_port_mappings). Nothing
-    /// for an entity that keeps its mappings itself.
-    void restore_audio_mappings();
-    /// restore_audio_mappings() for the kit's own store.
-    void restore_kept_audio_mappings();
-    /// One port's, from @p saved when it names the port, and the listener's table for it.
-    void restore_port_mappings(uint16_t port_type, uint16_t port_index, SavedAudioMappings const& saved);
-    /// The port's mappings into the AEM handler's store: @p kept (the saved ones, nullptr when
-    /// the file does not name the port) when they still hold, else its first ones.
-    void seed_port_mappings(uint16_t port_type, uint16_t port_index, std::vector<nanoavb::DynamicAudioMapping> const* kept);
-    /// A stream port input's cluster channels in order from the channels of the stream input of
-    /// its index in order, as many as both have; none for a stream port output.
-    [[nodiscard]] auto first_port_mappings(uint16_t port_type, uint16_t port_index) const -> PortMappings;
-    /// Every dynamic port's mappings to the file audio-mappings, port (@p port_type,
-    /// @p port_index) with @p mappings, which the store takes only after the hook returns.
-    void save_audio_mappings(uint16_t port_type, uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings);
-    /// One saved format to its input, when the model still describes it
-    /// and the listener takes it; else the input stays as authored, and a
-    /// status line says so.
-    void restore_input_format(SavedStreamFormat const& saved);
-
-    // start()'s steps, in order.
-    [[nodiscard]] auto bring_up_control_plane(net::MessageReactor& reactor, TimePoint now) -> Status;
-    /// What every start puts back: the configured Domain, valid stream
-    /// addresses, the stream callbacks, the VID, and Milan sinks at startup.
-    void restore_control_state(TimePoint now);
-    /// What the state directory kept of the last run and a start reads back: the clock sources,
-    /// and the Talker Advertises a changed stream has to wait out.
-    void restore_saved_state(TimePoint now);
-    void restart_milan_sinks(TimePoint now);
-    /// The talker's tu follows the grandmaster of this start's Announce handler, none at first.
-    void follow_grandmaster();
-    /// The host takes the grandmaster from ptp4l, or from the Announces, as gptp_grandmaster_source says.
-    void follow_configured_grandmaster();
-    /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.
-    void attach_transit_times();
-    /// The reader asked for Milan sink @p stream_index: @p settling, or settled with its talker rediscovered.
-    auto ask_transit_time(uint16_t stream_index, bool settling) -> bool;
-    /// What follows the control plane's start, in order: the reader, the saved control state, the grandmaster.
-    void attach_control_plane(TimePoint now);
-    /// A reader that sends through @p handlers' ATDECC handler and finds a talker's MAC in their discovery database.
-    [[nodiscard]] auto make_transit_times(nanoavb::NanoAvbNetHandlers& handlers) -> std::unique_ptr<TalkerTransitTimes>;
-    /// @p atdecc offers the reader its AEM responses and ticks it.
-    void serve_transit_times(nanoavb::AtdeccNetHandler& atdecc);
-    /// The binding of Milan sink @p stream_index while it is settled, or @p settling; nullptr otherwise.
-    [[nodiscard]] auto settled_binding(uint16_t stream_index, bool settling) const -> atdecc::MilanBinding const*;
-    /// The talker told whether a grandmaster is in force (@p in_force), as of now.
-    void notify_talker_of_grandmaster(bool in_force) noexcept;
-    /// On config_.net_backend unless the host opened it already. Not fatal when it does not
-    /// open: the entity keeps its control plane.
-    void open_stream_port();
-    [[nodiscard]] auto claim_stream_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
-    [[nodiscard]] auto open_streams(net::MessageReactor& reactor) -> Status;
-    [[nodiscard]] auto open_talker_streams() -> Status;
-    [[nodiscard]] auto open_listener_streams(net::MessageReactor& reactor) -> Status;
-    /// Open stream input @p spec; the group it joins from the start (zero: none).
-    [[nodiscard]] auto open_listener_stream(StreamSpec const& spec) -> StatusValue<ieee::Eui48>;
-    /// crf_recovery() to opened input @p spec when it is crf_recovery_input() and the host bound none.
-    void bind_crf_recovery(StreamSpec const& spec);
-    /// The STREAM_INPUT the CRF clock source locates when it is of the InputStream kind; nullopt
-    /// otherwise, and with no CRF clock source.
-    [[nodiscard]] auto crf_clock_source_input() const -> std::optional<uint16_t>;
-    /// The CRF STREAM_INPUT crf_recovery() follows: the one an InputStream CRF clock source locates,
-    /// none when that is no CRF input, and the first CRF input with no CRF clock source.
-    [[nodiscard]] auto crf_recovery_input() const -> std::optional<uint16_t>;
-    void attach_listener_rx(std::span<ieee::Eui48 const> rx_groups, net::MessageReactor& reactor);
-    /// The TX path, the diagnostics, then each talker gate open now told.
-    void finish_start();
-    void report_inert_controls();
-
-    /// The MRP timers of both SRP handlers: Milan v1.3 Table 4.3's under the
-    /// Milan profile, IEEE 802.1Q Table 10-7's otherwise.
-    void apply_mrp_timers(bool milan);
-    /// Give the AEM handler the GET_MILAN_INFO answer a Milan model makes, or
-    /// none for any other model.
-    void install_milan_info();
-    /// Say in the ENTITY descriptor and in ADP what a Milan PAAD-AE is held
-    /// to say of itself (Milan v1.3 5.3.3.1, 5.6.2).
-    void advertise_milan_capabilities();
-    /// The features_flags of GET_MILAN_INFO: the configuration's, with MVU_BINDING set under
-    /// the Milan profile and clear under any other, and signal presence when reported.
-    [[nodiscard]] auto milan_features_flags() const noexcept -> uint32_t;
-    /// The CLOCK_DOMAINs the model has, at most AemCommandHandler::MAX_CLOCK_DOMAINS.
-    [[nodiscard]] auto clock_domain_count() const -> size_t;
-    /// @p text as a Milan version word, or @p fallback (logged against the
-    /// configuration key @p key) when it is not dotted numbers.
-    [[nodiscard]] auto milan_version_or(std::string const& text, uint32_t fallback, std::string_view key) -> uint32_t;
-    /// Let go of the data plane start() built: the RX handler kept for an RX
-    /// timer, the talker's and the listener's slots, then the port. What the
-    /// next start() opens is then the whole of it, as on a first start.
-    void close_streams() noexcept;
-    /// What this start alone holds let go at stop(): its Link Up seen, its upstream offsets' reader.
-    void end_start() noexcept;
-
-    // --- AVB_INTERFACE and CLOCK_DOMAIN counters (Milan v1.3 5.4.2.25) -------
-    /// The link went @p up, as the Link Up or Link Down the kit takes says: LINK_UP or LINK_DOWN.
-    void count_link(bool up) noexcept;
-    /// A change of grandmaster the Announce handler reports: GPTP_GM_CHANGED when one is in force.
-    void count_grandmaster(bool in_force) noexcept;
-    /// Whether CLOCK_DOMAIN 0's media clock is locked now: while the CRF input is the clock source
-    /// in force, whether that input is locked on its stream; otherwise whether a grandmaster is in
-    /// force, the gPTP time the media clock is made on.
-    [[nodiscard]] auto media_clock_locked() const -> bool;
-    /// LOCKED or UNLOCKED when the media clock's state changed since the last cycle.
-    void count_media_clock();
-    /// The AVB interface's and the clock domain's counters, notified when they changed (Milan v1.3
-    /// Table 5.20, as the stream counters are: under the Milan profile, once a second at most).
-    void notify_entity_counters();
-    /// GET_COUNTERS of AVB_INTERFACE or CLOCK_DOMAIN @p index; false for one the model lacks.
-    [[nodiscard]] auto fill_entity_counters(
-        uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) const -> bool;
-    /// Stream @p index's identity (ACMP), VLAN and priority (the domain in force) into @p info.
-    void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
-    /// talker_port_latency_ns for @p spec among every talker stream's frames of one interval (class A's
-    /// queue), at link_mbps(), the port's MTU and its cbs: what its Talker Advertise declares now.
-    [[nodiscard]] auto talker_port_latency(StreamSpec const& spec) const noexcept -> uint32_t;
-    /// The AccumulatedLatency the MSRP handler holds for talker @p idx while it is declared, ns.
-    [[nodiscard]] auto declared_talker_latency_ns(uint16_t idx) const noexcept -> std::optional<uint32_t>;
-    /// Talker @p idx's AccumulatedLatency, ns: what its Talker Advertise declares, else what it would
-    /// (talker_port_latency_ns at link_mbps(); IEEE 802.1Q-2022 Clause 35.2.2.8.6).
-    [[nodiscard]] auto talker_accumulated_latency_ns(uint16_t idx) const noexcept -> uint32_t;
-    void advertise_talker_streams(TimePoint time);
-    void withdraw_talker_streams(TimePoint time);
-    /// One pass of update_talker_declarations over the talker streams.
-    void run_talker_declarations(int64_t now_ns, RefreshSet refresh);
-    /// One talker stream's turn of run_talker_declarations: declare, withdraw or leave it.
-    void run_talker_declaration(StreamSpec const& spec, int64_t now_ns, bool refresh);
-    /// Advertise @p spec's Talker; on success note it, re-learn the gate and announce it.
-    void declare_talker(
-        StreamSpec const& spec,
-        nanoavb::TalkerStreamSrpInfo const& info,
-        TalkerDeclarations::Params const& params,
-        bool was_declared,
-        int64_t now_ns);
-    /// Log a first declaration and notify GET_STREAM_INFO when it or the Listener changed.
-    void announce_talker_declared(StreamSpec const& spec, bool was_declared, bool listener_changed);
-    /// Withdraw @p spec's Talker Advertise and close its transmit gate.
-    void withdraw_talker(StreamSpec const& spec, nanoavb::TalkerStreamSrpInfo const& info, int64_t now_ns);
-    /// SET_STREAM_INFO / SET_MAX_TRANSIT_TIME's offset @p offset_ns for talker @p idx: its AEM status.
-    [[nodiscard]] auto change_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
-    /// Apply a changed offset through on_presentation_offset_changed_: its AEM status.
-    [[nodiscard]] auto commit_presentation_offset(uint16_t idx, uint32_t before, uint32_t offset_ns) -> uint8_t;
-    /// The ACMP talker's Milan hooks, the AEM presentation offset store and
-    /// the GET_STREAM_INFO fills.
-    void wire_milan_talker();
-    /// The Milan listener's sink hooks (persistence, stopped inputs,
-    /// GET_STREAM_INFO notifications) and its MSRP talker registration feed.
-    void wire_milan_listener();
-    /// Report settled Milan sink @p index's Talker registration (Section
-    /// 5.5.3.3: matching stream ID, destination address and VLAN ID).
-    void refresh_sink_registration(uint16_t index, TimePoint now);
-    /// A settled Milan input's VID joins MVRP and the NIC's VLAN filter at @p now (refcounted;
-    /// the Class A VID is the host's), and leaves both when the last such input goes.
-    void join_sink_vlan(uint16_t vid, TimePoint now);
-    void leave_sink_vlan(uint16_t vid, TimePoint now);
-    /// Re-read talker stream @p idx's registered Listener; true when it changed (GET_STREAM_INFO
-    /// follows it, and a change runs the declaration passes).
-    [[nodiscard]] auto refresh_talker_listener(uint16_t idx) -> bool;
-    /// The talker spec index for @p stream_id, or nullopt.
-    [[nodiscard]] auto talker_index_of(nanoavb::StreamId const& stream_id) const noexcept -> std::optional<uint16_t>;
-    [[nodiscard]] auto is_talker_index(uint16_t idx) const noexcept -> bool;
-    /// Fires the unsolicited GET_STREAM_INFO for talker stream @p idx.
-    void notify_talker_stream_info(uint16_t idx);
-    [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
-    /// start(): load the persistent state and apply all but the listener
-    /// bindings (kept for apply_saved_listener_bindings).
-    void load_persistent_state();
-    /// Apply one saved setting, logging (and dropping) what the model refuses.
-    void apply_saved_settings(PersistentState const& saved);
-    /// start(), the listener up: arm the saved bindings as fast-connect goals
-    /// and save every change of them.
-    void apply_saved_listener_bindings();
-    /// The entity model id controllers see (the ENTITY descriptor served).
-    [[nodiscard]] auto served_entity_model_id() const -> uint64_t;
-    /// The presentation offset a talker stream starts with.
-    [[nodiscard]] auto default_presentation_offset_ns() const noexcept -> uint32_t;
-    /// Recompute the admitted set at @p now after a gate input changed (or time
-    /// passed); fire on_admission_changed_ when it differs from the last one.
-    void notify_admission(GateTimePoint now);
-    /// Arm the admission deadline at the earliest grace end after @p now (none: disarmed).
-    void arm_admission_deadline(GateTimePoint now) noexcept;
+    /// Each STREAM_OUTPUT of @p retimed restarts its media clock: mr toggles (IEEE 1722-2016 Clause 4.4.4.3).
+    void restart_retimed_outputs(RetimedFormats const& retimed);
+    /// Why Milan sink @p stream_index is stopping SRP, as its input's loss. Within stop_srp only.
+    [[nodiscard]] auto milan_input_loss(uint16_t stream_index) const -> StreamInputLoss;
+    /// The work held for after a command's response: a listener goal saved, a TSpec an AEM hook changed
+    /// handed to MSRP at reactor-clock @p now_ns. end_cycle() calls it.
+    void run_held_work(int64_t now_ns);
     /// The storage handler's SET_STREAM_FORMAT and SET_SAMPLING_RATE hooks (the latter re-times AUDIO_UNIT 0's
     /// streams at its rate through the former, all or none: docs/AVB_ENTITY_KIT.md).
     [[nodiscard]] auto change_stream_format(uint16_t descriptor_type, uint16_t descriptor_index, uint64_t format) -> uint8_t;
@@ -1541,6 +1347,14 @@ class AvbEntityKit
     /// The group an input pre-joins at start: the first talker output's of its audio kind, else none
     /// (the loopback topology listens on its own output group).
     [[nodiscard]] auto static_rx_group(StreamSpec const& spec) const noexcept -> ieee::Eui48;
+    /// crf_recovery() to opened input @p spec when it is crf_recovery_input() and the host bound none.
+    void bind_crf_recovery(StreamSpec const& spec);
+    /// The STREAM_INPUT the CRF clock source locates when it is of the InputStream kind; nullopt
+    /// otherwise, and with no CRF clock source.
+    [[nodiscard]] auto crf_clock_source_input() const -> std::optional<uint16_t>;
+    /// The CRF STREAM_INPUT crf_recovery() follows: the one an InputStream CRF clock source locates,
+    /// none when that is no CRF input, and the first CRF input with no CRF clock source.
+    [[nodiscard]] auto crf_recovery_input() const -> std::optional<uint16_t>;
     /// After a kind change, leave each input's pre-joined group that changed and join the new one.
     void rejoin_static_rx_groups();
     /// An input's pre-joined group @p held left and @p group joined in its place (zero: none).
@@ -1564,7 +1378,23 @@ class AvbEntityKit
     void configure_class_a_domain();
     /// AVTP tu after a gPTP stack's @p transition (IEEE 1722-2016 Clause 4.4.4.7): the usual window for
     /// a change, set while none is named, clear while this entity is the grandmaster.
-    void follow_grandmaster(GrandmasterTransition transition) noexcept;
+    void notify_talker_of_transition(GrandmasterTransition transition) noexcept;
+    /// The talker's tu follows the grandmaster of this start's Announce handler, none at first, unless
+    /// the host follows the gPTP stack's (notify_talker_of_transition).
+    void follow_grandmaster();
+    /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.
+    void attach_transit_times();
+    /// A reader that sends through @p handlers' ATDECC handler and finds a talker's MAC in their discovery database.
+    [[nodiscard]] auto make_transit_times(nanoavb::NanoAvbNetHandlers& handlers) -> std::unique_ptr<TalkerTransitTimes>;
+    /// @p atdecc offers the reader its AEM responses and ticks it.
+    void serve_transit_times(nanoavb::AtdeccNetHandler& atdecc);
+    /// The binding of Milan sink @p stream_index while it is settled, or @p settling; nullptr otherwise.
+    [[nodiscard]] auto settled_binding(uint16_t stream_index, bool settling) const -> atdecc::MilanBinding const*;
+    /// The reader asked for Milan sink @p stream_index: @p settling, or settled with its talker rediscovered.
+    auto ask_transit_time(uint16_t stream_index, bool settling) -> bool;
+    /// The talker told whether the Announces name a grandmaster in force (@p in_force), as of the
+    /// cycle's instant; none is lose_announced_grandmaster().
+    void notify_talker_of_grandmaster(bool in_force) noexcept;
     /// AVTP tu after the Announces timed out: clear at once when this entity is now its own grandmaster
     /// (its time base does not step), else set until a grandmaster is found.
     void lose_announced_grandmaster();
@@ -1574,6 +1404,13 @@ class AvbEntityKit
     void wire_dynamic_mappings();
     /// The AEM GET_COUNTERS and GET_STREAM_INFO fills.
     void wire_aecp_queries();
+    /// The GET_STREAM_INFO answer for a stream: the talker's or the
+    /// listener's picture of it, with the format now in force. False for a
+    /// stream the entity does not have.
+    [[nodiscard]] auto stream_info(uint16_t type, uint16_t index, atdecc::aem::AemStreamInfoPayload& out) -> bool;
+    /// stream_info() of STREAM_OUTPUT @p index: the latency field by the layout the response goes
+    /// out in, and no destination address claimed while an IEEE 1722.1 talker's is being probed.
+    [[nodiscard]] auto output_stream_info(uint16_t index, atdecc::aem::AemStreamInfoPayload& out) -> bool;
 
     //
     // Stream formats and mappings
@@ -1624,6 +1461,9 @@ class AvbEntityKit
     [[nodiscard]] auto stream_port_config(std::string_view backend) const -> StreamPortConfig;
     /// The control plane up, its stream callbacks wired, the declarations started.
     [[nodiscard]] auto start_control(net::MessageReactor& reactor, TimePoint now) -> Status;
+    /// What follows the control plane's start, in order: the reader, the configured Domain, the stream
+    /// callbacks and VID, the Milan sinks, the saved state, the grandmaster.
+    void attach_control_plane(TimePoint now);
     /// Loggers, the local ATDECC socket and the saved settings, before the control plane starts.
     void prepare_control_plane();
     /// config_.default_mcr_priorities onto the MVU handler's clock domains (Milan v1.3 Section 7.6.1.1).
@@ -1647,6 +1487,11 @@ class AvbEntityKit
     void open_stream_tx();
     /// The RX slots on the stream port, the VLAN filter and the saved bindings.
     [[nodiscard]] auto start_listener_streams(net::MessageReactor& reactor) -> Status;
+    /// The listener's RX handler: kept for the RT timer, else in the reactor; a refusal kept in stream_rx_error().
+    void attach_listener_rx(net::MessageReactor& reactor);
+    /// A classic listener's saved fast-connect goals, or the host's saved bindings with their
+    /// started state, and (without kit_data_plane) the inputs' saved formats.
+    void restore_listener_bindings();
     /// One RX slot per listener stream, the CRF recovery input and the static RX groups.
     [[nodiscard]] auto open_listener_streams() -> Status;
 #if defined(__linux__)
@@ -1655,15 +1500,17 @@ class AvbEntityKit
 #endif
     /// Join settled Milan input @p index's VID once: the probe answer's, or with none (0) the matched
     /// Talker attribute's once it is registered (matched_talker_vid).
-    void join_input_vlan(uint16_t index, atdecc::MilanSink const& sink, TimePoint now);
-    /// The VLAN of the registered Talker Advertise or Failed on @p sink's StreamID and destination; 0: none.
-    [[nodiscard]] auto matched_talker_vid(atdecc::MilanSink const& sink) const -> uint16_t;
+    /// Settled Milan input @p index's VID (its probed one, else its registered Talker's) joined once at @p now.
+    void join_input_vlan(uint16_t index, atdecc::MilanSrpParameters const& srp, TimePoint now);
+    /// The VLAN of the registered Talker Advertise or Failed on @p srp's StreamID and destination; 0: none.
+    [[nodiscard]] auto matched_talker_vid(atdecc::MilanSrpParameters const& srp) const -> uint16_t;
     /// stop(): the data plane down and a pending save written.
     void close_data_plane();
     /// stop(), after close_data_plane() saved the bindings: no input stays connected. The next
     /// start() reloads the saved bindings and reconnects them through the connect path.
     void drop_listener_connections(TimePoint now);
-    /// Unbind Milan input @p index, or clear classic input @p index's connection (its goal kept).
+    /// Clear classic input @p index's connection (its goal kept) with on_talker_departed(), the
+    /// classic listener's local teardown; a Milan sink keeps its binding (its restart re-settles it).
     void drop_listener_connection(uint16_t index, TimePoint now);
 
     //
@@ -1679,13 +1526,14 @@ class AvbEntityKit
     void apply_saved_descriptor_values(PersistentState const& saved);
     void apply_saved_sampling_rates(PersistentState const& saved);
     /// Arm each saved binding and drop them; how many were armed.
-    [[nodiscard]] auto restore_saved_bindings(bool milan) -> size_t;
-    [[nodiscard]] auto restore_listener_binding(PersistedListenerBinding const& binding, bool milan) -> bool;
+    [[nodiscard]] auto restore_saved_bindings() -> size_t;
+    [[nodiscard]] auto restore_listener_binding(PersistedListenerBinding const& binding) -> bool;
     /// Whether @p binding names an input that is there, at the format it was saved with.
     [[nodiscard]] auto saved_binding_applies(PersistedListenerBinding const& binding) -> bool;
-    [[nodiscard]] auto restore_milan_binding(PersistedListenerBinding const& binding) -> bool;
     void collect_entity_settings(PersistentState& state) const;
     void collect_stream_settings(PersistentState& state) const;
+    /// With kit_data_plane: each stream's format away from the model's, and collect_unit_formats().
+    void collect_stream_formats(PersistentState& state) const;
     /// With AUDIO_UNIT 0 off its authored rate, every audio stream of it not yet in @p state, at its format.
     void collect_unit_formats(PersistentState& state) const;
     void collect_listener_bindings(PersistentState& state) const;
@@ -1842,8 +1690,6 @@ class AvbEntityKit
     std::optional<int64_t> realtime_told_ns_{};
     /// The link's speed last told (tell_link_speed), in Mbit/s; unset when told none.
     std::optional<uint32_t> link_mbps_told_{};
-    /// The TSpec frame size stream output @p spec is declared with.
-    [[nodiscard]] auto talker_max_frame_size(StreamSpec const& spec) const noexcept -> uint16_t;
 
     /// What the talker-advertises file holds: read at the start, then what was last written.
     SavedTalkerAdvertises kept_talker_advertises_{};
