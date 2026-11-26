@@ -1844,6 +1844,13 @@ auto AvbEntityKit::talker_addresses_valid() const noexcept -> bool
     return maap_.ready() && host_.components().msrp_handler.talker_addresses_valid();
 }
 
+auto AvbEntityKit::talker_dest_mac_valid(uint16_t const stream_index) const -> bool
+{
+    // As talker_addresses_valid(), for a stream that has an address: a kind with no static one has none.
+    auto const stream = host_.components().talker_stream(stream_index);
+    return talker_addresses_valid() && stream.has_value() && stream->stream_dest_mac != ieee::Eui48{};
+}
+
 auto AvbEntityKit::talker_registering_failed(uint16_t const stream_index) const -> bool
 {
     auto const stream = host_.components().talker_stream(stream_index);
