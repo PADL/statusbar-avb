@@ -3147,138 +3147,34 @@ TEST(avb_entity_kit_talker_latency, a_milan_stream_output_reports_the_latency_it
 }
 
 //
-// Audio mappings of the stream port inputs (Milan v1.3 5.3.10.1, 5.4.2.26 to 5.4.2.28)
+// Saved state over a restart - Milan v1.3 Sections 5.3.8.3, 5.3.8.7, 7.6.1.1
 //
 
 namespace {
 
-using nanoavb::DynamicAudioMapping;
-using Mappings = std::vector<DynamicAudioMapping>;
-
-constexpr uint16_t PORT_INPUT = atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT;
-constexpr uint16_t PORT_OUTPUT = atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT;
-/// Stream port input p is fed by stream input p.
-constexpr uint16_t AAF_PORT = AAF_STREAM;
-constexpr uint16_t AM824_PORT = 0;
-
-/// Channel @p stream_channel of the AAF stream input to the one-channel cluster @p cluster of its port.
-constexpr auto aaf_to_cluster(uint16_t const stream_channel, uint16_t const cluster) -> DynamicAudioMapping
+/// The MVU command @p command with @p body to @p kit, as a controller sends it: the response's status.
+auto mvu_command(KitUnderTest& kit, uint16_t const command, std::span<uint8_t const> const body) -> uint8_t
 {
-    return {.stream_index = AAF_STREAM, .stream_channel = stream_channel, .cluster_offset = cluster, .cluster_channel = 0};
-}
-
-/// The mappings a port of eight one-channel clusters starts with: cluster k from channel k of stream @p stream.
-auto first_eight(uint16_t const stream) -> Mappings
-{
-    Mappings all;
-    for (uint16_t k = 0; k < 8; ++k) {
-        all.push_back({.stream_index = stream, .stream_channel = k, .cluster_offset = k, .cluster_channel = 0});
-    }
-    return all;
-}
-
-/// ADD_AUDIO_MAPPINGS or REMOVE_AUDIO_MAPPINGS (@p command) of @p mappings on stream port
-/// (@p type, @p port) of @p kit, from CONTROLLER_ID: the status.
-auto mapping_command(
-    KitUnderTest& kit, uint16_t const command, uint16_t const port, Mappings const& mappings, uint16_t const type = PORT_INPUT)
-    -> uint8_t
-{
-    using atdecc::aem::AemAudioMapping;
-    using atdecc::aem::AemAudioMappingsCommandHeader;
-    std::vector<uint8_t> body(AemAudioMappingsCommandHeader::LENGTH + (mappings.size() * AemAudioMapping::LENGTH));
-    span_store(
-        std::span{body},
-        AemAudioMappingsCommandHeader{
-            .descriptor_type = type, .descriptor_index = port, .number_of_mappings = static_cast<uint16_t>(mappings.size())});
-    for (size_t i = 0; i < mappings.size(); ++i) {
-        span_store(
-            std::span{body}.subspan(AemAudioMappingsCommandHeader::LENGTH + (i * AemAudioMapping::LENGTH)),
-            AemAudioMapping{
-                .stream_index = mappings[i].stream_index,
-                .stream_channel = mappings[i].stream_channel,
-                .cluster_offset = mappings[i].cluster_offset,
-                .cluster_channel = mappings[i].cluster_channel});
-    }
-    atdecc::AemDu header{};
+    auto& aem = kit->host().components().aem_handler;
+    atdecc::AecpMvuDu header{};
     header.init_command(command, static_cast<uint16_t>(body.size()));
-    header.controller_entity_id = CONTROLLER_ID;
-    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    return kit->host().components().aem_handler.handle_command(header, body, out).status;
-}
-
-auto add_mappings(KitUnderTest& kit, uint16_t const port, Mappings const& mappings) -> uint8_t
-{
-    return mapping_command(kit, atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS, port, mappings);
-}
-
-auto remove_mappings(KitUnderTest& kit, uint16_t const port, Mappings const& mappings) -> uint8_t
-{
-    return mapping_command(kit, atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS, port, mappings);
-}
-
-/// What GET_AUDIO_MAP of map 0 answers for a port.
-struct ReportedMap
-{
-    uint8_t status{0};
-    uint16_t number_of_maps{0};
-    Mappings mappings{};
-};
-
-auto reported_map(KitUnderTest& kit, uint16_t const port, uint16_t const type = PORT_INPUT) -> ReportedMap
-{
-    using atdecc::aem::AemAudioMapping;
-    using atdecc::aem::AemAudioMapResponseHeader;
-    atdecc::AemDu header{};
-    header.init_command(atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::aem::AemGetAudioMapCommandPayload::LENGTH);
-    header.controller_entity_id = CONTROLLER_ID;
-    atdecc::aem::AemGetAudioMapCommandPayload const asked{.descriptor_type = type, .descriptor_index = port};
-    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
-    auto const result = kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out);
-    ReportedMap reported{.status = result.status};
-    if (result.status != atdecc::AEM_STATUS_SUCCESS) {
-        return reported;
+    header.common.target_entity_id = LISTENER_ID;
+    header.common.controller_entity_id = CONTROLLER_ID;
+    std::vector<uint8_t> frame(atdecc::AecpMvuDu::LENGTH + body.size());
+    span_store(std::span<uint8_t>{frame}.first(atdecc::AecpMvuDu::LENGTH), header);
+    std::ranges::copy(body, frame.begin() + atdecc::AecpMvuDu::LENGTH);
+    std::vector<uint8_t> response;
+    aem.set_send_response([&response](Eui48 const&, std::span<uint8_t const> const bytes) {
+        response.assign(bytes.begin(), bytes.end());
+        return true;
+    });
+    (void)aem.process_packet(Eui48{0x02, 0, 0, 0, 0, 0x77}, frame, LISTENER_ID);
+    atdecc::AecpMvuDu reply{};
+    if (response.size() < atdecc::AecpMvuDu::LENGTH) {
+        return atdecc::MVU_STATUS_NOT_IMPLEMENTED;  // no answer
     }
-    AemAudioMapResponseHeader answer{};
-    span_load(answer, std::span<uint8_t const>{out}.first(AemAudioMapResponseHeader::LENGTH));
-    reported.number_of_maps = answer.number_of_maps.get();
-    for (size_t i = 0; i < answer.number_of_mappings.get(); ++i) {
-        AemAudioMapping one{};
-        span_load(one, std::span<uint8_t const>{out}.subspan(AemAudioMapResponseHeader::LENGTH + (i * AemAudioMapping::LENGTH), 8));
-        reported.mappings.push_back(
-            {.stream_index = one.stream_index.get(),
-             .stream_channel = one.stream_channel.get(),
-             .cluster_offset = one.cluster_offset.get(),
-             .cluster_channel = one.cluster_channel.get()});
-    }
-    return reported;
-}
-
-/// The first eight entries of the table the kit's listener follows for the AAF input; all
-/// 0xEE while it hands the channels on as they are.
-auto aaf_table(KitUnderTest& kit) -> std::array<uint8_t, 8>
-{
-    std::array<uint8_t, 8> first{};
-    first.fill(0xEE);
-    if (auto const sources = kit->listener()->channel_sources(AAF_STREAM)) {
-        std::copy_n(sources->begin(), first.size(), first.begin());
-    }
-    return first;
-}
-
-constexpr std::array<uint8_t, 8> AS_THEY_ARE{0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE};
-constexpr uint8_t NONE = NO_SOURCE_CHANNEL;
-
-/// The first two cluster channels of the AAF port each fed from the other's channel.
-void swap_the_first_two(KitUnderTest& kit)
-{
-    EXPECT_EQ(remove_mappings(kit, AAF_PORT, {aaf_to_cluster(0, 0), aaf_to_cluster(1, 1)}), atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(add_mappings(kit, AAF_PORT, {aaf_to_cluster(1, 0), aaf_to_cluster(0, 1)}), atdecc::AEM_STATUS_SUCCESS);
-}
-
-void stop_both(KitPair& pair)
-{
-    EXPECT_TRUE(pair.listener.stop(pair.now));
-    EXPECT_TRUE(pair.talker.stop(pair.now));
+    span_load(reply, std::span<uint8_t const>{response});
+    return reply.common.status();
 }
 
 }  // namespace
