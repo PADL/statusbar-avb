@@ -1456,6 +1456,11 @@ TEST(entity_name, a_set_to_the_value_in_force_is_not_saved)
     EXPECT_EQ(saves, 1);
     set_name("LiveName");
     EXPECT_EQ(saves, 1);
+    // The same through a local rename (apply_local_name).
+    EXPECT_EQ(cmd_handler.apply_local_name(make_set_name_body(DESCRIPTOR_ENTITY, 0, 0, "LiveName")), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(saves, 1);
+    EXPECT_EQ(cmd_handler.apply_local_name(make_set_name_body(DESCRIPTOR_ENTITY, 0, 0, "LocalName")), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(saves, 2);
 }
 
 // Milan v1.3 5.4.2.11 and 5.4.2.12, SET_NAME and GET_NAME: as IEEE 1722.1-2021 7.4.17 and 7.4.18.
