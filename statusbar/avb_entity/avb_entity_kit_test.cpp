@@ -2460,11 +2460,12 @@ TEST(avb_entity_kit_persistence, request_entity_name_is_a_local_set_name)
         return m.kit.host().components().aem_handler.handle_command(header, lock, out).status;
     };
     EXPECT_EQ(lock_entity(), atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_FALSE(m.kit.local_change_refusal().has_value());  // opt-in (Milan v1.3 Section 5.3.4.1)
+    EXPECT_FALSE(m.kit.local_change_refusal().has_value());  // classic (Milan v1.3 Section 5.3.4.1 is milan13's)
     EXPECT_EQ(m.kit.request_entity_name("Locked"), atdecc::AEM_STATUS_SUCCESS);
     EXPECT_TRUE(m.entity_name() == "Locked");
-    m.kit.set_lock_refuses_local_changes(true);
+    m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
     EXPECT_EQ(m.kit.request_entity_name("Other"), atdecc::AEM_STATUS_ENTITY_LOCKED);
+    EXPECT_TRUE(m.entity_name() == "Locked");
     lock[3] = 0x01;  // UNLOCK
     EXPECT_EQ(lock_entity(), atdecc::AEM_STATUS_SUCCESS);
     EXPECT_FALSE(m.kit.local_change_refusal().has_value());
@@ -4137,6 +4138,17 @@ TEST(avb_entity_kit_mappings, default_change_persist_restore_and_formats)
     state.audio_maps[0].mappings.push_back({.stream_index = 0, .stream_channel = 9, .cluster_offset = 6, .cluster_channel = 0});
     state.listener_bindings.clear();
     EXPECT_TRUE(save_persistent_state(path, serialize_persistent_state(state)).has_value());
+    auto const maps_path = (std::filesystem::path{path}.parent_path() / entity_state_file::AUDIO_MAPPINGS).string();
+    auto maps = load_audio_mappings(maps_path);
+    EXPECT_TRUE(maps.has_value());
+    if (maps.has_value()) {
+        for (auto& port : *maps) {
+            if (port.port_type == atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT) {
+                port.mappings.push_back({.stream_index = 0, .stream_channel = 9, .cluster_offset = 6, .cluster_channel = 0});
+            }
+        }
+    }
+    EXPECT_TRUE(maps.has_value() && save_audio_mappings(maps_path, *maps).has_value());
     {
         RateKit m{path, 0x72, true};
         m.kit.set_on_input_mappings_changed(
@@ -4144,6 +4156,89 @@ TEST(avb_entity_kit_mappings, default_change_persist_restore_and_formats)
         EXPECT_TRUE(m.start_ready());
         EXPECT_TRUE(std::ranges::equal(m.kit.input_mappings(0), m.kit.default_input_mappings(0)));
         EXPECT_EQ(m.kit.input_mappings(0).size(), size_t{2});  // the 2-channel identity
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// request_audio_mappings: a local REMOVE then ADD, all or nothing, through the hook,
+// notified and saved; refused as a controller's would be, and while locked
+TEST(avb_entity_kit_mappings, request_audio_mappings_is_a_local_remove_and_add)
+{
+    auto const dir = state_dir("local-maps");
+    auto const path = kit_state_path(dir, 0x75);
+    std::vector<nanoavb::DynamicAudioMapping> identity;
+    for (uint16_t ch = 0; ch < 8; ++ch) {
+        identity.push_back(mapping(ch, ch));
+    }
+    std::vector<nanoavb::DynamicAudioMapping> const upper(identity.begin() + 2, identity.end());
+    std::vector<nanoavb::DynamicAudioMapping> const swapped{mapping(1, 0), mapping(0, 1)};
+    {
+        RateKit m{path, 0x75, true};
+        std::vector<std::vector<nanoavb::DynamicAudioMapping>> routed;
+        uint8_t verdict = atdecc::AEM_STATUS_SUCCESS;
+        m.kit.set_on_audio_mappings_changed([&](uint16_t, uint16_t, std::span<nanoavb::DynamicAudioMapping const> list) {
+            routed.emplace_back(list.begin(), list.end());
+            return verdict;
+        });
+        EXPECT_TRUE(m.start_ready());
+        register_other_controller(m);
+        routed.clear();
+
+        // Drop channels 2-7, then the narrower format is accepted.
+        m.aem.clear();
+        EXPECT_EQ(m.kit.request_audio_mappings(0, {}, upper), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(unsolicited(m.aem, atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS).size(), size_t{1});
+        EXPECT_TRUE(unsolicited(m.aem, atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS).empty());
+        EXPECT_EQ(
+            m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_INPUT, 0, base_format(48000, 2))),
+            atdecc::AEM_STATUS_SUCCESS);
+
+        // Swap the two channels in one call: one hook call, a REMOVE and an ADD told, saved.
+        m.aem.clear();
+        std::vector<nanoavb::DynamicAudioMapping> const both{mapping(0, 0), mapping(1, 1)};
+        EXPECT_EQ(m.kit.request_audio_mappings(0, swapped, both), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(routed.size() == 2 && routed.back() == swapped);
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), swapped));
+        EXPECT_EQ(unsolicited(m.aem, atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS).size(), size_t{1});
+        EXPECT_EQ(unsolicited(m.aem, atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS).size(), size_t{1});
+        EXPECT_TRUE(saved_input_mappings(path) == swapped);
+
+        // No change: no hook, nothing told.
+        m.aem.clear();
+        EXPECT_EQ(m.kit.request_audio_mappings(0, swapped, std::vector{mapping(0, 5)}), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(routed.size(), size_t{2});
+        EXPECT_TRUE(m.aem.empty());
+
+        // Refused as a controller's: a channel the format lacks, a cluster channel
+        // mapped twice, no such port, the hook's verdict; nothing changes or is told.
+        EXPECT_EQ(m.kit.request_audio_mappings(0, std::vector{mapping(2, 2)}, {}), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+        EXPECT_EQ(m.kit.request_audio_mappings(0, std::vector{mapping(0, 0)}, {}), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+        EXPECT_EQ(m.kit.request_audio_mappings(0, {}, std::vector{mapping(0, 99)}), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+        EXPECT_EQ(m.kit.request_audio_mappings(9, std::vector{mapping(0, 2)}, {}), atdecc::AEM_STATUS_NO_SUCH_DESCRIPTOR);
+        verdict = atdecc::AEM_STATUS_NOT_SUPPORTED;
+        EXPECT_EQ(m.kit.request_audio_mappings(0, std::vector{mapping(0, 2)}, {}), atdecc::AEM_STATUS_NOT_SUPPORTED);
+        verdict = atdecc::AEM_STATUS_SUCCESS;
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), swapped));
+        EXPECT_TRUE(m.aem.empty());
+
+        // Milan v1.3 Section 5.3.4.1, under milan13: no local change while a controller holds the lock.
+        std::array<uint8_t, atdecc::aem::AemLockEntityPayload::LENGTH> lock{};
+        nanoavb::AemDu header{};
+        header.init_command(atdecc::AEM_COMMAND_LOCK_ENTITY, static_cast<uint16_t>(nanoavb::AemDu::AEM_DATA_LENGTH + lock.size()));
+        header.controller_entity_id = OTHER_CONTROLLER;
+        std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+        EXPECT_EQ(m.kit.host().components().aem_handler.handle_command(header, lock, out).status, atdecc::AEM_STATUS_SUCCESS);
+        m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
+        EXPECT_EQ(m.kit.request_audio_mappings(0, std::vector{mapping(0, 2)}, {}), atdecc::AEM_STATUS_ENTITY_LOCKED);
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), swapped));
+        m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::classic);
+    }
+    {
+        RateKit m{path, 0x75, true};
+        m.kit.set_on_audio_mappings_changed(
+            [](uint16_t, uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_SUCCESS; });
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), swapped));  // restored
     }
     std::filesystem::remove_all(dir);
 }
@@ -4164,7 +4259,7 @@ TEST(avb_entity_kit_mappings, an_output_keeps_the_channels_its_static_map_names)
         m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, 8))),
         atdecc::AEM_STATUS_SUCCESS);
     // Streaming, STREAM_IS_RUNNING comes first.
-    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_PROBE_TX_COMMAND, 0);
+    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
     m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
     EXPECT_EQ(
         m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, 2))),
@@ -4180,8 +4275,8 @@ TEST(avb_entity_kit_mappings, saved_mappings_survive_a_start_before_the_hook)
     std::vector<nanoavb::DynamicAudioMapping> const swapped{mapping(1, 0), mapping(0, 1), mapping(2, 2)};
     {
         RateKit m{path, 0x74, true};
-        m.kit.set_on_input_mappings_changed(
-            [](uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_SUCCESS; });
+        m.kit.set_on_audio_mappings_changed(
+            [](uint16_t, uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_SUCCESS; });
         EXPECT_TRUE(m.start_ready());
         std::vector<nanoavb::DynamicAudioMapping> rest;
         for (uint16_t ch = 0; ch < 8; ++ch) {
@@ -4799,6 +4894,12 @@ TEST(avb_entity_kit_clock_source, a_host_clock_source_is_notified_without_the_ho
 
     EXPECT_EQ(m.kit.request_clock_source(1, 0), atdecc::AEM_STATUS_BAD_ARGUMENTS);
     EXPECT_EQ(get_clock_source(m, 1), uint16_t{2});
+    // A source the host has applied is followed while locked under milan13.
+    EXPECT_EQ(lock_entity(m), atdecc::AEM_STATUS_SUCCESS);
+    m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
+    EXPECT_EQ(m.kit.request_clock_source(1, 2), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(lock_entity(m, true), atdecc::AEM_STATUS_SUCCESS);
+    m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::classic);
     // A controller's change still asks the hook.
     EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, clock_source_body(1, 1)), atdecc::AEM_STATUS_SUCCESS);
     EXPECT_EQ(calls, 1);
