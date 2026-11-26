@@ -162,24 +162,17 @@ class AvbEntityKit
 #endif
 
     // --- Event handlers (drive the shared SM stack) ---------------------------
-    /// The link is up: the control plane's Link Up, and MAAP's
-    /// PortOperational! (IEEE 1722-2025 B.3.5.9) — the first begins acquiring
-    /// the stream addresses, a later one re-probes the range held. A Link Up
-    /// while the link is already up is a repeat, not a bounce (a runner that
-    /// drives the start-up Link Up itself and then installs a link monitor
-    /// reporting the first state it sees raises two within milliseconds):
-    /// the supervisor's table has no row for it, and MAAP is not told, or the
-    /// second one would restart the probe sequence the first began (five
-    /// PROBEs for four). A Link Down, or stop(), ends the link-up state, so a
-    /// genuine bounce and the Link Up after a restart both go through.
-    ///
-    /// Each takes the AVB interface the event is of (config.further_interfaces: 1 and on); the forms without one
-    /// are interface 0's. Each interface's MAAP acquirer follows its link; the AVB_INTERFACE counters, interface 0's.
-    void on_link_up(uint16_t avb_interface, TimePoint time);
-    void on_link_down(uint16_t avb_interface, TimePoint time);
-    void on_link_up(TimePoint const time) { on_link_up(0, time); }
-    void on_link_down(TimePoint const time) { on_link_down(0, time); }
-    /// Whether the kit has seen a Link Up of AVB interface @p avb_interface since start(), stop() or its last
+    /// A link up: the control plane's Link Up and MAAP's PortOperational! (IEEE 1722-2025 B.3.5.9), ADP held
+    /// until the block is defended; an unshaped port's speed and MTU read again (IEEE 802.1Q-2022 35.2.2.8.6).
+    /// Idempotent while the link is up (the probe is not restarted); a Link Down, or stop(), ends that state.
+    void on_link_up(TimePoint time);
+    void on_link_down(TimePoint time)
+    {
+        link_up_ = false;
+        count_link(false);
+        host_.on_link_down(time);
+    }
+    /// Whether the kit has seen a Link Up since start(), stop() or the last
     /// Link Down: the state on_link_up() tells a repeat from a bounce by.
     [[nodiscard]] auto link_up() const noexcept -> bool { return link_up_; }
     /// gPTP grandmaster @p grandmaster found or changed / lost (EntityUpkeep wires these to the Announce
