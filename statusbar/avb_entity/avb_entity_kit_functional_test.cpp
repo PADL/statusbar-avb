@@ -68,6 +68,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -2734,9 +2735,9 @@ auto listener_on_test_port(KitPair& pair, std::vector<net::TestPortContext::Memb
     return port;
 }
 
-/// A bridge port declaring @p declare to @p pair's listener kit over MSRP, until it is registered.
+/// A bridge port declaring @p declare to @p kit over MSRP from @p now, until it is registered; @p now moves on.
 template <typename Declare>
-void bridge_declares(KitPair& pair, Declare&& declare)
+void bridge_declares(KitUnderTest& kit, TimePoint& now, Declare&& declare)
 {
     std::vector<std::vector<uint8_t>> out;
     srp::msrp::MsrpParticipant bridge{srp::msrp::MsrpConfig{}, 0xb1d9e};
@@ -2744,13 +2745,13 @@ void bridge_declares(KitPair& pair, Declare&& declare)
         out.emplace_back(pdu.begin(), pdu.end());
         return true;
     });
-    bridge.start(pair.now);
-    std::forward<Declare>(declare)(bridge);
+    bridge.start(now);
+    std::forward<Declare>(declare)(bridge, now);
     for (int i = 0; i < 4; ++i) {
-        pair.now += std::chrono::milliseconds{250};
-        bridge.tick(pair.now);
+        now += std::chrono::milliseconds{250};
+        bridge.tick(now);
         for (auto const& pdu : std::exchange(out, {})) {
-            pair.listener->host().components().msrp_handler.receive_packet(pdu, pair.now);
+            kit->host().components().msrp_handler.receive_packet(pdu, now);
         }
     }
 }
@@ -2877,10 +2878,10 @@ TEST(avb_entity_kit_input_vlan, an_input_settled_on_another_vlan_holds_its_vid_o
     bind_answered(pair, 0x0200000000000777ULL, Eui48{0x91, 0xE0, 0xF0, 0x00, 0xFE, 0x10}, 3);
     EXPECT_TRUE(vlans.requests == (std::vector<std::string>{"add " + link(2), "add " + link(3)}));
 
-    bridge_declares(pair, [&pair](srp::msrp::MsrpParticipant& bridge) {
+    bridge_declares(pair.listener, pair.now, [](srp::msrp::MsrpParticipant& bridge, TimePoint const now) {
         srp::msrp::DomainFirstValue class_a{};
         class_a.sr_class_vid = 3;
-        (void)bridge.declare_domain(class_a, pair.now);
+        (void)bridge.declare_domain(class_a, now);
     });
     EXPECT_EQ(pair.listener->host().components().msrp_handler.domain().sr_class_vid, 3);
     pair.controller_sends(
@@ -2904,14 +2905,14 @@ TEST(avb_entity_kit_input_vlan, an_input_probed_without_a_vlan_joins_its_talker_
     EXPECT_TRUE(pair.listener->host().components().milan_acmp_listener->sink(pair.sink)->is_settled());
     EXPECT_TRUE(vlans.requests == (std::vector<std::string>{"add " + link(2)}));  // no VID yet
 
-    bridge_declares(pair, [&](srp::msrp::MsrpParticipant& bridge) {
+    bridge_declares(pair.listener, pair.now, [&](srp::msrp::MsrpParticipant& bridge, TimePoint const now) {
         srp::msrp::TalkerAdvertiseFirstValue fv{};
         (void)tsn::load_unchecked(Eui64{}.from_uint64(stream).span(), &fv.stream_id);
         fv.destination_address = group;
         fv.vlan_identifier = 3;
         fv.max_frame_size = 416;
         fv.max_interval_frames = 1;
-        (void)bridge.declare_talker_advertise(fv, pair.now);
+        (void)bridge.declare_talker_advertise(fv, now);
     });
     EXPECT_TRUE(vlans.requests == (std::vector<std::string>{"add " + link(2), "add " + link(3)}));
     pair.controller_sends(
@@ -3197,7 +3198,7 @@ TEST(avb_entity_kit_input_counters, a_frame_of_another_subtype_on_an_inputs_stre
 }
 
 //
-// The AccumulatedLatency a stream output declares - IEEE 802.1Q-2022 35.2.2.8.6
+// GET_STREAM_INFO and GET_TX_STATE of Milan streams - Milan v1.2 Section 5.4.2.10, Table 5.9
 //
 
 namespace {
