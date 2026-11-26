@@ -114,8 +114,8 @@ inline void copy_talker_identity(TalkerStream const& stream, uint64_t const late
     bool const stopped,
     atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
-    auto const* stream = host.components().acmp_talker.get_stream(descriptor_index);
-    if (stream == nullptr) {
+    auto const stream = host.components().talker_stream(descriptor_index);
+    if (!stream.has_value()) {
         return false;
     }
     bool const format_valid = fill_stream_format(host, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, descriptor_index, out);
