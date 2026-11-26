@@ -290,7 +290,7 @@ auto ListenerStreams::shape(ListenerStreamSlot& slot, StreamSpec const& spec) ->
             if (!rate || spec.format.channels == 0) {
                 return failure(std::errc::invalid_argument);
             }
-            slot.aaf.emplace(spec.format.aaf_format, *rate, spec.format.channels, spec.format.bit_depth);
+            make_aaf_context(slot, spec.format);
             return success();
         }
         case StreamKind::crf: {
@@ -815,13 +815,15 @@ void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t
 void ListenerStreams::receive_into(
     ListenerStreamSlot& slot, StreamKind const kind, std::span<uint8_t const> frame, int64_t const gptp_now_ns)
 {
-    if (slot.stopped.load(std::memory_order_relaxed)) {
+    if (stream_stopped(slot.spec.index)) {
+        tally_discarded_stream_input_packet(slot.counters);  // Milan v1.3 Section 5.3.8.7
         return;
     }
     std::unique_lock const entry{slot.guard, std::try_to_lock};
     if (!entry.owns_lock()) {
         return;  // being re-shaped (reformat_stream)
     }
+    follow_stream_format(slot);
     if (slot.kind.load(std::memory_order_relaxed) != kind) {
         tally_rejected_pdu(slot, frame, gptp_now_ns);  // another subtype on its stream_id
         return;
@@ -1049,33 +1051,7 @@ auto ListenerStreams::decode_routed_am824(
     return lanes.samples;
 }
 
-void ListenerStreams::receive_aaf(
-    ListenerStreamSlot& slot, avtp::AafStreamInputContext& ctx, std::span<uint8_t const> const frame, int64_t const gptp_now_ns)
-{
-    auto const pdu = accepted_aaf_pdu(slot, frame, now);
-    if (!pdu) {
-        slot.rx_bad.add(1);
-        tally_rejected_pdu(slot, frame, gptp_now_ns);
-        return;
-    }
-    // Milan v1.2 Section 4.4.2.2: a mismatched format is discarded, counted in UNSUPPORTED_FORMAT.
-    bool const format_ok = aaf_header_matches_format(slot.spec.format, *pdu);
-    uint64_t const samples = format_ok ? deliver_aaf(slot, ctx, *pdu, avtp::aaf_get_audio_payload(*pdu, frame), gptp_now_ns) : 0;
-    // AAF timestamps every packet: tv=0 is a real fault (not ts_sparse).
-    update_stream_input_counters(
-        slot,
-        pdu->get_sequence_num(),
-        pdu->get_avtp_timestamp(),
-        pdu->tv(),
-        pdu->tu(),
-        pdu->mr(),
-        /*format_ok=*/true,
-        samples,
-        /*ts_sparse=*/false,
-        gptp_now_ns);
-}
-
-auto ListenerStreams::deliver_aaf(
+auto ListenerStreams::decode_routed_aaf(
     ListenerStreamSlot& slot,
     avtp::AafStreamInputContext& ctx,
     avtp::AafPdu const& pdu,
@@ -1084,31 +1060,7 @@ auto ListenerStreams::deliver_aaf(
     InputChannelSources const& sources,
     uint64_t& pts_first) -> uint64_t
 {
-    uint64_t samples = 0;
-    if (timed_sink_ != nullptr && !slot.consume) {
-        // Raw-only: the timed sink receives the payload as is, so skip the
-        // float decode and read the timing from the header alone.
-        auto const packet = aaf_rx_packet(slot.spec.index, ctx, pdu, audio, static_cast<uint64_t>(gptp_now_ns));
-        samples = packet.frames;
-        if (packet.frames != 0) {
-            timed_sink_->on_listener_packet(packet);
-        }
-    } else {
-        samples = decode_aaf(slot, ctx, pdu, audio, gptp_now_ns);
-    }
-    count_received(slot, samples, StreamAudioFormat::aaf_int32, audio);
-    return samples;
-}
-
-auto ListenerStreams::decode_aaf(
-    ListenerStreamSlot& slot,
-    avtp::AafStreamInputContext& ctx,
-    avtp::AafPdu const& pdu,
-    std::span<uint8_t const> const audio,
-    int64_t const gptp_now_ns) -> uint64_t
-{
-    uint64_t samples = 0;
-    uint64_t pts_first = 0;
+    RoutedLanes lanes{.slot = slot, .sources = sources, .carried = ctx.channel_count};
     avtp::aaf_stream_deserialize(
         ctx,
         pdu,
@@ -1152,10 +1104,6 @@ void ListenerStreams::count_received(ListenerStreamSlot& slot, uint64_t const sa
 {
     slot.rx_packets.add(1);
     slot.rx_samples.add(samples);
-    // The accepted audio to the RX sink, which decides whether to consume it.
-    if (audio_sink_ != nullptr) {
-        audio_sink_->on_listener_audio(slot.spec.index, format, audio);
-    }
 }
 
 void ListenerStreams::receive_crf(ListenerStreamSlot& slot, std::span<uint8_t const> const frame, int64_t const gptp_now_ns)
@@ -1424,7 +1372,7 @@ auto ListenerStreams::fold_input_counters(uint16_t const descriptor_index) -> bo
     }
     // A stopped input discards its AVTPDUs on purpose (STOP_STREAMING): its
     // lock goes without an interruption.
-    if (slot->stopped.load(std::memory_order_relaxed)) {
+    if (stream_stopped(descriptor_index)) {
         unlock_stream_input(slot->counters);
     }
     return slot->intervals.fold(slot->counters);
@@ -1538,22 +1486,6 @@ void ListenerStreams::log_connected(uint16_t const stream_index, ieee::Eui48 con
         joined ? logging::lit("ok") : logging::lit("none"));
 }
 
-void ListenerStreams::log_settled(
-    uint16_t const stream_index, nanoavb::TalkerMatch const& probed, bool const ready, bool const joined)
-{
-    if (!logger_) {
-        return;
-    }
-    logger_->status(
-        "acmp: listener stream {} ({}) SETTLED on dest={:012x} vlan={} -> MSRP Listener {}, mcast join {}",
-        stream_index,
-        kind_lit(slot_for(stream_index)),
-        probed.dest_address.to_uint64(),
-        probed.vlan_id,
-        ready ? logging::lit("Ready") : logging::lit("waits for that Talker attribute"),
-        joined ? logging::lit("ok") : logging::lit("none"));
-}
-
 auto ListenerStreams::attach_ready(
     ieee::Eui64 const& stream_id, sm::TimePoint const now, std::optional<nanoavb::TalkerMatch> const& only) -> bool
 {
@@ -1561,7 +1493,7 @@ auto ListenerStreams::attach_ready(
     // registered. Until then (e.g. a fast-connect racing the talker's boot)
     // the handler waits with nothing declared and declares Ready when it
     // appears; a registered Talker Failed gets Asking Failed.
-    auto const result = components_.msrp_handler.listener_attach(to_stream_id(stream_id), now, match);
+    auto const result = components_.msrp_handler.listener_attach(to_stream_id(stream_id), now, only);
     return result.has_value() && *result == nanoavb::ListenerReservationState::Ready;
 }
 
@@ -1623,15 +1555,21 @@ auto ListenerStreams::follow_ready(
 }
 
 void ListenerStreams::on_listener_connected(
-    uint16_t const stream_index, ieee::Eui64 const& stream_id, ieee::Eui48 const dest_mac, sm::TimePoint const now)
+    uint16_t const stream_index,
+    ieee::Eui64 const& stream_id,
+    ieee::Eui48 const dest_mac,
+    sm::TimePoint const now,
+    std::optional<nanoavb::TalkerMatch> const& only)
 {  // NOLINT(statusbar-block-statements) the CONNECT's bookkeeping: count, attach, take, publish, log
     auto* slot = slot_for(stream_index);
     if (slot == nullptr) {
         return;  // not one of our inputs: nothing to receive on, nothing to join for
     }
+    restart_run_on_rebind(*slot, stream_id);
     bool const ready = attach_or_held_ready(slot->connection, stream_id, now, only);
     take_connection(slot->connection, stream_id, group_to_join(dest_mac), now);
-    publish_connection(*slot, stream_id, only.has_value());
+    slot->connection.settled = only.has_value();
+    publish_rx_stream(*slot, stream_id.to_uint64());  // the RX thread may match its frames from here on
     log_attached(stream_index, dest_mac, only, ready);
 }
 
@@ -1730,7 +1668,77 @@ void ListenerStreams::log_attached(
     }
 }
 
-void ListenerStreams::on_listener_disconnected(uint16_t const stream_index, sm::TimePoint const now, StreamInputLoss const why)
+void ListenerStreams::log_settled(
+    uint16_t const stream_index, nanoavb::TalkerMatch const& probed, bool const ready, bool const joined)
+{
+    if (!logger_) {
+        return;
+    }
+    logger_->status(
+        "acmp: listener stream {} ({}) SETTLED on dest={:012x} vlan={} -> MSRP Listener {}, mcast join {}",
+        stream_index,
+        kind_lit(slot_for(stream_index)),
+        probed.dest_address.to_uint64(),
+        probed.vlan_id,
+        ready ? logging::lit("Ready") : logging::lit("waits for that Talker attribute"),
+        joined ? logging::lit("ok") : logging::lit("none"));
+}
+
+void ListenerStreams::publish_rx_stream(ListenerStreamSlot& slot, uint64_t const stream_id) noexcept
+{
+    bool const changed = slot.rx_stream_id.load() != stream_id;
+    slot.rx_stream_id.publish(stream_id);
+    if (changed) {
+        notify_input_changed(slot);
+    }
+}
+
+void ListenerStreams::notify_input_changed(ListenerStreamSlot const& slot) const noexcept
+{
+    if (on_input_changed_) {
+        on_input_changed_(slot.spec.index, slot.rx_stream_id.load(), stream_stopped(slot.spec.index));
+    }
+}
+
+void ListenerStreams::set_stream_stopped(uint16_t const stream_index, bool const stopped) noexcept
+{
+    if (stream_index >= stream_stopped_.size() ||
+        stream_stopped_[stream_index].exchange(stopped, std::memory_order_acq_rel) == stopped) {
+        return;
+    }
+    if (auto* const slot = slot_for(stream_index); slot != nullptr) {
+        notify_input_changed(*slot);
+    }
+}
+
+auto ListenerStreams::notify_offload_received(
+    uint16_t const stream_index, StreamInputCounts const& counts, uint64_t const samples) noexcept -> bool
+{
+    auto* const slot = slot_for(stream_index);
+    if (slot == nullptr) {
+        return false;
+    }
+    count_offload_received(*slot, counts, stream_stopped(stream_index));
+    slot->rx_packets.add(counts.frames_rx - std::min(counts.unsupported_format, counts.frames_rx));  // those accepted
+    slot->rx_samples.add(samples);
+    return true;
+}
+
+void ListenerStreams::count_offload_received(ListenerStreamSlot& slot, StreamInputCounts const& counts, bool const stopped) noexcept
+{
+    bool const idle = stopped || slot.rx_stream_id.load() == 0;
+    if (!idle || counts.media_locked.value_or(true)) {
+        add_stream_input_counts(slot.counters, counts);
+        return;
+    }
+    // A stopped or unbound input's lock goes without an interruption (Milan v1.2 Sections 5.3.8.7, 5.3.8.10).
+    auto quiet = counts;
+    quiet.media_locked.reset();
+    add_stream_input_counts(slot.counters, quiet);
+    unlock_stream_input(slot.counters);
+}
+
+void ListenerStreams::on_listener_disconnected(uint16_t const stream_index, sm::TimePoint const now)
 {
     bool settled = false;
     if (auto* slot = slot_for(stream_index); slot != nullptr) {
