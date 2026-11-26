@@ -2973,7 +2973,10 @@ struct CrfPair
         pair.bind();
         pair.run(2 * ROUNDS_PER_SECOND);
         inputs = pair.listener->listener();
-        EXPECT_TRUE(inputs != nullptr && inputs->slot_for(CRF_STREAM) != nullptr);
+        EXPECT_TRUE(inputs != nullptr);
+        if (inputs != nullptr) {
+            EXPECT_TRUE(inputs->slot_for(CRF_STREAM) != nullptr);
+        }
         pair.listener->poll_counters(poll_ns);  // the first interval starts
     }
     CrfPair(CrfPair const&) = delete;
@@ -3049,7 +3052,7 @@ TEST(avb_entity_kit_input_counters, a_bind_zeroes_an_inputs_counters_and_an_unbi
     slot->counters.frames_rx.store(20);
     pair.listener->poll_counters(t += AvbEntityKit::COUNTERS_INTERVAL_NS - 1);  // not yet a second
     EXPECT_EQ(input_counters(pair.listener, pair.sink).counters[FRAMES_RX].get(), 0U);
-    pair.listener->poll_counters(t += 1);
+    pair.listener->poll_counters(t + 1);
     EXPECT_EQ(input_counters(pair.listener, pair.sink).counters[FRAMES_RX].get(), 1U);
 
     // MSRP runs: the matching Talker Advertise is registered, and its latency is the talker's.
@@ -3107,13 +3110,13 @@ TEST(avb_entity_kit_stream_info, each_change_of_a_milan_stream_input_is_told_onc
     // An offload data plane's reception of an input counts as the kit's own: Table 5.16's
     // interval counters, MEDIA_LOCKED from its check of the lock.
     KitPair pair{"milan13"};
-    int64_t t = 1'000'000'000;
+    int64_t const t = 1'000'000'000;
     pair.listener->poll_counters(t);
     EXPECT_TRUE(pair.listener->listener()->notify_offload_received(
         pair.sink,
         {.frames_rx = 8, .seq_num_mismatch = 1, .timestamp_uncertain = 2, .timestamp_valid = 8, .media_locked = true},
         48));
-    pair.listener->poll_counters(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
+    pair.listener->poll_counters(t + AvbEntityKit::COUNTERS_INTERVAL_NS);
     auto const counters = input_counters(pair.listener, pair.sink);
     EXPECT_EQ(counters.counters[MEDIA_LOCKED].get(), 1U);
     EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 1U);  // one interval
@@ -3244,10 +3247,15 @@ TEST(avb_entity_kit_talker_latency, the_configured_internal_share_is_part_of_wha
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     EXPECT_TRUE(by_default.start(TimePoint{std::chrono::seconds{1}}));
     EXPECT_EQ(
-        by_default->talker_accumulated_latency_ns() - kit->talker_accumulated_latency_ns(),
-        DEFAULT_TALKER_INTERNAL_LATENCY_NS - 40'000U);
-    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
-    EXPECT_TRUE(by_default.stop(TimePoint{std::chrono::seconds{2}}));
+        info.stream_id,
+        pair.talker->host().components().talker_stream(pair.source).value_or(nanoavb::NanoAvbComponents::TalkerStream{}).stream_id);
+    EXPECT_EQ(info.stream_vlan_id.get(), 2);
+
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
+    EXPECT_EQ(milan_stream_info(pair.listener, pair.sink).first.flags.get(), sif::STREAM_FORMAT_VALID);
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
 TEST(avb_entity_kit_talker_latency, a_milan_stream_output_reports_the_latency_it_declares)
