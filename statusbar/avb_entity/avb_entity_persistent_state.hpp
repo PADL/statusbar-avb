@@ -76,36 +76,6 @@ struct PersistedListenerBinding
     auto operator==(PersistedListenerBinding const&) const -> bool = default;
 };
 
-struct PersistedMediaClockReference
-{
-    uint16_t clock_domain{0};
-    uint8_t user_priority{0};
-    std::string domain_name;  ///< at most 64 octets, no NUL
-
-    auto operator==(PersistedMediaClockReference const&) const -> bool = default;
-};
-
-/// One dynamic audio mapping (IEEE 1722.1 7.4.44).
-struct PersistedAudioMapping
-{
-    uint16_t stream_index{0};
-    uint16_t stream_channel{0};
-    uint16_t cluster_offset{0};
-    uint16_t cluster_channel{0};
-
-    auto operator==(PersistedAudioMapping const&) const -> bool = default;
-};
-
-/// A stream port's dynamic mappings, all of them (possibly none).
-struct PersistedAudioMap
-{
-    uint16_t descriptor_type{0};
-    uint16_t descriptor_index{0};
-    std::vector<PersistedAudioMapping> mappings;
-
-    auto operator==(PersistedAudioMap const&) const -> bool = default;
-};
-
 struct PersistentState
 {
     static constexpr int64_t VERSION = 1;
