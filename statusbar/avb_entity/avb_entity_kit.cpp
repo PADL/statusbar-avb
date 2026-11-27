@@ -161,12 +161,14 @@ AvbEntityKit::AvbEntityKit(
     , media_gptp_ns_{last_gptp_ns}
     , active_clock_source_{initial_clock_source}
     , crf_clock_source_index_{crf_clock_source_index}
+    , clock_source_kinds_{clock_source_kinds(handler.storage())}
 {  // NOLINT(statusbar-block-statements) the kit's construction phases, in order
     if (!listener_specs_.empty()) {
         listener_ = std::make_unique<ListenerStreams>(config_.lock_tolerance_ns, host_.components(), last_gptp_ns, audio_sink);
         listener_->set_presentation_offset_ns(effective_presentation_offset_ns(config_));
     }
 
+    admitted_ = admitted_talker_streams(RawTimePoint{});  // a new gate has no stamp: any instant will do
     configure_milan();
     // ATDECC descriptor wire version: "2016" emits descriptors at their 1722.1-2013/2016 lengths
     // for controllers that reject the 2021 ones; "2021" the full forms; empty, the profile's
@@ -182,8 +184,8 @@ AvbEntityKit::AvbEntityKit(
 void AvbEntityKit::configure_milan()
 {
     // Advertised, so reported from the start: no signal until the application says otherwise.
-    for (auto const& spec : talker_specs_) {
-        output_counters_[spec.index].presence = reports_signal_presence() ? std::optional<uint64_t>{0} : std::nullopt;
+    for (auto const& spec : reports_signal_presence() ? std::span{talker_specs_} : std::span<StreamSpec const>{}) {
+        (void)talker_->set_signal_presence(spec.index, 0);
     }
 }
 
@@ -207,11 +209,11 @@ void AvbEntityKit::configure_talker_streams()
         [this](GrandmasterTransition const transition) { notify_talker_of_transition(transition); });
 }
 
-void AvbEntityKit::follow_grandmaster(GrandmasterTransition const transition) noexcept
+void AvbEntityKit::notify_talker_of_transition(GrandmasterTransition const transition) noexcept
 {
     switch (transition) {  // NOLINT(statusbar-block-statements) one case per transition
         case GrandmasterTransition::changed:
-            talker_->notify_grandmaster_changed(net::monotonic_ns());  // Milan v1.3 Annex B.1.1's window
+            talker_->notify_grandmaster_changed(gate_.told_time());  // the reactor cycle's instant, as the loop told it
             return;
         case GrandmasterTransition::lost:
             talker_->notify_grandmaster_lost();
@@ -222,6 +224,28 @@ void AvbEntityKit::follow_grandmaster(GrandmasterTransition const transition) no
         case GrandmasterTransition::unchanged:
             return;
     }
+}
+
+void AvbEntityKit::follow_grandmaster()
+{
+    // AVTP tu (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2) from the Announce
+    // handler's own observer, which an integrator's GptpAnnounceCallbacks do not replace.
+    auto& announces = host_.net_handlers()->gptp_handler();
+    announces.set_on_grandmaster_changed(
+        [this, &announces](int64_t) { notify_talker_of_grandmaster(announces.has_grandmaster()); });
+    notify_talker_of_grandmaster(announces.has_grandmaster());
+}
+
+void AvbEntityKit::notify_talker_of_grandmaster(bool const in_force) noexcept
+{
+    if (host_.follows_parent_grandmaster()) {
+        return;  // the gPTP stack's transitions drive tu (notify_talker_of_transition)
+    }
+    if (in_force) {
+        talker_->notify_grandmaster_changed(gate_.told_time());  // the reactor cycle's instant, as the loop told it
+        return;
+    }
+    lose_announced_grandmaster();
 }
 
 void AvbEntityKit::lose_announced_grandmaster()
@@ -262,6 +286,10 @@ void AvbEntityKit::configure_profile()
     // Milan v1.3 4.3.3.1: a Talker attribute is declared only while a listener wants the stream.
     host_.components().msrp_handler.set_talker_waits_for_listener(milan);
     apply_mrp_timers(milan);
+    // An acquisition shuts the other controllers out unless the configuration says it is shared.
+    host_.components().aem_handler.set_acquire_mode(
+        config_.acquire_shared ? nanoavb::AemCommandHandler::AcquireMode::shared
+                               : nanoavb::AemCommandHandler::AcquireMode::exclusive);
 }
 
 void AvbEntityKit::apply_acmp_profile(bool const milan)
@@ -328,17 +356,33 @@ void AvbEntityKit::wire_storage_hooks()
         });
     storage_handler_.set_on_sampling_rate_changed(
         [this](uint16_t const unit, uint32_t const rate) -> uint8_t { return change_sampling_rate(unit, rate); });
-    // SET_CLOCK_SOURCE (IEEE 1722.1-2021 Clause 7.4.23) on any CLOCK_DOMAIN: the entity's hook
-    // decides; domain 0's active source is what media_rate() reads per tick.
-    storage_handler_.set_on_clock_source_changed([this](uint16_t const domain, uint16_t const source) -> uint8_t {
-        if (on_clock_source_changed_ && !applying_local_clock_source_) {
-            if (auto const status = on_clock_source_changed_(domain, source); status != atdecc::AEM_STATUS_SUCCESS) {
-                return status;
-            }
-        }
-        if (domain == 0) {
-            active_clock_source_.store(source, std::memory_order_release);
-        }
+    // SET_CLOCK_SOURCE (IEEE 1722.1-2021 Clause 7.4.23) on any CLOCK_DOMAIN: a source the entity
+    // runs, then the entity's hook; domain 0's active source is what media_rate() reads per tick.
+    storage_handler_.set_on_clock_source_changed(
+        [this](uint16_t const domain, uint16_t const source) -> uint8_t { return change_clock_source(domain, source); });
+}
+
+auto AvbEntityKit::change_clock_source(uint16_t const domain, uint16_t const source) -> uint8_t
+{
+    // IEEE 1722.1-2021 Table 7-126: "the target of the command is not supported".
+    if (domain == 0 && !clock_source_runs(source)) {
+        return atdecc::AEM_STATUS_NOT_SUPPORTED;
+    }
+    if (auto const status = ask_clock_source_hook(domain, source); status != atdecc::AEM_STATUS_SUCCESS) {
+        return status;
+    }
+    if (domain == 0 && active_clock_source_.exchange(source, std::memory_order_acq_rel) != source) {
+        restart_media_clock(domain);
+    }
+    if (!config_.kit_data_plane) {
+        save_clock_sources(domain, source);  // else in the entity-state, with the other settings
+    }
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+auto AvbEntityKit::ask_clock_source_hook(uint16_t const domain, uint16_t const source) -> uint8_t
+{
+    if (!on_clock_source_changed_ || applying_local_clock_source_) {
         return atdecc::AEM_STATUS_SUCCESS;
     }
     return on_clock_source_changed_(domain, source);
@@ -1018,9 +1062,10 @@ auto AvbEntityKit::input_running(uint16_t const idx) const noexcept -> bool
     return components.acmp_listener.is_connected(idx);
 }
 
-auto AvbEntityKit::output_streaming(uint16_t const idx, GateTimePoint const now) const noexcept -> bool
+auto AvbEntityKit::output_streaming(uint16_t const idx, RawTimePoint const now) const noexcept -> bool
 {
-    return talker_should_transmit(idx, now) || (talker_declared(idx) && gate_.listener_admitted(idx, now));
+    bool const transmits = maap_.ready() && !talker_->stream_stopped(idx) && gate_.should_transmit(idx, now);
+    return transmits || (talker_declared(idx) && gate_.listener_admitted(idx, now));
 }
 
 auto AvbEntityKit::talker_declared(uint16_t const idx) const noexcept -> bool
@@ -1088,7 +1133,7 @@ auto AvbEntityKit::stream_format_refusal(bool const output, StreamSpec const& sp
         return atdecc::AEM_STATUS_NOT_SUPPORTED;
     }
     // Milan v1.2 Section 5.4.2.7.
-    if (output ? output_streaming(spec.index, net::rx_clock_now()) : input_running(spec.index)) {
+    if (output ? output_streaming(spec.index, gate_.told_time()) : input_running(spec.index)) {
         return atdecc::AEM_STATUS_STREAM_IS_RUNNING;
     }
     if (!mappings_allow_format(output, updated)) {
@@ -1154,6 +1199,9 @@ void AvbEntityKit::announce_stream_format(uint16_t const type, uint64_t const be
         if (!retiming_) {
             refresh_output_mappings();  // a re-time refreshes them once, at its end
         }
+        if (talker_->slot_for(updated.index) != nullptr) {
+            talker_->notify_frames_changed(updated.index);  // the entity's hook accepted it: the frames are the new format's
+        }
     }
     host_.ctl_log().status(
         "aem: {} stream {} format {:016x} -> {:016x}",
@@ -1164,9 +1212,6 @@ void AvbEntityKit::announce_stream_format(uint16_t const type, uint64_t const be
     if (output) {
         readvertise_pending_.set(updated.index);  // its TSpec, handed to MSRP at the next pass (this hook is told no time)
     }
-    if (output && reports_signal_presence()) {
-        output_counters_[updated.index].narrow_presence(updated.format.channels);  // its presence, at the next fold
-    }
 }
 
 auto AvbEntityKit::static_rx_group(StreamSpec const& spec) const noexcept -> ieee::Eui48
@@ -1175,24 +1220,31 @@ auto AvbEntityKit::static_rx_group(StreamSpec const& spec) const noexcept -> iee
     return slot != nullptr ? slot->dest_mac : ieee::Eui48{};
 }
 
+void AvbEntityKit::bind_crf_recovery(StreamSpec const& spec)
+{
+    auto const* slot = listener_->slot_for(spec.index);
+    if (slot != nullptr && !slot->on_crf && crf_recovery_input() == spec.index) {
+        listener_->set_crf(spec.index, crf_recovery_.make_consumer());
+    }
+}
+
+auto AvbEntityKit::crf_clock_source_input() const -> std::optional<uint16_t>
+{
+    bool const of_input = crf_clock_source_index_ && clock_source_kind(*crf_clock_source_index_) == ClockSourceKind::InputStream;
+    return of_input ? located_stream_input(storage_handler_.storage(), *crf_clock_source_index_) : std::nullopt;
+}
+
 auto AvbEntityKit::crf_recovery_input() const -> std::optional<uint16_t>
 {
-    auto const is_crf_input = [this](uint16_t const index) {
-        return std::ranges::any_of(listener_specs_, [index](StreamSpec const& spec) {
-            return spec.index == index && spec.format.kind == StreamKind::crf;
-        });
-    };
-    if (crf_clock_source_index_) {
-        auto const source = load_descriptor<atdecc::aem::DescriptorClockSource>(
-            host_, atdecc::aem::DESCRIPTOR_CLOCK_SOURCE, *crf_clock_source_index_);
-        if (source && source->clock_source_location_type == atdecc::aem::DESCRIPTOR_STREAM_INPUT &&
-            is_crf_input(source->clock_source_location_index.get())) {
-            return source->clock_source_location_index.get();
-        }
+    if (!crf_clock_source_index_) {
+        auto const* const first =
+            std::ranges::find(listener_specs_, StreamKind::crf, [](StreamSpec const& spec) { return spec.format.kind; });
+        return first != listener_specs_.end() ? std::optional{first->index} : std::nullopt;
     }
-    auto const* const first =
-        std::ranges::find(listener_specs_, StreamKind::crf, [](StreamSpec const& spec) { return spec.format.kind; });
-    return first == listener_specs_.end() ? std::nullopt : std::optional{first->index};
+    auto const input = crf_clock_source_input();
+    bool const is_crf = std::ranges::any_of(
+        listener_specs_, [input](StreamSpec const& spec) { return spec.index == input && spec.format.kind == StreamKind::crf; });
+    return is_crf ? input : std::nullopt;
 }
 
 void AvbEntityKit::rejoin_static_rx_groups()
@@ -1495,7 +1547,7 @@ auto AvbEntityKit::add_own_retimed(
 auto AvbEntityKit::following_format(bool const output, StreamSpec const& spec, uint32_t const rate) const -> std::optional<uint64_t>
 {
     // Milan v1.2 Section 5.4.2.7: a bound input or a streaming output keeps its format.
-    if (output ? output_streaming(spec.index, net::rx_clock_now()) : input_running(spec.index)) {
+    if (output ? output_streaming(spec.index, gate_.told_time()) : input_running(spec.index)) {
         return std::nullopt;
     }
     uint16_t const type = output ? DESCRIPTOR_STREAM_OUTPUT : DESCRIPTOR_STREAM_INPUT;
@@ -1527,13 +1579,20 @@ auto AvbEntityKit::retime_streams(uint32_t const rate, RetimedFormats const& ret
         return status;
     }
     // Without kit_data_plane the entity's own data plane moved: the kit's engines keep their rate.
-    return config_.kit_data_plane ? retime_engines(rate, retimed) : retime_descriptors(rate, retimed);
+    auto const status = config_.kit_data_plane ? retime_engines(rate, retimed) : retime_descriptors(rate, retimed);
+    if (status == atdecc::AEM_STATUS_SUCCESS) {
+        follow_unit_rate(rate);
+    }
+    return status;
 }
 
 auto AvbEntityKit::retime_engines(uint32_t const rate, RetimedFormats const& retimed) -> uint8_t
 {
     uint32_t const before = std::exchange(sample_rate_, rate);
     auto const status = retime_all(before, retimed);
+    if (status == atdecc::AEM_STATUS_SUCCESS) {
+        restart_retimed_outputs(retimed);
+    }
     refresh_output_mappings();
     notify_after_response();
     return status;
@@ -1548,6 +1607,7 @@ auto AvbEntityKit::retime_descriptors(uint32_t const rate, RetimedFormats const&
             {.configuration_index = 0, .descriptor_type = r.type, .descriptor_index = r.index}, ieee::Eui64{}.from_uint64(r.to));
         (void)format_notifications_.try_push_back({r.type, r.index});
     }
+    restart_retimed_outputs(retimed);
     notify_after_response();
     host_.ctl_log().status("aem: AUDIO_UNIT 0 at {} Hz, {} streams re-timed", rate, retimed.size());
     return atdecc::AEM_STATUS_SUCCESS;
@@ -1746,7 +1806,12 @@ auto AvbEntityKit::current_vlan_id() const noexcept -> uint16_t
     return active_vlan_id_ != 0 ? active_vlan_id_ : config_.vlan_id;
 }
 
-auto AvbEntityKit::admitted_talker_streams(GateTimePoint const now) const noexcept -> AdmittedStreams
+auto AvbEntityKit::admitted_talker_streams() const noexcept -> AdmittedStreams
+{
+    return admitted_talker_streams(gate_.told_time());
+}
+
+auto AvbEntityKit::admitted_talker_streams(RawTimePoint const now) const noexcept -> AdmittedStreams
 {
     AdmittedStreams admitted{};
     for (auto const& spec : talker_specs_) {
@@ -1757,48 +1822,95 @@ auto AvbEntityKit::admitted_talker_streams(GateTimePoint const now) const noexce
     return admitted;
 }
 
-void AvbEntityKit::notify_admission(GateTimePoint const now)
+void AvbEntityKit::notify_admission(RawTimePoint const now)
 {
-    update_output_streaming(now);
-    auto admitted = admitted_talker_streams(now);
-    if (std::ranges::equal(admitted, admitted_)) {
-        return;
+    arm_admission_deadline(now);
+    auto const admitted = admitted_talker_streams(now);
+    if (!std::ranges::equal(admitted, admitted_)) {
+        admitted_ = admitted;
+        if (on_admission_changed_) {
+            on_admission_changed_(std::span<uint16_t const>{admitted_.data(), admitted_.size()});
+        }
     }
-    admitted_ = admitted;
-    if (on_admission_changed_) {
-        on_admission_changed_(std::span<uint16_t const>{admitted_.data(), admitted_.size()});
+    notify_talker_gates();
+}
+
+auto AvbEntityKit::evaluate_talker_gate(uint16_t const idx) const noexcept -> bool
+{
+    bool const admitted = std::ranges::find(admitted_, idx) != admitted_.end();
+    return admitted && maap_.ready() && talker_->slot_for(idx) != nullptr && !talker_->stream_stopped(idx);
+}
+
+void AvbEntityKit::notify_talker_gates() noexcept
+{
+    for (auto const& spec : talker_specs_) {
+        bool const open = evaluate_talker_gate(spec.index);
+        if (spec.index >= talker_gates_.size() || std::exchange(talker_gates_[spec.index], open) == open) {
+            continue;
+        }
+        if (on_talker_gate_changed_) {
+            on_talker_gate_changed_(spec.index, open);
+        }
     }
 }
 
-void AvbEntityKit::arm_admission_deadline(GateTimePoint const now) noexcept
+void AvbEntityKit::arm_admission_deadline(RawTimePoint const now) noexcept
 {
     admission_deadline_.reset();
     for (auto const& spec : talker_specs_) {
-        // A grace running out: one not yet past, its listener no longer registered (admitted at its end).
-        if (auto const ends = gate_.grace_ends(spec.index); ends && now < *ends && !gate_.listener_admitted(spec.index, *ends)) {
+        if (auto const ends = gate_.grace_ends(spec.index); ends && now < *ends && gate_.admitted(spec.index, now)) {
             admission_deadline_ = std::min(admission_deadline_.value_or(*ends), *ends);
         }
     }
 }
 
-void AvbEntityKit::on_admission_timer(GateTimePoint const now)
+void AvbEntityKit::on_admission_timer(RawTimePoint const now)
 {
     if (admission_deadline_ && now >= *admission_deadline_) {
         notify_admission(now);
     }
 }
 
-void AvbEntityKit::update_output_streaming(GateTimePoint const now)
+void AvbEntityKit::tell_cycle_time(int64_t const now_ns, RawTimePoint const raw_now) noexcept
 {
-    if (talker_ == nullptr) {
-        return;
+    cycle_ns_ = now_ns;
+    gate_.tell_time(raw_now);
+}
+
+auto AvbEntityKit::raw_at(int64_t const now_ns) const noexcept -> RawTimePoint
+{
+    auto const told = gate_.told_time();
+    if (told == RawTimePoint{}) {
+        return told;
     }
-    for (auto const& spec : talker_specs_) {
-        bool const on = talker_should_transmit(spec.index, now);
-        if (output_counters_[spec.index].set_streaming(on, talker_stream_totals(*talker_, spec.index))) {
-            (void)host_.components().aem_handler.notify_counters_changed(DESCRIPTOR_STREAM_OUTPUT, spec.index);
-        }
+    using RawClock = RawTimePoint::clock;
+    return RawClock::from_ns(RawClock::to_ns(told) + (now_ns - cycle_ns_));
+}
+
+auto AvbEntityKit::poll_timeout_ms(int const max_ms, int64_t const now_ns, RawTimePoint const raw_now) const noexcept -> int
+{
+    int const control_ms = avtp::MaapHandler::poll_timeout_ms(next_control_deadline_ns(), now_ns, max_ms);
+    if (!admission_deadline_) {
+        return control_ms;
     }
+    using RawClock = RawTimePoint::clock;
+    return avtp::MaapHandler::poll_timeout_ms(RawClock::to_ns(*admission_deadline_), RawClock::to_ns(raw_now), control_ms);
+}
+
+auto AvbEntityKit::poll_timeout_ms(int const max_ms, int64_t const now_ns) const noexcept -> int
+{
+    return poll_timeout_ms(max_ms, now_ns, raw_at(now_ns));
+}
+
+void AvbEntityKit::end_cycle(int64_t const now_ns)
+{  // NOLINT(statusbar-block-statements) the cycle's end, one step after another
+    poll_counters(now_ns);
+    follow_crf_media_clock();  // after the fold: an interruption it counted is followed in this cycle
+    run_held_work(now_ns);
+    follow_talker_holds(raw_at(now_ns));
+    on_admission_timer(raw_at(now_ns));
+    tell_changed_stream_info();
+    save_talker_advertises(now_ns);
 }
 
 void AvbEntityKit::poll_counters(int64_t const now_ns)
@@ -1813,13 +1925,6 @@ void AvbEntityKit::poll_counters(int64_t const now_ns)
     }
 }
 
-void AvbEntityKit::set_output_signal_presence(uint16_t const idx, uint64_t const channels) noexcept
-{
-    if (reports_signal_presence() && is_talker_index(idx)) {
-        output_counters_[idx].set_presence(presence_of(channels, talker_channels(idx)));
-    }
-}
-
 auto AvbEntityKit::talker_channels(uint16_t const idx) const noexcept -> uint16_t
 {
     auto const* const spec = std::ranges::find(talker_specs_, idx, &StreamSpec::index);
@@ -1828,25 +1933,63 @@ auto AvbEntityKit::talker_channels(uint16_t const idx) const noexcept -> uint16_
 
 void AvbEntityKit::fold_stream_counters()
 {
-    auto& aem = host_.components().aem_handler;
-    if (talker_ != nullptr) {
-        for (auto const& spec : talker_specs_) {
-            if (output_counters_[spec.index].fold(talker_stream_totals(*talker_, spec.index))) {
-                (void)aem.notify_counters_changed(DESCRIPTOR_STREAM_OUTPUT, spec.index);
-            }
-        }
+    fold_output_counters();
+    fold_input_counters();
+    if (++counters_folds_ < COUNTERS_NOTIFY_FOLDS) {
+        return;
     }
-    if (listener_ != nullptr) {
-        for (auto const& spec : listener_specs_) {
-            if (listener_->fold_input_counters(spec.index)) {
-                (void)aem.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, spec.index);
-            }
+    counters_folds_ = 0;
+    notify_changed_counters();
+}
+
+void AvbEntityKit::fold_output_counters()
+{
+    for (auto const& spec : talker_specs_) {
+        if (spec.index >= output_counters_.size()) {
+            continue;
+        }
+        bool const presence_changed = fold_output_presence(spec);
+        if (output_counters_[spec.index].fold(talker_stream_totals(*talker_, spec.index)) || presence_changed) {
+            output_counters_changed_[spec.index] = true;
         }
     }
 }
 
-void AvbEntityKit::notify_listener_ready(
-    nanoavb::StreamId const& stream_id, bool const ready, int64_t const /*now_ns*/, GateTimePoint const gate_now)
+void AvbEntityKit::fold_input_counters()
+{
+    if (listener_ == nullptr) {
+        return;
+    }
+    for (auto const& spec : listener_specs_) {
+        if (listener_->fold_input_counters(spec.index) && spec.index < input_counters_changed_.size()) {
+            input_counters_changed_[spec.index] = true;
+        }
+    }
+}
+
+auto AvbEntityKit::take_counters_change(std::array<bool, MAX_ENTITY_STREAMS>& changed, uint16_t const index) const noexcept -> bool
+{
+    return index < changed.size() && std::exchange(changed[index], false) && milan_profile();
+}
+
+void AvbEntityKit::notify_changed_counters()
+{
+    // Milan v1.3 Table 5.20: a notification when a counter changed, one a second per descriptor
+    // at most. IEEE 1722.1 asks for none: there the changes are dropped untold.
+    auto& aem = host_.components().aem_handler;
+    for (auto const& spec : talker_specs_) {
+        if (take_counters_change(output_counters_changed_, spec.index)) {
+            (void)aem.notify_counters_changed(DESCRIPTOR_STREAM_OUTPUT, spec.index);
+        }
+    }
+    for (auto const& spec : listener_specs_) {
+        if (take_counters_change(input_counters_changed_, spec.index)) {
+            (void)aem.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, spec.index);
+        }
+    }
+}
+
+auto AvbEntityKit::fold_output_presence(StreamSpec const& spec) noexcept -> bool
 {
     // For change detection alone: GET_COUNTERS reads the presence when it answers.
     auto const reported = talker_->signal_presence(spec.index).transform([&spec](uint64_t const channels) {
@@ -1864,7 +2007,7 @@ void AvbEntityKit::notify_listener_ready(nanoavb::StreamId const& stream_id, boo
 void AvbEntityKit::publish_talker_connections(uint16_t const idx)
 {
     gate_.note_acmp_connections(idx, static_cast<uint32_t>(host_.components().acmp_talker.connection_count(idx)));
-    notify_admission(net::rx_clock_now());
+    notify_admission(gate_.told_time());
 }
 
 auto AvbEntityKit::is_talker_index(uint16_t const idx) const noexcept -> bool
@@ -1934,7 +2077,7 @@ void AvbEntityKit::notify_all_talkers_withdrawn()
     // No Talker Advertise, no streaming (Milan v1.3 5.3.7.3): close every
     // stream now, without the grace window.
     gate_.notify_talker_withdrawn();
-    notify_admission(net::rx_clock_now());
+    notify_admission(gate_.told_time());
 }
 
 void AvbEntityKit::wire_stream_callbacks()
@@ -1945,8 +2088,9 @@ void AvbEntityKit::wire_stream_callbacks()
     host_.set_withdraw_streams([this](TimePoint time) { withdraw_talker_streams(time); });
     // The transmit gate tracks the MSRP listener declarations against our talker
     // streams; that alone admits a stream (docs/AVB_ENTITY_KIT.md).
-    host_.set_on_listener_ready([this](nanoavb::StreamId const& stream_id, bool const ready, TimePoint const time) {
-        notify_listener_ready(stream_id, ready, steady_ns_of(time), net::rx_clock_now());
+    // Stamped with the cycle's told instant: the MSRP handler's time is the reactor's, not the gate's.
+    host_.set_on_listener_ready([this](nanoavb::StreamId const& stream_id, bool const ready, TimePoint /*time*/) {
+        notify_listener_ready(stream_id, ready, gate_.told_time());
     });
     // A stream input's own declaration follows its talker's registration: each move gets its status line.
     host_.components().msrp_handler.set_on_listener_state_change(
@@ -1966,56 +2110,65 @@ void AvbEntityKit::wire_aecp_queries()
     // a talker stream's identity (a Milan listener checks it), a listener sink's binding.
     host_.components().aem_handler.set_get_counters(
         [this](uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
-            bool const milan = milan_profile();
             if (descriptor_type == DESCRIPTOR_STREAM_OUTPUT) {
-                return is_talker_index(descriptor_index) &&
-                    fill_talker_stream_counters(
-                           *talker_, descriptor_index, output_counters_[descriptor_index], milan, valid, counters);
+                // Milan v1.3 Table 5.14 by observation interval; IEEE 1722.1's running counts otherwise.
+                return milan_profile() && is_talker_index(descriptor_index)
+                    ? fill_interval_talker_stream_counters(
+                          *talker_,
+                          descriptor_index,
+                          output_counters_[descriptor_index],
+                          talker_channels(descriptor_index),
+                          valid,
+                          counters)
+                    : fill_talker_stream_counters(*talker_, descriptor_index, valid, counters);
             }
             if (descriptor_type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
-                // Classic keeps IEEE 1722.1's running totals.
-                return milan ? listener_->fill_interval_stream_input_counters(descriptor_index, valid, counters)
-                             : listener_->fill_stream_input_counters(descriptor_index, valid, counters);
+                // Milan v1.3 Table 5.13 by observation interval; IEEE 1722.1's running counts otherwise.
+                return milan_profile() ? listener_->fill_interval_stream_input_counters(descriptor_index, valid, counters)
+                                       : listener_->fill_stream_input_counters(descriptor_index, valid, counters);
             }
             return host_.fill_counters(descriptor_type, descriptor_index, valid, counters);
         });
     host_.components().aem_handler.set_get_stream_info(
-        [this](
-            uint16_t descriptor_type,
-            uint16_t descriptor_index,
-            atdecc::aem::AemStreamInfoPayload& out,
-            atdecc::aem::AemStreamInfoMilanExtension& ext) -> bool {
-            bool const milan = milan_profile();
-            bool filled = false;
-            if (descriptor_type == DESCRIPTOR_STREAM_OUTPUT) {
-                if (!is_talker_index(descriptor_index)) {
-                    return false;
-                }
-                TalkerStreamStatus const status{
-                    .milan = milan,
-                    .layout = host_.components().aem_handler.stream_info_layout(),
-                    .declaring = talker_declared(descriptor_index),
-                    .listener = talker_listener_[descriptor_index],
-                    .presentation_offset_ns = presentation_offset_ns(descriptor_index),
-                    .accumulated_latency_ns = talker_accumulated_latency_ns(descriptor_index),
-                    .stopped = talker_->stream_stopped(descriptor_index)};
-                filled = fill_talker_stream_info(host_, descriptor_index, status, out, ext);
-            } else if (descriptor_type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
-                auto const layout = host_.components().aem_handler.stream_info_layout();
-                filled = host_.components().acmp_is_milan()
-                    ? fill_milan_listener_stream_info(host_, descriptor_index, layout, out, ext)
-                    : fill_listener_stream_info(host_, descriptor_index, listener_->stream_stopped(descriptor_index), out);
-            }
-            // The fills read the blob's authored format: the stream's current
-            // one is the runtime format (a SET_STREAM_FORMAT, a rate change).
-            if (filled) {
-                if (auto const format = storage_handler_.current_stream_format(
-                        {.configuration_index = 0, .descriptor_type = descriptor_type, .descriptor_index = descriptor_index})) {
-                    span_copy(make_span(out.stream_format), format->span());
-                }
-            }
-            return filled;
+        [this](uint16_t descriptor_type, uint16_t descriptor_index, atdecc::aem::AemStreamInfoPayload& out) -> bool {
+            return stream_info(descriptor_type, descriptor_index, out);
         });
+}
+
+auto AvbEntityKit::stream_info(uint16_t const type, uint16_t const index, atdecc::aem::AemStreamInfoPayload& out) -> bool
+{
+    bool const ieee_2021 = host_.components().aem_handler.stream_info_length() == atdecc::aem::AEM_STREAM_INFO_2021_LENGTH;
+    bool filled = false;
+    if (type == DESCRIPTOR_STREAM_OUTPUT) {
+        filled = is_talker_index(index) && fill_output_stream_info(index, ieee_2021, out);
+    } else if (type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
+        filled = fill_listener_stream_info(host_, index, listener_->stream_stopped(index), milan_sink_stream_info(index), out);
+        // NOT_REGISTERING_SRP is IEEE 1722.1-2021's bit (Table 7-145): clear in the older layout.
+        uint32_t const keep = ieee_2021 ? ~0U : ~atdecc::aem::stream_info_flags::NOT_REGISTERING_SRP;
+        out.flags = ieee::quadlet_t{out.flags.get() & keep};
+    }
+    // The fillers read the format the model authors; the one in force is the
+    // descriptor's, which a SET_STREAM_FORMAT or a restored format changes.
+    auto const format = filled
+        ? storage_handler_.current_stream_format({.configuration_index = 0, .descriptor_type = type, .descriptor_index = index})
+        : std::nullopt;
+    if (format.has_value()) {
+        span_copy(make_span(out.stream_format), format->span());
+    }
+    return filled;
+}
+
+auto AvbEntityKit::fill_output_stream_info(uint16_t const index, bool const ieee_2021, atdecc::aem::AemStreamInfoPayload& out)
+    -> bool
+{
+    // msrp_accumulated_latency by the response's length (IEEE 1722.1-2021 Clause 7.4.16.2): the declared
+    // AccumulatedLatency in the 84 octets, the presentation time offset in the older layouts.
+    uint32_t const latency = ieee_2021 ? talker_accumulated_latency_ns() : presentation_offset_ns(index);
+    auto milan = milan_source_stream_info(index);
+    if (milan.has_value()) {
+        milan->accumulated_latency = latency;
+    }
+    return fill_talker_stream_info(host_, index, latency, talker_->stream_stopped(index), milan, out);
 }
 
 void AvbEntityKit::wire_presentation_offsets()
@@ -2132,6 +2285,14 @@ auto AvbEntityKit::talker_registration_for(atdecc::MilanSrpParameters const& srp
     return registered->failed ? atdecc::MilanTalkerRegistration::Failed : atdecc::MilanTalkerRegistration::Advertise;
 }
 
+auto AvbEntityKit::milan_input_loss(uint16_t const stream_index) const -> StreamInputLoss
+{
+    // Read as the sink stops SRP: why it does (Milan v1.3 Table 5.6 exempts only a controller's unbind).
+    auto const* const sink = host_.components().milan_acmp_listener->sink(stream_index);
+    bool const lost = sink != nullptr && sink->context().srp_stop == atdecc::MilanSrpStop::TalkerLost;
+    return lost ? StreamInputLoss::talker_lost : StreamInputLoss::released;
+}
+
 auto AvbEntityKit::probed_talker(atdecc::MilanSrpParameters const& srp) noexcept -> nanoavb::TalkerMatch
 {
     return nanoavb::TalkerMatch{.dest_address = srp.stream_dest_mac, .vlan_id = srp.stream_vlan_id};
@@ -2158,7 +2319,7 @@ void AvbEntityKit::wire_milan_listener_connections(nanoavb::NanoAvbMilanAcmpList
             if (stream_index < input_vid_.size()) {
                 leave_sink_vlan(std::exchange(input_vid_[stream_index], uint16_t{0}), now);
             }
-            listener_->on_listener_disconnected(stream_index, now);
+            listener_->on_listener_disconnected(stream_index, now, milan_input_loss(stream_index));
         });
 }
 
@@ -2203,11 +2364,8 @@ void AvbEntityKit::follow_input_bound(uint16_t const index)
         return;
     }
     if (bound) {
-        listener_->reset_input_counters(index);
-    } else {
-        listener_->notify_input_unbound(index);
+        listener_->reset_input_counters(index);  // Milan v1.3 5.3.8.10: zeroed at a bind, told at the interval's end
     }
-    (void)host_.components().aem_handler.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, index);
 }
 
 auto AvbEntityKit::on_streaming_changed(uint16_t const type, uint16_t const index, bool const streaming) -> uint8_t
@@ -2230,7 +2388,7 @@ auto AvbEntityKit::start_or_stop_output(uint16_t const index, bool const stopped
     // IEEE 1722.1: STOP_STREAMING gates the talker slot; START reopens. It shows in GET_STREAM_INFO
     // as STREAMING_WAIT (IEEE 1722.1-2021 Table 7-145), told to every subscribed controller (7.5.2).
     talker_->set_stream_stopped(index, stopped);
-    notify_admission(net::rx_clock_now());  // STREAM_START / STREAM_STOP now
+    notify_talker_gates();
     (void)host_.components().aem_handler.notify_stream_info_changed(DESCRIPTOR_STREAM_OUTPUT, index);
     return atdecc::AEM_STATUS_SUCCESS;
 }
@@ -2293,6 +2451,12 @@ auto AvbEntityKit::told_stream_info(uint16_t const type, uint16_t const index) -
     return info;
 }
 
+void AvbEntityKit::tell_changed_stream_info()
+{
+    tell_changed_input_info();
+    tell_changed_output_info();
+}
+
 void AvbEntityKit::tell_changed_input_info()
 {
     if (listener_ == nullptr || !host_.components().acmp_is_milan()) {
@@ -2318,9 +2482,10 @@ void AvbEntityKit::tell_changed_output_info()
     if (!host_.components().acmp_is_milan()) {
         return;
     }
-    auto const told = std::exchange(input_info_told_[index], found);
-    if (told.has_value() && *told != *found) {
-        (void)host_.components().aem_handler.notify_stream_info_changed(DESCRIPTOR_STREAM_INPUT, index);
+    for (auto const& spec : talker_specs_) {
+        if (spec.index < output_info_told_.size()) {
+            tell_stream_info_if_changed(DESCRIPTOR_STREAM_OUTPUT, spec.index, output_info_told_[spec.index]);
+        }
     }
 }
 
@@ -2388,8 +2553,12 @@ void AvbEntityKit::restart_milan_sinks(TimePoint const now)
 
 auto AvbEntityKit::change_presentation_offset(uint16_t const idx, uint32_t const offset_ns) -> uint8_t
 {
-    if (!on_presentation_offset_changed_) {
-        return atdecc::AEM_STATUS_NOT_SUPPORTED;
+    uint32_t const before = presentation_offset_ns(idx);
+    auto const status = apply_presentation_offset(idx, offset_ns);
+    if (status == atdecc::AEM_STATUS_SUCCESS) {
+        host_.ctl_log().status("aem: talker stream {} presentation offset {} -> {} ns", idx, before, offset_ns);
+        // Milan v1.3 5.3.7.6: "The Presentation time offset shall be saved in a non-volatile memory".
+        save_presentation_offsets();
     }
     return status;
 }
@@ -2398,7 +2567,7 @@ auto AvbEntityKit::apply_presentation_offset(uint16_t const idx, uint32_t const 
 {
     // Streaming as Milan v1.2 Section 5.3.7.3 has it: declaring and a Listener Ready / Ready
     // Failed registered (the grace window included), even with the transmit gate disabled.
-    if (config_.kit_data_plane && talker_declared(idx) && gate_.listener_admitted(idx, net::rx_clock_now())) {
+    if (config_.kit_data_plane && talker_declared(idx) && gate_.listener_admitted(idx, gate_.told_time())) {
         return atdecc::AEM_STATUS_STREAM_IS_RUNNING;
     }
     if (offset_ns == presentation_offset_ns(idx)) {
@@ -2426,6 +2595,44 @@ auto AvbEntityKit::shift_presentation(uint16_t const idx, uint32_t const offset_
     auto const configured = static_cast<int64_t>(default_presentation_offset_ns());
     talker_->set_presentation_shift(idx, int64_t{offset_ns} - configured);
     return atdecc::AEM_STATUS_SUCCESS;
+}
+
+void AvbEntityKit::save_presentation_offsets()
+{
+    auto const path = state_kind_file(entity_state_file::MAX_TRANSIT_TIMES, true);
+    if (path.empty()) {
+        return;
+    }
+    SavedMaxTransitTimes times{};
+    for (auto const& spec : talker_specs_) {
+        if (auto const ns = presentation_offset_ns(spec.index); ns != default_presentation_offset_ns()) {
+            (void)times.try_push_back({.stream_index = spec.index, .offset_ns = ns});
+        }
+    }
+    if (auto const saved = save_max_transit_times(path, times); !saved) {
+        host_.ctl_log().error("state: the presentation time offsets were not saved (error {})", saved.error().value());
+    }
+}
+
+void AvbEntityKit::restore_presentation_offsets()
+{
+    auto const path = state_kind_file(entity_state_file::MAX_TRANSIT_TIMES, false);
+    auto const saved = path.empty() ? success(SavedMaxTransitTimes{}) : load_max_transit_times(path);
+    if (!saved) {
+        host_.ctl_log().error(
+            "state: the saved presentation time offsets could not be read (error {}); the configured one is used",
+            saved.error().value());
+        return;
+    }
+    for (auto const& one : *saved) {
+        bool const back = is_talker_index(one.stream_index) &&
+            apply_presentation_offset(one.stream_index, one.offset_ns) == atdecc::AEM_STATUS_SUCCESS;
+        host_.ctl_log().status(
+            "state: talker stream {} presentation offset {} ns {}",
+            one.stream_index,
+            one.offset_ns,
+            back ? logging::lit("back in force") : logging::lit("was saved and could not be put back in force"));
+    }
 }
 
 void AvbEntityKit::join_input_vlan(uint16_t const index, atdecc::MilanSrpParameters const& srp, TimePoint const now)
@@ -2504,6 +2711,7 @@ auto AvbEntityKit::setup_maap_addresses(net::MessageReactor& reactor, TimePoint 
     for (auto const& spec : talker_specs_) {
         (void)indices.try_push_back(spec.index);
     }
+    maap_.set_on_ready_changed([this](bool) { notify_talker_gates(); });
     // On (re)defend: release the ADP start the Link Up held back; the streams
     // declare against the addresses. A conflict withdraws them and a new block
     // waits out 2 x LeaveAll (Milan v1.2 Table 5.3).
@@ -2603,6 +2811,8 @@ auto AvbEntityKit::start_control(net::MessageReactor& reactor, TimePoint const n
     // MVRP must say what the MSRP Domain declares.
     (void)host_.components().mvrp_handler.register_vlan(current_vlan_id(), now);
     restart_milan_sinks(now);
+    restore_saved_state(now);
+    follow_grandmaster();
     return start_declarations(reactor, now);
 }
 
@@ -2611,8 +2821,6 @@ void AvbEntityKit::prepare_control_plane()
     // Bring up the shared control plane (net handlers + generic SM wiring),
     // then attach the stream-specific callbacks (hooks + ACMP + AEM handlers).
     gate_.set_logger(host_.ctl_log());
-    // A restarted kit reports its first admitted set afresh.
-    admitted_.clear();
     if (listener_ != nullptr) {
         listener_->set_logger(host_.ctl_log());
     }
@@ -2680,7 +2888,7 @@ auto AvbEntityKit::start_declarations(net::MessageReactor& reactor, TimePoint co
         void tick(int64_t const now_ns) override
         {
             if (auto const kit = kit_.lock(); kit != nullptr) {
-                (*kit)->on_declaration_timer(now_ns);
+                (*kit)->run_held_work(now_ns);
             }
         }
         [[nodiscard]] auto finished() const noexcept -> bool override { return kit_.expired(); }
@@ -2705,6 +2913,7 @@ auto AvbEntityKit::start_data_plane(net::MessageReactor& reactor) -> Status
         return status;
     }
     open_stream_tx();
+    notify_talker_gates();  // the slots are open: each gate open now is told
     return success();
 }
 
@@ -2860,7 +3069,6 @@ auto AvbEntityKit::open_listener_streams() -> Status
     // RX slots per blob-declared stream input. One CRF input feeds the media-clock
     // recovery unless the host bound it (set_crf before start); the ACMP listener
     // callbacks (wired above) drive the MSRP attach + the multicast join per connection.
-    auto const recovery_input = crf_recovery_input();
     // Static RX groups: an audio input pre-joins the same-kind talker output's group (the loopback
     // topology listens on its own); everything else joins on ACMP connect (a zero MAC opens the socket).
     rx_static_groups_.clear();
@@ -2868,9 +3076,7 @@ auto AvbEntityKit::open_listener_streams() -> Status
         if (auto status = listener_->open_stream(spec); !status) {
             return status;
         }
-        if (auto const* slot = listener_->slot_for(spec.index); spec.index == recovery_input && slot != nullptr && !slot->on_crf) {
-            listener_->set_crf(spec.index, crf_recovery_.make_consumer());
-        }
+        bind_crf_recovery(spec);
         (void)rx_static_groups_.try_push_back(static_rx_group(spec));
     }
     return success();
@@ -2918,6 +3124,7 @@ auto AvbEntityKit::stop(TimePoint const now) -> Status
         listener_->release_connections(now);  // a Waiting declaration outlives withdraw_all()
     }
     close_data_plane();
+    notify_talker_gates();  // no slot: every gate closes
     if (!host_.is_running()) {
         return failure(std::make_error_code(std::errc::not_connected));
     }
@@ -2958,21 +3165,6 @@ void AvbEntityKit::close_streams() noexcept
         listener_->close_rx();
     }
     stream_port_.close();
-}
-
-auto AvbEntityKit::poll_timeout_ms(int const max_ms, int64_t const now_ns, RawTimePoint const raw_now) const noexcept -> int
-{
-    int const control_ms = avtp::MaapHandler::poll_timeout_ms(next_control_deadline_ns(), now_ns, max_ms);
-    if (!admission_deadline_) {
-        return control_ms;
-    }
-    using RawClock = RawTimePoint::clock;
-    return avtp::MaapHandler::poll_timeout_ms(RawClock::to_ns(*admission_deadline_), RawClock::to_ns(raw_now), control_ms);
-}
-
-auto AvbEntityKit::poll_timeout_ms(int const max_ms, int64_t const now_ns) const noexcept -> int
-{
-    return poll_timeout_ms(max_ms, now_ns, raw_at(now_ns));
 }
 
 auto AvbEntityKit::next_control_deadline_ns() const noexcept -> std::optional<int64_t>
@@ -3122,7 +3314,7 @@ void AvbEntityKit::close_data_plane()
     }
 }
 
-void AvbEntityKit::on_declaration_timer(int64_t const now_ns)
+void AvbEntityKit::run_held_work(int64_t const now_ns)
 {
     // A listener goal change during this pass is saved now, after its ACMP
     // response.
@@ -3302,7 +3494,9 @@ void AvbEntityKit::apply_saved_sampling_rates(PersistentState const& saved)
 void AvbEntityKit::apply_saved_mvu_settings(PersistentState const& saved)
 {
     auto& aem = host_.components().aem_handler;
-    aem.set_system_unique_id(saved.system_unique_id, atdecc::aem::AtdeccString{saved.system_unique_name});
+    if (!aem.restore_system_unique_id(saved.system_unique_id, atdecc::aem::AtdeccString{saved.system_unique_name})) {
+        host_.ctl_log().warning("persistent state: the saved system unique name is not UTF-8; not restored");
+    }
     for (auto const& mcr : saved.media_clock_references) {
         if (mcr.clock_domain >= clock_domain_count() ||
             !aem.restore_media_clock_reference_info(
@@ -3478,8 +3672,9 @@ void AvbEntityKit::collect_listener_bindings(PersistentState& state) const
 void AvbEntityKit::collect_mvu_settings(PersistentState& state) const
 {
     auto const& aem = host_.components().aem_handler;
-    state.system_unique_id = aem.system_unique_id();
-    state.system_unique_name = std::string{aem.system_unique_name().as_string_view()};
+    auto const unique = aem.system_unique_id();
+    state.system_unique_id = unique.system_unique_id.get();
+    state.system_unique_name = std::string{unique.system_name.as_string_view()};
     for (size_t index = 0; index < clock_domain_count(); ++index) {
         auto const info = aem.media_clock_reference_info(static_cast<uint16_t>(index));
         auto const name = info.media_clock_domain_name.as_string_view();
@@ -3598,101 +3793,6 @@ void AvbEntityKit::follow_crf_media_clock()
     if (restarted) {
         restart_media_clock(0);
     }
-}
-
-void AvbEntityKit::end_cycle(int64_t const now_ns)
-{
-    poll_counters(now_ns);
-    follow_crf_media_clock();  // after the fold: an interruption it counted is followed in this cycle
-    follow_talker_holds(raw_at(now_ns));
-    on_admission_timer(raw_at(now_ns));
-    tell_changed_stream_info();
-    save_talker_advertises(now_ns);
-}
-
-void AvbEntityKit::poll_counters(int64_t const now_ns)
-{
-    if (next_counters_fold_ns_.has_value() && now_ns < *next_counters_fold_ns_) {
-        return;
-    }
-    bool const first = !next_counters_fold_ns_.has_value();
-    next_counters_fold_ns_ = now_ns + COUNTERS_INTERVAL_NS;
-    if (!first) {  // else the first interval starts now
-        fold_stream_counters();
-    }
-}
-
-void AvbEntityKit::fold_stream_counters()
-{
-    fold_output_counters();
-    fold_input_counters();
-    if (++counters_folds_ < COUNTERS_NOTIFY_FOLDS) {
-        return;
-    }
-    counters_folds_ = 0;
-    notify_changed_counters();
-}
-
-void AvbEntityKit::fold_output_counters()
-{
-    for (auto const& spec : talker_specs_) {
-        if (spec.index >= output_counters_.size()) {
-            continue;
-        }
-        bool const presence_changed = fold_output_presence(spec);
-        if (output_counters_[spec.index].fold(talker_stream_totals(*talker_, spec.index)) || presence_changed) {
-            output_counters_changed_[spec.index] = true;
-        }
-    }
-}
-
-void AvbEntityKit::fold_input_counters()
-{
-    if (listener_ == nullptr) {
-        return;
-    }
-    for (auto const& spec : listener_specs_) {
-        if (listener_->fold_input_counters(spec.index) && spec.index < input_counters_changed_.size()) {
-            input_counters_changed_[spec.index] = true;
-        }
-    }
-}
-
-auto AvbEntityKit::take_counters_change(std::array<bool, MAX_ENTITY_STREAMS>& changed, uint16_t const index) const noexcept -> bool
-{
-    return index < changed.size() && std::exchange(changed[index], false) && milan_profile();
-}
-
-void AvbEntityKit::notify_changed_counters()
-{
-    // Milan v1.3 Table 5.20: a notification when a counter changed, one a second per descriptor
-    // at most. IEEE 1722.1 asks for none: there the changes are dropped untold.
-    auto& aem = host_.components().aem_handler;
-    for (auto const& spec : talker_specs_) {
-        if (take_counters_change(output_counters_changed_, spec.index)) {
-            (void)aem.notify_counters_changed(DESCRIPTOR_STREAM_OUTPUT, spec.index);
-        }
-    }
-    for (auto const& spec : listener_specs_) {
-        if (take_counters_change(input_counters_changed_, spec.index)) {
-            (void)aem.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, spec.index);
-        }
-    }
-}
-
-auto AvbEntityKit::fold_output_presence(StreamSpec const& spec) noexcept -> bool
-{
-    // For change detection alone: GET_COUNTERS reads the presence when it answers.
-    auto const reported = talker_->signal_presence(spec.index).transform([&spec](uint64_t const channels) {
-        return reported_signal_presence(channels, spec.format.channels);
-    });
-    return std::exchange(output_presence_[spec.index], reported) != reported;
-}
-
-auto AvbEntityKit::output_channels(uint16_t const index) const noexcept -> uint16_t
-{
-    auto const* const it = std::ranges::find(talker_specs_, index, &StreamSpec::index);
-    return it == talker_specs_.end() ? uint16_t{0} : it->format.channels;
 }
 
 }  // namespace statusbar::avb_entity
