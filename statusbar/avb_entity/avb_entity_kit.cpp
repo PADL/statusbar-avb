@@ -340,7 +340,395 @@ void AvbEntityKit::wire_storage_hooks()
             active_clock_source_.store(source, std::memory_order_release);
         }
         return atdecc::AEM_STATUS_SUCCESS;
-    });
+    }
+    return on_clock_source_changed_(domain, source);
+}
+
+void AvbEntityKit::run_clock_source(std::string_view const symbol)
+{
+    auto const entry = host_.descriptor_for_symbol(symbol_code(symbol));
+    if (entry.has_value() && entry->descriptor_type == atdecc::aem::DESCRIPTOR_CLOCK_SOURCE &&
+        entry->descriptor_index < MAX_CLOCK_SOURCES) {
+        external_clock_sources_run_.set(entry->descriptor_index);
+    }
+}
+
+auto AvbEntityKit::clock_sources_file(bool const make) -> std::string
+{
+    if (make) {
+        return state_file(std::string{}, entity_state_file::CLOCK_SOURCES, true);
+    }
+    if (config_.state_dir.empty()) {
+        return {};
+    }
+    auto const dir = entity_state_dir_path(config_.state_dir, host_.components().acmp_listener.entity_id());
+    return entity_state_file_path(dir, entity_state_file::CLOCK_SOURCES);
+}
+
+namespace {
+
+[[nodiscard]] auto clock_domain_ref(uint16_t const index) noexcept -> nanoavb::DescriptorRef
+{
+    return {.configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, .descriptor_index = index};
+}
+
+}  // namespace
+
+void AvbEntityKit::save_clock_sources(uint16_t const domain, uint16_t const source)
+{
+    // Milan v1.3 5.3.11.1: "The current clock source shall be saved in a
+    // non-volatile memory and restored after a power cycle."
+    auto const path = clock_sources_file(true);
+    if (path.empty()) {
+        return;
+    }
+    SavedClockSources sources{};
+    for (uint16_t index = 0; index < MAX_SAVED_CLOCK_SOURCES; ++index) {
+        auto const in_force =
+            index == domain ? std::optional{source} : storage_handler_.current_clock_source(clock_domain_ref(index));
+        if (in_force.has_value()) {
+            sources.push_back(SavedClockSource{.clock_domain = index, .clock_source = *in_force});
+        }
+    }
+    if (auto const saved = avb_entity::save_clock_sources(path, sources); !saved) {
+        host_.ctl_log().error("state: the clock sources were not saved (error {})", saved.error().value());
+    }
+}
+
+void AvbEntityKit::restore_clock_sources()
+{
+    auto const path = config_.kit_data_plane ? std::string{} : clock_sources_file(false);
+    if (path.empty()) {
+        return;  // kit_data_plane: the entity-state's sources go through SET_CLOCK_SOURCE at its load
+    }
+    auto const saved = load_clock_sources(path);
+    if (!saved.has_value()) {
+        host_.ctl_log().error(
+            "state: the saved clock sources cannot be read (error {}); the clock domains keep their authored sources",
+            saved.error().value());
+        return;
+    }
+    for (auto const& one : *saved) {
+        restore_clock_source(one);
+    }
+}
+
+void AvbEntityKit::restore_clock_source(SavedClockSource const& saved)
+{
+    // Asked in this order, so that nothing is taken unless both take it: the
+    // entity can run it, the model still lists it.
+    bool const taken = (saved.clock_domain != 0 || clock_source_runs(saved.clock_source)) &&
+        storage_handler_.set_runtime_clock_source(clock_domain_ref(saved.clock_domain), saved.clock_source);
+    if (!taken) {
+        host_.ctl_log().status(
+            "state: the saved clock source {} of clock domain {} is not one it has now; it keeps its authored source",
+            saved.clock_source,
+            saved.clock_domain);
+        return;
+    }
+    if (saved.clock_domain == 0) {
+        active_clock_source_.store(saved.clock_source, std::memory_order_release);
+    }
+}
+
+void AvbEntityKit::restore_saved_state(TimePoint const now)
+{
+    restore_entity_name();
+    restore_user_names();
+    restore_presentation_offsets();
+    restore_milan_settings();
+    restore_clock_sources();
+    restore_talker_holds(now);
+}
+
+void AvbEntityKit::restore_milan_settings()
+{
+    // Milan v1.3 5.4.4.2 and 5.4.4.4: the system unique id, its name, and each clock domain's user
+    // priority and domain name "shall be preserved through power cycles".
+    watch_milan_settings();
+    auto const path = state_kind_file(entity_state_file::MILAN_SETTINGS, false);
+    auto const saved = path.empty() ? success(SavedMilanSettings{}) : load_milan_settings(path);
+    if (!saved) {
+        host_.ctl_log().error(
+            "state: the saved Milan settings could not be read (error {}); the defaults are used", saved.error().value());
+        return;
+    }
+    apply_milan_settings(*saved);
+}
+
+void AvbEntityKit::watch_milan_settings()
+{
+    auto& aem = host_.components().aem_handler;
+    aem.set_on_system_unique_id_changed([this](atdecc::MvuSystemUniqueIdPayload const&) { save_milan_settings(); });
+    aem.set_on_mcr_info_changed([this](uint16_t) { save_milan_settings(); });
+}
+
+void AvbEntityKit::apply_milan_settings(SavedMilanSettings const& saved)
+{
+    auto& aem = host_.components().aem_handler;
+    size_t left = saved.system.has_value() && !aem.restore_system_unique_id(saved.system->id, saved.system->name) ? 1U : 0U;
+    for (auto const& domain : saved.domains) {
+        left += aem.restore_mcr_info(domain.clock_domain, domain.user_priority, domain.domain_name) ? 0U : 1U;
+    }
+    if (left != 0) {
+        host_.ctl_log().status("state: {} saved Milan settings were not taken", left);
+    }
+}
+
+auto AvbEntityKit::milan_settings_to_keep() const -> SavedMilanSettings
+{
+    auto const& aem = host_.components().aem_handler;
+    SavedMilanSettings keep{};
+    auto const system = aem.system_unique_id();
+    if (system.system_unique_id.get() != 0 || system.system_name.length() != 0) {
+        keep.system = SavedSystemUniqueId{.id = system.system_unique_id.get(), .name = system.system_name};
+    }
+    for (uint16_t index = 0; index < nanoavb::AemCommandHandler::MAX_CLOCK_DOMAINS; ++index) {
+        auto const info = aem.media_clock_reference_info(index);
+        bool const named = info.media_clock_domain_name.as_string_view() != atdecc::MVU_DEFAULT_MEDIA_CLOCK_DOMAIN_NAME;
+        if (named || aem.user_mcr_priority(index).has_value()) {
+            (void)keep.domains.try_push_back(
+                {.clock_domain = index,
+                 .user_priority = aem.user_mcr_priority(index),
+                 .domain_name = info.media_clock_domain_name});
+        }
+    }
+    return keep;
+}
+
+void AvbEntityKit::save_milan_settings()
+{
+    auto const path = state_kind_file(entity_state_file::MILAN_SETTINGS, true);
+    if (path.empty()) {
+        return;
+    }
+    if (auto const saved = avb_entity::save_milan_settings(path, milan_settings_to_keep()); !saved) {
+        host_.ctl_log().error("state: the Milan settings were not saved (error {})", saved.error().value());
+    }
+}
+
+auto AvbEntityKit::entity_name_file(bool const make) -> std::string
+{
+    return state_kind_file(entity_state_file::ENTITY_NAME, make);
+}
+
+auto AvbEntityKit::state_kind_file(std::string_view const kind, bool const make) -> std::string
+{
+    if (make) {
+        return state_file(std::string{}, kind, true);
+    }
+    if (config_.state_dir.empty()) {
+        return {};
+    }
+    auto const dir = entity_state_dir_path(config_.state_dir, host_.components().acmp_listener.entity_id());
+    return entity_state_file_path(dir, kind);
+}
+
+void AvbEntityKit::restore_user_names()
+{
+    // Milan v1.3 5.3.13: the names "shall be modifiable by the user", and "the PAAD-AE shall save
+    // them in a non-volatile memory and restore them after a power cycle".
+    storage_handler_.manage_user_names();
+    storage_handler_.set_on_names_changed([this] { save_user_names(); });
+    auto const path = state_kind_file(entity_state_file::USER_NAMES, false);
+    auto const saved = path.empty() ? success(SavedUserNames{}) : load_user_names(path);
+    if (!saved) {
+        host_.ctl_log().error("state: the saved names could not be read (error {}); the model's are used", saved.error().value());
+        return;
+    }
+    apply_user_names(*saved);
+}
+
+void AvbEntityKit::apply_user_names(SavedUserNames const& saved)
+{
+    if (saved.group.has_value()) {
+        storage_handler_.restore_group_name(*saved.group);
+    }
+    size_t gone = 0;
+    for (auto const& object : saved.objects) {
+        gone += storage_handler_.restore_object_name(object.descriptor_type, object.descriptor_index, object.name) ? 0U : 1U;
+    }
+    if (gone != 0) {
+        host_.ctl_log().status("state: {} saved names are of objects the model no longer has", gone);
+    }
+}
+
+void AvbEntityKit::save_user_names()
+{
+    auto const path = state_kind_file(entity_state_file::USER_NAMES, true);
+    if (path.empty()) {
+        return;
+    }
+    SavedUserNames names{.group = storage_handler_.group_name_override()};
+    for (auto const& object : storage_handler_.object_name_overrides()) {
+        names.objects.push_back(
+            {.descriptor_type = object.descriptor_type, .descriptor_index = object.descriptor_index, .name = object.name});
+    }
+    if (auto const saved = avb_entity::save_user_names(path, names); !saved) {
+        host_.ctl_log().error("state: the names were not saved (error {})", saved.error().value());
+    }
+}
+
+auto AvbEntityKit::save_entity_name(atdecc::aem::AtdeccString const& name) -> uint8_t
+{
+    // Milan v1.3 5.3.13: "The PAAD-AE shall save them in a non-volatile memory and restore them
+    // after a power cycle." A name that cannot be saved is the entity's all the same until it stops.
+    auto const path = entity_name_file(true);
+    if (auto const saved = path.empty() ? success() : avb_entity::save_entity_name(path, name); !saved) {
+        host_.ctl_log().error("state: the entity name was not saved (error {})", saved.error().value());
+    }
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+void AvbEntityKit::restore_entity_name()
+{
+    storage_handler_.set_on_entity_name_changed(
+        [this](atdecc::aem::AtdeccString const& name) -> uint8_t { return save_entity_name(name); });
+    auto const path = entity_name_file(false);
+    auto const saved = path.empty() ? success(std::optional<atdecc::aem::AtdeccString>{}) : load_entity_name(path);
+    if (!saved) {
+        host_.ctl_log().error(
+            "state: the saved entity name could not be read (error {}); the configured one is used", saved.error().value());
+        return;
+    }
+    if (saved->has_value()) {
+        storage_handler_.manage_entity_name(**saved);
+        host_.ctl_log().status("state: the entity name a controller set is back in force");
+    }
+}
+
+auto AvbEntityKit::talker_advertises_file(bool const make) -> std::string
+{
+    if (make) {
+        return state_file(std::string{}, entity_state_file::TALKER_ADVERTISES, true);
+    }
+    if (config_.state_dir.empty()) {
+        return {};
+    }
+    auto const dir = entity_state_dir_path(config_.state_dir, host_.components().acmp_listener.entity_id());
+    return entity_state_file_path(dir, entity_state_file::TALKER_ADVERTISES);
+}
+
+void AvbEntityKit::restore_talker_holds(TimePoint const now)
+{
+    // IEEE 802.1Q 35.2.2.8: a stream that comes back with another FirstValue
+    // under its StreamID waits two LeaveAll periods. Only what the last run
+    // left in the state directory can say that the value changed.
+    talker_streams_handed_ = false;
+    auto const path = talker_advertises_file(false);
+    auto const saved = path.empty() ? success(SavedTalkerAdvertises{}) : load_talker_advertises(path);
+    if (!saved.has_value()) {
+        host_.ctl_log().error(
+            "state: the saved Talker Advertises cannot be read (error {}); no stream is held back", saved.error().value());
+        return;
+    }
+    kept_talker_advertises_ = *saved;
+    for (auto const& one : kept_talker_advertises_) {
+        (void)host_.components().msrp_handler.talker_hold_after_restart(talker_srp_info(one), now);
+    }
+}
+
+void AvbEntityKit::follow_talker_holds(RawTimePoint const now)
+{
+    bool changed = false;
+    for (auto const& spec : talker_specs_) {
+        changed = follow_talker_hold(spec) || changed;
+    }
+    if (changed) {
+        notify_admission(now);
+    }
+}
+
+auto AvbEntityKit::follow_talker_hold(StreamSpec const& spec) -> bool
+{
+    auto const stream_id = make_talker_srp_info(spec).stream_id;
+    bool const held = host_.components().msrp_handler.talker_held(stream_id);
+    if (!gate_.note_advertise_held(spec.index, held)) {
+        return false;
+    }
+    host_.ctl_log().status("srp: talker stream {} Talker Advertise {}", spec.index, talker_hold_words(stream_id, held));
+    return true;
+}
+
+auto AvbEntityKit::talker_hold_words(nanoavb::StreamId const& stream_id, bool const held) const -> logging::StrLit
+{
+    if (held) {
+        return logging::lit("held back two LeaveAll periods: its parameters are not those of the last run (IEEE 802.1Q 35.2.2.8)");
+    }
+    // A hold ends with the value declared, or, where the handler waits for a
+    // listener, with nobody wanting the stream any more: then nothing went out.
+    auto const* const stream = host_.components().msrp_handler.get_talker_stream(stream_id);
+    bool const declared = stream != nullptr && stream->state == nanoavb::TalkerReservationState::Advertising;
+    return declared ? logging::lit("no longer held back: declared")
+                    : logging::lit("no longer held back: no listener wants the stream now");
+}
+
+void AvbEntityKit::save_talker_advertises(int64_t const now_ns)
+{
+    static constexpr int64_t LOOK_EVERY_NS = 1'000'000'000;
+    if (!talker_streams_handed_ || now_ns < talker_advertises_look_ns_) {
+        return;
+    }
+    talker_advertises_look_ns_ = now_ns + LOOK_EVERY_NS;
+    auto const kept = talker_advertises_to_keep();
+    if (!std::ranges::equal(kept, kept_talker_advertises_)) {
+        write_talker_advertises(kept);
+    }
+}
+
+auto AvbEntityKit::talker_advertises_to_keep() const -> SavedTalkerAdvertises
+{
+    SavedTalkerAdvertises kept{};
+    for (auto const& spec : talker_specs_) {
+        if (auto const one = talker_advertise_to_keep(make_talker_srp_info(spec)); one.has_value()) {
+            (void)kept.try_push_back(*one);
+        }
+    }
+    return kept;
+}
+
+auto AvbEntityKit::talker_advertise_to_keep(nanoavb::TalkerStreamSrpInfo const& info) const -> std::optional<SavedTalkerAdvertise>
+{
+    // While a wait runs for the stream, the bridges last had the value of
+    // before: the file keeps that line, so a restart inside the wait holds
+    // the stream back again.
+    if (!host_.components().msrp_handler.talker_hold_running(info.stream_id)) {
+        return saved_talker_advertise(info);
+    }
+    auto const* const before =
+        std::ranges::find(kept_talker_advertises_, info.stream_id.to_uint64(), &SavedTalkerAdvertise::stream_id);
+    return before != kept_talker_advertises_.end() ? std::optional{*before} : std::nullopt;
+}
+
+void AvbEntityKit::write_talker_advertises(SavedTalkerAdvertises const& kept)
+{
+    kept_talker_advertises_ = kept;
+    auto const path = talker_advertises_file(true);
+    if (path.empty()) {
+        return;
+    }
+    if (auto const saved = avb_entity::save_talker_advertises(path, kept); !saved) {
+        host_.ctl_log().error("state: the Talker Advertises were not saved (error {})", saved.error().value());
+    }
+}
+
+void AvbEntityKit::restart_media_clock(uint16_t const domain)
+{
+    // IEEE 1722-2016 Clause 4.4.4.3: each stream the domain's media clock times toggles mr.
+    for (auto const& spec : talker_specs_) {
+        if (spec.clock_domain_index == domain) {
+            (void)talker_->toggle_media_clock_restart(spec.index);  // a stream not open has no AVTPDU to tell
+        }
+    }
+}
+
+void AvbEntityKit::restart_retimed_outputs(RetimedFormats const& retimed)
+{
+    for (auto const& r : retimed) {
+        if (r.type == DESCRIPTOR_STREAM_OUTPUT) {
+            (void)talker_->toggle_media_clock_restart(r.index);  // its media clock restarts (IEEE 1722-2016 Clause 4.4.4.3)
+        }
+    }
 }
 
 void AvbEntityKit::wire_dynamic_mappings()
@@ -2111,6 +2499,11 @@ void AvbEntityKit::notify_input_info(uint16_t const index)
 
 auto AvbEntityKit::told_input_info(uint16_t const index) -> std::optional<atdecc::aem::AemStreamInfoPayload>
 {
+    return told_stream_info(DESCRIPTOR_STREAM_INPUT, index);
+}
+
+auto AvbEntityKit::told_stream_info(uint16_t const type, uint16_t const index) -> std::optional<atdecc::aem::AemStreamInfoPayload>
+{
     atdecc::aem::AemStreamInfoPayload info{};
     if (!stream_info(type, index, info)) {
         return std::nullopt;
@@ -2150,6 +2543,31 @@ void AvbEntityKit::tell_changed_output_info()
             tell_stream_info_if_changed(DESCRIPTOR_STREAM_OUTPUT, spec.index, output_info_told_[spec.index]);
         }
     }
+}
+
+void AvbEntityKit::tell_stream_info_if_changed(
+    uint16_t const type, uint16_t const index, std::optional<atdecc::aem::AemStreamInfoPayload>& told)
+{
+    auto found = told_stream_info(type, index);
+    if (!found.has_value()) {
+        return;
+    }
+    auto const before = std::exchange(told, found);
+    if (before.has_value() && *before != *found) {
+        (void)host_.components().aem_handler.notify_stream_info_changed(type, index);
+    }
+}
+
+auto AvbEntityKit::milan_source_stream_info(uint16_t const index) const -> std::optional<MilanSourceStreamInfo>
+{
+    auto const* const spec = std::ranges::find(talker_specs_, index, &StreamSpec::index);
+    if (!host_.components().acmp_is_milan() || spec == talker_specs_.end()) {
+        return std::nullopt;
+    }
+    auto const declared = make_talker_srp_info(*spec);
+    auto const registration = host_.components().msrp_handler.talker_registration(declared.stream_id);
+    return MilanSourceStreamInfo{
+        .declared = registration.declared, .listener = registration.listener, .accumulated_latency = declared.accumulated_latency};
 }
 
 auto AvbEntityKit::milan_sink_stream_info(uint16_t const index) const -> std::optional<MilanSinkStreamInfo>
