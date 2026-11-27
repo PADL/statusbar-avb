@@ -3635,6 +3635,105 @@ TEST(msrp_participant, a_leave_skipped_for_space_rides_the_next_pdu)
     EXPECT_TRUE(lv_seen.has_value() && *lv_seen == AttributeEvent::Lv);
 }
 
+//
+// A transmit opportunity that owes nothing sends nothing (IEEE 802.1Q
+// 10.7.6.3, 10.7.6.5): two participants on one LAN do not answer each other
+//
+
+namespace {
+
+struct MsrpLanTraffic
+{
+    int from_a{0};
+    int from_b{0};
+    bool talker_stayed_registered{true};
+};
+
+/// A declares a Domain and a Talker Advertise, B the same Domain: a talker
+/// and another end station on one port. Twenty seconds to settle, then
+/// @p seconds are counted. Time is told, 10 ms a step.
+auto run_two_msrp_on_a_lan(int const seconds) -> MsrpLanTraffic
+{
+    MsrpParticipant a{test_msrp_config(), 0xa001};
+    MsrpParticipant b{test_msrp_config(), 0xb002};
+    Fabric fab{};
+    TestClock clock{};
+    MsrpLanTraffic seen;
+    bool counting = false;
+    a.set_send_pdu([&](std::span<uint8_t const> pdu) {
+        seen.from_a += counting ? 1 : 0;
+        return fab.make_a_sender()(pdu);
+    });
+    b.set_send_pdu([&](std::span<uint8_t const> pdu) {
+        seen.from_b += counting ? 1 : 0;
+        return fab.make_b_sender()(pdu);
+    });
+    a.start(clock.now);
+    b.start(clock.now);
+    (void)a.declare_domain(make_domain(3, 2), clock.now);
+    (void)b.declare_domain(make_domain(3, 2), clock.now);
+    (void)a.declare_talker_advertise(make_talker_adv(0xA001), clock.now);
+    for (int ms = 0; ms < (seconds + 20) * 1000; ms += 10) {
+        counting = ms >= 20'000;
+        auto const t = clock.advance(std::chrono::milliseconds{10});
+        a.tick(t);
+        fab.deliver_a_to_b(b, t);
+        b.tick(t);
+        fab.deliver_b_to_a(a, t);
+        bool const registered = b.find_registered_talker_advertise(make_stream_id(0xA001)) != nullptr;
+        seen.talker_stayed_registered = seen.talker_stayed_registered && (!counting || registered);
+    }
+    return seen;
+}
+
+}  // namespace
+
+TEST(msrp_quiet_opportunity, two_on_one_lan_do_not_answer_each_other)
+{
+    // They used to: each PDU heard was answered a JoinTime later with the
+    // optional Joins of everything declared, about three PDUs a second from
+    // each, for ever. What is left is each one's periodic and LeaveAll.
+    auto const seen = run_two_msrp_on_a_lan(60);
+    EXPECT_TRUE(seen.from_a >= 4 && seen.from_a <= 80);
+    EXPECT_TRUE(seen.from_b <= 80);
+    EXPECT_TRUE(seen.from_a + seen.from_b <= 140);
+    EXPECT_TRUE(seen.talker_stayed_registered);  // A's stream stayed registered at B throughout
+}
+
+TEST(msrp_quiet_opportunity, an_opportunity_nobody_asked_for_sends_nothing)
+{
+    MsrpParticipant a{test_msrp_config(), 0xa001};
+    MsrpParticipant peer{test_msrp_config(), 0xb002};
+    Fabric fab{};
+    a.set_send_pdu(fab.make_a_sender());
+    peer.set_send_pdu(fab.make_b_sender());
+    TestClock clock{};
+    a.start(clock.now);
+    peer.start(clock.now);
+    (void)a.declare_talker_advertise(make_talker_adv(0xA001), clock.now);
+    (void)peer.declare_talker_advertise(make_talker_adv(0xB001), clock.now);
+    // 1.3 s: both have sent their News and their first periodic Join. Neither
+    // hears the other yet.
+    for (int i = 0; i < 130; ++i) {
+        auto const t = clock.advance(std::chrono::milliseconds{10});
+        a.tick(t);
+        peer.tick(t);
+    }
+    EXPECT_TRUE(!fab.a_to_b.empty() && !fab.b_to_a.empty());
+    auto const heard = fab.b_to_a.back();
+    fab.a_to_b.clear();
+
+    // A PDU arrives that asks nothing of us. One opportunity follows it, a
+    // JoinTime later at most (finish_receive), and nothing goes out at it.
+    // 500 ms: past that opportunity and short of the next periodic.
+    a.receive_pdu(heard, clock.now);
+    for (int i = 0; i < 50; ++i) {
+        a.tick(clock.advance(std::chrono::milliseconds{10}));
+    }
+    EXPECT_TRUE(fab.a_to_b.empty());
+    EXPECT_TRUE(a.find_registered_talker_advertise(make_stream_id(0xB001)) != nullptr);  // it was heard
+}
+
 // Foreign Talker Advertises a bridge propagates get only max - reserved slots: our own Talker
 // Advertises, declared later, still declare, and the one our listener stream is bound to registers.
 TEST(msrp_participant, foreign_talker_advertises_cannot_starve_own_declarations)
@@ -3754,6 +3853,96 @@ TEST(msrp_participant, a_registered_talker_is_found_by_destination_and_vid)
 
 namespace {
 
+/// One TalkerAdvertise (or TalkerFailed) MSRPDU message: one value, one event.
+auto talker_message(TalkerAdvertiseFirstValue const& fv, AttributeEvent const event) -> std::vector<uint8_t>
+{
+    std::array<uint8_t, 25> bytes{};
+    (void)store_unchecked(std::span<uint8_t>(bytes), fv);
+    return build_vector_pdu(AttributeType::TalkerAdvertise, 25, bytes, {event});
+}
+auto talker_message(TalkerFailedFirstValue const& fv, AttributeEvent const event) -> std::vector<uint8_t>
+{
+    std::array<uint8_t, 34> bytes{};
+    (void)store_unchecked(std::span<uint8_t>(bytes), fv);
+    return build_vector_pdu(AttributeType::TalkerFailed, 34, bytes, {event});
+}
+
+/// The messages of @p first then @p second in one MSRPDU (first's message EndMark dropped, second's version).
+auto one_mrpdu(std::vector<uint8_t> first, std::vector<uint8_t> const& second) -> std::vector<uint8_t>
+{
+    first.resize(first.size() - 2);
+    first.insert(first.end(), second.begin() + 1, second.end());
+    return first;
+}
+
+/// A participant with Milan's immediate leave, counting the Talker leaves and Failed registrations it reports.
+struct TalkerRig
+{
+    MsrpParticipant p;
+    TestClock clock{};
+    int leaves{0};
+    int failed{0};
+
+    TalkerRig()
+        : p{test_msrp_config(), 0xa00e}
+    {
+        p.set_instant_leave(true);
+        p.start(clock.now);
+        p.subscribe(Observer{
+            .on_talker_failed = [this](TalkerFailedFirstValue const&, Operation) { ++failed; },
+            .on_talker_leave = [this](tsn::StreamId const&) { ++leaves; },
+        });
+    }
+    void receive(std::vector<uint8_t> const& pdu) { p.receive_pdu(std::span<uint8_t const>(pdu.data(), pdu.size()), clock.now); }
+};
+
+}  // namespace
+
+// A Talker Advertise's Lv and the Talker Failed replacing it in one MRPDU (Milan v1.2 Section 4.2.7.2.2:
+// the Lv deregisters at once) are reported as the MRPDU leaves them: the Failed as it is read, the Advertise's
+// leave once the MRPDU is read, when the Failed is registered; never the StreamID without a Talker attribute.
+TEST(msrp_participant, a_talker_advertise_replaced_by_a_failed_in_one_mrpdu_reports_the_leave_after_it)
+{
+    TalkerRig rig{};
+    auto const ta = make_talker_adv(0x0010);
+    rig.receive(talker_message(ta, AttributeEvent::New));
+    TalkerFailedFirstValue tf{};
+    tf.advertise = ta;
+    tf.failure_code = 1;
+    bool failed_at_leave = false;
+    rig.p.subscribe(Observer{.on_talker_leave = [&rig, &failed_at_leave](tsn::StreamId const& id) {
+        failed_at_leave = rig.p.find_registered_talker_failed(id) != nullptr;
+    }});
+    rig.receive(one_mrpdu(talker_message(ta, AttributeEvent::Lv), talker_message(tf, AttributeEvent::New)));
+    EXPECT_EQ(rig.failed, 1);
+    EXPECT_EQ(rig.leaves, 1);
+    EXPECT_TRUE(failed_at_leave);
+    rig.receive(talker_message(tf, AttributeEvent::Lv));
+    EXPECT_EQ(rig.leaves, 2);
+    EXPECT_FALSE(failed_at_leave);
+}
+
+// A Talker attribute's Lv on another VLAN than the one registered for its StreamID leaves an attribute not
+// registered: the registered one stays, and no leave is reported.
+TEST(msrp_participant, an_lv_on_another_vlan_leaves_the_registered_talker_advertise)
+{
+    TalkerRig rig{};
+    auto const ta = make_talker_adv(0x0011);
+    rig.receive(talker_message(ta, AttributeEvent::New));
+    auto other = ta;
+    other.vlan_identifier = 3;
+    rig.receive(talker_message(other, AttributeEvent::Lv));
+    auto const* registered = rig.p.find_registered_talker_advertise(ta.stream_id);
+    EXPECT_NE(registered, nullptr);
+    EXPECT_EQ(registered != nullptr ? registered->vlan_identifier.get() : uint16_t{0}, ta.vlan_identifier.get());
+    EXPECT_EQ(rig.leaves, 0);
+    rig.receive(talker_message(ta, AttributeEvent::Lv));
+    EXPECT_EQ(rig.p.find_registered_talker_advertise(ta.stream_id), nullptr);
+    EXPECT_EQ(rig.leaves, 1);
+}
+
+namespace {
+
 /// a declares a Talker Advertise, b registers it and declares a Ready Listener for it, a registers
 /// that: the reservation of a stream across one link, both ends settled.
 auto settle_talker_and_listener(MsrpParticipant& a, MsrpParticipant& b, Fabric& fab, TestClock& clock) -> StreamId
@@ -3867,93 +4056,3 @@ TEST(msrp_participant, a_link_restart_at_the_talker_forgets_the_listener_and_dec
 }
 
 TEST_MAIN(statusbar_srp, srp_msrp_participant_test)
-
-namespace {
-
-/// One TalkerAdvertise (or TalkerFailed) MSRPDU message: one value, one event.
-auto talker_message(TalkerAdvertiseFirstValue const& fv, AttributeEvent const event) -> std::vector<uint8_t>
-{
-    std::array<uint8_t, 25> bytes{};
-    (void)store_unchecked(std::span<uint8_t>(bytes), fv);
-    return build_vector_pdu(AttributeType::TalkerAdvertise, 25, bytes, {event});
-}
-auto talker_message(TalkerFailedFirstValue const& fv, AttributeEvent const event) -> std::vector<uint8_t>
-{
-    std::array<uint8_t, 34> bytes{};
-    (void)store_unchecked(std::span<uint8_t>(bytes), fv);
-    return build_vector_pdu(AttributeType::TalkerFailed, 34, bytes, {event});
-}
-
-/// The messages of @p first then @p second in one MSRPDU (first's message EndMark dropped, second's version).
-auto one_mrpdu(std::vector<uint8_t> first, std::vector<uint8_t> const& second) -> std::vector<uint8_t>
-{
-    first.resize(first.size() - 2);
-    first.insert(first.end(), second.begin() + 1, second.end());
-    return first;
-}
-
-/// A participant with Milan's immediate leave, counting the Talker leaves and Failed registrations it reports.
-struct TalkerRig
-{
-    MsrpParticipant p;
-    TestClock clock{};
-    int leaves{0};
-    int failed{0};
-
-    TalkerRig()
-        : p{test_msrp_config(), 0xa00e}
-    {
-        p.set_instant_leave(true);
-        p.start(clock.now);
-        p.subscribe(Observer{
-            .on_talker_failed = [this](TalkerFailedFirstValue const&, Operation) { ++failed; },
-            .on_talker_leave = [this](tsn::StreamId const&) { ++leaves; },
-        });
-    }
-    void receive(std::vector<uint8_t> const& pdu) { p.receive_pdu(std::span<uint8_t const>(pdu.data(), pdu.size()), clock.now); }
-};
-
-}  // namespace
-
-// A Talker Advertise's Lv and the Talker Failed replacing it in one MRPDU (Milan v1.2 Section 4.2.7.2.2:
-// the Lv deregisters at once) are reported as the MRPDU leaves them: the Failed as it is read, the Advertise's
-// leave once the MRPDU is read, when the Failed is registered; never the StreamID without a Talker attribute.
-TEST(msrp_participant, a_talker_advertise_replaced_by_a_failed_in_one_mrpdu_reports_the_leave_after_it)
-{
-    TalkerRig rig{};
-    auto const ta = make_talker_adv(0x0010);
-    rig.receive(talker_message(ta, AttributeEvent::New));
-    TalkerFailedFirstValue tf{};
-    tf.advertise = ta;
-    tf.failure_code = 1;
-    bool failed_at_leave = false;
-    rig.p.subscribe(Observer{.on_talker_leave = [&rig, &failed_at_leave](tsn::StreamId const& id) {
-        failed_at_leave = rig.p.find_registered_talker_failed(id) != nullptr;
-    }});
-    rig.receive(one_mrpdu(talker_message(ta, AttributeEvent::Lv), talker_message(tf, AttributeEvent::New)));
-    EXPECT_EQ(rig.failed, 1);
-    EXPECT_EQ(rig.leaves, 1);
-    EXPECT_TRUE(failed_at_leave);
-    rig.receive(talker_message(tf, AttributeEvent::Lv));
-    EXPECT_EQ(rig.leaves, 2);
-    EXPECT_FALSE(failed_at_leave);
-}
-
-// A Talker attribute's Lv on another VLAN than the one registered for its StreamID leaves an attribute not
-// registered: the registered one stays, and no leave is reported.
-TEST(msrp_participant, an_lv_on_another_vlan_leaves_the_registered_talker_advertise)
-{
-    TalkerRig rig{};
-    auto const ta = make_talker_adv(0x0011);
-    rig.receive(talker_message(ta, AttributeEvent::New));
-    auto other = ta;
-    other.vlan_identifier = 3;
-    rig.receive(talker_message(other, AttributeEvent::Lv));
-    auto const* registered = rig.p.find_registered_talker_advertise(ta.stream_id);
-    EXPECT_NE(registered, nullptr);
-    EXPECT_EQ(registered != nullptr ? registered->vlan_identifier.get() : uint16_t{0}, ta.vlan_identifier.get());
-    EXPECT_EQ(rig.leaves, 0);
-    rig.receive(talker_message(ta, AttributeEvent::Lv));
-    EXPECT_EQ(rig.p.find_registered_talker_advertise(ta.stream_id), nullptr);
-    EXPECT_EQ(rig.leaves, 1);
-}
