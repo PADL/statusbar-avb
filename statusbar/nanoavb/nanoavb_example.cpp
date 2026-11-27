@@ -815,12 +815,11 @@ void watch_grandmaster(
                 announce.grandmaster_priority2.get(),
                 announce.steps_removed.get());
 
-            // Update ADP advertiser with new grandmaster info
-            components.adp_advertiser.set_gptp_info(grandmaster_id, 0);
-            components.adp_advertiser.notify_entity_changed();
+            // ADP and GET_AVB_INFO follow the grandmaster in the Announce's domain
+            auto const sm_now = TimePoint{std::chrono::nanoseconds{now_ns}};
+            statusbar::nanoavb::report_grandmaster(components, grandmaster_id, announce.header.domain_number.get(), sm_now);
 
             // Notify state machine
-            auto const sm_now = TimePoint{std::chrono::nanoseconds{now_ns}};
             supervised.on_gptp_announce(sm_now, true);
         }});
 }
@@ -862,13 +861,14 @@ void shut_down(
 {
     std::print("\n\nShutting down...\n");
 
-    // Notify state machine of shutdown (simulated link down)
+    // Stop ADP while the link is up (sends Entity Departing), then notify the
+    // state machine of shutdown (simulated link down)
     auto stop_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
+    if (components.adp_advertiser.state() != statusbar::nanoavb::AdpAdvertiserState::Stopped) {
+        (void)components.adp_advertiser.stop(stop_time);
+        std::print("ADP: Sent Entity Departing\n");
+    }
     supervised.on_link_down(stop_time);
-
-    // Stop ADP advertising (sends Entity Departing)
-    (void)components.adp_advertiser.stop(stop_time);
-    std::print("ADP: Sent Entity Departing\n");
 
     // Print final status including wake statistics and state machine states
     print_final_status(
