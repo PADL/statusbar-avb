@@ -834,8 +834,6 @@ class AvbEntityKit
     /// Talker stream @p idx's IEEE 1722.1 ACMP connection count to the gate, then admission re-read.
     void publish_talker_connections(uint16_t idx);
     [[nodiscard]] auto is_talker_index(uint16_t idx) const noexcept -> bool;
-    /// Fires the unsolicited GET_STREAM_INFO for talker stream @p idx.
-    void notify_talker_stream_info(uint16_t idx);
     [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
     /// start(): load the persistent state and apply all but the listener
     /// bindings (kept for apply_saved_listener_bindings).
@@ -1283,8 +1281,6 @@ class AvbEntityKit
     /// What the kit's timer reaches the kit through (start(); stop()
     /// drops it and the timer finishes).
     std::shared_ptr<AvbEntityKit* const> declaration_timer_token_{};
-    /// The registered Listener per talker stream (refresh_talker_listener).
-    std::array<srp::msrp::ListenerDeclaration, MAX_ENTITY_STREAMS> talker_listener_{};
     /// Per talker stream presentation time offset (written on the reactor,
     /// read by the data plane and GET_STREAM_INFO).
     std::array<std::atomic<uint32_t>, MAX_ENTITY_STREAMS> presentation_offset_ns_{};

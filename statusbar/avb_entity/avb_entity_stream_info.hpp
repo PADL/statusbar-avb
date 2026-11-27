@@ -40,9 +40,13 @@ inline constexpr unsigned stream_output_timestamp_uncertain_bit = 4;
 inline constexpr unsigned stream_output_signal_presence_0_31_bit = 23;
 inline constexpr unsigned stream_output_signal_presence_32_59_bit = 22;
 
-/// What GET_STREAM_INFO reports of a talker stream beyond its ACMP identity:
-/// the entity's profile and the stream's MSRP and Milan state.
-struct TalkerStreamStatus
+/// Copy a stream descriptor's current_format into @p out (read from the blob
+/// via the symbol-aware host); true when the descriptor exists.
+[[nodiscard]] inline auto fill_stream_format(
+    AvbEntityHost const& host,
+    uint16_t const descriptor_type,
+    uint16_t const descriptor_index,
+    atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
     bool milan{true};
     /// The response form, which gives msrp_accumulated_latency its meaning.
