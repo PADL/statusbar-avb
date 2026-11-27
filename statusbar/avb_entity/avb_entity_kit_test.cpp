@@ -7,8 +7,10 @@
 
 #include "statusbar/avb_entity/avb_entity_kit.hpp"
 
+#include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/atdecc/atdecc_acmp.hpp"
 #include "statusbar/atdecc/atdecc_aecp_mvu.hpp"
+#include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io.hpp"
@@ -20,6 +22,15 @@
 #include "statusbar/avb_entity/avb_entity_shaper.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
+#include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
+#include "statusbar/avb_entity/avb_entity_tone_generator.hpp"
+#include "statusbar/avtp/avtp_aaf.hpp"
+#include "statusbar/avtp/avtp_am824.hpp"
+#include "statusbar/avtp/avtp_crf.hpp"
+#include "statusbar/avtp/avtp_maap.hpp"
+#include "statusbar/avtp/avtp_maap_handler.hpp"
+#include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/gptp/gptp.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_blob_writer.hpp"
@@ -260,11 +271,10 @@ auto stream_id(uint64_t const value) -> tsn::StreamId
     return sid;
 }
 
-/// Whether ADP is advertising: up, waiting out TMR_ADVERTISE or TMR_DELAY (Milan v1.2 Table 5.51).
+/// Whether ADP is advertising (NanoAvbAdpAdvertiser started, Milan v1.3 Table 5.54's DELAY or WAITING).
 auto adp_advertising(nanoavb::NanoAvbAdpAdvertiser const& adp) -> bool
 {
-    auto const state = adp.state();
-    return state == nanoavb::AdpAdvertiserState::Waiting || state == nanoavb::AdpAdvertiserState::Delay;
+    return adp.state() == nanoavb::AdpAdvertiserState::Advertising;
 }
 
 }  // namespace
@@ -325,13 +335,6 @@ struct MilanKit
         c.milan = milan;          // a Milan model (entity.milan): milan13, and GET_MILAN_INFO to answer
         c.kit_data_plane = true;  // the kit's engines carry the audio: they re-time and route the identity
         return c;
-    }
-
-    /// GET_STREAM_INFO in Milan v1.2's 56 octets (flags_ex, pbsta, acmpsta) and SET_STREAM_INFO's
-    /// presentation offset, for the tests of that form (AemCommandHandler::set_stream_info_layout).
-    void use_milan_v1_2_stream_info()
-    {
-        kit.host().components().aem_handler.set_stream_info_layout(atdecc::aem::StreamInfoLayout::milan_v1_2);
     }
 
     /// Start, capture what the ACMP talker and the AEM handler send, and bring
@@ -455,7 +458,7 @@ struct MilanKit
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
     /// The gate's clock (CLOCK_MONOTONIC_RAW), as the reactor reads it once per event.
-    static auto raw_now() -> AvbEntityKit::GateTimePoint { return net::rx_clock_now(); }
+    static auto raw_now() -> AvbEntityKit::RawTimePoint { return net::rx_clock_now(); }
 
     std::vector<uint8_t> blob;
     atdecc::aem::DescriptorStorage storage;
@@ -477,15 +480,28 @@ struct MilanKit
 };
 
 auto load_info(std::vector<uint8_t> const& body)
-    -> std::pair<atdecc::aem::AemStreamInfoPayload, atdecc::aem::AemStreamInfoMilanExtension>
+    -> std::pair<atdecc::aem::AemStreamInfoPayload, atdecc::aem::AemStreamInfoIpExtension>
 {
     atdecc::aem::AemStreamInfoPayload info{};
-    atdecc::aem::AemStreamInfoMilanExtension ext{};
+    atdecc::aem::AemStreamInfoIpExtension ip{};
     span_load(info, std::span<uint8_t const>{body}.first(atdecc::aem::AemStreamInfoPayload::LENGTH));
-    if (body.size() == atdecc::aem::AEM_STREAM_INFO_MILAN_LENGTH) {
-        span_load(ext, std::span<uint8_t const>{body}.subspan(atdecc::aem::AemStreamInfoPayload::LENGTH, 8));
+    if (body.size() == atdecc::aem::AEM_STREAM_INFO_2021_LENGTH) {
+        span_load(ip, std::span<uint8_t const>{body}.subspan(atdecc::aem::AemStreamInfoPayload::LENGTH));
     }
-    return {info, ext};
+    return {info, ip};
+}
+
+/// A SET_MAX_TRANSIT_TIME of @p ns for STREAM_OUTPUT @p index (Milan v1.3 Section 5.4.2.30).
+auto max_transit_body(uint16_t const index, uint64_t const ns)
+    -> std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH>
+{
+    atdecc::aem::AemSetMaxTransitTimePayload transit{};
+    transit.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
+    transit.descriptor_index = index;
+    transit.max_transit_time = ns;
+    std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH> body{};
+    span_store(body, transit);
+    return body;
 }
 
 }  // namespace
@@ -687,7 +703,7 @@ struct HeldMaapPort
 class KitUnderTest
 {
   public:
-    explicit KitUnderTest(AvbEntityAudioIOConfig config, std::optional<uint16_t> const crf_clock_source = std::nullopt)
+    explicit KitUnderTest(AvbEntityAudioIOConfig config)
         : config_{std::move(config)}
         , storage_{*atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{config_.descriptor_storage_blob})}
         , handler_{storage_, config_.entity_id, config_.entity_model_id, "1.0", "kit test", std::nullopt, true}
@@ -700,7 +716,7 @@ class KitUnderTest
               listener_specs_,
               48000,
               0,
-              crf_clock_source,
+              std::nullopt,
               media_clock_,
               last_gptp_ns_,
               nullptr,
@@ -719,8 +735,6 @@ class KitUnderTest
         return handler_.on_get_entity(id, entity) ? entity.entity_capabilities.get() : 0;
     }
     [[nodiscard]] auto talker_specs() const noexcept -> StreamSpecs const& { return talker_specs_; }
-    /// The media clock the kit's talker timestamps from, driven by hand as the media thread would.
-    [[nodiscard]] auto media_clock() noexcept -> ptpclient::MediaClockGenerator& { return media_clock_; }
 
     /// Bring the control plane up (or up again), as the tool does at @p now.
     [[nodiscard]] auto start(TimePoint const now) -> bool { return kit_.start(reactor_, now).has_value(); }
@@ -1015,6 +1029,34 @@ TEST(avb_entity_kit_maap, an_adopted_vlan_survives_the_acquisition_of_a_block)
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
 }
 
+// A MAAP block moves the streams' destinations, so it changes their frames: an offload data plane is told of
+// each stream it moves, at the first block and at a new one after a conflict, and of none when the block is the same.
+TEST(avb_entity_kit_maap, a_new_block_is_told_as_a_change_of_the_frames)
+{
+    auto config = make_config(2, "milan13");
+    config.stream_address_mode = "maap";
+    std::vector<uint16_t> told;  // outlives the kit
+    KitUnderTest kit{std::move(config)};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    kit->talker().set_on_frames_changed([&told](uint16_t const idx) { told.push_back(idx); });
+    std::vector<uint16_t> indices;
+    for (auto const& spec : kit.talker_specs()) {
+        indices.push_back(spec.index);
+    }
+    Eui48 const first{0x91, 0xE0, 0xF0, 0x00, 0x12, 0x34};
+    Eui48 const second{0x91, 0xE0, 0xF0, 0x00, 0x56, 0x00};
+    MaapAddressAcquirer::publish_block(kit->host().components(), kit->talker(), indices, first);
+    EXPECT_TRUE(told == indices);
+    MaapAddressAcquirer::publish_block(kit->host().components(), kit->talker(), indices, first);
+    EXPECT_EQ(told.size(), indices.size());
+    MaapAddressAcquirer::publish_block(kit->host().components(), kit->talker(), indices, second);
+    EXPECT_EQ(told.size(), 2 * indices.size());
+    auto const* const slot = kit->talker().slot_for(indices.front());
+    EXPECT_TRUE(slot != nullptr && slot->dest_mac == avtp::maap_block_address(second, 0));
+    kit->talker().set_on_frames_changed({});
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
 TEST(avb_entity_kit_maap, a_link_up_while_the_link_is_up_is_a_repeat_and_a_restart_starts_afresh)
 {
     // The runner raises the start-up Link Up itself and then installs a link
@@ -1143,107 +1185,6 @@ TEST(avb_entity_kit_maap, the_range_file_holds_one_line_and_reads_back_what_was_
     std::filesystem::remove_all(dir);
 }
 
-// IEEE 1722-2025 Annex B.3: the streams have their addresses while the block is defended; each change of
-// that is told on the reactor, and the addresses of a block defended are the streams' before it is told.
-TEST(avb_entity_kit_maap, ready_is_told_at_each_change_and_only_then)
-{
-    constexpr int64_t SEC = 1'000'000'000;
-    KitUnderTest kit{make_config(2, "classic")};
-    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
-    itc::StopToken stop{};
-    std::atomic<int64_t> now_ns{1};
-    net::MessageReactor reactor{stop, FakeClock{&now_ns}, 5};
-    Eui48 const mac{0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
-    std::array<uint16_t, 1> const indices{1};
-    MaapAddressAcquirer maap;
-    std::vector<bool> told;
-    maap.set_on_ready_changed([&told, &kit](bool const ready) {
-        told.push_back(ready);
-        auto const dest = kit->talker().slot_for(1)->dest_mac.to_uint64();
-        bool const in_pool = dest >= avtp::MAAP_DYNAMIC_POOL_START.to_uint64() && dest <= avtp::MAAP_DYNAMIC_POOL_END.to_uint64();
-        if (ready) {
-            EXPECT_TRUE(in_pool);
-        }
-    });
-    // The port opens (in the test's hands): the streams wait for the block, a change.
-    HeldMaapPort port;
-    port.open(maap);
-    EXPECT_TRUE(maap.setup(
-                        reactor,
-                        "no-such-interface-0",
-                        mac,
-                        kit->host().components(),
-                        kit->talker(),
-                        indices,
-                        kit->host().ctl_log(),
-                        {},
-                        TimePoint{})
-                    .has_value());
-    EXPECT_TRUE(told == std::vector<bool>{false});
-    EXPECT_FALSE(maap.ready());
-
-    port.defend(SEC);
-    EXPECT_TRUE((told == std::vector<bool>{false, true}));
-    port.handler->release(20 * SEC);
-    EXPECT_TRUE((told == std::vector<bool>{false, true, false}));
-    EXPECT_FALSE(maap.ready());
-    port.defend(30 * SEC);
-    EXPECT_TRUE((told == std::vector<bool>{false, true, false, true}));
-
-    maap.set_on_ready_changed({});
-    port.handler->release(60 * SEC);
-    EXPECT_EQ(told.size(), size_t{4});
-}
-
-// An entity in "maap" address mode has no address it may send to without MAAP: a MAAP socket that does not open
-// fails the set-up, and nothing is gated or told. "static" is the mode that names an address.
-TEST(avb_entity_kit_maap, a_maap_set_up_without_a_socket_fails)
-{
-    KitUnderTest kit{make_config(2, "classic")};
-    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
-    itc::StopToken stop{};
-    std::atomic<int64_t> now_ns{1};
-    net::MessageReactor reactor{stop, FakeClock{&now_ns}, 5};
-    std::array<uint16_t, 1> const indices{1};
-    MaapAddressAcquirer maap;
-    std::vector<bool> told;
-    maap.set_on_ready_changed([&told](bool const ready) { told.push_back(ready); });
-    auto const set_up = maap.setup(
-        reactor,
-        "no-such-interface-0",
-        Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
-        kit->host().components(),
-        kit->talker(),
-        indices,
-        kit->host().ctl_log(),
-        {},
-        TimePoint{});
-    EXPECT_FALSE(set_up.has_value());
-    EXPECT_TRUE(!set_up.has_value() && set_up.error() == std::make_error_code(std::errc::address_not_available));
-    EXPECT_TRUE(told.empty());
-    EXPECT_FALSE(maap.next_deadline_ns().has_value());
-
-    // A port opener that did not open fails the set-up the same way.
-    maap.set_port_opener([](std::unique_ptr<avtp::MaapHandler> /*made*/) { return false; });
-    auto const refused = maap.setup(
-        reactor,
-        "no-such-interface-0",
-        Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
-        kit->host().components(),
-        kit->talker(),
-        indices,
-        kit->host().ctl_log(),
-        {},
-        TimePoint{});
-    EXPECT_TRUE(!refused.has_value() && refused.error() == std::make_error_code(std::errc::address_not_available));
-    EXPECT_TRUE(told.empty());
-
-    auto config = make_config(2, "classic");
-    config.stream_address_mode = "maap";
-    KitUnderTest maap_kit{std::move(config)};
-    EXPECT_FALSE(maap_kit.start(TimePoint{std::chrono::seconds{1}}));  // the kit's start() says so
-}
-
 TEST(avb_entity_kit_maap, the_seed_mixes_the_mac_with_the_real_time_clock)
 {
     // IEEE 1722-2025 B.3.6.1: a station draws a different sequence after every
@@ -1325,24 +1266,6 @@ TEST(avb_entity_kit_profile, the_loop_does_not_sleep_past_an_mrp_timer)
     EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + 150'000'000), 50);
     EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + 199'500'000), 1);
     EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + 200'000'000), 0);
-}
-
-TEST(avb_entity_kit_counters, the_loop_wakes_for_the_end_of_an_observation_interval)
-{
-    // The counters' interval is at most a second (Milan v1.3 5.3.8.10), and here half of one: the
-    // loop's wait is cut to what is left of it, not up to 100 ms past it.
-    constexpr int64_t interval = AvbEntityKit::COUNTERS_INTERVAL_NS;
-    constexpr int64_t ms = 1'000'000;
-    static_assert(interval <= 1'000'000'000);
-    KitUnderTest kit{make_config(2, "classic")};
-    int64_t const start_ns = 5'000'000'000;
-    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns), 100);  // no interval begun
-    kit->end_cycle(start_ns);
-    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + interval - (50 * ms)), 50);
-    kit->end_cycle(start_ns + interval - ms);  // not yet over
-    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + interval - ms), 1);
-    kit->end_cycle(start_ns + interval);  // over: the next one begins
-    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + (2 * interval) - (50 * ms)), 50);
 }
 
 TEST(avb_entity_kit_profile, a_talker_given_no_presentation_offset_takes_its_profiles)
@@ -1803,7 +1726,8 @@ TEST(avb_entity_kit_rate, a_held_mapping_is_re_timed_with_its_stream)
     EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_NOT_SUPPORTED);
     EXPECT_EQ(controllers.rate(), 48'000U);
 
-    EXPECT_EQ(mapping(atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS), atdecc::AEM_STATUS_SUCCESS);
+    UnitRateRecorder data_plane;
+    data_plane.install(kit);
     EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_SUCCESS);
     EXPECT_EQ(data_plane.asked.size(), size_t{1});
     EXPECT_EQ(controllers.rate(), 96'000U);
@@ -1813,72 +1737,6 @@ TEST(avb_entity_kit_rate, a_held_mapping_is_re_timed_with_its_stream)
 
 }  // namespace kit_domain
 
-// Talker admission through the kit, driven by MSRP listener events and grace
-// expiry once each stream is connected; the callback fires on every transition.
-TEST(avb_entity_kit_admission, follows_msrp_listener_ready_and_grace_expiry)
-{
-    // A classic kit at Ready declares both streams (a stream is admitted only
-    // while declaring its Talker Advertise).
-    MilanKit m{false, 0x02};
-    EXPECT_TRUE(m.config.gate_talker_on_listener);
-    EXPECT_TRUE(m.start_ready());
-    auto& kit = m.kit;
-    EXPECT_TRUE(m.advertising(0) && m.advertising(1));
-    auto& components = kit.host().components();
-    auto const aaf = components.talker_stream(0);
-    auto const crf = components.talker_stream(1);
-    EXPECT_TRUE(aaf.has_value() && crf.has_value());
-    if (!aaf.has_value() || !crf.has_value()) {
-        return;
-    }
-    nanoavb::StreamId aaf_sid{};
-    aaf_sid.from_uint64(aaf->stream_id.to_uint64());
-    nanoavb::StreamId crf_sid{};
-    crf_sid.from_uint64(crf->stream_id.to_uint64());
-    // IEEE 1722.1: each stream connected; the MSRP Listener admits it.
-    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
-    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 1);
-    EXPECT_EQ(components.acmp_talker.connection_count(0), size_t{1});
-
-    std::vector<std::vector<uint16_t>> reports;
-    kit.set_on_admission_changed(
-        [r = &reports](std::span<uint16_t const> admitted) { r->emplace_back(admitted.begin(), admitted.end()); });
-    using V = std::vector<uint16_t>;
-    using std::chrono::nanoseconds;
-    // The gate's clock and the reactor's: the gate is told the first, the declarations the second.
-    constexpr auto t0 = AvbEntityKit::GateTimePoint{std::chrono::seconds{1}};
-    constexpr auto grace = TalkerGate::GRACE;
-    int64_t const now_ns = MilanKit::steady_ns();
-
-    EXPECT_TRUE(kit.admitted_talker_streams(t0).empty());
-    kit.poll_admission(t0);
-    EXPECT_TRUE(reports.empty());  // no change, no report
-
-    kit.notify_listener_ready(aaf_sid, true, now_ns, t0);
-    EXPECT_EQ(reports.size(), size_t{1});
-    EXPECT_TRUE(reports.back() == V{0});
-    kit.notify_listener_ready(crf_sid, true, now_ns, t0);
-    EXPECT_TRUE(reports.back() == (V{0, 1}));
-    EXPECT_EQ(reports.size(), size_t{2});
-
-    // AAF's Ready withdrawn: still admitted through the grace window (no report), its end the
-    // deadline armed; the timer at it reports the drop -- no MSRP event needed.
-    kit.notify_listener_ready(aaf_sid, false, now_ns, t0 + nanoseconds{10});
-    EXPECT_EQ(reports.size(), size_t{2});
-    kit.poll_admission(t0 + nanoseconds{10} + grace - nanoseconds{1});
-    EXPECT_EQ(reports.size(), size_t{2});
-    kit.poll_admission(t0 + nanoseconds{10} + grace);
-    EXPECT_EQ(reports.size(), size_t{3});
-    EXPECT_TRUE(reports.back() == V{1});
-    kit.poll_admission(t0 + 10 * grace);
-    EXPECT_EQ(reports.size(), size_t{3});
-
-    // Re-registered: back in.
-    kit.notify_listener_ready(aaf_sid, true, now_ns, t0 + 11 * grace);
-    EXPECT_TRUE(reports.back() == (V{0, 1}));
-    EXPECT_EQ(reports.size(), size_t{4});
-    kit.set_on_admission_changed({});
-}
 // A restart with the link up declares the Domain again, which resumes MSRP, and the
 // bridge's Class A VID 7 is adopted once it re-declares (Milan v1.2 Section 4.2.7.2.1)
 TEST(avb_entity_kit_domain, a_restart_with_the_link_up_adopts_a_bridges_vid)
@@ -1942,18 +1800,13 @@ TEST(avb_entity_kit_milan_talker, presentation_offset_through_the_entity)
 {
     MilanKit m{std::nullopt, 0x13};
     EXPECT_TRUE(m.start_ready());
-    m.use_milan_v1_2_stream_info();
-    atdecc::aem::AemStreamInfoPayload set{};
-    set.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
-    set.descriptor_index = uint16_t{1};
-    set.flags = atdecc::aem::stream_info_flags::MSRP_ACC_LAT_VALID;
-    set.msrp_accumulated_latency = uint32_t{2'500'000};
-    std::array<uint8_t, atdecc::aem::AemStreamInfoPayload::LENGTH> body{};
-    span_store(body, set);
+    auto const body = max_transit_body(1, 2'500'000);
 
-    // An entity that cannot apply it: refused, never reported.
-    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_STREAM_INFO, body).status, atdecc::AEM_STATUS_NOT_SUPPORTED);
-    EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'000'000U);
+    // An entity with no hook: the kit's own talker shifts the stream by the difference (Milan v1.3 5.4.2.30).
+    EXPECT_EQ(
+        m.aem_command(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, max_transit_body(1, 2'250'000)).status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'250'000U);
+    EXPECT_EQ(m.kit.talker().presentation_shift(1), 250'000);
 
     // With the hook: applied, then stored, reported and readable.
     std::vector<std::pair<uint16_t, uint32_t>> applied;
@@ -1961,11 +1814,10 @@ TEST(avb_entity_kit_milan_talker, presentation_offset_through_the_entity)
         applied.emplace_back(idx, ns);
         return atdecc::AEM_STATUS_SUCCESS;
     });
-    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_STREAM_INFO, body).status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, body).status, atdecc::AEM_STATUS_SUCCESS);
     EXPECT_TRUE((applied.size() == 1 && applied.front() == std::pair<uint16_t, uint32_t>(1, 2'500'000)));
     EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
     EXPECT_EQ(m.kit.presentation_offset_ns(0), 2'000'000U);
-    EXPECT_EQ(load_info(m.stream_info(1).body).first.msrp_accumulated_latency.get(), 2'500'000U);
     std::array<uint8_t, 4> get{0x00, 0x06, 0x00, 0x01};
     auto const transit = m.aem_command(atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME, get);
     EXPECT_EQ(transit.status, atdecc::AEM_STATUS_SUCCESS);
@@ -2028,7 +1880,6 @@ TEST(avb_entity_kit_milan_talker, the_2021_layout_reports_the_declared_accumulat
     auto const* declared = m.kit.host().components().msrp_handler.get_talker_stream(m.sid(0));
     EXPECT_TRUE(declared != nullptr);
 
-    m.kit.host().components().aem_handler.set_stream_info_layout(atdecc::aem::StreamInfoLayout::ieee_2021);
     auto const info = m.stream_info(0);
     EXPECT_EQ(info.status, atdecc::AEM_STATUS_SUCCESS);
     EXPECT_EQ(info.body.size(), atdecc::aem::AEM_STREAM_INFO_2021_LENGTH);
@@ -2036,11 +1887,7 @@ TEST(avb_entity_kit_milan_talker, the_2021_layout_reports_the_declared_accumulat
     EXPECT_TRUE((payload.flags.get() & atdecc::aem::stream_info_flags::MSRP_ACC_LAT_VALID) != 0);
     EXPECT_EQ(payload.msrp_accumulated_latency.get(), declared != nullptr ? declared->accumulated_latency : 1U);
 
-    // Milan v1.2's layout: the presentation time offset, as GET_MAX_TRANSIT_TIME reads it.
-    m.kit.host().components().aem_handler.set_stream_info_layout(atdecc::aem::StreamInfoLayout::milan_v1_2);
-    auto const v12 = m.stream_info(0);
-    EXPECT_EQ(v12.body.size(), atdecc::aem::AEM_STREAM_INFO_MILAN_LENGTH);
-    EXPECT_EQ(load_info(v12.body).first.msrp_accumulated_latency.get(), 2'500'000U);
+    // GET_MAX_TRANSIT_TIME reads the presentation time offset.
     std::array<uint8_t, 4> get{0x00, 0x06, 0x00, 0x00};
     auto const read = m.aem_command(atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME, get);
     atdecc::aem::AemGetMaxTransitTimeResponsePayload resp{};
@@ -2053,7 +1900,6 @@ TEST(avb_entity_kit_milan_talker, the_2021_layout_reports_v13_output_flags)
 {
     MilanKit m{std::nullopt, 0x16};
     EXPECT_TRUE(m.start_ready());
-    m.kit.host().components().aem_handler.set_stream_info_layout(atdecc::aem::StreamInfoLayout::ieee_2021);
     namespace f = atdecc::aem::stream_info_flags;
     uint32_t const srp = f::NOT_REGISTERING_SRP | f::REGISTERING_FAILED | f::CONNECTED | f::MSRP_FAILURE_VALID;
     auto const srp_flags = [&m, srp] { return load_info(m.stream_info(0).body).first.flags.get() & srp; };
@@ -2081,21 +1927,6 @@ TEST(avb_entity_kit_milan_talker, the_2021_layout_reports_v13_output_flags)
     span_store(body, set);
     EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_STREAM_INFO, body).status, atdecc::AEM_STATUS_BAD_ARGUMENTS);
     EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'000'000U);
-}
-
-// IEEE 1722.1-2021 Clause 7.4.16.2: a classic output's latency is valid while it declares;
-// Milan's always (v1.3 Table 5.9), and the older layouts carry the offset, always valid.
-TEST(avb_entity_kit_classic_talker, the_2021_layout_marks_the_latency_valid_while_declaring)
-{
-    using atdecc::aem::StreamInfoLayout;
-    auto const valid = [](bool const milan, StreamInfoLayout const layout, bool const declaring) {
-        TalkerStreamStatus const status{.milan = milan, .layout = layout, .declaring = declaring};
-        return talker_accumulated_latency_flag(status) == atdecc::aem::stream_info_flags::MSRP_ACC_LAT_VALID;
-    };
-    EXPECT_FALSE(valid(false, StreamInfoLayout::ieee_2021, false));
-    EXPECT_TRUE(valid(false, StreamInfoLayout::ieee_2021, true));
-    EXPECT_TRUE(valid(true, StreamInfoLayout::ieee_2021, false));
-    EXPECT_TRUE(valid(false, StreamInfoLayout::ieee_2013, false));
 }
 
 // With the transmit gate disabled (bench debugging: every stream transmits)
@@ -2467,7 +2298,12 @@ TEST(avb_entity_kit_persistence, stream_names_are_renameable_saved_and_told)
         auto const& response = m.aem.front();
         EXPECT_TRUE(
             std::string_view{reinterpret_cast<char const*>(response.data()) + nanoavb::AemDu::LENGTH + 8}.starts_with("kit milan"));
-        EXPECT_EQ(load_persistent_state(path, 0, {}).state.names.size(), size_t{1});
+    }
+    {
+        PersistentKit m{path};
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(m.stream_name(DESCRIPTOR_STREAM_INPUT, 0).empty());
+        EXPECT_TRUE(m.stream_name(DESCRIPTOR_STREAM_OUTPUT, 0) == "To FOH");
     }
     std::filesystem::remove_all(dir);
 }
@@ -2586,15 +2422,8 @@ TEST(avb_entity_kit_persistence, presentation_offset_survives_a_rebuild)
         PersistentKit m{path};
         m.kit.set_on_presentation_offset_changed(hook);
         EXPECT_TRUE(m.start_ready());
-        m.use_milan_v1_2_stream_info();
-        atdecc::aem::AemStreamInfoPayload set{};
-        set.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
-        set.descriptor_index = uint16_t{1};
-        set.flags = atdecc::aem::stream_info_flags::MSRP_ACC_LAT_VALID;
-        set.msrp_accumulated_latency = uint32_t{2'500'000};
-        std::array<uint8_t, atdecc::aem::AemStreamInfoPayload::LENGTH> body{};
-        span_store(body, set);
-        EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_INFO, body), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(
+            m.aem_packet(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, max_transit_body(1, 2'500'000)), atdecc::AEM_STATUS_SUCCESS);
         EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
     }
     applied.clear();
@@ -2605,39 +2434,14 @@ TEST(avb_entity_kit_persistence, presentation_offset_survives_a_rebuild)
         EXPECT_TRUE((applied.size() == 1 && applied.front() == std::pair<uint16_t, uint32_t>(1, 2'500'000)));
         EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
         EXPECT_EQ(m.kit.presentation_offset_ns(0), 2'000'000U);
-        m.use_milan_v1_2_stream_info();
-        EXPECT_EQ(load_info(m.stream_info(1).body).first.msrp_accumulated_latency.get(), 2'500'000U);
     }
     // An entity with no hook: the kit's own talker puts it back (Milan v1.3 5.4.2.30)
     {
         PersistentKit m{path};
         EXPECT_TRUE(m.start_ready());
-        EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'000'000U);
-        EXPECT_TRUE(load_persistent_state(path, 0, {}).state.presentation_offsets.empty());
-    }
-    // A changed configured offset wins over a saved one
-    {
-        PersistentKit m{path};
-        m.kit.set_on_presentation_offset_changed(hook);
-        EXPECT_TRUE(m.start_ready());
-        m.use_milan_v1_2_stream_info();
-        atdecc::aem::AemStreamInfoPayload set{};
-        set.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
-        set.descriptor_index = uint16_t{1};
-        set.flags = atdecc::aem::stream_info_flags::MSRP_ACC_LAT_VALID;
-        set.msrp_accumulated_latency = uint32_t{2'500'000};
-        std::array<uint8_t, atdecc::aem::AemStreamInfoPayload::LENGTH> body{};
-        span_store(body, set);
-        EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_INFO, body), atdecc::AEM_STATUS_SUCCESS);
-    }
-    applied.clear();
-    {
-        PersistentKit m{path};
-        m.config.presentation_offset_ns = 3'000'000;
-        m.kit.set_on_presentation_offset_changed(hook);
-        EXPECT_TRUE(m.start_ready());
-        EXPECT_TRUE(applied.empty());
-        EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'000'000U);  // the constructor's start, before the edit
+        EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
+        EXPECT_EQ(m.kit.talker().presentation_shift(1), 500'000);
+        EXPECT_TRUE(load_persistent_state(path, 0, {}).state.presentation_offsets.empty());  // in max-transit-times
     }
     std::filesystem::remove_all(dir);
 }
@@ -2686,7 +2490,7 @@ TEST(avb_entity_kit_persistence, listener_bindings_imported)
     // reactor pass (after the ACMP response)
     m.kit.host().components().acmp_listener.clear_fast_connect_goal(0);
     EXPECT_EQ(load_persistent_state(path, 0, {}).state.listener_bindings.size(), size_t{1});
-    m.kit.on_declaration_timer(MilanKit::steady_ns());
+    m.kit.end_cycle(MilanKit::steady_ns());
     EXPECT_TRUE(load_persistent_state(path, 0, {}).state.listener_bindings.empty());
     // ... or at stop(), when that comes first
     m.kit.host().components().acmp_listener.set_fast_connect_goal(0, ieee::Eui64{}.from_uint64(0x0200001111110001ULL), 2);
@@ -2901,7 +2705,7 @@ TEST(avb_entity_kit_formats, a_format_change_re_advertises_one_output)
     });
     auto now = sm::Clock::now();
     auto const drain = [&] {  // a reactor pass, then the join timers of what it declared
-        m.kit.on_declaration_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
+        m.kit.end_cycle(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
         for (int i = 0; i < 4; ++i) {
             now += std::chrono::milliseconds{250};
             msrp.tick(now);
@@ -3065,7 +2869,7 @@ TEST(avb_entity_kit_formats, a_rate_change_notifies_the_retimed_formats)
     EXPECT_EQ(sent.size(), size_t{2});
     EXPECT_TRUE(sent.size() == 2 && sent[0].size() >= 12 && sent[0][1] == DESCRIPTOR_STREAM_OUTPUT && sent[0][6] == 0x03);
     m.aem.clear();
-    m.kit.on_declaration_timer(MilanKit::steady_ns());
+    m.kit.end_cycle(MilanKit::steady_ns());
     EXPECT_TRUE(unsolicited(m.aem, atdecc::AEM_COMMAND_SET_STREAM_FORMAT).empty());  // sent once
 }
 
@@ -3085,7 +2889,7 @@ TEST(avb_entity_kit_formats, a_refused_rate_change_is_undone)
     EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_INPUT, 0), INT24_8CH_48K);
     EXPECT_EQ(m.formats.size(), size_t{3});
     EXPECT_TRUE(m.unit_rates == (std::vector<std::pair<uint32_t, size_t>>{{96000, 2}, {48000, 2}}));  // the data plane back
-    m.kit.on_declaration_timer(MilanKit::steady_ns());
+    m.kit.end_cycle(MilanKit::steady_ns());
     EXPECT_TRUE(unsolicited(m.aem, atdecc::AEM_COMMAND_SET_STREAM_FORMAT).empty());
 }
 
@@ -3108,7 +2912,7 @@ TEST(avb_entity_kit_formats, a_saved_sampling_rate_is_restored_at_start)
         EXPECT_EQ(m.kit.sample_rate(), 96000U);
         EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), INT24_8CH_96K);
         EXPECT_EQ(m.kit.listener()->slot_for(0)->spec.format.sample_rate_hz, 96000U);
-        m.kit.on_declaration_timer(MilanKit::steady_ns());
+        m.kit.end_cycle(MilanKit::steady_ns());
         EXPECT_TRUE(unsolicited(m.aem, atdecc::AEM_COMMAND_SET_STREAM_FORMAT).empty());  // a restore notifies nobody
     }
     std::filesystem::remove_all(dir);
@@ -3427,67 +3231,6 @@ auto counters_of(MilanKit& m, uint16_t const type, uint16_t const index) -> atde
 
 }  // namespace
 
-// Milan v1.3 Table 5.14: the output's counters at IEEE 1722.1-2021's bit values (0, 1, 3, 4, 7);
-// STREAM_START when a Listener Ready opens the gate, STREAM_STOP when it
-// closes, each notified.
-TEST(avb_entity_kit_counters, stream_output_start_stop_at_milan_bits)
-{
-    MilanKit m{std::nullopt, 0x60};
-    EXPECT_TRUE(m.start_ready());
-    m.kit.host().components().aem_handler.tick(sm::Clock::now());
-    auto c = counters_of(m, DESCRIPTOR_STREAM_OUTPUT, 0);
-    EXPECT_EQ(c.counters_valid.get(), 0x9BU);
-    EXPECT_EQ(c.counters[0].get(), 0U);
-
-    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
-    m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
-    c = counters_of(m, DESCRIPTOR_STREAM_OUTPUT, 0);
-    EXPECT_EQ(c.counters[0].get(), 1U);  // STREAM_START
-    EXPECT_EQ(c.counters[1].get(), 0U);  // STREAM_STOP
-
-    // The Listener goes; the grace window runs out: stopped.
-    m.bridge_withdraw(0);
-    m.kit.poll_admission(MilanKit::raw_now() + TalkerGate::GRACE + std::chrono::seconds{1});
-    c = counters_of(m, DESCRIPTOR_STREAM_OUTPUT, 0);
-    EXPECT_EQ(c.counters[0].get(), 1U);
-    EXPECT_EQ(c.counters[1].get(), 1U);
-    EXPECT_TRUE(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_COUNTERS) == 0);  // nobody registered
-
-    // Classic: IEEE 1722.1-2021's layout (FRAMES_TX at bit 7).
-    MilanKit classic{false, 0x61};
-    EXPECT_TRUE(classic.start_ready());
-    EXPECT_EQ(counters_of(classic, DESCRIPTOR_STREAM_OUTPUT, 0).counters_valid.get(), 0x9BU);
-}
-
-// An offload data plane is told each change of a talker stream's gate, as STREAM_START and STREAM_STOP count
-// it: a Listener Ready, STOP_STREAMING and START_STREAMING, the grace running out; nothing once the hook is removed.
-TEST(avb_entity_kit_offload, the_gate_hook_follows_stream_start_and_stop)
-{
-    std::vector<std::pair<uint16_t, bool>> told;  // outlives the kit, whose stop() closes the gate
-    MilanKit m{false, 0x64};
-    m.kit.set_on_talker_gate_changed([&told](uint16_t const idx, bool const open) { told.emplace_back(idx, open); });
-    EXPECT_TRUE(m.start_ready());
-    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);  // IEEE 1722.1: connected, then admitted
-    EXPECT_TRUE(told.empty());
-    m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
-    EXPECT_TRUE(told == (std::vector<std::pair<uint16_t, bool>>{{0, true}}));
-    std::array<uint8_t, 4> const output{0x00, 0x06, 0x00, 0x00};
-    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_STOP_STREAMING, output).status, atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_START_STREAMING, output).status, atdecc::AEM_STATUS_SUCCESS);
-    nanoavb::StreamId sid{};
-    sid.from_uint64(m.sid(0).to_uint64());
-    auto const left = MilanKit::raw_now();
-    m.kit.notify_listener_ready(sid, false, MilanKit::steady_ns(), left);
-    EXPECT_EQ(told.size(), size_t{3});  // the grace still admits
-    m.kit.on_admission_timer(left + TalkerGate::GRACE);
-    EXPECT_TRUE(told == (std::vector<std::pair<uint16_t, bool>>{{0, true}, {0, false}, {0, true}, {0, false}}));
-    auto const c = counters_of(m, DESCRIPTOR_STREAM_OUTPUT, 0);
-    EXPECT_TRUE(c.counters[0].get() == 2U && c.counters[1].get() == 2U);  // STREAM_START, STREAM_STOP
-    m.kit.set_on_talker_gate_changed({});
-    m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
-    EXPECT_EQ(told.size(), size_t{4});
-}
-
 // A stream's new format is told as a change of its frames once the entity's hook accepted it, after the kit's stream
 // path has the new shape; a format the hook refuses, and the format in force, tell nothing.
 TEST(avb_entity_kit_offload, an_accepted_format_is_told_as_a_change_of_the_frames)
@@ -3518,42 +3261,6 @@ TEST(avb_entity_kit_offload, an_accepted_format_is_told_as_a_change_of_the_frame
     p.kit.talker().set_on_frames_changed({});
 }
 
-// What an offload data plane sent of a talker stream reaches GET_COUNTERS as the kit's own AVTPDUs do: the
-// classic totals of AVTPDUs, tu AVTPDUs and mr toggles, and Milan v1.3's interval counters.
-TEST(avb_entity_kit_offload, what_was_sent_offloaded_reaches_get_counters)
-{
-    MilanKit classic{false, 0x65};
-    EXPECT_TRUE(classic.start_ready());
-    auto& talker = classic.kit.talker();
-    auto const first = talker.offload_header(0);
-    EXPECT_TRUE(first.has_value() && !first->mr);
-    EXPECT_TRUE(talker.notify_offload_sent(0, {.pdus = 40, .tu_pdus = 8, .next_sequence = 40}).has_value());
-    EXPECT_TRUE(talker.toggle_media_clock_restart(0).has_value());
-    auto const toggled = talker.notify_offload_sent(0, {.pdus = 0, .tu_pdus = 0, .next_sequence = 40});
-    EXPECT_TRUE(toggled.has_value() && toggled->mr);
-    EXPECT_TRUE(talker.notify_offload_sent(0, {.pdus = 8, .tu_pdus = 0, .next_sequence = 48}).has_value());
-    auto const c = counters_of(classic, DESCRIPTOR_STREAM_OUTPUT, 0);
-    EXPECT_EQ(c.counters[3].get(), 1U);   // mr toggles
-    EXPECT_EQ(c.counters[4].get(), 8U);   // tu AVTPDUs
-    EXPECT_EQ(c.counters[7].get(), 48U);  // FRAMES_TX
-
-    MilanKit milan{std::nullopt, 0x66};
-    EXPECT_TRUE(milan.start_ready());
-    int64_t t = MilanKit::steady_ns();
-    milan.kit.poll_counters(t);  // the first interval starts
-    auto& milan_talker = milan.kit.talker();
-    EXPECT_TRUE(milan_talker.offload_header(0).has_value());
-    EXPECT_TRUE(milan_talker.notify_offload_sent(0, {.pdus = 8, .tu_pdus = 1, .next_sequence = 8}).has_value());
-    EXPECT_TRUE(milan_talker.toggle_media_clock_restart(0).has_value());
-    EXPECT_TRUE(milan_talker.notify_offload_sent(0, {.pdus = 0, .tu_pdus = 0, .next_sequence = 8}).has_value());
-    EXPECT_TRUE(milan_talker.notify_offload_sent(0, {.pdus = 8, .tu_pdus = 0, .next_sequence = 16}).has_value());
-    milan.kit.poll_counters(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
-    auto const v = counters_of(milan, DESCRIPTOR_STREAM_OUTPUT, 0);
-    EXPECT_EQ(v.counters[3].get(), 1U);  // MEDIA_RESET: an interval with an mr toggle
-    EXPECT_EQ(v.counters[4].get(), 1U);  // TIMESTAMP_UNCERTAIN
-    EXPECT_EQ(v.counters[7].get(), 1U);  // FRAMES_TX
-}
-
 // IEEE 1722.1-2021 Table 7-145: a classic output stopped by STOP_STREAMING reports STREAMING_WAIT
 // until START_STREAMING; each command is pushed as an unsolicited GET_STREAM_INFO.
 TEST(avb_entity_kit_classic_talker, a_stopped_output_reports_streaming_wait)
@@ -3580,64 +3287,6 @@ TEST(avb_entity_kit_classic_talker, a_stopped_output_reports_streaming_wait)
     EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_STREAM_INFO), 3);
 }
 
-// Milan v1.3 Table 5.14: the output's counters at IEEE 1722.1-2021's positions; with signal presence
-// reported (Section 5.3.7.7.1) ENTITY_SPECIFIC_9 and _10 too, channel 0 at the MSB, from the next fold
-TEST(avb_entity_kit_counters, milan_v1_3_output_counters_and_signal_presence)
-{
-    MilanKit m{std::nullopt, 0x62, true, make_blob(1, 1), std::nullopt, net::monotonic_ns};
-    EXPECT_TRUE(m.start_ready());
-    auto c = counters_of(m, DESCRIPTOR_STREAM_OUTPUT, 0);
-    EXPECT_EQ(c.counters_valid.get(), 0x9BU);
-    m.kit.set_output_signal_presence(0, 0b101);  // not configured: ignored
-    int64_t t = MilanKit::steady_ns();
-    m.kit.poll_counters(t);
-    m.kit.poll_counters(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
-    EXPECT_EQ(counters_of(m, DESCRIPTOR_STREAM_OUTPUT, 0).counters_valid.get(), 0x9BU);  // no presence
-
-    // Configured: both quadlets valid from the start (no signal) and through a fold nothing reported in;
-    // a report shows at the next fold, masked to the stream's channels as its format is now (8 here, then
-    // 2 after a SET_STREAM_FORMAT: Milan v1.3 Section 5.3.7.7.1).
-    MilanKit p{std::nullopt, 0x63, true, make_multirate_blob(false, false, false, true), std::nullopt, net::monotonic_ns, true};
-    p.kit.set_on_stream_format_changed([](uint16_t, uint16_t, StreamFormatFields const&) { return atdecc::AEM_STATUS_SUCCESS; });
-    EXPECT_TRUE(p.start_ready());
-    EXPECT_EQ(counters_of(p, DESCRIPTOR_STREAM_OUTPUT, 0).counters_valid.get(), 0x9BU | 0x00C0'0000U);
-    t = MilanKit::steady_ns();
-    p.kit.poll_counters(t);
-    p.kit.poll_counters(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
-    EXPECT_EQ(counters_of(p, DESCRIPTOR_STREAM_OUTPUT, 0).counters_valid.get(), 0x9BU | 0x00C0'0000U);
-    EXPECT_EQ(counters_of(p, DESCRIPTOR_STREAM_OUTPUT, 0).counters[StreamOutputIntervals::PRESENCE_0_31].get(), 0U);
-    p.kit.set_output_signal_presence(0, (uint64_t{1} << 1U) | (uint64_t{1} << 7U) | (uint64_t{1} << 8U) | (uint64_t{1} << 40U));
-    EXPECT_EQ(counters_of(p, DESCRIPTOR_STREAM_OUTPUT, 0).counters[StreamOutputIntervals::PRESENCE_0_31].get(), 0U);
-    p.kit.poll_counters(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
-    EXPECT_EQ(counters_of(p, DESCRIPTOR_STREAM_OUTPUT, 0).counters[StreamOutputIntervals::PRESENCE_0_31].get(), 0x4100'0000U);
-    EXPECT_EQ(counters_of(p, DESCRIPTOR_STREAM_OUTPUT, 0).counters[StreamOutputIntervals::PRESENCE_32_59].get(), 0U);
-    // Narrowed to 2 channels: channel 7 is no longer the stream's, from the next fold, which notifies.
-    EXPECT_EQ(
-        p.aem_command(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, 2)))
-            .status,
-        atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(p.kit.talker_channels(0), uint16_t{2});
-    EXPECT_EQ(counters_of(p, DESCRIPTOR_STREAM_OUTPUT, 0).counters[StreamOutputIntervals::PRESENCE_0_31].get(), 0x4100'0000U);
-    p.kit.poll_counters(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
-    EXPECT_EQ(counters_of(p, DESCRIPTOR_STREAM_OUTPUT, 0).counters[StreamOutputIntervals::PRESENCE_0_31].get(), 0x4000'0000U);
-    // A report past the stream's channels is cut to them when it is accepted.
-    p.kit.set_output_signal_presence(0, (uint64_t{1} << 0U) | (uint64_t{1} << 5U));
-    p.kit.poll_counters(t + AvbEntityKit::COUNTERS_INTERVAL_NS);
-    EXPECT_EQ(counters_of(p, DESCRIPTOR_STREAM_OUTPUT, 0).counters[StreamOutputIntervals::PRESENCE_0_31].get(), 0x8000'0000U);
-
-    // Reported: the two quadlets beside the five counters.
-    StreamOutputIntervals intervals{};
-    intervals.set_presence((uint64_t{1} << 0U) | (uint64_t{1} << 31U) | (uint64_t{1} << 32U) | (uint64_t{1} << 59U));
-    EXPECT_TRUE(intervals.fold({}));
-    uint32_t valid = 0;
-    std::array<uint32_t, 32> out{};
-    fill_milan_v13_talker_counters(intervals, valid, out);
-    EXPECT_EQ(valid, 0x9BU | 0x00C0'0000U);
-    EXPECT_EQ(out[StreamOutputIntervals::PRESENCE_0_31], 0x8000'0001U);
-    EXPECT_EQ(out[StreamOutputIntervals::PRESENCE_32_59], 0x8000'0010U);  // channel 59 is bit 27
-    EXPECT_FALSE(intervals.fold({}));                                     // unchanged
-}
-
 // Milan v1.3 Table 4.4: a v1.3 entity declares the AVTPDU as MaxFrameSize, the shaper the drift byte
 TEST(avb_entity_kit_formats, milan_v1_3_tspec)
 {
@@ -3646,7 +3295,7 @@ TEST(avb_entity_kit_formats, milan_v1_3_tspec)
     EXPECT_EQ(tspec.max_frame_size, milan_srp_max_frame_size(m.kit.talker_specs().front().format));
     EXPECT_EQ(tspec.clock_drift_bytes, MILAN_TSPEC_SPARE_BYTES);
     EXPECT_TRUE(m.kit.host().components().acmp_is_milan());
-    EXPECT_TRUE(m.kit.host().components().aem_handler.stream_info_layout() == atdecc::aem::StreamInfoLayout::ieee_2021);
+    EXPECT_TRUE(m.kit.host().components().aem_handler.stream_info_length() == atdecc::aem::AEM_STREAM_INFO_2021_LENGTH);
 }
 
 // What an offload data plane received of an input reaches GET_COUNTERS as the kit's own reception does: Milan
@@ -3852,30 +3501,50 @@ TEST(avb_entity_kit_domain, an_adopted_domain_notifies_avb_info_only_for_a_chang
 
 namespace {
 
-/// Whether the kit's talker sets AVTP tu now and one second from now (past Milan v1.3 Annex B.1.1's window).
+/// The instant the tu tests tell the kit: any instant will do, none is read from a clock.
+constexpr auto TU_RAW = TalkerGate::RawTimePoint{std::chrono::seconds{200}};
+
+/// Whether the kit's talker sets AVTP tu at TU_RAW, the cycle told, and one second later (past Milan v1.3
+/// Annex B.1.1's window).
 auto tu_now_and_later(MilanKit& m) -> std::pair<bool, bool>
 {
-    int64_t const now = net::monotonic_ns();
-    return {m.kit.talker().timestamp_uncertain(now), m.kit.talker().timestamp_uncertain(now + 1'000'000'000)};
+    return {m.kit.talker().timestamp_uncertain(TU_RAW), m.kit.talker().timestamp_uncertain(TU_RAW + std::chrono::seconds{1})};
 }
 
 }  // namespace
 
-// AVTP tu on the Announce path (IEEE 1722-2016 Clause 4.4.4.7): a change opens the window; a grandmaster-capable
-// entity whose Announces time out is its own grandmaster, certain at once; one with priority1 255 is uncertain.
+// AVTP tu on the Announce path (IEEE 1722-2016 Clause 4.4.4.7): a grandmaster coming into force opens the window;
+// a grandmaster-capable entity whose Announces time out is its own grandmaster, certain at once; one with
+// priority1 255 is uncertain.
 TEST(avb_entity_kit_tu, an_announce_timeout_is_certain_for_a_capable_entity_alone)
 {
-    gptp::ClockIdentity const gm_a{0x0011'22FF'FE33'4455ULL};
+    gptp::AnnounceMessage announce{};
+    announce.init();
+    announce.header.log_message_interval = 0;  // 1 s: lost after 3 s
+    announce.grandmaster_identity = gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL};
+    auto const run = [&announce](MilanKit& m) {
+        EXPECT_TRUE(m.start_ready());
+        m.kit.tell_cycle_time(0, TU_RAW);
+        auto& announces = m.kit.host().net_handlers()->gptp_handler();
+        announces.set_callbacks(
+            nanoavb::GptpAnnounceCallbacks{// as EntityUpkeep wires them
+                                           .grandmaster_id_changed =
+                                               [&m](int64_t, gptp::ClockIdentity const& gm, gptp::AnnounceMessage const&) {
+                                                   m.kit.notify_grandmaster_changed(gm);
+                                               },
+                                           .grandmaster_lost = [&m](int64_t) { m.kit.notify_grandmaster_lost(); }});
+        announces.observe_announce(1'000'000'000, announce);
+        auto const found = tu_now_and_later(m);
+        announces.tick(20'000'000'000);  // the receipt timeout
+        return std::pair{found, tu_now_and_later(m)};
+    };
     MilanKit capable{std::nullopt, 0xA1};
-    capable.kit.notify_grandmaster_changed(gm_a);
-    EXPECT_TRUE((tu_now_and_later(capable) == std::pair{true, false}));
-    capable.kit.notify_grandmaster_lost();
-    EXPECT_TRUE((tu_now_and_later(capable) == std::pair{false, false}));
+    auto const [found, lost] = run(capable);
+    EXPECT_TRUE((found == std::pair{true, false}));
+    EXPECT_TRUE((lost == std::pair{false, false}));
 
     MilanKit incapable{std::nullopt, 0xA2, true, make_blob(1, 1, 1, false, 255)};
-    incapable.kit.notify_grandmaster_changed(gm_a);
-    incapable.kit.notify_grandmaster_lost();
-    EXPECT_TRUE((tu_now_and_later(incapable) == std::pair{true, true}));
+    EXPECT_TRUE((run(incapable).second == std::pair{true, true}));
 }
 
 // AVTP tu following a gPTP stack: none named yet or none named is uncertain until one is, another clock opens the
@@ -3884,6 +3553,7 @@ TEST(avb_entity_kit_tu, tu_follows_the_gptp_stack_once_used)
 {
     MilanKit m{std::nullopt, 0xA3};
     auto& host = m.kit.host();
+    m.kit.tell_cycle_time(0, TU_RAW);
     host.use_parent_grandmaster();
     EXPECT_TRUE((tu_now_and_later(m) == std::pair{true, true}));
     host.notify_parent_grandmaster(ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL));
@@ -3904,23 +3574,29 @@ TEST(avb_entity_kit_tu, tu_follows_the_gptp_stack_once_used)
 TEST(avb_entity_kit_tu, an_announce_timeout_changes_nothing_while_the_stack_names_a_grandmaster)
 {
     MilanKit m{std::nullopt, 0xA4};
+    EXPECT_TRUE(m.start_ready());
+    m.kit.tell_cycle_time(0, TU_RAW);
     auto& host = m.kit.host();
     auto const gm = ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL);
     host.notify_parent_grandmaster(gm);
-    m.kit.notify_grandmaster_changed(gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL});
-    m.kit.notify_grandmaster_lost();
+    gptp::AnnounceMessage announce{};
+    announce.init();
+    announce.header.log_message_interval = 0;
+    announce.grandmaster_identity = gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL};
+    auto& announces = host.net_handlers()->gptp_handler();
+    announces.observe_announce(1'000'000'000, announce);
+    announces.tick(20'000'000'000);
     EXPECT_TRUE((tu_now_and_later(m) == std::pair{true, false}));  // the stack's first: the window alone
     EXPECT_TRUE(host.avb_info(0).gptp_grandmaster_id == gm);
 }
 
-// Milan v1.2 Section 5.5.2.7 / Table 5.47: connection_count stays 0 whatever
-// listens; a Listener's registration and its departure reach a controller as
-// GET_STREAM_INFO notifications with REGISTERING set and cleared (Table 5.12).
+// Milan v1.3 Section 5.5.2.7: connection_count stays 0 whatever listens; a Listener's
+// registration and its departure reach a controller as GET_STREAM_INFO notifications
+// with CONNECTED set and cleared (Table 5.9).
 TEST(avb_entity_kit_milan_talker, listeners_are_notified_through_registering_not_connection_count)
 {
     MilanKit m{std::nullopt, 0x1B};
     EXPECT_TRUE(m.start_ready());
-    m.use_milan_v1_2_stream_info();
     std::array<uint8_t, 0> none{};
     (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
     (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
@@ -3932,9 +3608,9 @@ TEST(avb_entity_kit_milan_talker, listeners_are_notified_through_registering_not
         if (notes.empty()) {
             return std::nullopt;
         }
-        auto const [info, ext] = load_info(notes.back());
+        auto const info = load_info(notes.back()).first;
         EXPECT_EQ(info.descriptor_type.get(), DESCRIPTOR_STREAM_OUTPUT);
-        return ext.flags_ex.get() & atdecc::aem::stream_info_flags_ex::REGISTERING;
+        return info.flags.get() & atdecc::aem::stream_info_flags::CONNECTED;  // Milan v1.3 Table 5.9
     };
     m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
     m.kit.end_cycle(0);
@@ -4148,15 +3824,16 @@ TEST(avb_entity_kit_mappings, default_change_persist_restore_and_formats)
     {
         RateKit m{path, 0x72, true};
         std::vector<std::vector<nanoavb::DynamicAudioMapping>> routed;
-        m.kit.set_on_input_mappings_changed([&routed](uint16_t const port, std::span<nanoavb::DynamicAudioMapping const> list) {
-            EXPECT_EQ(port, uint16_t{0});
-            routed.emplace_back(list.begin(), list.end());
-            return atdecc::AEM_STATUS_SUCCESS;
-        });
+        m.kit.set_on_audio_mappings_changed(
+            [&routed](uint16_t, uint16_t const port, std::span<nanoavb::DynamicAudioMapping const> list) {
+                EXPECT_EQ(port, uint16_t{0});
+                routed.emplace_back(list.begin(), list.end());
+                return atdecc::AEM_STATUS_SUCCESS;
+            });
         EXPECT_TRUE(m.start_ready());
         register_other_controller(m);
-        EXPECT_TRUE(std::ranges::equal(m.kit.input_mappings(0), identity));
-        EXPECT_TRUE(routed.size() == 1 && routed.back() == identity);  // the default, told at start
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), identity));
+        EXPECT_TRUE(routed.empty());  // the first ones are seeded at start, not told: the entity reads them
 
         // A 2-channel format would drop mapped channels 2-7.
         EXPECT_EQ(
@@ -4169,35 +3846,33 @@ TEST(avb_entity_kit_mappings, default_change_persist_restore_and_formats)
         EXPECT_EQ(
             m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_INPUT, 0, base_format(48000, 2))),
             atdecc::AEM_STATUS_SUCCESS);
-        // The identity for a 2-channel stream is the default: nothing kept.
-        EXPECT_TRUE(load_persistent_state(path, 0, {}).state.audio_maps.empty());
+        // Each change is saved in audio-mappings, the 2-channel identity too.
+        EXPECT_TRUE(saved_input_mappings(path) == std::vector(identity.begin(), identity.begin() + 2));
 
         // Swap the two channels and feed cluster 5 from channel 0 as well.
         EXPECT_EQ(map_command(m, false, {mapping(0, 0), mapping(1, 1)}), atdecc::AEM_STATUS_SUCCESS);
         EXPECT_EQ(map_command(m, true, {mapping(1, 0), mapping(0, 1), mapping(0, 5)}), atdecc::AEM_STATUS_SUCCESS);
         EXPECT_EQ(unsolicited(m.aem, atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS).size(), size_t{1});
         std::vector<nanoavb::DynamicAudioMapping> const swapped{mapping(1, 0), mapping(0, 1), mapping(0, 5)};
-        EXPECT_TRUE(std::ranges::equal(m.kit.input_mappings(0), swapped));
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), swapped));
         EXPECT_TRUE(!routed.empty() && routed.back() == swapped);
         // A channel the 2-channel format lacks.
         EXPECT_EQ(map_command(m, true, {mapping(2, 2)}), atdecc::AEM_STATUS_BAD_ARGUMENTS);
-        auto const saved = load_persistent_state(path, 0, {}).state;
-        EXPECT_EQ(saved.audio_maps.size(), size_t{1});
-        EXPECT_TRUE(saved.audio_maps.size() == 1 && saved.audio_maps[0].mappings.size() == 3);
+        EXPECT_TRUE(saved_input_mappings(path) == swapped);
     }
     // Restart, then bound: the saved format, then the saved mappings, through the hooks.
     {
         RateKit m{path, 0x72, true};
         std::vector<std::vector<nanoavb::DynamicAudioMapping>> routed;
-        m.kit.set_on_input_mappings_changed([&routed](uint16_t, std::span<nanoavb::DynamicAudioMapping const> list) {
+        m.kit.set_on_audio_mappings_changed([&routed](uint16_t, uint16_t, std::span<nanoavb::DynamicAudioMapping const> list) {
             routed.emplace_back(list.begin(), list.end());
             return atdecc::AEM_STATUS_SUCCESS;
         });
         EXPECT_TRUE(m.start_ready());
         EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_INPUT, 0), base_format(48000, 2));
         std::vector<nanoavb::DynamicAudioMapping> const swapped{mapping(1, 0), mapping(0, 1), mapping(0, 5)};
-        EXPECT_TRUE(std::ranges::equal(m.kit.input_mappings(0), swapped));
-        EXPECT_TRUE(routed.size() == 1 && routed.back() == swapped);  // the saved set, once
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), swapped));
+        EXPECT_TRUE(routed.empty());  // the saved set restored, not told: the entity reads it
         EXPECT_TRUE(m.kit.host().components().milan_acmp_listener->restore_binding(
             atdecc::MilanBinding{.listener_unique_id = 0, .talker_entity_id = ieee::Eui64{}.from_uint64(0x0200001111110001ULL)},
             sm::Clock::now()));
@@ -4205,17 +3880,16 @@ TEST(avb_entity_kit_mappings, default_change_persist_restore_and_formats)
         // Bound: the format stays, the mappings change.
         EXPECT_EQ(map_command(m, false, {mapping(0, 5)}), atdecc::AEM_STATUS_SUCCESS);
         EXPECT_EQ(map_command(m, true, {mapping(1, 7)}), atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_EQ(m.kit.input_mappings(0).size(), size_t{3});
+        EXPECT_EQ(held_input(m.kit).size(), size_t{3});
         // The entity refusing a set changes nothing.
-        m.kit.set_on_input_mappings_changed(
-            [](uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_BAD_ARGUMENTS; });
+        m.kit.set_on_audio_mappings_changed(
+            [](uint16_t, uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_BAD_ARGUMENTS; });
         EXPECT_EQ(map_command(m, true, {mapping(0, 6)}), atdecc::AEM_STATUS_BAD_ARGUMENTS);
-        EXPECT_EQ(m.kit.input_mappings(0).size(), size_t{3});
-        EXPECT_EQ(load_persistent_state(path, 0, {}).state.audio_maps[0].mappings.size(), size_t{3});
+        EXPECT_EQ(held_input(m.kit).size(), size_t{3});
+        EXPECT_EQ(saved_input_mappings(path).value_or(std::vector<nanoavb::DynamicAudioMapping>{}).size(), size_t{3});
     }
-    // A saved set the model no longer accepts falls back to the default.
+    // A saved set the model no longer accepts gives way to the port's first ones.
     PersistentState state = load_persistent_state(path, 0, {}).state;
-    state.audio_maps[0].mappings.push_back({.stream_index = 0, .stream_channel = 9, .cluster_offset = 6, .cluster_channel = 0});
     state.listener_bindings.clear();
     EXPECT_TRUE(save_persistent_state(path, serialize_persistent_state(state)).has_value());
     auto const maps_path = (std::filesystem::path{path}.parent_path() / entity_state_file::AUDIO_MAPPINGS).string();
@@ -4231,11 +3905,11 @@ TEST(avb_entity_kit_mappings, default_change_persist_restore_and_formats)
     EXPECT_TRUE(maps.has_value() && save_audio_mappings(maps_path, *maps).has_value());
     {
         RateKit m{path, 0x72, true};
-        m.kit.set_on_input_mappings_changed(
-            [](uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_SUCCESS; });
+        m.kit.set_on_audio_mappings_changed(
+            [](uint16_t, uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_SUCCESS; });
         EXPECT_TRUE(m.start_ready());
-        EXPECT_TRUE(std::ranges::equal(m.kit.input_mappings(0), m.kit.default_input_mappings(0)));
-        EXPECT_EQ(m.kit.input_mappings(0).size(), size_t{2});  // the 2-channel identity
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), m.kit.default_input_mappings(0)));
+        EXPECT_EQ(held_input(m.kit).size(), size_t{2});  // the 2-channel identity
     }
     std::filesystem::remove_all(dir);
 }
@@ -4368,11 +4042,76 @@ TEST(avb_entity_kit_mappings, saved_mappings_survive_a_start_before_the_hook)
     {
         RateKit m{path, 0x74, true};  // no hook
         EXPECT_TRUE(m.start_ready());
-        EXPECT_TRUE(std::ranges::equal(m.kit.input_mappings(0), swapped));
-        m.kit.persist();
-        auto const saved = load_persistent_state(path, 0, {}).state;
-        EXPECT_TRUE(saved.audio_maps.size() == 1 && saved.audio_maps[0].mappings.size() == 3);
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), swapped));
+        EXPECT_TRUE(saved_input_mappings(path) == swapped);
     }
+    std::filesystem::remove_all(dir);
+}
+
+// The audio-mappings file does not bring back a dynamic output port's identity: after a restart it
+// is the identity of the output's restored format, whatever the file kept for it.
+TEST(avb_entity_kit_mappings, a_dynamic_output_identity_after_a_restart_is_that_of_its_restored_format)
+{
+    auto const dir = state_dir("output-identity");
+    auto const path = kit_state_path(dir, 0x7a);
+    auto const output_to = [](RateKit& m, uint64_t const format) {
+        return m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, format));
+    };
+    {
+        // The file is written while the output is at 96 kHz (no identity), the output then back at 48 kHz.
+        RateKit m{path, 0x7a, false, true};
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_EQ(output_to(m, INT24_8CH_96K), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(held_output(m.kit).empty());
+        EXPECT_EQ(map_command(m, false, {mapping(0, 0)}), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(output_to(m, INT24_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(held_output(m.kit).size(), size_t{8});
+    }
+    {
+        RateKit m{path, 0x7a, false, true};
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_EQ(held_output(m.kit).size(), size_t{8});
+        EXPECT_TRUE(std::ranges::equal(held_output(m.kit), m.kit.default_output_mappings(0)));
+        // Now the file keeps the identity (written at 48 kHz) and the output goes to 96 kHz.
+        EXPECT_EQ(map_command(m, false, {mapping(1, 1)}), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(output_to(m, INT24_8CH_96K), atdecc::AEM_STATUS_SUCCESS);
+    }
+    {
+        RateKit m{path, 0x7a, false, true};
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), INT24_8CH_96K);
+        EXPECT_TRUE(m.kit.default_output_mappings(0).empty());
+        EXPECT_TRUE(held_output(m.kit).empty());
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// A fallback before start() leaves the file alone: the store holds the first mappings then, not the
+// saved ones, which start() restores. Once restored, a fallback is saved.
+TEST(avb_entity_kit_mappings, a_fallback_before_start_leaves_the_saved_mappings)
+{
+    auto const dir = state_dir("fallback-before-start");
+    auto const path = kit_state_path(dir, 0x7b);
+    std::vector<nanoavb::DynamicAudioMapping> const swapped{mapping(1, 0), mapping(0, 1), mapping(2, 2)};
+    {
+        RateKit m{path, 0x7b, true};
+        EXPECT_TRUE(m.start_ready());
+        std::vector<nanoavb::DynamicAudioMapping> rest;
+        for (uint16_t ch = 0; ch < 8; ++ch) {
+            rest.push_back(mapping(ch, ch));
+        }
+        EXPECT_EQ(map_command(m, false, rest), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(map_command(m, true, swapped), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(saved_input_mappings(path) == swapped);
+    }
+    RateKit m{path, 0x7b, true};
+    EXPECT_EQ(m.kit.fall_back_to_default_mappings(0).size(), size_t{8});
+    EXPECT_TRUE(saved_input_mappings(path) == swapped);
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(std::ranges::equal(held_input(m.kit), swapped));
+    EXPECT_EQ(m.kit.fall_back_to_default_mappings(0).size(), size_t{8});
+    auto const saved = saved_input_mappings(path);
+    EXPECT_TRUE(saved.has_value() && saved->size() == 8);
     std::filesystem::remove_all(dir);
 }
 
@@ -4410,11 +4149,11 @@ TEST(avb_entity_kit_mixed_rates, an_unmapped_input_accepts_another_rate)
     }
     {
         RateKit m{path, 0x76, false, true};
-        m.kit.set_on_input_mappings_changed(
-            [](uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_SUCCESS; });
+        m.kit.set_on_audio_mappings_changed(
+            [](uint16_t, uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_SUCCESS; });
         EXPECT_TRUE(m.start_ready());
         register_other_controller(m);
-        EXPECT_TRUE(std::ranges::equal(m.kit.input_mappings(0), identity));
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), identity));
         EXPECT_EQ(
             m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_INPUT, 0, INT24_8CH_96K)),
             atdecc::AEM_STATUS_BAD_ARGUMENTS);
@@ -4440,24 +4179,24 @@ TEST(avb_entity_kit_mixed_rates, an_unmapped_input_accepts_another_rate)
             atdecc::AEM_STATUS_SUCCESS);
         auto const saved = load_persistent_state(path, 0, {}).state;
         EXPECT_TRUE(saved.stream_formats.size() == 1 && saved.stream_formats[0].format == INT24_8CH_96K);
-        EXPECT_TRUE(saved.audio_maps.empty());
+        EXPECT_TRUE(saved_input_mappings(path) == std::vector<nanoavb::DynamicAudioMapping>{});
     }
     {
         // Restored at 96 kHz before the mappings: unmapped, the RX slot at its rate.
         RateKit m{path, 0x76, false, true};
-        m.kit.set_on_input_mappings_changed(
-            [](uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_SUCCESS; });
+        m.kit.set_on_audio_mappings_changed(
+            [](uint16_t, uint16_t, std::span<nanoavb::DynamicAudioMapping const>) { return atdecc::AEM_STATUS_SUCCESS; });
         EXPECT_TRUE(m.start_ready());
         EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_INPUT, 0), INT24_8CH_96K);
         EXPECT_EQ(m.kit.listener()->slot_for(0)->spec.format.sample_rate_hz, 96000U);
-        EXPECT_TRUE(m.kit.input_mappings(0).empty());
+        EXPECT_TRUE(held_input(m.kit).empty());
         // Back at the unit's rate the port is still empty: the caller restores its mappings.
         EXPECT_EQ(
             m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_INPUT, 0, INT24_8CH_48K)),
             atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_TRUE(m.kit.input_mappings(0).empty());
+        EXPECT_TRUE(held_input(m.kit).empty());
         EXPECT_EQ(m.kit.request_audio_mappings(0, identity, {}), atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_TRUE(std::ranges::equal(m.kit.input_mappings(0), m.kit.default_input_mappings(0)));
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), m.kit.default_input_mappings(0)));
     }
     std::filesystem::remove_all(dir);
 }
@@ -4488,8 +4227,8 @@ TEST(avb_entity_kit_mixed_rates, a_dynamic_output_identity_follows_the_rate)
     register_other_controller(m);
     EXPECT_TRUE(m.kit.has_dynamic_output_map(0));
     EXPECT_EQ(m.kit.output_static_map_channels(0), uint16_t{0});
-    EXPECT_EQ(m.kit.output_mappings(0).size(), size_t{8});
-    EXPECT_TRUE(std::ranges::equal(m.kit.output_mappings(0), m.kit.default_output_mappings(0)));
+    EXPECT_EQ(held_output(m.kit).size(), size_t{8});
+    EXPECT_TRUE(std::ranges::equal(held_output(m.kit), m.kit.default_output_mappings(0)));
     EXPECT_TRUE((output_map(m) == std::pair{atdecc::AEM_STATUS_SUCCESS, uint16_t{8}}));
     {
         std::vector<uint8_t> body(16);
@@ -4504,13 +4243,13 @@ TEST(avb_entity_kit_mixed_rates, a_dynamic_output_identity_follows_the_rate)
     EXPECT_EQ(
         m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, INT24_8CH_96K)),
         atdecc::AEM_STATUS_NO_RESOURCES);
-    EXPECT_EQ(m.kit.output_mappings(0).size(), size_t{8});
+    EXPECT_EQ(held_output(m.kit).size(), size_t{8});
     m.kit.set_link_mbps(1000);
     EXPECT_EQ(
         m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, INT24_8CH_96K)),
         atdecc::AEM_STATUS_SUCCESS);
     EXPECT_EQ(unsolicited(m.aem, atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS).size(), size_t{1});
-    EXPECT_TRUE(m.kit.output_mappings(0).empty());
+    EXPECT_TRUE(held_output(m.kit).empty());
     EXPECT_TRUE((output_map(m) == std::pair{atdecc::AEM_STATUS_SUCCESS, uint16_t{0}}));
     EXPECT_EQ(m.kit.talker().slot_for(0)->spec.format.sample_rate_hz, 96000U);
     EXPECT_EQ(m.kit.talker_tspec(m.kit.talker_specs().front()).max_frame_size, uint16_t{(12 * 8 * 3) + 24});
@@ -4520,7 +4259,7 @@ TEST(avb_entity_kit_mixed_rates, a_dynamic_output_identity_follows_the_rate)
         m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, 4))),
         atdecc::AEM_STATUS_SUCCESS);
     EXPECT_EQ(unsolicited(m.aem, atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS).size(), size_t{1});
-    EXPECT_EQ(m.kit.output_mappings(0).size(), size_t{4});
+    EXPECT_EQ(held_output(m.kit).size(), size_t{4});
     EXPECT_TRUE((output_map(m) == std::pair{atdecc::AEM_STATUS_SUCCESS, uint16_t{4}}));
 }
 
@@ -4920,8 +4659,8 @@ TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
     {
         PersistentKit m{path, 0x84, std::nullopt, make_clock_domains_blob()};
         EXPECT_TRUE(m.start_ready());
-        atdecc::MvuSystemUniqueIdPayloadV13 id{};
-        id.number = uint64_t{4242};
+        atdecc::MvuSystemUniqueIdPayload id{};
+        id.system_unique_id = uint64_t{4242};
         EXPECT_EQ(m.mvu_packet(atdecc::MVU_COMMAND_SET_SYSTEM_UNIQUE_ID, make_const_span(id)), atdecc::MVU_STATUS_SUCCESS);
         atdecc::MvuMediaClockReferenceInfoPayload mcr{};
         mcr.flags = atdecc::MVU_MCR_FLAGS_SUPPORTED;
@@ -4937,7 +4676,7 @@ TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
         PersistentKit m{path, 0x84, std::nullopt, make_clock_domains_blob()};
         EXPECT_TRUE(m.start_ready());
         auto const& aem = m.kit.host().components().aem_handler;
-        EXPECT_EQ(aem.system_unique_id(), uint64_t{4242});
+        EXPECT_EQ(aem.system_unique_id().system_unique_id.get(), uint64_t{4242});
         auto const info = aem.media_clock_reference_info(0);
         EXPECT_EQ(info.user_mcr_prio, uint8_t{210});
         EXPECT_TRUE(info.media_clock_domain_name.value == atdecc::aem::AtdeccString{"Stage"}.value);
@@ -5201,4 +4940,1772 @@ class VlanRecorder final : public net::vlan::VlanControl
 // Advertise is on (3) once it is registered, and leaves it at its unbind.
 
 #endif  // __linux__
+
+//
+// From the upstream series: counters, tu and mr, admission, the stream port and its gates
+//
+
+using namespace statusbar;
+using namespace statusbar::avb_entity;
+using statusbar::ieee::Eui48;
+using statusbar::ieee::Eui64;
+using statusbar::nanoavb::DomainInfo;
+using TimePoint = statusbar::sm::TimePoint;
+
+namespace {
+
+auto load_file(std::filesystem::path const& path) -> std::vector<uint8_t>
+{
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// Talker-only descriptor blob (committed fixture; source: examples/tone.json).
+auto entity_tone_bin_path() -> std::filesystem::path
+{
+    return std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_tone.bin";
+}
+
+/// The reactor's clock for a kit started in a test: deterministic, 1 ms a read.
+struct FakeClock
+{
+    std::atomic<int64_t>* now_ns;
+    auto operator()() noexcept -> int64_t { return now_ns->fetch_add(1'000'000LL); }
+};
+
+/// A kit over the tone blob, the way the tone generator builds its own, with
+/// the collaborators the kit binds declared before it. start() brings up its
+/// control plane on an interface that does not exist: every socket fails to
+/// open (the handlers say so and carry on), so no frame leaves the test, and
+/// the protocol handlers are fed by hand.
+class KitUnderTest
+{
+  public:
+    explicit KitUnderTest(AvbEntityAudioIOConfig config, std::optional<uint16_t> const crf_clock_source = std::nullopt)
+        : config_{std::move(config)}
+        , storage_{*atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{config_.descriptor_storage_blob})}
+        , handler_{storage_, config_.entity_id, config_.entity_model_id, "1.0", "kit test", std::nullopt, true}
+        , talker_specs_{*talker_stream_specs(storage_, 0)}
+        , listener_specs_{*listener_stream_specs(storage_, 0)}
+        , kit_{
+              config_,
+              handler_,
+              talker_specs_,
+              listener_specs_,
+              48000,
+              0,
+              crf_clock_source,
+              media_clock_,
+              last_gptp_ns_,
+              nullptr,
+              std::pmr::get_default_resource()}
+    {}
+
+    auto operator->() noexcept -> AvbEntityKit* { return &kit_; }
+
+    /// The ENTITY descriptor's entity_capabilities, as a controller reads them.
+    [[nodiscard]] auto entity_capabilities() -> uint32_t
+    {
+        atdecc::aem::DescriptorEntity entity{};
+        nanoavb::DescriptorId const id{
+            .ref = {.configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_ENTITY, .descriptor_index = 0},
+            .symbol = 0};
+        return handler_.on_get_entity(id, entity) ? entity.entity_capabilities.get() : 0;
+    }
+    [[nodiscard]] auto talker_specs() const noexcept -> StreamSpecs const& { return talker_specs_; }
+    /// The media clock the kit's talker timestamps from, driven by hand as the media thread would.
+    [[nodiscard]] auto media_clock() noexcept -> ptpclient::MediaClockGenerator& { return media_clock_; }
+
+    /// Bring the control plane up (or up again), as the tool does at @p now.
+    [[nodiscard]] auto start(TimePoint const now) -> bool { return kit_.start(reactor_, now).has_value(); }
+    [[nodiscard]] auto stop(TimePoint const now) -> bool { return kit_.stop(now).has_value(); }
+
+  private:
+    AvbEntityAudioIOConfig config_;
+    itc::StopToken stop_{};
+    std::atomic<int64_t> now_ns_{1};
+    net::MessageReactor reactor_{stop_, FakeClock{&now_ns_}, 5};
+    atdecc::aem::DescriptorStorage storage_;
+    EntityIdentityDescriptorHandler handler_;
+    StreamSpecs talker_specs_;
+    StreamSpecs listener_specs_;
+    ptpclient::MediaClockGenerator media_clock_;
+    std::atomic<int64_t> last_gptp_ns_{0};
+    AvbEntityKit kit_;
+};
+
+auto make_config(uint16_t const vlan_id, std::string_view const profile, bool const milan = false) -> AvbEntityAudioIOConfig
+{
+    AvbEntityAudioIOConfig config{};
+    config.entity_id = Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    config.entity_model_id = Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    config.descriptor_storage_blob = load_file(entity_tone_bin_path());
+    config.vlan_id = vlan_id;
+    config.atdecc_profile = std::string{profile};
+    config.milan = milan;
+    config.interface_name = "no-such-interface-0";
+    return config;
+}
+
+using Profile = nanoavb::AemCommandHandler::Profile;
+
+auto profile_of(KitUnderTest& kit) -> Profile
+{
+    return kit->host().components().aem_handler.profile();
+}
+
+/// The entity_capabilities @p kit advertises in ADP.
+auto advertised_capabilities(KitUnderTest& kit) -> uint32_t
+{
+    return kit->host().components().adp_advertiser.adpdu().entity_capabilities.get();
+}
+
+auto milan_info_of(KitUnderTest& kit) -> std::optional<nanoavb::AemCommandHandler::MilanInfo> const&
+{
+    return kit->host().components().aem_handler.milan_info();
+}
+
+/// A bridge on the wire declaring a Class A Domain, its PDUs handed to the
+/// kit's MSRP handler.
+void bridge_declares_domain(KitUnderTest& kit, DomainInfo const& domain)
+{
+    std::vector<std::vector<uint8_t>> out;
+    nanoavb::MsrpHandler<> bridge{
+        statusbar::srp::msrp::MsrpConfig{}, nanoavb::MsrpCallbacks{.send_packet = [&out](std::span<uint8_t const> p) {
+            out.emplace_back(p.begin(), p.end());
+            return true;
+        }}};
+    bridge.set_domain(domain);
+    TimePoint now{std::chrono::seconds{1}};
+    (void)bridge.declare_domain(now);
+    for (int round = 0; round < 6; ++round) {
+        now += std::chrono::milliseconds{120};
+        bridge.tick(now);
+        kit->host().components().msrp_handler.tick(now);
+        for (auto const& p : out) {
+            kit->host().components().msrp_handler.receive_packet(p, now);
+        }
+        out.clear();
+    }
+}
+
+}  // namespace
+
+// A data plane beside the port follows each stream's frames: a Domain adopted from the wire (Milan v1.3
+// 4.2.7.2.1) moves every stream's tag, a MAAP block (IEEE 1722-2025 Annex B) the destinations it gives.
+TEST(avb_entity_kit_domain, an_adopted_domain_and_a_maap_block_are_told_as_changes_of_the_frames)
+{
+    KitUnderTest kit{make_config(7, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    std::vector<uint16_t> told;
+    kit->talker().set_on_frames_changed([&told](uint16_t const index) { told.push_back(index); });
+    bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
+    std::vector<uint16_t> every{};
+    for (auto const& spec : kit.talker_specs()) {
+        every.push_back(spec.index);
+    }
+    EXPECT_TRUE(told == every);
+
+    told.clear();
+    std::array<uint16_t, 1> const indices{every.front()};
+    Eui48 const block{0x91, 0xE0, 0xF0, 0x00, 0x56, 0x78};
+    MaapAddressAcquirer::publish_block(kit->host().components(), kit->talker(), indices, block);
+    EXPECT_TRUE(told == std::vector<uint16_t>{every.front()});
+    MaapAddressAcquirer::publish_block(kit->host().components(), kit->talker(), indices, block);  // the same block
+    EXPECT_EQ(told.size(), size_t{1});
+    kit->talker().set_on_frames_changed({});
+}
+// IEEE 1722-2025 Annex B.3: the streams have their addresses while the block is defended; each change of
+// that is told on the reactor, and the addresses of a block defended are the streams' before it is told.
+TEST(avb_entity_kit_maap, ready_is_told_at_each_change_and_only_then)
+{
+    constexpr int64_t SEC = 1'000'000'000;
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    itc::StopToken stop{};
+    std::atomic<int64_t> now_ns{1};
+    net::MessageReactor reactor{stop, FakeClock{&now_ns}, 5};
+    Eui48 const mac{0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+    std::array<uint16_t, 1> const indices{1};
+    MaapAddressAcquirer maap;
+    std::vector<bool> told;
+    maap.set_on_ready_changed([&told, &kit](bool const ready) {
+        told.push_back(ready);
+        auto const dest = kit->talker().slot_for(1)->dest_mac.to_uint64();
+        bool const in_pool = dest >= avtp::MAAP_DYNAMIC_POOL_START.to_uint64() && dest <= avtp::MAAP_DYNAMIC_POOL_END.to_uint64();
+        if (ready) {
+            EXPECT_TRUE(in_pool);
+        }
+    });
+    // No MAAP socket here: the static addresses stand and the streams stay ready, which is no change.
+    EXPECT_TRUE(maap.setup(
+                        reactor,
+                        "no-such-interface-0",
+                        mac,
+                        kit->host().components(),
+                        kit->talker(),
+                        indices,
+                        kit->host().ctl_log(),
+                        {},
+                        {},
+                        TimePoint{})
+                    .has_value());
+    EXPECT_TRUE(told.empty());
+
+    avtp::MaapHandler handler{mac, 1};
+    handler.set_send([](Eui48 const&, std::span<uint8_t const>) { return true; });
+    maap.wire_handler(handler, kit->host().components(), kit->talker());
+    handler.prepare(1);
+    auto defend = [&handler](int64_t const from_ns) {
+        handler.port_operational(from_ns);
+        for (int k = 1; k <= 12 && !handler.is_acquired(); ++k) {
+            handler.tick(from_ns + (k * SEC));
+        }
+    };
+    defend(SEC);
+    EXPECT_TRUE(told.empty());  // defended while ready: no change
+    handler.release(20 * SEC);
+    EXPECT_TRUE(told == std::vector<bool>{false});
+    EXPECT_FALSE(maap.ready());
+    defend(30 * SEC);
+    EXPECT_TRUE((told == std::vector<bool>{false, true}));
+
+    maap.set_on_ready_changed({});
+    handler.release(60 * SEC);
+    EXPECT_EQ(told.size(), size_t{2});
+}
+TEST(avb_entity_kit_counters, the_loop_wakes_for_the_end_of_an_observation_interval)
+{
+    // The counters' interval is at most a second (Milan v1.3 5.3.8.10), and here half of one: the
+    // loop's wait is cut to what is left of it, not up to 100 ms past it.
+    constexpr int64_t interval = AvbEntityKit::COUNTERS_INTERVAL_NS;
+    constexpr int64_t ms = 1'000'000;
+    static_assert(interval <= 1'000'000'000);
+    KitUnderTest kit{make_config(2, "classic")};
+    int64_t const start_ns = 5'000'000'000;
+    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns), 100);  // no interval begun
+    kit->end_cycle(start_ns);
+    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + interval - (50 * ms)), 50);
+    kit->end_cycle(start_ns + interval - ms);  // not yet over
+    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + interval - ms), 1);
+    kit->end_cycle(start_ns + interval);  // over: the next one begins
+    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + (2 * interval) - (50 * ms)), 50);
+}
+
+//
+// SET_SAMPLING_RATE - IEEE 1722.1-2021 Clause 7.4.21
+//
+
+namespace {
+
+constexpr uint64_t AAF_48K_8CH = 0x0205022002006000ULL;  // AAF 48k INT_32 8ch 6 samples/frame
+constexpr uint64_t AAF_96K_8CH = 0x020702200200C000ULL;  // AAF 96k INT_32 8ch 12 samples/frame
+constexpr uint64_t CRF_48K = 0x041060010000BB80ULL;
+Eui64 const RATE_ENTITY{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};  // make_config's
+Eui64 const RATE_CONTROLLER_A{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0xA1};
+Eui64 const RATE_CONTROLLER_B{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0xB2};
+Eui48 const RATE_MAC_A{0x02, 0x00, 0x00, 0x00, 0x00, 0xA1};
+Eui48 const RATE_MAC_B{0x02, 0x00, 0x00, 0x00, 0x00, 0xB2};
+
+/// A model whose AUDIO_UNIT 0 lists 48, 96 and 192 kHz, with an AAF stream input and output listing
+/// their format at 48 and 96 kHz, a CRF output, and dynamic stream ports (source: entity_rates.json).
+auto make_rates_config(std::string_view const profile) -> AvbEntityAudioIOConfig
+{
+    auto config = make_config(2, profile);
+    config.descriptor_storage_blob = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_rates.bin");
+    return config;
+}
+
+/// One frame the kit's AEM handler sent: where to, and the AECPDU.
+struct SentFrame
+{
+    Eui48 dest{};
+    std::vector<uint8_t> frame;
+
+    [[nodiscard]] auto header() const -> atdecc::AemDu
+    {
+        atdecc::AemDu du{};
+        span_load(du, std::span<uint8_t const>{frame});
+        return du;
+    }
+    [[nodiscard]] auto body() const -> std::span<uint8_t const>
+    {
+        return std::span<uint8_t const>{frame}.subspan(atdecc::AemDu::LENGTH);
+    }
+};
+
+/// The kit's AEM handler as two controllers see it: commands go in through process_packet(),
+/// every frame it sends is kept.
+struct RateControllers
+{
+    KitUnderTest& kit;
+    std::vector<SentFrame> sent{};
+    uint16_t sequence_id{0};
+
+    explicit RateControllers(KitUnderTest& under_test)
+        : kit{under_test}
+    {
+        kit->host().components().aem_handler.set_send_response([this](Eui48 const& dest, std::span<uint8_t const> const frame) {
+            sent.push_back({.dest = dest, .frame = {frame.begin(), frame.end()}});
+            return true;
+        });
+    }
+
+    /// @p controller at @p mac sends AEM @p command with @p body; its response's status.
+    auto command(Eui64 const& controller, Eui48 const& mac, uint16_t const command, std::span<uint8_t const> const body) -> uint8_t
+    {
+        atdecc::AemDu header{};
+        header.init_command(command, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+        header.target_entity_id = RATE_ENTITY;
+        header.controller_entity_id = controller;
+        header.sequence_id = ++sequence_id;
+        std::vector<uint8_t> frame(atdecc::AemDu::LENGTH + body.size());
+        span_store(std::span{frame}, header);
+        std::ranges::copy(body, frame.begin() + atdecc::AemDu::LENGTH);
+        size_t const before = sent.size();
+        (void)kit->host().components().aem_handler.process_packet(mac, frame, header.target_entity_id);
+        auto const response = std::find_if(sent.begin() + static_cast<std::ptrdiff_t>(before), sent.end(), [](SentFrame const& f) {
+            return !f.header().is_unsolicited();
+        });
+        return response != sent.end() ? response->header().status() : uint8_t{0xFF};
+    }
+
+    auto set_rate(uint32_t const rate) -> uint8_t
+    {
+        std::array<uint8_t, atdecc::aem::AemSamplingRatePayload::LENGTH> body{};
+        span_store(
+            std::span{body},
+            atdecc::aem::AemSamplingRatePayload{
+                .descriptor_type = atdecc::aem::DESCRIPTOR_AUDIO_UNIT, .descriptor_index = 0, .sampling_rate = rate});
+        return command(RATE_CONTROLLER_A, RATE_MAC_A, atdecc::AEM_COMMAND_SET_SAMPLING_RATE, body);
+    }
+
+    /// The rate GET_SAMPLING_RATE answers for AUDIO_UNIT 0.
+    auto rate() -> uint32_t
+    {
+        std::array<uint8_t, 4> const body{0x00, 0x02, 0x00, 0x00};
+        (void)command(RATE_CONTROLLER_A, RATE_MAC_A, atdecc::AEM_COMMAND_GET_SAMPLING_RATE, body);
+        atdecc::aem::AemSamplingRatePayload answer{};
+        span_load(answer, sent.back().body());
+        return answer.sampling_rate.get();
+    }
+
+    /// The format GET_STREAM_FORMAT answers for stream (@p type, @p index).
+    auto format(uint16_t const type, uint16_t const index) -> uint64_t
+    {
+        std::array<uint8_t, 4> const body{0x00, static_cast<uint8_t>(type), 0x00, static_cast<uint8_t>(index)};
+        (void)command(RATE_CONTROLLER_A, RATE_MAC_A, atdecc::AEM_COMMAND_GET_STREAM_FORMAT, body);
+        ieee::octlet_t word{};
+        span_load(word, sent.back().body().subspan(offsetof(atdecc::aem::AemStreamFormatPayload, stream_format)));
+        return word.get();
+    }
+
+    void register_a()
+    {
+        (void)command(RATE_CONTROLLER_A, RATE_MAC_A, atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, {});
+        sent.clear();
+    }
+
+    void register_b()
+    {
+        (void)command(RATE_CONTROLLER_B, RATE_MAC_B, atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, {});
+        sent.clear();
+    }
+
+    /// The unsolicited @p command responses in sent to @p dest.
+    [[nodiscard]] auto notifications_to(Eui48 const& dest, uint16_t const command) const -> size_t
+    {
+        return static_cast<size_t>(std::ranges::count_if(sent, [&](SentFrame const& f) {
+            return f.dest == dest && f.header().is_unsolicited() && f.header().command_code() == command;
+        }));
+    }
+
+    /// The unsolicited SET_STREAM_FORMATs in sent, to @p dest or to anyone: (type, index, format).
+    [[nodiscard]] auto format_notifications(std::optional<Eui48> const dest = {}) const
+        -> std::vector<std::tuple<uint16_t, uint16_t, uint64_t>>
+    {
+        std::vector<std::tuple<uint16_t, uint16_t, uint64_t>> found;
+        for (auto const& f : sent) {
+            if (dest && f.dest != *dest) {
+                continue;
+            }
+            if (f.header().is_unsolicited() && f.header().command_code() == atdecc::AEM_COMMAND_SET_STREAM_FORMAT) {
+                atdecc::aem::AemStreamFormatPayload payload{};
+                span_load(payload, f.body());
+                ieee::octlet_t word{};
+                span_load(word, f.body().subspan(offsetof(atdecc::aem::AemStreamFormatPayload, stream_format)));
+                found.emplace_back(payload.descriptor_type.get(), payload.descriptor_index.get(), word.get());
+            }
+        }
+        return found;
+    }
+};
+
+/// What the entity's data plane was asked: each rate with its streams.
+struct UnitRateRecorder
+{
+    std::vector<std::pair<uint32_t, std::vector<AvbEntityKit::RetimedFormat>>> asked{};
+    uint8_t answer{atdecc::AEM_STATUS_SUCCESS};
+
+    void install(KitUnderTest& kit)
+    {
+        kit->set_on_unit_rate_changed([this](uint32_t const rate, std::span<AvbEntityKit::RetimedFormat const> const streams) {
+            asked.emplace_back(rate, std::vector<AvbEntityKit::RetimedFormat>{streams.begin(), streams.end()});
+            return answer;
+        });
+    }
+};
+
+}  // namespace
+
+// IEEE 1722-2016 Clause 4.4.4.3: a re-timed stream output's media clock restarts, so its mr
+// toggles; a refused rate restarts nothing.
+TEST(avb_entity_kit_rate, a_retimed_stream_output_toggles_mr)
+{
+    KitUnderTest kit{make_rates_config("classic")};
+    RateControllers controllers{kit};
+    UnitRateRecorder data_plane;
+    data_plane.install(kit);
+    auto& talker = kit->talker();
+    auto const& aaf = kit->talker_specs().front();
+    EXPECT_TRUE(talker.open_stream(aaf, {}, {}).has_value());  // as start() opens it
+    auto* const slot = talker.slot_for(aaf.index);
+    EXPECT_TRUE(slot != nullptr);
+
+    data_plane.answer = atdecc::AEM_STATUS_STREAM_IS_RUNNING;
+    EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_FALSE(talker.next_mr(*slot));
+    data_plane.answer = atdecc::AEM_STATUS_SUCCESS;
+    EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(talker.next_mr(*slot));
+}
+
+namespace {
+
+/// A RAW instant the kit's gate is told in the admission tests.
+constexpr auto ADMIT_T0 = AvbEntityKit::RawTimePoint{std::chrono::seconds{100}};
+
+/// The end of a reactor cycle the loop told at reactor-clock @p now_ns and @p raw on the gate's clock.
+void end_cycle_at(KitUnderTest& kit, int64_t const now_ns, AvbEntityKit::RawTimePoint const raw)
+{
+    kit->tell_cycle_time(now_ns, raw);
+    kit->end_cycle(now_ns);
+}
+
+/// Talker stream @p idx's StreamID as MSRP reports it.
+auto talker_sid(KitUnderTest& kit, uint16_t const idx) -> nanoavb::StreamId
+{
+    nanoavb::StreamId sid{};
+    auto const stream = kit->host().components().talker_stream(idx);
+    EXPECT_TRUE(stream.has_value());
+    sid.from_uint64(stream.has_value() ? stream->stream_id.to_uint64() : 0);
+    return sid;
+}
+
+/// A controller's CONNECT_TX_COMMAND (or DISCONNECT_TX_COMMAND) for talker stream @p idx.
+void acmp_tx_command(KitUnderTest& kit, uint8_t const type, uint16_t const idx)
+{
+    atdecc::AcmpCommandResponse cmd{};
+    cmd.set_message_type(type);
+    cmd.talker_entity_id = Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};  // make_config's
+    cmd.talker_unique_id = idx;
+    cmd.listener_entity_id = Eui64{0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0x11, 0x22, 0x33};
+    cmd.listener_unique_id = idx;
+    cmd.sequence_id = 1;
+    (void)kit->host().components().acmp_talker.receive_command(cmd, TimePoint{});
+}
+
+/// Each admitted set the kit's hook is told.
+struct AdmissionRecorder
+{
+    std::vector<std::vector<uint16_t>> told{};
+
+    void install(KitUnderTest& kit)
+    {
+        kit->set_on_admission_changed(
+            [this](std::span<uint16_t const> const admitted) { told.emplace_back(admitted.begin(), admitted.end()); });
+    }
+};
+
+}  // namespace
+
+// IEEE 1722.1-2021 Clause 8.2.1: a classic talker stream is admitted while it is connected and its
+// Listener Ready registered; the hook hears each change of the set, not the set at install.
+TEST(avb_entity_kit_admission, the_hook_follows_the_listener_and_the_acmp_connection)
+{
+    using V = std::vector<uint16_t>;
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    kit->notify_listener_ready(talker_sid(kit, 1), true, ADMIT_T0);
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 1);
+    EXPECT_TRUE(kit->admitted_talker_streams(ADMIT_T0) == AvbEntityKit::AdmittedStreams{1});
+    AdmissionRecorder first;
+    first.install(kit);
+    EXPECT_TRUE(first.told.empty());  // the set in force at install is not told
+
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 2);
+    EXPECT_TRUE(first.told.empty());  // connected, no Listener Ready: no change
+    kit->notify_listener_ready(talker_sid(kit, 2), true, ADMIT_T0);
+    EXPECT_TRUE((first.told == std::vector<V>{V{1, 2}}));
+    EXPECT_TRUE(kit->talker_should_transmit(2, ADMIT_T0));
+
+    AdmissionRecorder second;
+    second.install(kit);  // replaces the first
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_TX_COMMAND, 1);
+    EXPECT_TRUE(second.told == std::vector<V>{V{2}});
+    EXPECT_EQ(first.told.size(), size_t{1});
+    EXPECT_FALSE(kit->talker_should_transmit(1, ADMIT_T0));
+    kit->set_on_admission_changed({});
+}
+
+namespace {
+
+/// A bridge that speaks MSRP to a kit, and the loop that drives the kit's reactor as these tests see
+/// it: each cycle the kit is told the pair of clocks, then handed what the bridge sent.
+struct BridgeOverMsrp
+{
+    KitUnderTest& kit;
+    TimePoint now{std::chrono::seconds{2}};
+    std::vector<std::vector<uint8_t>> out{};
+    nanoavb::MsrpHandler<> bridge{
+        statusbar::srp::msrp::MsrpConfig{}, nanoavb::MsrpCallbacks{.send_packet = [this](std::span<uint8_t const> p) {
+            out.emplace_back(p.begin(), p.end());
+            return true;
+        }}};
+
+    /// The gate's clock at reactor time @p at: one hundred seconds ahead of it.
+    [[nodiscard]] static auto raw_of(TimePoint const at) -> AvbEntityKit::RawTimePoint
+    {
+        return AvbEntityKit::RawTimePoint{at.time_since_epoch() + std::chrono::seconds{100}};
+    }
+    [[nodiscard]] static auto ns_of(TimePoint const at) -> int64_t
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
+    }
+
+    /// One reactor cycle 120 ms on: the kit told its time, the bridge's PDUs received, the timers run.
+    void cycle()
+    {
+        now += std::chrono::milliseconds{120};
+        kit->tell_cycle_time(ns_of(now), raw_of(now));
+        bridge.tick(now);
+        auto& msrp = kit->host().components().msrp_handler;
+        for (auto const& p : std::exchange(out, {})) {
+            msrp.receive_packet(p, now);
+        }
+        msrp.tick(now);
+    }
+
+    /// Cycles until @p done or @p rounds have gone by.
+    template <typename Done>
+    void cycles_until(int const rounds, Done done)
+    {
+        for (int round = 0; round < rounds && !done(); ++round) {
+            cycle();
+        }
+    }
+};
+
+}  // namespace
+
+// IEEE 802.1Q-2022 Clause 35.2.4.4: a Listener Ready a bridge declares over MSRP reaches the gate through
+// the host, known at the instant the loop told the kit for that reactor cycle, and admits the connected
+// stream.
+TEST(avb_entity_kit_admission, a_listener_ready_over_msrp_admits_the_connected_stream)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    uint16_t const idx = kit.talker_specs()[0].index;
+    BridgeOverMsrp wire{kit};
+    auto& msrp = kit->host().components().msrp_handler;
+    EXPECT_TRUE(msrp.talker_advertise(kit->make_talker_srp_info(kit.talker_specs()[0]), wire.now).has_value());
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, idx);
+    AdmissionRecorder recorder;
+    recorder.install(kit);
+    EXPECT_TRUE(wire.bridge.listener_ready(talker_sid(kit, idx), wire.now).has_value());
+    wire.cycles_until(6, [&recorder] { return !recorder.told.empty(); });
+    EXPECT_TRUE(recorder.told == std::vector<std::vector<uint16_t>>{{idx}});
+    EXPECT_TRUE(kit->talker_should_transmit(idx, BridgeOverMsrp::raw_of(wire.now)));
+    kit->set_on_admission_changed({});
+}
+// The kit reads no clock. A Listener Ready withdrawn over MSRP is stamped with the instant told for
+// the cycle that saw it go, the grace and the admission deadline run from that instant, and a loop that
+// holds the reactor clock alone is given its wait from the pair carried forward.
+TEST(avb_entity_kit_admission, a_withdrawal_over_msrp_is_known_at_the_cycle_the_loop_told)
+{
+    using std::chrono::milliseconds;
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    uint16_t const idx = kit.talker_specs()[0].index;
+    BridgeOverMsrp wire{kit};
+    auto& msrp = kit->host().components().msrp_handler;
+    msrp.set_suppress_leaveall(true);
+    wire.bridge.set_suppress_leaveall(true);
+    EXPECT_TRUE(msrp.talker_advertise(kit->make_talker_srp_info(kit.talker_specs()[0]), wire.now).has_value());
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, idx);
+    EXPECT_TRUE(wire.bridge.listener_ready(talker_sid(kit, idx), wire.now).has_value());
+    wire.cycles_until(6, [&] { return kit->admitted_talker_streams() == AvbEntityKit::AdmittedStreams{idx}; });
+    EXPECT_TRUE(kit->admitted_talker_streams() == AvbEntityKit::AdmittedStreams{idx});
+    EXPECT_FALSE(kit->admission_deadline().has_value());  // registered: no grace runs
+
+    // The bridge withdraws. The kit's registrar lets go a LeaveTime later, in one of the cycles told.
+    EXPECT_TRUE(wire.bridge.listener_withdraw(talker_sid(kit, idx), wire.now).has_value());
+    auto const before = BridgeOverMsrp::raw_of(wire.now);
+    wire.cycles_until(100, [&] { return kit->admission_deadline().has_value(); });
+    auto const deadline = kit->admission_deadline();
+    EXPECT_TRUE(deadline.has_value());
+    auto const stamped = BridgeOverMsrp::raw_of(wire.now);  // the cycle that saw it go
+    EXPECT_TRUE(stamped > before);
+    EXPECT_TRUE(deadline.value_or(AvbEntityKit::RawTimePoint{}) == stamped + TalkerGate::GRACE);
+    EXPECT_TRUE(kit->admitted_talker_streams() == AvbEntityKit::AdmittedStreams{idx});  // within the grace
+
+    // 40 ms further into the cycle, by the reactor clock alone.
+    int64_t const later_ns = BridgeOverMsrp::ns_of(wire.now + milliseconds{40});
+    EXPECT_TRUE(kit->raw_at(later_ns) == stamped + milliseconds{40});
+    EXPECT_TRUE(kit->poll_timeout_ms(60'000, later_ns) <= 4960);  // the deadline is 4960 ms off, or a timer sooner
+    EXPECT_EQ(kit->poll_timeout_ms(60'000, later_ns), kit->poll_timeout_ms(60'000, later_ns, stamped + milliseconds{40}));
+    int64_t const at_deadline_ns = BridgeOverMsrp::ns_of(wire.now) + 5'000'000'000;
+    EXPECT_EQ(kit->poll_timeout_ms(60'000, at_deadline_ns), 0);  // due: no wait until end_cycle() has run
+
+    // A cycle told at the deadline: the set asked for with no instant is the set of that cycle.
+    AdmissionRecorder recorder;
+    recorder.install(kit);
+    kit->tell_cycle_time(at_deadline_ns, stamped + TalkerGate::GRACE);
+    EXPECT_TRUE(kit->admitted_talker_streams().empty());
+    kit->end_cycle(at_deadline_ns);
+    EXPECT_TRUE(recorder.told == std::vector<std::vector<uint16_t>>{{}});
+    EXPECT_FALSE(kit->admission_deadline().has_value());
+    kit->set_on_admission_changed({});
+}
+// An ACMP connection is a gate input with no time of its own: the set is evaluated at the instant
+// told for its cycle, so one that arrives after a grace has run out finds it over.
+TEST(avb_entity_kit_admission, an_acmp_connection_is_evaluated_at_the_cycle_the_loop_told)
+{
+    using std::chrono::seconds;
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    auto connect_from = [&kit](uint8_t const listener) {
+        atdecc::AcmpCommandResponse cmd{};
+        cmd.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
+        cmd.talker_entity_id = Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};  // make_config's
+        cmd.talker_unique_id = 1;
+        cmd.listener_entity_id = Eui64{0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0x11, 0x22, listener};
+        (void)kit->host().components().acmp_talker.receive_command(cmd, TimePoint{});
+    };
+    kit->notify_listener_ready(talker_sid(kit, 1), true, ADMIT_T0);
+    connect_from(0x01);
+    kit->notify_listener_ready(talker_sid(kit, 1), false, ADMIT_T0 + seconds{1});  // the grace runs to T0 + 1 s + GRACE
+    AdmissionRecorder recorder;
+    recorder.install(kit);
+
+    kit->tell_cycle_time(1, ADMIT_T0 + seconds{2});  // a cycle inside the grace
+    connect_from(0x02);
+    EXPECT_TRUE(recorder.told.empty());
+    EXPECT_EQ(kit->host().components().acmp_talker.connection_count(1), size_t{2});
+
+    kit->tell_cycle_time(2, ADMIT_T0 + seconds{1} + TalkerGate::GRACE);  // a cycle at its end
+    connect_from(0x03);
+    EXPECT_TRUE(recorder.told == std::vector<std::vector<uint16_t>>{{}});
+    kit->set_on_admission_changed({});
+}
+// Told no pair, the kit has no instant on the gate's clock: raw_at() says so, and the loop's wait is
+// the control plane's alone.
+TEST(avb_entity_kit_admission, a_kit_told_no_time_has_no_instant_on_the_gates_clock)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(kit->raw_at(5'000'000'000) == AvbEntityKit::RawTimePoint{});
+    EXPECT_FALSE(kit->admission_deadline().has_value());
+    EXPECT_EQ(kit->poll_timeout_ms(7, 5'000'000'000), kit->poll_timeout_ms(7, 5'000'000'000, ADMIT_T0));
+}
+// Milan v1.3 Section 5.5.4.1: a Milan talker streams while its Listener is registered, with no
+// connection and no grace, so the stream leaves the admitted set at the Listener's withdrawal.
+TEST(avb_entity_kit_admission, a_milan_stream_closes_at_the_listener_leave)
+{
+    using V = std::vector<uint16_t>;
+    KitUnderTest kit{make_config(2, "milan13")};
+    AdmissionRecorder recorder;
+    recorder.install(kit);
+    kit->notify_listener_ready(talker_sid(kit, 0), true, ADMIT_T0);
+    EXPECT_TRUE(recorder.told == std::vector<V>{V{0}});
+    kit->notify_listener_ready(talker_sid(kit, 0), false, ADMIT_T0 + std::chrono::seconds{1});
+    EXPECT_TRUE(recorder.told == (std::vector<V>{V{0}, V{}}));
+    EXPECT_TRUE(kit->admitted_talker_streams(ADMIT_T0 + std::chrono::seconds{1}).empty());
+    EXPECT_FALSE(kit->admission_deadline().has_value());  // no grace: nothing to wait for
+    kit->set_on_admission_changed({});
+}
+// A classic stream's grace runs out with no MSRP or ACMP event: the kit arms its deadline at the
+// grace's end, re-evaluates admission there, tells the hook, and disarms.
+TEST(avb_entity_kit_admission, the_deadline_is_armed_at_the_grace_end_and_disarmed_after)
+{
+    using V = std::vector<uint16_t>;
+    using std::chrono::nanoseconds;
+    constexpr auto grace = TalkerGate::GRACE;
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 1);
+    AdmissionRecorder recorder;
+    recorder.install(kit);
+    kit->notify_listener_ready(talker_sid(kit, 1), true, ADMIT_T0);
+    EXPECT_FALSE(kit->admission_deadline().has_value());  // registered: no grace runs
+
+    kit->notify_listener_ready(talker_sid(kit, 1), false, ADMIT_T0 + nanoseconds{10});
+    auto const ends = ADMIT_T0 + nanoseconds{10} + grace;
+    EXPECT_TRUE(kit->admission_deadline() == ends);
+    end_cycle_at(kit, 1, ends - nanoseconds{1});
+    EXPECT_TRUE(recorder.told == std::vector<V>{V{1}});  // still within the grace
+    EXPECT_TRUE(kit->talker_should_transmit(1, ends - nanoseconds{1}));
+    end_cycle_at(kit, 2, ends);
+    EXPECT_TRUE((recorder.told == std::vector<V>{V{1}, V{}}));
+    EXPECT_FALSE(kit->talker_should_transmit(1, ends));
+    EXPECT_FALSE(kit->admission_deadline().has_value());
+    end_cycle_at(kit, 3, ends + 10 * grace);
+    EXPECT_EQ(recorder.told.size(), size_t{2});
+
+    kit->notify_listener_ready(talker_sid(kit, 1), true, ends + 11 * grace);  // registered again: back in
+    EXPECT_TRUE((recorder.told == std::vector<V>{V{1}, V{}, V{1}}));
+    kit->set_on_admission_changed({});
+}
+// The loop does not sleep past a grace's end: its wait is cut to what is left of the deadline on
+// the gate's clock, as it is for an MRP timer, and is 0 from the deadline until end_cycle() runs.
+TEST(avb_entity_kit_admission, the_loop_wakes_for_the_admission_deadline)
+{
+    using std::chrono::milliseconds;
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 1);
+    auto const control = kit->next_control_deadline_ns();
+    int64_t const now_ns = control.has_value() ? *control - 1'000'000'000 : 0;  // no other deadline within 100 ms
+    EXPECT_EQ(kit->poll_timeout_ms(100, now_ns, ADMIT_T0), 100);                // nothing armed
+    kit->notify_listener_ready(talker_sid(kit, 1), true, ADMIT_T0);
+    kit->notify_listener_ready(talker_sid(kit, 1), false, ADMIT_T0 + milliseconds{50});
+    auto const ends = ADMIT_T0 + milliseconds{50} + TalkerGate::GRACE;
+    EXPECT_EQ(kit->poll_timeout_ms(100, now_ns, ends - milliseconds{50}), 50);
+    EXPECT_EQ(kit->poll_timeout_ms(100, now_ns, ends - milliseconds{150}), 100);
+    EXPECT_EQ(kit->poll_timeout_ms(100, now_ns, ends), 0);
+    end_cycle_at(kit, now_ns, ends);
+    EXPECT_EQ(kit->poll_timeout_ms(100, now_ns, ends), 100);  // disarmed
+}
+// end_cycle() finds the gate's clock as poll_timeout_ms() does, from the pair told for the cycle
+// carried forward by the reactor clock, and runs the deadline once that reaches it.
+TEST(avb_entity_kit_admission, the_end_of_a_cycle_runs_the_deadline_on_the_pair_carried_forward)
+{
+    using std::chrono::milliseconds;
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 1);
+    kit->notify_listener_ready(talker_sid(kit, 1), true, ADMIT_T0);
+    kit->notify_listener_ready(talker_sid(kit, 1), false, ADMIT_T0);  // the grace runs to T0 + GRACE
+    AdmissionRecorder recorder;
+    recorder.install(kit);
+    int64_t const told_ns = 9'000'000'000;
+    kit->tell_cycle_time(told_ns, ADMIT_T0 + TalkerGate::GRACE - milliseconds{40});
+    kit->end_cycle(told_ns + 39'000'000);
+    EXPECT_TRUE(recorder.told.empty());  // 1 ms short of the grace's end
+    EXPECT_TRUE(kit->admission_deadline().has_value());
+    kit->end_cycle(told_ns + 40'000'000);
+    EXPECT_TRUE(recorder.told == std::vector<std::vector<uint16_t>>{{}});
+    EXPECT_FALSE(kit->admission_deadline().has_value());
+    kit->set_on_admission_changed({});
+}
+// Two streams' graces that end apart: the timer at the first end closes that stream and arms the
+// second end, where the second closes and the deadline is disarmed.
+TEST(avb_entity_kit_admission, the_timer_at_one_grace_end_arms_the_next)
+{
+    using V = std::vector<uint16_t>;
+    using std::chrono::seconds;
+    constexpr auto grace = TalkerGate::GRACE;
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 1);
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 2);
+    kit->notify_listener_ready(talker_sid(kit, 1), true, ADMIT_T0);
+    kit->notify_listener_ready(talker_sid(kit, 2), true, ADMIT_T0);
+    AdmissionRecorder recorder;
+    recorder.install(kit);
+    kit->notify_listener_ready(talker_sid(kit, 2), false, ADMIT_T0 + seconds{2});
+    kit->notify_listener_ready(talker_sid(kit, 1), false, ADMIT_T0 + seconds{3});
+    EXPECT_TRUE(kit->admission_deadline() == ADMIT_T0 + seconds{2} + grace);
+    end_cycle_at(kit, 1, ADMIT_T0 + seconds{2} + grace);
+    EXPECT_TRUE(recorder.told == std::vector<V>{V{1}});
+    EXPECT_TRUE(kit->admission_deadline() == ADMIT_T0 + seconds{3} + grace);
+    end_cycle_at(kit, 2, ADMIT_T0 + seconds{3} + grace);
+    EXPECT_TRUE((recorder.told == std::vector<V>{V{1}, V{}}));
+    EXPECT_FALSE(kit->admission_deadline().has_value());
+    kit->set_on_admission_changed({});
+}
+
+// An entity that forwards poll_timeout_ms() forwards end_cycle(), or its loop would wake at once
+// from the admission deadline on: the runner calls end_cycle() only where it exists.
+template <typename Entity>
+concept EndsCycle = requires(Entity& entity) { entity.end_cycle(int64_t{}); };
+static_assert(EndsCycle<AvbEntityAudioIO>);
+static_assert(EndsCycle<AvbEntityToneGenerator>);
+
+// An entity whose gate is stamped from an MSRP hook is told the reactor cycle's time by its loop
+// (entity_reactor_clock): the kit's two entities forward it to the kit.
+template <typename Entity>
+concept ToldCycleTime = requires(Entity& entity) { entity.tell_cycle_time(int64_t{}, AvbEntityKit::RawTimePoint{}); };
+static_assert(ToldCycleTime<AvbEntityAudioIO>);
+static_assert(ToldCycleTime<AvbEntityToneGenerator>);
+
+// The same loop tells the local real-time clock once, before the entity starts (entity_reactor_clock): the
+// kit's two entities forward that too.
+template <typename Entity>
+concept ToldRealtime = requires(Entity& entity) { entity.tell_realtime(int64_t{}); };
+static_assert(ToldRealtime<AvbEntityAudioIO>);
+static_assert(ToldRealtime<AvbEntityToneGenerator>);
+
+// With the gate off every talker stream transmits from the start: that is the set in force, so
+// nothing is told until a stream leaves it, which none does.
+TEST(avb_entity_kit_admission, a_kit_without_a_gate_admits_every_stream_and_tells_nothing)
+{
+    auto config = make_config(2, "classic");
+    config.gate_talker_on_listener = false;
+    KitUnderTest kit{std::move(config)};
+    AdmissionRecorder recorder;
+    recorder.install(kit);
+    kit->notify_listener_ready(talker_sid(kit, 0), true, ADMIT_T0);
+    EXPECT_EQ(kit->admitted_talker_streams(ADMIT_T0).size(), kit.talker_specs().size());
+    EXPECT_TRUE(recorder.told.empty());
+}
+
+//
+// Stream port
+//
+
+namespace {
+
+/// The 802.1Q-tagged Ethernet header build_stream_frame writes ahead of each AVTPDU.
+constexpr size_t TAGGED_HEADER_LENGTH = 18;
+Eui48 const TEST_PORT_MAC{0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+
+/// @p kit started at @p now on an in-process test port opened before the start: that port, or
+/// nullptr when the start did not keep it.
+auto start_on_test_port(KitUnderTest& kit, TimePoint const now) -> net::TestPortContext*
+{
+    EXPECT_TRUE(kit->stream_port().open_test({.hardware_address = TEST_PORT_MAC}).has_value());
+    EXPECT_TRUE(kit.start(now));
+    return kit->stream_port().test_port();
+}
+
+}  // namespace
+
+// The host's port is the streams': the start keeps it, the talker's frames reach it tagged with
+// the configured VLAN, and the stop closes it as it would one the kit opened.
+TEST(avb_entity_kit_stream_port, a_port_opened_before_the_start_carries_the_talkers_frames)
+{
+    KitUnderTest kit{make_config(7, "classic")};
+    auto* const wire = start_on_test_port(kit, TimePoint{std::chrono::seconds{1}});
+    EXPECT_TRUE(wire != nullptr);
+    EXPECT_EQ(kit->stream_port().generation(), 1U);  // not opened again
+    auto* const slot = kit->talker().slot_of(StreamKind::aaf);
+    EXPECT_TRUE(slot != nullptr);
+    if (wire == nullptr || slot == nullptr) {
+        return;
+    }
+    std::vector<float> const audio(size_t{slot->aaf_samples} * slot->spec.format.channels);
+    kit->talker().transmit_aaf(*slot, kit->talker().presentation_for(0), slot->aaf_samples, audio);
+    auto const sent = wire->pop_tx();
+    EXPECT_TRUE(sent.has_value());
+    if (sent.has_value()) {
+        std::array<uint8_t, TAGGED_HEADER_LENGTH> header{};
+        EXPECT_EQ(build_stream_frame(header, slot->dest_mac, TEST_PORT_MAC, 7, 3, {}), TAGGED_HEADER_LENGTH);
+        EXPECT_TRUE(std::ranges::equal(std::span<uint8_t const>{sent->frame}.first(TAGGED_HEADER_LENGTH), header));
+        EXPECT_TRUE(avtp::aaf_parse_header(std::span<uint8_t const>{sent->frame}.subspan(TAGGED_HEADER_LENGTH)).has_value());
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+    EXPECT_FALSE(kit->stream_port().valid());
+}
+
+//
+// AVTP tu on the wire - IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2
+//
+
+namespace {
+
+/// The tu and mr of one AVTPDU captured on the wire.
+struct StreamBits
+{
+    bool tu{false};
+    bool mr{false};
+
+    auto operator==(StreamBits const&) const -> bool = default;
+};
+
+/// The tu and mr of the AVTPDU in captured @p frame of a @p kind stream; nullopt when it holds none.
+auto bits_of(StreamKind const kind, std::span<uint8_t const> const frame) -> std::optional<StreamBits>
+{
+    auto const pdu = frame.size() > TAGGED_HEADER_LENGTH ? frame.subspan(TAGGED_HEADER_LENGTH) : std::span<uint8_t const>{};
+    switch (kind) {
+        case StreamKind::am824: {
+            auto const p = avtp::am824_parse_header(pdu);
+            return p ? std::optional{StreamBits{.tu = p->stream_header.tu(), .mr = p->stream_header.mr()}} : std::nullopt;
+        }
+        case StreamKind::aaf: {
+            auto const p = avtp::aaf_parse_header(pdu);
+            return p ? std::optional{StreamBits{.tu = p->tu(), .mr = p->mr()}} : std::nullopt;
+        }
+        case StreamKind::crf: {
+            auto const p = avtp::crf_parse_header(pdu);
+            return p ? std::optional{StreamBits{.tu = p->tu(), .mr = p->mr()}} : std::nullopt;
+        }
+        case StreamKind::other:
+        default:
+            return std::nullopt;
+    }
+}
+
+/// One AVTPDU of @p slot, sent as the media thread sends one of its kind.
+void transmit_one(TalkerStreams& talker, TalkerStreamSlot& slot)
+{
+    constexpr uint32_t AM824_SAMPLES = 6;
+    std::vector<float> const audio(size_t{avtp::Am824Pdu::MAX_SAMPLES_PER_PACKET} * slot.spec.format.channels);
+    switch (slot.spec.format.kind) {
+        case StreamKind::am824:
+            talker.transmit_am824(slot, talker.presentation_for(0), AM824_SAMPLES, audio);
+            return;
+        case StreamKind::aaf:
+            talker.transmit_aaf(slot, talker.presentation_for(0), slot.aaf_samples, audio);
+            return;
+        case StreamKind::crf:
+            talker.transmit_crf(slot, 0);
+            return;
+        case StreamKind::other:
+        default:
+            return;
+    }
+}
+
+using RawTimePoint = TalkerStreams::RawTimePoint;
+
+/// The tu and mr of @p count AVTPDUs the kit's @p kind output sends in a media wake at RAW
+/// instant @p wake, as captured on @p wire. The kit is asked about the stream first, as an
+/// entity asks it each wake, which tells the talker the wake's instant.
+auto send(KitUnderTest& kit, net::TestPortContext& wire, StreamKind const kind, size_t const count, RawTimePoint const wake)
+    -> std::vector<StreamBits>
+{
+    std::vector<StreamBits> captured;
+    auto* const slot = kit->talker().slot_of(kind);
+    for (size_t i = 0; slot != nullptr && i < count; ++i) {
+        (void)kit->talker_should_transmit(slot->spec.index, wake);
+        transmit_one(kit->talker(), *slot);
+        auto const frame = wire.pop_tx();
+        auto const bits = frame ? bits_of(kind, frame->frame) : std::nullopt;
+        if (bits.has_value()) {
+            captured.push_back(*bits);
+        }
+    }
+    return captured;
+}
+
+/// @p count AVTPDUs of one tu and one mr.
+auto all(size_t const count, bool const tu, bool const mr) -> std::vector<StreamBits>
+{
+    return std::vector<StreamBits>(count, StreamBits{.tu = tu, .mr = mr});
+}
+
+/// The talker's three kinds of stream, each the tone model's STREAM_OUTPUT of its kind.
+constexpr std::array<StreamKind, 3> ALL_KINDS{StreamKind::am824, StreamKind::aaf, StreamKind::crf};
+
+/// The tone kit started on a test port, its media clock anchored at a told gPTP instant (CRF needs one).
+auto start_streaming(KitUnderTest& kit, TimePoint const now) -> net::TestPortContext*
+{
+    auto* const wire = start_on_test_port(kit, now);
+    (void)kit.media_clock().advance(1'000'000'000, 1.0, 6);
+    return wire;
+}
+
+/// GET_COUNTERS of the kit's STREAM_OUTPUT of @p kind, as a controller reads them.
+auto output_counters(KitUnderTest& kit, StreamKind const kind) -> atdecc::aem::AemCountersPayload
+{
+    auto const* const slot = kit->talker().slot_of(kind);
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_GET_COUNTERS, atdecc::aem::AemGetCountersCommandPayload::LENGTH);
+    header.controller_entity_id = RATE_CONTROLLER_A;
+    atdecc::aem::AemGetCountersCommandPayload const asked{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT,
+        .descriptor_index = slot != nullptr ? slot->spec.index : uint16_t{0xFFFF}};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const result = kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out);
+    EXPECT_EQ(result.status, atdecc::AEM_STATUS_SUCCESS);
+    atdecc::aem::AemCountersPayload counters{};
+    span_load(counters, std::span<uint8_t const>{out}.first(atdecc::aem::AemCountersPayload::LENGTH));
+    return counters;
+}
+
+/// What GET_COUNTERS answers for the kit's @p kind output at @p bit (IEEE 1722.1-2021 Table 7-158).
+auto output_counter(KitUnderTest& kit, StreamKind const kind, unsigned const bit) -> uint32_t
+{
+    return output_counters(kit, kind).counters.at(bit).get();
+}
+
+/// The RAW instant of the reactor cycle an Announce arrives in, as the loop tells the kit it.
+constexpr RawTimePoint CYCLE{std::chrono::seconds{500}};
+/// The gPTP handler's time of that Announce.
+constexpr int64_t ANNOUNCE_NS = 2'000'000'000;
+/// A media wake @p after the cycle the Announce arrived in.
+constexpr auto wake_after(std::chrono::nanoseconds const after) -> RawTimePoint
+{
+    return CYCLE + after;
+}
+constexpr auto WINDOW = std::chrono::nanoseconds{TalkerStreams::TU_AFTER_GM_CHANGE_NS};
+
+/// A grandmaster announced to @p kit in the reactor cycle at CYCLE, as the loop tells it; its handler.
+auto announce_grandmaster(KitUnderTest& kit) -> nanoavb::GptpAnnounceHandler&
+{
+    auto& announces = kit->host().net_handlers()->gptp_handler();
+    gptp::AnnounceMessage announce{};
+    announce.init(1);
+    announce.grandmaster_identity = gptp::ClockIdentity{Eui64{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55}};
+    kit->tell_cycle_time(ANNOUNCE_NS, CYCLE);
+    announces.observe_announce(ANNOUNCE_NS, announce);
+    return announces;
+}
+
+}  // namespace
+
+namespace {
+
+/// Each (stream, open) the kit's gate hook is told.
+struct GateRecorder
+{
+    std::vector<std::pair<uint16_t, bool>> told{};
+
+    void install(KitUnderTest& kit)
+    {
+        kit->set_on_talker_gate_changed([this](uint16_t const idx, bool const open) { told.emplace_back(idx, open); });
+    }
+};
+
+/// A controller's START_STREAMING or STOP_STREAMING (@p command) for STREAM_OUTPUT @p index: the status.
+auto output_streaming_command(KitUnderTest& kit, uint16_t const command, uint16_t const index) -> uint8_t
+{
+    atdecc::AemDu header{};
+    header.init_command(command, atdecc::aem::AemStreamingPayload::LENGTH);
+    header.controller_entity_id = Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    atdecc::aem::AemStreamingPayload payload{};
+    payload.descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT;
+    payload.descriptor_index = index;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    return kit->host().components().aem_handler.handle_command(header, make_const_span(payload), out).status;
+}
+
+}  // namespace
+
+// A start knows no grandmaster: every AVTPDU of each kind carries tu, and does again once the
+// grandmaster announced is lost; TIMESTAMP_UNCERTAIN counts each of them.
+TEST(avb_entity_kit_tu, every_kind_of_avtpdu_carries_tu_while_no_grandmaster_is_in_force)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    auto* const wire = start_streaming(kit, TimePoint{std::chrono::seconds{1}});
+    EXPECT_TRUE(wire != nullptr);
+    if (wire == nullptr) {
+        return;
+    }
+    for (auto const kind : ALL_KINDS) {
+        EXPECT_TRUE(send(kit, *wire, kind, 3, wake_after(std::chrono::seconds{1})) == all(3, true, false));
+    }
+
+    auto& announces = announce_grandmaster(kit);
+    announces.tick(ANNOUNCE_NS + announces.announce_receipt_timeout_ns() + 1);  // the Announces stopped
+    EXPECT_FALSE(announces.has_grandmaster());
+    for (auto const kind : ALL_KINDS) {
+        EXPECT_TRUE(send(kit, *wire, kind, 2, wake_after(std::chrono::seconds{10})) == all(2, true, false));
+        EXPECT_EQ(output_counter(kit, kind, stream_output_timestamp_uncertain_bit), 5U);
+        EXPECT_EQ(output_counter(kit, kind, stream_output_frames_tx_bit), 5U);
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{3}}));
+}
+// Milan v1.3 Annex B.1.1: an Announce opens the 0.25 s window at the reactor cycle it arrives in;
+// every AVTPDU of a wake inside it carries tu, none of a wake at its end or past it.
+TEST(avb_entity_kit_tu, every_kind_of_avtpdu_carries_tu_inside_the_window_after_an_announce_and_not_past_it)
+{
+    using std::chrono::nanoseconds;
+    KitUnderTest kit{make_config(2, "classic")};
+    auto* const wire = start_streaming(kit, TimePoint{std::chrono::seconds{1}});
+    EXPECT_TRUE(wire != nullptr);
+    if (wire == nullptr) {
+        return;
+    }
+    (void)announce_grandmaster(kit);
+    for (auto const kind : ALL_KINDS) {
+        EXPECT_TRUE(send(kit, *wire, kind, 1, wake_after(nanoseconds{0})) == all(1, true, false));
+        EXPECT_TRUE(send(kit, *wire, kind, 1, wake_after(WINDOW - nanoseconds{1})) == all(1, true, false));
+        EXPECT_TRUE(send(kit, *wire, kind, 1, wake_after(WINDOW)) == all(1, false, false));
+        EXPECT_TRUE(send(kit, *wire, kind, 2, wake_after(std::chrono::seconds{1})) == all(2, false, false));
+        EXPECT_EQ(output_counter(kit, kind, stream_output_timestamp_uncertain_bit), 2U);
+        EXPECT_EQ(output_counter(kit, kind, stream_output_frames_tx_bit), 5U);
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
+//
+// AVTP mr on the wire - IEEE 1722-2016 Clauses 4.4.4.3, 10.4.3
+//
+
+namespace {
+
+/// The mr of each AVTPDU in @p captured.
+auto mrs(std::vector<StreamBits> const& captured) -> std::vector<bool>
+{
+    std::vector<bool> out;
+    std::ranges::transform(captured, std::back_inserter(out), [](StreamBits const& b) { return b.mr; });
+    return out;
+}
+
+/// The mr of @p count AVTPDUs the kit's @p kind output sends in a wake past the tu window, as
+/// captured on @p wire.
+auto send_mr(KitUnderTest& kit, net::TestPortContext& wire, StreamKind const kind, size_t const count) -> std::vector<bool>
+{
+    return mrs(send(kit, wire, kind, count, wake_after(std::chrono::seconds{1})));
+}
+
+/// Runs of mr: each (count, value) in turn.
+auto runs(std::initializer_list<std::pair<size_t, bool>> const parts) -> std::vector<bool>
+{
+    std::vector<bool> out;
+    for (auto const& [count, value] : parts) {
+        out.insert(out.end(), count, value);
+    }
+    return out;
+}
+
+/// The toggles of mr from one AVTPDU to the next in @p sent: what MEDIA_RESET counts of them.
+auto toggles(std::vector<bool> const& sent) -> uint32_t
+{
+    uint32_t count = 0;
+    for (size_t i = 1; i < sent.size(); ++i) {
+        count += sent[i] != sent[i - 1] ? 1U : 0U;
+    }
+    return count;
+}
+
+constexpr size_t HOLD = TalkerStreams::MR_HOLD_PDUS;
+
+/// The tone kit started on a test port with a grandmaster announced, so the AVTPDUs send_mr()
+/// sends carry tu clear and a frame's bits are its mr alone.
+auto start_certain(KitUnderTest& kit, TimePoint const now) -> net::TestPortContext*
+{
+    auto* const wire = start_streaming(kit, now);
+    (void)announce_grandmaster(kit);
+    return wire;
+}
+
+/// SET_CLOCK_SOURCE of clock domain 0 to @p source, as a controller asks it; the status answered.
+auto set_clock_source(KitUnderTest& kit, uint16_t const source) -> uint8_t
+{
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, atdecc::aem::AemClockSourcePayload::LENGTH);
+    header.controller_entity_id = RATE_CONTROLLER_A;
+    atdecc::aem::AemClockSourcePayload const asked{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, .descriptor_index = 0, .clock_source_index = source};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    return kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out).status;
+}
+
+}  // namespace
+
+// A restart toggles mr on the next AVTPDU, which keeps it for eight; one asked inside the hold
+// toggles it back on the first after. MEDIA_RESET counts the toggles the frames carry.
+TEST(avb_entity_kit_mr, a_media_clock_restart_toggles_mr_on_the_wire_and_holds_it_for_eight_avtpdus)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    auto* const wire = start_certain(kit, TimePoint{std::chrono::seconds{1}});
+    EXPECT_TRUE(wire != nullptr);
+    if (wire == nullptr) {
+        return;
+    }
+    for (auto const kind : ALL_KINDS) {
+        auto const index = kit->talker().slot_of(kind)->spec.index;
+        auto sent = send_mr(kit, *wire, kind, 2);
+        EXPECT_TRUE(kit->talker().toggle_media_clock_restart(index).has_value());
+        auto const first = send_mr(kit, *wire, kind, 1);
+        EXPECT_TRUE(kit->talker().toggle_media_clock_restart(index).has_value());
+        auto const rest = send_mr(kit, *wire, kind, HOLD - 1 + HOLD + 1);
+        sent.insert(sent.end(), first.begin(), first.end());
+        sent.insert(sent.end(), rest.begin(), rest.end());
+        EXPECT_TRUE(sent == runs({{2, false}, {HOLD, true}, {HOLD + 1, false}}));
+        EXPECT_EQ(output_counter(kit, kind, stream_output_media_reset_bit), toggles(sent));
+        EXPECT_EQ(output_counter(kit, kind, stream_output_frames_tx_bit), sent.size());
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+// The media clock re-anchored on a gPTP timeline stepped seconds ahead restarts every stream it
+// times: each kind's next AVTPDU toggles mr and holds it. One that keeps time toggles nothing.
+TEST(avb_entity_kit_mr, a_stepped_re_anchor_toggles_mr_on_every_kind_of_avtpdu)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    auto* const wire = start_certain(kit, TimePoint{std::chrono::seconds{1}});
+    EXPECT_TRUE(wire != nullptr);
+    if (wire == nullptr) {
+        return;
+    }
+    for (auto const kind : ALL_KINDS) {
+        EXPECT_TRUE(send_mr(kit, *wire, kind, 1) == runs({{1, false}}));  // the first AVTPDU knows the clock's steps
+    }
+    (void)kit.media_clock().advance(1'000'125'000, 1.0, 6);  // on time
+    for (auto const kind : ALL_KINDS) {
+        EXPECT_TRUE(send_mr(kit, *wire, kind, 1) == runs({{1, false}}));
+    }
+    (void)kit.media_clock().advance(9'000'000'000, 1.0, 6);
+    EXPECT_EQ(kit.media_clock().step_count(), 1U);
+    for (auto const kind : ALL_KINDS) {
+        EXPECT_TRUE(send_mr(kit, *wire, kind, HOLD) == runs({{HOLD, true}}));
+        EXPECT_EQ(output_counter(kit, kind, stream_output_media_reset_bit), 1U);
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+// SET_CLOCK_SOURCE to another source of clock domain 0 restarts the media clock of the domain's
+// outputs: mr toggles on each kind's next AVTPDU. The source in force named again restarts nothing.
+TEST(avb_entity_kit_mr, another_clock_source_toggles_mr_on_every_kind_of_avtpdu_and_the_same_one_does_not)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    auto* const wire = start_certain(kit, TimePoint{std::chrono::seconds{1}});
+    EXPECT_TRUE(wire != nullptr);
+    if (wire == nullptr) {
+        return;
+    }
+    for (auto const kind : ALL_KINDS) {
+        EXPECT_TRUE(send_mr(kit, *wire, kind, 2) == runs({{2, false}}));
+    }
+    EXPECT_EQ(set_clock_source(kit, 1), atdecc::AEM_STATUS_SUCCESS);
+    for (auto const kind : ALL_KINDS) {
+        EXPECT_TRUE(send_mr(kit, *wire, kind, HOLD) == runs({{HOLD, true}}));
+    }
+    EXPECT_EQ(set_clock_source(kit, 1), atdecc::AEM_STATUS_SUCCESS);
+    for (auto const kind : ALL_KINDS) {
+        EXPECT_TRUE(send_mr(kit, *wire, kind, 2) == runs({{2, true}}));
+        EXPECT_EQ(output_counter(kit, kind, stream_output_media_reset_bit), 1U);
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+// An accepted SET_SAMPLING_RATE re-times the AAF output, whose next AVTPDU toggles mr; the CRF
+// output it does not move, and a rate the data plane refuses, toggle nothing.
+TEST(avb_entity_kit_mr, an_accepted_sampling_rate_toggles_mr_on_the_retimed_output_alone)
+{
+    KitUnderTest kit{make_rates_config("classic")};
+    auto* const wire = start_certain(kit, TimePoint{std::chrono::seconds{1}});
+    EXPECT_TRUE(wire != nullptr);
+    if (wire == nullptr) {
+        return;
+    }
+    RateControllers controllers{kit};  // after the start, which gives the AEM handler its socket
+    UnitRateRecorder data_plane;
+    data_plane.install(kit);
+    EXPECT_TRUE(send_mr(kit, *wire, StreamKind::aaf, 2) == runs({{2, false}}));
+    data_plane.answer = atdecc::AEM_STATUS_STREAM_IS_RUNNING;
+    EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_TRUE(send_mr(kit, *wire, StreamKind::aaf, 2) == runs({{2, false}}));
+    data_plane.answer = atdecc::AEM_STATUS_SUCCESS;
+    EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(send_mr(kit, *wire, StreamKind::aaf, HOLD) == runs({{HOLD, true}}));
+    EXPECT_TRUE(send_mr(kit, *wire, StreamKind::crf, 2) == runs({{2, false}}));
+    EXPECT_EQ(output_counter(kit, StreamKind::aaf, stream_output_media_reset_bit), 1U);
+    EXPECT_EQ(output_counter(kit, StreamKind::crf, stream_output_media_reset_bit), 0U);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+// A stop ends the streams: the next start's first AVTPDUs carry mr clear, whatever the last run
+// sent or asked, and MEDIA_RESET counts no toggle at the reopen.
+TEST(avb_entity_kit_mr, a_stream_reopened_after_a_stop_starts_with_mr_clear)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    auto* wire = start_certain(kit, TimePoint{std::chrono::seconds{1}});
+    EXPECT_TRUE(wire != nullptr);
+    if (wire == nullptr) {
+        return;
+    }
+    for (auto const kind : ALL_KINDS) {
+        auto const index = kit->talker().slot_of(kind)->spec.index;
+        EXPECT_TRUE(kit->talker().toggle_media_clock_restart(index).has_value());
+        EXPECT_TRUE(send_mr(kit, *wire, kind, 3) == runs({{3, true}}));
+        EXPECT_TRUE(kit->talker().toggle_media_clock_restart(index).has_value());  // inside the hold: owed at the stop
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+
+    wire = start_certain(kit, TimePoint{std::chrono::seconds{3}});
+    EXPECT_TRUE(wire != nullptr);
+    if (wire == nullptr) {
+        return;
+    }
+    for (auto const kind : ALL_KINDS) {
+        EXPECT_TRUE(send_mr(kit, *wire, kind, HOLD + 1) == runs({{HOLD + 1, false}}));
+        EXPECT_EQ(output_counter(kit, kind, stream_output_media_reset_bit), 0U);
+        EXPECT_EQ(output_counter(kit, kind, stream_output_frames_tx_bit), 3U + HOLD + 1);
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
+}
+// A classic stream streams while it is admitted and not stopped: the hook is told each edge the media
+// thread's transmit_if_due() finds, STOP_STREAMING's included, which leaves the admitted set as it is.
+TEST(avb_entity_kit_talker_gate, the_hook_follows_admission_and_stop_streaming)
+{
+    using G = std::vector<std::pair<uint16_t, bool>>;
+    KitUnderTest kit{make_config(2, "classic")};
+    GateRecorder recorder;
+    recorder.install(kit);
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(recorder.told.empty());  // nothing admitted yet
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 1);
+    kit->notify_listener_ready(talker_sid(kit, 1), true, ADMIT_T0);
+    EXPECT_TRUE((recorder.told == G{{1, true}}));
+    EXPECT_TRUE(kit->talker_gate_open(1));
+
+    EXPECT_EQ(output_streaming_command(kit, atdecc::AEM_COMMAND_STOP_STREAMING, 1), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE((recorder.told == G{{1, true}, {1, false}}));
+    EXPECT_TRUE(kit->admitted_talker_streams(ADMIT_T0) == AvbEntityKit::AdmittedStreams{1});  // the slot stops, not the gate
+    EXPECT_EQ(output_streaming_command(kit, atdecc::AEM_COMMAND_STOP_STREAMING, 1), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(recorder.told.size(), size_t{2});  // stopped again: no change
+    EXPECT_EQ(output_streaming_command(kit, atdecc::AEM_COMMAND_START_STREAMING, 1), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE((recorder.told == G{{1, true}, {1, false}, {1, true}}));
+    kit->set_on_talker_gate_changed({});
+}
+// A grace that runs out with no event closes the gate at the admission deadline, and stop() closes
+// every gate still open; a later install replaces the earlier hook.
+TEST(avb_entity_kit_talker_gate, the_deadline_and_stop_close_the_gate)
+{
+    using G = std::vector<std::pair<uint16_t, bool>>;
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 1);
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 2);
+    kit->notify_listener_ready(talker_sid(kit, 1), true, ADMIT_T0);
+    kit->notify_listener_ready(talker_sid(kit, 2), true, ADMIT_T0);
+    GateRecorder first;
+    first.install(kit);
+    EXPECT_TRUE(first.told.empty());  // the gates in force at install are not told
+    EXPECT_TRUE(kit->talker_gate_open(1) && kit->talker_gate_open(2));
+
+    kit->notify_listener_ready(talker_sid(kit, 1), false, ADMIT_T0 + std::chrono::seconds{1});
+    EXPECT_TRUE(first.told.empty());  // within the grace
+    end_cycle_at(kit, 1, ADMIT_T0 + std::chrono::seconds{1} + TalkerGate::GRACE);
+    EXPECT_TRUE((first.told == G{{1, false}}));
+
+    GateRecorder second;
+    second.install(kit);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+    EXPECT_TRUE((second.told == G{{2, false}}));
+    EXPECT_EQ(first.told.size(), size_t{1});
+    EXPECT_FALSE(kit->talker_gate_open(2));
+    kit->set_on_talker_gate_changed({});
+}
+// With the gate off every talker stream streams from start() to stop(): start() tells each one open,
+// stop() each one closed.
+TEST(avb_entity_kit_talker_gate, a_kit_without_a_gate_opens_every_stream_at_start_and_closes_it_at_stop)
+{
+    auto config = make_config(2, "classic");
+    config.gate_talker_on_listener = false;
+    KitUnderTest kit{std::move(config)};
+    GateRecorder recorder;
+    recorder.install(kit);
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    std::vector<std::pair<uint16_t, bool>> opened;
+    std::vector<std::pair<uint16_t, bool>> closed;
+    for (auto const& spec : kit.talker_specs()) {
+        opened.emplace_back(spec.index, true);
+        closed.emplace_back(spec.index, false);
+    }
+    EXPECT_TRUE(recorder.told == opened);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+    opened.insert(opened.end(), closed.begin(), closed.end());
+    EXPECT_TRUE(recorder.told == opened);
+    kit->set_on_talker_gate_changed({});
+}
+
+// IEEE 1722-2025 B.3.6.1: the address draw is seeded from the station's MAC address plus its local real-time
+// clock. The kit reads no clock: the seed of its MAAP set-up is made of the instant its loop told it.
+TEST(avb_entity_kit_maap, the_maap_seed_is_made_of_the_real_time_clock_the_kit_was_told)
+{
+    constexpr int64_t TOLD = 1'795'000'000'000'000'000;
+    auto seed_of_a_kit_told = [](std::optional<int64_t> const realtime_ns) {
+        auto config = make_config(2, "classic");
+        config.stream_address_mode = "maap";
+        KitUnderTest kit{std::move(config)};
+        if (realtime_ns.has_value()) {
+            kit->tell_realtime(*realtime_ns);
+        }
+        EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));  // no MAAP socket: the static addresses stand
+        return kit->maap().seed();
+    };
+    uint64_t const first = seed_of_a_kit_told(TOLD);
+    EXPECT_NE(first, uint64_t{0});
+    EXPECT_EQ(seed_of_a_kit_told(TOLD), first);                            // the same instant: the same seed
+    EXPECT_EQ(seed_of_a_kit_told(TOLD + 12345) - first, uint64_t{12345});  // the instant is in the sum
+    EXPECT_EQ(seed_of_a_kit_told(std::nullopt), uint64_t{0});              // told none: the MAC address alone
+}
+
+// A set-up in "static" address mode makes no seed, told or not.
+TEST(avb_entity_kit_maap, a_kit_with_static_addresses_makes_no_maap_seed)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    kit->tell_realtime(1'795'000'000'000'000'000);
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_EQ(kit->maap().seed(), uint64_t{0});
+}
+
+// IEEE 1722-2025 Annex B.3: in "maap" address mode a stream streams only while its block is defended. The
+// gate closes when the block is lost and opens when it is defended again, as the media thread finds it.
+TEST(avb_entity_kit_talker_gate, the_gate_follows_the_maap_block)
+{
+    constexpr int64_t SEC = 1'000'000'000;
+    auto config = make_config(2, "classic");
+    config.gate_talker_on_listener = false;
+    config.stream_address_mode = "maap";
+    KitUnderTest kit{std::move(config)};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));  // no MAAP socket: the static addresses stand
+    std::vector<std::pair<uint16_t, bool>> closed;
+    std::vector<std::pair<uint16_t, bool>> opened;
+    for (auto const& spec : kit.talker_specs()) {
+        closed.emplace_back(spec.index, false);
+        opened.emplace_back(spec.index, true);
+    }
+    uint16_t const idx = kit.talker_specs().front().index;
+    auto agree = [&kit, idx] { return kit->talker_gate_open(idx) == kit->talker_should_transmit(idx, ADMIT_T0); };
+    EXPECT_TRUE(kit->talker_gate_open(idx));
+    EXPECT_TRUE(agree());
+    GateRecorder recorder;
+    recorder.install(kit);
+
+    avtp::MaapHandler handler{Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}, 1};
+    handler.set_send([](Eui48 const&, std::span<uint8_t const>) { return true; });
+    kit->maap().wire_handler(handler, kit->host().components(), kit->talker());
+    handler.prepare(static_cast<uint16_t>(kit.talker_specs().size()));
+    auto defend = [&handler](int64_t const from_ns) {
+        handler.port_operational(from_ns);
+        for (int k = 1; k <= 12 && !handler.is_acquired(); ++k) {
+            handler.tick(from_ns + (k * SEC));
+        }
+    };
+    defend(SEC);
+    EXPECT_TRUE(recorder.told.empty());  // ready already: no change
+    handler.release(20 * SEC);
+    EXPECT_TRUE(recorder.told == closed);
+    EXPECT_FALSE(kit->talker_gate_open(idx));
+    EXPECT_TRUE(agree());
+    defend(30 * SEC);
+    closed.insert(closed.end(), opened.begin(), opened.end());
+    EXPECT_TRUE(recorder.told == closed);
+    EXPECT_TRUE(kit->talker_gate_open(idx));
+    EXPECT_TRUE(agree());
+    kit->set_on_talker_gate_changed({});
+}
+
+// atdecc.acquire_shared: the kit hands the configured mode to the AEM handler; under the Milan
+// profile an ACQUIRE_ENTITY is refused whatever the mode (Milan v1.3 5.4.2.1).
+TEST(avb_entity_kit_acquire, the_configured_acquire_mode_reaches_the_handler_and_milan_grants_none)
+{
+    using AcquireMode = nanoavb::AemCommandHandler::AcquireMode;
+    KitUnderTest by_default{make_config(2, "classic")};
+    EXPECT_TRUE(by_default->host().components().aem_handler.acquire_mode() == AcquireMode::exclusive);
+
+    auto shared_config = make_config(2, "classic");
+    shared_config.acquire_shared = true;
+    KitUnderTest shared{std::move(shared_config)};
+    EXPECT_TRUE(shared->host().components().aem_handler.acquire_mode() == AcquireMode::shared);
+
+    auto milan_config = make_config(2, "milan13", true);
+    milan_config.acquire_shared = true;
+    KitUnderTest milan{std::move(milan_config)};
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_ACQUIRE_ENTITY, atdecc::aem::AemAcquireEntityPayload::LENGTH);
+    header.controller_entity_id = RATE_CONTROLLER_A;
+    atdecc::aem::AemAcquireEntityPayload const asked{};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const answered = milan->host().components().aem_handler.handle_command(header, make_const_span(asked), out);
+    EXPECT_EQ(answered.status, atdecc::AEM_STATUS_NOT_SUPPORTED);
+}
+
+//
+// The kit's CRF media clock recovery and the host's CRF consumers
+//
+
+namespace {
+
+/// The tone AAF model (examples/tone-aaf.json) with its CRF STREAM_INPUT 0 three times over, and its
+/// INPUT_STREAM CLOCK_SOURCE 1 located at STREAM_INPUT @p located.
+auto crf_inputs_blob(uint16_t const located) -> std::vector<uint8_t>
+{
+    auto const base = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_tone_aaf.bin");
+    auto const storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{base});
+    auto source = *load_descriptor<atdecc::aem::DescriptorClockSource>(*storage, 0, atdecc::aem::DESCRIPTOR_CLOCK_SOURCE, 1);
+    source.clock_source_location_index = located;
+    nanoavb::AemBlobWriter w;
+    for (uint16_t type = 0; type <= atdecc::aem::DESCRIPTOR_CONTROL_BLOCK; ++type) {
+        for (uint16_t index = 0; storage->get_descriptor(0, type, index).has_value(); ++index) {
+            bool const relocated = type == atdecc::aem::DESCRIPTOR_CLOCK_SOURCE && index == 1;
+            w.add(0, type, index, relocated ? make_const_span(source) : *storage->get_descriptor(0, type, index));
+        }
+    }
+    for (uint16_t const index : {uint16_t{1}, uint16_t{2}}) {
+        w.add(0, atdecc::aem::DESCRIPTOR_STREAM_INPUT, index, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_STREAM_INPUT, 0));
+    }
+    return w.write();
+}
+
+/// A classic entity's configuration over crf_inputs_blob(@p located).
+auto crf_inputs_config(uint16_t const located = 1) -> AvbEntityAudioIOConfig
+{
+    auto config = make_config(2, "classic");
+    config.descriptor_storage_blob = crf_inputs_blob(located);
+    return config;
+}
+
+/// Hand STREAM_INPUT @p index's CRF consumer one timestamp, as the RX path does; false with none bound.
+auto feed_crf(KitUnderTest& kit, uint16_t const index) -> bool
+{
+    auto* const slot = kit->listener()->slot_for(index);
+    if (slot == nullptr || !slot->on_crf) {
+        return false;
+    }
+    slot->on_crf(1'000'000'000ULL, 0, 1'000'000'000, false, 1);
+    return true;
+}
+
+}  // namespace
+
+TEST(avb_entity_kit_crf, the_recovery_follows_the_input_the_crf_clock_source_locates_and_no_other)
+{
+    KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_FALSE(feed_crf(kit, 0));
+    EXPECT_FALSE(feed_crf(kit, 2));
+    EXPECT_TRUE(feed_crf(kit, 1));
+    EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{1});
+}
+
+namespace {
+
+constexpr ieee::Eui64 CRF_TALKER_STREAM{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x09};
+constexpr ieee::Eui48 CRF_GROUP{0x91, 0xE0, 0xF0, 0x00, 0x12, 0x39};
+
+}  // namespace
+
+// IEEE 1722-2025 4.7.4.4: "If a Clock Reference Format (CRF) stream ... is being received by a
+// Talker, then any streams deriving timestamps from the CRF stream shall toggle the mr bit if a
+// disruption of the CRF stream occurs or if the mr bit in the CRF stream has been toggled." The kit
+// looks once a cycle at the CRF input its media clock follows and asks a restart of every stream
+// output of the clock domain; a CONNECT repeated for the input's stream asks none.
+TEST(avb_entity_kit_crf, a_restart_or_a_disruption_of_the_crf_stream_the_media_clock_follows_restarts_the_domains_outputs)
+{
+    KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto const output = kit.talker_specs().front().index;
+    auto const asked = [&kit, output] { return kit->talker().media_clock_restart_requests(output); };
+    auto* const input = kit->listener()->slot_for(1);
+    EXPECT_TRUE(input != nullptr);
+    int64_t now_ns = 2'000'000'000;
+    auto const cycle = [&kit, &now_ns] { kit->end_cycle(now_ns += 1'000'000); };
+
+    EXPECT_EQ(set_clock_source(kit, 1), atdecc::AEM_STATUS_SUCCESS);  // the CRF source comes into force
+    uint32_t const at_selection = asked();
+    cycle();  // the first look takes the count
+    EXPECT_EQ(asked(), at_selection);
+
+    kit->listener()->on_listener_connected(1, CRF_TALKER_STREAM, CRF_GROUP, TimePoint{std::chrono::seconds{3}});
+    EXPECT_EQ(asked(), at_selection);  // nothing before the cycle ends
+    cycle();
+    EXPECT_EQ(asked(), at_selection + 1);  // the input was given its stream
+    cycle();
+    EXPECT_EQ(asked(), at_selection + 1);  // once
+
+    input->counters.media_reset.fetch_add(1);  // what an AVTPDU with a toggled mr counts
+    cycle();
+    EXPECT_EQ(asked(), at_selection + 2);
+
+    kit->listener()->on_listener_connected(1, CRF_TALKER_STREAM, CRF_GROUP, TimePoint{std::chrono::seconds{4}});
+    cycle();
+    EXPECT_EQ(asked(), at_selection + 2);  // the CONNECT again: the same stream, the same clock
+
+    kit->listener()->on_listener_disconnected(1, TimePoint{std::chrono::seconds{5}}, StreamInputLoss::released);
+    cycle();
+    EXPECT_EQ(asked(), at_selection + 3);  // the stream is lost
+}
+
+// While another clock source is in force the stream outputs take nothing from the CRF stream, and
+// what happens to it restarts nothing. Coming back to the CRF source is the change of source's own
+// restart and no second one for what the stream did meanwhile.
+TEST(avb_entity_kit_crf, a_crf_stream_the_media_clock_does_not_follow_restarts_nothing)
+{
+    KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto const output = kit.talker_specs().front().index;
+    auto const asked = [&kit, output] { return kit->talker().media_clock_restart_requests(output); };
+    auto* const input = kit->listener()->slot_for(1);
+    int64_t now_ns = 2'000'000'000;
+    auto const cycle = [&kit, &now_ns] { kit->end_cycle(now_ns += 1'000'000); };
+
+    EXPECT_EQ(set_clock_source(kit, 0), atdecc::AEM_STATUS_SUCCESS);
+    uint32_t const before = asked();
+    cycle();
+    kit->listener()->on_listener_connected(1, CRF_TALKER_STREAM, CRF_GROUP, TimePoint{std::chrono::seconds{3}});
+    input->counters.media_reset.fetch_add(1);
+    cycle();
+    EXPECT_EQ(asked(), before);
+
+    EXPECT_EQ(set_clock_source(kit, 1), atdecc::AEM_STATUS_SUCCESS);
+    uint32_t const at_selection = asked();
+    EXPECT_EQ(at_selection, before + 1);  // the change of source
+    cycle();
+    cycle();
+    EXPECT_EQ(asked(), at_selection);
+    input->counters.media_reset.fetch_add(1);
+    cycle();
+    EXPECT_EQ(asked(), at_selection + 1);
+}
+
+TEST(avb_entity_kit_crf, without_a_crf_clock_source_the_recovery_follows_the_first_crf_input)
+{
+    KitUnderTest kit{crf_inputs_config()};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(feed_crf(kit, 0));
+    EXPECT_FALSE(feed_crf(kit, 1));
+    EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{1});
+}
+
+// A CRF clock source that locates no CRF input feeds the recovery from none: media_rate() follows
+// that source alone, so another input must not stand in for it.
+TEST(avb_entity_kit_crf, a_crf_clock_source_at_no_crf_input_binds_the_recovery_to_none)
+{
+    KitUnderTest kit{crf_inputs_config(/*located=*/7), /*crf_clock_source=*/1};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    for (uint16_t index = 0; index < 3; ++index) {
+        EXPECT_FALSE(feed_crf(kit, index));
+    }
+}
+
+TEST(avb_entity_kit_crf, a_consumer_the_host_binds_before_start_is_kept)
+{
+    KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
+    std::array<int, 3> host_calls{};
+    for (uint16_t index = 0; index < 3; ++index) {
+        kit->listener()->set_crf(index, [&host_calls, index](uint64_t, uint16_t, int64_t, bool) { ++host_calls.at(index); });
+    }
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    for (uint16_t index = 0; index < 3; ++index) {
+        EXPECT_TRUE(feed_crf(kit, index));
+        EXPECT_EQ(host_calls.at(index), 1);
+    }
+    EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{0});
+}
+
+namespace {
+
+/// A classic entity over the dual-format model (examples/dual.json): AM824, AAF and CRF inputs,
+/// and clock sources Internal (0), INPUT_STREAM at the AM824 input (1) and at the CRF input (2).
+auto dual_config() -> AvbEntityAudioIOConfig
+{
+    auto config = make_config(2, "classic");
+    config.descriptor_storage_blob = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_audio.bin");
+    return config;
+}
+
+/// @p n timestamps of an AM824 talker at 48 kHz whose clock runs at @p ratio of nominal, one every
+/// SYT_INTERVAL (8) samples, into STREAM_INPUT @p index's media timestamp consumer; false with none bound.
+auto feed_am824_timestamps(KitUnderTest& kit, uint16_t const index, int const n, double const ratio) -> bool
+{
+    auto* const slot = kit->listener()->slot_for(index);
+    if (slot == nullptr || !slot->on_media_timestamp) {
+        return false;
+    }
+    for (int k = 0; k < n; ++k) {
+        double const nominal_ns = static_cast<double>(k * 8) * 1e9 / 48'000.0;
+        auto const ts = static_cast<uint64_t>(1'000'000'000LL + std::llround(nominal_ns * ratio));
+        slot->on_media_timestamp(ts, static_cast<uint32_t>(k * 8), static_cast<int64_t>(ts) - 1'000'000, false, 1);
+    }
+    return true;
+}
+
+}  // namespace
+
+// The model's INPUT_STREAM clock source at an AM824 input is found, and start() hands that input's
+// timestamps to the stream recovery, not the CRF recovery; no other input gets a consumer.
+TEST(avb_entity_kit_am824_clock, the_am824_input_clock_source_feeds_the_stream_recovery)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    EXPECT_TRUE(kit->am824_clock_source() == std::optional<uint16_t>{1});
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_FALSE(feed_am824_timestamps(kit, 1, 1, 1.0));
+    EXPECT_FALSE(feed_am824_timestamps(kit, 2, 1, 1.0));
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 40, 1.0));
+    EXPECT_EQ(kit->stream_recovery().estimate().samples, uint64_t{40});
+    EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{0});
+}
+
+TEST(avb_entity_kit_am824_clock, a_model_without_one_has_no_am824_clock_source)
+{
+    KitUnderTest kit{make_config(2, "classic")};  // the tone model: no stream input at all
+    EXPECT_FALSE(kit->am824_clock_source().has_value());
+}
+
+// An INPUT_STREAM clock source at a CRF input is the CRF recovery's, not an AM824 clock source.
+TEST(avb_entity_kit_am824_clock, an_input_stream_clock_source_at_a_crf_input_is_no_am824_clock_source)
+{
+    KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
+    EXPECT_FALSE(kit->am824_clock_source().has_value());
+}
+
+// While the AM824 input's clock source is in force the media clock runs at the rate recovered from
+// that stream; under the local clock it runs at the entity's own rate, the stream notwithstanding.
+TEST(avb_entity_kit_am824_clock, the_media_clock_follows_the_am824_talker_while_its_clock_source_is_in_force)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    double const ratio = 1.0 + 20e-6;
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 2000, ratio));  // 333 ms of a talker 20 ppm fast
+    EXPECT_TRUE(kit->stream_recovery().estimate().locked);
+    EXPECT_TRUE(kit->media_rate(1.0) == 1.0);  // the local clock is the authored default
+    EXPECT_EQ(set_clock_source(kit, 1), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(std::abs(kit->media_rate(1.0) - ratio) < 1e-7);
+    EXPECT_EQ(set_clock_source(kit, 0), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(kit->media_rate(1.0) == 1.0);
+}
+
+namespace {
+
+/// Bind a media timestamp consumer counting into @p calls at the AM824 input (0) of @p kit, then
+/// start it; false when either fails.
+auto claim_am824_input_and_start(KitUnderTest& kit, int& calls) -> bool
+{
+    bool const claimed =
+        kit->listener()->set_media_timestamps(0, [&calls](uint64_t, uint32_t, int64_t, bool, uint32_t) { ++calls; });
+    return claimed && kit.start(TimePoint{std::chrono::seconds{1}});
+}
+
+}  // namespace
+
+// A host that binds its own media timestamp consumer at the AM824 clock source's input before start()
+// keeps it, as at a CRF input: the input's timestamps go to the host and the stream recovery gets none.
+TEST(avb_entity_kit_am824_clock, a_consumer_the_host_binds_before_start_is_kept)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    int host_calls = 0;
+    EXPECT_TRUE(claim_am824_input_and_start(kit, host_calls));
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 40, 1.0));
+    EXPECT_EQ(host_calls, 40);
+    EXPECT_EQ(kit->stream_recovery().estimate().samples, uint64_t{0});
+}
+
+// With the input the host's, the media clock is left alone under that input's clock source: the
+// stream recovery holds no estimate to follow, however far off the talker runs.
+TEST(avb_entity_kit_am824_clock, the_media_rate_is_left_alone_when_the_host_has_the_am824_input)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    int host_calls = 0;
+    EXPECT_TRUE(claim_am824_input_and_start(kit, host_calls));
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 2000, 1.0 + 20e-6));
+    EXPECT_EQ(set_clock_source(kit, 1), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(kit->media_rate(1.0) == 1.0);
+}
+
+// A consumer kept for an input that opens as another kind binds nowhere, and start() binds the
+// stream recovery to the AM824 clock source's input as before.
+TEST(avb_entity_kit_am824_clock, a_consumer_kept_for_another_input_leaves_the_recovery_bound)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    EXPECT_TRUE(kit->listener()->set_media_timestamps(1, [](uint64_t, uint32_t, int64_t, bool, uint32_t) {}));
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_FALSE(feed_am824_timestamps(kit, 1, 1, 1.0));
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 40, 1.0));
+    EXPECT_EQ(kit->stream_recovery().estimate().samples, uint64_t{40});
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_kit_test)

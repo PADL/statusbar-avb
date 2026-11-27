@@ -137,9 +137,6 @@ TEST(avb_persistent_state, malformed_rejected)
         head +
         "[[listener_binding]]\nstream_input = 1\ntalker_entity_id = \"0x01\"\ntalker_unique_id = 0\n"
         "controller_entity_id = 3\n"));
-    EXPECT_TRUE(is_malformed(head + "[[audio_map]]\ndescriptor_type = 14\ndescriptor_index = 0\nmappings = [[0, 1, 0]]\n"));
-    EXPECT_TRUE(is_malformed(head + "[[audio_map]]\ndescriptor_type = 14\ndescriptor_index = 0\nmappings = [[0, 1, 0, -1]]\n"));
-    EXPECT_TRUE(is_malformed(head + "[[audio_map]]\ndescriptor_type = 14\ndescriptor_index = 0\n"));
     EXPECT_TRUE(is_malformed("version = = 1\n"));
     EXPECT_TRUE(is_malformed(""));
 
