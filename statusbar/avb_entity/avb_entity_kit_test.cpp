@@ -1849,7 +1849,7 @@ TEST(avb_entity_kit_stream_port, the_auto_backend_tries_xdp_then_rawnet)
 
 // The Milan talker through the kit on a nonexistent interface (sends fail
 // quietly): declarations follow probes (Milan v1.2 Section 4.3.3.1), and the
-// presentation offset goes only through the entity's hook, never while streaming.
+// presentation offset goes through the entity's hook where it has one, never while streaming.
 
 TEST(avb_entity_kit_milan_talker, presentation_offset_through_the_entity)
 {
