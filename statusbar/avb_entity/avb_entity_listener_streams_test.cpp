@@ -38,6 +38,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -124,7 +125,7 @@ TEST(listener_connection, a_change_of_the_msrp_declaration_is_spoken_of_for_the_
 {
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     auto const sid = [](ieee::Eui64 const& stream) {
         nanoavb::StreamId id{};
@@ -194,7 +195,7 @@ TEST(listener_connection, a_slot_connected_again_to_its_stream_follows_the_talke
 {
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     auto const record = [&donor](ieee::Eui64 const& stream) {
         nanoavb::StreamId sid{};
@@ -553,7 +554,7 @@ void publish_connections(ListenerStreams& ls, AvbEntityAudioIO& donor)
         if (stream != nullptr && stream->connected) {
             ls.on_listener_connected(sink, stream->stream_id, stream->stream_dest_mac, sm::TimePoint{});
         } else {
-            ls.on_listener_disconnected(sink, sm::TimePoint{});
+            ls.on_listener_disconnected(sink, sm::TimePoint{}, StreamInputLoss::released);
         }
     }
 }
@@ -1226,7 +1227,7 @@ TEST(listener_port, groups_are_joined_and_left_on_the_port)
     ls.on_listener_connected(1, ieee::Eui64{}, kAafGroup, sm::TimePoint{});
     EXPECT_EQ(wire.joined_multicast_groups().size(), size_t{2});
     EXPECT_TRUE(std::ranges::find(wire.joined_multicast_groups(), kAafGroup) != wire.joined_multicast_groups().end());
-    ls.on_listener_disconnected(1, sm::TimePoint{});
+    ls.on_listener_disconnected(1, sm::TimePoint{}, StreamInputLoss::released);
     EXPECT_EQ(wire.joined_multicast_groups().size(), size_t{1});
     EXPECT_TRUE(wire.joined_multicast_groups()[0] == static_group);
 }
@@ -2125,6 +2126,63 @@ TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_is_discarded)
     EXPECT_EQ(slot.counters.unsupported_format.load(), 3U);
 }
 
+// The AAF AVTPDU of another format was the next of its stream all the same (Milan v1.3 Table 5.6).
+TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_keeps_its_place_in_the_sequence)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    auto const& c = ls.slot_for(0)->counters;
+    auto receive = [&ls](uint64_t const word, uint8_t const seq, bool const mr) {
+        auto frame = aaf_frame_of_word(word);
+        frame[2] = seq;
+        frame[1] = static_cast<uint8_t>(mr ? (frame[1] | 0x08U) : (frame[1] & ~0x08U));
+        ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    };
+    receive(AAF_96K_INT32_8CH, 40, false);
+    receive(aaf_96k_of(2), 41, false);  // two channels on an input of eight: refused, in sequence
+    receive(AAF_96K_INT32_8CH, 42, false);
+    EXPECT_EQ(c.unsupported_format.load(), 1U);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+    receive(aaf_96k_of(2), 43, true);  // refused, and mr toggled in it
+    receive(AAF_96K_INT32_8CH, 44, true);
+    EXPECT_EQ(c.unsupported_format.load(), 2U);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 1U);
+    receive(aaf_96k_of(2), 50, true);  // refused and out of sequence: one mismatch, none for the next
+    receive(AAF_96K_INT32_8CH, 51, true);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 1U);
+}
+
+// A stream header of another version has no sequence_num or mr where version 0 has them: such an AVTPDU is
+// received and unsupported, and the run is left as it was.
+TEST(listener_format, an_avtpdu_of_another_header_version_is_unsupported_and_leaves_the_run_alone)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    auto const& c = ls.slot_for(0)->counters;
+    auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+    frame[2] = 10;
+    ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    auto other = aaf_frame_of_word(AAF_96K_INT32_8CH);
+    other[1] = static_cast<uint8_t>(other[1] | 0x18U);  // version 1, and what would be mr
+    other[2] = 99;
+    ls.on_stream_rx_frame(other, FORMAT_NOW);
+    EXPECT_EQ(c.unsupported_format.load(), 1U);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+    frame[2] = 11;
+    ls.on_stream_rx_frame(frame, FORMAT_NOW);  // compared with 10, the last of version 0
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+}
+
 TEST(listener_format, an_input_refuses_a_format_it_cannot_be_brought_to)
 {
     auto donor = make_donor();
@@ -2181,6 +2239,33 @@ TEST(listener_format, the_format_is_kept_by_stream_index_and_outlives_the_slots)
     ls.on_stream_rx_frame(aaf_frame_of_word(aaf_96k_of(2)), FORMAT_NOW.count());
     EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
     EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
+}
+
+// IEEE 1722-2025 4.7.4.2: "AVTPDUs with sv set to zero (0) are ignored by a Listener."
+TEST(listener_format, an_aaf_frame_with_sv_clear_is_ignored_and_not_refused)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    KeepingSink sink{};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, &sink};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    HeardChannels heard{};
+    ls.set_consume(0, heard.consumer());
+
+    auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+    frame[1] &= 0x7F;  // sv 0: the octets where the stream_id would be are this stream's all the same
+    ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 0);
+    EXPECT_EQ(sink.calls, 0);
+    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{0});
+    EXPECT_EQ(ls.slot_for(0)->rx_bad.load(), uint64_t{0});
+    EXPECT_EQ(ls.slot_for(0)->counters.frames_rx.load(), 0U);
+    EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
+    frame[1] |= 0x80;
+    ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 8);
+    EXPECT_EQ(ls.slot_for(0)->counters.frames_rx.load(), 1U);
 }
 
 TEST(listener_format, the_raw_sink_is_handed_frames_of_the_opened_channel_count)
