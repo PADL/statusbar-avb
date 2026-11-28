@@ -11,6 +11,8 @@
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_shaper.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
+#include "statusbar/buffer/file_write.hpp"
+#include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/net/net_interface_info.hpp"
@@ -3436,8 +3438,10 @@ void AvbEntityKit::restore_bindings()
         apply_saved_listener_bindings();
         return;
     }
+    // Another model's bindings that could not be discarded are neither restored nor written over (follow_model_...).
     host_.enable_listener_binding_persistence(
-        state_file(config_.listener_bindings_path, entity_state_file::LISTENER_BINDINGS, milan));
+        milan_bindings_kept_aside_ ? std::string{}
+                                   : state_file(config_.listener_bindings_path, entity_state_file::LISTENER_BINDINGS, milan));
     // A restored binding is bound, and its started/stopped state restored with it (Milan v1.3
     // Sections 5.3.8.10, 5.3.8.7): its unbind is then no interruption.
     follow_inputs_bound();
@@ -3754,10 +3758,11 @@ auto AvbEntityKit::served_entity_model_id() const -> uint64_t
 }
 
 void AvbEntityKit::load_persistent_state()
-{
+{  // NOLINT(statusbar-block-statements) the persistence flags reset together before a load
     persistence_active_ = false;
     persistence_blocked_ = false;
     persist_pending_ = false;
+    milan_bindings_kept_aside_ = false;
     saved_bindings_.clear();
     persistent_state_path_ = persistent_state_file(false);  // the directory is made by the first save
     if (!persistent_state_path_.empty()) {
@@ -3768,15 +3773,73 @@ void AvbEntityKit::load_persistent_state()
 void AvbEntityKit::restore_persistent_state()
 {
     // A classic listener's bindings file is imported once; a Milan one's is the host's own.
-    bool const import_bindings = listener_ != nullptr && !host_.components().acmp_is_milan();
     auto loaded = avb_entity::load_persistent_state(
-        persistent_state_path_, served_entity_model_id(), import_bindings ? config_.listener_bindings_path : std::string{});
+        persistent_state_path_,
+        served_entity_model_id(),
+        listener_ != nullptr && !host_.components().acmp_is_milan() ? config_.listener_bindings_path : std::string{});
     save_settings_changes();
     if (!notify_persistent_state_outcome(loaded)) {
         return;
     }
     apply_saved_settings(loaded.state);
     saved_bindings_ = std::move(loaded.state.listener_bindings);
+    follow_model_for_milan_bindings(loaded.outcome);
+}
+
+void AvbEntityKit::follow_model_for_milan_bindings(PersistentStateOutcome const outcome)
+{
+    // Its bindings name stream inputs by index (Milan v1.3 Section 5.3.8.3): another model's bind other inputs. The
+    // persistent state is their model's record: discarded on a known model change, kept wherever it cannot be known.
+    auto const path = milan_bindings_file();
+    bool const changed = outcome == PersistentStateOutcome::model_changed;
+    if (path.empty() || (!changed && !milan_bindings_model_unknown(outcome))) {
+        return;
+    }
+    if (changed && !discard_milan_bindings(path)) {
+        milan_bindings_kept_aside_ = true;  // not emptied: not restored this start, nor recorded as this model's
+        persistence_blocked_ = true;        // so nothing says this model's beside them this run
+        return;
+    }
+    save_persisted(serialize_persistent_state(collect_persistent_state()));  // this model's: a later change is known
+}
+
+auto AvbEntityKit::milan_bindings_model_unknown(PersistentStateOutcome const outcome) const noexcept -> bool
+{
+    // The state directory's own bindings file, beside a persistent state that names no model.
+    return config_.listener_bindings_path.empty() &&
+        (outcome == PersistentStateOutcome::fresh || outcome == PersistentStateOutcome::corrupt);
+}
+
+auto AvbEntityKit::discard_milan_bindings(std::string const& path) -> bool
+{
+    auto const saved = load_saved_listener_bindings(path);
+    if (!saved.has_value() || saved->empty()) {
+        return true;  // none, or unreadable: the host says so as it loads them
+    }
+    // Durably, before the persistent state says this model's: a power loss never leaves the old ones beside it.
+    auto const text = serialize_milan_listener_bindings({});
+    if (auto const emptied = write_file_durably(path, make_const_span(text)); !emptied) {
+        host_.ctl_log().warning(
+            "kit: {} Milan listener binding(s) saved for another entity model could not be discarded (error {}): not "
+            "restored, and nothing is saved this run",
+            saved->size(),
+            emptied.error().value());
+        return false;
+    }
+    host_.ctl_log().warning("kit: {} Milan listener binding(s) saved for another entity model: discarded", saved->size());
+    return true;
+}
+
+auto AvbEntityKit::milan_bindings_file() const -> std::string
+{
+    if (listener_ == nullptr || !host_.components().acmp_is_milan()) {
+        return {};
+    }
+    if (!config_.listener_bindings_path.empty() || config_.state_dir.empty()) {
+        return config_.listener_bindings_path;  // named, or nowhere
+    }
+    auto const dir = entity_state_dir_path(config_.state_dir, host_.components().acmp_listener.entity_id());
+    return entity_state_file_path(dir, entity_state_file::LISTENER_BINDINGS);
 }
 
 void AvbEntityKit::save_settings_changes()
