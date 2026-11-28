@@ -1422,6 +1422,7 @@ class AvbEntityKit
     sg14::inplace_vector<std::pair<uint16_t, uint16_t>, 2 * MAX_ENTITY_STREAMS> format_notifications_{};
     /// The persistent state: the bindings start() arms once the listener is up, and the text
     /// last written (persist() skips an unchanged state).
+    bool milan_bindings_kept_aside_{false};  ///< another model's Milan bindings not discarded: neither restored nor saved
     std::vector<PersistedListenerBinding> saved_bindings_{};
     std::string persisted_text_{};
     /// The persistent state's file: entity-state in the entity's state directory, empty without one.
