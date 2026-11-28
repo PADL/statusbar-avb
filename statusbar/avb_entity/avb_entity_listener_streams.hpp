@@ -331,6 +331,12 @@ struct ListenerStreams
     void tally_crf_pdu(ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, avtp::Nanoseconds now);
     /// A lock gained by an AVTPDU that crossed the input's loss of its stream is given up.
     void drop_lock_of_a_lost_stream(ListenerStreamSlot& slot);
+    /// @p frame, an AVTPDU of @p slot's stream that the input does not take, is counted
+    /// (tally_rejected_stream_input_packet): received, UNSUPPORTED_FORMAT, and its sequence_num and mr
+    /// kept, read from where every version 0 stream header and the CRF header have them (IEEE 1722-2025
+    /// 4.7.4, 10.4). A frame of another header version has neither there and is counted as received and
+    /// unsupported alone. RX thread.
+    void tally_rejected_pdu(ListenerStreamSlot& slot, std::span<uint8_t const> frame, avtp::Nanoseconds now);
     /// The source generation of @p pdu's timestamps: never 0, and a new one, not used before by this
     /// listener, for @p slot's first AVTPDU, after the input was given a stream (another, or its
     /// own again after losing it), or when the stream_id changed; so a change of stream may step

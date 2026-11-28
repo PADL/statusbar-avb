@@ -255,6 +255,13 @@ void tally_discarded_stream_input_packet(StreamInputCounters& c) noexcept
     forget_run(c);
 }
 
+void tally_rejected_stream_input_packet(StreamInputCounters& c, uint8_t const seq, bool const mr)
+{
+    // The arrival and UNSUPPORTED_FORMAT, as for any AVTPDU that is not of the format; then its place in the run.
+    tally_stream_input_packet(c, seq, 0, false, false, mr, /*format_ok=*/false, 0, /*ts_sparse=*/false, 0, 0, 0);
+    tally_continuity(c, seq, mr);
+}
+
 void tally_stream_input_packet(
     StreamInputCounters& c,
     uint8_t const seq,

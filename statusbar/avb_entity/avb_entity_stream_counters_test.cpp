@@ -24,6 +24,7 @@ using statusbar::avb_entity::StreamInputIntervals;
 using statusbar::avb_entity::StreamOutputIntervals;
 using statusbar::avb_entity::StreamOutputTotals;
 using statusbar::avb_entity::tally_discarded_stream_input_packet;
+using statusbar::avb_entity::tally_rejected_stream_input_packet;
 using statusbar::avb_entity::tally_stream_input_packet;
 
 namespace {
@@ -92,6 +93,62 @@ TEST(stream_counters, unsupported_format_counts_and_short_circuits)
     EXPECT_EQ(c.unsupported_format.load(), 1U);
     EXPECT_EQ(c.timestamp_valid.load(), 0U);
     EXPECT_EQ(c.timestamp_not_valid.load(), 0U);  // short-circuited before tv check
+}
+
+// Milan v1.3 Table 5.6: SEQ_NUM_MISMATCH and MEDIA_RESET are counted over the Stream Data AVTPDUs received,
+// whatever their format. An AVTPDU the input refuses keeps its place in the run.
+TEST(stream_counters, a_refused_avtpdu_in_sequence_leaves_the_next_one_in_sequence)
+{
+    StreamInputCounters c;
+    feed(c, 5, 0, true, false);
+    tally_rejected_stream_input_packet(c, 6, /*mr=*/false);
+    feed(c, 7, 250'000, true, false);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+    EXPECT_EQ(c.frames_rx.load(), 3U);
+    EXPECT_EQ(c.unsupported_format.load(), 1U);
+    EXPECT_EQ(c.timestamp_valid.load(), 2U);  // nothing of the refused one's timestamp
+    EXPECT_EQ(c.timestamp_not_valid.load(), 0U);
+}
+
+TEST(stream_counters, a_refused_avtpdu_out_of_sequence_is_one_mismatch_and_not_two)
+{
+    StreamInputCounters c;
+    feed(c, 5, 0, true, false);
+    tally_rejected_stream_input_packet(c, 9, /*mr=*/false);  // 6, 7, 8 lost
+    feed(c, 10, 625'000, true, false);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 1U);
+    EXPECT_EQ(c.unsupported_format.load(), 1U);
+}
+
+TEST(stream_counters, a_toggle_of_mr_in_a_refused_avtpdu_is_counted_there_and_once)
+{
+    StreamInputCounters c;
+    feed(c, 0, 0, true, false);
+    tally_rejected_stream_input_packet(c, 1, /*mr=*/true);  // toggled in the one refused
+    EXPECT_EQ(c.media_reset.load(), 1U);
+    tally_rejected_stream_input_packet(c, 2, /*mr=*/true);  // held: no toggle
+    EXPECT_EQ(c.media_reset.load(), 1U);
+    feed(c, 3, 375'000, true, false);  // back to 0 in the next one taken: another toggle
+    EXPECT_EQ(c.media_reset.load(), 2U);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+}
+
+TEST(stream_counters, a_refused_avtpdu_first_on_an_input_is_compared_with_nothing)
+{
+    StreamInputCounters c;
+    tally_rejected_stream_input_packet(c, 200, /*mr=*/true);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+    tally_stream_input_packet(
+        c, 201, 0, true, false, /*mr=*/true, /*format_ok=*/true, SAMPLES_PER_PKT, false, GPTP_OFF, LOCK_TOL_NS, FS);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+    // After the input lost its stream the run starts again, at a refused AVTPDU as at any other.
+    restart_stream_input(c);
+    tally_rejected_stream_input_packet(c, 7, /*mr=*/false);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
 }
 
 TEST(stream_counters, sequence_gap_is_flagged)

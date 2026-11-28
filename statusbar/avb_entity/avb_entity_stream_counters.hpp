@@ -122,6 +122,19 @@ void tally_stream_input_packet(
     uint32_t lock_tolerance_ns,
     uint32_t sample_rate_hz);
 
+/// One received AVTPDU the input does not take: not of its format, or not well
+/// formed past the two header fields read for it here. It counts as received
+/// and as UNSUPPORTED_FORMAT, as tally_stream_input_packet() counts one with
+/// format_ok false, and it keeps its place in the stream: @p seq and @p mr are
+/// its sequence_num and mr, followed as every AVTPDU's are. Milan v1.3 Table
+/// 5.6 counts SEQ_NUM_MISMATCH for "a Stream Data AVTPDU ... received with a
+/// non-sequential sequence_num field" and MEDIA_RESET when mr "was toggled in
+/// any of the received Stream Data AVTPDUs", whatever their format. So the
+/// AVTPDU after one refused is not out of sequence for it, and a toggle of mr
+/// it carried is counted. Nothing of its timestamp is counted and the media
+/// lock is left as it is. RX thread.
+void tally_rejected_stream_input_packet(StreamInputCounters& c, uint8_t seq, bool mr);
+
 /// One received packet of a stopped input, discarded unread (Milan v1.3
 /// 5.3.8.7: "a stopped Stream Input shall discard the Stream AVTPDUs it
 /// receives"). It counts as received, FRAMES_RX, and as nothing else. An

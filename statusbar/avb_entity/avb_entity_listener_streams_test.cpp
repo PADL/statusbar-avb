@@ -680,6 +680,51 @@ TEST(listener_consume, an_am824_frame_reaches_both_consumers_with_its_presentati
     EXPECT_EQ(timed_calls, 8);
 }
 
+// Milan v1.3 Table 5.6: the AM824 AVTPDU whose header the input refuses was the next of its stream all the same.
+// Its sequence_num and mr are followed, so the AVTPDU after it is in sequence and a toggle of mr in it is counted.
+TEST(listener_consume, a_refused_am824_avtpdu_keeps_its_place_in_the_sequence)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
+    StreamSpec spec{};
+    spec.index = 0;
+    spec.format_word = AM824_48K_8CH;
+    spec.format = decode_stream_format(AM824_48K_8CH);
+    EXPECT_TRUE(ls.open_stream(spec).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    avtp::Am824StreamOutputContext talker{tsn::StreamId{}, avtp::Am824SampleRate::rate_48_khz, 8, 0};
+    avtp::Am824Pdu pdu{};
+    pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
+    std::array<uint8_t, avtp::Am824Pdu::HEADER_LENGTH + (6 * 8 * 4)> frame{};
+    auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
+    auto const ahead = NOW + avtp::Nanoseconds{2'000'000};
+    EXPECT_EQ(avtp::am824_serialize_mbla(talker, pdu, payload, 6, ahead, [](uint8_t, std::span<float>) {}), payload.size());
+    span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
+    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
+    /// The frame with @p seq, its stream id marked valid or not (not: the input refuses it), and @p mr.
+    auto receive = [&ls, &frame, NOW](uint8_t const seq, bool const taken, bool const mr) {
+        auto copy = frame;
+        copy[2] = seq;
+        copy[1] = static_cast<uint8_t>((copy[1] & 0x77U) | (taken ? 0x80U : 0U) | (mr ? 0x08U : 0U));
+        ls.on_stream_rx_frame(copy, NOW);
+    };
+    auto const& c = ls.slot_for(0)->counters;
+    receive(20, true, false);
+    receive(21, false, false);  // refused, in sequence
+    receive(22, true, false);
+    EXPECT_EQ(c.unsupported_format.load(), 1U);
+    EXPECT_EQ(c.frames_rx.load(), 3U);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+    receive(23, false, true);  // refused, and mr toggled in it
+    receive(24, true, true);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 1U);
+}
+
 // A CRF frame through the listener: each timestamp of the packet reaches
 // the consumer with the time the frame was received at.
 TEST(listener_crf, a_crf_frame_hands_each_timestamp_to_the_consumer_with_its_receive_time)
@@ -1041,6 +1086,41 @@ TEST(listener_crf, a_crf_frame_cut_short_of_its_timestamp_or_of_its_header_is_un
     }
 }
 
+// Milan v1.3 Table 5.6 counts SEQ_NUM_MISMATCH and MEDIA_RESET over the Stream Data AVTPDUs received. A CRF
+// AVTPDU the input refuses was still the next of its stream: the one after it is in sequence.
+TEST(listener_crf, a_refused_crf_avtpdu_keeps_its_place_in_the_sequence)
+{
+    CrfInputUnderTest crf;
+    crf.receive(4);
+    auto const events = crf.ls.crf_media_clock_events(1);
+    crf.cut = 1;  // one AVTPDU cut short: refused
+    crf.receive(1);
+    crf.cut = 0;
+    crf.receive(4);
+    EXPECT_EQ(crf.counters().unsupported_format.load(), 1U);
+    EXPECT_EQ(crf.counters().frames_rx.load(), 9U);
+    EXPECT_EQ(crf.counters().seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(crf.counters().media_reset.load(), 0U);
+    EXPECT_TRUE(crf.ls.crf_media_clock_events(1) == events);  // and the domain's outputs are not restarted for it
+}
+
+// IEEE 1722-2025 4.7.4.4: mr toggled in the CRF stream is a restart of the media clock, in an AVTPDU the input
+// could not take as in any other: it is counted where it happened, and once.
+TEST(listener_crf, a_toggle_of_mr_in_a_refused_crf_avtpdu_is_a_media_reset)
+{
+    CrfInputUnderTest crf;
+    crf.receive(4);
+    crf.mr = true;
+    crf.cut = 1;
+    crf.receive(1);
+    EXPECT_EQ(crf.counters().media_reset.load(), 1U);
+    crf.cut = 0;
+    crf.receive(4);  // mr held at 1: nothing more
+    EXPECT_EQ(crf.counters().media_reset.load(), 1U);
+    EXPECT_EQ(crf.counters().seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(crf.counters().unsupported_format.load(), 1U);
+}
+
 namespace {
 
 /// The Milan Base format at 96 kHz (AAF, 32 bit integer, 12 samples per
@@ -1183,6 +1263,63 @@ TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_is_discarded)
     EXPECT_EQ(heard.total(), 8);
     EXPECT_EQ(slot.rx_packets.load(), uint64_t{1});
     EXPECT_EQ(slot.counters.unsupported_format.load(), 3U);
+}
+
+// The AAF AVTPDU of another format was the next of its stream all the same (Milan v1.3 Table 5.6).
+TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_keeps_its_place_in_the_sequence)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    auto const& c = ls.slot_for(0)->counters;
+    auto receive = [&ls](uint64_t const word, uint8_t const seq, bool const mr) {
+        auto frame = aaf_frame_of_word(word);
+        frame[2] = seq;
+        frame[1] = static_cast<uint8_t>(mr ? (frame[1] | 0x08U) : (frame[1] & ~0x08U));
+        ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    };
+    receive(AAF_96K_INT32_8CH, 40, false);
+    receive(aaf_96k_of(2), 41, false);  // two channels on an input of eight: refused, in sequence
+    receive(AAF_96K_INT32_8CH, 42, false);
+    EXPECT_EQ(c.unsupported_format.load(), 1U);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+    receive(aaf_96k_of(2), 43, true);  // refused, and mr toggled in it
+    receive(AAF_96K_INT32_8CH, 44, true);
+    EXPECT_EQ(c.unsupported_format.load(), 2U);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 1U);
+    receive(aaf_96k_of(2), 50, true);  // refused and out of sequence: one mismatch, none for the next
+    receive(AAF_96K_INT32_8CH, 51, true);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 1U);
+}
+
+// A stream header of another version has no sequence_num or mr where version 0 has them: such an AVTPDU is
+// received and unsupported, and the run is left as it was.
+TEST(listener_format, an_avtpdu_of_another_header_version_is_unsupported_and_leaves_the_run_alone)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    auto const& c = ls.slot_for(0)->counters;
+    auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+    frame[2] = 10;
+    ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    auto other = aaf_frame_of_word(AAF_96K_INT32_8CH);
+    other[1] = static_cast<uint8_t>(other[1] | 0x18U);  // version 1, and what would be mr
+    other[2] = 99;
+    ls.on_stream_rx_frame(other, FORMAT_NOW);
+    EXPECT_EQ(c.unsupported_format.load(), 1U);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+    frame[2] = 11;
+    ls.on_stream_rx_frame(frame, FORMAT_NOW);  // compared with 10, the last of version 0
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
 }
 
 TEST(listener_format, an_input_refuses_a_format_it_cannot_be_brought_to)

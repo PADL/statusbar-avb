@@ -337,7 +337,8 @@ gives the counters:
 | Counter | From a CRF AVTPDU |
 |---|---|
 | FRAMES_RX | every AVTPDU on the stream, a refused one too |
-| SEQ_NUM_MISMATCH, MEDIA_RESET, TIMESTAMP_UNCERTAIN | sequence_num, mr and tu of its header |
+| SEQ_NUM_MISMATCH, MEDIA_RESET | sequence_num and mr of its header, a refused one's too: it was the next of its stream all the same (Table 5.6 counts them over the Stream Data AVTPDUs received) |
+| TIMESTAMP_UNCERTAIN | tu of the header of each accepted one |
 | UNSUPPORTED_FORMAT | its type, base frequency, pull, timestamp interval or number of timestamps is not the input's format's, or the frame is too short for them. Such an AVTPDU reaches no consumer: a clock of another format is not this input's clock |
 | TIMESTAMP_VALID | each accepted one: a CRF AVTPDU always carries its timestamps |
 | LATE_TIMESTAMP, EARLY_TIMESTAMP | its first timestamp against the receive time, as an AAF AVTPDU's avtp_timestamp. A late one is counted and still feeds the clock recovery |
@@ -548,7 +549,7 @@ itself is refused NOT_SUPPORTED, as is a format no entry describes.
 | What may change | the channel count of an AAF input. The sample rate is the media clock's, and the sample format, bit depth and samples per AVTPDU stay as the model authors them: a listed format that changes one of those is answered NOT_SUPPORTED |
 | When | while the input is not in use (the profile table above). The format in force named again is accepted at any time |
 | A stream output | keeps the one format its serializer was made for; any other is NOT_SUPPORTED |
-| An AVTPDU that is not of the input's format | discarded and counted UNSUPPORTED_FORMAT (4.4.2.2): its nsr, sample format, bit depth and channels per frame are compared, and its length when the format names the samples per AVTPDU. Under both profiles |
+| An AVTPDU that is not of the input's format | discarded and counted UNSUPPORTED_FORMAT (4.4.2.2): its nsr, sample format, bit depth and channels per frame are compared, and its length when the format names the samples per AVTPDU. Its sequence_num and mr are still followed, so the AVTPDU after it is not counted out of sequence for it. Under both profiles |
 | What the input feeds | keeps the width the model authors. A consumer (`set_consume`) is handed every channel a narrower stream does not carry as silence, and the raw audio sink gets frames of the authored channel count, zero in the channels the stream lacks |
 | Where it is reported | GET_STREAM_FORMAT, the STREAM_INPUT descriptor's current_format and GET_STREAM_INFO all give the format in force; the registered controllers are notified of a change (7.5.2) |
 | Across a restart | saved in `stream-formats` (below) and restored at the next start (5.3.8.1). A saved format the model no longer describes is left, with a status line, and the input keeps its authored one |

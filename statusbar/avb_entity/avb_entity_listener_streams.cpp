@@ -535,7 +535,7 @@ auto ListenerStreams::parse_am824_frame(ListenerStreamSlot& slot, std::span<uint
     span_load(pdu, frame.first(avtp::Am824Pdu::HEADER_LENGTH));
     if (!pdu.is_valid()) {
         slot.rx_bad.add(1);
-        update_stream_input_counters(slot, 0, 0, false, false, false, /*format_ok=*/false, 0, /*ts_sparse=*/true, now);
+        tally_rejected_pdu(slot, frame, now);
         return std::nullopt;
     }
     return pdu;
@@ -643,7 +643,7 @@ auto ListenerStreams::accepted_aaf_pdu(ListenerStreamSlot& slot, std::span<uint8
         return pdu;
     }
     slot.rx_bad.add(1);
-    update_stream_input_counters(slot, 0, 0, false, false, false, /*format_ok=*/false, 0, /*ts_sparse=*/false, now);
+    tally_rejected_pdu(slot, frame, now);
     return std::nullopt;
 }
 
@@ -726,7 +726,7 @@ auto ListenerStreams::accepted_crf_pdu(ListenerStreamSlot& slot, std::span<uint8
         return pdu;
     }
     slot.rx_bad.add(1);
-    update_stream_input_counters(slot, 0, 0, false, false, false, /*format_ok=*/false, 0, /*ts_sparse=*/false, now);
+    tally_rejected_pdu(slot, frame, now);
     return std::nullopt;
 }
 
@@ -853,6 +853,21 @@ void ListenerStreams::update_stream_input_counters(
         now.count(),
         lock_tolerance_ns_,
         sample_rate_);
+    drop_lock_of_a_lost_stream(slot);
+}
+
+void ListenerStreams::tally_rejected_pdu(
+    ListenerStreamSlot& slot, std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
+{
+    // find_slot_for_frame() has matched the subtype and the stream_id, so the frame holds the header's first
+    // twelve octets; the version says whether sequence_num and mr are where version 0 has them.
+    auto const seq = avtp::avtp_get_sequence_num(frame);
+    auto const mr = avtp::avtp_get_mr(frame);
+    if (avtp::avtp_get_version(frame) != uint8_t{0} || !seq.has_value() || !mr.has_value()) {
+        update_stream_input_counters(slot, 0, 0, false, false, false, /*format_ok=*/false, 0, /*ts_sparse=*/false, now);
+        return;
+    }
+    tally_rejected_stream_input_packet(slot.counters, *seq, *mr);
     drop_lock_of_a_lost_stream(slot);
 }
 
