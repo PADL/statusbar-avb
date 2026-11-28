@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <expected>
 #include <memory>
@@ -75,15 +76,20 @@ struct BridgeTelemetry
     int64_t bracket_max_ns{0};
     int64_t bracket_mean_ns{0};
     uint64_t bracket_count{0};
-    uint64_t reject_count{0};          ///< samples dropped for bracket > max_bracket_ns
+    uint64_t reject_count{0};          ///< readings given up: the PHC bracket was over max_bracket_ns
     uint64_t step_count{0};            ///< step/discontinuity epoch-resets (→ unhealthy)
     int64_t last_step_residual_ns{0};  ///< max_residual that triggered the last step
     uint64_t regression_overruns{0};
-    /// Of reject_count, by what made the read long, where the platform says (Reading::preemptions): the
-    /// sampler thread was taken off the CPU during the reading, or it was not and the PHC read itself took
-    /// that long. The two add up to reject_count less the readings that carried no count.
-    uint64_t reject_preempted{0};
-    uint64_t reject_slow_read{0};
+    /// PHC reads whose bracket was over the limit, each try counted, and of them by what made the read long,
+    /// where the platform says (Reading::preemptions): the sampler thread was taken off the CPU during the
+    /// reading, or it was not and the PHC read itself took that long. The two causes add up to long_read_count
+    /// less the reads that carried no count.
+    uint64_t long_read_count{0};
+    uint64_t long_read_preempted{0};
+    uint64_t long_read_slow{0};
+    /// Readings the sampler thread took a second time at once because the first try was over the limit
+    /// (reading_read_again_once()). reject_count are those whose second try was over it as well.
+    uint64_t read_again_count{0};
     int64_t bracket_limit_ns{0};  ///< max_bracket_ns in force
     /// Every bracket by its class (bracket_class()): how long the PHC reads take, used or not.
     std::array<uint64_t, BRACKET_CLASSES> bracket_classes{};
@@ -349,6 +355,30 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// @return true if the PHC was read, false if that half was skipped
     auto observe(SamplerState& state, Reading const& reading) -> bool;
 
+    /// Whether @p reading's PHC read took longer than a sample may (max_bracket_ns): something came between the
+    /// two clock reads around it. A failed PHC read is not this.
+    [[nodiscard]] auto phc_read_too_long(Reading const& reading) const noexcept -> bool
+    {
+        return reading.phc.has_value() && std::abs(reading.raw_after_phc - reading.raw_before_phc) > params_.max_bracket_ns;
+    }
+
+    /// One reading for observe(), the usual way with an interfered read: @p take is asked for a reading, and
+    /// when its PHC read took too long it is asked once more at once and that second reading is the one
+    /// returned, good or not. What interferes (a thread that takes the CPU for some tens of microseconds) has
+    /// passed by then, so the second try is nearly always clean; observe() rejects it if it is not. Only then
+    /// is the reading given up until the next period. The first try still counts in the telemetry of the
+    /// read times. The sampler thread passes its own reader of the clocks; a test passes made-up readings.
+    template <typename Take>
+    [[nodiscard]] auto reading_read_again_once(Take&& take) -> Reading
+    {
+        Reading first = take();
+        if (!phc_read_too_long(first)) {
+            return first;
+        }
+        note_read_again(first);
+        return take();
+    }
+
     /// Check if sampling is running
     [[nodiscard]] auto is_running() const noexcept -> bool { return is_running_atomic(); }
 
@@ -548,8 +578,10 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     [[nodiscard]] auto bracket_classes_now() const noexcept -> std::array<uint64_t, BRACKET_CLASSES>;
     /// Telemetry of one reading's bracket: the distribution and its class.
     void note_bracket(int64_t bracket) noexcept;
-    /// Telemetry of a reading rejected for its bracket: counted, and sorted by cause when the reading says.
-    void note_reject(Reading const& reading) noexcept;
+    /// Telemetry of a PHC read over the limit: counted, and sorted by cause when the reading says.
+    void note_long_read(Reading const& reading) noexcept;
+    /// Telemetry of a first try that is read again: its bracket, and the long read it was.
+    void note_read_again(Reading const& first) noexcept;
 
     /// Samples the primary window needs before its fit is published.
     [[nodiscard]] auto min_samples_for_fit() const noexcept -> size_t;
@@ -608,10 +640,12 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     RateCheckpoint rate_checkpoint_{};
 
     // Telemetry (written by the sampler thread, read by any consumer)
-    stats::AtomicTimeStats bracket_stats_;       ///< PHC-read bracket distribution (all samples)
-    std::atomic<uint64_t> reject_count_{0};      ///< samples dropped for bracket > max_bracket_ns
-    std::atomic<uint64_t> reject_preempted_{0};  ///< of them: the thread was preempted during the reading
-    std::atomic<uint64_t> reject_slow_read_{0};  ///< of them: it was not
+    stats::AtomicTimeStats bracket_stats_;          ///< PHC-read bracket distribution (all samples)
+    std::atomic<uint64_t> reject_count_{0};         ///< readings given up for a bracket > max_bracket_ns
+    std::atomic<uint64_t> long_read_count_{0};      ///< PHC reads over the limit, each try
+    std::atomic<uint64_t> long_read_preempted_{0};  ///< of them: the thread was preempted during the reading
+    std::atomic<uint64_t> long_read_slow_{0};       ///< of them: it was not
+    std::atomic<uint64_t> read_again_count_{0};     ///< first tries over the limit, read again at once
     std::array<std::atomic<uint64_t>, BRACKET_CLASSES> bracket_classes_{};  ///< every bracket by bracket_class()
     std::atomic<uint64_t> step_count_{0};                                   ///< step/discontinuity epoch-resets
     std::atomic<int64_t> last_step_residual_ns_{0};                         ///< max_residual that triggered the last step

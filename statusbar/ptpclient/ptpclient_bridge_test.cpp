@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <expected>
 #include <system_error>
+#include <vector>
 
 using namespace statusbar::ptpclient;
 
@@ -109,8 +110,10 @@ TEST(ptp_bridge_health, a_rejected_read_is_sorted_by_what_made_it_long)
     feed(bridge, state, phc, 3);
     auto const t = bridge.telemetry();
     EXPECT_EQ(t.reject_count, uint64_t{14});
-    EXPECT_EQ(t.reject_preempted, uint64_t{7});
-    EXPECT_EQ(t.reject_slow_read, uint64_t{4});
+    EXPECT_EQ(t.long_read_count, uint64_t{14});  // told readings are not read again: each long one is given up
+    EXPECT_EQ(t.long_read_preempted, uint64_t{7});
+    EXPECT_EQ(t.long_read_slow, uint64_t{4});
+    EXPECT_EQ(t.read_again_count, uint64_t{0});
     EXPECT_EQ(t.bracket_limit_ns, params.max_bracket_ns);
 
     // A read inside the limit is no reject, preempted or not.
@@ -118,7 +121,78 @@ TEST(ptp_bridge_health, a_rejected_read_is_sorted_by_what_made_it_long)
     phc.preemptions = 2;
     feed(bridge, state, phc, 8);
     EXPECT_EQ(bridge.telemetry().reject_count, uint64_t{14});
-    EXPECT_EQ(bridge.telemetry().reject_preempted, uint64_t{7});
+    EXPECT_EQ(bridge.telemetry().long_read_preempted, uint64_t{7});
+}
+
+// The usual way with a read something got in the way of: read again at once, and give the reading up only when
+// the second try is spoiled too.
+TEST(ptp_bridge_health, a_read_that_took_too_long_is_read_again_at_once_and_given_up_only_if_that_fails_too)
+{
+    PtpTimeBridge bridge;
+    auto const params = told_params();
+    auto state = bridge.begin_told_sampling(params);
+    ToldPhc phc;
+    int asked = 0;
+    // The brackets of the tries to come, in order; a made-up reader hands them out.
+    std::vector<int64_t> brackets;
+    auto const take = [&] {
+        phc.bracket_ns = brackets.at(static_cast<size_t>(asked));
+        phc.preemptions = phc.bracket_ns > params.max_bracket_ns ? 1 : 0;
+        ++asked;
+        return phc.next();
+    };
+    int64_t const fine = 400;
+    int64_t const spoiled = params.max_bracket_ns + 5'000;
+
+    // A clean first try is the reading: nothing is read twice.
+    brackets = {fine};
+    EXPECT_TRUE(bridge.observe(state, bridge.reading_read_again_once(take)));
+    EXPECT_EQ(asked, 1);
+    EXPECT_EQ(bridge.telemetry().read_again_count, uint64_t{0});
+
+    // A spoiled first try: read again at once, and the clean second try is used.
+    asked = 0;
+    brackets = {spoiled, fine};
+    auto const second = bridge.reading_read_again_once(take);
+    EXPECT_EQ(asked, 2);
+    EXPECT_FALSE(bridge.phc_read_too_long(second));
+    (void)bridge.observe(state, second);
+    auto t = bridge.telemetry();
+    EXPECT_EQ(t.read_again_count, uint64_t{1});
+    EXPECT_EQ(t.reject_count, uint64_t{0});  // nothing given up
+    EXPECT_EQ(t.long_read_count, uint64_t{1});
+    EXPECT_EQ(t.long_read_preempted, uint64_t{1});
+    EXPECT_EQ(t.bracket_count, uint64_t{3});  // the spoiled try is in the read times too
+
+    // Both tries spoiled: only now is the reading given up, and there is no third try.
+    asked = 0;
+    brackets = {spoiled, spoiled, fine};
+    (void)bridge.observe(state, bridge.reading_read_again_once(take));
+    EXPECT_EQ(asked, 2);
+    t = bridge.telemetry();
+    EXPECT_EQ(t.read_again_count, uint64_t{2});
+    EXPECT_EQ(t.reject_count, uint64_t{1});
+    EXPECT_EQ(t.long_read_count, uint64_t{3});
+}
+
+// A PHC read that failed is no interfered read: it is not tried again.
+TEST(ptp_bridge_health, a_failed_phc_read_is_not_read_again)
+{
+    PtpTimeBridge bridge;
+    auto const params = told_params();
+    auto state = bridge.begin_told_sampling(params);
+    ToldPhc phc;
+    phc.fails = true;
+    phc.bracket_ns = params.max_bracket_ns + 5'000;
+    int asked = 0;
+    auto const reading = bridge.reading_read_again_once([&] {
+        ++asked;
+        return phc.next();
+    });
+    EXPECT_EQ(asked, 1);
+    EXPECT_FALSE(bridge.phc_read_too_long(reading));
+    EXPECT_FALSE(bridge.observe(state, reading));
+    EXPECT_EQ(bridge.telemetry().read_again_count, uint64_t{0});
 }
 
 TEST(ptp_bridge_health, every_read_is_counted_in_the_class_of_its_bracket)
@@ -175,8 +249,8 @@ TEST(ptp_bridge_health, the_report_of_the_read_times_names_the_classes_and_the_c
     EXPECT_TRUE(report.find("     <= 5000 ns: 10\n") != std::string::npos);
     EXPECT_TRUE(report.find("    <= 60000 ns: 7\n") != std::string::npos);
     EXPECT_TRUE(report.find("    > 500000 ns: 0\n") != std::string::npos);
-    EXPECT_TRUE(
-        report.find("Over the 30000 ns limit, not used: 7 (preempted 2, slow read 1, cause not known 4)") != std::string::npos);
+    EXPECT_TRUE(report.find("Over the 30000 ns limit: 7 reads (preempted 2, slow read 1, cause not known 4)") != std::string::npos);
+    EXPECT_TRUE(report.find("Read again at once: 0; given up after that: 7") != std::string::npos);
 }
 
 TEST(ptp_bridge_health, a_read_that_took_too_long_is_not_a_sample)

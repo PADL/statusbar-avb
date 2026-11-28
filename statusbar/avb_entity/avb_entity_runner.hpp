@@ -629,7 +629,8 @@ auto run_entity_main_loop(
             std::print(
                 stderr,
                 "[bridge] healthy={} epoch={} rms={}ns reject={} step={} overruns={} | timer recovery={} missed={} "
-                "wake={} err={:+}ns state={} timer_errors={} | phc read mean={}ns max={}ns reject preempted={} slow={}\n",
+                "wake={} err={:+}ns state={} timer_errors={} | phc read mean={}ns max={}ns long={} preempted={} slow={} "
+                "again={}\n",
                 bt.healthy,
                 bt.epoch,
                 bt.rms_residual_ns,
@@ -644,8 +645,10 @@ auto run_entity_main_loop(
                 timer_error_count.load(),
                 bt.bracket_mean_ns,
                 bt.bracket_max_ns,
-                bt.reject_preempted,
-                bt.reject_slow_read);
+                bt.long_read_count,
+                bt.long_read_preempted,
+                bt.long_read_slow,
+                bt.read_again_count);
             if (hooks.extra_telemetry) {
                 hooks.extra_telemetry();
             }

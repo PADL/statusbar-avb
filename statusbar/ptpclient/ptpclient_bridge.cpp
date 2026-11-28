@@ -356,7 +356,7 @@ void PtpTimeBridge::sampler_loop_impl()
 
     while (is_running_atomic()) {
         next += period;
-        (void)observe(state, take_reading());
+        (void)observe(state, reading_read_again_once([this] { return take_reading(); }));
         std::this_thread::sleep_until(next);
     }
 }
@@ -411,8 +411,10 @@ auto PtpTimeBridge::telemetry() const noexcept -> BridgeTelemetry
         .step_count = step_count_.load(std::memory_order_relaxed),
         .last_step_residual_ns = last_step_residual_ns_.load(std::memory_order_relaxed),
         .regression_overruns = regression_buffer_overruns(),
-        .reject_preempted = reject_preempted_.load(std::memory_order_relaxed),
-        .reject_slow_read = reject_slow_read_.load(std::memory_order_relaxed),
+        .long_read_count = long_read_count_.load(std::memory_order_relaxed),
+        .long_read_preempted = long_read_preempted_.load(std::memory_order_relaxed),
+        .long_read_slow = long_read_slow_.load(std::memory_order_relaxed),
+        .read_again_count = read_again_count_.load(std::memory_order_relaxed),
         .bracket_limit_ns = params_.max_bracket_ns,
         .bracket_classes = bracket_classes_now()};
 }
@@ -438,19 +440,22 @@ auto format_bracket_class_to(Out out, size_t const index, uint64_t const count) 
     return std::format_to(out, "  {:>12} ns: {}\n", std::format("> {}", BRACKET_CLASS_UPPER_NS.back()), count);
 }
 
-/// The last line of format_bracket_report(): the rejected reads by cause.
+/// The last lines of format_bracket_report(): the reads over the limit by cause, and what became of them.
 template <typename Out>
 void format_bracket_rejects_to(Out out, BridgeTelemetry const& telemetry)
 {
-    uint64_t const sorted = telemetry.reject_preempted + telemetry.reject_slow_read;
+    uint64_t const sorted = telemetry.long_read_preempted + telemetry.long_read_slow;
     std::format_to(
         out,
-        "  Over the {} ns limit, not used: {} (preempted {}, slow read {}, cause not known {})\n",
+        "  Over the {} ns limit: {} reads (preempted {}, slow read {}, cause not known {})\n"
+        "  Read again at once: {}; given up after that: {}\n",
         telemetry.bracket_limit_ns,
-        telemetry.reject_count,
-        telemetry.reject_preempted,
-        telemetry.reject_slow_read,
-        telemetry.reject_count - std::min(sorted, telemetry.reject_count));
+        telemetry.long_read_count,
+        telemetry.long_read_preempted,
+        telemetry.long_read_slow,
+        telemetry.long_read_count - std::min(sorted, telemetry.long_read_count),
+        telemetry.read_again_count,
+        telemetry.reject_count);
 }
 
 }  // namespace
@@ -638,7 +643,8 @@ auto PtpTimeBridge::accept_phc_sample(TimingSampleWindow& phc_window, Reading co
     worst_bracket = std::max(worst_bracket, bracket);
     note_bracket(bracket);
     if (bracket > params_.max_bracket_ns) {
-        note_reject(reading);
+        reject_count_.fetch_add(1, std::memory_order_relaxed);
+        note_long_read(reading);
         return false;
     }
     // Primary PHC <-> RAW sample (x = RAW midpoint of the PHC bracket, y = PHC).
@@ -654,14 +660,21 @@ void PtpTimeBridge::note_bracket(int64_t const bracket) noexcept
     bracket_classes_[bracket_class(bracket)].fetch_add(1, std::memory_order_relaxed);
 }
 
-void PtpTimeBridge::note_reject(Reading const& reading) noexcept
+void PtpTimeBridge::note_long_read(Reading const& reading) noexcept
 {
-    reject_count_.fetch_add(1, std::memory_order_relaxed);
+    long_read_count_.fetch_add(1, std::memory_order_relaxed);
     if (!reading.preemptions.has_value()) {
         return;  // the platform keeps no count: the cause stays unsorted
     }
-    auto& cause = *reading.preemptions > 0 ? reject_preempted_ : reject_slow_read_;
+    auto& cause = *reading.preemptions > 0 ? long_read_preempted_ : long_read_slow_;
     cause.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PtpTimeBridge::note_read_again(Reading const& first) noexcept
+{
+    read_again_count_.fetch_add(1, std::memory_order_relaxed);
+    note_bracket(std::abs(first.raw_after_phc - first.raw_before_phc));
+    note_long_read(first);
 }
 
 auto PtpTimeBridge::observe(SamplerState& state, Reading const& reading) -> bool
