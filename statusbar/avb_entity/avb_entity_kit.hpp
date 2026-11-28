@@ -172,6 +172,11 @@ class AvbEntityKit
     /// known at @p raw_now, and so is the admitted set asked for with no
     /// instant. Reactor thread only.
     void tell_cycle_time(int64_t now_ns, TalkerGate::RawTimePoint raw_now) noexcept;
+    /// The local real-time clock (CLOCK_REALTIME, nanoseconds since 1970-01-01 UTC) as the loop read it, told
+    /// before start(): entity_reactor_clock() tells it when the reactor's clock is made. It is the per-boot half of
+    /// the MAAP seed (IEEE 1722-2025 B.3.6.1) and never a timing reference. A kit told none seeds the address draw
+    /// from the MAC address alone, the same on every boot. Reactor thread only.
+    void tell_realtime(int64_t const realtime_ns) noexcept { realtime_told_ns_ = realtime_ns; }
     /// The gate's clock at reactor-clock @p now_ns: the pair last told, carried
     /// forward by the reactor clock. The two clocks' rates differ by parts per
     /// million and a cycle lasts milliseconds, so within the cycle it is the
@@ -796,6 +801,8 @@ class AvbEntityKit
     std::bitset<MAX_CLOCK_SOURCES> external_clock_sources_run_{};
     /// crf_media_clock_events() at the last cycle's look; nullopt while the media clock followed no CRF input.
     std::optional<uint32_t> crf_media_clock_events_seen_{};
+    /// The local real-time clock last told (tell_realtime); unset when told none.
+    std::optional<int64_t> realtime_told_ns_{};
 
     /// What the talker-advertises file holds: read at the start, then what was last written.
     SavedTalkerAdvertises kept_talker_advertises_{};

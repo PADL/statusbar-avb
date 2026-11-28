@@ -11,9 +11,15 @@
 /// wake is told. So that nothing under the loop has to read that clock, the
 /// loop reads the two together, once per cycle, and tells the entity the pair
 /// (tell_cycle_time) before any handler of the cycle runs.
+///
+/// The local real-time clock is a third: an entity wants it once, before it
+/// starts, for what has to differ from boot to boot (the MAAP seed). The loop
+/// reads it here too, when it makes the reactor's clock, and tells the entity
+/// (tell_realtime).
 
 #include "statusbar/net/net_ethernet_port.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 
 #include <cstdint>
 
@@ -23,9 +29,16 @@ namespace statusbar::avb_entity {
 /// reactor's own clock (net::monotonic_ns), with an entity that asks for it
 /// (tell_cycle_time(now_ns, raw_now)) told that reading and
 /// CLOCK_MONOTONIC_RAW read at the same moment. @p entity outlives the reactor.
+///
+/// Making it reads the local real-time clock once and tells an entity that
+/// asks for it (tell_realtime(realtime_ns)): the reactor is made before the
+/// entity starts on it, so the entity has been told by then.
 template <typename Entity>
 [[nodiscard]] auto entity_reactor_clock(Entity& entity) -> net::ClockFn
 {
+    if constexpr (requires { entity.tell_realtime(int64_t{}); }) {
+        entity.tell_realtime(realtime::read_utc_ns());
+    }
     return [&entity]() -> int64_t {
         int64_t const now_ns = net::monotonic_ns();
         if constexpr (requires { entity.tell_cycle_time(now_ns, net::rx_clock_now()); }) {

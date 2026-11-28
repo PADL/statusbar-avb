@@ -1198,7 +1198,8 @@ auto AvbEntityKit::setup_maap_addresses(net::MessageReactor& reactor, TimePoint 
             }
         },
         now,
-        state_file(config_.stream_maap_range_file, entity_state_file::MAAP_RANGE, true));
+        state_file(config_.stream_maap_range_file, entity_state_file::MAAP_RANGE, true),
+        realtime_told_ns_);
 }
 
 auto AvbEntityKit::state_file(std::string const& named, std::string_view const name, bool const wanted) -> std::string

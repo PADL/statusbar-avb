@@ -518,6 +518,15 @@ CLOCK_MONOTONIC_RAW as well and calls the entity's
 cycle with `raw_now`; `admitted_talker_streams()` with no instant answers
 for it; and `poll_timeout_ms(max_ms, now_ns)` finds the gate's clock at
 `now_ns` by carrying the pair forward on the reactor clock (`raw_at()`).
+
+The local real-time clock is told the same way, once: making
+`entity_reactor_clock(entity)` reads it and calls the entity's
+`tell_realtime(realtime_ns)`, before the entity starts on the reactor. The
+kit uses it for one thing, the per-boot half of the MAAP seed (IEEE
+1722-2025 B.3.6.1: the draw is seeded from the MAC address plus the local
+real-time clock, so a station draws another sequence of ranges on every
+boot). A kit told none seeds the draw from the MAC address alone and a
+status line says so.
 An entity with a `TalkerGate` and no kit forwards the instant to
 `TalkerGate::tell_time()`. A loop that tells no time still runs, with one
 loss: a Listener Ready noted without an instant is not stamped, so its

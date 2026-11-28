@@ -157,6 +157,13 @@ inline auto load_maap_range(std::string_view const path) -> std::optional<SavedM
     return sum == 0 ? 1U : sum;
 }
 
+/// The seed of a set-up that was told the local real-time clock, or told none: maap_seed() of it, or 0, which
+/// MaapHandler reads as "the MAC alone", the same sequence of ranges on every boot.
+[[nodiscard]] inline auto maap_seed_told(ieee::Eui48 const& our_mac, std::optional<int64_t> const realtime_ns) noexcept -> uint64_t
+{
+    return realtime_ns.has_value() ? maap_seed(our_mac, *realtime_ns) : 0U;
+}
+
 class MaapAddressAcquirer
 {
   public:
@@ -170,8 +177,8 @@ class MaapAddressAcquirer
     /// Set up the acquisition of one MAAP block covering the given talker
     /// stream indices (block offset = position in the list). Nothing goes on
     /// the wire until port_operational(). @p our_mac drives the conflict
-    /// tie-break and, with the real-time clock read here, seeds the address
-    /// draw (B.3.6.1); @p on_addresses_ready fires on the reactor thread each
+    /// tie-break and, with @p realtime_ns, seeds the address draw (B.3.6.1);
+    /// @p on_addresses_ready fires on the reactor thread each
     /// time the block is (re)defended and every dest MAC has been published —
     /// entities re-declare their MSRP Talker Advertise there so listeners
     /// reserve against the MAAP address, told the reactor time it fires at.
@@ -180,6 +187,9 @@ class MaapAddressAcquirer
     /// an earlier call is retired first, at @p now. @p range_file, when not
     /// empty, is where the block defended is saved and read back from: the
     /// saved start is probed first (MaapHandler::prepare(count, start)).
+    /// @p realtime_ns is the local real-time clock (nanoseconds since
+    /// 1970-01-01 UTC) as the loop read it: nothing here reads a clock. Told
+    /// none, the draw is seeded from the MAC address alone and a line says so.
     [[nodiscard]] auto setup(
         net::MessageReactor& reactor,
         std::string_view const interface_name,
@@ -190,13 +200,14 @@ class MaapAddressAcquirer
         logging::Logger const log,
         ReadyFn on_addresses_ready,
         sm::TimePoint const now = sm::Clock::now(),
-        std::string_view const range_file = {}) -> Status
+        std::string_view const range_file = {},
+        std::optional<int64_t> const realtime_ns = std::nullopt) -> Status
     {
         begin_setup(log, stream_indices, std::move(on_addresses_ready), now);
         range_file_ = std::string{range_file};
         // One allocation covering all talker streams; the seed spreads our
         // initial draw per station and per boot.
-        auto handler = std::make_unique<avtp::MaapHandler>(our_mac, maap_seed(our_mac, realtime_now_ns()));
+        auto handler = std::make_unique<avtp::MaapHandler>(our_mac, take_seed(our_mac, realtime_ns));
         prepare_range(*handler);
         wire_handler(*handler, components, talker);
         return install(reactor, interface_name, std::move(handler));
@@ -232,6 +243,10 @@ class MaapAddressAcquirer
     /// static mode / after socket-failure fallback / once the block is
     /// defended; false while (re)acquiring and after stop().
     [[nodiscard]] auto ready() const noexcept -> bool { return ready_.load(std::memory_order_acquire); }
+
+    /// The seed the last setup() gave its handler: maap_seed() of the real-time clock it was told, or 0 (the MAC
+    /// address alone) when it was told none, and before any set-up. Reactor thread.
+    [[nodiscard]] auto seed() const noexcept -> uint64_t { return seed_; }
 
     /// The MAAP handler's next probe or announce deadline (reactor ns
     /// timebase), or nullopt without a set-up or with its timers idle. For
@@ -270,11 +285,15 @@ class MaapAddressAcquirer
         return std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
     }
 
-    /// The local real-time clock, for the seed (B.3.6.1): read once per
-    /// set-up, a control-plane edge.
-    [[nodiscard]] static auto realtime_now_ns() noexcept -> int64_t
+    /// The seed of this set-up (B.3.6.1), kept for seed(). A set-up told no real-time clock says so: its draw
+    /// is the same on every boot.
+    [[nodiscard]] auto take_seed(ieee::Eui48 const& our_mac, std::optional<int64_t> const realtime_ns) -> uint64_t
     {
-        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        seed_ = maap_seed_told(our_mac, realtime_ns);
+        if (!realtime_ns.has_value()) {
+            log_->status("maap: told no real-time clock; the address draw is seeded from the MAC address alone");
+        }
+        return seed_;
     }
 
     void begin_setup(
@@ -389,6 +408,7 @@ class MaapAddressAcquirer
     ReadyChangedFn on_ready_changed_{};
     std::optional<logging::Logger> log_{};  ///< set by setup (Logger is not default-constructible)
     std::string range_file_{};              ///< empty: nothing saved, every start draws afresh
+    uint64_t seed_{0};                      ///< what the last setup() seeded its handler with
 };
 
 }  // namespace statusbar::avb_entity

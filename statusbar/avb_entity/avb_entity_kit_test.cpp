@@ -391,6 +391,18 @@ TEST(avb_entity_kit_maap, the_seed_mixes_the_mac_with_the_real_time_clock)
     EXPECT_EQ(maap_seed(Eui48{}, 0), 1U);
 }
 
+// A set-up is told the real-time clock or told none; nothing under the loop reads one. Told none, the seed is the 0
+// the handler reads as "the MAC alone".
+TEST(avb_entity_kit_maap, a_set_up_told_no_real_time_clock_seeds_from_the_mac_alone)
+{
+    Eui48 const mac{0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+    constexpr int64_t TOLD = 1'700'000'000'000'000'000LL;
+    EXPECT_EQ(maap_seed_told(mac, TOLD), maap_seed(mac, TOLD));
+    EXPECT_EQ(maap_seed_told(mac, std::nullopt), uint64_t{0});
+    EXPECT_EQ(maap_seed_told(Eui48{}, 0), uint64_t{1});  // told the instant 0 is told: never the "MAC alone" 0
+    EXPECT_EQ(MaapAddressAcquirer{}.seed(), uint64_t{0});
+}
+
 TEST(avb_entity_kit_tspec, a_milan_kit_declares_table_4_4_frame_sizes_and_a_classic_kit_its_headroom)
 {
     // Milan v1.3 Table 4.4 sizes the Talker Advertise's TSpec exactly; the
@@ -1330,6 +1342,13 @@ concept ToldCycleTime = requires(Entity& entity) { entity.tell_cycle_time(int64_
 static_assert(ToldCycleTime<AvbEntityAudioIO>);
 static_assert(ToldCycleTime<AvbEntityToneGenerator>);
 
+// The same loop tells the local real-time clock once, before the entity starts (entity_reactor_clock): the
+// kit's two entities forward that too.
+template <typename Entity>
+concept ToldRealtime = requires(Entity& entity) { entity.tell_realtime(int64_t{}); };
+static_assert(ToldRealtime<AvbEntityAudioIO>);
+static_assert(ToldRealtime<AvbEntityToneGenerator>);
+
 // With the gate off every talker stream transmits from the start: that is the set in force, so
 // nothing is told until a stream leaves it, which none does.
 TEST(avb_entity_kit_admission, a_kit_without_a_gate_admits_every_stream_and_tells_nothing)
@@ -1891,6 +1910,37 @@ TEST(avb_entity_kit_talker_gate, a_kit_without_a_gate_opens_every_stream_at_star
     opened.insert(opened.end(), closed.begin(), closed.end());
     EXPECT_TRUE(recorder.told == opened);
     kit->set_on_talker_gate_changed({});
+}
+
+// IEEE 1722-2025 B.3.6.1: the address draw is seeded from the station's MAC address plus its local real-time
+// clock. The kit reads no clock: the seed of its MAAP set-up is made of the instant its loop told it.
+TEST(avb_entity_kit_maap, the_maap_seed_is_made_of_the_real_time_clock_the_kit_was_told)
+{
+    constexpr int64_t TOLD = 1'795'000'000'000'000'000;
+    auto seed_of_a_kit_told = [](std::optional<int64_t> const realtime_ns) {
+        auto config = make_config(2, "classic");
+        config.stream_address_mode = "maap";
+        KitUnderTest kit{std::move(config)};
+        if (realtime_ns.has_value()) {
+            kit->tell_realtime(*realtime_ns);
+        }
+        EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));  // no MAAP socket: the static addresses stand
+        return kit->maap().seed();
+    };
+    uint64_t const first = seed_of_a_kit_told(TOLD);
+    EXPECT_NE(first, uint64_t{0});
+    EXPECT_EQ(seed_of_a_kit_told(TOLD), first);                            // the same instant: the same seed
+    EXPECT_EQ(seed_of_a_kit_told(TOLD + 12345) - first, uint64_t{12345});  // the instant is in the sum
+    EXPECT_EQ(seed_of_a_kit_told(std::nullopt), uint64_t{0});              // told none: the MAC address alone
+}
+
+// A set-up in "static" address mode makes no seed, told or not.
+TEST(avb_entity_kit_maap, a_kit_with_static_addresses_makes_no_maap_seed)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    kit->tell_realtime(1'795'000'000'000'000'000);
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_EQ(kit->maap().seed(), uint64_t{0});
 }
 
 // IEEE 1722-2025 Annex B.3: in "maap" address mode a stream streams only while its block is defended. The

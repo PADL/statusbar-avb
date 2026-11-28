@@ -182,6 +182,8 @@ class AvbEntityAudioIO
     {
         kit_.tell_cycle_time(now_ns, raw_now);
     }
+    /// See AvbEntityKit::tell_realtime.
+    void tell_realtime(int64_t const realtime_ns) noexcept { kit_.tell_realtime(realtime_ns); }
     [[nodiscard]] auto state_string() const -> std::string_view { return kit_.host().state_string(); }
     auto print_state() const -> void;
     /// The listener RX path (its per-input counters and margin histograms), or nullptr.
