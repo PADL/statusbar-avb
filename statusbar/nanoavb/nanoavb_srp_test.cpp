@@ -330,6 +330,47 @@ TEST(nanoavb_srp_msrp, on_talker_listener_fires_when_listener_ready)
     EXPECT_FALSE(fired_for_other);
 }
 
+// The hook for an attached listener's state may be installed by itself, the other hooks left as they are.
+TEST(nanoavb_srp_msrp, the_listener_state_hook_can_be_installed_alone)
+{
+    using statusbar::srp::msrp::MsrpConfig;
+    statusbar::tsn::StreamId sid;
+    sid.set_system_address(Eui48{0x00, 0x01, 0x02, 0x03, 0x04, 0x05});
+    sid.set_unique_id(9);
+    TimePoint now{};
+    std::vector<std::vector<uint8_t>> talker_out;
+    std::vector<ListenerReservationState> told;
+    int sent = 0;
+    MsrpHandler<> talker{MsrpConfig{}, MsrpCallbacks{.send_packet = [&talker_out](std::span<uint8_t const> p) {
+                             talker_out.emplace_back(p.begin(), p.end());
+                             return true;
+                         }}};
+    MsrpHandler<> listener{MsrpConfig{}, MsrpCallbacks{.send_packet = [&sent](std::span<uint8_t const>) {
+                               ++sent;
+                               return true;
+                           }}};
+    listener.set_on_listener_state_change(
+        [&told](StreamId const&, ListenerReservationState const state, TimePoint) { told.push_back(state); });
+    EXPECT_TRUE(listener.listener_attach(sid, now).has_value());
+    TalkerStreamSrpInfo info;
+    info.stream_id = sid;
+    info.max_frame_size = 416;
+    info.max_interval_frames = 1;
+    (void)talker.talker_advertise(info, now);
+    for (int round = 0; round < 12; ++round) {
+        now += std::chrono::milliseconds{120};
+        talker.tick(now);
+        listener.tick(now);
+        for (auto const& p : talker_out) {
+            listener.receive_packet(p, now);
+        }
+        talker_out.clear();
+    }
+    EXPECT_EQ(told.size(), size_t{1});
+    EXPECT_TRUE(!told.empty() && told.front() == ListenerReservationState::Ready);
+    EXPECT_TRUE(sent > 0);  // the sender installed with the callbacks still sends
+}
+
 // Kit phase 5d: listener_attach holds the listener Waiting, with nothing
 // declared, until the talker's Advertise is registered from the wire, then
 // declares Ready by itself: the MSRP half of a fast-connect racing a talker's

@@ -483,6 +483,13 @@ class MsrpHandler
         callbacks_.on_remote_talker = std::move(cb);
     }
 
+    /// Set just the on_listener_state_change hook without disturbing the others.
+    void set_on_listener_state_change(
+        statusbar::sg14::inplace_function<void(StreamId const&, ListenerReservationState, TimePoint), 64> cb)
+    {
+        callbacks_.on_listener_state_change = std::move(cb);
+    }
+
     /// Set just the on_domain_adopted hook without disturbing the others.
     void set_on_domain_adopted(statusbar::sg14::inplace_function<void(DomainInfo const&, TimePoint), 64> cb)
     {

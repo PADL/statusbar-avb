@@ -115,6 +115,45 @@ TEST(listener_connection, only_a_multicast_destination_is_a_group_to_join)
     EXPECT_EQ(group->to_uint64(), 0x91E0F0001234ULL);
 }
 
+// The line of a connect says where the input's MSRP declaration stood then. When MSRP moves it later, because
+// the talker's registration arrived or went, the listener is told the stream and says which input that is.
+TEST(listener_connection, a_change_of_the_msrp_declaration_is_spoken_of_for_the_input_on_that_stream)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    auto const sid = [](ieee::Eui64 const& stream) {
+        nanoavb::StreamId id{};
+        id.from_uint64(stream.to_uint64());
+        return id;
+    };
+    using nanoavb::ListenerReservationState;
+    EXPECT_FALSE(ls.input_connected_to(sid(STREAM_1)).has_value());  // nothing connected yet
+    EXPECT_FALSE(ls.on_listener_reservation_changed(sid(STREAM_1), ListenerReservationState::Ready).has_value());
+
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    EXPECT_TRUE(ls.input_connected_to(sid(STREAM_1)) == std::optional<uint16_t>{0});
+    EXPECT_TRUE(ls.on_listener_reservation_changed(sid(STREAM_1), ListenerReservationState::Ready) == std::optional<uint16_t>{0});
+    EXPECT_FALSE(ls.on_listener_reservation_changed(sid(STREAM_2), ListenerReservationState::Ready).has_value());
+
+    ls.on_listener_disconnected(0, sm::TimePoint{}, StreamInputLoss::released);
+    EXPECT_FALSE(ls.input_connected_to(sid(STREAM_1)).has_value());
+}
+
+// Each state has its own words, so a line never says Ready of an input that is waiting.
+TEST(listener_connection, the_words_for_an_msrp_declaration_tell_the_states_apart)
+{
+    using nanoavb::ListenerReservationState;
+    auto const words = [](ListenerReservationState const state) {
+        return std::string_view{listener_reservation_words(state).c_str()};
+    };
+    EXPECT_TRUE(words(ListenerReservationState::Ready).starts_with("Ready (Talker Advertise"));
+    EXPECT_TRUE(words(ListenerReservationState::AskingFailed).starts_with("Asking Failed"));
+    EXPECT_TRUE(words(ListenerReservationState::Waiting).starts_with("waiting"));
+    EXPECT_TRUE(words(ListenerReservationState::Idle) == "withdrawn");
+}
+
 // A Milan sink's connection names the Talker attribute it probed, and the
 // MSRP handler is told to follow that one; an IEEE 1722.1 connection names
 // none. The slot remembers which it was for the disconnect's log line.

@@ -1068,6 +1068,44 @@ auto ListenerStreams::attach_ready(
     return result.has_value() && *result == nanoavb::ListenerReservationState::Ready;
 }
 
+auto listener_reservation_words(nanoavb::ListenerReservationState const state) noexcept -> logging::StrLit
+{
+    switch (state) {
+        case nanoavb::ListenerReservationState::Ready:
+            return logging::lit("Ready (Talker Advertise registered)");
+        case nanoavb::ListenerReservationState::AskingFailed:
+            return logging::lit("Asking Failed (Talker Failed registered)");
+        case nanoavb::ListenerReservationState::Waiting:
+            return logging::lit("waiting (no Talker attribute registered any more)");
+        case nanoavb::ListenerReservationState::ReadyFailed:
+            return logging::lit("Ready Failed");
+        case nanoavb::ListenerReservationState::Idle:
+            break;
+    }
+    return logging::lit("withdrawn");
+}
+
+auto ListenerStreams::input_connected_to(tsn::StreamId const& stream_id) const noexcept -> std::optional<uint16_t>
+{
+    for (auto const& slot : slots_) {
+        if (slot.connection.stream_id.is_set() && to_stream_id(slot.connection.stream_id) == stream_id) {
+            return slot.spec.index;
+        }
+    }
+    return std::nullopt;
+}
+
+auto ListenerStreams::on_listener_reservation_changed(tsn::StreamId const& stream_id, nanoavb::ListenerReservationState const state)
+    -> std::optional<uint16_t>
+{
+    auto const input = input_connected_to(stream_id);
+    if (input.has_value() && logger_) {
+        logger_->status(
+            "srp: listener stream {} ({}) MSRP Listener {}", *input, kind_lit(slot_for(*input)), listener_reservation_words(state));
+    }
+    return input;
+}
+
 auto ListenerStreams::attach_or_held_ready(
     ListenerConnection const& held,
     ieee::Eui64 const& stream_id,

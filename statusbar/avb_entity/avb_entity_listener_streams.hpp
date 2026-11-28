@@ -73,6 +73,9 @@ struct ListenerConnection
     bool settled{false};
 };
 
+/// What a status line says of a connected input's MSRP declaration in @p state.
+[[nodiscard]] auto listener_reservation_words(nanoavb::ListenerReservationState state) noexcept -> logging::StrLit;
+
 /// Why a stream input lost its stream (ListenerStreams::on_listener_disconnected).
 enum class StreamInputLoss : uint8_t
 {
@@ -475,6 +478,16 @@ struct ListenerStreams
 
     /// Install the reactor-thread logger for connect/disconnect status lines.
     void set_logger(logging::Logger const log) noexcept { logger_ = log; }
+
+    /// The stream input whose connection is on @p stream_id (what on_listener_connected() attached), or nullopt.
+    /// Reactor thread.
+    [[nodiscard]] auto input_connected_to(tsn::StreamId const& stream_id) const noexcept -> std::optional<uint16_t>;
+    /// Reactor thread: MSRP moved the declaration of the input on @p stream_id, because its talker's registration
+    /// changed (MsrpHandler's on_listener_state_change). A status line says where the input stands now: the
+    /// line of its connect says only where it stood then, and an input that connected ahead of its talker's
+    /// Advertise would read "not Ready yet" for good. The input spoken of, or nullopt when none is on the stream.
+    auto on_listener_reservation_changed(tsn::StreamId const& stream_id, nanoavb::ListenerReservationState state)
+        -> std::optional<uint16_t>;
 
     /// Join @p group on the RX port; the group held on success, nothing
     /// when there is no group, no port, or the join failed.

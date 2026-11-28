@@ -713,6 +713,13 @@ void AvbEntityKit::wire_srp_callbacks()
     host_.set_on_listener_ready([this](nanoavb::StreamId const& stream_id, bool const ready) {
         notify_listener_ready(stream_id, ready, gate_.told_time());
     });
+    // A stream input's own declaration follows its talker's registration: each move gets its status line.
+    host_.components().msrp_handler.set_on_listener_state_change(
+        [this](nanoavb::StreamId const& stream_id, nanoavb::ListenerReservationState const state, TimePoint) {
+            if (listener_ != nullptr) {
+                (void)listener_->on_listener_reservation_changed(stream_id, state);
+            }
+        });
 }
 
 void AvbEntityKit::tell_cycle_time(int64_t const now_ns, RawTimePoint const raw_now) noexcept
