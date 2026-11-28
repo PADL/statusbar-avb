@@ -60,6 +60,7 @@
 #include <memory>
 #include <print>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace statusbar::avb_entity {
@@ -417,10 +418,6 @@ struct EntityRunnerHooks
     statusbar::sg14::inplace_function<void(), 128> stop_timers{};
 };
 
-/// The shared main loop: PTP media timer -> Entity::process_audio on the
-/// SCHED_FIFO thread; link monitor, grandmaster edge-detect, Init
-/// timeout, log draining, TX-pcap flushing and telemetry on this thread.
-/// Returns when shutdown is requested (Ctrl-C).
 /// The longest the main loop waits in one reactor cycle.
 constexpr int REACTOR_POLL_MS = 100;
 
@@ -456,126 +453,173 @@ auto tell_link_quality(Entity& entity, ptpclient::PtpTimeBridge const& bridge) -
     }
 }
 
+/// One run of the shared main loop, as the steps run_entity_main_loop() takes in order. What the steps share
+/// (the result, the media timer's telemetry, what the loop last saw of the entity) are its members; the media
+/// timer is run()'s own, handed to the steps that read it. The media thread enters through on_wake() alone.
 template <typename Entity>
-auto run_entity_main_loop(
-    net::MessageReactor& reactor,
-    ptpclient::PtpAppContext& ctx,
-    Entity& entity,
-    EntityToolOptions const& tool,
-    int64_t const packet_period_ns,
-    EntityRunnerHooks const& hooks = {}) -> MainLoopResult
-{  // NOLINT(statusbar-block-statements) the shared main loop: timer, monitors, telemetry, shutdown in order; pre-dates the gate
+class EntityMainLoop
+{
+  public:
     using TimePoint = sm::TimePoint;
 
-    MainLoopResult result;
-    result.compensation_ns = ctx.compensation_ns;
+    EntityMainLoop(
+        net::MessageReactor& reactor_,
+        ptpclient::PtpAppContext& ctx_,
+        Entity& entity_,
+        EntityToolOptions const& tool_,
+        int64_t const packet_period_ns_,
+        EntityRunnerHooks const& hooks_)
+        : reactor{reactor_}
+        , ctx{ctx_}
+        , entity{entity_}
+        , tool{tool_}
+        , packet_period_ns{packet_period_ns_}
+        , hooks{hooks_}
+        , net_handlers{entity.net_handlers()}
+        , had_grandmaster{net_handlers != nullptr ? net_handlers->gptp_handler().has_grandmaster() : false}
+    {
+        result.compensation_ns = ctx.compensation_ns;
+    }
 
-    auto* net_handlers = entity.net_handlers();
-    bool had_grandmaster = net_handlers != nullptr ? net_handlers->gptp_handler().has_grandmaster() : false;
+    /// The whole run: the media timer, the monitors, the cycles until shutdown is asked, the orderly stop.
+    [[nodiscard]] auto run() -> MainLoopResult
+    {
+        auto timer = make_timer();
+        if (!start_timer(timer)) {
+            return result;
+        }
+        begin_monitoring();
+        while (!realtime::is_shutdown_requested()) {
+            cycle(timer);
+        }
+        finish(timer);
+        return result;
+    }
 
-    // Callback-duration histogram for the media timer: how long
-    // process_audio() takes per wake (the timer's own stats() track only
-    // wake-error). Dumped to --media-timer-duration-csv at exit.
-    stats::AtomicHistogram<128> media_dur_hist{stats::AtomicHistogramConfig{.low_ns = 0, .high_ns = 100'000, .bin_width_ns = 1000}};
-    stats::AtomicTimeStats media_dur_stats{};
+  private:
+    static constexpr auto GPTP_LOCK_TIMEOUT = std::chrono::seconds{10};
 
-    // The media-timer callback runs on a SCHED_FIFO RT thread, so it must NOT
-    // std::print (alloc/throw/block) — it publishes to these lock-free itc
-    // channels and the control loop below surfaces them off-thread.
-    itc::TelemetryCounter<int64_t> timer_error_count;
-    itc::Published<int64_t> last_wake_count;
-    itc::Published<int64_t> last_wake_error_ns;
     /// After process_audio: its duration into the stats, the wake into the channels.
-    auto const note_wake = [&](std::chrono::steady_clock::time_point const cb_t0, ptpclient::TimerWakeInfo const& wake_info) {
+    void note_wake(std::chrono::steady_clock::time_point const cb_t0, ptpclient::TimerWakeInfo const& wake_info)
+    {
         auto const dur_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - cb_t0).count();
         media_dur_hist.update(dur_ns);
         media_dur_stats.update(dur_ns);
         last_wake_count.publish(wake_info.wake_count);
         last_wake_error_ns.publish(wake_info.error_ns());
-    };
+    }
 
-    auto timer = ptpclient::make_ptp_timer(
-        *ctx.bridge,
-        packet_period_ns,
-        [&](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) {
-            if (!wake_info) {
-                timer_error_count.add(1);
-                return;
-            }
-            auto const now = TimePoint{wake_info->actual_time.time_since_epoch()};
-            auto const cb_t0 = std::chrono::steady_clock::now();
-            tell_link_quality(entity, *ctx.bridge);
-            entity.process_audio(now, wake_info->actual_raw);
-            note_wake(cb_t0, *wake_info);
-        },
-        ctx.compensation_ns,
-        ctx.enable_realtime,
-        ctx.cpu_affinity);
-    timer.set_lock_memory(ctx.lock_memory);
+    /// One wake of the media timer, on its SCHED_FIFO thread: it must NOT std::print (alloc/throw/block). It
+    /// publishes to the lock-free itc channels and the control loop surfaces them off-thread.
+    void on_wake(StatusValue<ptpclient::TimerWakeInfo> const& wake_info)
+    {
+        if (!wake_info) {
+            timer_error_count.add(1);
+            return;
+        }
+        auto const now = TimePoint{wake_info->actual_time.time_since_epoch()};
+        auto const cb_t0 = std::chrono::steady_clock::now();
+        tell_link_quality(entity, *ctx.bridge);
+        entity.process_audio(now, wake_info->actual_raw);
+        note_wake(cb_t0, *wake_info);
+    }
 
-    auto start_result = timer.start();
-    if (!start_result) {
-        std::print(stderr, "Error: Failed to start timer: {}\n", start_result.error().message());
-        result.exit_code = EXIT_FAILURE;
-        return result;
+    [[nodiscard]] auto make_timer()
+    {
+        return ptpclient::make_ptp_timer(
+            *ctx.bridge,
+            packet_period_ns,
+            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); },
+            ctx.compensation_ns,
+            ctx.enable_realtime,
+            ctx.cpu_affinity);
+    }
+
+    /// Start the media timer; false, with the exit code set, when it will not start.
+    template <typename Timer>
+    [[nodiscard]] auto start_timer(Timer& timer) -> bool
+    {
+        timer.set_lock_memory(ctx.lock_memory);
+        auto start_result = timer.start();
+        if (!start_result) {
+            std::print(stderr, "Error: Failed to start timer: {}\n", start_result.error().message());
+            result.exit_code = EXIT_FAILURE;
+        }
+        return start_result.has_value();
+    }
+
+    /// What runs between the timer's start and the first cycle, in this order.
+    void begin_monitoring()
+    {
+        bring_link_up();
+        last_state_change_time = std::chrono::steady_clock::now();
+        last_state = entity.state_string();
+        last_telemetry_time = std::chrono::steady_clock::now();
+        watch_grandmaster();
+        collect_logs();
     }
 
     // Drive the initial link-up synchronously (before the reactor runs) so the
     // supervisor leaves Down -> Init before any gPTP announce is processed,
     // then track the interface link state continuously.
-    auto startup_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
-    entity.on_link_up(startup_time);
-    reactor.add(std::make_unique<net::LinkMonitor>(entity.config().interface_name, [&entity](bool up, int64_t now_ns) {
-        auto const tp = TimePoint{std::chrono::nanoseconds{now_ns}};
-        if (up) {
-            entity.on_link_up(tp);
-        } else {
-            entity.on_link_down(tp);
+    void bring_link_up()
+    {
+        auto startup_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
+        entity.on_link_up(startup_time);
+        // The monitor outlives this object in the reactor: it holds the entity, as the callbacks below do.
+        reactor.add(std::make_unique<net::LinkMonitor>(entity.config().interface_name, [&entity = entity](bool up, int64_t now_ns) {
+            auto const tp = TimePoint{std::chrono::nanoseconds{now_ns}};
+            if (up) {
+                entity.on_link_up(tp);
+            } else {
+                entity.on_link_down(tp);
+            }
+        }));
+    }
+
+    void watch_grandmaster()
+    {
+        if (net_handlers != nullptr) {
+            net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
+                .grandmaster_id_changed =
+                    [&entity = entity](
+                        int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
+                        std::string gm_str;
+                        gptp::format_to(std::back_inserter(gm_str), grandmaster_id);
+                        std::print(
+                            "gPTP: Grandmaster changed to {} (priority1={}, priority2={})\n",
+                            gm_str,
+                            announce.grandmaster_priority1.get(),
+                            announce.grandmaster_priority2.get());
+                        nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
+                        auto const sm_now = std::chrono::steady_clock::now();
+                        entity.on_gptp_announce(sm_now, true);
+                    },
+                .grandmaster_lost =
+                    [&entity = entity](int64_t /*now_ns*/) {
+                        std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
+                        nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
+                    }});
         }
-    }));
-
-    constexpr auto GPTP_LOCK_TIMEOUT = std::chrono::seconds{10};
-    auto last_state_change_time = std::chrono::steady_clock::now();
-    auto last_state = entity.state_string();
-    auto last_telemetry_time = std::chrono::steady_clock::now();
-
-    if (net_handlers != nullptr) {
-        net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
-            .grandmaster_id_changed =
-                [&entity](int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
-                    std::string gm_str;
-                    gptp::format_to(std::back_inserter(gm_str), grandmaster_id);
-                    std::print(
-                        "gPTP: Grandmaster changed to {} (priority1={}, priority2={})\n",
-                        gm_str,
-                        announce.grandmaster_priority1.get(),
-                        announce.grandmaster_priority2.get());
-                    nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
-                    auto const sm_now = std::chrono::steady_clock::now();
-                    entity.on_gptp_announce(sm_now, true);
-                },
-            .grandmaster_lost =
-                [&entity](int64_t /*now_ns*/) {
-                    std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
-                    nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
-                }});
     }
 
     // Drain the entity's SPSC log channels (ctl = reactor thread, media = RT
     // media timer) here on the main thread — the entities/libraries only ever
     // enqueue; formatting and stderr I/O happen in this loop.
-    logging::LogCollector<4> log_collector;
-    logging::StderrSink log_sink;
-    (void)log_collector.add(entity.ctl_log_channel());
-    (void)log_collector.add(entity.media_log_channel());
-    if (hooks.add_log_channels) {
-        hooks.add_log_channels(log_collector);
+    void collect_logs()
+    {
+        (void)log_collector.add(entity.ctl_log_channel());
+        (void)log_collector.add(entity.media_log_channel());
+        if (hooks.add_log_channels) {
+            hooks.add_log_channels(log_collector);
+        }
+        entity.set_log_verbosity(tool.verbose ? logging::LogLevel::Debug : logging::LogLevel::Status);
     }
-    entity.set_log_verbosity(tool.verbose ? logging::LogLevel::Debug : logging::LogLevel::Status);
 
     // One reactor cycle: drain the logs, wait (no longer than the entity's
     // next deadline), then the tool's own poll and any finished TX capture.
-    auto reactor_cycle = [&] {
+    void reactor_cycle()
+    {
         (void)log_collector.poll(log_sink);
         (void)reactor.poll_once(entity_poll_timeout_ms(entity, REACTOR_POLL_MS));
         entity_end_cycle(entity);
@@ -592,10 +636,11 @@ auto run_entity_main_loop(
                 std::print(stderr, "TX pcap: write failed: {}\n", wr.error().message());
             }
         }
-    };
+    }
 
     // The entity's state this cycle, noting a change at @p now.
-    auto watch_state = [&](std::chrono::steady_clock::time_point const now) {
+    auto watch_state(std::chrono::steady_clock::time_point const now)
+    {
         auto const current_state = entity.state_string();
         if (current_state != last_state) {
             if (tool.verbose) {
@@ -605,14 +650,15 @@ auto run_entity_main_loop(
             last_state = current_state;
         }
         return current_state;
-    };
+    }
 
     // Grandmaster edge-detect runs here on the reactor/main thread (NOT the
     // SCHED_FIFO media-timer callback) so on_gptp_announce -> the non-atomic
     // SM/MSRP stack is only ever driven from one thread. First-acquire is
     // also handled promptly by the grandmaster_id_changed reactor callback;
     // this poll additionally covers GM regained with an unchanged identity.
-    auto poll_grandmaster_edge = [&](TimePoint const sm_now) {
+    void poll_grandmaster_edge(TimePoint const sm_now)
+    {
         if (net_handlers != nullptr) {
             bool const has_gm = net_handlers->gptp_handler().has_grandmaster();
             if (has_gm && !had_grandmaster) {
@@ -620,9 +666,11 @@ auto run_entity_main_loop(
             }
             had_grandmaster = has_gm;
         }
-    };
+    }
 
-    auto print_telemetry = [&](std::chrono::steady_clock::time_point const now) {
+    template <typename Timer>
+    void print_telemetry(Timer& timer, std::chrono::steady_clock::time_point const now)
+    {
         if (tool.verbose && ctx.bridge && now - last_telemetry_time >= std::chrono::seconds(1)) {
             last_telemetry_time = now;
             auto const bt = ctx.bridge->telemetry();
@@ -653,9 +701,12 @@ auto run_entity_main_loop(
                 hooks.extra_telemetry();
             }
         }
-    };
+    }
 
-    while (!realtime::is_shutdown_requested()) {
+    /// One pass of the loop: the reactor, then what the main thread watches.
+    template <typename Timer>
+    void cycle(Timer& timer)
+    {
         reactor_cycle();
         auto const now = std::chrono::steady_clock::now();
         auto const current_state = watch_state(now);
@@ -664,36 +715,107 @@ auto run_entity_main_loop(
             entity.on_timeout(TimePoint{now.time_since_epoch()});
             last_state_change_time = now;
         }
-        print_telemetry(now);
+        print_telemetry(timer, now);
     }
 
-    // Final drain: flush log entries produced during shutdown.
-    (void)log_collector.poll(log_sink);
+    /// The orderly stop, in this order: the media timer, its results, the tool's timers and the bridge, the files.
+    template <typename Timer>
+    void finish(Timer& timer)
+    {
+        stop_timer(timer);
+        collect_results(timer);
+        stop_bridge();
+        write_csvs();
+    }
 
-    timer.stop();
-    if (auto const errs = timer_error_count.load(); errs > 0) {
-        std::print(stderr, "Warning: media timer had {} wake error(s) (likely gPTP sync loss)\n", errs);
-    }
-    result.wake_stats = timer.stats();
-    result.media_duration = media_dur_stats.snapshot();
-    result.media_duration_histogram = media_dur_hist.snapshot();
-    result.recovery_count = timer.recovery_count();
-    result.missed_cycles = timer.missed_cycles();
-    if (hooks.stop_timers) {
-        hooks.stop_timers();
-    }
-    if (ctx.bridge) {
-        std::print("{}", ptpclient::format_bracket_report(ctx.bridge->telemetry()));  // how long the PHC reads took
-    }
-    ctx.guard.stop();
+    template <typename Timer>
+    void stop_timer(Timer& timer)
+    {
+        // Final drain: flush log entries produced during shutdown.
+        (void)log_collector.poll(log_sink);
 
-    if (!tool.media_timer_wake_csv_path.empty()) {
-        (void)write_histogram_csv(tool.media_timer_wake_csv_path, result.wake_stats.error_histogram);
+        timer.stop();
+        if (auto const errs = timer_error_count.load(); errs > 0) {
+            std::print(stderr, "Warning: media timer had {} wake error(s) (likely gPTP sync loss)\n", errs);
+        }
     }
-    if (!tool.media_timer_duration_csv_path.empty()) {
-        (void)write_histogram_csv(tool.media_timer_duration_csv_path, media_dur_hist.snapshot());
+
+    template <typename Timer>
+    void collect_results(Timer& timer)
+    {
+        result.wake_stats = timer.stats();
+        result.media_duration = media_dur_stats.snapshot();
+        result.media_duration_histogram = media_dur_hist.snapshot();
+        result.recovery_count = timer.recovery_count();
+        result.missed_cycles = timer.missed_cycles();
     }
-    return result;
+
+    void stop_bridge()
+    {
+        if (hooks.stop_timers) {
+            hooks.stop_timers();
+        }
+        if (ctx.bridge) {
+            std::print("{}", ptpclient::format_bracket_report(ctx.bridge->telemetry()));  // how long the PHC reads took
+        }
+        ctx.guard.stop();
+    }
+
+    void write_csvs()
+    {
+        if (!tool.media_timer_wake_csv_path.empty()) {
+            (void)write_histogram_csv(tool.media_timer_wake_csv_path, result.wake_stats.error_histogram);
+        }
+        if (!tool.media_timer_duration_csv_path.empty()) {
+            (void)write_histogram_csv(tool.media_timer_duration_csv_path, media_dur_hist.snapshot());
+        }
+    }
+
+    net::MessageReactor& reactor;
+    ptpclient::PtpAppContext& ctx;
+    Entity& entity;
+    EntityToolOptions const& tool;
+    int64_t packet_period_ns;
+    EntityRunnerHooks const& hooks;
+
+    MainLoopResult result{};
+    decltype(std::declval<Entity&>().net_handlers()) net_handlers;
+    bool had_grandmaster;
+
+    // Callback-duration histogram for the media timer: how long
+    // process_audio() takes per wake (the timer's own stats() track only
+    // wake-error). Dumped to --media-timer-duration-csv at exit.
+    stats::AtomicHistogram<128> media_dur_hist{stats::AtomicHistogramConfig{.low_ns = 0, .high_ns = 100'000, .bin_width_ns = 1000}};
+    stats::AtomicTimeStats media_dur_stats{};
+
+    // Written by the media thread (on_wake), read by the control loop.
+    itc::TelemetryCounter<int64_t> timer_error_count;
+    itc::Published<int64_t> last_wake_count;
+    itc::Published<int64_t> last_wake_error_ns;
+
+    // What the loop last saw of the entity; set by begin_monitoring() after the link is up.
+    std::chrono::steady_clock::time_point last_state_change_time{};
+    decltype(std::declval<Entity&>().state_string()) last_state{};
+    std::chrono::steady_clock::time_point last_telemetry_time{};
+
+    logging::LogCollector<4> log_collector;
+    logging::StderrSink log_sink;
+};
+
+/// The shared main loop: PTP media timer -> Entity::process_audio on the
+/// SCHED_FIFO thread; link monitor, grandmaster edge-detect, Init
+/// timeout, log draining, TX-pcap flushing and telemetry on this thread.
+/// Returns when shutdown is requested (Ctrl-C).
+template <typename Entity>
+auto run_entity_main_loop(
+    net::MessageReactor& reactor,
+    ptpclient::PtpAppContext& ctx,
+    Entity& entity,
+    EntityToolOptions const& tool,
+    int64_t const packet_period_ns,
+    EntityRunnerHooks const& hooks = {}) -> MainLoopResult
+{
+    return EntityMainLoop<Entity>{reactor, ctx, entity, tool, packet_period_ns, hooks}.run();
 }
 
 /// The media thread's per-wake work (process_audio: fill, flush, kick) as
