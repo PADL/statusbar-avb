@@ -1235,6 +1235,16 @@ class AvbEntityKit
     void save_settings_changes();
     /// Log what loading found; false when the file must not be applied nor overwritten.
     [[nodiscard]] auto notify_persistent_state_outcome(LoadedPersistentState const& loaded) -> bool;
+    /// A Milan listener's bindings file after loading found @p outcome: emptied when the persistent state is another
+    /// model's, kept when no model can be known (none, or corrupt), and the persistent state saved for this model.
+    void follow_model_for_milan_bindings(PersistentStateOutcome outcome);
+    /// Whether @p outcome leaves the model of the state directory's own Milan bindings file unknown (none, or corrupt).
+    [[nodiscard]] auto milan_bindings_model_unknown(PersistentStateOutcome outcome) const noexcept -> bool;
+    /// Empty the Milan listener's bindings file at @p path durably, saying so once, when it holds any; false when it
+    /// could not be emptied.
+    [[nodiscard]] auto discard_milan_bindings(std::string const& path) -> bool;
+    /// The Milan listener's bindings file, made or not; empty with no Milan listener or nowhere to keep it.
+    [[nodiscard]] auto milan_bindings_file() const -> std::string;
     void apply_saved_descriptor_values(PersistentState const& saved);
     void apply_saved_sampling_rates(PersistentState const& saved);
     void apply_saved_mvu_settings(PersistentState const& saved);
@@ -1311,6 +1321,7 @@ class AvbEntityKit
     sg14::inplace_vector<std::pair<uint16_t, uint16_t>, 2 * MAX_ENTITY_STREAMS> format_notifications_{};
     /// The persistent state: the bindings start() arms once the listener is up, and the text
     /// last written (persist() skips an unchanged state).
+    bool milan_bindings_kept_aside_{false};  ///< another model's Milan bindings not discarded: neither restored nor saved
     std::vector<PersistedListenerBinding> saved_bindings_{};
     std::string persisted_text_{};
     /// The persistent state's file: entity-state in the entity's state directory, empty without one.
