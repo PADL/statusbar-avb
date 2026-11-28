@@ -92,6 +92,19 @@ mappings = [[0, 1, 0, 0], [0, 0, 1, 0]]
 The file is keyed by the entity model id: a file written for another model is
 discarded (Milan v1.2 Section 5.5.1.4: the state belongs to the model).
 
+A Milan listener's `listener-bindings` file names stream inputs by index and
+carries no model id; this file is the model's record for it. When this file was
+written for another model, the kit empties the bindings file (durably, one
+warning saying how many it discarded) before the host restores it, and writes this
+file for the running model. Where no model can be known (no file yet, as on every
+install whose settings were never changed, or a corrupt one) the bindings are
+kept and this file is written for the running model, so a later model change is
+known. A bindings file that cannot be emptied is neither restored nor written
+over, and nothing is saved that run. A bindings file that `listener.bindings`
+names outside the state directory is emptied only for a model change, and no
+file is written for it. A file of a later version, or one that cannot be read,
+leaves the bindings as they are.
+
 - A missing file, when a legacy `avb_entity_listener_bindings` path is given,
   imports that file's bindings once; the caller then writes the new file and
   the old file is not written again.
