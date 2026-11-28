@@ -18,6 +18,7 @@
 #include "statusbar/status/status.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -38,6 +40,23 @@ using statusbar::success;
 
 // Type alias for time sample window using the generic realtime ring buffer
 using TimingSampleWindow = realtime::TimingSampleWindow<TimeSample>;
+
+/// The upper bounds, in nanoseconds, of the classes the sampler sorts each
+/// PHC-read bracket into; a bracket over the last bound is in one class more.
+/// The default limit for a usable sample, 30 us, is one of the bounds, so the
+/// classes above it are the rejected reads by how far over they were.
+inline constexpr std::array<int64_t, 7> BRACKET_CLASS_UPPER_NS{5'000, 10'000, 20'000, 30'000, 60'000, 120'000, 500'000};
+inline constexpr size_t BRACKET_CLASSES = BRACKET_CLASS_UPPER_NS.size() + 1;
+
+/// The class of a bracket of @p bracket_ns: the first whose bound it does not exceed, or the last.
+[[nodiscard]] constexpr auto bracket_class(int64_t const bracket_ns) noexcept -> size_t
+{
+    size_t index = 0;
+    while (index < BRACKET_CLASS_UPPER_NS.size() && bracket_ns > BRACKET_CLASS_UPPER_NS[index]) {
+        ++index;
+    }
+    return index;
+}
 
 /// Diagnostic snapshot of the time-bridge sampler. Lets a consumer see WHY the
 /// bridge is (un)healthy: PHC-read bracket distribution (contention), how many
@@ -60,7 +79,19 @@ struct BridgeTelemetry
     uint64_t step_count{0};            ///< step/discontinuity epoch-resets (→ unhealthy)
     int64_t last_step_residual_ns{0};  ///< max_residual that triggered the last step
     uint64_t regression_overruns{0};
+    /// Of reject_count, by what made the read long, where the platform says (Reading::preemptions): the
+    /// sampler thread was taken off the CPU during the reading, or it was not and the PHC read itself took
+    /// that long. The two add up to reject_count less the readings that carried no count.
+    uint64_t reject_preempted{0};
+    uint64_t reject_slow_read{0};
+    int64_t bracket_limit_ns{0};  ///< max_bracket_ns in force
+    /// Every bracket by its class (bracket_class()): how long the PHC reads take, used or not.
+    std::array<uint64_t, BRACKET_CLASSES> bracket_classes{};
 };
+
+/// The sampler's PHC read times as a report for a tool to print at its end: the count, mean and longest, the
+/// classes, and the rejected reads by cause. Nothing without a read.
+[[nodiscard]] auto format_bracket_report(BridgeTelemetry const& telemetry) -> std::string;
 
 //
 // PtpTimeBridgeBase - Non-template base class for atomic operations
@@ -282,6 +313,10 @@ class PtpTimeBridge : public PtpTimeBridgeBase
         int64_t raw_after_phc;
         int64_t mono;
         int64_t raw_after_mono;
+        /// How many times the reading thread was taken off the CPU against its will between the start of the
+        /// reading and its end (involuntary context switches), or nullopt where the platform keeps no such
+        /// count. It only sorts a rejected read by cause; the fit never sees it.
+        std::optional<uint64_t> preemptions{};
     };
 
     /// What the sampler carries from one reading to the next: the primary
@@ -510,6 +545,11 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// one, else push (RAW midpoint, PHC) into the primary window.
     /// @return true when a sample was pushed
     auto accept_phc_sample(TimingSampleWindow& phc_window, Reading const& reading, int64_t& worst_bracket) -> bool;
+    [[nodiscard]] auto bracket_classes_now() const noexcept -> std::array<uint64_t, BRACKET_CLASSES>;
+    /// Telemetry of one reading's bracket: the distribution and its class.
+    void note_bracket(int64_t bracket) noexcept;
+    /// Telemetry of a reading rejected for its bracket: counted, and sorted by cause when the reading says.
+    void note_reject(Reading const& reading) noexcept;
 
     /// Samples the primary window needs before its fit is published.
     [[nodiscard]] auto min_samples_for_fit() const noexcept -> size_t;
@@ -568,10 +608,13 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     RateCheckpoint rate_checkpoint_{};
 
     // Telemetry (written by the sampler thread, read by any consumer)
-    stats::AtomicTimeStats bracket_stats_;           ///< PHC-read bracket distribution (all samples)
-    std::atomic<uint64_t> reject_count_{0};          ///< samples dropped for bracket > max_bracket_ns
-    std::atomic<uint64_t> step_count_{0};            ///< step/discontinuity epoch-resets
-    std::atomic<int64_t> last_step_residual_ns_{0};  ///< max_residual that triggered the last step
+    stats::AtomicTimeStats bracket_stats_;       ///< PHC-read bracket distribution (all samples)
+    std::atomic<uint64_t> reject_count_{0};      ///< samples dropped for bracket > max_bracket_ns
+    std::atomic<uint64_t> reject_preempted_{0};  ///< of them: the thread was preempted during the reading
+    std::atomic<uint64_t> reject_slow_read_{0};  ///< of them: it was not
+    std::array<std::atomic<uint64_t>, BRACKET_CLASSES> bracket_classes_{};  ///< every bracket by bracket_class()
+    std::atomic<uint64_t> step_count_{0};                                   ///< step/discontinuity epoch-resets
+    std::atomic<int64_t> last_step_residual_ns_{0};                         ///< max_residual that triggered the last step
 };
 
 }  // namespace statusbar::ptpclient

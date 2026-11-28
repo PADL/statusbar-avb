@@ -629,7 +629,7 @@ auto run_entity_main_loop(
             std::print(
                 stderr,
                 "[bridge] healthy={} epoch={} rms={}ns reject={} step={} overruns={} | timer recovery={} missed={} "
-                "wake={} err={:+}ns state={} timer_errors={}\n",
+                "wake={} err={:+}ns state={} timer_errors={} | phc read mean={}ns max={}ns reject preempted={} slow={}\n",
                 bt.healthy,
                 bt.epoch,
                 bt.rms_residual_ns,
@@ -641,7 +641,11 @@ auto run_entity_main_loop(
                 last_wake_count.load(),
                 last_wake_error_ns.load(),
                 entity.state_string(),
-                timer_error_count.load());
+                timer_error_count.load(),
+                bt.bracket_mean_ns,
+                bt.bracket_max_ns,
+                bt.reject_preempted,
+                bt.reject_slow_read);
             if (hooks.extra_telemetry) {
                 hooks.extra_telemetry();
             }
@@ -674,6 +678,9 @@ auto run_entity_main_loop(
     result.missed_cycles = timer.missed_cycles();
     if (hooks.stop_timers) {
         hooks.stop_timers();
+    }
+    if (ctx.bridge) {
+        std::print("{}", ptpclient::format_bracket_report(ctx.bridge->telemetry()));  // how long the PHC reads took
     }
     ctx.guard.stop();
 

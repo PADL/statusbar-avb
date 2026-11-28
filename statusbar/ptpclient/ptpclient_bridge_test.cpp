@@ -90,6 +90,95 @@ TEST(ptp_bridge_health, unhealthy_when_reader_fails)
     EXPECT_EQ(bridge.get_mapping().sample_count, 0);
 }
 
+// A read over the limit is rejected whatever made it long. Where the reading says whether its thread was taken off
+// the CPU meanwhile, the reject is sorted: preempted, or a PHC read that was slow by itself.
+TEST(ptp_bridge_health, a_rejected_read_is_sorted_by_what_made_it_long)
+{
+    PtpTimeBridge bridge;
+    auto const params = told_params();
+    auto state = bridge.begin_told_sampling(params);
+    ToldPhc phc;
+    phc.bracket_ns = params.max_bracket_ns + 2;
+    phc.preemptions = 1;
+    feed(bridge, state, phc, 5);
+    phc.preemptions = 3;  // more than one switch is still one preempted read
+    feed(bridge, state, phc, 2);
+    phc.preemptions = 0;
+    feed(bridge, state, phc, 4);
+    phc.preemptions = std::nullopt;  // the platform keeps no count: rejected, not sorted
+    feed(bridge, state, phc, 3);
+    auto const t = bridge.telemetry();
+    EXPECT_EQ(t.reject_count, uint64_t{14});
+    EXPECT_EQ(t.reject_preempted, uint64_t{7});
+    EXPECT_EQ(t.reject_slow_read, uint64_t{4});
+    EXPECT_EQ(t.bracket_limit_ns, params.max_bracket_ns);
+
+    // A read inside the limit is no reject, preempted or not.
+    phc.bracket_ns = 400;
+    phc.preemptions = 2;
+    feed(bridge, state, phc, 8);
+    EXPECT_EQ(bridge.telemetry().reject_count, uint64_t{14});
+    EXPECT_EQ(bridge.telemetry().reject_preempted, uint64_t{7});
+}
+
+TEST(ptp_bridge_health, every_read_is_counted_in_the_class_of_its_bracket)
+{
+    static_assert(bracket_class(0) == 0);
+    static_assert(bracket_class(5'000) == 0);  // a bound belongs to its own class
+    static_assert(bracket_class(5'001) == 1);
+    static_assert(bracket_class(30'000) == 3);
+    static_assert(bracket_class(30'001) == 4);
+    static_assert(bracket_class(500'000) == 6);
+    static_assert(bracket_class(500'001) == 7);
+    static_assert(bracket_class(INT64_MAX) == BRACKET_CLASSES - 1);
+
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params());
+    ToldPhc phc;
+    phc.bracket_ns = 400;
+    feed(bridge, state, phc, 10);
+    phc.bracket_ns = 12'000;
+    feed(bridge, state, phc, 3);
+    phc.bracket_ns = 45'000;  // over the limit: rejected, and still counted here
+    feed(bridge, state, phc, 2);
+    phc.bracket_ns = 2'000'000;
+    feed(bridge, state, phc, 1);
+    auto const t = bridge.telemetry();
+    EXPECT_EQ(t.bracket_classes[0], uint64_t{10});
+    EXPECT_EQ(t.bracket_classes[2], uint64_t{3});
+    EXPECT_EQ(t.bracket_classes[4], uint64_t{2});
+    EXPECT_EQ(t.bracket_classes[7], uint64_t{1});
+    EXPECT_EQ(t.bracket_classes[1] + t.bracket_classes[3] + t.bracket_classes[5] + t.bracket_classes[6], uint64_t{0});
+    EXPECT_EQ(t.bracket_count, uint64_t{16});
+    EXPECT_EQ(t.reject_count, uint64_t{3});
+}
+
+TEST(ptp_bridge_health, the_report_of_the_read_times_names_the_classes_and_the_causes)
+{
+    EXPECT_TRUE(format_bracket_report(BridgeTelemetry{}).empty());  // no read: nothing to say
+
+    PtpTimeBridge bridge;
+    auto const params = told_params();
+    auto state = bridge.begin_told_sampling(params);
+    ToldPhc phc;
+    feed(bridge, state, phc, 10);
+    phc.bracket_ns = 45'000;
+    phc.preemptions = 1;
+    feed(bridge, state, phc, 2);
+    phc.preemptions = 0;
+    feed(bridge, state, phc, 1);
+    phc.preemptions = std::nullopt;
+    feed(bridge, state, phc, 4);
+    auto const report = format_bracket_report(bridge.telemetry());
+    EXPECT_TRUE(report.find("--- PHC read time (clock bridge sampler) ---") != std::string::npos);
+    EXPECT_TRUE(report.find("Reads:           17 (") != std::string::npos);
+    EXPECT_TRUE(report.find("     <= 5000 ns: 10\n") != std::string::npos);
+    EXPECT_TRUE(report.find("    <= 60000 ns: 7\n") != std::string::npos);
+    EXPECT_TRUE(report.find("    > 500000 ns: 0\n") != std::string::npos);
+    EXPECT_TRUE(
+        report.find("Over the 30000 ns limit, not used: 7 (preempted 2, slow read 1, cause not known 4)") != std::string::npos);
+}
+
 TEST(ptp_bridge_health, a_read_that_took_too_long_is_not_a_sample)
 {
     PtpTimeBridge bridge;

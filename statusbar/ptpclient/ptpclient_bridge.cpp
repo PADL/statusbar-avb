@@ -17,12 +17,18 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <format>
+#include <iterator>
+#include <optional>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
 
 #if defined(__linux__)
 #    include <sched.h>
+
+#    include <sys/resource.h>
 #endif
 
 namespace statusbar::ptpclient {
@@ -404,7 +410,68 @@ auto PtpTimeBridge::telemetry() const noexcept -> BridgeTelemetry
         .reject_count = reject_count_.load(std::memory_order_relaxed),
         .step_count = step_count_.load(std::memory_order_relaxed),
         .last_step_residual_ns = last_step_residual_ns_.load(std::memory_order_relaxed),
-        .regression_overruns = regression_buffer_overruns()};
+        .regression_overruns = regression_buffer_overruns(),
+        .reject_preempted = reject_preempted_.load(std::memory_order_relaxed),
+        .reject_slow_read = reject_slow_read_.load(std::memory_order_relaxed),
+        .bracket_limit_ns = params_.max_bracket_ns,
+        .bracket_classes = bracket_classes_now()};
+}
+
+auto PtpTimeBridge::bracket_classes_now() const noexcept -> std::array<uint64_t, BRACKET_CLASSES>
+{
+    std::array<uint64_t, BRACKET_CLASSES> classes{};
+    for (size_t i = 0; i < classes.size(); ++i) {
+        classes[i] = bracket_classes_[i].load(std::memory_order_relaxed);
+    }
+    return classes;
+}
+
+namespace {
+
+/// One line of format_bracket_report(): a class by its bound and its count.
+template <typename Out>
+auto format_bracket_class_to(Out out, size_t const index, uint64_t const count) -> Out
+{
+    if (index < BRACKET_CLASS_UPPER_NS.size()) {
+        return std::format_to(out, "  {:>12} ns: {}\n", std::format("<= {}", BRACKET_CLASS_UPPER_NS[index]), count);
+    }
+    return std::format_to(out, "  {:>12} ns: {}\n", std::format("> {}", BRACKET_CLASS_UPPER_NS.back()), count);
+}
+
+/// The last line of format_bracket_report(): the rejected reads by cause.
+template <typename Out>
+void format_bracket_rejects_to(Out out, BridgeTelemetry const& telemetry)
+{
+    uint64_t const sorted = telemetry.reject_preempted + telemetry.reject_slow_read;
+    std::format_to(
+        out,
+        "  Over the {} ns limit, not used: {} (preempted {}, slow read {}, cause not known {})\n",
+        telemetry.bracket_limit_ns,
+        telemetry.reject_count,
+        telemetry.reject_preempted,
+        telemetry.reject_slow_read,
+        telemetry.reject_count - std::min(sorted, telemetry.reject_count));
+}
+
+}  // namespace
+
+auto format_bracket_report(BridgeTelemetry const& telemetry) -> std::string
+{
+    std::string report;
+    if (telemetry.bracket_count == 0) {
+        return report;
+    }
+    auto out = std::format_to(
+        std::back_inserter(report),
+        "\n  --- PHC read time (clock bridge sampler) ---\n  Reads:           {} (mean {} ns, longest {} ns)\n",
+        telemetry.bracket_count,
+        telemetry.bracket_mean_ns,
+        telemetry.bracket_max_ns);
+    for (size_t i = 0; i < telemetry.bracket_classes.size(); ++i) {
+        out = format_bracket_class_to(out, i, telemetry.bracket_classes[i]);
+    }
+    format_bracket_rejects_to(out, telemetry);
+    return report;
 }
 
 auto PtpTimeBridge::sleep_until_ptp(
@@ -515,11 +582,38 @@ auto PtpTimeBridge::wake_times(TimeMapping const& before) noexcept -> StatusValu
     return success(WakeTimes{.ptp = *wake_ptp, .raw = wake_raw});
 }
 
+namespace {
+
+/// How many times the calling thread has been taken off the CPU against its will, where the platform counts
+/// it. Not a clock: a count the kernel keeps per thread. The sampler is no real-time thread, so the call's cost
+/// (well under a microsecond, twice a reading) is of no account.
+[[nodiscard]] auto involuntary_switches() noexcept -> std::optional<uint64_t>
+{
+#if defined(__linux__)
+    struct rusage usage{};
+    if (::getrusage(RUSAGE_THREAD, &usage) == 0) {
+        return static_cast<uint64_t>(usage.ru_nivcsw);
+    }
+#endif
+    return std::nullopt;
+}
+
+/// The switches since @p before, when both ends are known.
+[[nodiscard]] auto preemptions_since(std::optional<uint64_t> const before) noexcept -> std::optional<uint64_t>
+{
+    auto const after = involuntary_switches();
+    return before.has_value() && after.has_value() ? std::optional<uint64_t>{*after - *before} : std::nullopt;
+}
+
+}  // namespace
+
 auto PtpTimeBridge::take_reading() -> Reading
 {
     // Bracket the (expensive) PHC read with CLOCK_MONOTONIC_RAW, the slew-immune
     // timing reference. Immediately after, take a RAW-bracketed CLOCK_MONOTONIC
-    // read for the (slewed) RAW<->MONOTONIC line the sleeps go through.
+    // read for the (slewed) RAW<->MONOTONIC line the sleeps go through. The count
+    // of preemptions is taken outside all of it, so its two calls lengthen no bracket.
+    auto const switches_before = involuntary_switches();
     int64_t const raw_before_phc = realtime::read_monotonic_raw_ns();
     auto phc = ptp_reader_();
     int64_t const raw_after_phc = realtime::read_monotonic_raw_ns();
@@ -529,7 +623,8 @@ auto PtpTimeBridge::take_reading() -> Reading
         .phc = std::move(phc),
         .raw_after_phc = raw_after_phc,
         .mono = mono,
-        .raw_after_mono = realtime::read_monotonic_raw_ns()};
+        .raw_after_mono = realtime::read_monotonic_raw_ns(),
+        .preemptions = preemptions_since(switches_before)};
 }
 
 auto PtpTimeBridge::min_samples_for_fit() const noexcept -> size_t
@@ -541,16 +636,32 @@ auto PtpTimeBridge::accept_phc_sample(TimingSampleWindow& phc_window, Reading co
 {
     int64_t const bracket = std::abs(reading.raw_after_phc - reading.raw_before_phc);
     worst_bracket = std::max(worst_bracket, bracket);
-    // Telemetry: the full PHC-read bracket distribution (contention signal).
-    bracket_stats_.update(bracket);
+    note_bracket(bracket);
     if (bracket > params_.max_bracket_ns) {
-        reject_count_.fetch_add(1, std::memory_order_relaxed);
+        note_reject(reading);
         return false;
     }
     // Primary PHC <-> RAW sample (x = RAW midpoint of the PHC bracket, y = PHC).
     phc_window.push(
         {.monotonic_ns = (reading.raw_before_phc + reading.raw_after_phc) / 2, .ptp_ns = *reading.phc, .bracket_ns = bracket});
     return true;
+}
+
+void PtpTimeBridge::note_bracket(int64_t const bracket) noexcept
+{
+    // Telemetry: the full PHC-read bracket distribution (contention signal), and its class.
+    bracket_stats_.update(bracket);
+    bracket_classes_[bracket_class(bracket)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void PtpTimeBridge::note_reject(Reading const& reading) noexcept
+{
+    reject_count_.fetch_add(1, std::memory_order_relaxed);
+    if (!reading.preemptions.has_value()) {
+        return;  // the platform keeps no count: the cause stays unsorted
+    }
+    auto& cause = *reading.preemptions > 0 ? reject_preempted_ : reject_slow_read_;
+    cause.fetch_add(1, std::memory_order_relaxed);
 }
 
 auto PtpTimeBridge::observe(SamplerState& state, Reading const& reading) -> bool

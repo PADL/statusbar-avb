@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 
 namespace statusbar::ptpclient::test_support {
 
@@ -58,6 +59,7 @@ struct ToldPhc
     int64_t mono_ppm{0};
     int64_t bracket_ns{400};
     bool fails{false};
+    std::optional<uint64_t> preemptions{};  ///< what each reading says of its thread's preemptions
 
     /// The next reading, its PHC value @p phc_error_ns off the truth.
     auto next(int64_t phc_error_ns = 0) -> PtpTimeBridge::Reading
@@ -80,7 +82,8 @@ struct ToldPhc
                          : statusbar::StatusValue<int64_t>{phc_mid},
             .raw_after_phc = after,
             .mono = mono_ns + bracket_ns + 100,
-            .raw_after_mono = after + 200};
+            .raw_after_mono = after + 200,
+            .preemptions = preemptions};
     }
 
     /// The RAW midpoint of the reading taken last: where its sample sits.
