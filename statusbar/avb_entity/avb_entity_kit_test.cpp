@@ -1690,6 +1690,99 @@ TEST(avb_entity_kit_rate, a_held_mapping_is_re_timed_with_its_stream)
     EXPECT_TRUE(aem.mappings_hold());
 }
 
+//
+// STREAM descriptors a controller reads - IEEE 1722.1-2021 Clause 7.2.6
+//
+
+namespace {
+
+/// STREAM descriptor (@p type, @p index) as a controller receives it in a READ_DESCRIPTOR response.
+auto read_stream(RateControllers& controllers, uint16_t const type, uint16_t const index) -> std::vector<uint8_t>
+{
+    atdecc::aem::AemReadDescriptorCommandPayload read{};
+    read.descriptor_type = type;
+    read.descriptor_index = index;
+    std::array<uint8_t, atdecc::aem::AemReadDescriptorCommandPayload::LENGTH> body{};
+    span_store(body, read);
+    EXPECT_EQ(
+        controllers.command(RATE_CONTROLLER_A, RATE_MAC_A, atdecc::AEM_COMMAND_READ_DESCRIPTOR, body), atdecc::AEM_STATUS_SUCCESS);
+    auto const desc = controllers.sent.back().body().subspan(atdecc::aem::AemReadDescriptorResponsePayload::LENGTH);
+    return {desc.begin(), desc.end()};
+}
+
+auto u16_at(std::span<uint8_t const> const bytes, size_t const offset) -> uint16_t
+{
+    ieee::doublet_t d{};
+    span_load(d, bytes.subspan(offset, 2));
+    return d.get();
+}
+
+/// Whether a controller that reads redundant_offset when the descriptor has room for it before
+/// its formats, and ends the formats there (la_avdecc does), finds both lists inside @p desc.
+auto lists_lie_inside(std::span<uint8_t const> const desc) -> bool
+{
+    using atdecc::aem::DescriptorStream;
+    size_t const formats_offset = u16_at(desc, offsetof(DescriptorStream, formats_offset));
+    size_t const formats_end = formats_offset + (8 * size_t{u16_at(desc, offsetof(DescriptorStream, number_of_formats))});
+    if (formats_offset < DescriptorStream::MINIMUM_LENGTH || formats_end > desc.size()) {
+        return false;
+    }
+    if (formats_offset < offsetof(DescriptorStream, timing)) {
+        return true;  // no redundant fields
+    }
+    size_t const redundant_offset = u16_at(desc, offsetof(DescriptorStream, redundant_offset));
+    size_t const redundant_end =
+        redundant_offset + (2 * size_t{u16_at(desc, offsetof(DescriptorStream, number_of_redundant_streams))});
+    return formats_end <= redundant_offset && redundant_end <= desc.size();
+}
+
+/// entity_rates.bin's streams and how many formats each lists; its redundant_offsets are 0.
+struct RatesStream
+{
+    uint16_t type;
+    uint16_t index;
+    uint16_t formats;
+};
+constexpr std::array RATES_STREAMS{
+    RatesStream{.type = DESCRIPTOR_STREAM_INPUT, .index = 0, .formats = 2},
+    RatesStream{.type = DESCRIPTOR_STREAM_OUTPUT, .index = 0, .formats = 2},
+    RatesStream{.type = DESCRIPTOR_STREAM_OUTPUT, .index = 1, .formats = 1}};
+
+}  // namespace
+
+TEST(avb_entity_kit_stream_descriptor, a_milan_entity_serves_redundant_offset_past_the_formats)
+{
+    using atdecc::aem::DescriptorStream;
+    KitUnderTest kit{make_rates_config("milan13")};
+    RateControllers controllers{kit};
+    EXPECT_FALSE(kit->host().components().aem_handler.legacy_2016());
+    for (auto const& stream : RATES_STREAMS) {
+        auto const desc = read_stream(controllers, stream.type, stream.index);
+        size_t const formats_end = DescriptorStream::LENGTH + (8 * size_t{stream.formats});
+        EXPECT_EQ(desc.size(), formats_end);
+        EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, formats_offset)), DescriptorStream::LENGTH);
+        EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, number_of_formats)), stream.formats);
+        EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, redundant_offset)), formats_end);
+        EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, number_of_redundant_streams)), 0u);
+        EXPECT_TRUE(lists_lie_inside(desc));
+    }
+}
+
+TEST(avb_entity_kit_stream_descriptor, a_classic_entity_serves_the_2016_layout)
+{
+    using atdecc::aem::DescriptorStream;
+    KitUnderTest kit{make_rates_config("classic")};
+    RateControllers controllers{kit};
+    EXPECT_TRUE(kit->host().components().aem_handler.legacy_2016());
+    for (auto const& stream : RATES_STREAMS) {
+        auto const desc = read_stream(controllers, stream.type, stream.index);
+        EXPECT_EQ(desc.size(), DescriptorStream::MINIMUM_LENGTH + (8 * size_t{stream.formats}));
+        EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, formats_offset)), DescriptorStream::MINIMUM_LENGTH);
+        EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, number_of_formats)), stream.formats);
+        EXPECT_TRUE(lists_lie_inside(desc));
+    }
+}
+
 }  // namespace kit_domain
 
 // A restart with the link up declares the Domain again, which resumes MSRP, and the

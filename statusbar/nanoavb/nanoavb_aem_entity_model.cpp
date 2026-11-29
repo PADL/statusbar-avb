@@ -33,6 +33,27 @@ namespace {
 using GetWireFn = size_t (*)(
     AemEntityHandler& handler, DescriptorRef ref, uint32_t symbol, DescriptorStorage const* storage, std::span<uint8_t> out);
 
+/// Write @p desc, loaded and handled, to @p out as served: its trailer count
+/// clamped to the struct's capacity (a corrupt or newer blob serves a valid,
+/// truncated descriptor), a STREAM's redundant_offset past its formats.
+/// Returns the octets written, 0 when @p out is short.
+template <typename T>
+auto store_served(T& desc, std::span<uint8_t> const out) noexcept -> size_t
+{
+    if constexpr (requires { desc.clamp_trailer_count(); }) {
+        desc.clamp_trailer_count();
+    }
+    if constexpr (requires { desc.set_redundant_offset(); }) {
+        desc.set_redundant_offset();
+    }
+    auto const n = desc.wire_size();
+    if (out.size() < n) {
+        return 0;
+    }
+    span_store_wire(out, desc);
+    return n;
+}
+
 /// Template dispatch wrapper. The caller instantiates one specialization
 /// per (descriptor C++ struct type, handler method) pair; the dispatch
 /// table stores the resulting function pointer.
@@ -69,23 +90,7 @@ auto dispatch_fixed(
     if (!(handler.*HandlerMethod)(DescriptorId{.ref = ref, .symbol = symbol}, desc)) {
         return 0;
     }
-
-    // A variable-length descriptor's trailer count (formats, sampling rates,
-    // descriptor_counts, ...) is loaded straight from the on-disk .aem blob and
-    // may be corrupt, or larger than this (possibly older) build's struct can
-    // hold because a future standard grew the descriptor. Clamp it to the struct
-    // capacity so we serve a VALID, truncated descriptor (keep what fits, ignore
-    // the excess) instead of over-reading the struct in span_store_wire below --
-    // the same graceful clamping the receive/parse side already does via used_*().
-    if constexpr (requires { desc.clamp_trailer_count(); }) {
-        desc.clamp_trailer_count();
-    }
-    auto const n = desc.wire_size();
-    if (out.size() < n) {
-        return 0;
-    }
-    span_store_wire(out, desc);
-    return n;
+    return store_served(desc, out);
 }
 
 /// Like dispatch_fixed, but for descriptors whose variable trailer is not

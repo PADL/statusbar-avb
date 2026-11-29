@@ -2977,6 +2977,88 @@ TEST(configuration, a_set_refused_for_a_lock_answers_the_configuration_in_force)
 }
 
 //
+// STREAM descriptor offsets as served - IEEE 1722.1-2021 Clause 7.2.6
+//
+
+namespace {
+
+/// Blob with one STREAM descriptor (@p type, index 0) listing @p count formats, its
+/// redundant_offset 0 as older models carry it.
+auto make_blob_with_stream(uint16_t const type, size_t const count) -> std::vector<uint8_t>
+{
+    constexpr uint32_t desc_offset = atdecc::aem::DescriptorStorageHeader::LENGTH + atdecc::aem::DescriptorStorageTocEntry::LENGTH;
+    auto const desc_size = static_cast<uint16_t>(DescriptorStream::LENGTH + (count * 8));
+    std::vector<uint8_t> blob(desc_offset + sizeof(DescriptorStream), 0);
+    store_single_descriptor_container(make_span(blob), type, desc_size, desc_offset);
+
+    DescriptorStream desc{};
+    desc.descriptor_type = type;
+    desc.current_format.from_uint64(stream_fmt_a_of(1));
+    for (uint64_t channels = 1; channels <= count; ++channels) {
+        EXPECT_TRUE(desc.push_stream_format(Eui64{}.from_uint64(stream_fmt_a_of(channels))));
+    }
+    EXPECT_EQ(desc.redundant_offset.get(), 0u);
+    span_store(make_span(blob, {.start = desc_offset}), desc);
+    blob.resize(desc_offset + desc_size);
+    return blob;
+}
+
+/// The u16 at @p offset of @p bytes.
+auto u16_at(std::span<uint8_t const> const bytes, size_t const offset) -> uint16_t
+{
+    ieee::doublet_t d{};
+    span_load(d, bytes.subspan(offset, 2));
+    return d.get();
+}
+
+/// READ_DESCRIPTOR of (@p type, 0) from a @p count format blob: the descriptor served.
+auto served_stream(uint16_t const type, size_t const count, bool const legacy_2016) -> std::vector<uint8_t>
+{
+    auto const blob = make_blob_with_stream(type, count);
+    auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage.has_value());
+    DescriptorStorageHandler handler{*storage};
+    AemCommandHandler cmd_handler{handler};
+    cmd_handler.set_legacy_2016(legacy_2016);
+    std::array<uint8_t, 8> const body{0x00, 0x00, 0x00, 0x00, 0x00, static_cast<uint8_t>(type), 0x00, 0x00};
+    auto const r = run_aem_command(cmd_handler, atdecc::AEM_COMMAND_READ_DESCRIPTOR, body);
+    EXPECT_EQ(r.status, AEM_STATUS_SUCCESS);
+    auto const head = std::min(r.bytes.size(), atdecc::aem::AemReadDescriptorResponsePayload::LENGTH);
+    return {r.bytes.begin() + static_cast<std::ptrdiff_t>(head), r.bytes.end()};
+}
+
+}  // namespace
+
+TEST(stream_descriptor, a_2021_descriptor_is_served_with_redundant_offset_past_its_formats)
+{
+    for (uint16_t const type : {DESCRIPTOR_STREAM_INPUT, DESCRIPTOR_STREAM_OUTPUT}) {
+        for (size_t const count : {size_t{1}, size_t{5}}) {
+            auto const desc = served_stream(type, count, false);
+            size_t const formats_end = DescriptorStream::LENGTH + (count * 8);
+            EXPECT_EQ(desc.size(), formats_end);
+            EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, formats_offset)), DescriptorStream::LENGTH);
+            EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, number_of_formats)), count);
+            EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, redundant_offset)), formats_end);
+            EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, number_of_redundant_streams)), 0u);
+            EXPECT_EQ(atdecc::aem::received_stream_format(desc, count - 1)->to_uint64(), stream_fmt_a_of(count));
+        }
+    }
+}
+
+TEST(stream_descriptor, a_2016_descriptor_is_served_without_the_2021_fields)
+{
+    for (uint16_t const type : {DESCRIPTOR_STREAM_INPUT, DESCRIPTOR_STREAM_OUTPUT}) {
+        for (size_t const count : {size_t{1}, size_t{5}}) {
+            auto const desc = served_stream(type, count, true);
+            EXPECT_EQ(desc.size(), DescriptorStream::MINIMUM_LENGTH + (count * 8));
+            EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, formats_offset)), DescriptorStream::MINIMUM_LENGTH);
+            EXPECT_EQ(u16_at(desc, offsetof(DescriptorStream, number_of_formats)), count);
+            EXPECT_EQ(atdecc::aem::received_stream_format(desc, count - 1)->to_uint64(), stream_fmt_a_of(count));
+        }
+    }
+}
+
+//
 // Test Runner
 //
 int statusbar_nanoavb_nanoavb_aem_entity_model_test(int argc, char** argv)
