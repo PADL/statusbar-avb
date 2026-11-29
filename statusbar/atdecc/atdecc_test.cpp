@@ -146,6 +146,30 @@ TEST(aem_descriptor_stream, oversized_count_is_clamped_not_overrun)
     EXPECT_EQ(ok.wire_size(), DescriptorStream::LENGTH + (3 * sizeof(Eui64)));
 }
 
+// IEEE 1722.1-2021 Clause 7.2.6: redundant_offset counts from the start of the
+// descriptor to the redundant_streams list, which follows the formats.
+TEST(aem_descriptor_stream, redundant_offset_is_set_just_past_the_formats)
+{
+    using namespace aem;
+    DescriptorStream s{};
+    s.set_redundant_offset();
+    EXPECT_EQ(s.redundant_offset.get(), DescriptorStream::LENGTH);
+    EXPECT_EQ(s.number_of_redundant_streams.get(), 0u);
+
+    for (uint64_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE(s.push_stream_format(Eui64{}.from_uint64(0x0205022002006000ULL + i)));
+    }
+    s.set_redundant_offset();
+    EXPECT_EQ(s.redundant_offset.get(), DescriptorStream::LENGTH + (3 * sizeof(Eui64)));
+    EXPECT_EQ(s.redundant_offset.get(), s.wire_size());
+
+    // A count over capacity serves the formats that fit, and the offset follows them.
+    s.number_of_formats = static_cast<uint16_t>(200);
+    s.clamp_trailer_count();
+    s.set_redundant_offset();
+    EXPECT_EQ(s.redundant_offset.get(), DescriptorStream::LENGTH + (DescriptorStream::MAX_STREAM_FORMATS * sizeof(Eui64)));
+}
+
 TEST(aem_descriptor_avb_interface, struct_size_2021)
 {
     using namespace aem;

@@ -802,6 +802,11 @@ struct DescriptorStream
         }
     }
 
+    /// Point redundant_offset just past the formats, where the redundant_streams
+    /// list starts in the layout wire_size() describes (IEEE 1722.1-2021 Clause
+    /// 7.2.6), so a descriptor with none says so. Call once the formats are final.
+    void set_redundant_offset() noexcept { redundant_offset = static_cast<uint16_t>(wire_size()); }
+
     /// View of the populated stream_formats entries (length = number_of_formats).
     [[nodiscard]] auto used_stream_formats() const noexcept -> std::span<Eui64 const>
     {
