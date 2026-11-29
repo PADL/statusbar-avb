@@ -3,7 +3,6 @@
 
 #include "statusbar/avb_entity/avb_entity_persistent_state.hpp"
 
-#include "statusbar/atdecc/atdecc_utf8.hpp"
 #include "statusbar/buffer/file_write.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/net/net_socket.hpp"
@@ -29,40 +28,6 @@ namespace {
 //
 // TOML text
 //
-
-/// A TOML basic string of the well-formed UTF-8 prefix of @p text (atdecc::utf8_prefix): ATDECC
-/// strings are UTF-8, and the reader does not re-validate them.
-[[nodiscard]] auto toml_string(std::string_view const text) -> std::string
-{
-    std::string out{"\""};
-    for (char const c : atdecc::utf8_prefix(text)) {
-        switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) {
-                    out += std::format("\\u{:04X}", static_cast<unsigned>(static_cast<unsigned char>(c)));
-                } else {
-                    out += c;
-                }
-        }
-    }
-    out += '"';
-    return out;
-}
 
 [[nodiscard]] auto toml_hex(uint64_t const value) -> std::string
 {
@@ -141,16 +106,6 @@ using toml::Table;
     return value != nullptr ? value->as_boolean() : std::nullopt;
 }
 
-/// A string of at most 64 octets (an ATDECC string)
-[[nodiscard]] auto name_at(Table const& table, std::string_view const key) -> std::optional<std::string>
-{
-    auto const text = string_at(table, key);
-    if (!text || text->size() > 64 || text->contains('\0')) {
-        return std::nullopt;
-    }
-    return std::string{*text};
-}
-
 /// Each table of the array of tables @p key (absent: none) through @p load into
 /// @p state; false when one is malformed.
 [[nodiscard]] auto each_table(
@@ -226,27 +181,11 @@ auto append_scalars(std::string& out, PersistentState const& state) -> void
 {
     out += std::format("version = {}\n", PersistentState::VERSION);
     out += std::format("entity_model_id = {}\n", toml_hex(state.entity_model_id));
-    out += std::format("configured_entity_name = {}\n", toml_string(state.configured_entity_name));
-    out += std::format("configured_presentation_offset_ns = {}\n", state.configured_presentation_offset_ns);
-    if (state.system_unique_id != 0) {
-        out += std::format("system_unique_id = {}\n", toml_hex(state.system_unique_id));
-    }
-    if (!state.system_unique_name.empty()) {
-        out += std::format("system_unique_name = {}\n", toml_string(state.system_unique_name));
-    }
 }
 
-/// The [[name]], [[stream_format]], [[sampling_rate]], [[clock_source]] and [[presentation_offset]] tables
+/// The [[stream_format]], [[sampling_rate]] and [[clock_source]] tables
 auto append_descriptor_tables(std::string& out, PersistentState const& state) -> void
 {
-    for (auto const& name : state.names) {
-        out += std::format(
-            "\n[[name]]\ndescriptor_type = {}\ndescriptor_index = {}\nname_index = {}\nvalue = {}\n",
-            name.descriptor_type,
-            name.descriptor_index,
-            name.name_index,
-            toml_string(name.value));
-    }
     for (auto const& format : state.stream_formats) {
         out += std::format(
             "\n[[stream_format]]\ndescriptor_type = {}\ndescriptor_index = {}\nformat = {}\n",
@@ -259,9 +198,6 @@ auto append_descriptor_tables(std::string& out, PersistentState const& state) ->
     }
     for (auto const& source : state.clock_sources) {
         out += std::format("\n[[clock_source]]\nclock_domain = {}\nclock_source = {}\n", source.clock_domain, source.clock_source);
-    }
-    for (auto const& offset : state.presentation_offsets) {
-        out += std::format("\n[[presentation_offset]]\nstream_output = {}\nns = {}\n", offset.stream_output, offset.ns);
     }
 }
 
@@ -324,19 +260,7 @@ template <typename Get, typename T>
     return success();
 }
 
-/// The system_unique_id key, a hex string since it became a u64 (Milan v1.3 Section 5.4.4.2): one of
-/// another type is left out and noted, the rest of the file still loaded.
-void parse_system_unique_id(Table const& root, PersistentState& state)
-{
-    if (!root.contains("system_unique_id")) {
-        return;
-    }
-    auto const id = hex_at(root, "system_unique_id");
-    state.system_unique_id = id.value_or(0);
-    state.system_unique_id_ignored = !id.has_value();
-}
-
-/// The entity model id and the optional scalar keys; false when one is malformed.
+/// The entity model id; false when it is malformed.
 [[nodiscard]] auto parse_scalars(Table const& root, PersistentState& state) -> bool
 {
     auto const model_id = hex_at(root, "entity_model_id");
@@ -344,10 +268,7 @@ void parse_system_unique_id(Table const& root, PersistentState& state)
         return false;
     }
     state.entity_model_id = *model_id;
-    parse_system_unique_id(root, state);
-    return optional_into(root, "configured_entity_name", name_at, state.configured_entity_name) &&
-        optional_into(root, "configured_presentation_offset_ns", u32_at, state.configured_presentation_offset_ns) &&
-        optional_into(root, "system_unique_name", name_at, state.system_unique_name);
+    return true;
 }
 
 struct DescriptorKey
@@ -365,19 +286,6 @@ struct DescriptorKey
         return std::nullopt;
     }
     return DescriptorKey{.type = *type, .index = *index};
-}
-
-[[nodiscard]] auto load_name(Table const& t, PersistentState& state) -> bool
-{
-    auto const key = descriptor_at(t);
-    auto const name_index = u16_at(t, "name_index");
-    auto value = name_at(t, "value");
-    if (!key || !name_index || !value) {
-        return false;
-    }
-    state.names.push_back(
-        {.descriptor_type = key->type, .descriptor_index = key->index, .name_index = *name_index, .value = std::move(*value)});
-    return true;
 }
 
 [[nodiscard]] auto load_stream_format(Table const& t, PersistentState& state) -> bool
@@ -413,17 +321,6 @@ struct DescriptorKey
     return true;
 }
 
-[[nodiscard]] auto load_presentation_offset(Table const& t, PersistentState& state) -> bool
-{
-    auto const output = u16_at(t, "stream_output");
-    auto const ns = u32_at(t, "ns");
-    if (!output || !ns) {
-        return false;
-    }
-    state.presentation_offsets.push_back({.stream_output = *output, .ns = *ns});
-    return true;
-}
-
 /// A listener binding; the optional keys keep PersistedListenerBinding's defaults when absent.
 [[nodiscard]] auto load_listener_binding(Table const& t, PersistentState& state) -> bool
 {
@@ -440,69 +337,10 @@ struct DescriptorKey
         optional_into(t, "started", bool_at, binding.started);
 }
 
-[[nodiscard]] auto load_media_clock_reference(Table const& t, PersistentState& state) -> bool
-{
-    auto const domain = u16_at(t, "clock_domain");
-    auto const prio = int_at(t, "user_priority", 0, 255);
-    auto name = name_at(t, "domain_name");
-    if (!domain || !prio || !name) {
-        return false;
-    }
-    state.media_clock_references.push_back(
-        {.clock_domain = *domain, .user_priority = static_cast<uint8_t>(*prio), .domain_name = std::move(*name)});
-    return true;
-}
-
-/// One [stream_index, stream_channel, cluster_offset, cluster_channel] entry
-[[nodiscard]] auto mapping_at(toml::Value const& value) -> std::optional<PersistedAudioMapping>
-{
-    auto const* entry = value.as_array();
-    if (entry == nullptr || entry->size() != 4) {
-        return std::nullopt;
-    }
-    std::array<uint16_t, 4> fields{};
-    for (size_t f = 0; f < fields.size(); ++f) {
-        auto const n = (*entry)[f].as_integer();
-        if (!n || *n < 0 || *n > std::numeric_limits<uint16_t>::max()) {
-            return std::nullopt;
-        }
-        fields[f] = static_cast<uint16_t>(*n);
-    }
-    return PersistedAudioMapping{
-        .stream_index = fields[0], .stream_channel = fields[1], .cluster_offset = fields[2], .cluster_channel = fields[3]};
-}
-
-/// The array @p value of mappings onto @p out; false when it is not one.
-[[nodiscard]] auto mappings_into(toml::Value const* const value, std::vector<PersistedAudioMapping>& out) -> bool
-{
-    auto const* list = value != nullptr ? value->as_array() : nullptr;
-    if (list == nullptr) {
-        return false;
-    }
-    for (size_t i = 0; i < list->size(); ++i) {
-        auto const mapping = mapping_at((*list)[i]);
-        if (!mapping) {
-            return false;
-        }
-        out.push_back(*mapping);
-    }
-    return true;
-}
-
-[[nodiscard]] auto load_audio_map(Table const& t, PersistentState& state) -> bool
-{
-    auto const key = descriptor_at(t);
-    if (!key) {
-        return false;
-    }
-    auto& map = state.audio_maps.emplace_back(PersistedAudioMap{.descriptor_type = key->type, .descriptor_index = key->index});
-    return mappings_into(t.get("mappings"), map.mappings);
-}
-
 /// Every array of tables, in file order; false when a table is malformed.
 [[nodiscard]] auto parse_tables(Table const& root, PersistentState& state) -> bool
 {
-    return each_table(root, "name", state, load_name) && each_table(root, "stream_format", state, load_stream_format) &&
+    return each_table(root, "stream_format", state, load_stream_format) &&
         each_table(root, "sampling_rate", state, load_sampling_rate) &&
         each_table(root, "clock_source", state, load_clock_source) &&
         each_table(root, "listener_binding", state, load_listener_binding);
