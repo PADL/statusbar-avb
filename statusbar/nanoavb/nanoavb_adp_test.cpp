@@ -632,6 +632,89 @@ TEST(nanoavb_adp_milan, nothing_is_sent_at_start_but_after_the_startup_delay)
     EXPECT_EQ(m.advertiser.available_index(), 1U);
 }
 
+// hold(): TMR_DELAY is drawn at start() as Milan v1.3 5.6.3.5.2 and 5.6.3.5.3 have it (0 to 2 s at start-up, 0 to
+// 4 s at a later LINK_UP) and runs while held; the ENTITY_AVAILABLE goes at the later of its end and the release
+TEST(nanoavb_adp_milan, a_held_entity_available_goes_at_the_later_of_its_delay_and_the_release)
+{
+    {
+        MilanAdvertiser m;  // released after the delay ended: at the release
+        m.next_delay = milliseconds{1445};
+        m.advertiser.hold(true, m.at());
+        (void)m.advertiser.start(m.at());
+        EXPECT_TRUE(m.asked_longest == (std::vector<milliseconds>{MILAN_ADP_STARTUP_DELAY_MAX}));
+        m.run_until(milliseconds{1800});
+        EXPECT_TRUE(m.available.empty());
+        m.advertiser.hold(false, m.at());
+        EXPECT_TRUE(m.available == (std::vector<milliseconds>{milliseconds{1800}}));
+        EXPECT_FALSE(m.advertiser.milan_advertise_delayed());  // WAITING
+    }
+    {
+        MilanAdvertiser m;  // released before the delay ended: at its end
+        m.next_delay = milliseconds{1445};
+        m.advertiser.hold(true, m.at());
+        (void)m.advertiser.start(m.at());
+        m.run_until(milliseconds{900});
+        m.advertiser.hold(false, m.at());
+        EXPECT_TRUE(m.available.empty());
+        m.run_until(milliseconds{1450});
+        EXPECT_TRUE(m.available == (std::vector<milliseconds>{milliseconds{1450}}));
+    }
+    {
+        MilanAdvertiser m;  // a later start is a LINK_UP: 0 to 4 s, held or not
+        (void)m.advertiser.start(m.at());
+        (void)m.advertiser.stop(m.at());
+        m.advertiser.hold(true, m.at());
+        (void)m.advertiser.start(m.at());
+        EXPECT_TRUE(m.asked_longest == (std::vector<milliseconds>{MILAN_ADP_STARTUP_DELAY_MAX, MILAN_ADP_TMR_DELAY_MAX}));
+    }
+}
+
+// hold() without Milan: start()'s ENTITY_AVAILABLE waits for the release, then goes at once; nothing leaves while
+// held, a reannouncement, an ENTITY_DISCOVER's answer or a change's alike
+TEST(nanoavb_adp, a_held_start_sends_at_the_release)
+{
+    NanoAvbAdpAdvertiser advertiser{create_test_entity_descriptor()};
+    size_t sent = 0;
+    AdpAdvertiserCallbacks callbacks;
+    callbacks.send_adpdu = [&sent](AdpDu const& adpdu) {
+        sent += adpdu.is_entity_available() ? 1 : 0;
+        return true;
+    };
+    advertiser.set_callbacks(callbacks);
+    advertiser.hold(true, TimePoint{});
+    (void)advertiser.start(TimePoint{});
+    advertiser.tick(TimePoint{} + std::chrono::seconds{30});
+    AdpDu discover{};
+    discover.init_entity_discover();
+    advertiser.receive_adpdu(discover, TimePoint{} + std::chrono::seconds{30});
+    advertiser.notify_entity_changed();
+    EXPECT_EQ(sent, size_t{0});
+    advertiser.hold(false, TimePoint{} + std::chrono::seconds{31});
+    EXPECT_EQ(sent, size_t{1});
+}
+
+// A stop() while held: ENTITY_DEPARTING goes (Milan v1.3 5.6.3.5.11 has it from DELAY too), nothing is owed after,
+// and the hold is kept: a later start() stays silent until released
+TEST(nanoavb_adp_milan, a_stop_while_held_departs_and_owes_nothing)
+{
+    MilanAdvertiser m;
+    m.next_delay = milliseconds{100};
+    m.advertiser.hold(true, m.at());
+    (void)m.advertiser.start(m.at());
+    m.run_until(milliseconds{500});
+    (void)m.advertiser.stop(m.at());
+    EXPECT_TRUE(m.available.empty());
+    EXPECT_EQ(m.departing.size(), size_t{1});
+    m.advertiser.hold(false, m.at());
+    m.run_until(milliseconds{900});
+    EXPECT_TRUE(m.available.empty());  // stopped: nothing owed
+    EXPECT_TRUE(m.advertiser.held() == false);
+    m.advertiser.hold(true, m.at());
+    (void)m.advertiser.start(m.at());
+    m.run_until(milliseconds{4'900});
+    EXPECT_TRUE(m.available.empty());  // a start under a kept hold
+}
+
 TEST(nanoavb_adp_milan, advertisements_are_five_seconds_plus_the_delay_apart)
 {
     MilanAdvertiser m;
