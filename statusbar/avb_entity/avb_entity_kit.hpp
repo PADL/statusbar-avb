@@ -42,6 +42,7 @@
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_gate.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
+#include "statusbar/avb_entity/avb_entity_talker_transit_times.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_descriptor_storage_handler.hpp"
 #include "statusbar/net/net_ethernet_port.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
@@ -359,6 +360,14 @@ class AvbEntityKit
     /// refuses (NOT_SUPPORTED). Pass an empty function to remove it.
     using PresentationOffsetFn = sg14::inplace_function<uint8_t(uint16_t idx, uint32_t offset_ns), 32>;
     void set_on_presentation_offset_changed(PresentationOffsetFn fn) noexcept { on_presentation_offset_changed_ = std::move(fn); }
+
+    // --- Upstream presentation time offset (IEEE 1722.1-2021 Clause 7.4.77) -----
+    /// Stream input @p stream_index's talker's presentation time offset, ns (nullopt: unknown): read as its Milan sink
+    /// settles and as its talker is rediscovered (TalkerTransitTimes), unknown once it unsettles. Reactor thread.
+    using UpstreamTransitFn = sg14::inplace_function<void(uint16_t stream_index, std::optional<uint64_t> max_transit_ns), 64>;
+    /// Read each settled Milan sink's talker's offset and tell @p fn. Set before start(); unset (the default), nothing
+    /// is read and no AECP command is sent.
+    void set_on_upstream_max_transit_time(UpstreamTransitFn fn) { on_upstream_transit_ = std::move(fn); }
 
     // --- Stream formats and the sampling rate (Milan v1.2 Section 5.4.2.7) ------
     // SET_STREAM_FORMAT goes through the entity's hook and is persisted; SET_SAMPLING_RATE
@@ -940,6 +949,10 @@ class AvbEntityKit
     /// The talker's tu follows the grandmaster of this start's Announce handler, none at first, unless
     /// the host follows the gPTP stack's (notify_talker_of_transition).
     void follow_grandmaster();
+    /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.
+    void attach_transit_times();
+    /// The reader asked for Milan sink @p stream_index: @p settling, or settled with its talker rediscovered.
+    void ask_transit_time(uint16_t stream_index, bool settling);
     /// The talker told whether the Announces name a grandmaster in force (@p in_force), as of the
     /// cycle's instant; none is lose_announced_grandmaster().
     void notify_talker_of_grandmaster(bool in_force) noexcept;
@@ -1234,6 +1247,8 @@ class AvbEntityKit
     /// MAAP dynamic-address acquisition (active only in "maap"
     /// stream_address_mode; ready() defaults true for static MACs).
     MaapAddressAcquirer maap_{};
+    UpstreamTransitFn on_upstream_transit_{};              ///< set_on_upstream_max_transit_time()
+    std::unique_ptr<TalkerTransitTimes> transit_times_{};  ///< this start's, its senders on its handler
     bool link_up_{false};
 
     /// CRF-input media-clock recovery: fed by the CRF stream input's
