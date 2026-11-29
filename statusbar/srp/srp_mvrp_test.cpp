@@ -378,6 +378,117 @@ TEST(mvrp_participant, receive_pdu_rejects_undersized_attr_length)
     EXPECT_EQ(p.vlan_count(), 0u);
 }
 
+// Milan v1.3 4.2.7.1.2: "an MRP implementation shall discard the information following an
+// invalid field within the same Vector Attribute list, and any subsequent Messages received in
+// the same MRPDU." What stands before the invalid field is taken.
+namespace {
+
+constexpr uint8_t VLAN = static_cast<uint8_t>(AttributeType::VlanIdentifier);
+constexpr uint8_t JOIN_IN = 36;         // three-packed: JoinIn, New, New; the first of one value
+constexpr uint8_t NO_SUCH_EVENT = 216;  // three-packed values end at 215: its first event is none of the six
+
+/// A VlanIdentifier Vector Attribute of one value: no LeaveAll (or one), the VID, one event octet.
+auto one_vlan(uint16_t const vid, uint8_t const events, bool const leave_all = false) -> std::vector<uint8_t>
+{
+    return {
+        static_cast<uint8_t>(leave_all ? 0x20 : 0x00), 0x01, static_cast<uint8_t>(vid >> 8U), static_cast<uint8_t>(vid), events};
+}
+
+/// An MVRPDU of VlanIdentifier Messages, each a list of Vector Attributes, with every EndMark in place.
+auto mvrpdu(std::vector<std::vector<std::vector<uint8_t>>> const& messages) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> pdu{PROTOCOL_VERSION};
+    for (auto const& vectors : messages) {
+        pdu.insert(pdu.end(), {VLAN, 0x02});
+        for (auto const& vector : vectors) {
+            pdu.insert(pdu.end(), vector.begin(), vector.end());
+        }
+        pdu.insert(pdu.end(), {0x00, 0x00});
+    }
+    pdu.insert(pdu.end(), {0x00, 0x00});
+    return pdu;
+}
+
+}  // namespace
+
+TEST(mvrp_malformed, a_whole_pdu_registers_every_vlan_of_every_message)
+{
+    MvrpParticipant p{test_mvrp_config(), 0x1234};
+    MvrpTestClock c{};
+    p.receive_pdu(mvrpdu({{one_vlan(2, JOIN_IN), one_vlan(5, JOIN_IN)}, {one_vlan(9, JOIN_IN)}}), c.now);
+    EXPECT_TRUE(p.is_vlan_registered(2) && p.is_vlan_registered(5) && p.is_vlan_registered(9));
+}
+
+TEST(mvrp_malformed, an_event_that_is_none_of_the_six_ends_the_pdu_there)
+{
+    MvrpParticipant p{test_mvrp_config(), 0x1234};
+    MvrpTestClock c{};
+    // The first vector is taken; the second has the invalid event; the third, and the next
+    // Message, follow it.
+    p.receive_pdu(
+        mvrpdu({{one_vlan(2, JOIN_IN), one_vlan(5, NO_SUCH_EVENT), one_vlan(6, JOIN_IN)}, {one_vlan(9, JOIN_IN)}}), c.now);
+    EXPECT_TRUE(p.is_vlan_registered(2));
+    EXPECT_FALSE(p.is_vlan_registered(5));
+    EXPECT_FALSE(p.is_vlan_registered(6));
+    EXPECT_FALSE(p.is_vlan_registered(9));
+}
+
+TEST(mvrp_malformed, the_events_before_an_invalid_one_in_its_vector_are_taken)
+{
+    MvrpParticipant p{test_mvrp_config(), 0x1234};
+    MvrpTestClock c{};
+    // Four values from VID 2: JoinIn JoinIn JoinIn in the first octet (1*36 + 1*6 + 1 = 43), then
+    // an octet whose first event is invalid.
+    std::vector<uint8_t> const four{0x00, 0x04, 0x00, 0x02, 43, NO_SUCH_EVENT};
+    p.receive_pdu(mvrpdu({{four, one_vlan(8, JOIN_IN)}}), c.now);
+    EXPECT_TRUE(p.is_vlan_registered(2) && p.is_vlan_registered(3) && p.is_vlan_registered(4));
+    EXPECT_FALSE(p.is_vlan_registered(5));
+    EXPECT_FALSE(p.is_vlan_registered(8));
+}
+
+TEST(mvrp_malformed, a_vector_cut_short_is_not_acted_on_at_all_its_leave_all_included)
+{
+    MvrpParticipant p{test_mvrp_config(), 0x1234};
+    MvrpTestClock c{};
+    p.receive_pdu(mvrpdu({{one_vlan(2, JOIN_IN)}}), c.now);
+    EXPECT_TRUE(p.is_vlan_registered(2));
+
+    // A LeaveAll vector whose event octet is missing: the PDU ends after its FirstValue.
+    std::vector<uint8_t> const cut{PROTOCOL_VERSION, VLAN, 0x02, 0x20, 0x01, 0x00, 0x05};
+    p.receive_pdu(cut, c.now);
+    // A LeaveAll taken would have every registration wait out its leave timer and go.
+    c.advance(std::chrono::seconds{10});
+    p.tick(c.now);
+    EXPECT_TRUE(p.is_vlan_registered(2));
+    EXPECT_FALSE(p.is_vlan_registered(5));
+
+    // The same vector whole is a LeaveAll: the registration goes when nothing joins again.
+    p.receive_pdu(mvrpdu({{one_vlan(5, JOIN_IN, /*leave_all=*/true)}}), c.now);
+    c.advance(std::chrono::seconds{10});
+    p.tick(c.now);
+    EXPECT_FALSE(p.is_vlan_registered(2));
+}
+
+TEST(mvrp_malformed, a_message_of_another_type_that_is_no_bare_endmark_ends_the_pdu_there)
+{
+    // This decoder knows VlanIdentifier only: a Message of another type has to be its header and
+    // an EndMark. With the EndMark it is passed over and the next Message is taken.
+    auto const next = mvrpdu({{one_vlan(9, JOIN_IN)}});
+    MvrpTestClock c{};
+    std::vector<uint8_t> bare{PROTOCOL_VERSION, 0x07, 0x02, 0x00, 0x00};
+    bare.insert(bare.end(), next.begin() + 1, next.end());
+    MvrpParticipant passed{test_mvrp_config(), 0x1234};
+    passed.receive_pdu(bare, c.now);
+    EXPECT_TRUE(passed.is_vlan_registered(9));
+
+    // With any other word there the PDU ends: the Message after it is not taken.
+    std::vector<uint8_t> other{PROTOCOL_VERSION, 0x07, 0x02, 0xAA, 0xBB};
+    other.insert(other.end(), next.begin() + 1, next.end());
+    MvrpParticipant stopped{test_mvrp_config(), 0x1234};
+    stopped.receive_pdu(other, c.now);
+    EXPECT_FALSE(stopped.is_vlan_registered(9));
+}
+
 TEST(mvrp_participant, start_arms_timers)
 {
     MvrpParticipant p{test_mvrp_config(), 0x1234};

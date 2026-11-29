@@ -35,6 +35,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <system_error>
 
@@ -314,52 +315,16 @@ class MvrpParticipantT
 
     // -------------------- PDU I/O --------------------
 
+    /// One received MVRPDU. Milan v1.3 4.2.7.1.2: "an MRP implementation shall discard the
+    /// information following an invalid field within the same Vector Attribute list, and any
+    /// subsequent Messages received in the same MRPDU"; what stands before the invalid field is
+    /// taken, as the same clause allows.
     void receive_pdu(std::span<uint8_t const> pdu, TimePoint now)
     {
-        using detail_mvrp::AttributeListHeader;
-        if (pdu.size() < 3) {
+        if (pdu.size() < 3 || pdu[0] != PROTOCOL_VERSION) {
             return;
         }
-        if (pdu[0] != PROTOCOL_VERSION) {
-            return;
-        }
-        size_t pos = 1;
-        while (pos + 2 <= pdu.size()) {
-            uint16_t const end_check = mrp::read_doublet_at(pdu, pos);
-            if (end_check == mrp::END_MARK) {
-                break;
-            }
-            if (pos + AttributeListHeader::LENGTH > pdu.size()) {
-                return;
-            }
-            AttributeListHeader hdr;
-            (void)load_unchecked(pdu.subspan(pos), &hdr);
-            pos += AttributeListHeader::LENGTH;
-
-            uint8_t const attr_length = hdr.attribute_length.get();
-            if (static_cast<AttributeType>(hdr.attribute_type.get()) != AttributeType::VlanIdentifier) {
-                // This decoder only understands VlanIdentifier. An unknown attribute
-                // must be followed immediately by an EndMark; consume it and move on.
-                // Any non-EndMark word there is malformed -> bail.
-                if (pos + 2 <= pdu.size()) {
-                    uint16_t const v = mrp::read_doublet_at(pdu, pos);
-                    if (v != mrp::END_MARK) {
-                        return;
-                    }
-                    pos += 2;
-                }
-                continue;
-            }
-
-            while (pos + 2 <= pdu.size()) {
-                uint16_t const end_check2 = mrp::read_doublet_at(pdu, pos);
-                if (end_check2 == mrp::END_MARK) {
-                    pos += 2;
-                    break;
-                }
-                decode_vector_attribute(attr_length, pdu, pos, now);
-            }
-        }
+        decode_messages(pdu, now);
         port_.timers().start_join(now);
     }
 
@@ -481,52 +446,156 @@ class MvrpParticipantT
 
     // --- PDU processing ---
 
-    void decode_vector_attribute(uint8_t attr_length, std::span<uint8_t const> payload, size_t& pos, TimePoint now)
+    /// The Messages of @p pdu, from the first: up to the PDU's EndMark, its end, or the first
+    /// invalid field, where the rest of the PDU is discarded.
+    void decode_messages(std::span<uint8_t const> pdu, TimePoint now)
     {
-        using detail_mvrp::VectorAttributeHeader;
-        if (pos + VectorAttributeHeader::LENGTH > payload.size()) {
-            return;
-        }
-        VectorAttributeHeader vec_hdr;
-        (void)load_unchecked(payload.subspan(pos), &vec_hdr);
-        pos += VectorAttributeHeader::LENGTH;
-
-        bool const leave_all = vec_hdr.get_leave_all();
-        uint16_t const num_values = vec_hdr.get_number_of_values();
-
-        if (leave_all) {
-            for (auto& rec : vlans_) {
-                mrp::dispatch_applicant(rec, applicant_sm::Def::Event::RLeaveAll, now);
-                mrp::dispatch_registrar(rec, registrar_sm::Def::Event::RLeaveAll, now, port_.timers());
+        size_t pos = 1;
+        while (pos + 2 <= pdu.size() && mrp::read_doublet_at(pdu, pos) != mrp::END_MARK) {
+            if (!decode_message(pdu, pos, now)) {
+                return;
             }
-            port_.dispatch_leaveall(mrp::leaveall_sm::Def::Event::RLeaveAll, now);
         }
+    }
 
-        // Validate against the FIXED FirstValue length, not the attacker-supplied
-        // attr_length: a crafted PDU with attr_length < VlanIdentifierFirstValue::LENGTH
-        // (e.g. 0 or 1) near the end of the buffer would otherwise pass a
-        // `pos + attr_length` check yet make load_unchecked read LENGTH bytes past
-        // the packet. Require the full fixed FirstValue to be present.
-        if (attr_length < VlanIdentifierFirstValue::LENGTH || pos + attr_length > payload.size()) {
-            return;
+    /// The Message at @p pos: its header, then its Vector Attribute list up to the list's
+    /// EndMark. False at an invalid field.
+    [[nodiscard]] auto decode_message(std::span<uint8_t const> pdu, size_t& pos, TimePoint now) -> bool
+    {
+        if (pos + detail_mvrp::AttributeListHeader::LENGTH > pdu.size()) {
+            return false;
         }
-        VlanIdentifierFirstValue fv;
-        (void)load_unchecked(payload.subspan(pos), &fv);
-        pos += attr_length;
+        auto const hdr = loaded<detail_mvrp::AttributeListHeader>(pdu.subspan(pos));
+        pos += detail_mvrp::AttributeListHeader::LENGTH;
+        bool const vlan = static_cast<AttributeType>(hdr.attribute_type.get()) == AttributeType::VlanIdentifier;
+        return vlan ? decode_vlan_list(hdr.attribute_length.get(), pdu, pos, now) : skip_unknown_list(pdu, pos);
+    }
 
-        size_t const num_event_octets = mrp::threepacked_octet_count(num_values);
-        if (pos + num_event_octets > payload.size()) {
-            return;
+    /// The list of a Message of an attribute type this decoder does not know: it understands
+    /// VlanIdentifier only, so such a Message has to end at once with its EndMark. Any other
+    /// word there is an invalid field.
+    [[nodiscard]] static auto skip_unknown_list(std::span<uint8_t const> pdu, size_t& pos) -> bool
+    {
+        if (pos + 2 > pdu.size()) {
+            return true;  // the PDU ends here
         }
-        auto const event_bytes = payload.subspan(pos, num_event_octets);
-        pos += num_event_octets;
+        if (mrp::read_doublet_at(pdu, pos) != mrp::END_MARK) {
+            return false;
+        }
+        pos += 2;
+        return true;
+    }
 
-        uint16_t const base_vid = fv.get_vid();
-        for (uint16_t i = 0; i < num_values; ++i) {
-            mrp::AttributeEvent const event = mrp::nth_of_three(mrp::unpack3_events(event_bytes[i / 3]), i);
-            uint16_t const this_vid = static_cast<uint16_t>(base_vid + i);
-            handle_rx_event(this_vid, event, now);
+    /// The Vector Attributes of a VlanIdentifier Message, up to the list's EndMark or the end of
+    /// the PDU. False at an invalid field.
+    [[nodiscard]] auto decode_vlan_list(uint8_t const attr_length, std::span<uint8_t const> pdu, size_t& pos, TimePoint now) -> bool
+    {
+        while (pos + 2 <= pdu.size()) {
+            if (mrp::read_doublet_at(pdu, pos) == mrp::END_MARK) {
+                pos += 2;
+                return true;
+            }
+            if (!decode_vector_attribute(attr_length, pdu, pos, now)) {
+                return false;
+            }
         }
+        return true;
+    }
+
+    /// One Vector Attribute as its fields give it, before anything is done with it.
+    struct ReceivedVector
+    {
+        bool leave_all{false};
+        uint16_t number_of_values{0};
+        uint16_t first_vid{0};
+        std::span<uint8_t const> events{};
+    };
+
+    /// The Vector Attribute at @p pos, with @p pos moved past it; nullopt when a field of it is
+    /// short or runs past the PDU.
+    [[nodiscard]] static auto parse_vector(uint8_t const attr_length, std::span<uint8_t const> payload, size_t& pos)
+        -> std::optional<ReceivedVector>
+    {
+        // The FirstValue is checked against its FIXED length, not the attr_length the PDU gives:
+        // a crafted attr_length under VlanIdentifierFirstValue::LENGTH near the end of the buffer
+        // would pass a `pos + attr_length` check and still read LENGTH octets past the packet.
+        size_t const first_value_at = pos + detail_mvrp::VectorAttributeHeader::LENGTH;
+        if (attr_length < VlanIdentifierFirstValue::LENGTH || first_value_at + attr_length > payload.size()) {
+            return std::nullopt;
+        }
+        auto const header = loaded<detail_mvrp::VectorAttributeHeader>(payload.subspan(pos));
+        auto const first_value = loaded<VlanIdentifierFirstValue>(payload.subspan(first_value_at));
+        pos = first_value_at + attr_length;
+        return vector_with_events(header.get_leave_all(), header.get_number_of_values(), first_value.get_vid(), payload, pos);
+    }
+
+    /// A @p Field loaded from the front of @p from, which the caller has checked holds one.
+    template <typename Field>
+    [[nodiscard]] static auto loaded(std::span<uint8_t const> const from) -> Field
+    {
+        Field field;
+        (void)load_unchecked(from, &field);
+        return field;
+    }
+
+    /// The vector whose events begin at @p pos, with @p pos moved past them; nullopt when they run past the PDU.
+    [[nodiscard]] static auto vector_with_events(
+        bool const leave_all,
+        uint16_t const number_of_values,
+        uint16_t const first_vid,
+        std::span<uint8_t const> payload,
+        size_t& pos) -> std::optional<ReceivedVector>
+    {
+        size_t const octets = mrp::threepacked_octet_count(number_of_values);
+        if (pos + octets > payload.size()) {
+            return std::nullopt;
+        }
+        ReceivedVector const vector{
+            .leave_all = leave_all,
+            .number_of_values = number_of_values,
+            .first_vid = first_vid,
+            .events = payload.subspan(pos, octets)};
+        pos += octets;
+        return vector;
+    }
+
+    /// One Vector Attribute: its LeaveAll, then its events in order. Nothing of it is acted on
+    /// before its fields are known to be whole. False at an invalid field: a field short or past
+    /// the PDU, or an event that is none of the six.
+    [[nodiscard]] auto decode_vector_attribute(uint8_t attr_length, std::span<uint8_t const> payload, size_t& pos, TimePoint now)
+        -> bool
+    {
+        auto const vector = parse_vector(attr_length, payload, pos);
+        if (!vector.has_value()) {
+            return false;
+        }
+        if (vector->leave_all) {
+            receive_leave_all(now);
+        }
+        return apply_vector_events(*vector, now);
+    }
+
+    void receive_leave_all(TimePoint now)
+    {
+        for (auto& rec : vlans_) {
+            mrp::dispatch_applicant(rec, applicant_sm::Def::Event::RLeaveAll, now);
+            mrp::dispatch_registrar(rec, registrar_sm::Def::Event::RLeaveAll, now, port_.timers());
+        }
+        port_.dispatch_leaveall(mrp::leaveall_sm::Def::Event::RLeaveAll, now);
+    }
+
+    /// The events of @p vector applied in order, each to the VID after the one before. False at
+    /// the first that is none of the six AttributeEvents, with those before it applied.
+    [[nodiscard]] auto apply_vector_events(ReceivedVector const& vector, TimePoint now) -> bool
+    {
+        for (uint16_t i = 0; i < vector.number_of_values; ++i) {
+            mrp::AttributeEvent const event = mrp::nth_of_three(mrp::unpack3_events(vector.events[i / 3]), i);
+            if (detail_mvrp::rx_events_for(event).applicant == applicant_sm::Def::Event::Count) {
+                return false;
+            }
+            handle_rx_event(static_cast<uint16_t>(vector.first_vid + i), event, now);
+        }
+        return true;
     }
 
     void handle_rx_event(uint16_t vid, mrp::AttributeEvent event, TimePoint now)
