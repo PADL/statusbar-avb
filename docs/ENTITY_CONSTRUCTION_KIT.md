@@ -771,6 +771,14 @@ without the hook the offset is fixed and the SET answers NOT_SUPPORTED.
 Either way an offset past 0x7FFFFFFF ns is BAD_ARGUMENTS (Milan v1.3
 5.4.2.30), a refusal carries the time in force, and a change is notified.
 
+A talker stream's AccumulatedLatency is its own processing from its
+Ingress Time Reference Plane to the MAC, which only the entity knows:
+`AvbEntityKit::set_talker_processing_latency(idx, ns)`, set before start()
+(refused once the stream is handed to MSRP), is added to the egress port's
+latency in the AccumulatedLatency its Talker attribute declares and its
+GET_STREAM_INFO reports (Milan v1.3 5.4.2.10.2). Unset, the port's latency
+alone is declared, as before.
+
 SET_SAMPLING_RATE (IEEE 1722.1-2021 7.4.21) to the rate in force answers
 SUCCESS. Another rate the AUDIO_UNIT lists answers NOT_SUPPORTED unless
 the entity gives the kit `AvbEntityKit::set_on_unit_rate_changed`, so no

@@ -346,6 +346,14 @@ class AvbEntityKit
     {
         return idx < presentation_offset_ns_.size() ? presentation_offset_ns_[idx].load(std::memory_order_relaxed) : 0;
     }
+
+    // --- Talker processing latency (Milan v1.3 Section 3, Accumulated Latency) ---
+    /// Talker stream @p idx's own latency from its Ingress Time Reference Plane to the MAC, ns: added to its port's
+    /// in the AccumulatedLatency its Talker attribute declares and its GET_STREAM_INFO reports. Static: set before
+    /// start(), while no stream is handed to MSRP; after, refused (operation_not_permitted). Unset: 0. Reactor thread.
+    [[nodiscard]] auto set_talker_processing_latency(uint16_t idx, uint32_t latency_ns) -> Status;
+    /// What set_talker_processing_latency() set for talker stream @p idx (nullopt: unset, or no talker stream).
+    [[nodiscard]] auto talker_processing_latency(uint16_t idx) const noexcept -> std::optional<uint32_t>;
     /// The entity applies a talker stream's new presentation offset (reactor thread,
     /// before the kit stores it) and answers an AEM status. Without one the kit
     /// refuses (NOT_SUPPORTED). Pass an empty function to remove it.
@@ -656,6 +664,8 @@ class AvbEntityKit
     /// talker_port_latency_ns for @p spec among every talker stream's frames of one interval (class A's
     /// queue), at link_mbps(), the port's MTU and its cbs: what its Talker Advertise declares now.
     [[nodiscard]] auto talker_port_latency(StreamSpec const& spec) const noexcept -> uint32_t;
+    /// The AccumulatedLatency talker stream @p spec declares: its port's latency and its processing latency.
+    [[nodiscard]] auto talker_declared_latency(StreamSpec const& spec) const noexcept -> uint32_t;
     /// The AccumulatedLatency the MSRP handler holds for talker @p idx while it is declared, ns.
     [[nodiscard]] auto declared_talker_latency_ns(uint16_t idx) const noexcept -> std::optional<uint32_t>;
     /// Talker @p idx's AccumulatedLatency, ns: what its Talker Advertise declares, else what it would
@@ -1134,6 +1144,7 @@ class AvbEntityKit
     /// Per talker stream presentation time offset (written on the reactor,
     /// read by the data plane and GET_STREAM_INFO).
     std::array<std::atomic<uint32_t>, MAX_ENTITY_STREAMS> presentation_offset_ns_{};
+    std::array<std::optional<uint32_t>, MAX_ENTITY_STREAMS> processing_latencies_{};  ///< set_talker_processing_latency()
     PresentationOffsetFn on_presentation_offset_changed_{};
     ClockSourceFn on_clock_source_changed_{};
     bool applying_local_clock_source_{false};  ///< request_clock_source(): the hook is not asked

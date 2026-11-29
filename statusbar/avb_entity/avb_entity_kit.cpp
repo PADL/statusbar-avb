@@ -3388,9 +3388,32 @@ auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb
     nanoavb::TalkerStreamSrpInfo info{
         .max_frame_size = tspec.max_frame_size,
         .max_interval_frames = tspec.max_interval_frames,
-        .accumulated_latency = talker_port_latency(spec)};
+        .accumulated_latency = talker_declared_latency(spec)};
     fill_talker_srp_identity(spec.index, info);
     return info;
+}
+
+auto AvbEntityKit::talker_declared_latency(StreamSpec const& spec) const noexcept -> uint32_t
+{
+    uint64_t const declared = uint64_t{talker_port_latency(spec)} + talker_processing_latency(spec.index).value_or(0);
+    return static_cast<uint32_t>(std::min<uint64_t>(declared, UINT32_MAX));
+}
+
+auto AvbEntityKit::set_talker_processing_latency(uint16_t const idx, uint32_t const latency_ns) -> Status
+{
+    if (!is_talker_index(idx)) {
+        return failure(std::errc::invalid_argument);
+    }
+    if (talker_streams_handed_) {
+        return failure(std::errc::operation_not_permitted);  // static: MSRP has the stream as it is declared
+    }
+    processing_latencies_[idx] = latency_ns;
+    return success();
+}
+
+auto AvbEntityKit::talker_processing_latency(uint16_t const idx) const noexcept -> std::optional<uint32_t>
+{
+    return is_talker_index(idx) ? processing_latencies_[idx] : std::nullopt;
 }
 
 auto AvbEntityKit::talker_port_latency(StreamSpec const& spec) const noexcept -> uint32_t
@@ -3419,7 +3442,7 @@ auto AvbEntityKit::talker_accumulated_latency_ns(uint16_t const idx) const noexc
         return *declared;
     }
     auto const* const spec = std::ranges::find(talker_specs_, idx, &StreamSpec::index);
-    return spec == talker_specs_.end() ? 0U : talker_port_latency(*spec);
+    return spec == talker_specs_.end() ? 0U : talker_declared_latency(*spec);
 }
 
 void AvbEntityKit::fill_talker_srp_identity(uint16_t const index, nanoavb::TalkerStreamSrpInfo& info) const
