@@ -18,16 +18,36 @@ auto NanoAvbAdpAdvertiser::start(TimePoint now) -> Status
     state_ = AdpAdvertiserState::Advertising;
     if (config_.milan_advertise) {
         start_milan(now);
-        return success();
+    } else {
+        start_at_once(now);
     }
+    return success();
+}
 
-    // Send initial Entity Available
-    send_entity_available();
-
+void NanoAvbAdpAdvertiser::start_at_once(TimePoint const now)
+{
     // Record the time we sent so tick() waits for the reannounce interval
     last_announce_time_ = now;
+    owed_ = held_;  // held: sent when the hold is released
+    if (!held_) {
+        send_entity_available();
+    }
+}
 
-    return success();
+void NanoAvbAdpAdvertiser::hold(bool const on, TimePoint const now)
+{
+    held_ = on;
+    if (on || state_ != AdpAdvertiserState::Advertising) {
+        return;
+    }
+    if (config_.milan_advertise) {
+        tick_milan(now);  // TMR_DELAY ended while held: the ENTITY_AVAILABLE goes now; else at its end
+        return;
+    }
+    if (std::exchange(owed_, false)) {
+        send_entity_available();
+        last_announce_time_ = now;
+    }
 }
 
 auto NanoAvbAdpAdvertiser::stop(TimePoint /*now*/) -> Status
@@ -40,6 +60,7 @@ auto NanoAvbAdpAdvertiser::stop(TimePoint /*now*/) -> Status
     send_entity_departing();
 
     state_ = AdpAdvertiserState::Stopped;
+    owed_ = false;
     return success();
 }
 
@@ -57,7 +78,7 @@ auto NanoAvbAdpAdvertiser::notify_entity_changed() -> void
     }
     // If advertising, send updated Entity Available immediately
     // (send_entity_available will increment available_index per IEEE 1722.1)
-    if (state_ == AdpAdvertiserState::Advertising) {
+    if (state_ == AdpAdvertiserState::Advertising && !held_) {
         send_entity_available();
     }
 }
@@ -98,8 +119,8 @@ void NanoAvbAdpAdvertiser::tick_milan(TimePoint const now)
     if (milan_state_ == MilanAdvertise::Waiting && (changed || now >= milan_deadline_)) {
         begin_milan_delay(now, MILAN_ADP_TMR_DELAY_MAX);
     }
-    // A delay of nothing ends in the tick that started it.
-    if (milan_state_ == MilanAdvertise::Waiting || now < milan_deadline_) {
+    // A delay of nothing ends in the tick that started it; one that ends while held stays owed till the release.
+    if (milan_state_ == MilanAdvertise::Waiting || now < milan_deadline_ || held_) {
         return;
     }
     // 5.6.3.5.9, TMR_DELAY: send, start TMR_ADVERTISE, go to WAITING.
@@ -111,7 +132,9 @@ void NanoAvbAdpAdvertiser::tick_milan(TimePoint const now)
 void NanoAvbAdpAdvertiser::answer_discover(TimePoint const now)
 {
     if (!config_.milan_advertise) {
-        send_entity_available();
+        if (!held_) {
+            send_entity_available();
+        }
         return;
     }
     // 5.6.3.5.4: in WAITING, stop TMR_ADVERTISE and start TMR_DELAY. In
@@ -180,6 +203,10 @@ auto NanoAvbAdpAdvertiser::tick(TimePoint now) -> void
     if (config_.milan_advertise) {
         tick_milan(now);
         return;
+    }
+
+    if (held_) {
+        return;  // nothing sent while held (hold())
     }
 
     // Check if it's time to reannounce
