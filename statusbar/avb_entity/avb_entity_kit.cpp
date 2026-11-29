@@ -96,6 +96,9 @@ AvbEntityKit::AvbEntityKit(
           media_clock,
           last_gptp_ns,
           memory_resource)}
+    , crf_recovery_{CrfClockRecovery::Config{.event_rate_hz = sample_rate}}
+    , media_clock_{media_clock}
+    , media_gptp_ns_{last_gptp_ns}
     , admitted_{admitted_talker_streams(RawTimePoint{})}  // a new gate has no stamp: any instant will do
 {
     active_clock_source_.store(initial_clock_source, std::memory_order_relaxed);
@@ -1153,6 +1156,7 @@ auto AvbEntityKit::retime_streams(uint32_t const rate, RetimedFormats const& ret
             (void)talker_->toggle_media_clock_restart(r.index);  // its media clock restarts (IEEE 1722-2016 Clause 4.4.4.3)
         }
     }
+    crf_recovery_.set_event_rate(rate);  // a CRF stream followed is counted in events of the new rate
     notify_after_response(retimed);
     host_.ctl_log().status("aem: AUDIO_UNIT 0 at {} Hz, {} streams re-timed", rate, retimed.size());
     return atdecc::AEM_STATUS_SUCCESS;

@@ -266,15 +266,22 @@ class AvbEntityKit
     /// 1.0 for gPTP-locked, or its GPS tracker ratio) unless the CRF-input
     /// clock source is active AND the recovery is locked, in which case the
     /// recovered remote rate slaves this entity's media clock to the far
-    /// talker's (nominal base_r until lock).
+    /// talker's (nominal base_r until lock), trimmed so that the clock's
+    /// timestamps fall on the far clock's events as well (CrfPhaseFollower;
+    /// Milan v1.3 7.6.1, "frequency and phase"). Media thread: call it once
+    /// per tick, before the generator's advance().
     [[nodiscard]] auto media_rate(double const base_r) noexcept -> double
     {
         if (crf_clock_source_index_ && active_clock_source_.load(std::memory_order_acquire) == *crf_clock_source_index_) {
-            auto const est = crf_recovery_.estimate();
-            return est.locked ? est.r : base_r;
+            return crf_phase_.rate(crf_recovery_.estimate(), base_r, media_clock_, media_gptp_ns_.load(std::memory_order_relaxed));
         }
         return base_r;
     }
+    /// How far the media clock's next timestamp stood from the nearest event of the CRF stream's
+    /// clock at the last media_rate(), in nanoseconds, positive for a media clock that is late;
+    /// unset while nothing was compared (another clock source, no lock, the CRF stream stopped).
+    /// Media thread only.
+    [[nodiscard]] auto crf_phase_error_ns() const noexcept -> std::optional<double> { return crf_phase_.phase_error_ns(); }
 
     /// The TX kick from the tool's SCHED_FIFO kicker timer (config.stream_tx_kicker)
     /// or from its RX timer's tick (config.stream_tx_kick_in_rx_timer).
@@ -789,7 +796,13 @@ class AvbEntityKit
     /// CRF-input media-clock recovery: fed by the CRF stream input's
     /// timestamps on the RX/reactor thread; consulted by media_rate() on the
     /// media thread when the CRF clock source is active.
-    CrfClockRecovery crf_recovery_{};
+    CrfClockRecovery crf_recovery_;
+    /// Holds the media clock on the CRF stream's phase while media_rate() follows it. Media thread only.
+    CrfPhaseFollower crf_phase_{};
+    /// The media clock generator and the gPTP time of its last tick, as the constructor was
+    /// handed them: what crf_phase_ compares the CRF stream's timestamps with.
+    ptpclient::MediaClockGenerator const& media_clock_;
+    std::atomic<int64_t> const& media_gptp_ns_;
     /// The CLOCK_DOMAIN's active clock-source index. Written by the
     /// SET_CLOCK_SOURCE apply callback (reactor thread), read per tick by
     /// the media thread.

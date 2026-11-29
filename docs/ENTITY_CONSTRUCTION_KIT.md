@@ -136,16 +136,17 @@ counters. Prerequisite for clock recovery.
 Build path (each step small except the last two):
 
 1. CRF input wiring (above).
-2. `CrfClockRecovery` glue: feed `KalmanRatioTracker` with
-   (CRF_timestamp − local_gPTP) pairs; its `r` becomes
-   remote_media/local_gPTP; `filtered_offset_ns` provides phase. Threading
-   via the existing `AtomicTripleBuffer`/seqlock patterns
+2. `CrfClockRecovery` glue: count the remote clock's events from one CRF
+   timestamp to the next and feed `KalmanRatioTracker` the gPTP time the
+   timestamps span against the nominal time of the events counted; its
+   `r` becomes the remote clock's gPTP nanoseconds per nominal nanosecond.
+   Threading via the existing `AtomicTripleBuffer`/seqlock patterns
    (`avb_entity_audio_io.hpp:299`).
 3. Frequency slaving: pass recovered `r` into
    `MediaClockGenerator::advance` — the GPS tracker already proves this
    plumbing (`avb_entity_audio_io.cpp:667,763-804`).
-4. Phase steering (Milan-style presentation-phase lock): small extension to
-   `MediaClockGenerator` (anchor/offset steering) — greenfield, localized.
+4. Phase steering: `CrfPhaseFollower` trims the rate until the generator's
+   timestamps fall on the remote clock's events (below).
 5. Runtime ClockDomain object owning {source selection, generator,
    r-provider}, streams referencing it by clock_domain_index; SET/GET_
    CLOCK_SOURCE dispatch cases + unsolicited notifications (clone the
@@ -603,6 +604,39 @@ the same talker's after the input lost its stream. `set_crf()` also accepts a co
 arguments before the source generation. `CrfClockRecovery`'s consumer
 starts its estimate again on a toggle of mr or a new source, and
 `restart()` publishes the unlocked estimate at once.
+
+#### Frequency and phase from the CRF stream
+
+Milan v1.3 7.6.1 has a Media Clock Reference serve other devices "so they
+can synchronize frequency and phase of their internal Media Clock to this
+source". `media_rate()` gives the media tick both while the CRF clock
+source is in force.
+
+The frequency is in the CRF timestamps and nowhere else. Each is the gPTP
+time of one event of the remote media clock, and two of them are a whole
+number of events apart. `CrfClockRecovery` counts those events as the
+timestamps come (a clock is parts per million off its nominal rate, never
+half an event in the tens of milliseconds between two timestamps) and
+tracks the gPTP time the timestamps span against the nominal time of the
+events counted. The time a PDU is received at is not used for the rate: a
+talker sends its PDUs at the pace of its own clock, so a timestamp and its
+receive time move together whatever that pace is. Two timestamps more than
+50 ms apart leave the count open and start the estimate afresh. The
+nominal rate is the entity's sampling rate (`set_event_rate()`, which a
+change of the sampling rate calls).
+
+The phase is the distance from the generator's next timestamp to the
+nearest event of the remote clock, taken from the last CRF timestamp and
+the recovered period (`crf_phase_error_ns()`). `CrfPhaseFollower` trims the
+recovered rate by a proportional and an integral term of that distance (a
+2 rad/s loop, critically damped) and by no more than 10 ppm, so a clock
+that begins half a period away closes in about a second and a listener of
+the entity's own streams sees an ordinary rate change. The generator's
+timestamps, presentation offset included, are what is aligned: a listener
+on the same CRF stream presents each sample at one of its own clock's
+events. While the estimate is not locked, or the last CRF timestamp is
+older than 100 ms, nothing is trimmed and the clock runs on the rate
+alone. `crf_phase_error_ns()` of the kit gives the last distance compared.
 
 `start()` binds `crf_recovery()` to one CRF input: the one the CRF clock
 source locates, or the first CRF input when the entity names no CRF clock

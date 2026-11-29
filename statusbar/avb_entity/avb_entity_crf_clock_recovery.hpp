@@ -8,14 +8,31 @@
 /// timestamps (Entity Construction Kit phase 3).
 ///
 /// A CRF talker's timestamps are its media clock's event times in the shared
-/// gPTP domain. Their offset against our local gPTP receive time drifts at
-/// exactly the remote-vs-local frequency difference, so a KalmanRatioTracker
-/// fed with (crf_timestamp − rx_gptp) pairs recovers r = remote_media_rate /
-/// local_gptp_rate — precisely the per-tick rate MediaClockGenerator::advance
-/// takes to slave the local media clock (the same mechanism the GPS tracker
-/// uses in AvbEntityAudioIO). The filtered phase estimate carries the remote
-/// clock's presentation lead; frequency slaving alone does not consume it
-/// (Milan-style phase lock is a later step).
+/// gPTP domain: two of them are a whole number of the clock's events apart,
+/// and how many is known from the clock's nominal rate, since a clock is
+/// parts per million off it and never half an event in the tens of
+/// milliseconds between two timestamps. So the recovery counts the events as
+/// the timestamps come, and the gPTP time the timestamps span against the
+/// nominal time of the events counted drifts at exactly the remote clock's
+/// rate error. A KalmanRatioTracker fed with that pair recovers r = gPTP
+/// nanoseconds per nominal nanosecond of the remote clock, precisely the
+/// per-tick rate MediaClockGenerator::advance takes to slave the local media
+/// clock (the same mechanism the GPS tracker uses in AvbEntityAudioIO).
+///
+/// The local receive time of a PDU says nothing of the rate: a talker sends
+/// its PDUs at the pace of its own clock, so a timestamp and the time it is
+/// received at move together whatever that pace is. It says how old a
+/// timestamp is, and the gap between the two is the talker's presentation
+/// lead (filtered_offset_ns).
+///
+/// The rate alone makes the local media clock run as fast as the remote one
+/// and leaves its events wherever they began. Milan v1.3 has a Media Clock
+/// Reference serve other devices "to synchronize frequency and phase of
+/// their internal Media Clock to this source" (7.6.1), so the events have to
+/// coincide as well. Each CRF timestamp is the gPTP time of one event of the
+/// remote clock, exact however late the PDU was read: the estimate carries
+/// the last one, and CrfPhaseFollower trims the rate until the local clock's
+/// timestamps fall on the remote clock's events (follows the phase).
 ///
 /// Threading: on_crf_timestamp() runs on the reactor/RX thread (wire it as a
 /// ListenerStreams StreamCrfFn via make_consumer()); estimate() is wait-free
@@ -28,19 +45,130 @@
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/itc/itc_atomic_triple_buffer.hpp"
 #include "statusbar/ptpclient/ptpclient_freq_ratio.hpp"
+#include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <optional>
 
 namespace statusbar::avb_entity {
 
 /// The recovered remote clock, as visible to the media thread.
 struct CrfClockEstimate
 {
-    double r{1.0};                  ///< remote_media_rate / local_gptp_rate
-    int64_t filtered_offset_ns{0};  ///< phase: (crf_ts − rx_gptp) incl. the talker's presentation lead
+    double r{1.0};                  ///< gPTP nanoseconds per nominal nanosecond of the remote media clock
+    int64_t filtered_offset_ns{0};  ///< smoothed (crf_ts − rx_gptp): the talker's presentation lead
     double freq_uncertainty_ppb{0.0};
     bool locked{false};  ///< enough samples and the filter reports valid
     uint64_t samples{0};
+    /// The last CRF timestamp received: the gPTP time of one event of the remote media clock.
+    uint64_t anchor_timestamp_ns{0};
+    /// The local gPTP time it was received at: how old the anchor is.
+    int64_t anchor_rx_gptp_ns{0};
+};
+
+/// How far an event of the local media clock at @p media_timestamp_ns stands from the nearest
+/// event of the remote clock, whose events are @p period_ns apart with one at
+/// @p crf_timestamp_ns: positive when the local event is the later one. Within half a period
+/// either way. The two timestamps are milliseconds apart, so their difference is exact in a double.
+[[nodiscard]] inline auto crf_phase_error_ns(
+    uint64_t const media_timestamp_ns, uint64_t const crf_timestamp_ns, double const period_ns) noexcept -> double
+{
+    auto const apart_ns = static_cast<double>(static_cast<int64_t>(media_timestamp_ns - crf_timestamp_ns));
+    double const periods = apart_ns / period_ns;
+    return (periods - std::round(periods)) * period_ns;
+}
+
+/// Holds a media clock on the phase of the CRF stream it follows: a proportional and integral
+/// trim of the recovered rate, driven by crf_phase_error_ns() of the clock's next timestamp.
+/// The integral takes up whatever the recovered rate is off by, so the events settle on the
+/// remote clock's and not beside them.
+///
+/// The trim is bounded (MAX_TRIM), so a clock that begins half a period away closes at a slew a
+/// listener following the entity's own streams takes as an ordinary rate change, about a second
+/// for half a period at 48 kHz. It does nothing while the estimate is not locked or its last
+/// timestamp is older than MAX_ANCHOR_AGE_NS (the CRF stream stopped): the clock then runs on
+/// the rate alone, as it did before.
+///
+/// Media thread only: it reads the generator the media tick advances.
+class CrfPhaseFollower
+{
+  public:
+    /// Proportional gain, per nanosecond of error: with INTEGRAL_GAIN a loop of 2 rad/s,
+    /// critically damped.
+    static constexpr double PROPORTIONAL_GAIN = 4e-9;
+    /// Integral gain, per nanosecond of error and second.
+    static constexpr double INTEGRAL_GAIN = 4e-9;
+    /// The most the rate is trimmed by, as a fraction of it.
+    static constexpr double MAX_TRIM = 10e-6;
+    /// The most the integral holds: the error of the recovered rate it can take up.
+    static constexpr double MAX_INTEGRAL = 5e-6;
+    /// A last CRF timestamp older than this is not compared with.
+    static constexpr int64_t MAX_ANCHOR_AGE_NS = 100'000'000;
+    /// The longest step between two ticks the integral is advanced by.
+    static constexpr double MAX_TICK_S = 0.01;
+
+    /// The rate to advance @p media_clock at in the tick at local gPTP time @p media_gptp_ns:
+    /// @p unlocked_rate while @p est is not locked, else the recovered rate, trimmed toward the
+    /// remote clock's phase while the estimate's last timestamp is fresh.
+    [[nodiscard]] auto rate(
+        CrfClockEstimate const& est,
+        double const unlocked_rate,
+        ptpclient::MediaClockGenerator const& media_clock,
+        int64_t const media_gptp_ns) noexcept -> double
+    {
+        double const tick_s = take_tick_seconds(media_gptp_ns);
+        phase_error_ns_ = est.locked ? compare(est, media_clock, media_gptp_ns) : std::nullopt;
+        if (!phase_error_ns_.has_value()) {
+            integral_ = 0.0;
+            return est.locked ? est.r : unlocked_rate;
+        }
+        return est.r * (1.0 - trim(*phase_error_ns_, tick_s));
+    }
+
+    /// crf_phase_error_ns() at the last rate(); unset while that one compared nothing.
+    [[nodiscard]] auto phase_error_ns() const noexcept -> std::optional<double> { return phase_error_ns_; }
+
+  private:
+    /// The phase error of @p media_clock's next timestamp against @p est's last CRF timestamp;
+    /// nullopt for a clock not yet anchored or a timestamp too old.
+    [[nodiscard]] static auto compare(
+        CrfClockEstimate const& est, ptpclient::MediaClockGenerator const& media_clock, int64_t const media_gptp_ns) noexcept
+        -> std::optional<double>
+    {
+        if (!media_clock.anchored() || media_gptp_ns - est.anchor_rx_gptp_ns > MAX_ANCHOR_AGE_NS) {
+            return std::nullopt;
+        }
+        // The remote clock's period on the local timeline: the generator's nominal one at the recovered rate.
+        double const period_ns = (media_clock.ns_per_sample() / media_clock.ratio()) * est.r;
+        return crf_phase_error_ns(media_clock.timestamp_for(media_clock.samples_emitted()), est.anchor_timestamp_ns, period_ns);
+    }
+
+    /// The seconds since the last tick, none for the first and no more than MAX_TICK_S.
+    [[nodiscard]] auto take_tick_seconds(int64_t const media_gptp_ns) noexcept -> double
+    {
+        int64_t const since_ns = last_tick_ns_.has_value() ? media_gptp_ns - *last_tick_ns_ : 0;
+        last_tick_ns_ = media_gptp_ns;
+        return std::clamp(static_cast<double>(since_ns) * 1e-9, 0.0, MAX_TICK_S);
+    }
+
+    /// The trim for @p error_ns, a later local clock run slower. The integral stands still while
+    /// the proportional part alone is at the bound, so a first error of half a period does not
+    /// wind it up.
+    [[nodiscard]] auto trim(double const error_ns, double const tick_s) noexcept -> double
+    {
+        double const proportional = PROPORTIONAL_GAIN * error_ns;
+        if (std::abs(proportional) < MAX_TRIM) {
+            integral_ = std::clamp(integral_ + (INTEGRAL_GAIN * error_ns * tick_s), -MAX_INTEGRAL, MAX_INTEGRAL);
+        }
+        return std::clamp(proportional + integral_, -MAX_TRIM, MAX_TRIM);
+    }
+
+    double integral_{0.0};
+    std::optional<int64_t> last_tick_ns_{};
+    std::optional<double> phase_error_ns_{};
 };
 
 class CrfClockRecovery
@@ -48,15 +176,22 @@ class CrfClockRecovery
   public:
     struct Config
     {
-        /// Per-sample measurement jitter (sqrt R): CRF receive timestamping is
-        /// software (RX-drain wake time), so allow more noise than the PHC
-        /// bracket reads the GPS tracker sees.
+        /// Per-sample measurement jitter (sqrt R): what a talker's CRF timestamps
+        /// stray from its clock's true events by.
         double meas_noise_ns{500.0};
         double jerk_psd{1e-3};
         /// Estimates are not `locked` until this many CRF timestamps arrived
         /// (a fresh filter's rate rings for the first few samples).
         uint32_t min_samples{16};
+        /// The nominal rate of the remote media clock's events, the local media
+        /// clock's own: the stream's timestamps are counted in events of it.
+        /// set_event_rate() changes it.
+        uint32_t event_rate_hz{48'000};
     };
+
+    /// Two timestamps further apart than this (PDUs lost, or the stream stopped and came back)
+    /// leave the count of events between them open: the estimate starts afresh.
+    static constexpr int64_t MAX_STEP_NS = 50'000'000;
 
     using Estimate = CrfClockEstimate;
 
@@ -67,26 +202,26 @@ class CrfClockRecovery
     explicit CrfClockRecovery(Config const& config)
         : config_{config}
         , kalman_{ptpclient::KalmanRatioTracker::Config{.meas_noise_ns = config.meas_noise_ns, .jerk_psd = config.jerk_psd}}
+        , event_rate_hz_{config.event_rate_hz}
+        , rate_in_use_hz_{config.event_rate_hz}
     {}
 
+    /// The nominal rate of the remote clock's events from here on, as after a change of the
+    /// entity's sampling rate: the estimate starts afresh on the next timestamp. Any thread.
+    void set_event_rate(uint32_t const hz) noexcept { event_rate_hz_.store(hz, std::memory_order_relaxed); }
+
     /// One received CRF timestamp with its local gPTP receive time. RX thread.
-    /// Timestamps sharing one receive wake (multiple per PDU) add no rate
-    /// information — only the first of each distinct rx time feeds the filter.
+    /// A timestamp of the event the last one was of (or of an earlier one) is
+    /// counted and adds nothing to the rate.
     void on_crf_timestamp(uint64_t const crf_timestamp_ns, int64_t const rx_gptp_ns)
     {
-        ++samples_;
-        if (last_rx_ns_ == 0 || rx_gptp_ns > last_rx_ns_) {
-            double const dt_s = last_rx_ns_ == 0 ? 0.0 : static_cast<double>(rx_gptp_ns - last_rx_ns_) * 1e-9;
-            (void)kalman_.add(static_cast<int64_t>(crf_timestamp_ns) - rx_gptp_ns, dt_s);
-            last_rx_ns_ = rx_gptp_ns;
+        if (count_is_open(crf_timestamp_ns)) {
+            restart();
         }
-        auto const est = kalman_.estimate();
-        published_.publish(Estimate{
-            .r = est.r,
-            .filtered_offset_ns = est.filtered_offset_ns,
-            .freq_uncertainty_ppb = est.freq_uncertainty_ppb,
-            .locked = est.valid && samples_ >= config_.min_samples,
-            .samples = samples_});
+        ++samples_;
+        count_events(crf_timestamp_ns);
+        smooth_lead(static_cast<int64_t>(crf_timestamp_ns) - rx_gptp_ns);
+        publish(crf_timestamp_ns, rx_gptp_ns);
     }
 
     /// Latest recovered estimate. Wait-free; media thread (single reader).
@@ -114,15 +249,87 @@ class CrfClockRecovery
     void restart() noexcept
     {
         kalman_.reset();
-        last_rx_ns_ = 0;
+        last_timestamp_ns_.reset();
+        span_ = Span{};
         samples_ = 0;
+        rate_in_use_hz_ = event_rate_hz_.load(std::memory_order_relaxed);
         published_.publish(Estimate{});
     }
 
   private:
+    /// The timestamps since the estimate began: the gPTP time they span beyond the nominal time
+    /// of the events counted, what is left of a nanosecond of that nominal time, and the lead.
+    struct Span
+    {
+        int64_t offset_ns{0};
+        uint64_t nominal_remainder{0};
+        std::optional<int64_t> lead_ns{};
+    };
+
+    /// Whether the events between the last timestamp and @p timestamp_ns cannot be counted: the
+    /// two are too far apart, or the nominal rate changed in between.
+    [[nodiscard]] auto count_is_open(uint64_t const timestamp_ns) const noexcept -> bool
+    {
+        bool const far = last_timestamp_ns_.has_value() && static_cast<int64_t>(timestamp_ns - *last_timestamp_ns_) > MAX_STEP_NS;
+        return far || rate_in_use_hz_ != event_rate_hz_.load(std::memory_order_relaxed);
+    }
+
+    /// The remote clock's events from the last timestamp to @p timestamp_ns, counted at the rate
+    /// recovered so far, and the filter fed what the step shows of the rate.
+    void count_events(uint64_t const timestamp_ns)
+    {
+        if (!last_timestamp_ns_.has_value() || rate_in_use_hz_ == 0) {  // the first; or no rate to count at
+            last_timestamp_ns_ = timestamp_ns;
+            (void)kalman_.add(0, 0.0);
+            return;
+        }
+        auto const step_ns = static_cast<int64_t>(timestamp_ns - *last_timestamp_ns_);
+        double const period_ns = (1e9 / static_cast<double>(rate_in_use_hz_)) * kalman_.estimate().r;
+        auto const events = std::llround(static_cast<double>(step_ns) / period_ns);
+        if (events > 0) {
+            feed_step(timestamp_ns, step_ns, static_cast<uint64_t>(events));
+        }
+    }
+
+    /// A step of @p events events that took @p step_ns of gPTP time.
+    void feed_step(uint64_t const timestamp_ns, int64_t const step_ns, uint64_t const events)
+    {
+        // The nominal time of the events in whole nanoseconds, the remainder carried, so that the
+        // count stays exact however long the stream runs.
+        uint64_t const scaled = (events * 1'000'000'000ULL) + span_.nominal_remainder;
+        auto const nominal_ns = static_cast<int64_t>(scaled / rate_in_use_hz_);
+        span_.nominal_remainder = scaled % rate_in_use_hz_;
+        span_.offset_ns += step_ns - nominal_ns;
+        last_timestamp_ns_ = timestamp_ns;
+        (void)kalman_.add(span_.offset_ns, static_cast<double>(nominal_ns) * 1e-9);
+    }
+
+    /// (crf_ts − rx_gptp) of one timestamp into the smoothed lead.
+    void smooth_lead(int64_t const lead_ns) noexcept
+    {
+        static constexpr int64_t SMOOTHING = 16;
+        span_.lead_ns = span_.lead_ns.has_value() ? *span_.lead_ns + ((lead_ns - *span_.lead_ns) / SMOOTHING) : lead_ns;
+    }
+
+    void publish(uint64_t const crf_timestamp_ns, int64_t const rx_gptp_ns)
+    {
+        auto const est = kalman_.estimate();
+        published_.publish(Estimate{
+            .r = est.r,
+            .filtered_offset_ns = span_.lead_ns.value_or(0),
+            .freq_uncertainty_ppb = est.freq_uncertainty_ppb,
+            .locked = est.valid && samples_ >= config_.min_samples,
+            .samples = samples_,
+            .anchor_timestamp_ns = crf_timestamp_ns,
+            .anchor_rx_gptp_ns = rx_gptp_ns});
+    }
+
     Config config_;
     ptpclient::KalmanRatioTracker kalman_;
-    int64_t last_rx_ns_{0};
+    std::atomic<uint32_t> event_rate_hz_;
+    uint32_t rate_in_use_hz_;
+    std::optional<uint64_t> last_timestamp_ns_{};
+    Span span_{};
     uint64_t samples_{0};
     itc::AtomicTripleBuffer<Estimate> published_{};
 };

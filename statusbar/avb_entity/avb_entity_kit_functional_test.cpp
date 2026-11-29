@@ -92,7 +92,9 @@ struct FakeClock
 class KitUnderTest
 {
   public:
-    explicit KitUnderTest(AvbEntityAudioIOConfig config)
+    /// @p crf_clock_source: the clock source index that follows the CRF input, in force from the
+    /// start (the kit is made with clock source 0 active); none by default.
+    explicit KitUnderTest(AvbEntityAudioIOConfig config, std::optional<uint16_t> const crf_clock_source = std::nullopt)
         : config_{std::move(config)}
         , storage_{*atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{config_.descriptor_storage_blob})}
         , handler_{storage_, config_.entity_id, config_.entity_model_id, "1.0", "kit test", std::nullopt, true}
@@ -105,7 +107,7 @@ class KitUnderTest
               listener_specs_,
               48000,
               0,
-              std::nullopt,
+              crf_clock_source,
               media_clock_,
               last_gptp_ns_,
               nullptr,
@@ -114,6 +116,16 @@ class KitUnderTest
 
     auto operator->() noexcept -> AvbEntityKit* { return &kit_; }
     [[nodiscard]] auto talker_specs() const noexcept -> StreamSpecs const& { return talker_specs_; }
+
+    /// One media tick at gPTP time @p gptp_ns, as an entity's media thread makes it: the rate
+    /// from the kit, then the generator advanced by a 48 kHz Class A packet. Returns the rate.
+    auto media_tick(int64_t const gptp_ns) -> double
+    {
+        last_gptp_ns_.store(gptp_ns, std::memory_order_relaxed);
+        double const r = kit_.media_rate(1.0);
+        (void)media_clock_.advance(static_cast<uint64_t>(gptp_ns), r, 6);
+        return r;
+    }
 
     /// Bring the control plane up (or up again), as the tool does at @p now.
     [[nodiscard]] auto start(TimePoint const now) -> bool { return kit_.start(reactor_, now).has_value(); }
@@ -128,7 +140,7 @@ class KitUnderTest
     EntityIdentityDescriptorHandler handler_;
     StreamSpecs talker_specs_;
     StreamSpecs listener_specs_;
-    ptpclient::MediaClockGenerator media_clock_;
+    ptpclient::MediaClockGenerator media_clock_{{.sample_rate_hz = 48000.0, .presentation_offset_ns = 2'000'000}};
     std::atomic<int64_t> last_gptp_ns_{0};
     AvbEntityKit kit_;
 };
@@ -1437,6 +1449,49 @@ TEST(avb_entity_kit_mvu, a_milan_model_held_to_ieee_1722_1_says_it_does_not_impl
         EXPECT_EQ(answer.common.status(), atdecc::MVU_STATUS_NOT_IMPLEMENTED);
     }
     EXPECT_TRUE(kit.stop(TimePoint{}));
+}
+
+//
+// The media clock follows a CRF stream in frequency and phase - Milan v1.3 7.6.1
+//
+
+TEST(avb_entity_kit_crf_clock, the_media_rate_holds_the_media_clock_on_the_crf_streams_events)
+{
+    // A remote clock 20 ppm fast: a CRF timestamp every 96 of its events, each read 100 us
+    // after it was made and 2 ms before the event it names.
+    constexpr double RATIO = 1.0 + 20e-6;
+    constexpr double PERIOD_NS = (1e9 / 48000.0) * RATIO;
+    constexpr int64_t START = 5'000'000'000;
+    KitUnderTest kit{make_config(2, "classic"), uint16_t{0}};
+    uint64_t sent = 0;
+    auto const event_of = [](uint64_t const k) {
+        return static_cast<uint64_t>(START + 2'007'000 + std::llround(static_cast<double>(k) * 96.0 * PERIOD_NS));
+    };
+    double furthest = 0.0;
+    for (int64_t now = START; now < START + 10'000'000'000; now += 125'000) {
+        for (; static_cast<int64_t>(event_of(sent)) - 2'000'000 <= now; ++sent) {
+            kit->crf_recovery().on_crf_timestamp(event_of(sent), static_cast<int64_t>(event_of(sent)) - 1'900'000);
+        }
+        double const r = kit.media_tick(now);
+        furthest = std::max(furthest, std::abs(r - RATIO));
+    }
+    // The rate went off the recovered one to close the phase, and is back on it.
+    EXPECT_TRUE(furthest > 1e-6);
+    EXPECT_TRUE(std::abs(kit.media_tick(START + 10'000'000'000) - RATIO) < 1e-8);
+    auto const error = kit->crf_phase_error_ns();
+    EXPECT_TRUE(error.has_value() && std::abs(*error) < 5.0);
+}
+
+TEST(avb_entity_kit_crf_clock, a_kit_whose_clock_source_is_not_the_crf_input_keeps_its_own_rate)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    for (int i = 0; i < 64; ++i) {
+        kit->crf_recovery().on_crf_timestamp(
+            uint64_t{5'002'000'000} + (uint64_t{2'000'040} * static_cast<uint64_t>(i)), 5'000'000'000 + (2'000'040 * i));
+    }
+    EXPECT_TRUE(kit->crf_recovery().estimate().locked);
+    EXPECT_TRUE(kit.media_tick(5'200'000'000) == 1.0);
+    EXPECT_FALSE(kit->crf_phase_error_ns().has_value());
 }
 
 //
