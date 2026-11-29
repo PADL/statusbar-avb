@@ -243,6 +243,7 @@ TEST(avb_entity_host_symbol, no_identify_control_leaves_adp_untouched)
     EXPECT_FALSE(adpdu.entity_capabilities.has_flag(statusbar::atdecc::entity_capabilities::AEM_IDENTIFY_CONTROL_INDEX_VALID));
 }
 
+// Milan v1.3 5.4.2.18, GET_CONTROL: for the Identify control, as IEEE 1722.1-2021 7.4.26.
 TEST(avb_entity_host_symbol, identify_control_value_set_get)
 {
     // The storage handler itself accepts SET_CONTROL for the blob's IDENTIFY
@@ -384,6 +385,7 @@ TEST(avb_entity_host_avb_info, storage_handler_reflects_runtime_interface_fields
     EXPECT_EQ(static_cast<uint8_t>(desc.priority1), 248);  // back to authored: the gPTP group is not valid now
 }
 
+// Milan v1.3 5.4.2.23, GET_AVB_INFO: as IEEE 1722.1-2021 7.4.40.
 TEST(avb_entity_host_avb_info, host_answers_get_avb_info_from_observed_state)
 {
     using namespace statusbar::atdecc::aem::avb_info_flags;
@@ -436,6 +438,7 @@ TEST(avb_entity_host_as_path, the_path_ends_with_this_entitys_clock_unless_it_is
     EXPECT_TRUE(std::ranges::equal(compose_as_path(own, self), std::array{self}));
 }
 
+// Milan v1.3 5.4.2.24, GET_AS_PATH: as IEEE 1722.1-2021 7.4.41.
 TEST(avb_entity_host_as_path, the_host_answers_get_as_path_for_the_interfaces_the_model_authors)
 {
     auto const blob = make_interface_blob();

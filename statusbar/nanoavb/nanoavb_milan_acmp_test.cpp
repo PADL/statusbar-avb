@@ -269,6 +269,8 @@ TEST(nanoavb_milan_talker, streams_beyond_its_count_cannot_be_configured)
 // Listener
 //
 
+// Milan v1.3 5.3.8.2: "The current bound state shall be saved in a non-volatile memory and restored after a power
+// cycle."
 TEST(nanoavb_milan_listener, a_bind_is_saved_then_answered_then_probed)
 {
     // 5.5.3.6.3 steps 2, 3 and 5, in that order.
@@ -587,6 +589,7 @@ TEST(nanoavb_milan_listener, a_started_or_stopped_change_is_saved_as_a_binding_i
     EXPECT_FALSE(rig.listener.bindings().front().streaming_wait);
 }
 
+// Milan v1.3 5.3.8.2: the bound state is saved and restored after a power cycle.
 TEST(nanoavb_milan_listener, the_bindings_are_what_was_bound_and_survive_a_restart)
 {
     ListenerRig rig;

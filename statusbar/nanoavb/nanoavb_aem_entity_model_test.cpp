@@ -711,6 +711,7 @@ TEST(descriptor_storage_handler, derived_handler_patches_runtime_fields)
 // AEM command dispatch — no legacy EntityModel involved.
 // ===========================================================================
 
+// Milan v1.3 5.4.2.4, READ_DESCRIPTOR: as IEEE 1722.1-2021 7.4.5.
 TEST(aem_command_handler_new_ctor, read_descriptor_flows_through_handler)
 {
     auto blob = make_blob_with_entity("NewCtorEntity");
@@ -751,6 +752,7 @@ TEST(aem_command_handler_new_ctor, read_descriptor_flows_through_handler)
     EXPECT_EQ(parsed.configurations_count.get(), static_cast<uint16_t>(1));
 }
 
+// Milan v1.3 5.4.2.4, READ_DESCRIPTOR: as IEEE 1722.1-2021 7.4.5.
 TEST(aem_command_handler_new_ctor, read_descriptor_unknown_returns_no_such_descriptor)
 {
     auto blob = make_blob_with_entity();
@@ -1373,6 +1375,7 @@ auto name_from_response(std::span<uint8_t const> bytes) -> std::string
 
 }  // namespace
 
+// Milan v1.3 5.4.2.11 and 5.4.2.12, SET_NAME and GET_NAME: as IEEE 1722.1-2021 7.4.17 and 7.4.18.
 TEST(entity_name, get_set_round_trip_and_callback_and_read_descriptor)
 {
     auto blob = make_blob_with_entity("SeedName");
@@ -1419,6 +1422,7 @@ TEST(entity_name, get_set_round_trip_and_callback_and_read_descriptor)
     EXPECT_EQ(std::string{parsed.entity_name.as_string_view()}, std::string{"LiveName"});
 }
 
+// Milan v1.3 5.4.2.11, SET_NAME: as IEEE 1722.1-2021 7.4.17.
 TEST(entity_name, callback_rejection_keeps_old_name)
 {
     auto blob = make_blob_with_entity("SeedName");
@@ -1437,6 +1441,7 @@ TEST(entity_name, callback_rejection_keeps_old_name)
     EXPECT_EQ(std::string{handler.entity_name().as_string_view()}, std::string{"SeedName"});
 }
 
+// Milan v1.3 5.4.2.11, SET_NAME: as IEEE 1722.1-2021 7.4.17, whose names are UTF-8.
 TEST(entity_name, a_name_that_is_not_utf8_is_refused_and_the_name_in_force_answered)
 {
     // IEEE 1722.1-2021 Clause 7.4.17: the name is an ATDECC string, UTF-8 (RFC 3629 Section 4).
@@ -1472,6 +1477,7 @@ TEST(entity_name, a_name_that_is_not_utf8_is_refused_and_the_name_in_force_answe
     EXPECT_EQ(handler.entity_name().as_string_view(), well_formed);
 }
 
+// Milan v1.3 5.4.2.11 and 5.4.2.12, SET_NAME and GET_NAME: as IEEE 1722.1-2021 7.4.17 and 7.4.18.
 TEST(entity_name, a_name_is_kept_and_answered_zero_filled_after_its_first_nul)
 {
     auto blob = make_blob_with_entity("SeedName");
@@ -1505,6 +1511,7 @@ TEST(entity_name, a_name_is_kept_and_answered_zero_filled_after_its_first_nul)
     EXPECT_EQ(told.size(), size_t{1});
 }
 
+// Milan v1.3 5.4.2.11 and 5.4.2.12, SET_NAME and GET_NAME: what an entity that keeps no names answers.
 TEST(entity_name, unmanaged_field_reports_not_implemented)
 {
     auto blob = make_blob_with_entity("SeedName");
@@ -1524,6 +1531,7 @@ TEST(entity_name, unmanaged_field_reports_not_implemented)
     EXPECT_EQ(set_group.status, AEM_STATUS_NOT_IMPLEMENTED);
 }
 
+// Milan v1.3 5.4.2.12, GET_NAME: what an entity that keeps no names answers.
 TEST(entity_name, unmanaged_handler_does_not_serve_entity_name)
 {
     // Without manage_entity_name(), the handler serves no GET_NAME/SET_NAME at all.
@@ -1998,6 +2006,8 @@ auto response_clock_source(std::span<uint8_t const> bytes) -> uint16_t
 
 }  // namespace
 
+// Milan v1.3 5.4.2.15 and 5.4.2.16, SET_CLOCK_SOURCE and GET_CLOCK_SOURCE: for each clock domain, as IEEE 1722.1-2021
+// 7.4.23 and 7.4.24.
 TEST(clock_source, get_serves_blob_default_and_set_round_trips)
 {
     auto blob = make_blob_with_clock_domain();
@@ -2032,6 +2042,7 @@ TEST(clock_source, get_serves_blob_default_and_set_round_trips)
     EXPECT_EQ(parsed.clock_source_index.get(), static_cast<uint16_t>(1));
 }
 
+// Milan v1.3 5.4.2.15, SET_CLOCK_SOURCE: as IEEE 1722.1-2021 7.4.23.
 TEST(clock_source, invalid_source_rejected_and_callback_gates)
 {
     auto blob = make_blob_with_clock_domain();
@@ -2406,6 +2417,7 @@ auto i32_at(std::span<uint8_t const> bytes, size_t const offset) -> int32_t
 
 }  // namespace
 
+// Milan v1.3 5.4.2.18, GET_CONTROL: as IEEE 1722.1-2021 7.4.26.
 TEST(control, read_descriptor_serves_the_value_a_set_control_stored)
 {
     // 7.4.5: READ_DESCRIPTOR of a CONTROL carries the value in force, like
@@ -2447,6 +2459,7 @@ TEST(control, read_descriptor_serves_the_value_a_set_control_stored)
     EXPECT_EQ(i32_at(get.bytes, 4), 5);
 }
 
+// Milan v1.3 5.4.2.8, GET_STREAM_FORMAT: as IEEE 1722.1-2021 7.4.10, reading back what SET_STREAM_FORMAT set.
 TEST(stream_lifecycle, set_stream_format_validates_and_round_trips)
 {
     auto blob = make_blob_with_stream_output();
@@ -2646,6 +2659,7 @@ TEST(stream_lifecycle, start_stop_streaming_latches_and_gates)
     EXPECT_TRUE(!handler.is_streaming(DESCRIPTOR_STREAM_OUTPUT, 0));  // still stopped
 }
 
+// Milan v1.3 5.4.2.14, GET_SAMPLING_RATE: for each audio unit, as IEEE 1722.1-2021 7.4.22.
 TEST(stream_lifecycle, set_sampling_rate_validates_and_round_trips)
 {
     auto blob = make_blob_with_audio_unit();
@@ -2737,6 +2751,7 @@ auto response_configuration(std::span<uint8_t const> bytes) -> uint16_t
 
 }  // namespace
 
+// Milan v1.3 5.4.2.5 and 5.4.2.6, SET_CONFIGURATION and GET_CONFIGURATION: as IEEE 1722.1-2021 7.4.7 and 7.4.8.
 TEST(configuration, set_validates_switches_and_round_trips)
 {
     auto blob = make_blob_with_two_configurations();
@@ -2786,6 +2801,7 @@ TEST(configuration, set_validates_switches_and_round_trips)
 }
 
 // IEEE 1722.1-2021 Clause 7.4.7.1: a failed SET_CONFIGURATION answers the configuration in force.
+// Milan v1.3 5.4.2.5, SET_CONFIGURATION: as IEEE 1722.1-2021 7.4.7.
 TEST(configuration, a_failed_set_answers_the_configuration_in_force)
 {
     auto blob = make_blob_with_two_configurations();
@@ -2814,6 +2830,7 @@ TEST(configuration, a_failed_set_answers_the_configuration_in_force)
 
 // IEEE 1722.1-2021 Table 7-141: SET_CONFIGURATION is not deferred, so a hook's IN_PROGRESS, which
 // no final response would follow, is a failure answering the configuration in force.
+// Milan v1.3 5.4.2.5, SET_CONFIGURATION: as IEEE 1722.1-2021 7.4.7.
 TEST(configuration, a_hook_answering_in_progress_is_refused_with_the_configuration_in_force)
 {
     auto blob = make_blob_with_two_configurations();
@@ -2830,6 +2847,7 @@ TEST(configuration, a_hook_answering_in_progress_is_refused_with_the_configurati
 }
 
 // IEEE 1722.1-2021 Clause 7.4.7.1: a SET_CONFIGURATION refused for another controller's lock answers the one in force.
+// Milan v1.3 5.4.2.5, SET_CONFIGURATION: not accepted from another controller while the entity is locked.
 TEST(configuration, a_set_refused_for_a_lock_answers_the_configuration_in_force)
 {
     auto blob = make_blob_with_two_configurations();

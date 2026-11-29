@@ -98,6 +98,8 @@ TEST(nanoavb_base_srp, multicast_addresses)
     EXPECT_EQ(srp::MSRP_MULTICAST_ADDRESS, 0x0180C200000EULL);
 }
 
+// Milan v1.3 6.4: "A PAAD-AE Talker shall transport its ATDECC-exposed Format Streams according to Stream Reservation
+// Class A."
 TEST(nanoavb_base_srp, sr_class_defaults)
 {
     EXPECT_EQ(srp::DEFAULT_SR_CLASS_A_VID, 2);

@@ -30,6 +30,7 @@ using statusbar::protocol::store_unchecked;
 // Tests: MRP Constants
 //
 
+// Milan v1.3 4.2.7.1.3: an EndMark is sent as 0x0000; every EndMark here is.
 TEST(mrp_constants, end_mark_is_zero)
 {
     EXPECT_EQ(END_MARK, 0x0000);
@@ -590,6 +591,7 @@ TEST(mrp_timer_scheduler, tick_join_expires)
 // The defaults are IEEE 802.1Q Table 10-7's, which the AVnu end station
 // tests name too: JoinTime 200 ms, a leavealltimer of 10 to 15 s, a 1 s
 // periodictimer, and a LeaveTime inside 600 to 1000 ms.
+// Milan v1.3 4.2.7.1.1: "Allowed MRP Timer values shall be defined as described in Table 4.3".
 TEST(mrp_timer_scheduler, the_default_durations_are_the_standards)
 {
     TimerConfig const config{};
@@ -617,6 +619,7 @@ TEST(mrp_timer_scheduler, the_leavealltimer_runs_ten_to_fifteen_seconds)
 
 // A profile's durations take effect as each timer is next armed, and an
 // invalid set is refused.
+// Milan v1.3 4.2.7.1.1: the MRP timers take the values of Table 4.3, which differ from IEEE 802.1Q's.
 TEST(mrp_timer_scheduler, a_configured_duration_is_used_when_the_timer_is_next_armed)
 {
     TimerScheduler ts{1};

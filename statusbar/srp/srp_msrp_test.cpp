@@ -41,6 +41,7 @@ TEST(msrp_constants, application_address)
     EXPECT_EQ(APPLICATION_ADDRESS, 0x0180C200000EULL);
 }
 
+// Milan v1.3 6.4: the streams go as Stream Reservation Class A.
 TEST(msrp_constants, sr_class_a)
 {
     EXPECT_EQ(SR_CLASS_A, 6);

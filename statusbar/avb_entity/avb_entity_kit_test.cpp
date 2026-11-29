@@ -497,6 +497,8 @@ TEST(avb_entity_kit_profile, a_talker_given_no_presentation_offset_takes_its_pro
     EXPECT_EQ(effective_presentation_offset_ns(classic), 3'000'000U);
 }
 
+// Milan v1.3 4.3.5.1: "A PAAD shall use destination MAC addresses allocated with MAAP for its Output Streams", the
+// default under the Milan profile.
 TEST(avb_entity_kit_profile, the_wire_version_and_the_address_mode_given_by_nobody_are_the_profiles)
 {
     // Milan v1.3 5.3.3 has the descriptors of IEEE 1722.1-2021, and 4.3.3.1

@@ -358,6 +358,7 @@ TEST(talker_tx_counters, what_is_sent_counts_avtpdus_tu_and_mr_toggles)
     EXPECT_EQ(c->pdus.load(), 5U);
 }
 
+// Milan v1.3 5.3.7.7: "either STREAM_START=STREAM_STOP+1 ... or STREAM_START=STREAM_STOP".
 TEST(talker_tx_counters, a_stream_starts_when_its_gate_opens_and_stops_when_it_closes)
 {
     ptpclient::MediaClockGenerator const mc{};

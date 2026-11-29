@@ -242,6 +242,7 @@ TEST(milan_sink_wiring, ten_seconds_settled_with_no_talker_attribute_and_the_sin
     EXPECT_EQ(rig.sink.context().probing_status, MilanProbingStatus::Passive);
 }
 
+// Milan v1.3 5.3.8.4: an ADP Discovery state machine for each bound stream input, as 5.6.4 has it.
 TEST(milan_sink_wiring, adp_from_another_entity_or_another_gptp_domain_discovers_nothing)
 {
     Rig rig;
@@ -255,6 +256,7 @@ TEST(milan_sink_wiring, adp_from_another_entity_or_another_gptp_domain_discovers
     EXPECT_EQ(rig.sink.discovery_state(), MilanDiscoveryState::TkNotDiscovered);
 }
 
+// Milan v1.3 5.3.8.4: the ADP Discovery state machine runs "for each of its bound Stream Inputs", and for no other.
 TEST(milan_sink_wiring, an_unbound_sink_listens_to_no_adp)
 {
     Rig rig;
@@ -264,6 +266,7 @@ TEST(milan_sink_wiring, an_unbound_sink_listens_to_no_adp)
     EXPECT_FALSE(rig.sink.next_deadline().has_value());
 }
 
+// Milan v1.3 5.6.4.1: what an incoming ENTITY_DEPARTING does to a bound sink.
 TEST(milan_sink_wiring, a_probing_sink_whose_talker_departs_waits_and_a_settled_one_keeps_its_stream)
 {
     // 5.5.3.6.22 against 5.5.3.6.41
@@ -287,6 +290,7 @@ TEST(milan_sink_wiring, a_probing_sink_whose_talker_departs_waits_and_a_settled_
     EXPECT_EQ(settled.stopped, 0);
 }
 
+// Milan v1.3 5.3.8.4: the talker's discovered state, which a lapsed advertisement ends (5.6.4).
 TEST(milan_sink_wiring, an_advertisement_that_lapses_is_a_departure)
 {
     // 5.6.4.5.4 into 5.5.3.6.15
@@ -308,6 +312,7 @@ TEST(milan_sink_wiring, an_advertisement_that_lapses_is_a_departure)
     EXPECT_FALSE(rig.sink.next_deadline().has_value());
 }
 
+// Milan v1.3 5.6.4.1: an ENTITY_AVAILABLE that shows the talker restarted.
 TEST(milan_sink_wiring, a_talker_that_restarted_is_probed_afresh)
 {
     // 5.6.4.5.2 step 2: departed then discovered, so a sink waiting out
@@ -344,6 +349,7 @@ TEST(milan_sink_wiring, a_discovered_talker_is_told_with_the_sink)
     EXPECT_TRUE(std::ranges::all_of(told, [&rig](uint16_t const sink) { return sink == rig.sink.context().index; }));
 }
 
+// Milan v1.3 5.3.8.4: an ADP Discovery state machine for each bound stream input.
 TEST(milan_sink_wiring, a_bind_starts_discovery_afresh_and_an_unbind_stops_it)
 {
     Rig rig;

@@ -626,6 +626,7 @@ TEST(tone_control, on_control_binds_by_symbol_and_can_veto)
 // process_audio). Audio inputs remain a loud create-time rejection.
 //
 
+// Milan v1.3 5.4.2.15, SET_CLOCK_SOURCE: as IEEE 1722.1-2021 7.4.23, the source chosen put in force.
 TEST(tone_clocking, crf_input_resolves_and_set_clock_source_switches)
 {
     auto blob = load_file(entity_tone_bin_path());

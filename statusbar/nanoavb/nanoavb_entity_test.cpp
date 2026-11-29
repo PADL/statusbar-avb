@@ -74,6 +74,7 @@ static auto make_test_result(AemCommandHandler& h, AemDu const& header, std::spa
 //
 // Entity Available Tests
 //
+// Milan v1.3 5.4.2.3, ENTITY_AVAILABLE: as IEEE 1722.1-2021 7.4.3.
 TEST(nanoavb_entity_aem, entity_available)
 {
     auto model = create_test_model();
@@ -237,6 +238,7 @@ TEST(nanoavb_entity_commands, read_invalid_descriptor)
     EXPECT_EQ(result.status, AEM_STATUS_NO_SUCH_DESCRIPTOR);
 }
 
+// Milan v1.3 5.4.2.4, READ_DESCRIPTOR: as IEEE 1722.1-2021 7.4.5.
 TEST(nanoavb_entity_commands, read_descriptor_bad_arguments)
 {
     auto model = create_test_model();
@@ -354,6 +356,7 @@ TEST(nanoavb_entity_acquire, mutating_command_blocked_while_acquired_by_other)
 
 // Regression (nano#1): while locked by controller A, a mutating command from
 // controller B must be rejected with ENTITY_LOCKED; the owner A is not blocked.
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: as IEEE 1722.1-2021 7.4.2; a locked entity takes no change from another controller.
 TEST(nanoavb_entity_lock, mutating_command_blocked_while_locked_by_other)
 {
     auto model = create_test_model();
@@ -550,6 +553,7 @@ TEST(nanoavb_entity_acquire, persistent_skips_controller_available)
 //
 // Unsolicited Notification Tests
 //
+// Milan v1.3 5.4.2.21, REGISTER_UNSOLICITED_NOTIFICATION: as IEEE 1722.1-2021 7.4.37.
 TEST(nanoavb_entity_unsolicited, register_success)
 {
     auto model = create_test_model();
@@ -563,6 +567,7 @@ TEST(nanoavb_entity_unsolicited, register_success)
     EXPECT_EQ(handler.unsolicited_registration_count(), 1U);
 }
 
+// Milan v1.3 5.4.2.21, REGISTER_UNSOLICITED_NOTIFICATION: as IEEE 1722.1-2021 7.4.37.
 TEST(nanoavb_entity_unsolicited, register_idempotent)
 {
     auto model = create_test_model();
@@ -577,6 +582,7 @@ TEST(nanoavb_entity_unsolicited, register_idempotent)
     EXPECT_EQ(handler.unsolicited_registration_count(), 1U);
 }
 
+// Milan v1.3 5.4.2.22, DEREGISTER_UNSOLICITED_NOTIFICATION: as IEEE 1722.1-2021 7.4.38.
 TEST(nanoavb_entity_unsolicited, deregister_success)
 {
     auto model = create_test_model();
@@ -594,6 +600,7 @@ TEST(nanoavb_entity_unsolicited, deregister_success)
     EXPECT_EQ(handler.unsolicited_registration_count(), 0U);
 }
 
+// Milan v1.3 5.4.2.21, REGISTER_UNSOLICITED_NOTIFICATION: a controller gone is no longer registered.
 TEST(nanoavb_entity_unsolicited, remove_for_departed_controller)
 {
     auto model = create_test_model();
@@ -617,6 +624,8 @@ TEST(nanoavb_entity_unsolicited, remove_for_departed_controller)
     EXPECT_EQ(handler.unsolicited_registration_count(), 1U);
 }
 
+// Milan v1.3 5.4.2.21, REGISTER_UNSOLICITED_NOTIFICATION: with no room left "it shall return the NO_RESOURCES error
+// code".
 TEST(nanoavb_entity_unsolicited, max_registrations)
 {
     auto model = create_test_model();
@@ -642,6 +651,7 @@ TEST(nanoavb_entity_unsolicited, max_registrations)
 //
 // Lock Entity Tests
 //
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: as IEEE 1722.1-2021 7.4.2.
 TEST(nanoavb_entity_lock, lock_success)
 {
     auto model = create_test_model();
@@ -677,6 +687,7 @@ TEST(nanoavb_entity_lock, lock_success)
     EXPECT_TRUE(handler.is_locked());
 }
 
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: "The PAAD-AE shall support the UNLOCK flag."
 TEST(nanoavb_entity_lock, unlock_success)
 {
     auto model = create_test_model();
@@ -715,6 +726,7 @@ TEST(nanoavb_entity_lock, unlock_success)
     EXPECT_FALSE(handler.is_locked());
 }
 
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: as IEEE 1722.1-2021 7.4.2, whose lock times out.
 TEST(nanoavb_entity_lock, timeout_expiration)
 {
     auto model = create_test_model();
@@ -742,6 +754,7 @@ TEST(nanoavb_entity_lock, timeout_expiration)
     EXPECT_FALSE(handler.is_locked());
 }
 
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: as IEEE 1722.1-2021 7.4.2, whose lock is refreshed by a second lock.
 TEST(nanoavb_entity_lock, refresh_extends_timeout)
 {
     auto model = create_test_model();
@@ -816,6 +829,8 @@ TEST(nanoavb_entity_acquire, acquire_of_a_descriptor_other_than_entity_is_not_su
     EXPECT_EQ(release.status, AEM_STATUS_NOT_SUPPORTED);
 }
 
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: no descriptor but the ENTITY is locked; "NOT_SUPPORTED shall be returned in this
+// case".
 TEST(nanoavb_entity_lock, lock_of_a_descriptor_other_than_entity_is_not_supported)
 {
     auto model = create_test_model();
@@ -898,6 +913,7 @@ TEST(nanoavb_entity_acquire, a_shared_acquisition_is_still_an_acquisition_to_who
     EXPECT_EQ(release_by_owner.status, AEM_STATUS_SUCCESS);
 }
 
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: as IEEE 1722.1-2021 7.4.2.
 TEST(nanoavb_entity_lock, under_a_shared_acquisition_any_controller_may_lock_and_the_lock_is_exclusive)
 {
     AcquiredHandler shared{AemCommandHandler::AcquireMode::shared};
@@ -917,6 +933,7 @@ TEST(nanoavb_entity_lock, under_a_shared_acquisition_any_controller_may_lock_and
     EXPECT_FALSE(shared.handler.is_locked());
 }
 
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: as IEEE 1722.1-2021 7.4.2.
 TEST(nanoavb_entity_lock, only_the_acquirer_may_lock_or_unlock_an_acquired_entity)
 {
     // 7.4.2.2: while acquired, a LOCK_ENTITY from any other controller answers
@@ -950,6 +967,7 @@ TEST(nanoavb_entity_lock, only_the_acquirer_may_lock_or_unlock_an_acquired_entit
     EXPECT_EQ(unlock_refused.response_data()[11], 0x07);
 }
 
+// Milan v1.3 5.4.2.6, GET_CONFIGURATION: as IEEE 1722.1-2021 7.4.8.
 TEST(nanoavb_entity_config, get_configuration)
 {
     auto model = create_test_model();
@@ -997,6 +1015,7 @@ TEST(nanoavb_entity_stubs, set_control_not_implemented)
     EXPECT_EQ(result.status, AEM_STATUS_NOT_IMPLEMENTED);
 }
 
+// Milan v1.3 5.4.2.18, GET_CONTROL: as IEEE 1722.1-2021 7.4.26.
 TEST(nanoavb_entity_stubs, get_control_on_a_control_the_model_lacks_is_no_such_descriptor)
 {
     auto model = create_test_model();  // no CONTROL descriptor at all
@@ -1050,6 +1069,7 @@ static auto get_value_status(uint16_t const command, uint16_t const descriptor_t
     return make_test_result(handler, create_aem_header(command), cmd).status;
 }
 
+// Milan v1.3 5.4.2.18, GET_CONTROL: as IEEE 1722.1-2021 7.4.26.
 TEST(nanoavb_entity_no_such_descriptor, get_control_on_a_missing_control)
 {
     EXPECT_EQ(get_value_status(AEM_COMMAND_GET_CONTROL, DESCRIPTOR_CONTROL, 0), AEM_STATUS_NO_SUCH_DESCRIPTOR);
@@ -1071,6 +1091,7 @@ TEST(nanoavb_entity_no_such_descriptor, get_mixer_on_a_missing_mixer)
     EXPECT_EQ(get_value_status(AEM_COMMAND_GET_MIXER, DESCRIPTOR_MIXER, 0), AEM_STATUS_NO_SUCH_DESCRIPTOR);
 }
 
+// Milan v1.3 5.4.2.16, GET_CLOCK_SOURCE: as IEEE 1722.1-2021 7.4.24.
 TEST(nanoavb_entity_no_such_descriptor, get_clock_source_tells_a_missing_domain_from_an_unserved_one)
 {
     // CLOCK_DOMAIN 1 does not exist; CLOCK_DOMAIN 0 does, and the legacy
@@ -1090,6 +1111,7 @@ static auto get_name_status(uint16_t const descriptor_type, uint16_t const descr
     return make_test_result(handler, create_aem_header(AEM_COMMAND_GET_NAME), cmd).status;
 }
 
+// Milan v1.3 5.4.2.12, GET_NAME: as IEEE 1722.1-2021 7.4.18.
 TEST(nanoavb_entity_no_such_descriptor, get_name_tells_a_missing_descriptor_from_an_unserved_name)
 {
     EXPECT_EQ(get_name_status(DESCRIPTOR_STREAM_INPUT, 3, 0), AEM_STATUS_NO_SUCH_DESCRIPTOR);
@@ -1235,6 +1257,7 @@ TEST(nanoavb_entity_get_stream_info, no_such_descriptor_when_callback_declines)
 //
 // AECP Packet Processing Tests
 //
+// Milan v1.3 5.4.2.4, READ_DESCRIPTOR: as IEEE 1722.1-2021 7.4.5.
 TEST(nanoavb_entity_aecp, process_packet_read_descriptor)
 {
     auto model = create_test_model();
@@ -1429,6 +1452,7 @@ TEST(nanoavb_entity_lock_ctrl, locking_controller_zero_when_unlocked)
     EXPECT_TRUE(handler.locking_controller() == Eui64{});
 }
 
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: as IEEE 1722.1-2021 7.4.2, which names the locking controller.
 TEST(nanoavb_entity_lock_ctrl, locking_controller_returns_locker)
 {
     auto model = create_test_model();
@@ -1443,6 +1467,7 @@ TEST(nanoavb_entity_lock_ctrl, locking_controller_returns_locker)
     EXPECT_TRUE(handler.locking_controller() == ctrl);
 }
 
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: as IEEE 1722.1-2021 7.4.2.
 TEST(nanoavb_entity_lock_ctrl, release_lock_clears_state)
 {
     auto model = create_test_model();
@@ -1458,6 +1483,7 @@ TEST(nanoavb_entity_lock_ctrl, release_lock_clears_state)
     EXPECT_TRUE(handler.locking_controller() == Eui64{});
 }
 
+// Milan v1.3 5.4.2.8, GET_STREAM_FORMAT: for each stream input and output, as IEEE 1722.1-2021 7.4.10.
 TEST(nanoavb_entity_commands, get_stream_format_implemented)
 {
     // Regression: GET_STREAM_FORMAT (0x0009) must be implemented. When the entity
@@ -1476,6 +1502,7 @@ TEST(nanoavb_entity_commands, get_stream_format_implemented)
     EXPECT_EQ(result.response_data()[1], 0x05);                                // echoes descriptor_type = STREAM_INPUT
 }
 
+// Milan v1.3 5.4.2.14, GET_SAMPLING_RATE: for each audio unit, as IEEE 1722.1-2021 7.4.22.
 TEST(nanoavb_entity_commands, get_sampling_rate_implemented)
 {
     // Regression: GET_SAMPLING_RATE (0x0015) must be implemented for the AUDIO_UNIT.
@@ -1569,6 +1596,7 @@ void deregister_controller(AemCommandHandler& handler, Eui64 const& entity_id, E
 
 }  // namespace
 
+// Milan v1.3 5.4.2.22, DEREGISTER_UNSOLICITED_NOTIFICATION: as IEEE 1722.1-2021 7.4.38.
 TEST(nanoavb_entity_unsolicited_notify, a_deregistration_is_told_to_the_others_under_classic_and_to_nobody_under_milan)
 {
     // 1722.1-2021 7.5.2 lists DEREGISTER_UNSOLICITED_NOTIFICATION, so a classic
@@ -2235,6 +2263,7 @@ TEST(nanoavb_entity_notify_cor1, lock_expiry_notifies_unlock)
     EXPECT_EQ(payload.locked_entity_id, Eui64{});
 }
 
+// Milan v1.3 5.4.2.22, DEREGISTER_UNSOLICITED_NOTIFICATION: as IEEE 1722.1-2021 7.4.38.
 TEST(nanoavb_entity_notify_cor1, deregister_notifies_remaining_controllers)
 {
     SetAcceptingHandler app;
@@ -2438,6 +2467,7 @@ auto parse_dynamic_info(std::span<uint8_t const> body) -> std::vector<DynamicInf
 
 }  // namespace
 
+// Milan v1.3 5.4.2.29, GET_DYNAMIC_INFO: as IEEE 1722.1-2021 7.4.76.
 TEST(nanoavb_entity_dynamic_info, packs_fixed_size_gets)
 {
     auto model = create_test_model();
@@ -2480,6 +2510,7 @@ TEST(nanoavb_entity_dynamic_info, packs_fixed_size_gets)
     EXPECT_EQ(entries[2].data[1], 0x05);
 }
 
+// Milan v1.3 5.4.2.29, GET_DYNAMIC_INFO: as IEEE 1722.1-2021 7.4.76.
 TEST(nanoavb_entity_dynamic_info, rejects_variable_size_commands)
 {
     auto model = create_test_model();
@@ -2494,6 +2525,7 @@ TEST(nanoavb_entity_dynamic_info, rejects_variable_size_commands)
     EXPECT_EQ(result.response_data().size(), command.size());  // request echoed, nothing processed
 }
 
+// Milan v1.3 5.4.2.29, GET_DYNAMIC_INFO: as IEEE 1722.1-2021 7.4.76.
 TEST(nanoavb_entity_dynamic_info, rejects_truncated_entry)
 {
     auto model = create_test_model();
@@ -2860,6 +2892,7 @@ TEST(nanoavb_entity_set_response, a_refused_set_answers_the_value_in_force)
     EXPECT_EQ(app.last_get, AEM_COMMAND_GET_CONTROL);
 }
 
+// Milan v1.3 5.4.2.2, LOCK_ENTITY: a locked entity refuses a SET from another controller.
 TEST(nanoavb_entity_set_response, a_set_refused_for_a_lock_answers_the_value_in_force)
 {
     RefusingHandler app;
@@ -2905,6 +2938,7 @@ TEST(nanoavb_entity_set_response, a_set_with_nothing_to_read_back_echoes_the_com
     EXPECT_TRUE(std::equal(set_body.begin(), set_body.end(), result.response_data().begin()));
 }
 
+// Milan v1.3 5.4.2.11, SET_NAME: as IEEE 1722.1-2021 7.4.17.
 TEST(nanoavb_entity_set_response, a_refused_set_name_answers_the_name_in_force)
 {
     NamedHandler app;
@@ -3192,6 +3226,7 @@ TEST(nanoavb_entity_profile, the_requesting_controller_is_left_out_of_the_fan_ou
 // unsolicited notification (7.5.2).
 //
 
+// Milan v1.3 5.4.2.23, GET_AVB_INFO: as IEEE 1722.1-2021 7.4.40.
 TEST(nanoavb_entity_avb_info, not_implemented_without_callback)
 {
     auto model = create_test_model();
@@ -3200,6 +3235,7 @@ TEST(nanoavb_entity_avb_info, not_implemented_without_callback)
     EXPECT_EQ(make_test_result(handler, create_aem_header(AEM_COMMAND_GET_AVB_INFO), request).status, AEM_STATUS_NOT_IMPLEMENTED);
 }
 
+// Milan v1.3 5.4.2.23, GET_AVB_INFO: as IEEE 1722.1-2021 7.4.40.
 TEST(nanoavb_entity_avb_info, response_carries_state_and_msrp_mappings)
 {
     auto model = create_test_model();
@@ -3243,6 +3279,7 @@ TEST(nanoavb_entity_avb_info, response_carries_state_and_msrp_mappings)
     EXPECT_EQ(make_test_result(handler, create_aem_header(AEM_COMMAND_GET_AVB_INFO), other).status, AEM_STATUS_NO_SUCH_DESCRIPTOR);
 }
 
+// Milan v1.3 5.4.2.23, GET_AVB_INFO: as IEEE 1722.1-2021 7.4.40, a change notified.
 TEST(nanoavb_entity_avb_info, notify_pushes_unsolicited_get_avb_info)
 {
     SetAcceptingHandler app;
@@ -3703,6 +3740,7 @@ TEST(nanoavb_entity_mvu, a_bind_stream_reaches_its_sink_as_the_acmp_command_and_
     EXPECT_EQ(mvu_body_of(sends[0]).size(), MvuBindStream::LENGTH);
 }
 
+// Milan v1.3 5.4.4.7, UNBIND_STREAM: the response carries the command's descriptor_type and descriptor_index.
 TEST(nanoavb_entity_mvu, an_unbind_stream_reaches_its_sink_and_answers_with_the_stream_input)
 {
     auto model = create_test_model();
@@ -3730,6 +3768,7 @@ TEST(nanoavb_entity_mvu, an_unbind_stream_reaches_its_sink_and_answers_with_the_
     EXPECT_TRUE(std::ranges::equal(mvu_body_of(sends[0]), expected));
 }
 
+// Milan v1.3 5.4.4.7, UNBIND_STREAM: the sink's refusal is the status.
 TEST(nanoavb_entity_mvu, a_sinks_refusal_of_a_bind_or_unbind_becomes_the_mvu_status)
 {
     // Tables 5.28, 5.33 and 5.39: what ACMP calls LISTENER_UNKNOWN_ID and
@@ -3761,6 +3800,7 @@ TEST(nanoavb_entity_mvu, a_sinks_refusal_of_a_bind_or_unbind_becomes_the_mvu_sta
     EXPECT_EQ(mvu_body_of(sends[2]).size(), MvuStreamInput::LENGTH);
 }
 
+// Milan v1.3 5.4.4.7, UNBIND_STREAM: refused ENTITY_LOCKED for a controller that does not hold the lock.
 TEST(nanoavb_entity_mvu, a_bind_or_unbind_the_handler_can_refuse_never_reaches_a_sink)
 {
     auto model = create_test_model();
@@ -3997,6 +4037,7 @@ TEST(nanoavb_entity_registered_controllers, re_registration_from_a_new_mac_start
     EXPECT_TRUE((unsolicited_sequence_ids(sends, AEM_COMMAND_SET_CONTROL, kMacA) == std::vector<uint16_t>{0, 1}));
 }
 
+// Milan v1.3 5.4.3.2: the MVU sequence counter "shall be independent from AECP AEM sequence_id field".
 TEST(nanoavb_entity_registered_controllers, mvu_sequence_ids_are_per_controller_and_apart_from_the_aem_ones)
 {
     SetAcceptingHandler app;
@@ -4231,6 +4272,7 @@ TEST(nanoavb_entity_mvu_notify, a_bind_stream_that_changes_nothing_is_answered_a
     EXPECT_TRUE((e.told(MVU_COMMAND_BIND_STREAM, kMacB) == std::vector<uint16_t>{1}));
 }
 
+// Milan v1.3 5.4.4.7, UNBIND_STREAM: notified when it changed something (Table 5.21).
 TEST(nanoavb_entity_mvu_notify, an_unbind_stream_is_told_when_the_input_was_bound)
 {
     NotifiedEntity e;
@@ -4255,6 +4297,7 @@ TEST(nanoavb_entity_mvu_notify, an_unbind_stream_is_told_when_the_input_was_boun
     EXPECT_EQ(mvu_body_of(e.sends[1]).size(), MvuStreamInput::LENGTH);
 }
 
+// Milan v1.3 5.4.4.7, UNBIND_STREAM: a refusal is not notified.
 TEST(nanoavb_entity_mvu_notify, a_bind_or_unbind_that_is_refused_is_not_told)
 {
     NotifiedEntity e;
@@ -4350,6 +4393,8 @@ void answer_controller_available(
 
 }  // namespace
 
+// Milan v1.3 5.4.2.21: "If a controller does not reply, the PAAD-AE shall deregister it and send an unsolicited
+// DEREGISTER_UNSOLICITED_NOTIFICATION to this controller only."
 TEST(nanoavb_entity_controller_monitor, a_silent_controller_is_deregistered_after_the_retry)
 {
     SetAcceptingHandler app;
@@ -4938,6 +4983,7 @@ void serve_as_path(AemCommandHandler& handler, AsPath const& path)
 
 }  // namespace
 
+// Milan v1.3 5.4.2.24, GET_AS_PATH: as IEEE 1722.1-2021 7.4.41.
 TEST(nanoavb_entity_get_as_path, not_implemented_without_a_callback)
 {
     SetAcceptingHandler app;
@@ -4951,6 +4997,7 @@ TEST(nanoavb_entity_get_as_path, not_implemented_without_a_callback)
     EXPECT_EQ(sends.size(), size_t{1});
 }
 
+// Milan v1.3 5.4.2.24, GET_AS_PATH: as IEEE 1722.1-2021 7.4.41.
 TEST(nanoavb_entity_get_as_path, the_path_is_answered_grandmaster_first)
 {
     SetAcceptingHandler app;
@@ -4969,6 +5016,7 @@ TEST(nanoavb_entity_get_as_path, the_path_is_answered_grandmaster_first)
     EXPECT_TRUE(path_in(body_of(sends.back())) == (std::vector<Eui64>{kPathGm, kPathBridge}));
 }
 
+// Milan v1.3 5.4.2.24, GET_AS_PATH: as IEEE 1722.1-2021 7.4.41.
 TEST(nanoavb_entity_get_as_path, another_interface_or_a_short_command_is_refused)
 {
     SetAcceptingHandler app;
@@ -4985,6 +5033,7 @@ TEST(nanoavb_entity_get_as_path, another_interface_or_a_short_command_is_refused
     EXPECT_EQ(header_of(sends.back()).status(), AEM_STATUS_BAD_ARGUMENTS);
 }
 
+// Milan v1.3 5.4.2.24, GET_AS_PATH: as IEEE 1722.1-2021 7.4.41, a change notified.
 TEST(nanoavb_entity_get_as_path, a_changed_path_is_notified_to_every_registered_controller)
 {
     SetAcceptingHandler app;
@@ -5068,6 +5117,7 @@ auto transit_time_of(AemCommandHandler& handler, uint16_t const index) -> uint64
 
 }  // namespace
 
+// Milan v1.3 5.4.2.31, GET_MAX_TRANSIT_TIME: on STREAM_OUTPUT descriptors, as IEEE 1722.1-2021 7.4.78.
 TEST(nanoavb_entity_max_transit_time, not_implemented_without_the_hooks)
 {
     SetAcceptingHandler app;
@@ -5181,6 +5231,7 @@ TEST(nanoavb_entity_max_transit_time, a_refused_set_answers_the_time_in_force)
     EXPECT_EQ(store.offsets[0], 2'000'000U);
 }
 
+// Milan v1.3 5.4.2.31, GET_MAX_TRANSIT_TIME: "on STREAM_OUTPUT descriptors".
 TEST(nanoavb_entity_max_transit_time, only_a_talkers_stream_output_has_one)
 {
     SetAcceptingHandler app;
@@ -5285,6 +5336,7 @@ struct McrEntity
 
 }  // namespace
 
+// Milan v1.3 7.6.1.1: the Default Media Clock Reference Priority of Table 7.3.
 TEST(nanoavb_entity_mvu_mcr, get_answers_the_defaults_for_a_clock_domain_the_model_has)
 {
     McrEntity e;
@@ -5326,6 +5378,7 @@ TEST(nanoavb_entity_mvu_mcr, a_set_that_changes_a_setting_tells_the_entity_which
     EXPECT_EQ(told.size(), size_t{1});
 }
 
+// Milan v1.3 7.6.1.2: the User Media Clock Reference Priority a controller sets is kept (and 5.4.4.4).
 TEST(nanoavb_entity_mvu_mcr, saved_settings_are_put_back_without_a_notification_or_a_hook)
 {
     McrEntity e;
@@ -5356,6 +5409,7 @@ TEST(nanoavb_entity_mvu_mcr, saved_settings_are_put_back_without_a_notification_
     EXPECT_TRUE(e.handler.media_clock_reference_info(0).media_clock_domain_name.as_string_view() == "Pit");
 }
 
+// Milan v1.3 7.6.1.2: the User Media Clock Reference Priority is set by a controller (5.4.4.4).
 TEST(nanoavb_entity_mvu_mcr, a_set_applies_the_fields_its_flags_mark_and_notifies_the_others_after_it)
 {
     McrEntity e;
@@ -5638,6 +5692,8 @@ TEST(nanoavb_entity_mvu_mcr, a_configuration_switch_resets_the_settings)
     EXPECT_EQ(info.media_clock_domain_name.as_string_view(), MVU_DEFAULT_MEDIA_CLOCK_DOMAIN_NAME);
 }
 
+// Milan v1.3 7.6.1.1 and 7.6.1.2: the vendor's Default Media Clock Reference Priority, and the user's that follows it
+// until a controller sets one.
 TEST(nanoavb_entity_mvu_mcr, the_user_priority_follows_the_default_until_a_controller_sets_one)
 {
     McrEntity e;

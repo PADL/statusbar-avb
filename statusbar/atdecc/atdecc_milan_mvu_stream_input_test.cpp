@@ -74,6 +74,7 @@ TEST(milan_mvu_stream_input, streaming_wait_is_the_one_flag_a_bind_stream_carrie
     EXPECT_EQ(milan_bind_command_from_mvu(head, bind_data(0xFFFF)).flags.get(), acmp_flags::STREAMING_WAIT);
 }
 
+// Milan v1.3 5.4.4.7, UNBIND_STREAM: does what an ACMP UNBIND_RX_COMMAND does (5.5).
 TEST(milan_mvu_stream_input, an_unbind_stream_is_the_unbind_rx_command)
 {
     MvuStreamInput unbind{};

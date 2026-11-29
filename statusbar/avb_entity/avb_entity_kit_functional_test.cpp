@@ -283,6 +283,8 @@ TEST(avb_entity_kit_domain, a_link_up_returns_to_the_configured_domain)
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
 }
 
+// Milan v1.3 4.3.5.1: "A PAAD shall implement Multicast Address Allocation Protocol (MAAP) as defined by [AVTP, Annex
+// B]."
 TEST(avb_entity_kit_maap, a_maap_kit_is_stopped_started_and_bounced_without_a_port_left_behind)
 {
     // The interface does not exist, so the MAAP socket never opens and the
@@ -379,6 +381,8 @@ TEST(avb_entity_kit_maap, a_link_up_while_the_link_is_up_is_a_repeat_and_a_resta
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{8}}));
 }
 
+// Milan v1.3 5.6.1: "A talker shall start ADP only when it is ready to accept AECP commands and probe requests from a
+// listener"; and 4.3.5.1: its output streams use addresses MAAP allocated.
 TEST(avb_entity_kit_maap, the_first_entity_available_waits_for_the_talker_addresses)
 {
     // A Milan listener that hears ENTITY_AVAILABLE while the block is still
@@ -420,6 +424,7 @@ TEST(avb_entity_kit_maap, the_first_entity_available_waits_for_the_talker_addres
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{9}}));
 }
 
+// Milan v1.3 5.6.1: ADP starts when the talker is ready, here at once.
 TEST(avb_entity_kit_maap, without_a_maap_socket_adp_starts_at_link_up_as_before)
 {
     // The fixture's interface does not exist, so the acquirer falls back to

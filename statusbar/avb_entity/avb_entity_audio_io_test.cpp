@@ -538,6 +538,7 @@ TEST(audio_io_acmp, connect_rx_full_handshake_connects_sink)
 // avb_entity_crf_clock_recovery_test.
 //
 
+// Milan v1.3 5.4.2.15, SET_CLOCK_SOURCE: as IEEE 1722.1-2021 7.4.23, the source chosen put in force.
 TEST(audio_io_clocking, set_clock_source_switches_active_rate_source)
 {
     auto blob = load_file(entity_audio_bin_path());
