@@ -114,6 +114,18 @@ struct RegisteredTalker
     Eui64 failure_bridge_id{};
 };
 
+/// What MSRP has of one of this port's talker streams: whether its Talker
+/// attribute is on the wire, and the Listener attribute a peer registers for
+/// the stream, if any. Milan v1.3 Table 5.9 makes a stream output's flags of
+/// the two.
+struct TalkerRegistration
+{
+    bool declared{false};
+    std::optional<statusbar::srp::msrp::ListenerDeclaration> listener{};
+
+    auto operator==(TalkerRegistration const&) const noexcept -> bool = default;
+};
+
 /// The one Talker attribute a listener stream follows: the destination
 /// address and VLAN a Milan sink was given by its talker's PROBE_TX_RESPONSE
 /// (Milan v1.3 5.3.8.8, 5.3.8.9). A listener stream without one follows any
@@ -852,6 +864,20 @@ class MsrpHandler
         return talker != nullptr && talker_is_declared(talker->state) && listener != nullptr &&
             listener->operation == statusbar::srp::msrp::Operation::Register && listener->registrar_is_registered() &&
             listener->substate == statusbar::srp::msrp::ListenerDeclaration::AskingFailed;
+    }
+
+    /// The declaration and registration state of this port's talker stream
+    /// @p stream_id (TalkerRegistration); neither, for a stream that is not
+    /// one of this port's.
+    [[nodiscard]] auto talker_registration(StreamId const& stream_id) const noexcept -> TalkerRegistration
+    {
+        auto const* talker = get_talker_stream(stream_id);
+        auto const* listener = participant_.find_listener(stream_id);
+        bool const registered = talker != nullptr && listener != nullptr &&
+            listener->operation == statusbar::srp::msrp::Operation::Register && listener->registrar_is_registered();
+        return TalkerRegistration{
+            .declared = talker != nullptr && talker_is_declared(talker->state),
+            .listener = registered ? std::optional{listener->substate} : std::nullopt};
     }
 
     /// True when the talker's Advertise is registered from the wire and no

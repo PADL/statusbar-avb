@@ -2790,12 +2790,16 @@ auto stream_info_of(StreamOf const stream) -> atdecc::aem::AemStreamInfoPayload
     return info;
 }
 
-/// A controller registered for a kit's notifications: the GET_STREAM_INFO ones it is sent for stream inputs.
+/// A controller registered for a kit's notifications: the GET_STREAM_INFO ones it is sent for
+/// the streams of one descriptor type, the stream inputs unless told otherwise.
 struct StreamInfoWatcher
 {
     std::vector<atdecc::aem::AemStreamInfoPayload> notified{};
+    uint16_t type{atdecc::aem::DESCRIPTOR_STREAM_INPUT};
 
-    explicit StreamInfoWatcher(KitUnderTest& kit, Eui64 const& entity = LISTENER_ID)
+    explicit StreamInfoWatcher(
+        KitUnderTest& kit, Eui64 const& entity = LISTENER_ID, uint16_t const of_type = atdecc::aem::DESCRIPTOR_STREAM_INPUT)
+        : type{of_type}
     {
         auto& aem = kit->host().components().aem_handler;
         aem.set_send_response([this](Eui48 const&, std::span<uint8_t const> const frame) {
@@ -2822,7 +2826,7 @@ struct StreamInfoWatcher
         }
         atdecc::aem::AemStreamInfoPayload body{};
         span_load(body, frame.subspan(atdecc::AemDu::LENGTH).first(atdecc::aem::AemStreamInfoPayload::LENGTH));
-        if (body.descriptor_type.get() == atdecc::aem::DESCRIPTOR_STREAM_INPUT) {
+        if (body.descriptor_type.get() == type) {
             notified.push_back(body);
         }
     }
@@ -2954,6 +2958,133 @@ TEST(avb_entity_kit_stream_info, a_format_change_alone_is_not_told_as_stream_inf
     classic.run(2 * ROUNDS_PER_SECOND);
     end_cycle(classic);
     EXPECT_TRUE(watcher.notified.empty());
+}
+
+//
+// GET_STREAM_INFO of a stream output - Milan v1.3 5.4.2.10.2, Table 5.9, Table 5.20
+//
+
+namespace {
+
+/// What Table 5.9 marks valid for a stream output at any time: its id, address, VLAN and latency.
+constexpr uint32_t OUTPUT_KNOWN =
+    info_flag::STREAM_ID_VALID | info_flag::STREAM_DEST_MAC_VALID | info_flag::STREAM_VLAN_ID_VALID | info_flag::MSRP_ACC_LAT_VALID;
+
+/// The AAF output of the talker kit of a pair, with the pair's bind aimed at it.
+auto aaf_output_of(KitPair& pair) -> StreamOf
+{
+    (void)aaf_input_of(pair);
+    return StreamOf{.kit = pair.talker, .index = pair.source, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
+}
+
+/// The controller unbinds the pair's input.
+void unbind(KitPair& pair)
+{
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
+}
+
+/// The talker kit's cycle ends at the pair's time.
+void end_talker_cycle(KitPair& pair)
+{
+    pair.talker->end_cycle(ns_of(pair.now));
+}
+
+}  // namespace
+
+TEST(avb_entity_kit_stream_info, a_milan_stream_output_reads_as_table_5_9_has_it_from_undeclared_to_connected)
+{
+    KitPair pair{"milan13"};
+    auto const output = aaf_output_of(pair);
+    auto const source = pair.talker->host().components().talker_stream(pair.source);
+    auto const declared = pair.talker->make_talker_srp_info(pair.talker.talker_specs()[pair.source]);
+
+    // No listener wants the stream, so nothing is declared (4.3.3.1). The stream's own
+    // parameters are known all the same, and the latency it will declare.
+    auto info = stream_info_of(output);
+    EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN);
+    EXPECT_EQ(info.stream_id, source->stream_id);
+    EXPECT_EQ(info.stream_dest_mac, source->stream_dest_mac);
+    EXPECT_EQ(info.stream_vlan_id.get(), source->stream_vlan_id);
+    EXPECT_EQ(info.msrp_accumulated_latency.get(), declared.accumulated_latency);
+
+    // A listener probed: the Talker Advertise is declared, and no Listener attribute registered yet.
+    pair.bind();
+    info = stream_info_of(output);
+    EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN | info_flag::NOT_REGISTERING_SRP);
+
+    // MSRP runs: the listener's Listener Ready is registered.
+    pair.run(2 * ROUNDS_PER_SECOND);
+    info = stream_info_of(output);
+    EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN | info_flag::CONNECTED);
+    EXPECT_EQ(info.msrp_accumulated_latency.get(), declared.accumulated_latency);
+    // The entity declares no Talker Failed: no failure is ever marked valid.
+    EXPECT_EQ(info.msrp_failure_code.get(), 0);
+    EXPECT_EQ(info.msrp_failure_bridge_id, Eui64{});
+
+    // Unbound: the Listener attribute goes, the Talker Advertise stays while the probe is recent.
+    unbind(pair);
+    pair.run(ROUNDS_PER_SECOND);
+    EXPECT_EQ(stream_info_of(output).flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN | info_flag::NOT_REGISTERING_SRP);
+
+    // Fifteen seconds after the last probe nobody wants the stream: nothing is declared.
+    pair.run(16 * ROUNDS_PER_SECOND);
+    EXPECT_EQ(stream_info_of(output).flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN);
+}
+
+TEST(avb_entity_kit_stream_info, each_change_of_a_milan_stream_output_is_told_once_at_the_end_of_its_cycle)
+{
+    KitPair pair{"milan13"};
+    auto const output = aaf_output_of(pair);
+    StreamInfoWatcher watcher{pair.talker, TALKER_ID, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
+    end_talker_cycle(pair);  // the first look only looks
+    end_talker_cycle(pair);
+    EXPECT_TRUE(watcher.notified.empty());
+
+    // Table 5.20, "MSRP Talker attribute declaration state (Stream Output only)".
+    pair.bind();
+    EXPECT_TRUE(watcher.notified.empty());
+    end_talker_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 1U);
+    EXPECT_EQ(watcher.notified.back().descriptor_index.get(), output.index);
+    EXPECT_EQ(watcher.last_flags(), OUTPUT_KNOWN | info_flag::NOT_REGISTERING_SRP);
+    end_talker_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 1U);
+
+    // "MSRP Listener attribute registration state (Stream Output only)".
+    pair.run(2 * ROUNDS_PER_SECOND);
+    end_talker_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 2U);
+    EXPECT_EQ(watcher.last_flags(), OUTPUT_KNOWN | info_flag::CONNECTED);
+
+    // The Listener attribute withdrawn, then the declaration: one notification each.
+    unbind(pair);
+    pair.run(ROUNDS_PER_SECOND);
+    end_talker_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 3U);
+    EXPECT_EQ(watcher.last_flags(), OUTPUT_KNOWN | info_flag::NOT_REGISTERING_SRP);
+    pair.run(16 * ROUNDS_PER_SECOND);
+    end_talker_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 4U);
+    EXPECT_EQ(watcher.last_flags(), OUTPUT_KNOWN);
+    end_talker_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 4U);
+}
+
+TEST(avb_entity_kit_stream_info, a_classic_stream_output_keeps_its_ieee_flags_and_tells_nothing_at_the_end_of_a_cycle)
+{
+    KitPair pair{"classic"};
+    auto const output = aaf_output_of(pair);
+    StreamInfoWatcher watcher{pair.talker, TALKER_ID, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
+    end_talker_cycle(pair);
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    end_talker_cycle(pair);
+    EXPECT_TRUE(watcher.notified.empty());
+    // IEEE 1722.1-2021 Table 7-145: CONNECTED is the ACMP connection, and no flag is made of MSRP.
+    uint32_t const flags = stream_info_of(output).flags.get();
+    EXPECT_EQ(flags, info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN | info_flag::CONNECTED);
+    EXPECT_EQ(stream_info_of(output).msrp_accumulated_latency.get(), pair.talker->presentation_offset_ns(output.index));
 }
 
 //

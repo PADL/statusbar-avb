@@ -121,6 +121,77 @@ inline void copy_talker_identity(TalkerStream const& stream, uint64_t const late
     return true;
 }
 
+/// What Milan v1.3 Table 5.9 reads of a stream output: whether its Talker Advertise is declared,
+/// the matching Listener attribute the port registers for the stream, if any, and the
+/// AccumulatedLatency it declares. The entity declares no Talker Failed, so the table's
+/// MSRP_FAILURE_VALID stays clear and its two fields zero.
+struct MilanSourceStreamInfo
+{
+    bool declared{false};
+    std::optional<srp::msrp::ListenerDeclaration> listener{};
+    uint32_t accumulated_latency{0};
+
+    /// "Registering a matching Listener Ready or Listener Ready Failed attribute".
+    [[nodiscard]] constexpr auto listener_ready() const noexcept -> bool
+    {
+        return listener == srp::msrp::ListenerDeclaration::Ready || listener == srp::msrp::ListenerDeclaration::ReadyFailed;
+    }
+    /// "Registering a matching Listener Asking Failed attribute".
+    [[nodiscard]] constexpr auto listener_asking_failed() const noexcept -> bool
+    {
+        return listener == srp::msrp::ListenerDeclaration::AskingFailed;
+    }
+};
+
+/// The one flag Table 5.9 makes of MSRP for a stream output whose Talker Advertise is declared:
+/// CONNECTED while a matching Listener Ready or Listener Ready Failed is registered,
+/// SRP_REGISTRATION_FAILED while a Listener Asking Failed is, NOT_REGISTERING_SRP while no
+/// Listener attribute is. None while nothing is declared.
+[[nodiscard]] constexpr auto milan_source_registration_flags(MilanSourceStreamInfo const& source) noexcept -> uint32_t
+{
+    namespace stream_info_flags = atdecc::aem::stream_info_flags;
+    if (!source.declared) {
+        return 0;
+    }
+    if (source.listener_ready()) {
+        return stream_info_flags::CONNECTED;
+    }
+    return source.listener_asking_failed() ? stream_info_flags::SRP_REGISTRATION_FAILED : stream_info_flags::NOT_REGISTERING_SRP;
+}
+
+/// Every flag of Table 5.9 but STREAM_FORMAT_VALID. The stream's id, address and VLAN are marked
+/// valid always: the table asks for it while the Talker attribute is declared and "does not
+/// define the validity" otherwise, and a stream output knows the three before it declares. The
+/// accumulated latency "shall always contain valid information". FAST_CONNECT, SAVED_STATE and
+/// STREAMING_WAIT are "always set to 0".
+[[nodiscard]] constexpr auto milan_source_stream_info_flags(MilanSourceStreamInfo const& source) noexcept -> uint32_t
+{
+    namespace stream_info_flags = atdecc::aem::stream_info_flags;
+    return stream_info_flags::STREAM_ID_VALID | stream_info_flags::STREAM_DEST_MAC_VALID | stream_info_flags::STREAM_VLAN_ID_VALID |
+        stream_info_flags::MSRP_ACC_LAT_VALID | milan_source_registration_flags(source);
+}
+
+/// As fill_talker_stream_info() above, with @p milan the output as Milan v1.3 Table 5.9 reads it,
+/// for an entity whose connection management is Milan's: the flags are then the table's and the
+/// latency the one @p milan has, whatever @p latency_field and @p stopped say. nullopt for an
+/// IEEE 1722.1 talker: exactly as above.
+[[nodiscard]] inline auto fill_talker_stream_info(
+    AvbEntityHost const& host,
+    uint16_t const descriptor_index,
+    uint64_t const latency_field,
+    bool const stopped,
+    std::optional<MilanSourceStreamInfo> const& milan,
+    atdecc::aem::AemStreamInfoPayload& out) -> bool
+{
+    bool const filled = fill_talker_stream_info(host, descriptor_index, latency_field, stopped, out);
+    if (filled && milan.has_value()) {
+        uint32_t const format = out.flags.get() & atdecc::aem::stream_info_flags::STREAM_FORMAT_VALID;
+        out.msrp_accumulated_latency = ieee::quadlet_t{milan->accumulated_latency};
+        out.flags = ieee::quadlet_t{format | milan_source_stream_info_flags(*milan)};
+    }
+    return filled;
+}
+
 /// A connected sink knows the talker's stream identity: copy it into @p out
 /// and return the Table 7-145 flags it validates (none while unconnected).
 template <typename ListenerSink>

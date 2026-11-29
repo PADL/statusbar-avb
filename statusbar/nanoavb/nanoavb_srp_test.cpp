@@ -1963,6 +1963,42 @@ TEST(nanoavb_srp_msrp, a_declared_talker_with_a_listener_asking_failed_registere
     EXPECT_FALSE(link.talker.talker_listener_asking_failed(link.sid));
 }
 
+// The rows of Milan v1.3 Table 5.9: what a stream output's GET_STREAM_INFO
+// makes of its Talker attribute and the Listener attribute registered for it.
+TEST(nanoavb_srp_msrp, a_talker_stream_reports_its_declaration_and_the_listener_attribute_registered)
+{
+    using statusbar::srp::msrp::ListenerDeclaration;
+    TalkerLink link{};
+    (void)link.talker.talker_advertise(link.info(), link.now);
+    EXPECT_TRUE(link.talker.talker_registration(link.sid) == TalkerRegistration{});  // waiting for a listener
+
+    link.talker.note_talker_probe(link.sid, link.now);
+    link.run(ROUNDS_PER_SECOND);
+    EXPECT_TRUE(link.talker.talker_registration(link.sid) == TalkerRegistration{.declared = true});
+
+    for (auto const declaration :
+         {ListenerDeclaration::AskingFailed, ListenerDeclaration::Ready, ListenerDeclaration::ReadyFailed}) {
+        EXPECT_TRUE(link.bridge.declare_listener(link.sid, declaration, link.now).has_value());
+        link.run(ROUNDS_PER_SECOND);
+        EXPECT_TRUE(link.talker.talker_registration(link.sid) == (TalkerRegistration{.declared = true, .listener = declaration}));
+    }
+
+    // The Listener attribute withdrawn: once its registration has run out, none is reported.
+    EXPECT_TRUE(link.bridge.withdraw_listener(link.sid, link.now).has_value());
+    link.run(8 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(!link.talker.talker_registration(link.sid).listener.has_value());
+}
+
+TEST(nanoavb_srp_msrp, a_stream_that_is_not_this_ports_talker_stream_reports_nothing)
+{
+    using statusbar::srp::msrp::ListenerDeclaration;
+    TalkerLink link{};
+    statusbar::tsn::StreamId const other{Eui48{0x00, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e}, 7};
+    EXPECT_TRUE(link.bridge.declare_listener(other, ListenerDeclaration::Ready, link.now).has_value());
+    link.run(ROUNDS_PER_SECOND);
+    EXPECT_TRUE(link.talker.talker_registration(other) == TalkerRegistration{});
+}
+
 //
 // Test Runner
 //

@@ -136,6 +136,63 @@ TEST(milan_sink_stream_info, a_registered_talker_failed_gives_the_latency_the_br
     EXPECT_EQ(info.stream_id, STREAM);
 }
 
+//
+// A stream output - Milan v1.3 Table 5.9
+//
+
+namespace {
+
+using srp::msrp::ListenerDeclaration;
+
+/// What the table marks valid for a stream output at any time.
+constexpr uint32_t KNOWN =
+    flag::STREAM_ID_VALID | flag::STREAM_DEST_MAC_VALID | flag::STREAM_VLAN_ID_VALID | flag::MSRP_ACC_LAT_VALID;
+
+}  // namespace
+
+TEST(milan_source_stream_info, an_output_that_declares_nothing_marks_only_what_it_always_knows)
+{
+    EXPECT_EQ(milan_source_stream_info_flags(MilanSourceStreamInfo{}), KNOWN);
+    // A Listener attribute registered for a stream that is not declared makes no flag: each of
+    // the three is of a stream output "declaring a Talker Advertise".
+    EXPECT_EQ(milan_source_stream_info_flags(MilanSourceStreamInfo{.listener = ListenerDeclaration::Ready}), KNOWN);
+    EXPECT_EQ(milan_source_stream_info_flags(MilanSourceStreamInfo{.listener = ListenerDeclaration::AskingFailed}), KNOWN);
+}
+
+TEST(milan_source_stream_info, a_declared_output_with_no_listener_attribute_is_not_registering)
+{
+    EXPECT_EQ(milan_source_stream_info_flags(MilanSourceStreamInfo{.declared = true}), KNOWN | flag::NOT_REGISTERING_SRP);
+    // A registration that carries no declaration is no Listener attribute.
+    EXPECT_EQ(
+        milan_source_stream_info_flags(MilanSourceStreamInfo{.declared = true, .listener = ListenerDeclaration::Ignore}),
+        KNOWN | flag::NOT_REGISTERING_SRP);
+}
+
+TEST(milan_source_stream_info, a_listener_ready_or_ready_failed_connects_a_declared_output)
+{
+    EXPECT_EQ(
+        milan_source_stream_info_flags(MilanSourceStreamInfo{.declared = true, .listener = ListenerDeclaration::Ready}),
+        KNOWN | flag::CONNECTED);
+    EXPECT_EQ(
+        milan_source_stream_info_flags(MilanSourceStreamInfo{.declared = true, .listener = ListenerDeclaration::ReadyFailed}),
+        KNOWN | flag::CONNECTED);
+}
+
+TEST(milan_source_stream_info, a_listener_asking_failed_is_a_failed_registration)
+{
+    EXPECT_EQ(
+        milan_source_stream_info_flags(MilanSourceStreamInfo{.declared = true, .listener = ListenerDeclaration::AskingFailed}),
+        KNOWN | flag::SRP_REGISTRATION_FAILED);
+}
+
+TEST(milan_source_stream_info, the_three_flags_table_5_9_keeps_at_zero_are_never_set)
+{
+    for (auto const listener : {ListenerDeclaration::Ignore, ListenerDeclaration::AskingFailed, ListenerDeclaration::Ready}) {
+        uint32_t const flags = milan_source_stream_info_flags(MilanSourceStreamInfo{.declared = true, .listener = listener});
+        EXPECT_EQ(flags & (flag::FAST_CONNECT | flag::SAVED_STATE | flag::STREAMING_WAIT | flag::MSRP_FAILURE_VALID), 0U);
+    }
+}
+
 TEST(milan_sink_stream_info, the_flags_have_the_values_of_table_5_8)
 {
     EXPECT_EQ(flag::FAST_CONNECT, 0x00000002U);

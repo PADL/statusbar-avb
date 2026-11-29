@@ -494,6 +494,23 @@ class AvbEntityKit
     void tell_changed_input_info();
     /// tell_changed_input_info() for stream input @p index.
     void tell_input_info_if_changed(uint16_t index);
+    /// The same for the stream outputs (Milan v1.3 Table 5.20: the declaration state of the Talker
+    /// attribute, the registration state of the Listener attribute, the stream's id, address and
+    /// VLAN). The first call only looks; nothing is done for an entity whose connection management
+    /// is not Milan's.
+    void tell_changed_output_info();
+    /// tell_changed_input_info(), then tell_changed_output_info(): end_cycle() calls it.
+    void tell_changed_stream_info();
+    /// A GET_STREAM_INFO notification for stream @p index of descriptor @p type when what
+    /// told_stream_info() finds is not @p told, which then takes it; none while @p told is unset.
+    void tell_stream_info_if_changed(uint16_t type, uint16_t index, std::optional<atdecc::aem::AemStreamInfoPayload>& told);
+    /// The GET_STREAM_INFO answer of stream @p index of descriptor @p type without the format,
+    /// which SET_STREAM_FORMAT notifies for itself; nullopt for a stream the entity has not.
+    [[nodiscard]] auto told_stream_info(uint16_t type, uint16_t index) -> std::optional<atdecc::aem::AemStreamInfoPayload>;
+    /// Stream output @p index as Milan v1.3 Table 5.9 reads it, from MSRP's state for its stream;
+    /// nullopt for an entity whose connection management is not Milan's, or an index that is no
+    /// stream output.
+    [[nodiscard]] auto milan_source_stream_info(uint16_t index) const -> std::optional<MilanSourceStreamInfo>;
     /// What tell_changed_input_info() compares for stream input @p index: its GET_STREAM_INFO
     /// answer without the format, which SET_STREAM_FORMAT notifies for itself.
     [[nodiscard]] auto told_input_info(uint16_t index) -> std::optional<atdecc::aem::AemStreamInfoPayload>;
@@ -855,9 +872,6 @@ class AvbEntityKit
     std::optional<int64_t> realtime_told_ns_{};
     /// The link's speed last told (tell_link_speed), in Mbit/s; unset when told none.
     std::optional<uint32_t> link_mbps_told_{};
-    /// msrp_accumulated_latency in the GET_STREAM_INFO response of stream output @p idx: the
-    /// AccumulatedLatency declared under the Milan profile, the presentation offset otherwise.
-    [[nodiscard]] auto output_latency_field(uint16_t idx) const noexcept -> uint32_t;
     /// The TSpec frame size stream output @p spec is declared with.
     [[nodiscard]] auto talker_max_frame_size(StreamSpec const& spec) const noexcept -> uint16_t;
 
@@ -893,6 +907,8 @@ class AvbEntityKit
     std::array<bool, MAX_ENTITY_STREAMS> output_counters_changed_{};
     /// Each stream input as tell_changed_input_info() last found it; unset before its first look.
     std::array<std::optional<atdecc::aem::AemStreamInfoPayload>, MAX_ENTITY_STREAMS> input_info_told_{};
+    /// Each stream output as tell_changed_output_info() last found it; unset before its first look.
+    std::array<std::optional<atdecc::aem::AemStreamInfoPayload>, MAX_ENTITY_STREAMS> output_info_told_{};
     /// Each Milan stream input's bound state as last followed (follow_input_bound).
     std::array<bool, MAX_ENTITY_STREAMS> input_bound_{};
     /// Each stream output's Milan counters, by observation interval (reactor thread).

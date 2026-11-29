@@ -433,12 +433,23 @@ void AvbEntityKit::notify_input_info(uint16_t const index)
 
 auto AvbEntityKit::told_input_info(uint16_t const index) -> std::optional<atdecc::aem::AemStreamInfoPayload>
 {
+    return told_stream_info(DESCRIPTOR_STREAM_INPUT, index);
+}
+
+auto AvbEntityKit::told_stream_info(uint16_t const type, uint16_t const index) -> std::optional<atdecc::aem::AemStreamInfoPayload>
+{
     atdecc::aem::AemStreamInfoPayload info{};
-    if (!stream_info(DESCRIPTOR_STREAM_INPUT, index, info)) {
+    if (!stream_info(type, index, info)) {
         return std::nullopt;
     }
     info.stream_format = {};
     return info;
+}
+
+void AvbEntityKit::tell_changed_stream_info()
+{
+    tell_changed_input_info();
+    tell_changed_output_info();
 }
 
 void AvbEntityKit::tell_changed_input_info()
@@ -453,14 +464,49 @@ void AvbEntityKit::tell_changed_input_info()
 
 void AvbEntityKit::tell_input_info_if_changed(uint16_t const index)
 {
-    auto found = told_input_info(index);
-    if (index >= input_info_told_.size() || !found.has_value()) {
+    if (index < input_info_told_.size()) {
+        tell_stream_info_if_changed(DESCRIPTOR_STREAM_INPUT, index, input_info_told_[index]);
+    }
+}
+
+void AvbEntityKit::tell_changed_output_info()
+{
+    // Milan v1.3 Table 5.20: a stream output's GET_STREAM_INFO is told when the declaration state
+    // of its Talker attribute, the registration state of its Listener attribute, or the stream's
+    // id, destination address or VLAN changes. IEEE 1722.1 asks for none of it.
+    if (!host_.components().acmp_is_milan()) {
         return;
     }
-    auto const told = std::exchange(input_info_told_[index], found);
-    if (told.has_value() && *told != *found) {
-        (void)host_.components().aem_handler.notify_stream_info_changed(DESCRIPTOR_STREAM_INPUT, index);
+    for (auto const& spec : talker_specs_) {
+        if (spec.index < output_info_told_.size()) {
+            tell_stream_info_if_changed(DESCRIPTOR_STREAM_OUTPUT, spec.index, output_info_told_[spec.index]);
+        }
     }
+}
+
+void AvbEntityKit::tell_stream_info_if_changed(
+    uint16_t const type, uint16_t const index, std::optional<atdecc::aem::AemStreamInfoPayload>& told)
+{
+    auto found = told_stream_info(type, index);
+    if (!found.has_value()) {
+        return;
+    }
+    auto const before = std::exchange(told, found);
+    if (before.has_value() && *before != *found) {
+        (void)host_.components().aem_handler.notify_stream_info_changed(type, index);
+    }
+}
+
+auto AvbEntityKit::milan_source_stream_info(uint16_t const index) const -> std::optional<MilanSourceStreamInfo>
+{
+    auto const* const spec = std::ranges::find(talker_specs_, index, &StreamSpec::index);
+    if (!host_.components().acmp_is_milan() || spec == talker_specs_.end()) {
+        return std::nullopt;
+    }
+    auto const declared = make_talker_srp_info(*spec);
+    auto const registration = host_.components().msrp_handler.talker_registration(declared.stream_id);
+    return MilanSourceStreamInfo{
+        .declared = registration.declared, .listener = registration.listener, .accumulated_latency = declared.accumulated_latency};
 }
 
 auto AvbEntityKit::milan_sink_stream_info(uint16_t const index) const -> std::optional<MilanSinkStreamInfo>
@@ -1049,19 +1095,15 @@ auto AvbEntityKit::presentation_offset_ns(uint16_t const idx) const noexcept -> 
     return presentation_offsets_[idx].value_or(static_cast<uint32_t>(configured));
 }
 
-auto AvbEntityKit::output_latency_field(uint16_t const index) const noexcept -> uint32_t
-{
-    // The Milan profile answers in IEEE 1722.1-2021's 84 octets, where the field is the Talker
-    // attribute's AccumulatedLatency (Milan v1.3 5.4.2.10.2: "the value the talker announces");
-    // otherwise in IEEE 1722.1-2013's 48, where it carried the presentation time offset.
-    return milan_profile() ? talker_accumulated_latency_ns() : presentation_offset_ns(index);
-}
-
 auto AvbEntityKit::stream_info(uint16_t const type, uint16_t const index, atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
     bool filled = false;
     if (type == DESCRIPTOR_STREAM_OUTPUT) {
-        filled = fill_talker_stream_info(host_, index, output_latency_field(index), talker_->stream_stopped(index), out);
+        // The 48 octets of IEEE 1722.1-2013 carry the presentation time offset in the latency field;
+        // a Milan stream output answers in IEEE 1722.1-2021's 84 with the latency it declares
+        // (milan_source_stream_info, Milan v1.3 5.4.2.10.2: "the value the talker announces").
+        filled = fill_talker_stream_info(
+            host_, index, presentation_offset_ns(index), talker_->stream_stopped(index), milan_source_stream_info(index), out);
     } else if (type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
         filled = fill_listener_stream_info(host_, index, listener_->stream_stopped(index), milan_sink_stream_info(index), out);
     }
@@ -1951,7 +1993,7 @@ void AvbEntityKit::end_cycle(int64_t const now_ns)
     follow_crf_media_clock();  // after the fold: an interruption it counted is followed in this cycle
     follow_talker_holds(raw_at(now_ns));
     on_admission_timer(raw_at(now_ns));
-    tell_changed_input_info();
+    tell_changed_stream_info();
     save_talker_advertises(now_ns);
 }
 

@@ -400,6 +400,35 @@ last listener left and the Talker attribute was withdrawn. The MSRP
 registrar keeps a Listener registered through a LeaveAll for LeaveTime,
 which is what the grace was for.
 
+### GET_STREAM_INFO of a stream output (5.4.2.10.2, Table 5.9)
+
+MSRP's state for the stream decides what GET_STREAM_INFO says of a stream
+output. The kit reads it (`AvbEntityKit::milan_source_stream_info`, from
+`MsrpHandler::talker_registration()`) and `avb_entity_stream_info.hpp`
+turns it into the flags:
+
+| The output is | Flags set |
+|---|---|
+| in any state | STREAM_FORMAT_VALID, STREAM_ID_VALID, STREAM_DEST_MAC_VALID, STREAM_VLAN_ID_VALID, MSRP_ACC_LAT_VALID |
+| declaring its Talker Advertise, no Listener attribute registered for the stream | NOT_REGISTERING_SRP |
+| declaring, a Listener Ready or Listener Ready Failed registered | CONNECTED |
+| declaring, a Listener Asking Failed registered | SRP_REGISTRATION_FAILED |
+
+FAST_CONNECT, SAVED_STATE and STREAMING_WAIT are never set. The stream's
+id, destination address and VLAN are marked valid before the attribute is
+declared as well: the table leaves that case open, and the output knows
+the three by then. msrp_accumulated_latency is the AccumulatedLatency the
+Talker attribute declares (`ENTITY_CONSTRUCTION_KIT.md`). The entity
+declares no Talker Failed, so MSRP_FAILURE_VALID is never set and the
+failure fields stay zero.
+
+Table 5.20 has a GET_STREAM_INFO notification sent when the declaration
+state of an output's Talker attribute, the registration state of its
+Listener attribute, or the stream's id, destination address or VLAN
+changes. As for an input, the kit compares each output's answer with the
+one it last looked at, once a reactor cycle, and notifies the registered
+controllers of an output whose answer is another.
+
 ## Advertising (5.6.2, 5.6.3)
 
 `use_milan_acmp()` is where an entity becomes one of the Milan profile, so
@@ -524,8 +553,5 @@ Left open:
 
 ## Not done
 
-- GET_STREAM_INFO of a stream output has no Table 5.20 notification for
-  the registration of its Listener attribute or the declaration of its
-  Talker attribute.
 - A PROBE_TX_COMMAND is not checked against the interface it arrived on
   (5.5.4.1 step 2): the entity has one AVB interface.
