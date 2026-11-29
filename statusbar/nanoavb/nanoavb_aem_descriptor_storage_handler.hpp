@@ -864,6 +864,21 @@ class DescriptorStorageHandler : public AemEntityHandler
         on_sampling_rate_changed_ = std::move(fn);
     }
 
+    /// A sampling rate saved before a restart back in force for AUDIO_UNIT
+    /// @p audio_unit of configuration 0, as a SET_SAMPLING_RATE of it would
+    /// put it (Milan v1.3 5.3.5.1: "saved in a non-volatile memory and
+    /// restored after a power cycle"): checked against the unit's rates,
+    /// handed to the hook, and recorded when the hook takes it. No controller
+    /// is told. The AEM status; nothing changes unless SUCCESS.
+    [[nodiscard]] auto restore_sampling_rate(uint16_t const audio_unit, uint32_t const rate) -> uint8_t
+    {
+        std::array<uint8_t, 4> value{};
+        span_store(std::span{value}, ieee::quadlet_t{rate});
+        DescriptorRef const ref{
+            .configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_AUDIO_UNIT, .descriptor_index = audio_unit};
+        return set_sampling_rate(ref, value);
+    }
+
     /// The audio unit's runtime sampling rate (falls back to the blob's
     /// authored current_sampling_rate; nullopt if no such AUDIO_UNIT).
     [[nodiscard]] auto current_sampling_rate(DescriptorRef ref) noexcept -> std::optional<uint32_t>

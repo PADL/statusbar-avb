@@ -3434,6 +3434,169 @@ constexpr NameOf GROUP_NAME{.name_index = 1};
 }  // namespace
 
 //
+// The sampling rate a controller set is kept across a restart (Milan v1.3 5.3.5.1)
+//
+
+namespace {
+
+/// The configuration of a kit over the model whose AUDIO_UNIT 0 lists 48, 96 and 192 kHz
+/// (testdata/entity_rates.bin), with the state directory @p state.
+auto rates_config(std::string state_dir = {}) -> AvbEntityAudioIOConfig
+{
+    auto config = make_config(2, "classic");
+    config.descriptor_storage_blob = load_file(statusbar::test::functional_test_data(__FILE__, "testdata/entity_rates.bin"));
+    config.state_dir = std::move(state_dir);
+    return config;
+}
+
+/// The file a kit of rates_config() saves its sampling rate in.
+auto sampling_rates_file_of(OwnStateDir const& dir) -> std::filesystem::path
+{
+    return dir.state / entity_state_dir_name(rates_config().entity_id) / entity_state_file::SAMPLING_RATES;
+}
+
+/// SET_SAMPLING_RATE of AUDIO_UNIT 0 (or GET_SAMPLING_RATE, with no @p rate), as a controller
+/// sends it: the status and the rate in the answer.
+auto rate_command(KitUnderTest& kit, std::optional<uint32_t> const rate = std::nullopt) -> std::pair<uint8_t, uint32_t>
+{
+    std::array<uint8_t, atdecc::aem::AemSamplingRatePayload::LENGTH> body{};
+    span_store(
+        std::span{body},
+        atdecc::aem::AemSamplingRatePayload{
+            .descriptor_type = atdecc::aem::DESCRIPTOR_AUDIO_UNIT, .descriptor_index = 0, .sampling_rate = rate.value_or(0U)});
+    std::span<uint8_t const> const payload{body.data(), rate.has_value() ? body.size() : size_t{4}};
+    atdecc::AemDu header{};
+    header.init_command(
+        rate.has_value() ? atdecc::AEM_COMMAND_SET_SAMPLING_RATE : atdecc::AEM_COMMAND_GET_SAMPLING_RATE,
+        static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + payload.size()));
+    header.controller_entity_id = CONTROLLER_ID;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const r = kit->host().components().aem_handler.handle_command(header, payload, out);
+    atdecc::aem::AemSamplingRatePayload answer{};
+    span_load(answer, std::span<uint8_t const>{out}.first(atdecc::aem::AemSamplingRatePayload::LENGTH));
+    return {r.status, answer.sampling_rate.get()};
+}
+
+/// The entity's data plane: the rates it was asked to run at, each taken or refused with `answer`.
+struct UnitRateHook
+{
+    std::vector<uint32_t> asked{};
+    uint8_t answer{atdecc::AEM_STATUS_SUCCESS};
+
+    void install(KitUnderTest& kit)
+    {
+        kit->set_on_unit_rate_changed([this](uint32_t const rate, std::span<AvbEntityKit::RetimedFormat const>) {
+            asked.push_back(rate);
+            return answer;
+        });
+    }
+};
+
+}  // namespace
+
+TEST(avb_entity_kit_rate_kept, a_rate_a_controller_sets_is_saved_and_asked_of_the_data_plane_again_at_the_next_start)
+{
+    OwnStateDir const dir;
+    {
+        KitUnderTest kit{rates_config(dir.state.string())};
+        UnitRateHook data_plane;
+        data_plane.install(kit);
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_TRUE(data_plane.asked.empty());  // nothing saved, nothing asked
+        EXPECT_FALSE(std::filesystem::exists(sampling_rates_file_of(dir)));
+        EXPECT_EQ(rate_command(kit, 96'000).first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(text_of(sampling_rates_file_of(dir)), std::string{"statusbar-sampling-rates v1\nunit 0 96000\n"});
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    KitUnderTest again{rates_config(dir.state.string())};
+    UnitRateHook data_plane;
+    data_plane.install(again);
+    EXPECT_EQ(rate_command(again).second, 48'000U);  // the model's, before the start
+    EXPECT_TRUE(again.start(CLOCK_TEST_START));
+    EXPECT_TRUE(data_plane.asked == std::vector<uint32_t>{96'000});
+    EXPECT_EQ(rate_command(again).second, 96'000U);
+    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_rate_kept, a_rate_the_data_plane_refuses_is_not_saved_and_a_saved_one_it_refuses_is_not_in_force)
+{
+    OwnStateDir const dir;
+    {
+        KitUnderTest kit{rates_config(dir.state.string())};
+        UnitRateHook data_plane;
+        data_plane.answer = atdecc::AEM_STATUS_NOT_SUPPORTED;
+        data_plane.install(kit);
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_NE(rate_command(kit, 96'000).first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_FALSE(std::filesystem::exists(sampling_rates_file_of(dir)));
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    std::filesystem::create_directories(sampling_rates_file_of(dir).parent_path());
+    std::ofstream{sampling_rates_file_of(dir), std::ios::binary} << "statusbar-sampling-rates v1\nunit 0 96000\n";
+    KitUnderTest again{rates_config(dir.state.string())};
+    UnitRateHook data_plane;
+    data_plane.answer = atdecc::AEM_STATUS_NOT_SUPPORTED;
+    data_plane.install(again);
+    EXPECT_TRUE(again.start(CLOCK_TEST_START));
+    EXPECT_TRUE(data_plane.asked == std::vector<uint32_t>{96'000});
+    EXPECT_EQ(rate_command(again).second, 48'000U);
+    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_rate_kept, a_saved_rate_is_left_by_an_entity_with_no_rate_hook_or_when_the_file_is_not_one)
+{
+    for (std::string_view const text :
+         {"statusbar-sampling-rates v1\nunit 0 96000\n", "not the file\n", "statusbar-sampling-rates v1\nunit 0 44100\n"}) {
+        OwnStateDir const dir;
+        std::filesystem::create_directories(sampling_rates_file_of(dir).parent_path());
+        std::ofstream{sampling_rates_file_of(dir), std::ios::binary} << text;
+        KitUnderTest kit{rates_config(dir.state.string())};
+        UnitRateHook data_plane;
+        if (text.ends_with("44100\n")) {
+            data_plane.install(kit);  // a rate the model does not list is not asked of the data plane at all
+        }
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_TRUE(data_plane.asked.empty());
+        EXPECT_EQ(rate_command(kit).second, 48'000U);
+        EXPECT_EQ(text_of(sampling_rates_file_of(dir)), std::string{text});  // and the file is as it was
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+}
+
+TEST(avb_entity_kit_rate_kept, a_rate_put_back_at_a_start_is_told_to_no_controller)
+{
+    OwnStateDir const dir;
+    std::filesystem::create_directories(sampling_rates_file_of(dir).parent_path());
+    std::ofstream{sampling_rates_file_of(dir), std::ios::binary} << "statusbar-sampling-rates v1\nunit 0 96000\n";
+    KitUnderTest kit{rates_config(dir.state.string())};
+    UnitRateHook data_plane;
+    data_plane.install(kit);
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    EXPECT_EQ(rate_command(kit).second, 96'000U);
+
+    // The re-timed streams were notified at the start, to nobody: a controller that registers
+    // afterwards is sent no SET_STREAM_FORMAT held over from it.
+    int stream_format_notices = 0;
+    auto& aem = kit->host().components().aem_handler;
+    aem.set_send_response([&](Eui48 const&, std::span<uint8_t const> const frame) {
+        atdecc::AemDu header{};
+        span_load(header, frame);
+        stream_format_notices += header.is_unsolicited() && header.command_code() == atdecc::AEM_COMMAND_SET_STREAM_FORMAT ? 1 : 0;
+        return true;
+    });
+    atdecc::AemDu reg{};
+    reg.init_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, atdecc::AemDu::AEM_DATA_LENGTH);
+    reg.target_entity_id = rates_config().entity_id;
+    reg.controller_entity_id = OTHER_CONTROLLER_ID;
+    std::array<uint8_t, atdecc::AemDu::LENGTH> frame{};
+    span_store(frame, reg);
+    (void)aem.process_packet(Eui48{0x02, 0, 0, 0, 0, 0x99}, frame, reg.target_entity_id);
+    (void)rate_command(kit);
+    EXPECT_EQ(stream_format_notices, 0);
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+//
 // The presentation time offset a controller set is kept across a restart (Milan v1.3 5.3.7.6)
 //
 

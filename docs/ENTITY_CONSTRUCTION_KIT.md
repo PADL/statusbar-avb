@@ -814,6 +814,7 @@ different programs on one machine never share a file
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/listener-bindings
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/maap-range
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/max-transit-times
+/var/lib/statusbar-avb/2ccf67fffe0a0b0c/sampling-rates
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/stream-formats
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/talker-advertises
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/user-names
@@ -826,9 +827,29 @@ different programs on one machine never share a file
 | `listener-bindings` | the stream inputs' bindings (Milan v1.3 5.3.8.3) | under the Milan profile. The IEEE 1722.1 listener's fast-connect memory changes what a restart does, so it is saved only where `listener.bindings` names a file |
 | `maap-range` | the MAAP block the entity defended, probed first at the next start | wherever the addresses come from MAAP: `stream.address_mode = "maap"` under either profile, and the Milan profile when the key is left empty |
 | `max-transit-times` | the presentation time offset a controller set for a stream output with SET_MAX_TRANSIT_TIME (Milan v1.3 5.3.7.6), one line per such output | under either profile, from the first time a controller sets one; an output nobody set has the configured offset and no line |
+| `sampling-rates` | the sampling rate a controller set for AUDIO_UNIT 0 with SET_SAMPLING_RATE (Milan v1.3 5.3.5.1) | under either profile, by an entity that gives the kit a unit rate hook, from the first rate change its data plane takes; an entity with one rate has no such file |
 | `stream-formats` | the current format of each stream input (Milan v1.3 5.3.8.1), one line per input | under either profile, from the first time a controller changes a format; an entity nobody has set a format on has no such file |
 | `talker-advertises` | the Talker Advertise of each stream output as it was last handed to MSRP, without its latency, one line per output (below) | under either profile, about a second after the stream addresses are final |
 | `user-names` | the group name and the object names a controller set with SET_NAME (Milan v1.3 5.3.13), as hex: one line for the group name, one per renamed object | under either profile, from the first time a controller sets one of them; a name set back to empty is the model's again and loses its line |
+
+### The sampling rate across a restart
+
+Milan v1.3 5.3.5.1 has the current sampling rate "saved in a non-volatile
+memory and restored after a power cycle". A rate changes only through the
+entity's `set_on_unit_rate_changed` hook (below), so the kit saves the rate
+each time that hook takes one, in `sampling-rates`.
+
+At the next start the kit puts the saved rate back as a SET_SAMPLING_RATE
+of it would: the storage handler checks it against the rates the model
+lists (`DescriptorStorageHandler::restore_sampling_rate()`), the unit rate
+hook is asked to run the data plane at it, and the streams' formats are
+re-timed. No controller is registered yet, so none is told. This happens during `start()`, once the
+kit's streams are open and before the saved input formats go back, since a
+saved input format is one of the saved rate. An entity that installs the
+hook therefore has to take a call to it during `start()`. A rate the hook
+refuses, one the model no longer lists, or a saved rate found by an entity
+with no hook is left: the unit runs at its model's rate, and a status line
+says so.
 
 ### The names a controller sets
 

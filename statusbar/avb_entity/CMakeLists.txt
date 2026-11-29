@@ -58,6 +58,7 @@ statusbar_add_module(
   avb_entity_am824_io_test.cpp
   avb_entity_audio_io_test.cpp
   avb_entity_tone_generator_test.cpp
+  avb_entity_sampling_rates_file_test.cpp
   avb_entity_stream_counters_test.cpp
   avb_entity_stream_formats_file_test.cpp
   avb_entity_stream_info_test.cpp

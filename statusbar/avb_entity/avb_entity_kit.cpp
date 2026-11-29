@@ -1270,10 +1270,56 @@ auto AvbEntityKit::retime_streams(uint32_t const rate, RetimedFormats const& ret
             (void)talker_->toggle_media_clock_restart(r.index);  // its media clock restarts (IEEE 1722-2016 Clause 4.4.4.3)
         }
     }
-    crf_recovery_.set_event_rate(rate);  // a CRF stream followed is counted in events of the new rate
+    follow_unit_rate(rate);
     notify_after_response(retimed);
     host_.ctl_log().status("aem: AUDIO_UNIT 0 at {} Hz, {} streams re-timed", rate, retimed.size());
     return atdecc::AEM_STATUS_SUCCESS;
+}
+
+void AvbEntityKit::follow_unit_rate(uint32_t const rate)
+{
+    crf_recovery_.set_event_rate(rate);  // a CRF stream followed is counted in events of the new rate
+    // Milan v1.3 5.3.5.1: "The current sampling rate shall be saved in a non-volatile memory".
+    save_sampling_rate(rate);
+}
+
+void AvbEntityKit::save_sampling_rate(uint32_t const rate)
+{
+    auto const path = state_kind_file(entity_state_file::SAMPLING_RATES, true);
+    if (path.empty()) {
+        return;
+    }
+    std::array<SavedSamplingRate, 1> const rates{{{.audio_unit = 0, .rate_hz = rate}}};
+    if (auto const saved = save_sampling_rates(path, rates); !saved) {
+        host_.ctl_log().error("state: the sampling rate was not saved (error {})", saved.error().value());
+    }
+}
+
+void AvbEntityKit::restore_sampling_rates()
+{
+    auto const path = state_kind_file(entity_state_file::SAMPLING_RATES, false);
+    auto const saved = path.empty() ? success(SavedSamplingRates{}) : load_sampling_rates(path);
+    if (!saved) {
+        host_.ctl_log().error(
+            "state: the saved sampling rate could not be read (error {}); the model's is used", saved.error().value());
+        return;
+    }
+    // The re-timed streams' notifications go out at once, outside a command, to the controllers
+    // registered then: at a start, none.
+    for (auto const& one : *saved) {
+        restore_sampling_rate(one);
+    }
+}
+
+void AvbEntityKit::restore_sampling_rate(SavedSamplingRate const& saved)
+{
+    uint8_t const status = storage_handler_.restore_sampling_rate(saved.audio_unit, saved.rate_hz);
+    host_.ctl_log().status(
+        "state: AUDIO_UNIT {} sampling rate {} Hz {}",
+        saved.audio_unit,
+        saved.rate_hz,
+        status == atdecc::AEM_STATUS_SUCCESS ? logging::lit("back in force")
+                                             : logging::lit("was saved and could not be put back in force"));
 }
 
 void AvbEntityKit::notify_after_response(RetimedFormats const& retimed)
@@ -1752,6 +1798,7 @@ auto AvbEntityKit::open_listener_streams(net::MessageReactor& reactor) -> Status
     // recovery unless the host bound its own consumer there (kit phase 3c); the ACMP
     // listener callbacks (wired at start) drive the MSRP attach + the multicast join per connection.
     if (listener_ == nullptr) {
+        restore_sampling_rates();  // with no stream input there is no saved input format to wait for it
         return success();
     }
     // Static RX groups: an audio input pre-joins the same-kind talker
@@ -1789,7 +1836,9 @@ void AvbEntityKit::attach_listener_rx(std::span<ieee::Eui48 const> const rx_grou
     // The started/stopped state is restored with the binding (5.3.8.7),
     // and a restored binding is bound from here on.
     follow_milan_bindings();
-    // And each input's format, saved when a controller last set it (5.3.8.1).
+    // The unit's saved rate first (5.3.5.1), then each input's format, saved when a controller
+    // last set it (5.3.8.1): a saved format is one of the rate saved with it.
+    restore_sampling_rates();
     restore_input_formats();
 }
 

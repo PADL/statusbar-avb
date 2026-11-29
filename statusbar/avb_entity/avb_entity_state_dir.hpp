@@ -45,6 +45,9 @@ inline constexpr std::string_view MAX_TRANSIT_TIMES{"max-transit-times"};
 inline constexpr std::string_view LISTENER_BINDINGS{"listener-bindings"};
 /// The MAAP block last defended, probed first at the next start.
 inline constexpr std::string_view MAAP_RANGE{"maap-range"};
+/// The audio units' sampling rates a controller set (Milan v1.3 5.3.5.1), in the form
+/// avb_entity_sampling_rates_file.hpp reads.
+inline constexpr std::string_view SAMPLING_RATES{"sampling-rates"};
 /// The streams' current formats (Milan v1.3 5.3.7.1, 5.3.8.1), in the form avb_entity_stream_formats_file.hpp reads.
 inline constexpr std::string_view STREAM_FORMATS{"stream-formats"};
 /// The Talker Advertise each stream output last declared (IEEE 802.1Q 35.2.2.8), in the form

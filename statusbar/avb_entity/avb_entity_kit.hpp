@@ -34,6 +34,7 @@
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
+#include "statusbar/avb_entity/avb_entity_sampling_rates_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
@@ -645,6 +646,20 @@ class AvbEntityKit
     void apply_user_names(SavedUserNames const& saved);
     /// The group name and every object name that is not the authored one, written to the file.
     void save_user_names();
+
+    // --- The sampling rate a controller set (Milan v1.3 5.3.5.1) ---------------
+    /// What follows a rate change the data plane took: a CRF stream followed is counted in events
+    /// of @p rate, and the rate is saved.
+    void follow_unit_rate(uint32_t rate);
+    /// AUDIO_UNIT 0's rate @p rate written to the file sampling-rates.
+    void save_sampling_rate(uint32_t rate);
+    /// During a start, once the streams are open and before the saved input formats go back: the
+    /// rate saved before the last stop is put in force as a SET_SAMPLING_RATE of it would be,
+    /// through the entity's unit rate hook. No controller is registered yet, so none is told. An
+    /// entity with no such hook keeps its one rate, and a status line says a saved rate was left.
+    void restore_sampling_rates();
+    /// One saved rate put back, with its status line.
+    void restore_sampling_rate(SavedSamplingRate const& saved);
 
     // --- The Talker Advertises of the last run (IEEE 802.1Q 35.2.2.8) -------
     /// The file the stream outputs' declared Talker Advertises are kept in, empty when the machine
