@@ -583,16 +583,41 @@ itself is refused NOT_SUPPORTED, as is a format no entry describes.
 | When | while the input is not in use (the profile table above). The format in force named again is accepted at any time |
 | A stream output | keeps the one format its serializer was made for; any other is NOT_SUPPORTED |
 | An AVTPDU that is not of the input's format | discarded and counted UNSUPPORTED_FORMAT (4.4.2.2): its nsr, sample format, bit depth and channels per frame are compared, and its length when the format names the samples per AVTPDU. Its sequence_num and mr are still followed, so the AVTPDU after it is not counted out of sequence for it. Under both profiles |
-| What the input feeds | keeps the width the model authors. A consumer (`set_consume`) is handed every channel a narrower stream does not carry as silence, and the raw audio sink gets frames of the authored channel count, zero in the channels the stream lacks |
+| What the input feeds | keeps the width the model authors. A consumer (`set_consume`) is handed every channel a narrower stream does not carry as silence, and the raw audio sink gets frames of the authored channel count, zero in the channels the stream lacks. Which channel of the stream each of those channels comes from is the port's audio mappings (below) |
 | Where it is reported | GET_STREAM_FORMAT, the STREAM_INPUT descriptor's current_format and GET_STREAM_INFO all give the format in force; the registered controllers are notified of a change (7.5.2) |
 | Across a restart | saved in `stream-formats` (below) and restored at the next start (5.3.8.1). A saved format the model no longer describes is left, with a status line, and the input keeps its authored one |
 
-The kit's own input mappings are still the model's static ones: stream
-channel *i* feeds cluster *i*, and a format with fewer channels leaves the
-higher clusters silent. An entity that hands the handler a store of
-dynamic mappings (5.3.10.1, below) gets Milan's check with it: a new
-format that would leave a channel a held mapping names is answered
-BAD_ARGUMENTS (5.4.2.7).
+A format is also checked against the audio mappings held (5.4.2.7): one
+that would leave out a channel a mapping names is answered BAD_ARGUMENTS.
+A stream port input starts with every cluster channel mapped (below), so
+a controller that wants a narrower format first removes the mappings of
+the channels the format has no place for.
+
+### The audio mappings of a stream port input
+
+Milan v1.3 5.3.3.7 has a stream port input carry no AUDIO_MAP descriptor:
+its mappings are dynamic, set by ADD_AUDIO_MAPPINGS and
+REMOVE_AUDIO_MAPPINGS and read by GET_AUDIO_MAP (5.4.2.26 to 5.4.2.28).
+The models in `examples/` author their input ports that way. The kit owns
+the store of the mappings (`DynamicAudioMaps`), hands it to the AEM
+handler, which checks and answers the three commands (further below), and
+is the data plane the handler asks before a change is in force.
+
+| What | How it goes |
+|---|---|
+| The mappings a port starts with | its cluster channels in order, each from the channel of the stream input of the port's index that has its place: stream port input *p*, cluster channel *k*, from stream input *p*, channel *k*, for as many channels as the port and the stream's format in force both have. That is what the static maps of the earlier models said, so an entity no controller has mapped receives as before |
+| Which stream may feed a port | the stream input of the port's own index. The kit receives each stream on its own, at its own times, and brings no two together, so a mapping of another stream is answered BAD_ARGUMENTS with nothing changed |
+| Within that stream | any channel to any cluster channel of the port; one stream channel may feed several cluster channels; a cluster channel with no mapping is silent |
+| When | at any time, while the input is bound and receiving too (5.3.10.1). The receive thread follows a change from the next AVTPDU of the input |
+| What follows them | everything the input feeds. Channel *k* of what a consumer (`set_consume`, `set_consume_timed`) and the raw audio sink are handed is the port's cluster channel *k*: taken from the stream channel mapped to it, silent when none is. The consumers are called for the channels in that order, once each for an AVTPDU, as before. With the mappings a port starts with, the audio goes through untouched |
+| A stream port output | keeps the AUDIO_MAP descriptors its model authors: its mappings are static, and the three commands answer NOT_SUPPORTED for it (5.4.2.26, 5.4.2.27) |
+| A stream format or a rate that would break a mapping | SET_STREAM_FORMAT is BAD_ARGUMENTS (5.4.2.7, above). SET_SAMPLING_RATE is not refused for the mappings where the entity gave the kit a unit rate hook (below): that hook moves every stream to the new rate with its unit, so each mapping is still of a stream at its unit's rate afterwards |
+| Across a restart | saved in `audio-mappings` at each change and in force again at the next start (5.3.10.1). The file names every port that has dynamic mappings, a port left with none too, so that it starts with none. Saved mappings that no longer hold, because the format saved with them has fewer channels or the model changed, give way to the ones the port starts with, with a status line |
+| An entity with its own data plane | `set_on_audio_mappings_changed` before `start()`: the hook is asked in place of the kit's receive path, with all of a port's mappings as they would be, and its answer is the command's. It may take mappings the kit's own path refuses. The mappings are saved and restored the same way; the restored ones are put in force without the hook, and the entity reads them with `audio_mappings()` at its start |
+
+An earlier version of the models gave each stream port input one static
+map. A node that still runs such a model answers the three commands
+NOT_SUPPORTED for its input ports and receives by that map, as before.
 
 ### Clock sources
 
@@ -809,6 +834,7 @@ different programs on one machine never share a file
 (`avb_entity_state_dir.hpp`):
 
 ```
+/var/lib/statusbar-avb/2ccf67fffe0a0b0c/audio-mappings
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/clock-sources
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/entity-name
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/listener-bindings
@@ -823,6 +849,7 @@ different programs on one machine never share a file
 
 | File | Written | By default |
 |---|---|---|
+| `audio-mappings` | the audio mappings of each stream port that has dynamic ones (Milan v1.3 5.3.10.1, 5.3.9.1): a line for the port, then one for each of its mappings | under either profile, from the first time a controller changes a mapping; until then the ports have the mappings they start with and there is no such file |
 | `clock-sources` | the clock source of each clock domain (Milan v1.3 5.3.11.1), one line per domain | under either profile, from the first time a controller changes a clock source |
 | `entity-name` | the entity name a controller set with SET_NAME (Milan v1.3 5.3.13), as hex | under either profile, from the first time a controller names the entity; until then the entity has its configured name and no such file |
 | `listener-bindings` | the stream inputs' bindings (Milan v1.3 5.3.8.3) | under the Milan profile. The IEEE 1722.1 listener's fast-connect memory changes what a restart does, so it is saved only where `listener.bindings` names a file |
@@ -1065,8 +1092,11 @@ SET_SAMPLING_RATE to a rate a held mapping's stream does not run at, on a
 port that does not convert rates, NOT_SUPPORTED (5.4.2.13), from a
 controller or the entity alike, so every mapping held still holds
 (`mappings_hold()`).
-The kit hands the handler no store: an entity that
-routes channels gives `components().aem_handler` its store and hook.
+The kit hands the handler its own store and is its hook (the audio
+mappings of a stream port input, above). An entity whose rate hook moves
+its streams with their unit says so with `set_streams_follow_unit_rate`,
+as the kit does for an entity that gave it one, and the handler then
+refuses no SET_SAMPLING_RATE for the mappings held.
 
 Profile-independent, because both documents agree: only the ENTITY
 descriptor can be acquired or locked (NOT_SUPPORTED otherwise); while

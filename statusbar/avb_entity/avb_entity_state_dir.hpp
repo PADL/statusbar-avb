@@ -34,6 +34,9 @@ inline constexpr std::string_view DEFAULT_ENTITY_STATE_DIR{"/var/lib/statusbar-a
 
 /// The files of an entity's state directory, one per kind of saved state.
 namespace entity_state_file {
+/// The audio mappings of the stream ports that have dynamic ones (Milan v1.3 5.3.10.1, 5.3.9.1),
+/// in the form avb_entity_audio_mappings_file.hpp reads.
+inline constexpr std::string_view AUDIO_MAPPINGS{"audio-mappings"};
 /// The entity name a controller set (Milan v1.3 5.3.13), in the form avb_entity_entity_name_file.hpp reads.
 inline constexpr std::string_view ENTITY_NAME{"entity-name"};
 /// The clock domains' chosen clock sources (Milan v1.3 5.3.11.1), in the form avb_entity_clock_sources.hpp reads.

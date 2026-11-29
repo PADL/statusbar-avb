@@ -2076,6 +2076,26 @@ auto aaf_input_of(KitPair& pair) -> StreamOf
     return StreamOf{.kit = pair.listener, .index = AAF_STREAM};
 }
 
+/// Take every audio mapping off the stream port input of @p input: Milan v1.3 5.4.2.7 refuses a
+/// format that leaves out a channel a mapping names, and a port starts with all of them mapped.
+void unmap(StreamOf const input)
+{
+    auto const held = input.kit->audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, input.index);
+    std::vector<nanoavb::DynamicAudioMapping> const all{held.begin(), held.end()};
+    auto& aem = input.kit->host().components().aem_handler;
+    EXPECT_EQ(
+        aem.apply_local_audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, input.index, {}, all),
+        atdecc::AEM_STATUS_SUCCESS);
+}
+
+/// aaf_input_of() with no audio mapping on its port, so that it takes a format of any channel count.
+auto unmapped_aaf_input_of(KitPair& pair) -> StreamOf
+{
+    auto const input = aaf_input_of(pair);
+    unmap(input);
+    return input;
+}
+
 }  // namespace
 
 TEST(avb_entity_kit_format, a_stream_input_takes_each_base_channel_count_and_its_listener_follows)
@@ -2084,7 +2104,7 @@ TEST(avb_entity_kit_format, a_stream_input_takes_each_base_channel_count_and_its
     // of them. The model says so with one "up to" entry (6.6).
     for (std::string_view const profile : {std::string_view{"milan13"}, std::string_view{"classic"}}) {
         KitPair pair{profile};
-        auto const input = aaf_input_of(pair);
+        auto const input = unmapped_aaf_input_of(pair);
         EXPECT_EQ(reported_stream_format(input), AAF_96K_8CH);
         for (uint64_t const channels : {1U, 2U, 4U, 6U, 8U}) {
             EXPECT_EQ(set_stream_format(input, aaf_96k_of(channels)), atdecc::AEM_STATUS_SUCCESS);
@@ -2100,7 +2120,7 @@ TEST(avb_entity_kit_format, a_stream_input_takes_each_base_channel_count_and_its
 TEST(avb_entity_kit_format, a_format_the_input_does_not_list_is_refused_and_nothing_changes)
 {
     KitPair pair{"milan13"};
-    auto const input = aaf_input_of(pair);
+    auto const input = unmapped_aaf_input_of(pair);
     uint64_t const at_48k = (aaf_96k_of(2) & ~0x000F000000000000ULL) | 0x0005000000000000ULL;
     for (uint64_t const refused : {aaf_96k_of(9), at_48k, aaf_96k_of(8) | avtp::AAF_STREAM_FORMAT_UT_BIT}) {
         EXPECT_EQ(set_stream_format(input, refused), atdecc::AEM_STATUS_NOT_SUPPORTED);
@@ -2117,7 +2137,7 @@ TEST(avb_entity_kit_format, a_bound_milan_input_answers_stream_is_running)
     // command on a Stream Input if the Stream Input is bound ... In these
     // cases, the STREAM_IS_RUNNING error code shall be returned."
     KitPair pair{"milan13"};
-    auto const input = aaf_input_of(pair);
+    auto const input = unmapped_aaf_input_of(pair);
     pair.bind();
     EXPECT_TRUE(pair.listener->host().components().milan_acmp_listener->sink(AAF_STREAM)->is_bound());
     EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
@@ -2139,7 +2159,7 @@ TEST(avb_entity_kit_format, a_connected_ieee_1722_1_input_answers_stream_is_runn
     // IEEE 1722.1-2021 7.4.9.2: "If the stream is currently streaming then
     // the ATDECC Entity responds with a STREAM_IS_RUNNING status."
     KitPair pair{"classic"};
-    auto const input = aaf_input_of(pair);
+    auto const input = unmapped_aaf_input_of(pair);
     pair.bind();
     pair.run(2 * ROUNDS_PER_SECOND);
     EXPECT_TRUE(pair.listener->host().components().acmp_listener.is_connected(AAF_STREAM));
@@ -2181,8 +2201,8 @@ TEST(avb_entity_kit_format, the_format_of_an_input_is_saved_and_restored_at_the_
     auto const file = (dir.entity / entity_state_file::STREAM_FORMATS).string();
     {
         KitPair pair{"milan13", dir.listener_config("milan13")};
-        auto const input = aaf_input_of(pair);
-        EXPECT_FALSE(std::filesystem::exists(file));  // nothing set, nothing saved
+        auto const input = unmapped_aaf_input_of(pair);
+        EXPECT_FALSE(std::filesystem::exists(file));  // no format set, none saved
         EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_SUCCESS);
         auto const saved = load_stream_formats(file);
         EXPECT_TRUE(saved.has_value());
@@ -2236,6 +2256,10 @@ TEST(avb_entity_kit_format, an_ieee_1722_1_kit_makes_its_state_directory_when_a_
     KitPair pair{"classic", dir.listener_config("classic")};
     auto const input = aaf_input_of(pair);
     EXPECT_FALSE(std::filesystem::exists(dir.entity));
+    // The first thing set makes it: here the mappings a format of four channels has no place for.
+    unmap(input);
+    EXPECT_TRUE(std::filesystem::exists(dir.entity / entity_state_file::AUDIO_MAPPINGS));
+    EXPECT_FALSE(std::filesystem::exists(dir.entity / entity_state_file::STREAM_FORMATS));
     EXPECT_EQ(set_stream_format(input, aaf_96k_of(4)), atdecc::AEM_STATUS_SUCCESS);
     EXPECT_TRUE(std::filesystem::exists(dir.entity / entity_state_file::STREAM_FORMATS));
     EXPECT_TRUE(pair.listener.stop(pair.now));
@@ -2247,7 +2271,7 @@ TEST(avb_entity_kit_format, with_no_state_directory_the_format_is_set_and_nothin
     StateDir const dir{"statusbar_state_dir_absent_format_functional_test"};
     std::filesystem::remove_all(dir.state);
     KitPair pair{"classic", dir.listener_config("classic")};
-    auto const input = aaf_input_of(pair);
+    auto const input = unmapped_aaf_input_of(pair);
     EXPECT_EQ(set_stream_format(input, aaf_96k_of(4)), atdecc::AEM_STATUS_SUCCESS);
     EXPECT_EQ(reported_stream_format(input), aaf_96k_of(4));
     EXPECT_FALSE(std::filesystem::exists(dir.state));
@@ -2987,7 +3011,7 @@ TEST(avb_entity_kit_stream_info, a_format_change_alone_is_not_told_as_stream_inf
 {
     {
         KitPair pair{"milan13"};
-        auto const input = aaf_input_of(pair);
+        auto const input = unmapped_aaf_input_of(pair);
         StreamInfoWatcher watcher{pair.listener};
         end_cycle(pair);
         EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_SUCCESS);
@@ -4036,6 +4060,367 @@ TEST(avb_entity_kit_talker_latency, a_milan_stream_output_reports_the_latency_it
     EXPECT_EQ(info.msrp_accumulated_latency.get(), kit->make_talker_srp_info(kit.talker_specs().front()).accumulated_latency);
     EXPECT_NE(info.msrp_accumulated_latency.get(), kit->presentation_offset_ns(index));
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
+//
+// Audio mappings of the stream port inputs (Milan v1.3 5.3.10.1, 5.4.2.26 to 5.4.2.28)
+//
+
+namespace {
+
+using nanoavb::DynamicAudioMapping;
+using Mappings = std::vector<DynamicAudioMapping>;
+
+constexpr uint16_t PORT_INPUT = atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT;
+constexpr uint16_t PORT_OUTPUT = atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT;
+/// Stream port input p is fed by stream input p.
+constexpr uint16_t AAF_PORT = AAF_STREAM;
+constexpr uint16_t AM824_PORT = 0;
+
+/// Channel @p stream_channel of the AAF stream input to the one-channel cluster @p cluster of its port.
+constexpr auto aaf_to_cluster(uint16_t const stream_channel, uint16_t const cluster) -> DynamicAudioMapping
+{
+    return {.stream_index = AAF_STREAM, .stream_channel = stream_channel, .cluster_offset = cluster, .cluster_channel = 0};
+}
+
+/// The mappings a port of eight one-channel clusters starts with: cluster k from channel k of stream @p stream.
+auto first_eight(uint16_t const stream) -> Mappings
+{
+    Mappings all;
+    for (uint16_t k = 0; k < 8; ++k) {
+        all.push_back({.stream_index = stream, .stream_channel = k, .cluster_offset = k, .cluster_channel = 0});
+    }
+    return all;
+}
+
+/// ADD_AUDIO_MAPPINGS or REMOVE_AUDIO_MAPPINGS (@p command) of @p mappings on stream port
+/// (@p type, @p port) of @p kit, from CONTROLLER_ID: the status.
+auto mapping_command(
+    KitUnderTest& kit, uint16_t const command, uint16_t const port, Mappings const& mappings, uint16_t const type = PORT_INPUT)
+    -> uint8_t
+{
+    using atdecc::aem::AemAudioMapping;
+    using atdecc::aem::AemAudioMappingsCommandHeader;
+    std::vector<uint8_t> body(AemAudioMappingsCommandHeader::LENGTH + (mappings.size() * AemAudioMapping::LENGTH));
+    span_store(
+        std::span{body},
+        AemAudioMappingsCommandHeader{
+            .descriptor_type = type, .descriptor_index = port, .number_of_mappings = static_cast<uint16_t>(mappings.size())});
+    for (size_t i = 0; i < mappings.size(); ++i) {
+        span_store(
+            std::span{body}.subspan(AemAudioMappingsCommandHeader::LENGTH + (i * AemAudioMapping::LENGTH)),
+            AemAudioMapping{
+                .stream_index = mappings[i].stream_index,
+                .stream_channel = mappings[i].stream_channel,
+                .cluster_offset = mappings[i].cluster_offset,
+                .cluster_channel = mappings[i].cluster_channel});
+    }
+    atdecc::AemDu header{};
+    header.init_command(command, static_cast<uint16_t>(body.size()));
+    header.controller_entity_id = CONTROLLER_ID;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    return kit->host().components().aem_handler.handle_command(header, body, out).status;
+}
+
+auto add_mappings(KitUnderTest& kit, uint16_t const port, Mappings const& mappings) -> uint8_t
+{
+    return mapping_command(kit, atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS, port, mappings);
+}
+
+auto remove_mappings(KitUnderTest& kit, uint16_t const port, Mappings const& mappings) -> uint8_t
+{
+    return mapping_command(kit, atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS, port, mappings);
+}
+
+/// What GET_AUDIO_MAP of map 0 answers for a port.
+struct ReportedMap
+{
+    uint8_t status{0};
+    uint16_t number_of_maps{0};
+    Mappings mappings{};
+};
+
+auto reported_map(KitUnderTest& kit, uint16_t const port, uint16_t const type = PORT_INPUT) -> ReportedMap
+{
+    using atdecc::aem::AemAudioMapping;
+    using atdecc::aem::AemAudioMapResponseHeader;
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::aem::AemGetAudioMapCommandPayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemGetAudioMapCommandPayload const asked{.descriptor_type = type, .descriptor_index = port};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const result = kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out);
+    ReportedMap reported{.status = result.status};
+    if (result.status != atdecc::AEM_STATUS_SUCCESS) {
+        return reported;
+    }
+    AemAudioMapResponseHeader answer{};
+    span_load(answer, std::span<uint8_t const>{out}.first(AemAudioMapResponseHeader::LENGTH));
+    reported.number_of_maps = answer.number_of_maps.get();
+    for (size_t i = 0; i < answer.number_of_mappings.get(); ++i) {
+        AemAudioMapping one{};
+        span_load(one, std::span<uint8_t const>{out}.subspan(AemAudioMapResponseHeader::LENGTH + (i * AemAudioMapping::LENGTH), 8));
+        reported.mappings.push_back(
+            {.stream_index = one.stream_index.get(),
+             .stream_channel = one.stream_channel.get(),
+             .cluster_offset = one.cluster_offset.get(),
+             .cluster_channel = one.cluster_channel.get()});
+    }
+    return reported;
+}
+
+/// The first eight entries of the table the kit's listener follows for the AAF input; all
+/// 0xEE while it hands the channels on as they are.
+auto aaf_table(KitUnderTest& kit) -> std::array<uint8_t, 8>
+{
+    std::array<uint8_t, 8> first{};
+    first.fill(0xEE);
+    if (auto const sources = kit->listener()->channel_sources(AAF_STREAM)) {
+        std::copy_n(sources->begin(), first.size(), first.begin());
+    }
+    return first;
+}
+
+constexpr std::array<uint8_t, 8> AS_THEY_ARE{0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE};
+constexpr uint8_t NONE = NO_SOURCE_CHANNEL;
+
+/// The first two cluster channels of the AAF port each fed from the other's channel.
+void swap_the_first_two(KitUnderTest& kit)
+{
+    EXPECT_EQ(remove_mappings(kit, AAF_PORT, {aaf_to_cluster(0, 0), aaf_to_cluster(1, 1)}), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(add_mappings(kit, AAF_PORT, {aaf_to_cluster(1, 0), aaf_to_cluster(0, 1)}), atdecc::AEM_STATUS_SUCCESS);
+}
+
+void stop_both(KitPair& pair)
+{
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+}  // namespace
+
+TEST(avb_entity_kit_mappings, an_input_port_starts_with_its_cluster_channels_fed_in_order_from_its_own_stream)
+{
+    for (std::string_view const profile : {std::string_view{"milan13"}, std::string_view{"classic"}}) {
+        KitPair pair{profile};
+        for (uint16_t const port : {AM824_PORT, AAF_PORT}) {
+            auto const map = reported_map(pair.listener, port);
+            EXPECT_EQ(map.status, atdecc::AEM_STATUS_SUCCESS);
+            EXPECT_EQ(map.number_of_maps, 1);  // one partition of its eight cluster channels (5.4.2.26)
+            EXPECT_TRUE(map.mappings == first_eight(port));
+        }
+        // Each channel from itself: the listener hands the stream on as it is.
+        EXPECT_TRUE(aaf_table(pair.listener) == AS_THEY_ARE);
+        // A stream port output has AUDIO_MAPs: its mappings are static (5.4.2.26, 5.4.2.27).
+        EXPECT_EQ(reported_map(pair.listener, 0, PORT_OUTPUT).status, atdecc::AEM_STATUS_NOT_SUPPORTED);
+        EXPECT_EQ(
+            mapping_command(pair.listener, atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS, 0, {aaf_to_cluster(0, 0)}, PORT_OUTPUT),
+            atdecc::AEM_STATUS_NOT_SUPPORTED);
+        stop_both(pair);
+    }
+}
+
+TEST(avb_entity_kit_mappings, a_controller_changes_the_mappings_and_the_listener_follows)
+{
+    KitPair pair{"milan13"};
+    swap_the_first_two(pair.listener);
+    auto expected = first_eight(AAF_STREAM);
+    expected[0] = aaf_to_cluster(1, 0);
+    expected[1] = aaf_to_cluster(0, 1);
+    EXPECT_TRUE(reported_map(pair.listener, AAF_PORT).mappings == expected);
+    EXPECT_TRUE((aaf_table(pair.listener) == std::array<uint8_t, 8>{1, 0, 2, 3, 4, 5, 6, 7}));
+    EXPECT_TRUE(reported_map(pair.listener, AM824_PORT).mappings == first_eight(0));  // the other port is as it was
+
+    // 5.4.2.27: a cluster channel is fed from one stream channel; a second is BAD_ARGUMENTS.
+    EXPECT_EQ(add_mappings(pair.listener, AAF_PORT, {aaf_to_cluster(5, 0)}), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_TRUE(reported_map(pair.listener, AAF_PORT).mappings == expected);
+    // One stream channel may feed several cluster channels.
+    EXPECT_EQ(remove_mappings(pair.listener, AAF_PORT, {aaf_to_cluster(7, 7)}), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE((aaf_table(pair.listener) == std::array<uint8_t, 8>{1, 0, 2, 3, 4, 5, 6, NONE}));
+    EXPECT_EQ(add_mappings(pair.listener, AAF_PORT, {aaf_to_cluster(2, 7)}), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE((aaf_table(pair.listener) == std::array<uint8_t, 8>{1, 0, 2, 3, 4, 5, 6, 2}));
+
+    // With every mapping gone the port's channels are all silent, and it still answers for its one map.
+    unmap(StreamOf{.kit = pair.listener, .index = AAF_STREAM});
+    EXPECT_TRUE((aaf_table(pair.listener) == std::array<uint8_t, 8>{NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE}));
+    auto const map = reported_map(pair.listener, AAF_PORT);
+    EXPECT_TRUE(map.status == atdecc::AEM_STATUS_SUCCESS && map.number_of_maps == 1 && map.mappings.empty());
+    stop_both(pair);
+}
+
+TEST(avb_entity_kit_mappings, a_mapping_from_another_stream_than_the_ports_own_is_refused_and_nothing_changes)
+{
+    // The kit receives each stream on its own: stream port input p is fed by stream input p.
+    KitPair pair{"milan13"};
+    EXPECT_EQ(remove_mappings(pair.listener, AAF_PORT, {aaf_to_cluster(0, 0)}), atdecc::AEM_STATUS_SUCCESS);
+    auto const before = reported_map(pair.listener, AAF_PORT).mappings;
+    EXPECT_EQ(before.size(), size_t{7});
+    DynamicAudioMapping const from_am824{.stream_index = 0, .stream_channel = 0, .cluster_offset = 0, .cluster_channel = 0};
+    EXPECT_EQ(add_mappings(pair.listener, AAF_PORT, {from_am824}), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    // Among good ones too: all or none (5.4.2.27).
+    EXPECT_EQ(add_mappings(pair.listener, AAF_PORT, {aaf_to_cluster(0, 0), from_am824}), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_TRUE(reported_map(pair.listener, AAF_PORT).mappings == before);
+    EXPECT_TRUE((aaf_table(pair.listener) == std::array<uint8_t, 8>{NONE, 1, 2, 3, 4, 5, 6, 7}));
+    stop_both(pair);
+}
+
+TEST(avb_entity_kit_mappings, an_entity_with_its_own_data_plane_is_asked_in_place_of_the_kits)
+{
+    // Mappings saved by an earlier run: the first two cluster channels of the AAF port, swapped.
+    StateDir const dir{"statusbar_state_dir_own_plane_functional_test"};
+    std::filesystem::create_directories(dir.entity);
+    auto const file = dir.entity / entity_state_file::AUDIO_MAPPINGS;
+    std::ofstream{file, std::ios::binary}
+        << "statusbar-audio-mappings v1\nport input 1\nmap input 1 1 1 0 0\nmap input 1 1 0 1 0\n";
+    KitUnderTest kit{dir.listener_config("milan13")};
+    struct Asked
+    {
+        uint16_t type{0};
+        uint16_t port{0};
+        Mappings mappings{};
+    };
+    std::vector<Asked> asked;
+    uint8_t answer = atdecc::AEM_STATUS_SUCCESS;
+    kit->set_on_audio_mappings_changed(
+        [&asked, &answer](uint16_t const type, uint16_t const port, std::span<DynamicAudioMapping const> const mappings) {
+            asked.push_back({.type = type, .port = port, .mappings = {mappings.begin(), mappings.end()}});
+            return answer;
+        });
+    bring_up(kit);
+    // The saved mappings are put in force without the hook: the entity reads them at its start.
+    EXPECT_TRUE(asked.empty());
+    EXPECT_TRUE(
+        std::ranges::equal(kit->audio_mappings(PORT_INPUT, AAF_PORT), Mappings{aaf_to_cluster(1, 0), aaf_to_cluster(0, 1)}));
+    // The kit's listener is not the data plane here: it hands the stream on as it is.
+    EXPECT_TRUE(aaf_table(kit) == AS_THEY_ARE);
+
+    // The hook is handed all of the port's mappings as they would be, one of another stream too.
+    DynamicAudioMapping const from_am824{.stream_index = 0, .stream_channel = 3, .cluster_offset = 2, .cluster_channel = 0};
+    EXPECT_EQ(add_mappings(kit, AAF_PORT, {from_am824}), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(asked.size(), size_t{1});
+    EXPECT_TRUE(asked.back().type == PORT_INPUT && asked.back().port == AAF_PORT && asked.back().mappings.size() == 3);
+    EXPECT_TRUE(asked.back().mappings.back() == from_am824);
+    EXPECT_TRUE(aaf_table(kit) == AS_THEY_ARE);
+    // What it took is saved as the kit's own would be.
+    auto const saved = load_audio_mappings(file.string());
+    EXPECT_TRUE(saved.has_value() && saved->size() == 2 && saved->at(1).mappings.size() == 3);
+    // Its refusal is the command's, and leaves the port and the file as they were.
+    answer = atdecc::AEM_STATUS_NOT_SUPPORTED;
+    EXPECT_EQ(remove_mappings(kit, AAF_PORT, {from_am824}), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(kit->audio_mappings(PORT_INPUT, AAF_PORT).size(), size_t{3});
+    EXPECT_EQ(load_audio_mappings(file.string())->at(1).mappings.size(), size_t{3});
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
+TEST(avb_entity_kit_mappings, a_format_that_leaves_out_a_mapped_channel_is_refused_until_the_mapping_is_removed)
+{
+    // Milan v1.3 5.4.2.7: "the PAAD-AE shall check that all channels of the Stream Input/Output
+    // that are referenced by existing mappings (static or dynamic) still exist in the new format.
+    // If not, the PAAD-AE shall refuse the command with the BAD_ARGUMENTS error code."
+    KitPair pair{"milan13"};
+    auto const input = aaf_input_of(pair);
+    EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(reported_stream_format(input), AAF_96K_8CH);
+    auto const upper = first_eight(AAF_STREAM);
+    EXPECT_EQ(remove_mappings(pair.listener, AAF_PORT, {upper.begin() + 3, upper.end()}), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_BAD_ARGUMENTS);  // channel 2 is still mapped
+    EXPECT_EQ(remove_mappings(pair.listener, AAF_PORT, {aaf_to_cluster(2, 2)}), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(reported_stream_format(input), aaf_96k_of(2));
+    EXPECT_EQ(reported_map(pair.listener, AAF_PORT).mappings.size(), size_t{2});
+    // 5.4.2.27: a mapping of a channel the format in force has not is invalid.
+    EXPECT_EQ(add_mappings(pair.listener, AAF_PORT, {aaf_to_cluster(2, 2)}), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(add_mappings(pair.listener, AAF_PORT, {aaf_to_cluster(1, 2)}), atdecc::AEM_STATUS_SUCCESS);
+    stop_both(pair);
+}
+
+TEST(avb_entity_kit_mappings, the_mappings_a_controller_sets_are_saved_and_in_force_again_after_a_restart)
+{
+    // Milan v1.3 5.3.10.1: "This list shall be saved in a non-volatile memory and restored after
+    // a power cycle."
+    StateDir const dir{"statusbar_state_dir_mappings_functional_test"};
+    auto const file = dir.entity / entity_state_file::AUDIO_MAPPINGS;
+    auto expected = first_eight(AAF_STREAM);
+    expected[0] = aaf_to_cluster(1, 0);
+    expected[1] = aaf_to_cluster(0, 1);
+    {
+        KitPair pair{"milan13", dir.listener_config("milan13")};
+        EXPECT_FALSE(std::filesystem::exists(file));  // nothing set, nothing saved
+        swap_the_first_two(pair.listener);
+        // Every port that has dynamic mappings is named, the one nobody touched with those it has.
+        auto const saved = load_audio_mappings(file.string());
+        EXPECT_TRUE(saved.has_value() && saved->size() == 2);
+        EXPECT_TRUE(saved->at(0).port_type == PORT_INPUT && saved->at(0).port_index == AM824_PORT);
+        EXPECT_TRUE(saved->at(0).mappings == first_eight(0));
+        EXPECT_TRUE(saved->at(1).port_type == PORT_INPUT && saved->at(1).port_index == AAF_PORT);
+        EXPECT_TRUE(saved->at(1).mappings == expected);
+        stop_both(pair);
+    }
+    // Another process, the same entity.
+    KitPair again{"milan13", dir.listener_config("milan13")};
+    EXPECT_TRUE(reported_map(again.listener, AAF_PORT).mappings == expected);
+    EXPECT_TRUE((aaf_table(again.listener) == std::array<uint8_t, 8>{1, 0, 2, 3, 4, 5, 6, 7}));
+    EXPECT_TRUE(reported_map(again.listener, AM824_PORT).mappings == first_eight(0));
+    stop_both(again);
+}
+
+TEST(avb_entity_kit_mappings, a_port_a_controller_left_with_no_mapping_starts_with_none)
+{
+    StateDir const dir{"statusbar_state_dir_unmapped_functional_test"};
+    {
+        KitPair pair{"milan13", dir.listener_config("milan13")};
+        unmap(StreamOf{.kit = pair.listener, .index = AAF_STREAM});
+        EXPECT_EQ(
+            text_of(dir.entity / entity_state_file::AUDIO_MAPPINGS).substr(0, 41),
+            std::string{"statusbar-audio-mappings v1\nport input 0\n"});
+        stop_both(pair);
+    }
+    KitPair again{"milan13", dir.listener_config("milan13")};
+    auto const map = reported_map(again.listener, AAF_PORT);
+    EXPECT_TRUE(map.status == atdecc::AEM_STATUS_SUCCESS && map.number_of_maps == 1 && map.mappings.empty());
+    EXPECT_TRUE((aaf_table(again.listener) == std::array<uint8_t, 8>{NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE}));
+    EXPECT_EQ(reported_map(again.listener, AM824_PORT).mappings.size(), size_t{8});
+    stop_both(again);
+}
+
+TEST(avb_entity_kit_mappings, saved_mappings_that_hold_no_longer_and_a_file_that_cannot_be_read_give_the_first_ones)
+{
+    StateDir const dir{"statusbar_state_dir_stale_mappings_functional_test"};
+    std::filesystem::create_directories(dir.entity);
+    auto const file = dir.entity / entity_state_file::AUDIO_MAPPINGS;
+    // The AAF input was saved on two channels; a mapping saved for its port names channel 7.
+    std::array const narrow{SavedStreamFormat{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_INPUT, .descriptor_index = AAF_STREAM, .format = aaf_96k_of(2)}};
+    EXPECT_TRUE(save_stream_formats((dir.entity / entity_state_file::STREAM_FORMATS).string(), narrow).has_value());
+    std::ofstream{file, std::ios::binary} << "statusbar-audio-mappings v1\nport input 1\nmap input 1 1 7 0 0\n";
+    {
+        KitPair pair{"milan13", dir.listener_config("milan13")};
+        // The port's first mappings for the format it has: two channels.
+        EXPECT_TRUE((reported_map(pair.listener, AAF_PORT).mappings == Mappings{aaf_to_cluster(0, 0), aaf_to_cluster(1, 1)}));
+        EXPECT_TRUE((aaf_table(pair.listener) == std::array<uint8_t, 8>{0, 1, NONE, NONE, NONE, NONE, NONE, NONE}));
+        // The port the file does not name has its first ones too.
+        EXPECT_TRUE(reported_map(pair.listener, AM824_PORT).mappings == first_eight(0));
+        stop_both(pair);
+    }
+    std::ofstream{file, std::ios::binary | std::ios::trunc} << "not the file\n";
+    KitPair again{"milan13", dir.listener_config("milan13")};
+    EXPECT_EQ(reported_map(again.listener, AAF_PORT).mappings.size(), size_t{2});
+    EXPECT_EQ(reported_map(again.listener, AM824_PORT).mappings.size(), size_t{8});
+    stop_both(again);
+}
+
+TEST(avb_entity_kit_mappings, a_kit_started_again_with_no_state_directory_keeps_the_mappings_it_had)
+{
+    StateDir const dir{"statusbar_state_dir_absent_mappings_functional_test"};
+    std::filesystem::remove_all(dir.state);
+    KitPair pair{"classic", dir.listener_config("classic")};
+    swap_the_first_two(pair.listener);
+    EXPECT_FALSE(std::filesystem::exists(dir.state));
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    bring_up(pair.listener);
+    EXPECT_EQ(reported_map(pair.listener, AAF_PORT).mappings.front(), aaf_to_cluster(1, 0));
+    EXPECT_TRUE((aaf_table(pair.listener) == std::array<uint8_t, 8>{1, 0, 2, 3, 4, 5, 6, 7}));
+    stop_both(pair);
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_kit_functional_test)

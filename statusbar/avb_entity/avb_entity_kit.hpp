@@ -27,6 +27,7 @@
 /// reactor thread (see each hook).
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
+#include "statusbar/avb_entity/avb_entity_audio_mappings_file.hpp"
 #include "statusbar/avb_entity/avb_entity_clock_sources.hpp"
 #include "statusbar/avb_entity/avb_entity_crf_clock_recovery.hpp"
 #include "statusbar/avb_entity/avb_entity_entity_name_file.hpp"
@@ -351,7 +352,12 @@ class AvbEntityKit
     /// The kit's engines, specs, sample_rate() and TSpecs keep their rate: an entity whose streams
     /// run on them answers NOT_SUPPORTED; one running its own moves them and declares their TSpecs.
     using UnitRateFn = sg14::inplace_function<uint8_t(uint32_t rate, std::span<RetimedFormat const> streams), 32>;
-    void set_on_unit_rate_changed(UnitRateFn fn) noexcept { on_unit_rate_changed_ = std::move(fn); }
+    void set_on_unit_rate_changed(UnitRateFn fn) noexcept
+    {
+        on_unit_rate_changed_ = std::move(fn);
+        // The hook moves every stream to the unit's new rate, so a mapping held stays at its unit's rate.
+        host_.components().aem_handler.set_streams_follow_unit_rate(static_cast<bool>(on_unit_rate_changed_));
+    }
 
     /// The media clock of clock domain @p domain restarted: mr toggles on each of its open stream
     /// outputs (IEEE 1722-2025 4.7.4.4), on the next AVTPDU of each. The kit calls it when another
@@ -430,6 +436,23 @@ class AvbEntityKit
     /// model's (a Milan model does, any other does not).
     [[nodiscard]] auto milan_profile() const noexcept -> bool;
     [[nodiscard]] auto listener_specs() const noexcept -> StreamSpecs const& { return listener_specs_; }
+
+    // --- Audio mappings (Milan v1.3 5.3.9.1, 5.3.10.1, 5.4.2.26 to 5.4.2.28) ---
+    /// The entity's own data plane for the dynamic mappings of its stream ports, in place of the
+    /// kit's (nanoavb::AudioMappingsChangedFn: all of a port's new mappings, an AEM status back).
+    /// The kit's own feeds stream port input p from stream input p, any channel of the stream to
+    /// any cluster channel of the port, and refuses a mapping of another stream as BAD_ARGUMENTS
+    /// and any mapping of a stream port output as NOT_SUPPORTED. With either, the mappings a
+    /// controller sets are saved, and the saved ones are in force again at the next start; an
+    /// entity with its own data plane reads them then with audio_mappings(). Before start().
+    void set_on_audio_mappings_changed(nanoavb::AudioMappingsChangedFn fn) { on_audio_mappings_changed_ = std::move(fn); }
+    /// The dynamic mappings in force on stream port (@p port_type, @p port_index), in cluster
+    /// order: a view, good until they next change. Reactor thread.
+    [[nodiscard]] auto audio_mappings(uint16_t const port_type, uint16_t const port_index) const noexcept
+        -> std::span<nanoavb::DynamicAudioMapping const>
+    {
+        return audio_maps_.port(port_type, port_index);
+    }
     /// The rate the kit's engines were built with; a SET_SAMPLING_RATE does not change it
     /// (set_on_unit_rate_changed()), so any thread may read it.
     [[nodiscard]] auto sample_rate() const noexcept -> uint32_t { return sample_rate_; }
@@ -781,6 +804,40 @@ class AvbEntityKit
     void save_input_formats(uint16_t index, uint64_t format);
     /// The formats saved before the last stop, back to the stream inputs.
     void restore_input_formats();
+
+    /// The constructor's hooks: the storage handler's, then the audio mappings'.
+    void install_hooks();
+    /// What a start puts back for the stream inputs, in the order each needs the one before:
+    /// the unit's rate, the inputs' formats, the ports' audio mappings.
+    void restore_input_state();
+    /// Give the AEM handler the store of the dynamic mappings and the hook each change of them
+    /// goes through (change_audio_mappings).
+    void watch_audio_mappings();
+    /// A port's new mappings to the data plane, the entity's or the kit's; saved once in force.
+    [[nodiscard]] auto change_audio_mappings(
+        uint16_t port_type, uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings) -> uint8_t;
+    /// The kit's data plane for them: the listener hands stream input @p port_index on as they say.
+    [[nodiscard]] auto route_port_mappings(
+        uint16_t port_type, uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings) -> uint8_t;
+    /// The listener's channel table for stream input @p port_index, from its port's @p mappings.
+    void follow_input_mappings(uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings);
+    /// @p fn(port_type, port_index) for each stream port of the configuration that has dynamic mappings.
+    template <typename Fn>
+    void for_each_dynamic_port(Fn const& fn) const;
+    /// At a start, once the stream inputs have their formats: every dynamic port has the mappings
+    /// saved for it, or those it has before a controller sets any (first_port_mappings).
+    void restore_audio_mappings();
+    /// One port's, from @p saved when it names the port, and the listener's table for it.
+    void restore_port_mappings(uint16_t port_type, uint16_t port_index, SavedAudioMappings const& saved);
+    /// The port's mappings into the AEM handler's store: @p kept (the saved ones, nullptr when
+    /// the file does not name the port) when they still hold, else its first ones.
+    void seed_port_mappings(uint16_t port_type, uint16_t port_index, std::vector<nanoavb::DynamicAudioMapping> const* kept);
+    /// A stream port input's cluster channels in order from the channels of the stream input of
+    /// its index in order, as many as both have; none for a stream port output.
+    [[nodiscard]] auto first_port_mappings(uint16_t port_type, uint16_t port_index) const -> PortMappings;
+    /// Every dynamic port's mappings to the file audio-mappings, port (@p port_type,
+    /// @p port_index) with @p mappings, which the store takes only after the hook returns.
+    void save_audio_mappings(uint16_t port_type, uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings);
     /// One saved format to its input, when the model still describes it
     /// and the listener takes it; else the input stays as authored, and a
     /// status line says so.
@@ -859,6 +916,13 @@ class AvbEntityKit
     /// AUDIO_UNIT 0's CLOCK_DOMAIN, whose streams a SET_SAMPLING_RATE re-times; nullopt without
     /// the unit, or when another unit shares the domain (its rate would change with it).
     std::optional<uint16_t> retimed_clock_domain_;
+
+    /// The stream ports' dynamic audio mappings: the AEM handler in host_ changes them, so they
+    /// stand before it and go after it.
+    nanoavb::DynamicAudioMaps audio_maps_{};
+    nanoavb::AudioMappingsChangedFn on_audio_mappings_changed_{};
+    /// restore_audio_mappings() has run: the ports had their first mappings once.
+    bool first_mappings_given_{false};
 
     /// Reusable AVB control plane: talker/listener stream counts from the
     /// blob, 4 max listeners per talker stream.

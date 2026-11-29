@@ -64,8 +64,9 @@ Every model here keeps the Milan v1.3 descriptor rules that a model decides
 
 | Rule | In the model |
 |---|---|
-| An AUDIO_CLUSTER has one channel (5.3.3.8) | a stream port of eight channels is eight clusters of `"channels": 1`, and its maps pair stream channel *i* with cluster *i*, `cluster_ch` 0 |
-| A channel of a Stream Output has one static mapping at most (5.3.3.9) | each stream port's maps name its own stream: port 0 maps stream 0, port 1 stream 1 |
+| An AUDIO_CLUSTER has one channel (5.3.3.8) | a stream port of eight channels is eight clusters of `"channels": 1`, and the maps of an output port pair stream channel *i* with cluster *i*, `cluster_ch` 0 |
+| A channel of a Stream Output has one static mapping at most (5.3.3.9) | each output port's maps name its own stream: port 0 maps stream 0, port 1 stream 1 |
+| A Stream Port Input has no AUDIO_MAP (5.3.3.7, 5.3.3.9) | an entry of `input_ports` has `clusters` and no `maps`: its mappings are dynamic. The entity gives each port its first mappings when it starts, cluster *i* from channel *i* of the stream input of the port's index, and a controller changes them with ADD_AUDIO_MAPPINGS and REMOVE_AUDIO_MAPPINGS |
 | A STREAM_INPUT's buffer_length is at least 2.126 ms (5.3.3.4) | `"buffer_length": 2126000` (nanoseconds) on every entry of `streams_in`; left out, the field is 0 |
 | An AVB_INTERFACE has GPTP_SUPPORTED and SRP_SUPPORTED (5.3.3.5) | both in `avb_interfaces[].flags` |
 | A Stream Input that lists the Base format at a rate lists it for 1, 2, 4, 6 and 8 channels (6.5) | one entry of `formats` with `"up_to": true` beside the `format` the input starts on (below) |
@@ -142,9 +143,6 @@ rate, so a SET_STREAM_FORMAT may name any of them. `up_to` belongs in
 `formats` only: a current format never has the bit. With `formats` left
 out the list is the `format` alone, which is what a stream output wants:
 its static mappings hold in that one format.
-
-Not yet Milan in the models: the stream port inputs carry static maps,
-where 5.3.3.9 has the input mappings dynamic.
 
 The data plane takes its channel count from the first stream port: the
 channels of its clusters, summed.

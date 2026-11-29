@@ -71,10 +71,6 @@
                     "symbol": "INPUT_RIGHT",
                     "channels": 1
                   }
-                ],
-                "maps": [
-                  { "stream": 0, "stream_ch": 0, "cluster": 0, "cluster_ch": 0 },
-                  { "stream": 0, "stream_ch": 1, "cluster": 1, "cluster_ch": 0 }
                 ]
               }
             ],

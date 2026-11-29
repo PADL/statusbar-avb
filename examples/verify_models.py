@@ -291,6 +291,16 @@ def _output_mapping_faults(config) -> list[str]:
     return faults
 
 
+def _input_mapping_faults(config) -> list[str]:
+    """5.3.3.7, 5.3.3.9: a Stream Port Input has no AUDIO_MAP; its mappings are dynamic."""
+    return [
+        f"STREAM_PORT_INPUT {index} of AUDIO_UNIT '{unit.object_name}' has {len(port.maps)} AUDIO_MAP"
+        for unit in config.audio_units
+        for index, port in enumerate(unit.input_stream_ports)
+        if port.maps
+    ]
+
+
 def _cluster_faults(config) -> list[str]:
     """5.3.3.8: an AUDIO_CLUSTER has one channel."""
     return [
@@ -312,6 +322,7 @@ def milan_model_faults(entity) -> list[str]:
     for config in entity.configurations:
         faults += _cluster_faults(config)
         faults += _output_mapping_faults(config)
+        faults += _input_mapping_faults(config)
         faults += _input_format_faults(config)
         faults += _current_format_faults(config)
         faults += _media_clock_stream_faults(config)

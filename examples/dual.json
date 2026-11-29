@@ -143,56 +143,6 @@
                     "name": "Input 8",
                     "channels": 1
                   }
-                ],
-                "maps": [
-                  {
-                    "stream": 0,
-                    "stream_ch": 0,
-                    "cluster": 0,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 0,
-                    "stream_ch": 1,
-                    "cluster": 1,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 0,
-                    "stream_ch": 2,
-                    "cluster": 2,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 0,
-                    "stream_ch": 3,
-                    "cluster": 3,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 0,
-                    "stream_ch": 4,
-                    "cluster": 4,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 0,
-                    "stream_ch": 5,
-                    "cluster": 5,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 0,
-                    "stream_ch": 6,
-                    "cluster": 6,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 0,
-                    "stream_ch": 7,
-                    "cluster": 7,
-                    "cluster_ch": 0
-                  }
                 ]
               },
               {
@@ -228,56 +178,6 @@
                   {
                     "name": "Input 8",
                     "channels": 1
-                  }
-                ],
-                "maps": [
-                  {
-                    "stream": 1,
-                    "stream_ch": 0,
-                    "cluster": 0,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 1,
-                    "stream_ch": 1,
-                    "cluster": 1,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 1,
-                    "stream_ch": 2,
-                    "cluster": 2,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 1,
-                    "stream_ch": 3,
-                    "cluster": 3,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 1,
-                    "stream_ch": 4,
-                    "cluster": 4,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 1,
-                    "stream_ch": 5,
-                    "cluster": 5,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 1,
-                    "stream_ch": 6,
-                    "cluster": 6,
-                    "cluster_ch": 0
-                  },
-                  {
-                    "stream": 1,
-                    "stream_ch": 7,
-                    "cluster": 7,
-                    "cluster_ch": 0
                   }
                 ]
               }

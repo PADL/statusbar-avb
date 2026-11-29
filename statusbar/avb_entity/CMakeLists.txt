@@ -41,6 +41,7 @@ statusbar_add_module(
   statusbar::tsn
   statusbar::udptun
   TESTS
+  avb_entity_audio_mappings_file_test.cpp
   avb_entity_avb_info_mirror_test.cpp
   avb_entity_clock_sources_test.cpp
   avb_entity_descriptor_helpers_test.cpp

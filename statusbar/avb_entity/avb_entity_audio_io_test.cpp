@@ -271,9 +271,10 @@ TEST(audio_io_model, declares_streams_and_ports)
     EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_STREAM_INPUT), 3u);   // AM824 + AAF + CRF media-clock input
     EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_STREAM_OUTPUT), 3u);  // AM824 + AAF + CRF media clock
     // Two stream ports each way, each of eight one-channel clusters (Milan
-    // v1.3 5.3.3.8) under one map.
+    // v1.3 5.3.3.8). An output port has one map; an input port has none, its
+    // mappings being dynamic (5.3.3.7).
     EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER), 32u);
-    EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_AUDIO_MAP), 4u);
+    EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_AUDIO_MAP), 2u);
 }
 
 TEST(audio_io_model, crf_stream_output_is_milan_48k)

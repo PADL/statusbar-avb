@@ -1500,9 +1500,10 @@ def test_json_read_simple_stereo():
     assert au.input_stream_ports[0].clusters[0].object_name == "Left In"
     assert au.input_stream_ports[0].clusters[0].channel_count == 1
 
-    # Maps
-    assert len(au.input_stream_ports[0].maps) == 1
-    assert len(au.input_stream_ports[0].maps[0].mappings) == 2
+    # Maps: an input port's mappings are dynamic (Milan v1.3 5.3.3.7), an output port's static
+    assert len(au.input_stream_ports[0].maps) == 0
+    assert len(au.output_stream_ports[0].maps) == 1
+    assert len(au.output_stream_ports[0].maps[0].mappings) == 2
 
     # AVB interface
     assert len(config.avb_interfaces) == 1
@@ -1905,6 +1906,27 @@ def test_milan_gptp_clock_source_rules():
     assert any("not SINGLE" in f for f in rules.milan_model_faults(broken))
 
     print("  [+] Milan gPTP clock source rules: OK")
+
+
+def test_milan_input_ports_have_no_audio_map():
+    """Milan v1.3 5.3.3.7, 5.3.3.9: a Stream Port Input has no AUDIO_MAP."""
+    from aemxml.json_reader import read_json
+
+    rules = _verify_models_module()
+    path = Path(__file__).parent.parent.parent / "examples" / "simple_stereo.json"
+    model = json.loads(path.read_text())
+    port = model["entity"]["configurations"][0]["audio_units"][0]["input_ports"][0]
+    assert "maps" not in port
+    config = read_json(json.dumps(model)).configurations[0]
+    assert rules._input_mapping_faults(config) == []
+
+    port["maps"] = [{"stream": 0, "stream_ch": 0, "cluster": 0, "cluster_ch": 0}]
+    mapped = read_json(json.dumps(model))
+    faults = rules._input_mapping_faults(mapped.configurations[0])
+    assert len(faults) == 1 and "STREAM_PORT_INPUT 0" in faults[0], faults
+    assert any("AUDIO_MAP" in f for f in rules.milan_model_faults(mapped))
+
+    print("  [+] Milan input ports have no AUDIO_MAP: OK")
 
 
 def test_configuration_counts_list_top_level_types_only():
@@ -3208,6 +3230,7 @@ def main():
         test_json_timing_round_trip_and_errors,
         test_aemxml_ptp_port_flags_are_the_ports,
         test_milan_gptp_clock_source_rules,
+        test_milan_input_ports_have_no_audio_map,
         test_configuration_counts_list_top_level_types_only,
         test_json_to_xml_round_trip,
         test_json_symbols_to_blob,

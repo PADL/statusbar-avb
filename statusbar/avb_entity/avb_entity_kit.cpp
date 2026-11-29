@@ -109,7 +109,13 @@ AvbEntityKit::AvbEntityKit(
     make_listener_streams(last_gptp_ns, audio_sink);
     configure_control_plane();
     seed_talker_streams();
+    install_hooks();
+}
+
+void AvbEntityKit::install_hooks()
+{
     install_storage_hooks();
+    watch_audio_mappings();
 }
 
 void AvbEntityKit::make_listener_streams(std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* const audio_sink)
@@ -607,6 +613,143 @@ void AvbEntityKit::restore_input_formats()
     }
     for (auto const& one : *saved) {
         restore_input_format(one);
+    }
+}
+
+//
+// Audio mappings (Milan v1.3 5.3.9.1, 5.3.10.1)
+//
+
+void AvbEntityKit::watch_audio_mappings()
+{
+    auto& aem = host_.components().aem_handler;
+    aem.set_dynamic_audio_maps(&audio_maps_);
+    aem.set_on_audio_mappings_changed(
+        [this](uint16_t const type, uint16_t const index, std::span<nanoavb::DynamicAudioMapping const> const mappings) {
+            return change_audio_mappings(type, index, mappings);
+        });
+}
+
+auto AvbEntityKit::change_audio_mappings(
+    uint16_t const port_type, uint16_t const port_index, std::span<nanoavb::DynamicAudioMapping const> const mappings) -> uint8_t
+{
+    uint8_t const status = on_audio_mappings_changed_ ? on_audio_mappings_changed_(port_type, port_index, mappings)
+                                                      : route_port_mappings(port_type, port_index, mappings);
+    if (status == atdecc::AEM_STATUS_SUCCESS) {
+        // Milan v1.3 5.3.10.1: "This list shall be saved in a non-volatile memory and restored
+        // after a power cycle."
+        save_audio_mappings(port_type, port_index, mappings);
+    }
+    return status;
+}
+
+auto AvbEntityKit::route_port_mappings(
+    uint16_t const port_type, uint16_t const port_index, std::span<nanoavb::DynamicAudioMapping const> const mappings) -> uint8_t
+{
+    // The kit transmits what its talker engines make: it has no path from a cluster to a stream
+    // output's channel to change.
+    if (port_type != DESCRIPTOR_STREAM_PORT_INPUT || listener_ == nullptr) {
+        return atdecc::AEM_STATUS_NOT_SUPPORTED;
+    }
+    // Stream port input p is fed by stream input p: each stream is received on its own, at its
+    // own times, and nothing here brings two of them together.
+    if (!all_of_stream(mappings, port_index)) {
+        return atdecc::AEM_STATUS_BAD_ARGUMENTS;
+    }
+    follow_input_mappings(port_index, mappings);
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+void AvbEntityKit::follow_input_mappings(uint16_t const port_index, std::span<nanoavb::DynamicAudioMapping const> const mappings)
+{
+    auto const clusters = host_.components().aem_handler.port_cluster_channels(DESCRIPTOR_STREAM_PORT_INPUT, port_index);
+    if (clusters.has_value()) {
+        listener_->set_channel_sources(port_index, input_channel_sources(*clusters, port_index, mappings));
+    }
+}
+
+template <typename Fn>
+void AvbEntityKit::for_each_dynamic_port(Fn const& fn) const
+{
+    auto const& aem = host_.components().aem_handler;
+    for (uint16_t const type : {DESCRIPTOR_STREAM_PORT_INPUT, DESCRIPTOR_STREAM_PORT_OUTPUT}) {
+        for (uint16_t index = 0; aem.port_cluster_channels(type, index).has_value(); ++index) {
+            if (aem.has_dynamic_map(type, index)) {
+                fn(type, index);
+            }
+        }
+    }
+}
+
+auto AvbEntityKit::first_port_mappings(uint16_t const port_type, uint16_t const port_index) const -> PortMappings
+{
+    auto const clusters = host_.components().aem_handler.port_cluster_channels(port_type, port_index);
+    if (port_type != DESCRIPTOR_STREAM_PORT_INPUT || !clusters.has_value()) {
+        return {};
+    }
+    auto const format =
+        storage_handler_.current_stream_format(stream_ref(DESCRIPTOR_STREAM_INPUT, port_index)).value_or(ieee::Eui64{}).to_uint64();
+    return mappings_in_order(*clusters, port_index, decode_stream_format(format).channels);
+}
+
+void AvbEntityKit::restore_audio_mappings()
+{
+    auto const path = state_kind_file(entity_state_file::AUDIO_MAPPINGS, false);
+    auto saved = path.empty() ? success(SavedAudioMappings{}) : load_audio_mappings(path);
+    if (!saved) {
+        host_.ctl_log().error(
+            "state: the saved audio mappings cannot be read (error {}); the ports have their first mappings",
+            saved.error().value());
+        saved = success(SavedAudioMappings{});
+    }
+    for_each_dynamic_port(
+        [this, &saved](uint16_t const type, uint16_t const index) { restore_port_mappings(type, index, *saved); });
+    first_mappings_given_ = true;
+}
+
+void AvbEntityKit::restore_port_mappings(uint16_t const port_type, uint16_t const port_index, SavedAudioMappings const& saved)
+{
+    auto const kept = std::ranges::find_if(saved, [port_type, port_index](SavedPortMappings const& port) {
+        return port.port_type == port_type && port.port_index == port_index;
+    });
+    seed_port_mappings(port_type, port_index, kept != saved.end() ? &kept->mappings : nullptr);
+    if (port_type == DESCRIPTOR_STREAM_PORT_INPUT && listener_ != nullptr && !on_audio_mappings_changed_) {
+        follow_input_mappings(port_index, audio_maps_.port(port_type, port_index));
+    }
+}
+
+void AvbEntityKit::seed_port_mappings(
+    uint16_t const port_type, uint16_t const port_index, std::vector<nanoavb::DynamicAudioMapping> const* const kept)
+{
+    auto& aem = host_.components().aem_handler;
+    bool const took = kept != nullptr && aem.seed_audio_mappings(port_type, port_index, *kept) == atdecc::AEM_STATUS_SUCCESS;
+    // A port no file names keeps, at a later start of the same kit, what it had at its stop.
+    if (took || (kept == nullptr && first_mappings_given_)) {
+        return;
+    }
+    if (kept != nullptr) {
+        host_.ctl_log().status(
+            "state: the saved audio mappings of stream port {} hold no longer; it has its first ones", port_index);
+    }
+    if (aem.seed_audio_mappings(port_type, port_index, first_port_mappings(port_type, port_index)) != atdecc::AEM_STATUS_SUCCESS) {
+        host_.ctl_log().status("state: stream port {} of type {:#06x} starts with no audio mapping", port_index, port_type);
+    }
+}
+
+void AvbEntityKit::save_audio_mappings(
+    uint16_t const port_type, uint16_t const port_index, std::span<nanoavb::DynamicAudioMapping const> const mappings)
+{
+    auto const path = state_kind_file(entity_state_file::AUDIO_MAPPINGS, true);
+    if (path.empty()) {
+        return;
+    }
+    SavedAudioMappings keep{};
+    for_each_dynamic_port([&](uint16_t const type, uint16_t const index) {
+        auto const held = type == port_type && index == port_index ? mappings : audio_maps_.port(type, index);
+        keep.push_back({.port_type = type, .port_index = index, .mappings = {held.begin(), held.end()}});
+    });
+    if (auto const saved = avb_entity::save_audio_mappings(path, keep); !saved) {
+        host_.ctl_log().error("state: the audio mappings were not saved (error {})", saved.error().value());
     }
 }
 
@@ -1903,10 +2046,17 @@ void AvbEntityKit::attach_listener_rx(std::span<ieee::Eui48 const> const rx_grou
     // The started/stopped state is restored with the binding (5.3.8.7),
     // and a restored binding is bound from here on.
     follow_milan_bindings();
+    restore_input_state();
+}
+
+void AvbEntityKit::restore_input_state()
+{
     // The unit's saved rate first (5.3.5.1), then each input's format, saved when a controller
     // last set it (5.3.8.1): a saved format is one of the rate saved with it.
     restore_sampling_rates();
     restore_input_formats();
+    // And then the mappings (5.3.10.1): each names a channel of its stream's format.
+    restore_audio_mappings();
 }
 
 void AvbEntityKit::finish_start()

@@ -907,19 +907,15 @@ TEST(avb_entity_kit_rate, a_bound_milan_input_keeps_the_rate)
     EXPECT_EQ(controllers.rate(), 48'000U);
 }
 
-// Milan v1.3 Section 5.4.2.13: a mapping held on a stream at the rate in force refuses a re-time,
-// the data plane not asked; once it is removed the unit re-times.
-TEST(avb_entity_kit_rate, a_held_mapping_refuses_a_retime)
+// Milan v1.3 Section 5.4.2.13 lets a PAAD-AE refuse a rate that would leave a mapping on a stream
+// at another rate. The kit's data plane hook re-times every stream with its unit, so none is
+// left: a mapping held does not refuse the re-time, and holds after it. With no such hook the
+// stream would stay at its rate, and the rate is refused.
+TEST(avb_entity_kit_rate, a_held_mapping_is_re_timed_with_its_stream)
 {
     KitUnderTest kit{make_rates_config("classic")};
     RateControllers controllers{kit};
-    UnitRateRecorder data_plane;
-    data_plane.install(kit);
     auto& aem = kit->host().components().aem_handler;
-    auto const maps = std::make_unique<nanoavb::DynamicAudioMaps>();
-    aem.set_dynamic_audio_maps(maps.get());
-    aem.set_on_audio_mappings_changed(
-        [](uint16_t, uint16_t, std::span<nanoavb::DynamicAudioMapping const>) -> uint8_t { return atdecc::AEM_STATUS_SUCCESS; });
     auto const mapping = [&controllers](uint16_t const command) {
         std::array<uint8_t, atdecc::aem::AemAudioMappingsCommandHeader::LENGTH + atdecc::aem::AemAudioMapping::LENGTH> body{};
         span_store(
@@ -932,15 +928,17 @@ TEST(avb_entity_kit_rate, a_held_mapping_refuses_a_retime)
         return controllers.command(RATE_CONTROLLER_A, RATE_MAC_A, command, body);
     };
     EXPECT_EQ(mapping(atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(kit->audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0).size(), size_t{1});
     EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_NOT_SUPPORTED);
-    EXPECT_TRUE(data_plane.asked.empty());
     EXPECT_EQ(controllers.rate(), 48'000U);
 
-    EXPECT_EQ(mapping(atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS), atdecc::AEM_STATUS_SUCCESS);
+    UnitRateRecorder data_plane;
+    data_plane.install(kit);
     EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_SUCCESS);
     EXPECT_EQ(data_plane.asked.size(), size_t{1});
+    EXPECT_EQ(controllers.rate(), 96'000U);
+    EXPECT_EQ(kit->audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0).size(), size_t{1});
     EXPECT_TRUE(aem.mappings_hold());
-    aem.set_dynamic_audio_maps(nullptr);
 }
 
 // IEEE 1722-2016 Clause 4.4.4.3: a re-timed stream output's media clock restarts, so its mr
