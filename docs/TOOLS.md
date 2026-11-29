@@ -141,8 +141,10 @@ statusbar-aemxml dump entity.bin
 
 `atdecc-ctl --command` accepts `list`, `validate`, `connect`, `disconnect`,
 `get-rx-state`, `get-tx-state`, `set-clock-source`, `get-clock-source`,
-`set-signal-selector`, `get-signal-selector`, `identify` (`--state=on|off`),
-`batch` (TOML `--file`) and `supervise` (`--file`, `--watch-ms`).
+`set-signal-selector`, `get-signal-selector`, `set-name`, `get-name`,
+`set-max-transit-time`, `get-max-transit-time`, `identify`
+(`--state=on|off`), `batch` (TOML `--file`) and `supervise` (`--file`,
+`--watch-ms`).
 `--backend=raw|avb` picks the controller's own state machines over the raw
 socket (default) or, on macOS, the system AVB framework (needed to reach the
 Mac's own virtual entities); `statusbar-atdecc-controller` takes the same
@@ -166,6 +168,29 @@ same commands are `ControllerService::set_name()`, `get_name()`,
 `set_max_transit_time()` and `get_max_transit_time()`, and the
 `ControllerSimple` actions SetName, GetName, SetMaxTransitTime and
 GetMaxTransitTime, for a program built on the controller.
+
+The name and max transit time commands take `--entity` and:
+
+| Command | Options | Sends |
+|---|---|---|
+| `set-name` | `--descriptor-type` (a name like `STREAM_OUTPUT` or an integer; `ENTITY` by default), `--descriptor` (its index), `--name-index` (an ENTITY's 1 is its group name), `--name`, or `--default-name` for an empty name | SET_NAME |
+| `get-name` | the same three that name the descriptor | GET_NAME |
+| `set-max-transit-time` | `--descriptor` (the STREAM_OUTPUT index), `--max-transit-time-ns` | SET_MAX_TRANSIT_TIME |
+| `get-max-transit-time` | `--descriptor` | GET_MAX_TRANSIT_TIME |
+
+Each prints the entity's answer with the name or the time it gave, the
+time in force when it refuses a new one, and exits 0 only for SUCCESS. A
+name longer than 64 octets is refused by the tool. It sets no bound on the
+time: an entity says what it takes. `set-name` without `--name` is an
+error, so that a name is not emptied by a forgotten option;
+`--default-name` sends the empty name an entity takes as "the default
+again".
+
+```bash
+statusbar-atdecc-ctl --interface=eth0 --command=set-name --entity=node-a --name="Stage left"
+statusbar-atdecc-ctl --interface=eth0 --command=set-name --entity=node-a --descriptor-type=STREAM_OUTPUT --descriptor=1 --name=Keys
+statusbar-atdecc-ctl --interface=eth0 --command=set-max-transit-time --entity=node-a --descriptor=1 --max-transit-time-ns=3000000
+```
 
 Every `atdecc-ctl` command starts with an ENTITY_DISCOVER and a discovery
 window (1.5 s unless `--discover-ms` says otherwise). An entity may answer

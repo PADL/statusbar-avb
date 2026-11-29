@@ -654,4 +654,116 @@ TEST(atdecc_ctl_handshake, only_our_rx_response_for_the_sink_confirms)
         confirms_sink_command(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1), false, sink, 1));
 }
 
+//
+// set-name, get-name, set-max-transit-time, get-max-transit-time
+//
+
+namespace {
+
+Eui64 const VALUE_TARGET{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+
+/// The action of @p command, and whether it could be made.
+auto action_of(ValueCommand const& command) -> std::optional<ControllerAction>
+{
+    std::string err;
+    return value_command_action(command, VALUE_TARGET, err);
+}
+
+/// The reason @p command cannot be made; empty when it can.
+auto fault_of(ValueCommand const& command) -> std::string
+{
+    std::string err;
+    return value_command_action(command, VALUE_TARGET, err).has_value() ? std::string{} : err;
+}
+
+}  // namespace
+
+TEST(ctl_value_commands, each_command_sends_its_aem_command_and_no_other_does)
+{
+    EXPECT_TRUE(value_command_code("set-name") == atdecc::AEM_COMMAND_SET_NAME);
+    EXPECT_TRUE(value_command_code("get-name") == atdecc::AEM_COMMAND_GET_NAME);
+    EXPECT_TRUE(value_command_code("set-max-transit-time") == atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME);
+    EXPECT_TRUE(value_command_code("get-max-transit-time") == atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME);
+    EXPECT_FALSE(value_command_code("set-clock-source").has_value());
+    EXPECT_FALSE(value_command_code("").has_value());
+}
+
+TEST(ctl_value_commands, set_name_names_the_descriptor_its_name_index_and_the_name)
+{
+    auto const action =
+        action_of({.command = "set-name", .descriptor_type = "STREAM_OUTPUT", .descriptor = 2, .name_index = 0, .name = "Keys"});
+    EXPECT_TRUE(action.has_value());
+    EXPECT_TRUE(action->kind == ControllerActionKind::SetName);
+    EXPECT_EQ(action->request.talker_entity_id, VALUE_TARGET);
+    EXPECT_EQ(action->request.desc_type, 0x0006);
+    EXPECT_EQ(action->request.desc_index, 2);
+    EXPECT_EQ(action->request.name_index, 0);
+    EXPECT_TRUE(std::string(action->request.control_values.begin(), action->request.control_values.end()) == "Keys");
+
+    // The entity's group name: ENTITY by default, name 1.
+    auto const group = action_of({.command = "set-name", .name_index = 1, .name = "Band"});
+    EXPECT_TRUE(group.has_value() && group->request.desc_type == 0x0000 && group->request.name_index == 1);
+    // An empty name is a name: the default one back.
+    auto const empty = action_of({.command = "set-name", .name = std::string{}});
+    EXPECT_TRUE(empty.has_value() && empty->request.control_values.empty());
+}
+
+TEST(ctl_value_commands, get_name_needs_no_name_and_takes_a_numeric_type)
+{
+    auto const action = action_of({.command = "get-name", .descriptor_type = "0x24", .descriptor = 0});
+    EXPECT_TRUE(action.has_value());
+    EXPECT_TRUE(action->kind == ControllerActionKind::GetName);
+    EXPECT_EQ(action->request.desc_type, 0x0024);  // CLOCK_DOMAIN
+}
+
+TEST(ctl_value_commands, a_name_command_says_what_is_wrong_with_its_options)
+{
+    EXPECT_TRUE(fault_of({.command = "set-name"}).find("--name is required") != std::string::npos);
+    EXPECT_TRUE(
+        fault_of({.command = "set-name", .descriptor_type = "NO_SUCH", .name = "x"}).find("--descriptor-type") !=
+        std::string::npos);
+    EXPECT_TRUE(fault_of({.command = "set-name", .name_index = 70000, .name = "x"}).find("--name-index") != std::string::npos);
+    EXPECT_TRUE(fault_of({.command = "get-name", .descriptor = -1}).find("--descriptor must") != std::string::npos);
+    EXPECT_TRUE(fault_of({.command = "set-name", .name = std::string(65, 'x')}).find("longer than 64") != std::string::npos);
+    EXPECT_TRUE(fault_of({.command = "set-name", .name = std::string(64, 'x')}).empty());
+}
+
+TEST(ctl_value_commands, the_max_transit_time_commands_name_the_stream_output_and_the_time)
+{
+    auto const set = action_of({.command = "set-max-transit-time", .descriptor = 1, .max_transit_time_ns = 1'500'000});
+    EXPECT_TRUE(set.has_value());
+    EXPECT_TRUE(set->kind == ControllerActionKind::SetMaxTransitTime);
+    EXPECT_EQ(set->request.desc_index, 1);
+    EXPECT_EQ(set->request.max_transit_time_ns, uint64_t{1'500'000});
+    // The tool sets no upper bound: an entity says what it takes.
+    EXPECT_TRUE(action_of({.command = "set-max-transit-time", .max_transit_time_ns = 0x80000000LL}).has_value());
+    EXPECT_TRUE(action_of({.command = "set-max-transit-time", .max_transit_time_ns = 0}).has_value());
+    EXPECT_TRUE(fault_of({.command = "set-max-transit-time"}).find("--max-transit-time-ns is required") != std::string::npos);
+
+    auto const get = action_of({.command = "get-max-transit-time", .descriptor = 3});
+    EXPECT_TRUE(get.has_value() && get->kind == ControllerActionKind::GetMaxTransitTime && get->request.desc_index == 3);
+}
+
+TEST(ctl_value_commands, the_answer_is_said_with_the_name_or_the_time_the_entity_gave)
+{
+    CommandCompletedEvent time{};
+    time.command_type = atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME;
+    time.delivery = atdecc::AemCommandDelivery::Responded;
+    time.aem_status = atdecc::AEM_STATUS_STREAM_IS_RUNNING;  // a refusal carries the time in force
+    time.response.assign({0x00, 0x06, 0x00, 0x01, 0, 0, 0, 0, 0x00, 0x1E, 0x84, 0x80});
+    EXPECT_EQ(describe_value_answer(time), std::string{" stream_output=1 max_transit_time=2000000 ns"});
+    time.response.resize(4);
+    EXPECT_EQ(describe_value_answer(time), std::string{});
+
+    CommandCompletedEvent name{};
+    name.command_type = atdecc::AEM_COMMAND_GET_NAME;
+    name.delivery = atdecc::AemCommandDelivery::Responded;
+    name.aem_status = atdecc::AEM_STATUS_SUCCESS;
+    name.response.assign({0x00, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 'K', 'e', 'y', 's'});
+    name.response.resize(72, 0);
+    EXPECT_EQ(describe_value_answer(name), std::string{" name='Keys'"});
+    name.aem_status = atdecc::AEM_STATUS_NOT_IMPLEMENTED;  // a refused name command carries no name to say
+    EXPECT_EQ(describe_value_answer(name), std::string{});
+}
+
 TEST_MAIN(statusbar_atdecc_tools, atdecc_ctl_resolve_test)

@@ -15,6 +15,10 @@
 //   --command=disconnect      --talker NAME:UID --listener NAME:UID
 //   --command=set-clock-source --entity NAME --clock-source S [--clock-domain D]
 //   --command=get-clock-source --entity NAME             [--clock-domain D]
+//   --command=set-name --entity NAME [--descriptor-type T --descriptor I --name-index N] --name TEXT | --default-name
+//   --command=get-name --entity NAME [--descriptor-type T --descriptor I --name-index N]
+//   --command=set-max-transit-time --entity NAME --descriptor I --max-transit-time-ns NS
+//   --command=get-max-transit-time --entity NAME --descriptor I
 //   --command=identify        --entity NAME [--state on|off]
 //   --command=set-signal-selector --entity NAME [--descriptor N] --signal-type TYPE [--signal-index I] [--signal-output O]
 //   --command=get-signal-selector --entity NAME [--descriptor N]
@@ -90,9 +94,14 @@ struct Config
     int64_t discover_ms{0};  // 0: atdecc_tools::discovery_window_ms() picks it (run_controller)
     int64_t clock_domain{0};
     int64_t clock_source{0};
-    int64_t descriptor{0};     // signal-selector ops: SIGNAL_SELECTOR descriptor index
-    int64_t signal_index{0};   // set-signal-selector: source signal_index
-    int64_t signal_output{0};  // set-signal-selector: source signal_output
+    int64_t descriptor{0};                  // signal-selector ops: SIGNAL_SELECTOR descriptor index
+    int64_t signal_index{0};                // set-signal-selector: source signal_index
+    int64_t signal_output{0};               // set-signal-selector: source signal_output
+    std::string descriptor_type{"ENTITY"};  // set-name, get-name: the descriptor's type (name or integer)
+    int64_t name_index{0};                  // set-name, get-name: which name of the descriptor
+    std::string name;                       // set-name: the new name
+    bool default_name{false};               // set-name: send an empty name (the entity's default name back)
+    int64_t max_transit_time_ns{-1};        // set-max-transit-time: the presentation time offset
     int64_t interval_ms{700};  // deprecated/ignored (was the supervise counter-sample gap; supervise is now connection-state based)
     int64_t watch_ms{0};       // supervise: >0 => loop forever, sleeping this long between passes
     bool once{true};           // supervise: single pass (default); watch-ms>0 overrides
@@ -105,7 +114,8 @@ void add_target_specs(args::ArgumentSpecs& specs, Config& config)
     specs.add_choice(
         "command",
         "Action: list, validate, connect, disconnect, get-rx-state, get-tx-state, set-clock-source, get-clock-source, "
-        "set-signal-selector, get-signal-selector, identify, batch, supervise",
+        "set-signal-selector, get-signal-selector, set-name, get-name, set-max-transit-time, get-max-transit-time, "
+        "identify, batch, supervise",
         {"list",
          "validate",
          "connect",
@@ -116,6 +126,10 @@ void add_target_specs(args::ArgumentSpecs& specs, Config& config)
          "get-clock-source",
          "set-signal-selector",
          "get-signal-selector",
+         "set-name",
+         "get-name",
+         "set-max-transit-time",
+         "get-max-transit-time",
          "identify",
          "batch",
          "supervise"},
@@ -159,13 +173,48 @@ void add_op_specs(args::ArgumentSpecs& specs, Config& config)
 void add_signal_selector_specs(args::ArgumentSpecs& specs, Config& config)
 {
     specs.add<int64_t>(
-        "descriptor", "SIGNAL_SELECTOR descriptor index (signal-selector ops)", 0, [&](auto v) { config.descriptor = v; });
+        "descriptor",
+        "Descriptor index: the SIGNAL_SELECTOR of the signal-selector ops, the descriptor of set-name and get-name, the "
+        "STREAM_OUTPUT of the max-transit-time ops",
+        0,
+        [&](auto v) { config.descriptor = v; });
     specs.add<std::string>(
         "signal-type", "set-signal-selector: source descriptor type (name like AUDIO_CLUSTER, or integer)", "", [&](auto v) {
             config.signal_type = std::string{v};
         });
     specs.add<int64_t>("signal-index", "set-signal-selector: source signal_index", 0, [&](auto v) { config.signal_index = v; });
     specs.add<int64_t>("signal-output", "set-signal-selector: source signal_output", 0, [&](auto v) { config.signal_output = v; });
+}
+
+/// Options of the name and max transit time commands.
+void add_value_specs(args::ArgumentSpecs& specs, Config& config)
+{
+    specs.add<std::string>(
+        "descriptor-type",
+        "set-name, get-name: the descriptor's type (name like STREAM_OUTPUT, or integer)",
+        "ENTITY",
+        [&](auto v) { config.descriptor_type = std::string{v}; });
+    specs.add<int64_t>(
+        "name-index", "set-name, get-name: which name of the descriptor (an ENTITY's 1 is its group name)", 0, [&](auto v) {
+            config.name_index = v;
+        });
+    specs.add<std::string>(
+        "name", "set-name: the new name, UTF-8 of at most 64 octets", "", [&](auto v) { config.name = std::string{v}; });
+    specs.add<bool>(
+        "default-name", "set-name: send an empty name, which asks the entity for its default name back", false, [&](auto v) {
+            config.default_name = v;
+        });
+    specs.add<int64_t>("max-transit-time-ns", "set-max-transit-time: the presentation time offset in nanoseconds", -1, [&](auto v) {
+        config.max_transit_time_ns = v;
+    });
+}
+
+/// Options of the commands that name a descriptor: the signal selector ones, the name ones and
+/// the max transit time ones.
+void add_descriptor_command_specs(args::ArgumentSpecs& specs, Config& config)
+{
+    add_signal_selector_specs(specs, config);
+    add_value_specs(specs, config);
 }
 
 /// Options of supervise, and --trace.
@@ -189,7 +238,7 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
     args::ArgumentSpecs specs;
     add_target_specs(specs, config);
     add_op_specs(specs, config);
-    add_signal_selector_specs(specs, config);
+    add_descriptor_command_specs(specs, config);
     add_supervise_and_trace_specs(specs, config);
     return specs;
 }
@@ -1194,6 +1243,74 @@ auto run_file_command(Config const& config, MessageReactor& reactor, ControllerS
     return 1;
 }
 
+/// The options of a name or max transit time command as the pure layer takes them. An option not
+/// given arrives as its default, so a name is one that is not empty, or the empty one --default-name asks for.
+auto value_command_of(Config const& config) -> atdecc_tools::ValueCommand
+{
+    bool const named = config.default_name || !config.name.empty();
+    return atdecc_tools::ValueCommand{
+        .command = config.command,
+        .descriptor_type = config.descriptor_type,
+        .descriptor = config.descriptor,
+        .name_index = config.name_index,
+        .name = named ? std::optional{config.default_name ? std::string{} : config.name} : std::nullopt,
+        .max_transit_time_ns = config.max_transit_time_ns};
+}
+
+/// What a name or max transit time command is sent to, for the console. A max transit time is a
+/// STREAM_OUTPUT's whatever --descriptor-type says.
+auto value_command_label(Config const& config) -> std::string
+{
+    bool const named = config.command == "set-name" || config.command == "get-name";
+    std::string_view const type = named ? std::string_view{config.descriptor_type} : std::string_view{"STREAM_OUTPUT"};
+    return std::format("{} {} {} {}", config.command, config.entity, type, config.descriptor);
+}
+
+/// Say what @p config sends, send @p action and print what the entity answered: true when it answered SUCCESS.
+auto send_value_command(
+    MessageReactor& reactor, ControllerSimple& ctrl, ControllerAction const& action, uint16_t const code, Config const& config)
+    -> bool
+{
+    std::println("{} ...", value_command_label(config));
+    ctrl.dispatch(action, elapsed_ns());
+    atdecc_tools::CommandCompletedEvent done{};
+    if (!await_command(reactor, ctrl, code, done)) {
+        std::println("  FAILED (no completion within 5s)");
+        return false;
+    }
+    std::println("  {}{}", describe_completion(done), atdecc_tools::describe_value_answer(done));
+    return done.ok();
+}
+
+/// The action of a name or max transit time command for the entity --entity names; nullopt with
+/// the reason in @p err, which arrives saying that --entity is missing.
+auto value_action(Config const& config, MessageReactor& reactor, ControllerSimple& ctrl, std::string& err)
+    -> std::optional<ControllerAction>
+{
+    if (config.entity.empty()) {
+        return std::nullopt;
+    }
+    auto const snap = snapshot_with(reactor, ctrl, {config.entity});
+    auto const entity = atdecc_tools::resolve_entity(config.entity, snap, err);
+    return entity ? atdecc_tools::value_command_action(value_command_of(config), *entity, err) : std::nullopt;
+}
+
+/// set-name, get-name, set-max-transit-time and get-max-transit-time: nullopt for any other command.
+auto run_value_command(Config const& config, MessageReactor& reactor, ControllerSimple& ctrl) -> std::optional<int>
+{
+    auto const code = atdecc_tools::value_command_code(config.command);
+    if (!code.has_value()) {
+        return std::nullopt;
+    }
+    std::string err{"--entity is required"};
+    auto const action = value_action(config, reactor, ctrl, err);
+    if (!action.has_value()) {
+        std::println(stderr, "Error: {}", err);
+        return 1;
+    }
+    return send_value_command(reactor, ctrl, *action, *code, config) ? 0 : 1;
+}
+
 /// Discover, then run the one command @p config names.
 auto run_command(Config const& config, MessageReactor& reactor, ControllerSimple* ctrl, itc::StopToken& stop) -> int
 {
@@ -1202,6 +1319,9 @@ auto run_command(Config const& config, MessageReactor& reactor, ControllerSimple
         return *rc;
     }
     if (auto const rc = run_op_command(config, reactor, ctrl)) {
+        return *rc;
+    }
+    if (auto const rc = run_value_command(config, reactor, *ctrl)) {
         return *rc;
     }
     return run_file_command(config, reactor, ctrl, stop);

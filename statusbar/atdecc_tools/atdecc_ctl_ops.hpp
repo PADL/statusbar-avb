@@ -9,9 +9,12 @@
 /// unit-testable without a socket or a live network.
 
 #include "statusbar/atdecc/atdecc_acmp_types.hpp"
+#include "statusbar/atdecc/atdecc_aecp_aem.hpp"
+#include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc_tools/atdecc_controller_model.hpp"
 #include "statusbar/atdecc_tools/atdecc_tools_common.hpp"
+#include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/toml/toml.hpp"
 
@@ -704,6 +707,143 @@ namespace detail {
 [[nodiscard]] inline auto is_stale(uint64_t sample1, uint64_t sample2) -> bool
 {
     return !(sample2 > sample1);
+}
+
+//
+// The name and max transit time commands (pure, network-free)
+//
+
+/// What a set-name, get-name, set-max-transit-time or get-max-transit-time
+/// command line asks for, as its options give it.
+struct ValueCommand
+{
+    std::string command;                    ///< one of the four
+    std::string descriptor_type{"ENTITY"};  ///< the name commands: a descriptor type name or integer
+    int64_t descriptor{0};                  ///< the descriptor's index; the STREAM_OUTPUT of the max transit time commands
+    int64_t name_index{0};                  ///< the name commands: which name (an ENTITY's 1 is its group name)
+    std::optional<std::string> name{};      ///< set-name: the new name
+    int64_t max_transit_time_ns{-1};        ///< set-max-transit-time: the presentation time offset; -1 for not given
+};
+
+/// The AEM command a ValueCommand's command sends; nullopt for any other command.
+[[nodiscard]] inline auto value_command_code(std::string_view const command) -> std::optional<uint16_t>
+{
+    if (command == "set-name" || command == "get-name") {
+        return command == "set-name" ? atdecc::AEM_COMMAND_SET_NAME : atdecc::AEM_COMMAND_GET_NAME;
+    }
+    if (command == "set-max-transit-time") {
+        return atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME;
+    }
+    return command == "get-max-transit-time" ? std::optional{atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME} : std::nullopt;
+}
+
+namespace detail {
+
+/// What is wrong with a name command's options; empty when nothing is.
+[[nodiscard]] inline auto name_command_fault(ValueCommand const& command, bool const type_known, bool const set) -> std::string
+{
+    if (!type_known) {
+        return "--descriptor-type must be a descriptor type name (e.g. STREAM_OUTPUT) or integer";
+    }
+    if (set && !command.name.has_value()) {
+        return "--name is required; --default-name sends an empty name, which asks for the default name back";
+    }
+    return command.name_index < 0 || command.name_index > 0xFFFF ? "--name-index must be 0..65535" : "";
+}
+
+/// The request of a name command: the descriptor's type, which of its names, and for a SET the name.
+[[nodiscard]] inline auto name_request(
+    ieee::Eui64 const& entity, uint16_t const type, uint16_t const name_index, std::string const& name) -> StreamRequest
+{
+    StreamRequest request{};
+    request.talker_entity_id = entity;
+    request.desc_type = type;
+    request.name_index = name_index;
+    request.control_values.assign(name.begin(), name.end());
+    return request;
+}
+
+/// The action of a name command for @p entity; nullopt with the reason in @p err.
+[[nodiscard]] inline auto name_action(ValueCommand const& command, ieee::Eui64 const& entity, std::string& err)
+    -> std::optional<ControllerAction>
+{
+    auto const type = parse_descriptor_type(command.descriptor_type);
+    bool const set = command.command == "set-name";
+    err = name_command_fault(command, type.has_value(), set);
+    if (!err.empty()) {
+        return std::nullopt;
+    }
+    return ControllerAction{
+        .kind = set ? ControllerActionKind::SetName : ControllerActionKind::GetName,
+        .request = name_request(entity, *type, static_cast<uint16_t>(command.name_index), command.name.value_or(std::string{}))};
+}
+
+/// The action of a max transit time command for @p entity; nullopt with the reason in @p err.
+[[nodiscard]] inline auto transit_time_action(ValueCommand const& command, ieee::Eui64 const& entity, std::string& err)
+    -> std::optional<ControllerAction>
+{
+    bool const set = command.command == "set-max-transit-time";
+    if (set && command.max_transit_time_ns < 0) {
+        err = "--max-transit-time-ns is required: the presentation time offset in nanoseconds, 0 or more";
+        return std::nullopt;
+    }
+    ControllerAction action{.kind = set ? ControllerActionKind::SetMaxTransitTime : ControllerActionKind::GetMaxTransitTime};
+    action.request.talker_entity_id = entity;
+    action.request.max_transit_time_ns = set ? static_cast<uint64_t>(command.max_transit_time_ns) : 0;
+    return action;
+}
+
+}  // namespace detail
+
+/// The controller action @p command asks for at @p entity. nullopt, with the
+/// reason in @p err, for an option that is missing or out of range. A name
+/// longer than 64 octets is refused here and not cut.
+[[nodiscard]] inline auto value_command_action(ValueCommand const& command, ieee::Eui64 const& entity, std::string& err)
+    -> std::optional<ControllerAction>
+{
+    bool const named = command.command == "set-name" || command.command == "get-name";
+    if (command.descriptor < 0 || command.descriptor > 0xFFFF ||
+        command.name.value_or(std::string{}).size() > atdecc::aem::AtdeccString::LENGTH) {
+        err = command.descriptor < 0 || command.descriptor > 0xFFFF ? "--descriptor must be 0..65535"
+                                                                    : "--name is longer than 64 octets";
+        return std::nullopt;
+    }
+    auto action = named ? detail::name_action(command, entity, err) : detail::transit_time_action(command, entity, err);
+    if (action.has_value()) {
+        action->request.desc_index = static_cast<uint16_t>(command.descriptor);
+    }
+    return action;
+}
+
+namespace detail {
+
+/// The name in a SET_NAME or GET_NAME response of at least 72 octets: what follows the 8 that name the descriptor.
+[[nodiscard]] inline auto answered_name(std::span<uint8_t const> const data) -> atdecc::aem::AtdeccString
+{
+    atdecc::aem::AtdeccString name{};
+    std::copy_n(data.begin() + atdecc::aem::AemNameCommandPayload::LENGTH, atdecc::aem::AtdeccString::LENGTH, name.value.begin());
+    return name;
+}
+
+}  // namespace detail
+
+/// What the entity answered a name or max transit time command with, for
+/// the console: " name='...'" for a name it gave, " stream_output=N
+/// max_transit_time=N ns" for a time (also when it refused a SET: the
+/// response then carries the time in force). Empty when the response has
+/// neither.
+[[nodiscard]] inline auto describe_value_answer(CommandCompletedEvent const& ev) -> std::string
+{
+    bool const transit =
+        ev.command_type == atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME || ev.command_type == atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME;
+    std::span<uint8_t const> const data{ev.response.data(), ev.response.size()};
+    if (transit && data.size() >= atdecc::aem::AemSetMaxTransitTimePayload::LENGTH) {
+        atdecc::aem::AemSetMaxTransitTimePayload body{};
+        span_load(body, data.first(atdecc::aem::AemSetMaxTransitTimePayload::LENGTH));
+        return std::format(" stream_output={} max_transit_time={} ns", body.descriptor_index.get(), body.max_transit_time.get());
+    }
+    bool const named = !transit && ev.ok() && data.size() >= atdecc::aem::AemNamePayload::LENGTH;
+    return named ? std::format(" name='{}'", detail::answered_name(data).as_string_view()) : std::string{};
 }
 
 }  // namespace statusbar::atdecc_tools
