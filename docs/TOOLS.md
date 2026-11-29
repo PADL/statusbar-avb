@@ -101,7 +101,7 @@ see "Saved state" in `ENTITY_CONSTRUCTION_KIT.md`.
 | `statusbar-atdecc-controller` | Interactive terminal-UI controller (ADP discovery, AEM descriptor read, ACMP connection management, SET_NAME of a stream or an entity, SET_MAX_TRANSIT_TIME of a stream output). | all |
 | `statusbar-atdecc-monitor` | Passively monitor ADP/AEM/ACMP from a live interface or a pcap; optional active descriptor-tree enumeration of one target. | all |
 | `statusbar-aem-control` | GET or SET one CONTROL descriptor's values on a target (`--set=` comma-separated values; omit to GET). | all |
-| `statusbar-aem-get-counters` | Poll a target's descriptor counters (GET_COUNTERS) at an interval, printing values and deltas. | all |
+| `statusbar-aem-get-counters` | Poll a target's descriptor counters (GET_COUNTERS) at an interval, printing values and deltas, each counter named by its descriptor's table: a stream input by default, `--descriptor-type` for a stream output (0x0006), the AVB interface (0x0009), a clock domain (0x0024) or the entity (0). | all |
 | `statusbar-aem-set-clock-source` | Discover a target and SET (default) or GET its CLOCK_DOMAIN media-clock source. | all |
 | `statusbar-atdecc-mvu` | Send one Milan vendor-unique command to a target and print its answer: `milan-info` (GET_MILAN_INFO), `bind` (BIND_STREAM), `unbind` (UNBIND_STREAM), `stream-input-info` (GET_STREAM_INPUT_INFO_EX). Exits 0 for SUCCESS, 1 for another status, 2 for no response. | all |
 | `statusbar-aecp-aa-analyzer` | Offline analysis of AECP Address-Access / Memory-Object firmware-upload sessions in a capture. | all |
@@ -133,6 +133,7 @@ statusbar-atdecc-monitor --pcap=capture.pcapng --enumerate
 statusbar-aem-control --interface=eth0 --target-entity-id=00:11:22:ff:fe:33:44:55 --descriptor-index=1          # GET
 statusbar-aem-control --interface=eth0 --target-entity-id=00:11:22:ff:fe:33:44:55 --descriptor-index=1 --set=-3.0
 statusbar-aem-get-counters --interface=eth0 --target-entity-id=00:11:22:ff:fe:33:44:55 --descriptor-index=0
+statusbar-aem-get-counters --interface=eth0 --target-entity-id=00:11:22:ff:fe:33:44:55 --descriptor-type=0x0024 --count=1
 statusbar-aem-set-clock-source --interface=eth0 --target-entity-id=00:11:22:ff:fe:33:44:55 --clock-domain-index=0 --clock-source-index=5
 statusbar-aecp-aa-analyzer --input=capture.pcapng --verbose
 statusbar-descriptor-storage entity.aem

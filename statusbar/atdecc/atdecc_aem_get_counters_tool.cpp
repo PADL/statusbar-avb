@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 // AEM Get Counters Tool - polls a target entity's descriptor counters (default
-// STREAM_INPUT) once per interval via AECP GET_COUNTERS (IEEE 1722.1 Clause
-// 7.4.42) and prints the named counter values + per-poll deltas, so stream
-// errors (unlocks, interruptions, sequence-number mismatches, late/early
-// timestamps) are visible at a glance.
+// STREAM_INPUT; --descriptor-type for AVB_INTERFACE, CLOCK_DOMAIN, STREAM_OUTPUT
+// or ENTITY) once per interval via AECP GET_COUNTERS (IEEE 1722.1 Clause
+// 7.4.42) and prints the counter values, named by the descriptor's own table
+// (atdecc_counter_names.hpp), + per-poll deltas, so errors (unlocks,
+// interruptions, sequence-number mismatches, link losses) are visible at a glance.
 //
 //   statusbar-aem-get-counters --interface=eth0 \
 //     --target-entity-id=00:11:22:ff:fe:33:44:55 --descriptor-index=0
@@ -17,6 +18,7 @@
 #include "statusbar/atdecc/atdecc_aecp_aem.hpp"
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc/atdecc_counter_names.hpp"
 #include "statusbar/atdecc/atdecc_format.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/buffer/buffer.hpp"
@@ -48,66 +50,6 @@ using namespace statusbar::net;
 using namespace statusbar::ieee;
 
 constexpr Eui64 MY_CONTROLLER_ENTITY_ID(0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x02);
-
-// STREAM_INPUT counters (IEEE 1722.1 / Milan), indexed by bit position in the
-// counters_valid bitmap. `is_error` marks counters whose increase indicates a
-// streaming problem (vs. the healthy MEDIA_LOCKED / TIMESTAMP_VALID / FRAMES_RX).
-struct CounterDef
-{
-    std::string_view name;
-    bool is_error;
-};
-constexpr std::array<CounterDef, 13> STREAM_INPUT_COUNTERS{{
-    {.name = "MEDIA_LOCKED", .is_error = false},
-    {.name = "MEDIA_UNLOCKED", .is_error = true},
-    {.name = "STREAM_INTERRUPTED", .is_error = true},
-    {.name = "SEQ_NUM_MISMATCH", .is_error = true},
-    {.name = "MEDIA_RESET", .is_error = true},
-    {.name = "TIMESTAMP_UNCERTAIN", .is_error = true},
-    {.name = "TIMESTAMP_VALID", .is_error = false},
-    {.name = "TIMESTAMP_NOT_VALID", .is_error = true},
-    {.name = "UNSUPPORTED_FORMAT", .is_error = true},
-    {.name = "LATE_TIMESTAMP", .is_error = true},
-    {.name = "EARLY_TIMESTAMP", .is_error = true},
-    {.name = "FRAMES_RX", .is_error = false},
-    {.name = "FRAMES_TX", .is_error = false},
-}};
-
-// STREAM_OUTPUT counters (IEEE 1722.1-2021 Clause 7.4.42, Table 7-158), indexed
-// by bit position in counters_valid. FRAMES_TX (bit 7) is the talker frame
-// count -- the actual on-wire transmit rate. (The pre-2021 draft order had no
-// STREAM_INTERRUPTED, which put every later name one bit early.)
-constexpr std::array<CounterDef, 8> STREAM_OUTPUT_COUNTERS{{
-    {.name = "STREAM_START", .is_error = false},
-    {.name = "STREAM_STOP", .is_error = false},
-    {.name = "STREAM_INTERRUPTED", .is_error = true},
-    {.name = "MEDIA_RESET", .is_error = true},
-    {.name = "TIMESTAMP_UNCERTAIN", .is_error = true},
-    {.name = "TIMESTAMP_VALID", .is_error = false},
-    {.name = "TIMESTAMP_NOT_VALID", .is_error = true},
-    {.name = "FRAMES_TX", .is_error = false},
-}};
-
-[[nodiscard]] auto counter_name(size_t bit, bool is_output) -> std::string
-{
-    auto const& table =
-        is_output ? std::span<CounterDef const>{STREAM_OUTPUT_COUNTERS} : std::span<CounterDef const>{STREAM_INPUT_COUNTERS};
-    if (bit < table.size()) {
-        return std::string{table[bit].name};
-    }
-    if (bit >= 24) {
-        // Tables 7-156/7-158: bit 31 is ENTITY_SPECIFIC_1, bit 24 ENTITY_SPECIFIC_8.
-        return std::format("ENTITY_SPECIFIC_{}", 32 - bit);
-    }
-    return std::format("counter[{}]", bit);
-}
-
-[[nodiscard]] auto counter_is_error(size_t bit, bool is_output) -> bool
-{
-    auto const& table =
-        is_output ? std::span<CounterDef const>{STREAM_OUTPUT_COUNTERS} : std::span<CounterDef const>{STREAM_INPUT_COUNTERS};
-    return bit < table.size() && table[bit].is_error;
-}
 
 struct Config
 {
@@ -226,37 +168,63 @@ class GetCountersHandler : public net::Pollable
             maybe_finish();
             return;
         }
+        print_counters(data);
+        maybe_finish();
+    }
 
+    /// One poll's line: each valid counter named by the descriptor's table, its change since the last poll, and the
+    /// error counters that went up.
+    void print_counters(std::span<uint8_t const> data)
+    {
         AemCountersPayload resp{};
         span_load(resp, data.subspan(0, sizeof(AemCountersPayload)));
-        uint32_t const valid = resp.counters_valid.get();
-
-        bool const is_output = (config_.descriptor_type == DESCRIPTOR_STREAM_OUTPUT);
-        char const* const desc_name = is_output ? "STREAM_OUTPUT" : "STREAM_INPUT";
-        std::string line = std::format("[poll {}] {}[{}] valid={:#010x}", poll_count_, desc_name, config_.descriptor_index, valid);
-        std::string errors;
-        for (size_t bit = 0; bit < 32; ++bit) {
-            if ((valid & (1U << bit)) == 0) {
-                continue;
-            }
-            uint32_t const value = resp.counters[bit].get();
-            uint32_t const prev = have_prev_ ? prev_counters_[bit] : value;
-            int64_t const delta = static_cast<int64_t>(value) - static_cast<int64_t>(prev);
-            std::format_to(std::back_inserter(line), "  {}={}", counter_name(bit, is_output), value);
-            if (delta != 0) {
-                std::format_to(std::back_inserter(line), "(Δ{:+})", delta);
-            }
-            if (counter_is_error(bit, is_output) && delta > 0) {
-                std::format_to(std::back_inserter(errors), "  {} +{}", counter_name(bit, is_output), delta);
-            }
-            prev_counters_[bit] = value;
-        }
-        have_prev_ = true;
+        std::string line = std::format(
+            "[poll {}] {}[{}] valid={:#010x}",
+            poll_count_,
+            counters_descriptor_name(config_.descriptor_type),
+            config_.descriptor_index,
+            resp.counters_valid.get());
+        std::string const errors = append_counters(resp, line);
         std::print("{}\n", line);
         if (!errors.empty()) {
             std::print("           *** ERRORS this poll:{} ***\n", errors);
         }
-        maybe_finish();
+    }
+
+    /// Each valid counter of @p resp into @p line; returns the error counters that went up.
+    auto append_counters(AemCountersPayload const& resp, std::string& line) -> std::string
+    {
+        std::string errors;
+        uint32_t const valid = resp.counters_valid.get();
+        for (size_t bit = 0; bit < 32; ++bit) {
+            if ((valid & (1U << bit)) != 0) {
+                append_counter(bit, resp.counters[bit].get(), line, errors);
+            }
+        }
+        have_prev_ = true;
+        return errors;
+    }
+
+    /// Counter @p bit at @p value into @p line, and into @p errors when it is an error counter that went up.
+    void append_counter(size_t const bit, uint32_t const value, std::string& line, std::string& errors)
+    {
+        uint16_t const type = config_.descriptor_type;
+        int64_t const delta = take_delta(bit, value);
+        std::format_to(std::back_inserter(line), "  {}={}", counter_name(type, bit), value);
+        if (delta != 0) {
+            std::format_to(std::back_inserter(line), "(Δ{:+})", delta);
+        }
+        if (counter_is_error(type, bit) && delta > 0) {
+            std::format_to(std::back_inserter(errors), "  {} +{}", counter_name(type, bit), delta);
+        }
+    }
+
+    /// How far counter @p bit moved since the last poll, now at @p value: 0 at the first.
+    auto take_delta(size_t const bit, uint32_t const value) -> int64_t
+    {
+        uint32_t const prev = have_prev_ ? prev_counters_[bit] : value;
+        prev_counters_[bit] = value;
+        return static_cast<int64_t>(value) - static_cast<int64_t>(prev);
     }
 
     void maybe_finish()
@@ -280,19 +248,25 @@ class GetCountersHandler : public net::Pollable
     bool done_{false};
 };
 
-auto build_arg_specs(Config& config) -> statusbar::args::ArgumentSpecs
+void add_target_args(statusbar::args::ArgumentSpecs& specs, Config& config)
 {
-    statusbar::args::ArgumentSpecs specs;
     specs.add_device(
         "interface", "Network interface (e.g., en0, eth0)", "", [&](auto v) { config.interface_name = std::string{v}; });
     specs.add<Eui64>(
         "target-entity-id", "Target Entity ID (EUI-64)", config.target_entity_id, [&](auto v) { config.target_entity_id = v; });
-    specs.add<int64_t>("descriptor-index", "STREAM_INPUT descriptor index (default 0)", 0, [&](auto v) {
-        config.descriptor_index = static_cast<uint16_t>(v);
-    });
-    specs.add<int64_t>("descriptor-type", "Descriptor type (default 0x0005 STREAM_INPUT)", DESCRIPTOR_STREAM_INPUT, [&](auto v) {
-        config.descriptor_type = static_cast<uint16_t>(v);
-    });
+    specs.add<int64_t>(
+        "descriptor-index", "Descriptor index (default 0)", 0, [&](auto v) { config.descriptor_index = static_cast<uint16_t>(v); });
+    specs.add<int64_t>(
+        "descriptor-type",
+        "Descriptor type (default 0x0005 STREAM_INPUT; 0x0006 STREAM_OUTPUT, 0x0009 AVB_INTERFACE, 0x0024 CLOCK_DOMAIN, 0 ENTITY)",
+        DESCRIPTOR_STREAM_INPUT,
+        [&](auto v) { config.descriptor_type = static_cast<uint16_t>(v); });
+}
+
+auto build_arg_specs(Config& config) -> statusbar::args::ArgumentSpecs
+{
+    statusbar::args::ArgumentSpecs specs;
+    add_target_args(specs, config);
     specs.add<int64_t>("interval-ms", "Poll interval in milliseconds (default 1000)", 1000, [&](auto v) {
         config.interval_ms = (v < 50) ? 50 : v;
     });
@@ -302,10 +276,44 @@ auto build_arg_specs(Config& config) -> statusbar::args::ArgumentSpecs
 
 void print_usage(char const* prog, statusbar::args::ArgumentSpecs const& specs)
 {
-    static constexpr std::array<std::string_view, 1> examples{
+    static constexpr std::array<std::string_view, 2> examples{
         "--interface=eth0 --target-entity-id=00:11:22:ff:fe:33:44:55 --descriptor-index=0",
+        "--interface=eth0 --target-entity-id=00:11:22:ff:fe:33:44:55 --descriptor-type=0x0024 --count=1",
     };
     statusbar::config::default_print_usage(prog, specs, "", examples);
+}
+
+void print_start(Config const& config)
+{
+    std::print(
+        "Polling GET_COUNTERS for {}[{}] of {} every {} ms (Ctrl-C to stop)\n",
+        counters_descriptor_name(config.descriptor_type),
+        config.descriptor_index,
+        to_string(config.target_entity_id).view(),
+        config.interval_ms);
+}
+
+auto run_reactor(itc::StopToken& stop, std::unique_ptr<GetCountersHandler> handler) -> int;
+
+auto run(Config const& config) -> int
+{
+    print_start(config);
+    auto& stop = statusbar::itc::install_stop_signal();
+    auto handler_ptr = std::make_unique<GetCountersHandler>(config, stop);
+    if (!handler_ptr->valid()) {
+        std::print(stderr, "Error: Failed to open raw socket on '{}' (needs root/cap_net_raw)\n", config.interface_name);
+        return EXIT_FAILURE;
+    }
+
+    return run_reactor(stop, std::move(handler_ptr));
+}
+
+auto run_reactor(itc::StopToken& stop, std::unique_ptr<GetCountersHandler> handler) -> int
+{
+    MessageReactor reactor{stop, monotonic_ns, 100};
+    reactor.add(std::move(handler));
+    reactor.run();
+    return EXIT_SUCCESS;
 }
 
 }  // namespace
@@ -326,23 +334,5 @@ auto main(int argc, char** argv) -> int
         return EXIT_FAILURE;
     }
 
-    std::print(
-        "Polling GET_COUNTERS for {}[{}] of {} every {} ms (Ctrl-C to stop)\n",
-        config.descriptor_type == DESCRIPTOR_STREAM_OUTPUT ? "STREAM_OUTPUT" : "STREAM_INPUT",
-        config.descriptor_index,
-        to_string(config.target_entity_id).view(),
-        config.interval_ms);
-
-    auto& stop = statusbar::itc::install_stop_signal();
-    auto handler_ptr = std::make_unique<GetCountersHandler>(config, stop);
-    if (!handler_ptr->valid()) {
-        std::print(stderr, "Error: Failed to open raw socket on '{}' (needs root/cap_net_raw)\n", config.interface_name);
-        return EXIT_FAILURE;
-    }
-
-    MessageReactor reactor{stop, monotonic_ns, 100};
-    reactor.add(std::move(handler_ptr));
-    reactor.run();
-
-    return EXIT_SUCCESS;
+    return run(config);
 }
