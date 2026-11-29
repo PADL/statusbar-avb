@@ -3445,8 +3445,8 @@ auto AvbEntityKit::set_talker_processing_latency(uint16_t const idx, uint32_t co
     if (!is_talker_index(idx)) {
         return failure(std::errc::invalid_argument);
     }
-    if (talker_streams_handed_) {
-        return failure(std::errc::operation_not_permitted);  // static: MSRP has the stream as it is declared
+    if (host_.is_running()) {
+        return failure(std::errc::operation_not_permitted);  // static: before start() only (this base hands at start)
     }
     processing_latencies_[idx] = latency_ns;
     return success();
