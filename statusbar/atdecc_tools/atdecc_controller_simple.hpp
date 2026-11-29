@@ -177,6 +177,13 @@ class ControllerSimple : public net::Pollable
     auto handle_get_counters_response(ieee::Eui64 const& target, uint8_t status, std::span<uint8_t const> data) -> bool;
     /// The status line for a command with no typed handler.
     void report_command_status(ieee::Eui64 const& target, uint16_t cmd, uint8_t status, std::span<uint8_t const> data);
+    /// The status line of a GET/SET_NAME or GET/SET_MAX_TRANSIT_TIME response from the entity
+    /// called @p name, with the name or the time it answered; false, and nothing said, for any
+    /// other command or a response too short to carry one.
+    [[nodiscard]] auto report_name_or_transit_time(
+        uint16_t cmd, std::string_view name, uint8_t status, std::span<uint8_t const> data) -> bool;
+    void report_transit_time(uint16_t cmd, std::string_view name, uint8_t status, std::span<uint8_t const> data);
+    void report_name(uint16_t cmd, std::string_view name, uint8_t status, std::span<uint8_t const> data);
     void handle_read_descriptor_response(
         ieee::Eui64 target, uint8_t status, std::span<uint8_t const> sent_payload, std::span<uint8_t const> data);
     void handle_stream_descriptor_response(

@@ -94,7 +94,7 @@ see "Saved state" in `ENTITY_CONSTRUCTION_KIT.md`.
 |---|---|---|
 | `statusbar-atdecc-ctl` | Scriptable controller: resolve entity names → connect/disconnect, set/get clock source and signal selector, probe RX/TX state, identify, validate models, run TOML batches, supervise connections. | all |
 | `statusbar-acmp-controller` | One-shot ACMP CONNECT/DISCONNECT (RX, to the listener) or CONNECT_TX/DISCONNECT_TX (direct to the talker) to set up or tear down a stream. | all |
-| `statusbar-atdecc-controller` | Interactive terminal-UI controller (ADP discovery, AEM descriptor read, ACMP connection management). | all |
+| `statusbar-atdecc-controller` | Interactive terminal-UI controller (ADP discovery, AEM descriptor read, ACMP connection management, SET_NAME of a stream or an entity, SET_MAX_TRANSIT_TIME of a stream output). | all |
 | `statusbar-atdecc-monitor` | Passively monitor ADP/AEM/ACMP from a live interface or a pcap; optional active descriptor-tree enumeration of one target. | all |
 | `statusbar-aem-control` | GET or SET one CONTROL descriptor's values on a target (`--set=` comma-separated values; omit to GET). | all |
 | `statusbar-aem-get-counters` | Poll a target's descriptor counters (GET_COUNTERS) at an interval, printing values and deltas. | all |
@@ -144,6 +144,25 @@ statusbar-aemxml dump entity.bin
 socket (default) or, on macOS, the system AVB framework (needed to reach the
 Mac's own virtual entities); `statusbar-atdecc-controller` takes the same
 `--backend`.
+
+In `statusbar-atdecc-controller` three keys type a value on the status
+line, sent with Enter and dropped with Esc:
+
+| Key | Where | What it sends |
+|---|---|---|
+| `n` | on a stream in the talker or listener pane | SET_NAME of that STREAM_OUTPUT or STREAM_INPUT (its object name) |
+| `N` | on a stream in either pane; `n` or `N` in an entity's detail view | SET_NAME of that entity's name |
+| `t` | on a stream in the talker pane | SET_MAX_TRANSIT_TIME of that STREAM_OUTPUT, in nanoseconds |
+
+A name is cut at 64 octets; an empty one is sent as it is, which an entity
+that keeps its model's names takes as "the default again". A name the
+entity took is read back, so the lists show it. The status line then has
+the entity's answer, with the time in force when it refuses a new one
+(STREAM_IS_RUNNING while the stream is running, on a Milan entity). The
+same commands are `ControllerService::set_name()`, `get_name()`,
+`set_max_transit_time()` and `get_max_transit_time()`, and the
+`ControllerSimple` actions SetName, GetName, SetMaxTransitTime and
+GetMaxTransitTime, for a program built on the controller.
 
 Every `atdecc-ctl` command starts with an ENTITY_DISCOVER and a discovery
 window (1.5 s unless `--discover-ms` says otherwise). An entity may answer

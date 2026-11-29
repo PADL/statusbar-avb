@@ -405,22 +405,42 @@ void ControllerSimple::dispatch(ControllerAction const& action, int64_t now_ns)
             break;
         }
         case ControllerActionKind::SetName: {
-            // 8-byte name header (type, index, name_index 0, configuration 0)
-            // + the 64-byte AtdeccString; control_values carries the raw
-            // UTF-8 name bytes (truncated at 64, zero-padded).
-            std::array<uint8_t, AemNameCommandPayload::LENGTH + AtdeccString::LENGTH> buf{};
-            AemNameCommandPayload const hdr{
-                .descriptor_type = action.request.desc_type, .descriptor_index = action.request.desc_index};
-            span_store(std::span{buf}.first<AemNameCommandPayload::LENGTH>(), hdr);
-            auto const n = std::min<size_t>(action.request.control_values.size(), AtdeccString::LENGTH);
-            std::copy_n(action.request.control_values.begin(), n, buf.begin() + AemNameCommandPayload::LENGTH);
-            if (!service_->send_aem_command(
-                    action.request.talker_entity_id, AEM_COMMAND_SET_NAME, buf, make_command_completion())) {
+            // control_values carries the raw UTF-8 name bytes; the service
+            // cuts them at 64 and pads the 64-byte AtdeccString with zeros.
+            auto const& req = action.request;
+            std::string_view const name{reinterpret_cast<char const*>(req.control_values.data()), req.control_values.size()};
+            if (!service_->set_name(
+                    req.talker_entity_id, req.desc_type, req.desc_index, req.name_index, name, make_command_completion())) {
                 emit_status("Set name failed: entity not found or queue full");
-                emit_command_send_failure(action.request.talker_entity_id, AEM_COMMAND_SET_NAME);
+                emit_command_send_failure(req.talker_entity_id, AEM_COMMAND_SET_NAME);
             }
             break;
         }
+        case ControllerActionKind::GetName: {
+            auto const& req = action.request;
+            if (!service_->get_name(
+                    req.talker_entity_id, req.desc_type, req.desc_index, req.name_index, make_command_completion())) {
+                emit_status("Get name failed: entity not found or queue full");
+                emit_command_send_failure(req.talker_entity_id, AEM_COMMAND_GET_NAME);
+            }
+            break;
+        }
+        case ControllerActionKind::SetMaxTransitTime: {
+            auto const& req = action.request;
+            if (!service_->set_max_transit_time(
+                    req.talker_entity_id, req.desc_index, req.max_transit_time_ns, make_command_completion())) {
+                emit_status("Set max transit time failed: entity not found or queue full");
+                emit_command_send_failure(req.talker_entity_id, AEM_COMMAND_SET_MAX_TRANSIT_TIME);
+            }
+            break;
+        }
+        case ControllerActionKind::GetMaxTransitTime:
+            if (!service_->get_max_transit_time(
+                    action.request.talker_entity_id, action.request.desc_index, make_command_completion())) {
+                emit_status("Get max transit time failed: entity not found or queue full");
+                emit_command_send_failure(action.request.talker_entity_id, AEM_COMMAND_GET_MAX_TRANSIT_TIME);
+            }
+            break;
         case ControllerActionKind::RegisterUnsolicited:
             if (!service_->register_unsolicited(action.request.talker_entity_id, make_command_completion())) {
                 emit_status("Register unsolicited failed: unsupported backend, entity not found, or queue full");
@@ -960,8 +980,62 @@ void ControllerSimple::report_command_status(
             ssp.source.signal_output.get()));
         return;
     }
+    if (report_name_or_transit_time(cmd, name, status, data)) {
+        return;
+    }
     // Show status for other commands (identify, start/stop streaming, etc.)
     emit_status(std::format("{} {}: {}", aem_command_name(cmd), name, aem_status_name(status)));
+}
+
+auto ControllerSimple::report_name_or_transit_time(
+    uint16_t const cmd, std::string_view const name, uint8_t const status, std::span<uint8_t const> const data) -> bool
+{
+    // GET/SET_MAX_TRANSIT_TIME: the time the entity answers with, which is the one in force
+    // when it refuses a SET as well (IEEE 1722.1-2021 Clause 7.4.76).
+    bool const transit = cmd == AEM_COMMAND_GET_MAX_TRANSIT_TIME || cmd == AEM_COMMAND_SET_MAX_TRANSIT_TIME;
+    if (transit && data.size() >= AemSetMaxTransitTimePayload::LENGTH) {
+        report_transit_time(cmd, name, status, data);
+        return true;
+    }
+    // GET/SET_NAME: the name the entity answers with, after the 8 octets that name the descriptor.
+    bool const named = cmd == AEM_COMMAND_GET_NAME || cmd == AEM_COMMAND_SET_NAME;
+    if (named && data.size() >= AemNamePayload::LENGTH) {
+        report_name(cmd, name, status, data);
+        return true;
+    }
+    return false;
+}
+
+void ControllerSimple::report_transit_time(
+    uint16_t const cmd, std::string_view const name, uint8_t const status, std::span<uint8_t const> const data)
+{
+    AemSetMaxTransitTimePayload body{};
+    span_load(body, data.first(AemSetMaxTransitTimePayload::LENGTH));
+    emit_status(std::format(
+        "{} {}: {} stream_output={} max_transit_time={} ns",
+        aem_command_name(cmd),
+        name,
+        aem_status_name(status),
+        body.descriptor_index.get(),
+        body.max_transit_time.get()));
+}
+
+void ControllerSimple::report_name(
+    uint16_t const cmd, std::string_view const name, uint8_t const status, std::span<uint8_t const> const data)
+{
+    AemNameCommandPayload of{};
+    span_load(of, data.first(AemNameCommandPayload::LENGTH));
+    AtdeccString answered{};
+    std::copy_n(data.begin() + AemNameCommandPayload::LENGTH, AtdeccString::LENGTH, answered.value.begin());
+    emit_status(std::format(
+        "{} {}: {} {} {} name_index={} name='{}'",
+        aem_command_name(cmd),
+        name,
+        aem_status_name(status),
+        descriptor_type_name(of.descriptor_type.get()),
+        of.descriptor_index.get(),
+        of.name_index.get(),
+        answered.as_string_view()));
 }
 
 void ControllerSimple::handle_read_descriptor_response(

@@ -34,14 +34,16 @@ struct StreamRequest
     uint16_t talker_unique_id{0};
     ieee::Eui64 listener_entity_id{};
     uint16_t listener_unique_id{0};
-    uint16_t desc_type{0};           ///< Descriptor type for AEM commands
-    uint16_t desc_index{0};          ///< Descriptor index for AEM commands
-    uint64_t stream_format{0};       ///< Stream format for SET_STREAM_FORMAT
-    uint16_t clock_source_index{0};  ///< Clock source index for SET_CLOCK_SOURCE
-    int8_t identify_state{-1};       ///< IdentifyEntity: -1 = toggle, 0 = off, 1 = on
-    uint16_t signal_type{0};         ///< SetSignalSelector: source signal_type
-    uint16_t signal_index{0};        ///< SetSignalSelector: source signal_index
-    uint16_t signal_output{0};       ///< SetSignalSelector: source signal_output
+    uint16_t desc_type{0};            ///< Descriptor type for AEM commands
+    uint16_t desc_index{0};           ///< Descriptor index for AEM commands
+    uint64_t stream_format{0};        ///< Stream format for SET_STREAM_FORMAT
+    uint16_t clock_source_index{0};   ///< Clock source index for SET_CLOCK_SOURCE
+    int8_t identify_state{-1};        ///< IdentifyEntity: -1 = toggle, 0 = off, 1 = on
+    uint16_t signal_type{0};          ///< SetSignalSelector: source signal_type
+    uint16_t signal_index{0};         ///< SetSignalSelector: source signal_index
+    uint16_t signal_output{0};        ///< SetSignalSelector: source signal_output
+    uint16_t name_index{0};           ///< SetName, GetName: which name of the descriptor (an ENTITY's 1 is its group name)
+    uint64_t max_transit_time_ns{0};  ///< SetMaxTransitTime: the presentation time offset in nanoseconds
 
     /// SetControl: the raw value payload (the bytes after the 4-byte
     /// descriptor_type/descriptor_index control header), encoded in the
@@ -76,8 +78,12 @@ enum class ControllerActionKind : uint8_t
     RegisterUnsolicited,    ///< AEM REGISTER_UNSOLICITED_NOTIFICATION (target=talker_entity_id)
     GetMatrix,              ///< AEM GET_MATRIX (target=talker_entity_id, desc_index, control_values = region request)
     SetMatrix,              ///< AEM SET_MATRIX (target=talker_entity_id, desc_index, control_values = region write)
-    SetName,                ///< AEM SET_NAME (target=talker_entity_id, desc_type + desc_index, name_index 0,
+    SetName,                ///< AEM SET_NAME (target=talker_entity_id, desc_type + desc_index, name_index,
                             ///<   configuration 0; control_values carries the UTF-8 name bytes, <= 64)
+    GetName,                ///< AEM GET_NAME (target=talker_entity_id, desc_type + desc_index, name_index, configuration 0)
+    SetMaxTransitTime,      ///< AEM SET_MAX_TRANSIT_TIME (target=talker_entity_id, desc_index = STREAM_OUTPUT index,
+                            ///<   max_transit_time_ns)
+    GetMaxTransitTime,      ///< AEM GET_MAX_TRANSIT_TIME (target=talker_entity_id, desc_index = STREAM_OUTPUT index)
 };
 
 /// An action the driver wants the controller facade to perform.

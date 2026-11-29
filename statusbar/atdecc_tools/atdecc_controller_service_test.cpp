@@ -421,6 +421,133 @@ TEST(controller_service_seam, get_and_set_control_actions)
     EXPECT_TRUE(completed);
 }
 
+namespace {
+
+/// The payload of the one command of @p code the fake was sent; empty with none.
+auto sent_payload(Harness& h, uint16_t const code) -> std::vector<uint8_t>
+{
+    for (auto const& c : h.fake->calls()) {
+        if (c.op == "send" && c.a == code) {
+            return c.payload;
+        }
+    }
+    return {};
+}
+
+/// The status lines among the events the controller has queued.
+auto drain_status_lines(Harness& h) -> std::vector<std::string>
+{
+    std::vector<std::string> lines;
+    for (auto const& ev : h.ctrl->drain_events()) {
+        if (auto const* s = std::get_if<StatusChangedEvent>(&ev)) {
+            lines.push_back(s->status);
+        }
+    }
+    return lines;
+}
+
+}  // namespace
+
+// SET_NAME and GET_NAME (IEEE 1722.1-2021 Clauses 7.4.17, 7.4.18): the descriptor, which of its
+// names, configuration 0, and for a SET the name in 64 octets padded with zeros.
+TEST(controller_service_seam, name_actions_name_the_descriptor_and_which_of_its_names)
+{
+    Harness h;
+    h.fake->add_entity(ENTITY_A);
+
+    ControllerAction set{};
+    set.kind = ControllerActionKind::SetName;
+    set.request.talker_entity_id = ENTITY_A;
+    set.request.desc_type = aem::DESCRIPTOR_STREAM_OUTPUT;
+    set.request.desc_index = 2;
+    std::string_view const name{"Keys"};
+    set.request.control_values.assign(name.begin(), name.end());
+    h.ctrl->dispatch(set, 0);
+    auto const stream = sent_payload(h, AEM_COMMAND_SET_NAME);
+    EXPECT_EQ(stream.size(), aem::AemNamePayload::LENGTH);
+    std::vector<uint8_t> expected{0x00, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 'K', 'e', 'y', 's'};
+    expected.resize(aem::AemNamePayload::LENGTH, 0);
+    EXPECT_TRUE(stream == expected);
+
+    ControllerAction get{};
+    get.kind = ControllerActionKind::GetName;
+    get.request.talker_entity_id = ENTITY_A;
+    get.request.desc_type = aem::DESCRIPTOR_ENTITY;
+    get.request.name_index = 1;  // the group name
+    h.ctrl->dispatch(get, 0);
+    std::vector<uint8_t> const group{0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
+    EXPECT_TRUE(sent_payload(h, AEM_COMMAND_GET_NAME) == group);
+}
+
+TEST(controller_service_seam, a_group_name_is_set_as_name_one_and_a_long_name_is_cut_at_64_octets)
+{
+    Harness h;
+    h.fake->add_entity(ENTITY_A);
+    ControllerAction set{};
+    set.kind = ControllerActionKind::SetName;
+    set.request.talker_entity_id = ENTITY_A;
+    set.request.desc_type = aem::DESCRIPTOR_ENTITY;
+    set.request.name_index = 1;
+    set.request.control_values.assign(80, uint8_t{'x'});
+    h.ctrl->dispatch(set, 0);
+    auto const sent = sent_payload(h, AEM_COMMAND_SET_NAME);
+    EXPECT_EQ(sent.size(), aem::AemNamePayload::LENGTH);
+    EXPECT_TRUE(sent.size() == aem::AemNamePayload::LENGTH && sent[5] == 1 && sent[8] == 'x' && sent[71] == 'x');
+}
+
+// SET_MAX_TRANSIT_TIME and GET_MAX_TRANSIT_TIME (Clauses 7.4.76, 7.4.77) of a STREAM_OUTPUT.
+TEST(controller_service_seam, max_transit_time_actions_name_the_stream_output_and_the_time)
+{
+    Harness h;
+    h.fake->add_entity(ENTITY_A);
+    ControllerAction set{};
+    set.kind = ControllerActionKind::SetMaxTransitTime;
+    set.request.talker_entity_id = ENTITY_A;
+    set.request.desc_index = 1;
+    set.request.max_transit_time_ns = 1'500'000;  // 0x16E360
+    h.ctrl->dispatch(set, 0);
+    std::vector<uint8_t> const set_payload{0x00, 0x06, 0x00, 0x01, 0, 0, 0, 0, 0x00, 0x16, 0xE3, 0x60};
+    EXPECT_TRUE(sent_payload(h, AEM_COMMAND_SET_MAX_TRANSIT_TIME) == set_payload);
+
+    ControllerAction get{};
+    get.kind = ControllerActionKind::GetMaxTransitTime;
+    get.request.talker_entity_id = ENTITY_A;
+    get.request.desc_index = 1;
+    h.ctrl->dispatch(get, 0);
+    std::vector<uint8_t> const get_payload{0x00, 0x06, 0x00, 0x01};
+    EXPECT_TRUE(sent_payload(h, AEM_COMMAND_GET_MAX_TRANSIT_TIME) == get_payload);
+}
+
+// What the entity answers is said in the status line: the time in force (also when it refuses a
+// SET), and the name.
+TEST(controller_service_seam, the_status_line_carries_the_time_and_the_name_the_entity_answered)
+{
+    Harness h;
+    h.fake->add_entity(ENTITY_A);
+    (void)h.ctrl->drain_events();
+    auto& sink = h.fake->sink();
+
+    std::array<uint8_t, 12> const time{0x00, 0x06, 0x00, 0x01, 0, 0, 0, 0, 0x00, 0x1E, 0x84, 0x80};  // 2,000,000 ns
+    sink.on_aem_response(ENTITY_A, AEM_COMMAND_SET_MAX_TRANSIT_TIME, AEM_STATUS_STREAM_IS_RUNNING, {}, time);
+    auto lines = drain_status_lines(h);
+    EXPECT_EQ(lines.size(), size_t{1});
+    EXPECT_TRUE(!lines.empty() && lines[0].find("stream_output=1 max_transit_time=2000000 ns") != std::string::npos);
+    EXPECT_TRUE(!lines.empty() && lines[0].find(aem_status_name(AEM_STATUS_STREAM_IS_RUNNING)) != std::string::npos);
+
+    std::vector<uint8_t> named{0x00, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 'K', 'e', 'y', 's'};
+    named.resize(aem::AemNamePayload::LENGTH, 0);
+    sink.on_aem_response(ENTITY_A, AEM_COMMAND_GET_NAME, AEM_STATUS_SUCCESS, {}, named);
+    lines = drain_status_lines(h);
+    EXPECT_EQ(lines.size(), size_t{1});
+    EXPECT_TRUE(!lines.empty() && lines[0].find("3 name_index=0 name='Keys'") != std::string::npos);
+
+    // A response too short to carry either is said as any other command's.
+    std::array<uint8_t, 4> const cut{0x00, 0x06, 0x00, 0x01};
+    sink.on_aem_response(ENTITY_A, AEM_COMMAND_SET_MAX_TRANSIT_TIME, AEM_STATUS_NOT_IMPLEMENTED, {}, cut);
+    lines = drain_status_lines(h);
+    EXPECT_TRUE(lines.size() == 1 && lines[0].find("max_transit_time=") == std::string::npos);
+}
+
 TEST(controller_service_seam, matrix_actions_pass_region_payloads_through)
 {
     Harness h;

@@ -1103,6 +1103,242 @@ TEST(controller_app_events, force_redraw)
 // Stream name and format display
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Text entry: SET_NAME and SET_MAX_TRANSIT_TIME
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Type @p text into @p app, one key per octet.
+void type(ControllerTuiApp& app, std::string_view const text)
+{
+    for (char const c : text) {
+        app.handle_key(static_cast<uint8_t>(c));
+    }
+}
+
+/// The one action of @p kind in @p actions, nullopt with none.
+auto action_of(std::vector<ControllerAction> const& actions, ControllerActionKind const kind) -> std::optional<ControllerAction>
+{
+    for (auto const& a : actions) {
+        if (a.kind == kind) {
+            return a;
+        }
+    }
+    return std::nullopt;
+}
+
+auto name_of(ControllerAction const& action) -> std::string
+{
+    return {action.request.control_values.begin(), action.request.control_values.end()};
+}
+
+}  // namespace
+
+TEST(controller_app_text, n_names_the_talker_stream_under_the_cursor)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    (void)app.take_pending_actions();
+
+    app.handle_key('n');
+    EXPECT_TRUE(app.mode() == ControllerMode::TextEntry);
+    EXPECT_TRUE(app.text_entry() != nullptr && app.text_entry()->kind == TextEntryKind::StreamName);
+    EXPECT_TRUE(app.status_message().find("Name of Talker A output 0") != std::string_view::npos);
+    type(app, "Keys L");
+    EXPECT_TRUE(app.status_message().ends_with(": Keys L_"));
+    EXPECT_TRUE(app.take_pending_actions().empty());  // nothing is sent before Enter
+
+    app.handle_key(KEY_ENTER);
+    EXPECT_TRUE(app.mode() == ControllerMode::Normal);
+    EXPECT_TRUE(app.text_entry() == nullptr);
+    auto const set = action_of(app.take_pending_actions(), ControllerActionKind::SetName);
+    EXPECT_TRUE(set.has_value());
+    EXPECT_EQ(set->request.talker_entity_id, (Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}));
+    EXPECT_EQ(set->request.desc_type, 0x0006);  // STREAM_OUTPUT
+    EXPECT_EQ(set->request.desc_index, 0);
+    EXPECT_EQ(set->request.name_index, 0);
+    EXPECT_EQ(name_of(*set), std::string{"Keys L"});
+}
+
+TEST(controller_app_text, n_in_the_listener_pane_names_the_stream_input)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    app.handle_key('l');  // to the listeners
+    app.handle_key('n');
+    EXPECT_TRUE(app.status_message().find("Name of Listener B input 0") != std::string_view::npos);
+    type(app, "In");
+    app.handle_key(KEY_ENTER);
+    auto const set = action_of(app.take_pending_actions(), ControllerActionKind::SetName);
+    EXPECT_TRUE(set.has_value());
+    EXPECT_EQ(set->request.talker_entity_id, (Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77}));
+    EXPECT_EQ(set->request.desc_type, 0x0005);  // STREAM_INPUT
+}
+
+TEST(controller_app_text, capital_n_names_the_entity_of_the_stream_under_the_cursor)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    app.handle_key('N');
+    EXPECT_TRUE(app.text_entry() != nullptr && app.text_entry()->kind == TextEntryKind::EntityName);
+    EXPECT_TRUE(app.status_message().find("Entity name of Talker A") != std::string_view::npos);
+    type(app, "Stage left");
+    app.handle_key(KEY_ENTER);
+    auto const set = action_of(app.take_pending_actions(), ControllerActionKind::SetName);
+    EXPECT_TRUE(set.has_value());
+    EXPECT_EQ(set->request.desc_type, 0x0000);  // ENTITY
+    EXPECT_EQ(set->request.desc_index, 0);
+    EXPECT_EQ(set->request.name_index, 0);
+    EXPECT_EQ(name_of(*set), std::string{"Stage left"});
+}
+
+TEST(controller_app_text, n_in_the_detail_view_names_its_entity_and_returns_to_it)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    EntityDetail detail{};
+    detail.entity_id = Eui64{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11};
+    detail.name = "Both C";
+    app.handle_event(EntityDetailReadyEvent{.detail = detail});
+    EXPECT_TRUE(app.mode() == ControllerMode::EntityDetail);
+
+    app.handle_key('n');
+    EXPECT_TRUE(app.mode() == ControllerMode::TextEntry);
+    EXPECT_TRUE(app.status_message().find("Entity name of Both C") != std::string_view::npos);
+    type(app, "Pit");
+    app.handle_key(KEY_ENTER);
+    EXPECT_TRUE(app.mode() == ControllerMode::EntityDetail);
+    auto const set = action_of(app.take_pending_actions(), ControllerActionKind::SetName);
+    EXPECT_TRUE(set.has_value());
+    EXPECT_EQ(set->request.talker_entity_id, detail.entity_id);
+    EXPECT_EQ(set->request.desc_type, 0x0000);
+}
+
+TEST(controller_app_text, t_sets_the_max_transit_time_of_the_talker_stream_under_the_cursor)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    app.handle_key('j');  // to T0 of Both C
+    app.handle_key('j');  // to T1 of Both C
+    app.handle_key('t');
+    EXPECT_TRUE(app.text_entry() != nullptr && app.text_entry()->kind == TextEntryKind::MaxTransitTime);
+    EXPECT_TRUE(app.status_message().find("Max transit time of Both C output 1 in ns") != std::string_view::npos);
+    type(app, "15x00 000");  // only digits are taken
+    EXPECT_TRUE(app.status_message().ends_with(": 1500000_"));
+    app.handle_key(KEY_ENTER);
+    auto const set = action_of(app.take_pending_actions(), ControllerActionKind::SetMaxTransitTime);
+    EXPECT_TRUE(set.has_value());
+    EXPECT_EQ(set->request.talker_entity_id, (Eui64{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11}));
+    EXPECT_EQ(set->request.desc_index, 1);
+    EXPECT_EQ(set->request.max_transit_time_ns, uint64_t{1'500'000});
+}
+
+TEST(controller_app_text, t_is_for_a_talker_stream_only_and_an_empty_or_too_large_time_sends_nothing)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    app.handle_key('l');  // the listeners
+    app.handle_key('t');
+    EXPECT_TRUE(app.mode() == ControllerMode::Normal);
+    EXPECT_TRUE(app.status_message().find("talker") != std::string_view::npos);
+
+    app.handle_key('h');
+    app.handle_key('t');
+    app.handle_key(KEY_ENTER);  // nothing typed: no number
+    EXPECT_TRUE(app.mode() == ControllerMode::TextEntry);
+    type(app, "99999999999999999999");  // twenty digits, past 64 bits
+    app.handle_key(KEY_ENTER);
+    EXPECT_TRUE(app.mode() == ControllerMode::TextEntry);
+    EXPECT_TRUE(app.text_entry()->text.empty());  // the line starts again
+    EXPECT_TRUE(app.take_pending_actions().empty());
+    type(app, "0");
+    app.handle_key(KEY_ENTER);
+    auto const set = action_of(app.take_pending_actions(), ControllerActionKind::SetMaxTransitTime);
+    EXPECT_TRUE(set.has_value() && set->request.max_transit_time_ns == 0);
+}
+
+TEST(controller_app_text, escape_cancels_and_backspace_erases_one_character)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    app.set_status("Before");
+    app.handle_key('n');
+    type(app, "Caf\xc3\xa9!");
+    app.handle_key(127);  // the '!'
+    app.handle_key(8);    // the two octets of the e with an accent
+    EXPECT_TRUE(app.text_entry()->text == "Caf");
+    app.handle_key(127);
+    app.handle_key(127);
+    app.handle_key(127);
+    app.handle_key(127);  // nothing left to erase
+    EXPECT_TRUE(app.text_entry()->text.empty());
+
+    // Keys that act in the lists are text here, and q does not quit.
+    EXPECT_TRUE(app.handle_key('q'));
+    EXPECT_TRUE(app.text_entry()->text == "q");
+    app.handle_key(KEY_ESCAPE);
+    EXPECT_TRUE(app.mode() == ControllerMode::Normal);
+    EXPECT_EQ(app.status_message(), "Before");
+    EXPECT_TRUE(app.take_pending_actions().empty());
+}
+
+TEST(controller_app_text, a_name_stops_at_64_octets_and_an_empty_one_is_sent)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    app.handle_key('n');
+    type(app, std::string(70, 'x'));
+    EXPECT_EQ(app.text_entry()->text.size(), size_t{64});
+    app.handle_key(KEY_ESCAPE);
+
+    // An empty name asks the entity for its default name back.
+    app.handle_key('n');
+    app.handle_key(KEY_ENTER);
+    auto const set = action_of(app.take_pending_actions(), ControllerActionKind::SetName);
+    EXPECT_TRUE(set.has_value() && set->request.control_values.empty());
+}
+
+TEST(controller_app_text, a_status_that_arrives_while_typing_waits_behind_the_line)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    app.handle_key('n');
+    type(app, "Ke");
+    app.handle_event(StatusChangedEvent{.status = "Discovered 4 entities"});
+    EXPECT_TRUE(app.status_message().ends_with(": Ke_"));
+    app.handle_key(KEY_ESCAPE);
+    EXPECT_EQ(app.status_message(), "Discovered 4 entities");
+}
+
+TEST(controller_app_text, a_name_the_entity_took_has_its_descriptor_read_again)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    (void)app.take_pending_actions();
+    Eui64 const entity{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    CommandCompletedEvent done{};
+    done.entity_id = entity;
+    done.command_type = atdecc::AEM_COMMAND_SET_NAME;
+    done.delivery = atdecc::AemCommandDelivery::Responded;
+    done.aem_status = atdecc::AEM_STATUS_SUCCESS;
+    done.response.assign({0x00, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00});
+    app.handle_event(done);
+    auto const read = action_of(app.take_pending_actions(), ControllerActionKind::ReadDescriptor);
+    EXPECT_TRUE(read.has_value());
+    EXPECT_EQ(read->request.talker_entity_id, entity);
+    EXPECT_EQ(read->request.desc_type, 0x0006);
+    EXPECT_EQ(read->request.desc_index, 2);
+
+    // A name the entity refused, or another command's answer, reads nothing.
+    done.aem_status = atdecc::AEM_STATUS_NOT_IMPLEMENTED;
+    app.handle_event(done);
+    done.aem_status = atdecc::AEM_STATUS_SUCCESS;
+    done.command_type = atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME;
+    app.handle_event(done);
+    EXPECT_TRUE(app.take_pending_actions().empty());
+}
+
 TEST(controller_app_rows, stream_names_and_formats_in_rows)
 {
     ControllerTuiApp app{};

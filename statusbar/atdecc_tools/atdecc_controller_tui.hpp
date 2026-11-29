@@ -32,6 +32,25 @@ enum class ControllerMode
     SelectListener,            ///< Talker pending, waiting for listener selection
     DisconnectSelectListener,  ///< Talker pending for disconnect, waiting for listener
     EntityDetail,              ///< Browsing entity descriptors
+    TextEntry,                 ///< Typing a name or a max transit time on the status line
+};
+
+/// What a line being typed is for.
+enum class TextEntryKind : uint8_t
+{
+    StreamName,      ///< The object name of a stream input or output (SET_NAME)
+    EntityName,      ///< An entity's name (SET_NAME of the ENTITY descriptor, name 0)
+    MaxTransitTime,  ///< A stream output's presentation time offset in nanoseconds (SET_MAX_TRANSIT_TIME)
+};
+
+/// A line the user is typing: what it is for, whose it is, and the text so far.
+struct TextEntry
+{
+    TextEntryKind kind{TextEntryKind::StreamName};
+    StreamRequest request{};                      ///< the entity and descriptor the command will name
+    std::string prompt;                           ///< shown before the text
+    std::string text;                             ///< typed so far
+    ControllerMode back{ControllerMode::Normal};  ///< the mode to return to
 };
 
 /// Which pane currently has focus (cursor + key input).
@@ -103,6 +122,8 @@ class ControllerTuiApp
     [[nodiscard]] auto entity_detail() const noexcept -> EntityDetail const* { return entity_detail_ ? &*entity_detail_ : nullptr; }
     [[nodiscard]] auto detail_scroll() const noexcept -> size_t { return detail_scroll_; }
     [[nodiscard]] auto connection_count() const noexcept -> size_t { return connections_.size(); }
+    /// The line being typed, nullptr outside ControllerMode::TextEntry.
+    [[nodiscard]] auto text_entry() const noexcept -> TextEntry const* { return entry_ ? &*entry_ : nullptr; }
 
     /// Returns true if state changed since last render, resets the flag.
     auto needs_render() noexcept -> bool;
@@ -118,6 +139,8 @@ class ControllerTuiApp
     void on_connection_added(ActiveConnection conn);
     void on_connection_removed(ieee::Eui64 const& listener_entity_id, uint16_t listener_unique_id);
     void on_entity_detail_ready(EntityDetail detail);
+    /// A SET_NAME the entity took: its descriptor is read again, so the lists show the new name.
+    void on_command_completed(CommandCompletedEvent const& event);
 
     // Detail / selection helpers
     void set_entity_detail(EntityDetail detail);
@@ -143,6 +166,23 @@ class ControllerTuiApp
     void identify_from_cursor();
     void identify_current_entity();
     void stream_control(bool start);
+    // Text entry: a name or a max transit time typed on the status line
+    /// The stream row under the cursor of the talker or listener pane; nullptr on a header or in another pane.
+    [[nodiscard]] auto row_under_cursor() const noexcept -> StreamRow const*;
+    void begin_rename_stream();
+    void begin_rename_entity();
+    void begin_max_transit_time();
+    void begin_text_entry(TextEntryKind kind, StreamRequest const& request, std::string prompt);
+    void handle_key_text_entry(int key);
+    /// Whether the line being typed takes @p key: digits for a time, any printable octet for a name, up to its length.
+    [[nodiscard]] auto text_entry_takes(int key) const noexcept -> bool;
+    void erase_last_character();
+    void confirm_text_entry();
+    void end_text_entry(std::string status);
+    /// The prompt and the text typed so far onto the status line.
+    void show_text_entry();
+    /// The action the finished line asks for; nullopt for a time that is not a number.
+    [[nodiscard]] auto text_entry_action() const -> std::optional<ControllerAction>;
 
     void connection_cursor_up();
     void connection_cursor_down();
@@ -175,6 +215,9 @@ class ControllerTuiApp
     std::optional<StreamRequest> pending_;
     std::vector<ActiveConnection> connections_;
     std::optional<EntityDetail> entity_detail_;
+    std::optional<TextEntry> entry_;
+    /// The status that arrived while a line was being typed: shown again when the entry ends.
+    std::string status_behind_entry_;
     size_t detail_scroll_{0};
     bool dirty_{true};
 };

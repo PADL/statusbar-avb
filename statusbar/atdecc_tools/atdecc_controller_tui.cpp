@@ -7,9 +7,12 @@
 #include "statusbar/tui/tui.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -140,7 +143,8 @@ void ControllerTuiApp::set_interface_name(std::string_view name)
 
 void ControllerTuiApp::set_status(std::string_view message)
 {
-    status_ = std::string{message};
+    // While a line is being typed the status line is its prompt: a status that arrives then waits behind it.
+    (entry_.has_value() ? status_behind_entry_ : status_) = std::string{message};
     dirty_ = true;
 }
 
@@ -167,6 +171,9 @@ auto ControllerTuiApp::handle_key(int key) -> bool
             break;
         case ControllerMode::EntityDetail:
             handle_key_entity_detail(key);
+            break;
+        case ControllerMode::TextEntry:
+            handle_key_text_entry(key);
             break;
     }
 
@@ -198,6 +205,12 @@ auto ControllerTuiApp::handle_key_normal(int key) -> bool
         stream_control(true);
     } else if (key == 'S') {
         stream_control(false);
+    } else if (key == 'n') {
+        begin_rename_stream();
+    } else if (key == 'N') {
+        begin_rename_entity();
+    } else if (key == 't') {
+        begin_max_transit_time();
     } else if (key == 'q' || key == 'Q') {
         return false;
     }
@@ -244,7 +257,183 @@ void ControllerTuiApp::handle_key_entity_detail(int key)
         }
     } else if (key == 'i') {
         identify_current_entity();
+    } else if (key == 'n' || key == 'N') {
+        begin_rename_entity();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Text entry: a name or a max transit time typed on the status line
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr int KEY_BACKSPACE = 8;
+constexpr int KEY_DELETE = 127;
+constexpr uint16_t STREAM_INPUT = 0x0005;
+constexpr uint16_t STREAM_OUTPUT = 0x0006;
+constexpr size_t NAME_OCTETS = 64;  ///< an ATDECC string
+constexpr size_t TIME_DIGITS = 20;  ///< the most a 64-bit count of nanoseconds has
+
+/// The request that names stream @p row's descriptor.
+auto request_for(StreamRow const& row) -> StreamRequest
+{
+    StreamRequest req{};
+    req.talker_entity_id = row.entity_id;
+    req.desc_type = row.kind == StreamRowKind::Talker ? STREAM_OUTPUT : STREAM_INPUT;
+    req.desc_index = row.stream_index;
+    return req;
+}
+
+}  // namespace
+
+auto ControllerTuiApp::row_under_cursor() const noexcept -> StreamRow const*
+{
+    bool const talkers = focus_ == Focus::Talkers;
+    if (!talkers && focus_ != Focus::Listeners) {
+        return nullptr;
+    }
+    auto const& rows = talkers ? talker_rows_ : listener_rows_;
+    size_t const cursor = talkers ? talker_cursor_ : listener_cursor_;
+    return cursor < rows.size() && rows[cursor].kind != StreamRowKind::Header ? &rows[cursor] : nullptr;
+}
+
+void ControllerTuiApp::begin_rename_stream()
+{
+    auto const* const row = row_under_cursor();
+    if (row == nullptr) {
+        return;
+    }
+    bool const output = row->kind == StreamRowKind::Talker;
+    begin_text_entry(
+        TextEntryKind::StreamName,
+        request_for(*row),
+        std::format("Name of {} {} {} (empty: its default)", row->entity_name, output ? "output" : "input", row->stream_index));
+}
+
+void ControllerTuiApp::begin_rename_entity()
+{
+    // The entity whose descriptors are shown, else the one the cursor's stream belongs to.
+    auto const* const row = row_under_cursor();
+    if (!entity_detail_ && row == nullptr) {
+        return;
+    }
+    StreamRequest req{};
+    req.talker_entity_id = entity_detail_ ? entity_detail_->entity_id : row->entity_id;
+    begin_text_entry(
+        TextEntryKind::EntityName, req, std::format("Entity name of {}", entity_detail_ ? entity_detail_->name : row->entity_name));
+}
+
+void ControllerTuiApp::begin_max_transit_time()
+{
+    auto const* const row = row_under_cursor();
+    if (row == nullptr || row->kind != StreamRowKind::Talker) {
+        set_status("Max transit time is a talker stream's: move to one in the talker pane");
+        return;
+    }
+    begin_text_entry(
+        TextEntryKind::MaxTransitTime,
+        request_for(*row),
+        std::format("Max transit time of {} output {} in ns", row->entity_name, row->stream_index));
+}
+
+void ControllerTuiApp::begin_text_entry(TextEntryKind const kind, StreamRequest const& request, std::string prompt)
+{
+    status_behind_entry_ = status_;
+    entry_ = TextEntry{.kind = kind, .request = request, .prompt = std::move(prompt), .text = {}, .back = mode_};
+    mode_ = ControllerMode::TextEntry;
+    show_text_entry();
+}
+
+void ControllerTuiApp::show_text_entry()
+{
+    status_ = std::format("{}: {}_", entry_->prompt, entry_->text);
+    dirty_ = true;
+}
+
+void ControllerTuiApp::handle_key_text_entry(int const key)
+{
+    if (key == tui::KEY_ESCAPE) {
+        end_text_entry(status_behind_entry_);
+    } else if (key == tui::KEY_ENTER) {
+        confirm_text_entry();
+    } else if (key == KEY_BACKSPACE || key == KEY_DELETE) {
+        erase_last_character();
+    } else if (text_entry_takes(key)) {
+        entry_->text.push_back(static_cast<char>(key));
+    }
+    if (entry_.has_value()) {
+        show_text_entry();
+    }
+}
+
+auto ControllerTuiApp::text_entry_takes(int const key) const noexcept -> bool
+{
+    if (entry_->kind == TextEntryKind::MaxTransitTime) {
+        return key >= '0' && key <= '9' && entry_->text.size() < TIME_DIGITS;
+    }
+    // A name is UTF-8: every octet from a space up but DEL, so that a multi-octet character arrives whole.
+    return key >= ' ' && key <= 0xFF && key != KEY_DELETE && entry_->text.size() < NAME_OCTETS;
+}
+
+void ControllerTuiApp::erase_last_character()
+{
+    // One character: its continuation octets (10xxxxxx), then its first octet.
+    auto& text = entry_->text;
+    while (!text.empty() && (static_cast<uint8_t>(text.back()) & 0xC0U) == 0x80U) {
+        text.pop_back();
+    }
+    if (!text.empty()) {
+        text.pop_back();
+    }
+}
+
+auto ControllerTuiApp::text_entry_action() const -> std::optional<ControllerAction>
+{
+    ControllerAction action{.kind = ControllerActionKind::SetName, .request = entry_->request};
+    if (entry_->kind != TextEntryKind::MaxTransitTime) {
+        action.request.control_values.assign(entry_->text.begin(), entry_->text.end());
+        return action;
+    }
+    char const* const end = entry_->text.data() + entry_->text.size();
+    auto const parsed = std::from_chars(entry_->text.data(), end, action.request.max_transit_time_ns);
+    action.kind = ControllerActionKind::SetMaxTransitTime;
+    return parsed.ec == std::errc{} && parsed.ptr == end ? std::optional{action} : std::nullopt;
+}
+
+void ControllerTuiApp::confirm_text_entry()
+{
+    auto const action = text_entry_action();
+    if (!action.has_value()) {
+        entry_->text.clear();  // not a count of nanoseconds: start the line again
+        return;
+    }
+    pending_actions_.push_back(*action);
+    bool const time = entry_->kind == TextEntryKind::MaxTransitTime;
+    end_text_entry(
+        time ? std::format("Setting max transit time to {} ns...", entry_->text)
+             : std::format("Setting name to '{}'...", entry_->text));
+}
+
+void ControllerTuiApp::end_text_entry(std::string status)
+{
+    mode_ = entry_->back;
+    entry_.reset();
+    set_status(status);
+}
+
+void ControllerTuiApp::on_command_completed(CommandCompletedEvent const& event)
+{
+    // A SET_NAME the entity took: read the descriptor again, so the lists and the detail show the
+    // new name. The response names the descriptor in its first four octets.
+    if (!event.ok() || event.command_type != atdecc::AEM_COMMAND_SET_NAME || event.response.size() < 4) {
+        return;
+    }
+    StreamRequest req{};
+    req.talker_entity_id = event.entity_id;
+    req.desc_type = static_cast<uint16_t>((event.response[0] << 8U) | event.response[1]);
+    req.desc_index = static_cast<uint16_t>((event.response[2] << 8U) | event.response[3]);
+    pending_actions_.push_back(ControllerAction{.kind = ControllerActionKind::ReadDescriptor, .request = req});
 }
 
 void ControllerTuiApp::open_entity_detail()
@@ -401,6 +590,8 @@ void ControllerTuiApp::handle_event(ControllerEvent const& event)
                 on_entity_detail_ready(e.detail);
             } else if constexpr (std::is_same_v<T, StatusChangedEvent>) {
                 set_status(e.status);
+            } else if constexpr (std::is_same_v<T, CommandCompletedEvent>) {
+                on_command_completed(e);
             }
         },
         event);
@@ -903,13 +1094,14 @@ auto ControllerTuiApp::build_normal_action_bar() const -> std::string
 {
     switch (focus_) {
         case Focus::Talkers:
-            return "[Enter] details  [C]onnect  [D]isconnect  [i]dentify  s/S start/stop  [R]efresh  [Q]uit  j/k  l->";
+            return "[Enter] details  [C]onnect  [D]isconnect  [i]dentify  s/S start/stop  [n]ame  [N] entity name  "
+                   "[t]ransit time  [R]efresh  [Q]uit  j/k  l->";
         case Focus::Listeners:
-            return "[Enter] details  [i]dentify  s/S start/stop  j/k  h<->l  [R]efresh  [Q]uit";
+            return "[Enter] details  [i]dentify  s/S start/stop  [n]ame  [N] entity name  j/k  h<->l  [R]efresh  [Q]uit";
         case Focus::Connections:
             return "[D]isconnect selected  j/k  h/Left->Listeners  [R]efresh  [Q]uit";
         case Focus::EntityDetail:
-            return "j/k scroll  [i]dentify  [R]efresh  [Esc] back";
+            return "j/k scroll  [i]dentify  [n]ame  [R]efresh  [Esc] back";
     }
     return {};
 }
@@ -924,7 +1116,9 @@ auto ControllerTuiApp::build_action_bar() const -> std::string
         case ControllerMode::DisconnectSelectListener:
             return "Select LISTENER sink: j/k move  [Enter] disconnect  [Esc] cancel";
         case ControllerMode::EntityDetail:
-            return "j/k scroll  [i]dentify  [R]efresh  [Esc] back";
+            return "j/k scroll  [i]dentify  [n]ame  [R]efresh  [Esc] back";
+        case ControllerMode::TextEntry:
+            return "Type the value: [Enter] send  [Backspace] erase  [Esc] cancel";
     }
     return {};
 }
@@ -1041,7 +1235,10 @@ void ControllerTuiApp::render_entity_detail_layout(tui::TerminalTui& tui) const
 
 void ControllerTuiApp::render(tui::TerminalTui& tui) const
 {
-    if (mode_ == ControllerMode::EntityDetail) {
+    // A line typed from the detail view is typed over it.
+    bool const detail =
+        mode_ == ControllerMode::EntityDetail || (entry_.has_value() && entry_->back == ControllerMode::EntityDetail);
+    if (detail) {
         render_entity_detail_layout(tui);
     } else {
         render_normal_layout(tui);

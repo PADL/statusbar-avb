@@ -43,11 +43,16 @@
 #include "statusbar/atdecc/atdecc_acmp_pdu.hpp"
 #include "statusbar/atdecc/atdecc_adp_discovery.hpp"
 #include "statusbar/atdecc/atdecc_aecp_aem_controller.hpp"
+#include "statusbar/atdecc/atdecc_aem_command.hpp"
+#include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
 #include "statusbar/sg14/inplace_function.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -184,6 +189,77 @@ class ControllerService
         atdecc::AemCommandCompletion completion = {}) -> bool = 0;
     virtual auto get_signal_selector(ieee::Eui64 const& target, uint16_t desc_index, atdecc::AemCommandCompletion completion = {})
         -> bool = 0;
+
+    // The commands below are built on send_aem_command(), so every backend
+    // has them; a backend overrides one only to send it another way.
+
+    /// SET_NAME (IEEE 1722.1-2021 Clause 7.4.17): name @p name_index of
+    /// descriptor (@p desc_type, @p desc_index) in configuration 0 becomes
+    /// @p name, UTF-8 cut at 64 octets. An ENTITY's name_index 0 is its
+    /// entity name and 1 its group name; any other descriptor has the one
+    /// name, its object name, at name_index 0.
+    virtual auto set_name(
+        ieee::Eui64 const& target,
+        uint16_t const desc_type,
+        uint16_t const desc_index,
+        uint16_t const name_index,
+        std::string_view const name,
+        atdecc::AemCommandCompletion completion = {}) -> bool
+    {
+        std::array<uint8_t, atdecc::aem::AemNamePayload::LENGTH> buf{};
+        atdecc::aem::AemNameCommandPayload const hdr{
+            .descriptor_type = desc_type, .descriptor_index = desc_index, .name_index = name_index};
+        span_store(std::span{buf}.first<atdecc::aem::AemNameCommandPayload::LENGTH>(), hdr);
+        auto const n = std::min<size_t>(name.size(), atdecc::aem::AtdeccString::LENGTH);
+        std::copy_n(name.begin(), n, buf.begin() + atdecc::aem::AemNameCommandPayload::LENGTH);
+        return send_aem_command(target, atdecc::AEM_COMMAND_SET_NAME, buf, std::move(completion));
+    }
+
+    /// GET_NAME (Clause 7.4.18) of the same name; the response carries it
+    /// after the 8 octets that name the descriptor.
+    virtual auto get_name(
+        ieee::Eui64 const& target,
+        uint16_t const desc_type,
+        uint16_t const desc_index,
+        uint16_t const name_index,
+        atdecc::AemCommandCompletion completion = {}) -> bool
+    {
+        std::array<uint8_t, atdecc::aem::AemNameCommandPayload::LENGTH> buf{};
+        atdecc::aem::AemNameCommandPayload const hdr{
+            .descriptor_type = desc_type, .descriptor_index = desc_index, .name_index = name_index};
+        span_store(buf, hdr);
+        return send_aem_command(target, atdecc::AEM_COMMAND_GET_NAME, buf, std::move(completion));
+    }
+
+    /// SET_MAX_TRANSIT_TIME (Clause 7.4.76): the presentation time offset
+    /// of STREAM_OUTPUT @p stream_output_index becomes @p max_transit_time_ns.
+    /// A Milan entity takes 0 to 0x7FFFFFFF ns and refuses while the stream
+    /// is running (Milan v1.3 5.4.2.30).
+    virtual auto set_max_transit_time(
+        ieee::Eui64 const& target,
+        uint16_t const stream_output_index,
+        uint64_t const max_transit_time_ns,
+        atdecc::AemCommandCompletion completion = {}) -> bool
+    {
+        std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH> buf{};
+        atdecc::aem::AemSetMaxTransitTimePayload const body{
+            .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT,
+            .descriptor_index = stream_output_index,
+            .max_transit_time = max_transit_time_ns};
+        span_store(buf, body);
+        return send_aem_command(target, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, buf, std::move(completion));
+    }
+
+    /// GET_MAX_TRANSIT_TIME (Clause 7.4.77) of the same stream output.
+    virtual auto get_max_transit_time(
+        ieee::Eui64 const& target, uint16_t const stream_output_index, atdecc::AemCommandCompletion completion = {}) -> bool
+    {
+        std::array<uint8_t, atdecc::aem::AemGetMaxTransitTimeCommandPayload::LENGTH> buf{};
+        atdecc::aem::AemGetMaxTransitTimeCommandPayload const body{
+            .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, .descriptor_index = stream_output_index};
+        span_store(buf, body);
+        return send_aem_command(target, atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME, buf, std::move(completion));
+    }
 
     // ---- ACMP operations ---------------------------------------------------
 
