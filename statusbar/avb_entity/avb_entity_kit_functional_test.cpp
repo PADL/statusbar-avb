@@ -2995,6 +2995,7 @@ void end_talker_cycle(KitPair& pair)
 TEST(avb_entity_kit_stream_info, a_milan_stream_output_reads_as_table_5_9_has_it_from_undeclared_to_connected)
 {
     KitPair pair{"milan13"};
+    pair.no_leave_alls();  // the test times the departure of a Listener attribute
     auto const output = aaf_output_of(pair);
     auto const source = pair.talker->host().components().talker_stream(pair.source);
     auto const declared = pair.talker->make_talker_srp_info(pair.talker.talker_specs()[pair.source]);
@@ -3035,6 +3036,7 @@ TEST(avb_entity_kit_stream_info, a_milan_stream_output_reads_as_table_5_9_has_it
 TEST(avb_entity_kit_stream_info, each_change_of_a_milan_stream_output_is_told_once_at_the_end_of_its_cycle)
 {
     KitPair pair{"milan13"};
+    pair.no_leave_alls();  // the test times the departure of a Listener attribute
     auto const output = aaf_output_of(pair);
     StreamInfoWatcher watcher{pair.talker, TALKER_ID, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
     end_talker_cycle(pair);  // the first look only looks
