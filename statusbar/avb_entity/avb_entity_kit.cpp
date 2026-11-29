@@ -1660,6 +1660,11 @@ auto AvbEntityKit::read_upstream_max_transit_time(uint16_t const stream_index) -
     return ask_transit_time(stream_index, false);
 }
 
+auto AvbEntityKit::upstream_transit_source_for(uint16_t const stream_index) const -> std::optional<TalkerTransitTimes::Source>
+{
+    return transit_times_ != nullptr ? transit_times_->source_for(stream_index) : std::nullopt;
+}
+
 void AvbEntityKit::follow_grandmaster()
 {
     // AVTP tu (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2) from the Announce
