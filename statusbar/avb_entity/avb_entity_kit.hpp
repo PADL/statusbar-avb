@@ -445,6 +445,9 @@ class AvbEntityKit
     /// and any mapping of a stream port output as NOT_SUPPORTED. With either, the mappings a
     /// controller sets are saved, and the saved ones are in force again at the next start; an
     /// entity with its own data plane reads them then with audio_mappings(). Before start().
+    /// An entity that instead gives components().aem_handler a store of its own has all of it
+    /// to itself: the kit seeds no mapping into it and saves none. It installs its own hook on
+    /// the handler too; with the kit's left there, the kit's listener still follows each change.
     void set_on_audio_mappings_changed(nanoavb::AudioMappingsChangedFn fn) { on_audio_mappings_changed_ = std::move(fn); }
     /// The dynamic mappings in force on stream port (@p port_type, @p port_index), in cluster
     /// order: a view, good until they next change. Reactor thread.
@@ -824,9 +827,16 @@ class AvbEntityKit
     /// @p fn(port_type, port_index) for each stream port of the configuration that has dynamic mappings.
     template <typename Fn>
     void for_each_dynamic_port(Fn const& fn) const;
+    /// Whether the AEM handler's store of dynamic mappings is still the kit's. An entity that gave
+    /// the handler its own (set_dynamic_audio_maps on components().aem_handler) keeps its
+    /// mappings itself: the kit then seeds none and saves none.
+    [[nodiscard]] auto keeps_audio_mappings() const noexcept -> bool;
     /// At a start, once the stream inputs have their formats: every dynamic port has the mappings
-    /// saved for it, or those it has before a controller sets any (first_port_mappings).
+    /// saved for it, or those it has before a controller sets any (first_port_mappings). Nothing
+    /// for an entity that keeps its mappings itself.
     void restore_audio_mappings();
+    /// restore_audio_mappings() for the kit's own store.
+    void restore_kept_audio_mappings();
     /// One port's, from @p saved when it names the port, and the listener's table for it.
     void restore_port_mappings(uint16_t port_type, uint16_t port_index, SavedAudioMappings const& saved);
     /// The port's mappings into the AEM handler's store: @p kept (the saved ones, nullptr when

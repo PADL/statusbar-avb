@@ -4312,6 +4312,28 @@ TEST(avb_entity_kit_mappings, an_entity_with_its_own_data_plane_is_asked_in_plac
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
 }
 
+TEST(avb_entity_kit_mappings, an_entity_that_gives_the_handler_its_own_store_keeps_its_mappings_itself)
+{
+    StateDir const dir{"statusbar_state_dir_own_store_functional_test"};
+    KitUnderTest kit{dir.listener_config("milan13")};
+    nanoavb::DynamicAudioMaps own{};
+    auto& aem = kit->host().components().aem_handler;
+    aem.set_dynamic_audio_maps(&own);
+    bring_up(kit);
+    // The kit seeds nothing into a store that is not its own, and its listener is left alone.
+    EXPECT_EQ(own.size(), size_t{0});
+    EXPECT_TRUE(reported_map(kit, AAF_PORT).mappings.empty());
+    EXPECT_TRUE(aaf_table(kit) == AS_THEY_ARE);
+    // A change is the entity's to keep: the kit saves no file of it.
+    EXPECT_EQ(add_mappings(kit, AAF_PORT, {aaf_to_cluster(1, 0)}), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(own.size(), size_t{1});
+    EXPECT_FALSE(std::filesystem::exists(dir.entity / entity_state_file::AUDIO_MAPPINGS));
+    // The kit's hook was left on the handler, so its listener follows the change.
+    EXPECT_TRUE((aaf_table(kit) == std::array<uint8_t, 8>{1, NONE, NONE, NONE, NONE, NONE, NONE, NONE}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+    aem.set_dynamic_audio_maps(nullptr);
+}
+
 TEST(avb_entity_kit_mappings, a_format_that_leaves_out_a_mapped_channel_is_refused_until_the_mapping_is_removed)
 {
     // Milan v1.3 5.4.2.7: "the PAAD-AE shall check that all channels of the Stream Input/Output

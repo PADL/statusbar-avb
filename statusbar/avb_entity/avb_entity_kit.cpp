@@ -692,7 +692,22 @@ auto AvbEntityKit::first_port_mappings(uint16_t const port_type, uint16_t const 
     return mappings_in_order(*clusters, port_index, decode_stream_format(format).channels);
 }
 
+auto AvbEntityKit::keeps_audio_mappings() const noexcept -> bool
+{
+    return host_.components().aem_handler.dynamic_audio_maps() == &audio_maps_;
+}
+
 void AvbEntityKit::restore_audio_mappings()
+{
+    // An entity that gave the AEM handler a store of its own keeps its mappings itself: the kit
+    // seeds none into it and saves none.
+    if (!keeps_audio_mappings()) {
+        return;
+    }
+    restore_kept_audio_mappings();
+}
+
+void AvbEntityKit::restore_kept_audio_mappings()
 {
     auto const path = state_kind_file(entity_state_file::AUDIO_MAPPINGS, false);
     auto saved = path.empty() ? success(SavedAudioMappings{}) : load_audio_mappings(path);
@@ -739,7 +754,7 @@ void AvbEntityKit::seed_port_mappings(
 void AvbEntityKit::save_audio_mappings(
     uint16_t const port_type, uint16_t const port_index, std::span<nanoavb::DynamicAudioMapping const> const mappings)
 {
-    auto const path = state_kind_file(entity_state_file::AUDIO_MAPPINGS, true);
+    auto const path = keeps_audio_mappings() ? state_kind_file(entity_state_file::AUDIO_MAPPINGS, true) : std::string{};
     if (path.empty()) {
         return;
     }

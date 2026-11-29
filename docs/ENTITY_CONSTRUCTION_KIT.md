@@ -615,6 +615,12 @@ is the data plane the handler asks before a change is in force.
 | Across a restart | saved in `audio-mappings` at each change and in force again at the next start (5.3.10.1). The file names every port that has dynamic mappings, a port left with none too, so that it starts with none. Saved mappings that no longer hold, because the format saved with them has fewer channels or the model changed, give way to the ones the port starts with, with a status line |
 | An entity with its own data plane | `set_on_audio_mappings_changed` before `start()`: the hook is asked in place of the kit's receive path, with all of a port's mappings as they would be, and its answer is the command's. It may take mappings the kit's own path refuses. The mappings are saved and restored the same way; the restored ones are put in force without the hook, and the entity reads them with `audio_mappings()` at its start |
 
+An entity that gives `components().aem_handler` a store of its own
+(`set_dynamic_audio_maps`) in place of the kit's has all of it to itself:
+the kit seeds no mapping into it and saves none. Such an entity installs
+its own hook on the handler as well; with the kit's left in place, the
+kit's listener still follows each change.
+
 An earlier version of the models gave each stream port input one static
 map. A node that still runs such a model answers the three commands
 NOT_SUPPORTED for its input ports and receives by that map, as before.
