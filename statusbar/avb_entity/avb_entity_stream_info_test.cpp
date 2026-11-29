@@ -209,4 +209,31 @@ TEST(milan_sink_stream_info, the_flags_have_the_values_of_table_5_8)
     EXPECT_EQ(flag::STREAM_FORMAT_VALID, 0x80000000U);
 }
 
+// IEEE 1722.1-2021 7.4.16.2: for a STREAM_OUTPUT msrp_accumulated_latency "is the value that is being advertised by
+// the Talker itself". The 48 octets of IEEE 1722.1-2013 carried the presentation time offset there. Which one a
+// response carries goes by its length.
+TEST(talker_stream_info, the_latency_field_goes_by_the_length_of_the_response)
+{
+    EXPECT_EQ(talker_latency_field(AemStreamInfoPayload::LENGTH, 145'960, 2'000'000), uint64_t{2'000'000});
+    EXPECT_EQ(talker_latency_field(atdecc::aem::AEM_STREAM_INFO_2021_LENGTH, 145'960, 2'000'000), uint64_t{145'960});
+}
+
+// 7.4.16.2: stream_dest_mac is "zero (00-00-00-00-00-00) if there is no address", and "the STREAM_DEST_MAC_VALID flag
+// is set only when this field contains a valid destination address."
+TEST(talker_stream_info, a_talker_with_no_address_of_its_own_now_claims_none)
+{
+    AemStreamInfoPayload info{};
+    info.stream_dest_mac = ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x12, 0x34};
+    info.stream_vlan_id = ieee::doublet_t{2};
+    info.flags = ieee::quadlet_t{SETTLED | flag::MSRP_ACC_LAT_VALID | flag::CONNECTED | flag::STREAM_FORMAT_VALID};
+    withhold_talker_address(info);
+    EXPECT_TRUE(info.stream_dest_mac == ieee::Eui48{});
+    // Only that flag goes: the stream's id and VLAN are its own whatever MAAP is doing.
+    EXPECT_EQ(
+        info.flags.get(),
+        flag::STREAM_ID_VALID | flag::STREAM_VLAN_ID_VALID | flag::MSRP_ACC_LAT_VALID | flag::CONNECTED |
+            flag::STREAM_FORMAT_VALID);
+    EXPECT_EQ(info.stream_vlan_id.get(), 2);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_stream_info_test)

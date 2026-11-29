@@ -479,10 +479,11 @@ void AvbEntityKit::tell_changed_output_info()
 {
     // Milan v1.3 Table 5.20: a stream output's GET_STREAM_INFO is told when the declaration state
     // of its Talker attribute, the registration state of its Listener attribute, or the stream's
-    // id, destination address or VLAN changes. IEEE 1722.1 asks for none of it.
-    if (!host_.components().acmp_is_milan()) {
-        return;
-    }
+    // id, destination address or VLAN changes. IEEE 1722.1-2021 7.5.2 asks it of any entity: "An
+    // unsolicited notification is generated when the ATDECC Entity internally, either through a
+    // front panel interface or its normal operation, updates an object in a similar way to one
+    // of the above commands", SET_STREAM_INFO among them. A new destination address from MAAP,
+    // or a connection made or lost, is such an update.
     for (auto const& spec : talker_specs_) {
         if (spec.index < output_info_told_.size()) {
             tell_stream_info_if_changed(DESCRIPTOR_STREAM_OUTPUT, spec.index, output_info_told_[spec.index]);
@@ -1318,15 +1319,28 @@ auto AvbEntityKit::presentation_offset_ns(uint16_t const idx) const noexcept -> 
     return presentation_offsets_[idx].value_or(static_cast<uint32_t>(configured));
 }
 
+auto AvbEntityKit::output_stream_info(uint16_t const index, atdecc::aem::AemStreamInfoPayload& out) -> bool
+{
+    // The latency field goes by the layout the response is sent in: the 48 octets of IEEE
+    // 1722.1-2013 carry the presentation time offset, the 84 of IEEE 1722.1-2021 the latency the
+    // Talker attribute declares (7.4.16.2; Milan v1.3 5.4.2.10.2: "the value the talker announces").
+    auto const milan = milan_source_stream_info(index);
+    uint64_t const latency = talker_latency_field(
+        host_.components().aem_handler.stream_info_length(), talker_accumulated_latency_ns(), presentation_offset_ns(index));
+    bool const filled = fill_talker_stream_info(host_, index, latency, talker_->stream_stopped(index), milan, out);
+    // Milan v1.3 Table 5.9 leaves the address's validity open while nothing is declared; IEEE
+    // 1722.1-2021 7.4.16.2 does not.
+    if (filled && !milan.has_value() && !talker_addresses_valid()) {
+        withhold_talker_address(out);
+    }
+    return filled;
+}
+
 auto AvbEntityKit::stream_info(uint16_t const type, uint16_t const index, atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
     bool filled = false;
     if (type == DESCRIPTOR_STREAM_OUTPUT) {
-        // The 48 octets of IEEE 1722.1-2013 carry the presentation time offset in the latency field;
-        // a Milan stream output answers in IEEE 1722.1-2021's 84 with the latency it declares
-        // (milan_source_stream_info, Milan v1.3 5.4.2.10.2: "the value the talker announces").
-        filled = fill_talker_stream_info(
-            host_, index, presentation_offset_ns(index), talker_->stream_stopped(index), milan_source_stream_info(index), out);
+        filled = output_stream_info(index, out);
     } else if (type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
         filled = fill_listener_stream_info(host_, index, listener_->stream_stopped(index), milan_sink_stream_info(index), out);
     }

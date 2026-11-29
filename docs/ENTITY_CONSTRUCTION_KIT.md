@@ -556,11 +556,22 @@ A kit told no link speed takes 100 Mbit/s, the slowest link a stream runs
 on, so that it never declares too little. An entity that does not forward
 `tell_link_speed()` therefore declares the 100 Mbit/s value on any link.
 
-Under the Milan profile GET_STREAM_INFO of a stream output reports the
-same value as msrp_accumulated_latency (5.4.2.10.2: "the value the talker
-announces"). Under the other profile the response is IEEE 1722.1-2013's
-48 octets and the field keeps what it carried there, the presentation
-time offset.
+GET_STREAM_INFO of a stream output reports the same value as
+msrp_accumulated_latency wherever the response goes out in IEEE
+1722.1-2021's 84 octets (7.4.16.2: "the value that is being advertised by
+the Talker itself"; Milan v1.3 5.4.2.10.2: "the value the talker
+announces"), which is under the Milan profile. Under the other profile the
+response is IEEE 1722.1-2013's 48 octets and the field keeps what it
+carried there, the presentation time offset. The length of the response
+decides which, not the profile.
+
+An IEEE 1722.1 stream output whose destination address comes from MAAP
+has none while its block is being probed, at a start and after a lost
+defence. Its GET_STREAM_INFO then carries a zero stream_dest_mac and
+leaves STREAM_DEST_MAC_VALID clear (7.4.16.2). A stream output of either
+profile has its registered controllers notified when its GET_STREAM_INFO
+answer changes (7.5.2; under Milan, Table 5.20), so a controller learns of
+a lost address, and of the new one, without asking.
 An entity with a `TalkerGate` and no kit forwards the instant to
 `TalkerGate::tell_time()`. A loop that tells no time still runs, with one
 loss: a Listener Ready noted without an instant is not stamped, so its

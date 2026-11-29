@@ -810,6 +810,9 @@ class AvbEntityKit
     /// listener's picture of it, with the format now in force. False for a
     /// stream the entity does not have.
     [[nodiscard]] auto stream_info(uint16_t type, uint16_t index, atdecc::aem::AemStreamInfoPayload& out) -> bool;
+    /// stream_info() of STREAM_OUTPUT @p index: the latency field by the layout the response goes
+    /// out in, and no destination address claimed while an IEEE 1722.1 talker's is being probed.
+    [[nodiscard]] auto output_stream_info(uint16_t index, atdecc::aem::AemStreamInfoPayload& out) -> bool;
     /// The current format of a stream as its descriptor has it; 0 for a stream the model does not have.
     [[nodiscard]] auto current_stream_format(uint16_t type, uint16_t index) -> uint64_t;
     /// The file the streams' current formats are saved in (Milan v1.3

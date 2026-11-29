@@ -97,6 +97,26 @@ inline void copy_talker_identity(TalkerStream const& stream, uint64_t const late
     out.msrp_accumulated_latency = ieee::quadlet_t{static_cast<uint32_t>(latency_field)};
 }
 
+/// What msrp_accumulated_latency of a stream output's response carries, by the length the
+/// response goes out in: in the 84 octets of IEEE 1722.1-2021 "the value that is being advertised
+/// by the Talker itself" (7.4.16.2), @p declared_latency; in IEEE 1722.1-2013's 48 the
+/// presentation time offset. The layout decides, not the profile that happens to choose it.
+[[nodiscard]] constexpr auto talker_latency_field(
+    size_t const response_length, uint32_t const declared_latency, uint32_t const presentation_offset) noexcept -> uint64_t
+{
+    return response_length > atdecc::aem::AemStreamInfoPayload::LENGTH ? declared_latency : presentation_offset;
+}
+
+/// A talker that has no destination address of its own now, its MAAP block being probed at a
+/// start or after a lost defence, says so: IEEE 1722.1-2021 7.4.16.2 has stream_dest_mac "zero
+/// (00-00-00-00-00-00) if there is no address", and "the STREAM_DEST_MAC_VALID flag is set only
+/// when this field contains a valid destination address".
+inline void withhold_talker_address(atdecc::aem::AemStreamInfoPayload& out) noexcept
+{
+    out.stream_dest_mac = {};
+    out.flags = ieee::quadlet_t{out.flags.get() & ~atdecc::aem::stream_info_flags::STREAM_DEST_MAC_VALID};
+}
+
 /// Fill the GET_STREAM_INFO response for a STREAM_OUTPUT (talker) index
 /// from the live ACMP stream identity + the descriptor's current_format
 /// (true if it is one of the host's talker streams). A Milan listener

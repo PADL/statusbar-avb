@@ -3179,20 +3179,42 @@ TEST(avb_entity_kit_stream_info, each_change_of_a_milan_stream_output_is_told_on
     EXPECT_EQ(watcher.notified.size(), 4U);
 }
 
-TEST(avb_entity_kit_stream_info, a_classic_stream_output_keeps_its_ieee_flags_and_tells_nothing_at_the_end_of_a_cycle)
+TEST(avb_entity_kit_stream_info, a_classic_stream_output_keeps_its_ieee_flags_and_tells_each_change_of_them)
 {
     KitPair pair{"classic"};
     auto const output = aaf_output_of(pair);
     StreamInfoWatcher watcher{pair.talker, TALKER_ID, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
+    end_talker_cycle(pair);  // the first look only looks
     end_talker_cycle(pair);
+    EXPECT_TRUE(watcher.notified.empty());
+    // IEEE 1722.1-2021 7.5.2: "An unsolicited notification is generated when the ATDECC Entity internally ... or its
+    // normal operation, updates an object in a similar way to one of the above commands." A connection is one.
     pair.bind();
     pair.run(2 * ROUNDS_PER_SECOND);
     end_talker_cycle(pair);
-    EXPECT_TRUE(watcher.notified.empty());
-    // IEEE 1722.1-2021 Table 7-145: CONNECTED is the ACMP connection, and no flag is made of MSRP.
+    EXPECT_EQ(watcher.notified.size(), 1U);
+    EXPECT_EQ(watcher.notified.back().descriptor_index.get(), output.index);
+    EXPECT_EQ(watcher.last_flags(), OUTPUT_KNOWN | info_flag::CONNECTED);
+    end_talker_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 1U);  // told once
+    // Table 7-145: CONNECTED is the ACMP connection, and no flag is made of MSRP.
     uint32_t const flags = stream_info_of(output).flags.get();
     EXPECT_EQ(flags, info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN | info_flag::CONNECTED);
+    // The 48 octets of IEEE 1722.1-2013 carry the presentation time offset in the latency field.
     EXPECT_EQ(stream_info_of(output).msrp_accumulated_latency.get(), pair.talker->presentation_offset_ns(output.index));
+}
+
+TEST(avb_entity_kit_stream_info, an_output_that_answers_in_84_octets_reports_the_latency_it_declares_whatever_its_acmp)
+{
+    // IEEE 1722.1-2021 7.4.16.2: in its layout the field "is the value that is being advertised by the Talker
+    // itself". The layout decides, not the connection management: here IEEE 1722.1's, answering in 84 octets.
+    KitPair pair{"classic"};
+    auto const output = aaf_output_of(pair);
+    pair.talker->host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
+    EXPECT_NE(pair.talker->talker_accumulated_latency_ns(), pair.talker->presentation_offset_ns(output.index));
+    EXPECT_EQ(stream_info_of(output).msrp_accumulated_latency.get(), pair.talker->talker_accumulated_latency_ns());
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
 //
