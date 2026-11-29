@@ -9,8 +9,8 @@
 /// AEM commands as the entity itself (atdecc::AemControllerStateMachine: sequence ids, the timeout, the retry): the
 /// owner asks for a sink as it settles and again when its talker is discovered afresh (the sink's own 5.6.4.5.2), and
 /// the reads go out from tick() as the in-flight table has room. An answer is reported; a refusal or no answer is
-/// reported unknown (nullopt), and so is a sink forgotten or bound elsewhere. Only settle and rediscovery are
-/// followed: a SET_MAX_TRANSIT_TIME another controller makes on a running binding is not seen. Reactor thread.
+/// reported unknown (nullopt), and so is a sink forgotten or bound elsewhere. A SET_MAX_TRANSIT_TIME another
+/// controller makes on a running binding is seen only when the owner asks again. Reactor thread.
 #include "statusbar/atdecc/atdecc_aecp_aem_controller.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/sg14/inplace_function.h"
