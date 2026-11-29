@@ -70,6 +70,9 @@ answers GET_MILAN_INFO, takes `milan13` as its default profile, and under
 that profile answers BIND_STREAM, UNBIND_STREAM and
 GET_STREAM_INPUT_INFO_EX; see `ENTITY_CONSTRUCTION_KIT.md`), `--presentation_offset_ns` (0, the default,
 takes the profile's: 2 ms under Milan, 1 ms otherwise),
+`--talker_internal_latency_ns` (the entity's own share of the MSRP
+AccumulatedLatency its stream outputs declare, 125000 by default; see
+`ENTITY_CONSTRUCTION_KIT.md`),
 `--net.backend=rawnet|mmap|xdp`
 (+ `--net.xdp_queue`), `--filter.freq_hz`/`--filter.gain_db`/`--filter.q`.
 `avb-audio-io` adds `--udptun.*` (peer/egress/listen/wcl_ns/rendezvous/max_tai_error_us),

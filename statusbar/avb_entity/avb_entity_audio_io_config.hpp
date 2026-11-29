@@ -7,6 +7,7 @@
 /// @brief Configuration for AvbEntityAudioIO, in its own header so the
 /// EntityUdptunBridge can hold a config_ ref without an include cycle.
 
+#include "statusbar/avb_entity/avb_entity_talker_latency.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/udptun/udptun_csv_record.hpp"  // udptun::default_colbin_capacity_bytes
@@ -380,6 +381,14 @@ struct AvbEntityAudioIOConfig
     /// see effective_presentation_offset_ns(). (The deterministic GPS-rate
     /// media clock owns this lead; see ptpclient::MediaClockGenerator.)
     uint64_t presentation_offset_ns{0};
+
+    /// The entity's own share of the AccumulatedLatency its stream outputs declare (IEEE
+    /// 802.1Q-2022 35.2.2.8.6 c): the worst-case time from handing a frame over for sending
+    /// to the frame standing in the port's output queue. The frames queued ahead, one frame
+    /// of other traffic and the link are added to it from the link's speed
+    /// (avb_entity_talker_latency.hpp). The default, one Class A interval, is a bound taken
+    /// and not one measured: an entity that knows its send path sets its own.
+    uint32_t talker_internal_latency_ns{DEFAULT_TALKER_INTERNAL_LATENCY_NS};
 
     /// Number of stream packets emitted per stream per media-timer wake. Default 1
     /// = strict SR Class A (one 12-sample/125 us packet per 125 us wake, evenly

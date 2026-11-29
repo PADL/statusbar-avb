@@ -2875,9 +2875,9 @@ TEST(avb_entity_kit_stream_info, a_milan_stream_input_reads_as_table_5_8_has_it_
     pair.run(2 * ROUNDS_PER_SECOND);
     info = stream_info_of(input);
     EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID | INFO_BOUND | INFO_SETTLED | info_flag::MSRP_ACC_LAT_VALID);
-    // What the pair's talker declares, which is no latency of its own; a value that is not
-    // zero is followed through MSRP and Table 5.8 in their own tests.
+    // What the pair's talker declares: its port's latency, and no bridge between the two adds to it.
     auto const declared = pair.talker->make_talker_srp_info(pair.talker.talker_specs()[pair.source]);
+    EXPECT_NE(declared.accumulated_latency, 0U);
     EXPECT_EQ(info.msrp_accumulated_latency.get(), declared.accumulated_latency);
     EXPECT_EQ(info.msrp_failure_code.get(), 0);
 
@@ -3450,6 +3450,74 @@ TEST(avb_entity_kit_clock_source, a_saved_file_that_names_no_source_of_the_model
         EXPECT_EQ(dir.saved(), std::string{"statusbar-clock-sources v1\ndomain 0 0\n"});
         EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
     }
+}
+
+//
+// The AccumulatedLatency a stream output declares - IEEE 802.1Q-2022 35.2.2.8.6
+//
+
+namespace {
+
+/// The port of @p kit as avb_entity_talker_latency.hpp sums it, on a link of @p link_mbps (0: told none).
+auto port_of(KitUnderTest& kit, uint32_t const link_mbps) -> TalkerPortLatency
+{
+    TalkerPortLatency port{.link_mbps = link_mbps};
+    for (auto const& spec : kit.talker_specs()) {
+        port.class_interval_octets += stream_interval_octets(kit->make_talker_srp_info(spec).max_frame_size, 1);
+    }
+    return port;
+}
+
+}  // namespace
+
+TEST(avb_entity_kit_talker_latency, a_stream_output_declares_its_ports_latency_for_the_link_speed_told)
+{
+    KitUnderTest kit{make_config(2, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    // Told no speed: the slowest link a stream runs on, so that the value is never too small.
+    uint32_t const untold = port_tc_max_latency_ns(port_of(kit, 0));
+    EXPECT_EQ(untold, port_tc_max_latency_ns(port_of(kit, SLOWEST_STREAM_LINK_MBPS)));
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(), untold);
+    EXPECT_EQ(kit->make_talker_srp_info(kit.talker_specs().front()).accumulated_latency, untold);
+
+    kit->tell_link_speed(1000);
+    uint32_t const gigabit = port_tc_max_latency_ns(port_of(kit, 1000));
+    EXPECT_TRUE(gigabit < untold);
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(), gigabit);
+    for (auto const& spec : kit.talker_specs()) {
+        EXPECT_EQ(kit->make_talker_srp_info(spec).accumulated_latency, gigabit);  // one port, one class: one value
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
+TEST(avb_entity_kit_talker_latency, the_configured_internal_share_is_part_of_what_is_declared)
+{
+    auto config = make_config(2, "milan13");
+    config.talker_internal_latency_ns = 40'000;
+    KitUnderTest kit{config};
+    KitUnderTest by_default{make_config(2, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(by_default.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_EQ(
+        by_default->talker_accumulated_latency_ns() - kit->talker_accumulated_latency_ns(),
+        DEFAULT_TALKER_INTERNAL_LATENCY_NS - 40'000U);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+    EXPECT_TRUE(by_default.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
+TEST(avb_entity_kit_talker_latency, a_milan_stream_output_reports_the_latency_it_declares)
+{
+    // Milan v1.3 5.4.2.10.2: "The msrp_accumulated_latency field shall be set to the value the talker
+    // announces for this Stream Output in the accumulated_latency field of the Talker Advertise".
+    KitUnderTest kit{make_config(2, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    kit->tell_link_speed(1000);
+    uint16_t const index = kit.talker_specs().front().index;
+    auto const info = stream_info_of(StreamOf{.kit = kit, .index = index, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT});
+    EXPECT_TRUE((info.flags.get() & info_flag::MSRP_ACC_LAT_VALID) != 0);
+    EXPECT_EQ(info.msrp_accumulated_latency.get(), kit->make_talker_srp_info(kit.talker_specs().front()).accumulated_latency);
+    EXPECT_NE(info.msrp_accumulated_latency.get(), kit->presentation_offset_ns(index));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_kit_functional_test)

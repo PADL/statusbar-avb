@@ -82,16 +82,19 @@ inline constexpr unsigned stream_output_signal_presence_32_59_bit = 22;
 }
 
 /// The identity fields a talker always knows: its stream_id, destination
-/// MAC and VLAN from the ACMP talker state, and the accumulated latency it
-/// advertises (the entity's presentation offset).
+/// MAC and VLAN from the ACMP talker state, and @p latency_field as
+/// msrp_accumulated_latency. What that field carries goes by the response's
+/// length: in IEEE 1722.1-2021's 84 octets "the MSRP Talker Advertise
+/// reported accumulated latency" (7.4.16.2; Milan v1.3 5.4.2.10.2: "the value
+/// the talker announces"), in IEEE 1722.1-2013's 48 the presentation time
+/// offset. The caller passes the one its response length calls for.
 template <typename TalkerStream>
-inline void copy_talker_identity(
-    TalkerStream const& stream, uint64_t const presentation_offset_ns, atdecc::aem::AemStreamInfoPayload& out)
+inline void copy_talker_identity(TalkerStream const& stream, uint64_t const latency_field, atdecc::aem::AemStreamInfoPayload& out)
 {
     out.stream_id = stream.stream_id;
     out.stream_dest_mac = stream.stream_dest_mac;
     out.stream_vlan_id = ieee::doublet_t{stream.stream_vlan_id};
-    out.msrp_accumulated_latency = ieee::quadlet_t{static_cast<uint32_t>(presentation_offset_ns)};
+    out.msrp_accumulated_latency = ieee::quadlet_t{static_cast<uint32_t>(latency_field)};
 }
 
 /// Fill the GET_STREAM_INFO response for a STREAM_OUTPUT (talker) index
@@ -104,7 +107,7 @@ inline void copy_talker_identity(
 [[nodiscard]] inline auto fill_talker_stream_info(
     AvbEntityHost const& host,
     uint16_t const descriptor_index,
-    uint64_t const presentation_offset_ns,
+    uint64_t const latency_field,
     bool const stopped,
     atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
@@ -113,7 +116,7 @@ inline void copy_talker_identity(
         return false;
     }
     bool const format_valid = fill_stream_format(host, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, descriptor_index, out);
-    copy_talker_identity(*stream, presentation_offset_ns, out);
+    copy_talker_identity(*stream, latency_field, out);
     out.flags = ieee::quadlet_t{talker_stream_info_flags(host, descriptor_index, format_valid, stopped)};
     return true;
 }

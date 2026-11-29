@@ -242,6 +242,13 @@ inline void add_stream_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCon
         "2000000 under the Milan profile, 1000000 otherwise",
         entity.presentation_offset_ns,
         [&entity](auto v) { entity.presentation_offset_ns = v; });
+    specs.add<uint32_t>(
+        "talker_internal_latency_ns",
+        "The entity's own share of the MSRP AccumulatedLatency its stream outputs declare (ns): the worst-case time from "
+        "handing a frame over for sending to the frame standing in the output queue. The frames queued ahead, one frame "
+        "of other traffic and the link are added from the link's speed",
+        entity.talker_internal_latency_ns,
+        [&entity](auto v) { entity.talker_internal_latency_ns = v; });
     specs.add<uint64_t>(
         "media.packets_per_wake",
         "Stream packets per stream per media-timer wake (default 1 = strict Class A shaping).",
@@ -565,11 +572,13 @@ class EntityMainLoop
     void bring_link_up()
     {
         auto startup_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
+        tell_link_speed_of(entity);
         entity.on_link_up(startup_time);
         // The monitor outlives this object in the reactor: it holds the entity, as the callbacks below do.
         reactor.add(std::make_unique<net::LinkMonitor>(entity.config().interface_name, [&entity = entity](bool up, int64_t now_ns) {
             auto const tp = TimePoint{std::chrono::nanoseconds{now_ns}};
             if (up) {
+                tell_link_speed_of(entity);
                 entity.on_link_up(tp);
             } else {
                 entity.on_link_down(tp);

@@ -37,6 +37,9 @@ using statusbar::nanoavb::DomainInfo;
 
 namespace {
 
+/// The frames a stream output sends in one class measurement interval: its TSpec's MaxIntervalFrames.
+constexpr uint16_t TALKER_MAX_INTERVAL_FRAMES = 1;
+
 /// An ACMP stream_id as the StreamID SRP knows the stream by.
 [[nodiscard]] auto srp_stream_id(ieee::Eui64 const& acmp_stream_id) noexcept -> nanoavb::StreamId
 {
@@ -1046,11 +1049,19 @@ auto AvbEntityKit::presentation_offset_ns(uint16_t const idx) const noexcept -> 
     return presentation_offsets_[idx].value_or(static_cast<uint32_t>(configured));
 }
 
+auto AvbEntityKit::output_latency_field(uint16_t const index) const noexcept -> uint32_t
+{
+    // The Milan profile answers in IEEE 1722.1-2021's 84 octets, where the field is the Talker
+    // attribute's AccumulatedLatency (Milan v1.3 5.4.2.10.2: "the value the talker announces");
+    // otherwise in IEEE 1722.1-2013's 48, where it carried the presentation time offset.
+    return milan_profile() ? talker_accumulated_latency_ns() : presentation_offset_ns(index);
+}
+
 auto AvbEntityKit::stream_info(uint16_t const type, uint16_t const index, atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
     bool filled = false;
     if (type == DESCRIPTOR_STREAM_OUTPUT) {
-        filled = fill_talker_stream_info(host_, index, presentation_offset_ns(index), talker_->stream_stopped(index), out);
+        filled = fill_talker_stream_info(host_, index, output_latency_field(index), talker_->stream_stopped(index), out);
     } else if (type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
         filled = fill_listener_stream_info(host_, index, listener_->stream_stopped(index), milan_sink_stream_info(index), out);
     }
@@ -1849,13 +1860,29 @@ auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb
 {
     nanoavb::TalkerStreamSrpInfo info{};
     fill_talker_srp_identity(spec.index, info);
-    info.max_interval_frames = 1;
+    info.max_interval_frames = TALKER_MAX_INTERVAL_FRAMES;
+    info.max_frame_size = talker_max_frame_size(spec);
+    info.accumulated_latency = talker_accumulated_latency_ns();
+    return info;
+}
+
+auto AvbEntityKit::talker_max_frame_size(StreamSpec const& spec) const noexcept -> uint16_t
+{
     // TSpec frame size from the format word (kit phase 1) — no per-entity
     // byte math to keep in step with the model. Milan v1.3 Table 4.4 sizes
     // the frame exactly; classic keeps one sample of headroom.
-    info.max_frame_size = milan_profile() ? milan_srp_max_frame_size(spec.format) : srp_max_frame_size(spec.format);
-    info.accumulated_latency = 0;
-    return info;
+    return milan_profile() ? milan_srp_max_frame_size(spec.format) : srp_max_frame_size(spec.format);
+}
+
+auto AvbEntityKit::talker_accumulated_latency_ns() const noexcept -> uint32_t
+{
+    // IEEE 802.1Q-2022 35.2.2.8.6: every stream output is of the one class, on the one port, so
+    // each has all the others' frames ahead of its own in the queue.
+    TalkerPortLatency port{.link_mbps = link_mbps_told_.value_or(0U), .internal_ns = config_.talker_internal_latency_ns};
+    for (auto const& spec : talker_specs_) {
+        port.class_interval_octets += stream_interval_octets(talker_max_frame_size(spec), TALKER_MAX_INTERVAL_FRAMES);
+    }
+    return port_tc_max_latency_ns(port);
 }
 
 void AvbEntityKit::fill_talker_srp_identity(uint16_t const index, nanoavb::TalkerStreamSrpInfo& info) const

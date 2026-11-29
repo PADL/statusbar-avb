@@ -16,8 +16,12 @@
 /// starts, for what has to differ from boot to boot (the MAAP seed). The loop
 /// reads it here too, when it makes the reactor's clock, and tells the entity
 /// (tell_realtime).
+///
+/// The speed of the link is read by the loop as well, before each Link Up it
+/// tells the entity (tell_link_speed_of).
 
 #include "statusbar/net/net_ethernet_port.hpp"
+#include "statusbar/net/net_interface_info.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 
@@ -46,6 +50,23 @@ template <typename Entity>
         }
         return now_ns;
     };
+}
+
+/// The speed of the link @p entity's streams go out on (entity.config().interface_name), read
+/// now and told to an entity that asks for it (tell_link_speed(mbps)). Nothing is told while
+/// the interface has no speed to give, as with its link down. The loop calls this before each
+/// Link Up it tells the entity, so the entity knows the speed when it declares its streams.
+/// The interface facts are Linux's: elsewhere nothing is read and nothing told.
+template <typename Entity>
+void tell_link_speed_of([[maybe_unused]] Entity& entity)
+{
+#if defined(__linux__)
+    if constexpr (requires { entity.tell_link_speed(uint32_t{}); }) {
+        if (auto const mbps = net::link_speed_mbps(entity.config().interface_name); mbps.has_value()) {
+            entity.tell_link_speed(*mbps);
+        }
+    }
+#endif
 }
 
 }  // namespace statusbar::avb_entity

@@ -143,6 +143,8 @@ class AvbEntityToneGenerator
     }
     /// See AvbEntityKit::tell_realtime.
     void tell_realtime(int64_t const realtime_ns) noexcept { kit_.tell_realtime(realtime_ns); }
+    /// See AvbEntityKit::tell_link_speed.
+    void tell_link_speed(uint32_t const mbps) noexcept { kit_.tell_link_speed(mbps); }
     [[nodiscard]] auto is_ready() const noexcept -> bool { return kit_.host().is_ready(); }
     [[nodiscard]] auto state_string() const -> std::string_view { return kit_.host().state_string(); }
     auto print_state() const -> void;
