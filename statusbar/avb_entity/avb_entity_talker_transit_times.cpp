@@ -54,22 +54,34 @@ void TalkerTransitTimes::forget(uint16_t const stream_index)
 
 auto TalkerTransitTimes::receive_aecp(std::span<uint8_t const> const payload, TimePoint const now) -> bool
 {
+    auto const read = read_answered_by(payload);
+    if (!read) {
+        return false;  // not one of the reads: the AEM handler's
+    }
+    deliver(*read, payload, now);
+    return true;
+}
+
+void TalkerTransitTimes::deliver(Answer const& read, std::span<uint8_t const> const payload, TimePoint const now)
+{
+    ctx_.rcvd_header = read.header;
+    ctx_.rcvd_response_data = response_data_for(read.header, payload);
+    ctx_.current_inflight_index = read.index;
+    sm_.handle_event(ctx_, atdecc::AemControllerEvent::RcvdResponse, now);
+}
+
+auto TalkerTransitTimes::read_answered_by(std::span<uint8_t const> const payload) const -> std::optional<Answer>
+{
     if (payload.size() < atdecc::AemDu::LENGTH) {
-        return false;
+        return std::nullopt;
     }
     atdecc::AemDu header{};
     span_load(header, payload);
     bool const response = header.message_type() == atdecc::AECP_MESSAGE_TYPE_AEM_RESPONSE && !header.is_unsolicited();
     auto const index = response && header.controller_entity_id == ctx_.my_id ? ctx_.find_inflight(header)
                                                                              : atdecc::AemControllerContext::MAX_INFLIGHT;
-    if (index >= atdecc::AemControllerContext::MAX_INFLIGHT) {
-        return false;  // not one of the reads: the AEM handler's
-    }
-    ctx_.rcvd_header = header;
-    ctx_.rcvd_response_data = response_data_for(header, payload);
-    ctx_.current_inflight_index = index;
-    sm_.handle_event(ctx_, atdecc::AemControllerEvent::RcvdResponse, now);
-    return true;
+    return index < atdecc::AemControllerContext::MAX_INFLIGHT ? std::optional{Answer{.header = header, .index = index}}
+                                                              : std::nullopt;
 }
 
 auto TalkerTransitTimes::response_data_for(atdecc::AemDu const& header, std::span<uint8_t const> const payload)

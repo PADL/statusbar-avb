@@ -1088,6 +1088,12 @@ class AvbEntityKit
     void follow_grandmaster();
     /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.
     void attach_transit_times();
+    /// A reader for @p handlers' ATDECC handler, sending through it and finding talkers in its discovery.
+    [[nodiscard]] auto make_transit_times(nanoavb::NanoAvbNetHandlers& handlers) -> std::unique_ptr<TalkerTransitTimes>;
+    /// @p times on @p atdecc's controller side, asked again as a Milan sink's talker is discovered afresh.
+    void hook_transit_times(nanoavb::AtdeccNetHandler& atdecc, TalkerTransitTimes& times);
+    /// Milan sink @p stream_index when @p settling or settled; null otherwise.
+    [[nodiscard]] auto settled_sink(uint16_t stream_index, bool settling) const -> atdecc::MilanSink const*;
     /// The reader asked for Milan sink @p stream_index: @p settling, or settled with its talker rediscovered.
     auto ask_transit_time(uint16_t stream_index, bool settling) -> bool;
     /// The talker told whether the Announces name a grandmaster in force (@p in_force), as of the

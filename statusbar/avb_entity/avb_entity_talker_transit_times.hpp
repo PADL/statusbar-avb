@@ -77,6 +77,16 @@ class TalkerTransitTimes
         std::optional<Source> source{};  ///< the last reported offset's, none while unknown
     };
 
+    /// A response to one of the reads: its header and its in-flight entry.
+    struct Answer
+    {
+        atdecc::AemDu header{};
+        size_t index{0};
+    };
+    /// The read @p payload (an AECP PDU) answers; none for another PDU (the AEM handler's).
+    [[nodiscard]] auto read_answered_by(std::span<uint8_t const> payload) const -> std::optional<Answer>;
+    /// @p read's response (@p payload) to the controller state machine: its read concluded (answered()).
+    void deliver(Answer const& read, std::span<uint8_t const> payload, TimePoint now);
     /// @p payload's command-specific data (past the AEM header), as long as @p header's control_data_length says.
     [[nodiscard]] static auto response_data_for(atdecc::AemDu const& header, std::span<uint8_t const> payload)
         -> std::span<uint8_t const>;
