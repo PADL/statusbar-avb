@@ -706,7 +706,10 @@ void ListenerStreams::receive_into(
     }
     follow_stream_format(slot);
     if (slot.kind.load(std::memory_order_relaxed) != kind) {
-        tally_rejected_pdu(slot, frame, gptp_now_ns);  // another subtype on its stream_id
+        // Another subtype on its stream_id; with sv=0 (an ACMPDU) none of the stream's (IEEE 1722-2016 4.4.4.2).
+        if (avtp::avtp_get_sv(frame).value_or(false)) {
+            tally_rejected_pdu(slot, frame, gptp_now_ns);
+        }
         return;
     }
     if (slot.am824) {

@@ -13,6 +13,7 @@
 
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 
+#include "statusbar/atdecc/atdecc_acmp_types.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io.hpp"
 #include "statusbar/avb_entity/avb_entity_crf_clock_recovery.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
@@ -2078,6 +2079,31 @@ TEST(listener_format, an_avtpdu_of_another_header_version_is_unsupported_and_lea
     EXPECT_EQ(c.media_reset.load(), 0U);
     frame[2] = 11;
     ls.on_stream_rx_frame(frame, FORMAT_NOW);  // compared with 10, the last of version 0
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+}
+
+// An ACMPDU carries a stream_id at the same octets as a stream header, with sv=0 (IEEE 1722.1-2021
+// Clause 8.2.1): one naming the input's stream is no AVTPDU of it and moves no STREAM_INPUT counter.
+TEST(listener_format, an_acmpdu_naming_the_inputs_stream_is_no_avtpdu_of_it)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    auto const& c = ls.slot_for(0)->counters;
+    auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+    frame[2] = 10;
+    ls.on_stream_rx_frame(frame, FORMAT_NOW.count());
+    // GET_RX_STATE_RESPONSE: message type 11 sets the octet's mr bit, status SUCCESS and the length's top bits 0.
+    std::array<uint8_t, 56> acmpdu{avtp::AvtpSubtype::acmp, atdecc::ACMP_MESSAGE_TYPE_GET_RX_STATE_RESPONSE, 0, 44};
+    span_copy(std::span<uint8_t>{acmpdu}.subspan(4, 8), make_const_span(STREAM_1));
+    ls.on_stream_rx_frame(acmpdu, FORMAT_NOW.count());
+    frame[2] = 11;
+    ls.on_stream_rx_frame(frame, FORMAT_NOW.count());
+    EXPECT_EQ(c.frames_rx.load(), 2U);
+    EXPECT_EQ(c.unsupported_format.load(), 0U);
     EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
     EXPECT_EQ(c.media_reset.load(), 0U);
 }
