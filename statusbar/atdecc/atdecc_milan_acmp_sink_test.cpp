@@ -13,6 +13,7 @@
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/test/test.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -326,6 +327,21 @@ TEST(milan_sink_wiring, a_talker_that_restarted_is_probed_afresh)
     rig.sink.tick(at(1100));
     EXPECT_EQ(rig.sink.state(), State::PrbWResp);
     EXPECT_EQ(rig.probes.size(), 2U);
+}
+
+// The listener's talker_discovered is told the sink each time its talker is discovered: first seen, and back after
+// a restart (5.6.4.5.2), not at an ordinary advertisement
+TEST(milan_sink_wiring, a_discovered_talker_is_told_with_the_sink)
+{
+    Rig rig;
+    std::vector<uint16_t> told;
+    rig.env.talker_discovered = [&told](uint16_t const sink, TimePoint) { told.push_back(sink); };
+    rig.sink.restore(SAVED, at(0));
+    rig.sink.on_adp(available(TALKER, 9), OWN, at(0));
+    rig.sink.on_adp(available(TALKER, 10), OWN, at(500));  // an ordinary advertisement
+    rig.sink.on_adp(available(TALKER, 0), OWN, at(1000));  // it restarted
+    EXPECT_EQ(told.size(), size_t{2});
+    EXPECT_TRUE(std::ranges::all_of(told, [&rig](uint16_t const sink) { return sink == rig.sink.context().index; }));
 }
 
 TEST(milan_sink_wiring, a_bind_starts_discovery_afresh_and_an_unbind_stops_it)
