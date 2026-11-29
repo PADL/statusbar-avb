@@ -301,6 +301,7 @@ TEST(listener_connection, the_drain_matches_frames_by_the_published_connection)
 
     std::array<uint8_t, 24> frame{};
     frame[0] = avtp::AvtpSubtype::aaf;
+    frame[1] = 0x80;  // sv: the eight octets at 4 are a stream_id
     span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
     auto other = frame;
     span_copy(std::span<uint8_t>{other}.subspan(4, 8), make_const_span(STREAM_2));
@@ -312,6 +313,10 @@ TEST(listener_connection, the_drain_matches_frames_by_the_published_connection)
     EXPECT_FALSE(ls.frame_is_for_listener(0, other));
     EXPECT_FALSE(ls.frame_is_for_listener(1, frame));  // no such input
     EXPECT_FALSE(ls.frame_is_for_listener(0, std::span<uint8_t const>{frame}.first(11)));
+    // With sv clear the same octets are no stream_id: the frame is no AVTPDU of the stream (IEEE 1722-2025 4.7.4.2).
+    auto unmarked = frame;
+    unmarked[1] = 0x00;
+    EXPECT_FALSE(ls.frame_is_for_listener(0, unmarked));
 
     ls.on_listener_disconnected(0, sm::TimePoint{}, StreamInputLoss::released);
     EXPECT_FALSE(ls.frame_is_for_listener(0, frame));
@@ -342,6 +347,7 @@ TEST(listener_connection, a_frame_is_matched_against_the_slot_in_hand)
 
     std::array<uint8_t, 24> frame{};
     frame[0] = avtp::AvtpSubtype::aaf;
+    frame[1] = 0x80;  // sv
     span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_3));
     ls.on_stream_rx_frame(frame, 0);
     EXPECT_EQ(seen(2), uint64_t{1});
@@ -712,10 +718,18 @@ TEST(listener_consume, an_am824_frame_reaches_both_consumers_with_its_presentati
     // stream whose header is not a valid AM824 header is counted as bad.
     ls.on_stream_rx_frame(std::span<uint8_t const>{frame}.first(12), NOW);
     EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
-    frame[1] &= 0x7F;  // the stream id is no longer marked valid
+    frame[1] |= 0x10;  // version 1: not a header this input reads
     ls.on_stream_rx_frame(frame, NOW);
     EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
     EXPECT_EQ(ls.slot_for(0)->rx_bad.load(), uint64_t{1});
+    EXPECT_EQ(timed_calls, 8);
+    // With sv clear the frame has no stream_id, so it is no AVTPDU of this stream (IEEE 1722-2025 4.7.4.2): it is
+    // ignored, which is not the same as refused. Nothing more is counted.
+    frame[1] = static_cast<uint8_t>(frame[1] & 0x6F);  // version 0 again, sv 0
+    ls.on_stream_rx_frame(frame, NOW);
+    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
+    EXPECT_EQ(ls.slot_for(0)->rx_bad.load(), uint64_t{1});
+    EXPECT_EQ(ls.slot_for(0)->counters.frames_rx.load(), 2U);  // the good one and the refused one
     EXPECT_EQ(timed_calls, 8);
 }
 
@@ -743,11 +757,13 @@ TEST(listener_consume, a_refused_am824_avtpdu_keeps_its_place_in_the_sequence)
     EXPECT_EQ(avtp::am824_serialize_mbla(talker, pdu, payload, 6, ahead, [](uint8_t, std::span<float>) {}), payload.size());
     span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
     span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
-    /// The frame with @p seq, its stream id marked valid or not (not: the input refuses it), and @p mr.
+    /// The frame with @p seq and @p mr, its CIP header's FMT (octet 28, under QI_2) AM824's or not: an input
+    /// refuses a header whose FMT is another's.
     auto receive = [&ls, &frame, NOW](uint8_t const seq, bool const taken, bool const mr) {
         auto copy = frame;
         copy[2] = seq;
-        copy[1] = static_cast<uint8_t>((copy[1] & 0x77U) | (taken ? 0x80U : 0U) | (mr ? 0x08U : 0U));
+        copy[1] = static_cast<uint8_t>((copy[1] & 0xF7U) | (mr ? 0x08U : 0U));
+        copy[28] = taken ? copy[28] : uint8_t{0x81};
         ls.on_stream_rx_frame(copy, NOW);
     };
     auto const& c = ls.slot_for(0)->counters;
@@ -841,6 +857,7 @@ struct CrfInputUnderTest
     int fed{0};                    ///< timestamps the CRF consumer was handed
     bool tu{false};                ///< the tu bit of the AVTPDUs from here on
     bool mr{false};                ///< their mr bit
+    bool sv{true};                 ///< their sv bit
     size_t cut{0};                 ///< octets cut off the end of each frame
     ieee::Eui64 stream{STREAM_2};  ///< the stream_id the AVTPDUs carry
 
@@ -868,6 +885,7 @@ struct CrfInputUnderTest
         EXPECT_EQ(talker.build_packet(pdu, data, START + PDU_PERIOD), data.size());  // 2 ms ahead of its arrival
         pdu.set_tu(tu);
         pdu.set_mr(mr);
+        pdu.set_sv(sv);
         span_store(std::span<uint8_t>{frame}.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
         span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(stream));
         frame.resize(frame.size() - cut);
@@ -1141,6 +1159,31 @@ TEST(listener_crf, a_refused_crf_avtpdu_keeps_its_place_in_the_sequence)
     EXPECT_EQ(crf.counters().seq_num_mismatch.load(), 0U);
     EXPECT_EQ(crf.counters().media_reset.load(), 0U);
     EXPECT_TRUE(crf.ls.crf_media_clock_events(1) == events);  // and the domain's outputs are not restarted for it
+}
+
+// IEEE 1722-2025 10.4.2: "CRF AVTPDUs with sv set to zero (0) are ignored by a Listener." Such a frame has no
+// stream_id, whatever octets stand where one would be: it is not counted, its sequence_num is not followed, and a
+// toggle of mr in it is no restart of the media clock.
+TEST(listener_crf, a_crf_frame_with_sv_clear_is_ignored_and_not_refused)
+{
+    CrfInputUnderTest crf;
+    crf.receive(4);
+    auto const events = crf.ls.crf_media_clock_events(1);
+    crf.sv = false;
+    crf.mr = true;
+    crf.receive(3);  // three sequence numbers the input never sees, mr toggled in them
+    EXPECT_EQ(crf.fed, 4);
+    EXPECT_EQ(crf.counters().frames_rx.load(), 4U);
+    EXPECT_EQ(crf.counters().unsupported_format.load(), 0U);
+    EXPECT_EQ(crf.counters().media_reset.load(), 0U);
+    EXPECT_EQ(crf.bad(), 0U);
+    EXPECT_TRUE(crf.ls.crf_media_clock_events(1) == events);
+    // The talker's next good one comes three sequence numbers on: that is what the input sees of them.
+    crf.sv = true;
+    crf.mr = false;
+    crf.receive(1);
+    EXPECT_EQ(crf.counters().frames_rx.load(), 5U);
+    EXPECT_EQ(crf.counters().seq_num_mismatch.load(), 1U);
 }
 
 // IEEE 1722-2025 4.7.4.4: mr toggled in the CRF stream is a restart of the media clock, in an AVTPDU the input
@@ -1417,6 +1460,33 @@ TEST(listener_format, the_format_is_kept_by_stream_index_and_outlives_the_slots)
     ls.on_stream_rx_frame(aaf_frame_of_word(aaf_96k_of(2)), FORMAT_NOW);
     EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
     EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
+}
+
+// IEEE 1722-2025 4.7.4.2: "AVTPDUs with sv set to zero (0) are ignored by a Listener."
+TEST(listener_format, an_aaf_frame_with_sv_clear_is_ignored_and_not_refused)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    KeepingSink sink{};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, &sink};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    HeardChannels heard{};
+    ls.set_consume(0, heard.consumer());
+
+    auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+    frame[1] &= 0x7F;  // sv 0: the octets where the stream_id would be are this stream's all the same
+    ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 0);
+    EXPECT_EQ(sink.calls, 0);
+    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{0});
+    EXPECT_EQ(ls.slot_for(0)->rx_bad.load(), uint64_t{0});
+    EXPECT_EQ(ls.slot_for(0)->counters.frames_rx.load(), 0U);
+    EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
+    frame[1] |= 0x80;
+    ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 8);
+    EXPECT_EQ(ls.slot_for(0)->counters.frames_rx.load(), 1U);
 }
 
 TEST(listener_format, the_raw_sink_is_handed_frames_of_the_opened_channel_count)

@@ -970,6 +970,12 @@ auto ListenerStreams::slot_receives(ListenerStreamSlot const& slot, std::span<ui
     if (frame.size() < 4 + ieee::Eui64::LENGTH) {
         return false;
     }
+    // Without sv those eight octets are no stream_id, and the frame is no AVTPDU of any stream: "AVTPDUs with sv set
+    // to zero (0) are ignored by a Listener" (IEEE 1722-2025 4.7.4.2 of the common stream header, 10.4.2 of CRF).
+    // Ignored is not refused: nothing of it is counted, and its sequence_num and mr are not followed.
+    if (!avtp::avtp_get_sv(frame).value_or(false)) {
+        return false;
+    }
     // The connection as the reactor published it (on_listener_connected), not
     // the ACMP listener's record, which that thread writes with no hand-off.
     uint64_t const connected = slot.rx_stream_id.load();
