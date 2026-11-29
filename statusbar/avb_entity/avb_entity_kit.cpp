@@ -2948,21 +2948,8 @@ auto AvbEntityKit::start(net::MessageReactor& reactor, TimePoint const now) -> S
     return success();
 }
 
-auto AvbEntityKit::read_port() -> bool
-{
-#if defined(__linux__)
-    auto const before = std::pair{link_mbps_, mtu_};
-    link_mbps_ = net::link_speed_mbps(config_.interface_name).value_or(link_mbps_);
-    mtu_ = net::interface_mtu(config_.interface_name).value_or(mtu_);
-    return std::pair{link_mbps_, mtu_} != before;
-#else
-    return false;
-#endif
-}
-
 void AvbEntityKit::on_link_up(TimePoint const time)
 {
-    bool const changed = !class_a_cbs_ && read_port();  // a shaper keeps its own
     if (!std::exchange(link_up_, true)) {
         maap_.port_operational(time);    // a repeat Link Up would restart the probe sequence
         host_.hold_adp(!maap_.ready());  // the first ENTITY_AVAILABLE once the block is defended
@@ -3926,16 +3913,19 @@ auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb
     nanoavb::TalkerStreamSrpInfo info{
         .max_frame_size = tspec.max_frame_size,
         .max_interval_frames = tspec.max_interval_frames,
-        .accumulated_latency = talker_port_latency(spec)};
+        .accumulated_latency = talker_accumulated_latency_ns()};
     fill_talker_srp_identity(spec.index, info);
     return info;
 }
 
-auto AvbEntityKit::talker_port_latency(StreamSpec const& spec) const noexcept -> uint32_t
+auto AvbEntityKit::talker_accumulated_latency_ns() const noexcept -> uint32_t
 {
-    uint64_t octets = 0;
-    for (auto const& talker : talker_specs_) {
-        octets += interval_wire_octets(talker_tspec(talker));
+    // IEEE 802.1Q-2022 35.2.2.8.6: every stream output is of the one class, on the one port, so
+    // each has all the others' frames ahead of its own in the queue.
+    TalkerPortLatency port{.link_mbps = link_mbps_told_.value_or(0U), .internal_ns = config_.talker_internal_latency_ns};
+    for (auto const& spec : talker_specs_) {
+        auto const tspec = talker_tspec(spec);
+        port.class_interval_octets += stream_interval_octets(tspec.max_frame_size, tspec.max_interval_frames);
     }
     return port_tc_max_latency_ns(port);
 }
