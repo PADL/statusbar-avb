@@ -234,17 +234,23 @@ constexpr int64_t DISCOVERY_WINDOW_MS = 1'500;
     return lists_every_entity ? NAMED_ENTITY_WAIT_MS : DISCOVERY_WINDOW_MS;
 }
 
-/// Whether @p name is an entity of @p entities, by resolve_entity()'s
-/// matching: an EUI-64 literal is itself, any other name is a
-/// case-insensitive part of a discovered entity's name. An entity is in the
-/// snapshot from its ENTITY_AVAILABLE on, but nameless until its ENTITY
-/// descriptor is read, so its name is not known before that. No name at all
-/// is nothing to look for.
+/// Whether @p name is an entity of @p entities: an EUI-64 literal is the
+/// entity with that entity ID, any other name is a case-insensitive part of
+/// a discovered entity's name (resolve_entity()'s matching). An entity is in
+/// the snapshot from its ENTITY_AVAILABLE on, but nameless until its ENTITY
+/// descriptor is read, so its name is not known before that. An EUI-64
+/// literal needs no name, and it needs the entity all the same: a command
+/// is sent to the address its ENTITY_AVAILABLE came from, so one sent
+/// before that fails as "entity unknown". No name at all is nothing to look
+/// for.
 [[nodiscard]] inline auto entity_known(std::string_view name, std::vector<EntityDisplayInfo> const& entities) -> bool
 {
     ieee::Eui64 direct{};
-    if (name.empty() || parse_eui64(name, direct)) {
+    if (name.empty()) {
         return true;
+    }
+    if (parse_eui64(name, direct)) {
+        return std::ranges::contains(entities, direct, &EntityDisplayInfo::entity_id);
     }
     auto const needle = detail::to_lower(name);
     return std::any_of(entities.begin(), entities.end(), [&](auto const& e) {

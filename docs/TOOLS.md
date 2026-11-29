@@ -192,6 +192,11 @@ statusbar-atdecc-ctl --interface=eth0 --command=set-name --entity=node-a --descr
 statusbar-atdecc-ctl --interface=eth0 --command=set-max-transit-time --entity=node-a --descriptor=1 --max-transit-time-ns=3000000
 ```
 
+An entity may be named by its entity ID in place of its name
+(`--entity=00:11:22:ff:fe:33:44:55`). The tool waits for it as it does for
+a name: a command goes to the address the entity's ENTITY_AVAILABLE came
+from.
+
 Every `atdecc-ctl` command starts with an ENTITY_DISCOVER and a discovery
 window (1.5 s unless `--discover-ms` says otherwise). An entity may answer
 later than that: IEEE 1722.1-2021 6.2.4.2.2 has it wait a random time up to 1/5 of its valid time,

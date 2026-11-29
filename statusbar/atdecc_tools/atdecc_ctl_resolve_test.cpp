@@ -160,10 +160,23 @@ TEST(atdecc_ctl_discovery, a_name_is_known_once_an_entity_carries_it)
     EXPECT_FALSE(entity_known("right", entities));
 }
 
-TEST(atdecc_ctl_discovery, an_eui64_literal_and_no_name_need_no_discovery)
+TEST(atdecc_ctl_discovery, an_eui64_literal_is_known_once_that_entity_is_seen_name_or_not)
+{
+    // A command goes to the address the entity's ENTITY_AVAILABLE came from: an entity named by
+    // its ID is waited for like one named by its name, and needs no name read.
+    std::vector<EntityDisplayInfo> entities;
+    EXPECT_FALSE(entity_known("00:01:02:03:04:05:06:07", entities));
+    entities.push_back(make_entity(Eui64{0, 1, 2, 3, 4, 5, 6, 8}, "Another"));
+    EXPECT_FALSE(entity_known("00:01:02:03:04:05:06:07", entities));
+    entities.push_back(make_entity(Eui64{0, 1, 2, 3, 4, 5, 6, 7}, ""));
+    EXPECT_TRUE(entity_known("00:01:02:03:04:05:06:07", entities));
+    std::vector<std::string> const names{"00:01:02:03:04:05:06:07", "00:01:02:03:04:05:06:09"};
+    EXPECT_TRUE(unknown_entities(names, entities) == std::vector<std::string>{"00:01:02:03:04:05:06:09"});
+}
+
+TEST(atdecc_ctl_discovery, no_name_needs_no_discovery)
 {
     std::vector<EntityDisplayInfo> const none;
-    EXPECT_TRUE(entity_known("00:01:02:03:04:05:06:07", none));
     EXPECT_TRUE(entity_known("", none));
 }
 
@@ -173,10 +186,12 @@ TEST(atdecc_ctl_discovery, unknown_entities_lists_the_names_still_missing)
     entities.push_back(make_entity(Eui64{0, 0, 0, 0, 0, 0, 0, 1}, "node-a"));
     std::vector<std::string> const names{"node-a", "node-d", "00:01:02:03:04:05:06:07"};
     auto const missing = unknown_entities(names, entities);
-    EXPECT_EQ(missing.size(), size_t{1});
-    EXPECT_TRUE(missing[0] == "node-d");
+    EXPECT_EQ(missing.size(), size_t{2});
+    EXPECT_TRUE(missing.size() == 2 && missing[0] == "node-d" && missing[1] == "00:01:02:03:04:05:06:07");
 
     entities.push_back(make_entity(Eui64{0, 0, 0, 0, 0, 0, 0, 2}, "node-d"));
+    EXPECT_TRUE(unknown_entities(names, entities) == std::vector<std::string>{"00:01:02:03:04:05:06:07"});
+    entities.push_back(make_entity(Eui64{0, 1, 2, 3, 4, 5, 6, 7}, ""));  // seen, its name not read yet
     EXPECT_TRUE(unknown_entities(names, entities).empty());
     EXPECT_TRUE(unknown_entities({}, entities).empty());
 }
