@@ -1716,6 +1716,17 @@ auto AemCommandHandler::dynamic_port(uint16_t const port_type, uint16_t const po
     return port.number_of_maps == 0 ? AEM_STATUS_SUCCESS : AEM_STATUS_NOT_SUPPORTED;  // AUDIO_MAPs: static
 }
 
+auto AemCommandHandler::port_cluster_channels(uint16_t const port_type, uint16_t const port_index) const
+    -> std::optional<ClusterChannelCounts>
+{
+    PortModel port{};
+    bool const is_port = port_type == DESCRIPTOR_STREAM_PORT_INPUT || port_type == DESCRIPTOR_STREAM_PORT_OUTPUT;
+    if (!is_port || !port_model(port_type, port_index, port)) {
+        return std::nullopt;
+    }
+    return port.cluster_channel_counts;
+}
+
 auto AemCommandHandler::has_dynamic_map(uint16_t const port_type, uint16_t const port_index) const -> bool
 {
     PortModel port{};
@@ -1996,7 +2007,7 @@ auto AemCommandHandler::mappings_refusal(uint16_t const command_type, std::span<
     }
     if (command_type == AEM_COMMAND_SET_SAMPLING_RATE) {
         auto const cmd = load_payload<AemSamplingRatePayload>(command_body);
-        return cmd ? rate_change_refusal(*cmd) : std::nullopt;
+        return cmd && !streams_follow_unit_rate_ ? rate_change_refusal(*cmd) : std::nullopt;
     }
     return std::nullopt;
 }

@@ -780,4 +780,35 @@ TEST(nanoavb_audio_map, a_rate_that_breaks_a_held_mapping_is_refused)
     EXPECT_FALSE(b.aem.mappings_hold());  // what the check would have let through
 }
 
+// An entity whose rate hook moves the streams with their unit leaves no mapping at another rate:
+// told so, the handler does not refuse a rate for the mappings held (Section 5.4.2.13 says "may").
+TEST(nanoavb_audio_map, an_entity_whose_streams_follow_their_unit_is_not_refused_a_rate)
+{
+    Bench b;
+    EXPECT_EQ(b.mappings(true, 0, {m(0, 0, 0)}), AEM_STATUS_SUCCESS);
+    b.aem.set_streams_follow_unit_rate(true);
+    EXPECT_EQ(b.set_unit_rate(96000), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(b.model.unit_rate, 96000U);
+    b.aem.set_streams_follow_unit_rate(false);
+    EXPECT_EQ(b.set_unit_rate(48000), AEM_STATUS_SUCCESS);  // back at the rate the mapped stream runs at
+    EXPECT_EQ(b.set_unit_rate(96000), AEM_STATUS_NOT_SUPPORTED);
+}
+
+// What an entity's data plane counts a mapping's cluster channel by: the size of each cluster of
+// the port, in cluster order.
+TEST(nanoavb_audio_map, a_ports_cluster_sizes_are_told_in_cluster_order)
+{
+    Bench b;
+    auto const four = b.aem.port_cluster_channels(DESCRIPTOR_STREAM_PORT_INPUT, 0);
+    EXPECT_TRUE(four.has_value() && std::ranges::equal(*four, std::array<uint16_t, 4>{1, 1, 1, 1}));
+    auto const wide = b.aem.port_cluster_channels(DESCRIPTOR_STREAM_PORT_INPUT, 1);
+    EXPECT_TRUE(wide.has_value() && std::ranges::equal(*wide, std::array<uint16_t, 1>{200}));
+    auto const out = b.aem.port_cluster_channels(DESCRIPTOR_STREAM_PORT_OUTPUT, 0);
+    EXPECT_TRUE(out.has_value() && out->size() == 2);
+    // A port the model has not, and a descriptor that is no stream port.
+    EXPECT_FALSE(b.aem.port_cluster_channels(DESCRIPTOR_STREAM_PORT_INPUT, 3).has_value());
+    EXPECT_FALSE(b.aem.port_cluster_channels(DESCRIPTOR_AUDIO_UNIT, 0).has_value());
+    EXPECT_FALSE(b.aem.port_cluster_channels(DESCRIPTOR_STREAM_INPUT, 0).has_value());
+}
+
 TEST_MAIN(statusbar_nanoavb, nanoavb_audio_map_test)

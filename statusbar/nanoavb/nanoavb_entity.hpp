@@ -503,6 +503,12 @@ class AemCommandHandler
     void set_on_audio_mappings_changed(AudioMappingsChangedFn fn) { callbacks_.on_audio_mappings_changed = std::move(fn); }
     /// The store of the dynamic mappings in force, nullptr without one.
     [[nodiscard]] auto dynamic_audio_maps() const noexcept -> DynamicAudioMaps const* { return audio_maps_; }
+    /// The channel_count of each AUDIO_CLUSTER of a stream port, in cluster order.
+    using ClusterChannelCounts = sg14::inplace_vector<uint16_t, 512>;
+    /// Those of STREAM_PORT_INPUT or STREAM_PORT_OUTPUT (@p port_type, @p port_index) of the
+    /// current configuration: what an entity's data plane counts a mapping's cluster channel by.
+    /// nullopt for a port the configuration has not.
+    [[nodiscard]] auto port_cluster_channels(uint16_t port_type, uint16_t port_index) const -> std::optional<ClusterChannelCounts>;
     /// Whether STREAM_PORT_INPUT or STREAM_PORT_OUTPUT (@p port_type, @p port_index) of the current
     /// configuration has dynamic mappings (no AUDIO_MAP descriptor).
     [[nodiscard]] auto has_dynamic_map(uint16_t port_type, uint16_t port_index) const -> bool;
@@ -525,6 +531,10 @@ class AemCommandHandler
     /// stream's current format at its unit's rate, as an ADD of it would be checked; the handler
     /// keeps it so by refusing a stream format or rate that would break one (mappings_refusal()).
     [[nodiscard]] auto mappings_hold() const -> bool;
+    /// An entity whose SET_SAMPLING_RATE hook moves every stream of the unit to the new rate with
+    /// it leaves no mapping at another rate: told so, the handler refuses no rate for the mappings
+    /// held (Milan v1.3 Section 5.4.2.13 lets a PAAD-AE refuse one; it does not require it).
+    void set_streams_follow_unit_rate(bool const follow) noexcept { streams_follow_unit_rate_ = follow; }
     /// The status SET_STREAM_FORMAT or SET_SAMPLING_RATE @p command_body is refused with because a
     /// mapping held would not hold after it: BAD_ARGUMENTS for a stream channel or rate a format
     /// leaves (Milan v1.3 Sections 5.4.2.7, 5.4.2.27), NOT_SUPPORTED for a rate (Section 5.4.2.13).
@@ -1066,7 +1076,7 @@ class AemCommandHandler
         uint16_t port_flags{0};
         uint32_t total_channels{0};  ///< over its clusters
         /// Each cluster's channel_count, read once (at most this many clusters).
-        sg14::inplace_vector<uint16_t, 512> cluster_channel_counts{};
+        ClusterChannelCounts cluster_channel_counts{};
         /// An output port's: each STREAM_OUTPUT's channels, as its GET_AUDIO_MAP partitions count them.
         sg14::inplace_vector<uint16_t, MAX_PARTITIONED_STREAMS> stream_channel_counts{};
     };
@@ -1741,6 +1751,8 @@ class AemCommandHandler
 
     // The stream ports' dynamic audio mappings, in the entity's store (set_dynamic_audio_maps).
     DynamicAudioMaps* audio_maps_{nullptr};
+    // The entity re-times its streams with their unit (set_streams_follow_unit_rate).
+    bool streams_follow_unit_rate_{false};
 };
 
 }  // namespace statusbar::nanoavb
