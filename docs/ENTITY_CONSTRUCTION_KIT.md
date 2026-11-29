@@ -785,6 +785,9 @@ GET_MAX_TRANSIT_TIME (Milan v1.3 5.4.2.31) as the sink settles and as
 its talker is rediscovered (TalkerTransitTimes, the entity's own AEM
 commands, one at a time to a talker), and reports it, or unknown on a
 refusal, no answer, an unbind or a rebind.
+`read_upstream_max_transit_time()` reads a settled sink's again, at the
+owner's choice: a SET_MAX_TRANSIT_TIME on a running binding is not
+otherwise seen.
 
 SET_SAMPLING_RATE (IEEE 1722.1-2021 7.4.21) to the rate in force answers
 SUCCESS. Another rate the AUDIO_UNIT lists answers NOT_SUPPORTED unless

@@ -368,6 +368,9 @@ class AvbEntityKit
     /// Read each settled Milan sink's talker's offset and tell @p fn. Set before start(); unset (the default), nothing
     /// is read and no AECP command is sent.
     void set_on_upstream_max_transit_time(UpstreamTransitFn fn) { on_upstream_transit_ = std::move(fn); }
+    /// Read settled Milan sink @p stream_index's talker's offset again, its answer told as above: a SET_MAX_TRANSIT_TIME
+    /// on a running binding is not otherwise seen. Whether a read is due (false: no reader, or not settled).
+    auto read_upstream_max_transit_time(uint16_t stream_index) -> bool;
 
     // --- Stream formats and the sampling rate (Milan v1.2 Section 5.4.2.7) ------
     // SET_STREAM_FORMAT goes through the entity's hook and is persisted; SET_SAMPLING_RATE
@@ -952,7 +955,7 @@ class AvbEntityKit
     /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.
     void attach_transit_times();
     /// The reader asked for Milan sink @p stream_index: @p settling, or settled with its talker rediscovered.
-    void ask_transit_time(uint16_t stream_index, bool settling);
+    auto ask_transit_time(uint16_t stream_index, bool settling) -> bool;
     /// The talker told whether the Announces name a grandmaster in force (@p in_force), as of the
     /// cycle's instant; none is lose_announced_grandmaster().
     void notify_talker_of_grandmaster(bool in_force) noexcept;

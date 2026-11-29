@@ -2067,15 +2067,22 @@ void AvbEntityKit::attach_transit_times()
     }
 }
 
-void AvbEntityKit::ask_transit_time(uint16_t const stream_index, bool const settling)
+auto AvbEntityKit::ask_transit_time(uint16_t const stream_index, bool const settling) -> bool
 {
     auto const* const milan = host_.components().milan_acmp_listener.get();
     auto const* const sink = milan != nullptr ? milan->sink(stream_index) : nullptr;
     bool const settled = sink != nullptr && (settling || sink->is_settled());  // settling: its state not moved yet
-    if (transit_times_ != nullptr && settled && sink->context().binding) {
-        auto const& binding = *sink->context().binding;
-        transit_times_->ask(stream_index, binding.talker_entity_id, binding.talker_unique_id);
+    if (transit_times_ == nullptr || !settled || !sink->context().binding) {
+        return false;
     }
+    auto const& binding = *sink->context().binding;
+    transit_times_->ask(stream_index, binding.talker_entity_id, binding.talker_unique_id);
+    return true;
+}
+
+auto AvbEntityKit::read_upstream_max_transit_time(uint16_t const stream_index) -> bool
+{
+    return ask_transit_time(stream_index, false);
 }
 
 void AvbEntityKit::wire_milan_listener_connections(nanoavb::NanoAvbMilanAcmpListener& listener)
