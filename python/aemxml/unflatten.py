@@ -261,7 +261,11 @@ def _parse_stream(d: bytes) -> Stream:
         timing=unpack_u16(d, 136) if formats_offset >= 138 else 0,
     )
     stream.formats = [unpack_eui64(d, formats_offset + 8 * i) for i in range(n_formats)]
-    redundant_offset = formats_offset + 8 * n_formats
+    # IEEE 1722.1-2021 Clause 7.2.6: the redundant streams are at redundant_offset;
+    # a sender with 0 there has them just past the formats.
+    redundant_offset = stream.redundant_offset or formats_offset + 8 * n_formats
+    if redundant_offset + 2 * n_redundant > len(d):
+        raise ValueError("STREAM descriptor: its redundant streams do not lie inside it")
     stream.redundant_streams = [
         unpack_u16(d, redundant_offset + 2 * i) for i in range(n_redundant)
     ]

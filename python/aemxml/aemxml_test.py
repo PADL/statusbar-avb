@@ -211,6 +211,8 @@ def _stream_descriptor_at(formats_offset: int, formats: list[int]) -> bytes:
     )
     head = bytearray(full[:formats_offset])
     head[82:84] = pack_u16(formats_offset)
+    if formats_offset >= 134:
+        head[132:134] = pack_u16(formats_offset + 8 * len(formats))
     return bytes(head) + full[138:]
 
 
@@ -238,6 +240,33 @@ def test_stream_formats_are_read_at_formats_offset():
             continue
         raise AssertionError("a STREAM descriptor with formats outside it was read")
     print("  [+] STREAM formats read at formats_offset: OK")
+
+
+def test_stream_redundant_offset_follows_the_formats():
+    """IEEE 1722.1-2021 7.2.6: redundant_offset points just past the formats,
+    where the redundant streams are, also when there are none."""
+    from aemxml.flatten import _serialize_stream
+    from aemxml.unflatten import _parse_stream
+
+    for desc_type in (0x0005, 0x0006):
+        for n_formats, redundant in ((1, []), (3, []), (3, [9, 4])):
+            formats = [0x0205022002006000 + (i << 16) for i in range(n_formats)]
+            stream = Stream(formats=formats, redundant_streams=redundant)
+            d = _serialize_stream(stream, desc_type, 0)
+            formats_end = 138 + 8 * n_formats
+            assert len(d) == formats_end + 2 * len(redundant)
+            assert unpack_u16(d, 132) == formats_end, f"{n_formats} formats"
+            assert unpack_u16(d, 134) == len(redundant)
+            parsed = _parse_stream(d)
+            assert parsed.redundant_offset == formats_end
+            assert parsed.formats == formats
+            assert parsed.redundant_streams == redundant
+
+    # A descriptor written with 0 there has its redundant streams past the formats.
+    d = bytearray(_serialize_stream(Stream(formats=[1, 2], redundant_streams=[7]), 5, 0))
+    d[132:134] = pack_u16(0)
+    assert _parse_stream(bytes(d)).redundant_streams == [7]
+    print("  [+] STREAM redundant_offset follows the formats: OK")
 
 
 def test_flatten_minimal():
@@ -3704,6 +3733,7 @@ def main():
         test_json_timing_clock_source,
         test_json_audio_maps_split_at_62_mappings,
         test_stream_formats_are_read_at_formats_offset,
+        test_stream_redundant_offset_follows_the_formats,
     ]
     passed = 0
     failed = 0

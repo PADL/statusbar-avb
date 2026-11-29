@@ -267,11 +267,9 @@ def _serialize_stream(stream: Stream, desc_type: int, desc_index: int) -> bytes:
     n_formats = len(stream.formats)
     n_redundant = len(stream.redundant_streams)
     formats_offset = 138
-    # The redundant-streams list follows the formats list. With no redundant trailer,
-    # emit 0 (as the C++ generator + the spec convention do) rather than an offset
-    # pointing past the descriptor -- a strict controller would otherwise read a
-    # redundant list at that offset and mis-enumerate.
-    redundant_offset = (formats_offset + 8 * n_formats) if n_redundant > 0 else 0
+    # IEEE 1722.1-2021 Clause 7.2.6: the redundant-streams list follows the
+    # formats, and redundant_offset points at it even when it is empty.
+    redundant_offset = formats_offset + 8 * n_formats
     parts = [
         pack_u16(desc_type),
         pack_u16(desc_index),
