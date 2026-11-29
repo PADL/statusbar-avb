@@ -80,8 +80,9 @@ AccumulatedLatency its stream outputs declare, 125000 by default; see
 `--srp.*` workarounds and `--stream.address_mode=static|maap` (empty, the
 default, takes the profile's: `maap` under Milan, `static` otherwise; under `maap`
 the first ENTITY_AVAILABLE after a Link Up waits until the MAAP block is
-defended, so a listener that discovers the entity is never told
-TALKER_DEST_MAC_FAIL for an address still being probed; with
+defended, Milan's TMR_DELAY running alongside the probing, so a listener
+that discovers the entity is never told TALKER_DEST_MAC_FAIL for an
+address still being probed; with
 `--stream.maap_range_file=<path>` the block defended is saved there and
 probed first at the next start, so a restart keeps its destination
 addresses and a bridge still holding the StreamIDs does not refuse the

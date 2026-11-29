@@ -1509,7 +1509,7 @@ auto AvbEntityKit::setup_maap_addresses(net::MessageReactor& reactor, TimePoint 
         (void)indices.try_push_back(spec.index);
     }
     maap_.set_on_ready_changed([this](bool) { notify_talker_gates(); });
-    // On (re)defend: release the ADP start the Link Up held back, and
+    // On (re)defend: release the ENTITY_AVAILABLE the Link Up held back, and
     // re-declare the MSRP Talker Advertise so listeners reserve against the
     // MAAP address, once the SR-class domain is up.
     return maap_.setup(
