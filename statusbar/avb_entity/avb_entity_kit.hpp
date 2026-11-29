@@ -30,6 +30,7 @@
 #include "statusbar/avb_entity/avb_entity_audio_mappings_file.hpp"
 #include "statusbar/avb_entity/avb_entity_clock_sources.hpp"
 #include "statusbar/avb_entity/avb_entity_crf_clock_recovery.hpp"
+#include "statusbar/avb_entity/avb_entity_entity_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_entity_name_file.hpp"
 #include "statusbar/avb_entity/avb_entity_host.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
@@ -146,12 +147,14 @@ class AvbEntityKit
             maap_.port_operational(time);
         }
         link_up_ = true;
+        count_link(true);
         host_.hold_adp(!maap_.ready());
         host_.on_link_up(time);
     }
     void on_link_down(TimePoint time)
     {
         link_up_ = false;
+        count_link(false);
         host_.on_link_down(time);
     }
     /// Whether the kit has seen a Link Up since start(), stop() or the last
@@ -777,6 +780,8 @@ class AvbEntityKit
     /// the last, at reactor-clock @p now_ns; under the Milan profile, at every COUNTERS_NOTIFY_FOLDS-th
     /// end, notify each stream descriptor whose counters changed since it was last told (GET_COUNTERS).
     /// The first call starts the first interval. end_cycle() calls it.
+    /// The counters' fold when due, the CRF media clock, then the clock domain's lock, in that order.
+    void follow_media_clock(int64_t now_ns);
     void poll_counters(int64_t now_ns);
     /// End the observation interval of every stream's counters, and at every
     /// COUNTERS_NOTIFY_FOLDS-th one notify those that changed.
@@ -940,6 +945,24 @@ class AvbEntityKit
     void close_streams() noexcept;
     /// What this start alone holds let go at stop(): its Link Up seen, its upstream offsets' reader.
     void end_start() noexcept;
+
+    // --- AVB_INTERFACE and CLOCK_DOMAIN counters (Milan v1.3 5.4.2.25) -------
+    /// The link went @p up, as the Link Up or Link Down the kit takes says: LINK_UP or LINK_DOWN.
+    void count_link(bool up) noexcept;
+    /// A change of grandmaster the Announce handler reports: GPTP_GM_CHANGED when one is in force.
+    void count_grandmaster(bool in_force) noexcept;
+    /// Whether CLOCK_DOMAIN 0's media clock is locked now: while the CRF input is the clock source
+    /// in force, whether that input is locked on its stream; otherwise whether a grandmaster is in
+    /// force, the gPTP time the media clock is made on.
+    [[nodiscard]] auto media_clock_locked() const -> bool;
+    /// LOCKED or UNLOCKED when the media clock's state changed since the last cycle.
+    void count_media_clock();
+    /// The AVB interface's and the clock domain's counters, notified when they changed (Milan v1.3
+    /// Table 5.20, as the stream counters are: under the Milan profile, once a second at most).
+    void notify_entity_counters();
+    /// GET_COUNTERS of AVB_INTERFACE or CLOCK_DOMAIN @p index; false for one the model lacks.
+    [[nodiscard]] auto fill_entity_counters(
+        uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) const -> bool;
     /// Stream @p index's identity (ACMP), VLAN and priority (the domain in force) into @p info.
     void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
     void advertise_talker_streams(TimePoint time);
@@ -1057,6 +1080,12 @@ class AvbEntityKit
     /// The stream inputs and outputs whose counters changed since they were last notified.
     std::array<bool, MAX_ENTITY_STREAMS> input_counters_changed_{};
     std::array<bool, MAX_ENTITY_STREAMS> output_counters_changed_{};
+    /// AVB_INTERFACE 0's and CLOCK_DOMAIN 0's counters (Milan v1.3 5.3.6.3, 5.3.11.2), kept for the
+    /// life of the kit, and whether each changed since its last notification.
+    AvbInterfaceCounters interface_counters_{};
+    ClockDomainCounters domain_counters_{};
+    bool interface_counters_changed_{false};
+    bool domain_counters_changed_{false};
     /// Each stream input as tell_changed_input_info() last found it; unset before its first look.
     std::array<std::optional<atdecc::aem::AemStreamInfoPayload>, MAX_ENTITY_STREAMS> input_info_told_{};
     /// Each stream output as tell_changed_output_info() last found it; unset before its first look.

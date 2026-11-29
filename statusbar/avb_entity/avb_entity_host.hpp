@@ -188,6 +188,7 @@ class AvbEntityHost
     [[nodiscard]] auto components() noexcept -> nanoavb::NanoAvbComponents& { return components_; }
     [[nodiscard]] auto components() const noexcept -> nanoavb::NanoAvbComponents const& { return components_; }
     [[nodiscard]] auto net_handlers() noexcept -> nanoavb::NanoAvbNetHandlers* { return net_handlers_.get(); }
+    [[nodiscard]] auto net_handlers() const noexcept -> nanoavb::NanoAvbNetHandlers const* { return net_handlers_.get(); }
 
     /// Kit phase 5b: persist the listener's bindings at @p path, for
     /// whichever ACMP listener the components run. One call from any kit

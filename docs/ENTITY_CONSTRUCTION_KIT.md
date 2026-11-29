@@ -326,7 +326,25 @@ Everything not listed here is the same under both.
 | A GET_AUDIO_MAP partition of a port's dynamic mappings | 62 mappings, within an AECPDU's 524 octets of control data (9.2.1.1.7) | 176 mappings, 1420 octets (5.4.1, 5.4.2.26) |
 | GET_COUNTERS of a stream input | the running counts of IEEE 1722.1-2021 Clause 7.4.42, bits 0 to 11: AVTPDUs, locks and losses since the input was opened | Milan v1.3 Table 5.13: MEDIA_LOCKED, MEDIA_UNLOCKED and STREAM_INTERRUPTED count events, the others the observation intervals in which they were seen (Table 5.6); no TIMESTAMP_VALID or TIMESTAMP_NOT_VALID; all zeroed each time the input becomes bound (5.3.8.10) |
 | GET_COUNTERS of a stream output | the running counts of IEEE 1722.1-2021 Table 7-158 at bits 0, 1, 3, 4 and 7: STREAM_START, STREAM_STOP, MEDIA_RESET, TIMESTAMP_UNCERTAIN, FRAMES_TX | Milan v1.3 Table 5.14, the same bits: STREAM_START and STREAM_STOP count starts and stops, the others the observation intervals in which an AVTPDU sent toggled mr, had tu set, or was sent, each zeroed at a start (Table 5.4) |
+| GET_COUNTERS of AVB_INTERFACE 0 and CLOCK_DOMAIN 0 | answered under either profile: LINK_UP, LINK_DOWN and GPTP_GM_CHANGED; LOCKED and UNLOCKED (IEEE 1722.1-2021 7.4.42), not notified | the same counters (5.4.2.25, Tables 5.10 and 5.12), notified when one changed, once a second at most (Table 5.20) |
 | A Class A Domain registered from the wire with other parameters | ours is kept (802.1Q) | adopted: re-declared, the stream frames take its VLAN and priority, MVRP follows, GET_AVB_INFO is notified (4.2.7.2.1); a VID outside 1 to 4094 or a priority above 7 (802.1Q Table 9-2, 9-3) is left alone and the Domain in force kept |
+
+### AVB interface and clock domain counters
+
+Milan v1.3 5.4.2.25 asks GET_COUNTERS "for each AVB Interface, Clock
+Domain, Stream Input and Stream Output". The kit counts AVB_INTERFACE 0
+and CLOCK_DOMAIN 0 (`AvbInterfaceCounters`, `ClockDomainCounters`); an
+index the model does not have answers NO_SUCH_DESCRIPTOR.
+
+| Counter | Counted when |
+|---|---|
+| LINK_UP, LINK_DOWN | the Link Up or Link Down the kit is given changes the link's state; a repeat is not counted, and a stop counts the link down, so LINK_UP is LINK_DOWN or one more at any time (5.3.6.3) |
+| GPTP_GM_CHANGED | a grandmaster comes into force: the first, or another than the last. The Announces stopping changes no grandmaster |
+| LOCKED, UNLOCKED | at the end of a cycle, when the media clock's state changed since the last one. What locked means is the entity's (5.3.11.2): with the CRF input as the clock source in force, that input is locked on its stream; otherwise a grandmaster is in force, the gPTP time the media clock is made on |
+
+The optional FRAMES_TX, FRAMES_RX and RX_CRC_ERROR of Table 5.11 are not
+kept. The counters run from the kit's construction, across stops and
+starts.
 
 ### Stream counters
 
