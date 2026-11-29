@@ -312,6 +312,32 @@ def _cluster_faults(config) -> list[str]:
     ]
 
 
+def stream_offset_faults(descs) -> list[str]:
+    """IEEE 1722.1-2021 Table 7-8 in each compiled STREAM descriptor: the formats at
+    formats_offset, and redundant_offset at their end ("138 + 8*N for this version
+    of AEM"), with the redundant stream indices from there to the end. A controller
+    may take redundant_offset as the end of the formats list."""
+    faults = []
+    for d in descs:
+        if d.descriptor_type not in (0x0005, 0x0006):
+            continue
+        b = d.wire_bytes
+        formats_offset, n_formats = int.from_bytes(b[82:84]), int.from_bytes(b[84:86])
+        redundant_offset, n_redundant = (
+            int.from_bytes(b[132:134]),
+            int.from_bytes(b[134:136]),
+        )
+        if (
+            redundant_offset != formats_offset + 8 * n_formats
+            or redundant_offset + 2 * n_redundant != len(b)
+        ):
+            faults.append(
+                f"STREAM {d.descriptor_type:#06x}[{d.descriptor_index}]: formats_offset {formats_offset}, "
+                f"{n_formats} formats, redundant_offset {redundant_offset}, {len(b)} octets"
+            )
+    return faults
+
+
 def milan_model_faults(entity) -> list[str]:
     """What in @p entity breaks a Milan v1.3 5.3.3 rule a model decides.
 
@@ -353,6 +379,8 @@ def main() -> int:
             if faults := milan_model_faults(entity):
                 raise ValueError("not a Milan model: " + "; ".join(faults))
             descs, syms = flatten(entity)
+            if faults := stream_offset_faults(descs):
+                raise ValueError("; ".join(faults))
             blob = write_blob(descs, syms)
             parsed_descs, parsed_syms = read_blob(blob)
             if len(parsed_descs) != len(descs) or len(parsed_syms) != len(syms):

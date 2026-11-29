@@ -802,6 +802,12 @@ struct DescriptorStream
         }
     }
 
+    /// Set redundant_offset to the end of the formats, where IEEE 1722.1-2021
+    /// Table 7-8 has it: "This field is 138 + 8*N for this version of AEM",
+    /// with or without redundant streams. A model compiled with 0 there, or a
+    /// formats list clamp_trailer_count() shortened, is served right by it.
+    constexpr void place_redundant_offset() noexcept { redundant_offset = static_cast<uint16_t>(wire_size()); }
+
     /// View of the populated stream_formats entries (length = number_of_formats).
     [[nodiscard]] auto used_stream_formats() const noexcept -> std::span<Eui64 const>
     {

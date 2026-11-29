@@ -228,6 +228,28 @@ TEST(aem_model_dispatch, stream_input_and_output_share_handler_method)
     EXPECT_EQ(out_parsed.descriptor_type.get(), DESCRIPTOR_STREAM_OUTPUT);
 }
 
+// IEEE 1722.1-2021 Table 7-8: a served STREAM descriptor's redundant_offset is 138 + 8*N, the end of its formats,
+// whatever the handler left there (this one leaves 0, as a model compiled before did). A controller that takes the
+// offset as the end of the formats list reads exactly the formats.
+TEST(aem_model_dispatch, a_stream_descriptor_is_served_with_its_redundant_offset_at_the_end_of_its_formats)
+{
+    TestHandler handler;
+    AemEntityModel model{handler};
+    std::array<uint8_t, MAX_AEM_DESCRIPTOR_SIZE> buf{};
+    auto const n = model.get_descriptor_for_wire(
+        DescriptorRef{.configuration_index = 0, .descriptor_type = DESCRIPTOR_STREAM_OUTPUT, .descriptor_index = 0},
+        make_span(buf));
+    EXPECT_EQ(n, DescriptorStream::LENGTH + sizeof(ieee::Eui64));
+    auto const doublet = [&buf](size_t const at) { return static_cast<uint16_t>((buf.at(at) << 8U) | buf.at(at + 1)); };
+    uint16_t const formats_offset = doublet(82);
+    uint16_t const formats = doublet(84);
+    uint16_t const redundant_offset = doublet(132);
+    EXPECT_EQ(formats_offset, 138U);
+    EXPECT_EQ(redundant_offset, formats_offset + (8U * formats));
+    EXPECT_EQ(redundant_offset, n);  // no redundant streams: the descriptor ends there
+    EXPECT_EQ(doublet(134), 0U);
+}
+
 TEST(aem_model_dispatch, variable_trailer_audio_map)
 {
     TestHandler handler;

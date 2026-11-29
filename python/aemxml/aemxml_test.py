@@ -213,6 +213,78 @@ def _stream_descriptor_at(formats_offset: int, formats: list[int]) -> bytes:
     return bytes(head) + full[138:]
 
 
+def _formats_by_redundant_offset(d: bytes) -> list[int]:
+    """The formats of a STREAM descriptor as a controller reads them that takes
+    redundant_offset, when it lies inside the descriptor, as the end of the formats
+    list: an error when that end disagrees with number_of_formats."""
+    formats_offset, n_formats = unpack_u16(d, 82), unpack_u16(d, 84)
+    end = formats_offset + 8 * n_formats
+    if len(d) >= 136:
+        end = unpack_u16(d, 132)
+    if end - formats_offset != 8 * n_formats or end > len(d):
+        raise ValueError(
+            f"formats end at {end}, {n_formats} formats from {formats_offset}"
+        )
+    return [
+        int.from_bytes(d[formats_offset + 8 * i : formats_offset + 8 * i + 8])
+        for i in range(n_formats)
+    ]
+
+
+def test_a_stream_descriptor_s_redundant_offset_ends_its_formats():
+    """IEEE 1722.1-2021 Table 7-8: redundant_offset "is 138 + 8*N for this version
+    of AEM", with or without redundant streams, so a controller that takes it as
+    the end of the formats reads them all. Every shipped model, and a stream with
+    a redundant list."""
+    from aemxml.flatten import _serialize_stream
+    from aemxml.json_reader import read_json
+
+    for formats, redundant in (
+        ([0x0205021800406000], []),
+        ([0x0205021800406000, 0x0205022000406000], [4, 5]),
+    ):
+        d = _serialize_stream(
+            Stream(
+                object_name="s",
+                current_format=formats[0],
+                formats=formats,
+                redundant_streams=redundant,
+            ),
+            0x0006,
+            0,
+        )
+        assert unpack_u16(d, 132) == 138 + 8 * len(formats)
+        assert _formats_by_redundant_offset(d) == formats
+        assert len(d) == 138 + 8 * len(formats) + 2 * len(redundant)
+
+    examples = Path(__file__).parent.parent.parent / "examples"
+    streams = 0
+    for path in sorted(examples.glob("*.json")):
+        descs, _ = flatten(read_json(str(path), variables={"version": "0.0.0-test"}))
+        for d in descs:
+            if d.descriptor_type in (0x0005, 0x0006):
+                b = d.wire_bytes
+                assert unpack_u16(b, 132) == len(b), (
+                    f"{path.stem} stream {d.descriptor_index}"
+                )
+                assert len(_formats_by_redundant_offset(b)) == unpack_u16(b, 84)
+                streams += 1
+    assert streams > 0
+    # The mistake this guards against: 0 there ends the formats before they start.
+    bad = bytearray(
+        _serialize_stream(Stream(object_name="s", formats=[1, 2]), 0x0005, 0)
+    )
+    bad[132:134] = pack_u16(0)
+    try:
+        _formats_by_redundant_offset(bytes(bad))
+    except ValueError:
+        print(
+            f"  [+] STREAM redundant_offset ends the formats ({streams} shipped streams): OK"
+        )
+        return
+    raise AssertionError("a redundant_offset of 0 was read as the end of the formats")
+
+
 def test_stream_formats_are_read_at_formats_offset():
     """IEEE 1722.1-2021 7.2.6: the formats are where formats_offset says."""
     from aemxml.unflatten import _parse_stream
@@ -3201,6 +3273,7 @@ def test_downgrade_strip_removes_2021_only_descriptors():
 def main():
     tests = [
         test_wire_pack_unpack,
+        test_a_stream_descriptor_s_redundant_offset_ends_its_formats,
         test_wire_pack_range_checks,
         test_model_creation,
         test_flatten_minimal,

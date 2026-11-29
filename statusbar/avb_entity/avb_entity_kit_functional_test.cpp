@@ -4773,4 +4773,68 @@ TEST(avb_entity_kit_mappings, a_kit_started_again_with_no_state_directory_keeps_
     stop_both(pair);
 }
 
+//
+// READ_DESCRIPTOR of a STREAM descriptor - IEEE 1722.1-2021 Table 7-8
+//
+
+namespace {
+
+/// READ_DESCRIPTOR of (@p type, @p index) of @p kit: the descriptor's octets, empty when it is refused.
+auto read_descriptor_octets(KitUnderTest& kit, uint16_t const type, uint16_t const index) -> std::vector<uint8_t>
+{
+    std::array<uint8_t, 8> const asked{
+        0,
+        0,
+        0,
+        0,
+        static_cast<uint8_t>(type >> 8U),
+        static_cast<uint8_t>(type),
+        static_cast<uint8_t>(index >> 8U),
+        static_cast<uint8_t>(index)};
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + asked.size()));
+    header.controller_entity_id = CONTROLLER_ID;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const r = kit->host().components().aem_handler.handle_command(header, asked, out);
+    bool const read = r.status == atdecc::AEM_STATUS_SUCCESS && r.size > 4;
+    // The answer: configuration_index and reserved, then the descriptor.
+    return read ? std::vector<uint8_t>(out.begin() + 4, out.begin() + r.size) : std::vector<uint8_t>{};
+}
+
+auto doublet_at(std::vector<uint8_t> const& d, size_t const at) -> uint16_t
+{
+    return at + 2 <= d.size() ? static_cast<uint16_t>((d[at] << 8U) | d[at + 1]) : uint16_t{0xFFFF};
+}
+
+}  // namespace
+
+// A Milan entity serves the 2021 STREAM descriptor (cece865): redundant_offset "is 138 + 8*N for this version of
+// AEM", so a controller that takes it as the end of the formats list reads every format, on each stream input and
+// output. A classic entity serves the 2013 layout, which has no such field.
+TEST(avb_entity_kit_descriptors, a_milan_stream_descriptor_s_redundant_offset_ends_its_formats)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
+    bring_up(kit);
+    size_t streams = 0;
+    for (uint16_t const type : {atdecc::aem::DESCRIPTOR_STREAM_INPUT, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT}) {
+        auto const& specs = type == atdecc::aem::DESCRIPTOR_STREAM_INPUT ? kit->listener_specs() : kit->talker_specs();
+        for (auto const& spec : specs) {
+            auto const d = read_descriptor_octets(kit, type, spec.index);
+            EXPECT_EQ(doublet_at(d, 82), 138U);  // formats_offset of the 2021 layout
+            EXPECT_EQ(doublet_at(d, 132), 138U + (8U * doublet_at(d, 84)));
+            EXPECT_EQ(doublet_at(d, 132) + (2U * doublet_at(d, 134)), d.size());
+            ++streams;
+        }
+    }
+    EXPECT_TRUE(streams >= 2);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+
+    KitUnderTest classic{make_io_config(LISTENER_ID, "classic")};
+    bring_up(classic);
+    auto const d = read_descriptor_octets(classic, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, classic->talker_specs().front().index);
+    EXPECT_EQ(doublet_at(d, 82), 132U);  // formats right after buffer_length
+    EXPECT_EQ(d.size(), 132U + (8U * doublet_at(d, 84)));
+    EXPECT_TRUE(classic.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_kit_functional_test)

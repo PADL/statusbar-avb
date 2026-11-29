@@ -33,6 +33,33 @@ namespace {
 using GetWireFn = size_t (*)(
     AemEntityHandler& handler, DescriptorRef ref, uint32_t symbol, DescriptorStorage const* storage, std::span<uint8_t> out);
 
+/// @p desc as READ_DESCRIPTOR serves it, into @p out: its trailer count clamped and the offsets into the trailer
+/// placed first. Returns the octets written, 0 when @p out is too small.
+template <typename T>
+auto store_served_descriptor(T& desc, std::span<uint8_t> out) -> size_t
+{
+    // A variable-length descriptor's trailer count (formats, sampling rates,
+    // descriptor_counts, ...) is loaded straight from the on-disk .aem blob and
+    // may be corrupt, or larger than this (possibly older) build's struct can
+    // hold because a future standard grew the descriptor. Clamp it to the struct
+    // capacity so we serve a VALID, truncated descriptor (keep what fits, ignore
+    // the excess) instead of over-reading the struct in span_store_wire below --
+    // the same graceful clamping the receive/parse side already does via used_*().
+    if constexpr (requires { desc.clamp_trailer_count(); }) {
+        desc.clamp_trailer_count();
+    }
+    // An offset into the trailer follows the count served (a STREAM descriptor's redundant_offset).
+    if constexpr (requires { desc.place_redundant_offset(); }) {
+        desc.place_redundant_offset();
+    }
+    auto const n = desc.wire_size();
+    if (out.size() < n) {
+        return 0;
+    }
+    span_store_wire(out, desc);
+    return n;
+}
+
 /// Template dispatch wrapper. The caller instantiates one specialization
 /// per (descriptor C++ struct type, handler method) pair; the dispatch
 /// table stores the resulting function pointer.
@@ -69,23 +96,7 @@ auto dispatch_fixed(
     if (!(handler.*HandlerMethod)(DescriptorId{.ref = ref, .symbol = symbol}, desc)) {
         return 0;
     }
-
-    // A variable-length descriptor's trailer count (formats, sampling rates,
-    // descriptor_counts, ...) is loaded straight from the on-disk .aem blob and
-    // may be corrupt, or larger than this (possibly older) build's struct can
-    // hold because a future standard grew the descriptor. Clamp it to the struct
-    // capacity so we serve a VALID, truncated descriptor (keep what fits, ignore
-    // the excess) instead of over-reading the struct in span_store_wire below --
-    // the same graceful clamping the receive/parse side already does via used_*().
-    if constexpr (requires { desc.clamp_trailer_count(); }) {
-        desc.clamp_trailer_count();
-    }
-    auto const n = desc.wire_size();
-    if (out.size() < n) {
-        return 0;
-    }
-    span_store_wire(out, desc);
-    return n;
+    return store_served_descriptor(desc, out);
 }
 
 /// Like dispatch_fixed, but for descriptors whose variable trailer is not

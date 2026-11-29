@@ -146,6 +146,27 @@ TEST(aem_descriptor_stream, oversized_count_is_clamped_not_overrun)
     EXPECT_EQ(ok.wire_size(), DescriptorStream::LENGTH + (3 * sizeof(Eui64)));
 }
 
+// IEEE 1722.1-2021 Table 7-8: redundant_offset "is 138 + 8*N for this version of AEM", the end of the
+// formats, whether or not there are redundant streams; and it follows a count clamp_trailer_count() cut.
+TEST(aem_descriptor_stream, the_redundant_offset_is_placed_at_the_end_of_the_formats)
+{
+    using namespace aem;
+    DescriptorStream none{};
+    none.place_redundant_offset();
+    EXPECT_EQ(none.redundant_offset.get(), 138U);
+    DescriptorStream three{};
+    three.number_of_formats = static_cast<uint16_t>(3);
+    three.redundant_offset = static_cast<uint16_t>(0);  // as a model compiled before
+    three.place_redundant_offset();
+    EXPECT_EQ(three.redundant_offset.get(), 138U + (3U * 8U));
+    EXPECT_EQ(three.redundant_offset.get(), three.wire_size());
+    DescriptorStream big{};
+    big.number_of_formats = static_cast<uint16_t>(200);
+    big.clamp_trailer_count();
+    big.place_redundant_offset();
+    EXPECT_EQ(big.redundant_offset.get(), 138U + (DescriptorStream::MAX_STREAM_FORMATS * 8U));
+}
+
 TEST(aem_descriptor_avb_interface, struct_size_2021)
 {
     using namespace aem;

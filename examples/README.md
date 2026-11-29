@@ -240,7 +240,9 @@ elsewhere:
   at runtime from the live NIC and gPTP.
 - **STREAM_INPUT/OUTPUT** the 2021 `redundant_offset` / `number_of_redundant_streams` /
   `timing` trailer-offset fields (bytes 132–137) — computed by `flatten.py` during
-  serialization.
+  serialization. `redundant_offset` is the end of the formats, 138 + 8 × N, whether or
+  not there are redundant streams (IEEE 1722.1-2021 Table 7-8), and READ_DESCRIPTOR
+  places it there again for the formats it serves.
 
 ## Known gaps
 
