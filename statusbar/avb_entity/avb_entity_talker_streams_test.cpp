@@ -93,6 +93,47 @@ TEST(crf_math, fill_matches_media_clock_timestamps)
     }
 }
 
+TEST(crf_math, a_shift_moves_every_timestamp_of_the_pdu_by_as_much)
+{
+    ptpclient::MediaClockGenerator mc{};
+    uint64_t const base = advance_media_clock(mc, /*t0_ns=*/1'000'000'000ULL, /*nominal=*/12, /*ticks=*/100);
+    uint32_t const stride = crf_sample_stride(kInterval, kCrfBase, kAudioRate);
+    constexpr uint16_t n_ts = 3;
+    std::array<uint8_t, static_cast<size_t>(n_ts) * avtp::CrfPdu::TIMESTAMP_SIZE> later{};
+    std::array<uint8_t, static_cast<size_t>(n_ts) * avtp::CrfPdu::TIMESTAMP_SIZE> earlier{};
+    fill_crf_timestamps(mc, base, stride, n_ts, 250'000, later);
+    fill_crf_timestamps(mc, base, stride, n_ts, -1'000'000, earlier);
+    for (uint16_t i = 0; i < n_ts; ++i) {
+        uint64_t const own = mc.timestamp_for(base + (static_cast<uint64_t>(i) * stride));
+        EXPECT_EQ(*avtp::crf_get_timestamp(later, i), own + 250'000U);
+        EXPECT_EQ(*avtp::crf_get_timestamp(earlier, i), own - 1'000'000U);
+    }
+}
+
+// SET_MAX_TRANSIT_TIME of one stream output: the media clock carries one offset, the stream its difference.
+TEST(talker_presentation, a_stream_given_a_shift_presents_that_much_later_and_the_others_as_before)
+{
+    ptpclient::MediaClockGenerator mc{};
+    uint64_t const index = advance_media_clock(mc, /*t0_ns=*/1'000'000'000ULL, /*nominal=*/12, /*ticks=*/10);
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, nullptr};
+    avb_entity::TalkerStreamSlot three{};
+    three.spec.index = 3;
+    avb_entity::TalkerStreamSlot four{};
+    four.spec.index = 4;
+    EXPECT_EQ(talker.presentation_shift(3), 0);
+    EXPECT_TRUE(talker.presentation_for(three, index) == talker.presentation_for(index));
+
+    talker.set_presentation_shift(3, -500'000);
+    EXPECT_EQ(talker.presentation_shift(3), -500'000);
+    EXPECT_TRUE(talker.presentation_for(three, index) == talker.presentation_for(index) - realtime::Nanoseconds{500'000});
+    EXPECT_TRUE(talker.presentation_for(four, index) == talker.presentation_for(index));
+
+    // No such stream: nothing kept.
+    talker.set_presentation_shift(static_cast<uint16_t>(avb_entity::MAX_ENTITY_STREAMS), 7);
+    EXPECT_EQ(talker.presentation_shift(static_cast<uint16_t>(avb_entity::MAX_ENTITY_STREAMS)), 0);
+}
+
 // The regression itself: after the clock has been running ~1 s, a CRF PDU based
 // on the LIVE position carries a timestamp ~1 s ahead of one based on the anchor
 // (index 0). Before the fix, transmit_crf always used an anchor-relative counter

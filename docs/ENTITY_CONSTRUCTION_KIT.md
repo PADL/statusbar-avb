@@ -813,6 +813,7 @@ different programs on one machine never share a file
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/entity-name
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/listener-bindings
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/maap-range
+/var/lib/statusbar-avb/2ccf67fffe0a0b0c/max-transit-times
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/stream-formats
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/talker-advertises
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/user-names
@@ -824,6 +825,7 @@ different programs on one machine never share a file
 | `entity-name` | the entity name a controller set with SET_NAME (Milan v1.3 5.3.13), as hex | under either profile, from the first time a controller names the entity; until then the entity has its configured name and no such file |
 | `listener-bindings` | the stream inputs' bindings (Milan v1.3 5.3.8.3) | under the Milan profile. The IEEE 1722.1 listener's fast-connect memory changes what a restart does, so it is saved only where `listener.bindings` names a file |
 | `maap-range` | the MAAP block the entity defended, probed first at the next start | wherever the addresses come from MAAP: `stream.address_mode = "maap"` under either profile, and the Milan profile when the key is left empty |
+| `max-transit-times` | the presentation time offset a controller set for a stream output with SET_MAX_TRANSIT_TIME (Milan v1.3 5.3.7.6), one line per such output | under either profile, from the first time a controller sets one; an output nobody set has the configured offset and no line |
 | `stream-formats` | the current format of each stream input (Milan v1.3 5.3.8.1), one line per input | under either profile, from the first time a controller changes a format; an entity nobody has set a format on has no such file |
 | `talker-advertises` | the Talker Advertise of each stream output as it was last handed to MSRP, without its latency, one line per output (below) | under either profile, about a second after the stream addresses are final |
 | `user-names` | the group name and the object names a controller set with SET_NAME (Milan v1.3 5.3.13), as hex: one line for the group name, one per renamed object | under either profile, from the first time a controller sets one of them; a name set back to empty is the model's again and loses its line |
@@ -961,12 +963,21 @@ that is not Milan. The wire structs are in `atdecc_aecp_mvu.hpp`:
 
 GET_MAX_TRANSIT_TIME (IEEE 1722.1-2021 7.4.77) answers a stream output's
 presentation offset: the one above until a controller changes it.
-SET_MAX_TRANSIT_TIME (7.4.76) changes it only through the entity's
-`AvbEntityKit::set_on_presentation_offset_changed` hook, which puts it in
-force in the data plane or refuses it (STREAM_IS_RUNNING while it cannot);
-without the hook the offset is fixed and the SET answers NOT_SUPPORTED.
-Either way an offset past 0x7FFFFFFF ns is BAD_ARGUMENTS (Milan v1.3
-5.4.2.30), a refusal carries the time in force, and a change is notified.
+SET_MAX_TRANSIT_TIME (7.4.76) changes it for the one stream output. An
+entity with a data plane of its own gives the kit
+`AvbEntityKit::set_on_presentation_offset_changed`, which puts the offset
+in force or refuses it (STREAM_IS_RUNNING while it cannot). Without the
+hook the kit's own talker does it: the media clock carries the configured
+offset for every stream, and `TalkerStreams::set_presentation_shift()`
+moves the one stream's AVTP timestamps, or its CRF timestamps, by the
+difference. The kit refuses with STREAM_IS_RUNNING while the stream is on
+the wire (Milan v1.3 5.4.2.30) and takes any value from 0 to 0x7FFFFFFF ns
+(5.3.7.6). Either way an offset past 0x7FFFFFFF ns is BAD_ARGUMENTS, a
+refusal carries the time in force, and a change is notified. An offset a
+controller set is saved in `max-transit-times` and put back in force at
+the next start, through the same hook where the entity installed one:
+such an entity's hook is then called during `start()`, before the streams
+are opened.
 
 SET_SAMPLING_RATE (IEEE 1722.1-2021 7.4.21) to the rate in force answers
 SUCCESS. Another rate the AUDIO_UNIT lists answers NOT_SUPPORTED unless

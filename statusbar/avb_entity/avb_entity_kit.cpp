@@ -1069,16 +1069,77 @@ void AvbEntityKit::wire_aem_stream_callbacks()
 
 auto AvbEntityKit::change_presentation_offset(uint16_t const idx, uint32_t const offset_ns) -> uint8_t
 {
-    if (!on_presentation_offset_changed_) {
-        return atdecc::AEM_STATUS_NOT_SUPPORTED;  // the configured offset is fixed
+    auto const status = apply_presentation_offset(idx, offset_ns);
+    if (status == atdecc::AEM_STATUS_SUCCESS) {
+        host_.ctl_log().status("aem: talker stream {} presentation offset {} ns", idx, offset_ns);
+        // Milan v1.3 5.3.7.6: "The Presentation time offset shall be saved in a non-volatile memory".
+        save_presentation_offsets();
     }
-    auto const status = on_presentation_offset_changed_(idx, offset_ns);
+    return status;
+}
+
+auto AvbEntityKit::apply_presentation_offset(uint16_t const idx, uint32_t const offset_ns) -> uint8_t
+{
+    auto const status =
+        on_presentation_offset_changed_ ? on_presentation_offset_changed_(idx, offset_ns) : shift_presentation(idx, offset_ns);
     if (status == atdecc::AEM_STATUS_SUCCESS) {
         presentation_offsets_[idx] = offset_ns;  // the handler asks only for a talker's index
-        host_.ctl_log().status("aem: talker stream {} presentation offset {} ns", idx, offset_ns);
     }
     // The kit keeps no deferred offset to finish later: IN_PROGRESS is not an answer here.
     return status == atdecc::AEM_STATUS_IN_PROGRESS ? atdecc::AEM_STATUS_ENTITY_MISBEHAVING : status;
+}
+
+auto AvbEntityKit::shift_presentation(uint16_t const idx, uint32_t const offset_ns) -> uint8_t
+{
+    if (offset_ns > MAX_PRESENTATION_OFFSET_NS) {
+        return atdecc::AEM_STATUS_BAD_ARGUMENTS;
+    }
+    // Milan v1.3 5.4.2.30: "If the STREAM_OUTPUT is streaming then the PAAD-AE shall refuse the
+    // command with the STREAM_IS_RUNNING error code."
+    if (std::ranges::contains(admitted_talker_streams(), idx)) {
+        return atdecc::AEM_STATUS_STREAM_IS_RUNNING;
+    }
+    auto const configured = static_cast<int64_t>(effective_presentation_offset_ns(config_));
+    talker_->set_presentation_shift(idx, int64_t{offset_ns} - configured);
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+void AvbEntityKit::save_presentation_offsets()
+{
+    auto const path = state_kind_file(entity_state_file::MAX_TRANSIT_TIMES, true);
+    if (path.empty()) {
+        return;
+    }
+    SavedMaxTransitTimes times{};
+    for (auto const& spec : talker_specs_) {
+        if (presentation_offsets_[spec.index].has_value()) {
+            (void)times.try_push_back({.stream_index = spec.index, .offset_ns = *presentation_offsets_[spec.index]});
+        }
+    }
+    if (auto const saved = save_max_transit_times(path, times); !saved) {
+        host_.ctl_log().error("state: the presentation time offsets were not saved (error {})", saved.error().value());
+    }
+}
+
+void AvbEntityKit::restore_presentation_offsets()
+{
+    auto const path = state_kind_file(entity_state_file::MAX_TRANSIT_TIMES, false);
+    auto const saved = path.empty() ? success(SavedMaxTransitTimes{}) : load_max_transit_times(path);
+    if (!saved) {
+        host_.ctl_log().error(
+            "state: the saved presentation time offsets could not be read (error {}); the configured one is used",
+            saved.error().value());
+        return;
+    }
+    for (auto const& one : *saved) {
+        bool const back = is_talker_index(one.stream_index) &&
+            apply_presentation_offset(one.stream_index, one.offset_ns) == atdecc::AEM_STATUS_SUCCESS;
+        host_.ctl_log().status(
+            "state: talker stream {} presentation offset {} ns {}",
+            one.stream_index,
+            one.offset_ns,
+            back ? logging::lit("back in force") : logging::lit("was saved and could not be put back in force"));
+    }
 }
 
 auto AvbEntityKit::is_talker_index(uint16_t const idx) const noexcept -> bool
@@ -1370,6 +1431,7 @@ void AvbEntityKit::restore_saved_state(TimePoint const now)
 {
     restore_entity_name();
     restore_user_names();
+    restore_presentation_offsets();
     restore_clock_sources();
     restore_talker_holds(now);
 }

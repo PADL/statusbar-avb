@@ -858,21 +858,65 @@ auto transit_time_command(KitUnderTest& kit, uint16_t const command, uint16_t co
 
 }  // namespace
 
-TEST(avb_entity_kit_max_transit_time, without_an_entity_hook_the_configured_offset_is_answered_and_kept)
+TEST(avb_entity_kit_max_transit_time, without_an_entity_hook_the_kit_s_talker_shifts_the_one_stream)
 {
     KitUnderTest kit{make_config(2, "classic")};
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     uint16_t const index = kit.talker_specs().front().index;
+    uint16_t const other = kit.talker_specs().back().index;
+    EXPECT_NE(index, other);
     uint64_t const configured = kit->presentation_offset_ns(index);
     EXPECT_EQ(configured, uint64_t{1'000'000});  // the classic default
     auto const get = transit_time_command(kit, atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME, index);
     EXPECT_EQ(get.first, atdecc::AEM_STATUS_SUCCESS);
     EXPECT_EQ(get.second, configured);
+    EXPECT_EQ(kit->talker().presentation_shift(index), 0);
+
+    // The media clock carries the configured offset: the stream is shifted by the difference.
     auto const set = transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 1'500'000);
-    EXPECT_EQ(set.first, atdecc::AEM_STATUS_NOT_SUPPORTED);
-    EXPECT_EQ(set.second, configured);
-    EXPECT_EQ(uint64_t{kit->presentation_offset_ns(index)}, configured);
+    EXPECT_EQ(set.first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set.second, uint64_t{1'500'000});
+    EXPECT_EQ(kit->presentation_offset_ns(index), 1'500'000U);
+    EXPECT_EQ(kit->talker().presentation_shift(index), 500'000);
+    EXPECT_EQ(transit_time_command(kit, atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME, index).second, uint64_t{1'500'000});
+    // Each stream output has its own.
+    EXPECT_EQ(uint64_t{kit->presentation_offset_ns(other)}, configured);
+    EXPECT_EQ(kit->talker().presentation_shift(other), 0);
+
+    // "any value in the range between 0x0 and 0x7FFFFFFF nanoseconds" (Milan v1.3 5.3.7.6).
+    EXPECT_EQ(transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 0).first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(kit->talker().presentation_shift(index), -1'000'000);
+    EXPECT_EQ(
+        transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 0x7FFFFFFF).first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(kit->talker().presentation_shift(index), int64_t{0x7FFFFFFF} - 1'000'000);
+    EXPECT_NE(
+        transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 0x80000000ULL).first,
+        atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(kit->presentation_offset_ns(index), 0x7FFFFFFFU);
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
+TEST(avb_entity_kit_max_transit_time, a_stream_output_that_is_streaming_refuses_a_new_offset)
+{
+    // Milan v1.3 5.4.2.30: "If the STREAM_OUTPUT is streaming then the PAAD-AE shall refuse the
+    // command with the STREAM_IS_RUNNING error code."
+    KitPair pair{"milan13"};
+    pair.no_leave_alls();  // the test times the departure of a Listener attribute
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(pair.talker_transmits());
+    auto const running = transit_time_command(pair.talker, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, pair.source, 1'500'000);
+    EXPECT_EQ(running.first, atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_EQ(pair.talker->presentation_offset_ns(pair.source), 2'000'000U);  // the Milan default, as before
+    EXPECT_EQ(pair.talker->talker().presentation_shift(pair.source), 0);
+
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
+    pair.run(ROUNDS_PER_SECOND);
+    EXPECT_FALSE(pair.talker_transmits());
+    auto const stopped = transit_time_command(pair.talker, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, pair.source, 1'500'000);
+    EXPECT_EQ(stopped.first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(pair.talker->talker().presentation_shift(pair.source), -500'000);
 }
 
 TEST(avb_entity_kit_max_transit_time, an_entity_hook_puts_a_new_offset_in_force_or_refuses_it)
@@ -3388,6 +3432,78 @@ auto user_names_file_of(OwnStateDir const& dir) -> std::filesystem::path
 constexpr NameOf GROUP_NAME{.name_index = 1};
 
 }  // namespace
+
+//
+// The presentation time offset a controller set is kept across a restart (Milan v1.3 5.3.7.6)
+//
+
+namespace {
+
+/// The file a kit of crf_generator_config() saves its presentation time offsets in.
+auto max_transit_times_file_of(OwnStateDir const& dir) -> std::filesystem::path
+{
+    return dir.state / entity_state_dir_name(crf_generator_config().entity_id) / entity_state_file::MAX_TRANSIT_TIMES;
+}
+
+}  // namespace
+
+TEST(avb_entity_kit_max_transit_time, an_offset_a_controller_sets_is_saved_and_in_force_again_after_a_restart)
+{
+    OwnStateDir const dir;
+    uint16_t index = 0;
+    {
+        KitUnderTest kit{crf_generator_config(dir.state.string())};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        index = kit.talker_specs().front().index;
+        EXPECT_FALSE(std::filesystem::exists(max_transit_times_file_of(dir)));  // nothing set, nothing kept
+        EXPECT_EQ(
+            transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 1'500'000).first,
+            atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(
+            text_of(max_transit_times_file_of(dir)),
+            "statusbar-max-transit-times v1\noutput " + std::to_string(index) + " 1500000\n");
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    KitUnderTest again{crf_generator_config(dir.state.string())};
+    EXPECT_TRUE(again.start(CLOCK_TEST_START));
+    EXPECT_EQ(again->presentation_offset_ns(index), 1'500'000U);
+    EXPECT_EQ(transit_time_command(again, atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME, index).second, uint64_t{1'500'000});
+    EXPECT_EQ(again->talker().presentation_shift(index), 500'000);  // the model is not Milan: 1 ms configured
+    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_max_transit_time, a_saved_file_that_cannot_be_read_or_names_no_stream_output_leaves_the_configured_offset)
+{
+    for (std::string_view const text : {"not the file\n", "statusbar-max-transit-times v1\noutput 7 1500000\n"}) {
+        OwnStateDir const dir;
+        std::filesystem::create_directories(max_transit_times_file_of(dir).parent_path());
+        std::ofstream{max_transit_times_file_of(dir), std::ios::binary} << text;
+        KitUnderTest kit{crf_generator_config(dir.state.string())};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        uint16_t const index = kit.talker_specs().front().index;
+        EXPECT_EQ(kit->presentation_offset_ns(index), 1'000'000U);
+        EXPECT_EQ(kit->talker().presentation_shift(index), 0);
+        EXPECT_EQ(kit->talker().presentation_shift(7), 0);  // no stream output 7: nothing is shifted for it
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+}
+
+TEST(avb_entity_kit_max_transit_time, only_the_stream_outputs_a_controller_set_have_a_line)
+{
+    // The tone generator's model has two stream outputs.
+    OwnStateDir const dir;
+    auto config = make_config(2, "classic");
+    config.state_dir = dir.state.string();
+    KitUnderTest kit{config};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    uint16_t const index = kit.talker_specs().back().index;
+    EXPECT_NE(index, kit.talker_specs().front().index);
+    EXPECT_EQ(
+        transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 3'000'000).first, atdecc::AEM_STATUS_SUCCESS);
+    auto const file = dir.state / entity_state_dir_name(config.entity_id) / entity_state_file::MAX_TRANSIT_TIMES;
+    EXPECT_EQ(text_of(file), "statusbar-max-transit-times v1\noutput " + std::to_string(index) + " 3000000\n");
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
 
 //
 // The other names of Milan v1.3 5.3.13: the group name and the object names

@@ -381,6 +381,32 @@ struct TalkerStreams
         return realtime::GptpClock0::from_ns(static_cast<int64_t>(media_clock_.timestamp_for(sample_index)));
     }
 
+    /// The same for an AVTPDU of @p slot's stream: the media clock's time moved by the stream's
+    /// own shift (set_presentation_shift).
+    [[nodiscard]] auto presentation_for(TalkerStreamSlot const& slot, uint64_t const sample_index) const noexcept
+        -> realtime::GptpClock0::time_point
+    {
+        return presentation_for(sample_index) + realtime::Nanoseconds{presentation_shift(slot.spec.index)};
+    }
+
+    /// Stream output @p stream_index presents its samples @p shift_ns later than the media clock
+    /// has them (earlier when negative). The media clock carries one presentation time offset for
+    /// every stream; a stream given its own (SET_MAX_TRANSIT_TIME, IEEE 1722.1-2021 Clause 7.4.76)
+    /// is shifted by the difference, in its AVTP timestamps and in a CRF stream's timestamps
+    /// alike. Any thread; the media thread reads it for each AVTPDU.
+    void set_presentation_shift(uint16_t const stream_index, int64_t const shift_ns) noexcept
+    {
+        if (stream_index < presentation_shift_ns_.size()) {
+            presentation_shift_ns_[stream_index].store(shift_ns, std::memory_order_release);
+        }
+    }
+    /// The shift of stream output @p stream_index, 0 for one never given any.
+    [[nodiscard]] auto presentation_shift(uint16_t const stream_index) const noexcept -> int64_t
+    {
+        return stream_index < presentation_shift_ns_.size() ? presentation_shift_ns_[stream_index].load(std::memory_order_acquire)
+                                                            : 0;
+    }
+
     /// Serialize + send one packet on a specific slot from @p src (interleaved,
     /// slot.spec.format.channels stride), its avtp_timestamp @p presentation
     /// (presentation_for the packet's first sample). Media-timer thread.
@@ -393,6 +419,14 @@ struct TalkerStreams
     /// One CRF PDU whose timestamps start at `base_index` in the media-clock
     /// sample-index domain (callers pass the LIVE position; see crf_aligned_base).
     void transmit_crf(TalkerStreamSlot& slot, uint64_t base_index);
+    /// transmit_crf()'s steps: the timestamps of the PDU whose first event is sample
+    /// @p base_index into @p ts_data, the header of @p slot's next PDU, and the frame sent and counted.
+    void fill_crf_slot_timestamps(TalkerStreamSlot const& slot, uint64_t base_index, std::span<uint8_t> ts_data) const noexcept;
+    [[nodiscard]] auto next_crf_header(TalkerStreamSlot& slot) noexcept -> avtp::CrfPdu;
+    void send_crf_frame(TalkerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> frame);
+    /// The longest CRF frame transmit_crf() builds.
+    static constexpr size_t MAX_CRF_FRAME =
+        avtp::CrfPdu::HEADER_LENGTH + (MAX_CRF_TIMESTAMPS_PER_PDU * avtp::CrfPdu::TIMESTAMP_SIZE);
 
     /// One AVTPDU of @p slot sent, its tu and mr as given: tx_packets and the
     /// stream's TalkerTxCounters. The sender's thread.
@@ -470,6 +504,8 @@ struct TalkerStreams
     sg14::inplace_vector<TalkerStreamSlot, MAX_ENTITY_STREAMS> slots_{};
     /// Per-stream STOP_STREAMING latches (see set_stream_stopped).
     std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> stream_stopped_{};
+    /// Each stream output's shift of its presentation times (set_presentation_shift), by stream index.
+    std::array<std::atomic<int64_t>, MAX_ENTITY_STREAMS> presentation_shift_ns_{};
     /// Per-stream transmit counters, by STREAM_OUTPUT index (see tx_counters).
     std::array<TalkerTxCounters, MAX_ENTITY_STREAMS> tx_counters_{};
     /// Per-stream signal presence (set_signal_presence), SIGNAL_PRESENCE_REPORTED set once reported.
@@ -583,6 +619,16 @@ void fill_crf_timestamps(
     uint64_t base_index,
     uint32_t sample_stride,
     uint16_t n_ts,
+    std::span<uint8_t> ts_data) noexcept;
+
+/// The same with every timestamp moved by @p shift_ns: a stream with a presentation time offset of
+/// its own (TalkerStreams::set_presentation_shift).
+void fill_crf_timestamps(
+    ptpclient::MediaClockGenerator const& media_clock,
+    uint64_t base_index,
+    uint32_t sample_stride,
+    uint16_t n_ts,
+    int64_t shift_ns,
     std::span<uint8_t> ts_data) noexcept;
 
 //

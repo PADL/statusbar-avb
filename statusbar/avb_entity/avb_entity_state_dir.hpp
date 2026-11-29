@@ -38,6 +38,9 @@ namespace entity_state_file {
 inline constexpr std::string_view ENTITY_NAME{"entity-name"};
 /// The clock domains' chosen clock sources (Milan v1.3 5.3.11.1), in the form avb_entity_clock_sources.hpp reads.
 inline constexpr std::string_view CLOCK_SOURCES{"clock-sources"};
+/// The stream outputs' presentation time offsets a controller set (Milan v1.3 5.3.7.6), in the form
+/// avb_entity_max_transit_times_file.hpp reads.
+inline constexpr std::string_view MAX_TRANSIT_TIMES{"max-transit-times"};
 /// The stream inputs' bindings (Milan v1.3 5.3.8.3), in the form avb_entity_listener_bindings.hpp reads.
 inline constexpr std::string_view LISTENER_BINDINGS{"listener-bindings"};
 /// The MAAP block last defended, probed first at the next start.

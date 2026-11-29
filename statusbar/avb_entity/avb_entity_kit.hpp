@@ -33,6 +33,7 @@
 #include "statusbar/avb_entity/avb_entity_host.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
+#include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
@@ -520,9 +521,21 @@ class AvbEntityKit
     /// The AEM third: the GET_COUNTERS and GET_STREAM_INFO fills, and the
     /// presentation offsets of SET and GET_MAX_TRANSIT_TIME.
     void wire_aem_stream_callbacks();
-    /// SET_MAX_TRANSIT_TIME's @p offset_ns for talker stream @p idx, through
-    /// on_presentation_offset_changed_ (NOT_SUPPORTED without it): its AEM status.
+    /// SET_MAX_TRANSIT_TIME's @p offset_ns for talker stream @p idx: put in force
+    /// (apply_presentation_offset), said in the log and saved. Its AEM status.
     [[nodiscard]] auto change_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// @p offset_ns put in force for talker stream @p idx: through on_presentation_offset_changed_
+    /// where the entity installed it, else by the kit's own talker (shift_presentation). The offset
+    /// is the stream's from then on when the status is SUCCESS.
+    [[nodiscard]] auto apply_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// The kit's own way: the talker shifts the stream's timestamps by the difference from the
+    /// configured offset, which the media clock carries. STREAM_IS_RUNNING while the stream is on
+    /// the wire (Milan v1.3 5.4.2.30), BAD_ARGUMENTS past 0x7FFFFFFF.
+    [[nodiscard]] auto shift_presentation(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// The offsets controllers set, written to the file max-transit-times.
+    void save_presentation_offsets();
+    /// At a start: the offsets saved before the last stop are in force again.
+    void restore_presentation_offsets();
     /// Whether @p idx is one of the kit's talker streams.
     [[nodiscard]] auto is_talker_index(uint16_t idx) const noexcept -> bool;
     /// The storage handler's SET_SAMPLING_RATE hook: SUCCESS for the rate in force; another

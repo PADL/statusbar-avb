@@ -64,6 +64,7 @@ statusbar_add_module(
   avb_entity_stream_spec_test.cpp
   avb_entity_stream_port_test.cpp
   avb_entity_listener_streams_test.cpp
+  avb_entity_max_transit_times_file_test.cpp
   avb_entity_listener_bindings_test.cpp
   avb_entity_crf_clock_recovery_test.cpp
   avb_entity_media_rate_test.cpp
