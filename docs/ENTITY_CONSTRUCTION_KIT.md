@@ -571,7 +571,10 @@ defence. Its GET_STREAM_INFO then carries a zero stream_dest_mac and
 leaves STREAM_DEST_MAC_VALID clear (7.4.16.2). A stream output of either
 profile has its registered controllers notified when its GET_STREAM_INFO
 answer changes (7.5.2; under Milan, Table 5.20), so a controller learns of
-a lost address, and of the new one, without asking.
+a lost address, and of the new one, without asking. A stream input is told
+the same way under either profile: a connection made or lost, or an input
+stopped or started, reaches every registered controller, not only the one
+that asked for it.
 An entity with a `TalkerGate` and no kit forwards the instant to
 `TalkerGate::tell_time()`. A loop that tells no time still runs, with one
 loss: a Listener Ready noted without an instant is not stamped, so its

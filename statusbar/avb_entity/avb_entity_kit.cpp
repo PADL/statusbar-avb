@@ -460,7 +460,10 @@ void AvbEntityKit::tell_changed_stream_info()
 
 void AvbEntityKit::tell_changed_input_info()
 {
-    if (listener_ == nullptr || !host_.components().acmp_is_milan()) {
+    // Milan v1.3 Table 5.20 names what of a stream input is told. IEEE 1722.1-2021 7.5.2 asks it of
+    // any entity, as for the outputs below: a connection made or lost, or an input stopped, changes
+    // what GET_STREAM_INFO answers, in the normal operation of the entity.
+    if (listener_ == nullptr) {
         return;
     }
     for (auto const& spec : listener_specs_) {
