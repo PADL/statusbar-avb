@@ -1866,4 +1866,205 @@ TEST(listener_offload, a_talker_lost_is_an_interruption_with_a_report_from_the_h
     ls.set_on_input_changed({});
 }
 
+//
+// A stream input hands its channels on by a table (Milan v1.3 5.3.10.1)
+//
+
+namespace {
+
+/// A table of eight channels: channel k from @p from[k].
+auto sources_of(std::array<uint8_t, 8> const& from) -> InputChannelSources
+{
+    auto sources = no_channel_sources();
+    std::ranges::copy(from, sources.begin());
+    return sources;
+}
+
+constexpr uint8_t NONE = NO_SOURCE_CHANNEL;
+
+/// The value aaf_frame_of_word() gives channel @p ch.
+constexpr auto level_of(size_t const ch) noexcept -> float
+{
+    return static_cast<float>(ch + 1) / 16.0F;
+}
+
+}  // namespace
+
+TEST(listener_routes, an_input_hands_its_channels_on_as_they_are_until_a_table_says_otherwise)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_FALSE(ls.channel_sources(0).has_value());
+    // A table of each channel from itself is the same thing, and is not followed as a table.
+    ls.set_channel_sources(0, sources_of({0, 1, 2, 3, 4, 5, 6, 7}));
+    EXPECT_FALSE(ls.channel_sources(0).has_value());
+    // Any other is kept and followed.
+    auto const swapped = sources_of({1, 0, 2, 3, 4, 5, 6, 7});
+    ls.set_channel_sources(0, swapped);
+    EXPECT_TRUE(ls.channel_sources(0) == swapped);
+    ls.set_channel_sources(0, sources_of({0, 1, 2, 3, 4, 5, 6, NONE}));
+    EXPECT_TRUE(ls.channel_sources(0).has_value());
+    // An input that is not open has no width to compare over: its table is followed as given.
+    ls.set_channel_sources(3, sources_of({0, 1, 2, 3, 4, 5, 6, 7}));
+    EXPECT_TRUE(ls.channel_sources(3).has_value());
+    // An index past the inputs there can be changes nothing and reports nothing.
+    ls.set_channel_sources(static_cast<uint16_t>(MAX_ENTITY_STREAMS), swapped);
+    EXPECT_FALSE(ls.channel_sources(static_cast<uint16_t>(MAX_ENTITY_STREAMS)).has_value());
+}
+
+TEST(listener_routes, the_consumers_of_an_aaf_input_are_handed_each_channel_from_the_one_its_table_names)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    HeardChannels heard{};
+    std::vector<uint8_t> order;
+    ls.set_consume(0, heard.consumer());
+    ls.set_consume_timed(
+        0, [&order](uint8_t ch, std::span<float const>, avtp::Nanoseconds, avtp::Nanoseconds) { order.push_back(ch); });
+
+    // Channel 0 from channel 7, channel 1 from none, channels 2 and 3 both from channel 0.
+    std::array<uint8_t, 8> const from{7, NONE, 0, 0, 4, 5, 6, 1};
+    ls.set_channel_sources(0, sources_of(from));
+    ls.on_stream_rx_frame(aaf_frame_of_word(AAF_96K_INT32_8CH), FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 8);                                           // every channel of the input once, mapped or not
+    EXPECT_TRUE((order == std::vector<uint8_t>{0, 1, 2, 3, 4, 5, 6, 7}));  // and in the input's order
+    for (size_t ch = 0; ch < 8; ++ch) {
+        float const expected = from.at(ch) == NONE ? 0.0F : level_of(from.at(ch));
+        EXPECT_EQ(heard.lanes.at(ch).size(), size_t{12});
+        EXPECT_EQ(heard.lanes.at(ch).front(), expected);
+        EXPECT_EQ(heard.lanes.at(ch).back(), expected);
+    }
+    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
+    EXPECT_EQ(ls.slot_for(0)->rx_samples.load(), uint64_t{12});
+
+    // A narrower stream: a table entry that names a channel it does not carry gives silence.
+    EXPECT_TRUE(ls.set_stream_format(0, aaf_96k_of(2)));
+    ls.set_channel_sources(0, sources_of({1, 0, 5, NONE, NONE, NONE, NONE, NONE}));
+    ls.on_stream_rx_frame(aaf_frame_of_word(aaf_96k_of(2)), FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 16);
+    EXPECT_EQ(heard.lanes.at(0).front(), level_of(1));
+    EXPECT_EQ(heard.lanes.at(1).front(), level_of(0));
+    for (size_t ch = 2; ch < 8; ++ch) {
+        EXPECT_EQ(heard.lanes.at(ch).front(), 0.0F);
+    }
+    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{2});
+}
+
+TEST(listener_routes, the_raw_sink_of_an_aaf_input_is_handed_frames_by_the_table)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    KeepingSink sink{};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, &sink};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+
+    std::array<uint8_t, 8> const from{7, NONE, 0, 0, 4, 5, 6, 1};
+    ls.set_channel_sources(0, sources_of(from));
+    auto const wire = aaf_frame_of_word(AAF_96K_INT32_8CH);
+    ls.on_stream_rx_frame(wire, FORMAT_NOW);
+    EXPECT_EQ(sink.calls, 1);
+    EXPECT_EQ(sink.last.size(), size_t{12} * 8 * 4);
+    auto const audio = std::span{wire}.subspan(avtp::AafPdu::HEADER_LENGTH);
+    for (size_t frame = 0; frame < 12; ++frame) {
+        for (size_t ch = 0; ch < 8; ++ch) {
+            auto const handed = std::span{sink.last}.subspan(((frame * 8) + ch) * 4, 4);
+            if (from.at(ch) == NONE) {
+                EXPECT_TRUE(std::ranges::all_of(handed, [](uint8_t octet) { return octet == 0; }));
+            } else {
+                EXPECT_TRUE(std::ranges::equal(handed, audio.subspan(((frame * 8) + from.at(ch)) * 4, 4)));
+            }
+        }
+    }
+
+    // Back to each channel from itself: the payload goes on untouched.
+    ls.set_channel_sources(0, sources_of({0, 1, 2, 3, 4, 5, 6, 7}));
+    ls.on_stream_rx_frame(wire, FORMAT_NOW);
+    EXPECT_EQ(sink.calls, 2);
+    EXPECT_TRUE(std::ranges::equal(sink.last, audio));
+}
+
+namespace {
+
+/// One AM824 AVTPDU for STREAM_1 of six data blocks of eight channels, channel ch at (ch + 1) / 16.
+auto am824_frame() -> std::vector<uint8_t>
+{
+    avtp::Am824StreamOutputContext talker{tsn::StreamId{}, avtp::Am824SampleRate::rate_48_khz, 8, 0};
+    avtp::Am824Pdu pdu{};
+    pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
+    std::vector<uint8_t> frame(avtp::Am824Pdu::HEADER_LENGTH + (size_t{6} * 8 * 4), 0);
+    auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
+    auto const fill = [](uint8_t ch, std::span<float> lane) { std::ranges::fill(lane, level_of(ch)); };
+    EXPECT_EQ(avtp::am824_serialize_mbla(talker, pdu, payload, 6, FORMAT_NOW + avtp::Nanoseconds{2'000'000}, fill), payload.size());
+    span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
+    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
+    return frame;
+}
+
+auto am824_spec() -> StreamSpec
+{
+    StreamSpec spec{};
+    spec.index = 0;
+    spec.format_word = AM824_48K_8CH;
+    spec.format = decode_stream_format(AM824_48K_8CH);
+    return spec;
+}
+
+}  // namespace
+
+TEST(listener_routes, an_am824_input_follows_its_table_towards_its_consumers_and_its_raw_sink)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    KeepingSink sink{};
+    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, &sink};
+    EXPECT_TRUE(ls.open_stream(am824_spec()).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    HeardChannels heard{};
+    ls.set_consume(0, heard.consumer());
+
+    // As they are first: the sink gets the wire's quadlets.
+    auto const wire = am824_frame();
+    auto const audio = std::span{wire}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
+    ls.on_stream_rx_frame(wire, FORMAT_NOW);
+    EXPECT_TRUE(std::ranges::equal(sink.last, audio));
+    EXPECT_EQ(heard.lanes.at(3).front(), level_of(3));
+
+    std::array<uint8_t, 8> const from{2, 2, NONE, 0, 4, 5, 6, 7};
+    ls.set_channel_sources(0, sources_of(from));
+    ls.on_stream_rx_frame(wire, FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 16);
+    EXPECT_EQ(sink.calls, 2);
+    EXPECT_EQ(sink.last.size(), audio.size());
+    std::array<uint8_t, 4> const silent_quadlet{0x40, 0x00, 0x00, 0x00};  // an MBLA label over a zero sample
+    for (size_t ch = 0; ch < 8; ++ch) {
+        EXPECT_EQ(heard.lanes.at(ch).size(), size_t{6});
+        EXPECT_EQ(heard.lanes.at(ch).front(), from.at(ch) == NONE ? 0.0F : level_of(from.at(ch)));
+        auto const handed = std::span{sink.last}.subspan(((size_t{5} * 8) + ch) * 4, 4);  // the last data block
+        auto const expected =
+            from.at(ch) == NONE ? std::span<uint8_t const>{silent_quadlet} : audio.subspan(((size_t{5} * 8) + from.at(ch)) * 4, 4);
+        EXPECT_TRUE(std::ranges::equal(handed, expected));
+    }
+    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{2});
+    EXPECT_EQ(ls.slot_for(0)->rx_samples.load(), uint64_t{12});
+}
+
+TEST(listener_routes, the_table_is_kept_by_stream_index_and_outlives_the_slots)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    auto const table = sources_of({1, 0, 2, 3, 4, 5, 6, 7});
+    ls.set_channel_sources(0, table);
+    ls.close_rx();
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_TRUE(ls.channel_sources(0) == table);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_listener_streams_test)

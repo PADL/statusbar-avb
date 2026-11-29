@@ -25,6 +25,7 @@
 /// state through a NanoAvbComponents reference (all bound at construction).
 /// It knows nothing about where the audio goes -- only the StreamRxAudioSink.
 
+#include "statusbar/avb_entity/avb_entity_input_routes.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_port.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_sink.hpp"
@@ -284,6 +285,40 @@ struct ListenerStreams
     /// Decode the audio to the slot's consumers and count the packet; the samples per channel it held.
     [[nodiscard]] auto deliver_am824_audio(
         ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds now) -> uint64_t;
+    /// deliver_am824_audio() for an input that hands its channels on as they are.
+    [[nodiscard]] static auto deliver_am824_as_it_is(
+        ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds now) -> uint64_t;
+    /// deliver_aaf_audio() for an input that hands its channels on as they are.
+    [[nodiscard]] static auto deliver_aaf_as_it_is(
+        ListenerStreamSlot& slot, avtp::AafPdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds now) -> uint64_t;
+    /// The decode of deliver_am824_audio() with the channels handed on as @p sources say; the samples per channel.
+    [[nodiscard]] static auto decode_routed_am824(
+        ListenerStreamSlot& slot,
+        avtp::Am824Pdu const& pdu,
+        std::span<uint8_t const> audio,
+        avtp::Nanoseconds now,
+        InputChannelSources const& sources) -> uint64_t;
+    /// The accepted AAF audio to the raw sink there is, for an input that hands its channels on
+    /// as they are: at the opened width.
+    void offer_aaf_to_sink_as_it_is(ListenerStreamSlot const& slot, std::span<uint8_t const> audio);
+    /// The accepted AM824 audio to the raw sink, by the input's channel table when it has one.
+    void offer_am824_to_sink(ListenerStreamSlot const& slot, std::span<uint8_t const> audio);
+    /// The decode of deliver_aaf_audio() with the channels handed on as @p sources say; the samples per channel.
+    [[nodiscard]] static auto decode_routed_aaf(
+        ListenerStreamSlot& slot,
+        avtp::AafPdu const& pdu,
+        std::span<uint8_t const> audio,
+        avtp::Nanoseconds now,
+        InputChannelSources const& sources) -> uint64_t;
+    /// @p audio, frames of @p carried samples each as long as @p silence, to the raw sink as
+    /// frames of the slot's opened width by @p sources.
+    void offer_routed_to_sink(
+        ListenerStreamSlot const& slot,
+        StreamAudioFormat format,
+        std::span<uint8_t const> audio,
+        uint16_t carried,
+        std::span<uint8_t const> silence,
+        InputChannelSources const& sources);
 
     /// The same three steps for an AAF frame; a frame that is not AAF, or
     /// not of the input's format, is counted as bad and discarded.
@@ -442,6 +477,19 @@ struct ListenerStreams
     /// receiving (5.4.2.7 refuses the command for a bound input), so no
     /// stream is cut over in the middle.
     [[nodiscard]] auto set_stream_format(uint16_t stream_index, uint64_t format_word) noexcept -> bool;
+    /// Have STREAM_INPUT @p stream_index hand its audio on as @p sources say (Milan v1.3
+    /// 5.3.10.1): channel k of what its consumers and the raw audio sink get is channel
+    /// sources[k] of the stream, and silence where that is NO_SOURCE_CHANNEL or a channel the
+    /// stream does not carry. Until it is called an input hands its channels on as they are,
+    /// which is also what a table of channel k from channel k does. The input keeps its opened
+    /// width, as under set_stream_format().
+    ///
+    /// Kept by stream index, so it outlives close_rx() and open_stream(). Reactor thread; the RX
+    /// thread follows it from the next AVTPDU of the input, which may be handed on with some
+    /// channels by the old table and some by the new.
+    void set_channel_sources(uint16_t stream_index, InputChannelSources const& sources) noexcept;
+    /// The table set_channel_sources() gave the input; nullopt while its channels go on as they are.
+    [[nodiscard]] auto channel_sources(uint16_t stream_index) const noexcept -> std::optional<InputChannelSources>;
     /// Whether set_stream_format() would take @p format_word for the input.
     [[nodiscard]] auto can_take_stream_format(uint16_t stream_index, uint64_t format_word) const noexcept -> bool;
     /// The format word the input receives: the one set, else the one it was
@@ -618,6 +666,10 @@ struct ListenerStreams
     std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> stream_stopped_{};
     /// Per-stream format words (see set_stream_format); 0 = as opened.
     std::array<std::atomic<uint64_t>, MAX_ENTITY_STREAMS> stream_format_{};
+    /// Per-stream channel tables (see set_channel_sources): read only while the stream's
+    /// channels_routed_ is set.
+    std::array<std::array<std::atomic<uint8_t>, MAX_ROUTED_CHANNELS>, MAX_ENTITY_STREAMS> channel_source_{};
+    std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> channels_routed_{};
     /// Room for one AVTPDU's audio widened for the sink: 24 samples of 16
     /// channels of 32 bits, the largest Milan frame an input here is opened for.
     static constexpr size_t SINK_SCRATCH_OCTETS = 2048;

@@ -150,6 +150,32 @@ auto ListenerStreams::set_stream_format(uint16_t const stream_index, uint64_t co
     return true;
 }
 
+void ListenerStreams::set_channel_sources(uint16_t const stream_index, InputChannelSources const& sources) noexcept
+{
+    if (stream_index >= channel_source_.size()) {
+        return;
+    }
+    for (size_t k = 0; k < sources.size(); ++k) {
+        channel_source_[stream_index][k].store(sources[k], std::memory_order_relaxed);
+    }
+    // An input that is not open yet has no width to compare over: its table is followed as given.
+    auto const* const slot = slot_for(stream_index);
+    bool const in_order = slot != nullptr && sources_in_order(sources, slot->spec.format.channels);
+    channels_routed_[stream_index].store(!in_order, std::memory_order_release);
+}
+
+auto ListenerStreams::channel_sources(uint16_t const stream_index) const noexcept -> std::optional<InputChannelSources>
+{
+    if (stream_index >= channels_routed_.size() || !channels_routed_[stream_index].load(std::memory_order_acquire)) {
+        return std::nullopt;
+    }
+    InputChannelSources sources{};
+    for (size_t k = 0; k < sources.size(); ++k) {
+        sources[k] = channel_source_[stream_index][k].load(std::memory_order_relaxed);
+    }
+    return sources;
+}
+
 auto ListenerStreams::stream_format(uint16_t const stream_index) const noexcept -> uint64_t
 {
     auto const* const slot = slot_for(stream_index);
@@ -523,6 +549,43 @@ void offer_silent_channels(ListenerStreamSlot& slot, uint16_t const carried, Aaf
     }
 }
 
+/// The lanes of one AVTPDU, kept as its deserializer hands them over (they stand until it
+/// returns), so that at the last of them the channels of the input go on in their own order.
+struct RoutedLanes
+{
+    ListenerStreamSlot& slot;
+    InputChannelSources const& sources;
+    uint16_t carried{0};
+    std::array<std::span<float const>, MAX_ROUTED_CHANNELS> lanes{};
+    uint64_t samples{0};
+
+    /// Channel k of the input from the lane its source names, silent when it names none.
+    void offer_all(avtp::Nanoseconds const pts, avtp::Nanoseconds const period)
+    {
+        std::span<float const> const silence{SILENT_LANE.data(), std::min<size_t>(samples, SILENT_LANE.size())};
+        for (uint16_t k = 0; k < slot.spec.format.channels && k < sources.size(); ++k) {
+            bool const fed = sources[k] < carried && sources[k] < lanes.size();
+            offer_audio(slot, static_cast<uint8_t>(k), fed ? lanes[sources[k]] : silence, pts, period);
+        }
+    }
+
+    /// One lane from the deserializer; the last one hands them all on.
+    void take(uint8_t const ch, std::span<float const> const lane, avtp::Nanoseconds const pts, avtp::Nanoseconds const period)
+    {
+        if (ch < lanes.size()) {
+            lanes[ch] = lane;
+        }
+        samples = lane.size();
+        if (ch + 1 == carried) {
+            offer_all(pts, period);
+        }
+    }
+};
+
+/// One MBLA quadlet of silence, and one AAF sample of it at the longest sample there is.
+constexpr std::array<uint8_t, 4> SILENT_MBLA{0x40, 0x00, 0x00, 0x00};
+constexpr std::array<uint8_t, 4> SILENT_PCM{};
+
 }  // namespace
 
 auto ListenerStreams::parse_am824_frame(ListenerStreamSlot& slot, std::span<uint8_t const> frame, avtp::Nanoseconds const now)
@@ -541,7 +604,81 @@ auto ListenerStreams::parse_am824_frame(ListenerStreamSlot& slot, std::span<uint
     return pdu;
 }
 
+auto ListenerStreams::decode_routed_am824(
+    ListenerStreamSlot& slot,
+    avtp::Am824Pdu const& pdu,
+    std::span<uint8_t const> const audio,
+    avtp::Nanoseconds const now,
+    InputChannelSources const& sources) -> uint64_t
+{
+    RoutedLanes lanes{.slot = slot, .sources = sources, .carried = slot.am824->config.channel_count};
+    avtp::am824_deserialize_mbla(
+        *slot.am824, pdu, audio, now, [&lanes](uint8_t ch, std::span<float> s, avtp::Nanoseconds pts, avtp::Nanoseconds period) {
+            lanes.take(ch, s, pts, period);
+        });
+    return lanes.samples;
+}
+
+auto ListenerStreams::decode_routed_aaf(
+    ListenerStreamSlot& slot,
+    avtp::AafPdu const& pdu,
+    std::span<uint8_t const> const audio,
+    avtp::Nanoseconds const now,
+    InputChannelSources const& sources) -> uint64_t
+{
+    RoutedLanes lanes{.slot = slot, .sources = sources, .carried = slot.aaf->channel_count};
+    avtp::aaf_stream_deserialize<MAX_AAF_INPUT_CHANNELS>(
+        *slot.aaf, pdu, audio, now, [&lanes](uint8_t ch, std::span<float> s, avtp::Nanoseconds pts, avtp::Nanoseconds period) {
+            lanes.take(ch, s, pts, period);
+        });
+    return lanes.samples;
+}
+
+void ListenerStreams::offer_routed_to_sink(
+    ListenerStreamSlot const& slot,
+    StreamAudioFormat const format,
+    std::span<uint8_t const> const audio,
+    uint16_t const carried,
+    std::span<uint8_t const> const silence,
+    InputChannelSources const& sources)
+{
+    std::array<uint8_t, SINK_SCRATCH_OCTETS> routed{};
+    size_t const width = std::min<size_t>(slot.spec.format.channels, sources.size());
+    size_t const octets = route_frames(audio, carried, std::span{sources}.first(width), silence, routed);
+    if (octets != 0) {
+        audio_sink_->on_listener_audio(slot.spec.index, format, std::span{routed}.first(octets));
+    }
+}
+
+void ListenerStreams::offer_am824_to_sink(ListenerStreamSlot const& slot, std::span<uint8_t const> const audio)
+{
+    // Hand the accepted audio to the RX sink (today the WAN tunnel; the sink
+    // decides whether to consume it -- e.g. only when this is the configured
+    // tunnel source). The listener does not know what the sink does with it.
+    if (audio_sink_ == nullptr) {
+        return;
+    }
+    if (auto const sources = channel_sources(slot.spec.index)) {
+        offer_routed_to_sink(slot, StreamAudioFormat::am824_mbla, audio, slot.am824->config.channel_count, SILENT_MBLA, *sources);
+        return;
+    }
+    audio_sink_->on_listener_audio(slot.spec.index, StreamAudioFormat::am824_mbla, audio);
+}
+
 auto ListenerStreams::deliver_am824_audio(
+    ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds const now) -> uint64_t
+{
+    auto const sources = channel_sources(slot.spec.index);
+    if (!sources.has_value()) {
+        return deliver_am824_as_it_is(slot, pdu, audio, now);
+    }
+    uint64_t const samples = decode_routed_am824(slot, pdu, audio, now, *sources);
+    slot.rx_packets.add(1);
+    slot.rx_samples.add(samples);
+    return samples;
+}
+
+auto ListenerStreams::deliver_am824_as_it_is(
     ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds const now) -> uint64_t
 {
     uint64_t samples_this = 0;
@@ -582,13 +719,7 @@ void ListenerStreams::receive_am824_frame(ListenerStreamSlot& slot, std::span<ui
         samples_this,
         /*ts_sparse=*/true,  // 61883-6 SYT cadence: tv=0 between SYT packets is normal
         now);
-
-    // Hand the accepted audio to the RX sink (today the WAN tunnel; the sink
-    // decides whether to consume it -- e.g. only when this is the configured
-    // tunnel source). The listener does not know what the sink does with it.
-    if (audio_sink_ != nullptr) {
-        audio_sink_->on_listener_audio(slot.spec.index, StreamAudioFormat::am824_mbla, audio);
-    }
+    offer_am824_to_sink(slot, audio);
 }
 
 void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t const gptp_now_ns)
@@ -616,6 +747,19 @@ void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, avtp::N
 }
 
 auto ListenerStreams::deliver_aaf_audio(
+    ListenerStreamSlot& slot, avtp::AafPdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds const now) -> uint64_t
+{
+    auto const sources = channel_sources(slot.spec.index);
+    if (!sources.has_value()) {
+        return deliver_aaf_as_it_is(slot, pdu, audio, now);
+    }
+    uint64_t const samples = decode_routed_aaf(slot, pdu, audio, now, *sources);
+    slot.rx_packets.add(1);
+    slot.rx_samples.add(samples);
+    return samples;
+}
+
+auto ListenerStreams::deliver_aaf_as_it_is(
     ListenerStreamSlot& slot, avtp::AafPdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds const now) -> uint64_t
 {
     AafDelivery delivery{};
@@ -654,6 +798,16 @@ void ListenerStreams::offer_aaf_to_sink(ListenerStreamSlot const& slot, std::spa
     if (audio_sink_ == nullptr) {
         return;
     }
+    if (auto const sources = channel_sources(slot.spec.index)) {
+        auto const silence = std::span{SILENT_PCM}.first(avtp::aaf_bytes_per_sample(slot.aaf->format));
+        offer_routed_to_sink(slot, StreamAudioFormat::aaf_int32, audio, slot.aaf->channel_count, silence, *sources);
+        return;
+    }
+    offer_aaf_to_sink_as_it_is(slot, audio);
+}
+
+void ListenerStreams::offer_aaf_to_sink_as_it_is(ListenerStreamSlot const& slot, std::span<uint8_t const> const audio)
+{
     uint16_t const width = slot.spec.format.channels;
     if (slot.aaf->channel_count == width) {
         audio_sink_->on_listener_audio(slot.spec.index, StreamAudioFormat::aaf_int32, audio);
