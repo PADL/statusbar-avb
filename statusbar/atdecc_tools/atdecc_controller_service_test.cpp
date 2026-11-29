@@ -82,11 +82,25 @@ class FakeControllerService final : public ControllerService
             {.op = "register_unsolicited", .target = target, .a = 0, .b = 0, .completion = std::move(c), .payload = {}});
         return true;
     }
-    [[nodiscard]] auto aem_inflight_count() const -> size_t override { return 0; }
+    [[nodiscard]] auto aem_inflight_count() const -> size_t override { return inflight_; }
+    /// From here on each descriptor read takes a slot of the inflight table, as it does in a
+    /// real backend until it is answered; @p taken are in use already.
+    void count_inflight(size_t const taken)
+    {
+        counting_ = true;
+        inflight_ = taken;
+    }
+    /// The inflight table has @p taken slots in use, whatever is sent.
+    void hold_inflight(size_t const taken)
+    {
+        counting_ = false;
+        inflight_ = taken;
+    }
 
     auto read_descriptor(Eui64 const& target, uint16_t desc_type, uint16_t desc_index) -> bool override
     {
         calls_.push_back({.op = "read_descriptor", .target = target, .a = desc_type, .b = desc_index, .completion = {}});
+        inflight_ += counting_ ? 1U : 0U;
         return true;
     }
     auto set_identify(Eui64 const& target, bool on, atdecc::AemCommandCompletion c) -> bool override
@@ -154,6 +168,8 @@ class FakeControllerService final : public ControllerService
     ControllerServiceSink sink_{};
     std::vector<DiscoveredEntity> entities_;
     std::vector<AemCall> calls_;
+    size_t inflight_{0};
+    bool counting_{false};
     bool started_{false};
     int discovers_{0};
 };
@@ -781,6 +797,64 @@ TEST(controller_service_seam, a_configuration_enqueues_at_most_the_per_configura
     respond_read_descriptor(sink, ENTITY_A, aem::DESCRIPTOR_CONFIGURATION, 0, AEM_STATUS_SUCCESS, body);
 
     EXPECT_EQ(h.ctrl->queued_descriptor_reads() - before, ControllerSimple::MAX_DESCRIPTORS_PER_CONFIGURATION);
+}
+
+// The controller's own reads leave slots of the inflight table for a command a user asks for.
+// With the table filled by them, a command sent while entities are being read is not sent.
+TEST(controller_service_seam, descriptor_reads_leave_room_in_flight_for_a_users_command)
+{
+    Harness h;
+    h.fake->add_entity(ENTITY_A);
+    auto& sink = h.fake->sink();
+    respond_read_descriptor(
+        sink, ENTITY_A, aem::DESCRIPTOR_CONFIGURATION, 0, AEM_STATUS_SUCCESS, configuration_body({{aem::DESCRIPTOR_CONTROL, 40}}));
+    EXPECT_TRUE(h.ctrl->queued_descriptor_reads() >= 40);
+    auto const reads = [&h] {
+        return std::ranges::count(h.fake->calls(), std::string{"read_descriptor"}, &FakeControllerService::AemCall::op);
+    };
+
+    // Nothing in flight: the reads fill the table up to the slots kept back.
+    auto const before = reads();
+    h.fake->count_inflight(0);
+    h.ctrl->tick(1'000'000'000);
+    EXPECT_EQ(static_cast<size_t>(reads() - before), ControllerSimple::BACKGROUND_INFLIGHT);
+    EXPECT_EQ(h.fake->aem_inflight_count(), AemControllerContext::MAX_INFLIGHT - ControllerSimple::COMMAND_HEADROOM);
+    EXPECT_EQ(ControllerSimple::COMMAND_HEADROOM, size_t{2});
+
+    // With that many in flight no further read goes out, however many are queued.
+    h.ctrl->tick(3'000'000'000);
+    EXPECT_EQ(static_cast<size_t>(reads() - before), ControllerSimple::BACKGROUND_INFLIGHT);
+    // One answered: one more read takes its place.
+    h.fake->count_inflight(ControllerSimple::BACKGROUND_INFLIGHT - 1);
+    h.ctrl->tick(5'000'000'000);
+    EXPECT_EQ(static_cast<size_t>(reads() - before), ControllerSimple::BACKGROUND_INFLIGHT + 1);
+}
+
+TEST(controller_service_seam, stream_format_queries_leave_the_same_room)
+{
+    Harness h;
+    h.fake->add_entity(ENTITY_A);
+    auto& sink = h.fake->sink();
+    respond_read_descriptor(
+        sink,
+        ENTITY_A,
+        aem::DESCRIPTOR_CONFIGURATION,
+        0,
+        AEM_STATUS_SUCCESS,
+        configuration_body({{aem::DESCRIPTOR_STREAM_INPUT, 1}}));
+    EXPECT_EQ(h.ctrl->pending_stream_format_queries(), 1U);
+    auto const queries = [&h] {
+        return std::ranges::count_if(h.fake->calls(), [](FakeControllerService::AemCall const& c) {
+            return c.op == "send" && c.a == AEM_COMMAND_GET_STREAM_FORMAT;
+        });
+    };
+    // The table is as full as the controller's own commands may make it: the query waits.
+    h.fake->hold_inflight(ControllerSimple::BACKGROUND_INFLIGHT);
+    h.ctrl->tick(1'000'000'000);
+    EXPECT_EQ(queries(), 0);
+    h.fake->hold_inflight(ControllerSimple::BACKGROUND_INFLIGHT - 1);
+    h.ctrl->tick(3'000'000'000);
+    EXPECT_EQ(queries(), 1);
 }
 
 // IEEE 1722.1-2021 7.2.2: descriptor_counts lists the top level descriptors.

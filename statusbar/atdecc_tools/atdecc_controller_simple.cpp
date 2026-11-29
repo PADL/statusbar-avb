@@ -1498,7 +1498,8 @@ void ControllerSimple::clear_descriptor_read(Eui64 const& target, uint16_t desc_
 
 void ControllerSimple::send_next_descriptor_read(int64_t now_ns)
 {
-    // Fill the whole AEM inflight window each tick. The controller's
+    // Fill the AEM inflight window each tick, up to the slots kept for a
+    // user's commands (COMMAND_HEADROOM). The controller's
     // inflight table is bounded by AemControllerContext::MAX_INFLIGHT (8);
     // issuing a command with no slot free would put an untracked packet on
     // the wire whose response is silently dropped, stranding the queued
@@ -1506,7 +1507,7 @@ void ControllerSimple::send_next_descriptor_read(int64_t now_ns)
     // fine at GALAXY scale (~1k descriptors) but makes a jumbo entity
     // (55k+ CONTROLs on the nadia-CP proxy) take tens of minutes; keeping
     // the window full turns that into a couple of minutes.
-    while (service_->aem_inflight_count() < atdecc::AemControllerContext::MAX_INFLIGHT) {
+    while (service_->aem_inflight_count() < BACKGROUND_INFLIGHT) {
         if (descriptor_read_queue_.empty()) {
             return;
         }
@@ -1533,7 +1534,7 @@ void ControllerSimple::send_next_descriptor_read(int64_t now_ns)
 void ControllerSimple::send_next_stream_format_query(int64_t now_ns)
 {
     // Throttle against AEM inflight tracker — see send_next_descriptor_read.
-    if (service_->aem_inflight_count() >= atdecc::AemControllerContext::MAX_INFLIGHT) {
+    if (service_->aem_inflight_count() >= BACKGROUND_INFLIGHT) {
         return;
     }
     if (stream_format_queries_.empty()) {

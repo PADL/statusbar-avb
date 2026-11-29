@@ -52,6 +52,14 @@ class ControllerSimple : public net::Pollable
     /// one response callback.
     static constexpr size_t MAX_DESCRIPTORS_PER_CONFIGURATION = 100'000;
 
+    /// The slots of the AEM inflight table kept free for a command a user asks for. Descriptor
+    /// reads and stream format queries, which the controller sends on its own, fill the others.
+    /// Without them a command sent while entities are still being read finds the table full and
+    /// is not sent: on a network of a dozen entities that is every command, for minutes.
+    static constexpr size_t COMMAND_HEADROOM = 2;
+    /// The most AEM commands in flight at which the controller still sends one of its own.
+    static constexpr size_t BACKGROUND_INFLIGHT = atdecc::AemControllerContext::MAX_INFLIGHT - COMMAND_HEADROOM;
+
     /// A pending GET_STREAM_FORMAT query tracked for retry
     struct PendingStreamFormatQuery
     {
