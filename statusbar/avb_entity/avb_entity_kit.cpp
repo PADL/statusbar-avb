@@ -2342,6 +2342,11 @@ auto AvbEntityKit::read_upstream_max_transit_time(uint16_t const stream_index) -
     return ask_transit_time(stream_index, false);
 }
 
+auto AvbEntityKit::upstream_transit_source_for(uint16_t const stream_index) const -> std::optional<TalkerTransitTimes::Source>
+{
+    return transit_times_ != nullptr ? transit_times_->source_for(stream_index) : std::nullopt;
+}
+
 void AvbEntityKit::wire_milan_listener_connections(nanoavb::NanoAvbMilanAcmpListener& listener)
 {
     // A sink that settles reserves and listens (5.5.3.6.18 step 4), its VID joined (Milan v1.2
