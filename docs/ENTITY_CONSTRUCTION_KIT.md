@@ -783,6 +783,7 @@ different programs on one machine never share a file
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/maap-range
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/stream-formats
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/talker-advertises
+/var/lib/statusbar-avb/2ccf67fffe0a0b0c/user-names
 ```
 
 | File | Written | By default |
@@ -793,6 +794,31 @@ different programs on one machine never share a file
 | `maap-range` | the MAAP block the entity defended, probed first at the next start | wherever the addresses come from MAAP: `stream.address_mode = "maap"` under either profile, and the Milan profile when the key is left empty |
 | `stream-formats` | the current format of each stream input (Milan v1.3 5.3.8.1), one line per input | under either profile, from the first time a controller changes a format; an entity nobody has set a format on has no such file |
 | `talker-advertises` | the Talker Advertise of each stream output as it was last handed to MSRP, without its latency, one line per output (below) | under either profile, about a second after the stream addresses are final |
+| `user-names` | the group name and the object names a controller set with SET_NAME (Milan v1.3 5.3.13), as hex: one line for the group name, one per renamed object | under either profile, from the first time a controller sets one of them; a name set back to empty is the model's again and loses its line |
+
+### The names a controller sets
+
+Milan v1.3 5.3.13 lists the names a device keeps for its user: the
+entity_name and group_name of the ENTITY descriptor, and the object_name
+of each CONFIGURATION, AUDIO_UNIT, STREAM_INPUT, STREAM_OUTPUT,
+AVB_INTERFACE, CLOCK_SOURCE, AUDIO_CLUSTER, CLOCK_DOMAIN, "IDENTIFY"
+CONTROL, TIMING, PTP_INSTANCE and PTP_PORT descriptor. All of them "shall
+be modifiable by the user" and saved.
+
+The kit turns the list on in the descriptor storage handler at each start
+(`DescriptorStorageHandler::manage_user_names()`), under either profile.
+From then on SET_NAME and GET_NAME answer for each of those names that the
+model has, READ_DESCRIPTOR shows the name in force, and a SET_NAME with an
+empty name puts the model's own name back. The object names of every
+CONTROL are covered, the identify control's among them. Each accepted
+change is saved: the entity name in `entity-name`, the others in
+`user-names`, and both are in force again at the next start. A saved name
+of an object the model no longer has is dropped, and a status line counts
+them. A file that cannot be read is said so in the log and leaves the
+model's names.
+
+An entity that serves names through its own handler keeps doing so: the
+kit only asks the handler it was given.
 
 ### A stream output held back after a restart
 

@@ -1316,20 +1316,71 @@ void AvbEntityKit::restore_control_state(TimePoint const now)
 void AvbEntityKit::restore_saved_state(TimePoint const now)
 {
     restore_entity_name();
+    restore_user_names();
     restore_clock_sources();
     restore_talker_holds(now);
 }
 
 auto AvbEntityKit::entity_name_file(bool const make) -> std::string
 {
+    return state_kind_file(entity_state_file::ENTITY_NAME, make);
+}
+
+auto AvbEntityKit::state_kind_file(std::string_view const kind, bool const make) -> std::string
+{
     if (make) {
-        return state_file(std::string{}, entity_state_file::ENTITY_NAME, true);
+        return state_file(std::string{}, kind, true);
     }
     if (config_.state_dir.empty()) {
         return {};
     }
     auto const dir = entity_state_dir_path(config_.state_dir, host_.components().acmp_listener.entity_id());
-    return entity_state_file_path(dir, entity_state_file::ENTITY_NAME);
+    return entity_state_file_path(dir, kind);
+}
+
+void AvbEntityKit::restore_user_names()
+{
+    // Milan v1.3 5.3.13: the names "shall be modifiable by the user", and "the PAAD-AE shall save
+    // them in a non-volatile memory and restore them after a power cycle".
+    storage_handler_.manage_user_names();
+    storage_handler_.set_on_names_changed([this] { save_user_names(); });
+    auto const path = state_kind_file(entity_state_file::USER_NAMES, false);
+    auto const saved = path.empty() ? success(SavedUserNames{}) : load_user_names(path);
+    if (!saved) {
+        host_.ctl_log().error("state: the saved names could not be read (error {}); the model's are used", saved.error().value());
+        return;
+    }
+    apply_user_names(*saved);
+}
+
+void AvbEntityKit::apply_user_names(SavedUserNames const& saved)
+{
+    if (saved.group.has_value()) {
+        storage_handler_.restore_group_name(*saved.group);
+    }
+    size_t gone = 0;
+    for (auto const& object : saved.objects) {
+        gone += storage_handler_.restore_object_name(object.descriptor_type, object.descriptor_index, object.name) ? 0U : 1U;
+    }
+    if (gone != 0) {
+        host_.ctl_log().status("state: {} saved names are of objects the model no longer has", gone);
+    }
+}
+
+void AvbEntityKit::save_user_names()
+{
+    auto const path = state_kind_file(entity_state_file::USER_NAMES, true);
+    if (path.empty()) {
+        return;
+    }
+    SavedUserNames names{.group = storage_handler_.group_name_override()};
+    for (auto const& object : storage_handler_.object_name_overrides()) {
+        names.objects.push_back(
+            {.descriptor_type = object.descriptor_type, .descriptor_index = object.descriptor_index, .name = object.name});
+    }
+    if (auto const saved = avb_entity::save_user_names(path, names); !saved) {
+        host_.ctl_log().error("state: the names were not saved (error {})", saved.error().value());
+    }
 }
 
 auto AvbEntityKit::save_entity_name(atdecc::aem::AtdeccString const& name) -> uint8_t

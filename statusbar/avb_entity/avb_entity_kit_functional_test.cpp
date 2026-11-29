@@ -3165,13 +3165,27 @@ auto text_of(std::filesystem::path const& file) -> std::string
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
-/// SET_NAME (or GET_NAME, with no @p name) of the entity name, as a controller sends it: the
-/// status and the name in the answer.
-auto entity_name_command(KitUnderTest& kit, std::optional<std::string_view> const name = std::nullopt)
+/// One name of a descriptor: its type, its index and the name's index in it.
+struct NameOf
+{
+    uint16_t type{atdecc::aem::DESCRIPTOR_ENTITY};
+    uint16_t index{0};
+    uint16_t name_index{0};
+};
+
+/// SET_NAME (or GET_NAME, with no @p name) of @p which, as a controller sends it: the status and
+/// the name in the answer.
+auto name_command(KitUnderTest& kit, NameOf const which, std::optional<std::string_view> const name = std::nullopt)
     -> std::pair<uint8_t, std::string>
 {
-    // descriptor_type ENTITY, descriptor_index 0, name_index 0, configuration_index 0, then the name.
-    std::array<uint8_t, 8 + atdecc::aem::AtdeccString::LENGTH> body{};
+    // descriptor_type, descriptor_index, name_index, configuration_index 0, then the name.
+    std::array<uint8_t, 8 + atdecc::aem::AtdeccString::LENGTH> body{
+        static_cast<uint8_t>(which.type >> 8U),
+        static_cast<uint8_t>(which.type),
+        static_cast<uint8_t>(which.index >> 8U),
+        static_cast<uint8_t>(which.index),
+        0,
+        static_cast<uint8_t>(which.name_index)};
     atdecc::aem::AtdeccString const sent{name.value_or(std::string_view{})};
     std::ranges::copy(sent.value, body.begin() + 8);
     std::span<uint8_t const> const payload{body.data(), name.has_value() ? body.size() : size_t{8}};
@@ -3187,7 +3201,181 @@ auto entity_name_command(KitUnderTest& kit, std::optional<std::string_view> cons
     return {r.status, std::string{reinterpret_cast<char const*>(answered.value.data()), answered.length()}};
 }
 
+/// The same for the entity name.
+auto entity_name_command(KitUnderTest& kit, std::optional<std::string_view> const name = std::nullopt)
+    -> std::pair<uint8_t, std::string>
+{
+    return name_command(kit, NameOf{}, name);
+}
+
+/// The object_name READ_DESCRIPTOR shows for descriptor @p index of @p type; empty when it is not read.
+auto read_object_name(KitUnderTest& kit, uint16_t const type, uint16_t const index) -> std::string
+{
+    std::array<uint8_t, 8> const asked{
+        0,
+        0,
+        0,
+        0,
+        static_cast<uint8_t>(type >> 8U),
+        static_cast<uint8_t>(type),
+        static_cast<uint8_t>(index >> 8U),
+        static_cast<uint8_t>(index)};
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + asked.size()));
+    header.controller_entity_id = CONTROLLER_ID;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const r = kit->host().components().aem_handler.handle_command(header, asked, out);
+    // The answer: configuration_index, reserved, then the descriptor, whose object_name is 4 octets in.
+    atdecc::aem::AtdeccString name{};
+    std::copy_n(out.begin() + 8, atdecc::aem::AtdeccString::LENGTH, name.value.begin());
+    bool const read = r.status == atdecc::AEM_STATUS_SUCCESS;
+    return read ? std::string{reinterpret_cast<char const*>(name.value.data()), name.length()} : std::string{};
+}
+
+/// The group_name READ_DESCRIPTOR shows in the ENTITY descriptor.
+auto read_group_name(KitUnderTest& kit) -> std::string
+{
+    std::array<uint8_t, 8> const asked{};  // configuration 0, ENTITY 0
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + asked.size()));
+    header.controller_entity_id = CONTROLLER_ID;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    (void)kit->host().components().aem_handler.handle_command(header, asked, out);
+    atdecc::aem::DescriptorEntity entity{};
+    span_load(entity, std::span<uint8_t const>{out}.subspan(4));
+    return std::string{reinterpret_cast<char const*>(entity.group_name.value.data()), entity.group_name.length()};
+}
+
+/// The file a kit of crf_generator_config() saves its group name and object names in.
+auto user_names_file_of(OwnStateDir const& dir) -> std::filesystem::path
+{
+    return dir.state / entity_state_dir_name(crf_generator_config().entity_id) / entity_state_file::USER_NAMES;
+}
+
+constexpr NameOf GROUP_NAME{.name_index = 1};
+
 }  // namespace
+
+//
+// The other names of Milan v1.3 5.3.13: the group name and the object names
+//
+
+TEST(avb_entity_kit_user_names, each_kind_of_object_the_model_has_takes_a_name_and_read_descriptor_shows_it)
+{
+    using namespace atdecc::aem;
+    KitUnderTest kit{crf_generator_config()};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    int named = 0;
+    for (uint16_t const type :
+         {DESCRIPTOR_CONFIGURATION,
+          DESCRIPTOR_AUDIO_UNIT,
+          DESCRIPTOR_STREAM_INPUT,
+          DESCRIPTOR_STREAM_OUTPUT,
+          DESCRIPTOR_AVB_INTERFACE,
+          DESCRIPTOR_CLOCK_SOURCE,
+          DESCRIPTOR_AUDIO_CLUSTER,
+          DESCRIPTOR_CLOCK_DOMAIN,
+          DESCRIPTOR_CONTROL,
+          DESCRIPTOR_TIMING,
+          DESCRIPTOR_PTP_INSTANCE,
+          DESCRIPTOR_PTP_PORT}) {
+        NameOf const object{.type = type};
+        if (name_command(kit, object).first != atdecc::AEM_STATUS_SUCCESS) {
+            continue;  // the model has no such descriptor
+        }
+        std::string const name = "Object " + std::to_string(type);
+        EXPECT_EQ(name_command(kit, object, name).first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(name_command(kit, object).second, name);
+        EXPECT_EQ(read_object_name(kit, type, 0), name);
+        ++named;
+    }
+    // The CRF generator's model has nine of the twelve kinds: no audio unit, stream input or audio cluster.
+    EXPECT_EQ(named, 9);
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+
+    // The tone generator's model has those three.
+    KitUnderTest tone{make_config(2, "milan13")};
+    EXPECT_TRUE(tone.start(CLOCK_TEST_START));
+    for (uint16_t const type : {DESCRIPTOR_AUDIO_UNIT, DESCRIPTOR_STREAM_INPUT, DESCRIPTOR_AUDIO_CLUSTER}) {
+        EXPECT_EQ(name_command(tone, NameOf{.type = type}, "Renamed").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(read_object_name(tone, type, 0), std::string{"Renamed"});
+    }
+    EXPECT_TRUE(tone.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_user_names, the_group_name_and_object_names_are_saved_and_in_force_again_after_a_restart)
+{
+    using namespace atdecc::aem;
+    OwnStateDir const dir;
+    NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
+    NameOf const domain{.type = DESCRIPTOR_CLOCK_DOMAIN};
+    std::string authored_output;
+    std::string authored_group;
+    {
+        KitUnderTest kit{crf_generator_config(dir.state.string())};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        authored_output = name_command(kit, output).second;
+        authored_group = name_command(kit, GROUP_NAME).second;
+        EXPECT_FALSE(std::filesystem::exists(user_names_file_of(dir)));  // nothing renamed, nothing kept
+        EXPECT_EQ(name_command(kit, GROUP_NAME, "Band").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(name_command(kit, output, "Clock out").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(name_command(kit, domain, "House").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(
+            text_of(user_names_file_of(dir)),
+            std::string{"statusbar-user-names v1\ngroup 42616e64\nobject 6 0 436c6f636b206f7574\nobject 36 0 486f757365\n"});
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    KitUnderTest again{crf_generator_config(dir.state.string())};
+    EXPECT_TRUE(again.start(CLOCK_TEST_START));
+    EXPECT_EQ(name_command(again, GROUP_NAME).second, std::string{"Band"});
+    EXPECT_EQ(read_group_name(again), std::string{"Band"});
+    EXPECT_EQ(name_command(again, output).second, std::string{"Clock out"});
+    EXPECT_EQ(read_object_name(again, DESCRIPTOR_STREAM_OUTPUT, 0), std::string{"Clock out"});
+    EXPECT_EQ(name_command(again, domain).second, std::string{"House"});
+
+    // An empty name is the authored one again, and its line goes.
+    EXPECT_EQ(name_command(again, output, "").first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(name_command(again, output).second, authored_output);
+    EXPECT_EQ(name_command(again, GROUP_NAME, "").first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(name_command(again, GROUP_NAME).second, authored_group);
+    EXPECT_EQ(read_group_name(again), authored_group);
+    EXPECT_EQ(text_of(user_names_file_of(dir)), std::string{"statusbar-user-names v1\nobject 36 0 486f757365\n"});
+    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_user_names, a_name_that_is_none_of_the_list_is_still_refused)
+{
+    using namespace atdecc::aem;
+    KitUnderTest kit{crf_generator_config()};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    // A second name of a stream output, a third of the entity, a stream output the model has not.
+    EXPECT_NE(name_command(kit, NameOf{.type = DESCRIPTOR_STREAM_OUTPUT, .name_index = 1}, "x").first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_NE(name_command(kit, NameOf{.name_index = 2}, "x").first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_NE(name_command(kit, NameOf{.type = DESCRIPTOR_STREAM_OUTPUT, .index = 99}, "x").first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_user_names, a_saved_file_that_cannot_be_read_or_names_objects_now_gone_leaves_the_models_names)
+{
+    using namespace atdecc::aem;
+    NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
+    KitUnderTest plain{crf_generator_config()};
+    EXPECT_TRUE(plain.start(CLOCK_TEST_START));
+    std::string const authored = name_command(plain, output).second;
+    EXPECT_TRUE(plain.stop(CLOCK_TEST_START));
+    for (std::string_view const text : {"not the file\n", "statusbar-user-names v1\nobject 6 99 4141\nobject 77 0 4141\n"}) {
+        OwnStateDir const dir;
+        std::filesystem::create_directories(user_names_file_of(dir).parent_path());
+        std::ofstream{user_names_file_of(dir), std::ios::binary} << text;
+        KitUnderTest kit{crf_generator_config(dir.state.string())};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_EQ(name_command(kit, output).second, authored);
+        // The entity still takes a name, and saves what is in force over what was there.
+        EXPECT_EQ(name_command(kit, output, "Pit").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(text_of(user_names_file_of(dir)), std::string{"statusbar-user-names v1\nobject 6 0 506974\n"});
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+}
 
 TEST(avb_entity_kit_entity_name, a_name_a_controller_sets_is_saved_and_the_entitys_again_after_a_restart)
 {

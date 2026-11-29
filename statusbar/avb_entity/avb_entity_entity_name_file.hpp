@@ -93,6 +93,16 @@ inline constexpr std::string_view NAME_WORD = "name";
     return (spaced || line.empty()) ? name_from_hex(line.substr(spaced ? 1 : 0)) : std::nullopt;
 }
 
+/// The octets of @p name onto @p out as hex digits, its padding left off.
+inline void append_hex(std::string& out, atdecc::aem::AtdeccString const& name)
+{
+    for (size_t i = 0; i < name.length(); ++i) {
+        char pair[4];
+        listener_bindings_detail::append_line(
+            out, pair, std::snprintf(pair, sizeof(pair), "%02x", static_cast<unsigned>(name.value[i])));
+    }
+}
+
 }  // namespace entity_name_detail
 
 /// Serialize @p name to the form of the file.
@@ -100,11 +110,7 @@ inline constexpr std::string_view NAME_WORD = "name";
 {
     std::string out{ENTITY_NAME_MAGIC};
     out.append("\nname ");
-    for (size_t i = 0; i < name.length(); ++i) {
-        char pair[4];
-        listener_bindings_detail::append_line(
-            out, pair, std::snprintf(pair, sizeof(pair), "%02x", static_cast<unsigned>(name.value[i])));
-    }
+    entity_name_detail::append_hex(out, name);
     out.push_back('\n');
     return out;
 }

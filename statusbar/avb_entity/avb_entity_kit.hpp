@@ -42,6 +42,7 @@
 #include "statusbar/avb_entity/avb_entity_talker_advertises.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_gate.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
+#include "statusbar/avb_entity/avb_entity_user_names_file.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_descriptor_storage_handler.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
@@ -590,6 +591,20 @@ class AvbEntityKit
     /// At a start: every later SET_NAME of the entity name is saved, and the name saved before
     /// the last stop, if any, is the entity's again.
     void restore_entity_name();
+    /// The file of kind @p kind (entity_state_file) in the entity's state directory, empty when
+    /// the machine has none. To save, @p make the entity's own directory when it is not there;
+    /// to load, only name the file.
+    [[nodiscard]] auto state_kind_file(std::string_view kind, bool make) -> std::string;
+
+    // --- The group name and the object names a controller set (Milan v1.3 5.3.13) ---
+    /// At a start: the names of 5.3.13 can be set with SET_NAME from here on, each change is
+    /// saved, and the names saved before the last stop are in force again.
+    void restore_user_names();
+    /// @p saved put back into the descriptors; a status line counts the names of objects the
+    /// model no longer has.
+    void apply_user_names(SavedUserNames const& saved);
+    /// The group name and every object name that is not the authored one, written to the file.
+    void save_user_names();
 
     // --- The Talker Advertises of the last run (IEEE 802.1Q 35.2.2.8) -------
     /// The file the stream outputs' declared Talker Advertises are kept in, empty when the machine

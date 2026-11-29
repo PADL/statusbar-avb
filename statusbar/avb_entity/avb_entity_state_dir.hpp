@@ -47,6 +47,9 @@ inline constexpr std::string_view STREAM_FORMATS{"stream-formats"};
 /// The Talker Advertise each stream output last declared (IEEE 802.1Q 35.2.2.8), in the form
 /// avb_entity_talker_advertises.hpp reads.
 inline constexpr std::string_view TALKER_ADVERTISES{"talker-advertises"};
+/// The group name and the object names a controller set (Milan v1.3 5.3.13), in the form
+/// avb_entity_user_names_file.hpp reads.
+inline constexpr std::string_view USER_NAMES{"user-names"};
 }  // namespace entity_state_file
 
 /// The name of an entity's own directory: its entity ID as sixteen lowercase hex digits.

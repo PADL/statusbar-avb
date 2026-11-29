@@ -125,6 +125,9 @@ class DescriptorStorageHandler : public AemEntityHandler
         if (manage_entity_name_) {
             desc.entity_name = entity_name_;
         }
+        if (group_name_.has_value()) {
+            desc.group_name = *group_name_;
+        }
         desc.entity_capabilities.set_flag(added_entity_capabilities_);
         return true;
     }
@@ -176,6 +179,55 @@ class DescriptorStorageHandler : public AemEntityHandler
 
     void manage_object_names() noexcept { manage_object_names_ = true; }
 
+    // ---- User names (Milan v1.3 5.3.13) -----------------------------------
+    //
+    // Opt-in as well: call manage_user_names(), and this handler serves
+    // GET_NAME and applies SET_NAME for the names Milan v1.3 5.3.13 lists
+    // beside the entity name: the ENTITY's group_name (name_index 1), and the
+    // object_name (name_index 0) of each CONFIGURATION, AUDIO_UNIT,
+    // STREAM_INPUT, STREAM_OUTPUT, AVB_INTERFACE, CLOCK_SOURCE, AUDIO_CLUSTER,
+    // CLOCK_DOMAIN, CONTROL, TIMING, PTP_INSTANCE and PTP_PORT descriptor.
+    // READ_DESCRIPTOR reflects them. They live in RAM beside the widget
+    // names above: set_on_names_changed() tells the owner of each change, so
+    // that it can save them ("The PAAD-AE shall save them in a non-volatile
+    // memory"), and restore_group_name() and restore_object_name() put saved
+    // ones back at a start. SET_NAME with an empty name clears back to the
+    // authored name.
+
+    void manage_user_names() noexcept { manage_user_names_ = true; }
+
+    /// One object whose name is not the authored one.
+    struct ObjectNameState
+    {
+        uint16_t descriptor_type{0};
+        uint16_t descriptor_index{0};
+        AtdeccString name{};
+    };
+
+    /// Called after a SET_NAME changed the group name or an object name. A later install
+    /// replaces an earlier one. Reactor thread.
+    void set_on_names_changed(statusbar::sg14::inplace_function<void(), 64> fn) { on_names_changed_ = std::move(fn); }
+
+    /// Every object name that is not the authored one, in no order.
+    [[nodiscard]] auto object_name_overrides() const noexcept -> std::span<ObjectNameState const>
+    {
+        return {object_names_.data(), object_names_.size()};
+    }
+
+    /// The group name a SET_NAME gave; unset while it is the authored one.
+    [[nodiscard]] auto group_name_override() const noexcept -> std::optional<AtdeccString> const& { return group_name_; }
+
+    /// A saved group name back in force: no change is told.
+    void restore_group_name(AtdeccString const& name) { group_name_ = name; }
+
+    /// A saved object name back in force, no change told. False, and nothing done, for an object
+    /// whose name this handler does not manage or the model no longer has.
+    auto restore_object_name(uint16_t const descriptor_type, uint16_t const descriptor_index, AtdeccString const& name) -> bool
+    {
+        DescriptorRef const ref{.configuration_index = 0, .descriptor_type = descriptor_type, .descriptor_index = descriptor_index};
+        return manages_object_name_field(ref, 0) && apply_object_name_override(ref, name) == atdecc::AEM_STATUS_SUCCESS;
+    }
+
     /// The RAM override for (type, index), or nullptr when unset.
     [[nodiscard]] auto object_name_override(uint16_t const descriptor_type, uint16_t const descriptor_index) const noexcept
         -> AtdeccString const*
@@ -192,6 +244,9 @@ class DescriptorStorageHandler : public AemEntityHandler
     {
         if (manages_entity_name_field(id.ref, name_index)) {
             return entity_name_;
+        }
+        if (manages_group_name_field(id.ref, name_index)) {
+            return group_name();
         }
         if (manages_object_name_field(id.ref, name_index)) {
             if (auto const* over = object_name_override(id.ref.descriptor_type, id.ref.descriptor_index)) {
@@ -211,8 +266,12 @@ class DescriptorStorageHandler : public AemEntityHandler
             }
             return status;
         }
+        if (manages_group_name_field(id.ref, name_index)) {
+            group_name_ = name.length() != 0 ? std::optional{name} : std::nullopt;  // an empty name: the authored one
+            return told_names_changed(atdecc::AEM_STATUS_SUCCESS);
+        }
         if (manages_object_name_field(id.ref, name_index)) {
-            return apply_object_name_override(id.ref, name);
+            return told_names_changed(apply_object_name_override(id.ref, name));
         }
         return atdecc::AEM_STATUS_NOT_IMPLEMENTED;
     }
@@ -1729,7 +1788,57 @@ class DescriptorStorageHandler : public AemEntityHandler
             return false;
         }
         span_load_padded(desc, *blob);
+        // READ_DESCRIPTOR agrees with SET_NAME for every descriptor that has an object_name.
+        if constexpr (requires { apply_object_name(ref, desc.object_name); }) {
+            apply_object_name(ref, desc.object_name);
+        }
         return true;
+    }
+
+    /// True if @p ref names the ENTITY's group_name (descriptor_index 0, name_index 1) and the
+    /// user names are managed.
+    [[nodiscard]] auto manages_group_name_field(DescriptorRef const ref, uint16_t const name_index) const noexcept -> bool
+    {
+        return manage_user_names_ && ref.descriptor_type == atdecc::aem::DESCRIPTOR_ENTITY && ref.descriptor_index == 0 &&
+            name_index == 1;
+    }
+
+    /// The group name in force: the one a SET_NAME gave, else the authored one.
+    [[nodiscard]] auto group_name() const noexcept -> std::optional<AtdeccString>
+    {
+        DescriptorEntity entity{};
+        if (group_name_.has_value() || !load(DescriptorRef{.descriptor_type = atdecc::aem::DESCRIPTOR_ENTITY}, entity)) {
+            return group_name_;
+        }
+        return entity.group_name;
+    }
+
+    /// @p status of a name change, the owner told when it took.
+    auto told_names_changed(uint8_t const status) -> uint8_t
+    {
+        if (status == atdecc::AEM_STATUS_SUCCESS && on_names_changed_) {
+            on_names_changed_();
+        }
+        return status;
+    }
+
+    /// The descriptor types Milan v1.3 5.3.13 lists an object_name of.
+    [[nodiscard]] static constexpr auto user_named(uint16_t const descriptor_type) noexcept -> bool
+    {
+        constexpr std::array<uint16_t, 12> TYPES{
+            atdecc::aem::DESCRIPTOR_CONFIGURATION,
+            atdecc::aem::DESCRIPTOR_AUDIO_UNIT,
+            atdecc::aem::DESCRIPTOR_STREAM_INPUT,
+            atdecc::aem::DESCRIPTOR_STREAM_OUTPUT,
+            atdecc::aem::DESCRIPTOR_AVB_INTERFACE,
+            atdecc::aem::DESCRIPTOR_CLOCK_SOURCE,
+            atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER,
+            atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN,
+            atdecc::aem::DESCRIPTOR_CONTROL,
+            atdecc::aem::DESCRIPTOR_TIMING,
+            atdecc::aem::DESCRIPTOR_PTP_INSTANCE,
+            atdecc::aem::DESCRIPTOR_PTP_PORT};
+        return std::ranges::find(TYPES, descriptor_type) != TYPES.end();
     }
 
     /// True if @p ref names the entity's single entity_name (ENTITY descriptor,
@@ -1755,7 +1864,9 @@ class DescriptorStorageHandler : public AemEntityHandler
     /// actually exists in storage.
     [[nodiscard]] auto manages_object_name_field(DescriptorRef const ref, uint16_t const name_index) const noexcept -> bool
     {
-        return manage_object_names_ && name_index == 0 && object_name_renameable(ref.descriptor_type) &&
+        bool const managed = (manage_object_names_ && object_name_renameable(ref.descriptor_type)) ||
+            (manage_user_names_ && user_named(ref.descriptor_type));
+        return managed && name_index == 0 &&
             storage_.get_descriptor(ref.configuration_index, ref.descriptor_type, ref.descriptor_index).has_value();
     }
 
@@ -1804,12 +1915,6 @@ class DescriptorStorageHandler : public AemEntityHandler
         return atdecc::AEM_STATUS_SUCCESS;
     }
 
-    struct ObjectNameState
-    {
-        uint16_t descriptor_type{0};
-        uint16_t descriptor_index{0};
-        AtdeccString name{};
-    };
     // GALAXY-816-scale rename surface: 1021 CONTROLs + 8 selectors + 4
     // matrices + 36 blocks, with headroom. ~74 KB when every slot is used.
     static constexpr size_t MAX_OBJECT_NAMES = 1088;
@@ -1818,6 +1923,9 @@ class DescriptorStorageHandler : public AemEntityHandler
     AtdeccString entity_name_{};
     bool manage_entity_name_{false};
     bool manage_object_names_{false};
+    bool manage_user_names_{false};
+    std::optional<AtdeccString> group_name_{};
+    statusbar::sg14::inplace_function<void(), 64> on_names_changed_{};
     uint32_t added_entity_capabilities_{0};
     statusbar::sg14::inplace_vector<ObjectNameState, MAX_OBJECT_NAMES> object_names_;
     statusbar::sg14::inplace_function<uint8_t(AtdeccString const&), 64> on_entity_name_changed_{};
