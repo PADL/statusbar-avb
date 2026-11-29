@@ -325,6 +325,14 @@ class AvbEntityKit
     /// an index that is no talker stream's. Reactor thread.
     [[nodiscard]] auto presentation_offset_ns(uint16_t idx) const noexcept -> uint32_t;
 
+    // --- Talker processing latency (Milan v1.3 Section 3; IEEE 802.1Q-2022 Clause 35.2.2.8.6) ---
+    /// Talker stream @p idx's own latency from its Ingress Time Reference Plane to the MAC, ns: what its Talker
+    /// attribute declares as AccumulatedLatency and its GET_STREAM_INFO reports. Static: set before start(), while no
+    /// stream is handed to MSRP; after, refused (operation_not_permitted), raise or lower. Unset: 0. Reactor thread.
+    [[nodiscard]] auto set_talker_processing_latency(uint16_t idx, uint32_t latency_ns) -> Status;
+    /// What set_talker_processing_latency() set for talker stream @p idx (nullopt: unset, or no talker stream).
+    [[nodiscard]] auto talker_processing_latency(uint16_t idx) const noexcept -> std::optional<uint32_t>;
+
     // --- Sampling rate (IEEE 1722.1-2021 Clause 7.4.21) -------------------------
     /// A stream a SET_SAMPLING_RATE re-times: its descriptor, and its format before and after.
     struct RetimedFormat
@@ -839,6 +847,7 @@ class AvbEntityKit
     /// Each talker stream's presentation offset a controller set (reactor thread); unset,
     /// the configured one.
     std::array<std::optional<uint32_t>, MAX_ENTITY_STREAMS> presentation_offsets_{};
+    std::array<std::optional<uint32_t>, MAX_ENTITY_STREAMS> processing_latencies_{};  ///< set_talker_processing_latency()
     PresentationOffsetFn on_presentation_offset_changed_{};
     UnitRateFn on_unit_rate_changed_{};
     /// The streams a SET_SAMPLING_RATE re-timed, notified after its response.

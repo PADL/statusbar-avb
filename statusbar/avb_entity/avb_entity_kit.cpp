@@ -1046,11 +1046,31 @@ auto AvbEntityKit::presentation_offset_ns(uint16_t const idx) const noexcept -> 
     return presentation_offsets_[idx].value_or(static_cast<uint32_t>(configured));
 }
 
+auto AvbEntityKit::set_talker_processing_latency(uint16_t const idx, uint32_t const latency_ns) -> Status
+{
+    auto const* const spec = std::ranges::find(talker_specs_, idx, &StreamSpec::index);
+    if (spec == talker_specs_.end()) {
+        return failure(std::errc::invalid_argument);
+    }
+    if (talker_streams_handed_) {
+        return failure(std::errc::operation_not_permitted);  // static: MSRP has the stream as it is declared
+    }
+    processing_latencies_[idx] = latency_ns;
+    return success();
+}
+
+auto AvbEntityKit::talker_processing_latency(uint16_t const idx) const noexcept -> std::optional<uint32_t>
+{
+    return is_talker_index(idx) ? processing_latencies_[idx] : std::nullopt;
+}
+
 auto AvbEntityKit::stream_info(uint16_t const type, uint16_t const index, atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
     bool filled = false;
     if (type == DESCRIPTOR_STREAM_OUTPUT) {
-        filled = fill_talker_stream_info(host_, index, presentation_offset_ns(index), talker_->stream_stopped(index), out);
+        // msrp_accumulated_latency: the AccumulatedLatency declared once the owner gives one, else the presentation offset.
+        uint64_t const latency = talker_processing_latency(index).value_or(presentation_offset_ns(index));
+        filled = fill_talker_stream_info(host_, index, latency, talker_->stream_stopped(index), out);
     } else if (type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
         filled = fill_listener_stream_info(host_, index, listener_->stream_stopped(index), milan_sink_stream_info(index), out);
     }
@@ -1803,7 +1823,7 @@ auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb
     // byte math to keep in step with the model. Milan v1.3 Table 4.4 sizes
     // the frame exactly; classic keeps one sample of headroom.
     info.max_frame_size = milan_profile() ? milan_srp_max_frame_size(spec.format) : srp_max_frame_size(spec.format);
-    info.accumulated_latency = 0;
+    info.accumulated_latency = talker_processing_latency(spec.index).value_or(0);  // from its reference plane to the MAC
     return info;
 }
 

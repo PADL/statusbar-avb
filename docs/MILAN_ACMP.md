@@ -526,8 +526,9 @@ Left open:
 
 - GET_STREAM_INFO of a stream output has no Table 5.20 notification for
   the registration of its Listener attribute or the declaration of its
-  Talker attribute, and reports the presentation time offset as its
-  accumulated latency while the Talker attribute declares none (5.4.2.10.2
-  has the two the same).
+  Talker attribute, and, unless the owner gives a processing latency
+  (AvbEntityKit::set_talker_processing_latency()), reports the presentation
+  time offset as its accumulated latency while the Talker attribute
+  declares none (5.4.2.10.2 has the two the same).
 - A PROBE_TX_COMMAND is not checked against the interface it arrived on
   (5.5.4.1 step 2): the entity has one AVB interface.

@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
@@ -590,11 +591,17 @@ struct KitPair
     explicit KitPair(std::string_view const profile, std::string bindings_path = {})
         : KitPair{profile, make_io_config(LISTENER_ID, profile, std::move(bindings_path))}
     {}
-    /// The listener from @p listener_config, the talker a plain one of @p profile.
-    KitPair(std::string_view const profile, AvbEntityAudioIOConfig listener_config)
+    /// The listener from @p listener_config, the talker a plain one of @p profile, @p before_start done to both first.
+    KitPair(
+        std::string_view const profile,
+        AvbEntityAudioIOConfig listener_config,
+        std::function<void(KitUnderTest& listener, KitUnderTest& talker)> const& before_start = {})
         : listener{std::move(listener_config)}
         , talker{make_io_config(TALKER_ID, profile)}
     {
+        if (before_start) {
+            before_start(listener, talker);
+        }
         bring_up(listener);
         bring_up(talker);
         hook(listener, acmp_to_talker, msrp_to_talker);
@@ -2890,6 +2897,44 @@ TEST(avb_entity_kit_stream_info, a_milan_stream_input_reads_as_table_5_8_has_it_
     EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID);
     EXPECT_EQ(info.stream_id, Eui64{});
     EXPECT_EQ(info.msrp_accumulated_latency.get(), 0U);
+}
+
+// set_talker_processing_latency(), under either profile (classic declares at Ready, milan13 once probed): set before
+// start, the talker's Talker Advertise declares it as its AccumulatedLatency, which the listener's input reads once
+// registered, and the output's GET_STREAM_INFO reports it; after start a call is refused, a raise or a lower, and
+// changes nothing: the stream is never Talker Failed. Unset, 0 is declared and the presentation offset reported
+TEST(avb_entity_kit_stream_info, a_talker_s_processing_latency_is_set_before_start_and_never_after)
+{
+    for (std::string_view const profile : {"milan13", "classic"}) {
+        KitPair unset{profile};
+        StreamOf const plain{.kit = unset.talker, .index = AAF_STREAM, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
+        EXPECT_EQ(unset.talker->make_talker_srp_info(unset.talker.talker_specs()[AAF_STREAM]).accumulated_latency, 0U);
+        EXPECT_EQ(stream_info_of(plain).msrp_accumulated_latency.get(), unset.talker->presentation_offset_ns(AAF_STREAM));
+
+        KitPair pair{profile, make_io_config(LISTENER_ID, profile), [](KitUnderTest&, KitUnderTest& talker) {
+                         EXPECT_TRUE(talker->set_talker_processing_latency(AAF_STREAM, 257'000).has_value());
+                     }};
+        (void)aaf_input_of(pair);
+        StreamOf const output{.kit = pair.talker, .index = pair.source, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
+        EXPECT_EQ(stream_info_of(output).msrp_accumulated_latency.get(), 257'000U);
+        for (uint32_t const latency : {300'000U, 132'000U}) {
+            auto const refused = pair.talker->set_talker_processing_latency(pair.source, latency);
+            EXPECT_TRUE(!refused.has_value() && refused.error() == std::errc::operation_not_permitted);
+        }
+        pair.bind();
+        pair.run(4 * ROUNDS_PER_SECOND);
+        EXPECT_EQ(stream_info_of(output).msrp_accumulated_latency.get(), 257'000U);
+        auto const sid = pair.talker->make_talker_srp_info(pair.talker.talker_specs()[AAF_STREAM]).stream_id;
+        auto const* const declared = pair.talker->host().components().msrp_handler.get_talker_stream(sid);
+        EXPECT_TRUE(declared != nullptr && declared->state != nanoavb::TalkerReservationState::Failed);
+        EXPECT_EQ(declared != nullptr ? declared->accumulated_latency : 0U, 257'000U);
+        auto const registered = pair.listener->host().components().msrp_handler.registered_talker(sid);
+        if (profile == "milan13") {  // the bound Milan listener registers it: a Talker Advertise, never a Talker Failed
+            EXPECT_TRUE(registered.has_value() && !registered->failed && registered->accumulated_latency == 257'000U);
+        }
+        EXPECT_FALSE(registered.has_value() && registered->failed);
+        EXPECT_FALSE(pair.talker->set_talker_processing_latency(uint16_t{60}, 1).has_value());  // no such stream
+    }
 }
 
 TEST(avb_entity_kit_stream_info, each_change_of_a_milan_stream_input_is_told_once_at_the_end_of_its_cycle)

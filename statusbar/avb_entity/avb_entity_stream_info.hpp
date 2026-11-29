@@ -82,16 +82,17 @@ inline constexpr unsigned stream_output_signal_presence_32_59_bit = 22;
 }
 
 /// The identity fields a talker always knows: its stream_id, destination
-/// MAC and VLAN from the ACMP talker state, and the accumulated latency it
-/// advertises (the entity's presentation offset).
+/// MAC and VLAN from the ACMP talker state, and @p accumulated_latency_ns as
+/// its msrp_accumulated_latency (the AccumulatedLatency it declares, or the
+/// entity's presentation offset where it declares none).
 template <typename TalkerStream>
 inline void copy_talker_identity(
-    TalkerStream const& stream, uint64_t const presentation_offset_ns, atdecc::aem::AemStreamInfoPayload& out)
+    TalkerStream const& stream, uint64_t const accumulated_latency_ns, atdecc::aem::AemStreamInfoPayload& out)
 {
     out.stream_id = stream.stream_id;
     out.stream_dest_mac = stream.stream_dest_mac;
     out.stream_vlan_id = ieee::doublet_t{stream.stream_vlan_id};
-    out.msrp_accumulated_latency = ieee::quadlet_t{static_cast<uint32_t>(presentation_offset_ns)};
+    out.msrp_accumulated_latency = ieee::quadlet_t{static_cast<uint32_t>(accumulated_latency_ns)};
 }
 
 /// Fill the GET_STREAM_INFO response for a STREAM_OUTPUT (talker) index
@@ -104,7 +105,7 @@ inline void copy_talker_identity(
 [[nodiscard]] inline auto fill_talker_stream_info(
     AvbEntityHost const& host,
     uint16_t const descriptor_index,
-    uint64_t const presentation_offset_ns,
+    uint64_t const accumulated_latency_ns,
     bool const stopped,
     atdecc::aem::AemStreamInfoPayload& out) -> bool
 {
@@ -113,7 +114,7 @@ inline void copy_talker_identity(
         return false;
     }
     bool const format_valid = fill_stream_format(host, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, descriptor_index, out);
-    copy_talker_identity(*stream, presentation_offset_ns, out);
+    copy_talker_identity(*stream, accumulated_latency_ns, out);
     out.flags = ieee::quadlet_t{talker_stream_info_flags(host, descriptor_index, format_valid, stopped)};
     return true;
 }
