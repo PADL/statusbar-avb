@@ -1814,6 +1814,17 @@ void AvbEntityKit::notify_talker_addresses(bool const valid)
     }
 }
 
+void AvbEntityKit::hold_talker_declaration(uint16_t const idx, bool const held, TimePoint const now)
+{
+    auto const stream = is_talker_index(idx) ? host_.components().talker_stream(idx) : std::nullopt;
+    if (!stream.has_value()) {
+        return;
+    }
+    declaration_held_.set(idx, held);
+    host_.components().msrp_handler.set_talker_withheld(srp_stream_id(stream->stream_id), held, now);
+    notify_talker_stream_info(idx);
+}
+
 void AvbEntityKit::readvertise_talker(StreamSpec const& spec, TimePoint const now)
 {
     if (auto result = host_.components().msrp_handler.talker_advertise(make_talker_srp_info(spec), now); !result) {
@@ -1985,7 +1996,8 @@ auto AvbEntityKit::talker_dest_mac_valid(uint16_t const stream_index) const -> b
 {
     // As talker_addresses_valid(), for a stream that has an address: a kind with no static one has none.
     auto const stream = host_.components().talker_stream(stream_index);
-    return talker_addresses_valid() && stream.has_value() && stream->stream_dest_mac != ieee::Eui48{};
+    return talker_addresses_valid() && stream.has_value() && stream->stream_dest_mac != ieee::Eui48{} &&
+        !talker_declaration_held(stream_index);  // held back by its owner: no valid destination yet
 }
 
 auto AvbEntityKit::talker_registering_failed(uint16_t const stream_index) const -> bool

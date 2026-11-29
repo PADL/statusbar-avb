@@ -1135,6 +1135,33 @@ TEST(avb_entity_kit_acmp, a_milan_talker_without_a_valid_address_says_so_to_a_pr
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{7}}));
 }
 
+TEST(avb_entity_kit_acmp, a_milan_talker_held_back_says_so_to_a_probe_and_is_declared_once_let_go)
+{
+    // Its owner holds the stream (hold_talker_declaration): no valid destination meanwhile (4.3.3.1 condition 1),
+    // so a probe is told TALKER_DEST_MAC_FAIL (5.5.4.1 step 3) and nothing is declared; let go, the probe of the last
+    // 15 s declares it, and the listener's retry (5.5.3.6.18 step 3, 4 s on) is told SUCCESS.
+    KitUnderTest kit{make_config(2, "milan13")};
+    bring_up(kit);
+    std::vector<atdecc::AcmpCommandResponse> sent{};
+    kit->host().components().milan_acmp_talker->set_tx_response([&sent](atdecc::AcmpCommandResponse const& pdu) {
+        sent.push_back(pdu);
+        return true;
+    });
+    uint16_t const index = kit.talker_specs().front().index;
+    kit->hold_talker_declaration(index, true, TimePoint{std::chrono::seconds{3}});
+    EXPECT_TRUE(kit->talker_declaration_held(index));
+    probe_talker_stream(kit, index, TimePoint{std::chrono::seconds{4}});
+    EXPECT_EQ(sent.back().status(), atdecc::ACMP_STATUS_TALKER_DEST_MAC_FAIL);
+    EXPECT_FALSE(kit->talker_declared(index));
+    kit->hold_talker_declaration(index, false, TimePoint{std::chrono::seconds{5}});
+    EXPECT_TRUE(kit->talker_declared(index));
+    probe_talker_stream(kit, index, TimePoint{std::chrono::seconds{8}});
+    EXPECT_EQ(sent.back().status(), atdecc::ACMP_STATUS_SUCCESS);
+    kit->hold_talker_declaration(index, true, TimePoint{std::chrono::seconds{9}});  // declared, held again: withdrawn
+    EXPECT_FALSE(kit->talker_declared(index));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
 TEST(avb_entity_kit_acmp, a_milan_talker_stream_without_a_destination_says_so_to_a_probe)
 {
     // 5.5.4.1 step 3: a stream with no destination address (none configured for its kind) has no

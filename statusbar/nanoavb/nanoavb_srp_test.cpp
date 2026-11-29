@@ -2050,6 +2050,38 @@ constexpr int ROUNDS_PER_SECOND = 8;
 
 }  // namespace
 
+// A stream held back by its owner (set_talker_withheld) declares nothing although probed, and one declared is withdrawn;
+// let go within the probe's 15 s, it is declared at once
+TEST(nanoavb_srp_msrp, a_held_talker_declares_nothing_till_let_go)
+{
+    TalkerLink link{};
+    EXPECT_TRUE(link.talker.talker_advertise(link.info(), link.now).has_value());
+    link.talker.set_talker_withheld(link.sid, true, link.now);
+    link.talker.note_talker_probe(link.sid, link.now);
+    link.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_EQ(link.state(), TalkerReservationState::Waiting);
+    EXPECT_FALSE(link.registered());
+    EXPECT_TRUE(link.talker.talker_withheld(link.sid));
+    link.talker.set_talker_withheld(link.sid, false, link.now);
+    EXPECT_EQ(link.state(), TalkerReservationState::Advertising);
+    link.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(link.registered());
+    link.talker.set_talker_withheld(link.sid, true, link.now);  // declared, held again: withdrawn
+    EXPECT_EQ(link.state(), TalkerReservationState::Waiting);
+}
+
+// Where it does not wait for a listener, a held stream is declared only once let go too
+TEST(nanoavb_srp_msrp, a_held_talker_that_does_not_wait_for_a_listener_declares_once_let_go)
+{
+    TalkerLink link{};
+    link.talker.set_talker_waits_for_listener(false);
+    link.talker.set_talker_withheld(link.sid, true, link.now);
+    EXPECT_TRUE(link.talker.talker_advertise(link.info(), link.now).has_value());
+    EXPECT_EQ(link.state(), TalkerReservationState::Waiting);
+    link.talker.set_talker_withheld(link.sid, false, link.now);
+    EXPECT_EQ(link.state(), TalkerReservationState::Advertising);
+}
+
 // Handed a stream's parameters, the talker declares nothing: no listener has
 // asked. The bridge never learns of the stream, however long it waits.
 TEST(nanoavb_srp_msrp, a_talker_that_waits_for_a_listener_declares_nothing_unasked)
