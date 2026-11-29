@@ -226,8 +226,6 @@ auto append_scalars(std::string& out, PersistentState const& state) -> void
 {
     out += std::format("version = {}\n", PersistentState::VERSION);
     out += std::format("entity_model_id = {}\n", toml_hex(state.entity_model_id));
-    out += std::format("configured_entity_name = {}\n", toml_string(state.configured_entity_name));
-    out += std::format("configured_presentation_offset_ns = {}\n", state.configured_presentation_offset_ns);
     if (state.system_unique_id != 0) {
         out += std::format("system_unique_id = {}\n", toml_hex(state.system_unique_id));
     }
@@ -236,17 +234,9 @@ auto append_scalars(std::string& out, PersistentState const& state) -> void
     }
 }
 
-/// The [[name]], [[stream_format]], [[sampling_rate]], [[clock_source]] and [[presentation_offset]] tables
+/// The [[stream_format]], [[sampling_rate]] and [[clock_source]] tables
 auto append_descriptor_tables(std::string& out, PersistentState const& state) -> void
 {
-    for (auto const& name : state.names) {
-        out += std::format(
-            "\n[[name]]\ndescriptor_type = {}\ndescriptor_index = {}\nname_index = {}\nvalue = {}\n",
-            name.descriptor_type,
-            name.descriptor_index,
-            name.name_index,
-            toml_string(name.value));
-    }
     for (auto const& format : state.stream_formats) {
         out += std::format(
             "\n[[stream_format]]\ndescriptor_type = {}\ndescriptor_index = {}\nformat = {}\n",
@@ -259,9 +249,6 @@ auto append_descriptor_tables(std::string& out, PersistentState const& state) ->
     }
     for (auto const& source : state.clock_sources) {
         out += std::format("\n[[clock_source]]\nclock_domain = {}\nclock_source = {}\n", source.clock_domain, source.clock_source);
-    }
-    for (auto const& offset : state.presentation_offsets) {
-        out += std::format("\n[[presentation_offset]]\nstream_output = {}\nns = {}\n", offset.stream_output, offset.ns);
     }
 }
 
@@ -368,9 +355,7 @@ void parse_system_unique_id(Table const& root, PersistentState& state)
     }
     state.entity_model_id = *model_id;
     parse_system_unique_id(root, state);
-    return optional_into(root, "configured_entity_name", name_at, state.configured_entity_name) &&
-        optional_into(root, "configured_presentation_offset_ns", u32_at, state.configured_presentation_offset_ns) &&
-        optional_into(root, "system_unique_name", name_at, state.system_unique_name);
+    return optional_into(root, "system_unique_name", name_at, state.system_unique_name);
 }
 
 struct DescriptorKey
@@ -388,19 +373,6 @@ struct DescriptorKey
         return std::nullopt;
     }
     return DescriptorKey{.type = *type, .index = *index};
-}
-
-[[nodiscard]] auto load_name(Table const& t, PersistentState& state) -> bool
-{
-    auto const key = descriptor_at(t);
-    auto const name_index = u16_at(t, "name_index");
-    auto value = name_at(t, "value");
-    if (!key || !name_index || !value) {
-        return false;
-    }
-    state.names.push_back(
-        {.descriptor_type = key->type, .descriptor_index = key->index, .name_index = *name_index, .value = std::move(*value)});
-    return true;
 }
 
 [[nodiscard]] auto load_stream_format(Table const& t, PersistentState& state) -> bool
@@ -433,17 +405,6 @@ struct DescriptorKey
         return false;
     }
     state.clock_sources.push_back({.clock_domain = *domain, .clock_source = *source});
-    return true;
-}
-
-[[nodiscard]] auto load_presentation_offset(Table const& t, PersistentState& state) -> bool
-{
-    auto const output = u16_at(t, "stream_output");
-    auto const ns = u32_at(t, "ns");
-    if (!output || !ns) {
-        return false;
-    }
-    state.presentation_offsets.push_back({.stream_output = *output, .ns = *ns});
     return true;
 }
 
@@ -525,10 +486,9 @@ struct DescriptorKey
 /// Every array of tables, in file order; false when a table is malformed.
 [[nodiscard]] auto parse_tables(Table const& root, PersistentState& state) -> bool
 {
-    return each_table(root, "name", state, load_name) && each_table(root, "stream_format", state, load_stream_format) &&
+    return each_table(root, "stream_format", state, load_stream_format) &&
         each_table(root, "sampling_rate", state, load_sampling_rate) &&
         each_table(root, "clock_source", state, load_clock_source) &&
-        each_table(root, "presentation_offset", state, load_presentation_offset) &&
         each_table(root, "listener_binding", state, load_listener_binding) &&
         each_table(root, "audio_map", state, load_audio_map) &&
         each_table(root, "media_clock_reference", state, load_media_clock_reference);
