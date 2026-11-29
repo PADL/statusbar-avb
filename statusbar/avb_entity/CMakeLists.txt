@@ -11,6 +11,7 @@ statusbar_add_module(
   avb_entity_tone_generator.cpp
   avb_entity_host.cpp
   avb_entity_avb_info_mirror.cpp
+  avb_entity_talker_transit_times.cpp
   avb_entity_kit.cpp
   avb_entity_stream_counters.cpp
   avb_entity_stream_spec.cpp
@@ -42,6 +43,7 @@ statusbar_add_module(
   statusbar::udptun
   TESTS
   avb_entity_avb_info_mirror_test.cpp
+  avb_entity_talker_transit_times_test.cpp
   avb_entity_clock_sources_test.cpp
   avb_entity_descriptor_helpers_test.cpp
   avb_entity_entity_name_file_test.cpp
