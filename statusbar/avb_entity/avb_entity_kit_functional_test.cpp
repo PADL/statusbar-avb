@@ -2973,7 +2973,8 @@ TEST(avb_entity_kit_stream_info, a_settled_sink_s_talker_offset_is_read_through_
     EXPECT_TRUE(pair.listener->read_upstream_max_transit_time(pair.sink));  // the owner's read on the running binding
     pair.run(2 * ROUNDS_PER_SECOND);
     EXPECT_TRUE(reports.size() > again && reports.back().first == pair.sink);
-    EXPECT_FALSE(pair.listener->read_upstream_max_transit_time(uint16_t{60}));  // no such sink
+    EXPECT_FALSE(pair.listener->read_upstream_max_transit_time(uint16_t{60}));        // no such sink
+    EXPECT_FALSE(pair.listener->upstream_transit_source_for(pair.sink).has_value());  // unknown: from neither command
 }
 
 TEST(avb_entity_kit_stream_info, each_change_of_a_milan_stream_input_is_told_once_at_the_end_of_its_cycle)

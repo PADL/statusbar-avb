@@ -1004,8 +1004,14 @@ A listener's side of it: `AvbEntityKit::set_on_upstream_max_transit_time`,
 set before start(), has each Milan sink's talker's offset read with
 GET_MAX_TRANSIT_TIME (Milan v1.3 5.4.2.31) as the sink settles and as
 its talker is rediscovered (TalkerTransitTimes, the entity's own AEM
-commands, one at a time to a talker), and reports it, or unknown on a
-refusal, no answer, an unbind or a rebind.
+commands, one at a time to a talker), and reports it. A refusal or no
+answer is followed by GET_STREAM_INFO on that STREAM_OUTPUT: a talker of
+Milan up to v1.2 gives its offset in msrp_accumulated_latency, told
+apart by the PDU length as Milan v1.3 5.4.2.10.2's note says (v1.2
+Figure 5.1's 56 octets; 1722.1-2013's 48 and 1722.1-2021's 84 carry the
+AccumulatedLatency there and are not used). Otherwise, and on an unbind
+or a rebind, it reports unknown.
+`upstream_transit_source_for()` says which command a value came from.
 `read_upstream_max_transit_time()` reads a settled sink's again, at the
 owner's choice: a SET_MAX_TRANSIT_TIME on a running binding is not
 otherwise seen.

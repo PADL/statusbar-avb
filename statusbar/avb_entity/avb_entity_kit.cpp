@@ -1482,6 +1482,11 @@ auto AvbEntityKit::read_upstream_max_transit_time(uint16_t const stream_index) -
     return ask_transit_time(stream_index, false);
 }
 
+auto AvbEntityKit::upstream_transit_source_for(uint16_t const stream_index) const -> std::optional<TalkerTransitTimes::Source>
+{
+    return transit_times_ != nullptr ? transit_times_->source_for(stream_index) : std::nullopt;
+}
+
 void AvbEntityKit::follow_grandmaster()
 {
     // AVTP tu (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2) from the Announce
@@ -1940,9 +1945,14 @@ auto AvbEntityKit::stop(TimePoint const now) -> Status
     close_streams();
     notify_talker_gates();  // no slot: every gate closes
     maap_.stop(now);
-    link_up_ = false;  // the next start()'s Link Up is a first one again
-    transit_times_.reset();  // its senders are the handler's, which the control plane's stop frees
+    end_start();
     return host_.stop_control_plane(now);
+}
+
+void AvbEntityKit::end_start() noexcept
+{
+    link_up_ = false;        // the next start()'s Link Up is a first one again
+    transit_times_.reset();  // its senders are the handler's, which the control plane's stop frees
 }
 
 void AvbEntityKit::close_streams() noexcept
