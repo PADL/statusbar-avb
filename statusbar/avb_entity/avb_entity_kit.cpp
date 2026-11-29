@@ -3172,7 +3172,7 @@ auto AvbEntityKit::stop(TimePoint const now) -> Status
     withdraw_talker_streams(now);
     drop_listener_connections(now);
     maap_.stop(now);
-    link_up_ = false;  // the next start()'s Link Up is a first one again
+    link_up_ = false;        // the next start()'s Link Up is a first one again
     transit_times_.reset();  // its senders are the handler's, which the control plane's stop frees
     return host_.stop_control_plane(now);
 }
