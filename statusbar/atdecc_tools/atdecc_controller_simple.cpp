@@ -8,6 +8,7 @@
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/atdecc/atdecc_acmp.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc_tools/atdecc_audio_map_text.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -440,6 +441,21 @@ void ControllerSimple::dispatch(ControllerAction const& action, int64_t now_ns)
                 emit_status("Get max transit time failed: entity not found or queue full");
                 emit_command_send_failure(action.request.talker_entity_id, AEM_COMMAND_GET_MAX_TRANSIT_TIME);
             }
+            break;
+        case ControllerActionKind::GetAudioMap:
+            if (!service_->get_audio_map(
+                    action.request.talker_entity_id,
+                    action.request.desc_type,
+                    action.request.desc_index,
+                    action.request.map_index,
+                    make_command_completion())) {
+                emit_status("Get audio map failed: entity not found or queue full");
+                emit_command_send_failure(action.request.talker_entity_id, AEM_COMMAND_GET_AUDIO_MAP);
+            }
+            break;
+        case ControllerActionKind::AddAudioMappings:
+        case ControllerActionKind::RemoveAudioMappings:
+            send_audio_mappings(action);
             break;
         case ControllerActionKind::RegisterUnsolicited:
             if (!service_->register_unsolicited(action.request.talker_entity_id, make_command_completion())) {
@@ -980,11 +996,38 @@ void ControllerSimple::report_command_status(
             ssp.source.signal_output.get()));
         return;
     }
-    if (report_name_or_transit_time(cmd, name, status, data)) {
+    if (report_name_or_transit_time(cmd, name, status, data) || report_audio_map(cmd, name, status, data)) {
         return;
     }
     // Show status for other commands (identify, start/stop streaming, etc.)
     emit_status(std::format("{} {}: {}", aem_command_name(cmd), name, aem_status_name(status)));
+}
+
+void ControllerSimple::send_audio_mappings(ControllerAction const& action)
+{
+    auto const& req = action.request;
+    bool const add = action.kind == ControllerActionKind::AddAudioMappings;
+    std::span<uint8_t const> const mappings{req.control_values.data(), req.control_values.size()};
+    if (!service_->change_audio_mappings(
+            req.talker_entity_id, add, req.desc_type, req.desc_index, mappings, make_command_completion())) {
+        emit_status("Audio mappings not sent: entity not found, queue full, or the mappings are not whole");
+        emit_command_send_failure(req.talker_entity_id, add ? AEM_COMMAND_ADD_AUDIO_MAPPINGS : AEM_COMMAND_REMOVE_AUDIO_MAPPINGS);
+    }
+}
+
+auto ControllerSimple::report_audio_map(
+    uint16_t const cmd, std::string_view const name, uint8_t const status, std::span<uint8_t const> const data) -> bool
+{
+    // GET_AUDIO_MAP: the mappings of the map asked for. ADD and REMOVE_AUDIO_MAPPINGS: the
+    // response echoes the command, so it says which mappings the status is about.
+    bool const changes = cmd == AEM_COMMAND_ADD_AUDIO_MAPPINGS || cmd == AEM_COMMAND_REMOVE_AUDIO_MAPPINGS;
+    bool const reads = cmd == AEM_COMMAND_GET_AUDIO_MAP && status == AEM_STATUS_SUCCESS;
+    auto const said = reads ? audio_map_answer_text(data) : changes ? audio_mappings_answer_text(data) : std::string{};
+    if (said.empty()) {
+        return false;
+    }
+    emit_status(std::format("{} {}: {}{}", aem_command_name(cmd), name, aem_status_name(status), said));
+    return true;
 }
 
 auto ControllerSimple::report_name_or_transit_time(

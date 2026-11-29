@@ -19,6 +19,9 @@
 //   --command=get-name --entity NAME [--descriptor-type T --descriptor I --name-index N]
 //   --command=set-max-transit-time --entity NAME --descriptor I --max-transit-time-ns NS
 //   --command=get-max-transit-time --entity NAME --descriptor I
+//   --command=get-audio-map --entity NAME --descriptor PORT [--descriptor-type STREAM_PORT_OUTPUT] [--map-index N]
+//   --command=add-audio-mappings --entity NAME --descriptor PORT --mappings STREAM:CH:CLUSTER:CH[,...]
+//   --command=remove-audio-mappings --entity NAME --descriptor PORT --mappings STREAM:CH:CLUSTER:CH[,...]
 //   --command=identify        --entity NAME [--state on|off]
 //   --command=set-signal-selector --entity NAME [--descriptor N] --signal-type TYPE [--signal-index I] [--signal-output O]
 //   --command=get-signal-selector --entity NAME [--descriptor N]
@@ -102,6 +105,8 @@ struct Config
     std::string name;                       // set-name: the new name
     bool default_name{false};               // set-name: send an empty name (the entity's default name back)
     int64_t max_transit_time_ns{-1};        // set-max-transit-time: the presentation time offset
+    int64_t map_index{0};                   // get-audio-map: which map of the stream port
+    std::string mappings;                   // add-audio-mappings, remove-audio-mappings: the mappings
     int64_t interval_ms{700};  // deprecated/ignored (was the supervise counter-sample gap; supervise is now connection-state based)
     int64_t watch_ms{0};       // supervise: >0 => loop forever, sleeping this long between passes
     bool once{true};           // supervise: single pass (default); watch-ms>0 overrides
@@ -186,12 +191,25 @@ void add_signal_selector_specs(args::ArgumentSpecs& specs, Config& config)
     specs.add<int64_t>("signal-output", "set-signal-selector: source signal_output", 0, [&](auto v) { config.signal_output = v; });
 }
 
-/// Options of the name and max transit time commands.
+/// Options of the audio mapping commands. The stream port is --descriptor, an input port unless
+/// --descriptor-type says STREAM_PORT_OUTPUT.
+void add_audio_map_specs(args::ArgumentSpecs& specs, Config& config)
+{
+    specs.add<int64_t>("map-index", "get-audio-map: which map of the stream port", 0, [&](auto v) { config.map_index = v; });
+    specs.add<std::string>(
+        "mappings",
+        "add-audio-mappings, remove-audio-mappings: stream:channel:cluster:channel, with commas between, 63 at most",
+        "",
+        [&](auto v) { config.mappings = std::string{v}; });
+}
+
+/// Options of the name, max transit time and audio mapping commands.
 void add_value_specs(args::ArgumentSpecs& specs, Config& config)
 {
     specs.add<std::string>(
         "descriptor-type",
-        "set-name, get-name: the descriptor's type (name like STREAM_OUTPUT, or integer)",
+        "set-name, get-name: the descriptor's type (name like STREAM_OUTPUT, or integer); the audio mapping commands: "
+        "STREAM_PORT_OUTPUT for an output port, an input port when left out",
         "ENTITY",
         [&](auto v) { config.descriptor_type = std::string{v}; });
     specs.add<int64_t>(
@@ -207,6 +225,7 @@ void add_value_specs(args::ArgumentSpecs& specs, Config& config)
     specs.add<int64_t>("max-transit-time-ns", "set-max-transit-time: the presentation time offset in nanoseconds", -1, [&](auto v) {
         config.max_transit_time_ns = v;
     });
+    add_audio_map_specs(specs, config);
 }
 
 /// Options of the commands that name a descriptor: the signal selector ones, the name ones and
@@ -1254,7 +1273,9 @@ auto value_command_of(Config const& config) -> atdecc_tools::ValueCommand
         .descriptor = config.descriptor,
         .name_index = config.name_index,
         .name = named ? std::optional{config.default_name ? std::string{} : config.name} : std::nullopt,
-        .max_transit_time_ns = config.max_transit_time_ns};
+        .max_transit_time_ns = config.max_transit_time_ns,
+        .map_index = config.map_index,
+        .mappings = config.mappings};
 }
 
 /// What a name or max transit time command is sent to, for the console. A max transit time is a
@@ -1262,6 +1283,12 @@ auto value_command_of(Config const& config) -> atdecc_tools::ValueCommand
 auto value_command_label(Config const& config) -> std::string
 {
     bool const named = config.command == "set-name" || config.command == "get-name";
+    if (atdecc_tools::audio_map_command_code(config.command).has_value()) {
+        bool const output =
+            atdecc_tools::detail::stream_port_type(config.descriptor_type) == atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT;
+        return std::format(
+            "{} {} {} {}", config.command, config.entity, output ? "STREAM_PORT_OUTPUT" : "STREAM_PORT_INPUT", config.descriptor);
+    }
     std::string_view const type = named ? std::string_view{config.descriptor_type} : std::string_view{"STREAM_OUTPUT"};
     return std::format("{} {} {} {}", config.command, config.entity, type, config.descriptor);
 }

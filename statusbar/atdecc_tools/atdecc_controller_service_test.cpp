@@ -548,6 +548,100 @@ TEST(controller_service_seam, the_status_line_carries_the_time_and_the_name_the_
     EXPECT_TRUE(lines.size() == 1 && lines[0].find("max_transit_time=") == std::string::npos);
 }
 
+// GET_AUDIO_MAP, ADD_AUDIO_MAPPINGS and REMOVE_AUDIO_MAPPINGS (Clauses 7.4.44 to 7.4.46) of a stream port.
+TEST(controller_service_seam, audio_mapping_actions_name_the_stream_port_and_carry_the_mappings)
+{
+    Harness h;
+    h.fake->add_entity(ENTITY_A);
+    ControllerAction get{};
+    get.kind = ControllerActionKind::GetAudioMap;
+    get.request.talker_entity_id = ENTITY_A;
+    get.request.desc_type = aem::DESCRIPTOR_STREAM_PORT_INPUT;
+    get.request.desc_index = 1;
+    get.request.map_index = 2;
+    h.ctrl->dispatch(get, 0);
+    std::vector<uint8_t> const get_payload{0x00, 0x0e, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00};
+    EXPECT_TRUE(sent_payload(h, AEM_COMMAND_GET_AUDIO_MAP) == get_payload);
+
+    std::vector<uint8_t> const two{0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0};
+    ControllerAction add{};
+    add.kind = ControllerActionKind::AddAudioMappings;
+    add.request.talker_entity_id = ENTITY_A;
+    add.request.desc_type = aem::DESCRIPTOR_STREAM_PORT_INPUT;
+    add.request.desc_index = 1;
+    add.request.control_values.assign(two.begin(), two.end());
+    h.ctrl->dispatch(add, 0);
+    std::vector<uint8_t> expected{0x00, 0x0e, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00};  // the port, two mappings
+    expected.insert(expected.end(), two.begin(), two.end());
+    EXPECT_TRUE(sent_payload(h, AEM_COMMAND_ADD_AUDIO_MAPPINGS) == expected);
+    EXPECT_TRUE(sent_payload(h, AEM_COMMAND_REMOVE_AUDIO_MAPPINGS).empty());
+
+    ControllerAction remove = add;
+    remove.kind = ControllerActionKind::RemoveAudioMappings;
+    remove.request.desc_type = aem::DESCRIPTOR_STREAM_PORT_OUTPUT;
+    remove.request.control_values.resize(8);
+    h.ctrl->dispatch(remove, 0);
+    auto const removed = sent_payload(h, AEM_COMMAND_REMOVE_AUDIO_MAPPINGS);
+    EXPECT_EQ(removed.size(), size_t{16});
+    EXPECT_TRUE(removed.size() == 16 && removed[1] == 0x0f && removed[5] == 1);  // an output port, one mapping
+}
+
+TEST(controller_service_seam, mappings_that_are_not_whole_or_do_not_fit_one_command_are_not_sent)
+{
+    Harness h;
+    h.fake->add_entity(ENTITY_A);
+    (void)h.ctrl->drain_events();
+    ControllerAction add{};
+    add.kind = ControllerActionKind::AddAudioMappings;
+    add.request.talker_entity_id = ENTITY_A;
+    add.request.desc_type = aem::DESCRIPTOR_STREAM_PORT_INPUT;
+    add.request.control_values.assign(12, uint8_t{0});  // a mapping and a half
+    h.ctrl->dispatch(add, 0);
+    EXPECT_TRUE(sent_payload(h, AEM_COMMAND_ADD_AUDIO_MAPPINGS).empty());
+    auto const lines = drain_status_lines(h);
+    EXPECT_TRUE(lines.size() == 1 && lines[0].find("Audio mappings not sent") != std::string::npos);
+
+    // 63 mappings fill the command; the service takes that and no more.
+    std::vector<uint8_t> const full(size_t{63} * 8, uint8_t{0});
+    EXPECT_TRUE(h.fake->change_audio_mappings(ENTITY_A, true, aem::DESCRIPTOR_STREAM_PORT_INPUT, 0, full));
+    EXPECT_EQ(sent_payload(h, AEM_COMMAND_ADD_AUDIO_MAPPINGS).size(), size_t{512});
+    EXPECT_EQ(audio_mappings_command_body(aem::DESCRIPTOR_STREAM_PORT_INPUT, 0, full).size(), size_t{512});
+    EXPECT_TRUE(audio_mappings_command_body(aem::DESCRIPTOR_STREAM_PORT_INPUT, 0, std::span{full}.first(9)).empty());
+    std::vector<uint8_t> const over(size_t{64} * 8, uint8_t{0});
+    EXPECT_FALSE(h.fake->change_audio_mappings(ENTITY_A, false, aem::DESCRIPTOR_STREAM_PORT_INPUT, 0, over));
+    EXPECT_TRUE(sent_payload(h, AEM_COMMAND_REMOVE_AUDIO_MAPPINGS).empty());
+}
+
+// What the entity answers is said in the status line: the mappings of the map, and the mappings
+// an ADD or REMOVE was about.
+TEST(controller_service_seam, the_status_line_carries_the_mappings_the_entity_answered)
+{
+    Harness h;
+    h.fake->add_entity(ENTITY_A);
+    (void)h.ctrl->drain_events();
+    auto& sink = h.fake->sink();
+
+    std::vector<uint8_t> const map{0x00, 0x0e, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0, 1,
+                                   0,    1,    0,    0,    0,    0,    0,    1,    0,    0,    0,    1,    0, 0};
+    sink.on_aem_response(ENTITY_A, AEM_COMMAND_GET_AUDIO_MAP, AEM_STATUS_SUCCESS, {}, map);
+    auto lines = drain_status_lines(h);
+    EXPECT_EQ(lines.size(), size_t{1});
+    EXPECT_TRUE(!lines.empty() && lines[0].find("STREAM_PORT_INPUT 1 map 0 of 1 mappings=1:1:0:0,1:0:1:0") != std::string::npos);
+
+    std::vector<uint8_t> const added{0x00, 0x0e, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 3, 0, 2, 0, 0};
+    sink.on_aem_response(ENTITY_A, AEM_COMMAND_ADD_AUDIO_MAPPINGS, AEM_STATUS_BAD_ARGUMENTS, {}, added);
+    lines = drain_status_lines(h);
+    EXPECT_EQ(lines.size(), size_t{1});
+    EXPECT_TRUE(!lines.empty() && lines[0].find("STREAM_PORT_INPUT 1 mappings=0:3:2:0") != std::string::npos);
+    EXPECT_TRUE(!lines.empty() && lines[0].find(aem_status_name(AEM_STATUS_BAD_ARGUMENTS)) != std::string::npos);
+
+    // A GET the entity refused has no map to say: it is said as any other command's.
+    sink.on_aem_response(ENTITY_A, AEM_COMMAND_GET_AUDIO_MAP, AEM_STATUS_NOT_SUPPORTED, {}, map);
+    lines = drain_status_lines(h);
+    EXPECT_TRUE(lines.size() == 1 && lines[0].find("mappings=") == std::string::npos);
+    EXPECT_TRUE(lines.size() == 1 && lines[0].find(aem_status_name(AEM_STATUS_NOT_SUPPORTED)) != std::string::npos);
+}
+
 TEST(controller_service_seam, matrix_actions_pass_region_payloads_through)
 {
     Harness h;

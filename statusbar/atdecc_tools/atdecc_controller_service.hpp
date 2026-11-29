@@ -45,6 +45,7 @@
 #include "statusbar/atdecc/atdecc_aecp_aem_controller.hpp"
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc_tools/atdecc_audio_map_text.hpp"
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
@@ -259,6 +260,40 @@ class ControllerService
             .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, .descriptor_index = stream_output_index};
         span_store(buf, body);
         return send_aem_command(target, atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME, buf, std::move(completion));
+    }
+
+    /// GET_AUDIO_MAP (Clause 7.4.44): map @p map_index of the dynamic mappings of stream port
+    /// (@p port_type, @p port_index), STREAM_PORT_INPUT or STREAM_PORT_OUTPUT. A Milan entity
+    /// answers NOT_SUPPORTED for a port with static AUDIO_MAPs (Milan v1.3 5.4.2.26).
+    virtual auto get_audio_map(
+        ieee::Eui64 const& target,
+        uint16_t const port_type,
+        uint16_t const port_index,
+        uint16_t const map_index,
+        atdecc::AemCommandCompletion completion = {}) -> bool
+    {
+        std::array<uint8_t, atdecc::aem::AemGetAudioMapCommandPayload::LENGTH> buf{};
+        atdecc::aem::AemGetAudioMapCommandPayload const body{
+            .descriptor_type = port_type, .descriptor_index = port_index, .map_index = map_index};
+        span_store(buf, body);
+        return send_aem_command(target, atdecc::AEM_COMMAND_GET_AUDIO_MAP, buf, std::move(completion));
+    }
+
+    /// ADD_AUDIO_MAPPINGS (@p add) or REMOVE_AUDIO_MAPPINGS (Clauses 7.4.45, 7.4.46) of
+    /// @p mappings on stream port (@p port_type, @p port_index): the mappings as they go on the
+    /// wire, 8 octets each (AemAudioMapping), 63 at most in one command. False, with nothing
+    /// sent, for more, or for octets that are not whole mappings.
+    virtual auto change_audio_mappings(
+        ieee::Eui64 const& target,
+        bool const add,
+        uint16_t const port_type,
+        uint16_t const port_index,
+        std::span<uint8_t const> const mappings,
+        atdecc::AemCommandCompletion completion = {}) -> bool
+    {
+        auto const body = audio_mappings_command_body(port_type, port_index, mappings);
+        uint16_t const command = add ? atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS : atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS;
+        return !body.empty() && send_aem_command(target, command, body, std::move(completion));
     }
 
     // ---- ACMP operations ---------------------------------------------------

@@ -781,4 +781,165 @@ TEST(ctl_value_commands, the_answer_is_said_with_the_name_or_the_time_the_entity
     EXPECT_EQ(describe_value_answer(name), std::string{});
 }
 
+//
+// get-audio-map, add-audio-mappings, remove-audio-mappings
+//
+
+namespace {
+
+/// A completed command of @p type that the entity answered @p status with @p response.
+auto answered(uint16_t const type, uint8_t const status, std::initializer_list<uint8_t> const response) -> CommandCompletedEvent
+{
+    CommandCompletedEvent ev{};
+    ev.command_type = type;
+    ev.delivery = atdecc::AemCommandDelivery::Responded;
+    ev.aem_status = status;
+    ev.response.assign(response.begin(), response.end());
+    return ev;
+}
+
+}  // namespace
+
+TEST(audio_map_text, a_list_of_mappings_goes_to_the_wire_and_comes_back_as_it_was_written)
+{
+    auto const wire = parse_audio_mappings_text("1:0:0:0,1:7:3:2,65535:65535:65535:65535");
+    EXPECT_TRUE(wire.has_value());
+    std::vector<uint8_t> const expected{0, 1, 0, 0, 0,    0,    0,    0,    0,    1,    0,    7,
+                                        0, 3, 0, 2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    EXPECT_TRUE(wire == expected);
+    EXPECT_EQ(audio_mappings_text(*wire), std::string{"1:0:0:0,1:7:3:2,65535:65535:65535:65535"});
+    // Octets past the last whole mapping are left out.
+    EXPECT_EQ(audio_mappings_text(std::span{*wire}.first(13)), std::string{"1:0:0:0"});
+    EXPECT_EQ(audio_mappings_text({}), std::string{});
+}
+
+TEST(audio_map_text, a_list_that_is_not_one_is_refused)
+{
+    for (std::string_view const bad :
+         {"",
+          ",",
+          "1:0:0",
+          "1:0:0:0:0",
+          "1:0:0:0,",
+          ",1:0:0:0",
+          "1:0:0:0,,1:1:1:0",
+          "1:0:0:x",
+          "1:0:0:65536",
+          "1:0:0:-1",
+          " 1:0:0:0",
+          "1:0:0:0 ",
+          "1;0;0;0"}) {
+        EXPECT_FALSE(parse_audio_mappings_text(bad).has_value());
+    }
+    // 63 mappings fill one command; one more does not fit.
+    std::string list{"0:0:0:0"};
+    for (int i = 1; i < 63; ++i) {
+        list += ",0:0:" + std::to_string(i) + ":0";
+    }
+    EXPECT_EQ(parse_audio_mappings_text(list)->size(), size_t{63} * 8);
+    EXPECT_FALSE(parse_audio_mappings_text(list + ",0:0:63:0").has_value());
+}
+
+TEST(ctl_audio_map_commands, each_command_sends_its_aem_command)
+{
+    EXPECT_TRUE(value_command_code("get-audio-map") == atdecc::AEM_COMMAND_GET_AUDIO_MAP);
+    EXPECT_TRUE(value_command_code("add-audio-mappings") == atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS);
+    EXPECT_TRUE(value_command_code("remove-audio-mappings") == atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS);
+    EXPECT_TRUE(audio_map_command_code("remove-audio-mappings") == atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS);
+    EXPECT_FALSE(audio_map_command_code("get-name").has_value());
+    EXPECT_FALSE(audio_map_command_code("get-audio-maps").has_value());
+}
+
+TEST(ctl_audio_map_commands, a_command_names_its_stream_port_an_input_port_unless_told_otherwise)
+{
+    auto const get = action_of({.command = "get-audio-map", .descriptor = 1, .map_index = 2});
+    EXPECT_TRUE(get.has_value() && get->kind == ControllerActionKind::GetAudioMap);
+    EXPECT_TRUE(get->request.talker_entity_id == VALUE_TARGET);
+    EXPECT_EQ(get->request.desc_type, atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT);  // the option left at ENTITY
+    EXPECT_EQ(get->request.desc_index, 1);
+    EXPECT_EQ(get->request.map_index, 2);
+    EXPECT_TRUE(get->request.control_values.empty());
+
+    auto const out = action_of({.command = "get-audio-map", .descriptor_type = "STREAM_PORT_OUTPUT"});
+    EXPECT_TRUE(out.has_value() && out->request.desc_type == atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT);
+    auto const in = action_of({.command = "get-audio-map", .descriptor_type = "stream_port_input"});
+    EXPECT_TRUE(in.has_value() && in->request.desc_type == atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT);
+
+    EXPECT_TRUE(
+        fault_of({.command = "get-audio-map", .descriptor_type = "STREAM_INPUT"}).find("STREAM_PORT_INPUT") != std::string::npos);
+    EXPECT_TRUE(
+        fault_of({.command = "get-audio-map", .descriptor_type = "nothing"}).find("--descriptor-type") != std::string::npos);
+    EXPECT_TRUE(fault_of({.command = "get-audio-map", .map_index = 65536}).find("--map-index") != std::string::npos);
+    EXPECT_TRUE(fault_of({.command = "get-audio-map", .map_index = -1}).find("--map-index") != std::string::npos);
+    EXPECT_TRUE(fault_of({.command = "get-audio-map", .descriptor = 65536}).find("--descriptor must be") != std::string::npos);
+    // A GET has no mappings to give.
+    EXPECT_EQ(fault_of({.command = "get-audio-map", .mappings = "not looked at"}), std::string{});
+}
+
+TEST(ctl_audio_map_commands, an_add_or_a_remove_carries_its_mappings_as_they_go_on_the_wire)
+{
+    auto const add = action_of({.command = "add-audio-mappings", .descriptor = 1, .mappings = "1:1:0:0,1:0:1:0"});
+    EXPECT_TRUE(add.has_value() && add->kind == ControllerActionKind::AddAudioMappings);
+    EXPECT_TRUE(add->request.desc_type == atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT && add->request.desc_index == 1);
+    std::vector<uint8_t> const wire{0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0};
+    EXPECT_TRUE(std::ranges::equal(add->request.control_values, wire));
+
+    auto const remove = action_of(
+        {.command = "remove-audio-mappings", .descriptor_type = "STREAM_PORT_OUTPUT", .descriptor = 3, .mappings = "0:2:4:0"});
+    EXPECT_TRUE(remove.has_value() && remove->kind == ControllerActionKind::RemoveAudioMappings);
+    EXPECT_TRUE(remove->request.desc_type == atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT && remove->request.desc_index == 3);
+    EXPECT_EQ(remove->request.control_values.size(), size_t{8});
+
+    for (std::string_view const command : {"add-audio-mappings", "remove-audio-mappings"}) {
+        EXPECT_TRUE(fault_of({.command = std::string{command}}).find("--mappings is required") != std::string::npos);
+        EXPECT_TRUE(
+            fault_of({.command = std::string{command}, .mappings = "1:0:0"}).find("--mappings is required") != std::string::npos);
+    }
+}
+
+TEST(ctl_audio_map_commands, the_answer_is_said_with_the_mappings_it_carries)
+{
+    // GET_AUDIO_MAP of STREAM_PORT_INPUT 1: map 0 of 1, two mappings.
+    auto const map = answered(
+        atdecc::AEM_COMMAND_GET_AUDIO_MAP,
+        atdecc::AEM_STATUS_SUCCESS,
+        {0x00, 0x0e, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0});
+    EXPECT_EQ(describe_value_answer(map), std::string{" STREAM_PORT_INPUT 1 map 0 of 1 mappings=1:1:0:0,1:0:1:0"});
+    // A port with no mapping, and a response that counts more mappings than it carries.
+    auto const none = answered(
+        atdecc::AEM_COMMAND_GET_AUDIO_MAP,
+        atdecc::AEM_STATUS_SUCCESS,
+        {0x00, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0, 0});
+    EXPECT_EQ(describe_value_answer(none), std::string{" STREAM_PORT_INPUT 0 map 0 of 1 mappings="});
+    auto const cut = answered(
+        atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::AEM_STATUS_SUCCESS, {0x00, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x09,
+                                                                        0,    0,    0,    1,    0,    1,    0,    0,    0,    0});
+    EXPECT_EQ(describe_value_answer(cut), std::string{" STREAM_PORT_INPUT 0 map 0 of 1 mappings=1:1:0:0"});
+    // A GET the entity refused echoes the command: there is no map to say. One cut short of its header neither.
+    auto const refused = answered(
+        atdecc::AEM_COMMAND_GET_AUDIO_MAP,
+        atdecc::AEM_STATUS_NOT_SUPPORTED,
+        {0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0});
+    EXPECT_EQ(describe_value_answer(refused), std::string{});
+    auto const header_cut = answered(atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::AEM_STATUS_SUCCESS, {0x00, 0x0e, 0x00, 0x00});
+    EXPECT_EQ(describe_value_answer(header_cut), std::string{});
+
+    // An ADD or REMOVE echoes its mappings whatever its status: that says what was refused.
+    auto const added = answered(
+        atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS,
+        atdecc::AEM_STATUS_BAD_ARGUMENTS,
+        {0x00, 0x0e, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 3, 0, 2, 0, 0});
+    EXPECT_EQ(describe_value_answer(added), std::string{" STREAM_PORT_INPUT 1 mappings=0:3:2:0"});
+    auto const removed = answered(
+        atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS,
+        atdecc::AEM_STATUS_SUCCESS,
+        {0x00, 0x0f, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 3, 0, 2, 0, 0});
+    EXPECT_EQ(describe_value_answer(removed), std::string{" STREAM_PORT_OUTPUT 0 mappings=0:3:2:0"});
+    EXPECT_EQ(
+        describe_audio_map_answer(answered(atdecc::AEM_COMMAND_GET_NAME, atdecc::AEM_STATUS_SUCCESS, {0, 0, 0, 0, 0, 0, 0, 0})),
+        std::string{});
+    // A response that names something that is no stream port says its type by number.
+    EXPECT_EQ(stream_port_text(atdecc::aem::DESCRIPTOR_STREAM_INPUT, 4), std::string{"descriptor type 5 4"});
+}
+
 TEST_MAIN(statusbar_atdecc_tools, atdecc_ctl_resolve_test)

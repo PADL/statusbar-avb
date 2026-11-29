@@ -142,7 +142,8 @@ statusbar-aemxml dump entity.bin
 `atdecc-ctl --command` accepts `list`, `validate`, `connect`, `disconnect`,
 `get-rx-state`, `get-tx-state`, `set-clock-source`, `get-clock-source`,
 `set-signal-selector`, `get-signal-selector`, `set-name`, `get-name`,
-`set-max-transit-time`, `get-max-transit-time`, `identify`
+`set-max-transit-time`, `get-max-transit-time`, `get-audio-map`,
+`add-audio-mappings`, `remove-audio-mappings`, `identify`
 (`--state=on|off`), `batch` (TOML `--file`) and `supervise` (`--file`,
 `--watch-ms`).
 `--backend=raw|avb` picks the controller's own state machines over the raw
@@ -191,6 +192,42 @@ statusbar-atdecc-ctl --interface=eth0 --command=set-name --entity=node-a --name=
 statusbar-atdecc-ctl --interface=eth0 --command=set-name --entity=node-a --descriptor-type=STREAM_OUTPUT --descriptor=1 --name=Keys
 statusbar-atdecc-ctl --interface=eth0 --command=set-max-transit-time --entity=node-a --descriptor=1 --max-transit-time-ns=3000000
 ```
+
+The audio mapping commands read and change the dynamic mappings of a
+stream port (IEEE 1722.1-2021 7.4.44 to 7.4.46, Milan v1.3 5.4.2.26 to
+5.4.2.28). They take `--entity` and:
+
+| Command | Options | Sends |
+|---|---|---|
+| `get-audio-map` | `--descriptor` (the stream port's index), `--map-index` (0 by default) | GET_AUDIO_MAP |
+| `add-audio-mappings` | `--descriptor`, `--mappings` | ADD_AUDIO_MAPPINGS |
+| `remove-audio-mappings` | `--descriptor`, `--mappings` | REMOVE_AUDIO_MAPPINGS |
+
+The port is a STREAM_PORT_INPUT unless `--descriptor-type=STREAM_PORT_OUTPUT`
+says otherwise. A mapping is four numbers with colons between them,
+`stream index:stream channel:cluster offset:cluster channel`, and
+`--mappings` takes a list of them with commas between, 63 at most, which is
+what one command carries. `get-audio-map` prints the port's mappings in
+that same form, so what it prints can be given back to the other two:
+
+```bash
+statusbar-atdecc-ctl --interface=eth0 --command=get-audio-map --entity=node-a --descriptor=1
+#   GET_AUDIO_MAP SUCCESS STREAM_PORT_INPUT 1 map 0 of 1 mappings=1:0:0:0,1:1:1:0,1:2:2:0,...
+# the first two cluster channels, each from the other's stream channel
+statusbar-atdecc-ctl --interface=eth0 --command=remove-audio-mappings --entity=node-a --descriptor=1 --mappings=1:0:0:0,1:1:1:0
+statusbar-atdecc-ctl --interface=eth0 --command=add-audio-mappings --entity=node-a --descriptor=1 --mappings=1:1:0:0,1:0:1:0
+```
+
+An entity with more cluster channels than one response holds answers in
+several maps: the line says `map 0 of N`, and `--map-index` asks for the
+others. An ADD or a REMOVE prints the mappings the entity's answer
+echoes, whatever its status, and each command exits 0 only for SUCCESS.
+A Milan entity refuses a SET_STREAM_FORMAT that leaves out a channel a
+mapping names (5.4.2.7), so an input is narrowed by removing the mappings
+of the channels that go and then setting the format. The same commands
+are `ControllerService::get_audio_map()` and `change_audio_mappings()`,
+and the `ControllerSimple` actions GetAudioMap, AddAudioMappings and
+RemoveAudioMappings; `statusbar-atdecc-controller` has no key for them.
 
 An entity may be named by its entity ID in place of its name
 (`--entity=00:11:22:ff:fe:33:44:55`). The tool waits for it as it does for

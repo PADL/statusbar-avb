@@ -44,6 +44,7 @@ struct StreamRequest
     uint16_t signal_output{0};        ///< SetSignalSelector: source signal_output
     uint16_t name_index{0};           ///< SetName, GetName: which name of the descriptor (an ENTITY's 1 is its group name)
     uint64_t max_transit_time_ns{0};  ///< SetMaxTransitTime: the presentation time offset in nanoseconds
+    uint16_t map_index{0};            ///< GetAudioMap: which map of the stream port
 
     /// SetControl: the raw value payload (the bytes after the 4-byte
     /// descriptor_type/descriptor_index control header), encoded in the
@@ -84,6 +85,11 @@ enum class ControllerActionKind : uint8_t
     SetMaxTransitTime,      ///< AEM SET_MAX_TRANSIT_TIME (target=talker_entity_id, desc_index = STREAM_OUTPUT index,
                             ///<   max_transit_time_ns)
     GetMaxTransitTime,      ///< AEM GET_MAX_TRANSIT_TIME (target=talker_entity_id, desc_index = STREAM_OUTPUT index)
+    GetAudioMap,            ///< AEM GET_AUDIO_MAP (target=talker_entity_id, desc_type = STREAM_PORT_INPUT or
+                            ///<   STREAM_PORT_OUTPUT, desc_index, map_index)
+    AddAudioMappings,       ///< AEM ADD_AUDIO_MAPPINGS (target=talker_entity_id, desc_type + desc_index of the stream
+                            ///<   port; control_values carries the mappings as on the wire, 8 octets each, <= 63)
+    RemoveAudioMappings,    ///< AEM REMOVE_AUDIO_MAPPINGS (the same)
 };
 
 /// An action the driver wants the controller facade to perform.

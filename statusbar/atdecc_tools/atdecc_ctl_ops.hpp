@@ -12,6 +12,7 @@
 #include "statusbar/atdecc/atdecc_aecp_aem.hpp"
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc_tools/atdecc_audio_map_text.hpp"
 #include "statusbar/atdecc_tools/atdecc_controller_model.hpp"
 #include "statusbar/atdecc_tools/atdecc_tools_common.hpp"
 #include "statusbar/buffer/buffer.hpp"
@@ -716,24 +717,43 @@ namespace detail {
 }
 
 //
-// The name and max transit time commands (pure, network-free)
+// The name, max transit time and audio mapping commands (pure, network-free)
 //
 
-/// What a set-name, get-name, set-max-transit-time or get-max-transit-time
-/// command line asks for, as its options give it.
+/// What a set-name, get-name, set-max-transit-time, get-max-transit-time,
+/// get-audio-map, add-audio-mappings or remove-audio-mappings command line
+/// asks for, as its options give it.
 struct ValueCommand
 {
-    std::string command;                    ///< one of the four
-    std::string descriptor_type{"ENTITY"};  ///< the name commands: a descriptor type name or integer
+    std::string command;                    ///< one of the seven
+    std::string descriptor_type{"ENTITY"};  ///< the name commands: a descriptor type name or integer. The audio mapping
+                                            ///< commands: STREAM_PORT_INPUT, which ENTITY stands for, or STREAM_PORT_OUTPUT
     int64_t descriptor{0};                  ///< the descriptor's index; the STREAM_OUTPUT of the max transit time commands
     int64_t name_index{0};                  ///< the name commands: which name (an ENTITY's 1 is its group name)
     std::optional<std::string> name{};      ///< set-name: the new name
     int64_t max_transit_time_ns{-1};        ///< set-max-transit-time: the presentation time offset; -1 for not given
+    int64_t map_index{0};                   ///< get-audio-map: which map of the port
+    std::string mappings{};                 ///< add-audio-mappings, remove-audio-mappings: "stream:channel:cluster:channel,..."
 };
+
+/// The AEM command an audio mapping command sends; nullopt for any other command.
+[[nodiscard]] inline auto audio_map_command_code(std::string_view const command) -> std::optional<uint16_t>
+{
+    if (command == "get-audio-map") {
+        return atdecc::AEM_COMMAND_GET_AUDIO_MAP;
+    }
+    if (command == "add-audio-mappings") {
+        return atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS;
+    }
+    return command == "remove-audio-mappings" ? std::optional{atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS} : std::nullopt;
+}
 
 /// The AEM command a ValueCommand's command sends; nullopt for any other command.
 [[nodiscard]] inline auto value_command_code(std::string_view const command) -> std::optional<uint16_t>
 {
+    if (auto const mapping = audio_map_command_code(command)) {
+        return mapping;
+    }
     if (command == "set-name" || command == "get-name") {
         return command == "set-name" ? atdecc::AEM_COMMAND_SET_NAME : atdecc::AEM_COMMAND_GET_NAME;
     }
@@ -799,6 +819,77 @@ namespace detail {
     return action;
 }
 
+/// The stream port type an audio mapping command names: STREAM_PORT_INPUT when the option was
+/// left at its default, which says ENTITY; nullopt for a type that is no stream port.
+[[nodiscard]] inline auto stream_port_type(std::string_view const descriptor_type) -> std::optional<uint16_t>
+{
+    auto const type = parse_descriptor_type(descriptor_type);
+    if (type == atdecc::aem::DESCRIPTOR_ENTITY) {
+        return atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT;
+    }
+    bool const port = type == atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT || type == atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT;
+    return port ? type : std::nullopt;
+}
+
+/// What is wrong with an audio mapping command's options; empty when nothing is.
+[[nodiscard]] inline auto audio_map_command_fault(ValueCommand const& command, bool const port_known, bool const mappings_known)
+    -> std::string
+{
+    if (!port_known) {
+        return "--descriptor-type must be STREAM_PORT_INPUT (the default) or STREAM_PORT_OUTPUT";
+    }
+    if (command.map_index < 0 || command.map_index > 0xFFFF) {
+        return "--map-index must be 0..65535";
+    }
+    return mappings_known ? "" : "--mappings is required: stream:channel:cluster:channel, with commas between, 63 at most";
+}
+
+/// The kind of action an audio mapping command is.
+[[nodiscard]] inline auto audio_map_action_kind(std::string_view const command) -> ControllerActionKind
+{
+    if (command == "get-audio-map") {
+        return ControllerActionKind::GetAudioMap;
+    }
+    return command == "add-audio-mappings" ? ControllerActionKind::AddAudioMappings : ControllerActionKind::RemoveAudioMappings;
+}
+
+/// The request of an audio mapping command: the stream port's type, the map, the mappings as on the wire.
+[[nodiscard]] inline auto audio_map_request(
+    ieee::Eui64 const& entity, uint16_t const port_type, uint16_t const map_index, std::span<uint8_t const> const mappings)
+    -> StreamRequest
+{
+    StreamRequest request{};
+    request.talker_entity_id = entity;
+    request.desc_type = port_type;
+    request.map_index = map_index;
+    request.control_values.assign(mappings.begin(), mappings.end());
+    return request;
+}
+
+/// The action of an audio mapping command for @p entity; nullopt with the reason in @p err.
+[[nodiscard]] inline auto audio_map_action(ValueCommand const& command, ieee::Eui64 const& entity, std::string& err)
+    -> std::optional<ControllerAction>
+{
+    bool const reads = command.command == "get-audio-map";
+    auto const port = stream_port_type(command.descriptor_type);
+    auto const mappings = reads ? std::optional{std::vector<uint8_t>{}} : parse_audio_mappings_text(command.mappings);
+    err = audio_map_command_fault(command, port.has_value(), mappings.has_value());
+    if (!err.empty()) {
+        return std::nullopt;
+    }
+    return ControllerAction{
+        .kind = audio_map_action_kind(command.command),
+        .request = audio_map_request(entity, *port, static_cast<uint16_t>(command.map_index), *mappings)};
+}
+
+/// The action of a command that is none of the name ones, for @p entity.
+[[nodiscard]] inline auto unnamed_action(ValueCommand const& command, ieee::Eui64 const& entity, std::string& err)
+    -> std::optional<ControllerAction>
+{
+    return audio_map_command_code(command.command).has_value() ? audio_map_action(command, entity, err)
+                                                               : transit_time_action(command, entity, err);
+}
+
 }  // namespace detail
 
 /// The controller action @p command asks for at @p entity. nullopt, with the
@@ -814,7 +905,7 @@ namespace detail {
                                                                     : "--name is longer than 64 octets";
         return std::nullopt;
     }
-    auto action = named ? detail::name_action(command, entity, err) : detail::transit_time_action(command, entity, err);
+    auto action = named ? detail::name_action(command, entity, err) : detail::unnamed_action(command, entity, err);
     if (action.has_value()) {
         action->request.desc_index = static_cast<uint16_t>(command.descriptor);
     }
@@ -833,13 +924,32 @@ namespace detail {
 
 }  // namespace detail
 
-/// What the entity answered a name or max transit time command with, for
-/// the console: " name='...'" for a name it gave, " stream_output=N
-/// max_transit_time=N ns" for a time (also when it refused a SET: the
-/// response then carries the time in force). Empty when the response has
-/// neither.
+/// What the entity answered an audio mapping command with, for the console:
+/// the mappings of the map a GET_AUDIO_MAP it took asked for, and the
+/// mappings an ADD or REMOVE was about, which the response echoes whatever
+/// its status. Empty for any other command.
+[[nodiscard]] inline auto describe_audio_map_answer(CommandCompletedEvent const& ev) -> std::string
+{
+    std::span<uint8_t const> const data{ev.response.data(), ev.response.size()};
+    if (ev.command_type == atdecc::AEM_COMMAND_GET_AUDIO_MAP) {
+        return ev.ok() ? audio_map_answer_text(data) : std::string{};
+    }
+    bool const changes =
+        ev.command_type == atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS || ev.command_type == atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS;
+    return changes ? audio_mappings_answer_text(data) : std::string{};
+}
+
+/// What the entity answered a name, max transit time or audio mapping
+/// command with, for the console: " name='...'" for a name it gave,
+/// " stream_output=N max_transit_time=N ns" for a time (also when it refused
+/// a SET: the response then carries the time in force), the mappings for an
+/// audio mapping command (describe_audio_map_answer). Empty when the
+/// response has none of them.
 [[nodiscard]] inline auto describe_value_answer(CommandCompletedEvent const& ev) -> std::string
 {
+    if (auto const mapped = describe_audio_map_answer(ev); !mapped.empty()) {
+        return mapped;
+    }
     bool const transit =
         ev.command_type == atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME || ev.command_type == atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME;
     std::span<uint8_t const> const data{ev.response.data(), ev.response.size()};

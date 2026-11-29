@@ -177,6 +177,12 @@ class ControllerSimple : public net::Pollable
     auto handle_get_counters_response(ieee::Eui64 const& target, uint8_t status, std::span<uint8_t const> data) -> bool;
     /// The status line for a command with no typed handler.
     void report_command_status(ieee::Eui64 const& target, uint16_t cmd, uint8_t status, std::span<uint8_t const> data);
+    /// ADD_AUDIO_MAPPINGS or REMOVE_AUDIO_MAPPINGS as @p action asks; a status line when it could not be sent.
+    void send_audio_mappings(ControllerAction const& action);
+    /// The status line of a GET_AUDIO_MAP, ADD_AUDIO_MAPPINGS or REMOVE_AUDIO_MAPPINGS response
+    /// from the entity called @p name, with the mappings it carries; false, and nothing said,
+    /// for any other command, a GET the entity refused, or a response too short to carry them.
+    [[nodiscard]] auto report_audio_map(uint16_t cmd, std::string_view name, uint8_t status, std::span<uint8_t const> data) -> bool;
     /// The status line of a GET/SET_NAME or GET/SET_MAX_TRANSIT_TIME response from the entity
     /// called @p name, with the name or the time it answered; false, and nothing said, for any
     /// other command or a response too short to carry one.
