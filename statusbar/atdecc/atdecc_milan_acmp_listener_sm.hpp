@@ -177,6 +177,9 @@ struct MilanListenerEnv
 
     /// What SRP registers now that matches @p parameters. Unset: nothing.
     statusbar::sg14::inplace_function<MilanTalkerRegistration(MilanSrpParameters const&), 64> talker_registration{};
+
+    /// A sink's talker was discovered (5.6.4: first seen, or back after a restart). Unset: nothing.
+    statusbar::sg14::inplace_function<void(uint16_t sink, sm::TimePoint), 64> talker_discovered{};
 };
 
 /// One sink's variables.

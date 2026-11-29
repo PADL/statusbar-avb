@@ -401,6 +401,9 @@ auto AtdeccNetHandler::send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
 void AtdeccNetHandler::tick_protocols(sm::TimePoint const now)
 {
     adp_advertiser_.tick(now);
+    if (controller_side_.on_tick) {
+        controller_side_.on_tick(now);
+    }
     // Neither talker has a timer. One listener runs: the idle one's tick finds nothing due.
     acmp_listener_.tick(now);
     if (milan_listener_ != nullptr) {
@@ -585,6 +588,9 @@ void AtdeccNetHandler::trace_listener_command(atdecc::AcmpCommandResponse const&
 void AtdeccNetHandler::dispatch_aecp(ieee::Eui48 const& src_mac, std::span<uint8_t const> const payload, sm::TimePoint const now)
 {
     // AECP/AEM message - process and send unicast response
+    if (controller_side_.on_aecp && controller_side_.on_aecp(payload, now)) {
+        return;  // a response to the entity's own controller side
+    }
     auto const our_entity_id = adp_advertiser_.adpdu().entity_id;
     // Advance the handler's clock so a LOCK/ACQUIRE deadline set while
     // processing this command is relative to now, not epoch 0 (tick()

@@ -336,6 +336,16 @@ class AtdeccNetHandler : public net::Pollable
     /// handler made after it has attached since.
     void set_milan_acmp(NanoAvbMilanAcmpTalker* talker, NanoAvbMilanAcmpListener* listener);
 
+    /// The entity's own controller side: @p on_aecp is offered each AECP PDU first and
+    /// returns whether it handled it (an AEM response to this entity as a controller),
+    /// which then goes no further; @p on_tick runs with the protocols. Unset: nothing.
+    struct ControllerSide
+    {
+        statusbar::sg14::inplace_function<bool(std::span<uint8_t const> payload, sm::TimePoint), 32> on_aecp{};
+        statusbar::sg14::inplace_function<void(sm::TimePoint), 32> on_tick{};
+    };
+    void set_controller_side(ControllerSide side) { controller_side_ = std::move(side); }
+
     ~AtdeccNetHandler() override;
     AtdeccNetHandler(AtdeccNetHandler const&) = delete;
     auto operator=(AtdeccNetHandler const&) -> AtdeccNetHandler& = delete;
@@ -403,6 +413,7 @@ class AtdeccNetHandler : public net::Pollable
     NanoAvbAdpDiscovery* adp_discovery_{nullptr};
     NanoAvbMilanAcmpTalker* milan_talker_{nullptr};      ///< see set_milan_acmp
     NanoAvbMilanAcmpListener* milan_listener_{nullptr};  ///< see set_milan_acmp
+    ControllerSide controller_side_{};                   ///< see set_controller_side
     statusbar::itc::TelemetryCounter<int64_t>* ptp_wake_count_{nullptr};
     std::optional<logging::Logger> logger_{};
     int64_t tick_count_{0};
@@ -800,6 +811,8 @@ class NanoAvbNetHandlers
 
     /// Get the ATDECC handler (requires add_to_reactor called first)
     [[nodiscard]] auto atdecc_handler() -> AtdeccNetHandler& { return *atdecc_ptr_; }
+    /// The passive ADP discovery database the ATDECC handler feeds: each entity seen, and its MAC.
+    [[nodiscard]] auto adp_discovery() const noexcept -> NanoAvbAdpDiscovery const& { return discovery_; }
     [[nodiscard]] auto atdecc_handler() const -> AtdeccNetHandler const& { return *atdecc_ptr_; }
 
     /// Get the gPTP announce handler
@@ -826,7 +839,7 @@ class NanoAvbNetHandlers
 
     std::string interface_name_;
     NanoAvbComponents* components_;
-    // Passive discovery database, owned here and fed/ticked by the AtdeccNetHandler.
+    // Passive discovery database (adp_discovery()), owned here and fed/ticked by the AtdeccNetHandler.
     // Its ageout tears down listener sinks whose talker vanished without an explicit
     // ENTITY_DEPARTING (e.g. powered off). Must outlive the reactor's handlers.
     NanoAvbAdpDiscovery discovery_{};
