@@ -778,6 +778,7 @@ different programs on one machine never share a file
 
 ```
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/clock-sources
+/var/lib/statusbar-avb/2ccf67fffe0a0b0c/entity-name
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/listener-bindings
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/maap-range
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/stream-formats
@@ -787,6 +788,7 @@ different programs on one machine never share a file
 | File | Written | By default |
 |---|---|---|
 | `clock-sources` | the clock source of each clock domain (Milan v1.3 5.3.11.1), one line per domain | under either profile, from the first time a controller changes a clock source |
+| `entity-name` | the entity name a controller set with SET_NAME (Milan v1.3 5.3.13), as hex | under either profile, from the first time a controller names the entity; until then the entity has its configured name and no such file |
 | `listener-bindings` | the stream inputs' bindings (Milan v1.3 5.3.8.3) | under the Milan profile. The IEEE 1722.1 listener's fast-connect memory changes what a restart does, so it is saved only where `listener.bindings` names a file |
 | `maap-range` | the MAAP block the entity defended, probed first at the next start | wherever the addresses come from MAAP: `stream.address_mode = "maap"` under either profile, and the Milan profile when the key is left empty |
 | `stream-formats` | the current format of each stream input (Milan v1.3 5.3.8.1), one line per input | under either profile, from the first time a controller changes a format; an entity nobody has set a format on has no such file |

@@ -3147,6 +3147,106 @@ TEST(avb_entity_kit_clock_source, a_saved_source_the_entity_names_is_restored_an
     EXPECT_TRUE(follows.stop(CLOCK_TEST_START));
 }
 
+//
+// The entity name a controller set is kept across a restart (Milan v1.3 5.3.13)
+//
+
+namespace {
+
+/// The file a kit of crf_generator_config() saves its entity name in.
+auto entity_name_file_of(OwnStateDir const& dir) -> std::filesystem::path
+{
+    return dir.state / entity_state_dir_name(crf_generator_config().entity_id) / entity_state_file::ENTITY_NAME;
+}
+
+auto text_of(std::filesystem::path const& file) -> std::string
+{
+    std::ifstream in(file, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+/// SET_NAME (or GET_NAME, with no @p name) of the entity name, as a controller sends it: the
+/// status and the name in the answer.
+auto entity_name_command(KitUnderTest& kit, std::optional<std::string_view> const name = std::nullopt)
+    -> std::pair<uint8_t, std::string>
+{
+    // descriptor_type ENTITY, descriptor_index 0, name_index 0, configuration_index 0, then the name.
+    std::array<uint8_t, 8 + atdecc::aem::AtdeccString::LENGTH> body{};
+    atdecc::aem::AtdeccString const sent{name.value_or(std::string_view{})};
+    std::ranges::copy(sent.value, body.begin() + 8);
+    std::span<uint8_t const> const payload{body.data(), name.has_value() ? body.size() : size_t{8}};
+    atdecc::AemDu header{};
+    header.init_command(
+        name.has_value() ? atdecc::AEM_COMMAND_SET_NAME : atdecc::AEM_COMMAND_GET_NAME,
+        static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + payload.size()));
+    header.controller_entity_id = CONTROLLER_ID;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const r = kit->host().components().aem_handler.handle_command(header, payload, out);
+    atdecc::aem::AtdeccString answered{};
+    std::copy_n(out.begin() + 8, atdecc::aem::AtdeccString::LENGTH, answered.value.begin());
+    return {r.status, std::string{reinterpret_cast<char const*>(answered.value.data()), answered.length()}};
+}
+
+}  // namespace
+
+TEST(avb_entity_kit_entity_name, a_name_a_controller_sets_is_saved_and_the_entitys_again_after_a_restart)
+{
+    OwnStateDir const dir;
+    std::string configured;
+    {
+        KitUnderTest kit{crf_generator_config(dir.state.string())};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        configured = entity_name_command(kit).second;
+        EXPECT_FALSE(configured.empty());
+        // An entity nobody named keeps no file.
+        EXPECT_FALSE(std::filesystem::exists(entity_name_file_of(dir)));
+        EXPECT_EQ(entity_name_command(kit, "Stage left").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(entity_name_command(kit).second, std::string{"Stage left"});
+        EXPECT_EQ(text_of(entity_name_file_of(dir)), std::string{"statusbar-entity-name v1\nname 5374616765206c656674\n"});
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    KitUnderTest again{crf_generator_config(dir.state.string())};
+    EXPECT_TRUE(again.start(CLOCK_TEST_START));
+    EXPECT_EQ(entity_name_command(again).second, std::string{"Stage left"});
+    // A later name replaces the one kept.
+    EXPECT_EQ(entity_name_command(again, "Stage right").first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(text_of(entity_name_file_of(dir)), serialize_entity_name(atdecc::aem::AtdeccString{"Stage right"}));
+    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
+    EXPECT_NE(configured, std::string{"Stage left"});
+}
+
+TEST(avb_entity_kit_entity_name, a_saved_name_that_cannot_be_read_leaves_the_configured_one)
+{
+    OwnStateDir const dir;
+    std::filesystem::create_directories(entity_name_file_of(dir).parent_path());
+    std::ofstream{entity_name_file_of(dir), std::ios::binary} << "not the file\n";
+    KitUnderTest kit{crf_generator_config(dir.state.string())};
+    KitUnderTest plain{crf_generator_config()};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    EXPECT_TRUE(plain.start(CLOCK_TEST_START));
+    EXPECT_EQ(entity_name_command(kit).second, entity_name_command(plain).second);
+    // The entity still takes a name, and saves it over what was there.
+    EXPECT_EQ(entity_name_command(kit, "Pit").first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(text_of(entity_name_file_of(dir)), std::string{"statusbar-entity-name v1\nname 506974\n"});
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    EXPECT_TRUE(plain.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_entity_name, with_no_state_directory_a_name_is_taken_and_not_kept)
+{
+    {
+        KitUnderTest kit{crf_generator_config()};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_EQ(entity_name_command(kit, "Stage left").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(entity_name_command(kit).second, std::string{"Stage left"});
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    KitUnderTest again{crf_generator_config()};
+    EXPECT_TRUE(again.start(CLOCK_TEST_START));
+    EXPECT_NE(entity_name_command(again).second, std::string{"Stage left"});
+    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
+}
+
 TEST(avb_entity_kit_clock_source, a_saved_file_that_names_no_source_of_the_model_or_cannot_be_read_changes_nothing)
 {
     for (std::string_view const text :

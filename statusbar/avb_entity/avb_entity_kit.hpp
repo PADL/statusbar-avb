@@ -29,6 +29,7 @@
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_clock_sources.hpp"
 #include "statusbar/avb_entity/avb_entity_crf_clock_recovery.hpp"
+#include "statusbar/avb_entity/avb_entity_entity_name_file.hpp"
 #include "statusbar/avb_entity/avb_entity_host.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
@@ -578,6 +579,17 @@ class AvbEntityKit
     void save_clock_sources(uint16_t domain, uint16_t source);
     /// The clock sources saved before the last stop, back in force.
     void restore_clock_sources();
+
+    // --- The entity name a controller set (Milan v1.3 5.3.13) ----------------
+    /// The file the entity name is saved in, empty when the machine has no state directory;
+    /// @p make as for clock_sources_file().
+    [[nodiscard]] auto entity_name_file(bool make) -> std::string;
+    /// A SET_NAME gave the entity the name @p name: it is saved, and accepted whether the save
+    /// worked or not (an error line says when it did not).
+    [[nodiscard]] auto save_entity_name(atdecc::aem::AtdeccString const& name) -> uint8_t;
+    /// At a start: every later SET_NAME of the entity name is saved, and the name saved before
+    /// the last stop, if any, is the entity's again.
+    void restore_entity_name();
 
     // --- The Talker Advertises of the last run (IEEE 802.1Q 35.2.2.8) -------
     /// The file the stream outputs' declared Talker Advertises are kept in, empty when the machine

@@ -1315,8 +1315,49 @@ void AvbEntityKit::restore_control_state(TimePoint const now)
 
 void AvbEntityKit::restore_saved_state(TimePoint const now)
 {
+    restore_entity_name();
     restore_clock_sources();
     restore_talker_holds(now);
+}
+
+auto AvbEntityKit::entity_name_file(bool const make) -> std::string
+{
+    if (make) {
+        return state_file(std::string{}, entity_state_file::ENTITY_NAME, true);
+    }
+    if (config_.state_dir.empty()) {
+        return {};
+    }
+    auto const dir = entity_state_dir_path(config_.state_dir, host_.components().acmp_listener.entity_id());
+    return entity_state_file_path(dir, entity_state_file::ENTITY_NAME);
+}
+
+auto AvbEntityKit::save_entity_name(atdecc::aem::AtdeccString const& name) -> uint8_t
+{
+    // Milan v1.3 5.3.13: "The PAAD-AE shall save them in a non-volatile memory and restore them
+    // after a power cycle." A name that cannot be saved is the entity's all the same until it stops.
+    auto const path = entity_name_file(true);
+    if (auto const saved = path.empty() ? success() : avb_entity::save_entity_name(path, name); !saved) {
+        host_.ctl_log().error("state: the entity name was not saved (error {})", saved.error().value());
+    }
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+void AvbEntityKit::restore_entity_name()
+{
+    storage_handler_.set_on_entity_name_changed(
+        [this](atdecc::aem::AtdeccString const& name) -> uint8_t { return save_entity_name(name); });
+    auto const path = entity_name_file(false);
+    auto const saved = path.empty() ? success(std::optional<atdecc::aem::AtdeccString>{}) : load_entity_name(path);
+    if (!saved) {
+        host_.ctl_log().error(
+            "state: the saved entity name could not be read (error {}); the configured one is used", saved.error().value());
+        return;
+    }
+    if (saved->has_value()) {
+        storage_handler_.manage_entity_name(**saved);
+        host_.ctl_log().status("state: the entity name a controller set is back in force");
+    }
 }
 
 auto AvbEntityKit::talker_advertises_file(bool const make) -> std::string
