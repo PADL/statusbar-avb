@@ -17,9 +17,11 @@ settings to be saved in non-volatile memory.
   `avb_entity_listener_bindings.hpp` file); a Milan listener's bindings are the
   host's `listener-bindings` file in the same directory (Milan v1.3 Section 5.3.8.3)
 
-The names (SET_NAME) and the talkers' presentation time offsets are the state
-directory's `entity-name`, `user-names` and `max-transit-times` files; a file's
-`[[name]]`, `[[presentation_offset]]` and `configured_*` keys are read and not applied.
+The names (SET_NAME), the talkers' presentation time offsets, the stream ports' audio
+mappings and what the Milan vendor unique commands set are the state directory's
+`entity-name`, `user-names`, `max-transit-times`, `audio-mappings` and `milan-settings`
+files; an older file's `[[name]]`, `[[presentation_offset]]`, `[[audio_map]]`,
+`[[media_clock_reference]]`, `system_unique_*` and `configured_*` keys are unknown keys, ignored.
 
 Not kept (Milan v1.2 Section 5.3.4): the lock and the registered controllers.
 The sampling rate is restored first, then the stream formats (a rate re-times
@@ -39,16 +41,6 @@ u64 values are hex strings.
 ```toml
 version = 1
 entity_model_id = "0x001b92fffe000001"
-configured_entity_name = "Bridge"              # the name the entity was given
-configured_presentation_offset_ns = 2000000    # the offsets it started at
-system_unique_id = "0x00000000000004d2"      # absent: 0, the default; of another type: left out, said
-system_unique_name = "FOH system"              # Milan v1.3's name; absent: empty
-
-[[name]]                  # descriptor_type, descriptor_index, name_index
-descriptor_type = 0
-descriptor_index = 0
-name_index = 0
-value = "FOH bridge"
 
 [[stream_format]]
 descriptor_type = 5       # STREAM_INPUT, or 6 STREAM_OUTPUT
@@ -62,10 +54,6 @@ rate = 96000
 [[clock_source]]
 clock_domain = 0
 clock_source = 1
-
-[[presentation_offset]]
-stream_output = 0
-ns = 2000000
 
 [[listener_binding]]
 stream_input = 0
