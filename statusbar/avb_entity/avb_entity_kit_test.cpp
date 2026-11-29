@@ -1065,20 +1065,21 @@ TEST(avb_entity_kit_maap, the_first_entity_available_waits_for_the_talker_addres
 {
     // A Milan listener that receives ENTITY_AVAILABLE while the block is still
     // being probed probes at once, is told TALKER_DEST_MAC_FAIL and sits out
-    // TMR_RETRY. Under the hold the host's Link Up starts everything but ADP
-    // and owes it; the acquirer's ready callback releases it. A Link Down
-    // cancels the debt and the next Link Up incurs it again. Driven at the
-    // host, since the fixture's MAAP socket never opens (see below).
+    // TMR_RETRY. Under the hold the host's Link Up starts ADP held, its
+    // TMR_DELAY running, and owes the ENTITY_AVAILABLE; the acquirer's ready
+    // callback releases it. A Link Down cancels the debt and the next Link Up
+    // incurs it again. Driven at the host, since the fixture's MAAP socket
+    // never opens (see below).
     KitUnderTest kit{make_config(2, "milan13")};
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     auto& host = kit->host();
     auto const advertising = [&host] { return adp_advertising(host.components().adp_advertiser); };
     host.hold_adp(true);
     host.on_link_up(TimePoint{std::chrono::seconds{2}});
-    EXPECT_FALSE(advertising());  // held
+    EXPECT_TRUE(advertising() && host.components().adp_advertiser.held());  // its TMR_DELAY runs, held
     EXPECT_TRUE(host.adp_owed());
     host.release_adp(TimePoint{std::chrono::seconds{3}});  // the block is defended
-    EXPECT_TRUE(advertising());
+    EXPECT_TRUE(advertising() && !host.components().adp_advertiser.held());
     EXPECT_FALSE(host.adp_owed());
     host.release_adp(TimePoint{std::chrono::seconds{3}});  // a re-defend owes nothing
     EXPECT_TRUE(advertising());

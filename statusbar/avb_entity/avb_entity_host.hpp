@@ -170,22 +170,25 @@ class AvbEntityHost
     void on_gptp_announce(TimePoint time, bool has_grandmaster);
     void on_timeout(TimePoint time);
 
-    /// Whether the Link Up starts everything but ADP and leaves ADP owed to
-    /// release_adp(). A kit acquiring its talker addresses through MAAP sets
-    /// it while the block is being probed: an ENTITY_AVAILABLE sent before
-    /// the block is defended has a Milan listener probe at once, be told
+    /// Whether the Link Up holds the first ENTITY_AVAILABLE for release_adp().
+    /// A kit acquiring its talker addresses through MAAP sets it while the
+    /// block is being probed: an ENTITY_AVAILABLE sent before the block is
+    /// defended has a Milan listener probe at once, be told
     /// TALKER_DEST_MAC_FAIL (IEEE 1722.1-2021 Table 8-3) and sit out its
-    /// retry timer, seconds a held ENTITY_AVAILABLE costs nobody. A Link Down
-    /// cancels what is owed; the next Link Up asks again. Off by default:
-    /// static addresses, or a MAAP set-up that fell back to them, hold
-    /// nothing.
+    /// retry timer, seconds a held ENTITY_AVAILABLE costs nobody. ADP starts at
+    /// the Link Up all the same (NanoAvbAdpAdvertiser::hold()), so Milan's
+    /// TMR_DELAY runs alongside the probing: the ENTITY_AVAILABLE goes at the
+    /// later of its end and release_adp(). A Link Down cancels what is owed;
+    /// the next Link Up asks again. Off by default: static addresses, or a
+    /// MAAP set-up that fell back to them, hold nothing.
     void hold_adp(bool const on) noexcept { adp_held_ = on; }
 
-    /// The talker addresses are defended: start ADP if a Link Up left it
-    /// owed. Nothing otherwise, so it is safe on every re-defend.
+    /// The talker addresses are defended: release the ENTITY_AVAILABLE a Link
+    /// Up left owed (at once if its TMR_DELAY has ended, else at its end).
+    /// Nothing otherwise, so it is safe on every re-defend.
     void release_adp(TimePoint time);
 
-    /// Whether a Link Up has left ADP owed to release_adp().
+    /// Whether a Link Up has left the first ENTITY_AVAILABLE held for release_adp().
     [[nodiscard]] auto adp_owed() const noexcept -> bool { return adp_owed_; }
 
     /// gPTP grandmaster @p grandmaster found by the Announce handler: the grandmaster in force for
@@ -602,7 +605,7 @@ class AvbEntityHost
     statusbar::sg14::inplace_function<void(), 64> on_milan_bindings_changed_{};
     bool running_{false};
     bool adp_held_{false};  ///< see hold_adp()
-    bool adp_owed_{false};  ///< a Link Up under the hold has not started ADP yet
+    bool adp_owed_{false};  ///< a Link Up under the hold holds the first ENTITY_AVAILABLE for release_adp()
 
     /// The ADP advertiser told the link is up: it advertises after TMR_DELAY (Milan v1.2 Section 5.6.3.5.3).
     void start_adp(TimePoint time);

@@ -2295,7 +2295,7 @@ auto AvbEntityKit::setup_maap_addresses(net::MessageReactor& reactor, TimePoint 
         (void)indices.try_push_back(spec.index);
     }
     maap_.set_on_ready_changed([this](bool) { notify_talker_gates(); });
-    // On (re)defend: release the ADP start the Link Up held back; the streams
+    // On (re)defend: release the ENTITY_AVAILABLE the Link Up held back; the streams
     // declare against the addresses. A conflict withdraws them and a new block
     // waits out 2 x LeaveAll (Milan v1.2 Table 5.3).
     return maap_.setup(

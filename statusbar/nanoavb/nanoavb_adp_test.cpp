@@ -639,9 +639,9 @@ TEST(nanoavb_adp, a_held_start_sends_at_the_release)
     EXPECT_EQ(sent, size_t{1});
 }
 
-// A stop() while held: ENTITY_DEPARTING goes (Milan v1.3 5.6.3.5.11 has it from DELAY too), nothing is owed after,
-// and the hold is kept: a later start() stays silent until released
-TEST(nanoavb_adp_milan, a_stop_while_held_departs_and_owes_nothing)
+// A stop() while held: ENTITY_DEPARTING goes (Milan v1.3 5.6.3.5.11 has it from DELAY too) and nothing is owed;
+// the hold is kept, so a later start() stays silent until the release, which sends what that start owes
+TEST(nanoavb_adp_milan, a_stop_while_held_departs_and_the_hold_is_kept)
 {
     MilanAdvertiser m;
     m.next_delay = milliseconds{100};
@@ -651,14 +651,11 @@ TEST(nanoavb_adp_milan, a_stop_while_held_departs_and_owes_nothing)
     (void)m.advertiser.stop(m.at());
     EXPECT_TRUE(m.available.empty());
     EXPECT_EQ(m.departing.size(), size_t{1});
-    m.advertiser.hold(false, m.at());
-    m.run_until(milliseconds{900});
-    EXPECT_TRUE(m.available.empty());  // stopped: nothing owed
-    EXPECT_TRUE(m.advertiser.held() == false);
-    m.advertiser.hold(true, m.at());
     (void)m.advertiser.start(m.at());
     m.run_until(milliseconds{4'900});
-    EXPECT_TRUE(m.available.empty());  // a start under a kept hold
+    EXPECT_TRUE(m.available.empty() && m.advertiser.held());
+    m.advertiser.hold(false, m.at());
+    EXPECT_TRUE(m.available == (std::vector<milliseconds>{milliseconds{4'900}}));
 }
 
 TEST(nanoavb_adp_milan, advertisements_are_five_seconds_plus_the_delay_apart)
