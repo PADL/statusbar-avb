@@ -429,7 +429,7 @@ void AvbEntityHost::release_adp(TimePoint const time)
         return;
     }
     adp_owed_ = false;
-    start_adp(time);
+    components_.adp_advertiser.hold(false, time);  // owed since the Link Up: at once if its TMR_DELAY has ended
 }
 
 void AvbEntityHost::start_adp(TimePoint const time)
@@ -510,11 +510,11 @@ void AvbEntityHost::wire_supervisor_callbacks()
         // port". An adoption follows from what the wire then says.
         (void)components_.msrp_handler.return_to_configured_domain(time);
         (void)components_.msrp_handler.declare_domain(time);
-        if (adp_held_) {
-            adp_owed_ = true;  // release_adp() starts it once the talker addresses are defended
-        } else {
-            start_adp(time);
-        }
+        // Under the hold ADP starts too, its TMR_DELAY drawn now (Milan v1.3 5.6.3.5.2, 5.6.3.5.3) and running while the
+        // talker addresses are acquired; release_adp() lets the ENTITY_AVAILABLE go once they are defended.
+        adp_owed_ = adp_held_;
+        components_.adp_advertiser.hold(adp_held_, time);
+        start_adp(time);
     };
 
     supervisor_ctx_.callbacks.enter_ready = [this](auto& /*ctx*/, TimePoint time) -> void {
