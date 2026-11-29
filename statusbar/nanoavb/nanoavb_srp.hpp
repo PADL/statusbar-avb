@@ -643,6 +643,31 @@ class MsrpHandler
     void set_talker_addresses_valid(bool const valid) noexcept { talker_addresses_valid_ = valid; }
     [[nodiscard]] auto talker_addresses_valid() const noexcept -> bool { return talker_addresses_valid_; }
 
+    /// Withhold talker stream @p stream_id's Talker attribute (@p held) from
+    /// @p now: while held it is not declared, and one declared is withdrawn,
+    /// whatever a listener wants; let go, it is declared again as it would
+    /// have been (at once, or under set_talker_waits_for_listener() while a
+    /// probe or a listener wants it). Its owner decides when its parameters
+    /// may be declared. Nothing is held unless asked.
+    void set_talker_withheld(StreamId const& stream_id, bool const held, TimePoint const now)
+    {
+        auto const it = std::find(withheld_talkers_.begin(), withheld_talkers_.end(), stream_id);
+        if (held && it == withheld_talkers_.end()) {
+            (void)withheld_talkers_.try_push_back(stream_id);
+        } else if (!held && it != withheld_talkers_.end()) {
+            withheld_talkers_.erase(it);
+        }
+        for (auto& stream : talker_streams_) {
+            if (stream.stream_id == stream_id) {
+                follow_talker_demand_for(stream, now);
+            }
+        }
+    }
+    [[nodiscard]] auto talker_withheld(StreamId const& stream_id) const noexcept -> bool
+    {
+        return std::find(withheld_talkers_.begin(), withheld_talkers_.end(), stream_id) != withheld_talkers_.end();
+    }
+
     /// A PROBE_TX_COMMAND (IEEE 1722.1's CONNECT_TX_COMMAND) for talker
     /// stream @p stream_id arrived at @p now. Remembered for
     /// TALKER_PROBE_VALIDITY whether or not the stream has been handed to
@@ -1209,13 +1234,16 @@ class MsrpHandler
         stream.state = TalkerReservationState::Waiting;
     }
 
-    /// Whether @p stream_id's Talker attribute is to be declared now. Always,
-    /// where the handler does not wait for a listener. Where it does, Milan
-    /// v1.3 4.3.3.1: the addresses are valid (condition 1), and a probe came
-    /// within TALKER_PROBE_VALIDITY or a Listener attribute for the stream
-    /// is registered on this port (condition 2).
+    /// Whether @p stream_id's Talker attribute is to be declared now: never
+    /// while withheld (set_talker_withheld). Else always, where the handler does not
+    /// wait for a listener. Where it does, Milan v1.3 4.3.3.1: the addresses
+    /// are valid (condition 1), and a probe came within TALKER_PROBE_VALIDITY
+    /// or a Listener attribute for the stream is registered (condition 2).
     [[nodiscard]] auto talker_wanted(StreamId const& stream_id, TimePoint const now) const noexcept -> bool
     {
+        if (talker_withheld(stream_id)) {
+            return false;
+        }
         if (!talker_waits_for_listener_) {
             return true;
         }
@@ -1637,6 +1665,7 @@ class MsrpHandler
     bool talker_addresses_valid_{true};      ///< Milan v1.3 4.3.3.1 condition 1 (set_talker_addresses_valid)
     statusbar::sg14::inplace_vector<TalkerStreamSrpInfo, MaxStreams> talker_streams_;
     statusbar::sg14::inplace_vector<TalkerProbe, MaxStreams> talker_probes_;
+    statusbar::sg14::inplace_vector<StreamId, MaxStreams> withheld_talkers_;  ///< set_talker_withheld's
     statusbar::sg14::inplace_vector<ListenerStreamSrpInfo, MaxStreams> listener_streams_;
     statusbar::srp::msrp::MsrpParticipantT<Limits> participant_;
     TimePoint last_event_time_{};  ///< time of the current receive_packet()/tick() (for observer re-declares)

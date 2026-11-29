@@ -340,6 +340,17 @@ class AvbEntityKit
     /// or were lost to a conflict. Until valid, a Milan probe is answered
     /// TALKER_DEST_MAC_FAIL and nothing is declared.
     void notify_talker_addresses(bool valid);
+    /// Reactor thread: hold talker stream @p idx's Talker attribute back (@p held) from @p now, for
+    /// its owner to declare it only once it may: while held the stream has no valid destination
+    /// (Milan v1.3 4.3.3.1 condition 1), so a probe is answered TALKER_DEST_MAC_FAIL (5.5.4.1
+    /// step 3) and the listener retries; no Talker attribute is declared, and one declared is
+    /// withdrawn. Let go, it is declared as it would have been: a probe of the last 15 s counts.
+    void hold_talker_declaration(uint16_t idx, bool held, TimePoint now);
+    /// Whether talker stream @p idx's Talker attribute is held back (hold_talker_declaration).
+    [[nodiscard]] auto talker_declaration_held(uint16_t const idx) const noexcept -> bool
+    {
+        return idx < declaration_held_.size() && declaration_held_.test(idx);
+    }
     // --- Presentation time offset (Milan v1.2 Section 5.3.7.6) ------------------
 
     /// Talker stream @p idx's presentation time offset in ns (any thread); starts
@@ -1203,6 +1214,7 @@ class AvbEntityKit
     std::shared_ptr<AvbEntityKit* const> declaration_timer_token_{};
     /// The registered Listener per talker stream (refresh_talker_listener).
     std::array<srp::msrp::ListenerDeclaration, MAX_ENTITY_STREAMS> talker_listener_{};
+    std::bitset<MAX_ENTITY_STREAMS> declaration_held_;  ///< hold_talker_declaration's, by talker stream index
     /// Per talker stream presentation time offset (written on the reactor,
     /// read by the data plane and GET_STREAM_INFO).
     std::array<std::atomic<uint32_t>, MAX_ENTITY_STREAMS> presentation_offset_ns_{};

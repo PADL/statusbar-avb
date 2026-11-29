@@ -46,6 +46,16 @@ after the next LeaveAll received.
 A classic (non-Milan) entity does not wait: every stream handed to the handler is
 declared at once.
 
+An owner that may not declare a stream yet (its parameters not final) holds it back
+with `AvbEntityKit::hold_talker_declaration`. While held, the stream has no valid
+destination address (condition 1): a PROBE_TX is answered TALKER_DEST_MAC_FAIL
+(Section 5.5.4.1 step 3), so the listener retries 4 s later (Section 5.5.3.6.18
+step 3), and the handler declares nothing for it (`MsrpHandler::set_talker_withheld`),
+withdrawing a declaration it had. Let go, the stream is declared as it would have
+been: a probe of the last 15 s (the held one counts) declares it at once, and the
+listener's retry is answered SUCCESS. Nothing is held unless an owner asks; a
+classic entity's held stream is likewise declared only once let go.
+
 ## The transmit gate
 
 `TalkerGate` evaluates SRP admission per stream, independently of every other
