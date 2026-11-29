@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
@@ -590,11 +591,17 @@ struct KitPair
     explicit KitPair(std::string_view const profile, std::string bindings_path = {})
         : KitPair{profile, make_io_config(LISTENER_ID, profile, std::move(bindings_path))}
     {}
-    /// The listener from @p listener_config, the talker a plain one of @p profile.
-    KitPair(std::string_view const profile, AvbEntityAudioIOConfig listener_config)
+    /// The listener from @p listener_config, the talker a plain one of @p profile, @p before_start done to both first.
+    KitPair(
+        std::string_view const profile,
+        AvbEntityAudioIOConfig listener_config,
+        std::function<void(KitUnderTest& listener, KitUnderTest& talker)> const& before_start = {})
         : listener{std::move(listener_config)}
         , talker{make_io_config(TALKER_ID, profile)}
     {
+        if (before_start) {
+            before_start(listener, talker);
+        }
         bring_up(listener);
         bring_up(talker);
         hook(listener, acmp_to_talker, msrp_to_talker);
@@ -2938,6 +2945,35 @@ TEST(avb_entity_kit_stream_info, a_milan_stream_input_reads_as_table_5_8_has_it_
     EXPECT_EQ(info.flags.get(), info_flag::STREAM_FORMAT_VALID);
     EXPECT_EQ(info.stream_id, Eui64{});
     EXPECT_EQ(info.msrp_accumulated_latency.get(), 0U);
+}
+
+// set_on_upstream_max_transit_time(), set before start: a Milan sink that settles has its talker's offset read and
+// reported (unknown here: the fixture's ATDECC socket sends nothing); one that unsettles is reported unknown, and one
+// that settles again is read again
+TEST(avb_entity_kit_stream_info, a_settled_sink_s_talker_offset_is_read_through_the_kit)
+{
+    std::vector<std::pair<uint16_t, std::optional<uint64_t>>> reports;
+    KitPair pair{"milan13", make_io_config(LISTENER_ID, "milan13"), [&reports](KitUnderTest& listener, KitUnderTest&) {
+                     listener->set_on_upstream_max_transit_time(
+                         [&reports](uint16_t const index, std::optional<uint64_t> const ns) { reports.emplace_back(index, ns); });
+                 }};
+    talker_advertises(pair, 1);  // discovered: the reader has the talker's MAC
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(!reports.empty() && reports.front().first == pair.sink && !reports.front().second.has_value());
+    size_t const settled = reports.size();
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
+    EXPECT_TRUE(reports.size() == settled + 1 && reports.back().first == pair.sink && !reports.back().second.has_value());
+
+    pair.bind();  // settled again: read again
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(reports.size() > settled + 1 && reports.back().first == pair.sink);
+    size_t const again = reports.size();
+    EXPECT_TRUE(pair.listener->read_upstream_max_transit_time(pair.sink));  // the owner's read on the running binding
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(reports.size() > again && reports.back().first == pair.sink);
+    EXPECT_FALSE(pair.listener->read_upstream_max_transit_time(uint16_t{60}));  // no such sink
 }
 
 TEST(avb_entity_kit_stream_info, each_change_of_a_milan_stream_input_is_told_once_at_the_end_of_its_cycle)
