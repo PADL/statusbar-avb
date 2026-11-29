@@ -157,6 +157,12 @@ class NanoAvbAdpAdvertiser
     /// @return Success or error if not advertising
     [[nodiscard]] auto stop(TimePoint now) -> Status;
 
+    /// For a start: while @p on, nothing is sent; advertising and Milan's TMR_DELAY run as without it. Released at @p
+    /// now, what is owed goes at once if its delay has ended, else when it does. Off by default; kept across stop().
+    void hold(bool on, TimePoint now);
+    /// Whether hold() holds what is owed.
+    [[nodiscard]] auto held() const noexcept -> bool { return held_; }
+
     // Entity State Changes
 
     /// Notify that entity state has changed
@@ -300,6 +306,8 @@ class NanoAvbAdpAdvertiser
     void begin_milan_delay(TimePoint now, std::chrono::milliseconds longest) noexcept;
     /// start() under Milan: 5.6.3.5.2 the first time, 5.6.3.5.3 (LINK_UP) after.
     void start_milan(TimePoint now) noexcept;
+    /// Without Milan: an ENTITY_AVAILABLE at once, or owed while held.
+    void start_at_once(TimePoint now);
     /// tick() under Milan: TMR_DELAY and TMR_ADVERTISE, and a change that asked.
     void tick_milan(TimePoint now);
     /// An ENTITY_DISCOVER that is for us, while advertising.
@@ -335,6 +343,8 @@ class NanoAvbAdpAdvertiser
     TimePoint milan_deadline_{};         ///< when TMR_DELAY (in Delay) or TMR_ADVERTISE (in Waiting) ends
     bool milan_started_before_ = false;  ///< a start() after the first is a LINK_UP
     bool milan_change_pending_ = false;  ///< notify_entity_changed() since the last tick()
+    bool held_ = false;                  ///< see hold()
+    bool owed_ = false;                  ///< without Milan: start()'s ENTITY_AVAILABLE, held
     uint32_t random_state_;              ///< xorshift32, for TMR_DELAY
     statusbar::sg14::inplace_function<std::chrono::milliseconds(std::chrono::milliseconds), 64> random_delay_{};
 };

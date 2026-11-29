@@ -439,7 +439,9 @@ void AtdeccNetHandler::log_status()
         "ticks={} ptp_wakes={} adp={} acmp_t={} acmp_l={}",
         tick_count_,
         wakes,
-        adp_advertiser_.state() == AdpAdvertiserState::Advertising ? logging::lit("Advertising") : logging::lit("Stopped"),
+        adp_advertiser_.state() != AdpAdvertiserState::Advertising ? logging::lit("Stopped")
+            : adp_advertiser_.held()                               ? logging::lit("Held")
+                                                                   : logging::lit("Advertising"),
         talker_connections,
         listener_connections());
 }
