@@ -12,6 +12,7 @@
 ///
 /// No direct coupling to the network layer — only shared model types.
 
+#include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc_tools/atdecc_controller_model.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/tui/tui.hpp"
@@ -32,7 +33,7 @@ enum class ControllerMode
     SelectListener,            ///< Talker pending, waiting for listener selection
     DisconnectSelectListener,  ///< Talker pending for disconnect, waiting for listener
     EntityDetail,              ///< Browsing entity descriptors
-    TextEntry,                 ///< Typing a name or a max transit time on the status line
+    TextEntry,                 ///< Typing a name, a max transit time, a stream port or mappings on the status line
 };
 
 /// What a line being typed is for.
@@ -41,6 +42,9 @@ enum class TextEntryKind : uint8_t
     StreamName,      ///< The object name of a stream input or output (SET_NAME)
     EntityName,      ///< An entity's name (SET_NAME of the ENTITY descriptor, name 0)
     MaxTransitTime,  ///< A stream output's presentation time offset in nanoseconds (SET_MAX_TRANSIT_TIME)
+    AudioMapPort,    ///< The index of the stream port whose audio map to read (GET_AUDIO_MAP)
+    AddMappings,     ///< A stream port's index and the mappings to add to it (ADD_AUDIO_MAPPINGS)
+    RemoveMappings,  ///< A stream port's index and the mappings to remove from it (REMOVE_AUDIO_MAPPINGS)
 };
 
 /// A line the user is typing: what it is for, whose it is, and the text so far.
@@ -139,8 +143,25 @@ class ControllerTuiApp
     void on_connection_added(ActiveConnection conn);
     void on_connection_removed(ieee::Eui64 const& listener_entity_id, uint16_t listener_unique_id);
     void on_entity_detail_ready(EntityDetail detail);
-    /// A SET_NAME the entity took: its descriptor is read again, so the lists show the new name.
+    /// What follows a command the entity took: a name set has its descriptor read again, an
+    /// audio map read is shown, mappings added or removed have their port's map read again.
     void on_command_completed(CommandCompletedEvent const& event);
+    /// A SET_NAME the entity took: its descriptor is read again, so the lists show the new name.
+    void read_descriptor_again(CommandCompletedEvent const& event);
+    /// A GET_AUDIO_MAP answer into the detail pane, one line a mapping: map 0 opens the view, a
+    /// later map of the same port is added to it, and the map after it is asked for.
+    void show_audio_map(CommandCompletedEvent const& event);
+    /// Make the detail pane the map view of the port @p header names, unless it is that already
+    /// and @p header is of a later map than the first.
+    void open_map_view(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header);
+    /// The mappings one GET_AUDIO_MAP answer carries, as lines of the map view; "(no mapping)" after the last map of a port with none.
+    void add_map_lines(atdecc::aem::AemAudioMapResponseHeader const& header, std::span<uint8_t const> mappings);
+    /// GET_AUDIO_MAP of the map after the one @p header is of, when the port has one.
+    void ask_for_next_map(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header);
+    /// An ADD_AUDIO_MAPPINGS or REMOVE_AUDIO_MAPPINGS the entity took: its port's map is read again.
+    void read_audio_map_again(CommandCompletedEvent const& event);
+    /// The name of entity @p id as the stream lists have it; its ID in text when they have none.
+    [[nodiscard]] auto entity_name_of(ieee::Eui64 const& id) const -> std::string;
 
     // Detail / selection helpers
     void set_entity_detail(EntityDetail detail);
@@ -172,6 +193,9 @@ class ControllerTuiApp
     void begin_rename_stream();
     void begin_rename_entity();
     void begin_max_transit_time();
+    /// m, + and -: the audio map of a stream port of the entity under the cursor, an input port
+    /// in the listener pane and an output port in the talker pane.
+    void begin_audio_map(TextEntryKind kind);
     void begin_text_entry(TextEntryKind kind, StreamRequest const& request, std::string prompt);
     void handle_key_text_entry(int key);
     /// Whether the line being typed takes @p key: digits for a time, any printable octet for a name, up to its length.
@@ -181,8 +205,15 @@ class ControllerTuiApp
     void end_text_entry(std::string status);
     /// The prompt and the text typed so far onto the status line.
     void show_text_entry();
-    /// The action the finished line asks for; nullopt for a time that is not a number.
+    /// The action the finished line asks for; nullopt for a time that is not a number, a port
+    /// that is no index, or mappings that are not a list of them.
     [[nodiscard]] auto text_entry_action() const -> std::optional<ControllerAction>;
+    /// text_entry_action() of a name or a max transit time.
+    [[nodiscard]] auto name_or_time_entry_action() const -> std::optional<ControllerAction>;
+    /// text_entry_action() of a stream port to read, or of a port and mappings: "<port> <mappings>".
+    [[nodiscard]] auto audio_map_entry_action() const -> std::optional<ControllerAction>;
+    /// What the status line says once the finished line is sent.
+    [[nodiscard]] auto sending_status() const -> std::string;
 
     void connection_cursor_up();
     void connection_cursor_down();
@@ -216,6 +247,15 @@ class ControllerTuiApp
     std::vector<ActiveConnection> connections_;
     std::optional<EntityDetail> entity_detail_;
     std::optional<TextEntry> entry_;
+    /// The stream port whose audio map the detail pane shows; unset while it shows descriptors.
+    struct ShownMap
+    {
+        ieee::Eui64 entity_id{};
+        uint16_t port_type{0};
+        uint16_t port_index{0};
+        uint16_t mappings{0};
+    };
+    std::optional<ShownMap> shown_map_;
     /// The status that arrived while a line was being typed: shown again when the entry ends.
     std::string status_behind_entry_;
     size_t detail_scroll_{0};

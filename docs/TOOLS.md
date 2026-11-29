@@ -151,7 +151,7 @@ socket (default) or, on macOS, the system AVB framework (needed to reach the
 Mac's own virtual entities); `statusbar-atdecc-controller` takes the same
 `--backend`.
 
-In `statusbar-atdecc-controller` three keys type a value on the status
+In `statusbar-atdecc-controller` six keys type a value on the status
 line, sent with Enter and dropped with Esc:
 
 | Key | Where | What it sends |
@@ -159,6 +159,9 @@ line, sent with Enter and dropped with Esc:
 | `n` | on a stream in the talker or listener pane | SET_NAME of that STREAM_OUTPUT or STREAM_INPUT (its object name) |
 | `N` | on a stream in either pane; `n` or `N` in an entity's detail view | SET_NAME of that entity's name |
 | `t` | on a stream in the talker pane | SET_MAX_TRANSIT_TIME of that STREAM_OUTPUT, in nanoseconds |
+| `m` | on a stream in the talker or listener pane | GET_AUDIO_MAP of a stream port of that stream's entity: type the port's index (nothing for port 0) |
+| `+` | the same | ADD_AUDIO_MAPPINGS: type the port's index, a space, and the mappings |
+| `-` | the same | REMOVE_AUDIO_MAPPINGS: the same line |
 
 A name is cut at 64 octets; an empty one is sent as it is, which an entity
 that keeps its model's names takes as "the default again". A name the
@@ -169,6 +172,22 @@ same commands are `ControllerService::set_name()`, `get_name()`,
 `set_max_transit_time()` and `get_max_transit_time()`, and the
 `ControllerSimple` actions SetName, GetName, SetMaxTransitTime and
 GetMaxTransitTime, for a program built on the controller.
+
+For the three audio map keys the pane says which way the port faces: a
+STREAM_PORT_INPUT in the listener pane, a STREAM_PORT_OUTPUT in the talker
+pane. The stream under the cursor only names the entity; the port is the
+one typed, since an entity may have one port for all its streams or one
+for each. Mappings are written as for `atdecc-ctl` (below), so a line is
+`1 1:1:0:0,1:0:1:0`: port 1, then `stream:channel:cluster:channel` with
+commas between. A line that is not that is cleared and can be typed again.
+
+The map an entity answers is shown in the right pane, one mapping a line,
+what is fed and then what feeds it (`cluster 0 channel 0 <- stream 1
+channel 1` for an input port). A port whose mappings fill more than one
+map has the others asked for and added to the same view. After an add or
+a remove the entity took, the port's map is read again, so the pane shows
+the result; a refusal is on the status line with the mappings it was
+about. Esc leaves the view.
 
 The name and max transit time commands take `--entity` and:
 
@@ -227,7 +246,8 @@ mapping names (5.4.2.7), so an input is narrowed by removing the mappings
 of the channels that go and then setting the format. The same commands
 are `ControllerService::get_audio_map()` and `change_audio_mappings()`,
 and the `ControllerSimple` actions GetAudioMap, AddAudioMappings and
-RemoveAudioMappings; `statusbar-atdecc-controller` has no key for them.
+RemoveAudioMappings; in `statusbar-atdecc-controller` they are the keys
+`m`, `+` and `-` (above).
 
 An entity may be named by its entity ID in place of its name
 (`--entity=00:11:22:ff:fe:33:44:55`). The tool waits for it as it does for

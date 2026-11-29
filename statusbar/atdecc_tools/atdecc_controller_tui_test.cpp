@@ -1339,6 +1339,277 @@ TEST(controller_app_text, a_name_the_entity_took_has_its_descriptor_read_again)
     EXPECT_TRUE(app.take_pending_actions().empty());
 }
 
+// ---------------------------------------------------------------------------
+// Audio maps: GET_AUDIO_MAP, ADD_AUDIO_MAPPINGS and REMOVE_AUDIO_MAPPINGS
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr Eui64 TALKER_A{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+constexpr Eui64 LISTENER_B{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+constexpr Eui64 BOTH_C{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11};
+
+/// A command of @p type that @p entity answered @p status with @p response.
+auto completed(Eui64 const& entity, uint16_t const type, uint8_t const status, std::initializer_list<uint8_t> const response)
+    -> CommandCompletedEvent
+{
+    CommandCompletedEvent done{};
+    done.entity_id = entity;
+    done.command_type = type;
+    done.delivery = atdecc::AemCommandDelivery::Responded;
+    done.aem_status = status;
+    done.response.assign(response.begin(), response.end());
+    return done;
+}
+
+/// The texts of the lines the detail pane shows.
+auto detail_lines(ControllerTuiApp const& app) -> std::vector<std::string>
+{
+    std::vector<std::string> lines;
+    for (auto const& line : app.entity_detail()->lines) {
+        lines.push_back(line.text);
+    }
+    return lines;
+}
+
+}  // namespace
+
+TEST(controller_app_maps, m_reads_the_audio_map_of_a_stream_port_of_the_entity_under_the_cursor)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    (void)app.take_pending_actions();
+
+    // In the talker pane the port is an output port.
+    app.handle_key('m');
+    EXPECT_TRUE(app.mode() == ControllerMode::TextEntry);
+    EXPECT_TRUE(app.text_entry() != nullptr && app.text_entry()->kind == TextEntryKind::AudioMapPort);
+    EXPECT_TRUE(app.status_message().find("Audio map of Talker A, output port") != std::string_view::npos);
+    type(app, "1x 2:");  // only digits are taken
+    EXPECT_TRUE(app.status_message().ends_with(": 12_"));
+    app.handle_key(KEY_ENTER);
+    EXPECT_TRUE(app.mode() == ControllerMode::Normal);
+    EXPECT_TRUE(app.status_message().find("Reading the audio map of port 12") != std::string_view::npos);
+    auto const out = action_of(app.take_pending_actions(), ControllerActionKind::GetAudioMap);
+    EXPECT_TRUE(out.has_value());
+    EXPECT_EQ(out->request.talker_entity_id, TALKER_A);
+    EXPECT_EQ(out->request.desc_type, 0x000f);  // STREAM_PORT_OUTPUT
+    EXPECT_EQ(out->request.desc_index, 12);
+    EXPECT_EQ(out->request.map_index, 0);
+
+    // In the listener pane it is an input port; with nothing typed, port 0.
+    app.handle_key('l');
+    app.handle_key('m');
+    EXPECT_TRUE(app.status_message().find("Audio map of Listener B, input port") != std::string_view::npos);
+    app.handle_key(KEY_ENTER);
+    auto const in = action_of(app.take_pending_actions(), ControllerActionKind::GetAudioMap);
+    EXPECT_TRUE(in.has_value());
+    EXPECT_EQ(in->request.talker_entity_id, LISTENER_B);
+    EXPECT_EQ(in->request.desc_type, 0x000e);  // STREAM_PORT_INPUT
+    EXPECT_EQ(in->request.desc_index, 0);
+
+    // A port index has five digits at most, and one past 65535 is none: the line starts again.
+    app.handle_key('m');
+    type(app, "655369");
+    EXPECT_TRUE(app.status_message().ends_with(": 65536_"));
+    app.handle_key(KEY_ENTER);
+    EXPECT_TRUE(app.mode() == ControllerMode::TextEntry);
+    EXPECT_TRUE(app.take_pending_actions().empty());
+    app.handle_key(KEY_ESCAPE);
+    EXPECT_TRUE(app.mode() == ControllerMode::Normal);
+}
+
+TEST(controller_app_maps, plus_and_minus_send_a_port_and_its_mappings)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    (void)app.take_pending_actions();
+    app.handle_key('l');
+    app.handle_key('j');  // to L0 of Both C
+
+    app.handle_key('+');
+    EXPECT_TRUE(app.text_entry() != nullptr && app.text_entry()->kind == TextEntryKind::AddMappings);
+    EXPECT_TRUE(app.status_message().find("Add to Both C input port (port stream:ch:cluster:ch,...)") != std::string_view::npos);
+    type(app, "1 1:1:0:0,1:0:1:0x");  // digits, colons, commas and spaces
+    EXPECT_TRUE(app.status_message().ends_with(": 1 1:1:0:0,1:0:1:0_"));
+    app.handle_key(KEY_ENTER);
+    EXPECT_TRUE(app.mode() == ControllerMode::Normal);
+    EXPECT_TRUE(app.status_message().find("Adding mappings: 1 1:1:0:0,1:0:1:0") != std::string_view::npos);
+    auto const add = action_of(app.take_pending_actions(), ControllerActionKind::AddAudioMappings);
+    EXPECT_TRUE(add.has_value());
+    EXPECT_EQ(add->request.talker_entity_id, BOTH_C);
+    EXPECT_EQ(add->request.desc_type, 0x000e);
+    EXPECT_EQ(add->request.desc_index, 1);
+    std::vector<uint8_t> const wire{0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0};
+    EXPECT_TRUE(std::ranges::equal(add->request.control_values, wire));
+
+    // In the talker pane, an output port; a port left out before the space is port 0.
+    app.handle_key('h');
+    app.handle_key('-');
+    EXPECT_TRUE(app.text_entry() != nullptr && app.text_entry()->kind == TextEntryKind::RemoveMappings);
+    EXPECT_TRUE(app.status_message().find("Remove from Talker A output port") != std::string_view::npos);
+    type(app, " 0:2:4:0");
+    app.handle_key(KEY_ENTER);
+    auto const remove = action_of(app.take_pending_actions(), ControllerActionKind::RemoveAudioMappings);
+    EXPECT_TRUE(remove.has_value());
+    EXPECT_TRUE(remove->request.desc_type == 0x000f && remove->request.desc_index == 0);
+    EXPECT_EQ(remove->request.control_values.size(), size_t{8});
+}
+
+TEST(controller_app_maps, a_line_that_is_no_port_and_mappings_sends_nothing_and_starts_again)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    (void)app.take_pending_actions();
+    for (std::string_view const bad : {"", "1", "1 ", "1 1:0:0", "1 1:0:0:0,", "70000 1:0:0:0", "1 1:0:0:0 2:0:0:0"}) {
+        app.handle_key('+');
+        type(app, bad);
+        app.handle_key(KEY_ENTER);
+        EXPECT_TRUE(app.mode() == ControllerMode::TextEntry);
+        EXPECT_TRUE(app.text_entry() != nullptr && app.text_entry()->text.empty());
+        EXPECT_TRUE(app.take_pending_actions().empty());
+        app.handle_key(KEY_ESCAPE);
+    }
+    // Where there is no stream under the cursor there is no entity to ask.
+    ControllerTuiApp empty{};
+    for (int const key : {'m', '+', '-'}) {
+        empty.handle_key(key);
+        EXPECT_TRUE(empty.mode() == ControllerMode::Normal);
+        EXPECT_TRUE(empty.status_message().find("An audio map is a stream port's") != std::string_view::npos);
+        empty.set_status("Ready");
+    }
+}
+
+TEST(controller_app_maps, an_audio_map_the_entity_answered_is_shown_and_its_later_maps_are_asked_for)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    (void)app.take_pending_actions();
+
+    // STREAM_PORT_INPUT 1 of Both C: map 0 of 2 with two mappings.
+    app.handle_event(completed(
+        BOTH_C,
+        atdecc::AEM_COMMAND_GET_AUDIO_MAP,
+        atdecc::AEM_STATUS_SUCCESS,
+        {0x00, 0x0e, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0}));
+    EXPECT_TRUE(app.mode() == ControllerMode::EntityDetail);
+    EXPECT_TRUE(app.entity_detail() != nullptr && app.entity_detail()->name == "Both C: audio map of STREAM_PORT_INPUT 1");
+    EXPECT_TRUE(app.entity_detail()->lines.front().bold);
+    EXPECT_TRUE(
+        (detail_lines(app) ==
+         std::vector<std::string>{
+             "Audio map of STREAM_PORT_INPUT 1",
+             "  cluster 0 channel 0  <-  stream 1 channel 1",
+             "  cluster 1 channel 0  <-  stream 1 channel 0"}));
+    EXPECT_TRUE(app.status_message().find("2 mappings of STREAM_PORT_INPUT 1") != std::string_view::npos);
+    auto const next = action_of(app.take_pending_actions(), ControllerActionKind::GetAudioMap);
+    EXPECT_TRUE(next.has_value());
+    EXPECT_TRUE(next->request.talker_entity_id == BOTH_C && next->request.desc_type == 0x000e);
+    EXPECT_TRUE(next->request.desc_index == 1 && next->request.map_index == 1);
+
+    // Map 1 of 2 is added to the view; there is no map after it to ask for.
+    app.handle_event(
+        completed(BOTH_C, atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::AEM_STATUS_SUCCESS, {0x00, 0x0e, 0x00, 0x01, 0x00, 0x01, 0x00,
+                                                                                          0x02, 0x00, 0x01, 0x00, 0x00, 0,    1,
+                                                                                          0,    7,    0,    200,  0,    0}));
+    EXPECT_EQ(detail_lines(app).size(), size_t{4});
+    EXPECT_EQ(detail_lines(app).back(), std::string{"  cluster 200 channel 0  <-  stream 1 channel 7"});
+    EXPECT_TRUE(app.status_message().find("3 mappings of STREAM_PORT_INPUT 1") != std::string_view::npos);
+    EXPECT_TRUE(app.take_pending_actions().empty());
+
+    // Esc leaves the view, as it leaves the descriptors.
+    app.handle_key(KEY_ESCAPE);
+    EXPECT_TRUE(app.mode() == ControllerMode::Normal && app.entity_detail() == nullptr);
+}
+
+TEST(controller_app_maps, an_output_ports_map_reads_stream_from_cluster_and_an_empty_one_says_so)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    app.handle_event(completed(
+        TALKER_A, atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::AEM_STATUS_SUCCESS, {0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                                                                  0x01, 0x00, 0x01, 0x00, 0x00, 0,    0,
+                                                                                  0,    2,    0,    4,    0,    0}));
+    EXPECT_TRUE(
+        (detail_lines(app) ==
+         std::vector<std::string>{"Audio map of STREAM_PORT_OUTPUT 0", "  stream 0 channel 2  <-  cluster 4 channel 0"}));
+
+    // A port with no mapping, of an entity the lists do not have: it is named by its ID.
+    Eui64 const stranger{0x02, 0x00, 0x00, 0xff, 0xfe, 0x00, 0x00, 0x09};
+    app.handle_event(completed(
+        stranger,
+        atdecc::AEM_COMMAND_GET_AUDIO_MAP,
+        atdecc::AEM_STATUS_SUCCESS,
+        {0x00, 0x0e, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}));
+    EXPECT_TRUE((detail_lines(app) == std::vector<std::string>{"Audio map of STREAM_PORT_INPUT 3", "  (no mapping)"}));
+    EXPECT_TRUE(app.entity_detail()->name.find("02:00:00:ff:fe:00:00:09") != std::string::npos);
+    EXPECT_TRUE(app.status_message().find("0 mappings of STREAM_PORT_INPUT 3") != std::string_view::npos);
+}
+
+TEST(controller_app_maps, a_map_the_entity_refused_or_cut_short_shows_nothing)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    (void)app.take_pending_actions();
+    app.handle_event(completed(
+        BOTH_C,
+        atdecc::AEM_COMMAND_GET_AUDIO_MAP,
+        atdecc::AEM_STATUS_NOT_SUPPORTED,
+        {0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+    app.handle_event(
+        completed(BOTH_C, atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::AEM_STATUS_SUCCESS, {0x00, 0x0e, 0x00, 0x00, 0x00, 0x00}));
+    EXPECT_TRUE(app.mode() == ControllerMode::Normal && app.entity_detail() == nullptr);
+    EXPECT_TRUE(app.take_pending_actions().empty());
+}
+
+TEST(controller_app_maps, mappings_the_entity_took_have_their_ports_map_read_again)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    (void)app.take_pending_actions();
+    for (uint16_t const command : {atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS, atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS}) {
+        app.handle_event(completed(
+            BOTH_C, command, atdecc::AEM_STATUS_SUCCESS, {0x00, 0x0e, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 0}));
+        auto const read = action_of(app.take_pending_actions(), ControllerActionKind::GetAudioMap);
+        EXPECT_TRUE(read.has_value());
+        EXPECT_TRUE(read->request.talker_entity_id == BOTH_C && read->request.desc_type == 0x000e);
+        EXPECT_TRUE(read->request.desc_index == 1 && read->request.map_index == 0);
+    }
+    // Mappings the entity refused change nothing: there is nothing new to read.
+    app.handle_event(completed(
+        BOTH_C,
+        atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS,
+        atdecc::AEM_STATUS_BAD_ARGUMENTS,
+        {0x00, 0x0e, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0}));
+    EXPECT_TRUE(app.take_pending_actions().empty());
+}
+
+TEST(controller_app_maps, a_later_map_of_another_port_than_the_one_shown_starts_its_own_view)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    app.handle_event(
+        completed(BOTH_C, atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::AEM_STATUS_SUCCESS, {0x00, 0x0e, 0x00, 0x01, 0x00, 0x00, 0x00,
+                                                                                          0x02, 0x00, 0x01, 0x00, 0x00, 0,    1,
+                                                                                          0,    1,    0,    0,    0,    0}));
+    EXPECT_EQ(detail_lines(app).size(), size_t{2});
+    app.handle_event(
+        completed(BOTH_C, atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::AEM_STATUS_SUCCESS, {0x00, 0x0e, 0x00, 0x00, 0x00, 0x01, 0x00,
+                                                                                          0x02, 0x00, 0x01, 0x00, 0x00, 0,    0,
+                                                                                          0,    5,    0,    5,    0,    0}));
+    EXPECT_TRUE(
+        (detail_lines(app) ==
+         std::vector<std::string>{"Audio map of STREAM_PORT_INPUT 0", "  cluster 5 channel 0  <-  stream 0 channel 5"}));
+    // The descriptors of an entity take the pane back, and a map read after them starts anew.
+    app.handle_event(EntityDetailReadyEvent{.detail = EntityDetail{.entity_id = BOTH_C, .name = "Both C", .lines = {}}});
+    app.handle_event(completed(
+        BOTH_C,
+        atdecc::AEM_COMMAND_GET_AUDIO_MAP,
+        atdecc::AEM_STATUS_SUCCESS,
+        {0x00, 0x0e, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00}));
+    EXPECT_TRUE((detail_lines(app) == std::vector<std::string>{"Audio map of STREAM_PORT_INPUT 0", "  (no mapping)"}));
+}
+
 TEST(controller_app_rows, stream_names_and_formats_in_rows)
 {
     ControllerTuiApp app{};

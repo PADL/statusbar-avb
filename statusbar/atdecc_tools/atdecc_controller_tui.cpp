@@ -3,6 +3,8 @@
 
 #include "statusbar/atdecc_tools/atdecc_controller_tui.hpp"
 
+#include "statusbar/atdecc_tools/atdecc_audio_map_text.hpp"
+#include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/tui/tui.hpp"
 
@@ -211,6 +213,10 @@ auto ControllerTuiApp::handle_key_normal(int key) -> bool
         begin_rename_entity();
     } else if (key == 't') {
         begin_max_transit_time();
+    } else if (key == 'm') {
+        begin_audio_map(TextEntryKind::AudioMapPort);
+    } else if (key == '+' || key == '-') {
+        begin_audio_map(key == '+' ? TextEntryKind::AddMappings : TextEntryKind::RemoveMappings);
     } else if (key == 'q' || key == 'Q') {
         return false;
     }
@@ -274,6 +280,108 @@ constexpr uint16_t STREAM_INPUT = 0x0005;
 constexpr uint16_t STREAM_OUTPUT = 0x0006;
 constexpr size_t NAME_OCTETS = 64;  ///< an ATDECC string
 constexpr size_t TIME_DIGITS = 20;  ///< the most a 64-bit count of nanoseconds has
+constexpr uint16_t STREAM_PORT_INPUT = 0x000e;
+constexpr uint16_t STREAM_PORT_OUTPUT = 0x000f;
+constexpr size_t PORT_DIGITS = 5;        ///< the most a descriptor index has
+constexpr size_t MAPPINGS_OCTETS = 512;  ///< a port and a list of mappings
+
+/// Whether @p kind is one of the three that read or change an audio map.
+constexpr auto of_audio_map(TextEntryKind const kind) noexcept -> bool
+{
+    return kind == TextEntryKind::AudioMapPort || kind == TextEntryKind::AddMappings || kind == TextEntryKind::RemoveMappings;
+}
+
+/// The stream port index @p text says: digits of 0..65535, none of them for port 0; nullopt for anything else.
+auto port_index_of(std::string_view const text) -> std::optional<uint16_t>
+{
+    uint16_t port = 0;
+    auto const parsed = std::from_chars(text.data(), text.data() + text.size(), port);
+    bool const whole = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+    return text.empty() || whole ? std::optional{port} : std::nullopt;
+}
+
+/// Whether an audio map line of @p kind with @p typed octets takes @p key: digits for a port to
+/// read; digits, colons, commas and spaces for a port and its mappings.
+constexpr auto audio_map_entry_takes(TextEntryKind const kind, int const key, size_t const typed) noexcept -> bool
+{
+    bool const digit = key >= '0' && key <= '9';
+    if (kind == TextEntryKind::AudioMapPort) {
+        return digit && typed < PORT_DIGITS;
+    }
+    return (digit || key == ':' || key == ',' || key == ' ') && typed < MAPPINGS_OCTETS;
+}
+
+/// The mappings the line of an add or a remove gives after its port, as on the wire; none for a
+/// line that only names a port to read. nullopt when they are not a list of mappings.
+auto mappings_of(TextEntryKind const kind, std::string_view const text) -> std::optional<std::vector<uint8_t>>
+{
+    if (kind == TextEntryKind::AudioMapPort) {
+        return std::vector<uint8_t>{};
+    }
+    auto const space = text.find(' ');
+    return space == std::string_view::npos ? std::nullopt : parse_audio_mappings_text(text.substr(space + 1));
+}
+
+/// The action an audio map line of @p kind sends.
+constexpr auto audio_map_action_kind(TextEntryKind const kind) noexcept -> ControllerActionKind
+{
+    if (kind == TextEntryKind::AudioMapPort) {
+        return ControllerActionKind::GetAudioMap;
+    }
+    return kind == TextEntryKind::AddMappings ? ControllerActionKind::AddAudioMappings : ControllerActionKind::RemoveAudioMappings;
+}
+
+/// The request of a GET_AUDIO_MAP of map @p map_index of stream port (@p port_type, @p port_index) of @p entity.
+auto map_request(ieee::Eui64 const& entity, uint16_t const port_type, uint16_t const port_index, uint16_t const map_index)
+    -> StreamRequest
+{
+    StreamRequest req{};
+    req.talker_entity_id = entity;
+    req.desc_type = port_type;
+    req.desc_index = port_index;
+    req.map_index = map_index;
+    return req;
+}
+
+/// @p request for stream port @p port, with @p mappings (as on the wire) to add to it or remove from it.
+auto with_port_and_mappings(StreamRequest request, uint16_t const port, std::span<uint8_t const> const mappings) -> StreamRequest
+{
+    request.desc_index = port;
+    request.control_values.assign(mappings.begin(), mappings.end());
+    return request;
+}
+
+/// The header of a GET_AUDIO_MAP response @p data; nullopt for one cut short of it.
+auto audio_map_header_of(std::span<uint8_t const> const data) -> std::optional<atdecc::aem::AemAudioMapResponseHeader>
+{
+    atdecc::aem::AemAudioMapResponseHeader header{};
+    if (data.size() < atdecc::aem::AemAudioMapResponseHeader::LENGTH) {
+        return std::nullopt;
+    }
+    span_load(header, data.first(atdecc::aem::AemAudioMapResponseHeader::LENGTH));
+    return header;
+}
+
+/// One mapping of a stream port of @p port_type as a line of the detail pane: what is fed, then what feeds it.
+auto mapping_line(uint16_t const port_type, std::span<uint8_t const> const wire) -> DetailLine
+{
+    atdecc::aem::AemAudioMapping mapping{};
+    span_load(mapping, wire.first(atdecc::aem::AemAudioMapping::LENGTH));
+    auto const stream = std::format("stream {} channel {}", mapping.stream_index.get(), mapping.stream_channel.get());
+    auto const cluster = std::format("cluster {} channel {}", mapping.cluster_offset.get(), mapping.cluster_channel.get());
+    bool const input = port_type == STREAM_PORT_INPUT;
+    return DetailLine{.text = std::format("  {}  <-  {}", input ? cluster : stream, input ? stream : cluster)};
+}
+
+/// The prompt of an audio map line of @p kind for a stream port of @p direction of @p entity.
+auto audio_map_prompt(TextEntryKind const kind, std::string_view const entity, std::string_view const direction) -> std::string
+{
+    if (kind == TextEntryKind::AudioMapPort) {
+        return std::format("Audio map of {}, {} port (its index, empty: 0)", entity, direction);
+    }
+    std::string_view const verb = kind == TextEntryKind::AddMappings ? "Add to" : "Remove from";
+    return std::format("{} {} {} port (port stream:ch:cluster:ch,...)", verb, entity, direction);
+}
 
 /// The request that names stream @p row's descriptor.
 auto request_for(StreamRow const& row) -> StreamRequest
@@ -337,6 +445,21 @@ void ControllerTuiApp::begin_max_transit_time()
         std::format("Max transit time of {} output {} in ns", row->entity_name, row->stream_index));
 }
 
+void ControllerTuiApp::begin_audio_map(TextEntryKind const kind)
+{
+    auto const* const row = row_under_cursor();
+    if (row == nullptr) {
+        set_status("An audio map is a stream port's: move to a stream of its entity in the talker or listener pane");
+        return;
+    }
+    // The pane says which way the port faces; the line typed says which port it is.
+    bool const output = row->kind == StreamRowKind::Talker;
+    begin_text_entry(
+        kind,
+        map_request(row->entity_id, output ? STREAM_PORT_OUTPUT : STREAM_PORT_INPUT, 0, 0),
+        audio_map_prompt(kind, row->entity_name, output ? "output" : "input"));
+}
+
 void ControllerTuiApp::begin_text_entry(TextEntryKind const kind, StreamRequest const& request, std::string prompt)
 {
     status_behind_entry_ = status_;
@@ -372,6 +495,9 @@ auto ControllerTuiApp::text_entry_takes(int const key) const noexcept -> bool
     if (entry_->kind == TextEntryKind::MaxTransitTime) {
         return key >= '0' && key <= '9' && entry_->text.size() < TIME_DIGITS;
     }
+    if (of_audio_map(entry_->kind)) {
+        return audio_map_entry_takes(entry_->kind, key, entry_->text.size());
+    }
     // A name is UTF-8: every octet from a space up but DEL, so that a multi-octet character arrives whole.
     return key >= ' ' && key <= 0xFF && key != KEY_DELETE && entry_->text.size() < NAME_OCTETS;
 }
@@ -390,6 +516,42 @@ void ControllerTuiApp::erase_last_character()
 
 auto ControllerTuiApp::text_entry_action() const -> std::optional<ControllerAction>
 {
+    return of_audio_map(entry_->kind) ? audio_map_entry_action() : name_or_time_entry_action();
+}
+
+auto ControllerTuiApp::audio_map_entry_action() const -> std::optional<ControllerAction>
+{
+    // "<port>" to read a map, "<port> <mappings>" to add or remove.
+    std::string_view const text{entry_->text};
+    auto const port = port_index_of(text.substr(0, text.find(' ')));
+    auto const mappings = mappings_of(entry_->kind, text);
+    if (!port.has_value() || !mappings.has_value()) {
+        return std::nullopt;
+    }
+    return ControllerAction{
+        .kind = audio_map_action_kind(entry_->kind), .request = with_port_and_mappings(entry_->request, *port, *mappings)};
+}
+
+auto ControllerTuiApp::sending_status() const -> std::string
+{
+    switch (entry_->kind) {
+        case TextEntryKind::MaxTransitTime:
+            return std::format("Setting max transit time to {} ns...", entry_->text);
+        case TextEntryKind::AudioMapPort:
+            return std::format("Reading the audio map of port {}...", entry_->text.empty() ? "0" : entry_->text);
+        case TextEntryKind::AddMappings:
+            return std::format("Adding mappings: {}...", entry_->text);
+        case TextEntryKind::RemoveMappings:
+            return std::format("Removing mappings: {}...", entry_->text);
+        case TextEntryKind::StreamName:
+        case TextEntryKind::EntityName:
+            break;
+    }
+    return std::format("Setting name to '{}'...", entry_->text);
+}
+
+auto ControllerTuiApp::name_or_time_entry_action() const -> std::optional<ControllerAction>
+{
     ControllerAction action{.kind = ControllerActionKind::SetName, .request = entry_->request};
     if (entry_->kind != TextEntryKind::MaxTransitTime) {
         action.request.control_values.assign(entry_->text.begin(), entry_->text.end());
@@ -405,14 +567,11 @@ void ControllerTuiApp::confirm_text_entry()
 {
     auto const action = text_entry_action();
     if (!action.has_value()) {
-        entry_->text.clear();  // not a count of nanoseconds: start the line again
+        entry_->text.clear();  // not a count of nanoseconds, or not a port and its mappings: start the line again
         return;
     }
     pending_actions_.push_back(*action);
-    bool const time = entry_->kind == TextEntryKind::MaxTransitTime;
-    end_text_entry(
-        time ? std::format("Setting max transit time to {} ns...", entry_->text)
-             : std::format("Setting name to '{}'...", entry_->text));
+    end_text_entry(sending_status());
 }
 
 void ControllerTuiApp::end_text_entry(std::string status)
@@ -424,11 +583,104 @@ void ControllerTuiApp::end_text_entry(std::string status)
 
 void ControllerTuiApp::on_command_completed(CommandCompletedEvent const& event)
 {
-    // A SET_NAME the entity took: read the descriptor again, so the lists and the detail show the
-    // new name. The response names the descriptor in its first four octets.
-    if (!event.ok() || event.command_type != atdecc::AEM_COMMAND_SET_NAME || event.response.size() < 4) {
+    // Each of these responses names its descriptor in its first four octets.
+    if (!event.ok() || event.response.size() < 4) {
         return;
     }
+    switch (event.command_type) {
+        case atdecc::AEM_COMMAND_SET_NAME:
+            read_descriptor_again(event);
+            break;
+        case atdecc::AEM_COMMAND_GET_AUDIO_MAP:
+            show_audio_map(event);
+            break;
+        case atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS:
+        case atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS:
+            read_audio_map_again(event);
+            break;
+        default:
+            break;
+    }
+}
+
+void ControllerTuiApp::read_audio_map_again(CommandCompletedEvent const& event)
+{
+    auto const type = static_cast<uint16_t>((event.response[0] << 8U) | event.response[1]);
+    auto const index = static_cast<uint16_t>((event.response[2] << 8U) | event.response[3]);
+    pending_actions_.push_back(
+        ControllerAction{.kind = ControllerActionKind::GetAudioMap, .request = map_request(event.entity_id, type, index, 0)});
+}
+
+auto ControllerTuiApp::entity_name_of(ieee::Eui64 const& id) const -> std::string
+{
+    for (auto const* const rows : {&talker_rows_, &listener_rows_}) {
+        auto const row = std::ranges::find(*rows, id, &StreamRow::entity_id);
+        if (row != rows->end()) {
+            return row->entity_name;
+        }
+    }
+    return std::string{ieee::to_string(id).view()};
+}
+
+void ControllerTuiApp::show_audio_map(CommandCompletedEvent const& event)
+{
+    std::span<uint8_t const> const data{event.response.data(), event.response.size()};
+    auto const header = audio_map_header_of(data);
+    if (!header.has_value()) {
+        return;
+    }
+    open_map_view(event.entity_id, *header);
+    add_map_lines(*header, listed_mappings(data, atdecc::aem::AemAudioMapResponseHeader::LENGTH, header->number_of_mappings.get()));
+    ask_for_next_map(event.entity_id, *header);
+}
+
+void ControllerTuiApp::open_map_view(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header)
+{
+    ShownMap const map{.entity_id = entity, .port_type = header.descriptor_type.get(), .port_index = header.descriptor_index.get()};
+    bool const same = shown_map_ && shown_map_->entity_id == entity && shown_map_->port_type == map.port_type &&
+        shown_map_->port_index == map.port_index;
+    // Map 0 starts the view; a later map belongs to the view of its port, and to no other.
+    if (header.map_index.get() != 0 && same && entity_detail_) {
+        return;
+    }
+    auto const port = stream_port_text(map.port_type, map.port_index);
+    set_entity_detail(EntityDetail{
+        .entity_id = entity,
+        .name = std::format("{}: audio map of {}", entity_name_of(entity), port),
+        .lines = {DetailLine{.text = std::format("Audio map of {}", port), .bold = true}}});
+    shown_map_ = map;
+}
+
+void ControllerTuiApp::add_map_lines(atdecc::aem::AemAudioMapResponseHeader const& header, std::span<uint8_t const> mappings)
+{
+    for (; mappings.size() >= atdecc::aem::AemAudioMapping::LENGTH;
+         mappings = mappings.subspan(atdecc::aem::AemAudioMapping::LENGTH)) {
+        entity_detail_->lines.push_back(mapping_line(header.descriptor_type.get(), mappings));
+        ++shown_map_->mappings;
+    }
+    bool const last = header.map_index.get() + 1 >= header.number_of_maps.get();
+    if (last && shown_map_->mappings == 0) {
+        entity_detail_->lines.push_back(DetailLine{.text = "  (no mapping)"});
+    }
+    set_status(
+        std::format("{} mappings of {}", shown_map_->mappings, stream_port_text(shown_map_->port_type, shown_map_->port_index)));
+    dirty_ = true;
+}
+
+void ControllerTuiApp::ask_for_next_map(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header)
+{
+    auto const next = static_cast<uint16_t>(header.map_index.get() + 1);
+    if (next < header.number_of_maps.get()) {
+        pending_actions_.push_back(ControllerAction{
+            .kind = ControllerActionKind::GetAudioMap,
+            .request = map_request(entity, header.descriptor_type.get(), header.descriptor_index.get(), next)});
+    }
+}
+
+void ControllerTuiApp::read_descriptor_again(CommandCompletedEvent const& event)
+{
+    // A SET_NAME the entity took: read the descriptor again, so the lists and the detail show the
+    // new name.
     StreamRequest req{};
     req.talker_entity_id = event.entity_id;
     req.desc_type = static_cast<uint16_t>((event.response[0] << 8U) | event.response[1]);
@@ -638,6 +890,7 @@ void ControllerTuiApp::on_connection_removed(ieee::Eui64 const& listener_entity_
 
 void ControllerTuiApp::on_entity_detail_ready(EntityDetail detail)
 {
+    shown_map_ = std::nullopt;  // the pane shows descriptors again
     set_status(std::format("Loaded descriptors for {}", detail.name));
     set_entity_detail(std::move(detail));
 }
@@ -1095,9 +1348,10 @@ auto ControllerTuiApp::build_normal_action_bar() const -> std::string
     switch (focus_) {
         case Focus::Talkers:
             return "[Enter] details  [C]onnect  [D]isconnect  [i]dentify  s/S start/stop  [n]ame  [N] entity name  "
-                   "[t]ransit time  [R]efresh  [Q]uit  j/k  l->";
+                   "[t]ransit time  [m]ap  +/- mappings  [R]efresh  [Q]uit  j/k  l->";
         case Focus::Listeners:
-            return "[Enter] details  [i]dentify  s/S start/stop  [n]ame  [N] entity name  j/k  h<->l  [R]efresh  [Q]uit";
+            return "[Enter] details  [i]dentify  s/S start/stop  [n]ame  [N] entity name  [m]ap  +/- mappings  j/k  h<->l  "
+                   "[R]efresh  [Q]uit";
         case Focus::Connections:
             return "[D]isconnect selected  j/k  h/Left->Listeners  [R]efresh  [Q]uit";
         case Focus::EntityDetail:
