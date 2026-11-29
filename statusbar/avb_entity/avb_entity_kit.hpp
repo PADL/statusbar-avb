@@ -379,7 +379,8 @@ class AvbEntityKit
 
     // --- Upstream presentation time offset (IEEE 1722.1-2021 Clause 7.4.77) -----
     /// Stream input @p stream_index's talker's presentation time offset, ns (nullopt: unknown): read as its Milan sink
-    /// settles and as its talker is rediscovered (TalkerTransitTimes), unknown once it unsettles. Reactor thread.
+    /// settles and as its talker is rediscovered (TalkerTransitTimes: GET_MAX_TRANSIT_TIME, else a pre-1.3 Milan
+    /// talker's GET_STREAM_INFO), unknown once it unsettles. Reactor thread.
     using UpstreamTransitFn = sg14::inplace_function<void(uint16_t stream_index, std::optional<uint64_t> max_transit_ns), 64>;
     /// Read each settled Milan sink's talker's offset and tell @p fn. Set before start(); unset (the default), nothing
     /// is read and no AECP command is sent.
@@ -387,6 +388,9 @@ class AvbEntityKit
     /// Read settled Milan sink @p stream_index's talker's offset again, its answer told as above: a SET_MAX_TRANSIT_TIME
     /// on a running binding is not otherwise seen. Whether a read is due (false: no reader, or not settled).
     auto read_upstream_max_transit_time(uint16_t stream_index) -> bool;
+    /// Where stream input @p stream_index's last told offset came from (TalkerTransitTimes::Source); nullopt while it
+    /// is unknown or nothing is read. In the hook, the value it is told.
+    [[nodiscard]] auto upstream_transit_source_for(uint16_t stream_index) const -> std::optional<TalkerTransitTimes::Source>;
 
     // --- Stream formats and the sampling rate (Milan v1.2 Section 5.4.2.7) ------
     // SET_STREAM_FORMAT goes through the entity's hook and is persisted; SET_SAMPLING_RATE
