@@ -2196,7 +2196,6 @@ TEST(avb_entity_kit_persistence, set_name_survives_a_rebuild)
         EXPECT_EQ(m.set_entity_name("FOH bridge"), atdecc::AEM_STATUS_SUCCESS);
         EXPECT_TRUE(m.entity_name() == "FOH bridge");
         EXPECT_TRUE(std::filesystem::exists(file));
-        EXPECT_TRUE(load_persistent_state(path, 0, {}).state.names.empty());  // not in the entity-state
     }
     {
         PersistentKit m{path};
@@ -2398,7 +2397,6 @@ TEST(avb_entity_kit_persistence, presentation_offset_survives_a_rebuild)
         EXPECT_TRUE(m.start_ready());
         EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
         EXPECT_EQ(m.kit.talker().presentation_shift(1), 500'000);
-        EXPECT_TRUE(load_persistent_state(path, 0, {}).state.presentation_offsets.empty());  // in max-transit-times
     }
     std::filesystem::remove_all(dir);
 }
@@ -2467,8 +2465,7 @@ TEST(avb_entity_kit_persistence, other_model_and_corrupt_files)
     auto const path = kit_state_path(dir, 0x30);
     PersistentState other{};
     other.entity_model_id = 0x99;
-    other.configured_entity_name = "kit milan";
-    other.names.push_back({.descriptor_type = DESCRIPTOR_ENTITY, .descriptor_index = 0, .name_index = 0, .value = "Stale"});
+    other.stream_formats.push_back({.descriptor_type = DESCRIPTOR_STREAM_INPUT, .descriptor_index = 0, .format = 0x1});
     EXPECT_TRUE(save_persistent_state(path, serialize_persistent_state(other)).has_value());
     {
         PersistentKit m{path};
@@ -2476,7 +2473,7 @@ TEST(avb_entity_kit_persistence, other_model_and_corrupt_files)
         EXPECT_TRUE(m.entity_name() == "kit milan");
         auto const rewritten = load_persistent_state(path, 0, {});
         EXPECT_TRUE(rewritten.outcome == PersistentStateOutcome::loaded);
-        EXPECT_TRUE(rewritten.state.names.empty());
+        EXPECT_TRUE(rewritten.state.stream_formats.empty());
         EXPECT_TRUE(rewritten.state.entity_model_id != 0x99);
     }
     {

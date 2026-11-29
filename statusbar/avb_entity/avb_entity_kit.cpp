@@ -3607,9 +3607,6 @@ auto AvbEntityKit::notify_persistent_state_outcome(LoadedPersistentState const& 
             }
             break;
         case PersistentStateOutcome::loaded:
-            if (loaded.state.system_unique_id_ignored) {
-                log.warning("kit: the persistent state's system_unique_id is not a hex string: left out, the rest loaded");
-            }
             // Unchanged by what follows, it needs no rewrite.
             persisted_text_ = serialize_persistent_state(loaded.state);
             break;
@@ -3790,22 +3787,6 @@ void AvbEntityKit::collect_stream_settings(PersistentState& state) const
         storage_handler_.for_each_runtime_clock_source([&state](uint16_t const domain, uint16_t const source) {
             state.clock_sources.push_back({.clock_domain = domain, .clock_source = source});
         });
-    }
-    for (auto const port : dynamic_input_ports_) {
-        auto const mappings = input_mappings(port);
-        if (std::ranges::equal(mappings, default_input_mappings(port))) {
-            continue;  // the default: nothing to keep
-        }
-        PersistedAudioMap map{
-            .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, .descriptor_index = port, .mappings = {}};
-        for (auto const& m : mappings) {
-            map.mappings.push_back(
-                {.stream_index = m.stream_index,
-                 .stream_channel = m.stream_channel,
-                 .cluster_offset = m.cluster_offset,
-                 .cluster_channel = m.cluster_channel});
-        }
-        state.audio_maps.push_back(std::move(map));
     }
 }
 
