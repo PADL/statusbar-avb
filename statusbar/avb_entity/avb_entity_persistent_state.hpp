@@ -18,16 +18,6 @@
 
 namespace statusbar::avb_entity {
 
-struct PersistedName
-{
-    uint16_t descriptor_type{0};
-    uint16_t descriptor_index{0};
-    uint16_t name_index{0};
-    std::string value;  ///< at most 64 octets (an ATDECC string), no NUL
-
-    auto operator==(PersistedName const&) const -> bool = default;
-};
-
 struct PersistedStreamFormat
 {
     uint16_t descriptor_type{0};
@@ -53,14 +43,6 @@ struct PersistedClockSource
     auto operator==(PersistedClockSource const&) const -> bool = default;
 };
 
-struct PersistedPresentationOffset
-{
-    uint16_t stream_output{0};
-    uint32_t ns{0};
-
-    auto operator==(PersistedPresentationOffset const&) const -> bool = default;
-};
-
 /// A listener binding: the talker a stream input connects to and the input's
 /// format when saved (0: unknown; not restored onto a different format), plus
 /// a Milan input's binding parameters (Milan v1.2 Section 5.3.8.3, 5.3.8.7).
@@ -81,27 +63,10 @@ struct PersistentState
     static constexpr int64_t VERSION = 1;
 
     uint64_t entity_model_id{0};
-    /// The entity name the entity was configured with when this was written:
-    /// a saved ENTITY name is dropped once the configuration names the entity
-    /// differently (the configuration wins over stale state).
-    std::string configured_entity_name;
-    /// Likewise the presentation offset every talker stream was configured to
-    /// start at: saved offsets are dropped once it changes.
-    uint32_t configured_presentation_offset_ns{0};
-    std::vector<PersistedName> names;
     std::vector<PersistedStreamFormat> stream_formats;
     std::vector<PersistedSamplingRate> sampling_rates;
     std::vector<PersistedClockSource> clock_sources;
-    std::vector<PersistedPresentationOffset> presentation_offsets;
     std::vector<PersistedListenerBinding> listener_bindings;
-    /// SYSTEM_UNIQUE_ID's number and name (Milan v1.3 Section 5.4.4.2; v1.2's is a u32 and no name).
-    uint64_t system_unique_id{0};
-    std::string system_unique_name;
-    /// The file's system_unique_id was of another type (an integer, before it was a u64 in hex) and
-    /// left out, the rest loaded; not written back.
-    bool system_unique_id_ignored{false};
-    std::vector<PersistedMediaClockReference> media_clock_references;
-    std::vector<PersistedAudioMap> audio_maps;
 
     auto operator==(PersistentState const&) const -> bool = default;
 };
