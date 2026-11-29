@@ -292,6 +292,43 @@ TEST(nanoavb_components_acmp, the_ieee_pair_runs_unless_milan_is_chosen)
     EXPECT_TRUE(components->milan_acmp_talker.get() == talker);
 }
 
+// set_controller_side(): an AECP PDU the side handles goes no further, one it leaves reaches the AEM handler, which
+// answers it; the side is ticked with the protocols
+TEST(nanoavb_components_aecp, the_controller_side_is_offered_each_aecp_pdu_first)
+{
+    auto components = two_stream_components();
+    AtdeccOnNoInterface atdecc{*components};
+    size_t answered = 0;
+    components->aem_handler.set_send_response([&answered](Eui48 const&, std::span<uint8_t const>) {
+        ++answered;
+        return true;
+    });
+    size_t offered = 0;
+    size_t ticks = 0;
+    bool handle = true;
+    atdecc.handler.set_controller_side({
+        .on_aecp =
+            [&](std::span<uint8_t const>, sm::TimePoint) {
+                ++offered;
+                return handle;
+            },
+        .on_tick = [&ticks](sm::TimePoint) { ++ticks; },
+    });
+    atdecc::AemDu command{};
+    command.init_command(atdecc::AEM_COMMAND_ENTITY_AVAILABLE, atdecc::AemDu::AEM_DATA_LENGTH);
+    command.target_entity_id = ENTITY;
+    command.controller_entity_id = CONTROLLER;
+    std::vector<uint8_t> frame(atdecc::AemDu::LENGTH);
+    span_store(std::span<uint8_t>{frame}, command);
+    atdecc.receive(frame);  // handled by the side: the AEM handler never sees it
+    EXPECT_TRUE(offered == 1 && answered == 0);
+    handle = false;
+    atdecc.receive(frame);  // left: answered
+    EXPECT_TRUE(offered == 2 && answered == 1);
+    atdecc.handler.tick(2 * ONE_SECOND_NS);
+    EXPECT_EQ(ticks, size_t{1});
+}
+
 TEST(nanoavb_components_acmp, a_milan_entity_advertises_as_milan_asks)
 {
     // IEEE 1722.1 as it was: the configured valid time, sent at once.

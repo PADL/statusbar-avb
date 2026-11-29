@@ -195,6 +195,11 @@ class NanoAvbMilanAcmpListener
         callbacks_.on_connect = std::move(on_connect);
         callbacks_.on_disconnect = std::move(on_disconnect);
     }
+    /// A sink's talker discovered (Milan v1.3 5.6.4: first seen, or back after a restart): @p fn told the sink.
+    void set_on_talker_discovered(statusbar::sg14::inplace_function<void(uint16_t, TimePoint), 64> fn)
+    {
+        env_.talker_discovered = std::move(fn);
+    }
 
     // What a Milan listener asks of the rest of the entity
 

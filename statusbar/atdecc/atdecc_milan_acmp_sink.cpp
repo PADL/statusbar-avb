@@ -138,6 +138,9 @@ void MilanSink::run_discovery(MilanDiscoveryEvent const event, TimePoint const n
     }
     if (discovered) {
         handle(MilanSinkEvent::TalkerDiscovered, now);
+        if (ctx_.env != nullptr && ctx_.env->talker_discovered) {
+            ctx_.env->talker_discovered(ctx_.index, now);
+        }
     }
 }
 
