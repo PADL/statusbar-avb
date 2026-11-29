@@ -2461,7 +2461,7 @@ auto AemCommandHandler::answer_set_configuration(std::span<uint8_t const> comman
 
 void AemCommandHandler::forget_configuration_state()
 {
-    mcr_info_ = {};  // the new configuration's CLOCK_DOMAINs start from their defaults
+    reset_mcr_info();  // the new configuration's CLOCK_DOMAINs start from their defaults
     if (audio_maps_ != nullptr) {
         audio_maps_->clear();  // they named the old configuration's ports
     }
@@ -2860,14 +2860,45 @@ void AemCommandHandler::apply_mcr_info(MvuMediaClockReferenceInfoPayload const& 
 {
     uint16_t const index = request.clock_domain_index.get();
     auto const before = media_clock_reference_info(index);
-    auto& info = mcr_info_[index];
+    take_mcr_fields(mcr_info_[index], request);
+    mvu_changed_ = !std::ranges::equal(make_const_span(before), make_const_span(media_clock_reference_info(index)));
+    if (mvu_changed_ && on_mcr_info_changed_) {
+        on_mcr_info_changed_(index);
+    }
+}
+
+void AemCommandHandler::reset_mcr_info()
+{
+    for (uint16_t index = 0; index < MAX_CLOCK_DOMAINS; ++index) {
+        bool const named = mcr_info_[index].domain_name.as_string_view() != atdecc::MVU_DEFAULT_MEDIA_CLOCK_DOMAIN_NAME;
+        bool const was_set = named || mcr_info_[index].user_mcr_prio.has_value();
+        mcr_info_[index] = McrInfo{};
+        if (was_set && on_mcr_info_changed_) {
+            on_mcr_info_changed_(index);  // what the entity saved for it holds no longer
+        }
+    }
+}
+
+void AemCommandHandler::take_mcr_fields(McrInfo& info, MvuMediaClockReferenceInfoPayload const& request)
+{
     if (request.flags.has_flag(MVU_MCR_FLAGS_MEDIA_CLOCK_REFERENCE_PRIORITY_VALID)) {
         info.user_mcr_prio = request.user_mcr_prio.get();
     }
     if (request.flags.has_flag(MVU_MCR_FLAGS_MEDIA_CLOCK_DOMAIN_NAME_VALID)) {
         info.domain_name = aem::AtdeccString{request.media_clock_domain_name.as_string_view()};
     }
-    mvu_changed_ = !std::ranges::equal(make_const_span(before), make_const_span(media_clock_reference_info(index)));
+}
+
+auto AemCommandHandler::restore_mcr_info(
+    uint16_t const clock_domain_index, std::optional<uint8_t> const user_mcr_prio, aem::AtdeccString const& domain_name) noexcept
+    -> bool
+{
+    if (clock_domain_index >= MAX_CLOCK_DOMAINS || !atdecc::utf8_well_formed(domain_name.as_string_view())) {
+        return false;
+    }
+    mcr_info_[clock_domain_index] =
+        McrInfo{.user_mcr_prio = user_mcr_prio, .domain_name = aem::AtdeccString{domain_name.as_string_view()}};
+    return true;
 }
 
 auto AemCommandHandler::has_clock_domain(uint16_t const index) const -> bool

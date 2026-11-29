@@ -38,6 +38,9 @@ namespace entity_state_file {
 inline constexpr std::string_view ENTITY_NAME{"entity-name"};
 /// The clock domains' chosen clock sources (Milan v1.3 5.3.11.1), in the form avb_entity_clock_sources.hpp reads.
 inline constexpr std::string_view CLOCK_SOURCES{"clock-sources"};
+/// What the Milan vendor unique commands set: the system unique id and each clock domain's media
+/// clock reference settings (Milan v1.3 5.4.4.2, 5.4.4.4), in the form avb_entity_milan_settings_file.hpp reads.
+inline constexpr std::string_view MILAN_SETTINGS{"milan-settings"};
 /// The stream outputs' presentation time offsets a controller set (Milan v1.3 5.3.7.6), in the form
 /// avb_entity_max_transit_times_file.hpp reads.
 inline constexpr std::string_view MAX_TRANSIT_TIMES{"max-transit-times"};

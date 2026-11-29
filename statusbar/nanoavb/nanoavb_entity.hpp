@@ -172,6 +172,12 @@ using IdentifyChangedFn = statusbar::sg14::inplace_function<void(bool active), 6
 /// Called on the reactor thread; it must not throw. A later install replaces an earlier one.
 using SystemUniqueIdChangedFn = statusbar::sg14::inplace_function<void(MvuSystemUniqueIdPayload const& in_force), 64>;
 
+/// Told the CLOCK_DOMAIN whose media clock reference settings a SET_MEDIA_CLOCK_REFERENCE_INFO
+/// changed (Milan v1.3 Section 5.4.4.4: its user priority and its domain name "shall be preserved
+/// through power cycles"), once they are in force, and each whose settings a change of
+/// configuration put back at their defaults. Reactor thread.
+using McrInfoChangedFn = statusbar::sg14::inplace_function<void(uint16_t clock_domain_index), 64>;
+
 /// REBOOT (IEEE 1722.1 7.4.43): decide whether to reboot the target named by
 /// @p descriptor_type / @p descriptor_index (normally ENTITY 0) and return an
 /// AEM status. The callback runs BEFORE the response and the unsolicited
@@ -411,6 +417,21 @@ class AemCommandHandler
     /// What GET_MEDIA_CLOCK_REFERENCE_INFO answers for CLOCK_DOMAIN @p clock_domain_index (Milan
     /// v1.3 Section 5.4.4.5), whether or not the model has it; the defaults past MAX_CLOCK_DOMAINS.
     [[nodiscard]] auto media_clock_reference_info(uint16_t clock_domain_index) const noexcept -> MvuMediaClockReferenceInfoPayload;
+
+    /// The user priority a controller set for CLOCK_DOMAIN @p clock_domain_index; unset while it
+    /// follows the default priority, and past MAX_CLOCK_DOMAINS.
+    [[nodiscard]] auto user_mcr_priority(uint16_t const clock_domain_index) const noexcept -> std::optional<uint8_t>
+    {
+        return clock_domain_index < MAX_CLOCK_DOMAINS ? mcr_info_[clock_domain_index].user_mcr_prio : std::nullopt;
+    }
+    /// Put back the media clock reference settings the entity saved for CLOCK_DOMAIN
+    /// @p clock_domain_index (Milan v1.3 Section 5.4.4.4): on the reactor thread, before the entity
+    /// starts. Notifies nobody and calls no hook. False, and nothing changed, past
+    /// MAX_CLOCK_DOMAINS or for a name that is not well-formed UTF-8.
+    [[nodiscard]] auto restore_mcr_info(
+        uint16_t clock_domain_index, std::optional<uint8_t> user_mcr_prio, aem::AtdeccString const& domain_name) noexcept -> bool;
+    /// Install the hook told each clock domain a SET_MEDIA_CLOCK_REFERENCE_INFO changed (McrInfoChangedFn).
+    void set_on_mcr_info_changed(McrInfoChangedFn fn) { on_mcr_info_changed_ = std::move(fn); }
 
     /// What GET_SYSTEM_UNIQUE_ID answers (Milan v1.3 Section 5.4.4.3): the id and name last set or
     /// restored, 0 and empty until then, the reserved octets and those after the name zero.
@@ -1669,6 +1690,11 @@ class AemCommandHandler
     uint16_t current_configuration_ = 0;
     statusbar::sg14::inplace_function<uint8_t(uint16_t), 64> on_configuration_changed_{};
     SystemUniqueIdChangedFn on_system_unique_id_changed_{};
+    McrInfoChangedFn on_mcr_info_changed_{};
+    /// Every CLOCK_DOMAIN's settings back at the defaults, the hook told each that had any.
+    void reset_mcr_info();
+    /// The fields of @p request its flags mark, into @p info.
+    static void take_mcr_fields(McrInfo& info, MvuMediaClockReferenceInfoPayload const& request);
 
     // Unsolicited notification registrations.
     // Slot occupancy is tracked by the enclosing SlotTable (its size() is

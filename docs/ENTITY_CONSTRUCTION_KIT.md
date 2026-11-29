@@ -814,6 +814,7 @@ different programs on one machine never share a file
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/listener-bindings
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/maap-range
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/max-transit-times
+/var/lib/statusbar-avb/2ccf67fffe0a0b0c/milan-settings
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/sampling-rates
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/stream-formats
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/talker-advertises
@@ -827,6 +828,7 @@ different programs on one machine never share a file
 | `listener-bindings` | the stream inputs' bindings (Milan v1.3 5.3.8.3) | under the Milan profile. The IEEE 1722.1 listener's fast-connect memory changes what a restart does, so it is saved only where `listener.bindings` names a file |
 | `maap-range` | the MAAP block the entity defended, probed first at the next start | wherever the addresses come from MAAP: `stream.address_mode = "maap"` under either profile, and the Milan profile when the key is left empty |
 | `max-transit-times` | the presentation time offset a controller set for a stream output with SET_MAX_TRANSIT_TIME (Milan v1.3 5.3.7.6), one line per such output | under either profile, from the first time a controller sets one; an output nobody set has the configured offset and no line |
+| `milan-settings` | what the Milan vendor unique commands set: the system unique id and its name (SET_SYSTEM_UNIQUE_ID, Milan v1.3 5.4.4.2), and each clock domain's user media clock reference priority and media clock domain name (SET_MEDIA_CLOCK_REFERENCE_INFO, 5.4.4.4), names as hex: one line for the system, one per clock domain | by a Milan device, from the first time a controller sets one of them; a clock domain at its defaults has no line, and a change of configuration, which puts the clock domains back at their defaults, takes their lines away |
 | `sampling-rates` | the sampling rate a controller set for AUDIO_UNIT 0 with SET_SAMPLING_RATE (Milan v1.3 5.3.5.1) | under either profile, by an entity that gives the kit a unit rate hook, from the first rate change its data plane takes; an entity with one rate has no such file |
 | `stream-formats` | the current format of each stream input (Milan v1.3 5.3.8.1), one line per input | under either profile, from the first time a controller changes a format; an entity nobody has set a format on has no such file |
 | `talker-advertises` | the Talker Advertise of each stream output as it was last handed to MSRP, without its latency, one line per output (below) | under either profile, about a second after the stream addresses are final |

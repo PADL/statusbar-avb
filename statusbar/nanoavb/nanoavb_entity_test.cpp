@@ -5304,6 +5304,58 @@ TEST(nanoavb_entity_mvu_mcr, get_answers_the_defaults_for_a_clock_domain_the_mod
     EXPECT_EQ(mvu_header_of(e.sends.back()).common.status(), MVU_STATUS_PAYLOAD_TOO_SHORT);
 }
 
+// Milan v1.3 5.4.4.4: the user priority and the domain name "shall be preserved through power
+// cycles": the entity is told each change, and puts saved settings back before it starts.
+TEST(nanoavb_entity_mvu_mcr, a_set_that_changes_a_setting_tells_the_entity_which_clock_domain)
+{
+    McrEntity e;
+    std::vector<uint16_t> told;
+    e.handler.set_on_mcr_info_changed([&told](uint16_t const index) { told.push_back(index); });
+    EXPECT_FALSE(e.handler.user_mcr_priority(0).has_value());
+
+    auto const prio = mcr_set_body(0, MVU_MCR_FLAGS_MEDIA_CLOCK_REFERENCE_PRIORITY_VALID, 200, "ignored");
+    (void)inject_mvu(e.handler, kControllerA, kMacA, MVU_COMMAND_SET_MEDIA_CLOCK_REFERENCE_INFO, prio);
+    EXPECT_TRUE(told == std::vector<uint16_t>{0});
+    EXPECT_TRUE(e.handler.user_mcr_priority(0) == uint8_t{200});
+    // The same again changes nothing and tells nothing.
+    (void)inject_mvu(e.handler, kControllerA, kMacA, MVU_COMMAND_SET_MEDIA_CLOCK_REFERENCE_INFO, prio);
+    EXPECT_EQ(told.size(), size_t{1});
+    // A command that is refused tells nothing either.
+    auto const unknown = mcr_set_body(7, MVU_MCR_FLAGS_MEDIA_CLOCK_REFERENCE_PRIORITY_VALID, 1, "");
+    (void)inject_mvu(e.handler, kControllerA, kMacA, MVU_COMMAND_SET_MEDIA_CLOCK_REFERENCE_INFO, unknown);
+    EXPECT_EQ(told.size(), size_t{1});
+}
+
+TEST(nanoavb_entity_mvu_mcr, saved_settings_are_put_back_without_a_notification_or_a_hook)
+{
+    McrEntity e;
+    register_controller(e.handler, kEntity, kControllerB, kMacB);
+    e.sends.clear();
+    int told = 0;
+    e.handler.set_on_mcr_info_changed([&told](uint16_t) { ++told; });
+
+    EXPECT_TRUE(e.handler.restore_mcr_info(0, uint8_t{64}, AtdeccString{"Stage"}));
+    auto const info = e.handler.media_clock_reference_info(0);
+    EXPECT_EQ(info.user_mcr_prio.get(), 64);
+    EXPECT_TRUE(info.media_clock_domain_name.as_string_view() == "Stage");
+    EXPECT_TRUE(e.handler.user_mcr_priority(0) == uint8_t{64});
+    EXPECT_EQ(told, 0);
+    EXPECT_TRUE(e.sends.empty());
+
+    // No user priority saved: it follows the default again; the name is kept.
+    EXPECT_TRUE(e.handler.restore_mcr_info(0, std::nullopt, AtdeccString{"Pit"}));
+    EXPECT_FALSE(e.handler.user_mcr_priority(0).has_value());
+    EXPECT_EQ(
+        e.handler.media_clock_reference_info(0).user_mcr_prio.get(),
+        e.handler.media_clock_reference_info(0).default_mcr_prio.get());
+
+    // A clock domain the handler keeps none for, or a name that is not UTF-8, changes nothing.
+    EXPECT_FALSE(
+        e.handler.restore_mcr_info(static_cast<uint16_t>(AemCommandHandler::MAX_CLOCK_DOMAINS), uint8_t{1}, AtdeccString{"x"}));
+    EXPECT_FALSE(e.handler.restore_mcr_info(0, uint8_t{1}, AtdeccString{"\xff\xfe"}));
+    EXPECT_TRUE(e.handler.media_clock_reference_info(0).media_clock_domain_name.as_string_view() == "Pit");
+}
+
 TEST(nanoavb_entity_mvu_mcr, a_set_applies_the_fields_its_flags_mark_and_notifies_the_others_after_it)
 {
     McrEntity e;
@@ -5568,14 +5620,19 @@ TEST(nanoavb_entity_mvu_mcr, a_configuration_switch_resets_the_settings)
     handler.set_milan_info(kMilanInfo);
     capture_sends(handler, sends);
     handler.set_on_configuration_changed([](uint16_t) { return AEM_STATUS_SUCCESS; });
+    std::vector<uint16_t> told;
+    handler.set_on_mcr_info_changed([&told](uint16_t const index) { told.push_back(index); });
     auto const named = mcr_set_body(0, MVU_MCR_FLAGS_SUPPORTED, 200, "Front of house");
     (void)inject_mvu(handler, kControllerA, kMacA, MVU_COMMAND_SET_MEDIA_CLOCK_REFERENCE_INFO, named);
     EXPECT_EQ(mcr_of(get_mcr(handler, sends, 0)).user_mcr_prio.get(), 200);
+    EXPECT_TRUE(told == std::vector<uint16_t>{0});
 
     std::array<uint8_t, AemSetConfigurationPayload::LENGTH> to_1{};
     span_store(to_1, AemSetConfigurationPayload{.reserved = uint16_t{0}, .configuration_index = uint16_t{1}});
     inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_CONFIGURATION, to_1);
     EXPECT_EQ(handler.current_configuration(), uint16_t{1});
+    // The entity is told the one clock domain that had settings: what it saved holds no longer.
+    EXPECT_TRUE((told == std::vector<uint16_t>{0, 0}));
     auto const info = mcr_of(get_mcr(handler, sends, 0));
     EXPECT_EQ(info.user_mcr_prio.get(), MVU_MCR_PRIO_DEFAULT);
     EXPECT_EQ(info.media_clock_domain_name.as_string_view(), MVU_DEFAULT_MEDIA_CLOCK_DOMAIN_NAME);

@@ -3597,6 +3597,112 @@ TEST(avb_entity_kit_rate_kept, a_rate_put_back_at_a_start_is_told_to_no_controll
 }
 
 //
+// What the Milan vendor unique commands set is kept across a restart (Milan v1.3 5.4.4.2, 5.4.4.4)
+//
+
+namespace {
+
+/// A Milan device over the tone generator's model, with the state directory @p state.
+auto milan_device_config(std::string state_dir = {}) -> AvbEntityAudioIOConfig
+{
+    auto config = make_config(2, "milan13", true);
+    config.state_dir = std::move(state_dir);
+    return config;
+}
+
+/// The file a kit of milan_device_config() saves its Milan settings in.
+auto milan_settings_file_of(OwnStateDir const& dir) -> std::filesystem::path
+{
+    return dir.state / entity_state_dir_name(milan_device_config().entity_id) / entity_state_file::MILAN_SETTINGS;
+}
+
+/// A controller sends MVU @p command with @p body to @p kit.
+void send_mvu(KitUnderTest& kit, uint16_t const command, std::span<uint8_t const> const body)
+{
+    Eui64 const entity = milan_device_config().entity_id;
+    atdecc::AecpMvuDu cmd{};
+    cmd.init_command(command, static_cast<uint16_t>(body.size()));
+    cmd.protocol_id = atdecc::MVU_PROTOCOL_ID;
+    cmd.common.target_entity_id = entity;
+    cmd.common.controller_entity_id = CONTROLLER_ID;
+    std::vector<uint8_t> packet(atdecc::AecpMvuDu::LENGTH + body.size());
+    span_copy(std::span<uint8_t>{packet}.first(atdecc::AecpMvuDu::LENGTH), make_const_span(cmd));
+    std::ranges::copy(body, packet.begin() + static_cast<std::ptrdiff_t>(atdecc::AecpMvuDu::LENGTH));
+    (void)kit->host().components().aem_handler.process_packet(Eui48{0x02, 0, 0, 0, 0, 0x99}, packet, entity);
+}
+
+/// SET_MEDIA_CLOCK_REFERENCE_INFO of clock domain 0: the user priority and the domain name, or
+/// the fields @p flags mark.
+void set_media_clock_reference(
+    KitUnderTest& kit,
+    uint8_t const priority,
+    std::string_view const name,
+    uint8_t const flags = atdecc::MVU_MCR_FLAGS_MEDIA_CLOCK_REFERENCE_PRIORITY_VALID |
+        atdecc::MVU_MCR_FLAGS_MEDIA_CLOCK_DOMAIN_NAME_VALID)
+{
+    atdecc::MvuMediaClockReferenceInfoPayload payload{};
+    payload.flags = flags;
+    payload.user_mcr_prio = priority;
+    payload.media_clock_domain_name = atdecc::aem::AtdeccString{name};
+    send_mvu(kit, atdecc::MVU_COMMAND_SET_MEDIA_CLOCK_REFERENCE_INFO, make_const_span(payload));
+}
+
+void set_system_unique_id(KitUnderTest& kit, uint64_t const id, std::string_view const name)
+{
+    atdecc::MvuSystemUniqueIdPayload const payload{.system_unique_id = id, .system_name = atdecc::aem::AtdeccString{name}};
+    send_mvu(kit, atdecc::MVU_COMMAND_SET_SYSTEM_UNIQUE_ID, make_const_span(payload));
+}
+
+}  // namespace
+
+TEST(avb_entity_kit_milan_settings, what_a_controller_sets_is_saved_and_in_force_again_after_a_restart)
+{
+    OwnStateDir const dir;
+    {
+        KitUnderTest kit{milan_device_config(dir.state.string())};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_FALSE(std::filesystem::exists(milan_settings_file_of(dir)));  // nothing set, nothing kept
+        set_media_clock_reference(kit, 200, "Stage");
+        EXPECT_EQ(text_of(milan_settings_file_of(dir)), std::string{"statusbar-milan-settings v1\ndomain 0 200 5374616765\n"});
+        set_system_unique_id(kit, 0x1122334455667788ULL, "Hall");
+        EXPECT_EQ(
+            text_of(milan_settings_file_of(dir)),
+            std::string{"statusbar-milan-settings v1\nsystem 1122334455667788 48616c6c\ndomain 0 200 5374616765\n"});
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    KitUnderTest again{milan_device_config(dir.state.string())};
+    EXPECT_TRUE(again.start(CLOCK_TEST_START));
+    auto const& aem = again->host().components().aem_handler;
+    EXPECT_EQ(aem.media_clock_reference_info(0).user_mcr_prio.get(), 200);
+    EXPECT_TRUE(aem.media_clock_reference_info(0).media_clock_domain_name.as_string_view() == "Stage");
+    EXPECT_EQ(aem.system_unique_id().system_unique_id.get(), 0x1122334455667788ULL);
+    EXPECT_TRUE(aem.system_unique_id().system_name.as_string_view() == "Hall");
+    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_milan_settings, a_saved_file_that_cannot_be_read_leaves_the_defaults)
+{
+    OwnStateDir const dir;
+    std::filesystem::create_directories(milan_settings_file_of(dir).parent_path());
+    std::ofstream{milan_settings_file_of(dir), std::ios::binary} << "not the file\n";
+    KitUnderTest kit{milan_device_config(dir.state.string())};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    auto const& aem = kit->host().components().aem_handler;
+    EXPECT_TRUE(aem.media_clock_reference_info(0).media_clock_domain_name.as_string_view() == "DEFAULT");
+    EXPECT_FALSE(aem.user_mcr_priority(0).has_value());
+    EXPECT_EQ(aem.system_unique_id().system_unique_id.get(), uint64_t{0});
+    // A setting is still taken, and saved over what was there: a name with no user priority.
+    set_media_clock_reference(kit, 64, "Pit", atdecc::MVU_MCR_FLAGS_MEDIA_CLOCK_DOMAIN_NAME_VALID);
+    EXPECT_EQ(text_of(milan_settings_file_of(dir)), std::string{"statusbar-milan-settings v1\ndomain 0 - 506974\n"});
+    // A system with a name and the id 0 is kept too.
+    set_system_unique_id(kit, 0, "Hall");
+    EXPECT_EQ(
+        text_of(milan_settings_file_of(dir)),
+        std::string{"statusbar-milan-settings v1\nsystem 0000000000000000 48616c6c\ndomain 0 - 506974\n"});
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+//
 // The presentation time offset a controller set is kept across a restart (Milan v1.3 5.3.7.6)
 //
 

@@ -1478,8 +1478,75 @@ void AvbEntityKit::restore_saved_state(TimePoint const now)
     restore_entity_name();
     restore_user_names();
     restore_presentation_offsets();
+    restore_milan_settings();
     restore_clock_sources();
     restore_talker_holds(now);
+}
+
+void AvbEntityKit::restore_milan_settings()
+{
+    // Milan v1.3 5.4.4.2 and 5.4.4.4: the system unique id, its name, and each clock domain's user
+    // priority and domain name "shall be preserved through power cycles".
+    watch_milan_settings();
+    auto const path = state_kind_file(entity_state_file::MILAN_SETTINGS, false);
+    auto const saved = path.empty() ? success(SavedMilanSettings{}) : load_milan_settings(path);
+    if (!saved) {
+        host_.ctl_log().error(
+            "state: the saved Milan settings could not be read (error {}); the defaults are used", saved.error().value());
+        return;
+    }
+    apply_milan_settings(*saved);
+}
+
+void AvbEntityKit::watch_milan_settings()
+{
+    auto& aem = host_.components().aem_handler;
+    aem.set_on_system_unique_id_changed([this](atdecc::MvuSystemUniqueIdPayload const&) { save_milan_settings(); });
+    aem.set_on_mcr_info_changed([this](uint16_t) { save_milan_settings(); });
+}
+
+void AvbEntityKit::apply_milan_settings(SavedMilanSettings const& saved)
+{
+    auto& aem = host_.components().aem_handler;
+    size_t left = saved.system.has_value() && !aem.restore_system_unique_id(saved.system->id, saved.system->name) ? 1U : 0U;
+    for (auto const& domain : saved.domains) {
+        left += aem.restore_mcr_info(domain.clock_domain, domain.user_priority, domain.domain_name) ? 0U : 1U;
+    }
+    if (left != 0) {
+        host_.ctl_log().status("state: {} saved Milan settings were not taken", left);
+    }
+}
+
+auto AvbEntityKit::milan_settings_to_keep() const -> SavedMilanSettings
+{
+    auto const& aem = host_.components().aem_handler;
+    SavedMilanSettings keep{};
+    auto const system = aem.system_unique_id();
+    if (system.system_unique_id.get() != 0 || system.system_name.length() != 0) {
+        keep.system = SavedSystemUniqueId{.id = system.system_unique_id.get(), .name = system.system_name};
+    }
+    for (uint16_t index = 0; index < nanoavb::AemCommandHandler::MAX_CLOCK_DOMAINS; ++index) {
+        auto const info = aem.media_clock_reference_info(index);
+        bool const named = info.media_clock_domain_name.as_string_view() != atdecc::MVU_DEFAULT_MEDIA_CLOCK_DOMAIN_NAME;
+        if (named || aem.user_mcr_priority(index).has_value()) {
+            (void)keep.domains.try_push_back(
+                {.clock_domain = index,
+                 .user_priority = aem.user_mcr_priority(index),
+                 .domain_name = info.media_clock_domain_name});
+        }
+    }
+    return keep;
+}
+
+void AvbEntityKit::save_milan_settings()
+{
+    auto const path = state_kind_file(entity_state_file::MILAN_SETTINGS, true);
+    if (path.empty()) {
+        return;
+    }
+    if (auto const saved = avb_entity::save_milan_settings(path, milan_settings_to_keep()); !saved) {
+        host_.ctl_log().error("state: the Milan settings were not saved (error {})", saved.error().value());
+    }
 }
 
 auto AvbEntityKit::entity_name_file(bool const make) -> std::string

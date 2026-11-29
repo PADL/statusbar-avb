@@ -34,6 +34,7 @@
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
+#include "statusbar/avb_entity/avb_entity_milan_settings_file.hpp"
 #include "statusbar/avb_entity/avb_entity_sampling_rates_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
@@ -660,6 +661,20 @@ class AvbEntityKit
     void restore_sampling_rates();
     /// One saved rate put back, with its status line.
     void restore_sampling_rate(SavedSamplingRate const& saved);
+
+    // --- What the Milan vendor unique commands set (Milan v1.3 5.4.4.2, 5.4.4.4) ---
+    /// At a start: each SET_SYSTEM_UNIQUE_ID and SET_MEDIA_CLOCK_REFERENCE_INFO that changes a
+    /// setting is saved from here on, and the settings saved before the last stop are in force again.
+    void restore_milan_settings();
+    /// Each change of one of them is saved from here on.
+    void watch_milan_settings();
+    /// @p saved put back into the AEM handler; a status line counts the clock domains it did not take.
+    void apply_milan_settings(SavedMilanSettings const& saved);
+    /// The system unique id and every clock domain's settings that are not the defaults, written
+    /// to the file milan-settings.
+    void save_milan_settings();
+    /// What the file should hold now.
+    [[nodiscard]] auto milan_settings_to_keep() const -> SavedMilanSettings;
 
     // --- The Talker Advertises of the last run (IEEE 802.1Q 35.2.2.8) -------
     /// The file the stream outputs' declared Talker Advertises are kept in, empty when the machine
