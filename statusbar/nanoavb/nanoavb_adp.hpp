@@ -157,6 +157,19 @@ class NanoAvbAdpAdvertiser
     /// @return Success or error if not advertising
     [[nodiscard]] auto stop(TimePoint now) -> Status;
 
+    /// The link went down: advertising pauses until the next start(), and
+    /// nothing is sent. Milan v1.3 5.6.3.5.6 and 5.6.3.5.10: LINK_DOWN stops
+    /// TMR_ADVERTISE or TMR_DELAY and goes to DOWN; only SHUTDOWN sends an
+    /// ENTITY_DEPARTING (5.6.3.5.8, 5.6.3.5.11). available_index is kept:
+    /// IEEE 1722.1-2021 6.2.2.15 resets it "when transmitting an
+    /// ENTITY_DEPARTING or after a power cycle", and a link drop is neither.
+    /// A Milan listener takes an index that does not grow for a talker that
+    /// departed (5.6.4.5.2), and a controller for an entity that restarted.
+    /// The start() after it is a LINK_UP (5.6.3.5.3). Does nothing unless
+    /// advertising.
+    /// @param now Current time
+    void link_down(TimePoint now);
+
     /// For a start: while @p on, nothing is sent; advertising and Milan's TMR_DELAY run as without it. Released at @p
     /// now, what is owed goes at once if its delay has ended, else when it does. Off by default; kept across stop().
     void hold(bool on, TimePoint now);

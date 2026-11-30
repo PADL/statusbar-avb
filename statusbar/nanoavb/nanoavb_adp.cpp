@@ -64,6 +64,16 @@ auto NanoAvbAdpAdvertiser::stop(TimePoint /*now*/) -> Status
     return success();
 }
 
+void NanoAvbAdpAdvertiser::link_down(TimePoint const /*now*/)
+{
+    if (state_ != AdpAdvertiserState::Advertising) {
+        return;
+    }
+    state_ = AdpAdvertiserState::Stopped;
+    owed_ = false;
+    milan_change_pending_ = false;
+}
+
 auto NanoAvbAdpAdvertiser::notify_entity_changed() -> void
 {
     // Update ADPDU from current model state

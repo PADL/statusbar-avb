@@ -448,6 +448,34 @@ void AvbEntityHost::release_adp(TimePoint const time)
     components_.adp_advertiser.hold(false, time);  // owed since the Link Up: at once if its TMR_DELAY has ended
 }
 
+void AvbEntityHost::leave_adp(TimePoint const time)
+{
+    // A link that went down pauses ADP and keeps available_index (Milan v1.3
+    // 5.6.3.5.6, 5.6.3.5.10; IEEE 1722.1-2021 6.2.2.15). Down with the link
+    // up (the gPTP lock timeout) is a stop: ENTITY_DEPARTING, index from zero.
+    if (!supervisor_ctx_.link_up) {
+        components_.adp_advertiser.link_down(time);
+        return;
+    }
+    (void)components_.adp_advertiser.stop(time);
+}
+
+void AvbEntityHost::stop_engines(TimePoint const time)
+{
+    talker_engine_.handle_event(talker_engine_ctx_, nanoavb::talker_engine_sm::Def::Event::Fatal, time);
+    listener_engine_.handle_event(listener_engine_ctx_, nanoavb::listener_engine_sm::Def::Event::GateStop, time);
+    talker_engine_ctx_.send_allowed = false;
+    listener_engine_ctx_.play_allowed = false;
+}
+
+void AvbEntityHost::reset_protocols()
+{
+    gptp_.reset();
+    mvrp_.reset();
+    msrp_talker_.reset();
+    msrp_listener_.reset();
+}
+
 void AvbEntityHost::start_adp(TimePoint const time)
 {
     if (auto const result = components_.adp_advertiser.start(time); !result) {
@@ -547,15 +575,9 @@ void AvbEntityHost::wire_supervisor_callbacks()
     };
 
     supervisor_ctx_.callbacks.stop_all = [this](auto& /*ctx*/, TimePoint time) -> void {
-        (void)components_.adp_advertiser.stop(time);
-        talker_engine_.handle_event(talker_engine_ctx_, nanoavb::talker_engine_sm::Def::Event::Fatal, time);
-        listener_engine_.handle_event(listener_engine_ctx_, nanoavb::listener_engine_sm::Def::Event::GateStop, time);
-        gptp_.reset();
-        mvrp_.reset();
-        msrp_talker_.reset();
-        msrp_listener_.reset();
-        talker_engine_ctx_.send_allowed = false;
-        listener_engine_ctx_.play_allowed = false;
+        leave_adp(time);
+        stop_engines(time);
+        reset_protocols();
     };
 
     supervisor_ctx_.callbacks.timeout_gptp = [log = ctl_log()](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {

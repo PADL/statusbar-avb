@@ -248,6 +248,43 @@ TEST(nanoavb_adp_advertiser, a_departing_that_fails_to_send_still_resets_availab
     EXPECT_EQ(advertiser.available_index(), 0U);
 }
 
+// A link that went down is not a departure: nothing is sent and the index goes on (IEEE 1722.1-2021 6.2.2.15 resets
+// it only when an ENTITY_DEPARTING is transmitted or after a power cycle).
+TEST(nanoavb_adp_advertiser, a_link_down_sends_nothing_and_the_available_index_goes_on)
+{
+    auto entity = create_test_entity_descriptor();
+    std::vector<uint32_t> available{};
+    size_t departing = 0;
+    AdpAdvertiserCallbacks callbacks;
+    callbacks.send_adpdu = [&](AdpDu const& adpdu) {
+        if (adpdu.is_entity_available()) {
+            available.push_back(adpdu.available_index.get());
+        } else {
+            ++departing;
+        }
+        return true;
+    };
+    NanoAvbAdpAdvertiser advertiser{entity, callbacks};
+    (void)advertiser.start(TimePoint{});
+    EXPECT_EQ(advertiser.available_index(), 1U);
+
+    advertiser.link_down(TimePoint{std::chrono::seconds(1)});
+    EXPECT_EQ(departing, size_t{0});
+    EXPECT_EQ(advertiser.state(), AdpAdvertiserState::Stopped);
+    EXPECT_EQ(advertiser.available_index(), 1U);
+    advertiser.tick(TimePoint{std::chrono::seconds(30)});
+    EXPECT_EQ(available.size(), size_t{1});  // nothing while down
+
+    (void)advertiser.start(TimePoint{std::chrono::seconds(31)});
+    EXPECT_EQ(available.size(), size_t{2});
+    EXPECT_EQ(available.back(), 1U);  // the count goes on from where it was
+    EXPECT_EQ(advertiser.available_index(), 2U);
+    advertiser.link_down(TimePoint{std::chrono::seconds(32)});
+    advertiser.link_down(TimePoint{std::chrono::seconds(33)});  // a repeat changes nothing
+    EXPECT_EQ(departing, size_t{0});
+    EXPECT_EQ(advertiser.available_index(), 2U);
+}
+
 TEST(nanoavb_adp_advertiser, stop_idempotent)
 {
     auto entity = create_test_entity_descriptor();
@@ -853,6 +890,42 @@ TEST(nanoavb_adp_milan, departing_goes_out_from_either_state_and_ends_it)
     EXPECT_EQ(m.available.size(), size_t{1});
     (void)m.advertiser.stop(m.at());  // WAITING / SHUTDOWN, 5.6.3.5.8
     EXPECT_EQ(m.departing.size(), size_t{2});
+}
+
+TEST(nanoavb_adp_milan, a_link_down_in_either_state_sends_nothing_and_the_index_goes_on)
+{
+    MilanAdvertiser m;
+    m.next_delay = milliseconds{100};
+    (void)m.advertiser.start(m.at());
+    m.run_until(milliseconds{1000});
+    EXPECT_EQ(m.available.size(), size_t{1});
+    EXPECT_EQ(m.advertiser.available_index(), 1U);
+
+    // WAITING / LINK_DOWN (5.6.3.5.6): TMR_ADVERTISE stops, DOWN, nothing sent; a change pending goes with it.
+    m.advertiser.notify_entity_changed();
+    m.advertiser.link_down(m.at());
+    m.run_until(milliseconds{12000});
+    EXPECT_TRUE(m.departing.empty());
+    EXPECT_EQ(m.available.size(), size_t{1});
+
+    // DOWN / LINK_UP (5.6.3.5.3): TMR_DELAY of 0 to 4 s, then the index after the last one sent.
+    m.next_delay = milliseconds{1500};
+    (void)m.advertiser.start(m.at());
+    EXPECT_EQ(m.asked_longest.back(), MILAN_ADP_TMR_DELAY_MAX);
+    m.run_until(milliseconds{12300});
+
+    // DELAY / LINK_DOWN (5.6.3.5.10): TMR_DELAY stops, the owed one is not sent.
+    m.advertiser.link_down(m.at());
+    m.run_until(milliseconds{20000});
+    EXPECT_TRUE(m.departing.empty());
+    EXPECT_EQ(m.available.size(), size_t{1});
+    EXPECT_EQ(m.advertiser.available_index(), 1U);
+
+    m.next_delay = milliseconds{0};
+    (void)m.advertiser.start(m.at());
+    m.run_until(milliseconds{20100});
+    EXPECT_EQ(m.available.size(), size_t{2});
+    EXPECT_EQ(m.last.available_index.get(), 1U);
 }
 
 TEST(nanoavb_adp_milan, a_draw_outside_its_range_is_brought_inside)

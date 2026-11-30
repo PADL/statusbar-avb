@@ -424,6 +424,77 @@ TEST(avb_entity_kit_maap, the_first_entity_available_waits_for_the_talker_addres
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{9}}));
 }
 
+namespace {
+
+/// What an advertiser sent: (ENTITY_AVAILABLE or not, available_index), and TMR_DELAY drawn as nothing.
+auto record_adp(nanoavb::NanoAvbAdpAdvertiser& adp, std::vector<std::pair<bool, uint32_t>>& sent) -> void
+{
+    nanoavb::AdpAdvertiserCallbacks callbacks;
+    callbacks.send_adpdu = [&sent](atdecc::AdpDu const& pdu) {
+        sent.emplace_back(pdu.is_entity_available(), pdu.available_index.get());
+        return true;
+    };
+    adp.set_callbacks(callbacks);
+    adp.set_random_delay([](std::chrono::milliseconds) { return std::chrono::milliseconds{0}; });
+}
+
+auto departures(std::vector<std::pair<bool, uint32_t>> const& sent) -> size_t
+{
+    return static_cast<size_t>(std::count_if(sent.begin(), sent.end(), [](auto const& s) { return !s.first; }));
+}
+
+}  // namespace
+
+// Milan v1.3 5.6.3.5.6 and 5.6.3.5.10: a Link Down sends no ENTITY_DEPARTING; IEEE 1722.1-2021 6.2.2.15: so the
+// available_index goes on, and a Milan listener bound to this talker does not take it for departed (5.6.4.5.2).
+TEST(avb_entity_kit_adp, a_link_bounce_sends_no_departing_and_the_available_index_goes_on)
+{
+    using std::chrono::seconds;
+    KitUnderTest kit{make_config(2, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    auto& host = kit->host();
+    auto& adp = host.components().adp_advertiser;
+    std::vector<std::pair<bool, uint32_t>> sent{};
+    record_adp(adp, sent);
+
+    host.on_link_up(TimePoint{seconds{2}});
+    adp.tick(TimePoint{seconds{2}});
+    adp.tick(TimePoint{seconds{7}});  // TMR_ADVERTISE ended: the next one
+    EXPECT_EQ(sent.size(), size_t{2});
+    EXPECT_EQ(adp.available_index(), 2U);
+
+    host.on_link_down(TimePoint{seconds{8}});
+    host.on_link_up(TimePoint{seconds{11}});
+    adp.tick(TimePoint{seconds{11}});
+    EXPECT_EQ(departures(sent), size_t{0});
+    EXPECT_TRUE(!sent.empty() && sent.back() == std::make_pair(true, 2U));
+
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{12}}));  // a stop departs, the link up
+    EXPECT_EQ(departures(sent), size_t{1});
+    EXPECT_EQ(adp.available_index(), 0U);
+}
+
+// Down with the link still up, the gPTP lock timeout's, is a stop: ENTITY_DEPARTING, and the index from zero.
+TEST(avb_entity_kit_adp, a_gptp_lock_timeout_departs_and_the_index_starts_again)
+{
+    using std::chrono::seconds;
+    KitUnderTest kit{make_config(2, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    auto& host = kit->host();
+    auto& adp = host.components().adp_advertiser;
+    std::vector<std::pair<bool, uint32_t>> sent{};
+    record_adp(adp, sent);
+
+    host.on_link_up(TimePoint{seconds{2}});
+    adp.tick(TimePoint{seconds{2}});
+    EXPECT_EQ(adp.available_index(), 1U);
+    host.on_timeout(TimePoint{seconds{12}});  // no gPTP lock: Init -> Down
+    EXPECT_EQ(std::string{host.state_string()}, std::string{"Down"});
+    EXPECT_EQ(departures(sent), size_t{1});
+    EXPECT_EQ(adp.available_index(), 0U);
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{13}}));
+}
+
 // Milan v1.3 5.6.1: ADP starts when the talker is ready, here at once.
 TEST(avb_entity_kit_maap, without_a_maap_socket_adp_starts_at_link_up_as_before)
 {

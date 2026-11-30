@@ -442,11 +442,20 @@ it switches the ADP advertiser too (`NanoAvbAdpAdvertiser::use_milan_advertise()
 - An ENTITY_DISCOVER for the entity or for all, and a new grandmaster, ask
   for one through TMR_DELAY when none is waiting, and are ignored while one
   is (Table 5.56). Nothing is answered at once.
+- A link that goes down stops TMR_ADVERTISE or TMR_DELAY and sends
+  nothing (5.6.3.5.6, 5.6.3.5.10): only a stop sends ENTITY_DEPARTING
+  (5.6.3.5.8, 5.6.3.5.11). available_index goes on across the drop, since
+  IEEE 1722.1-2021 6.2.2.15 resets it only when an ENTITY_DEPARTING is
+  transmitted or after a power cycle, and a Milan listener takes an index
+  that did not rise for a talker that departed (5.6.4.5.2). Down with the
+  link still up (the gPTP lock timeout) is a stop: ENTITY_DEPARTING, and
+  the index from zero.
 
 The delay is drawn from a generator seeded with the entity ID, so two
 entities do not advertise in step; `set_random_delay()` replaces the draw.
 An entity of the IEEE 1722.1 profile advertises as before: at start, every
-5 s, and at once for an ENTITY_DISCOVER or a change.
+5 s, and at once for an ENTITY_DISCOVER or a change. A link drop sends it
+nothing either, and its index goes on too.
 
 What a controller has to allow for: a Milan entity may take 4 s to answer
 an ENTITY_DISCOVER. `statusbar-atdecc-ctl` waits for an entity a command
