@@ -339,7 +339,7 @@ index the model does not have answers NO_SUCH_DESCRIPTOR.
 | Counter | Counted when |
 |---|---|
 | LINK_UP, LINK_DOWN | the Link Up or Link Down the kit is given changes the link's state; a repeat is not counted, and a stop counts the link down, so LINK_UP is LINK_DOWN or one more at any time (5.3.6.3) |
-| GPTP_GM_CHANGED | a grandmaster comes into force: the first, or another than the last. The Announces stopping changes no grandmaster |
+| GPTP_GM_CHANGED | a grandmaster comes into force: the first, or another than the last. The Announces stopping, or ptp4l following none, changes no grandmaster |
 | LOCKED, UNLOCKED | at the end of a cycle, when the media clock's state changed since the last one. What locked means is the entity's (5.3.11.2): with the CRF input as the clock source in force, that input is locked on its stream; otherwise a grandmaster is in force, the gPTP time the media clock is made on |
 
 The optional FRAMES_TX, FRAMES_RX and RX_CRC_ERROR of Table 5.11 are not
@@ -1184,6 +1184,46 @@ shuts nobody out with it:
 | a SET from another controller | ENTITY_ACQUIRED | answered as the acquirer's is |
 | LOCK_ENTITY from another controller | ENTITY_ACQUIRED | SUCCESS: the lock is then the exclusive access, the acquirer shut out with the rest |
 | under the Milan profile | NOT_SUPPORTED to every ACQUIRE_ENTITY | the same: the key has nothing to act on |
+
+### The gPTP grandmaster: the one ptp4l follows
+
+ADP's gptp_grandmaster_id, GET_AVB_INFO, GET_AS_PATH and GPTP_GM_CHANGED
+all read one value, `GptpAnnounceHandler::grandmaster_identity()`. IEEE
+1722.1-2021 6.2.2.16 makes it the grandmaster of the primary PTP instance,
+which on these hosts is ptp4l. The Announces on the wire are not the same
+thing: the entity's raw socket also sees those of other domains, and those
+its own ptp4l sends while it is master. After a link change ptp4l is master
+for about a second before it hears the switch, so an entity that followed
+the wire named its own clock, then the switch, and counted two changes for
+each one ptp4l made.
+
+`gptp.grandmaster_source` picks where the value comes from:
+
+| Value | The grandmaster in force |
+|---|---|
+| `ptp4l` (the entity tools' default) | the one ptp4l's PARENT_DATA_SET names while it follows another clock, its own while it is the grandmaster with a port in MASTER, none while it only listens or does not answer |
+| `announces` (`AvbEntityAudioIOConfig`'s default) | the one the last Announce on the wire names, none after the announce receipt timeout |
+
+With `ptp4l`, the host (`AvbEntityHost::follow_ptp4l_grandmaster`) puts a
+`ptpclient::PtpManagementClient` on the reactor with the control plane
+(`Ptp4lGrandmasterPort`, docs/LINUXPTP.md) and tells the gPTP handler each
+state it learns (`followed_grandmaster()`; the handler's
+`use_followed_grandmaster()` and `follow_grandmaster()`). The callbacks
+are told as before, given an Announce made of the PARENT_DATA_SET. The
+wire's Announces still give `last_announce()`, and the path trace, but only
+those that name the grandmaster in force. A servo step or unlock (a SLAVE
+port gone UNCALIBRATED) keeps the grandmaster. `gptp.ptp4l_uds` is ptp4l's
+socket, `/var/run/ptp4l` by default; it is root's, and the read-only
+`/var/run/ptp4lro` serves an entity that is not, polled every 2 s instead
+of notified. `gptp.ptp4l_domain` must be ptp4l's domainNumber, 0 by
+default. Off Linux no client can be made, and the Announces name the
+grandmaster whatever the key says.
+
+The entity's gPTP state machine locks when a grandmaster comes into force,
+so an entity whose ptp4l never answers (not running, another domain, a
+socket it may not open) never locks and never advertises: the ctl log
+says `ptp4l: status 0` with the errno. Such a host wants
+`gptp.grandmaster_source=announces`.
 
 ## Constraints to preserve
 

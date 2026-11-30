@@ -236,6 +236,23 @@ struct AvbEntityAudioIOConfig
     /// no acquisition is granted at all (Milan v1.3 5.4.2.1).
     bool acquire_shared{false};
 
+    /// Where the gPTP grandmaster the entity reports (ADP, GET_AVB_INFO,
+    /// AS_PATH, the GM change count) comes from. "ptp4l" asks ptp4l, this
+    /// host's own gPTP instance, over its management socket (gptp_ptp4l_uds,
+    /// in gptp_ptp4l_domain) which grandmaster it follows: IEEE 1722.1-2021
+    /// 6.2.2.16 names the primary PTP instance's. While ptp4l does not answer,
+    /// or only listens, no grandmaster is in force. "announces" (the default
+    /// here; the entity tools default to "ptp4l") takes the one the gPTP
+    /// Announces on the wire name, including those of other domains and of
+    /// this host's own ptp4l; so does "ptp4l" where no management client can
+    /// be made (off Linux).
+    std::string gptp_grandmaster_source{"announces"};
+    /// ptp4l's uds_address. Its read-write socket takes the event
+    /// subscription; its read-only one (uds_ro_address) is polled instead.
+    std::string gptp_ptp4l_uds{"/var/run/ptp4l"};
+    /// ptp4l's domainNumber: ptp4l answers management only in its own domain.
+    uint8_t gptp_ptp4l_domain{0};
+
     /// The specification the entity answers to where IEEE 1722.1-2021 and
     /// Milan v1.3 differ: "classic" reads 1722.1 as written; "milan13" applies
     /// Milan v1.3 where it says otherwise (a SET to the value already in force

@@ -48,6 +48,7 @@
 
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_avb_info_mirror.hpp"
+#include "statusbar/avb_entity/avb_entity_ptp4l_grandmaster.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_entity_handler.hpp"
@@ -63,6 +64,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace statusbar::avb_entity {
@@ -312,6 +314,20 @@ class AvbEntityHost
     void mirror_avb_info_from(
         ieee::Eui64 target_entity_id, ieee::Eui64 controller_entity_id, int64_t poll_interval_ns = 5'000'000'000);
 
+    /// Take the grandmaster from ptp4l, this host's own gPTP instance, over its management socket
+    /// (@p config), not from the gPTP Announces on the wire: ADP's gptp_grandmaster_id, GET_AVB_INFO
+    /// and AS_PATH, and the grandmaster change counts then follow what ptp4l follows
+    /// (followed_grandmaster), with @p config's domain. Call before start_control_plane(); the client
+    /// joins the reactor with the control plane. Where it cannot be made (off Linux) the Announces'
+    /// grandmaster stays in use.
+    void follow_ptp4l_grandmaster(ptpclient::PtpManagementConfig config);
+
+    /// The ptp4l management client's state while it is attached, nullptr otherwise. Reactor thread.
+    [[nodiscard]] auto ptp4l_state() const noexcept -> ptpclient::PtpManagementState const*
+    {
+        return ptp4l_port_ != nullptr ? &ptp4l_port_->state() : nullptr;
+    }
+
     /// The entity whose AVB interface state is mirrored, if any.
     [[nodiscard]] auto mirror_target() const noexcept -> std::optional<ieee::Eui64>;
 
@@ -377,6 +393,12 @@ class AvbEntityHost
     /// The clock identity AVB_INTERFACE @p index reports (READ_DESCRIPTOR), nullopt when unset or unknown.
     [[nodiscard]] auto interface_clock_identity(uint16_t index) const -> std::optional<ieee::Eui64>;
     void attach_mirror(net::MessageReactor& reactor);
+    /// The ptp4l management client onto @p reactor, when follow_ptp4l_grandmaster() asked for it.
+    void attach_ptp4l(net::MessageReactor& reactor);
+    /// Stop the ptp4l client telling this host anything; the reactor drops it.
+    void detach_ptp4l() noexcept;
+    /// What ptp4l's @p state at @p now_ns makes the grandmaster in force.
+    void on_ptp4l_state(int64_t now_ns, ptpclient::PtpManagementState const& state);
     void apply_interface_runtime();
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
 
@@ -386,6 +408,11 @@ class AvbEntityHost
     /// Its second: the SRP senders dropped, the net handlers released, the
     /// mirror detached from them.
     void release_net_handlers();
+    /// start_control_plane's parts, in order: the net handlers made and put on @p reactor; the
+    /// callbacks wired to them (the ptp4l client with them); the host running on @p reactor.
+    void install_net_handlers(net::MessageReactor& reactor);
+    void wire_net_handlers(net::MessageReactor& reactor);
+    void join_reactor(net::MessageReactor& reactor);
     /// The IEEE 1722.1 and the Milan halves of enable_listener_binding_persistence().
     void enable_fast_connect_persistence();
     void enable_milan_binding_persistence();
@@ -436,7 +463,11 @@ class AvbEntityHost
     std::string interface_name_{};
     net::MessageReactor* reactor_{nullptr};  ///< set while the control plane is up
     std::optional<AvbInfoMirror::Config> mirror_config_{};
-    AvbInfoMirrorPort* mirror_{nullptr};  ///< owned by the reactor once attached
+    AvbInfoMirrorPort* mirror_{nullptr};                            ///< owned by the reactor once attached
+    std::optional<ptpclient::PtpManagementConfig> ptp4l_config_{};  ///< see follow_ptp4l_grandmaster
+    Ptp4lGrandmasterPort* ptp4l_port_{nullptr};                     ///< owned by the reactor once attached
+    ptpclient::PtpManagementStatus ptp4l_status_{ptpclient::PtpManagementStatus::unreachable};  ///< the last logged
+    std::error_code ptp4l_error_{};                                                             ///< the last logged
     /// Mirrored state per AVB_INTERFACE index (see mirror_avb_info_from).
     struct MirroredInterface
     {

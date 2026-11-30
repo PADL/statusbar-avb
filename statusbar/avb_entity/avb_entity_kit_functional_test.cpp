@@ -29,6 +29,8 @@
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
+#include "statusbar/ptpclient/ptpclient_management.hpp"
+#include "statusbar/ptpclient/ptpclient_management_test_support.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sm/sm.hpp"
@@ -43,7 +45,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
@@ -56,6 +60,11 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#    include <sys/socket.h>
+#    include <sys/un.h>
+#endif
 
 using namespace statusbar;
 using namespace statusbar::avb_entity;
@@ -131,6 +140,8 @@ class KitUnderTest
     /// Bring the control plane up (or up again), as the tool does at @p now.
     [[nodiscard]] auto start(TimePoint const now) -> bool { return kit_.start(reactor_, now).has_value(); }
     [[nodiscard]] auto stop(TimePoint const now) -> bool { return kit_.stop(now).has_value(); }
+    /// The reactor the control plane joins, for a test that serves its sockets (poll_once).
+    [[nodiscard]] auto reactor() noexcept -> net::MessageReactor& { return reactor_; }
 
   private:
     AvbEntityAudioIOConfig config_;
@@ -3005,6 +3016,151 @@ TEST(avb_entity_kit_entity_counters, gptp_gm_changed_counts_each_grandmaster_tha
     EXPECT_EQ(changes(), 3U);
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
 }
+
+// IEEE 1722.1-2021 6.2.2.16: ADP's gptp_grandmaster_id is the primary PTP instance's grandmaster. Taken from ptp4l
+// (the tools' gptp.grandmaster_source), the host's own clock announcing itself for a moment after a link change is
+// neither named in ADP nor counted as a GM change (Milan v1.3 Table 5.1), and the Announces' silence loses nothing.
+TEST(avb_entity_kit_entity_counters, a_grandmaster_followed_from_ptp4l_is_the_one_adp_names_and_counts)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
+    bring_up(kit);
+    auto& announces = kit->host().net_handlers()->gptp_handler();
+    announces.use_followed_grandmaster();
+    auto const changes = [&kit] {
+        return entity_counters(kit, AVB_INTERFACE, 0).second.counters[AvbInterfaceCounters::GPTP_GM_CHANGED].get();
+    };
+    auto const adp_names = [&kit] { return kit->host().components().adp_advertiser.adpdu().gptp_grandmaster_id; };
+    Eui64 const followed{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x01};
+    Eui64 const own_clock{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x0D};
+
+    announce_grandmaster(kit, 0x0D, 1'000'000'000);  // its own ptp4l, master for a moment
+    EXPECT_EQ(changes(), 0U);
+    EXPECT_EQ(adp_names(), Eui64{});
+
+    announces.follow_grandmaster(2'000'000'000, nanoavb::FollowedGrandmaster{.identity = gptp::ClockIdentity{followed}});
+    EXPECT_EQ(changes(), 1U);
+    EXPECT_EQ(adp_names(), followed);
+    announce_grandmaster(kit, 0x0D, 2'500'000'000);
+    EXPECT_EQ(changes(), 1U);
+    EXPECT_EQ(adp_names(), followed);
+    EXPECT_NE(adp_names(), own_clock);
+
+    announces.tick(60'000'000'000);  // no Announce for a minute: ptp4l still follows it
+    EXPECT_EQ(adp_names(), followed);
+
+    announces.follow_grandmaster(61'000'000'000, nanoavb::FollowedGrandmaster{});  // ptp4l listening
+    EXPECT_EQ(adp_names(), Eui64{});
+    EXPECT_EQ(changes(), 1U);
+    announces.follow_grandmaster(62'000'000'000, nanoavb::FollowedGrandmaster{.identity = gptp::ClockIdentity{followed}});
+    EXPECT_EQ(changes(), 2U);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{70}}));
+}
+
+#if defined(__linux__)
+
+namespace {
+
+/// A stand-in for ptp4l's management socket: a datagram socket at @p dir/ptp4l that takes requests and
+/// answers the last sender, as ptp4l's uds transport does.
+struct StandInPtp4l
+{
+    explicit StandInPtp4l(std::filesystem::path const& dir)
+        : path{(dir / "ptp4l").string()}
+        , fd{::socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0)}
+    {
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        std::memcpy(address.sun_path, path.data(), path.size());
+        EXPECT_EQ(::bind(fd, reinterpret_cast<sockaddr const*>(&address), sizeof(address)), 0);
+    }
+    StandInPtp4l(StandInPtp4l const&) = delete;
+    auto operator=(StandInPtp4l const&) -> StandInPtp4l& = delete;
+    ~StandInPtp4l() { ::close(fd); }
+
+    /// How many requests came since the last drain.
+    auto drain() -> int
+    {
+        int requests = 0;
+        for (;;) {
+            std::array<uint8_t, 256> in{};
+            from_length = sizeof(from);
+            if (::recvfrom(fd, in.data(), in.size(), 0, reinterpret_cast<sockaddr*>(&from), &from_length) <= 0) {
+                return requests;
+            }
+            ++requests;
+        }
+    }
+
+    /// Answer the last sender with @p bytes.
+    void answer(std::span<uint8_t const> const bytes) const
+    {
+        EXPECT_EQ(
+            ::sendto(fd, bytes.data(), bytes.size(), 0, reinterpret_cast<sockaddr const*>(&from), from_length),
+            static_cast<ssize_t>(bytes.size()));
+    }
+
+    std::string path;
+    int fd;
+    sockaddr_un from{};
+    socklen_t from_length{0};
+};
+
+}  // namespace
+
+// The tools' gptp.grandmaster_source=ptp4l: the host asks ptp4l over its management socket which grandmaster it
+// follows (its PARENT_DATA_SET), and that is the one ADP names, whatever clock the Announces on the wire name.
+TEST(avb_entity_kit_ptp4l, the_grandmaster_comes_from_ptp4l_over_its_management_socket)
+{
+    namespace mts = ptpclient::management_test_support;
+    auto const dir = std::filesystem::temp_directory_path() / std::format("kit-ptp4l-{}", ::getpid());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    StandInPtp4l ptp4l{dir};
+    auto config = make_io_config(LISTENER_ID, "milan13");
+    config.gptp_grandmaster_source = "ptp4l";
+    config.gptp_ptp4l_uds = ptp4l.path;
+    KitUnderTest kit{config};
+    bring_up(kit);
+    auto const adp_names = [&kit] { return kit->host().components().adp_advertiser.adpdu().gptp_grandmaster_id; };
+    Eui64 const followed{0x00, 0x1C, 0xAB, 0xFF, 0xFE, 0x00, 0x76, 0x04};
+
+    (void)kit.reactor().poll_once(0);  // the client probes ptp4l
+    EXPECT_TRUE(ptp4l.drain() > 0);
+    announce_grandmaster(kit, 0x0D, 1'000'000'000);  // its own ptp4l, master for a moment
+    EXPECT_EQ(adp_names(), Eui64{});
+
+    ptp4l.answer(mts::response(ptpclient::management_id::parent_data_set, mts::parent_data(followed)));
+    (void)kit.reactor().poll_once(0);
+    auto const* state = kit->host().ptp4l_state();
+    EXPECT_TRUE(state != nullptr && state->status == ptpclient::PtpManagementStatus::locked);
+    EXPECT_EQ(adp_names(), followed);
+    announce_grandmaster(kit, 0x0D, 2'000'000'000);
+    EXPECT_EQ(adp_names(), followed);
+
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+    EXPECT_TRUE(kit->host().ptp4l_state() == nullptr);
+    std::filesystem::remove_all(dir);
+}
+
+#else
+
+// Off Linux no management client can be made: gptp.grandmaster_source=ptp4l leaves the Announces naming it.
+TEST(avb_entity_kit_ptp4l, without_a_management_client_the_announces_name_the_grandmaster)
+{
+    auto config = make_io_config(LISTENER_ID, "milan13");
+    config.gptp_grandmaster_source = "ptp4l";
+    KitUnderTest kit{config};
+    bring_up(kit);
+    EXPECT_TRUE(kit->host().ptp4l_state() == nullptr);
+    EXPECT_TRUE(kit->host().net_handlers()->gptp_handler().grandmaster_source() == nanoavb::GrandmasterSource::announces);
+    announce_grandmaster(kit, 0x01, 1'000'000'000);
+    EXPECT_EQ(
+        kit->host().components().adp_advertiser.adpdu().gptp_grandmaster_id,
+        (Eui64{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x01}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
+#endif
 
 // Milan v1.3 5.3.11.2: LOCKED and UNLOCKED count each time the media clock gets locked or unlocked, "the definition
 // of 'locked' ... left open to each manufacturer". Here the media clock is made on gPTP time: locked while a

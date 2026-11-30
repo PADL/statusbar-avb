@@ -67,6 +67,8 @@ struct Config
         .am824_talker_dest_mac = {0x71, 0xB3, 0xD5, 0xED, 0xCF, 0xFD},
         .aaf_talker_dest_mac = {0x71, 0xB3, 0xD5, 0xED, 0xCF, 0xFE},
         .crf_talker_dest_mac = {0x71, 0xB3, 0xD5, 0xED, 0xCF, 0xFF},
+        // The grandmaster ptp4l follows, not whichever the Announces on the wire name.
+        .gptp_grandmaster_source = "ptp4l",
         .vlan_id = 2,
         // The media clock is always gPTP-locked (r = 1.0) for the tone generator.
         .media_lock_to_gptp = true,

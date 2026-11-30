@@ -1,0 +1,66 @@
+#pragma once
+
+// Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
+// SPDX-License-Identifier: MIT
+
+/// The grandmaster ptp4l follows, for an entity's ADP and GET_AVB_INFO: ptp4l's management client
+/// on the reactor, its state turned into the nanoavb::FollowedGrandmaster the gPTP handler takes.
+
+#include "statusbar/nanoavb/nanoavb_components.hpp"
+#include "statusbar/net/net_message_reactor.hpp"
+#include "statusbar/ptpclient/ptpclient_management.hpp"
+#include "statusbar/sg14/inplace_function.h"
+#include "statusbar/status/status.hpp"
+
+#include <cstdint>
+#include <memory>
+
+namespace statusbar::avb_entity {
+
+/// Whether @p state names a grandmaster in force: ptp4l follows another clock, or it is the
+/// grandmaster itself with a port in MASTER. Its own clock while no port is MASTER (listening,
+/// after a link change or at start) is none, as is everything while ptp4l is unreachable.
+[[nodiscard]] auto ptp4l_has_grandmaster(ptpclient::PtpManagementState const& state) noexcept -> bool;
+
+/// The grandmaster an entity reports for ptp4l's @p state in @p domain (IEEE 1722.1-2021 6.2.2.16:
+/// the primary PTP instance's): the PARENT_DATA_SET's grandmaster, priorities and quality, and
+/// CURRENT_DATA_SET's steps removed, while ptp4l_has_grandmaster(); none (an unset identity) otherwise.
+[[nodiscard]] auto followed_grandmaster(ptpclient::PtpManagementState const& state, uint8_t domain) noexcept
+    -> nanoavb::FollowedGrandmaster;
+
+/// A ptpclient::PtpManagementClient on the reactor that tells its owner each state it publishes,
+/// with the instant of the reactor cycle that learnt it. The owner keeps a pointer to it: it stays
+/// on the reactor until detach() (a client whose socket failed only stops polling), so the pointer
+/// is good until then.
+class Ptp4lGrandmasterPort final : public net::Pollable
+{
+  public:
+    /// Called on the reactor thread with the cycle's instant and the client's state.
+    using Target = sg14::inplace_function<void(int64_t now_ns, ptpclient::PtpManagementState const& state), 32>;
+
+    /// The client for @p config (PtpManagementClient::create's errors: not_supported off Linux).
+    [[nodiscard]] static auto create(ptpclient::PtpManagementConfig config, Target target)
+        -> StatusValue<std::unique_ptr<Ptp4lGrandmasterPort>>;
+
+    [[nodiscard]] auto state() const noexcept -> ptpclient::PtpManagementState const& { return client_->state(); }
+
+    /// Tell nothing more; the reactor drops the port on its next cycle.
+    void detach() noexcept;
+
+    // -- Pollable --
+    [[nodiscard]] auto fd() const noexcept -> int override;
+    void on_ready(int64_t now_ns) override;
+    void tick(int64_t now_ns) override;
+    [[nodiscard]] auto finished() const noexcept -> bool override { return detached_; }
+
+  private:
+    explicit Ptp4lGrandmasterPort(Target target) noexcept;
+    void tell(ptpclient::PtpManagementState const& state);
+
+    std::unique_ptr<ptpclient::PtpManagementClient> client_;
+    Target target_;
+    int64_t now_ns_{0};
+    bool detached_{false};
+};
+
+}  // namespace statusbar::avb_entity

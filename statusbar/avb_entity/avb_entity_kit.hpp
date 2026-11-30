@@ -888,6 +888,8 @@ class AvbEntityKit
     void restart_milan_sinks(TimePoint now);
     /// The talker's tu follows the grandmaster of this start's Announce handler, none at first.
     void follow_grandmaster();
+    /// The host takes the grandmaster from ptp4l, or from the Announces, as gptp_grandmaster_source says.
+    void follow_configured_grandmaster();
     /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.
     void attach_transit_times();
     /// The reader asked for Milan sink @p stream_index: @p settling, or settled with its talker rediscovered.

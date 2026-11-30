@@ -451,6 +451,25 @@ using PathTraceChangedFn = statusbar::sg14::inplace_function<void(int64_t now_ns
 /// Called when GptpAnnounceHandler::grandmaster_identity() changes, to another or to none.
 using GrandmasterChangedFn = statusbar::sg14::inplace_function<void(int64_t now_ns), 64>;
 
+/// Where GptpAnnounceHandler takes the grandmaster in force from.
+enum class GrandmasterSource : uint8_t
+{
+    announces,  ///< the gPTP Announces on the wire (the default)
+    followed,   ///< what the host's own gPTP instance follows, told by follow_grandmaster()
+};
+
+/// The grandmaster this system's own gPTP instance follows, as its PARENT_DATA_SET names it
+/// (IEEE 1588-2019 15.5.3.3.1): what GptpAnnounceHandler::follow_grandmaster() is told.
+struct FollowedGrandmaster
+{
+    gptp::ClockIdentity identity{};  ///< unset: no grandmaster in force
+    uint8_t domain_number{0};
+    uint8_t priority1{255};
+    uint8_t priority2{255};
+    gptp::ClockQuality clock_quality{};
+    uint16_t steps_removed{0};
+};
+
 /// The PATH_TRACE TLV of the gPTP Announce message @p announce (IEEE 802.1AS-2020 Clause
 /// 10.6.3.3), read only as far as its messageLength; empty when it has none or the TLVs
 /// are cut short. Identities past MAX_AS_PATH_LENGTH are dropped.
@@ -463,8 +482,13 @@ using GrandmasterChangedFn = statusbar::sg14::inplace_function<void(int64_t now_
 /// grandmaster_identity() is the grandmaster in force: the one the Announces
 /// name, or unset once they have stopped for announceReceiptTimeout. Every
 /// report of the grandmaster, ADP's gptp_grandmaster_id and GET_AVB_INFO's
-/// alike, reads this one value, so they never disagree. (An entity of this
-/// tree follows a clock; it never is one, so there is no own clock to name.)
+/// alike, reads this one value, so they never disagree.
+///
+/// The Announces on the wire include those of any other domain and those the
+/// host's own gPTP instance sends, so where the host runs one (ptp4l), the
+/// grandmaster it follows is the one to report (IEEE 1722.1-2021 6.2.2.16:
+/// the primary PTP instance's). use_followed_grandmaster() makes it so: the
+/// host then tells the handler that grandmaster with follow_grandmaster().
 class GptpAnnounceHandler : public net::Pollable
 {
   public:
@@ -497,6 +521,21 @@ class GptpAnnounceHandler : public net::Pollable
 
     /// Whether a grandmaster is in force.
     [[nodiscard]] auto has_grandmaster() const noexcept -> bool { return grandmaster_identity_.is_set(); }
+
+    /// Take the grandmaster in force from follow_grandmaster() from now on, no longer from the
+    /// Announces: they still give last_announce(), and the path trace when they name that
+    /// grandmaster. The announce receipt timeout no longer applies; the follower says when the
+    /// grandmaster is lost. Call before the first Announce.
+    void use_followed_grandmaster() noexcept { source_ = GrandmasterSource::followed; }
+
+    /// Where grandmaster_identity() comes from.
+    [[nodiscard]] auto grandmaster_source() const noexcept -> GrandmasterSource { return source_; }
+
+    /// Under GrandmasterSource::followed: the grandmaster @p followed names at @p now_ns is the one
+    /// in force (unset: none). A change is told as an Announce's would be, the callbacks given an
+    /// Announce made of @p followed, and the path trace becomes that grandmaster alone until one of
+    /// its Announces carries more. Ignored under GrandmasterSource::announces.
+    void follow_grandmaster(int64_t now_ns, FollowedGrandmaster const& followed);
 
     /// Handle one Announce received at @p now_ns, @p path_trace its PATH_TRACE
     /// (parse_announce_path_trace): record it, then tell the callbacks what changed.
@@ -541,6 +580,15 @@ class GptpAnnounceHandler : public net::Pollable
     /// Follow the grandmaster @p announce names, telling grandmaster_id_changed of a change.
     void observe_grandmaster(int64_t now_ns, gptp::AnnounceMessage const& announce);
 
+    /// Under GrandmasterSource::followed: @p announce's path trace, when it names the grandmaster in force.
+    void follow_path_trace(int64_t now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace);
+
+    /// Tell the callbacks and the observer that @p announce's grandmaster is now in force.
+    void tell_grandmaster_changed(int64_t now_ns, gptp::AnnounceMessage const& announce);
+
+    /// Tell the callbacks and the observer that no grandmaster is in force, and empty the path trace.
+    void tell_grandmaster_lost(int64_t now_ns);
+
     /// Make @p path the path trace, telling the observer when it differs.
     void set_path_trace(int64_t now_ns, AsPath const& path);
 
@@ -550,6 +598,7 @@ class GptpAnnounceHandler : public net::Pollable
     GrandmasterChangedFn on_grandmaster_changed_;
     AsPath path_trace_{};
     gptp::ClockIdentity grandmaster_identity_{};
+    GrandmasterSource source_{GrandmasterSource::announces};
     int64_t last_announce_time_ns_{0};
     gptp::AnnounceMessage last_announce_{};
     bool has_announce_{false};

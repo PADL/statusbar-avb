@@ -51,6 +51,7 @@ AvbEntityHost::~AvbEntityHost()
     if (mirror_ != nullptr) {
         mirror_->mirror().set_on_update({});
     }
+    detach_ptp4l();
 }
 
 void AvbEntityHost::wire_identify_control()
@@ -95,7 +96,14 @@ auto AvbEntityHost::start_control_plane(net::MessageReactor& reactor, std::strin
         return failure(std::make_error_code(std::errc::already_connected));
     }
     interface_name_ = std::string{interface_name};
+    install_net_handlers(reactor);
+    wire_net_handlers(reactor);
+    join_reactor(reactor);
+    return success();
+}
 
+void AvbEntityHost::install_net_handlers(net::MessageReactor& reactor)
+{
     net_handlers_ = std::make_unique<nanoavb::NanoAvbNetHandlers>(interface_name_, components_);
     net_handlers_->add_to_reactor(reactor);
     net_handlers_->print_warnings(interface_name_);
@@ -103,17 +111,23 @@ auto AvbEntityHost::start_control_plane(net::MessageReactor& reactor, std::strin
     // and the MSRP participant's Debug-level MRP diagnostics.
     net_handlers_->atdecc_handler().set_logger(ctl_log());
     components_.msrp_handler.set_logger(ctl_log());
+}
 
+void AvbEntityHost::wire_net_handlers(net::MessageReactor& reactor)
+{
     nanoavb::setup_nanoavb_callbacks(components_, *net_handlers_);
     wire_callbacks();
+    attach_ptp4l(reactor);
+}
 
+void AvbEntityHost::join_reactor(net::MessageReactor& reactor)
+{
     running_ = true;
     reactor_ = &reactor;
     // The AVB_INTERFACE descriptor reports the NIC we are actually on from
     // the start; a mirrored device's descriptors refine it as they arrive.
     apply_interface_runtime();
     attach_mirror(reactor);
-    return success();
 }
 
 auto AvbEntityHost::stop_control_plane(TimePoint const now) -> Status
@@ -145,10 +159,65 @@ void AvbEntityHost::release_net_handlers()
     // next start_control_plane() installs the new ones.
     components_.msrp_handler.drop_sender();
     components_.mvrp_handler.drop_sender();
+    detach_ptp4l();
     net_handlers_.reset();
     if (mirror_ != nullptr) {
         mirror_->mirror().set_on_update({});
         mirror_ = nullptr;
+    }
+}
+
+//
+// The grandmaster ptp4l follows
+//
+
+void AvbEntityHost::follow_ptp4l_grandmaster(ptpclient::PtpManagementConfig config)
+{
+    ptp4l_config_ = std::move(config);
+}
+
+void AvbEntityHost::attach_ptp4l(net::MessageReactor& reactor)
+{
+    if (!ptp4l_config_.has_value() || ptp4l_port_ != nullptr) {
+        return;
+    }
+    auto port =
+        Ptp4lGrandmasterPort::create(*ptp4l_config_, [this](int64_t const now_ns, ptpclient::PtpManagementState const& state) {
+            on_ptp4l_state(now_ns, state);
+        });
+    if (!port) {
+        ctl_log().warning("ptp4l: no management client (errno {}): the grandmaster comes from the Announces", port.error().value());
+        return;
+    }
+    net_handlers_->gptp_handler().use_followed_grandmaster();
+    ptp4l_port_ = port->get();
+    reactor.add(std::move(*port));
+}
+
+void AvbEntityHost::detach_ptp4l() noexcept
+{
+    if (ptp4l_port_ != nullptr) {
+        ptp4l_port_->detach();
+        ptp4l_port_ = nullptr;
+    }
+    ptp4l_status_ = ptpclient::PtpManagementStatus::unreachable;
+    ptp4l_error_ = {};
+}
+
+void AvbEntityHost::on_ptp4l_state(int64_t const now_ns, ptpclient::PtpManagementState const& state)
+{
+    // Logged on a change of status or error: a socket ptp4l refuses (EACCES off root) is unreachable from the start.
+    if (state.status != ptp4l_status_ || state.error != ptp4l_error_) {
+        ptp4l_status_ = state.status;
+        ptp4l_error_ = state.error;
+        ctl_log().status(
+            "ptp4l: status {} grandmaster {:016x} (errno {})",
+            static_cast<uint8_t>(state.status),
+            state.grandmaster.has_value() ? state.grandmaster->to_uint64() : uint64_t{0},
+            state.error.value());
+    }
+    if (net_handlers_ != nullptr) {
+        net_handlers_->gptp_handler().follow_grandmaster(now_ns, followed_grandmaster(state, ptp4l_config_->domain));
     }
 }
 

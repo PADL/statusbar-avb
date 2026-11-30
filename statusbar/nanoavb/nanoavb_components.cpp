@@ -107,6 +107,26 @@ auto announced_path(gptp::AnnounceMessage const& announce, AsPath const& path_tr
     return path;
 }
 
+/// @p announce's grandmaster fields from @p followed.
+void describe_grandmaster(gptp::AnnounceMessage& announce, FollowedGrandmaster const& followed) noexcept
+{
+    announce.grandmaster_priority1 = followed.priority1;
+    announce.grandmaster_priority2 = followed.priority2;
+    announce.grandmaster_clock_quality = followed.clock_quality;
+    announce.grandmaster_identity = followed.identity;
+}
+
+/// The Announce @p followed describes: its domain, grandmaster and steps removed.
+auto announce_of(FollowedGrandmaster const& followed) noexcept -> gptp::AnnounceMessage
+{
+    gptp::AnnounceMessage announce{};
+    announce.init();
+    announce.header.domain_number = followed.domain_number;
+    announce.steps_removed = followed.steps_removed;
+    describe_grandmaster(announce, followed);
+    return announce;
+}
+
 }  // namespace
 
 auto parse_announce_path_trace(std::span<uint8_t const> const announce) noexcept -> AsPath
@@ -126,6 +146,10 @@ void GptpAnnounceHandler::observe_announce(int64_t const now_ns, gptp::AnnounceM
     last_announce_time_ns_ = now_ns;
     last_announce_ = announce;
     has_announce_ = true;
+    if (source_ == GrandmasterSource::followed) {
+        follow_path_trace(now_ns, announce, path_trace);
+        return;
+    }
     set_path_trace(now_ns, announced_path(announce, path_trace));
     observe_grandmaster(now_ns, announce);
 }
@@ -136,12 +160,52 @@ void GptpAnnounceHandler::observe_grandmaster(int64_t const now_ns, gptp::Announ
         return;
     }
     grandmaster_identity_ = announce.grandmaster_identity;
+    tell_grandmaster_changed(now_ns, announce);
+}
+
+void GptpAnnounceHandler::follow_path_trace(int64_t const now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace)
+{
+    // Only the Announces of the grandmaster in force describe the path to it: not those of another
+    // domain's, nor those of this host's own gPTP instance before it follows another clock.
+    if (has_grandmaster() && announce.grandmaster_identity == grandmaster_identity_) {
+        set_path_trace(now_ns, announced_path(announce, path_trace));
+    }
+}
+
+void GptpAnnounceHandler::follow_grandmaster(int64_t const now_ns, FollowedGrandmaster const& followed)
+{
+    if (source_ != GrandmasterSource::followed || followed.identity == grandmaster_identity_) {
+        return;
+    }
+    grandmaster_identity_ = followed.identity;
+    if (!grandmaster_identity_.is_set()) {
+        tell_grandmaster_lost(now_ns);
+        return;
+    }
+    auto const announce = announce_of(followed);
+    set_path_trace(now_ns, announced_path(announce, AsPath{}));
+    tell_grandmaster_changed(now_ns, announce);
+}
+
+void GptpAnnounceHandler::tell_grandmaster_changed(int64_t const now_ns, gptp::AnnounceMessage const& announce)
+{
     if (callbacks_.grandmaster_id_changed) {
         callbacks_.grandmaster_id_changed(now_ns, grandmaster_identity_, announce);
     }
     if (on_grandmaster_changed_) {
         on_grandmaster_changed_(now_ns);
     }
+}
+
+void GptpAnnounceHandler::tell_grandmaster_lost(int64_t const now_ns)
+{
+    if (callbacks_.grandmaster_lost) {
+        callbacks_.grandmaster_lost(now_ns);
+    }
+    if (on_grandmaster_changed_) {
+        on_grandmaster_changed_(now_ns);
+    }
+    set_path_trace(now_ns, AsPath{});
 }
 
 auto GptpAnnounceHandler::announce_receipt_timeout_ns() const noexcept -> int64_t
@@ -159,19 +223,15 @@ auto GptpAnnounceHandler::announce_receipt_timeout_ns() const noexcept -> int64_
 
 void GptpAnnounceHandler::tick(int64_t const now_ns)
 {
-    if (!has_grandmaster() || now_ns - last_announce_time_ns_ < announce_receipt_timeout_ns()) {
+    // A followed grandmaster is lost when the follower says so, not by the Announces' timeout.
+    if (source_ == GrandmasterSource::followed || !has_grandmaster() ||
+        now_ns - last_announce_time_ns_ < announce_receipt_timeout_ns()) {
         return;
     }
     // The Announces have stopped: nothing is in force to follow. The last
     // Announce stays readable for the domain it was sent in.
     grandmaster_identity_ = {};
-    if (callbacks_.grandmaster_lost) {
-        callbacks_.grandmaster_lost(now_ns);
-    }
-    if (on_grandmaster_changed_) {
-        on_grandmaster_changed_(now_ns);
-    }
-    set_path_trace(now_ns, AsPath{});
+    tell_grandmaster_lost(now_ns);
 }
 
 void GptpAnnounceHandler::set_path_trace(int64_t const now_ns, AsPath const& path)

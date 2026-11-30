@@ -1607,11 +1607,24 @@ auto AvbEntityKit::bring_up_control_plane(net::MessageReactor& reactor, TimePoin
     if (listener_ != nullptr) {
         listener_->set_logger(host_.ctl_log());
     }
+    follow_configured_grandmaster();
     if (auto status = host_.start_control_plane(reactor, config_.interface_name); !status) {
         return status;
     }
     attach_control_plane(now);
     return success();
+}
+
+void AvbEntityKit::follow_configured_grandmaster()
+{
+    if (config_.gptp_grandmaster_source == "ptp4l") {
+        host_.follow_ptp4l_grandmaster(
+            ptpclient::PtpManagementConfig{.uds_address = config_.gptp_ptp4l_uds, .domain = config_.gptp_ptp4l_domain});
+        return;
+    }
+    if (config_.gptp_grandmaster_source != "announces") {
+        host_.ctl_log().warning("gptp.grandmaster_source: not ptp4l or announces; the Announces name the grandmaster");
+    }
 }
 
 void AvbEntityKit::attach_control_plane(TimePoint const now)

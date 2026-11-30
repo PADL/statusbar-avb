@@ -173,6 +173,117 @@ TEST(gptp_announce_handler, the_grandmaster_observer_is_told_each_change_whateve
     EXPECT_TRUE(told == expected);
 }
 
+namespace {
+
+gptp::ClockIdentity const kOwnClock{0x2C, 0xCF, 0x67, 0xFF, 0xFE, 0x00, 0x00, 0x0D};
+
+/// What ptp4l's PARENT_DATA_SET names: @p gm in domain 0, priorities 246 and 248, two steps away.
+auto followed(gptp::ClockIdentity const& gm) -> FollowedGrandmaster
+{
+    return FollowedGrandmaster{.identity = gm, .domain_number = 0, .priority1 = 246, .priority2 = 248, .steps_removed = 2};
+}
+
+}  // namespace
+
+TEST(gptp_announce_handler, a_followed_grandmaster_is_the_one_in_force_whatever_the_announces_name)
+{
+    // The host's own ptp4l, master for a moment after a link change, announces itself; the
+    // grandmaster in force is the one ptp4l follows, told by follow_grandmaster().
+    Observed seen;
+    std::optional<gptp::AnnounceMessage> told_announce;
+    GptpAnnounceHandler handler{"no-such-interface-0"};
+    handler.set_callbacks(GptpAnnounceCallbacks{
+        .grandmaster_id_changed =
+            [&](int64_t, gptp::ClockIdentity const& gm, gptp::AnnounceMessage const& announce) {
+                seen.changes.push_back(gm);
+                told_announce = announce;
+            },
+        .grandmaster_lost = [&](int64_t) { ++seen.losses; }});
+    handler.use_followed_grandmaster();
+    EXPECT_TRUE(handler.grandmaster_source() == GrandmasterSource::followed);
+
+    handler.observe_announce(ONE_SECOND_NS, announce_from(kOwnClock));
+    EXPECT_FALSE(handler.has_grandmaster());
+    EXPECT_TRUE(seen.changes.empty());
+    EXPECT_TRUE(handler.last_announce() != nullptr);  // still kept, for what the reports read of it
+
+    handler.follow_grandmaster(2 * ONE_SECOND_NS, followed(kGmA));
+    EXPECT_TRUE(handler.has_grandmaster() && handler.grandmaster_identity() == kGmA);
+    EXPECT_EQ(seen.changes.size(), size_t{1});
+    // The callbacks get an Announce made of what ptp4l follows.
+    EXPECT_TRUE(told_announce.has_value() && told_announce->grandmaster_identity == kGmA);
+    EXPECT_TRUE(told_announce.has_value() && told_announce->grandmaster_priority1.get() == 246);
+    EXPECT_TRUE(told_announce.has_value() && told_announce->grandmaster_priority2.get() == 248);
+    EXPECT_TRUE(told_announce.has_value() && told_announce->steps_removed.get() == 2);
+
+    // Its own clock's Announces again: no change. The same grandmaster told again: none either.
+    handler.observe_announce(3 * ONE_SECOND_NS, announce_from(kOwnClock));
+    handler.follow_grandmaster(3 * ONE_SECOND_NS, followed(kGmA));
+    EXPECT_TRUE(handler.grandmaster_identity() == kGmA);
+    EXPECT_EQ(seen.changes.size(), size_t{1});
+
+    // ptp4l follows nothing: lost, as the Announces' silence would have it.
+    handler.follow_grandmaster(4 * ONE_SECOND_NS, FollowedGrandmaster{});
+    EXPECT_FALSE(handler.has_grandmaster());
+    EXPECT_EQ(seen.losses, 1);
+    handler.follow_grandmaster(5 * ONE_SECOND_NS, FollowedGrandmaster{});
+    EXPECT_EQ(seen.losses, 1);
+}
+
+TEST(gptp_announce_handler, a_followed_grandmaster_outlives_the_announce_receipt_timeout)
+{
+    int losses = 0;
+    GptpAnnounceHandler handler{"no-such-interface-0"};
+    handler.set_callbacks(GptpAnnounceCallbacks{.grandmaster_lost = [&](int64_t) { ++losses; }});
+    handler.use_followed_grandmaster();
+    handler.observe_announce(ONE_SECOND_NS, announce_from(kGmA));
+    handler.follow_grandmaster(ONE_SECOND_NS, followed(kGmA));
+
+    handler.tick(60 * ONE_SECOND_NS);
+    EXPECT_TRUE(handler.has_grandmaster());
+    EXPECT_EQ(losses, 0);
+    EXPECT_FALSE(handler.path_trace().empty());
+}
+
+TEST(gptp_announce_handler, a_followed_grandmaster_takes_its_path_trace_only_from_its_own_announces)
+{
+    GptpAnnounceHandler handler{"no-such-interface-0"};
+    handler.use_followed_grandmaster();
+    AsPath through_bridge{};
+    through_bridge.push_back(kGmA.to_eui64());
+    through_bridge.push_back(ieee::Eui64{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0x02});
+    AsPath own_alone{};
+    own_alone.push_back(kOwnClock.to_eui64());
+
+    // No grandmaster in force: no Announce gives a path.
+    handler.observe_announce(ONE_SECOND_NS, announce_from(kGmA), through_bridge);
+    EXPECT_TRUE(handler.path_trace().empty());
+
+    // Followed: the grandmaster alone until one of its Announces carries more.
+    handler.follow_grandmaster(2 * ONE_SECOND_NS, followed(kGmA));
+    std::array const gm_alone{kGmA.to_eui64()};
+    EXPECT_TRUE(std::ranges::equal(handler.path_trace(), gm_alone));
+    handler.observe_announce(3 * ONE_SECOND_NS, announce_from(kGmA), through_bridge);
+    EXPECT_TRUE(std::ranges::equal(handler.path_trace(), through_bridge));
+    // Another grandmaster's Announce (its own ptp4l's, another domain's) changes nothing.
+    handler.observe_announce(4 * ONE_SECOND_NS, announce_from(kOwnClock), own_alone);
+    EXPECT_TRUE(std::ranges::equal(handler.path_trace(), through_bridge));
+
+    handler.follow_grandmaster(5 * ONE_SECOND_NS, FollowedGrandmaster{});
+    EXPECT_TRUE(handler.path_trace().empty());
+}
+
+TEST(gptp_announce_handler, follow_grandmaster_is_ignored_while_the_announces_name_it)
+{
+    GptpAnnounceHandler handler{"no-such-interface-0"};
+    EXPECT_TRUE(handler.grandmaster_source() == GrandmasterSource::announces);
+    handler.follow_grandmaster(ONE_SECOND_NS, followed(kGmA));
+    EXPECT_FALSE(handler.has_grandmaster());
+    handler.observe_announce(2 * ONE_SECOND_NS, announce_from(kOwnClock));
+    handler.follow_grandmaster(3 * ONE_SECOND_NS, FollowedGrandmaster{});
+    EXPECT_TRUE(handler.grandmaster_identity() == kOwnClock);
+}
+
 TEST(maap_net_handler, retire_releases_the_range_and_finishes_the_port)
 {
     using S = avtp::maap_sm::Def::State;
