@@ -19,6 +19,7 @@
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc/atdecc_counter_names.hpp"
+#include "statusbar/atdecc/atdecc_counters_poll.hpp"
 #include "statusbar/atdecc/atdecc_format.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/buffer/buffer.hpp"
@@ -29,6 +30,8 @@
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
 #include "statusbar/status/throw_or_abort.hpp"
+
+#include <unistd.h>
 
 #include <array>
 #include <cstdint>
@@ -49,8 +52,6 @@ using namespace statusbar::avtp;
 using namespace statusbar::net;
 using namespace statusbar::ieee;
 
-constexpr Eui64 MY_CONTROLLER_ENTITY_ID(0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x02);
-
 struct Config
 {
     std::string interface_name;
@@ -67,30 +68,10 @@ class GetCountersHandler : public net::Pollable
     GetCountersHandler(Config const& config, itc::StopToken& stop)
         : config_{config}
         , stop_{stop}
-        , controller_{MY_CONTROLLER_ENTITY_ID}
+        , controller_{counters_controller_id(static_cast<uint32_t>(::getpid()))}
     {
         (void)context_.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
-
-        nanoavb::AemControllerEntityCallbacks callbacks;
-        callbacks.send_atdecc_multicast = [this](std::span<uint8_t const> packet) -> bool {
-            return context_.send(&ATDECC_MULTICAST_MAC, packet).has_value();
-        };
-        callbacks.send_atdecc_unicast = [this](Eui48 const& dest_mac, std::span<uint8_t const> packet) -> bool {
-            return context_.send(&dest_mac, packet).has_value();
-        };
-        callbacks.on_aem_response =
-            [this](Eui64 /*t*/, uint16_t cmd, uint8_t status, std::span<uint8_t const> /*sent*/, std::span<uint8_t const> data) {
-                if (cmd == AEM_COMMAND_GET_COUNTERS) {
-                    on_counters(status, data);
-                }
-            };
-        callbacks.on_aem_timeout = [this](Eui64 /*t*/, uint16_t cmd) {
-            if (cmd == AEM_COMMAND_GET_COUNTERS) {
-                std::print("[counters] (no response - timeout)\n");
-                awaiting_response_ = false;
-            }
-        };
-        controller_.set_callbacks(std::move(callbacks));
+        controller_.set_callbacks(controller_callbacks());
         controller_.start();
         controller_.discover(config_.target_entity_id);
     }
@@ -142,6 +123,31 @@ class GetCountersHandler : public net::Pollable
     [[nodiscard]] auto finished() const noexcept -> bool override { return done_; }
 
   private:
+    /// The controller's way out through this handler's socket, and its answers back to it.
+    auto controller_callbacks() -> nanoavb::AemControllerEntityCallbacks
+    {
+        nanoavb::AemControllerEntityCallbacks callbacks;
+        callbacks.send_atdecc_multicast = [this](std::span<uint8_t const> packet) -> bool {
+            return context_.send(&ATDECC_MULTICAST_MAC, packet).has_value();
+        };
+        callbacks.send_atdecc_unicast = [this](Eui48 const& dest_mac, std::span<uint8_t const> packet) -> bool {
+            return context_.send(&dest_mac, packet).has_value();
+        };
+        callbacks.on_aem_response =
+            [this](Eui64 /*t*/, uint16_t cmd, uint8_t status, std::span<uint8_t const> /*sent*/, std::span<uint8_t const> data) {
+                if (cmd == AEM_COMMAND_GET_COUNTERS) {
+                    on_counters_response(status, data);
+                }
+            };
+        callbacks.on_aem_timeout = [this](Eui64 /*t*/, uint16_t cmd) {
+            if (cmd == AEM_COMMAND_GET_COUNTERS) {
+                std::print("[counters] (no response - timeout)\n");
+                awaiting_response_ = false;
+            }
+        };
+        return callbacks;
+    }
+
     void send_get_counters()
     {
         AemGetCountersCommandPayload payload{};
@@ -170,6 +176,20 @@ class GetCountersHandler : public net::Pollable
         }
         print_counters(data);
         maybe_finish();
+    }
+
+    /// A GET_COUNTERS response from the controller: this poll's when it is about the descriptor asked for. One
+    /// about another is not counted, nor printed: the answer to this poll is still to come.
+    void on_counters_response(uint8_t const status, std::span<uint8_t const> const data)
+    {
+        if (status == AEM_STATUS_SUCCESS && data.size() >= sizeof(AemCountersPayload)) {
+            AemCountersPayload answer{};
+            span_load(answer, data.subspan(0, sizeof(AemCountersPayload)));
+            if (!counters_answer_is_for(answer, config_.descriptor_type, config_.descriptor_index)) {
+                return;
+            }
+        }
+        on_counters(status, data);
     }
 
     /// One poll's line: each valid counter named by the descriptor's table, its change since the last poll, and the
