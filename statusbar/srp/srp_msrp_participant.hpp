@@ -523,6 +523,13 @@ class MsrpParticipantT
     /// the bridge keeps the reservations until its own LeaveAll lapses.
     void transmit_pending(TimePoint now);
 
+    /// The link came back after it went away (IEEE 802.1Q 10.3): what the peer had declared is
+    /// forgotten, each registration with its Leave to the observers (Flush!, 10.7.5.2), every
+    /// declaration of ours goes out again (Re-declare!, 10.7.5.3), and with them a LeaveAll (the
+    /// leavealltimer! that comes with a Flush!), so the peer declares again at once instead of at
+    /// its next LeaveAll. Under set_suppress_leaveall() the declarations go out without it.
+    void restart_port(TimePoint now);
+
     /// Earliest upcoming timer deadline. Returns TimePoint::max() if
     /// no timers are running. Use to schedule a poll/epoll wait.
     [[nodiscard]] auto next_deadline() const noexcept -> TimePoint;
@@ -692,6 +699,7 @@ class MsrpParticipantT
     template <class Record>
     [[nodiscard]] static auto change_may_complete(Record& rec, std::chrono::milliseconds hold, TimePoint now) -> bool;
     void complete_pending_changes(TimePoint now);
+    void restart_registrations(TimePoint now);
     /// Two LeaveAll periods: what IEEE 802.1Q 35.2.2.8 puts between a Talker
     /// removing a Stream registration and declaring another under its StreamID.
     [[nodiscard]] auto talker_value_hold() const noexcept -> std::chrono::milliseconds;

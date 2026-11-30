@@ -423,6 +423,22 @@ void AvbEntityHost::on_link_down(TimePoint const time)
     supervisor_.handle_event(supervisor_ctx_, nanoavb::supervisor_sm::Def::Event::LinkDown, time);
 }
 
+void AvbEntityHost::restart_srp(TimePoint const time)
+{
+    // A Link Up after a Link Down: what the bridge declared before is gone with the link, and it
+    // has forgotten ours. Without this the listener kept its old Talker registration and declared
+    // nothing new, and the reservation came back only after the bridge's next LeaveAll and our
+    // LeaveTime, up to 40 s for a 3 s link drop (IEEE 802.1Q 10.3, 10.7.5.2, 10.7.5.3).
+    components_.msrp_handler.restart_port(time);
+    components_.mvrp_handler.restart_port(time);
+    // Milan v1.3 4.2.7.2.1: after a Link Up the Class A Domain is the
+    // configured one again and is declared at once; "Transmission of MSRP
+    // Domain Messages shall not be dependent on the state of gPTP on the
+    // port". An adoption follows from what the wire then says.
+    (void)components_.msrp_handler.return_to_configured_domain(time);
+    (void)components_.msrp_handler.declare_domain(time);
+}
+
 void AvbEntityHost::release_adp(TimePoint const time)
 {
     if (!adp_owed_) {
@@ -504,12 +520,7 @@ void AvbEntityHost::wire_supervisor_callbacks()
 
     supervisor_ctx_.callbacks.start_protocols = [this](auto& /*ctx*/, TimePoint time) -> void {
         gptp_.handle_event(gptp_ctx_, nanoavb::gptp_sm::Def::Event::AsCapableUp, time);
-        // Milan v1.3 4.2.7.2.1: after a Link Up the Class A Domain is the
-        // configured one again and is declared at once; "Transmission of MSRP
-        // Domain Messages shall not be dependent on the state of gPTP on the
-        // port". An adoption follows from what the wire then says.
-        (void)components_.msrp_handler.return_to_configured_domain(time);
-        (void)components_.msrp_handler.declare_domain(time);
+        restart_srp(time);
         // Under the hold ADP starts too, its TMR_DELAY drawn now (Milan v1.3 5.6.3.5.2, 5.6.3.5.3) and running while the
         // talker addresses are acquired; release_adp() lets the ENTITY_AVAILABLE go once they are defended.
         adp_owed_ = adp_held_;

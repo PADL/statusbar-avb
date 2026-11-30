@@ -456,6 +456,9 @@ class AvbEntityHost
 
     /// Start the ADP advertiser, the failure logged.
     void start_adp(TimePoint time);
+    /// At a Link Up: MSRP and MVRP forget the old registrations and declare again, and the
+    /// configured Domain is declared (start_protocols).
+    void restart_srp(TimePoint time);
 };
 
 }  // namespace statusbar::avb_entity

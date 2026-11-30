@@ -9,6 +9,7 @@
 #include "statusbar/test/test.hpp"
 #include "statusbar/tsn/tsn.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -954,5 +955,44 @@ TEST(mvrp_participant_decode, threepacked_event_out_of_range_swallowed)
 //
 // Main test runner
 //
+
+// IEEE 802.1Q 10.3, 10.7.5.2, 10.7.5.3: after a Link Up the VLAN the peer
+// declared before is forgotten with its Leave, ours goes out again at once
+// with a LeaveAll, and the peer's answer registers the VLAN again.
+TEST(mvrp_participant, a_link_restart_forgets_the_vlans_and_declares_again_with_a_leaveall)
+{
+    MvrpParticipant a{test_mvrp_config(), 0xcc33};
+    MvrpParticipant b{test_mvrp_config(), 0xdd44};
+    MvrpFabric fab{};
+    a.set_send_pdu(fab.make_a_sender());
+    b.set_send_pdu(fab.make_b_sender());
+    MvrpTestClock c{};
+    a.start(c.now);
+    b.start(c.now);
+    (void)a.declare_vlan(200, c.now);
+    (void)b.declare_vlan(2, c.now);
+    auto const t1 = c.advance(std::chrono::milliseconds(250));
+    a.tick(t1);
+    b.tick(t1);
+    fab.deliver_a_to_b(b, t1);
+    fab.deliver_b_to_a(a, t1);
+    EXPECT_TRUE(b.is_vlan_registered(200));
+    std::optional<uint16_t> leave_vid{};
+    Observer obs{};
+    obs.on_vlan_leave = [&](uint16_t vid) { leave_vid = vid; };
+    b.subscribe(obs);
+    fab.b_to_a.clear();
+
+    auto const t2 = c.advance(std::chrono::milliseconds(1));
+    b.restart_port(t2);
+    EXPECT_TRUE(leave_vid.has_value() && *leave_vid == 200);
+    EXPECT_FALSE(b.is_vlan_registered(200));
+    EXPECT_TRUE(std::ranges::any_of(fab.b_to_a, [](auto const& pdu) { return first_vector_has_leave_all(pdu); }));
+    fab.deliver_b_to_a(a, t2);  // a's Registrar for 2 back to Lv, its Applicant re-declares 200
+    auto const t3 = c.advance(std::chrono::milliseconds(300));
+    a.tick(t3);
+    fab.deliver_a_to_b(b, t3);
+    EXPECT_TRUE(b.is_vlan_registered(200));
+}
 
 TEST_MAIN(statusbar_srp, srp_mvrp_test)

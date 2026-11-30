@@ -341,6 +341,19 @@ class MvrpParticipantT
         request_transmit_if_owed(now);
     }
 
+    /// The link came back after it went away (IEEE 802.1Q 10.3): the VLANs the peer had declared are
+    /// forgotten, each with its Leave to the observers (Flush!, 10.7.5.2), ours go out again
+    /// (Re-declare!, 10.7.5.3) with a LeaveAll (the leavealltimer! of a Flush!), so the peer declares
+    /// again at once (MsrpParticipant::restart_port).
+    void restart_port(TimePoint now)
+    {
+        mrp::restart_attributes(
+            vlans_, now, port_.timers(), [&](auto const& rec) { notify_vlan_leave(rec.first_value.get_vid()); });
+        rearm_leave_timer();
+        on_leaveall_timer(now);  // sends the PDU
+        reclaim();
+    }
+
     [[nodiscard]] auto next_deadline() const noexcept -> TimePoint { return port_.timers().next_deadline(); }
 
   private:

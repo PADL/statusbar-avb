@@ -275,6 +275,15 @@ class MvrpHandler
     /// reaches. Nothing registered: nothing sent.
     void withdraw_all(TimePoint now);
 
+    /// The link came back after it went away: the VLANs registered before are forgotten and ours
+    /// declared again with a LeaveAll (MvrpParticipant::restart_port). Nothing before the first start.
+    void restart_port(TimePoint const now)
+    {
+        if (started_) {
+            participant_.restart_port(now);
+        }
+    }
+
     /// The VLANs this entity's settled Milan sinks use, all of them (Milan
     /// v1.3 4.4.1: a Listener declares a VID attribute for each). A VLAN
     /// that enters the list is declared and one that leaves it is withdrawn.
@@ -554,6 +563,18 @@ class MsrpHandler
     /// than taken for one already registered. When the adopted Domain differed,
     /// the configured one is declared again (the adopted value leaves first,
     /// 802.1Q 10.7) and on_domain_adopted hears it; returns whether it did.
+    /// The link came back after it went away: what the bridge had declared on this port is
+    /// forgotten, each with its Leave (a listener stream goes back to waiting for its Talker
+    /// attribute), and every declaration of ours goes out again with a LeaveAll, so the bridge
+    /// declares again at once instead of at its own next LeaveAll (MsrpParticipant::restart_port).
+    /// Nothing before the first start.
+    void restart_port(TimePoint const now)
+    {
+        if (started_) {
+            participant_.restart_port(now);
+        }
+    }
+
     auto return_to_configured_domain(TimePoint const now) -> bool
     {
         participant_.forget_registered_domains();

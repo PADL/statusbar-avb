@@ -9,6 +9,7 @@
 #include "statusbar/test/test.hpp"
 #include "statusbar/tsn/tsn_stream_id.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -3449,6 +3450,120 @@ TEST(msrp_quiet_opportunity, an_opportunity_nobody_asked_for_sends_nothing)
     }
     EXPECT_TRUE(fab.a_to_b.empty());
     EXPECT_TRUE(a.find_registered_talker_advertise(make_stream_id(0xB001)) != nullptr);  // it was heard
+}
+
+namespace {
+
+/// a declares a Talker Advertise, b registers it and declares a Ready Listener for it, a registers
+/// that: the reservation of a stream across one link, both ends settled.
+auto settle_talker_and_listener(MsrpParticipant& a, MsrpParticipant& b, Fabric& fab, TestClock& clock) -> StreamId
+{
+    auto const adv = make_talker_adv(0xA001);
+    (void)a.declare_talker_advertise(adv, clock.now);
+    a.tick(clock.advance(std::chrono::milliseconds(250)));
+    fab.deliver_a_to_b(b, clock.now);
+    (void)b.declare_listener(adv.stream_id, ListenerDeclaration::Ready, clock.now);
+    b.tick(clock.advance(std::chrono::milliseconds(250)));
+    fab.deliver_b_to_a(a, clock.now);
+    return adv.stream_id;
+}
+
+auto any_has_leaveall(std::vector<std::vector<uint8_t>> const& pdus) -> bool
+{
+    return std::ranges::any_of(
+        pdus, [](auto const& pdu) { return pdu_has_leaveall(std::span<uint8_t const>(pdu.data(), pdu.size())); });
+}
+
+auto any_declares(std::vector<std::vector<uint8_t>> const& pdus, AttributeType const type) -> bool
+{
+    return std::ranges::any_of(pdus, [type](auto const& pdu) {
+        return !vector_num_values(std::span<uint8_t const>(pdu.data(), pdu.size()), type).empty();
+    });
+}
+
+}  // namespace
+
+// IEEE 802.1Q 10.3, 10.7.5.2, 10.7.5.3: after a Link Up the listener station
+// forgets the Talker Advertise it registered before the link went away (with
+// its Leave), and at once sends its declarations again with a LeaveAll.
+// Without the restart the registration stayed In and nothing went out until
+// the bridge's next LeaveAll (40 s of silence after a 3 s link drop).
+TEST(msrp_participant, a_link_restart_forgets_the_registrations_and_declares_again_with_a_leaveall)
+{
+    MsrpParticipant a{test_msrp_config(), 0xa001};
+    MsrpParticipant b{test_msrp_config(), 0xb002};
+    Fabric fab{};
+    a.set_send_pdu(fab.make_a_sender());
+    b.set_send_pdu(fab.make_b_sender());
+    TestClock clock{};
+    a.start(clock.now);
+    b.start(clock.now);
+    auto const sid = settle_talker_and_listener(a, b, fab, clock);
+    EXPECT_TRUE(b.find_registered_talker_advertise(sid) != nullptr);
+    std::optional<StreamId> left{};
+    Observer obs{};
+    obs.on_talker_leave = [&](StreamId const& id) { left = id; };
+    b.subscribe(obs);
+
+    b.restart_port(clock.advance(std::chrono::milliseconds(1)));
+    EXPECT_TRUE(left.has_value() && *left == sid);
+    EXPECT_TRUE(b.find_registered_talker_advertise(sid) == nullptr);
+    EXPECT_TRUE(any_has_leaveall(fab.b_to_a));                       // sent in restart_port, no tick
+    EXPECT_TRUE(any_declares(fab.b_to_a, AttributeType::Listener));  // our declaration again
+}
+
+// The LeaveAll of the restart has the peer declare again at once: the Talker
+// Advertise is registered again within the same exchange, no LeaveAll period.
+TEST(msrp_participant, the_peer_answers_a_link_restart_and_the_talker_is_registered_again)
+{
+    MsrpParticipant a{test_msrp_config(), 0xa001};
+    MsrpParticipant b{test_msrp_config(), 0xb002};
+    Fabric fab{};
+    a.set_send_pdu(fab.make_a_sender());
+    b.set_send_pdu(fab.make_b_sender());
+    TestClock clock{};
+    a.start(clock.now);
+    b.start(clock.now);
+    auto const sid = settle_talker_and_listener(a, b, fab, clock);
+    int leaves = 0;
+    int registrations = 0;
+    Observer obs{};
+    obs.on_talker_leave = [&](StreamId const&) { ++leaves; };
+    obs.on_talker_advertise = [&](TalkerAdvertiseFirstValue const&, Operation const op) {
+        registrations += op == Operation::Register ? 1 : 0;
+    };
+    b.subscribe(obs);
+
+    b.restart_port(clock.advance(std::chrono::milliseconds(1)));
+    fab.deliver_b_to_a(a, clock.now);  // a re-declares in receive_pdu
+    fab.deliver_a_to_b(b, clock.advance(std::chrono::milliseconds(1)));
+    EXPECT_EQ(leaves, 1);
+    EXPECT_EQ(registrations, 1);  // registered anew, as the bridge's New after a topology change
+    EXPECT_TRUE(b.find_registered_talker_advertise(sid) != nullptr);
+}
+
+// The talker's end of the link: the Listener it registered is forgotten (the
+// transmit gate closes until the bridge declares it again), and its Talker
+// Advertise goes out again.
+TEST(msrp_participant, a_link_restart_at_the_talker_forgets_the_listener_and_declares_the_talker_again)
+{
+    MsrpParticipant a{test_msrp_config(), 0xa001};
+    MsrpParticipant b{test_msrp_config(), 0xb002};
+    Fabric fab{};
+    a.set_send_pdu(fab.make_a_sender());
+    b.set_send_pdu(fab.make_b_sender());
+    TestClock clock{};
+    a.start(clock.now);
+    b.start(clock.now);
+    auto const sid = settle_talker_and_listener(a, b, fab, clock);
+    EXPECT_TRUE(a.listener_permits_transmit(sid));
+
+    a.restart_port(clock.advance(std::chrono::milliseconds(1)));
+    EXPECT_FALSE(a.listener_permits_transmit(sid));
+    EXPECT_TRUE(any_declares(fab.a_to_b, AttributeType::TalkerAdvertise));
+    fab.deliver_a_to_b(b, clock.now);  // b re-declares its Listener in receive_pdu
+    fab.deliver_b_to_a(a, clock.advance(std::chrono::milliseconds(1)));
+    EXPECT_TRUE(a.listener_permits_transmit(sid));
 }
 
 TEST_MAIN(statusbar_srp, srp_msrp_participant_test)

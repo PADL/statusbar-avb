@@ -931,6 +931,27 @@ void MsrpParticipantT<Limits>::transmit_pending(TimePoint now)
 }
 
 template <class Limits>
+void MsrpParticipantT<Limits>::restart_port(TimePoint now)
+{
+    restart_registrations(now);
+    rearm_leave_timer();
+    on_leaveall_timer(now);  // the leavealltimer! of a Flush! (10.7.5.2); sends the PDU
+    reclaim();
+}
+
+/// Flush! and Re-declare! on every attribute of the port (mrp::restart_attribute).
+template <class Limits>
+void MsrpParticipantT<Limits>::restart_registrations(TimePoint now)
+{
+    auto& timers = port_.timers();
+    mrp::restart_attributes(talker_adv_, now, timers, [&](auto const& rec) { notify_talker_leave(rec.first_value.stream_id); });
+    mrp::restart_attributes(
+        talker_failed_, now, timers, [&](auto const& rec) { notify_talker_leave(rec.first_value.advertise.stream_id); });
+    mrp::restart_attributes(listeners_, now, timers, [&](auto const& rec) { notify_listener_leave(rec.first_value.stream_id); });
+    mrp::restart_attributes(domains_, now, timers, [&](auto const& rec) { notify_domain_leave(rec.first_value); });
+}
+
+template <class Limits>
 void MsrpParticipantT<Limits>::on_leave_timer(TimePoint now)
 {
     // The earliest Registrar leavetimer has expired. Fire LvTimer into each

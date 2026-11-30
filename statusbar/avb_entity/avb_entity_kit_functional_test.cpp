@@ -996,6 +996,36 @@ TEST(avb_entity_kit_acmp, the_profile_chooses_which_acmp_runs)
     }
 }
 
+// IEEE 802.1Q 10.3, 10.7.5.2, 10.7.5.3: a link that went away and came back
+// is a topology change. At the Link Up the listener forgets the Talker
+// attribute it registered before (the bridge forgot its Listener with the
+// link) and declares again with a LeaveAll; the sink, its talker discovered
+// over ADP, probes again (5.5.2.6), and the stream is reserved and sent
+// again within two seconds of gPTP's return. On the bench a 3 s link drop cost 40 s of
+// audio: the old registration stayed In, the listener declared nothing new,
+// and the reservation waited for the bridge's next LeaveAll.
+TEST(avb_entity_kit_acmp, after_a_link_bounce_the_listener_is_reserved_and_streamed_to_again_once_gptp_is_back)
+{
+    KitPair pair{"milan13"};
+    talker_advertises(pair, 1);  // discovered, as on the network
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_EQ(pair.listener_srp_state(), nanoavb::ListenerReservationState::Ready);
+    EXPECT_TRUE(pair.talker_transmits());
+    auto const& msrp = pair.listener->host().components().msrp_handler;
+
+    pair.listener->on_link_down(pair.now);
+    pair.now += std::chrono::seconds{3};
+    pair.listener->on_link_up(pair.now);
+    EXPECT_FALSE(msrp.registered_talker(pair.stream_id()).has_value());  // Flush!
+    pair.run(ROUNDS_PER_SECOND / 2);
+    pair.listener->on_gptp_announce(pair.now, true);  // the grandmaster heard again
+    pair.run(2 * ROUNDS_PER_SECOND);                  // the random delay before the probe is at most a second
+    EXPECT_TRUE(msrp.registered_talker(pair.stream_id()).has_value());
+    EXPECT_EQ(pair.listener_srp_state(), nanoavb::ListenerReservationState::Ready);
+    EXPECT_TRUE(pair.talker_transmits());
+}
+
 TEST(avb_entity_kit_acmp, a_milan_listener_bound_to_a_milan_talker_settles_reserves_and_is_streamed_to)
 {
     using atdecc::MilanSinkState;

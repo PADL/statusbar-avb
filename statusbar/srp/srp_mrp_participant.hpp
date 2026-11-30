@@ -180,4 +180,30 @@ void dispatch_applicant_tx(Record& rec, TimePoint now)
     dispatch_applicant(rec, event, now);
 }
 
+/// The port is MAC_Operational again after it was not (IEEE 802.1Q 10.3): for this end station's one
+/// port that is a change of the topology MRP runs on. Flush! (10.7.5.2) takes the Registrar to Mt,
+/// as nothing registered before the link went away is known to hold, and Re-declare! (10.7.5.3) has
+/// the Applicant declare again at the next transmit opportunity (Table 10-3: QA -> VP). True when
+/// the Registrar held a registration (In or Lv), whose Leave the participant passes on.
+template <MrpAttributeLike Record>
+auto restart_attribute(Record& rec, TimePoint now, TimerScheduler& timers) -> bool
+{
+    bool const was_registered = rec.registrar_is_registered();
+    dispatch_registrar(rec, registrar_sm::Def::Event::Flush, now, timers);
+    dispatch_applicant(rec, applicant_sm::Def::Event::Redeclare, now);
+    return was_registered;
+}
+
+/// restart_attribute() on each record of @p records, @p on_leave told of each one that held a
+/// registration.
+template <class Records, class OnLeave>
+void restart_attributes(Records& records, TimePoint now, TimerScheduler& timers, OnLeave&& on_leave)
+{
+    for (auto& rec : records) {
+        if (restart_attribute(rec, now, timers)) {
+            on_leave(rec);
+        }
+    }
+}
+
 }  // namespace statusbar::srp::mrp

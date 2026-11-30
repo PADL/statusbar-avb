@@ -310,6 +310,18 @@ Exposes:
   to ours, so ageing on ours dropped a registration that was being
   served. A received LeaveAll and a received Leave retire registrations;
   a peer that falls silent is not aged out by our own LeaveAll.
+- **Link restart** — `restart_port(now)` (also on `MvrpParticipant`) is
+  for a Link Up after a Link Down: MRP runs only while the port is
+  MAC_Operational (802.1Q 10.3), and a link that went away is a topology
+  change for an end station's one port. Every Registrar takes Flush!
+  (10.7.5.2: to Mt, a Leave reported for what was registered), every
+  Applicant Re-declare! (10.7.5.3), and the leavealltimer! of the Flush!
+  puts a LeaveAll on the wire with the declarations, so the bridge
+  declares again at once. The entity host calls it at Link Up through
+  `MsrpHandler::restart_port` and `MvrpHandler::restart_port`. Without
+  it a listener kept the Talker registration it had before a 3 s link
+  drop, declared nothing new, and waited for the bridge's next LeaveAll
+  and its own LeaveTime: 40 s without audio.
 - **Talker transmit authorization** — `listener_permits_transmit(stream_id)`
   returns `true` iff a peer listener declaration for this stream has
   been received with substate `Ready` or `ReadyFailed` *and* that
