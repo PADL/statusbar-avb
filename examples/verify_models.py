@@ -322,10 +322,13 @@ def stream_offset_faults(descs) -> list[str]:
         if d.descriptor_type not in (0x0005, 0x0006):
             continue
         b = d.wire_bytes
-        formats_offset, n_formats = int.from_bytes(b[82:84]), int.from_bytes(b[84:86])
+        formats_offset, n_formats = (
+            int.from_bytes(b[82:84], "big"),
+            int.from_bytes(b[84:86], "big"),
+        )
         redundant_offset, n_redundant = (
-            int.from_bytes(b[132:134]),
-            int.from_bytes(b[134:136]),
+            int.from_bytes(b[132:134], "big"),
+            int.from_bytes(b[134:136], "big"),
         )
         if (
             redundant_offset != formats_offset + 8 * n_formats

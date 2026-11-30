@@ -226,7 +226,7 @@ def _formats_by_redundant_offset(d: bytes) -> list[int]:
             f"formats end at {end}, {n_formats} formats from {formats_offset}"
         )
     return [
-        int.from_bytes(d[formats_offset + 8 * i : formats_offset + 8 * i + 8])
+        int.from_bytes(d[formats_offset + 8 * i : formats_offset + 8 * i + 8], "big")
         for i in range(n_formats)
     ]
 
