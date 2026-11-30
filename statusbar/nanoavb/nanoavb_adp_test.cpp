@@ -285,6 +285,35 @@ TEST(nanoavb_adp_advertiser, a_link_down_sends_nothing_and_the_available_index_g
     EXPECT_EQ(advertiser.available_index(), 2U);
 }
 
+// The availability cycle a link_down() paused is still open: a stop() after it departs, once.
+TEST(nanoavb_adp_advertiser, a_stop_after_a_link_down_still_departs)
+{
+    auto entity = create_test_entity_descriptor();
+    size_t departing = 0;
+    AdpAdvertiserCallbacks callbacks;
+    callbacks.send_adpdu = [&](AdpDu const& adpdu) {
+        departing += adpdu.is_entity_available() ? 0U : 1U;
+        return true;
+    };
+    NanoAvbAdpAdvertiser advertiser{entity, callbacks};
+    (void)advertiser.start(TimePoint{});
+    advertiser.link_down(TimePoint{std::chrono::seconds(1)});
+    EXPECT_EQ(departing, size_t{0});
+    EXPECT_EQ(advertiser.available_index(), 1U);
+
+    (void)advertiser.stop(TimePoint{std::chrono::seconds(2)});
+    EXPECT_EQ(departing, size_t{1});
+    EXPECT_EQ(advertiser.available_index(), 0U);
+    (void)advertiser.stop(TimePoint{std::chrono::seconds(3)});  // and only once
+    EXPECT_EQ(departing, size_t{1});
+
+    // A stop that never advertised, and a link_down() that was not advertising, send nothing.
+    NanoAvbAdpAdvertiser idle{entity, callbacks};
+    idle.link_down(TimePoint{});
+    (void)idle.stop(TimePoint{});
+    EXPECT_EQ(departing, size_t{1});
+}
+
 TEST(nanoavb_adp_advertiser, stop_idempotent)
 {
     auto entity = create_test_entity_descriptor();

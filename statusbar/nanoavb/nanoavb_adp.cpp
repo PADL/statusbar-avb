@@ -16,6 +16,7 @@ auto NanoAvbAdpAdvertiser::start(TimePoint now) -> Status
     }
 
     state_ = AdpAdvertiserState::Advertising;
+    link_paused_ = false;
     if (config_.milan_advertise) {
         start_milan(now);
     } else {
@@ -52,15 +53,16 @@ void NanoAvbAdpAdvertiser::hold(bool const on, TimePoint const now)
 
 auto NanoAvbAdpAdvertiser::stop(TimePoint /*now*/) -> Status
 {
-    if (state_ == AdpAdvertiserState::Stopped) {
+    if (state_ == AdpAdvertiserState::Stopped && !link_paused_) {
         return success();  // Already stopped, idempotent
     }
 
-    // Send Entity Departing
+    // Send Entity Departing: also after a link_down(), whose availability cycle is still open
     send_entity_departing();
 
     state_ = AdpAdvertiserState::Stopped;
     owed_ = false;
+    link_paused_ = false;
     return success();
 }
 
@@ -72,6 +74,7 @@ void NanoAvbAdpAdvertiser::link_down(TimePoint const /*now*/)
     state_ = AdpAdvertiserState::Stopped;
     owed_ = false;
     milan_change_pending_ = false;
+    link_paused_ = true;
 }
 
 auto NanoAvbAdpAdvertiser::notify_entity_changed() -> void

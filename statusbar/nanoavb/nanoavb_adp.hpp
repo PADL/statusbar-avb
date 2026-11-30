@@ -165,8 +165,10 @@ class NanoAvbAdpAdvertiser
     /// ENTITY_DEPARTING or after a power cycle", and a link drop is neither.
     /// A Milan listener takes an index that does not grow for a talker that
     /// departed (5.6.4.5.2), and a controller for an entity that restarted.
-    /// The start() after it is a LINK_UP (5.6.3.5.3). Does nothing unless
-    /// advertising.
+    /// The start() after it is a LINK_UP (5.6.3.5.3). The availability cycle
+    /// stays open: a stop() after it still sends ENTITY_DEPARTING (an entity
+    /// shut down while paused, or a tool that reports the link down before
+    /// it stops). Does nothing unless advertising.
     /// @param now Current time
     void link_down(TimePoint now);
 
@@ -358,6 +360,7 @@ class NanoAvbAdpAdvertiser
     bool milan_change_pending_ = false;  ///< notify_entity_changed() since the last tick()
     bool held_ = false;                  ///< see hold()
     bool owed_ = false;                  ///< without Milan: start()'s ENTITY_AVAILABLE, held
+    bool link_paused_ = false;           ///< link_down() since the last start(): stop() still departs
     uint32_t random_state_;              ///< xorshift32, for TMR_DELAY
     statusbar::sg14::inplace_function<std::chrono::milliseconds(std::chrono::milliseconds), 64> random_delay_{};
 };

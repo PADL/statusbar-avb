@@ -474,6 +474,28 @@ TEST(avb_entity_kit_adp, a_link_bounce_sends_no_departing_and_the_available_inde
     EXPECT_EQ(adp.available_index(), 0U);
 }
 
+// The entity tools shut down by reporting the link down and then stopping (avb_entity_audio_io_tool.cpp and the
+// others): the stop still sends ENTITY_DEPARTING (Milan v1.3 5.6.3.5.8, 5.6.3.5.11), once.
+TEST(avb_entity_kit_adp, a_shutdown_after_a_link_down_departs_once)
+{
+    using std::chrono::seconds;
+    KitUnderTest kit{make_config(2, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    auto& host = kit->host();
+    auto& adp = host.components().adp_advertiser;
+    std::vector<std::pair<bool, uint32_t>> sent{};
+    record_adp(adp, sent);
+
+    host.on_link_up(TimePoint{seconds{2}});
+    adp.tick(TimePoint{seconds{2}});
+    EXPECT_EQ(adp.available_index(), 1U);
+    kit->on_link_down(TimePoint{seconds{5}});
+    EXPECT_EQ(departures(sent), size_t{0});
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{5}}));
+    EXPECT_EQ(departures(sent), size_t{1});
+    EXPECT_EQ(adp.available_index(), 0U);
+}
+
 // Down with the link still up, the gPTP lock timeout's, is a stop: ENTITY_DEPARTING, and the index from zero.
 TEST(avb_entity_kit_adp, a_gptp_lock_timeout_departs_and_the_index_starts_again)
 {
