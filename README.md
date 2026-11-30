@@ -105,6 +105,11 @@ quality with the `tu` bit and a fixed error per source, MSRP as the AVnu end
 station tests and Milan v1.3 have it, timer threads that lock their own
 memory, the PHC cross-timestamp, servo and follower, and the unit and
 functional test split: **[`docs/RELEASE_3_0_0.md`](docs/RELEASE_3_0_0.md)**.
+What 3.1.0 changed, Milan connection management beside the IEEE 1722.1 one,
+the vendor-unique commands, dynamic audio mappings, settings a controller sets
+kept across a restart, the counters of every descriptor Milan names, ADP as
+Milan has it, a CRF media clock input in rate and phase, and `ptp.device`
+following the interface's PHC: **[`docs/RELEASE_3_1_0.md`](docs/RELEASE_3_1_0.md)**.
 
 - **AVB endpoints** (Linux): `statusbar-avb-audio-io` (dual-format
   AM824 + AAF + CRF; the `statusbar-avb-entity` service),
