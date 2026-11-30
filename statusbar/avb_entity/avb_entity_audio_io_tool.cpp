@@ -659,6 +659,7 @@ auto main(int argc, char** argv) -> int
     }
     std::print("\nEntity started. Network handlers registered.\n");
 
+    config.ptp_app.interface_name = entity.config().interface_name;  // ptp.device "auto": this interface's PHC
     auto ctx_result = avb_entity::setup_entity_ptp(config.ptp_app, config.tool.require_ptp);
     if (!ctx_result) {
         (void)entity.stop();

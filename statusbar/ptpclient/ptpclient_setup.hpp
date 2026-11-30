@@ -10,6 +10,7 @@
 #include "statusbar/config/config.hpp"
 #include "statusbar/ptpclient/ptpclient_base.hpp"
 #include "statusbar/ptpclient/ptpclient_bridge.hpp"
+#include "statusbar/ptpclient/ptpclient_interface.hpp"
 #include "statusbar/ptpclient/ptpclient_linuxptp.hpp"
 #include "statusbar/ptpclient/ptpclient_ntpshm.hpp"
 #include "statusbar/realtime/realtime.hpp"
@@ -56,12 +57,16 @@ struct PtpSetupConfig
 {
 #if defined(__linux__)
     std::string_view driver_name = "linuxptp";
-    std::string_view device_path = "/dev/ptp0";
+    /// "auto": the PHC behind interface_name, followed when its device is replaced (InterfacePtpClient); with no
+    /// interface, /dev/ptp0. Any other value is a device path used as it is.
+    std::string_view device_path = DEVICE_AUTO;
 #else
     std::string_view driver_name = "system";
     std::string_view device_path = "system_clock";
 #endif
     bool verbose = true;  // Print diagnostic messages
+    /// The network interface whose PHC "auto" reads; empty when the caller has none.
+    std::string_view interface_name{};
 };
 
 /// Format PTP client information for diagnostics
@@ -72,6 +77,9 @@ template <typename OutputIt>
 auto format_client_info_to(OutputIt out, PtpClientBase const& client) -> OutputIt
 {
 #if defined(__linux__)
+    if (auto const* following = dynamic_cast<InterfacePtpClient const*>(&client)) {
+        out = std::format_to(out, "  Follows the PHC of {}: now {}\n", following->interface_name(), following->current_device());
+    }
     if (auto const* linux_client = dynamic_cast<LinuxPtpClient const*>(&client)) {
         out = std::format_to(
             out,
@@ -231,7 +239,7 @@ struct PtpAppConfig
     // PTP device configuration
 #if defined(__linux__)
     std::string driver_name = "linuxptp";
-    std::string device_path = "/dev/ptp0";
+    std::string device_path{DEVICE_AUTO};  ///< as PtpSetupConfig::device_path
 #else
     std::string driver_name = "system";
     std::string device_path = "system_clock";
@@ -250,6 +258,9 @@ struct PtpAppConfig
     // Behavior flags
     bool verbose = true;
     bool lock_memory = true;
+
+    /// The network interface whose PHC device_path "auto" reads; the entity tools set it to theirs.
+    std::string interface_name{};
 };
 
 /// Ready-to-use PTP application context
@@ -327,7 +338,10 @@ auto add_ptp_device_arg_specs(args::ArgumentSpecs& specs, Config& config) -> voi
         config.driver_name = std::string{v};
     });
     specs.add<std::string_view>(
-        "ptp.device", "PTP device path", "/dev/ptp0", [&](std::string_view v) -> void { config.device_path = std::string{v}; });
+        "ptp.device",
+        "PTP device path, or auto for the PHC behind the interface (followed when the link comes back under another /dev/ptpN)",
+        DEVICE_AUTO,
+        [&](std::string_view v) -> void { config.device_path = std::string{v}; });
 #else
     specs.add_choice(
         "ptp.driver", "PTP driver", {"system"}, "system", [&](std::string_view v) -> void { config.driver_name = std::string{v}; });
@@ -405,7 +419,8 @@ auto format_ptp_device_help_to(OutputIt out) -> OutputIt
     out = std::format_to(out, "PTP Options:\n");
 #if defined(__linux__)
     out = std::format_to(out, "  --ptp.driver=NAME       PTP driver: linuxptp, ntpshm, system (default: linuxptp)\n");
-    out = std::format_to(out, "  --ptp.device=PATH       PTP device path (default: /dev/ptp0)\n");
+    out =
+        std::format_to(out, "  --ptp.device=PATH       PTP device path, or auto: the interface's PHC, followed (default: auto)\n");
 #else
     out = std::format_to(out, "  --ptp.driver=NAME       PTP driver: system (default: system)\n");
     out = std::format_to(out, "  --ptp.device=PATH       Device name for display (default: system_clock)\n");
@@ -493,6 +508,16 @@ inline void print_client_report(PtpClientBase& client)
     std::print("{}", report);
 }
 
+/// A client that follows its interface's PHC tells the bridge when it opens another device: the new device's time
+/// need not continue the old one's, so the bridge starts a new epoch (PtpTimeBridge::reset_epoch) and is healthy again
+/// once its window refills.
+inline void follow_device_switches(PtpAppContext& ctx)
+{
+    if (auto* following = dynamic_cast<InterfacePtpClient*>(ctx.client.get())) {
+        following->set_on_switched([bridge = ctx.bridge.get()] { bridge->reset_epoch(); });
+    }
+}
+
 /// A context around an opened client, with a bridge that is not sampling yet
 /// and the timer settings of the configuration.
 [[nodiscard]] inline auto make_app_context(PtpAppConfig const& config, std::unique_ptr<PtpClientBase> client) -> PtpAppContext
@@ -500,6 +525,7 @@ inline void print_client_report(PtpClientBase& client)
     PtpAppContext ctx;
     ctx.client = std::move(client);
     ctx.bridge = std::make_unique<PtpTimeBridge>();
+    follow_device_switches(ctx);
     copy_timer_settings(config, ctx);
     return ctx;
 }
@@ -508,8 +534,11 @@ inline void print_client_report(PtpClientBase& client)
 /// verbose start reports the client.
 [[nodiscard]] inline auto open_app_context(PtpAppConfig const& config) -> StatusValue<PtpAppContext>
 {
-    auto client_result = create_client(
-        PtpSetupConfig{.driver_name = config.driver_name, .device_path = config.device_path, .verbose = config.verbose});
+    auto client_result = create_client(PtpSetupConfig{
+        .driver_name = config.driver_name,
+        .device_path = config.device_path,
+        .verbose = config.verbose,
+        .interface_name = config.interface_name});
     if (!client_result) {
         return forward_failure(client_result);
     }

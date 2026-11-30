@@ -17,9 +17,14 @@ auto create_client(PtpSetupConfig const& config) -> StatusValue<std::unique_ptr<
     }
 
 #if defined(__linux__)
+    if (config.driver_name == "linuxptp" && is_auto_device(config.device_path) && !config.interface_name.empty()) {
+        return make_interface_client(config.interface_name);
+    }
     if (config.driver_name == "linuxptp") {
         auto client = std::make_unique<LinuxPtpClient>();
-        if (auto status = client->open(config.device_path); !status) {
+        // "auto" with no interface to look the clock up from: the first PHC, as before auto existed.
+        std::string_view const path = is_auto_device(config.device_path) ? std::string_view{"/dev/ptp0"} : config.device_path;
+        if (auto status = client->open(path); !status) {
             return failure(status.error());
         }
         return success(std::unique_ptr<PtpClientBase>(std::move(client)));
@@ -56,25 +61,34 @@ auto setup_ptp(PtpSetupConfig const& config) -> StatusValue<PtpSetupResult>
     return success(std::move(result));
 }
 
-auto load_ptp_app_config(config::Config const& toml_config) -> PtpAppConfig
-{
-    PtpAppConfig config;
+namespace {
 
+/// ptp.driver and ptp.device.
+void load_ptp_device_config(config::Config const& toml_config, PtpAppConfig& config)
+{
     // Device configuration - platform-appropriate defaults
 #if defined(__linux__)
     config.driver_name = std::string{toml_config.get_string("ptp.driver", "linuxptp")};
-    config.device_path = std::string{toml_config.get_string("ptp.device", "/dev/ptp0")};
+    config.device_path = std::string{toml_config.get_string("ptp.device", DEVICE_AUTO)};
 #else
     config.driver_name = std::string{toml_config.get_string("ptp.driver", "system")};
     config.device_path = std::string{toml_config.get_string("ptp.device", "system_clock")};
 #endif
+}
 
+/// The timer thread's period and scheduling.
+void load_ptp_timing_config(config::Config const& toml_config, PtpAppConfig& config)
+{
     // Timer configuration
     config.period_ns = toml_config.get_integer("ptp.period", 1'000'000);
     config.compensation_ns = toml_config.get_integer("ptp.compensation", 0);
     config.cpu_affinity = static_cast<int>(toml_config.get_integer("ptp.cpu", 3));
     config.enable_realtime = !toml_config.get_boolean("ptp.no-rt", false);
+}
 
+/// The bridge's sampling and the behaviour flags.
+void load_ptp_sampling_config(config::Config const& toml_config, PtpAppConfig& config)
+{
     // Sampling parameters (use defaults, allow override)
     config.sampling.sample_hz = static_cast<int>(toml_config.get_integer("ptp.sample-hz", 500));
     config.sampling.window_size = static_cast<int>(toml_config.get_integer("ptp.window-size", 256));
@@ -83,7 +97,16 @@ auto load_ptp_app_config(config::Config const& toml_config) -> PtpAppConfig
     // Behavior
     config.verbose = !toml_config.get_boolean("ptp.quiet", false);
     config.lock_memory = !toml_config.get_boolean("ptp.no-mlock", false);
+}
 
+}  // namespace
+
+auto load_ptp_app_config(config::Config const& toml_config) -> PtpAppConfig
+{
+    PtpAppConfig config;
+    load_ptp_device_config(toml_config, config);
+    load_ptp_timing_config(toml_config, config);
+    load_ptp_sampling_config(toml_config, config);
     return config;
 }
 

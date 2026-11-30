@@ -322,6 +322,14 @@ auto loop_then_stop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx,
     return loop_result.exit_code;
 }
 
+/// The entity's PTP context: ptp.device "auto" reads the PHC behind the entity's interface (the entity's own
+/// configuration: config.entity was moved into the entity).
+auto entity_ptp(Entity const& entity, Config& config) -> StatusValue<ptpclient::PtpAppContext>
+{
+    config.ptp_app.interface_name = entity.config().interface_name;
+    return avb_entity::setup_entity_ptp(config.ptp_app, config.tool.require_ptp);
+}
+
 /// @p entity on a reactor of its own: started, given PTP, run until shutdown and stopped. The
 /// exit code.
 auto run_entity(Entity& entity, Config& config) -> int
@@ -331,7 +339,7 @@ auto run_entity(Entity& entity, Config& config) -> int
     if (!start_entity(entity, reactor)) {
         return EXIT_FAILURE;
     }
-    auto ctx_result = avb_entity::setup_entity_ptp(config.ptp_app, config.tool.require_ptp);
+    auto ctx_result = entity_ptp(entity, config);
     if (!ctx_result) {
         return ptp_setup_failed(entity, ctx_result.error());
     }

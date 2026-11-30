@@ -66,6 +66,7 @@ talker_on_listener = true
 # isolcpus=2-3 on the kernel cmdline), and tell the PHC link what this
 # machine's hardware adds to its error:
 # [ptp]
+# device = "auto"              # the PHC behind the interface, followed when a link bounce renumbers it; or /dev/ptpN
 # cpu = 3
 # holdover_drift_ppb = 15000   # how fast the link's error grows while the PHC cannot be read
 # fixed_error_ns = 0           # an error no measurement shows: PHY asymmetry, timestamp granularity

@@ -8,6 +8,7 @@ statusbar_add_module(
   ptpclient.cpp
   ptpclient_base.cpp
   ptpclient_bridge.cpp
+  ptpclient_interface.cpp
   ptpclient_linuxptp.cpp
   ptpclient_management.cpp
   ptpclient_phc.cpp
@@ -31,6 +32,7 @@ statusbar_add_module(
   ptpclient_base_test.cpp
   ptpclient_bridge_test.cpp
   ptpclient_freq_ratio_test.cpp
+  ptpclient_interface_test.cpp
   ptpclient_management_test.cpp
   ptpclient_media_clock_test.cpp
   ptpclient_phc_follower_test.cpp

@@ -62,7 +62,9 @@ statusbar-aemxml json2bin examples/dual.json my_entity.bin
 defaults to the packaged blob on `avb-audio-io` (`entity_audio.bin`) and the
 tone generator (`entity_tone*.bin`, picked by `--streams=all|aaf|aaf+crf`) and
 is required on `avb-am824-io`. Useful flags on the entity tools:
-`--ptp.driver=linuxptp|ntpshm|system`, `--ptp.device=/dev/ptp0`, `--vlan_id`,
+`--ptp.driver=linuxptp|ntpshm|system`, `--ptp.device=auto|/dev/ptpN` (`auto`, the
+default: the PHC behind `--interface`, opened again under its new number when the
+link comes back; a path is used as it is), `--vlan_id`,
 `--entity.id`/`--entity.name`, `--atdecc.version=2016|2021` (empty, the
 default, takes the profile's: 2021 under Milan, 2016 otherwise),
 `--atdecc.profile=classic|milan13` and `--entity.milan` (a Milan model
