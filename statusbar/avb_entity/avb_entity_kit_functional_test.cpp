@@ -3081,14 +3081,31 @@ struct StandInPtp4l
     auto drain() -> int
     {
         int requests = 0;
-        for (;;) {
-            std::array<uint8_t, 256> in{};
-            from_length = sizeof(from);
-            if (::recvfrom(fd, in.data(), in.size(), 0, reinterpret_cast<sockaddr*>(&from), &from_length) <= 0) {
-                return requests;
-            }
+        while (receive_one()) {
             ++requests;
         }
+        return requests;
+    }
+
+    /// One waiting request, its sender kept to answer; false when none waits. The sender is kept only
+    /// from a request received: a client's autobound abstract address is as long as recvfrom says,
+    /// and a failed call must leave no other length behind.
+    auto receive_one() -> bool
+    {
+        std::array<uint8_t, 256> in{};
+        sockaddr_un sender{};
+        socklen_t sender_length = sizeof(sender);
+        if (::recvfrom(fd, in.data(), in.size(), 0, reinterpret_cast<sockaddr*>(&sender), &sender_length) <= 0) {
+            return false;
+        }
+        keep_sender(sender, sender_length);
+        return true;
+    }
+
+    void keep_sender(sockaddr_un const& sender, socklen_t const length)
+    {
+        from = sender;
+        from_length = length;
     }
 
     /// Answer the last sender with @p bytes.
