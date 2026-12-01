@@ -531,6 +531,14 @@ class GptpAnnounceHandler : public net::Pollable
     /// Where grandmaster_identity() comes from.
     [[nodiscard]] auto grandmaster_source() const noexcept -> GrandmasterSource { return source_; }
 
+    /// Why a grandmaster is lost under grandmaster_source(), for a log line: the Announces' silence, or
+    /// the host's gPTP instance following none (ptp4l listening, or not answering).
+    [[nodiscard]] auto grandmaster_lost_reason() const noexcept -> std::string_view
+    {
+        return source_ == GrandmasterSource::followed ? "the host's gPTP instance follows none"
+                                                      : "no Announce for the receipt timeout";
+    }
+
     /// Under GrandmasterSource::followed: the grandmaster @p followed names at @p now_ns is the one
     /// in force (unset: none). A change is told as an Announce's would be, the callbacks given an
     /// Announce made of @p followed, and the path trace becomes that grandmaster alone until one of

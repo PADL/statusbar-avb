@@ -273,6 +273,14 @@ TEST(gptp_announce_handler, a_followed_grandmaster_takes_its_path_trace_only_fro
     EXPECT_TRUE(handler.path_trace().empty());
 }
 
+TEST(gptp_announce_handler, the_lost_reason_names_the_source_of_the_grandmaster)
+{
+    GptpAnnounceHandler handler{"no-such-interface-0"};
+    EXPECT_TRUE(handler.grandmaster_lost_reason() == "no Announce for the receipt timeout");
+    handler.use_followed_grandmaster();
+    EXPECT_TRUE(handler.grandmaster_lost_reason() == "the host's gPTP instance follows none");
+}
+
 TEST(gptp_announce_handler, follow_grandmaster_is_ignored_while_the_announces_name_it)
 {
     GptpAnnounceHandler handler{"no-such-interface-0"};

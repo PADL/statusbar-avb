@@ -946,7 +946,7 @@ void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& 
             report_grandmaster(components, grandmaster_id, announce.header.domain_number.get());
         },
         .grandmaster_lost = [&components, &handlers](int64_t /*now_ns*/) -> void {
-            std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
+            std::print("gPTP: Grandmaster lost ({})\n", handlers.gptp_handler().grandmaster_lost_reason());
             auto const* last = handlers.gptp_handler().last_announce();
             report_grandmaster(components, gptp::ClockIdentity{}, last != nullptr ? last->header.domain_number.get() : 0);
         }});

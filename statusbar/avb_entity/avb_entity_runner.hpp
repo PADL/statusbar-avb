@@ -630,8 +630,8 @@ class EntityMainLoop
                         entity.on_gptp_announce(sm_now, true);
                     },
                 .grandmaster_lost =
-                    [&entity = entity](int64_t /*now_ns*/) {
-                        std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
+                    [&entity = entity, handlers = net_handlers](int64_t /*now_ns*/) {
+                        std::print("gPTP: Grandmaster lost ({})\n", handlers->gptp_handler().grandmaster_lost_reason());
                         nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
                     }});
         }
