@@ -899,12 +899,14 @@ auto TalkerStreams::send_to_port(ieee::Eui48 const& dest_mac, std::span<uint8_t 
     StreamPort::Guard const guard{*port_};
     auto slot = port_->port().tx_start(port_->launch_time(launch_time_ns));
     if (!slot) {
+        port_->withdraw_launch_time();  // no frame to carry it
         return false;
     }
     size_t const length =
         build_stream_frame(slot->buffer, dest_mac, port_->port().hardware_address(), vlan_id(), stream_pcp(), payload);
     if (length == 0) {
         (void)port_->port().tx_cancel(slot->handle);
+        port_->withdraw_launch_time();
         return false;
     }
     return commit_stream_frame(*slot, length);
@@ -916,7 +918,11 @@ auto TalkerStreams::commit_stream_frame(net::EthernetTxSlot const& slot, size_t 
     if (tx_pcap_recorder_.recording()) {
         tx_pcap_recorder_.record(slot.buffer.first(length), last_tx_gptp_ns_);
     }
-    return port_->port().tx_commit(slot.handle, length).has_value();
+    if (!port_->port().tx_commit(slot.handle, length)) {
+        port_->withdraw_launch_time();  // the ring refused it: never sent
+        return false;
+    }
+    return true;
 }
 
 auto TalkerStreams::flush_tx() -> Status
@@ -925,7 +931,10 @@ auto TalkerStreams::flush_tx() -> Status
         return success();
     }
     StreamPort::Guard const guard{*port_};
-    auto kicked = external_kick_ ? success() : port_->port().tx_flush();
+    if (external_kick_) {
+        port_->kicked_elsewhere();  // the kicker thread's kick: nothing for the port to check
+    }
+    auto kicked = external_kick_ ? success() : port_->tx_flush();
     auto ended = port_->end_cycle();
     return kicked ? ended : kicked;
 }
