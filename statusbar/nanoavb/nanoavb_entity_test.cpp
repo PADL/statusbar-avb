@@ -2566,6 +2566,7 @@ TEST(nanoavb_entity_notify_cor1, lock_expiry_notifies_unlock)
     EXPECT_EQ(payload.locked_entity_id, Eui64{});
 }
 
+// Milan v1.3 5.4.2.22, DEREGISTER_UNSOLICITED_NOTIFICATION: as IEEE 1722.1-2021 7.4.38.
 TEST(nanoavb_entity_notify_cor1, deregister_notifies_remaining_controllers)
 {
     SetAcceptingHandler app;
