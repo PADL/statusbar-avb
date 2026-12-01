@@ -165,6 +165,12 @@ MANAGEMENT_ERROR_STATUS in `state().refused`; an answer with other settings than
 ours sends ours again. The settings and the subscription need ptp4l's read-write
 socket (`uds_address`, not `uds_ro_address`).
 
+The entity tools follow ptp4l's grandmaster through this client
+(`gptp.grandmaster_source=ptp4l`, docs/ENTITY_CONSTRUCTION_KIT.md):
+`avb_entity::Ptp4lGrandmasterPort` owns one on the reactor, and
+`followed_grandmaster()` turns its state into the grandmaster ADP and
+GET_AVB_INFO report.
+
 ## ptpclient: PHC cross-timestamps, the PHC servo and the follower
 
 `PhcDevice` opens a `/dev/ptpN` and reads it against CLOCK_MONOTONIC_RAW by the
