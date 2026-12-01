@@ -3916,6 +3916,14 @@ struct CountersWatcher
         }));
     }
     [[nodiscard]] auto of_input(uint16_t const index) const -> size_t { return of(index, atdecc::aem::DESCRIPTOR_STREAM_INPUT); }
+    /// The last notification of descriptor (@p type, @p index); a zeroed one with none.
+    [[nodiscard]] auto last_of(uint16_t const index, uint16_t const type) const -> AemCountersPayload
+    {
+        auto const found = std::ranges::find_if(notified.rbegin(), notified.rend(), [index, type](AemCountersPayload const& c) {
+            return c.descriptor_type.get() == type && c.descriptor_index.get() == index;
+        });
+        return found != notified.rend() ? *found : AemCountersPayload{};
+    }
 };
 
 /// The pair's AAF stream as its talker numbers and stamps it, handed to the
@@ -4290,7 +4298,7 @@ TEST(avb_entity_kit_output_counters, a_milan_output_answers_the_signal_presence_
     EXPECT_EQ(counters_of(output).counters[23].get(), 0x0100'0000U);  // the latest, between folds
     pair.talker->end_cycle(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
     EXPECT_EQ(watcher.of(AAF_STREAM, output.type), notified + 1);  // the second: told once
-    EXPECT_EQ(watcher.notified.back().counters[23].get(), 0x0100'0000U);
+    EXPECT_EQ(watcher.last_of(AAF_STREAM, output.type).counters[23].get(), 0x0100'0000U);
 
     // A channel the stream does not have is no change.
     EXPECT_TRUE(talker.set_signal_presence(AAF_STREAM, (uint64_t{1} << 7U) | (uint64_t{1} << 40U)).has_value());
@@ -4309,6 +4317,440 @@ TEST(avb_entity_kit_output_counters, a_classic_output_reports_no_signal_presence
     pair.talker->end_cycle(1'000'000'000 + AvbEntityKit::COUNTERS_INTERVAL_NS);
     EXPECT_EQ(counters_of(output).counters_valid.get(), stream_output_counters_valid);
     EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+//
+// AVB_INTERFACE and CLOCK_DOMAIN counters - Milan v1.3 5.3.6.3, 5.3.11.2, 5.4.2.25
+//
+
+namespace {
+
+constexpr uint16_t AVB_INTERFACE = atdecc::aem::DESCRIPTOR_AVB_INTERFACE;
+constexpr uint16_t CLOCK_DOMAIN = atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN;
+
+/// GET_COUNTERS of descriptor (@p type, @p index) of @p kit: its status and its answer.
+auto entity_counters(KitUnderTest& kit, uint16_t const type, uint16_t const index) -> std::pair<uint8_t, AemCountersPayload>
+{
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_GET_COUNTERS, atdecc::aem::AemGetCountersCommandPayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemGetCountersCommandPayload const asked{.descriptor_type = type, .descriptor_index = index};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const result = kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out);
+    AemCountersPayload counters{};
+    span_load(counters, std::span<uint8_t const>{out}.first(AemCountersPayload::LENGTH));
+    return {result.status, counters};
+}
+
+/// LINK_UP and LINK_DOWN of AVB_INTERFACE 0.
+auto link_counts(KitUnderTest& kit) -> std::pair<uint32_t, uint32_t>
+{
+    auto const counters = entity_counters(kit, AVB_INTERFACE, 0).second;
+    return {counters.counters[AvbInterfaceCounters::LINK_UP].get(), counters.counters[AvbInterfaceCounters::LINK_DOWN].get()};
+}
+
+/// LOCKED and UNLOCKED of CLOCK_DOMAIN 0.
+auto lock_counts(KitUnderTest& kit) -> std::pair<uint32_t, uint32_t>
+{
+    auto const counters = entity_counters(kit, CLOCK_DOMAIN, 0).second;
+    return {counters.counters[ClockDomainCounters::LOCKED].get(), counters.counters[ClockDomainCounters::UNLOCKED].get()};
+}
+
+/// An Announce of grandmaster @p last_octet arrives at @p kit at @p now_ns.
+void announce_grandmaster(KitUnderTest& kit, uint8_t const last_octet, int64_t const now_ns)
+{
+    gptp::AnnounceMessage announce{};
+    announce.init(1);
+    announce.grandmaster_identity = gptp::ClockIdentity{Eui64{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, last_octet}};
+    kit->host().net_handlers()->gptp_handler().observe_announce(now_ns, announce);
+}
+
+}  // namespace
+
+// Milan v1.3 5.4.2.25: GET_COUNTERS "for each AVB Interface, Clock Domain, Stream Input and Stream Output of the
+// currently set Configuration", with Table 5.10's and Table 5.12's counters valid.
+TEST(avb_entity_kit_entity_counters, an_avb_interface_and_a_clock_domain_answer_get_counters_under_either_profile)
+{
+    for (std::string_view const profile : {std::string_view{"milan13"}, std::string_view{"classic"}}) {
+        KitUnderTest kit{make_io_config(LISTENER_ID, profile)};
+        bring_up(kit);
+        auto const [interface_status, interface] = entity_counters(kit, AVB_INTERFACE, 0);
+        EXPECT_EQ(interface_status, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(interface.counters_valid.get(), 0x0000'0023U);  // LINK_UP, LINK_DOWN, GPTP_GM_CHANGED
+        auto const [domain_status, domain] = entity_counters(kit, CLOCK_DOMAIN, 0);
+        EXPECT_EQ(domain_status, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(domain.counters_valid.get(), 0x0000'0003U);  // LOCKED, UNLOCKED
+        // An interface or a domain the model does not have.
+        EXPECT_EQ(entity_counters(kit, AVB_INTERFACE, 1).first, atdecc::AEM_STATUS_NO_SUCH_DESCRIPTOR);
+        EXPECT_EQ(entity_counters(kit, CLOCK_DOMAIN, 1).first, atdecc::AEM_STATUS_NO_SUCH_DESCRIPTOR);
+        EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+    }
+}
+
+// Milan v1.3 5.3.6.3: "either LINK_UP=LINK_DOWN (in this case, the link is currently down), or LINK_UP=LINK_DOWN+1
+// (in this case, the link is currently up)".
+TEST(avb_entity_kit_entity_counters, link_up_and_link_down_count_each_change_of_the_link_and_nothing_else)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE((link_counts(kit) == std::pair<uint32_t, uint32_t>{0, 0}));  // not up yet
+    kit->on_link_up(TimePoint{std::chrono::seconds{2}});
+    EXPECT_TRUE((link_counts(kit) == std::pair<uint32_t, uint32_t>{1, 0}));
+    kit->on_link_up(TimePoint{std::chrono::seconds{3}});  // a repeat: no change of the link
+    EXPECT_TRUE((link_counts(kit) == std::pair<uint32_t, uint32_t>{1, 0}));
+    kit->on_link_down(TimePoint{std::chrono::seconds{4}});
+    kit->on_link_down(TimePoint{std::chrono::seconds{5}});
+    EXPECT_TRUE((link_counts(kit) == std::pair<uint32_t, uint32_t>{1, 1}));
+    kit->on_link_up(TimePoint{std::chrono::seconds{6}});
+    EXPECT_TRUE((link_counts(kit) == std::pair<uint32_t, uint32_t>{2, 1}));
+    // A stop sees no link any more, and the next start's Link Up is a change again: the rule holds across it.
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{7}}));
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{8}}));
+    EXPECT_TRUE((link_counts(kit) == std::pair<uint32_t, uint32_t>{2, 2}));
+    kit->on_link_up(TimePoint{std::chrono::seconds{9}});
+    EXPECT_TRUE((link_counts(kit) == std::pair<uint32_t, uint32_t>{3, 2}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
+// Milan v1.3 Table 5.1, GPTP_GM_CHANGED: "Number of gPTP GM changes". A grandmaster coming into force is one, the
+// first included; the Announces stopping takes it away and changes no grandmaster.
+TEST(avb_entity_kit_entity_counters, gptp_gm_changed_counts_each_grandmaster_that_comes_into_force)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
+    bring_up(kit);
+    auto const changes = [&kit] {
+        return entity_counters(kit, AVB_INTERFACE, 0).second.counters[AvbInterfaceCounters::GPTP_GM_CHANGED].get();
+    };
+    EXPECT_EQ(changes(), 0U);
+    announce_grandmaster(kit, 0x01, 1'000'000'000);
+    EXPECT_EQ(changes(), 1U);
+    announce_grandmaster(kit, 0x01, 1'125'000'000);  // the same one again
+    EXPECT_EQ(changes(), 1U);
+    announce_grandmaster(kit, 0x02, 1'250'000'000);
+    EXPECT_EQ(changes(), 2U);
+    kit->host().net_handlers()->gptp_handler().tick(10'000'000'000);  // the Announces stopped
+    EXPECT_EQ(changes(), 2U);
+    announce_grandmaster(kit, 0x02, 11'000'000'000);  // back
+    EXPECT_EQ(changes(), 3U);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
+}
+
+// IEEE 1722.1-2021 6.2.2.16: ADP's gptp_grandmaster_id is the primary PTP instance's grandmaster. Taken from ptp4l
+// (the tools' gptp.grandmaster_source), the host's own clock announcing itself for a moment after a link change is
+// neither named in ADP nor counted as a GM change (Milan v1.3 Table 5.1), and the Announces' silence loses nothing.
+TEST(avb_entity_kit_entity_counters, a_grandmaster_followed_from_ptp4l_is_the_one_adp_names_and_counts)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
+    bring_up(kit);
+    auto& announces = kit->host().net_handlers()->gptp_handler();
+    announces.use_followed_grandmaster();
+    auto const changes = [&kit] {
+        return entity_counters(kit, AVB_INTERFACE, 0).second.counters[AvbInterfaceCounters::GPTP_GM_CHANGED].get();
+    };
+    auto const adp_names = [&kit] { return kit->host().components().adp_advertiser.adpdu().gptp_grandmaster_id; };
+    Eui64 const followed{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x01};
+    Eui64 const own_clock{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x0D};
+
+    announce_grandmaster(kit, 0x0D, 1'000'000'000);  // its own ptp4l, master for a moment
+    EXPECT_EQ(changes(), 0U);
+    EXPECT_EQ(adp_names(), Eui64{});
+
+    announces.follow_grandmaster(2'000'000'000, nanoavb::FollowedGrandmaster{.identity = gptp::ClockIdentity{followed}});
+    EXPECT_EQ(changes(), 1U);
+    EXPECT_EQ(adp_names(), followed);
+    announce_grandmaster(kit, 0x0D, 2'500'000'000);
+    EXPECT_EQ(changes(), 1U);
+    EXPECT_EQ(adp_names(), followed);
+    EXPECT_NE(adp_names(), own_clock);
+
+    announces.tick(60'000'000'000);  // no Announce for a minute: ptp4l still follows it
+    EXPECT_EQ(adp_names(), followed);
+
+    announces.follow_grandmaster(61'000'000'000, nanoavb::FollowedGrandmaster{});  // ptp4l listening
+    EXPECT_EQ(adp_names(), Eui64{});
+    EXPECT_EQ(changes(), 1U);
+    announces.follow_grandmaster(62'000'000'000, nanoavb::FollowedGrandmaster{.identity = gptp::ClockIdentity{followed}});
+    EXPECT_EQ(changes(), 2U);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{70}}));
+}
+
+#if defined(__linux__)
+
+namespace {
+
+/// A stand-in for ptp4l's management socket: a datagram socket at @p dir/ptp4l that takes requests and
+/// answers the last sender, as ptp4l's uds transport does.
+struct StandInPtp4l
+{
+    explicit StandInPtp4l(std::filesystem::path const& dir)
+        : path{(dir / "ptp4l").string()}
+        , fd{::socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0)}
+    {
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        std::memcpy(address.sun_path, path.data(), path.size());
+        EXPECT_EQ(::bind(fd, reinterpret_cast<sockaddr const*>(&address), sizeof(address)), 0);
+    }
+    StandInPtp4l(StandInPtp4l const&) = delete;
+    auto operator=(StandInPtp4l const&) -> StandInPtp4l& = delete;
+    ~StandInPtp4l() { ::close(fd); }
+
+    /// How many requests came since the last drain.
+    auto drain() -> int
+    {
+        int requests = 0;
+        while (receive_one()) {
+            ++requests;
+        }
+        return requests;
+    }
+
+    /// One waiting request, its sender kept to answer; false when none waits. The sender is kept only
+    /// from a request received: a client's autobound abstract address is as long as recvfrom says,
+    /// and a failed call must leave no other length behind.
+    auto receive_one() -> bool
+    {
+        std::array<uint8_t, 256> in{};
+        sockaddr_un sender{};
+        socklen_t sender_length = sizeof(sender);
+        if (::recvfrom(fd, in.data(), in.size(), 0, reinterpret_cast<sockaddr*>(&sender), &sender_length) <= 0) {
+            return false;
+        }
+        keep_sender(sender, sender_length);
+        return true;
+    }
+
+    void keep_sender(sockaddr_un const& sender, socklen_t const length)
+    {
+        from = sender;
+        from_length = length;
+    }
+
+    /// Answer the last sender with @p bytes.
+    void answer(std::span<uint8_t const> const bytes) const
+    {
+        EXPECT_EQ(
+            ::sendto(fd, bytes.data(), bytes.size(), 0, reinterpret_cast<sockaddr const*>(&from), from_length),
+            static_cast<ssize_t>(bytes.size()));
+    }
+
+    std::string path;
+    int fd;
+    sockaddr_un from{};
+    socklen_t from_length{0};
+};
+
+}  // namespace
+
+// The tools' gptp.grandmaster_source=ptp4l: the host asks ptp4l over its management socket which grandmaster it
+// follows (its PARENT_DATA_SET), and that is the one ADP names, whatever clock the Announces on the wire name.
+TEST(avb_entity_kit_ptp4l, the_grandmaster_comes_from_ptp4l_over_its_management_socket)
+{
+    namespace mts = ptpclient::management_test_support;
+    auto const dir = std::filesystem::temp_directory_path() / std::format("kit-ptp4l-{}", ::getpid());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    StandInPtp4l ptp4l{dir};
+    auto config = make_io_config(LISTENER_ID, "milan13");
+    config.gptp_grandmaster_source = "ptp4l";
+    config.gptp_ptp4l_uds = ptp4l.path;
+    KitUnderTest kit{config};
+    bring_up(kit);
+    auto const adp_names = [&kit] { return kit->host().components().adp_advertiser.adpdu().gptp_grandmaster_id; };
+    Eui64 const followed{0x00, 0x1C, 0xAB, 0xFF, 0xFE, 0x00, 0x76, 0x04};
+
+    (void)kit.reactor().poll_once(0);  // the client probes ptp4l
+    EXPECT_TRUE(ptp4l.drain() > 0);
+    announce_grandmaster(kit, 0x0D, 1'000'000'000);  // its own ptp4l, master for a moment
+    EXPECT_EQ(adp_names(), Eui64{});
+
+    ptp4l.answer(mts::response(ptpclient::management_id::parent_data_set, mts::parent_data(followed)));
+    (void)kit.reactor().poll_once(0);
+    auto const* state = kit->host().ptp4l_state();
+    EXPECT_TRUE(state != nullptr && state->status == ptpclient::PtpManagementStatus::locked);
+    EXPECT_EQ(adp_names(), followed);
+    announce_grandmaster(kit, 0x0D, 2'000'000'000);
+    EXPECT_EQ(adp_names(), followed);
+
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+    EXPECT_TRUE(kit->host().ptp4l_state() == nullptr);
+    std::filesystem::remove_all(dir);
+}
+
+#else
+
+// Off Linux no management client can be made: gptp.grandmaster_source=ptp4l leaves the Announces naming it.
+TEST(avb_entity_kit_ptp4l, without_a_management_client_the_announces_name_the_grandmaster)
+{
+    auto config = make_io_config(LISTENER_ID, "milan13");
+    config.gptp_grandmaster_source = "ptp4l";
+    KitUnderTest kit{config};
+    bring_up(kit);
+    EXPECT_TRUE(kit->host().ptp4l_state() == nullptr);
+    EXPECT_TRUE(kit->host().net_handlers()->gptp_handler().grandmaster_source() == nanoavb::GrandmasterSource::announces);
+    announce_grandmaster(kit, 0x01, 1'000'000'000);
+    EXPECT_EQ(
+        kit->host().components().adp_advertiser.adpdu().gptp_grandmaster_id,
+        (Eui64{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x01}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
+#endif
+
+// Milan v1.3 5.3.11.2: LOCKED and UNLOCKED count each time the media clock gets locked or unlocked, "the definition
+// of 'locked' ... left open to each manufacturer". Here the media clock is made on gPTP time: locked while a
+// grandmaster is in force.
+TEST(avb_entity_kit_entity_counters, the_clock_domain_is_locked_while_a_grandmaster_is_in_force)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
+    bring_up(kit);
+    end_cycle_at(kit, 1);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{0, 0}));  // no grandmaster yet: unlocked
+    announce_grandmaster(kit, 0x01, 2'000'000'000);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{0, 0}));  // counted at the end of the cycle
+    end_cycle_at(kit, 2);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{1, 0}));
+    announce_grandmaster(kit, 0x02, 2'500'000'000);  // another grandmaster: the clock is still made on gPTP time
+    end_cycle_at(kit, 3);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{1, 0}));
+    kit->host().net_handlers()->gptp_handler().tick(10'000'000'000);  // the Announces stopped
+    end_cycle_at(kit, 10);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{1, 1}));
+    end_cycle_at(kit, 11);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{1, 1}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
+}
+
+// With the CRF input as the clock source in force the media clock is the CRF stream's: the domain is locked while
+// that input is locked on its stream, whatever the grandmaster does.
+TEST(avb_entity_kit_entity_counters, under_the_crf_clock_source_the_clock_domain_follows_the_crf_inputs_lock)
+{
+    KitUnderTest kit{make_config(2, "classic"), uint16_t{1}};  // the tone model: source 1 is its CRF input
+    bring_up(kit);
+    announce_grandmaster(kit, 0x01, 1'000'000'000);
+    end_cycle_at(kit, 1);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{1, 0}));  // the internal source: the grandmaster's
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, atdecc::aem::AemClockSourcePayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemClockSourcePayload const crf_source{
+        .descriptor_type = CLOCK_DOMAIN, .descriptor_index = 0, .clock_source_index = 1};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    EXPECT_EQ(
+        kit->host().components().aem_handler.handle_command(header, make_const_span(crf_source), out).status,
+        atdecc::AEM_STATUS_SUCCESS);
+    end_cycle_at(kit, 2);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{1, 1}));  // the CRF input is not locked yet
+
+    auto const crf = std::ranges::find(kit->listener_specs(), StreamKind::crf, [](StreamSpec const& s) { return s.format.kind; });
+    EXPECT_TRUE(crf != kit->listener_specs().end());
+    auto* const slot = crf != kit->listener_specs().end() ? kit->listener()->slot_for(crf->index) : nullptr;
+    EXPECT_TRUE(slot != nullptr);
+    if (slot == nullptr) {
+        return;
+    }
+    // A stopped input is not synchronized (Milan v1.3 5.3.8.7): started, as a connection starts it, it may lock.
+    EXPECT_EQ(
+        streaming_command(StreamOf{.kit = kit, .index = crf->index}, atdecc::AEM_COMMAND_START_STREAMING),
+        atdecc::AEM_STATUS_SUCCESS);
+    // As the receive thread has it: AVTPDUs arriving, and the input locked at its MEDIA_LOCKED. An interval with
+    // none would be an interruption.
+    auto const receiving = [slot] { slot->counters.frames_rx.fetch_add(1); };
+    slot->counters.is_locked.store(true);
+    receiving();
+    end_cycle_at(kit, 3);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{2, 1}));
+    kit->host().net_handlers()->gptp_handler().tick(10'000'000'000);  // the grandmaster goes: not this clock's
+    receiving();
+    end_cycle_at(kit, 10);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{2, 1}));
+    slot->counters.is_locked.store(false);
+    end_cycle_at(kit, 11);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{2, 2}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
+}
+
+// With the AM824 input's clock source in force the media clock is the AM824 talker's: the domain is locked while
+// that input is locked on its stream, whatever the grandmaster does, as under a CRF input's.
+TEST(avb_entity_kit_entity_counters, under_the_am824_input_clock_source_the_clock_domain_follows_that_inputs_lock)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "classic"), uint16_t{2}};  // the dual model: source 1 is its AM824 input
+    EXPECT_TRUE(kit->am824_clock_source() == std::optional<uint16_t>{1});
+    bring_up(kit);
+    announce_grandmaster(kit, 0x01, 1'000'000'000);
+    end_cycle_at(kit, 1);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{1, 0}));  // the internal source: the grandmaster's
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, atdecc::aem::AemClockSourcePayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemClockSourcePayload const am824_source{
+        .descriptor_type = CLOCK_DOMAIN, .descriptor_index = 0, .clock_source_index = 1};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    EXPECT_EQ(
+        kit->host().components().aem_handler.handle_command(header, make_const_span(am824_source), out).status,
+        atdecc::AEM_STATUS_SUCCESS);
+    end_cycle_at(kit, 2);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{1, 1}));  // the AM824 input is not locked yet
+
+    auto* const slot = kit->listener()->slot_for(0);
+    EXPECT_TRUE(slot != nullptr && slot->am824.has_value());
+    if (slot == nullptr) {
+        return;
+    }
+    EXPECT_EQ(streaming_command(StreamOf{.kit = kit, .index = 0}, atdecc::AEM_COMMAND_START_STREAMING), atdecc::AEM_STATUS_SUCCESS);
+    auto const receiving = [slot] { slot->counters.frames_rx.fetch_add(1); };
+    slot->counters.is_locked.store(true);
+    receiving();
+    end_cycle_at(kit, 3);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{2, 1}));
+    kit->host().net_handlers()->gptp_handler().tick(10'000'000'000);  // the grandmaster goes: not this clock's
+    receiving();
+    end_cycle_at(kit, 10);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{2, 1}));
+    slot->counters.is_locked.store(false);
+    end_cycle_at(kit, 11);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{2, 2}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
+}
+
+// Milan v1.3 Table 5.20: a GET_COUNTERS notification when a counter is updated, one a second per descriptor at most.
+TEST(avb_entity_kit_entity_counters, a_change_of_the_interface_or_domain_counters_is_notified_under_milan_once_a_second)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
+    bring_up(kit);
+    CountersWatcher watcher{kit};
+    int64_t t = 1'000'000'000;
+    kit->end_cycle(t);  // the first look starts the interval
+    kit->on_link_down(TimePoint{std::chrono::seconds{2}});
+    kit->on_link_up(TimePoint{std::chrono::seconds{2}});
+    announce_grandmaster(kit, 0x01, t);
+    for (int i = 0; i < 20; ++i) {
+        kit->end_cycle(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
+    }
+    EXPECT_EQ(watcher.of(0, AVB_INTERFACE), 1U);  // three changes, one notification
+    EXPECT_EQ(watcher.last_of(0, AVB_INTERFACE).counters[AvbInterfaceCounters::LINK_UP].get(), 2U);
+    EXPECT_EQ(watcher.of(0, CLOCK_DOMAIN), 1U);
+    EXPECT_EQ(watcher.last_of(0, CLOCK_DOMAIN).counters[ClockDomainCounters::LOCKED].get(), 1U);
+    // A change of the link alone is told too.
+    kit->on_link_down(TimePoint{std::chrono::seconds{20}});
+    for (int i = 0; i < 4; ++i) {
+        kit->end_cycle(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
+    }
+    EXPECT_EQ(watcher.of(0, AVB_INTERFACE), 2U);
+    EXPECT_EQ(watcher.last_of(0, AVB_INTERFACE).counters[AvbInterfaceCounters::LINK_DOWN].get(), 2U);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{30}}));
+
+    // IEEE 1722.1 asks for no counter notification, as for the stream counters.
+    KitUnderTest classic{make_io_config(LISTENER_ID, "classic")};
+    bring_up(classic);
+    CountersWatcher quiet{classic};
+    classic->end_cycle(t = 1'000'000'000);
+    classic->on_link_down(TimePoint{std::chrono::seconds{2}});
+    for (int i = 0; i < 20; ++i) {
+        classic->end_cycle(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
+    }
+    EXPECT_EQ(quiet.of(0, AVB_INTERFACE), 0U);
+    EXPECT_TRUE(classic.stop(TimePoint{std::chrono::seconds{30}}));
 }
 
 //
