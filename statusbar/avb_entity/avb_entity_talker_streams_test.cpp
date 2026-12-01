@@ -2206,6 +2206,50 @@ TEST(talker_port, a_refused_commit_consumes_no_sequence_number)
     EXPECT_EQ(aaf->tx_packets, uint64_t{1});
 }
 
+// On a port checked at the kick (StreamPortConfig::late_at_kick), a frame the ring refuses is withdrawn by the talker:
+// the next frame is not held at its time and is the only one flush_tx() counts late; with the kick another thread's,
+// flush_tx() checks nothing.
+TEST(talker_port, at_the_kick_a_refused_commit_holds_no_place_and_flush_counts_the_rest)
+{
+    avb_entity::StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = kPortMac}, true, /*late_at_kick=*/true).has_value());
+    auto& wire = *port.test_port();
+    int64_t phc = 5'000'000'000;
+    port.set_phc_clock([&phc] { return phc; });
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_stream(spec_of(1, 0x041060010000BB80ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    std::array<uint64_t, 1> const ts{5'001'000'000};
+    wire.refuse_commits(true);
+    EXPECT_FALSE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 5'002'000'000, 12, render, 5'000'500'000));
+    EXPECT_FALSE(talker.transmit_crf_raw(*talker.slot_for(1), ts, 5'000'400'000));
+    wire.refuse_commits(false);
+    EXPECT_TRUE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 5'002'000'000, 12, render, 5'000'100'000));
+    auto const sent = wire.pop_tx();
+    EXPECT_TRUE(sent.has_value() && sent->launch_time_ns == 5'000'100'000);  // not held at a refused frame's time
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
+    phc = 5'000'150'000;
+    EXPECT_TRUE(talker.flush_tx().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});
+    phc = 5'000'200'000;
+    EXPECT_TRUE(talker.transmit_crf_raw(*talker.slot_for(1), ts, 5'000'250'000));
+    EXPECT_TRUE(talker.set_external_kick(true));
+    phc = 5'000'300'000;
+    EXPECT_TRUE(talker.flush_tx().has_value());
+    EXPECT_TRUE(talker.kick_tx().has_value());
+    EXPECT_TRUE(talker.set_external_kick(false));
+    EXPECT_TRUE(talker.flush_tx().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});  // the externally kicked frame is not counted
+}
+
 // A 96 kHz AM824 stream under a 48 kHz media clock (reformatted from 48 kHz) is labelled 96 kHz on
 // the wire by both the raw and the float paths; the raw frame is the tagged frame around what
 // serialize_am824_raw builds, and a refused commit consumes no sequence number.
