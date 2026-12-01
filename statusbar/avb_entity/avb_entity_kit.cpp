@@ -2653,7 +2653,10 @@ void AvbEntityKit::tell_changed_stream_info()
 
 void AvbEntityKit::tell_changed_input_info()
 {
-    if (listener_ == nullptr || !host_.components().acmp_is_milan()) {
+    // Milan v1.3 Table 5.20 names what of a stream input is told. IEEE 1722.1-2021 7.5.2 asks it of
+    // any entity, as for the outputs below: a connection made or lost, or an input stopped, changes
+    // what GET_STREAM_INFO answers, in the normal operation of the entity.
+    if (listener_ == nullptr) {
         return;
     }
     for (auto const& spec : listener_specs_) {
@@ -2984,18 +2987,6 @@ auto AvbEntityKit::start_control(net::MessageReactor& reactor, TimePoint const n
     return start_declarations(reactor, now);
 }
 
-void AvbEntityKit::follow_configured_grandmaster()
-{
-    if (config_.gptp_grandmaster_source == "ptp4l") {
-        host_.follow_ptp4l_grandmaster(
-            ptpclient::PtpManagementConfig{.uds_address = config_.gptp_ptp4l_uds, .domain = config_.gptp_ptp4l_domain});
-        return;
-    }
-    if (config_.gptp_grandmaster_source != "announces") {
-        host_.ctl_log().warning("gptp.grandmaster_source: not ptp4l or announces; the Announces name the grandmaster");
-    }
-}
-
 void AvbEntityKit::attach_control_plane(TimePoint const now)
 {                            // NOLINT(statusbar-block-statements) what follows the control plane's start, one step after another
     attach_transit_times();  // before the sinks restart: one that settles is asked for
@@ -3015,6 +3006,18 @@ void AvbEntityKit::attach_control_plane(TimePoint const now)
     restart_milan_sinks(now);
     restore_saved_state(now);
     follow_grandmaster();
+}
+
+void AvbEntityKit::follow_configured_grandmaster()
+{
+    if (config_.gptp_grandmaster_source == "ptp4l") {
+        host_.follow_ptp4l_grandmaster(
+            ptpclient::PtpManagementConfig{.uds_address = config_.gptp_ptp4l_uds, .domain = config_.gptp_ptp4l_domain});
+        return;
+    }
+    if (config_.gptp_grandmaster_source != "announces") {
+        host_.ctl_log().warning("gptp.grandmaster_source: not ptp4l or announces; the Announces name the grandmaster");
+    }
 }
 
 void AvbEntityKit::prepare_control_plane()
