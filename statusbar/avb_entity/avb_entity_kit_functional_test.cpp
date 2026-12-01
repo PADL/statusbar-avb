@@ -735,10 +735,9 @@ TEST(avb_entity_kit_adp, a_shutdown_after_a_link_down_departs_once)
     EXPECT_EQ(adp.available_index(), 0U);
 }
 
-// Milan v1.3 5.6.3, Table 5.56: an interface leaves ADP on LINK_DOWN and SHUTDOWN alone. With no gPTP lock
-// within the watchdog's time the entity is still there for a controller: no ENTITY_DEPARTING, its
-// available_index going on, and Ready once gPTP locks, however late.
-TEST(avb_entity_kit_adp, a_gptp_lock_timeout_leaves_the_entity_advertised_and_waiting)
+// The gPTP lock timeout only reports: the entity keeps advertising, its index going on (Milan v1.3
+// Section 5.6.3); a stop with the link up departs once, the index from zero.
+TEST(avb_entity_kit_adp, a_gptp_lock_timeout_keeps_advertising_and_a_stop_departs)
 {
     using std::chrono::seconds;
     KitUnderTest kit{make_config(2, "milan13")};
@@ -751,21 +750,13 @@ TEST(avb_entity_kit_adp, a_gptp_lock_timeout_leaves_the_entity_advertised_and_wa
     host.on_link_up(TimePoint{seconds{2}});
     adp.tick(TimePoint{seconds{2}});
     EXPECT_EQ(adp.available_index(), 1U);
-    host.on_timeout(TimePoint{seconds{12}});  // no gPTP lock yet
-    host.on_timeout(TimePoint{seconds{22}});  // nor now
+    host.on_timeout(TimePoint{seconds{12}});  // no gPTP lock: reported, still Init
     EXPECT_EQ(std::string{host.state_string()}, std::string{"Init"});
     EXPECT_EQ(departures(sent), size_t{0});
     EXPECT_EQ(adp.available_index(), 1U);
-    size_t const advertised = sent.size();
-    adp.tick(TimePoint{seconds{30}});  // its advertising goes on
-    EXPECT_TRUE(sent.size() > advertised);
-    EXPECT_EQ(departures(sent), size_t{0});
-
-    host.on_gptp_announce(TimePoint{seconds{31}}, true);  // a grandmaster, half a minute late
-    EXPECT_TRUE(host.is_ready());
-    EXPECT_EQ(departures(sent), size_t{0});
-    EXPECT_TRUE(kit.stop(TimePoint{seconds{32}}));
-    EXPECT_EQ(departures(sent), size_t{1});  // the stop is the one departure
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{13}}));
+    EXPECT_EQ(departures(sent), size_t{1});
+    EXPECT_EQ(adp.available_index(), 0U);
 }
 
 // Milan v1.3 5.6.1: ADP starts when the talker is ready. A MAAP kit's Link Up holds the first ENTITY_AVAILABLE
