@@ -548,18 +548,20 @@ class AvbEntityKit
     /// without the hook, even while locked or acquired (BAD_ARGUMENTS for a source the domain does not
     /// list). Notified and saved; answers the AEM status. Reactor thread.
     [[nodiscard]] auto request_clock_source(uint16_t clock_domain_index, uint16_t clock_source_index) -> uint8_t;
-    /// CLOCK_DOMAIN @p clock_domain_index locked to its source or lost it: its LOCKED/UNLOCKED counters
-    /// (AvbEntityHost::notify_clock_domain_locked). False for a domain the model lacks. Reactor thread.
-    [[nodiscard]] auto notify_clock_domain_locked(uint16_t const clock_domain_index, bool const locked) -> bool
-    {
-        return host_.notify_clock_domain_locked(clock_domain_index, locked);
-    }
-    /// The entity stops reporting CLOCK_DOMAIN @p clock_domain_index; domain 0 follows gPTP again
-    /// (AvbEntityHost::release_clock_domain_lock). False for a domain the model lacks. Reactor thread.
-    [[nodiscard]] auto release_clock_domain_lock(uint16_t const clock_domain_index) -> bool
-    {
-        return host_.release_clock_domain_lock(clock_domain_index);
-    }
+    /// CLOCK_DOMAIN @p clock_domain_index locked to its source or lost it, as the entity sees it: its
+    /// LOCKED and UNLOCKED counters follow these reports from now, domain 0's no longer the media
+    /// clock's (media_clock_locked). False for a domain the model lacks or past
+    /// AvbEntityHost::MAX_CLOCK_DOMAINS. Reactor thread.
+    [[nodiscard]] auto notify_clock_domain_locked(uint16_t clock_domain_index, bool locked) -> bool;
+    /// The entity stops reporting CLOCK_DOMAIN @p clock_domain_index: domain 0 follows the media clock
+    /// again; another is counted unlocked and answers no counters until it is reported again. False
+    /// as notify_clock_domain_locked. Safe to call twice. Reactor thread.
+    [[nodiscard]] auto release_clock_domain_lock(uint16_t clock_domain_index) -> bool;
+    /// GET_COUNTERS of the ENTITY (none valid), an AVB_INTERFACE (0's counted) or a CLOCK_DOMAIN
+    /// (0's, and another's while the entity reports it): their bits into @p valid, their values into
+    /// @p counters; false for one the model lacks. Reactor thread.
+    [[nodiscard]] auto fill_entity_counters(
+        uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) const -> bool;
 
     /// The media clock of clock domain @p domain restarted: mr toggles on each of its open stream
     /// outputs (IEEE 1722-2025 4.7.4.4), on the next AVTPDU of each. The kit calls it when another
@@ -719,6 +721,27 @@ class AvbEntityKit
     void close_streams() noexcept;
     /// What this start alone holds let go at stop(): its Link Up seen, its upstream offsets' reader.
     void end_start() noexcept;
+
+    // --- AVB_INTERFACE and CLOCK_DOMAIN counters (Milan v1.3 5.4.2.25) -------
+    /// The link went @p up, as the Link Up or Link Down the kit takes says: LINK_UP or LINK_DOWN.
+    void count_link(bool up) noexcept;
+    /// A grandmaster change, from the Announce handler or the gPTP stack's reports
+    /// (notify_talker_of_transition): GPTP_GM_CHANGED when one is in force.
+    void count_grandmaster(bool in_force) noexcept;
+    /// Whether CLOCK_DOMAIN 0's media clock is locked now: while the CRF input is the clock source
+    /// in force, whether that input is locked on its stream; otherwise whether a grandmaster is in
+    /// force, the gPTP time the media clock is made on.
+    [[nodiscard]] auto media_clock_locked() const -> bool;
+    /// LOCKED or UNLOCKED when the media clock's state changed since the last cycle, unless the
+    /// entity reports domain 0's lock (notify_clock_domain_locked).
+    void count_media_clock();
+    /// CLOCK_DOMAIN @p index is @p locked: a change is counted, and notified with the next counters.
+    void count_clock_domain(uint16_t index, bool locked) noexcept;
+    /// Whether CLOCK_DOMAIN @p index is in the model and within AvbEntityHost::MAX_CLOCK_DOMAINS.
+    [[nodiscard]] auto has_counted_clock_domain(uint16_t index) const -> bool;
+    /// The AVB interface's and the clock domains' counters, notified when they changed (Milan v1.3
+    /// Table 5.20, as the stream counters are: under the Milan profile, once a second at most).
+    void notify_entity_counters();
     /// Stream @p index's identity (ACMP), VLAN and priority (the domain in force) into @p info.
     void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
     void advertise_talker_streams(TimePoint time);
@@ -1116,7 +1139,8 @@ class AvbEntityKit
     /// MVRP/MSRP for the configured Class A VLAN, and following a Domain's VID.
     void configure_class_a_domain();
     /// AVTP tu after a gPTP stack's @p transition (IEEE 1722-2016 Clause 4.4.4.7): the usual window for
-    /// a change, set while none is named, clear while this entity is the grandmaster.
+    /// a change, set while none is named, clear while this entity is the grandmaster; GPTP_GM_CHANGED
+    /// counts a change and this entity becoming the grandmaster.
     void notify_talker_of_transition(GrandmasterTransition transition) noexcept;
     /// The talker's tu follows the grandmaster of this start's Announce handler, none at first, unless
     /// the host follows the gPTP stack's (notify_talker_of_transition).
@@ -1221,6 +1245,8 @@ class AvbEntityKit
     /// the last, at reactor-clock @p now_ns; under the Milan profile, at every COUNTERS_NOTIFY_FOLDS-th
     /// end, notify each stream descriptor whose counters changed since it was last told (GET_COUNTERS).
     /// The first call starts the first interval. end_cycle() calls it.
+    /// The counters' fold when due, the CRF media clock, then the clock domain's lock, in that order.
+    void follow_media_clock(int64_t now_ns);
     void poll_counters(int64_t now_ns);
     /// End the observation interval of every stream's counters, and at every
     /// COUNTERS_NOTIFY_FOLDS-th one notify those that changed.
@@ -1428,6 +1454,14 @@ class AvbEntityKit
     /// The stream inputs and outputs whose counters changed since they were last notified.
     std::array<bool, MAX_ENTITY_STREAMS> input_counters_changed_{};
     std::array<bool, MAX_ENTITY_STREAMS> output_counters_changed_{};
+    /// AVB_INTERFACE 0's and each CLOCK_DOMAIN's counters (Milan v1.3 5.3.6.3, 5.3.11.2), kept for the
+    /// life of the kit, and whether each changed since its last notification.
+    AvbInterfaceCounters interface_counters_{};
+    std::array<ClockDomainCounters, AvbEntityHost::MAX_CLOCK_DOMAINS> domain_counters_{};
+    bool interface_counters_changed_{false};
+    std::array<bool, AvbEntityHost::MAX_CLOCK_DOMAINS> domain_counters_changed_{};
+    /// The CLOCK_DOMAINs whose lock the entity reports (notify_clock_domain_locked).
+    std::array<bool, AvbEntityHost::MAX_CLOCK_DOMAINS> domain_lock_reported_{};
     /// Each stream input as tell_changed_input_info() last found it; unset before its first look.
     std::array<std::optional<atdecc::aem::AemStreamInfoPayload>, MAX_ENTITY_STREAMS> input_info_told_{};
     /// Each stream output as tell_changed_output_info() last found it; unset before its first look.
