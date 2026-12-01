@@ -2687,7 +2687,10 @@ void AvbEntityKit::tell_changed_stream_info()
 
 void AvbEntityKit::tell_changed_input_info()
 {
-    if (listener_ == nullptr || !host_.components().acmp_is_milan()) {
+    // Milan v1.3 Table 5.20 names what of a stream input is told. IEEE 1722.1-2021 7.5.2 asks it of
+    // any entity, as for the outputs below: a connection made or lost, or an input stopped, changes
+    // what GET_STREAM_INFO answers, in the normal operation of the entity.
+    if (listener_ == nullptr) {
         return;
     }
     for (auto const& spec : listener_specs_) {
@@ -3019,64 +3022,6 @@ auto AvbEntityKit::start_control(net::MessageReactor& reactor, TimePoint const n
     return start_declarations(reactor, now);
 }
 
-void AvbEntityKit::log_to_control_plane()
-{
-    gate_.set_logger(host_.ctl_log());
-    if (listener_ != nullptr) {
-        listener_->set_logger(host_.ctl_log());
-    }
-}
-
-void AvbEntityKit::follow_configured_grandmaster()
-{
-    if (config_.gptp_grandmaster_source == "ptp4l") {
-        // Each ptp4l is asked for its port on the interface too: its link delay and asCapable are what
-        // GET_AVB_INFO reports (AvbEntityHost::on_ptp4l_state).
-        host_.follow_ptp4l_grandmaster(ptpclient::PtpManagementConfig{
-            .uds_address = config_.gptp_ptp4l_uds, .domain = config_.gptp_ptp4l_domain, .port_interface = config_.interface_name});
-        follow_interface_1_ptp4l();
-        return;
-    }
-    if (config_.gptp_grandmaster_source != "announces") {
-        host_.ctl_log().warning("gptp.grandmaster_source: not ptp4l or announces; the Announces name the grandmaster");
-    }
-}
-
-void AvbEntityKit::spread_stream_frames(bool const kicked_elsewhere)
-{
-    // Milan v1.3 4.3.4, under either profile: each stream, and the SR class, shaped. The frames wait
-    // for their departures in a hold the kick sends from, so a kick off the media tick must run.
-    bool const wanted = config_.stream_shaping != "none";
-    if (wanted && config_.stream_shaping != "spread") {
-        host_.ctl_log().warning("stream.shaping: not spread or none; the stream frames are spread");
-    }
-    if (wanted && !kicked_elsewhere) {
-        host_.ctl_log().warning("stream.shaping: no TX kick off the media tick (stream_tx.kicker); frames go back to back");
-    }
-    auto const window_ns = TalkerStreams::CLASS_A_INTERVAL_NS * static_cast<int64_t>(std::max<size_t>(1, config_.packets_per_wake));
-    talker_->set_tx_spreading(wanted && kicked_elsewhere ? window_ns : 0);
-}
-
-void AvbEntityKit::follow_interface_1_ptp4l()
-{
-    // Interface 1 is its own gPTP end station (Milan v1.3 8.3.4): its own ptp4l names its grandmaster.
-    if (config_.further_interfaces.empty() || config_.gptp_ptp4l_uds_1.empty()) {
-        return;
-    }
-    host_.follow_ptp4l_grandmaster(
-        ptpclient::PtpManagementConfig{
-            .uds_address = interface_1_ptp4l_uds(),
-            .domain = config_.gptp_ptp4l_domain,
-            .port_interface = config_.further_interfaces.front().name},
-        1);
-}
-
-auto AvbEntityKit::interface_1_ptp4l_uds() const -> std::string
-{
-    return config_.gptp_ptp4l_uds_1 == "auto" ? "/var/run/ptp4l-" + config_.further_interfaces.front().name
-                                              : config_.gptp_ptp4l_uds_1;
-}
-
 void AvbEntityKit::attach_control_plane(TimePoint const now)
 {                            // NOLINT(statusbar-block-statements) what follows the control plane's start, one step after another
     attach_transit_times();  // before the sinks restart: one that settles is asked for
@@ -3096,6 +3041,18 @@ void AvbEntityKit::attach_control_plane(TimePoint const now)
     restart_milan_sinks(now);
     restore_saved_state(now);
     follow_grandmaster();
+}
+
+void AvbEntityKit::follow_configured_grandmaster()
+{
+    if (config_.gptp_grandmaster_source == "ptp4l") {
+        host_.follow_ptp4l_grandmaster(
+            ptpclient::PtpManagementConfig{.uds_address = config_.gptp_ptp4l_uds, .domain = config_.gptp_ptp4l_domain});
+        return;
+    }
+    if (config_.gptp_grandmaster_source != "announces") {
+        host_.ctl_log().warning("gptp.grandmaster_source: not ptp4l or announces; the Announces name the grandmaster");
+    }
 }
 
 void AvbEntityKit::prepare_control_plane()

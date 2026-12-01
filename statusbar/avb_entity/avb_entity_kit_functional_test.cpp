@@ -4602,25 +4602,51 @@ TEST(avb_entity_kit_stream_info, each_change_of_a_milan_stream_input_is_told_onc
     EXPECT_EQ(watcher.notified.size(), told);
 }
 
-TEST(avb_entity_kit_stream_info, a_format_change_alone_is_not_told_as_stream_info_and_a_classic_listener_tells_none)
+TEST(avb_entity_kit_stream_info, a_format_change_alone_is_not_told_as_stream_info)
 {
-    {
-        KitPair pair{"milan13"};
-        auto const input = unmapped_aaf_input_of(pair);
-        StreamInfoWatcher watcher{pair.listener};
-        end_cycle(pair);
-        EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_SUCCESS);
-        end_cycle(pair);
-        EXPECT_TRUE(watcher.notified.empty());
-    }
-    // IEEE 1722.1 connection management: the end of a cycle compares nothing.
-    KitPair classic{"classic"};
-    StreamInfoWatcher watcher{classic.listener};
-    end_cycle(classic);
-    classic.bind();
-    classic.run(2 * ROUNDS_PER_SECOND);
-    end_cycle(classic);
+    KitPair pair{"milan13"};
+    auto const input = unmapped_aaf_input_of(pair);
+    StreamInfoWatcher watcher{pair.listener};
+    end_cycle(pair);
+    EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_SUCCESS);
+    end_cycle(pair);
     EXPECT_TRUE(watcher.notified.empty());
+}
+
+// IEEE 1722.1-2021 7.5.2: "An unsolicited notification is generated when the ATDECC Entity internally, either through
+// a front panel interface or its normal operation, updates an object in a similar way to one of the above commands",
+// SET_STREAM_INFO among them. A connection made or lost changes what GET_STREAM_INFO of the input answers.
+TEST(avb_entity_kit_stream_info, each_change_of_a_classic_stream_input_is_told_once_at_the_end_of_its_cycle)
+{
+    KitPair pair{"classic"};
+    auto const input = aaf_input_of(pair);
+    StreamInfoWatcher watcher{pair.listener};
+    end_cycle(pair);  // the first look only looks
+    end_cycle(pair);
+    EXPECT_TRUE(watcher.notified.empty());
+
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(watcher.notified.empty());  // nothing is told before the cycle ends
+    end_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 1U);
+    EXPECT_EQ(watcher.notified.back().descriptor_index.get(), input.index);
+    uint32_t const connected = watcher.last_flags();
+    EXPECT_TRUE((connected & info_flag::CONNECTED) != 0 && (connected & info_flag::STREAM_ID_VALID) != 0);
+    EXPECT_TRUE(watcher.notified.back().stream_id != Eui64{});
+    end_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 1U);  // told once
+
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
+    pair.run(ROUNDS_PER_SECOND);
+    end_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 2U);
+    EXPECT_EQ(watcher.last_flags() & info_flag::CONNECTED, 0U);
+    end_cycle(pair);
+    EXPECT_EQ(watcher.notified.size(), 2U);
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
 //

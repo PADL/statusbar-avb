@@ -1203,6 +1203,8 @@ class AvbEntityKit
     /// The talker's tu follows the grandmaster of this start's Announce handler, none at first, unless
     /// the host follows the gPTP stack's (notify_talker_of_transition).
     void follow_grandmaster();
+    /// The host takes the grandmaster from ptp4l, or from the Announces, as gptp_grandmaster_source says.
+    void follow_configured_grandmaster();
     /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.
     void attach_transit_times();
     /// A reader that sends through @p handlers' ATDECC handler and finds a talker's MAC in their discovery database.
