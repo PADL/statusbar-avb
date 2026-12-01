@@ -582,7 +582,6 @@ class MsrpParticipantT
     /// A LeaveAll sent now (Clause 10.7.5.8), suppress_leaveall() or not: our declarations re-declared in it,
     /// the peer asked to re-declare its own.
     void leave_all(TimePoint now);
-
     /// The link came back after it went away (IEEE 802.1Q 10.3): what the peer had declared is
     /// forgotten, each registration with its Leave to the observers (Flush!, 10.7.5.2), every
     /// declaration of ours goes out again (Re-declare!, 10.7.5.3), and with them a LeaveAll (the
