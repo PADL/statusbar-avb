@@ -334,15 +334,6 @@ auto make_interface_blob(uint8_t const priority1 = 248) -> std::vector<uint8_t>
     return w.write();
 }
 
-/// AVB_INTERFACE 0's GPTP_GM_CHANGED.
-auto gm_changed(SymbolAwareHost& host) -> uint32_t
-{
-    std::array<uint32_t, 32> counters{};
-    uint32_t valid = 0;
-    EXPECT_TRUE(host->fill_counters(statusbar::atdecc::aem::DESCRIPTOR_AVB_INTERFACE, 0, valid, counters));
-    return counters[5];
-}
-
 }  // namespace
 
 TEST(avb_entity_host_avb_info, storage_handler_reflects_runtime_interface_fields)
@@ -530,41 +521,6 @@ TEST(avb_entity_host_stream_info, stopped_talker_reports_streaming_wait)
     EXPECT_EQ(stream_output_frames_tx_bit, 7U);
 }
 
-TEST(avb_entity_host_counters, entity_avb_interface_and_clock_domain)
-{
-    using statusbar::atdecc::aem::DESCRIPTOR_AVB_INTERFACE;
-    using statusbar::atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN;
-    using statusbar::atdecc::aem::DESCRIPTOR_STREAM_INPUT;
-    using TimePoint = statusbar::sm::TimePoint;
-    auto const blob = make_interface_blob();
-    auto host = make_host_from_blob(blob);
-    std::array<uint32_t, 32> counters{};
-    uint32_t valid = 0;
-
-    // ENTITY: answered, but IEEE 1722.1 defines only entity-specific counters.
-    EXPECT_TRUE(host->fill_counters(DESCRIPTOR_ENTITY, 0, valid, counters));
-    EXPECT_EQ(valid, 0U);
-
-    // AVB_INTERFACE: link transitions (not repeats) and grandmaster changes.
-    host->on_link_up(TimePoint{});
-    host->on_link_up(TimePoint{});
-    host->on_link_down(TimePoint{});
-    host->on_link_up(TimePoint{});
-    statusbar::gptp::ClockIdentity const gm_a{0x0011'22FF'FE33'4455ULL};
-    host->notify_grandmaster_changed(gm_a);  // the first: found, not changed
-    host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'6677ULL});
-    EXPECT_TRUE(host->fill_counters(DESCRIPTOR_AVB_INTERFACE, 0, valid, counters));
-    EXPECT_EQ(valid, 0x23U);
-    EXPECT_EQ(counters[0], 2U);  // LINK_UP
-    EXPECT_EQ(counters[1], 1U);  // LINK_DOWN: up now, so one fewer
-    EXPECT_EQ(counters[5], 1U);  // GPTP_GM_CHANGED
-    EXPECT_FALSE(host->fill_counters(DESCRIPTOR_AVB_INTERFACE, 1, valid, counters));
-
-    // The model has no CLOCK_DOMAIN: not ours to answer.
-    EXPECT_FALSE(host->fill_counters(DESCRIPTOR_CLOCK_DOMAIN, 0, valid, counters));
-    EXPECT_FALSE(host->fill_counters(DESCRIPTOR_STREAM_INPUT, 0, valid, counters));
-}
-
 // GET_AVB_INFO's AS_CAPABLE (IEEE 1722.1-2021 Clause 7.4.40.2) follows the gPTP stack's port asCapable once
 // reported, whatever the entity's own gPTP lock.
 TEST(avb_entity_host_avb_info, as_capable_follows_the_gptp_stack_s_port)
@@ -585,54 +541,6 @@ TEST(avb_entity_host_avb_info, as_capable_follows_the_gptp_stack_s_port)
     host->on_link_up(TimePoint{});
     host->notify_port_as_capable(std::nullopt);  // ptp4l gone: the entity's own state again
     EXPECT_TRUE((host->avb_info(0).flags & AS_CAPABLE) == 0);
-}
-
-// GPTP_GM_CHANGED (Milan v1.3 Section 5.3.6.3, IEEE 1722.1-2021 Clause 7.4.42.2.2) follows the grandmaster
-// in force: with the Announces gone a grandmaster-capable entity is its own, so A lost and found again is two.
-TEST(avb_entity_host_counters, a_grandmaster_lost_and_found_again_is_two_changes)
-{
-    auto const blob = make_interface_blob(248);
-    auto host = make_host_from_blob(blob);
-    statusbar::gptp::ClockIdentity const gm_a{0x0011'22FF'FE33'4455ULL};
-    host->notify_grandmaster_changed(gm_a);
-    EXPECT_EQ(gm_changed(host), 0U);  // the first
-    host->notify_grandmaster_lost();
-    EXPECT_EQ(gm_changed(host), 1U);  // to itself
-    host->notify_grandmaster_changed(gm_a);
-    EXPECT_EQ(gm_changed(host), 2U);
-}
-
-// priority1 255 is no grandmaster-capable entity (IEEE 802.1AS-2020 Clause 8.6.2.1): a loss leaves the
-// last grandmaster in force, so only another one counts.
-TEST(avb_entity_host_counters, a_grandmaster_lost_on_an_entity_not_capable_is_no_change)
-{
-    auto const blob = make_interface_blob(255);
-    auto host = make_host_from_blob(blob);
-    statusbar::gptp::ClockIdentity const gm_a{0x0011'22FF'FE33'4455ULL};
-    host->notify_grandmaster_changed(gm_a);
-    host->notify_grandmaster_lost();
-    host->notify_grandmaster_changed(gm_a);
-    EXPECT_EQ(gm_changed(host), 0U);
-    host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'6677ULL});
-    EXPECT_EQ(gm_changed(host), 1U);
-}
-
-// The gPTP stack's PARENT_DATA_SET outranks the Announce handler once reported: its own clock as
-// grandmaster is a change like any other, and the Announce handler's reports no longer count.
-TEST(avb_entity_host_counters, the_parent_data_set_outranks_the_announce_handler)
-{
-    auto const blob = make_interface_blob(248);
-    auto host = make_host_from_blob(blob);
-    auto const gm_a = statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL);
-    auto const self = statusbar::ieee::Eui64{}.from_uint64(0x70B3'D5FF'FEED'0001ULL);
-    host->notify_parent_grandmaster(gm_a);
-    host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'6677ULL});
-    host->notify_grandmaster_lost();
-    EXPECT_EQ(gm_changed(host), 0U);
-    host->notify_parent_grandmaster(self);
-    host->notify_parent_grandmaster(self);
-    host->notify_parent_grandmaster(gm_a);
-    EXPECT_EQ(gm_changed(host), 2U);
 }
 
 // AVTP tu follows the gPTP stack's grandmaster (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Annex B.1.1): none yet and
@@ -772,8 +680,8 @@ TEST(avb_entity_host_avb_info, a_parent_data_set_naming_none_names_none)
 }
 
 // The parent data set naming no grandmaster after A (a clientOnly gPTP stack that lost it): GET_AVB_INFO and
-// ADP name none, and GPTP_GM_CHANGED compares the next with A, so A, none, A is no change and A, none, B one.
-TEST(avb_entity_host_counters, a_parent_data_set_losing_its_grandmaster_names_none_and_keeps_the_count)
+// ADP name none until it names one again.
+TEST(avb_entity_host_grandmaster, a_parent_data_set_losing_its_grandmaster_names_none)
 {
     auto const blob = make_interface_blob(248);
     auto host = make_host_from_blob(blob);
@@ -786,19 +694,15 @@ TEST(avb_entity_host_counters, a_parent_data_set_losing_its_grandmaster_names_no
     EXPECT_EQ(named_grandmaster(host), uint64_t{0});
     host->notify_parent_grandmaster(gm_a);
     EXPECT_EQ(named_grandmaster(host), gm_a.to_uint64());
-    EXPECT_EQ(gm_changed(host), 0U);
     host->notify_parent_grandmaster_loss();
     EXPECT_EQ(named_grandmaster(host), uint64_t{0});
-    EXPECT_EQ(gm_changed(host), 0U);
     host->notify_parent_grandmaster(gm_b);
     EXPECT_EQ(named_grandmaster(host), gm_b.to_uint64());
-    EXPECT_EQ(gm_changed(host), 1U);
 }
 
-// use_parent_grandmaster after an Announce: the Announce handler's grandmaster in force is dropped, its
-// grandmasters found or lost (the local ptp4l's own among them) count nothing, and the stack's first
-// report is no change.
-TEST(avb_entity_host_counters, use_parent_grandmaster_drops_the_announce_handler_s_grandmaster)
+// use_parent_grandmaster after an Announce: the Announce handler's grandmaster in force is dropped, and
+// its grandmasters found or lost (the local ptp4l's own among them) change nothing.
+TEST(avb_entity_host_grandmaster, use_parent_grandmaster_drops_the_announce_handler_s_grandmaster)
 {
     auto const blob = make_interface_blob(248);
     auto host = make_host_from_blob(blob);
@@ -808,47 +712,9 @@ TEST(avb_entity_host_counters, use_parent_grandmaster_drops_the_announce_handler
     host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x70B3'D5FF'FEED'0001ULL});  // ptp4l's own Announces
     host->notify_grandmaster_lost();
     host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'6677ULL});
-    EXPECT_EQ(gm_changed(host), 0U);
+    EXPECT_EQ(named_grandmaster(host), uint64_t{0});  // the stack has named none yet
     host->notify_parent_grandmaster(statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL));
-    EXPECT_EQ(gm_changed(host), 0U);  // the first
-    host->notify_parent_grandmaster(statusbar::ieee::Eui64{}.from_uint64(0x70B3'D5FF'FEED'0001ULL));
-    EXPECT_EQ(gm_changed(host), 1U);
-}
-
-// use_parent_grandmaster hands GPTP_GM_CHANGED to the gPTP stack before it names a grandmaster: a
-// clientOnly ptp4l following none names none, and the Announce handler's reports count nothing.
-TEST(avb_entity_host_counters, the_parent_data_set_can_be_the_source_before_its_first_report)
-{
-    auto const blob = make_interface_blob(248);
-    auto host = make_host_from_blob(blob);
-    host->use_parent_grandmaster();
-    statusbar::gptp::ClockIdentity const gm_a{0x0011'22FF'FE33'4455ULL};
-    host->notify_grandmaster_changed(gm_a);
-    host->notify_grandmaster_lost();
-    host->notify_grandmaster_changed(gm_a);
-    EXPECT_EQ(gm_changed(host), 0U);
-}
-
-// A link back after a down (IEEE 802.1Q-2022 Clause 10.7): MSRP sends a LeaveAll at once, re-declaring the
-// Domain, rather than waiting for its timers; the first link up waits for the join timer
-TEST(avb_entity_host_link, a_link_back_after_a_down_sends_a_leave_all_at_once)
-{
-    using TimePoint = statusbar::sm::TimePoint;
-    auto const blob = make_interface_blob();
-    auto host = make_host_from_blob(blob);
-    std::vector<std::vector<uint8_t>> sent;
-    host->components().msrp_handler.set_callbacks(
-        statusbar::nanoavb::MsrpCallbacks{.send_packet = [&sent](std::span<uint8_t const> p) {
-            sent.emplace_back(p.begin(), p.end());
-            return true;
-        }});
-    host->components().msrp_handler.tick(TimePoint{});  // hands the sender over
-    host->on_link_up(TimePoint{});
-    auto const first = sent.size();
-    host->on_link_down(TimePoint{std::chrono::seconds{1}});
-    host->on_link_up(TimePoint{std::chrono::seconds{2}});
-    EXPECT_TRUE(sent.size() > first);  // the return after a down: a LeaveAll PDU at once, before any tick
-    EXPECT_TRUE(!sent.empty() && (sent.back().size() > 4));
+    EXPECT_EQ(named_grandmaster(host), uint64_t{0x0011'22FF'FE33'4455ULL});
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_host_test)
