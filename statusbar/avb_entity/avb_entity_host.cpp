@@ -644,10 +644,6 @@ void AvbEntityHost::add_gptp_state(uint16_t const i, nanoavb::AvbInfo& info) con
 
 void AvbEntityHost::on_link_up(uint16_t const avb_interface, TimePoint const time)
 {
-    if (!supervisor_ctx_.link_up) {
-        ++link_up_count_;
-        (void)components_.aem_handler.notify_counters_changed(atdecc::aem::DESCRIPTOR_AVB_INTERFACE, 0);
-    }
     supervisor_ctx_.link_up = true;
     supervisor_.handle_event(supervisor_ctx_, nanoavb::supervisor_sm::Def::Event::LinkUp, time);
     refresh_avb_info();
@@ -655,10 +651,6 @@ void AvbEntityHost::on_link_up(uint16_t const avb_interface, TimePoint const tim
 
 void AvbEntityHost::on_link_down(uint16_t const avb_interface, TimePoint const time)
 {
-    if (supervisor_ctx_.link_up) {
-        ++link_down_count_;
-        (void)components_.aem_handler.notify_counters_changed(atdecc::aem::DESCRIPTOR_AVB_INTERFACE, 0);
-    }
     supervisor_ctx_.link_up = false;
     adp_owed_ = false;  // the next Link Up asks again
     supervisor_.handle_event(supervisor_ctx_, nanoavb::supervisor_sm::Def::Event::LinkDown, time);
@@ -804,7 +796,7 @@ void AvbEntityHost::follow_parent_grandmaster(ieee::Eui64 const& grandmaster, bo
 
 void AvbEntityHost::notify_parent_grandmaster_loss()
 {
-    record_parent_report(true, false);  // the one in force stays, for GPTP_GM_CHANGED's next comparison
+    record_parent_report(true, false);  // the one in force stays, for the next comparison
     refresh_avb_info();
     notify_grandmaster_transition(GrandmasterTransition::lost);  // uncertain until one is named
 }
@@ -835,13 +827,7 @@ void AvbEntityHost::notify_grandmaster_transition(GrandmasterTransition const tr
 
 void AvbEntityHost::notify_grandmaster_in_force(ieee::Eui64 const& grandmaster)
 {
-    bool const changed = grandmaster_in_force_.has_value() && grandmaster != *grandmaster_in_force_;
     grandmaster_in_force_ = grandmaster;
-    if (!changed) {
-        return;
-    }
-    ++gm_changed_count_;
-    (void)components_.aem_handler.notify_counters_changed(atdecc::aem::DESCRIPTOR_AVB_INTERFACE, 0);
 }
 
 auto AvbEntityHost::reported_grandmaster() const -> ieee::Eui64
@@ -899,114 +885,6 @@ auto AvbEntityHost::grandmaster_capable() const -> bool
 {
     atdecc::aem::DescriptorAvbInterface desc{};
     return interface_zero(desc) && static_cast<uint8_t>(desc.priority1) != 255;
-}
-
-void AvbEntityHost::notify_media_clock_locked(bool const locked)
-{
-    if (!clock_domain_locks_[0].entity_driven) {
-        count_clock_domain_lock(0, locked);
-    }
-    refresh_avb_info();  // asCapable follows the gPTP lock
-}
-
-void AvbEntityHost::count_clock_domain_lock(uint16_t const index, bool const locked)
-{
-    auto& domain = clock_domain_locks_[index];
-    if (locked == domain.locked) {
-        return;
-    }
-    domain.locked = locked;
-    ++(locked ? domain.locked_count : domain.unlocked_count);
-    (void)components_.aem_handler.notify_counters_changed(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, index);
-}
-
-auto AvbEntityHost::has_clock_domain(uint16_t const index) const noexcept -> bool
-{
-    auto const* store = descriptor_storage();
-    bool const exists =
-        store != nullptr ? store->get_descriptor(0, atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, index).has_value() : index == 0;
-    return exists && index < MAX_CLOCK_DOMAINS;
-}
-
-auto AvbEntityHost::notify_clock_domain_locked(uint16_t const index, bool const locked) -> bool
-{
-    if (!has_clock_domain(index)) {
-        return false;
-    }
-    clock_domain_locks_[index].entity_driven = true;
-    count_clock_domain_lock(index, locked);
-    return true;
-}
-
-auto AvbEntityHost::release_clock_domain_lock(uint16_t const index) -> bool
-{
-    if (!has_clock_domain(index)) {
-        return false;
-    }
-    if (clock_domain_locks_[index].entity_driven) {
-        hand_back_clock_domain(index);
-    }
-    return true;
-}
-
-void AvbEntityHost::hand_back_clock_domain(uint16_t const index)
-{
-    auto& domain = clock_domain_locks_[index];
-    if (index == 0) {
-        domain.entity_driven = false;
-        count_clock_domain_lock(0, gptp_locked());
-        return;
-    }
-    bool const was_locked = domain.locked;
-    count_clock_domain_lock(index, false);  // a released domain is unlocked: its next lock counts
-    domain.entity_driven = false;
-    if (!was_locked) {
-        (void)components_.aem_handler.notify_counters_changed(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, index);
-    }
-}
-
-auto AvbEntityHost::fill_counters(
-    uint16_t const descriptor_type, uint16_t const descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) const
-    -> bool
-{
-    using namespace atdecc::aem;
-    // On the legacy (parsed-model) path there is no blob to check against:
-    // the one ENTITY, AVB_INTERFACE and CLOCK_DOMAIN every model has.
-    auto const exists = [this, descriptor_type, descriptor_index] {
-        auto const* store = descriptor_storage();
-        return store != nullptr ? store->get_descriptor(0, descriptor_type, descriptor_index).has_value() : descriptor_index == 0;
-    };
-    // Bit value (1 << i) flags counters[i] (bit 31 - i in IEEE 1722.1's numbering).
-    switch (descriptor_type) {
-        case DESCRIPTOR_ENTITY:
-            return descriptor_index == 0;  // only ENTITY_SPECIFIC_1..8 are defined: none valid
-        case DESCRIPTOR_AVB_INTERFACE:
-            if (!exists()) {
-                return false;
-            }
-            if (descriptor_index != 0) {
-                return true;  // the host accounts for interface 0, the one it runs on
-            }
-            valid |= 0x00000001U | 0x00000002U | 0x00000020U;  // LINK_UP, LINK_DOWN, GPTP_GM_CHANGED
-            counters[0] = link_up_count_;
-            counters[1] = link_down_count_;
-            counters[5] = gm_changed_count_;
-            return true;
-        case DESCRIPTOR_CLOCK_DOMAIN:
-            if (!exists()) {
-                return false;
-            }
-            if (descriptor_index >= MAX_CLOCK_DOMAINS ||
-                (descriptor_index != 0 && !clock_domain_locks_[descriptor_index].entity_driven)) {
-                return true;  // domain 0 follows gPTP; another is accounted for once the entity drives it
-            }
-            valid |= 0x00000001U | 0x00000002U;  // LOCKED, UNLOCKED
-            counters[0] = clock_domain_locks_[descriptor_index].locked_count;
-            counters[1] = clock_domain_locks_[descriptor_index].unlocked_count;
-            return true;
-        default:
-            return false;
-    }
 }
 
 void AvbEntityHost::on_timeout(TimePoint const time)
@@ -1129,11 +1007,11 @@ void AvbEntityHost::wire_gptp_callbacks(uint16_t const i)
     gptp_ctx_.callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     gptp_ctx_.callbacks.start_servo = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     gptp_ctx_.callbacks.report_locked = [this](auto& /*ctx*/, TimePoint time) -> void {
-        notify_media_clock_locked(true);
+        refresh_avb_info();  // asCapable follows the gPTP lock
         supervisor_.handle_event(supervisor_ctx_, nanoavb::supervisor_sm::Def::Event::GptpLocked, time);
     };
     gptp_ctx_.callbacks.report_unlocked = [this](auto& /*ctx*/, TimePoint time) -> void {
-        notify_media_clock_locked(false);
+        refresh_avb_info();  // asCapable follows the gPTP lock
         supervisor_.handle_event(supervisor_ctx_, nanoavb::supervisor_sm::Def::Event::GptpLost, time);
     };
 }

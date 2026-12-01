@@ -140,13 +140,17 @@ Everything not listed here is the same under both.
 
 Milan v1.3 5.4.2.25 asks GET_COUNTERS "for each AVB Interface, Clock
 Domain, Stream Input and Stream Output". The kit counts AVB_INTERFACE 0
-and CLOCK_DOMAIN 0 (`AvbInterfaceCounters`, `ClockDomainCounters`); an
-index the model does not have answers NO_SUCH_DESCRIPTOR.
+and CLOCK_DOMAIN 0 (`AvbInterfaceCounters`, `ClockDomainCounters`), and
+CLOCK_DOMAINs 1 to 3 while the entity reports their lock
+(`notify_clock_domain_locked`, which takes domain 0 from the media clock
+too, until `release_clock_domain_lock`). The ENTITY, another AVB_INTERFACE
+and an unreported domain answer with no counter valid; an index the model
+does not have answers NO_SUCH_DESCRIPTOR.
 
 | Counter | Counted when |
 |---|---|
 | LINK_UP, LINK_DOWN | the Link Up or Link Down the kit is given changes the link's state; a repeat is not counted, and a stop counts the link down, so LINK_UP is LINK_DOWN or one more at any time (5.3.6.3) |
-| GPTP_GM_CHANGED | a grandmaster comes into force: the first, or another than the last. The Announces stopping, or ptp4l following none, changes no grandmaster |
+| GPTP_GM_CHANGED | a grandmaster comes into force: the first, or another than the last. The Announces stopping, or ptp4l following none, changes no grandmaster. Under `AvbEntityHost::use_parent_grandmaster` the integrator's reports count instead, this entity's own clock among them |
 | LOCKED, UNLOCKED | at the end of a cycle, when the media clock's state changed since the last one. What locked means is the entity's (5.3.11.2): with the CRF input as the clock source in force, that input is locked on its stream; otherwise a grandmaster is in force, the gPTP time the media clock is made on |
 
 The optional FRAMES_TX, FRAMES_RX and RX_CRC_ERROR of Table 5.11 are not
