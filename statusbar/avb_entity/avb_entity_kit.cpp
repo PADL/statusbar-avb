@@ -215,6 +215,7 @@ void AvbEntityKit::configure_talker_streams()
 
 void AvbEntityKit::notify_talker_of_transition(GrandmasterTransition const transition) noexcept
 {
+    count_grandmaster(transition == GrandmasterTransition::changed || transition == GrandmasterTransition::own);
     switch (transition) {  // NOLINT(statusbar-block-statements) one case per transition
         case GrandmasterTransition::changed:
             talker_->notify_grandmaster_changed(gate_.told_time());  // the reactor cycle's instant, as the loop told it
@@ -235,8 +236,10 @@ void AvbEntityKit::follow_grandmaster()
     // AVTP tu (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2) from the Announce
     // handler's own observer, which an integrator's GptpAnnounceCallbacks do not replace.
     auto& announces = host_.net_handlers()->gptp_handler();
-    announces.set_on_grandmaster_changed(
-        [this, &announces](int64_t) { notify_talker_of_grandmaster(announces.has_grandmaster()); });
+    announces.set_on_grandmaster_changed([this, &announces](int64_t) {
+        notify_talker_of_grandmaster(announces.has_grandmaster());
+        count_grandmaster(announces.has_grandmaster() && !host_.follows_parent_grandmaster());
+    });
     notify_talker_of_grandmaster(announces.has_grandmaster());
 }
 
@@ -2032,6 +2035,107 @@ void AvbEntityKit::tell_cycle_time(int64_t const now_ns, RawTimePoint const raw_
     gate_.tell_time(raw_now);
 }
 
+void AvbEntityKit::count_link(bool const up) noexcept
+{
+    bool const counted = up ? interface_counters_.link_went_up() : interface_counters_.link_went_down();
+    interface_counters_changed_ = interface_counters_changed_ || counted;
+}
+
+void AvbEntityKit::count_grandmaster(bool const in_force) noexcept
+{
+    // "Number of gPTP GM changes" (Milan v1.3 Table 5.1): a grandmaster that comes into force,
+    // another or the first. Its loss alone changes no grandmaster.
+    if (in_force) {
+        interface_counters_.grandmaster_changed();
+        interface_counters_changed_ = true;
+    }
+}
+
+auto AvbEntityKit::followed_input() const -> std::optional<uint16_t>
+{
+    auto const active = active_clock_source();
+    if (crf_clock_source_index_.has_value() && active == *crf_clock_source_index_) {
+        return crf_recovery_input();
+    }
+    return am824_clock_source_ && active == am824_clock_source_->source ? std::optional{am824_clock_source_->input} : std::nullopt;
+}
+
+auto AvbEntityKit::media_clock_locked() const -> bool
+{
+    bool const input_in_force = (crf_clock_source_index_.has_value() && active_clock_source() == *crf_clock_source_index_) ||
+        (am824_clock_source_ && active_clock_source() == am824_clock_source_->source);
+    if (input_in_force) {
+        auto const input = followed_input();
+        auto const* const slot = input.has_value() && listener_ != nullptr ? listener_->slot_for(*input) : nullptr;
+        return slot != nullptr && slot->counters.is_locked.load(std::memory_order_acquire);
+    }
+    auto const* const handlers = host_.net_handlers();
+    return handlers != nullptr && handlers->gptp_handler().has_grandmaster();
+}
+
+void AvbEntityKit::count_media_clock()
+{
+    if (!domain_lock_reported_[0]) {
+        count_clock_domain(0, media_clock_locked());
+    }
+}
+
+void AvbEntityKit::count_clock_domain(uint16_t const index, bool const locked) noexcept
+{
+    domain_counters_changed_[index] = domain_counters_[index].follow(locked) || domain_counters_changed_[index];
+}
+
+auto AvbEntityKit::has_counted_clock_domain(uint16_t const index) const -> bool
+{
+    return index < AvbEntityHost::MAX_CLOCK_DOMAINS &&
+        storage_handler_.storage().get_descriptor(0, atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, index).has_value();
+}
+
+auto AvbEntityKit::notify_clock_domain_locked(uint16_t const index, bool const locked) -> bool
+{
+    if (!has_counted_clock_domain(index)) {
+        return false;
+    }
+    domain_lock_reported_[index] = true;
+    count_clock_domain(index, locked);
+    return true;
+}
+
+auto AvbEntityKit::release_clock_domain_lock(uint16_t const index) -> bool
+{
+    if (!has_counted_clock_domain(index)) {
+        return false;
+    }
+    // Domain 0 follows the media clock again from the next cycle's end; another is unlocked, its next lock counted.
+    if (std::exchange(domain_lock_reported_[index], false) && index != 0) {
+        count_clock_domain(index, false);
+        domain_counters_changed_[index] = true;  // its counters leave the answer
+    }
+    return true;
+}
+
+auto AvbEntityKit::fill_entity_counters(
+    uint16_t const descriptor_type, uint16_t const descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) const
+    -> bool
+{
+    // AVB_INTERFACE 0 is counted, and the clock domains: 0, and another while the entity reports its lock.
+    if (descriptor_type == atdecc::aem::DESCRIPTOR_ENTITY) {
+        return descriptor_index == 0;  // only ENTITY_SPECIFIC_1..8 are defined: none valid
+    }
+    if (!storage_handler_.storage().get_descriptor(0, descriptor_type, descriptor_index).has_value()) {
+        return false;
+    }
+    if (descriptor_type == atdecc::aem::DESCRIPTOR_AVB_INTERFACE && descriptor_index == 0) {
+        interface_counters_.fill(valid, counters);
+    }
+    bool const domain =
+        descriptor_type == atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN && descriptor_index < AvbEntityHost::MAX_CLOCK_DOMAINS;
+    if (domain && (descriptor_index == 0 || domain_lock_reported_[descriptor_index])) {
+        domain_counters_[descriptor_index].fill(valid, counters);
+    }
+    return descriptor_type == atdecc::aem::DESCRIPTOR_AVB_INTERFACE || descriptor_type == atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN;
+}
+
 auto AvbEntityKit::raw_at(int64_t const now_ns) const noexcept -> RawTimePoint
 {
     auto const told = gate_.told_time();
@@ -2059,13 +2163,19 @@ auto AvbEntityKit::poll_timeout_ms(int const max_ms, int64_t const now_ns) const
 
 void AvbEntityKit::end_cycle(int64_t const now_ns)
 {  // NOLINT(statusbar-block-statements) the cycle's end, one step after another
-    poll_counters(now_ns);
-    follow_crf_media_clock();  // after the fold: an interruption it counted is followed in this cycle
+    follow_media_clock(now_ns);
     run_held_work(now_ns);
     follow_talker_holds(raw_at(now_ns));
     on_admission_timer(raw_at(now_ns));
     tell_changed_stream_info();
     save_talker_advertises(now_ns);
+}
+
+void AvbEntityKit::follow_media_clock(int64_t const now_ns)
+{
+    poll_counters(now_ns);
+    follow_crf_media_clock();  // after the fold: an interruption it counted is followed in this cycle
+    count_media_clock();       // after it too: a CRF input that lost its lock in the fold is unlocked here
 }
 
 void AvbEntityKit::poll_counters(int64_t const now_ns)
@@ -2140,6 +2250,20 @@ void AvbEntityKit::notify_changed_counters()
     for (auto const& spec : listener_specs_) {
         if (take_counters_change(input_counters_changed_, spec.index)) {
             (void)aem.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, spec.index);
+        }
+    }
+    notify_entity_counters();
+}
+
+void AvbEntityKit::notify_entity_counters()
+{
+    auto& aem = host_.components().aem_handler;
+    if (std::exchange(interface_counters_changed_, false) && milan_profile()) {
+        (void)aem.notify_counters_changed(atdecc::aem::DESCRIPTOR_AVB_INTERFACE, 0);
+    }
+    for (uint16_t index = 0; index < AvbEntityHost::MAX_CLOCK_DOMAINS; ++index) {
+        if (std::exchange(domain_counters_changed_[index], false) && milan_profile()) {
+            (void)aem.notify_counters_changed(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, index);
         }
     }
 }
@@ -2261,7 +2385,7 @@ void AvbEntityKit::wire_stream_callbacks()
 
 void AvbEntityKit::wire_aecp_queries()
 {
-    // GET_COUNTERS: the streams' (ENTITY, AVB_INTERFACE, CLOCK_DOMAIN from the host); GET_STREAM_INFO:
+    // GET_COUNTERS: the streams', the entity's, the AVB interface's and the clock domains'; GET_STREAM_INFO:
     // a talker stream's identity (a Milan listener checks it), a listener sink's binding.
     host_.components().aem_handler.set_get_counters(
         [this](uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
@@ -2282,7 +2406,8 @@ void AvbEntityKit::wire_aecp_queries()
                 return milan_profile() ? listener_->fill_interval_stream_input_counters(descriptor_index, valid, counters)
                                        : listener_->fill_stream_input_counters(descriptor_index, valid, counters);
             }
-            return host_.fill_counters(descriptor_type, descriptor_index, valid, counters);
+            // Milan v1.3 5.4.2.25: "for each AVB Interface, Clock Domain, Stream Input and Stream Output".
+            return fill_entity_counters(descriptor_type, descriptor_index, valid, counters);
         });
     host_.components().aem_handler.set_get_stream_info(
         [this](uint16_t descriptor_type, uint16_t descriptor_index, atdecc::aem::AemStreamInfoPayload& out) -> bool {
@@ -2991,6 +3116,7 @@ void AvbEntityKit::on_link_up(TimePoint const time)
         maap_.port_operational(time);    // a repeat Link Up would restart the probe sequence
         host_.hold_adp(!maap_.ready());  // the first ENTITY_AVAILABLE once the block is defended
     }
+    count_link(true);
     host_.on_link_up(time);
 }
 
