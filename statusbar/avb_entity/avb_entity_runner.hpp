@@ -206,6 +206,30 @@ inline void add_atdecc_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCon
     add_local_atdecc_arg_specs(specs, entity);
 }
 
+/// Where the gPTP grandmaster the entity reports comes from.
+inline void add_gptp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
+{
+    specs.add<std::string>(
+        "gptp.grandmaster_source",
+        "Where the gPTP grandmaster in ADP, GET_AVB_INFO and AS_PATH comes from: 'ptp4l' asks ptp4l over "
+        "its management socket which grandmaster it follows (IEEE 1722.1-2021 6.2.2.16, the primary PTP instance's); "
+        "'announces' takes the one the gPTP Announces on the wire name, including those of other domains and of this "
+        "host's own ptp4l.",
+        entity.gptp_grandmaster_source,
+        [&entity](auto v) { entity.gptp_grandmaster_source = std::string{v}; });
+    specs.add<std::string>(
+        "gptp.ptp4l_uds",
+        "ptp4l's management socket (its uds_address; the read-only uds_ro_address works too, polled every 2 s). "
+        "Default /var/run/ptp4l.",
+        entity.gptp_ptp4l_uds,
+        [&entity](auto v) { entity.gptp_ptp4l_uds = std::string{v}; });
+    specs.add<uint8_t>(
+        "gptp.ptp4l_domain",
+        "ptp4l's domainNumber: it answers management only in its own domain. Default 0.",
+        entity.gptp_ptp4l_domain,
+        [&entity](auto v) { entity.gptp_ptp4l_domain = v; });
+}
+
 /// What a Milan model reports of itself.
 inline void add_milan_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
 {
