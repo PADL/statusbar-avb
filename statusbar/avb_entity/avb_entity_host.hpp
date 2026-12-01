@@ -193,23 +193,23 @@ class AvbEntityHost
     /// Whether a Link Up has left the first ENTITY_AVAILABLE held for release_adp().
     [[nodiscard]] auto adp_owed() const noexcept -> bool { return adp_owed_; }
 
-    /// gPTP grandmaster @p grandmaster found by the Announce handler: the grandmaster in force for
-    /// GPTP_GM_CHANGED (IEEE 1722.1-2021 Clause 7.4.42.2.2) until notify_parent_grandmaster is told. Reactor thread.
+    /// gPTP grandmaster @p grandmaster found by the Announce handler: the grandmaster in force until
+    /// notify_parent_grandmaster is told. Reactor thread.
     void notify_grandmaster_changed(gptp::ClockIdentity const& grandmaster);
     /// The grandmaster was lost (no Announce within the receipt timeout): a grandmaster-capable
     /// entity is its own grandmaster in force from now; GET_AVB_INFO and ADP name none on one that
     /// is not. Reactor thread.
     void notify_grandmaster_lost();
     /// The gPTP stack's PARENT_DATA_SET grandmasterIdentity, another clock than its own: from the first
-    /// call, GPTP_GM_CHANGED follows these instead of the Announce handler. Reactor thread.
+    /// call, the grandmaster in force follows these instead of the Announce handler. Reactor thread.
     void notify_parent_grandmaster(ieee::Eui64 const& grandmaster);
     /// As notify_parent_grandmaster, for a stack naming its own clock @p grandmaster: this entity is the
     /// grandmaster (the integrator knows; a boundary clock's identity need not be this NIC's). Reactor thread.
     void notify_own_grandmaster(ieee::Eui64 const& grandmaster);
     /// The gPTP stack's PARENT_DATA_SET names no grandmaster now (a clientOnly stack naming its own
-    /// clock): GET_AVB_INFO and ADP name none, and GPTP_GM_CHANGED compares the next with the last named.
+    /// clock): GET_AVB_INFO and ADP name none, and the next is compared with the last named.
     void notify_parent_grandmaster_loss();
-    /// GPTP_GM_CHANGED follows notify_parent_grandmaster alone from now, before its first report too, and
+    /// The grandmaster in force follows notify_parent_grandmaster alone from now, before its first report too, and
     /// even if none ever comes: a gPTP stack that never answers leaves it unchanged. The first call drops
     /// the Announce handler's grandmaster, so the stack's first report is no change.
     void use_parent_grandmaster();
@@ -228,25 +228,11 @@ class AvbEntityHost
     /// v1.2 Table 5.22). Reactor thread.
     void notify_as_path_changed();
 
-    /// The most CLOCK_DOMAINs whose LOCKED/UNLOCKED counters the host keeps.
+    /// The most CLOCK_DOMAINs whose LOCKED/UNLOCKED counters the kit keeps (AvbEntityKit::notify_clock_domain_locked).
     static constexpr uint16_t MAX_CLOCK_DOMAINS = 4;
-    /// CLOCK_DOMAIN @p index locked or unlocked: a transition counts LOCKED or UNLOCKED (IEEE 1722.1-2021
-    /// Clause 7.4.42.2.3) and is notified. From its first call for domain 0, domain 0 no longer follows
-    /// gPTP. False for a domain the model lacks or past MAX_CLOCK_DOMAINS. Reactor thread.
-    [[nodiscard]] auto notify_clock_domain_locked(uint16_t index, bool locked) -> bool;
-    /// The entity stops reporting CLOCK_DOMAIN @p index: domain 0 follows gPTP again (a difference
-    /// counts as a transition); another counts UNLOCKED if locked, then reports no counters until
-    /// noted again. False as notify_clock_domain_locked. Reactor thread.
-    [[nodiscard]] auto release_clock_domain_lock(uint16_t index) -> bool;
 
     /// The clock identity AVB_INTERFACE 0 reports, once known.
     [[nodiscard]] auto own_clock_identity() const noexcept -> std::optional<ieee::Eui64> const& { return own_clock_identity_; }
-
-    /// GET_COUNTERS for ENTITY, AVB_INTERFACE and CLOCK_DOMAIN descriptors (IEEE
-    /// 1722.1-2021 Clause 7.4.42); see docs/AVB_ENTITY_KIT.md. False for any other
-    /// descriptor or one the model lacks. Reactor thread.
-    [[nodiscard]] auto fill_counters(
-        uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) const -> bool;
 
     // --- State queries ---------------------------------------------------------
     [[nodiscard]] auto is_ready() const noexcept -> bool;
@@ -491,8 +477,7 @@ class AvbEntityHost
     [[nodiscard]] auto interface_runtime(uint16_t index, std::optional<ieee::Eui48> const& mac) const
         -> nanoavb::AvbInterfaceRuntime;
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
-    /// @p grandmaster is in force: GPTP_GM_CHANGED counts it when another one was in force (the
-    /// first is no change).
+    /// @p grandmaster is in force.
     void notify_grandmaster_in_force(ieee::Eui64 const& grandmaster);
     /// The gPTP stack names @p grandmaster, this entity's own clock when @p own.
     void follow_parent_grandmaster(ieee::Eui64 const& grandmaster, bool own);
@@ -602,31 +587,10 @@ class AvbEntityHost
     };
     std::vector<MirroredInterface> mirrored_{};
     nanoavb::AvbInfo last_avb_info_{};  ///< what the last notification carried
-    /// The gPTP lock state changed: CLOCK_DOMAIN 0's lock unless the entity drives it, and asCapable.
-    void notify_media_clock_locked(bool locked);
-    /// Count CLOCK_DOMAIN @p index's transition to @p locked, if one, and notify it.
-    void count_clock_domain_lock(uint16_t index, bool locked);
-    /// Return entity-driven CLOCK_DOMAIN @p index's lock to gPTP (domain 0) or to unlocked.
-    void hand_back_clock_domain(uint16_t index);
-    /// CLOCK_DOMAIN @p index is in the model and within MAX_CLOCK_DOMAINS.
-    [[nodiscard]] auto has_clock_domain(uint16_t index) const noexcept -> bool;
     /// The clock identity AVB_INTERFACE 0 reports (apply_interface_runtime).
     std::optional<ieee::Eui64> own_clock_identity_{};
 
-    // GET_COUNTERS state (fill_counters): 32-bit counters that wrap.
-    uint32_t link_up_count_{0};
-    uint32_t link_down_count_{0};
-    uint32_t gm_changed_count_{0};
-    /// One CLOCK_DOMAIN's lock and its LOCKED/UNLOCKED counts.
-    struct ClockDomainLock
-    {
-        uint32_t locked_count{0};
-        uint32_t unlocked_count{0};
-        bool locked{false};
-        bool entity_driven{false};  ///< notify_clock_domain_locked was called: gPTP no longer drives it
-    };
-    std::array<ClockDomainLock, MAX_CLOCK_DOMAINS> clock_domain_locks_{};
-    std::optional<ieee::Eui64> grandmaster_in_force_{};   ///< for GPTP_GM_CHANGED; none before the first
+    std::optional<ieee::Eui64> grandmaster_in_force_{};   ///< none before the first
     std::optional<ieee::Eui64> announced_grandmaster_{};  ///< the Announces' while one is known (notify_grandmaster_*)
     bool grandmaster_from_parent_{false};                 ///< notify_parent_grandmaster has been told
     bool parent_names_none_{false};  ///< notify_parent_grandmaster_loss, until the next notify_parent_grandmaster

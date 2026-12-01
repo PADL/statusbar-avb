@@ -465,15 +465,13 @@ the MSB, notified with the other counters at most once a second. Classic (IEEE 1
 7.4.42.2.5): STREAM_START and STREAM_STOP as Milan's, then the running totals
 of mr toggles (bit 3), tu PDUs (bit 4) and PDUs (FRAMES_TX, bit 7).
 
-The host accounts for ENTITY (no counters beyond ENTITY_SPECIFIC, so none
-valid), AVB_INTERFACE 0 (LINK_UP, LINK_DOWN, GPTP_GM_CHANGED: each change of the
-grandmaster in force after the first) and the
-CLOCK_DOMAINs (LOCKED, UNLOCKED: each transition once, notified). CLOCK_DOMAIN
-0 follows the gPTP lock until the entity reports its lock with
-`notify_clock_domain_locked`, and again after `release_clock_domain_lock(0)`;
-the others, up to four, count once the entity reports them and stop at their
-release. Other interfaces and domains the model has answer with none
-valid. Only configuration 0 is served.
+The kit answers for ENTITY (no counters beyond ENTITY_SPECIFIC, so none
+valid), AVB_INTERFACE 0 and the CLOCK_DOMAINs (docs/ENTITY_CONSTRUCTION_KIT.md,
+"AVB interface and clock domain counters"). CLOCK_DOMAIN 0 follows the media
+clock until the entity reports its lock with `notify_clock_domain_locked`, and
+again after `release_clock_domain_lock(0)`; the others, up to four, count once
+the entity reports them and stop at their release. Other interfaces and
+domains the model has answer with none valid. Only configuration 0 is served.
 
 The grandmaster in force is the gPTP stack's PARENT_DATA_SET
 grandmasterIdentity, its own clock while it is grandmaster, once the
