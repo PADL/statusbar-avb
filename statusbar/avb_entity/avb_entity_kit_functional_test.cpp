@@ -523,8 +523,9 @@ TEST(avb_entity_kit_adp, a_shutdown_after_a_link_down_departs_once)
     EXPECT_EQ(adp.available_index(), 0U);
 }
 
-// Down with the link still up, the gPTP lock timeout's, is a stop: ENTITY_DEPARTING, and the index from zero.
-TEST(avb_entity_kit_adp, a_gptp_lock_timeout_departs_and_the_index_starts_again)
+// The gPTP lock timeout only reports: the entity keeps advertising, its index going on (Milan v1.3
+// Section 5.6.3); a stop with the link up departs once, the index from zero.
+TEST(avb_entity_kit_adp, a_gptp_lock_timeout_keeps_advertising_and_a_stop_departs)
 {
     using std::chrono::seconds;
     KitUnderTest kit{make_config(2, "milan13")};
@@ -537,11 +538,13 @@ TEST(avb_entity_kit_adp, a_gptp_lock_timeout_departs_and_the_index_starts_again)
     host.on_link_up(TimePoint{seconds{2}});
     adp.tick(TimePoint{seconds{2}});
     EXPECT_EQ(adp.available_index(), 1U);
-    host.on_timeout(TimePoint{seconds{12}});  // no gPTP lock: Init -> Down
-    EXPECT_EQ(std::string{host.state_string()}, std::string{"Down"});
+    host.on_timeout(TimePoint{seconds{12}});  // no gPTP lock: reported, still Init
+    EXPECT_EQ(std::string{host.state_string()}, std::string{"Init"});
+    EXPECT_EQ(departures(sent), size_t{0});
+    EXPECT_EQ(adp.available_index(), 1U);
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{13}}));
     EXPECT_EQ(departures(sent), size_t{1});
     EXPECT_EQ(adp.available_index(), 0U);
-    EXPECT_TRUE(kit.stop(TimePoint{seconds{13}}));
 }
 
 // Milan v1.3 5.6.1: ADP starts when the talker is ready, here at once.
