@@ -100,6 +100,20 @@ the previous one (`net::LaunchOrder`), counting holds, clock steps and frames
 committed late (`launch_order()`). When to use a lead is the host's decision;
 the NIC's etf offload is the shaper's (SHAPER.md, "Launch time (etf)").
 
+The ring backends hand a tick's frames to the NIC at `flush_tx()`'s kick, so a
+frame committed before its launch time can still reach the NIC after it and
+leave untimed. `StreamPortConfig::late_at_kick` (off by default) counts those:
+`StreamPort::tx_flush()` reads the PHC once after a kick the kernel accepted
+(`XdpSocketStats::tx_kicks()` moved) and each frame on time at its commit whose
+time that reading has passed counts in `kick_check()` (`net::LaunchKickCheck`).
+The reading is a lower bound of when a zero-copy NIC has the frames (its driver
+posts them later, from NAPI). A frame the port does not commit is withdrawn
+(`withdraw_launch_time()`): its time holds back no later frame. A refused kick's
+frames wait for the next; a busy-polled zero-copy queue, or a kick on another
+thread (`set_external_kick`), has no kick here to check and its frames are
+forgotten. The PHC clock is read after the kick as well as at each frame, so it
+must read the clock, not a reading cached for the tick.
+
 ## SlotGuard
 
 A stream slot is shared by its data-plane thread (the media thread transmitting,
