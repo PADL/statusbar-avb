@@ -1,0 +1,139 @@
+#!/bin/sh
+# statusbar-avb-entity: choose which AVB entity this node runs.
+#
+# Every entity kind the package installs is listed in entities.list (kind,
+# program, configuration file, description). /etc/statusbar-avb/node.conf names
+# the one this node runs, and statusbar-avb-node.service runs it.
+#
+#   statusbar-avb-entity list          the kinds; * marks the one selected
+#   statusbar-avb-entity show          the kind selected ("none" for none)
+#   statusbar-avb-entity set <kind>    select <kind> and (re)start it
+#   statusbar-avb-entity set none      stop running an entity
+#   statusbar-avb-entity run           what statusbar-avb-node.service starts
+#
+# `set` writes node.conf, then enables statusbar-avb-node.service and restarts
+# it, and disables statusbar-avb-entity.service and
+# statusbar-avb-tone-generator.service, which would run a second entity on the
+# same interface. Where systemd is not running (a chroot building an image) it
+# only enables the service. Edit node.conf by hand and restart
+# statusbar-avb-node.service for the same effect.
+#
+# Environment, for tests: STATUSBAR_AVB_ETC (/etc/statusbar-avb),
+# STATUSBAR_AVB_ENTITIES (../share/statusbar-avb/entities.list beside this
+# program), STATUSBAR_AVB_BINDIR (this program's directory), SYSTEMCTL
+# (systemctl), SYSTEMD_RUN_DIR (/run/systemd/system).
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+ETC="${STATUSBAR_AVB_ETC:-/etc/statusbar-avb}"
+ENTITIES="${STATUSBAR_AVB_ENTITIES:-$here/../share/statusbar-avb/entities.list}"
+BINDIR="${STATUSBAR_AVB_BINDIR:-$here}"
+SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+SYSTEMD_RUN_DIR="${SYSTEMD_RUN_DIR:-/run/systemd/system}"
+NODE_CONF="$ETC/node.conf"
+NODE_UNIT=statusbar-avb-node.service
+OTHER_UNITS="statusbar-avb-entity.service statusbar-avb-tone-generator.service"
+
+die() {
+    echo "statusbar-avb-entity: $*" >&2
+    exit 1
+}
+
+usage() {
+    sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# The registry's lines, comments and blank lines dropped.
+kinds() {
+    [ -r "$ENTITIES" ] || die "cannot read $ENTITIES"
+    grep -vE '^[[:space:]]*(#|$)' "$ENTITIES"
+}
+
+# lookup <kind>: "<program> <config>" for <kind>, nothing if unknown.
+lookup() {
+    kinds | awk -v k="$1" '$1 == k { print $2, $3; exit }'
+}
+
+# The kind node.conf selects: its last ENTITY= line, "none" without one.
+selected() {
+    entity=""
+    if [ -r "$NODE_CONF" ]; then
+        entity=$(sed -n 's/^[[:space:]]*ENTITY[[:space:]]*=[[:space:]]*//p' "$NODE_CONF" | tail -1 | tr -d "\"' \t")
+    fi
+    echo "${entity:-none}"
+}
+
+cmd_list() {
+    current=$(selected)
+    kinds | while read -r kind program config description; do
+        mark=" "
+        [ "$kind" = "$current" ] && mark="*"
+        printf '%s %-16s %s\n' "$mark" "$kind" "$description"
+        printf '  %-16s %s/%s, %s/%s\n' "" "$BINDIR" "$program" "$ETC" "$config"
+    done
+    mark=" "
+    [ "$current" = none ] && mark="*"
+    printf '%s %-16s %s\n' "$mark" none "no entity"
+}
+
+write_node_conf() {
+    tmp="$NODE_CONF.tmp.$$"
+    {
+        echo "# The AVB entity this node runs: a kind from \`statusbar-avb-entity list\`, or none."
+        echo "# Written by \`statusbar-avb-entity set\`; edit it by hand and restart"
+        echo "# $NODE_UNIT for the same effect."
+        echo "ENTITY=$1"
+    } > "$tmp"
+    mv "$tmp" "$NODE_CONF"
+}
+
+cmd_set() {
+    [ $# -eq 1 ] || die "set needs one kind (see list)"
+    kind="$1"
+    if [ "$kind" != none ] && [ -z "$(lookup "$kind")" ]; then
+        die "no entity kind '$kind' (see list)"
+    fi
+    write_node_conf "$kind"
+    if [ "$kind" = none ]; then
+        "$SYSTEMCTL" disable "$NODE_UNIT"
+        [ -d "$SYSTEMD_RUN_DIR" ] && "$SYSTEMCTL" stop "$NODE_UNIT"
+        echo "no entity selected; $NODE_UNIT disabled"
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    "$SYSTEMCTL" disable $OTHER_UNITS
+    "$SYSTEMCTL" enable "$NODE_UNIT"
+    if [ -d "$SYSTEMD_RUN_DIR" ]; then
+        "$SYSTEMCTL" restart "$NODE_UNIT"
+        echo "selected $kind; $NODE_UNIT restarted"
+    else
+        echo "selected $kind; $NODE_UNIT enabled (systemd is not running here)"
+    fi
+}
+
+cmd_run() {
+    kind=$(selected)
+    if [ "$kind" = none ]; then
+        echo "statusbar-avb-entity: $NODE_CONF selects no entity"
+        exit 0
+    fi
+    found=$(lookup "$kind")
+    [ -n "$found" ] || die "$NODE_CONF selects '$kind', which $ENTITIES does not list"
+    set -- $found
+    exec "$BINDIR/$1" --config-load="$ETC/$2"
+}
+
+[ $# -ge 1 ] || {
+    usage
+    exit 2
+}
+command="$1"
+shift
+case "$command" in
+    list) cmd_list ;;
+    show) selected ;;
+    set) cmd_set "$@" ;;
+    run) cmd_run ;;
+    -h | --help | help) usage ;;
+    *) die "unknown command '$command' (list, show, set, run)" ;;
+esac

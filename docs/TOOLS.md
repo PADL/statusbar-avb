@@ -425,6 +425,10 @@ The Debian runtime package (`statusbar-avb`) ships, beside the binaries above:
 |---|---|
 | `/lib/systemd/system/statusbar-avb-entity.service` | Runs `statusbar-avb-audio-io --config-load=/etc/statusbar-avb/entity.toml`. Shipped **disabled**; `systemctl enable --now statusbar-avb-entity` after editing the conffile. |
 | `/lib/systemd/system/statusbar-avb-tone-generator.service` | Runs `statusbar-avb-tone-generator --config-load=/etc/statusbar-avb/tone-generator.toml`. Shipped **disabled**, enabled the same way. |
+| `/lib/systemd/system/statusbar-avb-node.service` | Runs the entity kind `/etc/statusbar-avb/node.conf` selects, through `statusbar-avb-entity run`. Shipped **disabled** with `ENTITY=none`; conflicts with the two units above, so a node never runs two entities. See "Choosing the entity a node runs" below. |
+| `/usr/local/bin/statusbar-avb-entity` | Lists the entity kinds and selects one: `list`, `show`, `set <kind>`, `set none`. |
+| `/etc/statusbar-avb/node.conf` | `ENTITY=<kind>`: the kind `statusbar-avb-node.service` runs. A dpkg conffile. |
+| `/usr/local/share/statusbar-avb/entities.list` | The selectable kinds: name, program, configuration file in `/etc/statusbar-avb/`, description. |
 | `/etc/statusbar-avb/entity.toml`, `/etc/statusbar-avb/tone-generator.toml` | The two services' configuration; dpkg conffiles, so site edits survive upgrades. Every key is the tool's flag of the same name. The shipped files hold generic defaults only (`interface = "eth0"`, the packaged model, the test tone); peers, keys and CPU pinning are left commented out. |
 | `/usr/local/share/statusbar-avb/entity_audio.bin`, `entity_tone.bin`, `entity_tone_aaf.bin`, `entity_tone_aaf_crf.bin` | The packaged AEM models, compiled at build time from `examples/*.json` by `statusbar-aemxml json2bin`; the defaults of `--descriptor-storage` on the two service entities. |
 | `/lib/udev/rules.d/60-statusbar-ptp.rules` | Makes `/dev/ptp*` world-readable so an unprivileged talker timestamps in the gPTP domain instead of falling back to the system clock. |
@@ -449,3 +453,25 @@ See also: [`ENTITY_CONSTRUCTION_KIT.md`](ENTITY_CONSTRUCTION_KIT.md) for the
 entity tools' configuration keys, [`OWLM.md`](OWLM.md), [`UDPTUN.md`](UDPTUN.md),
 [`GPS_MEDIA_CLOCK.md`](GPS_MEDIA_CLOCK.md), the `*_STATE_MACHINES.md` docs, and
 [`AEM_ENTITY_MODEL.md`](AEM_ENTITY_MODEL.md) for the concepts behind these tools.
+
+## Choosing the entity a node runs
+
+Every entity kind the package installs is listed in
+`/usr/local/share/statusbar-avb/entities.list`; `statusbar-avb-node.service`
+runs the one `/etc/statusbar-avb/node.conf` names, with that kind's own
+configuration file.
+
+```sh
+statusbar-avb-entity list                 # the kinds; * marks the one selected
+sudo statusbar-avb-entity set tone-generator
+sudo statusbar-avb-entity set audio-io    # switch: rewrites node.conf, restarts the service
+sudo statusbar-avb-entity set none        # no entity
+```
+
+`set` enables `statusbar-avb-node.service` and disables
+`statusbar-avb-entity.service` and `statusbar-avb-tone-generator.service`,
+which would run a second entity on the same interface. Editing `node.conf` by
+hand and restarting `statusbar-avb-node.service` does the same. Each kind's
+settings stay in its own file (`entity.toml` for audio-io, `tone-generator.toml`
+for the tone generator), so switching kinds keeps both. A new kind is one line
+in `entities.list` and its configuration file.

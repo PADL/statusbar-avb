@@ -192,6 +192,15 @@ add_test(
           "${CMAKE_CURRENT_LIST_DIR}/../../python/aemxml/control_values_test.py"
 )
 
+# The entity selector (packaging/bin/statusbar-avb-entity) against a scratch
+# /etc and a stand-in systemctl; also checks entities.list names only shipped
+# configurations and built programs.
+add_test(
+  NAME statusbar/avb/entity_selector
+  COMMAND
+    sh "${CMAKE_CURRENT_LIST_DIR}/../../packaging/test/entity_selector_test.sh"
+    "${CMAKE_CURRENT_LIST_DIR}/../..")
+
 # --- L2 ADPDU send probe (Linux: AF_PACKET, diagnoses PACKET_QDISC_BYPASS) ---
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

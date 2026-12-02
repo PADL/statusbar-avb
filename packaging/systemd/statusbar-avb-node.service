@@ -1,0 +1,20 @@
+[Unit]
+Description=StatusBar AVB entity selected in /etc/statusbar-avb/node.conf
+Documentation=file:/etc/statusbar-avb/node.conf
+# One entity per interface: this unit and the single-entity units never run
+# together. `statusbar-avb-entity set` also disables those units.
+Conflicts=statusbar-avb-entity.service statusbar-avb-tone-generator.service
+After=network-online.target gptp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Looks the selected kind up in entities.list and execs its program with its
+# configuration (`statusbar-avb-entity list` shows both). ENTITY=none exits
+# at once, successfully.
+ExecStart=/usr/local/bin/statusbar-avb-entity run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

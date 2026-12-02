@@ -106,12 +106,28 @@ if(NOT STATUSBAR_AGGREGATE_BUILD)
       FILES
         ${CMAKE_CURRENT_SOURCE_DIR}/packaging/systemd/statusbar-avb-entity.service
         ${CMAKE_CURRENT_SOURCE_DIR}/packaging/systemd/statusbar-avb-tone-generator.service
+        ${CMAKE_CURRENT_SOURCE_DIR}/packaging/systemd/statusbar-avb-node.service
       DESTINATION /lib/systemd/system
       COMPONENT runtime)
     install(
       FILES ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/entity.toml
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/tone-generator.toml
+            ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/node.conf
       DESTINATION /etc/statusbar-avb
+      COMPONENT runtime)
+
+    # ---- entity selector (runtime component) ----
+    # statusbar-avb-node.service runs the entity kind
+    # /etc/statusbar-avb/node.conf names (ENTITY=none as shipped, and the unit
+    # is shipped disabled); statusbar-avb-entity lists the kinds in
+    # entities.list and selects one.
+    install(
+      PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/packaging/bin/statusbar-avb-entity
+      DESTINATION ${CMAKE_INSTALL_BINDIR}
+      COMPONENT runtime)
+    install(
+      FILES ${CMAKE_CURRENT_SOURCE_DIR}/packaging/share/entities.list
+      DESTINATION ${CMAKE_INSTALL_DATADIR}/statusbar-avb
       COMPONENT runtime)
 
     # ---- state directory (runtime component) ----
