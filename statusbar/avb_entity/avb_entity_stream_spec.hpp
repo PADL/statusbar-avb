@@ -303,4 +303,12 @@ using StreamTimedConsumeFn = sg14::
 using StreamCrfFn = sg14::
     inplace_function<void(uint64_t crf_timestamp_ns, uint16_t index_in_pdu, int64_t rx_gptp_ns, bool mr, uint32_t source), 64>;
 
+/// Per-stream media clock timestamps of an audio stream that counts its own samples: an AM824
+/// input's valid avtp_timestamp (tv set), the gPTP time it gives @p sample_index, a free-running
+/// count of the stream's samples that wraps at 2^32 (the SYT sample's data block count, IEEE
+/// 1722-2016 Equation (7)). With the local gPTP receive time, the PDU's mr bit and the source
+/// generation (ListenerStreams::set_media_timestamps). Runs on the reactor/RX thread.
+using StreamMediaTimestampFn =
+    sg14::inplace_function<void(uint64_t timestamp_ns, uint32_t sample_index, int64_t rx_gptp_ns, bool mr, uint32_t source), 64>;
+
 }  // namespace statusbar::avb_entity

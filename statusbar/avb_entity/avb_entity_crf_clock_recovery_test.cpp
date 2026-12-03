@@ -416,3 +416,162 @@ TEST(crf_phase, an_estimate_that_is_not_locked_gives_the_entitys_own_rate)
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_crf_clock_recovery_test)
+
+namespace {
+
+/// An AM824 talker's timestamps at 96 kHz: one every SYT_INTERVAL (16) samples of a media clock
+/// running at @p ratio of nominal (r, gPTP nanoseconds per nominal nanosecond), the first of
+/// sample @p first_index, each received 1 ms before the time it gives. send() adds a jitter that
+/// changes sign every 32 timestamps (5.3 ms).
+struct CountedTalker
+{
+    static constexpr uint32_t RATE_HZ = 96'000;
+    static constexpr uint32_t SYT_INTERVAL = 16;
+    static constexpr int64_t LEAD_NS = 1'000'000;
+    double ratio{1.0};
+    uint32_t first_index{0};
+    int64_t t0{1'000'000'000};
+    uint64_t sent{0};
+
+    /// The timestamp and sample index of timestamp @p k.
+    [[nodiscard]] auto timestamp(uint64_t const k, int64_t const jitter_ns = 0) const -> std::pair<uint64_t, uint32_t>
+    {
+        double const nominal_ns = static_cast<double>(k * SYT_INTERVAL) * 1e9 / RATE_HZ;
+        auto const ts = static_cast<uint64_t>(t0 + LEAD_NS + jitter_ns + std::llround(nominal_ns * ratio));
+        return {ts, static_cast<uint32_t>(first_index + (k * SYT_INTERVAL))};
+    }
+
+    /// The next @p n timestamps into @p rec, each @p jitter_ns early or late: the sign changes every
+    /// @p run timestamps.
+    void send(CrfClockRecovery& rec, uint64_t const n, int64_t const jitter_ns = 0, uint64_t const run = 32)
+    {
+        for (uint64_t i = 0; i < n; ++i, ++sent) {
+            int64_t const jitter = ((sent / run) % 2 == 0) ? jitter_ns : -jitter_ns;
+            auto const [ts, index] = timestamp(sent, jitter);
+            rec.on_counted_timestamp(ts, index, static_cast<int64_t>(ts) - LEAD_NS);
+        }
+    }
+};
+
+[[nodiscard]] auto recovery_at_96k() -> CrfClockRecovery
+{
+    CrfClockRecovery::Config cfg{};
+    cfg.event_rate_hz = CountedTalker::RATE_HZ;
+    return CrfClockRecovery{cfg};
+}
+
+}  // namespace
+
+// An AM824 talker's timestamps recover its media clock: the samples between two are counted
+// from the data block count, and the rate comes out of the gPTP time they span.
+TEST(counted_recovery, an_am824_talkers_timestamps_recover_its_media_clock)
+{
+    for (double const off : {30e-6, -45e-6, 0.0}) {
+        auto rec = recovery_at_96k();
+        CountedTalker talker{.ratio = 1.0 + off};
+        talker.send(rec, 6000);  // a second
+        auto const est = rec.estimate();
+        EXPECT_TRUE(est.locked);
+        EXPECT_EQ(est.samples, 6000U);
+        EXPECT_TRUE(std::abs(est.r - talker.ratio) < 1e-7);
+        EXPECT_TRUE(std::llabs(est.filtered_offset_ns - CountedTalker::LEAD_NS) < 1000);
+    }
+}
+
+// Timestamps that stray by more than half a sample (5.2 us at 96 kHz) are followed: the samples
+// between two are counted, so the stray never asks how many there were, and the count never
+// disagrees with the time enough to start afresh. The filter is told that much noise.
+TEST(counted_recovery, timestamps_that_stray_by_more_than_half_a_sample_are_followed)
+{
+    CrfClockRecovery::Config cfg{};
+    cfg.event_rate_hz = CountedTalker::RATE_HZ;
+    cfg.meas_noise_ns = 6'000.0;
+    CrfClockRecovery rec{cfg};
+    CountedTalker talker{.ratio = 1.0 + 20e-6};
+    talker.send(rec, 12'000, 6'000);  // two seconds, timestamps 6 us early or late in runs of 32
+    auto const est = rec.estimate();
+    EXPECT_EQ(est.samples, 12'000U);  // never started afresh: every count agreed with its time
+    EXPECT_TRUE(est.locked);
+    EXPECT_TRUE(std::abs(est.r - talker.ratio) < 1e-5);
+}
+
+// A timestamp every 167 us that strays by a microsecond either way would show the filter's first
+// step as a frequency error of 12000 ppm, past what it takes as a clock, and it would never lock.
+// Fed a step of 2 ms or more, the same stray is a thousandth of the step.
+TEST(counted_recovery, a_microsecond_of_jitter_on_every_timestamp_still_locks)
+{
+    auto rec = recovery_at_96k();
+    CountedTalker talker{.ratio = 1.0 + 20e-6};
+    talker.send(rec, 6000, 1'000, 1);  // a second, alternately 1 us early and late
+    auto const est = rec.estimate();
+    EXPECT_TRUE(est.locked);
+    EXPECT_TRUE(std::abs(est.r - talker.ratio) < 1e-6);
+}
+
+TEST(counted_recovery, timestamps_lost_leave_the_count_right)
+{
+    auto rec = recovery_at_96k();
+    CountedTalker talker{.ratio = 1.0 + 20e-6};
+    talker.send(rec, 3000);
+    for (int i = 0; i < 20; ++i) {
+        talker.sent += 7;  // seven timestamps lost, 1.2 ms
+        talker.send(rec, 100);
+    }
+    auto const est = rec.estimate();
+    EXPECT_TRUE(est.locked);
+    EXPECT_EQ(est.samples, 5000U);
+    EXPECT_TRUE(std::abs(est.r - talker.ratio) < 1e-7);
+}
+
+// The count is free-running and 32 bits wide: across its wrap it goes on as before.
+TEST(counted_recovery, the_count_goes_on_across_its_wrap)
+{
+    auto rec = recovery_at_96k();
+    CountedTalker talker{.ratio = 1.0 + 20e-6, .first_index = 0xFFFF'F000U};
+    talker.send(rec, 6000);  // the index wraps after 256 timestamps
+    auto const est = rec.estimate();
+    EXPECT_TRUE(est.locked);
+    EXPECT_EQ(est.samples, 6000U);
+    EXPECT_TRUE(std::abs(est.r - talker.ratio) < 1e-7);
+}
+
+// A talker that begins its count again mid-stream gives a count that disagrees with the time
+// between two timestamps: the estimate starts afresh rather than take a wrong rate.
+TEST(counted_recovery, a_count_begun_again_starts_the_estimate_afresh)
+{
+    auto rec = recovery_at_96k();
+    CountedTalker talker{.ratio = 1.0 + 20e-6};
+    talker.send(rec, 3000);
+    EXPECT_TRUE(rec.estimate().locked);
+    talker.first_index += 1000;  // the count jumps; the time does not
+    talker.send(rec, 1);
+    EXPECT_FALSE(rec.estimate().locked);
+    EXPECT_EQ(rec.estimate().samples, 1U);
+    talker.send(rec, 3000);
+    EXPECT_TRUE(rec.estimate().locked);
+    EXPECT_TRUE(std::abs(rec.estimate().r - talker.ratio) < 1e-7);
+}
+
+// Through the listener's media timestamp consumer: a toggled mr (IEEE 1722-2016 Clause 10.4.3)
+// and a new source generation each start the estimate again.
+TEST(counted_recovery, the_counted_consumer_restarts_on_a_toggled_mr_and_a_new_source)
+{
+    auto rec = recovery_at_96k();
+    auto consumer = rec.make_counted_consumer();
+    CountedTalker talker{.ratio = 1.0 + 20e-6};
+    auto feed = [&](int const n, bool const mr, uint32_t const source) {
+        for (int i = 0; i < n; ++i, ++talker.sent) {
+            auto const [ts, index] = talker.timestamp(talker.sent);
+            consumer(ts, index, static_cast<int64_t>(ts) - CountedTalker::LEAD_NS, mr, source);
+        }
+    };
+    feed(100, false, 1);
+    EXPECT_TRUE(rec.estimate().locked);
+    feed(1, true, 1);
+    EXPECT_FALSE(rec.estimate().locked);
+    EXPECT_EQ(rec.estimate().samples, 1U);
+    feed(99, true, 1);
+    EXPECT_TRUE(rec.estimate().locked);
+    feed(1, true, 2);
+    EXPECT_EQ(rec.estimate().samples, 1U);
+}

@@ -41,6 +41,11 @@
 ///
 /// One PHC per NIC belongs to gPTP: the recovered clock lives as a software
 /// rate on top of it, never as a second hardware discipline.
+///
+/// An audio stream's timestamps recover its talker's media clock the same way:
+/// an AM824 timestamp is the gPTP time of one sample, and the data block count
+/// says which, so on_counted_timestamp() takes the samples between two
+/// timestamps as counted rather than judging them from the time between.
 
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/itc/itc_atomic_triple_buffer.hpp"
@@ -193,6 +198,12 @@ class CrfClockRecovery
     /// leave the count of events between them open: the estimate starts afresh.
     static constexpr int64_t MAX_STEP_NS = 50'000'000;
 
+    /// The shortest step on_counted_timestamp() feeds the filter: an AM824 stream has a timestamp
+    /// every SYT_INTERVAL samples (167 us at 96 kHz), and the filter is fed at the pace of a Milan
+    /// CRF stream instead. The samples between are still counted, so nothing is lost; a timestamp
+    /// that strays by a microsecond is a thousandth as large against 2 ms as against 167 us.
+    static constexpr int64_t MIN_COUNTED_STEP_NS = 2'000'000;
+
     using Estimate = CrfClockEstimate;
 
     CrfClockRecovery()
@@ -224,6 +235,42 @@ class CrfClockRecovery
         publish(crf_timestamp_ns, rx_gptp_ns);
     }
 
+    /// One timestamp of a stream that counts its own events: the gPTP time @p timestamp_ns of event
+    /// @p event_index, a free-running count that wraps at 2^32 (an AM824 stream's samples, by its
+    /// data block count), received at @p rx_gptp_ns. The events since the last timestamp are the
+    /// difference of the two counts, so no jitter in the timestamps can miscount them. A count
+    /// that disagrees with the time between the two (the talker began its count again) starts
+    /// the estimate afresh, as a gap too long does. A timestamp of the event the last one was of,
+    /// or of an earlier time, is counted and adds nothing to the rate. RX thread.
+    void on_counted_timestamp(uint64_t const timestamp_ns, uint32_t const event_index, int64_t const rx_gptp_ns)
+    {
+        if (count_is_open(timestamp_ns) || !count_agrees(timestamp_ns, event_index)) {
+            restart();
+        }
+        ++samples_;
+        take_counted(timestamp_ns, event_index);
+        smooth_lead(static_cast<int64_t>(timestamp_ns) - rx_gptp_ns);
+        publish(timestamp_ns, rx_gptp_ns);
+    }
+
+    /// This recovery as a ListenerStreams media timestamp consumer of an AM824 input, starting
+    /// afresh on its first timestamp, on each toggle of mr and on a new source generation, as
+    /// make_consumer() does for a CRF input:
+    ///   listener.set_media_timestamps(am824_input_index, recovery.make_counted_consumer());
+    /// The recovery must outlive the listener.
+    [[nodiscard]] auto make_counted_consumer() noexcept -> StreamMediaTimestampFn
+    {
+        return [this, last_source = uint32_t{0}, last_mr = false](
+                   uint64_t ts_ns, uint32_t sample_index, int64_t rx_gptp_ns, bool mr, uint32_t source) mutable {
+            if (source != last_source || mr != last_mr) {
+                restart();  // also on this consumer's first timestamp: a source is never 0
+            }
+            last_source = source;
+            last_mr = mr;
+            on_counted_timestamp(ts_ns, sample_index, rx_gptp_ns);
+        };
+    }
+
     /// Latest recovered estimate. Wait-free; media thread (single reader).
     [[nodiscard]] auto estimate() noexcept -> Estimate { return published_.consume(); }
 
@@ -249,8 +296,7 @@ class CrfClockRecovery
     void restart() noexcept
     {
         kalman_.reset();
-        last_timestamp_ns_.reset();
-        span_ = Span{};
+        forget_place();
         samples_ = 0;
         rate_in_use_hz_ = event_rate_hz_.load(std::memory_order_relaxed);
         published_.publish(Estimate{});
@@ -266,12 +312,52 @@ class CrfClockRecovery
         std::optional<int64_t> lead_ns{};
     };
 
+    /// Forget where the stream was: its last timestamp, its count there and the span since the start.
+    void forget_place() noexcept
+    {
+        last_timestamp_ns_.reset();
+        last_event_index_.reset();
+        span_ = Span{};
+    }
+
     /// Whether the events between the last timestamp and @p timestamp_ns cannot be counted: the
     /// two are too far apart, or the nominal rate changed in between.
     [[nodiscard]] auto count_is_open(uint64_t const timestamp_ns) const noexcept -> bool
     {
         bool const far = last_timestamp_ns_.has_value() && static_cast<int64_t>(timestamp_ns - *last_timestamp_ns_) > MAX_STEP_NS;
         return far || rate_in_use_hz_ != event_rate_hz_.load(std::memory_order_relaxed);
+    }
+
+    /// Whether @p event_index lies about as far from the last count as @p timestamp_ns lies in time,
+    /// at the nominal rate: within a thousandth, and never fewer than two events (a clock is parts
+    /// per million off). Nothing to compare before the first, or with no rate to compare at.
+    [[nodiscard]] auto count_agrees(uint64_t const timestamp_ns, uint32_t const event_index) const noexcept -> bool
+    {
+        if (!last_timestamp_ns_.has_value() || !last_event_index_.has_value() || rate_in_use_hz_ == 0) {
+            return true;
+        }
+        auto const step_ns = static_cast<int64_t>(timestamp_ns - *last_timestamp_ns_);
+        double const expected = static_cast<double>(step_ns) * static_cast<double>(rate_in_use_hz_) * 1e-9;
+        auto const counted = static_cast<double>(static_cast<int32_t>(event_index - *last_event_index_));
+        return std::abs(counted - expected) <= std::max(2.0, std::abs(expected) * 1e-3);
+    }
+
+    /// The counted events from the last timestamp fed to @p timestamp_ns into the filter once they
+    /// span MIN_COUNTED_STEP_NS, and the timestamp kept as the last fed.
+    void take_counted(uint64_t const timestamp_ns, uint32_t const event_index)
+    {
+        if (!last_timestamp_ns_.has_value() || !last_event_index_.has_value() || rate_in_use_hz_ == 0) {
+            last_timestamp_ns_ = timestamp_ns;
+            last_event_index_ = event_index;
+            (void)kalman_.add(0, 0.0);
+            return;
+        }
+        auto const step_ns = static_cast<int64_t>(timestamp_ns - *last_timestamp_ns_);
+        auto const events = static_cast<int32_t>(event_index - *last_event_index_);
+        if (events > 0 && step_ns >= MIN_COUNTED_STEP_NS) {
+            feed_step(timestamp_ns, step_ns, static_cast<uint64_t>(events));
+            last_event_index_ = event_index;
+        }
     }
 
     /// The remote clock's events from the last timestamp to @p timestamp_ns, counted at the rate
@@ -329,6 +415,7 @@ class CrfClockRecovery
     std::atomic<uint32_t> event_rate_hz_;
     uint32_t rate_in_use_hz_;
     std::optional<uint64_t> last_timestamp_ns_{};
+    std::optional<uint32_t> last_event_index_{};  ///< the count of the last timestamp, on_counted_timestamp() only
     Span span_{};
     uint64_t samples_{0};
     itc::AtomicTripleBuffer<Estimate> published_{};

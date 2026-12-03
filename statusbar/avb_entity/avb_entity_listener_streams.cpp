@@ -293,6 +293,16 @@ void ListenerStreams::set_crf(uint16_t const stream_index, StreamCrfFn fn)
     defer_crf(stream_index, std::move(fn));
 }
 
+auto ListenerStreams::set_media_timestamps(uint16_t const stream_index, StreamMediaTimestampFn fn) -> bool
+{
+    auto* slot = slot_for(stream_index);
+    if (slot == nullptr || !slot->am824) {
+        return false;
+    }
+    slot->on_media_timestamp = std::move(fn);
+    return true;
+}
+
 void ListenerStreams::defer_crf(uint16_t const stream_index, StreamCrfFn fn)
 {
     for (auto& pending : pending_crf_) {
@@ -698,6 +708,16 @@ auto ListenerStreams::deliver_am824_as_it_is(
     return samples_this;
 }
 
+auto ListenerStreams::take_am824_audio(
+    ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> const audio, avtp::Nanoseconds const now)
+    -> uint64_t
+{
+    uint32_t const anchors_before = slot.am824->timestamp_updates;
+    uint64_t const samples = deliver_am824_audio(slot, pdu, audio, now);
+    deliver_media_timestamp(slot, pdu, now, anchors_before);
+    return samples;
+}
+
 void ListenerStreams::receive_am824_frame(ListenerStreamSlot& slot, std::span<uint8_t const> frame, avtp::Nanoseconds const now)
 {
     auto const pdu = parse_am824_frame(slot, frame, now);
@@ -707,7 +727,7 @@ void ListenerStreams::receive_am824_frame(ListenerStreamSlot& slot, std::span<ui
     // The declared audio, not the frame's tail: a minimum-size frame carries
     // padding that would decode as silent samples and drift the DBC.
     std::span<uint8_t const> const audio = avtp::am824_get_audio_payload(*pdu, frame);
-    uint64_t const samples_this = deliver_am824_audio(slot, *pdu, audio, now);
+    uint64_t const samples_this = take_am824_audio(slot, *pdu, audio, now);
     update_stream_input_counters(
         slot,
         pdu->stream_header.sequence_num.get(),
@@ -916,7 +936,23 @@ auto ListenerStreams::crf_media_clock_events(uint16_t const stream_index) const 
 
 auto ListenerStreams::crf_source_for(ListenerStreamSlot& slot, avtp::CrfPdu const& pdu) noexcept -> uint32_t
 {
-    uint64_t const stream_id = pdu.stream_id().to_uint64();
+    return source_for(slot, pdu.stream_id().to_uint64());
+}
+
+void ListenerStreams::deliver_media_timestamp(
+    ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, avtp::Nanoseconds const now, uint32_t const anchors_before)
+{
+    auto const& ctx = *slot.am824;
+    if (!slot.on_media_timestamp || ctx.timestamp_updates == anchors_before) {
+        return;
+    }
+    uint32_t const source = source_for(slot, pdu.stream_id().to_uint64());
+    slot.on_media_timestamp(
+        static_cast<uint64_t>(ctx.last_anchor_pts_ns), ctx.last_anchor_dbc, now.count(), pdu.stream_header.mr(), source);
+}
+
+auto ListenerStreams::source_for(ListenerStreamSlot& slot, uint64_t const stream_id) noexcept -> uint32_t
+{
     uint32_t const change = slot.stream_changes.load(std::memory_order_acquire);
     if (slot.crf_source == 0 || stream_id != slot.crf_stream_id || change != slot.crf_stream_change) {
         slot.crf_stream_id = stream_id;

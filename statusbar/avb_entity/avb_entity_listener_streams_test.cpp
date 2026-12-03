@@ -733,6 +733,72 @@ TEST(listener_consume, an_am824_frame_reaches_both_consumers_with_its_presentati
     EXPECT_EQ(timed_calls, 8);
 }
 
+// An AM824 input's media clock timestamps: each AVTPDU whose avtp_timestamp is valid hands it to
+// the input's consumer with the sample it is of (the SYT sample, IEEE 1722-2016 Equation (7)), the
+// receive time, mr and one source generation; an AVTPDU without one hands nothing.
+TEST(listener_media_timestamps, an_am824_inputs_timestamps_reach_its_consumer_with_the_samples_they_are_of)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
+    StreamSpec spec{};
+    spec.index = 0;
+    spec.format_word = AM824_48K_8CH;
+    spec.format = decode_stream_format(AM824_48K_8CH);
+    EXPECT_TRUE(ls.open_stream(spec).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+
+    struct Seen
+    {
+        uint64_t ts;
+        uint32_t index;
+        int64_t rx;
+        bool mr;
+        uint32_t source;
+    };
+    std::vector<Seen> seen;
+    EXPECT_FALSE(ls.set_media_timestamps(1, [](uint64_t, uint32_t, int64_t, bool, uint32_t) {}));  // no such input
+    EXPECT_TRUE(ls.set_media_timestamps(0, [&seen](uint64_t ts, uint32_t index, int64_t rx, bool mr, uint32_t source) {
+        seen.push_back(Seen{.ts = ts, .index = index, .rx = rx, .mr = mr, .source = source});
+    }));
+
+    // Five AVTPDUs of six data blocks at 48 kHz (125 us each); SYT_INTERVAL is 8, so a timestamp
+    // rides on each AVTPDU that holds a sample whose data block count is a multiple of 8.
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr avtp::Nanoseconds AHEAD{2'000'000};
+    constexpr int64_t PACKET_NS = 125'000;
+    avtp::Am824StreamOutputContext talker{tsn::StreamId{}, avtp::Am824SampleRate::rate_48_khz, 8, 0};
+    int with_timestamp = 0;
+    for (int64_t k = 0; k < 5; ++k) {
+        avtp::Am824Pdu pdu{};
+        pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
+        std::array<uint8_t, avtp::Am824Pdu::HEADER_LENGTH + (6 * 8 * 4)> frame{};
+        auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
+        avtp::Nanoseconds const at{NOW.count() + (k * PACKET_NS)};
+        EXPECT_EQ(
+            avtp::am824_serialize_mbla(talker, pdu, payload, 6, at + AHEAD, [](uint8_t, std::span<float>) {}), payload.size());
+        with_timestamp += pdu.tv() ? 1 : 0;
+        span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
+        span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
+        ls.on_stream_rx_frame(frame, at);
+    }
+
+    EXPECT_EQ(seen.size(), static_cast<size_t>(with_timestamp));
+    EXPECT_TRUE(seen.size() >= 3U);
+    EXPECT_TRUE(seen[0].ts == static_cast<uint64_t>((NOW + AHEAD).count()));
+    EXPECT_EQ(seen[0].index, 0U);
+    for (size_t i = 1; i < seen.size(); ++i) {
+        // Eight samples on from the last, 8 x 20833.3 ns later, and from the same source.
+        EXPECT_EQ(seen[i].index - seen[i - 1].index, 8U);
+        auto const apart = static_cast<int64_t>(seen[i].ts - seen[i - 1].ts);
+        EXPECT_TRUE(std::llabs(apart - 166'667) <= 1);
+        EXPECT_EQ(seen[i].source, seen[0].source);
+        EXPECT_FALSE(seen[i].mr);
+        EXPECT_TRUE(seen[i].rx > seen[i - 1].rx);
+    }
+    EXPECT_NE(seen[0].source, 0U);
+}
+
 // Milan v1.3 Table 5.6: the AM824 AVTPDU whose header the input refuses was the next of its stream all the same.
 // Its sequence_num and mr are followed, so the AVTPDU after it is in sequence and a toggle of mr in it is counted.
 TEST(listener_consume, a_refused_am824_avtpdu_keeps_its_place_in_the_sequence)

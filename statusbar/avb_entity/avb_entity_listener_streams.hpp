@@ -116,12 +116,15 @@ struct ListenerStreamSlot
     /// the local receive time, the PDU's mr bit and its source generation —
     /// feed for media-clock recovery. CRF slots only.
     StreamCrfFn on_crf{};
+    /// Per-stream media clock timestamps (set_media_timestamps): each valid AM824 timestamp with
+    /// the sample it is of, for recovering the talker's media clock. AM824 slots only.
+    StreamMediaTimestampFn on_media_timestamp{};
     /// How often this input was given a stream or lost the one it had (publish_rx_stream): the
     /// reactor adds, the RX thread reads. A CONNECT repeated for the stream the input is on gives
     /// it nothing new and is not counted.
     std::atomic<uint32_t> stream_changes{0};
-    /// The stream_id and stream_changes of the last CRF AVTPDU delivered, and the source
-    /// generation handed with its timestamps (crf_source_for). RX thread.
+    /// The stream_id and stream_changes of the last CRF or AM824 AVTPDU whose timestamps were
+    /// delivered, and the source generation handed with them (source_for). RX thread.
     uint64_t crf_stream_id{0};
     uint32_t crf_stream_change{0};
     uint32_t crf_source{0};
@@ -194,6 +197,13 @@ struct ListenerStreams
     /// @p stream_index (a CRF input slot). Same menu/selection + pending
     /// semantics as set_consume. RX-thread callback.
     void set_crf(uint16_t stream_index, StreamCrfFn fn);
+
+    /// Register a media clock timestamp consumer for AM824 STREAM_INPUT @p stream_index: it is
+    /// handed each valid avtp_timestamp with the sample it is of, the receive time, the mr bit and
+    /// the source generation, as a CRF input's consumer is (CrfClockRecovery::make_counted_consumer).
+    /// Called after open_stream() and before the RX thread runs, as set_crf(). False, and nothing
+    /// registered, when @p stream_index is no open AM824 input. RX-thread callback.
+    [[nodiscard]] auto set_media_timestamps(uint16_t stream_index, StreamMediaTimestampFn fn) -> bool;
 
     /// How often the media clock that CRF input @p stream_index carries restarted or was disrupted:
     /// the toggles of mr in its AVTPDUs, its interruptions, and the times it was given a stream or
@@ -381,6 +391,16 @@ struct ListenerStreams
     /// it twice. A CONNECT repeated for the stream the input is on is the same talker and the same
     /// media clock: the source stays. RX thread.
     [[nodiscard]] auto crf_source_for(ListenerStreamSlot& slot, avtp::CrfPdu const& pdu) noexcept -> uint32_t;
+    /// crf_source_for() for the AVTPDU of stream @p stream_id, of any subtype. RX thread.
+    [[nodiscard]] auto source_for(ListenerStreamSlot& slot, uint64_t stream_id) noexcept -> uint32_t;
+    /// An AM824 AVTPDU whose timestamp moved the input's anchor (its timestamp_updates past
+    /// @p anchors_before) to the input's media timestamp consumer, if it has one. RX thread.
+    void deliver_media_timestamp(
+        ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, avtp::Nanoseconds now, uint32_t anchors_before);
+    /// An AM824 AVTPDU's audio decoded and delivered, and its timestamp to the media timestamp
+    /// consumer if it moved the anchor: the samples it carried. RX thread.
+    [[nodiscard]] auto take_am824_audio(
+        ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds now) -> uint64_t;
 
     /// Update STREAM_INPUT counters for one received packet (delegates to the pure,
     /// unit-tested tally_stream_input_packet). See the entity-level doc for ts_sparse.
@@ -659,7 +679,7 @@ struct ListenerStreams
         StreamCrfFn fn{};
     };
     sg14::inplace_vector<PendingCrf, MAX_ENTITY_STREAMS> pending_crf_{};
-    /// The last source generation crf_source_for() handed out, over every slot: it outlives
+    /// The last source generation source_for() handed out, over every slot: it outlives
     /// close_rx() and open_stream(), so a consumer kept across them sees a new source. RX thread.
     uint32_t crf_sources_{0};
     /// Per-stream stopped states (see set_stream_stopped).
