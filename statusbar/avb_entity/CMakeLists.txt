@@ -76,6 +76,7 @@ statusbar_add_module(
   avb_entity_milan_settings_file_test.cpp
   avb_entity_listener_bindings_test.cpp
   avb_entity_crf_clock_recovery_test.cpp
+  avb_entity_bridge_lane_test.cpp
   avb_entity_media_rate_test.cpp
   avb_entity_udptun_egress_test.cpp
   avb_entity_udptun_ingest_test.cpp
