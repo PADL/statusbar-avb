@@ -128,6 +128,15 @@ class AvbEntityAm824AafBridge
     /// output sent: AM824 from the AAF input, AAF from the AM824 input, CRF from the clock.
     auto process_audio(TimePoint time, realtime::MonotonicRawClock::time_point raw_now) -> void;
 
+    /// The stream inputs drained by the tool's SCHED_FIFO RX timer (config.stream_rx_rt_timer), told
+    /// its wake on both clocks: the frames drained. RX timer thread.
+    auto drain_stream_rx(realtime::GptpClock0::time_point const wake_gptp, net::RxTimePoint const wake_raw) -> size_t
+    {
+        return kit_.drain_stream_rx(wake_gptp, wake_raw);
+    }
+    /// The stream inputs back on @p reactor, for a tool whose RX timer did not start. Reactor thread.
+    void rx_to_reactor(net::MessageReactor& reactor) { kit_.rx_to_reactor(reactor); }
+
     [[nodiscard]] auto streams() const noexcept -> Streams const& { return streams_; }
     /// The AM824 input's way to the AAF output, and the AAF input's to the AM824 output, with their
     /// slip counters. Any thread.

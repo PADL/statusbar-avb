@@ -1,5 +1,6 @@
 # The AVB entity kinds statusbar-avb-entity can select. One per line:
 #   <kind>  <program in the bin directory>  <configuration in /etc/statusbar-avb>  <description>
 # A new kind is a new line and its configuration file.
-audio-io         statusbar-avb-audio-io         entity.toml          audio entity: talker and listener
-tone-generator   statusbar-avb-tone-generator   tone-generator.toml  talker: test tones over AAF with a CRF clock reference
+audio-io          statusbar-avb-audio-io          entity.toml            audio entity: talker and listener
+tone-generator    statusbar-avb-tone-generator    tone-generator.toml    talker: test tones over AAF with a CRF clock reference
+am824-aaf-bridge  statusbar-avb-am824-aaf-bridge  am824-aaf-bridge.toml  AM824 in to AAF out and AAF in to AM824 out, 96 kHz, with CRF

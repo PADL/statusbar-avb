@@ -1,0 +1,25 @@
+# /etc/statusbar-avb/am824-aaf-bridge.toml
+#
+# Configuration for the AM824 <-> AAF bridge, the `am824-aaf-bridge` kind of
+# `statusbar-avb-entity`: select it with
+#
+#     sudo statusbar-avb-entity set am824-aaf-bridge
+#
+# It sends an AM824 input's eight channels out as AAF and an AAF input's (1, 2,
+# 4, 6 or 8 channels) out as AM824, at 96 kHz, with a CRF output that carries
+# its media clock. A controller picks the media clock with SET_CLOCK_SOURCE:
+# the local clock (the default), the AM824 input or the CRF input; the choice
+# is saved.
+#
+# Every option below maps 1:1 to a `statusbar-avb-am824-aaf-bridge`
+# command-line flag: the CLI and this file share one config system. Run
+# `statusbar-avb-am824-aaf-bridge --help` for the full list. The entity model
+# is the package's entity_am824_aaf_bridge.bin unless descriptor-storage names
+# another.
+
+# Network interface the entity binds to.
+interface = "eth0"
+
+[gate]
+# Send a stream only while a listener is connected to it.
+talker_on_listener = true

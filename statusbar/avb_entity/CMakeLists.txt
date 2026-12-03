@@ -137,4 +137,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                         PROPERTIES OUTPUT_NAME statusbar-avb-tone-generator)
   set_property(GLOBAL APPEND PROPERTY STATUSBAR_INSTALL_TARGETS
                                       avb_entity_tone_generator_tool)
+
+  add_executable(avb_entity_am824_aaf_bridge_tool
+                 avb_entity_am824_aaf_bridge_tool.cpp)
+  target_link_libraries(avb_entity_am824_aaf_bridge_tool PRIVATE statusbar)
+  # Default --descriptor-storage to the bridge blob shipped by the package
+  # (generated in statusbar/tools/CMakeLists.txt).
+  target_compile_definitions(
+    avb_entity_am824_aaf_bridge_tool
+    PRIVATE
+      STATUSBAR_AVB_DEFAULT_AM824_AAF_BRIDGE_BLOB="${CMAKE_INSTALL_FULL_DATADIR}/statusbar-avb/entity_am824_aaf_bridge.bin"
+  )
+  set_target_properties(avb_entity_am824_aaf_bridge_tool
+                        PROPERTIES OUTPUT_NAME statusbar-avb-am824-aaf-bridge)
+  set_property(GLOBAL APPEND PROPERTY STATUSBAR_INSTALL_TARGETS
+                                      avb_entity_am824_aaf_bridge_tool)
 endif()

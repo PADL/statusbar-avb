@@ -40,6 +40,7 @@ tools run unprivileged; from a build tree, run as root or `setcap` by hand.
 |---|---|---|
 | `statusbar-avb-audio-io` | Dual-format AVB entity: one AM824 and one AAF stream pair plus a CRF media clock. Streams a built-in test tone when nothing feeds it; optional inter-site UDP tunnel (`--udptun.*`). The entity the `statusbar-avb-entity` service runs. | Linux-only |
 | `statusbar-avb-tone-generator` | Talker-only entity: 8 channels of continuous sine tones (white piano keys from C4 by default) as AAF plus a CRF media clock, or AM824 + AAF + CRF, locked to gPTP. The entity the `statusbar-avb-tone-generator` service runs. | Linux-only |
+| `statusbar-avb-am824-aaf-bridge` | AM824 <-> AAF bridge, 96 kHz: an AM824 input's 8 channels out as AAF, an AAF input's (1 to 8) out as AM824, and a CRF output carrying the media clock, which follows the clock source a controller picks: the local clock (default), the AM824 input or the CRF input. The `am824-aaf-bridge` kind of `statusbar-avb-entity`. | Linux-only |
 | `statusbar-avb-am824-io` | AVB entity: one N-ch 48 kHz AM824 listener/talker pair with a configurable DSP biquad (peak EQ). | Linux-only |
 | `statusbar-avb-stereo-io` | AVB entity: one stereo 48 kHz AM824 listener/talker pair with a configurable DSP biquad (descriptors built in). | Linux-only |
 | `statusbar-nanoavb` | Demonstration entity wiring the nanoavb components (ADP/ACMP/MVRP/MSRP/gPTP) under a state-machine supervisor. | all |
@@ -50,6 +51,7 @@ tools run unprivileged; from a build tree, run as root or `setcap` by hand.
 statusbar-avb-audio-io       --interface=eth0
 statusbar-avb-audio-io       --interface=eth0 --descriptor-storage=my_entity.bin --net.backend=xdp
 statusbar-avb-tone-generator --interface=eth0 --streams=aaf+crf --tone.base_note=60
+statusbar-avb-am824-aaf-bridge --interface=eth0
 statusbar-avb-am824-io       --interface=eth0 --descriptor-storage=entity.bin
 statusbar-avb-stereo-io      --interface=eth0 --ptp.driver=linuxptp --ptp.device=/dev/ptp0
 statusbar-nanoavb            --interface=eth0 --ptp.driver=system
@@ -429,8 +431,8 @@ The Debian runtime package (`statusbar-avb`) ships, beside the binaries above:
 | `/usr/local/bin/statusbar-avb-entity` | Lists the entity kinds and selects one: `list`, `show`, `set <kind>`, `set none`. |
 | `/etc/statusbar-avb/node.conf` | `ENTITY=<kind>`: the kind `statusbar-avb-node.service` runs. A dpkg conffile. |
 | `/usr/local/share/statusbar-avb/entities.list` | The selectable kinds: name, program, configuration file in `/etc/statusbar-avb/`, description. |
-| `/etc/statusbar-avb/entity.toml`, `/etc/statusbar-avb/tone-generator.toml` | The two services' configuration; dpkg conffiles, so site edits survive upgrades. Every key is the tool's flag of the same name. The shipped files hold generic defaults only (`interface = "eth0"`, the packaged model, the test tone); peers, keys and CPU pinning are left commented out. |
-| `/usr/local/share/statusbar-avb/entity_audio.bin`, `entity_tone.bin`, `entity_tone_aaf.bin`, `entity_tone_aaf_crf.bin` | The packaged AEM models, compiled at build time from `examples/*.json` by `statusbar-aemxml json2bin`; the defaults of `--descriptor-storage` on the two service entities. |
+| `/etc/statusbar-avb/entity.toml`, `/etc/statusbar-avb/tone-generator.toml`, `/etc/statusbar-avb/am824-aaf-bridge.toml` | The entities' configuration; dpkg conffiles, so site edits survive upgrades. Every key is the tool's flag of the same name. The shipped files hold generic defaults only (`interface = "eth0"`, the packaged model, the test tone); peers, keys and CPU pinning are left commented out. |
+| `/usr/local/share/statusbar-avb/entity_audio.bin`, `entity_tone.bin`, `entity_tone_aaf.bin`, `entity_tone_aaf_crf.bin`, `entity_am824_aaf_bridge.bin` | The packaged AEM models, compiled at build time from `examples/*.json` by `statusbar-aemxml json2bin`; the defaults of `--descriptor-storage` on the service entities and the bridge. |
 | `/lib/udev/rules.d/60-statusbar-ptp.rules` | Makes `/dev/ptp*` world-readable so an unprivileged talker timestamps in the gPTP domain instead of falling back to the system clock. |
 | `/usr/lib/python3/dist-packages/aemxml/` | The Python AEM model package behind `statusbar-aemxml`. |
 
@@ -472,6 +474,6 @@ sudo statusbar-avb-entity set none        # no entity
 `statusbar-avb-entity.service` and `statusbar-avb-tone-generator.service`,
 which would run a second entity on the same interface. Editing `node.conf` by
 hand and restarting `statusbar-avb-node.service` does the same. Each kind's
-settings stay in its own file (`entity.toml` for audio-io, `tone-generator.toml`
+settings stay in its own file (`entity.toml` for audio-io, `am824-aaf-bridge.toml` for the bridge, `tone-generator.toml`
 for the tone generator), so switching kinds keeps both. A new kind is one line
 in `entities.list` and its configuration file.
