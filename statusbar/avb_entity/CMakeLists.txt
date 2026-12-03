@@ -9,6 +9,7 @@ statusbar_add_module(
   avb_entity_am824_io.cpp
   avb_entity_audio_io.cpp
   avb_entity_tone_generator.cpp
+  avb_entity_am824_aaf_bridge.cpp
   avb_entity_host.cpp
   avb_entity_avb_info_mirror.cpp
   avb_entity_ptp4l_grandmaster.cpp
@@ -65,6 +66,7 @@ statusbar_add_module(
   avb_entity_am824_io_test.cpp
   avb_entity_audio_io_test.cpp
   avb_entity_tone_generator_test.cpp
+  avb_entity_am824_aaf_bridge_test.cpp
   avb_entity_sampling_rates_file_test.cpp
   avb_entity_stream_counters_test.cpp
   avb_entity_stream_formats_file_test.cpp
