@@ -172,9 +172,16 @@ echo "=== building statusbar-$PKG .deb packages (Debian $DEBIAN_VERSION) ==="
       -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
     cmake --build /build
     ( cd /build && cpack -G DEB -D CPACK_DEBIAN_PACKAGE_RELEASE="$DEB_REVISION" )
-    rm -f /debs/statusbar-"$PKG"_*.deb /debs/statusbar-"$PKG"-dev_*.deb
+    # Replace the older builds of exactly the packages this build made, by name
+    # and architecture: statusbar-avb-wireshark (Architecture: all) included,
+    # and nothing another architecture left in /debs.
+    for deb in /build/*.deb; do
+      name=$(dpkg-deb -f "$deb" Package)
+      arch=$(dpkg-deb -f "$deb" Architecture)
+      rm -f /debs/"$name"_*_"$arch".deb
+    done
     cp -v /build/*.deb /debs/
   '
 echo "=== statusbar-$PKG packages in $DEB_OUTPUT ==="
 ls -1 "$DEB_OUTPUT"/statusbar-"$PKG"_*.deb \
-      "$DEB_OUTPUT"/statusbar-"$PKG"-dev_*.deb 2>/dev/null || true
+      "$DEB_OUTPUT"/statusbar-"$PKG"-*_*.deb 2>/dev/null || true

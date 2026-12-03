@@ -132,11 +132,17 @@ echo "=== cross-building statusbar-$PKG .deb (target $TARGET_ARCH) ==="
       -DCPACK_DEBIAN_PACKAGE_ARCHITECTURE="$TARGET_ARCH"
     cmake --build /build
     ( cd /build && cpack -G DEB -D CPACK_DEBIAN_PACKAGE_RELEASE="$DEB_REVISION" )
-    rm -f /debs/statusbar-"$PKG"_*_"$TARGET_ARCH".deb \
-          /debs/statusbar-"$PKG"-dev_*_"$TARGET_ARCH".deb
+    # Replace the older builds of exactly the packages this build made, by name
+    # and architecture: statusbar-avb-wireshark (Architecture: all) included,
+    # and nothing another architecture left in /debs.
+    for deb in /build/*.deb; do
+      name=$(dpkg-deb -f "$deb" Package)
+      arch=$(dpkg-deb -f "$deb" Architecture)
+      rm -f /debs/"$name"_*_"$arch".deb
+    done
     cp -v /build/*.deb /debs/
   '
 
 echo "=== statusbar-$PKG packages in $DEB_OUTPUT ==="
 ls -1 "$DEB_OUTPUT"/statusbar-"$PKG"_*_"$TARGET_ARCH".deb \
-      "$DEB_OUTPUT"/statusbar-"$PKG"-dev_*_"$TARGET_ARCH".deb 2>/dev/null || true
+      "$DEB_OUTPUT"/statusbar-"$PKG"-*_*_{"$TARGET_ARCH",all}.deb 2>/dev/null || true
