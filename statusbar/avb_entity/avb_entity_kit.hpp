@@ -286,10 +286,19 @@ class AvbEntityKit
     /// timestamps fall on the far clock's events as well (CrfPhaseFollower;
     /// Milan v1.3 7.6.1, "frequency and phase"). Media thread: call it once
     /// per tick, before the generator's advance().
+    ///
+    /// An INPUT_STREAM clock source at an AM824 input (am824_clock_source()) is followed the same
+    /// way while it is in force: the rate and phase recovered from that stream's timestamps
+    /// (CrfClockRecovery::on_counted_timestamp), its samples the events.
     [[nodiscard]] auto media_rate(double const base_r) noexcept -> double
     {
-        if (crf_clock_source_index_ && active_clock_source_.load(std::memory_order_acquire) == *crf_clock_source_index_) {
-            return crf_phase_.rate(crf_recovery_.estimate(), base_r, media_clock_, media_gptp_ns_.load(std::memory_order_relaxed));
+        auto const active = active_clock_source_.load(std::memory_order_acquire);
+        int64_t const now_ns = media_gptp_ns_.load(std::memory_order_relaxed);
+        if (crf_clock_source_index_ && active == *crf_clock_source_index_) {
+            return crf_phase_.rate(crf_recovery_.estimate(), base_r, media_clock_, now_ns);
+        }
+        if (am824_clock_source_ && active == am824_clock_source_->source) {
+            return stream_phase_.rate(stream_recovery_.estimate(), base_r, media_clock_, now_ns);
         }
         return base_r;
     }
@@ -426,6 +435,15 @@ class AvbEntityKit
     /// first with no CRF clock source; not where the host bound its own consumer with
     /// ListenerStreams::set_crf() before start().
     [[nodiscard]] auto crf_recovery() noexcept -> CrfClockRecovery& { return crf_recovery_; }
+    /// The CLOCK_SOURCE that is an INPUT_STREAM at an AM824 stream input, the first of the model's
+    /// when it has more than one; nullopt for a model with none. Fixed at construction.
+    [[nodiscard]] auto am824_clock_source() const noexcept -> std::optional<uint16_t>
+    {
+        return am824_clock_source_ ? std::optional{am824_clock_source_->source} : std::nullopt;
+    }
+    /// The recovery start() binds to the AM824 input am824_clock_source() locates, unless the host
+    /// bound its own media timestamp consumer there (ListenerStreams::set_media_timestamps()).
+    [[nodiscard]] auto stream_recovery() noexcept -> CrfClockRecovery& { return stream_recovery_; }
 
     // --- The owned collaborators (entities + tools reach through) -------------
     [[nodiscard]] auto host() noexcept -> AvbEntityHost& { return host_; }
@@ -915,6 +933,17 @@ class AvbEntityKit
     [[nodiscard]] auto open_listener_stream(StreamSpec const& spec) -> StatusValue<ieee::Eui48>;
     /// crf_recovery() to opened input @p spec when it is crf_recovery_input() and the host bound none.
     void bind_crf_recovery(StreamSpec const& spec);
+    /// stream_recovery() to opened input @p spec when am824_clock_source() locates it and the host
+    /// bound none.
+    void bind_stream_recovery(StreamSpec const& spec);
+    /// The model's first INPUT_STREAM clock source at an AM824 stream input, and that input.
+    struct Am824ClockSource;
+    [[nodiscard]] auto find_am824_clock_source() const -> std::optional<Am824ClockSource>;
+    /// The constructor's clock sources: the authored one in force, the CRF clock source, the AM824 one.
+    void adopt_clock_sources(uint16_t initial_clock_source, std::optional<uint16_t> crf_clock_source_index);
+    /// The stream input whose lock is the media clock's (media_clock_locked()): the CRF input or the
+    /// AM824 input whose clock source is in force; nullopt under any other source.
+    [[nodiscard]] auto followed_input() const -> std::optional<uint16_t>;
     /// The STREAM_INPUT the CRF clock source locates when it is of the InputStream kind; nullopt
     /// otherwise, and with no CRF clock source.
     [[nodiscard]] auto crf_clock_source_input() const -> std::optional<uint16_t>;
@@ -1030,6 +1059,11 @@ class AvbEntityKit
     CrfClockRecovery crf_recovery_;
     /// Holds the media clock on the CRF stream's phase while media_rate() follows it. Media thread only.
     CrfPhaseFollower crf_phase_{};
+    /// The media clock of the AM824 input am824_clock_source() locates, recovered from its
+    /// timestamps on the RX thread, and the follower that holds the media clock on its phase while
+    /// that source is in force (media thread).
+    CrfClockRecovery stream_recovery_;
+    CrfPhaseFollower stream_phase_{};
     /// The media clock generator and the gPTP time of its last tick, as the constructor was
     /// handed them: what crf_phase_ compares the CRF stream's timestamps with.
     ptpclient::MediaClockGenerator const& media_clock_;
@@ -1041,6 +1075,13 @@ class AvbEntityKit
     std::optional<uint16_t> crf_clock_source_index_{};
     /// What each CLOCK_SOURCE of the model is, by descriptor index. Fixed at construction.
     ClockSourceKinds clock_source_kinds_;
+    /// am824_clock_source() and the AM824 input it locates. Fixed at construction.
+    struct Am824ClockSource
+    {
+        uint16_t source;
+        uint16_t input;
+    };
+    std::optional<Am824ClockSource> am824_clock_source_{};
     /// The External clock sources run_clock_source() named, by descriptor index.
     std::bitset<MAX_CLOCK_SOURCES> external_clock_sources_run_{};
     /// crf_media_clock_events() at the last cycle's look; nullopt while the media clock followed no CRF input.

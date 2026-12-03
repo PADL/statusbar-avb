@@ -100,16 +100,23 @@ AvbEntityKit::AvbEntityKit(
           last_gptp_ns,
           memory_resource)}
     , crf_recovery_{CrfClockRecovery::Config{.event_rate_hz = sample_rate}}
+    , stream_recovery_{CrfClockRecovery::Config{.event_rate_hz = sample_rate}}
     , media_clock_{media_clock}
     , media_gptp_ns_{last_gptp_ns}
     , admitted_{admitted_talker_streams(RawTimePoint{})}  // a new gate has no stamp: any instant will do
 {
-    active_clock_source_.store(initial_clock_source, std::memory_order_relaxed);
-    crf_clock_source_index_ = crf_clock_source_index;
+    adopt_clock_sources(initial_clock_source, crf_clock_source_index);
     make_listener_streams(last_gptp_ns, audio_sink);
     configure_control_plane();
     seed_talker_streams();
     install_hooks();
+}
+
+void AvbEntityKit::adopt_clock_sources(uint16_t const initial_clock_source, std::optional<uint16_t> const crf_clock_source_index)
+{
+    active_clock_source_.store(initial_clock_source, std::memory_order_relaxed);
+    crf_clock_source_index_ = crf_clock_source_index;
+    am824_clock_source_ = find_am824_clock_source();
 }
 
 void AvbEntityKit::install_hooks()
@@ -1458,7 +1465,8 @@ auto AvbEntityKit::retime_streams(uint32_t const rate, RetimedFormats const& ret
 
 void AvbEntityKit::follow_unit_rate(uint32_t const rate)
 {
-    crf_recovery_.set_event_rate(rate);  // a CRF stream followed is counted in events of the new rate
+    crf_recovery_.set_event_rate(rate);     // a CRF stream followed is counted in events of the new rate
+    stream_recovery_.set_event_rate(rate);  // and an AM824 stream's samples are at the new rate
     // Milan v1.3 5.3.5.1: "The current sampling rate shall be saved in a non-volatile memory".
     save_sampling_rate(rate);
 }
@@ -2090,6 +2098,7 @@ auto AvbEntityKit::open_listener_stream(StreamSpec const& spec) -> StatusValue<i
         return failure(status.error());
     }
     bind_crf_recovery(spec);
+    bind_stream_recovery(spec);
     bool const is_audio = spec.format.kind == StreamKind::am824 || spec.format.kind == StreamKind::aaf;
     auto const* slot = is_audio ? talker_->slot_of(spec.format.kind) : nullptr;
     return success(slot != nullptr ? slot->dest_mac : ieee::Eui48{});
@@ -2101,6 +2110,32 @@ void AvbEntityKit::bind_crf_recovery(StreamSpec const& spec)
     if (slot != nullptr && !slot->on_crf && crf_recovery_input() == spec.index) {
         listener_->set_crf(spec.index, crf_recovery_.make_consumer());
     }
+}
+
+void AvbEntityKit::bind_stream_recovery(StreamSpec const& spec)
+{
+    auto const* slot = listener_->slot_for(spec.index);
+    if (slot != nullptr && !slot->on_media_timestamp && am824_clock_source_ && am824_clock_source_->input == spec.index) {
+        (void)listener_->set_media_timestamps(spec.index, stream_recovery_.make_counted_consumer());
+    }
+}
+
+auto AvbEntityKit::find_am824_clock_source() const -> std::optional<Am824ClockSource>
+{
+    auto const is_am824 = [this](uint16_t const input) {
+        return std::ranges::any_of(listener_specs_, [input](StreamSpec const& spec) {
+            return spec.index == input && spec.format.kind == StreamKind::am824;
+        });
+    };
+    for (uint16_t source = 0; source < clock_source_kinds_.size(); ++source) {
+        auto const input = clock_source_kinds_[source] == ClockSourceKind::InputStream
+            ? located_stream_input(storage_handler_.storage(), source)
+            : std::nullopt;
+        if (input.has_value() && is_am824(*input)) {
+            return Am824ClockSource{.source = source, .input = *input};
+        }
+    }
+    return std::nullopt;
 }
 
 auto AvbEntityKit::crf_clock_source_input() const -> std::optional<uint16_t>
@@ -2259,11 +2294,21 @@ void AvbEntityKit::count_grandmaster(bool const in_force) noexcept
     }
 }
 
+auto AvbEntityKit::followed_input() const -> std::optional<uint16_t>
+{
+    auto const active = active_clock_source();
+    if (crf_clock_source_index_.has_value() && active == *crf_clock_source_index_) {
+        return crf_recovery_input();
+    }
+    return am824_clock_source_ && active == am824_clock_source_->source ? std::optional{am824_clock_source_->input} : std::nullopt;
+}
+
 auto AvbEntityKit::media_clock_locked() const -> bool
 {
-    bool const crf_in_force = crf_clock_source_index_.has_value() && active_clock_source() == *crf_clock_source_index_;
-    if (crf_in_force) {
-        auto const input = crf_recovery_input();
+    bool const input_in_force = (crf_clock_source_index_.has_value() && active_clock_source() == *crf_clock_source_index_) ||
+        (am824_clock_source_ && active_clock_source() == am824_clock_source_->source);
+    if (input_in_force) {
+        auto const input = followed_input();
         auto const* const slot = input.has_value() && listener_ != nullptr ? listener_->slot_for(*input) : nullptr;
         return slot != nullptr && slot->counters.is_locked.load(std::memory_order_acquire);
     }

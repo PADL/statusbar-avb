@@ -3252,6 +3252,49 @@ TEST(avb_entity_kit_entity_counters, under_the_crf_clock_source_the_clock_domain
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
 }
 
+// With the AM824 input's clock source in force the media clock is the AM824 talker's: the domain is locked while
+// that input is locked on its stream, whatever the grandmaster does, as under a CRF input's.
+TEST(avb_entity_kit_entity_counters, under_the_am824_input_clock_source_the_clock_domain_follows_that_inputs_lock)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "classic"), uint16_t{2}};  // the dual model: source 1 is its AM824 input
+    EXPECT_TRUE(kit->am824_clock_source() == std::optional<uint16_t>{1});
+    bring_up(kit);
+    announce_grandmaster(kit, 0x01, 1'000'000'000);
+    end_cycle_at(kit, 1);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{1, 0}));  // the internal source: the grandmaster's
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, atdecc::aem::AemClockSourcePayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemClockSourcePayload const am824_source{
+        .descriptor_type = CLOCK_DOMAIN, .descriptor_index = 0, .clock_source_index = 1};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    EXPECT_EQ(
+        kit->host().components().aem_handler.handle_command(header, make_const_span(am824_source), out).status,
+        atdecc::AEM_STATUS_SUCCESS);
+    end_cycle_at(kit, 2);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{1, 1}));  // the AM824 input is not locked yet
+
+    auto* const slot = kit->listener()->slot_for(0);
+    EXPECT_TRUE(slot != nullptr && slot->am824.has_value());
+    if (slot == nullptr) {
+        return;
+    }
+    EXPECT_EQ(streaming_command(StreamOf{.kit = kit, .index = 0}, atdecc::AEM_COMMAND_START_STREAMING), atdecc::AEM_STATUS_SUCCESS);
+    auto const receiving = [slot] { slot->counters.frames_rx.fetch_add(1); };
+    slot->counters.is_locked.store(true);
+    receiving();
+    end_cycle_at(kit, 3);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{2, 1}));
+    kit->host().net_handlers()->gptp_handler().tick(10'000'000'000);  // the grandmaster goes: not this clock's
+    receiving();
+    end_cycle_at(kit, 10);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{2, 1}));
+    slot->counters.is_locked.store(false);
+    end_cycle_at(kit, 11);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{2, 2}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
+}
+
 // Milan v1.3 Table 5.20: a GET_COUNTERS notification when a counter is updated, one a second per descriptor at most.
 TEST(avb_entity_kit_entity_counters, a_change_of_the_interface_or_domain_counters_is_notified_under_milan_once_a_second)
 {

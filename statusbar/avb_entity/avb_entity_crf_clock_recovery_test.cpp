@@ -415,8 +415,6 @@ TEST(crf_phase, an_estimate_that_is_not_locked_gives_the_entitys_own_rate)
     EXPECT_FALSE(f.follower.phase_error_ns().has_value());
 }
 
-TEST_MAIN(statusbar_avb_entity, avb_entity_crf_clock_recovery_test)
-
 namespace {
 
 /// An AM824 talker's timestamps at 96 kHz: one every SYT_INTERVAL (16) samples of a media clock
@@ -575,3 +573,5 @@ TEST(counted_recovery, the_counted_consumer_restarts_on_a_toggled_mr_and_a_new_s
     feed(1, true, 2);
     EXPECT_EQ(rec.estimate().samples, 1U);
 }
+
+TEST_MAIN(statusbar_avb_entity, avb_entity_crf_clock_recovery_test)

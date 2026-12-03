@@ -2188,4 +2188,76 @@ TEST(avb_entity_kit_crf, a_consumer_the_host_binds_before_start_is_kept)
     EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{0});
 }
 
+namespace {
+
+/// A classic entity over the dual-format model (examples/dual.json): AM824, AAF and CRF inputs,
+/// and clock sources Internal (0), INPUT_STREAM at the AM824 input (1) and at the CRF input (2).
+auto dual_config() -> AvbEntityAudioIOConfig
+{
+    auto config = make_config(2, "classic");
+    config.descriptor_storage_blob = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_audio.bin");
+    return config;
+}
+
+/// @p n timestamps of an AM824 talker at 48 kHz whose clock runs at @p ratio of nominal, one every
+/// SYT_INTERVAL (8) samples, into STREAM_INPUT @p index's media timestamp consumer; false with none bound.
+auto feed_am824_timestamps(KitUnderTest& kit, uint16_t const index, int const n, double const ratio) -> bool
+{
+    auto* const slot = kit->listener()->slot_for(index);
+    if (slot == nullptr || !slot->on_media_timestamp) {
+        return false;
+    }
+    for (int k = 0; k < n; ++k) {
+        double const nominal_ns = static_cast<double>(k * 8) * 1e9 / 48'000.0;
+        auto const ts = static_cast<uint64_t>(1'000'000'000LL + std::llround(nominal_ns * ratio));
+        slot->on_media_timestamp(ts, static_cast<uint32_t>(k * 8), static_cast<int64_t>(ts) - 1'000'000, false, 1);
+    }
+    return true;
+}
+
+}  // namespace
+
+// The model's INPUT_STREAM clock source at an AM824 input is found, and start() hands that input's
+// timestamps to the stream recovery, not the CRF recovery; no other input gets a consumer.
+TEST(avb_entity_kit_am824_clock, the_am824_input_clock_source_feeds_the_stream_recovery)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    EXPECT_TRUE(kit->am824_clock_source() == std::optional<uint16_t>{1});
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_FALSE(feed_am824_timestamps(kit, 1, 1, 1.0));
+    EXPECT_FALSE(feed_am824_timestamps(kit, 2, 1, 1.0));
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 40, 1.0));
+    EXPECT_EQ(kit->stream_recovery().estimate().samples, uint64_t{40});
+    EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{0});
+}
+
+TEST(avb_entity_kit_am824_clock, a_model_without_one_has_no_am824_clock_source)
+{
+    KitUnderTest kit{make_config(2, "classic")};  // the tone model: no stream input at all
+    EXPECT_FALSE(kit->am824_clock_source().has_value());
+}
+
+// An INPUT_STREAM clock source at a CRF input is the CRF recovery's, not an AM824 clock source.
+TEST(avb_entity_kit_am824_clock, an_input_stream_clock_source_at_a_crf_input_is_no_am824_clock_source)
+{
+    KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
+    EXPECT_FALSE(kit->am824_clock_source().has_value());
+}
+
+// While the AM824 input's clock source is in force the media clock runs at the rate recovered from
+// that stream; under the local clock it runs at the entity's own rate, the stream notwithstanding.
+TEST(avb_entity_kit_am824_clock, the_media_clock_follows_the_am824_talker_while_its_clock_source_is_in_force)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    double const ratio = 1.0 + 20e-6;
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 2000, ratio));  // 333 ms of a talker 20 ppm fast
+    EXPECT_TRUE(kit->stream_recovery().estimate().locked);
+    EXPECT_TRUE(kit->media_rate(1.0) == 1.0);  // the local clock is the authored default
+    EXPECT_EQ(set_clock_source(kit, 1), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(std::abs(kit->media_rate(1.0) - ratio) < 1e-7);
+    EXPECT_EQ(set_clock_source(kit, 0), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(kit->media_rate(1.0) == 1.0);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_kit_test)
