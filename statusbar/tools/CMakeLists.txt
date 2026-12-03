@@ -127,6 +127,20 @@ install(
   DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
   COMPONENT runtime)
 
+# AM824 <-> AAF bridge blob (AM824, AAF and CRF in; AM824, AAF and CRF out; the
+# local clock, the AM824 input or the CRF input as the media clock).
+# entity_am824_aaf_bridge.bin.
+set(STATUSBAR_AVB_AM824_AAF_BRIDGE_BLOB
+    "${CMAKE_CURRENT_BINARY_DIR}/entity_am824_aaf_bridge.bin")
+_statusbar_avb_entity_blob("${STATUSBAR_AVB_AM824_AAF_BRIDGE_BLOB}"
+                           "am824-aaf-bridge" "entity_am824_aaf_bridge.bin")
+add_custom_target(statusbar_avb_am824_aaf_bridge_blob ALL
+                  DEPENDS "${STATUSBAR_AVB_AM824_AAF_BRIDGE_BLOB}")
+install(
+  FILES "${STATUSBAR_AVB_AM824_AAF_BRIDGE_BLOB}"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
+  COMPONENT runtime)
+
 # --- AEM model JSON -> blob build-proof + validation tests ---
 # Compile every declarative model to a build-tree blob (build-time proof the
 # json2bin pipeline runs for all shapes, including the ones with no runtime
@@ -138,6 +152,7 @@ install(
 set(_aem_json_blobs)
 foreach(
   _m
+  am824-aaf-bridge
   bridge
   crf-generator
   dual

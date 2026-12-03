@@ -1,0 +1,416 @@
+{
+  "$schema": "../standards/ieee1722.1-schema/atdecc_aem.schema.json",
+  "entity": {
+    "vendor": "Statusbar",
+    "model": "AM824 AAF Bridge",
+    "name": "AVB AM824 AAF Bridge",
+    "firmware": "${version}",
+    "capabilities": [
+      "AEM_SUPPORTED",
+      "CLASS_A_SUPPORTED",
+      "GPTP_SUPPORTED"
+    ],
+    "talker": {
+      "capabilities": [
+        "IMPLEMENTED",
+        "AUDIO_SOURCE",
+        "MEDIA_CLOCK_SOURCE"
+      ],
+      "stream_sources": 3
+    },
+    "listener": {
+      "capabilities": [
+        "IMPLEMENTED",
+        "AUDIO_SINK"
+      ],
+      "stream_sinks": 3
+    },
+    "configurations": [
+      {
+        "name": "Bridge96k",
+        "streams_in": [
+          {
+            "name": "AM824 Input",
+            "symbol": "am824_in",
+            "format": "0x00A0040860000800",
+            "flags": [
+              "CLASS_A"
+            ],
+            "buffer_length": 2126000
+          },
+          {
+            "name": "AAF Input",
+            "symbol": "aaf_in",
+            "format": {
+              "type": "AAF",
+              "rate": 96000,
+              "channels": 8,
+              "depth": 32
+            },
+            "formats": [
+              {
+                "type": "AAF",
+                "rate": 96000,
+                "channels": 8,
+                "depth": 32,
+                "up_to": true
+              }
+            ],
+            "flags": [
+              "CLASS_A"
+            ],
+            "buffer_length": 2126000
+          },
+          {
+            "name": "CRF Input",
+            "symbol": "crf_in",
+            "format": "0x041060010000BB80",
+            "flags": [
+              "CLASS_A"
+            ],
+            "buffer_length": 2126000
+          }
+        ],
+        "streams_out": [
+          {
+            "name": "AM824 Output",
+            "symbol": "am824_out",
+            "format": "0x00A0040860000800",
+            "flags": [
+              "CLASS_A"
+            ]
+          },
+          {
+            "name": "AAF Output",
+            "symbol": "aaf_out",
+            "format": {
+              "type": "AAF",
+              "rate": 96000,
+              "channels": 8,
+              "depth": 32
+            },
+            "flags": [
+              "CLASS_A"
+            ]
+          },
+          {
+            "name": "CRF Output",
+            "symbol": "crf_out",
+            "format": "0x041060010000BB80",
+            "flags": [
+              "CLASS_A"
+            ]
+          }
+        ],
+        "audio_units": [
+          {
+            "name": "Bridge",
+            "rates": [
+              96000
+            ],
+            "input_ports": [
+              {
+                "clusters": [
+                  {
+                    "name": "AM824 In 1",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 In 2",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 In 3",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 In 4",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 In 5",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 In 6",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 In 7",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 In 8",
+                    "channels": 1
+                  }
+                ]
+              },
+              {
+                "clusters": [
+                  {
+                    "name": "AAF In 1",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF In 2",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF In 3",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF In 4",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF In 5",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF In 6",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF In 7",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF In 8",
+                    "channels": 1
+                  }
+                ]
+              }
+            ],
+            "output_ports": [
+              {
+                "clusters": [
+                  {
+                    "name": "AM824 Out 1",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 Out 2",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 Out 3",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 Out 4",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 Out 5",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 Out 6",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 Out 7",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AM824 Out 8",
+                    "channels": 1
+                  }
+                ],
+                "maps": [
+                  {
+                    "stream": 0,
+                    "stream_ch": 0,
+                    "cluster": 0,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 1,
+                    "cluster": 1,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 2,
+                    "cluster": 2,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 3,
+                    "cluster": 3,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 4,
+                    "cluster": 4,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 5,
+                    "cluster": 5,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 6,
+                    "cluster": 6,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 7,
+                    "cluster": 7,
+                    "cluster_ch": 0
+                  }
+                ]
+              },
+              {
+                "clusters": [
+                  {
+                    "name": "AAF Out 1",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF Out 2",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF Out 3",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF Out 4",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF Out 5",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF Out 6",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF Out 7",
+                    "channels": 1
+                  },
+                  {
+                    "name": "AAF Out 8",
+                    "channels": 1
+                  }
+                ],
+                "maps": [
+                  {
+                    "stream": 1,
+                    "stream_ch": 0,
+                    "cluster": 0,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 1,
+                    "cluster": 1,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 2,
+                    "cluster": 2,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 3,
+                    "cluster": 3,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 4,
+                    "cluster": 4,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 5,
+                    "cluster": 5,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 6,
+                    "cluster": 6,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 7,
+                    "cluster": 7,
+                    "cluster_ch": 0
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "jacks_in": [
+          {
+            "name": "JackInput",
+            "type": "DIGITAL"
+          }
+        ],
+        "jacks_out": [
+          {
+            "name": "JackOutput",
+            "type": "DIGITAL"
+          }
+        ],
+        "avb_interfaces": [
+          {
+            "name": "eth0",
+            "flags": [
+              "GPTP_SUPPORTED",
+              "SRP_SUPPORTED"
+            ]
+          }
+        ],
+        "clock_sources": [
+          {
+            "name": "Local",
+            "type": "INTERNAL",
+            "location_type": 2,
+            "location_index": 0
+          },
+          {
+            "name": "AM824 Input",
+            "type": "INPUT_STREAM",
+            "location_type": 5,
+            "location_index": 0
+          },
+          {
+            "name": "CRF Input",
+            "type": "INPUT_STREAM",
+            "location_type": 5,
+            "location_index": 2
+          }
+        ],
+        "clock_domains": [
+          {
+            "name": "ClockDomain",
+            "source": 0,
+            "sources": [
+              0,
+              1,
+              2
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
