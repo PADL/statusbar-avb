@@ -4,8 +4,11 @@ Documentation=file:/etc/statusbar-avb/node.conf
 # One entity per interface: this unit and the single-entity units never run
 # together. `statusbar-avb-entity set` also disables those units.
 Conflicts=statusbar-avb-entity.service statusbar-avb-tone-generator.service
-After=network-online.target gptp.service
-Wants=network-online.target
+# Not network-online: an entity needs its link, not an IP address, and a link
+# with no DHCP server (a cable straight to a computer) holds network-online
+# back until NetworkManager-wait-online times out. Restart=on-failure covers
+# an interface that is not there yet.
+After=network.target gptp.service
 
 [Service]
 Type=simple

@@ -1,11 +1,14 @@
 [Unit]
 Description=StatusBar AVB tone generator (AVDECC talker: AAF/AM824/CRF piano tones)
 Documentation=file:/etc/statusbar-avb/tone-generator.toml
-# Order after the network and, if present, the gPTP daemon. Ordering on a unit
-# that does not exist is a harmless no-op, so this works whether or not
-# linuxptp/gptp.service is installed on a given host.
-After=network-online.target gptp.service
-Wants=network-online.target
+# Order after the network stack and, if present, the gPTP daemon. Ordering on
+# a unit that does not exist is a harmless no-op, so this works whether or not
+# linuxptp/gptp.service is installed on a given host. Not network-online: the
+# entity needs its link, not an IP address, and a link with no DHCP server (a
+# cable straight to a computer) holds network-online back until
+# NetworkManager-wait-online times out. Restart=on-failure covers an interface
+# that is not there yet.
+After=network.target gptp.service
 
 [Service]
 Type=simple
