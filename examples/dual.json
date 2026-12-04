@@ -32,11 +32,18 @@
           {
             "name": "StreamInputAM824",
             "symbol": "am824_in",
-            "format": "0x00A0040860000800",
+            "format": "0x00A0040840000800",
             "flags": [
               "CLASS_A"
             ],
-            "buffer_length": 2126000
+            "buffer_length": 2126000,
+            "formats": [
+              "0x00A0040840000800",
+              "0x00A0040860000800"
+            ],
+            "localized_description": {
+              "en": "StreamInputAM824"
+            }
           },
           {
             "name": "StreamInputAAF",
@@ -59,7 +66,10 @@
             "flags": [
               "CLASS_A"
             ],
-            "buffer_length": 2126000
+            "buffer_length": 2126000,
+            "localized_description": {
+              "en": "StreamInputAAF"
+            }
           },
           {
             "name": "StreamInputCRF",
@@ -68,17 +78,23 @@
             "flags": [
               "CLASS_A"
             ],
-            "buffer_length": 2126000
+            "buffer_length": 2126000,
+            "localized_description": {
+              "en": "StreamInputCRF"
+            }
           }
         ],
         "streams_out": [
           {
             "name": "StreamOutputAM824",
             "symbol": "am824_out",
-            "format": "0x00A0040860000800",
+            "format": "0x00A0040840000800",
             "flags": [
               "CLASS_A"
-            ]
+            ],
+            "localized_description": {
+              "en": "StreamOutputAM824"
+            }
           },
           {
             "name": "StreamOutputAAF",
@@ -91,7 +107,10 @@
             },
             "flags": [
               "CLASS_A"
-            ]
+            ],
+            "localized_description": {
+              "en": "StreamOutputAAF"
+            }
           },
           {
             "name": "StreamOutputCRF",
@@ -99,7 +118,10 @@
             "format": "0x041060010000BB80",
             "flags": [
               "CLASS_A"
-            ]
+            ],
+            "localized_description": {
+              "en": "StreamOutputCRF"
+            }
           }
         ],
         "audio_units": [
@@ -355,7 +377,10 @@
                   }
                 ]
               }
-            ]
+            ],
+            "localized_description": {
+              "en": "Audio"
+            }
           }
         ],
         "jacks_in": [
@@ -376,7 +401,10 @@
             "flags": [
               "GPTP_SUPPORTED",
               "SRP_SUPPORTED"
-            ]
+            ],
+            "localized_description": {
+              "en": "Ethernet"
+            }
           }
         ],
         "clock_sources": [
@@ -384,19 +412,28 @@
             "name": "Internal",
             "type": "INTERNAL",
             "location_type": 2,
-            "location_index": 0
+            "location_index": 0,
+            "localized_description": {
+              "en": "Internal"
+            }
           },
           {
             "name": "InputStream",
             "type": "INPUT_STREAM",
             "location_type": 5,
-            "location_index": 0
+            "location_index": 0,
+            "localized_description": {
+              "en": "AM824 Input"
+            }
           },
           {
             "name": "CRFInput",
             "type": "INPUT_STREAM",
             "location_type": 5,
-            "location_index": 2
+            "location_index": 2,
+            "localized_description": {
+              "en": "CRF Input"
+            }
           }
         ],
         "clock_domains": [
@@ -407,9 +444,15 @@
               0,
               1,
               2
-            ]
+            ],
+            "localized_description": {
+              "en": "Media Clock"
+            }
           }
-        ]
+        ],
+        "localized_description": {
+          "en": "Audio 96 kHz"
+        }
       }
     ]
   }

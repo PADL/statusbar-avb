@@ -275,6 +275,29 @@ def _current_format_faults(config) -> list[str]:
     ]
 
 
+def _is_am824_up_to(fmt: int) -> bool:
+    """An IEC 61883-6 AM824 stream format (1722.1-2021 7.3.2) with ut, "up to
+    dbs channels", set."""
+    return (fmt >> 48) & 0xFFFF == 0x00A0 and (fmt >> 24) & 0x20 != 0
+
+
+def _exact_current_format_faults(config) -> list[str]:
+    """A stream's current_format names the channel count it carries: ut is for a
+    formats list (a listener taking up to dbs channels). A controller may set the
+    exact AM824 format (ut clear) on every AM824 stream it connects, and an entity
+    whose formats lack it answers NOT_SUPPORTED. Not a Milan rule; one the shipped
+    models keep."""
+    return [
+        f"{kind} '{stream.object_name}' has the up-to AM824 format {stream.current_format:#018x} as its current one"
+        for kind, streams in (
+            ("STREAM_INPUT", config.streams_input),
+            ("STREAM_OUTPUT", config.streams_output),
+        )
+        for stream in streams
+        if _is_am824_up_to(stream.current_format)
+    ]
+
+
 def _output_mapping_faults(config) -> list[str]:
     """5.3.3.9: one static mapping at most for a channel of a Stream Output."""
     seen: set[tuple[int, int]] = set()
@@ -354,6 +377,7 @@ def milan_model_faults(entity) -> list[str]:
         faults += _input_mapping_faults(config)
         faults += _input_format_faults(config)
         faults += _current_format_faults(config)
+        faults += _exact_current_format_faults(config)
         faults += _media_clock_stream_faults(config)
         faults += _clock_source_faults(config)
         faults += _timing_chain_faults(config)

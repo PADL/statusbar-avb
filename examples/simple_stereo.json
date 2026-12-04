@@ -33,7 +33,11 @@
           {
             "name": "Input",
             "symbol": "STREAM_INPUT_0",
-            "format": "0x00A0020860000200",
+            "format": "0x00A0020840000200",
+            "formats": [
+              "0x00A0020840000200",
+              "0x00A0020860000200"
+            ],
             "flags": [
               "CLASS_A"
             ],
@@ -44,7 +48,7 @@
           {
             "name": "Output",
             "symbol": "STREAM_OUTPUT_0",
-            "format": "0x00A0020860000200",
+            "format": "0x00A0020840000200",
             "flags": [
               "CLASS_A"
             ]

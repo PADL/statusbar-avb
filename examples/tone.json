@@ -31,7 +31,7 @@
           {
             "name": "StreamOutputAM824",
             "symbol": "am824_out",
-            "format": "0x00A0040860000800",
+            "format": "0x00A0040840000800",
             "flags": [
               "CLASS_A"
             ]
