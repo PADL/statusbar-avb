@@ -40,7 +40,7 @@ tools run unprivileged; from a build tree, run as root or `setcap` by hand.
 |---|---|---|
 | `statusbar-avb-audio-io` | Dual-format AVB entity: one AM824 and one AAF stream pair plus a CRF media clock. Streams a built-in test tone when nothing feeds it; optional inter-site UDP tunnel (`--udptun.*`). The entity the `statusbar-avb-entity` service runs. | Linux-only |
 | `statusbar-avb-tone-generator` | Talker-only entity: 8 channels of continuous sine tones (white piano keys from C4 by default) as AAF plus a CRF media clock, or AM824 + AAF + CRF, locked to gPTP. The entity the `statusbar-avb-tone-generator` service runs. | Linux-only |
-| `statusbar-avb-am824-aaf-bridge` | AM824 <-> AAF bridge, 96 kHz: an AM824 input's 8 channels out as AAF, an AAF input's (1 to 8) out as AM824, and a CRF output carrying the media clock, which follows the clock source a controller picks: the local clock (default), the AM824 input or the CRF input. The `am824-aaf-bridge` kind of `statusbar-avb-entity`. | Linux-only |
+| `statusbar-avb-am824-aaf-bridge` | AM824 <-> AAF bridge, 96 kHz: an AM824 input's 8 channels out as AAF, an AAF input's (1 to 8) out as AM824, and a CRF output carrying the media clock, which follows the clock source a controller picks: the local clock (default), the AM824 input or the CRF input. The `am824-aaf-bridge` kind of `statusbar-avb-entity`. Its Mac-compatible model (`entity_am824_aaf_bridge_mac.bin`, model ID `70:b3:d5:ff:fe:ed:c0:05`) gives the AM824 input port a static AUDIO_MAP, which a Mac needs to send it audio, and keeps the AAF input's mappings dynamic; `am824-aaf-bridge.toml` selects it. | Linux-only |
 | `statusbar-avb-am824-io` | AVB entity: one N-ch 48 kHz AM824 listener/talker pair with a configurable DSP biquad (peak EQ). | Linux-only |
 | `statusbar-avb-stereo-io` | AVB entity: one stereo 48 kHz AM824 listener/talker pair with a configurable DSP biquad (descriptors built in). | Linux-only |
 | `statusbar-nanoavb` | Demonstration entity wiring the nanoavb components (ADP/ACMP/MVRP/MSRP/gPTP) under a state-machine supervisor. | all |
@@ -52,6 +52,7 @@ statusbar-avb-audio-io       --interface=eth0
 statusbar-avb-audio-io       --interface=eth0 --descriptor-storage=my_entity.bin --net.backend=xdp
 statusbar-avb-tone-generator --interface=eth0 --streams=aaf+crf --tone.base_note=60
 statusbar-avb-am824-aaf-bridge --interface=eth0
+statusbar-avb-am824-aaf-bridge --interface=eth0 --descriptor-storage=/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_mac.bin --entity.model_id=70:b3:d5:ff:fe:ed:c0:05
 statusbar-avb-am824-io       --interface=eth0 --descriptor-storage=entity.bin
 statusbar-avb-stereo-io      --interface=eth0 --ptp.driver=linuxptp --ptp.device=/dev/ptp0
 statusbar-nanoavb            --interface=eth0 --ptp.driver=system

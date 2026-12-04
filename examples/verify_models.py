@@ -314,13 +314,29 @@ def _output_mapping_faults(config) -> list[str]:
     return faults
 
 
-def _input_mapping_faults(config) -> list[str]:
-    """5.3.3.7, 5.3.3.9: a Stream Port Input has no AUDIO_MAP; its mappings are dynamic."""
+def _maps_only_am824(config, port) -> bool:
+    """Whether every static mapping of @p port takes an AM824 Stream Input's channel."""
+    mappings = [m for amap in port.maps for m in amap.mappings]
+    return bool(mappings) and all(
+        m.stream_index < len(config.streams_input)
+        and (config.streams_input[m.stream_index].current_format >> 48) & 0xFFFF
+        == 0x00A0
+        for m in mappings
+    )
+
+
+def _input_mapping_faults(config, static_am824_inputs: bool = False) -> list[str]:
+    """5.3.3.7, 5.3.3.9: a Stream Port Input has no AUDIO_MAP; its mappings are dynamic.
+
+    With @p static_am824_inputs, a port whose static mappings all take AM824 stream
+    channels is let through: the one rule a Mac-compatible model breaks (a Mac reads
+    a listener's channels from static maps only), and only for AM824, which Milan
+    controllers do not connect."""
     return [
         f"STREAM_PORT_INPUT {index} of AUDIO_UNIT '{unit.object_name}' has {len(port.maps)} AUDIO_MAP"
         for unit in config.audio_units
         for index, port in enumerate(unit.input_stream_ports)
-        if port.maps
+        if port.maps and not (static_am824_inputs and _maps_only_am824(config, port))
     ]
 
 
@@ -364,7 +380,7 @@ def stream_offset_faults(descs) -> list[str]:
     return faults
 
 
-def milan_model_faults(entity) -> list[str]:
+def milan_model_faults(entity, static_am824_inputs: bool = False) -> list[str]:
     """What in @p entity breaks a Milan v1.3 5.3.3 rule a model decides.
 
     Not held here: what the entity adds when it runs as a Milan one (the
@@ -374,7 +390,7 @@ def milan_model_faults(entity) -> list[str]:
     for config in entity.configurations:
         faults += _cluster_faults(config)
         faults += _output_mapping_faults(config)
-        faults += _input_mapping_faults(config)
+        faults += _input_mapping_faults(config, static_am824_inputs)
         faults += _input_format_faults(config)
         faults += _current_format_faults(config)
         faults += _exact_current_format_faults(config)
@@ -395,6 +411,11 @@ def milan_model_faults(entity) -> list[str]:
     return faults
 
 
+# The Mac-compatible models: static maps on their AM824 Stream Port Inputs (see
+# _input_mapping_faults); every other Milan rule holds for them.
+STATIC_AM824_INPUT_MODELS = {"am824-aaf-bridge-mac"}
+
+
 def main() -> int:
     failures = 0
     # Variables the models may reference (the build passes the real values via
@@ -403,7 +424,9 @@ def main() -> int:
     for path in sorted(HERE.glob("*.json")):
         try:
             entity = read_json(str(path), variables=variables)
-            if faults := milan_model_faults(entity):
+            if faults := milan_model_faults(
+                entity, path.stem in STATIC_AM824_INPUT_MODELS
+            ):
                 raise ValueError("not a Milan model: " + "; ".join(faults))
             descs, syms = flatten(entity)
             if faults := stream_offset_faults(descs):

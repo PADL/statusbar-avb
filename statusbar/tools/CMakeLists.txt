@@ -141,6 +141,22 @@ install(
   DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
   COMPONENT runtime)
 
+# The Mac-compatible variant of the bridge: a static AUDIO_MAP on its AM824
+# input port, which a Mac reads (it reads no dynamic mappings), and the AAF
+# input's mappings dynamic as Milan has them. am824-aaf-bridge.toml selects it.
+# entity_am824_aaf_bridge_mac.bin.
+set(STATUSBAR_AVB_AM824_AAF_BRIDGE_MAC_BLOB
+    "${CMAKE_CURRENT_BINARY_DIR}/entity_am824_aaf_bridge_mac.bin")
+_statusbar_avb_entity_blob(
+  "${STATUSBAR_AVB_AM824_AAF_BRIDGE_MAC_BLOB}" "am824-aaf-bridge-mac"
+  "entity_am824_aaf_bridge_mac.bin")
+add_custom_target(statusbar_avb_am824_aaf_bridge_mac_blob ALL
+                  DEPENDS "${STATUSBAR_AVB_AM824_AAF_BRIDGE_MAC_BLOB}")
+install(
+  FILES "${STATUSBAR_AVB_AM824_AAF_BRIDGE_MAC_BLOB}"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
+  COMPONENT runtime)
+
 # --- AEM model JSON -> blob build-proof + validation tests ---
 # Compile every declarative model to a build-tree blob (build-time proof the
 # json2bin pipeline runs for all shapes, including the ones with no runtime
@@ -153,6 +169,7 @@ set(_aem_json_blobs)
 foreach(
   _m
   am824-aaf-bridge
+  am824-aaf-bridge-mac
   bridge
   crf-generator
   dual

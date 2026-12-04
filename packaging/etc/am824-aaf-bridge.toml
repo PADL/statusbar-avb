@@ -20,6 +20,20 @@
 # Network interface the entity binds to.
 interface = "eth0"
 
+# The Mac-compatible model. A Mac (Audio MIDI Setup) sends audio to a listener
+# only through static AUDIO_MAPs on its input ports, and reads no dynamic
+# mappings; Milan v1.3 5.3.3.9 forbids static maps there. This variant gives the
+# AM824 input port a static map (AM824 is not a Milan format; Milan controllers
+# do not connect it) and keeps the AAF input's mappings dynamic. It has its own
+# entity model ID, since a controller keeps a model it has read by that ID.
+# To use it, uncomment this line and the [entity] model_id at the end:
+#
+# descriptor-storage = "/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_mac.bin"
+
 [gate]
 # Send a stream only while a listener is connected to it.
 talker_on_listener = true
+
+# The Mac-compatible model's own entity model ID (see descriptor-storage above).
+# [entity]
+# model_id = "70:b3:d5:ff:fe:ed:c0:05"

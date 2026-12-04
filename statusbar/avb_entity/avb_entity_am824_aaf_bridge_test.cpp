@@ -77,12 +77,13 @@ auto level(size_t const ch) -> float
     return 0.0625F * static_cast<float>(ch + 1);
 }
 
-/// A bridge over the dual-format test model, started, with its AM824 and AAF inputs connected.
+/// A bridge over the test model @p blob (the dual-format one unless named), started, with its
+/// AM824 and AAF inputs connected.
 class BridgeUnderTest
 {
   public:
-    BridgeUnderTest()
-        : bridge_{std::move(*AvbEntityAm824AafBridge::create(config_with("entity_audio.bin")))}
+    explicit BridgeUnderTest(char const* const blob = "entity_audio.bin")
+        : bridge_{std::move(*AvbEntityAm824AafBridge::create(config_with(blob)))}
     {
         started_ = bridge_->start(reactor_, sm::TimePoint{std::chrono::seconds{1}}).has_value();
         auto* const listener = bridge_->kit().listener();
@@ -175,10 +176,12 @@ TEST(am824_aaf_bridge, a_model_without_audio_inputs_is_refused)
     EXPECT_FALSE(bridge.has_value());
 }
 
-// The AM824 input's audio goes out on the AAF output once its presentation time comes.
-TEST(am824_aaf_bridge, the_am824_inputs_audio_reaches_the_aaf_output)
+namespace {
+
+/// Two AM824 packets into @p bridge, and the AAF output's frames at the first one's presentation
+/// time: each channel's level in every frame.
+void expect_am824_audio_on_the_aaf_output(BridgeUnderTest& bridge)
 {
-    BridgeUnderTest bridge;
     EXPECT_TRUE(bridge.started());
     bridge.send_am824(0);
     bridge.send_am824(1);  // queues packet 0
@@ -190,6 +193,33 @@ TEST(am824_aaf_bridge, the_am824_inputs_audio_reaches_the_aaf_output)
             EXPECT_TRUE(std::abs(out[(i * AvbEntityAm824AafBridge::CHANNELS) + ch] - level(ch)) < 1e-5F);
         }
     }
+}
+
+}  // namespace
+
+// The AM824 input's audio goes out on the AAF output once its presentation time comes.
+TEST(am824_aaf_bridge, the_am824_inputs_audio_reaches_the_aaf_output)
+{
+    BridgeUnderTest bridge;
+    expect_am824_audio_on_the_aaf_output(bridge);
+}
+
+// The Mac-compatible model maps its AM824 input port with a static AUDIO_MAP, which a Mac reads,
+// and keeps the AAF input port's mappings dynamic, as Milan has them.
+TEST(am824_aaf_bridge, the_mac_model_maps_its_am824_input_statically_and_its_aaf_input_dynamically)
+{
+    BridgeUnderTest bridge{"entity_am824_aaf_bridge_mac.bin"};
+    EXPECT_TRUE(bridge.started());
+    auto const& aem = bridge->components().aem_handler;
+    EXPECT_FALSE(aem.has_dynamic_map(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0));
+    EXPECT_TRUE(aem.has_dynamic_map(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 1));
+}
+
+// Under the Mac-compatible model the AM824 input's audio reaches the AAF output as under the other.
+TEST(am824_aaf_bridge, under_the_mac_model_the_am824_inputs_audio_reaches_the_aaf_output)
+{
+    BridgeUnderTest bridge{"entity_am824_aaf_bridge_mac.bin"};
+    expect_am824_audio_on_the_aaf_output(bridge);
 }
 
 // The AAF input's audio goes out on the AM824 output; an input of two channels fills the first two
