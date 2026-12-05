@@ -94,7 +94,13 @@ class StunClientPollable : public statusbar::net::Pollable
     StunClientPollable(ClientConfig config, int fd);
 
     void send_register_request(int64_t now_ns);
+    /// send_register_request()'s encoding, then send_encoded_register_request().
+    void encode_and_send_register_request(RegisterRequest const& req, int64_t now_ns);
+    /// Send an encoded request and note when it went; a failure is emitted.
+    void send_encoded_register_request(std::span<uint8_t const> buf, size_t written, int64_t now_ns);
     void handle_datagram(std::span<uint8_t const> datagram, int64_t now_ns);
+    /// handle_datagram()'s decoded response: a stale one is dropped.
+    void handle_response(bool is_success, RegisterResponseSuccess const& success, RegisterResponseError const& err, int64_t now_ns);
     void apply_action_flags();
     void handle_success(RegisterResponseSuccess const& success, int64_t now_ns);
     void handle_error(RegisterResponseError const& err);

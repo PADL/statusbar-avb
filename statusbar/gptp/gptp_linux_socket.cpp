@@ -35,6 +35,15 @@
 
 namespace statusbar::gptp {
 
+namespace {
+auto read_interface_hwaddr(int sock_fd, struct ifreq& ifr, GptpInterfaceInfo info) -> GptpInterfaceInfo;
+auto join_gptp_multicast(int sock_fd, int if_index) -> bool;
+auto add_gptp_membership(int sock_fd, struct packet_mreq const& mr) -> bool;
+auto set_hw_timestamping(int sock_fd, char const* ifname, struct hwtstamp_config& hwcfg) -> bool;
+auto open_phc_from_ts_info(int sock_fd, char const* ifname, struct ifreq& ifr, struct ethtool_ts_info const& ts_info) -> int;
+auto open_phc_device(int phc_index) -> int;
+}  // namespace
+
 auto get_interface_info(int sock_fd, char const* ifname) -> GptpInterfaceInfo
 {
     GptpInterfaceInfo info{};
@@ -47,7 +56,14 @@ auto get_interface_info(int sock_fd, char const* ifname) -> GptpInterfaceInfo
         return info;
     }
     info.if_index = ifr.ifr_ifindex;
+    return read_interface_hwaddr(sock_fd, ifr, info);
+}
 
+namespace {
+
+/// get_interface_info() once the index is known: the MAC address.
+auto read_interface_hwaddr(int sock_fd, struct ifreq& ifr, GptpInterfaceInfo info) -> GptpInterfaceInfo
+{
     if (::ioctl(sock_fd, SIOCGIFHWADDR, &ifr) < 0) {
         std::println(stderr, "SIOCGIFHWADDR failed: {} ({})", std::strerror(errno), errno);
         info.if_index = -1;
@@ -59,6 +75,8 @@ auto get_interface_info(int sock_fd, char const* ifname) -> GptpInterfaceInfo
 
     return info;
 }
+
+}  // namespace
 
 auto open_raw_gptp_socket() -> int
 {
@@ -80,12 +98,25 @@ auto bind_gptp_socket(int sock_fd, int if_index) -> bool
         std::println(stderr, "bind failed: {} ({})", std::strerror(errno), errno);
         return false;
     }
+    return join_gptp_multicast(sock_fd, if_index);
+}
 
+namespace {
+
+/// bind_gptp_socket() once bound: join the gPTP multicast group.
+auto join_gptp_multicast(int sock_fd, int if_index) -> bool
+{
     struct packet_mreq mr{};
     mr.mr_ifindex = if_index;
     mr.mr_type = PACKET_MR_MULTICAST;
     mr.mr_alen = 6;
     std::memcpy(mr.mr_address, GPTP_MULTICAST_MAC.value.data(), 6);
+    return add_gptp_membership(sock_fd, mr);
+}
+
+/// join_gptp_multicast()'s membership request.
+auto add_gptp_membership(int sock_fd, struct packet_mreq const& mr) -> bool
+{
     if (::setsockopt(sock_fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mr, sizeof(mr)) < 0) {
         std::println(stderr, "PACKET_ADD_MEMBERSHIP failed: {} ({})", std::strerror(errno), errno);
         return false;
@@ -94,12 +125,21 @@ auto bind_gptp_socket(int sock_fd, int if_index) -> bool
     return true;
 }
 
+}  // namespace
+
 auto enable_hw_timestamping(int sock_fd, char const* ifname) -> bool
 {
     struct hwtstamp_config hwcfg{};
     hwcfg.tx_type = HWTSTAMP_TX_ON;
     hwcfg.rx_filter = HWTSTAMP_FILTER_PTP_V2_EVENT;
+    return set_hw_timestamping(sock_fd, ifname, hwcfg);
+}
 
+namespace {
+
+/// enable_hw_timestamping()'s request to the driver.
+auto set_hw_timestamping(int sock_fd, char const* ifname, struct hwtstamp_config& hwcfg) -> bool
+{
     struct ifreq ifr{};
     std::strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
     net::set_ifr_data(ifr, &hwcfg);
@@ -110,6 +150,8 @@ auto enable_hw_timestamping(int sock_fd, char const* ifname) -> bool
     }
     return true;
 }
+
+}  // namespace
 
 auto enable_so_timestamping_hw(int sock_fd) -> bool
 {
@@ -139,7 +181,14 @@ auto open_phc_for_interface(int sock_fd, char const* ifname) -> int
     struct ifreq ifr{};
     std::strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
     net::set_ifr_data(ifr, &ts_info);
+    return open_phc_from_ts_info(sock_fd, ifname, ifr, ts_info);
+}
 
+namespace {
+
+/// open_phc_for_interface()'s ethtool request, then the PHC it names.
+auto open_phc_from_ts_info(int sock_fd, char const* ifname, struct ifreq& ifr, struct ethtool_ts_info const& ts_info) -> int
+{
     if (::ioctl(sock_fd, SIOCETHTOOL, &ifr) < 0) {
         std::println(stderr, "ETHTOOL_GET_TS_INFO failed: {} ({})", std::strerror(errno), errno);
         return -1;
@@ -150,7 +199,12 @@ auto open_phc_for_interface(int sock_fd, char const* ifname) -> int
         std::println(stderr, "No PHC associated with {}", ifname);
         return -1;
     }
+    return open_phc_device(phc_index);
+}
 
+/// Open /dev/ptp<phc_index>.
+auto open_phc_device(int const phc_index) -> int
+{
     char phc_path[32];
     std::snprintf(phc_path, sizeof(phc_path), "/dev/ptp%d", phc_index);
 
@@ -163,6 +217,8 @@ auto open_phc_for_interface(int sock_fd, char const* ifname) -> int
     std::println(stderr, "PHC: {} (index {})", static_cast<char const*>(phc_path), phc_index);
     return phc_fd;
 }
+
+}  // namespace
 
 auto extract_so_timestamping_ns(struct msghdr const& msg, bool prefer_hw) -> int64_t
 {

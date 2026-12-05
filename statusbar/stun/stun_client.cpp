@@ -116,14 +116,22 @@ void StunClientPollable::send_register_request(int64_t now_ns)
         .client_eui64 = config_.client_eui64,
         .role = config_.role,
     };
+    encode_and_send_register_request(req, now_ns);
+}
 
+void StunClientPollable::encode_and_send_register_request(RegisterRequest const& req, int64_t now_ns)
+{
     std::array<uint8_t, max_message_length> buf{};
     size_t written = 0;
     if (auto ec = encode_register_request(req, config_.shared_key, buf, written); ec) {
         emit_failure(ec);
         return;
     }
+    send_encoded_register_request(buf, written, now_ns);
+}
 
+void StunClientPollable::send_encoded_register_request(std::span<uint8_t const> buf, size_t written, int64_t now_ns)
+{
     ssize_t const sent = ::sendto(fd_, buf.data(), written, 0, config_.server_address.sockaddr(), config_.server_address.length());
     if (sent < 0) {
         emit_failure(std::error_code(errno, std::generic_category()));
@@ -217,7 +225,12 @@ void StunClientPollable::handle_datagram(std::span<uint8_t const> datagram, int6
         }
         return;
     }
+    handle_response(is_success, success, err, now_ns);
+}
 
+void StunClientPollable::handle_response(
+    bool is_success, RegisterResponseSuccess const& success, RegisterResponseError const& err, int64_t now_ns)
+{
     auto const& reply_txid = is_success ? success.transaction_id : err.transaction_id;
     if (reply_txid != outstanding_txid_) {
         if (config_.verbose) {

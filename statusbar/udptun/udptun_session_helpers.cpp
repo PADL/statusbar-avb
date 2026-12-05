@@ -63,6 +63,10 @@ auto same_host(net::SocketAddress const& a, net::SocketAddress const& b) -> bool
     return false;
 }
 
+namespace {
+auto configure_multicast_sending(int fd, std::string const& iface, sockaddr_in const* sin, int ttl) -> bool;
+}  // namespace
+
 auto configure_multicast(int fd, std::string const& iface, net::SocketAddress const& group, int ttl) -> bool
 {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
@@ -78,7 +82,14 @@ auto configure_multicast(int fd, std::string const& iface, net::SocketAddress co
         std::println(stderr, "IP_ADD_MEMBERSHIP failed: {}", ::strerror(errno));
         return false;
     }
+    return configure_multicast_sending(fd, iface, sin, ttl);
+}
 
+namespace {
+
+/// configure_multicast() once the group is joined: the TTL, no loopback, and the interface.
+auto configure_multicast_sending(int fd, std::string const& iface, sockaddr_in const* sin, int ttl) -> bool
+{
     int const ttl_val = ttl;
     if (::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl_val, sizeof(ttl_val)) < 0) {
         std::println(stderr, "IP_MULTICAST_TTL failed: {}", ::strerror(errno));
@@ -107,6 +118,8 @@ auto configure_multicast(int fd, std::string const& iface, net::SocketAddress co
     }
     return true;
 }
+
+}  // namespace
 
 #if defined(__linux__)
 auto build_pollfds(std::optional<gptp::SlaveSession> const& session, int udp_fd) noexcept -> SessionPollFds

@@ -408,7 +408,14 @@ auto StunServer<MaxSessions>::create(ServerConfig config, std::error_code& ec_ou
     if (v4_fd >= 0 && requested_port == 0) {
         resolved_port = socket_port(v4_fd);
     }
+    return create_with_ipv4(std::move(config), ec_out, requested_port, v4_fd, resolved_port);
+}
 
+template <size_t MaxSessions>
+auto StunServer<MaxSessions>::create_with_ipv4(
+    ServerConfig config, std::error_code& ec_out, uint16_t const requested_port, int v4_fd, uint16_t resolved_port)
+    -> std::unique_ptr<StunServer>
+{
     int v6_fd = open_wildcard_socket(AF_INET6, (v4_fd >= 0) ? resolved_port : requested_port);
     if (v6_fd >= 0 && v4_fd < 0 && requested_port == 0) {
         resolved_port = socket_port(v6_fd);
@@ -424,7 +431,13 @@ auto StunServer<MaxSessions>::create(ServerConfig config, std::error_code& ec_ou
     if (v6_fd < 0) {
         std::println(stderr, "[stun-server] IPv6 socket unavailable; running IPv4-only");
     }
+    return create_with_sockets(std::move(config), resolved_port, v4_fd, v6_fd);
+}
 
+template <size_t MaxSessions>
+auto StunServer<MaxSessions>::create_with_sockets(ServerConfig config, uint16_t resolved_port, int v4_fd, int v6_fd)
+    -> std::unique_ptr<StunServer>
+{
     auto server = std::unique_ptr<StunServer>(new StunServer(std::move(config), resolved_port));
 
     // The first pollable created owns the once-per-tick expiry sweep.

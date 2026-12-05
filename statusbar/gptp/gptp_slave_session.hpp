@@ -122,6 +122,15 @@ class SlaveSession
     [[nodiscard]] auto synced() const noexcept -> bool { return is_synced_.load(std::memory_order_relaxed); }
 
   private:
+    // start(), step by step: the interface, the timestamping mode, the port,
+    // its observers, then running.
+    [[nodiscard]] auto start_on_socket() -> bool;
+    [[nodiscard]] auto start_on_interface() -> bool;
+    [[nodiscard]] auto start_port() -> bool;
+    [[nodiscard]] auto start_observing(Observer obs) -> bool;
+    [[nodiscard]] auto start_with_updates(Observer obs, bool verbose, bool show_bridge) -> bool;
+    [[nodiscard]] auto start_running() -> bool;
+
     /// A different grandmaster is a different timeline: tell the bridge,
     /// with the time source the new one announces.
     void follow_grandmaster();

@@ -170,6 +170,14 @@ class StunServer
   private:
     StunServer(ServerConfig config, uint16_t port);
 
+    /// create()'s IPv6 socket and the checks on the pair, given the IPv4 one.
+    [[nodiscard]] static auto create_with_ipv4(
+        ServerConfig config, std::error_code& ec_out, uint16_t requested_port, int v4_fd, uint16_t resolved_port)
+        -> std::unique_ptr<StunServer>;
+    /// create()'s server and its pollables, given the sockets.
+    [[nodiscard]] static auto create_with_sockets(ServerConfig config, uint16_t resolved_port, int v4_fd, int v6_fd)
+        -> std::unique_ptr<StunServer>;
+
     bool finished_{false};
     uint16_t port_{0};
     std::array<detail::SessionTableEntry, MaxSessions> sessions_{};

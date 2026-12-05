@@ -115,6 +115,11 @@ void drain_reflect_rx(C const& codec, int udp_fd, ReflectStats& stats) noexcept
     }
 }
 
+template <Codec C>
+[[nodiscard]] auto run_reflect_on(C const& codec, ReflectConfig const& cfg, net::FileDescriptor const& udp) -> int;
+template <Codec C>
+[[nodiscard]] auto reflect_until_stopped(C const& codec, net::FileDescriptor const& udp) -> int;
+
 /// Bind a UDP socket per `cfg`, run the validate-then-echo loop until
 /// SIGINT/SIGTERM, then print the summary. Returns 0 on clean exit, 1
 /// on socket setup failure.
@@ -128,6 +133,13 @@ template <Codec C>
         return 1;
     }
     net::FileDescriptor udp{std::move(*udp_res)};
+    return run_reflect_on(codec, cfg, udp);
+}
+
+/// run_reflect() on its bound socket: set it up, then reflect_until_stopped().
+template <Codec C>
+[[nodiscard]] auto run_reflect_on(C const& codec, ReflectConfig const& cfg, net::FileDescriptor const& udp) -> int
+{
     if (auto st = net::set_nonblocking(udp.get()); !st) {
         std::println(stderr, "set_nonblocking failed");
         return 1;
@@ -141,7 +153,13 @@ template <Codec C>
         cfg.interface.empty() ? "*" : cfg.interface.c_str(),
         cfg.local_port,
         cfg.ipv6);
+    return reflect_until_stopped(codec, udp);
+}
 
+/// run_reflect()'s validate-then-echo loop until SIGINT/SIGTERM, then the summary.
+template <Codec C>
+[[nodiscard]] auto reflect_until_stopped(C const& codec, net::FileDescriptor const& udp) -> int
+{
     ReflectStats stats{};
     auto& stop = statusbar::itc::install_stop_signal();
 

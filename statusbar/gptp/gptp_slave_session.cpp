@@ -99,7 +99,11 @@ auto SlaveSession::start() -> bool
     if (raw_fd_ < 0) {
         return false;
     }
+    return start_on_socket();
+}
 
+auto SlaveSession::start_on_socket() -> bool
+{
     auto const ifinfo = get_interface_info(raw_fd_, cfg_.interface.c_str());
     if (ifinfo.if_index < 0) {
         return false;
@@ -107,7 +111,11 @@ auto SlaveSession::start() -> bool
     mac_ = ifinfo.mac;
     if_index_ = ifinfo.if_index;
     poll_fd_storage_[0] = raw_fd_;
+    return start_on_interface();
+}
 
+auto SlaveSession::start_on_interface() -> bool
+{
     print_interface_banner(cfg_.interface, if_index_, mac_);
 
     if (!bind_gptp_socket(raw_fd_, if_index_)) {
@@ -140,6 +148,11 @@ auto SlaveSession::start() -> bool
         }
     }
 
+    return start_port();
+}
+
+auto SlaveSession::start_port() -> bool
+{
     GptpConfig const gptp_cfg = build_gptp_config(cfg_, mac_);
 
     // ops_ passed by COPY (not move) so subsequent reads of get_local_time_ns
@@ -156,6 +169,11 @@ auto SlaveSession::start() -> bool
         gptp::format_to(std::back_inserter(buf), gm);
         std::println(stderr, "[gptp] grandmaster: {}", buf);
     };
+    return start_observing(std::move(obs));
+}
+
+auto SlaveSession::start_observing(Observer obs) -> bool
+{
     obs.on_as_capable_change = [](bool capable) { std::println(stderr, "[gptp] asCapable: {}", capable); };
 
     if (cfg_.bridge) {
@@ -174,7 +192,11 @@ auto SlaveSession::start() -> bool
 
     bool const verbose = cfg_.verbose;
     bool const show_bridge = cfg_.bridge;
+    return start_with_updates(std::move(obs), verbose, show_bridge);
+}
 
+auto SlaveSession::start_with_updates(Observer obs, bool const verbose, bool const show_bridge) -> bool
+{
     obs.on_sync_update = [this, verbose, show_bridge](int64_t offset_ns, double rate_ratio) {
         // Bridge anchor refresh moved to on_anchor_update so it
         // captures the HW-stamped (local, master) pair instead of
@@ -228,7 +250,11 @@ auto SlaveSession::start() -> bool
     };
 
     (void)port_->subscribe(std::move(obs));
+    return start_running();
+}
 
+auto SlaveSession::start_running() -> bool
+{
     auto const now = std::chrono::steady_clock::now();
     port_->start(now, /*link_up=*/true);
 

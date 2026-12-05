@@ -846,8 +846,13 @@ void NanoAvbNetHandlers::print_warnings(std::string_view interface_name) const
     }
 }
 
+namespace {
+void setup_aecp_and_srp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers);
+void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers);
+}  // namespace
+
 void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers)
-{  // NOLINT(statusbar-block-statements) one wiring statement per component; pre-dates the gate
+{
     // ADP: send Entity Available/Departing to multicast
     components.adp_advertiser.set_callbacks(AdpAdvertiserCallbacks{.send_adpdu = [&handlers](atdecc::AdpDu const& adpdu) -> bool {
         auto& atdecc = handlers.atdecc_handler();
@@ -889,7 +894,14 @@ void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& 
             std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
             return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, atdecc::acmp_serialize_2016(resp, buf)).has_value();
         }});
+    setup_aecp_and_srp_callbacks(components, handlers);
+}
 
+namespace {
+
+/// setup_nanoavb_callbacks()'s AECP AEM, MVRP and MSRP sends, then setup_gptp_callbacks().
+void setup_aecp_and_srp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers)
+{
     // AECP AEM: send responses unicast to controller (unlike ADP/ACMP which use
     // multicast). Field setter, NOT set_callbacks: replacing the whole struct
     // would wipe callbacks installed before start (identify_changed,
@@ -927,7 +939,12 @@ void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& 
         }
         return msrp.send(MSRP_MULTICAST_MAC, packet).has_value();
     });
+    setup_gptp_callbacks(components, handlers);
+}
 
+/// setup_nanoavb_callbacks()'s gPTP Announce and path trace callbacks.
+void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers)
+{
     // gPTP Announce: the grandmaster in force, gained, changed or lost, is
     // reported the same way to ADP and to the registered controllers.
     handlers.gptp_handler().set_callbacks(GptpAnnounceCallbacks{
@@ -956,6 +973,8 @@ void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& 
     handlers.gptp_handler().set_on_path_trace_changed(
         [&components](int64_t /*now_ns*/) -> void { (void)components.aem_handler.notify_as_path_changed(0); });
 }
+
+}  // namespace
 
 void report_grandmaster(NanoAvbComponents& components, gptp::ClockIdentity const& grandmaster_id, uint8_t const domain)
 {

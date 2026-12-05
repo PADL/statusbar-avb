@@ -20,6 +20,7 @@
 #    include <cstring>
 #    include <ctime>
 #    include <print>
+#    include <utility>
 
 #    include <arpa/inet.h>
 #    include <linux/ethtool.h>
@@ -43,6 +44,75 @@ auto fd_to_clockid(int fd) -> clockid_t
 {
     return ((~static_cast<clockid_t>(fd)) << 3) | 3;
 }
+
+/// adjust_phase_ns's step as (sec, nsec) with nsec in [0, 1e9): a naive split
+/// of a negative step gives a negative tv_usec, which some PHC drivers reject.
+[[nodiscard]] auto split_phase_step(int64_t const phase_ns) -> std::pair<int64_t, int64_t>
+{
+    int64_t sec = phase_ns / 1'000'000'000LL;
+    int64_t nsec = phase_ns % 1'000'000'000LL;
+    if (nsec < 0) {
+        nsec += 1'000'000'000LL;
+        sec -= 1;
+    }
+    return {sec, nsec};
+}
+
+/// A nanosecond count as a timespec, tv_nsec in [0, 1e9).
+[[nodiscard]] auto timespec_of(int64_t const target_ns) -> struct timespec
+{
+    struct timespec target{};
+    target.tv_sec = static_cast<__time_t>(target_ns / 1'000'000'000LL);
+    target.tv_nsec = static_cast<long>(target_ns % 1'000'000'000LL);
+    if (target.tv_nsec < 0) {
+        target.tv_nsec += 1'000'000'000L;
+        target.tv_sec -= 1;
+    }
+    return target;
+}
+
+/// adjust_phase_ns's fallback, clock_settime() with the absolute target time,
+/// for an offset the driver would not accept as a delta (@p adj_errno says why).
+void set_phc_to_target(clockid_t const phc_clock_id, int64_t const phase_ns, int const adj_errno)
+{
+    struct timespec cur{};
+    if (clock_gettime(phc_clock_id, &cur) != 0) {
+        std::println(
+            stderr,
+            "[gptp] adjust_phase_ns({} ns) failed: clock_adjtime errno={} ({}); clock_gettime also failed",
+            static_cast<long long>(phase_ns),
+            adj_errno,
+            std::strerror(adj_errno));
+        return;
+    }
+    int64_t const target_ns = (cur.tv_sec * 1'000'000'000LL) + cur.tv_nsec + phase_ns;
+    struct timespec const target = timespec_of(target_ns);
+    if (clock_settime(phc_clock_id, &target) != 0) {
+        std::println(
+            stderr,
+            "[gptp] adjust_phase_ns({} ns) fallback clock_settime failed: errno={} ({})",
+            static_cast<long long>(phase_ns),
+            errno,
+            std::strerror(errno));
+    }
+}
+
+/// adjust_phase_ns: step the PHC by @p phase_ns with ADJ_SETOFFSET, or, when
+/// the driver refuses the delta, set it to the absolute target time.
+void step_phc_phase(clockid_t const phc_clock_id, int64_t const phase_ns)
+{
+    struct timex tmx{};
+    tmx.modes = ADJ_SETOFFSET | ADJ_NANO;
+    auto const [sec, nsec] = split_phase_step(phase_ns);
+    tmx.time.tv_sec = static_cast<__time_t>(sec);
+    // tv_usec carries nanoseconds when ADJ_NANO is set.
+    tmx.time.tv_usec = static_cast<__suseconds_t>(nsec);
+    if (clock_adjtime(phc_clock_id, &tmx) != 0) {
+        set_phc_to_target(phc_clock_id, phase_ns, errno);
+    }
+}
+
+auto with_phc_adjust_ops(GptpClockOps ops, clockid_t phc_clock_id, int raw_sock_fd, std::string ifname) -> GptpClockOps;
 
 }  // namespace
 
@@ -139,7 +209,14 @@ auto make_linux_phc_clock_ops(int raw_sock_fd, int phc_fd, std::string ifname, i
         // Frame was sent but we couldn't get a HW timestamp
         return TxResult{.ok = false, .tx_timestamp_ns = 0};
     };
+    return with_phc_adjust_ops(std::move(ops), phc_clock_id, raw_sock_fd, std::move(ifname));
+}
 
+namespace {
+
+/// make_linux_phc_clock_ops()'s phase step, frequency slew and link speed.
+auto with_phc_adjust_ops(GptpClockOps ops, clockid_t const phc_clock_id, int const raw_sock_fd, std::string ifname) -> GptpClockOps
+{
     // ---------------------------------------------------------------
     // 3. adjust_phase_ns — step the PHC clock
     //
@@ -155,51 +232,7 @@ auto make_linux_phc_clock_ops(int raw_sock_fd, int phc_fd, std::string ifname, i
     // some PHC drivers reject. Force tv_usec into [0, 1e9) by
     // borrowing from tv_sec.
     // ---------------------------------------------------------------
-    ops.adjust_phase_ns = [phc_clock_id](int64_t phase_ns) {
-        struct timex tmx{};
-        tmx.modes = ADJ_SETOFFSET | ADJ_NANO;
-        int64_t sec = phase_ns / 1'000'000'000LL;
-        int64_t nsec = phase_ns % 1'000'000'000LL;
-        if (nsec < 0) {
-            nsec += 1'000'000'000LL;
-            sec -= 1;
-        }
-        tmx.time.tv_sec = static_cast<__time_t>(sec);
-        // tv_usec carries nanoseconds when ADJ_NANO is set.
-        tmx.time.tv_usec = static_cast<__suseconds_t>(nsec);
-        if (clock_adjtime(phc_clock_id, &tmx) == 0) {
-            return;
-        }
-        int const adj_errno = errno;
-        // Fall back to clock_settime with the absolute target time
-        // for offsets the driver wouldn't accept as a delta.
-        struct timespec cur{};
-        if (clock_gettime(phc_clock_id, &cur) != 0) {
-            std::println(
-                stderr,
-                "[gptp] adjust_phase_ns({} ns) failed: clock_adjtime errno={} ({}); clock_gettime also failed",
-                static_cast<long long>(phase_ns),
-                adj_errno,
-                std::strerror(adj_errno));
-            return;
-        }
-        int64_t const target_ns = (cur.tv_sec * 1'000'000'000LL) + cur.tv_nsec + phase_ns;
-        struct timespec target{};
-        target.tv_sec = static_cast<__time_t>(target_ns / 1'000'000'000LL);
-        target.tv_nsec = static_cast<long>(target_ns % 1'000'000'000LL);
-        if (target.tv_nsec < 0) {
-            target.tv_nsec += 1'000'000'000L;
-            target.tv_sec -= 1;
-        }
-        if (clock_settime(phc_clock_id, &target) != 0) {
-            std::println(
-                stderr,
-                "[gptp] adjust_phase_ns({} ns) fallback clock_settime failed: errno={} ({})",
-                static_cast<long long>(phase_ns),
-                errno,
-                std::strerror(errno));
-        }
-    };
+    ops.adjust_phase_ns = [phc_clock_id](int64_t phase_ns) { step_phc_phase(phc_clock_id, phase_ns); };
 
     // ---------------------------------------------------------------
     // 4. adjust_frequency_ppb — slew the PHC oscillator
@@ -243,6 +276,8 @@ auto make_linux_phc_clock_ops(int raw_sock_fd, int phc_fd, std::string ifname, i
 
     return ops;
 }
+
+}  // namespace
 
 // =================================================================
 // Hardware-timestamping factory in passthrough mode (no PHC discipline)

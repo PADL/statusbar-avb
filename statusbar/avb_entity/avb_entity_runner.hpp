@@ -887,12 +887,22 @@ inline void format_media_duration_to(std::string& out, MainLoopResult const& res
 /// The shared exit banner: entity state + timer counters + entity
 /// print_state(), plus the wake-stats report when requested.
 template <typename Entity>
+void print_final_entity_and_stats(Entity const& entity, MainLoopResult const& result, bool dump_stats);
+
+template <typename Entity>
 void print_final_status(Entity const& entity, MainLoopResult const& result, bool const dump_stats)
-{  // NOLINT(statusbar-block-statements) the banner, line by line; pre-dates the gate
+{
     std::print("\n=== Final Status ===\n");
     std::print("  Entity State:    {}\n", entity.state_string());
     std::print("  Timer Recovery:  {}\n", result.recovery_count);
     std::print("  Missed Cycles:   {}\n", result.missed_cycles);
+    print_final_entity_and_stats(entity, result, dump_stats);
+}
+
+/// print_final_status()'s entity state, the banner's end and the wake-stats report.
+template <typename Entity>
+void print_final_entity_and_stats(Entity const& entity, MainLoopResult const& result, bool const dump_stats)
+{
     entity.print_state();
     std::print("====================\n");
 
