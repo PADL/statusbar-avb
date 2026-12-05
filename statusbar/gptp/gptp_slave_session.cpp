@@ -5,7 +5,7 @@
 
 #    include "statusbar/gptp/gptp_slave_session.hpp"
 
-#    include "statusbar/gptp/gptp_base_format.hpp"
+#    include "statusbar/logging/logging.hpp"
 #    include "statusbar/tsn/tsn.hpp"
 
 #    include <poll.h>
@@ -13,8 +13,6 @@
 
 #    include <chrono>
 #    include <cstring>
-#    include <iterator>
-#    include <print>
 #    include <utility>
 
 namespace statusbar::gptp {
@@ -47,10 +45,9 @@ constexpr std::string_view BRIDGE_CLOCK_NAME = "CLOCK_MONOTONIC_RAW";
 
 void print_interface_banner(std::string const& iface, int if_index, ieee::Eui48 mac)
 {
-    std::println(
-        stderr,
+    logging::console().status(
         "Interface: {} (index {}) MAC: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        iface,
+        logging::embed<16>(iface),
         if_index,
         mac.value[0],
         mac.value[1],
@@ -62,12 +59,22 @@ void print_interface_banner(std::string const& iface, int if_index, ieee::Eui48 
 
 void print_running_banner(SlaveSessionConfig const& cfg)
 {
-    std::println(
-        stderr,
+    logging::console().status(
         "gPTP slave running on {} (profile: {}, timestamping: {}). Ctrl-C to stop.",
-        cfg.interface,
-        cfg.profile == Profile::AvnuAutomotive ? "automotive" : "standard",
-        cfg.software_timestamping ? "software" : "hardware");
+        logging::embed<16>(cfg.interface),
+        logging::static_str(cfg.profile == Profile::AvnuAutomotive ? "automotive" : "standard"),
+        logging::static_str(cfg.software_timestamping ? "software" : "hardware"));
+}
+
+/// The port's last figures, for SlaveSession::stop().
+void log_stopped_port(GptpSlavePort const& port)
+{
+    auto log = logging::console();
+    log.status("gPTP slave stopped.");
+    log.status("  Last offset: {:+} ns", port.last_master_offset_ns());
+    log.status("  Last rate ratio: {:.12f}", port.last_rate_ratio());
+    log.status("  Mean link delay: {} ns", port.mean_link_delay_ns());
+    log.status("  Current PPM: {:.6f}", port.current_ppm());
 }
 
 }  // namespace
@@ -126,7 +133,7 @@ auto SlaveSession::start_on_interface() -> bool
         if (!enable_so_timestamping_sw(raw_fd_)) {
             return false;
         }
-        std::println(stderr, "Mode: SOFTWARE timestamping (no PHC) — using SoftClock virtual clock");
+        logging::console().status("Mode: SOFTWARE timestamping (no PHC) — using SoftClock virtual clock");
         ops_ = make_linux_sw_clock_ops(raw_fd_, soft_clock_, cfg_.interface, if_index_, mac_);
     } else {
         if (!enable_hw_timestamping(raw_fd_, cfg_.interface.c_str())) {
@@ -140,10 +147,10 @@ auto SlaveSession::start_on_interface() -> bool
             return false;
         }
         if (cfg_.phc_passthrough) {
-            std::println(stderr, "Mode: HARDWARE timestamping via PHC (passthrough — virtual offset, PHC not modified)");
+            logging::console().status("Mode: HARDWARE timestamping via PHC (passthrough — virtual offset, PHC not modified)");
             ops_ = make_linux_phc_passthrough_ops(raw_fd_, phc_fd_, soft_clock_, cfg_.interface, if_index_, mac_);
         } else {
-            std::println(stderr, "Mode: HARDWARE timestamping via PHC");
+            logging::console().status("Mode: HARDWARE timestamping via PHC");
             ops_ = make_linux_phc_clock_ops(raw_fd_, phc_fd_, cfg_.interface, if_index_, mac_);
         }
     }
@@ -162,19 +169,27 @@ auto SlaveSession::start_port() -> bool
     Observer obs{};
     obs.on_sync_state_change = [this](bool synced) {
         is_synced_.store(synced, std::memory_order_relaxed);
-        std::println(stderr, "[gptp] sync state: {}", synced ? "LOCKED" : "LOST");
+        logging::console().status("[gptp] sync state: {}", logging::static_str(synced ? "LOCKED" : "LOST"));
     };
     obs.on_grandmaster_change = [](tsn::ClockIdentity const& gm) {
-        std::string buf;
-        gptp::format_to(std::back_inserter(buf), gm);
-        std::println(stderr, "[gptp] grandmaster: {}", buf);
+        auto const id = gm.span();
+        logging::console().status(
+            "[gptp] grandmaster: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            id[0],
+            id[1],
+            id[2],
+            id[3],
+            id[4],
+            id[5],
+            id[6],
+            id[7]);
     };
     return start_observing(std::move(obs));
 }
 
 auto SlaveSession::start_observing(Observer obs) -> bool
 {
-    obs.on_as_capable_change = [](bool capable) { std::println(stderr, "[gptp] asCapable: {}", capable); };
+    obs.on_as_capable_change = [](bool capable) { logging::console().status("[gptp] asCapable: {}", capable); };
 
     if (cfg_.bridge) {
         bridge_.get_gptp_time_ns = [this]() -> int64_t {
@@ -187,7 +202,7 @@ auto SlaveSession::start_observing(Observer obs) -> bool
         };
         bridge_.get_app_time_ns = []() -> int64_t { return realtime::read_monotonic_raw_ns(); };
         bridge_.update();
-        std::println(stderr, "Bridge: gPTP <-> {}", BRIDGE_CLOCK_NAME);
+        logging::console().status("Bridge: gPTP <-> {}", logging::static_str(BRIDGE_CLOCK_NAME));
     }
 
     bool const verbose = cfg_.verbose;
@@ -207,17 +222,16 @@ auto SlaveSession::start_with_updates(Observer obs, bool const verbose, bool con
             return;
         }
         if (show_bridge) {
-            std::println(
-                stderr,
+            logging::console().debug(
                 "[gptp] offset: {:+} ns  rate: {:.12f}  {}_offset: {:+} ns  {}_rate_ppt: {:+}",
                 offset_ns,
                 rate_ratio,
-                BRIDGE_CLOCK_NAME,
+                logging::static_str(BRIDGE_CLOCK_NAME),
                 bridge_.offset(),
-                BRIDGE_CLOCK_NAME,
+                logging::static_str(BRIDGE_CLOCK_NAME),
                 bridge_.rate_offset_ppt());
         } else {
-            std::println(stderr, "[gptp] offset: {:+} ns  rate ratio: {:.12f}", offset_ns, rate_ratio);
+            logging::console().debug("[gptp] offset: {:+} ns  rate ratio: {:.12f}", offset_ns, rate_ratio);
         }
     };
 
@@ -237,15 +251,14 @@ auto SlaveSession::start_with_updates(Observer obs, bool const verbose, bool con
 
     obs.on_peer_delay_update = [this, show_bridge](int64_t delay_ns, double neighbor_rate_ratio) {
         if (show_bridge) {
-            std::println(
-                stderr,
+            logging::console().debug(
                 "[gptp] peer delay: {} ns  neighbor rate ratio: {:.9f}  {}_rate_ppt: {:+}",
                 delay_ns,
                 neighbor_rate_ratio,
-                BRIDGE_CLOCK_NAME,
+                logging::static_str(BRIDGE_CLOCK_NAME),
                 bridge_.rate_offset_ppt());
         } else {
-            std::println(stderr, "[gptp] peer delay: {} ns  neighbor rate ratio: {:.9f}", delay_ns, neighbor_rate_ratio);
+            logging::console().debug("[gptp] peer delay: {} ns  neighbor rate ratio: {:.9f}", delay_ns, neighbor_rate_ratio);
         }
     };
 
@@ -327,14 +340,10 @@ void SlaveSession::stop()
     }
     port_->stop();
 
-    std::println(stderr, "\ngPTP slave stopped.");
-    std::println(stderr, "  Last offset: {:+} ns", port_->last_master_offset_ns());
-    std::println(stderr, "  Last rate ratio: {:.12f}", port_->last_rate_ratio());
-    std::println(stderr, "  Mean link delay: {} ns", port_->mean_link_delay_ns());
-    std::println(stderr, "  Current PPM: {:.6f}", port_->current_ppm());
+    log_stopped_port(*port_);
     if (cfg_.software_timestamping) {
-        std::println(stderr, "  SoftClock offset: {:+} ns", soft_clock_.offset_ns());
-        std::println(stderr, "  SoftClock rate: {:.6f} ppb", soft_clock_.rate_ppb());
+        logging::console().status("  SoftClock offset: {:+} ns", soft_clock_.offset_ns());
+        logging::console().status("  SoftClock rate: {:.6f} ppb", soft_clock_.rate_ppb());
     }
     if (cfg_.bridge) {
         // Refresh only the offset — leave rate_offset_ppt at its last
@@ -343,10 +352,9 @@ void SlaveSession::stop()
         // by Ctrl-C arrival, which amplifies noise and reports a
         // misleading rate.
         bridge_.refresh_offset();
-        std::println(
-            stderr,
+        logging::console().status(
             "  Bridge ({} <-> gPTP) offset: {:+} ns  rate_offset: {:+} ppt  ({:+.3f} ppm)",
-            BRIDGE_CLOCK_NAME,
+            logging::static_str(BRIDGE_CLOCK_NAME),
             bridge_.offset(),
             bridge_.rate_offset_ppt(),
             static_cast<double>(bridge_.rate_offset_ppt()) / 1e6);

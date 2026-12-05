@@ -47,7 +47,6 @@
 #include <functional>
 #include <memory>
 #include <numbers>
-#include <print>
 #include <span>
 #include <string>
 #include <string_view>
@@ -340,14 +339,15 @@ void AvbEntityAm824IO::close_streams() noexcept
 
 void AvbEntityAm824IO::print_state() const
 {
-    std::print(
-        "State: supervisor={} gptp={} mvrp={} acmp_connections={} channels={} stream_tx={} stream_rx={} rx_samples={} "
-        "rx_bad={}\n",
-        state_string(),
-        host_.gptp_locked() ? "Locked" : "Unlocked",
-        host_.mvrp_joined() ? "Joined" : "NotJoined",
+    logging::console().status(
+        "State: supervisor={} gptp={} mvrp={} acmp_connections={} channels={}",
+        logging::static_str(state_string()),
+        logging::static_str(host_.gptp_locked() ? "Locked" : "Unlocked"),
+        logging::static_str(host_.mvrp_joined() ? "Joined" : "NotJoined"),
         host_.components().acmp_talker.connection_count(0),
-        channels_,
+        channels_);
+    logging::console().status(
+        "  stream_tx={} stream_rx={} rx_samples={} rx_bad={}",
         talker_.slot_for(0) != nullptr ? talker_.slot_for(0)->tx_packets : 0,
         listener_.slot_for(0) != nullptr ? listener_.slot_for(0)->rx_packets.load() : 0,
         listener_.slot_for(0) != nullptr ? listener_.slot_for(0)->rx_samples.load() : 0,

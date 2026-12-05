@@ -3,6 +3,7 @@
 
 #include "statusbar/stun/stun_client.hpp"
 
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/net/net_socket.hpp"
 #include "statusbar/secure_random/secure_random.hpp"
 #include "statusbar/stun/stun_error.hpp"
@@ -12,7 +13,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <print>
 #include <string_view>
 
 #include <netinet/in.h>
@@ -140,10 +140,9 @@ void StunClientPollable::send_encoded_register_request(std::span<uint8_t const> 
     request_sent_ns_ = now_ns;
     ctx_.request_sent_ns = now_ns;
     if (config_.verbose) {
-        std::println(
-            stderr,
+        logging::console().debug(
             "[stun-client] -> REGISTER txid={} retransmit={} bytes={}",
-            txid_prefix(outstanding_txid_),
+            logging::embed<17>(txid_prefix(outstanding_txid_)),
             ctx_.retransmits,
             written);
     }
@@ -177,11 +176,10 @@ void StunClientPollable::on_ready(int64_t now_ns)
 void StunClientPollable::handle_success(RegisterResponseSuccess const& success, int64_t now_ns)
 {
     if (config_.verbose) {
-        std::println(
-            stderr,
+        logging::console().debug(
             "[stun-client] <- {} reflexive={} refresh={}ms",
-            state_label(success.state),
-            success.xor_mapped_address.to_string(),
+            logging::static_str(state_label(success.state)),
+            logging::embed<48>(success.xor_mapped_address.to_string()),
             success.refresh_interval_ms);
     }
     if (success.state == SessionState::Paired) {
@@ -209,7 +207,7 @@ void StunClientPollable::handle_success(RegisterResponseSuccess const& success, 
 void StunClientPollable::handle_error(RegisterResponseError const& err)
 {
     if (config_.verbose) {
-        std::println(stderr, "[stun-client] <- ERROR code={}", err.error_code);
+        logging::console().debug("[stun-client] <- ERROR code={}", err.error_code);
     }
     sm_.handle_event(ctx_, ClientDef::Event::ResponseError);
 }
@@ -221,7 +219,7 @@ void StunClientPollable::handle_datagram(std::span<uint8_t const> datagram, int6
     RegisterResponseError err{};
     if (auto ec = decode_register_response(datagram, config_.shared_key, is_success, success, err); ec) {
         if (config_.verbose) {
-            std::println(stderr, "[stun-client] <- dropped reason={}", ec.message());
+            logging::console().debug("[stun-client] <- dropped reason={}", logging::embed<48>(ec.message()));
         }
         return;
     }
@@ -234,7 +232,7 @@ void StunClientPollable::handle_response(
     auto const& reply_txid = is_success ? success.transaction_id : err.transaction_id;
     if (reply_txid != outstanding_txid_) {
         if (config_.verbose) {
-            std::println(stderr, "[stun-client] <- stale txid={}", txid_prefix(reply_txid));
+            logging::console().debug("[stun-client] <- stale txid={}", logging::embed<17>(txid_prefix(reply_txid)));
         }
         return;
     }

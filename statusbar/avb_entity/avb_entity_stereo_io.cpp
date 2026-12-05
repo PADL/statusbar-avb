@@ -51,7 +51,6 @@
 #include <expected>
 #include <functional>
 #include <memory>
-#include <print>
 #include <span>
 #include <string>
 #include <string_view>
@@ -398,11 +397,11 @@ void AvbEntityStereoIO::close_streams() noexcept
 
 void AvbEntityStereoIO::print_state() const
 {
-    std::print(
-        "State: supervisor={} gptp={} mvrp={} acmp_connections={} stream_tx={} rx_packets={} rx_bad={}\n",
-        state_string(),
-        host_.gptp_locked() ? "Locked" : "Unlocked",
-        host_.mvrp_joined() ? "Joined" : "NotJoined",
+    logging::console().status(
+        "State: supervisor={} gptp={} mvrp={} acmp_connections={} stream_tx={} rx_packets={} rx_bad={}",
+        logging::static_str(state_string()),
+        logging::static_str(host_.gptp_locked() ? "Locked" : "Unlocked"),
+        logging::static_str(host_.mvrp_joined() ? "Joined" : "NotJoined"),
         host_.components().acmp_talker.connection_count(0),
         talker_.slot_for(0) != nullptr ? talker_.slot_for(0)->tx_packets : 0,
         listener_ != nullptr && listener_->slot_for(0) != nullptr ? listener_->slot_for(0)->rx_packets.load() : 0,

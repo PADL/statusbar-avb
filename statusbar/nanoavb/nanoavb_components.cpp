@@ -7,10 +7,10 @@
 #include "statusbar/atdecc/atdecc_addresses.hpp"
 #include "statusbar/atdecc/atdecc_adp.hpp"
 #include "statusbar/avtp/avtp.hpp"
-#include "statusbar/gptp/gptp_base_format.hpp"
 #include "statusbar/gptp/gptp_messages.hpp"
 #include "statusbar/ieee/ieee_ethernet.hpp"
 #include "statusbar/ieee/ieee_protocols.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb_acmp.hpp"
 #include "statusbar/nanoavb/nanoavb_adp.hpp"
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
@@ -24,11 +24,8 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
-#include <iterator>
 #include <memory>
-#include <print>
 #include <span>
-#include <string>
 #include <string_view>
 
 namespace statusbar::nanoavb {
@@ -344,16 +341,27 @@ auto NanoAvbComponents::listener_sink(uint16_t const stream_index) const noexcep
     return optional_sink_of(acmp_listener.get_stream(stream_index));
 }
 
+namespace {
+
+/// The stream and SRP lines of the components summary (print_info).
+void log_stream_components(logging::Logger log, size_t const talker_streams, size_t const listener_streams)
+{
+    log.status("  - NanoAvbAcmpTalker with {} streams", talker_streams);
+    log.status("  - NanoAvbAcmpListener with {} streams", listener_streams);
+    log.status("  - MvrpHandler");
+    log.status("  - MsrpHandler");
+}
+
+}  // namespace
+
 void NanoAvbComponents::print_info() const
 {
-    std::print("Components initialized:\n");
-    std::print("  - EntityModel with {} configuration(s)\n", entity_model.configuration_count());
-    std::print("  - AemCommandHandler\n");
-    std::print("  - NanoAvbAdpAdvertiser\n");
-    std::print("  - NanoAvbAcmpTalker with {} streams\n", acmp_talker.max_streams());
-    std::print("  - NanoAvbAcmpListener with {} streams\n", acmp_listener.max_streams());
-    std::print("  - MvrpHandler\n");
-    std::print("  - MsrpHandler\n");
+    auto log = logging::console();
+    log.status("Components initialized:");
+    log.status("  - EntityModel with {} configuration(s)", entity_model.configuration_count());
+    log.status("  - AemCommandHandler");
+    log.status("  - NanoAvbAdpAdvertiser");
+    log_stream_components(log, acmp_talker.max_streams(), acmp_listener.max_streams());
 }
 
 //
@@ -635,14 +643,14 @@ void AtdeccNetHandler::trace_listener_command(atdecc::AcmpCommandResponse const&
     if ((mt != 6 && mt != 8 && mt != 10) || pdu.listener_entity_id != acmp_listener_.entity_id()) {
         return;
     }
-    std::print(
-        stderr,
-        "[acmp-rx] mt={} target_listener={} my_listener={} handled={} state={}\n",
-        mt,
-        ieee::to_string(pdu.listener_entity_id).view(),
-        ieee::to_string(acmp_listener_.entity_id()).view(),
-        handled ? 1 : 0,
-        static_cast<int>(acmp_listener_.current_state()));
+    logger_.value_or(logging::console())
+        .status(
+            "[acmp-rx] mt={} target_listener={} my_listener={} handled={} state={}",
+            mt,
+            logging::embed<24>(ieee::to_string(pdu.listener_entity_id).view()),
+            logging::embed<24>(ieee::to_string(acmp_listener_.entity_id()).view()),
+            handled ? 1 : 0,
+            static_cast<int>(acmp_listener_.current_state()));
 }
 
 void AtdeccNetHandler::dispatch_aecp(ieee::Eui48 const& src_mac, std::span<uint8_t const> const payload, sm::TimePoint const now)
@@ -820,29 +828,41 @@ void NanoAvbNetHandlers::add_to_reactor(net::MessageReactor& reactor)
     gptp_ptr_ = place_handler(reactor, std::make_unique<GptpAnnounceHandler>(interface_name_), unopened_gptp_, gptp_valid_);
 }
 
+namespace {
+
+/// "OK" or "FAIL", for the handlers' status line.
+[[nodiscard]] auto ok_or_fail(bool const valid) noexcept -> logging::StaticStr
+{
+    return logging::static_str(valid ? "OK" : "FAIL");
+}
+
+}  // namespace
+
 void NanoAvbNetHandlers::print_status() const
 {
-    std::print(
-        "Network handlers: MVRP={} MSRP={} ATDECC={} gPTP={}\n",
-        mvrp_valid_ ? "OK" : "FAIL",
-        msrp_valid_ ? "OK" : "FAIL",
-        atdecc_valid_ ? "OK" : "FAIL",
-        gptp_valid_ ? "OK" : "FAIL");
+    logging::console().status(
+        "Network handlers: MVRP={} MSRP={} ATDECC={} gPTP={}",
+        ok_or_fail(mvrp_valid_),
+        ok_or_fail(msrp_valid_),
+        ok_or_fail(atdecc_valid_),
+        ok_or_fail(gptp_valid_));
 }
 
 void NanoAvbNetHandlers::print_warnings(std::string_view interface_name) const
 {
+    auto log = logging::console();
+    auto const name = logging::embed<16>(interface_name);
     if (!mvrp_valid_) {
-        std::print(stderr, "Warning: Could not open MVRP socket on {}\n", interface_name);
+        log.warning("Warning: Could not open MVRP socket on {}", name);
     }
     if (!msrp_valid_) {
-        std::print(stderr, "Warning: Could not open MSRP socket on {}\n", interface_name);
+        log.warning("Warning: Could not open MSRP socket on {}", name);
     }
     if (!atdecc_valid_) {
-        std::print(stderr, "Warning: Could not open ATDECC socket on {}\n", interface_name);
+        log.warning("Warning: Could not open ATDECC socket on {}", name);
     }
     if (!gptp_valid_) {
-        std::print(stderr, "Warning: Could not open gPTP socket on {}\n", interface_name);
+        log.warning("Warning: Could not open gPTP socket on {}", name);
     }
 }
 
@@ -952,18 +972,26 @@ void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
             [&components](
                 int64_t now_ns, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) -> void {
             (void)now_ns;
-            std::string gm_str;
-            gptp::format_to(std::back_inserter(gm_str), grandmaster_id);
-            std::print(
-                "gPTP: Grandmaster changed to {} (priority1={}, priority2={}, steps={})\n",
-                gm_str,
+            auto const id = grandmaster_id.span();
+            logging::console().status(
+                "gPTP: Grandmaster changed to {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} "
+                "(priority1={}, priority2={}, steps={})",
+                id[0],
+                id[1],
+                id[2],
+                id[3],
+                id[4],
+                id[5],
+                id[6],
+                id[7],
                 announce.grandmaster_priority1.get(),
                 announce.grandmaster_priority2.get(),
                 announce.steps_removed.get());
             report_grandmaster(components, grandmaster_id, announce.header.domain_number.get());
         },
         .grandmaster_lost = [&components, &handlers](int64_t /*now_ns*/) -> void {
-            std::print("gPTP: Grandmaster lost ({})\n", handlers.gptp_handler().grandmaster_lost_reason());
+            logging::console().status(
+                "gPTP: Grandmaster lost ({})", logging::static_str(handlers.gptp_handler().grandmaster_lost_reason()));
             auto const* last = handlers.gptp_handler().last_announce();
             report_grandmaster(components, gptp::ClockIdentity{}, last != nullptr ? last->header.domain_number.get() : 0);
         }});

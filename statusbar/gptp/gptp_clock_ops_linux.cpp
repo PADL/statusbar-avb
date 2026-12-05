@@ -9,6 +9,7 @@
 #    include "statusbar/gptp/gptp_base.hpp"
 #    include "statusbar/gptp/gptp_linux_socket.hpp"
 #    include "statusbar/ieee/ieee.hpp"
+#    include "statusbar/logging/logging.hpp"
 #    include "statusbar/net/net_posix_util.hpp"
 #    include "statusbar/net/net_rawnet.hpp"
 
@@ -19,7 +20,6 @@
 #    include <cstdio>
 #    include <cstring>
 #    include <ctime>
-#    include <print>
 #    include <utility>
 
 #    include <arpa/inet.h>
@@ -77,23 +77,21 @@ void set_phc_to_target(clockid_t const phc_clock_id, int64_t const phase_ns, int
 {
     struct timespec cur{};
     if (clock_gettime(phc_clock_id, &cur) != 0) {
-        std::println(
-            stderr,
+        logging::console().error(
             "[gptp] adjust_phase_ns({} ns) failed: clock_adjtime errno={} ({}); clock_gettime also failed",
             static_cast<long long>(phase_ns),
             adj_errno,
-            std::strerror(adj_errno));
+            logging::embed<40>(std::strerror(adj_errno)));
         return;
     }
     int64_t const target_ns = (cur.tv_sec * 1'000'000'000LL) + cur.tv_nsec + phase_ns;
     struct timespec const target = timespec_of(target_ns);
     if (clock_settime(phc_clock_id, &target) != 0) {
-        std::println(
-            stderr,
+        logging::console().error(
             "[gptp] adjust_phase_ns({} ns) fallback clock_settime failed: errno={} ({})",
             static_cast<long long>(phase_ns),
             errno,
-            std::strerror(errno));
+            logging::embed<40>(std::strerror(errno)));
     }
 }
 
@@ -244,7 +242,8 @@ auto with_phc_adjust_ops(GptpClockOps ops, clockid_t const phc_clock_id, int con
         // the 16-bit fractional fixed-point the kernel expects)
         tmx.freq = static_cast<long>(ppb * 65.536);
         if (clock_adjtime(phc_clock_id, &tmx) != 0) {
-            std::println(stderr, "[gptp] adjust_frequency_ppb({:.3f}) failed: errno={} ({})", ppb, errno, std::strerror(errno));
+            logging::console().error(
+                "[gptp] adjust_frequency_ppb({:.3f}) failed: errno={} ({})", ppb, errno, logging::embed<40>(std::strerror(errno)));
         }
     };
 

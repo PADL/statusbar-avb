@@ -17,6 +17,7 @@
 #include "statusbar/dsp/dsp.hpp"
 #include "statusbar/dsp/dsp_biquad.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb.hpp"
 #include "statusbar/nanoavb/nanoavb_acmp.hpp"
 #include "statusbar/nanoavb/nanoavb_adp.hpp"
@@ -141,6 +142,19 @@ static_assert(
         return failure(std::make_error_code(std::errc::invalid_argument));
     }
     return DescriptorStorage::create(std::span<uint8_t const>{config.descriptor_storage_blob});
+}
+
+/// One stream kind's counters, for AvbEntityAudioIO::print_state().
+template <typename TxSlot, typename RxSlot>
+void log_stream_counters(logging::Logger log, logging::StrLit const kind, TxSlot const* tx, RxSlot const* rx)
+{
+    log.status(
+        "{} tx={} rx={} rx_samples={} rx_bad={}",
+        kind,
+        tx != nullptr ? tx->tx_packets : 0,
+        rx != nullptr ? rx->rx_packets.load() : 0,
+        rx != nullptr ? rx->rx_samples.load() : 0,
+        rx != nullptr ? rx->rx_bad.load() : 0);
 }
 
 }  // namespace
@@ -276,28 +290,19 @@ auto AvbEntityAudioIO::stop(TimePoint const now) -> Status
 
 void AvbEntityAudioIO::print_state() const
 {
-    auto const* tx_am824 = kit_.talker().slot_of(StreamKind::am824);
-    auto const* tx_aaf = kit_.talker().slot_of(StreamKind::aaf);
-    auto const* rx_am824 = kit_.listener()->slot_of(StreamKind::am824);
-    auto const* rx_aaf = kit_.listener()->slot_of(StreamKind::aaf);
-    std::print(
-        "State: supervisor={} gptp={} mvrp={} acmp[am824={} aaf={}] channels={} | "
-        "AM824 tx={} rx={} rx_samples={} rx_bad={} | AAF tx={} rx={} rx_samples={} rx_bad={} | "
-        "egress[resets={} repunch={}] | tunnel-clock[utc_error_ns={} excursions={} tu_tx={} tu_rx={}]\n",
-        state_string(),
-        kit_.host().gptp_locked() ? "Locked" : "Unlocked",
-        kit_.host().mvrp_joined() ? "Joined" : "NotJoined",
+    auto log = logging::console();
+    log.status(
+        "State: supervisor={} gptp={} mvrp={} acmp[am824={} aaf={}] channels={}",
+        logging::static_str(state_string()),
+        logging::static_str(kit_.host().gptp_locked() ? "Locked" : "Unlocked"),
+        logging::static_str(kit_.host().mvrp_joined() ? "Joined" : "NotJoined"),
         kit_.host().components().acmp_talker.connection_count(AM824_STREAM_INDEX),
         kit_.host().components().acmp_talker.connection_count(AAF_STREAM_INDEX),
-        channels_,
-        tx_am824 != nullptr ? tx_am824->tx_packets : 0,
-        rx_am824 != nullptr ? rx_am824->rx_packets.load() : 0,
-        rx_am824 != nullptr ? rx_am824->rx_samples.load() : 0,
-        rx_am824 != nullptr ? rx_am824->rx_bad.load() : 0,
-        tx_aaf != nullptr ? tx_aaf->tx_packets : 0,
-        rx_aaf != nullptr ? rx_aaf->rx_packets.load() : 0,
-        rx_aaf != nullptr ? rx_aaf->rx_samples.load() : 0,
-        rx_aaf != nullptr ? rx_aaf->rx_bad.load() : 0,
+        channels_);
+    log_stream_counters(log, "  AM824", kit_.talker().slot_of(StreamKind::am824), kit_.listener()->slot_of(StreamKind::am824));
+    log_stream_counters(log, "  AAF", kit_.talker().slot_of(StreamKind::aaf), kit_.listener()->slot_of(StreamKind::aaf));
+    log.status(
+        "  egress[resets={} repunch={}] | tunnel-clock[utc_error_ns={} excursions={} tu_tx={} tu_rx={}]",
         udptun_->telemetry().egress_reset_count().load(),
         udptun_->telemetry().egress_repunch_count().load(),
         udptun_->telemetry().utc_accuracy_ns().load(),

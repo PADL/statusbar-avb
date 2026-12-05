@@ -7,13 +7,13 @@
 
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/status/catch_or_status.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <print>
 #include <span>
 #include <utility>
 
@@ -190,10 +190,10 @@ auto AvbEntityAm824AafBridge::start(net::MessageReactor& reactor, TimePoint cons
 
 void AvbEntityAm824AafBridge::print_state() const
 {
-    std::print(
-        "State: supervisor={} gptp={} clock_source={} am824->aaf under={} over={} | aaf->am824 under={} over={}\n",
-        state_string(),
-        kit_.host().gptp_locked() ? "Locked" : "Unlocked",
+    logging::console().status(
+        "State: supervisor={} gptp={} clock_source={} am824->aaf under={} over={} | aaf->am824 under={} over={}",
+        logging::static_str(state_string()),
+        logging::static_str(kit_.host().gptp_locked() ? "Locked" : "Unlocked"),
         kit_.active_clock_source(),
         am824_to_aaf_.underruns(),
         am824_to_aaf_.overruns(),

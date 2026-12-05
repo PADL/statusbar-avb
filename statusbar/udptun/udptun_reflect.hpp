@@ -59,6 +59,7 @@ inline void print_reflect_summary(std::ostream& out, ReflectStats const& s)
 }  // namespace statusbar::udptun
 
 #include "statusbar/itc/itc_stop_token.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/net/net.hpp"
 #include "statusbar/udptun/udptun_codec_concept.hpp"
 #include "statusbar/udptun/udptun_session_helpers.hpp"
@@ -129,7 +130,7 @@ template <Codec C>
     auto local_addr = cfg.ipv6 ? net::SocketAddress::ipv6_any(cfg.local_port) : net::SocketAddress::ipv4_any(cfg.local_port);
     auto udp_res = net::create_udp_socket(local_addr, /*do_bind=*/true, cfg.dscp);
     if (!udp_res) {
-        std::println(stderr, "create_udp_socket failed");
+        logging::console().error("create_udp_socket failed");
         return 1;
     }
     net::FileDescriptor udp{std::move(*udp_res)};
@@ -141,16 +142,15 @@ template <Codec C>
 [[nodiscard]] auto run_reflect_on(C const& codec, ReflectConfig const& cfg, net::FileDescriptor const& udp) -> int
 {
     if (auto st = net::set_nonblocking(udp.get()); !st) {
-        std::println(stderr, "set_nonblocking failed");
+        logging::console().error("set_nonblocking failed");
         return 1;
     }
     bind_to_interface(udp.get(), cfg.ipv6 ? AF_INET6 : AF_INET, cfg.interface);
 
-    std::println(
-        stderr,
+    logging::console().status(
         "{}: bound on {} port {} (ipv6={})",
-        cfg.label,
-        cfg.interface.empty() ? "*" : cfg.interface.c_str(),
+        logging::embed<24>(cfg.label),
+        logging::embed<16>(cfg.interface.empty() ? std::string_view{"*"} : std::string_view{cfg.interface}),
         cfg.local_port,
         cfg.ipv6);
     return reflect_until_stopped(codec, udp);

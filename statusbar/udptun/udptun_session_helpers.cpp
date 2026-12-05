@@ -3,11 +3,12 @@
 
 #include "statusbar/udptun/udptun_session_helpers.hpp"
 
+#include "statusbar/logging/logging.hpp"
+
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstring>
-#include <print>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -26,7 +27,8 @@ namespace statusbar::udptun {
 void bind_to_interface(int fd, int family, std::string const& iface)
 {
     if (!net::bind_to_interface(fd, family, iface)) {
-        std::println(stderr, "warning: bind_to_interface({}) failed: {}", iface, ::strerror(errno));
+        logging::console().warning(
+            "warning: bind_to_interface({}) failed: {}", logging::embed<16>(iface), logging::embed<40>(::strerror(errno)));
     }
 }
 
@@ -79,7 +81,7 @@ auto configure_multicast(int fd, std::string const& iface, net::SocketAddress co
     mreq.imr_multiaddr = sin->sin_addr;
     mreq.imr_interface.s_addr = htonl(INADDR_ANY);
     if (::setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
-        std::println(stderr, "IP_ADD_MEMBERSHIP failed: {}", ::strerror(errno));
+        logging::console().error("IP_ADD_MEMBERSHIP failed: {}", logging::embed<48>(::strerror(errno)));
         return false;
     }
     return configure_multicast_sending(fd, iface, sin, ttl);
@@ -92,7 +94,7 @@ auto configure_multicast_sending(int fd, std::string const& iface, sockaddr_in c
 {
     int const ttl_val = ttl;
     if (::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl_val, sizeof(ttl_val)) < 0) {
-        std::println(stderr, "IP_MULTICAST_TTL failed: {}", ::strerror(errno));
+        logging::console().warning("IP_MULTICAST_TTL failed: {}", logging::embed<48>(::strerror(errno)));
     }
     int const loop = 0;
     ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));

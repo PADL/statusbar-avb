@@ -8,6 +8,7 @@
 /// Provides diagnostic output and error handling for common setup tasks
 
 #include "statusbar/config/config.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/ptpclient/ptpclient_base.hpp"
 #include "statusbar/ptpclient/ptpclient_bridge.hpp"
 #include "statusbar/ptpclient/ptpclient_interface.hpp"
@@ -567,7 +568,8 @@ inline void follow_device_switches(PtpAppContext& ctx)
     }
     ctx.guard = std::move(*guard_result);
     if (config.verbose) {
-        std::print("  Bridge sampling started\n  Waiting for bridge to become healthy...\n");
+        logging::console().status("  Bridge sampling started");
+        logging::console().status("  Waiting for bridge to become healthy...");
     }
     return success();
 }
@@ -590,7 +592,8 @@ template <typename ShutdownCheck>
     }
     if (config.verbose) {
         auto mapping = ctx.bridge->get_mapping();
-        std::print("  Bridge healthy: {} samples, RMS residual {} ns\n", mapping.sample_count, mapping.rms_residual_ns);
+        logging::console().status(
+            "  Bridge healthy: {} samples, RMS residual {} ns", mapping.sample_count, mapping.rms_residual_ns);
     }
     return success();
 }
@@ -616,10 +619,11 @@ inline void lock_app_memory(PtpAppConfig const& config)
     }
     bool const locked = realtime::lock_memory();
     if (config.verbose) {
-        std::print(
+        logging::console().status(
             "{}",
-            locked ? "  Memory locked (mlockall) successfully\n"
-                   : "  Warning: Could not lock memory (run as root or with CAP_IPC_LOCK)\n");
+            logging::static_str(
+                locked ? "  Memory locked (mlockall) successfully"
+                       : "  Warning: Could not lock memory (run as root or with CAP_IPC_LOCK)"));
     }
 }
 
@@ -627,8 +631,10 @@ inline void lock_app_memory(PtpAppConfig const& config)
 inline void print_realtime_note(PtpAppConfig const& config)
 {
     if (config.verbose) {
-        std::print(
-            "{}", config.enable_realtime ? "  Realtime priority will be set on timer thread\n" : "  Realtime priority disabled\n");
+        logging::console().status(
+            "{}",
+            logging::static_str(
+                config.enable_realtime ? "  Realtime priority will be set on timer thread" : "  Realtime priority disabled"));
     }
 }
 
@@ -677,7 +683,9 @@ template <typename ShutdownCheck>
         // If we weren't already using the system clock, fall back to it
         if (config.driver_name != "system") {
             if (config.verbose) {
-                std::print(stderr, "Warning: PTP setup failed ({}), falling back to system clock\n", ctx_result.error().message());
+                logging::console().warning(
+                    "Warning: PTP setup failed ({}), falling back to system clock",
+                    logging::embed<48>(ctx_result.error().message()));
             }
             config.driver_name = "system";
             config.device_path = "system_clock";

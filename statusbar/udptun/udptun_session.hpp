@@ -22,6 +22,7 @@
 #include "statusbar/itc/itc_published.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/itc/itc_telemetry_counter.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/net/net.hpp"
 #include "statusbar/ptpclient/ptpclient_tai_translator.hpp"
 #include "statusbar/realtime/realtime.hpp"
@@ -1375,7 +1376,7 @@ class Session
         auto ctx_or = ptpclient::setup_ptp_app_with_fallback(
             cfg_.time_source.ptp4l, [health_deadline]() noexcept { return std::chrono::steady_clock::now() >= health_deadline; });
         if (!ctx_or) {
-            std::println(stderr, "ptp4l: setup_ptp_app_with_fallback failed: {}", ctx_or.error().message());
+            logging::console().error("ptp4l: setup_ptp_app_with_fallback failed: {}", logging::embed<48>(ctx_or.error().message()));
             return std::nullopt;
         }
         ptp4l_ctx_.emplace(std::move(*ctx_or));

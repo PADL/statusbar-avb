@@ -35,6 +35,7 @@
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_published.hpp"
 #include "statusbar/itc/itc_telemetry_counter.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/logging/logging_collector.hpp"
 #include "statusbar/logging/logging_sink.hpp"
 #include "statusbar/nanoavb/nanoavb.hpp"
@@ -397,23 +398,22 @@ inline void add_common_entity_arg_specs(args::ArgumentSpecs& specs, AvbEntityAud
 [[nodiscard]] inline auto setup_entity_ptp(ptpclient::PtpAppConfig& ptp_app, bool const require_ptp)
     -> StatusValue<ptpclient::PtpAppContext>
 {
-    auto is_shutdown = [] { return realtime::is_shutdown_requested(); };
     std::string const requested_driver = ptp_app.driver_name;
     std::string const requested_device = ptp_app.device_path;
-    auto ctx_result = ptpclient::setup_ptp_app_with_fallback(ptp_app, is_shutdown);
+    auto ctx_result = ptpclient::setup_ptp_app_with_fallback(ptp_app, [] { return realtime::is_shutdown_requested(); });
     if (!ctx_result) {
         return ctx_result;
     }
     if (requested_driver != "system" && ptp_app.driver_name == "system") {
-        std::print(
-            stderr,
-            "\n*** WARNING: PTP fell back to the SYSTEM clock -- could not open the gPTP PHC ({}).\n"
-            "***          AVTP timestamps will be in the local clock domain, NOT gPTP, so listeners\n"
-            "***          will report LATE_TIMESTAMP and the stream will not lock. Run as root or\n"
-            "***          grant read access to the PHC (udev rule).\n\n",
-            requested_device);
+        auto log = logging::console();
+        log.warning(
+            "*** WARNING: PTP fell back to the SYSTEM clock -- could not open the gPTP PHC ({}).",
+            logging::embed<40>(requested_device));
+        log.warning("***          AVTP timestamps will be in the local clock domain, NOT gPTP, so listeners");
+        log.warning("***          will report LATE_TIMESTAMP and the stream will not lock. Run as root or");
+        log.warning("***          grant read access to the PHC (udev rule).");
         if (require_ptp) {
-            std::print(stderr, "Error: --ptp.require is set; refusing to stream without a gPTP clock.\n");
+            log.error("Error: --ptp.require is set; refusing to stream without a gPTP clock.");
             return failure(std::errc::state_not_recoverable);
         }
     }
@@ -575,7 +575,7 @@ class EntityMainLoop
         timer.set_lock_memory(ctx.lock_memory);
         auto start_result = timer.start();
         if (!start_result) {
-            std::print(stderr, "Error: Failed to start timer: {}\n", start_result.error().message());
+            logging::console().error("Error: Failed to start timer: {}", logging::embed<48>(start_result.error().message()));
             result.exit_code = EXIT_FAILURE;
         }
         return start_result.has_value();
@@ -619,11 +619,18 @@ class EntityMainLoop
                 .grandmaster_id_changed =
                     [&entity = entity](
                         int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
-                        std::string gm_str;
-                        gptp::format_to(std::back_inserter(gm_str), grandmaster_id);
-                        std::print(
-                            "gPTP: Grandmaster changed to {} (priority1={}, priority2={})\n",
-                            gm_str,
+                        auto const id = grandmaster_id.span();
+                        logging::console().status(
+                            "gPTP: Grandmaster changed to {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} "
+                            "(priority1={}, priority2={})",
+                            id[0],
+                            id[1],
+                            id[2],
+                            id[3],
+                            id[4],
+                            id[5],
+                            id[6],
+                            id[7],
                             announce.grandmaster_priority1.get(),
                             announce.grandmaster_priority2.get());
                         nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
@@ -632,7 +639,8 @@ class EntityMainLoop
                     },
                 .grandmaster_lost =
                     [&entity = entity, handlers = net_handlers](int64_t /*now_ns*/) {
-                        std::print("gPTP: Grandmaster lost ({})\n", handlers->gptp_handler().grandmaster_lost_reason());
+                        logging::console().status(
+                            "gPTP: Grandmaster lost ({})", logging::static_str(handlers->gptp_handler().grandmaster_lost_reason()));
                         nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
                     }});
         }
@@ -666,9 +674,12 @@ class EntityMainLoop
         if (entity.tx_pcap_ready_to_write()) {
             auto const wr = entity.flush_tx_pcap();
             if (wr) {
-                std::print("TX pcap: wrote {} frames to {}\n", entity.tx_pcap_frame_count(), entity.config().tx_pcap_path);
+                logging::console().status(
+                    "TX pcap: wrote {} frames to {}",
+                    entity.tx_pcap_frame_count(),
+                    logging::embed<48>(entity.config().tx_pcap_path));
             } else {
-                std::print(stderr, "TX pcap: write failed: {}\n", wr.error().message());
+                logging::console().error("TX pcap: write failed: {}", logging::embed<48>(wr.error().message()));
             }
         }
     }
@@ -679,7 +690,7 @@ class EntityMainLoop
         auto const current_state = entity.state_string();
         if (current_state != last_state) {
             if (tool.verbose) {
-                std::print("State: {} -> {}\n", last_state, current_state);
+                logging::console().status("State: {} -> {}", logging::static_str(last_state), logging::static_str(current_state));
             }
             last_state_change_time = now;
             last_state = current_state;
@@ -709,23 +720,24 @@ class EntityMainLoop
         if (tool.verbose && ctx.bridge && now - last_telemetry_time >= std::chrono::seconds(1)) {
             last_telemetry_time = now;
             auto const bt = ctx.bridge->telemetry();
-            std::print(
-                stderr,
-                "[bridge] healthy={} epoch={} rms={}ns reject={} step={} overruns={} | timer recovery={} missed={} "
-                "wake={} err={:+}ns state={} timer_errors={} | phc read mean={}ns max={}ns long={} preempted={} slow={} "
-                "again={}\n",
+            logging::console().status(
+                "[bridge] healthy={} epoch={} rms={}ns reject={} step={} overruns={}",
                 bt.healthy,
                 bt.epoch,
                 bt.rms_residual_ns,
                 bt.reject_count,
                 bt.step_count,
-                bt.regression_overruns,
+                bt.regression_overruns);
+            logging::console().status(
+                "[bridge] timer recovery={} missed={} wake={} err={:+}ns state={} timer_errors={}",
                 timer.recovery_count(),
                 timer.missed_cycles(),
                 last_wake_count.load(),
                 last_wake_error_ns.load(),
-                entity.state_string(),
-                timer_error_count.load(),
+                logging::static_str(entity.state_string()),
+                timer_error_count.load());
+            logging::console().status(
+                "[bridge] phc read mean={}ns max={}ns long={} preempted={} slow={} again={}",
                 bt.bracket_mean_ns,
                 bt.bracket_max_ns,
                 bt.long_read_count,
@@ -771,7 +783,7 @@ class EntityMainLoop
 
         timer.stop();
         if (auto const errs = timer_error_count.load(); errs > 0) {
-            std::print(stderr, "Warning: media timer had {} wake error(s) (likely gPTP sync loss)\n", errs);
+            logging::console().warning("Warning: media timer had {} wake error(s) (likely gPTP sync loss)", errs);
         }
     }
 
@@ -892,10 +904,11 @@ void print_final_entity_and_stats(Entity const& entity, MainLoopResult const& re
 template <typename Entity>
 void print_final_status(Entity const& entity, MainLoopResult const& result, bool const dump_stats)
 {
-    std::print("\n=== Final Status ===\n");
-    std::print("  Entity State:    {}\n", entity.state_string());
-    std::print("  Timer Recovery:  {}\n", result.recovery_count);
-    std::print("  Missed Cycles:   {}\n", result.missed_cycles);
+    auto log = logging::console();
+    log.status("=== Final Status ===");
+    log.status("  Entity State:    {}", logging::static_str(entity.state_string()));
+    log.status("  Timer Recovery:  {}", result.recovery_count);
+    log.status("  Missed Cycles:   {}", result.missed_cycles);
     print_final_entity_and_stats(entity, result, dump_stats);
 }
 
@@ -904,7 +917,7 @@ template <typename Entity>
 void print_final_entity_and_stats(Entity const& entity, MainLoopResult const& result, bool const dump_stats)
 {
     entity.print_state();
-    std::print("====================\n");
+    logging::console().status("====================");
 
     if (dump_stats) {
         std::string stats_report;

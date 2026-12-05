@@ -8,10 +8,10 @@
 /// dumps the entity tools offer (media-timer wake error and duration, the
 /// listener's presentation margin per input).
 
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/stats/stats_atomic_histogram.hpp"
 
 #include <fstream>
-#include <print>
 #include <string>
 
 namespace statusbar::avb_entity {
@@ -21,7 +21,7 @@ namespace statusbar::avb_entity {
 {
     std::ofstream out{path};
     if (!out) {
-        std::println(stderr, "warning: cannot open {} for writing", path);
+        logging::console().warning("warning: cannot open {} for writing", logging::embed<48>(path));
         return false;
     }
     out << "bin_low_ns,bin_high_ns,count\n" << ',' << hist.config.low_ns << ',' << hist.underflow << '\n';

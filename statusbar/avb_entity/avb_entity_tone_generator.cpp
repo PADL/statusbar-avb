@@ -15,6 +15,7 @@
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/net/net_posix_util.hpp"
 #include "statusbar/status/catch_or_status.hpp"
 
@@ -25,7 +26,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <print>
 #include <span>
 #include <utility>
 
@@ -326,23 +326,22 @@ auto AvbEntityToneGenerator::start(net::MessageReactor& reactor, TimePoint const
 
 void AvbEntityToneGenerator::print_state() const
 {
-    std::print(
+    logging::console().status(
         "State: supervisor={} gptp={} mvrp={} channels={} rate={}",
-        state_string(),
-        kit_.host().gptp_locked() ? "Locked" : "Unlocked",
-        kit_.host().mvrp_joined() ? "Joined" : "NotJoined",
+        logging::static_str(state_string()),
+        logging::static_str(kit_.host().gptp_locked() ? "Locked" : "Unlocked"),
+        logging::static_str(kit_.host().mvrp_joined() ? "Joined" : "NotJoined"),
         channels_,
         sample_rate_);
     for (auto const& spec : kit_.talker_specs()) {
         auto const* slot = kit_.talker().slot_for(spec.index);
-        std::print(
-            " | {}[{}] acmp={} tx={}",
-            stream_kind_name(spec.format.kind),
+        logging::console().status(
+            "  {}[{}] acmp={} tx={}",
+            logging::static_str(stream_kind_name(spec.format.kind)),
             spec.index,
             kit_.host().components().acmp_talker.connection_count(spec.index),
             slot != nullptr ? slot->tx_packets : 0);
     }
-    std::print("\n");
 }
 
 //

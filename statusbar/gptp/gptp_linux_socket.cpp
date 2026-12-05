@@ -8,6 +8,7 @@
 #    include "statusbar/buffer/span_utils.hpp"
 #    include "statusbar/gptp/gptp_base.hpp"
 #    include "statusbar/ieee/ieee.hpp"
+#    include "statusbar/logging/logging.hpp"
 #    include "statusbar/net/net_posix_util.hpp"
 #    include "statusbar/net/net_rawnet.hpp"
 
@@ -21,7 +22,6 @@
 #    include <cstdio>
 #    include <cstring>
 #    include <ctime>
-#    include <print>
 
 #    include <arpa/inet.h>
 #    include <linux/ethtool.h>
@@ -52,7 +52,7 @@ auto get_interface_info(int sock_fd, char const* ifname) -> GptpInterfaceInfo
     std::strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
 
     if (::ioctl(sock_fd, SIOCGIFINDEX, &ifr) < 0) {
-        std::println(stderr, "SIOCGIFINDEX failed: {} ({})", std::strerror(errno), errno);
+        logging::console().error("SIOCGIFINDEX failed: {} ({})", logging::embed<48>(std::strerror(errno)), errno);
         return info;
     }
     info.if_index = ifr.ifr_ifindex;
@@ -65,7 +65,7 @@ namespace {
 auto read_interface_hwaddr(int sock_fd, struct ifreq& ifr, GptpInterfaceInfo info) -> GptpInterfaceInfo
 {
     if (::ioctl(sock_fd, SIOCGIFHWADDR, &ifr) < 0) {
-        std::println(stderr, "SIOCGIFHWADDR failed: {} ({})", std::strerror(errno), errno);
+        logging::console().error("SIOCGIFHWADDR failed: {} ({})", logging::embed<48>(std::strerror(errno)), errno);
         info.if_index = -1;
         return info;
     }
@@ -82,8 +82,8 @@ auto open_raw_gptp_socket() -> int
 {
     int const fd = ::socket(AF_PACKET, SOCK_RAW, htons(GPTP_ETHERTYPE));
     if (fd < 0) {
-        std::println(stderr, "socket(AF_PACKET) failed: {} ({})", std::strerror(errno), errno);
-        std::println(stderr, "Hint: grant CAP_NET_RAW with ./scripts/device/setcaps.sh");
+        logging::console().error("socket(AF_PACKET) failed: {} ({})", logging::embed<48>(std::strerror(errno)), errno);
+        logging::console().status("Hint: grant CAP_NET_RAW with ./scripts/device/setcaps.sh");
     }
     return fd;
 }
@@ -95,7 +95,7 @@ auto bind_gptp_socket(int sock_fd, int if_index) -> bool
     bind_addr.sll_protocol = htons(GPTP_ETHERTYPE);
     bind_addr.sll_ifindex = if_index;
     if (::bind(sock_fd, net::sockaddr_cast(bind_addr), sizeof(bind_addr)) < 0) {
-        std::println(stderr, "bind failed: {} ({})", std::strerror(errno), errno);
+        logging::console().error("bind failed: {} ({})", logging::embed<48>(std::strerror(errno)), errno);
         return false;
     }
     return join_gptp_multicast(sock_fd, if_index);
@@ -118,7 +118,7 @@ auto join_gptp_multicast(int sock_fd, int if_index) -> bool
 auto add_gptp_membership(int sock_fd, struct packet_mreq const& mr) -> bool
 {
     if (::setsockopt(sock_fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mr, sizeof(mr)) < 0) {
-        std::println(stderr, "PACKET_ADD_MEMBERSHIP failed: {} ({})", std::strerror(errno), errno);
+        logging::console().error("PACKET_ADD_MEMBERSHIP failed: {} ({})", logging::embed<48>(std::strerror(errno)), errno);
         return false;
     }
 
@@ -145,7 +145,7 @@ auto set_hw_timestamping(int sock_fd, char const* ifname, struct hwtstamp_config
     net::set_ifr_data(ifr, &hwcfg);
 
     if (::ioctl(sock_fd, SIOCSHWTSTAMP, &ifr) < 0) {
-        std::println(stderr, "SIOCSHWTSTAMP failed: {} ({})", std::strerror(errno), errno);
+        logging::console().error("SIOCSHWTSTAMP failed: {} ({})", logging::embed<48>(std::strerror(errno)), errno);
         return false;
     }
     return true;
@@ -157,7 +157,7 @@ auto enable_so_timestamping_hw(int sock_fd) -> bool
 {
     int const flags = SOF_TIMESTAMPING_TX_HARDWARE | SOF_TIMESTAMPING_RX_HARDWARE | SOF_TIMESTAMPING_RAW_HARDWARE;
     if (::setsockopt(sock_fd, SOL_SOCKET, SO_TIMESTAMPING, &flags, sizeof(flags)) < 0) {
-        std::println(stderr, "SO_TIMESTAMPING (HW) failed: {} ({})", std::strerror(errno), errno);
+        logging::console().error("SO_TIMESTAMPING (HW) failed: {} ({})", logging::embed<48>(std::strerror(errno)), errno);
         return false;
     }
     return true;
@@ -167,7 +167,7 @@ auto enable_so_timestamping_sw(int sock_fd) -> bool
 {
     int const flags = SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE;
     if (::setsockopt(sock_fd, SOL_SOCKET, SO_TIMESTAMPING, &flags, sizeof(flags)) < 0) {
-        std::println(stderr, "SO_TIMESTAMPING (SW) failed: {} ({})", std::strerror(errno), errno);
+        logging::console().error("SO_TIMESTAMPING (SW) failed: {} ({})", logging::embed<48>(std::strerror(errno)), errno);
         return false;
     }
     return true;
@@ -190,13 +190,13 @@ namespace {
 auto open_phc_from_ts_info(int sock_fd, char const* ifname, struct ifreq& ifr, struct ethtool_ts_info const& ts_info) -> int
 {
     if (::ioctl(sock_fd, SIOCETHTOOL, &ifr) < 0) {
-        std::println(stderr, "ETHTOOL_GET_TS_INFO failed: {} ({})", std::strerror(errno), errno);
+        logging::console().error("ETHTOOL_GET_TS_INFO failed: {} ({})", logging::embed<48>(std::strerror(errno)), errno);
         return -1;
     }
 
     int const phc_index = ts_info.phc_index;
     if (phc_index < 0) {
-        std::println(stderr, "No PHC associated with {}", ifname);
+        logging::console().warning("No PHC associated with {}", logging::embed<16>(ifname));
         return -1;
     }
     return open_phc_device(phc_index);
@@ -210,11 +210,15 @@ auto open_phc_device(int const phc_index) -> int
 
     int const phc_fd = ::open(phc_path, O_RDWR);
     if (phc_fd < 0) {
-        std::println(stderr, "Failed to open {}: {} ({})", static_cast<char const*>(phc_path), std::strerror(errno), errno);
+        logging::console().error(
+            "Failed to open {}: {} ({})",
+            logging::embed<16>(static_cast<char const*>(phc_path)),
+            logging::embed<40>(std::strerror(errno)),
+            errno);
         return -1;
     }
 
-    std::println(stderr, "PHC: {} (index {})", static_cast<char const*>(phc_path), phc_index);
+    logging::console().status("PHC: {} (index {})", logging::embed<16>(static_cast<char const*>(phc_path)), phc_index);
     return phc_fd;
 }
 

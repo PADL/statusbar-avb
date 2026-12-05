@@ -12,13 +12,13 @@
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/ieee/ieee_ethernet.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/net/net_posix_util.hpp"
 
 #include <unistd.h>
 
 #include <array>
 #include <optional>
-#include <print>
 #include <string>
 #include <string_view>
 
@@ -97,7 +97,8 @@ inline void apply_node_identity_defaults(
         if (auto const mac = net::read_interface_mac(interface_name)) {
             entity_id = mac->to_modified_eui64();
         } else {
-            std::print(stderr, "Warning: could not read MAC of {}; using fallback entity ID\n", interface_name);
+            logging::console().warning(
+                "Warning: could not read MAC of {}; using fallback entity ID", logging::embed<16>(interface_name));
             entity_id = fallback_id;
         }
     }

@@ -3,6 +3,7 @@
 
 #include "statusbar/stun/stun_server.hpp"
 
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/net/net_socket.hpp"
 #include "statusbar/stun/stun_error.hpp"
 
@@ -10,7 +11,6 @@
 
 #include <cerrno>
 #include <cstring>
-#include <print>
 #include <string_view>
 
 #include <netinet/in.h>
@@ -243,13 +243,12 @@ void log_event(bool verbose, statusbar::net::SocketAddress const& source, Regist
     if (!verbose) {
         return;
     }
-    std::println(
-        stderr,
+    logging::console().debug(
         "[stun-server] REGISTER session={} eui64=0x{:016x} from={} -> {}",
-        session_prefix(req.session_id),
+        logging::embed<17>(session_prefix(req.session_id)),
         req.client_eui64.to_uint64(),
-        source.to_string(),
-        plan_label(plan.kind));
+        logging::embed<31>(source.to_string()),
+        logging::static_str(plan_label(plan.kind)));
 }
 
 void log_decode_failure(bool verbose, statusbar::net::SocketAddress const& source, std::error_code ec)
@@ -257,7 +256,8 @@ void log_decode_failure(bool verbose, statusbar::net::SocketAddress const& sourc
     if (!verbose) {
         return;
     }
-    std::println(stderr, "[stun-server] dropped from={} reason={}", source.to_string(), ec.message());
+    logging::console().debug(
+        "[stun-server] dropped from={} reason={}", logging::embed<32>(source.to_string()), logging::embed<32>(ec.message()));
 }
 
 }  // namespace
@@ -426,10 +426,10 @@ auto StunServer<MaxSessions>::create_with_ipv4(
         return nullptr;
     }
     if (v4_fd < 0) {
-        std::println(stderr, "[stun-server] IPv4 socket unavailable; running IPv6-only");
+        logging::console().warning("[stun-server] IPv4 socket unavailable; running IPv6-only");
     }
     if (v6_fd < 0) {
-        std::println(stderr, "[stun-server] IPv6 socket unavailable; running IPv4-only");
+        logging::console().warning("[stun-server] IPv6 socket unavailable; running IPv4-only");
     }
     return create_with_sockets(std::move(config), resolved_port, v4_fd, v6_fd);
 }
