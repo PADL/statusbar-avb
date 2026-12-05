@@ -124,12 +124,10 @@ class SrpPort
     /// the Leaves now rather than at the next join timer: before the port closes, so its peer need not wait
     /// out LeaveAll. The next declare_domain() starts afresh: nothing of this run is declared again.
     void withdraw_all(TimePoint now);
-    /// The link came back after a down: the peer's Listener registrations forgotten (their changes reported) and
-    /// a LeaveAll sent now on MSRP and MVRP (MsrpParticipant::rejoin()); no Leave goes out. Call after
-    /// declare_domain() on that link up; leave_all() repeats the LeaveAll, should the first be lost.
-    void rejoin(TimePoint now);
-    /// A LeaveAll sent now on MSRP and MVRP: our declarations re-declared, the peer's asked for.
-    void leave_all(TimePoint now);
+    /// The link came back after a down, as the AVB entity's Link Up does: every peer registration forgotten and
+    /// reported (Flush!, IEEE 802.1Q-2022 Clause 10.7.5.2), ours declared again (Re-declare!, Clause 10.7.5.3)
+    /// with a LeaveAll now, on MSRP and MVRP (MsrpHandler::restart_port()). Nothing before declare_domain().
+    void restart_port(TimePoint now);
 
     /// The Domain in use: the configured one, or the one adopted from the peer.
     [[nodiscard]] auto domain() const noexcept -> DomainInfo const& { return msrp_.domain(); }

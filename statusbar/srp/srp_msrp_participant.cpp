@@ -1091,13 +1091,6 @@ void MsrpParticipantT<Limits>::flush_registered(Records& records, TimePoint now,
 }
 
 template <class Limits>
-void MsrpParticipantT<Limits>::rejoin(TimePoint now)
-{
-    flush_registered(listeners_, now, [&](auto const& rec) { notify_listener_leave(rec.first_value.stream_id); });
-    leave_all(now);
-}
-
-template <class Limits>
 void MsrpParticipantT<Limits>::resume(TimePoint now)
 {
     flush_registered(talker_adv_, now, [&](auto const& rec) { notify_talker_leave(rec.first_value.stream_id); });

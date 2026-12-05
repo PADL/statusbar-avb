@@ -493,12 +493,11 @@ end station that only declares Talker Advertise and Listener attributes (IEEE
    once the received PDU is done, with their final state: a peer's Domain
    counts only at the SRclassPriority in use (Clause 35.2.1.4), and a talker
    whose Advertise turns into a Talker Failed has not left.
-5. `rejoin()`, after a link down and up: the peer's Listener registrations
-   are flushed and reported gone (its Domain and Talkers kept), and a
-   LeaveAll sent at once re-declares ours and asks the peer to re-declare its
-   own (`MsrpParticipant::rejoin()`, `leave_all()`); no Leave goes out.
-   `leave_all()` sends the LeaveAll again. The AVB entity instead calls
-   `restart_port()` at a Link Up, which flushes every registration.
+5. `restart_port()`, after a link down and up, as the AVB entity's Link Up:
+   every peer registration is flushed and reported gone, and ours go out
+   again at once with a LeaveAll that asks the peer to re-declare its own
+   (`MsrpHandler::restart_port()`, `MvrpHandler::restart_port()`; IEEE
+   802.1Q-2022 Clauses 10.7.5.2, 10.7.5.3).
 6. `withdraw_all()` withdraws every talker, listener, the Domain and its VID
    and sends the Leaves at once (`MsrpHandler::withdraw_all()`,
    `MvrpHandler::withdraw_all()`), before the port closes: its peer drops the
