@@ -1,293 +1,90 @@
-# AVB Entity Construction Kit — investigation and design direction
+# AVB Entity Construction Kit
 
-Status: investigation report (2026-07-14). No code has changed; this document
-records the current-state survey and the proposed build order for evolving
-`statusbar/avb_entity` + `python/aemxml` into an "Entity Construction Kit":
-a developer writes a JSON entity model plus a handful of lambdas
-(`inplace_function` hooks) and gets a powerful, spec-correct AVB entity —
-stream input/output combinations, tone/noise sources, control types, mixers,
-signal selectors, CRF inputs and outputs, DSP insertion, and media-clock
-synchronization — with minimal C++.
+The entity kit turns a JSON entity model and a few hooks into a working
+IEEE 1722.1 talker or listener, under either IEEE 1722.1-2021 or Milan v1.3.
+This page is the reference for what the kit does and the choices it makes.
+How it came to be is in the July 2026 survey,
+[history/ENTITY_CONSTRUCTION_KIT_SURVEY_2026-07.md](history/ENTITY_CONSTRUCTION_KIT_SURVEY_2026-07.md).
 
-The survey below was produced by four parallel deep-reads of the tree:
-entity assembly (`avb_entity`), media-clock architecture (`ptpclient`,
-`avtp`, `gptp`), authoring-vs-runtime coverage (`python/aemxml` vs
-`nanoavb`), and the listener/RX path.
+## Overview
 
-## Executive summary
+**TL;DR.** Write the model in JSON (`examples/*.json`, see
+[`../examples/README.md`](../examples/README.md)), compile it with
+`statusbar-aemxml json2bin`, and build an entity class around
+`AvbEntityKit` (`statusbar/avb_entity/avb_entity_kit.hpp`). The entity
+keeps its configuration, its audio source or sink, its media clock and
+`process_audio()`. The kit does the rest.
 
-The codebase is half a kit already — split down the middle:
+What the kit owns:
 
-- The **control plane** (discovery, enumeration, blob-driven entity model,
-  symbol table, AECP handler architecture) is kit-shaped and needs mostly
-  thin wrappers.
-- The **data plane** (stream topology, formats, audio sources, clocking) is
-  compile-time C++ duplicated per entity: a new entity costs roughly
-  1,000–1,800 lines (a 450–900-line entity class plus a 550–950-line
-  `_tool.cpp`, both largely copy-paste) plus a JSON model that must
-  *manually agree* with the C++ in six places.
+- the control plane: `AvbEntityHost`, which runs ADP, ACMP, AECP, MSRP,
+  MVRP and the gPTP Announce handling of `nanoavb` against the blob, and
+  answers GET_AVB_INFO, GET_AS_PATH and GET_COUNTERS;
+- the stream paths, built from the blob's STREAM descriptors (`StreamSpecs`):
+  `TalkerStreams` for the outputs and `ListenerStreams` for the inputs,
+  AAF, AM824 and CRF each, through one `StreamPort` whose backend is
+  `net.backend` (raw socket, `PACKET_MMAP` or XDP);
+- the talker's transmit gate, MAAP address acquisition, the stream
+  counters, and the AccumulatedLatency each output declares;
+- the media clock's sources: the local clock, gPTP, a CRF input or an AM824
+  input, picked with SET_CLOCK_SOURCE (below);
+- the CONTROL registry (`on_control_symbol()`), with a generic store and
+  serve for controls nobody registered;
+- the state saved across a restart: listener bindings, the clock source,
+  the sampling rate, names, the MAAP range and the talker's Advertise
+  values.
 
-Two suspected gaps are confirmed exactly:
+The entities built on the kit:
 
-- **CRF input is completely unwired.** `avtp::CrfStreamInputContext`
-  (`avtp/avtp_crf_stream_input.hpp:28`) parses everything, but its only
-  consumers are a test and a bench tool. `ListenerStreams::on_stream_rx_frame`
-  has no subtype-0x04 branch (`avb_entity_listener_streams.cpp:54,102`), no
-  entity authors a CRF STREAM_INPUT, and no CRF multicast group is joined.
-- **Media-clock synchronization from incoming AM824/AAF/CRF does not
-  exist.** All entities free-run on gPTP. Decoded RX presentation timestamps
-  are discarded (the callback parameter is literally named `/*pts*/`,
-  `avb_entity_listener_streams.cpp:79,124`). The CLOCK_SOURCE/CLOCK_DOMAIN
-  descriptors bind to nothing at runtime: SET/GET_CLOCK_SOURCE return
-  NOT_IMPLEMENTED (`nanoavb/nanoavb_entity.cpp:192`), and the audio_io blob
-  even advertises an INPUT_STREAM clock source the runtime cannot honor.
+| Class | Tool | What it is |
+|---|---|---|
+| `AvbEntityAudioIO` | `statusbar-avb-audio-io` | AM824 and AAF in and out, a CRF output, a test tone when nothing feeds it |
+| `AvbEntityToneGenerator` | `statusbar-avb-tone-generator` | a talker of eight sine tones as AAF (and AM824), with CRF |
+| `AvbEntityAm824AafBridge` | `statusbar-avb-am824-aaf-bridge` | AM824 in to AAF out and AAF in to AM824 out, 96 kHz, eight channels (below) |
 
-For nearly every gap the right low-level brick already exists and is
-production-quality; the kit is mostly a composition-and-hook-surface
-project, not an algorithms project. The two genuine greenfield items are
-phase-steering the media clock and ASRC.
+`AvbEntityAm824IO` and `AvbEntityStereoIO` are older entities that use
+`AvbEntityHost` directly. Each tool runs its entity through the shared main
+loop of `avb_entity_runner.hpp` (`run_entity_main_loop()`), which gives it
+its arguments, TOML configuration, PTP setup, real-time timers and
+telemetry. [`TOOLS.md`](TOOLS.md) lists the tools and their options.
 
-## What is already kit-shaped
-
-| Asset | State |
-|---|---|
-| `AvbEntityHost` (`avb_entity_host.hpp:85`) | Owns all 7 protocol SMs, lifecycle, SPSC logging; parameterized by blob + 3 stream-count integers; auto-wires IDENTIFY by scanning blob CONTROL descriptors (`avb_entity_host.cpp:45-70`). Serves GET_AVB_INFO and the AVB_INTERFACE runtime gPTP fields from observed state, or — `mirror_avb_info_from(target, controller)` — mirrored from another entity over 1722.1 (`avb_entity_avb_info_mirror.hpp`: one-target ATDECC controller reading its AVB_INTERFACE descriptors, registering for unsolicited notifications, polling GET_AVB_INFO). Answers GET_AS_PATH (IEEE 1722.1-2021 7.4.41) with the gPTP Announces' path trace and the clock identity AVB_INTERFACE reports, and notifies every change of path, a lost grandmaster's included; the notification is installed apart from `GptpAnnounceCallbacks`, so a tool replacing those keeps it. Control-plane complete. |
-| aemxml pipeline | `model.py`/`flatten.py` cover **all 43** IEEE 1722.1-2021 descriptor types, 1:1 with the C++ structs (`atdecc_aem_descriptor.hpp`); symbol table; `${var}` expansion (json2bin `--set`); JSON schema; byte-exact wire tests. Only the JSON front-end is narrower (see gap table). |
-| Handler hooks | Symbol-keyed generic `on_set/get_descriptor_value` (`nanoavb_aem_entity_handler.hpp:284-298`), unsolicited-notification fan-out, `apply_local_descriptor_value` for entity-originated changes. Foundation for control binding; used only by IDENTIFY today. |
-| SIGNAL_SELECTOR + MATRIX runtimes | Full built-ins with veto/apply `inplace_function` callbacks and `matrix_cell()` readback (`nanoavb_aem_descriptor_storage_handler.hpp:354-437`). The template to replicate for CONTROL and MIXER. |
-| `MediaClockGenerator` (`ptpclient_media_clock.hpp:47`) | Phase-accumulator clock taking a per-tick rate `r` from anywhere — the correct abstraction for slaving. CRF output timestamps come from the same accumulator as audio (`avb_entity_talker_streams.cpp:93-181`), so TX coherence is by construction. |
-| `KalmanRatioTracker` (`ptpclient_freq_ratio.hpp:132`) | 3-state phase/freq/drift estimator with outlier gating — exactly the filter CRF clock recovery needs (today it eats gPTP−GPS pairs; feed it CRF−gPTP instead). |
-| Depacketizers | AAF int16/24/32/f32 any-rate (`avtp_aaf_stream_input.hpp:37`), AM824 incl. an unused MIDI/SMPTE-capable variant (`avtp_am824_stream_input.hpp:150`), CRF complete-but-unwired. All reconstruct full 64-bit PTS. |
-| StereoIO playout pattern | PTS-stamped SPSC pipe + consume-when-due against the local media clock (`avb_entity_stereo_io.cpp:464-483,540-572`) — the one real time-aligned renderer; generalize for the kit listener. |
-| Diagnostics | STREAM_INPUT counters (media lock, seq, late/early — `avb_entity_stream_counters.cpp`), TX pcap recorder (`tx_pcap_recorder.hpp`), per-stream ACMP∧MSRP talker gate. |
-
-## Gap map by kit feature
-
-### Stream input/output combinations — the central gap
-
-- `TalkerStreams` has exactly three *named* slots (one AM824, one AAF, one
-  CRF — `avb_entity_talker_streams.hpp:110-115`); `ListenerStreams` exactly
-  two fixed inputs (`avb_entity_listener_streams.hpp:61-62`); `TalkerGate`
-  has `STREAM_COUNT = 3` compile-time (`avb_entity_talker_gate.hpp:56`);
-  host stream counts are retyped integers (`avb_entity_audio_io.cpp:144`).
-- ToneGenerator needs a C++ `StreamSet` enum **and three JSON files** to
-  offer three stream combinations — the clearest symptom.
-- Formats/rates are `static constexpr` per entity class
-  (`avb_entity_audio_io.hpp:86,114-117`) and must manually match the blob;
-  `create()` never validates the agreement.
-- MSRP TSpec math and MAAP block offsets are duplicated per entity and
-  derive from the C++ constants rather than the descriptor `current_format`.
-
-Fix: derive a `StreamSpec[] {kind, index, format}` from the blob's
-STREAM_INPUT/OUTPUT `current_format` words; counts, gate size, TSpec math,
-and MAAP offsets follow. Dissolves the `StreamSet` enum and most blob/C++
-duplication.
-
-### Tone / noise generators (audio sources)
-
-- Sources are inlined oscillator banks in each entity's `process_audio`
-  (`avb_entity_tone_generator.cpp:492-495`, `avb_entity_audio_io.cpp:673-684`).
-- The only hook (`set_audio_callback`, AudioIO/StereoIO only) runs *after*
-  the sine is computed and lacks PTS/sample-index arguments.
-- `LogSweepGenerator` exists but is wired only into the WAN tunnel ingest.
-
-Fix: per-stream `render(stream, span<float>, frames, first_index, pts)`
-lambda with a default source library (tone/noise/sweep/silence/file).
-
-### Control types
-
-- Authoring: good — all LINEAR_* value types, numeric SELECTOR_*, UTF8,
-  ~30 standard control_type names, read_only flags, `${var}` expansion.
-  Gaps: ARRAY_*/BODE_PLOT/SMPTE/GPTP_TIME only as raw hex; controls cannot
-  be attached below configuration level (AUDIO_UNIT / stream-port /
-  external-port `controls` keys are not parsed although the dataclasses
-  have the fields).
-- Runtime: a JSON-authored GAIN control enumerates fine but answers
-  NOT_IMPLEMENTED to SET/GET_CONTROL — only IDENTIFY has a built-in
-  (`nanoavb_aem_descriptor_storage_handler.hpp:289-311`).
-  INCREMENT/DECREMENT_CONTROL unimplemented.
-
-Fix: `on_control(symbol, setter, getter)` registry layered on the existing
-symbol-keyed hooks, plus a generic fallback that stores/serves/clamps values
-using the blob's own min/max/step.
-
-### Mixers — the fully missing quadrant
-
-Not JSON-authorable, no runtime dispatch, no state. The MATRIX built-in
-(in-RAM grid, Clause 7.4.33/34 region writes, veto callback) is the direct
-pattern to clone.
-
-### Audio selectors
-
-Best-covered feature: SIGNAL_SELECTOR is authorable and has a complete
-runtime with veto/apply callbacks. Missing: an example model, and the
-audio-routing *consequence* (nothing connects a selector change to which
-samples flow where).
-
-### CRF inputs
-
-Parser complete, wholly unwired (details in executive summary). Wiring
-needs: a CRF branch in the RX dispatch, a CRF STREAM_INPUT descriptor
-convention (no audio channels), multicast join on connect, STREAM_INPUT
-counters. Prerequisite for clock recovery.
-
-### Media clock synchronization from incoming streams
-
-Build path (each step small except the last two):
-
-1. CRF input wiring (above).
-2. `CrfClockRecovery` glue: count the remote clock's events from one CRF
-   timestamp to the next and feed `KalmanRatioTracker` the gPTP time the
-   timestamps span against the nominal time of the events counted; its
-   `r` becomes the remote clock's gPTP nanoseconds per nominal nanosecond.
-   Threading via the existing `AtomicTripleBuffer`/seqlock patterns
-   (`avb_entity_audio_io.hpp:299`).
-3. Frequency slaving: pass recovered `r` into
-   `MediaClockGenerator::advance` — the GPS tracker already proves this
-   plumbing (`avb_entity_audio_io.cpp:667,763-804`).
-4. Phase steering: `CrfPhaseFollower` trims the rate until the generator's
-   timestamps fall on the remote clock's events (below).
-5. Runtime ClockDomain object owning {source selection, generator,
-   r-provider}, streams referencing it by clock_domain_index; SET/GET_
-   CLOCK_SOURCE dispatch cases + unsolicited notifications (clone the
-   SET_CONTROL pattern, `nanoavb_entity.cpp:339-341`).
-
-Same recipe applies with AAF/AM824 PTS as the reference. Hardware
-constraint: one PHC per NIC and it belongs to gPTP (`GPTP_LINUX_PHC.md`,
-passthrough ops) — recovered clocks must remain software rates on top of
-it, which is exactly what the `r` architecture provides. **ASRC is pure
-greenfield** (no resampler exists in avb/ or core/); without it,
-cross-domain audio needs drop/insert concealment (`udptun_audio_egress.hpp`
-silence-fill is the only precedent).
-
-### DSP processing
-
-- TX insertion point exists (post-source, pre-serialization;
-  `avb_entity_audio_io.cpp:728-730`) but is post-hoc, global, and lacks
-  timing arguments.
-- RX side is worse: sinks receive **raw wire bytes** (undecoded MBLA/int32,
-  no PTS) via `StreamRxAudioSink::on_listener_audio`
-  (`avb_entity_stream_rx_sink.hpp:35-48`) even though decoded per-channel
-  floats with PTS are computed and discarded two lines earlier
-  (`avb_entity_listener_streams.cpp:79-81,124-126`).
-
-### Additional findings (kit-relevant, discovered en route)
-
-- `SET_STREAM_FORMAT`, `SET_SAMPLING_RATE`, `START/STOP_STREAMING`,
-  `SET_CONFIGURATION` are not dispatched entity-side (the controller side
-  can *send* them all — asymmetric, `nanoavb_controller.cpp:321-358`).
-- Several serve paths hardcode configuration 0 (GET_STREAM_FORMAT
-  `nanoavb_entity.cpp:378`, GET_SAMPLING_RATE `:412`, value dispatch
-  `nanoavb_aem_entity_model.cpp:256,282`, `wire_identify_control`), so
-  multi-config entities — fully authorable — would present inconsistent
-  state.
-- `GET_STREAM_INFO` on STREAM_INPUT returns false — controllers cannot read
-  what an input is connected to (`avb_entity_audio_io.cpp:849-851`).
-- **No listener fast-connect / saved-state**: connections are purely
-  controller-driven and evaporate on entity restart. This is precisely the
-  Galaxy half-open deadlock observed in the field on 2026-07-13 (Q2 kept
-  MSRP listener-Ready attached while ACMP state was gone after a service
-  restart; the gate never opened until a manual reconnect). A kit listener
-  with persisted bindings + fast-connect fixes a real operational pain.
-- MSRP `listener_asking_failed` exists but is never used; no local
-  audio-device (ALSA) render path exists — RX audio terminates in the WAN
-  tunnel or in counters.
-- `nanoavb_listener_engine_sm.hpp` (Off/Listening/Syncing/Playing/Muted)
-  exists as a tested skeleton but is instantiated by no entity — a natural
-  home for the kit listener lifecycle.
-
-## Authoring coverage table (JSON front-end vs full IR)
-
-`model.py` + `flatten.py` serialize every descriptor type; the JSON reader
-and schema support:
-
-- ENTITY, CONFIGURATION (arrays), AUDIO_UNIT (+rates), STREAM_PORT_IN/OUT,
-  AUDIO_CLUSTER (MBLA only), AUDIO_MAP (one per port), STREAM_IN/OUT,
-  JACK_IN/OUT, AVB_INTERFACE, CLOCK_SOURCE, CLOCK_DOMAIN, EXTERNAL_PORT
-  (no example), CONTROL, SIGNAL_SELECTOR, MATRIX (+inline MATRIX_SIGNAL),
-  CONTROL_BLOCK, LOCALE/STRINGS (incl. dict-form localized strings).
-
-Not yet JSON-authorable (IR + wire support already exist): MIXER,
-SIGNAL_SPLITTER/COMBINER/DEMULTIPLEXER/MULTIPLEXER/TRANSCODER,
-MEMORY_OBJECT, VIDEO_UNIT/SENSOR_UNIT (+clusters/maps),
-INTERNAL_PORT_IN/OUT, TIMING, PTP_INSTANCE, PTP_PORT. Partial gaps:
-controls on units/ports, multiple audio maps per port, non-MBLA cluster
-formats, stream redundancy/backup fields.
+Threads: construction, `start()`, `stop()` and the `on_*()` calls run on
+the main (reactor) thread; `media_rate()`, `talker_should_transmit()` and
+the entity's `process_audio()` on the SCHED_FIFO media thread; the stream
+inputs are drained by a SCHED_FIFO RX timer (`stream_rx.rt_timer`) or by
+the reactor. Hooks that run on the media or RX thread are
+`inplace_function`s and must not allocate.
 
 ## Design principle: the code is a menu, the model is the selection
 
-Symbol-keyed registrations (controls, stream render/consume bindings,
-selector/matrix hooks) must be **legal and inert when the blob does not
-declare the symbol**. One binary can then register every capability it
-implements — dozens of controls, alternate stream renderers, DSP options —
-and each deployment ships a minimal JSON model that activates only the
-subset it wants. Concretely:
+Symbol-keyed and index-keyed registrations (controls, stream consumers,
+clock sources) are **legal and inert when the blob does not declare the
+symbol or the index**. One binary can then register every capability it
+implements, and each deployment ships a JSON model that turns on only the
+part it wants. In the code:
 
-- `kit.on_control("gain", ...)` / `kit.render("aux_out", ...)` for a symbol
-  absent from the loaded blob is NOT an error: the binding is recorded and
-  simply never fires. Binding resolution is lazy (at dispatch/start time,
-  keyed by the blob's symbol table), never an eager create-time rejection.
-- The reverse direction is tolerant too: a blob symbol with no registered
-  callback falls back to generic built-in handling (serve/store/clamp from
-  the blob's own value_details) rather than NOT_IMPLEMENTED, so a minimal
-  program still enumerates correctly.
-- Diagnostics, not errors: at start the kit logs the registrations left
-  unbound ("registered but not in model: aux_out, phantom_1 ...") and the
-  model symbols left ungoverned, at info level, so typos are findable
-  without breaking the menu/selection pattern.
-- The existing plumbing already leans this way — symbols are CRC32 codes of
-  authored names (`flatten.py symbol_to_code`), `DescriptorId.symbol` is
-  attached at dispatch time from the blob's symbol table, and callbacks
-  registered for absent symbols naturally never match. The rule here is a
-  constraint on future API layers: do not add eager symbol validation that
-  would reject a registration merely because the current model omits it.
+- `AvbEntityKit::on_control_symbol(code, fn)` for a CONTROL symbol the
+  loaded blob lacks is not an error: the handler is recorded and never
+  fires. `ListenerStreams::set_consume()`, `set_consume_timed()`,
+  `set_crf()` and `set_media_timestamps()` for a stream input index the
+  model never declares stay pending and inert; `run_clock_source(symbol)`
+  for a clock source the model lacks binds nothing. Binding happens at
+  start or at dispatch, keyed by the blob's symbol table, never as a
+  rejection at create time.
+- The other direction is tolerant too: a CONTROL with no registered
+  handler gets the generic built-in handling (serve, store and clamp from
+  the blob's own value_details), so a minimal program still enumerates and
+  answers correctly.
+- Symbols are CRC32 codes of authored names (`flatten.py symbol_to_code`),
+  and `DescriptorId.symbol` is attached at dispatch time from the blob's
+  symbol table, so callbacks registered for absent symbols never match. Do
+  not add symbol validation that would reject a registration because the
+  current model leaves it out.
 
 Validation stays loud where it protects correctness (stream format vs
 cluster mismatch, unknown format words, over-capacity tables) — the
-menu/selection tolerance applies to *optional capability bindings*, not to
-shape contradictions.
-
-## Target developer experience
-
-```cpp
-// ~40 lines instead of ~1,500
-auto kit = AvbEntityKit::from_blob("mixer8.aem");        // topology, formats, counts,
-                                                          // controls, clocking — all derived
-// Registrations for symbols the model omits are recorded but inert — the
-// same binary serves maximal and minimal models alike.
-kit.render("main_out", [&](AudioBlock b) { synth.fill(b); });       // per-stream TX, pts/first_index
-kit.consume("aes_in", [&](AudioBlockConst b) { recorder.push(b); });// decoded floats + pts
-kit.on_control("gain",  [&](auto v) { gain.store(v.as<float>()); });
-kit.on_selector("clock_pick", ...);                       // runtime exists, needs surfacing
-kit.clock_domain(0).slave_to("crf_in");                   // recovered-rate media clock
-return run_avb_entity(kit, argc, argv);                   // shared main loop, args, logging, timers
-```
-
-Every line maps onto an existing seam; nothing requires re-architecting.
-
-## Suggested build order (dependencies, not schedule)
-
-1. **Blob-driven N-stream composition** — `StreamSpec[]` from STREAM
-   descriptors, create-time shape validation, TSpec-from-format. Dissolves
-   the `StreamSet` enum, the index constants, and most blob/C++
-   duplication. Everything else stacks on this.
-2. **Per-stream render/consume lambdas** with PTS + decoded-float RX
-   delivery + default source library + generalized StereoIO playout pipe.
-3. **Clocking** — CRF input wiring → CRF/PTS clock recovery → media-timer
-   slaving → runtime ClockDomain honoring CLOCK_SOURCE + SET/GET_
-   CLOCK_SOURCE dispatch.
-4. **Control surface** — `on_control` registry over the existing symbol
-   hooks, generic value-storage fallback, MIXER (clone the MATRIX pattern,
-   add JSON authoring), controls-on-units/ports in JSON.
-5. **Lifecycle** — shared `run_avb_entity` main loop (cuts each tool to
-   ~100 lines), SET_STREAM_FORMAT / SET_SAMPLING_RATE /
-   START/STOP_STREAMING, SET_CONFIGURATION + current-config plumbing,
-   listener saved-bindings/fast-connect, GET_STREAM_INFO for inputs,
-   AskingFailed.
-
-Phases 1+2 are the bulk of the payoff; 3 is the CRF/media-clock feature
-set; 4 unlocks mixers and DSP controls; 5 removes operational pain observed
-in the field.
+menu and selection tolerance covers *optional capability bindings* only,
+never a model that contradicts itself.
 
 ## Profiles: classic and milan13
 
@@ -668,7 +465,7 @@ kit reads what each source of the model is (`clock_source_kind()`,
 | Kind | The descriptor | SET_CLOCK_SOURCE to it |
 |---|---|---|
 | `Internal` | INTERNAL | accepted |
-| `InputStream` | INPUT_STREAM: a stream input, the CRF Media Clock Input among them | accepted |
+| `InputStream` | INPUT_STREAM: a stream input, the CRF Media Clock Input among them, or an AM824 input | accepted |
 | `Gptp` | EXTERNAL located at a TIMING descriptor (Milan v1.3 7.5.2) | accepted |
 | `External` | any other source | NOT_SUPPORTED, unless the entity named it with `run_clock_source(symbol)` |
 
@@ -683,8 +480,14 @@ is BAD_ARGUMENTS, from the descriptor storage handler, before the kit is
 asked.
 
 `active_clock_source_kind()` tells the entity what its media clock is to
-follow now; it may be read on the media thread. `media_rate()` still
-knows one source by itself, the CRF input it recovers.
+follow now; it may be read on the media thread. `media_rate()` follows two
+sources by itself, each recovered from a stream input's timestamps: the
+CRF input the CRF clock source locates (below), and the AM824 input of the
+model's first INPUT_STREAM clock source at an AM824 input
+(`am824_clock_source()`, "Frequency and phase from an AM824 stream"). Under
+any other source it gives the entity's own rate. While one of the two is in
+force the clock domain is locked while that input is locked on its
+stream.
 
 A CRF stream input hands each timestamp to its `StreamCrfFn` with the mr
 bit of the AVTPDU that carried it, so a consumer sees the talker's media
@@ -746,6 +549,141 @@ SET_CLOCK_SOURCE and put back in force at the next start (Milan v1.3
 5.3.11.1). A saved source the model no longer lists, or one the entity
 cannot run any more, is left with a status line, and the domain keeps
 its authored source.
+
+#### Frequency and phase from an AM824 stream
+
+A model may list an INPUT_STREAM clock source located at an AM824 stream
+input, as `dual.json` and `am824-aaf-bridge.json` do. The kit finds the
+first such source (`am824_clock_source()`, fixed at construction) and, at
+`start()`, binds that input's timestamps to a recovery of its own,
+`stream_recovery()`, unless the host bound a consumer there first (next
+section). While that source is in force `media_rate()` gives the rate
+recovered from the stream, held on its samples' phase by a
+`CrfPhaseFollower`, as it does for a CRF input.
+
+An AM824 timestamp is the gPTP time of one sample, the SYT sample of IEEE
+1722-2016 Equation (7), and the input keeps an unwrapped count of data
+blocks, so the samples between two timestamps are known exactly.
+`ListenerStreams::set_media_timestamps()` hands each valid timestamp (one
+that moved the input's anchor) to its consumer with the index of the sample
+it is of, the receive time, the mr bit and the source generation that CRF
+inputs get too. `CrfClockRecovery::on_counted_timestamp()` takes the events
+between two timestamps as the difference of their sample indices (32 bits,
+wrapping) instead of rounding the time between them:
+
+- a count that disagrees with that time by more than a thousandth, or by
+  two events, means the talker began its count again, and the estimate
+  starts afresh, as after a gap that is too long;
+- the filter is fed one step every 2 ms or more, a CRF stream's pace. An
+  AM824 timestamp comes every 167 us at 96 kHz, where a microsecond of
+  jitter would read as 12000 ppm; the samples in between are still counted;
+- `make_counted_consumer()` restarts the estimate on a toggled mr and on a
+  new source, as `make_consumer()` does for CRF.
+
+A change of the sampling rate is counted in the new events. The CRF path is
+unchanged by any of this.
+
+#### A host's own consumer: set_crf() and set_media_timestamps()
+
+A host that follows a CRF or AM824 input itself registers its consumer
+before `start()`, and the kit then leaves that input alone:
+
+| Call | Input | What the kit does then |
+|---|---|---|
+| `ListenerStreams::set_crf(index, fn)` | a CRF input | `start()` does not bind `crf_recovery()` to it |
+| `ListenerStreams::set_media_timestamps(index, fn)` | an AM824 input | `start()` does not bind `stream_recovery()` to it, and does no counted update on the RX thread for it |
+
+Both may be called before the input exists, which it does not until
+`start()` opens it. The consumer is kept for that index and
+`open_stream()` binds it when it opens an input of the right kind there: a
+media timestamp consumer only to an AM824 input, and it stays inert for an
+input of any other kind. `close_rx()` keeps it for the next
+`open_stream()`. `set_media_timestamps()` returns false, and registers
+nothing, for an open input at that index that is not AM824, or when the
+list of kept consumers is full.
+
+A host that claims the AM824 input this way and reads `media_rate()` gets
+the nominal rate under that input's clock source: the kit's recovery hears
+nothing. Such a host follows the input with its own clock, and the
+consumer's arguments are those of `StreamMediaTimestampFn`
+(`avb_entity_stream_spec.hpp`):
+
+```cpp
+// Before kit.start(): follow AM824 input 0 with a recovery of our own,
+// counting the stream's samples at the entity's rate. The recovery must
+// outlive the listener.
+CrfClockRecovery my_recovery{CrfClockRecovery::Config{.event_rate_hz = 96'000}};
+bool const kept = kit.listener()->set_media_timestamps(
+    0, my_recovery.make_counted_consumer());
+```
+
+### The AM824 <-> AAF bridge
+
+`AvbEntityAm824AafBridge` (`avb_entity_am824_aaf_bridge.hpp`, the tool
+`statusbar-avb-am824-aaf-bridge`) is a 96 kHz entity for a node between an
+AM824 device and Milan devices. The AM824 input's eight channels go out on
+the AAF output; the AAF input's channels (1, 2, 4, 6 or 8) go out on the
+AM824 output, the channels the AAF input does not carry silent; and the CRF
+output carries the entity's media clock.
+
+`create()` takes a model with one AM824 and one AAF stream input and output
+each and at most one CRF input, its audio at 96 kHz and eight channels on
+each output (`examples/am824-aaf-bridge.json`, or `dual.json`'s layout),
+and refuses any other. The model's clock domain has three sources, picked
+with SET_CLOCK_SOURCE and saved by the kit:
+
+- the local clock, the default: the entity is the media clock master;
+- the AM824 input (`am824_clock_source()`): the media clock follows that
+  talker's;
+- the CRF input (`crf_clock_source_index()`): the media clock follows that
+  CRF stream.
+
+The CRF output follows whichever is in force, so devices locked to it
+follow the entity's source in turn.
+
+Each direction is a `BridgeLane` (`avb_entity_bridge_lane.hpp`):
+
+1. The listener hands each received packet one channel at a time
+   (`set_consume_timed()`). The lane gathers the channels of a packet into
+   one interleaved block of eight lanes, the ones the packet does not carry
+   left silent, and queues it at its presentation time on a lock-free
+   single-producer, single-consumer pipe (64 blocks, 8 ms of packets).
+2. The media thread takes the blocks that are due into a FIFO of frames
+   (1024 frames) and hands its talker exactly the frames of each tick
+   (`pull()`).
+
+The output's timestamps come from the entity's media clock, so the two
+sides meet only in the FIFO. An input on the entity's clock leaves less
+than a packet there. A talker on another clock fills or drains it, and the
+lane counts that rather than resample:
+
+| Counter | What it counts |
+|---|---|
+| `underruns()`, `underrun_frames()` | ticks that found fewer frames than they needed once the stream had begun to play out and while it still arrives, and the silent frames they were filled with |
+| `overruns()`, `overrun_frames()` | ticks after which more than `max_fill_frames` waited (two packets at 96 kHz by default), and the oldest frames dropped down to it |
+| `blocks_dropped()` | blocks the pipe had no room for |
+
+Nothing is counted while no stream arrives (its last block more than 10 ms
+behind the media clock), nor before its first frames are due: the output
+is silence then. So the counters stay at zero when the bridge follows the
+talker it bridges, through the AM824 input's or a shared CRF clock source,
+and climb with the talker's frequency offset from the local clock when the
+local clock is in force.
+
+`process_audio()` runs on the media thread: for each packet of the wake it
+advances the media clock at `media_rate()`, pulls each lane's frames and
+sends the AM824 output from the AAF input, the AAF output from the AM824
+input and the CRF output from the clock. `last_media_rate()` and the lanes'
+counters show what it did; the tool's telemetry prints them as `[bridge]`
+lines. The stream inputs are drained by a SCHED_FIFO RX timer
+(`stream_rx.rt_timer`, on by default): drained by the reactor, a packet was
+sometimes read after its presentation time and left its lane short.
+
+The package ships the bridge's model as `entity_am824_aaf_bridge.bin`, a
+Mac-compatible variant as `entity_am824_aaf_bridge_mac.bin`
+(`examples/README.md`), and its configuration as
+`/etc/statusbar-avb/am824-aaf-bridge.toml`; `statusbar-avb-entity set
+am824-aaf-bridge` runs it as the node's entity ([`TOOLS.md`](TOOLS.md)).
 
 ### Streams carried beside the stream port
 
