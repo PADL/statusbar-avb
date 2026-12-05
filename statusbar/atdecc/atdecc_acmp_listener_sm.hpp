@@ -202,18 +202,22 @@ struct ListenerDef
 // Listener Transition Table
 //
 
-/// Build the listener state machine transition table
-consteval auto make_listener_table()
+/// The listener transition table's rows, one group of states at a time.
+namespace listener_transitions {
+
+using T = sm::Transitions<ListenerDef>;
+using State = ListenerState;
+using Event = ListenerEvent;
+using Table = sm::TransitionTable<ListenerDef>;
+
+consteval void add_start(Table& t)
 {
-    using T = sm::Transitions<ListenerDef>;
-    using State = ListenerState;
-    using Event = ListenerEvent;
-
-    sm::TransitionTable<ListenerDef> t{};
-
     // From START state - UCT to Waiting
     t.at(State::Start, Event::UCT) = T::transition(State::Waiting);
+}
 
+consteval void add_waiting(Table& t)
+{
     // From WAITING state - either dispatch a new command to its action state, or
     // handle an async talker response / timeout for a command already in flight.
     // The listener waits for CONNECT_TX / DISCONNECT_TX responses HERE rather than
@@ -228,7 +232,10 @@ consteval auto make_listener_table()
     t.at(State::Waiting, Event::RcvdConnectTxResp) = T::action<listener_actions::handle_connect_tx_response>(State::Waiting);
     t.at(State::Waiting, Event::RcvdDisconnectTxResp) = T::action<listener_actions::handle_disconnect_tx_response>(State::Waiting);
     t.at(State::Waiting, Event::TxTimeout) = T::action<listener_actions::handle_timeout>(State::Waiting);
+}
 
+consteval void add_command_states(Table& t)
+{
     // CONNECT_TX_CMD / DISCONNECT_TX_CMD: run the send action, then return to
     // Waiting. On the async path the action sets has_pending and the talker's
     // response (or a timeout) is handled from Waiting above; on a synchronous path
@@ -238,7 +245,17 @@ consteval auto make_listener_table()
 
     // From GET_STATE state - UCT back to WAITING after handling
     t.at(State::GetState, Event::UCT) = T::action<listener_actions::handle_get_rx_state>(State::Waiting);
+}
 
+}  // namespace listener_transitions
+
+/// Build the listener state machine transition table
+consteval auto make_listener_table()
+{
+    sm::TransitionTable<ListenerDef> t{};
+    listener_transitions::add_start(t);
+    listener_transitions::add_waiting(t);
+    listener_transitions::add_command_states(t);
     return t;
 }
 
