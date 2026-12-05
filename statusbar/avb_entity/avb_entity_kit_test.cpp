@@ -2456,50 +2456,6 @@ TEST(avb_entity_kit, default_mcr_priorities_parse)
     EXPECT_FALSE(parse_default_mcr_priorities("0x10").has_value());
 }
 
-// No state file yet: the listener bindings file's bindings are imported and
-// armed as fast-connect goals (the classic listener), and the state file is
-// written with them; the old file is no longer written
-TEST(avb_entity_kit_persistence, listener_bindings_imported)
-{
-    auto const dir = state_dir("bindings");
-    auto const path = kit_state_path(dir, 0x30);
-    auto const legacy = (dir / "avb-bindings").string();
-    std::string const legacy_text = std::string{LISTENER_BINDINGS_MAGIC} + "\n0 0200001111110001 2\n";
-    {
-        std::ofstream out{legacy};
-        out << legacy_text;
-    }
-    PersistentKit m{path, 0x30, false};
-    m.config.listener_bindings_path = legacy;
-    EXPECT_TRUE(m.start_ready());
-    auto const goals = m.kit.host().components().acmp_listener.fast_connect_goals();
-    EXPECT_EQ(goals.size(), size_t{1});
-    EXPECT_EQ(goals[0].listener_unique_id, uint16_t{0});
-    EXPECT_EQ(goals[0].talker_entity_id.to_uint64(), 0x0200001111110001ULL);
-    EXPECT_EQ(goals[0].talker_unique_id, uint16_t{2});
-    auto const saved = load_persistent_state(path, 0, {});
-    EXPECT_TRUE(saved.outcome == PersistentStateOutcome::loaded);
-    EXPECT_TRUE(
-        (saved.state.listener_bindings ==
-         std::vector<PersistedListenerBinding>{
-             {.stream_input = 0, .talker_entity_id = 0x0200001111110001ULL, .talker_unique_id = 2, .format = AAF_48K_INT24_32CH}}));
-
-    // A goal change is saved to the state file only, at the end of the
-    // reactor pass (after the ACMP response)
-    m.kit.host().components().acmp_listener.clear_fast_connect_goal(0);
-    EXPECT_EQ(load_persistent_state(path, 0, {}).state.listener_bindings.size(), size_t{1});
-    m.kit.end_cycle(MilanKit::steady_ns());
-    EXPECT_TRUE(load_persistent_state(path, 0, {}).state.listener_bindings.empty());
-    // ... or at stop(), when that comes first
-    m.kit.host().components().acmp_listener.set_fast_connect_goal(0, ieee::Eui64{}.from_uint64(0x0200001111110001ULL), 2);
-    EXPECT_TRUE(m.kit.stop().has_value());
-    EXPECT_EQ(load_persistent_state(path, 0, {}).state.listener_bindings.size(), size_t{1});
-    std::ifstream in{legacy};
-    std::string const now{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
-    EXPECT_TRUE(now == legacy_text);
-    std::filesystem::remove_all(dir);
-}
-
 // A file for another entity model is discarded (and rewritten for this one);
 // a corrupt file is kept as .bad and the kit starts fresh
 TEST(avb_entity_kit_persistence, other_model_and_corrupt_files)
@@ -2514,7 +2470,7 @@ TEST(avb_entity_kit_persistence, other_model_and_corrupt_files)
         PersistentKit m{path};
         EXPECT_TRUE(m.start_ready());
         EXPECT_TRUE(m.entity_name() == "kit milan");
-        auto const rewritten = load_persistent_state(path, 0, {});
+        auto const rewritten = load_persistent_state(path, 0);
         EXPECT_TRUE(rewritten.outcome == PersistentStateOutcome::loaded);
         EXPECT_TRUE(rewritten.state.stream_formats.empty());
         EXPECT_TRUE(rewritten.state.entity_model_id != 0x99);
@@ -2528,7 +2484,7 @@ TEST(avb_entity_kit_persistence, other_model_and_corrupt_files)
         EXPECT_TRUE(m.start_ready());
         EXPECT_TRUE(m.entity_name() == "kit milan");
         EXPECT_TRUE(std::filesystem::exists(path + ".bad"));
-        EXPECT_TRUE(load_persistent_state(path, 0, {}).outcome == PersistentStateOutcome::loaded);
+        EXPECT_TRUE(load_persistent_state(path, 0).outcome == PersistentStateOutcome::loaded);
     }
     // A later version's file is neither applied nor overwritten
     {
@@ -2539,7 +2495,7 @@ TEST(avb_entity_kit_persistence, other_model_and_corrupt_files)
         PersistentKit m{path};
         EXPECT_TRUE(m.start_ready());
         EXPECT_EQ(m.set_entity_name("Not saved"), atdecc::AEM_STATUS_SUCCESS);
-        EXPECT_TRUE(load_persistent_state(path, 0, {}).outcome == PersistentStateOutcome::newer_version);
+        EXPECT_TRUE(load_persistent_state(path, 0).outcome == PersistentStateOutcome::newer_version);
     }
     std::filesystem::remove_all(dir);
 }
@@ -2809,7 +2765,7 @@ TEST(avb_entity_kit_formats, bound_inputs_and_saved_formats)
         EXPECT_EQ(
             m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_INPUT, 0, base_format(48000, 6))),
             atdecc::AEM_STATUS_SUCCESS);
-        auto const saved = load_persistent_state(path, 0, {});
+        auto const saved = load_persistent_state(path, 0);
         EXPECT_EQ(saved.state.stream_formats.size(), size_t{1});
     }
     {
@@ -2899,7 +2855,7 @@ TEST(avb_entity_kit_formats, a_saved_sampling_rate_is_restored_at_start)
         RateKit m{path};
         EXPECT_TRUE(m.start_ready());
         EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_SAMPLING_RATE, rate_body(96000)), atdecc::AEM_STATUS_SUCCESS);
-        auto const saved = load_persistent_state(path, 0, {});
+        auto const saved = load_persistent_state(path, 0);
         EXPECT_EQ(saved.state.sampling_rates.size(), size_t{1});
         EXPECT_EQ(saved.state.stream_formats.size(), size_t{2});
     }
@@ -3892,8 +3848,7 @@ TEST(avb_entity_kit_mappings, default_change_persist_restore_and_formats)
         EXPECT_EQ(saved_input_mappings(path).value_or(std::vector<nanoavb::DynamicAudioMapping>{}).size(), size_t{3});
     }
     // A saved set the model no longer accepts gives way to the port's first ones.
-    PersistentState state = load_persistent_state(path, 0, {}).state;
-    state.listener_bindings.clear();
+    PersistentState state = load_persistent_state(path, 0).state;
     EXPECT_TRUE(save_persistent_state(path, serialize_persistent_state(state)).has_value());
     auto const maps_path = (std::filesystem::path{path}.parent_path() / entity_state_file::AUDIO_MAPPINGS).string();
     auto maps = load_audio_mappings(maps_path);
@@ -4180,7 +4135,7 @@ TEST(avb_entity_kit_mixed_rates, an_unmapped_input_accepts_another_rate)
         EXPECT_EQ(
             m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_INPUT, 0, INT24_8CH_96K)),
             atdecc::AEM_STATUS_SUCCESS);
-        auto const saved = load_persistent_state(path, 0, {}).state;
+        auto const saved = load_persistent_state(path, 0).state;
         EXPECT_TRUE(saved.stream_formats.size() == 1 && saved.stream_formats[0].format == INT24_8CH_96K);
         EXPECT_TRUE(saved_input_mappings(path) == std::vector<nanoavb::DynamicAudioMapping>{});
     }
@@ -4317,7 +4272,7 @@ TEST(avb_entity_kit_mixed_rates, a_saved_off_rate_output_format_is_restored_when
         EXPECT_EQ(
             m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, INT24_8CH_96K)),
             atdecc::AEM_STATUS_SUCCESS);
-        auto const saved = load_persistent_state(path, 0, {}).state;
+        auto const saved = load_persistent_state(path, 0).state;
         EXPECT_TRUE(saved.stream_formats.size() == 1 && saved.stream_formats[0].format == INT24_8CH_96K);
     }
     {

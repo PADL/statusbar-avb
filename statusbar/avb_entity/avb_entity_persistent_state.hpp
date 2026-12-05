@@ -7,7 +7,6 @@
 /// keeps across a restart (Milan v1.2 Section 5.3.4), in one TOML file keyed
 /// by the entity model id. Schema and load rules: docs/PERSISTENT_STATE.md.
 
-#include "statusbar/avb_entity/avb_entity_listener_bindings.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <cstdint>
@@ -43,21 +42,6 @@ struct PersistedClockSource
     auto operator==(PersistedClockSource const&) const -> bool = default;
 };
 
-/// A listener binding: the talker a stream input connects to and the input's
-/// format when saved (0: unknown; not restored onto a different format), plus
-/// a Milan input's binding parameters (Milan v1.2 Section 5.3.8.3, 5.3.8.7).
-struct PersistedListenerBinding
-{
-    uint16_t stream_input{0};
-    uint64_t talker_entity_id{0};
-    uint16_t talker_unique_id{0};
-    uint64_t format{0};
-    uint64_t controller_entity_id{0};
-    bool started{true};
-
-    auto operator==(PersistedListenerBinding const&) const -> bool = default;
-};
-
 struct PersistentState
 {
     static constexpr int64_t VERSION = 1;
@@ -66,7 +50,6 @@ struct PersistentState
     std::vector<PersistedStreamFormat> stream_formats;
     std::vector<PersistedSamplingRate> sampling_rates;
     std::vector<PersistedClockSource> clock_sources;
-    std::vector<PersistedListenerBinding> listener_bindings;
 
     auto operator==(PersistentState const&) const -> bool = default;
 };
@@ -86,9 +69,8 @@ struct PersistentState
 /// What load_persistent_state found.
 enum class PersistentStateOutcome : uint8_t
 {
-    fresh,          ///< no file (and no listener bindings file to import)
+    fresh,          ///< no file
     loaded,         ///< the file, for this model
-    imported,       ///< no file; the bindings of the old listener bindings file
     corrupt,        ///< not the format: moved to <path>.bad
     model_changed,  ///< written for another model id: discarded
     unreadable,     ///< present but could not be read (EACCES, EIO, EMFILE...): left alone
@@ -97,11 +79,11 @@ enum class PersistentStateOutcome : uint8_t
 
 struct LoadedPersistentState
 {
-    /// What to run with: the file's state, or a fresh one (only the bindings
-    /// when imported). Its entity_model_id is always the running model's.
+    /// What to run with: the file's state, or a fresh one. Its entity_model_id
+    /// is always the running model's.
     PersistentState state;
     PersistentStateOutcome outcome{PersistentStateOutcome::fresh};
-    /// corrupt, unreadable, newer_version, or fresh with an old bindings file not imported: why (corrupt: bad_copy is the .bad path,
+    /// corrupt, unreadable or newer_version: why (corrupt: bad_copy is the .bad path,
     /// empty when the move failed); model_changed: see discarded_model_id. After
     /// unreadable or newer_version the caller must not write the file this run.
     std::error_code error;
@@ -109,10 +91,8 @@ struct LoadedPersistentState
     uint64_t discarded_model_id{0};
 };
 
-/// Load @p path for model @p model_id, importing @p legacy_bindings_path once
-/// when @p path does not exist. A corrupt file is moved to <path>.bad; another
+/// Load @p path for model @p model_id. A corrupt file is moved to <path>.bad; another
 /// model's file is discarded; an unreadable or newer file is left alone.
-[[nodiscard]] auto load_persistent_state(std::string const& path, uint64_t model_id, std::string const& legacy_bindings_path)
-    -> LoadedPersistentState;
+[[nodiscard]] auto load_persistent_state(std::string const& path, uint64_t model_id) -> LoadedPersistentState;
 
 }  // namespace statusbar::avb_entity
