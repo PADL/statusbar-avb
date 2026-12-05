@@ -378,6 +378,71 @@ private:
 };
 ```
 
+### What the listener does with each command
+
+The listener machine follows IEEE 1722.1-2021 Figure 8-3. These are the
+points where an earlier reading of the clause, or of IEEE 1722.1-2013, would
+give a different answer.
+
+**CONNECT_RX_COMMAND always asks the talker.** A command that names the
+talker the sink is already connected to goes to the talker as a
+CONNECT_TX_COMMAND like any other: listenerIsConnected() (8.2.4.2.2) is
+FALSE for the same stream source. The NOTE in that clause gives the reason.
+A talker that went away and came back without a DISCONNECT_RX_COMMAND has
+lost the connection, and a controller restoring it must succeed. A talker
+that drops its listeners when its link goes down and then sends the
+listener CONNECT_RX for its own stream is that case. While the talker is
+asked, the sink stays connected.
+
+- On SUCCESS, connectListener (8.2.4.2.6) takes the talker's answer. The
+  same stream ID and address reach the nanoavb listener's `on_connect`
+  again; the entity kit's listener streams keep their one MSRP Listener
+  declaration and one multicast membership for a stream they already hold,
+  and `on_disconnect` is not called. Another stream ID or address moves
+  the sink to it.
+- A refusal, or a retry that times out, clears only the pending exchange.
+  The sink keeps the connection it had, and the controller hears the
+  talker's status or LISTENER_TALKER_TIMEOUT.
+
+**CONNECT_RX_RESPONSE carries what the talker said.** The response to the
+controller is the talker's CONNECT_TX_RESPONSE under the controller's
+sequence_id (Figure 8-3, CONNECT TX RESPONSE), SUCCESS or not. It carries
+the talker's stream_id, stream_dest_mac, stream_vlan_id, connection_count
+and flags. Its identity fields (controller, talker and listener entity IDs
+and unique IDs) and sequence_id stay the command's, so the controller
+matches it whatever the talker echoes. On SUCCESS the sink keeps every
+field of the response, the flags and the controller ID among them, and
+GET_RX_STATE_RESPONSE reports stream_id, stream_dest_mac, stream_vlan_id,
+connection_count, flags and the talker (getState, 8.2.4.2.10).
+
+**DISCONNECT_RX_COMMAND frees the sink first.** The machine runs
+disconnectListener (8.2.4.2.7) and only then sends DISCONNECT_TX_COMMAND.
+It tells `ListenerContext::on_disconnect_listener` the sink's unique ID as
+it frees it, once, whatever the talker answers or if it never answers.
+DISCONNECT TX RESPONSE and DISCONNECT TX TIMEOUT only relay the talker's
+status or LISTENER_TALKER_TIMEOUT to the controller. The nanoavb listener
+fires `on_disconnect` from that hook, so an entity's stream input withdraws
+its MSRP Listener declaration and leaves its multicast group after a
+refused or timed-out DISCONNECT_RX as well as after a SUCCESS, and a
+SUCCESS gives one release, not two.
+
+**Fast connect.** `NanoAvbAcmpListener` can restore a connection as its own
+controller: the Fast Connect mode of IEEE 1722.1-2013. A goal
+(`set_fast_connect_goal()`, or every successful connect once
+`enable_sticky_bindings()` is on) names a sink and its talker, and `tick()`
+keeps trying the goals whose sinks are disconnected. The search starts just
+after the goal tried last and wraps round, so a talker that never answers
+does not hold back the goals behind it. There is one exchange in flight at
+a time and an attempt at most every `FAST_CONNECT_RETRY` (2 s). A
+controller's DISCONNECT_RX for the sink clears its goal; a talker's
+departure does not. The CONNECT_TX_COMMAND of a fast connect has its flags
+clear: IEEE 1722.1-2021 Table 8-4 marks FAST_CONNECT and SAVED_STATE
+reserved, and its NOTE says a conformant entity does not set FAST_CONNECT.
+The Milan listener (`MILAN_ACMP.md`) is a separate implementation and still
+sets FAST_CONNECT where Milan v1.3 asks for it: in its PROBE_TX_COMMAND
+(Table 5.36) and in a bound sink's GET_RX_STATE_RESPONSE (Tables 5.42 to
+5.44).
+
 ## Context Configuration
 
 ### ControllerContext
@@ -440,6 +505,7 @@ ListenerContext<> ctx(max_streams);  // Runtime cap; default 16
 | `tx_command` | `inplace_function<bool(AcmpCommandResponse const&), 64>` | Send to Talker |
 | `tx_response` | `inplace_function<bool(AcmpCommandResponse const&), 64>` | Send to Controller |
 | `is_authorized` | `inplace_function<bool(ieee::Eui64 const&), 64>` | Optional per-controller authorization check |
+| `on_disconnect_listener` | `inplace_function<void(uint16_t), 64>` | Told the unique ID of each sink the machine frees, as it frees it (see "What the listener does with each command") |
 
 Access streams via `ctx.get_stream(unique_id)` which returns
 `ListenerStreamInfo*` (or `nullptr` if out of range).
