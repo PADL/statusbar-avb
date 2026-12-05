@@ -891,14 +891,10 @@ class AvbEntityKit
     void publish_talker_connections(uint16_t idx);
     [[nodiscard]] auto is_talker_index(uint16_t idx) const noexcept -> bool;
     [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
-    /// start(): load the persistent state and apply all but the listener
-    /// bindings (kept for apply_saved_listener_bindings).
+    /// start(): load the persistent state and apply it.
     void load_persistent_state();
     /// Apply one saved setting, logging (and dropping) what the model refuses.
     void apply_saved_settings(PersistentState const& saved);
-    /// start(), the listener up: arm the saved classic bindings as fast-connect goals
-    /// and save every change of them.
-    void apply_saved_listener_bindings();
     /// The entity model id controllers see (the ENTITY descriptor served).
     [[nodiscard]] auto served_entity_model_id() const -> uint64_t;
     /// The presentation offset a talker stream starts with.
@@ -1335,7 +1331,7 @@ class AvbEntityKit
     /// restore_bindings(), then the unit's saved rate, (without kit_data_plane) the inputs' saved
     /// formats and the ports' audio mappings, whichever ACMP runs.
     void restore_listener_bindings();
-    /// A classic listener's saved fast-connect goals, or the host's saved bindings with their started state.
+    /// The host's saved bindings under either profile, with a Milan input's started state.
     void restore_bindings();
     /// One RX slot per listener stream, the CRF recovery input and the static RX groups.
     [[nodiscard]] auto open_listener_streams() -> Status;
@@ -1385,18 +1381,12 @@ class AvbEntityKit
     void restore_formats_unmapped(PersistentState const& saved);
     void apply_saved_descriptor_values(PersistentState const& saved);
     void apply_saved_sampling_rates(PersistentState const& saved);
-    /// Arm each saved binding and drop them; how many were armed.
-    [[nodiscard]] auto restore_saved_bindings() -> size_t;
-    [[nodiscard]] auto restore_listener_binding(PersistedListenerBinding const& binding) -> bool;
-    /// Whether @p binding names an input that is there, at the format it was saved with.
-    [[nodiscard]] auto saved_binding_applies(PersistedListenerBinding const& binding) -> bool;
     void collect_entity_settings(PersistentState& state) const;
     void collect_stream_settings(PersistentState& state) const;
     /// With kit_data_plane: each stream's format away from the model's, and collect_unit_formats().
     void collect_stream_formats(PersistentState& state) const;
     /// With AUDIO_UNIT 0 off its authored rate, every audio stream of it not yet in @p state, at its format.
     void collect_unit_formats(PersistentState& state) const;
-    void collect_listener_bindings(PersistentState& state) const;
 
     AvbEntityAudioIOConfig const& config_;
     StreamSpecs talker_specs_;
@@ -1453,10 +1443,8 @@ class AvbEntityKit
     UnitRateFn on_unit_rate_changed_{};
     /// Streams (descriptor type, index) a rate change re-timed, notified after its response.
     sg14::inplace_vector<std::pair<uint16_t, uint16_t>, 2 * MAX_ENTITY_STREAMS> format_notifications_{};
-    /// The persistent state: the bindings start() arms once the listener is up, and the text
-    /// last written (persist() skips an unchanged state).
+    /// The persistent state: the text last written (persist() skips an unchanged state).
     bool milan_bindings_kept_aside_{false};  ///< another model's Milan bindings not discarded: neither restored nor saved
-    std::vector<PersistedListenerBinding> saved_bindings_{};
     std::string persisted_text_{};
     /// The persistent state's file: entity-state in the entity's state directory, empty without one.
     std::string persistent_state_path_{};
