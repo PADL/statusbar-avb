@@ -1,22 +1,33 @@
 # statusbar-avb
 
-C++23 implementation of the AVB/TSN (Audio Video Bridging / Time-Sensitive
-Networking) protocol family: IEEE 1722 (AVTP audio transport), IEEE 1722.1
-(ATDECC device discovery, control, and connection management), IEEE 802.1AS
-(gPTP time synchronization), and IEEE 802.1Q MSRP/MVRP (stream reservation).
-Intended for audio device makers building AVB endpoints, AVDECC controller
-authors, gPTP slave implementations on Linux, and anyone needing to parse,
-emit, or route AVTP streams.
+C++23 code and tools for building and testing AVB/TSN audio devices on Linux.
+It implements:
 
-Includes an experimental AVTP-layer crypto extension (`avtp_crypto`) for
-authenticating AVTP control traffic.
+- IEEE 1722 streams: AAF, AM824 and CRF, plus the ACF control formats;
+- IEEE 1722.1 ATDECC discovery, control and connection management, with the
+  Milan v1.3 profile beside IEEE 1722.1-2021;
+- IEEE 802.1Q MSRP/MVRP stream and VLAN reservation;
+- IEEE 802.1AS gPTP: a follower of its own, and a client of ptp4l for hosts
+  that run linuxptp.
 
-Also includes AVB/TSN-adjacent networking and measurement tooling: a
-gPTP-timestamped UDP framework (`udptun`), one-way latency measurement
-(`owlm`), a STUN client and server (RFC 8489, `stun`), AVB/AVTP-aware packet
-capture and dump (`netdump`), and a real-time AVTP latency tester.
+An entity kit turns a JSON entity model and a few hooks into a working
+talker or listener. The package ships:
 
-Version 3.0.0. The release summaries are listed under [What ships](#what-ships).
+- ready entities: audio I/O, a tone generator, and an AM824 <-> AAF bridge;
+- controller, monitor and capture tools;
+- Debian packages with systemd units for small Linux nodes, where one
+  command picks the entity a node runs.
+
+Build statusbar-core, -crypto and -audio beside this tree, then run
+`./local-build.sh`.
+
+Read next:
+
+- [docs/TOOLS.md](docs/TOOLS.md): the tools and their options;
+- [docs/ENTITY_CONSTRUCTION_KIT.md](docs/ENTITY_CONSTRUCTION_KIT.md): building an entity;
+- [docs/MILAN_ACMP.md](docs/MILAN_ACMP.md): the Milan profile;
+- [examples/README.md](examples/README.md): the entity models;
+- [docs/README.md](docs/README.md): every guide in `docs/`.
 
 > Portions of this repository were developed with assistance from Claude,
 > an AI model by Anthropic. All reference material used in this process
@@ -26,30 +37,6 @@ Version 3.0.0. The release summaries are listed under [What ships](#what-ships).
 > IEEE 802.1Q MSRP/MVRP, STUN (RFC 8489), and the pcap/pcapng capture
 > formats. All architectural decisions, final implementations, and
 > engineering judgments are my own, and any errors are mine alone.
-
-## Overview
-
-`statusbar-avb` is a C++23 implementation of the AVB/TSN protocol family for
-time-synchronised, reservation-backed audio streaming over standard Ethernet.
-It covers IEEE 1722 AVTP audio transport, IEEE 1722.1 ATDECC device discovery,
-control, and connection management, IEEE 802.1AS gPTP time synchronisation,
-and IEEE 802.1Q MSRP/MVRP stream reservation — plus an experimental
-AVTP-layer crypto extension for authenticating control traffic.
-
-The package is organised into protocol modules (`avtp`, `atdecc`, `gptp`,
-`srp`, and the integrated `nanoavb` entity stack) and ships a broad set of
-command-line tools: ATDECC controllers and monitors, a Linux gPTP slave and
-NTP-SHM bridge, AVTP capture / replay / decode utilities, and turn-key AVB
-audio entities.
-
-It also provides AVB/TSN-adjacent networking and measurement modules: the
-`udptun` gPTP-timestamped UDP framework, `owlm` one-way latency measurement, a
-`stun` STUN client/server (RFC 8489), and `netdump` packet capture — with
-their command-line tools and a real-time AVTP latency tester.
-
-It is built for audio device makers building AVB endpoints, AVDECC controller
-authors, and gPTP implementers on Linux. It depends on `statusbar-core`,
-`statusbar-crypto`, and `statusbar-audio`.
 
 ## Quick start
 
@@ -74,7 +61,10 @@ cmake --build build --target fuzz-smoke   # quick CI pass
 cmake --build build --target fuzz-all     # per-harness libFuzzer campaign
 ```
 
-Depends on `statusbar-core`, `statusbar-crypto`, and `statusbar-audio`. See the sections below for details.
+The sections below give the details.
+
+Release notes are in the statusbar umbrella repository, under
+`docs/releases/` (`../docs/releases/` in an umbrella checkout).
 
 ## What ships
 
@@ -84,39 +74,18 @@ Full reference with examples: **[`docs/TOOLS.md`](docs/TOOLS.md)** — every
 installed program, grouped by purpose, plus the service units, conffiles and
 data the package ships. Highlights:
 
-What 2.3.0 added to the entity data path, and how it measured on a
-Raspberry Pi 5 rig: **[`docs/REPORT_2_3_0_PI5.md`](docs/REPORT_2_3_0_PI5.md)**.
-What 2.4.0 changed, the "told the time" migration and the API changes a
-downstream tree meets: **[`docs/RELEASE_2_4_0.md`](docs/RELEASE_2_4_0.md)**.
-What 2.5.0 changed, the IEEE 1722 security work (ECC1 corrected, HPKE
-ECC2/ECC3 and Ed25519 ESCF) and the IEEE 1722.1-2021 conformance fixes:
-**[`docs/RELEASE_2_5_0.md`](docs/RELEASE_2_5_0.md)**.
-What 2.7.0 changed, the whole-tree code review's 5 high and 38 medium
-fixes with the test that pins each: **[`docs/RELEASE_2_7_0.md`](docs/RELEASE_2_7_0.md)**.
-What 2.8.0 changed, the Milan device (GET_MILAN_INFO, the profile from the
-model, the Link Up Domain return) and core's netlink, netdev and RX flow
-steering: **[`docs/RELEASE_2_8_0.md`](docs/RELEASE_2_8_0.md)**.
-What 2.9.0 changed, MAAP as IEEE 1722-2025 Annex B has it (unicast DEFEND,
-Release! on stop, PortOperational! on Link Up), timers that need not lock
-the whole process, a mapped file with page-range locking and a BW64 reader:
-**[`docs/RELEASE_2_9_0.md`](docs/RELEASE_2_9_0.md)**.
-What 3.0.0 changed, typed clocks through the bridges and the timer, clock
-quality with the `tu` bit and a fixed error per source, MSRP as the AVnu end
-station tests and Milan v1.3 have it, timer threads that lock their own
-memory, the PHC cross-timestamp, servo and follower, and the unit and
-functional test split: **[`docs/RELEASE_3_0_0.md`](docs/RELEASE_3_0_0.md)**.
-What 3.1.0 changed, Milan connection management beside the IEEE 1722.1 one,
-the vendor-unique commands, dynamic audio mappings, settings a controller sets
-kept across a restart, the counters of every descriptor Milan names, ADP as
-Milan has it, a CRF media clock input in rate and phase, and `ptp.device`
-following the interface's PHC: **[`docs/RELEASE_3_1_0.md`](docs/RELEASE_3_1_0.md)**.
-
 - **AVB endpoints** (Linux): `statusbar-avb-audio-io` (dual-format
   AM824 + AAF + CRF; the `statusbar-avb-entity` service),
   `statusbar-avb-tone-generator` (talker-only AAF/AM824 + CRF test tones; the
-  `statusbar-avb-tone-generator` service), `statusbar-avb-am824-io`,
-  `statusbar-avb-stereo-io`; `statusbar-nanoavb` on every platform.
-  `--interface` is **required**.
+  `statusbar-avb-tone-generator` service), `statusbar-avb-am824-aaf-bridge`
+  (96 kHz, AM824 in to AAF out and AAF in to AM824 out, its media clock
+  from the local clock, the AM824 input or a CRF input),
+  `statusbar-avb-am824-io`, `statusbar-avb-stereo-io`; `statusbar-nanoavb`
+  on every platform. `--interface` is **required**.
+- **Choosing a node's entity**: `statusbar-avb-entity set <kind>` writes
+  `ENTITY=<kind>` to `/etc/statusbar-avb/node.conf` and runs that kind
+  under `statusbar-avb-node.service` with its own configuration file;
+  `list` shows the kinds (audio-io, tone-generator, am824-aaf-bridge).
 - **ATDECC**: `statusbar-atdecc-ctl` (scriptable connect / clock-source /
   signal-selector / batch / supervise), `statusbar-acmp-controller` (one-shot
   connect), `statusbar-atdecc-controller` (interactive TUI),
@@ -143,6 +112,11 @@ Every tool documents itself with `--help` (four take positional or
 space-separated arguments rather than flags; `docs/TOOLS.md` marks them);
 facility-based tools also support `--completion` and a TOML config cascade
 (`--config-load` / `--config-save`).
+
+The library code's diagnostics (entity state lines, gPTP and PTP setup,
+grandmaster changes, bridge telemetry, stun and udptun traces) go through
+core's logger and land on stderr, unbuffered, on a terminal or in the
+journal. A build with core's `STATUSBAR_LOGGING=OFF` compiles them out.
 
 ### Modules
 
@@ -177,10 +151,14 @@ facility-based tools also support `--completion` and a TOML config cascade
 - **`srp`** — IEEE 802.1Q SRP: MRP (applicant / registrar / leave-all /
   periodic state machines), plus MSRP (stream reservation) and MVRP (VLAN
   registration) participants.
-- **`nanoavb`** — small, integrated AVB entity stack tying ADP, ACMP, AECP,
-  MSRP, MVRP, and gPTP together behind a supervisor state machine.
-- **`avb_entity`** — turn-key AVB audio entities (stereo PCM, AM824) built
-  on top of `nanoavb` and `ptpclient`. The host answers GET_AVB_INFO and
+- **`nanoavb`** — small, integrated AVB entity stack tying ADP, ACMP
+  (IEEE 1722.1 or Milan, chosen at start-up), AECP, MSRP, MVRP and gPTP
+  Announce handling together under a supervisor state machine
+  ([`docs/NANOAVB_ARCHITECTURE.md`](docs/NANOAVB_ARCHITECTURE.md)).
+- **`avb_entity`** — the entity kit (`AvbEntityKit`) and the turn-key AVB
+  audio entities built on `nanoavb` and `ptpclient`: audio I/O, the tone
+  generator, the AM824 <-> AAF bridge (`AvbEntityAm824AafBridge`), stereo
+  PCM and AM824. Media clock recovery from a CRF or an AM824 input. The host answers GET_AVB_INFO and
   fills the AVB_INTERFACE gPTP fields from what it observes on the wire
   (the last Announce, link state, the MSRP domain); a proxy entity can
   instead mirror another entity's AVB_INTERFACE descriptors and
@@ -219,7 +197,7 @@ flags.
 **Manual / IDE configuration.** The explicit cmake invocation is:
 
 ```
-cmake -S . -B build -G Ninja --toolchain cmake/toolchain-clang.cmake \
+cmake -S . -B build -G Ninja --toolchain ../core/cmake/toolchain-clang.cmake \
   -Dstatusbar-core_DIR=../core/build \
   -Dstatusbar-crypto_DIR=../crypto/build \
   -Dstatusbar-audio_DIR=../audio/build
@@ -227,6 +205,11 @@ cmake --build build
 ctest --test-dir build -LE functional   # the unit tests
 ctest --test-dir build -L functional    # the functional tests
 ```
+
+The toolchain file and the other shared CMake files (sanitizers,
+clang-tidy, coverage, fuzzing) live in statusbar-core only, under
+`../core/cmake/` in a sibling layout; `local-build.sh` falls back to the
+installed core-dev copy in `/usr/local/lib/cmake/statusbar-core/`.
 
 Two kinds of test are kept apart. Unit tests test logic: they open no
 socket and wait for nothing. Functional tests use real sockets and a real
@@ -261,7 +244,7 @@ Line/region coverage is wired through LLVM source-based profiling
 `-DENABLE_COVERAGE=ON`, ideally in a separate build directory:
 
 ```
-cmake -S . -B build-cov -G Ninja --toolchain cmake/toolchain-clang.cmake \
+cmake -S . -B build-cov -G Ninja --toolchain ../core/cmake/toolchain-clang.cmake \
   -DENABLE_COVERAGE=ON
 ```
 
@@ -321,12 +304,12 @@ To disable: `-DENABLE_FUZZING=OFF`.
 
 ## Sanitizers
 
-`cmake/sanitizers.cmake` exposes three mutually exclusive sanitizer options.
+statusbar-core's `cmake/sanitizers.cmake` exposes three mutually exclusive sanitizer options.
 Use a **separate build directory per sanitizer** — the instrumentation
 flags change ABI / runtime expectations:
 
 ```
-cmake -S . -B build-asan -G Ninja --toolchain cmake/toolchain-clang.cmake \
+cmake -S . -B build-asan -G Ninja --toolchain ../core/cmake/toolchain-clang.cmake \
   -DENABLE_ASAN=ON
 cmake --build build-asan
 ctest --test-dir build-asan
@@ -347,7 +330,7 @@ Two modes are available:
 **In-compile** — `clang-tidy` runs as part of every translation unit:
 
 ```
-cmake -S . -B build-tidy -G Ninja --toolchain cmake/toolchain-clang.cmake \
+cmake -S . -B build-tidy -G Ninja --toolchain ../core/cmake/toolchain-clang.cmake \
   -DENABLE_CLANG_TIDY=ON
 cmake --build build-tidy
 ```
@@ -362,7 +345,7 @@ cmake --build build                         # normal build first
 cmake --build build --target clang-tidy     # runs against build/compile_commands.json
 ```
 
-The `clang-tidy` target uses `cmake/run-clang-tidy-all.sh` to fan out
+The `clang-tidy` target uses core's `cmake/run-clang-tidy-all.sh` to fan out
 across cores (8 jobs by default), skips `*_test.cpp` / `*_tool.cpp` /
 `*_example.cpp` / `*_fuzzer.cpp`, and writes combined findings to
 `build/clang-tidy-findings.txt`. The `.clang-tidy` config at the
@@ -391,7 +374,11 @@ This produces `statusbar-avb` (runtime: tools) and `statusbar-avb-dev` / `-devel
 `./container-build.sh` builds this package's `.deb`s inside a Debian
 container — no local toolchain needed. Output lands in `../deb-output/`
 (override with `DEB_OUTPUT`); the base image is configurable with
-`DEBIAN_VERSION=...`.
+`DEBIAN_VERSION=...`. On a trixie base both the native and the arm64 cross
+image install the Linux UAPI headers (`linux-libc-dev`) from
+trixie-backports: trixie's own 6.12 headers lack the AF_XDP launch time
+definitions (Linux 6.15), and a package built against them compiles XDP
+launch time out.
 
 The `statusbar-core`, `statusbar-crypto`, and `statusbar-audio` `.deb`s
 must already be present in `../deb-output/` — build each by running
