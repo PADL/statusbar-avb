@@ -13,7 +13,7 @@
 //
 // Instantiates EntityModel, ADP Advertiser, ACMP Talker/Listener, MVRP/MSRP handlers
 // with periodic tick loop and optional PTP timer for realtime audio packet handling.
-// State machines coordinate protocol lifecycle and stream engine control.
+// State machines coordinate the protocol lifecycle.
 
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/config/config.hpp"
@@ -67,7 +67,6 @@ struct Config
 ///   - gPTP synchronization status
 ///   - VLAN base registration
 ///   - Protocol lifecycle (MVRP, MSRP, ADP, ACMP)
-///   - Stream engine control (talker/listener)
 ///
 /// Error Recovery:
 ///   The supervisor tracks recovery attempts and can automatically retry
@@ -99,21 +98,11 @@ struct SupervisedNanoAvb
     statusbar::nanoavb::msrp_talker_sm::Context msrp_talker_ctx{};
     statusbar::nanoavb::msrp_talker_sm::Machine msrp_talker{};
 
-    statusbar::nanoavb::msrp_listener_sm::Context msrp_listener_ctx{};
-    statusbar::nanoavb::msrp_listener_sm::Machine msrp_listener{};
-
-    statusbar::nanoavb::talker_engine_sm::Context talker_engine_ctx{};
-    statusbar::nanoavb::talker_engine_sm::Machine talker_engine{};
-
-    statusbar::nanoavb::listener_engine_sm::Context listener_engine_ctx{};
-    statusbar::nanoavb::listener_engine_sm::Machine listener_engine{};
-
     /// Wire callbacks to connect state machines with components and each other
     void wire_callbacks(statusbar::nanoavb::NanoAvbComponents& components, statusbar::nanoavb::NanoAvbNetHandlers& handlers)
     {
         wire_control_callbacks(components);
-        wire_srp_callbacks(components);
-        wire_engine_callbacks();
+        wire_msrp_talker_callbacks(components);
     }
 
     void wire_control_callbacks(statusbar::nanoavb::NanoAvbComponents& components)
@@ -123,20 +112,6 @@ struct SupervisedNanoAvb
         wire_gptp_callbacks();
         wire_mvrp_join_callbacks();
         wire_mvrp_leave_callbacks();
-    }
-
-    void wire_srp_callbacks(statusbar::nanoavb::NanoAvbComponents& components)
-    {
-        wire_msrp_talker_callbacks(components);
-        wire_msrp_listener_callbacks();
-    }
-
-    void wire_engine_callbacks()
-    {
-        wire_talker_engine_callbacks();
-        wire_talker_engine_stop_callbacks();
-        wire_listener_engine_callbacks();
-        wire_listener_engine_stop_callbacks();
     }
 
     // A lost grandmaster is reported and stops nothing: the streams and SRP
@@ -188,28 +163,20 @@ struct SupervisedNanoAvb
 
         supervisor_ctx.callbacks.enter_ready = [this](auto& ctx, TimePoint time) {
             (void)ctx;
-            std::print("[supervisor] enter_ready: gPTP locked - starting SRP, enabling streams\n");
-            // gPTP locked: bring up SRP (MVRP best-effort) and enable streaming.
+            std::print("[supervisor] enter_ready: gPTP locked - starting SRP\n");
+            // gPTP locked: bring up SRP (MVRP best-effort).
             mvrp.handle_event(mvrp_ctx, statusbar::nanoavb::mvrp_sm::Def::Event::Acquire, time);
-            talker_engine_ctx.send_allowed = true;
-            listener_engine_ctx.play_allowed = true;
         };
 
         supervisor_ctx.callbacks.stop_all = [this, &components](auto& ctx, TimePoint time) {
             (void)ctx;
-            std::print("[supervisor] stop_all: Stopping all protocols and engines\n");
+            std::print("[supervisor] stop_all: Stopping all protocols\n");
             // Stop ADP
             (void)components.adp_advertiser.stop(time);
-            // Stop stream engines
-            talker_engine.handle_event(talker_engine_ctx, statusbar::nanoavb::talker_engine_sm::Def::Event::Fatal, time);
-            listener_engine.handle_event(listener_engine_ctx, statusbar::nanoavb::listener_engine_sm::Def::Event::GateStop, time);
             // Reset protocol state machines
             gptp.reset();
             mvrp.reset();
             msrp_talker.reset();
-            msrp_listener.reset();
-            talker_engine_ctx.send_allowed = false;
-            listener_engine_ctx.play_allowed = false;
         };
 
         // Timeout handlers - called when state machine times out in a waiting state
@@ -332,13 +299,10 @@ struct SupervisedNanoAvb
             (void)components.msrp_handler;
         };
 
-        msrp_talker_ctx.callbacks.mark_ready = [this](auto& ctx, TimePoint time) {
+        msrp_talker_ctx.callbacks.mark_ready = [](auto& ctx, TimePoint time) {
             (void)ctx;
+            (void)time;
             std::print("[msrp_talker] mark_ready: Stream reservation ready\n");
-            // Can now start talker engine if supervisor is ready
-            if (supervisor.current_state() == statusbar::nanoavb::supervisor_sm::Def::State::Ready) {
-                talker_engine.handle_event(talker_engine_ctx, statusbar::nanoavb::talker_engine_sm::Def::Event::AudioReady, time);
-            }
         };
 
         msrp_talker_ctx.callbacks.mark_failed = [](auto& ctx, TimePoint time) {
@@ -356,165 +320,6 @@ struct SupervisedNanoAvb
         msrp_talker_ctx.callbacks.mark_idle = [](auto& ctx, TimePoint time) {
             (void)ctx;
             (void)time;
-        };
-    }
-
-    void wire_msrp_listener_callbacks()
-    {
-        //
-        // MSRP Listener callbacks - stream reservation
-        //
-
-        msrp_listener_ctx.callbacks.init = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-        };
-
-        msrp_listener_ctx.callbacks.msrp_listener_ready = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[msrp_listener] ready: Joining stream\n");
-        };
-
-        msrp_listener_ctx.callbacks.mark_ready = [this](auto& ctx, TimePoint time) {
-            (void)ctx;
-            std::print("[msrp_listener] mark_ready: Stream reservation ready\n");
-            // Can now start listener engine if supervisor is ready
-            if (supervisor.current_state() == statusbar::nanoavb::supervisor_sm::Def::State::Ready) {
-                listener_engine.handle_event(
-                    listener_engine_ctx, statusbar::nanoavb::listener_engine_sm::Def::Event::GateListen, time);
-            }
-        };
-
-        msrp_listener_ctx.callbacks.mark_failed = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[msrp_listener] mark_failed: Stream reservation failed\n");
-        };
-
-        msrp_listener_ctx.callbacks.msrp_listener_leave = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[msrp_listener] leave: Leaving stream\n");
-        };
-
-        msrp_listener_ctx.callbacks.mark_idle = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-        };
-    }
-
-    void wire_talker_engine_callbacks()
-    {
-        //
-        // Talker Engine callbacks - audio TX pipeline
-        //
-
-        talker_engine_ctx.callbacks.init = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-        };
-
-        talker_engine_ctx.callbacks.start_audio_source = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[talker_engine] start_audio_source: Opening audio input\n");
-        };
-
-        talker_engine_ctx.callbacks.arm_stream = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[talker_engine] arm_stream: Stream armed, ready to transmit\n");
-        };
-
-        talker_engine_ctx.callbacks.start_tx = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[talker_engine] start_tx: Beginning AVTP transmission\n");
-        };
-    }
-
-    void wire_talker_engine_stop_callbacks()
-    {
-        talker_engine_ctx.callbacks.stop_tx = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[talker_engine] stop_tx: Stopping transmission\n");
-        };
-
-        talker_engine_ctx.callbacks.mute_tx = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[talker_engine] mute_tx: Muting transmission\n");
-        };
-
-        talker_engine_ctx.callbacks.unmute_tx = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[talker_engine] unmute_tx: Unmuting transmission\n");
-        };
-
-        talker_engine_ctx.callbacks.stop_all = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[talker_engine] stop_all: Stopping audio and TX\n");
-        };
-    }
-
-    void wire_listener_engine_callbacks()
-    {
-        //
-        // Listener Engine callbacks - audio RX pipeline
-        //
-
-        listener_engine_ctx.callbacks.init = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-        };
-
-        listener_engine_ctx.callbacks.enable_rx_filter = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[listener_engine] enable_rx_filter: Setting up RX filters\n");
-        };
-
-        listener_engine_ctx.callbacks.start_sync = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[listener_engine] start_sync: Beginning dejitter buffer fill\n");
-        };
-
-        listener_engine_ctx.callbacks.start_audio_sink = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[listener_engine] start_audio_sink: Opening audio output\n");
-        };
-    }
-
-    void wire_listener_engine_stop_callbacks()
-    {
-        listener_engine_ctx.callbacks.stop_all = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[listener_engine] stop_all: Stopping RX and audio\n");
-        };
-
-        listener_engine_ctx.callbacks.resync = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[listener_engine] resync: Resynchronizing\n");
-        };
-
-        listener_engine_ctx.callbacks.mute_out = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[listener_engine] mute_out: Muting output\n");
-        };
-
-        listener_engine_ctx.callbacks.unmute_out = [](auto& ctx, TimePoint time) {
-            (void)ctx;
-            (void)time;
-            std::print("[listener_engine] unmute_out: Unmuting output\n");
         };
     }
 
@@ -1011,8 +816,7 @@ void print_state_machines()
     std::print("  - supervisor_sm (coordinates protocol lifecycle)\n");
     std::print("  - gptp_sm (gPTP synchronization)\n");
     std::print("  - mvrp_sm (VLAN registration)\n");
-    std::print("  - msrp_talker_sm / msrp_listener_sm (stream reservation)\n");
-    std::print("  - talker_engine_sm / listener_engine_sm (audio pipelines)\n");
+    std::print("  - msrp_talker_sm (stream reservation)\n");
 }
 
 // Print configuration (after PTP setup so fallback is reflected)

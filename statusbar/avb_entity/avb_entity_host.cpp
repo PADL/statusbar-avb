@@ -529,20 +529,11 @@ void AvbEntityHost::leave_adp(TimePoint const time)
     (void)components_.adp_advertiser.stop(time);
 }
 
-void AvbEntityHost::stop_engines(TimePoint const time)
-{
-    talker_engine_.handle_event(talker_engine_ctx_, nanoavb::talker_engine_sm::Def::Event::Fatal, time);
-    listener_engine_.handle_event(listener_engine_ctx_, nanoavb::listener_engine_sm::Def::Event::GateStop, time);
-    talker_engine_ctx_.send_allowed = false;
-    listener_engine_ctx_.play_allowed = false;
-}
-
 void AvbEntityHost::reset_protocols()
 {
     gptp_.reset();
     mvrp_.reset();
     msrp_talker_.reset();
-    msrp_listener_.reset();
 }
 
 void AvbEntityHost::start_adp(TimePoint const time)
@@ -618,7 +609,6 @@ void AvbEntityHost::wire_callbacks()
     wire_gptp_callbacks();
     wire_mvrp_callbacks();
     wire_srp_callbacks();
-    wire_engine_callbacks();
 }
 
 void AvbEntityHost::wire_supervisor_callbacks()
@@ -641,13 +631,10 @@ void AvbEntityHost::wire_supervisor_callbacks()
     supervisor_ctx_.callbacks.enter_ready = [this](auto& /*ctx*/, TimePoint time) -> void {
         mvrp_.handle_event(mvrp_ctx_, nanoavb::mvrp_sm::Def::Event::Acquire, time);
         msrp_talker_.handle_event(msrp_talker_ctx_, nanoavb::msrp_talker_sm::Def::Event::StartAdvertise, time);
-        talker_engine_ctx_.send_allowed = true;
-        listener_engine_ctx_.play_allowed = true;
     };
 
     supervisor_ctx_.callbacks.stop_all = [this](auto& /*ctx*/, TimePoint time) -> void {
         leave_adp(time);
-        stop_engines(time);
         reset_protocols();
     };
 
@@ -699,7 +686,6 @@ void AvbEntityHost::wire_srp_callbacks()
 {
     wire_msrp_talker_callbacks();
     wire_talker_listener_bridge();
-    wire_msrp_listener_callbacks();
 }
 
 void AvbEntityHost::wire_msrp_talker_callbacks()
@@ -715,11 +701,9 @@ void AvbEntityHost::wire_msrp_talker_callbacks()
             advertise_streams_(time);
         }
     };
-    msrp_talker_ctx_.callbacks.mark_ready = [this](auto& /*ctx*/, TimePoint time) -> void {
-        if (streams_up()) {
-            talker_engine_.handle_event(talker_engine_ctx_, nanoavb::talker_engine_sm::Def::Event::AudioReady, time);
-        }
-    };
+    // A listener ready for one of our streams: the kit's talker gate and
+    // TalkerStreams do the sending (on_listener_ready_, below).
+    msrp_talker_ctx_.callbacks.mark_ready = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     msrp_talker_ctx_.callbacks.mark_failed = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     msrp_talker_ctx_.callbacks.msrp_talker_withdraw = [this](auto& /*ctx*/, TimePoint time) -> void {
         if (withdraw_streams_) {
@@ -758,41 +742,6 @@ void AvbEntityHost::wire_talker_listener_bridge()
             on_listener_ready_(stream_id, ready);
         }
     });
-}
-
-void AvbEntityHost::wire_msrp_listener_callbacks()
-{
-    msrp_listener_ctx_.callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    msrp_listener_ctx_.callbacks.msrp_listener_ready = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    msrp_listener_ctx_.callbacks.mark_ready = [this](auto& /*ctx*/, TimePoint time) -> void {
-        if (streams_up()) {
-            listener_engine_.handle_event(listener_engine_ctx_, nanoavb::listener_engine_sm::Def::Event::GateListen, time);
-        }
-    };
-    msrp_listener_ctx_.callbacks.mark_failed = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    msrp_listener_ctx_.callbacks.msrp_listener_leave = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    msrp_listener_ctx_.callbacks.mark_idle = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-}
-
-void AvbEntityHost::wire_engine_callbacks()
-{
-    talker_engine_ctx_.callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    talker_engine_ctx_.callbacks.start_audio_source = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    talker_engine_ctx_.callbacks.arm_stream = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    talker_engine_ctx_.callbacks.start_tx = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    talker_engine_ctx_.callbacks.stop_tx = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    talker_engine_ctx_.callbacks.mute_tx = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    talker_engine_ctx_.callbacks.unmute_tx = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    talker_engine_ctx_.callbacks.stop_all = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-
-    listener_engine_ctx_.callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    listener_engine_ctx_.callbacks.enable_rx_filter = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    listener_engine_ctx_.callbacks.start_sync = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    listener_engine_ctx_.callbacks.start_audio_sink = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    listener_engine_ctx_.callbacks.stop_all = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    listener_engine_ctx_.callbacks.resync = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    listener_engine_ctx_.callbacks.mute_out = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    listener_engine_ctx_.callbacks.unmute_out = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
 }
 
 void AvbEntityHost::enable_listener_binding_persistence(std::string path)

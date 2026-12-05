@@ -186,8 +186,8 @@ class AvbEntityHost
     [[nodiscard]] auto is_ready() const noexcept -> bool;
     /// SRP and streaming are up: Ready, or Degraded, where a lost grandmaster
     /// leaves the streams held over (Milan v1.3 Annex B.1) and stops nothing.
-    /// A listener that becomes ready in Degraded starts; a talker that moves
-    /// VLAN or re-defends its addresses there advertises again.
+    /// A talker that moves VLAN or re-defends its addresses there advertises
+    /// again.
     [[nodiscard]] auto streams_up() const noexcept -> bool;
     [[nodiscard]] auto state_string() const -> std::string_view;
 
@@ -444,22 +444,17 @@ class AvbEntityHost
     void wire_grandmaster_callbacks();  ///< Degraded and its end: reported, nothing stopped or restarted
     void wire_gptp_callbacks();
     void wire_mvrp_callbacks();
-    void wire_srp_callbacks();  ///< MSRP talker/listener SM drive + the talker-listener bridge (uses the hooks)
+    void wire_srp_callbacks();  ///< MSRP talker SM drive + the talker-listener bridge (uses the hooks)
     void wire_msrp_talker_callbacks();
     void wire_talker_listener_bridge();  ///< MSRP Listener Ready on our talker streams -> talker SM + the hook
-    void wire_msrp_listener_callbacks();
-    void wire_engine_callbacks();
 
     logging::LogChannel<256> ctl_log_channel_{logging::lit("ctl")};
     logging::LogChannel<64> media_log_channel_{logging::lit("media")};
 
     nanoavb::gptp_sm::Context gptp_ctx_{};
     nanoavb::msrp_talker_sm::Context msrp_talker_ctx_{};
-    nanoavb::msrp_listener_sm::Context msrp_listener_ctx_{};
     nanoavb::mvrp_sm::Context mvrp_ctx_{};
     nanoavb::supervisor_sm::Context supervisor_ctx_{};
-    nanoavb::talker_engine_sm::Context talker_engine_ctx_{};
-    nanoavb::listener_engine_sm::Context listener_engine_ctx_{};
 
     /// Symbol-aware path only: the caller's descriptor/command handler (not owned;
     /// it outlives the host by construction contract). Null on the legacy
@@ -473,9 +468,6 @@ class AvbEntityHost
     nanoavb::gptp_sm::Machine gptp_{};
     nanoavb::mvrp_sm::Machine mvrp_{};
     nanoavb::msrp_talker_sm::Machine msrp_talker_{};
-    nanoavb::msrp_listener_sm::Machine msrp_listener_{};
-    nanoavb::talker_engine_sm::Machine talker_engine_{};
-    nanoavb::listener_engine_sm::Machine listener_engine_{};
 
     statusbar::sg14::inplace_function<void(TimePoint), 64> advertise_streams_{};
     statusbar::sg14::inplace_function<void(TimePoint), 64> withdraw_streams_{};
@@ -510,8 +502,6 @@ class AvbEntityHost
     void start_adp(TimePoint time);
     /// At Down: ADP pauses when the link went down, and stops (ENTITY_DEPARTING) when it is up (stop_all).
     void leave_adp(TimePoint time);
-    /// At Down: the talker and listener engines stop and may neither send nor play.
-    void stop_engines(TimePoint time);
     /// At Down: the gPTP, MVRP and MSRP state machines start again from the beginning.
     void reset_protocols();
     /// At a Link Up: MSRP and MVRP forget the old registrations and declare again, and the

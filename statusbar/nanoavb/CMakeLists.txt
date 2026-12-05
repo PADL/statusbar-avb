@@ -19,7 +19,6 @@ statusbar_add_module(
   nanoavb_entity.cpp
   nanoavb_entity_model.cpp
   nanoavb_gptp_sm.cpp
-  nanoavb_msrp_listener_sm.cpp
   nanoavb_msrp_talker_sm.cpp
   nanoavb_mvrp_sm.cpp
   nanoavb_srp.cpp

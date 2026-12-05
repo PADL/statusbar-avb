@@ -30,12 +30,6 @@ constexpr auto state_machines = std::array{
         "acmp_listener_sm", "ACMP Listener", "IEEE 1722.1-2021 Clause 8.2.5 (minimal entity-side connection-state tracker)"),
     make_sm_info<statusbar::nanoavb::msrp_talker_sm::Machine>(
         "msrp_talker_sm", "MSRP Talker", "IEEE 802.1Q-2014 Clause 35 (MSRP — Multiple Stream Reservation Protocol, minimal)"),
-    make_sm_info<statusbar::nanoavb::msrp_listener_sm::Machine>(
-        "msrp_listener_sm", "MSRP Listener", "IEEE 802.1Q-2014 Clause 35 (MSRP — Multiple Stream Reservation Protocol, minimal)"),
-    make_sm_info<statusbar::nanoavb::talker_engine_sm::Machine>(
-        "talker_engine_sm", "Talker Engine", "(no standard — application-level audio TX pipeline lifecycle)"),
-    make_sm_info<statusbar::nanoavb::listener_engine_sm::Machine>(
-        "listener_engine_sm", "Listener Engine", "(no standard — application-level audio RX pipeline lifecycle)"),
 };
 
 int main(int argc, char* argv[])

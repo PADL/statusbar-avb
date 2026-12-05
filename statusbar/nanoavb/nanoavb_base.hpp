@@ -47,8 +47,7 @@ using ieee::Eui64;
 //
 // The following components follow this model:
 // - supervisor_sm, gptp_sm, mvrp_sm - Protocol coordination
-// - msrp_talker_sm, msrp_listener_sm - Stream reservation
-// - talker_engine_sm, listener_engine_sm - Audio streaming
+// - msrp_talker_sm - Stream reservation
 // - NanoAvbNetHandlers - Reactor integration for all protocols
 //
 //
