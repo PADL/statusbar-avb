@@ -410,6 +410,30 @@ struct SupervisedNanoAvb
         return state == Def::State::Down && recovery_attempts > 0 && recovery_attempts < MAX_RECOVERY_ATTEMPTS;
     }
 
+    /// The MVRP machine's state, a lifecycle marker: Joining until a JoinOk
+    /// this example never raises, so it says nothing about the registrar.
+    [[nodiscard]] static auto mvrp_state_name(statusbar::nanoavb::mvrp_sm::Def::State const state) -> char const*
+    {
+        using statusbar::nanoavb::mvrp_sm::Def;
+        switch (state) {
+            case Def::State::Start:
+                return "Start";
+            case Def::State::NotJoined:
+                return "NotJoined";
+            case Def::State::Joining:
+                return "Joining";
+            case Def::State::Joined:
+                return "Joined";
+            case Def::State::Leaving:
+                return "Leaving";
+            case Def::State::Error:
+                return "Error";
+            case Def::State::Count:
+                break;
+        }
+        return "Unknown";
+    }
+
     /// Print current state of all state machines
     void print_state() const
     {
@@ -424,7 +448,7 @@ struct SupervisedNanoAvb
                 : Def::State::Degraded == supervisor_state ? "Degraded"
                                                            : "Unknown",
             gptp_ctx.time_locked ? "Locked" : "Unlocked",
-            mvrp_ctx.joined ? "Joined" : "NotJoined",
+            mvrp_state_name(mvrp.current_state()),
             recovery_attempts,
             MAX_RECOVERY_ATTEMPTS);
     }
