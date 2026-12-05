@@ -961,62 +961,16 @@ void print_final_status(
 // Main Entry Point
 //
 
-auto main(int argc, char** argv) -> int
+namespace {
+
+using TimePoint = statusbar::sm::TimePoint;
+
+// Wire up gPTP announce callback to notify supervised state machine
+void watch_grandmaster(
+    statusbar::nanoavb::NanoAvbComponents& components,
+    statusbar::nanoavb::NanoAvbNetHandlers& net_handlers,
+    SupervisedNanoAvb& supervised)
 {
-    using TimePoint = statusbar::sm::TimePoint;
-    using namespace statusbar::ptpclient;
-
-    // Build config and specs with bindings
-    Config config;
-    auto specs = build_arg_specs(config);
-
-    // Parse CLI arguments, handle --completion, --help, --config-load, --config-save, apply bindings
-    auto cli_result = statusbar::config::parse_cli_args(argc, argv, specs, print_usage);
-    if (!cli_result) {
-        return statusbar::config::handled_builtin_command(cli_result) ? 0 : 1;
-    }
-
-    if (config.interface_name.empty()) {
-        std::println(stderr, "Error: --interface=<iface> is required");
-        print_usage(argv[0], specs);
-        return EXIT_FAILURE;
-    }
-
-    // Create all NanoAVB components. NanoAvbComponents is non-movable, so it
-    // lives on the heap (owned here); `components` is a reference alias so the
-    // rest of main reads naturally.
-    auto components_owner = create_nanoavb_components();
-    auto& components = *components_owner;
-    auto const& entity = components.entity_model.get_entity();
-
-    // Create network handlers
-    statusbar::nanoavb::NanoAvbNetHandlers net_handlers{config.interface_name, components};
-    net_handlers.print_warnings(config.interface_name);
-
-    // Wire up all callbacks between components and network handlers
-    statusbar::nanoavb::setup_nanoavb_callbacks(components, net_handlers);
-
-    // Create supervised state machine controller
-    SupervisedNanoAvb supervised;
-    supervised.wire_callbacks(components, net_handlers);
-
-    // Create message reactor with shutdown flag and monotonic clock
-    statusbar::itc::StopToken shutdown_flag{};
-    statusbar::net::MessageReactor reactor{shutdown_flag, statusbar::net::monotonic_ns, 10};
-
-    // Add network handlers to reactor
-    net_handlers.add_to_reactor(reactor);
-
-    // Set up signal handlers for clean shutdown
-    statusbar::realtime::setup_shutdown_signal_handlers();
-
-    // Counter for PTP wakes
-    statusbar::itc::TelemetryCounter<int64_t> ptp_wake_count{};
-
-    // Wire up PTP wake counter to ATDECC handler for status display
-    net_handlers.atdecc_handler().set_ptp_wake_counter(&ptp_wake_count);
-
-    // Wire up gPTP announce callback to notify supervised state machine
     auto original_gm_callback = net_handlers.gptp_handler().grandmaster_identity();
     net_handlers.gptp_handler().set_callbacks(statusbar::nanoavb::GptpAnnounceCallbacks{
         .grandmaster_id_changed = [&components, &supervised](
@@ -1041,46 +995,44 @@ auto main(int argc, char** argv) -> int
             auto const sm_now = TimePoint{std::chrono::nanoseconds{now_ns}};
             supervised.on_gptp_announce(sm_now, true);
         }});
+}
 
-    // Setup PTP application with automatic fallback to system clock if needed
-    auto is_shutdown = [] { return statusbar::realtime::is_shutdown_requested(); };
-    auto ctx_result = setup_ptp_app_with_fallback(config.ptp_app, is_shutdown);
-
-    if (!ctx_result) {
-        if (statusbar::realtime::is_shutdown_requested()) {
-            std::print("Shutdown requested during setup\n");
-            return EXIT_SUCCESS;
-        }
-        std::print(stderr, "Error: Failed to setup PTP: {}\n", ctx_result.error().message());
-        return EXIT_FAILURE;
-    }
-
-    auto& ctx = *ctx_result;
-
-    // Print configuration (after PTP setup so fallback is reflected)
-    print_entity_info(entity, config.interface_name, config.ptp_app);
-
-    // Print PTP configuration
+// Print PTP configuration
+void print_ptp_config(Config const& config)
+{
     std::string config_summary;
-    format_ptp_config_to(std::back_inserter(config_summary), config.ptp_app, "\nPTP Configuration");
+    statusbar::ptpclient::format_ptp_config_to(std::back_inserter(config_summary), config.ptp_app, "\nPTP Configuration");
     std::print("{}\n", config_summary);
+}
 
-    components.print_info();
-    net_handlers.print_status();
-
+void print_state_machines()
+{
     std::print("\nState machines initialized:\n");
     std::print("  - supervisor_sm (coordinates protocol lifecycle)\n");
     std::print("  - gptp_sm (gPTP synchronization)\n");
     std::print("  - mvrp_sm (VLAN registration)\n");
     std::print("  - msrp_talker_sm / msrp_listener_sm (stream reservation)\n");
     std::print("  - talker_engine_sm / listener_engine_sm (audio pipelines)\n");
+}
 
-    std::print("\nStarting loops (Ctrl-C to stop)...\n\n");
+// Print configuration (after PTP setup so fallback is reflected)
+void print_startup(
+    Config const& config, statusbar::nanoavb::NanoAvbComponents& components, statusbar::nanoavb::NanoAvbNetHandlers& net_handlers)
+{
+    print_entity_info(components.entity_model.get_entity(), config.interface_name, config.ptp_app);
+    print_ptp_config(config);
+    components.print_info();
+    net_handlers.print_status();
+    print_state_machines();
+}
 
-    // Run main loop with PTP timer and state machine integration
-    auto loop_result = run_main_loop(reactor, ctx, ptp_wake_count, supervised, net_handlers);
-
-    // Clean shutdown
+// Clean shutdown
+void shut_down(
+    statusbar::nanoavb::NanoAvbComponents& components,
+    statusbar::nanoavb::NanoAvbNetHandlers& net_handlers,
+    SupervisedNanoAvb& supervised,
+    MainLoopResult const& loop_result)
+{
     std::print("\n\nShutting down...\n");
 
     // Notify state machine of shutdown (simulated link down)
@@ -1100,6 +1052,113 @@ auto main(int argc, char** argv) -> int
         loop_result.compensation_ns,
         loop_result.recovery_count,
         loop_result.missed_cycles);
+}
 
+/// The PTP application is set up: print, run the loops until shutdown, stop.
+auto run_loops(
+    Config const& config,
+    statusbar::nanoavb::NanoAvbComponents& components,
+    statusbar::nanoavb::NanoAvbNetHandlers& net_handlers,
+    SupervisedNanoAvb& supervised,
+    statusbar::net::MessageReactor& reactor,
+    statusbar::itc::TelemetryCounter<int64_t>& ptp_wake_count,
+    statusbar::ptpclient::PtpAppContext& ctx) -> int
+{
+    print_startup(config, components, net_handlers);
+    std::print("\nStarting loops (Ctrl-C to stop)...\n\n");
+
+    // Run main loop with PTP timer and state machine integration
+    auto loop_result = run_main_loop(reactor, ctx, ptp_wake_count, supervised, net_handlers);
+    shut_down(components, net_handlers, supervised, loop_result);
     return loop_result.exit_code;
+}
+
+/// The reactor is up: the wake counter, the grandmaster callback, the PTP application, the loops.
+auto run_with_reactor(
+    Config& config,
+    statusbar::nanoavb::NanoAvbComponents& components,
+    statusbar::nanoavb::NanoAvbNetHandlers& net_handlers,
+    SupervisedNanoAvb& supervised,
+    statusbar::net::MessageReactor& reactor) -> int
+{
+    // Counter for PTP wakes
+    statusbar::itc::TelemetryCounter<int64_t> ptp_wake_count{};
+
+    // Wire up PTP wake counter to ATDECC handler for status display
+    net_handlers.atdecc_handler().set_ptp_wake_counter(&ptp_wake_count);
+    watch_grandmaster(components, net_handlers, supervised);
+
+    // Setup PTP application with automatic fallback to system clock if needed
+    auto ctx_result = statusbar::ptpclient::setup_ptp_app_with_fallback(
+        config.ptp_app, [] { return statusbar::realtime::is_shutdown_requested(); });
+    if (!ctx_result) {
+        if (statusbar::realtime::is_shutdown_requested()) {
+            std::print("Shutdown requested during setup\n");
+            return EXIT_SUCCESS;
+        }
+        std::print(stderr, "Error: Failed to setup PTP: {}\n", ctx_result.error().message());
+        return EXIT_FAILURE;
+    }
+    return run_loops(config, components, net_handlers, supervised, reactor, ptp_wake_count, *ctx_result);
+}
+
+// Add network handlers to reactor, and set up signal handlers for clean shutdown
+void prepare_reactor(statusbar::nanoavb::NanoAvbNetHandlers& net_handlers, statusbar::net::MessageReactor& reactor)
+{
+    net_handlers.add_to_reactor(reactor);
+    statusbar::realtime::setup_shutdown_signal_handlers();
+}
+
+/// The components and their network handlers exist: the supervisor and the reactor.
+auto run_supervised(
+    Config& config, statusbar::nanoavb::NanoAvbComponents& components, statusbar::nanoavb::NanoAvbNetHandlers& net_handlers) -> int
+{
+    // Create supervised state machine controller
+    SupervisedNanoAvb supervised;
+    supervised.wire_callbacks(components, net_handlers);
+
+    // Create message reactor with shutdown flag and monotonic clock
+    statusbar::itc::StopToken shutdown_flag{};
+    statusbar::net::MessageReactor reactor{shutdown_flag, statusbar::net::monotonic_ns, 10};
+    prepare_reactor(net_handlers, reactor);
+    return run_with_reactor(config, components, net_handlers, supervised, reactor);
+}
+
+auto run_example(Config& config) -> int
+{
+    // Create all NanoAVB components. NanoAvbComponents is non-movable, so it
+    // lives on the heap (owned here); `components` is a reference alias so the
+    // rest reads naturally.
+    auto components_owner = create_nanoavb_components();
+    auto& components = *components_owner;
+
+    // Create network handlers
+    statusbar::nanoavb::NanoAvbNetHandlers net_handlers{config.interface_name, components};
+    net_handlers.print_warnings(config.interface_name);
+
+    // Wire up all callbacks between components and network handlers
+    statusbar::nanoavb::setup_nanoavb_callbacks(components, net_handlers);
+    return run_supervised(config, components, net_handlers);
+}
+
+}  // namespace
+
+auto main(int argc, char** argv) -> int
+{
+    // Build config and specs with bindings
+    Config config;
+    auto specs = build_arg_specs(config);
+
+    // Parse CLI arguments, handle --completion, --help, --config-load, --config-save, apply bindings
+    auto cli_result = statusbar::config::parse_cli_args(argc, argv, specs, print_usage);
+    if (!cli_result) {
+        return statusbar::config::handled_builtin_command(cli_result) ? 0 : 1;
+    }
+
+    if (config.interface_name.empty()) {
+        std::println(stderr, "Error: --interface=<iface> is required");
+        print_usage(argv[0], specs);
+        return EXIT_FAILURE;
+    }
+    return run_example(config);
 }
