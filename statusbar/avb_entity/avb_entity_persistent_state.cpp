@@ -99,13 +99,6 @@ using toml::Table;
     return text ? parse_hex(*text) : std::nullopt;
 }
 
-/// A boolean key; nullopt when absent or mistyped
-[[nodiscard]] auto bool_at(Table const& table, std::string_view const key) -> std::optional<bool>
-{
-    auto const* value = table.get(key);
-    return value != nullptr ? value->as_boolean() : std::nullopt;
-}
-
 /// Each table of the array of tables @p key (absent: none) through @p load into
 /// @p state; false when one is malformed.
 [[nodiscard]] auto each_table(
@@ -201,51 +194,9 @@ auto append_descriptor_tables(std::string& out, PersistentState const& state) ->
     }
 }
 
-/// One [[listener_binding]] table; keys at their defaults are left out.
-auto append_listener_binding(std::string& out, PersistedListenerBinding const& binding) -> void
-{
-    out += std::format(
-        "\n[[listener_binding]]\nstream_input = {}\ntalker_entity_id = {}\ntalker_unique_id = {}\n",
-        binding.stream_input,
-        toml_hex(binding.talker_entity_id),
-        binding.talker_unique_id);
-    if (binding.format != 0) {
-        out += std::format("format = {}\n", toml_hex(binding.format));
-    }
-    if (binding.controller_entity_id != 0) {
-        out += std::format("controller_entity_id = {}\n", toml_hex(binding.controller_entity_id));
-    }
-    if (!binding.started) {
-        out += "started = false\n";
-    }
-}
-
-/// The [[listener_binding]] tables
-auto append_stream_tables(std::string& out, PersistentState const& state) -> void
-{
-    for (auto const& binding : state.listener_bindings) {
-        append_listener_binding(out, binding);
-    }
-}
-
 //
 // Reading the file
 //
-
-/// Copy optional key @p key through @p get into @p out; false when present but malformed.
-template <typename Get, typename T>
-[[nodiscard]] auto optional_into(Table const& table, std::string_view const key, Get const get, T& out) -> bool
-{
-    if (!table.contains(key)) {
-        return true;
-    }
-    auto const value = get(table, key);
-    if (!value) {
-        return false;
-    }
-    out = *value;
-    return true;
-}
 
 /// The file's version: not_supported for a later one, malformed for an earlier one or none.
 [[nodiscard]] auto check_version(Table const& root) -> Status
@@ -321,67 +272,23 @@ struct DescriptorKey
     return true;
 }
 
-/// A listener binding; the optional keys keep PersistedListenerBinding's defaults when absent.
-[[nodiscard]] auto load_listener_binding(Table const& t, PersistentState& state) -> bool
-{
-    auto const input = u16_at(t, "stream_input");
-    auto const talker = hex_at(t, "talker_entity_id");
-    auto const unique_id = u16_at(t, "talker_unique_id");
-    if (!input || !talker || !unique_id) {
-        return false;
-    }
-    auto& binding = state.listener_bindings.emplace_back(
-        PersistedListenerBinding{.stream_input = *input, .talker_entity_id = *talker, .talker_unique_id = *unique_id});
-    return optional_into(t, "format", hex_at, binding.format) &&
-        optional_into(t, "controller_entity_id", hex_at, binding.controller_entity_id) &&
-        optional_into(t, "started", bool_at, binding.started);
-}
-
 /// Every array of tables, in file order; false when a table is malformed.
 [[nodiscard]] auto parse_tables(Table const& root, PersistentState& state) -> bool
 {
     return each_table(root, "stream_format", state, load_stream_format) &&
-        each_table(root, "sampling_rate", state, load_sampling_rate) &&
-        each_table(root, "clock_source", state, load_clock_source) &&
-        each_table(root, "listener_binding", state, load_listener_binding);
+        each_table(root, "sampling_rate", state, load_sampling_rate) && each_table(root, "clock_source", state, load_clock_source);
 }
 
 //
 // Saving and loading
 //
 
-/// The bindings of the old listener bindings file at @p path, once, into @p loaded
-auto import_legacy_bindings(std::string const& path, LoadedPersistentState& loaded) -> void
-{
-    auto const bindings = load_listener_bindings(path);
-    if (!bindings) {
-        loaded.error = bindings.error();  // fresh, said: the old file is not imported
-        return;
-    }
-    if (bindings->empty()) {
-        return;
-    }
-    for (auto const& b : *bindings) {
-        loaded.state.listener_bindings.push_back(
-            {.stream_input = b.listener_unique_id,
-             .talker_entity_id = b.talker_entity_id.to_uint64(),
-             .talker_unique_id = b.talker_unique_id});
-    }
-    loaded.outcome = PersistentStateOutcome::imported;
-}
-
-/// No file could be read: unreadable, or absent and perhaps imported.
-[[nodiscard]] auto load_unread(
-    LoadedPersistentState loaded, std::error_code const read_error, std::string const& legacy_bindings_path)
-    -> LoadedPersistentState
+/// No file could be read: unreadable, or absent (fresh).
+[[nodiscard]] auto load_unread(LoadedPersistentState loaded, std::error_code const read_error) -> LoadedPersistentState
 {
     if (read_error != std::errc::no_such_file_or_directory) {
         loaded.outcome = PersistentStateOutcome::unreadable;
         loaded.error = read_error;
-        return loaded;
-    }
-    if (!legacy_bindings_path.empty()) {
-        import_legacy_bindings(legacy_bindings_path, loaded);
     }
     return loaded;
 }
@@ -429,7 +336,6 @@ auto serialize_persistent_state(PersistentState const& state) -> std::string
                       "# entity whenever a controller changes one. Edit only while the entity is stopped.\n";
     append_scalars(out, state);
     append_descriptor_tables(out, state);
-    append_stream_tables(out, state);
     return out;
 }
 
@@ -461,15 +367,14 @@ auto save_persistent_state(std::string const& path, std::string_view const text)
     return write_file_durably(path, make_const_span(text));
 }
 
-auto load_persistent_state(std::string const& path, uint64_t const model_id, std::string const& legacy_bindings_path)
-    -> LoadedPersistentState
+auto load_persistent_state(std::string const& path, uint64_t const model_id) -> LoadedPersistentState
 {
     LoadedPersistentState loaded{};
     loaded.state.entity_model_id = model_id;
     std::error_code read_error;
     auto const text = read_file(path, read_error);
     if (!text) {
-        return load_unread(std::move(loaded), read_error, legacy_bindings_path);
+        return load_unread(std::move(loaded), read_error);
     }
     return load_parsed(std::move(loaded), parse_persistent_state(*text), path);
 }
