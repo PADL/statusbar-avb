@@ -13,30 +13,27 @@ settings to be saved in non-volatile memory.
 - the AUDIO_UNIT's sampling rate, the clock sources and the stream formats when the
   kit's engines are the data plane (`kit_data_plane`; otherwise they are the state
   directory's `sampling-rates`, `clock-sources` and `stream-formats` files)
-- a classic listener's fast-connect goals (the file absorbs the older
-  `avb_entity_listener_bindings.hpp` file); a Milan listener's bindings are the
-  host's `listener-bindings` file in the same directory (Milan v1.3 Section 5.3.8.3)
+
+The listener's bindings are the host's `listener-bindings` file in the same
+directory, under either profile (Milan v1.3 Section 5.3.8.3; the Fast Connect
+mode of IEEE 1722.1-2013, IEEE 1722.1-2021 Table 8-4).
 
 The names (SET_NAME), the talkers' presentation time offsets, the stream ports' audio
 mappings and what the Milan vendor unique commands set are the state directory's
 `entity-name`, `user-names`, `max-transit-times`, `audio-mappings` and `milan-settings`
 files; an older file's `[[name]]`, `[[presentation_offset]]`, `[[audio_map]]`,
-`[[media_clock_reference]]`, `system_unique_*` and `configured_*` keys are unknown keys, ignored.
+`[[media_clock_reference]]`, `[[listener_binding]]`, `system_unique_*` and `configured_*` keys are unknown
+keys, ignored.
 
 Not kept (Milan v1.2 Section 5.3.4): the lock and the registered controllers.
 The sampling rate is restored first, then the stream formats (a rate re-times
 the streams at the unit's rate; a saved format then stands on its own). While a
 unit is off its authored rate, every stream of it is saved at its format.
 
-A listener binding records the talker a stream input connects to and the
-input's stream format when it was saved (0: unknown, e.g. imported); a binding
-is not restored onto an input whose format differs.
-
 ## Format (version 1)
 
 Unknown keys are ignored, so a later version can add keys an older reader
-skips (the Milan bound state in `[[listener_binding]]` was added this way).
-u64 values are hex strings.
+skips. u64 values are hex strings.
 
 ```toml
 version = 1
@@ -54,14 +51,6 @@ rate = 96000
 [[clock_source]]
 clock_domain = 0
 clock_source = 1
-
-[[listener_binding]]
-stream_input = 0
-talker_entity_id = "0x001b92fffe000002"
-talker_unique_id = 0
-format = "0x0205022002006000"                  # the input's format (optional)
-controller_entity_id = "0x001b92fffe000003"    # Milan: who bound it (optional)
-started = false                                # Milan: stopped (optional, default true)
 ```
 
 ## Loading
@@ -82,9 +71,6 @@ names outside the state directory is emptied only for a model change, and no
 file is written for it. A file of a later version, or one that cannot be read,
 leaves the bindings as they are.
 
-- A missing file, when a legacy `avb_entity_listener_bindings` path is given,
-  imports that file's bindings once; the caller then writes the new file and
-  the old file is not written again.
 - A corrupt file is moved to `<path>.bad` and the entity starts fresh.
 - A file that cannot be read, or is of a later version, is left as it is, and
   the caller must not write the file that run: it would destroy what it could
