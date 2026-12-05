@@ -175,17 +175,11 @@ void SrpPort::withdraw_all(TimePoint const now)
     reported_leaves_.clear();  // the next run reports afresh
 }
 
-void SrpPort::rejoin(TimePoint const now)
+void SrpPort::restart_port(TimePoint const now)
 {
-    msrp_.rejoin(now);
-    mvrp_.leave_all(now);
+    msrp_.restart_port(now);
+    mvrp_.restart_port(now);
     flush();
-}
-
-void SrpPort::leave_all(TimePoint const now)
-{
-    msrp_.leave_all(now);
-    mvrp_.leave_all(now);
 }
 
 auto SrpPort::peer_domain_registered() const noexcept -> bool
