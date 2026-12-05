@@ -621,7 +621,8 @@ TEST(atdecc_ctl_batch, identify_rejects_bad_state_and_missing_entity)
 }
 
 //
-// confirms_sink_command: connect/disconnect succeed on OUR command's RX response
+// sink_command_answer and sink_command_verdict: a (dis)connect ends on the
+// listener's answer to OUR command, whatever its status
 //
 
 namespace {
@@ -640,33 +641,63 @@ auto completed(uint8_t message_type, uint8_t status, Eui64 const& listener, uint
 
 }  // namespace
 
-TEST(atdecc_ctl_handshake, only_our_rx_response_for_the_sink_confirms)
+TEST(atdecc_ctl_handshake, only_our_rx_response_for_the_sink_is_its_answer)
 {
     using namespace statusbar::atdecc;
     Eui64 const sink{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
     Eui64 const other{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x78};
+    auto const answer = [&](AcmpCommandCompletedEvent const& ev, bool const is_connect) {
+        return sink_command_answer(ev, is_connect, sink, 1);
+    };
 
-    // The talker's TX leg of our own handshake names the sink too: not a confirmation.
-    EXPECT_FALSE(
-        confirms_sink_command(completed(ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1), true, sink, 1));
-    // Another sink, a failure, a timeout, the other command: no.
-    EXPECT_FALSE(
-        confirms_sink_command(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, other, 1), true, sink, 1));
-    EXPECT_FALSE(
-        confirms_sink_command(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 2), true, sink, 1));
-    EXPECT_FALSE(confirms_sink_command(
-        completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_LISTENER_EXCLUSIVE, sink, 1), true, sink, 1));
-    EXPECT_FALSE(
-        confirms_sink_command(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND, ACMP_STATUS_SUCCESS, sink, 1, true), true, sink, 1));
-    EXPECT_FALSE(
-        confirms_sink_command(completed(ACMP_MESSAGE_TYPE_DISCONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1), true, sink, 1));
-    // Our CONNECT_RX_RESPONSE / DISCONNECT_RX_RESPONSE with SUCCESS for the sink: yes.
+    // The talker's TX leg of our own handshake names the sink too: no answer.
+    EXPECT_FALSE(answer(completed(ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1), true).has_value());
+    // Another sink, another unique ID, a timed-out attempt, the other command: no answer.
+    EXPECT_FALSE(answer(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, other, 1), true).has_value());
+    EXPECT_FALSE(answer(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 2), true).has_value());
+    EXPECT_FALSE(answer(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND, ACMP_STATUS_SUCCESS, sink, 1, true), true).has_value());
+    EXPECT_FALSE(answer(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1, true), true).has_value());
+    EXPECT_FALSE(answer(completed(ACMP_MESSAGE_TYPE_DISCONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1), true).has_value());
+    EXPECT_FALSE(answer(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1), false).has_value());
+    // Our CONNECT_RX_RESPONSE / DISCONNECT_RX_RESPONSE for the sink is the answer, whatever its status.
     EXPECT_TRUE(
-        confirms_sink_command(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1), true, sink, 1));
+        answer(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1), true) ==
+        std::optional<uint8_t>{ACMP_STATUS_SUCCESS});
     EXPECT_TRUE(
-        confirms_sink_command(completed(ACMP_MESSAGE_TYPE_DISCONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1), false, sink, 1));
-    EXPECT_FALSE(
-        confirms_sink_command(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS, sink, 1), false, sink, 1));
+        answer(completed(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_LISTENER_EXCLUSIVE, sink, 1), true) ==
+        std::optional<uint8_t>{ACMP_STATUS_LISTENER_EXCLUSIVE});
+    EXPECT_TRUE(
+        answer(completed(ACMP_MESSAGE_TYPE_DISCONNECT_RX_RESPONSE, ACMP_STATUS_NOT_CONNECTED, sink, 1), false) ==
+        std::optional<uint8_t>{ACMP_STATUS_NOT_CONNECTED});
+}
+
+TEST(atdecc_ctl_handshake, the_verdict_holds_for_the_state_asked_and_names_any_other_answer)
+{
+    using namespace statusbar::atdecc;
+    auto const line = [](bool const is_connect, std::optional<uint8_t> const answer) {
+        return sink_command_verdict(is_connect, answer).line;
+    };
+    auto const ok = [](bool const is_connect, std::optional<uint8_t> const answer) {
+        return sink_command_verdict(is_connect, answer).ok;
+    };
+
+    // No answer through every attempt.
+    EXPECT_FALSE(ok(true, std::nullopt));
+    EXPECT_EQ(line(true, std::nullopt), std::string{"FAILED (no response after retries)"});
+    // SUCCESS, either way.
+    EXPECT_TRUE(ok(true, ACMP_STATUS_SUCCESS));
+    EXPECT_TRUE(ok(false, ACMP_STATUS_SUCCESS));
+    EXPECT_EQ(line(false, ACMP_STATUS_SUCCESS), std::string{"OK"});
+    // A disconnect answered NOT_CONNECTED: the sink is as asked (Table 8-3).
+    EXPECT_TRUE(ok(false, ACMP_STATUS_NOT_CONNECTED));
+    EXPECT_EQ(line(false, ACMP_STATUS_NOT_CONNECTED), std::string{"OK (was not connected)"});
+    // A connect answered NOT_CONNECTED, or any other status: failed, and the status named.
+    EXPECT_FALSE(ok(true, ACMP_STATUS_NOT_CONNECTED));
+    EXPECT_FALSE(ok(true, ACMP_STATUS_LISTENER_TALKER_TIMEOUT));
+    EXPECT_EQ(
+        line(true, ACMP_STATUS_LISTENER_TALKER_TIMEOUT),
+        std::format("FAILED: {}", acmp_status_name(ACMP_STATUS_LISTENER_TALKER_TIMEOUT)));
+    EXPECT_FALSE(ok(false, ACMP_STATUS_LISTENER_TALKER_TIMEOUT));
 }
 
 //

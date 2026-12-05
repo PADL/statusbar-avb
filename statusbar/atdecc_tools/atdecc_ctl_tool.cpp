@@ -503,12 +503,13 @@ class HandshakeWatch
     void attempt(MessageReactor& reactor, ControllerSimple& ctrl, ControllerAction const& action)
     {
         // Some listeners (notably the DSP processor) only respond on a later attempt, so
-        // re-issue the command up to a few times across the budget. Re-sending
-        // a CONNECT/DISCONNECT for the same stream is idempotent.
+        // re-issue the command up to a few times across the budget, until the listener
+        // answers it whatever the answer. Re-sending a CONNECT/DISCONNECT for the same
+        // stream is idempotent.
         constexpr int kAttempts = 4;
-        for (int attempt = 0; attempt < kAttempts && !done_; ++attempt) {
+        for (int attempt = 0; attempt < kAttempts && !answer_; ++attempt) {
             ctrl.dispatch(action, elapsed_ns());
-            (void)pump(reactor, ctrl, 2500, [this] { return done_; }, [this](auto const& ev) { on_event(ev); });
+            (void)pump(reactor, ctrl, 2500, [this] { return answer_.has_value(); }, [this](auto const& ev) { on_event(ev); });
         }
     }
 
@@ -526,23 +527,24 @@ class HandshakeWatch
 
     auto finish() -> bool
     {
-        std::println("  {}", done_ ? "OK" : "FAILED (no response after retries)");
+        auto const verdict = atdecc_tools::sink_command_verdict(is_connect_, answer_);
+        std::println("  {}", verdict.line);
         if (trace_) {
-            print_trace_verdict(op_, is_connect_, legs_, done_);
+            print_trace_verdict(op_, is_connect_, legs_, answer_.has_value());
         }
-        return done_;
+        return verdict.ok;
     }
 
-    // Success is the listener's *_RX_RESPONSE to OUR command (matched by the
-    // controller state machine on controller id, sequence id and message
-    // type), naming the sink we asked about. Passive ConnectionAdded/Removed
-    // observations would also fire on the talker's TX leg and on other
-    // controllers' transactions. The sink, not the talker fields: not every
-    // device echoes those faithfully.
+    // The outcome is the listener's *_RX_RESPONSE to OUR command (matched by
+    // the controller state machine on controller id, sequence id and message
+    // type), naming the sink we asked about, whatever its status. Passive
+    // ConnectionAdded/Removed observations would also fire on the talker's TX
+    // leg and on other controllers' transactions. The sink, not the talker
+    // fields: not every device echoes those faithfully.
     void on_event(atdecc_tools::ControllerEvent const& ev)
     {
-        if (auto const* c = std::get_if<AcmpCommandCompletedEvent>(&ev)) {
-            done_ = done_ || atdecc_tools::confirms_sink_command(*c, is_connect_, lid_, op_.listener.unique_id);
+        if (auto const* c = std::get_if<AcmpCommandCompletedEvent>(&ev); c != nullptr && !answer_) {
+            answer_ = atdecc_tools::sink_command_answer(*c, is_connect_, lid_, op_.listener.unique_id);
         }
         if (auto const* t = std::get_if<AcmpTraceEvent>(&ev); trace_ && t != nullptr) {
             note_leg(*t);
@@ -572,7 +574,7 @@ class HandshakeWatch
     bool trace_;
     HandshakeLegTypes types_;
     HandshakeLegs legs_{};
-    bool done_{false};
+    std::optional<uint8_t> answer_{};  ///< the listener's status for OUR command, once it answers
 };
 
 /// Execute a connect or disconnect op. Returns true on success. When `trace` is

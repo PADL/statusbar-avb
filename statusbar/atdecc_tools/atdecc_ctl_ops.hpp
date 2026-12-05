@@ -694,18 +694,47 @@ namespace detail {
     return detail::success_verdict(legs);
 }
 
-/// Whether the outcome of one of our ACMP commands confirms the (dis)connect of
-/// one listener sink: it must be OUR *_RX_RESPONSE, with SUCCESS, for that sink.
-/// The talker's *_TX_RESPONSE leg of the same handshake, and every other
+/// The listener's answer to one of our (dis)connect commands for one sink,
+/// whatever its status, if @p ev is it: OUR *_RX_RESPONSE for that sink. A
+/// timed-out attempt is no answer, and the command is sent again. The
+/// talker's *_TX_RESPONSE leg of the same handshake, and every other
 /// controller's transaction, are seen on the bus too (as ConnectionAdded /
-/// ConnectionRemoved events) and confirm nothing about our command.
-[[nodiscard]] inline auto confirms_sink_command(
-    AcmpCommandCompletedEvent const& ev, bool is_connect, ieee::Eui64 const& listener_id, uint16_t listener_unique_id) -> bool
+/// ConnectionRemoved events) and answer nothing about our command.
+[[nodiscard]] inline auto sink_command_answer(
+    AcmpCommandCompletedEvent const& ev, bool is_connect, ieee::Eui64 const& listener_id, uint16_t listener_unique_id)
+    -> std::optional<uint8_t>
 {
     uint8_t const wanted =
         is_connect ? atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE : atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_RESPONSE;
-    return ev.ok() && ev.message_type == wanted && ev.listener_entity_id == listener_id &&
+    bool const ours = !ev.timed_out && ev.message_type == wanted && ev.listener_entity_id == listener_id &&
         ev.listener_unique_id == listener_unique_id;
+    return ours ? std::optional<uint8_t>{ev.status} : std::nullopt;
+}
+
+/// What the ctl tool reports for a (dis)connect, and whether the state asked
+/// for holds.
+struct SinkCommandVerdict
+{
+    bool ok{false};
+    std::string line;
+};
+
+/// The verdict on a (dis)connect from the listener's answer to it, or from no
+/// answer. SUCCESS is OK. A disconnect answered NOT_CONNECTED is OK too: the
+/// sink is not connected to that talker (IEEE 1722.1-2021 Table 8-3), which
+/// is what was asked. Any other status fails, and is named.
+[[nodiscard]] inline auto sink_command_verdict(bool is_connect, std::optional<uint8_t> answer) -> SinkCommandVerdict
+{
+    if (!answer.has_value()) {
+        return {.ok = false, .line = "FAILED (no response after retries)"};
+    }
+    if (*answer == atdecc::ACMP_STATUS_SUCCESS) {
+        return {.ok = true, .line = "OK"};
+    }
+    if (!is_connect && *answer == atdecc::ACMP_STATUS_NOT_CONNECTED) {
+        return {.ok = true, .line = "OK (was not connected)"};
+    }
+    return {.ok = false, .line = std::format("FAILED: {}", atdecc::acmp_status_name(*answer))};
 }
 
 /// A stream is "stale" when the second counter sample did not increase over the
