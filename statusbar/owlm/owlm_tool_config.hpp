@@ -399,7 +399,8 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
         "bin-output",
         "Stream per-packet binary records to PATH (.colbin format, native byte order, "
         "48 bytes/row). Same fields as --csv-output but mmap-appended for negligible per-packet "
-        "write cost. Use scripts/owlm/owlm_analyze.py to read; both --csv-output and --bin-output "
+        "write cost. Read it with statusbar-owlm-analyze (python/owlm/owlm_analyze.py in the "
+        "source tree); both --csv-output and --bin-output "
         "can be enabled simultaneously.",
         std::string{},
         [&](auto v) { c.bin_output_path = v; });

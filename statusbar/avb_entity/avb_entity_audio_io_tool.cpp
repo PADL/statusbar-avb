@@ -279,7 +279,7 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
     specs.add<std::string>(
         "udptun.egress_colbin",
         "Path to a .colbin file the egress fills with one per-packet timing row (rx_TAI, presentation_time, latency = "
-        "rx_TAI - PT, sequence) in the owlm UdpTunCsvRecord schema; read/plot with scripts/owlm/owlm_analyze. Empty = off",
+        "rx_TAI - PT, sequence) in the owlm UdpTunCsvRecord schema; read/plot with statusbar-owlm-analyze. Empty = off",
         config.entity.udptun_egress_colbin_path,
         [&](auto v) { config.entity.udptun_egress_colbin_path = v; });
     specs.add<uint64_t>(

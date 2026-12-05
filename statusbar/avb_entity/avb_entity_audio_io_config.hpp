@@ -174,7 +174,7 @@ struct AvbEntityAudioIOConfig
     /// Optional .colbin path: the egress records one row per received tunnel
     /// packet -- rx_TAI (CLOCK_REALTIME + tai_offset at drain), the packet's TAI
     /// presentation time, latency = rx_TAI - PT, and sequence -- in the owlm
-    /// UdpTunCsvRecord schema, so scripts/owlm/owlm_analyze reads/plots it
+    /// UdpTunCsvRecord schema, so statusbar-owlm-analyze reads/plots it
     /// directly. Empty disables.
     std::string udptun_egress_colbin_path{};
 
