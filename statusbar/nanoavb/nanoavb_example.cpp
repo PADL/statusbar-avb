@@ -111,6 +111,35 @@ struct SupervisedNanoAvb
     /// Wire callbacks to connect state machines with components and each other
     void wire_callbacks(statusbar::nanoavb::NanoAvbComponents& components, statusbar::nanoavb::NanoAvbNetHandlers& handlers)
     {
+        wire_control_callbacks(components);
+        wire_srp_callbacks(components);
+        wire_engine_callbacks();
+    }
+
+    void wire_control_callbacks(statusbar::nanoavb::NanoAvbComponents& components)
+    {
+        wire_supervisor_callbacks(components);
+        wire_gptp_callbacks();
+        wire_mvrp_join_callbacks();
+        wire_mvrp_leave_callbacks();
+    }
+
+    void wire_srp_callbacks(statusbar::nanoavb::NanoAvbComponents& components)
+    {
+        wire_msrp_talker_callbacks(components);
+        wire_msrp_listener_callbacks();
+    }
+
+    void wire_engine_callbacks()
+    {
+        wire_talker_engine_callbacks();
+        wire_talker_engine_stop_callbacks();
+        wire_listener_engine_callbacks();
+        wire_listener_engine_stop_callbacks();
+    }
+
+    void wire_supervisor_callbacks(statusbar::nanoavb::NanoAvbComponents& components)
+    {
         //
         // Supervisor callbacks - coordinate protocol lifecycle
         //
@@ -189,7 +218,10 @@ struct SupervisedNanoAvb
                 std::print(stderr, "[supervisor] Max recovery attempts reached, manual intervention required\n");
             }
         };
+    }
 
+    void wire_gptp_callbacks()
+    {
         //
         // gPTP callbacks - notify supervisor of sync status
         //
@@ -218,7 +250,10 @@ struct SupervisedNanoAvb
             // Notify supervisor that gPTP is lost
             supervisor.handle_event(supervisor_ctx, statusbar::nanoavb::supervisor_sm::Def::Event::GptpLost, time);
         };
+    }
 
+    void wire_mvrp_join_callbacks()
+    {
         //
         // MVRP callbacks - notify supervisor of VLAN registration
         //
@@ -249,7 +284,10 @@ struct SupervisedNanoAvb
                 std::print("[mvrp] Will attempt recovery ({}/{})\n", recovery_attempts, MAX_RECOVERY_ATTEMPTS);
             }
         };
+    }
 
+    void wire_mvrp_leave_callbacks()
+    {
         mvrp_ctx.callbacks.send_leave = [](auto& ctx, TimePoint time) {
             (void)ctx;
             (void)time;
@@ -267,7 +305,10 @@ struct SupervisedNanoAvb
             (void)time;
             std::print("[mvrp] reset: Resetting MVRP state\n");
         };
+    }
 
+    void wire_msrp_talker_callbacks(statusbar::nanoavb::NanoAvbComponents& components)
+    {
         //
         // MSRP Talker callbacks - stream reservation
         //
@@ -310,7 +351,10 @@ struct SupervisedNanoAvb
             (void)ctx;
             (void)time;
         };
+    }
 
+    void wire_msrp_listener_callbacks()
+    {
         //
         // MSRP Listener callbacks - stream reservation
         //
@@ -352,7 +396,10 @@ struct SupervisedNanoAvb
             (void)ctx;
             (void)time;
         };
+    }
 
+    void wire_talker_engine_callbacks()
+    {
         //
         // Talker Engine callbacks - audio TX pipeline
         //
@@ -379,7 +426,10 @@ struct SupervisedNanoAvb
             (void)time;
             std::print("[talker_engine] start_tx: Beginning AVTP transmission\n");
         };
+    }
 
+    void wire_talker_engine_stop_callbacks()
+    {
         talker_engine_ctx.callbacks.stop_tx = [](auto& ctx, TimePoint time) {
             (void)ctx;
             (void)time;
@@ -403,7 +453,10 @@ struct SupervisedNanoAvb
             (void)time;
             std::print("[talker_engine] stop_all: Stopping audio and TX\n");
         };
+    }
 
+    void wire_listener_engine_callbacks()
+    {
         //
         // Listener Engine callbacks - audio RX pipeline
         //
@@ -430,7 +483,10 @@ struct SupervisedNanoAvb
             (void)time;
             std::print("[listener_engine] start_audio_sink: Opening audio output\n");
         };
+    }
 
+    void wire_listener_engine_stop_callbacks()
+    {
         listener_engine_ctx.callbacks.stop_all = [](auto& ctx, TimePoint time) {
             (void)ctx;
             (void)time;

@@ -269,146 +269,210 @@ struct MainLoopResult
 // Main Loop with PTP Timer
 //
 
-MainLoopResult run_main_loop(
-    net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, avb_entity::AvbEntityAm824IO& entity, Config const& config)
-{  // NOLINT(statusbar-block-statements) the loop's optional RT timer, set up then torn down in order; pre-dates the gate
-    MainLoopResult result;
-    result.compensation_ns = ctx.compensation_ns;
+/// The tool's main loop: the media timer (and the optional RX timer) on their
+/// SCHED_FIFO threads; the reactor, the state watchdog, the grandmaster edge
+/// and the telemetry on this thread.
+class MainLoop
+{
+  public:
+    MainLoop(
+        net::MessageReactor& reactor_, ptpclient::PtpAppContext& ctx_, avb_entity::AvbEntityAm824IO& entity_, Config const& config_)
+        : reactor{reactor_}
+        , ctx{ctx_}
+        , entity{entity_}
+        , config{config_}
+        , net_handlers{entity.net_handlers()}
+        , had_grandmaster{net_handlers != nullptr ? net_handlers->gptp_handler().has_grandmaster() : false}
+    {
+        result.compensation_ns = ctx.compensation_ns;
+    }
 
+  private:
     // Packet rate timer period: 6 samples @ 48 kHz = 125 µs
-    constexpr int64_t PACKET_PERIOD_NS = 125'000;
+    static constexpr int64_t PACKET_PERIOD_NS = 125'000;
+    // Watchdog timeout configuration (gPTP lock only; there is no VLAN gate).
+    static constexpr auto GPTP_LOCK_TIMEOUT = std::chrono::seconds{10};
 
-    // Track gPTP announce status
-    auto* net_handlers = entity.net_handlers();
-    bool had_grandmaster = net_handlers != nullptr ? net_handlers->gptp_handler().has_grandmaster() : false;
+    /// One wake of the media timer, on its SCHED_FIFO thread.
+    void on_wake(StatusValue<ptpclient::TimerWakeInfo> const& wake_info)
+    {
+        if (!wake_info) {
+            timer_error_count.add(1);
+            return;
+        }
 
-    // The media-timer callback runs on a SCHED_FIFO RT thread, so it must NOT
-    // std::print (alloc/throw/block) — it publishes to these lock-free itc
-    // channels and the control loop below surfaces them off-thread.
-    itc::TelemetryCounter<int64_t> timer_error_count;
-    itc::Published<int64_t> last_wake_count;
-    itc::Published<int64_t> last_wake_error_ns;
+        auto const now = TimePoint{wake_info->actual_time.time_since_epoch()};
+
+        // Process audio (DSP and packet handling)
+        entity.process_audio(now, wake_info->actual_raw);
+
+        last_wake_count.publish(wake_info->wake_count);
+        last_wake_error_ns.publish(wake_info->error_ns());
+    }
 
     // Create PTP timer for realtime audio packet handling
-    auto timer = ptpclient::make_ptp_timer(
-        *ctx.bridge,
-        PACKET_PERIOD_NS,
-        [&](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) {
-            if (!wake_info) {
-                timer_error_count.add(1);
-                return;
-            }
+    [[nodiscard]] auto make_timer()
+    {
+        return ptpclient::make_ptp_timer(
+            *ctx.bridge,
+            PACKET_PERIOD_NS,
+            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); },
+            ctx.compensation_ns,
+            ctx.enable_realtime,
+            ctx.cpu_affinity);
+    }
 
-            auto const now = TimePoint{wake_info->actual_time.time_since_epoch()};
+    // Start PTP timer; false, with the exit code set, when it will not start.
+    template <typename Timer>
+    [[nodiscard]] auto start_timer(Timer& timer) -> bool
+    {
+        auto start_result = timer.start();
+        if (!start_result) {
+            std::print(stderr, "Error: Failed to start timer: {}\n", start_result.error().message());
+            result.exit_code = EXIT_FAILURE;
+        }
+        return start_result.has_value();
+    }
 
-            // Process audio (DSP and packet handling)
-            entity.process_audio(now, wake_info->actual_raw);
-
-            last_wake_count.publish(wake_info->wake_count);
-            last_wake_error_ns.publish(wake_info->error_ns());
-        },
-        ctx.compensation_ns,
-        ctx.enable_realtime,
-        ctx.cpu_affinity);
-
-    // Start PTP timer
-    auto start_result = timer.start();
-    if (!start_result) {
-        std::print(stderr, "Error: Failed to start timer: {}\n", start_result.error().message());
-        result.exit_code = EXIT_FAILURE;
-        return result;
+    /// One wake of the RX timer, on its SCHED_FIFO thread.
+    void on_rx_wake(StatusValue<ptpclient::TimerWakeInfo> const& wake_info)
+    {
+        if (!wake_info) {
+            rx_timer_error_count.add(1);
+            return;
+        }
+        size_t const n = entity.drain_stream_rx(wake_info->actual_time, wake_info->actual_raw);
+        rx_frames_drained.add(n);
+        rx_last_batch.publish(static_cast<int64_t>(n));
+        rx_last_wake_error_ns.publish(wake_info->error_ns());
     }
 
     // ---- Optional dedicated RT RX timer (stream_rx.rt_timer) -------------------
     // Drain AM824 on its own SCHED_FIFO core so the reactor/control-plane can't delay
     // RX (which otherwise batch-tallies queued frames against a now-later clock and
     // reads as spurious LATE_TIMESTAMP). Stats mirror the media timer.
-    itc::TelemetryCounter<int64_t> rx_timer_error_count;
-    itc::TelemetryCounter<uint64_t> rx_frames_drained;
-    itc::Published<int64_t> rx_last_wake_error_ns;
-    itc::Published<int64_t> rx_last_batch;
+    [[nodiscard]] auto make_rx_timer()
+    {
+        int64_t const RX_PERIOD_NS = static_cast<int64_t>(config.entity.stream_rx_period_us) * 1'000;
+        return ptpclient::make_ptp_timer(
+            *ctx.bridge,
+            RX_PERIOD_NS,
+            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_rx_wake(wake_info); },
+            ctx.compensation_ns,
+            ctx.enable_realtime,
+            config.entity.stream_rx_cpu_affinity);
+    }
 
-    int64_t const RX_PERIOD_NS = static_cast<int64_t>(config.entity.stream_rx_period_us) * 1'000;
-    auto rx_timer = ptpclient::make_ptp_timer(
-        *ctx.bridge,
-        RX_PERIOD_NS,
-        [&](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) {
-            if (!wake_info) {
-                rx_timer_error_count.add(1);
-                return;
+    template <typename RxTimer>
+    void start_rx_timer(RxTimer& rx_timer)
+    {
+        if (config.entity.stream_rx_rt_timer) {
+            if (auto const rs = rx_timer.start(); !rs) {
+                entity.rx_to_reactor(reactor);
+                std::print(
+                    stderr, "Warning: stream RX timer failed to start ({}); RX returns to the reactor\n", rs.error().message());
+            } else {
+                std::print(
+                    "Stream RX: dedicated SCHED_FIFO timer on core {} @ {} us tick\n",
+                    config.entity.stream_rx_cpu_affinity,
+                    config.entity.stream_rx_period_us);
             }
-            size_t const n = entity.drain_stream_rx(wake_info->actual_time, wake_info->actual_raw);
-            rx_frames_drained.add(n);
-            rx_last_batch.publish(static_cast<int64_t>(n));
-            rx_last_wake_error_ns.publish(wake_info->error_ns());
-        },
-        ctx.compensation_ns,
-        ctx.enable_realtime,
-        config.entity.stream_rx_cpu_affinity);
-
-    if (config.entity.stream_rx_rt_timer) {
-        if (auto const rs = rx_timer.start(); !rs) {
-            entity.rx_to_reactor(reactor);
-            std::print(stderr, "Warning: stream RX timer failed to start ({}); RX returns to the reactor\n", rs.error().message());
-        } else {
-            std::print(
-                "Stream RX: dedicated SCHED_FIFO timer on core {} @ {} us tick\n",
-                config.entity.stream_rx_cpu_affinity,
-                config.entity.stream_rx_period_us);
         }
     }
 
-    // Simulate link up on startup
-    auto startup_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
-    entity.on_link_up(startup_time);
+    /// From the RX timer's start to the shutdown request.
+    template <typename RxTimer, typename Timer>
+    void run_cycles(RxTimer& rx_timer, Timer& timer)
+    {
+        start_rx_timer(rx_timer);
+        begin_monitoring();
+        while (!realtime::is_shutdown_requested()) {
+            cycle(timer, rx_timer);
+        }
+    }
 
-    // Watchdog timeout configuration (gPTP lock only; there is no VLAN gate).
-    constexpr auto GPTP_LOCK_TIMEOUT = std::chrono::seconds{10};
-    auto last_state_change_time = std::chrono::steady_clock::now();
-    auto last_state = entity.state_string();
-    auto last_telemetry_time = std::chrono::steady_clock::now();
+    /// What runs between the timers' start and the first cycle, in this order.
+    void begin_monitoring()
+    {
+        // Simulate link up on startup
+        auto startup_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
+        entity.on_link_up(startup_time);
+        note_start_state();
+        watch_grandmaster();
+        collect_logs();
+    }
+
+    void note_start_state()
+    {
+        last_state_change_time = std::chrono::steady_clock::now();
+        last_state = entity.state_string();
+        last_telemetry_time = std::chrono::steady_clock::now();
+    }
 
     // Wire up gPTP announce callback to update ADP advertiser
-    if (net_handlers != nullptr) {
-        net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
-            .grandmaster_id_changed =
-                [&entity](int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
-                    std::string gm_str;
-                    gptp::format_to(std::back_inserter(gm_str), grandmaster_id);
-                    std::print(
-                        "gPTP: Grandmaster changed to {} (priority1={}, priority2={})\n",
-                        gm_str,
-                        announce.grandmaster_priority1.get(),
-                        announce.grandmaster_priority2.get());
+    void watch_grandmaster()
+    {
+        if (net_handlers != nullptr) {
+            net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
+                .grandmaster_id_changed =
+                    [&entity = entity](
+                        int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
+                        std::string gm_str;
+                        gptp::format_to(std::back_inserter(gm_str), grandmaster_id);
+                        std::print(
+                            "gPTP: Grandmaster changed to {} (priority1={}, priority2={})\n",
+                            gm_str,
+                            announce.grandmaster_priority1.get(),
+                            announce.grandmaster_priority2.get());
 
-                    nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
+                        nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
 
-                    // Notify entity state machine
-                    auto const sm_now = std::chrono::steady_clock::now();
-                    entity.on_gptp_announce(sm_now, true);
-                },
-            .grandmaster_lost =
-                [&entity](int64_t /*now_ns*/) {
-                    std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
-                    nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
-                }});
+                        // Notify entity state machine
+                        auto const sm_now = std::chrono::steady_clock::now();
+                        entity.on_gptp_announce(sm_now, true);
+                    },
+                .grandmaster_lost =
+                    [&entity = entity](int64_t /*now_ns*/) {
+                        std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
+                        nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
+                    }});
+        }
     }
 
     // Poll reactor for network I/O until shutdown
     // Drain the entity's SPSC log channels (ctl = reactor thread, media = RT
     // media timer) here on the main thread — the entities/libraries only ever
     // enqueue; formatting and stderr I/O happen in this loop.
-    logging::LogCollector<4> log_collector;
-    logging::StderrSink log_sink;
-    (void)log_collector.add(entity.ctl_log_channel());
-    (void)log_collector.add(entity.media_log_channel());
-    entity.set_log_verbosity(config.verbose ? logging::LogLevel::Debug : logging::LogLevel::Status);
+    void collect_logs()
+    {
+        (void)log_collector.add(entity.ctl_log_channel());
+        (void)log_collector.add(entity.media_log_channel());
+        entity.set_log_verbosity(config.verbose ? logging::LogLevel::Debug : logging::LogLevel::Status);
+    }
 
-    while (!realtime::is_shutdown_requested()) {
+    /// One pass of the loop: the reactor, then what the main thread watches.
+    template <typename Timer, typename RxTimer>
+    void cycle(Timer& timer, RxTimer& rx_timer)
+    {
+        reactor_cycle();
+        auto const current_state = watch_state();
+
+        // Check for watchdog timeout in waiting states
+        auto const now = std::chrono::steady_clock::now();
+        poll_grandmaster_edge(TimePoint{now.time_since_epoch()});
+        check_lock_timeout(current_state, now);
+        print_telemetry(timer, rx_timer, now);
+    }
+
+    void reactor_cycle()
+    {
         (void)log_collector.poll(log_sink);
         (void)reactor.poll_once(100);
+    }
 
-        // Check for state changes to reset watchdog
+    // Check for state changes to reset watchdog
+    auto watch_state() -> std::string_view
+    {
         auto const current_state = entity.state_string();
         if (current_state != last_state) {
             if (config.verbose) {
@@ -417,17 +481,16 @@ MainLoopResult run_main_loop(
             last_state_change_time = std::chrono::steady_clock::now();
             last_state = current_state;
         }
+        return current_state;
+    }
 
-        // Check for watchdog timeout in waiting states
-        auto const now = std::chrono::steady_clock::now();
-        auto const time_in_state = now - last_state_change_time;
-        auto const sm_now = TimePoint{now.time_since_epoch()};
-
-        // Grandmaster edge-detect runs here on the reactor/main thread (NOT the
-        // SCHED_FIFO media-timer callback) so on_gptp_announce -> the non-atomic
-        // SM/MSRP stack is only ever driven from one thread. First-acquire is
-        // also handled promptly by the grandmaster_id_changed reactor callback;
-        // this poll additionally covers GM regained with an unchanged identity.
+    // Grandmaster edge-detect runs here on the reactor/main thread (NOT the
+    // SCHED_FIFO media-timer callback) so on_gptp_announce -> the non-atomic
+    // SM/MSRP stack is only ever driven from one thread. First-acquire is
+    // also handled promptly by the grandmaster_id_changed reactor callback;
+    // this poll additionally covers GM regained with an unchanged identity.
+    void poll_grandmaster_edge(TimePoint const sm_now)
+    {
         if (net_handlers != nullptr) {
             bool const has_gm = net_handlers->gptp_handler().has_grandmaster();
             if (has_gm && !had_grandmaster) {
@@ -435,15 +498,23 @@ MainLoopResult run_main_loop(
             }
             had_grandmaster = has_gm;
         }
+    }
 
+    void check_lock_timeout(std::string_view const current_state, std::chrono::steady_clock::time_point const now)
+    {
+        auto const time_in_state = now - last_state_change_time;
         if (current_state == "Init" && time_in_state > GPTP_LOCK_TIMEOUT) {
-            entity.on_timeout(sm_now);
+            entity.on_timeout(TimePoint{now.time_since_epoch()});
             last_state_change_time = now;
         }
+    }
 
-        // Periodic PTP-bridge / timer telemetry on the main thread, so it keeps
-        // reporting even when the media timer stalls (that's the diagnostic
-        // point). stderr is unbuffered → visible immediately under systemd/nohup.
+    // Periodic PTP-bridge / timer telemetry on the main thread, so it keeps
+    // reporting even when the media timer stalls (that's the diagnostic
+    // point). stderr is unbuffered → visible immediately under systemd/nohup.
+    template <typename Timer, typename RxTimer>
+    void print_telemetry(Timer& timer, RxTimer& rx_timer, std::chrono::steady_clock::time_point const now)
+    {
         if (config.verbose && ctx.bridge && now - last_telemetry_time >= std::chrono::seconds(1)) {
             last_telemetry_time = now;
             auto const bt = ctx.bridge->telemetry();
@@ -471,45 +542,119 @@ MainLoopResult run_main_loop(
                 last_wake_error_ns.load(),
                 entity.state_string(),
                 timer_error_count.load());
-            if (config.entity.stream_rx_rt_timer) {
-                std::print(
-                    stderr,
-                    "[rx-timer] wake_err={:+}ns last_batch={} frames={} recovery={} missed={} errors={}\n",
-                    rx_last_wake_error_ns.load(),
-                    rx_last_batch.load(),
-                    rx_frames_drained.load(),
-                    rx_timer.recovery_count(),
-                    rx_timer.missed_cycles(),
-                    rx_timer_error_count.load());
-            }
+            print_rx_telemetry(rx_timer);
         }
     }
 
-    if (config.entity.stream_rx_rt_timer) {
-        rx_timer.stop();
-        std::print(
-            stderr,
-            "[rx-timer] final: frames_drained={} wake_errors={} recovery={} missed={}\n",
-            rx_frames_drained.load(),
-            rx_timer_error_count.load(),
-            rx_timer.recovery_count(),
-            rx_timer.missed_cycles());
+    template <typename RxTimer>
+    void print_rx_telemetry(RxTimer& rx_timer)
+    {
+        if (config.entity.stream_rx_rt_timer) {
+            std::print(
+                stderr,
+                "[rx-timer] wake_err={:+}ns last_batch={} frames={} recovery={} missed={} errors={}\n",
+                rx_last_wake_error_ns.load(),
+                rx_last_batch.load(),
+                rx_frames_drained.load(),
+                rx_timer.recovery_count(),
+                rx_timer.missed_cycles(),
+                rx_timer_error_count.load());
+        }
     }
 
-    // Final drain: flush log entries produced during shutdown.
-    (void)log_collector.poll(log_sink);
+    /// The orderly stop, in this order: the RX timer, the logs, the media timer, its results, the bridge.
+    template <typename Timer, typename RxTimer>
+    void finish(Timer& timer, RxTimer& rx_timer)
+    {
+        stop_rx_timer(rx_timer);
 
-    // Stop timer and capture statistics
-    timer.stop();
-    if (auto const errs = timer_error_count.load(); errs > 0) {
-        std::print(stderr, "Warning: media timer had {} wake error(s) (likely gPTP sync loss)\n", errs);
+        // Final drain: flush log entries produced during shutdown.
+        (void)log_collector.poll(log_sink);
+
+        // Stop timer and capture statistics
+        timer.stop();
+        if (auto const errs = timer_error_count.load(); errs > 0) {
+            std::print(stderr, "Warning: media timer had {} wake error(s) (likely gPTP sync loss)\n", errs);
+        }
+        collect_results(timer);
+        ctx.guard.stop();
     }
-    result.wake_stats = timer.stats();
-    result.recovery_count = timer.recovery_count();
-    result.missed_cycles = timer.missed_cycles();
-    ctx.guard.stop();
 
-    return result;
+    template <typename RxTimer>
+    void stop_rx_timer(RxTimer& rx_timer)
+    {
+        if (config.entity.stream_rx_rt_timer) {
+            rx_timer.stop();
+            std::print(
+                stderr,
+                "[rx-timer] final: frames_drained={} wake_errors={} recovery={} missed={}\n",
+                rx_frames_drained.load(),
+                rx_timer_error_count.load(),
+                rx_timer.recovery_count(),
+                rx_timer.missed_cycles());
+        }
+    }
+
+    template <typename Timer>
+    void collect_results(Timer& timer)
+    {
+        result.wake_stats = timer.stats();
+        result.recovery_count = timer.recovery_count();
+        result.missed_cycles = timer.missed_cycles();
+    }
+
+  public:
+    /// The whole run: the timers, the cycles until shutdown is asked, the orderly stop.
+    [[nodiscard]] auto run() -> MainLoopResult
+    {
+        auto timer = make_timer();
+        if (!start_timer(timer)) {
+            return result;
+        }
+        auto rx_timer = make_rx_timer();
+        run_cycles(rx_timer, timer);
+        finish(timer, rx_timer);
+        return result;
+    }
+
+  private:
+    net::MessageReactor& reactor;
+    ptpclient::PtpAppContext& ctx;
+    avb_entity::AvbEntityAm824IO& entity;
+    Config const& config;
+
+    MainLoopResult result{};
+
+    // Track gPTP announce status
+    nanoavb::NanoAvbNetHandlers* net_handlers;
+    bool had_grandmaster;
+
+    // The media-timer callback runs on a SCHED_FIFO RT thread, so it must NOT
+    // std::print (alloc/throw/block) — it publishes to these lock-free itc
+    // channels and the control loop surfaces them off-thread.
+    itc::TelemetryCounter<int64_t> timer_error_count;
+    itc::Published<int64_t> last_wake_count;
+    itc::Published<int64_t> last_wake_error_ns;
+
+    // The same for the optional RX timer.
+    itc::TelemetryCounter<int64_t> rx_timer_error_count;
+    itc::TelemetryCounter<uint64_t> rx_frames_drained;
+    itc::Published<int64_t> rx_last_wake_error_ns;
+    itc::Published<int64_t> rx_last_batch;
+
+    // What the loop last saw of the entity; set by begin_monitoring() after the link is up.
+    std::chrono::steady_clock::time_point last_state_change_time{};
+    std::string_view last_state{};
+    std::chrono::steady_clock::time_point last_telemetry_time{};
+
+    logging::LogCollector<4> log_collector;
+    logging::StderrSink log_sink;
+};
+
+MainLoopResult run_main_loop(
+    net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, avb_entity::AvbEntityAm824IO& entity, Config const& config)
+{
+    return MainLoop{reactor, ctx, entity, config}.run();
 }
 
 //
