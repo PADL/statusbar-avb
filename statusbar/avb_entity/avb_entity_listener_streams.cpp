@@ -295,12 +295,14 @@ void ListenerStreams::set_crf(uint16_t const stream_index, StreamCrfFn fn)
 
 auto ListenerStreams::set_media_timestamps(uint16_t const stream_index, StreamMediaTimestampFn fn) -> bool
 {
-    auto* slot = slot_for(stream_index);
-    if (slot == nullptr || !slot->am824) {
-        return false;
+    if (auto* slot = slot_for(stream_index); slot != nullptr) {
+        if (!slot->am824) {
+            return false;
+        }
+        slot->on_media_timestamp = std::move(fn);
+        return true;
     }
-    slot->on_media_timestamp = std::move(fn);
-    return true;
+    return defer_media_timestamps(stream_index, std::move(fn));
 }
 
 void ListenerStreams::defer_crf(uint16_t const stream_index, StreamCrfFn fn)
@@ -314,6 +316,18 @@ void ListenerStreams::defer_crf(uint16_t const stream_index, StreamCrfFn fn)
     if (pending_crf_.size() < MAX_ENTITY_STREAMS) {
         pending_crf_.push_back(PendingCrf{.stream_index = stream_index, .fn = std::move(fn)});
     }
+}
+
+auto ListenerStreams::defer_media_timestamps(uint16_t const stream_index, StreamMediaTimestampFn fn) -> bool
+{
+    for (auto& pending : pending_media_timestamps_) {
+        if (pending.stream_index == stream_index) {
+            pending.fn = std::move(fn);
+            return true;
+        }
+    }
+    return pending_media_timestamps_.try_push_back(PendingMediaTimestamps{.stream_index = stream_index, .fn = std::move(fn)}) !=
+        nullptr;
 }
 
 void ListenerStreams::bind_pending_consume(ListenerStreamSlot& slot)
@@ -331,6 +345,14 @@ void ListenerStreams::bind_pending_consume(ListenerStreamSlot& slot)
     for (auto& pending : pending_crf_) {
         if (pending.stream_index == slot.spec.index && pending.fn) {
             slot.on_crf = std::move(pending.fn);
+            pending.fn = {};
+            break;
+        }
+    }
+    // A media timestamp consumer is for an AM824 input; for any other it stays kept.
+    for (auto& pending : pending_media_timestamps_) {
+        if (pending.stream_index == slot.spec.index && pending.fn && slot.am824) {
+            slot.on_media_timestamp = std::move(pending.fn);
             pending.fn = {};
             break;
         }
@@ -409,6 +431,9 @@ void ListenerStreams::close_rx() noexcept
         }
         if (slot.on_crf) {
             defer_crf(slot.spec.index, std::move(slot.on_crf));
+        }
+        if (slot.on_media_timestamp) {
+            (void)defer_media_timestamps(slot.spec.index, std::move(slot.on_media_timestamp));
         }
     }
     slots_.clear();

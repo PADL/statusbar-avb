@@ -442,7 +442,8 @@ class AvbEntityKit
         return am824_clock_source_ ? std::optional{am824_clock_source_->source} : std::nullopt;
     }
     /// The recovery start() binds to the AM824 input am824_clock_source() locates, unless the host
-    /// bound its own media timestamp consumer there (ListenerStreams::set_media_timestamps()).
+    /// bound its own media timestamp consumer there with ListenerStreams::set_media_timestamps(),
+    /// which it may call before start() (the input need not exist yet), as set_crf().
     [[nodiscard]] auto stream_recovery() noexcept -> CrfClockRecovery& { return stream_recovery_; }
 
     // --- The owned collaborators (entities + tools reach through) -------------

@@ -162,8 +162,9 @@ struct ListenerStreams
     {}
 
     /// Add an RX slot shaped by @p spec, constructing the kind-matching
-    /// deserializer. Pending set_consume(), set_consume_timed() and set_crf()
-    /// registrations for spec.index are bound here. Errors: unsupported kind
+    /// deserializer. Pending set_consume(), set_consume_timed(), set_crf() and
+    /// set_media_timestamps() registrations for spec.index are bound here (a
+    /// media timestamp consumer only to an AM824 input). Errors: unsupported kind
     /// (`other`), unknown rate, or more than MAX_ENTITY_STREAMS slots.
     auto open_stream(StreamSpec const& spec) -> Status;
 
@@ -201,8 +202,12 @@ struct ListenerStreams
     /// Register a media clock timestamp consumer for AM824 STREAM_INPUT @p stream_index: it is
     /// handed each valid avtp_timestamp with the sample it is of, the receive time, the mr bit and
     /// the source generation, as a CRF input's consumer is (CrfClockRecovery::make_counted_consumer).
-    /// Called after open_stream() and before the RX thread runs, as set_crf(). False, and nothing
-    /// registered, when @p stream_index is no open AM824 input. RX-thread callback.
+    /// Callable before the input exists, as set_crf(): the consumer is kept for @p stream_index,
+    /// open_stream() binds it when it opens an AM824 input there, and it stays inert for an input
+    /// of any other kind; close_rx() keeps it for the next open_stream(). So a host that sets one
+    /// before the kit's start() keeps the input, and the kit binds its stream recovery to it no
+    /// more (AvbEntityKit::stream_recovery()). False, and nothing registered, for an open input
+    /// at @p stream_index that is not AM824, or with no room left to keep it. RX-thread callback.
     [[nodiscard]] auto set_media_timestamps(uint16_t stream_index, StreamMediaTimestampFn fn) -> bool;
 
     /// How often the media clock that CRF input @p stream_index carries restarted or was disrupted:
@@ -610,6 +615,8 @@ struct ListenerStreams
     void defer_consume(uint16_t stream_index, StreamConsumeFn fn);
     void defer_consume_timed(uint16_t stream_index, StreamTimedConsumeFn fn);
     void defer_crf(uint16_t stream_index, StreamCrfFn fn);
+    /// As defer_crf(); false when there is no room to keep it.
+    [[nodiscard]] auto defer_media_timestamps(uint16_t stream_index, StreamMediaTimestampFn fn) -> bool;
 
     /// open_stream() but for the notice: the slot and its deserializer.
     auto open_slot(StreamSpec const& spec) -> Status;
@@ -679,6 +686,12 @@ struct ListenerStreams
         StreamCrfFn fn{};
     };
     sg14::inplace_vector<PendingCrf, MAX_ENTITY_STREAMS> pending_crf_{};
+    struct PendingMediaTimestamps
+    {
+        uint16_t stream_index{0};
+        StreamMediaTimestampFn fn{};
+    };
+    sg14::inplace_vector<PendingMediaTimestamps, MAX_ENTITY_STREAMS> pending_media_timestamps_{};
     /// The last source generation source_for() handed out, over every slot: it outlives
     /// close_rx() and open_stream(), so a consumer kept across them sees a new source. RX thread.
     uint32_t crf_sources_{0};

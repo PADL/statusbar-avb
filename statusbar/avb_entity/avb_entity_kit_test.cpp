@@ -2260,4 +2260,53 @@ TEST(avb_entity_kit_am824_clock, the_media_clock_follows_the_am824_talker_while_
     EXPECT_TRUE(kit->media_rate(1.0) == 1.0);
 }
 
+namespace {
+
+/// Bind a media timestamp consumer counting into @p calls at the AM824 input (0) of @p kit, then
+/// start it; false when either fails.
+auto claim_am824_input_and_start(KitUnderTest& kit, int& calls) -> bool
+{
+    bool const claimed =
+        kit->listener()->set_media_timestamps(0, [&calls](uint64_t, uint32_t, int64_t, bool, uint32_t) { ++calls; });
+    return claimed && kit.start(TimePoint{std::chrono::seconds{1}});
+}
+
+}  // namespace
+
+// A host that binds its own media timestamp consumer at the AM824 clock source's input before start()
+// keeps it, as at a CRF input: the input's timestamps go to the host and the stream recovery gets none.
+TEST(avb_entity_kit_am824_clock, a_consumer_the_host_binds_before_start_is_kept)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    int host_calls = 0;
+    EXPECT_TRUE(claim_am824_input_and_start(kit, host_calls));
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 40, 1.0));
+    EXPECT_EQ(host_calls, 40);
+    EXPECT_EQ(kit->stream_recovery().estimate().samples, uint64_t{0});
+}
+
+// With the input the host's, the media clock is left alone under that input's clock source: the
+// stream recovery holds no estimate to follow, however far off the talker runs.
+TEST(avb_entity_kit_am824_clock, the_media_rate_is_left_alone_when_the_host_has_the_am824_input)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    int host_calls = 0;
+    EXPECT_TRUE(claim_am824_input_and_start(kit, host_calls));
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 2000, 1.0 + 20e-6));
+    EXPECT_EQ(set_clock_source(kit, 1), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(kit->media_rate(1.0) == 1.0);
+}
+
+// A consumer kept for an input that opens as another kind binds nowhere, and start() binds the
+// stream recovery to the AM824 clock source's input as before.
+TEST(avb_entity_kit_am824_clock, a_consumer_kept_for_another_input_leaves_the_recovery_bound)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    EXPECT_TRUE(kit->listener()->set_media_timestamps(1, [](uint64_t, uint32_t, int64_t, bool, uint32_t) {}));
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_FALSE(feed_am824_timestamps(kit, 1, 1, 1.0));
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 40, 1.0));
+    EXPECT_EQ(kit->stream_recovery().estimate().samples, uint64_t{40});
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_kit_test)
