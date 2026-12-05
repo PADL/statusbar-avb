@@ -215,6 +215,28 @@ networks.
 | `--software`               | off              | Software gPTP timestamping (no PHC)                        |
 | `--profile {standard,automotive}` | `standard`| gPTP profile                                               |
 | `--verbose`                | off              | Per-sync verbose gPTP output                               |
+| `--gptp-verbose`           | off              | Let the built-in gPTP slave print diagnostics (kept quiet by default so the timer callback does no I/O) |
+| `--manual-peer-delay NS`, `--phase-jump-threshold NS`, `--servo-kp K`, `--servo-ki K` | `-1` (built-in) | gPTP slave tuning; `-1` keeps the slave's own value |
+| `--bridge-stable-samples N` | `16`            | Consecutive bridge refreshes that must agree before sending starts (capped at 128) |
+| `--bridge-stable-rate-ppm PPM` | `3.0`        | Largest rate spread allowed across that window             |
+| `--bridge-stable-offset-ns NS` | `100000`     | Largest offset spread allowed across that window           |
+| `--peer-tai-offset-ns NS`  | `0`              | Constant correction added to one-way latency from the peer (positive when the peer's clock leads); never applied to RTT |
+| `--packet-profile {default,audio-8ch-96k}` | `default` | `audio-8ch-96k` sets `--payload-bytes=1420 --tx-interval-us=458`: a 1452-byte datagram at ~2180 packets/s, the size and rate of an 8-channel 96 kHz AAF tunnel |
+| `--csv-output PATH`        | off              | Per-packet CSV (see below)                                 |
+| `--bin-output PATH`        | off              | Per-packet `.colbin` (see below)                           |
+| `--colbin-max-mb N`        | `0` (auto)       | Size of the `.colbin` file                                 |
+| `--duration-s S`           | `0` (until signal) | Stop cleanly after this many seconds                     |
+| `--wan-timer-wake-stats-csv PATH`, `--wan-timer-duration-stats-csv PATH` | off | Timer histograms at end of run (see below) |
+| `--enable-tripwire`        | off              | Realtime-timer tripwire and wake/duration diagnostics      |
+| `--rendezvous-server HOST:PORT` | off         | Find the peer's public address through a STUN rendezvous server; `--peer` and `--peer-port` are then ignored |
+| `--rendezvous-key HEX`     | none             | 64-hex-char pre-shared key; must match the server's `--key` |
+| `--rendezvous-session-id HEX` | none          | 32-hex-char session id, the same on both peers             |
+| `--rendezvous-timeout-ms MS` | `60000`        | How long to wait for the peer                              |
+| `--rendezvous-role {initiator,responder}`, `--rendezvous-verbose` | `initiator`, off | Role label (does not affect pairing); trace each STUN message |
+
+The `--ptp.*` options (PHC device and client settings for
+`--time-source=ptp4l`), `--wan_timer.*` (realtime timer) and `--trace.*`
+groups are listed by `statusbar-owlm-tool --help`.
 
 ## Accuracy
 
@@ -336,10 +358,10 @@ functional tests. Hand-run with:
 OWLM_TEST_IFACE=eth0 ctest -R owlm_loopback
 ```
 
-## CSV output for offline analysis
+## Per-packet records for offline analysis
 
-Pass `--csv-output=PATH` to `statusbar-owlm-tool` to write a per-packet CSV at
-session end. Schema (header row included):
+Pass `--csv-output=PATH` to `statusbar-owlm-tool` to stream one CSV row per
+received packet for the whole session. Schema (header row included):
 
 ```
 rx_gptp_ns,presentation_time_ns,latency_ns,sender_eui64,sequence,interval_us,role
@@ -362,45 +384,168 @@ ring depth (~3 MB / 65536 records) absorbs ~30 s of writer stalls at
 records to be dropped and counted, and the drop count is printed on
 stderr at exit when non-zero.
 
-Analyze captured CSVs with `python/owlm/owlm_analyze.py`, installed as `statusbar-owlm-analyze`:
+`--bin-output=PATH` writes the same fields as a `.colbin` file (packed
+binary, native byte order, 48 bytes per row; format in
+`statusbar/colbin/colbin.hpp`). The file is mapped in full at start and
+never grows, so the RX path never waits on a remap. `--colbin-max-mb`
+sets its size; the default `0` sizes it from `--duration-s`, or for
+15 minutes of the 8-channel 96 kHz packet rate when no duration is set. A run that
+outlasts the file stops recording. The two outputs can be used
+together.
+
+## Analyzing the records (`statusbar-owlm-analyze`)
+
+`python/owlm/owlm_analyze.py` is installed as `statusbar-owlm-analyze`
+in the same bin directory as the other tools. It needs numpy, pandas,
+matplotlib and pyarrow (the Debian package recommends the
+`python3-*` packages). In a dev tree without them it runs under `uv`
+from its PEP 723 inline metadata: `uv run python/owlm/owlm_analyze.py
+...`. `statusbar-owlm-analyze --test` runs its inline unit tests.
+
+Inputs may be `.csv`, `.csv.gz` or `.colbin`. A plain `.csv` is read
+in parallel byte ranges; a `.csv.gz` is read as one stream, so it is
+slower; a `.colbin` is memory-mapped and is the fastest.
+
+A long run produces a large file (8 hours at 1000 packets/s is about
+6 GB of CSV), so the work is split: `summarize` reads the raw records
+once and writes a small summary, and `plot` and `join` work only from
+summaries. `events` and `gaps` read the raw records directly.
+
+| Subcommand  | Input                        | Output                                   |
+|-------------|------------------------------|------------------------------------------|
+| `summarize` | one raw record file          | summary parquet + `.json` sidecar        |
+| `plot`      | one or two summary parquets  | PDF or PNG report                        |
+| `join`      | two summary parquets (A, B)  | A→B / B→A table on stdout                |
+| `events`    | one raw record file          | CSV of single-packet latency outliers    |
+| `gaps`      | one raw record file          | CSV of drop bursts                       |
+
+### `summarize`
+
+Streams the input and folds it into a fixed number of time buckets
+(per bucket: count, min/mean/max latency, late, recovered and true-loss
+counts, and a log-spaced latency histogram). The summary is a few
+hundred KB whatever the run length.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `-o, --output PATH` | `summary.parquet` | Summary file; a `.json` sidecar is written beside it |
+| `--plot-width N` | `2000` | Number of time buckets |
+| `--chunksize N` | `200000` | Rows per streaming chunk |
+| `--worst-case-latency-ms MS` | `60` | A packet with `latency_ns` above this counts as late |
+| `--workers N` | all CPUs | Worker processes for a plain `.csv` |
+| `--trim-seconds S` | `5` | Drop this much from each end of the capture (warm-up and shutdown); `0` keeps everything |
 
 ```
-statusbar-owlm-analyze join A.csv B.csv [--bin-width-us=250]
-statusbar-owlm-analyze plot A.csv [B.csv] -o plot.png [--window-ms=100]
-statusbar-owlm-analyze events A.csv \
-    [--upper-threshold-ms=5] [--negative-threshold-ms=-1] -o events.csv
+statusbar-owlm-analyze summarize A.colbin -o A.parquet
+statusbar-owlm-analyze summarize B.csv.gz -o B.parquet --worst-case-latency-ms=25
 ```
 
-`events` streams the input (.csv / .csv.gz / .colbin) and emits one
-row per outlier (filtered to remote_primary / remote_legacy roles, the
-same scope `join`'s `min_ms` / `max_ms` come from). Each row has
-`rx_gptp_ns`, a human-readable `rx_pdt`, `presentation_time_ns`,
-`latency_ns`, `latency_ms`, `sender_eui64`, `sequence`, `interval_us`,
-`role`, and a `direction` tag (`low` or `high`). A short preview is
-printed to stdout. The legacy `--threshold-ms` flag is kept as an
-alias for `--upper-threshold-ms`.
+### `plot`
 
-`plot` accepts optional extra inputs to extend the report with
-wan-timer diagnostics and per-packet outlier panels. Each is
-independent — pass any subset:
+Renders one or two summaries. With two inputs the panels stack
+full-width: latency A, latency B, percentile A, percentile B,
+histogram A, histogram B. A stats header at the top lists packets,
+late, recovered, true loss and the receive buffer needed at each
+percentile.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `-o, --output PATH` | `owlm_plot.pdf` | Report file |
+| `--format {pdf,png}` | from the file extension | Vector or raster output |
+| `--width-inches W` | `11` | Figure width |
+| `--row-height-inches H` | `3` | Height of each panel row |
+| `--dpi N` | `200` | Raster resolution |
+| `--title T`, `--label-a T`, `--label-b T` | none | Figure title and per-input labels |
+| `--stats-header-inches H` | `2.2` | Height of the stats header; `0` hides it |
+| `--stats-percentiles P ...` | `99 99.9 99.99 99.999` | Percentiles in the header; give the flag with no values to omit them |
+| `--hist-min-ms MS` | `1.0` | Left edge of the latency histogram axis |
+| `--wake-csv-a/-b PATH` | none | Timer wake-error histogram CSV per device |
+| `--duration-csv-a/-b PATH` | none | Timer callback-duration histogram CSV per device |
+| `--outliers-csv-a/-b PATH` | none | `events` output per device |
+
+The wake and duration CSVs are the outputs of statusbar-owlm-tool's
+`--wan-timer-wake-stats-csv` and `--wan-timer-duration-stats-csv`. Each
+adds one bar-plot row (bin centres on x in µs, count on a symlog y;
+underflow and overflow counts in the title). Each outliers CSV adds two
+rows per device: latency against session time coloured by direction,
+and a histogram of the outlier latencies split by direction. Pass any
+subset of these.
 
 ```
 statusbar-owlm-analyze plot A.parquet B.parquet -o report.pdf \
+    --label-a site-a --label-b site-b \
     --wake-csv-a A-wake.csv     --wake-csv-b B-wake.csv \
     --duration-csv-a A-dur.csv  --duration-csv-b B-dur.csv \
     --outliers-csv-a A-out.csv  --outliers-csv-b B-out.csv
 ```
 
-The wake / duration CSVs are the outputs of statusbar-owlm-tool's
-`--wan-timer-wake-stats-csv` / `--wan-timer-duration-stats-csv`. Each
-adds one bar-plot row (bin centres on x in µs, count on symlog y;
-underflow / overflow tail counts shown in the title). The outliers
-CSVs are the outputs of `statusbar-owlm-analyze events`. Each adds two
-rows per device: a scatter of latency vs session-time coloured by
-direction, plus a histogram of outlier latencies split by direction.
+### `join`
 
-The script is `uv`-runnable (PEP 723 inline metadata) — invoke
-directly, no `pip install` needed.
+Prints a joint table for a two-ended run. The A summary is what A
+received (so it describes B→A); the B summary describes A→B. Rows:
+count, min/mean/max latency, late, recovered, true loss, the difference
+between the two minimum latencies, and for each percentile the latency
+and the receive buffer it needs (percentile latency minus minimum
+latency).
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--percentiles P ...` | `99 99.9 99.99 99.999` | Percentiles for the buffer table; give the flag with no values to skip it |
+
+```
+statusbar-owlm-analyze join A.parquet B.parquet --percentiles 99 99.99
+```
+
+### `events`
+
+Streams the raw records and writes one row per outlier packet. Only
+`remote_primary` and `remote_legacy` rows count, the same scope
+`join`'s min and max come from. Each row has `rx_gptp_ns`, a readable
+`rx_pdt`, `presentation_time_ns`, `latency_ns`, `latency_ms`,
+`sender_eui64`, `sequence`, `interval_us`, `role` and `direction`
+(`low` or `high`).
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--upper-threshold-ms MS` | `5` | Emit packets with latency above this |
+| `--negative-threshold-ms MS` | off | Emit packets with latency below this (e.g. `-1` to find clock steps) |
+| `--threshold-ms MS` | | Old name for `--upper-threshold-ms`; the new name wins when both are given |
+| `--trim-seconds S` | `5` | Same trim as `summarize`, so both agree on which packets count |
+| `--chunksize N` | `200000` | Rows per streaming chunk |
+| `--preview N` | `20` | Rows echoed to stdout after writing; `0` for none |
+| `-o, --output PATH` | `events.csv` | Output CSV |
+
+```
+statusbar-owlm-analyze events A.colbin \
+    --upper-threshold-ms=5 --negative-threshold-ms=-1 -o A-out.csv
+```
+
+### `gaps`
+
+Finds drop bursts: runs of consecutive sequences for which neither the
+primary nor the redundant copy arrived within the worst-case latency.
+Primary and redundant streams of one sender are paired by EUI-64 with
+the redundancy mid bytes cleared. A sequence jump caused by a talker
+restart is skipped and counted, not reported as loss. Columns:
+`sender_eui64`, `start_seq`, `end_seq`, `dropped_count`, `start_t_ns`,
+`duration_ns`, `duration_ms`, `bounded`, `last_good_seq`,
+`last_good_rx_gptp_ns`, `first_good_seq`, `first_good_rx_gptp_ns`,
+`est_dropped_ms`, `start_pdt`. A bounded burst has a delivered packet
+on both sides and its duration is the real outage between them; a
+burst at either end of the capture is estimated as count × nominal
+interval. The stdout summary names the longest bounded outage.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--worst-case-latency-ms MS` | `25` | A copy that arrives later than this counts as lost |
+| `--min-dropped N` | `1` | Report only bursts of at least this many sequences |
+| `--chunksize N` | `200000` | Rows per streaming chunk |
+| `--preview N` | `20` | Rows echoed to stdout after writing; `0` for none |
+| `-o, --output PATH` | `gaps.csv` | Output CSV |
+
+```
+statusbar-owlm-analyze gaps B.colbin --worst-case-latency-ms=25 --min-dropped=2 -o B-gaps.csv
+```
 
 ## Run-duration and timer-histogram CSV
 

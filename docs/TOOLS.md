@@ -32,6 +32,13 @@ postinst grants `cap_net_raw,cap_net_admin,cap_sys_nice,cap_ipc_lock` to every
 installed `statusbar-*` ELF binary with `setcap`, so on a packaged system the
 tools run unprivileged; from a build tree, run as root or `setcap` by hand.
 
+The library code's diagnostics (the entities' state lines, gPTP and PTP
+setup, grandmaster changes, the bridge telemetry, the stun and udptun
+traces) go through core's logger and land on **stderr**, unbuffered, on a
+terminal or in the journal. Reports a tool prints as its product (timing
+and wake statistics, `--help`, the controllers' answers) stay on stdout.
+A build with core's `STATUSBAR_LOGGING=OFF` compiles the diagnostics out.
+
 ---
 
 ## AVB endpoints — run a live entity
@@ -40,7 +47,7 @@ tools run unprivileged; from a build tree, run as root or `setcap` by hand.
 |---|---|---|
 | `statusbar-avb-audio-io` | Dual-format AVB entity: one AM824 and one AAF stream pair plus a CRF media clock. Streams a built-in test tone when nothing feeds it; optional inter-site UDP tunnel (`--udptun.*`). The entity the `statusbar-avb-entity` service runs. | Linux-only |
 | `statusbar-avb-tone-generator` | Talker-only entity: 8 channels of continuous sine tones (white piano keys from C4 by default) as AAF plus a CRF media clock, or AM824 + AAF + CRF, locked to gPTP. The entity the `statusbar-avb-tone-generator` service runs. | Linux-only |
-| `statusbar-avb-am824-aaf-bridge` | AM824 <-> AAF bridge, 96 kHz: an AM824 input's 8 channels out as AAF, an AAF input's (1 to 8) out as AM824, and a CRF output carrying the media clock, which follows the clock source a controller picks: the local clock (default), the AM824 input or the CRF input. The `am824-aaf-bridge` kind of `statusbar-avb-entity`. Its Mac-compatible model (`entity_am824_aaf_bridge_mac.bin`, model ID `70:b3:d5:ff:fe:ed:c0:05`) gives the AM824 input port a static AUDIO_MAP, which a Mac needs to send it audio, and keeps the AAF input's mappings dynamic; `am824-aaf-bridge.toml` selects it. | Linux-only |
+| `statusbar-avb-am824-aaf-bridge` | AM824 <-> AAF bridge, 96 kHz: an AM824 input's 8 channels out as AAF, an AAF input's (1 to 8) out as AM824, and a CRF output carrying the media clock, which follows the clock source a controller picks: the local clock (default), the AM824 input or the CRF input. The `am824-aaf-bridge` kind of `statusbar-avb-entity`. Its Mac-compatible model (`entity_am824_aaf_bridge_mac.bin`, model ID `70:b3:d5:ff:fe:ed:c0:05`) gives the AM824 input port a static AUDIO_MAP, which a Mac needs to send it audio, and keeps the AAF input's mappings dynamic; the shipped `am824-aaf-bridge.toml` holds the two lines that select it (`descriptor-storage` and `[entity] model_id`), commented out. | Linux-only |
 | `statusbar-avb-am824-io` | AVB entity: one N-ch 48 kHz AM824 listener/talker pair with a configurable DSP biquad (peak EQ). | Linux-only |
 | `statusbar-avb-stereo-io` | AVB entity: one stereo 48 kHz AM824 listener/talker pair with a configurable DSP biquad (descriptors built in). | Linux-only |
 | `statusbar-nanoavb` | Demonstration entity wiring the nanoavb components (ADP/ACMP/MVRP/MSRP/gPTP) under a state-machine supervisor. | all |
@@ -61,10 +68,11 @@ statusbar-nanoavb            --interface=eth0 --ptp.driver=system
 statusbar-aemxml json2bin examples/dual.json my_entity.bin
 ```
 
-`--interface` is **required** on all five (no default). `--descriptor-storage`
+`--interface` is **required** on all six (no default). `--descriptor-storage`
 defaults to the packaged blob on `avb-audio-io` (`entity_audio.bin`) and the
 tone generator (`entity_tone*.bin`, picked by `--streams=all|aaf|aaf+crf`) and
-is required on `avb-am824-io`. Useful flags on the entity tools:
+the bridge (`entity_am824_aaf_bridge.bin`), and is required on
+`avb-am824-io`. Useful flags on the entity tools:
 `--ptp.driver=linuxptp|ntpshm|system`, `--ptp.device=auto|/dev/ptpN` (`auto`, the
 default: the PHC behind `--interface`, opened again under its new number when the
 link comes back; a path is used as it is), `--vlan_id`,
@@ -272,6 +280,15 @@ the start, and the command goes on as soon as it is there. `list` without
 `--discover-ms` says otherwise: by then every entity has answered. `supervise`
 resolves its names once a pass and does not wait.
 
+A connect or a disconnect ends on the listener's answer to the tool's
+command, whatever its status. SUCCESS prints `OK`; a disconnect answered
+NOT_CONNECTED prints `OK (was not connected)` and succeeds, since the sink
+is not connected to that talker, which is what was asked (IEEE 1722.1-2021
+Table 8-3). Any other status fails and is named, for example `FAILED:
+Listener Talker Timeout`. An attempt with no answer sends the command
+again, for listeners that answer only a later one; when none is answered
+the tool prints `FAILED (no response after retries)`.
+
 `--trace` on a connect or a disconnect prints what was seen of the handshake's
 four messages and a verdict. With an IEEE 1722.1 listener the verdict names the
 first leg that broke. A Milan listener answers the controller by itself (Milan
@@ -429,20 +446,21 @@ The Debian runtime package (`statusbar-avb`) ships, beside the binaries above:
 
 | Path | What it is |
 |---|---|
-| `/lib/systemd/system/statusbar-avb-entity.service` | Runs `statusbar-avb-audio-io --config-load=/etc/statusbar-avb/entity.toml`. Shipped **disabled**; `systemctl enable --now statusbar-avb-entity` after editing the conffile. |
+| `/lib/systemd/system/statusbar-avb-entity.service` | Runs `statusbar-avb-audio-io --config-load=/etc/statusbar-avb/entity.toml`. Shipped **disabled**; `systemctl enable --now statusbar-avb-entity` after editing the conffile. Like the two units below it is ordered after `network.target` (and `gptp.service` where there is one), not `network-online.target`: an entity needs its link, not an IP address, and on a link with no DHCP server network-online would hold it back until the wait-online services time out. `Restart=on-failure` covers an interface that is not there yet. |
 | `/lib/systemd/system/statusbar-avb-tone-generator.service` | Runs `statusbar-avb-tone-generator --config-load=/etc/statusbar-avb/tone-generator.toml`. Shipped **disabled**, enabled the same way. |
 | `/lib/systemd/system/statusbar-avb-node.service` | Runs the entity kind `/etc/statusbar-avb/node.conf` selects, through `statusbar-avb-entity run`. Shipped **disabled** with `ENTITY=none`; conflicts with the two units above, so a node never runs two entities. See "Choosing the entity a node runs" below. |
 | `/usr/local/bin/statusbar-avb-entity` | Lists the entity kinds and selects one: `list`, `show`, `set <kind>`, `set none`. |
 | `/etc/statusbar-avb/node.conf` | `ENTITY=<kind>`: the kind `statusbar-avb-node.service` runs. A dpkg conffile. |
 | `/usr/local/share/statusbar-avb/entities.list` | The selectable kinds: name, program, configuration file in `/etc/statusbar-avb/`, description. |
 | `/etc/statusbar-avb/entity.toml`, `/etc/statusbar-avb/tone-generator.toml`, `/etc/statusbar-avb/am824-aaf-bridge.toml` | The entities' configuration; dpkg conffiles, so site edits survive upgrades. Every key is the tool's flag of the same name. The shipped files hold generic defaults only (`interface = "eth0"`, the packaged model, the test tone); peers, keys and CPU pinning are left commented out. |
-| `/usr/local/share/statusbar-avb/entity_audio.bin`, `entity_tone.bin`, `entity_tone_aaf.bin`, `entity_tone_aaf_crf.bin`, `entity_am824_aaf_bridge.bin` | The packaged AEM models, compiled at build time from `examples/*.json` by `statusbar-aemxml json2bin`; the defaults of `--descriptor-storage` on the service entities and the bridge. |
+| `/usr/local/share/statusbar-avb/entity_audio.bin`, `entity_tone.bin`, `entity_tone_aaf.bin`, `entity_tone_aaf_crf.bin`, `entity_am824_aaf_bridge.bin`, `entity_am824_aaf_bridge_mac.bin` | The packaged AEM models, compiled at build time from `examples/*.json` by `statusbar-aemxml json2bin`; the defaults of `--descriptor-storage` on the service entities and the bridge. The `_mac` blob is the bridge's Mac-compatible model, used only when its configuration names it. |
 | `/lib/udev/rules.d/60-statusbar-ptp.rules` | Makes `/dev/ptp*` world-readable so an unprivileged talker timestamps in the gPTP domain instead of falling back to the system clock. |
 | `/usr/lib/python3/dist-packages/aemxml/` | The Python AEM model package behind `statusbar-aemxml`. |
 
 The postinst grants the capabilities named at the top to every `statusbar-*`
-ELF binary, reloads udev, and across an upgrade restarts each of the two
-services that was running. The `-dev` package installs the headers, the static
+ELF binary, reloads udev, and across an upgrade restarts each of the three
+entity services (`statusbar-avb-entity`, `statusbar-avb-tone-generator`,
+`statusbar-avb-node`) that was running; a stopped one stays stopped. The `-dev` package installs the headers, the static
 libraries, the CMake package, this `docs/` tree (including `docs/sm/`) under
 `/usr/local/share/doc/statusbar-avb/`, and `statusbar-avb-functional-test`
 with its data under `/usr/local/share/statusbar-avb/functional-test-data/`:

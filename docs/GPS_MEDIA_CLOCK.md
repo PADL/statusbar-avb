@@ -12,8 +12,8 @@ internet with `UDPTUN` (see [`UDPTUN.md`](UDPTUN.md), owlm).
 
 A GPS time server is a ~microsecond-class PTP
 grandmaster — **±500 ns jitter** with intermittent ±500–700 ns spikes (its own
-datasheet/accuracy report; see [`LINUXPTP.md`](LINUXPTP.md) "Grandmaster sync
-quality"). Relaying it through a switch boundary clock and recovering a **media
+datasheet/accuracy report; see the 2026-06 lab note,
+[`history/LINUXPTP_LAB_NOTE_2026-06.md`](history/LINUXPTP_LAB_NOTE_2026-06.md)). Relaying it through a switch boundary clock and recovering a **media
 clock** from it directly gives ~700–800 ns of wander at endpoints — enough for a
 DSP processor to flag "AVB sync" yellow and produce audible 1-sample slips
 ("snats"). A **free-running AVB switch** as gPTP GM, by contrast, gives ~20–30 ns
@@ -174,19 +174,33 @@ follows it. Do not cache the delta and walk away.
 5. **Verify** the Pi5 NIC HW-timestamps the L2 gPTP fine (it does, ~30 ns); the GPS
    path via chronyd doesn't need NIC HW timestamps.
 
-## Refinements / future
+## Refinements
 
+- **CRF media clock (done).** The entity talks and listens IEEE 1722 Clock
+  Reference Format. A CRF output's timestamps come from the same
+  `MediaClockGenerator` as the audio streams, so a receiver can take the
+  GPS-rate media clock from a dedicated CRF stream, apart from the AAF
+  audio (`examples/crf-generator.json` and `examples/tone-aaf-crf.json` are
+  models with one). A CRF stream input can be the clock source in force:
+  `CrfClockRecovery` recovers the remote clock's rate with a
+  `KalmanRatioTracker` and `CrfPhaseFollower` brings the local events onto
+  the remote clock's. See [ENTITY_CONSTRUCTION_KIT.md](ENTITY_CONSTRUCTION_KIT.md),
+  "Clock sources" and "Frequency and phase from the CRF stream".
+- **The node as gPTP grandmaster (done, free-running).** The ptp4l profile the
+  linuxptp4avb package ships makes every node grandmaster capable
+  (`gmCapable 1`, priority1 248; see [LINUXPTP.md](LINUXPTP.md)). A switch or
+  device with a better priority1 wins the BMCA, so a node serves time only
+  when it hears nothing better, and its PHC then runs on its own oscillator.
+  Steering that PHC to GPS while it is grandmaster would make the AVTP
+  timebase itself GPS-locked and the inter-site mapping fixed. The
+  `statusbar/ptpclient` pieces for it exist (`PhcServo`, `PhcFollower`,
+  `PulseLock`, and `set_grandmaster_settings()` for a `serverOnly`,
+  `free_running` ptp4l; see LINUXPTP.md); no shipped tool wires them into a
+  GPS-disciplined grandmaster.
 - **1PPS hardware frequency reference.** The GPS module's **1PPS is ±20 ns** (25×
   cleaner than its ±500 ns PTP). Feeding 1PPS to a Pi5 GPIO (Linux PPS API), or using
   a dedicated 10 MHz / 1PPS GPS reference, gives a far better frequency input and
   converges in seconds. Costs a wire; the UDP/NTP path works without it.
-- **Pi5 as the GPS-disciplined gPTP GM** (instead of free-running switch): if the
-  Pi5's long-servo-smoothed GPS clock *is* the LAN gPTP GM, the avtp timebase becomes
-  GPS-locked and the inter-site mapping is truly fixed (no re-anchoring) — at the cost
-  of Pi5-as-GM jitter vs the hardware switch. Worth an A/B; switch-as-GM is a good v1.
-- **CRF (IEEE 1722 Clock Reference Format)** is the right long-term vehicle to hand a
-  receiver (the DSP processor) the GPS-locked media clock as a dedicated stream, decoupled from
-  the AAF audio.
 
 ## Frequency-ratio estimators (`statusbar/ptpclient`)
 
@@ -250,7 +264,7 @@ so.
 
 **All four nodes across three sites are converged on the decoupled design** —
 `phc2sys` removed, PHC on a clean free-running local switch GM, CLOCK_REALTIME
-GPS-disciplined by chrony, all on `linuxptp4avb 0.3.2`:
+GPS-disciplined by chrony, with linuxptp4avb (no phc2sys) on each node:
 
 | Node | Site | PHC (local gPTP GM) | CLOCK_REALTIME (chrony ← GPS grandmaster NTP) |
 |------|------|---------------------|----------------------------------------|

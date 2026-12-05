@@ -126,11 +126,12 @@ format** that contains a pre-built descriptor table:
 [Raw descriptor bytes at offsets pointed to by TOC entries]
 ```
 
-This format comes from `jdksavdecc` (per the comment at the top of the
-file). It's meant for vendor tools that author entity models offline — a
-manufacturer builds their device's AEM tree in a tool, exports a `.aem`
-blob, and the device firmware bakes that blob in and serves descriptors out
-of it at runtime.
+The layout follows the `jdksavdecc` descriptor-storage format (per the
+comment at the top of the file). The entity model is authored offline and
+compiled to a `.aem` blob that the entity loads at startup and serves
+descriptors out of. In this repository the blobs are compiled at build time
+from the JSON models in `examples/` by `aemxml json2bin`; see
+[Where the blobs come from](#where-the-blobs-come-from).
 
 `DescriptorStorage::get_descriptor(config, type, index)` linearly scans the
 TOC looking for a match, then returns a `std::span<uint8_t const>` pointing
@@ -164,10 +165,83 @@ switch (descriptor_type) { ... }
 ```
 
 So the design is: **the static blob is authoritative; the runtime vectors
-cover anything the blob doesn't have.** In practice,
-`avb_entity_am824_io.cpp` and `avb_entity_stereo_io.cpp` both load a blob
-and THEN call `EntityModelBuilder` to add a small set of additional
-descriptors that weren't in the blob or that need runtime patching.
+cover anything the blob doesn't have.**
+
+The shipped entities no longer go through `EntityModel` at all. The
+Entity Construction Kit (`AvbEntityHost`, docs/ENTITY_CONSTRUCTION_KIT.md)
+serves the blob through the handler-based `nanoavb::AemEntityModel`
+(`nanoavb_aem_entity_model.hpp`): it preloads each descriptor from the
+attached `DescriptorStorage`, and a `DescriptorStorageHandler`
+(`nanoavb_aem_descriptor_storage_handler.hpp`), or a class derived from
+it, approves the response and patches the dynamic fields (entity ID,
+current configuration, current stream format and so on). `EntityModel`
+and `EntityModelBuilder` remain for entities built from C++ alone.
+
+## Where the blobs come from
+
+The JSON models in `examples/*.json` are the single source of truth for
+every shipped blob. `examples/README.md` describes the JSON keys, the
+`${name}` build variables, each model, and the Milan descriptor rules the
+models keep.
+
+The compiler is `python/aemxml/aemxml_tool.py`, pure standard-library
+Python, installed as `statusbar-aemxml`. Its subcommands:
+
+| Subcommand | Converts | Options |
+|------------|----------|---------|
+| `json2bin IN.json OUT.aem` | JSON model to `.aem` blob | `--set NAME=VALUE` (repeatable) fills `${NAME}` in the model |
+| `json2xml IN.json OUT.aemxml` | JSON model to AEMXML | `--set NAME=VALUE` |
+| `xml2json IN.aemxml OUT.json` | AEMXML to JSON model | |
+| `xml2bin IN.aemxml OUT.aem` | AEMXML to `.aem` blob | |
+| `bin2xml IN.aem OUT.aemxml` | blob to AEMXML | `--schema-year {2013,2021}` (default 2021) |
+| `bin2json IN.aem OUT.json` | blob to JSON model | |
+| `dump IN.aem` | lists every descriptor (configuration, type, index, size) and symbol in a blob | |
+| `validate IN.aemxml` | checks AEMXML against the XSD schema | |
+| `upgrade IN.aemxml` | AEMXML 2013 schema to 2021 | `-o OUT` (default stdout) |
+| `downgrade IN.aemxml` | AEMXML 2021 schema to 2013 | `-o OUT`; `--strip` drops 2021-only descriptors (TIMING, PTP_INSTANCE) instead of failing |
+
+AEMXML is the interchange format other ATDECC controllers read and write,
+so a model can move between this repository and other tools in either
+direction. A model that references a `${name}` with no `--set` fails to
+compile, so an unfilled variable never reaches the wire.
+
+```
+statusbar-aemxml json2bin examples/tone-aaf.json tone-aaf.aem --set version=1.0.0
+statusbar-aemxml dump tone-aaf.aem
+```
+
+At build time `statusbar/tools/CMakeLists.txt` runs `json2bin` for each
+runtime blob, with `--set version=<project version>` so the ENTITY
+descriptor's firmware string matches the package. Each blob is rebuilt
+when its JSON or any `python/aemxml/*.py` file changes, and is installed
+to `<datadir>/statusbar-avb/`:
+
+| Blob | Model |
+|------|-------|
+| `entity_audio.bin` | `examples/dual.json` |
+| `entity_tone.bin` | `examples/tone.json` |
+| `entity_tone_aaf.bin` | `examples/tone-aaf.json` |
+| `entity_tone_aaf_crf.bin` | `examples/tone-aaf-crf.json` |
+| `entity_am824_aaf_bridge.bin` | `examples/am824-aaf-bridge.json` |
+| `entity_am824_aaf_bridge_mac.bin` | `examples/am824-aaf-bridge-mac.json` |
+
+The same file also compiles every model in `examples/` to
+`<build>/statusbar/tools/aem/<model>.aem` (target
+`statusbar_avb_json_blobs`), so a model with no runtime blob still has to
+compile. The tests that guard the pipeline:
+
+- `statusbar/avb/aem_json_models_compile` (`examples/verify_models.py`):
+  every model compiles, parses back, and keeps the Milan rules.
+- `statusbar/avb/aem_json_models_schema` (`examples/validate_schema.py`):
+  every model matches the authoring JSON schema; skipped when
+  python3-jsonschema is not installed.
+- `statusbar/avb/aem_descriptor_storage_cross_check`: the C++
+  `DescriptorStorage` reader sees the same descriptor and symbol tables as
+  the Python writer.
+- `statusbar/avb/aemxml_python_unit`: the aemxml unit tests.
+
+Because the compiler is host Python, a cross build needs no generator
+binary that runs on the build host.
 
 ## How it's constructed at startup
 
@@ -440,6 +514,8 @@ ergonomics.
 - `statusbar/atdecc/atdecc_aem_descriptor.hpp` — full descriptor struct
   definitions
 - `statusbar/atdecc/atdecc_descriptor_storage.hpp` — binary blob format
+- `examples/README.md` — the JSON models and their keys
+- `python/aemxml/aemxml_tool.py` — `statusbar-aemxml`, the model compiler
 - `statusbar/nanoavb/nanoavb_entity.hpp` — `AemCommandHandler` (the
   `READ_DESCRIPTOR` responder)
 - `statusbar/nanoavb/nanoavb_entity_model.hpp` — `EntityModel` and

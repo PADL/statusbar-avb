@@ -38,7 +38,8 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 | `tone.json` | talker, 3 out (AM824, AAF, CRF) + a CRF clock input | `AvbEntityToneGenerator` (All) |
 | `tone-aaf.json` | talker, 1 out (AAF) + a CRF clock input | ToneGenerator (AafOnly) |
 | `tone-aaf-crf.json` | talker, 2 out (AAF, CRF) + a CRF clock input | ToneGenerator (AafCrf) |
-| `am824-aaf-bridge.json` | 3 in (AM824, AAF, CRF) + 3 out (AM824, AAF, CRF), 96 kHz; clock sources Local (default), the AM824 input and the CRF input | none yet: the AM824 <-> AAF bridge (AM824 in to AAF out, AAF in to AM824 out) |
+| `am824-aaf-bridge.json` | 3 in (AM824, AAF, CRF) + 3 out (AM824, AAF, CRF), 96 kHz; clock sources Local (default), the AM824 input and the CRF input | `AvbEntityAm824AafBridge` (`statusbar-avb-am824-aaf-bridge`): AM824 in to AAF out, AAF in to AM824 out |
+| `am824-aaf-bridge-mac.json` | the bridge model with a static AUDIO_MAP on the AM824 input port; the AAF input port's mappings stay dynamic; its own entity model ID, `70:b3:d5:ff:fe:ed:c0:05` | `AvbEntityAm824AafBridge`, for a Mac (below) |
 | `crf-generator.json` | talker, 1 out (CRF); clock sources Local, gPTP, system time and IEEE 1588 PTP | none yet: a dedicated media clock reference (Milan v1.3 Table 7.3) |
 | `simple_stereo.json` | 2-ch stereo AM824 in + out | the `descriptor_storage_cross_check` fixture |
 
@@ -49,7 +50,8 @@ These JSON files are the **single source of truth** for the shipped `.aem` blobs
 build time via `aemxml_tool.py json2bin` (`dual.json -> entity_audio.bin`,
 `tone.json -> entity_tone.bin`, `tone-aaf.json -> entity_tone_aaf.bin`,
 `tone-aaf-crf.json -> entity_tone_aaf_crf.bin`,
-`am824-aaf-bridge.json -> entity_am824_aaf_bridge.bin`). They are declarative, editable without
+`am824-aaf-bridge.json -> entity_am824_aaf_bridge.bin`,
+`am824-aaf-bridge-mac.json -> entity_am824_aaf_bridge_mac.bin`). They are declarative, editable without
 recompiling, and able to express arbitrary entities (Mixer/Matrix/Selector/Splitter
 descriptors included). Because the generator is host Python, cross builds need no
 build-host-runnable generator binary. The C++ `DescriptorStorage` *parser*
@@ -62,7 +64,9 @@ byte-equivalent at the descriptor level, then deleted.)
 ## Milan models
 
 Every model here keeps the Milan v1.3 descriptor rules that a model decides
-(section 5.3.3), and `verify_models.py` fails a model that breaks one:
+(section 5.3.3), and `verify_models.py` fails a model that breaks one. The
+one exception is the bridge's Mac-compatible variant, which breaks one rule
+on purpose (see "The Mac-compatible bridge model" below):
 
 | Rule | In the model |
 |---|---|
@@ -77,6 +81,24 @@ Every model here keeps the Milan v1.3 descriptor rules that a model decides
 | An AAF Media Listener with two or more AAF inputs in a clock domain has a CRF Media Clock Input and Output there (7.2.2, 7.2.3) | no model has two AAF inputs; one that gains a second needs both |
 | Each CRF input is one CLOCK_SOURCE, an INPUT_STREAM located at that STREAM_INPUT, and a configuration with a stream output has an INTERNAL one (5.3.3.6) | `clock_sources`: `"type": "INPUT_STREAM", "location_type": 5, "location_index": <the input>` beside the `"INTERNAL"` entry, both in the clock domain's `sources` |
 | gPTP as a media clock source is an EXTERNAL CLOCK_SOURCE with no flags, located at a TIMING that is SINGLE with one PTP_INSTANCE; that instance is GRANDMASTER_CAPABLE with one PTP_PORT on AVB_INTERFACE 0; the configuration has one AVB_INTERFACE (5.3.3.12 to 5.3.3.14, 7.5) | `crf-generator.json` has it; see "gPTP as a media clock source" below |
+
+### The Mac-compatible bridge model
+
+A Mac (Audio MIDI Setup) sends audio to a listener only through static
+AUDIO_MAPs on its stream port inputs, and reads no dynamic mappings. Milan
+v1.3 5.3.3.7 and 5.3.3.9 forbid static maps there, so the default bridge
+model gives a Mac nothing to send to. `am824-aaf-bridge-mac.json` gives the
+AM824 input port a static map, stream channel *n* to cluster *n*, and keeps
+the AAF input port's mappings dynamic. AM824 is not a Milan format and
+Milan controllers do not connect it, so a Milan controller sees the AAF
+side as it does on the default model.
+
+The variant has its own entity model ID, since a controller keeps a model
+it has read by that ID. `verify_models.py` holds it to every Milan rule but
+the one on input port maps, and to that one too for any port with a static
+mapping of a stream that is not AM824. To run it, uncomment the two lines in
+`/etc/statusbar-avb/am824-aaf-bridge.toml` that name
+`entity_am824_aaf_bridge_mac.bin` and its `[entity] model_id`.
 
 ### gPTP as a media clock source
 
@@ -248,9 +270,6 @@ elsewhere:
 
 ## Known gaps
 
-- **`bin2xml` is a stub** (`aemxml_tool.py`: "full model reconstruction not yet implemented
-  (Phase 2)") — so an existing device blob or AEMXML export can't yet be imported back into
-  JSON automatically. Finishing it enables round-trip import/export.
 - **`bin2json` flattens locales**: `json_writer.py` emits a single explicit `strings`
   table and does not reconstruct the dict form, so converting a *multi-locale* blob back
   to JSON loses the per-language grouping.
