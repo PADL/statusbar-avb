@@ -2285,7 +2285,7 @@ auto started_unbound(KitPair& pair, StateDir const& dir, uint64_t const old_mode
         return sink == nullptr || sink->state() == atdecc::MilanSinkState::Unbound;
     });
     auto const saved = load_saved_listener_bindings(dir.bindings());
-    auto const state = load_persistent_state((dir.entity / entity_state_file::ENTITY_STATE).string(), old_model, {});
+    auto const state = load_persistent_state((dir.entity / entity_state_file::ENTITY_STATE).string(), old_model);
     return unbound && saved.has_value() && saved->empty() && state.outcome == PersistentStateOutcome::model_changed;
 }
 
@@ -2316,7 +2316,7 @@ TEST(avb_entity_kit_state, a_milan_kit_keeps_bindings_beside_no_persistent_state
     EXPECT_EQ(sink.state(), MilanSinkState::PrbWAvail);  // bound, waiting for its talker
     auto const saved = load_saved_listener_bindings(dir.bindings());
     EXPECT_TRUE(saved.has_value() && saved->size() == 16U);
-    auto const state = load_persistent_state((dir.entity / entity_state_file::ENTITY_STATE).string(), 0x0123456789abcdefULL, {});
+    auto const state = load_persistent_state((dir.entity / entity_state_file::ENTITY_STATE).string(), 0x0123456789abcdefULL);
     EXPECT_TRUE(state.outcome == PersistentStateOutcome::model_changed);  // written, for the running model
     EXPECT_TRUE(pair.listener.stop(pair.now));
     EXPECT_TRUE(pair.talker.stop(pair.now));
@@ -2345,7 +2345,7 @@ TEST(avb_entity_kit_state, another_models_bindings_that_cannot_be_discarded_are_
     }
     std::filesystem::permissions(named_dir, std::filesystem::perms::owner_all);
     EXPECT_EQ(load_saved_listener_bindings(named)->size(), 16U);  // kept for a later start
-    auto const state = load_persistent_state((dir.entity / entity_state_file::ENTITY_STATE).string(), 0x0123456789abcdefULL, {});
+    auto const state = load_persistent_state((dir.entity / entity_state_file::ENTITY_STATE).string(), 0x0123456789abcdefULL);
     EXPECT_TRUE(state.outcome == PersistentStateOutcome::loaded);  // still the old model's
 }
 
