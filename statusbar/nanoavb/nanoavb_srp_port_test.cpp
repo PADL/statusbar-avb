@@ -328,10 +328,10 @@ TEST(nanoavb_srp_port, a_priority_only_domain_is_adopted_by_its_class_and_reset)
     }
 }
 
-// After a link down and up (IEEE 802.1Q-2022 Clauses 10.7.5.2, 10.7.5.8): rejoin() forgets the peer's Listener
-// registrations and sends a LeaveAll at once, which the peer answers by declaring its own again; our Listener
-// declarations and the peer's Talkers stay, and no Leave goes out
-TEST(nanoavb_srp_port, a_rejoin_forgets_the_peer_s_listeners_and_asks_for_them_again)
+// After a link down and up, as the AVB entity's Link Up (IEEE 802.1Q-2022 Clauses 10.7.5.2, 10.7.5.3):
+// restart_port() forgets every peer registration, each reported, and sends our Domain and Talkers at once, with a
+// LeaveAll the peer answers by declaring its own again; our Listener follows the peer's Talker when it is back
+TEST(nanoavb_srp_port, a_restarted_port_forgets_the_peer_and_declares_again_at_once)
 {
     Bridge b{};
     std::vector<ListenerDeclaration> received{};
@@ -358,18 +358,29 @@ TEST(nanoavb_srp_port, a_rejoin_forgets_the_peer_s_listeners_and_asks_for_them_a
     EXPECT_TRUE(b.port.registered_listener(stream_id(2)) == ListenerDeclaration::Ready);
 
     b.port_out.clear();
-    b.port.rejoin(b.now);
-    EXPECT_FALSE(b.port_out.empty());  // the LeaveAll, now
+    b.port.restart_port(b.now);
     EXPECT_TRUE(b.port.registered_listener(stream_id(2)) == ListenerDeclaration::Ignore);
     EXPECT_TRUE(last_received(received) == std::optional{ListenerDeclaration::Ignore});
-    EXPECT_NE(b.port.find_registered_talker_advertise(GROUP, 2), nullptr);
-    EXPECT_EQ(leaves, 0);
-    EXPECT_TRUE(b.port.peer_domain_registered());
+    EXPECT_EQ(b.port.find_registered_talker_advertise(GROUP, 2), nullptr);
+    EXPECT_EQ(leaves, 1);
+    EXPECT_FALSE(b.port.peer_domain_registered());
+    // On the wire at once, before any timer: a peer that has begun afresh registers all of ours from it.
+    statusbar::srp::msrp::MsrpParticipant fresh{
+        statusbar::srp::msrp::MsrpConfig{.max_talker_advertise = 64, .max_talker_failed = 32, .max_listeners = 64}, 0x5eed};
+    fresh.start(b.now);
+    for (auto const& p : b.port_out) {
+        fresh.receive_pdu(p, b.now);
+    }
+    EXPECT_NE(fresh.find_domain(statusbar::srp::msrp::SR_CLASS_A), nullptr);
+    EXPECT_NE(fresh.find_registered_talker_advertise(stream_id(2)), nullptr);
+    auto const* waiting = fresh.find_listener(stream_id(6));  // ours waits for the peer's Talker Advertise again
+    EXPECT_TRUE(waiting == nullptr || !waiting->registrar_is_registered());
     b.run(8);
     EXPECT_TRUE(b.port.registered_listener(stream_id(2)) == ListenerDeclaration::Ready);
-    EXPECT_NE(b.bridge.find_registered_talker_advertise(stream_id(2)), nullptr);
+    EXPECT_NE(b.port.find_registered_talker_advertise(GROUP, 2), nullptr);
+    EXPECT_TRUE(b.port.peer_domain_registered());
     auto const* listener = b.bridge.find_listener(stream_id(6));
-    EXPECT_TRUE(listener != nullptr && listener->registrar_is_registered());  // ours, never withdrawn
+    EXPECT_TRUE(listener != nullptr && listener->registrar_is_registered());  // ours, declared again with it
 }
 
 // A talker whose Advertise turns into a Talker Failed has not left: on_talker_leave comes once,
