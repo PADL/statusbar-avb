@@ -381,6 +381,15 @@ auto add_ptp_bridge_arg_specs(args::ArgumentSpecs& specs, Config& config) -> voi
         "Busy-spin refinement window before each wake in ns (0 = no busy-wait)",
         config.sampling.wake_refine_spin_ns,
         [&](int64_t v) -> void { config.sampling.wake_refine_spin_ns = v; });
+    // The spin gives the CPU up (sched_yield) at most once in this, never in its
+    // last 10 us. Under SCHED_FIFO/RR a yield can only hand the core to a
+    // realtime thread of the same priority on it, so a thread alone on an
+    // isolated core loses nothing with 0 and saves a system call per wake.
+    specs.add<int64_t>(
+        "ptp.spin_yield_interval_ns",
+        "Least time between two sched_yield()s of that spin in ns (0 = never yield)",
+        config.sampling.spin_yield_interval_ns,
+        [&](int64_t v) -> void { config.sampling.spin_yield_interval_ns = std::max<int64_t>(v, 0); });
     specs.add<uint64_t>(
         "ptp.holdover_drift_ppb",
         "How fast the worst-case error of the PHC link grows while the PHC cannot be read, in parts per "

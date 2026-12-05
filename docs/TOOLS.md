@@ -324,7 +324,10 @@ error grows while no Sync arrives, default 15000), `--fixed-error-ns=<ns>`
 to the bridge's worst-case error, default 0).
 
 `ptpclient-wake` takes the `--ptp.*` options every PTP-timed tool takes, among
-them `--ptp.spin_ns` (the busy-spin window before each wake) and
+them `--ptp.spin_ns` (the busy-spin window before each wake),
+`--ptp.spin_yield_interval_ns` (the least time between two `sched_yield()`s
+of that spin, 20 us by default; 0 never yields, which suits a realtime
+thread alone on an isolated core) and
 `--ptp.holdover_drift_ppb` (how fast the PHC link's worst-case error grows
 while the PHC cannot be read) and `--ptp.fixed_error_ns` (an error of this
 machine's hardware that no fit shows, added to that worst case: the PHC's

@@ -8,6 +8,7 @@
 #include "statusbar/status/status.hpp"
 #include "statusbar/test/test.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -779,6 +780,59 @@ TEST(ptp_bridge_raw, after_sampling_each_conversion_names_the_clock_it_returns)
     EXPECT_TRUE(std::abs(bridge.from_raw_ns(bridge.to_raw_ns(phc.phc_ns)) - phc.phc_ns) <= 2);
     EXPECT_TRUE(abs_ns(bridge.from_monotonic(bridge.to_monotonic(ptp(phc.phc_ns))) - ptp(phc.phc_ns)) <= 2);
     EXPECT_TRUE(bridge.to_monotonic(ptp(phc.phc_ns)) == bridge.raw_line().to_monotonic(raw(bridge.to_raw_ns(phc.phc_ns))));
+}
+
+//
+// Tests: the yields of the spin before a wake
+//
+
+namespace {
+
+/// The turns of a spin of @p spin_ns at which spin_to() gives the CPU up, one
+/// turn every @p step_ns from its start, @p interval_ns the least time between
+/// two yields. Made-up times: nothing reads a clock or waits.
+auto spin_yields(int64_t const spin_ns, int64_t const step_ns, int64_t const interval_ns) -> std::vector<int64_t>
+{
+    std::vector<int64_t> yields;
+    int64_t last_yield = 0;
+    for (int64_t now = 0; now < spin_ns; now += step_ns) {
+        if (spin_yields_now(
+                std::chrono::nanoseconds{now - last_yield},
+                std::chrono::nanoseconds{spin_ns - now},
+                std::chrono::nanoseconds{interval_ns})) {
+            yields.push_back(now);
+            last_yield = now;
+        }
+    }
+    return yields;
+}
+
+}  // namespace
+
+// The default 50 us spin window leaves about 45 us after the kernel wake. The
+// default interval gives that one yield, at the first turn past 20 us; the
+// next would fall in the last 10 us.
+TEST(ptp_bridge_spin, the_default_interval_yields_once_in_a_45_us_spin_about_20_us_in)
+{
+    auto const yields = spin_yields(45'000, 100, BridgeSamplingParams{}.spin_yield_interval_ns);
+    EXPECT_EQ(yields.size(), size_t{1});
+    EXPECT_EQ(yields.at(0), int64_t{20'100});
+}
+
+TEST(ptp_bridge_spin, an_interval_of_zero_never_yields)
+{
+    EXPECT_TRUE(spin_yields(45'000, 100, 0).empty());
+    EXPECT_TRUE(spin_yields(1'000'000, 100, 0).empty());
+    EXPECT_FALSE(spin_yields_now(1s, 1s, 0ns));
+}
+
+TEST(ptp_bridge_spin, no_yield_in_the_last_10_us_before_the_deadline)
+{
+    auto const yields = spin_yields(45'000, 100, 1'000);  // an interval that yields every 1 us
+    EXPECT_EQ(yields.size(), size_t{31});                 // every 1.1 us to 34.1 us, 10.9 us before the end
+    EXPECT_TRUE(std::ranges::all_of(yields, [](int64_t const at) { return 45'000 - at > 10'000; }));
+    EXPECT_FALSE(spin_yields_now(30us, 10us, 20us));
+    EXPECT_TRUE(spin_yields_now(30us, 10'001ns, 20us));
 }
 
 TEST_MAIN(statusbar_ptpclient, ptpclient_bridge_test)

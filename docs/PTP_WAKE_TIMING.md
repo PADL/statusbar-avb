@@ -33,6 +33,9 @@ Options:
                         PTP sync threshold in ns (default: 50000)
   --ptp.spin_ns=INTEGER Busy-spin window before each wake in ns (default: 50000,
                         0 = no busy-wait)
+  --ptp.spin_yield_interval_ns=INTEGER
+                        Least time between two sched_yield()s of that spin in ns
+                        (default: 20000, 0 = never yield)
   --ptp.holdover_drift_ppb=INTEGER
                         How fast the worst-case error of the PHC link grows while
                         the PHC cannot be read, in parts per billion (default: 15000)
@@ -330,8 +333,12 @@ deadline. `CLOCK_MONOTONIC` is for sleeping, never for timing.
 The guard is `wake_refine_spin_ns` (the spin window, 50 us by default) plus
 a slew term for what `CLOCK_MONOTONIC` could gain on RAW over the sleep. The
 spin reads RAW with the CPU's pause hint each turn. It gives the CPU up with
-`sched_yield()` at most once every 20 us and never in the last 10 us, since a
-yield is a system call that may come back late.
+`sched_yield()` at most once every `spin_yield_interval_ns` (20 us by
+default) and never in the last 10 us, since a yield is a system call that may
+come back late. With the default window that is one yield per wake. Under
+`SCHED_FIFO` or `SCHED_RR` a yield can only hand the core to a realtime thread
+of the same priority on it, so a timer thread alone on an isolated core gives
+up nothing with `--ptp.spin_yield_interval_ns=0` and saves that system call.
 
 `sleep_until_ptp()` can report the **spin headroom** of each wake through its
 third argument: what was left of the spin window when the kernel sleep

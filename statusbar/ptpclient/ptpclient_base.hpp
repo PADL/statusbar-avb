@@ -102,6 +102,13 @@ struct BridgeSamplingParams
     int64_t wake_refine_spin_ns = 50'000;   ///< Final spin refinement for sleep (50us, 0 to disable)
     int min_samples_for_healthy = 16;       ///< Minimum samples before declaring healthy
 
+    /// The least time between two sched_yield()s of the spin before a wake
+    /// (wake_refine_spin_ns), in nanoseconds; 0 for none. A yield is a system
+    /// call, and under SCHED_FIFO or SCHED_RR it can only hand the core to a
+    /// realtime thread of the same priority on that core: 0 suits a realtime
+    /// thread alone on an isolated core.
+    int64_t spin_yield_interval_ns = 20'000;
+
     /// How fast the PHC line may go wrong while the PHC cannot be read, in
     /// parts per billion, unless the fits themselves showed the rate moving
     /// more: the deployment's oscillator and temperature figure.
@@ -149,6 +156,11 @@ struct BridgeSamplingParams
     [[nodiscard]] auto with_wake_refine_spin_ns(int64_t ns) noexcept -> BridgeSamplingParams&
     {
         wake_refine_spin_ns = ns;
+        return *this;
+    }
+    [[nodiscard]] auto with_spin_yield_interval_ns(int64_t ns) noexcept -> BridgeSamplingParams&
+    {
+        spin_yield_interval_ns = ns;
         return *this;
     }
     [[nodiscard]] auto with_min_samples_for_healthy(int n) noexcept -> BridgeSamplingParams&

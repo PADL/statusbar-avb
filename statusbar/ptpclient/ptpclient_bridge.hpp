@@ -59,6 +59,22 @@ inline constexpr size_t BRACKET_CLASSES = BRACKET_CLASS_UPPER_NS.size() + 1;
     return index;
 }
 
+/// The last stretch of a spin to a wake in which it gives the CPU up no more:
+/// a sched_yield() may not come back for a while.
+inline constexpr realtime::Nanoseconds SPIN_NO_YIELD{10'000};
+
+/// Whether the spin to a wake gives the CPU up (sched_yield()) at this turn:
+/// more than @p interval since it last did, or since the spin began, and more
+/// than SPIN_NO_YIELD left to the deadline. An @p interval of zero or less
+/// never yields (BridgeSamplingParams::spin_yield_interval_ns).
+[[nodiscard]] constexpr auto spin_yields_now(
+    realtime::Nanoseconds const since_last_yield,
+    realtime::Nanoseconds const to_deadline,
+    realtime::Nanoseconds const interval) noexcept -> bool
+{
+    return interval > realtime::Nanoseconds::zero() && since_last_yield > interval && to_deadline > SPIN_NO_YIELD;
+}
+
 /// Diagnostic snapshot of the time-bridge sampler. Lets a consumer see WHY the
 /// bridge is (un)healthy: PHC-read bracket distribution (contention), how many
 /// samples were rejected for an over-long bracket, how many step/discontinuity
@@ -553,8 +569,9 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// @return the spin headroom the sleep left, nothing when it did not sleep
     [[nodiscard]] auto sleep_early(SleepPlan const& plan) const noexcept -> StatusValue<std::optional<realtime::Nanoseconds>>;
     /// Spin on CLOCK_MONOTONIC_RAW to @p raw_deadline, with a pause hint
-    /// each turn. It gives the CPU up (sched_yield) at most once in
-    /// SPIN_YIELD_INTERVAL, and not at all in the last SPIN_NO_YIELD.
+    /// each turn. It gives the CPU up (sched_yield) at most once in the
+    /// sampling parameters' spin_yield_interval_ns, never with 0, and not
+    /// at all in the last SPIN_NO_YIELD (spin_yields_now()).
     /// @return false when the bridge or the caller stopped first
     [[nodiscard]] auto spin_to(
         realtime::MonotonicRawClock::time_point raw_deadline, std::atomic<bool> const* keep_going) const noexcept -> bool;
@@ -567,9 +584,6 @@ class PtpTimeBridge : public PtpTimeBridgeBase
         std::atomic<bool> const* keep_going,
         std::optional<realtime::Nanoseconds> headroom,
         realtime::Nanoseconds* spin_headroom) noexcept -> StatusValue<WakeTimes>;
-
-    static constexpr realtime::Nanoseconds SPIN_YIELD_INTERVAL{20'000};
-    static constexpr realtime::Nanoseconds SPIN_NO_YIELD{10'000};
 
     /// The PHC half of a reading: record its bracket, reject an over-long
     /// one, else push (RAW midpoint, PHC) into the primary window.

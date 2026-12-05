@@ -544,14 +544,16 @@ auto PtpTimeBridge::spin_to(
 {
     // Precise finish: spin on CLOCK_MONOTONIC_RAW (a vDSO read) to the exact
     // RAW deadline, bailing on shutdown. A yield is a system call and may
-    // not come back for a while, so it is rationed and kept away from the
-    // deadline; every other turn is only the CPU's pause hint.
+    // not come back for a while, so it is rationed (spin_yield_interval_ns
+    // apart, none with 0) and kept away from the deadline; every other turn
+    // is only the CPU's pause hint.
+    realtime::Nanoseconds const yield_interval{params_.spin_yield_interval_ns};
     auto last_yield = realtime::read_monotonic_raw();
     for (auto now = last_yield; now < raw_deadline; now = realtime::read_monotonic_raw()) {
         if (!is_running_atomic() || told_to_stop(keep_going)) {
             return false;
         }
-        if (now - last_yield > SPIN_YIELD_INTERVAL && raw_deadline - now > SPIN_NO_YIELD) {
+        if (spin_yields_now(now - last_yield, raw_deadline - now, yield_interval)) {
             ::sched_yield();
             last_yield = now;
         } else {
