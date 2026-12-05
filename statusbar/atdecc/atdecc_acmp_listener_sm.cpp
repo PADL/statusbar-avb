@@ -63,8 +63,7 @@ void start_talker_exchange(
 }
 
 /// The status a CONNECT_RX_COMMAND is refused with before any talker exchange,
-/// or nullopt when it may proceed (to the talker, or to the idempotent answer
-/// for a sink already connected to the same talker).
+/// or nullopt when it goes on to the talker.
 [[nodiscard]] auto connect_rx_refusal(
     ListenerContext<> const& ctx, AcmpCommandResponse const& cmd, ListenerStreamInfo const* stream) -> std::optional<uint8_t>
 {
@@ -74,29 +73,17 @@ void start_talker_exchange(
     if (ctx.is_authorized && !ctx.is_authorized(cmd.controller_entity_id)) {
         return ACMP_STATUS_CONTROLLER_NOT_AUTHORIZED;
     }
-    // listenerIsConnected check (LISTENER_EXCLUSIVE) per IEEE 1722.1 Clause 8.2.3.4
+    // listenerIsConnected (IEEE 1722.1-2021 8.2.4.2.2) is TRUE only for a sink
+    // on another stream source: LISTENER_EXCLUSIVE. For the source the sink is
+    // already on it is FALSE, so that a controller restoring a connection whose
+    // talker went away and came back gets it (the clause's NOTE): such a
+    // command goes on to the talker like any other.
     bool const same_talker =
         stream->talker_entity_id == cmd.talker_entity_id && stream->talker_unique_id == cmd.talker_unique_id.get();
     if (stream->connected && !same_talker) {
         return ACMP_STATUS_LISTENER_EXCLUSIVE;
     }
     return std::nullopt;
-}
-
-/// Already connected to the SAME talker: this is a redundant CONNECT_RX (e.g.
-/// a controller re-asserting an existing connection). Respond SUCCESS straight
-/// from the stored stream state and do NOT re-run the handshake — re-sending
-/// CONNECT_TX would make the talker re-process the connection and needlessly
-/// churn its MSRP reservation / Listener-Ready state for a stream that is
-/// already up, briefly disrupting live audio. True idempotency: confirm the
-/// existing connection.
-void answer_already_connected(ListenerContext<>& ctx, AcmpCommandResponse const& cmd, ListenerStreamInfo const& stream)
-{
-    ctx.response = cmd;
-    ctx.response.stream_id = stream.stream_id;
-    ctx.response.stream_dest_mac = stream.stream_dest_mac;
-    ctx.response.connection_count = 1;
-    finish_response(ctx, ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, ACMP_STATUS_SUCCESS);
 }
 
 /// The CONNECT_TX_COMMAND relayed to the talker for cmd.
@@ -167,10 +154,12 @@ void send_connect_tx(ListenerContext<>& ctx, sm::TimePoint const event_time)
         answer_now(ctx, ctx.rcvd_cmd_resp, ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, *refusal);
         return;
     }
-    if (stream->connected) {
-        answer_already_connected(ctx, ctx.rcvd_cmd_resp, *stream);
-        return;
-    }
+    // A sink already on this source asks the talker again too (Figure 8-3,
+    // CONNECT RX COMMAND): the talker may have lost the connection the sink
+    // still holds. The sink stays connected meanwhile. CONNECT TX RESPONSE
+    // runs connectListener only on SUCCESS, which leaves an unchanged stream
+    // as it is; a refusal or CONNECT TX TIMEOUT clears only the pending
+    // exchange, so the connection stays as it was.
     start_talker_exchange(ctx, ctx.rcvd_cmd_resp, make_connect_tx(ctx, ctx.rcvd_cmd_resp), event_time);
 }
 

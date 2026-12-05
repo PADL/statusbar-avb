@@ -498,6 +498,64 @@ TEST(nanoavb_acmp_listener, connect_rx_response_success)
     EXPECT_TRUE(listener.is_connected(0));
 }
 
+// IEEE 1722.1-2021 8.2.4.2.2 and Figure 8-3: a CONNECT_RX_COMMAND for the
+// source a sink is already on is asked of the talker. Its SUCCESS with the same
+// stream hands the application that stream again (which keeps one declaration
+// and one membership for it) and never a disconnect; a refusal hands it
+// nothing, and the sink stays connected throughout.
+TEST(nanoavb_acmp_listener, a_connect_for_the_source_a_sink_is_on_is_asked_of_the_talker_and_never_disconnects)
+{
+    auto talker_id = make_entity_id(0x01);
+    auto listener_id = make_entity_id(0x02);
+
+    std::vector<AcmpCommandResponse> commands;
+    AcmpListenerCallbacks callbacks;
+    callbacks.tx_command = [&](AcmpCommandResponse const& cmd) {
+        commands.push_back(cmd);
+        return true;
+    };
+    callbacks.tx_response = [](AcmpCommandResponse const&) { return true; };
+    NanoAvbAcmpListener listener{listener_id, callbacks};
+    std::vector<Eui64> handed_streams;
+    size_t disconnects = 0;
+    listener.set_connection_callbacks(
+        [&](uint16_t, Eui64 const& stream_id, Eui48, statusbar::sm::TimePoint) { handed_streams.push_back(stream_id); },
+        [&](uint16_t, statusbar::sm::TimePoint) { ++disconnects; });
+    listener.start();
+    auto const now = statusbar::sm::TimePoint{};
+
+    // The talker's answer to the last CONNECT_TX_COMMAND the sink sent.
+    auto const talker_answers = [&](uint8_t const status) {
+        if (commands.empty()) {
+            return false;
+        }
+        AcmpCommandResponse resp = commands.back();
+        resp.set_message_type(ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+        resp.set_status(status);
+        resp.stream_id = make_stream_id(talker_id, 0);
+        resp.stream_dest_mac = Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x01};
+        resp.stream_vlan_id = 2;
+        return listener.receive_talker_response(resp, now);
+    };
+
+    (void)listener.receive_controller_command(make_connect_rx_command(talker_id, 0, listener_id, 0, 1), now);
+    EXPECT_TRUE(talker_answers(ACMP_STATUS_SUCCESS));
+
+    (void)listener.receive_controller_command(make_connect_rx_command(talker_id, 0, listener_id, 0, 2), now);
+    EXPECT_EQ(commands.size(), size_t{2});  // asked of the talker again
+    EXPECT_EQ(commands.back().message_type(), ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
+    EXPECT_TRUE(listener.is_connected(0));  // connected while the talker is asked
+    EXPECT_TRUE(talker_answers(ACMP_STATUS_SUCCESS));
+
+    (void)listener.receive_controller_command(make_connect_rx_command(talker_id, 0, listener_id, 0, 3), now);
+    EXPECT_TRUE(talker_answers(ACMP_STATUS_TALKER_NO_BANDWIDTH));
+
+    EXPECT_EQ(handed_streams.size(), size_t{2});  // the connect and its SUCCESS repeat, not the refusal
+    EXPECT_TRUE(handed_streams.size() == 2 && handed_streams[1] == handed_streams[0]);
+    EXPECT_EQ(disconnects, size_t{0});
+    EXPECT_TRUE(listener.is_connected(0));
+}
+
 // Fast connect (kit phase 5b, IEEE 1722.1 Clause 8.2.2.1.1): the listener
 // originates the connection to a remembered talker with itself as the
 // controller — no external controller in the loop.

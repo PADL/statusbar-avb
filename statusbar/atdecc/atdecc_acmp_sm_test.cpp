@@ -461,6 +461,14 @@ TEST(talker_sm, connect_idempotent)
     // Should only have one connection
     auto* stream = ctx.get_stream(0);
     EXPECT_EQ(stream->connection_count(), 1U);
+
+    // connectTalker (IEEE 1722.1-2021 8.2.5.2.2) adds a listener only when it
+    // is not in connected_listeners yet: the repeat, which a listener asked
+    // again for the source it is on sends, reports the count as it was and
+    // the same stream.
+    EXPECT_EQ(sent_responses[1].connection_count.get(), uint16_t{1});
+    EXPECT_TRUE(sent_responses[1].stream_id == sent_responses[0].stream_id);
+    EXPECT_TRUE(sent_responses[1].stream_dest_mac == sent_responses[0].stream_dest_mac);
 }
 
 TEST(talker_sm, disconnect_success)
@@ -1108,56 +1116,182 @@ TEST(listener_sm, disconnect_rx_wrong_talker_rejected)
     EXPECT_TRUE(ctx.has_pending);
 }
 
-TEST(listener_sm, connect_same_talker_idempotent)
+// A sink connected to TALKER_ID's stream source 0, with what it sends
+// recorded: where each test of a CONNECT_RX_COMMAND for the source the sink is
+// already on starts.
+struct ConnectedSink
 {
-    ListenerContext ctx(4);
-    ctx.my_id = LISTENER_ID;
+    static inline Eui64 const OLD_STREAM{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    static inline Eui48 const OLD_MAC{0x91, 0xe0, 0xf0, 0x00, 0x12, 0x34};
+    static constexpr uint16_t OLD_VLAN = 2;
+    static constexpr uint16_t SEQUENCE = 7;
 
-    // Pre-connect stream 0 to TALKER_ID with concrete stream params.
-    auto* stream = ctx.get_stream(0);
-    stream->connected = true;
-    stream->talker_entity_id = TALKER_ID;
-    stream->talker_unique_id = 0;
-    stream->stream_id = Eui64{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
-    stream->stream_dest_mac = Eui48{0x91, 0xe0, 0xf0, 0x00, 0x12, 0x34};
-
-    std::vector<AcmpCommandResponse> sent_commands;
-    ctx.tx_command = [&](AcmpCommandResponse const& cmd) {
-        sent_commands.push_back(cmd);
-        return true;
-    };
-    std::vector<AcmpCommandResponse> sent_responses;
-    ctx.tx_response = [&](AcmpCommandResponse const& resp) {
-        sent_responses.push_back(resp);
-        return true;
-    };
-
-    // Re-CONNECT_RX from the SAME talker (a controller re-asserting an existing
-    // connection) must be idempotent: confirm SUCCESS straight away, do NOT re-run
-    // the handshake (no CONNECT_TX to the talker, no pending state) — re-handshaking
-    // would churn the talker's MSRP reservation for a live stream.
-    ctx.rcvd_cmd_resp = {};
-    ctx.rcvd_cmd_resp.init_command(ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);
-    ctx.rcvd_cmd_resp.listener_entity_id = LISTENER_ID;
-    ctx.rcvd_cmd_resp.talker_entity_id = TALKER_ID;
-    ctx.rcvd_cmd_resp.listener_unique_id = 0;
-    ctx.rcvd_cmd_resp.talker_unique_id = 0;
-
+    ListenerContext<> ctx{4};
     AcmpListenerStateMachine<> sm;
-    sm.handle_event(ctx, ListenerEvent::UCT, test_time(0));
-    sm.handle_event(ctx, ListenerEvent::RcvdConnectRx, test_time(0));
+    std::vector<AcmpCommandResponse> commands;
+    std::vector<AcmpCommandResponse> responses;
 
-    // No re-handshake: nothing sent to the talker, no pending.
-    EXPECT_TRUE(sent_commands.empty());
-    EXPECT_FALSE(ctx.has_pending);
-    EXPECT_TRUE(stream->connected);  // still connected
+    ConnectedSink()
+    {
+        ctx.my_id = LISTENER_ID;
+        auto* stream = ctx.get_stream(0);
+        stream->connected = true;
+        stream->talker_entity_id = TALKER_ID;
+        stream->talker_unique_id = 0;
+        stream->stream_id = OLD_STREAM;
+        stream->stream_dest_mac = OLD_MAC;
+        stream->stream_vlan_id = OLD_VLAN;
+        ctx.tx_command = [this](AcmpCommandResponse const& cmd) {
+            commands.push_back(cmd);
+            return true;
+        };
+        ctx.tx_response = [this](AcmpCommandResponse const& resp) {
+            responses.push_back(resp);
+            return true;
+        };
+        sm.handle_event(ctx, ListenerEvent::UCT, test_time(0));
+    }
+    ConnectedSink(ConnectedSink const&) = delete;
+    auto operator=(ConnectedSink const&) -> ConnectedSink& = delete;
 
-    // Immediate idempotent SUCCESS response carrying the existing stream params.
-    EXPECT_EQ(sent_responses.size(), 1U);
-    EXPECT_EQ(sent_responses[0].message_type(), ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE);
-    EXPECT_EQ(sent_responses[0].status(), ACMP_STATUS_SUCCESS);
-    EXPECT_EQ(sent_responses[0].stream_id, stream->stream_id);
-    EXPECT_EQ(sent_responses[0].stream_dest_mac, stream->stream_dest_mac);
+    /// A controller's CONNECT_RX_COMMAND for the source the sink is on.
+    void connect_again(int const ms)
+    {
+        ctx.rcvd_cmd_resp = {};
+        ctx.rcvd_cmd_resp.init_command(ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);
+        ctx.rcvd_cmd_resp.controller_entity_id = CONTROLLER_ID;
+        ctx.rcvd_cmd_resp.listener_entity_id = LISTENER_ID;
+        ctx.rcvd_cmd_resp.talker_entity_id = TALKER_ID;
+        ctx.rcvd_cmd_resp.listener_unique_id = 0;
+        ctx.rcvd_cmd_resp.talker_unique_id = 0;
+        ctx.rcvd_cmd_resp.sequence_id = SEQUENCE;
+        sm.handle_event(ctx, ListenerEvent::RcvdConnectRx, test_time(ms));
+    }
+
+    /// The talker's CONNECT_TX_RESPONSE to the sink's command.
+    void talker_answers(uint8_t const status, Eui64 const& stream_id, Eui48 const& mac, uint16_t const vlan, int const ms)
+    {
+        ctx.rcvd_cmd_resp = {};
+        ctx.rcvd_cmd_resp.init_response(ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE, status);
+        ctx.rcvd_cmd_resp.controller_entity_id = CONTROLLER_ID;
+        ctx.rcvd_cmd_resp.listener_entity_id = LISTENER_ID;
+        ctx.rcvd_cmd_resp.talker_entity_id = TALKER_ID;
+        ctx.rcvd_cmd_resp.listener_unique_id = 0;
+        ctx.rcvd_cmd_resp.talker_unique_id = 0;
+        ctx.rcvd_cmd_resp.sequence_id = SEQUENCE;
+        ctx.rcvd_cmd_resp.stream_id = stream_id;
+        ctx.rcvd_cmd_resp.stream_dest_mac = mac;
+        ctx.rcvd_cmd_resp.stream_vlan_id = vlan;
+        ctx.rcvd_cmd_resp.connection_count = 1;
+        sm.handle_event(ctx, ListenerEvent::RcvdConnectTxResp, test_time(ms));
+    }
+
+    /// Whether the sink holds the connection it started with, field for field.
+    [[nodiscard]] auto holds_the_old_connection() -> bool
+    {
+        auto const* stream = ctx.get_stream(0);
+        return stream->connected && stream->talker_entity_id == TALKER_ID && stream->talker_unique_id == 0 &&
+            stream->stream_id == OLD_STREAM && stream->stream_dest_mac == OLD_MAC && stream->stream_vlan_id == OLD_VLAN;
+    }
+};
+
+// IEEE 1722.1-2021 8.2.4.2.2: listenerIsConnected is FALSE for the source the
+// sink is already on, so Figure 8-3's CONNECT RX COMMAND sends that talker a
+// CONNECT_TX_COMMAND like any other. A talker that went away and came back has
+// lost the connection the sink still holds, and only this restores it (the
+// clause's NOTE). The sink stays connected while the talker is asked.
+TEST(listener_sm, a_connect_for_the_source_the_sink_is_on_is_asked_of_the_talker)
+{
+    ConnectedSink sink;
+    sink.connect_again(0);
+
+    EXPECT_EQ(sink.commands.size(), 1U);
+    EXPECT_EQ(sink.commands[0].message_type(), ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
+    EXPECT_TRUE(sink.commands[0].talker_entity_id == TALKER_ID);
+    EXPECT_TRUE(sink.commands[0].listener_entity_id == LISTENER_ID);
+    EXPECT_EQ(sink.commands[0].talker_unique_id.get(), uint16_t{0});
+    EXPECT_EQ(sink.commands[0].listener_unique_id.get(), uint16_t{0});
+    EXPECT_TRUE(sink.responses.empty());  // the controller hears after the talker
+    EXPECT_TRUE(sink.ctx.has_pending);
+    EXPECT_TRUE(sink.holds_the_old_connection());
+}
+
+// connectListener (8.2.4.2.6) takes the talker's SUCCESS: the same stream ID,
+// address and VLAN again leave the sink exactly as it was, and the controller
+// hears SUCCESS with them under its own sequence_id.
+TEST(listener_sm, the_talkers_success_with_the_same_stream_leaves_the_sink_as_it_was)
+{
+    ConnectedSink sink;
+    sink.connect_again(0);
+    sink.talker_answers(ACMP_STATUS_SUCCESS, ConnectedSink::OLD_STREAM, ConnectedSink::OLD_MAC, ConnectedSink::OLD_VLAN, 10);
+
+    EXPECT_EQ(sink.responses.size(), 1U);
+    EXPECT_EQ(sink.responses[0].message_type(), ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE);
+    EXPECT_EQ(sink.responses[0].status(), ACMP_STATUS_SUCCESS);
+    EXPECT_EQ(sink.responses[0].sequence_id.get(), ConnectedSink::SEQUENCE);
+    EXPECT_TRUE(sink.responses[0].stream_id == ConnectedSink::OLD_STREAM);
+    EXPECT_TRUE(sink.responses[0].stream_dest_mac == ConnectedSink::OLD_MAC);
+    EXPECT_TRUE(sink.holds_the_old_connection());
+    EXPECT_FALSE(sink.ctx.has_pending);
+}
+
+// A talker that restarted may answer with another stream: a new MAAP address,
+// another stream ID or VLAN. connectListener sets the sink to what the talker
+// says.
+TEST(listener_sm, a_talker_answering_with_another_stream_moves_the_sink_to_it)
+{
+    Eui64 const new_stream{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x01};
+    Eui48 const new_mac{0x91, 0xe0, 0xf0, 0x00, 0x56, 0x78};
+    ConnectedSink sink;
+    sink.connect_again(0);
+    sink.talker_answers(ACMP_STATUS_SUCCESS, new_stream, new_mac, 3, 10);
+
+    auto const* stream = sink.ctx.get_stream(0);
+    EXPECT_TRUE(stream->connected);
+    EXPECT_TRUE(stream->stream_id == new_stream);
+    EXPECT_TRUE(stream->stream_dest_mac == new_mac);
+    EXPECT_EQ(stream->stream_vlan_id, uint16_t{3});
+    EXPECT_EQ(sink.responses.size(), 1U);
+    EXPECT_EQ(sink.responses[0].status(), ACMP_STATUS_SUCCESS);
+    EXPECT_TRUE(sink.responses[0].stream_id == new_stream);
+    EXPECT_TRUE(sink.responses[0].stream_dest_mac == new_mac);
+}
+
+// Figure 8-3, CONNECT TX RESPONSE: a refusal is relayed with the talker's
+// status, and connectListener does not run, so the sink keeps the connection
+// it had; only the exchange ends.
+TEST(listener_sm, a_refused_connect_for_the_source_the_sink_is_on_keeps_the_connection)
+{
+    ConnectedSink sink;
+    sink.connect_again(0);
+    sink.talker_answers(ACMP_STATUS_TALKER_NO_BANDWIDTH, Eui64{}, Eui48{}, 0, 10);
+
+    EXPECT_EQ(sink.responses.size(), 1U);
+    EXPECT_EQ(sink.responses[0].message_type(), ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE);
+    EXPECT_EQ(sink.responses[0].status(), ACMP_STATUS_TALKER_NO_BANDWIDTH);
+    EXPECT_TRUE(sink.holds_the_old_connection());
+    EXPECT_FALSE(sink.ctx.has_pending);
+}
+
+// Figure 8-3, CONNECT TX TIMEOUT: one retry, then LISTENER_TALKER_TIMEOUT with
+// only pending_connection cleared, so the sink keeps its connection. The
+// machine is back in Waiting and takes the next command.
+TEST(listener_sm, a_connect_for_the_source_the_sink_is_on_that_times_out_keeps_the_connection)
+{
+    ConnectedSink sink;
+    sink.connect_again(0);
+    sink.sm.handle_event(sink.ctx, ListenerEvent::TxTimeout, test_time(2000));
+    sink.sm.handle_event(sink.ctx, ListenerEvent::TxTimeout, test_time(4000));
+
+    EXPECT_EQ(sink.commands.size(), 2U);  // the CONNECT_TX_COMMAND and its retry
+    EXPECT_EQ(sink.responses.size(), 1U);
+    EXPECT_EQ(sink.responses[0].status(), ACMP_STATUS_LISTENER_TALKER_TIMEOUT);
+    EXPECT_TRUE(sink.holds_the_old_connection());
+    EXPECT_FALSE(sink.ctx.has_pending);
+    EXPECT_EQ(sink.sm.current_state(), ListenerState::Waiting);
+
+    sink.connect_again(5000);  // not wedged: the next command reaches the talker
+    EXPECT_EQ(sink.commands.size(), 3U);
 }
 
 TEST(listener_sm, connect_receives_response)

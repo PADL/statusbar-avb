@@ -221,8 +221,8 @@ consteval void add_waiting(Table& t)
     // From WAITING state - either dispatch a new command to its action state, or
     // handle an async talker response / timeout for a command already in flight.
     // The listener waits for CONNECT_TX / DISCONNECT_TX responses HERE rather than
-    // in a distinct *Resp state: a command that finishes synchronously (an error,
-    // or an idempotent already-connected hit) clears pending and returns to Waiting
+    // in a distinct *Resp state: a command that finishes synchronously (one
+    // refused before any talker exchange) clears pending and returns to Waiting
     // ready for the next command -- so it can never park in a response-wait state
     // with nothing pending, which had no timeout to escape and dropped every
     // subsequent command (the listener wedge).
