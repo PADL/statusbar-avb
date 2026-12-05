@@ -428,6 +428,9 @@ class AvbEntityHost
     void wire_gptp_callbacks();
     void wire_mvrp_callbacks();
     void wire_srp_callbacks();  ///< MSRP talker/listener SM drive + the talker-listener bridge (uses the hooks)
+    void wire_msrp_talker_callbacks();
+    void wire_talker_listener_bridge();  ///< MSRP Listener Ready on our talker streams -> talker SM + the hook
+    void wire_msrp_listener_callbacks();
     void wire_engine_callbacks();
 
     logging::LogChannel<256> ctl_log_channel_{logging::lit("ctl")};

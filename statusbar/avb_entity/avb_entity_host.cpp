@@ -680,7 +680,14 @@ void AvbEntityHost::wire_mvrp_callbacks()
 }
 
 void AvbEntityHost::wire_srp_callbacks()
-{  // NOLINT(statusbar-block-statements) the SRP callback wiring, one install per hook; pre-dates the gate
+{
+    wire_msrp_talker_callbacks();
+    wire_talker_listener_bridge();
+    wire_msrp_listener_callbacks();
+}
+
+void AvbEntityHost::wire_msrp_talker_callbacks()
+{
     msrp_talker_ctx_.callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     msrp_talker_ctx_.callbacks.msrp_talker_advertise = [this](auto& /*ctx*/, TimePoint time) -> void {
         // Declare our SR class domain(s) before advertising streams so the bridge
@@ -704,7 +711,10 @@ void AvbEntityHost::wire_srp_callbacks()
         }
     };
     msrp_talker_ctx_.callbacks.mark_idle = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
+}
 
+void AvbEntityHost::wire_talker_listener_bridge()
+{
     components_.msrp_handler.set_on_talker_listener([this](
                                                         nanoavb::StreamId const& stream_id, bool const ready, TimePoint const now) {
         msrp_talker_.handle_event(
@@ -732,7 +742,10 @@ void AvbEntityHost::wire_srp_callbacks()
             on_listener_ready_(stream_id, ready);
         }
     });
+}
 
+void AvbEntityHost::wire_msrp_listener_callbacks()
+{
     msrp_listener_ctx_.callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     msrp_listener_ctx_.callbacks.msrp_listener_ready = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     msrp_listener_ctx_.callbacks.mark_ready = [this](auto& /*ctx*/, TimePoint time) -> void {
