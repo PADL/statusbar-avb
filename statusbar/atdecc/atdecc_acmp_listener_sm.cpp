@@ -137,6 +137,16 @@ void start_talker_exchange(
     return tx_cmd;
 }
 
+/// disconnectListener (IEEE 1722.1-2021 8.2.4.2.7): the sink's fields go back
+/// to zero, and whoever holds its SRP registration is told so it can end it.
+void disconnect_listener(ListenerContext<>& ctx, ListenerStreamInfo& stream, uint16_t const unique_id)
+{
+    stream.reset();
+    if (ctx.on_disconnect_listener) {
+        ctx.on_disconnect_listener(unique_id);
+    }
+}
+
 }  // namespace
 
 void send_connect_tx(ListenerContext<>& ctx, sm::TimePoint const event_time)
@@ -180,7 +190,7 @@ void send_disconnect_tx(ListenerContext<>& ctx, sm::TimePoint const event_time)
     // 1722.1-2021 Figure 8-3, DISCONNECT RX COMMAND; 8.2.4.2.7): the sink is
     // free from here whatever the talker answers, or if it never does. Waiting
     // for the talker's SUCCESS left a sink connected to a dead talker for good.
-    stream->reset();
+    disconnect_listener(ctx, *stream, ctx.rcvd_cmd_resp.listener_unique_id.get());
     start_talker_exchange(ctx, ctx.rcvd_cmd_resp, tx_cmd, event_time);
 }
 

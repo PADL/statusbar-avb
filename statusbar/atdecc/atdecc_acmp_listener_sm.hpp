@@ -103,6 +103,12 @@ struct ListenerContext
     /// to issue ACMP commands. If not set, all controllers are authorized.
     statusbar::sg14::inplace_function<bool(ieee::Eui64 const& controller_entity_id), 64> is_authorized;
 
+    /// disconnectListener (IEEE 1722.1-2021 8.2.4.2.7): told the unique ID of
+    /// each sink the machine frees, as it frees it. DISCONNECT RX COMMAND
+    /// frees the sink before the DISCONNECT_TX_COMMAND goes out (Figure 8-3),
+    /// so this is told once, whatever the talker answers or if it never does.
+    statusbar::sg14::inplace_function<void(uint16_t unique_id), 64> on_disconnect_listener{};
+
     // Stream management
 
     /// Get max streams capacity

@@ -1548,6 +1548,7 @@ struct ConnectedListener
     ListenerContext<> ctx{4};
     std::vector<AcmpCommandResponse> sent_commands;
     std::vector<AcmpCommandResponse> sent_responses;
+    std::vector<uint16_t> freed;  ///< what disconnectListener told, in order
     AcmpListenerStateMachine<> sm;
 
     ConnectedListener()
@@ -1567,6 +1568,7 @@ struct ConnectedListener
             sent_responses.push_back(r);
             return true;
         };
+        ctx.on_disconnect_listener = [this](uint16_t const unique_id) { freed.push_back(unique_id); };
         sm.handle_event(ctx, ListenerEvent::UCT, test_time(0));
     }
 
@@ -1604,6 +1606,7 @@ TEST(listener_sm, disconnect_frees_the_sink_before_the_talker_answers_and_retrie
     EXPECT_TRUE(l.ctx.get_stream(0)->talker_entity_id == Eui64{});
     EXPECT_TRUE(l.ctx.has_pending);
     EXPECT_TRUE(l.sent_responses.empty());
+    EXPECT_TRUE(l.freed == std::vector<uint16_t>{0});  // disconnectListener told, before the talker answers
 
     // First timeout: the same DISCONNECT_TX again (txCommand(..., TRUE)), no
     // answer to the controller yet.
@@ -1625,6 +1628,7 @@ TEST(listener_sm, disconnect_frees_the_sink_before_the_talker_answers_and_retrie
     EXPECT_EQ(l.sent_responses[0].sequence_id.get(), 42);
     EXPECT_FALSE(l.ctx.has_pending);
     EXPECT_FALSE(l.ctx.get_stream(0)->connected);
+    EXPECT_TRUE(l.freed == std::vector<uint16_t>{0});  // once: the timeout frees nothing more
 }
 
 // Figure 8-3 DISCONNECT TX RESPONSE: the talker's status is relayed as it
@@ -1648,6 +1652,7 @@ TEST(listener_sm, disconnect_relays_the_talker_status_with_the_sink_already_free
     EXPECT_EQ(l.sent_responses[0].sequence_id.get(), 7);
     EXPECT_FALSE(l.ctx.has_pending);
     EXPECT_FALSE(l.ctx.get_stream(0)->connected);
+    EXPECT_TRUE(l.freed == std::vector<uint16_t>{0});  // once, at the command: the refusal frees nothing more
 
     // The freed sink answers a new disconnect NOT_CONNECTED (Table 8-3), with
     // no talker exchange: it is free for a new connect.
@@ -1656,6 +1661,7 @@ TEST(listener_sm, disconnect_relays_the_talker_status_with_the_sink_already_free
     EXPECT_EQ(l.sent_responses[1].status(), ACMP_STATUS_NOT_CONNECTED);
     EXPECT_EQ(l.sent_commands.size(), 1U);
     EXPECT_FALSE(l.ctx.has_pending);
+    EXPECT_TRUE(l.freed == std::vector<uint16_t>{0});
 }
 
 TEST(listener_sm, get_rx_state)

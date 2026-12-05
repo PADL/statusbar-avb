@@ -132,16 +132,23 @@ void NanoAvbAcmpListener::wire_listener_callbacks()
                     callbacks_.on_connect(
                         resp.listener_unique_id.get(), stream->stream_id, stream->stream_dest_mac, last_event_time_);
                 }
-            } else if (resp.message_type() == ACMP_MESSAGE_TYPE_DISCONNECT_RX_RESPONSE) {
-                if (callbacks_.on_disconnect) {
-                    callbacks_.on_disconnect(resp.listener_unique_id.get(), last_event_time_);
-                }
             }
         }
         if (callbacks_.tx_response) {
             return callbacks_.tx_response(resp);
         }
         return false;
+    };
+
+    // A freed sink is told as the machine frees it, once: at the
+    // DISCONNECT_RX_COMMAND, whatever the talker then answers (IEEE
+    // 1722.1-2021 Figure 8-3, DISCONNECT RX COMMAND; 8.2.4.2.7). Telling it
+    // only on a SUCCESS DISCONNECT_RX_RESPONSE left the SRP registration and
+    // the group membership standing after a refusal or a timeout.
+    ctx_.on_disconnect_listener = [this](uint16_t const unique_id) {
+        if (callbacks_.on_disconnect) {
+            callbacks_.on_disconnect(unique_id, last_event_time_);
+        }
     };
 }
 

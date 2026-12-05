@@ -24,11 +24,13 @@
 #include "statusbar/avtp/avtp_stream_common.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
+#include "statusbar/nanoavb/nanoavb_acmp.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -284,6 +286,136 @@ TEST(listener_connection, the_same_stream_connected_twice_is_withdrawn_by_one_di
     auto const gone = srp_state_of(donor->components(), STREAM_1);
     EXPECT_TRUE(gone.has_value() && *gone == nanoavb::ListenerReservationState::Idle);
     EXPECT_FALSE(ls.slot_for(0)->connection.stream_id.is_set());
+}
+
+namespace {
+
+constexpr ieee::Eui64 SINK_ENTITY{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0A};
+constexpr ieee::Eui64 TALKER_ENTITY{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0B};
+constexpr ieee::Eui64 CONTROLLER_ENTITY{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+
+/// An IEEE 1722.1 listener sink wired to the stream inputs as the kit wires it
+/// (on_connect attaches the input, on_disconnect releases it), connected to
+/// STREAM_1 on GROUP, with what it sends and each release recorded.
+struct WiredSink
+{
+    std::unique_ptr<AvbEntityToneGenerator> donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    nanoavb::NanoAvbAcmpListener listener{SINK_ENTITY, nanoavb::AcmpListenerCallbacks{}, 1};
+    std::vector<atdecc::AcmpCommandResponse> commands;
+    size_t releases = 0;
+    sm::TimePoint now{std::chrono::seconds{10}};
+
+    WiredSink()
+    {
+        EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+        listener.set_senders(
+            [this](atdecc::AcmpCommandResponse const& cmd) {
+                commands.push_back(cmd);
+                return true;
+            },
+            [](atdecc::AcmpCommandResponse const&) { return true; });
+        listener.set_connection_callbacks(
+            [this](uint16_t const index, ieee::Eui64 const& stream_id, ieee::Eui48 const dest, sm::TimePoint const at) {
+                ls.on_listener_connected(index, stream_id, dest, at);
+            },
+            [this](uint16_t const index, sm::TimePoint const at) {
+                ++releases;
+                ls.on_listener_disconnected(index, at, StreamInputLoss::released);
+            });
+        listener.start();
+        controller_sends(atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);
+        talker_answers(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE, atdecc::ACMP_STATUS_SUCCESS);
+    }
+    WiredSink(WiredSink const&) = delete;
+    auto operator=(WiredSink const&) -> WiredSink& = delete;
+
+    void controller_sends(uint8_t const type)
+    {
+        atdecc::AcmpCommandResponse cmd{};
+        cmd.init_command(type);
+        cmd.controller_entity_id = CONTROLLER_ENTITY;
+        cmd.talker_entity_id = TALKER_ENTITY;
+        cmd.listener_entity_id = SINK_ENTITY;
+        cmd.sequence_id = static_cast<uint16_t>(commands.size() + 1);
+        (void)listener.receive_controller_command(cmd, now);
+    }
+
+    /// The talker's @p type response with @p status to the last command the sink sent it.
+    void talker_answers(uint8_t const type, uint8_t const status)
+    {
+        if (commands.empty()) {
+            return;
+        }
+        auto resp = commands.back();
+        resp.set_message_type(type);
+        resp.set_status(status);
+        resp.stream_id = STREAM_1;
+        resp.stream_dest_mac = GROUP;
+        resp.stream_vlan_id = 2;
+        (void)listener.receive_talker_response(resp, now);
+    }
+
+    /// Whether the input still declares STREAM_1 to MSRP.
+    [[nodiscard]] auto declared() -> bool
+    {
+        auto const state = srp_state_of(donor->components(), STREAM_1);
+        return state.has_value() && *state != nanoavb::ListenerReservationState::Idle;
+    }
+    /// Whether the input still holds a connection: a stream, or a group joined for it.
+    [[nodiscard]] auto held() -> bool
+    {
+        auto const& connection = ls.slot_for(0)->connection;
+        return connection.stream_id.is_set() || connection.group.has_value();
+    }
+};
+
+}  // namespace
+
+// IEEE 1722.1-2021 Figure 8-3, DISCONNECT RX COMMAND: disconnectListener
+// (8.2.4.2.7) frees the sink before the DISCONNECT_TX_COMMAND goes out, so
+// the input is released then, once, however the talker answers. Here it
+// refuses.
+TEST(listener_connection, a_disconnect_the_talker_refuses_releases_the_input_once)
+{
+    WiredSink sink;
+    EXPECT_TRUE(sink.declared());
+    EXPECT_TRUE(sink.held());
+    sink.controller_sends(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND);
+    EXPECT_EQ(sink.releases, size_t{1});  // at the command, before the talker answers
+    EXPECT_FALSE(sink.declared());
+    EXPECT_FALSE(sink.held());
+    sink.talker_answers(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_TX_RESPONSE, atdecc::ACMP_STATUS_TALKER_MISBEHAVING);
+    EXPECT_EQ(sink.releases, size_t{1});
+    EXPECT_FALSE(sink.listener.is_connected(0));
+}
+
+// The same when the talker never answers: the DISCONNECT_TX_COMMAND and its
+// retry time out, 200 ms each (Table 8-1, Figure 8-3 DISCONNECT TX TIMEOUT).
+TEST(listener_connection, a_disconnect_the_talker_never_answers_releases_the_input_once)
+{
+    WiredSink sink;
+    sink.controller_sends(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND);
+    sink.listener.tick(sink.now + std::chrono::milliseconds{300});
+    sink.listener.tick(sink.now + std::chrono::milliseconds{600});
+    EXPECT_EQ(sink.commands.size(), size_t{3});  // the connect, the disconnect and its retry
+    EXPECT_FALSE(sink.listener.has_pending());
+    EXPECT_EQ(sink.releases, size_t{1});
+    EXPECT_FALSE(sink.declared());
+    EXPECT_FALSE(sink.held());
+}
+
+// And when it accepts: one release, not one at the command and another at
+// the answer.
+TEST(listener_connection, a_disconnect_the_talker_accepts_releases_the_input_once)
+{
+    WiredSink sink;
+    sink.controller_sends(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND);
+    sink.talker_answers(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_TX_RESPONSE, atdecc::ACMP_STATUS_SUCCESS);
+    EXPECT_EQ(sink.releases, size_t{1});
+    EXPECT_FALSE(sink.declared());
+    EXPECT_FALSE(sink.held());
 }
 
 // A stream index with no RX slot is not one of our inputs: nothing is

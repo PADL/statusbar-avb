@@ -84,8 +84,11 @@ struct AcmpListenerCallbacks
     statusbar::sg14::inplace_function<void(uint16_t stream_index, Eui64 const& stream_id, Eui48 dest_mac, sm::TimePoint now), 64>
         on_connect;
 
-    /// Called when a stream is disconnected, told the time of the receive/tick
-    /// (or the talker departure) it fires from.
+    /// Called once when a sink is freed, told the time of the receive/tick
+    /// (or the talker departure) it fires from: at a DISCONNECT_RX_COMMAND,
+    /// before the talker is asked and whatever it answers (IEEE 1722.1-2021
+    /// Figure 8-3, DISCONNECT RX COMMAND), or as a departed talker's sinks
+    /// are torn down.
     statusbar::sg14::inplace_function<void(uint16_t stream_index, sm::TimePoint now), 64> on_disconnect;
 
     /// Called to attach a listener to an SRP stream reservation
