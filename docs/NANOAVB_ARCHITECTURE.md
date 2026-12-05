@@ -15,7 +15,9 @@ set of state machines that decide when an entity may reserve and stream.
   on a `net::MessageReactor`.
 - **State machines gate the lifecycle.** The supervisor has five states:
   `Start`, `Down`, `Init`, `Ready`, `Degraded`. gPTP lock alone takes it from
-  `Init` to `Ready`. There is no VLAN-registration gate.
+  `Init` to `Ready`. There is no VLAN-registration gate. A lost grandmaster
+  takes it to `Degraded`, which stops nothing: streams and SRP hold over
+  (Milan v1.3 Annex B.1).
 - **ADP, AECP and ACMP run from Link Up.** The supervisor gates only SRP and
   streaming.
 - **Milan or IEEE 1722.1 ACMP is chosen once, at start-up**, with
@@ -191,14 +193,13 @@ start.
 where the state machines meet the components. It owns:
 
 - `NanoAvbComponents` and, while running, `NanoAvbNetHandlers`;
-- seven state machines: supervisor, gPTP, MVRP, MSRP talker, MSRP listener,
-  talker engine, listener engine;
+- four state machines: supervisor, gPTP, MVRP and MSRP talker;
 - two log channels, `ctl` (reactor thread) and `media` (media thread).
 
 `start_control_plane(reactor, interface_name)` makes the net handlers, calls
 `setup_nanoavb_callbacks()`, wires every state machine callback
-(`wire_supervisor_callbacks()`, `wire_gptp_callbacks()`,
-`wire_mvrp_callbacks()`, `wire_srp_callbacks()`, `wire_engine_callbacks()`)
+(`wire_supervisor_callbacks()`, `wire_grandmaster_callbacks()`,
+`wire_gptp_callbacks()`, `wire_mvrp_callbacks()`, `wire_srp_callbacks()`)
 and joins the reactor. `stop_control_plane(now)` withdraws the MSRP
 reservations and the MVRP VID with their Leaves sent at once, sends
 ENTITY_DEPARTING, and releases the net handlers.
@@ -291,9 +292,6 @@ hook.
 | `gptp_sm` | `nanoavb_gptp_sm.hpp` | [gptp_sm.md](sm/nanoavb/gptp_sm.md) | yes |
 | `mvrp_sm` | `nanoavb_mvrp_sm.hpp` | [mvrp_sm.md](sm/nanoavb/mvrp_sm.md) | yes |
 | `msrp_talker_sm` | `nanoavb_msrp_talker_sm.hpp` | [msrp_talker_sm.md](sm/nanoavb/msrp_talker_sm.md) | yes |
-| `msrp_listener_sm` | `nanoavb_msrp_listener_sm.hpp` | [msrp_listener_sm.md](sm/nanoavb/msrp_listener_sm.md) | yes |
-| `talker_engine_sm` | `nanoavb_talker_engine_sm.hpp` | [talker_engine_sm.md](sm/nanoavb/talker_engine_sm.md) | yes |
-| `listener_engine_sm` | `nanoavb_listener_engine_sm.hpp` | [listener_engine_sm.md](sm/nanoavb/listener_engine_sm.md) | yes |
 | `adp_adv_sm` | `nanoavb_adp_adv_sm.hpp` | [adp_adv_sm.md](sm/nanoavb/adp_adv_sm.md) | no |
 | `acmp_talker_sm` | `nanoavb_acmp_talker_sm.hpp` | [acmp_talker_sm.md](sm/nanoavb/acmp_talker_sm.md) | no |
 | `acmp_listener_sm` | `nanoavb_acmp_listener_sm.hpp` | [acmp_listener_sm.md](sm/nanoavb/acmp_listener_sm.md) | no |
@@ -303,21 +301,32 @@ generator and the unit tests. In a running entity, ADP is driven by
 `NanoAvbAdpAdvertiser` directly and ACMP by the ACMP classes and their own
 state machines; nothing raises events on these three.
 
+There is no MSRP listener machine and no talker or listener engine machine.
+Each entity runs several streams, and the per-stream work (listener
+declarations, the transmit gate, receive sync, underruns) belongs to the kit's
+`TalkerStreams` and `ListenerStreams`, `MsrpHandler` and the ACMP classes.
+
 ### What each machine does in the host
 
 **gptp_sm** (`Start`, `Unlocked`, `Acquiring`, `Locked`). The supervisor's
 `start_protocols` raises `AsCapableUp` (to `Acquiring`).
 `on_gptp_announce()` raises `LockedStable` (to `Locked`), whose action
-`report_locked` raises `GptpLocked` on the supervisor. `report_unlocked`
-raises `GptpLost`, but runs only on `AsCapableDown`, which no caller raises
-today (see [the supervisor](#the-supervisor)). The servo itself lives
-outside NanoAVB, so `start_servo` is a no-op in the host.
+`report_locked` raises `GptpLocked` on the supervisor.
+`on_gptp_announce(time, false)`, called when the grandmaster is lost, raises
+`LockLost` (to `Acquiring`), whose action `report_unlocked` raises `GptpLost`.
+`AsCapableDown` also runs `report_unlocked`, but nothing raises it in the
+host. The servo itself lives outside NanoAVB, so `start_servo` is a no-op in
+the host.
 
 **mvrp_sm** (`NotJoined`, `Joining`, `Joined`, `Leaving`, `Error`). The
 supervisor's `enter_ready` raises `Acquire`. The VLAN registration itself is
 `MvrpHandler`'s work, and nothing raises `JoinOk` in the host, so the machine
-stays in `Joining` and `AvbEntityHost::mvrp_joined()` reads false. It is a
-lifecycle marker; do not read it as the MVRP registrar's state.
+stays in `Joining`. It is a lifecycle marker; do not read it as the MVRP
+state. That comes from `MvrpHandler`: `declares_vlan(vid)` says this end
+declares the VLAN, and `peer_declares_vlan(vid)` that the peer declares it to
+this port (its Registrar is IN). The host passes them on as `mvrp_declares()`
+and `mvrp_peer_declares()`, and the entities' status lines print
+`mvrp[vlan=<vid> declared=yes|no registered=yes|no]`.
 
 **msrp_talker_sm** (`Idle`, `Advertising`, `Ready`, `Failed`,
 `Withdrawing`). The one SRP machine with real work behind it. `enter_ready`
@@ -325,22 +334,9 @@ raises `StartAdvertise`. The `Advertising` entry hook
 `msrp_talker_advertise` declares the SR class Domain
 (`MsrpHandler::declare_domain()`) and then calls the hook the entity
 set with `set_advertise_streams()`. `MsrpHandler`'s `on_talker_listener` callback raises
-`Ready` or `Lost` for each listener register or leave; `mark_ready` raises
-`AudioReady` on the talker engine while the supervisor is in `Ready`. The
-`Withdrawing` entry hook calls the
-`set_withdraw_streams()` hook.
-
-**msrp_listener_sm** (`Idle`, `Joining`, `Ready`, `Failed`, `Leaving`).
-Wired, but nothing raises `StartJoin` in the host; the listener side of MSRP
-is driven by the ACMP listener and `MsrpHandler`.
-
-**talker_engine_sm** (`Off`, `Priming`, `Armed`, `Running`, `Muted`) and
-**listener_engine_sm** (`Off`, `Listening`, `Syncing`, `Playing`, `Muted`).
-Their callbacks are all no-ops in the host: the media path belongs to the
-entity and runs on the media thread. What the host does use is the two gate
-flags, `talker_engine_sm::Context::send_allowed` and
-`listener_engine_sm::Context::play_allowed`, set at `enter_ready` and cleared
-at `degrade_stop_streams` and at `Down`.
+`Ready` or `Lost` for each listener register or leave, and the entity's
+`set_on_listener_ready()` hook opens or closes that stream's transmit gate.
+The `Withdrawing` entry hook calls the `set_withdraw_streams()` hook.
 
 ## The supervisor
 
@@ -352,7 +348,7 @@ at `degrade_stop_streams` and at `Down`.
 | `Down` | Link down, or the gPTP lock timed out. SRP and streaming stopped. |
 | `Init` | Link up. ADP, AECP and ACMP run; waiting for gPTP lock. |
 | `Ready` | gPTP locked. SRP declarations and streaming allowed. |
-| `Degraded` | gPTP was lost after `Ready`. Streams stopped, SRP reset, waiting to re-lock. |
+| `Degraded` | The grandmaster was lost after `Ready`. Streams and SRP stay up (Milan v1.3 Annex B.1); waiting for a grandmaster. |
 
 | Event | Raised by (in `AvbEntityHost`) |
 |-------|--------------------------------|
@@ -368,15 +364,17 @@ Transitions:
 ```
 Start --UCT/init_iface--> Down
 Down  --LinkUp/start_protocols--> Init
-Init  --GptpLocked--> Ready
+Init  --GptpLocked/enter_ready--> Ready
 Init  --Timeout/timeout_gptp--> Down
-Ready --GptpLost/degrade_stop_streams--> Degraded
-Degraded --GptpLocked--> Ready
+Ready --GptpLost/report_degraded--> Degraded
+Degraded --GptpLocked/report_relocked--> Ready
 Init, Ready, Degraded --LinkDown--> Down
 
 entry Down:  stop_all       (every arrival, including after timeout_gptp)
-entry Ready: enter_ready    (from Init and from Degraded alike)
 ```
+
+`enter_ready` runs only on the way from `Init`; the return from `Degraded`
+brings nothing up again, since nothing went down.
 
 A `LinkDown` while already `Down` has no row and is ignored, so `stop_all`
 does not run again on a repeat.
@@ -387,17 +385,22 @@ What each action does in `AvbEntityHost::wire_supervisor_callbacks()`:
 |--------|--------------------|
 | `init_iface` | Resets the gPTP and MVRP machines. |
 | `start_protocols` | `AsCapableUp` to gPTP; `restart_srp()` (MSRP and MVRP forget the old registrations, the configured Class A Domain comes back and is declared at once, Milan v1.3 4.2.7.2.1); ADP started, held if `hold_adp(true)` was set. |
-| `enter_ready` | `Acquire` to MVRP, `StartAdvertise` to the MSRP talker machine, `send_allowed` and `play_allowed` set. |
-| `degrade_stop_streams` | `GateStop` to both engines, gates cleared, `StopAdvertise` to the MSRP talker machine, then the MVRP and MSRP machines reset. |
-| `stop_all` | `leave_adp()` (pause ADP if the link went down, keeping `available_index`; send ENTITY_DEPARTING if the link is still up), engines stopped and gated, gPTP, MVRP and MSRP machines reset. |
+| `enter_ready` | `Acquire` to MVRP, `StartAdvertise` to the MSRP talker machine. |
+| `report_degraded` | Logs "supervisor: grandmaster lost; streams and SRP held over (Degraded)". Nothing stops. |
+| `report_relocked` | Logs "supervisor: grandmaster back; Ready". |
+| `stop_all` | `leave_adp()` (pause ADP if the link went down, keeping `available_index`; send ENTITY_DEPARTING if the link is still up), then the gPTP, MVRP and MSRP talker machines reset. |
 | `timeout_gptp` | Logs "supervisor: gPTP lock timeout". The `Down` entry hook does the stopping. |
 
-`Degraded` is reachable in the table but not in a running host today: nothing
-raises `AsCapableDown` or `LockLost` on the gPTP machine, so `GptpLost` never
-fires and a host leaves `Ready` only on a Link Down. A lost grandmaster is
-still reported to the network: `GptpAnnounceHandler` notices the silence
-after the announce receipt timeout, and `report_grandmaster()` clears ADP's
-`gptp_grandmaster_id` and sends an unsolicited GET_AVB_INFO.
+How a lost grandmaster reaches `Degraded`: `GptpAnnounceHandler` notices it
+(the Announces' silence for the receipt timeout, or, when it follows the
+host's gPTP instance, that instance following none). The runner polls
+`has_grandmaster()` on the reactor thread and calls `on_gptp_announce()` on
+both edges; the falling edge raises `LockLost`, and the gPTP machine raises
+`GptpLost`. The loss is also reported to the network: `report_grandmaster()`
+clears ADP's `gptp_grandmaster_id` and sends an unsolicited GET_AVB_INFO, and
+the talker sets the AVTP `tu` bit. When a grandmaster is in force again, the
+rising edge raises `LockedStable` and the supervisor returns to `Ready`.
+`AvbEntityHost::streams_up()` is true in both `Ready` and `Degraded`.
 
 ## Start-up and Link Down, step by step
 
@@ -427,8 +430,8 @@ What a kit entity does from start to streaming:
    `on_timeout()`: the supervisor goes back to `Down`, ADP sends
    ENTITY_DEPARTING, and the next Link Up starts over.
 
-On a Link Down, from any state but `Start` and `Down`, `stop_all` pauses ADP,
-stops the engines and resets the protocol machines. The next Link Up runs
+On a Link Down, from any state but `Start` and `Down`, `stop_all` pauses ADP
+and resets the protocol machines. The next Link Up runs
 `start_protocols` again, which restarts MSRP and MVRP on the port so the
 reservations come back at once.
 
@@ -555,9 +558,6 @@ in `docs/sm/nanoavb/` (Graphviz needed). To add a machine to the tool, add a
 | `statusbar/nanoavb/nanoavb_gptp_sm.hpp` | gPTP lock lifecycle. |
 | `statusbar/nanoavb/nanoavb_mvrp_sm.hpp` | MVRP lifecycle marker. |
 | `statusbar/nanoavb/nanoavb_msrp_talker_sm.hpp` | MSRP talker advertise/withdraw cycle. |
-| `statusbar/nanoavb/nanoavb_msrp_listener_sm.hpp` | MSRP listener lifecycle. |
-| `statusbar/nanoavb/nanoavb_talker_engine_sm.hpp` | Talker engine states and the `send_allowed` gate. |
-| `statusbar/nanoavb/nanoavb_listener_engine_sm.hpp` | Listener engine states and the `play_allowed` gate. |
 | `statusbar/nanoavb/nanoavb_adp_adv_sm.hpp` | ADP advertise tracker (not driven by the host). |
 | `statusbar/nanoavb/nanoavb_acmp_talker_sm.hpp` | ACMP talker tracker (not driven by the host). |
 | `statusbar/nanoavb/nanoavb_acmp_listener_sm.hpp` | ACMP listener tracker (not driven by the host). |
