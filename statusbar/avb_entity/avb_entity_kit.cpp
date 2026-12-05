@@ -3094,7 +3094,7 @@ auto AvbEntityKit::start(net::MessageReactor& reactor, TimePoint const now) -> S
     if (auto status = start_data_plane(reactor); !status) {
         return status;
     }
-    // Write what start() ended up with: an imported, fresh or pruned state
+    // Write what start() ended up with: a fresh or pruned state
     // (nothing when the file already says it).
     persist();
     // Menu/selection diagnostics: registrations the model left inert. Status
@@ -3409,18 +3409,12 @@ void AvbEntityKit::restore_listener_bindings()
 
 void AvbEntityKit::restore_bindings()
 {
-    // A Milan listener's bindings are saved and restored by the host, in the entity's state
-    // directory (Milan v1.3 Section 5.3.8.3); a classic one's fast-connect goals in the persistent
-    // state when there is one.
-    bool const milan = host_.components().acmp_is_milan();
-    if (!milan && persistence_active_) {
-        apply_saved_listener_bindings();
-        return;
-    }
-    // Another model's bindings that could not be discarded are neither restored nor written over (follow_model_...).
+    // The listener's bindings are saved and restored by the host, in the entity's state directory under
+    // either profile (Milan v1.3 Section 5.3.8.3; the Fast Connect mode of IEEE 1722.1-2013). Another
+    // model's that could not be discarded are neither restored nor written over (follow_model_...).
     host_.enable_listener_binding_persistence(
         milan_bindings_kept_aside_ ? std::string{}
-                                   : state_file(config_.listener_bindings_path, entity_state_file::LISTENER_BINDINGS, milan));
+                                   : state_file(config_.listener_bindings_path, entity_state_file::LISTENER_BINDINGS, true));
     // A restored binding is bound, and its started/stopped state restored with it (Milan v1.3
     // Sections 5.3.8.10, 5.3.8.7): its unbind is then no interruption.
     follow_inputs_bound();
@@ -3729,7 +3723,6 @@ void AvbEntityKit::load_persistent_state()
     persistence_blocked_ = false;
     persist_pending_ = false;
     milan_bindings_kept_aside_ = false;
-    saved_bindings_.clear();
     persistent_state_path_ = persistent_state_file(false);  // the directory is made by the first save
     if (!persistent_state_path_.empty()) {
         restore_persistent_state();
@@ -3738,17 +3731,13 @@ void AvbEntityKit::load_persistent_state()
 
 void AvbEntityKit::restore_persistent_state()
 {
-    // A classic listener's bindings file is imported once; a Milan one's is the host's own.
-    auto loaded = avb_entity::load_persistent_state(
-        persistent_state_path_,
-        served_entity_model_id(),
-        listener_ != nullptr && !host_.components().acmp_is_milan() ? config_.listener_bindings_path : std::string{});
+    // The listener's bindings are the host's own file (restore_bindings()).
+    auto loaded = avb_entity::load_persistent_state(persistent_state_path_, served_entity_model_id());
     save_settings_changes();
     if (!notify_persistent_state_outcome(loaded)) {
         return;
     }
     apply_saved_settings(loaded.state);
-    saved_bindings_ = std::move(loaded.state.listener_bindings);
     follow_model_for_milan_bindings(loaded.outcome);
 }
 
@@ -3824,19 +3813,10 @@ auto AvbEntityKit::notify_persistent_state_outcome(LoadedPersistentState const& 
         case PersistentStateOutcome::fresh:
             log.status("kit: no persistent state yet; starting from the model's defaults");
             persisted_text_ = serialize_persistent_state(collect_persistent_state());  // the defaults need no file
-            if (loaded.error) {
-                log.warning("kit: the listener bindings file was not imported: {}", logging::embed<40>(loaded.error.message()));
-            }
             break;
         case PersistentStateOutcome::loaded:
             // Unchanged by what follows, it needs no rewrite.
             persisted_text_ = serialize_persistent_state(loaded.state);
-            break;
-        case PersistentStateOutcome::imported:
-            log.status(
-                "kit: no persistent state yet; {} listener binding(s) imported from the listener bindings file, which is no "
-                "longer written",
-                loaded.state.listener_bindings.size());
             break;
         case PersistentStateOutcome::corrupt:
             log.warning(
@@ -3927,66 +3907,11 @@ void AvbEntityKit::apply_saved_sampling_rates(PersistentState const& saved)
     format_notifications_.clear();  // before any controller registers
 }
 
-void AvbEntityKit::apply_saved_listener_bindings()
-{
-    if (auto const armed = restore_saved_bindings(); armed != 0) {
-        host_.ctl_log().status("acmp: {} saved listener binding(s) loaded; fast-connect armed", armed);
-    }
-    // Sticky from here on: every successful connect is remembered, every goal
-    // change (connect, retarget, controller DISCONNECT) saved once the
-    // reactor pass that made it is done (after the ACMP response).
-    host_.components().acmp_listener.enable_sticky_bindings();
-    host_.components().acmp_listener.set_on_goals_changed([this] { persist_pending_ = true; });
-}
-
-auto AvbEntityKit::restore_saved_bindings() -> size_t
-{
-    size_t armed = 0;
-    for (auto const& binding : saved_bindings_) {
-        if (restore_listener_binding(binding)) {
-            ++armed;
-        }
-    }
-    saved_bindings_.clear();
-    return armed;
-}
-
-auto AvbEntityKit::restore_listener_binding(PersistedListenerBinding const& binding) -> bool
-{
-    if (!saved_binding_applies(binding)) {
-        return false;
-    }
-    host_.components().acmp_listener.set_fast_connect_goal(
-        binding.stream_input, ieee::Eui64{}.from_uint64(binding.talker_entity_id), binding.talker_unique_id);
-    return true;
-}
-
-auto AvbEntityKit::saved_binding_applies(PersistedListenerBinding const& binding) -> bool
-{
-    bool const known =
-        std::ranges::any_of(listener_specs_, [&binding](StreamSpec const& spec) { return spec.index == binding.stream_input; });
-    if (!known) {
-        host_.ctl_log().warning("kit: saved listener binding of STREAM_INPUT {}: no such input: dropped", binding.stream_input);
-        return false;
-    }
-    // An input whose format changed is not the input the binding was
-    // made for.
-    if (auto const format = storage_handler_.current_stream_format(
-            {.configuration_index = 0, .descriptor_type = DESCRIPTOR_STREAM_INPUT, .descriptor_index = binding.stream_input});
-        binding.format != 0 && (!format || format->to_uint64() != binding.format)) {
-        host_.ctl_log().warning(
-            "kit: saved listener binding of STREAM_INPUT {}: the input's format changed: dropped", binding.stream_input);
-        return false;
-    }
-    return true;
-}
-
 auto AvbEntityKit::collect_persistent_state() const -> PersistentState
 {
     PersistentState state{};
     collect_entity_settings(state);
     collect_stream_settings(state);
-    collect_listener_bindings(state);
     return state;
 }
 
@@ -4043,31 +3968,6 @@ void AvbEntityKit::collect_unit_formats(PersistentState& state) const
                 state.stream_formats.push_back(
                     {.descriptor_type = type, .descriptor_index = spec.index, .format = spec.format_word});
             }
-        }
-    }
-}
-
-void AvbEntityKit::collect_listener_bindings(PersistentState& state) const
-{
-    if (listener_ == nullptr) {
-        return;
-    }
-    // Before the listener is up (start() arms them then), the saved ones.
-    if (!saved_bindings_.empty()) {
-        state.listener_bindings = saved_bindings_;
-    } else if (host_.components().acmp_is_milan()) {
-        return;  // the host's listener-bindings file
-    } else {
-        for (auto const& goal : host_.components().acmp_listener.fast_connect_goals()) {
-            auto const format = storage_handler_.current_stream_format(
-                {.configuration_index = 0,
-                 .descriptor_type = DESCRIPTOR_STREAM_INPUT,
-                 .descriptor_index = goal.listener_unique_id});
-            state.listener_bindings.push_back(
-                {.stream_input = goal.listener_unique_id,
-                 .talker_entity_id = goal.talker_entity_id.to_uint64(),
-                 .talker_unique_id = goal.talker_unique_id,
-                 .format = format ? format->to_uint64() : 0});
         }
     }
 }
