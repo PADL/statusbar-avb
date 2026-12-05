@@ -1294,6 +1294,80 @@ TEST(listener_sm, a_connect_for_the_source_the_sink_is_on_that_times_out_keeps_t
     EXPECT_EQ(sink.commands.size(), 3U);
 }
 
+// Figure 8-3, CONNECT TX RESPONSE: the controller's CONNECT_RX_RESPONSE is the
+// talker's response under the original sequence_id, so it carries the
+// talker's stream_vlan_id and flags; connectListener (8.2.4.2.6) keeps them,
+// and GET_RX_STATE reports them (getState, 8.2.4.2.10). The identity fields
+// stay the controller's command's, whatever the talker echoes.
+TEST(listener_sm, the_controller_and_get_rx_state_hear_the_talkers_vlan_and_flags)
+{
+    ListenerContext<> ctx{4};
+    ctx.my_id = LISTENER_ID;
+    std::vector<AcmpCommandResponse> responses;
+    ctx.tx_command = [](AcmpCommandResponse const&) { return true; };
+    ctx.tx_response = [&](AcmpCommandResponse const& resp) {
+        responses.push_back(resp);
+        return true;
+    };
+    AcmpListenerStateMachine<> sm;
+    sm.handle_event(ctx, ListenerEvent::UCT, test_time(0));
+
+    ctx.rcvd_cmd_resp = {};
+    ctx.rcvd_cmd_resp.init_command(ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);
+    ctx.rcvd_cmd_resp.controller_entity_id = CONTROLLER_ID;
+    ctx.rcvd_cmd_resp.listener_entity_id = LISTENER_ID;
+    ctx.rcvd_cmd_resp.talker_entity_id = TALKER_ID;
+    ctx.rcvd_cmd_resp.sequence_id = 5;
+    sm.handle_event(ctx, ListenerEvent::RcvdConnectRx, test_time(0));
+
+    Eui64 const echoed_controller{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x99};
+    ctx.rcvd_cmd_resp = {};
+    ctx.rcvd_cmd_resp.init_response(ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE, ACMP_STATUS_SUCCESS);
+    ctx.rcvd_cmd_resp.controller_entity_id = echoed_controller;
+    ctx.rcvd_cmd_resp.listener_entity_id = LISTENER_ID;
+    ctx.rcvd_cmd_resp.talker_entity_id = TALKER_ID;
+    ctx.rcvd_cmd_resp.sequence_id = 5;
+    ctx.rcvd_cmd_resp.stream_id = STREAM_ID;
+    ctx.rcvd_cmd_resp.stream_dest_mac = STREAM_MAC;
+    ctx.rcvd_cmd_resp.stream_vlan_id = 2;
+    ctx.rcvd_cmd_resp.flags = acmp_flags::CLASS_B;
+    ctx.rcvd_cmd_resp.connection_count = 1;
+    sm.handle_event(ctx, ListenerEvent::RcvdConnectTxResp, test_time(10));
+
+    EXPECT_EQ(responses.size(), 1U);
+    if (responses.size() == 1) {
+        auto const& connected = responses[0];
+        EXPECT_EQ(connected.message_type(), ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE);
+        EXPECT_EQ(connected.status(), ACMP_STATUS_SUCCESS);
+        EXPECT_EQ(connected.stream_vlan_id.get(), uint16_t{2});
+        EXPECT_EQ(connected.flags.get(), acmp_flags::CLASS_B);
+        EXPECT_EQ(connected.connection_count.get(), uint16_t{1});
+        EXPECT_TRUE(connected.stream_id == STREAM_ID);
+        EXPECT_TRUE(connected.stream_dest_mac == STREAM_MAC);
+        EXPECT_EQ(connected.sequence_id.get(), uint16_t{5});
+        EXPECT_TRUE(connected.controller_entity_id == CONTROLLER_ID);
+    }
+
+    ctx.rcvd_cmd_resp = {};
+    ctx.rcvd_cmd_resp.init_command(ACMP_MESSAGE_TYPE_GET_RX_STATE_COMMAND);
+    ctx.rcvd_cmd_resp.controller_entity_id = CONTROLLER_ID;
+    ctx.rcvd_cmd_resp.listener_entity_id = LISTENER_ID;
+    ctx.rcvd_cmd_resp.sequence_id = 6;
+    sm.handle_event(ctx, ListenerEvent::RcvdGetRxState, test_time(20));
+
+    EXPECT_EQ(responses.size(), 2U);
+    if (responses.size() == 2) {
+        auto const& state = responses[1];
+        EXPECT_EQ(state.message_type(), ACMP_MESSAGE_TYPE_GET_RX_STATE_RESPONSE);
+        EXPECT_EQ(state.status(), ACMP_STATUS_SUCCESS);
+        EXPECT_EQ(state.stream_vlan_id.get(), uint16_t{2});
+        EXPECT_EQ(state.flags.get(), acmp_flags::CLASS_B);
+        EXPECT_EQ(state.connection_count.get(), uint16_t{1});
+        EXPECT_TRUE(state.stream_id == STREAM_ID);
+        EXPECT_TRUE(state.talker_entity_id == TALKER_ID);
+    }
+}
+
 TEST(listener_sm, connect_receives_response)
 {
     ListenerContext ctx(4);

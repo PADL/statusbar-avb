@@ -147,6 +147,66 @@ void disconnect_listener(ListenerContext<>& ctx, ListenerStreamInfo& stream, uin
     }
 }
 
+/// connectListener (IEEE 1722.1-2021 8.2.4.2.6): every field of the sink takes
+/// the equivalent field of the talker's response, connected is set and
+/// pending_connection is cleared (Figure 8-3, CONNECT TX RESPONSE).
+void connect_listener(ListenerStreamInfo& stream, AcmpCommandResponse const& resp)
+{
+    stream = ListenerStreamInfo{
+        .talker_entity_id = resp.talker_entity_id,
+        .talker_unique_id = resp.talker_unique_id.get(),
+        .connected = true,
+        .stream_id = resp.stream_id,
+        .stream_dest_mac = resp.stream_dest_mac,
+        .controller_entity_id = resp.controller_entity_id,
+        .flags = resp.flags.get(),
+        .stream_vlan_id = resp.stream_vlan_id.get(),
+        .pending_connection = false};
+}
+
+/// The talker's stream fields of its CONNECT_TX_RESPONSE, which the
+/// controller's CONNECT_RX_RESPONSE carries (Figure 8-3, CONNECT TX RESPONSE:
+/// the response is the talker's, under the original sequence_id).
+void relay_talker_stream(AcmpCommandResponse& response, AcmpCommandResponse const& talker)
+{
+    response.stream_id = talker.stream_id;
+    response.stream_dest_mac = talker.stream_dest_mac;
+    response.stream_vlan_id = talker.stream_vlan_id;
+    response.connection_count = talker.connection_count;
+    response.flags = talker.flags;
+}
+
+/// The CONNECT_RX_RESPONSE for the exchange that just ended, SUCCESS or not:
+/// the talker's stream fields and status, with the identity fields and the
+/// sequence_id of the controller's command, so that the controller matches it
+/// (8.2: controller_entity_id, sequence_id and message_type) whatever a talker
+/// echoes back.
+void answer_with_talker_response(ListenerContext<>& ctx, AcmpCommandResponse const& talker)
+{
+    ctx.response = ctx.pending_command;
+    relay_talker_stream(ctx.response, talker);
+    finish_response(ctx, ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE, talker.status());
+}
+
+/// getState (IEEE 1722.1-2021 8.2.4.2.10), the stream half: the sink's stream as
+/// the talker gave it, and whether it is connected.
+void put_rx_stream(AcmpCommandResponse& response, ListenerStreamInfo const& stream)
+{
+    response.stream_id = stream.stream_id;
+    response.stream_dest_mac = stream.stream_dest_mac;
+    response.stream_vlan_id = stream.stream_vlan_id;
+    response.flags = stream.flags;
+    response.connection_count = stream.connected ? 1 : 0;
+}
+
+/// getState (8.2.4.2.10): the sink's talker and its stream.
+void put_rx_state(AcmpCommandResponse& response, ListenerStreamInfo const& stream)
+{
+    response.talker_entity_id = stream.talker_entity_id;
+    response.talker_unique_id = stream.talker_unique_id;
+    put_rx_stream(response, stream);
+}
+
 }  // namespace
 
 void send_connect_tx(ListenerContext<>& ctx, sm::TimePoint const event_time)
@@ -196,42 +256,18 @@ void send_disconnect_tx(ListenerContext<>& ctx, sm::TimePoint const event_time)
 
 void handle_connect_tx_response(ListenerContext<>& ctx, sm::TimePoint /*event_time*/)
 {
-    auto& resp = ctx.rcvd_cmd_resp;
-    auto& orig_cmd = ctx.pending_command;
-
-    // Get the stream
+    auto const& resp = ctx.rcvd_cmd_resp;
     auto* stream = ctx.get_stream(ctx.current_stream_index);
     if (stream == nullptr) {
         ctx.clear_pending();
         return;
     }
-
-    // Build response to controller
-    ctx.response = orig_cmd;
-    ctx.response.set_message_type(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE);
-    ctx.response.set_status(resp.status());
-
+    // Figure 8-3, CONNECT TX RESPONSE: connectListener on SUCCESS, and the
+    // controller is answered with the talker's response either way.
     if (resp.status() == ACMP_STATUS_SUCCESS) {
-        // Update stream state from talker response
-        stream->talker_entity_id = resp.talker_entity_id;
-        stream->talker_unique_id = resp.talker_unique_id.get();
-        stream->stream_id = resp.stream_id;
-        stream->stream_dest_mac = resp.stream_dest_mac;
-        stream->stream_vlan_id = resp.stream_vlan_id.get();
-        stream->connected = true;
-
-        // Copy stream info to response
-        ctx.response.stream_id = resp.stream_id;
-        ctx.response.stream_dest_mac = resp.stream_dest_mac;
-        ctx.response.connection_count = resp.connection_count;
+        connect_listener(*stream, resp);
     }
-
-    // Send response to controller
-    if (ctx.tx_response) {
-        ctx.tx_response(ctx.response);
-    }
-
-    ctx.clear_pending();
+    answer_with_talker_response(ctx, resp);
 }
 
 void handle_disconnect_tx_response(ListenerContext<>& ctx, sm::TimePoint /*event_time*/)
@@ -244,32 +280,15 @@ void handle_disconnect_tx_response(ListenerContext<>& ctx, sm::TimePoint /*event
 
 void handle_get_rx_state(ListenerContext<>& ctx, sm::TimePoint /*event_time*/)
 {
-    auto& cmd = ctx.rcvd_cmd_resp;
-
-    // Initialize response from command
-    ctx.response = cmd;
+    // Figure 8-3, GET STATE: getState for a valid sink, else LISTENER_UNKNOWN_ID.
+    // A talker exchange in flight is left as it is: this answers nothing of it.
+    ctx.response = ctx.rcvd_cmd_resp;
     ctx.response.set_message_type(ACMP_MESSAGE_TYPE_GET_RX_STATE_RESPONSE);
-
-    // Validate stream exists
-    auto const* stream = ctx.get_stream(cmd.listener_unique_id.get());
-    if (stream == nullptr) {
-        ctx.response.set_status(ACMP_STATUS_LISTENER_UNKNOWN_ID);
-        if (ctx.tx_response) {
-            ctx.tx_response(ctx.response);
-        }
-        return;
+    auto const* stream = ctx.get_stream(ctx.rcvd_cmd_resp.listener_unique_id.get());
+    ctx.response.set_status(stream != nullptr ? ACMP_STATUS_SUCCESS : ACMP_STATUS_LISTENER_UNKNOWN_ID);
+    if (stream != nullptr) {
+        put_rx_state(ctx.response, *stream);
     }
-
-    ctx.response.set_status(ACMP_STATUS_SUCCESS);
-
-    // Fill in stream info
-    ctx.response.talker_entity_id = stream->talker_entity_id;
-    ctx.response.talker_unique_id = stream->talker_unique_id;
-    ctx.response.stream_id = stream->stream_id;
-    ctx.response.stream_dest_mac = stream->stream_dest_mac;
-    ctx.response.stream_vlan_id = stream->stream_vlan_id;
-    ctx.response.connection_count = stream->connected ? 1 : 0;
-
     if (ctx.tx_response) {
         ctx.tx_response(ctx.response);
     }
