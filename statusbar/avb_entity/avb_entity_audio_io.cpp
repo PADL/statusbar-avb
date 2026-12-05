@@ -292,10 +292,12 @@ void AvbEntityAudioIO::print_state() const
 {
     auto log = logging::console();
     log.status(
-        "State: supervisor={} gptp={} mvrp={} acmp[am824={} aaf={}] channels={}",
+        "State: supervisor={} gptp={} mvrp[vlan={} declared={} registered={}] acmp[am824={} aaf={}] channels={}",
         logging::static_str(state_string()),
         logging::static_str(kit_.host().gptp_locked() ? "Locked" : "Unlocked"),
-        logging::static_str(kit_.host().mvrp_joined() ? "Joined" : "NotJoined"),
+        kit_.current_vlan_id(),
+        logging::static_str(kit_.host().mvrp_declares(kit_.current_vlan_id()) ? "yes" : "no"),
+        logging::static_str(kit_.host().mvrp_peer_declares(kit_.current_vlan_id()) ? "yes" : "no"),
         kit_.host().components().acmp_talker.connection_count(AM824_STREAM_INDEX),
         kit_.host().components().acmp_talker.connection_count(AAF_STREAM_INDEX),
         channels_);

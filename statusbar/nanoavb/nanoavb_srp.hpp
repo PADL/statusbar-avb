@@ -301,6 +301,20 @@ class MvrpHandler
     /// @param vlan_id The VLAN ID to query
     [[nodiscard]] auto get_vlan_state(uint16_t vlan_id) const noexcept -> VlanState;
 
+    /// Whether this end declares @p vlan_id: register_vlan() or a sink's VLAN
+    /// (set_sink_vlans) holds it and its Join is in force.
+    [[nodiscard]] auto declares_vlan(uint16_t const vlan_id) const noexcept -> bool
+    {
+        return get_vlan_state(vlan_id) != VlanState::Unregistered;
+    }
+
+    /// Whether the peer (the bridge) declares @p vlan_id to this port: the
+    /// participant's Registrar for it is IN (IEEE 802.1Q 10.7.8).
+    [[nodiscard]] auto peer_declares_vlan(uint16_t const vlan_id) const noexcept -> bool
+    {
+        return participant_.is_vlan_registered(vlan_id);
+    }
+
     /// Process a received MVRP packet
     /// @param packet The raw MVRP packet data
     /// @param now Current time for timeout tracking

@@ -398,10 +398,14 @@ void AvbEntityStereoIO::close_streams() noexcept
 void AvbEntityStereoIO::print_state() const
 {
     logging::console().status(
-        "State: supervisor={} gptp={} mvrp={} acmp_connections={} stream_tx={} rx_packets={} rx_bad={}",
+        "State: supervisor={} gptp={} mvrp[vlan={} declared={} registered={}]",
         logging::static_str(state_string()),
         logging::static_str(host_.gptp_locked() ? "Locked" : "Unlocked"),
-        logging::static_str(host_.mvrp_joined() ? "Joined" : "NotJoined"),
+        config_.vlan_id,
+        logging::static_str(host_.mvrp_declares(config_.vlan_id) ? "yes" : "no"),
+        logging::static_str(host_.mvrp_peer_declares(config_.vlan_id) ? "yes" : "no"));
+    logging::console().status(
+        "  acmp_connections={} stream_tx={} rx_packets={} rx_bad={}",
         host_.components().acmp_talker.connection_count(0),
         talker_.slot_for(0) != nullptr ? talker_.slot_for(0)->tx_packets : 0,
         listener_ != nullptr && listener_->slot_for(0) != nullptr ? listener_->slot_for(0)->rx_packets.load() : 0,

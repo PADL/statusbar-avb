@@ -327,10 +327,12 @@ auto AvbEntityToneGenerator::start(net::MessageReactor& reactor, TimePoint const
 void AvbEntityToneGenerator::print_state() const
 {
     logging::console().status(
-        "State: supervisor={} gptp={} mvrp={} channels={} rate={}",
+        "State: supervisor={} gptp={} mvrp[vlan={} declared={} registered={}] channels={} rate={}",
         logging::static_str(state_string()),
         logging::static_str(kit_.host().gptp_locked() ? "Locked" : "Unlocked"),
-        logging::static_str(kit_.host().mvrp_joined() ? "Joined" : "NotJoined"),
+        kit_.current_vlan_id(),
+        logging::static_str(kit_.host().mvrp_declares(kit_.current_vlan_id()) ? "yes" : "no"),
+        logging::static_str(kit_.host().mvrp_peer_declares(kit_.current_vlan_id()) ? "yes" : "no"),
         channels_,
         sample_rate_);
     for (auto const& spec : kit_.talker_specs()) {

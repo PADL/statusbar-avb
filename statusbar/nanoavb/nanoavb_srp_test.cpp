@@ -1258,6 +1258,49 @@ TEST(nanoavb_srp_mvrp, withdraw_all_sends_the_leave_at_once)
 }
 
 //
+// The two MVRP facts a status line shows: what this end declares, and what
+// the peer (the bridge) declares to it (the Registrar is IN).
+//
+
+TEST(nanoavb_srp_mvrp, declares_vlan_follows_this_ends_declaration)
+{
+    MvrpHandler handler{statusbar::srp::mvrp::MvrpConfig{}};
+    auto const now = TimePoint{std::chrono::seconds{1}};
+    EXPECT_FALSE(handler.declares_vlan(2));
+    EXPECT_TRUE(handler.register_vlan(2, now).has_value());
+    EXPECT_TRUE(handler.declares_vlan(2));
+    EXPECT_FALSE(handler.declares_vlan(3));
+    // Our own declaration is no registration from the peer.
+    EXPECT_FALSE(handler.peer_declares_vlan(2));
+    EXPECT_TRUE(handler.withdraw_vlan(2, now).has_value());
+    EXPECT_FALSE(handler.declares_vlan(2));
+}
+
+TEST(nanoavb_srp_mvrp, peer_declares_vlan_after_a_join_in_from_the_bridge)
+{
+    MvrpHandler handler{statusbar::srp::mvrp::MvrpConfig{}};
+    auto const now = TimePoint{std::chrono::seconds{1}};
+    EXPECT_TRUE(handler.register_vlan(2, now).has_value());
+    EXPECT_FALSE(handler.peer_declares_vlan(2));
+
+    // An MVRPDU (IEEE 802.1Q 11.2.3.1): protocol version 0, one VID Message
+    // (attribute type 1, length 2) holding one Vector Attribute (no LeaveAll,
+    // one value, FirstValue VID 2, a JoinIn event: 1 * 36 three-packed), and
+    // the EndMarks of the Message and of the PDU.
+    std::array<uint8_t, 12> const join_in{0x00, 0x01, 0x02, 0x00, 0x01, 0x00, 0x02, 36, 0x00, 0x00, 0x00, 0x00};
+    handler.receive_packet(join_in, now);
+    EXPECT_TRUE(handler.peer_declares_vlan(2));
+    EXPECT_TRUE(handler.declares_vlan(2));
+    EXPECT_FALSE(handler.peer_declares_vlan(3));
+
+    // A VID only the peer declares counts too: this end need not declare it.
+    std::array<uint8_t, 12> const join_in_7{0x00, 0x01, 0x02, 0x00, 0x01, 0x00, 0x07, 36, 0x00, 0x00, 0x00, 0x00};
+    handler.receive_packet(join_in_7, now);
+    EXPECT_TRUE(handler.peer_declares_vlan(7));
+    EXPECT_FALSE(handler.declares_vlan(7));
+}
+
+//
 // Milan v1.3 4.4.1: the VLANs of the settled sinks (set_sink_vlans)
 //
 

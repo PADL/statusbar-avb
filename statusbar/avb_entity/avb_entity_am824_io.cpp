@@ -340,10 +340,12 @@ void AvbEntityAm824IO::close_streams() noexcept
 void AvbEntityAm824IO::print_state() const
 {
     logging::console().status(
-        "State: supervisor={} gptp={} mvrp={} acmp_connections={} channels={}",
+        "State: supervisor={} gptp={} mvrp[vlan={} declared={} registered={}] acmp_connections={} channels={}",
         logging::static_str(state_string()),
         logging::static_str(host_.gptp_locked() ? "Locked" : "Unlocked"),
-        logging::static_str(host_.mvrp_joined() ? "Joined" : "NotJoined"),
+        config_.vlan_id,
+        logging::static_str(host_.mvrp_declares(config_.vlan_id) ? "yes" : "no"),
+        logging::static_str(host_.mvrp_peer_declares(config_.vlan_id) ? "yes" : "no"),
         host_.components().acmp_talker.connection_count(0),
         channels_);
     logging::console().status(

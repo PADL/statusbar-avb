@@ -349,7 +349,18 @@ class AvbEntityHost
     /// Propagation delay (ns) to report in the observed (non-mirrored) state
     /// (e.g. the entity's own peer-delay measurement).
     void set_propagation_delay_ns(uint32_t ns);
-    [[nodiscard]] auto mvrp_joined() const noexcept -> bool { return mvrp_ctx_.joined; }
+
+    /// Whether this end declares @p vlan_id over MVRP.
+    [[nodiscard]] auto mvrp_declares(uint16_t const vlan_id) const noexcept -> bool
+    {
+        return components_.mvrp_handler.declares_vlan(vlan_id);
+    }
+
+    /// Whether the peer (the bridge) declares @p vlan_id to us over MVRP: our Registrar is IN.
+    [[nodiscard]] auto mvrp_peer_declares(uint16_t const vlan_id) const noexcept -> bool
+    {
+        return components_.mvrp_handler.peer_declares_vlan(vlan_id);
+    }
 
     // --- Typed stream hooks (the stream-specific bits of the SM wiring) ---------
 

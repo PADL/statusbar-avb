@@ -449,6 +449,9 @@ class AvbEntityKit
     // --- The owned collaborators (entities + tools reach through) -------------
     [[nodiscard]] auto host() noexcept -> AvbEntityHost& { return host_; }
     [[nodiscard]] auto host() const noexcept -> AvbEntityHost const& { return host_; }
+
+    /// The VLAN the streams use now: the adopted one, else the configured one.
+    [[nodiscard]] auto current_vlan_id() const noexcept -> uint16_t;
     [[nodiscard]] auto talker() noexcept -> TalkerStreams& { return *talker_; }
     [[nodiscard]] auto talker() const noexcept -> TalkerStreams const& { return *talker_; }
     /// The port the streams go through. One the host opened before start() (a test port,
@@ -646,8 +649,6 @@ class AvbEntityKit
     /// streams'; MVRP and GET_AVB_INFO are the caller's).
     void move_talker_streams_to(nanoavb::DomainInfo const& domain, TimePoint now);
 
-    /// The VLAN the streams use now: the adopted one, else the configured one.
-    [[nodiscard]] auto current_vlan_id() const noexcept -> uint16_t;
     // The constructor's steps.
     void make_listener_streams(std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* audio_sink);
     /// The AEM handler's options, the profile, and the SRP handler's defaults.
