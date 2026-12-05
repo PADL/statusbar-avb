@@ -344,22 +344,24 @@ struct AvbEntityAudioIOConfig
     /// streams for 10 s. The window also stops if this fills.
     size_t tx_pcap_max_bytes{size_t{64} * 1024 * 1024};
 
-    /// Persisted listener bindings (kit phase 5b). When set, every
-    /// controller-made stream-input connection is remembered in this file.
-    /// IEEE 1722.1 ACMP: on start the entity fast-connects (8.2.2.1.1) each
-    /// remembered talker — retrying until it answers — so connections
-    /// survive an entity or talker restart without a controller; a
-    /// controller DISCONNECT removes the binding; empty = disabled. Milan
-    /// ACMP: the file is the non-volatile memory of Milan v1.3 5.3.8.3,
-    /// written at every bind and unbind, and each saved stream input starts
-    /// bound; empty, the bindings last only as long as the process.
+    /// Persisted listener bindings (kit phase 5b): every controller-made
+    /// stream-input connection is remembered in this file, or with none
+    /// named in the listener-bindings file of the entity's state directory
+    /// (state_dir); with neither they last only as long as the process.
+    /// IEEE 1722.1 ACMP: on start the entity connects each remembered
+    /// talker again as its own controller, retrying until it answers (the
+    /// Fast Connect mode of IEEE 1722.1-2013; IEEE 1722.1-2021 Table 8-4),
+    /// so connections survive an entity or talker restart without a
+    /// controller; a controller DISCONNECT removes the binding. Milan ACMP:
+    /// the file is the non-volatile memory of Milan v1.3 5.3.8.3, written
+    /// at every bind and unbind, and each saved stream input starts bound.
     std::string listener_bindings_path{};
 
     /// The machine's state directory (avb_entity_state_dir.hpp). The entity
     /// keeps what must outlast a restart in <state_dir>/<entity ID as sixteen
     /// hex digits>/, one file per kind, for each kind no key of its own
-    /// names a file for: listener-bindings under the Milan profile (where
-    /// saving them is required, Milan v1.3 5.3.8.3) and maap-range under
+    /// names a file for: listener-bindings under either profile (required
+    /// under Milan, Milan v1.3 5.3.8.3) and maap-range under
     /// stream_address_mode "maap". Empty (the default here), or a directory
     /// that is not there: nothing is saved that no key names. The entity
     /// tools default it to DEFAULT_ENTITY_STATE_DIR.

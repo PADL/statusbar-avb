@@ -285,10 +285,11 @@ inline void add_saved_state_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudio
 {
     specs.add<std::string>(
         "listener.bindings",
-        "The file the stream inputs' connections are saved in. IEEE 1722.1 ACMP: each successful connect is remembered "
-        "and fast-connected again (IEEE 1722.1 8.2.2.1.1) after an entity or talker restart; empty = off. Milan: the "
-        "binding parameters of Milan v1.3 5.3.8.3, written at every bind and unbind; empty = the listener-bindings "
-        "file of the entity's state directory (state.dir).",
+        "The file the stream inputs' connections are saved in; empty = the listener-bindings file of the entity's state "
+        "directory (state.dir), and with no state directory nothing is saved. IEEE 1722.1 ACMP: each successful connect "
+        "is remembered and made again after an entity or talker restart, the listener as its own controller (the Fast "
+        "Connect mode of IEEE 1722.1-2013; IEEE 1722.1-2021 Table 8-4). Milan: the binding parameters of Milan v1.3 "
+        "5.3.8.3, written at every bind and unbind.",
         entity.listener_bindings_path,
         [&entity](auto v) { entity.listener_bindings_path = std::string{v}; });
     // The installed tools save under the directory the package creates; an entity built from a bare
@@ -299,7 +300,7 @@ inline void add_saved_state_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudio
     specs.add<std::string>(
         "state.dir",
         "Directory for saved power-on state. An entity keeps its own in <state.dir>/<entity ID as 16 hex digits>/, one "
-        "file per kind: listener-bindings under the Milan profile, maap-range under stream.address_mode=maap. A key "
+        "file per kind: listener-bindings under either profile, maap-range under stream.address_mode=maap. A key "
         "that names a file (listener.bindings, stream.maap_range_file) is used as given. Where the directory is not "
         "there, or with an empty value, nothing is saved that no key names. The package creates the default.",
         entity.state_dir,

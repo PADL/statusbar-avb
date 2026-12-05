@@ -43,7 +43,7 @@ talker_on_listener = true
 
 # Saved power-on state. The entity keeps what must outlast a restart in
 # <dir>/<its entity ID as 16 hex digits>/, one file per kind:
-#   listener-bindings   its stream inputs' bindings, under the Milan profile
+#   listener-bindings   its stream inputs' bindings (connections)
 #   maap-range          the MAAP block it defended, where its stream
 #                       addresses come from MAAP: stream.address_mode =
 #                       "maap", or the Milan profile with that key unset

@@ -198,7 +198,8 @@ class AvbEntityHost
     ///
     /// IEEE 1722.1: loads any saved bindings as fast-connect goals (the ACMP
     /// listener's reactor tick then re-connects each remembered talker until
-    /// it answers), turns on sticky bindings (every successful connect is
+    /// it answers), leaving out one for a stream input the listener does
+    /// not have, turns on sticky bindings (every successful connect is
     /// remembered; a controller DISCONNECT forgets it) and mirrors every
     /// goal change back to the file. Empty @p path disables.
     ///

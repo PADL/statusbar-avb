@@ -787,10 +787,17 @@ void AvbEntityHost::enable_fast_connect_persistence()
     // healing the half-open state an entity or talker restart leaves.
     if (auto loaded = load_listener_bindings(listener_bindings_path_)) {
         for (auto const& binding : *loaded) {
+            // The file is the entity ID's, and every kind of node on one
+            // interface has the same entity ID: a binding for a stream
+            // input this model lacks is left out, as the Milan listener
+            // leaves out one for a sink it does not have.
+            if (binding.listener_unique_id >= listener.max_streams()) {
+                continue;
+            }
             listener.set_fast_connect_goal(binding.listener_unique_id, binding.talker_entity_id, binding.talker_unique_id);
         }
-        if (!loaded->empty()) {
-            ctl_log().status("acmp: {} persisted listener binding(s) loaded; fast-connect armed", loaded->size());
+        if (auto const armed = listener.fast_connect_goals().size(); armed != 0) {
+            ctl_log().status("acmp: {} persisted listener binding(s) loaded; fast-connect armed", armed);
         }
     } else {
         ctl_log().status("acmp: listener bindings file unreadable; starting with no fast-connect goals");

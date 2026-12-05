@@ -1967,14 +1967,95 @@ TEST(avb_entity_kit_state, a_named_bindings_file_is_used_and_the_state_directory
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
-TEST(avb_entity_kit_state, an_ieee_1722_1_kit_saves_no_connection_it_was_not_given_a_file_for)
+TEST(avb_entity_kit_state, an_ieee_1722_1_kit_saves_its_connections_in_its_own_state_directory)
 {
-    // Its fast-connect memory changes what a restart does, so it stays a thing asked for by name.
+    // With no file named, as under Milan: <state>/<entity ID>/listener-bindings, here the connection
+    // the listener makes again after a restart (the Fast Connect mode of IEEE 1722.1-2013).
     StateDir const dir{"statusbar_state_dir_classic_functional_test"};
     KitPair pair{"classic", dir.listener_config("classic")};
     pair.bind();
     pair.run(2 * ROUNDS_PER_SECOND);
-    EXPECT_FALSE(std::filesystem::exists(dir.bindings()));
+    EXPECT_TRUE(pair.listener->host().components().acmp_listener.is_connected(pair.sink));
+    auto const saved = load_listener_bindings(dir.bindings());
+    EXPECT_TRUE(saved.has_value() && saved->size() == 1);
+    if (saved.has_value() && saved->size() == 1) {
+        EXPECT_EQ(saved->front().listener_unique_id, pair.sink);
+        EXPECT_EQ(saved->front().talker_entity_id, TALKER_ID);
+        EXPECT_EQ(saved->front().talker_unique_id, pair.source);
+    }
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+TEST(avb_entity_kit_state, a_restarted_ieee_1722_1_kit_takes_its_saved_connections_up_as_fast_connect_goals)
+{
+    StateDir const dir{"statusbar_state_dir_classic_restart_functional_test"};
+    {
+        KitPair pair{"classic", dir.listener_config("classic")};
+        pair.bind();
+        pair.run(2 * ROUNDS_PER_SECOND);
+        EXPECT_TRUE(pair.listener.stop(pair.now));
+        EXPECT_TRUE(pair.talker.stop(pair.now));
+    }
+    KitPair again{"classic", dir.listener_config("classic")};
+    auto const& listener = again.listener->host().components().acmp_listener;
+    auto const goals = listener.fast_connect_goals();
+    EXPECT_EQ(goals.size(), size_t{1});
+    if (goals.size() == 1) {
+        EXPECT_EQ(goals[0].listener_unique_id, again.sink);
+        EXPECT_EQ(goals[0].talker_entity_id, TALKER_ID);
+        EXPECT_EQ(goals[0].talker_unique_id, again.source);
+    }
+    // And with no controller in the loop the listener connects to its talker again.
+    again.run(4 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(listener.is_connected(again.sink));
+    EXPECT_TRUE(again.listener.stop(again.now));
+    EXPECT_TRUE(again.talker.stop(again.now));
+}
+
+TEST(avb_entity_kit_state, with_an_empty_state_dir_an_ieee_1722_1_kit_saves_nothing)
+{
+    // An empty state.dir turns the derived files off: no connection is remembered, so no file is
+    // written, here or anywhere.
+    StateDir const dir{"statusbar_state_dir_classic_off_functional_test"};
+    auto config = dir.listener_config("classic");
+    config.state_dir.clear();
+    KitPair pair{"classic", std::move(config)};
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(pair.listener->host().components().acmp_listener.is_connected(pair.sink));
+    EXPECT_TRUE(pair.listener->host().components().acmp_listener.fast_connect_goals().empty());
+    EXPECT_TRUE(std::filesystem::is_empty(dir.state));
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+TEST(avb_entity_kit_state, a_saved_connection_for_a_stream_input_the_model_lacks_is_left_out)
+{
+    // The file is the entity ID's, and every kind of node on one interface has the same entity ID:
+    // one with fewer stream inputs than the last finds goals for inputs it does not have. Such a
+    // goal is left out, and so does not hold up the goal after it.
+    StateDir const dir{"statusbar_state_dir_classic_unknown_functional_test"};
+    std::filesystem::create_directories(dir.entity);
+    uint16_t const missing = 7;
+    std::array<ListenerBinding, 2> const saved{{
+        {.listener_unique_id = missing, .talker_entity_id = TALKER_ID, .talker_unique_id = 0},
+        {.listener_unique_id = 0, .talker_entity_id = TALKER_ID, .talker_unique_id = 0},
+    }};
+    EXPECT_TRUE(static_cast<bool>(save_listener_bindings(dir.bindings(), saved)));
+
+    KitPair pair{"classic", dir.listener_config("classic")};
+    EXPECT_EQ(pair.sink, uint16_t{0});
+    EXPECT_EQ(pair.source, uint16_t{0});
+    EXPECT_TRUE(pair.listener->listener_specs().size() <= missing);
+    auto const& listener = pair.listener->host().components().acmp_listener;
+    auto const goals = listener.fast_connect_goals();
+    EXPECT_EQ(goals.size(), size_t{1});
+    if (goals.size() == 1) {
+        EXPECT_EQ(goals[0].listener_unique_id, uint16_t{0});
+    }
+    pair.run(4 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(listener.is_connected(pair.sink));
     EXPECT_TRUE(pair.listener.stop(pair.now));
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
@@ -2395,15 +2476,17 @@ TEST(avb_entity_kit_format, a_saved_format_the_model_does_not_describe_is_left_a
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
-TEST(avb_entity_kit_format, an_ieee_1722_1_kit_makes_its_state_directory_when_a_format_is_first_set)
+TEST(avb_entity_kit_format, an_ieee_1722_1_kit_writes_a_format_file_when_a_format_is_first_set)
 {
-    // Static addresses and no bindings file: a classic kit has nothing to
-    // save until a controller sets a format.
+    // Static addresses: the state directory is there from the start, for the
+    // listener's connections, and it holds no format file until a controller
+    // sets something.
     StateDir const dir{"statusbar_state_dir_classic_format_functional_test"};
     KitPair pair{"classic", dir.listener_config("classic")};
     auto const input = aaf_input_of(pair);
-    EXPECT_FALSE(std::filesystem::exists(dir.entity));
-    // The first thing set makes it: here the mappings a format of four channels has no place for.
+    EXPECT_FALSE(std::filesystem::exists(dir.entity / entity_state_file::AUDIO_MAPPINGS));
+    EXPECT_FALSE(std::filesystem::exists(dir.entity / entity_state_file::STREAM_FORMATS));
+    // The first thing set writes one: here the mappings a format of four channels has no place for.
     unmap(input);
     EXPECT_TRUE(std::filesystem::exists(dir.entity / entity_state_file::AUDIO_MAPPINGS));
     EXPECT_FALSE(std::filesystem::exists(dir.entity / entity_state_file::STREAM_FORMATS));

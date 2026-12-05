@@ -2192,12 +2192,15 @@ void AvbEntityKit::attach_listener_rx(std::span<ieee::Eui48 const> const rx_grou
         rt_rx_handler_ = std::move(*rx);
     }
     // Persisted listener bindings (kit phase 5b): a restarted entity takes
-    // its inputs up again without a controller (see AvbEntityHost).
-    // Under Milan they are saved without being asked (Milan v1.3 5.3.8.3):
-    // with no file named, in the entity's state directory.
-    bool const milan = host_.components().acmp_is_milan();
+    // its inputs up again without a controller (see AvbEntityHost). With no
+    // file named they are saved in the entity's state directory under
+    // either profile: Milan wants them kept (Milan v1.3 5.3.8.3), and the
+    // IEEE 1722.1 listener restores its connections from them as the Fast
+    // Connect mode of IEEE 1722.1-2013 did (IEEE 1722.1-2021 keeps its
+    // FAST_CONNECT and SAVED_STATE flags only as reserved bits, Table 8-4).
+    // An empty state.dir still saves nothing that no key names.
     host_.enable_listener_binding_persistence(
-        state_file(config_.listener_bindings_path, entity_state_file::LISTENER_BINDINGS, milan));
+        state_file(config_.listener_bindings_path, entity_state_file::LISTENER_BINDINGS, true));
     // The started/stopped state is restored with the binding (5.3.8.7),
     // and a restored binding is bound from here on.
     follow_milan_bindings();
