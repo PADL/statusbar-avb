@@ -556,9 +556,9 @@ TEST(nanoavb_acmp_listener, a_connect_for_the_source_a_sink_is_on_is_asked_of_th
     EXPECT_TRUE(listener.is_connected(0));
 }
 
-// Fast connect (kit phase 5b, IEEE 1722.1 Clause 8.2.2.1.1): the listener
-// originates the connection to a remembered talker with itself as the
-// controller — no external controller in the loop.
+// Fast connect (kit phase 5b; the Fast Connect mode of IEEE 1722.1-2013): the
+// listener originates the connection to a remembered talker with itself as
+// the controller — no external controller in the loop.
 TEST(nanoavb_acmp_listener, fast_connect_connects_without_controller)
 {
     auto talker_id = make_entity_id(0x01);
@@ -585,8 +585,9 @@ TEST(nanoavb_acmp_listener, fast_connect_connects_without_controller)
     listener.start();
     auto now = statusbar::sm::TimePoint{};
 
-    // The fast connect sends a CONNECT_TX_COMMAND to the talker with the
-    // FAST_CONNECT flag and ourselves as the controller.
+    // The fast connect sends a CONNECT_TX_COMMAND to the talker with ourselves
+    // as the controller and the FAST_CONNECT bit clear: IEEE 1722.1-2021 keeps
+    // it reserved, and conformant entities do not set it (Table 8-4, NOTE).
     EXPECT_TRUE(listener.fast_connect(0, talker_id, 0, now));
     EXPECT_TRUE(command_sent);
     EXPECT_EQ(captured_command.message_type(), ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
@@ -597,7 +598,8 @@ TEST(nanoavb_acmp_listener, fast_connect_connects_without_controller)
     EXPECT_EQ(captured_command.talker_entity_id, talker_id);
     EXPECT_EQ(captured_command.controller_entity_id, listener_id);
     EXPECT_EQ(captured_command.listener_entity_id, listener_id);
-    EXPECT_TRUE(captured_command.is_fast_connect());
+    EXPECT_FALSE(captured_command.is_fast_connect());
+    EXPECT_EQ(captured_command.flags.get(), uint16_t{0});
     EXPECT_TRUE(listener.has_pending());
 
     // Busy: a second fast connect while one is pending is refused.

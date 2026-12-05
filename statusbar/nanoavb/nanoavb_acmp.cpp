@@ -184,14 +184,16 @@ namespace {
 /// its listener. Made as a controller makes one (init_command), since the
 /// machine copies it into the CONNECT_TX_COMMAND it sends: the subtype and
 /// the control_data_length of that ACMPDU are this command's (IEEE
-/// 1722.1-2021 Clauses 8.2.1.1 and 8.2.1.6).
+/// 1722.1-2021 Clauses 8.2.1.1 and 8.2.1.6). Its flags stay clear: the
+/// FAST_CONNECT bit an IEEE 1722.1-2013 listener set on a CONNECT_TX_COMMAND
+/// it sent while restoring from saved state is reserved in IEEE 1722.1-2021,
+/// and entities conformant to it do not set it (Table 8-4 and its NOTE).
 [[nodiscard]] auto fast_connect_command(Eui64 const& my_id, uint16_t const sequence_id) -> AcmpCommandResponse
 {
     AcmpCommandResponse cmd{};
     cmd.init_command(ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);
     cmd.controller_entity_id = cmd.listener_entity_id = my_id;
     cmd.sequence_id = sequence_id;
-    cmd.flags = acmp_flags::FAST_CONNECT;
     return cmd;
 }
 
@@ -203,7 +205,8 @@ auto NanoAvbAcmpListener::fast_connect(
     if (ctx_.has_pending || listener_unique_id >= ctx_.max_streams() || is_connected(listener_unique_id)) {
         return false;
     }
-    // Clause 8.2.2.1.1: the listener acts as its own controller. The
+    // The Fast Connect mode of IEEE 1722.1-2013 (1722.1-2021 Table 8-4 and
+    // its NOTE): the listener acts as its own controller. The
     // synthesized CONNECT_RX_COMMAND drives the normal state machine, so
     // the CONNECT_TX handshake with the talker, the SRP attach and the
     // on_connect callback all run exactly as for a controller connect;

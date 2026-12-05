@@ -302,9 +302,11 @@ class NanoAvbAcmpListener
     static constexpr auto FAST_CONNECT_RETRY = std::chrono::seconds{2};
     static constexpr size_t MAX_FAST_CONNECT_GOALS = 16;
 
-    /// IEEE 1722.1 Clause 8.2.2.1.1 fast connect: the listener originates a
-    /// connection to a remembered talker with itself as the controller (no
-    /// external controller involved). Feeds the normal CONNECT_RX path, so
+    /// Fast connect, the Fast Connect mode of IEEE 1722.1-2013 (IEEE
+    /// 1722.1-2021 keeps its FAST_CONNECT flag only as a reserved bit, Table
+    /// 8-4 and its NOTE): the listener originates a connection to a
+    /// remembered talker with itself as the controller (no external
+    /// controller involved), with the flag clear. Feeds the normal CONNECT_RX path, so
     /// the CONNECT_TX handshake, SRP attach and on_connect all behave as if
     /// a controller had asked. Returns false when a command is already
     /// pending, the sink is connected, or the index is out of range.

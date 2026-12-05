@@ -1401,9 +1401,10 @@ TEST(avb_entity_kit_acmp, a_milan_binding_is_in_the_file_before_the_answer_and_s
 
 TEST(avb_entity_kit_acmp, an_ieee_1722_1_listener_started_with_a_saved_connection_connects_to_its_talker_again)
 {
-    // IEEE 1722.1-2021 8.2.2.1.1: a listener restoring a saved connection is its
-    // own controller. Its CONNECT_TX_COMMAND crosses the wire as octets here, so
-    // the talker answers only a well-formed ACMPDU.
+    // The Fast Connect mode of IEEE 1722.1-2013 (1722.1-2021 Table 8-4 and its
+    // NOTE): a listener restoring a saved connection is its own controller. Its
+    // CONNECT_TX_COMMAND crosses the wire as octets here, so the talker answers
+    // only a well-formed ACMPDU.
     auto const path = (std::filesystem::temp_directory_path() / "statusbar_ieee_bindings_functional_test.txt").string();
     (void)std::filesystem::remove(path);
     {
