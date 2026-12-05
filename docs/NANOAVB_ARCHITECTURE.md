@@ -3,403 +3,579 @@
 
 # NanoAVB Architecture
 
-This document describes the architecture of the NanoAVB module, a minimal AVB/ATDECC implementation for audio-over-Ethernet applications.
+NanoAVB (`statusbar/nanoavb/`) is the entity side of AVB in this repo: ADP,
+AECP AEM, ACMP (IEEE 1722.1-2021 or Milan v1.3), MVRP and MSRP, plus a small
+set of state machines that decide when an entity may reserve and stream.
 
-## Overview
+## TL;DR
 
-NanoAVB provides a lightweight implementation of AVB (Audio Video Bridging) and ATDECC (AV Transport Protocol for Device Enumeration, Connection Management, and Control) protocols. The module uses a state-machine-driven architecture to coordinate protocol lifecycle and stream engine control.
+- **Protocol handlers do the protocol work.** `NanoAvbComponents` holds the
+  ADP advertiser, the AEM command handler, both ACMP implementations and the
+  MVRP and MSRP handlers. `NanoAvbNetHandlers` puts one raw socket per protocol
+  on a `net::MessageReactor`.
+- **State machines gate the lifecycle.** The supervisor has five states:
+  `Start`, `Down`, `Init`, `Ready`, `Degraded`. gPTP lock alone takes it from
+  `Init` to `Ready`. There is no VLAN-registration gate.
+- **ADP, AECP and ACMP run from Link Up.** The supervisor gates only SRP and
+  streaming.
+- **Milan or IEEE 1722.1 ACMP is chosen once, at start-up**, with
+  `NanoAvbComponents::use_milan_acmp()`, before the net handlers exist.
+- **Everything is told the time.** The reactor reads the clock once per cycle
+  and hands `now` down. Nothing in NanoAVB reads a clock on the hot path.
+- **One thread.** All of NanoAVB runs on the thread that polls the reactor.
+  The real-time media thread never touches it.
+- Real entities do not wire the state machines themselves.
+  `avb_entity::AvbEntityHost` owns them and the components, and the entity
+  construction kit (`avb_entity::AvbEntityKit`) owns a host.
 
-## Design Goals
+The generated state and transition tables are in [`sm/nanoavb/`](sm/nanoavb/).
+This page explains how the pieces fit and links to those tables.
 
-- **Minimal footprint**: Small memory and CPU overhead suitable for embedded systems
-- **Single-threaded reactor pattern**: All protocol handling runs in one thread for simplicity
-- **State machine coordination**: Clear, testable state transitions for protocol lifecycle
-- **Modular components**: Protocol handlers can be used independently or composed together
+## Contents
 
-## Module Structure
+- [The layers](#the-layers)
+- [What is in the module](#what-is-in-the-module)
+- [How an entity is wired](#how-an-entity-is-wired)
+- [IEEE 1722.1 or Milan ACMP](#ieee-17221-or-milan-acmp)
+- [The state machines](#the-state-machines)
+- [The supervisor](#the-supervisor)
+- [Start-up and Link Down, step by step](#start-up-and-link-down-step-by-step)
+- [Time](#time)
+- [Threading](#threading)
+- [Callbacks and errors](#callbacks-and-errors)
+- [Regenerating the state machine pages](#regenerating-the-state-machine-pages)
+- [Files](#files)
+- [See also](#see-also)
 
-```
-statusbar.nanoavb
-├── :base                   # Error codes, common types
-├── :entity_model           # AVDECC Entity Model (AEM) descriptors
-├── :entity                 # AEM command handler
-├── :adp                    # ADP (Entity Discovery Protocol) advertiser
-├── :acmp                   # ACMP (Audio Connection Management Protocol) talker/listener
-├── :srp                    # MVRP/MSRP (Stream Reservation Protocol) handlers
-├── :components             # Network handlers and component container
-└── State Machines:
-    ├── :supervisor_sm      # Top-level protocol coordinator
-    ├── :gptp_sm            # gPTP synchronization status
-    ├── :mvrp_sm            # VLAN registration lifecycle
-    ├── :adp_adv_sm         # ADP advertising state
-    ├── :acmp_talker_sm     # ACMP talker connection state
-    ├── :acmp_listener_sm   # ACMP listener connection state
-    ├── :msrp_talker_sm     # MSRP talker reservation state
-    ├── :msrp_listener_sm   # MSRP listener reservation state
-    ├── :talker_engine_sm   # Audio TX pipeline control
-    └── :listener_engine_sm # Audio RX pipeline control
-```
-
-## State Machine Hierarchy
-
-The supervisor state machine coordinates all other state machines:
-
-```
-                    ┌─────────────────┐
-                    │  supervisor_sm  │
-                    │  (coordinator)  │
-                    └────────┬────────┘
-                             │
-         ┌───────────────────┼───────────────────┐
-         │                   │                   │
-    ┌────▼────┐        ┌─────▼────┐        ┌─────▼─────┐
-    │ gptp_sm │        │ mvrp_sm  │        │ adp_adv_sm│
-    │ (sync)  │        │ (VLAN)   │        │ (announce)│
-    └─────────┘        └──────────┘        └───────────┘
-                             │
-              ┌──────────────┼──────────────┐
-              │              │              │
-    ┌─────────▼─────────┐ ┌──▼───────────┐ │
-    │ msrp_talker_sm    │ │msrp_listener │ │
-    │ (reservation)     │ │_sm (reserv.) │ │
-    └─────────┬─────────┘ └──────┬───────┘ │
-              │                  │         │
-    ┌─────────▼─────────┐ ┌──────▼───────┐ │
-    │ talker_engine_sm  │ │listener_eng. │ │
-    │ (audio TX)        │ │_sm (audio RX)│ │
-    └───────────────────┘ └──────────────┘ │
-                                           │
-                    ┌──────────────────────┼─────┐
-                    │                      │     │
-              ┌─────▼────────┐  ┌──────────▼───┐ │
-              │acmp_talker_sm│  │acmp_listener │ │
-              │(connections) │  │_sm (connect.)│ │
-              └──────────────┘  └──────────────┘ │
-                                                 │
-```
-
-## Supervisor State Machine
-
-The supervisor coordinates the overall protocol lifecycle:
+## The layers
 
 ```
-    ┌───────┐
-    │ Start │
-    └───┬───┘
-        │ UCT (init_iface)
-        ▼
-    ┌───────┐◄──────────────────────────────────────────┐
-    │ Down  │                                           │
-    └───┬───┘                                           │
-        │ LinkUp (start_protocols)                      │
-        ▼                                               │
-    ┌───────┐──────Timeout─────► Down (timeout_gptp)    │
-    │ Init  │                                           │
-    └───┬───┘──────LinkDown────►────────────────────────┤
-        │ GptpLocked                                    │
-        │ (enter_wait_vlan)                             │
-        ▼                                               │
-    ┌─────────────┐──Timeout──► Degraded (timeout_vlan) │
-    │ WaitVlanBase│                                     │
-    └───┬─────────┘──LinkDown──►────────────────────────┤
-        │ VlanBaseReady                                 │
-        │ (enter_ready)                                 │
-        ▼                                               │
-    ┌───────┐                                           │
-    │ Ready │──────GptpLost────► Degraded               │
-    └───────┘──────LinkDown────►────────────────────────┘
-        ▲
-        │
-    ┌───────────┐──LinkDown────► Down
-    │ Degraded  │
-    └───────────┘──GptpLocked──► WaitVlanBase
+  entity (tool)        AvbEntityKit + the entity's streams and media path
+        |              (statusbar/avb_entity/)
+        v
+  AvbEntityHost        owns the NanoAVB state machines, NanoAvbComponents,
+        |              NanoAvbNetHandlers; wires every SM callback once
+        v
+  NanoAvbComponents    AemCommandHandler, NanoAvbAdpAdvertiser,
+        |              NanoAvbAcmpTalker/Listener (+ the Milan pair),
+        |              MvrpHandler, MsrpHandler<>
+        v
+  NanoAvbNetHandlers   MvrpNetHandler, MsrpNetHandler, AtdeccNetHandler,
+        |              GptpAnnounceHandler: one net::Pollable each
+        v
+  net::MessageReactor  polls the sockets, ticks every handler with now_ns
 ```
 
-### States
+The state machines sit beside the components inside the host. They do not own
+sockets or PDUs; their actions are callbacks that the host wires to the
+components.
 
-| State | Description |
-|-------|-------------|
-| Start | Initial state before hardware initialization |
-| Down | Link is down, protocols stopped |
-| Init | Link up, waiting for gPTP synchronization |
-| WaitVlanBase | gPTP locked, waiting for base VLAN registration |
-| Ready | Fully operational, streams can run |
-| Degraded | Partial failure (gPTP lost), streams stopped |
+## What is in the module
 
-### Events
+| Header | What it holds |
+|--------|---------------|
+| `nanoavb.hpp` | Includes every public header below in one go. |
+| `nanoavb_base.hpp` | `NanoAvbError` and its `std::error_category`, entity capability bits (`entity_capabilities::`), common types. |
+| `nanoavb_entity_model.hpp` | `EntityModel` and `EntityModelBuilder`: the older vector-backed descriptor model. |
+| `nanoavb_aem_entity_handler.hpp` | `AemEntityHandler`: the interface an entity implements to serve descriptors on demand. |
+| `nanoavb_aem_descriptor_storage_handler.hpp` | `DescriptorStorageHandler`: an `AemEntityHandler` that serves a compiled-in `.aem` blob. |
+| `nanoavb_entity_model_adapter.hpp` | `EntityModelAdapter`: lets the old `EntityModel` stand behind `AemEntityHandler`. |
+| `nanoavb_aem_entity_model.hpp` | `AemEntityModel`: formats descriptors for the wire from a handler. |
+| `nanoavb_entity.hpp` | `AemCommandHandler` (AECP AEM commands, unsolicited notifications), `AvbInfo` for GET_AVB_INFO. |
+| `nanoavb_dynamic_audio_maps.hpp` | `DynamicAudioMaps`: the store behind GET_AUDIO_MAP, ADD_AUDIO_MAPPINGS and REMOVE_AUDIO_MAPPINGS. |
+| `nanoavb_aem_symbols.hpp`, `nanoavb_aem_fingerprint.hpp`, `nanoavb_aem_model_store.hpp`, `nanoavb_aem_blob_writer.hpp` | Symbol tables, model fingerprints, the model store and the `.aem` writer. See [AEM_ENTITY_MODEL.md](AEM_ENTITY_MODEL.md). |
+| `nanoavb_adp.hpp` | `NanoAvbAdpAdvertiser` (ENTITY_AVAILABLE / DEPARTING, Milan advertise rules) and `NanoAvbAdpDiscovery` (the passive table of entities heard). |
+| `nanoavb_acmp.hpp` | IEEE 1722.1-2021 ACMP: `NanoAvbAcmpTalker`, `NanoAvbAcmpListener`, `NanoAvbAcmpController`. |
+| `nanoavb_milan_acmp.hpp` | Milan v1.3 ACMP: `NanoAvbMilanAcmpTalker`, `NanoAvbMilanAcmpListener`. |
+| `nanoavb_srp.hpp` | `MvrpHandler` and `MsrpHandler<>` over the MRP participants in `statusbar/srp/`. |
+| `nanoavb_controller.hpp` | `NanoAvbAemController`: an ATDECC controller (ADP discovery, ACMP connection management, AEM commands). |
+| `nanoavb_components.hpp` | `NanoAvbComponents`, `NanoAvbComponentsBuilder`, the four net handlers, `MaapNetHandler`, `NanoAvbNetHandlers`, `setup_nanoavb_callbacks()`, `report_grandmaster()`. |
+| `nanoavb_*_sm.hpp` | The ten state machines (next sections). |
 
-| Event | Description |
-|-------|-------------|
-| UCT | Unconditional transition (startup) |
-| LinkUp | Network link established |
-| LinkDown | Network link lost |
-| GptpLocked | gPTP time synchronized |
-| GptpLost | gPTP synchronization lost |
-| VlanBaseReady | Base VLAN registered |
-| Timeout | Watchdog timeout in waiting states |
+Two programs are built from this directory: `statusbar-nanoavb`
+(`nanoavb_example.cpp`, a self-contained example entity) and
+`statusbar-nanoavb-sm` (`nanoavb_supervisor_sm_tool.cpp`, the state machine
+page generator).
 
-## Listener Engine State Machine
-
-Controls the audio receive pipeline:
-
-```
-    ┌───────┐
-    │ Start │
-    └───┬───┘
-        │ UCT (init)
-        ▼
-    ┌───────┐◄─────────────────────────────────┐
-    │  Off  │                                  │
-    └───┬───┘                                  │
-        │ GateListen (enable_rx_filter)        │
-        ▼                                      │
-    ┌───────────┐──GateStop──► Off (stop_all)  │
-    │ Listening │                              │
-    └───┬───────┘                              │
-        │ FirstPacket (start_sync)             │
-        ▼                                      │
-    ┌─────────┐──GateStop──► Off (stop_all)    │
-    │ Syncing │◄──PacketGap (resync)           │
-    └───┬─────┘                                │
-        │ Synced (start_audio_sink)            │
-        ▼                                      │
-    ┌─────────┐                                │
-    │ Playing │──Underrun──► Muted (mute_out)  │
-    └─────────┘                                │
-        ▲ Recovered (unmute_out)               │
-        │                                      │
-    ┌───────┐──PacketGap──► Syncing (resync)   │
-    │ Muted │──GateStop────►───────────────────┘
-    └───────┘
-```
-
-## Threading Model
-
-NanoAVB uses a **single-threaded event-driven reactor pattern**:
-
-- All state machine transitions and callbacks execute in the reactor thread
-- Network I/O is non-blocking via the reactor's poll loop
-- PTP timer callbacks (for realtime audio) may run in a separate high-priority thread
-
-### Thread Safety Guidelines
-
-**Thread-safe operations:**
-- Reading context state flags (marked with comments in code)
-- Querying current state machine state via `current_state()`
-
-**Operations requiring external synchronization:**
-- State machine `handle_event()` calls must be serialized
-- Setting or modifying callbacks
-- Modifying EntityModel
-
-### Callback Execution
-
-Callbacks are invoked synchronously during state machine transitions:
-
-```cpp
-// Inside supervisor state machine:
-inline void enter_ready(Context& ctx, TimePoint time)
-{
-    // Callback runs in reactor thread
-    ctx.callbacks.enter_ready(ctx, time);
-}
-```
-
-## Component Architecture
+## How an entity is wired
 
 ### NanoAvbComponents
 
-Container for all protocol handlers (without network I/O):
+`NanoAvbComponents` holds every protocol handler and no sockets:
 
 ```cpp
 struct NanoAvbComponents
 {
-    EntityModel entity_model;           // AVDECC entity descriptors
-    AemCommandHandler aem_handler;      // AEM command processing
-    NanoAvbAdpAdvertiser adp_advertiser;// Entity discovery
-    NanoAvbAcmpTalker acmp_talker;      // Talker connections
-    NanoAvbAcmpListener acmp_listener;  // Listener connections
-    MvrpHandler mvrp_handler;           // VLAN registration
-    MsrpHandler msrp_handler;           // Stream reservation
+    EntityModel entity_model;
+    AemCommandHandler aem_handler;
+    NanoAvbAdpAdvertiser adp_advertiser;
+    NanoAvbAcmpTalker acmp_talker;          // IEEE 1722.1-2021, always present
+    NanoAvbAcmpListener acmp_listener;      // IEEE 1722.1-2021, always present
+    MvrpHandler mvrp_handler;
+    MsrpHandler<> msrp_handler;
+    std::unique_ptr<NanoAvbMilanAcmpTalker> milan_acmp_talker;     // null until use_milan_acmp()
+    std::unique_ptr<NanoAvbMilanAcmpListener> milan_acmp_listener; // null until use_milan_acmp()
+    // ...
 };
+```
+
+The handlers keep references into `entity_model` and into each other, so the
+type is non-copyable and non-movable. Build it in place (a value member, as
+`AvbEntityHost` does) or on the heap with `NanoAvbComponentsBuilder`, whose
+`build()` returns a `std::unique_ptr`.
+
+There are two constructors:
+
+- `NanoAvbComponents(EntityModel, AdpAdvertiserConfig, talker_max_streams,
+  talker_max_listeners, listener_max_streams)`: the older path, a parsed
+  descriptor model.
+- `NanoAvbComponents(AemEntityHandler&, AdpAdvertiserConfig, ...)`: the
+  symbol-aware path. Descriptors come from a caller-owned handler (usually a
+  `DescriptorStorageHandler` over an `.aem` blob), which must outlive the
+  components. `entity_model` stays empty.
+
+The builder covers the first path:
+
+```cpp
+auto result = NanoAvbComponentsBuilder{}
+                  .with_entity_model(std::move(model))
+                  .with_adp_config(adp_config)
+                  .with_acmp_talker_streams(2, 4)
+                  .with_acmp_listener_streams(2)
+                  .with_default_vlan(2)
+                  .with_sr_class(DomainInfo{6, 3, 2})
+                  .build(now);
+if (!result) { /* result.error() */ }
+NanoAvbComponents& components = **result;
 ```
 
 ### NanoAvbNetHandlers
 
-Container for network handlers with reactor integration:
+`NanoAvbNetHandlers(interface_name, components)` makes, in `add_to_reactor()`,
+one `net::Pollable` per protocol and hands each to the reactor:
 
-```cpp
-class NanoAvbNetHandlers
-{
-    MvrpNetHandler mvrp;          // MVRP packet I/O
-    MsrpNetHandler msrp;          // MSRP packet I/O
-    AtdeccNetHandler atdecc;      // ADP/ACMP/AEM packet I/O
-    GptpAnnounceHandler gptp_announce; // gPTP Announce monitoring
-};
+| Handler | Socket | Feeds |
+|---------|--------|-------|
+| `MvrpNetHandler` | MVRP ethertype | `MvrpHandler` |
+| `MsrpNetHandler` | MSRP ethertype | `MsrpHandler<>` |
+| `AtdeccNetHandler` | AVTP ethertype, ATDECC multicast | ADP, AECP, ACMP (whichever pair runs), `NanoAvbAdpDiscovery` |
+| `GptpAnnounceHandler` | gPTP ethertype | Announce watching: the grandmaster in force, the path trace, the announce receipt timeout |
+
+A handler whose socket does not open is kept aside, so its accessor still
+works. `print_warnings()` logs which ones failed. `MaapNetHandler` lives in the
+same header but is not one of the four: an entity that acquires addresses with
+MAAP adds it to the reactor itself (`avb_entity_maap.hpp` does).
+
+`NanoAvbAdpDiscovery` belongs to `NanoAvbNetHandlers`. When it ages out a
+talker that vanished without ENTITY_DEPARTING, it tears down any IEEE 1722.1
+listener sink still connected to it and drops that controller's unsolicited
+registrations.
+
+### setup_nanoavb_callbacks()
+
+`setup_nanoavb_callbacks(components, handlers)` connects the components'
+send hooks to the net handlers: ADP and ACMP to multicast (ACMP in the 56-byte
+L2 form), AECP AEM responses unicast to the controller, MVRP and MSRP to their
+multicast addresses. It also wires the gPTP Announce callbacks to
+`report_grandmaster()`, so ADP's `gptp_grandmaster_id` and an unsolicited
+GET_AVB_INFO follow every grandmaster change or loss, and a path-trace change
+sends an unsolicited GET_AS_PATH.
+
+It uses field setters (`set_send_packet()`, `set_send_response()`) where a
+whole-struct `set_callbacks()` would wipe hooks the entity installed before
+start.
+
+### AvbEntityHost and the kit
+
+`avb_entity::AvbEntityHost` (`statusbar/avb_entity/avb_entity_host.hpp`) is
+where the state machines meet the components. It owns:
+
+- `NanoAvbComponents` and, while running, `NanoAvbNetHandlers`;
+- seven state machines: supervisor, gPTP, MVRP, MSRP talker, MSRP listener,
+  talker engine, listener engine;
+- two log channels, `ctl` (reactor thread) and `media` (media thread).
+
+`start_control_plane(reactor, interface_name)` makes the net handlers, calls
+`setup_nanoavb_callbacks()`, wires every state machine callback
+(`wire_supervisor_callbacks()`, `wire_gptp_callbacks()`,
+`wire_mvrp_callbacks()`, `wire_srp_callbacks()`, `wire_engine_callbacks()`)
+and joins the reactor. `stop_control_plane(now)` withdraws the MSRP
+reservations and the MVRP VID with their Leaves sent at once, sends
+ENTITY_DEPARTING, and releases the net handlers.
+
+What the host takes from the entity (or the kit that owns it):
+
+| Input | Meaning |
+|-------|---------|
+| `on_link_up(now)`, `on_link_down(now)` | Link state, from the runner's `net::LinkMonitor` and one synthetic Link Up at start. |
+| `on_gptp_announce(now, has_grandmaster)` | A grandmaster is in force. Raises `LockedStable` on the gPTP machine when not locked yet. |
+| `on_timeout(now)` | The gPTP-lock watchdog fired. Acts only in `Init`. |
+| `hold_adp(on)`, `release_adp(now)` | Hold the first ENTITY_AVAILABLE after a Link Up until MAAP has defended the talker addresses. |
+| `set_advertise_streams(fn)`, `set_withdraw_streams(fn)` | Declare and withdraw the entity's own talker reservations. |
+| `set_on_listener_ready(fn)` | Each MSRP Listener Ready register or leave on one of our talker streams. The kit feeds its transmit gate from it. |
+| `follow_ptp4l_grandmaster(config)`, `mirror_avb_info_from(...)` | Where the reported grandmaster and AVB interface state come from. |
+
+What it gives back: `is_ready()` (supervisor in `Ready`), `state_string()`,
+`gptp_locked()`, `components()`, `net_handlers()`, `avb_info()`, `as_path()`.
+Entity code never touches the state machines directly.
+
+`AvbEntityKit` (`avb_entity_kit.hpp`) owns a host, MAAP, the transmit gate and
+the stream sets, and picks the profile. The runner
+(`avb_entity_runner.hpp`) drives the loop: it polls the reactor, raises the
+synthetic Link Up, watches the grandmaster, and calls `on_timeout()` when the
+supervisor has sat in `Init` for 10 s (`GPTP_LOCK_TIMEOUT`).
+
+## IEEE 1722.1 or Milan ACMP
+
+ACMP has two implementations, chosen once for the life of the entity:
+
+- **IEEE 1722.1-2021 clause 8**: `acmp_talker` and `acmp_listener`. Always
+  constructed. Talker-side connections, CONNECT_TX and fast connect.
+- **Milan v1.3 section 5.5**: `milan_acmp_talker` and `milan_acmp_listener`.
+  Made by `NanoAvbComponents::use_milan_acmp()`. A controller binds a sink;
+  the listener probes the talker and reserves the stream itself. There are no
+  talker-side connections.
+
+`use_milan_acmp()` must run before the stream outputs are configured and
+before the net handlers are made. It:
+
+1. makes the Milan pair, sized like the IEEE 1722.1 pair;
+2. points the Milan listener's settled-sink VLANs at
+   `MvrpHandler::set_sink_vlans()` (Milan v1.3 4.4.1);
+3. switches the ADP advertiser to Milan's rules with
+   `NanoAvbAdpAdvertiser::use_milan_advertise()` (valid_time 10, Milan's
+   advertise state machine).
+
+Calling it twice does nothing. `acmp_is_milan()` says which pair runs.
+
+When `NanoAvbNetHandlers` makes the `AtdeccNetHandler`, it calls
+`set_milan_acmp()` with the two pointers. Null pointers leave ACMP with the
+IEEE 1722.1 pair. Non-null ones send every ACMP PDU to the Milan pair, let the
+Milan listener hear ADP and tick, and give the AEM handler the sinks it needs
+to answer BIND_STREAM, UNBIND_STREAM and GET_STREAM_INPUT_INFO_EX. Without the
+Milan pair those three commands answer NOT_IMPLEMENTED.
+
+Code that only wants ACMP's view of a stream asks
+`configure_talker_stream()`, `talker_stream()` and `listener_sink()`, which
+answer from whichever pair runs.
+
+In the kit the choice is `AvbEntityKit::apply_acmp_profile(milan)`, called
+from the constructor. `milan` comes from the configuration's
+`atdecc_profile` (`"milan13"`), or, when that is empty, from the model being
+a Milan model. Under Milan the kit also tells its transmit gate not to wait
+for an ACMP connection, and `apply_srp_profile()` turns on Milan's SRP
+behaviour (Domain adoption, instant leave, talker waits for a listener, the
+Milan MRP timers).
+
+The two ACMP implementations are described in
+[ACMP_STATE_MACHINES.md](ACMP_STATE_MACHINES.md) and
+[MILAN_ACMP.md](MILAN_ACMP.md).
+
+## The state machines
+
+All ten are tables built at compile time with core's `statusbar/sm` module
+([SM_MODULE.md](../../core/docs/SM_MODULE.md)). Each has a `Def` (the
+`State` and `Event` enums), a `Context` (a `Callbacks` struct of
+`inplace_function<void(Context&, TimePoint)>` plus a few flags), a
+`table`, and `Machine = StateMachine<Def, table>`. Entry and exit hooks
+(`t.on_entry()`, `t.on_exit()`) run an action on every arrival in or
+departure from a state. An event with no row in the table is ignored.
+`handle_event()` runs the `UCT` chain before and after the event, so the
+first event a fresh machine sees first takes it from `Start` through its
+`init` action. `reset()` puts a machine back in `Start` without running any
+hook.
+
+| Machine | Header | Generated page | Driven by `AvbEntityHost` |
+|---------|--------|----------------|---------------------------|
+| `supervisor_sm` | `nanoavb_supervisor_sm.hpp` | [supervisor_sm.md](sm/nanoavb/supervisor_sm.md) | yes |
+| `gptp_sm` | `nanoavb_gptp_sm.hpp` | [gptp_sm.md](sm/nanoavb/gptp_sm.md) | yes |
+| `mvrp_sm` | `nanoavb_mvrp_sm.hpp` | [mvrp_sm.md](sm/nanoavb/mvrp_sm.md) | yes |
+| `msrp_talker_sm` | `nanoavb_msrp_talker_sm.hpp` | [msrp_talker_sm.md](sm/nanoavb/msrp_talker_sm.md) | yes |
+| `msrp_listener_sm` | `nanoavb_msrp_listener_sm.hpp` | [msrp_listener_sm.md](sm/nanoavb/msrp_listener_sm.md) | yes |
+| `talker_engine_sm` | `nanoavb_talker_engine_sm.hpp` | [talker_engine_sm.md](sm/nanoavb/talker_engine_sm.md) | yes |
+| `listener_engine_sm` | `nanoavb_listener_engine_sm.hpp` | [listener_engine_sm.md](sm/nanoavb/listener_engine_sm.md) | yes |
+| `adp_adv_sm` | `nanoavb_adp_adv_sm.hpp` | [adp_adv_sm.md](sm/nanoavb/adp_adv_sm.md) | no |
+| `acmp_talker_sm` | `nanoavb_acmp_talker_sm.hpp` | [acmp_talker_sm.md](sm/nanoavb/acmp_talker_sm.md) | no |
+| `acmp_listener_sm` | `nanoavb_acmp_listener_sm.hpp` | [acmp_listener_sm.md](sm/nanoavb/acmp_listener_sm.md) | no |
+
+The last three are small connection and advertise trackers kept for the
+generator and the unit tests. In a running entity, ADP is driven by
+`NanoAvbAdpAdvertiser` directly and ACMP by the ACMP classes and their own
+state machines; nothing raises events on these three.
+
+### What each machine does in the host
+
+**gptp_sm** (`Start`, `Unlocked`, `Acquiring`, `Locked`). The supervisor's
+`start_protocols` raises `AsCapableUp` (to `Acquiring`).
+`on_gptp_announce()` raises `LockedStable` (to `Locked`), whose action
+`report_locked` raises `GptpLocked` on the supervisor. `report_unlocked`
+raises `GptpLost`, but runs only on `AsCapableDown`, which no caller raises
+today (see [the supervisor](#the-supervisor)). The servo itself lives
+outside NanoAVB, so `start_servo` is a no-op in the host.
+
+**mvrp_sm** (`NotJoined`, `Joining`, `Joined`, `Leaving`, `Error`). The
+supervisor's `enter_ready` raises `Acquire`. The VLAN registration itself is
+`MvrpHandler`'s work, and nothing raises `JoinOk` in the host, so the machine
+stays in `Joining` and `AvbEntityHost::mvrp_joined()` reads false. It is a
+lifecycle marker; do not read it as the MVRP registrar's state.
+
+**msrp_talker_sm** (`Idle`, `Advertising`, `Ready`, `Failed`,
+`Withdrawing`). The one SRP machine with real work behind it. `enter_ready`
+raises `StartAdvertise`. The `Advertising` entry hook
+`msrp_talker_advertise` declares the SR class Domain
+(`MsrpHandler::declare_domain()`) and then calls the hook the entity
+set with `set_advertise_streams()`. `MsrpHandler`'s `on_talker_listener` callback raises
+`Ready` or `Lost` for each listener register or leave; `mark_ready` raises
+`AudioReady` on the talker engine while the supervisor is in `Ready`. The
+`Withdrawing` entry hook calls the
+`set_withdraw_streams()` hook.
+
+**msrp_listener_sm** (`Idle`, `Joining`, `Ready`, `Failed`, `Leaving`).
+Wired, but nothing raises `StartJoin` in the host; the listener side of MSRP
+is driven by the ACMP listener and `MsrpHandler`.
+
+**talker_engine_sm** (`Off`, `Priming`, `Armed`, `Running`, `Muted`) and
+**listener_engine_sm** (`Off`, `Listening`, `Syncing`, `Playing`, `Muted`).
+Their callbacks are all no-ops in the host: the media path belongs to the
+entity and runs on the media thread. What the host does use is the two gate
+flags, `talker_engine_sm::Context::send_allowed` and
+`listener_engine_sm::Context::play_allowed`, set at `enter_ready` and cleared
+at `degrade_stop_streams` and at `Down`.
+
+## The supervisor
+
+![supervisor_sm](sm/nanoavb/supervisor_sm.svg)
+
+| State | Meaning |
+|-------|---------|
+| `Start` | Before the first event. |
+| `Down` | Link down, or the gPTP lock timed out. SRP and streaming stopped. |
+| `Init` | Link up. ADP, AECP and ACMP run; waiting for gPTP lock. |
+| `Ready` | gPTP locked. SRP declarations and streaming allowed. |
+| `Degraded` | gPTP was lost after `Ready`. Streams stopped, SRP reset, waiting to re-lock. |
+
+| Event | Raised by (in `AvbEntityHost`) |
+|-------|--------------------------------|
+| `UCT` | The state machine core, on the first event. |
+| `LinkUp` | `on_link_up()` |
+| `LinkDown` | `on_link_down()` |
+| `GptpLocked` | `gptp_sm`'s `report_locked` |
+| `GptpLost` | `gptp_sm`'s `report_unlocked` |
+| `Timeout` | `on_timeout()`, only while in `Init` |
+
+Transitions:
+
+```
+Start --UCT/init_iface--> Down
+Down  --LinkUp/start_protocols--> Init
+Init  --GptpLocked--> Ready
+Init  --Timeout/timeout_gptp--> Down
+Ready --GptpLost/degrade_stop_streams--> Degraded
+Degraded --GptpLocked--> Ready
+Init, Ready, Degraded --LinkDown--> Down
+
+entry Down:  stop_all       (every arrival, including after timeout_gptp)
+entry Ready: enter_ready    (from Init and from Degraded alike)
 ```
 
-## Error Handling
+A `LinkDown` while already `Down` has no row and is ignored, so `stop_all`
+does not run again on a repeat.
 
-### Callback Patterns
+What each action does in `AvbEntityHost::wire_supervisor_callbacks()`:
 
-NanoAVB uses consistent callback patterns:
+| Action | What the host does |
+|--------|--------------------|
+| `init_iface` | Resets the gPTP and MVRP machines. |
+| `start_protocols` | `AsCapableUp` to gPTP; `restart_srp()` (MSRP and MVRP forget the old registrations, the configured Class A Domain comes back and is declared at once, Milan v1.3 4.2.7.2.1); ADP started, held if `hold_adp(true)` was set. |
+| `enter_ready` | `Acquire` to MVRP, `StartAdvertise` to the MSRP talker machine, `send_allowed` and `play_allowed` set. |
+| `degrade_stop_streams` | `GateStop` to both engines, gates cleared, `StopAdvertise` to the MSRP talker machine, then the MVRP and MSRP machines reset. |
+| `stop_all` | `leave_adp()` (pause ADP if the link went down, keeping `available_index`; send ENTITY_DEPARTING if the link is still up), engines stopped and gated, gPTP, MVRP and MSRP machines reset. |
+| `timeout_gptp` | Logs "supervisor: gPTP lock timeout". The `Down` entry hook does the stopping. |
 
-| Pattern | Signature | Use Case |
-|---------|-----------|----------|
-| State machine action | `void(Context&, TimePoint)` | State transition actions (init, start, stop); the `TimePoint` is the time the machine was told |
-| Network send | `bool(data)` | Packet transmission (returns success/failure) |
-| State notification | `void(id, state, TimePoint now)` | Observer callbacks (on_connect, on_talker_listener, on_entity_departing); `now` is the receive or tick that caused them, stashed by the handler at its told entry |
+`Degraded` is reachable in the table but not in a running host today: nothing
+raises `AsCapableDown` or `LockLost` on the gPTP machine, so `GptpLost` never
+fires and a host leaves `Ready` only on a Link Down. A lost grandmaster is
+still reported to the network: `GptpAnnounceHandler` notices the silence
+after the announce receipt timeout, and `report_grandmaster()` clears ADP's
+`gptp_grandmaster_id` and sends an unsolicited GET_AVB_INFO.
 
-Examples:
+## Start-up and Link Down, step by step
+
+What a kit entity does from start to streaming:
+
+1. The kit's constructor picks the profile (`apply_acmp_profile()`,
+   `apply_srp_profile()`), so `use_milan_acmp()` has run, if it will, before
+   anything else.
+2. `start_control_plane()` makes the net handlers, wires the callbacks, and
+   joins the reactor.
+3. The runner raises a synthetic Link Up before the reactor runs.
+   `handle_event()` runs `UCT` first (`Start` to `Down`, `init_iface`, then
+   the `Down` entry hook `stop_all`, which finds nothing running), then `LinkUp` (`Down` to `Init`,
+   `start_protocols`). ADP starts; SRP declares the Domain.
+4. ADP, AECP and ACMP answer controllers from here on, whatever the
+   supervisor state.
+5. The first Announce names a grandmaster. The runner's
+   `grandmaster_id_changed` callback calls `report_grandmaster()` and
+   `on_gptp_announce()`. The gPTP machine goes to `Locked` and raises
+   `GptpLocked`; the supervisor goes to `Ready`, and `enter_ready` starts the
+   MSRP talker machine, which declares the Domain and calls the entity's
+   advertise hook.
+6. A listener registers for one of our streams. `MsrpHandler` reports it;
+   the MSRP talker machine goes to `Ready`, and the entity's
+   `set_on_listener_ready()` hook opens the transmit gate for that stream.
+7. If no grandmaster appears within 10 s of entering `Init`, the runner calls
+   `on_timeout()`: the supervisor goes back to `Down`, ADP sends
+   ENTITY_DEPARTING, and the next Link Up starts over.
+
+On a Link Down, from any state but `Start` and `Down`, `stop_all` pauses ADP,
+stops the engines and resets the protocol machines. The next Link Up runs
+`start_protocols` again, which restarts MSRP and MVRP on the port so the
+reservations come back at once.
+
+## Time
+
+NanoAVB runs on the control-plane clock, `sm::Clock`
+(`std::chrono::steady_clock`), and is told its time. The reactor reads the
+clock once per cycle and hands it to every handler (`on_ready(now_ns)` /
+`tick(now_ns)`). The handler wraps it into an `sm::TimePoint` at its entry
+and passes it to the protocol handler and the state machines, and every hook a
+machine fires from its actions carries that same time. Edges with no tick of
+their own take `now` as a parameter: `stop_control_plane(now)`,
+`on_link_up(now)`, and `NanoAvbComponentsBuilder::build()`, whose `now`
+defaults to `sm::Clock::now()` for a caller that holds no time.
+
+Media-side stamps and deadlines live on `CLOCK_MONOTONIC_RAW` and are told
+separately, typed; the two never mix. The policy, with its forms and
+contracts, is core's [`TIME_POLICY.md`](../../core/docs/TIME_POLICY.md).
+
+The gPTP-lock watchdog follows the same rule. The library has no timer of its
+own; the loop that owns the clock decides a timeout has passed and tells the
+supervisor:
+
 ```cpp
-// State machine callback - action on transition
-std::function<void(Context&, TimePoint)> enter_ready{};
-
-// Network send - returns success/failure
-std::function<bool(AdpDu const&)> send_adpdu;
-
-// Notification - pure observer
-std::function<void(uint16_t, VlanState)> on_vlan_state_change;
-```
-
-### Error Codes
-
-NanoAVB defines error codes in `NanoAvbError`:
-
-| Error | Description |
-|-------|-------------|
-| InvalidConfiguration | Configuration descriptor is invalid |
-| MaxDescriptorsReached | Cannot add more descriptors |
-| DescriptorNotFound | Requested descriptor does not exist |
-| InvalidStreamIndex | Stream index out of range |
-| InvalidVlanId | VLAN ID is 0 or 4095 (reserved) |
-| StreamNotConnected | Operation requires active connection |
-| DescriptorTooLarge | Descriptor exceeds AEM response buffer |
-
-### ADP Send Failure Tracking
-
-The ADP advertiser tracks consecutive send failures:
-
-```cpp
-// Only increment available_index on successful send (per IEEE 1722.1)
-if (send_ok) {
-    ++available_index_;
-    consecutive_send_failures_ = 0;
-} else {
-    ++consecutive_send_failures_;
+// In the loop that polls the reactor (avb_entity_runner.hpp):
+auto const now = std::chrono::steady_clock::now();
+if (current_state == "Init" && now - last_state_change_time > GPTP_LOCK_TIMEOUT) {
+    entity.on_timeout(TimePoint{now.time_since_epoch()});
+    last_state_change_time = now;
 }
-
-// Query failure count for diagnostics
-uint32_t failures = adp_advertiser.consecutive_send_failures();
 ```
 
-## Configuration Example
+## Threading
+
+All of NanoAVB runs on one thread: the one that polls the
+`net::MessageReactor`. That covers every net handler's `on_ready()` and
+`tick()`, every protocol handler, every state machine transition and every
+callback a transition fires. Callbacks run synchronously inside
+`handle_event()`. None of these types lock anything, so:
+
+- call `handle_event()`, the host's `on_*()` methods and the components'
+  methods from the reactor thread only;
+- set callbacks before the control plane starts, or from the reactor thread;
+- a net handler's `on_ready()` and `tick()` must not block or throw.
+
+The entity's media path (`process_audio()`) runs on a separate `SCHED_FIFO`
+media-timer thread. It never calls into NanoAVB. It talks to the control
+plane through atomics and lock-free channels, and logs through the host's
+`media` channel. The runner's grandmaster edge check runs on the reactor
+thread for this reason: `on_gptp_announce()` must never be driven from the
+media thread.
+
+## Callbacks and errors
+
+### Callback forms
+
+| Form | Signature | Used for |
+|------|-----------|----------|
+| State machine action | `void(Context&, TimePoint)` | Transition actions and entry/exit hooks. The `TimePoint` is the time the machine was told. |
+| Network send | `bool(...)` | Sending a PDU; returns whether the send worked. Example: `AdpAdvertiserCallbacks::send_adpdu`, `bool(AdpDu const&)`. |
+| Notification | `void(..., TimePoint now)` | Observers such as the ACMP listener's `on_connect`, MSRP `on_talker_listener`, `AdpDiscoveryCallbacks::on_entity_departing`. `now` is the receive or tick that caused it. A few older observers (the IEEE 1722.1 talker's `on_connect`) carry no time. |
+
+Callbacks are `statusbar::sg14::inplace_function`, so storing one never
+allocates.
+
+### Error codes
+
+`NanoAvbError` (`nanoavb_base.hpp`), with `nanoavb_error_category()` and
+`nanoavb_error_name()`:
+
+| Error | Meaning |
+|-------|---------|
+| `InvalidDescriptorType` | Unknown descriptor type. |
+| `InvalidDescriptorIndex` | Index out of range for the type. |
+| `DescriptorNotFound` | The requested descriptor does not exist. |
+| `DescriptorStorageFull` | No room for another descriptor. |
+| `DescriptorTooLarge` | The descriptor does not fit an AEM response. |
+| `InvalidConfiguration` | The configuration is not valid. |
+| `EntityNotInitialized` | The entity has not been set up yet. |
+| `CommandNotSupported` | The command is not implemented. |
+| `InvalidStreamIndex` | Stream index out of range. |
+| `StreamNotConnected` | The operation needs a connected stream. |
+| `StreamAlreadyConnected` | The stream is already connected. |
+| `SrpRegistrationFailed` | An SRP registration failed. |
+| `InvalidVlanId` | VLAN ID 0 or 4095 (reserved). |
+| `VlanTableFull` | Every VLAN slot holds an active registration. |
+
+### ADP send failures
+
+The ADP advertiser raises `available_index` only after a send that worked,
+and counts the failures in a row:
 
 ```cpp
-// Create entity model
-EntityModel model{EntityModelConfig{
-    .max_configurations = 1,
-    .max_stream_inputs = 2,
-    .max_stream_outputs = 2
-}};
-
-// Configure entity descriptor
-DescriptorEntity entity{};
-entity.entity_id = Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
-entity.entity_capabilities = entity_capabilities::AEM_SUPPORTED |
-                             entity_capabilities::CLASS_A_SUPPORTED;
-model.set_entity(entity);
-
-// Create components
-NanoAvbComponents components{
-    .entity_model = std::move(model),
-    .aem_handler = AemCommandHandler{model},
-    .adp_advertiser = NanoAvbAdpAdvertiser{model, callbacks, config},
-    // ...
-};
-
-// Create network handlers and wire callbacks
-NanoAvbNetHandlers handlers{interface_name, components};
-setup_nanoavb_callbacks(components, handlers);
-
-// Add to reactor
-handlers.add_to_reactor(reactor);
+uint32_t failures = components.adp_advertiser.consecutive_send_failures();
 ```
 
-## Timeout Handling
+A successful send sets the count back to zero.
 
-State machines include timeout handling for stuck states:
+## Regenerating the state machine pages
 
-```cpp
-// Supervisor handles timeout in Init (gPTP lock timeout)
-t.at(S::Init, E::Timeout) = T::action<timeout_gptp>(S::Down);
+`statusbar-nanoavb-sm` (target `nanoavb_supervisor_sm_tool`) prints any of the
+ten machines as Graphviz DOT or as a Markdown table, straight from the
+compiled tables, so the pages under [`sm/nanoavb/`](sm/nanoavb/) cannot drift
+from the code.
 
-// Supervisor handles timeout in WaitVlanBase (VLAN timeout)
-t.at(S::WaitVlanBase, E::Timeout) = T::action<timeout_vlan>(S::Degraded);
+```bash
+statusbar-nanoavb-sm --help                                   # options and machine names
+statusbar-nanoavb-sm --format=markdown --machine=supervisor_sm
+statusbar-nanoavb-sm --format=dot --machine=gptp_sm | dot -Tsvg -o gptp_sm.svg
+statusbar-nanoavb-sm --output-dir=out --format=markdown       # one file per machine
 ```
 
-The application is responsible for implementing a watchdog timer that injects `Timeout` events:
+`--machine` may be given more than once; the default is all of them. The
+build's `docs-sm` target runs the tool and regenerates every `.md` and `.svg`
+in `docs/sm/nanoavb/` (Graphviz needed). To add a machine to the tool, add a
+`make_sm_info<...::Machine>()` entry to the array in
+`nanoavb_supervisor_sm_tool.cpp`.
 
-```cpp
-// The reactor tells its ports the cycle's time; the watchdog is told it in
-// turn and tells the machine. Nothing here reads the clock twice.
-auto last_state_change = sm::TimePoint{};
-void tick(int64_t now_ns) {
-    auto const now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-    if (now - last_state_change > WATCHDOG_TIMEOUT) {
-        supervisor.handle_event(ctx, Event::Timeout, now);
-        last_state_change = now;
-    }
-}
-```
+## Files
 
-### Time
+| File | Description |
+|------|-------------|
+| `statusbar/nanoavb/nanoavb_supervisor_sm.hpp` | Supervisor: the gPTP gate over SRP and streaming. |
+| `statusbar/nanoavb/nanoavb_gptp_sm.hpp` | gPTP lock lifecycle. |
+| `statusbar/nanoavb/nanoavb_mvrp_sm.hpp` | MVRP lifecycle marker. |
+| `statusbar/nanoavb/nanoavb_msrp_talker_sm.hpp` | MSRP talker advertise/withdraw cycle. |
+| `statusbar/nanoavb/nanoavb_msrp_listener_sm.hpp` | MSRP listener lifecycle. |
+| `statusbar/nanoavb/nanoavb_talker_engine_sm.hpp` | Talker engine states and the `send_allowed` gate. |
+| `statusbar/nanoavb/nanoavb_listener_engine_sm.hpp` | Listener engine states and the `play_allowed` gate. |
+| `statusbar/nanoavb/nanoavb_adp_adv_sm.hpp` | ADP advertise tracker (not driven by the host). |
+| `statusbar/nanoavb/nanoavb_acmp_talker_sm.hpp` | ACMP talker tracker (not driven by the host). |
+| `statusbar/nanoavb/nanoavb_acmp_listener_sm.hpp` | ACMP listener tracker (not driven by the host). |
+| `statusbar/nanoavb/nanoavb_components.hpp` | Components, net handlers, `setup_nanoavb_callbacks()`. |
+| `statusbar/nanoavb/nanoavb_example.cpp` | `statusbar-nanoavb`: a standalone example with its own `SupervisedNanoAvb` wiring. |
+| `statusbar/nanoavb/nanoavb_supervisor_sm_tool.cpp` | `statusbar-nanoavb-sm`: the page generator. |
+| `statusbar/nanoavb/nanoavb_sm_test.cpp` | Unit tests of the state machine tables. |
+| `statusbar/avb_entity/avb_entity_host.hpp` | `AvbEntityHost`: the production wiring of all of the above. |
 
-NanoAVB runs on the control-plane clock, `sm::Clock` (`std::chrono::steady_clock`),
-and is told its time: the reactor reads the clock once per cycle and hands
-it to every handler (`on_ready(now_ns)` / `tick(now_ns)`), the handler wraps
-it into a `TimePoint` at its entry and tells the state machine, and hooks the
-machine fires from its actions carry that same time. Setup and edge calls
-(`start(reactor, now)`, `register_vlan(vid, now)`, controller commands) take
-a default-argument `now` for callers that own no tick. Media-side stamps and
-deadlines live on `CLOCK_MONOTONIC_RAW` and are told separately, typed; the
-two never mix. The policy, with its forms and contracts, is core's
-[`TIME_POLICY.md`](../../core/docs/TIME_POLICY.md).
+## See also
 
-## Protocol Interaction Sequence
-
-Typical startup sequence:
-
-```
-1. LinkUp detected
-   └─► supervisor: Down → Init (start_protocols)
-       └─► gptp_sm: AsCapableUp
-       └─► mvrp_sm: Acquire
-
-2. gPTP Announce received with grandmaster
-   └─► gptp_sm: LockedStable
-       └─► supervisor: GptpLocked
-           └─► supervisor: Init → WaitVlanBase
-
-3. MVRP Join OK received
-   └─► mvrp_sm: JoinOk → Joined
-       └─► supervisor: VlanBaseReady
-           └─► supervisor: WaitVlanBase → Ready
-
-4. ACMP CONNECT_RX_COMMAND received
-   └─► acmp_listener: connect stream
-   └─► msrp_listener_sm: Advertise → Attached
-       └─► listener_engine_sm: GateListen → Listening
-
-5. First AVTP packet received
-   └─► listener_engine_sm: FirstPacket → Syncing
-
-6. Dejitter buffer filled
-   └─► listener_engine_sm: Synced → Playing
-```
-
-## See Also
-
-- `docs/LTC_DESIGN.md` - SMPTE LTC module design
-- `docs/ERROR_HANDLING_EXAMPLES.md` - Error handling patterns
-- `statusbar/nanoavb/nanoavb_example.cpp` - Complete usage example
+- [ACMP_STATE_MACHINES.md](ACMP_STATE_MACHINES.md): IEEE 1722.1-2021 ACMP.
+- [MILAN_ACMP.md](MILAN_ACMP.md): Milan v1.3 connection management.
+- [AEM_ENTITY_MODEL.md](AEM_ENTITY_MODEL.md): descriptors, `.aem` blobs,
+  symbols.
+- [MRP_STATE_MACHINES.md](MRP_STATE_MACHINES.md): the MRP participants
+  under `MvrpHandler` and `MsrpHandler<>`.
+- [GPTP_STATE_MACHINES.md](GPTP_STATE_MACHINES.md): the gPTP follower in
+  `statusbar/gptp/`.
+- Core's [SM_MODULE.md](../../core/docs/SM_MODULE.md) and
+  [TIME_POLICY.md](../../core/docs/TIME_POLICY.md).
