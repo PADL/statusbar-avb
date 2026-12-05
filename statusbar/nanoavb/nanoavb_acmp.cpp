@@ -255,14 +255,28 @@ void NanoAvbAcmpListener::fast_connect_tick(TimePoint const now)
         return;
     }
     next_fast_connect_attempt_ = now + FAST_CONNECT_RETRY;
-    // One attempt in flight at a time (the state machine is single-pending);
-    // the next disconnected goal gets its turn on a later tick.
-    for (auto const& goal : fast_connect_goals_) {
-        if (!is_connected(goal.listener_unique_id)) {
-            (void)fast_connect(goal.listener_unique_id, goal.talker_entity_id, goal.talker_unique_id, now);
-            return;
+    // One attempt in flight at a time (the state machine is single-pending),
+    // and the disconnected goals take turns: the search starts after the
+    // goal tried last. A goal whose talker never answers holds the one
+    // exchange for its CONNECT_TX_COMMAND and the retry (2000 ms each, IEEE
+    // 1722.1-2021 Table 8-1 and 8.2.4.2.4), and then the next goal has it.
+    if (auto const index = next_unconnected_goal()) {
+        auto const& goal = fast_connect_goals_[*index];
+        next_fast_connect_goal_ = *index + 1;
+        (void)fast_connect(goal.listener_unique_id, goal.talker_entity_id, goal.talker_unique_id, now);
+    }
+}
+
+auto NanoAvbAcmpListener::next_unconnected_goal() const noexcept -> std::optional<size_t>
+{
+    size_t const count = fast_connect_goals_.size();
+    for (size_t offset = 0; offset < count; ++offset) {
+        size_t const index = (next_fast_connect_goal_ + offset) % count;
+        if (!is_connected(fast_connect_goals_[index].listener_unique_id)) {
+            return index;
         }
     }
+    return std::nullopt;
 }
 
 auto NanoAvbAcmpListener::receive_talker_response(AcmpCommandResponse const& resp, TimePoint event_time) -> bool

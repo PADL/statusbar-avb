@@ -694,6 +694,63 @@ TEST(nanoavb_acmp_listener, fast_connect_goal_retries_and_clears_on_disconnect)
     EXPECT_TRUE(listener.fast_connect_goals().empty());
 }
 
+// The disconnected goals take turns, one exchange at a time and an attempt
+// at most every FAST_CONNECT_RETRY. A talker that never answers holds the
+// exchange for its CONNECT_TX_COMMAND and the retry, 2000 ms each (IEEE
+// 1722.1-2021 Table 8-1, 8.2.4.2.4); then the goal behind it has its turn,
+// and the absent talker is asked again in its next one.
+TEST(nanoavb_acmp_listener, fast_connect_goals_take_turns_so_an_absent_talker_holds_up_none)
+{
+    auto const absent = make_entity_id(0x01);
+    auto const listener_id = make_entity_id(0x02);
+    auto const present = make_entity_id(0x03);
+
+    std::vector<AcmpCommandResponse> commands;
+    AcmpListenerCallbacks callbacks;
+    callbacks.tx_command = [&](AcmpCommandResponse const& cmd) {
+        commands.push_back(cmd);
+        return true;
+    };
+    callbacks.tx_response = [](AcmpCommandResponse const&) { return true; };
+    NanoAvbAcmpListener listener{listener_id, callbacks, 2};
+    listener.start();
+    listener.set_fast_connect_goal(0, absent, 0);
+    listener.set_fast_connect_goal(1, present, 0);
+
+    // The present talker answers each command it is sent at once; the absent one never answers.
+    auto const answer_present = [&](AcmpCommandResponse const& cmd, statusbar::sm::TimePoint const now) {
+        AcmpCommandResponse resp = cmd;
+        resp.set_message_type(ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+        resp.set_status(ACMP_STATUS_SUCCESS);
+        resp.stream_id = make_stream_id(present, 0);
+        resp.stream_dest_mac = Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x03};
+        (void)listener.receive_talker_response(resp, now);
+    };
+    auto now = statusbar::sm::TimePoint{std::chrono::seconds{100}};
+    size_t handled = 0;
+    int connected_at_tick = -1;
+    for (int tick = 0; tick < 200; ++tick) {  // 100 ms ticks: 20 s
+        listener.tick(now);
+        for (; handled < commands.size(); ++handled) {
+            if (commands[handled].talker_entity_id == present) {
+                answer_present(commands[handled], now);
+            }
+        }
+        if (connected_at_tick < 0 && listener.is_connected(1)) {
+            connected_at_tick = tick;
+        }
+        now += std::chrono::milliseconds{100};
+    }
+
+    // Connected once the absent talker's exchange gave way: about 4 s, well within 6 s.
+    EXPECT_TRUE(connected_at_tick >= 0 && connected_at_tick <= 60);
+    EXPECT_TRUE(listener.is_connected(1));
+    EXPECT_FALSE(listener.is_connected(0));
+    // And the absent talker is still asked in its turns: more than its first exchange's two commands.
+    auto const to_absent = std::ranges::count_if(commands, [&](auto const& cmd) { return cmd.talker_entity_id == absent; });
+    EXPECT_TRUE(to_absent > 2);
+}
+
 // Sticky bindings: with enable_sticky_bindings(), a controller-made connect is
 // recorded as a fast-connect goal automatically and the goals-changed hook
 // fires (the persistence seam) — including for the clearing DISCONNECT_RX.

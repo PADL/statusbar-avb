@@ -294,7 +294,8 @@ class NanoAvbAcmpListener
         uint16_t talker_unique_id{0};
     };
 
-    /// How often tick() re-attempts a disconnected fast-connect goal.
+    /// How often tick() starts a fast-connect attempt at most; the
+    /// disconnected goals take turns.
     static constexpr auto FAST_CONNECT_RETRY = std::chrono::seconds{2};
     static constexpr size_t MAX_FAST_CONNECT_GOALS = 16;
 
@@ -307,8 +308,9 @@ class NanoAvbAcmpListener
     auto fast_connect(uint16_t listener_unique_id, Eui64 const& talker_id, uint16_t talker_unique_id, TimePoint now) -> bool;
 
     /// Remember a binding and keep fast-connecting until it succeeds —
-    /// tick() retries every FAST_CONNECT_RETRY while the sink is
-    /// disconnected (talker rebooted, we rebooted, response lost...). A
+    /// tick() tries it again in its turn among the disconnected goals while
+    /// the sink is disconnected (talker rebooted, we rebooted, response
+    /// lost...). A
     /// controller DISCONNECT_RX for the sink clears the goal (an operator
     /// tore the connection down on purpose); a talker departure does NOT
     /// (that is exactly the case fast connect exists to heal).
@@ -374,6 +376,9 @@ class NanoAvbAcmpListener
   private:
     void wire_listener_callbacks();
     void fast_connect_tick(TimePoint now);
+    /// The first disconnected goal at or after next_fast_connect_goal_,
+    /// wrapping round; nullopt when every goal's sink is connected.
+    [[nodiscard]] auto next_unconnected_goal() const noexcept -> std::optional<size_t>;
     /// Drive the state machine with @p ev at @p now, the time its actions'
     /// callbacks are told.
     void step(ListenerEvent ev, TimePoint now);
@@ -384,6 +389,8 @@ class NanoAvbAcmpListener
     statusbar::sg14::inplace_vector<FastConnectGoal, MAX_FAST_CONNECT_GOALS> fast_connect_goals_{};
     statusbar::sg14::inplace_function<void(), 64> on_goals_changed_{};
     TimePoint next_fast_connect_attempt_{};
+    /// Where the search for the next goal to try starts: just after the last one tried.
+    size_t next_fast_connect_goal_{0};
     /// The time of the receive/tick being handled: what the connect/disconnect
     /// callbacks are told (they fire from inside the state machine's actions).
     TimePoint last_event_time_{};
