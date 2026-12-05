@@ -23,6 +23,8 @@
 #include <optional>
 #include <string>
 
+#include <sys/socket.h>
+
 #if defined(__linux__)
 namespace statusbar::gptp {
 class SlaveSession;
@@ -74,6 +76,14 @@ inline void bind_to_device(int fd, std::string const& iface)
 /// loopback-suppression. `iface` selects the interface for the join;
 /// if empty the kernel chooses. Returns true on success.
 [[nodiscard]] auto configure_multicast(int fd, std::string const& iface, net::SocketAddress const& group, int ttl) -> bool;
+
+/// The setsockopt() configure_multicast() sets each option with:
+/// ::setsockopt, or a test's own, which sees each option without a socket.
+using SetSocketOptionFn = int (*)(int fd, int level, int name, void const* value, socklen_t size);
+
+/// configure_multicast(), each option set through @p set_option.
+[[nodiscard]] auto configure_multicast(
+    int fd, std::string const& iface, net::SocketAddress const& group, int ttl, SetSocketOptionFn set_option) -> bool;
 
 /// The pollfd set for one session loop iteration. Capped at 2 (gptp +
 /// udp); the templated session loop drives its periodic ticks via

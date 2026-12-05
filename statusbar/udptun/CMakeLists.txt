@@ -49,7 +49,9 @@ statusbar_add_module(
   udptun_audio_ingest_test.cpp
   udptun_audio_egress_test.cpp
   udptun_session_helpers_test.cpp
-  udptun_loss_snapshot_test.cpp)
+  udptun_loss_snapshot_test.cpp
+  FUNCTIONAL_TESTS
+  udptun_reflect_functional_test.cpp)
 
 # Fuzz harnesses (built only when -DENABLE_FUZZING=ON; defaults ON for Clang).
 # The AAF-v1/AnnexJ codec parses WAN-untrusted inter-site tunnel datagrams.

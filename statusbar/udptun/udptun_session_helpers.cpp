@@ -66,10 +66,17 @@ auto same_host(net::SocketAddress const& a, net::SocketAddress const& b) -> bool
 }
 
 namespace {
-auto configure_multicast_sending(int fd, std::string const& iface, sockaddr_in const* sin, int ttl) -> bool;
+auto configure_multicast_sending(int fd, std::string const& iface, sockaddr_in const* sin, int ttl, SetSocketOptionFn set_option)
+    -> bool;
 }  // namespace
 
 auto configure_multicast(int fd, std::string const& iface, net::SocketAddress const& group, int ttl) -> bool
+{
+    return configure_multicast(fd, iface, group, ttl, &::setsockopt);
+}
+
+auto configure_multicast(
+    int fd, std::string const& iface, net::SocketAddress const& group, int ttl, SetSocketOptionFn const set_option) -> bool
 {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     auto const* sin = reinterpret_cast<sockaddr_in const*>(group.sockaddr());
@@ -80,24 +87,25 @@ auto configure_multicast(int fd, std::string const& iface, net::SocketAddress co
     ip_mreq mreq{};
     mreq.imr_multiaddr = sin->sin_addr;
     mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-    if (::setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+    if (set_option(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
         logging::console().error("IP_ADD_MEMBERSHIP failed: {}", logging::embed<48>(::strerror(errno)));
         return false;
     }
-    return configure_multicast_sending(fd, iface, sin, ttl);
+    return configure_multicast_sending(fd, iface, sin, ttl, set_option);
 }
 
 namespace {
 
 /// configure_multicast() once the group is joined: the TTL, no loopback, and the interface.
-auto configure_multicast_sending(int fd, std::string const& iface, sockaddr_in const* sin, int ttl) -> bool
+auto configure_multicast_sending(
+    int fd, std::string const& iface, sockaddr_in const* sin, int ttl, SetSocketOptionFn const set_option) -> bool
 {
     int const ttl_val = ttl;
-    if (::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl_val, sizeof(ttl_val)) < 0) {
+    if (set_option(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl_val, sizeof(ttl_val)) < 0) {
         logging::console().warning("IP_MULTICAST_TTL failed: {}", logging::embed<48>(::strerror(errno)));
     }
     int const loop = 0;
-    ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+    set_option(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
 
     if (!iface.empty()) {
         unsigned const idx = ::if_nametoindex(iface.c_str());
@@ -109,11 +117,11 @@ auto configure_multicast_sending(int fd, std::string const& iface, sockaddr_in c
             mreqn.imr_multiaddr = sin->sin_addr;
             mreqn.imr_address.s_addr = htonl(INADDR_ANY);
             mreqn.imr_ifindex = static_cast<int>(idx);
-            ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &mreqn, sizeof(mreqn));
+            set_option(fd, IPPROTO_IP, IP_MULTICAST_IF, &mreqn, sizeof(mreqn));
 #    else
             // macOS / BSD use a 4-byte interface index for IP_MULTICAST_IF.
             uint32_t const idx32 = idx;
-            ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &idx32, sizeof(idx32));
+            set_option(fd, IPPROTO_IP, IP_MULTICAST_IF, &idx32, sizeof(idx32));
 #    endif
 #endif
         }

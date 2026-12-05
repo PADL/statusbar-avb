@@ -12,8 +12,14 @@
 #include "statusbar/net/net.hpp"
 #include "statusbar/test/test.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 using namespace statusbar;
 
@@ -104,6 +110,95 @@ TEST(session_helpers, ptp_no_mlock_keeps_the_wan_timer_from_locking_memory)
 #else
     SKIP("the ptp4l time source is Linux-only");
 #endif
+}
+
+//
+// configure_multicast(): the options it sets, seen through its set_option
+// seam, with no socket.
+//
+
+namespace {
+
+/// One option as configure_multicast() set it.
+struct SetOption
+{
+    int level{};
+    int name{};
+    socklen_t size{};
+    int int_value{-1};     ///< for an int-sized option
+    uint32_t group_be{0};  ///< for IP_ADD_MEMBERSHIP, the group, network order
+};
+
+/// What record_option() has seen, and the option name it refuses.
+struct Recorder
+{
+    std::vector<SetOption> options{};
+    int refused_name{-1};
+};
+
+auto recorder() -> Recorder&
+{
+    static Recorder r{};
+    return r;
+}
+
+auto record_option(int /*fd*/, int level, int name, void const* value, socklen_t size) -> int
+{
+    SetOption seen{.level = level, .name = name, .size = size};
+    if (size == sizeof(int)) {
+        seen.int_value = *static_cast<int const*>(value);
+    }
+    if (name == IP_ADD_MEMBERSHIP) {
+        seen.group_be = static_cast<ip_mreq const*>(value)->imr_multiaddr.s_addr;
+    }
+    recorder().options.push_back(seen);
+    return name == recorder().refused_name ? -1 : 0;
+}
+
+auto find_option(int const name) -> SetOption const*
+{
+    for (auto const& o : recorder().options) {
+        if (o.name == name && o.level == IPPROTO_IP) {
+            return &o;
+        }
+    }
+    return nullptr;
+}
+
+auto const kGroup = net::SocketAddress::ipv4(239, 255, 42, 7, 17220);
+
+}  // namespace
+
+TEST(session_helpers, configure_multicast_joins_the_group_then_sets_the_ttl_and_no_loopback)
+{
+    recorder() = Recorder{};
+    EXPECT_TRUE(udptun::configure_multicast(3, "", kGroup, 5, &record_option));
+
+    auto const* join = find_option(IP_ADD_MEMBERSHIP);
+    auto const* ttl = find_option(IP_MULTICAST_TTL);
+    auto const* loop = find_option(IP_MULTICAST_LOOP);
+    EXPECT_TRUE(join != nullptr && join->group_be == htonl(0xEFFF2A07U));
+    EXPECT_TRUE(ttl != nullptr && ttl->int_value == 5);
+    EXPECT_TRUE(loop != nullptr && loop->int_value == 0);
+    // No interface named: the kernel picks the one to send on.
+    EXPECT_TRUE(find_option(IP_MULTICAST_IF) == nullptr);
+    EXPECT_EQ(recorder().options.size(), size_t{3});
+    EXPECT_EQ(recorder().options.front().name, IP_ADD_MEMBERSHIP);
+}
+
+TEST(session_helpers, configure_multicast_refused_the_group_sets_nothing_more_and_fails)
+{
+    recorder() = Recorder{.refused_name = IP_ADD_MEMBERSHIP};
+    EXPECT_FALSE(udptun::configure_multicast(3, "", kGroup, 5, &record_option));
+    EXPECT_EQ(recorder().options.size(), size_t{1});
+}
+
+TEST(session_helpers, configure_multicast_refused_the_ttl_still_turns_loopback_off)
+{
+    recorder() = Recorder{.refused_name = IP_MULTICAST_TTL};
+    EXPECT_TRUE(udptun::configure_multicast(3, "", kGroup, 9, &record_option));
+    auto const* loop = find_option(IP_MULTICAST_LOOP);
+    EXPECT_TRUE(loop != nullptr && loop->int_value == 0);
 }
 
 TEST_MAIN(statusbar_udptun, udptun_session_helpers_test)

@@ -1146,4 +1146,84 @@ TEST(nanoavb_net_handlers, a_handler_whose_socket_did_not_open_can_still_be_reac
     EXPECT_EQ(handlers.atdecc_handler().tick_count(), 0);
 }
 
+//
+// setup_nanoavb_callbacks(): the components wired to the reactor's handlers,
+// as an entity host wires them
+//
+
+namespace {
+
+/// two_stream_components() wired by setup_nanoavb_callbacks() to handlers on
+/// no interface: nothing opens, and the handlers are driven by hand.
+struct WiredOnNoInterface
+{
+    std::unique_ptr<NanoAvbComponents> components{two_stream_components()};
+    itc::StopToken stop{};
+    net::MessageReactor reactor{stop, []() noexcept -> int64_t { return 0; }, 5};
+    NanoAvbNetHandlers handlers{"no-such-interface-0", *components};
+
+    WiredOnNoInterface()
+    {
+        handlers.add_to_reactor(reactor);
+        setup_nanoavb_callbacks(*components, handlers);
+    }
+    WiredOnNoInterface(WiredOnNoInterface const&) = delete;
+    auto operator=(WiredOnNoInterface const&) -> WiredOnNoInterface& = delete;
+
+    [[nodiscard]] auto advertised_grandmaster() const -> gptp::ClockIdentity
+    {
+        return components->adp_advertiser.adpdu().gptp_grandmaster_id;
+    }
+};
+
+}  // namespace
+
+TEST(nanoavb_wiring, the_grandmaster_the_announces_name_is_advertised_until_it_is_lost)
+{
+    WiredOnNoInterface wired;
+    auto& gptp_handler = wired.handlers.gptp_handler();
+    EXPECT_TRUE(wired.advertised_grandmaster() == gptp::ClockIdentity{});
+
+    gptp_handler.observe_announce(ONE_SECOND_NS, announce_from(kGmA));
+    EXPECT_TRUE(wired.advertised_grandmaster() == kGmA);
+
+    // logMessageInterval 0: held for three seconds of silence.
+    gptp_handler.tick(4 * ONE_SECOND_NS);
+    EXPECT_FALSE(gptp_handler.has_grandmaster());
+    EXPECT_TRUE(wired.advertised_grandmaster() == gptp::ClockIdentity{});
+}
+
+TEST(nanoavb_wiring, a_new_path_trace_is_told_to_a_registered_controller_as_get_as_path)
+{
+    WiredOnNoInterface wired;
+    auto& aem = wired.components->aem_handler;
+    auto& gptp_handler = wired.handlers.gptp_handler();
+    aem.set_get_as_path([&gptp_handler](uint16_t const index, AsPath& path) {
+        std::ranges::copy(gptp_handler.path_trace(), std::back_inserter(path));
+        return index == 0;
+    });
+    std::vector<ieee::Eui48> as_path_told_to{};
+    aem.set_send_response([&as_path_told_to](ieee::Eui48 const& dest, std::span<uint8_t const> const pdu) {
+        atdecc::AemDu du{};
+        if (pdu.size() >= atdecc::AemDu::LENGTH) {
+            span_load(du, pdu.first(atdecc::AemDu::LENGTH));
+        }
+        if (du.is_unsolicited() && du.command_code() == atdecc::AEM_COMMAND_GET_AS_PATH) {
+            as_path_told_to.push_back(dest);
+        }
+        return true;
+    });
+    wired.handlers.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
+
+    AsPath through_bridge{};
+    through_bridge.push_back(kGmA.to_eui64());
+    through_bridge.push_back(ieee::Eui64{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0x02});
+    gptp_handler.observe_announce(ONE_SECOND_NS, announce_from(kGmA), through_bridge);
+    EXPECT_TRUE((as_path_told_to == std::vector<ieee::Eui48>{WATCHER_MAC}));
+
+    // The same path again is no change.
+    gptp_handler.observe_announce(2 * ONE_SECOND_NS, announce_from(kGmA), through_bridge);
+    EXPECT_EQ(as_path_told_to.size(), size_t{1});
+}
+
 TEST_MAIN(statusbar_nanoavb, nanoavb_components_functional_test)
