@@ -1130,6 +1130,44 @@ TEST(avb_entity_kit_acmp, after_a_link_bounce_the_listener_is_reserved_and_strea
     EXPECT_TRUE(pair.talker_transmits());
 }
 
+// Milan v1.3 Annex B.1: across a grandmaster change the media clocks hold
+// over and the streams keep flowing. A lost grandmaster takes both ends to
+// Degraded, a reported state: the talker stays advertised and sending, the
+// listener stays reserved, and the relock returns both to Ready with no
+// second bring-up (no new advertise, nothing withdrawn).
+TEST(avb_entity_kit_acmp, a_lost_grandmaster_degrades_both_ends_and_the_stream_keeps_flowing)
+{
+    KitPair pair{"milan13"};
+    talker_advertises(pair, 1);
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_EQ(pair.listener_srp_state(), nanoavb::ListenerReservationState::Ready);
+    EXPECT_TRUE(pair.talker_transmits());
+    auto const& talker_msrp = pair.talker->host().components().msrp_handler;
+    auto const declared = talker_msrp.get_talker_stream(pair.stream_id())->state;
+    EXPECT_TRUE(declared == nanoavb::TalkerReservationState::Advertising || declared == nanoavb::TalkerReservationState::Ready);
+
+    pair.talker->on_gptp_announce(pair.now, false);
+    pair.listener->on_gptp_announce(pair.now, false);
+    EXPECT_EQ(pair.talker->host().state_string(), "Degraded");
+    EXPECT_EQ(pair.listener->host().state_string(), "Degraded");
+    EXPECT_TRUE(pair.talker->host().streams_up());
+
+    pair.run(6 * ROUNDS_PER_SECOND);  // past Milan's five seconds of holdover
+    EXPECT_EQ(talker_msrp.get_talker_stream(pair.stream_id())->state, declared);
+    EXPECT_EQ(pair.listener_srp_state(), nanoavb::ListenerReservationState::Ready);
+    EXPECT_TRUE(pair.talker_transmits());
+
+    pair.talker->on_gptp_announce(pair.now, true);
+    pair.listener->on_gptp_announce(pair.now, true);
+    EXPECT_EQ(pair.talker->host().state_string(), "Ready");
+    EXPECT_EQ(pair.listener->host().state_string(), "Ready");
+    pair.run(ROUNDS_PER_SECOND);
+    EXPECT_EQ(talker_msrp.get_talker_stream(pair.stream_id())->state, declared);
+    EXPECT_EQ(pair.listener_srp_state(), nanoavb::ListenerReservationState::Ready);
+    EXPECT_TRUE(pair.talker_transmits());
+}
+
 TEST(avb_entity_kit_acmp, a_milan_listener_bound_to_a_milan_talker_settles_reserves_and_is_streamed_to)
 {
     using atdecc::MilanSinkState;

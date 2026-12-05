@@ -5,6 +5,7 @@
 
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/sm/sm_dsl.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -22,7 +23,8 @@ struct Callbacks
     statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> init_iface{};
     statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> start_protocols{};
     statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> enter_ready{};
-    statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> degrade_stop_streams{};
+    statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> report_degraded{};
+    statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> report_relocked{};
     statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> stop_all{};
     statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> timeout_gptp{};  // Called when gPTP lock times out
 };
@@ -45,6 +47,11 @@ struct Context
 //   Down --LinkUp--> Init (gPTP starting) --GptpLocked--> Ready (SRP+streaming)
 //   Ready --GptpLost--> Degraded --GptpLocked--> Ready   (dynamic re-lock)
 //   any --LinkDown--> Down;  Init --Timeout--> Down       (gPTP-lock watchdog)
+//
+// Degraded is a reported state only: SRP and the streams stay up through a
+// grandmaster loss (Milan v1.3 Annex B.1: the media clocks hold over across a
+// grandmaster change and the streams keep flowing), and the return to Ready
+// runs no bring-up again.
 struct Def
 {
     using Context = supervisor_sm::Context;
@@ -73,45 +80,39 @@ struct Def
 void init_iface(Context& ctx, TimePoint time);
 void start_protocols(Context& ctx, TimePoint time);
 void enter_ready(Context& ctx, TimePoint time);
-void degrade_stop_streams(Context& ctx, TimePoint time);
+void report_degraded(Context& ctx, TimePoint time);
+void report_relocked(Context& ctx, TimePoint time);
 void stop_all(Context& ctx, TimePoint time);
 void timeout_gptp(Context& ctx, TimePoint time);
 
-inline constexpr auto table = []() -> TransitionTable<Def> {
-    using S = Def::State;
-    using E = Def::Event;
-    using T = Transitions<Def>;
-    TransitionTable<Def> t{};
+using Actions = DslActions<Def, init_iface, start_protocols, enter_ready, report_degraded, report_relocked, stop_all, timeout_gptp>;
 
-    t.at(S::Start, E::UCT) = T::action<init_iface>(S::Down);
+inline constexpr auto table = parse_transition_table<Def, Actions>(R"(
+    # Every arrival in Down stops all protocols. Also fires after init_iface
+    # on the initial UCT edge (a no-op on a fresh context) and after
+    # timeout_gptp (which does not stop anything itself).
+    state Down { entry: stop_all }
 
-    t.at(S::Down, E::LinkUp) = T::action<start_protocols>(S::Init);
-    // LinkDown while already Down is ignored (no table row): with the Down
-    // entry hook, an explicit self-loop would re-run stop_all and notify
-    // the observer on every repeat, where today it is a silent no-op.
+    Start    -> Down     : UCT        / init_iface
 
-    // gPTP lock alone enables SRP + streaming (no VLAN-registration gate).
-    t.at(S::Init, E::GptpLocked) = T::transition(S::Ready);
-    t.at(S::Init, E::LinkDown) = T::transition(S::Down);
-    t.at(S::Init, E::Timeout) = T::action<timeout_gptp>(S::Down);  // gPTP lock timeout
+    Down     -> Init     : LinkUp     / start_protocols
+    # LinkDown while already Down is ignored (no row): with the Down entry
+    # hook, a self-loop would re-run stop_all and notify the observer on
+    # every repeat.
 
-    t.at(S::Ready, E::GptpLost) = T::action<degrade_stop_streams>(S::Degraded);
-    t.at(S::Ready, E::LinkDown) = T::transition(S::Down);
+    # gPTP lock alone enables SRP + streaming (no VLAN-registration gate).
+    Init     -> Ready    : GptpLocked / enter_ready
+    Init     -> Down     : LinkDown
+    Init     -> Down     : Timeout    / timeout_gptp     # gPTP lock timeout
 
-    // gPTP came back: restart SRP + streaming.
-    t.at(S::Degraded, E::GptpLocked) = T::transition(S::Ready);
-    t.at(S::Degraded, E::LinkDown) = T::transition(S::Down);
+    # The grandmaster went away: report it; SRP and the streams stay up.
+    Ready    -> Degraded : GptpLost   / report_degraded
+    Ready    -> Down     : LinkDown
 
-    // Entry hook: reaching Ready runs the same bring-up from Init or Degraded.
-    t.on_entry(S::Ready) = T::hook<enter_ready>();
-
-    // Entry hook: every arrival in Down stops all protocols. Also fires
-    // after init_iface on the initial UCT edge (a no-op on a fresh
-    // context) and after timeout_gptp (which no longer stops explicitly).
-    t.on_entry(S::Down) = T::hook<stop_all>();
-
-    return t;
-}();
+    # gPTP locked again: report it. Nothing was stopped, so nothing restarts.
+    Degraded -> Ready    : GptpLocked / report_relocked
+    Degraded -> Down     : LinkDown
+)");
 
 using Machine = StateMachine<Def, table>;
 

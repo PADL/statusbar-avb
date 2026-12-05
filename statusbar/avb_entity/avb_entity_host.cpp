@@ -556,6 +556,10 @@ void AvbEntityHost::on_gptp_announce(TimePoint const time, bool const has_grandm
 {
     if (has_grandmaster && !gptp_ctx_.time_locked) {
         gptp_.handle_event(gptp_ctx_, nanoavb::gptp_sm::Def::Event::LockedStable, time);
+        return;
+    }
+    if (!has_grandmaster && gptp_.current_state() == nanoavb::gptp_sm::Def::State::Locked) {
+        gptp_.handle_event(gptp_ctx_, nanoavb::gptp_sm::Def::Event::LockLost, time);
     }
 }
 
@@ -574,6 +578,14 @@ void AvbEntityHost::on_timeout(TimePoint const time)
 auto AvbEntityHost::is_ready() const noexcept -> bool
 {
     return supervisor_.current_state() == nanoavb::supervisor_sm::Def::State::Ready;
+}
+
+auto AvbEntityHost::streams_up() const noexcept -> bool
+{
+    // Degraded holds the streams over (Milan v1.3 Annex B.1), so SRP and
+    // streaming are as up there as in Ready.
+    auto const state = supervisor_.current_state();
+    return state == nanoavb::supervisor_sm::Def::State::Ready || state == nanoavb::supervisor_sm::Def::State::Degraded;
 }
 
 auto AvbEntityHost::state_string() const -> std::string_view
@@ -602,6 +614,7 @@ auto AvbEntityHost::state_string() const -> std::string_view
 void AvbEntityHost::wire_callbacks()
 {
     wire_supervisor_callbacks();
+    wire_grandmaster_callbacks();
     wire_gptp_callbacks();
     wire_mvrp_callbacks();
     wire_srp_callbacks();
@@ -632,17 +645,6 @@ void AvbEntityHost::wire_supervisor_callbacks()
         listener_engine_ctx_.play_allowed = true;
     };
 
-    supervisor_ctx_.callbacks.degrade_stop_streams = [this](auto& /*ctx*/, TimePoint time) -> void {
-        talker_engine_.handle_event(talker_engine_ctx_, nanoavb::talker_engine_sm::Def::Event::GateStop, time);
-        listener_engine_.handle_event(listener_engine_ctx_, nanoavb::listener_engine_sm::Def::Event::GateStop, time);
-        talker_engine_ctx_.send_allowed = false;
-        listener_engine_ctx_.play_allowed = false;
-        msrp_talker_.handle_event(msrp_talker_ctx_, nanoavb::msrp_talker_sm::Def::Event::StopAdvertise, time);
-        mvrp_.reset();
-        msrp_talker_.reset();
-        msrp_listener_.reset();
-    };
-
     supervisor_ctx_.callbacks.stop_all = [this](auto& /*ctx*/, TimePoint time) -> void {
         leave_adp(time);
         stop_engines(time);
@@ -651,6 +653,20 @@ void AvbEntityHost::wire_supervisor_callbacks()
 
     supervisor_ctx_.callbacks.timeout_gptp = [log = ctl_log()](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
         log.warning("supervisor: gPTP lock timeout");
+    };
+}
+
+void AvbEntityHost::wire_grandmaster_callbacks()
+{
+    // Milan v1.3 Annex B.1: across a grandmaster change the media clocks hold
+    // over and the streams keep flowing. Degraded reports the loss and stops
+    // nothing: the talker stays advertised, SRP stays declared, the streams
+    // run on; the talkers' tu is already set by notify_grandmaster_lost.
+    supervisor_ctx_.callbacks.report_degraded = [log = ctl_log()](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
+        log.warning("supervisor: grandmaster lost; streams and SRP held over (Degraded)");
+    };
+    supervisor_ctx_.callbacks.report_relocked = [log = ctl_log()](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
+        log.status("supervisor: grandmaster back; Ready");
     };
 }
 
@@ -700,7 +716,7 @@ void AvbEntityHost::wire_msrp_talker_callbacks()
         }
     };
     msrp_talker_ctx_.callbacks.mark_ready = [this](auto& /*ctx*/, TimePoint time) -> void {
-        if (supervisor_.current_state() == nanoavb::supervisor_sm::Def::State::Ready) {
+        if (streams_up()) {
             talker_engine_.handle_event(talker_engine_ctx_, nanoavb::talker_engine_sm::Def::Event::AudioReady, time);
         }
     };
@@ -749,7 +765,7 @@ void AvbEntityHost::wire_msrp_listener_callbacks()
     msrp_listener_ctx_.callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     msrp_listener_ctx_.callbacks.msrp_listener_ready = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     msrp_listener_ctx_.callbacks.mark_ready = [this](auto& /*ctx*/, TimePoint time) -> void {
-        if (supervisor_.current_state() == nanoavb::supervisor_sm::Def::State::Ready) {
+        if (streams_up()) {
             listener_engine_.handle_event(listener_engine_ctx_, nanoavb::listener_engine_sm::Def::Event::GateListen, time);
         }
     };

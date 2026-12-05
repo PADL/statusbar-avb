@@ -119,6 +119,7 @@ struct SupervisedNanoAvb
     void wire_control_callbacks(statusbar::nanoavb::NanoAvbComponents& components)
     {
         wire_supervisor_callbacks(components);
+        wire_grandmaster_callbacks();
         wire_gptp_callbacks();
         wire_mvrp_join_callbacks();
         wire_mvrp_leave_callbacks();
@@ -136,6 +137,23 @@ struct SupervisedNanoAvb
         wire_talker_engine_stop_callbacks();
         wire_listener_engine_callbacks();
         wire_listener_engine_stop_callbacks();
+    }
+
+    // A lost grandmaster is reported and stops nothing: the streams and SRP
+    // hold over until gPTP locks again (Milan v1.3 Annex B.1).
+    void wire_grandmaster_callbacks()
+    {
+        supervisor_ctx.callbacks.report_degraded = [](auto& ctx, TimePoint time) {
+            (void)ctx;
+            (void)time;
+            std::print("[supervisor] report_degraded: grandmaster lost - streams and SRP held over\n");
+        };
+
+        supervisor_ctx.callbacks.report_relocked = [](auto& ctx, TimePoint time) {
+            (void)ctx;
+            (void)time;
+            std::print("[supervisor] report_relocked: gPTP locked again - Ready, nothing restarted\n");
+        };
     }
 
     void wire_supervisor_callbacks(statusbar::nanoavb::NanoAvbComponents& components)
@@ -175,18 +193,6 @@ struct SupervisedNanoAvb
             mvrp.handle_event(mvrp_ctx, statusbar::nanoavb::mvrp_sm::Def::Event::Acquire, time);
             talker_engine_ctx.send_allowed = true;
             listener_engine_ctx.play_allowed = true;
-        };
-
-        supervisor_ctx.callbacks.degrade_stop_streams = [this](auto& ctx, TimePoint time) {
-            (void)ctx;
-            std::print("[supervisor] degrade_stop_streams: gPTP lost - stopping SRP + streams\n");
-            talker_engine.handle_event(talker_engine_ctx, statusbar::nanoavb::talker_engine_sm::Def::Event::GateStop, time);
-            listener_engine.handle_event(listener_engine_ctx, statusbar::nanoavb::listener_engine_sm::Def::Event::GateStop, time);
-            talker_engine_ctx.send_allowed = false;
-            listener_engine_ctx.play_allowed = false;
-            mvrp.reset();
-            msrp_talker.reset();
-            msrp_listener.reset();
         };
 
         supervisor_ctx.callbacks.stop_all = [this, &components](auto& ctx, TimePoint time) {
@@ -534,6 +540,11 @@ struct SupervisedNanoAvb
         if (has_grandmaster && !gptp_ctx.time_locked) {
             // First grandmaster seen - gPTP is now locked
             gptp.handle_event(gptp_ctx, statusbar::nanoavb::gptp_sm::Def::Event::LockedStable, time);
+            return;
+        }
+        if (!has_grandmaster && gptp.current_state() == statusbar::nanoavb::gptp_sm::Def::State::Locked) {
+            // The grandmaster went away: the supervisor reports Degraded
+            gptp.handle_event(gptp_ctx, statusbar::nanoavb::gptp_sm::Def::Event::LockLost, time);
         }
     }
 
@@ -589,8 +600,9 @@ struct SupervisedNanoAvb
     {
         using statusbar::nanoavb::supervisor_sm::Def;
         auto const state = supervisor.current_state();
-        return (state == Def::State::Degraded || state == Def::State::Down) && recovery_attempts > 0 &&
-            recovery_attempts < MAX_RECOVERY_ATTEMPTS;
+        // Not Degraded: a lost grandmaster holds the streams over and waits
+        // for gPTP to lock again; cycling the link would stop them.
+        return state == Def::State::Down && recovery_attempts > 0 && recovery_attempts < MAX_RECOVERY_ATTEMPTS;
     }
 
     /// Print current state of all state machines
@@ -804,8 +816,8 @@ struct PtpWakeHandler
     void note_grandmaster(TimePoint const now)
     {
         bool const has_gm = handlers.gptp_handler().has_grandmaster();
-        if (has_gm && !had_grandmaster) {
-            supervised.on_gptp_announce(now, true);
+        if (has_gm != had_grandmaster) {
+            supervised.on_gptp_announce(now, has_gm);
         }
         had_grandmaster = has_gm;
     }

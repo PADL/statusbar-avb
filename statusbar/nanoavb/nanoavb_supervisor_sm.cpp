@@ -31,10 +31,17 @@ void enter_ready(Context& ctx, TimePoint time)
     }
 }
 
-void degrade_stop_streams(Context& ctx, TimePoint time)
+void report_degraded(Context& ctx, TimePoint time)
 {
-    if (ctx.callbacks.degrade_stop_streams) {
-        ctx.callbacks.degrade_stop_streams(ctx, time);
+    if (ctx.callbacks.report_degraded) {
+        ctx.callbacks.report_degraded(ctx, time);
+    }
+}
+
+void report_relocked(Context& ctx, TimePoint time)
+{
+    if (ctx.callbacks.report_relocked) {
+        ctx.callbacks.report_relocked(ctx, time);
     }
 }
 

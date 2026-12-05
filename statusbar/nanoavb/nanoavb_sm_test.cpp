@@ -80,7 +80,7 @@ TEST(nanoavb_supervisor_sm, gptp_locked_to_ready)
 
     EXPECT_EQ(machine.current_state(), supervisor::Def::State::Ready);
     EXPECT_TRUE(ready_called);
-    EXPECT_EQ(machine.last_action, "");  // enter_ready moved to the Ready entry hook
+    EXPECT_EQ(machine.last_action, "enter_ready");  // the Init -> Ready action, not an entry hook
 }
 
 TEST(nanoavb_supervisor_sm, gptp_lost_then_relock_is_dynamic)
@@ -89,27 +89,36 @@ TEST(nanoavb_supervisor_sm, gptp_lost_then_relock_is_dynamic)
     supervisor::Context ctx;
     int ready_count = 0;
     int degrade_count = 0;
+    int relock_count = 0;
+    int stop_count = 0;
     ctx.callbacks.init_iface = [](supervisor::Context&, TimePoint) {};
     ctx.callbacks.start_protocols = [](supervisor::Context&, TimePoint) {};
     ctx.callbacks.enter_ready = [&](supervisor::Context&, TimePoint) { ++ready_count; };
-    ctx.callbacks.degrade_stop_streams = [&](supervisor::Context&, TimePoint) { ++degrade_count; };
+    ctx.callbacks.report_degraded = [&](supervisor::Context&, TimePoint) { ++degrade_count; };
+    ctx.callbacks.report_relocked = [&](supervisor::Context&, TimePoint) { ++relock_count; };
+    ctx.callbacks.stop_all = [&](supervisor::Context&, TimePoint) { ++stop_count; };
 
     machine.handle_event(ctx, supervisor::Def::Event::UCT, TimePoint{});
     machine.handle_event(ctx, supervisor::Def::Event::LinkUp, TimePoint{});
     machine.handle_event(ctx, supervisor::Def::Event::GptpLocked, TimePoint{});
     EXPECT_EQ(machine.current_state(), supervisor::Def::State::Ready);
+    EXPECT_EQ(ready_count, 1);
+    stop_count = 0;  // the Down entry hook fired on the initial UCT
 
-    // gPTP lost -> Degraded (tear down SRP + streams)
+    // gPTP lost -> Degraded: reported only (Milan v1.3 Annex B.1, the streams hold over)
     machine.handle_event(ctx, supervisor::Def::Event::GptpLost, TimePoint{});
     EXPECT_EQ(machine.current_state(), supervisor::Def::State::Degraded);
-    EXPECT_EQ(machine.last_action, "degrade_stop_streams");
+    EXPECT_EQ(machine.last_action, "report_degraded");
 
-    // gPTP re-locked -> Ready again (dynamic)
+    // gPTP re-locked -> Ready again, with no second bring-up
     machine.handle_event(ctx, supervisor::Def::Event::GptpLocked, TimePoint{});
     EXPECT_EQ(machine.current_state(), supervisor::Def::State::Ready);
+    EXPECT_EQ(machine.last_action, "report_relocked");
 
-    EXPECT_EQ(ready_count, 2);
+    EXPECT_EQ(ready_count, 1);
     EXPECT_EQ(degrade_count, 1);
+    EXPECT_EQ(relock_count, 1);
+    EXPECT_EQ(stop_count, 0);
 }
 
 TEST(nanoavb_supervisor_sm, timeout_in_init_goes_to_down)
@@ -184,7 +193,7 @@ TEST(nanoavb_supervisor_sm, gptp_lost_null_callbacks)
     sm_test::Observed<supervisor::Def, supervisor::table> machine;
     supervisor::Context ctx;
 
-    // Only set the callbacks needed to reach Ready; leave degrade_stop_streams null.
+    // Only set the callbacks needed to reach Ready; leave report_degraded and report_relocked null.
     ctx.callbacks.init_iface = [](supervisor::Context&, TimePoint) {};
     ctx.callbacks.start_protocols = [](supervisor::Context&, TimePoint) {};
     ctx.callbacks.enter_ready = [](supervisor::Context&, TimePoint) {};
@@ -194,9 +203,13 @@ TEST(nanoavb_supervisor_sm, gptp_lost_null_callbacks)
     machine.handle_event(ctx, supervisor::Def::Event::GptpLocked, TimePoint{});
     EXPECT_EQ(machine.current_state(), supervisor::Def::State::Ready);
 
-    // GptpLost in Ready -> Degraded (calls degrade_stop_streams, which is null — must not crash)
+    // GptpLost in Ready -> Degraded (calls report_degraded, which is null — must not crash)
     machine.handle_event(ctx, supervisor::Def::Event::GptpLost, TimePoint{});
     EXPECT_EQ(machine.current_state(), supervisor::Def::State::Degraded);
+
+    // GptpLocked in Degraded -> Ready (calls report_relocked, also null)
+    machine.handle_event(ctx, supervisor::Def::Event::GptpLocked, TimePoint{});
+    EXPECT_EQ(machine.current_state(), supervisor::Def::State::Ready);
 }
 
 //
@@ -581,15 +594,24 @@ TEST(nanoavb_mvrp_sm, full_join_leave_cycle)
 }
 
 // ===========================================================================
-// Supervisor SM — degrade_stop_streams direct tests
+// Supervisor SM — report_degraded / report_relocked direct tests
 // ===========================================================================
 
-TEST(nanoavb_supervisor_degrade, degrade_stop_streams_invokes_callback)
+TEST(nanoavb_supervisor_degrade, report_degraded_invokes_callback)
 {
     supervisor::Context ctx;
     bool called = false;
-    ctx.callbacks.degrade_stop_streams = [&](supervisor::Context&, TimePoint) { called = true; };
-    statusbar::nanoavb::supervisor_sm::degrade_stop_streams(ctx, TimePoint{});
+    ctx.callbacks.report_degraded = [&](supervisor::Context&, TimePoint) { called = true; };
+    statusbar::nanoavb::supervisor_sm::report_degraded(ctx, TimePoint{});
+    EXPECT_TRUE(called);
+}
+
+TEST(nanoavb_supervisor_degrade, report_relocked_invokes_callback)
+{
+    supervisor::Context ctx;
+    bool called = false;
+    ctx.callbacks.report_relocked = [&](supervisor::Context&, TimePoint) { called = true; };
+    statusbar::nanoavb::supervisor_sm::report_relocked(ctx, TimePoint{});
     EXPECT_TRUE(called);
 }
 
@@ -598,7 +620,8 @@ TEST(nanoavb_supervisor_degrade, null_callback_no_crash)
     supervisor::Context ctx;
     // No callback installed: the action must guard against the empty callback
     // and return without crashing.
-    statusbar::nanoavb::supervisor_sm::degrade_stop_streams(ctx, TimePoint{});
+    statusbar::nanoavb::supervisor_sm::report_degraded(ctx, TimePoint{});
+    statusbar::nanoavb::supervisor_sm::report_relocked(ctx, TimePoint{});
 }
 
 TEST(nanoavb_supervisor_degrade, gptp_lost_ready_triggers_degrade)
@@ -609,7 +632,7 @@ TEST(nanoavb_supervisor_degrade, gptp_lost_ready_triggers_degrade)
     ctx.callbacks.init_iface = [](supervisor::Context&, TimePoint) {};
     ctx.callbacks.start_protocols = [](supervisor::Context&, TimePoint) {};
     ctx.callbacks.enter_ready = [](supervisor::Context&, TimePoint) {};
-    ctx.callbacks.degrade_stop_streams = [&](supervisor::Context&, TimePoint) { called = true; };
+    ctx.callbacks.report_degraded = [&](supervisor::Context&, TimePoint) { called = true; };
 
     machine.handle_event(ctx, supervisor::Def::Event::UCT, TimePoint{});
     machine.handle_event(ctx, supervisor::Def::Event::LinkUp, TimePoint{});
@@ -626,7 +649,7 @@ TEST(nanoavb_supervisor_degrade, degraded_recovers_on_gptp_lock)
     ctx.callbacks.init_iface = [](supervisor::Context&, TimePoint) {};
     ctx.callbacks.start_protocols = [](supervisor::Context&, TimePoint) {};
     ctx.callbacks.enter_ready = [](supervisor::Context&, TimePoint) {};
-    ctx.callbacks.degrade_stop_streams = [](supervisor::Context&, TimePoint) {};
+    ctx.callbacks.report_degraded = [](supervisor::Context&, TimePoint) {};
 
     machine.handle_event(ctx, supervisor::Def::Event::UCT, TimePoint{});
     machine.handle_event(ctx, supervisor::Def::Event::LinkUp, TimePoint{});

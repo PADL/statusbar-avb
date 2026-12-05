@@ -158,7 +158,9 @@ TEST(nanoavb_gptp_sm, lock_lost_to_acquiring)
     sm_test::Observed<gptp::Def, gptp::table> machine;
     auto ctx = make_ctx();
     int servo_count = 0;
+    int unlocked_count = 0;
     ctx.callbacks.start_servo = [&](gptp::Context&, TimePoint) { ++servo_count; };
+    ctx.callbacks.report_unlocked = [&](gptp::Context&, TimePoint) { ++unlocked_count; };
 
     // Start -> Unlocked -> Acquiring -> Locked
     machine.handle_event(ctx, gptp::Def::Event::UCT, TimePoint{});
@@ -166,13 +168,16 @@ TEST(nanoavb_gptp_sm, lock_lost_to_acquiring)
     EXPECT_EQ(servo_count, 1);
     machine.handle_event(ctx, gptp::Def::Event::LockedStable, TimePoint{});
     EXPECT_EQ(machine.current_state(), gptp::Def::State::Locked);
+    EXPECT_EQ(unlocked_count, 0);
 
     machine.last_action = "";
     machine.handle_event(ctx, gptp::Def::Event::LockLost, TimePoint{});
 
+    // The loss is reported (the supervisor's GptpLost), then the servo restarts.
     EXPECT_EQ(machine.current_state(), gptp::Def::State::Acquiring);
+    EXPECT_EQ(unlocked_count, 1);
     EXPECT_EQ(servo_count, 2);
-    EXPECT_EQ(machine.last_action, "");  // start_servo moved to the Acquiring entry hook
+    EXPECT_EQ(machine.last_action, "report_unlocked");  // start_servo is the Acquiring entry hook
     EXPECT_FALSE(ctx.time_locked);
 }
 

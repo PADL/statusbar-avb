@@ -488,12 +488,13 @@ class MainLoop
     // SCHED_FIFO media-timer callback) so on_gptp_announce -> the non-atomic
     // SM/MSRP stack is only ever driven from one thread. First-acquire is
     // also handled promptly by the grandmaster_id_changed reactor callback;
-    // this poll additionally covers GM regained with an unchanged identity.
+    // this poll additionally covers GM regained with an unchanged identity,
+    // and the loss (the supervisor reports Degraded; the streams hold over).
     void poll_grandmaster_edge(TimePoint const sm_now)
     {
         if (net_handlers != nullptr) {
             bool const has_gm = net_handlers->gptp_handler().has_grandmaster();
-            if (has_gm && !had_grandmaster) {
+            if (has_gm != had_grandmaster) {
                 entity.on_gptp_announce(sm_now, has_gm);
             }
             had_grandmaster = has_gm;

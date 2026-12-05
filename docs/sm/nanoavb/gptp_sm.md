@@ -15,4 +15,4 @@
 | AsCapableUp | -x- | -> Acquiring | -x- | -x- |
 | AsCapableDown | -x- | -x- | report_unlocked()<br/>-> Unlocked | report_unlocked()<br/>-> Unlocked |
 | LockedStable | -x- | -x- | report_locked()<br/>-> Locked | -x- |
-| LockLost | -x- | -x- | -x- | -> Acquiring |
+| LockLost | -x- | -x- | -x- | report_unlocked()<br/>-> Acquiring |

@@ -184,6 +184,11 @@ class AvbEntityHost
 
     // --- State queries ---------------------------------------------------------
     [[nodiscard]] auto is_ready() const noexcept -> bool;
+    /// SRP and streaming are up: Ready, or Degraded, where a lost grandmaster
+    /// leaves the streams held over (Milan v1.3 Annex B.1) and stops nothing.
+    /// A listener that becomes ready in Degraded starts; a talker that moves
+    /// VLAN or re-defends its addresses there advertises again.
+    [[nodiscard]] auto streams_up() const noexcept -> bool;
     [[nodiscard]] auto state_string() const -> std::string_view;
 
     // --- Control-plane access for the entity's stream wiring -------------------
@@ -425,6 +430,7 @@ class AvbEntityHost
     // Generic SM-callback wiring (no stream specifics): split by SM group.
     void wire_callbacks();
     void wire_supervisor_callbacks();
+    void wire_grandmaster_callbacks();  ///< Degraded and its end: reported, nothing stopped or restarted
     void wire_gptp_callbacks();
     void wire_mvrp_callbacks();
     void wire_srp_callbacks();  ///< MSRP talker/listener SM drive + the talker-listener bridge (uses the hooks)

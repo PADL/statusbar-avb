@@ -903,7 +903,7 @@ void AvbEntityKit::move_talker_streams_to(DomainInfo const& domain, TimePoint co
                 spec.index, stream->stream_id, stream->stream_dest_mac, domain.sr_class_vid);
         }
     }
-    if (host_.is_ready()) {
+    if (host_.streams_up()) {
         advertise_talker_streams(now);
     }
 }
@@ -1552,7 +1552,7 @@ auto AvbEntityKit::setup_maap_addresses(net::MessageReactor& reactor, TimePoint 
         host_.ctl_log(),
         [this](TimePoint const time) {
             host_.release_adp(time);
-            if (host_.is_ready()) {
+            if (host_.streams_up()) {
                 advertise_talker_streams(time);
             }
         },

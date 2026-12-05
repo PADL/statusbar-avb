@@ -5,6 +5,7 @@
 
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/sm/sm_dsl.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -63,26 +64,23 @@ void start_servo(Context& ctx, TimePoint time);
 void report_locked(Context& ctx, TimePoint time);
 void report_unlocked(Context& ctx, TimePoint time);
 
-inline constexpr auto table = []() -> TransitionTable<Def> {
-    using S = Def::State;
-    using E = Def::Event;
-    using T = Transitions<Def>;
-    TransitionTable<Def> t{};
+using Actions = DslActions<Def, init, start_servo, report_locked, report_unlocked>;
 
-    t.at(S::Start, E::UCT) = T::action<init>(S::Unlocked);
+inline constexpr auto table = parse_transition_table<Def, Actions>(R"(
+    # Entering Acquiring always (re)starts the servo.
+    state Acquiring { entry: start_servo }
 
-    t.at(S::Unlocked, E::AsCapableUp) = T::transition(S::Acquiring);
-    t.at(S::Acquiring, E::LockedStable) = T::action<report_locked>(S::Locked);
-    t.at(S::Acquiring, E::AsCapableDown) = T::action<report_unlocked>(S::Unlocked);
+    Start     -> Unlocked  : UCT           / init
 
-    t.at(S::Locked, E::AsCapableDown) = T::action<report_unlocked>(S::Unlocked);
-    t.at(S::Locked, E::LockLost) = T::transition(S::Acquiring);
+    Unlocked  -> Acquiring : AsCapableUp
+    Acquiring -> Locked    : LockedStable  / report_locked
+    Acquiring -> Unlocked  : AsCapableDown / report_unlocked
 
-    // Entry hook: entering Acquiring always (re)starts the servo.
-    t.on_entry(S::Acquiring) = T::hook<start_servo>();
-
-    return t;
-}();
+    Locked    -> Unlocked  : AsCapableDown / report_unlocked
+    # The grandmaster went away: say so (the supervisor reports Degraded and
+    # holds the streams over) and go back to acquiring a lock.
+    Locked    -> Acquiring : LockLost      / report_unlocked
+)");
 
 using Machine = StateMachine<Def, table>;
 
