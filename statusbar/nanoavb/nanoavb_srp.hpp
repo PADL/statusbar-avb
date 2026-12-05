@@ -348,9 +348,6 @@ class MvrpHandler
     /// @param now Current time for timer processing
     auto tick(TimePoint now) -> void;
 
-    /// A LeaveAll sent now (MvrpParticipant::leave_all()).
-    auto leave_all(TimePoint now) -> void { participant_.leave_all(now); }
-
     /// The MVRP participant's configuration (its tables and MRP timers).
     [[nodiscard]] auto mvrp_config() const noexcept -> statusbar::srp::mvrp::MvrpConfig const& { return participant_.config(); }
 
@@ -808,10 +805,6 @@ class MsrpHandler
 
     /// Whether withdraw_all() ended a run and no declare_domain() has begun one since: the next resumes.
     [[nodiscard]] auto withdrawn() const noexcept -> bool { return withdrawn_; }
-    /// The link is back after a down (MsrpParticipant::rejoin()).
-    void rejoin(TimePoint now) { participant_.rejoin(now); }
-    /// A LeaveAll sent now (MsrpParticipant::leave_all()).
-    void leave_all(TimePoint now) { participant_.leave_all(now); }
 
     [[nodiscard]] auto get_talker_stream(StreamId const& stream_id) const noexcept -> TalkerStreamSrpInfo const*
     {

@@ -569,10 +569,6 @@ class MsrpParticipantT
     /// the bridge keeps the reservations until its own LeaveAll lapses.
     void transmit_pending(TimePoint now);
 
-    /// The port is operational again after its link went down, and the peer may have begun afresh: its
-    /// Listener registrations are forgotten and reported as leaves (Flush!, IEEE 802.1Q-2022 Clause 10.7.5.2),
-    /// then leave_all(). Its Talkers and Domain stay registered until it re-declares or leaves them.
-    void rejoin(TimePoint now);
     /// A run resumed after a stop (withdraw_all() with no tick since): every peer registration, Talkers,
     /// Listeners and Domains, is forgotten and reported as a leave (Flush!, Clause 10.7.5.2), then leave_all()
     /// asks the peer for what it still declares; a talker gone meanwhile is not treated as registered.
