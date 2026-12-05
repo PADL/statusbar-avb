@@ -59,22 +59,39 @@ TEST(udptun_csv_record_sink, append_is_noop_when_ring_null)
     EXPECT_TRUE(sink.ring == nullptr);
 }
 
+namespace {
+
+/// Append records through @p sink while @p ring has room: how many it took.
+auto append_while_room(udptun::CsvSink const& sink, udptun::CsvRing const& ring) -> size_t
+{
+    size_t taken = 0;
+    while (ring.can_publish() && taken <= udptun::csv_ring_capacity) {
+        sink.append(udptun::UdpTunCsvRecord{});
+        ++taken;
+    }
+    return taken;
+}
+
+/// Append one record more through @p sink: what @p dropped counts after it.
+auto dropped_after_one_more(udptun::CsvSink const& sink, itc::TelemetryCounter<uint64_t> const& dropped) -> uint64_t
+{
+    sink.append(udptun::UdpTunCsvRecord{});
+    return dropped.load();
+}
+
+}  // namespace
+
+// The sink publishes until the ring is full, then drops each record it cannot publish and counts
+// it. How many the ring holds is itc::QueuedPipe's to say (its capacity, tested there); here the
+// ring is filled to whatever room it reports.
 TEST(udptun_csv_record_sink, append_publishes_until_ring_full_then_drops)
 {
     udptun::CsvRing ring{};
     itc::TelemetryCounter<uint64_t> dropped{};
     udptun::CsvSink sink{.ring = &ring, .records_dropped = &dropped};
-
-    // QueuedPipe of capacity N holds at most N-1 entries before
-    // try_publish starts failing (one slot is the empty/full sentinel).
-    size_t const usable = udptun::csv_ring_capacity - 1;
-    udptun::UdpTunCsvRecord rec{};
-    for (size_t i = 0; i < usable; ++i) {
-        sink.append(rec);
-    }
+    EXPECT_TRUE(append_while_room(sink, ring) + 1 >= udptun::csv_ring_capacity);
     EXPECT_EQ(dropped.load(), uint64_t{0});
-    sink.append(rec);  // one beyond capacity → drop
-    EXPECT_EQ(dropped.load(), uint64_t{1});
+    EXPECT_EQ(dropped_after_one_more(sink, dropped), uint64_t{1});
 }
 
 TEST_MAIN(statusbar_udptun, udptun_csv_record_test)
