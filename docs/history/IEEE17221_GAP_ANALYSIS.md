@@ -1,3 +1,5 @@
+> History: the IEEE 1722.1 gap analysis of 2026-03-31. Most of its gaps have been closed since. Kept for the record; the current references are [ACMP_STATE_MACHINES.md](../ACMP_STATE_MACHINES.md), [MILAN_ACMP.md](../MILAN_ACMP.md) and [ENTITY_CONSTRUCTION_KIT.md](../ENTITY_CONSTRUCTION_KIT.md).
+
 <!-- Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com> -->
 
 # IEEE 1722.1 Implementation Gap Analysis

@@ -1,3 +1,5 @@
+> History: the report on the 2.3.0 entity data path and how it measured on a Raspberry Pi 5 (written 2026-11-02). Kept for the record; the current references are [ENTITY_CONSTRUCTION_KIT.md](../ENTITY_CONSTRUCTION_KIT.md) and [PTP_WAKE_TIMING.md](../PTP_WAKE_TIMING.md).
+
 <!-- Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com> -->
 <!-- SPDX-License-Identifier: MIT -->
 
