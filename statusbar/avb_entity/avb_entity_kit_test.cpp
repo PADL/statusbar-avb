@@ -54,6 +54,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -84,6 +85,33 @@ struct FakeClock
 {
     std::atomic<int64_t>* now_ns;
     auto operator()() noexcept -> int64_t { return now_ns->fetch_add(1'000'000LL); }
+};
+
+/// A MAAP set-up's port with no socket: the handler the set-up made (seeded,
+/// prepared, wired) is kept here, and the test drives it as the reactor would.
+struct HeldMaapPort
+{
+    std::unique_ptr<avtp::MaapHandler> handler{};
+
+    /// Take the handler of @p maap's next set-up.
+    void open(MaapAddressAcquirer& maap)
+    {
+        maap.set_port_opener([this](std::unique_ptr<avtp::MaapHandler> made) {
+            handler = std::move(made);
+            handler->set_send([](Eui48 const&, std::span<uint8_t const>) { return true; });
+            return true;
+        });
+    }
+
+    /// PortOperational! at @p from_ns, then the probes and the announce until the block is defended (B.3).
+    void defend(int64_t const from_ns) const
+    {
+        constexpr int64_t SEC = 1'000'000'000;
+        handler->port_operational(from_ns);
+        for (int k = 1; k <= 12 && !handler->is_acquired(); ++k) {
+            handler->tick(from_ns + (k * SEC));
+        }
+    }
 };
 
 /// A kit over the tone blob, the way the tone generator builds its own, with
@@ -157,6 +185,9 @@ auto make_config(uint16_t const vlan_id, std::string_view const profile, bool co
     config.atdecc_profile = std::string{profile};
     config.milan = milan;
     config.interface_name = "no-such-interface-0";
+    // The fixture's interface has no MAAP socket: a test of MAAP says "maap" and opens its
+    // port with set_port_opener(); the rest are not about addresses.
+    config.stream_address_mode = "static";
     return config;
 }
 
@@ -341,7 +372,9 @@ TEST(avb_entity_kit_maap, ready_is_told_at_each_change_and_only_then)
             EXPECT_TRUE(in_pool);
         }
     });
-    // No MAAP socket here: the static addresses stand and the streams stay ready, which is no change.
+    // The port opens (in the test's hands): the streams wait for the block, a change.
+    HeldMaapPort port;
+    port.open(maap);
     EXPECT_TRUE(maap.setup(
                         reactor,
                         "no-such-interface-0",
@@ -353,29 +386,69 @@ TEST(avb_entity_kit_maap, ready_is_told_at_each_change_and_only_then)
                         {},
                         TimePoint{})
                     .has_value());
-    EXPECT_TRUE(told.empty());
-
-    avtp::MaapHandler handler{mac, 1};
-    handler.set_send([](Eui48 const&, std::span<uint8_t const>) { return true; });
-    maap.wire_handler(handler, kit->host().components(), kit->talker());
-    handler.prepare(1);
-    auto defend = [&handler](int64_t const from_ns) {
-        handler.port_operational(from_ns);
-        for (int k = 1; k <= 12 && !handler.is_acquired(); ++k) {
-            handler.tick(from_ns + (k * SEC));
-        }
-    };
-    defend(SEC);
-    EXPECT_TRUE(told.empty());  // defended while ready: no change
-    handler.release(20 * SEC);
     EXPECT_TRUE(told == std::vector<bool>{false});
     EXPECT_FALSE(maap.ready());
-    defend(30 * SEC);
+
+    port.defend(SEC);
     EXPECT_TRUE((told == std::vector<bool>{false, true}));
+    port.handler->release(20 * SEC);
+    EXPECT_TRUE((told == std::vector<bool>{false, true, false}));
+    EXPECT_FALSE(maap.ready());
+    port.defend(30 * SEC);
+    EXPECT_TRUE((told == std::vector<bool>{false, true, false, true}));
 
     maap.set_on_ready_changed({});
-    handler.release(60 * SEC);
-    EXPECT_EQ(told.size(), size_t{2});
+    port.handler->release(60 * SEC);
+    EXPECT_EQ(told.size(), size_t{4});
+}
+
+// An entity in "maap" address mode has no address it may send to without MAAP: a MAAP socket that does not open
+// fails the set-up, and nothing is gated or told. "static" is the mode that names an address.
+TEST(avb_entity_kit_maap, a_maap_set_up_without_a_socket_fails)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    itc::StopToken stop{};
+    std::atomic<int64_t> now_ns{1};
+    net::MessageReactor reactor{stop, FakeClock{&now_ns}, 5};
+    std::array<uint16_t, 1> const indices{1};
+    MaapAddressAcquirer maap;
+    std::vector<bool> told;
+    maap.set_on_ready_changed([&told](bool const ready) { told.push_back(ready); });
+    auto const set_up = maap.setup(
+        reactor,
+        "no-such-interface-0",
+        Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+        kit->host().components(),
+        kit->talker(),
+        indices,
+        kit->host().ctl_log(),
+        {},
+        TimePoint{});
+    EXPECT_FALSE(set_up.has_value());
+    EXPECT_TRUE(!set_up.has_value() && set_up.error() == std::make_error_code(std::errc::address_not_available));
+    EXPECT_TRUE(told.empty());
+    EXPECT_FALSE(maap.next_deadline_ns().has_value());
+
+    // A port opener that did not open fails the set-up the same way.
+    maap.set_port_opener([](std::unique_ptr<avtp::MaapHandler> /*made*/) { return false; });
+    auto const refused = maap.setup(
+        reactor,
+        "no-such-interface-0",
+        Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+        kit->host().components(),
+        kit->talker(),
+        indices,
+        kit->host().ctl_log(),
+        {},
+        TimePoint{});
+    EXPECT_TRUE(!refused.has_value() && refused.error() == std::make_error_code(std::errc::address_not_available));
+    EXPECT_TRUE(told.empty());
+
+    auto config = make_config(2, "classic");
+    config.stream_address_mode = "maap";
+    KitUnderTest maap_kit{std::move(config)};
+    EXPECT_FALSE(maap_kit.start(TimePoint{std::chrono::seconds{1}}));  // the kit's start() says so
 }
 
 TEST(avb_entity_kit_maap, the_seed_mixes_the_mac_with_the_real_time_clock)
@@ -510,6 +583,10 @@ TEST(avb_entity_kit_profile, the_wire_version_given_by_nobody_is_the_profiles_an
     auto classic = make_config(2, "classic");
     auto milan_model = make_config(2, "", true);
     auto pinned = make_config(2, "classic", true);
+    for (auto* config : {&milan, &classic, &milan_model, &pinned}) {
+        config->stream_address_mode.clear();  // the fixture's is "static": here, what nobody names
+    }
+    EXPECT_TRUE(AvbEntityAudioIOConfig{}.stream_address_mode.empty());
     EXPECT_TRUE(milan.atdecc_version.empty());
     EXPECT_TRUE(milan.stream_address_mode.empty());
     EXPECT_EQ(effective_atdecc_version(milan), std::string_view{"2021"});
@@ -1925,7 +2002,9 @@ TEST(avb_entity_kit_maap, the_maap_seed_is_made_of_the_real_time_clock_the_kit_w
         if (realtime_ns.has_value()) {
             kit->tell_realtime(*realtime_ns);
         }
-        EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));  // no MAAP socket: the static addresses stand
+        HeldMaapPort port;
+        port.open(kit->maap());
+        EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
         return kit->maap().seed();
     };
     uint64_t const first = seed_of_a_kit_told(TOLD);
@@ -1955,22 +2034,13 @@ TEST(avb_entity_kit_maap, a_connect_tx_waits_for_the_maap_block_and_gets_its_add
     auto config = make_config(2, "classic");
     config.stream_address_mode = "maap";
     KitUnderTest kit{std::move(config)};
-    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));  // no MAAP socket: the static addresses stand
+    HeldMaapPort port;
+    port.open(kit->maap());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     auto& talker = kit->host().components().acmp_talker;
     uint16_t const idx = kit.talker_specs().front().index;
-
-    avtp::MaapHandler handler{Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}, 1};
-    handler.set_send([](Eui48 const&, std::span<uint8_t const>) { return true; });
-    kit->maap().wire_handler(handler, kit->host().components(), kit->talker());
-    handler.prepare(static_cast<uint16_t>(kit.talker_specs().size()));
-    auto defend = [&handler](int64_t const from_ns) {
-        handler.port_operational(from_ns);
-        for (int k = 1; k <= 12 && !handler.is_acquired(); ++k) {
-            handler.tick(from_ns + (k * SEC));
-        }
-    };
-    defend(SEC);
-    handler.release(20 * SEC);  // the block is gone: the addresses are not the kit's to hand out
+    port.defend(SEC);
+    port.handler->release(20 * SEC);  // the block is gone: the addresses are not the kit's to hand out
     EXPECT_FALSE(kit->maap().ready());
 
     atdecc::AcmpCommandResponse cmd{};
@@ -1983,8 +2053,8 @@ TEST(avb_entity_kit_maap, a_connect_tx_waits_for_the_maap_block_and_gets_its_add
     EXPECT_EQ(talker.held_connects(), size_t{1});
     EXPECT_EQ(talker.connection_count(idx), size_t{0});
 
-    defend(30 * SEC);
-    EXPECT_TRUE(handler.is_acquired());
+    port.defend(30 * SEC);
+    EXPECT_TRUE(port.handler->is_acquired());
     EXPECT_TRUE(kit->maap().ready());
     talker.tick(asked + std::chrono::milliseconds{100});  // the block defended inside the wait
     EXPECT_EQ(talker.held_connects(), size_t{0});
@@ -2002,7 +2072,9 @@ TEST(avb_entity_kit_talker_gate, the_gate_follows_the_maap_block)
     config.gate_talker_on_listener = false;
     config.stream_address_mode = "maap";
     KitUnderTest kit{std::move(config)};
-    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));  // no MAAP socket: the static addresses stand
+    HeldMaapPort port;
+    port.open(kit->maap());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     std::vector<std::pair<uint16_t, bool>> closed;
     std::vector<std::pair<uint16_t, bool>> opened;
     for (auto const& spec : kit.talker_specs()) {
@@ -2011,30 +2083,24 @@ TEST(avb_entity_kit_talker_gate, the_gate_follows_the_maap_block)
     }
     uint16_t const idx = kit.talker_specs().front().index;
     auto agree = [&kit, idx] { return kit->talker_gate_open(idx) == kit->talker_should_transmit(idx, ADMIT_T0); };
-    EXPECT_TRUE(kit->talker_gate_open(idx));
+    EXPECT_FALSE(kit->talker_gate_open(idx));  // no block defended yet
     EXPECT_TRUE(agree());
     GateRecorder recorder;
     recorder.install(kit);
 
-    avtp::MaapHandler handler{Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}, 1};
-    handler.set_send([](Eui48 const&, std::span<uint8_t const>) { return true; });
-    kit->maap().wire_handler(handler, kit->host().components(), kit->talker());
-    handler.prepare(static_cast<uint16_t>(kit.talker_specs().size()));
-    auto defend = [&handler](int64_t const from_ns) {
-        handler.port_operational(from_ns);
-        for (int k = 1; k <= 12 && !handler.is_acquired(); ++k) {
-            handler.tick(from_ns + (k * SEC));
-        }
-    };
-    defend(SEC);
-    EXPECT_TRUE(recorder.told.empty());  // ready already: no change
-    handler.release(20 * SEC);
-    EXPECT_TRUE(recorder.told == closed);
+    port.defend(SEC);
+    EXPECT_TRUE(recorder.told == opened);
+    EXPECT_TRUE(kit->talker_gate_open(idx));
+    EXPECT_TRUE(agree());
+    port.handler->release(20 * SEC);
+    auto told = opened;
+    told.insert(told.end(), closed.begin(), closed.end());
+    EXPECT_TRUE(recorder.told == told);
     EXPECT_FALSE(kit->talker_gate_open(idx));
     EXPECT_TRUE(agree());
-    defend(30 * SEC);
-    closed.insert(closed.end(), opened.begin(), opened.end());
-    EXPECT_TRUE(recorder.told == closed);
+    port.defend(30 * SEC);
+    told.insert(told.end(), opened.begin(), opened.end());
+    EXPECT_TRUE(recorder.told == told);
     EXPECT_TRUE(kit->talker_gate_open(idx));
     EXPECT_TRUE(agree());
     kit->set_on_talker_gate_changed({});

@@ -16,7 +16,8 @@
 /// (NanoAvbAcmpTalker::set_address_ready; IEEE 1722.1-2021 8.2.2). Once the
 /// block is defended the addresses are published to ACMP and the streams,
 /// the ENTITY_AVAILABLE goes out and the Talker Advertise is declared.
-/// Under "static" the configured addresses stand and nothing waits.
+/// Under "static" the configured addresses stand and nothing waits. Under
+/// "maap" a MAAP socket that will not open fails start().
 
 #include "statusbar/avb_entity/avb_entity_host.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"

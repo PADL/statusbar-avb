@@ -16,9 +16,9 @@
 /// after a later Link Up, re-probes the range held; stop() releases the
 /// range (Table B.7 Release!) and retires the reactor port. Acquisition
 /// runs asynchronously on the reactor; the talker stays gated until the
-/// block is defended. A socket failure falls back to the configured static
-/// MACs (gate released, nothing on the reactor) so a MAAP-less network
-/// still streams.
+/// block is defended. A MAAP socket that will not open fails the set-up:
+/// an entity in "maap" address mode has no address it may send to without
+/// MAAP, and "static" is the mode that names one.
 ///
 /// With a range file named, the block defended is saved there (durably, a
 /// temporary renamed over it) each time it is acquired, and the next
@@ -183,7 +183,8 @@ class MaapAddressAcquirer
     /// entities re-declare their MSRP Talker Advertise there so listeners
     /// reserve against the MAAP address, told the reactor time it fires at.
     /// Call once from start() in "maap" address mode; in static mode simply
-    /// never call it (ready() defaults true). A set-up still standing from
+    /// never call it (ready() defaults true). Errors: address_not_available
+    /// when the MAAP socket does not open. A set-up still standing from
     /// an earlier call is retired first, at @p now. @p range_file, when not
     /// empty, is where the block defended is saved and read back from: the
     /// saved start is probed first (MaapHandler::prepare(count, start)).
@@ -216,8 +217,8 @@ class MaapAddressAcquirer
     /// B.3.5.9 PortOperational!: the port can transmit and receive AVTPDUs
     /// (again), told the control-plane time. The first one begins acquiring;
     /// a later one re-probes the range held, the TX gate closed until it is
-    /// defended again. Nothing without a set-up (static mode, or the socket
-    /// fallback).
+    /// defended again. Nothing without a set-up on the reactor (static mode,
+    /// or a port opener in its place).
     void port_operational(sm::TimePoint const now)
     {
         if (net_ != nullptr) {
@@ -240,8 +241,8 @@ class MaapAddressAcquirer
     }
 
     /// TX-address readiness the talker gate consults per tick: true in
-    /// static mode / after socket-failure fallback / once the block is
-    /// defended; false while (re)acquiring and after stop().
+    /// static mode and once the block is defended; false while (re)acquiring
+    /// and after stop().
     [[nodiscard]] auto ready() const noexcept -> bool { return ready_.load(std::memory_order_acquire); }
 
     /// The seed the last setup() gave its handler: maap_seed() of the real-time clock it was told, or 0 (the MAC
@@ -310,26 +311,55 @@ class MaapAddressAcquirer
 
     /// Hand the handler to the reactor, which owns it from here: acquisition
     /// then runs ASYNCHRONOUSLY, from the Link Up on, and the handler keeps
-    /// the block defended. A socket that will not open means no MAAP: the
-    /// static dest MACs stand and the TX gate stays open.
+    /// the block defended. Stream TX is gated until the block is defended;
+    /// ADP, gPTP, SRP and ACMP keep running, only the talker waits. A socket
+    /// that will not open fails the set-up and gates nothing.
     [[nodiscard]] auto install(
+        net::MessageReactor& reactor, std::string_view const interface_name, std::unique_ptr<avtp::MaapHandler> handler) -> Status
+    {
+        return port_opener_ ? open_with(std::move(handler)) : open_on(reactor, interface_name, std::move(handler));
+    }
+
+    /// The reactor port: a MaapNetHandler on @p interface_name, which the reactor owns once added.
+    [[nodiscard]] auto open_on(
         net::MessageReactor& reactor, std::string_view const interface_name, std::unique_ptr<avtp::MaapHandler> handler) -> Status
     {
         auto net_handler = std::make_unique<nanoavb::MaapNetHandler>(interface_name, std::move(handler));
         if (!net_handler->valid()) {
-            log_->warning("maap: socket open failed; using static stream dest MACs");
-            set_ready(true);  // fall back: do not gate
-            return {};
+            return socket_failed();
         }
-        // Gate stream TX until the block is defended. ADP/gPTP/SRP/ACMP are
-        // unaffected — they keep running in the reactor; only the talker waits.
         set_ready(false);
         net_ = net_handler.get();
         reactor.add(std::move(net_handler));
         return {};
     }
 
+    /// The port opener in place of the reactor port: it takes the handler and
+    /// says whether it opened.
+    [[nodiscard]] auto open_with(std::unique_ptr<avtp::MaapHandler> handler) -> Status
+    {
+        if (!port_opener_(std::move(handler))) {
+            return socket_failed();
+        }
+        set_ready(false);
+        return {};
+    }
+
+    [[nodiscard]] auto socket_failed() -> Status
+    {
+        log_->error("maap: the socket did not open; no stream address (stream.address_mode = \"static\" names one)");
+        return failure(std::make_error_code(std::errc::address_not_available));
+    }
+
   public:
+    /// What takes a set-up's handler in place of the reactor port, owning it
+    /// from then on, and says whether it opened. For a test that drives the
+    /// handler the set-up made (seeded, prepared with the saved range, wired)
+    /// with no socket; nothing is put on the reactor, so next_deadline_ns()
+    /// is nullopt and port_operational() and stop() reach no handler.
+    using PortOpenerFn = sg14::inplace_function<bool(std::unique_ptr<avtp::MaapHandler>), 32>;
+    void set_port_opener(PortOpenerFn opener) noexcept { port_opener_ = std::move(opener); }
+
     /// @p handler's acquired and lost callbacks onto the streams' addresses, the SRP handler and ready(). setup()
     /// wires its own handler; a test may wire one it drives. Reactor thread.
     void wire_handler(avtp::MaapHandler& handler, nanoavb::NanoAvbComponents& components, TalkerStreams& talker)
@@ -409,6 +439,7 @@ class MaapAddressAcquirer
     std::optional<logging::Logger> log_{};  ///< set by setup (Logger is not default-constructible)
     std::string range_file_{};              ///< empty: nothing saved, every start draws afresh
     uint64_t seed_{0};                      ///< what the last setup() seeded its handler with
+    PortOpenerFn port_opener_{};            ///< empty: the reactor port (set_port_opener)
 };
 
 }  // namespace statusbar::avb_entity

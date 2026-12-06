@@ -97,7 +97,8 @@ start, so two of the same tool hear each other with no controller.
 `avb-audio-io` adds `--udptun.*` (peer/egress/listen/wcl_ns/rendezvous/max_tai_error_us),
 `--tx_pcap.path`, `--gate.talker_on_listener`, `--media.*`, `--tone.*`,
 `--srp.*` workarounds and `--stream.address_mode=static|maap` (empty, the
-default, is `maap` under either profile; under `maap`
+default, is `maap` under either profile; under `maap` an entity whose
+MAAP socket does not open does not start, and
 the first ENTITY_AVAILABLE after a Link Up waits until the MAAP block is
 defended, Milan's TMR_DELAY running alongside the probing, so a listener
 that discovers the entity is never told TALKER_DEST_MAC_FAIL for an

@@ -52,6 +52,7 @@ auto config_with(char const* const name) -> AvbEntityAudioIOConfig
     config.descriptor_storage_blob = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / name);
     config.atdecc_profile = "classic";
     config.interface_name = "no-such-interface-0";
+    config.stream_address_mode = "static";  // no MAAP socket on the fixture's interface
     config.packets_per_wake = 1;
     return config;
 }

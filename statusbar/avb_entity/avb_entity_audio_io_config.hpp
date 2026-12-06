@@ -286,8 +286,8 @@ struct AvbEntityAudioIOConfig
     /// one per talker stream (block+0=AM824, +1=AAF, +2=CRF), then defends them for
     /// the entity's lifetime. Acquisition runs in the background from the Link
     /// Up, at least 1.5 s of probing; until the block is defended the talkers
-    /// send nothing and a CONNECT_TX waits for it. Only a MAAP socket that will
-    /// not open falls back to the static MACs, with a warning.
+    /// send nothing and a CONNECT_TX waits for it. A MAAP socket that will not
+    /// open fails start(): there is no address to send to without MAAP.
     /// Empty (the default): "maap" under either profile, see
     /// effective_stream_address_mode(). Milan v1.3 4.3.3.1 has a talker take
     /// its addresses from MAAP; under IEEE 1722.1 alone, fixed addresses

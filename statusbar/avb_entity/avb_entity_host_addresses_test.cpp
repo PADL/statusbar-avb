@@ -4,8 +4,9 @@
 /// The talker addresses of the entities built on AvbEntityHost outside the
 /// kit (AvbEntityAm824IO, AvbEntityStereoIO): MAAP by default, as Milan v1.3
 /// 4.3.3.1 has a talker take them, "static" on request. Each entity starts on
-/// an interface that does not exist, so its own MAAP socket never opens; a
-/// handler the test drives is wired in its place.
+/// an interface that does not exist, so a MAAP socket never opens: the test
+/// takes the handler the set-up made in place of the reactor port and drives
+/// it, and without that the start fails.
 
 #include "statusbar/avb_entity/avb_entity_host_addresses.hpp"
 
@@ -139,11 +140,20 @@ template <typename Entity>
 void expect_the_talker_waits_for_its_maap_block(Entity& entity)
 {
     Reactor r;
+    std::unique_ptr<avtp::MaapHandler> held;
+    entity.addresses().maap().set_port_opener([&held](std::unique_ptr<avtp::MaapHandler> made) {
+        held = std::move(made);
+        held->set_send([](Eui48 const&, std::span<uint8_t const>) { return true; });
+        return true;
+    });
     EXPECT_TRUE(entity.start(r.reactor, sm::TimePoint{std::chrono::seconds{1}}).has_value());
-    avtp::MaapHandler handler{Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}, 1};
-    handler.set_send([](Eui48 const&, std::span<uint8_t const>) { return true; });
-    entity.addresses().maap().wire_handler(handler, entity.components(), entity.talker());
-    handler.prepare(1);
+    if (held == nullptr) {
+        EXPECT_TRUE(held != nullptr);
+        return;
+    }
+    auto& handler = *held;
+    EXPECT_FALSE(entity.addresses().ready());  // nothing defended yet
+    EXPECT_FALSE(entity.gate().should_transmit(0, RAW_NOW));
     defend(handler, SEC);
     EXPECT_TRUE(entity.addresses().ready());
     EXPECT_TRUE(entity.gate().should_transmit(0, RAW_NOW));
@@ -203,6 +213,16 @@ void expect_static_addresses_stand(Entity& entity)
     EXPECT_TRUE(entity.stop(sm::TimePoint{std::chrono::seconds{4}}).has_value());
 }
 
+/// Under MAAP a socket that does not open fails start(): there is no address to send to.
+template <typename Entity>
+void expect_maap_without_a_socket_refused(Entity& entity)
+{
+    Reactor r;
+    auto const started = entity.start(r.reactor, sm::TimePoint{std::chrono::seconds{1}});
+    EXPECT_FALSE(started.has_value());
+    EXPECT_TRUE(!started.has_value() && started.error() == std::make_error_code(std::errc::address_not_available));
+}
+
 /// A mode that is neither maap nor static is refused at start().
 template <typename Entity>
 void expect_an_unknown_mode_refused(Entity& entity)
@@ -252,6 +272,17 @@ TEST(host_talker_addresses, a_stereo_io_keeps_static_addresses_when_asked)
 {
     auto entity = stereo_io("static");
     expect_static_addresses_stand(*entity);
+}
+
+TEST(host_talker_addresses, under_maap_a_socket_that_does_not_open_fails_start)
+{
+    auto am824 = am824_io("");
+    EXPECT_TRUE(am824 != nullptr);
+    if (am824 != nullptr) {
+        expect_maap_without_a_socket_refused(*am824);
+    }
+    auto stereo = stereo_io("");
+    expect_maap_without_a_socket_refused(*stereo);
 }
 
 TEST(host_talker_addresses, an_unknown_address_mode_is_refused)

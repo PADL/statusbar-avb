@@ -94,6 +94,33 @@ struct FakeClock
     auto operator()() noexcept -> int64_t { return now_ns->fetch_add(1'000'000LL); }
 };
 
+/// A MAAP set-up's port with no socket: the handler the set-up made (seeded,
+/// prepared, wired) is kept here, and the test drives it as the reactor would.
+struct HeldMaapPort
+{
+    std::unique_ptr<avtp::MaapHandler> handler{};
+
+    /// Take the handler of each set-up @p maap makes from now on.
+    void open(MaapAddressAcquirer& maap)
+    {
+        maap.set_port_opener([this](std::unique_ptr<avtp::MaapHandler> made) {
+            handler = std::move(made);
+            handler->set_send([](Eui48 const&, std::span<uint8_t const>) { return true; });
+            return true;
+        });
+    }
+
+    /// PortOperational! at @p from_ns, then the probes and the announce until the block is defended (B.3).
+    void defend(int64_t const from_ns) const
+    {
+        constexpr int64_t SEC = 1'000'000'000;
+        handler->port_operational(from_ns);
+        for (int k = 1; k <= 12 && !handler->is_acquired(); ++k) {
+            handler->tick(from_ns + (k * SEC));
+        }
+    }
+};
+
 /// A kit over the tone blob, the way the tone generator builds its own, with
 /// the collaborators the kit binds declared before it. start() brings up its
 /// control plane on an interface that does not exist: every socket fails to
@@ -167,6 +194,9 @@ auto make_config(uint16_t const vlan_id, std::string_view const profile, bool co
     config.atdecc_profile = std::string{profile};
     config.milan = milan;
     config.interface_name = "no-such-interface-0";
+    // The fixture's interface has no MAAP socket: a test of MAAP says "maap" and opens its
+    // port with set_port_opener(); the rest are not about addresses.
+    config.stream_address_mode = "static";
     return config;
 }
 
@@ -298,19 +328,24 @@ TEST(avb_entity_kit_domain, a_link_up_returns_to_the_configured_domain)
 // B]."
 TEST(avb_entity_kit_maap, a_maap_kit_is_stopped_started_and_bounced_without_a_port_left_behind)
 {
-    // The interface does not exist, so the MAAP socket never opens and the
-    // kit keeps its static addresses — the fallback. The stop/start and Link
-    // Up bookkeeping around the acquirer must hold all the same: no deadline
-    // from a port that is not there, TX never gated, nothing dangling across
-    // a restart (Table B.7 Release! on stop, PortOperational! on Link Up).
+    // The MAAP port is the test's, not the reactor's. The stop/start and
+    // Link Up bookkeeping around the acquirer must hold: each start sets up
+    // afresh with the streams gated until a block is defended, no deadline
+    // from a reactor port that is not there, nothing dangling across a
+    // restart (Table B.7 Release! on stop, PortOperational! on Link Up).
     auto config = make_config(2, "milan13");
     config.stream_address_mode = "maap";
     KitUnderTest kit{std::move(config)};
+    HeldMaapPort port;
+    port.open(kit->maap());
     for (int round = 0; round < 2; ++round) {
         auto const base = std::chrono::seconds{1 + (round * 10)};
         EXPECT_TRUE(kit.start(TimePoint{base}));
+        EXPECT_FALSE(kit->maap().ready());
         kit->on_link_up(TimePoint{base + std::chrono::seconds{1}});
-        EXPECT_EQ(kit->poll_timeout_ms(100, 0), 100);                // no MAAP deadline bounds the loop
+        EXPECT_EQ(kit->poll_timeout_ms(100, 0), 100);  // no reactor port bounds the loop
+        port.defend(std::chrono::nanoseconds{base + std::chrono::seconds{1}}.count());
+        EXPECT_TRUE(kit->maap().ready());
         kit->on_link_up(TimePoint{base + std::chrono::seconds{2}});  // a bounce
         EXPECT_TRUE(kit.stop(TimePoint{base + std::chrono::seconds{3}}));
     }
@@ -328,6 +363,8 @@ TEST(avb_entity_kit_maap, an_adopted_vlan_survives_the_acquisition_of_a_block)
     auto config = make_config(2, "milan13");
     config.stream_address_mode = "maap";
     KitUnderTest kit{std::move(config)};
+    HeldMaapPort port;
+    port.open(kit->maap());
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));  // the talker slots exist from here
     bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
     expect_kit_on_vlan(kit, 5, 5);
@@ -365,6 +402,8 @@ TEST(avb_entity_kit_maap, a_link_up_while_the_link_is_up_is_a_repeat_and_a_resta
     auto config = make_config(2, "milan13");
     config.stream_address_mode = "maap";
     KitUnderTest kit{std::move(config)};
+    HeldMaapPort port;
+    port.open(kit->maap());
     EXPECT_FALSE(kit->link_up());
 
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
@@ -528,21 +567,32 @@ TEST(avb_entity_kit_adp, a_gptp_lock_timeout_departs_and_the_index_starts_again)
     EXPECT_TRUE(kit.stop(TimePoint{seconds{13}}));
 }
 
-// Milan v1.3 5.6.1: ADP starts when the talker is ready, here at once.
-TEST(avb_entity_kit_maap, without_a_maap_socket_adp_starts_at_link_up_as_before)
+// Milan v1.3 5.6.1: ADP starts when the talker is ready. A MAAP kit's Link Up holds the first ENTITY_AVAILABLE
+// until the block is defended; a static kit, whose addresses are ready from the start, holds nothing.
+TEST(avb_entity_kit_maap, the_kits_link_up_holds_adp_for_the_block_and_a_static_kit_holds_nothing)
 {
-    // The fixture's interface does not exist, so the acquirer falls back to
-    // the static addresses and is ready from the start: the kit's Link Up
-    // holds nothing and ADP starts at once, as it does in static mode.
     using nanoavb::AdpAdvertiserState;
     auto config = make_config(2, "milan13");
     config.stream_address_mode = "maap";
     KitUnderTest kit{std::move(config)};
+    HeldMaapPort port;
+    port.open(kit->maap());
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     kit->on_link_up(TimePoint{std::chrono::seconds{2}});
-    EXPECT_TRUE(kit->host().components().adp_advertiser.state() == AdpAdvertiserState::Advertising);
+    auto const& adp = kit->host().components().adp_advertiser;
+    EXPECT_TRUE(adp.state() == AdpAdvertiserState::Advertising && adp.held());
+    EXPECT_TRUE(kit->host().adp_owed());
+    port.defend(3'000'000'000);
+    EXPECT_TRUE(adp.state() == AdpAdvertiserState::Advertising && !adp.held());
     EXPECT_FALSE(kit->host().adp_owed());
-    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{3}}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
+
+    KitUnderTest fixed{make_config(2, "milan13")};  // the fixture's "static"
+    EXPECT_TRUE(fixed.start(TimePoint{std::chrono::seconds{1}}));
+    fixed->on_link_up(TimePoint{std::chrono::seconds{2}});
+    EXPECT_TRUE(fixed->host().components().adp_advertiser.state() == AdpAdvertiserState::Advertising);
+    EXPECT_FALSE(fixed->host().adp_owed());
+    EXPECT_TRUE(fixed.stop(TimePoint{std::chrono::seconds{3}}));
 }
 
 namespace {
@@ -2249,11 +2299,13 @@ TEST(avb_entity_kit_talker_hold, with_no_state_directory_nothing_is_kept)
 
 TEST(avb_entity_kit_state, a_maap_kit_has_its_state_directory_for_the_range_it_defends)
 {
-    // The interface does not exist, so no block is acquired here; the place its range would be saved is the entity's.
+    // No block is acquired here; the place its range would be saved is the entity's.
     StateDir const dir{"statusbar_state_dir_maap_functional_test"};
     auto config = dir.listener_config("classic");
     config.stream_address_mode = "maap";
     KitUnderTest kit{std::move(config)};
+    HeldMaapPort port;
+    port.open(kit->maap());
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     EXPECT_TRUE(std::filesystem::is_directory(dir.entity));
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
@@ -2263,8 +2315,13 @@ TEST(avb_entity_kit_state, a_milan_kit_given_no_address_mode_asks_maap_and_so_ha
 {
     // Milan v1.3 4.3.3.1: nothing said of the addresses, a Milan talker takes them from MAAP.
     StateDir const dir{"statusbar_state_dir_milan_maap_functional_test"};
-    KitUnderTest kit{dir.listener_config("milan13")};
+    auto config = dir.listener_config("milan13");
+    config.stream_address_mode.clear();  // the fixture's is "static": here, what nobody names
+    KitUnderTest kit{std::move(config)};
+    HeldMaapPort port;
+    port.open(kit->maap());
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(port.handler != nullptr);  // it set MAAP up
     EXPECT_TRUE(std::filesystem::is_directory(dir.entity));
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
 }
