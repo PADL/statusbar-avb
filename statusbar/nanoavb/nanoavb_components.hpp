@@ -860,6 +860,8 @@ struct NanoAvbComponents
     [[nodiscard]] auto adp(uint16_t avb_interface) const noexcept -> NanoAvbAdpAdvertiser const&;
     [[nodiscard]] auto mvrp(uint16_t avb_interface) noexcept -> MvrpHandler&;
     [[nodiscard]] auto msrp(uint16_t avb_interface) noexcept -> MsrpHandler<>&;
+    [[nodiscard]] auto mvrp(uint16_t avb_interface) const noexcept -> MvrpHandler const&;
+    [[nodiscard]] auto msrp(uint16_t avb_interface) const noexcept -> MsrpHandler<> const&;
 
     /// Run Milan v1.3 connection management (section 5.5) in place of IEEE
     /// 1722.1-2021's. A start-up choice: call it before the stream outputs
@@ -1054,9 +1056,11 @@ class NanoAvbNetHandlers
 
     /// Get the MVRP handler
     [[nodiscard]] auto mvrp_handler() -> MvrpNetHandler& { return *mvrp_ptr_; }
+    [[nodiscard]] auto mvrp_handler() const -> MvrpNetHandler const& { return *mvrp_ptr_; }
 
     /// Get the MSRP handler
     [[nodiscard]] auto msrp_handler() -> MsrpNetHandler& { return *msrp_ptr_; }
+    [[nodiscard]] auto msrp_handler() const -> MsrpNetHandler const& { return *msrp_ptr_; }
 
     /// Print status of all handlers
     void print_status() const;

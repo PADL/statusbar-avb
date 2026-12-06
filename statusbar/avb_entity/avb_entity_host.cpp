@@ -22,6 +22,24 @@
 
 namespace statusbar::avb_entity {
 
+namespace {
+
+/// The identity of a NIC whose MAC is @p mac (ptp4l derives its clockIdentity
+/// from the MAC the same way); nothing known without one.
+auto nic_runtime(std::optional<ieee::Eui48> const& mac) -> nanoavb::AvbInterfaceRuntime
+{
+    nanoavb::AvbInterfaceRuntime rt{};
+    if (mac.has_value()) {
+        rt.identity_valid = true;
+        rt.mac_address = *mac;
+        rt.clock_identity = mac->to_modified_eui64();
+        rt.port_number = 1;
+    }
+    return rt;
+}
+
+}  // namespace
+
 AvbEntityHost::AvbEntityHost(
     nanoavb::EntityModel model,
     nanoavb::AdpAdvertiserConfig adp_config,
@@ -95,28 +113,49 @@ auto AvbEntityHost::start_control_plane(net::MessageReactor& reactor, std::strin
     if (running_) {
         return failure(std::make_error_code(std::errc::already_connected));
     }
-    interface_name_ = std::string{interface_name};
+    run(0).interface_name = std::string{interface_name};
     install_net_handlers(reactor);
     wire_net_handlers(reactor);
     join_reactor(reactor);
     return success();
 }
 
+auto AvbEntityHost::add_avb_interface(std::string_view const interface_name) -> StatusValue<uint16_t>
+{
+    if (running_) {
+        return failure(std::make_error_code(std::errc::already_connected));
+    }
+    auto const index = static_cast<uint16_t>(run_count_);
+    if (components_.avb_interface_count() <= index) {
+        if (auto const added = components_.add_avb_interface(); !added) {
+            return failure(added.error());
+        }
+    }
+    run(index).interface_name = std::string{interface_name};
+    ++run_count_;
+    return success(index);
+}
+
 void AvbEntityHost::install_net_handlers(net::MessageReactor& reactor)
 {
-    net_handlers_ = std::make_unique<nanoavb::NanoAvbNetHandlers>(interface_name_, components_);
-    net_handlers_->add_to_reactor(reactor);
-    net_handlers_->print_warnings(interface_name_);
-    // Reactor-thread logging for the ATDECC handler's once-per-second status
-    // and the MSRP participant's Debug-level MRP diagnostics.
-    net_handlers_->atdecc_handler().set_logger(ctl_log());
-    components_.msrp_handler.set_logger(ctl_log());
+    for (uint16_t i = 0; i < run_count_; ++i) {
+        auto& r = run(i);
+        r.net_handlers = std::make_unique<nanoavb::NanoAvbNetHandlers>(r.interface_name, components_, i);
+        r.net_handlers->add_to_reactor(reactor);
+        r.net_handlers->print_warnings(r.interface_name);
+        // Reactor-thread logging for the ATDECC handler's once-per-second status
+        // and the MSRP participant's Debug-level MRP diagnostics.
+        r.net_handlers->atdecc_handler().set_logger(ctl_log());
+        components_.msrp(i).set_logger(ctl_log());
+    }
 }
 
 void AvbEntityHost::wire_net_handlers(net::MessageReactor& reactor)
 {
-    nanoavb::setup_nanoavb_callbacks(components_, *net_handlers_);
-    wire_callbacks();
+    for (uint16_t i = 0; i < run_count_; ++i) {
+        nanoavb::setup_nanoavb_callbacks(components_, *run(i).net_handlers);
+        wire_callbacks(i);
+    }
     attach_ptp4l(reactor);
 }
 
@@ -146,10 +185,12 @@ void AvbEntityHost::withdraw_from_the_network(TimePoint const now)
 {
     // The reservations and the VID first, their Leaves sent at once: the net
     // handlers that carry them are released right after, and a Leave left
-    // for the join timer would never go. Then ENTITY_DEPARTING.
-    components_.msrp_handler.withdraw_all(now);
-    components_.mvrp_handler.withdraw_all(now);
-    (void)components_.adp_advertiser.stop(now);
+    // for the join timer would never go. Then ENTITY_DEPARTING. On each AVB interface.
+    for (uint16_t i = 0; i < run_count_; ++i) {
+        components_.msrp(i).withdraw_all(now);
+        components_.mvrp(i).withdraw_all(now);
+        (void)components_.adp(i).stop(now);
+    }
 }
 
 void AvbEntityHost::release_net_handlers()
@@ -157,10 +198,14 @@ void AvbEntityHost::release_net_handlers()
     // The senders first: they reach into the net handlers, and a Leave or
     // re-declaration falling due after this has nowhere stale to go. The
     // next start_control_plane() installs the new ones.
-    components_.msrp_handler.drop_sender();
-    components_.mvrp_handler.drop_sender();
+    for (uint16_t i = 0; i < run_count_; ++i) {
+        components_.msrp(i).drop_sender();
+        components_.mvrp(i).drop_sender();
+    }
     detach_ptp4l();
-    net_handlers_.reset();
+    for (auto& r : runs_) {
+        r.net_handlers.reset();
+    }
     if (mirror_ != nullptr) {
         mirror_->mirror().set_on_update({});
         mirror_ = nullptr;
@@ -189,7 +234,7 @@ void AvbEntityHost::attach_ptp4l(net::MessageReactor& reactor)
         ctl_log().warning("ptp4l: no management client (errno {}): the grandmaster comes from the Announces", port.error().value());
         return;
     }
-    net_handlers_->gptp_handler().use_followed_grandmaster();
+    run(0).net_handlers->gptp_handler().use_followed_grandmaster();  // interface 0's ptp4l
     ptp4l_port_ = port->get();
     reactor.add(std::move(*port));
 }
@@ -216,8 +261,8 @@ void AvbEntityHost::on_ptp4l_state(int64_t const now_ns, ptpclient::PtpManagemen
             state.grandmaster.has_value() ? state.grandmaster->to_uint64() : uint64_t{0},
             state.error.value());
     }
-    if (net_handlers_ != nullptr) {
-        net_handlers_->gptp_handler().follow_grandmaster(now_ns, followed_grandmaster(state, ptp4l_config_->domain));
+    if (auto* const handlers = run(0).net_handlers.get(); handlers != nullptr) {
+        handlers->gptp_handler().follow_grandmaster(now_ns, followed_grandmaster(state, ptp4l_config_->domain));
     }
 }
 
@@ -250,8 +295,10 @@ auto AvbEntityHost::as_path(uint16_t const index, nanoavb::AsPath& path) const -
     if (index != 0 && (storage == nullptr || !storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, index))) {
         return false;
     }
-    path = net_handlers_ != nullptr ? compose_as_path(net_handlers_->gptp_handler().path_trace(), interface_clock_identity(index))
-                                    : nanoavb::AsPath{};
+    // An interface the control plane runs on answers its own path; one the model has beyond them, interface 0's.
+    auto const* const handlers = run(index < run_count_ ? index : 0).net_handlers.get();
+    path = handlers != nullptr ? compose_as_path(handlers->gptp_handler().path_trace(), interface_clock_identity(index))
+                               : nanoavb::AsPath{};
     return true;
 }
 
@@ -297,20 +344,29 @@ auto AvbEntityHost::mirror_target() const noexcept -> std::optional<ieee::Eui64>
     return mirror_config_->target_entity_id;
 }
 
-void AvbEntityHost::attach_mirror(net::MessageReactor& reactor)
+auto AvbEntityHost::open_mirror_port() -> std::unique_ptr<AvbInfoMirrorPort>
 {
-    if (!mirror_config_.has_value() || mirror_ != nullptr) {
-        return;
-    }
-    auto port = std::make_unique<AvbInfoMirrorPort>(interface_name_, *mirror_config_);
+    auto port = std::make_unique<AvbInfoMirrorPort>(run(0).interface_name, *mirror_config_);
     if (!port->valid()) {
         ctl_log().warning("avb info mirror: cannot open the ATDECC socket");
-        return;
+        return nullptr;
     }
     port->mirror().set_on_update(
         [this](uint16_t const index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info) {
             on_mirror_update(index, desc, info);
         });
+    return port;
+}
+
+void AvbEntityHost::attach_mirror(net::MessageReactor& reactor)
+{
+    if (!mirror_config_.has_value() || mirror_ != nullptr) {
+        return;
+    }
+    auto port = open_mirror_port();
+    if (port == nullptr) {
+        return;
+    }
     mirror_ = port.get();
     reactor.add(std::move(port));
     ctl_log().status("avb info mirror: following entity {:016x}", mirror_config_->target_entity_id.to_uint64());
@@ -365,23 +421,17 @@ void AvbEntityHost::apply_interface_runtime()
     if (handler_ == nullptr) {
         return;
     }
-    auto const mac = net::read_interface_mac(interface_name_);
     auto const* storage = descriptor_storage();
-    // Every AVB_INTERFACE the model authors is this one NIC. A mirrored
-    // device's descriptor supplies the gPTP port fields; otherwise only the
-    // NIC identity is known (ptp4l derives its clockIdentity from the MAC the
-    // same way, so the fallback agrees with a local gPTP daemon).
+    // Each AVB_INTERFACE the control plane runs on is its own NIC; one the
+    // model authors beyond them is interface 0's. A mirrored device's
+    // descriptor supplies the gPTP port fields; otherwise only the NIC
+    // identity is known (nic_runtime).
     for (uint16_t index = 0;; ++index) {
         if (index > 0 && (storage == nullptr || !storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, index))) {
             break;
         }
-        nanoavb::AvbInterfaceRuntime rt{};
-        if (mac.has_value()) {
-            rt.identity_valid = true;
-            rt.mac_address = *mac;
-            rt.clock_identity = mac->to_modified_eui64();
-            rt.port_number = 1;
-        }
+        auto const mac = net::read_interface_mac(run(index < run_count_ ? index : 0).interface_name);
+        auto rt = nic_runtime(mac);
         auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
             return x.index == index && x.descriptor.has_value();
         });
@@ -404,10 +454,9 @@ void AvbEntityHost::apply_interface_runtime()
             rt.log_announce_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_announce_interval));
             rt.log_pdelay_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_pdelay_interval));
         }
-        if (!rt.identity_valid && !rt.gptp_valid) {
-            continue;
+        if (rt.identity_valid || rt.gptp_valid) {
+            handler_->set_avb_interface_runtime(index, rt);
         }
-        handler_->set_avb_interface_runtime(index, rt);
     }
 }
 
@@ -419,47 +468,48 @@ auto AvbEntityHost::avb_info(uint16_t const index) const -> nanoavb::AvbInfo
     if (m != mirrored_.end()) {
         return *m->info;
     }
-    return own_avb_info();
+    return own_avb_info(index < run_count_ ? index : 0);
 }
 
-auto AvbEntityHost::own_avb_info() const -> nanoavb::AvbInfo
+auto AvbEntityHost::own_avb_info(uint16_t const i) const -> nanoavb::AvbInfo
 {
     nanoavb::AvbInfo info{};
-    info.flags = own_avb_flags();
-    add_srp_mapping(info);
-    add_gptp_state(info);
+    info.flags = own_avb_flags(i);
+    add_srp_mapping(i, info);
+    add_gptp_state(i, info);
     return info;
 }
 
-auto AvbEntityHost::own_avb_flags() const -> uint8_t
+auto AvbEntityHost::own_avb_flags(uint16_t const i) const -> uint8_t
 {
     namespace flags = atdecc::aem::avb_info_flags;
     uint8_t value = flags::GPTP_ENABLED | flags::AVTP_DOWN_VALID;
-    if (!supervisor_ctx_.link_up) {
+    if (!run(i).supervisor_ctx.link_up) {
         value |= flags::AVTP_DOWN;
     }
     return value;
 }
 
-void AvbEntityHost::add_srp_mapping(nanoavb::AvbInfo& info) const
+void AvbEntityHost::add_srp_mapping(uint16_t const i, nanoavb::AvbInfo& info) const
 {
     using namespace atdecc::aem::avb_info_flags;
-    if (net_handlers_ == nullptr || !net_handlers_->msrp_handler().valid()) {
+    auto const* const handlers = run(i).net_handlers.get();
+    if (handlers == nullptr || !handlers->msrp_handler().valid()) {
         return;
     }
     info.flags |= SRP_ENABLED;
     // One mapping per declared SR class, its traffic_class the MSRP
     // SRclassID itself (6 = class A, 5 = class B): see AvbInfoMsrpMapping.
-    auto const& domain = components_.msrp_handler.domain();
+    auto const& domain = components_.msrp(i).domain();
     info.msrp_mappings.push_back(
         {.traffic_class = domain.sr_class_id, .priority = domain.sr_class_priority, .vlan_id = domain.sr_class_vid});
 }
 
-void AvbEntityHost::add_gptp_state(nanoavb::AvbInfo& info) const
+void AvbEntityHost::add_gptp_state(uint16_t const i, nanoavb::AvbInfo& info) const
 {
     using namespace atdecc::aem::avb_info_flags;
-    if (net_handlers_ != nullptr) {
-        auto const& announce = net_handlers_->gptp_handler();
+    if (auto const* const handlers = run(i).net_handlers.get(); handlers != nullptr) {
+        auto const& announce = handlers->gptp_handler();
         if (announce.has_grandmaster()) {
             info.gptp_grandmaster_id = announce.grandmaster_identity().to_eui64();
         }
@@ -467,7 +517,7 @@ void AvbEntityHost::add_gptp_state(nanoavb::AvbInfo& info) const
             info.gptp_domain_number = last->header.domain_number.get();
         }
     }
-    if (gptp_ctx_.as_capable || gptp_ctx_.time_locked) {
+    if (run(i).gptp_ctx.as_capable || run(i).gptp_ctx.time_locked) {
         info.flags |= AS_CAPABLE;
     }
     if (propagation_delay_override_) {
@@ -479,86 +529,109 @@ void AvbEntityHost::add_gptp_state(nanoavb::AvbInfo& info) const
 // Event handlers (drive the SM stack)
 //
 
-void AvbEntityHost::on_link_up(TimePoint const time)
+void AvbEntityHost::on_link_up(uint16_t const avb_interface, TimePoint const time)
 {
-    supervisor_ctx_.link_up = true;
-    supervisor_.handle_event(supervisor_ctx_, nanoavb::supervisor_sm::Def::Event::LinkUp, time);
+    auto& r = run(avb_interface);
+    r.supervisor_ctx.link_up = true;
+    r.supervisor.handle_event(r.supervisor_ctx, nanoavb::supervisor_sm::Def::Event::LinkUp, time);
 }
 
-void AvbEntityHost::on_link_down(TimePoint const time)
+void AvbEntityHost::on_link_down(uint16_t const avb_interface, TimePoint const time)
 {
-    supervisor_ctx_.link_up = false;
-    adp_owed_ = false;  // the next Link Up asks again
-    supervisor_.handle_event(supervisor_ctx_, nanoavb::supervisor_sm::Def::Event::LinkDown, time);
+    auto& r = run(avb_interface);
+    r.supervisor_ctx.link_up = false;
+    r.adp_owed = false;  // the next Link Up asks again
+    r.supervisor.handle_event(r.supervisor_ctx, nanoavb::supervisor_sm::Def::Event::LinkDown, time);
 }
 
-void AvbEntityHost::restart_srp(TimePoint const time)
+void AvbEntityHost::restart_srp(uint16_t const i, TimePoint const time)
 {
     // A Link Up after a Link Down: what the bridge declared before is gone with the link, and it
     // has forgotten ours. Without this the listener kept its old Talker registration and declared
     // nothing new, and the reservation came back only after the bridge's next LeaveAll and our
     // LeaveTime, up to 40 s for a 3 s link drop (IEEE 802.1Q 10.3, 10.7.5.2, 10.7.5.3).
-    components_.msrp_handler.restart_port(time);
-    components_.mvrp_handler.restart_port(time);
+    components_.msrp(i).restart_port(time);
+    components_.mvrp(i).restart_port(time);
     // Milan v1.3 4.2.7.2.1: after a Link Up the Class A Domain is the
     // configured one again and is declared at once; "Transmission of MSRP
     // Domain Messages shall not be dependent on the state of gPTP on the
     // port". An adoption follows from what the wire then says.
-    (void)components_.msrp_handler.return_to_configured_domain(time);
-    (void)components_.msrp_handler.declare_domain(time);
+    (void)components_.msrp(i).return_to_configured_domain(time);
+    (void)components_.msrp(i).declare_domain(time);
 }
 
-void AvbEntityHost::release_adp(TimePoint const time)
+void AvbEntityHost::release_adp(uint16_t const avb_interface, TimePoint const time)
 {
-    if (!adp_owed_) {
+    auto& r = run(avb_interface);
+    if (!r.adp_owed) {
         return;
     }
-    adp_owed_ = false;
-    components_.adp_advertiser.hold(false, time);  // owed since the Link Up: at once if its TMR_DELAY has ended
+    r.adp_owed = false;
+    components_.adp(avb_interface).hold(false, time);  // owed since the Link Up: at once if its TMR_DELAY has ended
 }
 
-void AvbEntityHost::leave_adp(TimePoint const time)
+void AvbEntityHost::leave_adp(uint16_t const i, TimePoint const time)
 {
     // A link that went down pauses ADP and keeps available_index (Milan v1.3
     // 5.6.3.5.6, 5.6.3.5.10; IEEE 1722.1-2021 6.2.2.15). Down with the link
     // up (the gPTP lock timeout) is a stop: ENTITY_DEPARTING, index from zero.
-    if (!supervisor_ctx_.link_up) {
-        components_.adp_advertiser.link_down(time);
+    if (!run(i).supervisor_ctx.link_up) {
+        components_.adp(i).link_down(time);
         return;
     }
-    (void)components_.adp_advertiser.stop(time);
+    (void)components_.adp(i).stop(time);
 }
 
-void AvbEntityHost::reset_protocols()
+void AvbEntityHost::reset_protocols(uint16_t const i)
 {
-    gptp_.reset();
-    mvrp_.reset();
-    msrp_talker_.reset();
+    run(i).gptp.reset();
+    run(i).mvrp.reset();
+    run(i).msrp_talker.reset();
 }
 
-void AvbEntityHost::start_adp(TimePoint const time)
+void AvbEntityHost::start_adp(uint16_t const i, TimePoint const time)
 {
-    if (auto const result = components_.adp_advertiser.start(time); !result) {
-        ctl_log().error("ADP start failed: errno {}", result.error().value());
+    if (auto const result = components_.adp(i).start(time); !result) {
+        ctl_log().error("ADP start failed on AVB interface {}: errno {}", i, result.error().value());
     }
 }
 
-void AvbEntityHost::on_gptp_announce(TimePoint const time, bool const has_grandmaster)
+void AvbEntityHost::advertise_streams(uint16_t const i, TimePoint const time)
 {
-    if (has_grandmaster && !gptp_ctx_.time_locked) {
-        gptp_.handle_event(gptp_ctx_, nanoavb::gptp_sm::Def::Event::LockedStable, time);
+    if (advertise_streams_on_) {
+        advertise_streams_on_(i, time);
+    } else if (i == 0 && advertise_streams_) {
+        advertise_streams_(time);
+    }
+}
+
+void AvbEntityHost::withdraw_streams(uint16_t const i, TimePoint const time)
+{
+    if (withdraw_streams_on_) {
+        withdraw_streams_on_(i, time);
+    } else if (i == 0 && withdraw_streams_) {
+        withdraw_streams_(time);
+    }
+}
+
+void AvbEntityHost::on_gptp_announce(uint16_t const avb_interface, TimePoint const time, bool const has_grandmaster)
+{
+    auto& r = run(avb_interface);
+    if (has_grandmaster && !r.gptp_ctx.time_locked) {
+        r.gptp.handle_event(r.gptp_ctx, nanoavb::gptp_sm::Def::Event::LockedStable, time);
         return;
     }
-    if (!has_grandmaster && gptp_.current_state() == nanoavb::gptp_sm::Def::State::Locked) {
-        gptp_.handle_event(gptp_ctx_, nanoavb::gptp_sm::Def::Event::LockLost, time);
+    if (!has_grandmaster && r.gptp.current_state() == nanoavb::gptp_sm::Def::State::Locked) {
+        r.gptp.handle_event(r.gptp_ctx, nanoavb::gptp_sm::Def::Event::LockLost, time);
     }
 }
 
-void AvbEntityHost::on_timeout(TimePoint const time)
+void AvbEntityHost::on_timeout(uint16_t const avb_interface, TimePoint const time)
 {
     using nanoavb::supervisor_sm::Def;
-    if (supervisor_.current_state() == Def::State::Init) {
-        supervisor_.handle_event(supervisor_ctx_, Def::Event::Timeout, time);
+    auto& r = run(avb_interface);
+    if (r.supervisor.current_state() == Def::State::Init) {
+        r.supervisor.handle_event(r.supervisor_ctx, Def::Event::Timeout, time);
     }
 }
 
@@ -566,23 +639,23 @@ void AvbEntityHost::on_timeout(TimePoint const time)
 // State queries
 //
 
-auto AvbEntityHost::is_ready() const noexcept -> bool
+auto AvbEntityHost::is_ready(uint16_t const avb_interface) const noexcept -> bool
 {
-    return supervisor_.current_state() == nanoavb::supervisor_sm::Def::State::Ready;
+    return run(avb_interface).supervisor.current_state() == nanoavb::supervisor_sm::Def::State::Ready;
 }
 
-auto AvbEntityHost::streams_up() const noexcept -> bool
+auto AvbEntityHost::streams_up(uint16_t const avb_interface) const noexcept -> bool
 {
     // Degraded holds the streams over (Milan v1.3 Annex B.1), so SRP and
     // streaming are as up there as in Ready.
-    auto const state = supervisor_.current_state();
+    auto const state = run(avb_interface).supervisor.current_state();
     return state == nanoavb::supervisor_sm::Def::State::Ready || state == nanoavb::supervisor_sm::Def::State::Degraded;
 }
 
-auto AvbEntityHost::state_string() const -> std::string_view
+auto AvbEntityHost::state_string(uint16_t const avb_interface) const -> std::string_view
 {
     using nanoavb::supervisor_sm::Def;
-    switch (supervisor_.current_state()) {
+    switch (run(avb_interface).supervisor.current_state()) {
         case Def::State::Start:
             return "Start";
         case Def::State::Down:
@@ -599,149 +672,156 @@ auto AvbEntityHost::state_string() const -> std::string_view
 }
 
 //
-// Generic SM-callback wiring (no stream specifics)
+// Generic SM-callback wiring (no stream specifics), per AVB interface
 //
 
-void AvbEntityHost::wire_callbacks()
+void AvbEntityHost::wire_callbacks(uint16_t const i)
 {
-    wire_supervisor_callbacks();
-    wire_grandmaster_callbacks();
-    wire_gptp_callbacks();
-    wire_mvrp_callbacks();
-    wire_srp_callbacks();
+    wire_supervisor_callbacks(i);
+    wire_grandmaster_callbacks(i);
+    wire_gptp_callbacks(i);
+    wire_mvrp_callbacks(i);
+    wire_srp_callbacks(i);
 }
 
-void AvbEntityHost::wire_supervisor_callbacks()
+void AvbEntityHost::wire_supervisor_callbacks(uint16_t const i)
 {
-    supervisor_ctx_.callbacks.init_iface = [this](auto& /*ctx*/, TimePoint /*time*/) -> void {
-        gptp_.reset();
-        mvrp_.reset();
+    auto& callbacks = run(i).supervisor_ctx.callbacks;
+    callbacks.init_iface = [this, i](auto& /*ctx*/, TimePoint /*time*/) -> void {
+        run(i).gptp.reset();
+        run(i).mvrp.reset();
     };
-
-    supervisor_ctx_.callbacks.start_protocols = [this](auto& /*ctx*/, TimePoint time) -> void {
-        gptp_.handle_event(gptp_ctx_, nanoavb::gptp_sm::Def::Event::AsCapableUp, time);
-        restart_srp(time);
+    callbacks.start_protocols = [this, i](auto& /*ctx*/, TimePoint time) -> void {
+        auto& r = run(i);
+        r.gptp.handle_event(r.gptp_ctx, nanoavb::gptp_sm::Def::Event::AsCapableUp, time);
+        restart_srp(i, time);
         // Under the hold ADP starts too, its TMR_DELAY drawn now (Milan v1.3 5.6.3.5.2, 5.6.3.5.3) and running while the
         // talker addresses are acquired; release_adp() lets the ENTITY_AVAILABLE go once they are defended.
-        adp_owed_ = adp_held_;
-        components_.adp_advertiser.hold(adp_held_, time);
-        start_adp(time);
+        r.adp_owed = r.adp_held;
+        components_.adp(i).hold(r.adp_held, time);
+        start_adp(i, time);
     };
-
-    supervisor_ctx_.callbacks.enter_ready = [this](auto& /*ctx*/, TimePoint time) -> void {
-        mvrp_.handle_event(mvrp_ctx_, nanoavb::mvrp_sm::Def::Event::Acquire, time);
-        msrp_talker_.handle_event(msrp_talker_ctx_, nanoavb::msrp_talker_sm::Def::Event::StartAdvertise, time);
+    callbacks.enter_ready = [this, i](auto& /*ctx*/, TimePoint time) -> void {
+        auto& r = run(i);
+        r.mvrp.handle_event(r.mvrp_ctx, nanoavb::mvrp_sm::Def::Event::Acquire, time);
+        r.msrp_talker.handle_event(r.msrp_talker_ctx, nanoavb::msrp_talker_sm::Def::Event::StartAdvertise, time);
     };
-
-    supervisor_ctx_.callbacks.stop_all = [this](auto& /*ctx*/, TimePoint time) -> void {
-        leave_adp(time);
-        reset_protocols();
+    callbacks.stop_all = [this, i](auto& /*ctx*/, TimePoint time) -> void {
+        leave_adp(i, time);
+        reset_protocols(i);
     };
-
-    supervisor_ctx_.callbacks.timeout_gptp = [log = ctl_log()](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
-        log.warning("supervisor: gPTP lock timeout");
+    callbacks.timeout_gptp = [log = ctl_log(), i](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
+        log.warning("supervisor: gPTP lock timeout on AVB interface {}", i);
     };
 }
 
-void AvbEntityHost::wire_grandmaster_callbacks()
+void AvbEntityHost::wire_grandmaster_callbacks(uint16_t const i)
 {
     // Milan v1.3 Annex B.1: across a grandmaster change the media clocks hold
     // over and the streams keep flowing. Degraded reports the loss and stops
     // nothing: the talker stays advertised, SRP stays declared, the streams
     // run on; the talkers' tu is already set by notify_grandmaster_lost.
-    supervisor_ctx_.callbacks.report_degraded = [log = ctl_log()](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
-        log.warning("supervisor: grandmaster lost; streams and SRP held over (Degraded)");
+    auto& callbacks = run(i).supervisor_ctx.callbacks;
+    callbacks.report_degraded = [log = ctl_log(), i](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
+        log.warning("supervisor: grandmaster lost on AVB interface {}; streams and SRP held over (Degraded)", i);
     };
-    supervisor_ctx_.callbacks.report_relocked = [log = ctl_log()](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
-        log.status("supervisor: grandmaster back; Ready");
-    };
-}
-
-void AvbEntityHost::wire_gptp_callbacks()
-{
-    gptp_ctx_.callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    gptp_ctx_.callbacks.start_servo = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    gptp_ctx_.callbacks.report_locked = [this](auto& /*ctx*/, TimePoint time) -> void {
-        supervisor_.handle_event(supervisor_ctx_, nanoavb::supervisor_sm::Def::Event::GptpLocked, time);
-    };
-    gptp_ctx_.callbacks.report_unlocked = [this](auto& /*ctx*/, TimePoint time) -> void {
-        supervisor_.handle_event(supervisor_ctx_, nanoavb::supervisor_sm::Def::Event::GptpLost, time);
+    callbacks.report_relocked = [log = ctl_log(), i](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
+        log.status("supervisor: grandmaster back on AVB interface {}; Ready", i);
     };
 }
 
-void AvbEntityHost::wire_mvrp_callbacks()
+void AvbEntityHost::wire_gptp_callbacks(uint16_t const i)
 {
-    mvrp_ctx_.callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    mvrp_ctx_.callbacks.send_join = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    mvrp_ctx_.callbacks.mark_joined = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    mvrp_ctx_.callbacks.mark_error = [log = ctl_log()](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
-        log.error("mvrp: VLAN registration failed");
+    auto& callbacks = run(i).gptp_ctx.callbacks;
+    callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
+    callbacks.start_servo = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
+    callbacks.report_locked = [this, i](auto& /*ctx*/, TimePoint time) -> void {
+        run(i).supervisor.handle_event(run(i).supervisor_ctx, nanoavb::supervisor_sm::Def::Event::GptpLocked, time);
     };
-    mvrp_ctx_.callbacks.send_leave = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    mvrp_ctx_.callbacks.mark_left = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    mvrp_ctx_.callbacks.reset = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
+    callbacks.report_unlocked = [this, i](auto& /*ctx*/, TimePoint time) -> void {
+        run(i).supervisor.handle_event(run(i).supervisor_ctx, nanoavb::supervisor_sm::Def::Event::GptpLost, time);
+    };
 }
 
-void AvbEntityHost::wire_srp_callbacks()
+void AvbEntityHost::wire_mvrp_callbacks(uint16_t const i)
 {
-    wire_msrp_talker_callbacks();
-    wire_talker_listener_bridge();
+    auto const nothing = [](nanoavb::mvrp_sm::Context& /*ctx*/, TimePoint /*time*/) -> void {};
+    run(i).mvrp_ctx.callbacks = nanoavb::mvrp_sm::Callbacks{
+        .init = nothing,
+        .send_join = nothing,
+        .send_leave = nothing,
+        .mark_joined = nothing,
+        .mark_left = nothing,
+        .mark_error = [log = ctl_log(), i](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
+            log.error("mvrp: VLAN registration failed on AVB interface {}", i);
+        },
+        .reset = nothing,
+    };
 }
 
-void AvbEntityHost::wire_msrp_talker_callbacks()
+void AvbEntityHost::wire_srp_callbacks(uint16_t const i)
 {
-    msrp_talker_ctx_.callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    msrp_talker_ctx_.callbacks.msrp_talker_advertise = [this](auto& /*ctx*/, TimePoint time) -> void {
-        // Declare our SR class domain(s) before advertising streams so the bridge
-        // includes this port in the SRP domain; otherwise inbound Talker Advertise
-        // declarations are converted to Talker Failed (failure_code 8). This is
-        // generic; the per-stream reservations are the entity's job (the hook).
-        (void)components_.msrp_handler.declare_domain(time);
-        if (advertise_streams_) {
-            advertise_streams_(time);
-        }
-    };
-    // A listener ready for one of our streams: the kit's talker gate and
-    // TalkerStreams do the sending (on_listener_ready_, below).
-    msrp_talker_ctx_.callbacks.mark_ready = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    msrp_talker_ctx_.callbacks.mark_failed = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
-    msrp_talker_ctx_.callbacks.msrp_talker_withdraw = [this](auto& /*ctx*/, TimePoint time) -> void {
-        if (withdraw_streams_) {
-            withdraw_streams_(time);
-        }
-    };
-    msrp_talker_ctx_.callbacks.mark_idle = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
+    wire_msrp_talker_callbacks(i);
+    wire_talker_listener_bridge(i);
 }
 
-void AvbEntityHost::wire_talker_listener_bridge()
+void AvbEntityHost::wire_msrp_talker_callbacks(uint16_t const i)
 {
-    components_.msrp_handler.set_on_talker_listener([this](
-                                                        nanoavb::StreamId const& stream_id, bool const ready, TimePoint const now) {
-        msrp_talker_.handle_event(
-            msrp_talker_ctx_, ready ? nanoavb::msrp_talker_sm::Def::Event::Ready : nanoavb::msrp_talker_sm::Def::Event::Lost, now);
+    auto const nothing = [](nanoavb::msrp_talker_sm::Context& /*ctx*/, TimePoint /*time*/) -> void {};
+    run(i).msrp_talker_ctx.callbacks = nanoavb::msrp_talker_sm::Callbacks{
+        .init = nothing,
+        .msrp_talker_advertise = [this, i](auto& /*ctx*/, TimePoint time) -> void {
+            // Declare our SR class domain(s) before advertising streams so the bridge
+            // includes this port in the SRP domain; otherwise inbound Talker Advertise
+            // declarations are converted to Talker Failed (failure_code 8). This is
+            // generic; the per-stream reservations are the entity's job (the hook).
+            (void)components_.msrp(i).declare_domain(time);
+            advertise_streams(i, time);
+        },
+        // A listener ready for one of our streams: the kit's talker gate and
+        // TalkerStreams do the sending (on_listener_ready_, below).
+        .mark_ready = nothing,
+        .mark_failed = nothing,
+        .msrp_talker_withdraw = [this, i](auto& /*ctx*/, TimePoint time) -> void { withdraw_streams(i, time); },
+        .mark_idle = nothing,
+    };
+}
 
-        // Diagnostic: log the EXACT reason behind every gate decision (fires on each
-        // listener register/leave for one of our talker streams), so a listener-ready
-        // flap is explained -- which of the four conditions (record present,
-        // operation==Register, registrar In, Ready substate) is flipping. The
-        // enabled() gate skips the permit-debug computation when Debug is off.
-        if (ctl_log().enabled(logging::LogLevel::Debug)) {
-            auto const dbg = components_.msrp_handler.listener_permit_debug(stream_id);
-            ctl_log().debug(
-                "srp-gate sid={:016x} permits={} | record={} op={} registrar_in={} substate={}",
-                stream_id.to_uint64(),
-                dbg.permits,
-                dbg.has_record,
-                dbg.operation == statusbar::srp::msrp::Operation::Register ? logging::lit("Register") : logging::lit("Declare"),
-                dbg.registrar_in,
-                logging::static_str(statusbar::srp::msrp::listener_declaration_name(dbg.substate)));
-        }
+void AvbEntityHost::wire_talker_listener_bridge(uint16_t const i)
+{
+    components_.msrp(i).set_on_talker_listener(
+        [this, i](nanoavb::StreamId const& stream_id, bool const ready, TimePoint const now) {
+            run(i).msrp_talker.handle_event(
+                run(i).msrp_talker_ctx,
+                ready ? nanoavb::msrp_talker_sm::Def::Event::Ready : nanoavb::msrp_talker_sm::Def::Event::Lost,
+                now);
+            log_listener_permit(i, stream_id);
+            // The entity's transmit gate tracks readiness (TalkerGate::note_listener_ready).
+            if (on_listener_ready_) {
+                on_listener_ready_(stream_id, ready);
+            }
+        });
+}
 
-        // The entity's transmit gate tracks readiness (TalkerGate::note_listener_ready).
-        if (on_listener_ready_) {
-            on_listener_ready_(stream_id, ready);
-        }
-    });
+void AvbEntityHost::log_listener_permit(uint16_t const i, nanoavb::StreamId const& stream_id)
+{
+    // Diagnostic: log the EXACT reason behind every gate decision (fires on each
+    // listener register/leave for one of our talker streams), so a listener-ready
+    // flap is explained -- which of the four conditions (record present,
+    // operation==Register, registrar In, Ready substate) is flipping. The
+    // enabled() gate skips the permit-debug computation when Debug is off.
+    if (!ctl_log().enabled(logging::LogLevel::Debug)) {
+        return;
+    }
+    auto const dbg = components_.msrp(i).listener_permit_debug(stream_id);
+    ctl_log().debug(
+        "srp-gate sid={:016x} permits={} | record={} op={} registrar_in={} substate={}",
+        stream_id.to_uint64(),
+        dbg.permits,
+        dbg.has_record,
+        dbg.operation == statusbar::srp::msrp::Operation::Register ? logging::lit("Register") : logging::lit("Declare"),
+        dbg.registrar_in,
+        logging::static_str(statusbar::srp::msrp::listener_declaration_name(dbg.substate)));
 }
 
 void AvbEntityHost::enable_listener_binding_persistence(std::string path)

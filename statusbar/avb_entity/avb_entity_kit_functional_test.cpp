@@ -5355,4 +5355,143 @@ TEST(avb_entity_kit_descriptors, a_milan_stream_descriptor_s_redundant_offset_en
     EXPECT_TRUE(classic.stop(TimePoint{std::chrono::seconds{10}}));
 }
 
+// An entity on two AVB interfaces (Milan v1.3 8.3.4): the host runs a control plane on each, added
+// before the start.
+TEST(avb_entity_kit_two_interfaces, a_second_interface_is_added_before_the_start_and_not_after)
+{
+    using std::chrono::seconds;
+    KitUnderTest kit{make_config(2, "milan13")};
+    auto& host = kit->host();
+    EXPECT_EQ(host.avb_interface_count(), size_t{1});
+    auto const added = host.add_avb_interface("no-such-interface-1");
+    EXPECT_TRUE(added.has_value());
+    EXPECT_EQ(added.value_or(0), uint16_t{1});
+    EXPECT_EQ(host.avb_interface_count(), size_t{2});
+    EXPECT_EQ(host.components().avb_interface_count(), size_t{2});
+    auto const third = host.add_avb_interface("no-such-interface-2");
+    EXPECT_TRUE(!third.has_value() && third.error() == std::make_error_code(std::errc::result_out_of_range));
+
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    EXPECT_TRUE(host.net_handlers(0) != nullptr);
+    EXPECT_TRUE(host.net_handlers(1) != nullptr);
+    EXPECT_TRUE(host.net_handlers(1) != host.net_handlers(0));
+    EXPECT_EQ(host.net_handlers(0)->avb_interface(), uint16_t{0});
+    EXPECT_EQ(host.net_handlers(1)->avb_interface(), uint16_t{1});  // serves interface 1's ADP, MVRP and MSRP
+    auto const running = host.add_avb_interface("no-such-interface-2");
+    EXPECT_TRUE(!running.has_value() && running.error() == std::make_error_code(std::errc::already_connected));
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{2}}));
+    EXPECT_TRUE(host.net_handlers(1) == nullptr);
+}
+
+// Milan v1.3 8.3.4: each AVB interface is its own gPTP end station, Ready on its own; its link
+// starts its own ADP (5.6.1), and GET_AVB_INFO of it (5.4.2.23) reports its own state.
+TEST(avb_entity_kit_two_interfaces, each_interface_comes_up_on_its_own_link_and_lock)
+{
+    using std::chrono::seconds;
+    using namespace atdecc::aem::avb_info_flags;
+    KitUnderTest kit{make_config(2, "milan13")};
+    auto& host = kit->host();
+    EXPECT_TRUE(host.add_avb_interface("no-such-interface-1").has_value());
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    std::vector<std::pair<bool, uint32_t>> sent0{};
+    std::vector<std::pair<bool, uint32_t>> sent1{};
+    record_adp(host.components().adp(0), sent0);
+    record_adp(host.components().adp(1), sent1);
+    std::string const before{host.state_string(0)};
+
+    host.on_link_up(1, TimePoint{seconds{2}});
+    host.components().adp(0).tick(TimePoint{seconds{2}});
+    host.components().adp(1).tick(TimePoint{seconds{2}});
+    EXPECT_EQ(sent1.size(), size_t{1});
+    EXPECT_TRUE(sent0.empty());
+    EXPECT_EQ(std::string{host.state_string(1)}, std::string{"Init"});
+    EXPECT_EQ(std::string{host.state_string(0)}, before);
+    EXPECT_TRUE((host.avb_info(1).flags & AVTP_DOWN) == 0);
+    EXPECT_TRUE((host.avb_info(0).flags & AVTP_DOWN) != 0);
+
+    host.on_gptp_announce(1, TimePoint{seconds{3}}, true);
+    EXPECT_TRUE(host.is_ready(1));
+    EXPECT_TRUE(host.streams_up(1));
+    EXPECT_TRUE(host.gptp_locked(1));
+    EXPECT_FALSE(host.is_ready(0));
+    EXPECT_FALSE(host.streams_up(0));
+    EXPECT_FALSE(host.gptp_locked(0));
+    EXPECT_TRUE((host.avb_info(1).flags & AS_CAPABLE) != 0);
+    EXPECT_TRUE((host.avb_info(0).flags & AS_CAPABLE) == 0);
+
+    host.on_link_down(1, TimePoint{seconds{4}});
+    EXPECT_EQ(std::string{host.state_string(1)}, std::string{"Down"});
+    EXPECT_FALSE(host.streams_up(1));
+    EXPECT_EQ(departures(sent1), size_t{0});  // a Link Down pauses ADP (5.6.3.5.6)
+    host.on_link_up(0, TimePoint{seconds{4}});
+    host.components().adp(0).tick(TimePoint{seconds{4}});
+    EXPECT_EQ(sent0.size(), size_t{1});
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{5}}));
+    EXPECT_EQ(departures(sent0), size_t{1});  // a stop departs on each interface,
+    EXPECT_EQ(departures(sent1), size_t{1});  // as after a Link Down on one (5.6.3.5.8)
+}
+
+// The gPTP lock timeout and the ADP hold are of their interface.
+TEST(avb_entity_kit_two_interfaces, the_lock_timeout_and_the_adp_hold_are_of_their_interface)
+{
+    using std::chrono::seconds;
+    KitUnderTest kit{make_config(2, "milan13")};
+    auto& host = kit->host();
+    EXPECT_TRUE(host.add_avb_interface("no-such-interface-1").has_value());
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    std::vector<std::pair<bool, uint32_t>> sent1{};
+    record_adp(host.components().adp(1), sent1);
+
+    host.hold_adp(1, true);
+    host.on_link_up(0, TimePoint{seconds{2}});
+    host.on_link_up(1, TimePoint{seconds{2}});
+    EXPECT_FALSE(host.adp_owed(0));
+    EXPECT_TRUE(host.adp_owed(1));
+    host.components().adp(1).tick(TimePoint{seconds{2}});
+    EXPECT_TRUE(sent1.empty());  // held for the addresses
+    host.release_adp(0, TimePoint{seconds{3}});
+    EXPECT_TRUE(host.adp_owed(1));
+    host.release_adp(1, TimePoint{seconds{3}});
+    EXPECT_FALSE(host.adp_owed(1));
+    host.components().adp(1).tick(TimePoint{seconds{3}});
+    EXPECT_EQ(sent1.size(), size_t{1});
+
+    host.on_timeout(1, TimePoint{seconds{12}});  // no gPTP lock on interface 1: Init -> Down
+    EXPECT_EQ(std::string{host.state_string(1)}, std::string{"Down"});
+    EXPECT_EQ(std::string{host.state_string(0)}, std::string{"Init"});
+    EXPECT_EQ(departures(sent1), size_t{1});
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{13}}));
+}
+
+// The streams hooks with the interface are told which interface's MSRP advertises; without them
+// the hook of interface 0 is told of interface 0 only.
+TEST(avb_entity_kit_two_interfaces, the_streams_hooks_are_told_the_interface)
+{
+    using std::chrono::seconds;
+    KitUnderTest kit{make_config(2, "milan13")};
+    auto& host = kit->host();
+    EXPECT_TRUE(host.add_avb_interface("no-such-interface-1").has_value());
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    size_t plain = 0;
+    host.set_advertise_streams([&plain](TimePoint) { ++plain; });
+    host.on_link_up(1, TimePoint{seconds{2}});
+    host.on_gptp_announce(1, TimePoint{seconds{3}}, true);
+    EXPECT_EQ(plain, size_t{0});
+    host.on_link_up(0, TimePoint{seconds{3}});
+    host.on_gptp_announce(0, TimePoint{seconds{4}}, true);
+    EXPECT_EQ(plain, size_t{1});
+
+    std::vector<uint16_t> told{};
+    host.set_advertise_streams_on([&told](uint16_t const i, TimePoint) { told.push_back(i); });
+    host.on_link_down(1, TimePoint{seconds{5}});
+    host.on_link_up(1, TimePoint{seconds{6}});
+    host.on_gptp_announce(1, TimePoint{seconds{6}}, true);
+    host.on_link_down(0, TimePoint{seconds{7}});
+    host.on_link_up(0, TimePoint{seconds{8}});
+    host.on_gptp_announce(0, TimePoint{seconds{8}}, true);
+    EXPECT_TRUE(told == (std::vector<uint16_t>{1, 0}));
+    EXPECT_EQ(plain, size_t{1});
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{9}}));
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_kit_functional_test)

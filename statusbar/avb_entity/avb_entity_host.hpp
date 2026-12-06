@@ -137,6 +137,19 @@ class AvbEntityHost
     /// behavior + the data plane. Idempotent guard: fails if already running.
     [[nodiscard]] auto start_control_plane(net::MessageReactor& reactor, std::string_view interface_name) -> Status;
 
+    /// Run the control plane on one more AVB interface too, network interface
+    /// @p interface_name, the next index: before start_control_plane(), which
+    /// brings up interface 0 on the name it is given and each one added here
+    /// on its own. Each interface is its own gPTP end station with its own
+    /// ADP, MVRP and MSRP, Ready on its own (Milan v1.3 8.3.4); the AECP and
+    /// ACMP of the entity are routed between them
+    /// (NanoAvbComponents::add_avb_interface). Errors: already_connected while
+    /// running, result_out_of_range past nanoavb::MAX_AVB_INTERFACES.
+    [[nodiscard]] auto add_avb_interface(std::string_view interface_name) -> StatusValue<uint16_t>;
+
+    /// The AVB interfaces the control plane runs on: 1 until add_avb_interface().
+    [[nodiscard]] auto avb_interface_count() const noexcept -> size_t { return run_count_; }
+
     /// Withdraw the MSRP reservations and the MVRP VID with their Leaves sent
     /// at once, stop ADP advertising and release the net handlers. The entity
     /// should tear down its own data plane (sockets, workers) around this
@@ -156,10 +169,16 @@ class AvbEntityHost
     }
 
     // --- Event handlers (forward the entity's events into the SM stack) --------
-    void on_link_up(TimePoint time);
-    void on_link_down(TimePoint time);
-    void on_gptp_announce(TimePoint time, bool has_grandmaster);
-    void on_timeout(TimePoint time);
+    // Each is of AVB interface @p avb_interface (below avb_interface_count());
+    // the forms without one are interface 0's.
+    void on_link_up(uint16_t avb_interface, TimePoint time);
+    void on_link_down(uint16_t avb_interface, TimePoint time);
+    void on_gptp_announce(uint16_t avb_interface, TimePoint time, bool has_grandmaster);
+    void on_timeout(uint16_t avb_interface, TimePoint time);
+    void on_link_up(TimePoint const time) { on_link_up(0, time); }
+    void on_link_down(TimePoint const time) { on_link_down(0, time); }
+    void on_gptp_announce(TimePoint const time, bool const has_grandmaster) { on_gptp_announce(0, time, has_grandmaster); }
+    void on_timeout(TimePoint const time) { on_timeout(0, time); }
 
     /// Whether the Link Up holds the first ENTITY_AVAILABLE for release_adp().
     /// A kit acquiring its talker addresses through MAAP sets it while the
@@ -172,30 +191,40 @@ class AvbEntityHost
     /// later of its end and release_adp(). A Link Down cancels what is owed;
     /// the next Link Up asks again. Off by default: static addresses, or a
     /// MAAP set-up that fell back to them, hold nothing.
-    void hold_adp(bool const on) noexcept { adp_held_ = on; }
+    /// Each AVB interface holds its own (@p avb_interface); the form without one is interface 0's.
+    void hold_adp(uint16_t const avb_interface, bool const on) noexcept { run(avb_interface).adp_held = on; }
+    void hold_adp(bool const on) noexcept { hold_adp(0, on); }
 
     /// The talker addresses are defended: release the ENTITY_AVAILABLE a Link
     /// Up left owed (at once if its TMR_DELAY has ended, else at its end).
     /// Nothing otherwise, so it is safe on every re-defend.
-    void release_adp(TimePoint time);
+    void release_adp(uint16_t avb_interface, TimePoint time);
+    void release_adp(TimePoint const time) { release_adp(0, time); }
 
     /// Whether a Link Up has left the first ENTITY_AVAILABLE held for release_adp().
-    [[nodiscard]] auto adp_owed() const noexcept -> bool { return adp_owed_; }
+    [[nodiscard]] auto adp_owed(uint16_t const avb_interface = 0) const noexcept -> bool { return run(avb_interface).adp_owed; }
 
-    // --- State queries ---------------------------------------------------------
-    [[nodiscard]] auto is_ready() const noexcept -> bool;
+    // --- State queries (of AVB interface @p avb_interface, 0 by default) -------
+    [[nodiscard]] auto is_ready(uint16_t avb_interface = 0) const noexcept -> bool;
     /// SRP and streaming are up: Ready, or Degraded, where a lost grandmaster
     /// leaves the streams held over (Milan v1.3 Annex B.1) and stops nothing.
     /// A talker that moves VLAN or re-defends its addresses there advertises
     /// again.
-    [[nodiscard]] auto streams_up() const noexcept -> bool;
-    [[nodiscard]] auto state_string() const -> std::string_view;
+    [[nodiscard]] auto streams_up(uint16_t avb_interface = 0) const noexcept -> bool;
+    [[nodiscard]] auto state_string(uint16_t avb_interface = 0) const -> std::string_view;
 
     // --- Control-plane access for the entity's stream wiring -------------------
     [[nodiscard]] auto components() noexcept -> nanoavb::NanoAvbComponents& { return components_; }
     [[nodiscard]] auto components() const noexcept -> nanoavb::NanoAvbComponents const& { return components_; }
-    [[nodiscard]] auto net_handlers() noexcept -> nanoavb::NanoAvbNetHandlers* { return net_handlers_.get(); }
-    [[nodiscard]] auto net_handlers() const noexcept -> nanoavb::NanoAvbNetHandlers const* { return net_handlers_.get(); }
+    /// The net handlers of AVB interface @p avb_interface while the control plane is up; null otherwise.
+    [[nodiscard]] auto net_handlers(uint16_t const avb_interface = 0) noexcept -> nanoavb::NanoAvbNetHandlers*
+    {
+        return run(avb_interface).net_handlers.get();
+    }
+    [[nodiscard]] auto net_handlers(uint16_t const avb_interface = 0) const noexcept -> nanoavb::NanoAvbNetHandlers const*
+    {
+        return run(avb_interface).net_handlers.get();
+    }
 
     /// Kit phase 5b: persist the listener's bindings at @p path, for
     /// whichever ACMP listener the components run. One call from any kit
@@ -298,7 +327,10 @@ class AvbEntityHost
     }
 
     /// gPTP / MVRP status for the entity's print_state (the SM contexts are private).
-    [[nodiscard]] auto gptp_locked() const noexcept -> bool { return gptp_ctx_.time_locked; }
+    [[nodiscard]] auto gptp_locked(uint16_t const avb_interface = 0) const noexcept -> bool
+    {
+        return run(avb_interface).gptp_ctx.time_locked;
+    }
 
     // --- AVB_INTERFACE and GET_AVB_INFO: the entity's gPTP state over 1722.1 --
     //
@@ -372,6 +404,15 @@ class AvbEntityHost
     /// Called when MSRP withdraws: withdraw the reservations declared above.
     void set_withdraw_streams(statusbar::sg14::inplace_function<void(TimePoint), 64> fn) { withdraw_streams_ = std::move(fn); }
 
+    /// The hooks above for an entity on several AVB interfaces: told which
+    /// interface's MSRP advertises or withdraws, so the entity declares (or
+    /// withdraws) the streams on that interface, through components().msrp(i).
+    /// Set, they are called in place of the two above for every interface;
+    /// unset, the two above are called for interface 0.
+    using InterfaceStreamsFn = statusbar::sg14::inplace_function<void(uint16_t avb_interface, TimePoint), 64>;
+    void set_advertise_streams_on(InterfaceStreamsFn fn) { advertise_streams_on_ = std::move(fn); }
+    void set_withdraw_streams_on(InterfaceStreamsFn fn) { withdraw_streams_on_ = std::move(fn); }
+
     /// Called for every MSRP Listener Ready register/leave on one of our talker
     /// streams (after the host drives the talker SM + logs the gate debug). Wire this
     /// to your TalkerGate::note_listener_ready so the transmit gate tracks readiness.
@@ -402,14 +443,16 @@ class AvbEntityHost
     /// This entity's own GET_AVB_INFO answer, when no mirrored device's
     /// stands in for it: link and gPTP state, and one MSRP mapping per
     /// declared SR class.
-    [[nodiscard]] auto own_avb_info() const -> nanoavb::AvbInfo;
+    [[nodiscard]] auto own_avb_info(uint16_t i) const -> nanoavb::AvbInfo;
     /// gPTP on, AVTP_DOWN valid, and AVTP_DOWN itself while the link is down.
-    [[nodiscard]] auto own_avb_flags() const -> uint8_t;
-    void add_srp_mapping(nanoavb::AvbInfo& info) const;
-    void add_gptp_state(nanoavb::AvbInfo& info) const;
+    [[nodiscard]] auto own_avb_flags(uint16_t i) const -> uint8_t;
+    void add_srp_mapping(uint16_t i, nanoavb::AvbInfo& info) const;
+    void add_gptp_state(uint16_t i, nanoavb::AvbInfo& info) const;
     /// The clock identity AVB_INTERFACE @p index reports (READ_DESCRIPTOR), nullopt when unset or unknown.
     [[nodiscard]] auto interface_clock_identity(uint16_t index) const -> std::optional<ieee::Eui64>;
     void attach_mirror(net::MessageReactor& reactor);
+    /// The mirror's ATDECC port on interface 0, its updates wired; null (logged) if it cannot open.
+    [[nodiscard]] auto open_mirror_port() -> std::unique_ptr<AvbInfoMirrorPort>;
     /// The ptp4l management client onto @p reactor, when follow_ptp4l_grandmaster() asked for it.
     void attach_ptp4l(net::MessageReactor& reactor);
     /// Stop the ptp4l client telling this host anything; the reactor drops it.
@@ -425,6 +468,8 @@ class AvbEntityHost
     /// Its second: the SRP senders dropped, the net handlers released, the
     /// mirror detached from them.
     void release_net_handlers();
+    /// The net handlers of AVB interface @p i, on @p reactor, their callbacks wired.
+    void install_interface(net::MessageReactor& reactor, uint16_t i);
     /// start_control_plane's parts, in order: the net handlers made and put on @p reactor; the
     /// callbacks wired to them (the ptp4l client with them); the host running on @p reactor.
     void install_net_handlers(net::MessageReactor& reactor);
@@ -439,22 +484,50 @@ class AvbEntityHost
     void milan_bindings_changed();
 
     // Generic SM-callback wiring (no stream specifics): split by SM group.
-    void wire_callbacks();
-    void wire_supervisor_callbacks();
-    void wire_grandmaster_callbacks();  ///< Degraded and its end: reported, nothing stopped or restarted
-    void wire_gptp_callbacks();
-    void wire_mvrp_callbacks();
-    void wire_srp_callbacks();  ///< MSRP talker SM drive + the talker-listener bridge (uses the hooks)
-    void wire_msrp_talker_callbacks();
-    void wire_talker_listener_bridge();  ///< MSRP Listener Ready on our talker streams -> talker SM + the hook
+    void wire_callbacks(uint16_t i);  // of AVB interface i
+    void wire_supervisor_callbacks(uint16_t i);
+    void wire_grandmaster_callbacks(uint16_t i);  ///< Degraded and its end: reported, nothing stopped or restarted
+    void wire_gptp_callbacks(uint16_t i);
+    void wire_mvrp_callbacks(uint16_t i);
+    void wire_srp_callbacks(uint16_t i);  ///< MSRP talker SM drive + the talker-listener bridge (uses the hooks)
+    void wire_msrp_talker_callbacks(uint16_t i);
+    void wire_talker_listener_bridge(uint16_t i);  ///< MSRP Listener Ready on our talker streams -> talker SM + the hook
+    /// The Debug line of why the talker gate of a stream on interface @p i decided as it did.
+    void log_listener_permit(uint16_t i, nanoavb::StreamId const& stream_id);
 
     logging::LogChannel<256> ctl_log_channel_{logging::lit("ctl")};
     logging::LogChannel<64> media_log_channel_{logging::lit("media")};
 
-    nanoavb::gptp_sm::Context gptp_ctx_{};
-    nanoavb::msrp_talker_sm::Context msrp_talker_ctx_{};
-    nanoavb::mvrp_sm::Context mvrp_ctx_{};
-    nanoavb::supervisor_sm::Context supervisor_ctx_{};
+    /// One AVB interface's run of the control plane (Milan v1.3 8.3.4: its own
+    /// gPTP end station, Ready on its own): its network interface, its net
+    /// handlers, its state machines and its ADP hold.
+    struct InterfaceRun
+    {
+        std::string interface_name{};
+        std::unique_ptr<nanoavb::NanoAvbNetHandlers> net_handlers{};
+        nanoavb::gptp_sm::Context gptp_ctx{};
+        nanoavb::msrp_talker_sm::Context msrp_talker_ctx{};
+        nanoavb::mvrp_sm::Context mvrp_ctx{};
+        nanoavb::supervisor_sm::Context supervisor_ctx{};
+        nanoavb::supervisor_sm::Machine supervisor{};
+        nanoavb::gptp_sm::Machine gptp{};
+        nanoavb::mvrp_sm::Machine mvrp{};
+        nanoavb::msrp_talker_sm::Machine msrp_talker{};
+        bool adp_held{false};  ///< see hold_adp()
+        bool adp_owed{false};  ///< a Link Up under the hold holds the first ENTITY_AVAILABLE for release_adp()
+    };
+
+    /// AVB interface @p avb_interface's run, below avb_interface_count().
+    [[nodiscard]] auto run(uint16_t const avb_interface) noexcept -> InterfaceRun&
+    {
+        STATUSBAR_ASSERT(avb_interface < nanoavb::MAX_AVB_INTERFACES);
+        return runs_.at(avb_interface);
+    }
+    [[nodiscard]] auto run(uint16_t const avb_interface) const noexcept -> InterfaceRun const&
+    {
+        STATUSBAR_ASSERT(avb_interface < nanoavb::MAX_AVB_INTERFACES);
+        return runs_.at(avb_interface);
+    }
 
     /// Symbol-aware path only: the caller's descriptor/command handler (not owned;
     /// it outlives the host by construction contract). Null on the legacy
@@ -462,18 +535,15 @@ class AvbEntityHost
     nanoavb::AemEntityHandler* handler_{nullptr};
 
     nanoavb::NanoAvbComponents components_;
-    std::unique_ptr<nanoavb::NanoAvbNetHandlers> net_handlers_;
-
-    nanoavb::supervisor_sm::Machine supervisor_{};
-    nanoavb::gptp_sm::Machine gptp_{};
-    nanoavb::mvrp_sm::Machine mvrp_{};
-    nanoavb::msrp_talker_sm::Machine msrp_talker_{};
+    std::array<InterfaceRun, nanoavb::MAX_AVB_INTERFACES> runs_{};
+    size_t run_count_{1};
 
     statusbar::sg14::inplace_function<void(TimePoint), 64> advertise_streams_{};
     statusbar::sg14::inplace_function<void(TimePoint), 64> withdraw_streams_{};
+    InterfaceStreamsFn advertise_streams_on_{};
+    InterfaceStreamsFn withdraw_streams_on_{};
     statusbar::sg14::inplace_function<void(nanoavb::StreamId const&, bool), 64> on_listener_ready_{};
 
-    std::string interface_name_{};
     net::MessageReactor* reactor_{nullptr};  ///< set while the control plane is up
     std::optional<AvbInfoMirror::Config> mirror_config_{};
     AvbInfoMirrorPort* mirror_{nullptr};                            ///< owned by the reactor once attached
@@ -495,18 +565,20 @@ class AvbEntityHost
     std::string listener_bindings_path_{};  ///< see enable_listener_binding_persistence
     statusbar::sg14::inplace_function<void(), 64> on_milan_bindings_changed_{};
     bool running_{false};
-    bool adp_held_{false};  ///< see hold_adp()
-    bool adp_owed_{false};  ///< a Link Up under the hold holds the first ENTITY_AVAILABLE for release_adp()
 
+    // Each of AVB interface @p i:
     /// Start the ADP advertiser, the failure logged.
-    void start_adp(TimePoint time);
+    void start_adp(uint16_t i, TimePoint time);
     /// At Down: ADP pauses when the link went down, and stops (ENTITY_DEPARTING) when it is up (stop_all).
-    void leave_adp(TimePoint time);
+    void leave_adp(uint16_t i, TimePoint time);
     /// At Down: the gPTP, MVRP and MSRP state machines start again from the beginning.
-    void reset_protocols();
+    void reset_protocols(uint16_t i);
     /// At a Link Up: MSRP and MVRP forget the old registrations and declare again, and the
     /// configured Domain is declared (start_protocols).
-    void restart_srp(TimePoint time);
+    void restart_srp(uint16_t i, TimePoint time);
+    /// The entity's hooks: declare or withdraw the streams of interface @p i.
+    void advertise_streams(uint16_t i, TimePoint time);
+    void withdraw_streams(uint16_t i, TimePoint time);
 };
 
 }  // namespace statusbar::avb_entity

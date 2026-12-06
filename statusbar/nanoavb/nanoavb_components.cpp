@@ -901,6 +901,18 @@ auto NanoAvbComponents::mvrp(uint16_t const avb_interface) noexcept -> MvrpHandl
     return avb_interface == 0 ? mvrp_handler : further_.at(avb_interface - 1U)->mvrp;
 }
 
+auto NanoAvbComponents::mvrp(uint16_t const avb_interface) const noexcept -> MvrpHandler const&
+{
+    STATUSBAR_ASSERT(avb_interface <= further_count_);
+    return avb_interface == 0 ? mvrp_handler : further_.at(avb_interface - 1U)->mvrp;
+}
+
+auto NanoAvbComponents::msrp(uint16_t const avb_interface) const noexcept -> MsrpHandler<> const&
+{
+    STATUSBAR_ASSERT(avb_interface <= further_count_);
+    return avb_interface == 0 ? msrp_handler : further_.at(avb_interface - 1U)->msrp;
+}
+
 auto NanoAvbComponents::msrp(uint16_t const avb_interface) noexcept -> MsrpHandler<>&
 {
     STATUSBAR_ASSERT(avb_interface <= further_count_);
