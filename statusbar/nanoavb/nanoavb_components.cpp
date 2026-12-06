@@ -471,7 +471,7 @@ auto AtdeccNetHandler::send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
 void AtdeccNetHandler::tick_protocols(sm::TimePoint const now)
 {
     adp_advertiser_.tick(now);
-    if (serves_commands_) {
+    if (avb_interface_ == 0) {
         tick_commands(now);
     }
     if (adp_discovery_ != nullptr) {
@@ -547,8 +547,8 @@ auto AtdeccNetHandler::listener_connections() const -> size_t
 
 void AtdeccNetHandler::dispatch_frame(int64_t now_ns, ieee::Eui48 const& src_mac, std::span<uint8_t const> payload)
 {
-    if (payload.empty() || (!serves_commands_ && payload[0] != avtp::AvtpSubtype::adp)) {
-        return;  // a handler that serves ADP alone leaves ACMP and AECP to the one that serves them
+    if (payload.empty() || (avb_interface_ != 0 && payload[0] == avtp::AvtpSubtype::acmp)) {
+        return;  // ACMP is interface 0's handler's until commands are routed by stream
     }
     // Convert nanoseconds to sm::TimePoint for protocol handlers
     auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
@@ -598,10 +598,13 @@ void AtdeccNetHandler::note_adp(atdecc::AdpDu const& adp, sm::TimePoint const no
     // listener sink still connected to it. ACMP alone only clears a sink on
     // an explicit controller DISCONNECT_RX, so otherwise the sink would
     // report connected (and hold its SRP reservation) forever after the
-    // talker left. Under Milan this listener has no sink connected.
-    (void)acmp_listener_.on_talker_departed(adp.entity_id, now);
-    // A departing controller's unsolicited registration is now stale.
-    (void)aem_handler_.remove_unsolicited_registrations_for(adp.entity_id);
+    // talker left. Under Milan this listener has no sink connected. The
+    // listener is interface 0's until commands are routed by stream.
+    if (avb_interface_ == 0) {
+        (void)acmp_listener_.on_talker_departed(adp.entity_id, now);
+    }
+    // A departing controller's unsolicited registration on this interface is now stale.
+    (void)aem_handler_.remove_unsolicited_registrations_for(adp.entity_id, avb_interface_);
 }
 
 void AtdeccNetHandler::dispatch_acmp(std::span<uint8_t const> const payload, sm::TimePoint const now)
@@ -680,7 +683,7 @@ void AtdeccNetHandler::dispatch_aecp(ieee::Eui48 const& src_mac, std::span<uint8
     // processing this command is relative to now, not epoch 0 (tick()
     // above then checks those deadlines each reactor tick).
     aem_handler_.set_event_time(now);
-    (void)aem_handler_.process_packet(src_mac, payload, our_entity_id);
+    (void)aem_handler_.process_packet(src_mac, payload, our_entity_id, avb_interface_);
 }
 
 //
@@ -777,6 +780,19 @@ auto NanoAvbComponents::add_avb_interface() -> StatusValue<uint16_t>
     return success(index);
 }
 
+void NanoAvbComponents::set_atdecc_sender(uint16_t const avb_interface, AtdeccSendFn send) noexcept
+{
+    if (avb_interface < atdecc_senders_.size()) {
+        atdecc_senders_.at(avb_interface) = std::move(send);
+    }
+}
+
+auto NanoAvbComponents::send_atdecc(uint16_t const avb_interface, Eui48 const& dest, std::span<uint8_t const> const pdu) -> bool
+{
+    return avb_interface < atdecc_senders_.size() && atdecc_senders_.at(avb_interface) &&
+        atdecc_senders_.at(avb_interface)(dest, pdu);
+}
+
 auto NanoAvbComponents::adp(uint16_t const avb_interface) noexcept -> NanoAvbAdpAdvertiser&
 {
     STATUSBAR_ASSERT(avb_interface <= further_count_);
@@ -863,9 +879,11 @@ void NanoAvbNetHandlers::wire_discovery_ageout()
     // 5.6.4.5.4; the IEEE 1722.1 listener then has no sink to tear down.)
     AdpDiscoveryCallbacks discovery_callbacks{};
     discovery_callbacks.on_entity_departing = [this](Eui64 id, sm::TimePoint now) {
-        (void)components_->acmp_listener.on_talker_departed(id, now);
-        // Aged-out controller: drop its now-stale unsolicited registration too.
-        (void)components_->aem_handler.remove_unsolicited_registrations_for(id);
+        if (avb_interface_ == 0) {  // the listener is interface 0's until commands are routed by stream
+            (void)components_->acmp_listener.on_talker_departed(id, now);
+        }
+        // Aged-out controller: drop its now-stale unsolicited registration on this interface too.
+        (void)components_->aem_handler.remove_unsolicited_registrations_for(id, avb_interface_);
     };
     discovery_.set_callbacks(std::move(discovery_callbacks));
 }
@@ -880,7 +898,7 @@ auto NanoAvbNetHandlers::make_atdecc_handler() -> std::unique_ptr<AtdeccNetHandl
         components_->aem_handler);
     wire_discovery_ageout();
     atdecc->set_adp_discovery(&discovery_);
-    atdecc->set_serves_commands(avb_interface_ == 0);
+    atdecc->set_avb_interface(avb_interface_);
     if (avb_interface_ == 0) {
         // Null for an entity that runs IEEE 1722.1 ACMP: nothing changes for it.
         atdecc->set_milan_acmp(components_->milan_acmp_talker.get(), components_->milan_acmp_listener.get());
@@ -945,6 +963,11 @@ void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
 
 void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers)
 {
+    // The ATDECC sender of this interface, which the AEM sends are routed to.
+    components.set_atdecc_sender(handlers.avb_interface(), [&handlers](Eui48 const& dest, std::span<uint8_t const> pdu) {
+        auto& atdecc = handlers.atdecc_handler();
+        return atdecc.valid() && atdecc.send(dest, pdu).has_value();
+    });
     // ADP: send Entity Available/Departing to multicast, on the AVB interface these handlers serve.
     components.adp(handlers.avb_interface())
         .set_callbacks(AdpAdvertiserCallbacks{.send_adpdu = [&handlers](atdecc::AdpDu const& adpdu) -> bool {
@@ -1008,13 +1031,12 @@ void setup_aecp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
     // multicast). Field setter, NOT set_callbacks: replacing the whole struct
     // would wipe callbacks installed before start (identify_changed,
     // get_counters, get_stream_info).
-    components.aem_handler.set_send_response([&handlers](ieee::Eui48 const& dest_mac, std::span<uint8_t const> response) -> bool {
-        auto& atdecc = handlers.atdecc_handler();
-        if (!atdecc.valid()) {
-            return false;
-        }
-        return atdecc.send(dest_mac, response).has_value();
+    // Each send leaves by the AVB interface the handler says it goes out of: the one its command came in on, or
+    // the one its controller registered on (Milan v1.3 8.3.2.5, 8.3.2.3.5).
+    components.aem_handler.set_send_response([&components](ieee::Eui48 const& dest_mac, std::span<uint8_t const> response) {
+        return components.send_atdecc(components.aem_handler.sending_interface(), dest_mac, response);
     });
+    components.aem_handler.set_avb_interface_count(static_cast<uint16_t>(components.avb_interface_count()));
 
     // Unsolicited notifications are addressed FROM us: seed the handler's entity_id
     // from the advertiser so they carry the right target even before the first

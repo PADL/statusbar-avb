@@ -1345,15 +1345,80 @@ TEST(nanoavb_two_interfaces, each_interface_advertises_the_entity_out_of_itself)
     EXPECT_TRUE(!wired.sent[0].atdecc.empty() && adp_interface_index(wired.sent[0].atdecc.front()) == 0);
 }
 
-// Until commands are routed by interface, interface 0's handlers serve ACMP and AECP; a further interface's ATDECC
-// handler hears ADP alone and answers no command.
-TEST(nanoavb_two_interfaces, a_further_interface_leaves_the_commands_to_interface_0)
+// Milan v1.3 8.3.2.5: an AECP command is answered out of the AVB interface it came in on. ACMP stays with interface
+// 0's handler until commands are routed by stream.
+TEST(nanoavb_two_interfaces, an_aecp_command_is_answered_out_of_the_interface_it_came_in_on)
 {
     WiredOnTwoInterfaces wired;
     wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
-    EXPECT_EQ(wired.sent[0].atdecc.size() + wired.sent[1].atdecc.size(), size_t{0});
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{0});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});  // the REGISTER_UNSOLICITED_NOTIFICATION response
     wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
-    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});  // the REGISTER_UNSOLICITED_NOTIFICATION response
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});
+
+    (void)wired.components->acmp_talker.configure_stream(0, ieee::Eui64{}, ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x01});
+    constexpr ieee::Eui64 LISTENER{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x22};
+    wired.secondary.atdecc_handler().dispatch_frame(
+        ONE_SECOND_NS, PEER_MAC, acmp_frame(atdecc::ACMP_MESSAGE_TYPE_GET_TX_STATE_COMMAND, ENTITY, LISTENER));
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});  // no ACMP response anywhere
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});
+    EXPECT_EQ(wired.components->aem_handler.avb_interface_count(), 2);  // IDENTIFY goes out of both
+}
+
+// A controller that departs, or ages out, on one network loses its registration there and keeps the other.
+TEST(nanoavb_two_interfaces, a_controller_gone_from_one_interface_keeps_its_registration_on_the_other)
+{
+    WiredOnTwoInterfaces wired;
+    auto& aem = wired.components->aem_handler;
+    auto adp_from_watcher = [](uint8_t const message_type) {
+        atdecc::AdpDu adp{};
+        if (message_type == atdecc::ADP_MESSAGE_TYPE_ENTITY_DEPARTING) {
+            adp.init_entity_departing(WATCHER);
+        } else {
+            adp.init_entity_available(WATCHER, 2);  // valid for 4 s
+        }
+        std::vector<uint8_t> frame(atdecc::AdpDu::LENGTH);
+        span_store(std::span<uint8_t>{frame}, adp);
+        return frame;
+    };
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
+    EXPECT_EQ(aem.unsolicited_registration_count(), size_t{2});
+    wired.secondary.atdecc_handler().dispatch_frame(
+        ONE_SECOND_NS, WATCHER_MAC, adp_from_watcher(atdecc::ADP_MESSAGE_TYPE_ENTITY_DEPARTING));
+    EXPECT_EQ(aem.unsolicited_registration_count(), size_t{1});
+
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
+    wired.secondary.atdecc_handler().dispatch_frame(
+        ONE_SECOND_NS, WATCHER_MAC, adp_from_watcher(atdecc::ADP_MESSAGE_TYPE_ENTITY_AVAILABLE));
+    EXPECT_EQ(aem.unsolicited_registration_count(), size_t{2});
+    wired.secondary.atdecc_handler().tick(20 * ONE_SECOND_NS);  // silent past its valid time: aged out there
+    EXPECT_EQ(aem.unsolicited_registration_count(), size_t{1});
+}
+
+// Milan v1.3 8.3.2.3.5: a controller registers for unsolicited notifications on each interface it reaches the entity
+// by; each registration hears them out of its own interface, and a deregistration on one leaves the other.
+TEST(nanoavb_two_interfaces, each_registration_is_notified_out_of_its_own_interface)
+{
+    WiredOnTwoInterfaces wired;
+    auto& aem = wired.components->aem_handler;
+    aem.set_get_as_path([](uint16_t const index, AsPath& path) {
+        path.push_back(kGmA.to_eui64());
+        return index == 0;
+    });
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
+    EXPECT_EQ(aem.unsolicited_registration_count(), size_t{2});
+    wired.sent = {};
+    (void)aem.notify_as_path_changed(0);
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});
+
+    EXPECT_EQ(aem.remove_unsolicited_registrations_for(WATCHER, 1), size_t{1});
+    wired.sent = {};
+    (void)aem.notify_as_path_changed(0);
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});
     EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{0});
 }
 

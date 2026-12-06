@@ -566,8 +566,23 @@ class AemCommandHandler
     /// @param src_mac Source MAC address (for unicast response)
     /// @param payload The AECP packet payload (starting with the AECP common header)
     /// @param our_entity_id Our entity ID (for target validation)
+    /// @param avb_interface The AVB interface it arrived on: its response goes
+    ///        out of it, and a registration it makes is that interface's
+    ///        (Milan v1.3 8.3.2.3.5). See sending_interface().
     /// @return true if packet was processed and response sent, false if ignored
-    [[nodiscard]] auto process_packet(Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id) -> bool;
+    [[nodiscard]] auto process_packet(
+        Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id, uint16_t avb_interface = 0) -> bool;
+
+    /// The AVB interface the send being made goes out of, for a sender that
+    /// serves several (Milan v1.3 8.3.2.5): the one a command arrived on for
+    /// its response, the one a controller registered or acquired on for what
+    /// goes to it. 0 for an entity on one interface.
+    [[nodiscard]] auto sending_interface() const noexcept -> uint16_t { return sending_interface_; }
+
+    /// How many AVB interfaces the entity has: an IDENTIFY notification goes to
+    /// the IDENTIFY multicast address on each. 1 until set.
+    void set_avb_interface_count(uint16_t const count) noexcept { avb_interface_count_ = count; }
+    [[nodiscard]] auto avb_interface_count() const noexcept -> uint16_t { return avb_interface_count_; }
 
     /// Handle an incoming AEM command. Writes response bytes into
     /// `out_buffer` and returns status + bytes-written.
@@ -596,6 +611,7 @@ class AemCommandHandler
         acquired_persistent_ = false;
         acquiring_controller_ = {};
         acquiring_controller_mac_ = {};
+        acquiring_interface_ = 0;
     }
 
     /// Release lock (e.g., on timeout)
@@ -622,8 +638,9 @@ class AemCommandHandler
     [[nodiscard]] auto has_pending_acquire() const noexcept -> bool { return pending_acquire_.active; }
 
     /// Maximum number of unsolicited notification registrations (Milan v1.3
-    /// Section 5.3.4.2: at least 16 per AVB interface).
-    static constexpr size_t MAX_UNSOLICITED_REGISTRATIONS = 16;
+    /// Section 5.3.4.2: at least 16 per AVB interface). A controller on two
+    /// interfaces registers on each, and holds a registration on each.
+    static constexpr size_t MAX_UNSOLICITED_REGISTRATIONS = 16 * MAX_AVB_INTERFACES;
 
     /// The controller monitor's period under milan13 (Milan v1.3 Section 5.4.5.4): a random time
     /// between these after a registered controller's last AECP command, tick() sends it
@@ -639,6 +656,9 @@ class AemCommandHandler
     /// otherwise its registration lingers forever, holding a slot and making us frame
     /// and send notifications to an entity that is gone. Returns the number removed.
     auto remove_unsolicited_registrations_for(Eui64 controller_entity_id) noexcept -> size_t;
+    /// The same for its registration on AVB interface @p avb_interface alone: a
+    /// controller gone from one network may still be on the other.
+    auto remove_unsolicited_registrations_for(Eui64 controller_entity_id, uint16_t avb_interface) noexcept -> size_t;
 
     /// Set our own entity_id, used as the target_entity_id of unsolicited
     /// notifications. process_packet() also keeps this current; call this so
@@ -1336,7 +1356,33 @@ class AemCommandHandler
         Eui64 const& controller_id,
         uint16_t sequence_id,
         uint16_t command_type,
-        std::span<uint8_t const> body);
+        std::span<uint8_t const> body,
+        uint16_t avb_interface);
+
+    /// Holds sending_interface() at an interface for its lifetime, then gives the one before back.
+    class SendingFrom
+    {
+      public:
+        SendingFrom(uint16_t& slot, uint16_t const avb_interface) noexcept
+            : slot_{slot}
+            , previous_{std::exchange(slot, avb_interface)}
+        {}
+        SendingFrom(SendingFrom const&) = delete;
+        auto operator=(SendingFrom const&) -> SendingFrom& = delete;
+        ~SendingFrom() { slot_ = previous_; }
+
+      private:
+        uint16_t& slot_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
+        uint16_t previous_;
+    };
+
+    /// process_packet() on the interface sending_interface() holds.
+    [[nodiscard]] auto process_packet_here(Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id)
+        -> bool;
+
+    /// The IDENTIFY-control change (@p command_type, @p body) to the IDENTIFY
+    /// multicast address, out of each AVB interface, under one sequence id.
+    void announce_identify(uint16_t command_type, std::span<uint8_t const> body);
 
     /// True if (@p command_type, @p body) is a SET_CONTROL targeting the configured
     /// IDENTIFY control — i.e. the change must also go to the IDENTIFY multicast.
@@ -1378,7 +1424,8 @@ class AemCommandHandler
 
     /// Send CONTROLLER_AVAILABLE (IEEE 1722.1-2021 Clause 7.4.4, no payload) to @p controller_id
     /// at @p dest_mac with @p sequence_id, this entity its controller.
-    void send_controller_available_to(Eui48 const& dest_mac, Eui64 const& controller_id, uint16_t sequence_id);
+    void send_controller_available_to(
+        Eui48 const& dest_mac, Eui64 const& controller_id, uint16_t sequence_id, uint16_t avb_interface);
 
     /// An AEM command addressed to us arrived: dispatch it and send the response.
     [[nodiscard]] auto process_aem_command(
@@ -1537,6 +1584,9 @@ class AemCommandHandler
     /// Send @p header followed by @p body to @p dest_mac through send_response; false
     /// without the callback or for a body longer than MAX_AEM_RESPONSE_SIZE.
     [[nodiscard]] auto send_mvu_pdu(Eui48 const& dest_mac, AecpMvuDu const& header, std::span<uint8_t const> body) const -> bool;
+    /// send_mvu_pdu() out of AVB interface @p avb_interface.
+    [[nodiscard]] auto send_mvu_pdu_on(
+        uint16_t avb_interface, Eui48 const& dest_mac, AecpMvuDu const& header, std::span<uint8_t const> body) const -> bool;
 
     AemCommandHandlerCallbacks callbacks_;
     MvuStreamInputCallbacks mvu_stream_inputs_{};
@@ -1598,6 +1648,7 @@ class AemCommandHandler
     bool acquired_persistent_ = false;
     Eui64 acquiring_controller_;
     Eui48 acquiring_controller_mac_{};
+    uint16_t acquiring_interface_{0};  ///< where the acquirer's ACQUIRE_ENTITY arrived
 
     // Lock state
     bool locked_ = false;
@@ -1612,6 +1663,9 @@ class AemCommandHandler
     // handlers (specifically handle_acquire_entity) can retain it in
     // pending_acquire_ for later out-of-band response sending.
     Eui48 current_src_mac_{};
+    /// sending_interface(): set by process_packet() and by each send to a registration or the acquirer.
+    mutable uint16_t sending_interface_{0};
+    uint16_t avb_interface_count_{1};  ///< see set_avb_interface_count
 
     // Header of the command currently being dispatched (set by handle_command),
     // retained by defer_command() for a deferred command's later responses.
@@ -1687,6 +1741,7 @@ class AemCommandHandler
     {
         AemDu requester_header{};
         Eui48 requester_mac{};
+        uint16_t requester_interface{0};  ///< where its ACQUIRE_ENTITY arrived, and its answer goes
         uint32_t requester_flags{0};
         std::array<uint8_t, 16> command_data_copy{};
         sm::TimePoint timeout{};
@@ -1719,12 +1774,29 @@ class AemCommandHandler
         sm::TimePoint monitor_deadline{};
         uint8_t available_tries{0};         ///< CONTROLLER_AVAILABLE sent and unanswered: 0, 1, or 2 with the retry
         uint16_t available_sequence_id{0};  ///< of the one outstanding
+        uint16_t avb_interface{0};          ///< where it registered: what goes to it goes out of it
     };
     SlotTable<UnsolicitedRegistration, MAX_UNSOLICITED_REGISTRATIONS> unsolicited_registrations_{};
 
     /// Whether @p reg stays registered at @p now: its timer has not run out, or CONTROLLER_AVAILABLE
     /// or its one retry (IEEE 1722.1-2021 Clause 9.3.6) is sent to it now.
     [[nodiscard]] auto keep_monitoring(UnsolicitedRegistration& reg, sm::TimePoint now) -> bool;
+
+    /// @p controller at @p mac, on AVB interface @p avb_interface, is the acquirer.
+    void take_acquirer(Eui64 const& controller, Eui48 const& mac, uint16_t avb_interface) noexcept;
+
+    /// Remove every registration @p gone says, and say how many.
+    template <typename Pred>
+    auto remove_registrations_if(Pred gone) noexcept -> size_t
+    {
+        size_t removed = 0;
+        for (auto idx = unsolicited_registrations_.find_if(gone); idx < unsolicited_registrations_.capacity();
+             idx = unsolicited_registrations_.find_if(gone)) {
+            unsolicited_registrations_.remove(idx);
+            ++removed;
+        }
+        return removed;
+    }
 
     /// Send @p reg CONTROLLER_AVAILABLE, or its retry with the same sequence id, at @p now.
     void ask_controller_available(UnsolicitedRegistration& reg, sm::TimePoint now);

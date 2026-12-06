@@ -36,9 +36,10 @@ using namespace statusbar::nanoavb;
 
 ieee::Eui64 const US{0xAA, 0, 0, 0, 0, 0, 0, 0x71};
 
-/// More controllers than MAX_UNSOLICITED_REGISTRATIONS, so a registration can be refused.
+/// More registrations than MAX_UNSOLICITED_REGISTRATIONS, a controller's on each AVB interface, so one can be
+/// refused (CONTROL_TWO_INTERFACES).
 constexpr size_t CONTROLLERS = 20;
-static_assert(CONTROLLERS > AemCommandHandler::MAX_UNSOLICITED_REGISTRATIONS);
+static_assert(CONTROLLERS * MAX_AVB_INTERFACES > AemCommandHandler::MAX_UNSOLICITED_REGISTRATIONS);
 
 /// A command record: a length octet, a kind octet, a sender octet, then that much data.
 constexpr size_t RECORD_HEADER = 3;
@@ -58,10 +59,12 @@ constexpr std::array<std::chrono::milliseconds, 4> STEPS{
     std::chrono::milliseconds{10}, std::chrono::seconds{1}, std::chrono::seconds{31}, std::chrono::seconds{61}};
 
 /// First input octet: bit 7 has every hook refuse with the low bits, bit 6 selects milan13, bit 5
-/// makes the entity a Milan device (MVU answered).
+/// makes the entity a Milan device (MVU answered), bit 4 gives it two AVB interfaces, a sender with
+/// SENDER_MAC_MOVED then on interface 1 (Milan v1.3 8.3.2.5).
 constexpr uint8_t CONTROL_REFUSES = 0x80U;
 constexpr uint8_t CONTROL_MILAN13 = 0x40U;
 constexpr uint8_t CONTROL_MILAN_INFO = 0x20U;
+constexpr uint8_t CONTROL_TWO_INTERFACES = 0x10U;
 constexpr uint8_t CONTROL_VERDICT_MASK = 0x1FU;
 
 /// A command COMMANDS can name: AEM, MVU, or a change of the AS path told to the handler.
@@ -212,6 +215,7 @@ struct Rig
     std::vector<Sent> sent{};
     AsPath path{};
     bool milan13{false};
+    bool two_interfaces{false};
     uint16_t sequence_id{0};
     sm::TimePoint now{std::chrono::seconds{1}};
 
@@ -220,18 +224,32 @@ struct Rig
         , aem{model}
         , maps{store}
         , milan13{(control & CONTROL_MILAN13) != 0}
+        , two_interfaces{(control & CONTROL_TWO_INTERFACES) != 0}
     {
         maps.clear();
         aem.set_dynamic_audio_maps(&maps);
         aem.set_entity_id(US);
-        aem.set_profile(milan13 ? AemCommandHandler::Profile::milan13 : AemCommandHandler::Profile::classic);
-        if ((control & CONTROL_MILAN_INFO) != 0) {
-            aem.set_milan_info(AemCommandHandler::MilanInfo{});
-        }
+        configure(control);
         aem.set_send_response([this](ieee::Eui48 const&, std::span<uint8_t const> const frame) {
             sent.push_back(Sent{.frame = {frame.begin(), frame.end()}});
             return true;
         });
+    }
+
+    /// The profile, Milan info and AVB interfaces @p control names.
+    void configure(uint8_t const control)
+    {
+        aem.set_profile(milan13 ? AemCommandHandler::Profile::milan13 : AemCommandHandler::Profile::classic);
+        if ((control & CONTROL_MILAN_INFO) != 0) {
+            aem.set_milan_info(AemCommandHandler::MilanInfo{});
+        }
+        aem.set_avb_interface_count(two_interfaces ? 2 : 1);
+    }
+
+    /// The AVB interface a sender's command arrives on.
+    [[nodiscard]] auto interface_of(uint8_t const sender) const noexcept -> uint16_t
+    {
+        return two_interfaces && (sender & SENDER_MAC_MOVED) != 0 ? 1 : 0;
     }
 };
 
@@ -472,7 +490,7 @@ void run_record(Rig& rig, uint8_t const kind_octet, uint8_t const sender, std::s
         auto const frame = answer       ? answer_frame(sender, data)
             : command.kind == Kind::mvu ? mvu_frame(rig, command.type, sender, data)
                                         : aem_frame(rig, command.type, sender, data);
-        (void)rig.aem.process_packet(mac_of(sender), frame, US);
+        (void)rig.aem.process_packet(mac_of(sender), frame, US, rig.interface_of(sender));
     }
     check_sent(rig, first, answer ? Kind::path_changed : command.kind, command.type, rig.sequence_id);
     check_state(rig.aem, rig.maps);

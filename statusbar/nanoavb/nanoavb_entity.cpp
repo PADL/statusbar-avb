@@ -188,7 +188,15 @@ static_assert(offsetof(aem::AemNamePayload, name) == SET_NAME_NAME_OFFSET);
 
 }  // namespace
 
-auto AemCommandHandler::process_packet(Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id) -> bool
+auto AemCommandHandler::process_packet(
+    Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id, uint16_t const avb_interface) -> bool
+{
+    SendingFrom const arrived{sending_interface_, avb_interface};
+    return process_packet_here(src_mac, payload, our_entity_id);
+}
+
+auto AemCommandHandler::process_packet_here(Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id)
+    -> bool
 {
     // A vendor-unique command is Milan's to answer, or nobody's (9.6): the
     // AEM header check would only drop it.
@@ -2234,8 +2242,7 @@ auto AemCommandHandler::take_acquisition(
     if (!acquired_) {
         acquired_ = true;
         acquired_persistent_ = cmd.is_persistent();
-        acquiring_controller_ = header.controller_entity_id;
-        acquiring_controller_mac_ = current_src_mac_;
+        take_acquirer(header.controller_entity_id, current_src_mac_, sending_interface_);
         return AEM_STATUS_SUCCESS;
     }
     if (acquiring_controller_ == header.controller_entity_id) {
@@ -2266,6 +2273,7 @@ void AemCommandHandler::begin_controller_available_handshake(
     pending_acquire_ = PendingAcquire{
         .requester_header = header,
         .requester_mac = current_src_mac_,
+        .requester_interface = sending_interface_,
         .requester_flags = flags,
         .command_data_copy = {},
         .timeout = event_time_ + std::chrono::milliseconds(AEM_TIMEOUT_MS),
@@ -2287,7 +2295,8 @@ void AemCommandHandler::ask_owner_available()
     }
     pending_acquire_.sequence_id = command_sequence_id_++;
     pending_acquire_.framed = true;
-    send_controller_available_to(acquiring_controller_mac_, acquiring_controller_, pending_acquire_.sequence_id);
+    send_controller_available_to(
+        acquiring_controller_mac_, acquiring_controller_, pending_acquire_.sequence_id, acquiring_interface_);
 }
 
 auto AemCommandHandler::answers_pending_acquire(AemDu const& header) const noexcept -> bool
@@ -3067,6 +3076,13 @@ auto AemCommandHandler::send_mvu_response(
     return send_mvu_pdu(dest_mac, mvu_response_header(cmd_header, status, response_body.size()), response_body);
 }
 
+auto AemCommandHandler::send_mvu_pdu_on(
+    uint16_t const avb_interface, Eui48 const& dest_mac, AecpMvuDu const& header, std::span<uint8_t const> const body) const -> bool
+{
+    SendingFrom const from{sending_interface_, avb_interface};
+    return send_mvu_pdu(dest_mac, header, body);
+}
+
 auto AemCommandHandler::send_mvu_pdu(Eui48 const& dest_mac, AecpMvuDu const& header, std::span<uint8_t const> const body) const
     -> bool
 {
@@ -3091,7 +3107,7 @@ void AemCommandHandler::emit_mvu_unsolicited(uint16_t const command_type, std::s
         }
         auto const header =
             mvu_unsolicited_header(our_entity_id_, reg.controller_entity_id, reg.mvu_sequence_id++, command_type, body.size());
-        (void)send_mvu_pdu(reg.controller_mac, header, body);
+        (void)send_mvu_pdu_on(reg.avb_interface, reg.controller_mac, header, body);
     }
 }
 
@@ -3114,9 +3130,11 @@ auto AemCommandHandler::handle_register_unsolicited(AemDu const& header) -> AemC
     UnsolicitedRegistration const fresh{
         .controller_entity_id = header.controller_entity_id,
         .controller_mac = current_src_mac_,
-        .monitor_deadline = event_time_ + monitor_period()};
-    auto const existing = unsolicited_registrations_.find_if(
-        [&header](UnsolicitedRegistration const& r) { return r.controller_entity_id == header.controller_entity_id; });
+        .monitor_deadline = event_time_ + monitor_period(),
+        .avb_interface = sending_interface_};
+    auto const existing = unsolicited_registrations_.find_if([this, &header](UnsolicitedRegistration const& r) {
+        return r.controller_entity_id == header.controller_entity_id && r.avb_interface == sending_interface_;
+    });
     if (existing < unsolicited_registrations_.capacity()) {
         auto& reg = unsolicited_registrations_[existing];
         if (reg.controller_mac != current_src_mac_) {
@@ -3163,7 +3181,12 @@ void AemCommandHandler::tick_controller_monitor(sm::TimePoint const now)
         auto const gone = unsolicited_registrations_[i];
         unsolicited_registrations_.remove(i);
         send_unsolicited_to(
-            gone.controller_mac, gone.controller_entity_id, gone.sequence_id, AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION, {});
+            gone.controller_mac,
+            gone.controller_entity_id,
+            gone.sequence_id,
+            AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION,
+            {},
+            gone.avb_interface);
     }
 }
 
@@ -3185,14 +3208,16 @@ void AemCommandHandler::ask_controller_available(UnsolicitedRegistration& reg, s
     reg.available_sequence_id = reg.available_tries == 0 ? command_sequence_id_++ : reg.available_sequence_id;
     ++reg.available_tries;
     reg.monitor_deadline = now + std::chrono::milliseconds(AEM_TIMEOUT_MS);
-    send_controller_available_to(reg.controller_mac, reg.controller_entity_id, reg.available_sequence_id);
+    send_controller_available_to(reg.controller_mac, reg.controller_entity_id, reg.available_sequence_id, reg.avb_interface);
 }
 
-void AemCommandHandler::send_controller_available_to(Eui48 const& dest_mac, Eui64 const& controller_id, uint16_t const sequence_id)
+void AemCommandHandler::send_controller_available_to(
+    Eui48 const& dest_mac, Eui64 const& controller_id, uint16_t const sequence_id, uint16_t const avb_interface)
 {
     if (!callbacks_.send_response) {
         return;
     }
+    SendingFrom const from{sending_interface_, avb_interface};
     std::array<uint8_t, AemDu::LENGTH> buffer{};
     span_store(buffer, controller_available_command(our_entity_id_, controller_id, sequence_id));
     (void)callbacks_.send_response(dest_mac, buffer);
@@ -3219,8 +3244,9 @@ void AemCommandHandler::handle_aem_response(AemDu const& header)
 
 auto AemCommandHandler::handle_deregister_unsolicited(AemDu const& header) -> AemCommandResponse
 {
-    auto const idx = unsolicited_registrations_.find_if(
-        [&header](UnsolicitedRegistration const& r) { return r.controller_entity_id == header.controller_entity_id; });
+    auto const idx = unsolicited_registrations_.find_if([this, &header](UnsolicitedRegistration const& r) {
+        return r.controller_entity_id == header.controller_entity_id && r.avb_interface == sending_interface_;
+    });
     if (idx < unsolicited_registrations_.capacity()) {
         unsolicited_registrations_.remove(idx);
     }
@@ -3230,17 +3256,16 @@ auto AemCommandHandler::handle_deregister_unsolicited(AemDu const& header) -> Ae
 
 auto AemCommandHandler::remove_unsolicited_registrations_for(Eui64 controller_entity_id) noexcept -> size_t
 {
-    size_t removed = 0;
-    for (;;) {
-        auto const idx = unsolicited_registrations_.find_if(
-            [&](UnsolicitedRegistration const& r) { return r.controller_entity_id == controller_entity_id; });
-        if (idx >= unsolicited_registrations_.capacity()) {
-            break;
-        }
-        unsolicited_registrations_.remove(idx);
-        ++removed;
-    }
-    return removed;
+    return remove_registrations_if(
+        [&controller_entity_id](UnsolicitedRegistration const& r) { return r.controller_entity_id == controller_entity_id; });
+}
+
+auto AemCommandHandler::remove_unsolicited_registrations_for(Eui64 controller_entity_id, uint16_t const avb_interface) noexcept
+    -> size_t
+{
+    return remove_registrations_if([&controller_entity_id, avb_interface](UnsolicitedRegistration const& r) {
+        return r.controller_entity_id == controller_entity_id && r.avb_interface == avb_interface;
+    });
 }
 
 auto AemCommandHandler::unsolicited_registration_count() const noexcept -> size_t
@@ -3253,8 +3278,10 @@ void AemCommandHandler::send_unsolicited_to(
     Eui64 const& controller_id,
     uint16_t const sequence_id,
     uint16_t const command_type,
-    std::span<uint8_t const> body)
+    std::span<uint8_t const> body,
+    uint16_t const avb_interface)
 {
+    SendingFrom const from{sending_interface_, avb_interface};
     std::array<uint8_t, AemDu::LENGTH + MAX_AEM_RESPONSE_SIZE> buffer{};
     auto buffer_span = std::span{buffer};
     span_store(buffer_span, aem_unsolicited_header(our_entity_id_, controller_id, sequence_id, command_type, body.size()));
@@ -3287,6 +3314,14 @@ auto AemCommandHandler::targets_identify_control(uint16_t const command_type, st
     return header.descriptor_type.get() == DESCRIPTOR_CONTROL && header.descriptor_index.get() == identify_control_index_;
 }
 
+void AemCommandHandler::announce_identify(uint16_t const command_type, std::span<uint8_t const> body)
+{
+    uint16_t const sequence_id = unsolicited_sequence_id_++;
+    for (uint16_t i = 0; i < avb_interface_count_; ++i) {
+        send_unsolicited_to(atdecc::ATDECC_IDENTIFY_MULTICAST_MAC, Eui64{}, sequence_id, command_type, body, i);
+    }
+}
+
 void AemCommandHandler::emit_unsolicited(uint16_t const command_type, std::span<uint8_t const> body)
 {
     if (!callbacks_.send_response) {
@@ -3305,7 +3340,7 @@ void AemCommandHandler::emit_unsolicited(uint16_t const command_type, std::span<
         if (reg.controller_entity_id == requester_) {
             continue;
         }
-        send_unsolicited_to(reg.controller_mac, reg.controller_entity_id, reg.sequence_id++, command_type, body);
+        send_unsolicited_to(reg.controller_mac, reg.controller_entity_id, reg.sequence_id++, command_type, body, reg.avb_interface);
     }
 
     // IEEE 1722.1 7.5.2: the acquiring controller is implicitly registered,
@@ -3314,7 +3349,13 @@ void AemCommandHandler::emit_unsolicited(uint16_t const command_type, std::span<
         auto const registered = unsolicited_registrations_.find_if(
             [&](UnsolicitedRegistration const& r) { return r.controller_entity_id == acquiring_controller_; });
         if (registered >= unsolicited_registrations_.capacity()) {
-            send_unsolicited_to(acquiring_controller_mac_, acquiring_controller_, unsolicited_sequence_id_++, command_type, body);
+            send_unsolicited_to(
+                acquiring_controller_mac_,
+                acquiring_controller_,
+                unsolicited_sequence_id_++,
+                command_type,
+                body,
+                acquiring_interface_);
         }
     }
 
@@ -3323,7 +3364,7 @@ void AemCommandHandler::emit_unsolicited(uint16_t const command_type, std::span<
     // unsolicited notifications — observes the identify. No specific controller,
     // so controller_entity_id is left zero.
     if (targets_identify_control(command_type, body)) {
-        send_unsolicited_to(atdecc::ATDECC_IDENTIFY_MULTICAST_MAC, Eui64{}, unsolicited_sequence_id_++, command_type, body);
+        announce_identify(command_type, body);
         if (callbacks_.identify_changed) {
             // SET_CONTROL body: descriptor_type(2) + descriptor_index(2) + values.
             // The IDENTIFY control is LINEAR_UINT8: byte 4 is the new value.
@@ -3459,14 +3500,23 @@ void AemCommandHandler::controller_available_timed_out()
     }
 }
 
+void AemCommandHandler::take_acquirer(Eui64 const& controller, Eui48 const& mac, uint16_t const avb_interface) noexcept
+{
+    acquiring_controller_ = controller;
+    acquiring_controller_mac_ = mac;
+    acquiring_interface_ = avb_interface;
+}
+
 void AemCommandHandler::grant_pending_acquire()
 {
     // The owner is gone or has let go: transfer acquisition to the requester
     // and send a SUCCESS response. See controller_available_response_received
     // above for why the response is emitted here rather than returned.
     acquired_ = true;
-    acquiring_controller_ = pending_acquire_.requester_header.controller_entity_id;
-    acquiring_controller_mac_ = pending_acquire_.requester_mac;
+    take_acquirer(
+        pending_acquire_.requester_header.controller_entity_id,
+        pending_acquire_.requester_mac,
+        pending_acquire_.requester_interface);
     acquired_persistent_ = (pending_acquire_.requester_flags & 0x01u) != 0u;
     answer_pending_acquire(AEM_STATUS_SUCCESS);
     pending_acquire_ = {};
@@ -3474,6 +3524,7 @@ void AemCommandHandler::grant_pending_acquire()
 
 void AemCommandHandler::answer_pending_acquire(uint8_t const status)
 {
+    SendingFrom const requester{sending_interface_, pending_acquire_.requester_interface};
     std::array<uint8_t, MAX_AEM_RESPONSE_SIZE> out_buffer{};
     auto const original_command_data = std::span<uint8_t const>{pending_acquire_.command_data_copy};
     auto const response = build_acquire_response(

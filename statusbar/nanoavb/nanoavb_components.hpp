@@ -399,11 +399,12 @@ class AtdeccNetHandler : public net::Pollable
     };
     void set_controller_side(ControllerSide side) { controller_side_ = std::move(side); }
 
-    /// Whether this handler serves ACMP and AECP (the default) or ADP alone: the
-    /// handler of a further AVB interface advertises and discovers there, and
-    /// leaves the entity's ACMP and AEM to interface 0's handler, which also
-    /// ticks them.
-    void set_serves_commands(bool const serves) noexcept { serves_commands_ = serves; }
+    /// The AVB interface this handler serves (0, the default). AECP is
+    /// answered on each, out of the interface it came in on
+    /// (AemCommandHandler::process_packet). ACMP stays with interface 0's
+    /// handler until commands are routed by stream, and that handler alone
+    /// ticks the ACMP and AEM machines.
+    void set_avb_interface(uint16_t const avb_interface) noexcept { avb_interface_ = avb_interface; }
 
     ~AtdeccNetHandler() override;
     AtdeccNetHandler(AtdeccNetHandler const&) = delete;
@@ -477,7 +478,7 @@ class AtdeccNetHandler : public net::Pollable
     NanoAvbMilanAcmpTalker* milan_talker_{nullptr};      ///< see set_milan_acmp
     NanoAvbMilanAcmpListener* milan_listener_{nullptr};  ///< see set_milan_acmp
     ControllerSide controller_side_{};                   ///< see set_controller_side
-    bool serves_commands_{true};                         ///< see set_serves_commands
+    uint16_t avb_interface_{0};                          ///< see set_avb_interface
     statusbar::itc::TelemetryCounter<int64_t>* ptp_wake_count_{nullptr};
     std::optional<logging::Logger> logger_{};
     int64_t tick_count_{0};
@@ -790,6 +791,18 @@ struct NanoAvbComponents
     /// The AVB interfaces whose protocols run: 1 until add_avb_interface().
     [[nodiscard]] auto avb_interface_count() const noexcept -> size_t { return 1 + further_count_; }
 
+    /// Sends an ATDECC PDU to a destination out of one AVB interface.
+    using AtdeccSendFn = statusbar::sg14::inplace_function<bool(Eui48 const& dest, std::span<uint8_t const> pdu), 32>;
+
+    /// The sender of AVB interface @p avb_interface's ATDECC handler, set by
+    /// setup_nanoavb_callbacks(): what send_atdecc() routes to.
+    void set_atdecc_sender(uint16_t avb_interface, AtdeccSendFn send) noexcept;
+
+    /// Send @p pdu to @p dest out of AVB interface @p avb_interface (Milan v1.3
+    /// 8.3.2.5: an answer leaves by the interface its command came in on).
+    /// False for an interface without a sender, or a send that failed.
+    [[nodiscard]] auto send_atdecc(uint16_t avb_interface, Eui48 const& dest, std::span<uint8_t const> pdu) -> bool;
+
     /// The ADP advertiser, MVRP and MSRP of AVB interface @p avb_interface,
     /// below avb_interface_count(): interface 0's are the members above.
     [[nodiscard]] auto adp(uint16_t avb_interface) noexcept -> NanoAvbAdpAdvertiser&;
@@ -848,6 +861,7 @@ struct NanoAvbComponents
     /// The protocols of AVB interfaces 1.., made by add_avb_interface().
     std::array<std::unique_ptr<InterfaceProtocols>, MAX_AVB_INTERFACES - 1> further_{};
     size_t further_count_{0};
+    std::array<AtdeccSendFn, MAX_AVB_INTERFACES> atdecc_senders_{};  ///< see set_atdecc_sender
 };
 
 //
