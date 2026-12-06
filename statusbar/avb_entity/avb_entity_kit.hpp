@@ -443,6 +443,16 @@ class AvbEntityKit
     /// The VLAN the streams use now: the adopted one, else the configured one.
     [[nodiscard]] auto current_vlan_id() const noexcept -> uint16_t;
     [[nodiscard]] auto talker() noexcept -> TalkerStreams& { return *talker_; }
+    /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds: to the talker, for the
+    /// timestamps of the streams it sends on that interface, and to the listener, for the presentation times
+    /// of the inputs there that a redundant pair renders. Any thread.
+    void set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
+    {
+        talker_->set_interface_time_offset(avb_interface, offset_ns);
+        if (listener_ != nullptr) {
+            listener_->set_interface_time_offset(avb_interface, offset_ns);
+        }
+    }
     [[nodiscard]] auto talker() const noexcept -> TalkerStreams const& { return *talker_; }
     /// The port the streams of AVB interface @p avb_interface go through. One the host opened before
     /// start() (a test port, StreamPort::open_test) is kept by it; stop() closes it either way.

@@ -65,9 +65,31 @@ auto ListenerStreams::open_stream(StreamSpec const& spec) -> Status
 {
     auto opened = open_slot(spec);
     if (opened) {
+        link_pair(slots_.back());
         notify_input_changed(slots_.back());
     }
     return opened;
+}
+
+void ListenerStreams::link_pair(ListenerStreamSlot& slot)
+{
+    slot.time_offset_ns =
+        &interface_time_offset_ns_.at(std::min<size_t>(slot.spec.avb_interface_index, interface_time_offset_ns_.size() - 1U));
+    auto* const peer = slot.spec.redundant_peer ? slot_for(*slot.spec.redundant_peer) : nullptr;
+    if (peer == nullptr) {
+        return;
+    }
+    // The primary is the input on AVB_INTERFACE 0 (Milan v1.3 8.2.4).
+    auto* const primary = peer->spec.avb_interface_index == 0 ? peer : &slot;
+    slot.pair_primary = primary;
+    peer->pair_primary = primary;
+}
+
+void ListenerStreams::set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
+{
+    if (avb_interface > 0 && avb_interface < interface_time_offset_ns_.size()) {
+        interface_time_offset_ns_.at(avb_interface).store(offset_ns, std::memory_order_release);
+    }
 }
 
 auto ListenerStreams::open_slot(StreamSpec const& spec) -> Status
@@ -577,9 +599,9 @@ struct AafDelivery
 /// that fits the receive buffer can hold.
 constexpr std::array<float, 1024> SILENT_LANE{};
 
-/// One decoded channel to the slot's consumers. A consumer registered in
+/// One decoded channel to the slot's own consumers. A consumer registered in
 /// unsigned nanoseconds (set_consume) is handed the same counts in that type.
-void offer_audio(
+void offer_to(
     ListenerStreamSlot& slot,
     uint8_t const ch,
     std::span<float const> samples,
@@ -591,6 +613,46 @@ void offer_audio(
     }
     if (slot.consume) {
         slot.consume(ch, samples, static_cast<uint64_t>(pts.count()), static_cast<uint64_t>(period.count()));
+    }
+}
+
+/// Whether a pair's AVTPDU presented at @p at, lasting @p span, is one its primary renders: the first,
+/// or one at least half an AVTPDU after the last rendered. The other input's copy of an AVTPDU already
+/// rendered is not: the two networks' timestamps of one AVTPDU differ by far less than half of it.
+[[nodiscard]] auto take_newer(ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span) -> bool
+{
+    bool const newer = !primary.pair_last_pts || at >= *primary.pair_last_pts + (span / 2);
+    if (newer) {
+        primary.pair_last_pts = at;
+    }
+    return newer;
+}
+
+/// One decoded channel to the slot's consumers. An input of a redundant pair (Milan v1.3 8.2.5, Annex
+/// D) also hands its pair's primary every AVTPDU newer than the last the pair rendered, its times moved
+/// onto interface 0's timeline: whichever network delivers an AVTPDU first is heard, once, and a
+/// network that fails leaves the other's.
+void offer_audio(
+    ListenerStreamSlot& slot,
+    uint8_t const ch,
+    std::span<float const> samples,
+    avtp::Nanoseconds const pts,
+    avtp::Nanoseconds const period)
+{
+    auto* const primary = slot.pair_primary;
+    if (primary == nullptr || &slot != primary) {
+        offer_to(slot, ch, samples, pts, period);  // an input in no pair, or a secondary's own consumers
+    }
+    if (primary == nullptr) {
+        return;
+    }
+    auto const at =
+        pts - avtp::Nanoseconds{slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0};
+    if (ch == 0) {
+        slot.pair_accepting = take_newer(*primary, at, period * static_cast<int64_t>(samples.size()));
+    }
+    if (slot.pair_accepting) {
+        offer_to(*primary, ch, samples, at, period);
     }
 }
 

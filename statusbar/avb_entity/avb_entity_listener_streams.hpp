@@ -92,6 +92,18 @@ struct ListenerStreamSlot
     StreamSpec spec{};
     /// The connection this input holds, empty while disconnected. Reactor thread.
     ListenerConnection connection{};
+    /// The primary of the redundant pair this input is one of (Milan v1.3 8.2.5), set on both inputs
+    /// of the pair once both are open: the input whose consumers render the pair's audio. Null for an
+    /// input in no pair. RX thread.
+    ListenerStreamSlot* pair_primary{nullptr};
+    /// Its AVB interface's gPTP time less interface 0's (ListenerStreams::set_interface_time_offset):
+    /// what moves its presentation times onto the primary's timeline.
+    std::atomic<int64_t> const* time_offset_ns{nullptr};
+    /// Whether the AVTPDU being offered is one the pair renders: newer than the last the pair rendered,
+    /// decided at its first channel. RX thread.
+    bool pair_accepting{false};
+    /// On a pair's primary: the presentation time of the last AVTPDU the pair rendered. RX thread.
+    std::optional<avtp::Nanoseconds> pair_last_pts{};
     /// The stream this input receives, as the reactor published it at
     /// CONNECT_RX and cleared it at DISCONNECT_RX; zero while disconnected.
     /// The RX thread matches frames against this (frame_is_for_listener), not
@@ -170,6 +182,17 @@ struct ListenerStreams
     /// media timestamp consumer only to an AM824 input). Errors: unsupported kind
     /// (`other`), unknown rate, or more than MAX_ENTITY_STREAMS slots.
     auto open_stream(StreamSpec const& spec) -> Status;
+
+    /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds: the presentation
+    /// times of an input on that interface are moved by it onto interface 0's timeline when its pair's
+    /// primary renders them. Interface 0's is 0; an index past the last is ignored. Any thread.
+    void set_interface_time_offset(uint16_t avb_interface, int64_t offset_ns) noexcept;
+    [[nodiscard]] auto interface_time_offset(uint16_t const avb_interface) const noexcept -> int64_t
+    {
+        return avb_interface < interface_time_offset_ns_.size()
+            ? interface_time_offset_ns_.at(avb_interface).load(std::memory_order_acquire)
+            : 0;
+    }
 
     /// Size every input's presentation-margin histogram for a talker that
     /// presents @p presentation_offset_ns ahead (see
@@ -658,6 +681,11 @@ struct ListenerStreams
     /// attach_rx; used to drain, and to join/leave a remote talker's stream multicast group on
     /// connect/disconnect.
     std::array<StreamPort*, nanoavb::MAX_AVB_INTERFACES> ports_{};
+    /// Each AVB interface's gPTP time less interface 0's (set_interface_time_offset).
+    std::array<std::atomic<int64_t>, nanoavb::MAX_AVB_INTERFACES> interface_time_offset_ns_{};
+    /// A newly opened input @p slot joins its redundant peer, when that is open, as a pair (Milan v1.3
+    /// 8.2.5, Annex D): both inputs' AVTPDUs are rendered by the primary's consumers, each once.
+    void link_pair(ListenerStreamSlot& slot);
     /// Reactor-thread connect/disconnect logging (nullable).
     std::optional<logging::Logger> logger_{};
     /// Receive scratch for drain_rx: one AVTPDU copied out of the port's slot. 2 KB

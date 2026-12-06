@@ -6111,6 +6111,16 @@ TEST(avb_entity_kit_two_interfaces, a_sink_on_interface_1_settles_on_what_interf
     EXPECT_TRUE(kit.stop(TimePoint{seconds{6}}));
 }
 
+// The time offset of interface 1 reaches the talker and the listener alike.
+TEST(avb_entity_kit_two_interfaces, the_time_offset_reaches_the_talker_and_the_listener)
+{
+    KitUnderTest kit{
+        two_interface_config("milan13"), std::nullopt, {}, [](StreamSpecs& specs) { specs[0].avb_interface_index = 1; }};
+    kit->set_interface_time_offset(1, -2'500);
+    EXPECT_EQ(kit->talker().interface_time_offset(1), -2'500);
+    EXPECT_TRUE(kit->listener() != nullptr && kit->listener()->interface_time_offset(1) == -2'500);
+}
+
 // The listener receives on interface 1's stream port too.
 TEST(avb_entity_kit_two_interfaces, the_listener_receives_on_each_interfaces_port)
 {

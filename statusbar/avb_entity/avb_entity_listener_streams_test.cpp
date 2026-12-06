@@ -676,6 +676,85 @@ TEST(listener_two_interfaces, an_input_on_interface_1_declares_joins_and_receive
     EXPECT_EQ(ls.slot_for(1)->connection.avb_interface, uint16_t{1});  // the input stays on its interface
 }
 
+namespace {
+
+/// A talker of AAF_96K_INT32_8CH packets of stream @p stream_id, its sequence carried from one to the next.
+struct AafTalker
+{
+    ieee::Eui64 stream_id{};
+    avtp::AafStreamOutputContext context{
+        tsn::StreamId{}, avtp::AafFormat::int_32bit, *avtp::aaf_sample_rate_from_hz(96'000), 8, 32, 0};
+
+    /// Its next packet, twelve samples presented at @p presentation.
+    auto packet(avtp::Nanoseconds const presentation) -> std::vector<uint8_t>
+    {
+        avtp::AafPdu pdu{};
+        std::vector<uint8_t> frame(avtp::AafPdu::HEADER_LENGTH + (12 * 8 * 4), 0);
+        auto const payload = std::span<uint8_t>{frame}.subspan(avtp::AafPdu::HEADER_LENGTH);
+        EXPECT_EQ(
+            avtp::aaf_stream_serialize(context, pdu, payload, 12, presentation, [](uint8_t, std::span<float>) {}), payload.size());
+        span_store(std::span<uint8_t>{frame}.first(avtp::AafPdu::HEADER_LENGTH), pdu);
+        span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(stream_id));
+        return frame;
+    }
+};
+
+}  // namespace
+
+// Milan v1.3 Annex D: the inputs of a redundant pair are filled in parallel and the primary renders
+// either, each AVTPDU once; when one network fails the other's AVTPDUs are rendered. The secondary's
+// presentation times are on interface 1's gPTP time and are moved onto interface 0's.
+TEST(listener_two_interfaces, a_redundant_pair_renders_each_avtpdu_once_from_whichever_network_has_it)
+{
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    auto primary = make_aaf_spec(0);
+    primary.redundant_peer = 1;
+    auto secondary = make_aaf_spec(1);
+    secondary.avb_interface_index = 1;
+    secondary.redundant_peer = 0;
+    EXPECT_TRUE(ls.open_stream(primary).has_value());
+    EXPECT_TRUE(ls.open_stream(secondary).has_value());
+    EXPECT_TRUE(ls.slot_for(0)->pair_primary == ls.slot_for(0));
+    EXPECT_TRUE(ls.slot_for(1)->pair_primary == ls.slot_for(0));
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    std::vector<avtp::Nanoseconds> rendered{};
+    int channels = 0;
+    ls.set_consume_timed(
+        0, [&rendered, &channels](uint8_t const ch, std::span<float const>, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
+            ++channels;
+            if (ch == 0) {
+                rendered.push_back(pts);
+            }
+        });
+    int secondary_own = 0;
+    ls.set_consume_timed(1, [&secondary_own](uint8_t const ch, std::span<float const>, avtp::Nanoseconds, avtp::Nanoseconds) {
+        secondary_own += ch == 0 ? 1 : 0;
+    });
+
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr avtp::Nanoseconds PACKET{125'000};
+    AafTalker primary_talker{.stream_id = STREAM_1};
+    AafTalker secondary_talker{.stream_id = STREAM_2};
+    auto const at = [NOW, PACKET](int64_t const k) { return NOW + avtp::Nanoseconds{2'000'000} + (PACKET * k); };
+    ls.on_stream_rx_frame(primary_talker.packet(at(0)), NOW);
+    ls.on_stream_rx_frame(secondary_talker.packet(at(0) + avtp::Nanoseconds{40}), NOW);  // the same AVTPDU, a little apart
+    ls.on_stream_rx_frame(secondary_talker.packet(at(1)), NOW + PACKET);                 // the secondary first this time
+    ls.on_stream_rx_frame(primary_talker.packet(at(1)), NOW + PACKET);
+    ls.on_stream_rx_frame(secondary_talker.packet(at(2)), NOW + (PACKET * 2));  // the primary network has failed
+    EXPECT_TRUE((rendered == std::vector<avtp::Nanoseconds>{at(0), at(1), at(2)}));
+    EXPECT_EQ(channels, 3 * 8);  // every channel of each AVTPDU rendered, once
+    EXPECT_EQ(secondary_own, 3);
+
+    ls.set_interface_time_offset(0, 5'000);  // interface 0's is the timeline itself: ignored
+    EXPECT_EQ(ls.interface_time_offset(0), 0);
+    ls.set_interface_time_offset(1, 3'000);  // interface 1's gPTP time is 3 us ahead of interface 0's
+    ls.on_stream_rx_frame(secondary_talker.packet(at(3) + avtp::Nanoseconds{3'000}), NOW + (PACKET * 3));
+    EXPECT_TRUE(rendered.size() == 4 && rendered.back() == at(3));
+}
+
 TEST(listener_consume, close_rx_keeps_the_consumers_for_the_next_open)
 {
     auto donor = make_donor();
