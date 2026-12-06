@@ -800,7 +800,6 @@ void watch_grandmaster(
     statusbar::nanoavb::NanoAvbNetHandlers& net_handlers,
     SupervisedNanoAvb& supervised)
 {
-    auto original_gm_callback = net_handlers.gptp_handler().grandmaster_identity();
     net_handlers.gptp_handler().set_callbacks(statusbar::nanoavb::GptpAnnounceCallbacks{
         .grandmaster_id_changed = [&components, &supervised](
                                       int64_t now_ns,
