@@ -1544,12 +1544,22 @@ auto holds(DescriptorStream const& loaded, std::span<Eui64 const> formats) -> bo
 TEST(aem_stream_formats_offset, a_2021_descriptor_loads_as_it_is)
 {
     auto const formats = test_formats(5);
-    auto const loaded = load_stream_descriptor(stream_wire(138, formats));
+    auto const loaded = load_stream_descriptor(stream_wire(138, formats, 2));
     EXPECT_TRUE(loaded.has_value());
     EXPECT_TRUE(holds(*loaded, formats));
     EXPECT_EQ(loaded->formats_offset.get(), 138);
     EXPECT_EQ(loaded->number_of_redundant_streams.get(), 1);
+    EXPECT_TRUE(loaded->used_redundant_streams().size() == 1 && loaded->used_redundant_streams()[0] == 0xEEEE);
     EXPECT_EQ(loaded->timing.get(), 0x7777);
+}
+
+// A count with no list inside the descriptor holds none: number_of_redundant_streams says what is held.
+TEST(aem_stream_formats_offset, a_redundant_streams_count_with_no_list_holds_none)
+{
+    auto const loaded = load_stream_descriptor(stream_wire(138, test_formats(5)));
+    EXPECT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->number_of_redundant_streams.get(), 0);
+    EXPECT_TRUE(loaded->used_redundant_streams().empty());
 }
 
 TEST(aem_stream_formats_offset, formats_at_136_are_read_from_136)
@@ -1768,5 +1778,103 @@ TEST(aem_stream_formats_offset, the_offset_printed_is_the_one_received)
 //
 // Test Runner
 //
+
+//
+// The redundant_streams list - IEEE 1722.1-2021 7.2.6, Table 7-8
+//
+
+namespace {
+
+/// The octets a STREAM descriptor is sent as.
+auto wire_of(DescriptorStream const& d) -> std::vector<uint8_t>
+{
+    auto const octets = make_const_span(d).first(d.wire_size());
+    return {octets.begin(), octets.end()};
+}
+
+/// The doublet at @p at of @p wire.
+auto doublet_at(std::span<uint8_t const> const wire, size_t const at) -> uint16_t
+{
+    ieee::doublet_t value{};
+    span_load(value, wire.subspan(at, 2));
+    return value.get();
+}
+
+}  // namespace
+
+// Table 7-8: the list is R doublets at redundant_offset = 138 + 8N, and the descriptor ends behind it.
+TEST(aem_stream_redundant_streams, the_list_is_sent_behind_the_formats_and_read_back)
+{
+    DescriptorStream d{};
+    auto const formats = test_formats(2);
+    for (auto const& f : formats) {
+        EXPECT_TRUE(d.push_stream_format(f));
+    }
+    EXPECT_TRUE(d.push_redundant_stream(1));
+    EXPECT_TRUE(d.push_redundant_stream(9));
+    d.place_redundant_offset();
+    auto const wire = wire_of(d);
+    EXPECT_EQ(wire.size(), size_t{138 + 16 + 4});
+    EXPECT_EQ(doublet_at(wire, 132), 154);  // redundant_offset
+    EXPECT_EQ(doublet_at(wire, 134), 2);    // number_of_redundant_streams
+    EXPECT_EQ(doublet_at(wire, 154), 1);
+    EXPECT_EQ(doublet_at(wire, 156), 9);
+    auto const loaded = load_stream_descriptor(wire);
+    EXPECT_TRUE(loaded.has_value());
+    EXPECT_TRUE(holds(*loaded, formats));
+    EXPECT_TRUE((loaded->used_redundant_streams() == sg14::inplace_vector<uint16_t, 8>{1, 9}));
+}
+
+// The list stays behind the formats when a format is added after it, and when the formats are cleared.
+TEST(aem_stream_redundant_streams, the_list_moves_with_the_formats)
+{
+    DescriptorStream d{};
+    EXPECT_TRUE(d.push_redundant_stream(4));
+    EXPECT_TRUE(d.push_stream_format(test_formats(1)[0]));
+    auto wire = wire_of(d);
+    EXPECT_EQ(wire.size(), size_t{138 + 8 + 2});
+    EXPECT_EQ(doublet_at(wire, 146), 4);
+    d.clear_stream_formats();
+    wire = wire_of(d);
+    EXPECT_EQ(wire.size(), size_t{138 + 2});
+    EXPECT_EQ(doublet_at(wire, 138), 4);
+    EXPECT_TRUE((d.used_redundant_streams() == sg14::inplace_vector<uint16_t, 8>{4}));
+}
+
+// Table 7-8 allows 8 entries; the formats and the list share the 370 octets of a 508-octet descriptor, of which the
+// struct holds 368: 46 formats with no list, 45 with one to four entries.
+TEST(aem_stream_redundant_streams, the_counts_are_held_to_what_fits)
+{
+    DescriptorStream d{};
+    for (uint16_t i = 0; i < DescriptorStream::MAX_REDUNDANT_STREAMS; ++i) {
+        EXPECT_TRUE(d.push_redundant_stream(i));
+    }
+    EXPECT_FALSE(d.push_redundant_stream(8));
+    size_t formats = 0;
+    for (auto const& f : test_formats(DescriptorStream::MAX_STREAM_FORMATS)) {
+        formats += d.push_stream_format(f) ? 1 : 0;
+    }
+    EXPECT_EQ(formats, size_t{44});  // the eight entries keep their 16 octets
+    EXPECT_EQ(d.used_redundant_streams().size(), size_t{8});
+    d.clear_stream_formats();
+    d.clear_redundant_streams();
+    for (auto const& f : test_formats(DescriptorStream::MAX_STREAM_FORMATS)) {
+        EXPECT_TRUE(d.push_stream_format(f));
+    }
+    EXPECT_FALSE(d.push_redundant_stream(1));  // no room behind 46 formats
+
+    d.number_of_redundant_streams = 12;  // a blob's counts, past what the struct holds
+    EXPECT_EQ(d.held_redundant_count(), size_t{0});
+    EXPECT_TRUE(d.wire_size() <= sizeof(DescriptorStream));
+    d.clamp_trailer_count();
+    EXPECT_EQ(d.number_of_redundant_streams.get(), 8);
+    EXPECT_EQ(d.number_of_formats.get(), 44);
+    EXPECT_EQ(d.wire_size(), size_t{138 + (44 * 8) + 16});
+
+    d.number_of_redundant_streams = 1;
+    d.number_of_formats = 46;
+    d.clamp_trailer_count();
+    EXPECT_EQ(d.number_of_formats.get(), 45);
+}
 
 TEST_MAIN(statusbar_atdecc, atdecc_aem_print_test)

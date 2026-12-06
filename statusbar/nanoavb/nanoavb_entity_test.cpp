@@ -201,6 +201,72 @@ TEST(nanoavb_entity_legacy_2016, stream_input_descriptor_truncated_to_2016)
     EXPECT_EQ(formats_offset.get(), static_cast<uint16_t>(DescriptorStream::MINIMUM_LENGTH));
 }
 
+namespace {
+
+/// A model whose STREAM_INPUT 0 has one format and the redundant stream STREAM_INPUT 1.
+auto redundant_pair_model() -> EntityModel
+{
+    DescriptorEntity entity{};
+    entity.entity_id = Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    DescriptorStream primary{};
+    (void)primary.push_stream_format(Eui64{0x02, 0x05, 0x02, 0x18, 0x00, 0x40, 0x60, 0x00});
+    (void)primary.push_redundant_stream(1);
+    DescriptorStream secondary{};
+    (void)secondary.push_stream_format(Eui64{0x02, 0x05, 0x02, 0x18, 0x00, 0x40, 0x60, 0x00});
+    (void)secondary.push_redundant_stream(0);
+    return EntityModelBuilder{}
+        .entity(entity)
+        .configuration(DescriptorConfiguration{})
+        .stream_input(primary)
+        .stream_input(secondary)
+        .build();
+}
+
+auto read_stream_input_0(AemCommandHandler& handler) -> TestCommandResult
+{
+    auto header = create_aem_header(AEM_COMMAND_READ_DESCRIPTOR);
+    std::array<uint8_t, 8> const command_data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00};  // STREAM_INPUT[0]
+    return make_test_result(handler, header, command_data);
+}
+
+auto doublet_in(std::span<uint8_t const> const response, size_t const at) -> uint16_t
+{
+    ieee::doublet_t value{};
+    span_load(value, response.subspan(AemReadDescriptorResponsePayload::LENGTH + at, 2));
+    return value.get();
+}
+
+}  // namespace
+
+// IEEE 1722.1-2021 Table 7-8: the redundant_streams list is served behind the formats, at redundant_offset.
+TEST(nanoavb_entity_redundant_streams, a_2021_stream_descriptor_carries_its_redundant_streams)
+{
+    auto model = redundant_pair_model();
+    AemCommandHandler handler{model};
+    auto const result = read_stream_input_0(handler);
+    EXPECT_EQ(result.status, AEM_STATUS_SUCCESS);
+    auto const resp = result.response_data();
+    EXPECT_EQ(resp.size(), AemReadDescriptorResponsePayload::LENGTH + DescriptorStream::LENGTH + 8 + 2);
+    EXPECT_EQ(doublet_in(resp, 132), 146);  // redundant_offset = 138 + 8N
+    EXPECT_EQ(doublet_in(resp, 134), 1);
+    EXPECT_EQ(doublet_in(resp, 146), 1);  // STREAM_INPUT 1
+}
+
+// The 2016 layout has no redundant_streams fields: the list goes with them, and the formats move to 132.
+TEST(nanoavb_entity_legacy_2016, a_2016_stream_descriptor_drops_the_redundant_streams)
+{
+    auto model = redundant_pair_model();
+    AemCommandHandler handler{model};
+    handler.set_legacy_2016(true);
+    auto const result = read_stream_input_0(handler);
+    EXPECT_EQ(result.status, AEM_STATUS_SUCCESS);
+    auto const resp = result.response_data();
+    EXPECT_EQ(resp.size(), AemReadDescriptorResponsePayload::LENGTH + DescriptorStream::MINIMUM_LENGTH + 8);
+    EXPECT_EQ(doublet_in(resp, 82), static_cast<uint16_t>(DescriptorStream::MINIMUM_LENGTH));
+    EXPECT_EQ(doublet_in(resp, 84), 1);
+    EXPECT_EQ(doublet_in(resp, 132), 0x0205);  // the format, first two octets
+}
+
 TEST(nanoavb_entity_legacy_2016, default_emits_2021_stream_length)
 {
     auto model = create_test_model();

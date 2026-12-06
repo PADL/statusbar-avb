@@ -31,31 +31,45 @@ namespace {
 /// other type is returned unchanged. Used when the entity is configured for
 /// `atdecc.version = "2016"` so controllers that reject 2021-length
 /// descriptors can still enumerate the model.
+constexpr size_t LENGTH_2021 = atdecc::aem::DescriptorStream::LENGTH;          // 138
+constexpr size_t LENGTH_2016 = atdecc::aem::DescriptorStream::MINIMUM_LENGTH;  // 132
+
+/// The octets of the formats of the 2021 STREAM descriptor in @p out: 8 per number_of_formats (octets 84..85).
+[[nodiscard]] auto stream_formats_octets(std::span<uint8_t const> const out) -> size_t
+{
+    constexpr size_t NUMBER_OF_FORMATS_POS = 84;
+    atdecc::aem::doublet_t formats{};
+    span_load(formats, out.subspan(NUMBER_OF_FORMATS_POS, 2));
+    return static_cast<size_t>(formats.get()) * sizeof(ieee::Eui64);
+}
+
+/// A STREAM_INPUT or STREAM_OUTPUT descriptor of @p n octets in @p out, in the
+/// 2016 layout. 2021 wire: [0..138) header + formats + redundant_streams[..n).
+/// 2016 wire: [0..132) header + formats. The three 2021-only fields
+/// (redundant_offset / number_of_redundant_streams / timing) sit at bytes
+/// 132..137 -- BEFORE the formats -- so drop them, slide the formats down 6
+/// bytes, drop the redundant_streams list the 2016 layout has no field for,
+/// and rewrite formats_offset (big-endian, bytes 82..83) from 138 to 132.
+[[nodiscard]] auto downgrade_stream_descriptor_to_legacy_2016(std::span<uint8_t> const out, size_t const n) -> size_t
+{
+    if (n < LENGTH_2021) {
+        return n;
+    }
+    size_t const trailer = std::min(n - LENGTH_2021, stream_formats_octets(out));
+    span_store(out.subspan(82, 2), atdecc::aem::doublet_t{LENGTH_2016});  // formats_offset
+    if (trailer != 0) {
+        std::memmove(out.data() + LENGTH_2016, out.data() + LENGTH_2021, trailer);
+    }
+    return LENGTH_2016 + trailer;
+}
+
 [[nodiscard]] auto downgrade_descriptor_to_legacy_2016(uint16_t type, std::span<uint8_t> out, size_t n) -> size_t
 {
     using namespace atdecc::aem;
     switch (type) {
         case DESCRIPTOR_STREAM_INPUT:
-        case DESCRIPTOR_STREAM_OUTPUT: {
-            // 2021 wire: [0..138) header + stream_formats[138..n). 2016 wire:
-            // [0..132) header + formats[132..]. The three 2021-only fields
-            // (redundant_offset / number_of_redundant_streams / timing) sit at
-            // bytes 132..137 -- BEFORE the formats trailer -- so drop them and
-            // slide the trailer down 6 bytes, and rewrite formats_offset
-            // (big-endian, bytes 82..83) from 138 to 132.
-            constexpr size_t L2021 = DescriptorStream::LENGTH;          // 138
-            constexpr size_t L2016 = DescriptorStream::MINIMUM_LENGTH;  // 132
-            constexpr size_t FORMATS_OFFSET_POS = 82;
-            if (n < L2021) {
-                return n;
-            }
-            size_t const trailer = n - L2021;
-            span_store(out.subspan(FORMATS_OFFSET_POS, 2), doublet_t{L2016});
-            if (trailer != 0) {
-                std::memmove(out.data() + L2016, out.data() + L2021, trailer);
-            }
-            return L2016 + trailer;
-        }
+        case DESCRIPTOR_STREAM_OUTPUT:
+            return downgrade_stream_descriptor_to_legacy_2016(out, n);
         // Tail-only 2021 additions, no variable trailer -> plain truncate.
         case DESCRIPTOR_AVB_INTERFACE:
             return (n >= DescriptorAvbInterface::LENGTH) ? DescriptorAvbInterface::MINIMUM_LENGTH : n;

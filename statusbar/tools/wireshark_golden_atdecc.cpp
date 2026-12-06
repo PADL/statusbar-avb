@@ -312,6 +312,19 @@ void add_read_descriptor_frames(Frames& frames)
     }
 }
 
+/// STREAM_OUTPUT with a decoded AAF current_format, formats and two redundant streams.
+auto stream_output_with_redundant_streams() -> DescriptorStream
+{
+    DescriptorStream stream{.descriptor_type = DESCRIPTOR_STREAM_OUTPUT};
+    stream.object_name.assign("Output 1");
+    stream.current_format = Eui64{0x02, 0x05, 0x02, 0x18, 0x00, 0x80, 0x60, 0x00};  // AAF 48k int32 24-bit 2ch 6 spf
+    for (auto const& format : {stream.current_format, Eui64{0x00, 0xA0, 0x02, 0x02, 0x40, 0x40, 0x00, 0x00}}) {  // + AM824 48k 2ch
+        (void)stream.push_stream_format(format);
+    }
+    (void)stream.set_redundant_streams(std::array<uint16_t, 2>{1, 2});
+    return stream;
+}
+
 /// READ_DESCRIPTOR: AUDIO_UNIT, CLOCK_DOMAIN and AUDIO_MAP.
 void add_more_read_descriptor_frames(Frames& frames)
 {
@@ -642,23 +655,9 @@ void add_counted_descriptor_frames(Frames& frames)
         sbytes.insert(sbytes.end(), stables.begin(), stables.end());
         frames.push_back({"aem_read_descriptor_sensor_cluster_response", read_descriptor_response(sbytes, 33)});
     }
-    {
-        // STREAM_OUTPUT with a decoded AAF current_format, formats and two redundant streams
-        DescriptorStream stream{};
-        stream.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
-        stream.descriptor_index = 0;
-        stream.object_name.assign("Output 1");
-        stream.current_format = Eui64{0x02, 0x05, 0x02, 0x18, 0x00, 0x80, 0x60, 0x00};  // AAF 48k int32 24-bit 2ch 6 spf
-        stream.number_of_formats = 2;
-        stream.stream_formats[0] = Eui64{0x02, 0x05, 0x02, 0x18, 0x00, 0x80, 0x60, 0x00};
-        stream.stream_formats[1] = Eui64{0x00, 0xA0, 0x02, 0x02, 0x40, 0x40, 0x00, 0x00};  // IEC 61883-6 AM824 48k 2ch
-        stream.redundant_offset = static_cast<uint16_t>(stream.wire_size());
-        stream.number_of_redundant_streams = 2;
-        auto bytes = descriptor_bytes(stream);
-        std::array<uint8_t, 4> const redundant{0x00, 0x01, 0x00, 0x02};
-        bytes.insert(bytes.end(), redundant.begin(), redundant.end());
-        frames.push_back({"aem_read_descriptor_stream_output_redundant_response", read_descriptor_response(bytes, 34)});
-    }
+    frames.push_back(
+        {"aem_read_descriptor_stream_output_redundant_response",
+         read_descriptor_response(descriptor_bytes(stream_output_with_redundant_streams()), 34)});
 }
 
 /// AEM payloads laid out from the standard.

@@ -8,8 +8,10 @@
 
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/status/status.hpp"
 
+#include <algorithm>
 #include <array>
 #include <compare>
 #include <cstddef>
@@ -740,20 +742,26 @@ static_assert(offsetof(DescriptorSensorUnit, base_control_block) == 134);
 /// 8-byte stream-format EUI-64 entries. That is the layout this struct has
 /// and the one we send. A descriptor that was RECEIVED may keep its formats
 /// elsewhere: read it with load_stream_descriptor(), never by laying this
-/// struct over the octets. IEEE 1722.1-2021 also appends
-/// a `number_of_redundant_streams` trailer of doublet_t descriptor
-/// indices after the stream_formats array; the current inline storage
-/// models only the primary stream_formats trailer. Entities that
-/// populate redundant_streams should handle that out-of-band until the
-/// inline representation is extended.
+/// struct over the octets. IEEE 1722.1-2021 Table 7-8 puts the
+/// redundant_streams list (number_of_redundant_streams doublets, each a
+/// STREAM_INPUT or STREAM_OUTPUT index in this entity) right behind the
+/// formats, at 138 + 8N. It is held there too, in the octets of
+/// stream_formats behind the formats held: read it with
+/// used_redundant_streams(), add to it with push_redundant_stream(), and
+/// the formats and the list together fit the TRAILER_OCTETS behind the
+/// fixed fields.
 ///
 /// Max stream_formats capped by AECP 508-byte budget:
-/// (508 - 138) / 8 = 46.
+/// (508 - 138) / 8 = 46, fewer with redundant streams.
 struct DescriptorStream
 {
     static constexpr size_t LENGTH = 138;
     static constexpr size_t MINIMUM_LENGTH = 132;                                                 // 2013 compat
     static constexpr size_t MAX_STREAM_FORMATS = (AEM_DESCRIPTOR_SIZE - LENGTH) / sizeof(Eui64);  // 46
+    /// Table 7-8: "The maximum value for this field is 8 for this version of AEM."
+    static constexpr size_t MAX_REDUNDANT_STREAMS = 8;
+    /// The octets behind the fixed fields this struct holds: the formats, then the redundant_streams list.
+    static constexpr size_t TRAILER_OCTETS = MAX_STREAM_FORMATS * sizeof(Eui64);  // 368
 
     doublet_t descriptor_type{0};
     doublet_t descriptor_index{0};
@@ -783,54 +791,142 @@ struct DescriptorStream
     // would corrupt equality. Compare via wire_span() or iterate the
     // populated entries explicitly.
 
-    /// On-wire size: fixed header plus 8 bytes per populated stream_format.
-    /// Does not include the redundant_streams trailer (not modeled here). The
-    /// count is clamped to capacity (matching used_stream_formats) so a corrupt
-    /// or future-larger count can never make this exceed sizeof(*this).
+    /// On-wire size: the fixed fields, 8 octets per format held and 2 per
+    /// redundant_streams entry held. The counts are clamped to what the struct
+    /// holds (held_format_count(), held_redundant_count()), so a corrupt or
+    /// future-larger count can never make this exceed sizeof(*this).
     [[nodiscard]] auto wire_size() const noexcept -> size_t
     {
-        size_t const n = std::min(static_cast<size_t>(number_of_formats.get()), MAX_STREAM_FORMATS);
-        return LENGTH + (n * sizeof(Eui64));
+        return LENGTH + (held_format_count() * sizeof(Eui64)) + (held_redundant_count() * sizeof(doublet_t));
     }
 
-    /// Clamp number_of_formats to the struct's capacity, so a blob-loaded count
-    /// larger than we can hold serves a valid, truncated descriptor.
+    /// number_of_formats, at most MAX_STREAM_FORMATS.
+    [[nodiscard]] constexpr auto held_format_count() const noexcept -> size_t
+    {
+        return std::min(static_cast<size_t>(number_of_formats.get()), MAX_STREAM_FORMATS);
+    }
+
+    /// number_of_redundant_streams, at most MAX_REDUNDANT_STREAMS and at most
+    /// what fits behind the formats held.
+    [[nodiscard]] constexpr auto held_redundant_count() const noexcept -> size_t
+    {
+        size_t const room = (TRAILER_OCTETS - (held_format_count() * sizeof(Eui64))) / sizeof(doublet_t);
+        return std::min({static_cast<size_t>(number_of_redundant_streams.get()), MAX_REDUNDANT_STREAMS, room});
+    }
+
+    /// Clamp the counts to what the struct holds, so a blob-loaded count larger
+    /// than we can hold serves a valid, truncated descriptor: at most
+    /// MAX_REDUNDANT_STREAMS entries, and as many formats as leave them room
+    /// (45 with any redundant stream, where 46 fit without).
     constexpr void clamp_trailer_count() noexcept
     {
-        if (static_cast<size_t>(number_of_formats.get()) > MAX_STREAM_FORMATS) {
-            number_of_formats = static_cast<uint16_t>(MAX_STREAM_FORMATS);
-        }
+        size_t const redundant = std::min(static_cast<size_t>(number_of_redundant_streams.get()), MAX_REDUNDANT_STREAMS);
+        size_t const formats = (TRAILER_OCTETS - (redundant * sizeof(doublet_t))) / sizeof(Eui64);
+        number_of_redundant_streams = static_cast<uint16_t>(redundant);
+        number_of_formats = static_cast<uint16_t>(std::min(static_cast<size_t>(number_of_formats.get()), formats));
     }
 
     /// Set redundant_offset to the end of the formats, where IEEE 1722.1-2021
     /// Table 7-8 has it: "This field is 138 + 8*N for this version of AEM",
     /// with or without redundant streams. A model compiled with 0 there, or a
     /// formats list clamp_trailer_count() shortened, is served right by it.
-    constexpr void place_redundant_offset() noexcept { redundant_offset = static_cast<uint16_t>(wire_size()); }
+    constexpr void place_redundant_offset() noexcept
+    {
+        redundant_offset = static_cast<uint16_t>(LENGTH + (held_format_count() * sizeof(Eui64)));
+    }
 
     /// View of the populated stream_formats entries (length = number_of_formats).
     [[nodiscard]] auto used_stream_formats() const noexcept -> std::span<Eui64 const>
     {
-        size_t const n = std::min(static_cast<size_t>(number_of_formats.get()), MAX_STREAM_FORMATS);
-        return std::span<Eui64 const>{stream_formats.data(), n};
+        return std::span<Eui64 const>{stream_formats.data(), held_format_count()};
     }
 
-    /// Append a stream_format entry. Updates number_of_formats on success.
-    /// @param format Stream format identifier (Clause 7.3.2)
-    /// @return true on success, false at MAX_STREAM_FORMATS capacity
-    [[nodiscard]] auto push_stream_format(Eui64 format) noexcept -> bool
+    /// The redundant_streams list held: the STREAM_INPUT or STREAM_OUTPUT
+    /// indices of this entity's redundant copies of this stream, in no order.
+    [[nodiscard]] auto used_redundant_streams() const noexcept -> sg14::inplace_vector<uint16_t, MAX_REDUNDANT_STREAMS>
     {
-        size_t const n = number_of_formats.get();
-        if (n >= MAX_STREAM_FORMATS) {
+        sg14::inplace_vector<uint16_t, MAX_REDUNDANT_STREAMS> indices{};
+        for (size_t i = 0; i < held_redundant_count(); ++i) {
+            doublet_t index{};
+            span_load(index, make_const_span(*this, redundant_entry(i)));
+            indices.push_back(index.get());
+        }
+        return indices;
+    }
+
+    /// Append a redundant_streams entry behind the formats.
+    /// @return false at MAX_REDUNDANT_STREAMS, or with no room behind the formats
+    [[nodiscard]] auto push_redundant_stream(uint16_t const index) noexcept -> bool
+    {
+        size_t const held = held_redundant_count();
+        if (held >= MAX_REDUNDANT_STREAMS ||
+            (held_format_count() * sizeof(Eui64)) + ((held + 1) * sizeof(doublet_t)) > TRAILER_OCTETS) {
             return false;
         }
-        stream_formats[n] = format;
-        number_of_formats = static_cast<uint16_t>(n + 1);
+        span_store(make_span(*this, redundant_entry(held)), doublet_t{index});
+        number_of_redundant_streams = static_cast<uint16_t>(held + 1);
         return true;
     }
 
-    /// Reset stream_formats to empty. Backing storage is not zeroed.
-    constexpr void clear_stream_formats() noexcept { number_of_formats = static_cast<uint16_t>(0); }
+    /// Empty the redundant_streams list. Backing storage is not zeroed.
+    constexpr void clear_redundant_streams() noexcept { number_of_redundant_streams = static_cast<uint16_t>(0); }
+
+    /// Make @p indices the redundant_streams list, behind the formats held,
+    /// and place redundant_offset there.
+    /// @return false when not all of them fit (those that fit are kept)
+    auto set_redundant_streams(std::span<uint16_t const> const indices) noexcept -> bool
+    {
+        clear_redundant_streams();
+        place_redundant_offset();
+        return std::ranges::all_of(indices, [this](uint16_t const index) { return push_redundant_stream(index); });
+    }
+
+    /// Append a stream_format entry, moving the redundant_streams list behind it.
+    /// Updates number_of_formats on success.
+    /// @param format Stream format identifier (Clause 7.3.2)
+    /// @return true on success, false with no room for it
+    [[nodiscard]] auto push_stream_format(Eui64 format) noexcept -> bool
+    {
+        if (!room_for_another_format()) {
+            return false;
+        }
+        auto const redundant = used_redundant_streams();
+        append_format(format);
+        (void)set_redundant_streams(redundant);
+        return true;
+    }
+
+    /// Reset stream_formats to empty, the redundant_streams list kept behind
+    /// them. Backing storage is not zeroed.
+    void clear_stream_formats() noexcept
+    {
+        auto const redundant = used_redundant_streams();
+        number_of_formats = static_cast<uint16_t>(0);
+        (void)set_redundant_streams(redundant);
+    }
+
+  private:
+    /// One more format and the redundant_streams list held fit behind the fixed fields.
+    [[nodiscard]] constexpr auto room_for_another_format() const noexcept -> bool
+    {
+        size_t const n = number_of_formats.get();
+        return n < MAX_STREAM_FORMATS && ((n + 1) * sizeof(Eui64)) + (held_redundant_count() * sizeof(doublet_t)) <= TRAILER_OCTETS;
+    }
+
+    /// @p format as format number_of_formats, counted.
+    constexpr void append_format(Eui64 const& format) noexcept
+    {
+        size_t const n = number_of_formats.get();
+        stream_formats[n] = format;
+        number_of_formats = static_cast<uint16_t>(n + 1);
+    }
+
+    /// Entry @p i of the redundant_streams list: its octets in this struct, behind the formats held.
+    [[nodiscard]] constexpr auto redundant_entry(size_t const i) const noexcept -> octet_range_t
+    {
+        return octet_range_t{
+            .start = LENGTH + (held_format_count() * sizeof(Eui64)) + (i * sizeof(doublet_t)), .length = sizeof(doublet_t)};
+    }
 };
 
 static_assert(offsetof(DescriptorStream, descriptor_type) == 0);
@@ -940,6 +1036,25 @@ inline void load_stream_tail(DescriptorStream& d, std::span<uint8_t const> const
     d.number_of_formats = static_cast<uint16_t>(formats.held());
 }
 
+/// The redundant_streams list of @p wire, read from where its redundant_offset
+/// says it is, behind the formats @p d holds. None when it does not lie
+/// inside @p wire; at most what @p d has room for.
+inline void load_redundant_streams(DescriptorStream& d, std::span<uint8_t const> const wire) noexcept
+{
+    size_t const offset = d.redundant_offset.get();
+    size_t const count =
+        std::min(static_cast<size_t>(d.number_of_redundant_streams.get()), DescriptorStream::MAX_REDUNDANT_STREAMS);
+    d.clear_redundant_streams();
+    if (count == 0 || offset < DescriptorStream::LENGTH || offset + (count * sizeof(doublet_t)) > wire.size()) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        doublet_t index{};
+        span_load(index, wire.subspan(offset + (i * sizeof(doublet_t)), sizeof(doublet_t)));
+        (void)d.push_redundant_stream(index.get());
+    }
+}
+
 }  // namespace detail
 
 /// The formats of the received STREAM descriptor @p wire, by its
@@ -982,8 +1097,9 @@ inline void load_stream_tail(DescriptorStream& d, std::span<uint8_t const> const
 /// received_stream_formats()), and the fields a sender does not have are zero.
 /// The result has formats_offset = LENGTH and its formats in stream_formats,
 /// so used_stream_formats() is right for it. redundant_offset is kept as
-/// received: it counts octets of the received descriptor, and the list it
-/// points at is not held here.
+/// received: it counts octets of the received descriptor. The list it points
+/// at is held behind the formats (used_redundant_streams()), when it lies
+/// inside @p wire.
 ///
 /// DescriptorStream holds MAX_STREAM_FORMATS formats, the most a 2021
 /// descriptor carries. A 2013 descriptor may carry one more: the result then
@@ -1000,6 +1116,7 @@ inline void load_stream_tail(DescriptorStream& d, std::span<uint8_t const> const
     }
     auto d = detail::load_stream_head(wire);
     detail::load_stream_tail(d, wire, *formats);
+    detail::load_redundant_streams(d, wire);
     return d;
 }
 
