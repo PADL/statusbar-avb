@@ -540,10 +540,12 @@ class MsrpHandler
     /// VLAN), is re-declared (the old value leaves first) and is reported to
     /// on_domain_adopted. Off by default: IEEE 802.1Q keeps our own.
     void set_adopt_domain(bool const on) noexcept { adopt_domain_ = on; }
+    [[nodiscard]] auto adopts_domain() const noexcept -> bool { return adopt_domain_; }
 
     /// Milan v1.3 4.2.7.2.2 instant leave for every Registrar of this port
     /// (see MsrpParticipant::set_instant_leave).
     void set_instant_leave(bool const on) noexcept { participant_.set_instant_leave(on); }
+    [[nodiscard]] auto instant_leave() const noexcept -> bool { return participant_.instant_leave(); }
 
     /// The MRP timer durations of this port from here on: IEEE 802.1Q Table
     /// 10-7's (statusbar::srp::mrp::TimerConfig{}) or a profile's, such as

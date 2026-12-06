@@ -718,11 +718,14 @@ TEST(avb_entity_kit_profile, mvu_binding_is_advertised_when_bind_stream_is_answe
     // Milan v1.3 5.4.4.6: the flag says the commands are implemented. They
     // are under the Milan profile, whatever the configuration leaves out,
     // and are not under IEEE 1722.1 connection management, whatever it claims.
+    // REDUNDANCY likewise follows the redundant streams the entity runs (none
+    // here); a flag the kit does not decide passes through.
     auto claimed = make_config(2, "classic", true);
-    claimed.milan_features_flags = atdecc::MVU_FEATURE_MVU_BINDING | atdecc::MVU_FEATURE_REDUNDANCY;
+    claimed.milan_features_flags =
+        atdecc::MVU_FEATURE_MVU_BINDING | atdecc::MVU_FEATURE_REDUNDANCY | atdecc::MVU_FEATURE_TALKER_SIGNAL_PRESENCE;
     KitUnderTest classic{claimed};
     EXPECT_FALSE(classic->host().components().acmp_is_milan());
-    EXPECT_EQ(milan_info_of(classic)->features_flags, atdecc::MVU_FEATURE_REDUNDANCY);
+    EXPECT_EQ(milan_info_of(classic)->features_flags, atdecc::MVU_FEATURE_TALKER_SIGNAL_PRESENCE);
 
     KitUnderTest milan{make_config(2, "", true)};
     EXPECT_TRUE(milan->host().components().acmp_is_milan());

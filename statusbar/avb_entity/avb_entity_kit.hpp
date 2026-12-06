@@ -71,6 +71,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace statusbar::avb_entity {
@@ -134,34 +135,23 @@ class AvbEntityKit
     /// second one would restart the probe sequence the first began (five
     /// PROBEs for four). A Link Down, or stop(), ends the link-up state, so a
     /// genuine bounce and the Link Up after a restart both go through.
-    void on_link_up(TimePoint time)
-    {
-        // MAAP first, the host after: the host's Link Up starts ADP, held
-        // while the block is being probed (a first acquisition, or a bounce
-        // re-probing the range held), its TMR_DELAY running meanwhile. The
-        // first ENTITY_AVAILABLE goes out once the addresses are defended,
-        // from the acquirer's ready callback, so no listener probes a talker
-        // whose destination address is not yet its own. A repeat (the link
-        // already up) reaches neither MAAP nor the hold.
-        if (!link_up_) {
-            maap_.port_operational(time);
-        }
-        link_up_ = true;
-        count_link(true);
-        host_.hold_adp(!maap_.ready());
-        host_.on_link_up(time);
-    }
-    void on_link_down(TimePoint time)
-    {
-        link_up_ = false;
-        count_link(false);
-        host_.on_link_down(time);
-    }
+    ///
+    /// Each takes the AVB interface the event is of (config.further_interfaces: 1 and on); the forms without one
+    /// are interface 0's. The MAAP acquirer and the AVB_INTERFACE counters follow interface 0's link.
+    void on_link_up(uint16_t avb_interface, TimePoint time);
+    void on_link_down(uint16_t avb_interface, TimePoint time);
+    void on_link_up(TimePoint const time) { on_link_up(0, time); }
+    void on_link_down(TimePoint const time) { on_link_down(0, time); }
     /// Whether the kit has seen a Link Up since start(), stop() or the last
     /// Link Down: the state on_link_up() tells a repeat from a bounce by.
     [[nodiscard]] auto link_up() const noexcept -> bool { return link_up_; }
-    void on_gptp_announce(TimePoint time, bool has_grandmaster) { host_.on_gptp_announce(time, has_grandmaster); }
-    void on_timeout(TimePoint time) { host_.on_timeout(time); }
+    void on_gptp_announce(uint16_t const avb_interface, TimePoint const time, bool const has_grandmaster)
+    {
+        host_.on_gptp_announce(avb_interface, time, has_grandmaster);
+    }
+    void on_gptp_announce(TimePoint const time, bool const has_grandmaster) { on_gptp_announce(0, time, has_grandmaster); }
+    void on_timeout(uint16_t const avb_interface, TimePoint const time) { host_.on_timeout(avb_interface, time); }
+    void on_timeout(TimePoint const time) { on_timeout(0, time); }
 
     /// How long the loop driving the reactor may wait this cycle: @p max_ms,
     /// or less when a MAAP probe or announce, an MRP timer or the admission
@@ -509,6 +499,28 @@ class AvbEntityKit
     void wire_stream_callbacks();
     /// The MSRP third of wire_stream_callbacks(): advertise, withdraw, and the transmit gate's Listener Ready.
     void wire_srp_callbacks();
+    /// The constructor's first step: the host runs on each of config.further_interfaces too, and each
+    /// stream's ACMP goes by the interface its spec names (route_streams_by_interface). A failure is
+    /// kept for start() to report (check_avb_interfaces).
+    void add_further_interfaces();
+    void route_streams_by_interface();
+    /// start() refuses an entity that could not add its interfaces, or whose model puts a stream on an
+    /// AVB_INTERFACE no network interface is configured for: invalid_argument, said in the log.
+    [[nodiscard]] auto check_avb_interfaces() -> Status;
+    /// The MSRP of the AVB interface talker stream @p index is on (interface 0 for one the kit lacks).
+    [[nodiscard]] auto talker_msrp(uint16_t index) noexcept -> nanoavb::MsrpHandler<>&;
+    [[nodiscard]] auto talker_msrp(uint16_t index) const noexcept -> nanoavb::MsrpHandler<> const&;
+    /// The MSRP of the talker stream whose StreamID is @p stream_id, interface 0's for none of them.
+    [[nodiscard]] auto msrp_of_stream_id(nanoavb::StreamId const& stream_id) noexcept -> nanoavb::MsrpHandler<>&;
+    /// The base of the stream IDs and MAAP of AVB interface @p avb_interface: its NIC's MAC (told,
+    /// else read), else the entity id's high octets.
+    [[nodiscard]] auto stream_base_mac(uint16_t avb_interface) const -> ieee::Eui48;
+    /// Whether the entity runs a redundant pair of streams (Milan v1.3 8.2): on two AVB interfaces,
+    /// a stream of its model names a redundant peer. GET_MILAN_INFO says REDUNDANCY then.
+    [[nodiscard]] auto runs_redundant_streams() const noexcept -> bool;
+    /// What every start puts back on each AVB interface's SRP: the configured Domain, valid stream
+    /// addresses, the VID in force.
+    void restore_srp_state(TimePoint now);
     /// The ACMP third, for whichever ACMP the components run.
     void wire_acmp_callbacks();
     /// Talker stream @p idx's IEEE 1722.1 ACMP connection count to the gate, then admission re-evaluated.
@@ -541,9 +553,9 @@ class AvbEntityKit
     [[nodiscard]] auto milan_input_loss(uint16_t stream_index) const -> StreamInputLoss;
     /// What a sink with the SRP parameters @p srp follows in SRP.
     [[nodiscard]] static auto probed_talker(atdecc::MilanSrpParameters const& srp) noexcept -> nanoavb::TalkerMatch;
-    /// The stream outputs have destination addresses that are theirs to use
-    /// (Milan v1.3 4.3.3.1, 5.5.4.1 step 3).
-    [[nodiscard]] auto talker_addresses_valid() const noexcept -> bool;
+    /// Stream output @p stream_index has a destination address that is its to use (Milan v1.3
+    /// 4.3.3.1, 5.5.4.1 step 3): MAAP has it and the SRP of the stream's interface has seen no conflict.
+    [[nodiscard]] auto talker_addresses_valid(uint16_t stream_index) const noexcept -> bool;
     /// REGISTERING_FAILED for stream output @p stream_index (Milan v1.3 Table 5.23).
     [[nodiscard]] auto talker_registering_failed(uint16_t stream_index) const -> bool;
     /// The entity is locked by a controller other than @p controller.
@@ -753,15 +765,14 @@ class AvbEntityKit
     /// Stream @p spec's held state to the gate; whether it changed (a status line says so).
     [[nodiscard]] auto follow_talker_hold(StreamSpec const& spec) -> bool;
     /// What the status line says of a stream whose held state became @p held.
-    [[nodiscard]] auto talker_hold_words(nanoavb::StreamId const& stream_id, bool held) const -> logging::StrLit;
+    [[nodiscard]] auto talker_hold_words(uint16_t index, nanoavb::StreamId const& stream_id, bool held) const -> logging::StrLit;
     /// About once a second: the file is written again when what it should hold has changed.
     void save_talker_advertises(int64_t now_ns);
     /// What the file should hold now: each stream's parameters as handed to MSRP, or, while a
     /// wait is running for the stream, the line the file already has for it.
     [[nodiscard]] auto talker_advertises_to_keep() const -> SavedTalkerAdvertises;
-    /// What is kept for a stream with the parameters @p info, nullopt for nothing.
-    [[nodiscard]] auto talker_advertise_to_keep(nanoavb::TalkerStreamSrpInfo const& info) const
-        -> std::optional<SavedTalkerAdvertise>;
+    /// What is kept for stream @p spec, nullopt for nothing.
+    [[nodiscard]] auto talker_advertise_to_keep(StreamSpec const& spec) const -> std::optional<SavedTalkerAdvertise>;
     /// @p kept written to the file (when there is a state directory) and remembered as what it holds.
     void write_talker_advertises(SavedTalkerAdvertises const& kept);
     /// One saved clock source to its domain, when the model still lists it and the entity can
@@ -906,6 +917,8 @@ class AvbEntityKit
     /// and the Talker Advertises a changed stream has to wait out.
     void restore_saved_state(TimePoint now);
     void restart_milan_sinks(TimePoint now);
+    /// The gate and the listener log through the control plane's logger.
+    void log_to_control_plane();
     /// The talker's tu follows the grandmaster of this start's Announce handler, none at first.
     void follow_grandmaster();
     /// The host takes the grandmaster from ptp4l, or from the Announces, as gptp_grandmaster_source says.
@@ -998,7 +1011,11 @@ class AvbEntityKit
         uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) const -> bool;
     /// Stream @p index's identity (ACMP), VLAN and priority (the domain in force) into @p info.
     void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
+    /// Hand MSRP of AVB interface @p avb_interface the talker streams on it, once their addresses are final.
+    void advertise_talker_streams(uint16_t avb_interface, TimePoint time);
+    /// The same on each AVB interface whose streams are up (AvbEntityHost::streams_up).
     void advertise_talker_streams(TimePoint time);
+    void withdraw_talker_streams(uint16_t avb_interface, TimePoint time);
     [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
     /// The stream kind of talker stream @p index ("other" when not in the table).
     [[nodiscard]] auto talker_kind_of(uint16_t index) const noexcept -> StreamKind;
@@ -1054,6 +1071,8 @@ class AvbEntityKit
     /// entity_state_dir()'s answer once asked for; unset before.
     std::optional<std::string> entity_state_dir_{};
     bool link_up_{false};
+    /// Why the host could not run on config.further_interfaces (add_further_interfaces); empty when it can.
+    std::error_code interfaces_error_{};
 
     /// CRF-input media-clock recovery: fed by the CRF stream input's
     /// timestamps on the RX/reactor thread; consulted by media_rate() on the

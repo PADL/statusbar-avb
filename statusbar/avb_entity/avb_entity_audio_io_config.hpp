@@ -62,6 +62,19 @@ struct AvbEntityAudioIOConfig
     /// construction free of any call to the system (a test does this).
     std::optional<ieee::Eui48> interface_mac{};
 
+    /// A further AVB interface of the entity (Milan v1.3 8.3.4): its network
+    /// interface, and the MAC a caller may tell as for interface_mac.
+    struct FurtherInterface
+    {
+        std::string name{};
+        std::optional<ieee::Eui48> mac{};
+    };
+    /// The network interfaces of AVB_INTERFACE 1, 2, ... in order; empty for
+    /// an entity on interface_name alone. Each runs its own gPTP, ADP, MVRP and
+    /// MSRP, and carries the streams the model puts on its AVB_INTERFACE. A
+    /// model with a stream on an AVB_INTERFACE beyond these does not start.
+    std::vector<FurtherInterface> further_interfaces{};
+
     /// How the stream frames reach the wire (net::ETHERNET_BACKEND_CHOICES):
     /// "rawnet" (default) is a transmit socket and a receive socket, plain
     /// AF_PACKET, one syscall per frame, on any platform; "mmap" is
@@ -268,11 +281,14 @@ struct AvbEntityAudioIOConfig
     /// Off, the entity is a plain 1722.1 entity and lets every MVU command
     /// pass unanswered (5.4.4.1, Note).
     bool milan{false};
-    /// GET_MILAN_INFO features_flags, Table 5.17 (REDUNDANCY 1,
-    /// TALKER_DYNAMIC_MAPPINGS_WHILE_RUNNING 2, TALKER_SIGNAL_PRESENCE 8).
+    /// GET_MILAN_INFO features_flags, Table 5.17
+    /// (TALKER_DYNAMIC_MAPPINGS_WHILE_RUNNING 2, TALKER_SIGNAL_PRESENCE 8).
     /// None by default: none is implemented. MVU_BINDING (4) is not set
     /// here: the entity sets it under the Milan profile, where it answers
-    /// BIND_STREAM and UNBIND_STREAM, and clears it under any other.
+    /// BIND_STREAM and UNBIND_STREAM, and clears it under any other. Nor is
+    /// REDUNDANCY (1): the entity sets it while it runs a redundant pair of
+    /// streams on two AVB interfaces (further_interfaces), and clears it
+    /// otherwise.
     uint32_t milan_features_flags{0};
     /// The Milan certification the device has passed, as dotted numbers
     /// ("1.2", "1.3.0.0"); "0.0.0.0" for none.

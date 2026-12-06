@@ -948,7 +948,10 @@ stream inputs' sinks; `MILAN_ACMP.md` has how. The MVU_BINDING bit of the
 features_flags says that the first two are implemented, so the entity
 states it by itself: set under the Milan profile, clear under any other,
 whatever `milan.features_flags` gives. A Milan model held to the classic
-profile has no sink to bind, and answers the three NOT_IMPLEMENTED.
+profile has no sink to bind, and answers the three NOT_IMPLEMENTED. The
+REDUNDANCY bit is the entity's to state too: set while it runs a redundant
+pair of streams (Milan v1.3 Section 8) on two AVB interfaces, clear
+otherwise.
 
 SET_MEDIA_CLOCK_REFERENCE_INFO and GET_MEDIA_CLOCK_REFERENCE_INFO
 (5.4.4.4, 5.4.4.5), required of every PAAD-AE, keep each CLOCK_DOMAIN's

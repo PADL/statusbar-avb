@@ -38,11 +38,15 @@ namespace statusbar::avb_entity {
 /// bits. MAC-based — NOT entity_id-based — so two entities whose ids share
 /// their high 48 bits still get distinct stream_ids (identical stream_ids
 /// are indistinguishable to a listener's RX demux and MSRP reservations).
-[[nodiscard]] inline auto stream_id_for(ieee::Eui48 const& base_mac, uint16_t const index) -> ieee::Eui64
+/// A stream on AVB_INTERFACE @p avb_interface has it in the seventh octet (0
+/// for interface 0): two interfaces whose MACs could not be read, both
+/// falling back on the entity id, still name their streams apart.
+[[nodiscard]] inline auto stream_id_for(ieee::Eui48 const& base_mac, uint16_t const index, uint16_t const avb_interface = 0)
+    -> ieee::Eui64
 {
     ieee::Eui64 sid{};
     span_copy(sid.span().first(6), make_const_span(base_mac).first(6));
-    sid.span()[6] = 0;
+    sid.span()[6] = static_cast<uint8_t>(avb_interface & 0xFFU);
     sid.span()[7] = static_cast<uint8_t>(index & 0xFFU);
     return sid;
 }

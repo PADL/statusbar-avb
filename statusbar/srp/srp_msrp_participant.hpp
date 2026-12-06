@@ -357,6 +357,7 @@ class MsrpParticipantT
     /// to MT instead of waiting out the leavetimer. Off by default (IEEE
     /// 802.1Q-2022 Table 10-4 as written).
     void set_instant_leave(bool const on) noexcept { instant_leave_ = on; }
+    [[nodiscard]] auto instant_leave() const noexcept -> bool { return instant_leave_; }
 
     /// Other MRP timer durations from here on (a profile's, such as Milan
     /// v1.3 Table 4.3): each timer takes its new duration when it is next
