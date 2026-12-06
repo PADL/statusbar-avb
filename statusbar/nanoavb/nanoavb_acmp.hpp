@@ -12,9 +12,11 @@
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/tsn/tsn.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -214,7 +216,7 @@ class NanoAvbAcmpTalker
 
     /// The CONNECT_TX_COMMANDs held at once; one more is answered
     /// TALKER_DEST_MAC_FAIL at once.
-    static constexpr size_t MAX_HELD_CONNECTS = 16;
+    static constexpr size_t MAX_HELD_CONNECTS = std::max<size_t>(16, statusbar::srp::MAX_ENTITY_STREAMS);
 
     /// Install the address check. A CONNECT_TX_COMMAND for a stream whose
     /// address is not ready is held, unanswered, instead of answered with an
@@ -354,7 +356,7 @@ class NanoAvbAcmpListener
     /// How often tick() starts a fast-connect attempt at most; the
     /// disconnected goals take turns.
     static constexpr auto FAST_CONNECT_RETRY = std::chrono::seconds{2};
-    static constexpr size_t MAX_FAST_CONNECT_GOALS = 16;
+    static constexpr size_t MAX_FAST_CONNECT_GOALS = std::max<size_t>(16, statusbar::srp::MAX_ENTITY_STREAMS);
 
     /// Fast connect, the Fast Connect mode of IEEE 1722.1-2013 (IEEE
     /// 1722.1-2021 keeps its FAST_CONNECT flag only as a reserved bit, Table

@@ -54,6 +54,7 @@
 #include "statusbar/nanoavb/nanoavb_aem_entity_handler.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
+#include "statusbar/srp/srp_capacity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1624,7 +1625,7 @@ class DescriptorStorageHandler : public AemEntityHandler
     static constexpr size_t STREAM_CURRENT_FORMAT_FIELD = offsetof(atdecc::aem::DescriptorStream, current_format);
     static constexpr size_t STREAM_FORMATS_OFFSET_FIELD = offsetof(atdecc::aem::DescriptorStream, formats_offset);
     static constexpr size_t STREAM_NUMBER_OF_FORMATS_FIELD = offsetof(atdecc::aem::DescriptorStream, number_of_formats);
-    static constexpr size_t MAX_STREAM_STATES = 16;
+    static constexpr size_t MAX_STREAM_STATES = std::max<size_t>(16, 2 * statusbar::srp::MAX_ENTITY_STREAMS);  // inputs and outputs
 
     /// Runtime state for one STREAM_INPUT/OUTPUT descriptor.
     struct StreamRuntimeState

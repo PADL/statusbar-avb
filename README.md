@@ -211,6 +211,15 @@ clang-tidy, coverage, fuzzing) live in statusbar-core only, under
 `../core/cmake/` in a sibling layout; `local-build.sh` falls back to the
 installed core-dev copy in `/usr/local/lib/cmake/statusbar-core/`.
 
+`-DSTATUSBAR_MAX_ENTITY_STREAMS=<n>` sets how many streams per direction
+an entity may have: 34 by default, room for 16 redundant pairs and a CRF
+pair (Milan v1.3 8.2). The stream tables of srp, nanoavb and avb_entity
+are sized from it (`statusbar/srp/srp_capacity.hpp`); 34 costs about
+260 KB more than 8 for an entity with inputs. The value travels in a
+generated header installed with the package, so a program built against
+it uses the same one. An application that compiles the sources itself
+without that header, as the Zephyr examples do, gets 8.
+
 Two kinds of test are kept apart. Unit tests test logic: they open no
 socket and wait for nothing. Functional tests use real sockets and a real
 kernel and build into a binary of their own,

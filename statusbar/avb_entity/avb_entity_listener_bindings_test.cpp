@@ -10,6 +10,7 @@
 
 #include "statusbar/test/test.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -161,12 +162,19 @@ TEST(listener_bindings, a_line_must_be_of_its_files_version)
 
 TEST(listener_bindings, more_bindings_than_the_ieee_listener_has_goals_is_refused_for_it_only)
 {
+    // More bindings than the IEEE listener has fast-connect goals, as many as a Milan file holds. The two capacities
+    // follow the entity's stream count (srp_capacity.hpp), and where they are the same there is no such file.
+    constexpr size_t goals = ListenerBindings{}.capacity();
+    constexpr size_t count = std::min(goals + 4, SavedListenerBindings{}.capacity());
+    if constexpr (count <= goals) {
+        SKIP("a Milan file holds no more bindings than the IEEE listener has goals");
+    }
     SavedListenerBindings bindings{};
-    for (uint16_t sink = 0; sink < 20; ++sink) {
+    for (uint16_t sink = 0; sink < count; ++sink) {
         bindings.push_back(milan_binding(sink, 0xAB, 0, 0xCD, false));
     }
     auto const text = serialize_milan_listener_bindings({bindings.data(), bindings.size()});
-    EXPECT_EQ(parse_saved_listener_bindings(text)->size(), size_t{20});
+    EXPECT_EQ(parse_saved_listener_bindings(text)->size(), count);
     EXPECT_TRUE(!parse_listener_bindings(text).has_value());
 }
 

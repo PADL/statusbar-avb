@@ -1,3 +1,21 @@
+# How many streams per direction an entity may have (srp/srp_capacity.hpp): 34
+# has room for 16 redundant pairs and a CRF pair (Milan v1.3 8.2). The value
+# reaches every target and every program built against the package through a
+# generated header, avb's own generated include root beside the source root
+# (statusbar_generated_includes), installed beside the other headers.
+set(STATUSBAR_MAX_ENTITY_STREAMS
+    34
+    CACHE STRING "Streams per direction an entity may have")
+set(STATUSBAR_GENERATED_INCLUDE_DIR ${PROJECT_BINARY_DIR}/generated)
+configure_file(
+  srp/srp_capacity_config.hpp.in
+  ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/srp/srp_capacity_config.hpp
+  @ONLY)
+install(
+  FILES ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/srp/srp_capacity_config.hpp
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/statusbar/srp
+  COMPONENT devel)
+
 # Package INTERFACE library, include path and the global accumulation properties
 # (statusbar_package_module_init in cmake/module.cmake).
 statusbar_package_module_init()

@@ -33,6 +33,7 @@
 #include "statusbar/avtp/avtp_types.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
+#include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <cstddef>
@@ -150,8 +151,9 @@ struct StreamSpec
 
 /// Upper bound on streams per direction the data plane composes. The blob may
 /// declare more (the spec allows 65535); deriving specs from such a blob is an
-/// error rather than a silent truncation.
-inline constexpr size_t MAX_ENTITY_STREAMS = 8;
+/// error rather than a silent truncation. The build sets it (see
+/// srp_capacity.hpp).
+inline constexpr size_t MAX_ENTITY_STREAMS = srp::MAX_ENTITY_STREAMS;
 
 using StreamSpecs = sg14::inplace_vector<StreamSpec, MAX_ENTITY_STREAMS>;
 

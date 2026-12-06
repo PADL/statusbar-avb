@@ -14,9 +14,11 @@
 #include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/nanoavb/nanoavb_aem_blob_writer.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_descriptor_storage_handler.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_entity_handler.hpp"
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
+#include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
@@ -2896,6 +2898,44 @@ TEST(configuration, a_set_refused_for_a_lock_answers_the_configuration_in_force)
 //
 // Test Runner
 //
+// The runtime stream state (a SET_STREAM_FORMAT's format, a STOP_STREAMING) has room for every STREAM_INPUT and
+// STREAM_OUTPUT an entity may have (srp_capacity.hpp): each of them takes a SET_STREAM_FORMAT.
+TEST(descriptor_storage_handler, every_stream_of_a_full_entity_takes_a_stream_format)
+{
+    constexpr uint64_t AAF_48K_2CH = 0x0205021800806000ULL;
+    AemBlobWriter writer;
+    for (uint16_t type : {DESCRIPTOR_STREAM_INPUT, DESCRIPTOR_STREAM_OUTPUT}) {
+        for (uint16_t i = 0; i < statusbar::srp::MAX_ENTITY_STREAMS; ++i) {
+            DescriptorStream d{.descriptor_type = type, .descriptor_index = i};
+            d.current_format = ieee::Eui64{}.from_uint64(AAF_48K_2CH);
+            (void)d.push_stream_format(d.current_format);
+            auto const octets = make_const_span(d).first(d.wire_size());
+            writer.add(0, type, i, std::vector<uint8_t>(octets.begin(), octets.end()));
+        }
+    }
+    auto const blob = writer.write();  // the storage reads it in place
+    auto const storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage.has_value());
+    if (!storage) {
+        return;
+    }
+    DescriptorStorageHandler handler{*storage};
+    std::array<uint8_t, 8> format{};
+    span_store(std::span<uint8_t>{format}, ieee::Eui64{}.from_uint64(AAF_48K_2CH));
+    size_t taken = 0;
+    for (uint16_t type : {DESCRIPTOR_STREAM_INPUT, DESCRIPTOR_STREAM_OUTPUT}) {
+        for (uint16_t i = 0; i < statusbar::srp::MAX_ENTITY_STREAMS; ++i) {
+            DescriptorId const id{
+                .ref = DescriptorRef{.configuration_index = 0, .descriptor_type = type, .descriptor_index = i}, .symbol = 0};
+            taken +=
+                handler.on_set_descriptor_value(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, id, format) == atdecc::AEM_STATUS_SUCCESS
+                ? 1
+                : 0;
+        }
+    }
+    EXPECT_EQ(taken, 2 * statusbar::srp::MAX_ENTITY_STREAMS);
+}
+
 int statusbar_nanoavb_nanoavb_aem_entity_model_test(int argc, char** argv)
 {
     (void)argc;

@@ -20,8 +20,10 @@
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/status/status.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -46,7 +48,7 @@ class NanoAvbMilanAcmpTalker
 {
   public:
     using TimePoint = sm::TimePoint;
-    static constexpr size_t MAX_STREAMS = 32;
+    static constexpr size_t MAX_STREAMS = std::max<size_t>(32, statusbar::srp::MAX_ENTITY_STREAMS);
 
     explicit NanoAvbMilanAcmpTalker(Eui64 entity_id, AcmpTalkerCallbacks callbacks = {}, size_t max_streams = 16);
 
@@ -143,7 +145,7 @@ class NanoAvbMilanAcmpListener
 {
   public:
     using TimePoint = sm::TimePoint;
-    static constexpr size_t MAX_STREAMS = 32;
+    static constexpr size_t MAX_STREAMS = std::max<size_t>(32, statusbar::srp::MAX_ENTITY_STREAMS);
     using Bindings = statusbar::sg14::inplace_vector<atdecc::MilanBinding, MAX_STREAMS>;
 
     explicit NanoAvbMilanAcmpListener(Eui64 entity_id, AcmpListenerCallbacks callbacks = {}, size_t max_streams = 16);

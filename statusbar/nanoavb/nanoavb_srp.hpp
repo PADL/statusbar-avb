@@ -11,6 +11,7 @@
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/srp/srp_msrp_participant.hpp"
 #include "statusbar/srp/srp_mvrp_participant.hpp"
 #include "statusbar/status/status.hpp"
@@ -434,7 +435,7 @@ struct MsrpCallbacks
 //
 /// MsrpHandler - skeleton class for MSRP stream reservation
 /// @tparam MaxStreams Compile-time capacity for talker/listener stream tracking
-template <size_t MaxStreams = 32>
+template <size_t MaxStreams = std::max<size_t>(32, statusbar::srp::MAX_ENTITY_STREAMS)>
 class MsrpHandler
 {
   public:

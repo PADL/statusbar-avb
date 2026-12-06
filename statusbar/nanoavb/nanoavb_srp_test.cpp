@@ -3,7 +3,10 @@
 
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/nanoavb/nanoavb.hpp"
+#include "statusbar/nanoavb/nanoavb_acmp.hpp"
+#include "statusbar/nanoavb/nanoavb_milan_acmp.hpp"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/srp/srp_msrp_carried_test_support.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/tsn/tsn.hpp"
@@ -216,6 +219,38 @@ TEST(nanoavb_srp_msrp, talker_advertise)
     EXPECT_TRUE(stored != nullptr);
     EXPECT_EQ(stored->state, TalkerReservationState::Advertising);
     EXPECT_EQ(stored->max_frame_size, 128);
+}
+
+// An entity's MSRP handler, made with the default configuration, takes a Talker Advertise for each of the entity's
+// streams (srp_capacity.hpp: 34 by default, room for 16 redundant pairs and a CRF pair).
+TEST(nanoavb_srp_msrp, the_default_handler_takes_every_stream_of_an_entity)
+{
+    MsrpHandler<> handler{statusbar::srp::msrp::MsrpConfig{}};
+    size_t taken = 0;
+    for (size_t i = 0; i < statusbar::srp::MAX_ENTITY_STREAMS; ++i) {
+        TalkerStreamSrpInfo info;
+        info.stream_id.set_system_address(Eui48{0x00, 0x01, 0x02, 0x03, 0x04, 0x05});
+        info.stream_id.set_unique_id(static_cast<uint16_t>(i));
+        info.max_frame_size = 128;
+        info.max_interval_frames = 1;
+        taken += handler.talker_advertise(info, TimePoint{std::chrono::seconds{1}}).has_value() ? 1 : 0;
+    }
+    EXPECT_EQ(taken, statusbar::srp::MAX_ENTITY_STREAMS);
+    EXPECT_EQ(handler.talker_streams().size(), statusbar::srp::MAX_ENTITY_STREAMS);
+}
+
+// Every table sized by the entity's stream count has room for it: the caps are 2016's or the stream count's.
+TEST(nanoavb_srp_msrp, the_tables_follow_the_entitys_stream_count)
+{
+    constexpr size_t streams = statusbar::srp::MAX_ENTITY_STREAMS;
+    EXPECT_TRUE(statusbar::srp::msrp::DefaultMsrpLimits::max_talker_advertise >= streams + 16);
+    EXPECT_TRUE(statusbar::srp::msrp::DefaultMsrpLimits::max_listeners >= streams + 16);
+    EXPECT_TRUE(statusbar::srp::msrp::MsrpConfig{}.max_talker_advertise >= streams + 8);
+    EXPECT_TRUE(statusbar::srp::msrp::MsrpConfig{}.max_listeners >= streams + 8);
+    EXPECT_TRUE(NanoAvbAcmpTalker::MAX_HELD_CONNECTS >= streams);
+    EXPECT_TRUE(NanoAvbAcmpListener::MAX_FAST_CONNECT_GOALS >= streams);
+    EXPECT_TRUE(NanoAvbMilanAcmpTalker::MAX_STREAMS >= streams);
+    EXPECT_TRUE(NanoAvbMilanAcmpListener::MAX_STREAMS >= streams);
 }
 
 TEST(nanoavb_srp_msrp, talker_withdraw)

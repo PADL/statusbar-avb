@@ -412,4 +412,16 @@ TEST(stream_spec_redundancy, check_redundant_pairs_takes_a_table_without_pairs)
     EXPECT_TRUE(check_redundant_pairs(specs).has_value());
 }
 
+// The stream table holds MAX_ENTITY_STREAMS streams, the build's STATUSBAR_MAX_ENTITY_STREAMS (srp_capacity.hpp);
+// a model with more is refused, not cut short.
+TEST(stream_spec_capacity, a_table_of_max_entity_streams_loads_and_one_more_is_refused)
+{
+    std::vector<Output> outputs(MAX_ENTITY_STREAMS);
+    auto const full = talker_specs_of(1, outputs);
+    EXPECT_TRUE(full.has_value() && full->size() == MAX_ENTITY_STREAMS);
+    outputs.emplace_back();
+    auto const over = talker_specs_of(1, outputs);
+    EXPECT_TRUE(!over.has_value() && over.error() == std::make_error_code(std::errc::result_out_of_range));
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_stream_spec_test)

@@ -41,6 +41,7 @@
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
+#include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/srp/srp_mrp_attribute.hpp"
 #include "statusbar/srp/srp_mrp_participant.hpp"
 #include "statusbar/srp/srp_msrp.hpp"
@@ -61,12 +62,13 @@ namespace statusbar::srp::msrp {
 /// it as the Limits template parameter.
 struct DefaultMsrpLimits
 {
-    static constexpr size_t max_talker_advertise = 32;
+    // 32, or an entity's streams and 16 peer records more (srp_capacity.hpp).
+    static constexpr size_t max_talker_advertise = std::max<size_t>(32, MAX_ENTITY_STREAMS + 16);
     static constexpr size_t max_talker_failed = 16;
-    static constexpr size_t max_listeners = 32;
+    static constexpr size_t max_listeners = std::max<size_t>(32, MAX_ENTITY_STREAMS + 16);
     static constexpr size_t max_domains = 8;
     static constexpr size_t max_observers = 16;
-    static constexpr size_t max_interesting_stream_ids = 32;
+    static constexpr size_t max_interesting_stream_ids = std::max<size_t>(32, MAX_ENTITY_STREAMS + 16);
 };
 
 /// Back-compat alias.
@@ -160,7 +162,7 @@ struct MsrpConfig
     /// When pruning is enabled, peer records cannot exceed
     /// max_interesting_stream_ids, so a safe lower bound is
     /// (max_local_talker_streams + max_interesting_stream_ids).
-    size_t max_talker_advertise = 16;
+    size_t max_talker_advertise = std::max<size_t>(16, MAX_ENTITY_STREAMS + 8);  // the entity's streams and peers
 
     /// Maximum TalkerFailed records. Almost always peer-observed —
     /// a bridge or upstream endpoint reporting a reservation failure
@@ -178,7 +180,7 @@ struct MsrpConfig
     ///     begin transmitting media frames per IEEE 802.1Q-2014
     ///     Clause 35. See MsrpParticipant::listener_permits_transmit.
     ///   - Mixed: sum of the above.
-    size_t max_listeners = 16;
+    size_t max_listeners = std::max<size_t>(16, MAX_ENTITY_STREAMS + 8);  // the entity's streams and peers
 
     /// Maximum Domain records. Typically 2 (SR Class A + B).
     size_t max_domains = 2;
@@ -190,7 +192,7 @@ struct MsrpConfig
     /// Must be <= max_talker_advertise so the pruning set cannot grow
     /// larger than the storage that would hold the matching peer
     /// records.
-    size_t max_interesting_stream_ids = 16;
+    size_t max_interesting_stream_ids = std::max<size_t>(16, MAX_ENTITY_STREAMS + 8);
 
     /// The MRP timer durations of this port (IEEE 802.1Q Table 10-7 by
     /// default; see also MsrpParticipant::set_mrp_timers).
