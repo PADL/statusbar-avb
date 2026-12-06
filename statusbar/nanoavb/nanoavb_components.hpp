@@ -26,6 +26,7 @@
 #include "statusbar/net/net_rawnet.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <array>
@@ -389,6 +390,25 @@ class AtdeccNetHandler : public net::Pollable
     /// handler made after it has attached since.
     void set_milan_acmp(NanoAvbMilanAcmpTalker* talker, NanoAvbMilanAcmpListener* listener);
 
+    /// The Milan pair another handler of the entity runs (set_milan_acmp), to
+    /// dispatch ACMP to as well: the handler of a further AVB interface hands
+    /// it the commands for that interface's streams, and attaches nothing.
+    void share_milan_acmp(NanoAvbMilanAcmpTalker* const talker, NanoAvbMilanAcmpListener* const listener) noexcept
+    {
+        milan_talker_ = talker;
+        milan_listener_ = listener;
+    }
+
+    /// Says whether an ACMP PDU received here is this handler's to dispatch
+    /// (NanoAvbComponents::acmp_received_on). Without one, every PDU is.
+    using AcmpFilterFn = statusbar::sg14::inplace_function<bool(atdecc::AcmpCommandResponse const&), 32>;
+    void set_acmp_filter(AcmpFilterFn filter) noexcept { acmp_filter_ = std::move(filter); }
+
+    /// Sends an ACMP PDU of the Milan pair out of the interface of its stream
+    /// (NanoAvbComponents::send_acmp). Without one, out of this handler.
+    using AcmpRouteFn = statusbar::sg14::inplace_function<bool(atdecc::AcmpCommandResponse const&), 32>;
+    void set_acmp_router(AcmpRouteFn router) noexcept { acmp_router_ = std::move(router); }
+
     /// The entity's own controller side: @p on_aecp is offered each AECP PDU first and
     /// returns whether it handled it (an AEM response to this entity as a controller),
     /// which then goes no further; @p on_tick runs with the protocols. Unset: nothing.
@@ -401,9 +421,9 @@ class AtdeccNetHandler : public net::Pollable
 
     /// The AVB interface this handler serves (0, the default). AECP is
     /// answered on each, out of the interface it came in on
-    /// (AemCommandHandler::process_packet). ACMP stays with interface 0's
-    /// handler until commands are routed by stream, and that handler alone
-    /// ticks the ACMP and AEM machines.
+    /// (AemCommandHandler::process_packet); ACMP is dispatched where its
+    /// filter says (set_acmp_filter). Interface 0's handler alone ticks the
+    /// ACMP and AEM machines.
     void set_avb_interface(uint16_t const avb_interface) noexcept { avb_interface_ = avb_interface; }
 
     ~AtdeccNetHandler() override;
@@ -447,6 +467,8 @@ class AtdeccNetHandler : public net::Pollable
     /// What an ADP message means for the listener side and the registered controllers.
     void note_adp(atdecc::AdpDu const& adp, sm::TimePoint now);
     void dispatch_ieee_acmp(atdecc::AcmpCommandResponse const& pdu, sm::TimePoint now);
+    /// A received ACMP PDU, to the pair that runs, when the filter says it is this handler's.
+    void dispatch_acmp_pdu(atdecc::AcmpCommandResponse const& pdu, sm::TimePoint now);
     void dispatch_milan_acmp(atdecc::AcmpCommandResponse const& pdu, sm::TimePoint now);
     /// What ADP discovery holds of @p talker: its last ENTITY_AVAILABLE while
     /// it is still good, for a Milan sink a controller binds to it.
@@ -461,6 +483,8 @@ class AtdeccNetHandler : public net::Pollable
     void notify_stream_input_changes();
     /// Send an ACMP PDU to the ACMP multicast address, in the 56-octet form.
     auto send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool;
+    /// Send an ACMP PDU of the Milan pair: through the router, else out of this handler.
+    auto route_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool;
     void tick_protocols(sm::TimePoint now);
     /// Tick what the handler that serves commands owns: the controller side, ACMP and AEM.
     void tick_commands(sm::TimePoint now);
@@ -477,6 +501,8 @@ class AtdeccNetHandler : public net::Pollable
     NanoAvbAdpDiscovery* adp_discovery_{nullptr};
     NanoAvbMilanAcmpTalker* milan_talker_{nullptr};      ///< see set_milan_acmp
     NanoAvbMilanAcmpListener* milan_listener_{nullptr};  ///< see set_milan_acmp
+    AcmpFilterFn acmp_filter_{};                         ///< see set_acmp_filter
+    AcmpRouteFn acmp_router_{};                          ///< see set_acmp_router
     ControllerSide controller_side_{};                   ///< see set_controller_side
     uint16_t avb_interface_{0};                          ///< see set_avb_interface
     statusbar::itc::TelemetryCounter<int64_t>* ptp_wake_count_{nullptr};
@@ -803,6 +829,31 @@ struct NanoAvbComponents
     /// False for an interface without a sender, or a send that failed.
     [[nodiscard]] auto send_atdecc(uint16_t avb_interface, Eui48 const& dest, std::span<uint8_t const> pdu) -> bool;
 
+    /// Which AVB interface talker stream (STREAM_OUTPUT) or listener stream
+    /// (STREAM_INPUT) @p stream is on: its avb_interface_index. 0 until set,
+    /// and for a stream past the table.
+    void set_talker_stream_interface(uint16_t stream, uint16_t avb_interface) noexcept;
+    void set_listener_stream_interface(uint16_t stream, uint16_t avb_interface) noexcept;
+    [[nodiscard]] auto talker_stream_interface(uint16_t stream) const noexcept -> uint16_t;
+    [[nodiscard]] auto listener_stream_interface(uint16_t stream) const noexcept -> uint16_t;
+
+    /// Whether ACMP PDU @p pdu, received on AVB interface @p avb_interface, is
+    /// that interface's to dispatch (Milan v1.3 8.3.2.5: a command is accepted
+    /// on the interface of the stream it is for). A command to one of our
+    /// talker streams, a command to one of our listener streams, and a
+    /// talker's response to one of them are its stream's interface's; ACMP
+    /// addressed to none of ours is interface 0's.
+    [[nodiscard]] auto acmp_received_on(atdecc::AcmpCommandResponse const& pdu, uint16_t avb_interface) const noexcept -> bool;
+
+    /// The AVB interface ACMP PDU @p pdu, which this entity sends, goes out of:
+    /// its talker stream's for a talker's response, its listener stream's for
+    /// the commands and responses of a listener.
+    [[nodiscard]] auto acmp_interface_for(atdecc::AcmpCommandResponse const& pdu) const noexcept -> uint16_t;
+
+    /// Send @p pdu to the ACMP multicast address, in the 56-octet Layer 2 form,
+    /// out of acmp_interface_for(@p pdu).
+    [[nodiscard]] auto send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool;
+
     /// The ADP advertiser, MVRP and MSRP of AVB interface @p avb_interface,
     /// below avb_interface_count(): interface 0's are the members above.
     [[nodiscard]] auto adp(uint16_t avb_interface) noexcept -> NanoAvbAdpAdvertiser&;
@@ -861,7 +912,9 @@ struct NanoAvbComponents
     /// The protocols of AVB interfaces 1.., made by add_avb_interface().
     std::array<std::unique_ptr<InterfaceProtocols>, MAX_AVB_INTERFACES - 1> further_{};
     size_t further_count_{0};
-    std::array<AtdeccSendFn, MAX_AVB_INTERFACES> atdecc_senders_{};  ///< see set_atdecc_sender
+    std::array<AtdeccSendFn, MAX_AVB_INTERFACES> atdecc_senders_{};                  ///< see set_atdecc_sender
+    std::array<uint8_t, statusbar::srp::MAX_ENTITY_STREAMS> talker_interfaces_{};    ///< see set_talker_stream_interface
+    std::array<uint8_t, statusbar::srp::MAX_ENTITY_STREAMS> listener_interfaces_{};  ///< see set_listener_stream_interface
 };
 
 //
@@ -1015,6 +1068,8 @@ class NanoAvbNetHandlers
   private:
     /// The ATDECC handler with the discovery database and ACMP wired to it.
     [[nodiscard]] auto make_atdecc_handler() -> std::unique_ptr<AtdeccNetHandler>;
+    /// The ATDECC handler's ACMP: the filter of its interface, and the Milan pair, held or shared.
+    void wire_acmp(AtdeccNetHandler& atdecc);
     void wire_discovery_ageout();
 
     std::string interface_name_;

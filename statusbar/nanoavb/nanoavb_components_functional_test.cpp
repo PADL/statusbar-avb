@@ -1284,14 +1284,19 @@ struct Sent
 struct WiredOnTwoInterfaces
 {
     std::unique_ptr<NanoAvbComponents> components{two_stream_components()};
+    bool milan{false};
     itc::StopToken stop{};
     net::MessageReactor reactor{stop, []() noexcept -> int64_t { return 0; }, 5};
     NanoAvbNetHandlers primary{"no-such-interface-0", *components, 0};
     NanoAvbNetHandlers secondary{"no-such-interface-1", *components, 1};
     std::array<Sent, 2> sent{};
 
-    WiredOnTwoInterfaces()
+    explicit WiredOnTwoInterfaces(bool const run_milan = false)
+        : milan{run_milan}
     {
+        if (milan) {
+            components->use_milan_acmp();
+        }
         EXPECT_TRUE(components->add_avb_interface() == StatusValue<uint16_t>{uint16_t{1}});
         wire(primary, sent[0]);
         wire(secondary, sent[1]);
@@ -1345,8 +1350,8 @@ TEST(nanoavb_two_interfaces, each_interface_advertises_the_entity_out_of_itself)
     EXPECT_TRUE(!wired.sent[0].atdecc.empty() && adp_interface_index(wired.sent[0].atdecc.front()) == 0);
 }
 
-// Milan v1.3 8.3.2.5: an AECP command is answered out of the AVB interface it came in on. ACMP stays with interface
-// 0's handler until commands are routed by stream.
+// Milan v1.3 8.3.2.5: an AECP command is answered out of the AVB interface it came in on, and an ACMP command is taken
+// on the interface of its stream alone (here interface 0's).
 TEST(nanoavb_two_interfaces, an_aecp_command_is_answered_out_of_the_interface_it_came_in_on)
 {
     WiredOnTwoInterfaces wired;
@@ -1495,6 +1500,162 @@ TEST(nanoavb_two_interfaces, interfaces_are_added_up_to_the_most_and_advertise_a
     EXPECT_EQ(early->adp(1).adpdu().valid_time(), early->adp(0).adpdu().valid_time());
     EXPECT_EQ(late->adp(1).adpdu().valid_time(), late->adp(0).adpdu().valid_time());
     EXPECT_NE(two_stream_components()->adp(0).adpdu().valid_time(), late->adp(1).adpdu().valid_time());
+}
+
+namespace {
+
+/// An ACMP @p type for talker stream @p talker_unique_id and listener stream @p listener_unique_id, on the wire.
+auto acmp_frame_for(
+    uint8_t const type,
+    ieee::Eui64 const& talker,
+    uint16_t const talker_unique_id,
+    ieee::Eui64 const& listener,
+    uint16_t const listener_unique_id) -> std::vector<uint8_t>
+{
+    atdecc::AcmpCommandResponse cmd{};
+    cmd.init_command(type);
+    cmd.controller_entity_id = CONTROLLER;
+    cmd.talker_entity_id = talker;
+    cmd.talker_unique_id = talker_unique_id;
+    cmd.listener_entity_id = listener;
+    cmd.listener_unique_id = listener_unique_id;
+    std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
+    auto const wire = atdecc::acmp_serialize_2016(cmd, buf);
+    return {wire.begin(), wire.end()};
+}
+
+constexpr ieee::Eui64 OTHER_LISTENER{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x22};
+
+}  // namespace
+
+// Milan v1.3 8.3.2.5: a command for one of the entity's talker streams is taken on that stream's interface alone and
+// answered out of it.
+TEST(nanoavb_two_interfaces, a_talker_command_is_taken_and_answered_on_its_streams_interface)
+{
+    WiredOnTwoInterfaces wired;
+    auto& talker = wired.components->acmp_talker;
+    (void)talker.configure_stream(0, ieee::Eui64{}, ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x01});
+    (void)talker.configure_stream(1, ieee::Eui64{}, ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x02});
+    wired.components->set_talker_stream_interface(1, 1);
+    auto const get_tx_state = [](uint16_t const stream) {
+        return acmp_frame_for(atdecc::ACMP_MESSAGE_TYPE_GET_TX_STATE_COMMAND, ENTITY, stream, OTHER_LISTENER, 0);
+    };
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, get_tx_state(1));
+    EXPECT_EQ(wired.sent[0].atdecc.size() + wired.sent[1].atdecc.size(), size_t{0});
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, get_tx_state(1));
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{0});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, get_tx_state(0));
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, get_tx_state(0));
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});
+}
+
+// The same for a listener stream: a command to it is taken on its interface, and answered out of it.
+TEST(nanoavb_two_interfaces, a_listener_command_is_taken_and_answered_on_its_streams_interface)
+{
+    WiredOnTwoInterfaces wired;
+    wired.components->set_listener_stream_interface(1, 1);
+    auto const get_rx_state = acmp_frame_for(atdecc::ACMP_MESSAGE_TYPE_GET_RX_STATE_COMMAND, REMOTE_TALKER, 0, ENTITY, 1);
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, get_rx_state);
+    EXPECT_EQ(wired.sent[0].atdecc.size() + wired.sent[1].atdecc.size(), size_t{0});
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, get_rx_state);
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{0});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});
+}
+
+// IEEE 1722.1-2021 8.2.2 on two interfaces: a CONNECT_TX held for its stream's address is answered, when interface 0's
+// handler ticks the talker, out of the stream's interface.
+TEST(nanoavb_two_interfaces, a_held_connect_is_answered_out_of_its_streams_interface)
+{
+    WiredOnTwoInterfaces wired;
+    auto& talker = wired.components->acmp_talker;
+    (void)talker.configure_stream(1, ieee::Eui64{}, ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x02});
+    talker.set_address_ready([](uint16_t /*stream_index*/) { return false; });
+    wired.components->set_talker_stream_interface(1, 1);
+    wired.secondary.atdecc_handler().dispatch_frame(
+        ONE_SECOND_NS, PEER_MAC, acmp_frame_for(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, ENTITY, 1, OTHER_LISTENER, 0));
+    EXPECT_EQ(talker.held_connects(), size_t{1});
+    wired.primary.atdecc_handler().tick(3 * ONE_SECOND_NS);
+    EXPECT_EQ(talker.held_connects(), size_t{0});
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{0});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});  // TALKER_DEST_MAC_FAIL
+}
+
+// ACMP addressed to none of the entity's streams is interface 0's; what the entity sends leaves by its stream's
+// interface: a talker's response by the talker stream's, a listener's command or response by the listener stream's.
+TEST(nanoavb_two_interfaces, acmp_is_routed_by_the_stream_it_names)
+{
+    WiredOnTwoInterfaces wired;
+    auto const& components = *wired.components;
+    wired.components->set_talker_stream_interface(1, 1);
+    wired.components->set_listener_stream_interface(0, 1);
+    atdecc::AcmpCommandResponse pdu{};
+    pdu.init_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
+    pdu.talker_entity_id = REMOTE_TALKER;
+    pdu.listener_entity_id = OTHER_LISTENER;
+    EXPECT_TRUE(components.acmp_received_on(pdu, 0));
+    EXPECT_FALSE(components.acmp_received_on(pdu, 1));
+
+    pdu.listener_entity_id = ENTITY;  // our listener's CONNECT_TX to a talker, and the talker's response
+    pdu.listener_unique_id = 0;
+    EXPECT_EQ(components.acmp_interface_for(pdu), 1);
+    pdu.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+    EXPECT_TRUE(components.acmp_received_on(pdu, 1));
+    EXPECT_FALSE(components.acmp_received_on(pdu, 0));
+
+    pdu.talker_entity_id = ENTITY;  // our talker's response
+    pdu.talker_unique_id = 1;
+    pdu.listener_entity_id = OTHER_LISTENER;
+    EXPECT_EQ(components.acmp_interface_for(pdu), 1);
+    pdu.talker_unique_id = 0;
+    EXPECT_EQ(components.acmp_interface_for(pdu), 0);
+    pdu.set_message_type(atdecc::ACMP_MESSAGE_TYPE_GET_RX_STATE_RESPONSE);  // our listener's response
+    pdu.listener_entity_id = ENTITY;
+    EXPECT_EQ(components.acmp_interface_for(pdu), 1);
+}
+
+// Milan v1.3 8.3.2.5 under Milan connection management: a PROBE_TX for a talker stream on interface 1 is taken there
+// and answered out of it, by the Milan talker interface 0's handler holds the senders of.
+TEST(nanoavb_two_interfaces, a_milan_probe_is_taken_and_answered_on_its_streams_interface)
+{
+    WiredOnTwoInterfaces wired{true};
+    (void)wired.components->configure_talker_stream(1, ieee::Eui64{}, ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x02}, 2);
+    wired.components->set_talker_stream_interface(1, 1);
+    auto const probe = acmp_frame_for(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, ENTITY, 1, OTHER_LISTENER, 0);
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, probe);
+    EXPECT_EQ(wired.sent[0].atdecc.size() + wired.sent[1].atdecc.size(), size_t{0});
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, probe);
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{0});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});
+    if (!wired.sent[1].atdecc.empty()) {  // the Milan talker's answer
+        atdecc::AcmpDu du{};
+        span_load(du, std::span<uint8_t const>{wired.sent[1].atdecc.front()});
+        auto const answer = atdecc::acmp_command_response_from_pdu(du);
+        EXPECT_EQ(answer.message_type(), atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+        EXPECT_EQ(answer.status(), atdecc::ACMP_STATUS_SUCCESS);
+    }
+    EXPECT_EQ(wired.components->acmp_talker.connection_count(1), size_t{0});  // the IEEE talker stays idle
+}
+
+// The Milan listener's sinks follow their talkers' ADP heard on interface 0 until the listener runs per interface: an
+// advertisement heard on interface 1 discovers no bound sink's talker.
+TEST(nanoavb_two_interfaces, a_milan_sink_hears_its_talkers_adp_on_interface_0)
+{
+    WiredOnTwoInterfaces wired{true};
+    auto const& sink = *wired.components->milan_acmp_listener->sink(0);
+    wired.primary.atdecc_handler().dispatch_frame(
+        ONE_SECOND_NS, PEER_MAC, acmp_frame(atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND, REMOTE_TALKER, ENTITY));
+    EXPECT_EQ(sink.discovery_state(), atdecc::MilanDiscoveryState::TkNotDiscovered);
+    atdecc::AdpDu adp{};
+    adp.init_entity_available(REMOTE_TALKER, 5);
+    adp.available_index = 1;
+    std::vector<uint8_t> frame(atdecc::AdpDu::LENGTH);
+    span_store(std::span<uint8_t>{frame}, adp);
+    wired.secondary.atdecc_handler().dispatch_frame(2 * ONE_SECOND_NS, PEER_MAC, frame);
+    EXPECT_EQ(sink.discovery_state(), atdecc::MilanDiscoveryState::TkNotDiscovered);
+    wired.primary.atdecc_handler().dispatch_frame(2 * ONE_SECOND_NS, PEER_MAC, frame);
+    EXPECT_EQ(sink.discovery_state(), atdecc::MilanDiscoveryState::TkDiscovered);
 }
 
 TEST_MAIN(statusbar_nanoavb, nanoavb_components_functional_test)

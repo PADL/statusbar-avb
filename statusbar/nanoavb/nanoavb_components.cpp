@@ -446,15 +446,20 @@ void AtdeccNetHandler::set_milan_acmp(NanoAvbMilanAcmpTalker* const talker, Nano
     milan_talker_ = talker;
     milan_listener_ = listener;
     if (talker != nullptr) {
-        talker->attach_sender(this, [this](atdecc::AcmpCommandResponse const& pdu) { return send_acmp(pdu); });
+        talker->attach_sender(this, [this](atdecc::AcmpCommandResponse const& pdu) { return route_acmp(pdu); });
     }
     if (listener != nullptr) {
         listener->attach_senders(
             this,
-            [this](atdecc::AcmpCommandResponse const& pdu) { return send_acmp(pdu); },
-            [this](atdecc::AcmpCommandResponse const& pdu) { return send_acmp(pdu); });
+            [this](atdecc::AcmpCommandResponse const& pdu) { return route_acmp(pdu); },
+            [this](atdecc::AcmpCommandResponse const& pdu) { return route_acmp(pdu); });
         attach_mvu_stream_inputs();
     }
+}
+
+auto AtdeccNetHandler::route_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
+{
+    return acmp_router_ ? acmp_router_(pdu) : send_acmp(pdu);
 }
 
 auto AtdeccNetHandler::send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
@@ -547,8 +552,8 @@ auto AtdeccNetHandler::listener_connections() const -> size_t
 
 void AtdeccNetHandler::dispatch_frame(int64_t now_ns, ieee::Eui48 const& src_mac, std::span<uint8_t const> payload)
 {
-    if (payload.empty() || (avb_interface_ != 0 && payload[0] == avtp::AvtpSubtype::acmp)) {
-        return;  // ACMP is interface 0's handler's until commands are routed by stream
+    if (payload.empty()) {
+        return;
     }
     // Convert nanoseconds to sm::TimePoint for protocol handlers
     auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
@@ -587,8 +592,9 @@ void AtdeccNetHandler::dispatch_adp(ieee::Eui48 const& src_mac, std::span<uint8_
 void AtdeccNetHandler::note_adp(atdecc::AdpDu const& adp, sm::TimePoint const now)
 {
     // Milan v1.3 5.6.4: each bound sink follows its own talker's ADP, and a
-    // settled sink keeps its stream when the talker departs (5.5.3.6.41).
-    if (milan_listener_ != nullptr) {
+    // settled sink keeps its stream when the talker departs (5.5.3.6.41). The
+    // sinks hear interface 0 until the listener runs per interface.
+    if (milan_listener_ != nullptr && avb_interface_ == 0) {
         milan_listener_->receive_adpdu(adp, now);
     }
     if (!adp.is_entity_departing()) {
@@ -614,7 +620,14 @@ void AtdeccNetHandler::dispatch_acmp(std::span<uint8_t const> const payload, sm:
     }
     atdecc::AcmpDu acmp{};
     span_load(acmp, payload);
-    auto const pdu = atdecc::acmp_command_response_from_pdu(acmp);
+    dispatch_acmp_pdu(atdecc::acmp_command_response_from_pdu(acmp), now);
+}
+
+void AtdeccNetHandler::dispatch_acmp_pdu(atdecc::AcmpCommandResponse const& pdu, sm::TimePoint const now)
+{
+    if (acmp_filter_ && !acmp_filter_(pdu)) {
+        return;  // another interface's (Milan v1.3 8.3.2.5)
+    }
     // One ACMP implementation runs: the choice was made at start-up (NanoAvbComponents::use_milan_acmp).
     if (milan_talker_ != nullptr && milan_listener_ != nullptr) {
         dispatch_milan_acmp(pdu, now);
@@ -780,6 +793,83 @@ auto NanoAvbComponents::add_avb_interface() -> StatusValue<uint16_t>
     return success(index);
 }
 
+namespace {
+
+/// A command to a talker (CONNECT_TX, DISCONNECT_TX, GET_TX_STATE, GET_TX_CONNECTION; Milan's PROBE_TX is a
+/// CONNECT_TX), or a talker's response to one.
+[[nodiscard]] constexpr auto is_talker_message(uint8_t const type) noexcept -> bool
+{
+    return type <= atdecc::ACMP_MESSAGE_TYPE_GET_TX_STATE_RESPONSE || type == atdecc::ACMP_MESSAGE_TYPE_GET_TX_CONNECTION_COMMAND ||
+        type == atdecc::ACMP_MESSAGE_TYPE_GET_TX_CONNECTION_RESPONSE;
+}
+
+/// ACMP's commands have even message types, their responses odd.
+[[nodiscard]] constexpr auto is_command(uint8_t const type) noexcept -> bool
+{
+    return (type & 1U) == 0;
+}
+
+/// The interface @p table names for @p stream, 0 past it.
+[[nodiscard]] auto interface_in(std::span<uint8_t const> const table, uint16_t const stream) noexcept -> uint16_t
+{
+    return stream < table.size() ? table[stream] : uint16_t{0};
+}
+
+}  // namespace
+
+void NanoAvbComponents::set_talker_stream_interface(uint16_t const stream, uint16_t const avb_interface) noexcept
+{
+    if (stream < talker_interfaces_.size()) {
+        talker_interfaces_.at(stream) = static_cast<uint8_t>(avb_interface);
+    }
+}
+
+void NanoAvbComponents::set_listener_stream_interface(uint16_t const stream, uint16_t const avb_interface) noexcept
+{
+    if (stream < listener_interfaces_.size()) {
+        listener_interfaces_.at(stream) = static_cast<uint8_t>(avb_interface);
+    }
+}
+
+auto NanoAvbComponents::talker_stream_interface(uint16_t const stream) const noexcept -> uint16_t
+{
+    return interface_in(talker_interfaces_, stream);
+}
+
+auto NanoAvbComponents::listener_stream_interface(uint16_t const stream) const noexcept -> uint16_t
+{
+    return interface_in(listener_interfaces_, stream);
+}
+
+auto NanoAvbComponents::acmp_received_on(atdecc::AcmpCommandResponse const& pdu, uint16_t const avb_interface) const noexcept
+    -> bool
+{
+    auto const type = pdu.message_type();
+    auto const us = acmp_talker.entity_id();
+    if (is_talker_message(type) && is_command(type) && pdu.talker_entity_id == us) {
+        return talker_stream_interface(pdu.talker_unique_id) == avb_interface;  // to one of our talker streams
+    }
+    if (pdu.listener_entity_id == us && (!is_talker_message(type) ? is_command(type) : !is_command(type))) {
+        return listener_stream_interface(pdu.listener_unique_id) == avb_interface;  // to one of our listener streams
+    }
+    return avb_interface == 0;
+}
+
+auto NanoAvbComponents::acmp_interface_for(atdecc::AcmpCommandResponse const& pdu) const noexcept -> uint16_t
+{
+    auto const type = pdu.message_type();
+    return is_talker_message(type) && !is_command(type) ? talker_stream_interface(pdu.talker_unique_id)
+                                                        : listener_stream_interface(pdu.listener_unique_id);
+}
+
+auto NanoAvbComponents::send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
+{
+    // The 56-octet form on Layer 2 (see setup_nanoavb_callbacks), which is
+    // also the truncated ACMPDU Milan v1.3 5.5.2.2 asks for.
+    std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
+    return send_atdecc(acmp_interface_for(pdu), atdecc::ATDECC_MULTICAST_MAC, atdecc::acmp_serialize_2016(pdu, buf));
+}
+
 void NanoAvbComponents::set_atdecc_sender(uint16_t const avb_interface, AtdeccSendFn send) noexcept
 {
     if (avb_interface < atdecc_senders_.size()) {
@@ -899,11 +989,22 @@ auto NanoAvbNetHandlers::make_atdecc_handler() -> std::unique_ptr<AtdeccNetHandl
     wire_discovery_ageout();
     atdecc->set_adp_discovery(&discovery_);
     atdecc->set_avb_interface(avb_interface_);
-    if (avb_interface_ == 0) {
-        // Null for an entity that runs IEEE 1722.1 ACMP: nothing changes for it.
-        atdecc->set_milan_acmp(components_->milan_acmp_talker.get(), components_->milan_acmp_listener.get());
-    }
+    wire_acmp(*atdecc);
     return atdecc;
+}
+
+void NanoAvbNetHandlers::wire_acmp(AtdeccNetHandler& atdecc)
+{
+    atdecc.set_acmp_filter([components = components_, avb_interface = avb_interface_](atdecc::AcmpCommandResponse const& pdu) {
+        return components->acmp_received_on(pdu, avb_interface);
+    });
+    // Null for an entity that runs IEEE 1722.1 ACMP: nothing changes for it. Interface 0's handler holds the Milan
+    // pair's senders; a further one dispatches to the pair the commands for its streams.
+    if (avb_interface_ == 0) {
+        atdecc.set_milan_acmp(components_->milan_acmp_talker.get(), components_->milan_acmp_listener.get());
+    } else {
+        atdecc.share_milan_acmp(components_->milan_acmp_talker.get(), components_->milan_acmp_listener.get());
+    }
 }
 
 void NanoAvbNetHandlers::add_to_reactor(net::MessageReactor& reactor)
@@ -955,7 +1056,7 @@ void NanoAvbNetHandlers::print_warnings(std::string_view interface_name) const
 }
 
 namespace {
-void setup_acmp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers);
+void setup_acmp_callbacks(NanoAvbComponents& components);
 void setup_aecp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers);
 void setup_srp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers);
 void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers);
@@ -977,8 +1078,11 @@ void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& 
             }
             return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, as_bytes(adpdu)).has_value();
         }});
-    if (handlers.avb_interface() == 0) {  // ACMP and AECP go through interface 0's handlers
-        setup_acmp_callbacks(components, handlers);
+    // The Milan pair's ACMP leaves by its stream's interface, whichever handler holds its senders.
+    handlers.atdecc_handler().set_acmp_router(
+        [&components](atdecc::AcmpCommandResponse const& pdu) { return components.send_acmp(pdu); });
+    if (handlers.avb_interface() == 0) {  // the entity-wide ACMP and AEM senders, set once
+        setup_acmp_callbacks(components);
         setup_aecp_callbacks(components, handlers);
     }
     setup_srp_callbacks(components, handlers);
@@ -988,40 +1092,16 @@ void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& 
 namespace {
 
 /// setup_nanoavb_callbacks()'s ACMP sends.
-void setup_acmp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers)
+void setup_acmp_callbacks(NanoAvbComponents& components)
 {
-    // ACMP Talker: send responses to multicast. On L2 these must be the 56-byte
-    // (control_data_length=44) short form -- real talkers/listeners (third-party devices)
-    // silently drop the oversized 96-byte extended PDU. acmp_serialize_2016
-    // emits the extended form only when the UDP flag is set.
-    components.acmp_talker.set_callbacks(
-        AcmpTalkerCallbacks{.tx_response = [&handlers](atdecc::AcmpCommandResponse const& resp) -> bool {
-            auto& atdecc = handlers.atdecc_handler();
-            if (!atdecc.valid()) {
-                return false;
-            }
-            std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
-            return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, atdecc::acmp_serialize_2016(resp, buf)).has_value();
-        }});
-
-    // ACMP Listener: send commands + responses to multicast, L2 short form (see above).
+    // ACMP talker responses and listener commands and responses go to the ACMP multicast address out of their
+    // stream's AVB interface (NanoAvbComponents::send_acmp). On Layer 2 they must be the 56-octet
+    // (control_data_length=44) short form: real talkers and listeners silently drop the 96-octet extended PDU.
+    components.acmp_talker.set_callbacks(AcmpTalkerCallbacks{
+        .tx_response = [&components](atdecc::AcmpCommandResponse const& resp) { return components.send_acmp(resp); }});
     components.acmp_listener.set_callbacks(AcmpListenerCallbacks{
-        .tx_command = [&handlers](atdecc::AcmpCommandResponse const& cmd) -> bool {
-            auto& atdecc = handlers.atdecc_handler();
-            if (!atdecc.valid()) {
-                return false;
-            }
-            std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
-            return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, atdecc::acmp_serialize_2016(cmd, buf)).has_value();
-        },
-        .tx_response = [&handlers](atdecc::AcmpCommandResponse const& resp) -> bool {
-            auto& atdecc = handlers.atdecc_handler();
-            if (!atdecc.valid()) {
-                return false;
-            }
-            std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
-            return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, atdecc::acmp_serialize_2016(resp, buf)).has_value();
-        }});
+        .tx_command = [&components](atdecc::AcmpCommandResponse const& cmd) { return components.send_acmp(cmd); },
+        .tx_response = [&components](atdecc::AcmpCommandResponse const& resp) { return components.send_acmp(resp); }});
 }
 
 /// setup_nanoavb_callbacks()'s AECP AEM sends.
