@@ -267,27 +267,36 @@ auto TalkerStreams::slot_of(StreamKind const kind) const noexcept -> TalkerStrea
 
 void TalkerStreams::transmit_am824(
     TalkerStreamSlot& slot, realtime::GptpClock0::time_point const presentation, uint32_t const samples, std::span<float const> src)
-{  // NOLINT(statusbar-block-statements) one frame, built field by field; pre-dates the gate
+{
     if (!slot.am824 || port_ == nullptr) {
         return;
     }
-    static constexpr size_t MAX_FRAME =
-        avtp::Am824Pdu::HEADER_LENGTH + (avtp::Am824Pdu::MAX_SAMPLES_PER_PACKET * avtp::Am824Pdu::MAX_CHANNELS * 4);
-    std::array<uint8_t, MAX_FRAME> frame{};
-
-    size_t const channels = slot.spec.format.channels;
+    std::array<uint8_t, MAX_AM824_FRAME> frame{};
     avtp::Am824Pdu pdu{};
+    size_t const audio_bytes = serialize_am824(slot, pdu, frame, presentation, samples, src);
+    if (audio_bytes != 0) {
+        finish_am824(slot, pdu, frame, audio_bytes);
+    }
+}
+
+auto TalkerStreams::serialize_am824(
+    TalkerStreamSlot& slot,
+    avtp::Am824Pdu& pdu,
+    std::span<uint8_t> const frame,
+    realtime::GptpClock0::time_point const presentation,
+    uint32_t const samples,
+    std::span<float const> src) const -> size_t
+{
+    size_t const channels = slot.spec.format.channels;
     // Nominal AM824 rate (CIP FDF) from the configured sample rate: hardcoding
     // 96 kHz would mislabel a 48 kHz stream on the wire; value_or keeps the
     // 96 kHz default for any unmapped rate.
     auto const am824_rate = avtp::am824_sample_rate_from_hz(config_.sample_rate).value_or(avtp::Am824SampleRate::rate_96_khz);
     pdu.init(slot.am824->stream_id, static_cast<uint8_t>(channels), am824_rate);
-
-    std::span<uint8_t> const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
-    size_t const audio_bytes = avtp::am824_serialize_mbla(
+    return avtp::am824_serialize_mbla(
         *slot.am824,
         pdu,
-        payload,
+        frame.subspan(avtp::Am824Pdu::HEADER_LENGTH),
         static_cast<uint8_t>(samples),
         presentation.time_since_epoch(),  // the first sample's time; the context's offset is zero
         [src, channels](uint8_t ch, std::span<float> dest) {
@@ -295,57 +304,73 @@ void TalkerStreams::transmit_am824(
                 dest[s] = src[(s * channels) + ch];
             }
         });
-    if (audio_bytes == 0) {
-        return;
-    }
+}
 
+void TalkerStreams::finish_am824(
+    TalkerStreamSlot& slot, avtp::Am824Pdu& pdu, std::span<uint8_t> const frame, size_t const audio_bytes)
+{
     pdu.stream_header.set_tu(wake_timestamp_uncertain());
     pdu.stream_header.set_mr(next_mr(slot));
-    span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
-    size_t const frame_len = avtp::Am824Pdu::HEADER_LENGTH + audio_bytes;
+    span_store(frame.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
     // AVB stream frames must be VLAN-tagged with the SR class VID + PCP so bridges
     // admit them to the reserved SR class (untagged AVTP is not part of any SR class).
+    send_audio_frame(
+        slot, frame.first(avtp::Am824Pdu::HEADER_LENGTH + audio_bytes), pdu.stream_header.tu(), pdu.stream_header.mr());
+}
+
+void TalkerStreams::transmit_aaf(
+    TalkerStreamSlot& slot, realtime::GptpClock0::time_point const presentation, uint16_t const samples, std::span<float const> src)
+{
+    if (!slot.aaf || port_ == nullptr) {
+        return;
+    }
+    std::array<uint8_t, MAX_AAF_FRAME> frame{};
+    avtp::AafPdu pdu{};
+    size_t const audio_bytes = serialize_aaf(slot, pdu, frame, presentation, samples, src);
+    if (audio_bytes != 0) {
+        finish_aaf(slot, pdu, frame, audio_bytes);
+    }
+}
+
+auto TalkerStreams::serialize_aaf(
+    TalkerStreamSlot& slot,
+    avtp::AafPdu& pdu,
+    std::span<uint8_t> const frame,
+    realtime::GptpClock0::time_point const presentation,
+    uint16_t const samples,
+    std::span<float const> src) -> size_t
+{
+    size_t const channels = slot.spec.format.channels;
+    return avtp::aaf_stream_serialize(
+        *slot.aaf,
+        pdu,
+        frame.subspan(avtp::AafPdu::HEADER_LENGTH),
+        samples,
+        presentation.time_since_epoch(),
+        [src, channels](uint8_t ch, std::span<float> dest) {
+            for (size_t s = 0; s < dest.size(); ++s) {
+                dest[s] = src[(s * channels) + ch];
+            }
+        });
+}
+
+void TalkerStreams::finish_aaf(TalkerStreamSlot& slot, avtp::AafPdu& pdu, std::span<uint8_t> const frame, size_t const audio_bytes)
+{
+    pdu.set_tu(wake_timestamp_uncertain());
+    pdu.set_mr(next_mr(slot));
+    span_store(frame.first(avtp::AafPdu::HEADER_LENGTH), pdu);
+    send_audio_frame(slot, frame.first(avtp::AafPdu::HEADER_LENGTH + audio_bytes), pdu.tu(), pdu.mr());
+}
+
+void TalkerStreams::send_audio_frame(TalkerStreamSlot& slot, std::span<uint8_t const> const frame, bool const tu, bool const mr)
+{
     // pcap stamp = the gPTP WALL-CLOCK transmit time (not the presentation time,
     // which is the media-clock timestamp written into the AVTP header). Using
     // the wall clock lets a capture reveal the real presentation lead
     // (avtp_ts - wall_clock = presentation_offset).
     last_tx_gptp_ns_ = last_gptp_ns_.load(std::memory_order_relaxed);
-    send_stream_frame(slot.dest_mac, std::span<uint8_t const>{frame.data(), frame_len});
-    count_sent(slot, pdu.stream_header.tu(), pdu.stream_header.mr());
-}
-
-void TalkerStreams::transmit_aaf(
-    TalkerStreamSlot& slot, realtime::GptpClock0::time_point const presentation, uint16_t const samples, std::span<float const> src)
-{  // NOLINT(statusbar-block-statements) one frame, built field by field; pre-dates the gate
-    if (!slot.aaf || port_ == nullptr) {
-        return;
-    }
-    static constexpr size_t MAX_FRAME =
-        avtp::AafPdu::HEADER_LENGTH + (avtp::Am824Pdu::MAX_SAMPLES_PER_PACKET * avtp::Am824Pdu::MAX_CHANNELS * 4);
-    std::array<uint8_t, MAX_FRAME> frame{};
-
-    size_t const channels = slot.spec.format.channels;
-    avtp::AafPdu pdu{};
-    std::span<uint8_t> const payload = std::span<uint8_t>{frame}.subspan(avtp::AafPdu::HEADER_LENGTH);
-    size_t const audio_bytes = avtp::aaf_stream_serialize(
-        *slot.aaf, pdu, payload, samples, presentation.time_since_epoch(), [src, channels](uint8_t ch, std::span<float> dest) {
-            for (size_t s = 0; s < dest.size(); ++s) {
-                dest[s] = src[(s * channels) + ch];
-            }
-        });
-    if (audio_bytes == 0) {
-        return;
-    }
-
-    pdu.set_tu(wake_timestamp_uncertain());
-    pdu.set_mr(next_mr(slot));
-    span_store(std::span<uint8_t>{frame}.first(avtp::AafPdu::HEADER_LENGTH), pdu);
-    size_t const frame_len = avtp::AafPdu::HEADER_LENGTH + audio_bytes;
-    // pcap stamp = gPTP WALL-CLOCK transmit time (see transmit_am824); the
-    // presentation time is the media-clock timestamp written into the AVTP header.
-    last_tx_gptp_ns_ = last_gptp_ns_.load(std::memory_order_relaxed);
-    send_stream_frame(slot.dest_mac, std::span<uint8_t const>{frame.data(), frame_len});
-    count_sent(slot, pdu.tu(), pdu.mr());
+    send_stream_frame(slot, frame);
+    count_sent(slot, tu, mr);
 }
 
 void fill_crf_timestamps(
@@ -417,7 +442,7 @@ void TalkerStreams::send_crf_frame(TalkerStreamSlot& slot, avtp::CrfPdu const& p
     size_t const frame_len =
         avtp::CrfPdu::HEADER_LENGTH + (static_cast<size_t>(slot.crf->timestamps_per_packet) * avtp::CrfPdu::TIMESTAMP_SIZE);
     last_tx_gptp_ns_ = last_gptp_ns_.load(std::memory_order_relaxed);  // gPTP timestamp for the optional TX pcap tap
-    send_stream_frame(slot.dest_mac, frame.first(frame_len));
+    send_stream_frame(slot, frame.first(frame_len));
     slot.crf->sequence_num = static_cast<uint8_t>((slot.crf->sequence_num + 1U) & 0xFFU);
     ++slot.crf->packets_sent;
     count_sent(slot, pdu.tu(), pdu.mr());
@@ -427,7 +452,7 @@ auto TalkerStreams::open_tx(StreamPort& port, TxPcapConfig const& pcap) -> Statu
 {
     // A port that did not open is not bound: the slots then stay silent, as
     // they did when the socket would not open.
-    port_ = port.valid() ? &port : nullptr;
+    bind_port(0, port);
     // Optional TX stream capture: the egress of a bypass socket or a ring
     // is invisible to any local capture, so the frames are recorded here as
     // they are built, gPTP-timestamped.
@@ -438,9 +463,32 @@ auto TalkerStreams::open_tx(StreamPort& port, TxPcapConfig const& pcap) -> Statu
     return port.valid() ? success() : failure(std::errc::not_connected);
 }
 
+auto TalkerStreams::open_tx_on(uint16_t const avb_interface, StreamPort& port) -> Status
+{
+    if (avb_interface == 0 || avb_interface >= ports_.size()) {
+        return failure(std::errc::invalid_argument);
+    }
+    bind_port(avb_interface, port);
+    return port.valid() ? success() : failure(std::errc::not_connected);
+}
+
+void TalkerStreams::bind_port(uint16_t const avb_interface, StreamPort& port) noexcept
+{
+    ports_.at(avb_interface) = port.valid() ? &port : nullptr;
+    auto const* const first = std::ranges::find_if(ports_, [](StreamPort const* p) { return p != nullptr; });
+    port_ = first != ports_.end() ? *first : nullptr;
+}
+
+auto TalkerStreams::port_for(TalkerStreamSlot const& slot) const noexcept -> StreamPort*
+{
+    auto const i = slot.spec.avb_interface_index;
+    return i < ports_.size() ? ports_.at(i) : nullptr;
+}
+
 void TalkerStreams::close_tx() noexcept
 {
     slots_.clear();
+    ports_.fill(nullptr);
     port_ = nullptr;
     external_kick_ = false;
     for (uint16_t idx = 0; idx < MAX_ENTITY_STREAMS; ++idx) {
@@ -527,41 +575,50 @@ void TalkerStreams::follow_streaming(uint16_t const stream_index, bool const on)
     }
 }
 
-void TalkerStreams::send_stream_frame(ieee::Eui48 const& dest_mac, std::span<uint8_t const> const payload)
+void TalkerStreams::send_stream_frame(TalkerStreamSlot const& slot, std::span<uint8_t const> const payload)
 {
-    StreamPort::Guard const guard{*port_};
-    auto slot = port_->port().tx_start();
-    if (!slot) {
+    if (auto* const port = port_for(slot); port != nullptr) {
+        send_on(*port, slot.dest_mac, payload);
+    }
+}
+
+void TalkerStreams::send_on(StreamPort& port, ieee::Eui48 const& dest_mac, std::span<uint8_t const> const payload)
+{
+    StreamPort::Guard const guard{port};
+    auto tx = port.port().tx_start();
+    if (!tx) {
         return;
     }
     size_t const length =
-        build_stream_frame(slot->buffer, dest_mac, port_->port().hardware_address(), vlan_id(), stream_pcp(), payload);
+        build_stream_frame(tx->buffer, dest_mac, port.port().hardware_address(), vlan_id(), stream_pcp(), payload);
     if (length == 0) {
-        (void)port_->port().tx_cancel(slot->handle);
+        (void)port.port().tx_cancel(tx->handle);
         return;
     }
-    commit_stream_frame(*slot, length);
+    commit_stream_frame(port, *tx, length);
 }
 
-void TalkerStreams::commit_stream_frame(net::EthernetTxSlot const& slot, size_t const length)
+void TalkerStreams::commit_stream_frame(StreamPort& port, net::EthernetTxSlot const& slot, size_t const length)
 {
     // Recorded before the commit: a ring slot belongs to the kernel after it.
     if (tx_pcap_recorder_.recording()) {
         tx_pcap_recorder_.record(slot.buffer.first(length), last_tx_gptp_ns_);
     }
-    (void)port_->port().tx_commit(slot.handle, length);
+    (void)port.port().tx_commit(slot.handle, length);
 }
 
 void TalkerStreams::flush_tx()
 {
-    if (port_ == nullptr) {
-        return;
+    for (auto* const port : ports_) {
+        if (port == nullptr) {
+            continue;
+        }
+        StreamPort::Guard const guard{*port};
+        if (!external_kick_) {
+            (void)port->port().tx_flush();
+        }
+        (void)port->port().end_cycle();
     }
-    StreamPort::Guard const guard{*port_};
-    if (!external_kick_) {
-        (void)port_->port().tx_flush();
-    }
-    (void)port_->port().end_cycle();
 }
 
 auto TalkerStreams::set_external_kick(bool const enable) noexcept -> bool
@@ -573,8 +630,10 @@ auto TalkerStreams::set_external_kick(bool const enable) noexcept -> bool
 
 void TalkerStreams::kick_tx()
 {
-    if (port_ != nullptr) {
-        (void)port_->port().tx_flush();
+    for (auto* const port : ports_) {
+        if (port != nullptr) {
+            (void)port->port().tx_flush();
+        }
     }
 }
 

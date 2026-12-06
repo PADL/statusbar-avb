@@ -329,6 +329,60 @@ TEST(talker_streams, close_tx_lets_a_restart_open_the_streams_afresh)
     EXPECT_EQ(talker.slot_of(statusbar::avb_entity::StreamKind::aaf), talker.slot_for(3));
 }
 
+// --- One stream port per AVB interface (Milan v1.3 8.3.4) -------------------
+
+TEST(talker_streams, each_interface_has_its_port_and_a_flush_reaches_every_one)
+{
+    using statusbar::avb_entity::StreamPort;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    statusbar::avb_entity::TalkerStreams talker{
+        statusbar::avb_entity::TalkerStreamsConfig{.sample_rate = 96000}, mc, gptp_now, std::pmr::get_default_resource()};
+    StreamPort port0;
+    StreamPort port1;
+    StreamPort closed;
+    EXPECT_TRUE(port0.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(
+        port1.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 2}, .interface_index = 2}).has_value());
+    EXPECT_FALSE(talker.open_tx_on(0, port1).has_value());  // interface 0's is open_tx()'s
+    EXPECT_FALSE(talker.open_tx_on(2, port1).has_value());  // past the last
+    EXPECT_FALSE(talker.open_tx_on(1, closed).has_value());
+
+    // Interface 0's port did not open: the stream on interface 1 still goes out of its own.
+    EXPECT_FALSE(talker.open_tx(closed).has_value());
+    EXPECT_TRUE(talker.open_tx_on(1, port1).has_value());
+    statusbar::avb_entity::StreamSpec spec{};
+    spec.index = 3;
+    spec.format_word = 0x020702200200C000ULL;  // AAF 96k int32 8ch
+    spec.format = statusbar::avb_entity::decode_stream_format(spec.format_word);
+    spec.avb_interface_index = 1;
+    EXPECT_TRUE(talker.open_stream(spec, {}, {}).has_value());
+    auto* const slot = talker.slot_for(3);
+    EXPECT_TRUE(slot != nullptr);
+    if (slot == nullptr) {
+        return;
+    }
+    std::vector<float> const audio(size_t{slot->aaf_samples} * spec.format.channels);
+    talker.transmit_aaf(*slot, talker.presentation_for(0), slot->aaf_samples, audio);
+    EXPECT_TRUE(port1.test_port()->pop_tx().has_value());
+
+    // Both bound: a flush ends the cycle of both ports and a kick flushes both.
+    EXPECT_TRUE(talker.open_tx(port0).has_value());
+    auto const flushes = [&] { return std::pair{port0.test_port()->tx_flushes(), port1.test_port()->tx_flushes()}; };
+    auto const before = flushes();
+    talker.flush_tx();
+    EXPECT_TRUE((flushes() == std::pair{before.first + 1, before.second + 1}));
+    EXPECT_EQ(port1.test_port()->cycles_ended(), port0.test_port()->cycles_ended());
+    talker.kick_tx();
+    EXPECT_TRUE((flushes() == std::pair{before.first + 2, before.second + 2}));
+
+    // close_tx() forgets the ports: a flush or a kick after it reaches neither.
+    talker.close_tx();
+    talker.flush_tx();
+    talker.kick_tx();
+    EXPECT_TRUE((flushes() == std::pair{before.first + 2, before.second + 2}));
+}
+
 // --- What a stream output sent: Milan v1.3 Table 5.4, IEEE 1722.1-2021 Table 7-158 ---
 
 TEST(talker_tx_counters, what_is_sent_counts_avtpdus_tu_and_mr_toggles)

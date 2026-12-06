@@ -28,6 +28,7 @@
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/ieee/ieee_protocols.hpp"
 #include "statusbar/itc/itc_seqlock_value.hpp"
+#include "statusbar/nanoavb/nanoavb_base.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sg14/inplace_function.h"
@@ -264,6 +265,12 @@ struct TalkerStreams
     /// class's state.
     auto open_tx(StreamPort& port, TxPcapConfig const& pcap) -> Status;
     auto open_tx(StreamPort& port) -> Status { return open_tx(port, TxPcapConfig{}); }
+    /// Send the streams of AVB interface @p avb_interface (1 and on, below
+    /// nanoavb::MAX_AVB_INTERFACES) through @p port, that interface's stream
+    /// port, already open; open_tx() binds interface 0's. A stream whose
+    /// interface has no port bound stays silent. Errors: invalid_argument for
+    /// interface 0 or one past the last, not_connected for a port not open.
+    auto open_tx_on(uint16_t avb_interface, StreamPort& port) -> Status;
 
     /// The reverse of open_stream and open_tx: no slots, no port, the kick
     /// back in flush_tx, every stream streaming again. One call from the
@@ -424,6 +431,33 @@ struct TalkerStreams
     void fill_crf_slot_timestamps(TalkerStreamSlot const& slot, uint64_t base_index, std::span<uint8_t> ts_data) const noexcept;
     [[nodiscard]] auto next_crf_header(TalkerStreamSlot& slot) noexcept -> avtp::CrfPdu;
     void send_crf_frame(TalkerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> frame);
+    /// transmit_am824()'s and transmit_aaf()'s steps: the header begun in @p pdu
+    /// and the audio serialized into @p frame behind it, its length back (0:
+    /// nothing to send); then tu, mr and the header stored, and the frame sent.
+    [[nodiscard]] auto serialize_am824(
+        TalkerStreamSlot& slot,
+        avtp::Am824Pdu& pdu,
+        std::span<uint8_t> frame,
+        realtime::GptpClock0::time_point presentation,
+        uint32_t samples,
+        std::span<float const> src) const -> size_t;
+    void finish_am824(TalkerStreamSlot& slot, avtp::Am824Pdu& pdu, std::span<uint8_t> frame, size_t audio_bytes);
+    [[nodiscard]] static auto serialize_aaf(
+        TalkerStreamSlot& slot,
+        avtp::AafPdu& pdu,
+        std::span<uint8_t> frame,
+        realtime::GptpClock0::time_point presentation,
+        uint16_t samples,
+        std::span<float const> src) -> size_t;
+    void finish_aaf(TalkerStreamSlot& slot, avtp::AafPdu& pdu, std::span<uint8_t> frame, size_t audio_bytes);
+    /// An audio AVTPDU of @p slot sent, stamped for the pcap tap with the gPTP
+    /// wall-clock transmit time, and counted with its @p tu and @p mr.
+    void send_audio_frame(TalkerStreamSlot& slot, std::span<uint8_t const> frame, bool tu, bool mr);
+    /// The longest AM824 and AAF frames transmit_am824() and transmit_aaf() build.
+    static constexpr size_t MAX_AM824_FRAME =
+        avtp::Am824Pdu::HEADER_LENGTH + (avtp::Am824Pdu::MAX_SAMPLES_PER_PACKET * avtp::Am824Pdu::MAX_CHANNELS * 4);
+    static constexpr size_t MAX_AAF_FRAME =
+        avtp::AafPdu::HEADER_LENGTH + (avtp::Am824Pdu::MAX_SAMPLES_PER_PACKET * avtp::Am824Pdu::MAX_CHANNELS * 4);
     /// The longest CRF frame transmit_crf() builds.
     static constexpr size_t MAX_CRF_FRAME =
         avtp::CrfPdu::HEADER_LENGTH + (MAX_CRF_TIMESTAMPS_PER_PDU * avtp::CrfPdu::TIMESTAMP_SIZE);
@@ -525,12 +559,21 @@ struct TalkerStreams
     [[nodiscard]] auto mr_requests(uint16_t stream_index) const noexcept -> uint32_t;
     /// Whether @p slot owes a toggle of mr: a request or a re-anchor it has not followed. Media thread.
     [[nodiscard]] auto restart_owed(TalkerStreamSlot const& slot) const noexcept -> bool;
-    /// One AVTP stream frame to @p dest_mac: VLAN tag from config_, source
+    /// One AVTP stream frame of @p slot to its destination, out of the port of
+    /// its AVB interface (nothing without one): VLAN tag from config_, source
     /// the port's address, recorded to the pcap tap when that is armed.
-    void send_stream_frame(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload);
-    /// Record @p length bytes of @p slot to the pcap tap when armed, then commit. Under the guard.
-    void commit_stream_frame(net::EthernetTxSlot const& slot, size_t length);
+    void send_stream_frame(TalkerStreamSlot const& slot, std::span<uint8_t const> payload);
+    void send_on(StreamPort& port, ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload);
+    /// Record @p length bytes of @p slot to the pcap tap when armed, then commit on @p port. Under the guard.
+    void commit_stream_frame(StreamPort& port, net::EthernetTxSlot const& slot, size_t length);
+    /// The port of @p slot's AVB interface; null when none is bound.
+    [[nodiscard]] auto port_for(TalkerStreamSlot const& slot) const noexcept -> StreamPort*;
+    /// AVB interface @p avb_interface's port to @p port when it is open, else none; port_ follows.
+    void bind_port(uint16_t avb_interface, StreamPort& port) noexcept;
 
+    /// Each AVB interface's stream port (open_tx, open_tx_on), null where none is bound.
+    std::array<StreamPort*, nanoavb::MAX_AVB_INTERFACES> ports_{};
+    /// The first port bound, null with none: whether there is a port at all.
     StreamPort* port_{nullptr};
     /// The TX kick lives on another thread (set_external_kick).
     bool external_kick_{false};

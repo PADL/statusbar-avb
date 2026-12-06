@@ -317,6 +317,8 @@ struct AvbEntityAudioIOConfig
     /// Talker Failed code 16) until it lapses, tens of seconds. A range taken
     /// by somebody else while the entity was down is found out by the probe
     /// and a fresh one drawn. Empty (the default): every start draws afresh.
+    /// Each AVB interface acquires its own block: this file is interface 0's,
+    /// a further interface's is this name with "." and its index after it.
     std::string stream_maap_range_file{};
 
     /// VLAN ID for AVB streams (default: SR Class A VLAN 2)

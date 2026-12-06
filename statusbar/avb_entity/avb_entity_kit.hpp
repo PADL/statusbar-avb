@@ -137,14 +137,14 @@ class AvbEntityKit
     /// genuine bounce and the Link Up after a restart both go through.
     ///
     /// Each takes the AVB interface the event is of (config.further_interfaces: 1 and on); the forms without one
-    /// are interface 0's. The MAAP acquirer and the AVB_INTERFACE counters follow interface 0's link.
+    /// are interface 0's. Each interface's MAAP acquirer follows its link; the AVB_INTERFACE counters, interface 0's.
     void on_link_up(uint16_t avb_interface, TimePoint time);
     void on_link_down(uint16_t avb_interface, TimePoint time);
     void on_link_up(TimePoint const time) { on_link_up(0, time); }
     void on_link_down(TimePoint const time) { on_link_down(0, time); }
-    /// Whether the kit has seen a Link Up since start(), stop() or the last
+    /// Whether the kit has seen a Link Up of AVB interface @p avb_interface since start(), stop() or its last
     /// Link Down: the state on_link_up() tells a repeat from a bounce by.
-    [[nodiscard]] auto link_up() const noexcept -> bool { return link_up_; }
+    [[nodiscard]] auto link_up(uint16_t const avb_interface = 0) const noexcept -> bool { return link_up_.at(avb_interface); }
     void on_gptp_announce(uint16_t const avb_interface, TimePoint const time, bool const has_grandmaster)
     {
         host_.on_gptp_announce(avb_interface, time, has_grandmaster);
@@ -225,7 +225,7 @@ class AvbEntityKit
         -> bool
     {
         talker_->tell_wake_time(now);
-        if (!maap_.ready()) {
+        if (!maap_of_talker(idx).ready()) {
             return false;
         }
         return gate_.should_transmit(idx, now);
@@ -444,12 +444,16 @@ class AvbEntityKit
     [[nodiscard]] auto current_vlan_id() const noexcept -> uint16_t;
     [[nodiscard]] auto talker() noexcept -> TalkerStreams& { return *talker_; }
     [[nodiscard]] auto talker() const noexcept -> TalkerStreams const& { return *talker_; }
-    /// The port the streams go through. One the host opened before start() (a test port,
-    /// StreamPort::open_test) is kept by it; stop() closes it either way.
-    [[nodiscard]] auto stream_port() noexcept -> StreamPort& { return stream_port_; }
-    /// The MAAP acquirer of the talker streams' addresses ("maap" address mode). Reactor thread. The kit
-    /// installs its set_on_ready_changed() hook, which keeps the talker gates; a caller must not replace it.
-    [[nodiscard]] auto maap() noexcept -> MaapAddressAcquirer& { return maap_; }
+    /// The port the streams of AVB interface @p avb_interface go through. One the host opened before
+    /// start() (a test port, StreamPort::open_test) is kept by it; stop() closes it either way.
+    [[nodiscard]] auto stream_port(uint16_t const avb_interface = 0) noexcept -> StreamPort&
+    {
+        return avb_interface == 0 ? stream_port_ : further_ports_.at(avb_interface - 1U);
+    }
+    /// The MAAP acquirer of the addresses of the talker streams on AVB interface @p avb_interface ("maap"
+    /// address mode), probing on that interface's link. Reactor thread. The kit installs its
+    /// set_on_ready_changed() hook, which keeps the talker gates; a caller must not replace it.
+    [[nodiscard]] auto maap(uint16_t const avb_interface = 0) noexcept -> MaapAddressAcquirer& { return maaps_.at(avb_interface); }
     /// nullptr when the blob declares no stream inputs.
     [[nodiscard]] auto listener() noexcept -> ListenerStreams* { return listener_.get(); }
     [[nodiscard]] auto listener() const noexcept -> ListenerStreams const* { return listener_.get(); }
@@ -512,6 +516,23 @@ class AvbEntityKit
     [[nodiscard]] auto talker_msrp(uint16_t index) const noexcept -> nanoavb::MsrpHandler<> const&;
     /// The MSRP of the talker stream whose StreamID is @p stream_id, interface 0's for none of them.
     [[nodiscard]] auto msrp_of_stream_id(nanoavb::StreamId const& stream_id) noexcept -> nanoavb::MsrpHandler<>&;
+    /// The MAAP acquirer of the interface talker stream @p idx is on. Any thread (ready()).
+    [[nodiscard]] auto maap_of_talker(uint16_t const idx) const noexcept -> MaapAddressAcquirer const&
+    {
+        return maaps_.at(host_.components().talker_stream_interface(idx));
+    }
+    /// The network interface of AVB interface @p avb_interface.
+    [[nodiscard]] auto interface_name(uint16_t avb_interface) const noexcept -> std::string_view;
+    /// The talker streams on AVB interface @p avb_interface, in table order.
+    [[nodiscard]] auto talker_indices_on(uint16_t avb_interface) const -> sg14::inplace_vector<uint16_t, MAX_ENTITY_STREAMS>;
+    /// The MAAP acquisition of the addresses of the streams on AVB interface @p avb_interface (none
+    /// without streams there), its range file its own (maap_range_file).
+    [[nodiscard]] auto setup_maap_on(uint16_t avb_interface, net::MessageReactor& reactor, TimePoint now) -> Status;
+    /// Interface 0's range file as configured (or in the state directory); a further interface's, that
+    /// name with "." and the interface's index after it.
+    [[nodiscard]] auto maap_range_file(uint16_t avb_interface) -> std::string;
+    /// open_stream_port() for AVB interface @p avb_interface.
+    void open_stream_port_on(uint16_t avb_interface);
     /// The base of the stream IDs and MAAP of AVB interface @p avb_interface: its NIC's MAC (told,
     /// else read), else the entity id's high octets.
     [[nodiscard]] auto stream_base_mac(uint16_t avb_interface) const -> ieee::Eui48;
@@ -1051,6 +1072,8 @@ class AvbEntityKit
     /// config_.net_backend or opened by the host (stream_port()). Declared before the talker, the listener and the
     /// RX handler, which hold it by reference.
     StreamPort stream_port_{};
+    /// The stream ports of AVB interfaces 1 and on, as stream_port_ is interface 0's.
+    std::array<StreamPort, nanoavb::MAX_AVB_INTERFACES - 1U> further_ports_{};
 
     /// Stream TX path: spec-shaped serializer slots + TX counters + capture
     /// recorder on stream_port_. Binds the ENTITY's media clock + gPTP atomic.
@@ -1065,12 +1088,12 @@ class AvbEntityKit
 
     /// MAAP dynamic-address acquisition (active only in "maap"
     /// stream_address_mode; ready() defaults true for static MACs).
-    MaapAddressAcquirer maap_{};
+    std::array<MaapAddressAcquirer, nanoavb::MAX_AVB_INTERFACES> maaps_{};
     UpstreamTransitFn on_upstream_transit_{};              ///< set_on_upstream_max_transit_time()
     std::unique_ptr<TalkerTransitTimes> transit_times_{};  ///< this start's, its senders on its handler
     /// entity_state_dir()'s answer once asked for; unset before.
     std::optional<std::string> entity_state_dir_{};
-    bool link_up_{false};
+    std::array<bool, nanoavb::MAX_AVB_INTERFACES> link_up_{};  ///< see link_up()
     /// Why the host could not run on config.further_interfaces (add_further_interfaces); empty when it can.
     std::error_code interfaces_error_{};
 

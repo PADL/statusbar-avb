@@ -174,6 +174,11 @@ class MaapAddressAcquirer
     using ReadyChangedFn = statusbar::sg14::inplace_function<void(bool ready), 32>;
     void set_on_ready_changed(ReadyChangedFn fn) noexcept { on_ready_changed_ = std::move(fn); }
 
+    /// The AVB interface whose streams this acquirer serves (0 until told): its MSRP is told when the
+    /// block is defended or lost (talker_addresses_valid). Before setup().
+    void set_avb_interface(uint16_t const avb_interface) noexcept { avb_interface_ = avb_interface; }
+    [[nodiscard]] auto avb_interface() const noexcept -> uint16_t { return avb_interface_; }
+
     /// Set up the acquisition of one MAAP block covering the given talker
     /// stream indices (block offset = position in the list). Nothing goes on
     /// the wire until port_operational(). @p our_mac drives the conflict
@@ -370,7 +375,7 @@ class MaapAddressAcquirer
                 // per-stream dest MAC, then release the gate so the media
                 // thread's acquire-load sees the new MACs before transmitting.
                 publish_block(components, talker, indices_, block_start);
-                components.msrp_handler.set_talker_addresses_valid(true);
+                components.msrp(avb_interface_).set_talker_addresses_valid(true);
                 set_ready(true);
                 log_->status("maap: acquired {} stream address(es) from {:012x}", indices_.size(), block_start.to_uint64());
                 remember(block_start, count);
@@ -387,7 +392,7 @@ class MaapAddressAcquirer
             // attributes at the SRP handler's next tick (Milan v1.3 4.3.3.1:
             // an address in conflict is not a valid one).
             set_ready(false);
-            components.msrp_handler.set_talker_addresses_valid(false);
+            components.msrp(avb_interface_).set_talker_addresses_valid(false);
             log_->warning("maap: no longer defending {:012x}; stream TX gated", start.to_uint64());
         });
     }
@@ -438,6 +443,7 @@ class MaapAddressAcquirer
     ReadyChangedFn on_ready_changed_{};
     std::optional<logging::Logger> log_{};  ///< set by setup (Logger is not default-constructible)
     std::string range_file_{};              ///< empty: nothing saved, every start draws afresh
+    uint16_t avb_interface_{0};             ///< see set_avb_interface()
     uint64_t seed_{0};                      ///< what the last setup() seeded its handler with
     PortOpenerFn port_opener_{};            ///< empty: the reactor port (set_port_opener)
 };

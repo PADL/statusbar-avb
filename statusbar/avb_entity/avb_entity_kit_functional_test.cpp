@@ -5696,37 +5696,209 @@ TEST(avb_entity_kit_two_interfaces, a_probe_declares_the_stream_on_its_interface
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
 }
 
-// The block MAAP defends releases the ENTITY_AVAILABLE each interface's Link Up held, and its streams
-// are handed to MSRP on each interface that is Ready, and only there. MAAP follows interface 0's link.
-TEST(avb_entity_kit_two_interfaces, the_defended_block_releases_each_interface_and_advertises_where_ready)
+// Each interface's MAAP acquirer probes on its own link and defends its own block (IEEE 1722-2025
+// Annex B on each network). A block defended releases its interface's ENTITY_AVAILABLE, opens the
+// gates of its streams, and hands that interface's MSRP its streams once the interface is Ready.
+TEST(avb_entity_kit_two_interfaces, each_interface_acquires_its_own_addresses)
 {
     using std::chrono::seconds;
     auto config = two_interface_config("classic");
     config.stream_address_mode = "maap";
+    config.gate_talker_on_listener = false;
     KitUnderTest kit{std::move(config), std::nullopt, second_stream_on_interface_1};
     auto const& components = kit->host().components();
+    auto const s0 = kit.talker_specs()[0].index;
+    auto const s1 = kit.talker_specs()[1].index;
     auto const id0 = kit->make_talker_srp_info(kit.talker_specs()[0]).stream_id;
     auto const id1 = kit->make_talker_srp_info(kit.talker_specs()[1]).stream_id;
-    HeldMaapPort port;
-    port.open(kit->maap());
+    auto const raw = realtime::MonotonicRawClock::time_point{seconds{5}};
+    HeldMaapPort port0;
+    HeldMaapPort port1;
+    port0.open(kit->maap(0));
+    port1.open(kit->maap(1));
     EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    EXPECT_EQ(kit->maap(1).avb_interface(), uint16_t{1});
+
     kit->on_link_up(1, TimePoint{seconds{2}});
-    EXPECT_FALSE(kit->link_up());  // interface 0's link, which MAAP follows, is not up
+    EXPECT_TRUE(kit->link_up(1));
+    EXPECT_FALSE(kit->link_up(0));
     EXPECT_TRUE(kit->host().adp_owed(1));
     bring_up_interface(kit, 0, 2);
-    EXPECT_TRUE(kit->link_up());
+    kit->on_gptp_announce(1, TimePoint{seconds{3}}, true);
     EXPECT_TRUE(kit->host().adp_owed(0));
-    port.defend(4'000'000'000);
-    EXPECT_FALSE(kit->host().adp_owed(0));
-    EXPECT_FALSE(kit->host().adp_owed(1));
-    EXPECT_TRUE(components.msrp(0).get_talker_stream(id0) != nullptr);
-    EXPECT_TRUE(components.msrp(1).get_talker_stream(id1) == nullptr);  // interface 1 has no grandmaster yet
 
-    kit->on_link_down(1, TimePoint{seconds{20}});
-    EXPECT_TRUE(kit->link_up());
-    bring_up_interface(kit, 1, 21);
+    port1.defend(4'000'000'000);
+    EXPECT_TRUE(kit->maap(1).ready());
+    EXPECT_FALSE(kit->maap(0).ready());
+    EXPECT_FALSE(kit->host().adp_owed(1));
+    EXPECT_TRUE(kit->host().adp_owed(0));
     EXPECT_TRUE(components.msrp(1).get_talker_stream(id1) != nullptr);
-    EXPECT_TRUE(kit.stop(TimePoint{seconds{30}}));
+    EXPECT_TRUE(components.msrp(0).get_talker_stream(id0) == nullptr);  // interface 0's block is still being probed
+    EXPECT_TRUE(kit->talker_should_transmit(s1, raw));
+    EXPECT_FALSE(kit->talker_should_transmit(s0, raw));
+    EXPECT_TRUE(kit->talker_gate_open(s1));
+    EXPECT_FALSE(kit->talker_gate_open(s0));
+
+    port0.defend(20'000'000'000);
+    EXPECT_FALSE(kit->host().adp_owed(0));
+    EXPECT_TRUE(components.msrp(0).get_talker_stream(id0) != nullptr);
+    EXPECT_TRUE(kit->talker_should_transmit(s0, raw));
+
+    kit->on_link_down(1, TimePoint{seconds{40}});
+    EXPECT_FALSE(kit->link_up(1));
+    EXPECT_TRUE(kit->link_up(0));
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{41}}));
+}
+
+/// A MAAP kit on two interfaces, its acquirers' handlers held by @p port0 and @p port1, started.
+namespace {
+void start_with_held_maap(KitUnderTest& kit, HeldMaapPort& port0, HeldMaapPort& port1)
+{
+    port0.open(kit->maap(0));
+    port1.open(kit->maap(1));
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+}
+
+auto two_interface_maap_config(std::string_view const profile) -> AvbEntityAudioIOConfig
+{
+    auto config = two_interface_config(profile);
+    config.stream_address_mode = "maap";
+    return config;
+}
+}  // namespace
+
+// Interface 1's block defended or lost says so to interface 1's MSRP alone (Milan v1.3 4.3.3.1).
+TEST(avb_entity_kit_two_interfaces, a_block_defended_or_lost_is_told_to_its_interfaces_msrp)
+{
+    KitUnderTest kit{two_interface_maap_config("classic"), std::nullopt, second_stream_on_interface_1};
+    auto& components = kit->host().components();
+    HeldMaapPort port0;
+    HeldMaapPort port1;
+    start_with_held_maap(kit, port0, port1);
+    components.msrp(1).set_talker_addresses_valid(false);
+    port1.defend(2'000'000'000);
+    EXPECT_TRUE(components.msrp(1).talker_addresses_valid());
+    port1.handler->port_operational(20'000'000'000);  // a Link Up re-probes the range: lost until defended again
+    EXPECT_FALSE(components.msrp(1).talker_addresses_valid());
+    EXPECT_TRUE(components.msrp(0).talker_addresses_valid());
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{30}}));
+}
+
+// A Link Up holds the first ENTITY_AVAILABLE of its interface while that interface's block is not defended.
+TEST(avb_entity_kit_two_interfaces, a_link_up_holds_adp_by_its_own_interfaces_block)
+{
+    KitUnderTest kit{two_interface_maap_config("classic"), std::nullopt, second_stream_on_interface_1};
+    HeldMaapPort port0;
+    HeldMaapPort port1;
+    start_with_held_maap(kit, port0, port1);
+    port0.defend(2'000'000'000);
+    kit->on_link_up(0, TimePoint{std::chrono::seconds{20}});
+    kit->on_link_up(1, TimePoint{std::chrono::seconds{20}});
+    EXPECT_FALSE(kit->host().adp_owed(0));
+    EXPECT_TRUE(kit->host().adp_owed(1));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{30}}));
+}
+
+// Milan v1.3 5.5.4.1 step 3 per interface: a probe of a stream whose interface has no block defended
+// is told TALKER_DEST_MAC_FAIL; one on the interface whose block is defended is answered.
+TEST(avb_entity_kit_two_interfaces, a_probe_is_answered_by_its_interfaces_block)
+{
+    KitUnderTest kit{two_interface_maap_config("milan13"), std::nullopt, second_stream_on_interface_1};
+    HeldMaapPort port0;
+    HeldMaapPort port1;
+    start_with_held_maap(kit, port0, port1);
+    port0.defend(2'000'000'000);
+    bring_up_interface(kit, 0, 20);
+    bring_up_interface(kit, 1, 20);
+    std::vector<atdecc::AcmpCommandResponse> sent{};
+    kit->host().components().milan_acmp_talker->set_tx_response([&sent](atdecc::AcmpCommandResponse const& pdu) {
+        sent.push_back(pdu);
+        return true;
+    });
+    probe_talker_stream(kit, kit.talker_specs()[0].index, TimePoint{std::chrono::seconds{22}}, 0);
+    EXPECT_TRUE(!sent.empty() && sent.back().status() == atdecc::ACMP_STATUS_SUCCESS);
+    probe_talker_stream(kit, kit.talker_specs()[1].index, TimePoint{std::chrono::seconds{23}}, 1);
+    EXPECT_TRUE(!sent.empty() && sent.back().status() == atdecc::ACMP_STATUS_TALKER_DEST_MAC_FAIL);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{30}}));
+}
+
+// An interface with no stream output on it acquires nothing: no MAAP socket is opened for it.
+TEST(avb_entity_kit_two_interfaces, an_interface_without_streams_acquires_no_addresses)
+{
+    KitUnderTest kit{two_interface_maap_config("classic")};  // every stream on interface 0
+    HeldMaapPort port0;
+    port0.open(kit->maap(0));
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));  // interface 1's socket would not open
+    EXPECT_TRUE(kit->maap(1).ready());
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
+// Each interface saves the block it defends in a range file of its own: interface 0's as before,
+// a further interface's with its index after a dot.
+TEST(avb_entity_kit_two_interfaces, each_interface_saves_its_own_range)
+{
+    StateDir const dir{"statusbar_state_dir_two_interface_range_functional_test"};
+    auto config = two_interface_config("classic");
+    config.stream_address_mode = "maap";
+    config.state_dir = dir.state.string();
+    auto const entity_dir = dir.state / entity_state_dir_name(config.entity_id);
+    KitUnderTest kit{config, std::nullopt, second_stream_on_interface_1};
+    HeldMaapPort port0;
+    HeldMaapPort port1;
+    port0.open(kit->maap(0));
+    port1.open(kit->maap(1));
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    port1.defend(2'000'000'000);
+    EXPECT_TRUE(std::filesystem::exists(entity_dir / (std::string{entity_state_file::MAAP_RANGE} + ".1")));
+    EXPECT_FALSE(std::filesystem::exists(entity_dir / entity_state_file::MAAP_RANGE));
+    port0.defend(20'000'000'000);
+    EXPECT_TRUE(std::filesystem::exists(entity_dir / entity_state_file::MAAP_RANGE));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{40}}));
+}
+
+// A stream's frames go out of the stream port of its interface, from that port's address; the other
+// port carries none of them. Both ports are test ports the host opens before the start; the stop
+// closes both.
+TEST(avb_entity_kit_two_interfaces, a_streams_frames_go_out_of_its_interfaces_port)
+{
+    Eui48 const port_0_mac{0x02, 0x00, 0x00, 0x00, 0x00, 0x21};
+    Eui48 const port_1_mac{0x02, 0x00, 0x00, 0x00, 0x00, 0x22};
+    KitUnderTest kit{two_interface_config("classic"), std::nullopt, [](StreamSpecs& specs) {
+                         for (auto& spec : specs) {
+                             spec.avb_interface_index = spec.format.kind == StreamKind::aaf ? 1 : 0;
+                         }
+                     }};
+    EXPECT_TRUE(kit->stream_port(0).open_test({.hardware_address = port_0_mac}).has_value());
+    EXPECT_TRUE(kit->stream_port(1).open_test({.hardware_address = port_1_mac, .interface_index = 2}).has_value());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto* const wire0 = kit->stream_port(0).test_port();
+    auto* const wire1 = kit->stream_port(1).test_port();
+    auto* const aaf = kit->talker().slot_of(StreamKind::aaf);
+    auto* const am824 = kit->talker().slot_of(StreamKind::am824);
+    EXPECT_TRUE(wire0 != nullptr && wire1 != nullptr && aaf != nullptr && am824 != nullptr);
+    if (wire0 == nullptr || wire1 == nullptr || aaf == nullptr || am824 == nullptr) {
+        return;
+    }
+    auto const source_of = [](auto const& frame) {
+        Eui48 mac{};
+        std::ranges::copy(std::span<uint8_t const>{frame.data(), frame.size()}.subspan(6, 6), mac.span().begin());
+        return mac;
+    };
+
+    std::vector<float> const aaf_audio(size_t{aaf->aaf_samples} * aaf->spec.format.channels);
+    kit->talker().transmit_aaf(*aaf, kit->talker().presentation_for(0), aaf->aaf_samples, aaf_audio);
+    auto const on1 = wire1->pop_tx();
+    EXPECT_TRUE(on1.has_value() && source_of(on1->frame) == port_1_mac);
+    EXPECT_FALSE(wire0->pop_tx().has_value());
+
+    std::vector<float> const am824_audio(size_t{6} * am824->spec.format.channels);
+    kit->talker().transmit_am824(*am824, kit->talker().presentation_for(0), 6, am824_audio);
+    auto const on0 = wire0->pop_tx();
+    EXPECT_TRUE(on0.has_value() && source_of(on0->frame) == port_0_mac);
+    EXPECT_FALSE(wire1->pop_tx().has_value());
+
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+    EXPECT_FALSE(kit->stream_port(1).valid());
 }
 
 // IEEE 802.1Q 35.2.2.8 on the stream of interface 1: a restart with another address holds it back on

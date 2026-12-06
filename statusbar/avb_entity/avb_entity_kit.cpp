@@ -205,22 +205,22 @@ void AvbEntityKit::on_link_up(uint16_t const avb_interface, TimePoint const time
     // ENTITY_AVAILABLE goes out once the addresses are defended, from the
     // acquirer's ready callback, so no listener probes a talker whose
     // destination address is not yet its own. A repeat (the link already up)
-    // reaches neither MAAP nor the hold. The acquirer probes on interface 0.
+    // reaches neither MAAP nor the hold. Each interface has its own acquirer, on its own link.
+    auto& maap = maaps_.at(avb_interface);
+    if (!std::exchange(link_up_.at(avb_interface), true)) {
+        maap.port_operational(time);
+    }
     if (avb_interface == 0) {
-        if (!link_up_) {
-            maap_.port_operational(time);
-        }
-        link_up_ = true;
         count_link(true);
     }
-    host_.hold_adp(avb_interface, !maap_.ready());
+    host_.hold_adp(avb_interface, !maap.ready());
     host_.on_link_up(avb_interface, time);
 }
 
 void AvbEntityKit::on_link_down(uint16_t const avb_interface, TimePoint const time)
 {
+    link_up_.at(avb_interface) = false;
     if (avb_interface == 0) {
-        link_up_ = false;
         count_link(false);
     }
     host_.on_link_down(avb_interface, time);
@@ -1124,7 +1124,7 @@ void AvbEntityKit::notify_admission(RawTimePoint const now)
 auto AvbEntityKit::evaluate_talker_gate(uint16_t const idx) const noexcept -> bool
 {
     bool const admitted = std::ranges::find(admitted_, idx) != admitted_.end();
-    return admitted && maap_.ready() && talker_->slot_for(idx) != nullptr && !talker_->stream_stopped(idx);
+    return admitted && maap_of_talker(idx).ready() && talker_->slot_for(idx) != nullptr && !talker_->stream_stopped(idx);
 }
 
 void AvbEntityKit::notify_talker_gates() noexcept
@@ -1181,7 +1181,7 @@ void AvbEntityKit::wire_acmp_callbacks()
 auto AvbEntityKit::talker_addresses_valid(uint16_t const stream_index) const noexcept -> bool
 {
     // Milan v1.3 4.3.3.1 (1): MAAP has the address and has reported no conflict on the stream's interface.
-    return maap_.ready() && talker_msrp(stream_index).talker_addresses_valid();
+    return maap_of_talker(stream_index).ready() && talker_msrp(stream_index).talker_addresses_valid();
 }
 
 auto AvbEntityKit::talker_registering_failed(uint16_t const stream_index) const -> bool
@@ -1658,31 +1658,70 @@ void AvbEntityKit::notify_retimed()
 
 auto AvbEntityKit::setup_maap_addresses(net::MessageReactor& reactor, TimePoint const now) -> Status
 {
-    sg14::inplace_vector<uint16_t, MAX_ENTITY_STREAMS> indices{};
-    for (auto const& spec : talker_specs_) {
-        (void)indices.try_push_back(spec.index);
+    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
+        if (auto status = setup_maap_on(i, reactor, now); !status) {
+            return status;
+        }
     }
-    maap_.set_on_ready_changed([this](bool) { notify_talker_gates(); });
-    // On (re)defend: release the ENTITY_AVAILABLE the Link Up held back, and
-    // re-declare the MSRP Talker Advertise so listeners reserve against the
-    // MAAP address, once the SR-class domain is up.
-    return maap_.setup(
+    return success();
+}
+
+auto AvbEntityKit::setup_maap_on(uint16_t const avb_interface, net::MessageReactor& reactor, TimePoint const now) -> Status
+{
+    auto const indices = talker_indices_on(avb_interface);
+    if (indices.empty()) {
+        return success();  // no stream to address on this interface
+    }
+    auto& maap = maaps_.at(avb_interface);
+    maap.set_avb_interface(avb_interface);
+    maap.set_on_ready_changed([this](bool) { notify_talker_gates(); });
+    // On (re)defend: release the ENTITY_AVAILABLE the interface's Link Up held
+    // back, and re-declare the MSRP Talker Advertise so listeners reserve
+    // against the MAAP address, once the interface's SR-class domain is up.
+    return maap.setup(
         reactor,
-        config_.interface_name,
-        stream_base_mac(0),
+        interface_name(avb_interface),
+        stream_base_mac(avb_interface),
         host_.components(),
         *talker_,
         indices,
         host_.ctl_log(),
-        [this](TimePoint const time) {
-            for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
-                host_.release_adp(i, time);
+        [this, avb_interface](TimePoint const time) {
+            host_.release_adp(avb_interface, time);
+            if (host_.streams_up(avb_interface)) {
+                advertise_talker_streams(avb_interface, time);
             }
-            advertise_talker_streams(time);
         },
         now,
-        state_file(config_.stream_maap_range_file, entity_state_file::MAAP_RANGE, true),
+        maap_range_file(avb_interface),
         realtime_told_ns_);
+}
+
+auto AvbEntityKit::talker_indices_on(uint16_t const avb_interface) const -> sg14::inplace_vector<uint16_t, MAX_ENTITY_STREAMS>
+{
+    sg14::inplace_vector<uint16_t, MAX_ENTITY_STREAMS> indices{};
+    for (auto const& spec : talker_specs_) {
+        if (host_.components().talker_stream_interface(spec.index) == avb_interface) {
+            (void)indices.try_push_back(spec.index);
+        }
+    }
+    return indices;
+}
+
+auto AvbEntityKit::maap_range_file(uint16_t const avb_interface) -> std::string
+{
+    auto file = state_file(config_.stream_maap_range_file, entity_state_file::MAAP_RANGE, true);
+    if (avb_interface == 0 || file.empty()) {
+        return file;
+    }
+    return file + "." + std::to_string(avb_interface);
+}
+
+auto AvbEntityKit::interface_name(uint16_t const avb_interface) const noexcept -> std::string_view
+{
+    return avb_interface == 0 || avb_interface > config_.further_interfaces.size()
+        ? std::string_view{config_.interface_name}
+        : std::string_view{config_.further_interfaces[avb_interface - 1U].name};
 }
 
 auto AvbEntityKit::state_file(std::string const& named, std::string_view const name, bool const wanted) -> std::string
@@ -2179,28 +2218,38 @@ void AvbEntityKit::restart_milan_sinks(TimePoint const now)
 
 void AvbEntityKit::open_stream_port()
 {
+    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
+        open_stream_port_on(i);
+    }
+}
+
+void AvbEntityKit::open_stream_port_on(uint16_t const avb_interface)
+{
     // The stream port, backend by name. Not fatal: an entity whose port
-    // would not open keeps its control plane and has no streams, which is
-    // what it did before when the socket would not open.
-    if (stream_port_.valid()) {  // the host opened it before the start (a test port): kept
-        host_.ctl_log().status("stream port: {}, opened by the host", logging::embed<48>(stream_port_.describe()));
+    // would not open keeps its control plane and has no streams there, which
+    // is what it did before when the socket would not open.
+    auto& port = stream_port(avb_interface);
+    if (port.valid()) {  // the host opened it before the start (a test port): kept
+        host_.ctl_log().status("stream port {}: {}, opened by the host", avb_interface, logging::embed<48>(port.describe()));
         return;
     }
-    if (auto status = stream_port_.open(
+    if (auto status = port.open(
             {.backend = config_.net_backend,
-             .interface_name = config_.interface_name,
+             .interface_name = interface_name(avb_interface),
              .stream_pcp = config_.stream_pcp,
              .xdp_queue = config_.net_xdp_queue});
         !status) {
         host_.ctl_log().error(
-            "stream port: {} did not open: {}",
+            "stream port {}: {} did not open: {}",
+            avb_interface,
             logging::embed<8>(config_.net_backend),
             logging::embed<40>(status.error().message()));
     } else {
         host_.ctl_log().status(
-            "stream port: {}{}",
-            logging::embed<48>(stream_port_.describe()),
-            stream_port_.serialized() ? logging::lit(", TX and RX serialised") : logging::lit(""));
+            "stream port {}: {}{}",
+            avb_interface,
+            logging::embed<48>(port.describe()),
+            port.serialized() ? logging::lit(", TX and RX serialised") : logging::lit(""));
     }
 }
 
@@ -2366,6 +2415,9 @@ void AvbEntityKit::finish_start()
         stream_port_,
         TalkerStreams::TxPcapConfig{
             .path = config_.tx_pcap_path, .max_bytes = config_.tx_pcap_max_bytes, .seconds = config_.tx_pcap_seconds});
+    for (uint16_t i = 1; i < host_.avb_interface_count(); ++i) {
+        (void)talker_->open_tx_on(i, stream_port(i));
+    }
     // The TX kick off the media thread (the tool's kicker timer, or its RX
     // timer's tick). The tool must then run that timer, or call
     // kick_from_media_tick() / rx_to_reactor() when it cannot.
@@ -2409,7 +2461,9 @@ auto AvbEntityKit::stop(TimePoint const now) -> Status
     // three again.
     close_streams();
     notify_talker_gates();  // no slot: every gate closes
-    maap_.stop(now);
+    for (auto& maap : maaps_) {
+        maap.stop(now);
+    }
     end_start();
     return host_.stop_control_plane(now);
 }
@@ -2419,7 +2473,7 @@ void AvbEntityKit::end_start() noexcept
     // A stopped entity sees no link: counted as down, so that LINK_UP stays LINK_DOWN or one more
     // across the restart, whose Link Up counts it up again (Milan v1.3 5.3.6.3).
     count_link(false);
-    link_up_ = false;        // the next start()'s Link Up is a first one again
+    link_up_.fill(false);    // the next start()'s Link Up is a first one again
     transit_times_.reset();  // its senders are the handler's, which the control plane's stop frees
 }
 
@@ -2491,6 +2545,9 @@ void AvbEntityKit::close_streams() noexcept
         listener_->close_rx();
     }
     stream_port_.close();
+    for (auto& port : further_ports_) {
+        port.close();
+    }
 }
 
 auto AvbEntityKit::poll_timeout_ms(int const max_ms, int64_t const now_ns, RawTimePoint const raw_now) const noexcept -> int
@@ -2510,7 +2567,7 @@ auto AvbEntityKit::poll_timeout_ms(int const max_ms, int64_t const now_ns) const
 
 auto AvbEntityKit::next_control_deadline_ns() const noexcept -> std::optional<int64_t>
 {
-    auto earliest = maap_.next_deadline_ns();
+    std::optional<int64_t> earliest{};
     auto const sooner = [&earliest](std::optional<int64_t> const next) {
         if (next && (!earliest || *next < *earliest)) {
             earliest = next;
@@ -2518,6 +2575,7 @@ auto AvbEntityKit::next_control_deadline_ns() const noexcept -> std::optional<in
     };
     auto const& components = host_.components();
     for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
+        sooner(maaps_.at(i).next_deadline_ns());
         sooner(components.msrp(i).next_deadline_ns());
         sooner(components.mvrp(i).next_deadline_ns());
     }
@@ -2675,7 +2733,7 @@ void AvbEntityKit::advertise_talker_streams(uint16_t const avb_interface, TimePo
     // listener -> AskingFailed. on_acquired re-calls this once the block is defended.
     // Under the Milan profile the SRP handler takes the parameters here and
     // declares each stream only while a listener wants it (4.3.3.1).
-    if (!maap_.ready()) {
+    if (!maaps_.at(avb_interface).ready()) {
         return;
     }
     for (auto const& spec : talker_specs_) {
