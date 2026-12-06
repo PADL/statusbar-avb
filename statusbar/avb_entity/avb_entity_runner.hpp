@@ -99,7 +99,7 @@ struct EntityToolOptions
     std::string media_timer_duration_csv_path{};
     /// Per-STREAM_INPUT presentation-margin histogram CSVs: "<stem>-in<index><ext>".
     std::string stream_input_margin_csv_path{};
-    /// The PHC of AVB_INTERFACE 1 (interface.1): "auto" reads the one behind that interface.
+    /// The PHC of AVB_INTERFACE 1 (interface_1): "auto" reads the one behind that interface.
     std::string ptp_device_1{"auto"};
 };
 
@@ -112,8 +112,9 @@ inline void add_identity_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOC
     specs.add_device(
         "interface", "Network interface (required, e.g. eth0)", "", [&entity](auto v) { entity.interface_name = std::string{v}; });
     specs.add_device(
-        "interface.1",
-        "Network interface of AVB_INTERFACE 1, for an entity on two AVB networks (Milan v1.3 Section 8): its own gPTP, "
+        "interface_1",
+        "Network interface of AVB_INTERFACE 1, for an entity on two AVB networks (Milan v1.3 Section 8; not "
+        "'interface.1', which a configuration file could not hold beside 'interface'): its own gPTP, "
         "ADP, MVRP, MSRP, MAAP and stream port, carrying the stream outputs the model puts on AVB_INTERFACE 1. Default "
         "empty: the entity is on 'interface' alone.",
         "",
@@ -379,10 +380,10 @@ inline void add_tool_arg_specs(args::ArgumentSpecs& specs, EntityToolOptions& to
         tool.require_ptp,
         [&tool](auto v) { tool.require_ptp = v; });
     specs.add<std::string>(
-        "ptp.device.1",
-        "PHC of AVB_INTERFACE 1 (with interface.1): its gPTP time, against the media clock's, puts the timestamps of "
+        "ptp.device_1",
+        "PHC of AVB_INTERFACE 1 (with interface_1): its gPTP time, against the media clock's, puts the timestamps of "
         "the streams on AVB_INTERFACE 1 on that network's gPTP time (Milan v1.3 8.3.4). Default 'auto': the PHC "
-        "behind interface.1. No fall back to the system clock: a PHC that does not open leaves those streams on the "
+        "behind interface_1. No fall back to the system clock: a PHC that does not open leaves those streams on the "
         "media clock's time.",
         tool.ptp_device_1,
         [&tool](auto v) { tool.ptp_device_1 = std::string{v}; });
@@ -495,8 +496,8 @@ struct EntityRunnerHooks
     };
 }
 
-/// Interface 1's PTP clock, for an entity on two AVB interfaces: the PHC @p tool names (ptp.device.1, by
-/// default the one behind interface.1), sampled as the media clock's PHC is, with no fall back to the system
+/// Interface 1's PTP clock, for an entity on two AVB interfaces: the PHC @p tool names (ptp.device_1, by
+/// default the one behind interface_1), sampled as the media clock's PHC is, with no fall back to the system
 /// clock, and its sampler kept off the realtime cores. nullopt, with a line that says why, for an entity
 /// on one interface, for one whose media clock is the system clock (no gPTP time to compare), and for a PHC
 /// that does not open: the streams of interface 1 then carry the media clock's time.
@@ -511,7 +512,7 @@ template <typename Entity>
     auto clock = ptpclient::setup_ptp_app(config, [] { return realtime::is_shutdown_requested(); });
     if (!clock) {
         logging::console().warning(
-            "ptp.device.1: the PHC of {} did not open ({}); its streams carry the media clock's time",
+            "ptp.device_1: the PHC of {} did not open ({}); its streams carry the media clock's time",
             logging::embed<16>(config.interface_name),
             logging::embed<40>(clock.error().message()));
         return std::nullopt;

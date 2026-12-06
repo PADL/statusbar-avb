@@ -1171,7 +1171,7 @@ says `ptp4l: status 0` with the errno. Such a host wants
 ### Two AVB interfaces
 
 An entity may run on two AVB networks, as Milan v1.3 Section 8 has a
-redundant entity do: `interface.1` (`further_interfaces` in the
+redundant entity do: `interface_1` (`further_interfaces` in the
 configuration) names the network interface of AVB_INTERFACE 1. Each
 interface is its own gPTP end station, Ready on its own (8.3.4), with
 its own ADP advertiser, MVRP and MSRP, MAAP acquirer and range file
@@ -1191,7 +1191,7 @@ while the entity runs a redundant pair.
 The entity has one media clock, on interface 0's gPTP time, and the two
 networks need not follow one grandmaster. The streams of interface 1
 carry their timestamps on interface 1's gPTP time: the tools read the
-PHC behind `interface.1` (`ptp.device.1` names another) against the
+PHC behind `interface_1` (`ptp.device_1` names another) against the
 media clock's at one CLOCK_MONOTONIC_RAW instant each cycle, take the
 median of the last nine offsets, follow a step of more than 1 ms at
 once (a grandmaster change on one network), and add the offset to every
