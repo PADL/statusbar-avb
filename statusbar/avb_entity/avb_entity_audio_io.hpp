@@ -195,6 +195,17 @@ class AvbEntityAudioIO
     auto on_link_down(TimePoint time) -> void { kit_.on_link_down(time); }
     auto on_gptp_announce(TimePoint time, bool has_grandmaster) -> void { kit_.on_gptp_announce(time, has_grandmaster); }
     auto on_timeout(TimePoint time) -> void { kit_.on_timeout(time); }
+    // The same of AVB interface @p i (config.further_interfaces), for the main loop (avb_entity_interface_watch.hpp).
+    [[nodiscard]] auto avb_interface_count() const -> size_t { return kit_.host().avb_interface_count(); }
+    auto on_link_up(uint16_t const i, TimePoint const time) -> void { kit_.on_link_up(i, time); }
+    auto on_link_down(uint16_t const i, TimePoint const time) -> void { kit_.on_link_down(i, time); }
+    auto on_gptp_announce(uint16_t const i, TimePoint const time, bool const has_grandmaster) -> void
+    {
+        kit_.on_gptp_announce(i, time, has_grandmaster);
+    }
+    auto on_timeout(uint16_t const i, TimePoint const time) -> void { kit_.on_timeout(i, time); }
+    [[nodiscard]] auto state_string(uint16_t const i) const -> std::string_view { return kit_.host().state_string(i); }
+    [[nodiscard]] auto net_handlers(uint16_t const i) -> nanoavb::NanoAvbNetHandlers* { return kit_.host().net_handlers(i); }
 
     /// Process one audio packet period (called from PTP timer at 8000 Hz):
     /// generate audio once, then transmit both an AM824 and an AAF packet.

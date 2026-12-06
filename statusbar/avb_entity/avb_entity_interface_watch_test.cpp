@@ -1,0 +1,170 @@
+// Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
+// SPDX-License-Identifier: MIT
+
+// The entity tools' per-interface watch (avb_entity_interface_watch.hpp), on a
+// fake entity and synthetic steady-clock time: each AVB interface's grandmaster
+// edge and gPTP lock timeout are its own, and an entity with no per-interface
+// surface is watched on interface 0 as before.
+
+#include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
+
+#include "statusbar/test/test.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <string_view>
+#include <vector>
+
+using statusbar::avb_entity::InterfaceWatch;
+
+namespace {
+
+using SteadyTime = std::chrono::steady_clock::time_point;
+
+auto at(int64_t const ms) -> SteadyTime
+{
+    return SteadyTime{std::chrono::milliseconds{ms}};
+}
+
+/// What the watch told an entity: the interface, and true for a grandmaster, false for its loss;
+/// a timeout as (interface, nullopt).
+struct Told
+{
+    uint16_t avb_interface{0};
+    int kind{0};  ///< 1 grandmaster, 0 lost, -1 timeout
+    auto operator==(Told const&) const -> bool = default;
+};
+
+/// An entity on two AVB interfaces, its states and grandmasters set by the test.
+struct TwoInterfaceEntity
+{
+    std::array<std::string_view, 2> states{"Down", "Down"};
+    std::array<bool, 2> grandmasters{false, false};
+    std::vector<Told> told{};
+
+    [[nodiscard]] auto avb_interface_count() const -> size_t { return 2; }
+    [[nodiscard]] auto state_string(uint16_t const i) const -> std::string_view { return states.at(i); }
+    [[nodiscard]] auto has_grandmaster(uint16_t const i) const -> bool { return grandmasters.at(i); }
+    void on_gptp_announce(uint16_t const i, statusbar::sm::TimePoint, bool const has)
+    {
+        told.push_back({.avb_interface = i, .kind = has ? 1 : 0});
+    }
+    void on_timeout(uint16_t const i, statusbar::sm::TimePoint) { told.push_back({.avb_interface = i, .kind = -1}); }
+    // The interface-0 forms the adapters would take for an entity without the indexed ones.
+    void on_gptp_announce(statusbar::sm::TimePoint, bool) { told.push_back({.avb_interface = 99, .kind = 2}); }
+    void on_timeout(statusbar::sm::TimePoint) { told.push_back({.avb_interface = 99, .kind = 2}); }
+};
+
+/// An entity with the interface-0 surface alone, as the tools' entities had before.
+struct OneInterfaceEntity
+{
+    std::string_view state{"Down"};
+    bool grandmaster{false};
+    std::vector<Told> told{};
+
+    [[nodiscard]] auto state_string() const -> std::string_view { return state; }
+    [[nodiscard]] auto has_grandmaster(uint16_t) const -> bool { return grandmaster; }
+    void on_gptp_announce(statusbar::sm::TimePoint, bool const has) { told.push_back({.avb_interface = 0, .kind = has ? 1 : 0}); }
+    void on_timeout(statusbar::sm::TimePoint) { told.push_back({.avb_interface = 0, .kind = -1}); }
+};
+
+}  // namespace
+
+// A grandmaster gained or lost on one interface goes to that interface alone, once per edge.
+TEST(interface_watch, a_grandmaster_edge_is_told_to_its_interface)
+{
+    TwoInterfaceEntity entity{};
+    InterfaceWatch watch{entity, at(0)};
+    EXPECT_EQ(watch.count(), uint16_t{2});
+    entity.grandmasters[1] = true;
+    watch.cycle(at(100));
+    watch.cycle(at(200));  // no edge: nothing more
+    entity.grandmasters[0] = true;
+    entity.grandmasters[1] = false;
+    watch.cycle(at(300));
+    EXPECT_TRUE(
+        entity.told ==
+        (std::vector<Told>{{.avb_interface = 1, .kind = 1}, {.avb_interface = 0, .kind = 1}, {.avb_interface = 1, .kind = 0}}));
+}
+
+// Milan v1.3 8.3.4: each interface waits for gPTP on its own. One left in Init past the lock timeout
+// is told on_timeout, once per timeout; one whose state moved starts its wait again.
+TEST(interface_watch, an_interface_left_in_init_times_out_on_its_own)
+{
+    using Watch = InterfaceWatch<TwoInterfaceEntity>;
+    constexpr int64_t TIMEOUT_MS = std::chrono::duration_cast<std::chrono::milliseconds>(Watch::GPTP_LOCK_TIMEOUT).count();
+    TwoInterfaceEntity entity{};
+    entity.states = {"Init", "Down"};
+    Watch watch{entity, at(0)};
+    watch.cycle(at(TIMEOUT_MS));  // not past it yet
+    EXPECT_TRUE(entity.told.empty());
+    entity.states[1] = "Init";  // interface 1 starts its wait now
+    watch.cycle(at(TIMEOUT_MS + 1));
+    EXPECT_TRUE(entity.told == (std::vector<Told>{{.avb_interface = 0, .kind = -1}}));
+    watch.cycle(at(TIMEOUT_MS + 2));  // the wait starts again from the timeout
+    EXPECT_EQ(entity.told.size(), size_t{1});
+    watch.cycle(at((2 * TIMEOUT_MS) + 2));  // interface 1's first timeout, and interface 0, still in Init, again
+    EXPECT_TRUE(
+        entity.told ==
+        (std::vector<Told>{{.avb_interface = 0, .kind = -1}, {.avb_interface = 0, .kind = -1}, {.avb_interface = 1, .kind = -1}}));
+}
+
+// An interface that leaves Init before the timeout is not told one.
+TEST(interface_watch, an_interface_that_locks_in_time_is_not_timed_out)
+{
+    using Watch = InterfaceWatch<TwoInterfaceEntity>;
+    constexpr int64_t TIMEOUT_MS = std::chrono::duration_cast<std::chrono::milliseconds>(Watch::GPTP_LOCK_TIMEOUT).count();
+    TwoInterfaceEntity entity{};
+    entity.states = {"Init", "Init"};
+    Watch watch{entity, at(0)};
+    entity.states[1] = "Ready";
+    watch.cycle(at(1000));
+    watch.cycle(at(TIMEOUT_MS + 1));
+    EXPECT_TRUE(entity.told == (std::vector<Told>{{.avb_interface = 0, .kind = -1}}));
+    watch.cycle(at(1000 + TIMEOUT_MS + 1));  // Ready a whole timeout on: still nothing for interface 1
+    EXPECT_TRUE(entity.told == (std::vector<Told>{{.avb_interface = 0, .kind = -1}}));
+}
+
+// An entity with no per-interface surface is watched on interface 0 through its own forms.
+TEST(interface_watch, an_entity_without_interfaces_is_watched_on_interface_0)
+{
+    using Watch = InterfaceWatch<OneInterfaceEntity>;
+    constexpr int64_t TIMEOUT_MS = std::chrono::duration_cast<std::chrono::milliseconds>(Watch::GPTP_LOCK_TIMEOUT).count();
+    OneInterfaceEntity entity{};
+    entity.state = "Init";
+    Watch watch{entity, at(0)};
+    EXPECT_EQ(watch.count(), uint16_t{1});
+    entity.grandmaster = true;
+    watch.cycle(at(TIMEOUT_MS + 1));
+    EXPECT_TRUE(entity.told == (std::vector<Told>{{.avb_interface = 0, .kind = 1}, {.avb_interface = 0, .kind = -1}}));
+}
+
+// The link adapters take the indexed forms where the entity has them, and interface 0's where not.
+TEST(interface_watch, the_link_adapters_take_the_entitys_own_forms)
+{
+    using statusbar::avb_entity::entity_link_down;
+    using statusbar::avb_entity::entity_link_up;
+    struct Indexed
+    {
+        std::vector<int> seen{};
+        void on_link_up(uint16_t const i, statusbar::sm::TimePoint) { seen.push_back(10 + i); }
+        void on_link_down(uint16_t const i, statusbar::sm::TimePoint) { seen.push_back(20 + i); }
+        void on_link_up(statusbar::sm::TimePoint) { seen.push_back(-1); }
+        void on_link_down(statusbar::sm::TimePoint) { seen.push_back(-2); }
+    } indexed{};
+    entity_link_up(indexed, 1, {});
+    entity_link_down(indexed, 1, {});
+    EXPECT_TRUE(indexed.seen == (std::vector<int>{11, 21}));
+    struct Plain
+    {
+        std::vector<int> seen{};
+        void on_link_up(statusbar::sm::TimePoint) { seen.push_back(1); }
+        void on_link_down(statusbar::sm::TimePoint) { seen.push_back(2); }
+    } plain{};
+    entity_link_up(plain, 0, {});
+    entity_link_down(plain, 0, {});
+    EXPECT_TRUE(plain.seen == (std::vector<int>{1, 2}));
+}
+
+TEST_MAIN(statusbar_avb_entity, avb_entity_interface_watch_test)

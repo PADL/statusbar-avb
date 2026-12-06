@@ -1,0 +1,204 @@
+#pragma once
+
+// Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
+// SPDX-License-Identifier: MIT
+
+/// @file avb_entity_interface_watch.hpp
+/// @brief What the entity tools' main loop does on each AVB interface of an
+/// entity (Milan v1.3 8.3.4: each its own gPTP end station, Ready on its own).
+///
+/// The adapters take an entity's per-interface surface where it has one
+/// (avb_interface_count(), on_link_up(i, t), ...) and its interface-0 surface
+/// where it has not: such an entity has one interface, and the loop runs as it
+/// always did. InterfaceWatch is the part of each cycle that is per interface:
+/// the grandmaster edge and the gPTP lock timeout.
+
+#include "statusbar/nanoavb/nanoavb.hpp"
+#include "statusbar/sm/sm.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <string_view>
+
+namespace statusbar::avb_entity {
+
+/// The AVB interfaces @p entity runs: avb_interface_count(), or 1.
+template <typename Entity>
+[[nodiscard]] auto avb_interfaces_of(Entity const& entity) -> uint16_t
+{
+    if constexpr (requires { entity.avb_interface_count(); }) {
+        return static_cast<uint16_t>(entity.avb_interface_count());
+    } else {
+        return 1;
+    }
+}
+
+/// Link Up, Link Down, a grandmaster seen or lost, the gPTP lock timeout: of
+/// AVB interface @p i of @p entity (interface 0 of one with no indexed form).
+template <typename Entity>
+void entity_link_up(Entity& entity, uint16_t const i, sm::TimePoint const time)
+{
+    if constexpr (requires { entity.on_link_up(uint16_t{}, time); }) {
+        entity.on_link_up(i, time);
+    } else {
+        entity.on_link_up(time);
+    }
+}
+
+template <typename Entity>
+void entity_link_down(Entity& entity, uint16_t const i, sm::TimePoint const time)
+{
+    if constexpr (requires { entity.on_link_down(uint16_t{}, time); }) {
+        entity.on_link_down(i, time);
+    } else {
+        entity.on_link_down(time);
+    }
+}
+
+template <typename Entity>
+void entity_gptp_announce(Entity& entity, uint16_t const i, sm::TimePoint const time, bool const has_grandmaster)
+{
+    if constexpr (requires { entity.on_gptp_announce(uint16_t{}, time, has_grandmaster); }) {
+        entity.on_gptp_announce(i, time, has_grandmaster);
+    } else {
+        entity.on_gptp_announce(time, has_grandmaster);
+    }
+}
+
+template <typename Entity>
+void entity_timeout(Entity& entity, uint16_t const i, sm::TimePoint const time)
+{
+    if constexpr (requires { entity.on_timeout(uint16_t{}, time); }) {
+        entity.on_timeout(i, time);
+    } else {
+        entity.on_timeout(time);
+    }
+}
+
+/// The supervisor state of AVB interface @p i of @p entity.
+template <typename Entity>
+[[nodiscard]] auto entity_state(Entity const& entity, uint16_t const i) -> std::string_view
+{
+    if constexpr (requires { entity.state_string(uint16_t{}); }) {
+        return entity.state_string(i);
+    } else {
+        return entity.state_string();
+    }
+}
+
+/// The net handlers of AVB interface @p i of @p entity while its control plane is up; null otherwise.
+template <typename Entity>
+[[nodiscard]] auto entity_net_handlers(Entity& entity, uint16_t const i) -> nanoavb::NanoAvbNetHandlers*
+{
+    if constexpr (requires { entity.net_handlers(uint16_t{}); }) {
+        return entity.net_handlers(i);
+    } else {
+        return entity.net_handlers();
+    }
+}
+
+/// The network interface of AVB interface @p i of @p entity: config().interface_name for 0, else
+/// config().further_interfaces[i - 1].
+template <typename Entity>
+[[nodiscard]] auto entity_interface_name(Entity const& entity, uint16_t const i) -> std::string_view
+{
+    auto const& config = entity.config();
+    return i == 0 || i > config.further_interfaces.size() ? std::string_view{config.interface_name}
+                                                          : std::string_view{config.further_interfaces[i - 1U].name};
+}
+
+/// Whether AVB interface @p i of @p entity has a grandmaster, as its Announce handler last saw: the
+/// entity's has_grandmaster(i) where it has one (a test's), else its net handlers'; false without.
+template <typename Entity>
+[[nodiscard]] auto entity_has_grandmaster(Entity& entity, uint16_t const i) -> bool
+{
+    if constexpr (requires { entity.has_grandmaster(uint16_t{}); }) {
+        return entity.has_grandmaster(i);
+    } else {
+        auto const* const handlers = entity_net_handlers(entity, i);
+        return handlers != nullptr && handlers->gptp_handler().has_grandmaster();
+    }
+}
+
+/// The per-interface part of each main-loop cycle, on the reactor thread, told the steady-clock
+/// time the loop read. For each AVB interface of the entity: a grandmaster gained or lost since the
+/// last cycle goes to on_gptp_announce (one that comes back with the same identity raises no
+/// Announce callback, and a loss raises none at all), and an interface that stays in Init, waiting
+/// for gPTP, past GPTP_LOCK_TIMEOUT is told on_timeout. The Announce handler's own callback reports a
+/// first grandmaster at once; this covers the rest.
+template <typename Entity>
+class InterfaceWatch
+{
+  public:
+    using SteadyTime = std::chrono::steady_clock::time_point;
+    /// How long an interface may wait in Init for gPTP before it is told on_timeout.
+    static constexpr auto GPTP_LOCK_TIMEOUT = std::chrono::seconds{10};
+
+    /// Watch @p entity from @p now: each interface's state and grandmaster as they are now.
+    InterfaceWatch(Entity& entity, SteadyTime const now)
+        : entity_{entity}
+        , count_{static_cast<uint16_t>(std::min<size_t>(avb_interfaces_of(entity), nanoavb::MAX_AVB_INTERFACES))}
+    {
+        for (uint16_t i = 0; i < count_; ++i) {
+            note(i, now);
+        }
+    }
+
+    /// One cycle at @p now: each interface's grandmaster edge, then its gPTP lock timeout.
+    void cycle(SteadyTime const now)
+    {
+        for (uint16_t i = 0; i < count_; ++i) {
+            follow_grandmaster(i, now);
+            follow_lock_timeout(i, now);
+        }
+    }
+
+    /// The interfaces watched.
+    [[nodiscard]] auto count() const noexcept -> uint16_t { return count_; }
+
+  private:
+    [[nodiscard]] static auto sm_time(SteadyTime const now) noexcept -> sm::TimePoint
+    {
+        return sm::TimePoint{now.time_since_epoch()};
+    }
+
+    void note(uint16_t const i, SteadyTime const now)
+    {
+        had_grandmaster_.at(i) = entity_has_grandmaster(entity_, i);
+        state_.at(i) = entity_state(entity_, i);
+        since_.at(i) = now;
+    }
+
+    void follow_grandmaster(uint16_t const i, SteadyTime const now)
+    {
+        bool const has = entity_has_grandmaster(entity_, i);
+        if (has != had_grandmaster_.at(i)) {
+            entity_gptp_announce(entity_, i, sm_time(now), has);
+        }
+        had_grandmaster_.at(i) = has;
+    }
+
+    void follow_lock_timeout(uint16_t const i, SteadyTime const now)
+    {
+        auto const state = entity_state(entity_, i);
+        if (state != state_.at(i)) {
+            state_.at(i) = state;
+            since_.at(i) = now;
+            return;
+        }
+        if (state == "Init" && now - since_.at(i) > GPTP_LOCK_TIMEOUT) {
+            entity_timeout(entity_, i, sm_time(now));
+            since_.at(i) = now;
+        }
+    }
+
+    Entity& entity_;
+    uint16_t count_;
+    std::array<bool, nanoavb::MAX_AVB_INTERFACES> had_grandmaster_{};
+    std::array<std::string_view, nanoavb::MAX_AVB_INTERFACES> state_{};
+    std::array<SteadyTime, nanoavb::MAX_AVB_INTERFACES> since_{};
+};
+
+}  // namespace statusbar::avb_entity

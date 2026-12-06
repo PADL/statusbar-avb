@@ -15,6 +15,7 @@
 #include "statusbar/avb_entity/avb_entity_tone_generator.hpp"
 
 #include "statusbar/atdecc/atdecc.hpp"
+#include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_gate.hpp"
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/buffer/span_utils.hpp"
@@ -142,6 +143,33 @@ TEST(tone_create, tone_blob_succeeds)
     EXPECT_TRUE(blob.size() > 0);
     auto result = AvbEntityToneGenerator::create(make_config_with_blob(std::move(blob)));
     EXPECT_TRUE(result.has_value());
+}
+
+// The main loop's adapters (avb_entity_interface_watch.hpp) see each AVB interface of a tone
+// generator configured on two: its count, its network interface, its own state.
+TEST(tone_create, the_main_loop_sees_each_avb_interface)
+{
+    using statusbar::avb_entity::avb_interfaces_of;
+    using statusbar::avb_entity::entity_interface_name;
+    using statusbar::avb_entity::entity_net_handlers;
+    using statusbar::avb_entity::entity_state;
+    auto config = make_config_with_blob(load_file(entity_tone_bin_path()));
+    config.interface_name = "no-such-interface-0";
+    config.further_interfaces.push_back({.name = "no-such-interface-1", .mac = ieee::Eui48{0x02, 0, 0, 0, 0, 0x02}});
+    auto result = AvbEntityToneGenerator::create(std::move(config));
+    EXPECT_TRUE(result.has_value());
+    if (!result) {
+        return;
+    }
+    auto& tone = **result;
+    EXPECT_EQ(avb_interfaces_of(tone), uint16_t{2});
+    EXPECT_TRUE(entity_interface_name(tone, 0) == "no-such-interface-0");
+    EXPECT_TRUE(entity_interface_name(tone, 1) == "no-such-interface-1");
+    EXPECT_TRUE(entity_state(tone, 1) == tone.state_string(1));
+    EXPECT_TRUE(entity_net_handlers(tone, 1) == nullptr);  // not started
+
+    auto one = AvbEntityToneGenerator::create(make_config_with_blob(load_file(entity_tone_bin_path())));
+    EXPECT_TRUE(one.has_value() && avb_interfaces_of(**one) == 1);
 }
 
 TEST(tone_create, empty_blob_fails)

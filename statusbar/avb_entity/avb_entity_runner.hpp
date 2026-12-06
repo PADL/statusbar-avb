@@ -18,6 +18,10 @@
 /// process_audio(TimePoint), on_link_up/down, on_gptp_announce,
 /// on_timeout, state_string, print_state, components(), net_handlers(),
 /// ctl/media log channels, set_log_verbosity, tx_pcap_* accessors, and
+/// optionally the per-interface forms of the events and queries
+/// (avb_interface_count(), on_link_up(i, t), ..., state_string(i),
+/// net_handlers(i); avb_entity_interface_watch.hpp), with which every AVB
+/// interface gets a link monitor, a grandmaster watch and a lock timeout, and
 /// optionally poll_timeout_ms(max_ms, now_ns), which bounds each reactor
 /// wait by the entity's next control-plane deadline, end_cycle(now_ns),
 /// called once each reactor cycle after it was served (its counters'
@@ -27,6 +31,7 @@
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_histogram_csv.hpp"
+#include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
 #include "statusbar/avb_entity/avb_entity_reactor_clock.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
@@ -59,6 +64,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <print>
 #include <string>
 #include <utility>
@@ -102,6 +108,18 @@ inline void add_identity_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOC
         "entity.model_id", "Entity Model ID (EUI-64)", entity.entity_model_id, [&entity](auto v) { entity.entity_model_id = v; });
     specs.add_device(
         "interface", "Network interface (required, e.g. eth0)", "", [&entity](auto v) { entity.interface_name = std::string{v}; });
+    specs.add_device(
+        "interface.1",
+        "Network interface of AVB_INTERFACE 1, for an entity on two AVB networks (Milan v1.3 Section 8): its own gPTP, "
+        "ADP, MVRP, MSRP, MAAP and stream port, carrying the stream outputs the model puts on AVB_INTERFACE 1. Default "
+        "empty: the entity is on 'interface' alone.",
+        "",
+        [&entity](auto v) {
+            entity.further_interfaces.clear();
+            if (!std::string_view{v}.empty()) {
+                entity.further_interfaces.push_back({.name = std::string{v}});
+            }
+        });
     specs.add<std::string>("entity.name", "Entity name (shown in ATDECC controllers)", entity.entity_name, [&entity](auto v) {
         entity.entity_name = v;
     });
@@ -508,8 +526,6 @@ class EntityMainLoop
         , tool{tool_}
         , packet_period_ns{packet_period_ns_}
         , hooks{hooks_}
-        , net_handlers{entity.net_handlers()}
-        , had_grandmaster{net_handlers != nullptr ? net_handlers->gptp_handler().has_grandmaster() : false}
     {
         result.compensation_ns = ctx.compensation_ns;
     }
@@ -530,8 +546,6 @@ class EntityMainLoop
     }
 
   private:
-    static constexpr auto GPTP_LOCK_TIMEOUT = std::chrono::seconds{10};
-
     /// After process_audio: its duration into the stats, the wake into the channels.
     void note_wake(std::chrono::steady_clock::time_point const cb_t0, ptpclient::TimerWakeInfo const& wake_info)
     {
@@ -585,7 +599,7 @@ class EntityMainLoop
     void begin_monitoring()
     {
         bring_link_up();
-        last_state_change_time = std::chrono::steady_clock::now();
+        interface_watch.emplace(entity, std::chrono::steady_clock::now());
         last_state = entity.state_string();
         last_telemetry_time = std::chrono::steady_clock::now();
         watch_grandmaster();
@@ -594,56 +608,92 @@ class EntityMainLoop
 
     // Drive the initial link-up synchronously (before the reactor runs) so the
     // supervisor leaves Down -> Init before any gPTP announce is processed,
-    // then track the interface link state continuously.
+    // then track each AVB interface's link state continuously.
     void bring_link_up()
     {
-        auto startup_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
+        auto const startup_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
         tell_link_speed_of(entity);
-        entity.on_link_up(startup_time);
-        // The monitor outlives this object in the reactor: it holds the entity, as the callbacks below do.
-        reactor.add(std::make_unique<net::LinkMonitor>(entity.config().interface_name, [&entity = entity](bool up, int64_t now_ns) {
+        for (uint16_t i = 0; i < avb_interfaces_of(entity); ++i) {
+            entity_link_up(entity, i, startup_time);
+            reactor.add(make_link_monitor(i));
+        }
+    }
+
+    /// The link monitor of AVB interface @p i. It outlives this object in the reactor: it holds the
+    /// entity, as the grandmaster callbacks do.
+    [[nodiscard]] auto make_link_monitor(uint16_t const i) -> std::unique_ptr<net::LinkMonitor>
+    {
+        return std::make_unique<net::LinkMonitor>(entity_interface_name(entity, i), [&entity = entity, i](bool up, int64_t now_ns) {
             auto const tp = TimePoint{std::chrono::nanoseconds{now_ns}};
-            if (up) {
-                tell_link_speed_of(entity);
-                entity.on_link_up(tp);
-            } else {
-                entity.on_link_down(tp);
+            if (!up) {
+                entity_link_down(entity, i, tp);
+                return;
             }
-        }));
+            if (i == 0) {
+                tell_link_speed_of(entity);
+            }
+            entity_link_up(entity, i, tp);
+        });
     }
 
     void watch_grandmaster()
     {
-        if (net_handlers != nullptr) {
-            net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
-                .grandmaster_id_changed =
-                    [&entity = entity](
-                        int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
-                        auto const id = grandmaster_id.span();
-                        logging::console().status(
-                            "gPTP: Grandmaster changed to {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} "
-                            "(priority1={}, priority2={})",
-                            id[0],
-                            id[1],
-                            id[2],
-                            id[3],
-                            id[4],
-                            id[5],
-                            id[6],
-                            id[7],
-                            announce.grandmaster_priority1.get(),
-                            announce.grandmaster_priority2.get());
-                        nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
-                        auto const sm_now = std::chrono::steady_clock::now();
-                        entity.on_gptp_announce(sm_now, true);
-                    },
-                .grandmaster_lost =
-                    [&entity = entity, handlers = net_handlers](int64_t /*now_ns*/) {
-                        logging::console().status(
-                            "gPTP: Grandmaster lost ({})", logging::static_str(handlers->gptp_handler().grandmaster_lost_reason()));
-                        nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
-                    }});
+        for (uint16_t i = 0; i < avb_interfaces_of(entity); ++i) {
+            if (auto* const handlers = entity_net_handlers(entity, i); handlers != nullptr) {
+                handlers->gptp_handler().set_callbacks(grandmaster_callbacks(i, handlers));
+            }
         }
+    }
+
+    /// What AVB interface @p i's Announce handler (of @p handlers) tells: a grandmaster changed, logged and
+    /// reported to the entity at once; a grandmaster lost, logged and reported (the main loop's watch tells
+    /// the entity, InterfaceWatch). Interface 0's lines are as they were; a further one's name it.
+    [[nodiscard]] auto grandmaster_callbacks(uint16_t const i, nanoavb::NanoAvbNetHandlers* const handlers)
+        -> nanoavb::GptpAnnounceCallbacks
+    {
+        return nanoavb::GptpAnnounceCallbacks{
+            .grandmaster_id_changed =
+                [&entity = entity,
+                 i](int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
+                    log_grandmaster_changed(i, grandmaster_id, announce);
+                    nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get(), i);
+                    entity_gptp_announce(entity, i, std::chrono::steady_clock::now(), true);
+                },
+            .grandmaster_lost =
+                [&entity = entity, handlers, i](int64_t /*now_ns*/) {
+                    logging::console().status(
+                        "gPTP{}: Grandmaster lost ({})",
+                        interface_tag(i),
+                        logging::static_str(handlers->gptp_handler().grandmaster_lost_reason()));
+                    nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0, i);
+                }};
+    }
+
+    /// "" for interface 0, " on AVB interface 1" for the next: what a log line about one says.
+    [[nodiscard]] static auto interface_tag(uint16_t const i) noexcept -> logging::StrLit
+    {
+        static_assert(nanoavb::MAX_AVB_INTERFACES == 2, "interface_tag names interface 1 alone");
+        return i == 0 ? logging::lit("") : logging::lit(" on AVB interface 1");
+    }
+
+    static void log_grandmaster_changed(
+        uint16_t const i, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce)
+    {
+        auto const id = grandmaster_id.span();
+        logging::console().status(
+            "gPTP{}: Grandmaster changed to {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} "
+            "(priority1={}, priority2={})",
+            interface_tag(i),
+            id[0],
+            id[1],
+            id[2],
+            id[3],
+            id[4],
+            id[5],
+            id[6],
+            id[7],
+            announce.grandmaster_priority1.get(),
+            announce.grandmaster_priority2.get());
     }
 
     // Drain the entity's SPSC log channels (ctl = reactor thread, media = RT
@@ -684,34 +734,15 @@ class EntityMainLoop
         }
     }
 
-    // The entity's state this cycle, noting a change at @p now.
-    auto watch_state(std::chrono::steady_clock::time_point const now)
+    // Interface 0's state this cycle, its changes logged.
+    void watch_state()
     {
         auto const current_state = entity.state_string();
         if (current_state != last_state) {
             if (tool.verbose) {
                 logging::console().status("State: {} -> {}", logging::static_str(last_state), logging::static_str(current_state));
             }
-            last_state_change_time = now;
             last_state = current_state;
-        }
-        return current_state;
-    }
-
-    // Grandmaster edge-detect runs here on the reactor/main thread (NOT the
-    // SCHED_FIFO media-timer callback) so on_gptp_announce -> the non-atomic
-    // SM/MSRP stack is only ever driven from one thread. First-acquire is
-    // also handled promptly by the grandmaster_id_changed reactor callback;
-    // this poll additionally covers GM regained with an unchanged identity,
-    // and the loss (the supervisor reports Degraded; the streams hold over).
-    void poll_grandmaster_edge(TimePoint const sm_now)
-    {
-        if (net_handlers != nullptr) {
-            bool const has_gm = net_handlers->gptp_handler().has_grandmaster();
-            if (has_gm != had_grandmaster) {
-                entity.on_gptp_announce(sm_now, has_gm);
-            }
-            had_grandmaster = has_gm;
         }
     }
 
@@ -757,12 +788,11 @@ class EntityMainLoop
     {
         reactor_cycle();
         auto const now = std::chrono::steady_clock::now();
-        auto const current_state = watch_state(now);
-        poll_grandmaster_edge(TimePoint{now.time_since_epoch()});
-        if (current_state == "Init" && now - last_state_change_time > GPTP_LOCK_TIMEOUT) {
-            entity.on_timeout(TimePoint{now.time_since_epoch()});
-            last_state_change_time = now;
-        }
+        watch_state();
+        // Each interface's grandmaster edge and lock timeout, here on the reactor/main thread (NOT the
+        // SCHED_FIFO media-timer callback) so the non-atomic SM/MSRP stack is only ever driven from one
+        // thread. First-acquire is also handled promptly by the grandmaster_id_changed callback.
+        interface_watch->cycle(now);
         print_telemetry(timer, now);
     }
 
@@ -827,8 +857,8 @@ class EntityMainLoop
     EntityRunnerHooks const& hooks;
 
     MainLoopResult result{};
-    decltype(std::declval<Entity&>().net_handlers()) net_handlers;
-    bool had_grandmaster;
+    /// Each AVB interface's grandmaster edge and lock timeout; made by begin_monitoring() once the links are up.
+    std::optional<InterfaceWatch<Entity>> interface_watch{};
 
     // Callback-duration histogram for the media timer: how long
     // process_audio() takes per wake (the timer's own stats() track only
@@ -842,7 +872,6 @@ class EntityMainLoop
     itc::Published<int64_t> last_wake_error_ns;
 
     // What the loop last saw of the entity; set by begin_monitoring() after the link is up.
-    std::chrono::steady_clock::time_point last_state_change_time{};
     decltype(std::declval<Entity&>().state_string()) last_state{};
     std::chrono::steady_clock::time_point last_telemetry_time{};
 

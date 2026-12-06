@@ -1168,6 +1168,35 @@ socket it may not open) never locks and never advertises: the ctl log
 says `ptp4l: status 0` with the errno. Such a host wants
 `gptp.grandmaster_source=announces`.
 
+### Two AVB interfaces
+
+An entity may run on two AVB networks, as Milan v1.3 Section 8 has a
+redundant entity do: `interface.1` (`further_interfaces` in the
+configuration) names the network interface of AVB_INTERFACE 1. Each
+interface is its own gPTP end station, Ready on its own (8.3.4), with
+its own ADP advertiser, MVRP and MSRP, MAAP acquirer and range file
+(`maap-range.1`), stream port, link monitor and gPTP lock timeout.
+
+The model says which stream outputs go where: a STREAM_OUTPUT's
+avb_interface_index puts it on its interface, and its redundant_streams
+list names its copy on the other one (IEEE 1722.1-2021 Table 7-8).
+Such a stream's StreamID is the MAC of its interface's NIC, with the
+interface in the seventh octet, and it is declared, probed, held back
+and sent on its own interface alone. AECP is answered out of the
+interface it came in on, and ACMP is taken and answered on the
+interface of its stream (8.3.2.5). GET_AVB_INFO and GET_AS_PATH answer
+each interface from its own state, and GET_MILAN_INFO says REDUNDANCY
+while the entity runs a redundant pair.
+
+Still to come:
+
+- the stream inputs: a model with one off interface 0 does not start;
+- a VLAN per interface: every stream takes the VLAN of interface 0's
+  Domain, the only one adopted from the wire;
+- the timestamps of interface 1's streams on interface 1's gPTP time:
+  they come from the one media clock, on interface 0's, which is right
+  where both networks follow one grandmaster.
+
 ## Constraints to preserve
 
 - RT discipline: hooks on the media/RX threads must be `inplace_function`
