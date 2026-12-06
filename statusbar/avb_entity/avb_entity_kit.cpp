@@ -2330,7 +2330,7 @@ void AvbEntityKit::refresh_waiting_talker(uint16_t const idx, TimePoint const no
 {
     // IEEE 802.1Q-2022 Clause 35.2.2.8.6: a Talker about to be declared declares the port's latency as it is now.
     auto const* const spec = std::ranges::find(talker_specs_, idx, &StreamSpec::index);
-    if (host_.is_ready() && spec != talker_specs_.end() && !talker_declared(idx)) {
+    if (host_.streams_up() && spec != talker_specs_.end() && !talker_declared(idx)) {
         readvertise_talker(*spec, now);
     }
 }
@@ -3715,7 +3715,7 @@ void AvbEntityKit::run_held_work(int64_t const now_ns)
     }
     // A TSpec an AEM hook changed (told no time), handed to MSRP at this pass's time.
     auto const pending = std::exchange(readvertise_pending_, {});
-    for (auto const& spec : pending.any() && host_.is_ready() ? std::span{talker_specs_} : std::span<StreamSpec const>{}) {
+    for (auto const& spec : pending.any() && host_.streams_up() ? std::span{talker_specs_} : std::span<StreamSpec const>{}) {
         if (pending.test(spec.index)) {
             readvertise_talker(spec, TimePoint{std::chrono::nanoseconds{now_ns}});
         }
