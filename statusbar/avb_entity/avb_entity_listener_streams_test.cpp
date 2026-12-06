@@ -24,7 +24,9 @@
 #include "statusbar/avtp/avtp_stream_common.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
+#include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/nanoavb/nanoavb_acmp.hpp"
+#include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
@@ -593,6 +595,85 @@ TEST(listener_drain, both_drain_forms_are_a_no_op_without_a_port)
     // port is attached.
     EXPECT_EQ(ls.drain_rx(statusbar::realtime::GptpClock0::from_ns(4'000'000'000LL), net::RxTimePoint{}), 0U);
     EXPECT_EQ(ls.current_gptp_ns(), 4'000'000'000LL);
+}
+
+namespace {
+
+/// A donor on two AVB interfaces: its components run MSRP on each.
+auto make_two_interface_donor() -> std::unique_ptr<AvbEntityToneGenerator>
+{
+    auto blob = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_tone.bin");
+    AvbEntityAudioIOConfig config{};
+    config.entity_id = ieee::Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    config.descriptor_storage_blob = std::move(blob);
+    config.interface_mac = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+    config.further_interfaces.push_back({.name = "no-such-interface-1", .mac = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}});
+    auto result = AvbEntityToneGenerator::create(std::move(config));
+    EXPECT_TRUE(result.has_value());
+    return std::move(*result);
+}
+
+/// Whether @p port has joined @p group.
+auto joined(StreamPort& port, ieee::Eui48 const& group) -> bool
+{
+    auto const groups = port.test_port()->joined_multicast_groups();
+    return std::ranges::find(groups, group) != groups.end();
+}
+
+/// What MSRP of AVB interface @p i holds for stream @p id.
+auto srp_state_on(nanoavb::NanoAvbComponents& components, uint16_t const i, ieee::Eui64 const& id)
+    -> std::optional<nanoavb::ListenerReservationState>
+{
+    tsn::StreamId sid{};
+    (void)tsn::load_unchecked(id.span(), &sid);
+    for (auto const& stream : components.msrp(i).listener_streams()) {
+        if (stream.stream_id == sid) {
+            return stream.state;
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+// Milan v1.3 8.3.5.1: an input on AVB interface 1 is declared by that interface's MSRP and joins its
+// talker's group on that interface's port; each port is drained.
+TEST(listener_two_interfaces, an_input_on_interface_1_declares_joins_and_receives_there)
+{
+    auto donor = make_two_interface_donor();
+    auto& components = donor->components();
+    std::atomic<int64_t> gptp{4'000'000'000LL};
+    ListenerStreams ls{1'000'000, 96'000, components, gptp, nullptr};
+    StreamPort port0;
+    StreamPort port1;
+    EXPECT_TRUE(port0.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(port1.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 2}, .interface_index = 2}).has_value());
+    itc::StopToken stop{};
+    net::MessageReactor reactor{stop, []() noexcept -> int64_t { return 0; }, 5};
+    EXPECT_TRUE(ls.attach_rx(port0, {}, reactor, true, 0).has_value());
+    EXPECT_TRUE(ls.attach_rx(port1, {}, reactor, true, 1).has_value());
+    EXPECT_FALSE(ls.attach_rx(port1, {}, reactor, true, 2).has_value());  // no such interface
+    auto secondary = make_aaf_spec(1);
+    secondary.avb_interface_index = 1;
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_TRUE(ls.open_stream(secondary).has_value());
+    EXPECT_EQ(ls.slot_for(1)->connection.avb_interface, uint16_t{1});
+
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    EXPECT_TRUE(joined(port1, GROUP));
+    EXPECT_FALSE(joined(port0, GROUP));
+    EXPECT_TRUE(srp_state_on(components, 1, STREAM_2).has_value());
+    EXPECT_FALSE(srp_state_on(components, 0, STREAM_2).has_value());
+
+    std::array<uint8_t, 64> frame{};
+    EXPECT_TRUE(port1.test_port()->inject_rx(frame).has_value());
+    EXPECT_EQ(ls.drain_rx(statusbar::realtime::GptpClock0::from_ns(4'000'000'000LL), net::RxTimePoint{}), 1U);
+
+    ls.on_listener_disconnected(1, sm::TimePoint{}, StreamInputLoss::released);
+    EXPECT_FALSE(joined(port1, GROUP));
+    auto const withdrawn = srp_state_on(components, 1, STREAM_2);
+    EXPECT_TRUE(withdrawn.has_value() && *withdrawn == nanoavb::ListenerReservationState::Idle);
+    EXPECT_EQ(ls.slot_for(1)->connection.avb_interface, uint16_t{1});  // the input stays on its interface
 }
 
 TEST(listener_consume, close_rx_keeps_the_consumers_for_the_next_open)

@@ -316,7 +316,7 @@ class AvbEntityKit
     /// when RX is on the reactor.
     auto drain_stream_rx(realtime::GptpClock0::time_point const wake_gptp, net::RxTimePoint const wake_raw) -> size_t
     {
-        return (rt_rx_handler_ != nullptr && listener_ != nullptr) ? listener_->drain_rx(wake_gptp, wake_raw) : 0;
+        return (rt_rx_handlers_[0] != nullptr && listener_ != nullptr) ? listener_->drain_rx(wake_gptp, wake_raw) : 0;
     }
 
     // --- Per-control value handlers (kit phase 4) -----------------------------
@@ -581,8 +581,9 @@ class AvbEntityKit
     [[nodiscard]] auto talker_registering_failed(uint16_t stream_index) const -> bool;
     /// The entity is locked by a controller other than @p controller.
     [[nodiscard]] auto locked_out(ieee::Eui64 const& controller) const noexcept -> bool;
-    /// This entity's gPTP grandmaster and domain, as its own ADP reports them.
-    [[nodiscard]] auto own_gptp_state() const noexcept -> atdecc::MilanGptpState;
+    /// This entity's gPTP grandmaster and domain on AVB interface @p avb_interface, as its own ADP there
+    /// reports them.
+    [[nodiscard]] auto own_gptp_state(uint16_t avb_interface) const noexcept -> atdecc::MilanGptpState;
     /// The Talker attribute SRP registers that matches @p srp (Milan v1.3 5.3.8.8).
     [[nodiscard]] auto talker_registration_for(atdecc::MilanSrpParameters const& srp) const -> atdecc::MilanTalkerRegistration;
     /// Stream input @p index as Milan v1.3 Table 5.8 reads it: its sink's binding and SRP
@@ -987,6 +988,8 @@ class AvbEntityKit
     /// none when that is no CRF input, and the first CRF input with no CRF clock source.
     [[nodiscard]] auto crf_recovery_input() const -> std::optional<uint16_t>;
     void attach_listener_rx(std::span<ieee::Eui48 const> rx_groups, net::MessageReactor& reactor);
+    /// The listener receives on each AVB interface's stream port, @p rx_groups joined on interface 0's.
+    void attach_rx_ports(std::span<ieee::Eui48 const> rx_groups, net::MessageReactor& reactor);
     /// The TX path, the diagnostics, then each talker gate open now told.
     void finish_start();
     void report_inert_controls();
@@ -1084,7 +1087,8 @@ class AvbEntityKit
 
     /// The stream RX socket handler when config.stream_rx_rt_timer keeps it
     /// out of the reactor (drained via drain_stream_rx()).
-    std::unique_ptr<net::Pollable> rt_rx_handler_{};
+    /// Each AVB interface's, kept the same way and drained with the others by drain_stream_rx().
+    std::array<std::unique_ptr<net::Pollable>, nanoavb::MAX_AVB_INTERFACES> rt_rx_handlers_{};
 
     /// MAAP dynamic-address acquisition (active only in "maap"
     /// stream_address_mode; ready() defaults true for static MACs).

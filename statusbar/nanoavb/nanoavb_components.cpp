@@ -264,9 +264,13 @@ void NanoAvbComponents::use_milan_acmp()
         std::make_unique<NanoAvbMilanAcmpTalker>(acmp_talker.entity_id(), AcmpTalkerCallbacks{}, acmp_talker.max_streams());
     milan_acmp_listener =
         std::make_unique<NanoAvbMilanAcmpListener>(acmp_listener.entity_id(), AcmpListenerCallbacks{}, acmp_listener.max_streams());
-    // Milan v1.3 4.4.1: the VLANs of the settled sinks are declared by MVRP.
+    // Milan v1.3 4.4.1: the VLANs of the settled sinks are declared by MVRP, each by the MVRP of
+    // its sink's interface (8.3.5.2).
+    milan_acmp_listener->set_sink_interface_of([this](uint16_t const stream) { return listener_stream_interface(stream); });
     milan_acmp_listener->set_on_sink_vlans_changed(
-        [this](std::span<uint16_t const> const vlans, sm::TimePoint const now) { mvrp_handler.set_sink_vlans(vlans, now); });
+        [this](std::span<uint16_t const> const vlans, sm::TimePoint const now, uint16_t const avb_interface) {
+            mvrp(avb_interface).set_sink_vlans(vlans, now);
+        });
     // Milan v1.3 5.6: such an entity advertises with valid_time 10 and by
     // Milan's advertise state machine, on each of its AVB interfaces.
     for (uint16_t i = 0; i < avb_interface_count(); ++i) {
@@ -592,10 +596,10 @@ void AtdeccNetHandler::dispatch_adp(ieee::Eui48 const& src_mac, std::span<uint8_
 void AtdeccNetHandler::note_adp(atdecc::AdpDu const& adp, sm::TimePoint const now)
 {
     // Milan v1.3 5.6.4: each bound sink follows its own talker's ADP, and a
-    // settled sink keeps its stream when the talker departs (5.5.3.6.41). The
-    // sinks hear interface 0 until the listener runs per interface.
-    if (milan_listener_ != nullptr && avb_interface_ == 0) {
-        milan_listener_->receive_adpdu(adp, now);
+    // settled sink keeps its stream when the talker departs (5.5.3.6.41). Each
+    // sink hears the ADP of its own interface (8.3.2.2).
+    if (milan_listener_ != nullptr) {
+        milan_listener_->receive_adpdu(adp, now, avb_interface_);
     }
     if (!adp.is_entity_departing()) {
         return;
@@ -628,6 +632,17 @@ void AtdeccNetHandler::dispatch_acmp_pdu(atdecc::AcmpCommandResponse const& pdu,
     if (acmp_filter_ && !acmp_filter_(pdu)) {
         return;  // another interface's (Milan v1.3 8.3.2.5)
     }
+    if (acmp_arrival_) {
+        acmp_arrival_(avb_interface_);
+    }
+    dispatch_by_profile(pdu, now);
+    if (acmp_arrival_) {
+        acmp_arrival_(std::nullopt);
+    }
+}
+
+void AtdeccNetHandler::dispatch_by_profile(atdecc::AcmpCommandResponse const& pdu, sm::TimePoint const now)
+{
     // One ACMP implementation runs: the choice was made at start-up (NanoAvbComponents::use_milan_acmp).
     if (milan_talker_ != nullptr && milan_listener_ != nullptr) {
         dispatch_milan_acmp(pdu, now);
@@ -849,10 +864,26 @@ auto NanoAvbComponents::acmp_received_on(atdecc::AcmpCommandResponse const& pdu,
     if (is_talker_message(type) && is_command(type) && pdu.talker_entity_id == us) {
         return talker_stream_interface(pdu.talker_unique_id) == avb_interface;  // to one of our talker streams
     }
-    if (pdu.listener_entity_id == us && (!is_talker_message(type) ? is_command(type) : !is_command(type))) {
-        return listener_stream_interface(pdu.listener_unique_id) == avb_interface;  // to one of our listener streams
+    if (pdu.listener_entity_id == us) {
+        if (auto const taken = listener_acmp_received_on(pdu, avb_interface)) {
+            return *taken;
+        }
     }
     return avb_interface == 0;
+}
+
+auto NanoAvbComponents::listener_acmp_received_on(
+    atdecc::AcmpCommandResponse const& pdu, uint16_t const avb_interface) const noexcept -> std::optional<bool>
+{
+    auto const type = pdu.message_type();
+    bool const controller_command = !is_talker_message(type) && is_command(type);
+    if (controller_command && acmp_is_milan() && pdu.listener_unique_id < listener_interfaces_.size()) {
+        return true;  // a controller's, taken on either interface
+    }
+    if (controller_command || (is_talker_message(type) && !is_command(type))) {
+        return listener_stream_interface(pdu.listener_unique_id) == avb_interface;  // to one of our listener streams
+    }
+    return std::nullopt;
 }
 
 auto NanoAvbComponents::acmp_interface_for(atdecc::AcmpCommandResponse const& pdu) const noexcept -> uint16_t
@@ -867,7 +898,10 @@ auto NanoAvbComponents::send_acmp(atdecc::AcmpCommandResponse const& pdu) -> boo
     // The 56-octet form on Layer 2 (see setup_nanoavb_callbacks), which is
     // also the truncated ACMPDU Milan v1.3 5.5.2.2 asks for.
     std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
-    return send_atdecc(acmp_interface_for(pdu), atdecc::ATDECC_MULTICAST_MAC, atdecc::acmp_serialize_2016(pdu, buf));
+    auto const type = pdu.message_type();
+    bool const to_controller = acmp_arrival_.has_value() && acmp_is_milan() && !is_talker_message(type) && !is_command(type);
+    auto const out = to_controller ? *acmp_arrival_ : acmp_interface_for(pdu);
+    return send_atdecc(out, atdecc::ATDECC_MULTICAST_MAC, atdecc::acmp_serialize_2016(pdu, buf));
 }
 
 void NanoAvbComponents::set_atdecc_sender(uint16_t const avb_interface, AtdeccSendFn send) noexcept
@@ -1010,6 +1044,7 @@ void NanoAvbNetHandlers::wire_acmp(AtdeccNetHandler& atdecc)
     atdecc.set_acmp_filter([components = components_, avb_interface = avb_interface_](atdecc::AcmpCommandResponse const& pdu) {
         return components->acmp_received_on(pdu, avb_interface);
     });
+    atdecc.set_acmp_arrival([components = components_](std::optional<uint16_t> const i) { components->note_acmp_arrival(i); });
     // Null for an entity that runs IEEE 1722.1 ACMP: nothing changes for it. Interface 0's handler holds the Milan
     // pair's senders; a further one dispatches to the pair the commands for its streams.
     if (avb_interface_ == 0) {

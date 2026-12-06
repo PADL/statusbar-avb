@@ -112,6 +112,7 @@ struct ListenerRig
     Eui48 connected_dest{};
     Eui64 lock_holder{};
     atdecc::MilanGptpState gptp{.grandmaster_id = GRANDMASTER, .domain_number = 0};
+    atdecc::MilanGptpState gptp_1{.grandmaster_id = GRANDMASTER, .domain_number = 0};  ///< AVB interface 1's
     MilanTalkerRegistration registration{MilanTalkerRegistration::None};
     NanoAvbMilanAcmpListener listener{LISTENER, AcmpListenerCallbacks{}, 3};
 
@@ -136,7 +137,7 @@ struct ListenerRig
             },
             [this](uint16_t const index, TimePoint) { disconnected.push_back(index); });
         listener.set_locked_out([this](Eui64 const& controller) { return lock_holder != Eui64{} && lock_holder != controller; });
-        listener.set_gptp_state([this]() { return gptp; });
+        listener.set_gptp_state([this](uint16_t const avb_interface) { return avb_interface == 0 ? gptp : gptp_1; });
         listener.set_talker_registration([this](atdecc::MilanSrpParameters const&) { return registration; });
         listener.set_random_delay([]() { return std::chrono::milliseconds{100}; });
         listener.set_on_bindings_changed([this]() { log.emplace_back("saved"); });
@@ -396,6 +397,29 @@ TEST(nanoavb_milan_listener, a_response_reaches_only_the_sink_it_names)
     EXPECT_EQ(rig.state(0), MilanSinkState::PrbWResp);
 }
 
+// Milan v1.3 8.3.2.2: a sink follows its talker on its own network. Sink 1 is on AVB interface 1:
+// the talker's ADP heard on interface 0 reaches sink 0 and sink 2 alone, and the same ADP heard on
+// interface 1 reaches sink 1, against interface 1's own gPTP state (8.3.4).
+TEST(nanoavb_milan_listener, a_sink_hears_its_talker_on_its_own_interface)
+{
+    ListenerRig rig;
+    rig.listener.set_sink_interface_of([](uint16_t const stream) { return stream == 1 ? uint16_t{1} : uint16_t{0}; });
+    for (uint16_t sink = 0; sink < 3; ++sink) {
+        EXPECT_TRUE(rig.listener.restore_binding(MilanBinding{.listener_unique_id = sink, .talker_entity_id = TALKER}, at(0)));
+    }
+    rig.listener.receive_adpdu(available(TALKER, 1), at(100), 0);
+    EXPECT_EQ(rig.state(0), MilanSinkState::PrbWDelay);
+    EXPECT_EQ(rig.state(1), MilanSinkState::PrbWAvail);
+    EXPECT_EQ(rig.state(2), MilanSinkState::PrbWDelay);
+
+    rig.gptp_1.domain_number = 1;  // interface 1's network is on another domain than the talker says
+    rig.listener.receive_adpdu(available(TALKER, 2), at(150), 1);
+    EXPECT_EQ(rig.state(1), MilanSinkState::PrbWAvail);
+    rig.gptp_1.domain_number = 0;
+    rig.listener.receive_adpdu(available(TALKER, 3), at(200), 1);
+    EXPECT_EQ(rig.state(1), MilanSinkState::PrbWDelay);
+}
+
 TEST(nanoavb_milan_listener, adp_reaches_the_sinks_bound_to_its_sender_on_our_gptp_domain)
 {
     ListenerRig rig;
@@ -421,6 +445,19 @@ TEST(nanoavb_milan_listener, adp_reaches_the_sinks_bound_to_its_sender_on_our_gp
     EXPECT_EQ(rig.state(0), MilanSinkState::PrbWResp);
     EXPECT_EQ(rig.state(2), MilanSinkState::PrbWResp);
     EXPECT_EQ(*rig.listener.next_deadline(), at(300) + atdecc::MILAN_TMR_NO_RESP);
+}
+
+// The same for a sink on AVB interface 1: what was heard counts against interface 1's gPTP state (Milan v1.3 8.3.4).
+TEST(nanoavb_milan_listener, a_bind_of_a_sink_on_interface_1_weighs_what_was_heard_by_interface_1s_gptp)
+{
+    using atdecc::MilanDiscoveryState;
+    auto const bind = command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND, TALKER, 1, LISTENER, 1);
+    atdecc::MilanHeardAdvertisement const heard{.adp = available(TALKER, 4), .valid_until = at(9000)};
+    ListenerRig rig;
+    rig.listener.set_sink_interface_of([](uint16_t const stream) { return stream == 1 ? uint16_t{1} : uint16_t{0}; });
+    rig.gptp.domain_number = 1;  // interface 0's network is elsewhere; interface 1's is the talker's
+    EXPECT_TRUE(rig.listener.receive_controller_command(bind, at(1000), heard));
+    EXPECT_EQ(rig.listener.sink(1)->discovery_state(), MilanDiscoveryState::TkDiscovered);
 }
 
 TEST(nanoavb_milan_listener, a_bind_is_given_what_was_heard_of_its_talker_before_it)
@@ -715,13 +752,16 @@ struct VlanRig
     ListenerRig rig{};
     std::vector<std::vector<uint16_t>> told{};
     std::vector<TimePoint> when{};
+    std::vector<uint16_t> interfaces{};  ///< the AVB interface each list in told is of
 
     VlanRig()
     {
-        rig.listener.set_on_sink_vlans_changed([this](std::span<uint16_t const> const vlans, TimePoint const now) {
-            told.emplace_back(vlans.begin(), vlans.end());
-            when.push_back(now);
-        });
+        rig.listener.set_on_sink_vlans_changed(
+            [this](std::span<uint16_t const> const vlans, TimePoint const now, uint16_t const avb_interface) {
+                told.emplace_back(vlans.begin(), vlans.end());
+                when.push_back(now);
+                interfaces.push_back(avb_interface);
+            });
     }
     VlanRig(VlanRig const&) = delete;
     auto operator=(VlanRig const&) -> VlanRig& = delete;
@@ -743,6 +783,24 @@ struct VlanRig
 };
 
 }  // namespace
+
+// Milan v1.3 8.3.5.2: each interface's MVRP declares the VLANs of its own sinks. Two sinks on one VLAN
+// on two interfaces are two lists, each told; the second is told though the VLANs of both together
+// stay the same.
+TEST(nanoavb_milan_listener, the_vlans_of_the_sinks_are_told_by_interface)
+{
+    VlanRig vlans;
+    vlans.rig.listener.set_sink_interface_of([](uint16_t const stream) { return stream == 1 ? uint16_t{1} : uint16_t{0}; });
+    vlans.settle(0, 2, at(5));
+    vlans.settle(1, 2, at(6));
+    EXPECT_TRUE((vlans.told == std::vector<std::vector<uint16_t>>{{2}, {2}}));
+    EXPECT_TRUE((vlans.interfaces == std::vector<uint16_t>{0, 1}));
+    EXPECT_TRUE((vlans.rig.listener.sink_vlans(1) == NanoAvbMilanAcmpListener::SinkVlans{2}));
+    vlans.unbind(1, at(10));
+    EXPECT_TRUE(vlans.told.back().empty());
+    EXPECT_EQ(vlans.interfaces.back(), uint16_t{1});
+    EXPECT_TRUE((vlans.rig.listener.sink_vlans(0) == NanoAvbMilanAcmpListener::SinkVlans{2}));
+}
 
 TEST(nanoavb_milan_listener, the_vlans_of_the_settled_sinks_are_told_when_the_list_changes)
 {
@@ -806,8 +864,9 @@ TEST(nanoavb_milan_listener, the_vlan_is_told_before_the_connect_and_taken_away_
     vlans.rig.listener.set_connection_callbacks(
         [&order](uint16_t, Eui64 const&, Eui48, TimePoint) { order.emplace_back("connect"); },
         [&order](uint16_t, TimePoint) { order.emplace_back("disconnect"); });
-    vlans.rig.listener.set_on_sink_vlans_changed(
-        [&order](std::span<uint16_t const> const list, TimePoint) { order.emplace_back(list.empty() ? "no vlan" : "vlan"); });
+    vlans.rig.listener.set_on_sink_vlans_changed([&order](std::span<uint16_t const> const list, TimePoint, uint16_t) {
+        order.emplace_back(list.empty() ? "no vlan" : "vlan");
+    });
     vlans.settle(0, 7, at(0));
     vlans.unbind(0, at(10));
     EXPECT_TRUE((order == std::vector<std::string>{"vlan", "connect", "disconnect", "no vlan"}));
@@ -824,7 +883,7 @@ TEST(nanoavb_milan_listener, its_own_random_delay_stays_within_a_second_and_vari
         auto const now = at(round * 20'000);
         for (auto* listener : {&a, &b}) {
             EXPECT_TRUE(listener->restore_binding(MilanBinding{.listener_unique_id = 0, .talker_entity_id = TALKER}, now));
-            listener->set_gptp_state([]() { return atdecc::MilanGptpState{.grandmaster_id = GRANDMASTER}; });
+            listener->set_gptp_state([](uint16_t) { return atdecc::MilanGptpState{.grandmaster_id = GRANDMASTER}; });
             listener->receive_adpdu(available(TALKER, 1), now);
             EXPECT_EQ(listener->sink(0)->state(), MilanSinkState::PrbWDelay);
             auto const delay = *listener->sink(0)->context().timer - now;

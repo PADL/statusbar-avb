@@ -132,18 +132,19 @@ class KitUnderTest
   public:
     /// @p crf_clock_source: the clock source index that follows the CRF input, in force from the
     /// start (the kit is made with clock source 0 active); none by default.
-    /// @p edit_talkers: a change to the talker table the blob gives, made before the kit is (a stream moved to
+    /// @p edit_talkers, @p edit_listeners: a change to the table the blob gives, made before the kit is (a stream moved to
     /// another AVB interface, a redundant pair named).
     using SpecsEdit = std::function<void(StreamSpecs&)>;
     explicit KitUnderTest(
         AvbEntityAudioIOConfig config,
         std::optional<uint16_t> const crf_clock_source = std::nullopt,
-        SpecsEdit const& edit_talkers = {})
+        SpecsEdit const& edit_talkers = {},
+        SpecsEdit const& edit_listeners = {})
         : config_{std::move(config)}
         , storage_{*atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{config_.descriptor_storage_blob})}
         , handler_{storage_, config_.entity_id, config_.entity_model_id, "1.0", "kit test", std::nullopt, true}
         , talker_specs_{edited(*talker_stream_specs(storage_, 0), edit_talkers)}
-        , listener_specs_{*listener_stream_specs(storage_, 0)}
+        , listener_specs_{edited(*listener_stream_specs(storage_, 0), edit_listeners)}
         , kit_{
               config_,
               handler_,
@@ -5962,6 +5963,181 @@ TEST(avb_entity_kit_two_interfaces, addresses_lost_on_one_interface_fail_its_str
     probe_talker_stream(kit, kit.talker_specs()[1].index, TimePoint{std::chrono::seconds{5}}, 1);
     EXPECT_TRUE(!sent.empty() && sent.back().status() == atdecc::ACMP_STATUS_TALKER_DEST_MAC_FAIL);
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{6}}));
+}
+
+// Milan v1.3 8.2.4: a stream input on AVB_INTERFACE 1 is the secondary network's. The kit takes it, routes its ACMP
+// there and starts; with no network interface for AVB_INTERFACE 1 it does not.
+TEST(avb_entity_kit_two_interfaces, a_stream_input_on_interface_1_is_taken_and_routed_there)
+{
+    auto const input_on_1 = [](StreamSpecs& specs) { specs[0].avb_interface_index = 1; };
+    KitUnderTest kit{two_interface_config("milan13"), std::nullopt, {}, input_on_1};
+    auto const& components = kit->host().components();
+    auto const input = kit->listener_specs()[0].index;
+    EXPECT_EQ(components.listener_stream_interface(input), uint16_t{1});
+    EXPECT_EQ(components.milan_acmp_listener->sink_interface(input), uint16_t{1});
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+
+    KitUnderTest alone{make_config(2, "milan13", true), std::nullopt, {}, input_on_1};
+    EXPECT_FALSE(alone.start(TimePoint{std::chrono::seconds{1}}));
+}
+
+namespace {
+
+constexpr Eui64 REDUNDANT_TALKER{0x00, 0x1C, 0xAB, 0xFF, 0xFE, 0x00, 0x00, 0x10};
+constexpr Eui64 TALKER_STREAM_1{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x10, 0x00, 0x01};
+constexpr Eui48 TALKER_DEST_1{0x91, 0xE0, 0xF0, 0x00, 0xAA, 0x01};
+constexpr Eui64 SECONDARY_GM{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x00, 0x00, 0x01};
+
+/// The ACMP PDUs among the ATDECC @p frames.
+auto acmp_pdus(std::vector<std::vector<uint8_t>> const& frames) -> std::vector<atdecc::AcmpCommandResponse>
+{
+    std::vector<atdecc::AcmpCommandResponse> pdus{};
+    for (auto const& frame : frames) {
+        if (frame.size() >= atdecc::AcmpDu::LENGTH && frame[0] == avtp::AvtpSubtype::acmp) {
+            atdecc::AcmpDu du{};
+            span_load(du, std::span<uint8_t const>{frame});
+            pdus.push_back(atdecc::acmp_command_response_from_pdu(du));
+        }
+    }
+    return pdus;
+}
+
+/// A bridge on interface 1's network registers @p talker's Talker Advertise with @p kit's MSRP there.
+void bridge_on_interface_1_declares(KitUnderTest& kit, nanoavb::TalkerStreamSrpInfo const& talker, TimePoint now)
+{
+    std::vector<std::vector<uint8_t>> out;
+    nanoavb::MsrpHandler<> bridge{
+        statusbar::srp::msrp::MsrpConfig{}, nanoavb::MsrpCallbacks{.send_packet = [&out](std::span<uint8_t const> p) {
+            out.emplace_back(p.begin(), p.end());
+            return true;
+        }}};
+    bridge.set_domain(DomainInfo{.sr_class_id = 6, .sr_class_priority = 3, .sr_class_vid = 2});
+    (void)bridge.declare_domain(now);
+    (void)bridge.talker_advertise(talker, now);
+    auto& msrp = kit->host().components().msrp(1);
+    for (int round = 0; round < 6; ++round) {
+        now += std::chrono::milliseconds{120};
+        bridge.tick(now);
+        msrp.tick(now);
+        for (auto const& packet : out) {
+            msrp.receive_packet(packet, now);
+        }
+        out.clear();
+    }
+}
+
+}  // namespace
+
+// Milan v1.3 8.3 for a redundant listener: a sink on AVB interface 1 discovers its talker by interface 1's ADP against
+// interface 1's grandmaster, probes it there, settles, and finds its Talker attribute registered by interface 1's MSRP.
+TEST(avb_entity_kit_two_interfaces, a_sink_on_interface_1_settles_on_what_interface_1_registers)
+{
+    using std::chrono::seconds;
+    KitUnderTest kit{
+        two_interface_config("milan13"), std::nullopt, {}, [](StreamSpecs& specs) { specs[0].avb_interface_index = 1; }};
+    auto& components = kit->host().components();
+    auto const input = kit->listener_specs()[0].index;
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    std::vector<std::vector<uint8_t>> sent_1{};
+    kit->host().net_handlers(1)->atdecc_handler().set_send_tap([&sent_1](Eui48 const&, std::span<uint8_t const> const frame) {
+        sent_1.emplace_back(frame.begin(), frame.end());
+        return true;
+    });
+    nanoavb::report_grandmaster(components, gptp::ClockIdentity{SECONDARY_GM}, 0, 1);  // interface 1's network
+    nanoavb::report_grandmaster(components, gptp::ClockIdentity{Eui64{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x00, 0x00, 0x09}}, 0, 0);
+
+    atdecc::AdpDu adp{};
+    adp.init_entity_available(REDUNDANT_TALKER, 5);
+    adp.available_index = 1;
+    adp.gptp_grandmaster_id = gptp::ClockIdentity{SECONDARY_GM};
+    std::array<uint8_t, atdecc::AdpDu::LENGTH> adp_frame{};
+    span_store(std::span<uint8_t>{adp_frame}, adp);
+    kit->host().net_handlers(1)->atdecc_handler().dispatch_frame(
+        ns_of(TimePoint{seconds{2}}), Eui48{0x02, 0, 0, 0, 0, 0x10}, adp_frame);
+
+    atdecc::AcmpCommandResponse bind{};
+    bind.init_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);
+    bind.controller_entity_id = Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    bind.talker_entity_id = REDUNDANT_TALKER;
+    bind.talker_unique_id = 1;
+    bind.listener_entity_id = components.acmp_listener.entity_id();
+    bind.listener_unique_id = input;
+    receive_acmp(kit, bind, TimePoint{seconds{3}}, 0);  // a controller on the primary network binds the secondary sink
+    // Its talker's ADP heard on interface 1 discovers it, interface 1's grandmaster being the talker's (8.3.4).
+    adp.available_index = 2;
+    span_store(std::span<uint8_t>{adp_frame}, adp);
+    kit->host().net_handlers(1)->atdecc_handler().dispatch_frame(
+        ns_of(TimePoint{seconds{3}}), Eui48{0x02, 0, 0, 0, 0, 0x10}, adp_frame);
+    EXPECT_EQ(components.milan_acmp_listener->sink(input)->discovery_state(), atdecc::MilanDiscoveryState::TkDiscovered);
+
+    auto const pdus = acmp_pdus(sent_1);
+    auto const probe = std::ranges::find_if(
+        pdus, [](auto const& pdu) { return pdu.message_type() == atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND; });
+    EXPECT_TRUE(probe != pdus.end());  // discovered on interface 1's grandmaster: probed out of interface 1
+    if (probe == pdus.end()) {
+        return;
+    }
+    auto answer = *probe;
+    answer.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+    answer.stream_id = TALKER_STREAM_1;
+    answer.stream_dest_mac = TALKER_DEST_1;
+    answer.stream_vlan_id = 2;
+    receive_acmp(kit, answer, TimePoint{seconds{3}}, 1);
+    auto const* const sink = components.milan_acmp_listener->sink(input);
+    EXPECT_EQ(sink->state(), atdecc::MilanSinkState::SettledNoRsv);
+
+    nanoavb::TalkerStreamSrpInfo talker{};
+    (void)tsn::load_unchecked(TALKER_STREAM_1.span(), &talker.stream_id);
+    talker.dest_address = TALKER_DEST_1;
+    talker.vlan_id = 2;
+    talker.max_frame_size = 64;
+    talker.max_interval_frames = 1;
+    talker.accumulated_latency = 12'345;
+    bridge_on_interface_1_declares(kit, talker, TimePoint{seconds{4}});
+    EXPECT_EQ(sink->state(), atdecc::MilanSinkState::SettledRsvOk);
+
+    // Milan v1.3 Table 5.8: GET_STREAM_INFO of the input reports the Talker attribute interface 1 registers.
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_GET_STREAM_INFO, atdecc::aem::AemGetStreamInfoCommandPayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemGetStreamInfoCommandPayload const asked{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_INPUT, .descriptor_index = input};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    EXPECT_EQ(components.aem_handler.handle_command(header, make_const_span(asked), out).status, atdecc::AEM_STATUS_SUCCESS);
+    atdecc::aem::AemStreamInfoPayload info{};
+    span_load(info, std::span<uint8_t const>{out}.first(atdecc::aem::AemStreamInfoPayload::LENGTH));
+    EXPECT_EQ(info.msrp_accumulated_latency.get(), 12'345U);
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{6}}));
+}
+
+// The listener receives on interface 1's stream port too.
+TEST(avb_entity_kit_two_interfaces, the_listener_receives_on_each_interfaces_port)
+{
+    KitUnderTest kit{
+        two_interface_config("milan13"), std::nullopt, {}, [](StreamSpecs& specs) { specs[0].avb_interface_index = 1; }};
+    EXPECT_TRUE(kit->stream_port(0).open_test({.hardware_address = MAC_0}).has_value());
+    EXPECT_TRUE(kit->stream_port(1).open_test({.hardware_address = MAC_1, .interface_index = 2}).has_value());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    std::array<uint8_t, 64> frame{};
+    EXPECT_TRUE(kit->stream_port(1).test_port()->inject_rx(frame).has_value());
+    EXPECT_EQ(kit->listener()->drain_rx(realtime::GptpClock0::from_ns(4'000'000'000LL), net::RxTimePoint{}), 1U);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
+// GET_MILAN_INFO says REDUNDANCY for an entity whose stream inputs alone are redundant pairs.
+TEST(avb_entity_kit_two_interfaces, redundant_inputs_alone_say_redundancy)
+{
+    auto config = make_io_config(Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x31}, "milan13");
+    config.milan = true;
+    config.further_interfaces.push_back({.name = "no-such-interface-1", .mac = MAC_1});
+    KitUnderTest kit{std::move(config), std::nullopt, {}, [](StreamSpecs& specs) {
+                         specs[1].redundant_peer = specs[2].index;
+                         specs[2].redundant_peer = specs[1].index;
+                         specs[2].avb_interface_index = 1;
+                     }};
+    auto const flags = kit->host().components().aem_handler.milan_info()->features_flags;
+    EXPECT_EQ(flags & atdecc::MVU_FEATURE_REDUNDANCY, atdecc::MVU_FEATURE_REDUNDANCY);
 }
 
 // More further interfaces than the host runs: the entity does not start.

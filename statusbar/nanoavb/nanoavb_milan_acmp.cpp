@@ -141,19 +141,22 @@ void NanoAvbMilanAcmpListener::note_sink_vlan(uint16_t const index, uint16_t con
     if (index >= sink_vlan_.size()) {
         return;
     }
-    auto const before = sink_vlans();
+    auto const avb_interface = sink_interface(index);
+    auto const before = sink_vlans(avb_interface);
     sink_vlan_[index] = vlan_id;
-    auto const vlans = sink_vlans();
+    auto const vlans = sink_vlans(avb_interface);
     if (vlans != before && on_sink_vlans_changed_) {
-        on_sink_vlans_changed_(vlans, now);
+        on_sink_vlans_changed_(vlans, now, avb_interface);
     }
 }
 
-auto NanoAvbMilanAcmpListener::sink_vlans() const -> SinkVlans
+auto NanoAvbMilanAcmpListener::sink_vlans(uint16_t const avb_interface) const -> SinkVlans
 {
     SinkVlans vlans{};
-    for (uint16_t const vlan_id : sink_vlan_) {
-        if (vlan_id != 0 && std::ranges::find(vlans, vlan_id) == vlans.end()) {
+    for (uint16_t index = 0; index < sink_vlan_.size(); ++index) {
+        uint16_t const vlan_id = sink_vlan_[index];
+        bool const here = sink_interface(index) == avb_interface;
+        if (here && vlan_id != 0 && std::ranges::find(vlans, vlan_id) == vlans.end()) {
             vlans.push_back(vlan_id);
         }
     }
@@ -255,7 +258,7 @@ void NanoAvbMilanAcmpListener::treat_controller_command(
     }
     found->on_command(cmd, is_locked_out(cmd.controller_entity_id), event_time);
     if (heard.has_value() && cmd.message_type() == ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND) {
-        auto const own = gptp_state_ ? gptp_state_() : atdecc::MilanGptpState{};
+        auto const own = gptp_state_ ? gptp_state_(sink_interface(cmd.listener_unique_id.get())) : atdecc::MilanGptpState{};
         found->on_advertisement_heard_earlier(heard->adp, own, heard->valid_until, event_time);
     }
 }
@@ -273,11 +276,13 @@ auto NanoAvbMilanAcmpListener::receive_talker_response(AcmpCommandResponse const
     return true;
 }
 
-void NanoAvbMilanAcmpListener::receive_adpdu(atdecc::AdpDu const& adp, TimePoint const event_time)
+void NanoAvbMilanAcmpListener::receive_adpdu(atdecc::AdpDu const& adp, TimePoint const event_time, uint16_t const avb_interface)
 {
-    auto const own = gptp_state_ ? gptp_state_() : atdecc::MilanGptpState{};
-    for (auto& each : sinks_) {
-        each.on_adp(adp, own, event_time);
+    auto const own = gptp_state_ ? gptp_state_(avb_interface) : atdecc::MilanGptpState{};
+    for (uint16_t index = 0; index < sinks_.size(); ++index) {
+        if (sink_interface(index) == avb_interface) {
+            sinks_[index].on_adp(adp, own, event_time);
+        }
     }
 }
 

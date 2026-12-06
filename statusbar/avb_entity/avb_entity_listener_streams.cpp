@@ -201,6 +201,7 @@ auto ListenerStreams::new_slot(StreamSpec const& spec) -> ListenerStreamSlot&
 {
     auto& slot = slots_.emplace_back();  // in place: the slot holds atomics
     slot.spec = spec;
+    slot.connection.avb_interface = spec.avb_interface_index;
     slot.counters.margin_histogram.configure(margin_histogram_config_);
     return slot;
 }
@@ -400,17 +401,21 @@ auto ListenerStreams::slot_of(StreamKind const kind) const noexcept -> ListenerS
 }
 
 auto ListenerStreams::attach_rx(
-    StreamPort& port, std::span<ieee::Eui48 const> const static_groups, net::MessageReactor& reactor, bool const keep_handler)
-    -> StatusValue<std::unique_ptr<net::Pollable>>
+    StreamPort& port,
+    std::span<ieee::Eui48 const> const static_groups,
+    net::MessageReactor& reactor,
+    bool const keep_handler,
+    uint16_t const avb_interface) -> StatusValue<std::unique_ptr<net::Pollable>>
 {
-    if (!port.valid()) {
+    if (!port.valid() || avb_interface >= ports_.size()) {
         return failure(std::errc::io_error);
     }
-    port_ = &port;
+    ports_.at(avb_interface) = &port;
     // The reactor owns a tick on neither clock: its adapter reads the RX clock
     // once per pass and stamps with the last media wake's gPTP time.
-    auto rx = std::make_unique<StreamRxHandler>(
-        port, static_groups, [this] { (void)drain_rx(realtime::GptpClock0::from_ns(current_gptp_ns()), net::rx_clock_now()); });
+    auto rx = std::make_unique<StreamRxHandler>(port, static_groups, [this, avb_interface] {
+        (void)drain_port(avb_interface, realtime::GptpClock0::from_ns(current_gptp_ns()), net::rx_clock_now());
+    });
     if (keep_handler) {
         return success(std::unique_ptr<net::Pollable>{std::move(rx)});
     }
@@ -437,18 +442,18 @@ void ListenerStreams::close_rx() noexcept
         }
     }
     slots_.clear();
-    port_ = nullptr;
+    ports_.fill(nullptr);
 }
 
-auto ListenerStreams::take_rx_frame(net::RxTimePoint const rx_now) -> std::optional<size_t>
+auto ListenerStreams::take_rx_frame(StreamPort& port, net::RxTimePoint const rx_now) -> std::optional<size_t>
 {
-    StreamPort::Guard const guard{*port_};
-    auto rx = port_->port().rx_start(rx_now);
+    StreamPort::Guard const guard{port};
+    auto rx = port.port().rx_start(rx_now);
     if (!rx || !rx->has_value()) {
         return std::nullopt;
     }
     size_t const length = copy_avtpdu((*rx)->buffer);
-    (void)port_->port().rx_release((*rx)->handle);
+    (void)port.port().rx_release((*rx)->handle);
     return length;
 }
 
@@ -467,7 +472,18 @@ auto ListenerStreams::copy_avtpdu(std::span<uint8_t const> const frame) -> size_
 
 auto ListenerStreams::drain_rx(realtime::GptpClock0::time_point const gptp_now, net::RxTimePoint const rx_now) -> size_t
 {
-    if (port_ == nullptr) {
+    size_t drained = 0;
+    for (uint16_t i = 0; i < ports_.size(); ++i) {
+        drained += drain_port(i, gptp_now, rx_now);
+    }
+    return drained;
+}
+
+auto ListenerStreams::drain_port(
+    uint16_t const avb_interface, realtime::GptpClock0::time_point const gptp_now, net::RxTimePoint const rx_now) -> size_t
+{
+    auto* const port = port_of(avb_interface);
+    if (port == nullptr) {
         return 0;
     }
     // Drain every queued frame in one pass (the arrival rate is 8000/s = 125 us apart;
@@ -479,17 +495,22 @@ auto ListenerStreams::drain_rx(realtime::GptpClock0::time_point const gptp_now, 
     // per-cycle budget of frames between begin_cycle() and end_cycle(), and
     // without the begin the budget is never reset: the first 32 frames
     // arrive and nothing after them.
-    begin_port_cycle();
-    size_t const drained = drain_frames(gptp_now.time_since_epoch(), rx_now);
-    end_port_cycle();
+    begin_port_cycle(*port);
+    size_t const drained = drain_frames(*port, gptp_now.time_since_epoch(), rx_now);
+    end_port_cycle(*port);
     return drained;
 }
 
-auto ListenerStreams::drain_frames(avtp::Nanoseconds const now, net::RxTimePoint const rx_now) -> size_t
+auto ListenerStreams::port_of(uint16_t const avb_interface) const noexcept -> StreamPort*
+{
+    return avb_interface < ports_.size() ? ports_.at(avb_interface) : nullptr;
+}
+
+auto ListenerStreams::drain_frames(StreamPort& port, avtp::Nanoseconds const now, net::RxTimePoint const rx_now) -> size_t
 {
     size_t drained = 0;
     while (drained < MAX_DRAIN_PER_CALL) {
-        auto const length = take_rx_frame(rx_now);
+        auto const length = take_rx_frame(port, rx_now);
         if (!length) {
             break;  // the port is empty: the one thing that ends a pass
         }
@@ -504,17 +525,17 @@ auto ListenerStreams::drain_frames(avtp::Nanoseconds const now, net::RxTimePoint
     return drained;
 }
 
-void ListenerStreams::begin_port_cycle()
+void ListenerStreams::begin_port_cycle(StreamPort& port)
 {
-    StreamPort::Guard const guard{*port_};
-    port_->port().begin_cycle();
+    StreamPort::Guard const guard{port};
+    port.port().begin_cycle();
 }
 
-void ListenerStreams::end_port_cycle()
+void ListenerStreams::end_port_cycle(StreamPort& port)
 {
     // The ring backends refill their receive ring here; rawnet has nothing to do.
-    StreamPort::Guard const guard{*port_};
-    (void)port_->port().end_cycle();
+    StreamPort::Guard const guard{port};
+    (void)port.port().end_cycle();
 }
 
 auto ListenerStreams::find_slot_for_frame(std::span<uint8_t const> frame) -> ListenerStreamSlot*
@@ -1199,25 +1220,27 @@ auto ListenerStreams::group_to_join(ieee::Eui48 const dest_mac) noexcept -> std:
     return std::nullopt;
 }
 
-auto ListenerStreams::join_group(std::optional<ieee::Eui48> const group) -> std::optional<ieee::Eui48>
+auto ListenerStreams::join_group(std::optional<ieee::Eui48> const group, uint16_t const avb_interface) -> std::optional<ieee::Eui48>
 {
-    if (!group.has_value() || port_ == nullptr) {
+    auto* const port = port_of(avb_interface);
+    if (!group.has_value() || port == nullptr) {
         return std::nullopt;
     }
-    StreamPort::Guard const guard{*port_};
-    if (!port_->port().join_multicast(*group).has_value()) {
+    StreamPort::Guard const guard{*port};
+    if (!port->port().join_multicast(*group).has_value()) {
         return std::nullopt;
     }
     return group;
 }
 
-void ListenerStreams::leave_group(std::optional<ieee::Eui48> const group)
+void ListenerStreams::leave_group(std::optional<ieee::Eui48> const group, uint16_t const avb_interface)
 {
-    if (!group.has_value() || port_ == nullptr) {
+    auto* const port = port_of(avb_interface);
+    if (!group.has_value() || port == nullptr) {
         return;
     }
-    StreamPort::Guard const guard{*port_};
-    (void)port_->port().leave_multicast(*group);
+    StreamPort::Guard const guard{*port};
+    (void)port->port().leave_multicast(*group);
 }
 
 void ListenerStreams::take_connection(
@@ -1226,26 +1249,26 @@ void ListenerStreams::take_connection(
     // A stream this slot already declared and is leaving behind is withdrawn;
     // the same stream again is one declaration (listener_attach is idempotent).
     if (held.stream_id.is_set() && held.stream_id != stream_id) {
-        (void)components_.msrp_handler.listener_withdraw(to_stream_id(held.stream_id), now);
+        (void)components_.msrp(held.avb_interface).listener_withdraw(to_stream_id(held.stream_id), now);
     }
     held.stream_id = stream_id;
     // One membership per slot: the same group again is kept as it is, a
     // different one replaces it, join and leave balanced either way.
     if (held.group != group) {
-        leave_group(held.group);
-        held.group = join_group(group);
+        leave_group(held.group, held.avb_interface);
+        held.group = join_group(group, held.avb_interface);
     }
 }
 
 void ListenerStreams::release_connection(ListenerConnection& held, sm::TimePoint const now)
 {
     if (held.stream_id.is_set()) {
-        (void)components_.msrp_handler.listener_withdraw(to_stream_id(held.stream_id), now);
+        (void)components_.msrp(held.avb_interface).listener_withdraw(to_stream_id(held.stream_id), now);
     }
     // Release the talker's stream group so per-connection dest-MAC churn does
     // not pile up stale NIC multicast filter entries.
-    leave_group(held.group);
-    held = ListenerConnection{};
+    leave_group(held.group, held.avb_interface);
+    held = ListenerConnection{.avb_interface = held.avb_interface};
 }
 
 void ListenerStreams::log_connected(uint16_t const stream_index, ieee::Eui48 const dest_mac, bool const ready, bool const joined)
@@ -1279,13 +1302,16 @@ void ListenerStreams::log_settled(
 }
 
 auto ListenerStreams::attach_ready(
-    ieee::Eui64 const& stream_id, sm::TimePoint const now, std::optional<nanoavb::TalkerMatch> const& only) -> bool
+    uint16_t const avb_interface,
+    ieee::Eui64 const& stream_id,
+    sm::TimePoint const now,
+    std::optional<nanoavb::TalkerMatch> const& only) -> bool
 {
     // Attach (kit phase 5d): declares Ready when the talker's Advertise is
     // registered. Until then (e.g. a fast-connect racing the talker's boot)
     // the handler waits with nothing declared and declares Ready when it
     // appears; a registered Talker Failed gets Asking Failed.
-    auto const result = components_.msrp_handler.listener_attach(to_stream_id(stream_id), now, only);
+    auto const result = components_.msrp(avb_interface).listener_attach(to_stream_id(stream_id), now, only);
     return result.has_value() && *result == nanoavb::ListenerReservationState::Ready;
 }
 
@@ -1337,13 +1363,18 @@ auto ListenerStreams::attach_or_held_ready(
     // attaches nothing again, so attach and withdraw stay one-for-one however
     // many times a controller repeats the CONNECT. What the declaration
     // follows is the last connection's all the same.
-    return held.stream_id != stream_id ? attach_ready(stream_id, now, only) : follow_ready(stream_id, now, only);
+    return held.stream_id != stream_id ? attach_ready(held.avb_interface, stream_id, now, only)
+                                       : follow_ready(held.avb_interface, stream_id, now, only);
 }
 
 auto ListenerStreams::follow_ready(
-    ieee::Eui64 const& stream_id, sm::TimePoint const now, std::optional<nanoavb::TalkerMatch> const& only) -> bool
+    uint16_t const avb_interface,
+    ieee::Eui64 const& stream_id,
+    sm::TimePoint const now,
+    std::optional<nanoavb::TalkerMatch> const& only) -> bool
 {
-    return components_.msrp_handler.listener_follow(to_stream_id(stream_id), only, now) == nanoavb::ListenerReservationState::Ready;
+    return components_.msrp(avb_interface).listener_follow(to_stream_id(stream_id), only, now) ==
+        nanoavb::ListenerReservationState::Ready;
 }
 
 void ListenerStreams::on_listener_connected(

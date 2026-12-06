@@ -1564,6 +1564,95 @@ TEST(nanoavb_two_interfaces, a_listener_command_is_taken_and_answered_on_its_str
     EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});
 }
 
+// Milan v1.3 8.3.2.5 for a stream input: a controller's command to it is treated the same on either interface, and
+// answered out of the interface it came in on. Outside a dispatch, the listener's ACMP leaves by its stream's interface.
+TEST(nanoavb_two_interfaces, a_milan_listener_command_is_taken_on_either_interface_and_answered_where_it_came_in)
+{
+    WiredOnTwoInterfaces wired{true};
+    wired.components->set_listener_stream_interface(1, 1);
+    auto const get_rx_state = acmp_frame_for(atdecc::ACMP_MESSAGE_TYPE_GET_RX_STATE_COMMAND, REMOTE_TALKER, 0, ENTITY, 1);
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, get_rx_state);
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{0});
+
+    atdecc::AcmpCommandResponse response{};
+    response.init_command(atdecc::ACMP_MESSAGE_TYPE_GET_RX_STATE_RESPONSE);
+    response.listener_entity_id = ENTITY;
+    response.listener_unique_id = 1;
+    EXPECT_TRUE(wired.components->send_acmp(response));  // no command being dispatched now: by its stream
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});
+
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, get_rx_state);
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{2});
+}
+
+namespace {
+
+/// The ACMP PDUs among @p frames, as parsed.
+auto acmp_among(std::vector<std::vector<uint8_t>> const& frames) -> std::vector<atdecc::AcmpCommandResponse>
+{
+    std::vector<atdecc::AcmpCommandResponse> pdus{};
+    for (auto const& frame : frames) {
+        if (frame.size() >= atdecc::AcmpDu::LENGTH && frame[0] == avtp::AvtpSubtype::acmp) {
+            atdecc::AcmpDu du{};
+            span_load(du, std::span<uint8_t const>{frame});
+            pdus.push_back(atdecc::acmp_command_response_from_pdu(du));
+        }
+    }
+    return pdus;
+}
+
+}  // namespace
+
+// Milan v1.3 8.3.2.2, 8.3.2.5, 8.3.5.2: a sink on interface 1 hears its talker's ADP there alone, probes it out of
+// interface 1, and once settled has its VLAN declared by interface 1's MVRP.
+TEST(nanoavb_two_interfaces, a_milan_sink_on_interface_1_discovers_probes_and_declares_there)
+{
+    WiredOnTwoInterfaces wired{true};
+    wired.components->set_listener_stream_interface(1, 1);
+    auto& listener = *wired.components->milan_acmp_listener;
+    listener.set_random_delay([]() { return std::chrono::milliseconds{50}; });
+    for (uint16_t sink = 0; sink < 2; ++sink) {
+        EXPECT_TRUE(
+            listener.restore_binding(atdecc::MilanBinding{.listener_unique_id = sink, .talker_entity_id = REMOTE_TALKER}, {}));
+    }
+    atdecc::AdpDu adp{};
+    adp.init_entity_available(REMOTE_TALKER, 5);
+    adp.available_index = 1;
+    std::array<uint8_t, atdecc::AdpDu::LENGTH> buf{};
+    span_store(std::span<uint8_t>{buf}, adp);
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, buf);
+    EXPECT_EQ(listener.sink(0)->state(), atdecc::MilanSinkState::PrbWDelay);
+    EXPECT_EQ(listener.sink(1)->state(), atdecc::MilanSinkState::PrbWAvail);
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, buf);
+    EXPECT_EQ(listener.sink(1)->state(), atdecc::MilanSinkState::PrbWDelay);
+
+    wired.primary.atdecc_handler().tick(ONE_SECOND_NS + 50'000'000);
+    auto const probes_1 = acmp_among(wired.sent[1].atdecc);
+    auto const probe = std::ranges::find(probes_1, uint16_t{1}, [](auto const& pdu) { return pdu.listener_unique_id.get(); });
+    EXPECT_TRUE(probe != probes_1.end());
+    EXPECT_TRUE(
+        std::ranges::none_of(acmp_among(wired.sent[0].atdecc), [](auto const& pdu) { return pdu.listener_unique_id.get() == 1; }));
+    if (probe == probes_1.end()) {
+        return;
+    }
+    auto answer = *probe;
+    answer.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+    answer.stream_id = STREAM;
+    answer.stream_dest_mac = DEST;
+    answer.stream_vlan_id = 7;
+    std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> wire_buf{};
+    auto const wire = atdecc::acmp_serialize_2016(answer, wire_buf);
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS + 60'000'000, PEER_MAC, wire);  // not its interface
+    EXPECT_FALSE(listener.sink(1)->is_settled());
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS + 60'000'000, PEER_MAC, wire);
+    EXPECT_TRUE(listener.sink(1)->is_settled());
+    EXPECT_EQ(wired.components->mvrp(1).sink_vlans().size(), 1U);
+    EXPECT_TRUE(wired.components->mvrp(0).sink_vlans().empty());
+}
+
 // IEEE 1722.1-2021 8.2.2 on two interfaces: a CONNECT_TX held for its stream's address is answered, when interface 0's
 // handler ticks the talker, out of the stream's interface.
 TEST(nanoavb_two_interfaces, a_held_connect_is_answered_out_of_its_streams_interface)

@@ -72,6 +72,9 @@ struct ListenerConnection
     std::optional<ieee::Eui48> group{};
     /// A Milan sink's connection: it settled on a stream it probed.
     bool settled{false};
+    /// The AVB interface of the input (its STREAM_INPUT's avb_interface_index): the MSRP its
+    /// Listener attribute is declared by and the port its group is joined on (Milan v1.3 8.3.5.1).
+    uint16_t avb_interface{0};
 };
 
 /// What a status line says of a connected input's MSRP declaration in @p state.
@@ -245,9 +248,17 @@ struct ListenerStreams
     /// instead of added, so the entity can drain it from a dedicated
     /// SCHED_FIFO RX timer (drain_rx with the timer's wake time). One call
     /// from the owning entity's start().
+    ///
+    /// @p avb_interface: the AVB interface @p port is the stream port of, its inputs' frames received
+    /// there and their groups joined there (interface 0 by default); one call per interface. A
+    /// handler kept for the RX timer is drained with the others by drain_rx(); one handed to the
+    /// reactor drains its own port.
     [[nodiscard]] auto attach_rx(
-        StreamPort& port, std::span<ieee::Eui48 const> static_groups, net::MessageReactor& reactor, bool keep_handler = false)
-        -> StatusValue<std::unique_ptr<net::Pollable>>;
+        StreamPort& port,
+        std::span<ieee::Eui48 const> static_groups,
+        net::MessageReactor& reactor,
+        bool keep_handler = false,
+        uint16_t avb_interface = 0) -> StatusValue<std::unique_ptr<net::Pollable>>;
 
     /// The reverse of open_stream and attach_rx: no slots, no port. Each
     /// slot's consumers go back to pending under their stream index, so the
@@ -564,8 +575,11 @@ struct ListenerStreams
 
     /// Join @p group on the RX port; the group held on success, nothing
     /// when there is no group, no port, or the join failed.
-    auto join_group(std::optional<ieee::Eui48> group) -> std::optional<ieee::Eui48>;
-    void leave_group(std::optional<ieee::Eui48> group);
+    /// On the stream port of AVB interface @p avb_interface; nothing without one.
+    auto join_group(std::optional<ieee::Eui48> group, uint16_t avb_interface) -> std::optional<ieee::Eui48>;
+    void leave_group(std::optional<ieee::Eui48> group, uint16_t avb_interface);
+    /// The port of AVB interface @p avb_interface, null without one.
+    [[nodiscard]] auto port_of(uint16_t avb_interface) const noexcept -> StreamPort*;
     /// Bring @p held to @p stream_id and @p group: one membership per slot,
     /// the old declaration withdrawn when the stream changes.
     void take_connection(
@@ -573,11 +587,15 @@ struct ListenerStreams
     void release_connection(ListenerConnection& held, sm::TimePoint now);
     /// Declare @p stream_id to MSRP, following @p only when it names a
     /// Talker attribute; true when the reservation is Ready.
-    auto attach_ready(ieee::Eui64 const& stream_id, sm::TimePoint now, std::optional<nanoavb::TalkerMatch> const& only) -> bool;
+    auto attach_ready(
+        uint16_t avb_interface, ieee::Eui64 const& stream_id, sm::TimePoint now, std::optional<nanoavb::TalkerMatch> const& only)
+        -> bool;
     /// The declaration already standing for @p stream_id follows @p only from
     /// now on (MsrpHandler::listener_follow); true when the reservation is
     /// Ready under it.
-    auto follow_ready(ieee::Eui64 const& stream_id, sm::TimePoint now, std::optional<nanoavb::TalkerMatch> const& only) -> bool;
+    auto follow_ready(
+        uint16_t avb_interface, ieee::Eui64 const& stream_id, sm::TimePoint now, std::optional<nanoavb::TalkerMatch> const& only)
+        -> bool;
     /// Declare @p stream_id when @p held is not on it yet. A slot already on
     /// it attaches nothing again; its standing declaration is told what to
     /// follow, so a connection that names another Talker attribute than the
@@ -636,10 +654,10 @@ struct ListenerStreams
     /// Where accepted listener audio goes (today the WAN tunnel). The listener does
     /// not know what the sink does with it. Nullable.
     StreamRxAudioSink* audio_sink_{nullptr};
-    /// The entity's stream port (outlives this class). Set by attach_rx; used
-    /// to drain, and to join/leave a remote talker's stream multicast group on
+    /// Each AVB interface's stream port (outlives this class), null where none is attached. Set by
+    /// attach_rx; used to drain, and to join/leave a remote talker's stream multicast group on
     /// connect/disconnect.
-    StreamPort* port_{nullptr};
+    std::array<StreamPort*, nanoavb::MAX_AVB_INTERFACES> ports_{};
     /// Reactor-thread connect/disconnect logging (nullable).
     std::optional<logging::Logger> logger_{};
     /// Receive scratch for drain_rx: one AVTPDU copied out of the port's slot. 2 KB
@@ -652,14 +670,16 @@ struct ListenerStreams
     /// port guard for exactly that - the decode happens outside it.
     /// @p rx_now is the RX clock as drain_rx read it once for the pass:
     /// the port is told it (net::EthernetPort::rx_start(now)), not asked.
-    [[nodiscard]] auto take_rx_frame(net::RxTimePoint rx_now) -> std::optional<size_t>;
+    [[nodiscard]] auto take_rx_frame(StreamPort& port, net::RxTimePoint rx_now) -> std::optional<size_t>;
+    /// One pass over the frames queued on AVB interface @p avb_interface's port (drain_rx's per port).
+    auto drain_port(uint16_t avb_interface, realtime::GptpClock0::time_point gptp_now, net::RxTimePoint rx_now) -> size_t;
     /// The frames of one pass, up to MAX_DRAIN_PER_CALL, each told @p rx_now
     /// and stamped @p now: how many the port gave.
-    [[nodiscard]] auto drain_frames(avtp::Nanoseconds now, net::RxTimePoint rx_now) -> size_t;
+    [[nodiscard]] auto drain_frames(StreamPort& port, avtp::Nanoseconds now, net::RxTimePoint rx_now) -> size_t;
     /// One drain_rx pass is one port cycle: begin resets the XDP backend's
     /// per-cycle receive budget, end refills its ring. Each under the guard.
-    void begin_port_cycle();
-    void end_port_cycle();
+    static void begin_port_cycle(StreamPort& port);
+    static void end_port_cycle(StreamPort& port);
     /// The AVTPDU of @p frame into rx_buf_: its length, 0 for a frame that is not AVTP.
     [[nodiscard]] auto copy_avtpdu(std::span<uint8_t const> frame) -> size_t;
     /// Frames per drain_rx call at most, so a flood cannot pin the RX thread.

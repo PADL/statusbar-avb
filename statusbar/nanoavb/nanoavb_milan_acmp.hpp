@@ -210,10 +210,12 @@ class NanoAvbMilanAcmpListener
     /// (5.5.2.4, 5.5.2.5). Unset, nobody is shut out.
     void set_locked_out(statusbar::sg14::inplace_function<bool(Eui64 const& controller), 64> ask) { locked_out_ = std::move(ask); }
 
-    /// This listener's gPTP grandmaster and domain: a talker is discovered
-    /// only when its ENTITY_AVAILABLE names the same (5.6.4.5.1). Unset, an
-    /// all-zero state, which no talker with a grandmaster matches.
-    void set_gptp_state(statusbar::sg14::inplace_function<atdecc::MilanGptpState(), 64> ask) { gptp_state_ = std::move(ask); }
+    /// This listener's gPTP grandmaster and domain on an AVB interface: a talker is discovered
+    /// by a sink only when its ENTITY_AVAILABLE names the same as the sink's interface (5.6.4.5.1;
+    /// each interface its own gPTP end station, Milan v1.3 8.3.4). Unset, an all-zero state, which
+    /// no talker with a grandmaster matches.
+    using GptpStateFn = statusbar::sg14::inplace_function<atdecc::MilanGptpState(uint16_t avb_interface), 64>;
+    void set_gptp_state(GptpStateFn ask) { gptp_state_ = std::move(ask); }
 
     /// What SRP registers now that matches a settled sink's stream id,
     /// destination address and VLAN (5.3.8.8). Call on_srp_changed() when the
@@ -240,20 +242,28 @@ class NanoAvbMilanAcmpListener
     /// The VLANs of the settled sinks, each once.
     using SinkVlans = statusbar::sg14::inplace_vector<uint16_t, MAX_STREAMS>;
 
-    /// Called with sink_vlans() when that list changes: before on_connect
-    /// for a sink that settles, after on_disconnect for one that leaves its
-    /// settled state. The place to declare them by MVRP (Milan v1.3 4.4.1,
-    /// MvrpHandler::set_sink_vlans).
-    void set_on_sink_vlans_changed(statusbar::sg14::inplace_function<void(std::span<uint16_t const> vlans, TimePoint now), 64> fn)
+    /// The AVB interface each sink is on, by stream index (Milan v1.3 8.2.4: its STREAM_INPUT's
+    /// avb_interface_index). Unset, every sink is on interface 0.
+    using SinkInterfaceFn = statusbar::sg14::inplace_function<uint16_t(uint16_t stream_index), 32>;
+    void set_sink_interface_of(SinkInterfaceFn fn) { sink_interface_of_ = std::move(fn); }
+    [[nodiscard]] auto sink_interface(uint16_t const stream_index) const -> uint16_t
     {
-        on_sink_vlans_changed_ = std::move(fn);
+        return sink_interface_of_ ? sink_interface_of_(stream_index) : uint16_t{0};
     }
 
-    /// The VLAN of each settled sink, as its talker's PROBE_TX_RESPONSE
-    /// named it, each once. A talker that named none (0, an IEEE 1722.1
-    /// talker's "the VLAN of the SRP Domain", IEEE 1722.1-2021 8.2.1.17)
-    /// adds none: that VLAN is the entity's own to declare.
-    [[nodiscard]] auto sink_vlans() const -> SinkVlans;
+    /// Called with sink_vlans() of an AVB interface when that list changes: before on_connect for
+    /// a sink there that settles, after on_disconnect for one that leaves its settled state. The
+    /// place to declare them by that interface's MVRP (Milan v1.3 4.4.1, 8.3.5.2,
+    /// MvrpHandler::set_sink_vlans).
+    using SinkVlansFn =
+        statusbar::sg14::inplace_function<void(std::span<uint16_t const> vlans, TimePoint now, uint16_t avb_interface), 64>;
+    void set_on_sink_vlans_changed(SinkVlansFn fn) { on_sink_vlans_changed_ = std::move(fn); }
+
+    /// The VLAN of each settled sink on AVB interface @p avb_interface, as its talker's
+    /// PROBE_TX_RESPONSE named it, each once. A talker that named none (0, an IEEE 1722.1
+    /// talker's "the VLAN of the SRP Domain", IEEE 1722.1-2021 8.2.1.17) adds none: that VLAN is
+    /// the entity's own to declare.
+    [[nodiscard]] auto sink_vlans(uint16_t avb_interface = 0) const -> SinkVlans;
 
     [[nodiscard]] auto max_streams() const noexcept -> size_t { return sinks_.size(); }
 
@@ -325,9 +335,10 @@ class NanoAvbMilanAcmpListener
     /// when it named this entity and one of its sinks.
     auto receive_talker_response(AcmpCommandResponse const& resp, TimePoint event_time) -> bool;
 
-    /// An ADP message from any entity: each sink bound to its sender runs
-    /// its discovery machine (5.6.4.1).
-    void receive_adpdu(atdecc::AdpDu const& adp, TimePoint event_time);
+    /// An ADP message from any entity, heard on AVB interface @p avb_interface: each sink on that
+    /// interface bound to its sender runs its discovery machine (5.6.4.1). A sink follows its
+    /// talker on its own network alone (Milan v1.3 8.3.2.2), so that a network that fails is seen.
+    void receive_adpdu(atdecc::AdpDu const& adp, TimePoint event_time, uint16_t avb_interface = 0);
 
     /// What SRP registers may have changed: the settled sinks look again.
     void on_srp_changed(TimePoint now);
@@ -377,9 +388,10 @@ class NanoAvbMilanAcmpListener
     Respond const* mvu_respond_{nullptr};  ///< see receive_mvu_binding_command
     atdecc::MilanListenerEnv env_{};
     statusbar::sg14::inplace_function<bool(Eui64 const&), 64> locked_out_{};
-    statusbar::sg14::inplace_function<atdecc::MilanGptpState(), 64> gptp_state_{};
+    GptpStateFn gptp_state_{};
     statusbar::sg14::inplace_function<void(), 64> on_bindings_changed_{};
-    statusbar::sg14::inplace_function<void(std::span<uint16_t const>, TimePoint), 64> on_sink_vlans_changed_{};
+    SinkVlansFn on_sink_vlans_changed_{};
+    SinkInterfaceFn sink_interface_of_{};
     statusbar::sg14::inplace_vector<atdecc::MilanSink, MAX_STREAMS> sinks_{};
     /// The VLAN each sink is settled on; 0 for one that is not settled or whose talker named none.
     statusbar::sg14::inplace_vector<uint16_t, MAX_STREAMS> sink_vlan_{};

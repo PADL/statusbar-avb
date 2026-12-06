@@ -409,6 +409,11 @@ class AtdeccNetHandler : public net::Pollable
     using AcmpRouteFn = statusbar::sg14::inplace_function<bool(atdecc::AcmpCommandResponse const&), 32>;
     void set_acmp_router(AcmpRouteFn router) noexcept { acmp_router_ = std::move(router); }
 
+    /// Told this handler's AVB interface as it begins to dispatch an ACMP PDU it took, and nullopt
+    /// once it is done (NanoAvbComponents::note_acmp_arrival).
+    using AcmpArrivalFn = statusbar::sg14::inplace_function<void(std::optional<uint16_t>), 32>;
+    void set_acmp_arrival(AcmpArrivalFn fn) noexcept { acmp_arrival_ = std::move(fn); }
+
     /// The entity's own controller side: @p on_aecp is offered each AECP PDU first and
     /// returns whether it handled it (an AEM response to this entity as a controller),
     /// which then goes no further; @p on_tick runs with the protocols. Unset: nothing.
@@ -483,6 +488,8 @@ class AtdeccNetHandler : public net::Pollable
     void notify_stream_input_changes();
     /// Send an ACMP PDU to the ACMP multicast address, in the 56-octet form.
     auto send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool;
+    /// dispatch_acmp_pdu()'s second half: to the ACMP that runs.
+    void dispatch_by_profile(atdecc::AcmpCommandResponse const& pdu, sm::TimePoint now);
     /// Send an ACMP PDU of the Milan pair: through the router, else out of this handler.
     auto route_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool;
     void tick_protocols(sm::TimePoint now);
@@ -503,6 +510,7 @@ class AtdeccNetHandler : public net::Pollable
     NanoAvbMilanAcmpListener* milan_listener_{nullptr};  ///< see set_milan_acmp
     AcmpFilterFn acmp_filter_{};                         ///< see set_acmp_filter
     AcmpRouteFn acmp_router_{};                          ///< see set_acmp_router
+    AcmpArrivalFn acmp_arrival_{};                       ///< see set_acmp_arrival
     ControllerSide controller_side_{};                   ///< see set_controller_side
     uint16_t avb_interface_{0};                          ///< see set_avb_interface
     statusbar::itc::TelemetryCounter<int64_t>* ptp_wake_count_{nullptr};
@@ -838,20 +846,32 @@ struct NanoAvbComponents
     [[nodiscard]] auto listener_stream_interface(uint16_t stream) const noexcept -> uint16_t;
 
     /// Whether ACMP PDU @p pdu, received on AVB interface @p avb_interface, is
-    /// that interface's to dispatch (Milan v1.3 8.3.2.5: a command is accepted
-    /// on the interface of the stream it is for). A command to one of our
-    /// talker streams, a command to one of our listener streams, and a
-    /// talker's response to one of them are its stream's interface's; ACMP
-    /// addressed to none of ours is interface 0's.
+    /// that interface's to dispatch (Milan v1.3 8.3.2.5). A command to one of
+    /// our talker streams, and a talker's response to one of our listener
+    /// streams, are its stream's interface's. A controller's command to one of
+    /// our listener streams is any interface's under the Milan profile ("the
+    /// same way, no matter whether they arrive on the Primary or Secondary"),
+    /// its response going back out of the interface it came in on
+    /// (note_acmp_arrival); under IEEE 1722.1 it is its stream's interface's.
+    /// ACMP addressed to none of ours is interface 0's.
     [[nodiscard]] auto acmp_received_on(atdecc::AcmpCommandResponse const& pdu, uint16_t avb_interface) const noexcept -> bool;
+    /// acmp_received_on() for ACMP addressed to our listener: nullopt for a PDU neither a command to
+    /// one of our listener streams nor a talker's response to one.
+    [[nodiscard]] auto listener_acmp_received_on(atdecc::AcmpCommandResponse const& pdu, uint16_t avb_interface) const noexcept
+        -> std::optional<bool>;
 
     /// The AVB interface ACMP PDU @p pdu, which this entity sends, goes out of:
     /// its talker stream's for a talker's response, its listener stream's for
     /// the commands and responses of a listener.
     [[nodiscard]] auto acmp_interface_for(atdecc::AcmpCommandResponse const& pdu) const noexcept -> uint16_t;
 
+    /// The AVB interface the ACMP PDU being dispatched came in on, nullopt between two.
+    void note_acmp_arrival(std::optional<uint16_t> const avb_interface) noexcept { acmp_arrival_ = avb_interface; }
+
     /// Send @p pdu to the ACMP multicast address, in the 56-octet Layer 2 form,
-    /// out of acmp_interface_for(@p pdu).
+    /// out of acmp_interface_for(@p pdu); under the Milan profile, a listener's
+    /// response to a controller sent while the command is dispatched goes out of
+    /// the interface the command came in on (Milan v1.3 8.3.2.5).
     [[nodiscard]] auto send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool;
 
     /// The ADP advertiser, MVRP and MSRP of AVB interface @p avb_interface,
@@ -917,6 +937,7 @@ struct NanoAvbComponents
     std::array<AtdeccSendFn, MAX_AVB_INTERFACES> atdecc_senders_{};                  ///< see set_atdecc_sender
     std::array<uint8_t, statusbar::srp::MAX_ENTITY_STREAMS> talker_interfaces_{};    ///< see set_talker_stream_interface
     std::array<uint8_t, statusbar::srp::MAX_ENTITY_STREAMS> listener_interfaces_{};  ///< see set_listener_stream_interface
+    std::optional<uint16_t> acmp_arrival_{};                                         ///< see note_acmp_arrival
 };
 
 //
