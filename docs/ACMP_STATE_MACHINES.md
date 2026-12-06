@@ -207,6 +207,23 @@ The Talker receives commands from Listeners (via Controllers) and manages stream
 | `RcvdGetTxState` | Received GET_TX_STATE_COMMAND |
 | `RcvdGetTxConnection` | Received GET_TX_CONNECTION_COMMAND |
 
+### A CONNECT_TX_COMMAND before the address is the talker's
+
+IEEE 1722.1-2021 8.2.2 gives the listener 2000 ms for a
+CONNECT_TX_RESPONSE, because "the ATDECC Talker may need to perform IEEE
+1722 MAAP allocation which takes at minimum 1.5 seconds". A talker still
+probing for its block must not answer with an address it does not own: a
+listener that joins it hears nothing once MAAP settles on another.
+`NanoAvbAcmpTalker::set_address_ready()` takes the check (the kit's is
+"MAAP has defended the block"). A CONNECT_TX_COMMAND for a stream whose
+address is not ready is held, and `tick()` answers it through the state
+machine, with the address then in force, once it is ready, or with
+TALKER_DEST_MAC_FAIL once `ADDRESS_WAIT` (1800 ms) has passed. A retry of
+a held command takes its place; the other commands are answered at once.
+The kit's first ENTITY_AVAILABLE after a Link Up already waits for the
+block, so this matters for a listener that knew the talker from before
+its restart and connects at once.
+
 ### Minimal Talker Example
 
 ```cpp

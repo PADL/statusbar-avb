@@ -197,14 +197,68 @@ class NanoAvbAcmpTalker
     /// Get the current state machine state
     [[nodiscard]] auto current_state() const noexcept -> TalkerState { return sm_.current_state(); }
 
+    // Destination addresses still being acquired
+
+    /// Whether the destination address of talker stream @p stream_index is
+    /// this talker's to hand out: MAAP has defended it (IEEE 1722-2025 Annex
+    /// B). Unset, every address is.
+    using AddressReadyFn = statusbar::sg14::inplace_function<bool(uint16_t stream_index), 32>;
+
+    /// How long a CONNECT_TX_COMMAND waits for its stream's address before
+    /// the talker answers TALKER_DEST_MAC_FAIL. The listener waits 2000 ms
+    /// for the response because "the ATDECC Talker may need to perform IEEE
+    /// 1722 MAAP allocation which takes at minimum 1.5 seconds" (IEEE
+    /// 1722.1-2021 8.2.2, the ACMP command timeouts): the answer goes out
+    /// inside that, with room for the trip back.
+    static constexpr auto ADDRESS_WAIT = std::chrono::milliseconds{ACMP_TIMEOUT_CONNECT_TX_COMMAND_MS - 200};
+
+    /// The CONNECT_TX_COMMANDs held at once; one more is answered
+    /// TALKER_DEST_MAC_FAIL at once.
+    static constexpr size_t MAX_HELD_CONNECTS = 16;
+
+    /// Install the address check. A CONNECT_TX_COMMAND for a stream whose
+    /// address is not ready is held, unanswered, instead of answered with an
+    /// address the talker does not yet own: a listener that joins it hears
+    /// nothing once MAAP picks another. tick() answers it.
+    void set_address_ready(AddressReadyFn ready) { address_ready_ = std::move(ready); }
+
+    /// Answer the held CONNECT_TX_COMMANDs: through the state machine, with
+    /// the address then in force, once their stream's address is ready;
+    /// TALKER_DEST_MAC_FAIL once ADDRESS_WAIT has passed without it. Call
+    /// regularly, told the time.
+    void tick(TimePoint now);
+
+    /// The CONNECT_TX_COMMANDs held for an address.
+    [[nodiscard]] auto held_connects() const noexcept -> size_t { return held_.size(); }
+
   private:
+    /// A CONNECT_TX_COMMAND waiting for its stream's address, and when it stops waiting.
+    struct HeldConnect
+    {
+        AcmpCommandResponse cmd{};
+        TimePoint deadline{};
+    };
+
     void wire_talker_tx_response();
     /// Tell on_probe about @p cmd when it is a CONNECT_TX_COMMAND for a stream this talker has.
     void report_probe(AcmpCommandResponse const& cmd, TimePoint event_time);
+    /// Hand @p cmd to the state machine.
+    void run(AcmpCommandResponse const& cmd, TalkerEvent event, TimePoint event_time);
+    /// True for a CONNECT_TX_COMMAND to a stream this talker has whose address is not ready.
+    [[nodiscard]] auto waits_for_address(AcmpCommandResponse const& cmd) const -> bool;
+    /// Hold @p cmd until @p now + ADDRESS_WAIT. A retry of a held command
+    /// takes its place, so the answer carries the newest sequence_id.
+    void hold(AcmpCommandResponse const& cmd, TimePoint now);
+    /// Answer @p held when its time has come; true when it was answered.
+    [[nodiscard]] auto answer_held(HeldConnect const& held, TimePoint now) -> bool;
+    /// The CONNECT_TX_RESPONSE refusing @p cmd for want of an address.
+    void answer_dest_mac_fail(AcmpCommandResponse const& cmd);
 
     AcmpTalkerCallbacks callbacks_;
     TalkerContext<> ctx_;
     AcmpTalkerStateMachine<> sm_;
+    AddressReadyFn address_ready_{};
+    statusbar::sg14::inplace_vector<HeldConnect, MAX_HELD_CONNECTS> held_{};
 };
 
 //

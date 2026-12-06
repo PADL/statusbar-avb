@@ -284,12 +284,14 @@ struct AvbEntityAudioIOConfig
     /// *_talker_dest_mac fields above. "maap" acquires a contiguous block of
     /// addresses from the IEEE 1722 dynamic pool via MAAP at start() and assigns
     /// one per talker stream (block+0=AM824, +1=AAF, +2=CRF), then defends them for
-    /// the entity's lifetime. Acquisition is synchronous at startup (~2-3 s of
-    /// probing); on failure the entity falls back to the static MACs with a warning.
-    /// Empty (the default): the profile decides, see
-    /// effective_stream_address_mode() - "maap" under the Milan profile, which
-    /// has its talkers take their addresses from MAAP (Milan v1.3 4.3.3.1),
-    /// "static" otherwise.
+    /// the entity's lifetime. Acquisition runs in the background from the Link
+    /// Up, at least 1.5 s of probing; until the block is defended the talkers
+    /// send nothing and a CONNECT_TX waits for it. Only a MAAP socket that will
+    /// not open falls back to the static MACs, with a warning.
+    /// Empty (the default): "maap" under either profile, see
+    /// effective_stream_address_mode(). Milan v1.3 4.3.3.1 has a talker take
+    /// its addresses from MAAP; under IEEE 1722.1 alone, fixed addresses
+    /// collide as soon as two entities of one kind share a network.
     std::string stream_address_mode{};
 
     /// Under "maap": where the block defended is saved, and read back at the
@@ -587,15 +589,13 @@ inline constexpr uint16_t MAX_CRF_TIMESTAMP_INTERVAL = 0x0FFF;
 }
 
 /// Where the talker streams' destination addresses come from: what the
-/// configuration gives, or the profile's when it gives none. Milan v1.3
-/// 4.3.3.1 has a talker's addresses allocated by MAAP; an entity held to
-/// 1722.1 alone keeps its configured ones.
+/// configuration gives, or MAAP when it gives none, under either profile.
+/// Milan v1.3 4.3.3.1 has a talker's addresses allocated by MAAP; an entity
+/// held to 1722.1 alone takes them from MAAP too, since fixed addresses
+/// collide as soon as two entities of one kind share a network.
 [[nodiscard]] inline auto effective_stream_address_mode(AvbEntityAudioIOConfig const& config) -> std::string_view
 {
-    if (!config.stream_address_mode.empty()) {
-        return config.stream_address_mode;
-    }
-    return is_milan_profile(config) ? "maap" : "static";
+    return config.stream_address_mode.empty() ? std::string_view{"maap"} : std::string_view{config.stream_address_mode};
 }
 
 }  // namespace statusbar::avb_entity

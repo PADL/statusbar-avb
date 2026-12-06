@@ -596,6 +596,45 @@ TEST(nanoavb_components_acmp, the_milan_listener_hears_adp_and_is_ticked_through
     EXPECT_EQ(net.milan_sent.front().talker_entity_id, REMOTE_TALKER);
 }
 
+// IEEE 1722.1-2021 8.2.2: a CONNECT_TX_COMMAND for a stream whose address the talker does not own yet waits; the
+// handler's tick, which ticks the IEEE talker, answers it once the address is there, or TALKER_DEST_MAC_FAIL in time
+// for the listener's 2000 ms.
+TEST(nanoavb_components_acmp, the_ieee_talker_is_ticked_through_the_handler_and_answers_a_held_connect)
+{
+    auto components = two_stream_components();
+    AtdeccOnNoInterface net{*components};
+    auto& talker = components->acmp_talker;
+    bool ready = false;
+    talker.set_address_ready([&ready](uint16_t /*stream_index*/) { return ready; });
+    std::vector<atdecc::AcmpCommandResponse> sent{};
+    talker.set_tx_response([&sent](atdecc::AcmpCommandResponse const& pdu) {
+        sent.push_back(pdu);
+        return true;
+    });
+    constexpr ieee::Eui64 LISTENER{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x22};
+
+    net.receive(acmp_frame(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, ENTITY, LISTENER), ONE_SECOND_NS);
+    EXPECT_EQ(talker.held_connects(), size_t{1});
+    net.handler.tick(ONE_SECOND_NS + 500'000'000);
+    EXPECT_TRUE(sent.empty());
+    ready = true;
+    net.handler.tick(ONE_SECOND_NS + 600'000'000);
+    EXPECT_EQ(sent.size(), size_t{1});
+    EXPECT_EQ(talker.held_connects(), size_t{0});
+    if (!sent.empty()) {
+        EXPECT_EQ(sent.front().message_type(), atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+        EXPECT_EQ(sent.front().status(), atdecc::ACMP_STATUS_SUCCESS);
+    }
+
+    ready = false;  // a second listener, and the address lost meanwhile
+    net.receive(acmp_frame(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, ENTITY, REMOTE_TALKER), 2 * ONE_SECOND_NS);
+    net.handler.tick((2 * ONE_SECOND_NS) + 1'800'000'000);
+    EXPECT_EQ(sent.size(), size_t{2});
+    if (sent.size() == 2) {
+        EXPECT_EQ(sent.back().status(), atdecc::ACMP_STATUS_TALKER_DEST_MAC_FAIL);
+    }
+}
+
 TEST(nanoavb_components_acmp, a_milan_bind_finds_its_talker_discovered_when_adp_discovery_heard_it_first)
 {
     auto components = two_stream_components();

@@ -1178,6 +1178,8 @@ void AvbEntityKit::wire_ieee_acmp_callbacks()
 {
     host_.components().acmp_talker.set_on_probe(
         [this](uint16_t const stream_index, TimePoint const now) { note_talker_probe(stream_index, now); });
+    // A CONNECT_TX for a stream whose MAAP address is not defended yet waits for it.
+    host_.components().acmp_talker.set_address_ready([this](uint16_t /*stream_index*/) { return talker_addresses_valid(); });
     // ACMP: log talker connections + publish the fresh connection count for
     // the media-timer gate.
     host_.components().acmp_talker.set_connection_callbacks(

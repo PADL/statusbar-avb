@@ -270,6 +270,194 @@ TEST(nanoavb_acmp_talker, a_probe_is_reported_with_its_time_whatever_the_respons
     EXPECT_EQ(probes.size(), 2U);
 }
 
+//
+// A CONNECT_TX_COMMAND while the stream's address is still being acquired.
+// IEEE 1722.1-2021 8.2.2 gives the listener 2000 ms for the response because
+// "the ATDECC Talker may need to perform IEEE 1722 MAAP allocation which takes
+// at minimum 1.5 seconds": the talker answers once it owns the address, or
+// TALKER_DEST_MAC_FAIL when it does not in time, never with an address it
+// does not own yet.
+//
+namespace {
+
+struct AddressRig
+{
+    Eui64 talker_id{make_entity_id(0x01)};
+    Eui48 static_mac{0x71, 0xB3, 0xD5, 0xED, 0xCF, 0xFA};
+    Eui48 maap_mac{0x91, 0xE0, 0xF0, 0x00, 0xE9, 0xF5};
+    bool ready{false};
+    std::vector<AcmpCommandResponse> responses{};
+    std::vector<uint16_t> connected{};
+    NanoAvbAcmpTalker talker{talker_id, callbacks()};
+    statusbar::sm::TimePoint t0{std::chrono::seconds{100}};
+
+    AddressRig()
+    {
+        talker.start();
+        (void)talker.configure_stream(0, make_stream_id(talker_id, 0), static_mac, 2);
+        talker.set_address_ready([this](uint16_t /*stream_index*/) { return ready; });
+    }
+
+    auto callbacks() -> AcmpTalkerCallbacks
+    {
+        AcmpTalkerCallbacks cb;
+        cb.tx_response = [this](AcmpCommandResponse const& resp) {
+            responses.push_back(resp);
+            return true;
+        };
+        cb.on_connect = [this](uint16_t const stream, Eui64 /*listener*/, uint16_t /*unique*/) { connected.push_back(stream); };
+        return cb;
+    }
+
+    /// MAAP defends its block: the stream takes its address, which is now the talker's.
+    void acquire()
+    {
+        (void)talker.configure_stream(0, make_stream_id(talker_id, 0), maap_mac, 2);
+        ready = true;
+    }
+
+    auto connect(uint8_t const listener, uint16_t const sequence_id, statusbar::sm::TimePoint const at) -> bool
+    {
+        return talker.receive_command(make_connect_tx_command(talker_id, 0, make_entity_id(listener), 0, sequence_id), at);
+    }
+};
+
+}  // namespace
+
+TEST(nanoavb_acmp_talker_address, a_connect_waits_for_the_address_and_is_answered_with_it)
+{
+    AddressRig rig;
+    std::vector<statusbar::sm::TimePoint> probes{};
+    rig.talker.set_on_probe([&probes](uint16_t /*index*/, statusbar::sm::TimePoint const at) { probes.push_back(at); });
+
+    EXPECT_TRUE(rig.connect(0x02, 7, rig.t0));
+    EXPECT_TRUE(rig.responses.empty());
+    EXPECT_EQ(rig.talker.held_connects(), 1U);
+    EXPECT_EQ(rig.talker.connection_count(0), 0U);
+    EXPECT_TRUE(probes == std::vector<statusbar::sm::TimePoint>{rig.t0});  // told at once, as before
+
+    rig.talker.tick(rig.t0 + std::chrono::milliseconds{1000});
+    EXPECT_TRUE(rig.responses.empty());
+
+    rig.acquire();
+    rig.talker.tick(rig.t0 + std::chrono::milliseconds{1300});
+    EXPECT_EQ(rig.responses.size(), 1U);
+    if (rig.responses.size() != 1U) {
+        return;
+    }
+    EXPECT_EQ(rig.responses[0].message_type(), ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+    EXPECT_EQ(rig.responses[0].status(), ACMP_STATUS_SUCCESS);
+    EXPECT_EQ(rig.responses[0].sequence_id.get(), 7U);
+    EXPECT_EQ(rig.responses[0].stream_dest_mac, rig.maap_mac);
+    EXPECT_EQ(rig.responses[0].connection_count.get(), 1U);
+    EXPECT_EQ(rig.talker.held_connects(), 0U);
+    EXPECT_EQ(rig.talker.connection_count(0), 1U);
+    EXPECT_TRUE(rig.connected == std::vector<uint16_t>{0});
+}
+
+TEST(nanoavb_acmp_talker_address, a_connect_whose_address_does_not_come_in_time_is_talker_dest_mac_fail)
+{
+    AddressRig rig;
+    EXPECT_TRUE(rig.connect(0x02, 9, rig.t0));
+    rig.talker.tick(rig.t0 + NanoAvbAcmpTalker::ADDRESS_WAIT - std::chrono::milliseconds{1});
+    EXPECT_TRUE(rig.responses.empty());
+
+    rig.talker.tick(rig.t0 + NanoAvbAcmpTalker::ADDRESS_WAIT);
+    EXPECT_EQ(rig.responses.size(), 1U);
+    if (rig.responses.size() != 1U) {
+        return;
+    }
+    EXPECT_EQ(rig.responses[0].message_type(), ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+    EXPECT_EQ(rig.responses[0].status(), ACMP_STATUS_TALKER_DEST_MAC_FAIL);
+    EXPECT_EQ(rig.responses[0].sequence_id.get(), 9U);
+    EXPECT_EQ(rig.responses[0].listener_entity_id, make_entity_id(0x02));
+    EXPECT_EQ(rig.talker.held_connects(), 0U);
+    EXPECT_EQ(rig.talker.connection_count(0), 0U);
+    EXPECT_TRUE(rig.connected.empty());
+
+    rig.acquire();  // too late for that one: nothing more is said
+    rig.talker.tick(rig.t0 + std::chrono::seconds{3});
+    EXPECT_EQ(rig.responses.size(), 1U);
+    EXPECT_EQ(rig.talker.connection_count(0), 0U);
+}
+
+TEST(nanoavb_acmp_talker_address, the_address_wait_ends_inside_the_listeners_connect_tx_timeout)
+{
+    EXPECT_TRUE(NanoAvbAcmpTalker::ADDRESS_WAIT < std::chrono::milliseconds{ACMP_TIMEOUT_CONNECT_TX_COMMAND_MS});
+    EXPECT_TRUE(NanoAvbAcmpTalker::ADDRESS_WAIT >= std::chrono::milliseconds{1500});  // MAAP's minimum (8.2.2)
+}
+
+TEST(nanoavb_acmp_talker_address, a_retry_takes_the_place_of_the_held_connect_and_other_listeners_wait_apart)
+{
+    AddressRig rig;
+    EXPECT_TRUE(rig.connect(0x02, 1, rig.t0));
+    EXPECT_TRUE(rig.connect(0x03, 5, rig.t0 + std::chrono::milliseconds{100}));
+    EXPECT_TRUE(rig.connect(0x02, 2, rig.t0 + std::chrono::milliseconds{1500}));  // the listener's retry
+    EXPECT_EQ(rig.talker.held_connects(), 2U);
+
+    // The first listener's retry waits from its own arrival.
+    rig.talker.tick(rig.t0 + std::chrono::milliseconds{100} + NanoAvbAcmpTalker::ADDRESS_WAIT);
+    EXPECT_EQ(rig.responses.size(), 1U);
+    if (rig.responses.size() != 1U) {
+        return;
+    }
+    EXPECT_EQ(rig.responses[0].listener_entity_id, make_entity_id(0x03));
+    EXPECT_EQ(rig.responses[0].status(), ACMP_STATUS_TALKER_DEST_MAC_FAIL);
+
+    rig.acquire();
+    rig.talker.tick(rig.t0 + std::chrono::milliseconds{2000});
+    EXPECT_EQ(rig.responses.size(), 2U);
+    if (rig.responses.size() != 2U) {
+        return;
+    }
+    EXPECT_EQ(rig.responses[1].listener_entity_id, make_entity_id(0x02));
+    EXPECT_EQ(rig.responses[1].sequence_id.get(), 2U);
+    EXPECT_EQ(rig.responses[1].status(), ACMP_STATUS_SUCCESS);
+    EXPECT_EQ(rig.talker.connection_count(0), 1U);
+}
+
+TEST(nanoavb_acmp_talker_address, only_a_connect_to_a_stream_the_talker_has_waits)
+{
+    AddressRig rig;
+    EXPECT_TRUE(rig.talker.receive_command(make_get_tx_state_command(rig.talker_id, 0), rig.t0));
+    EXPECT_TRUE(rig.talker.receive_command(make_disconnect_tx_command(rig.talker_id, 0, make_entity_id(0x02), 0), rig.t0));
+    EXPECT_TRUE(rig.talker.receive_command(make_connect_tx_command(rig.talker_id, 99, make_entity_id(0x02), 0), rig.t0));
+    EXPECT_EQ(rig.responses.size(), 3U);
+    if (rig.responses.size() != 3U) {
+        return;
+    }
+    EXPECT_EQ(rig.responses[0].message_type(), ACMP_MESSAGE_TYPE_GET_TX_STATE_RESPONSE);
+    EXPECT_EQ(rig.responses[1].message_type(), ACMP_MESSAGE_TYPE_DISCONNECT_TX_RESPONSE);
+    EXPECT_EQ(rig.responses[2].status(), ACMP_STATUS_TALKER_UNKNOWN_ID);
+    EXPECT_EQ(rig.talker.held_connects(), 0U);
+
+    rig.ready = true;  // an address in force: a connect is answered at once
+    EXPECT_TRUE(rig.connect(0x02, 3, rig.t0));
+    EXPECT_EQ(rig.responses.size(), 4U);
+    if (rig.responses.size() != 4U) {
+        return;
+    }
+    EXPECT_EQ(rig.responses[3].status(), ACMP_STATUS_SUCCESS);
+    EXPECT_EQ(rig.responses[3].stream_dest_mac, rig.static_mac);
+}
+
+TEST(nanoavb_acmp_talker_address, a_connect_past_the_held_ones_is_refused_at_once)
+{
+    AddressRig rig;
+    for (size_t i = 0; i < NanoAvbAcmpTalker::MAX_HELD_CONNECTS; ++i) {
+        EXPECT_TRUE(rig.connect(static_cast<uint8_t>(0x10 + i), 1, rig.t0));
+    }
+    EXPECT_TRUE(rig.responses.empty());
+    EXPECT_TRUE(rig.connect(0x02, 4, rig.t0));
+    EXPECT_EQ(rig.responses.size(), 1U);
+    if (rig.responses.size() != 1U) {
+        return;
+    }
+    EXPECT_EQ(rig.responses[0].status(), ACMP_STATUS_TALKER_DEST_MAC_FAIL);
+    EXPECT_EQ(rig.responses[0].listener_entity_id, make_entity_id(0x02));
+    EXPECT_EQ(rig.talker.held_connects(), NanoAvbAcmpTalker::MAX_HELD_CONNECTS);
+}
+
 TEST(nanoavb_acmp_talker, disconnect_tx_command)
 {
     auto talker_id = make_entity_id(0x01);

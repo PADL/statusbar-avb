@@ -3,6 +3,9 @@
 
 #include "statusbar/nanoavb/nanoavb_acmp.hpp"
 
+#include <algorithm>
+#include <cstddef>
+
 namespace statusbar::nanoavb {
 
 NanoAvbAcmpTalker::NanoAvbAcmpTalker(
@@ -65,17 +68,76 @@ auto NanoAvbAcmpTalker::receive_command(AcmpCommandResponse const& cmd, TimePoin
         return false;
     }
 
-    // Store the command in context
-    ctx_.rcvd_cmd_resp = cmd;
-
     // The probe is told first: a talker that declares its stream on a probe
     // has the declaration under way when the response reaches the listener.
     report_probe(cmd, event_time);
-
-    // Handle the event with the state machine
-    sm_.handle_event(ctx_, *event, event_time);
-
+    if (waits_for_address(cmd)) {
+        hold(cmd, event_time);
+        return true;
+    }
+    run(cmd, *event, event_time);
     return true;
+}
+
+void NanoAvbAcmpTalker::run(AcmpCommandResponse const& cmd, TalkerEvent const event, TimePoint const event_time)
+{
+    ctx_.rcvd_cmd_resp = cmd;
+    sm_.handle_event(ctx_, event, event_time);
+}
+
+auto NanoAvbAcmpTalker::waits_for_address(AcmpCommandResponse const& cmd) const -> bool
+{
+    uint16_t const stream_index = cmd.talker_unique_id.get();
+    return cmd.message_type() == ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND && static_cast<bool>(address_ready_) &&
+        ctx_.get_stream(stream_index) != nullptr && !address_ready_(stream_index);
+}
+
+void NanoAvbAcmpTalker::hold(AcmpCommandResponse const& cmd, TimePoint const now)
+{
+    auto const same = [&cmd](HeldConnect const& held) {
+        return held.cmd.talker_unique_id.get() == cmd.talker_unique_id.get() &&
+            held.cmd.listener_entity_id == cmd.listener_entity_id &&
+            held.cmd.listener_unique_id.get() == cmd.listener_unique_id.get();
+    };
+    held_.erase(std::remove_if(held_.begin(), held_.end(), same), held_.end());
+    if (held_.try_push_back(HeldConnect{.cmd = cmd, .deadline = now + ADDRESS_WAIT}) == nullptr) {
+        answer_dest_mac_fail(cmd);
+    }
+}
+
+void NanoAvbAcmpTalker::tick(TimePoint const now)
+{
+    size_t i = 0;
+    while (i < held_.size()) {
+        if (answer_held(held_[i], now)) {
+            held_.erase(held_.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+}
+
+auto NanoAvbAcmpTalker::answer_held(HeldConnect const& held, TimePoint const now) -> bool
+{
+    auto const cmd = held.cmd;  // the state machine's callbacks may reach held_
+    if (address_ready_(cmd.talker_unique_id.get())) {
+        run(cmd, TalkerEvent::RcvdConnectTx, now);
+        return true;
+    }
+    if (now >= held.deadline) {
+        answer_dest_mac_fail(cmd);
+        return true;
+    }
+    return false;
+}
+
+void NanoAvbAcmpTalker::answer_dest_mac_fail(AcmpCommandResponse const& cmd)
+{
+    // TALKER_DEST_MAC_FAIL, IEEE 1722.1-2021 8.2.1: "Talker could not allocate a destination MAC for the stream".
+    auto resp = cmd;
+    resp.set_message_type(ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+    resp.set_status(ACMP_STATUS_TALKER_DEST_MAC_FAIL);
+    (void)ctx_.tx_response(resp);
 }
 
 void NanoAvbAcmpTalker::report_probe(AcmpCommandResponse const& cmd, TimePoint const event_time)

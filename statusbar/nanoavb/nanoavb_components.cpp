@@ -472,15 +472,22 @@ void AtdeccNetHandler::tick_protocols(sm::TimePoint const now)
     if (controller_side_.on_tick) {
         controller_side_.on_tick(now);
     }
-    // Neither talker has a timer. One listener runs: the idle one's tick finds nothing due.
+    tick_acmp(now);
+    aem_handler_.tick(now);  // AEM has LOCK / pending-acquire timeout checking
+    if (adp_discovery_ != nullptr) {
+        adp_discovery_->tick(now);
+    }
+}
+
+void AtdeccNetHandler::tick_acmp(sm::TimePoint const now)
+{
+    // The IEEE talker's timer answers the CONNECT_TX commands it holds for a MAAP address; the
+    // Milan talker has none. One listener runs: the idle one's tick finds nothing due.
+    acmp_talker_.tick(now);
     acmp_listener_.tick(now);
     if (milan_listener_ != nullptr) {
         milan_listener_->tick(now);
         notify_stream_input_changes();
-    }
-    aem_handler_.tick(now);  // AEM has LOCK / pending-acquire timeout checking
-    if (adp_discovery_ != nullptr) {
-        adp_discovery_->tick(now);
     }
 }
 

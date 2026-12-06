@@ -209,8 +209,7 @@ inline void add_network_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCo
     specs.add<std::string>(
         "stream.address_mode",
         "Talker stream dest-address source: 'static' (the configured *_dest_mac) or 'maap' (acquire a block from "
-        "the 1722 dynamic pool via MAAP at startup). Default empty: the profile decides, maap under milan13 and "
-        "static otherwise.",
+        "the 1722 dynamic pool via MAAP at startup). Default empty: maap, under either profile.",
         entity.stream_address_mode,
         [&entity](auto v) { entity.stream_address_mode = std::string{v}; });
     specs.add<std::string>(

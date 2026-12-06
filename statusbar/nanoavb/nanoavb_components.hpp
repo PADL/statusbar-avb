@@ -402,6 +402,8 @@ class AtdeccNetHandler : public net::Pollable
     /// Send an ACMP PDU to the ACMP multicast address, in the 56-octet form.
     auto send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool;
     void tick_protocols(sm::TimePoint now);
+    /// Tick the ACMP machines: the IEEE talker (its held CONNECT_TX commands) and the listener that runs.
+    void tick_acmp(sm::TimePoint now);
     [[nodiscard]] auto listener_connections() const -> size_t;
     void log_status();
 

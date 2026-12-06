@@ -498,13 +498,14 @@ TEST(avb_entity_kit_profile, a_talker_given_no_presentation_offset_takes_its_pro
 }
 
 // Milan v1.3 4.3.5.1: "A PAAD shall use destination MAC addresses allocated with MAAP for its Output Streams", the
-// default under the Milan profile.
-TEST(avb_entity_kit_profile, the_wire_version_and_the_address_mode_given_by_nobody_are_the_profiles)
+// default under either profile.
+TEST(avb_entity_kit_profile, the_wire_version_given_by_nobody_is_the_profiles_and_the_address_mode_maap)
 {
-    // Milan v1.3 5.3.3 has the descriptors of IEEE 1722.1-2021, and 4.3.3.1
-    // has a talker's addresses come from MAAP. An entity held to 1722.1 alone
-    // keeps the 2013/2016 lengths and its configured addresses. What the
-    // configuration says is used under either profile.
+    // Milan v1.3 5.3.3 has the descriptors of IEEE 1722.1-2021; an entity held
+    // to 1722.1 alone keeps the 2013/2016 lengths. Milan v1.3 4.3.3.1 has a
+    // talker's addresses come from MAAP, and so does 1722.1 alone: two entities
+    // of one kind on one network would otherwise share their fixed addresses.
+    // What the configuration says is used under either profile.
     auto milan = make_config(2, "milan13");
     auto classic = make_config(2, "classic");
     auto milan_model = make_config(2, "", true);
@@ -516,18 +517,18 @@ TEST(avb_entity_kit_profile, the_wire_version_and_the_address_mode_given_by_nobo
     EXPECT_EQ(effective_atdecc_version(milan_model), std::string_view{"2021"});
     EXPECT_EQ(effective_atdecc_version(pinned), std::string_view{"2016"});
     EXPECT_EQ(effective_stream_address_mode(milan), std::string_view{"maap"});
-    EXPECT_EQ(effective_stream_address_mode(classic), std::string_view{"static"});
+    EXPECT_EQ(effective_stream_address_mode(classic), std::string_view{"maap"});
     EXPECT_EQ(effective_stream_address_mode(milan_model), std::string_view{"maap"});
-    EXPECT_EQ(effective_stream_address_mode(pinned), std::string_view{"static"});
+    EXPECT_EQ(effective_stream_address_mode(pinned), std::string_view{"maap"});
 
     milan.atdecc_version = "2016";
     milan.stream_address_mode = "static";
     classic.atdecc_version = "2021";
-    classic.stream_address_mode = "maap";
+    classic.stream_address_mode = "static";
     EXPECT_EQ(effective_atdecc_version(milan), std::string_view{"2016"});
     EXPECT_EQ(effective_stream_address_mode(milan), std::string_view{"static"});
     EXPECT_EQ(effective_atdecc_version(classic), std::string_view{"2021"});
-    EXPECT_EQ(effective_stream_address_mode(classic), std::string_view{"maap"});
+    EXPECT_EQ(effective_stream_address_mode(classic), std::string_view{"static"});
 }
 
 TEST(avb_entity_kit_profile, a_kit_sends_its_descriptors_in_its_profiles_wire_version)
@@ -1937,10 +1938,59 @@ TEST(avb_entity_kit_maap, the_maap_seed_is_made_of_the_real_time_clock_the_kit_w
 // A set-up in "static" address mode makes no seed, told or not.
 TEST(avb_entity_kit_maap, a_kit_with_static_addresses_makes_no_maap_seed)
 {
-    KitUnderTest kit{make_config(2, "classic")};
+    auto config = make_config(2, "classic");
+    config.stream_address_mode = "static";
+    KitUnderTest kit{std::move(config)};
     kit->tell_realtime(1'795'000'000'000'000'000);
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     EXPECT_EQ(kit->maap().seed(), uint64_t{0});
+}
+
+// IEEE 1722.1-2021 8.2.2: the listener waits 2000 ms for a CONNECT_TX_RESPONSE because the talker may first have to
+// acquire its address by MAAP. While the block is not defended, the kit's IEEE talker holds the command; once it is,
+// the command is answered with the MAAP address, never with the static one it held before.
+TEST(avb_entity_kit_maap, a_connect_tx_waits_for_the_maap_block_and_gets_its_address)
+{
+    constexpr int64_t SEC = 1'000'000'000;
+    auto config = make_config(2, "classic");
+    config.stream_address_mode = "maap";
+    KitUnderTest kit{std::move(config)};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));  // no MAAP socket: the static addresses stand
+    auto& talker = kit->host().components().acmp_talker;
+    uint16_t const idx = kit.talker_specs().front().index;
+
+    avtp::MaapHandler handler{Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}, 1};
+    handler.set_send([](Eui48 const&, std::span<uint8_t const>) { return true; });
+    kit->maap().wire_handler(handler, kit->host().components(), kit->talker());
+    handler.prepare(static_cast<uint16_t>(kit.talker_specs().size()));
+    auto defend = [&handler](int64_t const from_ns) {
+        handler.port_operational(from_ns);
+        for (int k = 1; k <= 12 && !handler.is_acquired(); ++k) {
+            handler.tick(from_ns + (k * SEC));
+        }
+    };
+    defend(SEC);
+    handler.release(20 * SEC);  // the block is gone: the addresses are not the kit's to hand out
+    EXPECT_FALSE(kit->maap().ready());
+
+    atdecc::AcmpCommandResponse cmd{};
+    cmd.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
+    cmd.talker_entity_id = talker.entity_id();
+    cmd.talker_unique_id = idx;
+    cmd.listener_entity_id = Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    TimePoint const asked{std::chrono::seconds{21}};
+    EXPECT_TRUE(talker.receive_command(cmd, asked));
+    EXPECT_EQ(talker.held_connects(), size_t{1});
+    EXPECT_EQ(talker.connection_count(idx), size_t{0});
+
+    defend(30 * SEC);
+    EXPECT_TRUE(handler.is_acquired());
+    EXPECT_TRUE(kit->maap().ready());
+    talker.tick(asked + std::chrono::milliseconds{100});  // the block defended inside the wait
+    EXPECT_EQ(talker.held_connects(), size_t{0});
+    EXPECT_EQ(talker.connection_count(idx), size_t{1});
+    auto const* stream = talker.get_stream(idx);
+    EXPECT_TRUE(stream != nullptr && stream->stream_dest_mac.to_uint64() >> 16U == 0x91E0F000ULL);
 }
 
 // IEEE 1722-2025 Annex B.3: in "maap" address mode a stream streams only while its block is defended. The
