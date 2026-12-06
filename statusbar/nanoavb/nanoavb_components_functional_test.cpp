@@ -1265,4 +1265,171 @@ TEST(nanoavb_wiring, a_new_path_trace_is_told_to_a_registered_controller_as_get_
     EXPECT_EQ(as_path_told_to.size(), size_t{1});
 }
 
+//
+// Two AVB interfaces - Milan v1.3 8.2, 8.3.3-8.3.5
+//
+
+namespace {
+
+/// What each of an entity's two AVB interfaces sent, by protocol.
+struct Sent
+{
+    std::vector<std::vector<uint8_t>> atdecc{};
+    std::vector<std::vector<uint8_t>> mvrp{};
+    std::vector<std::vector<uint8_t>> msrp{};
+};
+
+/// two_stream_components() on two AVB interfaces, each with its handlers on
+/// no interface and a tap in place of every socket.
+struct WiredOnTwoInterfaces
+{
+    std::unique_ptr<NanoAvbComponents> components{two_stream_components()};
+    itc::StopToken stop{};
+    net::MessageReactor reactor{stop, []() noexcept -> int64_t { return 0; }, 5};
+    NanoAvbNetHandlers primary{"no-such-interface-0", *components, 0};
+    NanoAvbNetHandlers secondary{"no-such-interface-1", *components, 1};
+    std::array<Sent, 2> sent{};
+
+    WiredOnTwoInterfaces()
+    {
+        EXPECT_TRUE(components->add_avb_interface() == StatusValue<uint16_t>{uint16_t{1}});
+        wire(primary, sent[0]);
+        wire(secondary, sent[1]);
+    }
+    WiredOnTwoInterfaces(WiredOnTwoInterfaces const&) = delete;
+    auto operator=(WiredOnTwoInterfaces const&) -> WiredOnTwoInterfaces& = delete;
+
+    void wire(NanoAvbNetHandlers& handlers, Sent& to)
+    {
+        handlers.add_to_reactor(reactor);
+        handlers.atdecc_handler().set_send_tap(keep(to.atdecc));
+        handlers.mvrp_handler().set_send_tap(keep(to.mvrp));
+        handlers.msrp_handler().set_send_tap(keep(to.msrp));
+        setup_nanoavb_callbacks(*components, handlers);
+    }
+
+    static auto keep(std::vector<std::vector<uint8_t>>& frames) -> TappableRawnetContext::SendTapFn
+    {
+        return [&frames](ieee::Eui48 const& /*dest*/, std::span<uint8_t const> const payload) {
+            frames.emplace_back(payload.begin(), payload.end());
+            return true;
+        };
+    }
+};
+
+/// The interface_index of the ADPDU @p frame.
+auto adp_interface_index(std::vector<uint8_t> const& frame) -> uint16_t
+{
+    atdecc::AdpDu adp{};
+    span_load(adp, std::span<uint8_t const>{frame});
+    return adp.interface_index.get();
+}
+
+}  // namespace
+
+// IEEE 1722.1-2021 6.2.2.20: each AVB interface advertises the entity with its own interface_index, out of itself.
+TEST(nanoavb_two_interfaces, each_interface_advertises_the_entity_out_of_itself)
+{
+    WiredOnTwoInterfaces wired;
+    EXPECT_EQ(wired.components->avb_interface_count(), size_t{2});
+    EXPECT_TRUE(&wired.components->adp(1) != &wired.components->adp_advertiser);
+    EXPECT_TRUE(&wired.components->mvrp(1) != &wired.components->mvrp_handler);
+    EXPECT_TRUE(&wired.components->msrp(1) != &wired.components->msrp_handler);
+    EXPECT_TRUE(wired.components->adp(1).adpdu().entity_id == wired.components->adp_advertiser.adpdu().entity_id);
+    (void)wired.components->adp(1).start(sm::TimePoint{std::chrono::seconds{1}});
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{0});
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{1});
+    EXPECT_TRUE(!wired.sent[1].atdecc.empty() && adp_interface_index(wired.sent[1].atdecc.front()) == 1);
+    (void)wired.components->adp(0).start(sm::TimePoint{std::chrono::seconds{1}});
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});
+    EXPECT_TRUE(!wired.sent[0].atdecc.empty() && adp_interface_index(wired.sent[0].atdecc.front()) == 0);
+}
+
+// Until commands are routed by interface, interface 0's handlers serve ACMP and AECP; a further interface's ATDECC
+// handler hears ADP alone and answers no command.
+TEST(nanoavb_two_interfaces, a_further_interface_leaves_the_commands_to_interface_0)
+{
+    WiredOnTwoInterfaces wired;
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
+    EXPECT_EQ(wired.sent[0].atdecc.size() + wired.sent[1].atdecc.size(), size_t{0});
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
+    EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{1});  // the REGISTER_UNSOLICITED_NOTIFICATION response
+    EXPECT_EQ(wired.sent[1].atdecc.size(), size_t{0});
+}
+
+// Milan v1.3 8.3.3, 8.3.5: MVRP and MSRP run on each interface, with nothing between them.
+TEST(nanoavb_two_interfaces, each_interface_declares_its_own_vlans_and_streams)
+{
+    WiredOnTwoInterfaces wired;
+    auto const t0 = sm::TimePoint{std::chrono::seconds{1}};
+    (void)wired.components->mvrp(1).register_vlan(5, t0);
+    TalkerStreamSrpInfo info;
+    info.stream_id.set_system_address(ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01});
+    info.max_frame_size = 416;
+    info.max_interval_frames = 1;
+    (void)wired.components->msrp(1).talker_advertise(info, t0);
+    for (int ms = 0; ms <= 2000; ms += 100) {
+        wired.components->mvrp(1).tick(t0 + std::chrono::milliseconds{ms});
+        wired.components->msrp(1).tick(t0 + std::chrono::milliseconds{ms});
+    }
+    EXPECT_TRUE(!wired.sent[1].mvrp.empty());
+    EXPECT_TRUE(!wired.sent[1].msrp.empty());
+    EXPECT_EQ(wired.sent[0].mvrp.size(), size_t{0});
+    EXPECT_EQ(wired.sent[0].msrp.size(), size_t{0});
+
+    auto const interface_1_sent = wired.sent[1].mvrp.size();
+    (void)wired.components->mvrp(0).register_vlan(7, t0);
+    for (int ms = 0; ms <= 2000; ms += 100) {
+        wired.components->mvrp(0).tick(t0 + std::chrono::milliseconds{ms});
+    }
+    EXPECT_TRUE(!wired.sent[0].mvrp.empty());  // interface 0's MVRP out of interface 0
+    EXPECT_EQ(wired.sent[1].mvrp.size(), interface_1_sent);
+}
+
+// The ACMP and AEM machines are ticked once, by interface 0's ATDECC handler: a further interface's tick leaves a
+// held CONNECT_TX to it (IEEE 1722.1-2021 8.2.2).
+TEST(nanoavb_two_interfaces, only_interface_0_ticks_the_commands)
+{
+    WiredOnTwoInterfaces wired;
+    auto& talker = wired.components->acmp_talker;
+    talker.set_address_ready([](uint16_t /*stream_index*/) { return false; });
+    constexpr ieee::Eui64 LISTENER{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x22};
+    wired.primary.atdecc_handler().dispatch_frame(
+        ONE_SECOND_NS, PEER_MAC, acmp_frame(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, ENTITY, LISTENER));
+    EXPECT_EQ(talker.held_connects(), size_t{1});
+    wired.secondary.atdecc_handler().tick(3 * ONE_SECOND_NS);  // past the 1.8 s the talker waits
+    EXPECT_EQ(talker.held_connects(), size_t{1});
+    wired.primary.atdecc_handler().tick(3 * ONE_SECOND_NS);
+    EXPECT_EQ(talker.held_connects(), size_t{0});  // answered TALKER_DEST_MAC_FAIL
+}
+
+// Milan v1.3 8.3.4: each interface is its own gPTP end station; its grandmaster is its ADP's.
+TEST(nanoavb_two_interfaces, each_interface_advertises_its_own_grandmaster)
+{
+    WiredOnTwoInterfaces wired;
+    wired.secondary.gptp_handler().observe_announce(ONE_SECOND_NS, announce_from(kGmA));
+    EXPECT_TRUE(wired.components->adp(1).adpdu().gptp_grandmaster_id == kGmA);
+    EXPECT_TRUE(wired.components->adp(0).adpdu().gptp_grandmaster_id == gptp::ClockIdentity{});
+    report_grandmaster(*wired.components, kGmA, 0, 0);
+    EXPECT_TRUE(wired.components->adp(0).adpdu().gptp_grandmaster_id == kGmA);
+}
+
+// MAX_AVB_INTERFACES is the most; a further interface advertises as Milan does once the entity is a Milan one,
+// whichever came first.
+TEST(nanoavb_two_interfaces, interfaces_are_added_up_to_the_most_and_advertise_alike)
+{
+    auto early = two_stream_components();
+    early->use_milan_acmp();
+    EXPECT_TRUE(early->add_avb_interface().has_value());
+    EXPECT_FALSE(early->add_avb_interface().has_value());
+    EXPECT_EQ(early->avb_interface_count(), MAX_AVB_INTERFACES);
+    auto late = two_stream_components();
+    EXPECT_TRUE(late->add_avb_interface().has_value());
+    EXPECT_EQ(late->adp(1).adpdu().valid_time(), late->adp(0).adpdu().valid_time());
+    late->use_milan_acmp();
+    EXPECT_EQ(early->adp(1).adpdu().valid_time(), early->adp(0).adpdu().valid_time());
+    EXPECT_EQ(late->adp(1).adpdu().valid_time(), late->adp(0).adpdu().valid_time());
+    EXPECT_NE(two_stream_components()->adp(0).adpdu().valid_time(), late->adp(1).adpdu().valid_time());
+}
+
 TEST_MAIN(statusbar_nanoavb, nanoavb_components_functional_test)

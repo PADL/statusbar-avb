@@ -52,6 +52,50 @@ using ieee::protocols::MSRP_MULTICAST_MAC;
 using ieee::protocols::MVRP_MULTICAST_MAC;
 
 //
+// The raw socket of the MVRP, MSRP and ATDECC handlers
+//
+
+/// A handler's raw socket, which a test may stand in for. With a send tap set
+/// a frame goes to the tap and not to the socket, and the handler counts as
+/// open: what it sends can be read with no network, for an interface that
+/// does not exist.
+class TappableRawnetContext
+{
+  public:
+    /// Takes a frame in place of the socket: true when it was "sent".
+    using SendTapFn = statusbar::sg14::inplace_function<bool(ieee::Eui48 const& dest, std::span<uint8_t const> payload), 32>;
+
+    template <typename... Args>
+    auto open(Args&&... args)
+    {
+        return raw_.open(std::forward<Args>(args)...);
+    }
+
+    template <typename... Args>
+    auto recv(Args&&... args)
+    {
+        return raw_.recv(std::forward<Args>(args)...);
+    }
+
+    [[nodiscard]] auto send(ieee::Eui48 const* const dest, std::span<uint8_t const> const payload) -> StatusValue<ssize_t>
+    {
+        if (!tap_) {
+            return raw_.send(dest, payload);
+        }
+        return tap_(*dest, payload) ? StatusValue<ssize_t>{static_cast<ssize_t>(payload.size())}
+                                    : StatusValue<ssize_t>{failure(std::errc::io_error)};
+    }
+
+    [[nodiscard]] auto valid() const noexcept -> bool { return raw_.valid() || static_cast<bool>(tap_); }
+    [[nodiscard]] auto fd() const noexcept -> int { return raw_.fd(); }
+    void set_send_tap(SendTapFn tap) noexcept { tap_ = std::move(tap); }
+
+  private:
+    net::RawnetContext raw_{};
+    SendTapFn tap_{};
+};
+
+//
 // MVRP Network Handler
 //
 
@@ -76,6 +120,9 @@ class MvrpNetHandler : public net::Pollable
 
     /// Check if the handler is valid (socket opened successfully)
     [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
+
+    /// A test's stand-in for the socket (TappableRawnetContext).
+    void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
 
     /// Send a frame directly
     [[nodiscard]] auto send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>
@@ -111,7 +158,7 @@ class MvrpNetHandler : public net::Pollable
     [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
 
   private:
-    net::RawnetContext context_{};
+    TappableRawnetContext context_{};
     MvrpHandler& handler_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     std::array<uint8_t, 2048> payload_buf_{};
 };
@@ -142,6 +189,9 @@ class MsrpNetHandler : public net::Pollable
     /// Check if the handler is valid (socket opened successfully)
     [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
 
+    /// A test's stand-in for the socket (TappableRawnetContext).
+    void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
+
     /// Send a frame directly
     [[nodiscard]] auto send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>
     {
@@ -176,7 +226,7 @@ class MsrpNetHandler : public net::Pollable
     [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
 
   private:
-    net::RawnetContext context_{};
+    TappableRawnetContext context_{};
     MsrpHandler<>& handler_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     std::array<uint8_t, 2048> payload_buf_{};
 };
@@ -315,6 +365,9 @@ class AtdeccNetHandler : public net::Pollable
     /// Check if the handler is valid (socket opened successfully)
     [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
 
+    /// A test's stand-in for the socket (TappableRawnetContext).
+    void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
+
     /// Send a frame directly
     [[nodiscard]] auto send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>
     {
@@ -345,6 +398,12 @@ class AtdeccNetHandler : public net::Pollable
         statusbar::sg14::inplace_function<void(sm::TimePoint), 32> on_tick{};
     };
     void set_controller_side(ControllerSide side) { controller_side_ = std::move(side); }
+
+    /// Whether this handler serves ACMP and AECP (the default) or ADP alone: the
+    /// handler of a further AVB interface advertises and discovers there, and
+    /// leaves the entity's ACMP and AEM to interface 0's handler, which also
+    /// ticks them.
+    void set_serves_commands(bool const serves) noexcept { serves_commands_ = serves; }
 
     ~AtdeccNetHandler() override;
     AtdeccNetHandler(AtdeccNetHandler const&) = delete;
@@ -402,12 +461,14 @@ class AtdeccNetHandler : public net::Pollable
     /// Send an ACMP PDU to the ACMP multicast address, in the 56-octet form.
     auto send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool;
     void tick_protocols(sm::TimePoint now);
+    /// Tick what the handler that serves commands owns: the controller side, ACMP and AEM.
+    void tick_commands(sm::TimePoint now);
     /// Tick the ACMP machines: the IEEE talker (its held CONNECT_TX commands) and the listener that runs.
     void tick_acmp(sm::TimePoint now);
     [[nodiscard]] auto listener_connections() const -> size_t;
     void log_status();
 
-    net::RawnetContext context_{};
+    TappableRawnetContext context_{};
     NanoAvbAdpAdvertiser& adp_advertiser_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     NanoAvbAcmpTalker& acmp_talker_;        // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     NanoAvbAcmpListener& acmp_listener_;    // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
@@ -416,6 +477,7 @@ class AtdeccNetHandler : public net::Pollable
     NanoAvbMilanAcmpTalker* milan_talker_{nullptr};      ///< see set_milan_acmp
     NanoAvbMilanAcmpListener* milan_listener_{nullptr};  ///< see set_milan_acmp
     ControllerSide controller_side_{};                   ///< see set_controller_side
+    bool serves_commands_{true};                         ///< see set_serves_commands
     statusbar::itc::TelemetryCounter<int64_t>* ptp_wake_count_{nullptr};
     std::optional<logging::Logger> logger_{};
     int64_t tick_count_{0};
@@ -705,6 +767,36 @@ struct NanoAvbComponents
     /// Get total talker connection count
     [[nodiscard]] auto talker_connection_count() const -> size_t;
 
+    /// The protocols that run once per AVB interface: its ADP advertiser (the
+    /// entity's ENTITY_ID, its own interface_index and gPTP grandmaster,
+    /// IEEE 1722.1-2021 6.2.2.16-6.2.2.20), its MVRP and its MSRP, with no
+    /// MVRP or MSRP between interfaces (Milan v1.3 8.3.3, 8.3.5).
+    struct InterfaceProtocols
+    {
+        InterfaceProtocols(DescriptorEntity const& entity, AdpAdvertiserConfig const& adp_config, uint16_t avb_interface);
+
+        NanoAvbAdpAdvertiser adp;
+        MvrpHandler mvrp;
+        MsrpHandler<> msrp;
+    };
+
+    /// Run the protocols of one more AVB interface, the next index: a start-up
+    /// choice, before the net handlers of that interface are made. Interface 0
+    /// is adp_advertiser, mvrp_handler and msrp_handler; a further one is made
+    /// here, once, Milan's advertising included when use_milan_acmp() was
+    /// called. Errors: result_out_of_range past MAX_AVB_INTERFACES.
+    [[nodiscard]] auto add_avb_interface() -> StatusValue<uint16_t>;
+
+    /// The AVB interfaces whose protocols run: 1 until add_avb_interface().
+    [[nodiscard]] auto avb_interface_count() const noexcept -> size_t { return 1 + further_count_; }
+
+    /// The ADP advertiser, MVRP and MSRP of AVB interface @p avb_interface,
+    /// below avb_interface_count(): interface 0's are the members above.
+    [[nodiscard]] auto adp(uint16_t avb_interface) noexcept -> NanoAvbAdpAdvertiser&;
+    [[nodiscard]] auto adp(uint16_t avb_interface) const noexcept -> NanoAvbAdpAdvertiser const&;
+    [[nodiscard]] auto mvrp(uint16_t avb_interface) noexcept -> MvrpHandler&;
+    [[nodiscard]] auto msrp(uint16_t avb_interface) noexcept -> MsrpHandler<>&;
+
     /// Run Milan v1.3 connection management (section 5.5) in place of IEEE
     /// 1722.1-2021's. A start-up choice: call it before the stream outputs
     /// are configured and before the net handlers are created. The two
@@ -748,6 +840,14 @@ struct NanoAvbComponents
 
     /// Stream input @p stream_index as the ACMP listener that runs has it, nullopt when there is none.
     [[nodiscard]] auto listener_sink(uint16_t stream_index) const noexcept -> std::optional<ListenerSink>;
+
+  private:
+    /// What a further AVB interface's ADP advertiser is made from (add_avb_interface()).
+    DescriptorEntity entity_;
+    AdpAdvertiserConfig adp_config_;
+    /// The protocols of AVB interfaces 1.., made by add_avb_interface().
+    std::array<std::unique_ptr<InterfaceProtocols>, MAX_AVB_INTERFACES - 1> further_{};
+    size_t further_count_{0};
 };
 
 //
@@ -859,10 +959,17 @@ class NanoAvbNetHandlers
   public:
     /// @param interface_name The network interface name
     /// @param components Reference to the NanoAVB protocol components
-    NanoAvbNetHandlers(std::string_view interface_name, NanoAvbComponents& components)
+    /// @param avb_interface The AVB interface these handlers serve, below
+    ///        components.avb_interface_count(): its ADP advertiser, MVRP and
+    ///        MSRP. Interface 0's ATDECC handler also serves ACMP and AECP.
+    NanoAvbNetHandlers(std::string_view interface_name, NanoAvbComponents& components, uint16_t avb_interface = 0)
         : interface_name_{interface_name}
         , components_{&components}
+        , avb_interface_{avb_interface}
     {}
+
+    /// The AVB interface these handlers serve.
+    [[nodiscard]] auto avb_interface() const noexcept -> uint16_t { return avb_interface_; }
 
     /// Create handlers, transfer ownership to reactor, and store raw pointers.
     /// @param reactor The message reactor to register handlers with
@@ -898,6 +1005,7 @@ class NanoAvbNetHandlers
 
     std::string interface_name_;
     NanoAvbComponents* components_;
+    uint16_t avb_interface_{0};
     // Passive discovery database (adp_discovery()), owned here and fed/ticked by the AtdeccNetHandler.
     // Its ageout tears down listener sinks whose talker vanished without an explicit
     // ENTITY_DEPARTING (e.g. powered off). Must outlive the reactor's handlers.
@@ -933,10 +1041,15 @@ template <typename T>
 /// gptp_grandmaster_id follows it (with an ADP re-announce) and the registered
 /// controllers get an unsolicited GET_AVB_INFO (IEEE 1722.1 7.5.2). An unset
 /// identity reports that no grandmaster is in force. One function for the
-/// change and the loss, so the two reports cannot drift apart.
-void report_grandmaster(NanoAvbComponents& components, gptp::ClockIdentity const& grandmaster_id, uint8_t domain);
+/// change and the loss, so the two reports cannot drift apart. Each AVB
+/// interface is its own gPTP end station (Milan v1.3 8.3.4): the report is of
+/// @p avb_interface, its ADP and its AVB_INTERFACE descriptor.
+void report_grandmaster(
+    NanoAvbComponents& components, gptp::ClockIdentity const& grandmaster_id, uint8_t domain, uint16_t avb_interface = 0);
 
-/// Wire up all callbacks between NanoAvbComponents and NanoAvbNetHandlers
+/// Wire up all callbacks between NanoAvbComponents and NanoAvbNetHandlers:
+/// the ADP, MVRP, MSRP and gPTP of the AVB interface @p handlers serve, and on
+/// interface 0's handlers ACMP and AECP too.
 /// @param components The NanoAVB protocol components to wire up
 /// @param handlers The network handlers to connect to the components
 void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& handlers);
