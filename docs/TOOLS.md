@@ -88,6 +88,12 @@ AccumulatedLatency its stream outputs declare, 125000 by default; see
 `ENTITY_CONSTRUCTION_KIT.md`),
 `--net.backend=rawnet|mmap|xdp`
 (+ `--net.xdp_queue`), `--filter.freq_hz`/`--filter.gain_db`/`--filter.q`.
+`avb-am824-io` and `avb-stereo-io` take `--stream.address_mode=maap|static`
+too (empty, the default, is `maap`): under `maap` the talker's address comes
+from MAAP, with the same waits as below and no range file (each start draws
+afresh), and the RX joins only what ACMP connects; under `static` the
+talker sends to `--talker.dest_mac` and the RX also joins that group at
+start, so two of the same tool hear each other with no controller.
 `avb-audio-io` adds `--udptun.*` (peer/egress/listen/wcl_ns/rendezvous/max_tai_error_us),
 `--tx_pcap.path`, `--gate.talker_on_listener`, `--media.*`, `--tone.*`,
 `--srp.*` workarounds and `--stream.address_mode=static|maap` (empty, the

@@ -9,6 +9,7 @@
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/atdecc/atdecc_adp.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_handler.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/buffer/buffer.hpp"
@@ -202,12 +203,7 @@ void AvbEntityStereoIO::wire_stream_callbacks()
     // One talker stream. The host declares the SR class domain for us before these
     // fire, then advertises/withdraws on the MSRP cycle. No transmit gate and no
     // listener hook here -- this entity's readiness is the host's generic SM drive.
-    host_.set_advertise_streams([this](TimePoint time) {
-        auto result = host_.components().msrp_handler.talker_advertise(make_talker_srp_info(), time);
-        if (!result) {
-            host_.ctl_log().warning("msrp: talker_advertise failed: errno {}", result.error().value());
-        }
-    });
+    host_.set_advertise_streams([this](TimePoint time) { advertise_talker_stream(time); });
     host_.set_withdraw_streams(
         [this](TimePoint time) { (void)host_.components().msrp_handler.talker_withdraw(make_talker_srp_info().stream_id, time); });
 
@@ -221,10 +217,24 @@ void AvbEntityStereoIO::wire_stream_callbacks()
 //
 
 auto AvbEntityStereoIO::start(net::MessageReactor& reactor, TimePoint const now) -> Status
-{  // NOLINT(statusbar-block-statements) the start sequence, one step after another; pre-dates the gate
+{
+    if (auto status = bring_up_control_plane(reactor, now); !status) {
+        return status;
+    }
+    if (auto status = claim_addresses(reactor, now); !status) {
+        return status;
+    }
+    if (auto status = open_data_plane(reactor); !status) {
+        return status;
+    }
+    wire_data_plane_callbacks();
+    return success();
+}
+
+auto AvbEntityStereoIO::bring_up_control_plane(net::MessageReactor& reactor, TimePoint const now) -> Status
+{
     // Bring up the shared control plane (net handlers + generic SM wiring), then
-    // attach this entity's stream-specific callbacks. The host has no data plane of
-    // its own to set up here -- this entity's TX/RX runs through the nanoavb handlers.
+    // attach this entity's stream-specific callbacks.
     gate_.set_logger(host_.ctl_log());
     if (auto status = host_.start_control_plane(reactor, config_.interface_name); !status) {
         return status;
@@ -232,62 +242,91 @@ auto AvbEntityStereoIO::start(net::MessageReactor& reactor, TimePoint const now)
     wire_stream_callbacks();
     // The VID, registered on every start: stop() withdraws it with the rest.
     (void)host_.components().mvrp_handler.register_vlan(config_.vlan_id, now);
+    return success();
+}
 
-    // --- Stream data plane (one stereo 48 kHz AM824 loopback) ------------------
-    // Resolve the talker stream identity (id + dest MAC) from ACMP stream 0 so the
-    // AVTP stream, MSRP reservation, and ACMP all agree.
+auto AvbEntityStereoIO::open_data_plane(net::MessageReactor& reactor) -> Status
+{
+    // One stereo 48 kHz AM824 loopback.
+    if (auto status = open_talker_slot(); !status) {
+        return status;
+    }
+    if (auto status = open_listener_slot(); !status) {
+        return status;
+    }
+    open_stream_port();
+    (void)talker_.open_tx(stream_port_);  // TX on the stream port (media-timer egress)
+    attach_stream_rx(reactor);
+    return success();
+}
+
+auto AvbEntityStereoIO::resolve_talker_stream() -> statusbar::tsn::StreamId
+{
+    // The talker stream identity (id + dest MAC) from ACMP stream 0, so the AVTP
+    // stream, MSRP reservation, and ACMP all agree. Under MAAP the address is the
+    // configured one until the block is defended and published.
     statusbar::tsn::StreamId sid{};
     if (auto const* s = host_.components().acmp_talker.get_stream(0); s != nullptr) {
         (void)statusbar::tsn::load_unchecked(s->stream_id.span(), &sid);
         stream_dest_mac_ = s->stream_dest_mac;
     }
+    return sid;
+}
+
+auto AvbEntityStereoIO::am824_stream_spec() noexcept -> StreamSpec
+{
+    return StreamSpec{
+        .index = 0,
+        .format =
+            StreamFormatFields{.kind = StreamKind::am824, .sample_rate_hz = SAMPLE_RATE, .channels = CHANNELS, .bit_depth = 24}};
+}
+
+auto AvbEntityStereoIO::open_talker_slot() -> Status
+{
+    auto const sid = resolve_talker_stream();
     // Deterministic media clock (r=1.0, gPTP-locked): supplies the smooth presentation
     // timestamp for the re-transmitted audio. The stream-output context adds ZERO extra
     // offset -- the timestamp handed to it is already the final presentation time.
     media_clock_ = ptpclient::MediaClockGenerator{ptpclient::MediaClockGenerator::Config{
         .sample_rate_hz = static_cast<double>(SAMPLE_RATE), .presentation_offset_ns = 1'000'000}};
-
     // Single AM824 TX slot at 48 kHz stereo (stream 0; no AAF/CRF).
-    StreamSpec am824_spec{};
-    am824_spec.index = 0;
-    am824_spec.format.kind = StreamKind::am824;
-    am824_spec.format.sample_rate_hz = SAMPLE_RATE;
-    am824_spec.format.channels = CHANNELS;
-    am824_spec.format.bit_depth = 24;
-    if (auto status = talker_.open_stream(am824_spec, sid, stream_dest_mac_); !status) {
-        return status;
-    }
-    // Shared listener RX path (refactor phase B — replaces this entity's
-    // hand-rolled drain/deserialize/counter copy): one AM824 input slot;
-    // the decoded per-channel floats re-assemble the interleaved loopback
-    // block, published to the reclock pipe at its presentation time.
+    return talker_.open_stream(am824_stream_spec(), sid, stream_dest_mac_);
+}
+
+auto AvbEntityStereoIO::open_listener_slot() -> Status
+{
+    // Shared listener RX path: one AM824 input slot; the decoded per-channel
+    // floats re-assemble the interleaved loopback block, published to the reclock
+    // pipe at its presentation time.
     listener_ = std::make_unique<ListenerStreams>(
         config_.lock_tolerance_ns, SAMPLE_RATE, host_.components(), last_gptp_ns_, /*audio_sink=*/nullptr);
     listener_->set_logger(host_.ctl_log());
-    StreamSpec in_spec{};
-    in_spec.index = 0;
-    in_spec.format.kind = StreamKind::am824;
-    in_spec.format.sample_rate_hz = SAMPLE_RATE;
-    in_spec.format.channels = CHANNELS;
-    in_spec.format.bit_depth = 24;
-    if (auto status = listener_->open_stream(in_spec); !status) {
+    if (auto status = listener_->open_stream(am824_stream_spec()); !status) {
         return status;
     }
-    listener_->set_consume(0, [this](uint8_t ch, std::span<float const> samples, uint64_t pts, uint64_t /*period*/) {
-        if (ch >= CHANNELS) {
-            return;
-        }
-        size_t const n = (samples.size() < SAMPLES_PER_PACKET) ? samples.size() : SAMPLES_PER_PACKET;
-        for (size_t i = 0; i < n; ++i) {
-            rx_block_.samples[(i * CHANNELS) + ch] = samples[i];
-        }
-        if (ch == CHANNELS - 1) {
-            // Hand the block to the media thread at its gPTP presentation
-            // time; a full pipe drops rather than blocking the RX thread.
-            (void)loopback_pipe_.try_publish(pts, rx_block_);
-        }
-    });
+    listener_->set_consume(
+        0, [this](uint8_t ch, std::span<float const> samples, uint64_t pts, uint64_t /*period*/) { consume_rx(ch, samples, pts); });
+    return success();
+}
 
+void AvbEntityStereoIO::consume_rx(uint8_t const ch, std::span<float const> const samples, uint64_t const pts)
+{
+    if (ch >= CHANNELS) {
+        return;
+    }
+    size_t const n = (samples.size() < SAMPLES_PER_PACKET) ? samples.size() : SAMPLES_PER_PACKET;
+    for (size_t i = 0; i < n; ++i) {
+        rx_block_.samples[(i * CHANNELS) + ch] = samples[i];
+    }
+    if (ch == CHANNELS - 1) {
+        // Hand the block to the media thread at its gPTP presentation
+        // time; a full pipe drops rather than blocking the RX thread.
+        (void)loopback_pipe_.try_publish(pts, rx_block_);
+    }
+}
+
+void AvbEntityStereoIO::open_stream_port()
+{
     // The stream port, backend by name. Not fatal: an entity whose port
     // would not open keeps its control plane and has no streams, which is
     // what it did before when the socket would not open.
@@ -307,23 +346,49 @@ auto AvbEntityStereoIO::start(net::MessageReactor& reactor, TimePoint const now)
             logging::embed<48>(stream_port_.describe()),
             stream_port_.serialized() ? logging::lit(", TX and RX serialised") : logging::lit(""));
     }
+}
 
-    // TX on the stream port (media-timer egress).
-    (void)talker_.open_tx(stream_port_);
-
-    // RX joined to the stream group; kept for the tool's SCHED_FIFO RX
-    // timer when stream_rx_rt_timer is set, reactor-drained otherwise.
-    std::array<ieee::Eui48, 1> const rx_groups{stream_dest_mac_};
-    if (auto rx = listener_->attach_rx(stream_port_, rx_groups, reactor, config_.stream_rx_rt_timer)) {
+void AvbEntityStereoIO::attach_stream_rx(net::MessageReactor& reactor)
+{
+    // RX, kept for the tool's SCHED_FIFO RX timer when stream_rx_rt_timer is set,
+    // reactor-drained otherwise, joined at once to what HostTalkerAddresses says.
+    std::array<ieee::Eui48, 1> const configured{stream_dest_mac_};
+    auto const groups = addresses_.groups_joined_at_start(configured);
+    if (auto rx = listener_->attach_rx(stream_port_, groups, reactor, config_.stream_rx_rt_timer)) {
         rt_rx_handler_ = std::move(*rx);
     }
+}
 
-    // The per-stream transmit gate tracks MSRP Listener Ready + the ACMP connection
-    // count. (Re-sets the acmp_talker callbacks wire_stream_callbacks installed for
-    // logging, adding the gate publish -- the media timer never reads the reactor-
-    // mutated connection list directly.)
+void AvbEntityStereoIO::wire_data_plane_callbacks()
+{
+    // The per-stream transmit gate tracks MSRP Listener Ready + the ACMP connection count.
     host_.set_on_listener_ready(
         [this](nanoavb::StreamId const& stream_id, bool ready) { gate_.note_listener_ready(stream_id, ready); });
+    wire_talker_connections();
+    // Listener connect/disconnect: MSRP attach (Ready / AskingFailed per the
+    // talker's registration) + multicast join/leave, via ListenerStreams.
+    host_.components().acmp_listener.set_connection_callbacks(
+        [this](uint16_t stream_index, ieee::Eui64 const& stream_id, ieee::Eui48 dest_mac, TimePoint now) {
+            listener_->on_listener_connected(stream_index, stream_id, dest_mac, now);
+        },
+        [this](uint16_t stream_index, TimePoint now) {
+            listener_->on_listener_disconnected(stream_index, now, StreamInputLoss::released);
+        });
+    // AECP GET_COUNTERS: expose the IEEE 1722.1 STREAM_INPUT health counters
+    // (Clause 7.4.42) for our single AM824 listener stream (index 0).
+    host_.components().aem_handler.set_get_counters(
+        [this](uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
+            if (descriptor_type == DESCRIPTOR_STREAM_INPUT) {
+                return listener_ != nullptr && listener_->fill_stream_input_counters(descriptor_index, valid, counters);
+            }
+            return false;
+        });
+}
+
+void AvbEntityStereoIO::wire_talker_connections()
+{
+    // The ACMP talker connection log, adding the gate publish -- the media timer
+    // never reads the reactor-mutated connection list directly.
     host_.components().acmp_talker.set_connection_callbacks(
         [this](uint16_t stream_index, ieee::Eui64 listener_entity_id, uint16_t listener_unique_id) {
             host_.ctl_log().status(
@@ -343,28 +408,38 @@ auto AvbEntityStereoIO::start(net::MessageReactor& reactor, TimePoint const now)
             gate_.note_acmp_connections(
                 stream_index, static_cast<uint32_t>(host_.components().acmp_talker.connection_count(stream_index)));
         });
+}
 
-    // Listener connect/disconnect: MSRP attach (Ready / AskingFailed per the
-    // talker's registration) + multicast join/leave, via ListenerStreams.
-    host_.components().acmp_listener.set_connection_callbacks(
-        [this](uint16_t stream_index, ieee::Eui64 const& stream_id, ieee::Eui48 dest_mac, TimePoint now) {
-            listener_->on_listener_connected(stream_index, stream_id, dest_mac, now);
-        },
-        [this](uint16_t stream_index, TimePoint now) {
-            listener_->on_listener_disconnected(stream_index, now, StreamInputLoss::released);
-        });
+auto AvbEntityStereoIO::claim_addresses(net::MessageReactor& reactor, TimePoint const now) -> Status
+{
+    // The talker's destination address: MAAP unless stream.address_mode is "static"
+    // (HostTalkerAddresses). The Link Up begins the probing; the data plane, opened
+    // after, receives on what the mode joins.
+    std::array<uint16_t, 1> const indices{0};
+    return addresses_.start(
+        config_.stream_address_mode,
+        HostTalkerAddressesStart{
+            .reactor = reactor,
+            .interface_name = config_.interface_name,
+            .our_mac = stream_base_mac_for(config_.interface_name, host_.components().entity_model.get_entity().entity_id),
+            .talker = talker_,
+            .stream_indices = indices,
+            .realtime_ns = realtime_told_ns_,
+            .now = now},
+        [this](TimePoint const time) { advertise_talker_stream(time); });
+}
 
-    // AECP GET_COUNTERS: expose the IEEE 1722.1 STREAM_INPUT health counters
-    // (Clause 7.4.42) for our single AM824 listener stream (index 0).
-    host_.components().aem_handler.set_get_counters(
-        [this](uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
-            if (descriptor_type == DESCRIPTOR_STREAM_INPUT) {
-                return listener_ != nullptr && listener_->fill_stream_input_counters(descriptor_index, valid, counters);
-            }
-            return false;
-        });
-
-    return success();
+void AvbEntityStereoIO::advertise_talker_stream(TimePoint const time)
+{
+    // Under MAAP not before the block is defended: a Talker Advertise naming
+    // another address than the one ACMP hands the listener ends in
+    // AskingFailed. The defended block re-declares it.
+    if (!addresses_.ready()) {
+        return;
+    }
+    if (auto result = host_.components().msrp_handler.talker_advertise(make_talker_srp_info(), time); !result) {
+        host_.ctl_log().warning("msrp: talker_advertise failed: errno {}", result.error().value());
+    }
 }
 
 auto AvbEntityStereoIO::stop(TimePoint const now) -> Status
@@ -375,6 +450,7 @@ auto AvbEntityStereoIO::stop(TimePoint const now) -> Status
     // The data plane first, once the timers that drive it have stopped,
     // then the control plane. start() builds both again.
     close_streams();
+    addresses_.stop(now);  // Table B.7 Release!
     return host_.stop_control_plane(now);
 }
 
@@ -452,10 +528,12 @@ auto AvbEntityStereoIO::make_talker_srp_info() const -> nanoavb::TalkerStreamSrp
 // The entity's events drive the shared SM stack, owned by the host.
 void AvbEntityStereoIO::on_link_up(TimePoint time)
 {
+    addresses_.on_link_up(time);  // MAAP first: the host's Link Up starts ADP, held while it probes
     host_.on_link_up(time);
 }
 void AvbEntityStereoIO::on_link_down(TimePoint time)
 {
+    addresses_.on_link_down();
     host_.on_link_down(time);
 }
 void AvbEntityStereoIO::on_gptp_announce(TimePoint time, bool has_grandmaster)

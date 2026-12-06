@@ -64,6 +64,7 @@ statusbar_add_module(
   avb_entity_user_names_file_test.cpp
   avb_entity_stereo_io_test.cpp
   avb_entity_am824_io_test.cpp
+  avb_entity_host_addresses_test.cpp
   avb_entity_audio_io_test.cpp
   avb_entity_tone_generator_test.cpp
   avb_entity_am824_aaf_bridge_test.cpp

@@ -93,29 +93,23 @@ struct Config
 // Argument Specifications
 //
 
-auto build_arg_specs(Config& config) -> args::ArgumentSpecs
-{  // NOLINT(statusbar-block-statements) one option after another; pre-dates the gate
-    args::ArgumentSpecs specs;
-
-    // Add PTP options
-    ptpclient::add_ptp_arg_specs(specs, config.ptp_app);
-
-    // Entity configuration - use native EUI types
+void add_entity_options(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<ieee::Eui64>(
         "entity.id", "Entity ID (EUI-64)", config.entity.entity_id, [&](auto v) { config.entity.entity_id = v; });
-
     specs.add<ieee::Eui64>("entity.model_id", "Entity Model ID (EUI-64)", config.entity.entity_model_id, [&](auto v) {
         config.entity.entity_model_id = v;
     });
-
     specs.add_device(
         "interface", "Network interface (required, e.g. eth0)", "", [&](auto v) { config.entity.interface_name = std::string{v}; });
-
     specs.add<std::string>("entity.name", "Entity name (shown in ATDECC controllers)", config.entity.entity_name, [&](auto v) {
         config.entity.entity_name = v;
     });
-
     specs.add<uint16_t>("vlan_id", "VLAN ID for AVB streams", config.entity.vlan_id, [&](auto v) { config.entity.vlan_id = v; });
+}
+
+void add_net_options(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<std::string>(
         "net.backend",
         "Stream packet I/O: rawnet (default; AF_PACKET, any platform), mmap (PACKET_MMAP rings, Linux) or xdp "
@@ -125,28 +119,25 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
     specs.add<uint32_t>("net.xdp_queue", "NIC queue for net.backend=xdp (default 0)", config.entity.net_xdp_queue, [&](auto v) {
         config.entity.net_xdp_queue = v;
     });
+}
 
-    specs.add<ieee::Eui48>("talker.dest_mac", "Talker destination multicast MAC", config.entity.talker_dest_mac, [&](auto v) {
-        config.entity.talker_dest_mac = v;
-    });
+void add_address_options(args::ArgumentSpecs& specs, Config& config)
+{
+    specs.add<ieee::Eui48>(
+        "talker.dest_mac",
+        "Talker destination multicast MAC under stream.address_mode=static",
+        config.entity.talker_dest_mac,
+        [&](auto v) { config.entity.talker_dest_mac = v; });
+    specs.add<std::string>(
+        "stream.address_mode",
+        "Where the talker's destination address comes from: maap (the default; the IEEE 1722-2025 Annex B pool, "
+        "as Milan has it) or static (talker.dest_mac)",
+        config.entity.stream_address_mode,
+        [&](auto v) { config.entity.stream_address_mode = std::string{v}; });
+}
 
-    // DSP filter configuration
-    specs.add<double>("filter.freq_hz", "Filter center frequency (Hz)", config.entity.filter_freq_hz, [&](auto v) {
-        config.entity.filter_freq_hz = v;
-    });
-
-    specs.add<double>(
-        "filter.gain_db", "Filter gain (dB, negative=cut, positive=boost)", config.entity.filter_gain_db, [&](auto v) {
-            config.entity.filter_gain_db = v;
-        });
-
-    specs.add<double>("filter.q", "Filter Q factor", config.entity.filter_q, [&](auto v) { config.entity.filter_q = v; });
-
-    // Runtime options
-    specs.add<bool>("verbose", "Enable verbose output", config.verbose, [&](auto v) { config.verbose = v; });
-    specs.add<bool>("dump_stats_on_exit", "Dump timer statistics on exit", config.dump_stats_on_exit, [&](auto v) {
-        config.dump_stats_on_exit = v;
-    });
+void add_stream_rx_options(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<bool>(
         "stream_rx.rt_timer",
         "Drain the AM824 stream RX on a dedicated SCHED_FIFO timer (its own isolated core) instead of the shared "
@@ -164,7 +155,43 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         "RX drain tick period in microseconds (stream_rx.rt_timer). Default 50",
         static_cast<uint64_t>(config.entity.stream_rx_period_us),
         [&](auto v) { config.entity.stream_rx_period_us = static_cast<uint32_t>((v < 5) ? 5 : ((v > 1000) ? 1000 : v)); });
+}
 
+void add_stream_options(args::ArgumentSpecs& specs, Config& config)
+{
+    add_net_options(specs, config);
+    add_address_options(specs, config);
+    add_stream_rx_options(specs, config);
+}
+
+void add_filter_options(args::ArgumentSpecs& specs, Config& config)
+{
+    specs.add<double>("filter.freq_hz", "Filter center frequency (Hz)", config.entity.filter_freq_hz, [&](auto v) {
+        config.entity.filter_freq_hz = v;
+    });
+    specs.add<double>(
+        "filter.gain_db", "Filter gain (dB, negative=cut, positive=boost)", config.entity.filter_gain_db, [&](auto v) {
+            config.entity.filter_gain_db = v;
+        });
+    specs.add<double>("filter.q", "Filter Q factor", config.entity.filter_q, [&](auto v) { config.entity.filter_q = v; });
+}
+
+void add_run_options(args::ArgumentSpecs& specs, Config& config)
+{
+    add_filter_options(specs, config);
+    specs.add<bool>("verbose", "Enable verbose output", config.verbose, [&](auto v) { config.verbose = v; });
+    specs.add<bool>("dump_stats_on_exit", "Dump timer statistics on exit", config.dump_stats_on_exit, [&](auto v) {
+        config.dump_stats_on_exit = v;
+    });
+}
+
+auto build_arg_specs(Config& config) -> args::ArgumentSpecs
+{
+    args::ArgumentSpecs specs;
+    ptpclient::add_ptp_arg_specs(specs, config.ptp_app);
+    add_entity_options(specs, config);
+    add_stream_options(specs, config);
+    add_run_options(specs, config);
     return specs;
 }
 
@@ -438,7 +465,8 @@ class MainLoop
     void reactor_cycle()
     {
         (void)log_collector.poll(log_sink);
-        (void)reactor.poll_once(100);
+        // At most 100 ms, and no later than the next MAAP probe or announce is due.
+        (void)reactor.poll_once(entity.poll_timeout_ms(100, net::monotonic_ns()));
     }
 
     // Check for state changes to reset watchdog

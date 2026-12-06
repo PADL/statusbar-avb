@@ -116,6 +116,20 @@ struct TalkerGate
         return idx < advertise_held_.size() && advertise_held_[idx].exchange(held, std::memory_order_relaxed) != held;
     }
 
+    /// Reactor thread: talker stream @p idx has no destination address of its
+    /// own yet (MAAP still probing, or the block lost: IEEE 1722-2025 B.3) or
+    /// has one again. A pending stream is not admitted, with the gate disabled
+    /// too: a frame must not go to an address nobody has claimed. Released
+    /// after the address is written to the stream, so a media thread that
+    /// sees the stream admitted sees the address. Out-of-range indices change
+    /// nothing.
+    void note_address_pending(uint16_t const idx, bool const pending) noexcept
+    {
+        if (idx < address_pending_.size()) {
+            address_pending_[idx].store(pending, std::memory_order_release);
+        }
+    }
+
     /// Any thread: mark talker stream @p idx Started (@p started true) or Stopped.
     /// Stopped suppresses transmit without tearing down the ACMP connection or the
     /// reservation. Defaults Started; out-of-range indices are ignored.
@@ -176,6 +190,9 @@ struct TalkerGate
     /// Whether each stream's Talker Advertise is held back (note_advertise_held,
     /// reactor); read by admitted() on any thread.
     std::array<std::atomic<bool>, STREAM_COUNT> advertise_held_{};
+    /// Whether each stream waits for its destination address (note_address_pending,
+    /// reactor, release); read by admitted() on any thread with acquire.
+    std::array<std::atomic<bool>, STREAM_COUNT> address_pending_{};
     /// Stream Started state, per stream (defaults true; see the constructor). A
     /// Stopped stream is not admitted even when connected + Listener Ready.
     std::array<std::atomic<bool>, STREAM_COUNT> stream_started_{};
@@ -189,6 +206,8 @@ struct TalkerGate
     /// Reactor thread: stream @p idx's stamp, then its flag, for a Listener @p ready at
     /// @p now; returns the flag as it was.
     [[nodiscard]] auto stamp(uint16_t idx, bool ready, RawTimePoint now) noexcept -> bool;
+    /// Whether stream @p idx's Talker Advertise is held back or its address pending.
+    [[nodiscard]] auto held_or_pending(uint16_t idx) const noexcept -> bool;
     /// The stream's ACMP connection + Started preconditions (both published by
     /// the reactor thread, read here on the media timer's).
     [[nodiscard]] auto connected_and_started(uint16_t idx) const noexcept -> bool;

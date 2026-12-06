@@ -10,6 +10,7 @@
 
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/avb_entity/avb_entity_host.hpp"
+#include "statusbar/avb_entity/avb_entity_host_addresses.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_gate.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
@@ -66,8 +67,17 @@ struct AvbEntityStereoIOConfig
     /// Network interface name (e.g., "en0" on macOS, "eth0" on Linux)
     std::string interface_name{"en0"};
 
-    /// Destination multicast MAC address for talker stream (no MAAP)
+    /// Destination multicast MAC address for the talker stream under
+    /// stream_address_mode "static"; under "maap" it stands only until MAAP
+    /// has defended an address.
     ieee::Eui48 talker_dest_mac{0x71, 0xB3, 0xD5, 0xED, 0xCF, 0x00};
+
+    /// Where the talker's destination address comes from. Empty (the default)
+    /// or "maap": the IEEE 1722-2025 Annex B dynamic pool, seeded from the
+    /// interface MAC address and the real-time clock the loop told
+    /// (tell_realtime), as Milan v1.3 4.3.3.1 has it; "static": talker_dest_mac.
+    /// See HostTalkerAddresses.
+    std::string stream_address_mode{};
 
     /// VLAN ID for AVB streams (default: SR Class A VLAN 2)
     uint16_t vlan_id{2};
@@ -222,6 +232,27 @@ class AvbEntityStereoIO
     /// with (TalkerGate::tell_time). Reactor thread.
     void tell_cycle_time(int64_t /*now_ns*/, TalkerGate::RawTimePoint const raw_now) noexcept { gate_.tell_time(raw_now); }
 
+    /// The local real-time clock (nanoseconds since 1970-01-01 UTC) as the loop
+    /// read it, told before start() (entity_reactor_clock does): the per-boot
+    /// half of the MAAP seed (IEEE 1722-2025 B.3.6.1). Told none, the draw is
+    /// seeded from the MAC address alone. Reactor thread.
+    void tell_realtime(int64_t const realtime_ns) noexcept { realtime_told_ns_ = realtime_ns; }
+
+    /// The longest the loop may wait at @p now_ns (the reactor's clock) and still
+    /// send the next MAAP probe or announce on time, at most @p max_ms.
+    [[nodiscard]] auto poll_timeout_ms(int const max_ms, int64_t const now_ns) const noexcept -> int
+    {
+        return addresses_.poll_timeout_ms(max_ms, now_ns);
+    }
+
+    /// The talker's addresses (MAAP or static), the talker stream, its transmit
+    /// gate and the control plane, for a test (a MAAP handler it drives is wired
+    /// through addresses().maap().wire_handler(handler, components(), talker())).
+    [[nodiscard]] auto addresses() noexcept -> HostTalkerAddresses& { return addresses_; }
+    [[nodiscard]] auto talker() noexcept -> TalkerStreams& { return talker_; }
+    [[nodiscard]] auto gate() const noexcept -> TalkerGate const& { return gate_; }
+    [[nodiscard]] auto host() noexcept -> AvbEntityHost& { return host_; }
+
     /// Handle link up event (call from external link monitor)
     /// @param time Current time point for state machine transition
     auto on_link_up(TimePoint time) -> void;
@@ -305,6 +336,25 @@ class AvbEntityStereoIO
     /// The host owns the generic SM wiring + lifecycle.
     auto wire_stream_callbacks() -> void;
 
+    // --- start(), one step after another ------------------------------------------
+    [[nodiscard]] auto bring_up_control_plane(net::MessageReactor& reactor, TimePoint now) -> Status;
+    [[nodiscard]] auto open_data_plane(net::MessageReactor& reactor) -> Status;
+    [[nodiscard]] auto resolve_talker_stream() -> statusbar::tsn::StreamId;
+    [[nodiscard]] static auto am824_stream_spec() noexcept -> StreamSpec;
+    [[nodiscard]] auto open_talker_slot() -> Status;
+    [[nodiscard]] auto open_listener_slot() -> Status;
+    /// One channel of a received packet into the loopback block; the last channel publishes it.
+    void consume_rx(uint8_t ch, std::span<float const> samples, uint64_t pts);
+    void open_stream_port();
+    void attach_stream_rx(net::MessageReactor& reactor);
+    void wire_data_plane_callbacks();
+    void wire_talker_connections();
+    [[nodiscard]] auto claim_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
+
+    /// Declare the talker stream's MSRP Talker Advertise, once its address is
+    /// its own (static, or a MAAP block defended).
+    void advertise_talker_stream(TimePoint time);
+
     /// Build the MSRP talker reservation (TSpec) for our stereo AM824 stream,
     /// sourcing stream id / destination / VLAN from the ACMP-configured talker
     /// stream 0 so MSRP, ACMP, and the AVTP stream share one identity.
@@ -375,6 +425,12 @@ class AvbEntityStereoIO
     // --- DSP -------------------------------------------------------------------
     dsp::BiQuad<float> biquad_left_{};
     dsp::BiQuad<float> biquad_right_{};
+
+    /// The talker's destination address, from MAAP or static. After host_ and gate_.
+    HostTalkerAddresses addresses_{host_, gate_};
+
+    /// The local real-time clock last told (tell_realtime); unset when told none.
+    std::optional<int64_t> realtime_told_ns_{};
 };
 
 }  // namespace statusbar::avb_entity
