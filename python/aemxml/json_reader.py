@@ -313,8 +313,24 @@ def _parse_stream(s: dict, strings: _LocalizedStrings, context: str) -> Stream:
         avb_interface_index=s.get("avb_interface_index", 0),
         clock_domain_index=s.get("clock_domain_index", 0),
         buffer_length=s.get("buffer_length", 0),
+        redundant_streams=_parse_redundant_streams(
+            s.get("redundant_streams", []), f"{context}.redundant_streams"
+        ),
         symbol=s.get("symbol"),
     )
+
+
+def _parse_redundant_streams(value: object, context: str) -> list[int]:
+    """The redundant_streams list of a stream (IEEE 1722.1-2021 Table 7-8): the indices of
+    the streams of the same direction that carry the same media on another AVB_INTERFACE
+    (Milan v1.3 8.2), each 0..65535."""
+    if not isinstance(value, list) or not all(
+        isinstance(i, int) and 0 <= i <= 0xFFFF for i in value
+    ):
+        raise ValueError(
+            f"{context}: a list of stream indices (0..65535) expected, got {value!r}"
+        )
+    return list(value)
 
 
 def _parse_external_port(ep: dict, context: str) -> ExternalPort:

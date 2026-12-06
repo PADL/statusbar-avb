@@ -264,7 +264,8 @@ def test_a_stream_descriptor_s_redundant_offset_ends_its_formats():
         for d in descs:
             if d.descriptor_type in (0x0005, 0x0006):
                 b = d.wire_bytes
-                assert unpack_u16(b, 132) == len(b), (
+                # The redundant list, two octets a stream, is all that follows the formats.
+                assert unpack_u16(b, 132) + 2 * unpack_u16(b, 134) == len(b), (
                     f"{path.stem} stream {d.descriptor_index}"
                 )
                 assert len(_formats_by_redundant_offset(b)) == unpack_u16(b, 84)
@@ -2278,6 +2279,77 @@ def test_json_stream_buffer_length():
     print("  [+] JSON stream buffer_length: OK")
 
 
+def test_json_stream_redundant_streams():
+    """A stream's AVB_INTERFACE and redundant_streams are authored in JSON, land in its
+    descriptor (IEEE 1722.1-2021 Table 7-8) and are written back."""
+    from aemxml.json_reader import read_json
+    from aemxml.json_writer import write_json
+
+    aaf = {"type": "AAF", "rate": 48000, "channels": 2, "depth": 32}
+    json_str = json.dumps(
+        {
+            "entity": {
+                "name": "Redundant Pair Test",
+                "capabilities": ["AEM_SUPPORTED"],
+                "configuration": {
+                    "streams_out": [
+                        {"name": "Primary", "format": aaf, "redundant_streams": [1]},
+                        {
+                            "name": "Secondary",
+                            "format": aaf,
+                            "avb_interface_index": 1,
+                            "redundant_streams": [0],
+                        },
+                        {"name": "Alone", "format": aaf},
+                    ],
+                },
+            }
+        }
+    )
+    entity = read_json(json_str)
+    streams = entity.configurations[0].streams_output
+    assert streams[0].redundant_streams == [1]
+    assert streams[1].redundant_streams == [0]
+    assert streams[1].avb_interface_index == 1
+    assert streams[2].redundant_streams == []
+
+    descs, _ = flatten(entity)
+    outputs = [d for d in descs if d.descriptor_type == DESCRIPTOR_STREAM_OUTPUT]
+    secondary = outputs[1].wire_bytes
+    redundant_offset = unpack_u16(secondary, 132)
+    assert unpack_u16(secondary, 126) == 1  # avb_interface_index
+    assert unpack_u16(secondary, 134) == 1  # number_of_redundant_streams
+    assert unpack_u16(secondary, redundant_offset) == 0
+
+    written = json.loads(write_json(entity))["entity"]["configuration"]["streams_out"]
+    assert written[0]["redundant_streams"] == [1]
+    assert written[1]["avb_interface_index"] == 1
+    assert "redundant_streams" not in written[2]
+    assert "avb_interface_index" not in written[2]
+    assert read_json(write_json(entity)).configurations[0].streams_output[
+        1
+    ].redundant_streams == [0]
+
+    for bad in ([70000], "1", [1.5]):
+        bad_json = json.dumps(
+            {
+                "entity": {
+                    "name": "Bad",
+                    "configuration": {
+                        "streams_out": [{"format": aaf, "redundant_streams": bad}]
+                    },
+                }
+            }
+        )
+        try:
+            read_json(bad_json)
+        except ValueError:
+            continue
+        raise AssertionError(f"redundant_streams {bad!r} was taken")
+
+    print("  [+] JSON stream redundant_streams: OK")
+
+
 def test_json_stream_format_up_to():
     """An AAF entry of a formats list can say "up to" its channel count."""
     from aemxml.json_reader import read_json
@@ -3309,6 +3381,7 @@ def main():
         test_json_symbols_to_blob,
         test_json_pull_rates,
         test_json_stream_buffer_length,
+        test_json_stream_redundant_streams,
         test_json_stream_format_up_to,
         test_json_localized_dict,
         test_json_control_values,

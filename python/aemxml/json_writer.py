@@ -133,8 +133,14 @@ def _write_stream(stream: Stream) -> dict:
     flags = _flags_to_names(stream.stream_flags, STREAM_FLAGS_NAMES)
     if flags:
         result["flags"] = flags
+    if stream.avb_interface_index:
+        result["avb_interface_index"] = stream.avb_interface_index
+    if stream.clock_domain_index:
+        result["clock_domain_index"] = stream.clock_domain_index
     if stream.buffer_length:
         result["buffer_length"] = stream.buffer_length
+    if stream.redundant_streams:
+        result["redundant_streams"] = list(stream.redundant_streams)
     if stream.symbol:
         result["symbol"] = stream.symbol
     return result

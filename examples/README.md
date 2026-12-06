@@ -40,6 +40,7 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 | `tone-aaf-crf.json` | talker, 2 out (AAF, CRF) + a CRF clock input | ToneGenerator (AafCrf) |
 | `am824-aaf-bridge.json` | 3 in (AM824, AAF, CRF) + 3 out (AM824, AAF, CRF), 96 kHz; clock sources Local (default), the AM824 input and the CRF input | `AvbEntityAm824AafBridge` (`statusbar-avb-am824-aaf-bridge`): AM824 in to AAF out, AAF in to AM824 out |
 | `am824-aaf-bridge-mac.json` | the bridge model with a static AUDIO_MAP on the AM824 input port; the AAF input port's mappings stay dynamic; its own entity model ID, `70:b3:d5:ff:fe:ed:c0:05` | `AvbEntityAm824AafBridge`, for a Mac (below) |
+| `am824-aaf-bridge-redundant.json` | the bridge model on two AVB interfaces (Milan v1.3 Section 8): its AAF and CRF outputs each with a copy on AVB_INTERFACE 1, the two of a pair naming each other in redundant_streams; run with `interface_1`; entity model ID `70:b3:d5:ff:fe:ed:c0:06` | `AvbEntityAm824AafBridge`, sending each output's audio on both interfaces |
 | `crf-generator.json` | talker, 1 out (CRF); clock sources Local, gPTP, system time and IEEE 1588 PTP | none yet: a dedicated media clock reference (Milan v1.3 Table 7.3) |
 | `simple_stereo.json` | 2-ch stereo AM824 in + out | the `descriptor_storage_cross_check` fixture |
 
@@ -51,7 +52,8 @@ build time via `aemxml_tool.py json2bin` (`dual.json -> entity_audio.bin`,
 `tone.json -> entity_tone.bin`, `tone-aaf.json -> entity_tone_aaf.bin`,
 `tone-aaf-crf.json -> entity_tone_aaf_crf.bin`,
 `am824-aaf-bridge.json -> entity_am824_aaf_bridge.bin`,
-`am824-aaf-bridge-mac.json -> entity_am824_aaf_bridge_mac.bin`). They are declarative, editable without
+`am824-aaf-bridge-mac.json -> entity_am824_aaf_bridge_mac.bin`,
+`am824-aaf-bridge-redundant.json -> entity_am824_aaf_bridge_redundant.bin`). They are declarative, editable without
 recompiling, and able to express arbitrary entities (Mixer/Matrix/Selector/Splitter
 descriptors included). Because the generator is host Python, cross builds need no
 build-host-runnable generator binary. The C++ `DescriptorStorage` *parser*

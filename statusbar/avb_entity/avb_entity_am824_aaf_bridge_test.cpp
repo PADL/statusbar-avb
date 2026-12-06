@@ -10,6 +10,7 @@
 
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
+#include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
@@ -84,8 +85,18 @@ class BridgeUnderTest
 {
   public:
     explicit BridgeUnderTest(char const* const blob = "entity_audio.bin")
-        : bridge_{std::move(*AvbEntityAm824AafBridge::create(config_with(blob)))}
+        : BridgeUnderTest{config_with(blob), false}
+    {}
+
+    /// A bridge of @p config; with @p test_ports, each of its AVB interfaces sends through an
+    /// in-process test port opened before the start (StreamPort::open_test), port i's address
+    /// port_mac(i).
+    BridgeUnderTest(AvbEntityAudioIOConfig config, bool const test_ports)
+        : bridge_{std::move(*AvbEntityAm824AafBridge::create(std::move(config)))}
     {
+        for (uint16_t i = 0; test_ports && i < bridge_->avb_interface_count(); ++i) {
+            (void)bridge_->kit().stream_port(i).open_test({.hardware_address = port_mac(i), .interface_index = i + 1U});
+        }
         started_ = bridge_->start(reactor_, sm::TimePoint{std::chrono::seconds{1}}).has_value();
         auto* const listener = bridge_->kit().listener();
         listener->on_listener_connected(bridge_->streams().am824_in, AM824_TALKER, GROUP, sm::TimePoint{});
@@ -93,6 +104,10 @@ class BridgeUnderTest
     }
 
     [[nodiscard]] auto started() const noexcept -> bool { return started_; }
+    [[nodiscard]] static auto port_mac(uint16_t const i) -> ieee::Eui48
+    {
+        return ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, static_cast<uint8_t>(0x20U + i)};
+    }
     auto operator->() noexcept -> AvbEntityAm824AafBridge* { return bridge_.get(); }
 
     /// AM824 packet @p k of eight channels, presented AHEAD after it is received.
@@ -197,6 +212,128 @@ void expect_am824_audio_on_the_aaf_output(BridgeUnderTest& bridge)
 }
 
 }  // namespace
+
+// The redundant model (Milan v1.3 8.2) pairs its AAF output and its CRF output with copies on
+// AVB_INTERFACE 1: the bridge takes the AAF pair, its primary the one on interface 0.
+TEST(am824_aaf_bridge, the_redundant_model_pairs_its_aaf_output)
+{
+    auto bridge = AvbEntityAm824AafBridge::create(config_with("entity_am824_aaf_bridge_redundant.bin"));
+    EXPECT_TRUE(bridge.has_value());
+    if (!bridge) {
+        return;
+    }
+    auto const& s = (*bridge)->streams();
+    EXPECT_EQ(s.aaf_out, 1U);
+    EXPECT_TRUE(s.aaf_out_secondary == std::optional<uint16_t>{3});
+    EXPECT_EQ(s.am824_out, 0U);
+    EXPECT_FALSE(s.am824_out_secondary.has_value());
+    auto plain = AvbEntityAm824AafBridge::create(config_with("entity_audio.bin"));
+    EXPECT_TRUE(plain.has_value() && !(*plain)->streams().aaf_out_secondary.has_value());
+}
+
+namespace {
+
+/// The redundant model's blob, each STREAM_OUTPUT descriptor of it handed to @p patch with its index,
+/// in index order, to change in place.
+template <typename Patch>
+auto patched_redundant_blob(Patch const& patch) -> std::vector<uint8_t>
+{
+    auto blob = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_am824_aaf_bridge_redundant.bin");
+    auto const storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{blob});  // reads the blob in place
+    for (uint16_t i = 0; storage.has_value(); ++i) {
+        auto const d = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, i);
+        if (!d) {
+            break;
+        }
+        patch(i, std::span<uint8_t>{blob}.subspan(static_cast<size_t>(d->data() - blob.data()), d->size()));
+    }
+    return blob;
+}
+
+/// IEEE 1722.1-2021 Table 7-8: a STREAM descriptor's number_of_redundant_streams, and its current_format.
+constexpr size_t NUMBER_OF_REDUNDANT_STREAMS = 134;
+constexpr size_t CURRENT_FORMAT = 74;
+
+void name_no_redundant_stream(std::span<uint8_t> const descriptor)
+{
+    descriptor[NUMBER_OF_REDUNDANT_STREAMS] = 0;
+    descriptor[NUMBER_OF_REDUNDANT_STREAMS + 1] = 0;
+}
+
+}  // namespace
+
+// AAF outputs that are no redundant pair are no model the bridge runs: two that name no pair, or a
+// third beside a pair.
+TEST(am824_aaf_bridge, aaf_outputs_that_are_no_pair_are_refused)
+{
+    auto config = config_with("entity_am824_aaf_bridge_redundant.bin");
+    EXPECT_TRUE(AvbEntityAm824AafBridge::create(config).has_value());
+
+    config.descriptor_storage_blob = patched_redundant_blob([](uint16_t const i, std::span<uint8_t> const d) {
+        if (i == 1 || i == 3) {
+            name_no_redundant_stream(d);
+        }
+    });
+    EXPECT_FALSE(AvbEntityAm824AafBridge::create(config).has_value());
+
+    std::array<uint8_t, 8> aaf_format{};
+    config.descriptor_storage_blob = patched_redundant_blob([&aaf_format](uint16_t const i, std::span<uint8_t> const d) {
+        if (i == 1) {
+            std::ranges::copy(d.subspan(CURRENT_FORMAT, 8), aaf_format.begin());
+        }
+        if (i == 2 || i == 4) {
+            name_no_redundant_stream(d);  // the CRF pair undone, and its secondary made a third AAF output
+        }
+        if (i == 4) {
+            std::ranges::copy(aaf_format, d.subspan(CURRENT_FORMAT, 8).begin());
+        }
+    });
+    EXPECT_FALSE(AvbEntityAm824AafBridge::create(config).has_value());
+}
+
+namespace {
+
+/// The AAF AVTPDUs @p wire sent: the payload behind the AAF header of each.
+auto aaf_payloads(net::TestPortContext& wire) -> std::vector<std::vector<uint8_t>>
+{
+    constexpr size_t TAGGED_HEADER_LENGTH = 18;
+    std::vector<std::vector<uint8_t>> payloads{};
+    for (auto sent = wire.pop_tx(); sent.has_value(); sent = wire.pop_tx()) {
+        auto const pdu = std::span<uint8_t const>{sent->frame.data(), sent->frame.size()}.subspan(TAGGED_HEADER_LENGTH);
+        if (avtp::aaf_parse_header(pdu).has_value()) {
+            payloads.emplace_back(pdu.begin() + avtp::AafPdu::HEADER_LENGTH, pdu.end());
+        }
+    }
+    return payloads;
+}
+
+}  // namespace
+
+// On two AVB interfaces the AAF output's primary and secondary send the same audio, each out of
+// the stream port of its interface.
+TEST(am824_aaf_bridge, a_redundant_pair_sends_the_same_audio_on_both_interfaces)
+{
+    auto config = config_with("entity_am824_aaf_bridge_redundant.bin");
+    config.interface_mac = BridgeUnderTest::port_mac(0);
+    config.further_interfaces.push_back({.name = "no-such-interface-1", .mac = BridgeUnderTest::port_mac(1)});
+    config.gate_talker_on_listener = false;
+    BridgeUnderTest bridge{std::move(config), true};
+    EXPECT_TRUE(bridge.started());
+    auto* const wire0 = bridge->kit().stream_port(0).test_port();
+    auto* const wire1 = bridge->kit().stream_port(1).test_port();
+    EXPECT_TRUE(wire0 != nullptr && wire1 != nullptr);
+    if (wire0 == nullptr || wire1 == nullptr) {
+        return;
+    }
+    bridge.send_am824(0);
+    bridge.send_am824(1);
+    bridge.tick_at((NOW + AHEAD).count());
+    auto const primary = aaf_payloads(*wire0);
+    auto const secondary = aaf_payloads(*wire1);
+    EXPECT_EQ(primary.size(), size_t{1});
+    EXPECT_EQ(secondary.size(), size_t{1});
+    EXPECT_TRUE(!primary.empty() && primary == secondary);
+}
 
 // The AM824 input's audio goes out on the AAF output once its presentation time comes.
 TEST(am824_aaf_bridge, the_am824_inputs_audio_reaches_the_aaf_output)

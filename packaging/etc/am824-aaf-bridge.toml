@@ -30,10 +30,21 @@ interface = "eth0"
 #
 # descriptor-storage = "/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_mac.bin"
 
+# The redundant model (Milan v1.3 Section 8): the entity on two AVB networks,
+# its AAF and CRF outputs each sent on both, the copy on the second interface
+# named as the first's redundant stream. Name the second network interface with
+# interface_1; its PHC gives those streams their timestamps (ptp.device_1 names
+# another). It has its own entity model ID too. To use it, uncomment these two
+# lines and give the [entity] model_id at the end "70:b3:d5:ff:fe:ed:c0:06":
+#
+# descriptor-storage = "/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_redundant.bin"
+# interface_1 = "eth1"
+
 [gate]
 # Send a stream only while a listener is connected to it.
 talker_on_listener = true
 
-# The Mac-compatible model's own entity model ID (see descriptor-storage above).
+# The Mac-compatible model's own entity model ID (see descriptor-storage above);
+# the redundant model's is 70:b3:d5:ff:fe:ed:c0:06.
 # [entity]
 # model_id = "70:b3:d5:ff:fe:ed:c0:05"

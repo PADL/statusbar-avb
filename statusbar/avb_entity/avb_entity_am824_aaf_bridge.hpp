@@ -58,7 +58,9 @@ class AvbEntityAm824AafBridge
     /// The channels of each output, and the most an input carries.
     static constexpr size_t CHANNELS = BridgeLane::CHANNELS;
 
-    /// The stream indices of a model the bridge can run, by kind.
+    /// The stream indices of a model the bridge can run, by kind. An output may have a redundant
+    /// copy on the other AVB interface (Milan v1.3 8.2): the secondary of its pair, which sends the
+    /// same audio.
     struct Streams
     {
         uint16_t am824_in;
@@ -66,12 +68,16 @@ class AvbEntityAm824AafBridge
         std::optional<uint16_t> crf_in;
         uint16_t am824_out;
         uint16_t aaf_out;
+        std::optional<uint16_t> am824_out_secondary{};
+        std::optional<uint16_t> aaf_out_secondary{};
     };
 
     /// An entity of the model in @p config's descriptor blob. Fails for a blob that does not parse
     /// and for a model that lacks an AM824 or an AAF stream input or output, has another audio
     /// stream, or runs its audio at another rate than SAMPLE_RATE or its outputs with other than
-    /// CHANNELS channels.
+    /// CHANNELS channels. An output of each kind may be a redundant pair instead of one stream
+    /// (the two naming each other, IEEE 1722.1-2021 Table 7-8); its primary is the one on
+    /// AVB_INTERFACE 0. The inputs are one stream each.
     [[nodiscard]] static auto create(AvbEntityAudioIOConfig config, std::pmr::memory_resource* memory_resource = nullptr)
         -> StatusValue<std::unique_ptr<AvbEntityAm824AafBridge>>;
 
@@ -192,6 +198,9 @@ class AvbEntityAm824AafBridge
     void pull_lanes(uint64_t wake_ns);
     /// Each output of the tick @p tick of @p frames frames sent, if its gate is open.
     void transmit(ptpclient::MediaClockGenerator::Emit const& tick, size_t frames, realtime::MonotonicRawClock::time_point raw_now);
+    /// The audio a stream output of @p kind sends this tick: the AM824 output's or the AAF output's,
+    /// the secondary of a pair the same as its primary; none for any other kind.
+    [[nodiscard]] auto audio_for(StreamKind kind) const noexcept -> std::span<float const>;
     /// The listener's channels of the two audio inputs to their lanes. Constructor.
     void connect_lanes();
 

@@ -861,6 +861,12 @@
           "default": 0,
           "description": "STREAM_INPUT buffer_length: how much audio the input can hold, in nanoseconds (IEEE 1722.1-2021 Table 7.8). Milan v1.3 5.3.3.4 has at least 2126000."
         },
+        "redundant_streams": {
+          "type": "array",
+          "items": {"type": "integer", "minimum": 0, "maximum": 65535},
+          "maxItems": 8,
+          "description": "The streams of the same direction that carry the same media on another AVB_INTERFACE (IEEE 1722.1-2021 Table 7-8; Milan v1.3 8.2: a redundant pair names each other)."
+        },
         "symbol": {
           "$ref": "#/$defs/symbol"
         }

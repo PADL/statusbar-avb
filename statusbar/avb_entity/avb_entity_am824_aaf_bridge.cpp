@@ -8,6 +8,7 @@
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/logging/logging.hpp"
+#include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/status/catch_or_status.hpp"
 
 #include <algorithm>
@@ -42,12 +43,46 @@ namespace {
     });
 }
 
-/// Whether a model of these streams is one the bridge runs: one AM824 and one AAF input and output
-/// each, the audio at SAMPLE_RATE, the outputs with CHANNELS channels.
+/// The output of @p kind in @p specs: its one stream, or the primary of a redundant pair (Milan v1.3
+/// 8.2) and its secondary. The primary is the stream on AVB_INTERFACE 0, else the first. nullopt for
+/// none, for more than two, and for two that are not each other's pair.
+struct BridgeOutput
+{
+    uint16_t primary;
+    std::optional<uint16_t> secondary;
+};
+/// The output that the streams of one kind @p found make: one stream, or a redundant pair.
+[[nodiscard]] auto output_from(std::span<StreamSpec const> const found) -> std::optional<BridgeOutput>
+{
+    if (found.size() == 1) {
+        return BridgeOutput{.primary = found[0].index, .secondary = std::nullopt};
+    }
+    // talker_stream_specs() has checked that a stream's redundant peer names it back (check_redundant_pairs).
+    if (found.size() != 2 || found[0].redundant_peer != found[1].index) {
+        return std::nullopt;
+    }
+    bool const first_primary = found[0].avb_interface_index == 0 || found[1].avb_interface_index != 0;
+    return BridgeOutput{.primary = found[first_primary ? 0 : 1].index, .secondary = found[first_primary ? 1 : 0].index};
+}
+
+[[nodiscard]] auto output_of(StreamSpecs const& specs, StreamKind const kind) -> std::optional<BridgeOutput>
+{
+    sg14::inplace_vector<StreamSpec, 2> found{};
+    for (auto const& spec : specs) {
+        if (spec.format.kind == kind && !found.try_push_back(spec)) {
+            return std::nullopt;  // a third
+        }
+    }
+    return output_from(found);
+}
+
+/// Whether a model of these streams is one the bridge runs: one AM824 and one AAF input each, an
+/// AM824 and an AAF output each (one stream or a redundant pair), the audio at SAMPLE_RATE, the
+/// outputs with CHANNELS channels.
 [[nodiscard]] auto is_bridge_shaped(StreamSpecs const& talker, StreamSpecs const& listener) -> bool
 {
     bool const inputs = only_of(listener, StreamKind::am824).has_value() && only_of(listener, StreamKind::aaf).has_value();
-    bool const outputs = only_of(talker, StreamKind::am824).has_value() && only_of(talker, StreamKind::aaf).has_value();
+    bool const outputs = output_of(talker, StreamKind::am824).has_value() && output_of(talker, StreamKind::aaf).has_value();
     return inputs && outputs && audio_agrees(talker, true) && audio_agrees(listener, false);
 }
 
@@ -58,12 +93,16 @@ namespace {
     if (!is_bridge_shaped(talker, listener)) {
         return failure(std::errc::invalid_argument);
     }
+    auto const am824 = *output_of(talker, StreamKind::am824);
+    auto const aaf = *output_of(talker, StreamKind::aaf);
     return AvbEntityAm824AafBridge::Streams{
         .am824_in = *only_of(listener, StreamKind::am824),
         .aaf_in = *only_of(listener, StreamKind::aaf),
         .crf_in = only_of(listener, StreamKind::crf),
-        .am824_out = *only_of(talker, StreamKind::am824),
-        .aaf_out = *only_of(talker, StreamKind::aaf)};
+        .am824_out = am824.primary,
+        .aaf_out = aaf.primary,
+        .am824_out_secondary = am824.secondary,
+        .aaf_out_secondary = aaf.secondary};
 }
 
 /// Everything the entity is made of that the blob decides.
@@ -234,9 +273,7 @@ void AvbEntityAm824AafBridge::transmit(
     }
     for (auto const& spec : kit_.talker_specs()) {
         auto* const slot = kit_.talker().slot_for(spec.index);
-        std::span<float const> const src = spec.index == streams_.am824_out ? std::span<float const>{am824_out_}
-            : spec.index == streams_.aaf_out                                ? std::span<float const>{aaf_out_}
-                                                                            : std::span<float const>{};
+        auto const src = audio_for(spec.format.kind);
         if (slot != nullptr) {
             kit_.talker().transmit_if_due(
                 *slot,
@@ -247,6 +284,18 @@ void AvbEntityAm824AafBridge::transmit(
         }
     }
     kit_.talker().flush_tx();
+}
+
+auto AvbEntityAm824AafBridge::audio_for(StreamKind const kind) const noexcept -> std::span<float const>
+{
+    switch (kind) {
+        case StreamKind::am824:
+            return am824_out_;
+        case StreamKind::aaf:
+            return aaf_out_;
+        default:
+            return {};
+    }
 }
 
 }  // namespace statusbar::avb_entity
