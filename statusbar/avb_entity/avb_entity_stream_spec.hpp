@@ -141,6 +141,11 @@ struct StreamSpec
     StreamFormatFields format;  ///< decoded current_format
     uint16_t clock_domain_index{0};
     uint16_t avb_interface_index{0};
+    /// The other stream of the redundant pair this stream is one of (Milan
+    /// v1.3 8.2): the descriptor's first redundant_streams entry, a stream of
+    /// the same direction on the other AVB_INTERFACE. None for a stream with
+    /// no redundant copy.
+    std::optional<uint16_t> redundant_peer{};
 };
 
 /// Upper bound on streams per direction the data plane composes. The blob may
@@ -152,10 +157,18 @@ using StreamSpecs = sg14::inplace_vector<StreamSpec, MAX_ENTITY_STREAMS>;
 
 /// The entity's talker (STREAM_OUTPUT) stream table for one configuration.
 /// One StreamSpec per descriptor, in index order. Empty result = no talker
-/// streams declared. Errors: storage read failure other than not-found, or
-/// more than MAX_ENTITY_STREAMS streams.
+/// streams declared. Errors: result_out_of_range for more than
+/// MAX_ENTITY_STREAMS streams; invalid_argument for a stream on an
+/// AVB_INTERFACE the configuration does not have, or a redundant pair that is
+/// not one (check_redundant_pairs()).
 [[nodiscard]] auto talker_stream_specs(atdecc::aem::DescriptorStorage const& storage, uint16_t config_idx)
     -> StatusValue<StreamSpecs>;
+
+/// Milan v1.3 8.2, IEEE 1722.1-2021 Table 7-8: each stream of @p specs with a
+/// redundant_peer names a stream of @p specs that names it back, on another
+/// AVB_INTERFACE, with the same current format (a SET_STREAM_FORMAT goes to
+/// both, Milan v1.3 8.3.2.3.1). Errors: invalid_argument otherwise.
+[[nodiscard]] auto check_redundant_pairs(StreamSpecs const& specs) -> Status;
 
 /// The entity's listener (STREAM_INPUT) stream table for one configuration.
 [[nodiscard]] auto listener_stream_specs(atdecc::aem::DescriptorStorage const& storage, uint16_t config_idx)
