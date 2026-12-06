@@ -117,7 +117,9 @@ see "Saved state" in `ENTITY_CONSTRUCTION_KIT.md`.
 `--interface.1=<name>` for an entity on two AVB networks (Milan v1.3
 Section 8): AVB_INTERFACE 1 runs on that interface with its own gPTP,
 ADP, MVRP, MSRP, MAAP, stream port, link monitor and lock timeout, and
-carries the stream outputs the model puts on it. "Two AVB interfaces" in
+carries the stream outputs the model puts on it, their timestamps on
+that network's gPTP time from the PHC behind it (`--ptp.device.1` names
+another). "Two AVB interfaces" in
 `ENTITY_CONSTRUCTION_KIT.md` has what is done and what is still to come.
 
 ## ATDECC — control & inspection

@@ -363,8 +363,47 @@ TEST(talker_streams, each_interface_has_its_port_and_a_flush_reaches_every_one)
         return;
     }
     std::vector<float> const audio(size_t{slot->aaf_samples} * spec.format.channels);
-    talker.transmit_aaf(*slot, talker.presentation_for(0), slot->aaf_samples, audio);
-    EXPECT_TRUE(port1.test_port()->pop_tx().has_value());
+    talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio);
+    auto const plain = port1.test_port()->pop_tx();
+    EXPECT_TRUE(plain.has_value());
+
+    // Interface 1's gPTP time 7 us ahead of interface 0's: the stream on it carries that (Milan v1.3 8.3.4).
+    talker.set_interface_time_offset(1, 7'000);
+    talker.set_interface_time_offset(0, 5'000);  // interface 0's is the media clock's own: ignored
+    EXPECT_EQ(talker.interface_time_offset(0), 0);
+    talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio);
+    auto const moved = port1.test_port()->pop_tx();
+    EXPECT_TRUE(moved.has_value());
+    if (plain.has_value() && moved.has_value()) {
+        constexpr size_t TAGGED_HEADER_LENGTH = 18;
+        auto const ts = [](auto const& frame) {
+            auto const pdu = statusbar::avtp::aaf_parse_header(
+                std::span<uint8_t const>{frame.data(), frame.size()}.subspan(TAGGED_HEADER_LENGTH));
+            return pdu.has_value() ? pdu->get_avtp_timestamp() : 0U;
+        };
+        EXPECT_EQ(ts(moved->frame) - ts(plain->frame), 7'000U);
+    }
+    talker.set_interface_time_offset(1, 0);
+
+    // A CRF stream on interface 1: its events carry the offset too.
+    statusbar::avb_entity::StreamSpec crf{};
+    crf.index = 4;
+    crf.format_word = 0x041060010000BB80ULL;  // CRF 48k
+    crf.format = statusbar::avb_entity::decode_stream_format(crf.format_word);
+    crf.avb_interface_index = 1;
+    EXPECT_TRUE(talker.open_stream(crf, {}, {}).has_value());
+    auto const* const crf_slot = talker.slot_for(4);
+    EXPECT_TRUE(crf_slot != nullptr);
+    if (crf_slot != nullptr) {
+        std::array<uint8_t, statusbar::avb_entity::TalkerStreams::MAX_CRF_FRAME> before{};
+        std::array<uint8_t, statusbar::avb_entity::TalkerStreams::MAX_CRF_FRAME> after{};
+        talker.fill_crf_slot_timestamps(*crf_slot, 480, before);
+        talker.set_interface_time_offset(1, -3'000);
+        talker.fill_crf_slot_timestamps(*crf_slot, 480, after);
+        auto const event = [](auto const& data) { return statusbar::avtp::crf_get_timestamp(data, 0).value_or(0); };
+        EXPECT_EQ(event(after) - event(before), static_cast<uint64_t>(int64_t{-3'000}));
+        talker.set_interface_time_offset(1, 0);
+    }
 
     // Both bound: a flush ends the cycle of both ports and a kick flushes both.
     EXPECT_TRUE(talker.open_tx(port0).has_value());

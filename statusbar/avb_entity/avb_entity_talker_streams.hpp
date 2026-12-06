@@ -393,7 +393,8 @@ struct TalkerStreams
     [[nodiscard]] auto presentation_for(TalkerStreamSlot const& slot, uint64_t const sample_index) const noexcept
         -> realtime::GptpClock0::time_point
     {
-        return presentation_for(sample_index) + realtime::Nanoseconds{presentation_shift(slot.spec.index)};
+        return presentation_for(sample_index) + realtime::Nanoseconds{presentation_shift(slot.spec.index)} +
+            realtime::Nanoseconds{interface_time_offset(slot.spec.avb_interface_index)};
     }
 
     /// Stream output @p stream_index presents its samples @p shift_ns later than the media clock
@@ -408,6 +409,22 @@ struct TalkerStreams
         }
     }
     /// The shift of stream output @p stream_index, 0 for one never given any.
+    /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds (GptpOffsetTracker):
+    /// the timestamps of the streams on that interface carry it, presentation times and CRF events alike,
+    /// so that they are on that interface's gPTP time (Milan v1.3 8.3.4). Interface 0's is 0; an index
+    /// past the last is ignored. Any thread; the media thread reads it per AVTPDU.
+    void set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
+    {
+        if (avb_interface > 0 && avb_interface < interface_time_offset_ns_.size()) {
+            interface_time_offset_ns_.at(avb_interface).store(offset_ns, std::memory_order_release);
+        }
+    }
+    [[nodiscard]] auto interface_time_offset(uint16_t const avb_interface) const noexcept -> int64_t
+    {
+        return avb_interface < interface_time_offset_ns_.size()
+            ? interface_time_offset_ns_.at(avb_interface).load(std::memory_order_acquire)
+            : 0;
+    }
     [[nodiscard]] auto presentation_shift(uint16_t const stream_index) const noexcept -> int64_t
     {
         return stream_index < presentation_shift_ns_.size() ? presentation_shift_ns_[stream_index].load(std::memory_order_acquire)
@@ -540,6 +557,8 @@ struct TalkerStreams
     std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> stream_stopped_{};
     /// Each stream output's shift of its presentation times (set_presentation_shift), by stream index.
     std::array<std::atomic<int64_t>, MAX_ENTITY_STREAMS> presentation_shift_ns_{};
+    /// Each AVB interface's gPTP time less interface 0's (set_interface_time_offset).
+    std::array<std::atomic<int64_t>, nanoavb::MAX_AVB_INTERFACES> interface_time_offset_ns_{};
     /// Per-stream transmit counters, by STREAM_OUTPUT index (see tx_counters).
     std::array<TalkerTxCounters, MAX_ENTITY_STREAMS> tx_counters_{};
     /// Per-stream signal presence (set_signal_presence), SIGNAL_PRESENCE_REPORTED set once reported.

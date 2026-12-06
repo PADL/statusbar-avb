@@ -164,6 +164,11 @@ class AvbEntityToneGenerator
     auto on_timeout(uint16_t const i, TimePoint const time) -> void { kit_.on_timeout(i, time); }
     [[nodiscard]] auto state_string(uint16_t const i) const -> std::string_view { return kit_.host().state_string(i); }
     [[nodiscard]] auto net_handlers(uint16_t const i) -> nanoavb::NanoAvbNetHandlers* { return kit_.host().net_handlers(i); }
+    /// Interface @p i's gPTP time less interface 0's, for the timestamps of the streams on it (TalkerStreams).
+    void set_interface_time_offset(uint16_t const i, int64_t const offset_ns) noexcept
+    {
+        kit_.talker().set_interface_time_offset(i, offset_ns);
+    }
 
     /// Process one media-timer wake (8000 Hz): generate the per-channel tones and
     /// transmit each blob-declared stream (gated per stream).

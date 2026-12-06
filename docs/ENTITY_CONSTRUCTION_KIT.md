@@ -1188,14 +1188,24 @@ interface of its stream (8.3.2.5). GET_AVB_INFO and GET_AS_PATH answer
 each interface from its own state, and GET_MILAN_INFO says REDUNDANCY
 while the entity runs a redundant pair.
 
+The entity has one media clock, on interface 0's gPTP time, and the two
+networks need not follow one grandmaster. The streams of interface 1
+carry their timestamps on interface 1's gPTP time: the tools read the
+PHC behind `interface.1` (`ptp.device.1` names another) against the
+media clock's at one CLOCK_MONOTONIC_RAW instant each cycle, take the
+median of the last nine offsets, follow a step of more than 1 ms at
+once (a grandmaster change on one network), and add the offset to every
+timestamp of those streams (`TalkerStreams::set_interface_time_offset`).
+While either PHC's line is not healthy the offset in force is held. A
+PHC that does not open, or a media clock that fell back to the system
+clock, leaves interface 1's streams on the media clock's time, and a
+line says so.
+
 Still to come:
 
 - the stream inputs: a model with one off interface 0 does not start;
 - a VLAN per interface: every stream takes the VLAN of interface 0's
-  Domain, the only one adopted from the wire;
-- the timestamps of interface 1's streams on interface 1's gPTP time:
-  they come from the one media clock, on interface 0's, which is right
-  where both networks follow one grandmaster.
+  Domain, the only one adopted from the wire.
 
 ## Constraints to preserve
 

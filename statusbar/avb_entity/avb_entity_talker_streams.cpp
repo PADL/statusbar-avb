@@ -425,7 +425,8 @@ void TalkerStreams::fill_crf_slot_timestamps(
     // (= 2) audio samples, so the emitted timestamp VALUES stay spaced at
     // interval/base seconds regardless of the base we advertise.
     uint32_t const sample_stride = crf_sample_stride(interval, slot.crf->base_frequency, config_.sample_rate);
-    fill_crf_timestamps(media_clock_, base_index, sample_stride, n_ts, presentation_shift(slot.spec.index), ts_data);
+    int64_t const shift_ns = presentation_shift(slot.spec.index) + interface_time_offset(slot.spec.avb_interface_index);
+    fill_crf_timestamps(media_clock_, base_index, sample_stride, n_ts, shift_ns, ts_data);
 }
 
 auto TalkerStreams::next_crf_header(TalkerStreamSlot& slot) noexcept -> avtp::CrfPdu

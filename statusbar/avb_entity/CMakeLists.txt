@@ -52,6 +52,7 @@ statusbar_add_module(
   avb_entity_descriptor_helpers_test.cpp
   avb_entity_entity_counters_test.cpp
   avb_entity_entity_name_file_test.cpp
+  avb_entity_gptp_offset_test.cpp
   avb_entity_host_test.cpp
   avb_entity_interface_watch_test.cpp
   avb_entity_input_routes_test.cpp

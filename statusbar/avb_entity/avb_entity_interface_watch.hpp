@@ -77,6 +77,16 @@ void entity_timeout(Entity& entity, uint16_t const i, sm::TimePoint const time)
     }
 }
 
+/// AVB interface @p i's gPTP time less interface 0's, in nanoseconds, to @p entity's streams on it, for an
+/// entity that runs streams on more than one (set_interface_time_offset); nothing for any other.
+template <typename Entity>
+void entity_set_interface_time_offset(Entity& entity, uint16_t const i, int64_t const offset_ns)
+{
+    if constexpr (requires { entity.set_interface_time_offset(uint16_t{}, int64_t{}); }) {
+        entity.set_interface_time_offset(i, offset_ns);
+    }
+}
+
 /// The supervisor state of AVB interface @p i of @p entity.
 template <typename Entity>
 [[nodiscard]] auto entity_state(Entity const& entity, uint16_t const i) -> std::string_view

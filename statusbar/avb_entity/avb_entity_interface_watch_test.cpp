@@ -167,4 +167,27 @@ TEST(interface_watch, the_link_adapters_take_the_entitys_own_forms)
     EXPECT_TRUE(plain.seen == (std::vector<int>{1, 2}));
 }
 
+// The time offset reaches an entity that takes one, and is nothing to one that does not.
+TEST(interface_watch, the_time_offset_reaches_an_entity_that_takes_one)
+{
+    using statusbar::avb_entity::entity_set_interface_time_offset;
+    struct Takes
+    {
+        uint16_t avb_interface{0};
+        int64_t offset_ns{0};
+        void set_interface_time_offset(uint16_t const i, int64_t const ns) noexcept
+        {
+            avb_interface = i;
+            offset_ns = ns;
+        }
+    } takes{};
+    entity_set_interface_time_offset(takes, 1, -4'200);
+    EXPECT_EQ(takes.avb_interface, uint16_t{1});
+    EXPECT_EQ(takes.offset_ns, int64_t{-4'200});
+    struct Ignores
+    {
+    } ignores{};
+    entity_set_interface_time_offset(ignores, 1, 5);  // compiles to nothing
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_interface_watch_test)

@@ -30,6 +30,7 @@
 /// (entity_reactor_clock) so that the entity itself reads none.
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
+#include "statusbar/avb_entity/avb_entity_gptp_offset.hpp"
 #include "statusbar/avb_entity/avb_entity_histogram_csv.hpp"
 #include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
 #include "statusbar/avb_entity/avb_entity_reactor_clock.hpp"
@@ -98,6 +99,8 @@ struct EntityToolOptions
     std::string media_timer_duration_csv_path{};
     /// Per-STREAM_INPUT presentation-margin histogram CSVs: "<stem>-in<index><ext>".
     std::string stream_input_margin_csv_path{};
+    /// The PHC of AVB_INTERFACE 1 (interface.1): "auto" reads the one behind that interface.
+    std::string ptp_device_1{"auto"};
 };
 
 /// Who the entity is: its IDs, its interface, its name.
@@ -375,6 +378,14 @@ inline void add_tool_arg_specs(args::ArgumentSpecs& specs, EntityToolOptions& to
         "Refuse to run if PTP falls back to the system clock (talker timestamps would not be gPTP)",
         tool.require_ptp,
         [&tool](auto v) { tool.require_ptp = v; });
+    specs.add<std::string>(
+        "ptp.device.1",
+        "PHC of AVB_INTERFACE 1 (with interface.1): its gPTP time, against the media clock's, puts the timestamps of "
+        "the streams on AVB_INTERFACE 1 on that network's gPTP time (Milan v1.3 8.3.4). Default 'auto': the PHC "
+        "behind interface.1. No fall back to the system clock: a PHC that does not open leaves those streams on the "
+        "media clock's time.",
+        tool.ptp_device_1,
+        [&tool](auto v) { tool.ptp_device_1 = std::string{v}; });
 }
 
 /// The ATDECC, Milan and gPTP grandmaster options together.
@@ -468,6 +479,45 @@ struct EntityRunnerHooks
     /// timer left running on a stopped bridge has nothing to sleep on.
     statusbar::sg14::inplace_function<void(), 128> stop_timers{};
 };
+
+/// The PTP set-up of interface 1's clock: linuxptp on @p device (DEVICE_AUTO: the PHC behind
+/// @p interface_name), quiet, its sampler on no realtime core and its memory left as it is.
+[[nodiscard]] inline auto interface_1_ptp_config(std::string_view const interface_name, std::string_view const device)
+    -> ptpclient::PtpAppConfig
+{
+    return ptpclient::PtpAppConfig{
+        .driver_name = "linuxptp",
+        .device_path = std::string{device},
+        .enable_realtime = false,
+        .verbose = false,
+        .lock_memory = false,
+        .interface_name = std::string{interface_name},
+    };
+}
+
+/// Interface 1's PTP clock, for an entity on two AVB interfaces: the PHC @p tool names (ptp.device.1, by
+/// default the one behind interface.1), sampled as the media clock's PHC is, with no fall back to the system
+/// clock, and its sampler kept off the realtime cores. nullopt, with a line that says why, for an entity
+/// on one interface, for one whose media clock is the system clock (no gPTP time to compare), and for a PHC
+/// that does not open: the streams of interface 1 then carry the media clock's time.
+template <typename Entity>
+[[nodiscard]] auto setup_interface_1_ptp(Entity const& entity, EntityToolOptions const& tool, ptpclient::PtpAppContext const& ctx)
+    -> std::optional<ptpclient::PtpAppContext>
+{
+    if (avb_interfaces_of(entity) < 2 || !ctx.client || ctx.client->device_path() == "system_clock") {
+        return std::nullopt;
+    }
+    auto const config = interface_1_ptp_config(entity_interface_name(entity, 1), tool.ptp_device_1);
+    auto clock = ptpclient::setup_ptp_app(config, [] { return realtime::is_shutdown_requested(); });
+    if (!clock) {
+        logging::console().warning(
+            "ptp.device.1: the PHC of {} did not open ({}); its streams carry the media clock's time",
+            logging::embed<16>(config.interface_name),
+            logging::embed<40>(clock.error().message()));
+        return std::nullopt;
+    }
+    return std::optional<ptpclient::PtpAppContext>{std::move(*clock)};
+}
 
 /// The longest the main loop waits in one reactor cycle.
 constexpr int REACTOR_POLL_MS = 100;
@@ -599,11 +649,44 @@ class EntityMainLoop
     void begin_monitoring()
     {
         bring_link_up();
-        interface_watch.emplace(entity, std::chrono::steady_clock::now());
+        watch_interfaces();
         last_state = entity.state_string();
         last_telemetry_time = std::chrono::steady_clock::now();
         watch_grandmaster();
         collect_logs();
+    }
+
+    /// Each interface's grandmaster and lock timeout from now on, and interface 1's clock when there is one.
+    void watch_interfaces()
+    {
+        interface_watch.emplace(entity, std::chrono::steady_clock::now());
+        interface_1_clock = setup_interface_1_ptp(entity, tool, ctx);
+    }
+
+    /// Interface 1's gPTP time against the media clock's, read on both PHCs' lines at one CLOCK_MONOTONIC_RAW
+    /// instant, smoothed (GptpOffsetTracker) and told to the entity for its streams on interface 1. Nothing
+    /// without the clock, or while either line is not healthy: the offset in force is held.
+    void follow_interface_1_clock()
+    {
+        auto const* const clock = interface_1_clock ? interface_1_clock->bridge.get() : nullptr;
+        if (clock == nullptr || !ctx.bridge || !clock->is_healthy() || !ctx.bridge->is_healthy()) {
+            return;
+        }
+        int64_t const raw_ns = realtime::MonotonicRawClock::to_ns(realtime::MonotonicRawClockAdapter::now());
+        int64_t const offset_ns = interface_1_offset.tell(ctx.bridge->from_raw_ns(raw_ns), clock->from_raw_ns(raw_ns));
+        entity_set_interface_time_offset(entity, 1, offset_ns);
+        note_interface_1_offset(offset_ns);
+    }
+
+    /// A line for the first offset and for each step.
+    void note_interface_1_offset(int64_t const offset_ns)
+    {
+        if (interface_1_offset.steps() == interface_1_steps_told && interface_1_offset_told) {
+            return;
+        }
+        interface_1_offset_told = true;
+        interface_1_steps_told = interface_1_offset.steps();
+        logging::console().status("gPTP on AVB interface 1: {:+} ns from the media clock's time", offset_ns);
     }
 
     // Drive the initial link-up synchronously (before the reactor runs) so the
@@ -793,6 +876,7 @@ class EntityMainLoop
         // SCHED_FIFO media-timer callback) so the non-atomic SM/MSRP stack is only ever driven from one
         // thread. First-acquire is also handled promptly by the grandmaster_id_changed callback.
         interface_watch->cycle(now);
+        follow_interface_1_clock();
         print_telemetry(timer, now);
     }
 
@@ -837,6 +921,7 @@ class EntityMainLoop
             std::print("{}", ptpclient::format_bracket_report(ctx.bridge->telemetry()));  // how long the PHC reads took
         }
         ctx.guard.stop();
+        interface_1_clock.reset();  // its sampling stops with it
     }
 
     void write_csvs()
@@ -859,6 +944,11 @@ class EntityMainLoop
     MainLoopResult result{};
     /// Each AVB interface's grandmaster edge and lock timeout; made by begin_monitoring() once the links are up.
     std::optional<InterfaceWatch<Entity>> interface_watch{};
+    /// Interface 1's PTP clock (setup_interface_1_ptp), its offset from the media clock's, and what was last said of it.
+    std::optional<ptpclient::PtpAppContext> interface_1_clock{};
+    GptpOffsetTracker interface_1_offset{};
+    uint64_t interface_1_steps_told{0};
+    bool interface_1_offset_told{false};
 
     // Callback-duration histogram for the media timer: how long
     // process_audio() takes per wake (the timer's own stats() track only
