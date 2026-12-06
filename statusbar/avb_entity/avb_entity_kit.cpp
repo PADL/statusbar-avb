@@ -231,6 +231,8 @@ void AvbEntityKit::install_hooks()
 {
     install_storage_hooks();
     watch_audio_mappings();
+    host_.components().aem_handler.set_redundant_peer_of(
+        [this](uint16_t const type, uint16_t const index) { return redundant_peer_of(type, index); });
 }
 
 void AvbEntityKit::make_listener_streams(std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* const audio_sink)
@@ -669,10 +671,72 @@ auto AvbEntityKit::on_stream_format_changed(uint16_t const type, uint16_t const 
     if (current_stream_format(type, index) == format) {
         return atdecc::AEM_STATUS_SUCCESS;
     }
+    auto const peer = redundant_peer_of(type, index);
+    return peer.has_value() ? change_pair_format(type, index, *peer, format) : change_one_format(type, index, format);
+}
+
+auto AvbEntityKit::change_one_format(uint16_t const type, uint16_t const index, uint64_t const format) -> uint8_t
+{
+    if (current_stream_format(type, index) == format) {
+        return atdecc::AEM_STATUS_SUCCESS;
+    }
     // A stream output's serializer is made once, for the format its model
     // authors. Milan v1.3 5.3.3.4 has an output with static mappings list
     // only the formats those mappings hold in, which is that one.
     return type == DESCRIPTOR_STREAM_INPUT ? change_input_format(index, format) : atdecc::AEM_STATUS_NOT_SUPPORTED;
+}
+
+auto AvbEntityKit::change_pair_format(uint16_t const type, uint16_t const index, uint16_t const peer, uint64_t const format)
+    -> uint8_t
+{
+    // Milan v1.3 8.3.2.3.1: both streams of a redundant pair take the format, or neither does.
+    if (!storage_handler_.stream_format_listed(stream_ref(type, peer), ieee::Eui64{}.from_uint64(format))) {
+        return atdecc::AEM_STATUS_NOT_SUPPORTED;
+    }
+    if (auto const status = change_both_formats(type, index, peer, format); status != atdecc::AEM_STATUS_SUCCESS) {
+        return status;
+    }
+    finish_pair_format(type, index, peer, format);
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+auto AvbEntityKit::change_both_formats(uint16_t const type, uint16_t const index, uint16_t const peer, uint64_t const format)
+    -> uint8_t
+{
+    auto const before = current_stream_format(type, index);
+    if (auto const status = change_one_format(type, index, format); status != atdecc::AEM_STATUS_SUCCESS) {
+        return status;
+    }
+    if (auto const status = change_one_format(type, peer, format); status != atdecc::AEM_STATUS_SUCCESS) {
+        // The first put back, no change to either: straight to the input, whose descriptor never took the format
+        // (an output's format does not change).
+        if (type == DESCRIPTOR_STREAM_INPUT) {
+            (void)change_input_format(index, before);
+        }
+        return status;
+    }
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+void AvbEntityKit::finish_pair_format(uint16_t const type, uint16_t const index, uint16_t const peer, uint64_t const format)
+{
+    // The peer's descriptor takes the format here, the commanded one's when this hook returns; the peer's
+    // change is notified after the response (8.3.2.3.1), and the saved formats are both new ones.
+    auto const from = current_stream_format(type, peer);
+    (void)storage_handler_.set_runtime_stream_format(stream_ref(type, peer), ieee::Eui64{}.from_uint64(format));
+    RetimedFormats notices{};
+    (void)notices.try_push_back(RetimedFormat{.type = type, .index = peer, .from = from, .to = format});
+    notify_after_response(notices);
+    if (type == DESCRIPTOR_STREAM_INPUT) {
+        save_input_formats(index, format);
+    }
+}
+
+auto AvbEntityKit::redundant_peer_of(uint16_t const type, uint16_t const index) const noexcept -> std::optional<uint16_t>
+{
+    auto const& specs = type == DESCRIPTOR_STREAM_INPUT ? listener_specs_ : talker_specs_;
+    auto const* const spec = std::ranges::find(specs, index, &StreamSpec::index);
+    return spec != specs.end() ? spec->redundant_peer : std::nullopt;
 }
 
 auto AvbEntityKit::change_input_format(uint16_t const index, uint64_t const format) -> uint8_t
@@ -1369,13 +1433,40 @@ void AvbEntityKit::wire_aem_stream_callbacks()
 
 auto AvbEntityKit::change_presentation_offset(uint16_t const idx, uint32_t const offset_ns) -> uint8_t
 {
-    auto const status = apply_presentation_offset(idx, offset_ns);
+    auto const status = apply_pair_presentation_offset(idx, offset_ns);
     if (status == atdecc::AEM_STATUS_SUCCESS) {
         host_.ctl_log().status("aem: talker stream {} presentation offset {} ns", idx, offset_ns);
         // Milan v1.3 5.3.7.6: "The Presentation time offset shall be saved in a non-volatile memory".
         save_presentation_offsets();
     }
     return status;
+}
+
+auto AvbEntityKit::apply_pair_presentation_offset(uint16_t const idx, uint32_t const offset_ns) -> uint8_t
+{
+    // Milan v1.3 8.3.2.3.2: both streams of a redundant pair take the offset; the peer's is notified
+    // after the response.
+    auto const peer = redundant_peer_of(DESCRIPTOR_STREAM_OUTPUT, idx);
+    auto const before = presentation_offset_ns(idx);
+    if (auto const status = apply_presentation_offset(idx, offset_ns); status != atdecc::AEM_STATUS_SUCCESS || !peer) {
+        return status;
+    }
+    if (auto const status = apply_presentation_offset(*peer, offset_ns); status != atdecc::AEM_STATUS_SUCCESS) {
+        (void)apply_presentation_offset(idx, before);  // the first put back: no change to either
+        return status;
+    }
+    host_.components().aem_handler.call_after_response([this, other = *peer] { notify_presentation_offset(other); });
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+void AvbEntityKit::notify_presentation_offset(uint16_t const idx)
+{
+    std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH> body{};
+    span_store(
+        std::span{body},
+        atdecc::aem::AemSetMaxTransitTimePayload{
+            .descriptor_type = DESCRIPTOR_STREAM_OUTPUT, .descriptor_index = idx, .max_transit_time = presentation_offset_ns(idx)});
+    host_.components().aem_handler.emit_unsolicited(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, body);
 }
 
 auto AvbEntityKit::apply_presentation_offset(uint16_t const idx, uint32_t const offset_ns) -> uint8_t

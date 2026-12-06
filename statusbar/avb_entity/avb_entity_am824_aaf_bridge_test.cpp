@@ -12,6 +12,8 @@
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
+#include "statusbar/avb_entity/avb_entity_state_dir.hpp"
+#include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
 #include "statusbar/avtp/avtp_am824_stream_output.hpp"
@@ -26,6 +28,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -91,13 +95,17 @@ class BridgeUnderTest
     /// A bridge of @p config; with @p test_ports, each of its AVB interfaces sends through an
     /// in-process test port opened before the start (StreamPort::open_test), port i's address
     /// port_mac(i).
-    BridgeUnderTest(AvbEntityAudioIOConfig config, bool const test_ports)
-        : bridge_{std::move(*AvbEntityAm824AafBridge::create(std::move(config)))}
+    /// @p connect_inputs: its AM824 and AAF inputs connected to their talkers once it is started.
+    BridgeUnderTest(AvbEntityAudioIOConfig config, bool const test_ports, bool const connect_inputs = true)
+        : bridge_{created(std::move(config))}
     {
         for (uint16_t i = 0; test_ports && i < bridge_->avb_interface_count(); ++i) {
             (void)bridge_->kit().stream_port(i).open_test({.hardware_address = port_mac(i), .interface_index = i + 1U});
         }
         started_ = bridge_->start(reactor_, sm::TimePoint{std::chrono::seconds{1}}).has_value();
+        if (!connect_inputs) {
+            return;
+        }
         auto* const listener = bridge_->kit().listener();
         listener->on_listener_connected(bridge_->streams().am824_in, AM824_TALKER, GROUP, sm::TimePoint{});
         listener->on_listener_connected(bridge_->streams().aaf_in, AAF_TALKER, GROUP, sm::TimePoint{});
@@ -142,6 +150,18 @@ class BridgeUnderTest
 
   private:
     static void fill(uint8_t const ch, std::span<float> const samples) { std::ranges::fill(samples, level(ch)); }
+
+    /// The bridge of @p config; a model the bridge refuses fails the test here and aborts it, which
+    /// beats running on nothing.
+    static auto created(AvbEntityAudioIOConfig config) -> std::unique_ptr<AvbEntityAm824AafBridge>
+    {
+        auto result = AvbEntityAm824AafBridge::create(std::move(config));
+        if (!result) {
+            std::fprintf(stderr, "BridgeUnderTest: the model was refused (error %d)\n", result.error().value());
+            std::abort();
+        }
+        return std::move(*result);
+    }
 
     itc::StopToken stop_{};
     std::atomic<int64_t> now_ns_{1};
@@ -233,15 +253,15 @@ TEST(am824_aaf_bridge, the_redundant_model_pairs_its_aaf_output)
 
 namespace {
 
-/// The redundant model's blob, each STREAM_OUTPUT descriptor of it handed to @p patch with its index,
-/// in index order, to change in place.
+/// The redundant model's blob, each STREAM descriptor of type @p type (the outputs by default) handed to
+/// @p patch with its index, in index order, to change in place.
 template <typename Patch>
-auto patched_redundant_blob(Patch const& patch) -> std::vector<uint8_t>
+auto patched_redundant_blob(Patch const& patch, uint16_t const type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT) -> std::vector<uint8_t>
 {
     auto blob = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_am824_aaf_bridge_redundant.bin");
     auto const storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{blob});  // reads the blob in place
     for (uint16_t i = 0; storage.has_value(); ++i) {
-        auto const d = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, i);
+        auto const d = storage->get_descriptor(0, type, i);
         if (!d) {
             break;
         }
@@ -333,6 +353,277 @@ TEST(am824_aaf_bridge, a_redundant_pair_sends_the_same_audio_on_both_interfaces)
     EXPECT_EQ(primary.size(), size_t{1});
     EXPECT_EQ(secondary.size(), size_t{1});
     EXPECT_TRUE(!primary.empty() && primary == secondary);
+}
+
+namespace {
+
+/// The redundant bridge model, on two interfaces, its inputs left unconnected.
+auto redundant_bridge_config() -> AvbEntityAudioIOConfig
+{
+    auto config = config_with("entity_am824_aaf_bridge_redundant.bin");
+    config.interface_mac = BridgeUnderTest::port_mac(0);
+    config.further_interfaces.push_back({.name = "no-such-interface-1", .mac = BridgeUnderTest::port_mac(1)});
+    return config;
+}
+
+/// SET_STREAM_FORMAT of stream (@p type, @p index) to @p format, as a controller asks it: the status.
+auto set_stream_format(BridgeUnderTest& bridge, uint16_t const type, uint16_t const index, uint64_t const format) -> uint8_t
+{
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, atdecc::aem::AemStreamFormatPayload::LENGTH);
+    header.controller_entity_id = ieee::Eui64{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x99};
+    std::array<uint8_t, atdecc::aem::AemStreamFormatPayload::LENGTH> body{};
+    span_store(std::span<uint8_t>{body}, atdecc::aem::AemStreamFormatPayload{.descriptor_type = type, .descriptor_index = index});
+    span_store(
+        std::span<uint8_t>{body}.subspan(offsetof(atdecc::aem::AemStreamFormatPayload, stream_format)), ieee::octlet_t{format});
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    return bridge->components().aem_handler.handle_command(header, body, out).status;
+}
+
+/// The format GET_STREAM_FORMAT reports for stream (@p type, @p index).
+auto reported_format(BridgeUnderTest& bridge, uint16_t const type, uint16_t const index) -> uint64_t
+{
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_GET_STREAM_FORMAT, atdecc::aem::AemGetStreamFormatCommandPayload::LENGTH);
+    header.controller_entity_id = ieee::Eui64{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x99};
+    atdecc::aem::AemGetStreamFormatCommandPayload const asked{.descriptor_type = type, .descriptor_index = index};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    EXPECT_EQ(
+        bridge->components().aem_handler.handle_command(header, make_const_span(asked), out).status, atdecc::AEM_STATUS_SUCCESS);
+    ieee::octlet_t format{0};
+    span_load(format, std::span<uint8_t const>{out}.subspan(offsetof(atdecc::aem::AemStreamFormatPayload, stream_format), 8));
+    return format.get();
+}
+
+/// REMOVE_AUDIO_MAPPINGS of stream input @p stream's channels @p first to 7 from stream port input @p port, as
+/// a controller asks it (channel k mapped to cluster k): the status.
+auto remove_input_mappings(BridgeUnderTest& bridge, uint16_t const port, uint16_t const stream, uint16_t const first) -> uint8_t
+{
+    using atdecc::aem::AemAudioMapping;
+    using atdecc::aem::AemAudioMappingsCommandHeader;
+    auto const count = static_cast<uint16_t>(8U - first);
+    std::vector<uint8_t> body(AemAudioMappingsCommandHeader::LENGTH + (count * AemAudioMapping::LENGTH));
+    span_store(
+        std::span{body},
+        AemAudioMappingsCommandHeader{
+            .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, .descriptor_index = port, .number_of_mappings = count});
+    for (uint16_t k = first; k < 8; ++k) {
+        span_store(
+            std::span{body}.subspan(
+                AemAudioMappingsCommandHeader::LENGTH + (static_cast<size_t>(k - first) * AemAudioMapping::LENGTH)),
+            AemAudioMapping{.stream_index = stream, .stream_channel = k, .cluster_offset = k, .cluster_channel = 0});
+    }
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS, static_cast<uint16_t>(body.size()));
+    header.controller_entity_id = ieee::Eui64{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x99};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    return bridge->components().aem_handler.handle_command(header, body, out).status;
+}
+
+/// SET_MAX_TRANSIT_TIME of stream output @p index to @p offset_ns, as a controller asks it: the status.
+auto set_max_transit_time(BridgeUnderTest& bridge, uint16_t const index, uint64_t const offset_ns) -> uint8_t
+{
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH);
+    header.controller_entity_id = ieee::Eui64{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x99};
+    atdecc::aem::AemSetMaxTransitTimePayload const asked{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, .descriptor_index = index, .max_transit_time = offset_ns};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    return bridge->components().aem_handler.handle_command(header, make_const_span(asked), out).status;
+}
+
+}  // namespace
+
+// Milan v1.3 8.3.2.3.1: a SET_STREAM_FORMAT of either input of a redundant pair changes both; one the
+// other cannot take (its input runs) changes neither. The primary's audio mappings hold the format back
+// for both (5.4.2.7): the secondary's change would change the primary's channels too.
+TEST(am824_aaf_bridge, a_format_set_on_either_input_of_a_pair_is_taken_by_both_or_neither)
+{
+    using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
+    auto config = redundant_bridge_config();
+    config.atdecc_profile = "milan13";
+    BridgeUnderTest bridge{std::move(config), false, false};
+    EXPECT_TRUE(bridge.started());
+    auto const primary = bridge->streams().aaf_in;
+    auto const secondary = *bridge->streams().aaf_in_secondary;
+    uint64_t const eight = reported_format(bridge, DESCRIPTOR_STREAM_INPUT, primary);
+    auto const of = [eight](uint64_t const channels) {
+        return (eight & ~avtp::AAF_STREAM_FORMAT_CHANNELS_MASK) | (channels << 22);
+    };
+    EXPECT_EQ(set_stream_format(bridge, DESCRIPTOR_STREAM_INPUT, secondary, of(2)), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(reported_format(bridge, DESCRIPTOR_STREAM_INPUT, secondary), eight);
+    EXPECT_EQ(remove_input_mappings(bridge, primary, primary, 2), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_stream_format(bridge, DESCRIPTOR_STREAM_INPUT, secondary, of(2)), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(reported_format(bridge, DESCRIPTOR_STREAM_INPUT, primary), of(2));
+    EXPECT_EQ(reported_format(bridge, DESCRIPTOR_STREAM_INPUT, secondary), of(2));
+    EXPECT_EQ(bridge->kit().listener()->stream_format(primary), of(2));
+
+    EXPECT_TRUE(bridge->components().milan_acmp_listener->restore_binding(
+        atdecc::MilanBinding{.listener_unique_id = secondary, .talker_entity_id = AAF_TALKER},
+        sm::TimePoint{}));  // the secondary runs
+    EXPECT_EQ(set_stream_format(bridge, DESCRIPTOR_STREAM_INPUT, primary, of(4)), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_EQ(reported_format(bridge, DESCRIPTOR_STREAM_INPUT, primary), of(2));
+    EXPECT_EQ(bridge->kit().listener()->stream_format(primary), of(2));  // put back
+}
+
+namespace {
+
+constexpr ieee::Eui64 BRIDGE_ENTITY{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+constexpr ieee::Eui64 WATCHING_CONTROLLER{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x77};
+
+/// An AEM command frame of @p command with @p payload, from WATCHING_CONTROLLER to the bridge.
+auto aem_frame(uint16_t const command, std::span<uint8_t const> const payload) -> std::vector<uint8_t>
+{
+    atdecc::AemDu header{};
+    header.init_command(command, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + payload.size()));
+    header.target_entity_id = BRIDGE_ENTITY;
+    header.controller_entity_id = WATCHING_CONTROLLER;
+    std::vector<uint8_t> frame(atdecc::AemDu::LENGTH + payload.size());
+    span_store(std::span<uint8_t>{frame}, header);
+    span_copy(std::span<uint8_t>{frame}.subspan(atdecc::AemDu::LENGTH), payload);
+    return frame;
+}
+
+/// A controller registered for the bridge's notifications: (command, descriptor index) of each.
+struct Notified
+{
+    std::vector<std::pair<uint16_t, uint16_t>> told{};
+
+    explicit Notified(BridgeUnderTest& bridge)
+    {
+        auto& aem = bridge->components().aem_handler;
+        aem.set_send_response([this](ieee::Eui48 const&, std::span<uint8_t const> const frame) {
+            atdecc::AemDu header{};
+            span_load(header, frame);
+            if (header.is_unsolicited() && frame.size() >= atdecc::AemDu::LENGTH + 4) {
+                ieee::doublet_t index{};
+                span_load(index, frame.subspan(atdecc::AemDu::LENGTH + 2, 2));
+                told.emplace_back(header.command_code(), index.get());
+            }
+            return true;
+        });
+        (void)aem.process_packet(
+            ieee::Eui48{0x02, 0, 0, 0, 0, 0x77},
+            aem_frame(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, {}),
+            BRIDGE_ENTITY);
+    }
+
+    [[nodiscard]] auto was_told(uint16_t const command, uint16_t const index) const -> bool
+    {
+        return std::ranges::find(told, std::pair{command, index}) != told.end();
+    }
+};
+
+}  // namespace
+
+// Milan v1.3 8.3.2.3.1, 8.3.2.3.2: the change a pair's peer takes is notified to the registered controllers, after
+// the response to the command.
+TEST(am824_aaf_bridge, the_change_a_peer_takes_is_notified)
+{
+    using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
+    BridgeUnderTest bridge{redundant_bridge_config(), false, false};
+    Notified notified{bridge};
+    auto const primary_in = bridge->streams().aaf_in;
+    auto const secondary_in = *bridge->streams().aaf_in_secondary;
+    EXPECT_EQ(remove_input_mappings(bridge, primary_in, primary_in, 2), atdecc::AEM_STATUS_SUCCESS);
+    uint64_t const two = (reported_format(bridge, DESCRIPTOR_STREAM_INPUT, primary_in) & ~avtp::AAF_STREAM_FORMAT_CHANNELS_MASK) |
+        (uint64_t{2} << 22);
+    std::array<uint8_t, atdecc::aem::AemStreamFormatPayload::LENGTH> format{};
+    span_store(
+        std::span<uint8_t>{format},
+        atdecc::aem::AemStreamFormatPayload{.descriptor_type = DESCRIPTOR_STREAM_INPUT, .descriptor_index = secondary_in});
+    span_store(
+        std::span<uint8_t>{format}.subspan(offsetof(atdecc::aem::AemStreamFormatPayload, stream_format)), ieee::octlet_t{two});
+    (void)bridge->components().aem_handler.process_packet(
+        ieee::Eui48{0x02, 0, 0, 0, 0, 0x77}, aem_frame(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format), BRIDGE_ENTITY);
+    EXPECT_TRUE(notified.was_told(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, primary_in));
+
+    std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH> transit{};
+    span_store(
+        std::span<uint8_t>{transit},
+        atdecc::aem::AemSetMaxTransitTimePayload{
+            .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT,
+            .descriptor_index = *bridge->streams().aaf_out_secondary,
+            .max_transit_time = 3'000'000});
+    (void)bridge->components().aem_handler.process_packet(
+        ieee::Eui48{0x02, 0, 0, 0, 0, 0x77}, aem_frame(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, transit), BRIDGE_ENTITY);
+    EXPECT_TRUE(notified.was_told(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, bridge->streams().aaf_out));
+}
+
+// Milan v1.3 5.3.8.1: the formats a pair takes are both saved.
+TEST(am824_aaf_bridge, the_formats_a_pair_takes_are_both_saved)
+{
+    using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
+    auto const dir = std::filesystem::temp_directory_path() / "statusbar_bridge_pair_formats_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);  // the package makes the state directory; the entity, its own in it
+    auto config = redundant_bridge_config();
+    config.state_dir = dir.string();
+    BridgeUnderTest bridge{std::move(config), false, false};
+    auto const primary_in = bridge->streams().aaf_in;
+    auto const secondary_in = *bridge->streams().aaf_in_secondary;
+    EXPECT_EQ(remove_input_mappings(bridge, primary_in, primary_in, 2), atdecc::AEM_STATUS_SUCCESS);
+    uint64_t const two = (reported_format(bridge, DESCRIPTOR_STREAM_INPUT, primary_in) & ~avtp::AAF_STREAM_FORMAT_CHANNELS_MASK) |
+        (uint64_t{2} << 22);
+    EXPECT_EQ(set_stream_format(bridge, DESCRIPTOR_STREAM_INPUT, primary_in, two), atdecc::AEM_STATUS_SUCCESS);
+    auto const saved =
+        load_stream_formats((dir / entity_state_dir_name(BRIDGE_ENTITY) / entity_state_file::STREAM_FORMATS).string());
+    EXPECT_TRUE(saved.has_value());
+    if (saved.has_value()) {
+        auto const of = [&saved](uint16_t const index) {
+            auto const* const found = std::ranges::find(*saved, index, &SavedStreamFormat::descriptor_index);
+            return found != saved->end() ? found->format : uint64_t{0};
+        };
+        EXPECT_EQ(of(primary_in), two);
+        EXPECT_EQ(of(secondary_in), two);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// A format the peer's descriptor does not list is taken by neither (Milan v1.3 8.3.2.3.1).
+TEST(am824_aaf_bridge, a_format_the_peer_does_not_list_is_taken_by_neither)
+{
+    using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
+    auto config = redundant_bridge_config();
+    config.descriptor_storage_blob = patched_redundant_blob(
+        [](uint16_t const i, std::span<uint8_t> const d) {
+            if (i == 3) {  // the secondary lists its current format alone, not "up to" its channels
+                auto const formats_offset = static_cast<size_t>((d[82] << 8U) | d[83]);
+                std::ranges::copy(d.subspan(CURRENT_FORMAT, 8), d.subspan(formats_offset, 8).begin());
+            }
+        },
+        DESCRIPTOR_STREAM_INPUT);
+    BridgeUnderTest bridge{std::move(config), false, false};
+    EXPECT_TRUE(bridge.started());
+    auto const primary_in = bridge->streams().aaf_in;
+    EXPECT_EQ(remove_input_mappings(bridge, primary_in, primary_in, 2), atdecc::AEM_STATUS_SUCCESS);
+    uint64_t const eight = reported_format(bridge, DESCRIPTOR_STREAM_INPUT, primary_in);
+    uint64_t const two = (eight & ~avtp::AAF_STREAM_FORMAT_CHANNELS_MASK) | (uint64_t{2} << 22);
+    EXPECT_EQ(set_stream_format(bridge, DESCRIPTOR_STREAM_INPUT, primary_in, two), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(reported_format(bridge, DESCRIPTOR_STREAM_INPUT, primary_in), eight);
+    EXPECT_EQ(bridge->kit().listener()->stream_format(primary_in), eight);
+}
+
+// Milan v1.3 8.3.2.3.2: a SET_MAX_TRANSIT_TIME of either output of a pair changes both; one the other
+// refuses changes neither.
+TEST(am824_aaf_bridge, a_presentation_offset_set_on_either_output_of_a_pair_is_taken_by_both_or_neither)
+{
+    BridgeUnderTest bridge{redundant_bridge_config(), false, false};
+    auto const primary = bridge->streams().aaf_out;
+    auto const secondary = *bridge->streams().aaf_out_secondary;
+    auto& kit = bridge->kit();
+    uint32_t const before = kit.presentation_offset_ns(primary);
+    EXPECT_EQ(set_max_transit_time(bridge, secondary, 3'000'000), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(kit.presentation_offset_ns(primary), 3'000'000U);
+    EXPECT_EQ(kit.presentation_offset_ns(secondary), 3'000'000U);
+
+    kit.set_on_presentation_offset_changed([secondary](uint16_t const idx, uint32_t) {
+        return idx == secondary ? atdecc::AEM_STATUS_STREAM_IS_RUNNING : atdecc::AEM_STATUS_SUCCESS;
+    });
+    EXPECT_EQ(set_max_transit_time(bridge, primary, 4'000'000), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_EQ(kit.presentation_offset_ns(primary), 3'000'000U);  // put back
+    EXPECT_EQ(kit.presentation_offset_ns(secondary), 3'000'000U);
+    EXPECT_NE(before, 3'000'000U);
 }
 
 // The AM824 input's audio goes out on the AAF output once its presentation time comes.

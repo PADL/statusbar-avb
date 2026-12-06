@@ -23,7 +23,7 @@
         "IMPLEMENTED",
         "AUDIO_SINK"
       ],
-      "stream_sinks": 3
+      "stream_sinks": 4
     },
     "configurations": [
       {
@@ -69,7 +69,10 @@
             "buffer_length": 2126000,
             "localized_description": {
               "en": "AAF Input"
-            }
+            },
+            "redundant_streams": [
+              3
+            ]
           },
           {
             "name": "CRF Input",
@@ -82,6 +85,36 @@
             "localized_description": {
               "en": "CRF Input"
             }
+          },
+          {
+            "name": "AAF Input (secondary)",
+            "symbol": "aaf_in_secondary",
+            "format": {
+              "type": "AAF",
+              "rate": 96000,
+              "channels": 8,
+              "depth": 32
+            },
+            "formats": [
+              {
+                "type": "AAF",
+                "rate": 96000,
+                "channels": 8,
+                "depth": 32,
+                "up_to": true
+              }
+            ],
+            "flags": [
+              "CLASS_A"
+            ],
+            "buffer_length": 2126000,
+            "localized_description": {
+              "en": "AAF Input (secondary)"
+            },
+            "avb_interface_index": 1,
+            "redundant_streams": [
+              1
+            ]
           }
         ],
         "streams_out": [

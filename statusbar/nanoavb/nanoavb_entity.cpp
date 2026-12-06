@@ -2037,13 +2037,15 @@ auto AemCommandHandler::mappings_refusal(uint16_t const command_type, std::span<
 auto AemCommandHandler::format_change_refusal(AemStreamFormatPayload const& cmd) const -> std::optional<uint8_t>
 {
     // Milan v1.3 Section 5.4.2.7: every channel a mapping names stays; and, as Section 5.4.2.27
-    // checks an ADD, at the unit's rate unless the port converts rates.
-    bool const input = cmd.descriptor_type.get() == DESCRIPTOR_STREAM_INPUT;
-    uint16_t const port_type = input ? DESCRIPTOR_STREAM_PORT_INPUT : DESCRIPTOR_STREAM_PORT_OUTPUT;
+    // checks an ADD, at the unit's rate unless the port converts rates. A stream of a redundant pair
+    // takes the format with its peer (8.3.2.3.1): the peer's mappings must hold too.
+    uint16_t const port_type =
+        cmd.descriptor_type.get() == DESCRIPTOR_STREAM_INPUT ? DESCRIPTOR_STREAM_PORT_INPUT : DESCRIPTOR_STREAM_PORT_OUTPUT;
     auto const format = format_channels(std::bit_cast<ieee::octlet_t>(cmd.stream_format).get());
+    auto const peer = redundant_peer_of_ ? redundant_peer_of_(cmd.descriptor_type.get(), cmd.descriptor_index.get()) : std::nullopt;
     bool holds = true;
     audio_maps_->for_each([&](uint16_t const type, uint16_t const index, DynamicAudioMapping const& mapping) {
-        if (type == port_type && mapping.stream_index == cmd.descriptor_index.get()) {
+        if (type == port_type && (mapping.stream_index == cmd.descriptor_index.get() || mapping.stream_index == peer)) {
             holds = holds && mapping.stream_channel < format.channels &&
                 (port_converts(type, index) || unit_rate_is(type, index, format.rate));
         }

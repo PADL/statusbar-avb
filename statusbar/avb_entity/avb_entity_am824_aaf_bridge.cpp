@@ -43,8 +43,8 @@ namespace {
     });
 }
 
-/// The output of @p kind in @p specs: its one stream, or the primary of a redundant pair (Milan v1.3
-/// 8.2) and its secondary. The primary is the stream on AVB_INTERFACE 0, else the first. nullopt for
+/// The stream of @p kind in @p specs, input or output: its one stream, or the primary of a redundant
+/// pair (Milan v1.3 8.2) and its secondary. The primary is the stream on AVB_INTERFACE 0, else the first. nullopt for
 /// none, for more than two, and for two that are not each other's pair.
 struct BridgeOutput
 {
@@ -76,12 +76,12 @@ struct BridgeOutput
     return output_from(found);
 }
 
-/// Whether a model of these streams is one the bridge runs: one AM824 and one AAF input each, an
-/// AM824 and an AAF output each (one stream or a redundant pair), the audio at SAMPLE_RATE, the
-/// outputs with CHANNELS channels.
+/// Whether a model of these streams is one the bridge runs: an AM824 and an AAF input and output
+/// each (one stream or a redundant pair), the audio at SAMPLE_RATE, the outputs with CHANNELS
+/// channels.
 [[nodiscard]] auto is_bridge_shaped(StreamSpecs const& talker, StreamSpecs const& listener) -> bool
 {
-    bool const inputs = only_of(listener, StreamKind::am824).has_value() && only_of(listener, StreamKind::aaf).has_value();
+    bool const inputs = output_of(listener, StreamKind::am824).has_value() && output_of(listener, StreamKind::aaf).has_value();
     bool const outputs = output_of(talker, StreamKind::am824).has_value() && output_of(talker, StreamKind::aaf).has_value();
     return inputs && outputs && audio_agrees(talker, true) && audio_agrees(listener, false);
 }
@@ -95,14 +95,18 @@ struct BridgeOutput
     }
     auto const am824 = *output_of(talker, StreamKind::am824);
     auto const aaf = *output_of(talker, StreamKind::aaf);
+    auto const am824_in = *output_of(listener, StreamKind::am824);
+    auto const aaf_in = *output_of(listener, StreamKind::aaf);
     return AvbEntityAm824AafBridge::Streams{
-        .am824_in = *only_of(listener, StreamKind::am824),
-        .aaf_in = *only_of(listener, StreamKind::aaf),
+        .am824_in = am824_in.primary,
+        .aaf_in = aaf_in.primary,
         .crf_in = only_of(listener, StreamKind::crf),
         .am824_out = am824.primary,
         .aaf_out = aaf.primary,
         .am824_out_secondary = am824.secondary,
-        .aaf_out_secondary = aaf.secondary};
+        .aaf_out_secondary = aaf.secondary,
+        .am824_in_secondary = am824_in.secondary,
+        .aaf_in_secondary = aaf_in.secondary};
 }
 
 /// Everything the entity is made of that the blob decides.

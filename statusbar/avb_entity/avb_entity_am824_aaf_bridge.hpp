@@ -70,14 +70,17 @@ class AvbEntityAm824AafBridge
         uint16_t aaf_out;
         std::optional<uint16_t> am824_out_secondary{};
         std::optional<uint16_t> aaf_out_secondary{};
+        /// An input's secondary: its AVTPDUs are rendered through the primary's (ListenerStreams::link_pair).
+        std::optional<uint16_t> am824_in_secondary{};
+        std::optional<uint16_t> aaf_in_secondary{};
     };
 
     /// An entity of the model in @p config's descriptor blob. Fails for a blob that does not parse
     /// and for a model that lacks an AM824 or an AAF stream input or output, has another audio
     /// stream, or runs its audio at another rate than SAMPLE_RATE or its outputs with other than
-    /// CHANNELS channels. An output of each kind may be a redundant pair instead of one stream
-    /// (the two naming each other, IEEE 1722.1-2021 Table 7-8); its primary is the one on
-    /// AVB_INTERFACE 0. The inputs are one stream each.
+    /// CHANNELS channels. A stream of each kind, input or output, may be a redundant pair instead of
+    /// one stream (the two naming each other, IEEE 1722.1-2021 Table 7-8); its primary is the one on
+    /// AVB_INTERFACE 0.
     [[nodiscard]] static auto create(AvbEntityAudioIOConfig config, std::pmr::memory_resource* memory_resource = nullptr)
         -> StatusValue<std::unique_ptr<AvbEntityAm824AafBridge>>;
 

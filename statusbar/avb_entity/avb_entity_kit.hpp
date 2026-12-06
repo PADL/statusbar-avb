@@ -641,6 +641,11 @@ class AvbEntityKit
     /// where the entity installed it, else by the kit's own talker (shift_presentation). The offset
     /// is the stream's from then on when the status is SUCCESS.
     [[nodiscard]] auto apply_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// apply_presentation_offset() to @p idx and, for one of a redundant pair, to its peer too, both or
+    /// neither (Milan v1.3 8.3.2.3.2), the peer's change notified after the response.
+    [[nodiscard]] auto apply_pair_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// The SET_MAX_TRANSIT_TIME notification of stream output @p idx's offset now.
+    void notify_presentation_offset(uint16_t idx);
     /// The kit's own way: the talker shifts the stream's timestamps by the difference from the
     /// configured offset, which the media clock carries. STREAM_IS_RUNNING while the stream is on
     /// the wire (Milan v1.3 5.4.2.30), BAD_ARGUMENTS past 0x7FFFFFFF.
@@ -869,6 +874,16 @@ class AvbEntityKit
     /// channel count (change_input_format); a stream output keeps the one
     /// format its serializer was made for, and any other is NOT_SUPPORTED.
     [[nodiscard]] auto on_stream_format_changed(uint16_t type, uint16_t index, uint64_t format) -> uint8_t;
+    /// on_stream_format_changed() for a stream in no pair: an input takes another channel count, an output
+    /// keeps its one format.
+    [[nodiscard]] auto change_one_format(uint16_t type, uint16_t index, uint64_t format) -> uint8_t;
+    /// For one of a redundant pair (Milan v1.3 8.3.2.3.1): both streams take @p format or neither does, the
+    /// peer's change notified after the response.
+    [[nodiscard]] auto change_pair_format(uint16_t type, uint16_t index, uint16_t peer, uint64_t format) -> uint8_t;
+    [[nodiscard]] auto change_both_formats(uint16_t type, uint16_t index, uint16_t peer, uint64_t format) -> uint8_t;
+    void finish_pair_format(uint16_t type, uint16_t index, uint16_t peer, uint64_t format);
+    /// The redundant peer of stream @p index of descriptor @p type (Milan v1.3 8.2.5); nullopt for none.
+    [[nodiscard]] auto redundant_peer_of(uint16_t type, uint16_t index) const noexcept -> std::optional<uint16_t>;
     /// STREAM_INPUT @p index to @p format: STREAM_IS_RUNNING while the input
     /// runs (input_running), NOT_SUPPORTED for a format the listener cannot
     /// be brought to; else the listener takes it and the inputs' formats

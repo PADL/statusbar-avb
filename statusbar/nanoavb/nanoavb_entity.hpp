@@ -535,6 +535,12 @@ class AemCommandHandler
     /// it leaves no mapping at another rate: told so, the handler refuses no rate for the mappings
     /// held (Milan v1.3 Section 5.4.2.13 lets a PAAD-AE refuse one; it does not require it).
     void set_streams_follow_unit_rate(bool const follow) noexcept { streams_follow_unit_rate_ = follow; }
+    /// The redundant peer of stream (@p descriptor_type, @p index), the other stream of its pair (Milan v1.3
+    /// 8.2.5); nullopt for none. A SET_STREAM_FORMAT changes both streams of a pair (8.3.2.3.1), so a mapping
+    /// of either must hold after it. Unset, no stream has a peer.
+    using RedundantPeerFn =
+        statusbar::sg14::inplace_function<std::optional<uint16_t>(uint16_t descriptor_type, uint16_t index), 32>;
+    void set_redundant_peer_of(RedundantPeerFn fn) { redundant_peer_of_ = std::move(fn); }
     /// The status SET_STREAM_FORMAT or SET_SAMPLING_RATE @p command_body is refused with because a
     /// mapping held would not hold after it: BAD_ARGUMENTS for a stream channel or rate a format
     /// leaves (Milan v1.3 Sections 5.4.2.7, 5.4.2.27), NOT_SUPPORTED for a rate (Section 5.4.2.13).
@@ -1825,6 +1831,7 @@ class AemCommandHandler
     DynamicAudioMaps* audio_maps_{nullptr};
     // The entity re-times its streams with their unit (set_streams_follow_unit_rate).
     bool streams_follow_unit_rate_{false};
+    RedundantPeerFn redundant_peer_of_{};  ///< see set_redundant_peer_of
 };
 
 }  // namespace statusbar::nanoavb
