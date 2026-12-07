@@ -39,6 +39,7 @@
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
 #include "statusbar/avb_entity/avb_entity_milan_settings_file.hpp"
 #include "statusbar/avb_entity/avb_entity_sampling_rates_file.hpp"
+#include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
@@ -767,6 +768,11 @@ class AvbEntityKit
     /// it; empty when the machine has no state directory or it may not be
     /// written, which one status line then says.
     [[nodiscard]] auto entity_state_dir() -> std::string const&;
+    /// Make the files of the entity's state directory this model's, before any is read: another
+    /// model's are set aside (settle_entity_state_for_model). Nothing to do with no directory yet.
+    void settle_state_for_model();
+    /// Say in the log what settle_state_for_model() found, when it is worth a line.
+    void note_state_model(StatusValue<EntityStateModel> const& settled);
     [[nodiscard]] auto static_dest_mac_for(StreamKind kind) const noexcept -> ieee::Eui48;
     /// The descriptor storage handler's CONTROL, streaming and clock source hooks.
     void install_storage_hooks();
@@ -1058,6 +1064,9 @@ class AvbEntityKit
     /// The model's first INPUT_STREAM clock source at an AM824 stream input, and that input.
     struct Am824ClockSource;
     [[nodiscard]] auto find_am824_clock_source() const -> std::optional<Am824ClockSource>;
+    /// What the constructor takes from the state directory: the files are held to this model
+    /// (settle_state_for_model), then the clock sources are adopted.
+    void adopt_saved_state(uint16_t initial_clock_source, std::optional<uint16_t> crf_clock_source_index);
     /// The constructor's clock sources: the authored one in force, the CRF clock source, the AM824 one.
     void adopt_clock_sources(uint16_t initial_clock_source, std::optional<uint16_t> crf_clock_source_index);
     /// The stream input whose lock is the media clock's (media_clock_locked()): the CRF input or the

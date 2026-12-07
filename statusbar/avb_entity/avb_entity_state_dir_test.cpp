@@ -7,6 +7,8 @@
 #include "statusbar/test/test.hpp"
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <system_error>
 
@@ -26,7 +28,156 @@ auto fresh_dir(char const* const name) -> std::filesystem::path
     return dir;
 }
 
+constexpr ieee::Eui64 MODEL_A{0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x0A};
+constexpr ieee::Eui64 MODEL_B{0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x0B};
+constexpr char const* A_ASIDE = "model-70b3d5edc000000a";
+constexpr char const* B_ASIDE = "model-70b3d5edc000000b";
+
+void write(std::filesystem::path const& file, std::string const& text)
+{
+    std::ofstream{file, std::ios::binary} << text;
+}
+
+auto text_of(std::filesystem::path const& file) -> std::string
+{
+    std::ifstream in{file, std::ios::binary};
+    return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+}
+
+/// Every kind of saved state in @p dir, each file holding its own name and @p mark.
+void write_every_kind(std::filesystem::path const& dir, std::string const& mark)
+{
+    for (auto const kind : ENTITY_STATE_KINDS_OF_ONE_MODEL) {
+        write(dir / kind, std::string{kind} + mark);
+    }
+    for (char const* const kind : {"entity-name", "maap-range", "maap-range.1", "talker-advertises"}) {
+        write(dir / kind, std::string{kind} + mark);
+    }
+}
+
+/// How many of the files of one model are in @p dir with @p mark in them.
+auto model_files_in(std::filesystem::path const& dir, std::string const& mark) -> size_t
+{
+    size_t found = 0;
+    for (auto const kind : ENTITY_STATE_KINDS_OF_ONE_MODEL) {
+        found += text_of(dir / kind) == std::string{kind} + mark ? 1U : 0U;
+    }
+    return found;
+}
+
 }  // namespace
+
+TEST(avb_entity_state_dir, the_files_of_one_model_are_the_eight_kinds_that_name_descriptors)
+{
+    EXPECT_EQ(ENTITY_STATE_KINDS_OF_ONE_MODEL.size(), size_t{8});
+    for (char const* const kind :
+         {"audio-mappings",
+          "clock-sources",
+          "listener-bindings",
+          "max-transit-times",
+          "milan-settings",
+          "sampling-rates",
+          "stream-formats",
+          "user-names"}) {
+        EXPECT_TRUE(std::ranges::contains(ENTITY_STATE_KINDS_OF_ONE_MODEL, std::string_view{kind}));
+    }
+}
+
+TEST(avb_entity_state_dir, a_directory_no_model_had_claimed_keeps_its_files_and_is_this_models_from_now_on)
+{
+    auto const dir = fresh_dir("statusbar-state-model-adopt");
+    write_every_kind(dir, " old");
+    auto const settled = settle_entity_state_for_model(dir.string(), MODEL_A);
+    EXPECT_TRUE(settled.has_value());
+    EXPECT_EQ(*settled, (EntityStateModel{.previous = "", .set_aside = false}));
+    EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000a\n"});
+    EXPECT_EQ(model_files_in(dir, " old"), size_t{8});
+    EXPECT_FALSE(std::filesystem::exists(dir / A_ASIDE));
+
+    // The same model again: nothing moves, and it says whose the files were.
+    auto const again = settle_entity_state_for_model(dir.string(), MODEL_A);
+    EXPECT_TRUE(again.has_value());
+    EXPECT_EQ(*again, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = false}));
+    EXPECT_EQ(model_files_in(dir, " old"), size_t{8});
+    std::filesystem::remove_all(dir);
+}
+
+TEST(avb_entity_state_dir, another_models_files_are_set_aside_and_what_is_the_entitys_own_stays)
+{
+    auto const dir = fresh_dir("statusbar-state-model-aside");
+    write_every_kind(dir, " of A");
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), MODEL_A).has_value());
+
+    auto const settled = settle_entity_state_for_model(dir.string(), MODEL_B);
+    EXPECT_TRUE(settled.has_value());
+    EXPECT_EQ(*settled, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = true}));
+    EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000b\n"});
+    EXPECT_EQ(model_files_in(dir, " of A"), size_t{0});
+    EXPECT_EQ(model_files_in(dir / A_ASIDE, " of A"), size_t{8});
+    for (auto const kind : ENTITY_STATE_KINDS_OF_ONE_MODEL) {
+        EXPECT_FALSE(std::filesystem::exists(dir / kind));
+    }
+    // Its name, its MAAP blocks and what its outputs declared are the entity's under any model.
+    for (char const* const kind : {"entity-name", "maap-range", "maap-range.1", "talker-advertises"}) {
+        EXPECT_EQ(text_of(dir / kind), std::string{kind} + " of A");
+        EXPECT_FALSE(std::filesystem::exists(dir / A_ASIDE / kind));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(avb_entity_state_dir, a_model_that_comes_back_finds_its_own_files_again)
+{
+    auto const dir = fresh_dir("statusbar-state-model-back");
+    write(dir / "user-names", "names of A");
+    write(dir / "clock-sources", "sources of A");
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), MODEL_A).has_value());
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), MODEL_B).has_value());
+    write(dir / "user-names", "names of B");
+
+    auto const back = settle_entity_state_for_model(dir.string(), MODEL_A);
+    EXPECT_TRUE(back.has_value());
+    EXPECT_EQ(*back, (EntityStateModel{.previous = "70b3d5edc000000b", .set_aside = true}));
+    EXPECT_EQ(text_of(dir / "user-names"), std::string{"names of A"});
+    EXPECT_EQ(text_of(dir / "clock-sources"), std::string{"sources of A"});
+    EXPECT_EQ(text_of(dir / B_ASIDE / "user-names"), std::string{"names of B"});
+    EXPECT_FALSE(std::filesystem::exists(dir / B_ASIDE / "clock-sources"));  // B saved none
+    EXPECT_FALSE(std::filesystem::exists(dir / A_ASIDE));                    // emptied, so gone
+    EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000a\n"});
+    std::filesystem::remove_all(dir);
+}
+
+TEST(avb_entity_state_dir, a_model_file_that_names_no_model_is_as_good_as_none)
+{
+    for (char const* const text :
+         {"",
+          "70b3d5edc000000",
+          "70B3D5EDC000000A\n",
+          "not a model id!!\n",
+          "zzzzzzzzzzzzzzzz\n",
+          "/000000000000000\n",
+          "70b3d5edc00000:a\n",
+          "70b3d5edc00000`a\n"}) {
+        auto const dir = fresh_dir("statusbar-state-model-garbled");
+        write(dir / "model", text);
+        write(dir / "user-names", "names");
+        auto const settled = settle_entity_state_for_model(dir.string(), MODEL_B);
+        EXPECT_TRUE(settled.has_value());
+        EXPECT_EQ(*settled, (EntityStateModel{.previous = "", .set_aside = false}));
+        EXPECT_EQ(text_of(dir / "user-names"), std::string{"names"});
+        EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000b\n"});
+        std::filesystem::remove_all(dir);
+    }
+}
+
+TEST(avb_entity_state_dir, a_directory_that_is_not_there_is_not_made_and_the_failure_is_said)
+{
+    auto const state = fresh_dir("statusbar-state-model-missing");
+    auto const settled = settle_entity_state_for_model((state / "absent").string(), MODEL_A);
+    EXPECT_FALSE(settled.has_value());
+    EXPECT_EQ(settled.error(), std::make_error_code(std::errc::io_error));
+    EXPECT_FALSE(std::filesystem::exists(state / "absent"));
+    std::filesystem::remove_all(state);
+}
 
 TEST(avb_entity_state_dir, the_directory_name_is_the_entity_id_as_sixteen_hex_digits)
 {

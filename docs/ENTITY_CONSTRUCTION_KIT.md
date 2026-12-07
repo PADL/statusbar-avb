@@ -821,6 +821,7 @@ different programs on one machine never share a file
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/maap-range
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/max-transit-times
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/milan-settings
+/var/lib/statusbar-avb/2ccf67fffe0a0b0c/model
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/sampling-rates
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/stream-formats
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/talker-advertises
@@ -841,6 +842,37 @@ different programs on one machine never share a file
 | `stream-formats` | the current format of each stream input (Milan v1.3 5.3.8.1), one line per input | under either profile, from the first time a controller changes a format; an entity nobody has set a format on has no such file |
 | `talker-advertises` | the Talker Advertise of each stream output as it was last handed to MSRP, without its latency, one line per output (below) | under either profile, about a second after the stream addresses are final |
 | `user-names` | the group name and the object names a controller set with SET_NAME (Milan v1.3 5.3.13), as hex: one line for the group name, one per renamed object | under either profile, from the first time a controller sets one of them; a name set back to empty is the model's again and loses its line |
+
+### Saved state and the entity's model
+
+Every kind of node on one interface has the same entity ID, so one
+directory serves whichever of them runs. Most of what is saved names
+descriptors by index, and means nothing on another model: a name, a
+clock source index or a binding would land on whatever descriptor has
+that index there. The file `model` says whose the files are: the entity
+model ID they were saved for, sixteen hex digits. At each start, before
+any saved state is read, the kit holds the directory to its own model
+(`settle_entity_state_for_model()`):
+
+| The directory | What the kit does |
+|---|---|
+| has no `model` file (it was written before there was one, or is new) | keeps the files and writes `model` |
+| names this entity's model | nothing |
+| names another model | moves that model's files to `model-<its ID>/` inside the directory, takes back the files this model left in `model-<this ID>/` on an earlier run, writes `model`, and says so in one status line |
+
+The files of one model are `audio-mappings`, `clock-sources`,
+`listener-bindings`, `max-transit-times`, `milan-settings`,
+`sampling-rates`, `stream-formats` and `user-names`. The others are the
+entity's whatever its model and stay where they are: `entity-name`, the
+`maap-range` files, and `talker-advertises`, which records what the
+bridges last had registered for the entity's stream IDs.
+
+An entity that gives no `[entity] model_id` has the one derived from its
+model, which changes when the model does. A build that edits a model
+therefore starts that model's saved state afresh on such an entity; what
+was saved before is in `model-<the old ID>/` and can be copied back by
+hand where it still fits. An entity with a configured model ID keeps its
+state through such an edit.
 
 ### The sampling rate across a restart
 
