@@ -139,6 +139,7 @@ TEST(avb_entity_stereo_io_gate, a_connected_stream_with_a_listener_ready_transmi
     AvbEntityStereoIOConfig config{};
     config.entity_id = Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
     config.interface_name = NO_SUCH_INTERFACE;
+    config.stream_address_mode = "static";  // no MAAP socket on an interface that does not exist
     EXPECT_TRUE(config.gate_talker_on_listener);
     AvbEntityStereoIO entity{config};
     bring_up(entity, reactor, TimePoint{std::chrono::seconds{0}});
@@ -154,6 +155,7 @@ TEST(avb_entity_am824_io_gate, a_connected_stream_with_a_listener_ready_transmit
     config.entity_model_id = Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
     config.descriptor_storage_blob = load_file(statusbar::test::functional_test_data(__FILE__, "testdata/simple2.bin"));
     config.interface_name = NO_SUCH_INTERFACE;
+    config.stream_address_mode = "static";  // no MAAP socket on an interface that does not exist
     config.gate_talker_on_listener = true;
     auto created = AvbEntityAm824IO::create(std::move(config));
     EXPECT_TRUE(created.has_value());
