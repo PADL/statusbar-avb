@@ -4092,6 +4092,29 @@ TEST(avb_entity_kit_output_counters, a_classic_output_reports_no_signal_presence
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
+TEST(avb_entity_kit_output_counters, an_output_marks_stream_interrupted_valid_when_configured)
+{
+    // IEEE 1722.1-2021 Table 7-158 bit 2 as 0 beside Milan v1.3 Table 5.14's bits: 0x9F
+    // also holds the bits 0-4 that Milan before v1.3 numbered its mandatory counters.
+    auto config = make_io_config(TALKER_ID, "milan13");
+    config.stream_interrupted_counter = true;
+    KitUnderTest kit{std::move(config)};
+    bring_up(kit);
+    auto const counters = counters_of(StreamOf{.kit = kit, .index = AAF_STREAM, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT});
+    EXPECT_EQ(counters.counters_valid.get(), 0x0000'009FU);
+    EXPECT_EQ(counters.counters[stream_output_stream_interrupted_bit].get(), 0U);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
+TEST(avb_entity_kit_output_counters, an_output_leaves_stream_interrupted_unmarked_by_default)
+{
+    KitUnderTest kit{make_io_config(TALKER_ID, "milan13")};
+    bring_up(kit);
+    auto const counters = counters_of(StreamOf{.kit = kit, .index = AAF_STREAM, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT});
+    EXPECT_EQ(counters.counters_valid.get(), 0x0000'009BU);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
 //
 // AVB_INTERFACE and CLOCK_DOMAIN counters - Milan v1.3 5.3.6.3, 5.3.11.2, 5.4.2.25
 //
