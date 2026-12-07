@@ -102,8 +102,14 @@ struct ListenerStreamSlot
     /// Whether the AVTPDU being offered is one the pair renders: newer than the last the pair rendered,
     /// decided at its first channel. RX thread.
     bool pair_accepting{false};
-    /// On a pair's primary: the presentation time of the last AVTPDU the pair rendered. RX thread.
+    /// On a pair's primary: the presentation time of the last AVTPDU the pair rendered (of a CRF pair,
+    /// the first timestamp of the last it took). RX thread.
     std::optional<avtp::Nanoseconds> pair_last_pts{};
+    /// On a CRF pair's primary: the mr bit of the last AVTPDU the pair took. RX thread.
+    std::optional<bool> pair_last_mr{};
+    /// On a CRF pair's primary: how often the AVTPDUs the pair took, from either network, toggled mr or
+    /// left a gap neither network filled: the disruptions of the pair's clock. The RX thread adds.
+    std::atomic<uint32_t> pair_crf_events{0};
     /// The stream this input receives, as the reactor published it at
     /// CONNECT_RX and cleared it at DISCONNECT_RX; zero while disconnected.
     /// The RX thread matches frames against this (frame_is_for_listener), not
@@ -430,6 +436,19 @@ struct ListenerStreams
     /// it twice. A CONNECT repeated for the stream the input is on is the same talker and the same
     /// media clock: the source stays. RX thread.
     [[nodiscard]] auto crf_source_for(ListenerStreamSlot& slot, avtp::CrfPdu const& pdu) noexcept -> uint32_t;
+    /// Where a CRF input's timestamps go besides its own consumer: to its pair's primary's, the times
+    /// moved by @p offset_ns onto interface 0's timeline, under the pair's source.
+    struct PairCrfDelivery
+    {
+        StreamCrfFn* fn{nullptr};
+        uint32_t source{0};
+        int64_t offset_ns{0};
+    };
+    /// The PairCrfDelivery of @p slot's CRF AVTPDU @p pdu (timestamps @p timestamp_data): none for an
+    /// input in no pair, or an AVTPDU the pair took already from the other network (Milan v1.3 8.3.2.1.3:
+    /// the clock is recovered from whichever stream is active).
+    [[nodiscard]] auto pair_crf_delivery(
+        ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> timestamp_data) noexcept -> PairCrfDelivery;
     /// crf_source_for() for the AVTPDU of stream @p stream_id, of any subtype. RX thread.
     [[nodiscard]] auto source_for(ListenerStreamSlot& slot, uint64_t stream_id) noexcept -> uint32_t;
     /// An AM824 AVTPDU whose timestamp moved the input's anchor (its timestamp_updates past

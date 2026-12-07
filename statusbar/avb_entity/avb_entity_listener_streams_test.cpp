@@ -755,6 +755,93 @@ TEST(listener_two_interfaces, a_redundant_pair_renders_each_avtpdu_once_from_whi
     EXPECT_TRUE(rendered.size() == 4 && rendered.back() == at(3));
 }
 
+namespace {
+
+/// A CRF AVTPDU of stream @p stream, CRF_MILAN_48K's clock, its one timestamp @p ts and mr @p mr.
+auto crf_frame_at(ieee::Eui64 const& stream, uint64_t const ts, bool const mr = false) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> frame(avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE);
+    avtp::CrfStreamOutputContext talker{tsn::StreamId{}, avtp::CrfType::audio_sample, 48000, avtp::CrfPull::multiply_1_0, 96, 1};
+    avtp::CrfPdu pdu{};
+    auto const data = std::span<uint8_t>{frame}.subspan(avtp::CrfPdu::HEADER_LENGTH);
+    EXPECT_EQ(talker.build_packet(pdu, data, avtp::Nanoseconds{static_cast<int64_t>(ts)}), data.size());
+    pdu.set_mr(mr);
+    span_store(std::span<uint8_t>{frame}.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
+    span_store(data, ieee::octlet_t{ts});
+    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(stream));
+    return frame;
+}
+
+/// CRF input @p index on AVB interface @p avb_interface, redundant peer @p peer.
+auto crf_pair_spec(uint16_t const index, uint16_t const avb_interface, uint16_t const peer) -> StreamSpec
+{
+    StreamSpec spec{};
+    spec.index = index;
+    spec.format_word = CRF_MILAN_48K;
+    spec.format = decode_stream_format(CRF_MILAN_48K);
+    spec.avb_interface_index = avb_interface;
+    spec.redundant_peer = peer;
+    return spec;
+}
+
+}  // namespace
+
+// Milan v1.3 8.3.2.1.3: a CRF pair's clock is recovered from whichever stream is active. The primary's
+// consumer is handed each AVTPDU's timestamps once, from either network, the secondary's moved onto interface
+// 0's timeline, all under one source; one network's loss is no disruption of the pair's clock, a gap neither
+// network fills and a toggle of mr are.
+TEST(listener_two_interfaces, a_crf_pair_feeds_the_recovery_from_whichever_network_has_it)
+{
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+    std::vector<uint64_t> fed{};
+    std::vector<uint32_t> sources{};
+    ls.set_crf(1, StreamCrfFn{[&fed, &sources](uint64_t const ts, uint16_t, int64_t, bool, uint32_t const source) {
+                   fed.push_back(ts);
+                   sources.push_back(source);
+               }});
+    int secondary_own = 0;
+    ls.set_crf(2, [&secondary_own](uint64_t, uint16_t, int64_t, bool) { ++secondary_own; });
+    auto const events = [&ls] { return ls.crf_media_clock_events(1).value_or(0xFFFF'FFFFU); };
+    uint32_t const connected = events();
+
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr uint64_t PERIOD = 2'000'000;  // 96 events at 48 kHz
+    auto const at = [NOW](uint64_t const k) { return static_cast<uint64_t>(NOW.count()) + (k * PERIOD); };
+    auto const rx = [NOW](int64_t const k) { return NOW + avtp::Nanoseconds{static_cast<int64_t>(k * PERIOD)}; };
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(0)), rx(0));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(0) + 40), rx(0));  // the same AVTPDU, a little apart
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(1)), rx(1));       // the secondary first this time
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(1)), rx(1));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(2)), rx(2));  // the primary network has failed
+    EXPECT_TRUE((fed == std::vector<uint64_t>{at(0), at(1), at(2)}));
+    EXPECT_EQ(events(), connected);  // nothing missed
+
+    ls.set_interface_time_offset(1, 3'000);  // interface 1's gPTP time is 3 us ahead of interface 0's
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(3) + 3'000), rx(3));
+    EXPECT_TRUE(fed.size() == 4 && fed.back() == at(3));
+    EXPECT_TRUE(std::ranges::all_of(sources, [&sources](uint32_t const s) { return s == sources.front(); }));
+
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(5)), rx(5));  // AVTPDU 4 on neither network
+    EXPECT_EQ(events(), connected + 1);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(6), true), rx(6));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(6) + 3'000, true), rx(6));
+    EXPECT_EQ(events(), connected + 2);  // mr toggled, once
+    EXPECT_EQ(fed.size(), size_t{6});
+    EXPECT_EQ(secondary_own, 5);  // the secondary's own consumer has each of its own
+
+    // Two gPTP domains may stand far apart: a copy is known for one by the time moved onto interface 0's.
+    ls.set_interface_time_offset(1, 1'200'000);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(7)), rx(7));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(7) + 1'200'000), rx(7));
+    EXPECT_EQ(fed.size(), size_t{7});
+}
+
 TEST(listener_consume, close_rx_keeps_the_consumers_for_the_next_open)
 {
     auto donor = make_donor();

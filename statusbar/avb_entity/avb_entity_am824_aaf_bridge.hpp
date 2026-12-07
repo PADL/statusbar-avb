@@ -73,6 +73,9 @@ class AvbEntityAm824AafBridge
         /// An input's secondary: its AVTPDUs are rendered through the primary's (ListenerStreams::link_pair).
         std::optional<uint16_t> am824_in_secondary{};
         std::optional<uint16_t> aaf_in_secondary{};
+        /// The CRF input's secondary: its timestamps feed the primary's recovery, its clock source
+        /// is the primary's (AvbEntityKit::is_crf_clock_source()).
+        std::optional<uint16_t> crf_in_secondary{};
     };
 
     /// An entity of the model in @p config's descriptor blob. Fails for a blob that does not parse

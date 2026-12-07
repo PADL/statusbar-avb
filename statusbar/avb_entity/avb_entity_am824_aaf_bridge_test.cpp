@@ -12,6 +12,7 @@
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
+#include "statusbar/avb_entity/avb_entity_entity_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
@@ -825,6 +826,70 @@ TEST(am824_aaf_bridge, the_media_clock_runs_at_the_am824_talkers_rate_under_its_
     // CrfPhaseFollower::MAX_TRIM: well clear of the local clock's 1.0.
     EXPECT_TRUE(std::abs(bridge->last_media_rate() - ratio) <= (CrfPhaseFollower::MAX_TRIM * ratio) + 1e-9);
     EXPECT_TRUE(bridge->last_media_rate() < 1.0 - 15e-6);
+}
+
+// Milan v1.3 8.3.2.1.3, 8.3.2.3.3: the clock sources of a CRF input pair are one clock. Either in force, the
+// media clock follows the pair's recovery; from one to the other restarts nothing, while a move from another
+// source toggles mr.
+TEST(am824_aaf_bridge, the_clock_sources_of_a_crf_pair_are_one_clock)
+{
+    BridgeUnderTest bridge{redundant_bridge_config(), false, false};
+    auto& kit = bridge->kit();
+    EXPECT_TRUE(bridge->streams().crf_in_secondary.has_value());
+    EXPECT_TRUE(kit.is_crf_clock_source(2) && kit.is_crf_clock_source(3));
+    EXPECT_FALSE(kit.is_crf_clock_source(0) || kit.is_crf_clock_source(1));
+    auto* const slot = kit.listener()->slot_for(*bridge->streams().crf_in);
+    EXPECT_TRUE(slot != nullptr && static_cast<bool>(slot->on_crf));
+    if (slot == nullptr || !slot->on_crf) {
+        return;
+    }
+    double const ratio = 1.0 - 30e-6;
+    for (int k = 0; k < 200; ++k) {  // 0.4 s of a CRF talker 30 ppm slow, a timestamp each 2 ms
+        auto const ts = static_cast<uint64_t>(NOW.count() + std::llround(static_cast<double>(k) * 2e6 * ratio));
+        slot->on_crf(ts, 0, static_cast<int64_t>(ts) - AHEAD.count(), false, 1);
+    }
+    auto const restarts = [&kit, &bridge] { return kit.talker().media_clock_restart_requests(bridge->streams().aaf_out); };
+    uint32_t const before = restarts();
+    EXPECT_EQ(set_clock_source(bridge, 3), atdecc::AEM_STATUS_SUCCESS);  // the secondary's
+    bridge.tick_at(NOW.count());
+    EXPECT_TRUE(std::abs(bridge->last_media_rate() - ratio) <= (CrfPhaseFollower::MAX_TRIM * ratio) + 1e-9);
+    EXPECT_EQ(restarts(), before + 1);  // from the local clock
+    EXPECT_EQ(set_clock_source(bridge, 2), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_clock_source(bridge, 3), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(restarts(), before + 1);  // within the pair: one clock
+    EXPECT_EQ(set_clock_source(bridge, 0), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(restarts(), before + 2);
+}
+
+// Milan v1.3 8.3.2.1.3: under a CRF pair's clock source the media clock is locked while either stream of the
+// pair is: the primary's network may fail.
+TEST(am824_aaf_bridge, the_media_clock_of_a_crf_pair_is_locked_while_either_stream_is)
+{
+    BridgeUnderTest bridge{redundant_bridge_config(), false, false};
+    auto& kit = bridge->kit();
+    auto* const secondary = kit.listener()->slot_for(*bridge->streams().crf_in_secondary);
+    EXPECT_TRUE(secondary != nullptr);
+    if (secondary == nullptr) {
+        return;
+    }
+    auto const locked = [&bridge] {
+        atdecc::AemDu header{};
+        header.init_command(atdecc::AEM_COMMAND_GET_COUNTERS, atdecc::aem::AemGetCountersCommandPayload::LENGTH);
+        header.controller_entity_id = WATCHING_CONTROLLER;
+        atdecc::aem::AemGetCountersCommandPayload const asked{
+            .descriptor_type = atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, .descriptor_index = 0};
+        std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+        (void)bridge->components().aem_handler.handle_command(header, make_const_span(asked), out);
+        atdecc::aem::AemCountersPayload counters{};
+        span_load(counters, std::span<uint8_t const>{out}.first(atdecc::aem::AemCountersPayload::LENGTH));
+        return counters.counters[ClockDomainCounters::LOCKED].get();
+    };
+    EXPECT_EQ(set_clock_source(bridge, 3), atdecc::AEM_STATUS_SUCCESS);
+    kit.end_cycle(NOW.count());
+    uint32_t const before = locked();
+    secondary->counters.is_locked.store(true);  // the secondary has locked; the primary has nothing
+    kit.end_cycle(NOW.count() + PACKET_NS);
+    EXPECT_EQ(locked(), before + 1);
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_am824_aaf_bridge_test)

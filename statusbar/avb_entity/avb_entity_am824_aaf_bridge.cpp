@@ -24,14 +24,6 @@ using atdecc::aem::DescriptorStorage;
 
 namespace {
 
-/// The index of the one stream of @p kind in @p specs; nullopt for none or more than one.
-[[nodiscard]] auto only_of(StreamSpecs const& specs, StreamKind const kind) -> std::optional<uint16_t>
-{
-    auto const count = std::ranges::count(specs, kind, [](StreamSpec const& spec) { return spec.format.kind; });
-    auto const* const found = std::ranges::find(specs, kind, [](StreamSpec const& spec) { return spec.format.kind; });
-    return count == 1 ? std::optional{found->index} : std::nullopt;
-}
-
 /// Whether every audio stream of @p specs runs at the bridge's rate, the outputs with its channels.
 [[nodiscard]] auto audio_agrees(StreamSpecs const& specs, bool const outputs) -> bool
 {
@@ -65,6 +57,14 @@ struct BridgeOutput
     return BridgeOutput{.primary = found[first_primary ? 0 : 1].index, .secondary = found[first_primary ? 1 : 0].index};
 }
 
+[[nodiscard]] auto output_of(StreamSpecs const& specs, StreamKind const kind) -> std::optional<BridgeOutput>;
+
+/// The primary of @p output; nullopt for none.
+[[nodiscard]] auto primary_of(std::optional<BridgeOutput> const& output) -> std::optional<uint16_t>
+{
+    return output ? std::optional{output->primary} : std::nullopt;
+}
+
 [[nodiscard]] auto output_of(StreamSpecs const& specs, StreamKind const kind) -> std::optional<BridgeOutput>
 {
     sg14::inplace_vector<StreamSpec, 2> found{};
@@ -86,7 +86,8 @@ struct BridgeOutput
     return inputs && outputs && audio_agrees(talker, true) && audio_agrees(listener, false);
 }
 
-/// The stream indices of a model the bridge runs (is_bridge_shaped()), and at most one CRF input.
+/// The stream indices of a model the bridge runs (is_bridge_shaped()), and at most one CRF input (one
+/// stream or a redundant pair).
 [[nodiscard]] auto bridge_streams(StreamSpecs const& talker, StreamSpecs const& listener)
     -> StatusValue<AvbEntityAm824AafBridge::Streams>
 {
@@ -100,13 +101,14 @@ struct BridgeOutput
     return AvbEntityAm824AafBridge::Streams{
         .am824_in = am824_in.primary,
         .aaf_in = aaf_in.primary,
-        .crf_in = only_of(listener, StreamKind::crf),
+        .crf_in = primary_of(output_of(listener, StreamKind::crf)),
         .am824_out = am824.primary,
         .aaf_out = aaf.primary,
         .am824_out_secondary = am824.secondary,
         .aaf_out_secondary = aaf.secondary,
         .am824_in_secondary = am824_in.secondary,
-        .aaf_in_secondary = aaf_in.secondary};
+        .aaf_in_secondary = aaf_in.secondary,
+        .crf_in_secondary = output_of(listener, StreamKind::crf).value_or(BridgeOutput{}).secondary};
 }
 
 /// Everything the entity is made of that the blob decides.

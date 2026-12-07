@@ -224,6 +224,9 @@ void AvbEntityKit::adopt_clock_sources(uint16_t const initial_clock_source, std:
 {
     active_clock_source_.store(initial_clock_source, std::memory_order_relaxed);
     crf_clock_source_index_ = crf_clock_source_index;
+    auto const crf_input = crf_clock_source_input();
+    auto const peer = crf_input ? redundant_peer_of(DESCRIPTOR_STREAM_INPUT, *crf_input) : std::nullopt;
+    crf_pair_clock_source_ = peer ? find_input_stream_clock_source(storage_handler_.storage(), *peer) : std::nullopt;
     am824_clock_source_ = find_am824_clock_source();
 }
 
@@ -387,7 +390,10 @@ auto AvbEntityKit::change_clock_source(uint16_t const domain, uint16_t const sou
     if (domain == 0 && !clock_source_runs(source)) {
         return atdecc::AEM_STATUS_NOT_SUPPORTED;
     }
-    if (domain == 0 && active_clock_source_.exchange(source, std::memory_order_acq_rel) != source) {
+    // The two clock sources of a CRF pair are one clock (Milan v1.3 8.3.2.3.3): from one to the other
+    // restarts nothing.
+    if (auto const before = domain == 0 ? active_clock_source_.exchange(source, std::memory_order_acq_rel) : source;
+        before != source && !(is_crf_clock_source(before) && is_crf_clock_source(source))) {
         restart_media_clock(domain);
     }
     save_clock_sources(domain, source);
@@ -2602,7 +2608,7 @@ void AvbEntityKit::count_grandmaster(bool const in_force) noexcept
 auto AvbEntityKit::followed_input() const -> std::optional<uint16_t>
 {
     auto const active = active_clock_source();
-    if (crf_clock_source_index_.has_value() && active == *crf_clock_source_index_) {
+    if (is_crf_clock_source(active)) {
         return crf_recovery_input();
     }
     return am824_clock_source_ && active == am824_clock_source_->source ? std::optional{am824_clock_source_->input} : std::nullopt;
@@ -2610,15 +2616,21 @@ auto AvbEntityKit::followed_input() const -> std::optional<uint16_t>
 
 auto AvbEntityKit::media_clock_locked() const -> bool
 {
-    bool const input_in_force = (crf_clock_source_index_.has_value() && active_clock_source() == *crf_clock_source_index_) ||
-        (am824_clock_source_ && active_clock_source() == am824_clock_source_->source);
+    bool const input_in_force =
+        is_crf_clock_source(active_clock_source()) || (am824_clock_source_ && active_clock_source() == am824_clock_source_->source);
     if (input_in_force) {
+        // Of a redundant pair, either stream locked holds the clock (Milan v1.3 8.3.2.1.3).
         auto const input = followed_input();
-        auto const* const slot = input.has_value() && listener_ != nullptr ? listener_->slot_for(*input) : nullptr;
-        return slot != nullptr && slot->counters.is_locked.load(std::memory_order_acquire);
+        return input_locked(input) || (input.has_value() && input_locked(redundant_peer_of(DESCRIPTOR_STREAM_INPUT, *input)));
     }
     auto const* const handlers = host_.net_handlers();
     return handlers != nullptr && handlers->gptp_handler().has_grandmaster();
+}
+
+auto AvbEntityKit::input_locked(std::optional<uint16_t> const input) const -> bool
+{
+    auto const* const slot = input.has_value() && listener_ != nullptr ? listener_->slot_for(*input) : nullptr;
+    return slot != nullptr && slot->counters.is_locked.load(std::memory_order_acquire);
 }
 
 void AvbEntityKit::count_media_clock()
@@ -2860,7 +2872,7 @@ auto AvbEntityKit::crf_media_clock_events() const -> std::optional<uint32_t>
 {
     // The stream outputs take their timestamps from the CRF stream while its clock source is the
     // one in force: the condition media_rate() takes the recovery's rate under.
-    bool const followed = crf_clock_source_index_.has_value() && active_clock_source() == *crf_clock_source_index_;
+    bool const followed = is_crf_clock_source(active_clock_source());
     auto const input = followed ? crf_recovery_input() : std::nullopt;
     return input.has_value() && listener_ != nullptr ? listener_->crf_media_clock_events(*input) : std::nullopt;
 }

@@ -32,10 +32,13 @@ interface = "eth0"
 
 # The redundant model (Milan v1.3 Section 8): the entity on two AVB networks,
 # its AAF and CRF outputs each sent on both, the copy on the second interface
-# named as the first's redundant stream. Name the second network interface with
-# interface_1; its PHC gives those streams their timestamps (ptp.device_1 names
-# another). It has its own entity model ID too. To use it, uncomment these two
-# lines and give the [entity] model_id at the end "70:b3:d5:ff:fe:ed:c0:06":
+# named as the first's redundant stream. Its AAF and CRF inputs are pairs too:
+# a controller connects each to the talker's stream on its network, and the
+# bridge plays (or follows the clock of) whichever arrives. Name the second
+# network interface with interface_1; its PHC gives those streams their
+# timestamps (ptp.device_1 names another). It has its own entity model ID
+# too. To use it, uncomment these two lines and give the [entity] model_id at
+# the end "70:b3:d5:ff:fe:ed:c0:06":
 #
 # descriptor-storage = "/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_redundant.bin"
 # interface_1 = "eth1"

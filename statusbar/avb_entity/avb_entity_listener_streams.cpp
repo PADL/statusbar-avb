@@ -1018,17 +1018,83 @@ void ListenerStreams::deliver_crf_timestamps(
     if (!slot.crf) {
         return;  // no CRF input: the dispatcher sends none here, and a direct caller gets nothing
     }
-    uint32_t const source = crf_source_for(slot, pdu);
+    // A pair's primary hands its timestamps on as the pair's alone; any other input to its own consumer.
+    auto const own = slot.pair_primary != &slot ? std::optional{crf_source_for(slot, pdu)} : std::nullopt;
+    auto const pair = pair_crf_delivery(slot, pdu, timestamp_data);
     slot.crf->process_packet(
-        pdu, timestamp_data, [&slot, rx_ns = now.count(), mr = pdu.mr(), source](uint64_t ts_ns, uint16_t index) {
+        pdu, timestamp_data, [&slot, own, &pair, rx_ns = now.count(), mr = pdu.mr()](uint64_t ts_ns, uint16_t index) {
             // Each (CRF timestamp, local receive time) pair feeds media-clock
             // recovery via the registered consumer, with the PDU's mr and source.
-            if (slot.on_crf) {
-                slot.on_crf(ts_ns, index, rx_ns, mr, source);
+            if (own && slot.on_crf) {
+                slot.on_crf(ts_ns, index, rx_ns, mr, *own);
+            }
+            if (pair.fn != nullptr) {
+                (*pair.fn)(static_cast<uint64_t>(static_cast<int64_t>(ts_ns) - pair.offset_ns), index, rx_ns, mr, pair.source);
             }
         });
     slot.rx_packets.add(1);
     slot.rx_samples.add(slot.crf->last_timestamp_count);
+}
+
+namespace {
+
+/// The time one CRF AVTPDU of @p format spans: its timestamps' events.
+[[nodiscard]] auto crf_pdu_span(StreamFormatFields const& format) noexcept -> avtp::Nanoseconds
+{
+    int64_t const events = int64_t{format.crf_timestamps_per_pdu} * format.crf_timestamp_interval;
+    return avtp::Nanoseconds{format.crf_base_frequency_hz != 0 ? events * 1'000'000'000 / format.crf_base_frequency_hz : 0};
+}
+
+/// A CRF pair's AVTPDU taken, its first timestamp @p at, spanning @p span, mr @p mr: one that toggles mr, or
+/// comes after a gap neither network filled, is a disruption of the pair's clock, counted on its primary.
+void count_pair_disruption(ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span, bool const mr)
+{
+    auto const last = primary.pair_last_pts;
+    bool const gap = last && at > *last + span + (span / 2);
+    bool const toggled = primary.pair_last_mr && *primary.pair_last_mr != mr;
+    if (gap || toggled) {
+        primary.pair_crf_events.fetch_add(1, std::memory_order_release);
+    }
+}
+
+/// Whether a CRF pair takes an AVTPDU whose first timestamp is @p at, spanning @p span, mr @p mr: the first,
+/// or one at least half an AVTPDU after the last taken (take_newer).
+[[nodiscard]] auto take_newer_crf(
+    ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span, bool const mr) -> bool
+{
+    auto const last = primary.pair_last_pts;
+    if (last && at < *last + (span / 2)) {
+        return false;
+    }
+    count_pair_disruption(primary, at, span, mr);
+    primary.pair_last_pts = at;
+    primary.pair_last_mr = mr;
+    return true;
+}
+
+/// The first timestamp of a CRF AVTPDU's @p timestamp_data (at least one).
+[[nodiscard]] auto first_crf_timestamp(std::span<uint8_t const> const timestamp_data) -> int64_t
+{
+    ieee::octlet_t first{};
+    span_load(first, timestamp_data.first(avtp::CrfPdu::TIMESTAMP_SIZE));
+    return static_cast<int64_t>(first.get());
+}
+
+}  // namespace
+
+auto ListenerStreams::pair_crf_delivery(
+    ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> const timestamp_data) noexcept -> PairCrfDelivery
+{
+    auto* const primary = slot.pair_primary;
+    if (primary == nullptr || timestamp_data.size() < avtp::CrfPdu::TIMESTAMP_SIZE) {
+        return {};
+    }
+    int64_t const offset_ns = slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0;
+    avtp::Nanoseconds const at{first_crf_timestamp(timestamp_data) - offset_ns};
+    if (!take_newer_crf(*primary, at, crf_pdu_span(slot.spec.format), pdu.mr()) || !primary->on_crf) {
+        return {};
+    }
+    return {.fn = &primary->on_crf, .source = source_for(*primary, primary->rx_stream_id.load()), .offset_ns = offset_ns};
 }
 
 auto ListenerStreams::crf_media_clock_events(uint16_t const stream_index) const noexcept -> std::optional<uint32_t>
@@ -1036,6 +1102,10 @@ auto ListenerStreams::crf_media_clock_events(uint16_t const stream_index) const 
     auto const* const slot = slot_for(stream_index);
     if (slot == nullptr || !slot->crf) {
         return std::nullopt;
+    }
+    // A pair's clock is disrupted only when the AVTPDUs it takes, from either network, say so.
+    if (slot->pair_primary == slot) {
+        return slot->pair_crf_events.load(std::memory_order_acquire) + slot->stream_changes.load(std::memory_order_acquire);
     }
     auto const& c = slot->counters;
     return c.media_reset.load(std::memory_order_relaxed) + c.stream_interrupted.load(std::memory_order_relaxed) +

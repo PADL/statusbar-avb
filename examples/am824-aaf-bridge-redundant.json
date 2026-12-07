@@ -23,7 +23,7 @@
         "IMPLEMENTED",
         "AUDIO_SINK"
       ],
-      "stream_sinks": 4
+      "stream_sinks": 5
     },
     "configurations": [
       {
@@ -84,7 +84,10 @@
             "buffer_length": 2126000,
             "localized_description": {
               "en": "CRF Input"
-            }
+            },
+            "redundant_streams": [
+              4
+            ]
           },
           {
             "name": "AAF Input (secondary)",
@@ -114,6 +117,22 @@
             "avb_interface_index": 1,
             "redundant_streams": [
               1
+            ]
+          },
+          {
+            "name": "CRF Input (secondary)",
+            "symbol": "crf_in_secondary",
+            "format": "0x041060010000BB80",
+            "flags": [
+              "CLASS_A"
+            ],
+            "buffer_length": 2126000,
+            "localized_description": {
+              "en": "CRF Input (secondary)"
+            },
+            "avb_interface_index": 1,
+            "redundant_streams": [
+              2
             ]
           }
         ],
@@ -566,6 +585,15 @@
             "localized_description": {
               "en": "CRF Input"
             }
+          },
+          {
+            "name": "CRF Input (secondary)",
+            "type": "INPUT_STREAM",
+            "location_type": 5,
+            "location_index": 4,
+            "localized_description": {
+              "en": "CRF Input (secondary)"
+            }
           }
         ],
         "clock_domains": [
@@ -575,7 +603,8 @@
             "sources": [
               0,
               1,
-              2
+              2,
+              3
             ],
             "localized_description": {
               "en": "Media Clock"

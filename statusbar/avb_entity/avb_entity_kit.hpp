@@ -284,7 +284,7 @@ class AvbEntityKit
     {
         auto const active = active_clock_source_.load(std::memory_order_acquire);
         int64_t const now_ns = media_gptp_ns_.load(std::memory_order_relaxed);
-        if (crf_clock_source_index_ && active == *crf_clock_source_index_) {
+        if (is_crf_clock_source(active)) {
             return crf_phase_.rate(crf_recovery_.estimate(), base_r, media_clock_, now_ns);
         }
         if (am824_clock_source_ && active == am824_clock_source_->source) {
@@ -395,6 +395,14 @@ class AvbEntityKit
     /// The clock-source index backed by the blob's CRF stream input, or
     /// nullopt when the model declares none (base-rate pacing only).
     [[nodiscard]] auto crf_clock_source_index() const noexcept -> std::optional<uint16_t> { return crf_clock_source_index_; }
+    /// Whether CLOCK_SOURCE @p index is the CRF input's: crf_clock_source_index(), or the clock source of
+    /// that input's redundant peer, which has the same effect (Milan v1.3 8.3.2.3.3): the recovery follows
+    /// the pair, whichever of its streams is active (8.3.2.1.3).
+    [[nodiscard]] auto is_crf_clock_source(uint16_t const index) const noexcept -> bool
+    {
+        return (crf_clock_source_index_ && index == *crf_clock_source_index_) ||
+            (crf_pair_clock_source_ && index == *crf_pair_clock_source_);
+    }
 
     // --- What each clock source is, and which the entity runs -------------
     /// What CLOCK_SOURCE @p index of the model is; nullopt for one it lacks.
@@ -1012,6 +1020,8 @@ class AvbEntityKit
     /// The CRF STREAM_INPUT crf_recovery() follows: the one an InputStream CRF clock source locates,
     /// none when that is no CRF input, and the first CRF input with no CRF clock source.
     [[nodiscard]] auto crf_recovery_input() const -> std::optional<uint16_t>;
+    /// Whether stream input @p input (none: false) has locked onto its stream.
+    [[nodiscard]] auto input_locked(std::optional<uint16_t> input) const -> bool;
     void attach_listener_rx(std::span<ieee::Eui48 const> rx_groups, net::MessageReactor& reactor);
     /// The listener receives on each AVB interface's stream port, @p rx_groups joined on interface 0's.
     void attach_rx_ports(std::span<ieee::Eui48 const> rx_groups, net::MessageReactor& reactor);
@@ -1146,6 +1156,8 @@ class AvbEntityKit
     /// the media thread.
     std::atomic<uint16_t> active_clock_source_{0};
     std::optional<uint16_t> crf_clock_source_index_{};
+    /// The clock source of the CRF input's redundant peer (is_crf_clock_source()). Fixed at construction.
+    std::optional<uint16_t> crf_pair_clock_source_{};
     /// What each CLOCK_SOURCE of the model is, by descriptor index. Fixed at construction.
     ClockSourceKinds clock_source_kinds_;
     /// am824_clock_source() and the AM824 input it locates. Fixed at construction.
