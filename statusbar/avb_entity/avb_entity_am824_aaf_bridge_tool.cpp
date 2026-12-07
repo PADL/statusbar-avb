@@ -80,6 +80,7 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
     args::ArgumentSpecs specs;
     ptpclient::add_ptp_arg_specs(specs, config.ptp_app);
     avb_entity::add_common_entity_arg_specs(specs, config.entity, config.tool);
+    avb_entity::add_stream_rx_arg_specs(specs, config.entity);
     tick_kicks(config.entity);
     return specs;
 }

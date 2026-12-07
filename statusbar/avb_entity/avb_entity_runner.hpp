@@ -58,6 +58,7 @@
 #include "statusbar/stats/stats_atomic_wake_stats.hpp"
 #include "statusbar/status/status.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -381,6 +382,29 @@ inline void add_capture_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCo
         "Path to the AEM descriptor storage .bin blob (build with statusbar-aemxml json2bin)",
         tool.descriptor_storage_path,
         [&tool](auto v) { tool.descriptor_storage_path = v; });
+}
+
+/// The options of a tool's SCHED_FIFO stream RX timer, for a tool that runs one on a core of its own:
+/// whether it runs, its core and its period.
+inline void add_stream_rx_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
+{
+    specs.add<bool>(
+        "stream_rx.rt_timer",
+        "Drain the stream inputs on a dedicated SCHED_FIFO timer (its own isolated core) instead of the shared "
+        "reactor, so that the reactor cannot hold a received packet past its presentation time. Default true",
+        entity.stream_rx_rt_timer,
+        [&entity](auto v) { entity.stream_rx_rt_timer = v; });
+    specs.add<int64_t>(
+        "stream_rx.cpu",
+        "CPU core for the RX timer thread (stream_rx.rt_timer); isolated, and not the media timer's",
+        static_cast<int64_t>(entity.stream_rx_cpu_affinity),
+        [&entity](auto v) { entity.stream_rx_cpu_affinity = static_cast<int>(v); });
+    specs.add<uint64_t>(
+        "stream_rx.period_us",
+        "RX timer period in microseconds, 5 to 1000 (stream_rx.rt_timer). With stream.shaping=spread its wake also "
+        "sends the stream frames that are due, so a held frame leaves within one period of its departure. Default 50",
+        static_cast<uint64_t>(entity.stream_rx_period_us),
+        [&entity](auto v) { entity.stream_rx_period_us = static_cast<uint32_t>(std::clamp<uint64_t>(v, 5, 1000)); });
 }
 
 /// Verbosity, statistics and PTP strictness.
