@@ -188,6 +188,8 @@ class DescriptorStorageHandler : public AemEntityHandler
     // object_name (name_index 0) of each CONFIGURATION, AUDIO_UNIT,
     // STREAM_INPUT, STREAM_OUTPUT, AVB_INTERFACE, CLOCK_SOURCE, AUDIO_CLUSTER,
     // CLOCK_DOMAIN, CONTROL, TIMING, PTP_INSTANCE and PTP_PORT descriptor.
+    // A JACK_INPUT's and a JACK_OUTPUT's as well: 5.3.13 does not list them,
+    // and 5.4.2.11 asks for "all the names contained in the descriptors".
     // READ_DESCRIPTOR reflects them. They live in RAM beside the widget
     // names above: set_on_names_changed() tells the owner of each change, so
     // that it can save them ("The PAAD-AE shall save them in a non-volatile
@@ -1891,14 +1893,17 @@ class DescriptorStorageHandler : public AemEntityHandler
         return status;
     }
 
-    /// The descriptor types Milan v1.3 5.3.13 lists an object_name of.
+    /// The descriptor types Milan v1.3 5.3.13 lists an object_name of, and the jacks: 5.4.2.11 and
+    /// 5.4.2.12 have SET_NAME and GET_NAME serve every name the entity's descriptors hold.
     [[nodiscard]] static constexpr auto user_named(uint16_t const descriptor_type) noexcept -> bool
     {
-        constexpr std::array<uint16_t, 12> TYPES{
+        constexpr std::array<uint16_t, 14> TYPES{
             atdecc::aem::DESCRIPTOR_CONFIGURATION,
             atdecc::aem::DESCRIPTOR_AUDIO_UNIT,
             atdecc::aem::DESCRIPTOR_STREAM_INPUT,
             atdecc::aem::DESCRIPTOR_STREAM_OUTPUT,
+            atdecc::aem::DESCRIPTOR_JACK_INPUT,
+            atdecc::aem::DESCRIPTOR_JACK_OUTPUT,
             atdecc::aem::DESCRIPTOR_AVB_INTERFACE,
             atdecc::aem::DESCRIPTOR_CLOCK_SOURCE,
             atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER,

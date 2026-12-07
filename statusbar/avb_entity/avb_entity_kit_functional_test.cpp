@@ -4800,6 +4800,35 @@ TEST(avb_entity_kit_user_names, each_kind_of_object_the_model_has_takes_a_name_a
     EXPECT_TRUE(tone.stop(CLOCK_TEST_START));
 }
 
+// Milan v1.3 5.4.2.11: "The PAAD-AE shall support setting all the names contained in the descriptors it
+// implements." 5.4.2.12 says it of GET_NAME. A jack's name is none of 5.3.13's list.
+TEST(avb_entity_kit_user_names, a_jack_takes_a_name_too_and_keeps_it_over_a_restart)
+{
+    using namespace atdecc::aem;
+    OwnStateDir const dir;
+    auto config = make_io_config(LISTENER_ID, "milan13");
+    config.state_dir = dir.state.string();
+    {
+        KitUnderTest kit{config};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        for (uint16_t const type : {DESCRIPTOR_JACK_INPUT, DESCRIPTOR_JACK_OUTPUT}) {
+            NameOf const jack{.type = type};
+            EXPECT_EQ(name_command(kit, jack).first, atdecc::AEM_STATUS_SUCCESS);
+            EXPECT_FALSE(name_command(kit, jack).second.empty());  // the model's
+            std::string const name = "Jack " + std::to_string(type);
+            EXPECT_EQ(name_command(kit, jack, name).first, atdecc::AEM_STATUS_SUCCESS);
+            EXPECT_EQ(name_command(kit, jack).second, name);
+            EXPECT_EQ(read_object_name(kit, type, 0), name);
+        }
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    KitUnderTest again{config};
+    EXPECT_TRUE(again.start(CLOCK_TEST_START));
+    EXPECT_EQ(name_command(again, NameOf{.type = DESCRIPTOR_JACK_INPUT}).second, std::string{"Jack 7"});
+    EXPECT_EQ(read_object_name(again, DESCRIPTOR_JACK_OUTPUT, 0), std::string{"Jack 8"});
+    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
+}
+
 TEST(avb_entity_kit_user_names, the_group_name_and_object_names_are_saved_and_in_force_again_after_a_restart)
 {
     using namespace atdecc::aem;
