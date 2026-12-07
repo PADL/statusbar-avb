@@ -395,24 +395,47 @@ auto reported_format(BridgeUnderTest& bridge, uint16_t const type, uint16_t cons
     return format.get();
 }
 
+/// The body of an ADD/REMOVE_AUDIO_MAPPINGS of @p mappings on stream port input @p port.
+auto input_mappings_body(uint16_t const port, std::span<nanoavb::DynamicAudioMapping const> const mappings) -> std::vector<uint8_t>
+{
+    using atdecc::aem::AemAudioMapping;
+    using atdecc::aem::AemAudioMappingsCommandHeader;
+    std::vector<uint8_t> body(AemAudioMappingsCommandHeader::LENGTH + (mappings.size() * AemAudioMapping::LENGTH));
+    span_store(
+        std::span{body},
+        AemAudioMappingsCommandHeader{
+            .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT,
+            .descriptor_index = port,
+            .number_of_mappings = static_cast<uint16_t>(mappings.size())});
+    for (size_t k = 0; k < mappings.size(); ++k) {
+        auto const& m = mappings[k];
+        span_store(
+            std::span{body}.subspan(AemAudioMappingsCommandHeader::LENGTH + (k * AemAudioMapping::LENGTH)),
+            AemAudioMapping{
+                .stream_index = m.stream_index,
+                .stream_channel = m.stream_channel,
+                .cluster_offset = m.cluster_offset,
+                .cluster_channel = m.cluster_channel});
+    }
+    return body;
+}
+
+/// Stream @p stream's channel @p channel mapped to the one-channel cluster @p cluster.
+constexpr auto channel_to_cluster(uint16_t const stream, uint16_t const channel, uint16_t const cluster)
+    -> nanoavb::DynamicAudioMapping
+{
+    return {.stream_index = stream, .stream_channel = channel, .cluster_offset = cluster, .cluster_channel = 0};
+}
+
 /// REMOVE_AUDIO_MAPPINGS of stream input @p stream's channels @p first to 7 from stream port input @p port, as
 /// a controller asks it (channel k mapped to cluster k): the status.
 auto remove_input_mappings(BridgeUnderTest& bridge, uint16_t const port, uint16_t const stream, uint16_t const first) -> uint8_t
 {
-    using atdecc::aem::AemAudioMapping;
-    using atdecc::aem::AemAudioMappingsCommandHeader;
-    auto const count = static_cast<uint16_t>(8U - first);
-    std::vector<uint8_t> body(AemAudioMappingsCommandHeader::LENGTH + (count * AemAudioMapping::LENGTH));
-    span_store(
-        std::span{body},
-        AemAudioMappingsCommandHeader{
-            .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, .descriptor_index = port, .number_of_mappings = count});
+    std::vector<nanoavb::DynamicAudioMapping> listed{};
     for (uint16_t k = first; k < 8; ++k) {
-        span_store(
-            std::span{body}.subspan(
-                AemAudioMappingsCommandHeader::LENGTH + (static_cast<size_t>(k - first) * AemAudioMapping::LENGTH)),
-            AemAudioMapping{.stream_index = stream, .stream_channel = k, .cluster_offset = k, .cluster_channel = 0});
+        listed.push_back(channel_to_cluster(stream, k, k));
     }
+    auto const body = input_mappings_body(port, listed);
     atdecc::AemDu header{};
     header.init_command(atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS, static_cast<uint16_t>(body.size()));
     header.controller_entity_id = ieee::Eui64{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x99};
@@ -488,6 +511,7 @@ auto aem_frame(uint16_t const command, std::span<uint8_t const> const payload) -
 struct Notified
 {
     std::vector<std::pair<uint16_t, uint16_t>> told{};
+    std::vector<std::pair<uint16_t, nanoavb::DynamicAudioMapping>> mappings_told{};  ///< (command, mapping) of each listed
 
     explicit Notified(BridgeUnderTest& bridge)
     {
@@ -499,6 +523,7 @@ struct Notified
                 ieee::doublet_t index{};
                 span_load(index, frame.subspan(atdecc::AemDu::LENGTH + 2, 2));
                 told.emplace_back(header.command_code(), index.get());
+                note_mappings(header.command_code(), frame.subspan(atdecc::AemDu::LENGTH));
             }
             return true;
         });
@@ -506,6 +531,34 @@ struct Notified
             ieee::Eui48{0x02, 0, 0, 0, 0, 0x77},
             aem_frame(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, {}),
             BRIDGE_ENTITY);
+    }
+
+    void note_mappings(uint16_t const command, std::span<uint8_t const> const body)
+    {
+        using atdecc::aem::AemAudioMapping;
+        using atdecc::aem::AemAudioMappingsCommandHeader;
+        if (command != atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS && command != atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS) {
+            return;
+        }
+        AemAudioMappingsCommandHeader header{};
+        span_load(header, body.first(AemAudioMappingsCommandHeader::LENGTH));
+        for (size_t k = 0; k < header.number_of_mappings.get(); ++k) {
+            AemAudioMapping m{};
+            span_load(
+                m, body.subspan(AemAudioMappingsCommandHeader::LENGTH + (k * AemAudioMapping::LENGTH), AemAudioMapping::LENGTH));
+            mappings_told.emplace_back(
+                command,
+                nanoavb::DynamicAudioMapping{
+                    .stream_index = m.stream_index.get(),
+                    .stream_channel = m.stream_channel.get(),
+                    .cluster_offset = m.cluster_offset.get(),
+                    .cluster_channel = m.cluster_channel.get()});
+        }
+    }
+
+    [[nodiscard]] auto was_told(uint16_t const command, nanoavb::DynamicAudioMapping const& mapping) const -> bool
+    {
+        return std::ranges::find(mappings_told, std::pair{command, mapping}) != mappings_told.end();
     }
 
     [[nodiscard]] auto was_told(uint16_t const command, uint16_t const index) const -> bool
@@ -548,6 +601,64 @@ TEST(am824_aaf_bridge, the_change_a_peer_takes_is_notified)
     (void)bridge->components().aem_handler.process_packet(
         ieee::Eui48{0x02, 0, 0, 0, 0, 0x77}, aem_frame(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, transit), BRIDGE_ENTITY);
     EXPECT_TRUE(notified.was_told(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, bridge->streams().aaf_out));
+}
+
+// Milan v1.3 8.3.2.1.4, 8.3.2.3.6, 8.3.2.3.7: a mapping of either input of a pair comes with the same one of
+// the other; an ADD or a REMOVE of one adds or removes both, the change a controller did not list notified.
+TEST(am824_aaf_bridge, the_mappings_of_a_pair_are_mirrored)
+{
+    using atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS;
+    using atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS;
+    BridgeUnderTest bridge{redundant_bridge_config(), false, false};
+    auto const primary = bridge->streams().aaf_in;
+    auto const secondary = *bridge->streams().aaf_in_secondary;
+    auto const held = [&bridge, primary] {
+        auto const port =
+            bridge->components().aem_handler.dynamic_audio_maps()->port(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, primary);
+        return std::vector<nanoavb::DynamicAudioMapping>{port.begin(), port.end()};
+    };
+    auto const holds = [&held](nanoavb::DynamicAudioMapping const& m) { return std::ranges::contains(held(), m); };
+    EXPECT_EQ(held().size(), size_t{16});
+    for (uint16_t k = 0; k < 8; ++k) {
+        EXPECT_TRUE(holds(channel_to_cluster(primary, k, k)) && holds(channel_to_cluster(secondary, k, k)));
+    }
+    Notified notified{bridge};
+    auto const status_of = [&bridge, primary](uint16_t const code, std::vector<nanoavb::DynamicAudioMapping> const& listed) {
+        auto const body = input_mappings_body(primary, listed);
+        atdecc::AemDu header{};
+        header.init_command(code, static_cast<uint16_t>(body.size()));
+        header.controller_entity_id = WATCHING_CONTROLLER;
+        std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+        return bridge->components().aem_handler.handle_command(header, body, out).status;
+    };
+    auto const sent = [&bridge, primary](uint16_t const code, std::vector<nanoavb::DynamicAudioMapping> const& listed) {
+        (void)bridge->components().aem_handler.process_packet(
+            ieee::Eui48{0x02, 0, 0, 0, 0, 0x77}, aem_frame(code, input_mappings_body(primary, listed)), BRIDGE_ENTITY);
+    };
+    sent(AEM_COMMAND_REMOVE_AUDIO_MAPPINGS, {channel_to_cluster(secondary, 7, 7)});
+    EXPECT_FALSE(holds(channel_to_cluster(primary, 7, 7)));
+    EXPECT_FALSE(holds(channel_to_cluster(secondary, 7, 7)));
+    EXPECT_TRUE(notified.was_told(AEM_COMMAND_REMOVE_AUDIO_MAPPINGS, channel_to_cluster(primary, 7, 7)));
+
+    sent(AEM_COMMAND_ADD_AUDIO_MAPPINGS, {channel_to_cluster(primary, 7, 7)});
+    EXPECT_TRUE(holds(channel_to_cluster(primary, 7, 7)));
+    EXPECT_TRUE(holds(channel_to_cluster(secondary, 7, 7)));
+    EXPECT_TRUE(notified.was_told(AEM_COMMAND_ADD_AUDIO_MAPPINGS, channel_to_cluster(secondary, 7, 7)));
+
+    // Two mappings that conflict through the pair (its cluster channel fed twice): neither is applied.
+    sent(AEM_COMMAND_REMOVE_AUDIO_MAPPINGS, {channel_to_cluster(primary, 6, 6)});
+    auto const before = held();
+    EXPECT_EQ(
+        status_of(AEM_COMMAND_ADD_AUDIO_MAPPINGS, {channel_to_cluster(primary, 6, 6), channel_to_cluster(secondary, 5, 6)}),
+        atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(held(), before);
+
+    // A command that lists both of a pair's mappings changed nothing it did not ask for: no more is told
+    // (the requester hears nothing of its own command).
+    auto const told = notified.mappings_told.size();
+    sent(AEM_COMMAND_ADD_AUDIO_MAPPINGS, {channel_to_cluster(primary, 6, 6), channel_to_cluster(secondary, 6, 6)});
+    EXPECT_TRUE(holds(channel_to_cluster(primary, 6, 6)));
+    EXPECT_EQ(notified.mappings_told.size(), told);
 }
 
 // Milan v1.3 5.3.8.1: the formats a pair takes are both saved.

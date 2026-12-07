@@ -115,6 +115,11 @@ TEST(input_routes, mappings_are_all_of_a_stream_or_not)
     EXPECT_FALSE(all_of_stream(own, 0));
     EXPECT_FALSE(all_of_stream(mixed, 1));
     EXPECT_TRUE(all_of_stream({}, 3));
+    // A redundant pair's mappings: of the stream or of its peer.
+    std::array const pair{mapped(1, 0, 0, 0), mapped(3, 0, 0, 0)};
+    EXPECT_TRUE(all_of_stream(pair, 1, 3));
+    EXPECT_FALSE(all_of_stream(pair, 1));
+    EXPECT_FALSE(all_of_stream(mixed, 1, 3));
 }
 
 TEST(input_routes, raw_frames_are_handed_on_by_the_table_with_silence_where_it_names_none)

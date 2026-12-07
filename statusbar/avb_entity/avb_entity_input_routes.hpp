@@ -170,11 +170,16 @@ constexpr void route_frame(
     return frames * frame_out;
 }
 
-/// Whether every one of @p mappings is of stream @p stream_index.
+/// Whether every one of @p mappings is of stream @p stream_index or of its redundant peer @p peer (none:
+/// nullopt).
 [[nodiscard]] constexpr auto all_of_stream(
-    std::span<nanoavb::DynamicAudioMapping const> const mappings, uint16_t const stream_index) noexcept -> bool
+    std::span<nanoavb::DynamicAudioMapping const> const mappings,
+    uint16_t const stream_index,
+    std::optional<uint16_t> const peer = std::nullopt) noexcept -> bool
 {
-    return std::ranges::all_of(mappings, [stream_index](auto const& mapping) { return mapping.stream_index == stream_index; });
+    return std::ranges::all_of(mappings, [stream_index, peer](auto const& mapping) {
+        return mapping.stream_index == stream_index || mapping.stream_index == peer;
+    });
 }
 
 }  // namespace statusbar::avb_entity

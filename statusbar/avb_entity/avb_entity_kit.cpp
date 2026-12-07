@@ -847,8 +847,9 @@ auto AvbEntityKit::route_port_mappings(
         return atdecc::AEM_STATUS_NOT_SUPPORTED;
     }
     // Stream port input p is fed by stream input p: each stream is received on its own, at its
-    // own times, and nothing here brings two of them together.
-    if (!all_of_stream(mappings, port_index)) {
+    // own times, and nothing here brings two of them together. The port holds the mirrors of its
+    // stream's redundant peer too (Milan v1.3 8.3.2.1.4), routed through stream p (it renders the pair).
+    if (!all_of_stream(mappings, port_index, redundant_peer_of(DESCRIPTOR_STREAM_INPUT, port_index))) {
         return atdecc::AEM_STATUS_BAD_ARGUMENTS;
     }
     follow_input_mappings(port_index, mappings);

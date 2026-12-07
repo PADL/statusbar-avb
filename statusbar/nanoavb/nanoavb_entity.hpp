@@ -1199,6 +1199,22 @@ class AemCommandHandler
         -> uint8_t;
     /// add_mappings() for one mapping.
     [[nodiscard]] auto add_mapping(uint16_t port_index, PortModel const& port, DynamicAudioMapping const& mapping) -> uint8_t;
+    /// The mapping related to @p mapping on a port of @p port_type: the same channels, of its stream's
+    /// redundant peer (Milan v1.3 8.3.2.1.4); nullopt when the stream has none.
+    [[nodiscard]] auto pair_mirror(uint16_t port_type, DynamicAudioMapping const& mapping) const
+        -> std::optional<DynamicAudioMapping>;
+    /// Whether @p a and @p b on a port of @p port_type map one channel twice: the same channel mapped
+    /// otherwise, a mapping and its pair mirror apart.
+    [[nodiscard]] auto mappings_conflict(uint16_t port_type, DynamicAudioMapping const& a, DynamicAudioMapping const& b) const
+        -> bool;
+    /// Notify the pair mirrors of @p listed, which an ADD (@p add) or REMOVE on port (@p port_type,
+    /// @p port_index) changed with them (Milan v1.3 8.3.2.3.6, 8.3.2.3.7), framed as the same command,
+    /// after the response and to every controller, the requester included: it did not list them.
+    void notify_pair_mirrors(bool add, uint16_t port_type, uint16_t port_index, std::span<DynamicAudioMapping const> listed);
+    /// Hold @p mirrors, changed by @p command on port (@p port_type, @p port_index), to notify after the response.
+    void hold_pair_mirrors(uint16_t command, uint16_t port_type, uint16_t port_index, std::span<DynamicAudioMapping const> mirrors);
+    /// The notification hold_pair_mirrors() holds, sent.
+    void emit_pair_mirrors();
     /// @p current without @p listed (each checked against the model, one not held ignored) in the
     /// store's next(), or the status to refuse with.
     [[nodiscard]] auto remove_mappings(
@@ -1832,6 +1848,10 @@ class AemCommandHandler
     // The entity re-times its streams with their unit (set_streams_follow_unit_rate).
     bool streams_follow_unit_rate_{false};
     RedundantPeerFn redundant_peer_of_{};  ///< see set_redundant_peer_of
+    /// The pair mirrors a mappings command changed unlisted, told after its response (notify_pair_mirrors).
+    std::array<uint8_t, MAX_AEM_RESPONSE_SIZE> mirrors_body_{};
+    size_t mirrors_size_{0};
+    uint16_t mirrors_command_{0};
 };
 
 }  // namespace statusbar::nanoavb

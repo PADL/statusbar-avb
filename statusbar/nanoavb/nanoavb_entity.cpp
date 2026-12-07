@@ -1924,15 +1924,66 @@ auto AemCommandHandler::commit_mappings_command(
         out_buffer);
     if (changed) {
         notify_on_success(add ? AEM_COMMAND_ADD_AUDIO_MAPPINGS : AEM_COMMAND_REMOVE_AUDIO_MAPPINGS, r, out_buffer);
+        notify_pair_mirrors(
+            add,
+            port_type,
+            cmd.descriptor_index,
+            parse_mappings(command_data.subspan(AemAudioMappingsCommandHeader::LENGTH), cmd.number_of_mappings.get()));
     }
     return r;
+}
+
+void AemCommandHandler::notify_pair_mirrors(
+    bool const add, uint16_t const port_type, uint16_t const port_index, std::span<DynamicAudioMapping const> const listed)
+{
+    // The mirrors a controller did not list are a change it did not ask for: told as their own command.
+    CommandMappings mirrors{};
+    for (auto const& mapping : listed) {
+        auto const mirror = pair_mirror(port_type, mapping);
+        if (mirror && std::ranges::find(listed, *mirror) == listed.end() && std::ranges::find(mirrors, *mirror) == mirrors.end()) {
+            mirrors.push_back(*mirror);
+        }
+    }
+    if (!mirrors.empty()) {
+        hold_pair_mirrors(add ? AEM_COMMAND_ADD_AUDIO_MAPPINGS : AEM_COMMAND_REMOVE_AUDIO_MAPPINGS, port_type, port_index, mirrors);
+    }
+}
+
+void AemCommandHandler::hold_pair_mirrors(
+    uint16_t const command, uint16_t const port_type, uint16_t const port_index, std::span<DynamicAudioMapping const> const mirrors)
+{
+    span_store(
+        std::span{mirrors_body_},
+        AemAudioMappingsCommandHeader{
+            .descriptor_type = port_type,
+            .descriptor_index = port_index,
+            .number_of_mappings = static_cast<uint16_t>(mirrors.size())});
+    for (size_t k = 0; k < mirrors.size(); ++k) {
+        span_store(
+            std::span{mirrors_body_}.subspan(AemAudioMappingsCommandHeader::LENGTH + (k * AemAudioMapping::LENGTH)),
+            to_wire(mirrors[k]));
+    }
+    mirrors_size_ = AemAudioMappingsCommandHeader::LENGTH + (mirrors.size() * AemAudioMapping::LENGTH);
+    mirrors_command_ = command;
+    call_after_response([this] { emit_pair_mirrors(); });
+}
+
+void AemCommandHandler::emit_pair_mirrors()
+{
+    emit_unsolicited(mirrors_command_, std::span<uint8_t const>{mirrors_body_}.first(std::exchange(mirrors_size_, 0)));
 }
 
 auto AemCommandHandler::add_mappings(
     uint16_t const port_index, PortModel const& port, std::span<DynamicAudioMapping const> const mappings) -> uint8_t
 {
+    // Milan v1.3 8.3.2.3.6: a mapping of either stream of a redundant pair adds the same one of the other.
     for (auto const& mapping : mappings) {
-        if (auto const status = add_mapping(port_index, port, mapping); status != AEM_STATUS_SUCCESS) {
+        auto const mirror = pair_mirror(port.port_type, mapping);
+        auto status = add_mapping(port_index, port, mapping);
+        if (status == AEM_STATUS_SUCCESS && mirror.has_value()) {
+            status = add_mapping(port_index, port, *mirror);
+        }
+        if (status != AEM_STATUS_SUCCESS) {
             return status;
         }
     }
@@ -1948,12 +1999,32 @@ auto AemCommandHandler::add_mapping(uint16_t const port_index, PortModel const& 
     // Milan v1.3 Section 5.4.2.27: an input's cluster channel is fed from one stream channel, an
     // output's stream channel from one cluster channel; another, held or listed, is BAD_ARGUMENTS.
     auto& next = audio_maps_->next();
-    auto const* const existing =
-        std::ranges::find_if(next, [&](DynamicAudioMapping const& m) { return same_mapped_channel(port.port_type, m, mapping); });
-    if (existing != next.end()) {
-        return *existing == mapping ? AEM_STATUS_SUCCESS : AEM_STATUS_BAD_ARGUMENTS;
+    if (std::ranges::any_of(next, [&](DynamicAudioMapping const& m) { return mappings_conflict(port.port_type, m, mapping); })) {
+        return AEM_STATUS_BAD_ARGUMENTS;
+    }
+    if (std::ranges::find(next, mapping) != next.end()) {
+        return AEM_STATUS_SUCCESS;
     }
     return next.try_push_back(mapping) != nullptr ? AEM_STATUS_SUCCESS : AEM_STATUS_NO_RESOURCES;
+}
+
+auto AemCommandHandler::pair_mirror(uint16_t const port_type, DynamicAudioMapping const& mapping) const
+    -> std::optional<DynamicAudioMapping>
+{
+    uint16_t const stream_type = port_type == DESCRIPTOR_STREAM_PORT_INPUT ? DESCRIPTOR_STREAM_INPUT : DESCRIPTOR_STREAM_OUTPUT;
+    auto const peer = redundant_peer_of_ ? redundant_peer_of_(stream_type, mapping.stream_index) : std::nullopt;
+    if (!peer.has_value()) {
+        return std::nullopt;
+    }
+    auto mirror = mapping;
+    mirror.stream_index = *peer;
+    return mirror;
+}
+
+auto AemCommandHandler::mappings_conflict(
+    uint16_t const port_type, DynamicAudioMapping const& a, DynamicAudioMapping const& b) const -> bool
+{
+    return same_mapped_channel(port_type, a, b) && a != b && pair_mirror(port_type, a) != b;
 }
 
 auto AemCommandHandler::remove_mappings(
@@ -1969,10 +2040,12 @@ auto AemCommandHandler::remove_mappings(
             return status;
         }
     }
+    // Milan v1.3 8.3.2.3.7: the removal of a mapping of either stream of a pair removes the other's too.
     auto& next = audio_maps_->next();
     next.clear();
-    std::ranges::copy_if(current, std::back_inserter(next), [listed](DynamicAudioMapping const& m) {
-        return std::ranges::find(listed, m) == listed.end();
+    std::ranges::copy_if(current, std::back_inserter(next), [this, &port, listed](DynamicAudioMapping const& m) {
+        auto const mirror = pair_mirror(port.port_type, m);
+        return std::ranges::find(listed, m) == listed.end() && (!mirror || std::ranges::find(listed, *mirror) == listed.end());
     });
     return AEM_STATUS_SUCCESS;
 }

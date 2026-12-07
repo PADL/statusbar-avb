@@ -2279,6 +2279,44 @@ def test_json_stream_buffer_length():
     print("  [+] JSON stream buffer_length: OK")
 
 
+def test_static_maps_of_a_redundant_pair_are_mirrored():
+    """Milan v1.3 8.3.2.1.4: for each mapping of either stream of a redundant pair, a
+    related mapping of the other, with the same stream_channel, cluster_offset and
+    cluster_channel. Every shipped JSON model's AUDIO_MAPs."""
+    examples = Path(__file__).parent.parent.parent / "examples"
+    pairs_seen = 0
+    for path in sorted(examples.glob("*.json")):
+        entity = json.loads(path.read_text())["entity"]
+        configurations = entity.get("configurations") or [
+            entity.get("configuration", {})
+        ]
+        for config in configurations:
+            for streams_key, ports_key in (
+                ("streams_in", "input_ports"),
+                ("streams_out", "output_ports"),
+            ):
+                peers = {
+                    i: s["redundant_streams"]
+                    for i, s in enumerate(config.get(streams_key, []))
+                    if s.get("redundant_streams")
+                }
+                for unit in config.get("audio_units", []):
+                    for port in unit.get(ports_key, []):
+                        maps = {
+                            (m["stream"], m["stream_ch"], m["cluster"], m["cluster_ch"])
+                            for m in port.get("maps", [])
+                        }
+                        for stream, ch, cluster, cluster_ch in maps:
+                            for peer in peers.get(stream, []):
+                                pairs_seen += 1
+                                assert (peer, ch, cluster, cluster_ch) in maps, (
+                                    f"{path.stem}: {streams_key} {stream} channel {ch} "
+                                    f"has no mirror on stream {peer}"
+                                )
+    assert pairs_seen > 0
+    print("  [+] static maps of redundant pairs mirrored: OK")
+
+
 def test_json_stream_redundant_streams():
     """A stream's AVB_INTERFACE and redundant_streams are authored in JSON, land in its
     descriptor (IEEE 1722.1-2021 Table 7-8) and are written back."""
@@ -3381,6 +3419,7 @@ def main():
         test_json_symbols_to_blob,
         test_json_pull_rates,
         test_json_stream_buffer_length,
+        test_static_maps_of_a_redundant_pair_are_mirrored,
         test_json_stream_redundant_streams,
         test_json_stream_format_up_to,
         test_json_localized_dict,
