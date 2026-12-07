@@ -72,7 +72,9 @@ struct AvbEntityStereoIOConfig
     uint32_t link_mbps{0};
     uint32_t mtu{0};
 
-    /// Destination multicast MAC address for talker stream (no MAAP)
+    /// Destination multicast MAC address for the talker stream under
+    /// stream_address_mode "static"; under "maap" it stands only until MAAP
+    /// has defended an address.
     ieee::Eui48 talker_dest_mac{0x71, 0xB3, 0xD5, 0xED, 0xCF, 0x00};
 
     /// Where the talker's destination address comes from. Empty (the default)

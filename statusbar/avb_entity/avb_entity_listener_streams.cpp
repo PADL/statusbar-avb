@@ -107,14 +107,73 @@ struct AafDelivery
 /// that fits the receive buffer can hold.
 constexpr std::array<float, 1024> SILENT_LANE{};
 
+/// One decoded channel to the slot's own consumer.
+void offer_to(ListenerStreamSlot& slot, uint8_t const ch, std::span<float const> samples, uint64_t const pts, uint64_t const period)
+{
+    if (slot.consume) {
+        slot.consume(ch, samples, pts, period);
+    }
+}
+
+/// Whether a pair's AVTPDU presented at @p at, lasting @p span, is one its primary renders: the first,
+/// or one at least half an AVTPDU after the last rendered. The other input's copy of an AVTPDU already
+/// rendered is not: the two networks' timestamps of one AVTPDU differ by far less than half of it.
+[[nodiscard]] auto take_newer(ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span) -> bool
+{
+    bool const newer = !primary.pair_last_pts || at >= *primary.pair_last_pts + (span / 2);
+    if (newer) {
+        primary.pair_last_pts = at;
+    }
+    return newer;
+}
+
+/// One decoded channel of @p slot, a leg of a pair, to its @p primary's consumer when it is newer than the
+/// last the pair rendered, its times moved onto the stream timeline.
+void offer_to_pair(
+    ListenerStreamSlot& slot,
+    ListenerStreamSlot& primary,
+    uint8_t const ch,
+    std::span<float const> samples,
+    uint64_t const pts,
+    uint64_t const period)
+{
+    int64_t const offset = slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0;
+    auto const at = pts - static_cast<uint64_t>(offset);
+    if (ch == 0) {
+        auto const span = avtp::Nanoseconds{static_cast<int64_t>(period * samples.size())};
+        // A leg whose interface is held is not asked: it must not move the pair's last presentation time.
+        slot.pair_accepting =
+            ListenerStreams::leg_usable(slot) && take_newer(primary, avtp::Nanoseconds{static_cast<int64_t>(at)}, span);
+    }
+    if (slot.pair_accepting) {
+        offer_to(primary, ch, samples, at, period);
+    }
+}
+
+/// One decoded channel to the slot's consumer. An input of a redundant pair (Milan v1.3 8.2.5, Annex
+/// D) on a usable interface also hands its pair's primary every AVTPDU newer than the last the pair
+/// rendered, its times moved onto the stream timeline: whichever network delivers an AVTPDU first is
+/// rendered, once, and a network that fails leaves the other's.
+void offer_audio(
+    ListenerStreamSlot& slot, uint8_t const ch, std::span<float const> samples, uint64_t const pts, uint64_t const period)
+{
+    auto* const primary = slot.pair_primary;
+    if (primary == nullptr || &slot != primary) {
+        offer_to(slot, ch, samples, pts, period);  // an input in no pair, or a secondary's own consumer
+    }
+    if (primary != nullptr) {
+        offer_to_pair(slot, *primary, ch, samples, pts, period);
+    }
+}
+
 /// The channels of the opened input that a stream of @p carried channels
 /// does not carry, to the slot's consumer as silence of the AVTPDU's length
 /// and time (ListenerStreams::set_stream_format).
 void offer_silent_channels(ListenerStreamSlot& slot, uint16_t const carried, AafDelivery const& delivery)
 {
     std::span<float const> const silence{SILENT_LANE.data(), std::min<size_t>(delivery.samples, SILENT_LANE.size())};
-    for (uint16_t ch = carried; slot.consume && !silence.empty() && ch < slot.spec.format.channels; ++ch) {
-        slot.consume(static_cast<uint8_t>(ch), silence, delivery.pts, delivery.period);
+    for (uint16_t ch = carried; !silence.empty() && ch < slot.spec.format.channels; ++ch) {
+        offer_audio(slot, static_cast<uint8_t>(ch), silence, delivery.pts, delivery.period);
     }
 }
 
@@ -134,9 +193,7 @@ void decode_aaf_as_it_is(
         static_cast<uint64_t>(gptp_now_ns),
         [&delivery, &slot](uint8_t ch, std::span<float> s, uint64_t pts, uint64_t period) {
             delivery = AafDelivery{.samples = s.size(), .pts = pts, .period = period};
-            if (slot.consume) {
-                slot.consume(ch, s, pts, period);
-            }
+            offer_audio(slot, ch, s, pts, period);
         });
     offer_silent_channels(slot, ctx.channel_count, delivery);
 }
@@ -156,9 +213,9 @@ struct RoutedLanes
     void offer_all(uint64_t const pts_ns, uint64_t const period) const
     {
         std::span<float const> const silence{SILENT_LANE.data(), std::min<size_t>(samples, SILENT_LANE.size())};
-        for (uint16_t k = 0; slot.consume && k < slot.spec.format.channels && k < sources.size(); ++k) {
+        for (uint16_t k = 0; k < slot.spec.format.channels && k < sources.size(); ++k) {
             bool const fed = sources[k] < carried && sources[k] < lanes.size();
-            slot.consume(static_cast<uint8_t>(k), fed ? lanes[sources[k]] : silence, pts_ns, period);
+            offer_audio(slot, static_cast<uint8_t>(k), fed ? lanes[sources[k]] : silence, pts_ns, period);
         }
     }
 
@@ -337,6 +394,47 @@ auto ListenerStreams::open_stream(StreamSpec const& spec) -> Status
     return success();
 }
 
+void ListenerStreams::bind_interface_state(ListenerStreamSlot& slot) noexcept
+{
+    size_t const avb_interface = std::min<size_t>(slot.spec.avb_interface_index, interface_time_offset_ns_.size() - 1U);
+    slot.time_offset_ns = &interface_time_offset_ns_.at(avb_interface);
+    slot.interface_held = &interface_held_.at(avb_interface);
+    slot.connection.avb_interface = slot.spec.avb_interface_index;
+}
+
+void ListenerStreams::link_pair(ListenerStreamSlot& slot)
+{
+    bind_interface_state(slot);
+    auto* const peer = slot.spec.redundant_peer ? slot_for(*slot.spec.redundant_peer) : nullptr;
+    if (peer != nullptr) {
+        join_pair(slot, *peer);
+    }
+}
+
+void ListenerStreams::join_pair(ListenerStreamSlot& slot, ListenerStreamSlot& peer) noexcept
+{
+    // The primary is the input on AVB_INTERFACE 0 (Milan v1.3 8.2.4).
+    auto* const primary = peer.spec.avb_interface_index == 0 ? &peer : &slot;
+    slot.pair_primary = primary;
+    peer.pair_primary = primary;
+    slot.pair_peer = &peer;
+    peer.pair_peer = &slot;
+}
+
+void ListenerStreams::set_interface_usable(uint16_t const avb_interface, bool const usable) noexcept
+{
+    if (avb_interface < interface_held_.size()) {
+        interface_held_.at(avb_interface).store(!usable, std::memory_order_release);
+    }
+}
+
+void ListenerStreams::set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
+{
+    if (avb_interface < interface_time_offset_ns_.size()) {
+        interface_time_offset_ns_.at(avb_interface).store(offset_ns, std::memory_order_release);
+    }
+}
+
 void ListenerStreams::make_aaf_context(ListenerStreamSlot& slot, StreamFormatFields const& format)
 {
     auto const rate = avtp::aaf_sample_rate_from_hz(format.sample_rate_hz);
@@ -453,10 +551,10 @@ void ListenerStreams::offer_aaf_to_sink_as_it_is(ListenerStreamSlot const& slot,
 void ListenerStreams::begin_slot(ListenerStreamSlot& slot, StreamSpec const& spec)
 {
     slot.spec = spec;
-    slot.connection.avb_interface = spec.avb_interface_index;
     slot.counters.margin_histogram.configure(margin_histogram_config_);
     slot.kind.store(spec.format.kind, std::memory_order_relaxed);
     bind_pending_consume(slot);
+    link_pair(slot);
     notify_input_changed(slot);  // open: the hook learns the input and the format in force
 }
 
@@ -727,8 +825,9 @@ auto ListenerStreams::attach_rx(
     ports_.at(avb_interface) = &port;
     // The reactor owns a tick on neither clock: its adapter reads the RX clock
     // once per pass and stamps with the last media wake's gPTP time.
-    auto rx = std::make_unique<StreamRxHandler>(
-        port, static_groups, [this] { (void)drain_rx(realtime::GptpClock0::from_ns(current_gptp_ns()), net::rx_clock_now()); });
+    auto rx = std::make_unique<StreamRxHandler>(port, static_groups, [this, avb_interface] {
+        (void)drain_port(avb_interface, realtime::GptpClock0::from_ns(current_gptp_ns()), net::rx_clock_now());
+    });
     if (keep_handler || port.single_threaded()) {  // a single-threaded port's RX is its host's to drain
         return success(std::unique_ptr<net::Pollable>{std::move(rx)});
     }
@@ -763,7 +862,7 @@ void ListenerStreams::release_connections(sm::TimePoint const now)
     }
 }
 
-auto ListenerStreams::take_rx_frame(net::RxTimePoint const rx_now) -> std::optional<size_t>
+auto ListenerStreams::take_rx_frame(StreamPort& port, net::RxTimePoint const rx_now) -> std::optional<size_t>
 {
     StreamPort::Guard const guard{port};
     auto rx = port.port().rx_start(rx_now);
@@ -818,47 +917,54 @@ auto ListenerStreams::drain_port(
     // per-cycle budget of frames between begin_cycle() and end_cycle(), and
     // without the begin the budget is never reset: the first 32 frames
     // arrive and nothing after them.
-    begin_port_cycle();
-    size_t const drained = drain_frames(realtime::GptpClock0::to_ns(gptp_now), rx_now);
-    end_port_cycle();
+    begin_port_cycle(*port);
+    // gptp_now is interface 0's gPTP time: less interface 0's offset it is the stream timeline's, which
+    // is what each frame is told (on_stream_rx_frame).
+    size_t const drained = drain_frames(*port, realtime::GptpClock0::to_ns(gptp_now) - interface_time_offset(0), rx_now);
+    end_port_cycle(*port);
     return drained;
 }
 
-auto ListenerStreams::drain_frames(int64_t const gptp_now_ns, net::RxTimePoint const rx_now) -> size_t
+auto ListenerStreams::port_of(uint16_t const avb_interface) const noexcept -> StreamPort*
+{
+    return avb_interface < ports_.size() ? ports_.at(avb_interface) : nullptr;
+}
+
+auto ListenerStreams::drain_frames(StreamPort& port, int64_t const gptp_now_ns, net::RxTimePoint const rx_now) -> size_t
 {
     size_t drained = 0;
-    while (drained < MAX_DRAIN_PER_CALL && receive_one(gptp_now_ns, rx_now)) {
+    while (drained < MAX_DRAIN_PER_CALL && receive_one(port, gptp_now_ns, rx_now)) {
         ++drained;
     }
     return drained;
 }
 
-auto ListenerStreams::receive_one(int64_t const gptp_now_ns, net::RxTimePoint const rx_now) -> bool
+auto ListenerStreams::receive_one(StreamPort& port, int64_t const gptp_now_ns, net::RxTimePoint const rx_now) -> bool
 {
-    if (!port_->serialized()) {
-        return receive_in_place(gptp_now_ns, rx_now);
+    if (!port.serialized()) {
+        return receive_in_place(port, gptp_now_ns, rx_now);
     }
-    auto const length = take_rx_frame(rx_now);
+    auto const length = take_rx_frame(port, rx_now);
     if (length && *length != 0) {  // a frame that is not AVTP goes, and the drain goes on
         on_stream_rx_frame({rx_buf_.data(), *length}, gptp_now_ns);
     }
     return length.has_value();
 }
 
-auto ListenerStreams::receive_in_place(int64_t const gptp_now_ns, net::RxTimePoint const rx_now) -> bool
+auto ListenerStreams::receive_in_place(StreamPort& port, int64_t const gptp_now_ns, net::RxTimePoint const rx_now) -> bool
 {
-    auto rx = port_->port().rx_start(rx_now);
+    auto rx = port.port().rx_start(rx_now);
     if (!rx || !rx->has_value()) {
         return false;
     }
     if (auto const avtpdu = avtpdu_of((*rx)->buffer); !avtpdu.empty()) {
         on_stream_rx_frame(avtpdu, gptp_now_ns);
     }
-    (void)port_->port().rx_release((*rx)->handle);
+    (void)port.port().rx_release((*rx)->handle);
     return true;
 }
 
-void ListenerStreams::begin_port_cycle()
+void ListenerStreams::begin_port_cycle(StreamPort& port)
 {
     StreamPort::Guard const guard{port};
     port.port().begin_cycle();
@@ -867,19 +973,27 @@ void ListenerStreams::begin_port_cycle()
 void ListenerStreams::end_port_cycle(StreamPort& port)
 {
     // The ring backends refill their receive ring here; rawnet has nothing to do.
-    StreamPort::Guard const guard{*port_};
-    (void)port_->end_cycle();  // and a counter reset asked for (StreamPort::reset_counters)
+    StreamPort::Guard const guard{port};
+    (void)port.end_cycle();  // and a counter reset asked for (StreamPort::reset_counters)
 }
 
 void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns)
 {
     auto const kind = subtype_kind(frame);
-    // Every input connected to the frame's stream receives it: several may share one talker stream.
+    // Every input connected to the frame's stream receives it: several may share one talker stream. The
+    // frame's timestamps are on its own AVB interface's gPTP time, and so is everything they are read
+    // against: the "now" a 32-bit avtp_timestamp is widened around, the LATE and EARLY bounds, and the
+    // receive time its own consumers are handed. Two networks' grandmasters stand any distance apart.
     for (auto& slot : slots_) {
         if (rx_slot_matches(slot, frame)) {
-            receive_into(slot, kind, frame, gptp_now_ns);
+            receive_into(slot, kind, frame, gptp_now_ns + time_offset_of(slot).count());
         }
     }
+}
+
+auto ListenerStreams::time_offset_of(ListenerStreamSlot const& slot) noexcept -> avtp::Nanoseconds
+{
+    return avtp::Nanoseconds{slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0};
 }
 
 void ListenerStreams::receive_into(
@@ -1016,9 +1130,7 @@ auto ListenerStreams::decode_am824(
             [&samples, &pts_first, &slot](uint8_t ch, std::span<float> s, uint64_t pts, uint64_t period) {
                 samples = s.size();
                 pts_first = pts;
-                if (slot.consume) {
-                    slot.consume(ch, s, pts, period);
-                }
+                offer_audio(slot, ch, s, pts, period);
             });
     }
     if (timed_sink_ != nullptr && samples != 0) {
@@ -1214,16 +1326,104 @@ void ListenerStreams::deliver_crf_timestamps(
     if (!slot.crf) {
         return;  // no CRF input: the dispatcher sends none here, and a direct caller gets nothing
     }
-    uint32_t const source = crf_source_for(slot, pdu);
-    slot.crf->process_packet(pdu, timestamp_data, [&slot, gptp_now_ns, mr = pdu.mr(), source](uint64_t ts_ns, uint16_t index) {
+    // Uncertain timestamps (tu, and the free-wheel time after) reach no consumer: recovery holds its rate.
+    auto const now = avtp::Nanoseconds{gptp_now_ns};
+    bool const trusted = timestamps_trusted(slot, pdu.tu(), now);
+    if (!trusted) {
+        hold_recovery(slot, now);
+    }
+    hand_on_crf_timestamps(slot, pdu, timestamp_data, gptp_now_ns, trusted);
+}
+
+void ListenerStreams::hand_on_crf_timestamps(
+    ListenerStreamSlot& slot,
+    avtp::CrfPdu const& pdu,
+    std::span<uint8_t const> const timestamp_data,
+    int64_t const gptp_now_ns,
+    bool const trusted)
+{
+    // A pair's primary hands its timestamps on as the pair's alone; any other input to its own consumer.
+    auto const own = trusted && slot.pair_primary != &slot ? std::optional{crf_source_for(slot, pdu)} : std::nullopt;
+    auto const pair = trusted ? pair_crf_delivery(slot, pdu, timestamp_data) : PairCrfDelivery{};
+    slot.crf->process_packet(pdu, timestamp_data, [&slot, own, &pair, gptp_now_ns, mr = pdu.mr()](uint64_t ts_ns, uint16_t index) {
         // Each (CRF timestamp, local receive time) pair feeds media-clock
         // recovery via the registered consumer, with the PDU's mr and source.
-        if (slot.on_crf) {
-            slot.on_crf(ts_ns, index, gptp_now_ns, mr, source);
+        if (own && slot.on_crf) {
+            slot.on_crf(ts_ns, index, gptp_now_ns, mr, *own);
+        }
+        if (pair.fn != nullptr) {
+            // The pair's consumer is on interface 0's timeline: the timestamp and the receive time both.
+            (*pair.fn)(
+                static_cast<uint64_t>(static_cast<int64_t>(ts_ns) - pair.offset_ns),
+                index,
+                gptp_now_ns - pair.offset_ns,
+                mr,
+                pair.source);
         }
     });
     slot.rx_packets.add(1);
     slot.rx_samples.add(slot.crf->last_timestamp_count);
+}
+
+namespace {
+
+/// The time one CRF AVTPDU of @p format spans: its timestamps' events.
+[[nodiscard]] auto crf_pdu_span(StreamFormatFields const& format) noexcept -> avtp::Nanoseconds
+{
+    int64_t const events = int64_t{format.crf_timestamps_per_pdu} * format.crf_timestamp_interval;
+    return avtp::Nanoseconds{format.crf_base_frequency_hz != 0 ? events * 1'000'000'000 / format.crf_base_frequency_hz : 0};
+}
+
+/// A CRF pair's AVTPDU taken, its first timestamp @p at, spanning @p span, mr @p mr: one that toggles mr, or
+/// comes after a gap neither network filled, is a disruption of the pair's clock, counted on its primary.
+void count_pair_disruption(ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span, bool const mr)
+{
+    auto const last = primary.pair_last_pts;
+    bool const gap = last && at > *last + span + (span / 2);
+    bool const toggled = primary.pair_last_mr && *primary.pair_last_mr != mr;
+    if (gap || toggled) {
+        primary.pair_crf_events.fetch_add(1, std::memory_order_release);
+    }
+}
+
+/// Whether a CRF pair takes an AVTPDU whose first timestamp is @p at, spanning @p span, mr @p mr: the first,
+/// or one at least half an AVTPDU after the last taken (take_newer).
+[[nodiscard]] auto take_newer_crf(
+    ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span, bool const mr) -> bool
+{
+    auto const last = primary.pair_last_pts;
+    if (last && at < *last + (span / 2)) {
+        return false;
+    }
+    count_pair_disruption(primary, at, span, mr);
+    primary.pair_last_pts = at;
+    primary.pair_last_mr = mr;
+    return true;
+}
+
+/// The first timestamp of a CRF AVTPDU's @p timestamp_data (at least one).
+[[nodiscard]] auto first_crf_timestamp(std::span<uint8_t const> const timestamp_data) -> int64_t
+{
+    ieee::octlet_t first{};
+    span_load(first, timestamp_data.first(avtp::CrfPdu::TIMESTAMP_SIZE));
+    return static_cast<int64_t>(first.get());
+}
+
+}  // namespace
+
+auto ListenerStreams::pair_crf_delivery(
+    ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> const timestamp_data) noexcept -> PairCrfDelivery
+{
+    auto* const primary = slot.pair_primary;
+    if (primary == nullptr || timestamp_data.size() < avtp::CrfPdu::TIMESTAMP_SIZE || !leg_usable(slot)) {
+        return {};  // no pair, no timestamp, or an interface held out of the pairs (set_interface_usable)
+    }
+    int64_t const offset_ns = slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0;
+    avtp::Nanoseconds const at{first_crf_timestamp(timestamp_data) - offset_ns};
+    if (!take_newer_crf(*primary, at, crf_pdu_span(slot.spec.format), pdu.mr()) || !primary->on_crf) {
+        return {};
+    }
+    return {.fn = &primary->on_crf, .source = source_for(*primary, primary->rx_stream_id.load()), .offset_ns = offset_ns};
 }
 
 auto ListenerStreams::crf_media_clock_events(uint16_t const stream_index) const noexcept -> std::optional<uint32_t>
@@ -1231,6 +1431,10 @@ auto ListenerStreams::crf_media_clock_events(uint16_t const stream_index) const 
     auto const* const slot = slot_for(stream_index);
     if (slot == nullptr || !slot->crf) {
         return std::nullopt;
+    }
+    // A pair's clock is disrupted only when the AVTPDUs it takes, from either network, say so.
+    if (slot->pair_primary == slot) {
+        return slot->pair_crf_events.load(std::memory_order_acquire) + slot->stream_changes.load(std::memory_order_acquire);
     }
     auto const& c = slot->counters;
     return c.media_reset.load(std::memory_order_relaxed) + c.stream_interrupted.load(std::memory_order_relaxed) +
@@ -1245,6 +1449,14 @@ auto ListenerStreams::crf_source_for(ListenerStreamSlot& slot, avtp::CrfPdu cons
 void ListenerStreams::deliver_media_timestamp(
     ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, int64_t const gptp_now_ns, uint32_t const anchors_before)
 {
+    // An AVTPDU with tu set, and each one for the free-wheel time after, gives recovery no timestamp: it
+    // holds its rate (Milan v1.3 4.4.2.3). An AM824 input's consumer is its own, in a pair too.
+    if (!timestamps_trusted(slot, pdu.stream_header.tu(), avtp::Nanoseconds{gptp_now_ns})) {
+        if (slot.on_timestamp_hold) {
+            slot.on_timestamp_hold();
+        }
+        return;
+    }
     auto const& ctx = *slot.am824;
     if (!slot.on_media_timestamp || ctx.timestamp_updates == anchors_before) {
         return;
@@ -1549,7 +1761,7 @@ auto ListenerStreams::attach_ready(
     // registered. Until then (e.g. a fast-connect racing the talker's boot)
     // the handler waits with nothing declared and declares Ready when it
     // appears; a registered Talker Failed gets Asking Failed.
-    auto const result = components_.msrp_handler.listener_attach(to_stream_id(stream_id), now, only);
+    auto const result = components_.msrp(avb_interface).listener_attach(to_stream_id(stream_id), now, only);
     return result.has_value() && *result == nanoavb::ListenerReservationState::Ready;
 }
 

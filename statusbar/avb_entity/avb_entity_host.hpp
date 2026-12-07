@@ -256,8 +256,8 @@ class AvbEntityHost
     /// The clock identity AVB_INTERFACE 0 reports, once known.
     [[nodiscard]] auto own_clock_identity() const noexcept -> std::optional<ieee::Eui64> const& { return own_clock_identity_; }
 
-    // --- State queries ---------------------------------------------------------
-    [[nodiscard]] auto is_ready() const noexcept -> bool;
+    // --- State queries (of AVB interface @p avb_interface, 0 by default) -------
+    [[nodiscard]] auto is_ready(uint16_t avb_interface = 0) const noexcept -> bool;
     /// SRP and streaming are up: Ready, or Degraded, where a lost grandmaster
     /// leaves the streams held over (Milan v1.3 Annex B.1) and stops nothing.
     /// A talker that moves VLAN or re-defends its addresses there advertises
@@ -306,7 +306,7 @@ class AvbEntityHost
     /// The local ATDECC port while the control plane is up, or nullptr.
     [[nodiscard]] auto local_atdecc_port() noexcept -> nanoavb::AtdeccLocalPort*
     {
-        return net_handlers_ != nullptr ? net_handlers_->local_port() : nullptr;
+        return net_handlers() != nullptr ? net_handlers()->local_port() : nullptr;
     }
 
     /// Called after any Milan sink's binding parameters changed (a bind, an
@@ -458,9 +458,12 @@ class AvbEntityHost
     /// for an interface the model lacks. Reactor thread.
     [[nodiscard]] auto as_path(uint16_t index, nanoavb::AsPath& path) const -> bool;
 
-    /// Propagation delay (ns) to report in the observed (non-mirrored) state
-    /// (e.g. the gPTP port's neighborPropDelay); a change is notified (Clause 7.4.40).
-    void set_propagation_delay_ns(uint32_t ns);
+    /// The propagation delay (ns) AVB interface @p avb_interface reports in the observed (non-mirrored)
+    /// state, for an owner that measures it itself (the gPTP port's neighborPropDelay); it stands before
+    /// the one the interface's ptp4l tells (follow_ptp4l_grandmaster with a port_interface). Controllers
+    /// are notified when it has moved LINK_DELAY_NOTIFY_NS or more from what they last heard (Milan v1.3
+    /// Table 5.20). Reactor thread.
+    void set_propagation_delay_ns(uint32_t ns, uint16_t avb_interface = 0);
     /// The gPTP stack's asCapable for this port (IEEE 802.1AS-2020 Clause 10.2.5.1): GET_AVB_INFO's
     /// AS_CAPABLE (IEEE 1722.1-2021 Clause 7.4.40.2) follows it, not the entity's gPTP lock; nullopt
     /// returns to the entity's own state. Never while the link is down. Reactor thread.
@@ -553,6 +556,8 @@ class AvbEntityHost
     void follow_link(uint16_t avb_interface, Ptp4lLink const& now);
     /// The link GET_AVB_INFO reports for AVB interface @p i: its ptp4l's, the delay an owner told before it.
     [[nodiscard]] auto reported_link(uint16_t i) const noexcept -> Ptp4lLink;
+    /// Whether AVB interface @p i is asCapable, its ptp4l's @p link given (GET_AVB_INFO).
+    [[nodiscard]] auto as_capable(uint16_t i, Ptp4lLink const& link) const -> bool;
     void apply_interface_runtime();
     /// AVB_INTERFACE @p index's runtime fields: the NIC's identity from @p mac, the gPTP fields
     /// from a mirrored device's descriptor when there is one.
@@ -601,7 +606,7 @@ class AvbEntityHost
     void wire_net_handlers(net::MessageReactor& reactor);
     void join_reactor(net::MessageReactor& reactor);
     /// The net handlers' loggers: the local ATDECC socket's, the ATDECC handler's and MSRP's.
-    void set_net_loggers();
+    void set_net_loggers(uint16_t i);
     /// The IEEE 1722.1 and the Milan halves of enable_listener_binding_persistence().
     void enable_fast_connect_persistence();
     void enable_milan_binding_persistence();
@@ -668,6 +673,8 @@ class AvbEntityHost
 
     statusbar::sg14::inplace_function<void(TimePoint), 64> advertise_streams_{};
     statusbar::sg14::inplace_function<void(TimePoint), 64> withdraw_streams_{};
+    InterfaceStreamsFn advertise_streams_on_{};
+    InterfaceStreamsFn withdraw_streams_on_{};
     statusbar::sg14::inplace_function<void(nanoavb::StreamId const&, bool, TimePoint), 64> on_listener_ready_{};
     statusbar::sg14::inplace_function<void(GrandmasterTransition), 32> on_grandmaster_transition_{};
 
@@ -702,16 +709,19 @@ class AvbEntityHost
     bool grandmaster_from_parent_{false};                 ///< notify_parent_grandmaster has been told
     bool parent_names_none_{false};  ///< notify_parent_grandmaster_loss, until the next notify_parent_grandmaster
     bool own_grandmaster_{false};    ///< this entity is the grandmaster in force (own_grandmaster_in_force)
-    bool propagation_delay_override_{false};
-    uint32_t propagation_delay_override_ns_{0};
+    /// Each AVB interface's propagation delay as set_propagation_delay_ns() told it.
+    std::array<std::optional<uint32_t>, nanoavb::MAX_AVB_INTERFACES> propagation_delay_told_ns_{};
     std::optional<bool> port_as_capable_{};                   ///< see notify_port_as_capable
     std::string listener_bindings_path_{};                    ///< see enable_listener_binding_persistence
     nanoavb::AtdeccLocalPort::Config local_atdecc_socket_{};  ///< see set_local_atdecc_socket
     statusbar::sg14::inplace_function<void(), 64> on_milan_bindings_changed_{};
     bool running_{false};
 
+    // Each of AVB interface @p i:
     /// The ADP advertiser told the link is up: it advertises after TMR_DELAY (Milan v1.2 Section 5.6.3.5.3).
-    void start_adp(TimePoint time);
+    void start_adp(uint16_t i, TimePoint time);
+    /// start_adp() on a Link Up: held for the talker addresses when hold_adp() asked for it.
+    void start_adp_under_hold(uint16_t i, TimePoint time);
     /// At Down: ADP pauses when the link went down, and stops (ENTITY_DEPARTING) when it is up (stop_all).
     void leave_adp(uint16_t i, TimePoint time);
     /// At Down: the gPTP, MVRP and MSRP state machines start again from the beginning.
