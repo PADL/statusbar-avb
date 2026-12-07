@@ -87,7 +87,7 @@ void ListenerStreams::link_pair(ListenerStreamSlot& slot)
 
 void ListenerStreams::set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
 {
-    if (avb_interface > 0 && avb_interface < interface_time_offset_ns_.size()) {
+    if (avb_interface < interface_time_offset_ns_.size()) {
         interface_time_offset_ns_.at(avb_interface).store(offset_ns, std::memory_order_release);
     }
 }
@@ -518,7 +518,9 @@ auto ListenerStreams::drain_port(
     // without the begin the budget is never reset: the first 32 frames
     // arrive and nothing after them.
     begin_port_cycle(*port);
-    size_t const drained = drain_frames(*port, gptp_now.time_since_epoch(), rx_now);
+    // gptp_now is interface 0's gPTP time: less interface 0's offset it is the stream timeline's, which
+    // is what each frame is told (on_stream_rx_frame).
+    size_t const drained = drain_frames(*port, gptp_now.time_since_epoch() - avtp::Nanoseconds{interface_time_offset(0)}, rx_now);
     end_port_cycle(*port);
     return drained;
 }
@@ -866,7 +868,8 @@ void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, avtp::N
     }
     // The frame's timestamps are on its own AVB interface's gPTP time, and so is everything they are
     // read against: the "now" a 32-bit avtp_timestamp is widened around, the LATE and EARLY bounds, and
-    // the receive time its own consumers are handed. Two networks' grandmasters stand any distance apart.
+    // the receive time its own consumers are handed. Two networks' grandmasters stand any distance apart,
+    // and each interface's time is the stream timeline's plus its offset, interface 0's included.
     receive_frame(*slot, frame, now + time_offset_of(*slot));
 }
 

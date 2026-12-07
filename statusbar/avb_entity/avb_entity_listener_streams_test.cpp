@@ -748,9 +748,9 @@ TEST(listener_two_interfaces, a_redundant_pair_renders_each_avtpdu_once_from_whi
     EXPECT_EQ(channels, 3 * 8);  // every channel of each AVTPDU rendered, once
     EXPECT_EQ(secondary_own, 3);
 
-    ls.set_interface_time_offset(0, 5'000);  // interface 0's is the timeline itself: ignored
-    EXPECT_EQ(ls.interface_time_offset(0), 0);
-    ls.set_interface_time_offset(1, 3'000);  // interface 1's gPTP time is 3 us ahead of interface 0's
+    EXPECT_EQ(ls.interface_time_offset(0), 0);  // interface 0's gPTP time is the timeline until told otherwise
+    ls.set_interface_time_offset(nanoavb::MAX_AVB_INTERFACES, 5'000);  // no such interface: nothing
+    ls.set_interface_time_offset(1, 3'000);                            // interface 1's gPTP time is 3 us ahead of interface 0's
     ls.on_stream_rx_frame(secondary_talker.packet(at(3) + avtp::Nanoseconds{3'000}), NOW + (PACKET * 3));
     EXPECT_TRUE(rendered.size() == 4 && rendered.back() == at(3));
 
@@ -770,6 +770,68 @@ TEST(listener_two_interfaces, a_redundant_pair_renders_each_avtpdu_once_from_whi
     EXPECT_TRUE(rendered.size() == 6 && rendered.back() == at(5));
     EXPECT_EQ(secondary_counters.late_timestamp.load(), late);
     EXPECT_EQ(secondary_counters.early_timestamp.load(), early);
+
+    // The primary network's grandmaster steps 5 s ahead. An owner that keeps the timeline tells interface
+    // 0's offset the step and leaves interface 1's: the pair carries on from either leg with nothing moved,
+    // the primary's stepped timestamps taken back onto the timeline and read neither late nor early.
+    auto const& primary_counters = ls.slot_for(0)->counters;
+    uint32_t const primary_late = primary_counters.late_timestamp.load();
+    uint32_t const primary_early = primary_counters.early_timestamp.load();
+    constexpr avtp::Nanoseconds STEP{5'000'000'000};
+    ls.set_interface_time_offset(0, STEP.count());
+    EXPECT_EQ(ls.interface_time_offset(0), STEP.count());
+    ls.on_stream_rx_frame(secondary_talker.packet(at(6) + BEHIND), NOW + (PACKET * 6));
+    ls.on_stream_rx_frame(primary_talker.packet(at(6) + STEP), NOW + (PACKET * 6));  // the same AVTPDU: not rendered twice
+    ls.on_stream_rx_frame(primary_talker.packet(at(7) + STEP), NOW + (PACKET * 7));
+    EXPECT_TRUE(rendered.size() == 8 && rendered.at(6) == at(6) && rendered.back() == at(7));
+    EXPECT_EQ(primary_counters.late_timestamp.load(), primary_late);
+    EXPECT_EQ(primary_counters.early_timestamp.load(), primary_early);
+}
+
+// A drain is told interface 0's gPTP time (GptpClock0). With interface 0 ahead of the stream timeline by an
+// offset of its own, a frame from interface 1 is still read on interface 1's time: the timeline's plus
+// interface 1's offset, whatever interface 0's is.
+TEST(listener_two_interfaces, a_drain_reads_each_port_on_its_own_time_whatever_interface_0s_offset)
+{
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    StreamPort port0;
+    StreamPort port1;
+    EXPECT_TRUE(port0.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(port1.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 2}, .interface_index = 2}).has_value());
+    itc::StopToken stop{};
+    net::MessageReactor reactor{stop, []() noexcept -> int64_t { return 0; }, 5};
+    EXPECT_TRUE(ls.attach_rx(port0, {}, reactor, true, 0).has_value());
+    EXPECT_TRUE(ls.attach_rx(port1, {}, reactor, true, 1).has_value());
+    auto secondary = make_aaf_spec(1);
+    secondary.avb_interface_index = 1;
+    EXPECT_TRUE(ls.open_stream(secondary).has_value());
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    std::vector<avtp::Nanoseconds> heard{};
+    ls.set_consume_timed(1, [&heard](uint8_t const ch, std::span<float const>, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
+        if (ch == 0) {
+            heard.push_back(pts);
+        }
+    });
+
+    constexpr avtp::Nanoseconds TIMELINE{1'795'000'000'000'000'000};
+    constexpr avtp::Nanoseconds PRIMARY_AHEAD{20'000'000'000};
+    constexpr avtp::Nanoseconds SECONDARY_BEHIND{-30'000'000'000};
+    ls.set_interface_time_offset(0, PRIMARY_AHEAD.count());
+    ls.set_interface_time_offset(1, SECONDARY_BEHIND.count());
+    AafTalker talker{.stream_id = STREAM_2};
+    auto const presented = TIMELINE + SECONDARY_BEHIND + avtp::Nanoseconds{2'000'000};
+    auto const avtpdu = talker.packet(presented);
+    std::vector<uint8_t> wire(14, 0);  // destination, source, EtherType
+    span_store(std::span<uint8_t>{wire}.subspan(12, 2), ieee::doublet_t{0x22F0});
+    wire.insert(wire.end(), avtpdu.begin(), avtpdu.end());
+    EXPECT_TRUE(port1.test_port()->inject_rx(wire).has_value());
+    auto const interface_0_now = statusbar::realtime::GptpClock0::from_ns((TIMELINE + PRIMARY_AHEAD).count());
+    EXPECT_EQ(ls.drain_rx(interface_0_now, net::RxTimePoint{}), 1U);
+    EXPECT_TRUE(heard.size() == 1 && heard.back() == presented);
+    EXPECT_EQ(ls.slot_for(1)->counters.late_timestamp.load(), 0U);
+    EXPECT_EQ(ls.slot_for(1)->counters.early_timestamp.load(), 0U);
 }
 
 namespace {

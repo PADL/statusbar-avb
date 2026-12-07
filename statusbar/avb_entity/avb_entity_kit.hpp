@@ -458,9 +458,12 @@ class AvbEntityKit
     /// adopted, else the configured one.
     [[nodiscard]] auto current_vlan_id(uint16_t avb_interface = 0) const noexcept -> uint16_t;
     [[nodiscard]] auto talker() noexcept -> TalkerStreams& { return *talker_; }
-    /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds: to the talker, for the
-    /// timestamps of the streams it sends on that interface, and to the listener, for the presentation times
-    /// of the inputs there that a redundant pair renders. Any thread.
+    /// AVB interface @p avb_interface's gPTP time less the stream timeline's, in nanoseconds: to the talker,
+    /// for the timestamps of the streams it sends on that interface, and to the listener, for the frames it
+    /// reads there and the presentation times a redundant pair renders. The timeline is interface 0's gPTP
+    /// time while interface 0's offset is left at 0; an owner with a timeline of its own tells interface
+    /// 0's too, and holds the timeline through a step of the primary grandmaster by moving that offset
+    /// alone (ListenerStreams::set_interface_time_offset). Any thread.
     void set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
     {
         talker_->set_interface_time_offset(avb_interface, offset_ns);

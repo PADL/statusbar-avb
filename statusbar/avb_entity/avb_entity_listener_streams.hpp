@@ -96,8 +96,8 @@ struct ListenerStreamSlot
     /// of the pair once both are open: the input whose consumers render the pair's audio. Null for an
     /// input in no pair. RX thread.
     ListenerStreamSlot* pair_primary{nullptr};
-    /// Its AVB interface's gPTP time less interface 0's (ListenerStreams::set_interface_time_offset):
-    /// what moves its presentation times onto the primary's timeline.
+    /// Its AVB interface's gPTP time less the stream timeline's (ListenerStreams::set_interface_time_offset):
+    /// what moves its presentation times onto the timeline a pair is rendered on.
     std::atomic<int64_t> const* time_offset_ns{nullptr};
     /// Whether the AVTPDU being offered is one the pair renders: newer than the last the pair rendered,
     /// decided at its first channel. RX thread.
@@ -189,10 +189,17 @@ struct ListenerStreams
     /// (`other`), unknown rate, or more than MAX_ENTITY_STREAMS slots.
     auto open_stream(StreamSpec const& spec) -> Status;
 
-    /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds, of any size (two
-    /// networks' grandmasters need share no epoch). An input on that interface reads its frames against
-    /// interface 0's time plus it, and its presentation times are moved by it onto interface 0's timeline
-    /// when its pair's primary renders them. Interface 0's is 0; an index past the last is ignored. Any thread.
+    /// AVB interface @p avb_interface's gPTP time less the stream timeline's, in nanoseconds, of any size
+    /// (two networks' grandmasters need share no epoch). The timeline is the one time every redundant pair
+    /// is rendered on. An input on that interface reads its frames against the timeline's time plus the
+    /// offset, and its presentation times are moved by it onto the timeline when its pair's primary
+    /// renders them.
+    ///
+    /// Interface 0's offset is 0 until it is told, which makes interface 0's gPTP time the timeline. An
+    /// owner that keeps a timeline of its own tells every interface's offset from it, interface 0's too:
+    /// when the primary network's grandmaster steps, it moves interface 0's offset by the step and leaves
+    /// the others', and the pair carries on from the secondary with nothing moved. An index past the last
+    /// is ignored. Any thread.
     void set_interface_time_offset(uint16_t avb_interface, int64_t offset_ns) noexcept;
     [[nodiscard]] auto interface_time_offset(uint16_t const avb_interface) const noexcept -> int64_t
     {
@@ -316,14 +323,14 @@ struct ListenerStreams
     /// Decode one received AVTP stream frame: match it to the slot whose
     /// connected stream_id it carries (kind checked against the subtype),
     /// deserialize, update counters, and offer the accepted audio to the sink.
-    /// @p gptp_now_ns is the receive time on AVB interface 0's gPTP time, whichever interface the
-    /// frame came in on: an input on another interface has its interface's offset added
-    /// (set_interface_time_offset), and that is the time its deserialize anchor, its LATE/EARLY
-    /// classification and its own consumers are given. Reactor/RX thread.
+    /// @p gptp_now_ns is the receive time on the stream timeline (interface 0's gPTP time unless
+    /// interface 0 was told an offset: set_interface_time_offset), whichever interface the frame came
+    /// in on. The input's interface's offset is added, and that is the time its deserialize anchor,
+    /// its LATE/EARLY classification and its own consumers are given. Reactor/RX thread.
     void on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns);
 
     /// on_stream_rx_frame() told the receive time as avtp::Nanoseconds, a count
-    /// on interface 0's timeline that is never below zero.
+    /// on the stream timeline that is never below zero.
     void on_stream_rx_frame(std::span<uint8_t const> frame, avtp::Nanoseconds now);
 
     /// True if @p frame belongs to the stream currently connected to STREAM_INPUT
@@ -707,7 +714,7 @@ struct ListenerStreams
     /// attach_rx; used to drain, and to join/leave a remote talker's stream multicast group on
     /// connect/disconnect.
     std::array<StreamPort*, nanoavb::MAX_AVB_INTERFACES> ports_{};
-    /// Each AVB interface's gPTP time less interface 0's (set_interface_time_offset).
+    /// Each AVB interface's gPTP time less the stream timeline's (set_interface_time_offset).
     std::array<std::atomic<int64_t>, nanoavb::MAX_AVB_INTERFACES> interface_time_offset_ns_{};
     /// A newly opened input @p slot joins its redundant peer, when that is open, as a pair (Milan v1.3
     /// 8.2.5, Annex D): both inputs' AVTPDUs are rendered by the primary's consumers, each once.

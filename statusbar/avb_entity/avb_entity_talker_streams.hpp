@@ -457,13 +457,15 @@ struct TalkerStreams
         }
     }
     /// The shift of stream output @p stream_index, 0 for one never given any.
-    /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds (GptpOffsetTracker):
+    /// AVB interface @p avb_interface's gPTP time less the media clock's, in nanoseconds (GptpOffsetTracker):
     /// the timestamps of the streams on that interface carry it, presentation times and CRF events alike,
-    /// so that they are on that interface's gPTP time (Milan v1.3 8.3.4). Interface 0's is 0; an index
-    /// past the last is ignored. Any thread; the media thread reads it per AVTPDU.
+    /// so that they are on that interface's gPTP time (Milan v1.3 8.3.4). Interface 0's is 0 until it is
+    /// told, the media clock then being on interface 0's gPTP time; an owner whose media clock keeps a
+    /// timeline of its own tells interface 0's offset from it as well (ListenerStreams has the same). An
+    /// index past the last is ignored. Any thread; the media thread reads it per AVTPDU.
     void set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
     {
-        if (avb_interface > 0 && avb_interface < interface_time_offset_ns_.size()) {
+        if (avb_interface < interface_time_offset_ns_.size()) {
             interface_time_offset_ns_.at(avb_interface).store(offset_ns, std::memory_order_release);
         }
     }
@@ -629,7 +631,7 @@ struct TalkerStreams
     std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> stream_stopped_{};
     /// Each stream output's shift of its presentation times (set_presentation_shift), by stream index.
     std::array<std::atomic<int64_t>, MAX_ENTITY_STREAMS> presentation_shift_ns_{};
-    /// Each AVB interface's gPTP time less interface 0's (set_interface_time_offset).
+    /// Each AVB interface's gPTP time less the media clock's (set_interface_time_offset).
     std::array<std::atomic<int64_t>, nanoavb::MAX_AVB_INTERFACES> interface_time_offset_ns_{};
     /// Per-stream transmit counters, by STREAM_OUTPUT index (see tx_counters).
     std::array<TalkerTxCounters, MAX_ENTITY_STREAMS> tx_counters_{};

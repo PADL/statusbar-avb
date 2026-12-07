@@ -369,8 +369,8 @@ TEST(talker_streams, each_interface_has_its_port_and_a_flush_reaches_every_one)
 
     // Interface 1's gPTP time 7 us ahead of interface 0's: the stream on it carries that (Milan v1.3 8.3.4).
     talker.set_interface_time_offset(1, 7'000);
-    talker.set_interface_time_offset(0, 5'000);  // interface 0's is the media clock's own: ignored
-    EXPECT_EQ(talker.interface_time_offset(0), 0);
+    EXPECT_EQ(talker.interface_time_offset(0), 0);  // interface 0's gPTP time is the media clock's until told otherwise
+    talker.set_interface_time_offset(nanoavb::MAX_AVB_INTERFACES, 5'000);  // no such interface: nothing
     talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio);
     auto const moved = port1.test_port()->pop_tx();
     EXPECT_TRUE(moved.has_value());
@@ -384,6 +384,24 @@ TEST(talker_streams, each_interface_has_its_port_and_a_flush_reaches_every_one)
         EXPECT_EQ(ts(moved->frame) - ts(plain->frame), 7'000U);
     }
     talker.set_interface_time_offset(1, 0);
+
+    // An owner whose media clock keeps a timeline of its own tells interface 0's offset from it too: a
+    // stream on interface 0 then carries it, and the stream on interface 1 does not.
+    statusbar::avb_entity::StreamSpec primary = spec;
+    primary.index = 2;
+    primary.avb_interface_index = 0;
+    EXPECT_TRUE(talker.open_stream(primary, {}, {}).has_value());
+    auto const* const primary_slot = talker.slot_for(2);
+    EXPECT_TRUE(primary_slot != nullptr);
+    if (primary_slot != nullptr) {
+        auto const primary_before = talker.presentation_for(*primary_slot, 0);
+        auto const secondary_before = talker.presentation_for(*slot, 0);
+        talker.set_interface_time_offset(0, 5'000);
+        EXPECT_EQ(talker.interface_time_offset(0), 5'000);
+        EXPECT_TRUE(talker.presentation_for(*primary_slot, 0) - primary_before == statusbar::realtime::Nanoseconds{5'000});
+        EXPECT_TRUE(talker.presentation_for(*slot, 0) == secondary_before);
+        talker.set_interface_time_offset(0, 0);
+    }
 
     // Interface 1's network has its own Domain (Milan v1.3 8.3.5): its frames carry its VLAN tag, interface 0's
     // none of it.
