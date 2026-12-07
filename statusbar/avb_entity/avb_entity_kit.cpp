@@ -2397,7 +2397,7 @@ void AvbEntityKit::wire_aecp_queries()
         [this](uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
             if (descriptor_type == DESCRIPTOR_STREAM_OUTPUT) {
                 // Milan v1.3 Table 5.14 by observation interval; IEEE 1722.1's running counts otherwise.
-                return milan_profile() && is_talker_index(descriptor_index)
+                bool const filled = milan_profile() && is_talker_index(descriptor_index)
                     ? fill_interval_talker_stream_counters(
                           *talker_,
                           descriptor_index,
@@ -2406,6 +2406,10 @@ void AvbEntityKit::wire_aecp_queries()
                           valid,
                           counters)
                     : fill_talker_stream_counters(*talker_, descriptor_index, valid, counters);
+                if (filled && config_.stream_interrupted_counter) {
+                    mark_stream_interrupted(valid, counters);
+                }
+                return filled;
             }
             if (descriptor_type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
                 // Milan v1.3 Table 5.13 by observation interval; IEEE 1722.1's running counts otherwise.
