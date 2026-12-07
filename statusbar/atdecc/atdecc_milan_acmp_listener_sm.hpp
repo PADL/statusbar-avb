@@ -155,7 +155,7 @@ struct MilanListenerEnv
     /// The sequence_id of the next new PROBE_TX_COMMAND.
     uint16_t next_sequence_id{0};
 
-    /// Send a PROBE_TX_COMMAND to the talker.
+    /// Send a command to the talker: a PROBE_TX_COMMAND, or the DISCONNECT_TX_COMMAND of a sink that leaves it.
     statusbar::sg14::inplace_function<bool(AcmpCommandResponse const&), 64> tx_command{};
 
     /// Send a response to the controller.
@@ -204,6 +204,10 @@ struct MilanSinkContext
     /// start_srp has been called for srp and stop_srp not yet.
     bool srp_active{false};
 
+    /// The talker's last accepted answer counted this sink among its connections (a
+    /// connection_count that is not 0): it is a talker of IEEE 1722.1 with a connection list, which
+    /// a Milan talker has not (Table 5.48). Such a talker is told when the sink leaves it.
+    bool on_talkers_list{false};
     /// Why stop_srp was last called, set before it is.
     MilanSrpStop srp_stop{MilanSrpStop::Released};
 
@@ -247,6 +251,10 @@ struct MilanSinkContext
 [[nodiscard]] auto milan_probe_command(MilanBinding const& binding, ieee::Eui64 const& my_id, uint16_t sequence_id) noexcept
     -> AcmpCommandResponse;
 
+/// DISCONNECT_TX_COMMAND for @p binding, from listener @p my_id: what a sink sends a talker of
+/// IEEE 1722.1 that it leaves, so that the talker takes the sink off its connection list.
+[[nodiscard]] auto milan_disconnect_command(MilanBinding const& binding, ieee::Eui64 const& my_id, uint16_t sequence_id) noexcept
+    -> AcmpCommandResponse;
 /// GET_RX_STATE_RESPONSE for a sink as @p ctx stands: Table 5.37 unbound,
 /// 5.42 probing, 5.43 and 5.44 settled, @p registering_failed being the
 /// REGISTERING_FAILED flag of Table 5.23.

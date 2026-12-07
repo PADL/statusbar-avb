@@ -146,6 +146,31 @@ sink still reports 0, the value it was given (5.3.8.9). An IEEE 1722.1
 connection names no match and follows any Talker attribute of its
 StreamID, as before.
 
+### Leaving a talker of IEEE 1722.1
+
+Milan has no use for DISCONNECT_TX_COMMAND: a Milan talker keeps no list
+of its listeners, and a sink that is unbound says nothing to it. A talker
+of IEEE 1722.1 does keep one. It puts the sink on its connection list
+when it answers the probe, which to it is a CONNECT_TX_COMMAND, and
+takes it off only for a DISCONNECT_TX_COMMAND. Left alone it reports a
+connection that is gone for as long as it runs, and one whose streaming
+follows that count keeps sending.
+
+Section 5.5.2.2 leaves the message open for this: "This does not
+preclude the use of DISCONNECT_TX_COMMAND to provide compatibility with
+non-Milan 1722 devices." The probe's answer says which kind of talker it
+is: a Milan talker answers `connection_count` 0 (Table 5.48), a talker
+of IEEE 1722.1 the number of its connections, the sink among them.
+
+| The talker's last accepted answer | When the sink is unbound, or bound to another source |
+|---|---|
+| `connection_count` 0 | nothing is sent to the talker |
+| `connection_count` not 0 | one DISCONNECT_TX_COMMAND for the binding it leaves (`milan_disconnect_command`), before the new source is probed. It is not sent again and its answer is not waited for |
+
+The sink remembers the answer for as long as the binding stands, so a
+talker that counted it is told also when the sink has gone back to
+probing after the talker's attribute went.
+
 ### The VLANs of the settled sinks
 
 4.4.1 has a Listener declare an MVRP VID attribute for each VLAN its

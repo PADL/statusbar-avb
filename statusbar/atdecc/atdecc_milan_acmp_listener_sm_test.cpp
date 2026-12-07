@@ -273,6 +273,34 @@ void expect_probe(AcmpCommandResponse const& probe, Eui64 const& talker, uint16_
     expect_no_stream(probe);
 }
 
+/// What a sink that leaves @p talker sends it: an IEEE 1722.1 DISCONNECT_TX_COMMAND.
+void expect_disconnect(AcmpCommandResponse const& cmd, Eui64 const& talker, uint16_t const sequence_id)
+{
+    EXPECT_EQ(cmd.message_type(), ACMP_MESSAGE_TYPE_DISCONNECT_TX_COMMAND);
+    EXPECT_EQ(cmd.status(), ACMP_STATUS_SUCCESS);
+    EXPECT_EQ(cmd.controller_entity_id, CONTROLLER);
+    EXPECT_EQ(cmd.talker_entity_id, talker);
+    EXPECT_EQ(cmd.listener_entity_id, LISTENER);
+    EXPECT_EQ(cmd.talker_unique_id.get(), SOURCE);
+    EXPECT_EQ(cmd.listener_unique_id.get(), SINK);
+    EXPECT_EQ(cmd.sequence_id.get(), sequence_id);
+    EXPECT_EQ(cmd.connection_count.get(), 0);
+    EXPECT_EQ(cmd.flags.get(), 0);
+    expect_no_stream(cmd);
+}
+
+/// A sink settled on a talker that answered its probe with @p connection_count, what was sent
+/// on the way forgotten.
+void settle_on_talker_that_counts(Sink& sink, uint16_t const connection_count)
+{
+    sink.bind(TALKER, at(0));
+    auto answer = sink.probe_response(ACMP_STATUS_SUCCESS);
+    answer.connection_count = connection_count;
+    sink.receive_probe_response(answer, at(10));
+    EXPECT_EQ(sink.state(), State::SettledNoRsv);
+    sink.forget();
+}
+
 /// Table 5.34, for a bind that asked for @p flags.
 void expect_bind_success(AcmpCommandResponse const& resp, AcmpCommandResponse const& cmd)
 {
@@ -432,6 +460,7 @@ TEST(milan_sink, an_unbind_of_an_unbound_sink_succeeds_and_changes_nothing)
     EXPECT_EQ(sink.responses.size(), 1U);
     expect_unbind_success(sink.responses.front(), cmd);
     EXPECT_EQ(sink.saved, 0);
+    EXPECT_TRUE(sink.commands.empty());
 }
 
 TEST(milan_sink, a_bind_to_the_source_already_bound_only_updates_controller_and_streaming_wait)
@@ -566,6 +595,66 @@ TEST(milan_sink, an_unbind_clears_the_binding_in_every_bound_state)
         expect_unbind_success(sink.responses.front(), cmd);
         EXPECT_TRUE(sink.commands.empty());  // the talker is not involved
     }
+}
+
+// 5.5.2.2: DISCONNECT_TX_COMMAND is "not used by this specification", which "does not preclude the
+// use of DISCONNECT_TX_COMMAND to provide compatibility with non-Milan 1722 devices". A talker of
+// IEEE 1722.1 answers a probe with the number of its connections, this sink among them, and keeps
+// the sink there until it is told; a Milan talker answers 0 (Table 5.48) and is told nothing.
+TEST(milan_sink, an_unbind_tells_a_talker_that_counted_the_sink_and_no_other)
+{
+    Sink counted;
+    settle_on_talker_that_counts(counted, 1);
+    uint16_t const next_sequence = counted.env.next_sequence_id;
+    counted.unbind(at(5000));
+    EXPECT_EQ(counted.state(), State::Unbound);
+    EXPECT_EQ(counted.commands.size(), 1U);
+    expect_disconnect(counted.commands.front(), TALKER, next_sequence);
+    EXPECT_EQ(counted.env.next_sequence_id, static_cast<uint16_t>(next_sequence + 1U));
+    EXPECT_EQ(counted.responses.size(), 1U);  // the controller is answered as ever
+    // Told once: an unbind of the sink now unbound says nothing more.
+    counted.forget();
+    counted.unbind(at(6000));
+    EXPECT_TRUE(counted.commands.empty());
+
+    Sink milan;
+    settle_on_talker_that_counts(milan, 0);
+    milan.unbind(at(5000));
+    EXPECT_EQ(milan.state(), State::Unbound);
+    EXPECT_TRUE(milan.commands.empty());
+}
+
+TEST(milan_sink, a_bind_to_another_source_tells_the_talker_that_counted_the_sink_then_probes_the_new_one)
+{
+    Sink sink;
+    settle_on_talker_that_counts(sink, 3);
+    uint16_t const next_sequence = sink.env.next_sequence_id;
+    sink.bind(OTHER_TALKER, at(5000));
+    EXPECT_EQ(sink.state(), State::PrbWResp);
+    EXPECT_EQ(sink.commands.size(), 2U);
+    expect_disconnect(sink.commands.front(), TALKER, next_sequence);
+    expect_probe(sink.commands.back(), OTHER_TALKER, static_cast<uint16_t>(next_sequence + 1U));
+    EXPECT_TRUE(sink.commands.back() == sink.ctx.probe);
+
+    // The new talker has answered nothing yet: an unbind now has nobody to tell.
+    sink.forget();
+    sink.unbind(at(5100));
+    EXPECT_TRUE(sink.commands.empty());
+}
+
+TEST(milan_sink, a_talker_that_counted_the_sink_is_told_also_after_its_attribute_went_and_the_sink_probes_again)
+{
+    // The talker's list outlasts its Talker attribute: the sink is back in PRB_W_DELAY, still listed.
+    Sink sink;
+    settle_on_talker_that_counts(sink, 1);
+    sink.ctx.talker_discovered = true;
+    sink.expire(at(10010));  // TMR_NO_TK with the talker discovered
+    EXPECT_EQ(sink.state(), State::PrbWDelay);
+    sink.forget();
+    uint16_t const next_sequence = sink.env.next_sequence_id;
+    sink.unbind(at(10020));
+    EXPECT_EQ(sink.commands.size(), 1U);
+    expect_disconnect(sink.commands.front(), TALKER, next_sequence);
 }
 
 TEST(milan_sink, a_discovered_talker_is_probed_after_a_random_delay)

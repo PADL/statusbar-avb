@@ -1421,6 +1421,44 @@ TEST(avb_entity_kit_acmp, a_classic_pair_connects_as_ieee_1722_1_has_it)
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
+// Milan v1.3 5.5.2.2 leaves DISCONNECT_TX_COMMAND "to provide compatibility with non-Milan 1722
+// devices". A talker of IEEE 1722.1 puts the Milan listener that probes it on its connection list,
+// and nothing else takes it off again.
+TEST(avb_entity_kit_acmp, a_milan_listener_that_leaves_an_ieee_1722_1_talker_is_taken_off_its_connection_list)
+{
+    using atdecc::MilanSinkState;
+    KitPair pair{"classic", make_io_config(LISTENER_ID, "milan13")};
+    auto const& sink = *pair.listener->host().components().milan_acmp_listener->sink(pair.sink);
+    auto const& talker = pair.talker->host().components().acmp_talker;
+
+    pair.bind();
+    auto const answer = pair.last(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+    EXPECT_TRUE(answer.has_value());
+    EXPECT_EQ(answer->connection_count.get(), 1);  // the talker counts the listener
+    EXPECT_EQ(talker.connection_count(pair.source), 1U);
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_EQ(sink.state(), MilanSinkState::SettledRsvOk);
+    EXPECT_TRUE(pair.talker_transmits());
+
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
+    EXPECT_EQ(pair.last(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_RESPONSE)->status(), atdecc::ACMP_STATUS_SUCCESS);
+    auto const told = pair.last(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_TX_COMMAND);
+    EXPECT_TRUE(told.has_value());
+    EXPECT_EQ(told->talker_entity_id, TALKER_ID);
+    EXPECT_EQ(told->talker_unique_id.get(), pair.source);
+    EXPECT_EQ(told->listener_entity_id, LISTENER_ID);
+    EXPECT_EQ(told->listener_unique_id.get(), pair.sink);
+    // The talker answered and forgot the listener; its answer changes nothing at the sink.
+    EXPECT_EQ(pair.last(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_TX_RESPONSE)->status(), atdecc::ACMP_STATUS_SUCCESS);
+    EXPECT_EQ(talker.connection_count(pair.source), 0U);
+    EXPECT_EQ(sink.state(), MilanSinkState::Unbound);
+    EXPECT_FALSE(pair.talker_transmits());
+
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
 TEST(avb_entity_kit_acmp, a_milan_talker_without_a_valid_address_says_so_to_a_probe)
 {
     // 5.5.4.1 step 3: after MAAP reports the range lost, a listener that

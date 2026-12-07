@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 namespace statusbar::atdecc {
 
@@ -135,6 +136,16 @@ auto milan_probe_command(MilanBinding const& binding, ieee::Eui64 const& my_id, 
     return cmd;
 }
 
+auto milan_disconnect_command(MilanBinding const& binding, ieee::Eui64 const& my_id, uint16_t const sequence_id) noexcept
+    -> AcmpCommandResponse
+{
+    AcmpCommandResponse cmd{};
+    cmd.init_command(ACMP_MESSAGE_TYPE_DISCONNECT_TX_COMMAND);
+    set_probe_identity(cmd, binding, my_id);
+    cmd.sequence_id = sequence_id;
+    return cmd;
+}
+
 auto milan_rx_state_response(AcmpCommandResponse const& cmd, MilanSinkContext const& ctx, bool const registering_failed) noexcept
     -> AcmpCommandResponse
 {
@@ -182,10 +193,25 @@ void drop_srp(MilanSinkContext& ctx, sm::TimePoint const now, MilanSrpStop const
     }
 }
 
-/// What a bind to another source and an unbind both undo first: the
-/// reservation, the discovery of the old talker, the state's timer.
+/// Tell the talker the sink is bound to that it is leaving, when that talker has the sink on a
+/// connection list. A Milan talker keeps none and answers a probe with connection_count 0 (Table
+/// 5.48); a talker of IEEE 1722.1 counts every listener it has answered until a
+/// DISCONNECT_TX_COMMAND arrives. Milan has no use for the message, and leaves it open "to provide
+/// compatibility with non-Milan 1722 devices" (5.5.2.2). Sent once and not waited for.
+void tell_talker_of_leaving(MilanSinkContext& ctx)
+{
+    bool const listed = std::exchange(ctx.on_talkers_list, false);
+    if (listed && ctx.binding.has_value() && ctx.env->tx_command) {
+        (void)ctx.env->tx_command(milan_disconnect_command(*ctx.binding, ctx.env->my_id, ctx.env->next_sequence_id++));
+    }
+}
+
+/// What a bind to another source and an unbind both undo first: the old
+/// talker's record of this sink, the reservation, the discovery of the old
+/// talker, the state's timer.
 void release_binding_state(MilanSinkContext& ctx, sm::TimePoint const now)
 {
+    tell_talker_of_leaving(ctx);
     drop_srp(ctx, now, MilanSrpStop::Released);
     ctx.discovery_stop_requested = true;
     ctx.timer.reset();
@@ -223,6 +249,15 @@ void send_new_probe(MilanSinkContext& ctx, sm::TimePoint const now)
 {
     ctx.probe = milan_probe_command(*ctx.binding, ctx.env->my_id, ctx.env->next_sequence_id++);
     transmit_probe(ctx, now);
+}
+
+/// Start SRP for the parameters the sink has just taken.
+void start_reservation(MilanSinkContext& ctx, sm::TimePoint const now)
+{
+    ctx.srp_active = true;
+    if (ctx.env->start_srp) {
+        ctx.env->start_srp(ctx.index, ctx.srp, now);
+    }
 }
 
 /// Start TMR_DELAY: a random 0 to 1 second.
@@ -344,10 +379,8 @@ void settle(MilanSinkContext& ctx, sm::TimePoint const now)
     auto const& resp = ctx.env->rcvd;
     ctx.srp = MilanSrpParameters{
         .stream_id = resp.stream_id, .stream_dest_mac = resp.stream_dest_mac, .stream_vlan_id = resp.stream_vlan_id.get()};
-    ctx.srp_active = true;
-    if (ctx.env->start_srp) {
-        ctx.env->start_srp(ctx.index, ctx.srp, now);
-    }
+    ctx.on_talkers_list = resp.connection_count.get() != 0;
+    start_reservation(ctx, now);
     ctx.timer = now + MILAN_TMR_NO_TK;
     set_status(ctx, MilanProbingStatus::Completed, ACMP_STATUS_SUCCESS);
 }
