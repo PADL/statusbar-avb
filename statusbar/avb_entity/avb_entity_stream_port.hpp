@@ -29,23 +29,32 @@
 /// net_xdp_avtp_rules.hpp: only the three stream subtypes are steered into
 /// the socket, so ADP, AECP and ACMP - the same ethertype - keep reaching
 /// the kernel and the control plane's own raw socket.
+///
+/// An xdp port opened with TX metadata gives each frame a launch time on the
+/// sending NIC's PHC, turned from a departure on CLOCK_MONOTONIC_RAW, in
+/// commit order (launch_time(); docs/SHAPER.md, "Launch time").
 
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_spin_lock.hpp"
 #include "statusbar/net/net_any_ethernet_port.hpp"
 #include "statusbar/net/net_error.hpp"
+#include "statusbar/net/net_launch_order.hpp"
 #include "statusbar/net/net_linux_xdp.hpp"
+#include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_test_port.hpp"
 #include "statusbar/net/net_xdp_avtp_rules.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace statusbar::avb_entity {
 
@@ -225,7 +234,76 @@ class StreamPort
         return xdp_socket != nullptr ? xdp_socket->tx_launch_time() : test_launch_time_;
     }
 
+    //
+    // Launch times - the kernel's xsk-tx-metadata.rst: "in the NIC's PHC time"
+    //
+
+    /// The clock departures are told on (CLOCK_MONOTONIC_RAW), as a media wake is.
+    using RawTimePoint = realtime::MonotonicRawClock::time_point;
+
+    /// The sending NIC's PHC, which an AF_XDP launch time is in, read once a frame. Set before
+    /// the media thread runs; without it the port's frames are untimed.
+    void set_phc_clock(net::ClockFn clock) noexcept { phc_ = std::move(clock); }
+
+    /// The launch time, on the PHC, of a frame wanted on the wire at @p departure (RawTimePoint{}:
+    /// now), never before the last one given (net::LaunchOrder). 0, untimed, on a port without
+    /// launch times or a PHC clock. Media thread, once per frame, before its tx_start().
+    [[nodiscard]] auto launch_time(RawTimePoint const departure) noexcept -> int64_t
+    {
+        if (!tx_launch_time() || !phc_) {
+            return 0;
+        }
+        auto const phc = read_phc();
+        return ordered_launch_time(departure_on_phc(departure, phc), phc.now_ns);
+    }
+    /// launch_time() for a frame wanted at @p phc_ns, a time already on the PHC (0: now).
+    [[nodiscard]] auto launch_time_on_phc(uint64_t const phc_ns) noexcept -> int64_t
+    {
+        if (!tx_launch_time() || !phc_) {
+            return 0;
+        }
+        return ordered_launch_time(phc_ns, read_phc().now_ns);
+    }
+    /// The frame last given a launch time was never committed (no slot, or the ring refused it):
+    /// its time holds back no later frame. Media thread, before the next launch_time(); safe to
+    /// call twice.
+    void withdraw_launch_time() noexcept { launch_order_.withdraw(); }
+
+    /// The launch-time ordering's counters (clamps, steps, late frames). Any thread.
+    [[nodiscard]] auto launch_order() const noexcept -> net::LaunchOrder const& { return launch_order_; }
+
   private:
+    /// The PHC's time now and how far it is ahead of CLOCK_MONOTONIC_RAW: what turns a departure
+    /// into a launch time. now_ns is 0 when the PHC gave no reading; the offset is then the last one
+    /// read, nullopt before any.
+    struct PhcReading
+    {
+        uint64_t now_ns{0};
+        std::optional<int64_t> ahead_of_raw_ns{};
+    };
+    /// The port's one look at the clocks for a frame.
+    [[nodiscard]] auto read_phc() noexcept -> PhcReading
+    {
+        int64_t const raw_ns = realtime::read_monotonic_raw_ns();
+        uint64_t const now_ns = net::phc_now_ns(phc_);
+        if (now_ns != 0) {
+            ahead_of_raw_ns_ = static_cast<int64_t>(now_ns) - raw_ns;
+        }
+        return {.now_ns = now_ns, .ahead_of_raw_ns = ahead_of_raw_ns_};
+    }
+    /// @p departure on the PHC by @p phc's offset; 0 (now) for RawTimePoint{} or with no offset read.
+    [[nodiscard]] static auto departure_on_phc(RawTimePoint const departure, PhcReading const& phc) noexcept -> uint64_t
+    {
+        int64_t const raw_ns = RawTimePoint::clock::to_ns(departure);
+        bool const known = raw_ns != 0 && phc.ahead_of_raw_ns && raw_ns + *phc.ahead_of_raw_ns > 0;
+        return known ? static_cast<uint64_t>(raw_ns + *phc.ahead_of_raw_ns) : 0;
+    }
+    /// The launch time of a frame wanted at @p wanted_ns, the PHC reading @p now_ns.
+    [[nodiscard]] auto ordered_launch_time(uint64_t const wanted_ns, uint64_t const now_ns) noexcept -> int64_t
+    {
+        return static_cast<int64_t>(launch_order_.next(wanted_ns, now_ns));
+    }
+
     /// open(), and once more untimed when a timed open is refused, the refusal kept; a backend that
     /// opened without launch times (rawnet, mmap) is NetError::not_supported.
     [[nodiscard]] auto open_timed(StreamPortConfig config) -> Status
@@ -265,6 +343,9 @@ class StreamPort
     bool test_launch_time_{false};         ///< open_test()'s launch times
     std::error_code xdp_error_{};          ///< open_resolved()'s
     std::error_code launch_time_error_{};  ///< open_resolved()'s
+    net::ClockFn phc_{};
+    net::LaunchOrder launch_order_{};           ///< media thread; its counters any thread
+    std::optional<int64_t> ahead_of_raw_ns_{};  ///< read_phc()'s last offset; media thread
 };
 
 }  // namespace statusbar::avb_entity

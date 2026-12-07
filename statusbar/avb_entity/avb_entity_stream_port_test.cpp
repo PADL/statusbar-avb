@@ -10,6 +10,7 @@
 
 #include "statusbar/avb_entity/avb_entity_stream_rx_handler.hpp"
 #include "statusbar/net/net_error.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <array>
@@ -75,6 +76,94 @@ TEST(stream_port, a_port_that_does_not_open_leaves_no_launch_time_refusal)
     EXPECT_FALSE(port.open_resolved({.backend = "xdp", .interface_name = "sb-no-such0", .tx_launch_time = true}).has_value());
     EXPECT_FALSE(static_cast<bool>(port.launch_time_error()));
     EXPECT_FALSE(port.tx_launch_time());
+}
+
+namespace {
+
+/// A PHC this far ahead of CLOCK_MONOTONIC_RAW in the launch-time tests.
+constexpr int64_t PHC_AHEAD_NS = 1'000'000'000'000;
+/// How far apart the port's clock reads and the test's may land.
+constexpr int64_t READ_SLACK_NS = 50'000'000;
+
+auto raw_in(int64_t const ns) -> StreamPort::RawTimePoint
+{
+    return realtime::read_monotonic_raw() + realtime::Nanoseconds{ns};
+}
+
+auto near(int64_t const got, int64_t const want) -> bool
+{
+    return got >= want - READ_SLACK_NS && got <= want + READ_SLACK_NS;
+}
+
+auto timed_test_port(StreamPort& port) -> bool
+{
+    port.set_phc_clock([] { return realtime::read_monotonic_raw_ns() + PHC_AHEAD_NS; });
+    return port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 5}}, /*launch_time=*/true).has_value();
+}
+
+}  // namespace
+
+TEST(stream_port, a_port_without_launch_times_gives_none)
+{
+    StreamPort port;
+    port.set_phc_clock([] { return int64_t{5'000'000'000}; });
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 2}}).has_value());
+    EXPECT_EQ(port.launch_time(raw_in(500'000)), int64_t{0});
+    EXPECT_EQ(port.launch_time_on_phc(6'000'000'000), int64_t{0});
+    EXPECT_EQ(port.launch_order().launched_late(), uint64_t{0});
+}
+
+TEST(stream_port, a_timed_port_without_a_phc_clock_gives_none)
+{
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 2}}, /*launch_time=*/true).has_value());
+    EXPECT_EQ(port.launch_time(raw_in(500'000)), int64_t{0});
+}
+
+// A departure on CLOCK_MONOTONIC_RAW lands on the PHC by the PHC's offset; no departure is now.
+TEST(stream_port, a_departure_is_turned_into_the_phc_time)
+{
+    StreamPort port;
+    EXPECT_TRUE(timed_test_port(port));
+    auto const departure = raw_in(2'000'000);
+    int64_t const at = port.launch_time(departure);
+    EXPECT_TRUE(near(at, StreamPort::RawTimePoint::clock::to_ns(departure) + PHC_AHEAD_NS));
+    int64_t const now = port.launch_time(StreamPort::RawTimePoint{});
+    EXPECT_TRUE(now >= at);  // now is before the departure: held at it, in order
+    EXPECT_EQ(port.launch_order().launched_late(), uint64_t{0});
+}
+
+// A departure behind the last frame's is held at it and counted; one withdrawn holds back nothing.
+TEST(stream_port, launch_times_never_go_back_unless_withdrawn)
+{
+    StreamPort port;
+    EXPECT_TRUE(timed_test_port(port));
+    int64_t const first = port.launch_time(raw_in(2'000'000));
+    EXPECT_EQ(port.launch_time(raw_in(1'000'000)), first);
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{1});
+    int64_t const later = port.launch_time(raw_in(3'000'000));
+    port.withdraw_launch_time();
+    int64_t const after = port.launch_time(raw_in(2'500'000));
+    EXPECT_TRUE(after < later && after > first);
+}
+
+// A PHC that gives no reading (0): a frame keeps its place after the last, timed by the last offset
+// read; nothing is counted; with a reading back, the order goes on.
+TEST(stream_port, a_stalled_phc_holds_frames_in_order)
+{
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 2}}, /*launch_time=*/true).has_value());
+    int64_t phc = 5'000'000'000;
+    port.set_phc_clock([&phc] { return phc; });
+    EXPECT_EQ(port.launch_time_on_phc(5'000'500'000), int64_t{5'000'500'000});
+    phc = 0;
+    EXPECT_EQ(port.launch_time_on_phc(5'000'400'000), int64_t{5'000'500'000});  // behind the last: held
+    EXPECT_EQ(port.launch_time_on_phc(5'000'600'000), int64_t{5'000'600'000});
+    EXPECT_TRUE(port.launch_time(raw_in(1'000'000)) >= int64_t{5'000'600'000});  // the last offset, in order
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
+    phc = 5'000'700'000;
+    EXPECT_TRUE(port.launch_time_on_phc(5'000'100'000) > int64_t{5'000'600'000});  // held and counted
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{1});
 }
 
 TEST(stream_port, a_closed_port_is_not_serialised_and_its_guard_is_free)
