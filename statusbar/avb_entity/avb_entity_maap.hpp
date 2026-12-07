@@ -290,11 +290,6 @@ class MaapAddressAcquirer
         }
     }
 
-    /// Whether setup() could not open the MAAP socket and the talkers kept
-    /// the static per-kind destination MACs (so several talkers of one kind
-    /// share a MAC). Reactor thread, after setup().
-    [[nodiscard]] auto fell_back_to_static() const noexcept -> bool { return fell_back_to_static_; }
-
   private:
     [[nodiscard]] static auto to_ns(sm::TimePoint const tp) noexcept -> int64_t
     {
@@ -346,10 +341,7 @@ class MaapAddressAcquirer
     {
         auto net_handler = std::make_unique<nanoavb::MaapNetHandler>(interface_name, std::move(handler));
         if (!net_handler->valid()) {
-            log_->warning("maap: socket open failed; using static stream dest MACs");
-            fell_back_to_static_ = true;
-            set_ready(true);  // fall back: do not gate
-            return {};
+            return socket_failed();
         }
         set_ready(false);
         net_ = net_handler.get();
@@ -410,7 +402,7 @@ class MaapAddressAcquirer
             // attributes at the SRP handler's next tick (Milan v1.3 4.3.3.1:
             // an address in conflict is not a valid one).
             set_ready(false);
-            components.msrp_handler.set_talker_addresses_valid(false);
+            components.msrp(avb_interface_).set_talker_addresses_valid(false);
             // The media slot keeps its MAC; the control plane's is zeroed (Milan v1.2 Table 5.3).
             for (auto const idx : indices_) {
                 if (auto const s = components.talker_stream(idx); s.has_value()) {
@@ -465,7 +457,6 @@ class MaapAddressAcquirer
     /// Valid until stop() retires it: the reactor drops only finished ports.
     nanoavb::MaapNetHandler* net_{nullptr};
     std::atomic<bool> ready_{true};
-    bool fell_back_to_static_{false};
     sg14::inplace_vector<uint16_t, MAX_ENTITY_STREAMS> indices_{};
     ReadyFn on_addresses_ready_{};
     LostFn on_addresses_lost_{};

@@ -89,8 +89,9 @@ namespace statusbar::avb_entity {
 // The control-plane collaborators the kit hands its stream tables to are sized
 // in nanoavb/atdecc/srp; each must hold MAX_ENTITY_STREAMS per direction.
 static_assert(
-    atdecc::TalkerContext<>::MAX_STREAMS >= MAX_ENTITY_STREAMS && atdecc::ListenerContext<>::MAX_STREAMS >= MAX_ENTITY_STREAMS,
-    "ACMP talker/listener contexts: one entry per STREAM_OUTPUT/STREAM_INPUT");
+    nanoavb::NanoAvbMilanAcmpTalker::MAX_STREAMS >= MAX_ENTITY_STREAMS &&
+        nanoavb::NanoAvbMilanAcmpListener::MAX_STREAMS >= MAX_ENTITY_STREAMS,
+    "Milan ACMP talker/listener: one entry per STREAM_OUTPUT/STREAM_INPUT");
 static_assert(
     nanoavb::DescriptorStorageHandler::MAX_STREAM_STATES >= 2 * MAX_ENTITY_STREAMS,
     "AEM stream runtime state (SET_STREAM_FORMAT, START/STOP_STREAMING): inputs and outputs share the table");
@@ -167,16 +168,16 @@ class AvbEntityKit
     /// A link up: the control plane's Link Up and MAAP's PortOperational! (IEEE 1722-2025 B.3.5.9), ADP held
     /// until the block is defended; an unshaped port's speed and MTU read again (IEEE 802.1Q-2022 35.2.2.8.6).
     /// Idempotent while the link is up (the probe is not restarted); a Link Down, or stop(), ends that state.
-    void on_link_up(TimePoint time);
-    void on_link_down(TimePoint time)
-    {
-        link_up_ = false;
-        count_link(false);
-        host_.on_link_down(time);
-    }
-    /// Whether the kit has seen a Link Up since start(), stop() or the last
+    ///
+    /// Each takes the AVB interface the event is of (config.further_interfaces: 1 and on); the forms without one
+    /// are interface 0's. Each interface's MAAP acquirer follows its link; the AVB_INTERFACE counters, interface 0's.
+    void on_link_up(uint16_t avb_interface, TimePoint time);
+    void on_link_down(uint16_t avb_interface, TimePoint time);
+    void on_link_up(TimePoint const time) { on_link_up(0, time); }
+    void on_link_down(TimePoint const time) { on_link_down(0, time); }
+    /// Whether the kit has seen a Link Up of AVB interface @p avb_interface since start(), stop() or its last
     /// Link Down: the state on_link_up() tells a repeat from a bounce by.
-    [[nodiscard]] auto link_up() const noexcept -> bool { return link_up_; }
+    [[nodiscard]] auto link_up(uint16_t const avb_interface = 0) const noexcept -> bool { return link_up_.at(avb_interface); }
     /// gPTP grandmaster @p grandmaster found or changed / lost (EntityUpkeep wires these to the Announce
     /// handler): GPTP_GM_CHANGED follows the grandmaster in force. AVTP tu follows the Announce handler
     /// itself (follow_grandmaster), or the gPTP stack when the host follows it. Reactor thread.
@@ -184,8 +185,13 @@ class AvbEntityKit
     void notify_grandmaster_lost() { host_.notify_grandmaster_lost(); }
     /// The Announces' gPTP path trace changed (GET_AS_PATH). Reactor thread.
     void notify_as_path_changed() { host_.notify_as_path_changed(); }
-    void on_gptp_announce(TimePoint time, bool has_grandmaster) { host_.on_gptp_announce(time, has_grandmaster); }
-    void on_timeout(TimePoint time) { host_.on_timeout(time); }
+    void on_gptp_announce(uint16_t const avb_interface, TimePoint const time, bool const has_grandmaster)
+    {
+        host_.on_gptp_announce(avb_interface, time, has_grandmaster);
+    }
+    void on_gptp_announce(TimePoint const time, bool const has_grandmaster) { on_gptp_announce(0, time, has_grandmaster); }
+    void on_timeout(uint16_t const avb_interface, TimePoint const time) { host_.on_timeout(avb_interface, time); }
+    void on_timeout(TimePoint const time) { on_timeout(0, time); }
 
     /// The gate's clock, CLOCK_MONOTONIC_RAW (TalkerGate::RawTimePoint).
     using RawTimePoint = TalkerGate::RawTimePoint;
@@ -261,7 +267,7 @@ class AvbEntityKit
     [[nodiscard]] auto talker_should_transmit(uint16_t const idx, RawTimePoint const now) noexcept -> bool
     {
         talker_->tell_wake_time(now);
-        if (!maap_.ready() || talker_->stream_stopped(idx)) {
+        if (!maap_of_talker(idx).ready() || talker_->stream_stopped(idx)) {
             return false;
         }
         return gate_.should_transmit(idx, now);
@@ -299,6 +305,8 @@ class AvbEntityKit
 
     /// The TX kick from the tool's SCHED_FIFO kicker timer (config.stream_tx_kicker)
     /// or from its RX timer's tick (config.stream_tx_kick_in_rx_timer).
+    [[nodiscard]] auto kick_stream_tx(TalkerStreams::RawTimePoint const now) -> Status { return talker_->kick_tx(now); }
+    /// The same from a kicker that is not told the time, as before spreading: every held frame goes now.
     [[nodiscard]] auto kick_stream_tx() -> Status { return talker_->kick_tx(); }
 
     /// The tool could not run the timer that was to kick: the media tick kicks
@@ -395,7 +403,7 @@ class AvbEntityKit
     /// Reactor thread: the talker streams' MAAP addresses became valid (@p valid)
     /// or were lost to a conflict. Until valid, a Milan probe is answered
     /// TALKER_DEST_MAC_FAIL and nothing is declared.
-    void notify_talker_addresses(bool valid);
+    void notify_talker_addresses(uint16_t avb_interface, bool valid);
     // --- Presentation time offset (Milan v1.2 Section 5.3.7.6) ------------------
 
     /// Talker stream @p idx's presentation time offset in ns (any thread); starts
@@ -542,6 +550,10 @@ class AvbEntityKit
 
     /// Whether STREAM_INPUT @p idx is bound (Milan) or connected (classic):
     /// its format is not to change (Milan v1.2 Section 5.4.2.7).
+    /// Whether the stream (@p type, @p index) runs, for the AEM handler (set_stream_running): an input
+    /// as input_running() says, an output while it is admitted to the wire and not stopped. Neither its format nor
+    /// its presentation time offset is set while it does, the value in force included.
+    [[nodiscard]] auto stream_running(uint16_t type, uint16_t index) const noexcept -> bool;
     [[nodiscard]] auto input_running(uint16_t idx) const noexcept -> bool;
     /// Whether STREAM_OUTPUT @p idx streams at @p now: it may transmit, or it
     /// declares with a Listener Ready (Failed) registered (Milan v1.2 Section 5.3.7.3).
@@ -747,14 +759,14 @@ class AvbEntityKit
     [[nodiscard]] auto stream_launch_time_error() const noexcept -> std::error_code { return stream_launch_time_error_; }
     /// The stream port, for what a host reads off it (backend, xdp counters,
     /// launch-time order). Acquire its Guard off the media thread.
-    [[nodiscard]] auto stream_port() noexcept -> StreamPort& { return stream_port_; }
+    [[nodiscard]] auto stream_port(uint16_t const avb_interface = 0) noexcept -> StreamPort&
+    {
+        return avb_interface == 0 ? stream_port_ : further_ports_.at(avb_interface - 1U);
+    }
     /// The MAAP acquirer of the talker streams' addresses ("maap" address mode). Reactor thread. The kit
     /// installs its set_on_ready_changed() hook, which keeps the talker gates; a caller must not replace it.
-    [[nodiscard]] auto maap() noexcept -> MaapAddressAcquirer& { return maap_; }
+    [[nodiscard]] auto maap(uint16_t const avb_interface = 0) noexcept -> MaapAddressAcquirer& { return maaps_.at(avb_interface); }
     [[nodiscard]] auto stream_port() const noexcept -> StreamPort const& { return stream_port_; }
-    /// Whether "maap" address mode fell back to the static per-kind
-    /// destination MACs (the MAAP socket would not open).
-    [[nodiscard]] auto maap_fell_back_to_static() const noexcept -> bool { return maap_.fell_back_to_static(); }
 
   private:
     /// Write @p text as the persistent state and remember it as saved; a failure is logged.
@@ -763,16 +775,67 @@ class AvbEntityKit
     /// the ACMP talker log and listener connect/disconnect, the AEM GET_COUNTERS and GET_STREAM_INFO
     /// fills.
     void wire_stream_callbacks();
+    /// The constructor's first step: the host runs on each of config.further_interfaces too, and each
+    /// stream's ACMP goes by the interface its spec names (route_streams_by_interface). A failure is
+    /// kept for start() to report (check_avb_interfaces).
+    void add_further_interfaces();
+    /// The clock source of the CRF input's redundant peer, which is_crf_clock_source() counts as the CRF's.
+    void adopt_crf_pair_clock_source();
+    void route_streams_by_interface();
+    /// start() refuses an entity that could not add its interfaces, whose further interface is the
+    /// first one again (check_distinct_interfaces), or whose model puts a stream on an AVB_INTERFACE no
+    /// network interface is configured for: invalid_argument, said in the log.
+    [[nodiscard]] auto check_avb_interfaces() -> Status;
+    /// Milan v1.3 8.3.1: a further AVB interface on the network interface of AVB_INTERFACE 0, or with its
+    /// MAC address, is refused. A MAC neither told nor readable (no such interface) is not compared.
+    [[nodiscard]] auto check_distinct_interfaces() -> Status;
+    /// AVB interface @p avb_interface's MAC where it is known: the one the configuration tells, else its NIC's.
+    [[nodiscard]] auto known_interface_mac(uint16_t avb_interface) const -> std::optional<ieee::Eui48>;
+    /// The MSRP of the AVB interface talker stream @p index is on (interface 0 for one the kit lacks).
+    [[nodiscard]] auto talker_msrp(uint16_t index) noexcept -> nanoavb::MsrpHandler<>&;
+    [[nodiscard]] auto talker_msrp(uint16_t index) const noexcept -> nanoavb::MsrpHandler<> const&;
+    /// The MSRP of the talker stream whose StreamID is @p stream_id, interface 0's for none of them.
+    [[nodiscard]] auto msrp_of_stream_id(nanoavb::StreamId const& stream_id) noexcept -> nanoavb::MsrpHandler<>&;
+    /// The MAAP acquirer of the interface talker stream @p idx is on. Any thread (ready()).
+    [[nodiscard]] auto maap_of_talker(uint16_t const idx) const noexcept -> MaapAddressAcquirer const&
+    {
+        return maaps_.at(host_.components().talker_stream_interface(idx));
+    }
+    /// The network interface of AVB interface @p avb_interface.
+    [[nodiscard]] auto interface_name(uint16_t avb_interface) const noexcept -> std::string_view;
+    /// The talker streams on AVB interface @p avb_interface, in table order.
+    [[nodiscard]] auto talker_indices_on(uint16_t avb_interface) const -> sg14::inplace_vector<uint16_t, MAX_ENTITY_STREAMS>;
+    /// The MAAP acquisition of the addresses of the streams on AVB interface @p avb_interface (none
+    /// without streams there), its range file its own (maap_range_file).
+    [[nodiscard]] auto setup_maap_on(uint16_t avb_interface, net::MessageReactor& reactor, TimePoint now) -> Status;
+    /// Interface 0's range file as configured (or in the state directory); a further interface's, that
+    /// name with "." and the interface's index after it.
+    [[nodiscard]] auto maap_range_file(uint16_t avb_interface) -> std::string;
+    /// open_stream_port() for AVB interface @p avb_interface.
+    void open_stream_port_on(uint16_t avb_interface);
+    /// The base of the stream IDs and MAAP of AVB interface @p avb_interface: its NIC's MAC (told,
+    /// else read), else the entity id's high octets.
+    [[nodiscard]] auto stream_base_mac(uint16_t avb_interface) const -> ieee::Eui48;
+    /// Whether the entity runs a redundant pair of streams (Milan v1.3 8.2): on two AVB interfaces,
+    /// a stream of its model names a redundant peer. GET_MILAN_INFO says REDUNDANCY then.
+    [[nodiscard]] auto runs_redundant_streams() const noexcept -> bool;
+    /// What every start puts back on each AVB interface's SRP: the configured Domain, valid stream
+    /// addresses, the VID in force.
+    void restore_srp_state(TimePoint now);
 
     /// AVB interface @p avb_interface's SRP handler's Class A Domain in force changed: adopted from the
     /// wire, or back to the configured one after a startup or Link Up (Milan
     /// v1.3 4.2.7.2.1). Move that interface's stream frames, MVRP and GET_AVB_INFO to it: each network
     /// has its own Domain (8.3.5).
     void follow_domain(uint16_t avb_interface, nanoavb::DomainInfo const& domain, TimePoint now);
+    /// The NIC's receive VLAN filter holds @p vid in place of the Class A VID it held (interface 0).
+    void follow_class_a_filter(uint16_t vid);
 
-    /// Move AVB interface @p avb_interface's data plane, ACMP's picture of its streams and the Talker
-    /// Advertises to @p domain's VLAN and priority (the follow_domain half that is the streams'; MVRP and
-    /// GET_AVB_INFO are the caller's).
+    /// Move the data plane, ACMP's stream picture and the Talker Advertises
+    /// to @p domain's VLAN and priority (the follow_domain half that is the
+    /// streams'; MVRP and GET_AVB_INFO are the caller's).
+    /// MVRP of each AVB interface moves from @p old_vlan to @p new_vlan; the inputs' VIDs stay registered.
+    void move_vlan_registrations(uint16_t avb_interface, uint16_t old_vlan, uint16_t new_vlan, TimePoint now);
     void move_talker_streams_to(uint16_t avb_interface, nanoavb::DomainInfo const& domain, TimePoint now);
 
     /// The MRP timers of both SRP handlers: Milan v1.3 Table 4.3's under the
@@ -821,7 +884,11 @@ class AvbEntityKit
     void notify_entity_counters();
     /// Stream @p index's identity (ACMP), VLAN and priority (the domain in force) into @p info.
     void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
+    /// Hand MSRP of AVB interface @p avb_interface the talker streams on it, once their addresses are final.
+    void advertise_talker_streams(uint16_t avb_interface, TimePoint time);
+    /// The same on each AVB interface whose streams are up (AvbEntityHost::streams_up).
     void advertise_talker_streams(TimePoint time);
+    void withdraw_talker_streams(uint16_t avb_interface, TimePoint time);
     void withdraw_talker_streams(TimePoint time);
     /// Hand talker stream @p spec's parameters to the MSRP handler again at @p now (a changed
     /// TSpec, address or VLAN): it re-declares a declared stream, a waiting one stays waiting.
@@ -835,6 +902,11 @@ class AvbEntityKit
     /// where the entity installed it, else by the kit's own talker (shift_presentation). The offset
     /// is the stream's from then on when the status is SUCCESS.
     [[nodiscard]] auto apply_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// apply_presentation_offset() to @p idx and, for one of a redundant pair, to its peer too, both or
+    /// neither (Milan v1.3 8.3.2.3.2), the peer's change notified after the response.
+    [[nodiscard]] auto apply_pair_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// The SET_MAX_TRANSIT_TIME notification of stream output @p idx's offset now.
+    void notify_presentation_offset(uint16_t idx);
     /// The kit's own way: the talker shifts the stream's timestamps by the difference from the
     /// configured offset, which the media clock carries. STREAM_IS_RUNNING while the stream is on
     /// the wire (Milan v1.3 5.4.2.30), BAD_ARGUMENTS past 0x7FFFFFFF.
@@ -848,6 +920,9 @@ class AvbEntityKit
     /// Which ACMP runs: IEEE 1722.1-2021's, or under the Milan profile Milan v1.3's
     /// (NanoAvbComponents::use_milan_acmp), with the transmit gate to match.
     void apply_acmp_profile(bool milan);
+    /// What an ACQUIRE_ENTITY gets: exclusive or shared (config acquire_shared), and under the Milan
+    /// profile none at all unless the profile is its variant that grants one (milan_grants_acquire).
+    void apply_acquire_mode();
     /// The ACMP third of the stream callbacks, for whichever ACMP the components run.
     void wire_acmp_callbacks();
     /// IEEE 1722.1 ACMP: probes, the talker connection log, the listener's connect and disconnect.
@@ -860,8 +935,9 @@ class AvbEntityKit
     void wire_milan_listener_connections(nanoavb::NanoAvbMilanAcmpListener& listener);
     /// What a sink with the SRP parameters @p srp follows in SRP.
     [[nodiscard]] static auto probed_talker(atdecc::MilanSrpParameters const& srp) noexcept -> nanoavb::TalkerMatch;
-    /// The stream outputs have destination addresses that are theirs to use (Milan v1.3 4.3.3.1, 5.5.4.1 step 3).
-    [[nodiscard]] auto talker_addresses_valid() const noexcept -> bool;
+    /// Stream output @p stream_index has a destination address that is its to use (Milan v1.3
+    /// 4.3.3.1, 5.5.4.1 step 3): MAAP has it and the SRP of the stream's interface has seen no conflict.
+    [[nodiscard]] auto talker_addresses_valid(uint16_t stream_index) const noexcept -> bool;
     /// talker_addresses_valid() and stream output @p stream_index has a non-zero destination: else the
     /// Milan talker answers a probe TALKER_DEST_MAC_FAIL (Milan v1.3 Section 5.5.4.1 step 3).
     [[nodiscard]] auto talker_dest_mac_valid(uint16_t stream_index) const -> bool;
@@ -869,8 +945,9 @@ class AvbEntityKit
     [[nodiscard]] auto talker_registering_failed(uint16_t stream_index) const -> bool;
     /// The entity is locked by a controller other than @p controller.
     [[nodiscard]] auto locked_out(ieee::Eui64 const& controller) const noexcept -> bool;
-    /// This entity's gPTP grandmaster and domain, as its own ADP reports them.
-    [[nodiscard]] auto own_gptp_state() const noexcept -> atdecc::MilanGptpState;
+    /// This entity's gPTP grandmaster and domain on AVB interface @p avb_interface, as its own ADP there
+    /// reports them.
+    [[nodiscard]] auto own_gptp_state(uint16_t avb_interface) const noexcept -> atdecc::MilanGptpState;
     /// The Talker attribute SRP registers that matches @p srp (Milan v1.3 5.3.8.8).
     [[nodiscard]] auto talker_registration_for(atdecc::MilanSrpParameters const& srp) const -> atdecc::MilanTalkerRegistration;
     /// Stream input @p index as Milan v1.3 Table 5.8 reads it: its sink's binding and SRP
@@ -932,6 +1009,8 @@ class AvbEntityKit
     void apply_input_stopped_states();
     /// A start is a power cycle to a Milan sink (Milan v1.3 5.5.1.4).
     void restart_milan_sinks(TimePoint now);
+    /// The gate and the listener log through the control plane's logger.
+    void log_to_control_plane();
     /// The file a kind of saved state goes in: @p named when the configuration names one; else,
     /// when @p wanted, the file @p name of the entity's state directory; else empty.
     [[nodiscard]] auto state_file(std::string const& named, std::string_view name, bool wanted) -> std::string;
@@ -1091,6 +1170,16 @@ class AvbEntityKit
     /// Without kit_data_plane: a stream input's format through the listener alone, saved in the
     /// stream-formats file; a stream output's is NOT_SUPPORTED (its serializer is made once).
     [[nodiscard]] auto on_stream_format_changed(uint16_t type, uint16_t index, uint64_t format) -> uint8_t;
+    /// on_stream_format_changed() for a stream in no pair: an input takes another channel count, an output
+    /// keeps its one format.
+    [[nodiscard]] auto change_one_format(uint16_t type, uint16_t index, uint64_t format) -> uint8_t;
+    /// For one of a redundant pair (Milan v1.3 8.3.2.3.1): both streams take @p format or neither does, the
+    /// peer's change notified after the response.
+    [[nodiscard]] auto change_pair_format(uint16_t type, uint16_t index, uint16_t peer, uint64_t format) -> uint8_t;
+    [[nodiscard]] auto change_both_formats(uint16_t type, uint16_t index, uint16_t peer, uint64_t format) -> uint8_t;
+    void finish_pair_format(uint16_t type, uint16_t index, uint16_t peer, uint64_t format);
+    /// The redundant peer of stream @p index of descriptor @p type (Milan v1.3 8.2.5); nullopt for none.
+    [[nodiscard]] auto redundant_peer_of(uint16_t type, uint16_t index) const noexcept -> std::optional<uint16_t>;
     [[nodiscard]] auto change_input_format(uint16_t index, uint64_t format) -> uint8_t;
     /// The format in force of stream (@p type, @p index), 0 without one.
     [[nodiscard]] auto current_stream_format(uint16_t type, uint16_t index) const -> uint64_t;
@@ -1198,6 +1287,8 @@ class AvbEntityKit
     /// The CRF STREAM_INPUT crf_recovery() follows: the one an InputStream CRF clock source locates,
     /// none when that is no CRF input, and the first CRF input with no CRF clock source.
     [[nodiscard]] auto crf_recovery_input() const -> std::optional<uint16_t>;
+    /// Whether stream input @p input (none: false) has locked onto its stream.
+    [[nodiscard]] auto input_locked(std::optional<uint16_t> input) const -> bool;
     /// After a kind change, leave each input's pre-joined group that changed and join the new one.
     void rejoin_static_rx_groups();
     /// An input's pre-joined group @p held left and @p group joined in its place (zero: none).
@@ -1211,10 +1302,12 @@ class AvbEntityKit
 
     /// GET_MILAN_INFO's features and the outputs' signal presence (construction).
     void configure_milan();
+    /// The IDENTIFY control shown on the configured LED (identify_led), when one is named.
+    void show_identify_on_led();
+    /// The IDENTIFY control went on or off: the LED follows, and the log says so.
+    void on_identify_changed(bool identifying);
     /// The talker streams' ACMP identities, address validity and presentation offsets.
     void configure_talker_streams();
-    /// Warn when STREAM_OUTPUT @p index names an AVB_INTERFACE other than the entity's one (0).
-    void check_talker_interface(uint16_t index);
     /// The AEM and SRP behaviour the configured atdecc_profile selects (classic or milan13).
     void configure_profile();
     /// MVRP/MSRP for the configured Class A VLAN, and following a Domain's VID.
@@ -1226,6 +1319,15 @@ class AvbEntityKit
     /// The talker's tu follows the grandmaster of this start's Announce handler, none at first, unless
     /// the host follows the gPTP stack's (notify_talker_of_transition).
     void follow_grandmaster();
+    /// Where the TX kick runs, as the configuration says and the port allows, and the frames spread with it.
+    void choose_tx_kick();
+    /// The stream frames spread (stream_shaping), when the TX kick runs off the media tick
+    /// (@p kicked_elsewhere): they wait for their departures in the talker's hold.
+    void spread_stream_frames(bool kicked_elsewhere);
+    /// AVB interface 1's grandmaster from its own ptp4l (gptp_ptp4l_uds_1), for an entity on two interfaces.
+    void follow_interface_1_ptp4l();
+    /// The socket of AVB interface 1's ptp4l: gptp_ptp4l_uds_1, "auto" made the gptp@ instance's.
+    [[nodiscard]] auto interface_1_ptp4l_uds() const -> std::string;
     /// The host takes the grandmaster from ptp4l, or from the Announces, as gptp_grandmaster_source says.
     void follow_configured_grandmaster();
     /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.
@@ -1356,6 +1458,18 @@ class AvbEntityKit
     [[nodiscard]] auto stream_port_config(std::string_view backend) const -> StreamPortConfig;
     /// The control plane up, its stream callbacks wired, the declarations started.
     [[nodiscard]] auto start_control(net::MessageReactor& reactor, TimePoint now) -> Status;
+    /// A SET_CONTROL of CONTROL @p control_index the storage handler took: its bound handler's
+    /// verdict (SUCCESS with none), and a kept control's new value noted for saving.
+    [[nodiscard]] auto control_changed(uint16_t control_index, std::span<uint8_t const> value) -> uint8_t;
+    /// The kept controls' values saved when a change of one waits and the pacer's second is over.
+    void save_control_values_if_due(int64_t now_ns);
+    /// Every kept control a controller has set, to control-values in the state directory.
+    void save_control_values();
+    /// The saved control values back in force (keep_control_value), each as a SET_CONTROL of it.
+    void restore_control_values();
+    void restore_control_value(SavedControlValue const& saved);
+    /// The first part of a stop: what waits to be saved, then the streams and their gates.
+    void stop_data_plane();
     /// What follows the control plane's start, in order: the reader, the configured Domain, the stream
     /// callbacks and VID, the Milan sinks, the saved state, the grandmaster.
     void attach_control_plane(TimePoint now);
@@ -1446,7 +1560,7 @@ class AvbEntityKit
 
     AvbEntityAudioIOConfig const& config_;
     StreamSpecs talker_specs_;
-    /// Each AVB interface's VLAN adopted from the wire (adopt_domain), 0 while it is the configured one.
+    /// The VLAN adopted from the wire (adopt_domain), 0 while it is the configured one.
     std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES> active_vlan_ids_{};
     StreamSpecs listener_specs_;
     /// Each input's pre-joined group (static_rx_group), by listener_specs_ position, from start().
@@ -1577,9 +1691,11 @@ class AvbEntityKit
     /// MAAP dynamic-address acquisition (active only in "maap"
     /// stream_address_mode; ready() defaults true for static MACs).
     std::array<MaapAddressAcquirer, nanoavb::MAX_AVB_INTERFACES> maaps_{};
-    UpstreamTransitFn on_upstream_transit_{};              ///< set_on_upstream_max_transit_time()
-    std::unique_ptr<TalkerTransitTimes> transit_times_{};  ///< this start's, its senders on its handler
-    bool link_up_{false};
+    UpstreamTransitFn on_upstream_transit_{};                  ///< set_on_upstream_max_transit_time()
+    std::unique_ptr<TalkerTransitTimes> transit_times_{};      ///< this start's, its senders on its handler
+    std::array<bool, nanoavb::MAX_AVB_INTERFACES> link_up_{};  ///< see link_up()
+    /// Why the host could not run on config.further_interfaces (add_further_interfaces); empty when it can.
+    std::error_code interfaces_error_{};
 
     /// CRF-input media-clock recovery: fed by the CRF stream input's
     /// timestamps on the RX/reactor thread; consulted by media_rate() on the

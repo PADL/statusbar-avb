@@ -6433,6 +6433,42 @@ TEST(avb_entity_kit_acquire, the_configured_acquire_mode_reaches_the_handler_and
     EXPECT_EQ(answered.status, atdecc::AEM_STATUS_NOT_SUPPORTED);
 }
 
+// atdecc.profile = "milan13-shared-acquire": the Milan profile in everything, with every ACQUIRE_ENTITY
+// granted where Milan v1.3 5.4.2.1 has none answered SUCCESS: a second controller's too, which classic
+// does not grant over the first's. A Milan model with no profile named, and "milan13" named, grant none.
+TEST(avb_entity_kit_acquire, the_milan13_shared_acquire_profile_is_milan13_with_an_acquisition_granted)
+{
+    using Profile = nanoavb::AemCommandHandler::Profile;
+    auto const acquire_status = [](KitUnderTest& kit, ieee::Eui64 const& controller = RATE_CONTROLLER_A) {
+        atdecc::AemDu header{};
+        header.init_command(atdecc::AEM_COMMAND_ACQUIRE_ENTITY, atdecc::aem::AemAcquireEntityPayload::LENGTH);
+        header.controller_entity_id = controller;
+        atdecc::aem::AemAcquireEntityPayload const asked{};
+        std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+        return kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out).status;
+    };
+    KitUnderTest variant{make_config(2, "milan13-shared-acquire")};
+    auto& aem = variant->host().components().aem_handler;
+    EXPECT_TRUE(aem.profile() == Profile::milan13);
+    EXPECT_TRUE(aem.milan_acquire());
+    EXPECT_TRUE(variant->host().components().acmp_is_milan());
+    EXPECT_EQ(acquire_status(variant), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(aem.is_acquired());
+    EXPECT_EQ(acquire_status(variant, RATE_CONTROLLER_B), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(aem.acquiring_controller() == RATE_CONTROLLER_B);
+
+    KitUnderTest named{make_config(2, "milan13")};
+    EXPECT_FALSE(named->host().components().aem_handler.milan_acquire());
+    EXPECT_EQ(acquire_status(named), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    KitUnderTest by_model{make_config(2, "", true)};
+    EXPECT_TRUE(by_model->host().components().aem_handler.profile() == Profile::milan13);
+    EXPECT_EQ(acquire_status(by_model), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    KitUnderTest classic{make_config(2, "classic")};
+    EXPECT_FALSE(classic->host().components().aem_handler.milan_acquire());
+    EXPECT_EQ(acquire_status(classic), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_NE(acquire_status(classic, RATE_CONTROLLER_B), atdecc::AEM_STATUS_SUCCESS);
+}
+
 //
 // The kit's CRF media clock recovery and the host's CRF consumers
 //
