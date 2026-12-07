@@ -194,10 +194,11 @@ inline constexpr size_t MAX_ENTITY_AUDIO_STREAMS = 16;
 /// CLOCK_DOMAIN, up to AvbEntityHost::MAX_CLOCK_DOMAINS domains.
 inline constexpr size_t MAX_ENTITY_CRF_STREAMS = 4;
 
-/// Upper bound on the descriptors of one direction the data plane composes:
-/// 16 audio + 4 CRF. A blob declaring more is an error, not a truncation.
-/// What it sizes: docs/AVB_ENTITY_KIT.md.
-inline constexpr size_t MAX_ENTITY_STREAMS = MAX_ENTITY_AUDIO_STREAMS + MAX_ENTITY_CRF_STREAMS;
+/// Upper bound on streams per direction the data plane composes. The blob may
+/// declare more (the spec allows 65535); deriving specs from such a blob is an
+/// error rather than a silent truncation. The build sets it (see
+/// srp_capacity.hpp). What it sizes: docs/AVB_ENTITY_KIT.md.
+inline constexpr size_t MAX_ENTITY_STREAMS = srp::MAX_ENTITY_STREAMS;
 
 using StreamSpecs = sg14::inplace_vector<StreamSpec, MAX_ENTITY_STREAMS>;
 
