@@ -56,9 +56,12 @@ talker_on_listener = true
 
 # ----------------------------------------------------------------------------
 # Optional overrides -- intentionally left at their (correct) built-in defaults.
-# The entity_id is the modified-EUI-64 of the NIC MAC and the entity_model_id is
-# a well-formed EUI-64; do NOT override these unless you know the AVDECC
-# identity rules, as a malformed value makes controllers reject the entity.
+# The entity_id is the modified-EUI-64 of the NIC MAC. The entity_model_id is
+# derived from the model that is loaded: the same model has the same ID on
+# every device, and any change of the model gives another, so a controller
+# never shows a model it read from an older one. Do NOT override these unless
+# you know the AVDECC identity rules, as a malformed value makes controllers
+# reject the entity; a model_id set here is yours to change with the model.
 # ----------------------------------------------------------------------------
 # [entity]
 # id = "88:a2:9e:ff:fe:82:83:00"

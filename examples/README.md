@@ -96,11 +96,12 @@ Milan controllers do not connect it, so a Milan controller sees the AAF
 side as it does on the default model.
 
 The variant has its own entity model ID, since a controller keeps a model
-it has read by that ID. `verify_models.py` holds it to every Milan rule but
+it has read by that ID: the entity derives the ID from the model it loads,
+with nothing to set. `verify_models.py` holds it to every Milan rule but
 the one on input port maps, and to that one too for any port with a static
-mapping of a stream that is not AM824. To run it, uncomment the two lines in
-`/etc/statusbar-avb/am824-aaf-bridge.toml` that name
-`entity_am824_aaf_bridge_mac.bin` and its `[entity] model_id`.
+mapping of a stream that is not AM824. To run it, uncomment the line in
+`/etc/statusbar-avb/am824-aaf-bridge.toml` that names
+`entity_am824_aaf_bridge_mac.bin`.
 
 ### gPTP as a media clock source
 

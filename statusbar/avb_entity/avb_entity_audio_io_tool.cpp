@@ -58,10 +58,10 @@ struct Config
         // entity_id / entity_name left as sentinels (zero / empty): main()
         // derives a per-node-unique entity_id from the interface MAC
         // (modified EUI-64) and entity_name from the hostname unless --entity.id
-        // / --entity.name override them. entity_model_id stays fixed (it
-        // identifies the shared descriptor MODEL, not this instance).
+        // / --entity.name override them. entity_model_id is left unset: the
+        // entity then reports the one derived from the model it loads
+        // (derived_entity_model_id), unless --entity.model_id gives one.
         .entity_id = ieee::Eui64{},
-        .entity_model_id = ieee::Eui64{0x70, 0xB3, 0xD5, 0xED, 0xCF, 0x00, 0x00, 0x00},
         // interface_name has no default — --interface is required.
         // JDKS OUI-36 multicast (NOT the 91:E0:F0 MAAP pool). CRF = top of range.
         .am824_talker_dest_mac = {0x71, 0xB3, 0xD5, 0xED, 0xCF, 0xFD},

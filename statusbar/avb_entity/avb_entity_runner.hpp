@@ -110,7 +110,11 @@ inline void add_identity_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOC
 {
     specs.add<ieee::Eui64>("entity.id", "Entity ID (EUI-64)", entity.entity_id, [&entity](auto v) { entity.entity_id = v; });
     specs.add<ieee::Eui64>(
-        "entity.model_id", "Entity Model ID (EUI-64)", entity.entity_model_id, [&entity](auto v) { entity.entity_model_id = v; });
+        "entity.model_id",
+        "Entity Model ID (EUI-64). Not given, it is derived from the model: the same model has the same ID everywhere, "
+        "and any change of the model gives another",
+        entity.entity_model_id,
+        [&entity](auto v) { entity.entity_model_id = v; });
     specs.add_device(
         "interface", "Network interface (required, e.g. eth0)", "", [&entity](auto v) { entity.interface_name = std::string{v}; });
     specs.add_device(

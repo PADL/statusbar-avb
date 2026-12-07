@@ -13,6 +13,7 @@
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_entity_counters.hpp"
+#include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
@@ -955,6 +956,60 @@ TEST(am824_aaf_bridge, each_interface_reports_its_own_link_delay)
     EXPECT_EQ(host.avb_info(1).propagation_delay, uint32_t{700});
     EXPECT_EQ(told(0), 1);
     EXPECT_EQ(told(1), 2);
+}
+
+// IEEE 1722.1-2021 6.2.2.8: entities with one entity_model_id have one model, and a controller keeps a
+// model it has read by that ID. A derived ID is the OUI-36 70-B3-D5-ED-C and 28 bits of a hash of what
+// decides the static model: the blob, the ATDECC version it is sent in, the profile. The values are
+// pinned: a model must keep its ID from one build to the next.
+TEST(entity_model_id, a_derived_id_follows_the_blob_the_version_and_the_profile)
+{
+    std::array<uint8_t, 3> const blob{1, 2, 3};
+    std::array<uint8_t, 3> const other{1, 2, 4};
+    EXPECT_EQ(derived_entity_model_id(blob, "2021", true).to_uint64(), uint64_t{0x70B3'D5ED'CCDE'C390});
+    EXPECT_EQ(derived_entity_model_id(blob, "2021", false).to_uint64(), uint64_t{0x70B3'D5ED'C7F3'4F0F});
+    EXPECT_EQ(derived_entity_model_id(blob, "2016", true).to_uint64(), uint64_t{0x70B3'D5ED'C810'6981});
+    EXPECT_EQ(derived_entity_model_id(other, "2021", true).to_uint64(), uint64_t{0x70B3'D5ED'C293'E242});
+    EXPECT_EQ(derived_entity_model_id({}, "", false).to_uint64(), uint64_t{0x70B3'D5ED'C9FB'9A17});
+    EXPECT_EQ(derived_entity_model_id(blob, "2021", true), derived_entity_model_id(blob, "2021", true));
+}
+
+// The bridge's models each report an ID of their own when the configuration gives none, in the ENTITY
+// descriptor and so in ADP; one the configuration gives stands; and nothing a controller sets moves it.
+TEST(entity_model_id, each_model_reports_its_own_unless_the_configuration_gives_one)
+{
+    auto const reported = [](AvbEntityAudioIOConfig config) {
+        BridgeUnderTest bridge{std::move(config), false, false};
+        return bridge->components().adp_advertiser.adpdu().entity_model_id;
+    };
+    auto plain = config_with("entity_am824_aaf_bridge_mac.bin");
+    plain.entity_model_id = {};
+    auto redundant = redundant_bridge_config();
+    redundant.entity_model_id = {};
+    auto const plain_id = reported(plain);
+    auto const redundant_id = reported(redundant);
+    EXPECT_EQ(plain_id, derived_entity_model_id(plain.descriptor_storage_blob, "2016", false));
+    EXPECT_EQ(plain_id.to_uint64() >> 28U, DERIVED_MODEL_ID_PREFIX >> 28U);
+    EXPECT_TRUE(!(plain_id == redundant_id));
+    EXPECT_EQ(reported(plain), plain_id);  // the same on every start
+
+    // The profile and the version change what a controller reads: another ID for each.
+    auto milan = plain;
+    milan.atdecc_profile = "milan13";
+    EXPECT_EQ(reported(milan), derived_entity_model_id(plain.descriptor_storage_blob, "2021", true));
+    auto versioned = plain;
+    versioned.atdecc_version = "2021";
+    EXPECT_EQ(reported(versioned), derived_entity_model_id(plain.descriptor_storage_blob, "2021", false));
+
+    // What identifies the device, not the model, is not in it.
+    auto renamed = plain;
+    renamed.entity_name = "another name";
+    renamed.entity_id = ieee::Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x99};
+    EXPECT_EQ(reported(renamed), plain_id);
+
+    auto given = plain;
+    given.entity_model_id = ieee::Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    EXPECT_EQ(reported(given), given.entity_model_id);
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_am824_aaf_bridge_test)

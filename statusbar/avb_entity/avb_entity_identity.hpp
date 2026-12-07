@@ -18,7 +18,9 @@
 #include <unistd.h>
 
 #include <array>
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -71,6 +73,47 @@ namespace statusbar::avb_entity {
     return told_mac ? *told_mac : stream_base_mac_for(interface_name, entity_id);
 }
 
+/// The first 36 bits of an entity model ID made by derived_entity_model_id(): the OUI-36 70-B3-D5-ED-C.
+inline constexpr uint64_t DERIVED_MODEL_ID_PREFIX = 0x70B3'D5ED'C000'0000ULL;
+/// The 28 bits after it, which the model's hash fills.
+inline constexpr uint64_t DERIVED_MODEL_ID_HASH_MASK = 0x0000'0000'0FFF'FFFFULL;
+
+/// 64-bit FNV-1a of @p bytes, carried on from @p hash.
+template <typename Bytes>
+[[nodiscard]] constexpr auto fnv1a_64(Bytes const& bytes, uint64_t hash = 0xCBF2'9CE4'8422'2325ULL) noexcept -> uint64_t
+{
+    for (auto const b : bytes) {
+        hash = (hash ^ static_cast<uint8_t>(b)) * 0x0000'0100'0000'01B3ULL;
+    }
+    return hash;
+}
+
+/// An entity model ID for a model nobody gave one: DERIVED_MODEL_ID_PREFIX, then 28 bits of a hash of
+/// everything that decides the static model a controller reads: the descriptor @p blob, the
+/// @p atdecc_version its descriptors are sent in, and whether it is served under the Milan profile.
+///
+/// A controller keeps a model it has read by this ID (IEEE 1722.1-2021 6.2.2.8: entities with one ID have
+/// one model), so two models must not share one and one model must keep its own: the same blob, version
+/// and profile give the same ID on every device and every start, and a change of any gives another.
+/// Nothing a controller can set (a name, a format, a sampling rate) is in the hash.
+[[nodiscard]] inline auto derived_entity_model_id(
+    std::span<uint8_t const> const blob, std::string_view const atdecc_version, bool const milan) noexcept -> ieee::Eui64
+{
+    std::string_view const profile = milan ? "milan" : "ieee";
+    uint64_t const hash = fnv1a_64(profile, fnv1a_64(atdecc_version, fnv1a_64(blob)));
+    uint64_t const folded = (hash ^ (hash >> 28U) ^ (hash >> 56U)) & DERIVED_MODEL_ID_HASH_MASK;
+    return ieee::Eui64{}.from_uint64(DERIVED_MODEL_ID_PREFIX | folded);
+}
+
+/// The entity model ID @p config's entity reports: the one it gives ([entity] model_id), else the one
+/// derived from its model (derived_entity_model_id).
+[[nodiscard]] inline auto entity_model_id_of(AvbEntityAudioIOConfig const& config) -> ieee::Eui64
+{
+    return config.entity_model_id.is_set()
+        ? config.entity_model_id
+        : derived_entity_model_id(config.descriptor_storage_blob, effective_atdecc_version(config), is_milan_profile(config));
+}
+
 /// The descriptor handler of the entity @p config describes. Symbol-aware: the
 /// descriptors are served from the blob through a DescriptorStorageHandler
 /// (which keeps the blob and its symbol table) instead of a parsed EntityModel,
@@ -83,7 +126,7 @@ namespace statusbar::avb_entity {
     return EntityIdentityDescriptorHandler{
         storage,
         config.entity_id,
-        config.entity_model_id,
+        entity_model_id_of(config),
         config.firmware_version,
         config.entity_name,
         config.interface_mac ? config.interface_mac : net::read_interface_mac(config.interface_name),

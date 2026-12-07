@@ -25,8 +25,9 @@ interface = "eth0"
 # mappings; Milan v1.3 5.3.3.9 forbids static maps there. This variant gives the
 # AM824 input port a static map (AM824 is not a Milan format; Milan controllers
 # do not connect it) and keeps the AAF input's mappings dynamic. It has its own
-# entity model ID, since a controller keeps a model it has read by that ID.
-# To use it, uncomment this line and the [entity] model_id at the end:
+# entity model ID, since a controller keeps a model it has read by that ID: the
+# ID is derived from the model, with nothing to set. To use it, uncomment this
+# line:
 #
 # descriptor-storage = "/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_mac.bin"
 
@@ -40,8 +41,8 @@ interface = "eth0"
 # `systemctl enable --now gptp@eth1` (linuxptp4avb 0.4.4 or later): the
 # entity takes interface 1's grandmaster from that instance's socket
 # (gptp.ptp4l_uds_1, by default /var/run/ptp4l-<interface_1>). It has its
-# own entity model ID too. To use it, uncomment these two lines and give
-# the [entity] model_id at the end "70:b3:d5:ff:fe:ed:c0:06":
+# own entity model ID too, derived like the others. To use it, uncomment
+# these two lines:
 #
 # descriptor-storage = "/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_redundant.bin"
 # interface_1 = "eth1"
@@ -50,7 +51,7 @@ interface = "eth0"
 # Send a stream only while a listener is connected to it.
 talker_on_listener = true
 
-# The Mac-compatible model's own entity model ID (see descriptor-storage above);
-# the redundant model's is 70:b3:d5:ff:fe:ed:c0:06.
+# The entity model ID is derived from the model that is loaded. One given here
+# stands instead, and is then yours to change whenever the model changes:
 # [entity]
-# model_id = "70:b3:d5:ff:fe:ed:c0:05"
+# model_id = "70:b3:d5:ed:c0:00:00:01"

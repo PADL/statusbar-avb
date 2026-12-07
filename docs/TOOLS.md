@@ -59,7 +59,7 @@ statusbar-avb-audio-io       --interface=eth0
 statusbar-avb-audio-io       --interface=eth0 --descriptor-storage=my_entity.bin --net.backend=xdp
 statusbar-avb-tone-generator --interface=eth0 --streams=aaf+crf --tone.base_note=60
 statusbar-avb-am824-aaf-bridge --interface=eth0
-statusbar-avb-am824-aaf-bridge --interface=eth0 --descriptor-storage=/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_mac.bin --entity.model_id=70:b3:d5:ff:fe:ed:c0:05
+statusbar-avb-am824-aaf-bridge --interface=eth0 --descriptor-storage=/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_mac.bin
 statusbar-avb-am824-io       --interface=eth0 --descriptor-storage=entity.bin
 statusbar-avb-stereo-io      --interface=eth0 --ptp.driver=linuxptp --ptp.device=/dev/ptp0
 statusbar-nanoavb            --interface=eth0 --ptp.driver=system

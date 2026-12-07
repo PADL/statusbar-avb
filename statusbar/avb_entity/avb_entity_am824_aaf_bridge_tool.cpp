@@ -48,8 +48,9 @@ struct Config
     avb_entity::EntityToolOptions tool;
 
     avb_entity::AvbEntityAudioIOConfig entity{
+        // entity_model_id is left unset: each of the bridge's models reports the one
+        // derived from it (derived_entity_model_id), unless --entity.model_id gives one.
         .entity_id = ieee::Eui64{},
-        .entity_model_id = ieee::Eui64{0x70, 0xB3, 0xD5, 0xFF, 0xFE, 0xED, 0xC0, 0x04},
         // JDKS OUI-36 multicast, below the tone generator's.
         .am824_talker_dest_mac = {0x71, 0xB3, 0xD5, 0xED, 0xCF, 0xF9},
         .aaf_talker_dest_mac = {0x71, 0xB3, 0xD5, 0xED, 0xCF, 0xFA},
