@@ -1119,8 +1119,8 @@ kernel's LED class (`/sys/class/leds/ACT` is the Raspberry Pi 5's green
 LED): while the IDENTIFY control is 255 the kit hands that LED to the
 kernel's timer trigger, which blinks it, and at 0 gives it back the trigger
 it had (`IdentifyLed`). With no LED named, a line in the log is the only
-sign. A model needs an IDENTIFY control for any of this; the tone
-generator's models have one.
+sign. A model needs an IDENTIFY control for any of this; every model the
+entity tools ship has one.
 
 An acquisition has a knob of its own, `atdecc.acquire_shared`, off by
 default. Some controllers acquire every entity they use and keep it, and

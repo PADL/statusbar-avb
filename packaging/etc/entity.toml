@@ -38,6 +38,14 @@ descriptor-storage = "/usr/local/share/statusbar-avb/entity_audio.bin"
 [tone]
 freq_hz = 440.0
 
+# The LED that shows the IDENTIFY control: while a controller has it on, the LED
+# blinks, and when it is off again the LED goes back to what it did (Milan v1.3
+# 5.3.12). A directory of the kernel's LED class; this one is the Raspberry Pi
+# 5's green ACT LED, which shows SD card activity otherwise. On a host with no
+# such LED the entity says so in its log and carries on. led = "" for none.
+[identify]
+led = "/sys/class/leds/ACT"
+
 # Talker gate: only put a stream on the wire once a downstream listener is
 # MSRP-ready / ACMP-connected. Set false to stream unconditionally from
 # link-up (legacy / debugging).

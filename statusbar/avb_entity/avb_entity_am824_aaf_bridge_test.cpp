@@ -1012,4 +1012,44 @@ TEST(entity_model_id, each_model_reports_its_own_unless_the_configuration_gives_
     EXPECT_EQ(reported(given), given.entity_model_id);
 }
 
+// Milan v1.3 5.3.3.10, 5.3.12: the bridge's models carry an IDENTIFY control, so a controller can ask the
+// box to show itself. ADP says which control it is, it takes 255 and 0 and no other value, and the owner is
+// told each change.
+TEST(am824_aaf_bridge, each_model_has_an_identify_control_a_controller_can_set)
+{
+    for (char const* const model : {"entity_am824_aaf_bridge_mac.bin", "entity_am824_aaf_bridge_redundant.bin"}) {
+        auto config = config_with(model);
+        if (std::string_view{model}.find("redundant") != std::string_view::npos) {
+            config = redundant_bridge_config();
+        }
+        config.atdecc_profile = "milan13";
+        BridgeUnderTest bridge{std::move(config), false, false};
+        auto& aem = bridge->components().aem_handler;
+        auto const index = aem.identify_control_index();
+        EXPECT_TRUE(index.has_value());
+        auto const& adpdu = bridge->components().adp_advertiser.adpdu();
+        EXPECT_TRUE(adpdu.has_entity_capability(atdecc::entity_capabilities::AEM_IDENTIFY_CONTROL_INDEX_VALID));
+        EXPECT_EQ(adpdu.identify_control_index.get(), index.value_or(0xFFFF));
+        std::vector<bool> shown;
+        aem.set_identify_changed([&shown](bool const identifying) { shown.push_back(identifying); });
+        auto const set_identify = [&aem, &index](uint8_t const value) {
+            std::array<uint8_t, atdecc::aem::AemControlPayloadHeader::LENGTH + 1> body{};
+            span_store(
+                std::span<uint8_t>{body},
+                atdecc::aem::AemControlPayloadHeader{
+                    .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index.value_or(0)});
+            body.back() = value;
+            atdecc::AemDu header{};
+            header.init_command(
+                atdecc::AEM_COMMAND_SET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+            std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+            return aem.handle_command(header, body, out).status;
+        };
+        EXPECT_EQ(set_identify(255), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(set_identify(7), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+        EXPECT_EQ(set_identify(0), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE((shown == std::vector<bool>{true, false}));
+    }
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_am824_aaf_bridge_test)

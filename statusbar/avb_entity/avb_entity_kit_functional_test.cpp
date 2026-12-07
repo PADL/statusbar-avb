@@ -3174,8 +3174,7 @@ TEST(avb_entity_kit_identify, a_controllers_identify_blinks_the_configured_led_a
         return line;
     };
     {
-        auto config = make_io_config(LISTENER_ID, "milan13");
-        config.descriptor_storage_blob = load_file(entity_tone_bin_path());  // a model with an IDENTIFY control
+        auto config = make_io_config(LISTENER_ID, "milan13");  // the audio-io model, which has an IDENTIFY control
         config.identify_led = dir.string();
         KitUnderTest kit{config};
         bring_up(kit);

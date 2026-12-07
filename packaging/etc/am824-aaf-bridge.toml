@@ -47,6 +47,14 @@ interface = "eth0"
 # descriptor-storage = "/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_redundant.bin"
 # interface_1 = "eth1"
 
+# The LED that shows the IDENTIFY control: while a controller has it on, the LED
+# blinks, and when it is off again the LED goes back to what it did (Milan v1.3
+# 5.3.12). A directory of the kernel's LED class; this one is the Raspberry Pi
+# 5's green ACT LED, which shows SD card activity otherwise. On a host with no
+# such LED the entity says so in its log and carries on. led = "" for none.
+[identify]
+led = "/sys/class/leds/ACT"
+
 [gate]
 # Send a stream only while a listener is connected to it.
 talker_on_listener = true
