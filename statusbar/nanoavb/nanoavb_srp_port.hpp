@@ -28,7 +28,8 @@
 namespace statusbar::nanoavb {
 
 /// SrpPort's MSRP handler: 32 streams of its own, the participant sized for discovery.
-using SrpPortMsrpHandler = MsrpHandler<32, statusbar::srp::msrp::DiscoveryMsrpLimits>;
+using SrpPortMsrpHandler =
+    MsrpHandler<std::max<size_t>(32, statusbar::srp::MAX_ENTITY_STREAMS), statusbar::srp::msrp::DiscoveryMsrpLimits>;
 
 /// What an SrpPort runs on: the interface, the configured Domain and the MRP tables.
 struct SrpPortConfig

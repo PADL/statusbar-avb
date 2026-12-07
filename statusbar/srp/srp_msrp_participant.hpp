@@ -64,12 +64,12 @@ struct DefaultMsrpLimits
 {
     /// Own talker streams, the peer advertises our listener streams reserve against, and foreign
     /// advertises a bridge propagates, up to MsrpConfig's max minus reserved_talker_advertise.
-    static constexpr size_t max_talker_advertise = 64;
+    static constexpr size_t max_talker_advertise = std::max<size_t>(64, (2 * MAX_ENTITY_STREAMS) + 16);
     /// One peer TalkerFailed per listener stream.
-    static constexpr size_t max_talker_failed = 32;
+    static constexpr size_t max_talker_failed = std::max<size_t>(32, MAX_ENTITY_STREAMS);
     /// Its own Listener declarations and the peers' declarations for its talker
     /// streams (see MsrpConfig::reserved_listeners).
-    static constexpr size_t max_listeners = 64;
+    static constexpr size_t max_listeners = std::max<size_t>(64, (2 * MAX_ENTITY_STREAMS) + 16);
     static constexpr size_t max_domains = 8;
     static constexpr size_t max_observers = 16;
     static constexpr size_t max_interesting_stream_ids = std::max<size_t>(32, MAX_ENTITY_STREAMS + 16);
@@ -87,7 +87,7 @@ struct DiscoveryMsrpLimits
     static constexpr size_t max_listeners = 64;
     static constexpr size_t max_domains = 8;
     static constexpr size_t max_observers = 16;
-    static constexpr size_t max_interesting_stream_ids = 32;
+    static constexpr size_t max_interesting_stream_ids = std::max<size_t>(32, MAX_ENTITY_STREAMS + 16);
 };
 
 using mrp::AttributeRecord;
