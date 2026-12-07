@@ -200,14 +200,17 @@ void TalkerStreams::mark_open(uint16_t const stream_index, bool const open) noex
     }
 }
 
-void TalkerStreams::set_vlan(uint16_t const vlan_id, uint8_t const pcp) noexcept
+void TalkerStreams::set_vlan_on(uint16_t const avb_interface, uint16_t const vlan_id, uint8_t const pcp) noexcept
 {
-    bool const moved = vlan_id_.exchange(vlan_id, std::memory_order_relaxed) != vlan_id;
-    if (stream_pcp_.exchange(pcp, std::memory_order_relaxed) == pcp && !moved) {
+    if (avb_interface >= vlan_ids_.size()) {
+        return;
+    }
+    bool const moved = vlan_ids_.at(avb_interface).exchange(vlan_id, std::memory_order_relaxed) != vlan_id;
+    if (stream_pcps_.at(avb_interface).exchange(pcp, std::memory_order_relaxed) == pcp && !moved) {
         return;
     }
     for (auto const& slot : slots_) {
-        if (on_frames_changed_) {
+        if (on_frames_changed_ && slot.spec.avb_interface_index == avb_interface) {
             on_frames_changed_(slot.spec.index);
         }
     }
@@ -579,19 +582,20 @@ void TalkerStreams::follow_streaming(uint16_t const stream_index, bool const on)
 void TalkerStreams::send_stream_frame(TalkerStreamSlot const& slot, std::span<uint8_t const> const payload)
 {
     if (auto* const port = port_for(slot); port != nullptr) {
-        send_on(*port, slot.dest_mac, payload);
+        send_on(*port, slot.spec.avb_interface_index, slot.dest_mac, payload);
     }
 }
 
-void TalkerStreams::send_on(StreamPort& port, ieee::Eui48 const& dest_mac, std::span<uint8_t const> const payload)
+void TalkerStreams::send_on(
+    StreamPort& port, uint16_t const avb_interface, ieee::Eui48 const& dest_mac, std::span<uint8_t const> const payload)
 {
     StreamPort::Guard const guard{port};
     auto tx = port.port().tx_start();
     if (!tx) {
         return;
     }
-    size_t const length =
-        build_stream_frame(tx->buffer, dest_mac, port.port().hardware_address(), vlan_id(), stream_pcp(), payload);
+    size_t const length = build_stream_frame(
+        tx->buffer, dest_mac, port.port().hardware_address(), vlan_id(avb_interface), stream_pcp(avb_interface), payload);
     if (length == 0) {
         (void)port.port().tx_cancel(tx->handle);
         return;
@@ -844,7 +848,8 @@ auto TalkerStreams::frame_template(uint16_t const stream_index, ieee::Eui48 cons
     if (slot == nullptr) {
         return std::nullopt;
     }
-    auto const header = stream_frame_header(slot->dest_mac, src_mac, vlan_id(), stream_pcp());
+    auto const interface = slot->spec.avb_interface_index;
+    auto const header = stream_frame_header(slot->dest_mac, src_mac, vlan_id(interface), stream_pcp(interface));
     if (slot->aaf) {
         return aaf_frame_template(*slot->aaf, slot->aaf_samples, header);
     }

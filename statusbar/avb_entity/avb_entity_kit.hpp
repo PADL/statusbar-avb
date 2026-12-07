@@ -448,8 +448,9 @@ class AvbEntityKit
     [[nodiscard]] auto host() noexcept -> AvbEntityHost& { return host_; }
     [[nodiscard]] auto host() const noexcept -> AvbEntityHost const& { return host_; }
 
-    /// The VLAN the streams use now: the adopted one, else the configured one.
-    [[nodiscard]] auto current_vlan_id() const noexcept -> uint16_t;
+    /// The VLAN AVB interface @p avb_interface's streams use now (interface 0 by default): the one its MSRP
+    /// adopted, else the configured one.
+    [[nodiscard]] auto current_vlan_id(uint16_t avb_interface = 0) const noexcept -> uint16_t;
     [[nodiscard]] auto talker() noexcept -> TalkerStreams& { return *talker_; }
     /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds: to the talker, for the
     /// timestamps of the streams it sends on that interface, and to the listener, for the presentation times
@@ -696,15 +697,16 @@ class AvbEntityKit
     /// Talker attribute on it (Milan v1.3 4.3.3.1).
     void note_talker_probe(uint16_t stream_index, TimePoint now);
 
-    /// The SRP handler's Class A Domain in force changed: adopted from the
+    /// AVB interface @p avb_interface's SRP handler's Class A Domain in force changed: adopted from the
     /// wire, or back to the configured one after a startup or Link Up (Milan
-    /// v1.3 4.2.7.2.1). Move the stream frames, MVRP and GET_AVB_INFO to it.
-    void follow_domain(nanoavb::DomainInfo const& domain, TimePoint now);
+    /// v1.3 4.2.7.2.1). Move that interface's stream frames, MVRP and GET_AVB_INFO to it: each network
+    /// has its own Domain (8.3.5).
+    void follow_domain(uint16_t avb_interface, nanoavb::DomainInfo const& domain, TimePoint now);
 
-    /// Move the data plane, ACMP's stream picture and the Talker Advertises
-    /// to @p domain's VLAN and priority (the follow_domain half that is the
-    /// streams'; MVRP and GET_AVB_INFO are the caller's).
-    void move_talker_streams_to(nanoavb::DomainInfo const& domain, TimePoint now);
+    /// Move AVB interface @p avb_interface's data plane, ACMP's picture of its streams and the Talker
+    /// Advertises to @p domain's VLAN and priority (the follow_domain half that is the streams'; MVRP and
+    /// GET_AVB_INFO are the caller's).
+    void move_talker_streams_to(uint16_t avb_interface, nanoavb::DomainInfo const& domain, TimePoint now);
 
     // The constructor's steps.
     void make_listener_streams(std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* audio_sink);
@@ -1081,8 +1083,8 @@ class AvbEntityKit
 
     AvbEntityAudioIOConfig const& config_;
     StreamSpecs talker_specs_;
-    /// The VLAN adopted from the wire (adopt_domain), 0 while it is the configured one.
-    uint16_t active_vlan_id_{0};
+    /// Each AVB interface's VLAN adopted from the wire (adopt_domain), 0 while it is the configured one.
+    std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES> active_vlan_ids_{};
     StreamSpecs listener_specs_;
     uint32_t sample_rate_;
     /// The owning entity's blob-backed descriptor handler; carries the

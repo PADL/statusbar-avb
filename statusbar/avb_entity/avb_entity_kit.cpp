@@ -308,17 +308,16 @@ void AvbEntityKit::apply_srp_profile(bool const milan)
     // Class A Domain adopted from the wire (4.2.7.2.1), the instant leave
     // (4.2.7.2.2) and a Talker attribute declared only while a listener
     // wants the stream (4.3.3.1).
-    // The stream frames have one VLAN, interface 0's Domain's: only interface 0 adopts one from the wire, and
-    // the streams of every interface move with it (follow_domain).
+    // Each AVB interface adopts its network's Domain, and its streams move with it (follow_domain): the two
+    // networks of a redundant entity need not agree (Milan v1.3 8.3.5).
     for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
         auto& msrp = host_.components().msrp(i);
-        msrp.set_adopt_domain(milan && i == 0);
+        msrp.set_adopt_domain(milan);
         msrp.set_instant_leave(milan);
         msrp.set_talker_waits_for_listener(milan);
+        msrp.set_on_domain_adopted([this, i](DomainInfo const& domain, TimePoint const now) { follow_domain(i, domain, now); });
     }
     apply_mrp_timers(milan);
-    host_.components().msrp_handler.set_on_domain_adopted(
-        [this](DomainInfo const& domain, TimePoint const now) { follow_domain(domain, now); });
 }
 
 auto AvbEntityKit::static_dest_mac_for(StreamKind const kind) const noexcept -> ieee::Eui48
@@ -1057,29 +1056,30 @@ auto AvbEntityKit::talker_kind_of(uint16_t const index) const noexcept -> Stream
     return StreamKind::other;
 }
 
-void AvbEntityKit::follow_domain(DomainInfo const& domain, TimePoint const now)
+void AvbEntityKit::follow_domain(uint16_t const avb_interface, DomainInfo const& domain, TimePoint const now)
 {
     // Milan v1.3 4.2.7.2.1: the Class A Domain registered from the wire has
     // replaced ours, or a startup or Link Up has brought the configured one
     // back, and the SRP handler has re-declared it. MVRP follows the VLAN,
     // the streams move (move_talker_streams_to), and the registered
-    // controllers hear the new mapping (GET_AVB_INFO, Table 5.20).
-    uint16_t const old_vlan = current_vlan_id();
-    // The streams of every interface take the one VLAN, and each interface's MVRP registers it.
-    for (uint16_t i = 0; domain.sr_class_vid != old_vlan && i < host_.avb_interface_count(); ++i) {
-        (void)host_.components().mvrp(i).withdraw_vlan(old_vlan, now);
-        (void)host_.components().mvrp(i).register_vlan(domain.sr_class_vid, now);
+    // controllers hear the new mapping (GET_AVB_INFO, Table 5.20). All of it
+    // on the interface whose Domain it is.
+    if (uint16_t const old_vlan = current_vlan_id(avb_interface); domain.sr_class_vid != old_vlan) {
+        (void)host_.components().mvrp(avb_interface).withdraw_vlan(old_vlan, now);
+        (void)host_.components().mvrp(avb_interface).register_vlan(domain.sr_class_vid, now);
     }
-    move_talker_streams_to(domain, now);
-    (void)host_.components().aem_handler.notify_avb_info_changed(0);
+    move_talker_streams_to(avb_interface, domain, now);
+    (void)host_.components().aem_handler.notify_avb_info_changed(avb_interface);
     host_.ctl_log().status(
-        "msrp: the Class A domain in force: priority {} vlan {} ({})",
+        "msrp: the Class A domain in force on interface {}: priority {} vlan {} ({})",
+        avb_interface,
         domain.sr_class_priority,
         domain.sr_class_vid,
-        active_vlan_id_ == 0 && domain.sr_class_priority == 3 ? logging::lit("configured") : logging::lit("adopted from the wire"));
+        active_vlan_ids_.at(avb_interface) == 0 && domain.sr_class_priority == 3 ? logging::lit("configured")
+                                                                                 : logging::lit("adopted from the wire"));
 }
 
-void AvbEntityKit::move_talker_streams_to(DomainInfo const& domain, TimePoint const now)
+void AvbEntityKit::move_talker_streams_to(uint16_t const avb_interface, DomainInfo const& domain, TimePoint const now)
 {
     // The stream frames take the new VLAN and priority at once; ACMP's
     // picture of each stream (what a TX_RESPONSE and GET_STREAM_INFO carry)
@@ -1087,10 +1087,11 @@ void AvbEntityKit::move_talker_streams_to(DomainInfo const& domain, TimePoint co
     // new VLAN and priority, the participant leaving its old value first
     // (IEEE 802.1Q 10.7). A host not yet advertising declares them when it
     // does, from the same picture (make_talker_srp_info).
-    active_vlan_id_ = domain.sr_class_vid == config_.vlan_id ? 0 : domain.sr_class_vid;
-    talker_->set_vlan(domain.sr_class_vid, domain.sr_class_priority);
+    active_vlan_ids_.at(avb_interface) = domain.sr_class_vid == config_.vlan_id ? 0 : domain.sr_class_vid;
+    talker_->set_vlan_on(avb_interface, domain.sr_class_vid, domain.sr_class_priority);
     for (auto const& spec : talker_specs_) {
-        if (auto const stream = host_.components().talker_stream(spec.index); stream.has_value()) {
+        if (auto const stream = host_.components().talker_stream(spec.index);
+            stream.has_value() && spec.avb_interface_index == avb_interface) {
             (void)host_.components().configure_talker_stream(
                 spec.index, stream->stream_id, stream->stream_dest_mac, domain.sr_class_vid);
         }
@@ -1098,9 +1099,10 @@ void AvbEntityKit::move_talker_streams_to(DomainInfo const& domain, TimePoint co
     advertise_talker_streams(now);
 }
 
-auto AvbEntityKit::current_vlan_id() const noexcept -> uint16_t
+auto AvbEntityKit::current_vlan_id(uint16_t const avb_interface) const noexcept -> uint16_t
 {
-    return active_vlan_id_ != 0 ? active_vlan_id_ : config_.vlan_id;
+    auto const adopted = active_vlan_ids_.at(std::min<size_t>(avb_interface, active_vlan_ids_.size() - 1U));
+    return adopted != 0 ? adopted : config_.vlan_id;
 }
 
 void AvbEntityKit::wire_stream_callbacks()
@@ -2018,7 +2020,7 @@ void AvbEntityKit::restore_srp_state(TimePoint const now)
         // The VID in force, registered on every start: stop() withdraws it with
         // the rest, but the Domain adopted from the wire outlives a stop, and
         // MVRP must say what the MSRP Domain declares.
-        (void)host_.components().mvrp(i).register_vlan(current_vlan_id(), now);
+        (void)host_.components().mvrp(i).register_vlan(current_vlan_id(i), now);
     }
 }
 

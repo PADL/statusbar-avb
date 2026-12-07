@@ -892,4 +892,36 @@ TEST(am824_aaf_bridge, the_media_clock_of_a_crf_pair_is_locked_while_either_stre
     EXPECT_EQ(locked(), before + 1);
 }
 
+// Milan v1.3 8.3.5, 5.4.2.23: a Domain the second network's MSRP adopts is told as a change of AVB_INTERFACE 1's
+// GET_AVB_INFO, not of interface 0's.
+TEST(am824_aaf_bridge, a_domain_adopted_on_interface_1_is_told_as_its_avb_info)
+{
+    auto config = redundant_bridge_config();
+    config.atdecc_profile = "milan13";
+    BridgeUnderTest bridge{std::move(config), false, false};
+    Notified notified{bridge};
+    std::vector<std::vector<uint8_t>> out;
+    nanoavb::MsrpHandler<> far_bridge{
+        srp::msrp::MsrpConfig{}, nanoavb::MsrpCallbacks{.send_packet = [&out](std::span<uint8_t const> p) {
+            out.emplace_back(p.begin(), p.end());
+            return true;
+        }}};
+    far_bridge.set_domain(nanoavb::DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
+    sm::TimePoint now{std::chrono::seconds{1}};
+    (void)far_bridge.declare_domain(now);
+    auto& msrp = bridge->components().msrp(1);
+    for (int round = 0; round < 6; ++round) {
+        now += std::chrono::milliseconds{120};
+        far_bridge.tick(now);
+        msrp.tick(now);
+        for (auto const& p : out) {
+            msrp.receive_packet(p, now);
+        }
+        out.clear();
+    }
+    EXPECT_EQ(bridge->kit().current_vlan_id(1), uint16_t{5});
+    EXPECT_TRUE(notified.was_told(atdecc::AEM_COMMAND_GET_AVB_INFO, 1));
+    EXPECT_FALSE(notified.was_told(atdecc::AEM_COMMAND_GET_AVB_INFO, 0));
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_am824_aaf_bridge_test)

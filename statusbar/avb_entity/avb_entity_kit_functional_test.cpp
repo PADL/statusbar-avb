@@ -237,7 +237,8 @@ void expect_kit_on_vlan(KitUnderTest& kit, uint16_t const vlan_id, uint8_t const
 
 /// A bridge on the wire declaring a Class A Domain, its PDUs handed to the
 /// kit's MSRP handler.
-void bridge_declares_domain(KitUnderTest& kit, DomainInfo const& domain)
+/// A bridge on AVB interface @p avb_interface of @p kit (0 by default) declares @p domain.
+void bridge_declares_domain(KitUnderTest& kit, DomainInfo const& domain, uint16_t const avb_interface = 0)
 {
     std::vector<std::vector<uint8_t>> out;
     nanoavb::MsrpHandler<> bridge{
@@ -251,9 +252,9 @@ void bridge_declares_domain(KitUnderTest& kit, DomainInfo const& domain)
     for (int round = 0; round < 6; ++round) {
         now += std::chrono::milliseconds{120};
         bridge.tick(now);
-        kit->host().components().msrp_handler.tick(now);
+        kit->host().components().msrp(avb_interface).tick(now);
         for (auto const& p : out) {
-            kit->host().components().msrp_handler.receive_packet(p, now);
+            kit->host().components().msrp(avb_interface).receive_packet(p, now);
         }
         out.clear();
     }
@@ -5616,8 +5617,8 @@ void bring_up_interface(KitUnderTest& kit, uint16_t const avb_interface, int64_t
 
 }  // namespace
 
-// Every interface's SRP takes the profile's rules and timers; only interface 0 adopts a Domain, its
-// VLAN being the one the stream frames of every interface carry.
+// Every interface's SRP takes the profile's rules and timers, the adoption of its network's Domain
+// among them (Milan v1.3 4.2.7.2.1, 8.3.5).
 TEST(avb_entity_kit_two_interfaces, each_interfaces_srp_takes_the_profile)
 {
     KitUnderTest milan{two_interface_config("milan13"), std::nullopt, second_stream_on_interface_1};
@@ -5625,7 +5626,7 @@ TEST(avb_entity_kit_two_interfaces, each_interfaces_srp_takes_the_profile)
     EXPECT_TRUE(components.msrp(1).talker_waits_for_listener());
     EXPECT_TRUE(components.msrp(1).instant_leave());
     EXPECT_TRUE(components.msrp(0).adopts_domain());
-    EXPECT_FALSE(components.msrp(1).adopts_domain());
+    EXPECT_TRUE(components.msrp(1).adopts_domain());
     EXPECT_TRUE(components.msrp(1).mrp_timers().leave_time == nanoavb::MILAN_MRP_TIMERS.leave_time);
     EXPECT_TRUE(components.mvrp(1).mrp_timers().leave_time == nanoavb::MILAN_MRP_TIMERS.leave_time);
     EXPECT_TRUE(nanoavb::MILAN_MRP_TIMERS.leave_time != srp::mrp::TimerConfig{}.leave_time);
@@ -5633,20 +5634,47 @@ TEST(avb_entity_kit_two_interfaces, each_interfaces_srp_takes_the_profile)
     KitUnderTest classic{two_interface_config("classic"), std::nullopt, second_stream_on_interface_1};
     EXPECT_FALSE(classic->host().components().msrp(1).talker_waits_for_listener());
     EXPECT_FALSE(classic->host().components().msrp(1).instant_leave());
+    EXPECT_FALSE(classic->host().components().msrp(1).adopts_domain());
 }
 
-// A Domain interface 0 adopts moves the streams of every interface, and each interface's MVRP registers its VLAN.
-TEST(avb_entity_kit_two_interfaces, an_adopted_vlan_is_registered_on_each_interface)
+// Milan v1.3 8.3.5: each network has its own Domain. One an interface adopts moves that interface's
+// streams, frames, MVRP and GET_AVB_INFO, and leaves the other interface's on its own.
+TEST(avb_entity_kit_two_interfaces, a_domain_is_adopted_on_its_own_interface)
 {
     KitUnderTest kit{two_interface_config("milan13"), std::nullopt, second_stream_on_interface_1};
     auto const& components = kit->host().components();
+    auto const vlan_of = [&kit, &components](size_t const k) {
+        return components.talker_stream(kit.talker_specs()[k].index)->stream_vlan_id;
+    };
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     EXPECT_TRUE(components.mvrp(1).declares_vlan(2));  // the VID in force, registered on each at the start
-    bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
-    EXPECT_TRUE(components.mvrp(0).declares_vlan(5));
+    bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5}, 1);
     EXPECT_TRUE(components.mvrp(1).declares_vlan(5));
-    EXPECT_EQ(components.talker_stream(kit.talker_specs()[1].index)->stream_vlan_id, uint16_t{5});
+    EXPECT_FALSE(components.mvrp(1).declares_vlan(2));
+    EXPECT_TRUE(components.mvrp(0).declares_vlan(2));
+    EXPECT_FALSE(components.mvrp(0).declares_vlan(5));
+    EXPECT_EQ(vlan_of(1), uint16_t{5});  // the stream on interface 1
+    EXPECT_EQ(vlan_of(0), uint16_t{2});
+    EXPECT_EQ(kit->talker().vlan_id(1), uint16_t{5});
+    EXPECT_EQ(kit->talker().stream_pcp(1), uint8_t{5});
+    EXPECT_EQ(kit->talker().vlan_id(0), uint16_t{2});
+    EXPECT_EQ(kit->current_vlan_id(1), uint16_t{5});
+    EXPECT_EQ(kit->current_vlan_id(0), uint16_t{2});
+
+    bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 4, .sr_class_vid = 9}, 0);
+    EXPECT_EQ(vlan_of(0), uint16_t{9});
+    EXPECT_EQ(vlan_of(1), uint16_t{5});  // interface 1 keeps its own
+    EXPECT_TRUE(components.mvrp(0).declares_vlan(9));
+    EXPECT_TRUE(components.mvrp(1).declares_vlan(5));
+    EXPECT_FALSE(components.mvrp(1).declares_vlan(9));
+
+    // A restart brings each interface back to the configured Domain, and MVRP registers each one's VID.
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{3}}));
+    EXPECT_EQ(kit->current_vlan_id(1), uint16_t{2});
+    EXPECT_EQ(kit->talker().vlan_id(1), uint16_t{2});
+    EXPECT_TRUE(components.mvrp(1).declares_vlan(2));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
 }
 
 // A start puts each interface's SRP back: addresses an earlier run gave up are valid again.

@@ -151,13 +151,29 @@ struct TalkerStreams
         , media_clock_{media_clock}
         , last_gptp_ns_{last_gptp_ns}
         , mem_resource_{memory_resource}
-    {}
+    {
+        for (size_t i = 0; i < vlan_ids_.size(); ++i) {
+            vlan_ids_.at(i).store(config_.vlan_id, std::memory_order_relaxed);
+            stream_pcps_.at(i).store(config_.stream_pcp, std::memory_order_relaxed);
+        }
+    }
 
-    /// Tag the stream frames with @p vlan_id and priority @p pcp from now on (the SR class Domain adopted from the
-    /// wire), told to the frames hook. Reactor thread, as it reads the slots; the media thread reads the tag per frame.
-    void set_vlan(uint16_t vlan_id, uint8_t pcp) noexcept;
-    [[nodiscard]] auto vlan_id() const noexcept -> uint16_t { return vlan_id_.load(std::memory_order_relaxed); }
-    [[nodiscard]] auto stream_pcp() const noexcept -> uint8_t { return stream_pcp_.load(std::memory_order_relaxed); }
+    /// Tag the frames of AVB interface @p avb_interface's streams with @p vlan_id and priority @p pcp from now on
+    /// (the SR class Domain that interface's MSRP adopted from the wire), told to the frames hook. Each interface
+    /// has its own: two networks may name different Domains (Milan v1.3 8.3.5). Reactor thread, as it reads the
+    /// slots; the media thread reads the tag per frame. An interface past nanoavb::MAX_AVB_INTERFACES is ignored.
+    void set_vlan_on(uint16_t avb_interface, uint16_t vlan_id, uint8_t pcp) noexcept;
+    /// set_vlan_on() for interface 0.
+    void set_vlan(uint16_t const vlan_id, uint8_t const pcp) noexcept { set_vlan_on(0, vlan_id, pcp); }
+    /// The VLAN and priority the frames of AVB interface @p avb_interface's streams carry (interface 0 by default).
+    [[nodiscard]] auto vlan_id(uint16_t const avb_interface = 0) const noexcept -> uint16_t
+    {
+        return vlan_ids_.at(std::min<size_t>(avb_interface, vlan_ids_.size() - 1U)).load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] auto stream_pcp(uint16_t const avb_interface = 0) const noexcept -> uint8_t
+    {
+        return stream_pcps_.at(std::min<size_t>(avb_interface, stream_pcps_.size() - 1U)).load(std::memory_order_relaxed);
+    }
 
     //
     // AVTP mr - IEEE 1722-2016 Clauses 4.4.4.3, 10.4.3
@@ -340,8 +356,8 @@ struct TalkerStreams
     /// after a restart or a change (IEEE 802.1Q 35.2.2.8). Reactor thread.
     [[nodiscard]] auto frame_template(uint16_t stream_index, ieee::Eui48 const& src_mac) const noexcept
         -> std::optional<StreamFrameTemplate>;
-    /// Called with an open stream's index at each change of its frame_template(): a VID or PCP set_vlan() moves (every
-    /// open stream), a destination set_destination() moves. The thread that made the change calls it, the kit's
+    /// Called with an open stream's index at each change of its frame_template(): a VID or PCP set_vlan_on() moves
+    /// (every open stream of that interface), a destination set_destination() moves. The thread that made the change calls it, the kit's
     /// reactor; not at open_stream(). A later install replaces an earlier one; it must not throw.
     using FramesChangedFn = sg14::inplace_function<void(uint16_t stream_index), 32>;
     void set_on_frames_changed(FramesChangedFn fn) noexcept { on_frames_changed_ = std::move(fn); }
@@ -537,11 +553,11 @@ struct TalkerStreams
 
     // References / values (bound at construction).
     TalkerStreamsConfig config_;  ///< destructured entity config (rate + VLAN/PCP), by value
-    /// The VLAN tag every stream frame carries: the configured one until
-    /// set_vlan() moves it (a Domain adopted from the wire, Milan 4.2.7.2.1).
+    /// The VLAN tag each AVB interface's stream frames carry: the configured one until
+    /// set_vlan_on() moves it (a Domain adopted from the wire, Milan 4.2.7.2.1).
     /// Atomics: written from the control thread, read per frame on the media thread.
-    std::atomic<uint16_t> vlan_id_{config_.vlan_id};
-    std::atomic<uint8_t> stream_pcp_{config_.stream_pcp};
+    std::array<std::atomic<uint16_t>, nanoavb::MAX_AVB_INTERFACES> vlan_ids_{};
+    std::array<std::atomic<uint8_t>, nanoavb::MAX_AVB_INTERFACES> stream_pcps_{};
     FramesChangedFn on_frames_changed_{};
     /// When the AVTPDUs carry tu (notify_grandmaster_*): the reactor writes, the media thread reads.
     itc::SeqlockValue<TimestampUncertainty> uncertainty_{};
@@ -582,7 +598,7 @@ struct TalkerStreams
     /// its AVB interface (nothing without one): VLAN tag from config_, source
     /// the port's address, recorded to the pcap tap when that is armed.
     void send_stream_frame(TalkerStreamSlot const& slot, std::span<uint8_t const> payload);
-    void send_on(StreamPort& port, ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload);
+    void send_on(StreamPort& port, uint16_t avb_interface, ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload);
     /// Record @p length bytes of @p slot to the pcap tap when armed, then commit on @p port. Under the guard.
     void commit_stream_frame(StreamPort& port, net::EthernetTxSlot const& slot, size_t length);
     /// The port of @p slot's AVB interface; null when none is bound.

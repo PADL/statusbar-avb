@@ -385,6 +385,19 @@ TEST(talker_streams, each_interface_has_its_port_and_a_flush_reaches_every_one)
     }
     talker.set_interface_time_offset(1, 0);
 
+    // Interface 1's network has its own Domain (Milan v1.3 8.3.5): its frames carry its VLAN tag, interface 0's
+    // none of it.
+    talker.set_vlan_on(1, 0x0AB, 4);
+    talker.set_vlan_on(nanoavb::MAX_AVB_INTERFACES, 0x0CD, 6);  // no such interface: nothing
+    EXPECT_EQ(talker.vlan_id(0), uint16_t{0});                  // the configured one, still
+    talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio);
+    auto const tagged = port1.test_port()->pop_tx();
+    EXPECT_TRUE(tagged.has_value() && tagged->frame.size() > 15);
+    if (tagged.has_value() && tagged->frame.size() > 15) {
+        EXPECT_EQ(tagged->frame[14], uint8_t{0x80});  // PCP 4, VID 0x0AB
+        EXPECT_EQ(tagged->frame[15], uint8_t{0xAB});
+    }
+
     // A CRF stream on interface 1: its events carry the offset too.
     statusbar::avb_entity::StreamSpec crf{};
     crf.index = 4;
@@ -1221,9 +1234,25 @@ TEST(stream_frame_template, each_change_of_a_stream_s_frames_is_told_and_nothing
     talker.set_destination(9, block);  // no such stream
     EXPECT_EQ(told.size(), size_t{1});
 
+    // A stream on interface 1 has its interface's tag: a move of it tells that stream alone, and interface 0's
+    // move does not tell it.
+    told.clear();
+    avb_entity::StreamSpec on_1{};
+    on_1.index = 5;
+    on_1.format_word = 0x0205022002006000ULL;
+    on_1.format = avb_entity::decode_stream_format(on_1.format_word);
+    on_1.avb_interface_index = 1;
+    EXPECT_TRUE(talker.open_stream(on_1, {}, {}).has_value());
+    talker.set_vlan_on(1, 0x0AB, 4);
+    EXPECT_TRUE(told == std::vector<uint16_t>{5});
+    auto const tmpl_1 = talker.frame_template(5, {});
+    EXPECT_TRUE(tmpl_1.has_value() && tmpl_1->bytes[14] == 0x80 && tmpl_1->bytes[15] == 0xAB);
+    talker.set_vlan(0x124, 5);
+    EXPECT_TRUE((told == std::vector<uint16_t>{5, 0, 4}));
+
     talker.set_on_frames_changed({});
     talker.set_vlan(7, 3);
-    EXPECT_EQ(told.size(), size_t{1});
+    EXPECT_EQ(told.size(), size_t{3});  // no hook: nothing more told
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_talker_streams_test)
