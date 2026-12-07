@@ -64,8 +64,9 @@ struct Config
     };
 };
 
-/// The media tick kicks the transmit queue unless the stream frames are spread, when the TX kicker does
-/// (kick_for_shaping, after the arguments); the stream inputs are drained by a SCHED_FIFO RX timer
+/// The media tick kicks the transmit queue unless the stream frames are spread, when the RX timer's wake
+/// does after its drain (kick_for_shaping, after the arguments; the TX kicker only with no RX timer); the
+/// stream inputs are drained by a SCHED_FIFO RX timer
 /// (stream_rx.rt_timer, on by default as in the audio-io tool), so that the reactor cannot hold a
 /// received packet past its presentation time.
 void tick_kicks(avb_entity::AvbEntityAudioIOConfig& entity)
@@ -245,6 +246,11 @@ auto drain_into(Entity& entity, RxTimerStats& stats)
             return;
         }
         stats.frames.add(entity.drain_stream_rx(wake->actual_time, wake->actual_raw));
+        if (entity.config().stream_tx_kick_in_rx_timer) {
+            // The one timer of the shared realtime core: the drain released the port, then the stream
+            // frames due by this wake go (stream.shaping).
+            entity.kick_stream_tx(wake->actual_raw);
+        }
     };
 }
 
@@ -256,7 +262,7 @@ void start_rx_timer(Timer& timer, Entity& entity, net::MessageReactor& reactor)
         return;
     }
     if (auto const started = timer.start(); !started) {
-        entity.rx_to_reactor(reactor);
+        entity.rx_to_reactor(reactor);  // and the media tick kicks again, where this timer was to
         std::print(stderr, "Warning: stream RX timer failed to start ({}); RX returns to the reactor\n", started.error().message());
         return;
     }

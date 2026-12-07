@@ -536,12 +536,16 @@ template <typename Entity>
     return std::optional<ptpclient::PtpAppContext>{std::move(*clock)};
 }
 
-/// The TX kicker is wanted when the stream frames are spread (stream.shaping): they wait in the talker's
-/// hold for a kick off the media tick. For a tool that otherwise kicks in the media tick; before the
-/// entity is made from @p entity.
+/// A kick off the media tick is wanted when the stream frames are spread (stream.shaping): they wait in the
+/// talker's hold for it. The shared realtime core runs one timer: where the tool runs the RX timer
+/// (stream_rx.rt_timer) that timer's wake kicks after its drain, and only a tool with no RX timer gets
+/// the TX kicker timer. Two spinning timers on one core would each wake late by the other's spin. For a
+/// tool that otherwise kicks in the media tick; before the entity is made from @p entity.
 inline void kick_for_shaping(AvbEntityAudioIOConfig& entity) noexcept
 {
-    entity.stream_tx_kicker = entity.stream_shaping != "none";
+    bool const spread = entity.stream_shaping != "none";
+    entity.stream_tx_kick_in_rx_timer = spread && entity.stream_rx_rt_timer;
+    entity.stream_tx_kicker = spread && !entity.stream_rx_rt_timer;
 }
 
 /// The TX kicker (stream_tx.kicker): a PTP timer on core stream_tx.cpu, every stream_tx.period_us, that
