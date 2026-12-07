@@ -35,6 +35,9 @@ inline constexpr unsigned stream_output_stream_start_bit = 0;
 inline constexpr unsigned stream_output_stream_stop_bit = 1;
 inline constexpr unsigned stream_output_media_reset_bit = 3;
 inline constexpr unsigned stream_output_timestamp_uncertain_bit = 4;
+/// STREAM_INTERRUPTED (Table 7-158 bit 2): optional, reported as 0 when the configuration asks
+/// (AvbEntityAudioIOConfig::stream_interrupted_counter).
+inline constexpr unsigned stream_output_stream_interrupted_bit = 2;
 /// Where a Milan STREAM_OUTPUT reports signal presence (Milan v1.3 Section 5.3.7.7.1):
 /// ENTITY_SPECIFIC_9 for channels 0-31, ENTITY_SPECIFIC_10 for 32-59.
 inline constexpr unsigned stream_output_signal_presence_0_31_bit = 23;
@@ -383,6 +386,14 @@ inline void store_stream_output_totals(StreamOutputTotals const& totals, std::ar
     out[stream_output_media_reset_bit] = totals.mr_toggles;
     out[stream_output_timestamp_uncertain_bit] = totals.tu_pdus;
     out[stream_output_frames_tx_bit] = totals.pdus;
+}
+
+/// Marks STREAM_INTERRUPTED valid in a STREAM_OUTPUT's GET_COUNTERS answer, as 0: the talker never
+/// interrupts a stream it is sending (IEEE 1722.1-2021 Table 7-158).
+inline void mark_stream_interrupted(uint32_t& valid, std::array<uint32_t, 32>& out) noexcept
+{
+    valid |= 1U << stream_output_stream_interrupted_bit;
+    out[stream_output_stream_interrupted_bit] = 0;
 }
 
 /// Fill the GET_COUNTERS bitmap for a STREAM_OUTPUT index (IEEE 1722.1-2021
