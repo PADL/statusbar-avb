@@ -3,12 +3,13 @@
 // Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
 // SPDX-License-Identifier: MIT
 
-/// PortShaper: the talker side's hardware traffic shaping on one port (mqprio root, offloaded cbs per
+/// PortShaper / EntityShaper: the talker side's hardware traffic shaping (mqprio root, offloaded cbs per
 /// SR-class queue, PTP event traffic on its own queue, an offloaded etf on class A's queue for launch
-/// time). Reactor thread, Linux, CAP_NET_ADMIN. See docs/SHAPER.md.
+/// time), one port each, an entity's AVB interfaces each. Reactor thread, Linux, CAP_NET_ADMIN. See docs/SHAPER.md.
 
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/logging/logging.hpp"
+#include "statusbar/nanoavb/nanoavb_base.hpp"
 #include "statusbar/net/net_tc_launch_time.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
@@ -20,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -28,6 +30,8 @@
 #include <system_error>
 
 namespace statusbar::avb_entity {
+
+class AvbEntityKit;
 
 /// Why the shaper refused an interface or a queue override.
 enum class ShaperError
@@ -419,7 +423,7 @@ class ShaperQdiscs
 #endif  // __linux__
 
 //
-// PortShaper (reactor thread, Linux)
+// PortShaper and EntityShaper (reactor thread, Linux)
 //
 
 struct ShaperConfig
@@ -569,6 +573,76 @@ class PortShaper final : public net::Pollable
     int64_t next_link_check_ns_{0};
     int64_t retry_at_ns_{0};
     int64_t retry_backoff_ns_{RETRY_MIN_NS};
+};
+
+/// The kit's hardware shaper: a PortShaper on each of the kit's AVB interfaces, programmed with the
+/// admitted talker streams on that interface (all class A: the kit's talkers declare SR class A) and
+/// the kit's stream PCP as class A's. The kit must outlive it.
+class EntityShaper final : public net::Pollable
+{
+  public:
+    /// @p config on each AVB interface, its interface_name that interface's (the kit's configuration).
+    EntityShaper(ShaperConfig const& config, AvbEntityKit& kit);
+    /// Over @p tc (a recorder in tests), which must outlive it.
+    EntityShaper(ShaperConfig const& config, AvbEntityKit& kit, net::tc::TcControl& tc);
+
+    EntityShaper(EntityShaper const&) = delete;
+    auto operator=(EntityShaper const&) -> EntityShaper& = delete;
+    EntityShaper(EntityShaper&&) = delete;
+    auto operator=(EntityShaper&&) -> EntityShaper& = delete;
+    ~EntityShaper() override;
+
+    /// PortShaper::install() on each AVB interface, then follow the kit's admission changes. A port
+    /// that does not install is logged and left unshaped; the others shape. Errors: the first port's.
+    [[nodiscard]] auto install() -> Status;
+    /// The same on given ports (PortShaper::install(ShaperPort)), @p ports[i] AVB interface i's; an
+    /// interface past the span is not installed.
+    [[nodiscard]] auto install(std::span<ShaperPort const> ports) -> Status;
+    /// Record @p admitted (the kit's admission hook argument) and give each port its streams' TSpecs
+    /// when they changed. Cheap; safe inside the kit's ACMP/MSRP callbacks.
+    void on_admission_changed(std::span<uint16_t const> admitted) noexcept;
+    /// See PortShaper::set_launch_time; every port.
+    void set_launch_time(LaunchTimeMode mode) noexcept;
+    /// Recompute and program each port's cbs for the recorded admitted set and the current link
+    /// speed. A no-op success before install(). Errors: the first port's.
+    [[nodiscard]] auto reprogram() -> Status;
+    /// Unregister the admission hook and uninstall each port. Errors: the first port's.
+    [[nodiscard]] auto uninstall() -> Status;
+    /// Unregister the admission hook, then PortShaper::shutdown() on each port. Idempotent.
+    void shutdown();
+
+    // net::Pollable: tick-only.
+    [[nodiscard]] auto fd() const noexcept -> int override { return -1; }
+    void on_ready(int64_t /*now_ns*/) override {}
+    void tick(int64_t now_ns) override;
+    [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
+
+    /// The AVB interfaces shaped: the kit's.
+    [[nodiscard]] auto port_count() const noexcept -> uint16_t { return port_count_; }
+    /// AVB interface @p avb_interface's shaper, nullptr past port_count().
+    [[nodiscard]] auto port(uint16_t avb_interface) noexcept -> PortShaper*;
+    [[nodiscard]] auto port(uint16_t avb_interface) const noexcept -> PortShaper const*;
+
+  private:
+    /// Give each port the TSpecs of the admitted streams on its interface when they differ from the
+    /// last given.
+    void program_admitted() noexcept;
+    /// The TSpecs of the admitted streams on AVB interface @p avb_interface.
+    [[nodiscard]] auto admitted_tspecs(uint16_t avb_interface) const noexcept -> sg14::inplace_vector<TSpec, MAX_ENTITY_STREAMS>;
+    /// Clear the kit's admission hook if this shaper set it.
+    void unhook() noexcept;
+    /// Hook the kit's admission changes and record the admitted set now.
+    void follow_admission();
+    /// @p status, the hook cleared when no port installed.
+    [[nodiscard]] auto finish_install(Status status) -> Status;
+
+    AvbEntityKit& kit_;
+    uint16_t port_count_{0};
+    std::array<std::optional<PortShaper>, nanoavb::MAX_AVB_INTERFACES> ports_{};
+    sg14::inplace_vector<uint16_t, MAX_ENTITY_STREAMS> admitted_{};
+    /// The TSpecs last given to each port.
+    std::array<sg14::inplace_vector<TSpec, MAX_ENTITY_STREAMS>, nanoavb::MAX_AVB_INTERFACES> given_{};
+    bool hooked_{false};
 };
 
 #endif  // __linux__

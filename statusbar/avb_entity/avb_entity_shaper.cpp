@@ -3,6 +3,7 @@
 
 #include "statusbar/avb_entity/avb_entity_shaper.hpp"
 
+#include "statusbar/avb_entity/avb_entity_kit.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/sg14/inplace_vector.h"
 
@@ -1056,6 +1057,185 @@ auto PortShaper::uninstall() -> Status
 {
     dirty_ = false;
     return qdiscs_.uninstall();
+}
+
+//
+// EntityShaper
+//
+
+namespace {
+
+/// @p config on AVB interface @p avb_interface of @p kit: its network interface.
+[[nodiscard]] auto config_for_interface(ShaperConfig config, AvbEntityKit const& kit, uint16_t const avb_interface) -> ShaperConfig
+{
+    config.interface_name = std::string{kit.interface_name(avb_interface)};
+    return config;
+}
+
+/// The AVB interfaces @p kit runs, at most nanoavb::MAX_AVB_INTERFACES.
+[[nodiscard]] auto interfaces_for_kit(AvbEntityKit const& kit) noexcept -> uint16_t
+{
+    return static_cast<uint16_t>(std::min<size_t>(kit.host().avb_interface_count(), nanoavb::MAX_AVB_INTERFACES));
+}
+
+}  // namespace
+
+EntityShaper::EntityShaper(ShaperConfig const& config, AvbEntityKit& kit)
+    : kit_{kit}
+    , port_count_{interfaces_for_kit(kit)}
+{
+    for (uint16_t i = 0; i < port_count_; ++i) {
+        ports_.at(i).emplace(config_for_interface(config, kit, i), kit.host().ctl_log(), kit.talker().stream_pcp(i));
+    }
+}
+
+EntityShaper::EntityShaper(ShaperConfig const& config, AvbEntityKit& kit, net::tc::TcControl& tc)
+    : kit_{kit}
+    , port_count_{interfaces_for_kit(kit)}
+{
+    for (uint16_t i = 0; i < port_count_; ++i) {
+        ports_.at(i).emplace(config_for_interface(config, kit, i), kit.host().ctl_log(), tc, kit.talker().stream_pcp(i));
+    }
+}
+
+EntityShaper::~EntityShaper()
+{
+    unhook();
+}
+
+auto EntityShaper::port(uint16_t const avb_interface) noexcept -> PortShaper*
+{
+    return avb_interface < port_count_ ? &*ports_.at(avb_interface) : nullptr;
+}
+
+auto EntityShaper::port(uint16_t const avb_interface) const noexcept -> PortShaper const*
+{
+    return avb_interface < port_count_ ? &*ports_.at(avb_interface) : nullptr;
+}
+
+void EntityShaper::unhook() noexcept
+{
+    if (hooked_) {
+        kit_.set_on_admission_changed({});
+        hooked_ = false;
+    }
+}
+
+void EntityShaper::shutdown()
+{
+    unhook();
+    for (uint16_t i = 0; i < port_count_; ++i) {
+        port(i)->shutdown();
+    }
+}
+
+auto EntityShaper::install() -> Status
+{
+    follow_admission();
+    Status first{};
+    for (uint16_t i = 0; i < port_count_; ++i) {
+        auto const installed = port(i)->installed() ? success() : port(i)->install();
+        first = first ? installed : first;
+    }
+    return finish_install(first);
+}
+
+auto EntityShaper::install(std::span<ShaperPort const> const ports) -> Status
+{
+    follow_admission();
+    Status first{};
+    for (uint16_t i = 0; i < port_count_ && i < ports.size(); ++i) {
+        auto const installed = port(i)->installed() ? success() : port(i)->install(ports[i]);
+        first = first ? installed : first;
+    }
+    return finish_install(first);
+}
+
+auto EntityShaper::finish_install(Status status) -> Status
+{
+    bool const any = std::ranges::any_of(std::span{ports_}.first(port_count_), [](auto const& p) { return p->installed(); });
+    if (!any) {
+        unhook();
+    }
+    return status;
+}
+
+void EntityShaper::follow_admission()
+{
+    // From here on the kit reports admission changes, and each port is given its streams.
+    kit_.set_on_admission_changed([this](std::span<uint16_t const> admitted) { on_admission_changed(admitted); });
+    hooked_ = true;
+    auto const admitted = kit_.admitted_talker_streams();
+    admitted_.assign(admitted.begin(), admitted.end());
+    program_admitted();
+}
+
+void EntityShaper::on_admission_changed(std::span<uint16_t const> const admitted) noexcept
+{
+    admitted_.clear();
+    for (uint16_t const index : admitted) {
+        (void)admitted_.try_push_back(index);
+    }
+    program_admitted();
+}
+
+auto EntityShaper::admitted_tspecs(uint16_t const avb_interface) const noexcept -> sg14::inplace_vector<TSpec, MAX_ENTITY_STREAMS>
+{
+    sg14::inplace_vector<TSpec, MAX_ENTITY_STREAMS> streams{};
+    for (auto const& spec : kit_.talker_specs()) {
+        if (spec.avb_interface_index == avb_interface && std::ranges::contains(admitted_, spec.index)) {
+            (void)streams.try_push_back(kit_.talker_tspec(spec));
+        }
+    }
+    return streams;
+}
+
+void EntityShaper::program_admitted() noexcept
+{
+    for (uint16_t i = 0; i < port_count_; ++i) {
+        auto const streams = admitted_tspecs(i);
+        if (!std::ranges::equal(streams, given_.at(i))) {  // a reprogram only for a change
+            given_.at(i) = streams;
+            (void)port(i)->program(streams);  // MAX_ENTITY_STREAMS frame sizes at most: fits
+        }
+    }
+}
+
+void EntityShaper::set_launch_time(LaunchTimeMode const mode) noexcept
+{
+    for (uint16_t i = 0; i < port_count_; ++i) {
+        port(i)->set_launch_time(mode);
+    }
+}
+
+void EntityShaper::tick(int64_t const now_ns)
+{
+    program_admitted();  // an admitted stream's format may have changed (gate off)
+    for (uint16_t i = 0; i < port_count_; ++i) {
+        port(i)->tick(now_ns);
+    }
+}
+
+auto EntityShaper::reprogram() -> Status
+{
+    program_admitted();
+    Status first{};
+    for (uint16_t i = 0; i < port_count_; ++i) {
+        auto const programmed = port(i)->reprogram();
+        first = first ? programmed : first;
+    }
+    return first;
+}
+
+auto EntityShaper::uninstall() -> Status
+{
+    unhook();
+    Status first{};
+    for (uint16_t i = 0; i < port_count_; ++i) {
+        auto const removed = port(i)->uninstall();
+        first = first ? removed : first;
+    }
+    return first;
 }
 
 #endif  // __linux__

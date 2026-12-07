@@ -488,6 +488,11 @@ class AvbEntityKit
     [[nodiscard]] auto listener() noexcept -> ListenerStreams* { return listener_.get(); }
     [[nodiscard]] auto listener() const noexcept -> ListenerStreams const* { return listener_.get(); }
     [[nodiscard]] auto talker_specs() const noexcept -> StreamSpecs const& { return talker_specs_; }
+    /// The MSRP TSpec talker stream @p spec declares, with Milan v1.3 Table 4.4's clock-drift byte
+    /// under the Milan profile: what a shaper reserves for it (EntityShaper).
+    [[nodiscard]] auto talker_tspec(StreamSpec const& spec) const noexcept -> TSpec;
+    /// The network interface of AVB interface @p avb_interface (interface 0's past the last).
+    [[nodiscard]] auto interface_name(uint16_t avb_interface) const noexcept -> std::string_view;
     /// The MSRP Talker Advertise talker stream @p spec is declared with:
     /// identity from ACMP's picture of the stream, VLAN and priority from the
     /// SR class domain in force (configured, or adopted from the wire).
@@ -551,8 +556,6 @@ class AvbEntityKit
     {
         return maaps_.at(host_.components().talker_stream_interface(idx));
     }
-    /// The network interface of AVB interface @p avb_interface.
-    [[nodiscard]] auto interface_name(uint16_t avb_interface) const noexcept -> std::string_view;
     /// The talker streams on AVB interface @p avb_interface, in table order.
     [[nodiscard]] auto talker_indices_on(uint16_t avb_interface) const -> sg14::inplace_vector<uint16_t, MAX_ENTITY_STREAMS>;
     /// The MAAP acquisition of the addresses of the streams on AVB interface @p avb_interface (none

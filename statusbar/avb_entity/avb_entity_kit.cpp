@@ -2890,6 +2890,14 @@ auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb
     return info;
 }
 
+auto AvbEntityKit::talker_tspec(StreamSpec const& spec) const noexcept -> TSpec
+{
+    return TSpec{
+        .max_frame_size = talker_max_frame_size(spec),
+        .max_interval_frames = TALKER_MAX_INTERVAL_FRAMES,
+        .clock_drift_bytes = milan_profile() ? MILAN_TSPEC_SPARE_BYTES : uint16_t{0}};
+}
+
 auto AvbEntityKit::talker_max_frame_size(StreamSpec const& spec) const noexcept -> uint16_t
 {
     // TSpec frame size from the format word (kit phase 1) — no per-entity

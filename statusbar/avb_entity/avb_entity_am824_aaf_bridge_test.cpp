@@ -13,6 +13,7 @@
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_entity_counters.hpp"
+#include "statusbar/avb_entity/avb_entity_shaper.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
@@ -21,9 +22,11 @@
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
+#include "statusbar/net/net_error.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/test/test.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -36,6 +39,9 @@
 #include <iterator>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace statusbar;
@@ -923,5 +929,86 @@ TEST(am824_aaf_bridge, a_domain_adopted_on_interface_1_is_told_as_its_avb_info)
     EXPECT_TRUE(notified.was_told(atdecc::AEM_COMMAND_GET_AVB_INFO, 1));
     EXPECT_FALSE(notified.was_told(atdecc::AEM_COMMAND_GET_AVB_INFO, 0));
 }
+
+#if defined(__linux__)
+
+namespace {
+
+/// A TcControl that keeps each cbs request as (ifindex, idleSlope) and finds nothing installed.
+class CbsRecorder final : public net::tc::TcControl
+{
+  public:
+    std::vector<std::pair<int, int32_t>> cbs{};
+
+    auto replace_mqprio(int /*ifindex*/, net::tc::MqprioQdisc const& /*q*/) -> Status override { return success(); }
+    auto replace_cbs(int const ifindex, net::tc::CbsQdisc const& q) -> Status override
+    {
+        cbs.emplace_back(ifindex, q.idleslope_kbps);
+        return success();
+    }
+    auto replace_etf(int /*ifindex*/, net::tc::EtfQdisc const& /*q*/) -> Status override { return success(); }
+    auto replace_kind(int /*ifindex*/, uint32_t /*parent*/, std::string_view /*kind*/) -> Status override { return success(); }
+    auto remove(int /*ifindex*/, uint32_t /*handle*/, uint32_t /*parent*/) -> Status override { return success(); }
+    auto get(int /*ifindex*/, uint32_t /*parent*/) -> StatusValue<net::tc::QdiscInfo> override
+    {
+        return failure(net::NetError::invalid_handle);
+    }
+    [[nodiscard]] auto last_message() const noexcept -> std::string const& override { return message_; }
+
+  private:
+    std::string message_{};
+};
+
+/// Class A's idleSlope on a gigabit link for the TSpecs of @p kit's admitted talkers on AVB interface @p avb_interface.
+auto class_a_idleslope(AvbEntityKit const& kit, uint16_t const avb_interface, std::span<uint16_t const> const admitted) -> int32_t
+{
+    std::vector<TSpec> streams;
+    for (auto const& spec : kit.talker_specs()) {
+        if (spec.avb_interface_index == avb_interface && std::ranges::contains(admitted, spec.index)) {
+            streams.push_back(kit.talker_tspec(spec));
+        }
+    }
+    return class_a_cbs(streams, 1'000'000, 1500).idleslope_kbps;
+}
+
+}  // namespace
+
+// Each AVB interface's port is shaped for the admitted outputs on that interface alone (IEEE 802.1Q-2022
+// Annex L): a change of admission on one interface reprograms its port and leaves the other's alone.
+TEST(am824_aaf_bridge, the_shaper_shapes_each_interfaces_admitted_outputs_on_its_port)
+{
+    auto config = redundant_bridge_config();
+    config.gate_talker_on_listener = false;  // every output admitted
+    BridgeUnderTest bridge{std::move(config), true, false};
+    EXPECT_TRUE(bridge.started());
+    auto& kit = bridge->kit();
+    CbsRecorder tc;
+    EntityShaper shaper{ShaperConfig{}, kit, tc};
+    EXPECT_EQ(shaper.port_count(), uint16_t{2});
+    std::array<ShaperPort, 2> const ports{
+        ShaperPort{.ifindex = 3, .driver = "igb", .tx_queues = 4, .mtu = 1500},
+        ShaperPort{.ifindex = 4, .driver = "igb", .tx_queues = 4, .mtu = 1500}};
+    EXPECT_TRUE(shaper.install(ports).has_value());
+    auto const all = kit.admitted_talker_streams();
+    EXPECT_TRUE(std::ranges::contains(tc.cbs, std::pair{3, class_a_idleslope(kit, 0, all)}));
+    EXPECT_TRUE(std::ranges::contains(tc.cbs, std::pair{4, class_a_idleslope(kit, 1, all)}));
+
+    std::vector<uint16_t> on_one;
+    for (auto const& spec : kit.talker_specs()) {
+        if (spec.avb_interface_index == 1) {
+            on_one.push_back(spec.index);
+        }
+    }
+    tc.cbs.clear();
+    shaper.on_admission_changed(on_one);  // interface 0's withdrawn
+    shaper.tick(0);
+    EXPECT_FALSE(tc.cbs.empty());
+    EXPECT_TRUE(std::ranges::all_of(tc.cbs, [](auto const& request) { return request.first == 3; }));
+    EXPECT_TRUE(shaper.port(0)->class_a().placeholder);
+    EXPECT_FALSE(shaper.port(1)->class_a().placeholder);
+    shaper.shutdown();
+}
+
+#endif
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_am824_aaf_bridge_test)
