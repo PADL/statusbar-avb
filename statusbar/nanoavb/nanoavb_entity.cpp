@@ -245,7 +245,15 @@ auto AemCommandHandler::answer_other_than_aem(Eui48 const& src_mac, std::span<ui
     return std::nullopt;
 }
 
-auto AemCommandHandler::process_packet(Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id) -> bool
+auto AemCommandHandler::process_packet(
+    Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id, uint16_t const avb_interface) -> bool
+{
+    SendingFrom const arrived{sending_interface_, avb_interface};
+    return process_packet_here(src_mac, payload, our_entity_id);
+}
+
+auto AemCommandHandler::process_packet_here(Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id)
+    -> bool
 {
     // A vendor-unique or other non-AEM command: the AEM header check would only drop it.
     if (auto const answered = answer_other_than_aem(src_mac, payload, our_entity_id)) {
@@ -370,11 +378,8 @@ auto AemCommandHandler::dispatch_command(AemDu const& header, std::span<uint8_t 
             return r;
         }
 
-        case AEM_COMMAND_LOCK_ENTITY: {
-            auto const r = handle_lock_entity(header, command_data, out_buffer);
-            notify_on_success(AEM_COMMAND_LOCK_ENTITY, r, out_buffer);
-            return r;
-        }
+        case AEM_COMMAND_LOCK_ENTITY:
+            return answer_lock_entity(header, command_data, out_buffer);
 
         case AEM_COMMAND_REBOOT: {
             if (auto const blocked = check_exclusive_access(header)) {
@@ -1065,8 +1070,44 @@ void AemCommandHandler::tick_pending_commands(sm::TimePoint const now)
             p.next_in_progress = now + std::chrono::milliseconds(AEM_IN_PROGRESS_TIMEOUT_MS);
         }
     }
-    if (profile_ == Profile::milan13) {
-        tick_controller_monitor(now);
+}
+
+auto AemCommandHandler::notify_identification() -> bool
+{
+    if (!identify_control_index_valid_) {
+        return false;
+    }
+    // IEEE 1722.1-2021 7.5.1: three IDENTIFY_NOTIFICATION messages 150 ms apart under one sequence_id,
+    // which counts the notifications from zero. The first goes now; tick() sends the others.
+    identify_notification_ = {
+        .copies_left = IDENTIFY_NOTIFICATION_COPIES, .next = event_time_, .sequence_id = identify_sequence_id_++};
+    send_identify_notifications(event_time_);
+    return true;
+}
+
+void AemCommandHandler::send_identify_notifications(sm::TimePoint const now)
+{
+    auto& n = identify_notification_;
+    if (n.copies_left == 0 || now < n.next || !callbacks_.send_response) {
+        return;
+    }
+    send_identify_notification(n.sequence_id);
+    --n.copies_left;
+    n.next = now + IDENTIFY_NOTIFICATION_SPACING;
+}
+
+void AemCommandHandler::send_identify_notification(uint16_t const sequence_id)
+{
+    std::array<uint8_t, aem::AemIdentifyPayload::LENGTH> body{};
+    span_store(body, aem::AemIdentifyPayload{.descriptor_type = DESCRIPTOR_CONTROL, .descriptor_index = identify_control_index_});
+    for (uint16_t i = 0; i < avb_interface_count_; ++i) {
+        send_unsolicited_to(
+            atdecc::ATDECC_IDENTIFY_MULTICAST_MAC,
+            IDENTIFY_NOTIFICATION_CONTROLLER,
+            sequence_id,
+            AEM_COMMAND_IDENTIFY_NOTIFICATION,
+            body,
+            i);
     }
 }
 
@@ -2388,12 +2429,12 @@ auto AemCommandHandler::mappings_refusal(uint16_t const command_type, std::span<
 }
 
 auto AemCommandHandler::format_change_refusal(AemStreamFormatPayload const& cmd) const -> std::optional<uint8_t>
-{
+{  // NOLINT(statusbar-block-statements) the command's stream, its peer and format, then one pass over the mappings
     // Milan v1.3 Section 5.4.2.7: every channel a mapping names stays; and, as Section 5.4.2.27
     // checks an ADD, at the unit's rate unless the port converts rates. A stream of a redundant pair
     // takes the format with its peer (8.3.2.3.1): the peer's mappings must hold too.
-    uint16_t const port_type =
-        cmd.descriptor_type.get() == DESCRIPTOR_STREAM_INPUT ? DESCRIPTOR_STREAM_PORT_INPUT : DESCRIPTOR_STREAM_PORT_OUTPUT;
+    bool const input = cmd.descriptor_type.get() == DESCRIPTOR_STREAM_INPUT;
+    uint16_t const port_type = input ? DESCRIPTOR_STREAM_PORT_INPUT : DESCRIPTOR_STREAM_PORT_OUTPUT;
     auto const format = format_channels(std::bit_cast<ieee::octlet_t>(cmd.stream_format).get());
     auto const peer = redundant_peer_of_ ? redundant_peer_of_(cmd.descriptor_type.get(), cmd.descriptor_index.get()) : std::nullopt;
     bool holds = true;
@@ -3558,25 +3599,26 @@ auto AemCommandHandler::handle_register_unsolicited(
 auto AemCommandHandler::register_controller(Eui64 const& controller, bool const time_limited) -> uint8_t
 {
     // The source MAC (set by process_packet) is where its notifications are unicast; its
-    // sequence ids start at zero (Milan v1.3 Section 5.4.2.21). Registering again is idempotent
+    // sequence ids start at zero (Milan v1.3 Section 5.4.2.21). Registering again keeps them
     // from the same station, and starts afresh from another one.
     UnsolicitedRegistration const fresh{
-        .controller_entity_id = header.controller_entity_id,
+        .controller_entity_id = controller,
         .controller_mac = current_src_mac_,
-        .monitor_deadline = event_time_ + monitor_period()};
-    auto const existing = unsolicited_registrations_.find_if(
-        [&header](UnsolicitedRegistration const& r) { return r.controller_entity_id == header.controller_entity_id; });
-    if (existing < unsolicited_registrations_.capacity()) {
-        auto& reg = unsolicited_registrations_[existing];
-        if (reg.controller_mac != current_src_mac_) {
-            reg = fresh;
+        .monitor_deadline = event_time_ + monitor_period(),
+        .avb_interface = sending_interface_,
+        .expires = time_limited ? std::optional{event_time_ + TIME_LIMITED_REGISTRATION} : std::nullopt};
+    auto const existing = unsolicited_registrations_.find_if([this, &controller](UnsolicitedRegistration const& r) {
+        return r.controller_entity_id == controller && r.avb_interface == sending_interface_;
+    });
+    if (auto* const reg = unsolicited_registrations_.get(existing)) {
+        if (reg->controller_mac != current_src_mac_) {
+            *reg = fresh;
         }
-        return {.status = AEM_STATUS_SUCCESS, .size = 0};
+        // Made again: its timeout starts again, or is lifted when this one is not time limited.
+        reg->expires = fresh.expires;
+        return AEM_STATUS_SUCCESS;
     }
-    if (!unsolicited_registrations_.add(fresh)) {
-        return {.status = AEM_STATUS_NO_RESOURCES, .size = 0};
-    }
-    return {.status = AEM_STATUS_SUCCESS, .size = 0};
+    return unsolicited_registrations_.add(fresh) ? AEM_STATUS_SUCCESS : AEM_STATUS_NO_RESOURCES;
 }
 
 void AemCommandHandler::restart_controller_monitor(Eui64 const& controller_entity_id)
@@ -3609,11 +3651,43 @@ void AemCommandHandler::tick_controller_monitor(sm::TimePoint const now)
             continue;
         }
         // Neither answered: deregistered, and told so alone (Milan v1.3 Section 5.4.5.4).
-        auto const gone = unsolicited_registrations_[i];
-        unsolicited_registrations_.remove(i);
-        send_unsolicited_to(
-            gone.controller_mac, gone.controller_entity_id, gone.sequence_id, AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION, {});
+        deregister_and_tell(i);
     }
+}
+
+void AemCommandHandler::tick_registrations(sm::TimePoint const now)
+{
+    expire_time_limited_registrations(now);
+    if (profile_ == Profile::milan13) {
+        tick_controller_monitor(now);
+    }
+}
+
+void AemCommandHandler::expire_time_limited_registrations(sm::TimePoint const now)
+{
+    // IEEE 1722.1-2021 7.4.37.2: not made again before its timeout, a TIME_LIMITED registration
+    // is removed and its controller told. An entry removed has the last one moved into its slot.
+    for (size_t i = 0; i < unsolicited_registrations_.size();) {
+        auto const& expires = unsolicited_registrations_[i].expires;
+        if (expires.has_value() && now >= *expires) {
+            deregister_and_tell(i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+void AemCommandHandler::deregister_and_tell(size_t const slot)
+{
+    auto const gone = unsolicited_registrations_[slot];
+    unsolicited_registrations_.remove(slot);
+    send_unsolicited_to(
+        gone.controller_mac,
+        gone.controller_entity_id,
+        gone.sequence_id,
+        AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION,
+        {},
+        gone.avb_interface);
 }
 
 auto AemCommandHandler::keep_monitoring(UnsolicitedRegistration& reg, sm::TimePoint const now) -> bool
@@ -3634,14 +3708,16 @@ void AemCommandHandler::ask_controller_available(UnsolicitedRegistration& reg, s
     reg.available_sequence_id = reg.available_tries == 0 ? command_sequence_id_++ : reg.available_sequence_id;
     ++reg.available_tries;
     reg.monitor_deadline = now + std::chrono::milliseconds(AEM_TIMEOUT_MS);
-    send_controller_available_to(reg.controller_mac, reg.controller_entity_id, reg.available_sequence_id);
+    send_controller_available_to(reg.controller_mac, reg.controller_entity_id, reg.available_sequence_id, reg.avb_interface);
 }
 
-void AemCommandHandler::send_controller_available_to(Eui48 const& dest_mac, Eui64 const& controller_id, uint16_t const sequence_id)
+void AemCommandHandler::send_controller_available_to(
+    Eui48 const& dest_mac, Eui64 const& controller_id, uint16_t const sequence_id, uint16_t const avb_interface)
 {
     if (!callbacks_.send_response) {
         return;
     }
+    SendingFrom const from{sending_interface_, avb_interface};
     std::array<uint8_t, AemDu::LENGTH> buffer{};
     span_store(buffer, controller_available_command(our_entity_id_, controller_id, sequence_id));
     (void)callbacks_.send_response(dest_mac, buffer);
@@ -3690,11 +3766,6 @@ auto AemCommandHandler::remove_unsolicited_registrations_for(Eui64 controller_en
     return remove_registrations_if([&controller_entity_id, avb_interface](UnsolicitedRegistration const& r) {
         return r.controller_entity_id == controller_entity_id && r.avb_interface == avb_interface;
     });
-}
-
-auto AemCommandHandler::controller_departed(Eui64 const controller_entity_id, uint16_t const avb_interface) noexcept -> size_t
-{
-    return profile_ == Profile::milan13 ? 0 : remove_unsolicited_registrations_for(controller_entity_id, avb_interface);
 }
 
 auto AemCommandHandler::remove_unsolicited_registrations_for_mac(Eui48 const& controller_mac) noexcept -> size_t
@@ -3753,6 +3824,11 @@ auto AemCommandHandler::send_not_implemented(Eui48 const& dest_mac, std::span<ui
     return callbacks_.send_response(dest_mac, out);
 }
 
+auto AemCommandHandler::controller_departed(Eui64 const controller_entity_id, uint16_t const avb_interface) noexcept -> size_t
+{
+    return profile_ == Profile::milan13 ? 0 : remove_unsolicited_registrations_for(controller_entity_id, avb_interface);
+}
+
 auto AemCommandHandler::unsolicited_registration_count() const noexcept -> size_t
 {
     return unsolicited_registrations_.size();
@@ -3763,8 +3839,10 @@ void AemCommandHandler::send_unsolicited_to(
     Eui64 const& controller_id,
     uint16_t const sequence_id,
     uint16_t const command_type,
-    std::span<uint8_t const> body)
+    std::span<uint8_t const> body,
+    uint16_t const avb_interface)
 {
+    SendingFrom const from{sending_interface_, avb_interface};
     std::array<uint8_t, AemDu::LENGTH + MAX_AEM_RESPONSE_SIZE> buffer{};
     auto buffer_span = std::span{buffer};
     span_store(buffer_span, aem_unsolicited_header(our_entity_id_, controller_id, sequence_id, command_type, body.size()));

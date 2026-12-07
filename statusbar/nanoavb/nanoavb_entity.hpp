@@ -153,6 +153,10 @@ using GetPresentationOffsetFn = statusbar::sg14::inplace_function<std::optional<
 /// or IN_PROGRESS when it needs time, to finish with complete_pending_command() as a deferred SET.
 using SetPresentationOffsetFn = statusbar::sg14::inplace_function<uint8_t(uint16_t stream_output_index, uint32_t offset_ns), 64>;
 
+/// Whether STREAM_INPUT or STREAM_OUTPUT @p descriptor_index (which, by @p descriptor_type) runs: an
+/// input that is bound (Milan v1.3 Section 5.4.2.7) or connected, an output that is streaming.
+using StreamRunningFn = statusbar::sg14::inplace_function<bool(uint16_t descriptor_type, uint16_t descriptor_index), 32>;
+
 /// A successful command changed a persistent setting (is_persistent_setting_command): called
 /// on the reactor thread after the response and its notification, with the command's code.
 using SettingsChangedFn = statusbar::sg14::inplace_function<void(uint16_t command_type), 32>;
@@ -245,6 +249,10 @@ struct AemCommandHandlerCallbacks
     /// Accept or refuse REBOOT, and schedule it. Optional; if unset, REBOOT
     /// replies NOT_IMPLEMENTED.
     RebootFn on_reboot;
+
+    /// Which streams run, for SET_STREAM_FORMAT and SET_MAX_TRANSIT_TIME. Optional; if
+    /// unset, no stream is taken to run and the SET's own hook is the one to refuse.
+    StreamRunningFn stream_running;
 
     /// The talkers' presentation time offsets, for SET_MAX_TRANSIT_TIME and
     /// GET_MAX_TRANSIT_TIME. Both or neither; unset, those reply NOT_IMPLEMENTED.
@@ -521,6 +529,11 @@ class AemCommandHandler
     void set_get_avb_info(GetAvbInfoFn fn) { callbacks_.get_avb_info = std::move(fn); }
     void set_get_as_path(GetAsPathFn fn) { callbacks_.get_as_path = std::move(fn); }
     void set_on_reboot(RebootFn fn) { callbacks_.on_reboot = std::move(fn); }
+    /// Say which streams run. SET_STREAM_FORMAT and SET_MAX_TRANSIT_TIME of one that does answer
+    /// STREAM_IS_RUNNING before anything else is looked at, the value in force named again included:
+    /// IEEE 1722.1-2021 7.4.9.2 sets a format only on a stream that is not streaming, and Milan v1.3
+    /// Sections 5.4.2.7 and 5.4.2.30 accept neither command on such a stream.
+    void set_stream_running(StreamRunningFn fn) { callbacks_.stream_running = std::move(fn); }
     /// Install the presentation time offset hooks (see AemCommandHandlerCallbacks).
     void set_presentation_offset_hooks(GetPresentationOffsetFn get, SetPresentationOffsetFn set)
     {
@@ -704,14 +717,19 @@ class AemCommandHandler
     [[nodiscard]] auto has_pending_acquire() const noexcept -> bool { return pending_acquire_.active; }
 
     /// Maximum number of unsolicited notification registrations (Milan v1.3
-    /// Section 5.3.4.2: at least 16 per AVB interface).
-    static constexpr size_t MAX_UNSOLICITED_REGISTRATIONS = 16;
+    /// Section 5.3.4.2: at least 16 per AVB interface). A controller on two
+    /// interfaces registers on each, and holds a registration on each.
+    static constexpr size_t MAX_UNSOLICITED_REGISTRATIONS = 16 * MAX_AVB_INTERFACES;
 
     /// The controller monitor's period under milan13 (Milan v1.3 Section 5.4.5.4): a random time
     /// between these after a registered controller's last AECP command, tick() sends it
     /// CONTROLLER_AVAILABLE, and deregisters it when neither that nor its one retry is answered.
     static constexpr auto CONTROLLER_MONITOR_MIN = std::chrono::seconds(30);
     static constexpr auto CONTROLLER_MONITOR_MAX = std::chrono::seconds(60);
+
+    /// How long a TIME_LIMITED registration stands unless it is made again (IEEE 1722.1-2021
+    /// 7.4.37.2; the controller registers again every 100 s).
+    static constexpr auto TIME_LIMITED_REGISTRATION = std::chrono::seconds(300);
 
     /// Get the number of active unsolicited registrations
     [[nodiscard]] auto unsolicited_registration_count() const noexcept -> size_t;
@@ -1627,6 +1645,17 @@ class AemCommandHandler
     /// The controller monitor, from tick() under milan13.
     void tick_controller_monitor(sm::TimePoint now);
 
+    /// The registrations at @p now, from tick(): the time limits under either profile, then the
+    /// monitor under milan13.
+    void tick_registrations(sm::TimePoint now);
+
+    /// Every TIME_LIMITED registration that has run out at @p now is removed, its controller told.
+    void expire_time_limited_registrations(sm::TimePoint now);
+
+    /// Registration @p slot is removed, and its controller alone is told so with an unsolicited
+    /// DEREGISTER_UNSOLICITED_NOTIFICATION (IEEE 1722.1-2021 7.4.37.2, Milan v1.3 Section 5.4.5.4).
+    void deregister_and_tell(size_t slot);
+
     /// GET_COUNTERS for (@p descriptor_type, @p descriptor_index), answered locally.
     struct CountersResponse
     {
@@ -2027,12 +2056,31 @@ class AemCommandHandler
         sm::TimePoint monitor_deadline{};
         uint8_t available_tries{0};         ///< CONTROLLER_AVAILABLE sent and unanswered: 0, 1, or 2 with the retry
         uint16_t available_sequence_id{0};  ///< of the one outstanding
+        uint16_t avb_interface{0};          ///< where it registered: what goes to it goes out of it
+        /// When a TIME_LIMITED registration runs out unless made again (IEEE 1722.1-2021 7.4.37.2).
+        std::optional<sm::TimePoint> expires{};
     };
     SlotTable<UnsolicitedRegistration, MAX_UNSOLICITED_REGISTRATIONS> unsolicited_registrations_{};
 
     /// Whether @p reg stays registered at @p now: its timer has not run out, or CONTROLLER_AVAILABLE
     /// or its one retry (IEEE 1722.1-2021 Clause 9.3.6) is sent to it now.
     [[nodiscard]] auto keep_monitoring(UnsolicitedRegistration& reg, sm::TimePoint now) -> bool;
+
+    /// @p controller at @p mac, on AVB interface @p avb_interface, is the acquirer.
+    void take_acquirer(Eui64 const& controller, Eui48 const& mac, uint16_t avb_interface) noexcept;
+
+    /// Remove every registration @p gone says, and say how many.
+    template <typename Pred>
+    auto remove_registrations_if(Pred gone) noexcept -> size_t
+    {
+        size_t removed = 0;
+        for (auto idx = unsolicited_registrations_.find_if(gone); idx < unsolicited_registrations_.capacity();
+             idx = unsolicited_registrations_.find_if(gone)) {
+            unsolicited_registrations_.remove(idx);
+            ++removed;
+        }
+        return removed;
+    }
 
     /// Send @p reg CONTROLLER_AVAILABLE, or its retry with the same sequence id, at @p now.
     void ask_controller_available(UnsolicitedRegistration& reg, sm::TimePoint now);

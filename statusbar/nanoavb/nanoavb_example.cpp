@@ -817,7 +817,7 @@ void watch_grandmaster(
 
             // ADP and GET_AVB_INFO follow the grandmaster in the Announce's domain
             auto const sm_now = TimePoint{std::chrono::nanoseconds{now_ns}};
-            statusbar::nanoavb::report_grandmaster(components, grandmaster_id, announce.header.domain_number.get(), sm_now);
+            statusbar::nanoavb::report_grandmaster(components, grandmaster_id, announce.header.domain_number.get());
 
             // Notify state machine
             supervised.on_gptp_announce(sm_now, true);
