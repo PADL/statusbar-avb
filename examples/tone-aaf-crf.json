@@ -20,7 +20,8 @@
     },
     "listener": {
       "capabilities": [
-        "IMPLEMENTED"
+        "IMPLEMENTED",
+        "MEDIA_CLOCK_SINK"
       ],
       "stream_sinks": 1
     },

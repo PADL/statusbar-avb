@@ -17,7 +17,8 @@ parser, the runtime consumer).
 
 Each model is also held to the Milan v1.3 descriptor rules that a model alone
 can meet or break (section 5.3.3; see milan_model_faults), so an edit that
-breaks one of them fails the build and not a certification run.
+breaks one of them fails the build and not a certification run. So are the
+talker and listener capabilities of IEEE 1722.1-2021 (capability_faults).
 
 Usage: verify_models.py
 """
@@ -39,7 +40,9 @@ from aemxml.model import (  # noqa: E402
     DESCRIPTOR_STREAM_INPUT,
     DESCRIPTOR_TIMING,
     INTERFACE_FLAGS_NAMES,
+    LISTENER_CAPABILITIES_NAMES,
     PTP_INSTANCE_FLAGS_NAMES,
+    TALKER_CAPABILITIES_NAMES,
     TIMING_ALGORITHM_NAMES,
 )
 from aemxml.stream_formats import (  # noqa: E402
@@ -411,6 +414,58 @@ def milan_model_faults(entity, static_am824_inputs: bool = False) -> list[str]:
     return faults
 
 
+def _has_stream(streams, media_clock: bool) -> bool:
+    """Whether any of @p streams is a media clock stream (CRF) or, for
+    @p media_clock false, an audio one (anything else these models have)."""
+    return any(
+        ((s.current_format >> 56) == CRF_SUBTYPE) == media_clock for s in streams
+    )
+
+
+def _capability_fault(role: str, name: str, said: bool, has: bool, kind: str) -> str:
+    return (
+        f"{role} capabilities {'lack' if has else 'have'} {name} and the entity "
+        f"has {'a' if has else 'no'} {kind} stream of that direction"
+        if said != has
+        else ""
+    )
+
+
+def capability_faults(entity) -> list[str]:
+    """IEEE 1722.1-2021 6.2.2.11 and 6.2.2.13 (Tables 6-3 and 6-4): the talker
+    and listener capabilities say which kinds of stream the entity has. A
+    capability is set when any configuration has a stream of its kind, and
+    only then."""
+    outputs = [s for c in entity.configurations for s in c.streams_output]
+    inputs = [s for c in entity.configurations for s in c.streams_input]
+    talker, listener = entity.talker_capabilities, entity.listener_capabilities
+    t, l = TALKER_CAPABILITIES_NAMES, LISTENER_CAPABILITIES_NAMES
+    faults = []
+    for media_clock, kind, source, sink in (
+        (False, "audio", "AUDIO_SOURCE", "AUDIO_SINK"),
+        (True, "media clock", "MEDIA_CLOCK_SOURCE", "MEDIA_CLOCK_SINK"),
+    ):
+        faults.append(
+            _capability_fault(
+                "talker",
+                source,
+                bool(talker & t[source]),
+                _has_stream(outputs, media_clock),
+                kind,
+            )
+        )
+        faults.append(
+            _capability_fault(
+                "listener",
+                sink,
+                bool(listener & l[sink]),
+                _has_stream(inputs, media_clock),
+                kind,
+            )
+        )
+    return [f for f in faults if f]
+
+
 # The Mac-compatible models: static maps on their AM824 Stream Port Inputs (see
 # _input_mapping_faults); every other Milan rule holds for them.
 STATIC_AM824_INPUT_MODELS = {"am824-aaf-bridge-mac"}
@@ -428,6 +483,8 @@ def main() -> int:
                 entity, path.stem in STATIC_AM824_INPUT_MODELS
             ):
                 raise ValueError("not a Milan model: " + "; ".join(faults))
+            if faults := capability_faults(entity):
+                raise ValueError("; ".join(faults))
             descs, syms = flatten(entity)
             if faults := stream_offset_faults(descs):
                 raise ValueError("; ".join(faults))

@@ -2002,6 +2002,61 @@ def test_milan_input_ports_have_no_audio_map():
     print("  [+] Milan input ports have no AUDIO_MAP: OK")
 
 
+def test_capabilities_say_which_streams_the_entity_has():
+    """IEEE 1722.1-2021 Tables 6-3 and 6-4: a talker or listener capability is
+    set when the entity has a stream of its kind, and only then."""
+    from aemxml.json_reader import read_json
+
+    rules = _verify_models_module()
+    examples = Path(__file__).parent.parent.parent / "examples"
+
+    def faults_of(name: str, role: str, capabilities: list[str]) -> list[str]:
+        model = json.loads((examples / name).read_text())
+        model["entity"][role]["capabilities"] = capabilities
+        entity = read_json(json.dumps(model), variables={"version": "0.0.0"})
+        return rules.capability_faults(entity)
+
+    # tone-aaf: an AAF output and a CRF input.
+    assert (
+        faults_of("tone-aaf.json", "listener", ["IMPLEMENTED", "MEDIA_CLOCK_SINK"])
+        == []
+    )
+    lacking = faults_of("tone-aaf.json", "listener", ["IMPLEMENTED"])
+    assert (
+        len(lacking) == 1
+        and "listener capabilities lack MEDIA_CLOCK_SINK" in lacking[0]
+    ), lacking
+    extra = faults_of(
+        "tone-aaf.json", "listener", ["IMPLEMENTED", "MEDIA_CLOCK_SINK", "AUDIO_SINK"]
+    )
+    assert len(extra) == 1 and "listener capabilities have AUDIO_SINK" in extra[0], (
+        extra
+    )
+    silent = faults_of("tone-aaf.json", "talker", ["IMPLEMENTED"])
+    assert len(silent) == 1 and "talker capabilities lack AUDIO_SOURCE" in silent[0], (
+        silent
+    )
+    clocked = faults_of(
+        "tone-aaf.json", "talker", ["IMPLEMENTED", "AUDIO_SOURCE", "MEDIA_CLOCK_SOURCE"]
+    )
+    assert (
+        len(clocked) == 1
+        and "talker capabilities have MEDIA_CLOCK_SOURCE" in clocked[0]
+    ), clocked
+    # crf-generator: a CRF output and nothing else.
+    assert (
+        faults_of("crf-generator.json", "talker", ["IMPLEMENTED", "MEDIA_CLOCK_SOURCE"])
+        == []
+    )
+    unclocked = faults_of("crf-generator.json", "talker", ["IMPLEMENTED"])
+    assert (
+        len(unclocked) == 1
+        and "talker capabilities lack MEDIA_CLOCK_SOURCE" in unclocked[0]
+    ), unclocked
+
+    print("  [+] capabilities say which streams the entity has: OK")
+
+
 def test_configuration_counts_list_top_level_types_only():
     """IEEE 1722.1-2021 7.2.2: descriptor_counts names top level types only."""
     from aemxml.json_reader import read_json
@@ -3414,6 +3469,7 @@ def main():
         test_aemxml_ptp_port_flags_are_the_ports,
         test_milan_gptp_clock_source_rules,
         test_milan_input_ports_have_no_audio_map,
+        test_capabilities_say_which_streams_the_entity_has,
         test_configuration_counts_list_top_level_types_only,
         test_json_to_xml_round_trip,
         test_json_symbols_to_blob,

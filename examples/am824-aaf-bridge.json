@@ -21,7 +21,8 @@
     "listener": {
       "capabilities": [
         "IMPLEMENTED",
-        "AUDIO_SINK"
+        "AUDIO_SINK",
+        "MEDIA_CLOCK_SINK"
       ],
       "stream_sinks": 3
     },
