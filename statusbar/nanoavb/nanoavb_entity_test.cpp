@@ -74,11 +74,12 @@ static auto make_test_result(AemCommandHandler& h, AemDu const& header, std::spa
 //
 // Entity Available Tests
 //
-// Milan v1.3 5.4.2.3, ENTITY_AVAILABLE: as IEEE 1722.1-2021 7.4.3.
-TEST(nanoavb_entity_aem, entity_available)
+// IEEE 1722.1-2021 7.4.3.2 against IEEE Std 1722.1-2013: the response gained a body.
+TEST(nanoavb_entity_aem, an_entity_on_the_2016_lengths_answers_entity_available_with_no_body)
 {
     auto model = create_test_model();
     AemCommandHandler handler{model};
+    handler.set_legacy_2016(true);
 
     auto header = create_aem_header(AEM_COMMAND_ENTITY_AVAILABLE);
     auto result = make_test_result(handler, header, {});
@@ -944,6 +945,51 @@ struct AcquiredHandler
 };
 
 }  // namespace
+
+// Milan v1.3 5.4.2.3, ENTITY_AVAILABLE: as IEEE 1722.1-2021 7.4.3. Figure 7-29: the flags, the
+// controller that acquired the entity, the controller that locked it.
+TEST(nanoavb_entity_aem, entity_available_says_who_has_acquired_and_who_has_locked_the_entity)
+{
+    using namespace aem_entity_available_flags;
+    // Shared, so that a second controller may lock what the first acquired: two IDs to tell apart.
+    AcquiredHandler held{AemCommandHandler::AcquireMode::shared};
+    struct Said
+    {
+        uint32_t flags{0};
+        statusbar::ieee::Eui64 acquired{};
+        statusbar::ieee::Eui64 locked{};
+        auto operator==(Said const&) const noexcept -> bool = default;
+    };
+    auto const ask = [&held] {
+        auto const r = held.command(AEM_COMMAND_ENTITY_AVAILABLE, held.other, {});
+        EXPECT_EQ(r.status, AEM_STATUS_SUCCESS);
+        EXPECT_EQ(r.response_data().size(), AemEntityAvailableResponsePayload::LENGTH);
+        AemEntityAvailableResponsePayload said{};
+        if (r.response_data().size() == AemEntityAvailableResponsePayload::LENGTH) {
+            span_load(said, r.response_data());
+        }
+        return Said{.flags = said.flags.get(), .acquired = said.acquired_controller_id, .locked = said.locked_controller_id};
+    };
+    statusbar::ieee::Eui64 const nobody{};
+    EXPECT_TRUE(ask() == (Said{.flags = ENTITY_ACQUIRED, .acquired = held.owner, .locked = nobody}));
+
+    EXPECT_EQ(
+        held.command(AEM_COMMAND_LOCK_ENTITY, held.other, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0)).status,
+        AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(ask() == (Said{.flags = ENTITY_ACQUIRED | ENTITY_LOCKED, .acquired = held.owner, .locked = held.other}));
+
+    EXPECT_EQ(ask().flags, 0x00000003U);  // Table 7-144: ENTITY_ACQUIRED is bit 31, ENTITY_LOCKED bit 30
+
+    // Released by its owner: locked only.
+    auto const release = exclusive_access_body(aem_acquire_flags::RELEASE, DESCRIPTOR_ENTITY, 0);
+    EXPECT_EQ(held.command(AEM_COMMAND_ACQUIRE_ENTITY, held.owner, release).status, AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(ask() == (Said{.flags = 0x00000002U, .acquired = nobody, .locked = held.other}));
+
+    // Unlocked as well: free, and the body all zero.
+    auto const unlock = exclusive_access_body(aem_lock_flags::UNLOCK, DESCRIPTOR_ENTITY, 0);
+    EXPECT_EQ(held.command(AEM_COMMAND_LOCK_ENTITY, held.other, unlock).status, AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(ask() == Said{});
+}
 
 TEST(nanoavb_entity_acquire, a_shared_acquisition_is_granted_and_shuts_no_other_controller_out_of_a_set)
 {
@@ -4749,6 +4795,136 @@ TEST(nanoavb_entity_controller_monitor, an_installed_callback_still_asks_the_hol
     EXPECT_TRUE(handler.has_pending_acquire());
     EXPECT_TRUE(asked == std::vector<Eui64>{kControllerA});
     EXPECT_TRUE(controller_available_commands(sends, kMacA).empty());
+}
+
+//
+// REGISTER_UNSOLICITED_NOTIFICATION flags - IEEE 1722.1-2021 Clause 7.4.37 (Milan v1.3 Section 5.4.2.21)
+//
+
+namespace {
+
+/// The four octets of REGISTER_UNSOLICITED_NOTIFICATION flags @p flags.
+auto register_flags(uint32_t const flags) -> std::array<uint8_t, 4>
+{
+    std::array<uint8_t, 4> body{};
+    span_store(body, statusbar::ieee::quadlet_t{flags});
+    return body;
+}
+
+/// REGISTER_UNSOLICITED_NOTIFICATION with @p body from controller A: the body of the answer, which
+/// is SUCCESS.
+auto register_answer(AemCommandHandler& handler, std::vector<CapturedSend>& sends, std::span<uint8_t const> const body)
+    -> std::vector<uint8_t>
+{
+    sends.clear();
+    inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, body);
+    auto const* const reply = solicited(sends);
+    EXPECT_TRUE(reply != nullptr);
+    if (reply == nullptr) {
+        return {};
+    }
+    EXPECT_EQ(header_of(*reply).status(), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(size_t{header_of(*reply).control_data_length()}, AemDu::AEM_DATA_LENGTH + body_of(*reply).size());
+    return {body_of(*reply).begin(), body_of(*reply).end()};
+}
+
+}  // namespace
+
+// Figure 7-60: the command and the response share a format. 7.4.37.1: a command without the flags
+// field is taken as one whose flags are zero.
+TEST(nanoavb_entity_register_flags, the_response_says_the_flags_taken)
+{
+    using aem_register_unsolicited_flags::TIME_LIMITED;
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    auto const limited = register_flags(TIME_LIMITED);
+    auto const plain = register_flags(0);
+    EXPECT_TRUE(limited == (std::array<uint8_t, 4>{0, 0, 0, 1}));  // Table 7-147: TIME_LIMITED is bit 31
+
+    EXPECT_TRUE(register_answer(handler, sends, limited) == std::vector<uint8_t>(limited.begin(), limited.end()));
+    EXPECT_TRUE(register_answer(handler, sends, plain) == std::vector<uint8_t>(plain.begin(), plain.end()));
+    // A reserved bit is not one of Table 7-147's, and is not said back.
+    EXPECT_TRUE(
+        register_answer(handler, sends, register_flags(0x80000000U | TIME_LIMITED)) ==
+        std::vector<uint8_t>(limited.begin(), limited.end()));
+    // The 2013 form of the command, to an entity of the 2021 edition: flags of zero.
+    EXPECT_TRUE(register_answer(handler, sends, {}) == std::vector<uint8_t>(plain.begin(), plain.end()));
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{1});
+
+    // An entity on the 2013/2016 lengths answers that form in kind, and the newer form as it came.
+    handler.set_legacy_2016(true);
+    EXPECT_TRUE(register_answer(handler, sends, {}).empty());
+    EXPECT_TRUE(register_answer(handler, sends, limited) == std::vector<uint8_t>(limited.begin(), limited.end()));
+}
+
+// 7.4.37.2: "If the timeout expires (i.e., there was no re-registration) then the ATDECC Entity shall
+// send a DEREGISTER_UNSOLICITED_NOTIFICATION unsolicited response for the ATDECC Controller and remove
+// the registration."
+TEST(nanoavb_entity_register_flags, a_time_limited_registration_runs_out_after_300_s_and_its_controller_is_told)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    auto const t0 = sm::TimePoint{} + std::chrono::seconds(1000);
+    handler.set_event_time(t0);
+    (void)register_answer(handler, sends, register_flags(aem_register_unsolicited_flags::TIME_LIMITED));
+    register_controller(handler, kEntity, kControllerB, kMacB);  // not time limited
+    sends.clear();
+
+    handler.tick(t0 + std::chrono::seconds(299));
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{2});
+    EXPECT_TRUE(sends.empty());
+
+    handler.tick(t0 + AemCommandHandler::TIME_LIMITED_REGISTRATION);
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{1});
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION, kMacA), 1);
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION, kMacB), 0);
+    EXPECT_EQ(sends.size(), size_t{1});
+
+    // The one that set no limit has none.
+    handler.tick(t0 + std::chrono::hours(24));
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{1});
+    EXPECT_EQ(sends.size(), size_t{1});
+}
+
+// 7.4.37.2: "Upon receiving and registering (or reregistering) the ATDECC Controller, the ATDECC Entity
+// will start a timeout of 300 seconds for the registration."
+TEST(nanoavb_entity_register_flags, registering_again_starts_the_timeout_again_and_without_the_flag_lifts_it)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    auto const limited = register_flags(aem_register_unsolicited_flags::TIME_LIMITED);
+    auto const t0 = sm::TimePoint{} + std::chrono::seconds(1000);
+    handler.set_event_time(t0);
+    (void)register_answer(handler, sends, limited);
+    handler.set_event_time(t0 + std::chrono::seconds(100));
+    (void)register_answer(handler, sends, limited);
+
+    handler.tick(t0 + std::chrono::seconds(399));
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{1});
+    // Registered again with no flag before it runs out: no longer time limited.
+    handler.set_event_time(t0 + std::chrono::seconds(399));
+    (void)register_answer(handler, sends, register_flags(0));
+    handler.tick(t0 + std::chrono::hours(24));
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{1});
+
+    // Time limited once more, and this time left alone: gone 300 s after that.
+    auto const t1 = t0 + std::chrono::hours(24);
+    (void)register_answer(handler, sends, limited);
+    sends.clear();
+    handler.tick(t1 + std::chrono::seconds(299));
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{1});
+    handler.tick(t1 + std::chrono::seconds(300));
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{0});
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION, kMacA), 1);
 }
 
 //

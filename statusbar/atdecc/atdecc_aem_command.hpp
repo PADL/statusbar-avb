@@ -54,6 +54,24 @@ namespace aem_lock_flags {
 constexpr uint32_t UNLOCK = 0x00000001;
 }  // namespace aem_lock_flags
 
+/// ENTITY_AVAILABLE response flags (IEEE 1722.1-2021 Table 7-144).
+namespace aem_entity_available_flags {
+/// The whole entity is acquired: acquired_controller_id says by whom.
+constexpr uint32_t ENTITY_ACQUIRED = 0x00000001;
+/// The whole entity is locked: locked_controller_id says by whom.
+constexpr uint32_t ENTITY_LOCKED = 0x00000002;
+/// A part of the entity model, not the whole of it, is acquired.
+constexpr uint32_t SUBENTITY_ACQUIRED = 0x00000004;
+/// A part of the entity model, not the whole of it, is locked.
+constexpr uint32_t SUBENTITY_LOCKED = 0x00000008;
+}  // namespace aem_entity_available_flags
+
+/// REGISTER_UNSOLICITED_NOTIFICATION flags (IEEE 1722.1-2021 Table 7-147).
+namespace aem_register_unsolicited_flags {
+/// The registration times out, and is removed, unless the controller registers again.
+constexpr uint32_t TIME_LIMITED = 0x00000001;
+}  // namespace aem_register_unsolicited_flags
+
 //
 // Common AEM Command Payload Base
 // The AemDu header (24 bytes) precedes all these payloads.
@@ -131,10 +149,37 @@ static_assert(offsetof(AemLockEntityPayload, descriptor_type) == 12, "descriptor
 static_assert(offsetof(AemLockEntityPayload, descriptor_index) == 14, "descriptor_index must be at offset 14");
 
 //
-// ENTITY_AVAILABLE Command/Response - Clause 7.4.3
+// ENTITY_AVAILABLE Command - Clause 7.4.3.1
 // Total PDU: AemDu header (24 bytes) + 0 bytes payload = 24 bytes (header only)
 //
-// No payload - command and response are just the AemDu header
+// No payload - the command is just the AemDu header
+
+//
+// ENTITY_AVAILABLE Response - Clause 7.4.3.2, Figure 7-29
+// Total PDU: AemDu header (24 bytes) + 20 bytes payload = 44 bytes
+//
+/// ENTITY_AVAILABLE response payload (after AemDu header). IEEE Std
+/// 1722.1-2013 had none: a controller meets both.
+struct AemEntityAvailableResponsePayload
+{
+    static constexpr size_t LENGTH = 20;
+
+    /// Bytes 0-3: aem_entity_available_flags
+    quadlet_t flags{0};
+
+    /// Bytes 4-11: the controller that acquired the ENTITY descriptor, or zero
+    Eui64 acquired_controller_id{};
+
+    /// Bytes 12-19: the controller that locked the ENTITY descriptor, or zero
+    Eui64 locked_controller_id{};
+
+    auto operator<=>(AemEntityAvailableResponsePayload const&) const noexcept = default;
+};
+
+static_assert(sizeof(AemEntityAvailableResponsePayload) == 20, "AemEntityAvailableResponsePayload must be 20 bytes");
+static_assert(
+    offsetof(AemEntityAvailableResponsePayload, acquired_controller_id) == 4, "acquired_controller_id must be at offset 4");
+static_assert(offsetof(AemEntityAvailableResponsePayload, locked_controller_id) == 12, "locked_controller_id must be at offset 12");
 
 //
 // CONTROLLER_AVAILABLE Command/Response - Clause 7.4.4
@@ -530,8 +575,31 @@ struct AemStreamingPayload
 static_assert(sizeof(AemStreamingPayload) == 4, "AemStreamingPayload must be 4 bytes");
 
 //
-// REGISTER_UNSOLICITED_NOTIFICATION / DEREGISTER_UNSOLICITED_NOTIFICATION
-// Clause 7.4.37 / 7.4.38
+// REGISTER_UNSOLICITED_NOTIFICATION - Clause 7.4.37, Figure 7-60
+// Total PDU: AemDu header (24 bytes) + 4 bytes payload = 28 bytes
+//
+/// REGISTER_UNSOLICITED_NOTIFICATION command/response payload (after AemDu
+/// header). IEEE Std 1722.1-2013 had none, and a command without it is
+/// taken as one whose flags are zero (7.4.37.1).
+struct AemRegisterUnsolicitedPayload
+{
+    static constexpr size_t LENGTH = 4;
+
+    /// Bytes 0-3: aem_register_unsolicited_flags
+    quadlet_t flags{0};
+
+    [[nodiscard]] constexpr auto is_time_limited() const noexcept -> bool
+    {
+        return flags.has_flag(aem_register_unsolicited_flags::TIME_LIMITED);
+    }
+
+    auto operator<=>(AemRegisterUnsolicitedPayload const&) const noexcept = default;
+};
+
+static_assert(sizeof(AemRegisterUnsolicitedPayload) == 4, "AemRegisterUnsolicitedPayload must be 4 bytes");
+
+//
+// DEREGISTER_UNSOLICITED_NOTIFICATION - Clause 7.4.38
 //
 // No payload - command and response are just the AemDu header
 

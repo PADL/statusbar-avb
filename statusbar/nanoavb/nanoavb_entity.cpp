@@ -308,7 +308,7 @@ auto AemCommandHandler::dispatch_command(AemDu const& header, std::span<uint8_t 
             return handle_set_name(command_data, out_buffer);
 
         case AEM_COMMAND_ENTITY_AVAILABLE:
-            return handle_entity_available(header);
+            return handle_entity_available(out_buffer);
 
         case AEM_COMMAND_ACQUIRE_ENTITY: {
             auto const r = handle_acquire_entity(header, command_data, out_buffer);
@@ -447,7 +447,7 @@ auto AemCommandHandler::dispatch_command(AemDu const& header, std::span<uint8_t 
             return handle_get_sampling_rate(header, command_data, out_buffer);
 
         case AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION:
-            return handle_register_unsolicited(header);
+            return handle_register_unsolicited(header, command_data, out_buffer);
 
         case AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION: {
             // IEEE 1722.1-2021 7.5.2 lists the command, so under classic the
@@ -471,6 +471,23 @@ auto AemCommandHandler::dispatch_command(AemDu const& header, std::span<uint8_t 
         default:
             return {.status = AEM_STATUS_NOT_IMPLEMENTED, .size = 0};
     }
+}
+
+auto AemCommandHandler::handle_entity_available(std::span<uint8_t> const out_buffer) const -> AemCommandResponse
+{
+    if (legacy_2016_) {
+        return {.status = AEM_STATUS_SUCCESS, .size = 0};
+    }
+    // Only the ENTITY descriptor is acquired or locked here, so the two SUBENTITY flags stay clear.
+    // Each controller ID is zero while nobody holds the entity that way.
+    using namespace aem_entity_available_flags;
+    span_store(
+        out_buffer,
+        AemEntityAvailableResponsePayload{
+            .flags = quadlet_t{(acquired_ ? ENTITY_ACQUIRED : 0U) | (locked_ ? ENTITY_LOCKED : 0U)},
+            .acquired_controller_id = acquiring_controller_,
+            .locked_controller_id = locking_controller_});
+    return {.status = AEM_STATUS_SUCCESS, .size = AemEntityAvailableResponsePayload::LENGTH};
 }
 
 auto AemCommandHandler::handle_read_descriptor(
@@ -909,9 +926,7 @@ void AemCommandHandler::tick(sm::TimePoint const now)
     }
     tick_pending_commands(now);
     send_identify_notifications(now);
-    if (profile_ == Profile::milan13) {
-        tick_controller_monitor(now);
-    }
+    tick_registrations(now);
 }
 
 void AemCommandHandler::tick_pending_commands(sm::TimePoint const now)
@@ -3257,30 +3272,44 @@ auto AemCommandHandler::notify_stream_input_info_ex(uint16_t const stream_input_
     return true;
 }
 
-auto AemCommandHandler::handle_register_unsolicited(AemDu const& header) -> AemCommandResponse
+auto AemCommandHandler::handle_register_unsolicited(
+    AemDu const& header, std::span<uint8_t const> const command_data, std::span<uint8_t> const out_buffer) -> AemCommandResponse
+{
+    // IEEE 1722.1-2021 7.4.37.1: a command without the flags field is taken as one whose flags are
+    // zero. The response has the command's format, and says the flags that were taken.
+    using aem_register_unsolicited_flags::TIME_LIMITED;
+    auto const asked = load_payload<AemRegisterUnsolicitedPayload>(command_data);
+    bool const time_limited = asked.has_value() && asked->is_time_limited();
+    span_store(out_buffer, AemRegisterUnsolicitedPayload{.flags = quadlet_t{time_limited ? TIME_LIMITED : 0U}});
+    bool const with_flags = asked.has_value() || !legacy_2016_;
+    return {
+        .status = register_controller(header.controller_entity_id, time_limited),
+        .size = with_flags ? AemRegisterUnsolicitedPayload::LENGTH : 0};
+}
+
+auto AemCommandHandler::register_controller(Eui64 const& controller, bool const time_limited) -> uint8_t
 {
     // The source MAC (set by process_packet) is where its notifications are unicast; its
-    // sequence ids start at zero (Milan v1.3 Section 5.4.2.21). Registering again is idempotent
+    // sequence ids start at zero (Milan v1.3 Section 5.4.2.21). Registering again keeps them
     // from the same station, and starts afresh from another one.
     UnsolicitedRegistration const fresh{
-        .controller_entity_id = header.controller_entity_id,
+        .controller_entity_id = controller,
         .controller_mac = current_src_mac_,
         .monitor_deadline = event_time_ + monitor_period(),
-        .avb_interface = sending_interface_};
-    auto const existing = unsolicited_registrations_.find_if([this, &header](UnsolicitedRegistration const& r) {
-        return r.controller_entity_id == header.controller_entity_id && r.avb_interface == sending_interface_;
+        .avb_interface = sending_interface_,
+        .expires = time_limited ? std::optional{event_time_ + TIME_LIMITED_REGISTRATION} : std::nullopt};
+    auto const existing = unsolicited_registrations_.find_if([this, &controller](UnsolicitedRegistration const& r) {
+        return r.controller_entity_id == controller && r.avb_interface == sending_interface_;
     });
-    if (existing < unsolicited_registrations_.capacity()) {
-        auto& reg = unsolicited_registrations_[existing];
-        if (reg.controller_mac != current_src_mac_) {
-            reg = fresh;
+    if (auto* const reg = unsolicited_registrations_.get(existing)) {
+        if (reg->controller_mac != current_src_mac_) {
+            *reg = fresh;
         }
-        return {.status = AEM_STATUS_SUCCESS, .size = 0};
+        // Made again: its timeout starts again, or is lifted when this one is not time limited.
+        reg->expires = fresh.expires;
+        return AEM_STATUS_SUCCESS;
     }
-    if (!unsolicited_registrations_.add(fresh)) {
-        return {.status = AEM_STATUS_NO_RESOURCES, .size = 0};
-    }
-    return {.status = AEM_STATUS_SUCCESS, .size = 0};
+    return unsolicited_registrations_.add(fresh) ? AEM_STATUS_SUCCESS : AEM_STATUS_NO_RESOURCES;
 }
 
 void AemCommandHandler::restart_controller_monitor(Eui64 const& controller_entity_id)
@@ -3313,16 +3342,43 @@ void AemCommandHandler::tick_controller_monitor(sm::TimePoint const now)
             continue;
         }
         // Neither answered: deregistered, and told so alone (Milan v1.3 Section 5.4.5.4).
-        auto const gone = unsolicited_registrations_[i];
-        unsolicited_registrations_.remove(i);
-        send_unsolicited_to(
-            gone.controller_mac,
-            gone.controller_entity_id,
-            gone.sequence_id,
-            AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION,
-            {},
-            gone.avb_interface);
+        deregister_and_tell(i);
     }
+}
+
+void AemCommandHandler::tick_registrations(sm::TimePoint const now)
+{
+    expire_time_limited_registrations(now);
+    if (profile_ == Profile::milan13) {
+        tick_controller_monitor(now);
+    }
+}
+
+void AemCommandHandler::expire_time_limited_registrations(sm::TimePoint const now)
+{
+    // IEEE 1722.1-2021 7.4.37.2: not made again before its timeout, a TIME_LIMITED registration
+    // is removed and its controller told. An entry removed has the last one moved into its slot.
+    for (size_t i = 0; i < unsolicited_registrations_.size();) {
+        auto const& expires = unsolicited_registrations_[i].expires;
+        if (expires.has_value() && now >= *expires) {
+            deregister_and_tell(i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+void AemCommandHandler::deregister_and_tell(size_t const slot)
+{
+    auto const gone = unsolicited_registrations_[slot];
+    unsolicited_registrations_.remove(slot);
+    send_unsolicited_to(
+        gone.controller_mac,
+        gone.controller_entity_id,
+        gone.sequence_id,
+        AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION,
+        {},
+        gone.avb_interface);
 }
 
 auto AemCommandHandler::keep_monitoring(UnsolicitedRegistration& reg, sm::TimePoint const now) -> bool

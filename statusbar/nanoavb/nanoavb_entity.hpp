@@ -654,6 +654,10 @@ class AemCommandHandler
     static constexpr auto CONTROLLER_MONITOR_MIN = std::chrono::seconds(30);
     static constexpr auto CONTROLLER_MONITOR_MAX = std::chrono::seconds(60);
 
+    /// How long a TIME_LIMITED registration stands unless it is made again (IEEE 1722.1-2021
+    /// 7.4.37.2; the controller registers again every 100 s).
+    static constexpr auto TIME_LIMITED_REGISTRATION = std::chrono::seconds(300);
+
     /// Get the number of active unsolicited registrations
     [[nodiscard]] auto unsolicited_registration_count() const noexcept -> size_t;
 
@@ -917,11 +921,10 @@ class AemCommandHandler
     [[nodiscard]] auto handle_get_sampling_rate(
         AemDu const& header, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse;
 
-    /// Handle ENTITY_AVAILABLE command (no body).
-    [[nodiscard]] static auto handle_entity_available(AemDu const& /*header*/) -> AemCommandResponse
-    {
-        return {.status = AEM_STATUS_SUCCESS, .size = 0};
-    }
+    /// Handle ENTITY_AVAILABLE (7.4.3). The command has no body. The response says who has acquired
+    /// and who has locked the entity (IEEE 1722.1-2021 Figure 7-29); an entity that answers in the
+    /// 2013/2016 lengths (set_legacy_2016) keeps that edition's response, which has no body.
+    [[nodiscard]] auto handle_entity_available(std::span<uint8_t> out_buffer) const -> AemCommandResponse;
 
     /// Handle ACQUIRE_ENTITY (7.4.1). Only the ENTITY descriptor can be
     /// acquired here: any other descriptor type answers NOT_SUPPORTED.
@@ -1382,8 +1385,16 @@ class AemCommandHandler
     /// DescriptorId for MEMORY_OBJECT @p descriptor_index in @p configuration_index.
     [[nodiscard]] auto memory_object_id(uint16_t configuration_index, uint16_t descriptor_index) const -> DescriptorId;
 
-    /// Handle REGISTER_UNSOLICITED_NOTIFICATION command (no body).
-    [[nodiscard]] auto handle_register_unsolicited(AemDu const& header) -> AemCommandResponse;
+    /// Handle REGISTER_UNSOLICITED_NOTIFICATION (7.4.37): its flags, or none, which is flags of zero
+    /// (IEEE Std 1722.1-2013 had none). The response carries the flags taken; an entity on the
+    /// 2013/2016 lengths (set_legacy_2016) answers a command without flags without them.
+    [[nodiscard]] auto handle_register_unsolicited(
+        AemDu const& header, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse;
+
+    /// @p controller, at the station whose command is being answered, is registered on the interface
+    /// the command came in on; @p time_limited starts its 7.4.37.2 timeout, or starts it again. SUCCESS,
+    /// or NO_RESOURCES with no room for one more.
+    [[nodiscard]] auto register_controller(Eui64 const& controller, bool time_limited) -> uint8_t;
 
     /// Handle DEREGISTER_UNSOLICITED_NOTIFICATION command (no body).
     [[nodiscard]] auto handle_deregister_unsolicited(AemDu const& header) -> AemCommandResponse;
@@ -1466,6 +1477,17 @@ class AemCommandHandler
 
     /// The controller monitor, from tick() under milan13.
     void tick_controller_monitor(sm::TimePoint now);
+
+    /// The registrations at @p now, from tick(): the time limits under either profile, then the
+    /// monitor under milan13.
+    void tick_registrations(sm::TimePoint now);
+
+    /// Every TIME_LIMITED registration that has run out at @p now is removed, its controller told.
+    void expire_time_limited_registrations(sm::TimePoint now);
+
+    /// Registration @p slot is removed, and its controller alone is told so with an unsolicited
+    /// DEREGISTER_UNSOLICITED_NOTIFICATION (IEEE 1722.1-2021 7.4.37.2, Milan v1.3 Section 5.4.5.4).
+    void deregister_and_tell(size_t slot);
 
     /// Send CONTROLLER_AVAILABLE (IEEE 1722.1-2021 Clause 7.4.4, no payload) to @p controller_id
     /// at @p dest_mac with @p sequence_id, this entity its controller.
@@ -1820,6 +1842,8 @@ class AemCommandHandler
         uint8_t available_tries{0};         ///< CONTROLLER_AVAILABLE sent and unanswered: 0, 1, or 2 with the retry
         uint16_t available_sequence_id{0};  ///< of the one outstanding
         uint16_t avb_interface{0};          ///< where it registered: what goes to it goes out of it
+        /// When a TIME_LIMITED registration runs out unless made again (IEEE 1722.1-2021 7.4.37.2).
+        std::optional<sm::TimePoint> expires{};
     };
     SlotTable<UnsolicitedRegistration, MAX_UNSOLICITED_REGISTRATIONS> unsolicited_registrations_{};
 
