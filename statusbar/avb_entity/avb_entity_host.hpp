@@ -537,8 +537,9 @@ class AvbEntityHost
         nanoavb::gptp_sm::Machine gptp{};
         nanoavb::mvrp_sm::Machine mvrp{};
         nanoavb::msrp_talker_sm::Machine msrp_talker{};
-        bool adp_held{false};  ///< see hold_adp()
-        bool adp_owed{false};  ///< a Link Up under the hold holds the first ENTITY_AVAILABLE for release_adp()
+        bool adp_held{false};        ///< see hold_adp()
+        bool adp_owed{false};        ///< a Link Up under the hold holds the first ENTITY_AVAILABLE for release_adp()
+        bool gptp_wait_told{false};  ///< the gPTP lock timeout of this stay in Init has been logged
     };
 
     /// AVB interface @p avb_interface's run, below avb_interface_count().
@@ -600,6 +601,8 @@ class AvbEntityHost
     // Each of AVB interface @p i:
     /// Start the ADP advertiser, the failure logged.
     void start_adp(uint16_t i, TimePoint time);
+    /// start_adp() on a Link Up: held for the talker addresses when hold_adp() asked for it.
+    void start_adp_under_hold(uint16_t i, TimePoint time);
     /// At Down: ADP pauses when the link went down, and stops (ENTITY_DEPARTING) when it is up (stop_all).
     void leave_adp(uint16_t i, TimePoint time);
     /// At Down: the gPTP, MVRP and MSRP state machines start again from the beginning.

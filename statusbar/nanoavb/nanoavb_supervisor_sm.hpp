@@ -26,7 +26,8 @@ struct Callbacks
     statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> report_degraded{};
     statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> report_relocked{};
     statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> stop_all{};
-    statusbar::sg14::inplace_function<void(Context&, TimePoint), 64> timeout_gptp{};  // Called when gPTP lock times out
+    statusbar::sg14::inplace_function<void(Context&, TimePoint), 64>
+        timeout_gptp{};  // Called each time the gPTP-lock watchdog expires in Init
 };
 
 struct Context
@@ -72,7 +73,7 @@ struct Def
         LinkDown,
         GptpLocked,
         GptpLost,
-        Timeout,  // gPTP-lock watchdog expired in Init
+        Timeout,  // gPTP-lock watchdog expired in Init: reported, nothing stops
         Count
     };
 };
@@ -89,8 +90,7 @@ using Actions = DslActions<Def, init_iface, start_protocols, enter_ready, report
 
 inline constexpr auto table = parse_transition_table<Def, Actions>(R"(
     # Every arrival in Down stops all protocols. Also fires after init_iface
-    # on the initial UCT edge (a no-op on a fresh context) and after
-    # timeout_gptp (which does not stop anything itself).
+    # on the initial UCT edge (a no-op on a fresh context).
     state Down { entry: stop_all }
 
     Start    -> Down     : UCT        / init_iface
@@ -103,7 +103,10 @@ inline constexpr auto table = parse_transition_table<Def, Actions>(R"(
     # gPTP lock alone enables SRP + streaming (no VLAN-registration gate).
     Init     -> Ready    : GptpLocked / enter_ready
     Init     -> Down     : LinkDown
-    Init     -> Down     : Timeout    / timeout_gptp     # gPTP lock timeout
+    # The gPTP-lock watchdog reports and stops nothing. The interface waits in
+    # Init, advertised, until gPTP locks or the link goes: Milan v1.3 5.6.3
+    # takes an interface off ADP on LINK_DOWN and SHUTDOWN alone (Table 5.56).
+    Init     -> Init     : Timeout    / timeout_gptp
 
     # The grandmaster went away: report it; SRP and the streams stay up.
     Ready    -> Degraded : GptpLost   / report_degraded

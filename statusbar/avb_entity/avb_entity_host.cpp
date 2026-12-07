@@ -737,6 +737,16 @@ void AvbEntityHost::wire_callbacks(uint16_t const i)
     wire_srp_callbacks(i);
 }
 
+void AvbEntityHost::start_adp_under_hold(uint16_t const i, TimePoint const time)
+{
+    // Under the hold ADP starts too, its TMR_DELAY drawn now (Milan v1.3 5.6.3.5.2, 5.6.3.5.3) and running while the
+    // talker addresses are acquired; release_adp() lets the ENTITY_AVAILABLE go once they are defended.
+    auto& r = run(i);
+    r.adp_owed = r.adp_held;
+    components_.adp(i).hold(r.adp_held, time);
+    start_adp(i, time);
+}
+
 void AvbEntityHost::wire_supervisor_callbacks(uint16_t const i)
 {
     auto& callbacks = run(i).supervisor_ctx.callbacks;
@@ -748,11 +758,8 @@ void AvbEntityHost::wire_supervisor_callbacks(uint16_t const i)
         auto& r = run(i);
         r.gptp.handle_event(r.gptp_ctx, nanoavb::gptp_sm::Def::Event::AsCapableUp, time);
         restart_srp(i, time);
-        // Under the hold ADP starts too, its TMR_DELAY drawn now (Milan v1.3 5.6.3.5.2, 5.6.3.5.3) and running while the
-        // talker addresses are acquired; release_adp() lets the ENTITY_AVAILABLE go once they are defended.
-        r.adp_owed = r.adp_held;
-        components_.adp(i).hold(r.adp_held, time);
-        start_adp(i, time);
+        r.gptp_wait_told = false;
+        start_adp_under_hold(i, time);
     };
     callbacks.enter_ready = [this, i](auto& /*ctx*/, TimePoint time) -> void {
         auto& r = run(i);
@@ -763,8 +770,12 @@ void AvbEntityHost::wire_supervisor_callbacks(uint16_t const i)
         leave_adp(i, time);
         reset_protocols(i);
     };
-    callbacks.timeout_gptp = [log = ctl_log(), i](auto& /*ctx*/, TimePoint /*time*/) mutable -> void {
-        log.warning("supervisor: gPTP lock timeout on AVB interface {}", i);
+    // The watchdog expires again and again while the interface waits (Milan v1.3 5.6.3: it stays advertised).
+    // One line for each stay in Init says so.
+    callbacks.timeout_gptp = [this, i](auto& /*ctx*/, TimePoint /*time*/) -> void {
+        if (!std::exchange(run(i).gptp_wait_told, true)) {
+            ctl_log().warning("supervisor: no gPTP lock on AVB interface {}: still advertised, waiting in Init", i);
+        }
     };
 }
 

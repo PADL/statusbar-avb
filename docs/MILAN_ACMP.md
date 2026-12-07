@@ -447,9 +447,8 @@ it switches the ADP advertiser too (`NanoAvbAdpAdvertiser::use_milan_advertise()
   (5.6.3.5.8, 5.6.3.5.11). available_index goes on across the drop, since
   IEEE 1722.1-2021 6.2.2.15 resets it only when an ENTITY_DEPARTING is
   transmitted or after a power cycle, and a Milan listener takes an index
-  that did not rise for a talker that departed (5.6.4.5.2). Down with the
-  link still up (the gPTP lock timeout) is a stop: ENTITY_DEPARTING, and
-  the index from zero.
+  that did not rise for a talker that departed (5.6.4.5.2). The gPTP lock
+  timeout is neither: the interface waits in Init, still advertised.
 
 The delay is drawn from a generator seeded with the entity ID, so two
 entities do not advertise in step; `set_random_delay()` replaces the draw.

@@ -365,12 +365,12 @@ Transitions:
 Start --UCT/init_iface--> Down
 Down  --LinkUp/start_protocols--> Init
 Init  --GptpLocked/enter_ready--> Ready
-Init  --Timeout/timeout_gptp--> Down
+Init  --Timeout/timeout_gptp--> Init
 Ready --GptpLost/report_degraded--> Degraded
 Degraded --GptpLocked/report_relocked--> Ready
 Init, Ready, Degraded --LinkDown--> Down
 
-entry Down:  stop_all       (every arrival, including after timeout_gptp)
+entry Down:  stop_all       (every arrival)
 ```
 
 `enter_ready` runs only on the way from `Init`; the return from `Degraded`
@@ -389,7 +389,7 @@ What each action does in `AvbEntityHost::wire_supervisor_callbacks()`:
 | `report_degraded` | Logs "supervisor: grandmaster lost; streams and SRP held over (Degraded)". Nothing stops. |
 | `report_relocked` | Logs "supervisor: grandmaster back; Ready". |
 | `stop_all` | `leave_adp()` (pause ADP if the link went down, keeping `available_index`; send ENTITY_DEPARTING if the link is still up), then the gPTP, MVRP and MSRP talker machines reset. |
-| `timeout_gptp` | Logs "supervisor: gPTP lock timeout". The `Down` entry hook does the stopping. |
+| `timeout_gptp` | Logs "supervisor: no gPTP lock ... still advertised, waiting in Init", once for each stay in `Init`. Nothing stops. |
 
 How a lost grandmaster reaches `Degraded`: `GptpAnnounceHandler` notices it
 (the Announces' silence for the receipt timeout, or, when it follows the
@@ -427,8 +427,9 @@ What a kit entity does from start to streaming:
    the MSRP talker machine goes to `Ready`, and the entity's
    `set_on_listener_ready()` hook opens the transmit gate for that stream.
 7. If no grandmaster appears within 10 s of entering `Init`, the runner calls
-   `on_timeout()`: the supervisor goes back to `Down`, ADP sends
-   ENTITY_DEPARTING, and the next Link Up starts over.
+   `on_timeout()`, and again every 10 s. The supervisor stays in `Init` and
+   the entity stays advertised: Milan v1.3 5.6.3 takes an interface off ADP
+   on LINK_DOWN and SHUTDOWN alone. When gPTP locks, `Init` goes to `Ready`.
 
 On a Link Down, from any state but `Start` and `Down`, `stop_all` pauses ADP
 and resets the protocol machines. The next Link Up runs

@@ -156,8 +156,9 @@ template <typename Entity>
 /// time the loop read. For each AVB interface of the entity: a grandmaster gained or lost since the
 /// last cycle goes to on_gptp_announce (one that comes back with the same identity raises no
 /// Announce callback, and a loss raises none at all), and an interface that stays in Init, waiting
-/// for gPTP, past GPTP_LOCK_TIMEOUT is told on_timeout. The Announce handler's own callback reports a
-/// first grandmaster at once; this covers the rest.
+/// for gPTP, past GPTP_LOCK_TIMEOUT is told on_timeout, again each timeout while it waits: a report, the
+/// interface stays up and advertised. The Announce handler's own callback reports a first grandmaster at
+/// once; this covers the rest.
 template <typename Entity>
 class InterfaceWatch
 {
