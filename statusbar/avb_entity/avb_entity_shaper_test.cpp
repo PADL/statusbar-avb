@@ -421,7 +421,7 @@ TEST(shaper_cbs, class_a_at_the_kits_stream_bound)
     EXPECT_EQ(stream_bandwidth_kbps(worked_tspec(aaf), CLASS_A_INTERVALS_PER_SEC), uint32_t{41152});
     std::vector<TSpec> streams(MAX_ENTITY_AUDIO_STREAMS, worked_tspec(aaf));
     streams.insert(streams.end(), MAX_ENTITY_CRF_STREAMS, worked_tspec(crf_one_timestamp()));
-    EXPECT_EQ(streams.size(), MAX_ENTITY_STREAMS);
+    EXPECT_EQ(streams.size(), MAX_ENTITY_AUDIO_STREAMS + MAX_ENTITY_CRF_STREAMS);
     auto const a = class_a_cbs(streams, 1'000'000, 1500);
     EXPECT_EQ(a.idleslope_kbps, int32_t{680960});
     EXPECT_EQ(a.sendslope_kbps, int32_t{-319040});
