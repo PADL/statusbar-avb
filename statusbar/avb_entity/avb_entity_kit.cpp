@@ -1917,11 +1917,25 @@ void AvbEntityKit::spread_stream_frames(bool const kicked_elsewhere)
     if (wanted && config_.stream_shaping != "spread") {
         host_.ctl_log().warning("stream.shaping: not spread or none; the stream frames are spread");
     }
-    if (wanted && !kicked_elsewhere) {
+    bool const timed = stream_ports_timed();  // the NIC holds each frame until its time
+    if (wanted && !kicked_elsewhere && !timed) {
         host_.ctl_log().warning("stream.shaping: no TX kick off the media tick (stream_tx.kicker); frames go back to back");
     }
     auto const window_ns = TalkerStreams::CLASS_A_INTERVAL_NS * static_cast<int64_t>(std::max<size_t>(1, config_.packets_per_wake));
-    talker_->set_tx_spreading(wanted && kicked_elsewhere ? window_ns : 0);
+    talker_->set_tx_spreading(wanted && (kicked_elsewhere || timed) ? window_ns : 0);
+}
+
+auto AvbEntityKit::stream_ports_timed() noexcept -> bool
+{
+    bool any = false;
+    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
+        auto const& port = stream_port(i);
+        if (port.valid() && !port.tx_launch_time()) {
+            return false;
+        }
+        any = any || port.valid();
+    }
+    return any;
 }
 
 void AvbEntityKit::follow_interface_1_ptp4l()
@@ -2367,17 +2381,8 @@ void AvbEntityKit::open_stream_port_on(uint16_t const avb_interface)
         host_.ctl_log().status("stream port {}: {}, opened by the host", avb_interface, logging::embed<48>(port.describe()));
         return;
     }
-    auto status = port.open_resolved(
-        {.backend = config_.net_backend,
-         .interface_name = interface_name(avb_interface),
-         .stream_pcp = config_.stream_pcp,
-         .xdp_queue = config_.net_xdp_queue,
-         .xdp_bind_mode = config_.net_xdp_bind_mode,
-         .xdp_attach_mode = config_.net_xdp_attach_mode});
-    if (port.xdp_error()) {
-        host_.ctl_log().warning(
-            "stream port {}: xdp did not open ({}); rawnet instead", avb_interface, logging::embed<40>(port.xdp_error().message()));
-    }
+    auto status = port.open_resolved(stream_port_config(avb_interface));
+    log_stream_port_refusals(avb_interface);
     if (!status) {
         host_.ctl_log().error(
             "stream port {}: {} did not open: {}",
@@ -2390,6 +2395,37 @@ void AvbEntityKit::open_stream_port_on(uint16_t const avb_interface)
             avb_interface,
             logging::embed<48>(port.describe()),
             port.serialized() ? logging::lit(", TX and RX serialised") : logging::lit(""));
+    }
+    if (port.tx_launch_time()) {
+        host_.ctl_log().status("stream port {}: frames carry launch times", avb_interface);
+    }
+}
+
+auto AvbEntityKit::stream_port_config(uint16_t const avb_interface) const noexcept -> StreamPortConfig
+{
+    return {
+        .backend = config_.net_backend,
+        .interface_name = interface_name(avb_interface),
+        .stream_pcp = config_.stream_pcp,
+        .xdp_queue = config_.net_xdp_queue,
+        .xdp_bind_mode = config_.net_xdp_bind_mode,
+        .xdp_attach_mode = config_.net_xdp_attach_mode,
+        .tx_launch_time = config_.stream_launch_time,
+    };
+}
+
+void AvbEntityKit::log_stream_port_refusals(uint16_t const avb_interface)
+{
+    auto const& port = stream_port(avb_interface);
+    if (port.xdp_error()) {
+        host_.ctl_log().warning(
+            "stream port {}: xdp did not open ({}); rawnet instead", avb_interface, logging::embed<40>(port.xdp_error().message()));
+    }
+    if (port.launch_time_error()) {
+        host_.ctl_log().warning(
+            "stream port {}: no launch times ({}); frames untimed",
+            avb_interface,
+            logging::embed<40>(port.launch_time_error().message()));
     }
 }
 
@@ -2568,6 +2604,7 @@ void AvbEntityKit::finish_start()
     for (uint16_t i = 1; i < host_.avb_interface_count(); ++i) {
         (void)talker_->open_tx_on(i, stream_port(i));
     }
+    talker_->set_launch_lead(config_.stream_launch_lead_ns);
     choose_tx_kick();
     report_inert_controls();
     notify_talker_gates();  // the slots are open: each gate open now is told

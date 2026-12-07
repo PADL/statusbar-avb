@@ -35,6 +35,7 @@
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_test_port.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/test/test.hpp"
 
@@ -1519,6 +1520,41 @@ TEST(avb_entity_kit_stream_port, the_stream_frames_are_spread_under_either_profi
     kit->kick_from_media_tick();
     EXPECT_FALSE(kit->talker().tx_spreading());
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
+}
+
+// A host's port with launch times needs no kick off the media tick to spread: the NIC holds each frame until its
+// departure plus the configured lead, which it carries as its launch time, and nothing is held in the talker.
+TEST(avb_entity_kit_stream_port, on_ports_with_launch_times_the_frames_spread_without_a_kicker)
+{
+    constexpr int64_t PHC_AHEAD_NS = 1'000'000'000'000;
+    constexpr int64_t SLACK_NS = 50'000'000;
+    auto config = make_config(7, "classic");
+    config.stream_shaping = "spread";
+    config.stream_tx_kicker = false;
+    config.stream_tx_kick_in_rx_timer = false;
+    config.stream_launch_lead_ns = 200'000;
+    KitUnderTest kit{config};
+    kit->stream_port().set_phc_clock([] { return realtime::read_monotonic_raw_ns() + PHC_AHEAD_NS; });
+    EXPECT_TRUE(kit->stream_port().open_test({.hardware_address = TEST_PORT_MAC}, /*launch_time=*/true).has_value());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto* const wire = kit->stream_port().test_port();
+    auto* const slot = kit->talker().slot_of(StreamKind::aaf);
+    EXPECT_TRUE(kit->talker().tx_spreading());
+    EXPECT_TRUE(wire != nullptr && slot != nullptr);
+    if (wire == nullptr || slot == nullptr) {
+        return;
+    }
+    int64_t const wake_ns = realtime::read_monotonic_raw_ns() + 1'000'000;
+    kit->talker().tell_wake_time(TalkerStreams::RawTimePoint{std::chrono::nanoseconds{wake_ns}});
+    std::vector<float> const audio(size_t{slot->aaf_samples} * slot->spec.format.channels);
+    kit->talker().transmit_aaf(*slot, kit->talker().presentation_for(0), slot->aaf_samples, audio);
+    auto const sent = wire->pop_tx();
+    EXPECT_TRUE(sent.has_value());
+    if (sent.has_value()) {
+        int64_t const want = wake_ns + 200'000 + PHC_AHEAD_NS;
+        EXPECT_TRUE(sent->launch_time_ns >= want - SLACK_NS && sent->launch_time_ns <= want + SLACK_NS);
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
 }
 
 TEST(avb_entity_kit_stream_port, a_port_opened_before_the_start_carries_the_talkers_frames)

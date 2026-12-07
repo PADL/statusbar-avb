@@ -1012,6 +1012,14 @@ class AvbEntityKit
     /// On config_.net_backend unless the host opened it already. Not fatal when it does not
     /// open: the entity keeps its control plane.
     void open_stream_port();
+    /// What AVB interface @p avb_interface's stream port opens with: the configured backend, xdp
+    /// options and launch times on that interface.
+    [[nodiscard]] auto stream_port_config(uint16_t avb_interface) const noexcept -> StreamPortConfig;
+    /// Warn of what AVB interface @p avb_interface's port was refused: xdp, launch times.
+    void log_stream_port_refusals(uint16_t avb_interface);
+    /// Whether every stream port open carries launch times, and one is open: the NIC holds the
+    /// spread frames, with no kick off the media tick.
+    [[nodiscard]] auto stream_ports_timed() noexcept -> bool;
     [[nodiscard]] auto claim_stream_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
     [[nodiscard]] auto open_streams(net::MessageReactor& reactor) -> Status;
     [[nodiscard]] auto open_talker_streams() -> Status;

@@ -338,8 +338,16 @@ struct AvbEntityAudioIOConfig
     /// each held until its departure and sent by the TX kick (stream_tx_kicker, or the RX timer's kick),
     /// which must then run off the media tick and be told the time (kick_stream_tx(now)); "none" sends
     /// them back to back. "none" is the default here, so that a host written before spreading sends as
-    /// it did; the entity tools default to "spread".
+    /// it did; the entity tools default to "spread". On a stream port with launch times
+    /// (stream_launch_time) a spread frame is not held: the NIC sends it at its departure.
     std::string stream_shaping{"none"};
+    /// Each AVB interface's stream port opens with launch times (AF_XDP TX metadata;
+    /// StreamPortConfig::tx_launch_time), untimed where the backend or driver refuses them. The
+    /// frames are timed once the host gives each port its PHC (StreamPort::set_phc_clock).
+    bool stream_launch_time{false};
+    /// How long after its departure a timed frame is wanted on the wire, in nanoseconds: time for the
+    /// commit and the kick to hand it to the NIC (TalkerStreams::set_launch_lead).
+    int64_t stream_launch_lead_ns{125'000};
 
     /// VLAN ID for AVB streams (default: SR Class A VLAN 2)
     uint16_t vlan_id{2};
