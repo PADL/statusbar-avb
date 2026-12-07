@@ -92,6 +92,8 @@ struct ListenerStreamSlot
     StreamSpec spec{};
     /// The connection this input holds, empty while disconnected. Reactor thread.
     ListenerConnection connection{};
+    /// The other input of its redundant pair, once both are open; null for an input in no pair. RX thread.
+    ListenerStreamSlot* pair_peer{nullptr};
     /// The primary of the redundant pair this input is one of (Milan v1.3 8.2.5), set on both inputs
     /// of the pair once both are open: the input whose consumers render the pair's audio. Null for an
     /// input in no pair. RX thread.
@@ -139,6 +141,14 @@ struct ListenerStreamSlot
     /// the local receive time, the PDU's mr bit and its source generation —
     /// feed for media-clock recovery. CRF slots only.
     StreamCrfFn on_crf{};
+    /// Told each time a timestamp of this input is kept from on_crf or on_media_timestamp because it
+    /// is uncertain (ListenerStreams::set_timestamp_hold). RX thread.
+    StreamHoldFn on_timestamp_hold{};
+    /// Until when, on the input's own interface's gPTP time, its timestamps are kept from media clock
+    /// recovery: FREEWHEEL_AFTER_TU past its last AVTPDU that carried tu. RX thread.
+    std::optional<avtp::Nanoseconds> uncertain_until{};
+    /// When, on that time, a timestamp of it last went to recovery. RX thread.
+    std::optional<avtp::Nanoseconds> trusted_at{};
     /// Per-stream media clock timestamps (set_media_timestamps): each valid AM824 timestamp with
     /// the sample it is of, for recovering the talker's media clock. AM824 slots only.
     StreamMediaTimestampFn on_media_timestamp{};
@@ -220,6 +230,20 @@ struct ListenerStreams
     /// look newer than the pair and silence the leg that is right. An index past the last is ignored.
     /// Any thread.
     void set_interface_usable(uint16_t avb_interface, bool usable) noexcept;
+
+    /// How long after its last AVTPDU with tu set a stream's timestamps are still kept from media clock
+    /// recovery (Milan v1.3 4.4.2.3: the listener goes on free-wheeling "for an appropriate amount of
+    /// time", long enough for it to have learnt of a grandmaster change the talker already follows).
+    static constexpr avtp::Nanoseconds FREEWHEEL_AFTER_TU{500'000'000};
+    /// A pair's other input that handed recovery no timestamp for this long is taken as not feeding it.
+    static constexpr avtp::Nanoseconds PAIR_LEG_SILENT{50'000'000};
+
+    /// @p fn is told each time a timestamp of open input @p stream_index is kept from its media clock
+    /// recovery consumer (set_crf, set_media_timestamps) because it is uncertain: its AVTPDU carries
+    /// tu, or it is within FREEWHEEL_AFTER_TU of the last that did. A recovery that holds its rate
+    /// then (CrfClockRecovery::make_hold) lets the media clock free-wheel, as Milan v1.3 4.4.2.3 asks.
+    /// The timestamps are kept back whether or not anyone is told. False for an input not open.
+    auto set_timestamp_hold(uint16_t stream_index, StreamHoldFn fn) -> bool;
     [[nodiscard]] auto interface_usable(uint16_t const avb_interface) const noexcept -> bool
     {
         return avb_interface >= interface_held_.size() || !interface_held_.at(avb_interface).load(std::memory_order_acquire);
@@ -446,8 +470,26 @@ struct ListenerStreams
     /// The frame's CRF header when it is a CRF AVTPDU at all; nullopt for any other frame.
     [[nodiscard]] static auto parse_crf_frame(ListenerStreamSlot& slot, std::span<uint8_t const> frame)
         -> std::optional<avtp::CrfPdu>;
+    /// deliver_crf_timestamps()' hand-on: the timestamps to the consumers, or to none when not @p trusted.
+    void hand_on_crf_timestamps(
+        ListenerStreamSlot& slot,
+        avtp::CrfPdu const& pdu,
+        std::span<uint8_t const> timestamp_data,
+        avtp::Nanoseconds now,
+        bool trusted);
+    /// Whether a timestamp of @p slot's AVTPDU, whose tu bit is @p tu, received at @p now on its
+    /// interface's time, may feed media clock recovery: not one with tu set, and none for
+    /// FREEWHEEL_AFTER_TU after the last that had it (IEEE 1722-2016 4.4.4.7, Milan v1.3 4.4.2.3).
+    [[nodiscard]] static auto timestamps_trusted(ListenerStreamSlot& slot, bool tu, avtp::Nanoseconds now) noexcept -> bool;
+    /// A timestamp of @p slot was kept back at @p now: its own recovery consumer is told to hold, and
+    /// its pair's too unless the pair's other input is feeding it.
+    static void hold_recovery(ListenerStreamSlot& slot, avtp::Nanoseconds now);
+    /// Whether @p slot, an input of a pair, is feeding recovery at @p timeline_now, the stream
+    /// timeline's time: its timestamps are not uncertain, and one went on within PAIR_LEG_SILENT.
+    [[nodiscard]] static auto leg_feeding(ListenerStreamSlot const& slot, avtp::Nanoseconds timeline_now) noexcept -> bool;
     /// The timestamps of an accepted CRF AVTPDU to the consumer with its mr bit and source generation,
-    /// and the slot's packet and sample counts.
+    /// and the slot's packet and sample counts. Uncertain ones (timestamps_trusted) are counted and
+    /// reach no consumer.
     void deliver_crf_timestamps(
         ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> timestamp_data, avtp::Nanoseconds now);
     /// An accepted CRF AVTPDU into the input's counters: sequence_num, mr and
@@ -745,6 +787,8 @@ struct ListenerStreams
     /// A newly opened input @p slot joins its redundant peer, when that is open, as a pair (Milan v1.3
     /// 8.2.5, Annex D): both inputs' AVTPDUs are rendered by the primary's consumers, each once.
     void link_pair(ListenerStreamSlot& slot);
+    /// @p slot and @p peer are one pair from here on: each knows the other, and both the primary.
+    static void join_pair(ListenerStreamSlot& slot, ListenerStreamSlot& peer) noexcept;
     /// Reactor-thread connect/disconnect logging (nullable).
     std::optional<logging::Logger> logger_{};
     /// Receive scratch for drain_rx: one AVTPDU copied out of the port's slot. 2 KB

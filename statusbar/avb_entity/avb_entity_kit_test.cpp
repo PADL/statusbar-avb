@@ -2246,6 +2246,29 @@ TEST(avb_entity_kit_crf, the_recovery_follows_the_input_the_crf_clock_source_loc
     EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{1});
 }
 
+// Milan v1.3 4.4.2.3: the listener's media clock free-wheels while the stream's timestamps are uncertain.
+// start() binds the CRF recovery's hold to the input it follows: told to hold, it goes on from a timestamp
+// a second later with what it had, where with no hold timestamps that far apart start it afresh.
+TEST(avb_entity_kit_crf, the_recovery_is_told_to_hold_when_its_inputs_timestamps_are_uncertain)
+{
+    KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto* const slot = kit->listener()->slot_for(1);
+    bool const bound = slot != nullptr && slot->on_crf && slot->on_timestamp_hold;
+    EXPECT_TRUE(bound);
+    if (!bound) {
+        return;
+    }
+    slot->on_crf(1'000'000'000ULL, 0, 1'000'000'000, false, 1);
+    slot->on_crf(1'002'000'000ULL, 0, 1'002'000'000, false, 1);
+    slot->on_timestamp_hold();
+    slot->on_crf(2'002'000'000ULL, 0, 2'002'000'000, false, 1);
+    EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{3});
+
+    slot->on_crf(3'002'000'000ULL, 0, 3'002'000'000, false, 1);  // as far again with no hold: afresh
+    EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{1});
+}
+
 namespace {
 
 constexpr ieee::Eui64 CRF_TALKER_STREAM{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x09};
@@ -2402,6 +2425,14 @@ TEST(avb_entity_kit_am824_clock, the_am824_input_clock_source_feeds_the_stream_r
     EXPECT_TRUE(feed_am824_timestamps(kit, 0, 40, 1.0));
     EXPECT_EQ(kit->stream_recovery().estimate().samples, uint64_t{40});
     EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{0});
+
+    // The stream recovery's hold is bound to that input too (Milan v1.3 4.4.2.3), and to no other.
+    EXPECT_TRUE(static_cast<bool>(kit->listener()->slot_for(0)->on_timestamp_hold));
+    EXPECT_FALSE(static_cast<bool>(kit->listener()->slot_for(1)->on_timestamp_hold));
+    auto const before = kit->stream_recovery().estimate();
+    kit->listener()->slot_for(0)->on_timestamp_hold();
+    EXPECT_EQ(kit->stream_recovery().estimate().samples, before.samples);
+    EXPECT_TRUE(kit->stream_recovery().estimate().locked == before.locked);
 }
 
 TEST(avb_entity_kit_am824_clock, a_model_without_one_has_no_am824_clock_source)

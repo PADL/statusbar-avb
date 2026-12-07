@@ -2470,6 +2470,7 @@ void AvbEntityKit::bind_crf_recovery(StreamSpec const& spec)
     auto const* slot = listener_->slot_for(spec.index);
     if (slot != nullptr && !slot->on_crf && crf_recovery_input() == spec.index) {
         listener_->set_crf(spec.index, crf_recovery_.make_consumer());
+        (void)listener_->set_timestamp_hold(spec.index, crf_recovery_.make_hold());  // free-wheel on tu
     }
 }
 
@@ -2478,6 +2479,7 @@ void AvbEntityKit::bind_stream_recovery(StreamSpec const& spec)
     auto const* slot = listener_->slot_for(spec.index);
     if (slot != nullptr && !slot->on_media_timestamp && am824_clock_source_ && am824_clock_source_->input == spec.index) {
         (void)listener_->set_media_timestamps(spec.index, stream_recovery_.make_counted_consumer());
+        (void)listener_->set_timestamp_hold(spec.index, stream_recovery_.make_hold());  // free-wheel on tu
     }
 }
 

@@ -293,6 +293,89 @@ TEST(crf_recovery, timestamps_too_far_apart_to_count_between_start_the_estimate_
     EXPECT_TRUE(std::abs(f.recovery.estimate().r - f.ratio) < 1e-7);
 }
 
+// Milan v1.3 4.4.2.3: while a stream's timestamps are uncertain the listener's media clock free-wheels.
+// A recovery told to hold keeps the estimate it has published, locked at the rate recovered, through any
+// length of time with nothing fed, and goes on from the next timestamp without starting afresh. The same
+// gap with no hold starts it afresh (timestamps_too_far_apart_to_count_between_start_the_estimate_afresh).
+TEST(crf_recovery, a_hold_free_wheels_at_the_rate_recovered_and_goes_on_without_starting_afresh)
+{
+    Followed f{.ratio = 1.0 + 20e-6, .follow_phase = true};
+    f.run(3.0);
+    auto const before = f.recovery.estimate();
+    EXPECT_TRUE(before.locked);
+    EXPECT_TRUE(std::abs(before.r - f.ratio) < 1e-7);
+
+    f.crf_running = false;  // its timestamps are uncertain: none is fed
+    f.recovery.hold();
+    f.recovery.hold();  // told again for each one kept back: the same
+    f.largest_trim = 0.0;
+    f.run(1.0);  // twenty times MAX_STEP_NS
+    auto const held = f.recovery.estimate();
+    EXPECT_TRUE(held.locked);
+    EXPECT_TRUE(held.r == before.r);
+    EXPECT_TRUE(held.samples == before.samples);
+    // The follower stops trimming once the last timestamp is stale: the clock runs at the recovered rate.
+    EXPECT_FALSE(f.follower.phase_error_ns().has_value());
+
+    f.sent += 500;  // the remote clock's events that went by meanwhile
+    f.crf_running = true;
+    f.tick();
+    auto const after = f.recovery.estimate();
+    EXPECT_TRUE(after.locked);
+    EXPECT_TRUE(after.samples == before.samples + 1);
+    EXPECT_TRUE(after.r == before.r);  // the time between is left out of the rate
+    f.run(1.0);
+    EXPECT_TRUE(f.recovery.estimate().locked);
+    EXPECT_TRUE(std::abs(f.recovery.estimate().r - f.ratio) < 1e-7);
+}
+
+// After a grandmaster change the remote clock's rate against the new gPTP time is another: the recovery
+// that held goes on to it, locked all the way.
+TEST(crf_recovery, after_a_hold_a_changed_rate_is_followed_without_a_loss_of_lock)
+{
+    Followed f{.ratio = 1.0 + 20e-6, .follow_phase = false};
+    f.run(3.0);
+    f.crf_running = false;
+    f.recovery.hold();
+    f.run(0.5);
+    f.ratio = 1.0 - 30e-6;
+    f.sent =
+        static_cast<uint64_t>(std::ceil(static_cast<double>(f.now - Followed::REMOTE_T0) / (96.0 * NOMINAL_PERIOD_NS * f.ratio)));
+    f.crf_running = true;
+    bool locked_throughout = true;
+    for (int i = 0; i < 40'000; ++i) {  // 5 s of ticks
+        f.tick();
+        locked_throughout = locked_throughout && f.recovery.estimate().locked;
+    }
+    EXPECT_TRUE(locked_throughout);
+    EXPECT_TRUE(std::abs(f.recovery.estimate().r - f.ratio) < 1e-6);
+}
+
+// A stream that counts its own samples: after a hold the count may stand anywhere (the talker may have
+// begun it again) and is taken as it comes, where with no hold a count that disagrees with the time
+// starts the estimate afresh.
+TEST(crf_recovery, a_hold_takes_a_counted_streams_next_count_as_it_comes)
+{
+    auto const feed = [](CrfClockRecovery& rec, int64_t const t0, uint32_t const first_index, int const n) {
+        for (int i = 0; i < n; ++i) {
+            int64_t const at = t0 + (static_cast<int64_t>(i) * 2'000'000);
+            rec.on_counted_timestamp(static_cast<uint64_t>(at + 2'000'000), first_index + (static_cast<uint32_t>(i) * 96U), at);
+        }
+    };
+    CrfClockRecovery held{};
+    CrfClockRecovery not_held{};
+    feed(held, 1'000'000'000, 0, 200);
+    feed(not_held, 1'000'000'000, 0, 200);
+    EXPECT_TRUE(held.estimate().locked);
+    held.hold();
+    feed(held, 1'410'000'000, 7, 1);  // 10 ms on, its count begun again
+    feed(not_held, 1'410'000'000, 7, 1);
+    EXPECT_TRUE(held.estimate().locked);
+    EXPECT_EQ(held.estimate().samples, 201U);
+    EXPECT_FALSE(not_held.estimate().locked);
+    EXPECT_EQ(not_held.estimate().samples, 1U);
+}
+
 TEST(crf_recovery, a_new_event_rate_starts_afresh_and_counts_in_events_of_it)
 {
     // The same timestamps, 2 ms apart, are 192 events of a 96 kHz clock.

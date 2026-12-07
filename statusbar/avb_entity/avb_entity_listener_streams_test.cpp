@@ -862,7 +862,8 @@ TEST(listener_two_interfaces, a_drain_reads_each_port_on_its_own_time_whatever_i
 namespace {
 
 /// A CRF AVTPDU of stream @p stream, CRF_MILAN_48K's clock, its one timestamp @p ts and mr @p mr.
-auto crf_frame_at(ieee::Eui64 const& stream, uint64_t const ts, bool const mr = false) -> std::vector<uint8_t>
+auto crf_frame_at(ieee::Eui64 const& stream, uint64_t const ts, bool const mr = false, bool const tu = false)
+    -> std::vector<uint8_t>
 {
     std::vector<uint8_t> frame(avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE);
     avtp::CrfStreamOutputContext talker{tsn::StreamId{}, avtp::CrfType::audio_sample, 48000, avtp::CrfPull::multiply_1_0, 96, 1};
@@ -870,6 +871,7 @@ auto crf_frame_at(ieee::Eui64 const& stream, uint64_t const ts, bool const mr = 
     auto const data = std::span<uint8_t>{frame}.subspan(avtp::CrfPdu::HEADER_LENGTH);
     EXPECT_EQ(talker.build_packet(pdu, data, avtp::Nanoseconds{static_cast<int64_t>(ts)}), data.size());
     pdu.set_mr(mr);
+    pdu.set_tu(tu);
     span_store(std::span<uint8_t>{frame}.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
     span_store(data, ieee::octlet_t{ts});
     span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(stream));
@@ -970,6 +972,94 @@ TEST(listener_two_interfaces, a_crf_pair_feeds_the_recovery_from_whichever_netwo
     ls.set_interface_usable(1, true);
     ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(9) + 1'200'000), rx(9));
     EXPECT_TRUE(fed.size() == 9 && fed.back() == at(9));
+}
+
+// Milan v1.3 4.4.2.3 with 8.3.2.1.3: a CRF pair's clock is recovered from whichever stream is active. One
+// network's stream with tu set feeds the pair nothing while the other's goes on feeding it, and the pair's
+// recovery is told to hold only when neither feeds it: the other network silent, or uncertain too.
+TEST(listener_two_interfaces, a_crf_pair_holds_only_when_neither_network_gives_it_a_certain_timestamp)
+{
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+    std::vector<uint64_t> fed{};
+    ls.set_crf(1, StreamCrfFn{[&fed](uint64_t const ts, uint16_t, int64_t, bool, uint32_t) { fed.push_back(ts); }});
+    int secondary_own = 0;
+    ls.set_crf(2, [&secondary_own](uint64_t, uint16_t, int64_t, bool) { ++secondary_own; });
+    int pair_holds = 0;
+    int secondary_holds = 0;
+    EXPECT_TRUE(ls.set_timestamp_hold(1, [&pair_holds] { ++pair_holds; }));
+    EXPECT_TRUE(ls.set_timestamp_hold(2, [&secondary_holds] { ++secondary_holds; }));
+
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr uint64_t PERIOD = 2'000'000;
+    auto const at = [NOW](uint64_t const k) { return static_cast<uint64_t>(NOW.count()) + (k * PERIOD); };
+    auto const rx = [NOW](uint64_t const k) { return NOW + avtp::Nanoseconds{static_cast<int64_t>(k * PERIOD)}; };
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(0)), rx(0));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(0)), rx(0));
+    EXPECT_EQ(fed.size(), size_t{1});
+
+    // The secondary's network goes uncertain; the primary's feeds on. The secondary's own consumer is
+    // told to hold and the pair's is not.
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(1)), rx(1));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(1), false, true), rx(1));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(2), false, true), rx(2));  // first this time: still not the pair's
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(2)), rx(2));
+    EXPECT_TRUE((fed == std::vector<uint64_t>{at(0), at(1), at(2)}));
+    EXPECT_EQ(secondary_own, 1);
+    EXPECT_EQ(secondary_holds, 2);
+    EXPECT_EQ(pair_holds, 0);
+
+    // The primary's network fails outright while the secondary's is still uncertain. For as long as the
+    // primary fed the pair within PAIR_LEG_SILENT the pair is left alone; past that, with neither
+    // network feeding it, each of the secondary's uncertain AVTPDUs holds the pair.
+    uint64_t const silent = static_cast<uint64_t>(ListenerStreams::PAIR_LEG_SILENT.count()) / PERIOD;
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(3), false, true), rx(3));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(2 + silent), false, true), rx(2 + silent));
+    EXPECT_EQ(pair_holds, 0);  // the primary fed it PAIR_LEG_SILENT ago, and no longer
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(3 + silent), false, true), rx(3 + silent));
+    EXPECT_EQ(pair_holds, 1);
+
+    // The primary's network comes back, uncertain itself: it feeds nothing and holds the pair too.
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(4 + silent), false, true), rx(4 + silent));
+    EXPECT_EQ(pair_holds, 2);
+    EXPECT_EQ(fed.size(), size_t{3});
+    EXPECT_EQ(secondary_own, 1);
+}
+
+// Both networks' streams go uncertain within a moment of each other, as at a grandmaster change both follow:
+// the pair holds at once, though each fed it a few milliseconds ago.
+TEST(listener_two_interfaces, a_crf_pair_holds_at_once_when_both_networks_go_uncertain)
+{
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+    int fed = 0;
+    ls.set_crf(1, StreamCrfFn{[&fed](uint64_t, uint16_t, int64_t, bool, uint32_t) { ++fed; }});
+    int pair_holds = 0;
+    EXPECT_TRUE(ls.set_timestamp_hold(1, [&pair_holds] { ++pair_holds; }));
+
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr uint64_t PERIOD = 2'000'000;
+    auto const at = [NOW](uint64_t const k) { return static_cast<uint64_t>(NOW.count()) + (k * PERIOD); };
+    auto const rx = [NOW](uint64_t const k) { return NOW + avtp::Nanoseconds{static_cast<int64_t>(k * PERIOD)}; };
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(0)), rx(0));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(0)), rx(0));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(1), false, true), rx(1));  // the secondary's: the primary still feeds
+    EXPECT_EQ(pair_holds, 0);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(1), false, true), rx(1));  // the primary's too
+    EXPECT_EQ(pair_holds, 1);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(2), false, true), rx(2));
+    EXPECT_EQ(pair_holds, 2);
+    EXPECT_EQ(fed, 1);
 }
 
 TEST(listener_consume, close_rx_keeps_the_consumers_for_the_next_open)
@@ -1305,6 +1395,38 @@ TEST(listener_media_timestamps, an_am824_inputs_timestamps_reach_its_consumer_wi
         EXPECT_TRUE(seen[i].rx > seen[i - 1].rx);
     }
     EXPECT_NE(seen[0].source, 0U);
+
+    // Milan v1.3 4.4.2.3: AVTPDUs with tu set, and those of the free-wheel time after, hand recovery no
+    // timestamp, and its hold is told for each.
+    int holds = 0;
+    EXPECT_TRUE(ls.set_timestamp_hold(0, [&holds] { ++holds; }));
+    size_t const before_tu = seen.size();
+    auto const receive = [&](int64_t const k, bool const tu) {
+        avtp::Am824Pdu pdu{};
+        pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
+        std::array<uint8_t, avtp::Am824Pdu::HEADER_LENGTH + (6 * 8 * 4)> frame{};
+        auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
+        avtp::Nanoseconds const at{NOW.count() + (k * PACKET_NS)};
+        (void)avtp::am824_serialize_mbla(talker, pdu, payload, 6, at + AHEAD, [](uint8_t, std::span<float>) {});
+        pdu.stream_header.set_tu(tu);
+        span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
+        span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
+        ls.on_stream_rx_frame(frame, at);
+    };
+    for (int64_t k = 5; k < 13; ++k) {
+        receive(k, true);
+    }
+    EXPECT_EQ(seen.size(), before_tu);
+    EXPECT_EQ(holds, 8);
+    receive(13, false);  // tu reset, inside the free-wheel time
+    EXPECT_EQ(seen.size(), before_tu);
+    EXPECT_EQ(holds, 9);
+    int64_t const past = 12 + (ListenerStreams::FREEWHEEL_AFTER_TU.count() / PACKET_NS);
+    for (int64_t k = past; k < past + 8; ++k) {  // at and past its end: timestamps flow again
+        receive(k, false);
+    }
+    EXPECT_TRUE(seen.size() > before_tu);
+    EXPECT_EQ(holds, 9);
 }
 
 namespace {
@@ -1597,7 +1719,47 @@ TEST(listener_crf, the_tu_and_mr_bits_and_the_sequence_number_of_a_crf_avtpdu_ar
     crf.receive(2);
     EXPECT_EQ(crf.counters().seq_num_mismatch.load(), 1U);
     EXPECT_EQ(crf.counters().frames_rx.load(), 21U);
-    EXPECT_EQ(crf.fed, 21);
+    EXPECT_EQ(crf.fed, 12);  // the three with tu and the six in the free-wheel time after them feed nothing
+}
+
+// Milan v1.3 4.4.2.3, IEEE 1722-2016 4.4.4.7: a timestamp whose AVTPDU has tu set is not one to recover a
+// media clock from, and after tu is reset the listener goes on free-wheeling for a time. Those AVTPDUs are
+// received and counted; their timestamps reach no consumer, and the recovery is told to hold each time.
+TEST(listener_crf, uncertain_timestamps_and_the_free_wheel_time_after_them_feed_nothing)
+{
+    CrfInputUnderTest crf;
+    int holds = 0;
+    EXPECT_FALSE(crf.ls.set_timestamp_hold(7, [] {}));  // no such input
+    EXPECT_TRUE(crf.ls.set_timestamp_hold(1, [&holds] { ++holds; }));
+    crf.receive(10);
+    EXPECT_EQ(crf.fed, 10);
+    EXPECT_EQ(holds, 0);
+
+    crf.tu = true;
+    crf.receive(3);
+    EXPECT_EQ(crf.fed, 10);
+    EXPECT_EQ(holds, 3);
+
+    // tu is reset. The free-wheel time runs from the last AVTPDU that had it: the AVTPDUs 2 ms apart
+    // up to just short of it are still kept back, and the one at it is fed.
+    crf.tu = false;
+    int const within = static_cast<int>(ListenerStreams::FREEWHEEL_AFTER_TU / CrfInputUnderTest::PDU_PERIOD) - 1;
+    crf.receive(within);
+    EXPECT_EQ(crf.fed, 10);
+    EXPECT_EQ(holds, 3 + within);
+    crf.receive(4);
+    EXPECT_EQ(crf.fed, 14);
+    EXPECT_EQ(holds, 3 + within);
+
+    // One more with tu starts the time again.
+    crf.tu = true;
+    crf.receive(1);
+    crf.tu = false;
+    crf.receive(2);
+    EXPECT_EQ(crf.fed, 14);
+    EXPECT_EQ(holds, 3 + within + 3);
+    EXPECT_EQ(crf.counters().timestamp_uncertain.load(), 4U);
+    EXPECT_EQ(crf.counters().frames_rx.load(), static_cast<uint32_t>(10 + 3 + within + 4 + 3));
 }
 
 TEST(listener_crf, the_lock_step_of_a_crf_input_is_judged_at_the_streams_rate_and_not_the_entitys)

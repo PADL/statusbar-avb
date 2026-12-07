@@ -326,4 +326,10 @@ using StreamCrfFn = sg14::
 using StreamMediaTimestampFn =
     sg14::inplace_function<void(uint64_t timestamp_ns, uint32_t sample_index, int64_t rx_gptp_ns, bool mr, uint32_t source), 64>;
 
+/// Told when a stream's timestamps are being kept from its media clock recovery because they are
+/// uncertain: the stream's AVTPDUs carry tu, or it is the free-wheel time after the last that did
+/// (Milan v1.3 4.4.2.3). The recovery holds the rate it has (CrfClockRecovery::hold). Runs on the
+/// reactor/RX thread, once for each AVTPDU kept back.
+using StreamHoldFn = sg14::inplace_function<void(), 64>;
+
 }  // namespace statusbar::avb_entity

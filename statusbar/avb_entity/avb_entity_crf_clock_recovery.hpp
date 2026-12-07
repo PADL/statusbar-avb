@@ -291,6 +291,22 @@ class CrfClockRecovery
         };
     }
 
+    /// The stream's timestamps are uncertain for now (its AVTPDUs carry tu, or it is the free-wheel
+    /// time after: Milan v1.3 4.4.2.3): the media clock free-wheels. The estimate published stays as
+    /// it is, locked at the rate recovered so far, and CrfPhaseFollower stops trimming once its last
+    /// timestamp is 100 ms old, so the clock runs on at that rate. Nothing is fed until the next
+    /// timestamp, which is taken as the place to go on from: the time between is left out of the
+    /// rate, and the filter is not started afresh however long it lasted. RX thread; any number of
+    /// times.
+    void hold() noexcept { last_timestamp_ns_.reset(); }
+
+    /// hold() as a ListenerStreams hold consumer: listener.set_timestamp_hold(index, recovery.make_hold()).
+    /// The recovery must outlive the listener.
+    [[nodiscard]] auto make_hold() noexcept -> StreamHoldFn
+    {
+        return [this] { hold(); };
+    }
+
     /// Start the estimate afresh, as after a media clock restart or a new talker: the filter and
     /// the sample count are reset and the unlocked estimate is published. RX thread, as on_crf_timestamp().
     void restart() noexcept
@@ -349,7 +365,7 @@ class CrfClockRecovery
         if (!last_timestamp_ns_.has_value() || !last_event_index_.has_value() || rate_in_use_hz_ == 0) {
             last_timestamp_ns_ = timestamp_ns;
             last_event_index_ = event_index;
-            (void)kalman_.add(0, 0.0);
+            (void)kalman_.add(0, 0.0);  // a fresh filter's origin; nothing to one that carries on after a hold()
             return;
         }
         auto const step_ns = static_cast<int64_t>(timestamp_ns - *last_timestamp_ns_);
@@ -366,7 +382,7 @@ class CrfClockRecovery
     {
         if (!last_timestamp_ns_.has_value() || rate_in_use_hz_ == 0) {  // the first; or no rate to count at
             last_timestamp_ns_ = timestamp_ns;
-            (void)kalman_.add(0, 0.0);
+            (void)kalman_.add(0, 0.0);  // a fresh filter's origin; nothing to one that carries on after a hold()
             return;
         }
         auto const step_ns = static_cast<int64_t>(timestamp_ns - *last_timestamp_ns_);
