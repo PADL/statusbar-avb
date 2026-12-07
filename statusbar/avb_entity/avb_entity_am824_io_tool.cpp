@@ -452,11 +452,7 @@ class MainLoop
                             announce.grandmaster_priority1.get(),
                             announce.grandmaster_priority2.get());
 
-                        nanoavb::report_grandmaster(
-                            entity.components(),
-                            grandmaster_id,
-                            announce.header.domain_number.get(),
-                            std::chrono::steady_clock::now());
+                        nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
 
                         // Notify entity state machine
                         auto const sm_now = std::chrono::steady_clock::now();
@@ -465,8 +461,7 @@ class MainLoop
                 .grandmaster_lost =
                     [&entity = entity](int64_t /*now_ns*/) {
                         std::print("gPTP: Grandmaster lost (no Announce for the receipt timeout)\n");
-                        nanoavb::report_grandmaster(
-                            entity.components(), gptp::ClockIdentity{}, 0, std::chrono::steady_clock::now());
+                        nanoavb::report_grandmaster(entity.components(), gptp::ClockIdentity{}, 0);
                     }});
         }
     }

@@ -254,17 +254,9 @@ struct ListenerStreams
     /// Errors: kind `other`, unknown rate, or more than MAX_ENTITY_STREAMS slots.
     [[nodiscard]] auto open_stream(StreamSpec const& spec) -> Status;
 
-    /// AVB interface @p avb_interface's gPTP time less the stream timeline's, in nanoseconds, of any size
-    /// (two networks' grandmasters need share no epoch). The timeline is the one time every redundant pair
-    /// is rendered on. An input on that interface reads its frames against the timeline's time plus the
-    /// offset, and its presentation times are moved by it onto the timeline when its pair's primary
-    /// renders them.
-    ///
-    /// Interface 0's offset is 0 until it is told, which makes interface 0's gPTP time the timeline. An
-    /// owner that keeps a timeline of its own tells every interface's offset from it, interface 0's too:
-    /// when the primary network's grandmaster steps, it moves interface 0's offset by the step and leaves
-    /// the others', and the pair carries on from the secondary with nothing moved. An index past the last
-    /// is ignored. Any thread.
+    /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds: the presentation
+    /// times of an input on that interface are moved by it onto interface 0's timeline when its pair's
+    /// primary renders them. Interface 0's is 0; an index past the last is ignored. Any thread.
     void set_interface_time_offset(uint16_t avb_interface, int64_t offset_ns) noexcept;
     [[nodiscard]] auto interface_time_offset(uint16_t const avb_interface) const noexcept -> int64_t
     {
@@ -381,6 +373,11 @@ struct ListenerStreams
     /// Receive from @p port (outliving this and the handler) joined to @p static_groups
     /// (only the first join's failure fails); add its drain handler to @p reactor, or
     /// with @p keep_handler, or on a single-threaded port, return it for the host to drive. Reactor thread.
+    ///
+    /// @p avb_interface: the AVB interface @p port is the stream port of, its inputs' frames received
+    /// there and their groups joined there (interface 0 by default); one call per interface. A
+    /// handler kept for the RX timer is drained with the others by drain_rx(); one handed to the
+    /// reactor drains its own port.
     [[nodiscard]] auto attach_rx(
         StreamPort& port,
         std::span<ieee::Eui48 const> static_groups,
@@ -417,11 +414,16 @@ struct ListenerStreams
     /// Decode one received AVTP stream frame: match it to every slot whose
     /// connected stream_id it carries (kind checked against the subtype),
     /// deserialize, update counters, and offer the accepted audio to the sink.
+    /// @p gptp_now_ns is the gPTP receive time used for the deserialize anchor and the
+    /// LATE/EARLY classification. Reactor/RX thread.
+    ///
     /// @p gptp_now_ns is the receive time on the stream timeline (interface 0's gPTP time unless
     /// interface 0 was told an offset: set_interface_time_offset), whichever interface the frame came
     /// in on. The input's interface's offset is added, and that is the time its deserialize anchor,
-    /// its LATE/EARLY classification and its own consumers are given. Reactor/RX thread.
+    /// its LATE/EARLY classification and its own consumers are given.
     void on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns);
+    /// @p slot's AVB interface's gPTP time less interface 0's, as last told.
+    [[nodiscard]] static auto time_offset_of(ListenerStreamSlot const& slot) noexcept -> avtp::Nanoseconds;
 
     /// on_stream_rx_frame() told the receive time as avtp::Nanoseconds, a count
     /// on the stream's timeline that is never below zero.
@@ -454,8 +456,26 @@ struct ListenerStreams
     /// The frame's CRF header when it is a CRF AVTPDU at all; nullopt for any other frame.
     [[nodiscard]] static auto parse_crf_frame(ListenerStreamSlot& slot, std::span<uint8_t const> frame)
         -> std::optional<avtp::CrfPdu>;
+    /// deliver_crf_timestamps()' hand-on: the timestamps to the consumers, or to none when not @p trusted.
+    void hand_on_crf_timestamps(
+        ListenerStreamSlot& slot,
+        avtp::CrfPdu const& pdu,
+        std::span<uint8_t const> timestamp_data,
+        int64_t gptp_now_ns,
+        bool trusted);
+    /// Whether a timestamp of @p slot's AVTPDU, whose tu bit is @p tu, received at @p now on its
+    /// interface's time, may feed media clock recovery: not one with tu set, and none for
+    /// FREEWHEEL_AFTER_TU after the last that had it (IEEE 1722-2016 4.4.4.7, Milan v1.3 4.4.2.3).
+    [[nodiscard]] static auto timestamps_trusted(ListenerStreamSlot& slot, bool tu, avtp::Nanoseconds now) noexcept -> bool;
+    /// A timestamp of @p slot was kept back at @p now: its own recovery consumer is told to hold, and
+    /// its pair's too unless the pair's other input is feeding it.
+    static void hold_recovery(ListenerStreamSlot& slot, avtp::Nanoseconds now);
+    /// Whether @p slot, an input of a pair, is feeding recovery at @p timeline_now, the stream
+    /// timeline's time: its timestamps are not uncertain, and one went on within PAIR_LEG_SILENT.
+    [[nodiscard]] static auto leg_feeding(ListenerStreamSlot const& slot, avtp::Nanoseconds timeline_now) noexcept -> bool;
     /// The timestamps of an accepted CRF AVTPDU to the consumer with its mr bit and source generation,
-    /// and the slot's packet and sample counts.
+    /// and the slot's packet and sample counts. Uncertain ones (timestamps_trusted) are counted and
+    /// reach no consumer.
     void deliver_crf_timestamps(
         ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> timestamp_data, int64_t gptp_now_ns);
     /// An accepted CRF AVTPDU into the input's counters: sequence_num, mr and
@@ -811,21 +831,23 @@ struct ListenerStreams
     static void adopt_shape(ListenerStreamSlot& slot, ListenerStreamSlot const& trial, StreamSpec const& spec) noexcept;
     /// Receive one frame told @p rx_now (false: none queued): through rx_buf_ on a serialized
     /// port, else in place (rawnet's sides share nothing; a single-threaded port has one user).
-    [[nodiscard]] auto receive_one(int64_t gptp_now_ns, net::RxTimePoint rx_now) -> bool;
+    [[nodiscard]] auto receive_one(StreamPort& port, int64_t gptp_now_ns, net::RxTimePoint rx_now) -> bool;
     /// One frame decoded where the port holds it, then released: false when none was queued.
-    [[nodiscard]] auto receive_in_place(int64_t gptp_now_ns, net::RxTimePoint rx_now) -> bool;
+    [[nodiscard]] auto receive_in_place(StreamPort& port, int64_t gptp_now_ns, net::RxTimePoint rx_now) -> bool;
     /// One frame out of the port into rx_buf_: the AVTPDU length, 0 for a
     /// frame that was not AVTP (read and released all the same), nullopt
     /// when nothing was queued. Holds the port guard for exactly that - the
     /// decode happens outside it. @p rx_now is the RX clock drain_rx was told.
-    [[nodiscard]] auto take_rx_frame(net::RxTimePoint rx_now) -> std::optional<size_t>;
+    [[nodiscard]] auto take_rx_frame(StreamPort& port, net::RxTimePoint rx_now) -> std::optional<size_t>;
+    /// One pass over the frames queued on AVB interface @p avb_interface's port (drain_rx's per port).
+    auto drain_port(uint16_t avb_interface, realtime::GptpClock0::time_point gptp_now, net::RxTimePoint rx_now) -> size_t;
     /// The frames of one pass, up to MAX_DRAIN_PER_CALL, each told @p rx_now
     /// and stamped @p gptp_now_ns: how many the port gave.
-    [[nodiscard]] auto drain_frames(int64_t gptp_now_ns, net::RxTimePoint rx_now) -> size_t;
+    [[nodiscard]] auto drain_frames(StreamPort& port, int64_t gptp_now_ns, net::RxTimePoint rx_now) -> size_t;
     /// One drain_rx pass is one port cycle: begin resets the XDP backend's
     /// per-cycle receive budget, end refills its ring. Each under the guard.
-    void begin_port_cycle();
-    void end_port_cycle();
+    static void begin_port_cycle(StreamPort& port);
+    static void end_port_cycle(StreamPort& port);
     /// Where @p frame's AVTPDU lies (at most rx_buf_'s size), empty for a frame that is not AVTP.
     [[nodiscard]] auto avtpdu_of(std::span<uint8_t const> frame) const noexcept -> std::span<uint8_t const>;
     /// The AVTPDU of @p frame into rx_buf_: its length, 0 for a frame that is not AVTP.
@@ -847,9 +869,20 @@ struct ListenerStreams
     StreamRxAudioSink* audio_sink_{nullptr};
     /// Timestamped raw sink (a host that moves the bytes undecoded). Nullable.
     StreamRxTimedAudioSink* timed_sink_{nullptr};
-    /// The port frames are received from (attach_rx), also used to join and
+    /// Each AVB interface's stream port (attach_rx), null where none is attached; also used to join and
     /// leave a remote talker's stream group on connect/disconnect. Borrowed.
-    StreamPort* port_{nullptr};
+    std::array<StreamPort*, nanoavb::MAX_AVB_INTERFACES> ports_{};
+    /// Each AVB interface's gPTP time less interface 0's (set_interface_time_offset).
+    std::array<std::atomic<int64_t>, nanoavb::MAX_AVB_INTERFACES> interface_time_offset_ns_{};
+    /// Each AVB interface held out of the redundant pairs (set_interface_usable: false holds it).
+    std::array<std::atomic<bool>, nanoavb::MAX_AVB_INTERFACES> interface_held_{};
+    /// @p slot's AVB interface's time offset and held flag, for the RX thread to read.
+    void bind_interface_state(ListenerStreamSlot& slot) noexcept;
+    /// A newly opened input @p slot joins its redundant peer, when that is open, as a pair (Milan v1.3
+    /// 8.2.5, Annex D): both inputs' AVTPDUs are rendered by the primary's consumers, each once.
+    void link_pair(ListenerStreamSlot& slot);
+    /// @p slot and @p peer are one pair from here on: each knows the other, and both the primary.
+    static void join_pair(ListenerStreamSlot& slot, ListenerStreamSlot& peer) noexcept;
     /// Reactor-thread connect/disconnect logging (nullable).
     std::optional<logging::Logger> logger_{};
     /// Receive scratch for drain_rx: one AVTPDU copied out of the port's slot. 2 KB
