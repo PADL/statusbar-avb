@@ -12,6 +12,7 @@
 #include "statusbar/test/test.hpp"
 
 #include <cstdint>
+#include <optional>
 
 using namespace statusbar;
 using statusbar::avb_entity::followed_grandmaster;
@@ -102,6 +103,63 @@ TEST(ptp4l_grandmaster, the_domain_is_the_one_given)
 {
     auto const state = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);
     EXPECT_EQ(followed_grandmaster(state, 7).domain_number, uint8_t{7});
+}
+
+// IEEE 1722.1-2021 7.4.40.2, GET_AVB_INFO: propagation_delay and AS_CAPABLE are the port's, as ptp4l tells them.
+TEST(ptp4l_link, the_link_is_the_followed_ports_delay_and_as_capable)
+{
+    using statusbar::avb_entity::followed_link;
+    using statusbar::ptpclient::AsCapable;
+    PtpManagementState state{.status = PtpManagementStatus::locked};
+    EXPECT_FALSE(followed_link(state).propagation_delay_ns.has_value());  // not told yet
+    EXPECT_FALSE(followed_link(state).as_capable.has_value());            // a ptp4l before 4.3 never tells it
+
+    state.peer_mean_path_delay_ns = 326;
+    state.as_capable = AsCapable::capable;
+    EXPECT_TRUE(followed_link(state).propagation_delay_ns == uint32_t{326});
+    EXPECT_TRUE(followed_link(state).as_capable == true);
+    state.as_capable = AsCapable::always_capable;
+    EXPECT_TRUE(followed_link(state).as_capable == true);
+    state.as_capable = AsCapable::not_capable;
+    EXPECT_TRUE(followed_link(state).as_capable == false);
+
+    // A delay the field cannot hold reads its nearest end.
+    state.peer_mean_path_delay_ns = -40;
+    EXPECT_TRUE(followed_link(state).propagation_delay_ns == uint32_t{0});
+    state.peer_mean_path_delay_ns = int64_t{5'000'000'000};
+    EXPECT_TRUE(followed_link(state).propagation_delay_ns == uint32_t{0xFFFF'FFFF});
+
+    // A grandmaster-capable ptp4l with no other clock still measures its link.
+    state.status = PtpManagementStatus::no_grandmaster;
+    state.peer_mean_path_delay_ns = 326;
+    EXPECT_TRUE(followed_link(state).propagation_delay_ns == uint32_t{326});
+
+    // Unreachable: whatever it last told is no longer known.
+    state.status = PtpManagementStatus::unreachable;
+    EXPECT_FALSE(followed_link(state).propagation_delay_ns.has_value());
+    EXPECT_FALSE(followed_link(state).as_capable.has_value());
+}
+
+// Milan v1.3 Table 5.20, GET_AVB_INFO: sent when the gPTP propagation delay or asCapable changes. A
+// measured delay wanders a nanosecond or two between readings; that is not told each time.
+TEST(ptp4l_link, a_change_of_as_capable_or_a_moved_delay_is_notified)
+{
+    using statusbar::avb_entity::link_change_is_notified;
+    using statusbar::avb_entity::LINK_DELAY_NOTIFY_NS;
+    using statusbar::avb_entity::Ptp4lLink;
+    Ptp4lLink const told{.propagation_delay_ns = 326, .as_capable = true};
+    EXPECT_FALSE(link_change_is_notified(told, told));
+    EXPECT_FALSE(link_change_is_notified(told, {.propagation_delay_ns = 324, .as_capable = true}));
+    EXPECT_FALSE(link_change_is_notified(told, {.propagation_delay_ns = 326 + LINK_DELAY_NOTIFY_NS - 1, .as_capable = true}));
+    EXPECT_TRUE(link_change_is_notified(told, {.propagation_delay_ns = 326 + LINK_DELAY_NOTIFY_NS, .as_capable = true}));
+    EXPECT_FALSE(link_change_is_notified(told, {.propagation_delay_ns = 326 - LINK_DELAY_NOTIFY_NS + 1, .as_capable = true}));
+    EXPECT_TRUE(link_change_is_notified(told, {.propagation_delay_ns = 326 - LINK_DELAY_NOTIFY_NS, .as_capable = true}));
+    EXPECT_TRUE(link_change_is_notified(told, {.propagation_delay_ns = 326, .as_capable = false}));
+    EXPECT_TRUE(link_change_is_notified(told, {.propagation_delay_ns = 326, .as_capable = std::nullopt}));
+    EXPECT_TRUE(link_change_is_notified(told, {.propagation_delay_ns = std::nullopt, .as_capable = true}));
+    // Known for the first time, even at a delay of nothing.
+    EXPECT_TRUE(link_change_is_notified({}, {.propagation_delay_ns = 0, .as_capable = std::nullopt}));
+    EXPECT_FALSE(link_change_is_notified({}, {}));
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_ptp4l_grandmaster_test)

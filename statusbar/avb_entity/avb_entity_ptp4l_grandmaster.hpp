@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace statusbar::avb_entity {
 
@@ -27,6 +28,27 @@ namespace statusbar::avb_entity {
 /// CURRENT_DATA_SET's steps removed, while ptp4l_has_grandmaster(); none (an unset identity) otherwise.
 [[nodiscard]] auto followed_grandmaster(ptpclient::PtpManagementState const& state, uint8_t domain) noexcept
     -> nanoavb::FollowedGrandmaster;
+
+/// What one AVB interface's ptp4l says of its link, for GET_AVB_INFO (IEEE 1722.1-2021 7.4.40.2): the
+/// peerMeanPathDelay and asCapable of the port it follows (PtpManagementConfig::port_interface). Each is
+/// unknown while ptp4l is unreachable or has not told it; a ptp4l before 4.3 never tells asCapable.
+struct Ptp4lLink
+{
+    std::optional<uint32_t> propagation_delay_ns{};
+    std::optional<bool> as_capable{};
+};
+
+/// The link ptp4l's @p state describes: a delay below zero reads 0, one past 32 bits reads the most they hold.
+[[nodiscard]] auto followed_link(ptpclient::PtpManagementState const& state) noexcept -> Ptp4lLink;
+
+/// A measured link delay wanders a nanosecond or two from one reading to the next. Controllers hear of
+/// it again once it has moved this far from what they last heard.
+inline constexpr uint32_t LINK_DELAY_NOTIFY_NS = 50;
+
+/// Whether controllers that last heard @p told are owed a GET_AVB_INFO notification for @p now (Milan
+/// v1.3 Table 5.20: sent when the gPTP propagation delay or asCapable changes): asCapable differs, the
+/// delay became known or unknown, or it moved LINK_DELAY_NOTIFY_NS or more.
+[[nodiscard]] auto link_change_is_notified(Ptp4lLink const& told, Ptp4lLink const& now) noexcept -> bool;
 
 /// A ptpclient::PtpManagementClient on the reactor that tells its owner each state it publishes,
 /// with the instant of the reactor cycle that learnt it. The owner keeps a pointer to it: it stays

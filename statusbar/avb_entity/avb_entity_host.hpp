@@ -369,6 +369,10 @@ class AvbEntityHost
         auto const* const client = avb_interface < ptp4l_.size() ? &ptp4l_.at(avb_interface) : nullptr;
         return client != nullptr && client->config.has_value() ? std::optional{client->config->uds_address} : std::nullopt;
     }
+    /// Take AVB interface @p avb_interface's ptp4l's @p state at @p now_ns: the grandmaster it puts in
+    /// force, and its port's link delay and asCapable for GET_AVB_INFO. Its management client calls this;
+    /// an interface follow_ptp4l_grandmaster() was not called for takes nothing. Reactor thread.
+    void on_ptp4l_state(uint16_t avb_interface, int64_t now_ns, ptpclient::PtpManagementState const& state);
     /// AVB interface @p avb_interface's ptp4l management client's state while it is attached, nullptr
     /// otherwise. Reactor thread.
     [[nodiscard]] auto ptp4l_state(uint16_t const avb_interface = 0) const noexcept -> ptpclient::PtpManagementState const*
@@ -389,9 +393,11 @@ class AvbEntityHost
     /// for an interface the model lacks. Reactor thread.
     [[nodiscard]] auto as_path(uint16_t index, nanoavb::AsPath& path) const -> bool;
 
-    /// Propagation delay (ns) to report in the observed (non-mirrored) state
-    /// (e.g. the entity's own peer-delay measurement).
-    void set_propagation_delay_ns(uint32_t ns);
+    /// The propagation delay (ns) AVB interface @p avb_interface reports in the observed (non-mirrored)
+    /// state, for an owner that measures it itself; it stands before the one the interface's ptp4l tells
+    /// (follow_ptp4l_grandmaster with a port_interface). Controllers are notified when it has moved
+    /// LINK_DELAY_NOTIFY_NS or more from what they last heard (Milan v1.3 Table 5.20). Reactor thread.
+    void set_propagation_delay_ns(uint32_t ns, uint16_t avb_interface = 0);
 
     /// Whether this end declares @p vlan_id over MVRP.
     [[nodiscard]] auto mvrp_declares(uint16_t const vlan_id) const noexcept -> bool
@@ -472,8 +478,11 @@ class AvbEntityHost
     [[nodiscard]] auto wants_ptp4l_port(uint16_t avb_interface) const -> bool;
     /// Stop the ptp4l clients telling this host anything; the reactor drops them.
     void detach_ptp4l() noexcept;
-    /// What AVB interface @p avb_interface's ptp4l's @p state at @p now_ns makes its grandmaster in force.
-    void on_ptp4l_state(uint16_t avb_interface, int64_t now_ns, ptpclient::PtpManagementState const& state);
+    /// Take the link @p now of AVB interface @p avb_interface, and notify GET_AVB_INFO when controllers
+    /// are owed it (link_change_is_notified).
+    void follow_link(uint16_t avb_interface, Ptp4lLink const& now);
+    /// The link GET_AVB_INFO reports for AVB interface @p i: its ptp4l's, the delay an owner told before it.
+    [[nodiscard]] auto reported_link(uint16_t i) const noexcept -> Ptp4lLink;
     void apply_interface_runtime();
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
 
@@ -569,6 +578,8 @@ class AvbEntityHost
         Ptp4lGrandmasterPort* port{nullptr};                                                 ///< owned by the reactor once attached
         ptpclient::PtpManagementStatus status{ptpclient::PtpManagementStatus::unreachable};  ///< the last logged
         std::error_code error{};                                                             ///< the last logged
+        Ptp4lLink link{};  ///< its port's link as ptp4l last told it (GET_AVB_INFO answers with it)
+        Ptp4lLink told{};  ///< the link the controllers last heard in a notification
     };
     std::array<Ptp4lClient, nanoavb::MAX_AVB_INTERFACES> ptp4l_{};
     /// Mirrored state per AVB_INTERFACE index (see mirror_avb_info_from).
@@ -580,8 +591,8 @@ class AvbEntityHost
     };
     std::vector<MirroredInterface> mirrored_{};
     nanoavb::AvbInfo last_avb_info_{};  ///< what the last notification carried
-    bool propagation_delay_override_{false};
-    uint32_t propagation_delay_override_ns_{0};
+    /// Each AVB interface's propagation delay as set_propagation_delay_ns() told it.
+    std::array<std::optional<uint32_t>, nanoavb::MAX_AVB_INTERFACES> propagation_delay_told_ns_{};
     std::string listener_bindings_path_{};  ///< see enable_listener_binding_persistence
     statusbar::sg14::inplace_function<void(), 64> on_milan_bindings_changed_{};
     bool running_{false};

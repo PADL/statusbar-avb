@@ -3350,6 +3350,15 @@ TEST(avb_entity_kit_ptp4l, the_grandmaster_comes_from_ptp4l_over_its_management_
     announce_grandmaster(kit, 0x0D, 2'000'000'000);
     EXPECT_EQ(adp_names(), followed);
 
+    // The kit asked for the port on its interface too: once ptp4l names it and tells its PORT_DATA_SET,
+    // its peerMeanPathDelay is the propagation_delay of GET_AVB_INFO (IEEE 1722.1-2021 7.4.40.2).
+    EXPECT_EQ(kit->host().avb_info(0).propagation_delay, uint32_t{0});
+    ptp4l.answer(mts::response(ptpclient::management_id::port_properties_np, mts::port_properties(1, config.interface_name)));
+    (void)kit.reactor().poll_once(0);
+    ptp4l.answer(mts::response(ptpclient::management_id::port_data_set, mts::port_data(1, int64_t{326} << 16U)));
+    (void)kit.reactor().poll_once(0);
+    EXPECT_EQ(kit->host().avb_info(0).propagation_delay, uint32_t{326});
+
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
     EXPECT_TRUE(kit->host().ptp4l_state() == nullptr);
     std::filesystem::remove_all(dir);
@@ -5398,6 +5407,112 @@ TEST(avb_entity_kit_two_interfaces, a_second_interface_is_added_before_the_start
     EXPECT_TRUE(!running.has_value() && running.error() == std::make_error_code(std::errc::already_connected));
     EXPECT_TRUE(kit.stop(TimePoint{seconds{2}}));
     EXPECT_TRUE(host.net_handlers(1) == nullptr);
+}
+
+namespace {
+
+/// How many unsolicited GET_AVB_INFO responses for AVB_INTERFACE @p index are among @p sent.
+auto avb_info_notifications(std::vector<std::vector<uint8_t>> const& sent, uint16_t const index) -> int
+{
+    int found = 0;
+    for (auto const& frame : sent) {
+        atdecc::AemDu header{};
+        span_load(header, std::span<uint8_t const>{frame});
+        atdecc::aem::AemGetAvbInfoCommandPayload named{};
+        span_load(named, std::span<uint8_t const>{frame}.subspan(atdecc::AemDu::LENGTH));
+        bool const is_avb_info = header.is_unsolicited() && header.command_code() == atdecc::AEM_COMMAND_GET_AVB_INFO;
+        found += is_avb_info && named.descriptor_index.get() == index ? 1 : 0;
+    }
+    return found;
+}
+
+/// Register CONTROLLER_ID for @p kit's notifications; every response it sends from then on lands in @p sent.
+void record_notifications(KitUnderTest& kit, Eui64 const& entity_id, std::vector<std::vector<uint8_t>>& sent)
+{
+    auto& aem = kit->host().components().aem_handler;
+    aem.set_send_response([&sent](Eui48 const&, std::span<uint8_t const> const frame) {
+        sent.emplace_back(frame.begin(), frame.end());
+        return true;
+    });
+    atdecc::AemDu reg{};
+    reg.init_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, atdecc::AemDu::AEM_DATA_LENGTH);
+    reg.target_entity_id = entity_id;
+    reg.controller_entity_id = CONTROLLER_ID;
+    std::array<uint8_t, atdecc::AemDu::LENGTH> reg_frame{};
+    span_store(reg_frame, reg);
+    (void)aem.process_packet(Eui48{0x02, 0, 0, 0, 0, 0x77}, reg_frame, entity_id);
+    sent.clear();
+}
+
+}  // namespace
+
+// Milan v1.3 5.4.2.23, GET_AVB_INFO, as IEEE 1722.1-2021 7.4.40.2: propagation_delay is the link's measured
+// delay and AS_CAPABLE the port's asCapable, both as the interface's ptp4l tells them. Table 5.20: a change
+// of either is notified; a delay that wanders a few nanoseconds is read by a GET and not told each time.
+TEST(avb_entity_kit_avb_info, the_link_delay_and_as_capable_are_what_ptp4l_tells)
+{
+    using namespace atdecc::aem::avb_info_flags;
+    using ptpclient::AsCapable;
+    KitUnderTest kit{make_io_config(TALKER_ID, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto& host = kit->host();
+    std::vector<std::vector<uint8_t>> sent;
+    record_notifications(kit, TALKER_ID, sent);
+
+    // No ptp4l is followed: what one would say is not taken, and the delay reads 0.
+    ptpclient::PtpManagementState state{.status = ptpclient::PtpManagementStatus::locked};
+    state.peer_mean_path_delay_ns = 326;
+    host.on_ptp4l_state(0, 2'000'000'000, state);
+    EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{0});
+    EXPECT_EQ(avb_info_notifications(sent, 0), 0);
+
+    // Followed (its client never attached here: the states below are told by hand). A ptp4l before 4.3
+    // tells the delay and no asCapable: the interface, not locked, reports none.
+    host.follow_ptp4l_grandmaster(
+        ptpclient::PtpManagementConfig{.uds_address = "/no-such-directory/ptp4l", .port_interface = "no-such-interface-0"});
+    host.on_ptp4l_state(0, 3'000'000'000, state);
+    EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{326});
+    EXPECT_TRUE((host.avb_info(0).flags & AS_CAPABLE) == 0);
+    EXPECT_EQ(avb_info_notifications(sent, 0), 1);
+
+    state.peer_mean_path_delay_ns = 324;  // wander: a GET reads it, nobody is told
+    host.on_ptp4l_state(0, 4'000'000'000, state);
+    EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{324});
+    EXPECT_EQ(avb_info_notifications(sent, 0), 1);
+
+    state.peer_mean_path_delay_ns = 400;  // a longer cable
+    host.on_ptp4l_state(0, 5'000'000'000, state);
+    EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{400});
+    EXPECT_EQ(avb_info_notifications(sent, 0), 2);
+
+    state.as_capable = AsCapable::capable;  // ptp4l 4.3 on tells it
+    host.on_ptp4l_state(0, 6'000'000'000, state);
+    EXPECT_TRUE((host.avb_info(0).flags & AS_CAPABLE) != 0);
+    EXPECT_EQ(avb_info_notifications(sent, 0), 3);
+
+    state.as_capable = AsCapable::not_capable;
+    host.on_ptp4l_state(0, 7'000'000'000, state);
+    EXPECT_TRUE((host.avb_info(0).flags & AS_CAPABLE) == 0);
+    EXPECT_EQ(avb_info_notifications(sent, 0), 4);
+
+    // ptp4l gone: nothing of its link is known any more.
+    host.on_ptp4l_state(0, 8'000'000'000, ptpclient::PtpManagementState{});
+    EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{0});
+    EXPECT_EQ(avb_info_notifications(sent, 0), 5);
+
+    // An owner that measures the delay itself tells it, and it stands before ptp4l's.
+    host.set_propagation_delay_ns(1000);
+    EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{1000});
+    EXPECT_EQ(avb_info_notifications(sent, 0), 6);
+    host.on_ptp4l_state(0, 9'000'000'000, state);  // ptp4l back at 400 ns, not capable: only that is news
+    EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{1000});
+    EXPECT_EQ(avb_info_notifications(sent, 0), 7);
+    state.peer_mean_path_delay_ns = 9000;  // ptp4l's delay is not the one reported: no news
+    host.on_ptp4l_state(0, 10'000'000'000, state);
+    host.set_propagation_delay_ns(1001);
+    EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{1001});
+    EXPECT_EQ(avb_info_notifications(sent, 0), 7);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
 }
 
 // Milan v1.3 8.3.4: each AVB interface is its own gPTP end station, Ready on its own; its link

@@ -273,6 +273,9 @@ void AvbEntityHost::on_ptp4l_state(uint16_t const avb_interface, int64_t const n
 {
     // Logged on a change of status or error: a socket ptp4l refuses (EACCES off root) is unreachable from the start.
     auto& client = ptp4l_.at(avb_interface);
+    if (!client.config.has_value()) {
+        return;
+    }
     if (state.status != client.status || state.error != client.error) {
         client.status = state.status;
         client.error = state.error;
@@ -286,6 +289,29 @@ void AvbEntityHost::on_ptp4l_state(uint16_t const avb_interface, int64_t const n
     if (auto* const handlers = run(avb_interface).net_handlers.get(); handlers != nullptr) {
         handlers->gptp_handler().follow_grandmaster(now_ns, followed_grandmaster(state, client.config->domain));
     }
+    follow_link(avb_interface, followed_link(state));
+}
+
+void AvbEntityHost::follow_link(uint16_t const avb_interface, Ptp4lLink const& now)
+{
+    // Milan v1.3 Table 5.20: GET_AVB_INFO is sent when the gPTP propagation delay or asCapable changes.
+    // What a GET reads is the link as it is; a notification waits for a change worth one.
+    auto& client = ptp4l_.at(avb_interface);
+    client.link = now;
+    auto const reported = reported_link(avb_interface);
+    if (link_change_is_notified(client.told, reported)) {
+        client.told = reported;
+        (void)components_.aem_handler.notify_avb_info_changed(avb_interface);
+    }
+}
+
+auto AvbEntityHost::reported_link(uint16_t const i) const noexcept -> Ptp4lLink
+{
+    auto link = ptp4l_.at(i).link;
+    if (auto const told = propagation_delay_told_ns_.at(i); told.has_value()) {
+        link.propagation_delay_ns = told;
+    }
+    return link;
 }
 
 //
@@ -394,10 +420,13 @@ void AvbEntityHost::attach_mirror(net::MessageReactor& reactor)
     ctl_log().status("avb info mirror: following entity {:016x}", mirror_config_->target_entity_id.to_uint64());
 }
 
-void AvbEntityHost::set_propagation_delay_ns(uint32_t const ns)
+void AvbEntityHost::set_propagation_delay_ns(uint32_t const ns, uint16_t const avb_interface)
 {
-    propagation_delay_override_ = true;
-    propagation_delay_override_ns_ = ns;
+    if (avb_interface >= propagation_delay_told_ns_.size()) {
+        return;
+    }
+    propagation_delay_told_ns_.at(avb_interface) = ns;
+    follow_link(avb_interface, ptp4l_.at(avb_interface).link);
 }
 
 void AvbEntityHost::on_mirror_update(
@@ -539,12 +568,14 @@ void AvbEntityHost::add_gptp_state(uint16_t const i, nanoavb::AvbInfo& info) con
             info.gptp_domain_number = last->header.domain_number.get();
         }
     }
-    if (run(i).gptp_ctx.as_capable || run(i).gptp_ctx.time_locked) {
+    // The link's delay and asCapable are its ptp4l's when it tells them (IEEE 1722.1-2021 7.4.40.2). A
+    // ptp4l before 4.3 tells no asCapable, and an interface with no ptp4l none of it: then the interface
+    // is asCapable once its gPTP state says so or its time is locked.
+    auto const link = reported_link(i);
+    if (link.as_capable.value_or(run(i).gptp_ctx.as_capable || run(i).gptp_ctx.time_locked)) {
         info.flags |= AS_CAPABLE;
     }
-    if (propagation_delay_override_) {
-        info.propagation_delay = propagation_delay_override_ns_;
-    }
+    info.propagation_delay = link.propagation_delay_ns.value_or(0);
 }
 
 //

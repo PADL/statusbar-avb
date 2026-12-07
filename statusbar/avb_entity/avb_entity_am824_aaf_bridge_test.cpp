@@ -924,4 +924,37 @@ TEST(am824_aaf_bridge, a_domain_adopted_on_interface_1_is_told_as_its_avb_info)
     EXPECT_FALSE(notified.was_told(atdecc::AEM_COMMAND_GET_AVB_INFO, 0));
 }
 
+// Milan v1.3 8.3.4, 5.4.2.23: each AVB interface reports its own link: the delay its own ptp4l tells, or
+// the one its owner told of it, and a notification names the interface it is of.
+TEST(am824_aaf_bridge, each_interface_reports_its_own_link_delay)
+{
+    auto config = redundant_bridge_config();
+    config.atdecc_profile = "milan13";
+    BridgeUnderTest bridge{std::move(config), false, false};
+    Notified notified{bridge};
+    auto& host = bridge->kit().host();
+    auto const told = [&notified](uint16_t const index) {
+        return std::ranges::count(notified.told, std::pair{atdecc::AEM_COMMAND_GET_AVB_INFO, index});
+    };
+
+    // Interface 1's ptp4l (its client never attached here: its state is told by hand).
+    host.follow_ptp4l_grandmaster(
+        ptpclient::PtpManagementConfig{.uds_address = "/no-such-directory/ptp4l-1", .port_interface = "no-such-interface-1"}, 1);
+    ptpclient::PtpManagementState state{.status = ptpclient::PtpManagementStatus::locked};
+    state.peer_mean_path_delay_ns = 5120;
+    host.on_ptp4l_state(1, 2'000'000'000, state);
+    EXPECT_EQ(host.avb_info(1).propagation_delay, uint32_t{5120});
+    EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{0});
+    EXPECT_EQ(told(1), 1);
+    EXPECT_EQ(told(0), 0);
+
+    host.set_propagation_delay_ns(250);
+    host.set_propagation_delay_ns(700, 1);
+    host.set_propagation_delay_ns(9, 7);  // no such interface: nothing
+    EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{250});
+    EXPECT_EQ(host.avb_info(1).propagation_delay, uint32_t{700});
+    EXPECT_EQ(told(0), 1);
+    EXPECT_EQ(told(1), 2);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_am824_aaf_bridge_test)

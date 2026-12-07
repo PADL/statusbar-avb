@@ -1929,8 +1929,10 @@ void AvbEntityKit::log_to_control_plane()
 void AvbEntityKit::follow_configured_grandmaster()
 {
     if (config_.gptp_grandmaster_source == "ptp4l") {
-        host_.follow_ptp4l_grandmaster(
-            ptpclient::PtpManagementConfig{.uds_address = config_.gptp_ptp4l_uds, .domain = config_.gptp_ptp4l_domain});
+        // Each ptp4l is asked for its port on the interface too: its link delay and asCapable are what
+        // GET_AVB_INFO reports (AvbEntityHost::on_ptp4l_state).
+        host_.follow_ptp4l_grandmaster(ptpclient::PtpManagementConfig{
+            .uds_address = config_.gptp_ptp4l_uds, .domain = config_.gptp_ptp4l_domain, .port_interface = config_.interface_name});
         follow_interface_1_ptp4l();
         return;
     }
@@ -1961,7 +1963,11 @@ void AvbEntityKit::follow_interface_1_ptp4l()
         return;
     }
     host_.follow_ptp4l_grandmaster(
-        ptpclient::PtpManagementConfig{.uds_address = interface_1_ptp4l_uds(), .domain = config_.gptp_ptp4l_domain}, 1);
+        ptpclient::PtpManagementConfig{
+            .uds_address = interface_1_ptp4l_uds(),
+            .domain = config_.gptp_ptp4l_domain,
+            .port_interface = config_.further_interfaces.front().name},
+        1);
 }
 
 auto AvbEntityKit::interface_1_ptp4l_uds() const -> std::string

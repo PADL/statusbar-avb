@@ -6,6 +6,7 @@
 #include "statusbar/gptp/gptp_base.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -49,6 +50,31 @@ auto followed_grandmaster(PtpManagementState const& state, uint8_t const domain)
     describe(followed, *state.parent);
     followed.steps_removed = state.current.has_value() ? state.current->steps_removed : uint16_t{0};
     return followed;
+}
+
+auto followed_link(PtpManagementState const& state) noexcept -> Ptp4lLink
+{
+    Ptp4lLink link{};
+    if (state.status == ptpclient::PtpManagementStatus::unreachable) {
+        return link;
+    }
+    if (state.peer_mean_path_delay_ns.has_value()) {
+        link.propagation_delay_ns =
+            static_cast<uint32_t>(std::clamp<int64_t>(*state.peer_mean_path_delay_ns, 0, std::numeric_limits<uint32_t>::max()));
+    }
+    if (state.as_capable.has_value()) {
+        link.as_capable = *state.as_capable != ptpclient::AsCapable::not_capable;
+    }
+    return link;
+}
+
+auto link_change_is_notified(Ptp4lLink const& told, Ptp4lLink const& now) noexcept -> bool
+{
+    if (told.as_capable != now.as_capable || told.propagation_delay_ns.has_value() != now.propagation_delay_ns.has_value()) {
+        return true;
+    }
+    int64_t const moved = int64_t{now.propagation_delay_ns.value_or(0)} - int64_t{told.propagation_delay_ns.value_or(0)};
+    return moved >= int64_t{LINK_DELAY_NOTIFY_NS} || moved <= -int64_t{LINK_DELAY_NOTIFY_NS};
 }
 
 Ptp4lGrandmasterPort::Ptp4lGrandmasterPort(Target target) noexcept
