@@ -33,6 +33,7 @@
 #include "statusbar/avb_entity/avb_entity_entity_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_entity_name_file.hpp"
 #include "statusbar/avb_entity/avb_entity_host.hpp"
+#include "statusbar/avb_entity/avb_entity_identify_led.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
@@ -736,6 +737,10 @@ class AvbEntityKit
     void make_listener_streams(std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* audio_sink);
     /// The AEM handler's options, the profile, and the SRP handler's defaults.
     void configure_control_plane();
+    /// The IDENTIFY control shown on the configured LED (identify_led), when one is named.
+    void show_identify_on_led();
+    /// The IDENTIFY control went on or off: the LED follows, and the log says so.
+    void on_identify_changed(bool identifying);
     /// Everything the profile decides (milan_profile()).
     void apply_profile();
     /// Which ACMP runs: IEEE 1722.1-2021's, or under the Milan profile
@@ -1175,6 +1180,8 @@ class AvbEntityKit
     /// timestamps on the RX/reactor thread; consulted by media_rate() on the
     /// media thread when the CRF clock source is active.
     CrfClockRecovery crf_recovery_;
+    /// The LED that shows the IDENTIFY control, when the configuration names one (identify_led).
+    std::optional<IdentifyLed> identify_led_{};
     /// Holds the media clock on the CRF stream's phase while media_rate() follows it. Media thread only.
     CrfPhaseFollower crf_phase_{};
     /// The media clock of the AM824 input am824_clock_source() locates, recovered from its

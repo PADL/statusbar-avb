@@ -3158,6 +3158,59 @@ void announce_grandmaster(KitUnderTest& kit, uint8_t const last_octet, int64_t c
 
 }  // namespace
 
+// Milan v1.3 5.3.12: "When value is 255, the PAAD is expected to show, by some visual/audible effect (for
+// example blinking some LEDs), that it is in identification mode", until the control is back at 0. With an
+// LED named in the configuration, a controller's SET_CONTROL of IDENTIFY blinks it and its 0 puts it back.
+TEST(avb_entity_kit_identify, a_controllers_identify_blinks_the_configured_led_and_its_end_puts_it_back)
+{
+    auto const dir = std::filesystem::temp_directory_path() / std::format("kit-identify-led-{}", ::getpid());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    std::ofstream{dir / "trigger"} << "none timer [mmc0] heartbeat\n";
+    auto const trigger = [&dir] {
+        std::ifstream in{dir / "trigger"};
+        std::string line;
+        std::getline(in, line);
+        return line;
+    };
+    {
+        auto config = make_io_config(LISTENER_ID, "milan13");
+        config.descriptor_storage_blob = load_file(entity_tone_bin_path());  // a model with an IDENTIFY control
+        config.identify_led = dir.string();
+        KitUnderTest kit{config};
+        bring_up(kit);
+        auto& aem = kit->host().components().aem_handler;
+        auto const index = aem.identify_control_index();
+        EXPECT_TRUE(index.has_value());
+        auto const set_identify = [&aem, &index](uint8_t const value) {
+            atdecc::aem::AemControlPayloadHeader const named{
+                .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index.value_or(0)};
+            std::array<uint8_t, atdecc::aem::AemControlPayloadHeader::LENGTH + 1> body{};
+            span_store(std::span<uint8_t>{body}, named);
+            body.back() = value;
+            atdecc::AemDu header{};
+            header.init_command(
+                atdecc::AEM_COMMAND_SET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+            header.controller_entity_id = CONTROLLER_ID;
+            std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+            return aem.handle_command(header, body, out).status;
+        };
+        EXPECT_EQ(trigger(), std::string{"none timer [mmc0] heartbeat"});
+        EXPECT_EQ(set_identify(255), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(trigger(), std::string{"timer"});
+        EXPECT_EQ(set_identify(0), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(trigger(), std::string{"mmc0"});
+        // Left on when the entity goes away: the LED is put back all the same. (The kernel's file names
+        // the trigger in force in brackets on every read; the stand-in is told so again.)
+        std::ofstream{dir / "trigger"} << "none timer [mmc0] heartbeat\n";
+        EXPECT_EQ(set_identify(255), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(trigger(), std::string{"timer"});
+        EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+    }
+    EXPECT_EQ(trigger(), std::string{"mmc0"});
+    std::filesystem::remove_all(dir);
+}
+
 // The tools' loop reads each interface's grandmaster as a number, 0 while it follows none: a change of it is
 // a change of what the interface's time offset rests on (GptpOffsetGate).
 TEST(avb_entity_kit_entity_counters, the_grandmaster_an_interface_follows_is_read_as_a_number)

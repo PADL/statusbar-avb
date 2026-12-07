@@ -1112,6 +1112,16 @@ lock like any other control (7.4.25.2, 5.4.2.17). The last one has a knob,
 `atdecc.identify_bypasses_lock`, off by default, for installations that
 want any controller to be able to make a held box show itself.
 
+What the box shows is an LED. Milan v1.3 5.3.12 expects a PAAD in
+identification mode "to show, by some visual/audible effect (for example
+blinking some LEDs)" that it is. `identify.led` names a directory of the
+kernel's LED class (`/sys/class/leds/ACT` is the Raspberry Pi 5's green
+LED): while the IDENTIFY control is 255 the kit hands that LED to the
+kernel's timer trigger, which blinks it, and at 0 gives it back the trigger
+it had (`IdentifyLed`). With no LED named, a line in the log is the only
+sign. A model needs an IDENTIFY control for any of this; the tone
+generator's models have one.
+
 An acquisition has a knob of its own, `atdecc.acquire_shared`, off by
 default. Some controllers acquire every entity they use and keep it, and
 an acquired entity answers every other controller's SET with

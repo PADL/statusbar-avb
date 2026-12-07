@@ -151,6 +151,12 @@ inline void add_atdecc_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCon
         "other SET_CONTROL (ENTITY_ACQUIRED / ENTITY_LOCKED).",
         entity.identify_bypasses_lock,
         [&entity](auto v) { entity.identify_bypasses_lock = v; });
+    specs.add<std::string>(
+        "identify.led",
+        "The LED that blinks while the IDENTIFY control is on (Milan v1.3 5.3.12): a kernel LED class directory, "
+        "e.g. /sys/class/leds/ACT. It goes back to what it did when identify is off. Empty: no LED, a log line only",
+        entity.identify_led,
+        [&entity](auto v) { entity.identify_led = std::string{v}; });
     specs.add<bool>(
         "atdecc.acquire_shared",
         "Grant an ACQUIRE_ENTITY without shutting the other controllers out: the acquirer is answered SUCCESS and "

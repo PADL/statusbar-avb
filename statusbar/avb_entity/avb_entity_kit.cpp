@@ -278,6 +278,25 @@ void AvbEntityKit::make_listener_streams(std::atomic<int64_t>& last_gptp_ns, Str
     listener_->set_presentation_offset_ns(effective_presentation_offset_ns(config_));
 }
 
+void AvbEntityKit::show_identify_on_led()
+{
+    if (config_.identify_led.empty()) {
+        return;  // the host's line in the log stays the only sign
+    }
+    identify_led_.emplace(config_.identify_led);
+    host_.components().aem_handler.set_identify_changed([this](bool const identifying) { on_identify_changed(identifying); });
+}
+
+void AvbEntityKit::on_identify_changed(bool const identifying)
+{
+    // Milan v1.3 5.3.12: in identification mode the PAAD shows it; here, an LED that blinks.
+    bool const shown = identify_led_->show(identifying);
+    host_.ctl_log().status(
+        "identify {}{}",
+        identifying ? logging::lit("ON: a controller is identifying this entity") : logging::lit("off"),
+        shown ? logging::lit("") : logging::lit(" (the identify LED could not be written)"));
+}
+
 void AvbEntityKit::configure_control_plane()
 {
     // ATDECC descriptor wire version. "2016" emits descriptors at their
@@ -287,6 +306,7 @@ void AvbEntityKit::configure_control_plane()
     host_.components().aem_handler.set_legacy_2016(effective_atdecc_version(config_) != "2021");
     // IDENTIFY honours acquire and lock unless the configuration says otherwise.
     host_.components().aem_handler.set_identify_bypasses_exclusive_access(config_.identify_bypasses_lock);
+    show_identify_on_led();
     apply_profile();
     // The VID itself is registered at start() (stop() withdraws it). Each AVB interface has its own SRP.
     for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {

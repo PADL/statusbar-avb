@@ -41,6 +41,14 @@ amplitude = 0.1
 [gate]
 talker_on_listener = true
 
+# The LED that shows the IDENTIFY control: while a controller has it on, the LED
+# blinks, and when it is off again the LED goes back to what it did (Milan v1.3
+# 5.3.12). A directory of the kernel's LED class; this one is the Raspberry Pi
+# 5's green ACT LED, which shows SD card activity otherwise. On a host with no
+# such LED the entity says so in its log and carries on. led = "" for none.
+[identify]
+led = "/sys/class/leds/ACT"
+
 # Saved power-on state. The entity keeps what must outlast a restart in
 # <dir>/<its entity ID as 16 hex digits>/, one file per kind:
 #   listener-bindings   its stream inputs' bindings (connections)

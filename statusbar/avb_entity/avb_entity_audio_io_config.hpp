@@ -240,6 +240,12 @@ struct AvbEntityAudioIOConfig
     /// entity refuses every other controller's SET_CONTROL, IDENTIFY included.
     bool identify_bypasses_lock{false};
 
+    /// The LED that shows the IDENTIFY control: a directory of the kernel's LED class, such as
+    /// /sys/class/leds/ACT. While the control is 255 the LED blinks (Milan v1.3 5.3.12: the PAAD "is
+    /// expected to show, by some visual/audible effect ... that it is in identification mode"), and
+    /// when it is back at 0 the LED goes back to what it did. Empty: no LED, and a line in the log.
+    std::string identify_led{};
+
     /// Grant an ACQUIRE_ENTITY and shut no other controller out with it
     /// (AemCommandHandler::AcquireMode::shared): the acquirer is answered
     /// SUCCESS and stays the owner the entity reports, and every other
