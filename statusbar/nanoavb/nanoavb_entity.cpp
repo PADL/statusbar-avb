@@ -316,11 +316,8 @@ auto AemCommandHandler::dispatch_command(AemDu const& header, std::span<uint8_t 
             return r;
         }
 
-        case AEM_COMMAND_LOCK_ENTITY: {
-            auto const r = handle_lock_entity(header, command_data, out_buffer);
-            notify_on_success(AEM_COMMAND_LOCK_ENTITY, r, out_buffer);
-            return r;
-        }
+        case AEM_COMMAND_LOCK_ENTITY:
+            return answer_lock_entity(header, command_data, out_buffer);
 
         case AEM_COMMAND_REBOOT: {
             if (auto const blocked = check_exclusive_access(header)) {
@@ -2433,6 +2430,20 @@ auto AemCommandHandler::handle_lock_entity(
     auto const status = refused ? *refused : (cmd.is_unlock() ? apply_unlock(header) : apply_lock(header));
     return build_lock_response(
         {.status = status, .flags = cmd.flags, .entity_id = locking_controller_, .command_data = command_data}, out_buffer);
+}
+
+auto AemCommandHandler::answer_lock_entity(
+    AemDu const& header, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse
+{
+    // Milan v1.3 5.4.5.3: a notification tells the other controllers of a change. The holder keeping its
+    // lock alive, and an unlock of an entity nobody holds, succeed and change nothing. The holder never
+    // changes while the entity stays locked, so the lock taken or let go is every change there is.
+    bool const was_locked = locked_;
+    auto const r = handle_lock_entity(header, command_data, out_buffer);
+    if (locked_ != was_locked) {
+        notify_on_success(AEM_COMMAND_LOCK_ENTITY, r, out_buffer);
+    }
+    return r;
 }
 
 auto AemCommandHandler::lock_refusal(AemDu const& header, AemLockEntityPayload const& cmd) const noexcept -> std::optional<uint8_t>

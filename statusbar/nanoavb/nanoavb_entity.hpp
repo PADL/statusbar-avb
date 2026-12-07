@@ -952,6 +952,9 @@ class AemCommandHandler
     [[nodiscard]] static auto build_acquire_response(AcquireLockResponseParams const& params, std::span<uint8_t> out_buffer)
         -> AemCommandResponse;
 
+    /// handle_lock_entity(), notified to the other controllers when the lock was taken or let go.
+    [[nodiscard]] auto answer_lock_entity(AemDu const& header, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
+        -> AemCommandResponse;
     /// Handle LOCK_ENTITY (7.4.2). Only the ENTITY descriptor can be locked
     /// here (NOT_SUPPORTED otherwise), and while the entity is acquired only
     /// its acquirer may lock or unlock it (7.4.2.2: ENTITY_ACQUIRED otherwise).

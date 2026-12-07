@@ -403,6 +403,40 @@ TEST(nanoavb_audio_map, an_output_port_is_partitioned_by_stream_channel)
     EXPECT_TRUE(b.get_map(0, 0).mappings.empty());  // the input ports' are apart
 }
 
+// Milan v1.3 5.4.5.3 and Table 5.20, LOCK_ENTITY: the other controller is told when the lock is taken and
+// when it is let go, and of nothing else: the holder keeping its lock alive and an unlock of an entity
+// nobody holds succeed without a notification.
+TEST(nanoavb_lock_notification, only_a_lock_taken_or_let_go_is_notified)
+{
+    Bench b;
+    std::array<uint8_t, AemLockEntityPayload::LENGTH> lock_body{};
+    span_store(lock_body, AemLockEntityPayload{});
+    AemLockEntityPayload unlock{};
+    unlock.set_unlock(true);
+    std::array<uint8_t, AemLockEntityPayload::LENGTH> unlock_body{};
+    span_store(unlock_body, unlock);
+    auto const from_b = [&b](std::span<uint8_t const> const body) {
+        return b.command(CONTROLLER_B, MAC_B, AEM_COMMAND_LOCK_ENTITY, body).header.status();
+    };
+
+    // Nobody holds it: an unlock (the query of 5.4.2.2) succeeds and tells no one.
+    EXPECT_EQ(from_b(unlock_body), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(b.notified(AEM_COMMAND_LOCK_ENTITY, MAC_A), 0);
+
+    EXPECT_EQ(from_b(lock_body), AEM_STATUS_SUCCESS);  // taken
+    EXPECT_EQ(b.notified(AEM_COMMAND_LOCK_ENTITY, MAC_A), 1);
+    EXPECT_EQ(b.notified(AEM_COMMAND_LOCK_ENTITY, MAC_B), 0);  // the requester has the response
+
+    EXPECT_EQ(from_b(lock_body), AEM_STATUS_SUCCESS);  // kept alive
+    EXPECT_EQ(b.notified(AEM_COMMAND_LOCK_ENTITY, MAC_A), 1);
+
+    EXPECT_EQ(from_b(unlock_body), AEM_STATUS_SUCCESS);  // let go
+    EXPECT_EQ(b.notified(AEM_COMMAND_LOCK_ENTITY, MAC_A), 2);
+
+    EXPECT_EQ(from_b(unlock_body), AEM_STATUS_SUCCESS);  // nothing to let go of
+    EXPECT_EQ(b.notified(AEM_COMMAND_LOCK_ENTITY, MAC_A), 2);
+}
+
 // IEEE 1722.1-2021 Clauses 7.4.45, 7.4.46: an ADD and a REMOVE on a dynamic input port, each put in
 // force through the data plane, answered first and notified to the other controller only.
 TEST(nanoavb_audio_map, add_get_remove_and_notify)
