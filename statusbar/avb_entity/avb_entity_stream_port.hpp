@@ -35,6 +35,7 @@
 #include "statusbar/itc/itc_spin_lock.hpp"
 #include "statusbar/net/net_any_ethernet_port.hpp"
 #include "statusbar/net/net_error.hpp"
+#include "statusbar/net/net_linux_xdp.hpp"
 #include "statusbar/net/net_test_port.hpp"
 #include "statusbar/net/net_xdp_avtp_rules.hpp"
 #include "statusbar/status/status.hpp"
@@ -44,18 +45,25 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace statusbar::avb_entity {
 
+/// The backend name that opens xdp, else rawnet (StreamPort::open_resolved()).
+inline constexpr std::string_view STREAM_BACKEND_AUTO{"auto"};
+
 struct StreamPortConfig
 {
-    /// One of net::ETHERNET_BACKEND_CHOICES. Not a backend name: refused.
+    /// One of net::ETHERNET_BACKEND_CHOICES, or STREAM_BACKEND_AUTO. Not a backend name: refused.
     std::string_view backend{"rawnet"};
     std::string_view interface_name;
     /// skb->priority for the stream frames, where the backend takes one.
     uint8_t stream_pcp{3};
     /// The NIC queue the xdp backend binds to.
     uint32_t xdp_queue{0};
+    /// The xdp backend's bind and attach modes (net::XdpConfig).
+    net::XdpBindMode xdp_bind_mode{net::XdpBindMode::auto_};
+    net::XdpAttachMode xdp_attach_mode{net::XdpAttachMode::native};
 };
 
 /// The 802.1Q-tagged AVTP header of a stream frame.
@@ -121,8 +129,12 @@ class StreamPort
         itc::SpinLock* lock_;
     };
 
+    /// Open the port on @p config's backend; STREAM_BACKEND_AUTO is open_resolved()'s.
     [[nodiscard]] auto open(StreamPortConfig const& config) -> Status
     {
+        if (config.backend == STREAM_BACKEND_AUTO) {
+            return open_resolved(config);
+        }
         auto const backend = net::parse_ethernet_backend(config.backend);
         if (!backend) {
             return failure(net::NetError::invalid_argument);
@@ -135,22 +147,35 @@ class StreamPort
                 .priority = config.stream_pcp,
                 .xdp_queue_id = config.xdp_queue,
                 .xdp_filter_rules = rules_,
+                .xdp_attach_mode = config.xdp_attach_mode,
+                .xdp_bind_mode = config.xdp_bind_mode,
             });
-        serialize_ = status.has_value() && !port_.tx_rx_independent();
-        if (status) {
-            ++generation_;
-        }
+        adopt_open(status.has_value());
         return status;
     }
+    /// open() on @p config's backend, STREAM_BACKEND_AUTO being xdp, else rawnet when xdp does not open
+    /// (xdp_error() keeps why). Errors: the last open's.
+    [[nodiscard]] auto open_resolved(StreamPortConfig const& config) -> Status
+    {
+        xdp_error_ = std::error_code{};
+        if (config.backend != STREAM_BACKEND_AUTO) {
+            return open(config);
+        }
+        auto opened = open(config_for_backend(config, "xdp"));
+        if (!opened) {
+            xdp_error_ = opened.error();
+            opened = open(config_for_backend(config, "rawnet"));
+        }
+        return opened;
+    }
+    /// Why the last open_resolved()'s auto backend did not open xdp; empty when it did or was not asked.
+    [[nodiscard]] auto xdp_error() const noexcept -> std::error_code { return xdp_error_; }
     /// Open an in-process test port (net::AnyEthernetPort::open_test) in place of a backend, for a
     /// unit test of what sends and receives through this port; test_port() captures and injects.
     [[nodiscard]] auto open_test(net::TestPortConfig const& config) -> Status
     {
         auto status = port_.open_test(config);
-        serialize_ = status.has_value() && !port_.tx_rx_independent();
-        if (status) {
-            ++generation_;
-        }
+        adopt_open(status.has_value());
         return status;
     }
     /// The test port open_test() opened, nullptr on any other port or none.
@@ -180,11 +205,26 @@ class StreamPort
     [[nodiscard]] auto port() noexcept -> net::AnyEthernetPort& { return port_; }
 
   private:
+    /// The port an open left (none when @p opened is false): its serialisation, and a new generation.
+    void adopt_open(bool const opened) noexcept
+    {
+        serialize_ = opened && !port_.tx_rx_independent();
+        generation_ += opened ? 1U : 0U;
+    }
+    /// @p config on @p backend.
+    [[nodiscard]] static auto config_for_backend(StreamPortConfig config, std::string_view const backend) noexcept
+        -> StreamPortConfig
+    {
+        config.backend = backend;
+        return config;
+    }
+
     net::AnyEthernetPort port_{};
     net::AvtpStreamRules rules_{net::avtp_stream_rules()};
     itc::SpinLock lock_{};
     bool serialize_{false};
     uint32_t generation_{0};
+    std::error_code xdp_error_{};  ///< open_resolved()'s
 };
 
 }  // namespace statusbar::avb_entity

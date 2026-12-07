@@ -231,8 +231,9 @@ inline void add_network_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCo
     specs.add<uint16_t>("vlan_id", "VLAN ID for AVB streams", entity.vlan_id, [&entity](auto v) { entity.vlan_id = v; });
     specs.add<std::string>(
         "net.backend",
-        "Stream packet I/O: rawnet (default; AF_PACKET, any platform), mmap (PACKET_MMAP rings, Linux) or xdp "
-        "(AF_XDP on one NIC queue, Linux). The ATDECC control plane keeps its own raw socket regardless.",
+        "Stream packet I/O: rawnet (default; AF_PACKET, any platform), mmap (PACKET_MMAP rings, Linux), xdp "
+        "(AF_XDP on one NIC queue, Linux) or auto (xdp, else rawnet). The ATDECC control plane keeps its own raw "
+        "socket regardless.",
         entity.net_backend,
         [&entity](auto v) { entity.net_backend = std::string{v}; });
     specs.add<uint32_t>("net.xdp_queue", "NIC queue for net.backend=xdp (default 0)", entity.net_xdp_queue, [&entity](auto v) {
@@ -257,6 +258,29 @@ inline void add_network_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCo
         "start, so a restart keeps its stream destination addresses. Default empty: every start draws afresh.",
         entity.stream_maap_range_file,
         [&entity](auto v) { entity.stream_maap_range_file = std::string{v}; });
+}
+
+/// The xdp backend's bind and attach modes.
+inline void add_xdp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
+{
+    specs.add_choice(
+        "net.xdp_bind",
+        "AF_XDP bind: auto (zero-copy where the driver offers it, default), zero_copy or copy",
+        {"auto", "zero_copy", "copy"},
+        "auto",
+        [&entity](std::string_view v) {
+            entity.net_xdp_bind_mode = v == "zero_copy" ? net::XdpBindMode::zero_copy
+                : v == "copy"                           ? net::XdpBindMode::copy
+                                                        : net::XdpBindMode::auto_;
+        });
+    specs.add_choice(
+        "net.xdp_attach",
+        "XDP program attach: native (in the driver, default) or generic (in the stack)",
+        {"native", "generic"},
+        "native",
+        [&entity](std::string_view v) {
+            entity.net_xdp_attach_mode = v == "generic" ? net::XdpAttachMode::generic : net::XdpAttachMode::native;
+        });
 }
 
 /// The SRP workarounds and the talker gate.
@@ -417,6 +441,7 @@ inline void add_profile_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCo
 inline void add_streaming_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
 {
     add_network_arg_specs(specs, entity);
+    add_xdp_arg_specs(specs, entity);
     add_srp_arg_specs(specs, entity);
     add_stream_arg_specs(specs, entity);
 }

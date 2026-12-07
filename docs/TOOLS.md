@@ -86,8 +86,9 @@ takes the profile's: 2 ms under Milan, 1 ms otherwise),
 `--talker_internal_latency_ns` (the entity's own share of the MSRP
 AccumulatedLatency its stream outputs declare, 125000 by default; see
 `ENTITY_CONSTRUCTION_KIT.md`),
-`--net.backend=rawnet|mmap|xdp`
-(+ `--net.xdp_queue`), `--filter.freq_hz`/`--filter.gain_db`/`--filter.q`.
+`--net.backend=rawnet|mmap|xdp|auto` (`auto` opens xdp, else rawnet)
+(+ `--net.xdp_queue`, `--net.xdp_bind=auto|zero_copy|copy`,
+`--net.xdp_attach=native|generic`), `--filter.freq_hz`/`--filter.gain_db`/`--filter.q`.
 `avb-am824-io` and `avb-stereo-io` take `--stream.address_mode=maap|static`
 too (empty, the default, is `maap`): under `maap` the talker's address comes
 from MAAP, with the same waits as below and no range file (each start draws

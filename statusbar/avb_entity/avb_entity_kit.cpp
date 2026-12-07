@@ -2367,12 +2367,18 @@ void AvbEntityKit::open_stream_port_on(uint16_t const avb_interface)
         host_.ctl_log().status("stream port {}: {}, opened by the host", avb_interface, logging::embed<48>(port.describe()));
         return;
     }
-    if (auto status = port.open(
-            {.backend = config_.net_backend,
-             .interface_name = interface_name(avb_interface),
-             .stream_pcp = config_.stream_pcp,
-             .xdp_queue = config_.net_xdp_queue});
-        !status) {
+    auto status = port.open_resolved(
+        {.backend = config_.net_backend,
+         .interface_name = interface_name(avb_interface),
+         .stream_pcp = config_.stream_pcp,
+         .xdp_queue = config_.net_xdp_queue,
+         .xdp_bind_mode = config_.net_xdp_bind_mode,
+         .xdp_attach_mode = config_.net_xdp_attach_mode});
+    if (port.xdp_error()) {
+        host_.ctl_log().warning(
+            "stream port {}: xdp did not open ({}); rawnet instead", avb_interface, logging::embed<40>(port.xdp_error().message()));
+    }
+    if (!status) {
         host_.ctl_log().error(
             "stream port {}: {} did not open: {}",
             avb_interface,
