@@ -214,6 +214,8 @@ struct TalkerGate
     /// Reactor thread: stream @p idx's stamp, then its flag, for a Listener @p ready at
     /// @p now; returns the flag as it was.
     [[nodiscard]] auto stamp(uint16_t idx, bool ready, RawTimePoint now) noexcept -> bool;
+    /// Whether stream @p idx's Talker Advertise is held back or its address pending.
+    [[nodiscard]] auto held_or_pending(uint16_t idx) const noexcept -> bool;
     /// The stream's ACMP connection + Started preconditions (both published by
     /// the reactor thread, read here on the media timer's).
     [[nodiscard]] auto connected_and_started(uint16_t idx) const noexcept -> bool;

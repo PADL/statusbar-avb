@@ -9,6 +9,7 @@
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/atdecc/atdecc_adp.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_handler.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avtp/avtp.hpp"
@@ -290,19 +291,14 @@ auto AvbEntityStereoIO::open_talker_slot() -> Status
     media_clock_ = ptpclient::MediaClockGenerator{ptpclient::MediaClockGenerator::Config{
         .sample_rate_hz = static_cast<double>(SAMPLE_RATE), .presentation_offset_ns = 1'000'000}};
     // Single AM824 TX slot at 48 kHz stereo (stream 0; no AAF/CRF).
-    StreamSpec am824_spec{};
-    am824_spec.index = 0;
-    am824_spec.format.kind = StreamKind::am824;
-    am824_spec.format.sample_rate_hz = SAMPLE_RATE;
-    am824_spec.format.channels = CHANNELS;
-    am824_spec.format.bit_depth = 24;
-    if (auto status = talker_.open_stream(am824_spec, sid, stream_dest_mac_); !status) {
-        return status;
-    }
-    // Shared listener RX path (refactor phase B — replaces this entity's
-    // hand-rolled drain/deserialize/counter copy): one AM824 input slot;
-    // the decoded per-channel floats re-assemble the interleaved loopback
-    // block, published to the reclock pipe at its presentation time.
+    return talker_.open_stream(am824_stream_spec(), sid, stream_dest_mac_);
+}
+
+auto AvbEntityStereoIO::open_listener_slot() -> Status
+{
+    // Shared listener RX path: one AM824 input slot; the decoded per-channel
+    // floats re-assemble the interleaved loopback block, published to the reclock
+    // pipe at its presentation time.
     listener_ =
         std::make_unique<ListenerStreams>(config_.lock_tolerance_ns, host_.components(), last_gptp_ns_, /*audio_sink=*/nullptr);
     listener_->set_logger(host_.ctl_log());
@@ -364,12 +360,36 @@ void AvbEntityStereoIO::attach_stream_rx(net::MessageReactor& reactor)
     }
 }
 
-    // The per-stream transmit gate tracks MSRP Listener Ready + the ACMP connection
-    // count. (Re-sets the acmp_talker callbacks wire_stream_callbacks installed for
-    // logging, adding the gate publish -- the media timer never reads the reactor-
-    // mutated connection list directly.)
+void AvbEntityStereoIO::wire_data_plane_callbacks()
+{
+    // The per-stream transmit gate tracks MSRP Listener Ready + the ACMP connection count.
     host_.set_on_listener_ready(
         [this](nanoavb::StreamId const& stream_id, bool ready, TimePoint) { gate_.note_listener_ready(stream_id, ready); });
+    wire_talker_connections();
+    // Listener connect/disconnect: MSRP attach (Ready / AskingFailed per the
+    // talker's registration) + multicast join/leave, via ListenerStreams.
+    host_.components().acmp_listener.set_connection_callbacks(
+        [this](uint16_t stream_index, ieee::Eui64 const& stream_id, ieee::Eui48 dest_mac, TimePoint now) {
+            listener_->on_listener_connected(stream_index, stream_id, dest_mac, now);
+        },
+        [this](uint16_t stream_index, TimePoint now) {
+            listener_->on_listener_disconnected(stream_index, now, StreamInputLoss::released);
+        });
+    // AECP GET_COUNTERS: expose the IEEE 1722.1 STREAM_INPUT health counters
+    // (Clause 7.4.42) for our single AM824 listener stream (index 0).
+    host_.components().aem_handler.set_get_counters(
+        [this](uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
+            if (descriptor_type == DESCRIPTOR_STREAM_INPUT) {
+                return listener_ != nullptr && listener_->fill_stream_input_counters(descriptor_index, valid, counters);
+            }
+            return false;
+        });
+}
+
+void AvbEntityStereoIO::wire_talker_connections()
+{
+    // The ACMP talker connection log, adding the gate publish -- the media timer
+    // never reads the reactor-mutated connection list directly.
     host_.components().acmp_talker.set_connection_callbacks(
         [this](uint16_t stream_index, ieee::Eui64 listener_entity_id, uint16_t listener_unique_id) {
             host_.ctl_log().status(
@@ -433,6 +453,7 @@ auto AvbEntityStereoIO::stop(TimePoint const now) -> Status
     // transmits on a reservation made in it, not this run's.
     close_streams();
     gate_.notify_talker_withdrawn();
+    addresses_.stop(now);  // Table B.7 Release!
     return host_.stop_control_plane(now);
 }
 
