@@ -753,6 +753,23 @@ TEST(listener_two_interfaces, a_redundant_pair_renders_each_avtpdu_once_from_whi
     ls.set_interface_time_offset(1, 3'000);  // interface 1's gPTP time is 3 us ahead of interface 0's
     ls.on_stream_rx_frame(secondary_talker.packet(at(3) + avtp::Nanoseconds{3'000}), NOW + (PACKET * 3));
     EXPECT_TRUE(rendered.size() == 4 && rendered.back() == at(3));
+
+    // Two networks' grandmasters share no epoch. The secondary's 32-bit avtp_timestamp is widened around
+    // its own interface's time, so an offset past the 2^31 ns a timestamp can tell apart moves nothing by
+    // a multiple of 2^32 ns, ahead or behind, and its frames read neither late nor early.
+    auto const& secondary_counters = ls.slot_for(1)->counters;
+    uint32_t const late = secondary_counters.late_timestamp.load();
+    uint32_t const early = secondary_counters.early_timestamp.load();
+    constexpr avtp::Nanoseconds AHEAD{10'000'000'000};
+    ls.set_interface_time_offset(1, AHEAD.count());
+    ls.on_stream_rx_frame(secondary_talker.packet(at(4) + AHEAD), NOW + (PACKET * 4));
+    EXPECT_TRUE(rendered.size() == 5 && rendered.back() == at(4));
+    constexpr avtp::Nanoseconds BEHIND{-777'000'000'000'000};
+    ls.set_interface_time_offset(1, BEHIND.count());
+    ls.on_stream_rx_frame(secondary_talker.packet(at(5) + BEHIND), NOW + (PACKET * 5));
+    EXPECT_TRUE(rendered.size() == 6 && rendered.back() == at(5));
+    EXPECT_EQ(secondary_counters.late_timestamp.load(), late);
+    EXPECT_EQ(secondary_counters.early_timestamp.load(), early);
 }
 
 namespace {
@@ -801,12 +818,19 @@ TEST(listener_two_interfaces, a_crf_pair_feeds_the_recovery_from_whichever_netwo
     ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
     std::vector<uint64_t> fed{};
     std::vector<uint32_t> sources{};
-    ls.set_crf(1, StreamCrfFn{[&fed, &sources](uint64_t const ts, uint16_t, int64_t, bool, uint32_t const source) {
-                   fed.push_back(ts);
-                   sources.push_back(source);
-               }});
+    int64_t fed_rx = 0;
+    ls.set_crf(
+        1, StreamCrfFn{[&fed, &sources, &fed_rx](uint64_t const ts, uint16_t, int64_t const rx_ns, bool, uint32_t const source) {
+            fed.push_back(ts);
+            sources.push_back(source);
+            fed_rx = rx_ns;
+        }});
     int secondary_own = 0;
-    ls.set_crf(2, [&secondary_own](uint64_t, uint16_t, int64_t, bool) { ++secondary_own; });
+    int64_t secondary_rx = 0;
+    ls.set_crf(2, [&secondary_own, &secondary_rx](uint64_t, uint16_t, int64_t const rx_ns, bool) {
+        ++secondary_own;
+        secondary_rx = rx_ns;
+    });
     auto const events = [&ls] { return ls.crf_media_clock_events(1).value_or(0xFFFF'FFFFU); };
     uint32_t const connected = events();
 
@@ -825,6 +849,10 @@ TEST(listener_two_interfaces, a_crf_pair_feeds_the_recovery_from_whichever_netwo
     ls.set_interface_time_offset(1, 3'000);  // interface 1's gPTP time is 3 us ahead of interface 0's
     ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(3) + 3'000), rx(3));
     EXPECT_TRUE(fed.size() == 4 && fed.back() == at(3));
+    // Each consumer's receive time is on the timeline of its timestamps: the pair's on interface 0's,
+    // the secondary's own on interface 1's.
+    EXPECT_EQ(fed_rx, rx(3).count());
+    EXPECT_EQ(secondary_rx, rx(3).count() + 3'000);
     EXPECT_TRUE(std::ranges::all_of(sources, [&sources](uint32_t const s) { return s == sources.front(); }));
 
     ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(5)), rx(5));  // AVTPDU 4 on neither network

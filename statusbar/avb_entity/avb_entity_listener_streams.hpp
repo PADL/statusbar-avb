@@ -189,9 +189,10 @@ struct ListenerStreams
     /// (`other`), unknown rate, or more than MAX_ENTITY_STREAMS slots.
     auto open_stream(StreamSpec const& spec) -> Status;
 
-    /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds: the presentation
-    /// times of an input on that interface are moved by it onto interface 0's timeline when its pair's
-    /// primary renders them. Interface 0's is 0; an index past the last is ignored. Any thread.
+    /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds, of any size (two
+    /// networks' grandmasters need share no epoch). An input on that interface reads its frames against
+    /// interface 0's time plus it, and its presentation times are moved by it onto interface 0's timeline
+    /// when its pair's primary renders them. Interface 0's is 0; an index past the last is ignored. Any thread.
     void set_interface_time_offset(uint16_t avb_interface, int64_t offset_ns) noexcept;
     [[nodiscard]] auto interface_time_offset(uint16_t const avb_interface) const noexcept -> int64_t
     {
@@ -315,12 +316,14 @@ struct ListenerStreams
     /// Decode one received AVTP stream frame: match it to the slot whose
     /// connected stream_id it carries (kind checked against the subtype),
     /// deserialize, update counters, and offer the accepted audio to the sink.
-    /// @p gptp_now_ns is the gPTP receive time used for the deserialize anchor and the
-    /// LATE/EARLY classification. Reactor/RX thread.
+    /// @p gptp_now_ns is the receive time on AVB interface 0's gPTP time, whichever interface the
+    /// frame came in on: an input on another interface has its interface's offset added
+    /// (set_interface_time_offset), and that is the time its deserialize anchor, its LATE/EARLY
+    /// classification and its own consumers are given. Reactor/RX thread.
     void on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns);
 
     /// on_stream_rx_frame() told the receive time as avtp::Nanoseconds, a count
-    /// on the stream's timeline that is never below zero.
+    /// on interface 0's timeline that is never below zero.
     void on_stream_rx_frame(std::span<uint8_t const> frame, avtp::Nanoseconds now);
 
     /// True if @p frame belongs to the stream currently connected to STREAM_INPUT
@@ -332,6 +335,10 @@ struct ListenerStreams
     /// its stream_id the stream connected to that input), or nullptr.
     [[nodiscard]] auto find_slot_for_frame(std::span<uint8_t const> frame) -> ListenerStreamSlot*;
 
+    /// @p slot's AVB interface's gPTP time less interface 0's, as last told.
+    [[nodiscard]] static auto time_offset_of(ListenerStreamSlot const& slot) noexcept -> avtp::Nanoseconds;
+    /// One received frame for @p slot, by its kind; @p now on the slot's own interface's gPTP time.
+    void receive_frame(ListenerStreamSlot& slot, std::span<uint8_t const> frame, avtp::Nanoseconds now);
     /// One received AM824 frame for @p slot: parse, decode to the slot's consumers, count, hand on.
     void receive_am824_frame(ListenerStreamSlot& slot, std::span<uint8_t const> frame, avtp::Nanoseconds now);
     /// The frame's AM824 header when it is one; a bad frame is counted and yields nullopt.

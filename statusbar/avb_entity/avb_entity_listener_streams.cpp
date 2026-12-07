@@ -646,8 +646,7 @@ void offer_audio(
     if (primary == nullptr) {
         return;
     }
-    auto const at =
-        pts - avtp::Nanoseconds{slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0};
+    auto const at = pts - ListenerStreams::time_offset_of(slot);
     if (ch == 0) {
         slot.pair_accepting = take_newer(*primary, at, period * static_cast<int64_t>(samples.size()));
     }
@@ -865,12 +864,25 @@ void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, avtp::N
         tally_discarded_stream_input_packet(slot->counters);  // Milan v1.3 5.3.8.7
         return;
     }
-    if (slot->am824) {
-        receive_am824_frame(*slot, frame, now);
-    } else if (slot->aaf) {
-        receive_aaf_frame(*slot, frame, now);
-    } else if (slot->crf) {
-        receive_crf_frame(*slot, frame, now);
+    // The frame's timestamps are on its own AVB interface's gPTP time, and so is everything they are
+    // read against: the "now" a 32-bit avtp_timestamp is widened around, the LATE and EARLY bounds, and
+    // the receive time its own consumers are handed. Two networks' grandmasters stand any distance apart.
+    receive_frame(*slot, frame, now + time_offset_of(*slot));
+}
+
+auto ListenerStreams::time_offset_of(ListenerStreamSlot const& slot) noexcept -> avtp::Nanoseconds
+{
+    return avtp::Nanoseconds{slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0};
+}
+
+void ListenerStreams::receive_frame(ListenerStreamSlot& slot, std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
+{
+    if (slot.am824) {
+        receive_am824_frame(slot, frame, now);
+    } else if (slot.aaf) {
+        receive_aaf_frame(slot, frame, now);
+    } else if (slot.crf) {
+        receive_crf_frame(slot, frame, now);
     }
 }
 
@@ -1029,7 +1041,13 @@ void ListenerStreams::deliver_crf_timestamps(
                 slot.on_crf(ts_ns, index, rx_ns, mr, *own);
             }
             if (pair.fn != nullptr) {
-                (*pair.fn)(static_cast<uint64_t>(static_cast<int64_t>(ts_ns) - pair.offset_ns), index, rx_ns, mr, pair.source);
+                // The pair's consumer is on interface 0's timeline: the timestamp and the receive time both.
+                (*pair.fn)(
+                    static_cast<uint64_t>(static_cast<int64_t>(ts_ns) - pair.offset_ns),
+                    index,
+                    rx_ns - pair.offset_ns,
+                    mr,
+                    pair.source);
             }
         });
     slot.rx_packets.add(1);
