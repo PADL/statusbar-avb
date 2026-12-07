@@ -354,4 +354,124 @@ TEST(stream_spec_decode, am824_blocking_mixed_and_odd_words_are_other)
     EXPECT_EQ(decode_stream_format(0x00A0024140004100ULL).kind, StreamKind::other);  // 65 MBLA
 }
 
+//
+// Redundant pairs - Milan v1.3 8.2, IEEE 1722.1-2021 Table 7-8
+//
+
+namespace {
+
+constexpr uint64_t AAF_48K_2CH = 0x0205021800806000ULL;
+constexpr uint64_t AAF_96K_2CH = 0x0207021800806000ULL;
+
+/// A STREAM_OUTPUT on AVB_INTERFACE @p interface in @p format, with @p peers as its redundant_streams.
+struct Output
+{
+    uint16_t interface{0};
+    uint64_t format{AAF_48K_2CH};
+    std::vector<uint16_t> peers{};
+};
+
+/// A blob with @p interfaces AVB_INTERFACE descriptors and @p outputs as STREAM_OUTPUT 0, 1, ...
+auto pair_blob(uint16_t const interfaces, std::span<Output const> const outputs) -> std::vector<uint8_t>
+{
+    nanoavb::AemBlobWriter writer;
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        atdecc::aem::DescriptorStream d{.descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
+        d.descriptor_index = static_cast<uint16_t>(i);
+        d.current_format = ieee::Eui64{}.from_uint64(outputs[i].format);
+        (void)d.push_stream_format(d.current_format);
+        d.avb_interface_index = outputs[i].interface;
+        (void)d.set_redundant_streams(outputs[i].peers);
+        auto const octets = make_const_span(d).first(d.wire_size());
+        writer.add(
+            0, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, static_cast<uint16_t>(i), std::vector<uint8_t>(octets.begin(), octets.end()));
+    }
+    for (uint16_t i = 0; i < interfaces; ++i) {
+        writer.add(0, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, i, std::vector<uint8_t>(atdecc::aem::DescriptorAvbInterface::LENGTH));
+    }
+    return writer.write();
+}
+
+auto talker_specs_of(uint16_t const interfaces, std::span<Output const> const outputs) -> StatusValue<StreamSpecs>
+{
+    auto const blob = pair_blob(interfaces, outputs);  // the storage reads it in place: it outlives the lookups
+    auto const storage = atdecc::aem::DescriptorStorage::create(blob);
+    if (!storage) {
+        return failure(storage.error());
+    }
+    return talker_stream_specs(*storage, 0);
+}
+
+auto refused(StatusValue<StreamSpecs> const& specs) -> bool
+{
+    return !specs.has_value() && specs.error() == std::make_error_code(std::errc::invalid_argument);
+}
+
+}  // namespace
+
+// A primary on AVB_INTERFACE 0 and its secondary on 1, each naming the other, in one format: a pair.
+TEST(stream_spec_redundancy, a_pair_names_each_other_across_the_two_interfaces)
+{
+    std::array<Output, 3> const outputs{
+        Output{.interface = 0, .peers = {1}}, Output{.interface = 1, .peers = {0}}, Output{.interface = 0}};
+    auto const specs = talker_specs_of(2, outputs);
+    EXPECT_TRUE(specs.has_value());
+    if (!specs || specs->size() != 3) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    EXPECT_TRUE((*specs)[0].redundant_peer == std::optional<uint16_t>{1});
+    EXPECT_TRUE((*specs)[1].redundant_peer == std::optional<uint16_t>{0});
+    EXPECT_EQ((*specs)[1].avb_interface_index, 1);
+    EXPECT_FALSE((*specs)[2].redundant_peer.has_value());
+}
+
+// A model whose pairs are not pairs is refused: one-sided, on one interface, in two formats, or naming no stream.
+TEST(stream_spec_redundancy, a_pair_that_is_not_one_is_refused)
+{
+    std::array<Output, 2> const one_sided{Output{.interface = 0, .peers = {1}}, Output{.interface = 1}};
+    std::array<Output, 2> const one_interface{Output{.interface = 0, .peers = {1}}, Output{.interface = 0, .peers = {0}}};
+    std::array<Output, 2> const two_formats{
+        Output{.interface = 0, .peers = {1}}, Output{.interface = 1, .format = AAF_96K_2CH, .peers = {0}}};
+    std::array<Output, 1> const nobody{Output{.interface = 0, .peers = {5}}};
+    EXPECT_TRUE(refused(talker_specs_of(2, one_sided)));
+    EXPECT_TRUE(refused(talker_specs_of(2, one_interface)));
+    EXPECT_TRUE(refused(talker_specs_of(2, two_formats)));
+    EXPECT_TRUE(refused(talker_specs_of(2, nobody)));
+}
+
+// IEEE 1722.1-2021 7.2.6: avb_interface_index names an AVB_INTERFACE of the configuration. A model with none is
+// not held to it.
+TEST(stream_spec_redundancy, a_stream_on_an_interface_the_model_lacks_is_refused)
+{
+    std::array<Output, 2> const outputs{Output{.interface = 0, .peers = {1}}, Output{.interface = 1, .peers = {0}}};
+    EXPECT_TRUE(refused(talker_specs_of(1, outputs)));
+    EXPECT_TRUE(talker_specs_of(0, outputs).has_value());
+    EXPECT_TRUE(talker_specs_of(2, outputs).has_value());
+}
+
+TEST(stream_spec_redundancy, check_redundant_pairs_takes_a_table_without_pairs)
+{
+    StreamSpecs specs{};
+    specs.push_back(StreamSpec{.index = 0});
+    specs.push_back(StreamSpec{.index = 1, .avb_interface_index = 1});
+    EXPECT_TRUE(check_redundant_pairs(specs).has_value());
+    specs[0].redundant_peer = 1;
+    EXPECT_FALSE(check_redundant_pairs(specs).has_value());
+    specs[1].redundant_peer = 0;
+    EXPECT_TRUE(check_redundant_pairs(specs).has_value());
+}
+
+// The stream table holds MAX_ENTITY_STREAMS streams, the build's STATUSBAR_MAX_ENTITY_STREAMS (srp_capacity.hpp);
+// a model with more is refused, not cut short.
+TEST(stream_spec_capacity, a_table_of_max_entity_streams_loads_and_one_more_is_refused)
+{
+    std::vector<Output> outputs(MAX_ENTITY_STREAMS);
+    auto const full = talker_specs_of(1, outputs);
+    EXPECT_TRUE(full.has_value() && full->size() == MAX_ENTITY_STREAMS);
+    outputs.emplace_back();
+    auto const over = talker_specs_of(1, outputs);
+    EXPECT_TRUE(!over.has_value() && over.error() == std::make_error_code(std::errc::result_out_of_range));
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_stream_spec_test)
