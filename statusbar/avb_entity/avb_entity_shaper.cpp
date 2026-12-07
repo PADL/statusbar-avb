@@ -1117,6 +1117,7 @@ void EntityShaper::unhook() noexcept
 {
     if (hooked_) {
         kit_.set_on_admission_changed({});
+        kit_.tell_class_a_shaped(false);
         hooked_ = false;
     }
 }
@@ -1156,7 +1157,9 @@ auto EntityShaper::finish_install(Status status) -> Status
     bool const any = std::ranges::any_of(std::span{ports_}.first(port_count_), [](auto const& p) { return p->installed(); });
     if (!any) {
         unhook();
+        return status;
     }
+    kit_.tell_class_a_shaped(true);  // the outputs' latency counts class A's queue at idleSlope: never too little
     return status;
 }
 

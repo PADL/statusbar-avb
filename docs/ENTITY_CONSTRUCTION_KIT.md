@@ -363,7 +363,7 @@ its own. The kit declares that sum for every stream output
 
 | Share of 35.2.2.8.6 | What the kit takes |
 |---|---|
-| a) the queue of the class | one interval's frames of all the entity's stream outputs: each TSpec frame size plus 42 octets of preamble, header, tag, check sequence and gap, at the link's speed |
+| a) the queue of the class | one interval's frames of all the entity's stream outputs: each TSpec frame size plus 42 octets of preamble, header, tag, check sequence and gap, at the link's speed; under a cbs (an `EntityShaper` installed, `tell_class_a_shaped()`), the 125 µs class measurement interval they drain over at idleSlope (IEEE 802.1Q-2022 Annex L), or the link time where that is longer |
 | b) one frame of lower priority | 1542 octets (a tagged 1522-octet frame, preamble and gap) at the link's speed: 12,336 ns at 1 Gbit/s, 123,360 ns at 100 Mbit/s |
 | c) inside the device | `talker_internal_latency_ns`, 125,000 ns by default (one Class A interval): a bound taken, not one measured. An entity that knows its send path sets its own |
 | d) the link | 800 ns, the propagation delay past which a copper link is not asCapable (Milan v1.3 4.2.6.1.1) |

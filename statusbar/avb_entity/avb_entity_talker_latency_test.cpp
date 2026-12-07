@@ -75,4 +75,18 @@ TEST(talker_latency, a_sum_past_the_field_is_the_largest_value_it_holds)
     EXPECT_EQ(port_tc_max_latency_ns(port), std::numeric_limits<uint32_t>::max());
 }
 
+// IEEE 802.1Q-2022 Annex L: under a cbs at the class's reservation the queue of one interval drains over
+// the interval, so the last stream's frame may wait all of it; at a link too slow for the interval, the link.
+TEST(talker_latency, under_a_cbs_the_class_queue_drains_over_its_interval)
+{
+    TalkerPortLatency port{.link_mbps = 1000, .class_interval_octets = 12 * stream_interval_octets(168, 1), .cbs = true};
+    uint32_t const others = 12'336 + DEFAULT_TALKER_INTERNAL_LATENCY_NS + MAX_LINK_PROPAGATION_NS;
+    EXPECT_EQ(port_tc_max_latency_ns(port), uint32_t{CLASS_A_MEASUREMENT_INTERVAL_NS + others});
+    port.cbs = false;
+    EXPECT_EQ(port_tc_max_latency_ns(port), uint32_t{(12 * 210 * 8) + others});
+    port = TalkerPortLatency{.link_mbps = 10, .class_interval_octets = 2000, .cbs = true};
+    EXPECT_EQ(
+        port_tc_max_latency_ns(port), port_tc_max_latency_ns(TalkerPortLatency{.link_mbps = 10, .class_interval_octets = 2000}));
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_talker_latency_test)

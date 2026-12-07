@@ -47,6 +47,10 @@ inline constexpr uint32_t MAX_INTERFERING_FRAME_OCTETS = 1542;
 /// is never declared too small.
 inline constexpr uint32_t SLOWEST_STREAM_LINK_MBPS = 100;
 
+/// The SR class A measurement interval (IEEE 802.1Q-2022 34.4). Under a cbs at the class's reservation
+/// (Annex L) the frames the class queues in one interval leave over that interval, not at the link speed.
+inline constexpr uint32_t CLASS_A_MEASUREMENT_INTERVAL_NS = 125'000;
+
 /// Share d) on a copper link: over 800 ns of propagation delay the link is not asCapable
 /// (Milan v1.3 4.2.6.1.1, neighborPropDelayThresh) and carries no stream.
 inline constexpr uint32_t MAX_LINK_PROPAGATION_NS = 800;
@@ -83,13 +87,17 @@ struct TalkerPortLatency
     uint32_t internal_ns{DEFAULT_TALKER_INTERNAL_LATENCY_NS};
     /// Share d).
     uint32_t propagation_ns{MAX_LINK_PROPAGATION_NS};
+    /// A cbs shapes the class's queue at its reservation: share a) is the class measurement
+    /// interval the queue drains over, or the link time where that is longer.
+    bool cbs{false};
 };
 
 /// portTcMaxLatency of @p port in nanoseconds: what each of its stream outputs declares as
 /// AccumulatedLatency. A sum past 32 bits is declared as the largest value the field holds.
 [[nodiscard]] constexpr auto port_tc_max_latency_ns(TalkerPortLatency const& port) noexcept -> uint32_t
 {
-    uint64_t const queued = link_time_ns(port.class_interval_octets, port.link_mbps);
+    uint64_t const at_link = link_time_ns(port.class_interval_octets, port.link_mbps);
+    uint64_t const queued = port.cbs ? std::max<uint64_t>(at_link, CLASS_A_MEASUREMENT_INTERVAL_NS) : at_link;
     uint64_t const interfering = link_time_ns(MAX_INTERFERING_FRAME_OCTETS, port.link_mbps);
     uint64_t const sum = queued + interfering + port.internal_ns + port.propagation_ns;
     return static_cast<uint32_t>(std::min<uint64_t>(sum, std::numeric_limits<uint32_t>::max()));

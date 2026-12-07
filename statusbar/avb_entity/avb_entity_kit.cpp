@@ -2910,7 +2910,8 @@ auto AvbEntityKit::talker_accumulated_latency_ns() const noexcept -> uint32_t
 {
     // IEEE 802.1Q-2022 35.2.2.8.6: every stream output is of the one class, on the one port, so
     // each has all the others' frames ahead of its own in the queue.
-    TalkerPortLatency port{.link_mbps = link_mbps_told_.value_or(0U), .internal_ns = config_.talker_internal_latency_ns};
+    TalkerPortLatency port{
+        .link_mbps = link_mbps_told_.value_or(0U), .internal_ns = config_.talker_internal_latency_ns, .cbs = class_a_shaped_};
     for (auto const& spec : talker_specs_) {
         port.class_interval_octets += stream_interval_octets(talker_max_frame_size(spec), TALKER_MAX_INTERVAL_FRAMES);
     }

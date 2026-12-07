@@ -988,7 +988,10 @@ TEST(am824_aaf_bridge, the_shaper_shapes_each_interfaces_admitted_outputs_on_its
     std::array<ShaperPort, 2> const ports{
         ShaperPort{.ifindex = 3, .driver = "igb", .tx_queues = 4, .mtu = 1500},
         ShaperPort{.ifindex = 4, .driver = "igb", .tx_queues = 4, .mtu = 1500}};
+    kit.tell_link_speed(1000);
+    uint32_t const unshaped = kit.talker_accumulated_latency_ns();
     EXPECT_TRUE(shaper.install(ports).has_value());
+    EXPECT_TRUE(kit.talker_accumulated_latency_ns() >= unshaped + 100'000);  // class A's queue at idleSlope
     auto const all = kit.admitted_talker_streams();
     EXPECT_TRUE(std::ranges::contains(tc.cbs, std::pair{3, class_a_idleslope(kit, 0, all)}));
     EXPECT_TRUE(std::ranges::contains(tc.cbs, std::pair{4, class_a_idleslope(kit, 1, all)}));
@@ -1007,6 +1010,7 @@ TEST(am824_aaf_bridge, the_shaper_shapes_each_interfaces_admitted_outputs_on_its
     EXPECT_TRUE(shaper.port(0)->class_a().placeholder);
     EXPECT_FALSE(shaper.port(1)->class_a().placeholder);
     shaper.shutdown();
+    EXPECT_EQ(kit.talker_accumulated_latency_ns(), unshaped);
 }
 
 #endif

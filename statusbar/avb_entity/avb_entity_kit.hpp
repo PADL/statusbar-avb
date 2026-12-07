@@ -183,6 +183,10 @@ class AvbEntityKit
     /// (talker_accumulated_latency_ns). A kit told none takes the slowest link a stream runs on, 100 Mbit/s, so
     /// that it never declares too little. Reactor thread only.
     void tell_link_speed(uint32_t const mbps) noexcept { link_mbps_told_ = mbps; }
+    /// Whether a cbs shapes class A on the stream ports (EntityShaper): the AccumulatedLatency the outputs
+    /// declare from then counts the class's queue draining over its interval (TalkerPortLatency::cbs).
+    /// Reactor thread only.
+    void tell_class_a_shaped(bool const shaped) noexcept { class_a_shaped_ = shaped; }
     /// The gate's clock at reactor-clock @p now_ns: the pair last told, carried
     /// forward by the reactor clock. The two clocks' rates differ by parts per
     /// million and a cycle lasts milliseconds, so within the cycle it is the
@@ -1213,6 +1217,8 @@ class AvbEntityKit
     std::optional<int64_t> realtime_told_ns_{};
     /// The link's speed last told (tell_link_speed), in Mbit/s; unset when told none.
     std::optional<uint32_t> link_mbps_told_{};
+    /// A cbs shapes class A (tell_class_a_shaped).
+    bool class_a_shaped_{false};
     /// The TSpec frame size stream output @p spec is declared with.
     [[nodiscard]] auto talker_max_frame_size(StreamSpec const& spec) const noexcept -> uint16_t;
 
