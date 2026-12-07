@@ -1183,7 +1183,10 @@ redundant entity do: `interface_1` (`further_interfaces` in the
 configuration) names the network interface of AVB_INTERFACE 1. Each
 interface is its own gPTP end station, Ready on its own (8.3.4), with
 its own ADP advertiser, MVRP and MSRP, MAAP acquirer and range file
-(`maap-range.1`), stream port, link monitor and gPTP lock timeout.
+(`maap-range.1`), stream port, link monitor and gPTP lock timeout. The
+two are two Ethernet ports with two MAC addresses (8.3.1): a start whose
+`interface_1` is the first interface again, or has its MAC address, is
+refused.
 
 The model says which stream outputs go where: a STREAM_OUTPUT's
 avb_interface_index puts it on its interface, and its redundant_streams

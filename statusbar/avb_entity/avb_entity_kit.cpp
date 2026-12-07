@@ -144,6 +144,9 @@ auto AvbEntityKit::check_avb_interfaces() -> Status
         host_.ctl_log().error("interfaces: the further AVB interfaces cannot run (error {})", interfaces_error_.value());
         return failure(interfaces_error_);
     }
+    if (auto status = check_distinct_interfaces(); !status) {
+        return status;
+    }
     for (auto const* const specs : {&talker_specs_, &listener_specs_}) {
         for (auto const& spec : *specs) {
             if (spec.avb_interface_index >= host_.avb_interface_count()) {
@@ -153,6 +156,33 @@ auto AvbEntityKit::check_avb_interfaces() -> Status
                     spec.avb_interface_index);
                 return failure(std::make_error_code(std::errc::invalid_argument));
             }
+        }
+    }
+    return success();
+}
+
+auto AvbEntityKit::known_interface_mac(uint16_t const avb_interface) const -> std::optional<ieee::Eui48>
+{
+    bool const first = avb_interface == 0 || avb_interface > config_.further_interfaces.size();
+    auto const& told = first ? config_.interface_mac : config_.further_interfaces[avb_interface - 1U].mac;
+    return told.has_value() ? told : net::read_interface_mac(interface_name(avb_interface));
+}
+
+auto AvbEntityKit::check_distinct_interfaces() -> Status
+{
+    // Milan v1.3 8.3.1: an entity on two AVB interfaces has two Ethernet ports, and "The Primary AVB
+    // Interface of the R-PAAD shall not use the same MAC address as the Secondary AVB Interface". One
+    // network interface named twice would also run two gPTP, ADP and SRP participants on one port.
+    // The interfaces the configuration names: one a host added by itself has no name here to compare.
+    for (uint16_t i = 1; i <= config_.further_interfaces.size(); ++i) {
+        auto const mac = known_interface_mac(i);
+        bool const same_port = interface_name(i) == interface_name(0);
+        if (same_port || (mac.has_value() && mac == known_interface_mac(0))) {
+            host_.ctl_log().error(
+                "interfaces: AVB_INTERFACE {} is on the same {} as AVB_INTERFACE 0",
+                i,
+                same_port ? logging::lit("network interface") : logging::lit("MAC address"));
+            return failure(std::make_error_code(std::errc::invalid_argument));
         }
     }
     return success();

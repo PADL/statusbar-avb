@@ -533,9 +533,15 @@ class AvbEntityKit
     /// kept for start() to report (check_avb_interfaces).
     void add_further_interfaces();
     void route_streams_by_interface();
-    /// start() refuses an entity that could not add its interfaces, or whose model puts a stream on an
-    /// AVB_INTERFACE no network interface is configured for: invalid_argument, said in the log.
+    /// start() refuses an entity that could not add its interfaces, whose further interface is the
+    /// first one again (check_distinct_interfaces), or whose model puts a stream on an AVB_INTERFACE no
+    /// network interface is configured for: invalid_argument, said in the log.
     [[nodiscard]] auto check_avb_interfaces() -> Status;
+    /// Milan v1.3 8.3.1: a further AVB interface on the network interface of AVB_INTERFACE 0, or with its
+    /// MAC address, is refused. A MAC neither told nor readable (no such interface) is not compared.
+    [[nodiscard]] auto check_distinct_interfaces() -> Status;
+    /// AVB interface @p avb_interface's MAC where it is known: the one the configuration tells, else its NIC's.
+    [[nodiscard]] auto known_interface_mac(uint16_t avb_interface) const -> std::optional<ieee::Eui48>;
     /// The MSRP of the AVB interface talker stream @p index is on (interface 0 for one the kit lacks).
     [[nodiscard]] auto talker_msrp(uint16_t index) noexcept -> nanoavb::MsrpHandler<>&;
     [[nodiscard]] auto talker_msrp(uint16_t index) const noexcept -> nanoavb::MsrpHandler<> const&;

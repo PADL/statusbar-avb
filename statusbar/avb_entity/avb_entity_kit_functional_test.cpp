@@ -5539,6 +5539,35 @@ void second_stream_on_interface_1(StreamSpecs& specs)
 
 }  // namespace
 
+// Milan v1.3 8.3.1: the two AVB interfaces are two Ethernet ports with two MAC addresses. A second
+// interface on the first one's network interface, or with its MAC address, does not start; MAC addresses
+// that are neither told nor readable are not compared.
+TEST(avb_entity_kit_two_interfaces, the_second_interface_is_another_port_with_another_mac)
+{
+    auto const starts = [](AvbEntityAudioIOConfig config) {
+        KitUnderTest kit{std::move(config), std::nullopt, second_stream_on_interface_1};
+        bool const started = kit.start(TimePoint{std::chrono::seconds{1}});
+        if (started) {
+            EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+        }
+        return started;
+    };
+    EXPECT_TRUE(starts(two_interface_config("milan13")));
+    EXPECT_TRUE(starts(two_interface_config("milan13", false)));  // no MAC known: nothing to compare
+
+    auto same_port = two_interface_config("milan13");
+    same_port.further_interfaces.back().name = same_port.interface_name;
+    EXPECT_FALSE(starts(std::move(same_port)));
+
+    auto same_mac = two_interface_config("milan13");
+    same_mac.further_interfaces.back().mac = same_mac.interface_mac;
+    EXPECT_FALSE(starts(std::move(same_mac)));
+
+    auto one_told = two_interface_config("milan13");
+    one_told.further_interfaces.back().mac = std::nullopt;  // the other's cannot be read: not compared
+    EXPECT_TRUE(starts(std::move(one_told)));
+}
+
 // Milan v1.3 8.3.4: each interface is its own gPTP end station with its own ptp4l. Under
 // gptp.grandmaster_source=ptp4l interface 1 asks its own socket: by default the one linuxptp4avb's
 // gptp@<interface> instance opens; empty leaves it on the Announces it sees.
