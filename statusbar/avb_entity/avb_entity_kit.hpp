@@ -707,6 +707,10 @@ class AvbEntityKit
     /// does not list it, or STREAM_IS_RUNNING for a running input (Milan v1.3 Section 5.4.2.7).
     [[nodiscard]] auto retimed_to(bool output, uint16_t index, uint64_t word, uint32_t rate) const
         -> std::expected<uint64_t, uint8_t>;
+    /// Whether the stream (@p type, @p index) runs, for the AEM handler (set_stream_running): an input
+    /// as input_running() says, an output while it is admitted to the wire. Neither its format nor
+    /// its presentation time offset is set while it does, the value in force included.
+    [[nodiscard]] auto stream_running(uint16_t type, uint16_t index) const noexcept -> bool;
     /// Whether STREAM_INPUT @p index runs: its Milan sink bound (Milan v1.3 Section 5.4.2.7), or
     /// connected under IEEE 1722.1 (Clause 7.4.9.2). Its format does not change while it does.
     [[nodiscard]] auto input_running(uint16_t index) const noexcept -> bool;

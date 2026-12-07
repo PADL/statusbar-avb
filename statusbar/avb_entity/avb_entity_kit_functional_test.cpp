@@ -1104,6 +1104,9 @@ TEST(avb_entity_kit_max_transit_time, a_stream_output_that_is_streaming_refuses_
     EXPECT_TRUE(pair.talker_transmits());
     auto const running = transit_time_command(pair.talker, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, pair.source, 1'500'000);
     EXPECT_EQ(running.first, atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    // The offset in force named again is refused as well: the text makes no exception of it.
+    auto const again = transit_time_command(pair.talker, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, pair.source, 2'000'000);
+    EXPECT_EQ(again.first, atdecc::AEM_STATUS_STREAM_IS_RUNNING);
     EXPECT_EQ(pair.talker->presentation_offset_ns(pair.source), 2'000'000U);  // the Milan default, as before
     EXPECT_EQ(pair.talker->talker().presentation_shift(pair.source), 0);
 
@@ -2508,6 +2511,41 @@ TEST(avb_entity_kit_format, a_bound_milan_input_answers_stream_is_running)
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
+// Milan v1.3 5.4.2.7 and IEEE 1722.1-2021 7.4.9.2 make no exception of the format in force: a stream that
+// runs is set no format at all. 5.4.2.7 has the mappings checked "in addition", before accepting: an input
+// that runs, its port fully mapped, answers STREAM_IS_RUNNING and not BAD_ARGUMENTS.
+TEST(avb_entity_kit_format, a_running_input_refuses_the_format_in_force_too_and_before_its_mappings_are_looked_at)
+{
+    for (std::string_view const profile : {std::string_view{"milan13"}, std::string_view{"classic"}}) {
+        KitPair pair{profile};
+        auto const input = aaf_input_of(pair);  // every channel of it mapped
+        EXPECT_EQ(set_stream_format(input, AAF_96K_8CH), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+        pair.bind();
+        pair.run(2 * ROUNDS_PER_SECOND);
+        EXPECT_EQ(set_stream_format(input, AAF_96K_8CH), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+        EXPECT_EQ(set_stream_format(input, aaf_96k_of(2)), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+        EXPECT_EQ(reported_stream_format(input), AAF_96K_8CH);
+        EXPECT_TRUE(pair.listener.stop(pair.now));
+        EXPECT_TRUE(pair.talker.stop(pair.now));
+    }
+}
+
+// Milan v1.3 5.4.2.7: "... or on a Stream Output if the Stream Output is streaming."
+TEST(avb_entity_kit_format, a_streaming_output_refuses_the_format_in_force_too)
+{
+    KitPair pair{"milan13"};
+    StreamOf const output{.kit = pair.talker, .index = pair.source, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
+    auto const in_force = reported_stream_format(output);
+    EXPECT_EQ(set_stream_format(output, in_force), atdecc::AEM_STATUS_SUCCESS);
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_TRUE(pair.talker_transmits());
+    EXPECT_EQ(set_stream_format(output, in_force), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
 TEST(avb_entity_kit_format, a_connected_ieee_1722_1_input_answers_stream_is_running)
 {
     // IEEE 1722.1-2021 7.4.9.2: "If the stream is currently streaming then
@@ -2529,15 +2567,10 @@ TEST(avb_entity_kit_format, a_connected_ieee_1722_1_input_answers_stream_is_runn
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
-TEST(avb_entity_kit_format, the_format_in_force_named_again_is_accepted_whatever_the_stream_is_doing)
+TEST(avb_entity_kit_format, a_stream_output_that_is_not_streaming_has_the_one_format_and_naming_it_is_no_change)
 {
-    // Under IEEE 1722.1 the command reaches the kit; a stream output has the
-    // one format, and naming it is no change.
+    // Under IEEE 1722.1 the command reaches the kit, which has nothing to change.
     KitPair pair{"classic"};
-    auto const input = aaf_input_of(pair);
-    pair.bind();
-    pair.run(2 * ROUNDS_PER_SECOND);
-    EXPECT_EQ(set_stream_format(input, AAF_96K_8CH), atdecc::AEM_STATUS_SUCCESS);
     StreamOf const output{.kit = pair.talker, .index = AAF_STREAM, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
     EXPECT_EQ(set_stream_format(output, AAF_96K_8CH), atdecc::AEM_STATUS_SUCCESS);
     // The output lists no other format: its mappings hold in that one (5.3.3.4).

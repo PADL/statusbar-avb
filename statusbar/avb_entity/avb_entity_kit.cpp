@@ -266,6 +266,8 @@ void AvbEntityKit::install_hooks()
     watch_audio_mappings();
     host_.components().aem_handler.set_redundant_peer_of(
         [this](uint16_t const type, uint16_t const index) { return redundant_peer_of(type, index); });
+    host_.components().aem_handler.set_stream_running(
+        [this](uint16_t const type, uint16_t const index) { return stream_running(type, index); });
 }
 
 void AvbEntityKit::make_listener_streams(std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* const audio_sink)
@@ -722,7 +724,8 @@ auto AvbEntityKit::milan_sink_stream_info(uint16_t const index) const -> std::op
 
 auto AvbEntityKit::on_stream_format_changed(uint16_t const type, uint16_t const index, uint64_t const format) -> uint8_t
 {
-    // The format in force named again changes nothing and is refused by nothing.
+    // The format in force named again changes nothing. A stream that runs was refused before this
+    // hook (stream_running()), whatever format was named.
     if (current_stream_format(type, index) == format) {
         return atdecc::AEM_STATUS_SUCCESS;
     }
@@ -1709,6 +1712,11 @@ auto AvbEntityKit::retimed_to(bool const output, uint16_t const index, uint64_t 
         return std::unexpected(atdecc::AEM_STATUS_STREAM_IS_RUNNING);
     }
     return *to;
+}
+
+auto AvbEntityKit::stream_running(uint16_t const type, uint16_t const index) const noexcept -> bool
+{
+    return type == DESCRIPTOR_STREAM_INPUT ? input_running(index) : std::ranges::contains(admitted_talker_streams(), index);
 }
 
 auto AvbEntityKit::input_running(uint16_t const index) const noexcept -> bool

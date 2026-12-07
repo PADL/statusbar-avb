@@ -5567,6 +5567,93 @@ TEST(nanoavb_entity_max_transit_time, under_milan13_the_time_in_force_again_is_n
     }
 }
 
+// Milan v1.3 5.4.2.30: "If the STREAM_OUTPUT is streaming then the PAAD-AE shall refuse the command with
+// the STREAM_IS_RUNNING error code." The time in force named again is that command as well.
+TEST(nanoavb_entity_max_transit_time, a_stream_that_runs_refuses_any_time_the_one_in_force_included)
+{
+    for (auto const profile : {AemCommandHandler::Profile::milan13, AemCommandHandler::Profile::classic}) {
+        SetAcceptingHandler app;
+        AemCommandHandler handler{app};
+        handler.set_profile(profile);
+        handler.set_entity_id(kEntity);
+        OffsetStore store;
+        store.serve(handler);
+        std::vector<CapturedSend> sends;
+        capture_sends(handler, sends);
+        register_controller(handler, kEntity, kControllerB, kMacB);
+        std::vector<std::pair<uint16_t, uint16_t>> asked;
+        bool running = true;
+        handler.set_stream_running([&](uint16_t const type, uint16_t const index) {
+            asked.emplace_back(type, index);
+            return running;
+        });
+        auto const set = [&](uint64_t const time) {
+            sends.clear();
+            auto const body = max_transit_time_body(DESCRIPTOR_STREAM_OUTPUT, 1, time);
+            inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_MAX_TRANSIT_TIME, body);
+            EXPECT_EQ(transit_time_in(body_of(sends.front())), uint64_t{store.offsets[1]});  // the time in force
+            return header_of(sends.front()).status();
+        };
+        EXPECT_EQ(set(2'000'000), AEM_STATUS_STREAM_IS_RUNNING);
+        EXPECT_EQ(set(1'000'000), AEM_STATUS_STREAM_IS_RUNNING);
+        EXPECT_EQ(store.sets, 0);
+        EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_SET_MAX_TRANSIT_TIME, kMacB), 0);
+        EXPECT_TRUE(
+            asked == (std::vector<std::pair<uint16_t, uint16_t>>{{DESCRIPTOR_STREAM_OUTPUT, 1}, {DESCRIPTOR_STREAM_OUTPUT, 1}}));
+
+        // A SET of anything else is not a stream's to refuse, whatever its body begins with.
+        asked.clear();
+        sends.clear();
+        inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_CONTROL, kSetControl0);
+        EXPECT_EQ(header_of(sends.front()).status(), AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(asked.empty());
+
+        running = false;
+        EXPECT_EQ(set(1'000'000), AEM_STATUS_SUCCESS);
+        EXPECT_EQ(store.sets, 1);
+    }
+}
+
+// IEEE 1722.1-2021 7.4.9.2: "Setting the format of a stream can only happen on a stream which is not
+// streaming." Milan v1.3 5.4.2.7 says it of a bound input and a streaming output.
+TEST(nanoavb_entity_stream_format, a_stream_that_runs_refuses_any_format_and_its_hook_is_not_run)
+{
+    for (auto const profile : {AemCommandHandler::Profile::milan13, AemCommandHandler::Profile::classic}) {
+        SetAcceptingHandler app;
+        AemCommandHandler handler{app};
+        handler.set_profile(profile);
+        handler.set_entity_id(kEntity);
+        std::vector<CapturedSend> sends;
+        capture_sends(handler, sends);
+        register_controller(handler, kEntity, kControllerB, kMacB);
+        sends.clear();
+        std::vector<std::pair<uint16_t, uint16_t>> asked;
+        handler.set_stream_running([&asked](uint16_t const type, uint16_t const index) {
+            asked.emplace_back(type, index);
+            return type == DESCRIPTOR_STREAM_INPUT;
+        });
+        // descriptor_type, descriptor_index 3, then a format.
+        std::array<uint8_t, AemStreamFormatPayload::LENGTH> body{0x00, DESCRIPTOR_STREAM_INPUT, 0x00, 0x03, 0x02, 0x05};
+        inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_FORMAT, body);
+        EXPECT_EQ(header_of(sends.front()).status(), AEM_STATUS_STREAM_IS_RUNNING);
+        EXPECT_EQ(app.set_count, 0);
+        EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_SET_STREAM_FORMAT, kMacB), 0);
+
+        sends.clear();
+        body[1] = DESCRIPTOR_STREAM_OUTPUT;
+        inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_FORMAT, body);
+        EXPECT_EQ(header_of(sends.front()).status(), AEM_STATUS_SUCCESS);
+        EXPECT_EQ(app.set_count, 1);
+        EXPECT_TRUE(
+            asked == (std::vector<std::pair<uint16_t, uint16_t>>{{DESCRIPTOR_STREAM_INPUT, 3}, {DESCRIPTOR_STREAM_OUTPUT, 3}}));
+
+        // A body too short to name a stream is the hook's to refuse, as before.
+        asked.clear();
+        inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_FORMAT, std::span{body}.first(3));
+        EXPECT_TRUE(asked.empty());
+    }
+}
+
 //
 // SET_MEDIA_CLOCK_REFERENCE_INFO / GET_MEDIA_CLOCK_REFERENCE_INFO - Milan v1.3 Sections 5.4.4.4, 5.4.4.5
 //

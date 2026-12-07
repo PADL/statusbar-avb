@@ -642,10 +642,24 @@ auto AemCommandHandler::answered_before_hook(
     if (pending_commands_.size() >= pending_commands_.capacity()) {
         return refused_set(AEM_STATUS_NO_RESOURCES, command_type, command_data, out_buffer);
     }
+    // A stream that runs takes neither a format nor a transit time, the one in force included. This
+    // comes before the mappings are looked at, as Milan v1.3 Section 5.4.2.7 has it.
+    if (names_running_stream(command_type, command_data)) {
+        return refused_set(AEM_STATUS_STREAM_IS_RUNNING, command_type, command_data, out_buffer);
+    }
     if (auto const refusal = mappings_refusal(command_type, command_data)) {
         return refused_set(*refusal, command_type, command_data, out_buffer);
     }
     return unchanged_set_answer(command_type, command_data, out_buffer);
+}
+
+auto AemCommandHandler::names_running_stream(uint16_t const command_type, std::span<uint8_t const> const command_data) const -> bool
+{
+    bool const of_a_stream = command_type == AEM_COMMAND_SET_STREAM_FORMAT || command_type == AEM_COMMAND_SET_MAX_TRANSIT_TIME;
+    // Both bodies begin as their GET's does: the stream's descriptor type and index.
+    auto const named = load_payload<AemGetStreamFormatCommandPayload>(command_data);
+    return of_a_stream && named.has_value() && callbacks_.stream_running &&
+        callbacks_.stream_running(named->descriptor_type.get(), named->descriptor_index.get());
 }
 
 auto AemCommandHandler::unchanged_set_answer(

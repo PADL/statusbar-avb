@@ -153,6 +153,10 @@ using GetPresentationOffsetFn = statusbar::sg14::inplace_function<std::optional<
 /// or IN_PROGRESS when it needs time, to finish with complete_pending_command() as a deferred SET.
 using SetPresentationOffsetFn = statusbar::sg14::inplace_function<uint8_t(uint16_t stream_output_index, uint32_t offset_ns), 64>;
 
+/// Whether STREAM_INPUT or STREAM_OUTPUT @p descriptor_index (which, by @p descriptor_type) runs: an
+/// input that is bound (Milan v1.3 Section 5.4.2.7) or connected, an output that is streaming.
+using StreamRunningFn = statusbar::sg14::inplace_function<bool(uint16_t descriptor_type, uint16_t descriptor_index), 32>;
+
 /// Put stream port (@p port_type, @p port_index)'s new dynamic mappings (all of them, in cluster
 /// order) in force in the data plane: SUCCESS once in force, any other AEM status refuses and leaves
 /// the port as it was. Called on the reactor thread before the response; it must not change mappings
@@ -218,6 +222,10 @@ struct AemCommandHandlerCallbacks
     /// Accept or refuse REBOOT, and schedule it. Optional; if unset, REBOOT
     /// replies NOT_IMPLEMENTED.
     RebootFn on_reboot;
+
+    /// Which streams run, for SET_STREAM_FORMAT and SET_MAX_TRANSIT_TIME. Optional; if
+    /// unset, no stream is taken to run and the SET's own hook is the one to refuse.
+    StreamRunningFn stream_running;
 
     /// The talkers' presentation time offsets, for SET_MAX_TRANSIT_TIME and
     /// GET_MAX_TRANSIT_TIME. Both or neither; unset, those reply NOT_IMPLEMENTED.
@@ -475,6 +483,11 @@ class AemCommandHandler
     void set_get_avb_info(GetAvbInfoFn fn) { callbacks_.get_avb_info = std::move(fn); }
     void set_get_as_path(GetAsPathFn fn) { callbacks_.get_as_path = std::move(fn); }
     void set_on_reboot(RebootFn fn) { callbacks_.on_reboot = std::move(fn); }
+    /// Say which streams run. SET_STREAM_FORMAT and SET_MAX_TRANSIT_TIME of one that does answer
+    /// STREAM_IS_RUNNING before anything else is looked at, the value in force named again included:
+    /// IEEE 1722.1-2021 7.4.9.2 sets a format only on a stream that is not streaming, and Milan v1.3
+    /// Sections 5.4.2.7 and 5.4.2.30 accept neither command on such a stream.
+    void set_stream_running(StreamRunningFn fn) { callbacks_.stream_running = std::move(fn); }
     /// Install the presentation time offset hooks (see AemCommandHandlerCallbacks).
     void set_presentation_offset_hooks(GetPresentationOffsetFn get, SetPresentationOffsetFn set)
     {
@@ -1330,10 +1343,15 @@ class AemCommandHandler
         uint16_t command_type, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
         -> std::optional<AemCommandResponse>;
 
+    /// Whether @p command_type is SET_STREAM_FORMAT or SET_MAX_TRANSIT_TIME and @p command_data names
+    /// a stream that runs (set_stream_running).
+    [[nodiscard]] auto names_running_stream(uint16_t command_type, std::span<uint8_t const> command_data) const -> bool;
+
     /// What a value SET is answered without its hook running: IN_PROGRESS
     /// again for the retransmit of a deferred command, NO_RESOURCES when no
-    /// pending slot is left for it, mappings_refusal(), or
-    /// unchanged_set_answer(); nullopt when the hook is to run.
+    /// pending slot is left for it, STREAM_IS_RUNNING for a stream that runs,
+    /// mappings_refusal(), or unchanged_set_answer(); nullopt when the hook
+    /// is to run.
     [[nodiscard]] auto answered_before_hook(
         uint16_t command_type, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
         -> std::optional<AemCommandResponse>;
