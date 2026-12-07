@@ -29,6 +29,7 @@ Release notes are in the statusbar umbrella repository, under
 | [NANOAVB_ARCHITECTURE.md](NANOAVB_ARCHITECTURE.md) | The nanoavb stack under every entity: its components, the supervisor, start-up and threading |
 | [ATDECC_DESCRIPTOR_2013_COMPAT.md](ATDECC_DESCRIPTOR_2013_COMPAT.md) | IEEE 1722.1-2013 and -2021 descriptor lengths, and the zero-copy cast |
 | [PTP_WAKE_TIMING.md](PTP_WAKE_TIMING.md) | Sleeping to a PTP deadline: the wake, the spin and the clocks involved |
+| [SHAPER.md](SHAPER.md) | Talker traffic shaping on Linux: the mqprio root and a cbs per SR class (PortShaper, EntityShaper), and launch times on AF_XDP stream ports |
 
 ## Protocols
 
