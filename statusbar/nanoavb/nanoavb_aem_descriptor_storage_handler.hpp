@@ -112,7 +112,7 @@ class DescriptorStorageHandler : public AemEntityHandler
   public:
     /// STREAM_INPUT + STREAM_OUTPUT descriptors with runtime state: 32 per direction, as the
     /// ACMP contexts hold (MAX_STREAMS). A stream past the table answers NO_SUCH_DESCRIPTOR.
-    static constexpr size_t MAX_STREAM_STATES = 64;
+    static constexpr size_t MAX_STREAM_STATES = std::max<size_t>(64, 2 * statusbar::srp::MAX_ENTITY_STREAMS);  // inputs and outputs
 
     explicit DescriptorStorageHandler(DescriptorStorage storage) noexcept
         : storage_{storage}
