@@ -672,11 +672,11 @@ class AemCommandHandler
     void set_entity_id(Eui64 id) noexcept { our_entity_id_ = id; }
 
     /// Tell the handler which CONTROL descriptor index is the entity's IDENTIFY
-    /// control (IEEE 1722.1 7.3.5.2). When a SET_CONTROL changes that control, the
-    /// unsolicited notification is ALSO sent to ATDECC_IDENTIFY_MULTICAST_MAC so any
-    /// controller — even one not registered for unsolicited notifications — sees the
-    /// identify. Mirror this index into the ADPDU (identify_control_index +
-    /// AEM_IDENTIFY_CONTROL_INDEX_VALID). Unset => no identify multicast.
+    /// control (IEEE 1722.1 7.3.5.2): the control a change of which is told to
+    /// identify_changed, and the one an identification notification names
+    /// (notify_identification). Mirror this index into the ADPDU
+    /// (identify_control_index + AEM_IDENTIFY_CONTROL_INDEX_VALID). Unset => no
+    /// identification notification.
     void set_identify_control_index(uint16_t index) noexcept
     {
         identify_control_index_ = index;
@@ -696,13 +696,28 @@ class AemCommandHandler
 
     /// Drive the entity's OWN identify control (e.g. from a GPIO button, a
     /// front-panel event, or software). Applies the value exactly as a
-    /// controller's SET_CONTROL would, then fans out the unsolicited
-    /// notifications — every registered controller plus the IDENTIFY multicast —
-    /// and fires the identify_changed callback. Call from the entity's event
+    /// controller's SET_CONTROL would, tells every registered controller with
+    /// an unsolicited SET_CONTROL, and fires the identify_changed callback;
+    /// turning it on also reports the entity to every controller
+    /// (notify_identification). Call from the entity's event
     /// loop (this class is single-threaded). Returns the AEM status;
     /// AEM_STATUS_NOT_IMPLEMENTED when no identify control has been wired,
     /// local_change_refusal() while it refuses.
     [[nodiscard]] auto set_local_identify(bool on) -> uint8_t;
+
+    /// The copies of one identification notification, and the time between them (IEEE 1722.1-2021 7.5.1).
+    static constexpr uint8_t IDENTIFY_NOTIFICATION_COPIES = 3;
+    static constexpr std::chrono::milliseconds IDENTIFY_NOTIFICATION_SPACING{150};
+    /// The controller_entity_id of an identification notification (IEEE 1722.1-2021 Table 7-180).
+    static constexpr Eui64 IDENTIFY_NOTIFICATION_CONTROLLER{0x90, 0xE0, 0xF0, 0xFF, 0xFE, 0x01, 0x00, 0x01};
+
+    /// The user asked the entity to report itself to the controllers (Milan v1.3 5.4.5.5, "Entity to
+    /// Controller" identification): an IDENTIFY_NOTIFICATION unsolicited response naming the IDENTIFY
+    /// control goes to the identification multicast address out of each AVB interface, three times
+    /// 150 ms apart under one sequence_id of its own count. The first is sent now, at the time the
+    /// handler was last told; tick() sends the other two. One asked for while another is going starts
+    /// afresh. False, and nothing sent, for an entity with no IDENTIFY control.
+    auto notify_identification() -> bool;
 
     /// Apply a descriptor-value change originated by the entity ITSELF (the
     /// developer's code), as if a controller had sent the SET command, then
@@ -1405,9 +1420,14 @@ class AemCommandHandler
     [[nodiscard]] auto process_packet_here(Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id)
         -> bool;
 
-    /// The IDENTIFY-control change (@p command_type, @p body) to the IDENTIFY
-    /// multicast address, out of each AVB interface, under one sequence id.
-    void announce_identify(uint16_t command_type, std::span<uint8_t const> body);
+    /// The copies of the identification notification that are due at @p now, out of each AVB interface.
+    void send_identify_notifications(sm::TimePoint now);
+    /// One copy of it under @p sequence_id, out of each AVB interface.
+    void send_identify_notification(uint16_t sequence_id);
+    /// The IDENTIFY control set to on (255) or off (0), as the entity's own change.
+    [[nodiscard]] auto set_identify_control(bool on) -> uint8_t;
+    /// tick()'s deferred commands: those past their deadline answered, the rest told IN_PROGRESS again.
+    void tick_pending_commands(sm::TimePoint now);
 
     /// True if (@p command_type, @p body) is a SET_CONTROL targeting the configured
     /// IDENTIFY control — i.e. the change must also go to the IDENTIFY multicast.
@@ -1840,6 +1860,16 @@ class AemCommandHandler
     // Sequence_id of the unsolicited notifications that go to no registration: an
     // acquirer that never registered, the IDENTIFY multicast (IEEE 1722.1 9.2.1.2.4).
     uint16_t unsolicited_sequence_id_{0};
+    /// The identification notification being sent: its copies still to go, when the next is due, and
+    /// the sequence_id they share. identify_sequence_id_ counts the notifications from zero.
+    struct IdentifyNotification
+    {
+        uint8_t copies_left{0};
+        sm::TimePoint next{};
+        uint16_t sequence_id{0};
+    };
+    IdentifyNotification identify_notification_{};
+    uint16_t identify_sequence_id_{0};
 
     // The CONTROL descriptor index of the entity's IDENTIFY control, if it has one.
     // When valid, a SET_CONTROL on this index also notifies the IDENTIFY multicast.

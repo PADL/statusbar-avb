@@ -1902,7 +1902,10 @@ TEST(nanoavb_entity_unsolicited_notify, milan13_tells_the_locking_controller_its
     EXPECT_TRUE(a_told);
 }
 
-TEST(nanoavb_entity_unsolicited_notify, identify_control_change_hits_identify_multicast)
+// IEEE 1722.1-2021 7.3.5.2, 7.5.2: a change of the IDENTIFY control is a SET_CONTROL like any other, told to
+// the registered controllers and to the owner. The identification multicast is for 7.5.1's entity-to-
+// controller notification alone, and a change of the control sends nothing there.
+TEST(nanoavb_entity_unsolicited_notify, an_identify_control_change_is_told_to_the_owner_and_not_to_the_multicast)
 {
     Eui64 const entity_id{0xAA, 0, 0, 0, 0, 0, 0, 0x04};
     SetAcceptingHandler app_handler;
@@ -1918,18 +1921,11 @@ TEST(nanoavb_entity_unsolicited_notify, identify_control_change_hits_identify_mu
     }});
     handler.set_identify_changed([&](bool const active) { identify_changes.push_back(active); });
 
-    // No registered controllers — but an IDENTIFY change still reaches the multicast.
+    // No registered controllers: nobody to tell on the wire.
     // SET_CONTROL body: descriptor_type=CONTROL(0x001A), descriptor_index=3, value=0x01.
     std::array<uint8_t, 5> body{0x00, 0x1A, 0x00, 0x03, 0x01};
     EXPECT_EQ(handler.apply_local_descriptor_value(AEM_COMMAND_SET_CONTROL, body), AEM_STATUS_SUCCESS);
-
-    EXPECT_EQ(sends.size(), size_t{1});
-    EXPECT_EQ(sends[0].dest, atdecc::ATDECC_IDENTIFY_MULTICAST_MAC);
-    AemDu hdr{};
-    span_copy(make_span(hdr), std::span<uint8_t const>(sends[0].bytes).first(AemDu::LENGTH));
-    EXPECT_TRUE(hdr.is_unsolicited());
-    EXPECT_EQ(hdr.command_code(), AEM_COMMAND_SET_CONTROL);
-    EXPECT_EQ(hdr.target_entity_id, entity_id);
+    EXPECT_EQ(sends.size(), size_t{0});
 
     // The identify observer saw the change (non-zero value = active), and a
     // subsequent clear reports inactive.
@@ -1961,11 +1957,15 @@ TEST(nanoavb_entity_unsolicited_notify, non_identify_control_skips_multicast)
     EXPECT_EQ(sends.size(), size_t{0});
 }
 
-TEST(nanoavb_entity_unsolicited_notify, set_local_identify_convenience)
+// Milan v1.3 5.4.5.5, IEEE 1722.1-2021 7.5.1: the entity-to-controller identification. Turning the entity's
+// own identify on reports it to every controller: IDENTIFY_NOTIFICATION, unsolicited, naming the IDENTIFY
+// control, to the identification multicast address with Table 7-180's controller_entity_id, three times
+// 150 ms apart under one sequence_id that counts the notifications from zero.
+TEST(nanoavb_entity_unsolicited_notify, turning_identify_on_locally_sends_the_identification_notification)
 {
     // The GPIO/front-panel entry point: set_local_identify builds the
-    // SET_CONTROL for the wired identify control, multicasts the unsolicited
-    // notification, and fires the identify_changed observer.
+    // SET_CONTROL for the wired identify control, fires the identify_changed
+    // observer, and reports the entity.
     Eui64 const entity_id{0xAA, 0, 0, 0, 0, 0, 0, 0x06};
     SetAcceptingHandler app_handler;
     AemCommandHandler handler{app_handler};
@@ -1973,6 +1973,7 @@ TEST(nanoavb_entity_unsolicited_notify, set_local_identify_convenience)
 
     // Without a wired identify control the trigger reports NOT_IMPLEMENTED.
     EXPECT_EQ(handler.set_local_identify(true), AEM_STATUS_NOT_IMPLEMENTED);
+    EXPECT_FALSE(handler.notify_identification());  // and there is no control for a notification to name
     EXPECT_FALSE(handler.identify_control_index().has_value());
 
     handler.set_identify_control_index(3);
@@ -1986,15 +1987,58 @@ TEST(nanoavb_entity_unsolicited_notify, set_local_identify_convenience)
     });
     handler.set_identify_changed([&](bool const active) { identify_changes.push_back(active); });
 
+    using std::chrono::milliseconds;
+    sm::TimePoint const t0{std::chrono::seconds{100}};
+    handler.set_event_time(t0);
     EXPECT_EQ(handler.set_local_identify(true), AEM_STATUS_SUCCESS);
-    EXPECT_EQ(handler.set_local_identify(false), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(sends.size(), size_t{1});  // the first copy at once
+    handler.tick(t0 + milliseconds{149});
+    EXPECT_EQ(sends.size(), size_t{1});
+    handler.tick(t0 + milliseconds{150});
+    EXPECT_EQ(sends.size(), size_t{2});
+    handler.tick(t0 + milliseconds{200});
+    EXPECT_EQ(sends.size(), size_t{2});
+    handler.tick(t0 + milliseconds{300});
+    EXPECT_EQ(sends.size(), size_t{3});
+    handler.tick(t0 + milliseconds{2000});
+    EXPECT_EQ(sends.size(), size_t{3});  // three, and no more
 
-    EXPECT_EQ(sends.size(), size_t{2});  // IDENTIFY multicast, on + off
-    EXPECT_EQ(sends[0].dest, atdecc::ATDECC_IDENTIFY_MULTICAST_MAC);
-    EXPECT_EQ(sends[1].dest, atdecc::ATDECC_IDENTIFY_MULTICAST_MAC);
+    auto const header_of = [](CapturedSend const& send) {
+        AemDu hdr{};
+        span_copy(make_span(hdr), std::span<uint8_t const>(send.bytes).first(AemDu::LENGTH));
+        return hdr;
+    };
+    for (auto const& send : sends) {
+        auto const hdr = header_of(send);
+        EXPECT_EQ(send.dest, atdecc::ATDECC_IDENTIFY_MULTICAST_MAC);
+        EXPECT_TRUE(hdr.is_unsolicited());
+        EXPECT_EQ(hdr.command_code(), AEM_COMMAND_IDENTIFY_NOTIFICATION);
+        EXPECT_EQ(hdr.target_entity_id, entity_id);
+        EXPECT_EQ(hdr.controller_entity_id, (Eui64{0x90, 0xE0, 0xF0, 0xFF, 0xFE, 0x01, 0x00, 0x01}));
+        EXPECT_EQ(hdr.sequence_id.get(), uint16_t{0});
+        // descriptor_type CONTROL, descriptor_index 3: the IDENTIFY control.
+        EXPECT_TRUE(
+            (std::vector<uint8_t>(send.bytes.begin() + AemDu::LENGTH, send.bytes.end()) ==
+             std::vector<uint8_t>{0x00, 0x1A, 0x00, 0x03}));
+    }
+
+    // Turning identify off reports nothing; the next notification is number 1.
+    sends.clear();
+    EXPECT_EQ(handler.set_local_identify(false), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(sends.size(), size_t{0});
+    EXPECT_TRUE(handler.notify_identification());
+    EXPECT_EQ(sends.size(), size_t{1});
+    EXPECT_EQ(header_of(sends.front()).sequence_id.get(), uint16_t{1});
     EXPECT_EQ(identify_changes.size(), size_t{2});
     EXPECT_TRUE(identify_changes[0]);
     EXPECT_FALSE(identify_changes[1]);
+
+    // IEEE 1722.1-2021 7.4.39.2: received as a command it is BAD_ARGUMENTS.
+    AemDu command{};
+    command.init_command(AEM_COMMAND_IDENTIFY_NOTIFICATION, AemDu::AEM_DATA_LENGTH + 4);
+    std::array<uint8_t, 4> const named{0x00, 0x1A, 0x00, 0x03};
+    std::array<uint8_t, 64> out{};
+    EXPECT_EQ(handler.handle_command(command, named, out).status, AEM_STATUS_BAD_ARGUMENTS);
 }
 
 TEST(nanoavb_entity_acquire, identify_control_honours_acquire_by_default)
@@ -5953,9 +5997,9 @@ TEST(nanoavb_entity_two_interfaces, a_contender_on_the_other_interface_is_answer
     EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{1}));  // the new acquirer's notification
 }
 
-// IEEE 1722.1-2021 7.5.2: an IDENTIFY change goes to the IDENTIFY multicast address, out of each interface, as one
-// notification.
-TEST(nanoavb_entity_two_interfaces, an_identify_change_goes_out_of_each_interface)
+// IEEE 1722.1-2021 7.5.1: an identification notification goes to the identification multicast address, out of
+// each interface, as one notification.
+TEST(nanoavb_entity_two_interfaces, an_identification_notification_goes_out_of_each_interface)
 {
     SetAcceptingHandler app;
     AemCommandHandler handler{app};
@@ -5964,8 +6008,7 @@ TEST(nanoavb_entity_two_interfaces, an_identify_change_goes_out_of_each_interfac
     handler.set_avb_interface_count(2);
     std::vector<RoutedSend> sends;
     capture_routed(handler, sends);
-    std::array<uint8_t, 5> const identify{0x00, 0x1A, 0x00, 0x03, 0x01};
-    EXPECT_EQ(handler.apply_local_descriptor_value(AEM_COMMAND_SET_CONTROL, identify), AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(handler.notify_identification());
     EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{0, 1}));
     if (sends.size() == 2) {
         EXPECT_EQ(sends[0].dest, atdecc::ATDECC_IDENTIFY_MULTICAST_MAC);

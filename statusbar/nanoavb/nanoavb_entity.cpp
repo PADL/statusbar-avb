@@ -464,6 +464,10 @@ auto AemCommandHandler::dispatch_command(AemDu const& header, std::span<uint8_t 
             return r;
         }
 
+        case AEM_COMMAND_IDENTIFY_NOTIFICATION:
+            // IEEE 1722.1-2021 7.4.39.2: an entity sends it, unsolicited; received as a command it is BAD_ARGUMENTS.
+            return reject_command(AEM_STATUS_BAD_ARGUMENTS, command_data, out_buffer);
+
         default:
             return {.status = AEM_STATUS_NOT_IMPLEMENTED, .size = 0};
     }
@@ -903,6 +907,15 @@ void AemCommandHandler::tick(sm::TimePoint const now)
     if (pending_acquire_.active && now >= pending_acquire_.timeout) {
         controller_available_timed_out();
     }
+    tick_pending_commands(now);
+    send_identify_notifications(now);
+    if (profile_ == Profile::milan13) {
+        tick_controller_monitor(now);
+    }
+}
+
+void AemCommandHandler::tick_pending_commands(sm::TimePoint const now)
+{
     // A deferred command nobody completed is answered and let go of first, so
     // it is not told IN_PROGRESS once more on its way out.
     expire_pending_commands(now);
@@ -914,8 +927,44 @@ void AemCommandHandler::tick(sm::TimePoint const now)
             p.next_in_progress = now + std::chrono::milliseconds(AEM_IN_PROGRESS_TIMEOUT_MS);
         }
     }
-    if (profile_ == Profile::milan13) {
-        tick_controller_monitor(now);
+}
+
+auto AemCommandHandler::notify_identification() -> bool
+{
+    if (!identify_control_index_valid_) {
+        return false;
+    }
+    // IEEE 1722.1-2021 7.5.1: three IDENTIFY_NOTIFICATION messages 150 ms apart under one sequence_id,
+    // which counts the notifications from zero. The first goes now; tick() sends the others.
+    identify_notification_ = {
+        .copies_left = IDENTIFY_NOTIFICATION_COPIES, .next = event_time_, .sequence_id = identify_sequence_id_++};
+    send_identify_notifications(event_time_);
+    return true;
+}
+
+void AemCommandHandler::send_identify_notifications(sm::TimePoint const now)
+{
+    auto& n = identify_notification_;
+    if (n.copies_left == 0 || now < n.next || !callbacks_.send_response) {
+        return;
+    }
+    send_identify_notification(n.sequence_id);
+    --n.copies_left;
+    n.next = now + IDENTIFY_NOTIFICATION_SPACING;
+}
+
+void AemCommandHandler::send_identify_notification(uint16_t const sequence_id)
+{
+    std::array<uint8_t, aem::AemIdentifyPayload::LENGTH> body{};
+    span_store(body, aem::AemIdentifyPayload{.descriptor_type = DESCRIPTOR_CONTROL, .descriptor_index = identify_control_index_});
+    for (uint16_t i = 0; i < avb_interface_count_; ++i) {
+        send_unsolicited_to(
+            atdecc::ATDECC_IDENTIFY_MULTICAST_MAC,
+            IDENTIFY_NOTIFICATION_CONTROLLER,
+            sequence_id,
+            AEM_COMMAND_IDENTIFY_NOTIFICATION,
+            body,
+            i);
     }
 }
 
@@ -3382,6 +3431,17 @@ auto AemCommandHandler::set_local_identify(bool const on) -> uint8_t
     if (!identify_control_index_valid_) {
         return AEM_STATUS_NOT_IMPLEMENTED;
     }
+    auto const status = set_identify_control(on);
+    // Milan v1.3 5.4.5.5: one action of the user may set the IDENTIFY control and report the entity to
+    // the controllers. Turning identify on here is that action.
+    if (on && status == AEM_STATUS_SUCCESS) {
+        (void)notify_identification();
+    }
+    return status;
+}
+
+auto AemCommandHandler::set_identify_control(bool const on) -> uint8_t
+{
     aem::AemControlPayloadHeader const header{.descriptor_type = DESCRIPTOR_CONTROL, .descriptor_index = identify_control_index_};
     std::array<uint8_t, aem::AemControlPayloadHeader::LENGTH + 1> body{};
     span_store(body, header);
@@ -3398,14 +3458,6 @@ auto AemCommandHandler::targets_identify_control(uint16_t const command_type, st
     aem::AemControlPayloadHeader header{};
     span_load(header, body);
     return header.descriptor_type.get() == DESCRIPTOR_CONTROL && header.descriptor_index.get() == identify_control_index_;
-}
-
-void AemCommandHandler::announce_identify(uint16_t const command_type, std::span<uint8_t const> body)
-{
-    uint16_t const sequence_id = unsolicited_sequence_id_++;
-    for (uint16_t i = 0; i < avb_interface_count_; ++i) {
-        send_unsolicited_to(atdecc::ATDECC_IDENTIFY_MULTICAST_MAC, Eui64{}, sequence_id, command_type, body, i);
-    }
 }
 
 void AemCommandHandler::emit_unsolicited(uint16_t const command_type, std::span<uint8_t const> body)
@@ -3445,17 +3497,13 @@ void AemCommandHandler::emit_unsolicited(uint16_t const command_type, std::span<
         }
     }
 
-    // An IDENTIFY-control change is additionally announced to the IDENTIFY
-    // multicast (IEEE 1722.1) so any controller — even one not registered for
-    // unsolicited notifications — observes the identify. No specific controller,
-    // so controller_entity_id is left zero.
-    if (targets_identify_control(command_type, body)) {
-        announce_identify(command_type, body);
-        if (callbacks_.identify_changed) {
-            // SET_CONTROL body: descriptor_type(2) + descriptor_index(2) + values.
-            // The IDENTIFY control is LINEAR_UINT8: byte 4 is the new value.
-            callbacks_.identify_changed(body.size() > 4 && body[4] != 0);
-        }
+    // A change of the IDENTIFY control (controller to entity, IEEE 1722.1-2021 7.3.5.2) is told to the
+    // owner. The identification multicast is not for it: that carries the entity-to-controller
+    // IDENTIFY_NOTIFICATION of 7.5.1 alone (notify_identification).
+    if (targets_identify_control(command_type, body) && callbacks_.identify_changed) {
+        // SET_CONTROL body: descriptor_type(2) + descriptor_index(2) + values.
+        // The IDENTIFY control is LINEAR_UINT8: byte 4 is the new value.
+        callbacks_.identify_changed(body.size() > 4 && body[4] != 0);
     }
 }
 
