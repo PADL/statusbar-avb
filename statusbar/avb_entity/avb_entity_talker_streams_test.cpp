@@ -14,11 +14,13 @@
 #include "statusbar/avtp/avtp_crf.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory_resource>
 #include <span>
@@ -1407,6 +1409,136 @@ TEST(talker_streams, a_full_hold_sends_at_once_and_counts_it)
     }
     EXPECT_TRUE(talker.held_overflows() > 0);
     EXPECT_EQ(at_once, size_t{talker.held_overflows()});
+}
+
+namespace {
+
+/// The launch-time port's PHC: this far ahead of CLOCK_MONOTONIC_RAW, plus a step a test may add.
+constexpr int64_t PHC_AHEAD_NS = 1'000'000'000'000;
+/// How far apart the port's clock reads and the test's may land.
+constexpr int64_t READ_SLACK_NS = 50'000'000;
+/// How far apart two frames timed in one wake may be from their departures' spacing.
+constexpr int64_t SPACING_SLACK_NS = 5'000;
+
+/// A talker with AAF outputs 0 and 1 on a test port whose frames carry launch times.
+struct TimedTalker
+{
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    avb_entity::StreamPort port;
+    int64_t phc_step_ns{0};
+    avb_entity::TalkerStreamSlot* first{nullptr};
+    avb_entity::TalkerStreamSlot* second{nullptr};
+
+    TimedTalker()
+    {
+        port.set_phc_clock([this] { return realtime::read_monotonic_raw_ns() + PHC_AHEAD_NS + phc_step_ns; });
+        EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 1}}, /*launch_time=*/true).has_value());
+        EXPECT_TRUE(talker.open_tx(port).has_value());
+        first = open_aaf_on(talker, 0, 0);
+        second = open_aaf_on(talker, 1, 0);
+    }
+    [[nodiscard]] auto ready() const -> bool { return first != nullptr && second != nullptr; }
+    void send_both()
+    {
+        std::vector<float> const audio(size_t{first->aaf_samples} * 8U);
+        talker.transmit_aaf(*first, talker.presentation_for(*first, 0), first->aaf_samples, audio);
+        talker.transmit_aaf(*second, talker.presentation_for(*second, 0), second->aaf_samples, audio);
+    }
+    /// The launch times of the frames on the wire, in order.
+    auto launch_times() -> std::vector<int64_t>
+    {
+        std::vector<int64_t> times;
+        while (auto const frame = port.test_port()->pop_tx()) {
+            times.push_back(frame->launch_time_ns);
+        }
+        return times;
+    }
+};
+
+auto raw_ns_in(int64_t const ns) -> int64_t
+{
+    return realtime::read_monotonic_raw_ns() + ns;
+}
+
+auto near(int64_t const got, int64_t const want, int64_t const slack) -> bool
+{
+    return got >= want - slack && got <= want + slack;
+}
+
+}  // namespace
+
+// Spread, a frame on a port with launch times is committed at once, never held: its launch time is its departure
+// plus the lead, on the PHC, and the NIC holds it until then. The kick has nothing left to send.
+TEST(talker_streams, a_spread_frame_on_a_launch_time_port_leaves_at_its_departure_unheld)
+{
+    TimedTalker t;
+    EXPECT_TRUE(t.ready());
+    if (!t.ready()) {
+        return;
+    }
+    t.talker.set_tx_spreading(125'000);
+    t.talker.set_launch_lead(100'000);
+    int64_t const wake_ns = raw_ns_in(1'000'000);
+    t.talker.tell_wake_time(avb_entity::TalkerStreams::RawTimePoint{std::chrono::nanoseconds{wake_ns}});
+    t.send_both();
+    auto const times = t.launch_times();
+    EXPECT_EQ(times.size(), size_t{2});
+    if (times.size() != 2) {
+        return;
+    }
+    EXPECT_TRUE(near(times[0], wake_ns + 100'000 + PHC_AHEAD_NS, READ_SLACK_NS));
+    EXPECT_TRUE(near(times[1] - times[0], 41'666, SPACING_SLACK_NS));  // two streams and a spare in 125 us
+    t.talker.kick_tx(avb_entity::TalkerStreams::RawTimePoint::max());
+    EXPECT_TRUE(t.launch_times().empty());
+    EXPECT_EQ(t.talker.held_overflows(), uint64_t{0});
+    EXPECT_EQ(t.port.launch_order().launched_late(), uint64_t{0});
+}
+
+// Unspread, a frame on a port with launch times leaves now: timed at the PHC's time, in order.
+TEST(talker_streams, an_unspread_frame_on_a_launch_time_port_is_timed_now)
+{
+    TimedTalker t;
+    EXPECT_TRUE(t.ready());
+    if (!t.ready()) {
+        return;
+    }
+    int64_t const before = raw_ns_in(PHC_AHEAD_NS);
+    t.send_both();
+    auto const times = t.launch_times();
+    EXPECT_EQ(times.size(), size_t{2});
+    if (times.size() == 2) {
+        EXPECT_TRUE(near(times[0], before, READ_SLACK_NS));
+        EXPECT_TRUE(times[1] >= times[0]);
+    }
+}
+
+// The media tick's kick checks the frames it hands over: a frame on time at its commit and kicked after its launch
+// time counts late at the kick. Kicked by another thread, nothing is checked.
+TEST(talker_streams, the_media_tick_kick_counts_frames_kicked_after_their_launch_time)
+{
+    TimedTalker t;
+    EXPECT_TRUE(t.ready());
+    if (!t.ready()) {
+        return;
+    }
+    t.talker.set_tx_spreading(125'000);
+    t.talker.tell_wake_time(avb_entity::TalkerStreams::RawTimePoint{std::chrono::nanoseconds{raw_ns_in(1'000'000)}});
+    t.send_both();
+    t.phc_step_ns = 2'000'000;  // the kick comes after both launch times
+    t.talker.flush_tx();
+    EXPECT_EQ(t.port.kick_check().kicked_late(), uint64_t{2});
+    EXPECT_EQ(t.port.launch_order().launched_late(), uint64_t{0});
+
+    t.phc_step_ns = 0;
+    EXPECT_TRUE(t.talker.set_external_kick(true));
+    t.talker.tell_wake_time(avb_entity::TalkerStreams::RawTimePoint{std::chrono::nanoseconds{raw_ns_in(10'000'000)}});
+    t.send_both();
+    t.phc_step_ns = 20'000'000;
+    t.talker.flush_tx();
+    EXPECT_EQ(t.port.kick_check().kicked_late(), uint64_t{2});
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_talker_streams_test)

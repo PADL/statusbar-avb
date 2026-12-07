@@ -269,8 +269,10 @@ class StreamPort
     /// next launch_time(); safe to call twice.
     void withdraw_launch_time() noexcept
     {
-        launch_order_.withdraw();
-        kick_check_.withdraw();
+        if (tx_launch_time()) {  // nothing to withdraw on an untimed port, from any thread
+            launch_order_.withdraw();
+            kick_check_.withdraw();
+        }
     }
 
     /// The launch-time ordering's counters (clamps, steps, late frames). Any thread.

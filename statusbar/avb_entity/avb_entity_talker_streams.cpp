@@ -582,10 +582,23 @@ void TalkerStreams::follow_streaming(uint16_t const stream_index, bool const on)
 void TalkerStreams::send_stream_frame(TalkerStreamSlot const& slot, std::span<uint8_t const> const payload)
 {
     auto* const port = port_for(slot);
+    uint16_t const avb_interface = slot.spec.avb_interface_index;
+    if (port != nullptr && port->tx_launch_time()) {  // the NIC holds it until its time: never held here
+        send_on(*port, avb_interface, slot.dest_mac, payload, last_tx_gptp_ns_, launch_departure(avb_interface));
+        return;
+    }
     if (port == nullptr || (tx_spreading() && hold(slot, payload))) {
         return;  // no port, or held for its departure: the kick sends it
     }
-    send_on(*port, slot.spec.avb_interface_index, slot.dest_mac, payload, last_tx_gptp_ns_);
+    send_on(*port, avb_interface, slot.dest_mac, payload, last_tx_gptp_ns_);
+}
+
+auto TalkerStreams::launch_departure(uint16_t const avb_interface) noexcept -> RawTimePoint
+{
+    if (!tx_spreading() || wake_now_ == RawTimePoint{}) {
+        return RawTimePoint{};
+    }
+    return next_departure(avb_interface) + std::chrono::nanoseconds{launch_lead_ns_};
 }
 
 auto TalkerStreams::hold(TalkerStreamSlot const& slot, std::span<uint8_t const> const payload) noexcept -> bool
@@ -606,17 +619,20 @@ void TalkerStreams::send_on(
     uint16_t const avb_interface,
     ieee::Eui48 const& dest_mac,
     std::span<uint8_t const> const payload,
-    uint64_t const tap_gptp_ns)
+    uint64_t const tap_gptp_ns,
+    RawTimePoint const departure)
 {
     StreamPort::Guard const guard{port};
-    auto tx = port.port().tx_start();
+    auto tx = port.port().tx_start(port.launch_time(departure));
     if (!tx) {
+        port.withdraw_launch_time();  // no frame to carry it
         return;
     }
     size_t const length = build_stream_frame(
         tx->buffer, dest_mac, port.port().hardware_address(), vlan_id(avb_interface), stream_pcp(avb_interface), payload);
     if (length == 0) {
         (void)port.port().tx_cancel(tx->handle);
+        port.withdraw_launch_time();
         return;
     }
     commit_stream_frame(port, *tx, length, tap_gptp_ns);
@@ -629,7 +645,9 @@ void TalkerStreams::commit_stream_frame(
     if (tx_pcap_recorder_.recording()) {
         tx_pcap_recorder_.record(slot.buffer.first(length), tap_gptp_ns);
     }
-    (void)port.port().tx_commit(slot.handle, length);
+    if (!port.port().tx_commit(slot.handle, length)) {
+        port.withdraw_launch_time();  // never sent
+    }
 }
 
 auto TalkerStreams::streams_on(uint16_t const avb_interface) const noexcept -> uint32_t
