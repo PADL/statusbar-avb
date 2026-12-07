@@ -301,6 +301,8 @@ class AvbEntityKit
     /// The TX kick from the tool's SCHED_FIFO kicker timer (config.stream_tx_kicker)
     /// or from its RX timer's tick (config.stream_tx_kick_in_rx_timer).
     void kick_stream_tx(TalkerStreams::RawTimePoint const now) { talker_->kick_tx(now); }
+    /// The same from a kicker that is not told the time, as before spreading: every held frame goes now.
+    void kick_stream_tx() { talker_->kick_tx(); }
 
     /// The tool could not run the timer that was to kick: the media tick kicks
     /// again, as it does when neither option is set.

@@ -184,7 +184,6 @@ auto make_config(uint16_t const vlan_id, std::string_view const profile, bool co
     config.vlan_id = vlan_id;
     config.atdecc_profile = std::string{profile};
     config.milan = milan;
-    config.stream_shaping = "none";  // frames read off the wire at once; spreading has tests of its own
     config.interface_name = "no-such-interface-0";
     // The fixture's interface has no MAAP socket: a test of MAAP says "maap" and opens its
     // port with set_port_opener(); the rest are not about addresses.
@@ -1491,6 +1490,9 @@ TEST(avb_entity_kit_stream_port, the_stream_frames_are_spread_under_either_profi
     EXPECT_FALSE(spread("milan13", "none", true));
     EXPECT_TRUE(spread("classic", "anything else", true));  // warned, and spread
     EXPECT_FALSE(spread("milan13", "spread", false));       // no kick off the media tick: back to back
+    // The library's own default leaves the frames be: a host written before spreading sends as it did.
+    EXPECT_EQ(AvbEntityAudioIOConfig{}.stream_shaping, std::string{"none"});
+    EXPECT_FALSE(spread("milan13", AvbEntityAudioIOConfig{}.stream_shaping, true));
 
     auto config = make_config(7, "classic");
     config.stream_shaping = "spread";

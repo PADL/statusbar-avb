@@ -211,6 +211,9 @@ class AvbEntityAudioIO
     {
         kit_.set_interface_time_offset(i, offset_ns);
     }
+    /// The TX kick told the time, @p now, the kicking timer's wake: the held stream frames due by then go
+    /// (AvbEntityKit::kick_stream_tx). kick_stream_tx() with no time sends every one held.
+    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }
 
     /// Process one audio packet period (called from PTP timer at 8000 Hz):
     /// generate audio once, then transmit both an AM824 and an AAF packet.
@@ -286,7 +289,7 @@ class AvbEntityAudioIO
     /// Kick the stream port's TX ring. Called from the tool's dedicated SCHED_FIFO
     /// kicker timer when config.stream_tx_kicker is set; the media tick then
     /// leaves the kick to it (see TalkerStreams::kick_tx).
-    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }
+    void kick_stream_tx() { kit_.kick_stream_tx(); }
     /// The tool's kicker timer did not start: the media tick kicks again.
     void kick_from_media_tick() { kit_.kick_from_media_tick(); }
     /// The tool's RX timer did not start: RX back onto @p reactor (see AvbEntityKit).

@@ -57,7 +57,6 @@ auto config_with(char const* const name) -> AvbEntityAudioIOConfig
     config.entity_model_id = ieee::Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
     config.descriptor_storage_blob = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / name);
     config.atdecc_profile = "classic";
-    config.stream_shaping = "none";  // frames read off the wire at once; spreading has tests of its own
     config.interface_name = "no-such-interface-0";
     config.stream_address_mode = "static";  // no MAAP socket on the fixture's interface
     config.packets_per_wake = 1;

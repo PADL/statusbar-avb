@@ -69,6 +69,8 @@ struct Config
         .crf_talker_dest_mac = {0x71, 0xB3, 0xD5, 0xED, 0xCF, 0xFF},
         // The grandmaster ptp4l follows, not whichever the Announces on the wire name.
         .gptp_grandmaster_source = "ptp4l",
+        // The stream frames spread across each wake (Milan v1.3 4.3.4); the library's default leaves them be.
+        .stream_shaping = "spread",
         .vlan_id = 2,
         .filter_freq_hz = 1000.0,
         .filter_gain_db = 0.0,

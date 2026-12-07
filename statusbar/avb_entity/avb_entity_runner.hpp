@@ -246,7 +246,7 @@ inline void add_network_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCo
         [&entity](auto v) { entity.stream_address_mode = std::string{v}; });
     specs.add<std::string>(
         "stream.shaping",
-        "How stream frames are shaped (Milan v1.3 4.3.4): 'spread' (default) spreads each wake's frames on each AVB "
+        "How stream frames are shaped (Milan v1.3 4.3.4): 'spread' spreads each wake's frames on each AVB "
         "interface evenly across the wake, each held until its departure and sent by the TX kicker timer "
         "(stream_tx.kicker); 'none' sends them back to back.",
         entity.stream_shaping,

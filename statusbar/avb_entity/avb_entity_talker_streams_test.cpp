@@ -299,7 +299,7 @@ TEST(talker_streams, external_kick_needs_a_port)
     EXPECT_FALSE(talker.external_kick());
     EXPECT_TRUE(talker.set_external_kick(false));
     talker.flush_tx();  // no port: nothing happens, nothing crashes
-    talker.kick_tx(avb_entity::TalkerStreams::RawTimePoint{});
+    talker.kick_tx();
 }
 
 TEST(talker_streams, close_tx_lets_a_restart_open_the_streams_afresh)
@@ -425,13 +425,13 @@ TEST(talker_streams, each_interface_has_its_port_and_a_flush_reaches_every_one)
     talker.flush_tx();
     EXPECT_TRUE((flushes() == std::pair{before.first + 1, before.second + 1}));
     EXPECT_EQ(port1.test_port()->cycles_ended(), port0.test_port()->cycles_ended());
-    talker.kick_tx(avb_entity::TalkerStreams::RawTimePoint{});
+    talker.kick_tx();
     EXPECT_TRUE((flushes() == std::pair{before.first + 2, before.second + 2}));
 
     // close_tx() forgets the ports: a flush or a kick after it reaches neither.
     talker.close_tx();
     talker.flush_tx();
-    talker.kick_tx(avb_entity::TalkerStreams::RawTimePoint{});
+    talker.kick_tx();
     EXPECT_TRUE((flushes() == std::pair{before.first + 2, before.second + 2}));
 }
 
@@ -1365,6 +1365,13 @@ TEST(talker_streams, a_spread_frame_is_held_until_a_kick_at_its_departure)
     talker.kick_tx(late + nanoseconds{200'000});  // a late kick: both due, sent together
     EXPECT_EQ(sent(), size_t{2});
     EXPECT_EQ(talker.held_overflows(), uint64_t{0});
+
+    // A kicker that is not told the time sends everything held, whatever its departure: nothing waits on it.
+    RawTimePoint const later{wake + nanoseconds{250'000}};
+    talker.tell_wake_time(later);
+    send_both();
+    talker.kick_tx();
+    EXPECT_EQ(sent(), size_t{2});
 
     talker.set_tx_spreading(0);
     send_both();

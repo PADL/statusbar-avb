@@ -684,6 +684,11 @@ void TalkerStreams::kick_tx(RawTimePoint const now)
     }
 }
 
+void TalkerStreams::kick_tx()
+{
+    kick_tx(RawTimePoint::max());  // no time told: everything held is due
+}
+
 void TalkerStreams::send_held(uint16_t const avb_interface, StreamPort& port, uint64_t const now_ns)
 {
     // Every frame due by now: more than one after a late wake, sent back to back to catch up.

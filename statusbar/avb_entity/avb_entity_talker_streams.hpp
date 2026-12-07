@@ -343,6 +343,9 @@ struct TalkerStreams
     /// back to back to catch up: on that wake the spacing is lost, the limit of the hardware and the
     /// kicking thread's wake, never a frame sent before its departure.
     void kick_tx(RawTimePoint now);
+    /// The kick as it was before spreading, for a kicker that is not told the time: every held frame goes
+    /// now, whatever its departure, so that none waits on a host that kicks this way; then the wake-up.
+    void kick_tx();
 
     /// TX pcap forwarding (see TxPcapRecorder): the capture window closed and
     /// the file awaits the non-RT flush.
