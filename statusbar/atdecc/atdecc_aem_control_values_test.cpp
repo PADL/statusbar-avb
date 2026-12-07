@@ -158,4 +158,53 @@ TEST(aem_control_values, bode_plot_header_sizeof)
     EXPECT_EQ(sizeof(BodePlotPoint), 12U);
 }
 
+// IEEE 1722.1-2021 7.3.5.2.1: a linear control's value lies between its minimum and maximum, on its
+// step. Milan v1.3 5.3.12's IDENTIFY control (LINEAR_UINT8, 0 / 255 / step 255) takes 0 and 255 alone.
+TEST(aem_control_values, a_linear_value_is_within_its_range_and_on_its_step)
+{
+    using statusbar::atdecc::aem::linear_value_allowed;
+    std::array<uint8_t, 3> const identify{0, 255, 255};  // minimum, maximum, step
+    auto const u8 = [&identify](uint8_t const v) {
+        std::array<uint8_t, 1> const value{v};
+        return linear_value_allowed(CONTROL_LINEAR_UINT8, 1, identify, value);
+    };
+    EXPECT_TRUE(u8(0));
+    EXPECT_TRUE(u8(255));
+    EXPECT_FALSE(u8(7));
+    EXPECT_FALSE(u8(254));
+
+    // A signed 16-bit range of -20..20 in steps of 5.
+    std::array<uint8_t, 6> const gain{0xFF, 0xEC, 0x00, 0x14, 0x00, 0x05};
+    auto const i16 = [&gain](int16_t const v) {
+        std::array<uint8_t, 2> const value{static_cast<uint8_t>(static_cast<uint16_t>(v) >> 8U), static_cast<uint8_t>(v)};
+        return linear_value_allowed(CONTROL_LINEAR_INT16, 2, gain, value);
+    };
+    EXPECT_TRUE(i16(-20));
+    EXPECT_TRUE(i16(-5));
+    EXPECT_TRUE(i16(0));
+    EXPECT_TRUE(i16(20));
+    EXPECT_FALSE(i16(-25));  // below the minimum
+    EXPECT_FALSE(i16(25));   // above the maximum
+    EXPECT_FALSE(i16(3));    // off the step
+
+    // No step: any value in the range. No range (maximum not above minimum): nothing to check against.
+    std::array<uint8_t, 12> const level{0, 0, 0, 10, 0, 0, 0, 100, 0, 0, 0, 0};
+    std::array<uint8_t, 4> const in{0, 0, 0, 37};
+    std::array<uint8_t, 4> const over{0, 0, 0, 101};
+    EXPECT_TRUE(linear_value_allowed(CONTROL_LINEAR_UINT32, 4, level, in));
+    EXPECT_FALSE(linear_value_allowed(CONTROL_LINEAR_UINT32, 4, level, over));
+    std::array<uint8_t, 4> const under{0, 0, 0, 5};
+    EXPECT_FALSE(linear_value_allowed(CONTROL_LINEAR_UINT32, 4, level, under));
+    std::array<uint8_t, 3> const unranged{0, 0, 0};
+    std::array<uint8_t, 1> const any{200};
+    EXPECT_TRUE(linear_value_allowed(CONTROL_LINEAR_UINT8, 1, unranged, any));
+
+    // A FLOAT range of -1.0..1.0: its bounds, and just outside.
+    std::array<uint8_t, 12> const real{0xBF, 0x80, 0, 0, 0x3F, 0x80, 0, 0, 0, 0, 0, 0};
+    std::array<uint8_t, 4> const half{0x3F, 0x00, 0, 0};  // 0.5
+    std::array<uint8_t, 4> const two{0x40, 0x00, 0, 0};   // 2.0
+    EXPECT_TRUE(linear_value_allowed(CONTROL_LINEAR_FLOAT, 4, real, half));
+    EXPECT_FALSE(linear_value_allowed(CONTROL_LINEAR_FLOAT, 4, real, two));
+}
+
 TEST_MAIN(statusbar_atdecc, atdecc_aem_control_values_test)

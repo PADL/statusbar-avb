@@ -273,6 +273,20 @@ TEST(avb_entity_host_symbol, identify_control_value_set_get)
     EXPECT_EQ(handler.on_get_descriptor_value(AEM_COMMAND_GET_CONTROL, identify, {}, out), 1u);
     EXPECT_EQ(out[0], 0xFF);
 
+    // This blob's controls are their fixed part alone, with no value details to check a value against:
+    // any octet is taken. (A model that authors the range is held to it: tone_control's test.)
+    std::array<uint8_t, 1> const seven{7};
+    EXPECT_EQ(handler.on_set_descriptor_value(AEM_COMMAND_SET_CONTROL, identify, seven), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(handler.on_set_descriptor_value(AEM_COMMAND_SET_CONTROL, identify, on), AEM_STATUS_SUCCESS);
+
+    // A values_offset inside the descriptor's fixed part names no value details: the fixed part's own
+    // octets are never read as a minimum and a maximum (the mute control's would allow 0 to 26).
+    auto const mute_blob = storage->get_descriptor(0, DESCRIPTOR_CONTROL, 0);
+    EXPECT_TRUE(mute_blob.has_value());
+    auto const values_offset_at =
+        static_cast<size_t>(mute_blob->data() - blob.data()) + offsetof(statusbar::atdecc::aem::DescriptorControl, values_offset);
+    statusbar::span_store(statusbar::make_span(blob, {.start = values_offset_at, .length = 2}), statusbar::atdecc::doublet_t{0});
+
     // Kit phase 4: the generic CONTROL built-in accepts the (size-valid) mute
     // value and serves it back — a JSON-authored control no longer answers
     // NOT_IMPLEMENTED with zero per-entity code.

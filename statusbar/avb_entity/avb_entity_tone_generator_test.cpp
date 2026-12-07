@@ -642,6 +642,16 @@ TEST(tone_control, on_control_binds_by_symbol_and_can_veto)
     EXPECT_EQ(calls, 1);    // only the bound symbol fired
     EXPECT_EQ(seen, 0xFF);  // with the delivered payload
 
+    // Milan v1.3 5.3.12: the IDENTIFY control is LINEAR_UINT8 with minimum 0, maximum 255 and step 255, so it
+    // takes 0 and 255 alone. Another value is BAD_ARGUMENTS before any handler sees it, and nothing changes.
+    EXPECT_EQ(run_set_control(0, 7), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(run_set_control(0, 254), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(seen, 0xFF);
+    EXPECT_EQ(run_set_control(0, 0x00), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(seen, 0x00);
+
     // A vetoing handler propagates its status over the wire.
     entity.on_control("identify", [](std::span<uint8_t const>) -> uint8_t { return atdecc::AEM_STATUS_NOT_SUPPORTED; });
     EXPECT_EQ(run_set_control(0, 0x00), atdecc::AEM_STATUS_NOT_SUPPORTED);

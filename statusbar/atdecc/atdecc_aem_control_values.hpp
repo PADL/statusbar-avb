@@ -34,10 +34,12 @@
 #include "statusbar/atdecc/atdecc_aem_units.hpp"
 #include "statusbar/ieee/ieee.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 #include <type_traits>
 
@@ -287,6 +289,91 @@ struct LinearValueEntry
 [[nodiscard]] constexpr auto linear_entry_current_offset(size_t const element_size) noexcept -> size_t
 {
     return element_size * 4;
+}
+
+namespace detail {
+
+/// The first sizeof(T) octets of @p bytes as a T (decode_linear_field).
+template <typename T>
+[[nodiscard]] constexpr auto linear_field_at(std::span<uint8_t const> const bytes) noexcept -> T
+{
+    std::array<uint8_t, sizeof(T)> field{};
+    std::ranges::copy(bytes.first(sizeof(T)), field.begin());
+    return decode_linear_field<T>(field);
+}
+
+/// The first @p element_size octets of @p bytes (1, 2, 4 or 8) as an unsigned number.
+[[nodiscard]] constexpr auto linear_unsigned(std::span<uint8_t const> const bytes, size_t const element_size) noexcept -> uint64_t
+{
+    if (element_size == 1) {
+        return linear_field_at<uint8_t>(bytes);
+    }
+    if (element_size == 2) {
+        return linear_field_at<uint16_t>(bytes);
+    }
+    return element_size == 4 ? uint64_t{linear_field_at<uint32_t>(bytes)} : linear_field_at<uint64_t>(bytes);
+}
+
+/// A linear integer field of @p element_size octets as a key that orders as its values do: an unsigned
+/// one as it is, a signed one sign-extended with its sign bit turned over.
+[[nodiscard]] constexpr auto linear_order_key(
+    std::span<uint8_t const> const bytes, size_t const element_size, bool const is_signed) noexcept -> uint64_t
+{
+    uint64_t const raw = linear_unsigned(bytes, element_size);
+    if (!is_signed) {
+        return raw;
+    }
+    unsigned const shift = 64U - (8U * static_cast<unsigned>(element_size));
+    return static_cast<uint64_t>(static_cast<int64_t>(raw << shift) >> shift) ^ (uint64_t{1} << 63U);
+}
+
+/// Whether a FLOAT or DOUBLE @p value lies between the entry's minimum and maximum (a step of a real is not checked).
+template <typename T>
+[[nodiscard]] constexpr auto linear_real_allowed(
+    std::span<uint8_t const> const entry, std::span<uint8_t const> const value) noexcept -> bool
+{
+    T const lo = linear_field_at<T>(entry);
+    T const hi = linear_field_at<T>(entry.subspan(sizeof(T)));
+    T const v = linear_field_at<T>(value);
+    return !(lo < hi) || (v >= lo && v <= hi);
+}
+
+/// Whether an integer @p value of @p element_size octets lies between the entry's minimum and maximum, a
+/// whole number of its steps above the minimum; anything when the entry gives no range.
+[[nodiscard]] constexpr auto linear_integer_allowed(
+    size_t const element_size,
+    bool const is_signed,
+    std::span<uint8_t const> const entry,
+    std::span<uint8_t const> const value) noexcept -> bool
+{
+    uint64_t const lo = linear_order_key(entry, element_size, is_signed);
+    uint64_t const hi = linear_order_key(entry.subspan(element_size), element_size, is_signed);
+    uint64_t const v = linear_order_key(value, element_size, is_signed);
+    uint64_t const step = linear_unsigned(entry.subspan(2 * element_size), element_size);
+    return lo >= hi || (v >= lo && v <= hi && (step == 0 || (v - lo) % step == 0));
+}
+
+}  // namespace detail
+
+/// Whether @p value may be set on a linear control whose value_details entry is @p entry (minimum,
+/// maximum, step, ... of value type @p vt, one of CONTROL_LINEAR_*): between the minimum and the maximum
+/// and, for an integer type with a step, a whole number of steps above the minimum (IEEE 1722.1-2021
+/// 7.3.5.2.1). An entry that gives no range (its maximum not above its minimum) allows any value: the
+/// model said nothing to check against. @p entry holds at least three elements and @p value one.
+[[nodiscard]] constexpr auto linear_value_allowed(
+    uint16_t const vt,
+    size_t const element_size,
+    std::span<uint8_t const> const entry,
+    std::span<uint8_t const> const value) noexcept -> bool
+{
+    if (vt == CONTROL_LINEAR_FLOAT) {
+        return detail::linear_real_allowed<float>(entry, value);
+    }
+    if (vt == CONTROL_LINEAR_DOUBLE) {
+        return detail::linear_real_allowed<double>(entry, value);
+    }
+    bool const is_signed = (vt % 2U) == 0;  // INT8, INT16, INT32, INT64 are the even types
+    return detail::linear_integer_allowed(element_size, is_signed, entry, value);
 }
 
 static_assert(linear_entry_size(sizeof(uint8_t)) == sizeof(LinearValueEntry<uint8_t>));

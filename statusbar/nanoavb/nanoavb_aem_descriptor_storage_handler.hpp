@@ -1201,8 +1201,62 @@ class DescriptorStorageHandler : public AemEntityHandler
         return static_cast<size_t>(n.get()) * atdecc::aem::control_value_element_size(base);
     }
 
+    /// Whether each of @p value's elements is one the linear CONTROL at @p blob takes: within its
+    /// entry's minimum and maximum and on its step (atdecc::aem::linear_value_allowed; Milan v1.3 5.3.12's
+    /// IDENTIFY control takes 0 and 255 alone). A control of another value type, or whose descriptor
+    /// names no value details (a values_offset inside its fixed part) or ends before them, is not checked. @p value is of expected_control_value_size().
+    [[nodiscard]] static auto control_values_allowed(std::span<uint8_t const> blob, std::span<uint8_t const> value) noexcept -> bool
+    {
+        auto const base =
+            static_cast<uint16_t>(control_field(blob, CONTROL_VALUE_TYPE_FIELD) & atdecc::aem::CONTROL_VALUE_TYPE_MASK);
+        size_t const values_offset = control_field(blob, CONTROL_VALUES_OFFSET_FIELD);
+        bool const detailed = atdecc::aem::is_linear_value_type(base) && values_offset >= atdecc::aem::DescriptorControl::LENGTH;
+        size_t const elem = detailed ? atdecc::aem::control_value_element_size(base) : 0;
+        return elem == 0 || linear_values_allowed(base, elem, blob.subspan(std::min(values_offset, blob.size())), value);
+    }
+
+    /// The doublet at @p field of the CONTROL descriptor @p blob.
+    [[nodiscard]] static auto control_field(std::span<uint8_t const> blob, size_t const field) noexcept -> uint16_t
+    {
+        atdecc::doublet_t v{};
+        span_load(v, blob.subspan(field, 2));
+        return v.get();
+    }
+
+    /// control_values_allowed() over the entries @p details of a linear control of type @p base.
+    [[nodiscard]] static auto linear_values_allowed(
+        uint16_t const base,
+        size_t const elem,
+        std::span<uint8_t const> const details,
+        std::span<uint8_t const> const value) noexcept -> bool
+    {
+        size_t const item = atdecc::aem::linear_entry_size(elem);
+        for (size_t i = 0; (i + 1) * elem <= value.size() && (i + 1) * item <= details.size(); ++i) {
+            if (!atdecc::aem::linear_value_allowed(base, elem, details.subspan(i * item, item), value.subspan(i * elem, elem))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// Apply a SET_CONTROL current-values payload to the CONTROL at @p ref.
     [[nodiscard]] auto set_control(DescriptorRef ref, std::span<uint8_t const> value) -> uint8_t
+    {
+        if (auto const refused = control_value_refusal(ref, value); refused != atdecc::AEM_STATUS_SUCCESS) {
+            return refused;
+        }
+        if (on_control_changed_) {
+            if (auto const status = on_control_changed_(ref.descriptor_index, value); status != atdecc::AEM_STATUS_SUCCESS) {
+                return status;
+            }
+        }
+        return store_control_value(ref.descriptor_index, value);
+    }
+
+    /// Why @p value cannot be the current values of the CONTROL at @p ref (SUCCESS when it can): no
+    /// such control, the wrong size, more than the store holds, or a value outside the control's range
+    /// or off its step.
+    [[nodiscard]] auto control_value_refusal(DescriptorRef ref, std::span<uint8_t const> value) const -> uint8_t
     {
         auto const blob = storage_.get_descriptor(ref.configuration_index, ref.descriptor_type, ref.descriptor_index);
         if (!blob.has_value() || blob->size() < atdecc::aem::DescriptorControl::LENGTH) {
@@ -1214,15 +1268,14 @@ class DescriptorStorageHandler : public AemEntityHandler
         if (value.size() > MAX_CONTROL_VALUE_BYTES) {
             return atdecc::AEM_STATUS_NO_RESOURCES;
         }
+        return control_values_allowed(*blob, value) ? atdecc::AEM_STATUS_SUCCESS : atdecc::AEM_STATUS_BAD_ARGUMENTS;
+    }
 
-        if (on_control_changed_) {
-            if (auto const status = on_control_changed_(ref.descriptor_index, value); status != atdecc::AEM_STATUS_SUCCESS) {
-                return status;
-            }
-        }
-
+    /// Keep @p value as the current values of CONTROL @p descriptor_index.
+    [[nodiscard]] auto store_control_value(uint16_t const descriptor_index, std::span<uint8_t const> value) -> uint8_t
+    {
         auto* const state = find_or_push_state(
-            control_states_, by_index(ref.descriptor_index), ControlState{.descriptor_index = ref.descriptor_index, .value = {}});
+            control_states_, by_index(descriptor_index), ControlState{.descriptor_index = descriptor_index, .value = {}});
         if (state == nullptr) {
             return atdecc::AEM_STATUS_NO_RESOURCES;
         }
