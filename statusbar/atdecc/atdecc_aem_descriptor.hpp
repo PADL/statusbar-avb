@@ -1116,6 +1116,7 @@ inline void load_redundant_streams(DescriptorStream& d, std::span<uint8_t const>
     }
     auto d = detail::load_stream_head(wire);
     detail::load_stream_tail(d, wire, *formats);
+    detail::load_redundant_streams(d, wire);
     return d;
 }
 

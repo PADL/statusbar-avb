@@ -244,10 +244,23 @@ class NanoAvbAcmpTalker
     void wire_talker_tx_response();
     /// Tell on_probe about @p cmd when it is a CONNECT_TX_COMMAND for a stream this talker has.
     void report_probe(AcmpCommandResponse const& cmd, TimePoint event_time);
+    /// Hand @p cmd to the state machine.
+    void run(AcmpCommandResponse const& cmd, TalkerEvent event, TimePoint event_time);
+    /// True for a CONNECT_TX_COMMAND to a stream this talker has whose address is not ready.
+    [[nodiscard]] auto waits_for_address(AcmpCommandResponse const& cmd) const -> bool;
+    /// Hold @p cmd until @p now + ADDRESS_WAIT. A retry of a held command
+    /// takes its place, so the answer carries the newest sequence_id.
+    void hold(AcmpCommandResponse const& cmd, TimePoint now);
+    /// Answer @p held when its time has come; true when it was answered.
+    [[nodiscard]] auto answer_held(HeldConnect const& held, TimePoint now) -> bool;
+    /// The CONNECT_TX_RESPONSE refusing @p cmd for want of an address.
+    void answer_dest_mac_fail(AcmpCommandResponse const& cmd);
 
     AcmpTalkerCallbacks callbacks_;
     TalkerContext<> ctx_;
     AcmpTalkerStateMachine<> sm_;
+    AddressReadyFn address_ready_{};
+    statusbar::sg14::inplace_vector<HeldConnect, MAX_HELD_CONNECTS> held_{};
 };
 
 //
@@ -345,7 +358,7 @@ class NanoAvbAcmpListener
     static constexpr auto FAST_CONNECT_RETRY = std::chrono::seconds{2};
     /// One goal per listener stream: the 32 streams the ACMP listener context
     /// holds (atdecc::ListenerContext::MAX_STREAMS).
-    static constexpr size_t MAX_FAST_CONNECT_GOALS = 32;
+    static constexpr size_t MAX_FAST_CONNECT_GOALS = std::max<size_t>(32, statusbar::srp::MAX_ENTITY_STREAMS);
 
     /// Fast connect, the Fast Connect mode of IEEE 1722.1-2013 (IEEE
     /// 1722.1-2021 keeps its FAST_CONNECT flag only as a reserved bit, Table

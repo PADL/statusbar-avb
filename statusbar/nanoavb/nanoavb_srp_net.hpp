@@ -10,6 +10,7 @@
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/status/status.hpp"
 
@@ -18,6 +19,8 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <system_error>
+#include <utility>
 
 namespace statusbar::nanoavb {
 
@@ -25,6 +28,55 @@ using ieee::protocols::ETHERTYPE_MSRP;
 using ieee::protocols::ETHERTYPE_MVRP;
 using ieee::protocols::MSRP_MULTICAST_MAC;
 using ieee::protocols::MVRP_MULTICAST_MAC;
+
+//
+// The raw socket of the MVRP, MSRP and ATDECC handlers
+//
+
+/// A handler's raw socket, which a test may stand in for. With a send tap set
+/// a frame goes to the tap and not to the socket, and the handler counts as
+/// open: what it sends can be read with no network, for an interface that
+/// does not exist.
+class TappableRawnetContext
+{
+  public:
+    /// Takes a frame in place of the socket: true when it was "sent".
+    using SendTapFn = statusbar::sg14::inplace_function<bool(ieee::Eui48 const& dest, std::span<uint8_t const> payload), 32>;
+
+    template <typename... Args>
+    auto open(Args&&... args)
+    {
+        return raw_.open(std::forward<Args>(args)...);
+    }
+
+    template <typename... Args>
+    auto recv(Args&&... args)
+    {
+        return raw_.recv(std::forward<Args>(args)...);
+    }
+
+    [[nodiscard]] auto send(ieee::Eui48 const* const dest, std::span<uint8_t const> const payload) -> StatusValue<ssize_t>
+    {
+        if (!tap_) {
+            return raw_.send(dest, payload);
+        }
+        return tap_(*dest, payload) ? StatusValue<ssize_t>{static_cast<ssize_t>(payload.size())}
+                                    : StatusValue<ssize_t>{failure(std::errc::io_error)};
+    }
+
+    [[nodiscard]] auto set_subtype_filter(std::span<uint8_t const> const subtypes) const noexcept -> Status
+    {
+        return raw_.set_subtype_filter(subtypes);
+    }
+
+    [[nodiscard]] auto valid() const noexcept -> bool { return raw_.valid() || static_cast<bool>(tap_); }
+    [[nodiscard]] auto fd() const noexcept -> int { return raw_.fd(); }
+    void set_send_tap(SendTapFn tap) noexcept { tap_ = std::move(tap); }
+
+  private:
+    net::RawnetContext raw_{};
+    SendTapFn tap_{};
+};
 
 //
 // SRP Network Handlers
@@ -63,6 +115,9 @@ class SrpNetHandlerT : public net::Pollable
     /// Whether the socket opened.
     [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
 
+    /// A test's stand-in for the socket (TappableRawnetContext).
+    void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
+
     /// Send a frame to @p dest_mac.
     [[nodiscard]] auto send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>
     {
@@ -90,7 +145,7 @@ class SrpNetHandlerT : public net::Pollable
     [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
 
   private:
-    net::RawnetContext context_{};
+    TappableRawnetContext context_{};
     Handler& handler_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     std::array<uint8_t, 2048> payload_buf_{};
 };
