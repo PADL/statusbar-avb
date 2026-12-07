@@ -6118,6 +6118,200 @@ TEST(nanoavb_entity_mvu_mcr, the_user_priority_follows_the_default_until_a_contr
     EXPECT_EQ(info.user_mcr_prio.get(), 100);
 }
 
+//
+// Two AVB interfaces - Milan v1.3 8.3.2.5, 8.3.2.3.5
+//
+
+namespace {
+
+/// What was sent, and out of which AVB interface (the handler's sending_interface() at the send).
+struct RoutedSend
+{
+    uint16_t avb_interface{0};
+    Eui48 dest{};
+    std::vector<uint8_t> bytes;
+};
+
+void capture_routed(AemCommandHandler& handler, std::vector<RoutedSend>& sends)
+{
+    handler.set_send_response([&handler, &sends](Eui48 const& dest, std::span<uint8_t const> pdu) {
+        sends.push_back({handler.sending_interface(), dest, std::vector<uint8_t>(pdu.begin(), pdu.end())});
+        return true;
+    });
+}
+
+/// @p command from @p controller at @p mac, arrived on AVB interface @p avb_interface.
+void command_on(
+    AemCommandHandler& handler,
+    uint16_t const avb_interface,
+    Eui64 const& controller,
+    Eui48 const& mac,
+    uint16_t const command,
+    std::span<uint8_t const> body = {},
+    uint16_t const sequence = 1)
+{
+    AemDu cmd{};
+    cmd.init_command(command, static_cast<uint16_t>(AemDu::AEM_DATA_LENGTH + body.size()));
+    cmd.target_entity_id = kEntity;
+    cmd.controller_entity_id = controller;
+    cmd.sequence_id = statusbar::ieee::doublet_t{sequence};
+    std::vector<uint8_t> packet(AemDu::LENGTH + body.size());
+    span_copy(std::span<uint8_t>{packet}.first(AemDu::LENGTH), make_const_span(cmd));
+    std::copy(body.begin(), body.end(), packet.begin() + static_cast<std::ptrdiff_t>(AemDu::LENGTH));
+    (void)handler.process_packet(mac, packet, kEntity, avb_interface);
+}
+
+auto interfaces_of(std::vector<RoutedSend> const& sends) -> std::vector<uint16_t>
+{
+    std::vector<uint16_t> interfaces;
+    for (auto const& s : sends) {
+        interfaces.push_back(s.avb_interface);
+    }
+    return interfaces;
+}
+
+}  // namespace
+
+// A response leaves by the interface its command came in on; a registration is the interface's it was made on, and
+// what goes to it leaves by that interface; a deregistration takes that interface's alone.
+TEST(nanoavb_entity_two_interfaces, responses_and_notifications_leave_by_their_controllers_interface)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    std::vector<RoutedSend> sends;
+    capture_routed(handler, sends);
+    command_on(handler, 1, kControllerA, kMacA, AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION);
+    command_on(handler, 0, kControllerA, kMacA, AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION);
+    EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{1, 0}));
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{2});
+    EXPECT_EQ(handler.sending_interface(), 0);
+
+    sends.clear();
+    EXPECT_EQ(handler.apply_local_descriptor_value(AEM_COMMAND_SET_CONTROL, kSetControl0), AEM_STATUS_SUCCESS);
+    EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{1, 0}));
+
+    command_on(handler, 0, kControllerA, kMacA, AEM_COMMAND_DEREGISTER_UNSOLICITED_NOTIFICATION);
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{1});
+    sends.clear();
+    EXPECT_EQ(handler.apply_local_descriptor_value(AEM_COMMAND_SET_CONTROL, kSetControl0), AEM_STATUS_SUCCESS);
+    EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{1}));
+}
+
+// Milan v1.3 5.4.5.3: an MVU notification goes to each registration out of its interface too.
+TEST(nanoavb_entity_two_interfaces, an_mvu_notification_leaves_by_the_registrations_interface)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    handler.set_milan_info(kMilanInfo);
+    std::vector<RoutedSend> sends;
+    capture_routed(handler, sends);
+    command_on(handler, 1, kControllerA, kMacA, AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION);
+    sends.clear();
+    std::array<uint8_t, MvuGetStreamInputInfoExResponse::LENGTH> const body{};
+    handler.emit_mvu_unsolicited(MVU_COMMAND_GET_STREAM_INPUT_INFO_EX, body);
+    EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{1}));
+}
+
+// The controller monitor's CONTROLLER_AVAILABLE, and the DEREGISTER it sends when that goes unanswered, leave by the
+// registration's interface.
+TEST(nanoavb_entity_two_interfaces, the_controller_monitor_asks_out_of_the_registrations_interface)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    handler.set_profile(AemCommandHandler::Profile::milan13);
+    std::vector<RoutedSend> sends;
+    capture_routed(handler, sends);
+    handler.set_event_time(sm::TimePoint{});
+    command_on(handler, 1, kControllerA, kMacA, AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION);
+    sends.clear();
+    auto now = sm::TimePoint{};
+    for (int i = 0; i < 70 + 2; ++i) {  // past the monitor period, then the CONTROLLER_AVAILABLE and its retry
+        now += std::chrono::seconds{1};
+        handler.tick(now);
+    }
+    EXPECT_FALSE(sends.empty());
+    EXPECT_EQ(handler.unsolicited_registration_count(), size_t{0});
+    for (auto const& s : sends) {
+        EXPECT_EQ(s.avb_interface, 1);
+    }
+}
+
+// The acquirer hears unsolicited notifications out of the interface it acquired on; a contender waiting on the owner's
+// answer is answered out of its own.
+TEST(nanoavb_entity_two_interfaces, the_acquirer_and_a_contender_are_answered_out_of_their_interfaces)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    std::vector<RoutedSend> sends;
+    capture_routed(handler, sends);
+    auto const now = sm::TimePoint{};
+    handler.set_event_time(now);
+    std::array<uint8_t, AemAcquireEntityPayload::LENGTH> const acquire{};
+    command_on(handler, 1, kControllerA, kMacA, AEM_COMMAND_ACQUIRE_ENTITY, acquire, 1);
+    EXPECT_TRUE(handler.acquiring_controller() == kControllerA);
+    sends.clear();
+    EXPECT_EQ(handler.apply_local_descriptor_value(AEM_COMMAND_SET_CONTROL, kSetControl0), AEM_STATUS_SUCCESS);
+    EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{1}));
+
+    sends.clear();
+    command_on(handler, 0, kControllerB, kMacB, AEM_COMMAND_ACQUIRE_ENTITY, acquire, 2);  // asks the owner, waits
+    EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{1, 0}));                   // CONTROLLER_AVAILABLE, IN_PROGRESS
+    sends.clear();
+    handler.tick(now + std::chrono::milliseconds(AEM_TIMEOUT_MS));  // the owner is silent: B takes it
+    EXPECT_TRUE(handler.acquiring_controller() == kControllerB);
+    EXPECT_FALSE(sends.empty());
+    EXPECT_EQ(sends.empty() ? 99 : sends.front().avb_interface, 0);
+}
+
+// The same with the contender on interface 1: asked out of the owner's, answered out of its own.
+TEST(nanoavb_entity_two_interfaces, a_contender_on_the_other_interface_is_answered_out_of_it)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    std::vector<RoutedSend> sends;
+    capture_routed(handler, sends);
+    auto const now = sm::TimePoint{};
+    handler.set_event_time(now);
+    std::array<uint8_t, AemAcquireEntityPayload::LENGTH> const acquire{};
+    command_on(handler, 0, kControllerA, kMacA, AEM_COMMAND_ACQUIRE_ENTITY, acquire, 1);
+    sends.clear();
+    command_on(handler, 1, kControllerB, kMacB, AEM_COMMAND_ACQUIRE_ENTITY, acquire, 2);
+    EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{0, 1}));  // CONTROLLER_AVAILABLE, IN_PROGRESS
+    sends.clear();
+    handler.tick(now + std::chrono::milliseconds(AEM_TIMEOUT_MS));
+    EXPECT_TRUE(handler.acquiring_controller() == kControllerB);
+    EXPECT_FALSE(sends.empty());
+    EXPECT_EQ(sends.empty() ? 99 : sends.front().avb_interface, 1);  // the grant
+    sends.clear();
+    EXPECT_EQ(handler.apply_local_descriptor_value(AEM_COMMAND_SET_CONTROL, kSetControl0), AEM_STATUS_SUCCESS);
+    EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{1}));  // the new acquirer's notification
+}
+
+// IEEE 1722.1-2021 7.5.1: an identification notification goes to the identification multicast address, out of
+// each interface, as one notification.
+TEST(nanoavb_entity_two_interfaces, an_identification_notification_goes_out_of_each_interface)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    handler.set_identify_control_index(3);
+    handler.set_avb_interface_count(2);
+    std::vector<RoutedSend> sends;
+    capture_routed(handler, sends);
+    EXPECT_TRUE(handler.notify_identification());
+    EXPECT_TRUE((interfaces_of(sends) == std::vector<uint16_t>{0, 1}));
+    if (sends.size() == 2) {
+        EXPECT_EQ(sends[0].dest, atdecc::ATDECC_IDENTIFY_MULTICAST_MAC);
+        EXPECT_EQ(sends[1].dest, atdecc::ATDECC_IDENTIFY_MULTICAST_MAC);
+        EXPECT_TRUE(sends[0].bytes == sends[1].bytes);  // one notification, one sequence id
+    }
+}
+
 namespace {
 
 /// A two-output presentation offset store for SET_STREAM_INFO, as the kit keeps it.

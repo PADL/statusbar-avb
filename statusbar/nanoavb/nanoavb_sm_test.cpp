@@ -121,7 +121,10 @@ TEST(nanoavb_supervisor_sm, gptp_lost_then_relock_is_dynamic)
     EXPECT_EQ(stop_count, 0);
 }
 
-TEST(nanoavb_supervisor_sm, timeout_in_init_reports_and_keeps_waiting)
+// Milan v1.3 5.6.3, Table 5.56: an interface leaves ADP on LINK_DOWN and SHUTDOWN alone. The gPTP-lock
+// watchdog is neither: it is reported, each time it expires, and the interface waits in Init with its
+// protocols running until gPTP locks.
+TEST(nanoavb_supervisor_sm, timeout_in_init_is_reported_and_stops_nothing)
 {
     sm_test::Observed<supervisor::Def, supervisor::table> machine;
     supervisor::Context ctx;
@@ -141,20 +144,24 @@ TEST(nanoavb_supervisor_sm, timeout_in_init_reports_and_keeps_waiting)
     machine.handle_event(ctx, supervisor::Def::Event::LinkUp, TimePoint{});
     EXPECT_EQ(machine.current_state(), supervisor::Def::State::Init);
 
-    stop_all_called = false;  // the Down entry hook fired it on the initial UCT
-
-    // Timeout in Init: reported, nothing stopped (ADP keeps advertising),
-    // still waiting for the lock.
+    // The watchdog expires, twice: still in Init, nothing stopped, nothing started again.
     machine.handle_event(ctx, supervisor::Def::Event::Timeout, TimePoint{});
-
-    EXPECT_EQ(machine.current_state(), supervisor::Def::State::Init);
-    EXPECT_TRUE(timeout_gptp_called);
-    EXPECT_FALSE(stop_all_called);
     EXPECT_EQ(machine.last_action, "timeout_gptp");
+    machine.handle_event(ctx, supervisor::Def::Event::Timeout, TimePoint{});
+    EXPECT_EQ(machine.current_state(), supervisor::Def::State::Init);
+    EXPECT_EQ(timeouts_reported, 2);
+    EXPECT_EQ(stops, 0);
+    EXPECT_EQ(starts, 1);
 
-    // A lock after the timeout still makes the entity ready.
+    // gPTP locks late: Ready, as from any Init.
     machine.handle_event(ctx, supervisor::Def::Event::GptpLocked, TimePoint{});
     EXPECT_EQ(machine.current_state(), supervisor::Def::State::Ready);
+    EXPECT_TRUE(ready);
+
+    // The watchdog is of Init alone: in Ready it is nothing.
+    machine.handle_event(ctx, supervisor::Def::Event::Timeout, TimePoint{});
+    EXPECT_EQ(machine.current_state(), supervisor::Def::State::Ready);
+    EXPECT_EQ(timeouts_reported, 2);
 }
 
 TEST(nanoavb_supervisor_sm, link_down_from_any_state_to_down)
@@ -194,7 +201,7 @@ TEST(nanoavb_supervisor_sm, null_callbacks_no_crash)
     machine.handle_event(ctx, supervisor::Def::Event::LinkUp, TimePoint{});
     EXPECT_EQ(machine.current_state(), supervisor::Def::State::Init);
 
-    // Timeout in Init stays in Init (calls timeout_gptp, null)
+    // Timeout in Init stays in Init (calls timeout_gptp with null callback)
     machine.handle_event(ctx, supervisor::Def::Event::Timeout, TimePoint{});
     EXPECT_EQ(machine.current_state(), supervisor::Def::State::Init);
 }
