@@ -265,12 +265,34 @@ class StreamPort
         return ordered_launch_time(phc_ns, read_phc().now_ns);
     }
     /// The frame last given a launch time was never committed (no slot, or the ring refused it):
-    /// its time holds back no later frame. Media thread, before the next launch_time(); safe to
-    /// call twice.
-    void withdraw_launch_time() noexcept { launch_order_.withdraw(); }
+    /// its time holds back no later frame and is not checked at the kick. Media thread, before the
+    /// next launch_time(); safe to call twice.
+    void withdraw_launch_time() noexcept
+    {
+        launch_order_.withdraw();
+        kick_check_.withdraw();
+    }
 
     /// The launch-time ordering's counters (clamps, steps, late frames). Any thread.
     [[nodiscard]] auto launch_order() const noexcept -> net::LaunchOrder const& { return launch_order_; }
+    /// The frames committed before their launch time but kicked after it, which leave untimed. Any thread.
+    [[nodiscard]] auto kick_check() const noexcept -> net::LaunchKickCheck const& { return kick_check_; }
+
+    /// The TX kick (net::AnyEthernetPort::tx_flush). After a kick that handed over timed frames,
+    /// the PHC is read once and each frame kicked after its launch time counts in kick_check(); a
+    /// refused kick's frames wait for the next, a busy-polled zero-copy queue's are forgotten (its
+    /// NAPI thread sends them). Media thread, under the guard. Errors: the kick's.
+    [[nodiscard]] auto tx_flush() -> Status
+    {
+        uint64_t const kicks = kicks_made();
+        auto flushed = port_.tx_flush();
+        check_kick(kicks_made() != kicks);
+        return flushed;
+    }
+    /// The frames committed since the last kick were kicked by another thread
+    /// (TalkerStreams::set_external_kick): there is no kick here to check them at, so they are
+    /// forgotten. Media thread.
+    void kicked_elsewhere() noexcept { kick_check_.forget(); }
 
   private:
     /// The PHC's time now and how far it is ahead of CLOCK_MONOTONIC_RAW: what turns a departure
@@ -298,10 +320,33 @@ class StreamPort
         bool const known = raw_ns != 0 && phc.ahead_of_raw_ns && raw_ns + *phc.ahead_of_raw_ns > 0;
         return known ? static_cast<uint64_t>(raw_ns + *phc.ahead_of_raw_ns) : 0;
     }
-    /// The launch time of a frame wanted at @p wanted_ns, the PHC reading @p now_ns.
+    /// The launch time of a frame wanted at @p wanted_ns, the PHC reading @p now_ns, held for the kick check.
     [[nodiscard]] auto ordered_launch_time(uint64_t const wanted_ns, uint64_t const now_ns) noexcept -> int64_t
     {
-        return static_cast<int64_t>(launch_order_.next(wanted_ns, now_ns));
+        uint64_t const given = launch_order_.next(wanted_ns, now_ns);
+        kick_check_.record(given, wanted_ns, now_ns);
+        return static_cast<int64_t>(given);
+    }
+    /// Kicks that handed the frames over: the xdp socket's accepted kicks, a test port's flushes.
+    [[nodiscard]] auto kicks_made() const noexcept -> uint64_t
+    {
+        if (auto const* const xdp_socket = xdp(); xdp_socket != nullptr) {
+            return xdp_socket->stats().tx_kicks();
+        }
+        auto const* const test = port_.as<net::TestPortContext>();
+        return test != nullptr ? test->tx_flushes() : 0;
+    }
+    /// tx_flush()'s check, @p kicked when the kick handed the frames over.
+    void check_kick(bool const kicked) noexcept
+    {
+        if (auto const* const xdp_socket = xdp();
+            xdp_socket != nullptr && xdp_socket->zero_copy() && xdp_socket->napi_busy_poll()) {
+            kick_check_.forget();
+            return;
+        }
+        if (kicked && kick_check_.holding()) {
+            kick_check_.kicked(read_phc().now_ns);
+        }
     }
 
     /// open(), and once more untimed when a timed open is refused, the refusal kept; a backend that
@@ -326,6 +371,7 @@ class StreamPort
         test_launch_time_ = opened && test_launch_time;
         serialize_ = opened && !port_.tx_rx_independent();
         generation_ += opened ? 1U : 0U;
+        kick_check_.forget();
     }
     /// @p config on @p backend.
     [[nodiscard]] static auto config_for_backend(StreamPortConfig config, std::string_view const backend) noexcept
@@ -345,6 +391,7 @@ class StreamPort
     std::error_code launch_time_error_{};  ///< open_resolved()'s
     net::ClockFn phc_{};
     net::LaunchOrder launch_order_{};           ///< media thread; its counters any thread
+    net::LaunchKickCheck kick_check_{};         ///< media thread; its counters any thread
     std::optional<int64_t> ahead_of_raw_ns_{};  ///< read_phc()'s last offset; media thread
 };
 

@@ -166,6 +166,97 @@ TEST(stream_port, a_stalled_phc_holds_frames_in_order)
     EXPECT_EQ(port.launch_order().clamped(), uint64_t{1});
 }
 
+namespace {
+
+/// The sending PHC's time in the kick tests: well past zero.
+constexpr uint64_t KICK_T = 5'000'000'000;
+
+/// Start a frame on @p port timed for @p wanted_ns and commit it: whether the port accepted it, the
+/// time withdrawn when not, as TalkerStreams does.
+auto commit_timed(StreamPort& port, uint64_t const wanted_ns) -> bool
+{
+    auto const slot = port.port().tx_start(port.launch_time_on_phc(wanted_ns));
+    if (!slot) {
+        port.withdraw_launch_time();
+        return false;
+    }
+    bool const committed = port.port().tx_commit(slot->handle, 60).has_value();
+    if (!committed) {
+        port.withdraw_launch_time();
+    }
+    return committed;
+}
+
+}  // namespace
+
+// A frame committed before its launch time but kicked after it counts late at the kick, the PHC read
+// once after it; the frame on the wire keeps the time it was given. Nothing held: no read.
+TEST(stream_port, a_frame_kicked_after_its_launch_time_counts_late)
+{
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 4}}, /*launch_time=*/true).has_value());
+    int64_t phc = KICK_T;
+    int reads = 0;
+    port.set_phc_clock([&phc, &reads] {
+        ++reads;
+        return phc;
+    });
+    EXPECT_TRUE(commit_timed(port, KICK_T + 50'000));
+    EXPECT_TRUE(commit_timed(port, KICK_T + 200'000));
+    phc = KICK_T + 60'000;
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_EQ(reads, 3);  // one a commit, one after the kick
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});
+    EXPECT_EQ(port.kick_check().max_kicked_late_ns(), uint64_t{10'000});
+    EXPECT_EQ(port.launch_order().launched_late(), uint64_t{0});
+    auto const first = port.test_port()->pop_tx();
+    EXPECT_TRUE(first.has_value() && first->launch_time_ns == int64_t{KICK_T + 50'000});
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_EQ(reads, 3);
+}
+
+// A frame the ring refused is withdrawn: the next frame is not held at its time, and only the
+// committed frames are checked at the kick.
+TEST(stream_port, a_refused_frame_is_withdrawn_from_the_order_and_the_kick_check)
+{
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 4}}, /*launch_time=*/true).has_value());
+    int64_t phc = KICK_T;
+    port.set_phc_clock([&phc] { return phc; });
+    auto* const wire = port.test_port();
+    EXPECT_TRUE(commit_timed(port, KICK_T + 50'000));
+    wire->refuse_commits(true);
+    EXPECT_FALSE(commit_timed(port, KICK_T + 500'000));
+    wire->refuse_commits(false);
+    EXPECT_TRUE(commit_timed(port, KICK_T + 100'000));
+    (void)wire->pop_tx();
+    auto const after = wire->pop_tx();
+    EXPECT_TRUE(after.has_value() && after->launch_time_ns == int64_t{KICK_T + 100'000});
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
+    phc = KICK_T + 600'000;
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{2});
+}
+
+// Frames another thread kicks are forgotten unchecked; the next kick here checks its own.
+TEST(stream_port, frames_kicked_elsewhere_are_forgotten)
+{
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 4}}, /*launch_time=*/true).has_value());
+    int64_t phc = KICK_T;
+    port.set_phc_clock([&phc] { return phc; });
+    EXPECT_TRUE(commit_timed(port, KICK_T + 50'000));
+    port.kicked_elsewhere();
+    phc = KICK_T + 600'000;
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{0});
+    phc = KICK_T + 700'000;
+    EXPECT_TRUE(commit_timed(port, KICK_T + 750'000));
+    phc = KICK_T + 800'000;
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});
+}
+
 TEST(stream_port, a_closed_port_is_not_serialised_and_its_guard_is_free)
 {
     StreamPort port;

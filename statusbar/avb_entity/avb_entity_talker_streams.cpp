@@ -659,8 +659,10 @@ void TalkerStreams::flush_tx()
             continue;
         }
         StreamPort::Guard const guard{*port};
-        if (!external_kick_) {
-            (void)port->port().tx_flush();
+        if (external_kick_) {
+            port->kicked_elsewhere();  // the kicker sends them: no kick here to check
+        } else {
+            (void)port->tx_flush();
         }
         (void)port->port().end_cycle();
     }
