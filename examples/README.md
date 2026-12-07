@@ -151,7 +151,8 @@ do.
 
 What a model does not decide is not authored. The entity adds
 VENDOR_UNIQUE_SUPPORTED and AEM_INTERFACE_INDEX_VALID to its
-entity_capabilities when it runs as a Milan device (`entity.milan`), and
+entity_capabilities when it runs as a Milan device (`entity.milan`, or
+`atdecc.profile = "milan13"`), and
 sends the 2021 descriptor lengths under the Milan profile; see
 `../docs/ENTITY_CONSTRUCTION_KIT.md`. The same blobs serve a plain
 IEEE 1722.1 entity unchanged.

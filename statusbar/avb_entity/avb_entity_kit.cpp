@@ -2838,7 +2838,7 @@ constexpr uint32_t MILAN_ENTITY_CAPABILITIES =
 
 void AvbEntityKit::advertise_milan_capabilities()
 {
-    // Both are what this entity does because it was built as a Milan one,
+    // Both are what this entity does because it runs as a Milan device,
     // whatever its model authors, so they are added here: to the ENTITY
     // descriptor it serves, and to the copy of it that ADP advertises from.
     storage_handler_.add_entity_capabilities(MILAN_ENTITY_CAPABILITIES);
@@ -2849,9 +2849,14 @@ void AvbEntityKit::advertise_milan_capabilities()
     adp.notify_entity_changed();
 }
 
+auto AvbEntityKit::milan_device() const noexcept -> bool
+{
+    return config_.milan || milan_profile();
+}
+
 void AvbEntityKit::install_milan_info()
 {
-    if (!config_.milan) {
+    if (!milan_device()) {
         host_.components().aem_handler.set_milan_info(std::nullopt);
         return;
     }

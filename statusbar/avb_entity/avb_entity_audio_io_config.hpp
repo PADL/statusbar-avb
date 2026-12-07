@@ -292,8 +292,10 @@ struct AvbEntityAudioIOConfig
     /// three fields below; under the Milan profile BIND_STREAM,
     /// UNBIND_STREAM and GET_STREAM_INPUT_INFO_EX (5.4.4.6 to 5.4.4.8); the
     /// others NOT_IMPLEMENTED. An empty atdecc_profile then means "milan13".
-    /// Off, the entity is a plain 1722.1 entity and lets every MVU command
-    /// pass unanswered (5.4.4.1, Note).
+    /// Off, and not held to "milan13" by atdecc_profile either, the entity is
+    /// a plain 1722.1 entity and lets every MVU command pass unanswered
+    /// (5.4.4.1, Note). An atdecc_profile of "milan13" makes any model a Milan
+    /// device, as if this were set.
     bool milan{false};
     /// GET_MILAN_INFO features_flags, Table 5.17
     /// (TALKER_DYNAMIC_MAPPINGS_WHILE_RUNNING 2, TALKER_SIGNAL_PRESENCE 8).

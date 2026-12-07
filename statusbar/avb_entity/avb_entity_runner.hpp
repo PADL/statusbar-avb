@@ -169,7 +169,8 @@ inline void add_atdecc_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCon
         "atdecc.profile",
         "Where IEEE 1722.1-2021 and Milan v1.3 differ: 'classic' reads 1722.1 as written (every SET answered SUCCESS "
         "is notified, 7.5.2); 'milan13' applies Milan v1.3 (a SET to the value already in force is not notified, "
-        "5.4.5.3). Default empty: the model decides, milan13 when entity.milan is set, classic otherwise.",
+        "5.4.5.3), and makes the entity a Milan device that answers the MVU commands, whatever entity.milan says. "
+        "Default empty: the model decides, milan13 when entity.milan is set, classic otherwise.",
         entity.atdecc_profile,
         [&entity](auto v) { entity.atdecc_profile = std::string{v}; });
 }
@@ -213,7 +214,7 @@ inline void add_milan_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConf
         "entity.milan",
         "The model is a Milan PAAD-AE: answer GET_MILAN_INFO (Milan v1.3 5.4.4.1) and the other MVU commands, and "
         "take milan13 as the profile unless atdecc.profile says otherwise. Default off: a plain 1722.1 entity, which "
-        "leaves every MVU command unanswered.",
+        "leaves every MVU command unanswered, unless atdecc.profile is milan13.",
         entity.milan,
         [&entity](auto v) { entity.milan = v; });
     specs.add<uint32_t>(

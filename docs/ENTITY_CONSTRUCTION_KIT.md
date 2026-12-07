@@ -113,7 +113,7 @@ Everything not listed here is the same under both.
 | START_STREAMING and STOP_STREAMING on a stream input | the input takes or discards its frames (7.4.35, 7.4.36); the state is not saved | the started/stopped state of the input's sink (5.3.8.7), saved with its binding and also set by a bind's STREAMING_WAIT; no effect on an input that is not bound. A stopped input discards its frames and keeps its reservation |
 | START_STREAMING and STOP_STREAMING on a stream output | the talker's stream is stopped and started; GET_STREAM_INFO reports STREAMING_WAIT (7.4.35, 7.4.36, Table 7-145) | NOT_SUPPORTED, nothing changed: an output cannot be stopped (5.4.2.19, 5.4.2.20, 5.3.7.3) |
 | GET_STREAM_INFO response (`AemCommandHandler::stream_info_length`) | IEEE 1722.1-2013's 48 octets, which older controllers expect | IEEE 1722.1-2021's 84 (7.4.15.1, 5.4.2.10): the IP fields after the 48 are zero, the streams being AVTP over Ethernet |
-| BIND_STREAM, UNBIND_STREAM and GET_STREAM_INPUT_INFO_EX, on a Milan model (`entity.milan`) | NOT_IMPLEMENTED, and MVU_BINDING clear in GET_MILAN_INFO | answered by the stream inputs' sinks (5.4.4.6 to 5.4.4.8), a bind from a controller the lock shuts out ENTITY_LOCKED; MVU_BINDING set |
+| BIND_STREAM, UNBIND_STREAM and GET_STREAM_INPUT_INFO_EX, on a Milan device (`entity.milan`, or the Milan profile) | NOT_IMPLEMENTED, and MVU_BINDING clear in GET_MILAN_INFO | answered by the stream inputs' sinks (5.4.4.6 to 5.4.4.8), a bind from a controller the lock shuts out ENTITY_LOCKED; MVU_BINDING set |
 | When a talker stream is put on the wire (`stream.gate_talker_on_listener`) | an ACMP connection, the stream started and MSRP Listener Ready, held five seconds past the withdrawal of its Listener Ready | the stream started and MSRP Listener Ready, with no grace: a Milan talker has no connections (5.5.4.1) and hears of no disconnect |
 | Which Talker attribute a stream input's Listener declaration follows | any of the stream's StreamID (IEEE 802.1Q 35.1.2.2) | the one on the destination address and VLAN the talker's PROBE_TX_RESPONSE gave (5.3.8.5) |
 | `listener.bindings` | each successful connect is remembered and made again after a restart, the listener as its own controller (file form v1). Empty, they go to `listener-bindings` in the entity's state directory (below); with no state directory either, nothing is remembered | the binding parameters of 5.3.8.3, written at every bind and unbind before the controller is answered, and each saved sink starts in PRB_W_AVAIL (file form v2; either form is read). Empty, they go to `listener-bindings` in the entity's state directory (below); with no state directory either, they last as long as the process |
@@ -938,7 +938,13 @@ answers protocol_version 1, `milan.features_flags` (Table 5.17; 0 by
 default), `milan.certification_version` ("0.0.0.0" by default: none
 passed) and `milan.specification_version` ("1.3.0.0").
 
-Because it answers them, a Milan model also says so: the kit sets
+The Milan profile makes any model a Milan device as well:
+`atdecc.profile = "milan13"` on a model without `entity.milan` answers the
+same commands. Milan connection management is found by GET_MILAN_INFO and
+run by BIND_STREAM, so an entity that ran it and answered neither could
+not be used by any controller (`AvbEntityKit::milan_device`).
+
+Because it answers them, a Milan device also says so: the kit sets
 VENDOR_UNIQUE_SUPPORTED and AEM_INTERFACE_INDEX_VALID in the
 entity_capabilities of the ENTITY descriptor it serves and of the ADPDU it
 advertises (5.3.3.1, 5.6.2), on top of what the model authors. A model
@@ -988,8 +994,8 @@ force.
 
 Every other MVU command answers NOT_IMPLEMENTED with its data given back.
 
-Without `entity.milan` the entity is a plain 1722.1 entity and lets every
-MVU command pass unanswered, as 5.4.4.1 recommends of a Configuration
+Without `entity.milan`, and not under the Milan profile, the entity is a
+plain 1722.1 entity and lets every MVU command pass unanswered, as 5.4.4.1 recommends of a Configuration
 that is not Milan. The wire structs are in `atdecc_aecp_mvu.hpp`:
 `atdecc::AecpMvuDu`, `MvuGetMilanInfoResponse`, `MvuSystemUniqueIdPayload`,
 `MvuGetMediaClockReferenceInfoCommand`, `MvuMediaClockReferenceInfoPayload`,

@@ -625,7 +625,8 @@ TEST(avb_entity_kit_profile, a_milan_entity_says_vendor_unique_and_interface_ind
 {
     // Milan v1.3 5.3.3.1 (ENTITY descriptor) and 5.6.2 (ADPDU): both bits are
     // 1. The model authors neither: they follow the entity answering MVU,
-    // which a Milan model does under either profile and a plain one never.
+    // which a Milan model does under either profile and a plain one under
+    // the Milan profile alone.
     using namespace atdecc::entity_capabilities;
     uint32_t const milan_bits = VENDOR_UNIQUE_SUPPORTED | AEM_INTERFACE_INDEX_VALID;
     // What the tone model has: its three flags, and the IDENTIFY control its generator names.
@@ -643,9 +644,10 @@ TEST(avb_entity_kit_profile, a_milan_entity_says_vendor_unique_and_interface_ind
     EXPECT_EQ(pinned.entity_capabilities(), authored | milan_bits);
     EXPECT_EQ(advertised_capabilities(pinned), authored | milan_bits);
 
+    // The Milan profile on a model that does not say it is a Milan one: a Milan device all the same.
     KitUnderTest opted_in{make_config(2, "milan13")};
-    EXPECT_EQ(opted_in.entity_capabilities(), authored);
-    EXPECT_EQ(advertised_capabilities(opted_in), authored);
+    EXPECT_EQ(opted_in.entity_capabilities(), authored | milan_bits);
+    EXPECT_EQ(advertised_capabilities(opted_in), authored | milan_bits);
 }
 
 TEST(avb_entity_kit_profile, an_empty_profile_is_the_models_and_an_explicit_one_wins)
@@ -668,10 +670,13 @@ TEST(avb_entity_kit_profile, an_empty_profile_is_the_models_and_an_explicit_one_
     EXPECT_EQ(profile_of(pinned), Profile::classic);
     EXPECT_TRUE(milan_info_of(pinned).has_value());
 
+    // Held to Milan v1.3 by the profile alone: its connection management is run by BIND_STREAM and
+    // found by GET_MILAN_INFO (5.4.4.1, 5.4.4.6), so the entity answers them.
     KitUnderTest opted_in{make_config(2, "milan13")};
     EXPECT_TRUE(opted_in->milan_profile());
     EXPECT_EQ(profile_of(opted_in), Profile::milan13);
-    EXPECT_FALSE(milan_info_of(opted_in).has_value());
+    EXPECT_TRUE(milan_info_of(opted_in).has_value());
+    EXPECT_TRUE(milan_info_of(opted_in) == milan_info_of(milan));
 }
 
 TEST(avb_entity_kit_profile, the_milan_info_comes_from_the_configuration)

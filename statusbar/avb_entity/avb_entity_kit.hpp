@@ -508,6 +508,11 @@ class AvbEntityKit
     /// differ: the configured atdecc_profile when there is one, else the
     /// model's (a Milan model does, any other does not).
     [[nodiscard]] auto milan_profile() const noexcept -> bool;
+    /// Whether the entity is a Milan device: it answers the MVU commands (GET_MILAN_INFO first, Milan
+    /// v1.3 5.4.4.1) and says so in its entity_capabilities. A Milan model is one under either profile,
+    /// and any model is one under the Milan profile: Milan connection management is run by BIND_STREAM
+    /// and found by GET_MILAN_INFO, so an entity that runs it and answered neither could not be used.
+    [[nodiscard]] auto milan_device() const noexcept -> bool;
     [[nodiscard]] auto listener_specs() const noexcept -> StreamSpecs const& { return listener_specs_; }
 
     // --- Audio mappings (Milan v1.3 5.3.9.1, 5.3.10.1, 5.4.2.26 to 5.4.2.28) ---

@@ -81,7 +81,8 @@ default, takes the profile's: 2021 under Milan, 2016 otherwise),
 `--atdecc.profile=classic|milan13` and `--entity.milan` (a Milan model
 answers GET_MILAN_INFO, takes `milan13` as its default profile, and under
 that profile answers BIND_STREAM, UNBIND_STREAM and
-GET_STREAM_INPUT_INFO_EX; see `ENTITY_CONSTRUCTION_KIT.md`), `--presentation_offset_ns` (0, the default,
+GET_STREAM_INPUT_INFO_EX; `--atdecc.profile=milan13` alone does the same
+for any model; see `ENTITY_CONSTRUCTION_KIT.md`), `--presentation_offset_ns` (0, the default,
 takes the profile's: 2 ms under Milan, 1 ms otherwise),
 `--talker_internal_latency_ns` (the entity's own share of the MSRP
 AccumulatedLatency its stream outputs declare, 125000 by default; see
