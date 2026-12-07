@@ -735,9 +735,10 @@ TEST(avb_entity_kit_adp, a_shutdown_after_a_link_down_departs_once)
     EXPECT_EQ(adp.available_index(), 0U);
 }
 
-// The gPTP lock timeout only reports: the entity keeps advertising, its index going on (Milan v1.3
-// Section 5.6.3); a stop with the link up departs once, the index from zero.
-TEST(avb_entity_kit_adp, a_gptp_lock_timeout_keeps_advertising_and_a_stop_departs)
+// Milan v1.3 5.6.3, Table 5.56: an interface leaves ADP on LINK_DOWN and SHUTDOWN alone. With no gPTP lock
+// within the watchdog's time the entity is still there for a controller: no ENTITY_DEPARTING, its
+// available_index going on, and Ready once gPTP locks, however late.
+TEST(avb_entity_kit_adp, a_gptp_lock_timeout_leaves_the_entity_advertised_and_waiting)
 {
     using std::chrono::seconds;
     KitUnderTest kit{make_config(2, "milan13")};
@@ -750,22 +751,28 @@ TEST(avb_entity_kit_adp, a_gptp_lock_timeout_keeps_advertising_and_a_stop_depart
     host.on_link_up(TimePoint{seconds{2}});
     adp.tick(TimePoint{seconds{2}});
     EXPECT_EQ(adp.available_index(), 1U);
-    host.on_timeout(TimePoint{seconds{12}});  // no gPTP lock: reported, still Init
+    host.on_timeout(TimePoint{seconds{12}});  // no gPTP lock yet
+    host.on_timeout(TimePoint{seconds{22}});  // nor now
     EXPECT_EQ(std::string{host.state_string()}, std::string{"Init"});
     EXPECT_EQ(departures(sent), size_t{0});
     EXPECT_EQ(adp.available_index(), 1U);
-    EXPECT_TRUE(kit.stop(TimePoint{seconds{13}}));
-    EXPECT_EQ(departures(sent), size_t{1});
-    EXPECT_EQ(adp.available_index(), 0U);
+    size_t const advertised = sent.size();
+    adp.tick(TimePoint{seconds{30}});  // its advertising goes on
+    EXPECT_TRUE(sent.size() > advertised);
+    EXPECT_EQ(departures(sent), size_t{0});
+
+    host.on_gptp_announce(TimePoint{seconds{31}}, true);  // a grandmaster, half a minute late
+    EXPECT_TRUE(host.is_ready());
+    EXPECT_EQ(departures(sent), size_t{0});
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{32}}));
+    EXPECT_EQ(departures(sent), size_t{1});  // the stop is the one departure
 }
 
 // Milan v1.3 5.6.1: ADP starts when the talker is ready. A MAAP kit's Link Up holds the first ENTITY_AVAILABLE
 // until the block is defended; a static kit, whose addresses are ready from the start, holds nothing.
 TEST(avb_entity_kit_maap, the_kits_link_up_holds_adp_for_the_block_and_a_static_kit_holds_nothing)
 {
-    // The fixture's interface does not exist, so the acquirer falls back to
-    // the static addresses and is ready from the start: the kit's Link Up
-    // holds nothing and ADP starts at once, as it does in static mode.
+    using nanoavb::AdpAdvertiserState;
     auto config = make_config(2, "milan13");
     config.stream_address_mode = "maap";
     KitUnderTest kit{std::move(config)};
@@ -773,7 +780,11 @@ TEST(avb_entity_kit_maap, the_kits_link_up_holds_adp_for_the_block_and_a_static_
     port.open(kit->maap());
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     kit->on_link_up(TimePoint{std::chrono::seconds{2}});
-    EXPECT_TRUE(adp_advertising(kit->host().components().adp_advertiser));
+    auto const& adp = kit->host().components().adp_advertiser;
+    EXPECT_TRUE(adp.state() == AdpAdvertiserState::Advertising && adp.held());
+    EXPECT_TRUE(kit->host().adp_owed());
+    port.defend(3'000'000'000);
+    EXPECT_TRUE(adp.state() == AdpAdvertiserState::Advertising && !adp.held());
     EXPECT_FALSE(kit->host().adp_owed());
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
 
@@ -4381,6 +4392,76 @@ void announce_grandmaster(KitUnderTest& kit, uint8_t const last_octet, int64_t c
 
 }  // namespace
 
+// Milan v1.3 5.3.12: "When value is 255, the PAAD is expected to show, by some visual/audible effect (for
+// example blinking some LEDs), that it is in identification mode", until the control is back at 0. With an
+// LED named in the configuration, a controller's SET_CONTROL of IDENTIFY blinks it and its 0 puts it back.
+TEST(avb_entity_kit_identify, a_controllers_identify_blinks_the_configured_led_and_its_end_puts_it_back)
+{
+    auto const dir = std::filesystem::temp_directory_path() / std::format("kit-identify-led-{}", ::getpid());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    std::ofstream{dir / "trigger"} << "none timer [mmc0] heartbeat\n";
+    auto const trigger = [&dir] {
+        std::ifstream in{dir / "trigger"};
+        std::string line;
+        std::getline(in, line);
+        return line;
+    };
+    {
+        auto config = make_io_config(LISTENER_ID, "milan13");  // the audio-io model, which has an IDENTIFY control
+        config.identify_led = dir.string();
+        KitUnderTest kit{config};
+        bring_up(kit);
+        auto& aem = kit->host().components().aem_handler;
+        auto const index = aem.identify_control_index();
+        EXPECT_TRUE(index.has_value());
+        auto const set_identify = [&aem, &index](uint8_t const value) {
+            atdecc::aem::AemControlPayloadHeader const named{
+                .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index.value_or(0)};
+            std::array<uint8_t, atdecc::aem::AemControlPayloadHeader::LENGTH + 1> body{};
+            span_store(std::span<uint8_t>{body}, named);
+            body.back() = value;
+            atdecc::AemDu header{};
+            header.init_command(
+                atdecc::AEM_COMMAND_SET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+            header.controller_entity_id = CONTROLLER_ID;
+            std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+            return aem.handle_command(header, body, out).status;
+        };
+        EXPECT_EQ(trigger(), std::string{"none timer [mmc0] heartbeat"});
+        EXPECT_EQ(set_identify(255), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(trigger(), std::string{"timer"});
+        EXPECT_EQ(set_identify(0), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(trigger(), std::string{"mmc0"});
+        // Left on when the entity goes away: the LED is put back all the same. (The kernel's file names
+        // the trigger in force in brackets on every read; the stand-in is told so again.)
+        std::ofstream{dir / "trigger"} << "none timer [mmc0] heartbeat\n";
+        EXPECT_EQ(set_identify(255), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(trigger(), std::string{"timer"});
+        EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+    }
+    EXPECT_EQ(trigger(), std::string{"mmc0"});
+    std::filesystem::remove_all(dir);
+}
+
+// The tools' loop reads each interface's grandmaster as a number, 0 while it follows none: a change of it is
+// a change of what the interface's time offset rests on (GptpOffsetGate).
+TEST(avb_entity_kit_entity_counters, the_grandmaster_an_interface_follows_is_read_as_a_number)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
+    bring_up(kit);
+    EXPECT_EQ(entity_grandmaster(kit->host(), 0), uint64_t{0});
+    announce_grandmaster(kit, 0x0D, 1'000'000'000);
+    EXPECT_EQ(entity_grandmaster(kit->host(), 0), uint64_t{0x0011'22FF'FE33'440D});
+    announce_grandmaster(kit, 0x0E, 2'000'000'000);
+    EXPECT_EQ(entity_grandmaster(kit->host(), 0), uint64_t{0x0011'22FF'FE33'440E});
+    EXPECT_EQ(entity_grandmaster(kit->host(), 1), uint64_t{0});       // no such interface
+    kit->host().net_handlers()->gptp_handler().tick(60'000'000'000);  // its Announces stop: it follows none
+    EXPECT_FALSE(kit->host().net_handlers()->gptp_handler().has_grandmaster());
+    EXPECT_EQ(entity_grandmaster(kit->host(), 0), uint64_t{0});
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
 // Milan v1.3 5.4.2.25: GET_COUNTERS "for each AVB Interface, Clock Domain, Stream Input and Stream Output of the
 // currently set Configuration", with Table 5.10's and Table 5.12's counters valid.
 TEST(avb_entity_kit_entity_counters, an_avb_interface_and_a_clock_domain_answer_get_counters_under_either_profile)
@@ -4496,8 +4577,8 @@ namespace {
 /// answers the last sender, as ptp4l's uds transport does.
 struct StandInPtp4l
 {
-    explicit StandInPtp4l(std::filesystem::path const& dir)
-        : path{(dir / "ptp4l").string()}
+    explicit StandInPtp4l(std::filesystem::path const& dir, std::string_view const name = "ptp4l")
+        : path{(dir / name).string()}
         , fd{::socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0)}
     {
         sockaddr_un address{};
@@ -4585,6 +4666,15 @@ TEST(avb_entity_kit_ptp4l, the_grandmaster_comes_from_ptp4l_over_its_management_
     EXPECT_EQ(adp_names(), followed);
     announce_grandmaster(kit, 0x0D, 2'000'000'000);
     EXPECT_EQ(adp_names(), followed);
+
+    // The kit asked for the port on its interface too: once ptp4l names it and tells its PORT_DATA_SET,
+    // its peerMeanPathDelay is the propagation_delay of GET_AVB_INFO (IEEE 1722.1-2021 7.4.40.2).
+    EXPECT_EQ(kit->host().avb_info(0).propagation_delay, uint32_t{0});
+    ptp4l.answer(mts::response(ptpclient::management_id::port_properties_np, mts::port_properties(1, config.interface_name)));
+    (void)kit.reactor().poll_once(0);
+    ptp4l.answer(mts::response(ptpclient::management_id::port_data_set, mts::port_data(1, int64_t{326} << 16U)));
+    (void)kit.reactor().poll_once(0);
+    EXPECT_EQ(kit->host().avb_info(0).propagation_delay, uint32_t{326});
 
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
     EXPECT_TRUE(kit->host().ptp4l_state() == nullptr);
@@ -5938,6 +6028,35 @@ TEST(avb_entity_kit_user_names, each_kind_of_object_the_model_has_takes_a_name_a
         EXPECT_EQ(read_object_name(tone, type, 0), std::string{"Renamed"});
     }
     EXPECT_TRUE(tone.stop(CLOCK_TEST_START));
+}
+
+// Milan v1.3 5.4.2.11: "The PAAD-AE shall support setting all the names contained in the descriptors it
+// implements." 5.4.2.12 says it of GET_NAME. A jack's name is none of 5.3.13's list.
+TEST(avb_entity_kit_user_names, a_jack_takes_a_name_too_and_keeps_it_over_a_restart)
+{
+    using namespace atdecc::aem;
+    OwnStateDir const dir;
+    auto config = make_io_config(LISTENER_ID, "milan13");
+    config.state_dir = dir.state.string();
+    {
+        KitUnderTest kit{config};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        for (uint16_t const type : {DESCRIPTOR_JACK_INPUT, DESCRIPTOR_JACK_OUTPUT}) {
+            NameOf const jack{.type = type};
+            EXPECT_EQ(name_command(kit, jack).first, atdecc::AEM_STATUS_SUCCESS);
+            EXPECT_FALSE(name_command(kit, jack).second.empty());  // the model's
+            std::string const name = "Jack " + std::to_string(type);
+            EXPECT_EQ(name_command(kit, jack, name).first, atdecc::AEM_STATUS_SUCCESS);
+            EXPECT_EQ(name_command(kit, jack).second, name);
+            EXPECT_EQ(read_object_name(kit, type, 0), name);
+        }
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    KitUnderTest again{config};
+    EXPECT_TRUE(again.start(CLOCK_TEST_START));
+    EXPECT_EQ(name_command(again, NameOf{.type = DESCRIPTOR_JACK_INPUT}).second, std::string{"Jack 7"});
+    EXPECT_EQ(read_object_name(again, DESCRIPTOR_JACK_OUTPUT, 0), std::string{"Jack 8"});
+    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
 }
 
 TEST(avb_entity_kit_user_names, the_group_name_and_object_names_are_saved_and_in_force_again_after_a_restart)
