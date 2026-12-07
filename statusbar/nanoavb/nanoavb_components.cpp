@@ -802,11 +802,21 @@ auto NanoAvbComponents::add_avb_interface() -> StatusValue<uint16_t>
     }
     auto const index = static_cast<uint16_t>(avb_interface_count());
     auto& added = further_.at(further_count_) = std::make_unique<InterfaceProtocols>(entity_, adp_config_, index);
-    if (acmp_is_milan()) {
-        added->adp.use_milan_advertise();
-    }
+    advertise_as_the_first_does(added->adp);
     ++further_count_;
     return success(index);
+}
+
+void NanoAvbComponents::advertise_as_the_first_does(NanoAvbAdpAdvertiser& further)
+{
+    if (acmp_is_milan()) {
+        further.use_milan_advertise();
+    }
+    // The IDENTIFY control is the entity's, found before this interface was added: every
+    // interface's ADPDU names it (IEEE 1722.1-2021 6.2.2.9, 6.2.2.19).
+    if (auto const identify = adp_advertiser.identify_control_index()) {
+        further.set_identify_control_index(*identify);
+    }
 }
 
 namespace {

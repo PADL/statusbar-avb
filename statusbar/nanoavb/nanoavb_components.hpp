@@ -819,7 +819,8 @@ struct NanoAvbComponents
     /// choice, before the net handlers of that interface are made. Interface 0
     /// is adp_advertiser, mvrp_handler and msrp_handler; a further one is made
     /// here, once, Milan's advertising included when use_milan_acmp() was
-    /// called. Errors: result_out_of_range past MAX_AVB_INTERFACES.
+    /// called, and the IDENTIFY control interface 0 advertises, when it was
+    /// set there first. Errors: result_out_of_range past MAX_AVB_INTERFACES.
     [[nodiscard]] auto add_avb_interface() -> StatusValue<uint16_t>;
 
     /// The AVB interfaces whose protocols run: 1 until add_avb_interface().
@@ -934,6 +935,9 @@ struct NanoAvbComponents
     /// The protocols of AVB interfaces 1.., made by add_avb_interface().
     std::array<std::unique_ptr<InterfaceProtocols>, MAX_AVB_INTERFACES - 1> further_{};
     size_t further_count_{0};
+    /// @p further, the advertiser of an interface just added, advertises as interface 0's does:
+    /// as Milan does when the entity is a Milan one, and naming the IDENTIFY control found.
+    void advertise_as_the_first_does(NanoAvbAdpAdvertiser& further);
     std::array<AtdeccSendFn, MAX_AVB_INTERFACES> atdecc_senders_{};                  ///< see set_atdecc_sender
     std::array<uint8_t, statusbar::srp::MAX_ENTITY_STREAMS> talker_interfaces_{};    ///< see set_talker_stream_interface
     std::array<uint8_t, statusbar::srp::MAX_ENTITY_STREAMS> listener_interfaces_{};  ///< see set_listener_stream_interface

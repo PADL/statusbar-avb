@@ -1513,6 +1513,24 @@ TEST(nanoavb_two_interfaces, each_interface_advertises_its_own_grandmaster)
     EXPECT_TRUE(wired.components->adp(0).adpdu().gptp_grandmaster_id == kGmA);
 }
 
+// IEEE 1722.1-2021 6.2.2.19: the ADPDU names the entity's IDENTIFY control, and 6.2.2.9 has
+// AEM_IDENTIFY_CONTROL_INDEX_VALID say that it does. An interface added after the control was found advertises
+// it as interface 0 does; an entity with no such control claims none on either.
+TEST(nanoavb_two_interfaces, a_further_interface_advertises_the_identify_control_interface_0_does)
+{
+    constexpr uint32_t VALID = atdecc::entity_capabilities::AEM_IDENTIFY_CONTROL_INDEX_VALID;
+    auto none = two_stream_components();
+    EXPECT_TRUE(none->add_avb_interface().has_value());
+    EXPECT_EQ(none->adp(0).adpdu().entity_capabilities.get() & VALID, 0U);
+    EXPECT_EQ(none->adp(1).adpdu().entity_capabilities.get() & VALID, 0U);
+
+    auto found = two_stream_components();
+    found->adp_advertiser.set_identify_control_index(5);
+    EXPECT_TRUE(found->add_avb_interface().has_value());
+    EXPECT_EQ(found->adp(1).adpdu().entity_capabilities.get() & VALID, VALID);
+    EXPECT_EQ(found->adp(1).adpdu().identify_control_index.get(), 5);
+}
+
 // MAX_AVB_INTERFACES is the most; a further interface advertises as Milan does once the entity is a Milan one,
 // whichever came first.
 TEST(nanoavb_two_interfaces, interfaces_are_added_up_to_the_most_and_advertise_alike)

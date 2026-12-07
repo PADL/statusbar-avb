@@ -227,6 +227,12 @@ class NanoAvbAdpAdvertiser
         adpdu_.entity_capabilities.set_flag(atdecc::entity_capabilities::AEM_IDENTIFY_CONTROL_INDEX_VALID);
     }
 
+    /// The identify control index advertised, or nullopt while none was set.
+    [[nodiscard]] auto identify_control_index() const noexcept -> std::optional<uint16_t>
+    {
+        return identify_control_index_valid_ ? std::optional<uint16_t>{identify_control_index_} : std::nullopt;
+    }
+
     // Packet Processing
 
     /// Process a received ADP packet

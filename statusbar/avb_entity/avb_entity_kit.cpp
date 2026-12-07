@@ -2840,13 +2840,16 @@ void AvbEntityKit::advertise_milan_capabilities()
 {
     // Both are what this entity does because it runs as a Milan device,
     // whatever its model authors, so they are added here: to the ENTITY
-    // descriptor it serves, and to the copy of it that ADP advertises from.
+    // descriptor it serves, and to the copy of it that each AVB interface's
+    // ADP advertises from (Milan v1.3 5.6.2 says it of every ADPDU).
     storage_handler_.add_entity_capabilities(MILAN_ENTITY_CAPABILITIES);
-    auto& adp = host_.components().adp_advertiser;
-    auto entity = adp.entity();
-    entity.entity_capabilities.set_flag(MILAN_ENTITY_CAPABILITIES);
-    adp.set_entity(entity);
-    adp.notify_entity_changed();
+    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
+        auto& adp = host_.components().adp(i);
+        auto entity = adp.entity();
+        entity.entity_capabilities.set_flag(MILAN_ENTITY_CAPABILITIES);
+        adp.set_entity(entity);
+        adp.notify_entity_changed();
+    }
 }
 
 auto AvbEntityKit::milan_device() const noexcept -> bool

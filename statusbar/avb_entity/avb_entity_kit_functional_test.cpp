@@ -5799,6 +5799,24 @@ void second_stream_on_interface_1(StreamSpecs& specs)
 
 }  // namespace
 
+// Milan v1.3 5.6.2: every ADPDU of a PAAD-AE has VENDOR_UNIQUE_SUPPORTED and AEM_INTERFACE_INDEX_VALID set, and
+// AEM_IDENTIFY_CONTROL_INDEX_VALID with the index of its IDENTIFY control: the ADPDU advertised out of AVB
+// interface 1 as much as interface 0's.
+TEST(avb_entity_kit_two_interfaces, each_interface_advertises_the_milan_capabilities_and_the_identify_control)
+{
+    using namespace atdecc::entity_capabilities;
+    uint32_t const milan_bits = VENDOR_UNIQUE_SUPPORTED | AEM_INTERFACE_INDEX_VALID;
+    KitUnderTest kit{two_interface_config("milan13")};
+    auto& components = kit->host().components();
+    EXPECT_EQ(components.adp(0).adpdu().entity_capabilities.get() & milan_bits, milan_bits);
+    EXPECT_EQ(components.adp(1).adpdu().entity_capabilities.get() & milan_bits, milan_bits);
+    EXPECT_EQ(components.adp(1).adpdu().entity_capabilities.get(), components.adp(0).adpdu().entity_capabilities.get());
+    EXPECT_TRUE((components.adp(1).adpdu().entity_capabilities.get() & AEM_IDENTIFY_CONTROL_INDEX_VALID) != 0);
+    // The tone model's IDENTIFY control is CONTROL 0: an index of 0 says nothing, so the advertiser is asked.
+    EXPECT_TRUE(components.adp(1).identify_control_index() == components.adp(0).identify_control_index());
+    EXPECT_TRUE(components.adp(1).identify_control_index().has_value());
+}
+
 // Milan v1.3 8.3.1: the two AVB interfaces are two Ethernet ports with two MAC addresses. A second
 // interface on the first one's network interface, or with its MAC address, does not start; MAC addresses
 // that are neither told nor readable are not compared.
