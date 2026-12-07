@@ -188,6 +188,7 @@ template <class Limits = statusbar::srp::msrp::DefaultMsrpLimits>
     config.max_talker_advertise = Limits::max_talker_advertise;
     config.max_talker_failed = Limits::max_talker_failed;
     config.max_listeners = Limits::max_listeners;
+    config.max_interesting_stream_ids = std::min(config.max_interesting_stream_ids, Limits::max_interesting_stream_ids);
     config.reserved_talker_advertise = std::min(talker_streams + listener_streams, config.max_talker_advertise);
     config.reserved_talker_failed = std::min(listener_streams, config.max_talker_failed);
     config.reserved_listeners = std::min(talker_streams + listener_streams, config.max_listeners);
@@ -481,7 +482,9 @@ struct MsrpCallbacks
 /// @tparam MaxStreams Compile-time capacity for talker/listener stream tracking; a withdrawn
 ///         (Idle) entry is reused by the next new StreamID
 /// @tparam Limits The MSRP participant's table capacities
-template <size_t MaxStreams = 32, class Limits = statusbar::srp::msrp::DefaultMsrpLimits>
+template <
+    size_t MaxStreams = std::max<size_t>(32, statusbar::srp::MAX_ENTITY_STREAMS),
+    class Limits = statusbar::srp::msrp::DefaultMsrpLimits>
 class MsrpHandler
 {
   public:
