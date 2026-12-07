@@ -99,8 +99,10 @@ struct ListenerStreamSlot
     /// Its AVB interface's gPTP time less the stream timeline's (ListenerStreams::set_interface_time_offset):
     /// what moves its presentation times onto the timeline a pair is rendered on.
     std::atomic<int64_t> const* time_offset_ns{nullptr};
+    /// Whether its AVB interface is held out of the redundant pairs (ListenerStreams::set_interface_usable).
+    std::atomic<bool> const* interface_held{nullptr};
     /// Whether the AVTPDU being offered is one the pair renders: newer than the last the pair rendered,
-    /// decided at its first channel. RX thread.
+    /// and from a usable interface, decided at its first channel. RX thread.
     bool pair_accepting{false};
     /// On a pair's primary: the presentation time of the last AVTPDU the pair rendered (of a CRF pair,
     /// the first timestamp of the last it took). RX thread.
@@ -206,6 +208,26 @@ struct ListenerStreams
         return avb_interface < interface_time_offset_ns_.size()
             ? interface_time_offset_ns_.at(avb_interface).load(std::memory_order_acquire)
             : 0;
+    }
+
+    /// Whether the inputs on AVB interface @p avb_interface may be rendered by their redundant pairs. An
+    /// interface is usable until it is told otherwise. One that is not is still received, counted and
+    /// handed to its own consumers, but its AVTPDUs are kept from the pairs: none of them is rendered,
+    /// and none moves a pair's last presentation time, so the other network's carry on.
+    ///
+    /// It is for the time an interface's offset cannot be trusted (set_interface_time_offset): from a
+    /// change of its grandmaster until the offset has caught up, a leg read by the old offset would
+    /// look newer than the pair and silence the leg that is right. An index past the last is ignored.
+    /// Any thread.
+    void set_interface_usable(uint16_t avb_interface, bool usable) noexcept;
+    [[nodiscard]] auto interface_usable(uint16_t const avb_interface) const noexcept -> bool
+    {
+        return avb_interface >= interface_held_.size() || !interface_held_.at(avb_interface).load(std::memory_order_acquire);
+    }
+    /// Whether @p slot's AVB interface is usable for its pair.
+    [[nodiscard]] static auto leg_usable(ListenerStreamSlot const& slot) noexcept -> bool
+    {
+        return slot.interface_held == nullptr || !slot.interface_held->load(std::memory_order_acquire);
     }
 
     /// Size every input's presentation-margin histogram for a talker that
@@ -716,6 +738,10 @@ struct ListenerStreams
     std::array<StreamPort*, nanoavb::MAX_AVB_INTERFACES> ports_{};
     /// Each AVB interface's gPTP time less the stream timeline's (set_interface_time_offset).
     std::array<std::atomic<int64_t>, nanoavb::MAX_AVB_INTERFACES> interface_time_offset_ns_{};
+    /// Each AVB interface held out of the redundant pairs (set_interface_usable: false holds it).
+    std::array<std::atomic<bool>, nanoavb::MAX_AVB_INTERFACES> interface_held_{};
+    /// @p slot's AVB interface's time offset and held flag, for the RX thread to read.
+    void bind_interface_state(ListenerStreamSlot& slot) noexcept;
     /// A newly opened input @p slot joins its redundant peer, when that is open, as a pair (Milan v1.3
     /// 8.2.5, Annex D): both inputs' AVTPDUs are rendered by the primary's consumers, each once.
     void link_pair(ListenerStreamSlot& slot);

@@ -471,6 +471,15 @@ class AvbEntityKit
             listener_->set_interface_time_offset(avb_interface, offset_ns);
         }
     }
+    /// Whether the inputs on AVB interface @p avb_interface may be rendered by their redundant pairs
+    /// (ListenerStreams::set_interface_usable): false while the interface's time offset is not to be
+    /// trusted. Nothing for an entity with no stream inputs. Any thread.
+    void set_interface_usable(uint16_t const avb_interface, bool const usable) noexcept
+    {
+        if (listener_ != nullptr) {
+            listener_->set_interface_usable(avb_interface, usable);
+        }
+    }
     [[nodiscard]] auto talker() const noexcept -> TalkerStreams const& { return *talker_; }
     /// The port the streams of AVB interface @p avb_interface go through. One the host opened before
     /// start() (a test port, StreamPort::open_test) is kept by it; stop() closes it either way.

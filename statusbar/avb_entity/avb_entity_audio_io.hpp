@@ -211,6 +211,8 @@ class AvbEntityAudioIO
     {
         kit_.set_interface_time_offset(i, offset_ns);
     }
+    /// Whether interface @p i's inputs may be rendered by their redundant pairs (AvbEntityKit).
+    void set_interface_usable(uint16_t const i, bool const usable) noexcept { kit_.set_interface_usable(i, usable); }
     /// The TX kick told the time, @p now, the kicking timer's wake: the held stream frames due by then go
     /// (AvbEntityKit::kick_stream_tx). kick_stream_tx() with no time sends every one held.
     void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }

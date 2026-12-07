@@ -71,10 +71,16 @@ auto ListenerStreams::open_stream(StreamSpec const& spec) -> Status
     return opened;
 }
 
+void ListenerStreams::bind_interface_state(ListenerStreamSlot& slot) noexcept
+{
+    size_t const avb_interface = std::min<size_t>(slot.spec.avb_interface_index, interface_time_offset_ns_.size() - 1U);
+    slot.time_offset_ns = &interface_time_offset_ns_.at(avb_interface);
+    slot.interface_held = &interface_held_.at(avb_interface);
+}
+
 void ListenerStreams::link_pair(ListenerStreamSlot& slot)
 {
-    slot.time_offset_ns =
-        &interface_time_offset_ns_.at(std::min<size_t>(slot.spec.avb_interface_index, interface_time_offset_ns_.size() - 1U));
+    bind_interface_state(slot);
     auto* const peer = slot.spec.redundant_peer ? slot_for(*slot.spec.redundant_peer) : nullptr;
     if (peer == nullptr) {
         return;
@@ -83,6 +89,13 @@ void ListenerStreams::link_pair(ListenerStreamSlot& slot)
     auto* const primary = peer->spec.avb_interface_index == 0 ? peer : &slot;
     slot.pair_primary = primary;
     peer->pair_primary = primary;
+}
+
+void ListenerStreams::set_interface_usable(uint16_t const avb_interface, bool const usable) noexcept
+{
+    if (avb_interface < interface_held_.size()) {
+        interface_held_.at(avb_interface).store(!usable, std::memory_order_release);
+    }
 }
 
 void ListenerStreams::set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
@@ -631,9 +644,9 @@ void offer_to(
 }
 
 /// One decoded channel to the slot's consumers. An input of a redundant pair (Milan v1.3 8.2.5, Annex
-/// D) also hands its pair's primary every AVTPDU newer than the last the pair rendered, its times moved
-/// onto interface 0's timeline: whichever network delivers an AVTPDU first is heard, once, and a
-/// network that fails leaves the other's.
+/// D) on a usable interface also hands its pair's primary every AVTPDU newer than the last the pair
+/// rendered, its times moved onto the stream timeline: whichever network delivers an AVTPDU first is
+/// heard, once, and a network that fails leaves the other's.
 void offer_audio(
     ListenerStreamSlot& slot,
     uint8_t const ch,
@@ -650,7 +663,9 @@ void offer_audio(
     }
     auto const at = pts - ListenerStreams::time_offset_of(slot);
     if (ch == 0) {
-        slot.pair_accepting = take_newer(*primary, at, period * static_cast<int64_t>(samples.size()));
+        // A leg whose interface is held is not asked: it must not move the pair's last presentation time.
+        slot.pair_accepting =
+            ListenerStreams::leg_usable(slot) && take_newer(*primary, at, period * static_cast<int64_t>(samples.size()));
     }
     if (slot.pair_accepting) {
         offer_to(*primary, ch, samples, at, period);
@@ -1107,8 +1122,8 @@ auto ListenerStreams::pair_crf_delivery(
     ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> const timestamp_data) noexcept -> PairCrfDelivery
 {
     auto* const primary = slot.pair_primary;
-    if (primary == nullptr || timestamp_data.size() < avtp::CrfPdu::TIMESTAMP_SIZE) {
-        return {};
+    if (primary == nullptr || timestamp_data.size() < avtp::CrfPdu::TIMESTAMP_SIZE || !leg_usable(slot)) {
+        return {};  // no pair, no timestamp, or an interface held out of the pairs (set_interface_usable)
     }
     int64_t const offset_ns = slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0;
     avtp::Nanoseconds const at{first_crf_timestamp(timestamp_data) - offset_ns};

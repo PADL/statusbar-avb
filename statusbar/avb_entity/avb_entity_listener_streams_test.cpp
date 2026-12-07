@@ -786,6 +786,31 @@ TEST(listener_two_interfaces, a_redundant_pair_renders_each_avtpdu_once_from_whi
     EXPECT_TRUE(rendered.size() == 8 && rendered.at(6) == at(6) && rendered.back() == at(7));
     EXPECT_EQ(primary_counters.late_timestamp.load(), primary_late);
     EXPECT_EQ(primary_counters.early_timestamp.load(), primary_early);
+
+    // Interface 1's grandmaster changes and its time jumps 3 ms ahead, and for a while the offset still
+    // says what it did. Read by it, the secondary's AVTPDUs look 3 ms newer than the pair: taken, they
+    // would move the pair's last presentation time ahead and every AVTPDU of the primary, which is right,
+    // would be dropped as old. An interface told not usable is kept from the pair: its AVTPDUs reach its own
+    // consumer and count, none is rendered, and the primary's carry on.
+    constexpr avtp::Nanoseconds JUMP{3'000'000};
+    int const own_before = secondary_own;
+    EXPECT_TRUE(ls.interface_usable(1));
+    ls.set_interface_usable(1, false);
+    ls.set_interface_usable(nanoavb::MAX_AVB_INTERFACES, false);  // no such interface: nothing
+    EXPECT_FALSE(ls.interface_usable(1));
+    EXPECT_TRUE(ls.interface_usable(0));
+    ls.on_stream_rx_frame(secondary_talker.packet(at(8) + BEHIND + JUMP), NOW + (PACKET * 8));
+    ls.on_stream_rx_frame(primary_talker.packet(at(8) + STEP), NOW + (PACKET * 8));
+    ls.on_stream_rx_frame(secondary_talker.packet(at(9) + BEHIND + JUMP), NOW + (PACKET * 9));
+    ls.on_stream_rx_frame(primary_talker.packet(at(9) + STEP), NOW + (PACKET * 9));
+    EXPECT_TRUE(rendered.size() == 10 && rendered.at(8) == at(8) && rendered.back() == at(9));
+    EXPECT_EQ(secondary_own, own_before + 2);
+
+    // The offset has caught up and the interface is usable again: the pair takes from either network.
+    ls.set_interface_time_offset(1, (BEHIND + JUMP).count());
+    ls.set_interface_usable(1, true);
+    ls.on_stream_rx_frame(secondary_talker.packet(at(10) + BEHIND + JUMP), NOW + (PACKET * 10));
+    EXPECT_TRUE(rendered.size() == 11 && rendered.back() == at(10));
 }
 
 // A drain is told interface 0's gPTP time (GptpClock0). With interface 0 ahead of the stream timeline by an
@@ -930,6 +955,21 @@ TEST(listener_two_interfaces, a_crf_pair_feeds_the_recovery_from_whichever_netwo
     ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(7)), rx(7));
     ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(7) + 1'200'000), rx(7));
     EXPECT_EQ(fed.size(), size_t{7});
+
+    // An interface told not usable feeds the pair's recovery nothing: its AVTPDU, which a stale offset
+    // puts 4 ms ahead, is not taken, counts no disruption, and still reaches its own consumer.
+    uint32_t const before_hold = events();
+    ls.set_interface_usable(1, false);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(10) + 1'200'000), rx(8));
+    EXPECT_EQ(fed.size(), size_t{7});
+    EXPECT_EQ(events(), before_hold);
+    EXPECT_EQ(secondary_own, 7);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(8)), rx(8));  // the primary's, the next in order
+    EXPECT_TRUE(fed.size() == 8 && fed.back() == at(8));
+    EXPECT_EQ(events(), before_hold);
+    ls.set_interface_usable(1, true);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(9) + 1'200'000), rx(9));
+    EXPECT_TRUE(fed.size() == 9 && fed.back() == at(9));
 }
 
 TEST(listener_consume, close_rx_keeps_the_consumers_for_the_next_open)

@@ -150,6 +150,8 @@ class AvbEntityAm824AafBridge
     {
         kit_.set_interface_time_offset(i, offset_ns);
     }
+    /// Whether interface @p i's inputs may be rendered by their redundant pairs (AvbEntityKit).
+    void set_interface_usable(uint16_t const i, bool const usable) noexcept { kit_.set_interface_usable(i, usable); }
     /// The TX kick off the media tick, at @p now (AvbEntityKit::kick_stream_tx), and the media tick taking
     /// it back when the kicker will not run.
     void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }

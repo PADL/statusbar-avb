@@ -87,6 +87,16 @@ void entity_set_interface_time_offset(Entity& entity, uint16_t const i, int64_t 
     }
 }
 
+/// Whether AVB interface @p i's inputs may be rendered by their redundant pairs, to an @p entity that
+/// gates them (set_interface_usable); nothing for any other.
+template <typename Entity>
+void entity_set_interface_usable(Entity& entity, uint16_t const i, bool const usable)
+{
+    if constexpr (requires { entity.set_interface_usable(uint16_t{}, bool{}); }) {
+        entity.set_interface_usable(i, usable);
+    }
+}
+
 /// The supervisor state of AVB interface @p i of @p entity.
 template <typename Entity>
 [[nodiscard]] auto entity_state(Entity const& entity, uint16_t const i) -> std::string_view
@@ -130,6 +140,16 @@ template <typename Entity>
         auto const* const handlers = entity_net_handlers(entity, i);
         return handlers != nullptr && handlers->gptp_handler().has_grandmaster();
     }
+}
+
+/// The grandmaster AVB interface @p i of @p entity follows, as its Announce handler last saw it, as a
+/// number; 0 without one.
+template <typename Entity>
+[[nodiscard]] auto entity_grandmaster(Entity& entity, uint16_t const i) -> uint64_t
+{
+    // The handler names no identity while it follows none: a lost grandmaster reads 0 here.
+    auto const* const handlers = entity_net_handlers(entity, i);
+    return handlers != nullptr ? handlers->gptp_handler().grandmaster_identity().to_eui64().to_uint64() : 0;
 }
 
 /// The per-interface part of each main-loop cycle, on the reactor thread, told the steady-clock

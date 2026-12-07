@@ -13,6 +13,7 @@
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
+#include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
 #include "statusbar/avb_entity/avb_entity_kit.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_bindings.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
@@ -3144,6 +3145,24 @@ void announce_grandmaster(KitUnderTest& kit, uint8_t const last_octet, int64_t c
 }
 
 }  // namespace
+
+// The tools' loop reads each interface's grandmaster as a number, 0 while it follows none: a change of it is
+// a change of what the interface's time offset rests on (GptpOffsetGate).
+TEST(avb_entity_kit_entity_counters, the_grandmaster_an_interface_follows_is_read_as_a_number)
+{
+    KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
+    bring_up(kit);
+    EXPECT_EQ(entity_grandmaster(kit->host(), 0), uint64_t{0});
+    announce_grandmaster(kit, 0x0D, 1'000'000'000);
+    EXPECT_EQ(entity_grandmaster(kit->host(), 0), uint64_t{0x0011'22FF'FE33'440D});
+    announce_grandmaster(kit, 0x0E, 2'000'000'000);
+    EXPECT_EQ(entity_grandmaster(kit->host(), 0), uint64_t{0x0011'22FF'FE33'440E});
+    EXPECT_EQ(entity_grandmaster(kit->host(), 1), uint64_t{0});       // no such interface
+    kit->host().net_handlers()->gptp_handler().tick(60'000'000'000);  // its Announces stop: it follows none
+    EXPECT_FALSE(kit->host().net_handlers()->gptp_handler().has_grandmaster());
+    EXPECT_EQ(entity_grandmaster(kit->host(), 0), uint64_t{0});
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
 
 // Milan v1.3 5.4.2.25: GET_COUNTERS "for each AVB Interface, Clock Domain, Stream Input and Stream Output of the
 // currently set Configuration", with Table 5.10's and Table 5.12's counters valid.
@@ -6358,6 +6377,14 @@ TEST(avb_entity_kit_two_interfaces, the_time_offset_reaches_the_talker_and_the_l
     kit->set_interface_time_offset(1, -2'500);
     EXPECT_EQ(kit->talker().interface_time_offset(1), -2'500);
     EXPECT_TRUE(kit->listener() != nullptr && kit->listener()->interface_time_offset(1) == -2'500);
+
+    // And whether interface 1's inputs may be rendered by their redundant pairs reaches the listener.
+    EXPECT_TRUE(kit->listener() != nullptr && kit->listener()->interface_usable(1));
+    kit->set_interface_usable(1, false);
+    EXPECT_TRUE(kit->listener() != nullptr && !kit->listener()->interface_usable(1));
+    EXPECT_TRUE(kit->listener() != nullptr && kit->listener()->interface_usable(0));
+    kit->set_interface_usable(1, true);
+    EXPECT_TRUE(kit->listener() != nullptr && kit->listener()->interface_usable(1));
 }
 
 // The listener receives on interface 1's stream port too.

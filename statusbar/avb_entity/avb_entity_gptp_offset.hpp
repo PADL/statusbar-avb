@@ -77,4 +77,46 @@ class GptpOffsetTracker
     uint64_t steps_{0};
 };
 
+/// Whether an AVB interface's inputs may be rendered by their redundant pairs, by the offset in force
+/// (ListenerStreams::set_interface_usable). The offset is trusted once it has been measured, cycle after
+/// cycle, on one unchanged basis for HOLD_NS: with no step followed and no grandmaster changed on either
+/// network. Until then a leg read by it could look newer than its pair and silence the leg that is right.
+/// A grandmaster change is known before the clock that follows it has moved, so the hold starts there
+/// and starts again at the step.
+///
+/// Told the time: tell() takes a monotonic count the loop read.
+class GptpOffsetGate
+{
+  public:
+    static constexpr int64_t HOLD_NS = 1'000'000'000;
+
+    /// What the offset in force rests on.
+    struct Basis
+    {
+        uint64_t steps{0};          ///< the steps the tracker has followed (GptpOffsetTracker::steps)
+        uint64_t grandmaster_0{0};  ///< interface 0's grandmaster
+        uint64_t grandmaster{0};    ///< the interface's own
+        friend auto operator==(Basis const&, Basis const&) noexcept -> bool = default;
+    };
+
+    /// One cycle at @p now_ns. @p measured: the offset was measured this cycle (both clocks healthy) and
+    /// the interface has a grandmaster. Returns whether the interface is usable.
+    auto tell(int64_t const now_ns, bool const measured, Basis const& basis) noexcept -> bool
+    {
+        if (!measured) {
+            since_.reset();
+            return false;
+        }
+        if (!since_ || !(basis == basis_)) {
+            since_ = now_ns;
+            basis_ = basis;
+        }
+        return now_ns - *since_ >= HOLD_NS;
+    }
+
+  private:
+    std::optional<int64_t> since_{};  ///< when the basis in force was first measured
+    Basis basis_{};
+};
+
 }  // namespace statusbar::avb_entity

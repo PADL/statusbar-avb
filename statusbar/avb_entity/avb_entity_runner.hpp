@@ -757,18 +757,57 @@ class EntityMainLoop
     }
 
     /// Interface 1's gPTP time against the media clock's, read on both PHCs' lines at one CLOCK_MONOTONIC_RAW
-    /// instant, smoothed (GptpOffsetTracker) and told to the entity for its streams on interface 1. Nothing
-    /// without the clock, or while either line is not healthy: the offset in force is held.
-    void follow_interface_1_clock()
+    /// instant, smoothed (GptpOffsetTracker) and told to the entity for its streams on interface 1; then
+    /// whether interface 1's inputs may be rendered by their redundant pairs (gate_interface_1). Nothing
+    /// without the clock: both interfaces are then on one clock, with no offset to measure or to doubt.
+    /// While either line is not healthy the offset in force is held, and so is interface 1.
+    void follow_interface_1_clock(std::chrono::steady_clock::time_point const now)
     {
         auto const* const clock = interface_1_clock ? interface_1_clock->bridge.get() : nullptr;
-        if (clock == nullptr || !ctx.bridge || !clock->is_healthy() || !ctx.bridge->is_healthy()) {
+        if (clock == nullptr || !ctx.bridge) {
             return;
         }
+        bool const measured = clock->is_healthy() && ctx.bridge->is_healthy();
+        if (measured) {
+            measure_interface_1_offset(*clock);
+        }
+        gate_interface_1(now, measured);
+    }
+
+    /// One reading of interface 1's offset, on @p clock's line and the media clock's.
+    template <typename Clock>
+    void measure_interface_1_offset(Clock const& clock)
+    {
         int64_t const raw_ns = realtime::MonotonicRawClock::to_ns(realtime::MonotonicRawClockAdapter::now());
-        int64_t const offset_ns = interface_1_offset.tell(ctx.bridge->from_raw_ns(raw_ns), clock->from_raw_ns(raw_ns));
+        int64_t const offset_ns = interface_1_offset.tell(ctx.bridge->from_raw_ns(raw_ns), clock.from_raw_ns(raw_ns));
         entity_set_interface_time_offset(entity, 1, offset_ns);
         note_interface_1_offset(offset_ns);
+    }
+
+    /// Interface 1's inputs are kept from their redundant pairs until its offset can be trusted
+    /// (GptpOffsetGate): measured, with a grandmaster on interface 1, and on one basis for the gate's hold,
+    /// with no step followed and no grandmaster changed on either network.
+    void gate_interface_1(std::chrono::steady_clock::time_point const now, bool const measured)
+    {
+        GptpOffsetGate::Basis const basis{
+            .steps = interface_1_offset.steps(),
+            .grandmaster_0 = entity_grandmaster(entity, 0),
+            .grandmaster = entity_grandmaster(entity, 1)};
+        int64_t const now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        bool const usable = interface_1_gate.tell(now_ns, measured && basis.grandmaster != 0, basis);
+        entity_set_interface_usable(entity, 1, usable);
+        note_interface_1_usable(usable);
+    }
+
+    /// A line each time interface 1's inputs join or leave their redundant pairs.
+    void note_interface_1_usable(bool const usable)
+    {
+        if (interface_1_usable_told == usable) {
+            return;
+        }
+        interface_1_usable_told = usable;
+        logging::console().status(
+            "AVB interface 1: its inputs are {} their redundant pairs", logging::static_str(usable ? "rendered by" : "kept from"));
     }
 
     /// A line for the first offset and for each step.
@@ -969,7 +1008,7 @@ class EntityMainLoop
         // SCHED_FIFO media-timer callback) so the non-atomic SM/MSRP stack is only ever driven from one
         // thread. First-acquire is also handled promptly by the grandmaster_id_changed callback.
         interface_watch->cycle(now);
-        follow_interface_1_clock();
+        follow_interface_1_clock(now);
         print_telemetry(timer, now);
     }
 
@@ -1040,6 +1079,8 @@ class EntityMainLoop
     /// Interface 1's PTP clock (setup_interface_1_ptp), its offset from the media clock's, and what was last said of it.
     std::optional<ptpclient::PtpAppContext> interface_1_clock{};
     GptpOffsetTracker interface_1_offset{};
+    GptpOffsetGate interface_1_gate{};
+    std::optional<bool> interface_1_usable_told{};
     uint64_t interface_1_steps_told{0};
     bool interface_1_offset_told{false};
 

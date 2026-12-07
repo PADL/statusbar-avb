@@ -190,4 +190,29 @@ TEST(interface_watch, the_time_offset_reaches_an_entity_that_takes_one)
     entity_set_interface_time_offset(ignores, 1, 5);  // compiles to nothing
 }
 
+// Whether an interface's inputs are usable reaches an entity that gates them, and is nothing to one that does not.
+TEST(interface_watch, whether_an_interface_is_usable_reaches_an_entity_that_gates_its_pairs)
+{
+    using statusbar::avb_entity::entity_set_interface_usable;
+    struct Gates
+    {
+        uint16_t avb_interface{0};
+        bool usable{true};
+        void set_interface_usable(uint16_t const i, bool const u) noexcept
+        {
+            avb_interface = i;
+            usable = u;
+        }
+    } gates{};
+    entity_set_interface_usable(gates, 1, false);
+    EXPECT_EQ(gates.avb_interface, uint16_t{1});
+    EXPECT_FALSE(gates.usable);
+    entity_set_interface_usable(gates, 1, true);
+    EXPECT_TRUE(gates.usable);
+    struct Ignores
+    {
+    } ignores{};
+    entity_set_interface_usable(ignores, 1, false);  // compiles to nothing
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_interface_watch_test)

@@ -72,4 +72,61 @@ TEST(gptp_offset, a_step_is_followed_at_once)
     EXPECT_EQ(edge.steps(), uint64_t{0});
 }
 
+// Milan v1.3 Annex D: a redundant pair renders whichever network's AVTPDU comes first. An interface whose
+// offset is not yet to be trusted is kept from the pairs: until the offset has been measured on one
+// unchanged basis for the hold.
+TEST(gptp_offset_gate, an_interface_is_usable_once_its_offset_has_stood_for_the_hold)
+{
+    using statusbar::avb_entity::GptpOffsetGate;
+    constexpr int64_t HOLD = GptpOffsetGate::HOLD_NS;
+    constexpr int64_t T0 = 5'000'000'000;
+    GptpOffsetGate gate{};
+    GptpOffsetGate::Basis const basis{.steps = 0, .grandmaster_0 = 0xA0, .grandmaster = 0xB0};
+
+    EXPECT_FALSE(gate.tell(T0, false, basis));  // not measured yet
+    EXPECT_FALSE(gate.tell(T0 + 1'000, true, basis));
+    EXPECT_FALSE(gate.tell(T0 + 1'000 + HOLD - 1, true, basis));
+    EXPECT_TRUE(gate.tell(T0 + 1'000 + HOLD, true, basis));
+    EXPECT_TRUE(gate.tell(T0 + (3 * HOLD), true, basis));
+
+    // A cycle with no measurement (a clock not healthy, or no grandmaster): held at once, and the hold
+    // starts again from the next measurement.
+    EXPECT_FALSE(gate.tell(T0 + (4 * HOLD), false, basis));
+    EXPECT_FALSE(gate.tell(T0 + (4 * HOLD) + 10, true, basis));
+    EXPECT_FALSE(gate.tell(T0 + (5 * HOLD) + 9, true, basis));
+    EXPECT_TRUE(gate.tell(T0 + (5 * HOLD) + 10, true, basis));
+}
+
+// The offset's basis changes with a step the tracker followed and with a grandmaster change on either
+// network; each starts the hold again. A grandmaster change is known before the clock moves, and the
+// step that follows it starts the hold once more.
+TEST(gptp_offset_gate, a_step_or_a_grandmaster_change_on_either_network_starts_the_hold_again)
+{
+    using statusbar::avb_entity::GptpOffsetGate;
+    constexpr int64_t HOLD = GptpOffsetGate::HOLD_NS;
+    GptpOffsetGate::Basis basis{.steps = 2, .grandmaster_0 = 0xA0, .grandmaster = 0xB0};
+    auto const usable_after_hold = [HOLD](GptpOffsetGate& gate, int64_t const from, GptpOffsetGate::Basis const& b) {
+        bool const held_at_once = !gate.tell(from, true, b);
+        bool const held_just_before = !gate.tell(from + HOLD - 1, true, b);
+        return held_at_once && held_just_before && gate.tell(from + HOLD, true, b);
+    };
+    GptpOffsetGate gate{};
+    EXPECT_TRUE(usable_after_hold(gate, 0, basis));
+
+    basis.grandmaster = 0xB1;  // interface 1's grandmaster changed
+    EXPECT_TRUE(usable_after_hold(gate, 10 * HOLD, basis));
+    basis.steps = 3;  // its clock stepped to the new one
+    EXPECT_TRUE(usable_after_hold(gate, 20 * HOLD, basis));
+    basis.grandmaster_0 = 0xA1;  // interface 0's grandmaster changed: the timeline itself is moving
+    EXPECT_TRUE(usable_after_hold(gate, 30 * HOLD, basis));
+
+    // A change inside a hold starts it from there, not from the first.
+    basis.steps = 4;
+    EXPECT_FALSE(gate.tell(40 * HOLD, true, basis));
+    basis.steps = 5;
+    EXPECT_FALSE(gate.tell((40 * HOLD) + (HOLD / 2), true, basis));
+    EXPECT_FALSE(gate.tell(41 * HOLD, true, basis));
+    EXPECT_TRUE(gate.tell((41 * HOLD) + (HOLD / 2), true, basis));
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_gptp_offset_test)
