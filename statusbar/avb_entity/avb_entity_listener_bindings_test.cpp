@@ -160,23 +160,16 @@ TEST(listener_bindings, a_line_must_be_of_its_files_version)
     EXPECT_TRUE(parse_saved_listener_bindings(v2 + "\n")->empty());
 }
 
-// The IEEE listener keeps a fast-connect goal for each of its 32 streams, as many as Milan sinks.
+// The IEEE listener keeps a fast-connect goal for each of its streams, as many as Milan sinks.
 TEST(listener_bindings, a_binding_for_every_stream_is_read_for_both_listeners)
 {
-    // More bindings than the IEEE listener has fast-connect goals, as many as a Milan file holds. The two capacities
-    // follow the entity's stream count (srp_capacity.hpp), and where they are the same there is no such file.
-    constexpr size_t goals = ListenerBindings{}.capacity();
-    constexpr size_t count = std::min(goals + 4, SavedListenerBindings{}.capacity());
-    if constexpr (count <= goals) {
-        SKIP("a Milan file holds no more bindings than the IEEE listener has goals");
-    }
     SavedListenerBindings bindings{};
     for (uint16_t sink = 0; sink < nanoavb::NanoAvbMilanAcmpListener::MAX_STREAMS; ++sink) {
         bindings.push_back(milan_binding(sink, 0xAB, 0, 0xCD, false));
     }
     auto const text = serialize_milan_listener_bindings({bindings.data(), bindings.size()});
-    EXPECT_EQ(parse_saved_listener_bindings(text)->size(), size_t{32});
-    EXPECT_EQ(parse_listener_bindings(text)->size(), size_t{32});
+    EXPECT_EQ(parse_saved_listener_bindings(text)->size(), nanoavb::NanoAvbMilanAcmpListener::MAX_STREAMS);
+    EXPECT_EQ(parse_listener_bindings(text)->size(), nanoavb::NanoAvbMilanAcmpListener::MAX_STREAMS);
 }
 
 TEST(listener_bindings, a_milan_file_round_trips_and_a_missing_one_is_empty)

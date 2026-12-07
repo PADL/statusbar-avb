@@ -29,6 +29,7 @@
 #include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/nanoavb/nanoavb_acmp.hpp"
 #include "statusbar/nanoavb/nanoavb_test_support.hpp"
+#include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
@@ -639,6 +640,19 @@ auto srp_state_on(nanoavb::NanoAvbComponents& components, uint16_t const i, ieee
 
 }  // namespace
 
+namespace {
+
+/// A consumer in avtp::Nanoseconds as a StreamConsumeFn, its times converted.
+template <typename F>
+auto timed(F f)
+{
+    return [f](uint8_t const ch, std::span<float const> const samples, uint64_t const pts, uint64_t const period) mutable {
+        f(ch, samples, avtp::Nanoseconds{static_cast<int64_t>(pts)}, avtp::Nanoseconds{static_cast<int64_t>(period)});
+    };
+}
+
+}  // namespace
+
 // Milan v1.3 8.3.5.1: an input on AVB interface 1 is declared by that interface's MSRP and joins its
 // talker's group on that interface's port; each port is drained.
 TEST(listener_two_interfaces, an_input_on_interface_1_declares_joins_and_receives_there)
@@ -646,7 +660,7 @@ TEST(listener_two_interfaces, an_input_on_interface_1_declares_joins_and_receive
     auto donor = make_two_interface_donor();
     auto& components = donor->components();
     std::atomic<int64_t> gptp{4'000'000'000LL};
-    ListenerStreams ls{1'000'000, 96'000, components, gptp, nullptr};
+    ListenerStreams ls{1'000'000, components, gptp, nullptr};
     StreamPort port0;
     StreamPort port1;
     EXPECT_TRUE(port0.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
@@ -711,7 +725,7 @@ TEST(listener_two_interfaces, a_redundant_pair_renders_each_avtpdu_once_from_whi
 {
     auto donor = make_two_interface_donor();
     std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
     auto primary = make_aaf_spec(0);
     primary.redundant_peer = 1;
     auto secondary = make_aaf_spec(1);
@@ -725,17 +739,17 @@ TEST(listener_two_interfaces, a_redundant_pair_renders_each_avtpdu_once_from_whi
     ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
     std::vector<avtp::Nanoseconds> rendered{};
     int channels = 0;
-    ls.set_consume_timed(
-        0, [&rendered, &channels](uint8_t const ch, std::span<float const>, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
+    ls.set_consume(
+        0, timed([&rendered, &channels](uint8_t const ch, std::span<float const>, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
             ++channels;
             if (ch == 0) {
                 rendered.push_back(pts);
             }
-        });
+        }));
     int secondary_own = 0;
-    ls.set_consume_timed(1, [&secondary_own](uint8_t const ch, std::span<float const>, avtp::Nanoseconds, avtp::Nanoseconds) {
-        secondary_own += ch == 0 ? 1 : 0;
-    });
+    ls.set_consume(1, timed([&secondary_own](uint8_t const ch, std::span<float const>, avtp::Nanoseconds, avtp::Nanoseconds) {
+                       secondary_own += ch == 0 ? 1 : 0;
+                   }));
 
     constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
     constexpr avtp::Nanoseconds PACKET{125'000};
@@ -823,7 +837,7 @@ TEST(listener_two_interfaces, a_drain_reads_each_port_on_its_own_time_whatever_i
 {
     auto donor = make_two_interface_donor();
     std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
     StreamPort port0;
     StreamPort port1;
     EXPECT_TRUE(port0.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
@@ -837,11 +851,11 @@ TEST(listener_two_interfaces, a_drain_reads_each_port_on_its_own_time_whatever_i
     EXPECT_TRUE(ls.open_stream(secondary).has_value());
     ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
     std::vector<avtp::Nanoseconds> heard{};
-    ls.set_consume_timed(1, [&heard](uint8_t const ch, std::span<float const>, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
-        if (ch == 0) {
-            heard.push_back(pts);
-        }
-    });
+    ls.set_consume(1, timed([&heard](uint8_t const ch, std::span<float const>, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
+                       if (ch == 0) {
+                           heard.push_back(pts);
+                       }
+                   }));
 
     constexpr avtp::Nanoseconds TIMELINE{1'795'000'000'000'000'000};
     constexpr avtp::Nanoseconds PRIMARY_AHEAD{20'000'000'000};
@@ -903,7 +917,7 @@ TEST(listener_two_interfaces, a_crf_pair_feeds_the_recovery_from_whichever_netwo
 {
     auto donor = make_two_interface_donor();
     std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
     EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
     ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
@@ -984,7 +998,7 @@ TEST(listener_two_interfaces, a_crf_pair_holds_only_when_neither_network_gives_i
 {
     auto donor = make_two_interface_donor();
     std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
     EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
     ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
@@ -1040,7 +1054,7 @@ TEST(listener_two_interfaces, a_crf_pair_holds_at_once_when_both_networks_go_unc
 {
     auto donor = make_two_interface_donor();
     std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
     EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
     ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
@@ -2134,6 +2148,38 @@ TEST(listener_media_timestamps, an_am824_inputs_timestamps_reach_its_consumer_wi
         EXPECT_TRUE(seen[i].rx > seen[i - 1].rx);
     }
     EXPECT_NE(seen[0].source, 0U);
+
+    // Milan v1.3 4.4.2.3: AVTPDUs with tu set, and those of the free-wheel time after, hand recovery no
+    // timestamp, and its hold is told for each.
+    int holds = 0;
+    EXPECT_TRUE(ls.set_timestamp_hold(0, [&holds] { ++holds; }));
+    size_t const before_tu = seen.size();
+    auto const receive = [&](int64_t const k, bool const tu) {
+        avtp::Am824Pdu pdu{};
+        pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
+        std::array<uint8_t, avtp::Am824Pdu::HEADER_LENGTH + (6 * 8 * 4)> frame{};
+        auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
+        avtp::Nanoseconds const at{NOW.count() + (k * PACKET_NS)};
+        (void)avtp::am824_serialize_mbla(talker, pdu, payload, 6, at + AHEAD, [](uint8_t, std::span<float>) {});
+        pdu.stream_header.set_tu(tu);
+        span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
+        span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
+        ls.on_stream_rx_frame(frame, at);
+    };
+    for (int64_t k = 5; k < 13; ++k) {
+        receive(k, true);
+    }
+    EXPECT_EQ(seen.size(), before_tu);
+    EXPECT_EQ(holds, 8);
+    receive(13, false);  // tu reset, inside the free-wheel time
+    EXPECT_EQ(seen.size(), before_tu);
+    EXPECT_EQ(holds, 9);
+    int64_t const past = 12 + (ListenerStreams::FREEWHEEL_AFTER_TU.count() / PACKET_NS);
+    for (int64_t k = past; k < past + 8; ++k) {  // at and past its end: timestamps flow again
+        receive(k, false);
+    }
+    EXPECT_TRUE(seen.size() > before_tu);
+    EXPECT_EQ(holds, 9);
 }
 
 namespace {
@@ -2399,7 +2445,47 @@ TEST(listener_crf, the_tu_and_mr_bits_and_the_sequence_number_of_a_crf_avtpdu_ar
     crf.receive(2);
     EXPECT_EQ(crf.counters().seq_num_mismatch.load(), 1U);
     EXPECT_EQ(crf.counters().frames_rx.load(), 21U);
-    EXPECT_EQ(crf.fed, 21);
+    EXPECT_EQ(crf.fed, 12);  // the three with tu and the six in the free-wheel time after them feed nothing
+}
+
+// Milan v1.3 4.4.2.3, IEEE 1722-2016 4.4.4.7: a timestamp whose AVTPDU has tu set is not one to recover a
+// media clock from, and after tu is reset the listener goes on free-wheeling for a time. Those AVTPDUs are
+// received and counted; their timestamps reach no consumer, and the recovery is told to hold each time.
+TEST(listener_crf, uncertain_timestamps_and_the_free_wheel_time_after_them_feed_nothing)
+{
+    CrfInputUnderTest crf;
+    int holds = 0;
+    EXPECT_FALSE(crf.ls.set_timestamp_hold(7, [] {}));  // no such input
+    EXPECT_TRUE(crf.ls.set_timestamp_hold(1, [&holds] { ++holds; }));
+    crf.receive(10);
+    EXPECT_EQ(crf.fed, 10);
+    EXPECT_EQ(holds, 0);
+
+    crf.tu = true;
+    crf.receive(3);
+    EXPECT_EQ(crf.fed, 10);
+    EXPECT_EQ(holds, 3);
+
+    // tu is reset. The free-wheel time runs from the last AVTPDU that had it: the AVTPDUs 2 ms apart
+    // up to just short of it are still kept back, and the one at it is fed.
+    crf.tu = false;
+    int const within = static_cast<int>(ListenerStreams::FREEWHEEL_AFTER_TU / CrfInputUnderTest::PDU_PERIOD) - 1;
+    crf.receive(within);
+    EXPECT_EQ(crf.fed, 10);
+    EXPECT_EQ(holds, 3 + within);
+    crf.receive(4);
+    EXPECT_EQ(crf.fed, 14);
+    EXPECT_EQ(holds, 3 + within);
+
+    // One more with tu starts the time again.
+    crf.tu = true;
+    crf.receive(1);
+    crf.tu = false;
+    crf.receive(2);
+    EXPECT_EQ(crf.fed, 14);
+    EXPECT_EQ(holds, 3 + within + 3);
+    EXPECT_EQ(crf.counters().timestamp_uncertain.load(), 4U);
+    EXPECT_EQ(crf.counters().frames_rx.load(), static_cast<uint32_t>(10 + 3 + within + 4 + 3));
 }
 
 TEST(listener_crf, the_lock_step_of_a_crf_input_is_judged_at_the_streams_rate_and_not_the_entitys)
