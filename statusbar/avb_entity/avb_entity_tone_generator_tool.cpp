@@ -93,10 +93,10 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
     args::ArgumentSpecs specs;
     ptpclient::add_ptp_arg_specs(specs, config.ptp_app);
     avb_entity::add_common_entity_arg_specs(specs, config.entity, config.tool);
-    // This tool runs neither the RX drain timer nor the TX kicker the audio-io
-    // tool runs, so the shared config's defaults for them must not apply: the
-    // reactor drains its inputs and the media tick kicks. Set here, not
-    // exposed as arguments, so nothing can turn them on.
+    // This tool runs no RX drain timer, so the shared config's defaults for it
+    // must not apply: the reactor drains its inputs. The TX kicker runs when
+    // the stream frames are spread (kick_for_shaping, after the arguments);
+    // otherwise the media tick kicks. Set here, not exposed as arguments.
     config.entity.stream_rx_rt_timer = false;
     config.entity.stream_tx_kicker = false;
     config.entity.stream_tx_kick_in_rx_timer = false;
@@ -313,11 +313,21 @@ void stop_entity(Entity& entity)
     std::print("Entity stopped.\n");
 }
 
+/// The shared runner's main loop with the TX kicker around it (stream_tx.kicker, when the frames are spread).
+auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, Entity& entity, Config const& config)
+    -> avb_entity::MainLoopResult
+{
+    auto tx_kicker = avb_entity::make_tx_kicker(entity, ctx);
+    avb_entity::start_tx_kicker(tx_kicker, entity, ctx);
+    avb_entity::EntityRunnerHooks const hooks{.stop_timers = [&tx_kicker]() { (void)tx_kicker.stop(); }};
+    return avb_entity::run_entity_main_loop(reactor, ctx, entity, config.tool, packet_period_ns(entity), hooks);
+}
+
 /// The main loop until shutdown, then @p entity stopped and its final status printed: the exit code.
 auto loop_then_stop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, Entity& entity, Config const& config) -> int
 {
     std::print("\nStarting main loop (Ctrl-C to stop)...\n\n");
-    auto loop_result = avb_entity::run_entity_main_loop(reactor, ctx, entity, config.tool, packet_period_ns(entity));
+    auto loop_result = run_main_loop(reactor, ctx, entity, config);
     std::print("\n\nShutting down...\n");
     stop_entity(entity);
     avb_entity::print_final_status(entity, loop_result, config.tool.dump_stats_on_exit);
@@ -348,10 +358,17 @@ auto run_entity(Entity& entity, Config& config) -> int
     return loop_then_stop(reactor, *ctx_result, entity, config);
 }
 
+/// The process set to run: shutdown signals handled, the TX kicker wanted when the frames are spread.
+void prepare_run(Config& config)
+{
+    realtime::setup_shutdown_signal_handlers();
+    avb_entity::kick_for_shaping(config.entity);
+}
+
 /// The entity made from @p config, its configuration printed, and run: the exit code.
 auto make_and_run_entity(Config& config) -> int
 {
-    realtime::setup_shutdown_signal_handlers();
+    prepare_run(config);
     auto entity_result = Entity::create(std::move(config.entity), config.base_midi_note);
     if (!entity_result) {
         std::print(stderr, "Error: Failed to create entity: {}\n", entity_result.error().message());

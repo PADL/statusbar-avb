@@ -35,6 +35,7 @@
 #include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
 #include "statusbar/avb_entity/avb_entity_reactor_clock.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
+#include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
 #include "statusbar/config/config.hpp"
 #include "statusbar/gptp/gptp_format.hpp"
@@ -243,6 +244,13 @@ inline void add_network_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCo
         "the 1722 dynamic pool via MAAP at startup). Default empty: maap, under either profile.",
         entity.stream_address_mode,
         [&entity](auto v) { entity.stream_address_mode = std::string{v}; });
+    specs.add<std::string>(
+        "stream.shaping",
+        "How stream frames are shaped (Milan v1.3 4.3.4): 'spread' (default) spreads each wake's frames on each AVB "
+        "interface evenly across the wake, each held until its departure and sent by the TX kicker timer "
+        "(stream_tx.kicker); 'none' sends them back to back.",
+        entity.stream_shaping,
+        [&entity](auto v) { entity.stream_shaping = std::string{v}; });
     specs.add<std::string>(
         "stream.maap_range_file",
         "Under stream.address_mode=maap: a file the defended MAAP block is saved to and probed first from at the next "
@@ -526,6 +534,54 @@ template <typename Entity>
         return std::nullopt;
     }
     return std::optional<ptpclient::PtpAppContext>{std::move(*clock)};
+}
+
+/// The TX kicker is wanted when the stream frames are spread (stream.shaping): they wait in the talker's
+/// hold for a kick off the media tick. For a tool that otherwise kicks in the media tick; before the
+/// entity is made from @p entity.
+inline void kick_for_shaping(AvbEntityAudioIOConfig& entity) noexcept
+{
+    entity.stream_tx_kicker = entity.stream_shaping != "none";
+}
+
+/// The TX kicker (stream_tx.kicker): a PTP timer on core stream_tx.cpu, every stream_tx.period_us, that
+/// kicks the entity's stream transmit, sending the held frames due by its wake. Its wakes need no
+/// accuracy: a frame leaves at the first wake at or after its departure, and a late wake sends what is
+/// due back to back, the limit of the hardware and the CPU it shares.
+template <typename Entity>
+[[nodiscard]] auto make_tx_kicker(Entity& entity, ptpclient::PtpAppContext const& ctx)
+{
+    return ptpclient::make_ptp_timer(
+        *ctx.bridge,
+        static_cast<int64_t>(entity.config().stream_tx_period_us) * 1'000,
+        [&entity](StatusValue<ptpclient::TimerWakeInfo> const& wake) {
+            if (wake) {
+                entity.kick_stream_tx(wake->actual_raw);
+            }
+        },
+        ctx.compensation_ns,
+        ctx.enable_realtime,
+        entity.config().stream_tx_cpu_affinity);
+}
+
+/// @p kicker started when stream_tx.kicker asks for it; one that will not start leaves the kick in the
+/// media tick, the frames back to back and none held.
+template <typename Timer, typename Entity>
+void start_tx_kicker(Timer& kicker, Entity& entity, ptpclient::PtpAppContext const& ctx)
+{
+    if (!entity.config().stream_tx_kicker) {
+        return;
+    }
+    kicker.set_lock_memory(ctx.lock_memory);
+    if (auto const started = kicker.start(); !started) {
+        entity.kick_from_media_tick();
+        std::print(stderr, "Warning: stream TX kicker failed to start ({}); the media tick kicks\n", started.error().message());
+        return;
+    }
+    std::print(
+        "Stream TX: SCHED_FIFO kicker on core {} @ {} us tick\n",
+        entity.config().stream_tx_cpu_affinity,
+        entity.config().stream_tx_period_us);
 }
 
 /// The longest the main loop waits in one reactor cycle.

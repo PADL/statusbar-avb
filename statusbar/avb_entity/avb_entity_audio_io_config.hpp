@@ -328,6 +328,11 @@ struct AvbEntityAudioIOConfig
     /// Each AVB interface acquires its own block: this file is interface 0's,
     /// a further interface's is this name with "." and its index after it.
     std::string stream_maap_range_file{};
+    /// How the talker shapes its stream frames (Milan v1.3 4.3.4, IEEE 802.1Q 34.6.1), under either
+    /// profile: "spread" (the default) spreads the frames of each wake on each AVB interface evenly
+    /// across the wake, each held until its departure and sent by the TX kick (stream_tx_kicker, or the
+    /// RX timer's kick), which must then run off the media tick; "none" sends them back to back.
+    std::string stream_shaping{"spread"};
 
     /// VLAN ID for AVB streams (default: SR Class A VLAN 2)
     uint16_t vlan_id{2};

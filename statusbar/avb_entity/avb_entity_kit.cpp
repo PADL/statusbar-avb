@@ -1909,6 +1909,21 @@ void AvbEntityKit::follow_configured_grandmaster()
     }
 }
 
+void AvbEntityKit::spread_stream_frames(bool const kicked_elsewhere)
+{
+    // Milan v1.3 4.3.4, under either profile: each stream, and the SR class, shaped. The frames wait
+    // for their departures in a hold the kick sends from, so a kick off the media tick must run.
+    bool const wanted = config_.stream_shaping != "none";
+    if (wanted && config_.stream_shaping != "spread") {
+        host_.ctl_log().warning("stream.shaping: not spread or none; the stream frames are spread");
+    }
+    if (wanted && !kicked_elsewhere) {
+        host_.ctl_log().warning("stream.shaping: no TX kick off the media tick (stream_tx.kicker); frames go back to back");
+    }
+    auto const window_ns = TalkerStreams::CLASS_A_INTERVAL_NS * static_cast<int64_t>(std::max<size_t>(1, config_.packets_per_wake));
+    talker_->set_tx_spreading(wanted && kicked_elsewhere ? window_ns : 0);
+}
+
 void AvbEntityKit::follow_interface_1_ptp4l()
 {
     // Interface 1 is its own gPTP end station (Milan v1.3 8.3.4): its own ptp4l names its grandmaster.
@@ -2547,15 +2562,22 @@ void AvbEntityKit::finish_start()
     for (uint16_t i = 1; i < host_.avb_interface_count(); ++i) {
         (void)talker_->open_tx_on(i, stream_port(i));
     }
+    choose_tx_kick();
+    report_inert_controls();
+    notify_talker_gates();  // the slots are open: each gate open now is told
+}
+
+void AvbEntityKit::choose_tx_kick()
+{
     // The TX kick off the media thread (the tool's kicker timer, or its RX
     // timer's tick). The tool must then run that timer, or call
     // kick_from_media_tick() / rx_to_reactor() when it cannot.
     bool const kick_elsewhere = config_.stream_tx_kicker || (config_.stream_tx_kick_in_rx_timer && config_.stream_rx_rt_timer);
-    if (!talker_->set_external_kick(kick_elsewhere)) {
+    bool const kicked_elsewhere = talker_->set_external_kick(kick_elsewhere) && kick_elsewhere;
+    if (kick_elsewhere && !kicked_elsewhere) {
         host_.ctl_log().warning("stream_tx.kicker: no stream port to kick; kicking in the media tick");
     }
-    report_inert_controls();
-    notify_talker_gates();  // the slots are open: each gate open now is told
+    spread_stream_frames(kicked_elsewhere);
 }
 
 void AvbEntityKit::report_inert_controls()

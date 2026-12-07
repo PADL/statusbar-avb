@@ -300,11 +300,15 @@ class AvbEntityKit
 
     /// The TX kick from the tool's SCHED_FIFO kicker timer (config.stream_tx_kicker)
     /// or from its RX timer's tick (config.stream_tx_kick_in_rx_timer).
-    void kick_stream_tx() { talker_->kick_tx(); }
+    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { talker_->kick_tx(now); }
 
     /// The tool could not run the timer that was to kick: the media tick kicks
     /// again, as it does when neither option is set.
-    void kick_from_media_tick() { (void)talker_->set_external_kick(false); }
+    void kick_from_media_tick()
+    {
+        (void)talker_->set_external_kick(false);
+        talker_->set_tx_spreading(0);  // nothing left held: the media tick flushes what it commits
+    }
 
     /// The tool could not run the RX timer start() kept the handler for: hand
     /// the handler to @p reactor so the reactor drains RX as it does by default,
@@ -978,6 +982,11 @@ class AvbEntityKit
     void log_to_control_plane();
     /// The talker's tu follows the grandmaster of this start's Announce handler, none at first.
     void follow_grandmaster();
+    /// Where the TX kick runs, as the configuration says and the port allows, and the frames spread with it.
+    void choose_tx_kick();
+    /// The stream frames spread (stream_shaping), when the TX kick runs off the media tick
+    /// (@p kicked_elsewhere): they wait for their departures in the talker's hold.
+    void spread_stream_frames(bool kicked_elsewhere);
     /// AVB interface 1's grandmaster from its own ptp4l (gptp_ptp4l_uds_1), for an entity on two interfaces.
     void follow_interface_1_ptp4l();
     /// The socket of AVB interface 1's ptp4l: gptp_ptp4l_uds_1, "auto" made the gptp@ instance's.

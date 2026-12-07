@@ -27,6 +27,7 @@
 #include "statusbar/avtp/avtp_crf_stream_output.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/ieee/ieee_protocols.hpp"
+#include "statusbar/itc/itc_message_pipe.hpp"
 #include "statusbar/itc/itc_seqlock_value.hpp"
 #include "statusbar/nanoavb/nanoavb_base.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
@@ -36,6 +37,7 @@
 #include "statusbar/status/status.hpp"
 #include "statusbar/tsn/tsn.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -263,6 +265,27 @@ struct TalkerStreams
     /// instant before each transmit_if_due(); an entity that drives a TalkerStreams itself and
     /// tells it of grandmaster changes calls this once per wake.
     void tell_wake_time(RawTimePoint const now) noexcept { wake_now_ = now; }
+
+    // --- Shaping (Milan v1.3 4.3.4, IEEE 802.1Q 34.6.1) -------------------------------------
+    /// The SR class A measurement interval (IEEE 802.1Q 34.4): the period a stream owes one AVTPDU in.
+    static constexpr int64_t CLASS_A_INTERVAL_NS = 125'000;
+    /// From now on the stream frames of one wake on one AVB interface are spread evenly across
+    /// @p window_ns, the wake's period. A Talker shapes each stream and its SR class (Milan v1.3 4.3.4):
+    /// every stream already sends one AVTPDU per class interval, and spreading keeps the class's frames
+    /// from leaving back to back. Each frame is held with its departure (next_departure) until a kick at
+    /// or after it (kick_tx) sends it, never before; how close to its departure it leaves is how often
+    /// the kicking thread wakes. 0 sends them at once, back to back. Spreading wants the kick on another
+    /// thread (set_external_kick). Before the media thread runs.
+    void set_tx_spreading(int64_t window_ns) noexcept { pacing_window_ns_ = std::max<int64_t>(0, window_ns); }
+    /// Whether stream frames are spread (set_tx_spreading).
+    [[nodiscard]] auto tx_spreading() const noexcept -> bool { return pacing_window_ns_ > 0; }
+    /// Frames sent at once, unspread, because their interface's hold was full. Any thread.
+    [[nodiscard]] auto held_overflows() const noexcept -> uint64_t { return held_overflows_.load(std::memory_order_relaxed); }
+    /// The departure of the next stream frame of AVB interface @p avb_interface in the wake last told
+    /// (tell_wake_time), counted: the k-th frame of the wake on that interface leaves k slots after the
+    /// wake, a slot being the window shared among the AVTPDUs the interface's streams owe in it, plus
+    /// one spare at the end for a stream that owes an extra one (AAF at 44.1 kHz now and then). Media thread.
+    [[nodiscard]] auto next_departure(uint16_t avb_interface) noexcept -> RawTimePoint;
     /// The tu of an AVTPDU sent in the wake last told (tell_wake_time). Media thread.
     [[nodiscard]] auto wake_timestamp_uncertain() const noexcept -> bool { return timestamp_uncertain(wake_now_); }
 
@@ -313,7 +336,13 @@ struct TalkerStreams
     /// atomic pending flag (the kernel's ring protocol is built for a filler
     /// and a kicker), and holding the guard would make the media thread spin
     /// for the length of the syscall it was spared.
-    void kick_tx();
+    ///
+    /// With spreading (set_tx_spreading) the kick first sends the held frames whose departure is at or
+    /// before @p now, the kicking timer's wake: those commits take the guard, which the media thread
+    /// then never holds (it only holds frames). A late wake finds more than one frame due and sends them
+    /// back to back to catch up: on that wake the spacing is lost, the limit of the hardware and the
+    /// kicking thread's wake, never a frame sent before its departure.
+    void kick_tx(RawTimePoint now);
 
     /// TX pcap forwarding (see TxPcapRecorder): the capture window closed and
     /// the file awaits the non-RT flush.
@@ -563,6 +592,30 @@ struct TalkerStreams
     itc::SeqlockValue<TimestampUncertainty> uncertainty_{};
     /// The media wake now being served (tell_wake_time). Media thread only.
     RawTimePoint wake_now_{};
+    /// set_tx_spreading(): the window, and per AVB interface the frames sent in the wake paced_wake_
+    /// (next_departure). Media thread.
+    int64_t pacing_window_ns_{0};
+    RawTimePoint paced_wake_{};
+    std::array<uint32_t, nanoavb::MAX_AVB_INTERFACES> paced_frames_{};
+    /// The open stream outputs on AVB interface @p avb_interface.
+    [[nodiscard]] auto streams_on(uint16_t avb_interface) const noexcept -> uint32_t;
+    /// A spread frame waiting for its departure: its destination, the pcap tap's gPTP stamp, the AVTPDU.
+    struct HeldFrame
+    {
+        ieee::Eui48 dest_mac{};
+        uint64_t tap_gptp_ns{0};
+        uint16_t length{0};
+        std::array<uint8_t, std::max({MAX_AM824_FRAME, MAX_AAF_FRAME, MAX_CRF_FRAME})> bytes{};
+    };
+    /// Spread frames per AVB interface, in departure order: the media thread holds, the kicking thread
+    /// sends what is due. Room for a few wakes of a port's streams.
+    static constexpr size_t HELD_FRAMES = 16;
+    std::array<itc::MessagePipe<HeldFrame, HELD_FRAMES, itc::Policy::Timestamped>, nanoavb::MAX_AVB_INTERFACES> held_{};
+    std::atomic<uint64_t> held_overflows_{0};
+    /// The held frames of AVB interface @p avb_interface due by @p now_ns, committed on @p port. The kicking thread.
+    void send_held(uint16_t avb_interface, StreamPort& port, uint64_t now_ns);
+    /// @p payload of @p slot held until its departure; false, counted, when it cannot be (its hold full).
+    [[nodiscard]] auto hold(TalkerStreamSlot const& slot, std::span<uint8_t const> payload) noexcept -> bool;
     ptpclient::MediaClockGenerator const& media_clock_;
     std::atomic<int64_t> const& last_gptp_ns_;
     std::pmr::memory_resource* mem_resource_;
@@ -598,9 +651,14 @@ struct TalkerStreams
     /// its AVB interface (nothing without one): VLAN tag from config_, source
     /// the port's address, recorded to the pcap tap when that is armed.
     void send_stream_frame(TalkerStreamSlot const& slot, std::span<uint8_t const> payload);
-    void send_on(StreamPort& port, uint16_t avb_interface, ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload);
+    void send_on(
+        StreamPort& port,
+        uint16_t avb_interface,
+        ieee::Eui48 const& dest_mac,
+        std::span<uint8_t const> payload,
+        uint64_t tap_gptp_ns);
     /// Record @p length bytes of @p slot to the pcap tap when armed, then commit on @p port. Under the guard.
-    void commit_stream_frame(StreamPort& port, net::EthernetTxSlot const& slot, size_t length);
+    void commit_stream_frame(StreamPort& port, net::EthernetTxSlot const& slot, size_t length, uint64_t tap_gptp_ns);
     /// The port of @p slot's AVB interface; null when none is bound.
     [[nodiscard]] auto port_for(TalkerStreamSlot const& slot) const noexcept -> StreamPort*;
     /// AVB interface @p avb_interface's port to @p port when it is open, else none; port_ follows.

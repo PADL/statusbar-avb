@@ -581,13 +581,32 @@ void TalkerStreams::follow_streaming(uint16_t const stream_index, bool const on)
 
 void TalkerStreams::send_stream_frame(TalkerStreamSlot const& slot, std::span<uint8_t const> const payload)
 {
-    if (auto* const port = port_for(slot); port != nullptr) {
-        send_on(*port, slot.spec.avb_interface_index, slot.dest_mac, payload);
+    auto* const port = port_for(slot);
+    if (port == nullptr || (tx_spreading() && hold(slot, payload))) {
+        return;  // no port, or held for its departure: the kick sends it
     }
+    send_on(*port, slot.spec.avb_interface_index, slot.dest_mac, payload, last_tx_gptp_ns_);
+}
+
+auto TalkerStreams::hold(TalkerStreamSlot const& slot, std::span<uint8_t const> const payload) noexcept -> bool
+{
+    auto& held = held_.at(std::min<size_t>(slot.spec.avb_interface_index, held_.size() - 1U));
+    if (payload.size() > HeldFrame{}.bytes.size() || !held.can_publish()) {
+        held_overflows_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    HeldFrame frame{.dest_mac = slot.dest_mac, .tap_gptp_ns = last_tx_gptp_ns_, .length = static_cast<uint16_t>(payload.size())};
+    std::ranges::copy(payload, frame.bytes.begin());
+    held.publish(static_cast<uint64_t>(RawTimePoint::clock::to_ns(next_departure(slot.spec.avb_interface_index))), frame);
+    return true;
 }
 
 void TalkerStreams::send_on(
-    StreamPort& port, uint16_t const avb_interface, ieee::Eui48 const& dest_mac, std::span<uint8_t const> const payload)
+    StreamPort& port,
+    uint16_t const avb_interface,
+    ieee::Eui48 const& dest_mac,
+    std::span<uint8_t const> const payload,
+    uint64_t const tap_gptp_ns)
 {
     StreamPort::Guard const guard{port};
     auto tx = port.port().tx_start();
@@ -600,16 +619,37 @@ void TalkerStreams::send_on(
         (void)port.port().tx_cancel(tx->handle);
         return;
     }
-    commit_stream_frame(port, *tx, length);
+    commit_stream_frame(port, *tx, length, tap_gptp_ns);
 }
 
-void TalkerStreams::commit_stream_frame(StreamPort& port, net::EthernetTxSlot const& slot, size_t const length)
+void TalkerStreams::commit_stream_frame(
+    StreamPort& port, net::EthernetTxSlot const& slot, size_t const length, uint64_t const tap_gptp_ns)
 {
     // Recorded before the commit: a ring slot belongs to the kernel after it.
     if (tx_pcap_recorder_.recording()) {
-        tx_pcap_recorder_.record(slot.buffer.first(length), last_tx_gptp_ns_);
+        tx_pcap_recorder_.record(slot.buffer.first(length), tap_gptp_ns);
     }
     (void)port.port().tx_commit(slot.handle, length);
+}
+
+auto TalkerStreams::streams_on(uint16_t const avb_interface) const noexcept -> uint32_t
+{
+    return static_cast<uint32_t>(
+        std::ranges::count(slots_, avb_interface, [](TalkerStreamSlot const& slot) { return slot.spec.avb_interface_index; }));
+}
+
+auto TalkerStreams::next_departure(uint16_t const avb_interface) noexcept -> RawTimePoint
+{
+    if (wake_now_ != paced_wake_) {
+        paced_frames_.fill(0);  // a new wake: each interface starts at its first slot
+        paced_wake_ = wake_now_;
+    }
+    auto const interface = std::min<size_t>(avb_interface, paced_frames_.size() - 1U);
+    // A stream owes one AVTPDU per class interval (125 us for SR class A), so as many per window.
+    int64_t const per_stream = std::max<int64_t>(1, pacing_window_ns_ / CLASS_A_INTERVAL_NS);
+    int64_t const slots = (int64_t{streams_on(avb_interface)} * per_stream) + 1;
+    int64_t const k = paced_frames_.at(interface)++;
+    return wake_now_ + std::chrono::nanoseconds{std::min(k, slots - 1) * pacing_window_ns_ / slots};
 }
 
 void TalkerStreams::flush_tx()
@@ -633,12 +673,23 @@ auto TalkerStreams::set_external_kick(bool const enable) noexcept -> bool
     return !enable || kickable;
 }
 
-void TalkerStreams::kick_tx()
+void TalkerStreams::kick_tx(RawTimePoint const now)
 {
-    for (auto* const port : ports_) {
-        if (port != nullptr) {
-            (void)port->port().tx_flush();
+    auto const now_ns = static_cast<uint64_t>(RawTimePoint::clock::to_ns(now));
+    for (uint16_t i = 0; i < ports_.size(); ++i) {
+        if (ports_.at(i) != nullptr) {
+            send_held(i, *ports_.at(i), now_ns);
+            (void)ports_.at(i)->port().tx_flush();
         }
+    }
+}
+
+void TalkerStreams::send_held(uint16_t const avb_interface, StreamPort& port, uint64_t const now_ns)
+{
+    // Every frame due by now: more than one after a late wake, sent back to back to catch up.
+    while (auto const frame = held_.at(avb_interface).try_consume_due(now_ns)) {
+        send_on(
+            port, avb_interface, frame->dest_mac, std::span<uint8_t const>{frame->bytes}.first(frame->length), frame->tap_gptp_ns);
     }
 }
 

@@ -62,7 +62,8 @@ struct Config
     };
 };
 
-/// The media tick kicks the transmit queue; the stream inputs are drained by a SCHED_FIFO RX timer
+/// The media tick kicks the transmit queue unless the stream frames are spread, when the TX kicker does
+/// (kick_for_shaping, after the arguments); the stream inputs are drained by a SCHED_FIFO RX timer
 /// (stream_rx.rt_timer, on by default as in the audio-io tool), so that the reactor cannot hold a
 /// received packet past its presentation time.
 void tick_kicks(avb_entity::AvbEntityAudioIOConfig& entity)
@@ -263,6 +264,16 @@ void start_rx_timer(Timer& timer, Entity& entity, net::MessageReactor& reactor)
         entity.config().stream_rx_period_us);
 }
 
+/// The RX timer and the TX kicker started as the configuration asks.
+template <typename RxTimer, typename TxTimer>
+void start_timers(
+    RxTimer& rx_timer, TxTimer& tx_kicker, Entity& entity, net::MessageReactor& reactor, ptpclient::PtpAppContext const& ctx)
+{
+    rx_timer.set_lock_memory(ctx.lock_memory);
+    start_rx_timer(rx_timer, entity, reactor);
+    avb_entity::start_tx_kicker(tx_kicker, entity, ctx);
+}
+
 /// The lanes' slips and the RX timer's frames, once per verbose telemetry tick.
 void print_telemetry(Entity const& entity, RxTimerStats const& stats)
 {
@@ -290,11 +301,15 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
         ctx.compensation_ns,
         ctx.enable_realtime,
         entity.config().stream_rx_cpu_affinity);
-    rx_timer.set_lock_memory(ctx.lock_memory);
-    start_rx_timer(rx_timer, entity, reactor);
+    auto tx_kicker = avb_entity::make_tx_kicker(entity, ctx);
+    start_timers(rx_timer, tx_kicker, entity, reactor, ctx);
     avb_entity::EntityRunnerHooks const hooks{
         .extra_telemetry = [&entity, &stats]() { print_telemetry(entity, stats); },
-        .stop_timers = [&rx_timer]() { (void)rx_timer.stop(); }};
+        .stop_timers =
+            [&rx_timer, &tx_kicker]() {
+                (void)rx_timer.stop();
+                (void)tx_kicker.stop();
+            }};
     return avb_entity::run_entity_main_loop(reactor, ctx, entity, config.tool, packet_period_ns(entity), hooks);
 }
 
@@ -340,10 +355,17 @@ void print_configuration(Config const& config, Entity& entity)
     std::print("{}\n", ptp_summary);
 }
 
+/// The process set to run: shutdown signals handled, the TX kicker wanted when the frames are spread.
+void prepare_run(Config& config)
+{
+    realtime::setup_shutdown_signal_handlers();
+    avb_entity::kick_for_shaping(config.entity);
+}
+
 /// The entity made from @p config, its configuration printed, and run: the exit code.
 auto make_and_run_entity(Config& config) -> int
 {
-    realtime::setup_shutdown_signal_handlers();
+    prepare_run(config);
     auto entity_result = Entity::create(std::move(config.entity));
     if (!entity_result) {
         std::print(stderr, "Error: Failed to create entity: {}\n", entity_result.error().message());

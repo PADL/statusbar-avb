@@ -299,7 +299,7 @@ TEST(talker_streams, external_kick_needs_a_port)
     EXPECT_FALSE(talker.external_kick());
     EXPECT_TRUE(talker.set_external_kick(false));
     talker.flush_tx();  // no port: nothing happens, nothing crashes
-    talker.kick_tx();
+    talker.kick_tx(avb_entity::TalkerStreams::RawTimePoint{});
 }
 
 TEST(talker_streams, close_tx_lets_a_restart_open_the_streams_afresh)
@@ -425,13 +425,13 @@ TEST(talker_streams, each_interface_has_its_port_and_a_flush_reaches_every_one)
     talker.flush_tx();
     EXPECT_TRUE((flushes() == std::pair{before.first + 1, before.second + 1}));
     EXPECT_EQ(port1.test_port()->cycles_ended(), port0.test_port()->cycles_ended());
-    talker.kick_tx();
+    talker.kick_tx(avb_entity::TalkerStreams::RawTimePoint{});
     EXPECT_TRUE((flushes() == std::pair{before.first + 2, before.second + 2}));
 
     // close_tx() forgets the ports: a flush or a kick after it reaches neither.
     talker.close_tx();
     talker.flush_tx();
-    talker.kick_tx();
+    talker.kick_tx(avb_entity::TalkerStreams::RawTimePoint{});
     EXPECT_TRUE((flushes() == std::pair{before.first + 2, before.second + 2}));
 }
 
@@ -1253,6 +1253,153 @@ TEST(stream_frame_template, each_change_of_a_stream_s_frames_is_told_and_nothing
     talker.set_on_frames_changed({});
     talker.set_vlan(7, 3);
     EXPECT_EQ(told.size(), size_t{3});  // no hook: nothing more told
+}
+
+namespace {
+
+/// AAF output @p index (48 kHz, 8 channels) on AVB interface @p avb_interface.
+auto open_aaf_on(avb_entity::TalkerStreams& talker, uint16_t const index, uint16_t const avb_interface)
+    -> avb_entity::TalkerStreamSlot*
+{
+    avb_entity::StreamSpec spec{};
+    spec.index = index;
+    spec.format_word = 0x0205022002006000ULL;
+    spec.format = avb_entity::decode_stream_format(spec.format_word);
+    spec.avb_interface_index = avb_interface;
+    EXPECT_TRUE(talker.open_stream(spec, {}, {}).has_value());
+    return talker.slot_for(index);
+}
+
+}  // namespace
+
+// Milan v1.3 4.3.4, IEEE 802.1Q 34.6.1: the SR class is shaped. The frames of one wake on one AVB interface are
+// spread evenly across the window: a slot per AVTPDU its streams owe in it, and one spare at the end; a frame
+// past the last slot leaves at that slot. Each interface counts its own, and a new wake starts again.
+TEST(talker_streams, the_frames_of_a_wake_are_spread_across_it_per_interface)
+{
+    using std::chrono::nanoseconds;
+    using RawTimePoint = avb_entity::TalkerStreams::RawTimePoint;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    (void)open_aaf_on(talker, 0, 0);
+    (void)open_aaf_on(talker, 1, 0);
+    (void)open_aaf_on(talker, 2, 1);
+    EXPECT_FALSE(talker.tx_spreading());
+    talker.set_tx_spreading(-5);  // no window: nothing to spread across
+    EXPECT_FALSE(talker.tx_spreading());
+    talker.set_tx_spreading(125'000);
+    EXPECT_TRUE(talker.tx_spreading());
+
+    RawTimePoint const wake{std::chrono::seconds{5}};
+    talker.tell_wake_time(wake);
+    EXPECT_TRUE(talker.next_departure(0) == wake);  // three slots on interface 0: two streams and a spare
+    EXPECT_TRUE(talker.next_departure(1) == wake);  // two on interface 1
+    EXPECT_TRUE(talker.next_departure(0) == wake + nanoseconds{41'666});
+    EXPECT_TRUE(talker.next_departure(1) == wake + nanoseconds{62'500});
+    EXPECT_TRUE(talker.next_departure(0) == wake + nanoseconds{83'333});  // the spare
+    EXPECT_TRUE(talker.next_departure(0) == wake + nanoseconds{83'333});  // past the last slot: at it
+
+    RawTimePoint const next{wake + nanoseconds{125'000}};
+    talker.tell_wake_time(next);
+    EXPECT_TRUE(talker.next_departure(0) == next);
+
+    // Two packets a wake: twice the window, as many AVTPDUs per stream, the slots as wide.
+    talker.set_tx_spreading(250'000);
+    talker.tell_wake_time(wake);
+    EXPECT_TRUE(talker.next_departure(1) == wake);
+    EXPECT_TRUE(talker.next_departure(1) == wake + nanoseconds{83'333});  // 250 us over two AVTPDUs and a spare
+}
+
+// A spread frame is held until a kick at or after its departure sends it, never before. A late kick finds
+// more than one due and sends them back to back to catch up. Unspread, frames go at once.
+TEST(talker_streams, a_spread_frame_is_held_until_a_kick_at_its_departure)
+{
+    using std::chrono::nanoseconds;
+    using RawTimePoint = avb_entity::TalkerStreams::RawTimePoint;
+    using statusbar::avb_entity::StreamPort;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* const first = open_aaf_on(talker, 0, 0);
+    auto* const second = open_aaf_on(talker, 1, 0);
+    EXPECT_TRUE(first != nullptr && second != nullptr);
+    if (first == nullptr || second == nullptr) {
+        return;
+    }
+    auto const sent = [&port] {
+        size_t n = 0;
+        while (port.test_port()->pop_tx().has_value()) {
+            ++n;
+        }
+        return n;
+    };
+    std::vector<float> const audio(size_t{first->aaf_samples} * 8U);
+    auto const send_both = [&talker, first, second, &audio] {
+        talker.transmit_aaf(*first, talker.presentation_for(*first, 0), first->aaf_samples, audio);
+        talker.transmit_aaf(*second, talker.presentation_for(*second, 0), second->aaf_samples, audio);
+    };
+
+    talker.set_tx_spreading(125'000);
+    RawTimePoint const wake{std::chrono::seconds{7}};
+    talker.tell_wake_time(wake);
+    send_both();
+    EXPECT_EQ(sent(), size_t{0});  // held
+    talker.kick_tx(wake - nanoseconds{1});
+    EXPECT_EQ(sent(), size_t{0});  // before the first departure: nothing
+    talker.kick_tx(wake);
+    EXPECT_EQ(sent(), size_t{1});
+    talker.kick_tx(wake + nanoseconds{41'665});
+    EXPECT_EQ(sent(), size_t{0});
+    talker.kick_tx(wake + nanoseconds{41'666});
+    EXPECT_EQ(sent(), size_t{1});
+
+    RawTimePoint const late{wake + nanoseconds{125'000}};
+    talker.tell_wake_time(late);
+    send_both();
+    talker.kick_tx(late + nanoseconds{200'000});  // a late kick: both due, sent together
+    EXPECT_EQ(sent(), size_t{2});
+    EXPECT_EQ(talker.held_overflows(), uint64_t{0});
+
+    talker.set_tx_spreading(0);
+    send_both();
+    EXPECT_EQ(sent(), size_t{2});  // at once, back to back
+}
+
+// A hold with no room left sends the frame at once rather than lose it, and counts it.
+TEST(talker_streams, a_full_hold_sends_at_once_and_counts_it)
+{
+    using RawTimePoint = avb_entity::TalkerStreams::RawTimePoint;
+    using statusbar::avb_entity::StreamPort;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* const slot = open_aaf_on(talker, 0, 0);
+    EXPECT_TRUE(slot != nullptr);
+    if (slot == nullptr) {
+        return;
+    }
+    talker.set_tx_spreading(125'000);
+    talker.tell_wake_time(RawTimePoint{std::chrono::seconds{9}});
+    std::vector<float> const audio(size_t{slot->aaf_samples} * 8U);
+    for (int k = 0; k < 20; ++k) {  // more than the hold takes, with no kick
+        talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio);
+    }
+    size_t at_once = 0;
+    while (port.test_port()->pop_tx().has_value()) {
+        ++at_once;
+    }
+    EXPECT_TRUE(talker.held_overflows() > 0);
+    EXPECT_EQ(at_once, size_t{talker.held_overflows()});
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_talker_streams_test)

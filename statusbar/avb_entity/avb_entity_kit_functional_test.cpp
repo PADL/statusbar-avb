@@ -209,6 +209,7 @@ auto make_config(uint16_t const vlan_id, std::string_view const profile, bool co
     config.vlan_id = vlan_id;
     config.atdecc_profile = std::string{profile};
     config.milan = milan;
+    config.stream_shaping = "none";  // frames read off the wire at once; spreading has tests of its own
     config.interface_name = "no-such-interface-0";
     // The fixture's interface has no MAAP socket: a test of MAAP says "maap" and opens its
     // port with set_port_opener(); the rest are not about addresses.

@@ -184,6 +184,7 @@ auto make_config(uint16_t const vlan_id, std::string_view const profile, bool co
     config.vlan_id = vlan_id;
     config.atdecc_profile = std::string{profile};
     config.milan = milan;
+    config.stream_shaping = "none";  // frames read off the wire at once; spreading has tests of its own
     config.interface_name = "no-such-interface-0";
     // The fixture's interface has no MAAP socket: a test of MAAP says "maap" and opens its
     // port with set_port_opener(); the rest are not about addresses.
@@ -1467,6 +1468,57 @@ auto start_on_test_port(KitUnderTest& kit, TimePoint const now) -> net::TestPort
 
 // The host's port is the streams': the start keeps it, the talker's frames reach it tagged with
 // the configured VLAN, and the stop closes it as it would one the kit opened.
+// Milan v1.3 4.3.4, taken under either profile: the stream frames are spread unless stream.shaping says
+// none, across one class interval per packet a wake sends, while a TX kick runs off the media tick to send
+// them; a held frame reaches the wire at the kit's kick at its departure. When the media tick takes the
+// kick back, nothing is held.
+TEST(avb_entity_kit_stream_port, the_stream_frames_are_spread_under_either_profile_while_a_kick_runs)
+{
+    using RawTimePoint = TalkerStreams::RawTimePoint;
+    auto const spread = [](std::string_view const profile, std::string_view const shaping, bool const kicker) {
+        auto config = make_config(7, profile);
+        config.stream_shaping = std::string{shaping};
+        config.stream_tx_kicker = kicker;
+        config.stream_tx_kick_in_rx_timer = false;
+        KitUnderTest kit{config};
+        EXPECT_TRUE(start_on_test_port(kit, TimePoint{std::chrono::seconds{1}}) != nullptr);
+        bool const spreading = kit->talker().tx_spreading();
+        EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+        return spreading;
+    };
+    EXPECT_TRUE(spread("milan13", "spread", true));
+    EXPECT_TRUE(spread("classic", "spread", true));
+    EXPECT_FALSE(spread("milan13", "none", true));
+    EXPECT_TRUE(spread("classic", "anything else", true));  // warned, and spread
+    EXPECT_FALSE(spread("milan13", "spread", false));       // no kick off the media tick: back to back
+
+    auto config = make_config(7, "classic");
+    config.stream_shaping = "spread";
+    config.stream_tx_kicker = true;
+    config.packets_per_wake = 2;
+    KitUnderTest kit{config};
+    auto* const wire = start_on_test_port(kit, TimePoint{std::chrono::seconds{1}});
+    auto* const slot = kit->talker().slot_of(StreamKind::aaf);
+    EXPECT_TRUE(wire != nullptr && slot != nullptr);
+    if (wire == nullptr || slot == nullptr) {
+        return;
+    }
+    RawTimePoint const wake{std::chrono::seconds{3}};
+    kit->talker().tell_wake_time(wake);
+    std::vector<float> const audio(size_t{slot->aaf_samples} * slot->spec.format.channels);
+    kit->talker().transmit_aaf(*slot, kit->talker().presentation_for(0), slot->aaf_samples, audio);
+    EXPECT_FALSE(wire->pop_tx().has_value());  // held
+    kit->kick_stream_tx(wake);
+    EXPECT_TRUE(wire->pop_tx().has_value());
+    // Each stream owes two AVTPDUs in a 250 us wake, and there is a spare: so many slots across it.
+    auto const slots = static_cast<int64_t>((kit.talker_specs().size() * 2) + 1);
+    auto const second = kit->talker().next_departure(0);
+    EXPECT_EQ((second - wake).count(), 250'000 / slots);
+    kit->kick_from_media_tick();
+    EXPECT_FALSE(kit->talker().tx_spreading());
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
+}
+
 TEST(avb_entity_kit_stream_port, a_port_opened_before_the_start_carries_the_talkers_frames)
 {
     KitUnderTest kit{make_config(7, "classic")};
