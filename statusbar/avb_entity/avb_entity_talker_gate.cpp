@@ -102,6 +102,14 @@ auto TalkerGate::stamp(uint16_t const idx, bool const ready, RawTimePoint const 
     return was;
 }
 
+auto TalkerGate::held_or_pending(uint16_t const idx) const noexcept -> bool
+{
+    if (idx >= advertise_held_.size()) {
+        return false;
+    }
+    return advertise_held_[idx].load(std::memory_order_relaxed) || address_pending_[idx].load(std::memory_order_acquire);
+}
+
 auto TalkerGate::admitted(uint16_t const idx, RawTimePoint const now) const noexcept -> bool
 {
     // Before anything else, the disabled gate too: a stream whose Talker

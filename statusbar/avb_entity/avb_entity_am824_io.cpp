@@ -11,6 +11,7 @@
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
+#include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_handler.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/buffer/buffer.hpp"
@@ -303,13 +304,39 @@ void AvbEntityAm824IO::attach_stream_rx(net::MessageReactor& reactor)
     }
 }
 
+void AvbEntityAm824IO::wire_data_plane_callbacks()
+{
     // The per-stream transmit gate tracks MSRP Listener Ready + the ACMP connection
-    // count. Re-sets the acmp_talker callbacks wire_stream_callbacks installed for
-    // logging, MERGING the gate publish -- the media timer never reads the reactor-
-    // mutated connection list directly. (Gating is disabled by default for this bench
-    // entity, so the gate is effectively a no-op unless gate_talker_on_listener is set.)
+    // count. (Gating is disabled by default for this bench entity, so the gate admits
+    // every frame unless gate_talker_on_listener is set; an address MAAP has not yet
+    // defended keeps it shut all the same.)
     host_.set_on_listener_ready(
         [this](nanoavb::StreamId const& stream_id, bool ready, TimePoint) { gate_.note_listener_ready(stream_id, ready); });
+    wire_talker_connections();
+    // Listener connect/disconnect -> MSRP reserve + join/leave the talker's multicast
+    // group on the RX socket. Wired as the acmp_listener connection callbacks.
+    host_.components().acmp_listener.set_connection_callbacks(
+        [this](uint16_t stream_index, ieee::Eui64 const& stream_id, ieee::Eui48 dest_mac, TimePoint now) {
+            listener_.on_listener_connected(stream_index, stream_id, dest_mac, now);
+        },
+        [this](uint16_t stream_index, TimePoint now) {
+            listener_.on_listener_disconnected(stream_index, now, StreamInputLoss::released);
+        });
+    // AECP GET_COUNTERS: expose the IEEE 1722.1 STREAM_INPUT health counters
+    // (Clause 7.4.42) for our AM824 listener stream.
+    host_.components().aem_handler.set_get_counters(
+        [this](uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
+            if (descriptor_type == DESCRIPTOR_STREAM_INPUT) {
+                return listener_.fill_stream_input_counters(descriptor_index, valid, counters);
+            }
+            return false;
+        });
+}
+
+void AvbEntityAm824IO::wire_talker_connections()
+{
+    // The ACMP talker connection log, MERGING the gate publish -- the media timer
+    // never reads the reactor-mutated connection list directly.
     host_.components().acmp_talker.set_connection_callbacks(
         [this](uint16_t stream_index, ieee::Eui64 listener_entity_id, uint16_t listener_unique_id) {
             host_.ctl_log().status(
@@ -373,6 +400,7 @@ auto AvbEntityAm824IO::stop(TimePoint const now) -> Status
     // transmits on a reservation made in it, not this run's.
     close_streams();
     gate_.notify_talker_withdrawn();
+    addresses_.stop(now);  // Table B.7 Release!
     return host_.stop_control_plane(now);
 }
 

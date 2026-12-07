@@ -215,7 +215,7 @@ class AvbEntityAudioIO
     void set_interface_usable(uint16_t const i, bool const usable) noexcept { kit_.set_interface_usable(i, usable); }
     /// The TX kick told the time, @p now, the kicking timer's wake: the held stream frames due by then go
     /// (AvbEntityKit::kick_stream_tx). kick_stream_tx() with no time sends every one held.
-    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }
+    [[nodiscard]] auto kick_stream_tx(TalkerStreams::RawTimePoint const now) -> Status { return kit_.kick_stream_tx(now); }
 
     /// Process one audio packet period (called from PTP timer at 8000 Hz):
     /// generate audio once, then transmit both an AM824 and an AAF packet.
