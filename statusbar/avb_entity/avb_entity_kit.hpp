@@ -978,6 +978,10 @@ class AvbEntityKit
     void log_to_control_plane();
     /// The talker's tu follows the grandmaster of this start's Announce handler, none at first.
     void follow_grandmaster();
+    /// AVB interface 1's grandmaster from its own ptp4l (gptp_ptp4l_uds_1), for an entity on two interfaces.
+    void follow_interface_1_ptp4l();
+    /// The socket of AVB interface 1's ptp4l: gptp_ptp4l_uds_1, "auto" made the gptp@ instance's.
+    [[nodiscard]] auto interface_1_ptp4l_uds() const -> std::string;
     /// The host takes the grandmaster from ptp4l, or from the Announces, as gptp_grandmaster_source says.
     void follow_configured_grandmaster();
     /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.

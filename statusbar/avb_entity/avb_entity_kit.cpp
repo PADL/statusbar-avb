@@ -1901,11 +1901,28 @@ void AvbEntityKit::follow_configured_grandmaster()
     if (config_.gptp_grandmaster_source == "ptp4l") {
         host_.follow_ptp4l_grandmaster(
             ptpclient::PtpManagementConfig{.uds_address = config_.gptp_ptp4l_uds, .domain = config_.gptp_ptp4l_domain});
+        follow_interface_1_ptp4l();
         return;
     }
     if (config_.gptp_grandmaster_source != "announces") {
         host_.ctl_log().warning("gptp.grandmaster_source: not ptp4l or announces; the Announces name the grandmaster");
     }
+}
+
+void AvbEntityKit::follow_interface_1_ptp4l()
+{
+    // Interface 1 is its own gPTP end station (Milan v1.3 8.3.4): its own ptp4l names its grandmaster.
+    if (config_.further_interfaces.empty() || config_.gptp_ptp4l_uds_1.empty()) {
+        return;
+    }
+    host_.follow_ptp4l_grandmaster(
+        ptpclient::PtpManagementConfig{.uds_address = interface_1_ptp4l_uds(), .domain = config_.gptp_ptp4l_domain}, 1);
+}
+
+auto AvbEntityKit::interface_1_ptp4l_uds() const -> std::string
+{
+    return config_.gptp_ptp4l_uds_1 == "auto" ? "/var/run/ptp4l-" + config_.further_interfaces.front().name
+                                              : config_.gptp_ptp4l_uds_1;
 }
 
 void AvbEntityKit::attach_control_plane(TimePoint const now)

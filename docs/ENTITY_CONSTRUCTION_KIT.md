@@ -1162,6 +1162,13 @@ of notified. `gptp.ptp4l_domain` must be ptp4l's domainNumber, 0 by
 default. Off Linux no client can be made, and the Announces name the
 grandmaster whatever the key says.
 
+An entity on two AVB interfaces asks each interface's own ptp4l, since
+each is its own gPTP end station (Milan v1.3 8.3.4).
+`gptp.ptp4l_uds_1` is interface 1's socket: `auto`, the default, is
+`/var/run/ptp4l-<interface_1>`, where linuxptp4avb's `gptp@<interface_1>`
+instance answers; empty leaves interface 1 on the Announces it sees. Both
+take `gptp.ptp4l_domain`.
+
 The entity's gPTP state machine locks when a grandmaster comes into force,
 so an entity whose ptp4l never answers (not running, another domain, a
 socket it may not open) never locks and never advertises: the ctl log

@@ -119,7 +119,9 @@ Section 8): AVB_INTERFACE 1 runs on that interface with its own gPTP,
 ADP, MVRP, MSRP, MAAP, stream port, link monitor and lock timeout, and
 carries the stream outputs the model puts on it, their timestamps on
 that network's gPTP time from the PHC behind it (`--ptp.device_1` names
-another). "Two AVB interfaces" in
+another). Its grandmaster comes from its own ptp4l's socket,
+`--gptp.ptp4l_uds_1`, by default `/var/run/ptp4l-<interface_1>` (the
+`gptp@<interface_1>` instance of linuxptp4avb). "Two AVB interfaces" in
 `ENTITY_CONSTRUCTION_KIT.md` has what is done and what is still to come.
 
 ## ATDECC — control & inspection

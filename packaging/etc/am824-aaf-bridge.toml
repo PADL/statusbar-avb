@@ -36,9 +36,12 @@ interface = "eth0"
 # a controller connects each to the talker's stream on its network, and the
 # bridge plays (or follows the clock of) whichever arrives. Name the second
 # network interface with interface_1; its PHC gives those streams their
-# timestamps (ptp.device_1 names another). It has its own entity model ID
-# too. To use it, uncomment these two lines and give the [entity] model_id at
-# the end "70:b3:d5:ff:fe:ed:c0:06":
+# timestamps (ptp.device_1 names another). Run a second ptp4l on it with
+# `systemctl enable --now gptp@eth1` (linuxptp4avb 0.4.4 or later): the
+# entity takes interface 1's grandmaster from that instance's socket
+# (gptp.ptp4l_uds_1, by default /var/run/ptp4l-<interface_1>). It has its
+# own entity model ID too. To use it, uncomment these two lines and give
+# the [entity] model_id at the end "70:b3:d5:ff:fe:ed:c0:06":
 #
 # descriptor-storage = "/usr/local/share/statusbar-avb/entity_am824_aaf_bridge_redundant.bin"
 # interface_1 = "eth1"

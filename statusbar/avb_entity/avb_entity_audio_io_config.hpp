@@ -264,7 +264,15 @@ struct AvbEntityAudioIOConfig
     /// subscription; its read-only one (uds_ro_address) is polled instead.
     std::string gptp_ptp4l_uds{"/var/run/ptp4l"};
     /// ptp4l's domainNumber: ptp4l answers management only in its own domain.
+    /// AVB interface 1's ptp4l takes the same one.
     uint8_t gptp_ptp4l_domain{0};
+    /// The uds_address of AVB interface 1's own ptp4l, for an entity on two AVB
+    /// interfaces under gptp_grandmaster_source "ptp4l": each interface is its
+    /// own gPTP end station (Milan v1.3 8.3.4). "auto" is
+    /// /var/run/ptp4l-<interface 1's name>, where linuxptp4avb's gptp@ instance
+    /// for it answers; empty leaves interface 1 taking its grandmaster from the
+    /// Announces it sees.
+    std::string gptp_ptp4l_uds_1{"auto"};
 
     /// The specification the entity answers to where IEEE 1722.1-2021 and
     /// Milan v1.3 differ: "classic" reads 1722.1 as written; "milan13" applies

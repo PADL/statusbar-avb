@@ -179,6 +179,14 @@ inline void add_gptp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfi
         "Default /var/run/ptp4l.",
         entity.gptp_ptp4l_uds,
         [&entity](auto v) { entity.gptp_ptp4l_uds = std::string{v}; });
+    specs.add<std::string>(
+        "gptp.ptp4l_uds_1",
+        "AVB interface 1's ptp4l management socket (with interface_1 and gptp.grandmaster_source=ptp4l): each "
+        "interface is its own gPTP end station with its own ptp4l. Default 'auto': /var/run/ptp4l-<interface_1>, the "
+        "socket of linuxptp4avb's gptp@<interface_1> instance. Empty: interface 1's grandmaster comes from the "
+        "Announces it sees.",
+        entity.gptp_ptp4l_uds_1,
+        [&entity](auto v) { entity.gptp_ptp4l_uds_1 = std::string{v}; });
     specs.add<uint8_t>(
         "gptp.ptp4l_domain",
         "ptp4l's domainNumber: it answers management only in its own domain. Default 0.",

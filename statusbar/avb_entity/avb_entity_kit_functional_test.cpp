@@ -3260,8 +3260,8 @@ namespace {
 /// answers the last sender, as ptp4l's uds transport does.
 struct StandInPtp4l
 {
-    explicit StandInPtp4l(std::filesystem::path const& dir)
-        : path{(dir / "ptp4l").string()}
+    explicit StandInPtp4l(std::filesystem::path const& dir, std::string_view const name = "ptp4l")
+        : path{(dir / name).string()}
         , fd{::socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0)}
     {
         sockaddr_un address{};
@@ -5538,6 +5538,73 @@ void second_stream_on_interface_1(StreamSpecs& specs)
 }
 
 }  // namespace
+
+// Milan v1.3 8.3.4: each interface is its own gPTP end station with its own ptp4l. Under
+// gptp.grandmaster_source=ptp4l interface 1 asks its own socket: by default the one linuxptp4avb's
+// gptp@<interface> instance opens; empty leaves it on the Announces it sees.
+TEST(avb_entity_kit_two_interfaces, each_interface_asks_its_own_ptp4l)
+{
+    auto const sockets = [](std::string_view const source, std::string_view const uds_1) {
+        auto config = two_interface_config("milan13");
+        config.gptp_grandmaster_source = std::string{source};
+        config.gptp_ptp4l_uds_1 = std::string{uds_1};
+        KitUnderTest kit{config, std::nullopt, second_stream_on_interface_1};
+        EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+        auto const asked = std::pair{kit->host().ptp4l_socket(0), kit->host().ptp4l_socket(1)};
+        EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+        return asked;
+    };
+    auto const by_default = sockets("ptp4l", "auto");
+    EXPECT_TRUE(by_default.first == std::optional<std::string>{"/var/run/ptp4l"});
+    EXPECT_TRUE(by_default.second == std::optional<std::string>{"/var/run/ptp4l-no-such-interface-1"});
+    EXPECT_TRUE(sockets("ptp4l", "/run/other-ptp4l").second == std::optional<std::string>{"/run/other-ptp4l"});
+    EXPECT_FALSE(sockets("ptp4l", "").second.has_value());
+    auto const announces = sockets("announces", "auto");
+    EXPECT_FALSE(announces.first.has_value() || announces.second.has_value());
+
+    KitUnderTest one{make_config(2, "milan13")};  // one interface: no socket for a second
+    EXPECT_FALSE(one->host().ptp4l_socket(1).has_value());
+}
+
+#if defined(__linux__)
+
+// Each interface's grandmaster is the one its own ptp4l follows, whatever the other's follows.
+TEST(avb_entity_kit_two_interfaces, interface_1s_grandmaster_comes_from_its_own_ptp4l)
+{
+    namespace mts = ptpclient::management_test_support;
+    auto const dir = std::filesystem::temp_directory_path() / std::format("kit-ptp4l-two-{}", ::getpid());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    StandInPtp4l ptp4l_0{dir, "ptp4l"};
+    StandInPtp4l ptp4l_1{dir, "ptp4l-1"};
+    auto config = two_interface_config("milan13");
+    config.gptp_grandmaster_source = "ptp4l";
+    config.gptp_ptp4l_uds = ptp4l_0.path;
+    config.gptp_ptp4l_uds_1 = ptp4l_1.path;
+    KitUnderTest kit{config, std::nullopt, second_stream_on_interface_1};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto& host = kit->host();
+    EXPECT_TRUE(host.net_handlers(1)->gptp_handler().grandmaster_source() == nanoavb::GrandmasterSource::followed);
+    Eui64 const on_a{0x00, 0x1C, 0xAB, 0xFF, 0xFE, 0x00, 0x00, 0x0A};
+    Eui64 const on_b{0x00, 0x1C, 0xAB, 0xFF, 0xFE, 0x00, 0x00, 0x0B};
+
+    (void)kit.reactor().poll_once(0);  // each client probes its ptp4l
+    EXPECT_TRUE(ptp4l_0.drain() > 0);
+    EXPECT_TRUE(ptp4l_1.drain() > 0);
+    ptp4l_1.answer(mts::response(ptpclient::management_id::parent_data_set, mts::parent_data(on_b)));
+    ptp4l_0.answer(mts::response(ptpclient::management_id::parent_data_set, mts::parent_data(on_a)));
+    (void)kit.reactor().poll_once(0);
+    EXPECT_EQ(host.net_handlers(0)->gptp_handler().grandmaster_identity().to_eui64(), on_a);
+    EXPECT_EQ(host.net_handlers(1)->gptp_handler().grandmaster_identity().to_eui64(), on_b);
+    auto const* state = host.ptp4l_state(1);
+    EXPECT_TRUE(state != nullptr && state->status == ptpclient::PtpManagementStatus::locked);
+
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+    EXPECT_TRUE(host.ptp4l_state(1) == nullptr);
+    std::filesystem::remove_all(dir);
+}
+
+#endif
 
 // Milan v1.3 8.3.2.5: a stream's ACMP goes by its interface; its StreamID is that interface's NIC's
 // (IEEE 1722-2025 4.4.4.11); GET_MILAN_INFO says REDUNDANCY for an entity running a pair (5.4.4.1).

@@ -216,53 +216,75 @@ void AvbEntityHost::release_net_handlers()
 // The grandmaster ptp4l follows
 //
 
-void AvbEntityHost::follow_ptp4l_grandmaster(ptpclient::PtpManagementConfig config)
+void AvbEntityHost::follow_ptp4l_grandmaster(ptpclient::PtpManagementConfig config, uint16_t const avb_interface)
 {
-    ptp4l_config_ = std::move(config);
+    if (avb_interface < ptp4l_.size()) {
+        ptp4l_.at(avb_interface).config = std::move(config);
+    }
 }
 
 void AvbEntityHost::attach_ptp4l(net::MessageReactor& reactor)
 {
-    if (!ptp4l_config_.has_value() || ptp4l_port_ != nullptr) {
+    for (uint16_t i = 0; i < run_count_; ++i) {
+        attach_ptp4l_on(i, reactor);
+    }
+}
+
+void AvbEntityHost::attach_ptp4l_on(uint16_t const avb_interface, net::MessageReactor& reactor)
+{
+    if (!wants_ptp4l_port(avb_interface)) {
         return;
     }
-    auto port =
-        Ptp4lGrandmasterPort::create(*ptp4l_config_, [this](int64_t const now_ns, ptpclient::PtpManagementState const& state) {
-            on_ptp4l_state(now_ns, state);
+    auto port = Ptp4lGrandmasterPort::create(
+        *ptp4l_.at(avb_interface).config, [this, avb_interface](int64_t const now_ns, ptpclient::PtpManagementState const& state) {
+            on_ptp4l_state(avb_interface, now_ns, state);
         });
     if (!port) {
-        ctl_log().warning("ptp4l: no management client (errno {}): the grandmaster comes from the Announces", port.error().value());
+        ctl_log().warning(
+            "ptp4l of interface {}: no management client (errno {}): its grandmaster comes from the Announces",
+            avb_interface,
+            port.error().value());
         return;
     }
-    run(0).net_handlers->gptp_handler().use_followed_grandmaster();  // interface 0's ptp4l
-    ptp4l_port_ = port->get();
+    run(avb_interface).net_handlers->gptp_handler().use_followed_grandmaster();  // that interface's own ptp4l
+    ptp4l_.at(avb_interface).port = port->get();
     reactor.add(std::move(*port));
+}
+
+auto AvbEntityHost::wants_ptp4l_port(uint16_t const avb_interface) const -> bool
+{
+    auto const& client = ptp4l_.at(avb_interface);
+    return client.config.has_value() && client.port == nullptr && run(avb_interface).net_handlers != nullptr;
 }
 
 void AvbEntityHost::detach_ptp4l() noexcept
 {
-    if (ptp4l_port_ != nullptr) {
-        ptp4l_port_->detach();
-        ptp4l_port_ = nullptr;
+    for (auto& client : ptp4l_) {
+        if (client.port != nullptr) {
+            client.port->detach();
+            client.port = nullptr;
+        }
+        client.status = ptpclient::PtpManagementStatus::unreachable;
+        client.error = {};
     }
-    ptp4l_status_ = ptpclient::PtpManagementStatus::unreachable;
-    ptp4l_error_ = {};
 }
 
-void AvbEntityHost::on_ptp4l_state(int64_t const now_ns, ptpclient::PtpManagementState const& state)
+void AvbEntityHost::on_ptp4l_state(uint16_t const avb_interface, int64_t const now_ns, ptpclient::PtpManagementState const& state)
 {
     // Logged on a change of status or error: a socket ptp4l refuses (EACCES off root) is unreachable from the start.
-    if (state.status != ptp4l_status_ || state.error != ptp4l_error_) {
-        ptp4l_status_ = state.status;
-        ptp4l_error_ = state.error;
+    auto& client = ptp4l_.at(avb_interface);
+    if (state.status != client.status || state.error != client.error) {
+        client.status = state.status;
+        client.error = state.error;
         ctl_log().status(
-            "ptp4l: status {} grandmaster {:016x} (errno {})",
+            "ptp4l of interface {}: status {} grandmaster {:016x} (errno {})",
+            avb_interface,
             static_cast<uint8_t>(state.status),
             state.grandmaster.has_value() ? state.grandmaster->to_uint64() : uint64_t{0},
             state.error.value());
     }
-    if (auto* const handlers = run(0).net_handlers.get(); handlers != nullptr) {
-        handlers->gptp_handler().follow_grandmaster(now_ns, followed_grandmaster(state, ptp4l_config_->domain));
+    if (auto* const handlers = run(avb_interface).net_handlers.get(); handlers != nullptr) {
+        handlers->gptp_handler().follow_grandmaster(now_ns, followed_grandmaster(state, client.config->domain));
     }
 }
 
