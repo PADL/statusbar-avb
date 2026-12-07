@@ -64,6 +64,9 @@ struct StreamPortConfig
     /// The xdp backend's bind and attach modes (net::XdpConfig).
     net::XdpBindMode xdp_bind_mode{net::XdpBindMode::auto_};
     net::XdpAttachMode xdp_attach_mode{net::XdpAttachMode::native};
+    /// The xdp backend's frames carry launch times (AF_XDP TX metadata, the kernel's
+    /// xsk-tx-metadata.rst); the driver must honour them (net::probe_tx_launch_time()).
+    bool tx_launch_time{false};
 };
 
 /// The 802.1Q-tagged AVTP header of a stream frame.
@@ -149,33 +152,38 @@ class StreamPort
                 .xdp_filter_rules = rules_,
                 .xdp_attach_mode = config.xdp_attach_mode,
                 .xdp_bind_mode = config.xdp_bind_mode,
+                .xdp_tx_launch_time = config.tx_launch_time,
             });
         adopt_open(status.has_value());
         return status;
     }
     /// open() on @p config's backend, STREAM_BACKEND_AUTO being xdp, else rawnet when xdp does not open
-    /// (xdp_error() keeps why). Errors: the last open's.
+    /// (xdp_error() keeps why). A launch time the xdp socket refuses is dropped and the port opened
+    /// untimed (launch_time_error() keeps why). Errors: the last open's.
     [[nodiscard]] auto open_resolved(StreamPortConfig const& config) -> Status
     {
-        xdp_error_ = std::error_code{};
+        xdp_error_ = launch_time_error_ = std::error_code{};
         if (config.backend != STREAM_BACKEND_AUTO) {
-            return open(config);
+            return open_timed(config);
         }
-        auto opened = open(config_for_backend(config, "xdp"));
+        auto opened = open_timed(config_for_backend(config, "xdp"));
         if (!opened) {
             xdp_error_ = opened.error();
-            opened = open(config_for_backend(config, "rawnet"));
+            opened = open_timed(config_for_backend(config, "rawnet"));
         }
         return opened;
     }
     /// Why the last open_resolved()'s auto backend did not open xdp; empty when it did or was not asked.
     [[nodiscard]] auto xdp_error() const noexcept -> std::error_code { return xdp_error_; }
+    /// Why the last open_resolved() opened the port untimed although asked for launch times; empty otherwise.
+    [[nodiscard]] auto launch_time_error() const noexcept -> std::error_code { return launch_time_error_; }
     /// Open an in-process test port (net::AnyEthernetPort::open_test) in place of a backend, for a
-    /// unit test of what sends and receives through this port; test_port() captures and injects.
-    [[nodiscard]] auto open_test(net::TestPortConfig const& config) -> Status
+    /// unit test of what sends and receives through this port; test_port() captures and injects. Its
+    /// frames carry launch times when @p launch_time, as an xdp socket with TX metadata would.
+    [[nodiscard]] auto open_test(net::TestPortConfig const& config, bool const launch_time = false) -> Status
     {
         auto status = port_.open_test(config);
-        adopt_open(status.has_value());
+        adopt_open(status.has_value(), launch_time);
         return status;
     }
     /// The test port open_test() opened, nullptr on any other port or none.
@@ -183,6 +191,7 @@ class StreamPort
     void close() noexcept
     {
         port_.close();
+        test_launch_time_ = false;
         serialize_ = false;
     }
 
@@ -204,10 +213,39 @@ class StreamPort
     /// only one using it.
     [[nodiscard]] auto port() noexcept -> net::AnyEthernetPort& { return port_; }
 
-  private:
-    /// The port an open left (none when @p opened is false): its serialisation, and a new generation.
-    void adopt_open(bool const opened) noexcept
+    /// The xdp backend's socket, for what only it offers (counters, busy poll); nullptr on another backend.
+    [[nodiscard]] auto xdp() noexcept -> net::XdpContext* { return port_.as<net::XdpContext>(); }
+    [[nodiscard]] auto xdp() const noexcept -> net::XdpContext const* { return port_.as<net::XdpContext>(); }
+
+    /// Whether this port's frames carry launch times: an xdp socket opened with TX metadata, or a
+    /// test port opened with launch times. Any thread.
+    [[nodiscard]] auto tx_launch_time() const noexcept -> bool
     {
+        auto const* const xdp_socket = xdp();
+        return xdp_socket != nullptr ? xdp_socket->tx_launch_time() : test_launch_time_;
+    }
+
+  private:
+    /// open(), and once more untimed when a timed open is refused, the refusal kept; a backend that
+    /// opened without launch times (rawnet, mmap) is NetError::not_supported.
+    [[nodiscard]] auto open_timed(StreamPortConfig config) -> Status
+    {
+        auto opened = open(config);
+        if (!config.tx_launch_time || (opened && tx_launch_time())) {
+            return opened;
+        }
+        if (opened) {
+            launch_time_error_ = make_error_code(net::NetError::not_supported);
+            return opened;
+        }
+        config.tx_launch_time = false;
+        return open(config).transform([&] { launch_time_error_ = opened.error(); });
+    }
+    /// The port an open left (none when @p opened is false): its serialisation, a new generation, and
+    /// for a test port whether its frames carry launch times (@p test_launch_time).
+    void adopt_open(bool const opened, bool const test_launch_time = false) noexcept
+    {
+        test_launch_time_ = opened && test_launch_time;
         serialize_ = opened && !port_.tx_rx_independent();
         generation_ += opened ? 1U : 0U;
     }
@@ -224,7 +262,9 @@ class StreamPort
     itc::SpinLock lock_{};
     bool serialize_{false};
     uint32_t generation_{0};
-    std::error_code xdp_error_{};  ///< open_resolved()'s
+    bool test_launch_time_{false};         ///< open_test()'s launch times
+    std::error_code xdp_error_{};          ///< open_resolved()'s
+    std::error_code launch_time_error_{};  ///< open_resolved()'s
 };
 
 }  // namespace statusbar::avb_entity

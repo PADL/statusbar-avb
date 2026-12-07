@@ -91,6 +91,7 @@ statusbar_add_module(
   log_sweep_generator_test.cpp
   FUNCTIONAL_TESTS
   avb_entity_kit_functional_test.cpp
+  avb_entity_stream_port_functional_test.cpp
   FUNCTIONAL_TEST_DATA
   testdata/entity_tone.bin
   testdata/entity_audio.bin)

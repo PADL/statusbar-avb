@@ -53,6 +53,30 @@ TEST(stream_port, a_named_backend_clears_the_xdp_refusal)
     EXPECT_FALSE(static_cast<bool>(port.xdp_error()));
 }
 
+// A test port opened with launch times reports them, as an xdp socket with TX metadata does; it is
+// no xdp socket, and a close or an untimed open removes them.
+TEST(stream_port, a_test_port_opened_with_launch_times_carries_them)
+{
+    StreamPort port;
+    EXPECT_FALSE(port.tx_launch_time());
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 2}}, /*launch_time=*/true).has_value());
+    EXPECT_TRUE(port.tx_launch_time());
+    EXPECT_TRUE(port.xdp() == nullptr);
+    port.close();
+    EXPECT_FALSE(port.tx_launch_time());
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 2}}).has_value());
+    EXPECT_FALSE(port.tx_launch_time());
+}
+
+// A launch time asked of a port that does not open is no launch-time refusal: the open's error is the answer.
+TEST(stream_port, a_port_that_does_not_open_leaves_no_launch_time_refusal)
+{
+    StreamPort port;
+    EXPECT_FALSE(port.open_resolved({.backend = "xdp", .interface_name = "sb-no-such0", .tx_launch_time = true}).has_value());
+    EXPECT_FALSE(static_cast<bool>(port.launch_time_error()));
+    EXPECT_FALSE(port.tx_launch_time());
+}
+
 TEST(stream_port, a_closed_port_is_not_serialised_and_its_guard_is_free)
 {
     StreamPort port;
