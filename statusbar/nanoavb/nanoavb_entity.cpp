@@ -3459,6 +3459,11 @@ auto AemCommandHandler::remove_unsolicited_registrations_for(Eui64 controller_en
     });
 }
 
+auto AemCommandHandler::controller_departed(Eui64 const controller_entity_id, uint16_t const avb_interface) noexcept -> size_t
+{
+    return profile_ == Profile::milan13 ? 0 : remove_unsolicited_registrations_for(controller_entity_id, avb_interface);
+}
+
 auto AemCommandHandler::unsolicited_registration_count() const noexcept -> size_t
 {
     return unsolicited_registrations_.size();

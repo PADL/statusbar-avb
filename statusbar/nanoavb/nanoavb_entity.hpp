@@ -670,6 +670,13 @@ class AemCommandHandler
     /// controller gone from one network may still be on the other.
     auto remove_unsolicited_registrations_for(Eui64 controller_entity_id, uint16_t avb_interface) noexcept -> size_t;
 
+    /// @p controller_entity_id is gone from the network of AVB interface @p avb_interface: it said
+    /// ENTITY_DEPARTING there, or aged out of discovery. Under classic its registration on that
+    /// interface goes. Under milan13 it stays for the controller monitor: Milan v1.3 Section 5.4.5.4
+    /// deregisters a controller only when it leaves CONTROLLER_AVAILABLE and its retry unanswered,
+    /// and tells it so. Returns the number removed.
+    auto controller_departed(Eui64 controller_entity_id, uint16_t avb_interface) noexcept -> size_t;
+
     /// Set our own entity_id, used as the target_entity_id of unsolicited
     /// notifications. process_packet() also keeps this current; call this so
     /// notifications emitted before any command is received carry the right id.

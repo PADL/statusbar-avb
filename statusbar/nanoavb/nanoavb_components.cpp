@@ -613,8 +613,9 @@ void AtdeccNetHandler::note_adp(atdecc::AdpDu const& adp, sm::TimePoint const no
     if (avb_interface_ == 0) {
         (void)acmp_listener_.on_talker_departed(adp.entity_id, now);
     }
-    // A departing controller's unsolicited registration on this interface is now stale.
-    (void)aem_handler_.remove_unsolicited_registrations_for(adp.entity_id, avb_interface_);
+    // A departing controller's unsolicited registration on this interface is now stale; under
+    // milan13 the handler leaves it to its controller monitor.
+    (void)aem_handler_.controller_departed(adp.entity_id, avb_interface_);
 }
 
 void AtdeccNetHandler::dispatch_acmp(std::span<uint8_t const> const payload, sm::TimePoint const now)
@@ -1018,8 +1019,8 @@ void NanoAvbNetHandlers::wire_discovery_ageout()
         if (avb_interface_ == 0) {  // the listener is interface 0's until commands are routed by stream
             (void)components_->acmp_listener.on_talker_departed(id, now);
         }
-        // Aged-out controller: drop its now-stale unsolicited registration on this interface too.
-        (void)components_->aem_handler.remove_unsolicited_registrations_for(id, avb_interface_);
+        // Aged-out controller: its registration on this interface is stale too, and goes the same way.
+        (void)components_->aem_handler.controller_departed(id, avb_interface_);
     };
     discovery_.set_callbacks(std::move(discovery_callbacks));
 }

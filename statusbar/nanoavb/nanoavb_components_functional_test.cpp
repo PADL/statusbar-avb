@@ -1402,6 +1402,35 @@ TEST(nanoavb_two_interfaces, a_controller_gone_from_one_interface_keeps_its_regi
     EXPECT_EQ(aem.unsolicited_registration_count(), size_t{1});
 }
 
+// Milan v1.3 5.4.5.4: "If the controller does not reply then the PAAD-AE shall remove it from the list of registered
+// controllers and send an unsolicited DEREGISTER_UNSOLICITED_NOTIFICATION to this controller only." Nothing else
+// removes it: a controller whose ADP departs or ages out stays registered until the monitor finds it silent.
+TEST(nanoavb_two_interfaces, under_milan13_a_departed_controller_stays_registered_for_the_monitor)
+{
+    WiredOnTwoInterfaces wired;
+    auto& aem = wired.components->aem_handler;
+    aem.set_profile(AemCommandHandler::Profile::milan13);
+    auto adp_from_watcher = [](bool const departing) {
+        atdecc::AdpDu adp{};
+        if (departing) {
+            adp.init_entity_departing(WATCHER);
+        } else {
+            adp.init_entity_available(WATCHER, 2);  // valid for 4 s
+        }
+        std::vector<uint8_t> frame(atdecc::AdpDu::LENGTH);
+        span_store(std::span<uint8_t>{frame}, adp);
+        return frame;
+    };
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
+    wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, adp_from_watcher(true));
+    EXPECT_EQ(aem.unsolicited_registration_count(), size_t{2});
+
+    wired.primary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, adp_from_watcher(false));
+    wired.primary.atdecc_handler().tick(20 * ONE_SECOND_NS);  // silent past its valid time: aged out there
+    EXPECT_EQ(aem.unsolicited_registration_count(), size_t{2});
+}
+
 // Milan v1.3 8.3.2.3.5: a controller registers for unsolicited notifications on each interface it reaches the entity
 // by; each registration hears them out of its own interface, and a deregistration on one leaves the other.
 TEST(nanoavb_two_interfaces, each_registration_is_notified_out_of_its_own_interface)
