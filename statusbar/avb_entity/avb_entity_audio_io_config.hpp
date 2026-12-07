@@ -330,6 +330,11 @@ struct AvbEntityAudioIOConfig
     /// GET_MILAN_INFO says TALKER_SIGNAL_PRESENCE (Milan v1.3 Section 5.3.7.7.1). Milan only.
     bool signal_presence{false};
 
+    /// Each STREAM_OUTPUT's GET_COUNTERS also marks STREAM_INTERRUPTED (IEEE 1722.1-2021 Table 7-158
+    /// bit 2) valid, as 0. Milan before v1.3 numbered its mandatory output counters bits 0-4: a
+    /// controller that checks that numbering then finds them. Off by default.
+    bool stream_interrupted_counter{false};
+
     /// Each CLOCK_DOMAIN's Default Media Clock Reference Priority (Milan v1.3 Section 7.6.1.1), by
     /// index; the last also serves the domains after it, extras are ignored. Empty keeps the AEM
     /// handler's MVU_MCR_PRIO_DEFAULT (128). Read at start().
