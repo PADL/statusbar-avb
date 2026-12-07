@@ -88,7 +88,10 @@ AccumulatedLatency its stream outputs declare, 125000 by default; see
 `ENTITY_CONSTRUCTION_KIT.md`),
 `--net.backend=rawnet|mmap|xdp|auto` (`auto` opens xdp, else rawnet)
 (+ `--net.xdp_queue`, `--net.xdp_bind=auto|zero_copy|copy`,
-`--net.xdp_attach=native|generic`), `--filter.freq_hz`/`--filter.gain_db`/`--filter.q`.
+`--net.xdp_attach=native|generic`), `--stream.launch_time` (each AVB
+interface's xdp port opens with launch times and the NIC sends each frame at
+its departure plus `--stream.launch_lead_ns`, 125000 by default, on the
+media clock's PHC; see `SHAPER.md`), `--filter.freq_hz`/`--filter.gain_db`/`--filter.q`.
 `avb-am824-io` and `avb-stereo-io` take `--stream.address_mode=maap|static`
 too (empty, the default, is `maap`): under `maap` the talker's address comes
 from MAAP, with the same waits as below and no range file (each start draws

@@ -260,9 +260,20 @@ inline void add_network_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCo
         [&entity](auto v) { entity.stream_maap_range_file = std::string{v}; });
 }
 
-/// The xdp backend's bind and attach modes.
+/// The xdp backend's bind and attach modes, and launch times.
 inline void add_xdp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
 {
+    specs.add<bool>(
+        "stream.launch_time",
+        "Open each AVB interface's xdp stream port with launch times (AF_XDP TX metadata): the NIC sends each frame "
+        "at its departure plus stream.launch_lead_ns, on the media clock's PHC. Default false.",
+        entity.stream_launch_time,
+        [&entity](auto v) { entity.stream_launch_time = v; });
+    specs.add<int64_t>(
+        "stream.launch_lead_ns",
+        "How long after its departure a timed stream frame is wanted on the wire, in ns. Default 125000.",
+        entity.stream_launch_lead_ns,
+        [&entity](auto v) { entity.stream_launch_lead_ns = v; });
     specs.add_choice(
         "net.xdp_bind",
         "AF_XDP bind: auto (zero-copy where the driver offers it, default), zero_copy or copy",
@@ -561,6 +572,19 @@ template <typename Entity>
     return std::optional<ptpclient::PtpAppContext>{std::move(*clock)};
 }
 
+/// @p entity's stream ports time their frames on the media clock's PHC, @p bridge's line read at the frame, when
+/// the media clock follows a PHC; never on the system clock, which is no NIC's. Before the media timer starts.
+template <typename Entity>
+void time_stream_frames(Entity& entity, ptpclient::PtpAppContext const& ctx)
+{
+    if constexpr (requires { entity.set_media_phc_clock(net::ClockFn{}); }) {
+        if (ctx.bridge && ctx.client && ctx.client->device_path() != "system_clock") {
+            auto const* const bridge = ctx.bridge.get();
+            entity.set_media_phc_clock([bridge] { return bridge->from_raw_ns(realtime::read_monotonic_raw_ns()); });
+        }
+    }
+}
+
 /// The TX kicker is wanted when the stream frames are spread (stream.shaping): they wait in the talker's
 /// hold for a kick off the media tick. For a tool that otherwise kicks in the media tick; before the
 /// entity is made from @p entity.
@@ -722,10 +746,11 @@ class EntityMainLoop
             ctx.cpu_affinity);
     }
 
-    /// Start the media timer; false, with the exit code set, when it will not start.
+    /// Start the media timer, the stream frames timed first; false, with the exit code set, when it will not start.
     template <typename Timer>
     [[nodiscard]] auto start_timer(Timer& timer) -> bool
     {
+        time_stream_frames(entity, ctx);
         timer.set_lock_memory(ctx.lock_memory);
         auto start_result = timer.start();
         if (!start_result) {

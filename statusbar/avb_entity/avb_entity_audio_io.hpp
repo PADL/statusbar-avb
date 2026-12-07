@@ -211,6 +211,8 @@ class AvbEntityAudioIO
     {
         kit_.set_interface_time_offset(i, offset_ns);
     }
+    /// The PHC the stream ports' launch times are on (AvbEntityKit::set_media_phc_clock).
+    void set_media_phc_clock(net::ClockFn clock) noexcept { kit_.set_media_phc_clock(std::move(clock)); }
     /// The TX kick told the time, @p now, the kicking timer's wake: the held stream frames due by then go
     /// (AvbEntityKit::kick_stream_tx). kick_stream_tx() with no time sends every one held.
     void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }

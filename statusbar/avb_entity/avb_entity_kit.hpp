@@ -475,6 +475,11 @@ class AvbEntityKit
     {
         return avb_interface == 0 ? stream_port_ : further_ports_.at(avb_interface - 1U);
     }
+    /// The PHC the media clock follows, interface 0's NIC's, read once a timed frame: interface 0's
+    /// port times its frames on it, a further interface's on it plus that interface's gPTP offset
+    /// (set_interface_time_offset), its own NIC's PHC where ptp4l steers each to its network's time
+    /// (Milan v1.3 8.3.4). Before the media thread runs.
+    void set_media_phc_clock(net::ClockFn clock) noexcept;
     /// The MAAP acquirer of the addresses of the talker streams on AVB interface @p avb_interface ("maap"
     /// address mode), probing on that interface's link. Reactor thread. The kit installs its
     /// set_on_ready_changed() hook, which keeps the talker gates; a caller must not replace it.
@@ -1020,6 +1025,11 @@ class AvbEntityKit
     /// Whether every stream port open carries launch times, and one is open: the NIC holds the
     /// spread frames, with no kick off the media tick.
     [[nodiscard]] auto stream_ports_timed() noexcept -> bool;
+    /// The media clock's PHC (set_media_phc_clock); read by the ports' clocks on the media thread.
+    net::ClockFn media_phc_{};
+    /// AVB interface @p avb_interface's PHC now: the media clock's PHC plus the interface's gPTP offset; 0
+    /// when the media clock's gives no reading. Media thread.
+    [[nodiscard]] auto interface_phc_ns(uint16_t avb_interface) const noexcept -> int64_t;
     [[nodiscard]] auto claim_stream_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
     [[nodiscard]] auto open_streams(net::MessageReactor& reactor) -> Status;
     [[nodiscard]] auto open_talker_streams() -> Status;

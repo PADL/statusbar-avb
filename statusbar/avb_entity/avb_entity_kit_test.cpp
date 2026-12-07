@@ -1557,6 +1557,31 @@ TEST(avb_entity_kit_stream_port, on_ports_with_launch_times_the_frames_spread_wi
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
 }
 
+// Each AVB interface's port times its frames on its own NIC's PHC: interface 0's is the media clock's, a further
+// interface's that plus the interface's gPTP offset. A media clock without a PHC leaves the frames untimed.
+TEST(avb_entity_kit_stream_port, each_ports_launch_times_are_on_its_interfaces_phc)
+{
+    constexpr int64_t PHC_AHEAD_NS = 1'000'000'000'000;
+    constexpr int64_t OFFSET_NS = 5'000'000;
+    constexpr int64_t SLACK_NS = 1'000'000;
+    KitUnderTest kit{make_config(7, "classic")};
+    kit->set_media_phc_clock([] { return realtime::read_monotonic_raw_ns() + PHC_AHEAD_NS; });
+    kit->set_interface_time_offset(1, OFFSET_NS);
+    auto& zero = kit->stream_port(0);
+    auto& one = kit->stream_port(1);
+    EXPECT_TRUE(zero.open_test({.hardware_address = TEST_PORT_MAC}, /*launch_time=*/true).has_value());
+    EXPECT_TRUE(one.open_test({.hardware_address = TEST_PORT_MAC}, /*launch_time=*/true).has_value());
+    int64_t const departure_ns = realtime::read_monotonic_raw_ns() + 2'000'000;
+    TalkerStreams::RawTimePoint const departure{std::chrono::nanoseconds{departure_ns}};
+    int64_t const on_zero = zero.launch_time(departure);
+    int64_t const on_one = one.launch_time(departure);
+    EXPECT_TRUE(on_zero >= departure_ns + PHC_AHEAD_NS - SLACK_NS && on_zero <= departure_ns + PHC_AHEAD_NS + SLACK_NS);
+    EXPECT_TRUE(on_one - on_zero >= OFFSET_NS - SLACK_NS && on_one - on_zero <= OFFSET_NS + SLACK_NS);
+    kit->set_media_phc_clock({});
+    EXPECT_EQ(zero.launch_time(departure), int64_t{0});
+    EXPECT_EQ(one.launch_time(departure), int64_t{0});
+}
+
 TEST(avb_entity_kit_stream_port, a_port_opened_before_the_start_carries_the_talkers_frames)
 {
     KitUnderTest kit{make_config(7, "classic")};

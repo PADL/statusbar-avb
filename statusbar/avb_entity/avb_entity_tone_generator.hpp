@@ -169,6 +169,8 @@ class AvbEntityToneGenerator
     {
         kit_.set_interface_time_offset(i, offset_ns);
     }
+    /// The PHC the stream ports' launch times are on (AvbEntityKit::set_media_phc_clock).
+    void set_media_phc_clock(net::ClockFn clock) noexcept { kit_.set_media_phc_clock(std::move(clock)); }
     /// The TX kick off the media tick, at @p now (AvbEntityKit::kick_stream_tx), and the media tick taking
     /// it back when the kicker will not run.
     void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }

@@ -1925,6 +1925,20 @@ void AvbEntityKit::spread_stream_frames(bool const kicked_elsewhere)
     talker_->set_tx_spreading(wanted && (kicked_elsewhere || timed) ? window_ns : 0);
 }
 
+void AvbEntityKit::set_media_phc_clock(net::ClockFn clock) noexcept
+{
+    media_phc_ = std::move(clock);
+    for (uint16_t i = 0; i < nanoavb::MAX_AVB_INTERFACES; ++i) {
+        stream_port(i).set_phc_clock(media_phc_ ? net::ClockFn{[this, i] { return interface_phc_ns(i); }} : net::ClockFn{});
+    }
+}
+
+auto AvbEntityKit::interface_phc_ns(uint16_t const avb_interface) const noexcept -> int64_t
+{
+    int64_t const media_ns = media_phc_();
+    return media_ns > 0 ? media_ns + talker_->interface_time_offset(avb_interface) : 0;  // 0: no reading
+}
+
 auto AvbEntityKit::stream_ports_timed() noexcept -> bool
 {
     bool any = false;
