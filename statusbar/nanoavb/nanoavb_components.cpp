@@ -490,15 +490,20 @@ void AtdeccNetHandler::set_milan_acmp(NanoAvbMilanAcmpTalker* const talker, Nano
     milan_talker_ = talker;
     milan_listener_ = listener;
     if (talker != nullptr) {
-        talker->attach_sender(this, [this](atdecc::AcmpCommandResponse const& pdu) { return send_acmp(pdu); });
+        talker->attach_sender(this, [this](atdecc::AcmpCommandResponse const& pdu) { return route_acmp(pdu); });
     }
     if (listener != nullptr) {
         listener->attach_senders(
             this,
-            [this](atdecc::AcmpCommandResponse const& pdu) { return send_acmp(pdu); },
-            [this](atdecc::AcmpCommandResponse const& pdu) { return send_acmp(pdu); });
+            [this](atdecc::AcmpCommandResponse const& pdu) { return route_acmp(pdu); },
+            [this](atdecc::AcmpCommandResponse const& pdu) { return route_acmp(pdu); });
         attach_mvu_stream_inputs();
     }
+}
+
+auto AtdeccNetHandler::route_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
+{
+    return acmp_router_ ? acmp_router_(pdu) : send_acmp(pdu);
 }
 
 auto AtdeccNetHandler::send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
@@ -512,18 +517,32 @@ auto AtdeccNetHandler::send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
 void AtdeccNetHandler::tick_protocols(sm::TimePoint const now)
 {
     adp_advertiser_.tick(now);
+    if (avb_interface_ == 0) {
+        tick_commands(now);
+    }
+    if (adp_discovery_ != nullptr) {
+        adp_discovery_->tick(now);
+    }
+}
+
+void AtdeccNetHandler::tick_commands(sm::TimePoint const now)
+{
     if (controller_side_.on_tick) {
         controller_side_.on_tick(now);
     }
-    // Neither talker has a timer. One listener runs: the idle one's tick finds nothing due.
+    tick_acmp(now);
+    aem_handler_.tick(now);  // AEM has LOCK / pending-acquire timeout checking
+}
+
+void AtdeccNetHandler::tick_acmp(sm::TimePoint const now)
+{
+    // The IEEE talker's timer answers the CONNECT_TX commands it holds for a MAAP address; the
+    // Milan talker has none. One listener runs: the idle one's tick finds nothing due.
+    acmp_talker_.tick(now);
     acmp_listener_.tick(now);
     if (milan_listener_ != nullptr) {
         milan_listener_->tick(now);
         notify_stream_input_changes();
-    }
-    aem_handler_.tick(now);  // AEM has LOCK / pending-acquire timeout checking
-    if (adp_discovery_ != nullptr) {
-        adp_discovery_->tick(now);
     }
 }
 
@@ -770,6 +789,8 @@ NanoAvbComponents::NanoAvbComponents(
     , acmp_listener{entity_model.get_entity().entity_id, AcmpListenerCallbacks{}, listener_max_streams}
     , mvrp_handler{statusbar::srp::mvrp::MvrpConfig{}, MvrpCallbacks{}}
     , msrp_handler{entity_msrp_config(talker_max_streams, listener_max_streams), MsrpCallbacks{}}
+    , entity_{entity_model.get_entity()}
+    , adp_config_{adp_config}
 {}
 
 namespace {
@@ -814,6 +835,8 @@ NanoAvbComponents::NanoAvbComponents(
     , acmp_listener{entity.entity_id, AcmpListenerCallbacks{}, listener_max_streams}
     , mvrp_handler{statusbar::srp::mvrp::MvrpConfig{}, MvrpCallbacks{}}
     , msrp_handler{entity_msrp_config(talker_max_streams, listener_max_streams), MsrpCallbacks{}}
+    , entity_{entity}
+    , adp_config_{adp_config}
 {}
 
 NanoAvbComponents::InterfaceProtocols::InterfaceProtocols(
@@ -1080,12 +1103,27 @@ auto NanoAvbNetHandlers::make_atdecc_handler() -> std::unique_ptr<AtdeccNetHandl
     return atdecc;
 }
 
+void NanoAvbNetHandlers::wire_acmp(AtdeccNetHandler& atdecc)
+{
+    atdecc.set_acmp_filter([components = components_, avb_interface = avb_interface_](atdecc::AcmpCommandResponse const& pdu) {
+        return components->acmp_received_on(pdu, avb_interface);
+    });
+    atdecc.set_acmp_arrival([components = components_](std::optional<uint16_t> const i) { components->note_acmp_arrival(i); });
+    // Null for an entity that runs IEEE 1722.1 ACMP: nothing changes for it. Interface 0's handler holds the Milan
+    // pair's senders; a further one dispatches to the pair the commands for its streams.
+    if (avb_interface_ == 0) {
+        atdecc.set_milan_acmp(components_->milan_acmp_talker.get(), components_->milan_acmp_listener.get());
+    } else {
+        atdecc.share_milan_acmp(components_->milan_acmp_talker.get(), components_->milan_acmp_listener.get());
+    }
+}
+
 void NanoAvbNetHandlers::add_to_reactor(net::MessageReactor& reactor)
 {
     mvrp_ptr_ = place_handler(
-        reactor, std::make_unique<MvrpNetHandler>(interface_name_, components_->mvrp_handler), unopened_mvrp_, mvrp_valid_);
+        reactor, std::make_unique<MvrpNetHandler>(interface_name_, components_->mvrp(avb_interface_)), unopened_mvrp_, mvrp_valid_);
     msrp_ptr_ = place_handler(
-        reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp_handler), unopened_msrp_, msrp_valid_);
+        reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp(avb_interface_)), unopened_msrp_, msrp_valid_);
     atdecc_ptr_ = place_atdecc_handler(reactor);
     gptp_ptr_ = place_handler(reactor, std::make_unique<GptpAnnounceHandler>(interface_name_), unopened_gptp_, gptp_valid_);
 }
@@ -1187,33 +1225,23 @@ void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& 
     // The ATDECC sender of this interface, which the AEM sends are routed to.
     components.set_atdecc_sender(handlers.avb_interface(), [&handlers](Eui48 const& dest, std::span<uint8_t const> pdu) {
         auto& atdecc = handlers.atdecc_handler();
-        return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, as_bytes(adpdu)).has_value();
-    }});
-
-    // ACMP Talker: send responses to multicast. On L2 these must be the 56-byte
-    // (control_data_length=44) short form -- real talkers/listeners (third-party devices)
-    // silently drop the oversized 96-byte extended PDU. acmp_serialize_2016
-    // emits the extended form only when the UDP flag is set.
-    components.acmp_talker.set_callbacks(
-        AcmpTalkerCallbacks{.tx_response = [&handlers](atdecc::AcmpCommandResponse const& resp) -> bool {
+        return atdecc.send(dest, pdu).has_value();  // a local port is reached without the socket
+    });
+    // ADP: send Entity Available/Departing to multicast, on the AVB interface these handlers serve.
+    components.adp(handlers.avb_interface())
+        .set_callbacks(AdpAdvertiserCallbacks{.send_adpdu = [&handlers](atdecc::AdpDu const& adpdu) -> bool {
             auto& atdecc = handlers.atdecc_handler();
-            std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
-            return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, atdecc::acmp_serialize_2016(resp, buf)).has_value();
+            return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, as_bytes(adpdu)).has_value();
         }});
-
-    // ACMP Listener: send commands + responses to multicast, L2 short form (see above).
-    components.acmp_listener.set_callbacks(AcmpListenerCallbacks{
-        .tx_command = [&handlers](atdecc::AcmpCommandResponse const& cmd) -> bool {
-            auto& atdecc = handlers.atdecc_handler();
-            std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
-            return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, atdecc::acmp_serialize_2016(cmd, buf)).has_value();
-        },
-        .tx_response = [&handlers](atdecc::AcmpCommandResponse const& resp) -> bool {
-            auto& atdecc = handlers.atdecc_handler();
-            std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
-            return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, atdecc::acmp_serialize_2016(resp, buf)).has_value();
-        }});
-    setup_aecp_and_srp_callbacks(components, handlers);
+    // The Milan pair's ACMP leaves by its stream's interface, whichever handler holds its senders.
+    handlers.atdecc_handler().set_acmp_router(
+        [&components](atdecc::AcmpCommandResponse const& pdu) { return components.send_acmp(pdu); });
+    if (handlers.avb_interface() == 0) {  // the entity-wide ACMP and AEM senders, set once
+        setup_acmp_callbacks(components);
+        setup_aecp_callbacks(components, handlers);
+    }
+    setup_srp_callbacks(components, handlers);
+    setup_gptp_callbacks(components, handlers);
 }
 
 namespace {
@@ -1238,10 +1266,12 @@ void setup_aecp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
     // multicast). Field setter, NOT set_callbacks: replacing the whole struct
     // would wipe callbacks installed before start (identify_changed,
     // get_counters, get_stream_info).
-    components.aem_handler.set_send_response([&handlers](ieee::Eui48 const& dest_mac, std::span<uint8_t const> response) -> bool {
-        auto& atdecc = handlers.atdecc_handler();
-        return atdecc.send(dest_mac, response).has_value();
+    // Each send leaves by the AVB interface the handler says it goes out of: the one its command came in on, or
+    // the one its controller registered on (Milan v1.3 8.3.2.5, 8.3.2.3.5).
+    components.aem_handler.set_send_response([&components](ieee::Eui48 const& dest_mac, std::span<uint8_t const> response) {
+        return components.send_atdecc(components.aem_handler.sending_interface(), dest_mac, response);
     });
+    components.aem_handler.set_avb_interface_count(static_cast<uint16_t>(components.avb_interface_count()));
 
     // Unsolicited notifications are addressed FROM us: seed the handler's entity_id
     // from the advertiser so they carry the right target even before the first
@@ -1281,8 +1311,8 @@ void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
     // reported the same way to ADP and to the registered controllers.
     handlers.gptp_handler().set_callbacks(GptpAnnounceCallbacks{
         .grandmaster_id_changed =
-            [&components](
-                int64_t now_ns, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) -> void {
+            [&components,
+             &handlers](int64_t now_ns, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) -> void {
             auto const id = grandmaster_id.span();
             logging::console().status(
                 "gPTP: Grandmaster changed to {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} "
@@ -1298,8 +1328,7 @@ void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
                 announce.grandmaster_priority1.get(),
                 announce.grandmaster_priority2.get(),
                 announce.steps_removed.get());
-            report_grandmaster(
-                components, grandmaster_id, announce.header.domain_number.get(), sm::TimePoint{std::chrono::nanoseconds{now_ns}});
+            report_grandmaster(components, grandmaster_id, announce.header.domain_number.get(), handlers.avb_interface());
         },
         .grandmaster_lost = [&components, &handlers](int64_t const now_ns) -> void {
             logging::console().status(
@@ -1307,15 +1336,16 @@ void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
             auto const* last = handlers.gptp_handler().last_announce();
             report_grandmaster(
                 components,
-                grandmaster_after_loss(components),
+                handlers.avb_interface() == 0 ? grandmaster_after_loss(components) : gptp::ClockIdentity{},
                 last != nullptr ? last->header.domain_number.get() : 0,
-                sm::TimePoint{std::chrono::nanoseconds{now_ns}});
+                handlers.avb_interface());
         }});
 
     // A new path trace, or none, is an unsolicited GET_AS_PATH (IEEE 1722.1-2021 Clause 7.4.41).
     // Apart from the callbacks above, which integrators replace whole.
-    handlers.gptp_handler().set_on_path_trace_changed(
-        [&components](int64_t /*now_ns*/) -> void { (void)components.aem_handler.notify_as_path_changed(0); });
+    handlers.gptp_handler().set_on_path_trace_changed([&components, &handlers](int64_t /*now_ns*/) -> void {
+        (void)components.aem_handler.notify_as_path_changed(handlers.avb_interface());
+    });
 }
 
 }  // namespace
@@ -1329,10 +1359,10 @@ auto grandmaster_after_loss(NanoAvbComponents const& components) -> gptp::ClockI
 }
 
 void report_grandmaster(
-    NanoAvbComponents& components, gptp::ClockIdentity const& grandmaster_id, uint8_t const domain, sm::TimePoint const /*now*/)
+    NanoAvbComponents& components, gptp::ClockIdentity const& grandmaster_id, uint8_t const domain, uint16_t const avb_interface)
 {
-    components.adp_advertiser.set_gptp_info(grandmaster_id, domain);
-    components.adp_advertiser.notify_entity_changed();
+    components.adp(avb_interface).set_gptp_info(grandmaster_id, domain);
+    components.adp(avb_interface).notify_entity_changed();
     // IEEE 1722.1 7.5.2: a grandmaster change is also an unsolicited
     // GET_AVB_INFO to the registered controllers (no-op until an entity wires
     // get_avb_info).

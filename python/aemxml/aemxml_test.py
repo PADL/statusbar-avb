@@ -3912,6 +3912,8 @@ def main():
         test_json_round_trip,
         test_json_round_trip_keeps_timing_ptp_and_clock_source_location,
         test_json_stream_buffer_length,
+        test_static_maps_of_a_redundant_pair_are_mirrored,
+        test_json_stream_redundant_streams,
         test_json_unit_and_port_clock_domains,
         test_json_port_flags,
         test_entity_milan_profile,
