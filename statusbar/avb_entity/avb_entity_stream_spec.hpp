@@ -253,6 +253,22 @@ inline constexpr uint16_t MAX_AAF_INPUT_CHANNELS = 64;
 /// the same exact way. Returns 0 for StreamKind::other or an unknown rate.
 [[nodiscard]] auto milan_srp_max_frame_size(StreamFormatFields const& format) noexcept -> uint16_t;
 
+/// The byte Milan v1.3 Table 4.4 adds for a sampling clock a little faster than nominal, to the
+/// frame after the minimum-size rule (step 3).
+inline constexpr uint16_t MILAN_TSPEC_SPARE_BYTES = 1;
+
+/// One stream's MSRP TSpec (IEEE 802.1Q-2022 Clause 35.2.2.8.4).
+struct TSpec
+{
+    uint16_t max_frame_size{0};       ///< L2 payload octets (MaxFrameSize)
+    uint16_t max_interval_frames{1};  ///< frames per class measurement interval (MaxIntervalFrames)
+    /// Octets the shaper adds to each frame after the minimum-size rule, not declared (Milan v1.3
+    /// Table 4.4 step 3: MILAN_TSPEC_SPARE_BYTES).
+    uint16_t clock_drift_bytes{0};
+
+    auto operator==(TSpec const&) const noexcept -> bool = default;
+};
+
 /// The single audio sample rate shared by every AM824/AAF stream in @p specs
 /// — the rate the entity's one media clock must run at. CRF streams don't
 /// constrain it (a 48 kHz CRF base is routinely advertised under 96 kHz

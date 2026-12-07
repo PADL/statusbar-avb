@@ -20,6 +20,7 @@ statusbar_add_module(
   avb_entity_listener_streams.cpp
   avb_entity_talker_streams.cpp
   avb_entity_talker_gate.cpp
+  avb_entity_shaper.cpp
   avb_entity_udptun_bridge.cpp
   avb_entity_udptun_transport.cpp
   avb_entity_udptun_ingest_path.cpp
@@ -60,6 +61,7 @@ statusbar_add_module(
   avb_entity_talker_advertises_test.cpp
   avb_entity_talker_latency_test.cpp
   avb_entity_talker_gate_test.cpp
+  avb_entity_shaper_test.cpp
   avb_entity_state_dir_test.cpp
   avb_entity_talker_streams_test.cpp
   avb_entity_udptun_bridge_test.cpp
