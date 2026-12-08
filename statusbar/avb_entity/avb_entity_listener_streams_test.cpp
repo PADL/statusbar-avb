@@ -2717,6 +2717,45 @@ TEST(listener_crf, a_crf_input_with_no_gptp_time_neither_locks_nor_unlocks_under
     EXPECT_EQ(crf.counters().media_unlocked.load(), 0U);
 }
 
+// The owner's verdict on the clock (a clock domain that selects the input and has locked from it, or lost it):
+// pending keeps a lock held and gains none, refused loses it without an interruption, accepted again requalifies.
+TEST(listener_crf, the_owners_verdict_on_a_crf_inputs_clock_moves_its_media_lock)
+{
+    CrfInputUnderTest crf;
+    auto const events = [&crf] { return crf.ls.crf_media_clock_events(1).value_or(0xFFFF'FFFFU); };
+    auto const& c = crf.counters();
+    crf.receive(20);
+    uint32_t const locked = events();
+    EXPECT_TRUE(crf.ls.notify_media_lock_verdict(1, MediaLockVerdict::pending));
+    crf.receive(20);
+    EXPECT_TRUE(c.media_locked.load() == 1U && c.media_unlocked.load() == 0U);
+    EXPECT_TRUE(crf.ls.notify_media_lock_verdict(1, MediaLockVerdict::refused));
+    EXPECT_EQ(c.media_unlocked.load(), 1U);
+    EXPECT_EQ(c.stream_interrupted.load(), 0U);
+    EXPECT_EQ(events(), locked);
+    crf.receive(20);
+    EXPECT_EQ(c.media_locked.load(), 1U);
+    EXPECT_TRUE(crf.ls.notify_media_lock_verdict(1, MediaLockVerdict::accepted));
+    crf.receive(7);
+    EXPECT_EQ(c.media_locked.load(), 1U);
+    crf.receive();
+    EXPECT_EQ(c.media_locked.load(), 2U);
+    EXPECT_FALSE(crf.ls.notify_media_lock_verdict(9, MediaLockVerdict::refused));  // no such input
+}
+
+// Milan v1.3 Section 5.3.8.7: a stopped input is not synchronized, and losing its lock is no interruption.
+TEST(listener_crf, a_refused_stopped_crf_input_unlocks_without_an_interruption)
+{
+    CrfInputUnderTest crf;
+    crf.receive(20);
+    crf.ls.set_stream_stopped(1, true);
+    EXPECT_TRUE(crf.ls.notify_media_lock_verdict(1, MediaLockVerdict::refused));
+    EXPECT_EQ(crf.counters().media_unlocked.load(), 1U);
+    EXPECT_EQ(crf.counters().stream_interrupted.load(), 0U);
+    crf.receive(5);  // discarded
+    EXPECT_EQ(crf.counters().media_unlocked.load(), 1U);
+}
+
 // An AVTPDU of the old stream matched before the new connection was published, and delivered after
 // the connection was counted, opens a new source; the new stream's AVTPDUs then open another.
 TEST(listener_crf, an_avtpdu_of_another_stream_id_than_the_last_is_a_new_source)
