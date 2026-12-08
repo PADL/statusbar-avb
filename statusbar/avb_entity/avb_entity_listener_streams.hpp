@@ -750,6 +750,11 @@ struct ListenerStreams
     /// (crf_stamp_lead), checked at each. None (the default): the step alone decides. One writer thread; the RX
     /// thread reads it once an AVTPDU.
     void set_crf_lead_window(std::optional<CrfLeadWindow> const& window) noexcept { crf_lead_window_.store(window); }
+    /// The owner of STREAM_INPUT @p stream_index says of its media clock @p verdict (set_stream_input_lock_verdict), such
+    /// as whether the clock domain that selects it has locked from it. Accepted until told otherwise, across connections:
+    /// the owner ends a verdict. A redundant pair holds its clock while either member is locked (Milan v1.3 Section
+    /// 8.3.2.1.3), so refuse both. False for no such input. Reactor thread, never across open_stream().
+    [[nodiscard]] auto notify_media_lock_verdict(uint16_t stream_index, MediaLockVerdict verdict) noexcept -> bool;
     /// Whether CRF input @p stream_index's newest timestamp, widened under a 32-bit lead window, had other high bits
     /// than its receipt's: a talker that sign-extends gPTP's seconds. Nullopt for no such CRF input. Any thread.
     [[nodiscard]] auto crf_high_bits_differ(uint16_t stream_index) const noexcept -> std::optional<bool>;

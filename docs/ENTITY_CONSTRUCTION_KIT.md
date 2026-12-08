@@ -185,6 +185,17 @@ both members of a redundant pair, and the AVTPDUs the kit receives: a data
 plane that reports an input's lock (`notify_offload_received()`) checks its
 own stamps.
 
+The owner of an input says what it makes of the media clock with
+`ListenerStreams::notify_media_lock_verdict()`, for instance whether the
+clock domain that selects it has locked from it: pending keeps a lock held
+and gains none, refused loses it as the window does (MEDIA_UNLOCKED only, a
+stopped input no different, Milan v1.3 Section 5.3.8.7), and either
+restarts the run, even when the input is accepted again before its next
+AVTPDU. A data plane's reported lock follows the verdict too. The verdict
+stands across connections until the owner changes it. A redundant pair
+holds its clock while either member is locked (Milan v1.3 Section
+8.3.2.1.3): refuse both.
+
 `AvbEntityKit::end_cycle(now_ns)` ends an
 observation interval on the reactor thread once `COUNTERS_INTERVAL_NS`,
 half a second, has passed since the last: `StreamInputIntervals::fold()`
