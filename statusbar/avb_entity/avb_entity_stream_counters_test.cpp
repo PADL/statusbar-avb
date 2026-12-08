@@ -20,7 +20,9 @@ using statusbar::avb_entity::add_stream_input_counts;
 using statusbar::avb_entity::crf_stamp_lead;
 using statusbar::avb_entity::CrfLeadWindow;
 using statusbar::avb_entity::interrupt_stream_input;
+using statusbar::avb_entity::MediaLockVerdict;
 using statusbar::avb_entity::restart_stream_input;
+using statusbar::avb_entity::set_stream_input_lock_verdict;
 using statusbar::avb_entity::StampLead;
 using statusbar::avb_entity::StreamInputCounters;
 using statusbar::avb_entity::StreamInputCounts;
@@ -287,6 +289,57 @@ TEST(stream_counters, a_stamp_with_no_gptp_time_to_read_it_against_neither_locks
     feed_steady(c, seq, 5, StampLead::unknown);
     EXPECT_TRUE(c.is_locked.load());
     EXPECT_EQ(c.media_unlocked.load(), 0U);
+}
+
+// --- The owner's verdict on the clock: IEEE 1722.1-2021 Clause 7.4.42.2.4 -------
+
+TEST(stream_counters, a_refusal_unlocks_once_without_an_interruption_and_acceptance_requalifies)
+{
+    StreamInputCounters c;
+    uint8_t seq = 0;
+    feed_steady(c, seq, 14, StampLead::unchecked);
+    set_stream_input_lock_verdict(c, MediaLockVerdict::refused);
+    set_stream_input_lock_verdict(c, MediaLockVerdict::refused);  // told twice: counted once
+    EXPECT_FALSE(c.is_locked.load());
+    EXPECT_EQ(c.media_unlocked.load(), 1U);
+    EXPECT_EQ(c.stream_interrupted.load(), 0U);
+    feed_steady(c, seq, 20, StampLead::unchecked);
+    EXPECT_EQ(c.media_locked.load(), 1U);
+    set_stream_input_lock_verdict(c, MediaLockVerdict::accepted);
+    feed_steady(c, seq, 7, StampLead::unchecked);
+    EXPECT_EQ(c.media_locked.load(), 1U);  // LOCK_RUN_THRESHOLD steady steps again
+    feed_steady(c, seq, 1, StampLead::unchecked);
+    EXPECT_EQ(c.media_locked.load(), 2U);
+}
+
+TEST(stream_counters, an_input_refused_and_accepted_again_between_two_steps_requalifies)
+{
+    StreamInputCounters c;
+    uint8_t seq = 0;
+    feed_steady(c, seq, 14, StampLead::unchecked);
+    set_stream_input_lock_verdict(c, MediaLockVerdict::refused);
+    set_stream_input_lock_verdict(c, MediaLockVerdict::accepted);  // no AVTPDU between
+    feed_steady(c, seq, 8, StampLead::unchecked);                  // the first restarts the run: seven steps on it
+    EXPECT_EQ(c.media_locked.load(), 1U);
+    feed_steady(c, seq, 1, StampLead::unchecked);
+    EXPECT_EQ(c.media_locked.load(), 2U);
+    EXPECT_EQ(c.media_unlocked.load(), 1U);
+}
+
+TEST(stream_counters, a_pending_verdict_keeps_a_lock_held_and_gains_none)
+{
+    StreamInputCounters c;
+    uint8_t seq = 0;
+    feed_steady(c, seq, 14, StampLead::unchecked);
+    set_stream_input_lock_verdict(c, MediaLockVerdict::pending);
+    feed_steady(c, seq, 20, StampLead::unchecked);
+    EXPECT_TRUE(c.is_locked.load());
+    EXPECT_EQ(c.media_unlocked.load(), 0U);
+    StreamInputCounters fresh;
+    set_stream_input_lock_verdict(fresh, MediaLockVerdict::pending);
+    seq = 0;
+    feed_steady(fresh, seq, 30, StampLead::unchecked);
+    EXPECT_EQ(fresh.media_locked.load(), 0U);
 }
 
 // --- STREAM_INTERRUPTED: Milan v1.3 Table 5.6 --------------------------------
@@ -835,6 +888,18 @@ TEST(stream_input_counts, a_report_after_a_restart_clears_it_and_gains_no_lock_u
     EXPECT_FALSE(c.restart_run.load());
     EXPECT_EQ(c.media_unlocked.load(), 1U);
     EXPECT_EQ(c.stream_interrupted.load(), 0U);  // already unlocked: nothing more
+}
+
+// A data plane's lock is the input's only while its owner accepts the clock, as the RX thread's.
+TEST(stream_input_counts, a_reported_lock_of_an_input_its_owner_refuses_is_not_gained)
+{
+    StreamInputCounters c{};
+    set_stream_input_lock_verdict(c, MediaLockVerdict::refused);
+    add_stream_input_counts(c, StreamInputCounts{.frames_rx = 8, .media_locked = true});
+    EXPECT_EQ(c.media_locked.load(), 0U);
+    set_stream_input_lock_verdict(c, MediaLockVerdict::accepted);
+    add_stream_input_counts(c, StreamInputCounts{.frames_rx = 8, .media_locked = true});
+    EXPECT_EQ(c.media_locked.load(), 1U);
 }
 
 // Milan v1.3 Table 5.6: the observation interval reads reported counts as it reads the kit's own; an
