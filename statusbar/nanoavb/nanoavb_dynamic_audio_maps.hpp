@@ -63,6 +63,9 @@ struct DynamicAudioMapRoom
 class DynamicAudioMaps
 {
   public:
+    /// Mappings kept over all ports of both directions: an input's cluster channel and an output's
+    /// stream channel have at most one each, so 16 ports of 64 channels each way fit.
+    static constexpr size_t MAX_MAPPINGS = 2048;
     /// A port's mappings as a value, for a caller that builds a new set beside the store.
     using Mappings = ModelTable<DynamicAudioMapping>;
 
