@@ -42,6 +42,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -2354,6 +2355,7 @@ struct CrfInputUnderTest
     bool sv{true};                 ///< their sv bit
     size_t cut{0};                 ///< octets cut off the end of each frame
     ieee::Eui64 stream{STREAM_2};  ///< the stream_id the AVTPDUs carry
+    uint64_t stamp_shift_ns{0};    ///< subtracted from every stamp, modulo 2^64: a talker on another time
 
     /// The listener has no entity sampling rate: each input is checked at its own (@p entity_sample_rate unused).
     explicit CrfInputUnderTest(CrfClock const clock = {}, uint32_t const /*entity_sample_rate*/ = 48'000)
@@ -2378,6 +2380,9 @@ struct CrfInputUnderTest
         avtp::CrfPdu pdu{};
         auto const data = std::span<uint8_t>{frame}.subspan(avtp::CrfPdu::HEADER_LENGTH);
         EXPECT_EQ(talker.build_packet(pdu, data, START + PDU_PERIOD), data.size());  // 2 ms ahead of its arrival
+        ieee::octlet_t first{};
+        span_load(first, data.first(avtp::CrfPdu::TIMESTAMP_SIZE));
+        span_store(data.first(avtp::CrfPdu::TIMESTAMP_SIZE), ieee::octlet_t{first.get() - stamp_shift_ns});
         pdu.set_tu(tu);
         pdu.set_mr(mr);
         pdu.set_sv(sv);
@@ -2604,6 +2609,112 @@ TEST(listener_crf, a_crf_input_counts_the_restarts_and_disruptions_of_the_media_
     ListenerStreams audio{1'000'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(audio.open_stream(make_aaf_spec(0)).has_value());
     EXPECT_FALSE(audio.crf_media_clock_events(0).has_value());  // an audio input carries no media clock reference
+}
+
+// IEEE 1722.1-2021 Clause 7.4.42.2.4: with a lead window, a CRF input locks only on AVTPDUs stamped near their
+// receipt, checked at each. Stamps far behind (seconds sign-extended, 2^32 s) or far ahead never lock it; a locked input
+// whose stamps leave the window loses its lock without an interruption, so the clock it carries does not restart.
+TEST(listener_crf, a_crf_input_locks_only_on_stamps_within_its_lead_window)
+{
+    constexpr uint64_t SECONDS_2_32_NS = (uint64_t{1} << 32U) * 1'000'000'000U;
+    CrfInputUnderTest crf;
+    crf.ls.set_crf_lead_window(CrfLeadWindow{.behind_ns = 100'000'000, .ahead_ns = 100'000'000});
+    auto const events = [&crf] { return crf.ls.crf_media_clock_events(1).value_or(0xFFFF'FFFFU); };
+    auto const& c = crf.counters();
+    crf.stamp_shift_ns = SECONDS_2_32_NS;
+    for (int i = 0; i < 30; ++i) {
+        crf.receive();
+        EXPECT_EQ(c.media_locked.load(), 0U);
+    }
+    crf.stamp_shift_ns = uint64_t{0} - 37'000'000'000U;  // 37 s ahead
+    crf.receive(30);
+    EXPECT_EQ(c.media_locked.load(), 0U);
+    crf.stamp_shift_ns = 0;
+    crf.receive(20);
+    EXPECT_EQ(c.media_locked.load(), 1U);
+    uint32_t const locked = events();
+    crf.stamp_shift_ns = SECONDS_2_32_NS;  // their low 32 bits as steady as before
+    crf.receive();
+    EXPECT_EQ(c.media_unlocked.load(), 1U);
+    EXPECT_EQ(c.stream_interrupted.load(), 0U);
+    EXPECT_EQ(events(), locked);  // no restart of the media clock: no mr toggle downstream
+    crf.receive(20);
+    EXPECT_EQ(c.media_locked.load(), 1U);
+    EXPECT_EQ(crf.fed, 101);  // every stamp still reaches the consumer
+
+    // Read from their low 32 bits, widened to receipt, the same stamps lie 2 ms ahead: they lock it.
+    crf.ls.set_crf_lead_window(CrfLeadWindow{.behind_ns = 100'000'000, .ahead_ns = 100'000'000, .timestamps_32_bit = true});
+    crf.receive(7);
+    EXPECT_EQ(c.media_locked.load(), 1U);  // LOCK_RUN_THRESHOLD steady steps again
+    crf.receive();
+    EXPECT_EQ(c.media_locked.load(), 2U);
+}
+
+// A 32-bit window hands the consumer each stamp widened to its receipt, as the lock reads it, so no recovery follows
+// stamps 2^32 s off while the input reads locked, and says whether the widening changed the newest stamp's high bits.
+TEST(listener_crf, a_32_bit_window_hands_the_consumer_widened_stamps_and_says_when_they_differed)
+{
+    constexpr uint64_t SECONDS_2_32_NS = (uint64_t{1} << 32U) * 1'000'000'000U;
+    CrfInputUnderTest crf;
+    std::vector<uint64_t> handed;
+    crf.ls.set_crf(1, [&handed](uint64_t const ts, uint16_t, int64_t, bool) { handed.push_back(ts); });
+    EXPECT_TRUE(crf.ls.crf_high_bits_differ(1) == std::optional<bool>{false});
+    EXPECT_FALSE(crf.ls.crf_high_bits_differ(9).has_value());  // no such input
+    crf.ls.set_crf_lead_window(CrfLeadWindow{.behind_ns = 100'000'000, .ahead_ns = 100'000'000, .timestamps_32_bit = true});
+    crf.stamp_shift_ns = SECONDS_2_32_NS;
+    crf.receive();
+    EXPECT_TRUE(crf.ls.crf_high_bits_differ(1) == std::optional<bool>{true});
+    crf.stamp_shift_ns = 0;
+    crf.receive();
+    EXPECT_TRUE(crf.ls.crf_high_bits_differ(1) == std::optional<bool>{false});
+    auto const first = static_cast<uint64_t>((CrfInputUnderTest::START + CrfInputUnderTest::PDU_PERIOD).count());
+    EXPECT_EQ(handed.size(), size_t{2});
+    EXPECT_TRUE(handed.size() == 2 && handed[0] == first && handed[1] == first + 2'000'000);
+
+    crf.ls.set_crf_lead_window(std::nullopt);  // no window: as they came, and nothing widened
+    crf.stamp_shift_ns = SECONDS_2_32_NS;
+    crf.receive();
+    EXPECT_TRUE(handed.size() == 3 && handed[2] == first + 4'000'000 - SECONDS_2_32_NS);
+    EXPECT_TRUE(crf.ls.crf_high_bits_differ(1) == std::optional<bool>{false});
+}
+
+// The window is set on one thread while the RX thread reads it at each AVTPDU: a consistent window each time, and no
+// data race (the ThreadSanitizer build runs this).
+TEST(listener_crf, the_lead_window_may_be_set_while_avtpdus_arrive)
+{
+    CrfInputUnderTest crf;
+    std::atomic<bool> done{false};
+    std::thread setter{[&crf, &done] {
+        for (uint64_t k = 0; !done.load(); ++k) {
+            crf.ls.set_crf_lead_window(
+                CrfLeadWindow{.behind_ns = 100'000'000 + k, .ahead_ns = 100'000'000, .timestamps_32_bit = (k & 1U) != 0});
+        }
+    }};
+    crf.receive(200);
+    done.store(true);
+    setter.join();
+    EXPECT_EQ(crf.counters().media_locked.load(), 1U);
+    EXPECT_EQ(crf.counters().media_unlocked.load(), 0U);
+}
+
+// A gPTP time not known (0) reads no stamp: the input neither locks on it nor loses a lock.
+TEST(listener_crf, a_crf_input_with_no_gptp_time_neither_locks_nor_unlocks_under_a_window)
+{
+    CrfInputUnderTest crf;
+    crf.ls.set_crf_lead_window(CrfLeadWindow{.behind_ns = 100'000'000, .ahead_ns = 100'000'000});
+    auto const unknown_time = [&crf](int const count) {
+        for (int i = 0; i < count; ++i) {
+            crf.ls.on_stream_rx_frame(crf.next_frame(), avtp::Nanoseconds{0});
+            crf.now += CrfInputUnderTest::PDU_PERIOD;
+        }
+    };
+    unknown_time(20);
+    EXPECT_EQ(crf.counters().media_locked.load(), 0U);
+    crf.receive(20);
+    EXPECT_EQ(crf.counters().media_locked.load(), 1U);
+    unknown_time(20);
+    EXPECT_TRUE(crf.counters().is_locked.load());
+    EXPECT_EQ(crf.counters().media_unlocked.load(), 0U);
 }
 
 // An AVTPDU of the old stream matched before the new connection was published, and delivered after
