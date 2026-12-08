@@ -513,7 +513,7 @@ extern "C" int LLVMFuzzerTestOneInput(uint8_t const* data, size_t size)
     }
     uint8_t const control = input[0];
     uint8_t const verdict = (control & CONTROL_REFUSES) == 0 ? AEM_STATUS_SUCCESS : (control & CONTROL_VERDICT_MASK);
-    static DynamicAudioMaps maps;  // the entity's store: 20 KB, kept off the stack
+    static DynamicAudioMaps maps;  // the entity's store: 40 KB, kept off the stack
     Rig rig{control, maps};
     install_hooks(rig, verdict);
     input = input.subspan(1);
