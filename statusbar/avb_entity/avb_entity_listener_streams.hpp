@@ -738,7 +738,16 @@ struct ListenerStreams
     /// at close_rx(). A later install replaces an earlier one; it must not throw. The data plane discards an AAF AVTPDU
     /// not of the format itself, counted UNSUPPORTED_FORMAT (Milan v1.3 4.4.2.2).
     using InputChangedFn = sg14::inplace_function<void(uint16_t stream_index, InputState const& state), 32>;
-    void set_on_input_changed(InputChangedFn fn) noexcept { on_input_changed_ = std::move(fn); }
+    /// The consumers set_on_input_changed() holds, each in its own place, told in place order.
+    static constexpr size_t INPUT_CHANGED_CONSUMERS = 2;
+    /// @p fn in place @p consumer (0 unless several parts of an entity follow the inputs); a place past
+    /// INPUT_CHANGED_CONSUMERS is ignored. Reactor thread.
+    void set_on_input_changed(InputChangedFn fn, size_t const consumer = 0) noexcept
+    {
+        if (consumer < on_input_changed_.size()) {
+            on_input_changed_[consumer] = std::move(fn);
+        }
+    }
     /// STREAM_INPUT @p stream_index's InputState now; nullopt for an input that is not open. Reactor thread.
     [[nodiscard]] auto input_state(uint16_t stream_index) const noexcept -> std::optional<InputState>;
     /// The data plane received @p counts of STREAM_INPUT @p stream_index, @p samples frames accepted: added to its counters
@@ -886,7 +895,7 @@ struct ListenerStreams
     nanoavb::NanoAvbComponents& components_;  ///< for acmp_listener (connection state) + msrp_handler (reservation)
     std::atomic<int64_t> const& last_gptp_ns_;
     /// Told what each input receives (set_on_input_changed). Reactor thread.
-    InputChangedFn on_input_changed_{};
+    std::array<InputChangedFn, INPUT_CHANGED_CONSUMERS> on_input_changed_{};
     /// Where accepted listener audio goes (today the WAN tunnel). The listener does
     /// not know what the sink does with it. Nullable.
     StreamRxAudioSink* audio_sink_{nullptr};
