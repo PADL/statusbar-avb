@@ -3,6 +3,8 @@
 
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 
+#include "statusbar/avtp/avtp_stream_common.hpp"
+
 #include <format>
 #include <iterator>
 #include <utility>
@@ -63,6 +65,26 @@ void tally_presentation_margin(StreamInputCounters& c, uint32_t const avtp_ts, i
 // rejects garbage so two equal junk steps cannot false-lock.
 constexpr int LOCK_RUN_THRESHOLD = 8;  // ~1 ms (AAF) / ~1.3 ms (AM824) of clean steps
 
+/// A steady step: the run goes on to a lock, unless the window refuses the AVTPDU or cannot read it, when it starts
+/// afresh.
+void count_steady_step(StreamInputCounters& c, StampLead const stamp_lead) noexcept
+{
+    if (stamp_lead == StampLead::outside || stamp_lead == StampLead::unknown) {
+        c.locked_run = 0;
+        if (stamp_lead == StampLead::outside) {
+            unlock_stream_input(c);  // not an interruption: the stream goes on
+        }
+        return;
+    }
+    c.locked_run = std::min(c.locked_run + 1, LOCK_RUN_THRESHOLD);
+    if (c.locked_run >= LOCK_RUN_THRESHOLD && !c.is_locked.load()) {
+        // Counted before it is shown as locked, so that the thread that
+        // clears it never counts MEDIA_UNLOCKED ahead of MEDIA_LOCKED.
+        c.media_locked.fetch_add(1, relaxed);
+        (void)c.is_locked.exchange(true);
+    }
+}
+
 [[nodiscard]] auto step_is_steady(
     StreamInputCounters const& c,
     uint32_t const actual,
@@ -81,22 +103,15 @@ void tally_media_lock(
     uint32_t const avtp_ts,
     uint64_t const samples_per_ch,
     uint32_t const lock_tolerance_ns,
-    uint32_t const sample_rate_hz) noexcept
+    uint32_t const sample_rate_hz,
+    StampLead const stamp_lead) noexcept
 {
     if (!c.have_prev_ts || samples_per_ch == 0 || sample_rate_hz == 0) {
         return;
     }
     uint32_t const actual = avtp_ts - c.prev_ts;  // wrap-safe (uint32)
     if (step_is_steady(c, actual, samples_per_ch, lock_tolerance_ns, sample_rate_hz)) {
-        if (c.locked_run < LOCK_RUN_THRESHOLD) {
-            ++c.locked_run;
-        }
-        if (c.locked_run >= LOCK_RUN_THRESHOLD && !c.is_locked.load()) {
-            // Counted before it is shown as locked, so that the thread that
-            // clears it never counts MEDIA_UNLOCKED ahead of MEDIA_LOCKED.
-            c.media_locked.fetch_add(1, relaxed);
-            (void)c.is_locked.exchange(true);
-        }
+        count_steady_step(c, stamp_lead);
     } else {
         c.locked_run = 0;
         interrupt_stream_input(c);
@@ -192,6 +207,34 @@ void interrupt_stream_input(StreamInputCounters& c) noexcept
     }
 }
 
+namespace {
+
+/// Whether @p stamp lies within @p window of @p now. Modulo 2^64, a stamp ahead is the nearer of the two distances,
+/// so each is read unsigned, with no overflow at either end.
+[[nodiscard]] auto stamp_within(CrfLeadWindow const& window, uint64_t const stamp, uint64_t const now) noexcept -> bool
+{
+    bool const ahead = stamp - now <= now - stamp;
+    return ahead ? stamp - now <= window.ahead_ns : now - stamp <= window.behind_ns;
+}
+
+}  // namespace
+
+auto crf_stamp_lead(
+    std::optional<CrfLeadWindow> const& window, uint64_t const first_timestamp_ns, int64_t const gptp_now_ns) noexcept -> StampLead
+{
+    if (!window) {
+        return StampLead::unchecked;
+    }
+    if (gptp_now_ns <= 0) {
+        return StampLead::unknown;
+    }
+    auto const now = static_cast<uint64_t>(gptp_now_ns);
+    uint64_t const stamp = window->timestamps_32_bit
+        ? avtp::reconstruct_avtp_timestamp(static_cast<uint32_t>(first_timestamp_ns), now)
+        : first_timestamp_ns;
+    return stamp_within(*window, stamp, now) ? StampLead::within : StampLead::outside;
+}
+
 void restart_stream_input(StreamInputCounters& c) noexcept
 {
     // Asked before the lock is dropped, so an AVTPDU that locks the input
@@ -274,7 +317,8 @@ void tally_stream_input_packet(
     bool const ts_sparse,
     int64_t const gptp_now_ns,
     uint32_t const lock_tolerance_ns,
-    uint32_t const sample_rate_hz)
+    uint32_t const sample_rate_hz,
+    StampLead const stamp_lead)
 {
     if (c.restart_run.load(relaxed) && c.restart_run.exchange(false)) {
         forget_run(c);  // the input lost its stream since the last AVTPDU: this one starts a new one
@@ -293,7 +337,7 @@ void tally_stream_input_packet(
             c.timestamp_uncertain.fetch_add(1, relaxed);
         }
         tally_presentation_margin(c, avtp_ts, gptp_now_ns);
-        tally_media_lock(c, avtp_ts, samples_per_ch, lock_tolerance_ns, sample_rate_hz);
+        tally_media_lock(c, avtp_ts, samples_per_ch, lock_tolerance_ns, sample_rate_hz, stamp_lead);
         c.prev_ts = avtp_ts;
         c.have_prev_ts = true;
     } else if (!ts_sparse) {
