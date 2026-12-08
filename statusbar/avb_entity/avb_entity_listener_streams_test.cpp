@@ -3621,6 +3621,30 @@ TEST(listener_offload, a_talker_lost_is_an_interruption_with_a_report_from_the_h
     ls.set_on_input_changed({});
 }
 
+// Two parts of an entity follow the inputs, each in its own place: both are told of a change, and clearing one place
+// leaves the other.
+TEST(listener_input_state, each_place_of_the_input_hook_is_told_and_cleared_alone)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> const gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    std::array<std::vector<uint64_t>, ListenerStreams::INPUT_CHANGED_CONSUMERS> told{};
+    for (size_t place = 0; place < told.size(); ++place) {
+        ls.set_on_input_changed(
+            [&told, place](uint16_t, ListenerStreams::InputState const& state) { told.at(place).push_back(state.stream_id); },
+            place);
+    }
+    ls.set_on_input_changed([](uint16_t, ListenerStreams::InputState const&) {}, told.size());  // no such place: ignored
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    EXPECT_TRUE(told[0] == std::vector<uint64_t>{STREAM_1.to_uint64()} && told[1] == told[0]);
+    ls.set_on_input_changed({}, 0);
+    ls.on_listener_connected(0, STREAM_2, GROUP, sm::TimePoint{});
+    EXPECT_EQ(told[0].size(), size_t{1});
+    EXPECT_TRUE(told[1].size() == 2 && told[1][1] == STREAM_2.to_uint64());
+    ls.set_on_input_changed({}, 1);
+}
+
 // A BIND_RX that moves a bound input to another stream, without an unbind, starts its sequence
 // again (Milan v1.3 Section 5.3.8.10); the same stream bound again continues it.
 TEST(listener_counters, a_rebind_to_another_stream_counts_no_sequence_mismatch)
