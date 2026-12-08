@@ -1897,8 +1897,11 @@ void ListenerStreams::publish_rx_stream(ListenerStreamSlot& slot, uint64_t const
 
 void ListenerStreams::notify_input_changed(ListenerStreamSlot const& slot) const noexcept
 {
-    if (auto const state = input_state(slot.spec.index); state && on_input_changed_) {
-        on_input_changed_(slot.spec.index, *state);
+    auto const state = input_state(slot.spec.index);
+    for (auto const& fn : on_input_changed_) {
+        if (state && fn) {
+            fn(slot.spec.index, *state);
+        }
     }
 }
 
