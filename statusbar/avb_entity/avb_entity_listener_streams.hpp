@@ -35,6 +35,7 @@
 #include "statusbar/avtp/avtp_crf_stream_input.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_published.hpp"
+#include "statusbar/itc/itc_seqlock_value.hpp"
 #include "statusbar/itc/itc_spin_lock.hpp"
 #include "statusbar/itc/itc_telemetry_counter.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
@@ -156,6 +157,9 @@ struct ListenerStreamSlot
     /// reactor adds, the RX thread reads. A CONNECT repeated for the stream the input is on gives
     /// it nothing new and is not counted.
     std::atomic<uint32_t> stream_changes{0};
+    /// Whether the newest CRF timestamp, widened under a 32-bit lead window, had other high bits than its receipt's
+    /// (crf_high_bits_differ). The RX thread writes, any thread reads.
+    std::atomic<bool> crf_high_bits_differ{false};
     /// The stream_id and stream_changes of the last CRF or AM824 AVTPDU whose timestamps were
     /// delivered, and the source generation handed with them (source_for). RX thread.
     uint64_t crf_stream_id{0};
@@ -456,13 +460,15 @@ struct ListenerStreams
     /// The frame's CRF header when it is a CRF AVTPDU at all; nullopt for any other frame.
     [[nodiscard]] static auto parse_crf_frame(ListenerStreamSlot& slot, std::span<uint8_t const> frame)
         -> std::optional<avtp::CrfPdu>;
-    /// deliver_crf_timestamps()' hand-on: the timestamps to the consumers, or to none when not @p trusted.
+    /// deliver_crf_timestamps()' hand-on: the timestamps to the consumers, or to none when not @p trusted, each as
+    /// @p window reads it (consumed_crf_timestamp).
     void hand_on_crf_timestamps(
         ListenerStreamSlot& slot,
         avtp::CrfPdu const& pdu,
         std::span<uint8_t const> timestamp_data,
         int64_t gptp_now_ns,
-        bool trusted);
+        bool trusted,
+        std::optional<CrfLeadWindow> const& window);
     /// Whether a timestamp of @p slot's AVTPDU, whose tu bit is @p tu, received at @p now on its
     /// interface's time, may feed media clock recovery: not one with tu set, and none for
     /// FREEWHEEL_AFTER_TU after the last that had it (IEEE 1722-2016 4.4.4.7, Milan v1.3 4.4.2.3).
@@ -477,7 +483,11 @@ struct ListenerStreams
     /// and the slot's packet and sample counts. Uncertain ones (timestamps_trusted) are counted and
     /// reach no consumer.
     void deliver_crf_timestamps(
-        ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> timestamp_data, int64_t gptp_now_ns);
+        ListenerStreamSlot& slot,
+        avtp::CrfPdu const& pdu,
+        std::span<uint8_t const> timestamp_data,
+        int64_t gptp_now_ns,
+        std::optional<CrfLeadWindow> const& window = std::nullopt);
     /// An accepted CRF AVTPDU into the input's counters: sequence_num, mr and
     /// tu from its header, its first timestamp as an AAF AVTPDU's
     /// avtp_timestamp is taken (late, early, and the steady step of the media
@@ -485,7 +495,8 @@ struct ListenerStreams
     /// times the timestamp interval over the base frequency. Every CRF
     /// AVTPDU carries its timestamps, so each counts TIMESTAMP_VALID. After
     /// deliver_crf_timestamps().
-    void tally_crf_pdu(ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, int64_t gptp_now_ns);
+    void tally_crf_pdu(
+        ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, int64_t gptp_now_ns, std::optional<CrfLeadWindow> const& window);
     /// A lock gained by an AVTPDU that crossed the input's loss of its stream is given up.
     void drop_lock_of_a_lost_stream(ListenerStreamSlot& slot);
     /// An accepted packet's audio to the timed sink raw, or decoded to the slot's consumer: its samples per channel.
@@ -735,6 +746,13 @@ struct ListenerStreams
     /// open_stream() or close_rx() (it walks the slots), at least twice an observation interval: none reported is silence.
     [[nodiscard]] auto notify_offload_received(uint16_t stream_index, StreamInputCounts const& counts, uint64_t samples) noexcept
         -> bool;
+    /// Every CRF input locks only on AVTPDUs whose first timestamp lies within @p window of its receipt on gPTP time
+    /// (crf_stamp_lead), checked at each. None (the default): the step alone decides. One writer thread; the RX
+    /// thread reads it once an AVTPDU.
+    void set_crf_lead_window(std::optional<CrfLeadWindow> const& window) noexcept { crf_lead_window_.store(window); }
+    /// Whether CRF input @p stream_index's newest timestamp, widened under a 32-bit lead window, had other high bits
+    /// than its receipt's: a talker that sign-extends gPTP's seconds. Nullopt for no such CRF input. Any thread.
+    [[nodiscard]] auto crf_high_bits_differ(uint16_t stream_index) const noexcept -> std::optional<bool>;
 
     /// Install the reactor-thread logger for connect/disconnect status lines.
     void set_logger(logging::Logger const log) noexcept { logger_ = log; }
@@ -869,6 +887,7 @@ struct ListenerStreams
     StreamRxAudioSink* audio_sink_{nullptr};
     /// Timestamped raw sink (a host that moves the bytes undecoded). Nullable.
     StreamRxTimedAudioSink* timed_sink_{nullptr};
+    itc::SeqlockValue<std::optional<CrfLeadWindow>> crf_lead_window_{};  ///< set_crf_lead_window()
     /// Each AVB interface's stream port (attach_rx), null where none is attached; also used to join and
     /// leave a remote talker's stream group on connect/disconnect. Borrowed.
     std::array<StreamPort*, nanoavb::MAX_AVB_INTERFACES> ports_{};

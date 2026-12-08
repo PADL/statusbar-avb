@@ -13,11 +13,15 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 using statusbar::avb_entity::add_stream_input_counts;
+using statusbar::avb_entity::crf_stamp_lead;
+using statusbar::avb_entity::CrfLeadWindow;
 using statusbar::avb_entity::interrupt_stream_input;
 using statusbar::avb_entity::restart_stream_input;
+using statusbar::avb_entity::StampLead;
 using statusbar::avb_entity::StreamInputCounters;
 using statusbar::avb_entity::StreamInputCounts;
 using statusbar::avb_entity::StreamInputIntervals;
@@ -193,6 +197,96 @@ TEST(stream_counters, jittered_step_does_not_lock)
         feed(c, i, ts, /*tv=*/true, /*ts_sparse=*/false);
     }
     EXPECT_EQ(c.media_locked.load(), 0U);
+}
+
+// --- A CRF stamp outside its window: IEEE 1722.1-2021 Clause 7.4.42.2.4 ---------
+
+namespace {
+
+/// @p count steady AVTPDUs 125 us apart, from @p seq, each tallied with @p lead against its window.
+void feed_steady(StreamInputCounters& c, uint8_t& seq, int const count, StampLead const lead)
+{
+    for (int i = 0; i < count; ++i, ++seq) {
+        tally_stream_input_packet(
+            c,
+            seq,
+            static_cast<uint32_t>(seq) * 125'000U,
+            /*tv=*/true,
+            /*tu=*/false,
+            /*mr=*/false,
+            /*format_ok=*/true,
+            SAMPLES_PER_PKT,
+            /*ts_sparse=*/false,
+            GPTP_OFF,
+            LOCK_TOL_NS,
+            FS,
+            lead);
+    }
+}
+
+}  // namespace
+
+TEST(stream_counters, a_crf_stamp_is_read_against_its_window_both_ways)
+{
+    constexpr int64_t NOW = 1'795'000'000'000'000'000;
+    constexpr CrfLeadWindow WINDOW{.behind_ns = 100'000'000, .ahead_ns = 100'000'000};
+    constexpr CrfLeadWindow ANY{.behind_ns = UINT64_MAX / 2, .ahead_ns = UINT64_MAX / 2};
+    auto const at = [](int64_t const lead_ns) { return static_cast<uint64_t>(NOW + lead_ns); };
+    EXPECT_TRUE(crf_stamp_lead(std::nullopt, at(-5'000'000'000), NOW) == StampLead::unchecked);
+    EXPECT_TRUE(crf_stamp_lead(WINDOW, at(2'000'000), 0) == StampLead::unknown);
+    EXPECT_TRUE(crf_stamp_lead(WINDOW, at(2'000'000), NOW) == StampLead::within);
+    EXPECT_TRUE(crf_stamp_lead(WINDOW, at(-100'000'000), NOW) == StampLead::within);
+    EXPECT_TRUE(crf_stamp_lead(WINDOW, at(-100'000'001), NOW) == StampLead::outside);
+    EXPECT_TRUE(crf_stamp_lead(WINDOW, at(100'000'001), NOW) == StampLead::outside);
+    EXPECT_TRUE(crf_stamp_lead(WINDOW, at(37'000'000'000), NOW) == StampLead::outside);
+    EXPECT_TRUE(crf_stamp_lead(ANY, 0, NOW) == StampLead::within);  // the widest window: no overflow at either end
+    EXPECT_TRUE(crf_stamp_lead(ANY, UINT64_MAX, NOW) == StampLead::within);
+
+    // A talker that sign-extends gPTP's seconds: its stamps 2^32 s early, their low 32 bits right.
+    constexpr uint64_t SECONDS_2_32_NS = (uint64_t{1} << 32U) * 1'000'000'000U;
+    uint64_t const sign_extended = at(2'000'000) - SECONDS_2_32_NS;
+    EXPECT_TRUE(crf_stamp_lead(WINDOW, sign_extended, NOW) == StampLead::outside);
+    CrfLeadWindow widened = WINDOW;
+    widened.timestamps_32_bit = true;
+    EXPECT_TRUE(crf_stamp_lead(widened, sign_extended, NOW) == StampLead::within);
+    EXPECT_TRUE(crf_stamp_lead(widened, at(-200'000'000), NOW) == StampLead::outside);  // widened, still behind
+}
+
+TEST(stream_counters, a_stamp_outside_the_window_gains_no_lock_on_a_steady_step)
+{
+    StreamInputCounters c;
+    uint8_t seq = 0;
+    feed_steady(c, seq, 30, StampLead::outside);
+    EXPECT_EQ(c.media_locked.load(), 0U);
+    EXPECT_EQ(c.media_unlocked.load(), 0U);
+    EXPECT_EQ(c.timestamp_valid.load(), 30U);  // every other counter as before
+}
+
+TEST(stream_counters, a_stamp_outside_the_window_unlocks_once_without_an_interruption_and_the_run_starts_afresh)
+{
+    StreamInputCounters c;
+    uint8_t seq = 0;
+    feed_steady(c, seq, 14, StampLead::within);
+    EXPECT_EQ(c.media_locked.load(), 1U);
+    feed_steady(c, seq, 3, StampLead::outside);
+    EXPECT_EQ(c.media_unlocked.load(), 1U);
+    EXPECT_EQ(c.stream_interrupted.load(), 0U);  // the stream goes on: no media clock restart
+    feed_steady(c, seq, 7, StampLead::within);
+    EXPECT_EQ(c.media_locked.load(), 1U);  // qualifying again
+    feed_steady(c, seq, 1, StampLead::within);
+    EXPECT_EQ(c.media_locked.load(), 2U);
+}
+
+TEST(stream_counters, a_stamp_with_no_gptp_time_to_read_it_against_neither_locks_nor_unlocks)
+{
+    StreamInputCounters c;
+    uint8_t seq = 0;
+    feed_steady(c, seq, 30, StampLead::unknown);
+    EXPECT_EQ(c.media_locked.load(), 0U);
+    feed_steady(c, seq, 14, StampLead::within);
+    feed_steady(c, seq, 5, StampLead::unknown);
+    EXPECT_TRUE(c.is_locked.load());
+    EXPECT_EQ(c.media_unlocked.load(), 0U);
 }
 
 // --- STREAM_INTERRUPTED: Milan v1.3 Table 5.6 --------------------------------
