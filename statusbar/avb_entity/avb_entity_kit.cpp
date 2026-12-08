@@ -1269,6 +1269,9 @@ auto AvbEntityKit::held_mappings(uint16_t const port_type, uint16_t const port_i
 
 void AvbEntityKit::refresh_output_mappings()
 {
+    if (config_.controller_output_mappings) {
+        return;  // changed by a controller's ADD and REMOVE only
+    }
     auto& aem = host_.components().aem_handler;
     for (auto const port : dynamic_output_ports_) {
         if (auto const status =
