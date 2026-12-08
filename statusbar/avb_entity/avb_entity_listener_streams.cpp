@@ -1928,6 +1928,15 @@ auto ListenerStreams::notify_offload_received(
     return true;
 }
 
+auto ListenerStreams::notify_media_lock_verdict(uint16_t const stream_index, MediaLockVerdict const verdict) noexcept -> bool
+{
+    auto* const slot = slot_for(stream_index);
+    if (slot != nullptr) {
+        set_stream_input_lock_verdict(slot->counters, verdict);
+    }
+    return slot != nullptr;
+}
+
 void ListenerStreams::count_offload_idle(ListenerStreamSlot& slot, StreamInputCounts const& counts) noexcept
 {
     add_stream_input_counts(slot.counters, without_lock(counts));
