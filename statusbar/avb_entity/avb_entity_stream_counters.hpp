@@ -22,6 +22,31 @@
 
 namespace statusbar::avb_entity {
 
+/// How far a CRF AVTPDU's first timestamp may lie from its receipt on gPTP time and still lock its input
+/// (ListenerStreams::set_crf_lead_window): a stamp of another time is no clock this entity can follow.
+struct CrfLeadWindow
+{
+    uint64_t behind_ns{0};  ///< the most a stamp may lie behind its receipt
+    uint64_t ahead_ns{0};   ///< the most it may lie ahead of it
+    /// Read every stamp from its low 32 bits, widened to the time nearest receipt (IEEE 1722-2016 Clause 4.4.4), for
+    /// the lock and for the input's consumers alike: a talker that sign-extends gPTP's seconds.
+    bool timestamps_32_bit{false};
+};
+
+/// Where a CRF AVTPDU lies against its input's CrfLeadWindow (tally_stream_input_packet's @p stamp_lead).
+enum class StampLead : uint8_t
+{
+    unchecked,  ///< no window: the step alone decides, as for any input
+    within,
+    outside,  ///< no lock is gained and one held is lost
+    unknown,  ///< no gPTP time to read it against: nothing gained and nothing lost
+};
+
+/// Where a CRF AVTPDU whose first timestamp is @p first_timestamp_ns, received at @p gptp_now_ns (0: not known), lies
+/// against @p window (none: unchecked).
+[[nodiscard]] auto crf_stamp_lead(
+    std::optional<CrfLeadWindow> const& window, uint64_t first_timestamp_ns, int64_t gptp_now_ns) noexcept -> StampLead;
+
 /// IEEE 1722.1 STREAM_INPUT counters (Clause 7.4.42) for incoming-stream
 /// health, queryable via AECP GET_COUNTERS. Published values are atomic
 /// (written on the RX thread, read by the AECP handler); the lock/sequence
@@ -108,6 +133,9 @@ struct StreamInputCounters
 /// TIMESTAMP_VALID nor the TIMESTAMP_NOT_VALID bucket. For AAF (ts_sparse
 /// false) every packet carries a timestamp, so tv=0 is a real fault and is
 /// tallied as TIMESTAMP_NOT_VALID.
+///
+/// @p stamp_lead is where a CRF AVTPDU lies against its input's window (crf_stamp_lead): outside, its step gains no
+/// lock and loses one held without an interruption, and the run starts afresh; unknown, it does neither.
 void tally_stream_input_packet(
     StreamInputCounters& c,
     uint8_t seq,
@@ -120,7 +148,8 @@ void tally_stream_input_packet(
     bool ts_sparse,
     int64_t gptp_now_ns,
     uint32_t lock_tolerance_ns,
-    uint32_t sample_rate_hz);
+    uint32_t sample_rate_hz,
+    StampLead stamp_lead = StampLead::unchecked);
 
 /// One received AVTPDU the input does not take: not of its format, or not well
 /// formed past the two header fields read for it here. It counts as received
