@@ -65,23 +65,39 @@ void tally_presentation_margin(StreamInputCounters& c, uint32_t const avtp_ts, i
 // rejects garbage so two equal junk steps cannot false-lock.
 constexpr int LOCK_RUN_THRESHOLD = 8;  // ~1 ms (AAF) / ~1.3 ms (AM824) of clean steps
 
-/// A steady step: the run goes on to a lock, unless the window refuses the AVTPDU or cannot read it, when it starts
-/// afresh.
+/// A lock the detector gained, counted while the owner accepts the clock. The first read decides; the second makes
+/// sure a refusal ordered after it, which found nothing to unlock yet, still unlocks.
+void gain_media_lock(StreamInputCounters& c) noexcept
+{
+    if (c.lock_verdict.load() != MediaLockVerdict::accepted) {
+        return;
+    }
+    // Counted before it is shown as locked, so that the thread that
+    // clears it never counts MEDIA_UNLOCKED ahead of MEDIA_LOCKED.
+    c.media_locked.fetch_add(1, relaxed);
+    (void)c.is_locked.exchange(true);
+    if (c.lock_verdict.load() == MediaLockVerdict::refused) {
+        unlock_stream_input(c);
+    }
+}
+
+/// A steady step: the run goes on to a lock, unless the owner or the window refuse it, or the window cannot read it,
+/// when it starts afresh, as after a verdict other than accepted since the last step.
 void count_steady_step(StreamInputCounters& c, StampLead const stamp_lead) noexcept
 {
-    if (stamp_lead == StampLead::outside || stamp_lead == StampLead::unknown) {
+    auto const verdict = c.lock_verdict.load();
+    bool const refused = verdict == MediaLockVerdict::refused || stamp_lead == StampLead::outside;
+    bool const requalify = c.requalify.load(relaxed) && c.requalify.exchange(false);
+    if (refused || requalify || verdict == MediaLockVerdict::pending || stamp_lead == StampLead::unknown) {
         c.locked_run = 0;
-        if (stamp_lead == StampLead::outside) {
+        if (refused) {
             unlock_stream_input(c);  // not an interruption: the stream goes on
         }
         return;
     }
     c.locked_run = std::min(c.locked_run + 1, LOCK_RUN_THRESHOLD);
     if (c.locked_run >= LOCK_RUN_THRESHOLD && !c.is_locked.load()) {
-        // Counted before it is shown as locked, so that the thread that
-        // clears it never counts MEDIA_UNLOCKED ahead of MEDIA_LOCKED.
-        c.media_locked.fetch_add(1, relaxed);
-        (void)c.is_locked.exchange(true);
+        gain_media_lock(c);
     }
 }
 
@@ -207,6 +223,18 @@ void interrupt_stream_input(StreamInputCounters& c) noexcept
     }
 }
 
+void set_stream_input_lock_verdict(StreamInputCounters& c, MediaLockVerdict const verdict) noexcept
+{
+    // Told before the lock is dropped, so a lock counted meanwhile finds the refusal (gain_media_lock).
+    c.lock_verdict.store(verdict);
+    if (verdict != MediaLockVerdict::accepted) {
+        c.requalify.store(true);
+    }
+    if (verdict == MediaLockVerdict::refused) {
+        unlock_stream_input(c);
+    }
+}
+
 namespace {
 
 /// Whether @p stamp lies within @p window of @p now. Modulo 2^64, a stamp ahead is the nearer of the two distances,
@@ -254,8 +282,7 @@ void follow_media_lock(StreamInputCounters& c, bool const locked, bool const res
         return;
     }
     if (!restarted && !c.is_locked.load()) {
-        c.media_locked.fetch_add(1, relaxed);
-        (void)c.is_locked.exchange(true);
+        gain_media_lock(c);
     }
 }
 
