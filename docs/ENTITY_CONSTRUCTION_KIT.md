@@ -174,6 +174,24 @@ gives the counters:
 | LATE_TIMESTAMP, EARLY_TIMESTAMP | its first timestamp against the receive time, as an AAF AVTPDU's avtp_timestamp. A late one is counted and still feeds the clock recovery |
 | MEDIA_LOCKED, MEDIA_UNLOCKED | the steady step between first timestamps, judged at the stream's rate: timestamps a PDU times the timestamp interval over the base frequency, 2 ms for Milan's format whatever the entity's sampling rate |
 
+A lead window, off by default, narrows the media lock of every CRF input
+(`ListenerStreams::set_crf_lead_window()`). Each AVTPDU's first timestamp is
+checked against its receipt on gPTP time: one outside the window gains no
+lock and loses one held, and one with no gPTP time to read it against does
+neither. A 32-bit window reads every stamp from its low 32 bits widened to
+receipt (IEEE 1722-2016 Clause 4.4.4), for the lock and for the stamps the
+input's consumers are handed alike, for a talker that sign-extends gPTP's
+seconds; `crf_high_bits_differ()` says whether the newest stamp's high bits
+were other than its receipt's. A lock lost to the window counts
+MEDIA_UNLOCKED only, not STREAM_INTERRUPTED (the stream goes on), so
+`crf_media_clock_events()` does not move and no stream output toggles mr.
+The input then needs LOCK_RUN_THRESHOLD steady steps again. Under the CRF
+clock source CLOCK_DOMAIN 0 counts the input's lock, so it counts UNLOCKED
+with it; the timestamps still reach the input's consumer. The window covers
+both members of a redundant pair, and the AVTPDUs the kit receives: a data
+plane that reports an input's lock (`notify_offload_received()`) checks its
+own stamps.
+
 `AvbEntityKit::end_cycle(now_ns)` ends an
 observation interval on the reactor thread once `COUNTERS_INTERVAL_NS`,
 half a second, has passed since the last: `StreamInputIntervals::fold()`

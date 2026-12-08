@@ -323,6 +323,15 @@ auto am824_header_matches_format(StreamFormatFields const& format, avtp::Am824Pd
         avtp::am824_sample_rate_hz(pdu.sample_rate()) == format.sample_rate_hz;
 }
 
+/// CRF timestamp @p ts_ns as an input's consumers are handed it: under a 32-bit window its low 32 bits widened to
+/// @p gptp_now_ns, the receipt (IEEE 1722-2016 Clause 4.4.4); as it came otherwise, or with no time to widen to.
+[[nodiscard]] auto consumed_crf_timestamp(
+    std::optional<CrfLeadWindow> const& window, uint64_t const ts_ns, int64_t const gptp_now_ns) noexcept -> uint64_t
+{
+    bool const widen = window && window->timestamps_32_bit && gptp_now_ns > 0;
+    return widen ? avtp::reconstruct_avtp_timestamp(static_cast<uint32_t>(ts_ns), static_cast<uint64_t>(gptp_now_ns)) : ts_ns;
+}
+
 /// Whether @p pdu, with @p timestamp_octets of timestamp data behind its
 /// header, is a CRF AVTPDU of @p format (IEEE 1722-2016 Clause 10.4; Milan
 /// v1.3 Table 7.1): its type, base frequency, pull and timestamp interval,
@@ -1294,8 +1303,9 @@ void ListenerStreams::receive_crf(ListenerStreamSlot& slot, std::span<uint8_t co
     if (!pdu) {
         return;
     }
-    deliver_crf_timestamps(slot, *pdu, frame.subspan(avtp::CrfPdu::HEADER_LENGTH), gptp_now_ns);
-    tally_crf_pdu(slot, *pdu, gptp_now_ns);
+    auto const window = crf_lead_window_.load();  // once an AVTPDU
+    deliver_crf_timestamps(slot, *pdu, frame.subspan(avtp::CrfPdu::HEADER_LENGTH), gptp_now_ns, window);
+    tally_crf_pdu(slot, *pdu, gptp_now_ns, window);
 }
 
 auto ListenerStreams::parse_crf_frame(ListenerStreamSlot& /*slot*/, std::span<uint8_t const> frame) -> std::optional<avtp::CrfPdu>
@@ -1321,7 +1331,11 @@ auto ListenerStreams::accepted_crf_pdu(ListenerStreamSlot& slot, std::span<uint8
 }
 
 void ListenerStreams::deliver_crf_timestamps(
-    ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> const timestamp_data, int64_t const gptp_now_ns)
+    ListenerStreamSlot& slot,
+    avtp::CrfPdu const& pdu,
+    std::span<uint8_t const> const timestamp_data,
+    int64_t const gptp_now_ns,
+    std::optional<CrfLeadWindow> const& window)
 {
     if (!slot.crf) {
         return;  // no CRF input: the dispatcher sends none here, and a direct caller gets nothing
@@ -1332,7 +1346,7 @@ void ListenerStreams::deliver_crf_timestamps(
     if (!trusted) {
         hold_recovery(slot, now);
     }
-    hand_on_crf_timestamps(slot, pdu, timestamp_data, gptp_now_ns, trusted);
+    hand_on_crf_timestamps(slot, pdu, timestamp_data, gptp_now_ns, trusted, window);
 }
 
 void ListenerStreams::hand_on_crf_timestamps(
@@ -1340,27 +1354,31 @@ void ListenerStreams::hand_on_crf_timestamps(
     avtp::CrfPdu const& pdu,
     std::span<uint8_t const> const timestamp_data,
     int64_t const gptp_now_ns,
-    bool const trusted)
+    bool const trusted,
+    std::optional<CrfLeadWindow> const& window)
 {
     // A pair's primary hands its timestamps on as the pair's alone; any other input to its own consumer.
     auto const own = trusted && slot.pair_primary != &slot ? std::optional{crf_source_for(slot, pdu)} : std::nullopt;
     auto const pair = trusted ? pair_crf_delivery(slot, pdu, timestamp_data) : PairCrfDelivery{};
-    slot.crf->process_packet(pdu, timestamp_data, [&slot, own, &pair, gptp_now_ns, mr = pdu.mr()](uint64_t ts_ns, uint16_t index) {
-        // Each (CRF timestamp, local receive time) pair feeds media-clock
-        // recovery via the registered consumer, with the PDU's mr and source.
-        if (own && slot.on_crf) {
-            slot.on_crf(ts_ns, index, gptp_now_ns, mr, *own);
-        }
-        if (pair.fn != nullptr) {
-            // The pair's consumer is on interface 0's timeline: the timestamp and the receive time both.
-            (*pair.fn)(
-                static_cast<uint64_t>(static_cast<int64_t>(ts_ns) - pair.offset_ns),
-                index,
-                gptp_now_ns - pair.offset_ns,
-                mr,
-                pair.source);
-        }
-    });
+    slot.crf->process_packet(
+        pdu, timestamp_data, [&slot, own, &pair, &window, gptp_now_ns, mr = pdu.mr()](uint64_t const raw_ns, uint16_t index) {
+            auto const ts_ns = consumed_crf_timestamp(window, raw_ns, gptp_now_ns);
+            slot.crf_high_bits_differ.store(ts_ns != raw_ns, std::memory_order_relaxed);
+            // Each (CRF timestamp, local receive time) pair feeds media-clock
+            // recovery via the registered consumer, with the PDU's mr and source.
+            if (own && slot.on_crf) {
+                slot.on_crf(ts_ns, index, gptp_now_ns, mr, *own);
+            }
+            if (pair.fn != nullptr) {
+                // The pair's consumer is on interface 0's timeline: the timestamp and the receive time both.
+                (*pair.fn)(
+                    static_cast<uint64_t>(static_cast<int64_t>(ts_ns) - pair.offset_ns),
+                    index,
+                    gptp_now_ns - pair.offset_ns,
+                    mr,
+                    pair.source);
+            }
+        });
     slot.rx_packets.add(1);
     slot.rx_samples.add(slot.crf->last_timestamp_count);
 }
@@ -1441,6 +1459,15 @@ auto ListenerStreams::crf_media_clock_events(uint16_t const stream_index) const 
         slot->stream_changes.load(std::memory_order_acquire);
 }
 
+auto ListenerStreams::crf_high_bits_differ(uint16_t const stream_index) const noexcept -> std::optional<bool>
+{
+    auto const* const slot = slot_for(stream_index);
+    if (slot == nullptr || !slot->crf) {
+        return std::nullopt;
+    }
+    return slot->crf_high_bits_differ.load(std::memory_order_relaxed);
+}
+
 auto ListenerStreams::crf_source_for(ListenerStreamSlot& slot, avtp::CrfPdu const& pdu) noexcept -> uint32_t
 {
     return source_for(slot, pdu.stream_id().to_uint64());
@@ -1477,7 +1504,8 @@ auto ListenerStreams::source_for(ListenerStreamSlot& slot, uint64_t const stream
     return slot.crf_source;
 }
 
-void ListenerStreams::tally_crf_pdu(ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, int64_t const gptp_now_ns)
+void ListenerStreams::tally_crf_pdu(
+    ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, int64_t const gptp_now_ns, std::optional<CrfLeadWindow> const& window)
 {
     auto const& format = slot.spec.format;
     tally_stream_input_packet(
@@ -1492,7 +1520,8 @@ void ListenerStreams::tally_crf_pdu(ListenerStreamSlot& slot, avtp::CrfPdu const
         /*ts_sparse=*/false,
         gptp_now_ns,
         lock_tolerance_ns_,
-        format.crf_base_frequency_hz);
+        format.crf_base_frequency_hz,
+        crf_stamp_lead(window, slot.crf->first_timestamp_ns, gptp_now_ns));
     drop_lock_of_a_lost_stream(slot);
 }
 
