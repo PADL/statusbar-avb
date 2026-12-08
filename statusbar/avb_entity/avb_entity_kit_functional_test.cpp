@@ -4518,6 +4518,74 @@ TEST(avb_entity_kit_entity_counters, under_the_crf_clock_source_the_clock_domain
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
 }
 
+// Under the CRF clock source, AVTPDUs whose stamps leave the input's lead window (its talker's seconds now sign-extended,
+// the low 32 bits as steady as before) unlock the input, and the CLOCK_DOMAIN that counts its lock with it; the stream
+// goes on, so no STREAM_INTERRUPTED, no media clock restart, and no stream output toggles mr (IEEE 1722-2025 Clause
+// 4.7.4.4 asks that for a disruption).
+TEST(avb_entity_kit_entity_counters, a_crf_input_outside_its_lead_window_unlocks_its_clock_domain_without_a_restart)
+{
+    KitUnderTest kit{make_config(2, "classic"), uint16_t{1}};  // the tone model: source 1 is its CRF input
+    bring_up(kit);
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, atdecc::aem::AemClockSourcePayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemClockSourcePayload const crf_source{
+        .descriptor_type = CLOCK_DOMAIN, .descriptor_index = 0, .clock_source_index = 1};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    EXPECT_EQ(
+        kit->host().components().aem_handler.handle_command(header, make_const_span(crf_source), out).status,
+        atdecc::AEM_STATUS_SUCCESS);
+    auto const crf = std::ranges::find(kit->listener_specs(), StreamKind::crf, [](StreamSpec const& s) { return s.format.kind; });
+    EXPECT_TRUE(crf != kit->listener_specs().end());
+    if (crf == kit->listener_specs().end()) {
+        return;
+    }
+    uint16_t const index = crf->index;
+    EXPECT_EQ(
+        streaming_command(StreamOf{.kit = kit, .index = index}, atdecc::AEM_COMMAND_START_STREAMING), atdecc::AEM_STATUS_SUCCESS);
+    constexpr uint64_t STREAM = 0x001C'AB00'0000'0042ULL;
+    constexpr uint64_t SECONDS_2_32_NS = (uint64_t{1} << 32U) * 1'000'000'000U;
+    kit->listener()->set_crf_lead_window(CrfLeadWindow{.behind_ns = 100'000'000, .ahead_ns = 100'000'000});
+    kit->listener()->on_listener_connected(index, Eui64{}.from_uint64(STREAM), Eui48{0x91, 0xE0, 0xF0, 0, 0x12, 0x34}, TimePoint{});
+    avtp::CrfStreamOutputContext talker{
+        tsn::StreamId{}.from_uint64(STREAM), avtp::CrfType::audio_sample, 48'000, avtp::CrfPull::multiply_1_0, 96, 1};
+    int64_t now = 1'795'000'000'000'000'000;
+    auto const send = [&kit, &talker, &now](int const count, uint64_t const early_ns) {
+        for (int k = 0; k < count; ++k, now += 2'000'000) {
+            std::vector<uint8_t> frame(avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE);
+            avtp::CrfPdu pdu{};
+            auto const data = std::span<uint8_t>{frame}.subspan(avtp::CrfPdu::HEADER_LENGTH);
+            (void)talker.build_packet(pdu, data, static_cast<uint64_t>(now) + 2'000'000);
+            span_store(std::span<uint8_t>{frame}.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
+            ieee::octlet_t first{};
+            span_load(first, std::span<uint8_t const>{data});
+            span_store(data, ieee::octlet_t{first.get() - early_ns});
+            kit->listener()->on_stream_rx_frame(frame, now);
+        }
+    };
+    auto const input = [&kit, index] { return entity_counters(kit, atdecc::aem::DESCRIPTOR_STREAM_INPUT, index).second; };
+    auto const mr_toggles = [&kit] {
+        uint32_t sum = 0;
+        for (auto const& spec : kit->talker_specs()) {
+            auto const* const c = kit->talker().tx_counters(spec.index);
+            sum += c != nullptr ? c->mr_toggles.load() : 0U;
+        }
+        return sum;
+    };
+    send(20, 0);
+    end_cycle_at(kit, 2);
+    EXPECT_EQ(input().counters[MEDIA_LOCKED].get(), 1U);
+    auto const locked = lock_counts(kit);
+    uint32_t const toggles = mr_toggles();
+    send(20, SECONDS_2_32_NS);
+    end_cycle_at(kit, 3);
+    EXPECT_EQ(input().counters[MEDIA_UNLOCKED].get(), 1U);
+    EXPECT_EQ(input().counters[STREAM_INTERRUPTED].get(), 0U);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{locked.first, locked.second + 1}));
+    EXPECT_EQ(mr_toggles(), toggles);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
+}
+
 // With the AM824 input's clock source in force the media clock is the AM824 talker's: the domain is locked while
 // that input is locked on its stream, whatever the grandmaster does, as under a CRF input's.
 TEST(avb_entity_kit_entity_counters, under_the_am824_input_clock_source_the_clock_domain_follows_that_inputs_lock)
