@@ -810,7 +810,10 @@ so the state in force at open, the stopped state kept by index included;
 at each change of the stream (a classic input's connect and disconnect, a
 Milan sink's settle and loss), of the stopped state and of the format;
 and with stream ID 0 for each input `close_rx()` releases. An index with
-no slot is told nothing; `input_state()` answers the state now. The data
+no slot is told nothing; `input_state()` answers the state now. It holds
+`INPUT_CHANGED_CONSUMERS` consumers, each in its own place (0 by
+default), so a data plane and the entity's owner can both follow the
+inputs; each is told in place order. The data
 plane receives the stream's frames as `frame_is_for_listener()` would,
 discards those of a stopped input, and discards an AAF AVTPDU not of the
 format in force itself, as the kit's own path does (4.4.2.2).
