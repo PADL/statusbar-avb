@@ -163,7 +163,7 @@ extern "C" int LLVMFuzzerTestOneInput(uint8_t const* data, size_t size)
     uint8_t const verdict = (control & VERDICT_REFUSES) == 0 ? AEM_STATUS_SUCCESS : (control & VERDICT_MASK);
     uint16_t const port_type = (control & PORT_OUTPUT) != 0 ? DESCRIPTOR_STREAM_PORT_OUTPUT : uint16_t{0};
     auto const bodies = input.subspan(std::min<size_t>(input.size(), 1));
-    static DynamicAudioMaps maps;  // the entity's store: 20 KB, kept off the stack
+    static DynamicAudioMaps maps;  // the entity's store: 40 KB, kept off the stack
     maps.clear();
     Model model;
     AemCommandHandler aem{model};
