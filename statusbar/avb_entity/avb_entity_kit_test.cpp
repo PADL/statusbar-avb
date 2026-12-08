@@ -3587,11 +3587,15 @@ auto read_name(PersistentKit& m, uint16_t const type, uint16_t const index, size
 }
 
 /// ADD (@p add) or REMOVE_AUDIO_MAPPINGS of @p list on STREAM_PORT_INPUT 0.
-auto map_command(PersistentKit& m, bool const add, std::vector<nanoavb::DynamicAudioMapping> const& list) -> uint8_t
+auto map_command(
+    PersistentKit& m,
+    bool const add,
+    std::vector<nanoavb::DynamicAudioMapping> const& list,
+    uint16_t const port_type = atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT) -> uint8_t
 {
     std::vector<uint8_t> body(8 + (list.size() * 8));
     atdecc::aem::AemAudioMappingsCommandHeader header{};
-    header.descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT;
+    header.descriptor_type = port_type;
     header.number_of_mappings = static_cast<uint16_t>(list.size());
     span_store(std::span{body}.first(8), header);
     for (size_t i = 0; i < list.size(); ++i) {
@@ -3983,6 +3987,43 @@ TEST(avb_entity_kit_mappings, a_dynamic_output_identity_after_a_restart_is_that_
         EXPECT_TRUE(held_output(m.kit).empty());
     }
     std::filesystem::remove_all(dir);
+}
+
+// With controller_output_mappings a dynamic output port's mappings are a controller's (Milan v1.3 Section
+// 5.3.9.1): ADD and REMOVE reach the entity's hook, a format change keeps them, and a narrower format
+// waits for the mappings of the channels it drops (Section 5.4.2.7).
+TEST(avb_entity_kit_mappings, a_controllers_output_mappings_are_kept_across_formats)
+{
+    RateKit m{{}, 0x7c, true, true};
+    m.config.controller_output_mappings = true;
+    std::vector<std::pair<uint16_t, size_t>> routed;
+    m.kit.set_on_audio_mappings_changed(
+        [&routed](uint16_t const type, uint16_t, std::span<nanoavb::DynamicAudioMapping const> const list) {
+            routed.emplace_back(type, list.size());
+            return atdecc::AEM_STATUS_SUCCESS;
+        });
+    EXPECT_TRUE(m.start_ready());
+    auto const output_to = [&m](uint16_t const channels) {
+        return m.aem_packet(
+            atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, channels)));
+    };
+    auto const out = [](uint16_t const stream_ch, uint16_t const cluster_ch) {
+        return nanoavb::DynamicAudioMapping{
+            .stream_index = 0, .stream_channel = stream_ch, .cluster_offset = 0, .cluster_channel = cluster_ch};
+    };
+    constexpr uint16_t PORT_OUTPUT = atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT;
+    EXPECT_EQ(held_output(m.kit).size(), size_t{8});
+    EXPECT_EQ(output_to(2), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(
+        map_command(m, false, {out(1, 1), out(2, 2), out(3, 3), out(4, 4), out(5, 5), out(6, 6), out(7, 7)}, PORT_OUTPUT),
+        atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(map_command(m, true, {out(1, 5)}, PORT_OUTPUT), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(routed.size(), size_t{2});
+    EXPECT_TRUE(!routed.empty() && routed.back() == std::pair(PORT_OUTPUT, size_t{2}));
+    EXPECT_EQ(output_to(2), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(held_output(m.kit) == (std::vector{out(0, 0), out(1, 5)}));
+    EXPECT_EQ(output_to(8), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(held_output(m.kit) == (std::vector{out(0, 0), out(1, 5)}));
 }
 
 // A fallback before start() leaves the file alone: the store holds the first mappings then, not the
