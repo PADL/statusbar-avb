@@ -1910,11 +1910,10 @@ void AvbEntityKit::note_state_model(StatusValue<EntityStateModel> const& settled
             "state: the saved files could not be made this model's (error {}); another model's may be read",
             settled.error().value());
     } else if (settled->set_aside) {
+        // The directory's name says whose files they are: the prefix and the model ID's sixteen hex digits.
+        static constexpr size_t NAME_ROOM{ENTITY_STATE_OTHER_MODEL_PREFIX.size() + 16 + 1};
         std::string const aside = std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + settled->previous;
-        host_.ctl_log().status(
-            "state: the files saved for model {} are set aside in {}",
-            logging::embed<16>(settled->previous),
-            logging::embed<24>(aside));
+        host_.ctl_log().status("state: another model's saved files are set aside in {}", logging::embed<NAME_ROOM>(aside));
     }
 }
 
