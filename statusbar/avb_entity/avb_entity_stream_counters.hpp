@@ -42,6 +42,14 @@ enum class StampLead : uint8_t
     unknown,  ///< no gPTP time to read it against: nothing gained and nothing lost
 };
 
+/// What an input's owner says of the media clock its stream carries (ListenerStreams::notify_media_lock_verdict).
+enum class MediaLockVerdict : uint8_t
+{
+    accepted,  ///< the step decides, as for any input
+    pending,   ///< no verdict yet: a lock held stays, none is gained
+    refused,   ///< a lock held is lost and none is gained
+};
+
 /// Where a CRF AVTPDU whose first timestamp is @p first_timestamp_ns, received at @p gptp_now_ns (0: not known), lies
 /// against @p window (none: unchecked).
 [[nodiscard]] auto crf_stamp_lead(
@@ -118,6 +126,12 @@ struct StreamInputCounters
     /// thread clears it at its next AVTPDU and forgets the packets before it,
     /// so that AVTPDU starts a stream.
     std::atomic<bool> restart_run{false};
+    /// The owner's verdict on the media clock (set_stream_input_lock_verdict); accepted until it says otherwise, a
+    /// talker change included: the verdict is the owner's, and so is its end.
+    std::atomic<MediaLockVerdict> lock_verdict{MediaLockVerdict::accepted};
+    /// Set with a verdict other than accepted; the RX thread clears it at its next step and restarts the run there, so
+    /// an input accepted again before any AVTPDU still needs LOCK_RUN_THRESHOLD steady steps.
+    std::atomic<bool> requalify{false};
 };
 
 /// Update one StreamInputCounters from a received stream packet.
@@ -188,6 +202,12 @@ void unlock_stream_input(StreamInputCounters& c) noexcept;
 /// unbind (a step out of tolerance, its talker's stream gone): if it was locked,
 /// MEDIA_UNLOCKED and STREAM_INTERRUPTED count once (Milan v1.3 Table 5.6). Either thread.
 void interrupt_stream_input(StreamInputCounters& c) noexcept;
+
+/// The input's owner says of its media clock @p verdict (IEEE 1722.1-2021 Clause 7.4.42.2.4): refused, a lock held is
+/// lost (unlock_stream_input: MEDIA_UNLOCKED, no STREAM_INTERRUPTED, so no media clock restart); refused or pending,
+/// none is gained and the step run starts afresh (requalify). A data plane's reported lock (add_stream_input_counts)
+/// follows the verdict too. Either thread; safe to call twice.
+void set_stream_input_lock_verdict(StreamInputCounters& c, MediaLockVerdict verdict) noexcept;
 
 /// The input lost its stream: unlock_stream_input(), and the RX thread's next
 /// AVTPDU is the first of a stream, compared with none before it (no
