@@ -91,7 +91,8 @@ reports that port's
 `peerMeanPathDelay` in ns: on a gPTP port it is 802.1AS-2020's neighborPropDelay,
 measured whatever the port's role (11.2.2), the `propagation_delay` of IEEE
 1722.1-2021 Clause 7.4.40, and its message intervals (`port_intervals`:
-logSyncInterval, logAnnounceInterval, logMinPdelayReqInterval). Its own socket is autobound to an abstract address
+logSyncInterval, logAnnounceInterval, logMinPdelayReqInterval);
+`state().follows_port` says it was given a port to follow. Its own socket is autobound to an abstract address
 (Linux `bind()` with only the address family), unique to each client and gone
 with the socket; ptp4l answers to the sender's address (`recvfrom`, then
 `sendto`), so nothing is created in the filesystem. Each client has its own source

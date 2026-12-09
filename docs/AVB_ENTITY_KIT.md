@@ -535,7 +535,8 @@ client follows, the interface's own (`port_interface`): the grandmaster ptp4l
 follows while that port carries its time (SLAVE, UNCALIBRATED, MASTER,
 PRE_MASTER, PASSIVE), or its own clock only while that port is MASTER and it
 may be grandmaster; none while it LISTENs or is FAULTY, whatever ptp4l's other
-ports do, and none from a ptp4l without that port; its PATH_TRACE_LIST as the
+ports do, and none while a client told to follow a port has not had it named
+(a client told to follow none goes by any port); its PATH_TRACE_LIST as the
 path, or the grandmaster then ptp4l's clock when the list is empty or refused,
 an empty list held for a new grandmaster included
 (a parent that sends no path trace, such as a PTPv1 grandmaster on another
