@@ -3589,6 +3589,8 @@ TEST(avb_entity_kit_gptp, a_grandmaster_change_from_ptp4l_is_one_as_path_notific
     auto const own = ieee::Eui64{}.from_uint64(KIT_CLOCK);
     ptpclient::PtpManagementState state{.status = ptpclient::PtpManagementStatus::locked, .grandmaster = first};
     state.parent = ptpclient::ParentDataSet{.grandmaster_priority1 = 128, .grandmaster_identity = first};
+    state.port = gptp::SourcePortIdentity{gptp::ClockIdentity{own}, 1};  // the AVB port, SLAVE
+    state.port_state = ptpclient::PortState::slave;
     state.path_trace = ptpclient::PathTraceList{};
     state.path_trace->path.push_back(first);
     state.path_trace->path.push_back(own);
