@@ -13,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <string>
+#include <vector>
 
 using TimePoint = statusbar::sm::TimePoint;
 namespace sm_test = statusbar::sm::test;
@@ -488,6 +489,38 @@ TEST(nanoavb_gptp_announce, path_trace_from_the_tlv)
     EXPECT_FALSE(handler.has_grandmaster());
     EXPECT_TRUE(handler.path_trace().empty());
     EXPECT_EQ(changes, 3);
+}
+
+// The Announce handler as a gPTP state source: its state is the grandmaster, domain and path the Announces
+// name, and its observer is told each change once, with the state before it; a repeat tells nothing.
+TEST(nanoavb_gptp_announce, the_announces_give_the_gptp_state_and_tell_each_change)
+{
+    ::statusbar::gptp::AnnounceMessage announce{};
+    announce.init();
+    announce.header.domain_number = 3;
+    announce.header.log_message_interval = 0;
+    announce.grandmaster_identity = ::statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL};
+    statusbar::nanoavb::GptpAnnounceHandler handler{"nanoavb-announce-test2"};
+    std::vector<statusbar::nanoavb::GptpState> befores;
+    handler.set_on_gptp_state_changed([&](int64_t, statusbar::nanoavb::GptpState const& before) { befores.push_back(before); });
+    constexpr int64_t t0 = 100'000'000'000;
+
+    handler.observe_announce(t0, announce);
+    EXPECT_EQ(befores.size(), size_t{1});
+    EXPECT_FALSE(befores[0].grandmaster.is_set());
+    auto const state = handler.gptp_state();
+    EXPECT_EQ(state.grandmaster.to_uint64(), 0x0011'22FF'FE33'4455ULL);
+    EXPECT_EQ(state.domain_number, 3);
+    EXPECT_EQ(state.path_trace.size(), size_t{1});
+    EXPECT_FALSE(state.own_grandmaster);
+
+    handler.observe_announce(t0 + 1'000'000'000, announce);  // the same: nothing to tell
+    EXPECT_EQ(befores.size(), size_t{1});
+    handler.tick(t0 + 10'000'000'000);  // lost
+    EXPECT_EQ(befores.size(), size_t{2});
+    EXPECT_TRUE(befores[1] == state);
+    EXPECT_FALSE(handler.gptp_state().grandmaster.is_set());
+    EXPECT_TRUE(handler.gptp_state().path_trace.empty());
 }
 
 TEST_MAIN(statusbar_nanoavb, nanoavb_gptp_sm_test)
