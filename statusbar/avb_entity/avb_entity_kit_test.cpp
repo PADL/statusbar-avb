@@ -3555,6 +3555,30 @@ TEST(avb_entity_kit_gptp, a_supplied_grandmaster_and_its_lock_are_one_notificati
     EXPECT_TRUE((k.m.kit.host().avb_info(0).flags & atdecc::aem::avb_info_flags::AS_CAPABLE) == 0);
 }
 
+// A source replaced before start is measured from the replaced one's state: one naming no grandmaster loses the
+// grandmaster the last named, and GET_AVB_INFO and the AS path name none. A source serves one interface, and only
+// an interface the control plane runs on.
+TEST(avb_entity_kit_gptp, a_replacing_source_naming_none_loses_the_last_ones_grandmaster)
+{
+    nanoavb::SuppliedGptpState first;
+    nanoavb::SuppliedGptpState second;
+    MilanKit m{std::nullopt, 0xC4};
+    auto& host = m.kit.host();
+    first.supply(0, stack_naming(0x0011'22FF'FE33'4455ULL));
+    EXPECT_TRUE(host.use_gptp_state_source(first).has_value());
+    EXPECT_EQ(host.avb_info(0).gptp_grandmaster_id.to_uint64(), 0x0011'22FF'FE33'4455ULL);
+    EXPECT_TRUE(host.use_gptp_state_source(second).has_value());
+    EXPECT_EQ(host.avb_info(0).gptp_grandmaster_id.to_uint64(), uint64_t{0});
+    EXPECT_TRUE(reported_as_path(m).empty());
+    first.supply(1, stack_naming(0x0011'22FF'FE33'6677ULL));  // replaced: no longer followed
+    EXPECT_EQ(host.avb_info(0).gptp_grandmaster_id.to_uint64(), uint64_t{0});
+
+    auto const not_added = host.use_gptp_state_source(1, first);
+    EXPECT_FALSE(not_added.has_value());
+    EXPECT_TRUE(not_added.error() == std::errc::invalid_argument);
+    EXPECT_EQ(host.avb_interface_count(), size_t{1});
+}
+
 // Under a gPTP stack's state no Announce reaches the kit (no socket), and the events an upkeep loop or an integrator
 // derives from Announces, another master found or the lock lost, leave the grandmaster, path and lock as the stack says.
 TEST(avb_entity_kit_gptp, announce_events_change_nothing_under_a_supplied_gptp_state)
