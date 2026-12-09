@@ -1070,6 +1070,47 @@ TEST(ptp_management, the_path_trace_is_polled_until_refused)
     std::filesystem::remove_all(dir);
 }
 
+// A renewal that finds no subscription is a restarted ptp4l, a new instance: nothing the old one said stands. Its
+// followed port's state is not carried over to the new instance's first PARENT_DATA_SET, which a host would read
+// with it; each data set is the new instance's once it answers.
+TEST(ptp_management, a_restarted_ptp4l_keeps_nothing_of_the_old_instance)
+{
+    auto const dir = socket_dir("restart");
+    Ptp4l ptp4l{dir};
+    PtpManagementState seen{};
+    auto client = PtpManagementClient::create(
+        PtpManagementConfig{.uds_address = ptp4l.path, .port_interface = "enp8s0", .subscription_duration_s = 6},
+        [&](PtpManagementState const& state) { seen = state; });
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    c.handle(PARENT_RESPONSE, 0);  // the old instance: two ports, port 2 (enp8s0) MASTER
+    c.handle(response(management_id::default_data_set, default_data(BRIDGE.to_eui64(), 2)), 1);
+    c.handle(response(management_id::port_properties_np, port_properties(2, "enp8s0")), 2);
+    c.handle(port_in(PortState::master), 3);
+    c.handle(held_subscription(6, true), 4);
+    EXPECT_TRUE(seen.port_state == PortState::master && seen.default_data_set.has_value());
+    (void)ptp4l.drain();
+
+    auto const nothing = encode(SubscribeEventsNp{.duration_s = 0});
+    c.handle(response(management_id::subscribe_events_np, {nothing.begin(), nothing.end()}), 2 * SECOND);  // restarted
+    EXPECT_TRUE(seen.status == PtpManagementStatus::unreachable);
+    EXPECT_FALSE(seen.port_state.has_value() || seen.port.has_value() || seen.default_data_set.has_value());
+    EXPECT_TRUE(std::ranges::none_of(seen.port_states, [](auto const& p) { return p.has_value(); }));
+    EXPECT_EQ(count(ptp4l.drain(), management_id::default_data_set, ManagementAction::get), 1);  // fetched afresh
+
+    c.handle(PARENT_RESPONSE, 2 * SECOND + 1);  // the new instance's parent, before its ports
+    EXPECT_TRUE(seen.status != PtpManagementStatus::unreachable);
+    EXPECT_FALSE(seen.port_state.has_value());
+    c.handle(response(management_id::port_properties_np, port_properties(2, "enp8s0")), 2 * SECOND + 2);
+    c.handle(port_in(PortState::listening), 2 * SECOND + 3);
+    EXPECT_TRUE(seen.port_state == PortState::listening);
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
 // Not asked for (the default), PATH_TRACE_LIST is never fetched.
 TEST(ptp_management, the_path_trace_is_not_asked_for_by_default)
 {
