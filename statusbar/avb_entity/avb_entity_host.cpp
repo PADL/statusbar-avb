@@ -39,7 +39,7 @@ auto nic_runtime(std::optional<ieee::Eui48> const& mac) -> nanoavb::AvbInterface
 }
 
 /// @p rt's gPTP group from a PTP Instance's @p params in @p domain (IEEE 1722.1-2021 Clause 7.2.8).
-void set_gptp_params(nanoavb::AvbInterfaceRuntime& rt, nanoavb::PtpInstanceParams const& params, uint8_t const domain)
+void set_gptp_params(nanoavb::AvbInterfaceRuntime& rt, nanoavb::PtpInstanceParams const& params, uint8_t const domain) noexcept
 {  // NOLINT(statusbar-block-statements) one descriptor field per statement
     rt.gptp_valid = true;
     rt.priority1 = params.priority1;
@@ -639,7 +639,7 @@ auto AvbEntityHost::interface_runtime(uint16_t const index, std::optional<ieee::
     -> nanoavb::AvbInterfaceRuntime
 {
     auto rt = interface_runtime_with(nic_runtime(mac), ptp4l_.at(index < run_count_ ? index : 0).instance);
-    apply_supplied_instance(index < run_count_ ? index : 0, rt);
+    apply_supplied_instance(index, rt);
     auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
         return x.index == index && x.descriptor.has_value();
     });
@@ -666,9 +666,9 @@ auto AvbEntityHost::interface_runtime(uint16_t const index, std::optional<ieee::
     return rt;
 }
 
-void AvbEntityHost::apply_supplied_instance(uint16_t const i, nanoavb::AvbInterfaceRuntime& rt) const
+void AvbEntityHost::apply_supplied_instance(uint16_t const index, nanoavb::AvbInterfaceRuntime& rt) const
 {
-    auto const* const source = gptp_state_sources_.at(i);
+    auto const* const source = gptp_state_sources_.at(index < run_count_ ? index : 0);
     if (source == nullptr) {
         return;
     }
