@@ -168,6 +168,7 @@ AvbEntityKit::AvbEntityKit(
     , am824_clock_source_{find_am824_clock_source()}
 {  // NOLINT(statusbar-block-statements) the kit's construction phases, in order
     add_further_interfaces();
+    settle_state_for_model();  // before any saved state is read
     adopt_crf_pair_clock_source();
     if (!listener_specs_.empty()) {
         listener_ = std::make_unique<ListenerStreams>(config_.lock_tolerance_ns, host_.components(), last_gptp_ns, audio_sink);
@@ -4090,6 +4091,32 @@ auto AvbEntityKit::milan_features_flags() const noexcept -> uint32_t
         (runs_redundant_streams() ? atdecc::MVU_FEATURE_REDUNDANCY : 0U);
 }
 
+void AvbEntityKit::settle_state_for_model()
+{
+    // Before any saved state is read: every kind of node on one interface has the same entity ID,
+    // and what was saved for another model names other descriptors (avb_entity_state_dir.hpp).
+    std::error_code error;
+    auto const dir = entity_state_dir_path(config_.state_dir, host_.components().acmp_listener.entity_id());
+    if (config_.state_dir.empty() || !std::filesystem::is_directory(dir, error)) {
+        return;  // nothing saved yet: entity_state_dir() claims the directory when it makes it
+    }
+    note_state_model(settle_entity_state_for_model(dir, entity_model_id_of(config_)));
+}
+
+void AvbEntityKit::note_state_model(StatusValue<EntityStateModel> const& settled)
+{
+    if (!settled.has_value()) {
+        host_.ctl_log().status(
+            "state: the saved files could not be made this model's (error {}); another model's may be read",
+            settled.error().value());
+    } else if (settled->set_aside) {
+        // The directory's name says whose files they are: the prefix and the model ID's sixteen hex digits.
+        static constexpr size_t NAME_ROOM{ENTITY_STATE_OTHER_MODEL_PREFIX.size() + 16 + 1};
+        std::string const aside = std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + settled->previous;
+        host_.ctl_log().status("state: another model's saved files are set aside in {}", logging::embed<NAME_ROOM>(aside));
+    }
+}
+
 auto AvbEntityKit::state_file(std::string const& named, std::string_view const name, bool const wanted) -> std::string
 {
     if (!named.empty() || !wanted || entity_state_dir().empty()) {
@@ -4111,6 +4138,7 @@ auto AvbEntityKit::entity_state_dir() -> std::string const&
     if (made.has_value()) {
         *entity_state_dir_ = std::move(*made);
         host_.ctl_log().status("state: saved in {}", logging::embed<56>(*entity_state_dir_));
+        settle_state_for_model();  // a directory just made is this model's
     } else {
         host_.ctl_log().status(
             "state: no directory for this entity under {} (error {}); nothing is saved that no key names",
