@@ -3519,7 +3519,7 @@ struct StackKit
 }  // namespace
 
 // Under a gPTP stack's state (use_gptp_state_source) the kit opens no Announce socket, the stack's grandmaster is
-// the gPTP lock, and GET_AS_PATH is the stack's path trace then this entity (IEEE 1722.1-2021 Clause 7.4.41).
+// the gPTP lock, and GET_AS_PATH is the stack's path trace as given (IEEE 1722.1-2021 Clause 7.4.41).
 TEST(avb_entity_kit_gptp, a_supplied_gptp_state_gives_the_lock_the_grandmaster_and_the_path)
 {
     StackKit k;
@@ -3531,7 +3531,7 @@ TEST(avb_entity_kit_gptp, a_supplied_gptp_state_gives_the_lock_the_grandmaster_a
     k.name_stack_gm(MilanKit::steady_ns());
     EXPECT_TRUE(k.m.kit.host().is_ready());
     EXPECT_EQ(k.m.kit.host().avb_info(0).gptp_grandmaster_id.to_uint64(), STACK_GM);
-    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{STACK_GM, STACK_BRIDGE, KIT_CLOCK}));
+    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{STACK_GM, STACK_BRIDGE}));
     EXPECT_EQ(unsolicited_count(k.m.aem, atdecc::AEM_COMMAND_GET_AS_PATH), 1);
 
     k.name_stack_gm(MilanKit::steady_ns());  // the same again: nothing to tell
@@ -3613,6 +3613,61 @@ TEST(avb_entity_kit_gptp, a_grandmaster_change_from_ptp4l_is_one_as_path_notific
     EXPECT_EQ(unsolicited_count(k.m.aem, atdecc::AEM_COMMAND_GET_AS_PATH), 1);
 }
 
+// A supplied path is complete, as the stack gives it (ptp4l's PATH_TRACE_LIST ends with its own clock): GET_AS_PATH
+// (IEEE 1722.1-2021 Clause 7.4.41) reports it as given, whatever this AVB NIC's clock, and an empty one stays empty.
+TEST(avb_entity_kit_gptp, a_supplied_path_is_reported_as_given)
+{
+    constexpr uint64_t PTP_CLOCK = 0x507C'6FFF'FE69'C4BAULL;
+    StackKit k;
+    auto state = stack_naming(STACK_GM);
+    state.path_trace.push_back(ieee::Eui64{}.from_uint64(STACK_BRIDGE));
+    state.path_trace.push_back(ieee::Eui64{}.from_uint64(PTP_CLOCK));
+    state.clock_identity = gptp::ClockIdentity{PTP_CLOCK};
+    k.stack.supply(MilanKit::steady_ns(), state);
+    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{STACK_GM, STACK_BRIDGE, PTP_CLOCK}));
+
+    auto empty = stack_naming(STACK_GM);  // a grandmaster named with no path
+    empty.path_trace.clear();
+    k.stack.supply(MilanKit::steady_ns(), empty);
+    EXPECT_TRUE(reported_as_path(k.m).empty());
+}
+
+// ptp4l relaying a grandmaster whose Announces carry no path trace (a PTPv1 or Dante one on another port) answers an
+// empty PATH_TRACE_LIST: GET_AS_PATH is that grandmaster then ptp4l's clock, which AVB_INTERFACE reports as its
+// clock_identity (IEEE 1722.1-2021 Clauses 7.2.8, 7.4.41), not this NIC's own.
+TEST(avb_entity_kit_gptp, a_path_from_a_ptp4l_whose_parent_sends_none_ends_at_ptp4ls_clock)
+{
+    constexpr uint64_t PTP_CLOCK = 0x507C'6FFF'FE69'C4BAULL;
+    StackKit k;
+    auto const gm = ieee::Eui64{}.from_uint64(STACK_GM);
+    ptpclient::PtpManagementState state{.status = ptpclient::PtpManagementStatus::locked, .grandmaster = gm};
+    state.parent = ptpclient::ParentDataSet{.grandmaster_priority1 = 127, .grandmaster_identity = gm};
+    state.default_data_set = ptpclient::DefaultDataSet{.number_ports = 2, .clock_identity = ieee::Eui64{}.from_uint64(PTP_CLOCK)};
+    state.port = gptp::SourcePortIdentity{gptp::ClockIdentity{PTP_CLOCK}, 2};  // the AVB port, MASTER
+    state.port_state = ptpclient::PortState::master;
+    state.path_trace = ptpclient::PathTraceList{};  // the parent sends none
+    auto const supplied = gptp_state_for_ptp4l(state, 0);
+    k.stack.supply(MilanKit::steady_ns(), supplied);
+    EXPECT_TRUE(k.m.kit.host().is_ready());
+    EXPECT_EQ(k.m.kit.host().avb_info(0).gptp_grandmaster_id.to_uint64(), STACK_GM);
+    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{STACK_GM, PTP_CLOCK}));
+    EXPECT_EQ(supplied.clock_identity.get(), PTP_CLOCK);  // AVB_INTERFACE's, once the NIC is known
+}
+
+// The Announce tap's path trace ends at the last hop before this system: GET_AS_PATH appends this interface's clock
+// (IEEE 802.1AS-2020 Clause 10.3.9.23).
+TEST(avb_entity_kit_gptp, the_announce_taps_path_gets_this_interfaces_clock)
+{
+    MilanKit m{std::nullopt, 0xC1, true, make_blob(1, 1, 1, false, 0, ieee::Eui64{}.from_uint64(KIT_CLOCK))};
+    EXPECT_TRUE(m.start_ready());
+    nanoavb::AsPath trace{};
+    trace.push_back(ieee::Eui64{}.from_uint64(STACK_GM));
+    trace.push_back(ieee::Eui64{}.from_uint64(STACK_BRIDGE));
+    m.kit.host().net_handlers()->gptp_handler().observe_announce(
+        MilanKit::steady_ns(), announce_from(STACK_BRIDGE, STACK_GM), trace);
+    EXPECT_TRUE(reported_as_path(m) == (std::vector<uint64_t>{STACK_GM, STACK_BRIDGE, KIT_CLOCK}));
+}
+
 // Under a gPTP stack's state no Announce reaches the kit (no socket), and the events an upkeep loop or an integrator
 // derives from Announces, another master found or the lock lost, leave the grandmaster, path and lock as the stack says.
 TEST(avb_entity_kit_gptp, announce_events_change_nothing_under_a_supplied_gptp_state)
@@ -3626,7 +3681,7 @@ TEST(avb_entity_kit_gptp, announce_events_change_nothing_under_a_supplied_gptp_s
     k.m.kit.on_gptp_announce(sm::Clock::now(), false);
     EXPECT_TRUE(k.m.kit.host().is_ready());
     EXPECT_EQ(k.m.kit.host().avb_info(0).gptp_grandmaster_id.to_uint64(), STACK_GM);
-    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{STACK_GM, STACK_BRIDGE, KIT_CLOCK}));
+    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{STACK_GM, STACK_BRIDGE}));
     EXPECT_EQ(unsolicited_count(k.m.aem, atdecc::AEM_COMMAND_GET_AS_PATH), 0);
     EXPECT_EQ(unsolicited_count(k.m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO), 0);
 }

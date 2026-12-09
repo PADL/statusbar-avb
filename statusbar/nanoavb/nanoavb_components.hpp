@@ -377,7 +377,13 @@ struct GptpState
     gptp::ClockIdentity grandmaster{};  ///< the grandmaster in force; unset: none, and the interface is not locked
     bool own_grandmaster{false};        ///< the grandmaster is this system's own gPTP instance
     uint8_t domain_number{0};           ///< the gPTP domain the grandmaster serves
-    AsPath path_trace{};                ///< grandmaster first (IEEE 802.1AS-2020 Clause 10.3.9.23); may end with this system
+    /// Grandmaster first (IEEE 802.1AS-2020 Clause 10.3.9.23). A supplied path is complete, as the stack gives it
+    /// (ptp4l's PATH_TRACE_LIST ends with its own clock), and the kit appends nothing; only the Announce tap's gets
+    /// this interface's clock appended for GET_AS_PATH.
+    AsPath path_trace{};
+    /// This system's PTP Instance, thisClock (IEEE 802.1AS-2020 Clause 10.2.4.22): one clockIdentity for all of its
+    /// ports, reported as AVB_INTERFACE's clock_identity. Unset: the interface's own stands for it.
+    gptp::ClockIdentity clock_identity{};
 
     [[nodiscard]] auto operator==(GptpState const&) const -> bool = default;
 };
@@ -421,7 +427,7 @@ class GptpStateSource
 };
 
 /// A gPTP state its owner supplies from a gPTP stack of the host's (ptp4l's management data sets, or a stack
-/// built into the system); it receives nothing itself.
+/// built into the system); it receives nothing itself. Its path_trace is complete: GET_AS_PATH reports it as given.
 class SuppliedGptpState final : public GptpStateSource
 {
   public:
