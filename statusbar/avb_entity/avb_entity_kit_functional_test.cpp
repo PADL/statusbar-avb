@@ -7562,8 +7562,8 @@ auto avb_info_notified(std::vector<std::vector<uint8_t>> const& sent, uint16_t c
 
 // A supplied source on interface 1 moves the lock before GET_AVB_INFO is notified: a grandmaster named, and one
 // lost, are each one notification, carrying the grandmaster with the AS_CAPABLE the lock brings (Milan v1.3
-// Table 5.20).
-TEST(avb_entity_kit_two_interfaces, a_supplied_state_on_interface_1_is_one_notification)
+// Table 5.20), and interface 1's ADP names that grandmaster and domain (IEEE 1722.1-2021 Clause 6.2.2.16).
+TEST(avb_entity_kit_two_interfaces, a_supplied_state_on_interface_1_is_one_notification_and_its_adp)
 {
     nanoavb::SuppliedGptpState network_b;
     KitUnderTest kit{two_avb_interface_config(), std::nullopt, second_stream_on_interface_1};
@@ -7573,6 +7573,7 @@ TEST(avb_entity_kit_two_interfaces, a_supplied_state_on_interface_1_is_one_notif
     record_notifications(kit, TALKER_ID, sent);
     bring_up_interface(kit, 0, 2);
     bring_up_interface(kit, 1, 2);
+    auto const& adp_1 = kit->host().components().adp(1).adpdu();
     size_t const before = avb_info_notified(sent, 1).size();
 
     auto named = stack_state(GM_B, {BRIDGE_B});
@@ -7582,12 +7583,16 @@ TEST(avb_entity_kit_two_interfaces, a_supplied_state_on_interface_1_is_one_notif
     EXPECT_EQ(notified.size(), before + 1);
     EXPECT_TRUE(notified.back().is_as_capable());
     EXPECT_EQ(notified.back().gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
+    EXPECT_EQ(adp_1.gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
+    EXPECT_EQ(adp_1.gptp_domain_number.get(), 3);
+    EXPECT_NE(kit->host().components().adp(0).adpdu().gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
 
     network_b.supply(4'000'000'000, {});  // lost
     notified = avb_info_notified(sent, 1);
     EXPECT_EQ(notified.size(), before + 2);
     EXPECT_FALSE(notified.back().is_as_capable());
     EXPECT_EQ(notified.back().gptp_grandmaster_id.to_uint64(), uint64_t{0});
+    EXPECT_EQ(adp_1.gptp_grandmaster_id.to_uint64(), uint64_t{0});
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
 }
 
