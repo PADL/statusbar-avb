@@ -6658,14 +6658,15 @@ TEST(avb_entity_kit_avb_info, the_link_delay_and_as_capable_are_what_ptp4l_tells
     host.set_propagation_delay_ns(1000);
     EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{1000});
     EXPECT_EQ(avb_info_notifications(sent, 0), 6);
-    host.on_ptp4l_state(0, 9'000'000'000, state);  // ptp4l back at 400 ns, not capable: only that is news
+    // ptp4l back at 400 ns, not capable: GET_AVB_INFO answers as the last notification said, so no news.
+    host.on_ptp4l_state(0, 9'000'000'000, state);
     EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{1000});
-    EXPECT_EQ(avb_info_notifications(sent, 0), 7);
+    EXPECT_EQ(avb_info_notifications(sent, 0), 6);
     state.peer_mean_path_delay_ns = 9000;  // ptp4l's delay is not the one reported: no news
     host.on_ptp4l_state(0, 10'000'000'000, state);
     host.set_propagation_delay_ns(1001);
     EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{1001});
-    EXPECT_EQ(avb_info_notifications(sent, 0), 7);
+    EXPECT_EQ(avb_info_notifications(sent, 0), 6);
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
 }
 
