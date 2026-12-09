@@ -570,6 +570,30 @@ TEST(nanoavb_gptp_announce, an_own_announce_is_ignored_while_a_better_grandmaste
     EXPECT_EQ(handler.grandmaster_identity().to_uint64(), OWN);
 }
 
+// A supplied gPTP state tells its observer each change once, with the state before it; the same state again
+// tells nothing.
+TEST(nanoavb_gptp_state, a_supplied_state_tells_each_change_once)
+{
+    statusbar::nanoavb::SuppliedGptpState supplied;
+    std::vector<statusbar::nanoavb::GptpState> befores;
+    supplied.set_on_gptp_state_changed([&](int64_t, statusbar::nanoavb::GptpState const& before) { befores.push_back(before); });
+    statusbar::nanoavb::GptpState named{
+        .grandmaster = ::statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL}, .domain_number = 0};
+    named.path_trace.push_back(statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL));
+    supplied.supply(1, named);
+    supplied.supply(2, named);
+    EXPECT_EQ(befores.size(), size_t{1});
+    EXPECT_TRUE(supplied.gptp_state() == named);
+    auto longer = named;
+    longer.path_trace.push_back(statusbar::ieee::Eui64{}.from_uint64(0x001B'21FF'FE00'0002ULL));
+    supplied.supply(3, longer);
+    EXPECT_EQ(befores.size(), size_t{2});
+    EXPECT_TRUE(befores[1] == named);
+    supplied.supply(4, {});
+    EXPECT_EQ(befores.size(), size_t{3});
+    EXPECT_FALSE(supplied.gptp_state().grandmaster.is_set());
+}
+
 // At a Link Up a bridge may still pass on a stale grandmaster's Announce, worse than the host's own. The host's own
 // Announce that follows wins at once (IEEE 802.1AS-2020 Clause 10.3.5), and the stale one's next does not win it back.
 TEST(nanoavb_gptp_announce, an_own_announce_wins_at_once_over_a_worse_grandmaster)
