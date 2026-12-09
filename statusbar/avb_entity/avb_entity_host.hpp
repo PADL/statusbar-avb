@@ -614,6 +614,9 @@ class AvbEntityHost
     /// callbacks wired to them (the ptp4l client with them); the host running on @p reactor.
     void install_net_handlers(net::MessageReactor& reactor);
     void wire_net_handlers(net::MessageReactor& reactor);
+    /// AVB interface @p i's Announce handler told the host's own clock identity, its own Announces' sender:
+    /// the interface's AVB_INTERFACE clock_identity, else the NIC's MAC-derived one.
+    void set_announces_own_clock(uint16_t i);
     void join_reactor(net::MessageReactor& reactor);
     /// The net handlers' loggers: the local ATDECC socket's, the ATDECC handler's and MSRP's.
     void set_net_loggers(uint16_t i);
