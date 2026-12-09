@@ -509,9 +509,15 @@ force, so the stack's first report is no change, and no grandmaster is in force
 until the stack names one. The
 stack says which clock is its own (`own_grandmaster`): a boundary clock's
 identity need not be the AVB NIC's. A proxy entity's AVB info mirror reports
-the mirrored device's grandmaster. `gptp_grandmaster_source = "ptp4l"` still
-keeps the tap: it follows the grandmaster ptp4l names
-(`GrandmasterSource::followed`) and the path from that grandmaster's Announces.
+the mirrored device's grandmaster. A host feeding the source
+from ptp4l builds each state with `gptp_state_for_ptp4l` (the grandmaster
+ptp4l follows, or its own clock only while a port of it is MASTER and it may
+be grandmaster; its PATH_TRACE_LIST as the path) and supplies only reports
+`ptp4l_report_settled` accepts, keeping its last state while ptp4l is
+unreachable or has answered PARENT_DATA_SET before any PORT_DATA_SET.
+`gptp_grandmaster_source = "ptp4l"` still
+keeps the tap: it follows the grandmaster ptp4l names by the same rule
+(`ptp4l_names_grandmaster`, `GrandmasterSource::followed`) and the path from that grandmaster's Announces.
 
 AVTP tu (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2) follows
 the same source. A grandmaster change sets tu for 0.25 s (Milan v1.3 Annex
