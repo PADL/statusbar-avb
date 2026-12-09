@@ -627,4 +627,44 @@ TEST(nanoavb_gptp_announce, an_own_announce_wins_at_once_over_a_worse_grandmaste
     EXPECT_EQ(handler.path_trace()[0].to_uint64(), OWN);
 }
 
+// A relaying host's own Announces name the grandmaster it follows. When that one fails over to a worse one, the
+// host's Announces naming the new one are its choice, not a contender: they are followed with no loss in between
+// (IEEE 802.1AS-2020 Clause 10.3.5 ranks a contender only against this system's own clock).
+TEST(nanoavb_gptp_announce, an_own_announce_relaying_a_worse_grandmaster_is_followed)
+{
+    using ::statusbar::gptp::AnnounceMessage;
+    using ::statusbar::gptp::ClockIdentity;
+    constexpr uint64_t OWN = 0x0200'00FF'FE00'00C1ULL;
+    constexpr uint64_t FIRST = 0x0011'22FF'FE33'4455ULL;
+    constexpr uint64_t SECOND = 0x0011'22FF'FE33'6677ULL;
+    AnnounceMessage relayed{};
+    relayed.init();
+    relayed.header.log_message_interval = 0;
+    relayed.header.source_port_identity = ::statusbar::gptp::SourcePortIdentity{ClockIdentity{OWN}, 2};
+    relayed.grandmaster_identity = ClockIdentity{FIRST};
+    relayed.grandmaster_priority1 = 100;
+    AnnounceMessage worse_relayed = relayed;
+    worse_relayed.grandmaster_identity = ClockIdentity{SECOND};
+    worse_relayed.grandmaster_priority1 = 200;  // worse than the first
+
+    statusbar::nanoavb::GptpAnnounceHandler handler{"nanoavb-announce-test5"};
+    handler.set_own_clock_identity(ClockIdentity{OWN});
+    std::vector<statusbar::nanoavb::GptpState> befores;
+    handler.set_on_gptp_state_changed([&](int64_t, statusbar::nanoavb::GptpState const& before) { befores.push_back(before); });
+    int lost = 0;
+    handler.set_callbacks({.grandmaster_lost = [&](int64_t) { ++lost; }});
+    constexpr int64_t t0 = 100'000'000'000;
+    handler.observe_announce(t0, relayed);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), FIRST);
+    handler.observe_announce(t0 + 1'000'000'000, worse_relayed);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), SECOND);
+    EXPECT_EQ(handler.path_trace()[0].to_uint64(), SECOND);
+    EXPECT_FALSE(handler.gptp_state().own_grandmaster);
+    EXPECT_EQ(befores.size(), size_t{2});
+    EXPECT_EQ(befores[1].grandmaster.to_uint64(), FIRST);  // straight from the first to the second
+    handler.tick(t0 + 3'500'000'000);                      // the first's receipt timeout, had it been kept: nothing lost
+    EXPECT_EQ(lost, 0);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), SECOND);
+}
+
 TEST_MAIN(statusbar_nanoavb, nanoavb_gptp_sm_test)

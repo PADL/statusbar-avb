@@ -166,9 +166,11 @@ void GptpAnnounceHandler::observe_announce(int64_t const now_ns, gptp::AnnounceM
 auto GptpAnnounceHandler::announce_outranked(gptp::AnnounceMessage const& announce) const noexcept -> bool
 {
     // The host's own transmissions reach the tap too: between its grandmaster and another, the better is in force,
-    // as the host's instance selects it, rather than each Announce in turn. Two others: the latest, as before.
-    bool const own_sent =
-        own_clock_identity_.is_set() && announce.header.source_port_identity.clock_identity == own_clock_identity_;
+    // as the host's instance selects it. An own Announce relaying another grandmaster is the host's choice, not a
+    // contender (a failover to a worse one). Two others: the latest, as before.
+    bool const own_sent = own_clock_identity_.is_set() &&
+        announce.header.source_port_identity.clock_identity == own_clock_identity_ &&
+        announce.grandmaster_identity == own_clock_identity_;
     bool const own_in_force = own_clock_identity_.is_set() && grandmaster_identity_ == own_clock_identity_;
     bool const contest = source_ == GrandmasterSource::announces && has_grandmaster() &&
         announce.grandmaster_identity != grandmaster_identity_ && (own_sent || own_in_force);
