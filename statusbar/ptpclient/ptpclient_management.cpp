@@ -598,9 +598,18 @@ void PtpManagementClient::apply_port_data_set(PortDataSet const& port_data)
     if (state_.port_state && *state_.port_state != port_data.port_state) {
         notify_followed_port_state(port_data.port_state);
     }
+    record_followed_port(port_data);
+}
+
+void PtpManagementClient::record_followed_port(PortDataSet const& port_data)
+{
     state_.peer_mean_path_delay_ns = time_interval_ns(port_data.peer_mean_path_delay_scaled);
     state_.port_state = port_data.port_state;
     state_.delay_mechanism = port_data.delay_mechanism;
+    state_.port_intervals = PortIntervals{
+        .log_sync_interval = port_data.log_sync_interval,
+        .log_announce_interval = port_data.log_announce_interval,
+        .log_min_pdelay_req_interval = port_data.log_min_pdelay_req_interval};
 }
 
 void PtpManagementClient::notify_followed_port_state(PortState const now)
@@ -668,10 +677,11 @@ void PtpManagementClient::publish_if_changed()
         state_.grandmaster == reported_grandmaster_ && state_.error == reported_error_ &&
         state_.peer_mean_path_delay_ns == reported_peer_delay_ns_ && state_.port_state == reported_port_state_ &&
         state_.as_capable == reported_as_capable_ && state_.port_states == reported_port_states_ &&
-        state_.delay_mechanism == reported_delay_mechanism_ && state_.grandmaster_settings == reported_settings_ &&
-        state_.refused == reported_refused_ && state_.subscribed == reported_subscribed_ &&
-        state_.time_properties == reported_time_properties_ && state_.path_trace == reported_path_trace_ &&
-        state_.path_trace_refused == reported_path_trace_refused_ && state_.path_trace_awaited == reported_path_trace_awaited_) {
+        state_.delay_mechanism == reported_delay_mechanism_ && state_.port_intervals == reported_port_intervals_ &&
+        state_.grandmaster_settings == reported_settings_ && state_.refused == reported_refused_ &&
+        state_.subscribed == reported_subscribed_ && state_.time_properties == reported_time_properties_ &&
+        state_.path_trace == reported_path_trace_ && state_.path_trace_refused == reported_path_trace_refused_ &&
+        state_.path_trace_awaited == reported_path_trace_awaited_) {
         return;
     }
     reported_path_trace_ = state_.path_trace;
@@ -689,6 +699,7 @@ void PtpManagementClient::publish_if_changed()
     reported_port_state_ = state_.port_state;
     reported_port_states_ = state_.port_states;
     reported_delay_mechanism_ = state_.delay_mechanism;
+    reported_port_intervals_ = state_.port_intervals;
     reported_as_capable_ = state_.as_capable;
     if (listener_) {
         listener_(state_);

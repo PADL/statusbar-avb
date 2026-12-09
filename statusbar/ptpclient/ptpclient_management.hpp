@@ -163,6 +163,16 @@ struct PortDataSet
     static constexpr size_t SIZE = PortDataSetPayload::LENGTH;
 };
 
+/// A port's message intervals from its PORT_DATA_SET, as log2 seconds (IEEE 1588-2019 Clause 15.5.3.6.1).
+struct PortIntervals
+{
+    int8_t log_sync_interval{0};
+    int8_t log_announce_interval{0};
+    int8_t log_min_pdelay_req_interval{0};
+
+    auto operator==(PortIntervals const&) const noexcept -> bool = default;
+};
+
 /// linuxptp's PORT_PROPERTIES_NP: portIdentity, portState, timestamping, then the
 /// interface's name as a PTPText (truncated to `interface` here).
 struct PortPropertiesNp
@@ -381,6 +391,8 @@ struct PtpManagementState
     std::optional<int64_t> peer_mean_path_delay_ns;
     std::optional<PortState> port_state;
     std::optional<DelayMechanism> delay_mechanism;
+    /// That port's message intervals, from the same PORT_DATA_SETs.
+    std::optional<PortIntervals> port_intervals;
     /// That port's asCapable, from CMLDS_INFO_NP: fetched once, then notified (NOTIFY_CMLDS); not_capable,
     /// once known, while the port is DISABLED or FAULTY. Unknown with a ptp4l before 4.3.
     std::optional<AsCapable> as_capable;
@@ -489,6 +501,8 @@ class PtpManagementClient final : public net::Pollable
     /// A port's state @p now into @p held; a change while subscribed asks for the parent.
     void notify_port_state(std::optional<PortState>& held, PortState now);
     void apply_port_data_set(PortDataSet const& port_data);
+    /// The followed port's @p port_data, as the state reports it.
+    void record_followed_port(PortDataSet const& port_data);
     /// The followed port moved to @p now: its asCapable again, which a state change may reset unnotified.
     void notify_followed_port_state(PortState now);
     /// The followed port's asCapable and peer delay from @p sender's CMLDS_INFO_NP.
@@ -549,6 +563,7 @@ class PtpManagementClient final : public net::Pollable
     std::optional<PortState> reported_port_state_;
     std::array<std::optional<PortState>, MAX_PTP4L_PORTS> reported_port_states_{};
     std::optional<DelayMechanism> reported_delay_mechanism_;
+    std::optional<PortIntervals> reported_port_intervals_;
     std::optional<AsCapable> reported_as_capable_;
     /// The followed port's CMLDS_INFO_NP has come since ptp4l was found or last subscribed afresh.
     bool cmlds_seen_{false};

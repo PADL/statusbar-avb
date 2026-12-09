@@ -273,7 +273,7 @@ TEST(ptp_management, client_receives_notifications)
     std::filesystem::remove_all(dir);
 }
 
-// The followed port: PORT_PROPERTIES_NP names it, its PORT_DATA_SET gives the peer delay to the ns
+// The followed port: PORT_PROPERTIES_NP names it, its PORT_DATA_SET gives the peer delay to the ns and its intervals
 TEST(ptp_management, client_follows_the_named_port_s_peer_delay)
 {
     auto const dir = socket_dir("port");
@@ -309,6 +309,16 @@ TEST(ptp_management, client_follows_the_named_port_s_peer_delay)
     EXPECT_EQ(calls, 4);  // the same delay to the ns
     c.handle(response(management_id::port_data_set, port_data(2, int64_t{77} * 65536)), 60);
     EXPECT_EQ(last.peer_mean_path_delay_ns.value_or(0), int64_t{77});
+    auto const intervals = last.port_intervals.value_or(PortIntervals{});
+    EXPECT_TRUE(last.port_intervals.has_value());  // its message intervals, from the same data set
+    EXPECT_EQ(intervals.log_sync_interval, int8_t{-3});
+    EXPECT_EQ(intervals.log_announce_interval, int8_t{0});
+    EXPECT_EQ(intervals.log_min_pdelay_req_interval, int8_t{0});
+    auto faster = port_data(2, int64_t{77} * 65536);
+    faster[22] = 0xFE;  // logSyncInterval -2: a change of interval alone is reported
+    c.handle(response(management_id::port_data_set, faster), 70);
+    EXPECT_EQ(calls, 6);
+    EXPECT_EQ(last.port_intervals.value_or(PortIntervals{}).log_sync_interval, int8_t{-2});
     client->reset();
     std::filesystem::remove_all(dir);
 }
