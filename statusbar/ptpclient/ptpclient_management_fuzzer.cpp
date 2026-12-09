@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <variant>
 
 namespace {
 
@@ -37,6 +38,11 @@ void parse_as_response(uint16_t const id, std::span<uint8_t const> const data)
     size_t const length =
         build_management_message(message, ManagementAction::response, id, data.first(std::min<size_t>(data.size(), 256)), {});
     auto const parsed = parse_management_message(std::span<uint8_t const>{message}.first(length));
+    // A default data set is read only from a data field that holds it whole.
+    bool const defaults = parsed.has_value() && std::holds_alternative<DefaultDataSet>(parsed->data);
+    if (defaults && std::min<size_t>(data.size(), 256) + 1 < DefaultDataSet::SIZE) {
+        __builtin_trap();
+    }
     // A path trace holds every whole clock identity the data carries, up to its capacity, and no more.
     if (auto const* trace = parsed.has_value() ? std::get_if<PathTraceList>(&parsed->data) : nullptr; trace != nullptr) {
         size_t const sent = std::min<size_t>(data.size(), 256);

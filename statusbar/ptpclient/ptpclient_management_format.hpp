@@ -76,6 +76,28 @@ static_assert(offsetof(ManagementErrorStatusPayload, management_id) == 2);
 // Data sets - Clause 15.5.3
 //
 
+/// DEFAULT_DATA_SET (Clause 15.5.3.3.1).
+struct DefaultDataSetPayload
+{
+    static constexpr size_t LENGTH = 20;
+    octet_t flags;  ///< TSC (twoStepFlag) in bit 0, SO (slaveOnly) in bit 1
+    octet_t reserved1;
+    doublet_t number_ports;
+    octet_t priority1;
+    octet_t clock_class;
+    octet_t clock_accuracy;
+    doublet_t offset_scaled_log_variance;
+    octet_t priority2;
+    Eui64 clock_identity;
+    octet_t domain_number;
+    octet_t reserved2;
+};
+static_assert(sizeof(DefaultDataSetPayload) == DefaultDataSetPayload::LENGTH);
+static_assert(offsetof(DefaultDataSetPayload, number_ports) == 2);
+static_assert(offsetof(DefaultDataSetPayload, offset_scaled_log_variance) == 7);
+static_assert(offsetof(DefaultDataSetPayload, clock_identity) == 10);
+static_assert(offsetof(DefaultDataSetPayload, domain_number) == 18);
+
 /// PARENT_DATA_SET (Clause 15.5.3.3.1).
 struct ParentDataSetPayload
 {

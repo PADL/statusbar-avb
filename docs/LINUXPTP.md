@@ -78,7 +78,8 @@ transportSpecific 0 and once with 1, since ptp4l drops a request whose
 transportSpecific is not its UDS port's (the global `transportSpecific`, 1 in a
 gPTP configuration, unless `ignore_transport_specific`). The first answer gives
 the UDS port's value, used from then on (a port's notifications carry that port's
-own, which is not used), and starts the fetch: GET PARENT_DATA_SET,
+own, which is not used), and starts the fetch: GET DEFAULT_DATA_SET (ptp4l's
+clockIdentity and numberPorts, `state().default_data_set`), PARENT_DATA_SET,
 CURRENT_DATA_SET, TIME_PROPERTIES_DATA_SET and every port's PORT_DATA_SET
 (15.5.3.6.1); with `port_interface` set also linuxptp's PORT_PROPERTIES_NP (each
 port's interface name, so the port identity is learnt, not configured), before the

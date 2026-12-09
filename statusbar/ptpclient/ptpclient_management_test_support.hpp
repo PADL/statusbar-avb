@@ -132,6 +132,19 @@ inline auto response(uint16_t const id, std::vector<uint8_t> const& data, uint8_
     return out;
 }
 
+/// DEFAULT_DATA_SET's data (IEEE 1588-2019 15.5.3.3.1) for a two-step clock @p clock with @p ports PTP ports.
+inline auto default_data(ieee::Eui64 const& clock, uint16_t const ports) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> data{
+        0x01, 0x00, static_cast<uint8_t>(ports >> 8U), static_cast<uint8_t>(ports), 128, 248, 0xFE, 0x43, 0x6A, 128};
+    uint64_t const v = clock.get();
+    for (int i = 0; i < 8; ++i) {
+        data.push_back(static_cast<uint8_t>(v >> (56 - (8 * i))));
+    }
+    data.insert(data.end(), {0x00, 0x00});
+    return data;
+}
+
 inline auto parent_data(ieee::Eui64 const& gm) -> std::vector<uint8_t>
 {
     std::vector<uint8_t> data(PARENT_RESPONSE.begin() + 54, PARENT_RESPONSE.end());

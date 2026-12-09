@@ -374,4 +374,26 @@ TEST(ptp_management, parses_path_trace_list)
     EXPECT_TRUE(none != nullptr && none->path.empty());
 }
 
+// DEFAULT_DATA_SET (IEEE 1588-2019 15.5.3.3.1): the flags, numberPorts, the clock's quality and its clockIdentity.
+TEST(ptp_management, parses_default_data_set)
+{
+    auto const clock = ieee::Eui64{}.from_uint64(0x507C'6FFF'FE69'C4BAULL);
+    auto const parsed = parse_management_message(response(management_id::default_data_set, default_data(clock, 2)));
+    auto const* defaults = parsed.has_value() ? std::get_if<DefaultDataSet>(&parsed->data) : nullptr;
+    EXPECT_TRUE(defaults != nullptr);
+    if (defaults == nullptr) {
+        return;
+    }
+    EXPECT_TRUE(defaults->two_step);
+    EXPECT_FALSE(defaults->slave_only);
+    EXPECT_EQ(defaults->number_ports, 2);
+    EXPECT_EQ(defaults->priority1, 128);
+    EXPECT_EQ(defaults->clock_class, 248);
+    EXPECT_EQ(defaults->offset_scaled_log_variance, 0x436A);
+    EXPECT_TRUE(defaults->clock_identity == clock);
+    auto cut = default_data(clock, 2);
+    cut.resize(18);
+    EXPECT_FALSE(parse_management_message(response(management_id::default_data_set, cut)).has_value());
+}
+
 TEST_MAIN(statusbar_ptpclient, ptpclient_management_test)
