@@ -4,12 +4,15 @@
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
 
 #include "statusbar/avtp/avtp_aaf_stream_input.hpp"
+#include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
+#include <span>
 
 using namespace statusbar;
 using namespace statusbar::avtp;
@@ -259,6 +262,75 @@ TEST(aaf_stream_roundtrip, float32_bit_exact)
                 EXPECT_TRUE(samples[i] == values[i]);
             }
         });
+}
+
+// ============================================================================
+// Header octets on the wire - IEEE 1722-2016 Figure 26
+// ============================================================================
+
+namespace {
+
+/// Octets of the AAF PCM header (IEEE 1722-2016 Figure 26).
+constexpr size_t OCTET_FORMAT = 16;
+constexpr size_t OCTET_NSR_CPF_HIGH = 17;  // nsr[7:4] rsv[3:2] channels_per_frame[9:8]
+constexpr size_t OCTET_CPF_LOW = 18;       // channels_per_frame[7:0]
+constexpr size_t OCTET_BIT_DEPTH = 19;
+constexpr size_t OCTET_LENGTH = 20;  // stream_data_length, big-endian
+
+/// The 24 header octets the talker's serializer builds for @p frames frames of @p ctx's stream;
+/// nullopt when it refuses them.
+auto talker_header(AafStreamOutputContext& ctx, uint16_t const frames) -> std::optional<std::array<uint8_t, AafPdu::HEADER_LENGTH>>
+{
+    AafPdu pdu{};
+    std::array<uint8_t, 64 * 6 * 4> payload{};
+    auto const silence = [](uint8_t, std::span<float> dest) { std::ranges::fill(dest, 0.0F); };
+    if (aaf_stream_serialize(ctx, pdu, std::span{payload}, frames, 100'000'000U, silence) == 0) {
+        return std::nullopt;
+    }
+    std::array<uint8_t, AafPdu::HEADER_LENGTH> octets{};
+    span_store(octets, pdu);
+    return octets;
+}
+
+}  // namespace
+
+// 32 channels: channels_per_frame is ten bits after nsr and two reserved bits, not shifted by four.
+TEST(aaf_stream_output_wire, a_32_channel_int32_48k_header_packs_nsr_and_channels_as_figure_26_does)
+{
+    AafStreamOutputContext ctx{StreamId{}, AafFormat::int_32bit, AafSampleRate::rate_48_khz, 32, 32, 2'000'000};
+    auto const octets = talker_header(ctx, 6);
+    EXPECT_TRUE(octets.has_value());
+    EXPECT_EQ((*octets)[0], uint8_t{0x02});                   // subtype AAF
+    EXPECT_EQ((*octets)[OCTET_FORMAT], uint8_t{0x02});        // INT_32BIT
+    EXPECT_EQ((*octets)[OCTET_NSR_CPF_HIGH], uint8_t{0x50});  // nsr 5 (48 kHz), channels_per_frame[9:8] 0
+    EXPECT_EQ((*octets)[OCTET_CPF_LOW], uint8_t{0x20});       // 32 channels
+    EXPECT_EQ((*octets)[OCTET_BIT_DEPTH], uint8_t{32});
+    EXPECT_EQ((*octets)[OCTET_LENGTH], uint8_t{0x03});  // 32 x 6 x 4 = 768
+    EXPECT_EQ((*octets)[OCTET_LENGTH + 1], uint8_t{0x00});
+}
+
+TEST(aaf_stream_output_wire, an_8_channel_int24_96k_header_packs_nsr_and_channels_as_figure_26_does)
+{
+    AafStreamOutputContext ctx{StreamId{}, AafFormat::int_24bit, AafSampleRate::rate_96_khz, 8, 24, 2'000'000};
+    auto const octets = talker_header(ctx, 12);
+    EXPECT_TRUE(octets.has_value());
+    EXPECT_EQ((*octets)[OCTET_FORMAT], uint8_t{0x03});        // INT_24BIT
+    EXPECT_EQ((*octets)[OCTET_NSR_CPF_HIGH], uint8_t{0x70});  // nsr 7 (96 kHz)
+    EXPECT_EQ((*octets)[OCTET_CPF_LOW], uint8_t{0x08});
+    EXPECT_EQ((*octets)[OCTET_BIT_DEPTH], uint8_t{24});
+    EXPECT_EQ((*octets)[OCTET_LENGTH], uint8_t{0x01});  // 8 x 12 x 3 = 288
+    EXPECT_EQ((*octets)[OCTET_LENGTH + 1], uint8_t{0x20});
+}
+
+// A count past 255 puts its two high bits in the low bits of octet 17, under nsr.
+TEST(aaf_stream_output_wire, channels_past_255_fill_the_low_bits_of_octet_17)
+{
+    AafPdu pdu{};
+    pdu.init(StreamId{}, AafFormat::int_16bit, AafSampleRate::rate_48_khz, 513, 16);
+    std::array<uint8_t, AafPdu::HEADER_LENGTH> octets{};
+    span_store(octets, pdu);
+    EXPECT_EQ(octets[OCTET_NSR_CPF_HIGH], uint8_t{0x52});
+    EXPECT_EQ(octets[OCTET_CPF_LOW], uint8_t{0x01});
 }
 
 TEST_MAIN(statusbar_avtp, avtp_aaf_stream_output_test)
