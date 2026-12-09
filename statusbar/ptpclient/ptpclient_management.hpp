@@ -406,9 +406,11 @@ struct PtpManagementState
     std::optional<uint16_t> refused;
     /// True while ptp4l holds our SUBSCRIBE_EVENTS_NP (its answer to the last SET or GET of it).
     bool subscribed{false};
-    /// The last PATH_TRACE_LIST, asked for when PtpManagementConfig::path_trace_period_ns says; dropped
-    /// with a new grandmaster until its own comes.
+    /// The last PATH_TRACE_LIST, asked for when PtpManagementConfig::path_trace_period_ns says. A new grandmaster's
+    /// is asked at once; the last one's stays until it is answered or refused (path_trace_awaited).
     std::optional<PathTraceList> path_trace;
+    /// A new grandmaster's PATH_TRACE_LIST is asked and not yet answered: path_trace is still the last one's.
+    bool path_trace_awaited{false};
     /// ptp4l refused PATH_TRACE_LIST (a linuxptp without it): not asked again until ptp4l is found again.
     bool path_trace_refused{false};
     /// The latest TIME_STATUS_NP (time_sync notifications); kept, never reported by itself.
@@ -493,6 +495,10 @@ class PtpManagementClient final : public net::Pollable
     /// Apply what the RESPONSE @p message carries to state_.
     void apply(ManagementMessage const& message, int64_t now_ns);
     void apply_parent(ParentDataSet const& parent, gptp::ClockIdentity const& sender);
+    /// A new grandmaster: the data sets ptp4l notifies nothing for asked again, and its path awaited.
+    void follow_new_grandmaster();
+    /// A new grandmaster: its PATH_TRACE_LIST awaited while the last one's is held, or none when none is asked.
+    void await_path_trace();
     /// A port's state @p now into @p held; a change while subscribed asks for the parent.
     void notify_port_state(std::optional<PortState>& held, PortState now);
     void apply_port_data_set(PortDataSet const& port_data);
@@ -567,6 +573,7 @@ class PtpManagementClient final : public net::Pollable
     std::optional<uint16_t> reported_refused_;
     bool reported_subscribed_{false};
     std::optional<PathTraceList> reported_path_trace_;
+    bool reported_path_trace_awaited_{false};
     bool reported_path_trace_refused_{false};
     int64_t next_path_trace_ns_{0};
     std::array<uint8_t, 1500> buffer_{};
