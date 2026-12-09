@@ -582,7 +582,10 @@ handler keeps the better of the host's grandmaster and another in force (IEEE
 802.1AS-2020 Clauses 10.3.5, 10.3.11.2.1 (a)): an own Announce under a better
 grandmaster, and another's naming one worse than the host's own, change
 nothing, so the two do not flip. Between two other grandmasters the latest
-Announce stands, as without the identity. `path_trace()` is the last Announce's path trace TLV (IEEE
+Announce stands, as without the identity. A host whose gPTP stack supplies the
+state (`SuppliedGptpState`, `AvbEntityHost::use_gptp_state_source`) opens no
+Announce socket on that interface; its lock and GET_AS_PATH follow the stack.
+`path_trace()` is the last Announce's path trace TLV (IEEE
 802.1AS-2020 Clause 10.6.3.3), served by GET_AS_PATH (IEEE 1722.1-2021 Clause
 7.4.41, Milan v1.2 Section 5.4.2.24) and notified when it changes (Table
 5.22).
