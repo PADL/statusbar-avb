@@ -384,7 +384,7 @@ struct PtpInstanceParams
     int8_t log_announce_interval{0};
     int8_t log_pdelay_interval{0};
 
-    [[nodiscard]] auto operator==(PtpInstanceParams const&) const -> bool = default;
+    [[nodiscard]] auto operator==(PtpInstanceParams const&) const noexcept -> bool = default;
 };
 
 /// The gPTP state an AVB interface reports (GET_AVB_INFO, GET_AS_PATH, ADP) and locks on.
