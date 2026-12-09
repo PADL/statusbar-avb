@@ -53,7 +53,7 @@ struct DataSetSize
     uint16_t id;
     size_t size;
 };
-constexpr std::array<DataSetSize, 10> DATA_SET_SIZES{{
+constexpr std::array<DataSetSize, 11> DATA_SET_SIZES{{
     {.id = management_id::default_data_set, .size = DefaultDataSet::SIZE},
     {.id = management_id::parent_data_set, .size = ParentDataSet::SIZE},
     {.id = management_id::current_data_set, .size = CurrentDataSet::SIZE},
@@ -64,6 +64,7 @@ constexpr std::array<DataSetSize, 10> DATA_SET_SIZES{{
     {.id = management_id::time_status_np, .size = TimeStatusNp::SIZE},
     {.id = management_id::grandmaster_settings_np, .size = GrandmasterSettingsNp::SIZE},
     {.id = management_id::subscribe_events_np, .size = SubscribeEventsNp::SIZE},
+    {.id = management_id::path_trace_list, .size = 0},  // N clock identities, N from the TLV's length
 }};
 
 /// The packed @p T at the head of @p bytes (at least T::LENGTH octets).
@@ -302,6 +303,17 @@ void copy_interface_name(PortPropertiesNp& properties, std::span<uint8_t const> 
     return SubscribeEventsNp{.duration_s = p.duration, .bitmask = p.bitmask};
 }
 
+/// PATH_TRACE_LIST's clock identities in @p data, as many as whole ones fit and PathTraceList holds.
+[[nodiscard]] auto decode_path_trace(std::span<uint8_t const> data) noexcept -> PathTraceList
+{
+    PathTraceList list{};
+    while (data.size() >= ieee::Eui64::LENGTH && list.path.size() < PathTraceList::MAX_LENGTH) {
+        span_load(list.path.emplace_back(), data.first(ieee::Eui64::LENGTH));
+        data = data.subspan(ieee::Eui64::LENGTH);
+    }
+    return list;
+}
+
 /// @p message with the data set its managementId names decoded from @p data (at least its size).
 [[nodiscard]] auto decode_data_set(ManagementMessage message, std::span<uint8_t const> const data) noexcept
     -> StatusValue<ManagementMessage>
@@ -341,6 +353,9 @@ void copy_interface_name(PortPropertiesNp& properties, std::span<uint8_t const> 
             break;
         case management_id::subscribe_events_np:
             message.data = decode_subscription(data);
+            break;
+        case management_id::path_trace_list:
+            message.data = decode_path_trace(data);
             break;
         default:
             break;
@@ -509,6 +524,7 @@ void PtpManagementClient::apply(ManagementMessage const& message, int64_t const 
         // A refused subscription (the read-only socket) leaves `subscribed` false: then everything is polled.
         bool const ours = message.management_id == management_id::grandmaster_settings_np;
         state_.refused = ours ? message.error : state_.refused;
+        state_.path_trace_refused = state_.path_trace_refused || message.management_id == management_id::path_trace_list;
     } else if (auto const* parent = std::get_if<ParentDataSet>(&message.data)) {
         apply_parent(*parent, message.source.clock_identity);
     } else if (auto const* own = std::get_if<DefaultDataSet>(&message.data)) {
@@ -531,6 +547,8 @@ void PtpManagementClient::apply(ManagementMessage const& message, int64_t const 
         apply_settings(*settings);
     } else if (auto const* subscription = std::get_if<SubscribeEventsNp>(&message.data)) {
         apply_subscription(*subscription, now_ns);
+    } else if (auto const* trace = std::get_if<PathTraceList>(&message.data)) {
+        state_.path_trace = *trace;
     }
 }
 
@@ -560,7 +578,9 @@ void PtpManagementClient::apply_parent(ParentDataSet const& parent, gptp::ClockI
     if (state_.parent && state_.parent->grandmaster_identity.get() != parent.grandmaster_identity.get()) {
         std::array<uint16_t, 2> const ids{management_id::current_data_set, management_id::time_properties_data_set};
         send_gets(ids);
+        state_.path_trace.reset();  // the last grandmaster's
     }
+    ask_path_trace();
     state_.parent = parent;
     state_.grandmaster = parent.grandmaster_identity;
     bool const self = parent.grandmaster_identity.get() == sender.get();
@@ -673,11 +693,14 @@ void PtpManagementClient::publish_if_changed()
         state_.delay_mechanism == reported_delay_mechanism_ && state_.grandmaster_settings == reported_settings_ &&
         state_.refused == reported_refused_ && state_.subscribed == reported_subscribed_ &&
         state_.time_properties == reported_time_properties_ && state_.default_data_set == reported_default_data_set_ &&
-        state_.port_intervals == reported_port_intervals_) {
+        state_.port_intervals == reported_port_intervals_ && state_.path_trace == reported_path_trace_ &&
+        state_.path_trace_refused == reported_path_trace_refused_) {
         return;
     }
     reported_default_data_set_ = state_.default_data_set;
     reported_port_intervals_ = state_.port_intervals;
+    reported_path_trace_ = state_.path_trace;
+    reported_path_trace_refused_ = state_.path_trace_refused;
     reported_settings_ = state_.grandmaster_settings;
     reported_time_properties_ = state_.time_properties;
     reported_refused_ = state_.refused;
@@ -708,8 +731,7 @@ void PtpManagementClient::tick(int64_t const now_ns)
         forget(now_ns);
         return;
     }
-    poll_if_due(now_ns);
-    renew_if_due(now_ns);
+    poll_and_renew_if_due(now_ns);
     if (server_gone_) {
         forget(now_ns);  // ptp4l's socket refused a send: it exited or is restarting
     }
@@ -787,6 +809,24 @@ void PtpManagementClient::poll_if_due(int64_t const now_ns)
         if (wanted.at(i)) {
             send_gets(std::span{ids}.subspan(i, 1));
         }
+    }
+}
+
+void PtpManagementClient::poll_and_renew_if_due(int64_t const now_ns)
+{
+    poll_if_due(now_ns);
+    if (config_.path_trace_period_ns > 0 && now_ns >= next_path_trace_ns_) {
+        next_path_trace_ns_ = now_ns + config_.path_trace_period_ns;
+        ask_path_trace();
+    }
+    renew_if_due(now_ns);
+}
+
+void PtpManagementClient::ask_path_trace()
+{
+    if (config_.path_trace_period_ns > 0 && !state_.path_trace_refused) {
+        std::array<uint16_t, 1> const trace{management_id::path_trace_list};
+        send_gets(trace);
     }
 }
 

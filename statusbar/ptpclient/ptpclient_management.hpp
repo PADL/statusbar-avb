@@ -14,6 +14,7 @@
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/ptpclient/ptpclient_management_format.hpp"
 #include "statusbar/sg14/inplace_function.h"
+#include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/status/status.hpp"
 
 #include <array>
@@ -36,6 +37,8 @@ inline constexpr uint16_t current_data_set = 0x2001;
 inline constexpr uint16_t parent_data_set = 0x2002;
 inline constexpr uint16_t time_properties_data_set = 0x2003;
 inline constexpr uint16_t port_data_set = 0x2004;
+/// PATH_TRACE_LIST: the pathSequence of the answering clock (IEEE 802.1AS-2020 Clause 14.6, pathTraceDS).
+inline constexpr uint16_t path_trace_list = 0x2015;
 /// linuxptp's TIME_STATUS_NP (implementation-specific range): the offset from the grandmaster.
 inline constexpr uint16_t time_status_np = 0xC000;
 /// linuxptp's GRANDMASTER_SETTINGS_NP: the quality and time properties ptp4l announces as grandmaster.
@@ -283,6 +286,16 @@ struct SubscribeEventsNp
     return ns + (rest >= 32768 ? 1 : 0) - (rest <= -32768 ? 1 : 0);
 }
 
+/// PATH_TRACE_LIST's pathSequence: grandmaster first, the answering clock last. Clock identities past
+/// MAX_LENGTH are dropped.
+struct PathTraceList
+{
+    static constexpr size_t MAX_LENGTH = 32;
+    sg14::inplace_vector<ieee::Eui64, MAX_LENGTH> path;
+
+    [[nodiscard]] auto operator==(PathTraceList const&) const -> bool = default;
+};
+
 /// One parsed management message.
 struct ManagementMessage
 {
@@ -305,7 +318,8 @@ struct ManagementMessage
         CmldsInfoNp,
         TimeStatusNp,
         GrandmasterSettingsNp,
-        SubscribeEventsNp>
+        SubscribeEventsNp,
+        PathTraceList>
         data;
 };
 
@@ -394,6 +408,11 @@ struct PtpManagementState
     std::optional<uint16_t> refused;
     /// True while ptp4l holds our SUBSCRIBE_EVENTS_NP (its answer to the last SET or GET of it).
     bool subscribed{false};
+    /// The last PATH_TRACE_LIST, asked for when PtpManagementConfig::path_trace_period_ns says; dropped
+    /// with a new grandmaster until its own comes.
+    std::optional<PathTraceList> path_trace;
+    /// ptp4l refused PATH_TRACE_LIST (a linuxptp without it): not asked again until ptp4l is found again.
+    bool path_trace_refused{false};
     /// The latest TIME_STATUS_NP (time_sync notifications); kept, never reported by itself.
     std::optional<TimeStatusNp> time_status;
     /// The first send or receive error since the last answer (EACCES on a
@@ -423,6 +442,8 @@ struct PtpManagementConfig
     /// Renewed three times per duration, as phc2sys does; each renewal checks ptp4l still holds it
     /// (a restarted ptp4l does not: then everything is fetched again). At least 3, below 65535.
     uint16_t subscription_duration_s{6};
+    /// Between GETs of PATH_TRACE_LIST, also asked at each PARENT_DATA_SET; 0, the default, never asks.
+    int64_t path_trace_period_ns{0};
 };
 
 /// One initial fetch of ptp4l's data sets, then its SUBSCRIBE_EVENTS_NP notifications, polling only
@@ -433,8 +454,7 @@ class PtpManagementClient final : public net::Pollable
   public:
     /// Called on the reactor thread when the status, the grandmaster, the error, the followed port's
     /// peer delay, asCapable, state, delay mechanism or intervals, any port's state, the default data
-    /// set, the time properties, the
-    /// grandmaster settings, a refusal or the subscription changes.
+    /// set, the time properties, the grandmaster settings, a refusal, the subscription or the path trace changes.
     using Listener = sg14::inplace_function<void(PtpManagementState const&), 64>;
 
     /// Bind the client's socket. Fails with invalid_argument for a bad
@@ -496,6 +516,10 @@ class PtpManagementClient final : public net::Pollable
     /// Every data set followed, the settings and the subscription: the start of every reachable spell.
     void fetch_all(int64_t now_ns);
     void poll_if_due(int64_t now_ns);
+    /// The polls and the renewal due at @p now_ns: poll_if_due, PATH_TRACE_LIST's period, renew_if_due.
+    void poll_and_renew_if_due(int64_t now_ns);
+    /// GET PATH_TRACE_LIST, when the configuration asks for it and ptp4l has not refused it.
+    void ask_path_trace();
     /// GET then SET SUBSCRIBE_EVENTS_NP: the GET's answer says whether ptp4l still held it.
     void renew_if_due(int64_t now_ns);
     /// Forget everything learnt (unreachable), and probe from @p now_ns.
@@ -546,6 +570,9 @@ class PtpManagementClient final : public net::Pollable
     std::optional<PortIntervals> reported_port_intervals_;
     std::optional<uint16_t> reported_refused_;
     bool reported_subscribed_{false};
+    std::optional<PathTraceList> reported_path_trace_;
+    bool reported_path_trace_refused_{false};
+    int64_t next_path_trace_ns_{0};
     std::array<uint8_t, 1500> buffer_{};
 };
 
