@@ -516,6 +516,8 @@ class PtpManagementClient final : public net::Pollable
     void ask_path_trace();
     /// GET then SET SUBSCRIBE_EVENTS_NP: the GET's answer says whether ptp4l still held it.
     void renew_if_due(int64_t now_ns);
+    /// Forget every data set learnt, as for a new ptp4l instance; the status reads unreachable until it answers.
+    void forget_data_sets();
     /// Forget everything learnt (unreachable), and probe from @p now_ns.
     void forget(int64_t now_ns);
     [[nodiscard]] auto silence_ns() const noexcept -> int64_t;
