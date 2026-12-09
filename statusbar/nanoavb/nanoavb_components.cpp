@@ -139,6 +139,21 @@ auto parse_announce_path_trace(std::span<uint8_t const> const announce) noexcept
 
 void GptpAnnounceHandler::observe_announce(int64_t const now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace)
 {
+    auto const before = gptp_state();
+    record_announce(now_ns, announce, path_trace);
+    notify_gptp_state_changed(now_ns, before);
+}
+
+auto GptpAnnounceHandler::gptp_state() const -> GptpState
+{
+    return GptpState{
+        .grandmaster = grandmaster_identity_,
+        .domain_number = has_announce_ ? last_announce_.header.domain_number.get() : uint8_t{0},
+        .path_trace = path_trace_};
+}
+
+void GptpAnnounceHandler::record_announce(int64_t const now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace)
+{
     // Record first: a callback that asks last_announce() must be told the
     // Announce that named the grandmaster it is being told about.
     last_announce_time_ns_ = now_ns;
@@ -175,6 +190,13 @@ void GptpAnnounceHandler::follow_grandmaster(int64_t const now_ns, FollowedGrand
     if (source_ != GrandmasterSource::followed || followed.identity == grandmaster_identity_) {
         return;
     }
+    auto const before = gptp_state();
+    adopt_followed(now_ns, followed);
+    notify_gptp_state_changed(now_ns, before);
+}
+
+void GptpAnnounceHandler::adopt_followed(int64_t const now_ns, FollowedGrandmaster const& followed)
+{
     grandmaster_identity_ = followed.identity;
     if (!grandmaster_identity_.is_set()) {
         tell_grandmaster_lost(now_ns);
@@ -228,8 +250,10 @@ void GptpAnnounceHandler::tick(int64_t const now_ns)
     }
     // The Announces have stopped: nothing is in force to follow. The last
     // Announce stays readable for the domain it was sent in.
+    auto const before = gptp_state();
     grandmaster_identity_ = {};
     tell_grandmaster_lost(now_ns);
+    notify_gptp_state_changed(now_ns, before);
 }
 
 void GptpAnnounceHandler::set_path_trace(int64_t const now_ns, AsPath const& path)
