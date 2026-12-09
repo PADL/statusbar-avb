@@ -473,32 +473,56 @@ again after `release_clock_domain_lock(0)`; the others, up to four, count once
 the entity reports them and stop at their release. Other interfaces and
 domains the model has answer with none valid. Only configuration 0 is served.
 
-The grandmaster in force is the gPTP stack's PARENT_DATA_SET
-grandmasterIdentity, its own clock while it is grandmaster, once the
-integrator reports it with `AvbEntityHost::notify_parent_grandmaster` (or
-`notify_own_grandmaster` for the stack's own clock); a proxy
-entity's AVB info mirror reports the mirrored device's. Until then the
-Announce handler's grandmaster stands, and an Announce receipt timeout makes
-a grandmaster-capable entity (AVB_INTERFACE 0 priority1 below 255, IEEE
+The gPTP state an AVB interface reports (GET_AVB_INFO's grandmaster and domain,
+GET_AS_PATH, ADP) and locks on comes from one `nanoavb::GptpStateSource`:
+`nanoavb::GptpState` names the grandmaster in force (unset: none, and not
+locked), whether it is this system's own clock, its domain and the path trace
+(IEEE 802.1AS-2020 Clause 10.3.9.23). A source pushes each change to one
+observer on the reactor thread, with the state before it; nothing polls it.
+
+By default the source is the interface's `GptpAnnounceHandler`, a tap of the
+gPTP Announces on the wire. An Announce receipt timeout makes a
+grandmaster-capable entity (AVB_INTERFACE 0 priority1 below 255, IEEE
 802.1AS-2020 Clause 8.6.2.1) its own grandmaster: A lost and found again is
-two changes. An integrator that follows a gPTP stack calls
-`use_parent_grandmaster` first, so the Announce handler counts nothing even
-before the stack names a grandmaster; the first call drops the grandmaster the
-handler had in force, so the stack's first report is no change.
+two changes. The tap also receives the host gPTP instance's own Announces;
+between the host's grandmaster and another it keeps the better in force (IEEE
+802.1AS-2020 Clauses 10.3.5, 10.3.11.2.1 (a)), so the two do not flip, and
+alone they count, since then the host is the grandmaster and they are the only
+sign of it the lock can follow. Every reader of the grandmaster (the host, the
+kit, `EntityUpkeep`, `InterfaceWatch`) reads it through `gptp_source(i)`, and
+`grandmaster()` reads it without copying the state.
+
+There is one source per AVB interface: an entity on two networks (Milan v1.3
+Section 8.3.4) has a grandmaster and a path on each. A host whose gPTP stack
+knows an interface's state (ptp4l's PARENT_DATA_SET, or a stack built into the
+system) calls `AvbEntityHost::use_gptp_state_source(interface, source)` before
+`start_control_plane` (it refuses afterwards: the sockets are open by then),
+with a `nanoavb::SuppliedGptpState` it feeds through `supply()` at the reactor
+cycle's instant (`AvbEntityKit::cycle_time_ns`), or a source of its own. That
+interface then reports that state alone: its grandmaster, domain and path, an
+unsolicited GET_AS_PATH and GET_AVB_INFO of that interface when they change,
+and its gPTP lock (a grandmaster named is locked; its Announce events no longer
+drive it). The kit opens no Announce socket on it; an interface given no source
+keeps its tap. Interface 0's grandmaster is the entity's (ADP, AVTP tu,
+GPTP_GM_CHANGED): the first call for it drops the grandmaster the tap had in
+force, so the stack's first report is no change, and no grandmaster is in force
+until the stack names one. The
+stack says which clock is its own (`own_grandmaster`): a boundary clock's
+identity need not be the AVB NIC's. A proxy entity's AVB info mirror reports
+the mirrored device's grandmaster. `gptp_grandmaster_source = "ptp4l"` still
+keeps the tap: it follows the grandmaster ptp4l names
+(`GrandmasterSource::followed`) and the path from that grandmaster's Announces.
 
 AVTP tu (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2) follows
 the same source. A grandmaster change sets tu for 0.25 s (Milan v1.3 Annex
 B.1.1). While no grandmaster is known, and the entity is not its own, tu stays
 set until one is: an Announce receipt timeout on an entity that cannot be
-grandmaster, and, once the stack is followed, `use_parent_grandmaster` until
-the stack names one and `notify_parent_grandmaster_loss`. When the entity
-becomes the grandmaster itself, tu clears at once, a running window cut short,
-and stays clear, since its own time base does not step: a grandmaster-capable
-entity whose Announces time out, or the stack naming its own clock through
-`notify_own_grandmaster`. The integrator says which clock is its own; a
-boundary clock's identity need not be the AVB NIC's. Once the stack is followed,
-the host tells the kit each `GrandmasterTransition` and the Announce handler
-no longer touches tu.
+grandmaster, and, under a supplied state source, until the stack names one and
+while it names none. When the entity becomes the grandmaster itself, tu clears
+at once, a running window cut short, and stays clear, since its own time base
+does not step: a grandmaster-capable entity whose Announces time out, or the
+stack naming its own clock. Under a supplied source the host tells the kit each
+`GrandmasterTransition` and the Announce handler no longer touches tu.
 
 CRF: a CRF STREAM_INPUT hands each timestamp to its `StreamCrfFn` with the
 PDU's mr bit, so the entity sees a media clock restart as a toggle (IEEE
