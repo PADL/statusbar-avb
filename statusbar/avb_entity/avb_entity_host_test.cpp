@@ -374,10 +374,10 @@ TEST(avb_entity_host_avb_info, storage_handler_reflects_runtime_interface_fields
     rt.clock_identity = statusbar::ieee::Eui64{0x02, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55};
     rt.port_number = 1;
     rt.gptp_valid = true;
-    rt.priority1 = 128;
-    rt.priority2 = 200;
+    rt.gptp.priority1 = 128;
+    rt.gptp.priority2 = 200;
     rt.domain_number = 3;
-    rt.log_sync_interval = -3;
+    rt.gptp.log_sync_interval = -3;
     handler.set_avb_interface_runtime(0, rt);
 
     EXPECT_TRUE(handler.on_get_avb_interface(id, desc));
