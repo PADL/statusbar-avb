@@ -854,11 +854,14 @@ void AvbEntityHost::notify_grandmaster_lost()
 
 auto AvbEntityHost::use_gptp_state_source(uint16_t const avb_interface, nanoavb::GptpStateSource& source) -> Status
 {
-    if (avb_interface >= gptp_state_sources_.size()) {
-        return failure(std::make_error_code(std::errc::invalid_argument));
+    if (avb_interface >= run_count_) {
+        return failure(std::make_error_code(std::errc::invalid_argument));  // not an interface the control plane runs
     }
     if (running_) {
         return failure(std::make_error_code(std::errc::already_connected));  // the Announce sockets are open by now
+    }
+    if (source_used_elsewhere(avb_interface, source)) {
+        return failure(std::make_error_code(std::errc::device_or_resource_busy));  // a source has one observer
     }
     if (gptp_state_sources_.at(avb_interface) != &source) {
         follow_gptp_state_source(avb_interface, source);
@@ -866,16 +869,30 @@ auto AvbEntityHost::use_gptp_state_source(uint16_t const avb_interface, nanoavb:
     return success();
 }
 
+auto AvbEntityHost::source_used_elsewhere(uint16_t const i, nanoavb::GptpStateSource const& source) const noexcept -> bool
+{
+    auto const used = std::ranges::find(gptp_state_sources_, &source);
+    return used != gptp_state_sources_.end() && std::distance(gptp_state_sources_.begin(), used) != i;
+}
+
 void AvbEntityHost::follow_gptp_state_source(uint16_t const i, nanoavb::GptpStateSource& source)
+{
+    // What the new source names is measured from the state the interface had: the replaced source's, else none.
+    auto const* const replaced = gptp_state_sources_.at(i);
+    auto const before = replaced != nullptr ? replaced->gptp_state() : nanoavb::GptpState{};
+    observe_gptp_state_source(i, source);
+    if (i == 0) {
+        drop_announced_grandmaster();
+    }
+    follow_gptp_state(i, 0, before);
+}
+
+void AvbEntityHost::observe_gptp_state_source(uint16_t const i, nanoavb::GptpStateSource& source)
 {
     detach_gptp_state_source(i);
     gptp_state_sources_.at(i) = &source;
     source.set_on_gptp_state_changed(
         [this, i](int64_t const now_ns, nanoavb::GptpState const& before) { follow_gptp_state(i, now_ns, before); });
-    if (i == 0) {
-        drop_announced_grandmaster();
-    }
-    follow_gptp_state(i, 0, nanoavb::GptpState{});  // what the source names already
 }
 
 void AvbEntityHost::drop_announced_grandmaster()
