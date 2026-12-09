@@ -458,6 +458,10 @@ class AvbEntityHost
     /// for an interface the model lacks. Reactor thread.
     [[nodiscard]] auto as_path(uint16_t index, nanoavb::AsPath& path) const -> bool;
 
+    /// Where AVB interface @p i's gPTP state comes from: its Announce handler; nullptr before
+    /// start_control_plane() or after stop. Reactor thread.
+    [[nodiscard]] auto gptp_source(uint16_t i) const -> nanoavb::GptpStateSource const*;
+
     /// The propagation delay (ns) AVB interface @p avb_interface reports in the observed (non-mirrored)
     /// state, for an owner that measures it itself (the gPTP port's neighborPropDelay); it stands before
     /// the one the interface's ptp4l tells (follow_ptp4l_grandmaster with a port_interface). Controllers

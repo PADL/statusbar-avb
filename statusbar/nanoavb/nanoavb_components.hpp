@@ -367,6 +367,59 @@ class AtdeccNetHandler : public net::Pollable
 };
 
 //
+// gPTP state source - IEEE 1722.1-2021 Clauses 7.4.40, 7.4.41
+//
+
+/// The gPTP state an AVB interface reports (GET_AVB_INFO, GET_AS_PATH, ADP) and locks on.
+struct GptpState
+{
+    gptp::ClockIdentity grandmaster{};  ///< the grandmaster in force; unset: none, and the interface is not locked
+    bool own_grandmaster{false};        ///< the grandmaster is this system's own gPTP instance
+    uint8_t domain_number{0};           ///< the gPTP domain the grandmaster serves
+    AsPath path_trace{};                ///< grandmaster first (IEEE 802.1AS-2020 Clause 10.3.9.23); may end with this system
+
+    [[nodiscard]] auto operator==(GptpState const&) const -> bool = default;
+};
+
+/// Told after GptpStateSource::gptp_state() changed, with the instant and the state @p before the change.
+using GptpStateChangedFn = statusbar::sg14::inplace_function<void(int64_t now_ns, GptpState const& before), 64>;
+
+/// Where an AVB interface's gPTP state comes from: the Announces on the wire (GptpAnnounceHandler), or a gPTP
+/// stack of the host's (SuppliedGptpState, or an integrator's own). A source pushes each change to its observer
+/// on the reactor thread; nothing polls it.
+class GptpStateSource
+{
+  public:
+    GptpStateSource() = default;
+    GptpStateSource(GptpStateSource const&) = delete;
+    auto operator=(GptpStateSource const&) -> GptpStateSource& = delete;
+    GptpStateSource(GptpStateSource&&) = delete;
+    auto operator=(GptpStateSource&&) -> GptpStateSource& = delete;
+    virtual ~GptpStateSource() = default;
+
+    /// The state in force now.
+    [[nodiscard]] virtual auto gptp_state() const -> GptpState = 0;
+
+    /// gptp_state().grandmaster, without copying the state (path included): for readers on every cycle.
+    [[nodiscard]] virtual auto grandmaster() const noexcept -> gptp::ClockIdentity = 0;
+
+    /// Observe the changes of gptp_state(); replaces the observer before. Reactor thread.
+    void set_on_gptp_state_changed(GptpStateChangedFn fn) { on_gptp_state_changed_ = std::move(fn); }
+
+  protected:
+    /// Tell the observer, when gptp_state() now differs from @p before.
+    void notify_gptp_state_changed(int64_t const now_ns, GptpState const& before)
+    {
+        if (on_gptp_state_changed_ && gptp_state() != before) {
+            on_gptp_state_changed_(now_ns, before);
+        }
+    }
+
+  private:
+    GptpStateChangedFn on_gptp_state_changed_;
+};
+
+//
 // gPTP Announce Handler
 //
 
@@ -434,7 +487,9 @@ struct FollowedGrandmaster
 /// grandmaster it follows is the one to report (IEEE 1722.1-2021 6.2.2.16:
 /// the primary PTP instance's). use_followed_grandmaster() makes it so: the
 /// host then tells the handler that grandmaster with follow_grandmaster().
-class GptpAnnounceHandler : public net::Pollable
+class GptpAnnounceHandler final
+    : public net::Pollable
+    , public GptpStateSource
 {
   public:
     /// @param interface_name The network interface name
@@ -499,6 +554,11 @@ class GptpAnnounceHandler : public net::Pollable
     /// alone when it carried none; empty while no grandmaster is in force.
     [[nodiscard]] auto path_trace() const noexcept -> AsPath const& { return path_trace_; }
 
+    /// The grandmaster in force, the path trace and the last Announce's domain; never its own grandmaster.
+    [[nodiscard]] auto gptp_state() const -> GptpState override;
+
+    [[nodiscard]] auto grandmaster() const noexcept -> gptp::ClockIdentity override { return grandmaster_identity_; }
+
     /// How long after its last Announce a grandmaster is held: three times
     /// the interval that Announce's header named (logMessageInterval, clamped
     /// to the range 802.1AS allows), three seconds when none has been seen.
@@ -530,6 +590,12 @@ class GptpAnnounceHandler : public net::Pollable
     [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
 
   private:
+    /// observe_announce() before its observer is told: record @p announce, then follow what it names.
+    void record_announce(int64_t now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace);
+
+    /// follow_grandmaster() before its observer is told: @p followed's grandmaster in force, told to the callbacks.
+    void adopt_followed(int64_t now_ns, FollowedGrandmaster const& followed);
+
     /// Follow the grandmaster @p announce names, telling grandmaster_id_changed of a change.
     void observe_grandmaster(int64_t now_ns, gptp::AnnounceMessage const& announce);
 

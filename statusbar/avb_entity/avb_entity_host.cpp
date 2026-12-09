@@ -376,10 +376,16 @@ auto AvbEntityHost::as_path(uint16_t const index, nanoavb::AsPath& path) const -
         return false;
     }
     // An interface the control plane runs on answers its own path; one the model has beyond them, interface 0's.
-    auto const* const handlers = run(index < run_count_ ? index : 0).net_handlers.get();
-    path = handlers != nullptr ? compose_as_path(handlers->gptp_handler().path_trace(), interface_clock_identity(index))
-                               : nanoavb::AsPath{};
+    auto const* const source = gptp_source(index < run_count_ ? index : 0);
+    path =
+        source != nullptr ? compose_as_path(source->gptp_state().path_trace, interface_clock_identity(index)) : nanoavb::AsPath{};
     return true;
+}
+
+auto AvbEntityHost::gptp_source(uint16_t const i) const -> nanoavb::GptpStateSource const*
+{
+    auto const* const handlers = run(i).net_handlers.get();
+    return handlers != nullptr ? &handlers->gptp_handler() : nullptr;
 }
 
 auto AvbEntityHost::interface_clock_identity(uint16_t const index) const -> std::optional<ieee::Eui64>
@@ -631,18 +637,11 @@ void AvbEntityHost::add_srp_mapping(uint16_t const i, nanoavb::AvbInfo& info) co
 void AvbEntityHost::add_gptp_state(uint16_t const i, nanoavb::AvbInfo& info) const
 {  // NOLINT(statusbar-block-statements) GET_AVB_INFO's gPTP fields, one by one
     using namespace atdecc::aem::avb_info_flags;
-    auto const* const handlers = run(i).net_handlers.get();
-    // Interface 0 names the grandmaster in force; a further one, what its own Announces name.
-    if (i == 0) {
-        info.gptp_grandmaster_id = reported_grandmaster();
-    } else if (handlers != nullptr && handlers->gptp_handler().has_grandmaster()) {
-        info.gptp_grandmaster_id = handlers->gptp_handler().grandmaster_identity().to_eui64();
-    }
-    if (handlers != nullptr) {
-        if (auto const* last = handlers->gptp_handler().last_announce()) {
-            info.gptp_domain_number = last->header.domain_number.get();
-        }
-    }
+    auto const* const source = gptp_source(i);
+    auto const state = source != nullptr ? source->gptp_state() : nanoavb::GptpState{};
+    // Interface 0 names the grandmaster in force; a further one, what its own gPTP state names.
+    info.gptp_grandmaster_id = i == 0 ? reported_grandmaster() : state.grandmaster.to_eui64();
+    info.gptp_domain_number = state.domain_number;
     auto const link = reported_link(i);
     if (as_capable(i, link)) {
         info.flags |= AS_CAPABLE;
@@ -860,8 +859,8 @@ auto AvbEntityHost::reported_grandmaster() const -> ieee::Eui64
     if (announced_grandmaster_.has_value()) {
         return *announced_grandmaster_;
     }
-    if (auto const* const handlers = run(0).net_handlers.get(); handlers != nullptr && handlers->gptp_handler().has_grandmaster()) {
-        return handlers->gptp_handler().grandmaster_identity().to_eui64();
+    if (auto const* const source = gptp_source(0); source != nullptr && source->grandmaster().is_set()) {
+        return source->grandmaster().to_eui64();
     }
     bool const own = run(0).supervisor_ctx.link_up && grandmaster_capable();  // Milan v1.3 Section 4.2.6.2.1
     return own ? own_clock() : ieee::Eui64{};
