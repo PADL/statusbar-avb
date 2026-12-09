@@ -602,9 +602,9 @@ class AvbEntityHost
     void detach_gptp_state_source(uint16_t i) noexcept;
     /// AVB interface @p i's source changed at @p now_ns from @p before: its grandmaster, path and lock follow.
     void follow_gptp_state(uint16_t i, int64_t now_ns, nanoavb::GptpState const& before);
-    /// The clockIdentity AVB interface @p i's supplied source names for this system (GptpState::clock_identity); unset
-    /// without one.
-    [[nodiscard]] auto supplied_clock_identity(uint16_t i) const -> gptp::ClockIdentity;
+    /// Over @p rt, what AVB interface @p i's supplied source names of this system's PTP Instance: its clockIdentity
+    /// when the NIC is known, and its params (GptpState::instance_params); nothing without a source.
+    void apply_supplied_instance(uint16_t i, nanoavb::AvbInterfaceRuntime& rt) const;
     /// AVB interface @p i's AS path from its source's @p state (@p before the change): GET_AS_PATH notified when the path
     /// moved, AVB_INTERFACE's clock_identity following the state's.
     void follow_source_path(uint16_t i, nanoavb::GptpState const& state, nanoavb::GptpState const& before);

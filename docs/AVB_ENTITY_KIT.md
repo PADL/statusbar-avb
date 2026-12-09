@@ -516,7 +516,15 @@ identity need not be the AVB NIC's. It also names this system's PTP Instance
 Clauses 8.5.2.2, 10.2.4.22), so a stack over several NICs names the one it
 derived from its first, and the AVB_INTERFACE descriptor's clock_identity
 reports it (`gptp_state_for_ptp4l` gives ptp4l's DEFAULT_DATA_SET
-clockIdentity). A supplied path is complete, as the stack gives it (ptp4l's
+clockIdentity). A stack may also name the instance's params
+(`instance_params`): AVB_INTERFACE's priority1, clockQuality, priority2 and
+message intervals then report them with the state's domain (IEEE 1722.1-2021
+Clause 7.2.8), and without them the model's or the descriptor handler's stand.
+`gptp_state_for_ptp4l` gives DEFAULT_DATA_SET's priorities and clockQuality,
+read when ptp4l is found (a priority changes with a restart of ptp4l, which
+the client finds), the clockQuality as GRANDMASTER_SETTINGS_NP last answered,
+both as PARENT_DATA_SET notifies them while ptp4l is its own grandmaster, and
+the followed port's intervals from its PORT_DATA_SET. A supplied path is complete, as the stack gives it (ptp4l's
 PATH_TRACE_LIST ends with its own clock), and the kit appends nothing; only
 the Announce tap's path trace gets the interface's clock appended for
 GET_AS_PATH. A proxy entity's AVB info mirror reports
