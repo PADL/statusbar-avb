@@ -37,7 +37,8 @@ constexpr gptp::SourcePortIdentity ALL_PORTS{gptp::ClockIdentity{0xFF, 0xFF, 0xF
 
 /// What fetch_all() asks for, in order: the clock's data sets, then (with a port
 /// interface) PORT_PROPERTIES_NP, then every port's PORT_DATA_SET and (with one) CMLDS_INFO_NP.
-constexpr std::array<uint16_t, 6> FETCHED_DATA_SETS{
+constexpr std::array<uint16_t, 7> FETCHED_DATA_SETS{
+    management_id::default_data_set,
     management_id::parent_data_set,
     management_id::current_data_set,
     management_id::time_properties_data_set,
@@ -51,7 +52,8 @@ struct DataSetSize
     uint16_t id;
     size_t size;
 };
-constexpr std::array<DataSetSize, 10> DATA_SET_SIZES{{
+constexpr std::array<DataSetSize, 11> DATA_SET_SIZES{{
+    {.id = management_id::default_data_set, .size = DefaultDataSet::SIZE},
     {.id = management_id::parent_data_set, .size = ParentDataSet::SIZE},
     {.id = management_id::current_data_set, .size = CurrentDataSet::SIZE},
     {.id = management_id::time_properties_data_set, .size = TimePropertiesDataSet::SIZE},
@@ -164,6 +166,23 @@ struct Tlv
         return bad_message();
     }
     return Tlv{.type = tlv.tlv_type, .value = message.subspan(TLV_OFFSET + TlvHeaderPayload::LENGTH, length)};
+}
+
+[[nodiscard]] auto decode_default(std::span<uint8_t const> const data) noexcept -> DefaultDataSet
+{
+    auto const p = load<DefaultDataSetPayload>(data);
+    return DefaultDataSet{
+        .two_step = (p.flags.get() & 0x01U) != 0,
+        .slave_only = (p.flags.get() & 0x02U) != 0,
+        .number_ports = p.number_ports,
+        .priority1 = p.priority1,
+        .clock_class = p.clock_class,
+        .clock_accuracy = p.clock_accuracy,
+        .offset_scaled_log_variance = p.offset_scaled_log_variance,
+        .priority2 = p.priority2,
+        .clock_identity = p.clock_identity,
+        .domain_number = p.domain_number,
+    };
 }
 
 [[nodiscard]] auto decode_parent(std::span<uint8_t const> const data) noexcept -> ParentDataSet
@@ -299,6 +318,9 @@ void copy_interface_name(PortPropertiesNp& properties, std::span<uint8_t const> 
     -> StatusValue<ManagementMessage>
 {  // NOLINT(statusbar-block-statements): one case per data set
     switch (message.management_id) {
+        case management_id::default_data_set:
+            message.data = decode_default(data);
+            break;
         case management_id::parent_data_set:
             message.data = decode_parent(data);
             break;
@@ -502,6 +524,8 @@ void PtpManagementClient::apply(ManagementMessage const& message, int64_t const 
         bool const ours = message.management_id == management_id::grandmaster_settings_np;
         state_.refused = ours ? message.error : state_.refused;
         state_.path_trace_refused = state_.path_trace_refused || message.management_id == management_id::path_trace_list;
+    } else if (auto const* defaults = std::get_if<DefaultDataSet>(&message.data)) {
+        state_.default_data_set = *defaults;
     } else if (auto const* parent = std::get_if<ParentDataSet>(&message.data)) {
         apply_parent(*parent, message.source.clock_identity);
     } else if (auto const* current = std::get_if<CurrentDataSet>(&message.data)) {
@@ -619,7 +643,8 @@ void PtpManagementClient::apply_subscription(SubscribeEventsNp const& held, int6
 
 void PtpManagementClient::publish_if_changed()
 {  // NOLINT(statusbar-block-statements): one reported field per statement
-    if (state_.status == reported_status_ && state_.grandmaster == reported_grandmaster_ && state_.error == reported_error_ &&
+    if (state_.status == reported_status_ && state_.default_data_set == reported_default_data_set_ &&
+        state_.grandmaster == reported_grandmaster_ && state_.error == reported_error_ &&
         state_.peer_mean_path_delay_ns == reported_peer_delay_ns_ && state_.port_state == reported_port_state_ &&
         state_.as_capable == reported_as_capable_ && state_.port_states == reported_port_states_ &&
         state_.delay_mechanism == reported_delay_mechanism_ && state_.grandmaster_settings == reported_settings_ &&
@@ -635,6 +660,7 @@ void PtpManagementClient::publish_if_changed()
     reported_refused_ = state_.refused;
     reported_subscribed_ = state_.subscribed;
     reported_status_ = state_.status;
+    reported_default_data_set_ = state_.default_data_set;
     reported_grandmaster_ = state_.grandmaster;
     reported_error_ = state_.error;
     reported_peer_delay_ns_ = state_.peer_mean_path_delay_ns;
@@ -703,8 +729,8 @@ void PtpManagementClient::fetch_all(int64_t const now_ns)
     state_.port_states = {};  // a restarted ptp4l may have other ports
     // PORT_PROPERTIES_NP before PORT_DATA_SET: ptp4l answers in order, so the port is known first.
     // Every port's PORT_DATA_SET either way: clock_synchronized() reads their states.
-    send_gets(std::span{FETCHED_DATA_SETS}.first(config_.port_interface.empty() ? 3 : 4));
-    send_gets(std::span{FETCHED_DATA_SETS}.subspan(4, config_.port_interface.empty() ? 1 : 2));
+    send_gets(std::span{FETCHED_DATA_SETS}.first(config_.port_interface.empty() ? 4 : 5));
+    send_gets(std::span{FETCHED_DATA_SETS}.subspan(5, config_.port_interface.empty() ? 1 : 2));
     send_settings();
     send_subscription(now_ns);
     next_poll_ns_ = now_ns + config_.poll_period_ns;

@@ -61,6 +61,25 @@ enum class ManagementAction : uint8_t
     acknowledge = 4,
 };
 
+/// DEFAULT_DATA_SET (15.5.3.3.1): the clock's own identity and how many PTP ports it has.
+struct DefaultDataSet
+{
+    bool two_step{false};
+    bool slave_only{false};
+    uint16_t number_ports{0};  ///< portNumber 1 to number_ports
+    uint8_t priority1{0};
+    uint8_t clock_class{0};
+    uint8_t clock_accuracy{0};
+    uint16_t offset_scaled_log_variance{0};
+    uint8_t priority2{0};
+    ieee::Eui64 clock_identity{};
+    uint8_t domain_number{0};
+
+    static constexpr size_t SIZE = DefaultDataSetPayload::LENGTH;
+
+    auto operator==(DefaultDataSet const&) const noexcept -> bool = default;
+};
+
 /// PARENT_DATA_SET (15.5.3.3.1).
 struct ParentDataSet
 {
@@ -280,6 +299,7 @@ struct ManagementMessage
     std::optional<uint16_t> error;
     std::variant<
         std::monostate,
+        DefaultDataSet,
         ParentDataSet,
         CurrentDataSet,
         TimePropertiesDataSet,
@@ -346,6 +366,8 @@ enum class PtpManagementStatus : uint8_t
 struct PtpManagementState
 {
     PtpManagementStatus status{PtpManagementStatus::unreachable};
+    /// DEFAULT_DATA_SET, fetched once ptp4l answers: its clockIdentity and numberPorts (port_states up to there).
+    std::optional<DefaultDataSet> default_data_set;
     /// PARENT_DATA_SET's grandmasterIdentity while ptp4l answers (its own
     /// clock when no_grandmaster: then it is, or is becoming, the grandmaster).
     std::optional<ieee::Eui64> grandmaster;
@@ -415,7 +437,7 @@ struct PtpManagementConfig
 class PtpManagementClient final : public net::Pollable
 {
   public:
-    /// Called on the reactor thread when the status, the grandmaster, the error, the followed port's
+    /// Called on the reactor thread when the status, the default data set, the grandmaster, the error, the followed port's
     /// peer delay, asCapable, state or delay mechanism, any port's state, the time properties, the
     /// grandmaster settings, a refusal, the subscription or the path trace changes.
     using Listener = sg14::inplace_function<void(PtpManagementState const&), 64>;
@@ -512,6 +534,7 @@ class PtpManagementClient final : public net::Pollable
     int64_t last_answer_ns_{0};
     PtpManagementState state_;
     PtpManagementStatus reported_status_{PtpManagementStatus::unreachable};
+    std::optional<DefaultDataSet> reported_default_data_set_;
     std::optional<ieee::Eui64> reported_grandmaster_;
     std::error_code reported_error_;
     std::optional<int64_t> reported_peer_delay_ns_;

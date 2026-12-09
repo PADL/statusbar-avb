@@ -204,6 +204,7 @@ TEST(ptp_management, client_probes_then_fetches_once_and_polls_only_the_unnotifi
     c.on_ready(SECOND / 2 + 1);
     EXPECT_TRUE(seen.status == PtpManagementStatus::locked && seen.grandmaster == GM);
     auto const fetch = ptp4l.drain();
+    EXPECT_EQ(count(fetch, management_id::default_data_set, ManagementAction::get), 1);
     EXPECT_EQ(count(fetch, management_id::parent_data_set, ManagementAction::get), 1);
     EXPECT_EQ(count(fetch, management_id::current_data_set, ManagementAction::get), 1);
     EXPECT_EQ(count(fetch, management_id::time_properties_data_set, ManagementAction::get), 1);
@@ -220,6 +221,9 @@ TEST(ptp_management, client_probes_then_fetches_once_and_polls_only_the_unnotifi
     EXPECT_EQ(poll.size(), size_t{1});
     EXPECT_EQ(count(poll, management_id::time_properties_data_set, ManagementAction::get), 1);
     EXPECT_EQ(calls, 2);  // locked, then subscribed
+    c.handle(response(management_id::default_data_set, default_data(GM, 2)), 3 * SECOND + 1);
+    EXPECT_TRUE(seen.default_data_set.has_value() && seen.default_data_set->number_ports == 2);
+    EXPECT_EQ(calls, 3);
     client->reset();
     std::filesystem::remove_all(dir);
 }
