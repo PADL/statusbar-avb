@@ -589,10 +589,10 @@ class AvbEntityHost
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
     /// @p grandmaster is in force.
     void notify_grandmaster_in_force(ieee::Eui64 const& grandmaster);
-    /// The gPTP stack names @p grandmaster, this entity's own clock when @p own.
+    /// The gPTP stack names @p grandmaster, this entity's own clock when @p own; the caller refreshes GET_AVB_INFO.
     void follow_parent_grandmaster(ieee::Eui64 const& grandmaster, bool own);
     /// The stack or mirrored device names no grandmaster now (a clientOnly stack naming its own clock):
-    /// GET_AVB_INFO and ADP name none, and the next is compared with the last named.
+    /// GET_AVB_INFO and ADP name none once refreshed, and the next is compared with the last named.
     void lose_parent_grandmaster();
     /// use_gptp_state_source's work for AVB interface @p i: @p source observed, and for interface 0 the
     /// Announce handler's grandmaster dropped at the first.
@@ -603,8 +603,8 @@ class AvbEntityHost
     void detach_gptp_state_source(uint16_t i) noexcept;
     /// AVB interface @p i's source changed at @p now_ns from @p before: its grandmaster, path and lock follow.
     void follow_gptp_state(uint16_t i, int64_t now_ns, nanoavb::GptpState const& before);
-    /// AVB interface @p i's grandmaster from its source's @p state (@p before the change): interface 0's is the
-    /// entity's (follow_parent_grandmaster), a further one's only its GET_AVB_INFO's.
+    /// AVB interface @p i's grandmaster from its source's @p state (@p before the change), before GET_AVB_INFO is
+    /// refreshed: interface 0's is the entity's (follow_parent_grandmaster), a further one's only GET_AVB_INFO's.
     void follow_source_grandmaster(uint16_t i, nanoavb::GptpState const& state, nanoavb::GptpState const& before);
     /// AVB interface @p i's gPTP lock follows its state source's grandmaster at @p time, once the control plane runs.
     void follow_gptp_lock(uint16_t i, TimePoint time);
