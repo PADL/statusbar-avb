@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <limits>
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace statusbar::avb_entity {
@@ -57,12 +58,26 @@ auto path_trace_from_grandmaster(ieee::Eui64 const& grandmaster, PtpManagementSt
 
 }  // namespace
 
+/// Whether a port in @p port carries the time of a grandmaster ptp4l follows on its link: it is synchronised to it, or
+/// passes it on (IEEE 1588-2019 Table 20); LISTENING, FAULTY, DISABLED and INITIALIZING carry none.
+auto carries_followed_time(PortState const port) noexcept -> bool
+{
+    return port == PortState::slave || port == PortState::uncalibrated || port == PortState::master ||
+        port == PortState::pre_master || port == PortState::passive;
+}
+
 auto ptp4l_has_grandmaster(PtpManagementState const& state) noexcept -> bool
 {
+    // The followed port decides for its own link; with none followed, any port. linuxptp reports its grandmaster
+    // state (PS_GRAND_MASTER) as MASTER.
+    if (state.port.has_value()) {
+        auto const port = state.port_state;
+        bool const followed = state.status == PtpManagementStatus::locked && port && carries_followed_time(*port);
+        return followed || (state.status == PtpManagementStatus::no_grandmaster && port == PortState::master);
+    }
     if (state.status == PtpManagementStatus::locked) {
         return true;
     }
-    // linuxptp reports its grandmaster state (PS_GRAND_MASTER) as MASTER.
     return state.status == PtpManagementStatus::no_grandmaster &&
         std::ranges::any_of(state.port_states, [](std::optional<PortState> const& s) { return s == PortState::master; });
 }
@@ -78,14 +93,17 @@ auto ptp4l_names_grandmaster(PtpManagementState const& state) noexcept -> bool
 
 auto ptp4l_report_settled(PtpManagementState const& state) noexcept -> bool
 {
-    bool const ports_known =
-        std::ranges::any_of(state.port_states, [](std::optional<PortState> const& s) { return s.has_value(); });
-    return state.status == PtpManagementStatus::locked || (state.status == PtpManagementStatus::no_grandmaster && ports_known);
+    if (state.status == PtpManagementStatus::unreachable || !state.default_data_set.has_value()) {
+        return false;
+    }
+    auto const ports = std::min<size_t>(state.default_data_set->number_ports, ptpclient::MAX_PTP4L_PORTS);
+    return std::ranges::all_of(
+        std::span{state.port_states}.first(ports), [](std::optional<PortState> const& s) { return s.has_value(); });
 }
 
 auto gptp_state_for_ptp4l(PtpManagementState const& state, uint8_t const domain) -> nanoavb::GptpState
 {
-    if (!ptp4l_names_grandmaster(state)) {
+    if (!state.port.has_value() || !ptp4l_names_grandmaster(state)) {
         return nanoavb::GptpState{.domain_number = domain};
     }
     auto const grandmaster = state.grandmaster.value_or(ieee::Eui64{});  // named: ptp4l_names_grandmaster
