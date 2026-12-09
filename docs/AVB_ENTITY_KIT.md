@@ -496,7 +496,10 @@ There is one source per AVB interface: an entity on two networks (Milan v1.3
 Section 8.3.4) has a grandmaster and a path on each. A host whose gPTP stack
 knows an interface's state (ptp4l's PARENT_DATA_SET, or a stack built into the
 system) calls `AvbEntityHost::use_gptp_state_source(interface, source)` before
-`start_control_plane` (it refuses afterwards: the sockets are open by then),
+`start_control_plane` (it refuses afterwards: the sockets are open by then;
+it refuses an interface not added, and a source another interface uses,
+since a source has one observer; a source given in place of another is
+measured from the replaced one's state),
 with a `nanoavb::SuppliedGptpState` it feeds through `supply()` at the reactor
 cycle's instant (`AvbEntityKit::cycle_time_ns`), or a source of its own. That
 interface then reports that state alone: its grandmaster, domain and path, an
