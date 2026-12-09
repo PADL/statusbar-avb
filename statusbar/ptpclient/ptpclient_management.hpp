@@ -389,6 +389,8 @@ struct PtpManagementState
     std::optional<TimePropertiesDataSet> time_properties;
     /// The port named PtpManagementConfig::port_interface, once PORT_PROPERTIES_NP names it.
     std::optional<gptp::SourcePortIdentity> port;
+    /// The client was configured with a port_interface: until `port` names it, no port speaks for its link.
+    bool follows_port{false};
     /// That port's PORT_DATA_SET: peerMeanPathDelay in ns (802.1AS-2020 neighborPropDelay, measured
     /// whatever the port's role; then each CMLDS_INFO_NP meanLinkDelay), portState and delayMechanism.
     std::optional<int64_t> peer_mean_path_delay_ns;
