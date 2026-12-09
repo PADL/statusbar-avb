@@ -472,6 +472,7 @@ PtpManagementClient::PtpManagementClient(
     , fd_{std::move(fd)}
     , server_{server}
     , source_{source}
+    , state_{PtpManagementState{.follows_port = !config_.port_interface.empty()}}
 {}
 
 auto clock_synchronized(PtpManagementState const& state) noexcept -> bool
@@ -728,7 +729,7 @@ void PtpManagementClient::tick(int64_t const now_ns)
 void PtpManagementClient::forget_data_sets()
 {
     std::error_code const error = state_.error;
-    state_ = PtpManagementState{.error = error};
+    state_ = PtpManagementState{.follows_port = !config_.port_interface.empty(), .error = error};
     cmlds_seen_ = false;
 }
 
