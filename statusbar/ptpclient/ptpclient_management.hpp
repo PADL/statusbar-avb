@@ -77,7 +77,7 @@ struct DefaultDataSet
 
     static constexpr size_t SIZE = DefaultDataSetPayload::LENGTH;
 
-    auto operator==(DefaultDataSet const&) const noexcept -> bool = default;
+    [[nodiscard]] auto operator==(DefaultDataSet const&) const noexcept -> bool = default;
 };
 
 /// PARENT_DATA_SET (15.5.3.3.1).
@@ -170,7 +170,7 @@ struct PortIntervals
     int8_t log_announce_interval{0};
     int8_t log_min_pdelay_req_interval{0};
 
-    auto operator==(PortIntervals const&) const noexcept -> bool = default;
+    [[nodiscard]] auto operator==(PortIntervals const&) const noexcept -> bool = default;
 };
 
 /// linuxptp's PORT_PROPERTIES_NP: portIdentity, portState, timestamping, then the

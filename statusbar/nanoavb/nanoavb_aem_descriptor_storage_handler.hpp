@@ -360,16 +360,16 @@ class DescriptorStorageHandler : public AemEntityHandler
                 desc.clock_identity = rt->clock_identity;
                 desc.port_number = rt->port_number;
             }
-            if (rt->gptp_valid) {
-                desc.priority1 = rt->priority1;
-                desc.clock_class = rt->clock_class;
-                desc.offset_scaled_log_variance = rt->offset_scaled_log_variance;
-                desc.clock_accuracy = rt->clock_accuracy;
-                desc.priority2 = rt->priority2;
+            if (rt->gptp_valid) {  // NOLINT(statusbar-block-statements) one descriptor field per statement
+                desc.priority1 = rt->gptp.priority1;
+                desc.clock_class = rt->gptp.clock_class;
+                desc.offset_scaled_log_variance = rt->gptp.offset_scaled_log_variance;
+                desc.clock_accuracy = rt->gptp.clock_accuracy;
+                desc.priority2 = rt->gptp.priority2;
                 desc.domain_number = rt->domain_number;
-                desc.log_sync_interval = static_cast<uint8_t>(rt->log_sync_interval);
-                desc.log_announce_interval = static_cast<uint8_t>(rt->log_announce_interval);
-                desc.log_pdelay_interval = static_cast<uint8_t>(rt->log_pdelay_interval);
+                desc.log_sync_interval = static_cast<uint8_t>(rt->gptp.log_sync_interval);
+                desc.log_announce_interval = static_cast<uint8_t>(rt->gptp.log_announce_interval);
+                desc.log_pdelay_interval = static_cast<uint8_t>(rt->gptp.log_pdelay_interval);
             }
         }
         return true;

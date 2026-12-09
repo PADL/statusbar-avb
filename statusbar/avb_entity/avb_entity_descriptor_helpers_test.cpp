@@ -168,7 +168,7 @@ TEST(avb_entity_descriptor_helpers, pushed_gptp_params_stand_over_the_slave_only
     model.push_clock(PTP_CLOCK);
     EXPECT_EQ(static_cast<uint8_t>(model.read_interface().priority1), uint8_t{248});
     model.handler.set_avb_interface_runtime(
-        0, nanoavb::AvbInterfaceRuntime{.gptp_valid = true, .priority1 = 128, .clock_class = 6});
+        0, nanoavb::AvbInterfaceRuntime{.gptp_valid = true, .gptp = {.priority1 = 128, .clock_class = 6}});
     auto const read = model.read_interface();
     EXPECT_EQ(static_cast<uint8_t>(read.priority1), uint8_t{128});
     EXPECT_EQ(static_cast<uint8_t>(read.clock_class), uint8_t{6});

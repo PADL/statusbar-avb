@@ -111,6 +111,22 @@ struct DescriptorId
     uint32_t symbol{0};   ///< blob symbol-table id (stable across model regeneration); 0 = none
 };
 
+/// A PTP Instance's own gPTP params as AVB_INTERFACE reports them (IEEE 1722.1-2021 Clause 7.2.8): its defaultDS
+/// priorities and clockQuality (IEEE 802.1AS-2020 Clause 14.2), and its port's message intervals as log2 seconds.
+struct PtpInstanceParams
+{
+    uint8_t priority1{0};
+    uint8_t clock_class{0};
+    uint16_t offset_scaled_log_variance{0};
+    uint8_t clock_accuracy{0};
+    uint8_t priority2{0};
+    int8_t log_sync_interval{0};
+    int8_t log_announce_interval{0};
+    int8_t log_pdelay_interval{0};
+
+    [[nodiscard]] auto operator==(PtpInstanceParams const&) const noexcept -> bool = default;
+};
+
 /// The AVB_INTERFACE descriptor fields (IEEE 1722.1 7.2.8) that only the
 /// running entity knows: the NIC it is actually on, and its gPTP port's
 /// clock identity, priorities, clock quality, domain and message intervals.
@@ -125,15 +141,8 @@ struct AvbInterfaceRuntime
     uint16_t port_number{0};
 
     bool gptp_valid{false};
-    uint8_t priority1{0};
-    uint8_t clock_class{0};
-    uint16_t offset_scaled_log_variance{0};
-    uint8_t clock_accuracy{0};
-    uint8_t priority2{0};
+    PtpInstanceParams gptp{};
     uint8_t domain_number{0};
-    int8_t log_sync_interval{0};
-    int8_t log_announce_interval{0};
-    int8_t log_pdelay_interval{0};
 };
 
 /// Abstract base class for AEM descriptor providers.

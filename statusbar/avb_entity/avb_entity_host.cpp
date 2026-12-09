@@ -38,19 +38,18 @@ auto nic_runtime(std::optional<ieee::Eui48> const& mac) -> nanoavb::AvbInterface
     return rt;
 }
 
-/// @p rt's gPTP group from a PTP Instance's @p params in @p domain (IEEE 1722.1-2021 Clause 7.2.8).
-void set_gptp_params(nanoavb::AvbInterfaceRuntime& rt, nanoavb::PtpInstanceParams const& params, uint8_t const domain)
-{  // NOLINT(statusbar-block-statements) one descriptor field per statement
-    rt.gptp_valid = true;
-    rt.priority1 = params.priority1;
-    rt.clock_class = params.clock_class;
-    rt.offset_scaled_log_variance = params.offset_scaled_log_variance;
-    rt.clock_accuracy = params.clock_accuracy;
-    rt.priority2 = params.priority2;
-    rt.domain_number = domain;
-    rt.log_sync_interval = params.log_sync_interval;
-    rt.log_announce_interval = params.log_announce_interval;
-    rt.log_pdelay_interval = params.log_pdelay_interval;
+/// The gPTP params AVB_INTERFACE @p d reports (IEEE 1722.1-2021 Clause 7.2.8).
+[[nodiscard]] auto ptp_instance_params_in(atdecc::aem::DescriptorAvbInterface const& d) noexcept -> nanoavb::PtpInstanceParams
+{
+    return nanoavb::PtpInstanceParams{
+        .priority1 = static_cast<uint8_t>(d.priority1),
+        .clock_class = static_cast<uint8_t>(d.clock_class),
+        .offset_scaled_log_variance = d.offset_scaled_log_variance.get(),
+        .clock_accuracy = static_cast<uint8_t>(d.clock_accuracy),
+        .priority2 = static_cast<uint8_t>(d.priority2),
+        .log_sync_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_sync_interval)),
+        .log_announce_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_announce_interval)),
+        .log_pdelay_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_pdelay_interval))};
 }
 
 /// The Class A priority and VID of @p info (its traffic class the SRclassID); zeros when it has none.
@@ -625,7 +624,7 @@ auto AvbEntityHost::interface_runtime(uint16_t const index, std::optional<ieee::
     -> nanoavb::AvbInterfaceRuntime
 {
     auto rt = nic_runtime(mac);
-    apply_supplied_instance(index < run_count_ ? index : 0, rt);
+    apply_supplied_instance(index, rt);
     auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
         return x.index == index && x.descriptor.has_value();
     });
@@ -639,22 +638,15 @@ auto AvbEntityHost::interface_runtime(uint16_t const index, std::optional<ieee::
         rt.clock_identity = d.clock_identity;
         rt.port_number = d.port_number.get();
         rt.gptp_valid = true;
-        rt.priority1 = static_cast<uint8_t>(d.priority1);
-        rt.clock_class = static_cast<uint8_t>(d.clock_class);
-        rt.offset_scaled_log_variance = d.offset_scaled_log_variance.get();
-        rt.clock_accuracy = static_cast<uint8_t>(d.clock_accuracy);
-        rt.priority2 = static_cast<uint8_t>(d.priority2);
+        rt.gptp = ptp_instance_params_in(d);
         rt.domain_number = static_cast<uint8_t>(d.domain_number);
-        rt.log_sync_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_sync_interval));
-        rt.log_announce_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_announce_interval));
-        rt.log_pdelay_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_pdelay_interval));
     }
     return rt;
 }
 
-void AvbEntityHost::apply_supplied_instance(uint16_t const i, nanoavb::AvbInterfaceRuntime& rt) const
+void AvbEntityHost::apply_supplied_instance(uint16_t const index, nanoavb::AvbInterfaceRuntime& rt) const
 {
-    auto const* const source = gptp_state_sources_.at(i);
+    auto const* const source = gptp_state_sources_.at(index < run_count_ ? index : 0);
     if (source == nullptr) {
         return;
     }
@@ -663,7 +655,9 @@ void AvbEntityHost::apply_supplied_instance(uint16_t const i, nanoavb::AvbInterf
         rt.clock_identity = state.clock_identity.to_eui64();  // the PTP Instance's: one clockIdentity for all of its ports
     }
     if (state.instance_params.has_value()) {
-        set_gptp_params(rt, *state.instance_params, state.domain_number);
+        rt.gptp_valid = true;
+        rt.gptp = *state.instance_params;
+        rt.domain_number = state.domain_number;
     }
 }
 
