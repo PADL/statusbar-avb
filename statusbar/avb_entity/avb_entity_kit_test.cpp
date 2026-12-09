@@ -3582,6 +3582,35 @@ TEST(avb_entity_kit_gptp, a_replacing_source_naming_none_loses_the_last_ones_gra
     EXPECT_EQ(host.avb_interface_count(), size_t{1});
 }
 
+// ptp4l's reports across a change of grandmaster, as a host supplies them (gptp_state_for_ptp4l): the new parent
+// with the last path held while its PATH_TRACE_LIST is awaited, then that list. GET_AS_PATH changes once.
+TEST(avb_entity_kit_gptp, a_grandmaster_change_from_ptp4l_is_one_as_path_notification)
+{
+    StackKit k;
+    auto const first = ieee::Eui64{}.from_uint64(STACK_GM);
+    auto const second = ieee::Eui64{}.from_uint64(FOREIGN_GM);
+    auto const own = ieee::Eui64{}.from_uint64(KIT_CLOCK);
+    ptpclient::PtpManagementState state{.status = ptpclient::PtpManagementStatus::locked, .grandmaster = first};
+    state.parent = ptpclient::ParentDataSet{.grandmaster_priority1 = 128, .grandmaster_identity = first};
+    state.path_trace = ptpclient::PathTraceList{};
+    state.path_trace->path.push_back(first);
+    state.path_trace->path.push_back(own);
+    k.stack.supply(MilanKit::steady_ns(), gptp_state_for_ptp4l(state, 0));
+    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{STACK_GM, KIT_CLOCK}));
+    k.m.aem.clear();
+
+    state.grandmaster = second;  // the new parent: its path awaited, the last one held
+    state.parent->grandmaster_identity = second;
+    state.path_trace_awaited = true;
+    k.stack.supply(MilanKit::steady_ns(), gptp_state_for_ptp4l(state, 0));
+    EXPECT_EQ(k.m.kit.host().avb_info(0).gptp_grandmaster_id.to_uint64(), FOREIGN_GM);
+    state.path_trace->path.front() = second;  // its PATH_TRACE_LIST
+    state.path_trace_awaited = false;
+    k.stack.supply(MilanKit::steady_ns(), gptp_state_for_ptp4l(state, 0));
+    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{FOREIGN_GM, KIT_CLOCK}));
+    EXPECT_EQ(unsolicited_count(k.m.aem, atdecc::AEM_COMMAND_GET_AS_PATH), 1);
+}
+
 // Under a gPTP stack's state no Announce reaches the kit (no socket), and the events an upkeep loop or an integrator
 // derives from Announces, another master found or the lock lost, leave the grandmaster, path and lock as the stack says.
 TEST(avb_entity_kit_gptp, announce_events_change_nothing_under_a_supplied_gptp_state)

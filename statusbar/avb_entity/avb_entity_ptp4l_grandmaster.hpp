@@ -33,8 +33,9 @@ namespace statusbar::avb_entity {
 [[nodiscard]] auto ptp4l_report_settled(ptpclient::PtpManagementState const& state) noexcept -> bool;
 
 /// The gPTP state an entity reports for ptp4l's @p state in @p domain: the grandmaster ptp4l_names_grandmaster()
-/// gives, its own when ptp4l follows none, and its PATH_TRACE_LIST when that starts at the grandmaster, else the
-/// grandmaster alone; no grandmaster otherwise. For a host's nanoavb::SuppliedGptpState.
+/// gives, its own when ptp4l follows none, and its PATH_TRACE_LIST when that starts at the grandmaster, the last one
+/// while a new grandmaster's is awaited, else the grandmaster alone; no grandmaster otherwise. For a host's
+/// nanoavb::SuppliedGptpState.
 [[nodiscard]] auto gptp_state_for_ptp4l(ptpclient::PtpManagementState const& state, uint8_t domain) -> nanoavb::GptpState;
 
 /// The grandmaster an entity reports for ptp4l's @p state in @p domain (IEEE 1722.1-2021 6.2.2.16:

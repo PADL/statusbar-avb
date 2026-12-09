@@ -30,16 +30,28 @@ void describe(nanoavb::FollowedGrandmaster& followed, ptpclient::ParentDataSet c
     followed.clock_quality.offset_scaled_log_variance = parent.grandmaster_offset_scaled_log_variance;
 }
 
-/// @p trace when it starts at @p grandmaster (as much as an AS path holds), else @p grandmaster alone.
-auto path_trace_to(ieee::Eui64 const& grandmaster, std::optional<ptpclient::PathTraceList> const& trace) -> nanoavb::AsPath
+/// @p trace as an AS path, as much as one holds.
+auto as_path_for_trace(ptpclient::PathTraceList const& trace) -> nanoavb::AsPath
 {
     nanoavb::AsPath path{};
-    if (!trace.has_value() || trace->path.empty() || trace->path.front() != grandmaster) {
-        path.push_back(grandmaster);
-        return path;
+    auto const kept = std::min(trace.path.size(), nanoavb::AsPath::capacity());
+    path.insert(path.end(), trace.path.begin(), trace.path.begin() + static_cast<std::ptrdiff_t>(kept));
+    return path;
+}
+
+/// The path to @p grandmaster in ptp4l's @p state: its PATH_TRACE_LIST when that starts at it, the last one held while
+/// the new one's is awaited (one change of the path per grandmaster), else @p grandmaster alone.
+auto path_trace_from_grandmaster(ieee::Eui64 const& grandmaster, PtpManagementState const& state) -> nanoavb::AsPath
+{
+    auto const& trace = state.path_trace;
+    bool const named = trace.has_value() && !trace->path.empty() && trace->path.front() == grandmaster;
+    if (named || (state.path_trace_awaited && trace.has_value())) {
+        return as_path_for_trace(*trace);
     }
-    auto const kept = std::min(trace->path.size(), nanoavb::AsPath::capacity());
-    path.insert(path.end(), trace->path.begin(), trace->path.begin() + static_cast<std::ptrdiff_t>(kept));
+    nanoavb::AsPath path{};
+    if (!state.path_trace_awaited) {
+        path.push_back(grandmaster);
+    }
     return path;
 }
 
@@ -81,7 +93,7 @@ auto gptp_state_for_ptp4l(PtpManagementState const& state, uint8_t const domain)
         .grandmaster = gptp::ClockIdentity{grandmaster},
         .own_grandmaster = state.status == PtpManagementStatus::no_grandmaster,
         .domain_number = domain,
-        .path_trace = path_trace_to(grandmaster, state.path_trace)};
+        .path_trace = path_trace_from_grandmaster(grandmaster, state)};
 }
 
 auto followed_grandmaster(PtpManagementState const& state, uint8_t const domain) noexcept -> nanoavb::FollowedGrandmaster
