@@ -513,11 +513,15 @@ until the stack names one. The
 stack says which clock is its own (`own_grandmaster`): a boundary clock's
 identity need not be the AVB NIC's. A proxy entity's AVB info mirror reports
 the mirrored device's grandmaster. A host feeding the source
-from ptp4l builds each state with `gptp_state_for_ptp4l` (the grandmaster
-ptp4l follows, or its own clock only while a port of it is MASTER and it may
-be grandmaster; its PATH_TRACE_LIST as the path) and supplies only reports
-`ptp4l_report_settled` accepts, keeping its last state while ptp4l is
-unreachable or has answered PARENT_DATA_SET before any PORT_DATA_SET.
+from ptp4l builds each state with `gptp_state_for_ptp4l` for the port its
+client follows, the interface's own (`port_interface`): the grandmaster ptp4l
+follows while that port carries its time (SLAVE, UNCALIBRATED, MASTER,
+PRE_MASTER, PASSIVE), or its own clock only while that port is MASTER and it
+may be grandmaster; none while it LISTENs or is FAULTY, whatever ptp4l's other
+ports do, and none from a ptp4l without that port; its PATH_TRACE_LIST as the
+path. It supplies only reports `ptp4l_report_settled` accepts, keeping its last
+state while ptp4l is unreachable or has not yet told every port's state
+(DEFAULT_DATA_SET's numberPorts), as after each fetch.
 `gptp_grandmaster_source = "ptp4l"` still
 keeps the tap: it follows the grandmaster ptp4l names by the same rule
 (`ptp4l_names_grandmaster`, `GrandmasterSource::followed`) and the path from that grandmaster's Announces.

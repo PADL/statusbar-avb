@@ -20,7 +20,9 @@ namespace statusbar::avb_entity {
 
 /// Whether @p state names a grandmaster in force: ptp4l follows another clock, or it is the
 /// grandmaster itself with a port in MASTER. Its own clock while no port is MASTER (listening,
-/// after a link change or at start) is none, as is everything while ptp4l is unreachable.
+/// after a link change or at start) is none, as is everything while ptp4l is unreachable. With a
+/// followed port (PtpManagementConfig::port_interface) that port alone decides, for its own link:
+/// MASTER for its own clock; SLAVE, UNCALIBRATED, MASTER, PRE_MASTER or PASSIVE for another.
 [[nodiscard]] auto ptp4l_has_grandmaster(ptpclient::PtpManagementState const& state) noexcept -> bool;
 
 /// Whether ptp4l's @p state names a grandmaster an entity reports: another clock it follows, or its own while it
@@ -28,12 +30,13 @@ namespace statusbar::avb_entity {
 /// Clauses 8.6.2.1, 8.6.2.2; a clientOnly ptp4l keeps clockClass 255).
 [[nodiscard]] auto ptp4l_names_grandmaster(ptpclient::PtpManagementState const& state) noexcept -> bool;
 
-/// Whether ptp4l's @p state says what it has chosen: it answers, and one naming its own clock has said its ports'
-/// states too. Not settled (unreachable, or a PARENT_DATA_SET before any PORT_DATA_SET), a host keeps what it had.
+/// Whether ptp4l's @p state says what it has chosen: it answers, and has said every one of its ports' states
+/// (DEFAULT_DATA_SET's numberPorts). Not settled (unreachable, or a fetch whose PORT_DATA_SETs are still
+/// arriving one by one), a host keeps what it had.
 [[nodiscard]] auto ptp4l_report_settled(ptpclient::PtpManagementState const& state) noexcept -> bool;
 
-/// The gPTP state an entity reports for ptp4l's @p state in @p domain: the grandmaster ptp4l_names_grandmaster()
-/// gives, its own when ptp4l follows none, and its PATH_TRACE_LIST when that starts at the grandmaster, the last one
+/// The gPTP state an AVB interface reports for ptp4l's @p state in @p domain, on the port the client follows
+/// (none while ptp4l has no such port): the grandmaster ptp4l_names_grandmaster() gives, its own when ptp4l follows none, and its PATH_TRACE_LIST when that starts at the grandmaster, the last one
 /// while a new grandmaster's is awaited, else the grandmaster alone; no grandmaster otherwise. For a host's
 /// nanoavb::SuppliedGptpState.
 [[nodiscard]] auto gptp_state_for_ptp4l(ptpclient::PtpManagementState const& state, uint8_t domain) -> nanoavb::GptpState;

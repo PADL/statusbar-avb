@@ -46,6 +46,26 @@ auto ptp4l(PtpManagementStatus const status, ieee::Eui64 const& gm, PortState co
     return state;
 }
 
+/// ptp4l() with @p ports ports, its port @p number in @p port followed (PtpManagementConfig::port_interface), every
+/// other port LISTENING, all of them told.
+auto followed(
+    PtpManagementStatus const status,
+    ieee::Eui64 const& gm,
+    PortState const port,
+    uint16_t const number = 1,
+    uint16_t const ports = 1) -> PtpManagementState
+{
+    auto state = ptp4l(status, gm, PortState::listening);
+    state.default_data_set = ptpclient::DefaultDataSet{.number_ports = ports, .clock_identity = kOwnClock};
+    for (uint16_t i = 0; i < ports; ++i) {
+        state.port_states.at(i) = PortState::listening;
+    }
+    state.port_states.at(number - 1U) = port;
+    state.port = gptp::SourcePortIdentity{gptp::ClockIdentity{kOwnClock}, number};
+    state.port_state = port;
+    return state;
+}
+
 }  // namespace
 
 TEST(ptp4l_grandmaster, following_another_clock_names_it_with_its_priorities_and_steps)
@@ -118,6 +138,9 @@ TEST(ptp4l_grandmaster, a_ptp4l_that_may_not_be_grandmaster_names_none_in_either
         EXPECT_FALSE(ptp4l_names_grandmaster(state));
         EXPECT_FALSE(followed_grandmaster(state, 0).identity.is_set());
         EXPECT_FALSE(gptp_state_for_ptp4l(state, 0).grandmaster.is_set());
+        auto with_port = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master);
+        (field == 0 ? with_port.parent->grandmaster_priority1 : with_port.parent->grandmaster_clock_class) = 255;
+        EXPECT_FALSE(gptp_state_for_ptp4l(with_port, 0).grandmaster.is_set());
     }
 }
 
@@ -125,7 +148,7 @@ TEST(ptp4l_grandmaster, a_ptp4l_that_may_not_be_grandmaster_names_none_in_either
 // grandmaster; a list that does not start at that grandmaster (an older one) gives the grandmaster alone.
 TEST(ptp4l_grandmaster, the_supplied_state_is_the_grandmaster_with_its_path_trace)
 {
-    auto state = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::slave);
     state.path_trace = ptpclient::PathTraceList{};
     state.path_trace->path.push_back(kSwitch);
     state.path_trace->path.push_back(kOwnClock);
@@ -139,10 +162,10 @@ TEST(ptp4l_grandmaster, the_supplied_state_is_the_grandmaster_with_its_path_trac
     EXPECT_EQ(gptp.path_trace.size(), size_t{1});
     EXPECT_TRUE(gptp.path_trace.front() == kSwitch);
 
-    auto const master = gptp_state_for_ptp4l(ptp4l(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master), 0);
+    auto const master = gptp_state_for_ptp4l(followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master), 0);
     EXPECT_TRUE(master.grandmaster == gptp::ClockIdentity{kOwnClock});
     EXPECT_TRUE(master.own_grandmaster);
-    auto const listening = gptp_state_for_ptp4l(ptp4l(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::listening), 0);
+    auto const listening = gptp_state_for_ptp4l(followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::listening), 0);
     EXPECT_FALSE(listening.grandmaster.is_set());
     EXPECT_TRUE(listening.path_trace.empty());
 }
@@ -151,7 +174,7 @@ TEST(ptp4l_grandmaster, the_supplied_state_is_the_grandmaster_with_its_path_trac
 // when the new one's comes; with none held, none. Once the wait is over (a refusal) the grandmaster alone.
 TEST(ptp4l_grandmaster, a_new_grandmasters_path_holds_the_last_one_until_it_comes)
 {
-    auto state = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::slave);
     state.path_trace = ptpclient::PathTraceList{};
     state.path_trace->path.push_back(kOwnClock);  // the last grandmaster's path
     state.path_trace->path.push_back(kSwitch);
@@ -166,19 +189,50 @@ TEST(ptp4l_grandmaster, a_new_grandmasters_path_holds_the_last_one_until_it_come
     EXPECT_EQ(gptp_state_for_ptp4l(state, 0).path_trace.size(), size_t{1});
 }
 
-// A report says what ptp4l has chosen once it answers and, naming its own clock, has said its ports' states; an
-// unreachable ptp4l or a PARENT_DATA_SET before any PORT_DATA_SET says nothing yet.
-TEST(ptp4l_grandmaster, a_report_is_settled_once_ptp4l_has_said_its_choice)
+// A report says what ptp4l has chosen once it answers and has said every port's state (DEFAULT_DATA_SET's
+// numberPorts): after a fetch the PORT_DATA_SETs come one by one, and a first port alone says nothing yet, whether
+// ptp4l follows another clock or its own; an unreachable ptp4l, or one whose port count is unknown, neither.
+TEST(ptp4l_grandmaster, a_report_is_settled_once_every_port_has_a_state)
 {
     EXPECT_FALSE(ptp4l_report_settled(PtpManagementState{}));
-    EXPECT_FALSE(ptp4l_report_settled(ptp4l(PtpManagementStatus::unreachable, kSwitch, PortState::slave)));
-    auto parent_first = ptp4l(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master);
-    parent_first.port_states = {};
-    EXPECT_FALSE(ptp4l_report_settled(parent_first));
-    EXPECT_TRUE(ptp4l_report_settled(ptp4l(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::listening)));
-    auto following = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);
-    following.port_states = {};
-    EXPECT_TRUE(ptp4l_report_settled(following));
+    EXPECT_FALSE(ptp4l_report_settled(followed(PtpManagementStatus::unreachable, kSwitch, PortState::slave)));
+    for (auto const status : {PtpManagementStatus::no_grandmaster, PtpManagementStatus::locked}) {
+        auto state = followed(status, status == PtpManagementStatus::locked ? kSwitch : kOwnClock, PortState::master, 2, 2);
+        EXPECT_TRUE(ptp4l_report_settled(state));
+        auto const second = state.port_states[1];
+        state.port_states = {};
+        EXPECT_FALSE(ptp4l_report_settled(state));  // a fetch: the parent before any port
+        state.port_states[0] = PortState::faulty;
+        EXPECT_FALSE(ptp4l_report_settled(state));  // the first port alone
+        state.port_states[1] = second;
+        EXPECT_TRUE(ptp4l_report_settled(state));
+        state.default_data_set.reset();
+        EXPECT_FALSE(ptp4l_report_settled(state));
+    }
+}
+
+// With a followed port (the AVB port) that port alone decides for its link: ptp4l's own clock while another port is
+// MASTER and it LISTENING is no grandmaster there, nor is a grandmaster followed on another port while it is FAULTY;
+// one it relays (MASTER) is. A ptp4l with no such port gives an AVB interface no state.
+TEST(ptp4l_grandmaster, the_followed_port_alone_decides_for_its_link)
+{
+    auto own = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::listening, 2, 2);
+    own.port_states[0] = PortState::master;  // the other port
+    EXPECT_FALSE(ptp4l_has_grandmaster(own));
+    EXPECT_FALSE(gptp_state_for_ptp4l(own, 0).grandmaster.is_set());
+    own.port_state = PortState::master;
+    own.port_states[1] = PortState::master;
+    EXPECT_TRUE(gptp_state_for_ptp4l(own, 0).own_grandmaster);
+
+    auto relayed = followed(PtpManagementStatus::locked, kSwitch, PortState::faulty, 2, 2);
+    relayed.port_states[0] = PortState::slave;  // the grandmaster is reached through the other port
+    EXPECT_FALSE(ptp4l_has_grandmaster(relayed));
+    relayed.port_state = PortState::master;
+    EXPECT_TRUE(gptp_state_for_ptp4l(relayed, 0).grandmaster == gptp::ClockIdentity{kSwitch});
+
+    auto no_such_port = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);
+    EXPECT_TRUE(ptp4l_has_grandmaster(no_such_port));  // with none followed, any port
+    EXPECT_FALSE(gptp_state_for_ptp4l(no_such_port, 0).grandmaster.is_set());
 }
 
 // IEEE 1722.1-2021 7.4.40.2, GET_AVB_INFO: propagation_delay and AS_CAPABLE are the port's, as ptp4l tells them.
