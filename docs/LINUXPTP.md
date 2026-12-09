@@ -143,9 +143,11 @@ refusal is not reported in `state().refused`).
 A client given `path_trace_period_ns` also asks for PATH_TRACE_LIST (managementId
 0x2015, IEEE 802.1AS-2020 Clause 14.6) once a period and at each
 PARENT_DATA_SET: `state().path_trace` is its pathSequence, grandmaster first,
-ptp4l's own clock last, dropped with a new grandmaster until its own comes. A
-ptp4l that refuses it is not asked again until it is found again
-(`state().path_trace_refused`). The default period, 0, asks nothing.
+ptp4l's own clock last. A new grandmaster's is asked for at once and the last
+one's is held until it comes (`state().path_trace_awaited`), so a host sees the
+path change once per grandmaster. A ptp4l that refuses it is not asked again
+until it is found again (`state().path_trace_refused`), and the held path is
+then dropped. The default period, 0, asks nothing.
 
 The subscription lasts `subscription_duration_s` (6 s by default; 65535 would
 never expire and is refused) and is renewed three times per duration, as phc2sys

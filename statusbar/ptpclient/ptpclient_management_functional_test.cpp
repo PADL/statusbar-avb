@@ -975,6 +975,44 @@ TEST(ptp_management, a_restarted_ptp4l_keeps_nothing_of_the_old_instance)
     std::filesystem::remove_all(dir);
 }
 
+// A new grandmaster's path is asked for at once, and the last one's is held until it comes (path_trace_awaited): a
+// host sees the path change once per grandmaster, not to nothing and then to the new one.
+TEST(ptp_management, a_new_grandmaster_holds_the_last_path_until_its_own_comes)
+{
+    auto const dir = socket_dir("path-held");
+    Ptp4l ptp4l{dir};
+    std::vector<PtpManagementState> seen;
+    auto client = PtpManagementClient::create(
+        PtpManagementConfig{.uds_address = ptp4l.path, .subscription_duration_s = 60, .path_trace_period_ns = SECOND},
+        [&](PtpManagementState const& state) { seen.push_back(state); });
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    c.handle(PARENT_RESPONSE, 0);
+    EXPECT_TRUE(c.state().path_trace_awaited);  // the first grandmaster's, none held
+    std::vector<uint8_t> const first{
+        0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, 0x00, 0x1B, 0x21, 0xFF, 0xFE, 0xAA, 0xBB, 0xCC};
+    c.handle(response(management_id::path_trace_list, first), 10);
+    EXPECT_FALSE(c.state().path_trace_awaited);
+    (void)ptp4l.drain();
+
+    auto const other = ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL);
+    c.handle(response(management_id::parent_data_set, parent_data(other)), 20);  // a new grandmaster, notified
+    EXPECT_TRUE(seen.back().grandmaster == other);
+    EXPECT_TRUE(seen.back().path_trace_awaited);
+    EXPECT_TRUE(seen.back().path_trace.has_value() && seen.back().path_trace->path.front() == GM);  // the last one's
+    EXPECT_EQ(count(ptp4l.drain(), management_id::path_trace_list, ManagementAction::get), 1);
+    std::vector<uint8_t> second = first;
+    std::ranges::copy(std::array<uint8_t, 8>{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55}, second.begin());
+    c.handle(response(management_id::path_trace_list, second), 30);
+    EXPECT_FALSE(seen.back().path_trace_awaited);
+    EXPECT_TRUE(seen.back().path_trace.has_value() && seen.back().path_trace->path.front() == other);
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
 // Not asked for (the default), PATH_TRACE_LIST is never fetched.
 TEST(ptp_management, the_path_trace_is_not_asked_for_by_default)
 {

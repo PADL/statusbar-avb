@@ -523,7 +523,10 @@ void PtpManagementClient::apply(ManagementMessage const& message, int64_t const 
         // A refused subscription (the read-only socket) leaves `subscribed` false: then everything is polled.
         bool const ours = message.management_id == management_id::grandmaster_settings_np;
         state_.refused = ours ? message.error : state_.refused;
-        state_.path_trace_refused = state_.path_trace_refused || message.management_id == management_id::path_trace_list;
+        bool const trace = message.management_id == management_id::path_trace_list;
+        state_.path_trace_refused = state_.path_trace_refused || trace;
+        state_.path_trace = trace && state_.path_trace_awaited ? std::nullopt : state_.path_trace;  // the last one's
+        state_.path_trace_awaited = state_.path_trace_awaited && !trace;
     } else if (auto const* defaults = std::get_if<DefaultDataSet>(&message.data)) {
         state_.default_data_set = *defaults;
     } else if (auto const* parent = std::get_if<ParentDataSet>(&message.data)) {
@@ -548,22 +551,40 @@ void PtpManagementClient::apply(ManagementMessage const& message, int64_t const 
         apply_subscription(*subscription, now_ns);
     } else if (auto const* trace = std::get_if<PathTraceList>(&message.data)) {
         state_.path_trace = *trace;
+        state_.path_trace_awaited = false;
     }
 }
 
 void PtpManagementClient::apply_parent(ParentDataSet const& parent, gptp::ClockIdentity const& sender)
 {
-    // A new parent (a notification): what ptp4l pushes nothing for may have changed with it.
-    if (state_.parent && state_.parent->grandmaster_identity.get() != parent.grandmaster_identity.get()) {
-        std::array<uint16_t, 2> const ids{management_id::current_data_set, management_id::time_properties_data_set};
-        send_gets(ids);
-        state_.path_trace.reset();  // the last grandmaster's
+    if (!state_.grandmaster || *state_.grandmaster != parent.grandmaster_identity) {
+        follow_new_grandmaster();
     }
     ask_path_trace();
     state_.parent = parent;
     state_.grandmaster = parent.grandmaster_identity;
     bool const self = parent.grandmaster_identity.get() == sender.get();
     state_.status = self ? PtpManagementStatus::no_grandmaster : PtpManagementStatus::locked;
+}
+
+void PtpManagementClient::follow_new_grandmaster()
+{
+    // A new parent (a notification): what ptp4l pushes nothing for may have changed with it.
+    if (state_.parent) {
+        std::array<uint16_t, 2> const ids{management_id::current_data_set, management_id::time_properties_data_set};
+        send_gets(ids);
+    }
+    await_path_trace();
+}
+
+void PtpManagementClient::await_path_trace()
+{
+    // One change of the path per grandmaster: the last one's is held until the new one's comes, not dropped first.
+    bool const asked = config_.path_trace_period_ns > 0 && !state_.path_trace_refused;
+    state_.path_trace_awaited = asked;
+    if (!asked) {
+        state_.path_trace.reset();
+    }
 }
 
 void PtpManagementClient::apply_port_data_set(PortDataSet const& port_data)
@@ -650,11 +671,12 @@ void PtpManagementClient::publish_if_changed()
         state_.delay_mechanism == reported_delay_mechanism_ && state_.grandmaster_settings == reported_settings_ &&
         state_.refused == reported_refused_ && state_.subscribed == reported_subscribed_ &&
         state_.time_properties == reported_time_properties_ && state_.path_trace == reported_path_trace_ &&
-        state_.path_trace_refused == reported_path_trace_refused_) {
+        state_.path_trace_refused == reported_path_trace_refused_ && state_.path_trace_awaited == reported_path_trace_awaited_) {
         return;
     }
     reported_path_trace_ = state_.path_trace;
     reported_path_trace_refused_ = state_.path_trace_refused;
+    reported_path_trace_awaited_ = state_.path_trace_awaited;
     reported_settings_ = state_.grandmaster_settings;
     reported_time_properties_ = state_.time_properties;
     reported_refused_ = state_.refused;

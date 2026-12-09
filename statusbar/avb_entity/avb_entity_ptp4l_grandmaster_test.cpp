@@ -147,6 +147,25 @@ TEST(ptp4l_grandmaster, the_supplied_state_is_the_grandmaster_with_its_path_trac
     EXPECT_TRUE(listening.path_trace.empty());
 }
 
+// While a new grandmaster's PATH_TRACE_LIST is awaited the last path stands, so the path changes once per grandmaster,
+// when the new one's comes; with none held, none. Once the wait is over (a refusal) the grandmaster alone.
+TEST(ptp4l_grandmaster, a_new_grandmasters_path_holds_the_last_one_until_it_comes)
+{
+    auto state = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);
+    state.path_trace = ptpclient::PathTraceList{};
+    state.path_trace->path.push_back(kOwnClock);  // the last grandmaster's path
+    state.path_trace->path.push_back(kSwitch);
+    state.path_trace_awaited = true;
+    auto const held = gptp_state_for_ptp4l(state, 0);
+    EXPECT_TRUE(held.grandmaster == gptp::ClockIdentity{kSwitch});
+    EXPECT_EQ(held.path_trace.size(), size_t{2});
+    EXPECT_TRUE(held.path_trace.front() == kOwnClock);
+    state.path_trace.reset();
+    EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).path_trace.empty());
+    state.path_trace_awaited = false;
+    EXPECT_EQ(gptp_state_for_ptp4l(state, 0).path_trace.size(), size_t{1});
+}
+
 // A report says what ptp4l has chosen once it answers and, naming its own clock, has said its ports' states; an
 // unreachable ptp4l or a PARENT_DATA_SET before any PORT_DATA_SET says nothing yet.
 TEST(ptp4l_grandmaster, a_report_is_settled_once_ptp4l_has_said_its_choice)
