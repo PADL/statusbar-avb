@@ -1181,7 +1181,11 @@ void NanoAvbNetHandlers::add_to_reactor(net::MessageReactor& reactor)
     msrp_ptr_ = place_handler(
         reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp(avb_interface_)), unopened_msrp_, msrp_valid_);
     atdecc_ptr_ = place_atdecc_handler(reactor);
-    gptp_ptr_ = place_handler(reactor, std::make_unique<GptpAnnounceHandler>(interface_name_), unopened_gptp_, gptp_valid_);
+    gptp_ptr_ = place_handler(
+        reactor,
+        announce_tap_ ? std::make_unique<GptpAnnounceHandler>(interface_name_) : std::make_unique<GptpAnnounceHandler>(),
+        unopened_gptp_,
+        gptp_valid_);
 }
 
 auto NanoAvbNetHandlers::place_atdecc_handler(net::MessageReactor& reactor) -> AtdeccNetHandler*
@@ -1242,7 +1246,7 @@ void NanoAvbNetHandlers::print_status() const
         ok_or_fail(mvrp_valid_),
         ok_or_fail(msrp_valid_),
         ok_or_fail(atdecc_valid_),
-        ok_or_fail(gptp_valid_));
+        announce_tap_ ? ok_or_fail(gptp_valid_) : logging::static_str("off (supplied)"));
 }
 
 void NanoAvbNetHandlers::print_warnings(std::string_view interface_name) const
@@ -1264,7 +1268,7 @@ void NanoAvbNetHandlers::print_warnings(std::string_view interface_name) const
             logging::embed<24>(local_port_config_.path),
             logging::embed<32>(local_port_error_.message()));
     }
-    if (!gptp_valid_) {
+    if (!gptp_valid_ && announce_tap_) {
         log.warning("Warning: Could not open gPTP socket on {}", name);
     }
 }
