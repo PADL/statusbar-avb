@@ -470,18 +470,15 @@ void AvbEntityHost::refresh_avb_info(uint16_t const i)
 
 auto AvbEntityHost::avb_info_owed(uint16_t const i, NotifiedAvbInfo const& now) const -> bool
 {
-    bool const adp_differs =
-        i == 0 && components_.adp_advertiser.adpdu().gptp_grandmaster_id != tsn::ClockIdentity{now.info.gptp_grandmaster_id};
+    bool const adp_differs = components_.adp(i).adpdu().gptp_grandmaster_id != tsn::ClockIdentity{now.info.gptp_grandmaster_id};
     return adp_differs || avb_info_changed(notified_avb_info_.at(i), now);
 }
 
 void AvbEntityHost::send_avb_info(uint16_t const i, nanoavb::AvbInfo const& info)
 {
-    if (i == 0) {
-        report_grandmaster(info.gptp_grandmaster_id);  // ADP names the grandmaster GET_AVB_INFO does
-        return;
-    }
-    (void)components_.aem_handler.notify_avb_info_changed(i);
+    // Each interface's ADP names the grandmaster and domain its GET_AVB_INFO does (IEEE 1722.1-2021 Clause 6.2.2.16).
+    auto const domain = i == 0 ? reported_domain() : info.gptp_domain_number;
+    report_gptp_info(i, tsn::ClockIdentity{info.gptp_grandmaster_id}, domain);
 }
 
 void AvbEntityHost::mirror_avb_info_from(
@@ -581,7 +578,7 @@ void AvbEntityHost::on_mirror_update(
                 follow_parent_grandmaster(info->gptp_grandmaster_id, false);  // the mirrored device's parent data set
             }
             // ADP and the unsolicited GET_AVB_INFO (IEEE 1722.1 7.5.2) carry the mirrored grandmaster.
-            report_gptp_info(tsn::ClockIdentity{info->gptp_grandmaster_id}, info->gptp_domain_number);
+            report_gptp_info(0, tsn::ClockIdentity{info->gptp_grandmaster_id}, info->gptp_domain_number);
             return;
         }
         (void)components_.aem_handler.notify_avb_info_changed(index);  // IEEE 1722.1 7.5.2
@@ -1005,11 +1002,6 @@ auto AvbEntityHost::interface_zero(atdecc::aem::DescriptorAvbInterface& desc) co
     return handler_ != nullptr && handler_->on_get_avb_interface(id, desc);
 }
 
-void AvbEntityHost::report_grandmaster(ieee::Eui64 const& grandmaster)
-{
-    report_gptp_info(tsn::ClockIdentity{grandmaster}, reported_domain());
-}
-
 auto AvbEntityHost::reported_domain() const -> uint8_t
 {
     if (auto const* const source = gptp_state_sources_.at(0); source != nullptr) {
@@ -1020,15 +1012,15 @@ auto AvbEntityHost::reported_domain() const -> uint8_t
     return announce != nullptr ? announce->header.domain_number.get() : components_.adp_advertiser.adpdu().gptp_domain_number.get();
 }
 
-void AvbEntityHost::report_gptp_info(tsn::ClockIdentity const& grandmaster, uint8_t const domain)
+void AvbEntityHost::report_gptp_info(uint16_t const i, tsn::ClockIdentity const& grandmaster, uint8_t const domain)
 {
     // ADP changes only with the grandmaster or the domain: another ENTITY_AVAILABLE restarts TMR_DELAY.
-    auto const& adpdu = components_.adp_advertiser.adpdu();
+    auto const& adpdu = components_.adp(i).adpdu();
     if (adpdu.gptp_grandmaster_id == grandmaster && adpdu.gptp_domain_number.get() == domain) {
-        (void)components_.aem_handler.notify_avb_info_changed(0);
+        (void)components_.aem_handler.notify_avb_info_changed(i);
         return;
     }
-    nanoavb::report_grandmaster(components_, grandmaster, domain);
+    nanoavb::report_grandmaster(components_, grandmaster, domain, i);
 }
 
 auto AvbEntityHost::grandmaster_capable() const -> bool
