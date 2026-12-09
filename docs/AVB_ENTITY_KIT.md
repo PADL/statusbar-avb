@@ -511,7 +511,15 @@ GPTP_GM_CHANGED): the first call for it drops the grandmaster the tap had in
 force, so the stack's first report is no change, and no grandmaster is in force
 until the stack names one. The
 stack says which clock is its own (`own_grandmaster`): a boundary clock's
-identity need not be the AVB NIC's. A proxy entity's AVB info mirror reports
+identity need not be the AVB NIC's. It also names this system's PTP Instance
+(`clock_identity`): one clockIdentity for all of its ports (IEEE 802.1AS-2020
+Clauses 8.5.2.2, 10.2.4.22), so a stack over several NICs names the one it
+derived from its first, and the AVB_INTERFACE descriptor's clock_identity
+reports it (`gptp_state_for_ptp4l` gives ptp4l's DEFAULT_DATA_SET
+clockIdentity). A supplied path is complete, as the stack gives it (ptp4l's
+PATH_TRACE_LIST ends with its own clock), and the kit appends nothing; only
+the Announce tap's path trace gets the interface's clock appended for
+GET_AS_PATH. A proxy entity's AVB info mirror reports
 the mirrored device's grandmaster. A host feeding the source
 from ptp4l builds each state with `gptp_state_for_ptp4l` for the port its
 client follows, the interface's own (`port_interface`): the grandmaster ptp4l
@@ -519,7 +527,10 @@ follows while that port carries its time (SLAVE, UNCALIBRATED, MASTER,
 PRE_MASTER, PASSIVE), or its own clock only while that port is MASTER and it
 may be grandmaster; none while it LISTENs or is FAULTY, whatever ptp4l's other
 ports do, and none from a ptp4l without that port; its PATH_TRACE_LIST as the
-path. It supplies only reports `ptp4l_report_settled` accepts, keeping its last
+path, or the grandmaster then ptp4l's clock when the list is empty or refused
+(a parent that sends no path trace, such as a PTPv1 grandmaster on another
+port, leaves it empty: IEEE 802.1AS-2020 Clause 10.3.11.2.1 (d)), so the path
+ends at the clock AVB_INTERFACE reports. It supplies only reports `ptp4l_report_settled` accepts, keeping its last
 state while ptp4l is unreachable or has not yet told every port's state
 (DEFAULT_DATA_SET's numberPorts), as after each fetch.
 `gptp_grandmaster_source = "ptp4l"` still
