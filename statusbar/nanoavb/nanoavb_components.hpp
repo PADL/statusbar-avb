@@ -44,6 +44,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -419,6 +420,27 @@ class GptpStateSource
     GptpStateChangedFn on_gptp_state_changed_;
 };
 
+/// A gPTP state its owner supplies from a gPTP stack of the host's (ptp4l's management data sets, or a stack
+/// built into the system); it receives nothing itself.
+class SuppliedGptpState final : public GptpStateSource
+{
+  public:
+    /// The stack's state at @p now_ns, the reactor cycle's instant; the observer is told when it differs from the
+    /// last. Reactor thread.
+    void supply(int64_t const now_ns, GptpState const& state)
+    {
+        auto const before = std::exchange(state_, state);
+        notify_gptp_state_changed(now_ns, before);
+    }
+
+    [[nodiscard]] auto gptp_state() const -> GptpState override { return state_; }
+
+    [[nodiscard]] auto grandmaster() const noexcept -> gptp::ClockIdentity override { return state_.grandmaster; }
+
+  private:
+    GptpState state_{};
+};
+
 //
 // gPTP Announce Handler
 //
@@ -492,6 +514,9 @@ class GptpAnnounceHandler final
     , public GptpStateSource
 {
   public:
+    /// A handler on no interface: no socket, nothing received (NanoAvbNetHandlers::set_announce_tap).
+    GptpAnnounceHandler() = default;
+
     /// @param interface_name The network interface name
     /// @param callbacks Callback interface for grandmaster change notifications
     GptpAnnounceHandler(std::string_view interface_name, GptpAnnounceCallbacks callbacks = {})
@@ -991,6 +1016,12 @@ class NanoAvbNetHandlers
     /// add_to_reactor(). Call before it. An empty path opens none.
     void set_local_port_config(AtdeccLocalPort::Config config) { local_port_config_ = std::move(config); }
 
+    /// Whether add_to_reactor() opens the gPTP Announce socket (the default). Without it gptp_handler() is a
+    /// handler on no interface, for a host whose gPTP stack supplies the state (GptpStateSource). Call before it.
+    void set_announce_tap(bool const open) noexcept { announce_tap_ = open; }
+    /// Whether add_to_reactor() opens the gPTP Announce socket (set_announce_tap).
+    [[nodiscard]] auto announce_tap() const noexcept -> bool { return announce_tap_; }
+
     /// Create handlers, transfer ownership to reactor, and store raw pointers. The ATDECC handler
     /// joins the reactor when its raw socket or the local port opened: a local port alone still reaches it.
     /// @param reactor The message reactor to register handlers with
@@ -1064,6 +1095,7 @@ class NanoAvbNetHandlers
     bool msrp_valid_{false};
     bool atdecc_valid_{false};
     bool gptp_valid_{false};
+    bool announce_tap_{true};
 };
 
 /// Helper to create a byte span from a packed struct.
