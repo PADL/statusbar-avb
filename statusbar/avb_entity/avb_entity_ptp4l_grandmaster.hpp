@@ -23,6 +23,20 @@ namespace statusbar::avb_entity {
 /// after a link change or at start) is none, as is everything while ptp4l is unreachable.
 [[nodiscard]] auto ptp4l_has_grandmaster(ptpclient::PtpManagementState const& state) noexcept -> bool;
 
+/// Whether ptp4l's @p state names a grandmaster an entity reports: another clock it follows, or its own while it
+/// is grandmaster (ptp4l_has_grandmaster) and may be one, priority1 and clockClass below 255 (IEEE 802.1AS-2020
+/// Clauses 8.6.2.1, 8.6.2.2; a clientOnly ptp4l keeps clockClass 255).
+[[nodiscard]] auto ptp4l_names_grandmaster(ptpclient::PtpManagementState const& state) noexcept -> bool;
+
+/// Whether ptp4l's @p state says what it has chosen: it answers, and one naming its own clock has said its ports'
+/// states too. Not settled (unreachable, or a PARENT_DATA_SET before any PORT_DATA_SET), a host keeps what it had.
+[[nodiscard]] auto ptp4l_report_settled(ptpclient::PtpManagementState const& state) noexcept -> bool;
+
+/// The gPTP state an entity reports for ptp4l's @p state in @p domain: the grandmaster ptp4l_names_grandmaster()
+/// gives, its own when ptp4l follows none, and its PATH_TRACE_LIST when that starts at the grandmaster, else the
+/// grandmaster alone; no grandmaster otherwise. For a host's nanoavb::SuppliedGptpState.
+[[nodiscard]] auto gptp_state_for_ptp4l(ptpclient::PtpManagementState const& state, uint8_t domain) -> nanoavb::GptpState;
+
 /// The grandmaster an entity reports for ptp4l's @p state in @p domain (IEEE 1722.1-2021 6.2.2.16:
 /// the primary PTP instance's): the PARENT_DATA_SET's grandmaster, priorities and quality, and
 /// CURRENT_DATA_SET's steps removed, while ptp4l_has_grandmaster(); none (an unset identity) otherwise.
