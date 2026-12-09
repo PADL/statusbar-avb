@@ -716,8 +716,8 @@ void AvbEntityHost::on_link_up(uint16_t const avb_interface, TimePoint const tim
     auto& r = run(avb_interface);
     r.supervisor_ctx.link_up = true;
     r.supervisor.handle_event(r.supervisor_ctx, nanoavb::supervisor_sm::Def::Event::LinkUp, time);
-    refresh_avb_info();
     follow_gptp_lock(avb_interface, time);  // a state source's grandmaster named before this Link Up
+    refresh_avb_info(avb_interface);
 }
 
 void AvbEntityHost::on_link_down(uint16_t const avb_interface, TimePoint const time)
@@ -726,7 +726,7 @@ void AvbEntityHost::on_link_down(uint16_t const avb_interface, TimePoint const t
     r.supervisor_ctx.link_up = false;
     r.adp_owed = false;  // the next Link Up asks again
     r.supervisor.handle_event(r.supervisor_ctx, nanoavb::supervisor_sm::Def::Event::LinkDown, time);
-    refresh_avb_info();
+    refresh_avb_info(avb_interface);
 }
 
 void AvbEntityHost::restart_srp(uint16_t const i, TimePoint const time)
@@ -890,14 +890,15 @@ void AvbEntityHost::follow_gptp_state(uint16_t const i, int64_t const now_ns, na
     if (!std::ranges::equal(state.path_trace, before.path_trace)) {
         (void)components_.aem_handler.notify_as_path_changed(i);  // IEEE 1722.1-2021 Clause 7.4.41
     }
+    // The lock first: one GET_AVB_INFO carries the grandmaster with the AS_CAPABLE the lock brings.
     follow_gptp_lock(i, TimePoint{std::chrono::nanoseconds{now_ns}});
+    refresh_avb_info(i);
 }
 
 void AvbEntityHost::follow_source_grandmaster(uint16_t const i, nanoavb::GptpState const& state, nanoavb::GptpState const& before)
 {
-    // Interface 0's grandmaster is the entity's (ADP, AVTP tu, GPTP_GM_CHANGED); a further one's is its GET_AVB_INFO's.
+    // Interface 0's grandmaster is the entity's (AVTP tu, GPTP_GM_CHANGED); a further one's is its GET_AVB_INFO's.
     if (i != 0) {
-        refresh_avb_info(i);
         return;
     }
     if (state.grandmaster.is_set()) {
@@ -919,14 +920,12 @@ void AvbEntityHost::follow_parent_grandmaster(ieee::Eui64 const& grandmaster, bo
     auto const transition = parent_transition(grandmaster, own);
     record_parent_report(false, own);
     notify_grandmaster_in_force(grandmaster);
-    refresh_avb_info();
     notify_grandmaster_transition(transition);
 }
 
 void AvbEntityHost::lose_parent_grandmaster()
 {
-    record_parent_report(true, false);  // the one in force stays, for the next comparison
-    refresh_avb_info();
+    record_parent_report(true, false);                           // the one in force stays, for the next comparison
     notify_grandmaster_transition(GrandmasterTransition::lost);  // uncertain until one is named
 }
 
@@ -1143,11 +1142,11 @@ void AvbEntityHost::wire_gptp_callbacks(uint16_t const i)
     callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     callbacks.start_servo = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     callbacks.report_locked = [this, i](auto& /*ctx*/, TimePoint time) -> void {
-        refresh_avb_info();  // asCapable follows the gPTP lock
+        refresh_avb_info(i);  // asCapable follows the gPTP lock
         run(i).supervisor.handle_event(run(i).supervisor_ctx, nanoavb::supervisor_sm::Def::Event::GptpLocked, time);
     };
     callbacks.report_unlocked = [this, i](auto& /*ctx*/, TimePoint time) -> void {
-        refresh_avb_info();  // asCapable follows the gPTP lock
+        refresh_avb_info(i);  // asCapable follows the gPTP lock
         run(i).supervisor.handle_event(run(i).supervisor_ctx, nanoavb::supervisor_sm::Def::Event::GptpLost, time);
     };
 }
