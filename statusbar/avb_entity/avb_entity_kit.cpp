@@ -2336,8 +2336,8 @@ auto AvbEntityKit::media_clock_locked() const -> bool
         auto const input = followed_input();
         return input_locked(input) || (input.has_value() && input_locked(redundant_peer_of(DESCRIPTOR_STREAM_INPUT, *input)));
     }
-    auto const* const handlers = host_.net_handlers();
-    return handlers != nullptr && handlers->gptp_handler().has_grandmaster();
+    auto const* const source = host_.gptp_source(0);
+    return source != nullptr && source->grandmaster().is_set();
 }
 
 auto AvbEntityKit::input_locked(std::optional<uint16_t> const input) const -> bool
