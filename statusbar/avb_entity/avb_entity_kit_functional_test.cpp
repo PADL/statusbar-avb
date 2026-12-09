@@ -8066,6 +8066,8 @@ TEST(avb_entity_kit_two_interfaces, a_supplied_gptp_state_on_interface_1_beside_
     KitUnderTest kit{two_avb_interface_config(), std::nullopt, second_stream_on_interface_1};
     EXPECT_TRUE(kit->host().use_gptp_state_source(1, network_b).has_value());
     EXPECT_FALSE(kit->host().use_gptp_state_source(nanoavb::MAX_AVB_INTERFACES, network_b).has_value());
+    auto const twice = kit->host().use_gptp_state_source(0, network_b);  // one source, one interface
+    EXPECT_TRUE(!twice.has_value() && twice.error() == std::errc::device_or_resource_busy);
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     EXPECT_TRUE(kit->host().net_handlers(0)->announce_tap());
     EXPECT_FALSE(kit->host().net_handlers(1)->announce_tap());
