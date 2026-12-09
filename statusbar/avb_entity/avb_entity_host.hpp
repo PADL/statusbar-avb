@@ -475,9 +475,10 @@ class AvbEntityHost
     /// AS_CAPABLE (IEEE 1722.1-2021 Clause 7.4.40.2) follows it, not the entity's gPTP lock; nullopt
     /// returns to the entity's own state. Never while the link is down. Reactor thread.
     void notify_port_as_capable(std::optional<bool> as_capable);
-    /// Notify GET_AVB_INFO of interface 0 asynchronously (Milan v1.2 Table 5.22) when a listed field
-    /// differs from the last one sent, ADP's grandmaster with it; e.g. after the SR class Domain moved.
-    void refresh_avb_info();
+    /// Notify GET_AVB_INFO of interface @p i asynchronously (Milan v1.3 Table 5.20) when a listed field differs
+    /// from the last notification's (the delay by LINK_DELAY_NOTIFY_NS), interface 0's with ADP's grandmaster;
+    /// e.g. after the SR class Domain moved.
+    void refresh_avb_info(uint16_t i = 0);
 
     /// Whether this end declares @p vlan_id over MVRP.
     [[nodiscard]] auto mvrp_declares(uint16_t const vlan_id) const noexcept -> bool
@@ -558,9 +559,13 @@ class AvbEntityHost
     [[nodiscard]] auto wants_ptp4l_port(uint16_t avb_interface) const -> bool;
     /// Stop the ptp4l clients telling this host anything; the reactor drops them.
     void detach_ptp4l() noexcept;
-    /// Take the link @p now of AVB interface @p avb_interface, and notify GET_AVB_INFO when controllers
-    /// are owed it (link_change_is_notified).
+    /// Record the link @p now of AVB interface @p avb_interface, and notify GET_AVB_INFO when controllers
+    /// are owed it (refresh_avb_info).
     void follow_link(uint16_t avb_interface, Ptp4lLink const& now);
+    /// Whether GET_AVB_INFO @p info of interface @p i differs from the last notification's enough to send.
+    [[nodiscard]] auto avb_info_owed(uint16_t i, nanoavb::AvbInfo const& info) const -> bool;
+    /// @p info notified for interface @p i: through ADP's grandmaster for interface 0, else unsolicited alone.
+    void send_avb_info(uint16_t i, nanoavb::AvbInfo const& info);
     /// The link GET_AVB_INFO reports for AVB interface @p i: its ptp4l's, the delay an owner told before it.
     [[nodiscard]] auto reported_link(uint16_t i) const noexcept -> Ptp4lLink;
     /// Whether AVB interface @p i is asCapable, its ptp4l's @p link given (GET_AVB_INFO).
@@ -702,7 +707,6 @@ class AvbEntityHost
         ptpclient::PtpManagementStatus status{ptpclient::PtpManagementStatus::unreachable};  ///< the last logged
         std::error_code error{};                                                             ///< the last logged
         Ptp4lLink link{};                         ///< its port's link as ptp4l last told it (GET_AVB_INFO answers with it)
-        Ptp4lLink told{};                         ///< the link the controllers last heard in a notification
         std::optional<Ptp4lInstance> instance{};  ///< its own PTP instance as ptp4l last told it
     };
     std::array<Ptp4lClient, nanoavb::MAX_AVB_INTERFACES> ptp4l_{};
@@ -714,7 +718,7 @@ class AvbEntityHost
         std::optional<nanoavb::AvbInfo> info{};
     };
     std::vector<MirroredInterface> mirrored_{};
-    nanoavb::AvbInfo last_avb_info_{};  ///< what the last notification carried
+    std::array<nanoavb::AvbInfo, nanoavb::MAX_AVB_INTERFACES> notified_avb_info_{};  ///< what each last notification carried
     /// The clock identity AVB_INTERFACE 0 reports (apply_interface_runtime).
     std::optional<ieee::Eui64> own_clock_identity_{};
 

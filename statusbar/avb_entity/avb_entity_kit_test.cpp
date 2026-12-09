@@ -3444,6 +3444,35 @@ TEST(avb_entity_kit_tu, an_announce_timeout_is_certain_for_a_capable_entity_alon
     EXPECT_TRUE((run(incapable).second == std::pair{true, true}));
 }
 
+// GET_AVB_INFO is notified against one baseline, what the last notification carried (Milan v1.3 Table 5.20): a
+// delay that becomes known is told once, not again by a refresh for another field; a few nanoseconds of wander
+// are not told however the refresh comes about; LINK_DELAY_NOTIFY_NS is; and a delay that becomes unknown is.
+TEST(avb_entity_kit_counters, the_link_delay_is_notified_against_the_last_notification)
+{
+    MilanKit m{std::nullopt, 0xC2};
+    EXPECT_TRUE(m.start_ready());
+    std::array<uint8_t, 0> none{};
+    (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    auto& host = m.kit.host();
+    host.notify_port_as_capable(true);
+    m.aem.clear();
+    auto const notified = [&m] { return unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO); };
+    host.set_propagation_delay_ns(30);  // known now, below the threshold
+    host.notify_port_as_capable(true);  // a refresh for asCapable, unchanged
+    EXPECT_EQ(notified(), 1);
+    for (uint32_t const wander : {33U, 28U, 41U}) {
+        host.set_propagation_delay_ns(wander);
+        host.notify_port_as_capable(true);
+    }
+    EXPECT_EQ(notified(), 1);
+    EXPECT_EQ(host.avb_info(0).propagation_delay, 41U);  // a GET reads the link as it is
+    host.set_propagation_delay_ns(30 + LINK_DELAY_NOTIFY_NS);
+    host.notify_port_as_capable(true);
+    EXPECT_EQ(notified(), 2);
+    host.set_propagation_delay_ns(0);  // unknown again
+    EXPECT_EQ(notified(), 3);
+}
+
 // AVTP tu following a gPTP stack: none named yet or none named is uncertain until one is, another clock opens the
 // window, the integrator's own clock is certain at once, and the Announce handler changes nothing.
 TEST(avb_entity_kit_tu, tu_follows_the_gptp_stack_once_used)
