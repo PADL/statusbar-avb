@@ -3708,6 +3708,19 @@ TEST(avb_entity_kit_gptp, a_supplied_ptp_instances_params_are_read_in_avb_interf
     EXPECT_EQ(static_cast<uint8_t>(read.priority2), static_cast<uint8_t>(model.priority2));
 }
 
+// AVB_INTERFACE's domain_number is the supplied state's: a change of domain alone is read (IEEE 1722.1-2021 7.2.8).
+TEST(avb_entity_kit_gptp, a_supplied_domain_change_alone_is_read_in_avb_interface)
+{
+    StackKit k;
+    auto state = stack_naming(STACK_GM);
+    state.instance_params = nanoavb::PtpInstanceParams{.priority1 = 128, .clock_class = 248, .priority2 = 128};
+    k.stack.supply(MilanKit::steady_ns(), state);
+    EXPECT_EQ(static_cast<uint8_t>(read_avb_interface(k.m).domain_number), uint8_t{0});
+    state.domain_number = 5;
+    k.stack.supply(MilanKit::steady_ns(), state);
+    EXPECT_EQ(static_cast<uint8_t>(read_avb_interface(k.m).domain_number), uint8_t{5});
+}
+
 // ptp4l's reports across a change between two grandmasters whose parents send no path trace, as a host supplies them:
 // the AS path goes from the first then ptp4l's clock to the second then ptp4l's clock, one notification, never empty.
 TEST(avb_entity_kit_gptp, a_grandmaster_change_with_empty_lists_is_one_as_path_change)
