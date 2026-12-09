@@ -129,27 +129,40 @@ template <typename Entity>
                                                           : std::string_view{config.further_interfaces[i - 1U].name};
 }
 
-/// Whether AVB interface @p i of @p entity has a grandmaster, as its Announce handler last saw: the
-/// entity's has_grandmaster(i) where it has one (a test's), else its net handlers'; false without.
+/// Where AVB interface @p i of @p entity reads its gPTP state from: the entity's gptp_source(i) where it has one
+/// (the host's, a supplied source or the Announce handler), else its net handlers' Announce handler; nullptr without.
+template <typename Entity>
+[[nodiscard]] auto entity_gptp_source(Entity& entity, uint16_t const i) -> nanoavb::GptpStateSource const*
+{
+    if constexpr (requires { entity.gptp_source(uint16_t{}); }) {
+        return entity.gptp_source(i);
+    } else {
+        auto const* const handlers = entity_net_handlers(entity, i);
+        return handlers != nullptr ? &handlers->gptp_handler() : nullptr;
+    }
+}
+
+/// Whether AVB interface @p i of @p entity has a grandmaster, as its gPTP state source says: the
+/// entity's has_grandmaster(i) where it has one (a test's), else entity_gptp_source's; false without.
 template <typename Entity>
 [[nodiscard]] auto entity_has_grandmaster(Entity& entity, uint16_t const i) -> bool
 {
     if constexpr (requires { entity.has_grandmaster(uint16_t{}); }) {
         return entity.has_grandmaster(i);
     } else {
-        auto const* const handlers = entity_net_handlers(entity, i);
-        return handlers != nullptr && handlers->gptp_handler().has_grandmaster();
+        auto const* const source = entity_gptp_source(entity, i);
+        return source != nullptr && source->grandmaster().is_set();
     }
 }
 
-/// The grandmaster AVB interface @p i of @p entity follows, as its Announce handler last saw it, as a
+/// The grandmaster AVB interface @p i of @p entity follows, as its gPTP state source names it, as a
 /// number; 0 without one.
 template <typename Entity>
 [[nodiscard]] auto entity_grandmaster(Entity& entity, uint16_t const i) -> uint64_t
 {
-    // The handler names no identity while it follows none: a lost grandmaster reads 0 here.
-    auto const* const handlers = entity_net_handlers(entity, i);
-    return handlers != nullptr ? handlers->gptp_handler().grandmaster_identity().to_eui64().to_uint64() : 0;
+    // A source names no identity while it follows none: a lost grandmaster reads 0 here.
+    auto const* const source = entity_gptp_source(entity, i);
+    return source != nullptr ? source->grandmaster().to_eui64().to_uint64() : 0;
 }
 
 /// The per-interface part of each main-loop cycle, on the reactor thread, told the steady-clock

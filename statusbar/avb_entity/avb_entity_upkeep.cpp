@@ -28,8 +28,8 @@ EntityUpkeep::EntityUpkeep(AvbEntityKit& kit, logging::LogSink& sink)
 {
     (void)collector_.add(kit.host().ctl_log_channel());
     (void)collector_.add(kit.host().media_log_channel());
-    if (auto* handlers = kit.host().net_handlers(); handlers != nullptr) {
-        had_grandmaster_ = handlers->gptp_handler().has_grandmaster();
+    if (auto const* source = kit.gptp_source(); source != nullptr) {
+        had_grandmaster_ = source->grandmaster().is_set();
     }
 }
 
@@ -95,8 +95,8 @@ void EntityUpkeep::watch_gptp(sm::TimePoint const now)
     auto const sm_now = now;
     // Grandmaster regained under an unchanged identity; a changed identity is
     // handled by the announce callback. Here, so one thread drives the SM/MSRP.
-    if (auto* handlers = kit_.host().net_handlers(); handlers != nullptr) {
-        bool const has_grandmaster = handlers->gptp_handler().has_grandmaster();
+    if (auto const* source = kit_.gptp_source(); source != nullptr) {
+        bool const has_grandmaster = source->grandmaster().is_set();
         if (has_grandmaster && !had_grandmaster_) {
             kit_.on_gptp_announce(sm_now, true);
         }
