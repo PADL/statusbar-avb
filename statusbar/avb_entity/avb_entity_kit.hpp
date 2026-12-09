@@ -185,6 +185,8 @@ class AvbEntityKit
     void notify_grandmaster_lost() { host_.notify_grandmaster_lost(); }
     /// The Announces' gPTP path trace changed (GET_AS_PATH). Reactor thread.
     void notify_as_path_changed() { host_.notify_as_path_changed(); }
+    /// Where AVB interface @p i's gPTP state comes from (AvbEntityHost::gptp_source). Reactor thread.
+    [[nodiscard]] auto gptp_source(uint16_t const i = 0) const -> nanoavb::GptpStateSource const* { return host_.gptp_source(i); }
     void on_gptp_announce(uint16_t const avb_interface, TimePoint const time, bool const has_grandmaster)
     {
         host_.on_gptp_announce(avb_interface, time, has_grandmaster);
