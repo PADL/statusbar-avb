@@ -38,8 +38,9 @@ namespace statusbar::avb_entity {
 /// The gPTP state an AVB interface reports for ptp4l's @p state in @p domain, on the port the client follows
 /// (none while ptp4l has no such port): the grandmaster ptp4l_names_grandmaster() gives, its own when ptp4l follows none, and its PATH_TRACE_LIST when that starts at the grandmaster, the last one
 /// while a new grandmaster's is awaited, else the grandmaster then ptp4l's clock; no grandmaster otherwise. Its
-/// clock_identity is ptp4l's (DEFAULT_DATA_SET), for AVB_INTERFACE, the clock a path ends at. For a host's
-/// nanoavb::SuppliedGptpState.
+/// clock_identity is ptp4l's (DEFAULT_DATA_SET), for AVB_INTERFACE, the clock a path ends at, and its instance_params
+/// DEFAULT_DATA_SET's priorities and clockQuality (GRANDMASTER_SETTINGS_NP's once answered) with the followed port's
+/// intervals, once both are known. For a host's nanoavb::SuppliedGptpState.
 [[nodiscard]] auto gptp_state_for_ptp4l(ptpclient::PtpManagementState const& state, uint8_t domain) -> nanoavb::GptpState;
 
 /// The grandmaster an entity reports for ptp4l's @p state in @p domain (IEEE 1722.1-2021 6.2.2.16:
