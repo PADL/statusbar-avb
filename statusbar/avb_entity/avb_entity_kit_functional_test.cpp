@@ -7805,6 +7805,62 @@ TEST(avb_entity_kit_two_interfaces, each_interface_follows_its_own_supplied_gptp
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
 }
 
+namespace {
+
+/// The unsolicited GET_AVB_INFO responses among @p sent for AVB_INTERFACE @p index, in order.
+auto avb_info_notified(std::vector<std::vector<uint8_t>> const& sent, uint16_t const index)
+    -> std::vector<atdecc::aem::AemAvbInfoPayload>
+{
+    std::vector<atdecc::aem::AemAvbInfoPayload> found;
+    for (auto const& frame : sent) {
+        atdecc::AemDu header{};
+        span_load(header, std::span<uint8_t const>{frame});
+        bool const is_avb_info = header.is_unsolicited() && header.command_code() == atdecc::AEM_COMMAND_GET_AVB_INFO &&
+            frame.size() >= atdecc::AemDu::LENGTH + atdecc::aem::AemAvbInfoPayload::LENGTH;
+        atdecc::aem::AemAvbInfoPayload info{};
+        if (is_avb_info) {
+            span_load(info, std::span<uint8_t const>{frame}.subspan(atdecc::AemDu::LENGTH));
+        }
+        if (is_avb_info && info.descriptor_index.get() == index) {
+            found.push_back(info);
+        }
+    }
+    return found;
+}
+
+}  // namespace
+
+// A supplied source on interface 1 moves the lock before GET_AVB_INFO is notified: a grandmaster named, and one
+// lost, are each one notification, carrying the grandmaster with the AS_CAPABLE the lock brings (Milan v1.3
+// Table 5.20).
+TEST(avb_entity_kit_two_interfaces, a_supplied_state_on_interface_1_is_one_notification)
+{
+    nanoavb::SuppliedGptpState network_b;
+    KitUnderTest kit{two_avb_interface_config(), std::nullopt, second_stream_on_interface_1};
+    EXPECT_TRUE(kit->host().use_gptp_state_source(1, network_b).has_value());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    std::vector<std::vector<uint8_t>> sent;
+    record_notifications(kit, TALKER_ID, sent);
+    bring_up_interface(kit, 0, 2);
+    bring_up_interface(kit, 1, 2);
+    size_t const before = avb_info_notified(sent, 1).size();
+
+    auto named = stack_state(GM_B, {BRIDGE_B});
+    named.domain_number = 3;
+    network_b.supply(3'000'000'000, named);
+    auto notified = avb_info_notified(sent, 1);
+    EXPECT_EQ(notified.size(), before + 1);
+    EXPECT_TRUE(notified.back().is_as_capable());
+    EXPECT_EQ(notified.back().gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
+
+    network_b.supply(4'000'000'000, {});  // lost
+    notified = avb_info_notified(sent, 1);
+    EXPECT_EQ(notified.size(), before + 2);
+    EXPECT_FALSE(notified.back().is_as_capable());
+    EXPECT_EQ(notified.back().gptp_grandmaster_id.to_uint64(), uint64_t{0});
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
+}
+
 // IEEE 802.1Q 35.2.2.8 on the stream of interface 1: a restart with another address holds it back on
 // interface 1's MSRP, its gate shut, the stream of interface 0 running, and the file keeps the old line.
 TEST(avb_entity_kit_two_interfaces, a_changed_stream_on_interface_1_is_held_back_there)
