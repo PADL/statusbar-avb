@@ -38,6 +38,21 @@ auto nic_runtime(std::optional<ieee::Eui48> const& mac) -> nanoavb::AvbInterface
     return rt;
 }
 
+/// @p rt's gPTP group from a PTP Instance's @p params in @p domain (IEEE 1722.1-2021 Clause 7.2.8).
+void set_gptp_params(nanoavb::AvbInterfaceRuntime& rt, nanoavb::PtpInstanceParams const& params, uint8_t const domain)
+{  // NOLINT(statusbar-block-statements) one descriptor field per statement
+    rt.gptp_valid = true;
+    rt.priority1 = params.priority1;
+    rt.clock_class = params.clock_class;
+    rt.offset_scaled_log_variance = params.offset_scaled_log_variance;
+    rt.clock_accuracy = params.clock_accuracy;
+    rt.priority2 = params.priority2;
+    rt.domain_number = domain;
+    rt.log_sync_interval = params.log_sync_interval;
+    rt.log_announce_interval = params.log_announce_interval;
+    rt.log_pdelay_interval = params.log_pdelay_interval;
+}
+
 /// The Class A priority and VID of @p info (its traffic class the SRclassID); zeros when it has none.
 auto class_a_mapping(nanoavb::AvbInfo const& info) -> std::pair<uint8_t, uint16_t>
 {
@@ -611,8 +626,8 @@ void AvbEntityHost::apply_interface_runtime()
             break;
         }
         auto const mac = net::read_interface_mac(run(index < run_count_ ? index : 0).interface_name);
-        auto const rt = interface_runtime(index, mac);
-        if (index == 0) {
+        auto const rt = interface_runtime(index, mac);  // pushed even with nothing valid: what was pushed is gone
+        if (index == 0 && rt.identity_valid) {
             own_clock_identity_ = rt.clock_identity;
         }
         // Told even when nothing is known: what a ptp4l or a mirrored device said before it went is taken back.
@@ -624,9 +639,7 @@ auto AvbEntityHost::interface_runtime(uint16_t const index, std::optional<ieee::
     -> nanoavb::AvbInterfaceRuntime
 {
     auto rt = interface_runtime_with(nic_runtime(mac), ptp4l_.at(index < run_count_ ? index : 0).instance);
-    if (auto const clock = supplied_clock_identity(index < run_count_ ? index : 0); rt.identity_valid && clock.is_set()) {
-        rt.clock_identity = clock.to_eui64();  // the PTP Instance's: one clockIdentity for all of its ports
-    }
+    apply_supplied_instance(index < run_count_ ? index : 0, rt);
     auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
         return x.index == index && x.descriptor.has_value();
     });
@@ -653,10 +666,19 @@ auto AvbEntityHost::interface_runtime(uint16_t const index, std::optional<ieee::
     return rt;
 }
 
-auto AvbEntityHost::supplied_clock_identity(uint16_t const i) const -> gptp::ClockIdentity
+void AvbEntityHost::apply_supplied_instance(uint16_t const i, nanoavb::AvbInterfaceRuntime& rt) const
 {
     auto const* const source = gptp_state_sources_.at(i);
-    return source != nullptr ? source->gptp_state().clock_identity : gptp::ClockIdentity{};
+    if (source == nullptr) {
+        return;
+    }
+    auto const& state = source->gptp_state();
+    if (rt.identity_valid && state.clock_identity.is_set()) {
+        rt.clock_identity = state.clock_identity.to_eui64();  // the PTP Instance's: one clockIdentity for all of its ports
+    }
+    if (state.instance_params.has_value()) {
+        set_gptp_params(rt, *state.instance_params, state.domain_number);
+    }
 }
 
 auto AvbEntityHost::avb_info(uint16_t const index) const -> nanoavb::AvbInfo
@@ -943,8 +965,8 @@ void AvbEntityHost::follow_gptp_state(uint16_t const i, int64_t const now_ns, na
 
 void AvbEntityHost::follow_source_path(uint16_t const i, nanoavb::GptpState const& state, nanoavb::GptpState const& before)
 {
-    if (state.clock_identity != before.clock_identity) {
-        apply_interface_runtime();  // AVB_INTERFACE's clock_identity is the PTP Instance's
+    if (state.clock_identity != before.clock_identity || state.instance_params != before.instance_params) {
+        apply_interface_runtime();  // AVB_INTERFACE's clock_identity and gPTP params are the PTP Instance's
     }
     if (!std::ranges::equal(state.path_trace, before.path_trace)) {
         (void)components_.aem_handler.notify_as_path_changed(i);  // IEEE 1722.1-2021 Clause 7.4.41

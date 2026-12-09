@@ -65,6 +65,45 @@ auto path_trace_from_grandmaster(ieee::Eui64 const& grandmaster, gptp::ClockIden
     return state.path_trace_awaited ? nanoavb::AsPath{} : grandmaster_then_clock(grandmaster, clock);
 }
 
+/// @p params's clockQuality: @p clock_class, @p accuracy and @p variance.
+void set_clock_quality(
+    nanoavb::PtpInstanceParams& params, uint8_t const clock_class, uint8_t const accuracy, uint16_t const variance)
+{
+    params.clock_class = clock_class;
+    params.clock_accuracy = accuracy;
+    params.offset_scaled_log_variance = variance;
+}
+
+/// The params AVB_INTERFACE reports for ptp4l's @p state: DEFAULT_DATA_SET's priorities and clockQuality, the latter as
+/// ptp4l last answered GRANDMASTER_SETTINGS_NP (a SET changes it while ptp4l runs), both as PARENT_DATA_SET notifies
+/// them while ptp4l is its own grandmaster (IEEE 1588-2019 Table 30), and the followed port's intervals.
+auto instance_params_for(PtpManagementState const& state) -> std::optional<nanoavb::PtpInstanceParams>
+{
+    if (!state.default_data_set || !state.port_intervals) {
+        return std::nullopt;
+    }
+    auto const& d = *state.default_data_set;
+    nanoavb::PtpInstanceParams params{
+        .priority1 = d.priority1,
+        .clock_class = d.clock_class,
+        .offset_scaled_log_variance = d.offset_scaled_log_variance,
+        .clock_accuracy = d.clock_accuracy,
+        .priority2 = d.priority2,
+        .log_sync_interval = state.port_intervals->log_sync_interval,
+        .log_announce_interval = state.port_intervals->log_announce_interval,
+        .log_pdelay_interval = state.port_intervals->log_min_pdelay_req_interval};
+    if (auto const& s = state.grandmaster_settings) {
+        set_clock_quality(params, s->clock_class, s->clock_accuracy, s->offset_scaled_log_variance);
+    }
+    if (auto const& own = state.parent; own && state.status == PtpManagementStatus::no_grandmaster) {
+        set_clock_quality(
+            params, own->grandmaster_clock_class, own->grandmaster_clock_accuracy, own->grandmaster_offset_scaled_log_variance);
+        params.priority1 = own->grandmaster_priority1;
+        params.priority2 = own->grandmaster_priority2;
+    }
+    return params;
+}
+
 }  // namespace
 
 /// Whether a port in @p port carries the time of a grandmaster ptp4l follows on its link: it is synchronised to it, or
@@ -115,7 +154,7 @@ auto gptp_state_for_ptp4l(PtpManagementState const& state, uint8_t const domain)
     // ptp4l's clockIdentity is this system's on every port (DEFAULT_DATA_SET), not the AVB NIC's.
     auto const clock = state.default_data_set ? gptp::ClockIdentity{state.default_data_set->clock_identity} : gptp::ClockIdentity{};
     if (!state.port.has_value() || !ptp4l_names_grandmaster(state)) {
-        return nanoavb::GptpState{.domain_number = domain, .clock_identity = clock};
+        return nanoavb::GptpState{.domain_number = domain, .clock_identity = clock, .instance_params = instance_params_for(state)};
     }
     auto const grandmaster = state.grandmaster.value_or(ieee::Eui64{});  // named: ptp4l_names_grandmaster
     return nanoavb::GptpState{
@@ -123,7 +162,8 @@ auto gptp_state_for_ptp4l(PtpManagementState const& state, uint8_t const domain)
         .own_grandmaster = state.status == PtpManagementStatus::no_grandmaster,
         .domain_number = domain,
         .path_trace = path_trace_from_grandmaster(grandmaster, clock, state),
-        .clock_identity = clock};
+        .clock_identity = clock,
+        .instance_params = instance_params_for(state)};
 }
 
 auto followed_grandmaster(PtpManagementState const& state, uint8_t const domain) noexcept -> nanoavb::FollowedGrandmaster
