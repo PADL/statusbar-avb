@@ -677,10 +677,10 @@ void PtpManagementClient::apply_subscription(SubscribeEventsNp const& held, int6
         state_.subscribed = true;
         return;
     }
-    // Not held: a restarted ptp4l has forgotten everything we told it and may hold new data sets.
+    // Not held: a restarted ptp4l, a new instance. Nothing the old one said stands (the followed port's state
+    // above all): until the new one answers PARENT_DATA_SET the status is unreachable again.
     if (state_.subscribed) {
-        state_.subscribed = false;
-        cmlds_seen_ = false;
+        forget_data_sets();
         fetch_all(now_ns);
     }
 }
@@ -737,11 +737,16 @@ void PtpManagementClient::tick(int64_t const now_ns)
     }
 }
 
-void PtpManagementClient::forget(int64_t const now_ns)
-{  // NOLINT(statusbar-block-statements): a member-wise reset
+void PtpManagementClient::forget_data_sets()
+{
     std::error_code const error = state_.error;
     state_ = PtpManagementState{.error = error};
     cmlds_seen_ = false;
+}
+
+void PtpManagementClient::forget(int64_t const now_ns)
+{
+    forget_data_sets();
     reachable_ = false;
     transport_specific_.reset();
     server_gone_ = false;

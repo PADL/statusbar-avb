@@ -151,9 +151,10 @@ never expire and is refused) and is renewed three times per duration, as phc2sys
 does (pmc_agent.c), so one renewal can be lost before ptp4l prunes it
 (clock.c `clock_prune_subscriptions`). A renewal is a GET then a SET of
 SUBSCRIBE_EVENTS_NP, with a GET of GRANDMASTER_SETTINGS_NP when the client set
-some: an answer to the GET without our events is a restarted ptp4l, so the client
-fetches everything again and sends its settings, and settings other than ours are
-sent again. It is also the keepalive: two renewals without any answer from ptp4l
+some: an answer to the GET without our events is a restarted ptp4l, a new
+instance, so the client forgets every data set the old one gave (the status reads
+unreachable until the new one answers PARENT_DATA_SET), fetches everything again
+and sends its settings, and settings other than ours are sent again. It is also the keepalive: two renewals without any answer from ptp4l
 make the client unreachable, and so does a send ptp4l's socket refuses (ENOENT,
 ECONNREFUSED: it exited or is restarting); everything learnt is then forgotten and
 the probes resume. `state().error` then holds that error, also when an earlier
