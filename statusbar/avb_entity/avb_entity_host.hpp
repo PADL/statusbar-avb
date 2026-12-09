@@ -569,7 +569,7 @@ class AvbEntityHost
     void follow_link(uint16_t avb_interface, Ptp4lLink const& now);
     /// Whether GET_AVB_INFO @p now of interface @p i differs from the last notification's enough to send.
     [[nodiscard]] auto avb_info_owed(uint16_t i, NotifiedAvbInfo const& now) const -> bool;
-    /// @p info notified for interface @p i: through ADP's grandmaster for interface 0, else unsolicited alone.
+    /// @p info notified for interface @p i, through its ADP's grandmaster and domain.
     void send_avb_info(uint16_t i, nanoavb::AvbInfo const& info);
     /// The link GET_AVB_INFO reports for AVB interface @p i: its ptp4l's, the delay an owner told before it.
     [[nodiscard]] auto reported_link(uint16_t i) const noexcept -> Ptp4lLink;
@@ -621,13 +621,9 @@ class AvbEntityHost
     [[nodiscard]] auto own_clock() const -> ieee::Eui64;
     /// AVB_INTERFACE 0's descriptor into @p desc; false when the model has none.
     [[nodiscard]] auto interface_zero(atdecc::aem::DescriptorAvbInterface& desc) const -> bool;
-    /// reported_grandmaster()'s @p grandmaster (Announces, parent data set or own clock) to ADP and an
-    /// unsolicited GET_AVB_INFO through nanoavb::report_grandmaster (IEEE 1722.1-2021 Clause 6.2.2.16), in
-    /// the last Announce's domain unless the parent data set is the source.
-    void report_grandmaster(ieee::Eui64 const& grandmaster);
-    /// @p grandmaster in @p domain to ADP, through nanoavb::report_grandmaster, when either differs from what
-    /// ADP carries; else only the unsolicited GET_AVB_INFO (another field moved, IEEE 1722.1-2021 Clause 7.5.2).
-    void report_gptp_info(tsn::ClockIdentity const& grandmaster, uint8_t domain);
+    /// @p grandmaster in @p domain to AVB interface @p i's ADP, through nanoavb::report_grandmaster, when either
+    /// differs from what it carries; else only the unsolicited GET_AVB_INFO (IEEE 1722.1-2021 Clause 7.5.2).
+    void report_gptp_info(uint16_t i, tsn::ClockIdentity const& grandmaster, uint8_t domain);
     /// AVB_INTERFACE 0's priority1 is below 255 (IEEE 802.1AS-2020 Clause 8.6.2.1).
     [[nodiscard]] auto grandmaster_capable() const -> bool;
 
