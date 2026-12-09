@@ -371,6 +371,22 @@ class AtdeccNetHandler : public net::Pollable
 // gPTP state source - IEEE 1722.1-2021 Clauses 7.4.40, 7.4.41
 //
 
+/// A PTP Instance's own gPTP params as AVB_INTERFACE reports them (IEEE 1722.1-2021 Clause 7.2.8): its defaultDS
+/// priorities and clockQuality (IEEE 802.1AS-2020 Clause 14.2), and its port's message intervals as log2 seconds.
+struct PtpInstanceParams
+{
+    uint8_t priority1{0};
+    uint8_t clock_class{0};
+    uint16_t offset_scaled_log_variance{0};
+    uint8_t clock_accuracy{0};
+    uint8_t priority2{0};
+    int8_t log_sync_interval{0};
+    int8_t log_announce_interval{0};
+    int8_t log_pdelay_interval{0};
+
+    [[nodiscard]] auto operator==(PtpInstanceParams const&) const -> bool = default;
+};
+
 /// The gPTP state an AVB interface reports (GET_AVB_INFO, GET_AS_PATH, ADP) and locks on.
 struct GptpState
 {
@@ -384,6 +400,8 @@ struct GptpState
     /// This system's PTP Instance, thisClock (IEEE 802.1AS-2020 Clause 10.2.4.22): one clockIdentity for all of its
     /// ports, reported as AVB_INTERFACE's clock_identity. Unset: the interface's own stands for it.
     gptp::ClockIdentity clock_identity{};
+    /// That PTP Instance's params, reported in AVB_INTERFACE with domain_number. Unset: the descriptor's stand.
+    std::optional<PtpInstanceParams> instance_params{};
 
     [[nodiscard]] auto operator==(GptpState const&) const -> bool = default;
 };
