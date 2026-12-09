@@ -932,17 +932,25 @@ void AvbEntityHost::follow_gptp_state(uint16_t const i, int64_t const now_ns, na
 {
     auto const state = gptp_state_sources_.at(i)->gptp_state();
     follow_source_grandmaster(i, state, before);
+    follow_source_instance(state, before);
     follow_source_path(i, state, before);
     // The lock first: one GET_AVB_INFO carries the grandmaster with the AS_CAPABLE the lock brings.
     follow_gptp_lock(i, TimePoint{std::chrono::nanoseconds{now_ns}});
     refresh_avb_info(i);
 }
 
+void AvbEntityHost::follow_source_instance(nanoavb::GptpState const& state, nanoavb::GptpState const& before)
+{
+    // AVB_INTERFACE's clock_identity, gPTP params and domain_number are the PTP Instance's (IEEE 1722.1-2021 7.2.8).
+    bool const moved = state.clock_identity != before.clock_identity || state.instance_params != before.instance_params ||
+        state.domain_number != before.domain_number;
+    if (moved) {
+        apply_interface_runtime();
+    }
+}
+
 void AvbEntityHost::follow_source_path(uint16_t const i, nanoavb::GptpState const& state, nanoavb::GptpState const& before)
 {
-    if (state.clock_identity != before.clock_identity || state.instance_params != before.instance_params) {
-        apply_interface_runtime();  // AVB_INTERFACE's clock_identity and gPTP params are the PTP Instance's
-    }
     if (!std::ranges::equal(state.path_trace, before.path_trace)) {
         (void)components_.aem_handler.notify_as_path_changed(i);  // IEEE 1722.1-2021 Clause 7.4.41
     }
