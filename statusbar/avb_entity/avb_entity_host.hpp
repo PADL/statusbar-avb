@@ -238,8 +238,9 @@ class AvbEntityHost
     /// that interface's Announces: its grandmaster, domain and path reported, and its gPTP lock, follow the source,
     /// and start_control_plane() opens no Announce socket on it. Interface 0's is the entity's grandmaster (ADP, AVTP
     /// tu): the first call for it drops the Announce handler's, none in force until @p source names one. Before
-    /// start_control_plane() only (already_connected after; invalid_argument past MAX_AVB_INTERFACES); another
-    /// source replaces the last, the same one changes nothing. @p source must outlive the host, which detaches.
+    /// start_control_plane() only (already_connected after; invalid_argument for an interface not added); another
+    /// source replaces the last and is compared with its state, the same one changes nothing. A source serves one
+    /// interface (device_or_resource_busy on a second). @p source must outlive the host, which detaches.
     [[nodiscard]] auto use_gptp_state_source(uint16_t avb_interface, nanoavb::GptpStateSource& source) -> Status;
     /// use_gptp_state_source() for AVB interface 0.
     [[nodiscard]] auto use_gptp_state_source(nanoavb::GptpStateSource& source) -> Status
@@ -594,9 +595,13 @@ class AvbEntityHost
     /// The stack or mirrored device names no grandmaster now (a clientOnly stack naming its own clock):
     /// GET_AVB_INFO and ADP name none once refreshed, and the next is compared with the last named.
     void lose_parent_grandmaster();
-    /// use_gptp_state_source's work for AVB interface @p i: @p source observed, and for interface 0 the
-    /// Announce handler's grandmaster dropped at the first.
+    /// use_gptp_state_source's work for AVB interface @p i: @p source observed and followed from the replaced
+    /// source's state, and for interface 0 the Announce handler's grandmaster dropped at the first.
     void follow_gptp_state_source(uint16_t i, nanoavb::GptpStateSource& source);
+    /// @p source is AVB interface @p i's, its changes followed; the one before detached.
+    void observe_gptp_state_source(uint16_t i, nanoavb::GptpStateSource& source);
+    /// Whether @p source is another interface's than @p i.
+    [[nodiscard]] auto source_used_elsewhere(uint16_t i, nanoavb::GptpStateSource const& source) const noexcept -> bool;
     /// The entity's grandmaster follows a gPTP stack from now: the Announce handler's is dropped, once.
     void drop_announced_grandmaster();
     /// AVB interface @p i's source no longer tells this host anything, and none is used. Safe to call twice.
