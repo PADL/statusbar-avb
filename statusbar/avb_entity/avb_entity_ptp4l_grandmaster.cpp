@@ -32,7 +32,7 @@ void describe(nanoavb::FollowedGrandmaster& followed, ptpclient::ParentDataSet c
 }
 
 /// @p trace as an AS path, as much as one holds.
-auto as_path_for_trace(ptpclient::PathTraceList const& trace) -> nanoavb::AsPath
+[[nodiscard]] auto as_path_for_trace(ptpclient::PathTraceList const& trace) -> nanoavb::AsPath
 {
     nanoavb::AsPath path{};
     auto const kept = std::min(trace.path.size(), nanoavb::AsPath::capacity());
@@ -41,7 +41,7 @@ auto as_path_for_trace(ptpclient::PathTraceList const& trace) -> nanoavb::AsPath
 }
 
 /// @p grandmaster then @p clock, ptp4l's own, when that is known and another.
-auto grandmaster_then_clock(ieee::Eui64 const& grandmaster, gptp::ClockIdentity const& clock) -> nanoavb::AsPath
+[[nodiscard]] auto grandmaster_then_clock(ieee::Eui64 const& grandmaster, gptp::ClockIdentity const& clock) -> nanoavb::AsPath
 {
     nanoavb::AsPath path{};
     path.push_back(grandmaster);
@@ -54,8 +54,8 @@ auto grandmaster_then_clock(ieee::Eui64 const& grandmaster, gptp::ClockIdentity 
 /// The path from @p grandmaster to ptp4l's @p clock in its @p state: its PATH_TRACE_LIST when that starts at the
 /// grandmaster, the last one held while the new one's is awaited (one change per grandmaster), else the grandmaster
 /// then the clock (a parent without a path trace leaves the list empty, IEEE 802.1AS-2020 Clause 10.3.11.2.1 (d)).
-auto path_trace_from_grandmaster(ieee::Eui64 const& grandmaster, gptp::ClockIdentity const& clock, PtpManagementState const& state)
-    -> nanoavb::AsPath
+[[nodiscard]] auto path_trace_from_grandmaster(
+    ieee::Eui64 const& grandmaster, gptp::ClockIdentity const& clock, PtpManagementState const& state) -> nanoavb::AsPath
 {
     auto const& trace = state.path_trace;
     bool const named = trace.has_value() && !trace->path.empty() && trace->path.front() == grandmaster;
@@ -67,7 +67,7 @@ auto path_trace_from_grandmaster(ieee::Eui64 const& grandmaster, gptp::ClockIden
 
 /// @p params's clockQuality: @p clock_class, @p accuracy and @p variance.
 void set_clock_quality(
-    nanoavb::PtpInstanceParams& params, uint8_t const clock_class, uint8_t const accuracy, uint16_t const variance)
+    nanoavb::PtpInstanceParams& params, uint8_t const clock_class, uint8_t const accuracy, uint16_t const variance) noexcept
 {
     params.clock_class = clock_class;
     params.clock_accuracy = accuracy;
@@ -77,7 +77,7 @@ void set_clock_quality(
 /// The params AVB_INTERFACE reports for ptp4l's @p state: DEFAULT_DATA_SET's priorities and clockQuality, the latter as
 /// ptp4l last answered GRANDMASTER_SETTINGS_NP (a SET changes it while ptp4l runs), both as PARENT_DATA_SET notifies
 /// them while ptp4l is its own grandmaster (IEEE 1588-2019 Table 30), and the followed port's intervals.
-auto instance_params_for(PtpManagementState const& state) -> std::optional<nanoavb::PtpInstanceParams>
+[[nodiscard]] auto instance_params_for_ptp4l(PtpManagementState const& state) noexcept -> std::optional<nanoavb::PtpInstanceParams>
 {
     if (!state.default_data_set || !state.port_intervals) {
         return std::nullopt;
@@ -104,15 +104,15 @@ auto instance_params_for(PtpManagementState const& state) -> std::optional<nanoa
     return params;
 }
 
-}  // namespace
-
 /// Whether a port in @p port carries the time of a grandmaster ptp4l follows on its link: it is synchronised to it, or
 /// passes it on (IEEE 1588-2019 Table 20); LISTENING, FAULTY, DISABLED and INITIALIZING carry none.
-auto carries_followed_time(PortState const port) noexcept -> bool
+[[nodiscard]] auto carries_followed_time(PortState const port) noexcept -> bool
 {
     return port == PortState::slave || port == PortState::uncalibrated || port == PortState::master ||
         port == PortState::pre_master || port == PortState::passive;
 }
+
+}  // namespace
 
 auto ptp4l_has_grandmaster(PtpManagementState const& state) noexcept -> bool
 {
@@ -154,7 +154,8 @@ auto gptp_state_for_ptp4l(PtpManagementState const& state, uint8_t const domain)
     // ptp4l's clockIdentity is this system's on every port (DEFAULT_DATA_SET), not the AVB NIC's.
     auto const clock = state.default_data_set ? gptp::ClockIdentity{state.default_data_set->clock_identity} : gptp::ClockIdentity{};
     if (!state.port.has_value() || !ptp4l_names_grandmaster(state)) {
-        return nanoavb::GptpState{.domain_number = domain, .clock_identity = clock, .instance_params = instance_params_for(state)};
+        return nanoavb::GptpState{
+            .domain_number = domain, .clock_identity = clock, .instance_params = instance_params_for_ptp4l(state)};
     }
     auto const grandmaster = state.grandmaster.value_or(ieee::Eui64{});  // named: ptp4l_names_grandmaster
     return nanoavb::GptpState{
@@ -163,7 +164,7 @@ auto gptp_state_for_ptp4l(PtpManagementState const& state, uint8_t const domain)
         .domain_number = domain,
         .path_trace = path_trace_from_grandmaster(grandmaster, clock, state),
         .clock_identity = clock,
-        .instance_params = instance_params_for(state)};
+        .instance_params = instance_params_for_ptp4l(state)};
 }
 
 auto followed_grandmaster(PtpManagementState const& state, uint8_t const domain) noexcept -> nanoavb::FollowedGrandmaster
