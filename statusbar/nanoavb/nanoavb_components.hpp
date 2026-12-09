@@ -575,8 +575,8 @@ class GptpAnnounceHandler final
     void follow_grandmaster(int64_t now_ns, FollowedGrandmaster const& followed);
 
     /// Handle one Announce received at @p now_ns, @p path_trace its PATH_TRACE
-    /// (parse_announce_path_trace): record it, then tell the callbacks what changed; this system's own is
-    /// ignored under a better grandmaster, and another's worse than this system's own is too (set_own_clock_identity).
+    /// (parse_announce_path_trace): record it, then tell the callbacks what changed; this system's own naming its own
+    /// clock is ignored under a better grandmaster, and another's worse than that clock is too (set_own_clock_identity).
     /// on_ready() calls this for every Announce the socket delivers; a test can call it directly.
     void observe_announce(int64_t now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace = {});
 
@@ -621,7 +621,7 @@ class GptpAnnounceHandler final
 
   private:
     /// Whether @p announce names a worse grandmaster than the one in force (IEEE 802.1AS-2020 Clause 10.3.5) where one
-    /// of the two is this system's own: its own Announces (Clause 10.3.11.2.1 (a)) and the host's choice do not flip.
+    /// of the two is this system's own clock: its own Announces naming it (Clause 10.3.11.2.1 (a)) do not flip.
     [[nodiscard]] auto announce_outranked(gptp::AnnounceMessage const& announce) const noexcept -> bool;
 
     /// observe_announce() before its observer is told: record @p announce, then follow what it names.
