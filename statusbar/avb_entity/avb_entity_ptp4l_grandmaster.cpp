@@ -6,6 +6,7 @@
 #include "statusbar/gptp/gptp_base.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -29,6 +30,19 @@ void describe(nanoavb::FollowedGrandmaster& followed, ptpclient::ParentDataSet c
     followed.clock_quality.offset_scaled_log_variance = parent.grandmaster_offset_scaled_log_variance;
 }
 
+/// @p trace when it starts at @p grandmaster (as much as an AS path holds), else @p grandmaster alone.
+auto path_trace_to(ieee::Eui64 const& grandmaster, std::optional<ptpclient::PathTraceList> const& trace) -> nanoavb::AsPath
+{
+    nanoavb::AsPath path{};
+    if (!trace.has_value() || trace->path.empty() || trace->path.front() != grandmaster) {
+        path.push_back(grandmaster);
+        return path;
+    }
+    auto const kept = std::min(trace->path.size(), nanoavb::AsPath::capacity());
+    path.insert(path.end(), trace->path.begin(), trace->path.begin() + static_cast<std::ptrdiff_t>(kept));
+    return path;
+}
+
 }  // namespace
 
 auto ptp4l_has_grandmaster(PtpManagementState const& state) noexcept -> bool
@@ -41,10 +55,39 @@ auto ptp4l_has_grandmaster(PtpManagementState const& state) noexcept -> bool
         std::ranges::any_of(state.port_states, [](std::optional<PortState> const& s) { return s == PortState::master; });
 }
 
+auto ptp4l_names_grandmaster(PtpManagementState const& state) noexcept -> bool
+{
+    if (!state.grandmaster.has_value() || !state.parent.has_value() || !ptp4l_has_grandmaster(state)) {
+        return false;
+    }
+    bool const own = state.status == PtpManagementStatus::no_grandmaster;
+    return !own || (state.parent->grandmaster_priority1 != 255 && state.parent->grandmaster_clock_class != 255);
+}
+
+auto ptp4l_report_settled(PtpManagementState const& state) noexcept -> bool
+{
+    bool const ports_known =
+        std::ranges::any_of(state.port_states, [](std::optional<PortState> const& s) { return s.has_value(); });
+    return state.status == PtpManagementStatus::locked || (state.status == PtpManagementStatus::no_grandmaster && ports_known);
+}
+
+auto gptp_state_for_ptp4l(PtpManagementState const& state, uint8_t const domain) -> nanoavb::GptpState
+{
+    if (!ptp4l_names_grandmaster(state)) {
+        return nanoavb::GptpState{.domain_number = domain};
+    }
+    auto const grandmaster = state.grandmaster.value_or(ieee::Eui64{});  // named: ptp4l_names_grandmaster
+    return nanoavb::GptpState{
+        .grandmaster = gptp::ClockIdentity{grandmaster},
+        .own_grandmaster = state.status == PtpManagementStatus::no_grandmaster,
+        .domain_number = domain,
+        .path_trace = path_trace_to(grandmaster, state.path_trace)};
+}
+
 auto followed_grandmaster(PtpManagementState const& state, uint8_t const domain) noexcept -> nanoavb::FollowedGrandmaster
 {
     nanoavb::FollowedGrandmaster followed{.domain_number = domain};
-    if (!state.parent.has_value() || !ptp4l_has_grandmaster(state)) {
+    if (!state.parent.has_value() || !ptp4l_names_grandmaster(state)) {
         return followed;
     }
     describe(followed, *state.parent);
