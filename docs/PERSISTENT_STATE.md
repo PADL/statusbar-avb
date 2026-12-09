@@ -58,6 +58,13 @@ clock_source = 1
 The file is keyed by the entity model id: a file written for another model is
 discarded (Milan v1.2 Section 5.5.1.4: the state belongs to the model).
 
+Before this file is read, the kit holds the entity's directory to its model
+(`settle_entity_state_for_model()`, ENTITY_CONSTRUCTION_KIT.md): `entity-state`
+is one of the files of one model, so another model's is set aside in
+`model-<its ID>/` with that model's bindings, and comes back when that model
+runs again. The discard below is then for a directory written before it had a
+`model` file.
+
 A Milan listener's `listener-bindings` file names stream inputs by index and
 carries no model id; this file is the model's record for it. When this file was
 written for another model, the kit empties the bindings file (durably, one

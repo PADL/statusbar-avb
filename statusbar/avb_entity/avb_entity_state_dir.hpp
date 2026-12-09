@@ -127,6 +127,7 @@ inline constexpr std::string_view ENTITY_STATE_OTHER_MODEL_PREFIX{"model-"};
 inline constexpr std::array ENTITY_STATE_KINDS_OF_ONE_MODEL{
     entity_state_file::AUDIO_MAPPINGS,
     entity_state_file::CLOCK_SOURCES,
+    entity_state_file::ENTITY_STATE,
     entity_state_file::LISTENER_BINDINGS,
     entity_state_file::MAX_TRANSIT_TIMES,
     entity_state_file::MILAN_SETTINGS,
