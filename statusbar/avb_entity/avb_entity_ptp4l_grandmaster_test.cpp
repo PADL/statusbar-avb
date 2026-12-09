@@ -301,7 +301,8 @@ TEST(ptp4l_grandmaster, a_report_is_settled_once_every_port_has_a_state)
 
 // With a followed port (the AVB port) that port alone decides for its link: ptp4l's own clock while another port is
 // MASTER and it LISTENING is no grandmaster there, nor is a grandmaster followed on another port while it is FAULTY;
-// one it relays (MASTER) is. A ptp4l with no such port gives an AVB interface no state.
+// one it relays (MASTER) is. A client told to follow a port ptp4l has not named gives an AVB interface no state; one
+// told to follow none goes by any port, as ptp4l_has_grandmaster does.
 TEST(ptp4l_grandmaster, the_followed_port_alone_decides_for_its_link)
 {
     auto own = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::listening, 2, 2);
@@ -319,8 +320,14 @@ TEST(ptp4l_grandmaster, the_followed_port_alone_decides_for_its_link)
     EXPECT_TRUE(gptp_state_for_ptp4l(relayed, 0).grandmaster == gptp::ClockIdentity{kSwitch});
 
     auto no_such_port = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);
-    EXPECT_TRUE(ptp4l_has_grandmaster(no_such_port));  // with none followed, any port
+    no_such_port.follows_port = true;
     EXPECT_FALSE(gptp_state_for_ptp4l(no_such_port, 0).grandmaster.is_set());
+
+    auto unfollowed = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);  // no port_interface
+    EXPECT_TRUE(ptp4l_has_grandmaster(unfollowed));                                   // with none followed, any port
+    auto const any_port = gptp_state_for_ptp4l(unfollowed, 0);
+    EXPECT_TRUE(any_port.grandmaster == gptp::ClockIdentity{kSwitch});
+    EXPECT_EQ(any_port.path_trace.size(), size_t{1});  // no DEFAULT_DATA_SET clock to end it with
 }
 
 // IEEE 1722.1-2021 7.4.40.2, GET_AVB_INFO: propagation_delay and AS_CAPABLE are the port's, as ptp4l tells them.
