@@ -5,9 +5,11 @@
 
 #include "statusbar/avtp_tools/avtp_channel_interleaver.hpp"
 #include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/tsn/tsn_stream_id.hpp"
 
 #include <algorithm>
 #include <format>
+#include <string>
 
 namespace statusbar::avtp_tools {
 
@@ -38,7 +40,7 @@ auto AvtpAudioStreamDecoder::initialize_from_payload(std::span<uint8_t const> pa
         span_load(pdu, payload.subspan(0, avtp::AafPdu::HEADER_LENGTH));
         format_.kind = StreamKind::aaf;
         format_.stream_id = pdu.stream_id().to_uint64();
-        return initialize_aaf(pdu);
+        return initialize_aaf(pdu) && aaf_header_is_decodable(pdu);
     }
     if (payload_is_am824(payload)) {
         avtp::Am824Pdu pdu;
@@ -72,6 +74,59 @@ auto AvtpAudioStreamDecoder::initialize_aaf(avtp::AafPdu const& pdu) -> bool
 
     aaf_ctx_.emplace(format_.aaf_format, format_.aaf_rate, format_.channel_count, format_.aaf_bit_depth);
     return true;
+}
+
+namespace {
+
+/// The deserializer's capacity as decode_aaf_payload() instantiates it (aaf_stream_deserialize's defaults).
+constexpr size_t AAF_DECODE_MAX_CHANNELS = 64;
+constexpr size_t AAF_DECODE_MAX_SAMPLES = 256;
+/// The class A interval's sample frames are the rate over this (125 us).
+constexpr uint32_t CLASS_A_PACKETS_PER_SECOND = 8000;
+
+/// What @p length octets of @p bps-octet samples would be as one class A interval of frames at @p rate_hz:
+/// that many channels, or empty when they are no whole number of channels or the rate no whole number of frames.
+auto channels_for_length(size_t const length, size_t const bps, uint32_t const rate_hz) -> std::string
+{
+    size_t const frames = rate_hz % CLASS_A_PACKETS_PER_SECOND == 0 ? rate_hz / CLASS_A_PACKETS_PER_SECOND : 0;
+    if (frames == 0 || length == 0 || length % (frames * bps) != 0) {
+        return {};
+    }
+    return std::format("; its length is {} channels of {} frames", length / (frames * bps), frames);
+}
+
+}  // namespace
+
+auto AvtpAudioStreamDecoder::aaf_header_is_decodable(avtp::AafPdu const& pdu) -> bool
+{
+    size_t const frame_octets = size_t{format_.channel_count} * avtp::aaf_bytes_per_sample(format_.aaf_format);
+    size_t const length = pdu.get_stream_data_length();
+    if (aaf_ctx_ && frame_octets != 0 && length % frame_octets == 0 &&
+        avtp::aaf_samples_in_packet<AAF_DECODE_MAX_CHANNELS, AAF_DECODE_MAX_SAMPLES>(*aaf_ctx_, length) != 0) {
+        return true;
+    }
+    format_.kind = StreamKind::unknown;  // un-initialize so caller can retry
+    notify_impossible_header(pdu);
+    return false;
+}
+
+void AvtpAudioStreamDecoder::notify_impossible_header(avtp::AafPdu const& pdu)
+{
+    if (!diagnostic_ || impossible_header_notified_) {
+        return;
+    }
+    impossible_header_notified_ = true;
+    diagnostic_(std::format(
+        "stream {}: AAF header unusable: format={} nsr={} bit_depth={} channels_per_frame={} stream_data_length={}: "
+        "not one or more whole frames of at most {} channels{}",
+        tsn::to_string(pdu.stream_id()),
+        avtp::aaf_format_name(format_.aaf_format),
+        avtp::aaf_sample_rate_name(format_.aaf_rate),
+        format_.aaf_bit_depth,
+        format_.channel_count,
+        pdu.get_stream_data_length(),
+        AAF_DECODE_MAX_CHANNELS,
+        channels_for_length(pdu.get_stream_data_length(), avtp::aaf_bytes_per_sample(format_.aaf_format), format_.sample_rate_hz)));
 }
 
 auto AvtpAudioStreamDecoder::initialize_am824(avtp::Am824Pdu const& pdu) -> bool

@@ -124,6 +124,11 @@ class AvtpAudioStreamDecoder
   private:
     [[nodiscard]] auto initialize_from_payload(std::span<uint8_t const> payload) -> bool;
     [[nodiscard]] auto initialize_aaf(avtp::AafPdu const& pdu) -> bool;
+    /// Whether the first AAF header's stream_data_length is whole frames the deserializer decodes;
+    /// when not, the decoder is left uninitialized and says so (notify_impossible_header).
+    [[nodiscard]] auto aaf_header_is_decodable(avtp::AafPdu const& pdu) -> bool;
+    /// The diagnostic for an AAF header that does not describe its payload, once per decoder.
+    void notify_impossible_header(avtp::AafPdu const& pdu);
     [[nodiscard]] auto initialize_am824(avtp::Am824Pdu const& pdu) -> bool;
     [[nodiscard]] auto decode_aaf_payload(std::span<uint8_t const> payload, uint64_t gptp_now_ns) -> FeedResult;
     [[nodiscard]] auto decode_am824_payload(std::span<uint8_t const> payload, uint64_t gptp_now_ns) -> FeedResult;
@@ -159,6 +164,7 @@ class AvtpAudioStreamDecoder
     uint64_t sample_frames_delivered_{0};
     uint64_t sequence_gaps_observed_{0};
     uint64_t first_gptp_pts_ns_{0};
+    bool impossible_header_notified_{false};
 };
 
 }  // namespace statusbar::avtp_tools
