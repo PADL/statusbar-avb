@@ -611,8 +611,11 @@ class AvbEntityHost
     /// Over AVB_INTERFACE @p index's @p rt, what its interface's supplied source names of this system's PTP Instance:
     /// its clockIdentity when the NIC is known, and its params and domain; nothing without a source.
     void apply_supplied_instance(uint16_t index, nanoavb::AvbInterfaceRuntime& rt) const;
+    /// AVB_INTERFACE's runtime applied again when the source's @p state moved its PTP Instance from @p before: its
+    /// clockIdentity, params or domain.
+    void follow_source_instance(nanoavb::GptpState const& state, nanoavb::GptpState const& before);
     /// AVB interface @p i's AS path from its source's @p state (@p before the change): GET_AS_PATH notified when the path
-    /// moved, AVB_INTERFACE's clock_identity following the state's.
+    /// moved.
     void follow_source_path(uint16_t i, nanoavb::GptpState const& state, nanoavb::GptpState const& before);
     /// AVB_INTERFACE @p index's GET_AS_PATH: a supplied source's path as given, else the Announce tap's trace with the
     /// interface's clock appended (compose_as_path); empty with neither.
