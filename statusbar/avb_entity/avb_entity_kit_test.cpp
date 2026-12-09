@@ -3708,6 +3708,34 @@ TEST(avb_entity_kit_gptp, a_supplied_ptp_instances_params_are_read_in_avb_interf
     EXPECT_EQ(static_cast<uint8_t>(read.priority2), static_cast<uint8_t>(model.priority2));
 }
 
+// ptp4l's reports across a change between two grandmasters whose parents send no path trace, as a host supplies them:
+// the AS path goes from the first then ptp4l's clock to the second then ptp4l's clock, one notification, never empty.
+TEST(avb_entity_kit_gptp, a_grandmaster_change_with_empty_lists_is_one_as_path_change)
+{
+    StackKit k;
+    auto const first = ieee::Eui64{}.from_uint64(STACK_GM);
+    auto const second = ieee::Eui64{}.from_uint64(FOREIGN_GM);
+    constexpr uint64_t PTP_CLOCK = 0x507C'6FFF'FE69'C4BAULL;
+    ptpclient::PtpManagementState state{.status = ptpclient::PtpManagementStatus::locked, .grandmaster = first};
+    state.parent = ptpclient::ParentDataSet{.grandmaster_priority1 = 127, .grandmaster_identity = first};
+    state.default_data_set = ptpclient::DefaultDataSet{.number_ports = 2, .clock_identity = ieee::Eui64{}.from_uint64(PTP_CLOCK)};
+    state.port = gptp::SourcePortIdentity{gptp::ClockIdentity{PTP_CLOCK}, 2};
+    state.port_state = ptpclient::PortState::master;
+    state.path_trace = ptpclient::PathTraceList{};
+    k.stack.supply(MilanKit::steady_ns(), gptp_state_for_ptp4l(state, 0));
+    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{STACK_GM, PTP_CLOCK}));
+    k.m.aem.clear();
+    state.grandmaster = second;  // the new parent, its list awaited and the empty one held
+    state.parent->grandmaster_identity = second;
+    state.path_trace_awaited = true;
+    k.stack.supply(MilanKit::steady_ns(), gptp_state_for_ptp4l(state, 0));
+    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{FOREIGN_GM, PTP_CLOCK}));
+    state.path_trace_awaited = false;  // its own list, empty
+    k.stack.supply(MilanKit::steady_ns(), gptp_state_for_ptp4l(state, 0));
+    EXPECT_TRUE(reported_as_path(k.m) == (std::vector<uint64_t>{FOREIGN_GM, PTP_CLOCK}));
+    EXPECT_EQ(unsolicited_count(k.m.aem, atdecc::AEM_COMMAND_GET_AS_PATH), 1);
+}
+
 // The Announce tap's path trace ends at the last hop before this system: GET_AS_PATH appends this interface's clock
 // (IEEE 802.1AS-2020 Clause 10.3.9.23).
 TEST(avb_entity_kit_gptp, the_announce_taps_path_gets_this_interfaces_clock)
