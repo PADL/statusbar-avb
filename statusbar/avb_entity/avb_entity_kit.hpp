@@ -218,6 +218,9 @@ class AvbEntityKit
     /// known at @p raw_now, and so is the admitted set asked for with no
     /// instant. Reactor thread only.
     void tell_cycle_time(int64_t now_ns, RawTimePoint raw_now) noexcept;
+    /// The reactor-clock instant of the cycle last told (tell_cycle_time): when a host supplies a gPTP state
+    /// (nanoavb::SuppliedGptpState::supply) from the reactor thread. Reactor thread only.
+    [[nodiscard]] auto cycle_time_ns() const noexcept -> int64_t { return cycle_ns_; }
     /// The local real-time clock (CLOCK_REALTIME, nanoseconds since 1970-01-01 UTC) as the loop read it, told
     /// before start(): entity_reactor_clock() tells it when the reactor's clock is made. It is the per-boot half of
     /// the MAAP seed (IEEE 1722-2025 B.3.6.1) and never a timing reference. A kit told none seeds the address draw

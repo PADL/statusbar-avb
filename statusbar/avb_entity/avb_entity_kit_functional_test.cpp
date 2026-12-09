@@ -35,6 +35,7 @@
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/logging/logging_collector.hpp"
 #include "statusbar/logging/logging_sink.hpp"
+#include "statusbar/nanoavb/nanoavb_aem_blob_writer.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
@@ -7895,6 +7896,149 @@ TEST(avb_entity_kit_two_interfaces, a_streams_frames_go_out_of_its_interfaces_po
 
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
     EXPECT_FALSE(kit->stream_port(1).valid());
+}
+
+namespace {
+
+/// The unsolicited GET_AS_PATH responses among @p sent for AVB_INTERFACE @p index.
+auto as_path_notifications(std::vector<std::vector<uint8_t>> const& sent, uint16_t const index) -> int
+{
+    int found = 0;
+    for (auto const& frame : sent) {
+        atdecc::AemDu header{};
+        span_load(header, std::span<uint8_t const>{frame});
+        atdecc::aem::AemGetAsPathCommandPayload named{};
+        span_load(named, std::span<uint8_t const>{frame}.subspan(atdecc::AemDu::LENGTH));
+        bool const is_as_path = header.is_unsolicited() && header.command_code() == atdecc::AEM_COMMAND_GET_AS_PATH;
+        found += is_as_path && named.descriptor_index.get() == index ? 1 : 0;
+    }
+    return found;
+}
+
+/// A gPTP stack's state naming @p grandmaster through @p hops (the path trace after the grandmaster).
+auto stack_state(Eui64 const& grandmaster, std::initializer_list<Eui64> const hops = {}) -> nanoavb::GptpState
+{
+    nanoavb::GptpState state{.grandmaster = gptp::ClockIdentity{grandmaster}};
+    state.path_trace.push_back(grandmaster);
+    for (auto const& hop : hops) {
+        state.path_trace.push_back(hop);
+    }
+    return state;
+}
+
+/// AVB_INTERFACE @p index's GET_AS_PATH answer, grandmaster first.
+auto as_path_ids(KitUnderTest& kit, uint16_t const index) -> std::vector<uint64_t>
+{
+    nanoavb::AsPath path{};
+    EXPECT_TRUE(kit->host().as_path(index, path));
+    std::vector<uint64_t> ids;
+    std::ranges::transform(path, std::back_inserter(ids), [](Eui64 const& id) { return id.to_uint64(); });
+    return ids;
+}
+
+/// two_interface_config() whose model has AVB_INTERFACE 1 too (a copy of 0), so controllers may ask for its state.
+auto two_avb_interface_config() -> AvbEntityAudioIOConfig
+{
+    auto config = two_interface_config("milan13");
+    auto const storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{config.descriptor_storage_blob});
+    EXPECT_TRUE(storage.has_value());
+    nanoavb::AemBlobWriter writer;
+    storage->for_each_descriptor(
+        [&writer](uint16_t const c, uint16_t const type, uint16_t const index, std::span<uint8_t const> bytes) {
+            writer.add(c, type, index, bytes);
+            if (type == atdecc::aem::DESCRIPTOR_AVB_INTERFACE && index == 0) {
+                std::vector<uint8_t> second(bytes.begin(), bytes.end());
+                second.at(3) = 1;  // descriptor_index
+                writer.add(c, type, 1, second);
+            }
+        });
+    config.descriptor_storage_blob = writer.write();
+    return config;
+}
+
+constexpr Eui64 GM_A{0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x00, 0x00, 0x0A};
+constexpr Eui64 GM_B{0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x00, 0x00, 0x0B};
+constexpr Eui64 BRIDGE_A{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0xA1};
+constexpr Eui64 BRIDGE_B{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0xB1};
+
+}  // namespace
+
+// One gPTP state source per AVB interface (Milan v1.3 8.3.4: each network has its own grandmaster and path): a
+// supplied source on interface 1 beside interface 0's Announce handler, opening no socket there; its lock, grandmaster
+// and path are its own, and a change on it notifies interface 1's GET_AS_PATH and GET_AVB_INFO alone.
+TEST(avb_entity_kit_two_interfaces, a_supplied_gptp_state_on_interface_1_beside_the_announces_on_0)
+{
+    nanoavb::SuppliedGptpState network_b;
+    KitUnderTest kit{two_avb_interface_config(), std::nullopt, second_stream_on_interface_1};
+    EXPECT_TRUE(kit->host().use_gptp_state_source(1, network_b).has_value());
+    EXPECT_FALSE(kit->host().use_gptp_state_source(nanoavb::MAX_AVB_INTERFACES, network_b).has_value());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(kit->host().net_handlers(0)->announce_tap());
+    EXPECT_FALSE(kit->host().net_handlers(1)->announce_tap());
+    std::vector<std::vector<uint8_t>> sent;
+    record_notifications(kit, TALKER_ID, sent);
+
+    bring_up_interface(kit, 0, 2);  // locked by interface 0's Announce events, as before
+    bring_up_interface(kit, 1, 2);  // interface 1's are ignored: its source names nothing yet
+    EXPECT_TRUE(kit->host().gptp_locked(0));
+    EXPECT_FALSE(kit->host().gptp_locked(1));
+    int const paths_0 = as_path_notifications(sent, 0);
+    int const infos_0 = avb_info_notifications(sent, 0);
+    int const infos_1 = avb_info_notifications(sent, 1);
+
+    network_b.supply(3'000'000'000, stack_state(GM_B, {BRIDGE_B}));
+    EXPECT_TRUE(kit->host().gptp_locked(1));
+    EXPECT_EQ(kit->host().avb_info(1).gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
+    EXPECT_TRUE(as_path_ids(kit, 1).size() >= 2 && as_path_ids(kit, 1)[1] == BRIDGE_B.to_uint64());
+    EXPECT_EQ(as_path_notifications(sent, 1), 1);
+    EXPECT_TRUE(avb_info_notifications(sent, 1) > infos_1);
+    EXPECT_EQ(as_path_notifications(sent, 0), paths_0);
+    EXPECT_EQ(avb_info_notifications(sent, 0), infos_0);
+
+    network_b.supply(4'000'000'000, {});  // network B's stack names none: interface 1 unlocks, 0 stays
+    EXPECT_FALSE(kit->host().gptp_locked(1));
+    EXPECT_TRUE(kit->host().gptp_locked(0));
+    EXPECT_EQ(as_path_notifications(sent, 0), paths_0);
+    EXPECT_EQ(avb_info_notifications(sent, 0), infos_0);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
+}
+
+// Both interfaces on supplied sources: each locks on its own stack's grandmaster, reports its own grandmaster and path,
+// and a change on one tells the controllers of that interface only.
+TEST(avb_entity_kit_two_interfaces, each_interface_follows_its_own_supplied_gptp_state)
+{
+    nanoavb::SuppliedGptpState network_a;
+    nanoavb::SuppliedGptpState network_b;
+    KitUnderTest kit{two_avb_interface_config(), std::nullopt, second_stream_on_interface_1};
+    EXPECT_TRUE(kit->host().use_gptp_state_source(0, network_a).has_value());
+    EXPECT_TRUE(kit->host().use_gptp_state_source(1, network_b).has_value());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_FALSE(kit->host().net_handlers(0)->announce_tap());
+    EXPECT_FALSE(kit->host().net_handlers(1)->announce_tap());
+    std::vector<std::vector<uint8_t>> sent;
+    record_notifications(kit, TALKER_ID, sent);
+    bring_up_interface(kit, 0, 2);
+    bring_up_interface(kit, 1, 2);
+    EXPECT_FALSE(kit->host().gptp_locked(0));  // Announce events change nothing under a source
+    EXPECT_FALSE(kit->host().gptp_locked(1));
+
+    network_a.supply(3'000'000'000, stack_state(GM_A, {BRIDGE_A}));
+    EXPECT_TRUE(kit->host().gptp_locked(0));
+    EXPECT_FALSE(kit->host().gptp_locked(1));
+    network_b.supply(3'000'000'001, stack_state(GM_B, {BRIDGE_B}));
+    EXPECT_TRUE(kit->host().gptp_locked(1));
+    EXPECT_EQ(kit->host().avb_info(0).gptp_grandmaster_id.to_uint64(), GM_A.to_uint64());
+    EXPECT_EQ(kit->host().avb_info(1).gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
+    EXPECT_TRUE(as_path_ids(kit, 0).size() >= 2 && as_path_ids(kit, 0)[1] == BRIDGE_A.to_uint64());
+    EXPECT_TRUE(as_path_ids(kit, 1).size() >= 2 && as_path_ids(kit, 1)[1] == BRIDGE_B.to_uint64());
+    int const paths_0 = as_path_notifications(sent, 0);
+    int const infos_0 = avb_info_notifications(sent, 0);
+
+    network_b.supply(4'000'000'000, stack_state(GM_B));  // network B's path shortens: interface 1 alone is told
+    EXPECT_EQ(as_path_notifications(sent, 0), paths_0);
+    EXPECT_EQ(avb_info_notifications(sent, 0), infos_0);
+    EXPECT_EQ(as_path_notifications(sent, 1), 2);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
 }
 
 // IEEE 802.1Q 35.2.2.8 on the stream of interface 1: a restart with another address holds it back on
