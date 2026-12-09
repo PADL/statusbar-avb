@@ -5910,6 +5910,45 @@ TEST(avb_entity_kit_user_names, a_jack_takes_a_name_too_and_keeps_it_over_a_rest
     EXPECT_TRUE(again.stop(CLOCK_TEST_START));
 }
 
+// Every kind of node on one interface has the same entity ID. What a controller set on one model is
+// not applied to another, and is there again when the first model is back.
+TEST(avb_entity_kit_user_names, a_name_saved_for_one_model_is_not_given_to_another_model_of_the_same_entity)
+{
+    using namespace atdecc::aem;
+    OwnStateDir const dir;
+    NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
+    auto audio = make_io_config(LISTENER_ID, "milan13");
+    audio.state_dir = dir.state.string();
+    auto generator = crf_generator_config(dir.state.string());
+    generator.entity_id = LISTENER_ID;
+    // Neither is given a model ID: each has the one derived from its model, as the tools' entities do.
+    audio.entity_model_id = Eui64{};
+    generator.entity_model_id = Eui64{};
+    EXPECT_NE(entity_model_id_of(audio), entity_model_id_of(generator));
+    auto const entity_dir = dir.state / entity_state_dir_name(LISTENER_ID);
+    {
+        KitUnderTest kit{audio};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_EQ(name_command(kit, output, "Mix out").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    EXPECT_EQ(text_of(entity_dir / "model"), entity_state_dir_name(entity_model_id_of(audio)) + "\n");
+    {
+        KitUnderTest kit{generator};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_NE(name_command(kit, output).second, std::string{"Mix out"});
+        EXPECT_FALSE(name_command(kit, output).second.empty());  // the generator model's own
+        EXPECT_EQ(name_command(kit, output, "Clock out").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    EXPECT_EQ(text_of(entity_dir / "model"), entity_state_dir_name(entity_model_id_of(generator)) + "\n");
+    EXPECT_TRUE(std::filesystem::exists(entity_dir / ("model-" + entity_state_dir_name(entity_model_id_of(audio))) / "user-names"));
+    KitUnderTest again{audio};
+    EXPECT_TRUE(again.start(CLOCK_TEST_START));
+    EXPECT_EQ(name_command(again, output).second, std::string{"Mix out"});
+    EXPECT_TRUE(again.stop(CLOCK_TEST_START));
+}
+
 TEST(avb_entity_kit_user_names, the_group_name_and_object_names_are_saved_and_in_force_again_after_a_restart)
 {
     using namespace atdecc::aem;
