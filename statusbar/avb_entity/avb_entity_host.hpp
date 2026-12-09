@@ -603,8 +603,11 @@ class AvbEntityHost
     /// AVB interface @p i's source changed at @p now_ns from @p before: its grandmaster, path and lock follow.
     void follow_gptp_state(uint16_t i, int64_t now_ns, nanoavb::GptpState const& before);
     /// Over AVB_INTERFACE @p index's @p rt, what its interface's supplied source names of this system's PTP Instance:
-    /// its clockIdentity when the NIC is known, and its params and domain; nothing without a source.
+    /// its clockIdentity, with or without a NIC MAC, and its params and domain; nothing without a source.
     void apply_supplied_instance(uint16_t index, nanoavb::AvbInterfaceRuntime& rt) const;
+    /// @p rt, which holds nothing yet, as the MAC and port AVB_INTERFACE @p index serves (the model's, or its
+    /// handler's), so a supplied clockIdentity reaches the descriptor without a readable MAC. False: none served.
+    [[nodiscard]] auto served_identity(uint16_t index, nanoavb::AvbInterfaceRuntime& rt) const -> bool;
     /// AVB_INTERFACE's runtime applied again when the source's @p state moved its PTP Instance from @p before: its
     /// clockIdentity, params or domain.
     void follow_source_instance(nanoavb::GptpState const& state, nanoavb::GptpState const& before);

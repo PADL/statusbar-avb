@@ -515,7 +515,8 @@ identity need not be the AVB NIC's. It also names this system's PTP Instance
 (`clock_identity`): one clockIdentity for all of its ports (IEEE 802.1AS-2020
 Clauses 8.5.2.2, 10.2.4.22), so a stack over several NICs names the one it
 derived from its first, and the AVB_INTERFACE descriptor's clock_identity
-reports it (`gptp_state_for_ptp4l` gives ptp4l's DEFAULT_DATA_SET
+reports it, with or without a readable NIC MAC (without one, the descriptor
+keeps the MAC it serves) (`gptp_state_for_ptp4l` gives ptp4l's DEFAULT_DATA_SET
 clockIdentity). A stack may also name the instance's params
 (`instance_params`): AVB_INTERFACE's priority1, clockQuality, priority2 and
 message intervals then report them with the state's domain (IEEE 1722.1-2021

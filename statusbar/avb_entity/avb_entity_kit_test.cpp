@@ -3705,6 +3705,28 @@ TEST(avb_entity_kit_gptp, a_supplied_ptp_instances_params_are_read_in_avb_interf
     EXPECT_EQ(static_cast<uint8_t>(read.priority2), static_cast<uint8_t>(model.priority2));
 }
 
+// A supplied clockIdentity reaches AVB_INTERFACE without a readable NIC MAC (this kit's interface has none): the
+// descriptor keeps the MAC it serves and reports the PTP Instance's clock, and a later one (IEEE 1722.1-2021 7.2.8).
+TEST(avb_entity_kit_gptp, a_supplied_clock_is_read_in_avb_interface_without_a_nic_mac)
+{
+    constexpr uint64_t PTP_CLOCK = 0x507C'6FFF'FE69'C4BAULL;
+    constexpr uint64_t RESTARTED_CLOCK = 0x507C'6FFF'FE69'C4BCULL;
+    StackKit k;
+    auto const model = read_avb_interface(k.m);
+    EXPECT_EQ(model.clock_identity.to_uint64(), KIT_CLOCK);
+    auto state = stack_naming(STACK_GM);
+    state.path_trace.push_back(ieee::Eui64{}.from_uint64(PTP_CLOCK));
+    state.clock_identity = gptp::ClockIdentity{PTP_CLOCK};
+    k.stack.supply(MilanKit::steady_ns(), state);
+    auto const read = read_avb_interface(k.m);
+    EXPECT_EQ(read.clock_identity.to_uint64(), PTP_CLOCK);
+    EXPECT_EQ(read.clock_identity.to_uint64(), reported_as_path(k.m).back());
+    EXPECT_EQ(read.mac_address, model.mac_address);
+    state.clock_identity = gptp::ClockIdentity{RESTARTED_CLOCK};
+    k.stack.supply(MilanKit::steady_ns(), state);
+    EXPECT_EQ(read_avb_interface(k.m).clock_identity.to_uint64(), RESTARTED_CLOCK);
+}
+
 // AVB_INTERFACE's domain_number is the supplied state's: a change of domain alone is read (IEEE 1722.1-2021 7.2.8).
 TEST(avb_entity_kit_gptp, a_supplied_domain_change_alone_is_read_in_avb_interface)
 {

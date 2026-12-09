@@ -651,7 +651,7 @@ void AvbEntityHost::apply_supplied_instance(uint16_t const index, nanoavb::AvbIn
         return;
     }
     auto const& state = source->gptp_state();
-    if (rt.identity_valid && state.clock_identity.is_set()) {
+    if (state.clock_identity.is_set() && (rt.identity_valid || served_identity(index, rt))) {
         rt.clock_identity = state.clock_identity.to_eui64();  // the PTP Instance's: one clockIdentity for all of its ports
     }
     if (state.instance_params.has_value()) {
@@ -659,6 +659,19 @@ void AvbEntityHost::apply_supplied_instance(uint16_t const index, nanoavb::AvbIn
         rt.gptp = *state.instance_params;
         rt.domain_number = state.domain_number;
     }
+}
+
+auto AvbEntityHost::served_identity(uint16_t const index, nanoavb::AvbInterfaceRuntime& rt) const -> bool
+{
+    atdecc::aem::DescriptorAvbInterface desc{};
+    nanoavb::DescriptorId const id{
+        .ref = {.configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_AVB_INTERFACE, .descriptor_index = index}};
+    if (handler_ == nullptr || !handler_->on_get_avb_interface(id, desc)) {
+        return false;
+    }
+    rt = nanoavb::AvbInterfaceRuntime{
+        .identity_valid = true, .mac_address = desc.mac_address, .port_number = desc.port_number.get()};
+    return true;
 }
 
 auto AvbEntityHost::avb_info(uint16_t const index) const -> nanoavb::AvbInfo
