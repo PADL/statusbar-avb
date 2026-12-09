@@ -99,6 +99,14 @@ enum class GrandmasterTransition : uint8_t
     own,        ///< this entity's own clock, first named: its time base does not step
 };
 
+/// What an AVB interface's last unsolicited GET_AVB_INFO carried: the answer, and its propagation delay as known or
+/// unknown (a measured 0 ns is known), the baseline the next is measured from (Milan v1.3 Table 5.20).
+struct NotifiedAvbInfo
+{
+    nanoavb::AvbInfo info{};
+    std::optional<uint32_t> propagation_delay_ns{};
+};
+
 /// The shared AVB entity control plane: state machines + NanoAvbComponents + net
 /// handlers + lifecycle. Owned by a concrete entity (composition). Non-copyable and
 /// non-movable (NanoAvbComponents pins itself), so build it in place in the entity's
@@ -559,8 +567,8 @@ class AvbEntityHost
     /// Record the link @p now of AVB interface @p avb_interface, and notify GET_AVB_INFO when controllers
     /// are owed it (refresh_avb_info).
     void follow_link(uint16_t avb_interface, Ptp4lLink const& now);
-    /// Whether GET_AVB_INFO @p info of interface @p i differs from the last notification's enough to send.
-    [[nodiscard]] auto avb_info_owed(uint16_t i, nanoavb::AvbInfo const& info) const -> bool;
+    /// Whether GET_AVB_INFO @p now of interface @p i differs from the last notification's enough to send.
+    [[nodiscard]] auto avb_info_owed(uint16_t i, NotifiedAvbInfo const& now) const -> bool;
     /// @p info notified for interface @p i: through ADP's grandmaster for interface 0, else unsolicited alone.
     void send_avb_info(uint16_t i, nanoavb::AvbInfo const& info);
     /// The link GET_AVB_INFO reports for AVB interface @p i: its ptp4l's, the delay an owner told before it.
@@ -736,7 +744,7 @@ class AvbEntityHost
         std::optional<nanoavb::AvbInfo> info{};
     };
     std::vector<MirroredInterface> mirrored_{};
-    std::array<nanoavb::AvbInfo, nanoavb::MAX_AVB_INTERFACES> notified_avb_info_{};  ///< what each last notification carried
+    std::array<NotifiedAvbInfo, nanoavb::MAX_AVB_INTERFACES> notified_avb_info_{};  ///< what each last notification carried
     /// The clock identity AVB_INTERFACE 0 reports (apply_interface_runtime).
     std::optional<ieee::Eui64> own_clock_identity_{};
 
