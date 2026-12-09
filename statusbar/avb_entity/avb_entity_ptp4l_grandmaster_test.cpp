@@ -218,6 +218,49 @@ TEST(ptp4l_grandmaster, a_parent_without_a_path_trace_gives_the_grandmaster_then
     EXPECT_TRUE(grandmaster.path_trace.front() == kOwnClock);
 }
 
+// AVB_INTERFACE's gPTP params are ptp4l's (IEEE 1722.1-2021 Clause 7.2.8): DEFAULT_DATA_SET's priorities and
+// clockQuality, the latter as GRANDMASTER_SETTINGS_NP last answered, with the followed port's intervals, whether or
+// not a grandmaster is named; none until the port's PORT_DATA_SET is known.
+TEST(ptp4l_grandmaster, the_instance_params_are_ptp4ls_defaults_and_the_followed_ports_intervals)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::master, 2, 2);
+    state.default_data_set->priority1 = 128;
+    state.default_data_set->clock_class = 248;
+    state.default_data_set->clock_accuracy = 0xFE;
+    state.default_data_set->offset_scaled_log_variance = 0xFFFF;
+    state.default_data_set->priority2 = 128;
+    EXPECT_FALSE(gptp_state_for_ptp4l(state, 0).instance_params.has_value());
+    state.port_intervals =
+        ptpclient::PortIntervals{.log_sync_interval = -3, .log_announce_interval = 0, .log_min_pdelay_req_interval = 0};
+    auto const params = gptp_state_for_ptp4l(state, 0).instance_params.value_or(nanoavb::PtpInstanceParams{});
+    EXPECT_EQ(params.priority1, uint8_t{128});
+    EXPECT_EQ(params.priority2, uint8_t{128});
+    EXPECT_EQ(params.clock_class, uint8_t{248});
+    EXPECT_EQ(params.offset_scaled_log_variance, uint16_t{0xFFFF});
+    EXPECT_EQ(params.log_sync_interval, int8_t{-3});
+
+    state.grandmaster_settings =
+        ptpclient::GrandmasterSettingsNp{.clock_class = 6, .clock_accuracy = 0x21, .offset_scaled_log_variance = 0x4E5D};
+    auto const set = gptp_state_for_ptp4l(state, 0).instance_params.value_or(nanoavb::PtpInstanceParams{});
+    EXPECT_EQ(set.clock_class, uint8_t{6});
+    EXPECT_EQ(set.clock_accuracy, uint8_t{0x21});
+    EXPECT_EQ(set.offset_scaled_log_variance, uint16_t{0x4E5D});
+    EXPECT_EQ(set.priority1, uint8_t{128});
+
+    state.port_state = PortState::listening;  // no grandmaster on its link: the instance's params still
+    EXPECT_FALSE(gptp_state_for_ptp4l(state, 0).grandmaster.is_set());
+    EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).instance_params == set);
+
+    // Its own grandmaster: PARENT_DATA_SET is its defaultDS, notified when a SET changes it.
+    auto own = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master);
+    own.port_intervals = state.port_intervals;
+    own.parent->grandmaster_clock_class = 13;
+    auto const served = gptp_state_for_ptp4l(own, 0).instance_params.value_or(nanoavb::PtpInstanceParams{});
+    EXPECT_EQ(served.clock_class, uint8_t{13});
+    EXPECT_EQ(served.priority1, uint8_t{246});
+    EXPECT_EQ(served.priority2, uint8_t{248});
+}
+
 // A report says what ptp4l has chosen once it answers and has said every port's state (DEFAULT_DATA_SET's
 // numberPorts): after a fetch the PORT_DATA_SETs come one by one, and a first port alone says nothing yet, whether
 // ptp4l follows another clock or its own; an unreachable ptp4l, or one whose port count is unknown, neither.
