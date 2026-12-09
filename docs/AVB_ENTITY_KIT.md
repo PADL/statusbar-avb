@@ -535,7 +535,8 @@ follows while that port carries its time (SLAVE, UNCALIBRATED, MASTER,
 PRE_MASTER, PASSIVE), or its own clock only while that port is MASTER and it
 may be grandmaster; none while it LISTENs or is FAULTY, whatever ptp4l's other
 ports do, and none from a ptp4l without that port; its PATH_TRACE_LIST as the
-path, or the grandmaster then ptp4l's clock when the list is empty or refused
+path, or the grandmaster then ptp4l's clock when the list is empty or refused,
+an empty list held for a new grandmaster included
 (a parent that sends no path trace, such as a PTPv1 grandmaster on another
 port, leaves it empty: IEEE 802.1AS-2020 Clause 10.3.11.2.1 (d)), so the path
 ends at the clock AVB_INTERFACE reports. It supplies only reports `ptp4l_report_settled` accepts, keeping its last
