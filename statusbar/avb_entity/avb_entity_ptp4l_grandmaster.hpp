@@ -36,7 +36,7 @@ namespace statusbar::avb_entity {
 [[nodiscard]] auto ptp4l_report_settled(ptpclient::PtpManagementState const& state) noexcept -> bool;
 
 /// The gPTP state of ptp4l's @p state in @p domain, for a host's nanoavb::SuppliedGptpState: the grandmaster
-/// ptp4l_names_grandmaster() gives on the followed port, none without one; a path from it to ptp4l's clock_identity
+/// ptp4l_names_grandmaster() gives, none while a followed port is unnamed; a path from it to ptp4l's clock_identity
 /// (DEFAULT_DATA_SET's); the instance's params once DEFAULT_DATA_SET and the followed port's intervals are known.
 [[nodiscard]] auto gptp_state_for_ptp4l(ptpclient::PtpManagementState const& state, uint8_t domain) -> nanoavb::GptpState;
 
