@@ -528,6 +528,10 @@ class GptpAnnounceHandler final
     /// grandmaster is lost. Call before the first Announce.
     void use_followed_grandmaster() noexcept { source_ = GrandmasterSource::followed; }
 
+    /// This system's own clock identity (thisClock, IEEE 802.1AS-2020 Clause 10.2.4.22): the raw socket also
+    /// receives the host gPTP instance's own Announces: between its grandmaster and another, the better is in force.
+    void set_own_clock_identity(gptp::ClockIdentity const& own) noexcept { own_clock_identity_ = own; }
+
     /// Where grandmaster_identity() comes from.
     [[nodiscard]] auto grandmaster_source() const noexcept -> GrandmasterSource { return source_; }
 
@@ -546,7 +550,8 @@ class GptpAnnounceHandler final
     void follow_grandmaster(int64_t now_ns, FollowedGrandmaster const& followed);
 
     /// Handle one Announce received at @p now_ns, @p path_trace its PATH_TRACE
-    /// (parse_announce_path_trace): record it, then tell the callbacks what changed.
+    /// (parse_announce_path_trace): record it, then tell the callbacks what changed; this system's own is
+    /// ignored under a better grandmaster, and another's worse than this system's own is too (set_own_clock_identity).
     /// on_ready() calls this for every Announce the socket delivers; a test can call it directly.
     void observe_announce(int64_t now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace = {});
 
@@ -554,7 +559,7 @@ class GptpAnnounceHandler final
     /// alone when it carried none; empty while no grandmaster is in force.
     [[nodiscard]] auto path_trace() const noexcept -> AsPath const& { return path_trace_; }
 
-    /// The grandmaster in force, the path trace and the last Announce's domain; never its own grandmaster.
+    /// The grandmaster in force, own when it is set_own_clock_identity()'s, the path trace and the last Announce's domain.
     [[nodiscard]] auto gptp_state() const -> GptpState override;
 
     [[nodiscard]] auto grandmaster() const noexcept -> gptp::ClockIdentity override { return grandmaster_identity_; }
@@ -590,6 +595,10 @@ class GptpAnnounceHandler final
     [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
 
   private:
+    /// Whether @p announce names a worse grandmaster than the one in force (IEEE 802.1AS-2020 Clause 10.3.5) where one
+    /// of the two is this system's own: its own Announces (Clause 10.3.11.2.1 (a)) and the host's choice do not flip.
+    [[nodiscard]] auto announce_outranked(gptp::AnnounceMessage const& announce) const noexcept -> bool;
+
     /// observe_announce() before its observer is told: record @p announce, then follow what it names.
     void record_announce(int64_t now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace);
 
@@ -617,6 +626,7 @@ class GptpAnnounceHandler final
     GrandmasterChangedFn on_grandmaster_changed_;
     AsPath path_trace_{};
     gptp::ClockIdentity grandmaster_identity_{};
+    gptp::ClockIdentity own_clock_identity_{};  ///< unset: no Announce is known to be this system's own
     GrandmasterSource source_{GrandmasterSource::announces};
     int64_t last_announce_time_ns_{0};
     gptp::AnnounceMessage last_announce_{};

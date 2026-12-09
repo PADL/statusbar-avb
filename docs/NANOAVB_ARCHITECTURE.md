@@ -577,7 +577,12 @@ declared lost. The log interval is clamped to [-3, 4] (125 ms to 16 s). The
 grandmaster state feeds the talker's AVTP `tu` bit (Milan v1.2 Section
 4.3.5.2, Annex B.1.1). The socket receives the host's own transmissions, so a
 local ptp4l that is grandmaster keeps `has_grandmaster()` true with its own
-Announces. `path_trace()` is the last Announce's path trace TLV (IEEE
+Announces. Told the host's clock identity (`set_own_clock_identity`), the
+handler keeps the better of the host's grandmaster and another in force (IEEE
+802.1AS-2020 Clauses 10.3.5, 10.3.11.2.1 (a)): an own Announce under a better
+grandmaster, and another's naming one worse than the host's own, change
+nothing, so the two do not flip. Between two other grandmasters the latest
+Announce stands, as without the identity. `path_trace()` is the last Announce's path trace TLV (IEEE
 802.1AS-2020 Clause 10.6.3.3), served by GET_AS_PATH (IEEE 1722.1-2021 Clause
 7.4.41, Milan v1.2 Section 5.4.2.24) and notified when it changes (Table
 5.22).
