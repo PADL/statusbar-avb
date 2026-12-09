@@ -402,11 +402,20 @@ auto AvbEntityHost::as_path(uint16_t const index, nanoavb::AsPath& path) const -
     if (index != 0 && (storage == nullptr || !storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, index))) {
         return false;
     }
-    // An interface the control plane runs on answers its own path; one the model has beyond them, interface 0's.
-    auto const* const source = gptp_source(index < run_count_ ? index : 0);
-    path =
-        source != nullptr ? compose_as_path(source->gptp_state().path_trace, interface_clock_identity(index)) : nanoavb::AsPath{};
+    path = reported_as_path(index);
     return true;
+}
+
+auto AvbEntityHost::reported_as_path(uint16_t const index) const -> nanoavb::AsPath
+{
+    // An interface the control plane runs on answers its own path; one the model has beyond them, interface 0's. A
+    // supplied path is complete as given; the Announce tap's trace gets this interface's clock (IEEE 802.1AS-2020 10.3.9.23).
+    auto const i = index < run_count_ ? index : uint16_t{0};
+    if (auto const* const supplied = gptp_state_sources_.at(i); supplied != nullptr) {
+        return supplied->gptp_state().path_trace;
+    }
+    auto const* const tap = gptp_source(i);
+    return tap != nullptr ? compose_as_path(tap->gptp_state().path_trace, interface_clock_identity(index)) : nanoavb::AsPath{};
 }
 
 auto AvbEntityHost::gptp_source(uint16_t const i) const -> nanoavb::GptpStateSource const*
@@ -604,6 +613,9 @@ auto AvbEntityHost::interface_runtime(uint16_t const index, std::optional<ieee::
     -> nanoavb::AvbInterfaceRuntime
 {
     auto rt = nic_runtime(mac);
+    if (auto const clock = supplied_clock_identity(index < run_count_ ? index : 0); rt.identity_valid && clock.is_set()) {
+        rt.clock_identity = clock.to_eui64();  // the PTP Instance's: one clockIdentity for all of its ports
+    }
     auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
         return x.index == index && x.descriptor.has_value();
     });
@@ -628,6 +640,12 @@ auto AvbEntityHost::interface_runtime(uint16_t const index, std::optional<ieee::
         rt.log_pdelay_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_pdelay_interval));
     }
     return rt;
+}
+
+auto AvbEntityHost::supplied_clock_identity(uint16_t const i) const -> gptp::ClockIdentity
+{
+    auto const* const source = gptp_state_sources_.at(i);
+    return source != nullptr ? source->gptp_state().clock_identity : gptp::ClockIdentity{};
 }
 
 auto AvbEntityHost::avb_info(uint16_t const index) const -> nanoavb::AvbInfo
@@ -901,12 +919,20 @@ void AvbEntityHost::follow_gptp_state(uint16_t const i, int64_t const now_ns, na
 {
     auto const state = gptp_state_sources_.at(i)->gptp_state();
     follow_source_grandmaster(i, state, before);
-    if (!std::ranges::equal(state.path_trace, before.path_trace)) {
-        (void)components_.aem_handler.notify_as_path_changed(i);  // IEEE 1722.1-2021 Clause 7.4.41
-    }
+    follow_source_path(i, state, before);
     // The lock first: one GET_AVB_INFO carries the grandmaster with the AS_CAPABLE the lock brings.
     follow_gptp_lock(i, TimePoint{std::chrono::nanoseconds{now_ns}});
     refresh_avb_info(i);
+}
+
+void AvbEntityHost::follow_source_path(uint16_t const i, nanoavb::GptpState const& state, nanoavb::GptpState const& before)
+{
+    if (state.clock_identity != before.clock_identity) {
+        apply_interface_runtime();  // AVB_INTERFACE's clock_identity is the PTP Instance's
+    }
+    if (!std::ranges::equal(state.path_trace, before.path_trace)) {
+        (void)components_.aem_handler.notify_as_path_changed(i);  // IEEE 1722.1-2021 Clause 7.4.41
+    }
 }
 
 void AvbEntityHost::follow_source_grandmaster(uint16_t const i, nanoavb::GptpState const& state, nanoavb::GptpState const& before)

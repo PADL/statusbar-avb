@@ -143,7 +143,8 @@ refusal is not reported in `state().refused`).
 A client given `path_trace_period_ns` also asks for PATH_TRACE_LIST (managementId
 0x2015, IEEE 802.1AS-2020 Clause 14.6) once a period and at each
 PARENT_DATA_SET: `state().path_trace` is its pathSequence, grandmaster first,
-ptp4l's own clock last. A new grandmaster's is asked for at once and the last
+ptp4l's own clock last; empty when ptp4l's parent sends no path trace, and ptp4l
+then sends none (IEEE 802.1AS-2020 Clauses 10.3.11.2.1 (d), 10.3.16.2.1 (f)). A new grandmaster's is asked for at once and the last
 one's is held until it comes (`state().path_trace_awaited`), so a host sees the
 path change once per grandmaster. A ptp4l that refuses it is not asked again
 until it is found again (`state().path_trace_refused`), and the held path is
