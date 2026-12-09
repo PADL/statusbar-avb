@@ -1032,6 +1032,61 @@ TEST(ptp_management, without_a_subscription_the_followed_port_s_cmlds_is_polled)
     std::filesystem::remove_all(dir);
 }
 
+// Asked for (path_trace_period_ns), PATH_TRACE_LIST is fetched with each PARENT_DATA_SET and once a period, and its
+// answer reported. A ptp4l that refuses it (a linuxptp without it) is not asked again, and the refusal is reported.
+TEST(ptp_management, the_path_trace_is_polled_until_refused)
+{
+    auto const dir = socket_dir("path-trace");
+    Ptp4l ptp4l{dir};
+    PtpManagementState seen{};
+    auto client = PtpManagementClient::create(
+        PtpManagementConfig{.uds_address = ptp4l.path, .subscription_duration_s = 60, .path_trace_period_ns = SECOND},
+        [&](PtpManagementState const& state) { seen = state; });
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    c.handle(PARENT_RESPONSE, 0);
+    EXPECT_EQ(count(ptp4l.drain(), management_id::path_trace_list, ManagementAction::get), 1);
+    std::vector<uint8_t> const trace{
+        0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, 0x00, 0x1B, 0x21, 0xFF, 0xFE, 0xAA, 0xBB, 0xCC};
+    c.handle(response(management_id::path_trace_list, trace), 10);
+    EXPECT_TRUE(seen.path_trace.has_value() && seen.path_trace->path.size() == 2 && seen.path_trace->path.front() == GM);
+    c.tick(SECOND / 2);
+    c.tick(SECOND / 2 + 1);
+    EXPECT_EQ(count(ptp4l.drain(), management_id::path_trace_list, ManagementAction::get), 1);  // the first period
+
+    auto error = response(0, {});
+    error.resize(48);
+    error.insert(error.end(), {0x00, 0x02, 0x00, 0x08, 0x00, 0x06, 0x20, 0x15, 0x00, 0x00, 0x00, 0x00});  // NOT_SUPPORTED
+    error[3] = static_cast<uint8_t>(error.size());
+    c.handle(error, SECOND);
+    EXPECT_TRUE(seen.path_trace_refused);
+    c.tick(3 * SECOND);
+    c.handle(PARENT_RESPONSE, 3 * SECOND + 1);
+    EXPECT_EQ(count(ptp4l.drain(), management_id::path_trace_list, ManagementAction::get), 0);
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
+// Not asked for (the default), PATH_TRACE_LIST is never fetched.
+TEST(ptp_management, the_path_trace_is_not_asked_for_by_default)
+{
+    auto const dir = socket_dir("no-path-trace");
+    Ptp4l ptp4l{dir};
+    auto client = PtpManagementClient::create(PtpManagementConfig{.uds_address = ptp4l.path}, [](PtpManagementState const&) {});
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    (*client)->handle(PARENT_RESPONSE, 0);
+    (*client)->tick(5 * SECOND);
+    EXPECT_EQ(count(ptp4l.drain(), management_id::path_trace_list, ManagementAction::get), 0);
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
 #endif  // __linux__
 
 TEST_MAIN(statusbar_ptpclient, ptpclient_management_functional_test)
