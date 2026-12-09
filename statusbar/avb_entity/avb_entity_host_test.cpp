@@ -557,12 +557,25 @@ TEST(avb_entity_host_avb_info, as_capable_follows_the_gptp_stack_s_port)
     EXPECT_TRUE((host->avb_info(0).flags & AS_CAPABLE) == 0);
 }
 
+namespace {
+
+/// A gPTP stack's state naming @p grandmaster (this entity's own clock when @p own), its path that grandmaster alone.
+auto stack_naming(statusbar::ieee::Eui64 const grandmaster, bool const own = false) -> statusbar::nanoavb::GptpState
+{
+    statusbar::nanoavb::GptpState state{.grandmaster = statusbar::gptp::ClockIdentity{grandmaster}, .own_grandmaster = own};
+    state.path_trace.push_back(grandmaster);
+    return state;
+}
+
+}  // namespace
+
 // AVTP tu follows the gPTP stack's grandmaster (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Annex B.1.1): none yet and
 // none named are losses, the first named, another or one after none a change, a repeat nothing, and the integrator's
 // own clock (a boundary clock's, not this NIC's) its own transition once; the Announce handler tells nothing then.
-TEST(avb_entity_host_counters, parent_reports_notify_their_grandmaster_transition)
+TEST(avb_entity_host_counters, a_gptp_state_source_notifies_its_grandmaster_transitions)
 {
     using statusbar::avb_entity::GrandmasterTransition;
+    statusbar::nanoavb::SuppliedGptpState stack;
     auto const blob = make_interface_blob(248);
     auto host = make_host_from_blob(blob);
     std::vector<GrandmasterTransition> told;
@@ -570,24 +583,23 @@ TEST(avb_entity_host_counters, parent_reports_notify_their_grandmaster_transitio
     auto const gm_a = statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL);
     auto const gm_b = statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'6677ULL);
     auto const boundary = statusbar::ieee::Eui64{}.from_uint64(0x001B'21FF'FE00'0001ULL);  // a boundary clock's, not this NIC's
-    host->use_parent_grandmaster();
-    host->use_parent_grandmaster();
-    host->notify_parent_grandmaster(gm_a);
-    host->notify_parent_grandmaster(gm_a);
-    host->notify_parent_grandmaster(gm_b);
-    host->notify_parent_grandmaster_loss();
-    host->notify_parent_grandmaster_loss();
-    host->notify_parent_grandmaster(gm_b);
-    host->notify_own_grandmaster(boundary);
+    EXPECT_TRUE(host->use_gptp_state_source(stack).has_value());
+    EXPECT_TRUE(host->use_gptp_state_source(stack).has_value());
+    stack.supply(0, stack_naming(gm_a));
+    stack.supply(0, stack_naming(gm_a));
+    stack.supply(0, stack_naming(gm_b));
+    stack.supply(0, {});
+    stack.supply(0, {});
+    stack.supply(0, stack_naming(gm_b));
+    stack.supply(0, stack_naming(boundary, true));
     EXPECT_TRUE(host->own_grandmaster_in_force());
-    host->notify_own_grandmaster(boundary);
-    host->notify_parent_grandmaster(gm_a);
+    stack.supply(0, stack_naming(boundary, true));
+    stack.supply(0, stack_naming(gm_a));
     EXPECT_FALSE(host->own_grandmaster_in_force());
     host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'8899ULL});
     host->notify_grandmaster_lost();
     using enum GrandmasterTransition;
-    std::vector<GrandmasterTransition> const expected{
-        lost, changed, unchanged, changed, lost, lost, changed, own, unchanged, changed};
+    std::vector<GrandmasterTransition> const expected{lost, changed, changed, lost, changed, own, changed};
     EXPECT_TRUE(told == expected);
 }
 
@@ -613,9 +625,10 @@ TEST(avb_entity_host_counters, an_announce_timeout_makes_a_capable_entity_its_ow
 }
 
 // GET_AVB_INFO's gptp_grandmaster_id is ADP's (IEEE 1722.1-2021 Clauses 6.2.2.16, 7.4.40.2): the grandmaster in
-// force, through an Announce, a loss, the parent data set and an Announce while that is the source.
+// force, through an Announce, a loss, a gPTP stack's state and an Announce while that is the source.
 TEST(avb_entity_host_avb_info, get_avb_info_names_the_grandmaster_adp_names)
 {
+    statusbar::nanoavb::SuppliedGptpState stack;
     auto const blob = make_interface_blob(248);
     auto host = make_host_from_blob(blob);
     auto& adp = host->components().adp_advertiser;
@@ -629,7 +642,8 @@ TEST(avb_entity_host_avb_info, get_avb_info_names_the_grandmaster_adp_names)
     host->notify_grandmaster_lost();
     EXPECT_TRUE(same());
     auto const gm_b = statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'6677ULL);
-    host->notify_parent_grandmaster(gm_b);
+    EXPECT_TRUE(host->use_gptp_state_source(stack).has_value());
+    stack.supply(0, stack_naming(gm_b));
     EXPECT_EQ(host->avb_info(0).gptp_grandmaster_id, gm_b);
     EXPECT_TRUE(same());
     host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'8899ULL});
@@ -682,14 +696,15 @@ TEST(avb_entity_host_avb_info, an_entity_that_cannot_be_grandmaster_names_none_a
 // parent data set's grandmaster once it reports one.
 TEST(avb_entity_host_avb_info, a_parent_data_set_naming_none_names_none)
 {
+    statusbar::nanoavb::SuppliedGptpState stack;
     auto const blob = make_interface_blob(248);
     auto host = make_host_from_blob(blob);
     host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL});
-    host->use_parent_grandmaster();
+    EXPECT_TRUE(host->use_gptp_state_source(stack).has_value());
     EXPECT_EQ(named_grandmaster(host), uint64_t{0});
     host->notify_grandmaster_lost();
     EXPECT_EQ(named_grandmaster(host), uint64_t{0});
-    host->notify_parent_grandmaster(statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'6677ULL));
+    stack.supply(0, stack_naming(statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'6677ULL)));
     EXPECT_EQ(named_grandmaster(host), uint64_t{0x0011'22FF'FE33'6677ULL});
 }
 
@@ -697,37 +712,39 @@ TEST(avb_entity_host_avb_info, a_parent_data_set_naming_none_names_none)
 // ADP name none until it names one again.
 TEST(avb_entity_host_grandmaster, a_parent_data_set_losing_its_grandmaster_names_none)
 {
+    statusbar::nanoavb::SuppliedGptpState stack;
     auto const blob = make_interface_blob(248);
     auto host = make_host_from_blob(blob);
     auto const gm_a = statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL);
     auto const gm_b = statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'6677ULL);
-    host->use_parent_grandmaster();
-    host->notify_parent_grandmaster(gm_a);
+    EXPECT_TRUE(host->use_gptp_state_source(stack).has_value());
+    stack.supply(0, stack_naming(gm_a));
     EXPECT_EQ(named_grandmaster(host), gm_a.to_uint64());
-    host->notify_parent_grandmaster_loss();
+    stack.supply(0, {});
     EXPECT_EQ(named_grandmaster(host), uint64_t{0});
-    host->notify_parent_grandmaster(gm_a);
+    stack.supply(0, stack_naming(gm_a));
     EXPECT_EQ(named_grandmaster(host), gm_a.to_uint64());
-    host->notify_parent_grandmaster_loss();
+    stack.supply(0, {});
     EXPECT_EQ(named_grandmaster(host), uint64_t{0});
-    host->notify_parent_grandmaster(gm_b);
+    stack.supply(0, stack_naming(gm_b));
     EXPECT_EQ(named_grandmaster(host), gm_b.to_uint64());
 }
 
-// use_parent_grandmaster after an Announce: the Announce handler's grandmaster in force is dropped, and
+// use_gptp_state_source after an Announce: the Announce handler's grandmaster in force is dropped, and
 // its grandmasters found or lost (the local ptp4l's own among them) change nothing.
-TEST(avb_entity_host_grandmaster, use_parent_grandmaster_drops_the_announce_handler_s_grandmaster)
+TEST(avb_entity_host_grandmaster, use_gptp_state_source_drops_the_announce_handler_s_grandmaster)
 {
+    statusbar::nanoavb::SuppliedGptpState stack;
     auto const blob = make_interface_blob(248);
     auto host = make_host_from_blob(blob);
     host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'7788ULL});  // before: in force
-    host->use_parent_grandmaster();
-    host->use_parent_grandmaster();                                                              // again: nothing more
+    EXPECT_TRUE(host->use_gptp_state_source(stack).has_value());
+    EXPECT_TRUE(host->use_gptp_state_source(stack).has_value());                                 // again: nothing more
     host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x70B3'D5FF'FEED'0001ULL});  // ptp4l's own Announces
     host->notify_grandmaster_lost();
     host->notify_grandmaster_changed(statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'6677ULL});
     EXPECT_EQ(named_grandmaster(host), uint64_t{0});  // the stack has named none yet
-    host->notify_parent_grandmaster(statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL));
+    stack.supply(0, stack_naming(statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL)));
     EXPECT_EQ(named_grandmaster(host), uint64_t{0x0011'22FF'FE33'4455ULL});
 }
 
