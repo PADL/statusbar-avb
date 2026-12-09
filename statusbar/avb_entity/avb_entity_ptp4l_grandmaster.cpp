@@ -52,17 +52,19 @@ void describe(nanoavb::FollowedGrandmaster& followed, ptpclient::ParentDataSet c
 }
 
 /// The path from @p grandmaster to ptp4l's @p clock in its @p state: its PATH_TRACE_LIST when that starts at the
-/// grandmaster, the last one held while the new one's is awaited (one change per grandmaster), else the grandmaster
-/// then the clock (a parent without a path trace leaves the list empty, IEEE 802.1AS-2020 Clause 10.3.11.2.1 (d)).
+/// grandmaster, the last non-empty one held while the new one's is awaited (one change per grandmaster), none while
+/// awaited with none held, else the grandmaster then the clock: an empty list, held or not, is a parent without a
+/// path trace (IEEE 802.1AS-2020 Clause 10.3.11.2.1 (d)).
 [[nodiscard]] auto path_trace_from_grandmaster(
     ieee::Eui64 const& grandmaster, gptp::ClockIdentity const& clock, PtpManagementState const& state) -> nanoavb::AsPath
 {
     auto const& trace = state.path_trace;
-    bool const named = trace.has_value() && !trace->path.empty() && trace->path.front() == grandmaster;
-    if (named || (state.path_trace_awaited && trace.has_value())) {
+    bool const listed = trace.has_value() && !trace->path.empty();
+    if ((listed && trace->path.front() == grandmaster) || (listed && state.path_trace_awaited)) {
         return as_path_for_trace(*trace);
     }
-    return state.path_trace_awaited ? nanoavb::AsPath{} : grandmaster_then_clock(grandmaster, clock);
+    bool const none_held = state.path_trace_awaited && !trace.has_value();
+    return none_held ? nanoavb::AsPath{} : grandmaster_then_clock(grandmaster, clock);
 }
 
 /// @p params's clockQuality: @p clock_class, @p accuracy and @p variance.
