@@ -2189,6 +2189,92 @@ TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_keeps_its_place
 
 // A stream header of another version has no sequence_num or mr where version 0 has them: such an AVTPDU is
 // received and unsupported, and the run is left as it was.
+namespace {
+
+/// An AAF input spec at index 0 whose format names no samples per frame: AAF_96K_INT32_8CH without its count.
+auto make_aaf_spec_of_no_named_count() -> StreamSpec
+{
+    StreamSpec spec{};
+    spec.index = 0;
+    spec.format_word = AAF_96K_INT32_8CH & ~(uint64_t{avtp::AafStreamFormat::SAMPLES_MASK});
+    spec.format = decode_stream_format(spec.format_word);
+    return spec;
+}
+
+/// @p frame with @p octets octets of audio and a stream_data_length that says so.
+auto aaf_frame_cut_to(std::vector<uint8_t> frame, size_t const octets) -> std::vector<uint8_t>
+{
+    auto pdu = avtp::aaf_parse_header(frame).value();
+    pdu.set_stream_data_length(static_cast<uint16_t>(octets));
+    span_store(std::span<uint8_t>{frame}.first(avtp::AafPdu::HEADER_LENGTH), pdu);
+    frame.resize(avtp::AafPdu::HEADER_LENGTH + octets);
+    return frame;
+}
+
+}  // namespace
+
+// IEEE 1722-2025 7.1: "Each AAF AVTPDU consists of one or more audio sample
+// frames." A format that names no samples per frame takes any whole count.
+TEST(listener_format, an_input_whose_format_names_no_count_plays_any_whole_count_of_frames)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    auto const spec = make_aaf_spec_of_no_named_count();
+    EXPECT_EQ(spec.format.aaf_samples_per_frame, 0);
+    EXPECT_EQ(spec.format.channels, 8);
+    EXPECT_TRUE(ls.open_stream(spec).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    HeardChannels heard{};
+    ls.set_consume(0, heard.consumer());
+    auto const& slot = *ls.slot_for(0);
+
+    ls.on_stream_rx_frame(aaf_frame_of_word(spec.format_word, 12), FORMAT_NOW);
+    ls.on_stream_rx_frame(aaf_frame_of_word(spec.format_word, 6), FORMAT_NOW);
+    ls.on_stream_rx_frame(aaf_frame_of_word(spec.format_word, 1), FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 24);
+    EXPECT_EQ(heard.lanes.at(0).size(), size_t{1});
+    EXPECT_EQ(slot.rx_packets.load(), uint64_t{3});
+    EXPECT_EQ(slot.rx_bad.load(), uint64_t{0});
+    EXPECT_EQ(slot.counters.unsupported_format.load(), 0U);
+}
+
+// Milan v1.3 4.4.2.2 and Table 5.6: discarded, and counted in FRAMES_RX and UNSUPPORTED_FORMAT.
+TEST(listener_format, a_length_that_is_not_whole_frames_is_discarded_when_the_format_names_no_count)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    auto const spec = make_aaf_spec_of_no_named_count();
+    EXPECT_TRUE(ls.open_stream(spec).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    HeardChannels heard{};
+    ls.set_consume(0, heard.consumer());
+    auto const& slot = *ls.slot_for(0);
+    size_t const frame = size_t{8} * 4;
+    auto const whole = aaf_frame_of_word(spec.format_word, 12);
+
+    // Eleven frames and all but one sample of the twelfth; less than one frame; no audio at all.
+    ls.on_stream_rx_frame(aaf_frame_cut_to(whole, (12 * frame) - 4), FORMAT_NOW);
+    ls.on_stream_rx_frame(aaf_frame_cut_to(whole, frame - 4), FORMAT_NOW);
+    ls.on_stream_rx_frame(aaf_frame_cut_to(whole, 0), FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 0);
+    EXPECT_EQ(slot.rx_packets.load(), uint64_t{0});
+    EXPECT_EQ(slot.rx_bad.load(), uint64_t{3});
+    EXPECT_EQ(slot.counters.frames_rx.load(), 3U);
+    EXPECT_EQ(slot.counters.unsupported_format.load(), 3U);
+
+    // The same AVTPDU cut at a frame boundary plays, and so does the whole one.
+    ls.on_stream_rx_frame(aaf_frame_cut_to(whole, 11 * frame), FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 8);
+    EXPECT_EQ(heard.lanes.at(7).size(), size_t{11});
+    ls.on_stream_rx_frame(whole, FORMAT_NOW);
+    EXPECT_EQ(heard.total(), 16);
+    EXPECT_EQ(slot.rx_packets.load(), uint64_t{2});
+    EXPECT_EQ(slot.counters.frames_rx.load(), 5U);
+    EXPECT_EQ(slot.counters.unsupported_format.load(), 3U);
+}
+
 TEST(listener_format, an_avtpdu_of_another_header_version_is_unsupported_and_leaves_the_run_alone)
 {
     auto donor = make_donor();

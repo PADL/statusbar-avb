@@ -46,7 +46,7 @@ struct AafStreamInputContext
     /// Samples per channel every AVTPDU of the stream carries, when its
     /// format names a count (the samples_per_frame of an IEEE 1722-2025
     /// I.2.4.1 format code); 0 when it names none. Only aaf_pdu_is_of_format()
-    /// reads it: the decoder takes whatever count a packet holds.
+    /// reads it: the decoder takes whatever whole count a packet holds.
     uint16_t samples_per_pdu{0};
 
     // Running state
@@ -99,10 +99,28 @@ struct AafStreamInputContext
     void advance_samples(uint16_t sample_count) noexcept;
 };
 
+/// Whether @p payload_size octets of audio are sample frames of @p ctx:
+/// samples_per_pdu of them when the context names a count, and one or more
+/// whole ones when it names none (IEEE 1722-2025 7.1: "Each AAF AVTPDU
+/// consists of one or more audio sample frames"). A context whose frame has
+/// no known size, a user specified sample format, has nothing to measure by.
+[[nodiscard]] constexpr auto aaf_payload_is_sample_frames(AafStreamInputContext const& ctx, size_t const payload_size) noexcept
+    -> bool
+{
+    size_t const frame = size_t{ctx.channel_count} * aaf_bytes_per_sample(ctx.format);
+    if (frame == 0) {
+        return true;
+    }
+    if (ctx.samples_per_pdu != 0) {
+        return payload_size == frame * ctx.samples_per_pdu;
+    }
+    return payload_size != 0 && payload_size % frame == 0;
+}
+
 /// Whether an AVTPDU is of the format @p ctx was made for: its nsr, format,
 /// bit_depth and channels_per_frame are the context's, and its @p payload_size
-/// octets of audio are samples_per_pdu samples of every channel when the
-/// context names a count. A float stream's bit_depth is not compared: its
+/// octets of audio are sample frames of it (aaf_payload_is_sample_frames()).
+/// A float stream's bit_depth is not compared: its
 /// format code carries 0 there (IEEE 1722-2025 I.2.4.1) and its AVTPDUs 32.
 /// A listener discards an AVTPDU this refuses (Milan v1.3 4.4.2.2: "A
 /// Listener PAAD shall discard the incoming AVTPDUs that don't respect the
@@ -111,9 +129,8 @@ struct AafStreamInputContext
     AafStreamInputContext const& ctx, AafPdu const& pdu, size_t const payload_size) noexcept -> bool
 {
     bool const depth_ok = ctx.format == AafFormat::float_32bit || pdu.get_bit_depth() == ctx.bit_depth;
-    size_t const named = size_t{ctx.samples_per_pdu} * ctx.channel_count * aaf_bytes_per_sample(ctx.format);
     return pdu.nsr() == ctx.sample_rate && pdu.get_format() == ctx.format && depth_ok &&
-        pdu.channels_per_frame() == ctx.channel_count && (named == 0 || payload_size == named);
+        pdu.channels_per_frame() == ctx.channel_count && aaf_payload_is_sample_frames(ctx, payload_size);
 }
 
 /// Copy the sample frames of an AAF payload of @p channels channels into

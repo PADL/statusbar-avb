@@ -425,8 +425,39 @@ TEST(aaf_pdu_is_of_format, any_count_of_samples_is_when_the_format_names_none)
 {
     auto ctx = base_96k_ctx(2);
     ctx.samples_per_pdu = 0;
+    EXPECT_TRUE(aaf_pdu_is_of_format(ctx, base_96k_pdu(2, 1), size_t{1} * 2 * 4));
     EXPECT_TRUE(aaf_pdu_is_of_format(ctx, base_96k_pdu(2, 6), size_t{6} * 2 * 4));
     EXPECT_TRUE(aaf_pdu_is_of_format(ctx, base_96k_pdu(2, 64), size_t{64} * 2 * 4));
+}
+
+// IEEE 1722-2025 7.1: "Each AAF AVTPDU consists of one or more audio sample frames."
+TEST(aaf_pdu_is_of_format, a_length_that_is_not_whole_sample_frames_is_not_when_the_format_names_no_count)
+{
+    auto ctx = base_96k_ctx(2);
+    ctx.samples_per_pdu = 0;
+    size_t const frame = 2 * 4;
+    EXPECT_FALSE(aaf_pdu_is_of_format(ctx, base_96k_pdu(2, 6), (6 * frame) - 1));  // a sample cut short
+    EXPECT_FALSE(aaf_pdu_is_of_format(ctx, base_96k_pdu(2, 6), (6 * frame) - 4));  // a frame of one channel
+    EXPECT_FALSE(aaf_pdu_is_of_format(ctx, base_96k_pdu(2, 6), (6 * frame) + 4));
+    EXPECT_FALSE(aaf_pdu_is_of_format(ctx, base_96k_pdu(2, 6), frame - 1));  // less than one frame
+    EXPECT_FALSE(aaf_pdu_is_of_format(ctx, base_96k_pdu(2, 6), 0));          // none at all
+}
+
+TEST(aaf_payload_is_sample_frames, a_named_count_is_that_count_and_no_other)
+{
+    auto const ctx = base_96k_ctx(8);
+    size_t const frame = 8 * 4;
+    EXPECT_TRUE(aaf_payload_is_sample_frames(ctx, 12 * frame));
+    EXPECT_FALSE(aaf_payload_is_sample_frames(ctx, 6 * frame));
+    EXPECT_FALSE(aaf_payload_is_sample_frames(ctx, 24 * frame));
+    EXPECT_FALSE(aaf_payload_is_sample_frames(ctx, 0));
+}
+
+TEST(aaf_payload_is_sample_frames, a_user_specified_sample_format_has_no_frame_to_measure_by)
+{
+    AafStreamInputContext const ctx{AafFormat::user_specified, AafSampleRate::rate_48_khz, 2, 0};
+    EXPECT_TRUE(aaf_payload_is_sample_frames(ctx, 0));
+    EXPECT_TRUE(aaf_payload_is_sample_frames(ctx, 7));
 }
 
 TEST(aaf_pdu_is_of_format, a_float_streams_depth_is_not_compared)
