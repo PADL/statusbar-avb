@@ -237,6 +237,24 @@ struct RoutedLanes
 constexpr std::array<uint8_t, 4> SILENT_MBLA{0x40, 0x00, 0x00, 0x00};
 constexpr std::array<uint8_t, 4> SILENT_PCM{};
 
+namespace {
+
+/// Whether @p length octets of audio are sample frames of @p format, as avtp::aaf_payload_is_sample_frames() has it
+/// (IEEE 1722-2025 7.1): its samples per frame of them when it names a count, else one or more whole ones.
+[[nodiscard]] constexpr auto aaf_length_is_sample_frames(StreamFormatFields const& format, size_t const length) noexcept -> bool
+{
+    size_t const frame = size_t{format.channels} * avtp::aaf_bytes_per_sample(format.aaf_format);
+    if (frame == 0) {
+        return true;
+    }
+    if (format.aaf_samples_per_frame != 0) {
+        return length == frame * format.aaf_samples_per_frame;
+    }
+    return length != 0 && length % frame == 0;
+}
+
+}  // namespace
+
 auto aaf_header_matches_format(StreamFormatFields const& format, avtp::AafPdu const& pdu) noexcept -> bool
 {
     if (format.kind != StreamKind::aaf || pdu.get_format() != format.aaf_format ||
@@ -251,11 +269,7 @@ auto aaf_header_matches_format(StreamFormatFields const& format, avtp::AafPdu co
             return false;
         }
     }
-    if (format.aaf_samples_per_frame != 0 &&
-        pdu.get_stream_data_length() != avtp::aaf_payload_size(format.aaf_format, format.channels, format.aaf_samples_per_frame)) {
-        return false;
-    }
-    return true;
+    return aaf_length_is_sample_frames(format, pdu.get_stream_data_length());
 }
 
 auto aaf_rx_packet(
