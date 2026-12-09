@@ -3651,6 +3651,60 @@ TEST(avb_entity_kit_gptp, a_path_from_a_ptp4l_whose_parent_sends_none_ends_at_pt
     EXPECT_EQ(supplied.clock_identity.get(), PTP_CLOCK);  // AVB_INTERFACE's, once the NIC is known
 }
 
+namespace {
+
+/// READ_DESCRIPTOR of AVB_INTERFACE 0 as the kit answers it (IEEE 1722.1-2021 Clauses 7.2.8, 7.4.5).
+auto read_avb_interface(MilanKit& m) -> atdecc::aem::DescriptorAvbInterface
+{
+    atdecc::aem::AemReadDescriptorCommandPayload read{};
+    read.descriptor_type = DESCRIPTOR_AVB_INTERFACE;
+    std::array<uint8_t, atdecc::aem::AemReadDescriptorCommandPayload::LENGTH> body{};
+    span_store(body, read);
+    auto const r = m.aem_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, body);
+    atdecc::aem::DescriptorAvbInterface desc{};
+    EXPECT_EQ(r.status, atdecc::AEM_STATUS_SUCCESS);
+    span_load_padded(desc, std::span<uint8_t const>{r.body}.subspan(atdecc::aem::AemReadDescriptorResponsePayload::LENGTH));
+    return desc;
+}
+
+}  // namespace
+
+// AVB_INTERFACE's gPTP fields are the PTP Instance's (IEEE 1722.1-2021 Clause 7.2.8): params a stack supplies are
+// read over the stored model, a change of them too, and a state without them leaves the model's own again.
+TEST(avb_entity_kit_gptp, a_supplied_ptp_instances_params_are_read_in_avb_interface)
+{
+    StackKit k;
+    auto const model = read_avb_interface(k.m);
+    auto state = stack_naming(STACK_GM);
+    state.domain_number = 0;
+    state.instance_params = nanoavb::PtpInstanceParams{
+        .priority1 = 128,
+        .clock_class = 248,
+        .offset_scaled_log_variance = 0xFFFF,
+        .clock_accuracy = 0xFE,
+        .priority2 = 128,
+        .log_sync_interval = -3,
+        .log_announce_interval = 0,
+        .log_pdelay_interval = 0};
+    k.stack.supply(MilanKit::steady_ns(), state);
+    auto read = read_avb_interface(k.m);
+    EXPECT_EQ(static_cast<uint8_t>(read.priority1), uint8_t{128});
+    EXPECT_EQ(static_cast<uint8_t>(read.priority2), uint8_t{128});
+    EXPECT_EQ(static_cast<uint8_t>(read.clock_class), uint8_t{248});
+    EXPECT_EQ(read.offset_scaled_log_variance.get(), uint16_t{0xFFFF});
+    EXPECT_EQ(static_cast<int8_t>(static_cast<uint8_t>(read.log_sync_interval)), int8_t{-3});
+
+    state.instance_params->priority1 = 100;  // ptp4l restarted with another priority1
+    k.stack.supply(MilanKit::steady_ns(), state);
+    EXPECT_EQ(static_cast<uint8_t>(read_avb_interface(k.m).priority1), uint8_t{100});
+
+    state.instance_params.reset();
+    k.stack.supply(MilanKit::steady_ns(), state);
+    read = read_avb_interface(k.m);
+    EXPECT_EQ(static_cast<uint8_t>(read.priority1), static_cast<uint8_t>(model.priority1));
+    EXPECT_EQ(static_cast<uint8_t>(read.priority2), static_cast<uint8_t>(model.priority2));
+}
+
 // The Announce tap's path trace ends at the last hop before this system: GET_AS_PATH appends this interface's clock
 // (IEEE 802.1AS-2020 Clause 10.3.9.23).
 TEST(avb_entity_kit_gptp, the_announce_taps_path_gets_this_interfaces_clock)
