@@ -348,4 +348,30 @@ TEST(ptp_management, accepts_any_minor_version_and_transport_specific)
     EXPECT_FALSE(parse_management_message(bytes).has_value());
 }
 
+// PATH_TRACE_LIST (managementId 0x2015, IEEE 802.1AS-2020 Clause 14.6): lengthField 2 + 8N, then N clock identities,
+// grandmaster first, the answering clock last. A partial identity at the end is not read.
+TEST(ptp_management, parses_path_trace_list)
+{
+    std::vector<uint8_t> const data{
+        0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56,  // the grandmaster
+        0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0x02,  // a bridge
+        0x00, 0x1B, 0x21, 0xFF, 0xFE, 0xAA, 0xBB, 0xCC,  // ptp4l's own clock
+    };
+    auto const parsed = parse_management_message(response(management_id::path_trace_list, data));
+    EXPECT_TRUE(parsed.has_value());
+    auto const* trace = parsed.has_value() ? std::get_if<PathTraceList>(&parsed->data) : nullptr;
+    EXPECT_TRUE(trace != nullptr && trace->path.size() == 3);
+    EXPECT_TRUE(trace != nullptr && trace->path.front() == GM);
+    EXPECT_TRUE(trace != nullptr && trace->path.back().to_uint64() == 0x001B'21FF'FEAA'BBCCULL);
+
+    auto cut = data;
+    cut.resize(12);
+    auto const partial = parse_management_message(response(management_id::path_trace_list, cut));
+    auto const* one = partial.has_value() ? std::get_if<PathTraceList>(&partial->data) : nullptr;
+    EXPECT_TRUE(one != nullptr && one->path.size() == 1);
+    auto const empty = parse_management_message(response(management_id::path_trace_list, {}));
+    auto const* none = empty.has_value() ? std::get_if<PathTraceList>(&empty->data) : nullptr;
+    EXPECT_TRUE(none != nullptr && none->path.empty());
+}
+
 TEST_MAIN(statusbar_ptpclient, ptpclient_management_test)
