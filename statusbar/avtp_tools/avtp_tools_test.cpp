@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace statusbar::avtp_tools;
@@ -435,6 +436,61 @@ TEST(avtp_audio_stream_decoder, am824_payload_padding_is_not_decoded_as_audio)
     for (size_t i = 0; i < audio.size(); ++i) {
         EXPECT_TRUE(std::abs(received[i] - audio[i]) < 1e-4f);
     }
+}
+
+namespace {
+
+/// One 32-channel INT_32BIT 48 kHz AAF packet of 6 frames, silent: 768 octets of audio.
+auto aaf_packet_32ch_int32() -> std::vector<uint8_t>
+{
+    statusbar::tsn::StreamId sid;
+    sid.from_uint64(0x0102030405060708ULL);
+    statusbar::avtp::AafPdu pdu{};
+    pdu.init(sid, statusbar::avtp::AafFormat::int_32bit, statusbar::avtp::AafSampleRate::rate_48_khz, 32, 32);
+    pdu.set_dimensions(6, 32);
+    pdu.set_tv(true);
+    std::vector<uint8_t> packet(statusbar::avtp::AafPdu::HEADER_LENGTH + 768, uint8_t{0});
+    statusbar::span_store(std::span<uint8_t>(packet).first(statusbar::avtp::AafPdu::HEADER_LENGTH), pdu);
+    return packet;
+}
+
+}  // namespace
+
+// A talker that packs channels_per_frame shifted left by four sends 32 channels as 512 (octets 17-18
+// 52 00, IEEE 1722-2016 Figure 26): 768 octets are no whole frame of 512 channels. The decoder says so
+// once, with the header and the count the length implies, instead of writing nothing silently.
+TEST(avtp_audio_stream_decoder, a_header_whose_length_is_no_whole_frames_is_refused_and_said_once)
+{
+    auto packet = aaf_packet_32ch_int32();
+    packet[17] = 0x52;
+    packet[18] = 0x00;
+    AvtpAudioStreamDecoder dec;
+    std::vector<std::string> said;
+    dec.set_diagnostic([&](std::string_view m) { said.emplace_back(m); });
+
+    EXPECT_EQ(dec.feed(std::span<uint8_t const>(packet)).status, FeedStatus::format_error);
+    EXPECT_EQ(dec.feed(std::span<uint8_t const>(packet)).status, FeedStatus::format_error);
+    EXPECT_FALSE(dec.initialized());
+    EXPECT_EQ(said.size(), size_t{1});
+    auto const& message = said.front();
+    EXPECT_TRUE(message.find("01:02:03:04:05:06:0708") != std::string::npos);
+    EXPECT_TRUE(message.find("channels_per_frame=512") != std::string::npos);
+    EXPECT_TRUE(message.find("stream_data_length=768") != std::string::npos);
+    EXPECT_TRUE(message.find("32 channels of 6 frames") != std::string::npos);
+}
+
+TEST(avtp_audio_stream_decoder, a_32_channel_packet_with_its_header_right_is_decoded)
+{
+    auto const packet = aaf_packet_32ch_int32();
+    AvtpAudioStreamDecoder dec;
+    size_t frames = 0;
+    dec.set_sink([&](AvtpAudioSamples const& s) -> bool {
+        frames += s.frames;
+        return true;
+    });
+    EXPECT_EQ(dec.feed(std::span<uint8_t const>(packet)).status, FeedStatus::ok);
+    EXPECT_EQ(dec.format().channel_count, uint16_t{32});
+    EXPECT_EQ(frames, size_t{6});
 }
 
 TEST_MAIN(statusbar_avtp_tools, avtp_tools_test)
