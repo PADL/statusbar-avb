@@ -46,18 +46,16 @@ auto class_a_mapping(nanoavb::AvbInfo const& info) -> std::pair<uint8_t, uint16_
     return m != info.msrp_mappings.end() ? std::pair{m->priority, m->vlan_id} : std::pair<uint8_t, uint16_t>{};
 }
 
-/// The propagation delay @p info carries as a link's: zero is unknown (IEEE 1722.1-2021 Clause 7.4.40.2).
-auto delay_in(nanoavb::AvbInfo const& info) -> Ptp4lLink
-{
-    return Ptp4lLink{.propagation_delay_ns = info.propagation_delay != 0 ? std::optional{info.propagation_delay} : std::nullopt};
-}
-
 /// Whether GET_AVB_INFO's answer moved from @p before to @p now in a field it is notified for; the propagation
 /// delay once it became known or unknown or moved LINK_DELAY_NOTIFY_NS (link_change_is_notified).
-auto avb_info_changed(nanoavb::AvbInfo const& before, nanoavb::AvbInfo const& now) -> bool
+auto avb_info_changed(NotifiedAvbInfo const& before_notified, NotifiedAvbInfo const& now_notified) -> bool
 {
     using atdecc::aem::avb_info_flags::AS_CAPABLE;
-    bool const delay_moved = link_change_is_notified(delay_in(before), delay_in(now));
+    auto const& before = before_notified.info;
+    auto const& now = now_notified.info;
+    bool const delay_moved = link_change_is_notified(
+        Ptp4lLink{.propagation_delay_ns = before_notified.propagation_delay_ns},
+        Ptp4lLink{.propagation_delay_ns = now_notified.propagation_delay_ns});
     return now.gptp_grandmaster_id != before.gptp_grandmaster_id || delay_moved ||
         now.gptp_domain_number != before.gptp_domain_number || (now.flags & AS_CAPABLE) != (before.flags & AS_CAPABLE) ||
         class_a_mapping(now) != class_a_mapping(before);
@@ -451,18 +449,19 @@ void AvbEntityHost::refresh_avb_info(uint16_t const i)
     if (mirror_config_.has_value()) {
         return;
     }
-    auto const info = avb_info(i);
-    if (avb_info_owed(i, info)) {
-        notified_avb_info_.at(i) = info;
-        send_avb_info(i, info);
+    // The delay's baseline holds known and unknown apart: a measured 0 ns is a known delay.
+    NotifiedAvbInfo const now{.info = avb_info(i), .propagation_delay_ns = reported_link(i).propagation_delay_ns};
+    if (avb_info_owed(i, now)) {
+        notified_avb_info_.at(i) = now;
+        send_avb_info(i, now.info);
     }
 }
 
-auto AvbEntityHost::avb_info_owed(uint16_t const i, nanoavb::AvbInfo const& info) const -> bool
+auto AvbEntityHost::avb_info_owed(uint16_t const i, NotifiedAvbInfo const& now) const -> bool
 {
     bool const adp_differs =
-        i == 0 && components_.adp_advertiser.adpdu().gptp_grandmaster_id != tsn::ClockIdentity{info.gptp_grandmaster_id};
-    return adp_differs || avb_info_changed(notified_avb_info_.at(i), info);
+        i == 0 && components_.adp_advertiser.adpdu().gptp_grandmaster_id != tsn::ClockIdentity{now.info.gptp_grandmaster_id};
+    return adp_differs || avb_info_changed(notified_avb_info_.at(i), now);
 }
 
 void AvbEntityHost::send_avb_info(uint16_t const i, nanoavb::AvbInfo const& info)
