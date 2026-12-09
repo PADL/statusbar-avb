@@ -145,7 +145,7 @@ TEST(ptp4l_grandmaster, a_ptp4l_that_may_not_be_grandmaster_names_none_in_either
 }
 
 // A host's gPTP state from ptp4l: the clock it follows with its PATH_TRACE_LIST, or its own clock as its own
-// grandmaster; a list that does not start at that grandmaster (an older one) gives the grandmaster alone.
+// grandmaster; a list that does not start at that grandmaster (an older one) gives the grandmaster then ptp4l's clock.
 TEST(ptp4l_grandmaster, the_supplied_state_is_the_grandmaster_with_its_path_trace)
 {
     auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::slave);
@@ -159,8 +159,11 @@ TEST(ptp4l_grandmaster, the_supplied_state_is_the_grandmaster_with_its_path_trac
     EXPECT_EQ(gptp.path_trace.size(), size_t{2});
     state.path_trace->path.front() = kOwnClock;  // another grandmaster's
     gptp = gptp_state_for_ptp4l(state, 4);
-    EXPECT_EQ(gptp.path_trace.size(), size_t{1});
+    EXPECT_EQ(gptp.path_trace.size(), size_t{2});
     EXPECT_TRUE(gptp.path_trace.front() == kSwitch);
+    EXPECT_TRUE(gptp.path_trace.back() == kOwnClock);
+
+    EXPECT_TRUE(gptp.clock_identity == gptp::ClockIdentity{kOwnClock});  // ptp4l's DEFAULT_DATA_SET clockIdentity
 
     auto const master = gptp_state_for_ptp4l(followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master), 0);
     EXPECT_TRUE(master.grandmaster == gptp::ClockIdentity{kOwnClock});
@@ -171,7 +174,7 @@ TEST(ptp4l_grandmaster, the_supplied_state_is_the_grandmaster_with_its_path_trac
 }
 
 // While a new grandmaster's PATH_TRACE_LIST is awaited the last path stands, so the path changes once per grandmaster,
-// when the new one's comes; with none held, none. Once the wait is over (a refusal) the grandmaster alone.
+// when the new one's comes; with none held, none. Once the wait is over (a refusal) the grandmaster then ptp4l's clock.
 TEST(ptp4l_grandmaster, a_new_grandmasters_path_holds_the_last_one_until_it_comes)
 {
     auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::slave);
@@ -186,7 +189,33 @@ TEST(ptp4l_grandmaster, a_new_grandmasters_path_holds_the_last_one_until_it_come
     state.path_trace.reset();
     EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).path_trace.empty());
     state.path_trace_awaited = false;
-    EXPECT_EQ(gptp_state_for_ptp4l(state, 0).path_trace.size(), size_t{1});
+    EXPECT_EQ(gptp_state_for_ptp4l(state, 0).path_trace.size(), size_t{2});
+}
+
+// A ptp4l whose parent sends no path trace (a PTPv1 or Dante grandmaster on another port) answers an empty
+// PATH_TRACE_LIST and sends none (IEEE 802.1AS-2020 Clause 10.3.11.2.1 (d)). The path is the grandmaster then
+// ptp4l's clock, the AVB_INTERFACE clock_identity, on the AVB port it serves as MASTER; its own grandmaster once.
+TEST(ptp4l_grandmaster, a_parent_without_a_path_trace_gives_the_grandmaster_then_ptp4ls_clock)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::master, 2, 2);
+    state.port_states[0] = PortState::slave;  // the grandmaster's port
+    state.path_trace = ptpclient::PathTraceList{};
+    auto const relayed = gptp_state_for_ptp4l(state, 0);
+    EXPECT_TRUE(relayed.grandmaster == gptp::ClockIdentity{kSwitch});
+    EXPECT_EQ(relayed.path_trace.size(), size_t{2});
+    EXPECT_TRUE(relayed.path_trace.front() == kSwitch);
+    EXPECT_TRUE(gptp::ClockIdentity{relayed.path_trace.back()} == relayed.clock_identity);
+    EXPECT_TRUE(relayed.clock_identity == gptp::ClockIdentity{kOwnClock});
+
+    state.path_trace.reset();  // refused: a ptp4l without PATH_TRACE_LIST
+    state.path_trace_refused = true;
+    EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).path_trace == relayed.path_trace);
+
+    auto own = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master);
+    own.path_trace = ptpclient::PathTraceList{};
+    auto const grandmaster = gptp_state_for_ptp4l(own, 0);
+    EXPECT_EQ(grandmaster.path_trace.size(), size_t{1});
+    EXPECT_TRUE(grandmaster.path_trace.front() == kOwnClock);
 }
 
 // A report says what ptp4l has chosen once it answers and has said every port's state (DEFAULT_DATA_SET's
