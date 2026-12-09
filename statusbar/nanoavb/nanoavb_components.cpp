@@ -28,6 +28,7 @@
 #include <span>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 
 namespace statusbar::nanoavb {
 
@@ -105,6 +106,21 @@ auto announced_path(gptp::AnnounceMessage const& announce, AsPath const& path_tr
     return path;
 }
 
+/// The systemIdentity of the grandmaster @p announce names (IEEE 802.1AS-2020 Clause 10.3.2), in the order the
+/// BMCA compares it (Clause 10.3.5): the lesser is the better grandmaster.
+auto system_identity(gptp::AnnounceMessage const& announce) noexcept
+    -> std::tuple<uint8_t, uint8_t, uint8_t, uint16_t, uint8_t, uint64_t>
+{
+    auto const& quality = announce.grandmaster_clock_quality;
+    return {
+        announce.grandmaster_priority1.get(),
+        quality.clock_class.get(),
+        quality.clock_accuracy.get(),
+        quality.offset_scaled_log_variance.get(),
+        announce.grandmaster_priority2.get(),
+        announce.grandmaster_identity.get()};
+}
+
 /// @p announce's grandmaster fields from @p followed.
 void describe_grandmaster(gptp::AnnounceMessage& announce, FollowedGrandmaster const& followed) noexcept
 {
@@ -139,15 +155,31 @@ auto parse_announce_path_trace(std::span<uint8_t const> const announce) noexcept
 
 void GptpAnnounceHandler::observe_announce(int64_t const now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace)
 {
+    if (announce_outranked(announce)) {
+        return;
+    }
     auto const before = gptp_state();
     record_announce(now_ns, announce, path_trace);
     notify_gptp_state_changed(now_ns, before);
+}
+
+auto GptpAnnounceHandler::announce_outranked(gptp::AnnounceMessage const& announce) const noexcept -> bool
+{
+    // The host's own transmissions reach the tap too: between its grandmaster and another, the better is in force,
+    // as the host's instance selects it, rather than each Announce in turn. Two others: the latest, as before.
+    bool const own_sent =
+        own_clock_identity_.is_set() && announce.header.source_port_identity.clock_identity == own_clock_identity_;
+    bool const own_in_force = own_clock_identity_.is_set() && grandmaster_identity_ == own_clock_identity_;
+    bool const contest = source_ == GrandmasterSource::announces && has_grandmaster() &&
+        announce.grandmaster_identity != grandmaster_identity_ && (own_sent || own_in_force);
+    return contest && system_identity(last_announce_) < system_identity(announce);
 }
 
 auto GptpAnnounceHandler::gptp_state() const -> GptpState
 {
     return GptpState{
         .grandmaster = grandmaster_identity_,
+        .own_grandmaster = own_clock_identity_.is_set() && grandmaster_identity_ == own_clock_identity_,
         .domain_number = has_announce_ ? last_announce_.header.domain_number.get() : uint8_t{0},
         .path_trace = path_trace_};
 }
