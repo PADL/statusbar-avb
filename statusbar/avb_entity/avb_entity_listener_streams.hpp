@@ -204,8 +204,8 @@ struct ListenerStreamSlot
     uint64_t gptp_now_ns) noexcept -> StreamRxPacket;
 
 /// Whether @p pdu's AAF header carries @p format, the STREAM_INPUT's current format (Milan v1.2
-/// Section 4.4.2.2): sample format, nominal rate, channels and samples per frame match, and the
-/// bit depth is valid for the container.
+/// Section 4.4.2.2): sample format, nominal rate and channels match, the length is sample frames
+/// (avtp::aaf_payload_is_sample_frames()'s rule), and the bit depth is valid for the container.
 [[nodiscard]] auto aaf_header_matches_format(StreamFormatFields const& format, avtp::AafPdu const& pdu) noexcept -> bool;
 
 /// The timed packet for @p frames data blocks of an accepted AM824 payload presented from @p pts_ns, after
