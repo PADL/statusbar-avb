@@ -237,6 +237,21 @@ struct RoutedLanes
 constexpr std::array<uint8_t, 4> SILENT_MBLA{0x40, 0x00, 0x00, 0x00};
 constexpr std::array<uint8_t, 4> SILENT_PCM{};
 
+namespace {
+
+/// Whether @p length octets are frames of @p format: exactly its samples per frame of them when it
+/// names a count, else a whole number of one or more (IEEE 1722-2016 Clause 7.3.5).
+[[nodiscard]] constexpr auto aaf_length_matches_format(StreamFormatFields const& format, size_t const length) noexcept -> bool
+{
+    size_t const frame = size_t{format.channels} * avtp::aaf_bytes_per_sample(format.aaf_format);
+    if (format.aaf_samples_per_frame != 0) {
+        return length == frame * format.aaf_samples_per_frame;
+    }
+    return frame == 0 || (length != 0 && length % frame == 0);
+}
+
+}  // namespace
+
 auto aaf_header_matches_format(StreamFormatFields const& format, avtp::AafPdu const& pdu) noexcept -> bool
 {
     if (format.kind != StreamKind::aaf || pdu.get_format() != format.aaf_format ||
@@ -251,11 +266,7 @@ auto aaf_header_matches_format(StreamFormatFields const& format, avtp::AafPdu co
             return false;
         }
     }
-    if (format.aaf_samples_per_frame != 0 &&
-        pdu.get_stream_data_length() != avtp::aaf_payload_size(format.aaf_format, format.channels, format.aaf_samples_per_frame)) {
-        return false;
-    }
-    return true;
+    return aaf_length_matches_format(format, pdu.get_stream_data_length());
 }
 
 auto aaf_rx_packet(

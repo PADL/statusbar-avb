@@ -3205,6 +3205,129 @@ TEST(listener_format, the_raw_sink_is_handed_frames_of_the_opened_channel_count)
 
 namespace {
 
+/// Milan's 48 kHz format of 32 channels, INT_32BIT, six samples per AVTPDU.
+constexpr uint64_t AAF_48K_INT32_32CH = 0x0205022008006000ULL;
+static_assert(decode_stream_format(AAF_48K_INT32_32CH).channels == 32);
+static_assert(decode_stream_format(AAF_48K_INT32_32CH).aaf_samples_per_frame == 6);
+
+/// The AAF PCM header's octets 16-21 (IEEE 1722-2016 Figure 26).
+constexpr size_t OCTET_FORMAT = 16;
+constexpr size_t OCTET_NSR_CPF_HIGH = 17;
+constexpr size_t OCTET_CPF_LOW = 18;
+constexpr size_t OCTET_BIT_DEPTH = 19;
+constexpr size_t OCTET_LENGTH = 20;
+
+/// An input of @p word on STREAM_1, its consumers' calls counted.
+struct CountedInput
+{
+    std::unique_ptr<AvbEntityToneGenerator> donor{make_donor()};
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    int calls{0};
+
+    explicit CountedInput(uint64_t const word)
+    {
+        StreamSpec spec{};
+        spec.format_word = word;
+        spec.format = decode_stream_format(word);
+        EXPECT_TRUE(ls.open_stream(spec).has_value());
+        ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+        ls.set_consume(0, [this](uint8_t, std::span<float const>, uint64_t, uint64_t) { ++calls; });
+    }
+    void receive(std::vector<uint8_t> const& frame) { ls.on_stream_rx_frame(frame, FORMAT_NOW); }
+    [[nodiscard]] auto counters() const -> StreamInputCounters const& { return ls.slot_for(0)->counters; }
+    [[nodiscard]] auto packets() const -> uint64_t { return ls.slot_for(0)->rx_packets.load(); }
+};
+
+/// @p frame with its stream_data_length set to @p length octets.
+auto with_length(std::vector<uint8_t> frame, uint16_t const length) -> std::vector<uint8_t>
+{
+    frame[OCTET_LENGTH] = static_cast<uint8_t>(length >> 8U);
+    frame[OCTET_LENGTH + 1] = static_cast<uint8_t>(length & 0xFFU);
+    return frame;
+}
+
+}  // namespace
+
+// A talker that packs channels_per_frame shifted left by four sends 32 channels as 512: the header
+// names a format the input is not of, and its 768 octets of audio are not read as 32 channels
+// (IEEE 1722-2016 Clause 7.3.3; Milan v1.3 Section 4.4.2.2, UNSUPPORTED_FORMAT of Table 5.6).
+TEST(listener_format, channels_per_frame_shifted_by_four_is_discarded_as_unsupported_until_the_header_is_right)
+{
+    CountedInput input{AAF_48K_INT32_32CH};
+    auto const good = aaf_frame_of_word(AAF_48K_INT32_32CH, 6);
+    EXPECT_EQ(good[OCTET_NSR_CPF_HIGH], uint8_t{0x50});
+    EXPECT_EQ(good[OCTET_CPF_LOW], uint8_t{0x20});
+    input.receive(good);
+    EXPECT_EQ(input.calls, 32);
+    EXPECT_EQ(input.packets(), uint64_t{1});
+    EXPECT_EQ(input.counters().frames_rx.load(), 1U);
+    EXPECT_EQ(input.counters().unsupported_format.load(), 0U);
+
+    auto shifted = good;
+    shifted[OCTET_NSR_CPF_HIGH] = 0x52;  // (nsr << 12) | (32 << 4): 512 channels
+    shifted[OCTET_CPF_LOW] = 0x00;
+    input.receive(shifted);
+    input.receive(shifted);
+    EXPECT_EQ(input.calls, 32);
+    EXPECT_EQ(input.packets(), uint64_t{1});
+    EXPECT_EQ(input.counters().frames_rx.load(), 3U);
+    EXPECT_EQ(input.counters().unsupported_format.load(), 2U);
+
+    input.receive(good);
+    EXPECT_EQ(input.calls, 64);
+    EXPECT_EQ(input.packets(), uint64_t{2});
+    EXPECT_EQ(input.counters().unsupported_format.load(), 2U);
+}
+
+// Each header field the format names is checked: nominal rate, sample format and a bit depth
+// outside 1 to the container's size (IEEE 1722-2016 Clauses 7.3.2, 7.3.4; Milan v1.3 Section 4.4.2.2).
+TEST(listener_format, a_header_of_another_rate_sample_format_or_an_impossible_bit_depth_is_discarded)
+{
+    CountedInput input{AAF_48K_INT32_32CH};
+    auto const good = aaf_frame_of_word(AAF_48K_INT32_32CH, 6);
+    auto fast = good;
+    fast[OCTET_NSR_CPF_HIGH] = 0x70;  // nsr 7: 96 kHz
+    auto narrow = good;
+    narrow[OCTET_FORMAT] = 0x03;  // INT_24BIT
+    auto none = good;
+    none[OCTET_BIT_DEPTH] = 0;
+    auto deep = good;
+    deep[OCTET_BIT_DEPTH] = 33;
+    for (auto const* frame : {&fast, &narrow, &none, &deep}) {
+        input.receive(*frame);
+    }
+    EXPECT_EQ(input.calls, 0);
+    EXPECT_EQ(input.counters().frames_rx.load(), 4U);
+    EXPECT_EQ(input.counters().unsupported_format.load(), 4U);
+
+    auto fewer_bits = good;
+    fewer_bits[OCTET_BIT_DEPTH] = 24;  // 24 valid bits in the 32-bit container: the same layout
+    input.receive(fewer_bits);
+    EXPECT_EQ(input.calls, 32);
+    EXPECT_EQ(input.counters().unsupported_format.load(), 4U);
+}
+
+// A format naming no samples per frame still asks whole frames of its channels: a length that is
+// not is unsupported, as is one of no frame at all (IEEE 1722-2016 Clause 7.3.5).
+TEST(listener_format, a_length_of_no_whole_frames_is_discarded_when_the_format_names_no_samples_per_frame)
+{
+    uint64_t const any_count = AAF_96K_INT32_8CH & ~uint64_t{avtp::AafStreamFormat::SAMPLES_MASK};
+    CountedInput input{any_count};
+    auto const good = aaf_frame_of_word(any_count, 12);
+    input.receive(with_length(good, (12 * 8 * 4) - 2));
+    input.receive(with_length(good, 16));
+    input.receive(with_length(good, 0));
+    EXPECT_EQ(input.calls, 0);
+    EXPECT_EQ(input.counters().unsupported_format.load(), 3U);
+    input.receive(with_length(good, 6 * 8 * 4));
+    input.receive(good);
+    EXPECT_EQ(input.calls, 16);
+    EXPECT_EQ(input.counters().unsupported_format.load(), 3U);
+}
+
+namespace {
+
 /// @p count consecutive AAF AVTPDUs of the eight channel format for STREAM_1
 /// from one talker: the sequence numbers run on, and the timestamps are a
 /// packet (twelve samples at 96 kHz, 125 us) apart from @p first.
