@@ -209,22 +209,9 @@ class EntityIdentityDescriptorHandler : public nanoavb::DescriptorStorageHandler
         if (!DescriptorStorageHandler::on_get_avb_interface(id, desc)) {
             return false;
         }
-        if (!patch_avb_) {
-            return true;
+        if (patch_avb_) {
+            patch_avb_interface(desc, find_avb_interface_runtime(id.ref.descriptor_index));
         }
-        if (iface_mac_) {
-            desc.mac_address = *iface_mac_;
-            desc.clock_identity = iface_mac_->to_modified_eui64();
-        }
-        desc.priority1 = 248;    // gPTP default priority1
-        desc.clock_class = 248;  // not grandmaster-capable (slave-only)
-        desc.offset_scaled_log_variance = 0x436A;
-        desc.clock_accuracy = 0xFE;  // unknown
-        desc.priority2 = 248;
-        desc.domain_number = 0;
-        desc.log_sync_interval = static_cast<uint8_t>(static_cast<int8_t>(-3));  // 125 ms (gPTP Class A)
-        desc.log_announce_interval = 0;                                          // 1 s
-        desc.log_pdelay_interval = 0;                                            // 1 s
         return true;
     }
 
@@ -235,14 +222,51 @@ class EntityIdentityDescriptorHandler : public nanoavb::DescriptorStorageHandler
         }
         // IEEE 1722.1-2021 7.2.35, Milan v1.3 7.5.4: the instance's
         // clockIdentity. A model cannot know it and leaves it zero; it is the
-        // one the AVB_INTERFACE reports. A model that names one keeps it.
-        if (patch_avb_ && iface_mac_ && desc.clock_identity == ieee::Eui64{}) {
-            desc.clock_identity = iface_mac_->to_modified_eui64();
+        // one AVB_INTERFACE 0 reports (Milan v1.3 7.5.5). A model that names one keeps it.
+        if (auto const clock = interface_zero_clock(); patch_avb_ && clock && desc.clock_identity == ieee::Eui64{}) {
+            desc.clock_identity = *clock;
         }
         return true;
     }
 
   private:
+    /// Lay over @p desc what a static blob cannot hold, where the host pushed no runtime @p rt of its own
+    /// (set_avb_interface_runtime, which wins: the PTP Instance's clock, a mirrored device's fields): the NIC's MAC
+    /// with its modified EUI-64 as clock_identity, and slave-only gPTP params.
+    void patch_avb_interface(DescriptorAvbInterface& desc, nanoavb::AvbInterfaceRuntime const* const rt) const
+    {
+        if (iface_mac_ && (rt == nullptr || !rt->identity_valid)) {
+            desc.mac_address = *iface_mac_;
+            desc.clock_identity = iface_mac_->to_modified_eui64();
+        }
+        if (rt == nullptr || !rt->gptp_valid) {
+            set_slave_only_gptp(desc);
+        }
+    }
+
+    /// The gPTP params of a slave-only end station, which a blob leaves zero.
+    static void set_slave_only_gptp(DescriptorAvbInterface& desc)
+    {                            // NOLINT(statusbar-block-statements) one table of defaults, read top to bottom
+        desc.priority1 = 248;    // gPTP default priority1
+        desc.clock_class = 248;  // not grandmaster-capable (slave-only)
+        desc.offset_scaled_log_variance = 0x436A;
+        desc.clock_accuracy = 0xFE;  // unknown
+        desc.priority2 = 248;
+        desc.domain_number = 0;
+        desc.log_sync_interval = static_cast<uint8_t>(static_cast<int8_t>(-3));  // 125 ms (gPTP Class A)
+        desc.log_announce_interval = 0;                                          // 1 s
+        desc.log_pdelay_interval = 0;                                            // 1 s
+    }
+
+    /// The clock AVB_INTERFACE 0 reports: the host's pushed one, else the NIC's MAC as an EUI-64; none without either.
+    [[nodiscard]] auto interface_zero_clock() const -> std::optional<ieee::Eui64>
+    {
+        if (auto const* const rt = find_avb_interface_runtime(0); rt != nullptr && rt->identity_valid) {
+            return rt->clock_identity;
+        }
+        return iface_mac_ ? std::optional{iface_mac_->to_modified_eui64()} : std::nullopt;
+    }
+
     ieee::Eui64 entity_id_;
     ieee::Eui64 entity_model_id_;
     std::string firmware_version_;
