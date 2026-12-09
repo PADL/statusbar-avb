@@ -3587,6 +3587,26 @@ TEST(avb_entity_kit_counters, the_link_delay_is_notified_against_the_last_notifi
     EXPECT_EQ(notified(), 3);
 }
 
+// A measured delay of 0 ns is a known delay, not an unknown one: readings that wander about zero (ptp4l's below
+// zero read 0, followed_link) are one known delay that never moves LINK_DELAY_NOTIFY_NS, so only the first is told.
+TEST(avb_entity_kit_counters, a_delay_wandering_through_zero_is_notified_once)
+{
+    MilanKit m{std::nullopt, 0xC3};
+    EXPECT_TRUE(m.start_ready());
+    std::array<uint8_t, 0> none{};
+    (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    auto& host = m.kit.host();
+    host.notify_port_as_capable(true);
+    m.aem.clear();
+    ptpclient::PtpManagementState state{.status = ptpclient::PtpManagementStatus::locked};
+    for (int64_t const reading : {3, -2, 4, 0, 5, -1, 2, 0, 6}) {
+        state.peer_mean_path_delay_ns = reading;
+        host.set_propagation_delay_ns(followed_link(state).propagation_delay_ns.value_or(0));
+    }
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO), 1);
+    EXPECT_EQ(host.avb_info(0).propagation_delay, 6U);
+}
+
 // AVTP tu following a gPTP stack: none named yet or none named is uncertain until one is, another clock opens the
 // window, the integrator's own clock is certain at once, and the Announce handler changes nothing.
 TEST(avb_entity_kit_tu, tu_follows_the_gptp_stack_once_used)
