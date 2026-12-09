@@ -583,8 +583,8 @@ class AvbEntityHost
     /// goes into the AVB_INTERFACE descriptors (apply_interface_runtime).
     void follow_instance(uint16_t avb_interface, std::optional<Ptp4lInstance> const& now);
     void apply_interface_runtime();
-    /// AVB_INTERFACE @p index's runtime fields: the NIC's identity from @p mac, the gPTP fields
-    /// from a mirrored device's descriptor when there is one.
+    /// AVB_INTERFACE @p index's runtime fields: the NIC's identity from @p mac, with a supplied source's clockIdentity,
+    /// the gPTP fields from a mirrored device's descriptor when there is one.
     [[nodiscard]] auto interface_runtime(uint16_t index, std::optional<ieee::Eui48> const& mac) const
         -> nanoavb::AvbInterfaceRuntime;
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
@@ -608,6 +608,15 @@ class AvbEntityHost
     void detach_gptp_state_source(uint16_t i) noexcept;
     /// AVB interface @p i's source changed at @p now_ns from @p before: its grandmaster, path and lock follow.
     void follow_gptp_state(uint16_t i, int64_t now_ns, nanoavb::GptpState const& before);
+    /// The clockIdentity AVB interface @p i's supplied source names for this system (GptpState::clock_identity); unset
+    /// without one.
+    [[nodiscard]] auto supplied_clock_identity(uint16_t i) const -> gptp::ClockIdentity;
+    /// AVB interface @p i's AS path from its source's @p state (@p before the change): GET_AS_PATH notified when the path
+    /// moved, AVB_INTERFACE's clock_identity following the state's.
+    void follow_source_path(uint16_t i, nanoavb::GptpState const& state, nanoavb::GptpState const& before);
+    /// AVB_INTERFACE @p index's GET_AS_PATH: a supplied source's path as given, else the Announce tap's trace with the
+    /// interface's clock appended (compose_as_path); empty with neither.
+    [[nodiscard]] auto reported_as_path(uint16_t index) const -> nanoavb::AsPath;
     /// AVB interface @p i's grandmaster from its source's @p state (@p before the change), before GET_AVB_INFO is
     /// refreshed: interface 0's is the entity's (follow_parent_grandmaster), a further one's only GET_AVB_INFO's.
     void follow_source_grandmaster(uint16_t i, nanoavb::GptpState const& state, nanoavb::GptpState const& before);
