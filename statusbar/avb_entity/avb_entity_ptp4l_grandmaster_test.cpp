@@ -192,6 +192,22 @@ TEST(ptp4l_grandmaster, a_new_grandmasters_path_holds_the_last_one_until_it_come
     EXPECT_EQ(gptp_state_for_ptp4l(state, 0).path_trace.size(), size_t{2});
 }
 
+// A held list that is empty, the last grandmaster's parent sending no path trace, is that parent's empty list: while
+// the new grandmaster's is awaited the path is that grandmaster then ptp4l's clock, never empty while one is named,
+// and the same once its own empty list comes, so GET_AS_PATH changes once (IEEE 802.1AS-2020 10.3.11.2.1 (d)).
+TEST(ptp4l_grandmaster, a_held_empty_list_is_the_new_grandmaster_then_ptp4ls_clock)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::master, 2, 2);
+    state.path_trace = ptpclient::PathTraceList{};  // the last grandmaster's, empty
+    state.path_trace_awaited = true;
+    auto const held = gptp_state_for_ptp4l(state, 0);
+    EXPECT_EQ(held.path_trace.size(), size_t{2});
+    EXPECT_TRUE(held.path_trace.front() == kSwitch);
+    EXPECT_TRUE(held.path_trace.back() == kOwnClock);
+    state.path_trace_awaited = false;  // the new grandmaster's list, empty too
+    EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).path_trace == held.path_trace);
+}
+
 // A ptp4l whose parent sends no path trace (a PTPv1 or Dante grandmaster on another port) answers an empty
 // PATH_TRACE_LIST and sends none (IEEE 802.1AS-2020 Clause 10.3.11.2.1 (d)). The path is the grandmaster then
 // ptp4l's clock, the AVB_INTERFACE clock_identity, on the AVB port it serves as MASTER; its own grandmaster once.
