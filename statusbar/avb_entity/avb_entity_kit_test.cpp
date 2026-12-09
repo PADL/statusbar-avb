@@ -3543,6 +3543,21 @@ TEST(avb_entity_kit_gptp, a_supplied_gptp_state_gives_the_lock_the_grandmaster_a
     EXPECT_EQ(unsolicited_count(k.m.aem, atdecc::AEM_COMMAND_GET_AS_PATH), 2);
 }
 
+// A grandmaster the stack names, and its loss, each move the lock before GET_AVB_INFO is notified: one notification
+// carries the grandmaster with the AS_CAPABLE the lock brings (Milan v1.3 Table 5.20), not one for each.
+TEST(avb_entity_kit_gptp, a_supplied_grandmaster_and_its_lock_are_one_notification)
+{
+    StackKit k;
+    k.m.aem.clear();
+    auto const notified = [&k] { return unsolicited_count(k.m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO); };
+    k.name_stack_gm(MilanKit::steady_ns());
+    EXPECT_EQ(notified(), 1);
+    EXPECT_TRUE((k.m.kit.host().avb_info(0).flags & atdecc::aem::avb_info_flags::AS_CAPABLE) != 0);
+    k.stack.supply(MilanKit::steady_ns(), {});
+    EXPECT_EQ(notified(), 2);
+    EXPECT_TRUE((k.m.kit.host().avb_info(0).flags & atdecc::aem::avb_info_flags::AS_CAPABLE) == 0);
+}
+
 // Under a gPTP stack's state no Announce reaches the kit (no socket), and the events an upkeep loop or an integrator
 // derives from Announces, another master found or the lock lost, leave the grandmaster, path and lock as the stack says.
 TEST(avb_entity_kit_gptp, announce_events_change_nothing_under_a_supplied_gptp_state)
