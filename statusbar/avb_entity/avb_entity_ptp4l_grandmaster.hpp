@@ -18,11 +18,9 @@
 
 namespace statusbar::avb_entity {
 
-/// Whether @p state names a grandmaster in force: ptp4l follows another clock, or it is the
-/// grandmaster itself with a port in MASTER. Its own clock while no port is MASTER (listening,
-/// after a link change or at start) is none, as is everything while ptp4l is unreachable. With a
-/// followed port (PtpManagementConfig::port_interface) that port alone decides, for its own link:
-/// MASTER for its own clock; SLAVE, UNCALIBRATED, MASTER, PRE_MASTER or PASSIVE for another.
+/// Whether @p state names a grandmaster in force: ptp4l's clock follows another clock, or it is the grandmaster itself
+/// with a port in MASTER; none while ptp4l is unreachable. The grandmaster is clock-wide (parentDS): a followed port
+/// (PtpManagementConfig::port_interface) has it in any state but INITIALIZING, FAULTY or DISABLED, LISTENING included.
 [[nodiscard]] auto ptp4l_has_grandmaster(ptpclient::PtpManagementState const& state) noexcept -> bool;
 
 /// Whether ptp4l's @p state names a grandmaster an entity reports: another clock it follows, or its own while it
