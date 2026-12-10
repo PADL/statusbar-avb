@@ -27,6 +27,9 @@
 #include "statusbar/gptp/gptp.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
+#include "statusbar/logging/logging.hpp"
+#include "statusbar/logging/logging_collector.hpp"
+#include "statusbar/logging/logging_sink.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
@@ -2647,6 +2650,69 @@ TEST(avb_entity_kit_format, the_format_of_an_input_is_saved_and_restored_at_the_
     EXPECT_EQ(again.listener->listener()->stream_format(AAF_STREAM), aaf_96k_of(2));
     EXPECT_TRUE(again.listener.stop(again.now));
     EXPECT_TRUE(again.talker.stop(again.now));
+}
+
+namespace {
+
+/// The lines a log channel holds, as a tool's collector hands them to its sink.
+struct LinesSink final : logging::LogSink
+{
+    std::vector<std::string> lines;
+    void write(logging::LogLevel /*level*/, std::string_view const line) override { lines.emplace_back(line); }
+};
+
+/// What @p kit has said on its control log since it was last asked.
+[[nodiscard]] auto ctl_lines_of(KitUnderTest& kit) -> std::vector<std::string>
+{
+    logging::LogCollector collector{};
+    LinesSink sink{};
+    EXPECT_TRUE(collector.add(kit->host().ctl_log_channel()));
+    while (collector.poll(sink) != 0) {
+    }
+    return std::move(sink.lines);
+}
+
+[[nodiscard]] auto any_line_has(std::vector<std::string> const& lines, std::string_view const text) -> bool
+{
+    return std::ranges::any_of(lines, [text](std::string const& line) { return line.find(text) != std::string::npos; });
+}
+
+}  // namespace
+
+TEST(avb_entity_kit_format, a_saved_format_that_is_the_one_in_force_is_left_alone_and_nothing_is_said_of_it)
+{
+    // The format file holds a line for every input once one format was set, most of them the
+    // format the input has. An entity that opens its inputs from fields alone, as the audio
+    // entity does, has no format word to know that format by: it is still not told at each
+    // start that the saved format "is not one it has now".
+    StateDir const dir{"statusbar_state_dir_format_in_force_functional_test"};
+    std::filesystem::create_directories(dir.entity);
+    std::vector<SavedStreamFormat> saved{};
+    auto const from_fields_alone = [&saved](StreamSpecs& specs) {
+        for (auto& spec : specs) {
+            saved.push_back(SavedStreamFormat{
+                .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_INPUT,
+                .descriptor_index = spec.index,
+                .format = spec.format_word});
+            spec.format_word = 0;
+            spec.format.aaf_samples_per_frame = 0;
+        }
+    };
+    KitUnderTest listener{dir.listener_config("milan13"), std::nullopt, {}, from_fields_alone};
+    EXPECT_FALSE(saved.empty());
+    EXPECT_TRUE(save_stream_formats((dir.entity / entity_state_file::STREAM_FORMATS).string(), saved).has_value());
+
+    bring_up(listener);
+    auto const lines = ctl_lines_of(listener);
+    EXPECT_FALSE(any_line_has(lines, "is not one it has now"));
+    if (logging::compiled_in) {
+        EXPECT_TRUE(any_line_has(lines, "state: saved in"));  // the lines of the start are the ones read
+    }
+    for (auto const& one : saved) {
+        StreamOf const input{.kit = listener, .index = one.descriptor_index, .type = atdecc::aem::DESCRIPTOR_STREAM_INPUT};
+        EXPECT_EQ(reported_stream_format(input), one.format);
+    }
+    EXPECT_TRUE(listener.stop(TimePoint{std::chrono::seconds{10}}));
 }
 
 TEST(avb_entity_kit_format, a_saved_format_the_model_does_not_describe_is_left_and_the_input_keeps_its_own)

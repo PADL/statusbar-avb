@@ -1031,6 +1031,12 @@ void AvbEntityKit::save_audio_mappings(
 
 void AvbEntityKit::restore_input_format(SavedStreamFormat const& saved)
 {
+    // The file holds a line for every input, and most of them name the format the input has: there
+    // is nothing to restore then, and nothing to say. An input opened from fields alone has no
+    // format word to know its own format by, and was said not to have it.
+    if (current_stream_format(saved.descriptor_type, saved.descriptor_index) == saved.format) {
+        return;
+    }
     auto const ref = stream_ref(saved.descriptor_type, saved.descriptor_index);
     // Asked in this order, so that nothing is taken unless both take it: the
     // listener can, the model still describes it, the listener does.
