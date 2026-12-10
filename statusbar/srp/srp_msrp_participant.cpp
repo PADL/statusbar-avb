@@ -21,6 +21,7 @@
 #include <optional>
 #include <print>
 #include <string_view>
+#include <utility>
 
 namespace statusbar::srp::msrp {
 
@@ -1082,6 +1083,32 @@ void MsrpParticipantT<Limits>::notify_talker_leave(tsn::StreamId const& id)
 }
 
 template <class Limits>
+void MsrpParticipantT<Limits>::defer_talker_leave(tsn::StreamId const& id)
+{
+    if (rx_talker_leaves_.try_push_back(id) == nullptr) {
+        notify_talker_leave(id);  // no room to hold it back: told as it was before
+    }
+}
+
+template <class Limits>
+auto MsrpParticipantT<Limits>::talker_registered(tsn::StreamId const& id) const -> bool
+{
+    return find_registered_talker_advertise(id) != nullptr || find_registered_talker_failed(id) != nullptr;
+}
+
+template <class Limits>
+void MsrpParticipantT<Limits>::tell_deferred_talker_leaves()
+{
+    // Taken out first: an observer may hand this participant another MSRPDU.
+    auto const left = std::exchange(rx_talker_leaves_, {});
+    for (auto const& id : left) {
+        if (!talker_registered(id)) {
+            notify_talker_leave(id);
+        }
+    }
+}
+
+template <class Limits>
 void MsrpParticipantT<Limits>::notify_listener(tsn::StreamId const& id, ListenerDeclaration decl, Operation op)
 {
     notify_all(&Observer::on_listener, id, decl, op);
@@ -1287,6 +1314,7 @@ void MsrpParticipantT<Limits>::finish_receive(TimePoint now)
     // and tear down its reservation (observed feeding a downstream listener through an
     // AVB switch: the downstream stream stopped being forwarded). Emitting our re-declarations
     // immediately keeps our registration continuously visible to the bridge.
+    tell_deferred_talker_leaves();
     if (rx_leaveall_seen_) {
         build_and_send_pdu(now);
     }
@@ -1349,7 +1377,7 @@ void MsrpParticipantT<Limits>::handle_talker_advertise_rx(
             return find_or_create_talker_advertise(fv.stream_id);
         },
         [this](TalkerAdvertiseFirstValue const& fv) { notify_talker_advertise(fv, Operation::Register); },
-        [this](TalkerAdvertiseFirstValue const& fv) { notify_talker_leave(fv.stream_id); });
+        [this](TalkerAdvertiseFirstValue const& fv) { defer_talker_leave(fv.stream_id); });
 }
 
 template <class Limits>
@@ -1375,7 +1403,7 @@ void MsrpParticipantT<Limits>::handle_talker_failed_rx(
             return find_or_create_talker_failed(fv.advertise.stream_id);
         },
         [this](TalkerFailedFirstValue const& fv) { notify_talker_failed(fv, Operation::Register); },
-        [this](TalkerFailedFirstValue const& fv) { notify_talker_leave(fv.advertise.stream_id); });
+        [this](TalkerFailedFirstValue const& fv) { defer_talker_leave(fv.advertise.stream_id); });
 }
 
 template <class Limits>

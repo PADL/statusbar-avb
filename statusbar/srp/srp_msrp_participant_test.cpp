@@ -2693,6 +2693,95 @@ TEST(msrp_end_station, e3_3_a_talker_switching_between_failed_and_advertise_is_n
     EXPECT_EQ(left, 0);
 }
 
+// A station that turns its Talker Advertise into a Talker Failed may send the Lv of the one and the New of the
+// other in one MSRPDU, the Advertise's Message ahead of the Failed's. With Milan's instant leave (4.2.7.2.2)
+// the registration ends on the Lv itself, so for the length of that MSRPDU no Talker attribute of the stream is
+// registered. IEEE 802.1Q 35.2.6 has the new type replace the old with no Leave told: the observers hear of the
+// Failed and of no Leave, and a Milan sink bound to the stream keeps its state (Milan v1.3 5.5.3, where a
+// Talker Failed is a registered Talker attribute).
+TEST(msrp_end_station, milan_an_advertise_left_and_declared_failed_in_one_pdu_is_never_indicated_as_left)
+{
+    MsrpParticipant b{test_msrp_config(), 0xf104};
+    TestClock clock{};
+    b.start(clock.now);
+    b.set_instant_leave(true);
+    std::vector<AttributeType> indicated{};
+    int left = 0;
+    Observer obs{};
+    obs.on_talker_advertise = [&](TalkerAdvertiseFirstValue const&, Operation) {
+        indicated.push_back(AttributeType::TalkerAdvertise);
+    };
+    obs.on_talker_failed = [&](TalkerFailedFirstValue const&, Operation) { indicated.push_back(AttributeType::TalkerFailed); };
+    obs.on_talker_leave = [&](tsn::StreamId const&) { ++left; };
+    b.subscribe(obs);
+    auto const sid = make_stream_id(0x0044);
+    std::array<uint8_t, 25> advertise{};
+    (void)store_unchecked(std::span<uint8_t>(advertise), make_talker_adv(0x0044));
+    TalkerFailedFirstValue failed_value{};
+    failed_value.advertise = make_talker_adv(0x0044);
+    failed_value.set_failure_code(FailureCode::InsufficientBandwidth);
+    std::array<uint8_t, 34> failed{};
+    (void)store_unchecked(std::span<uint8_t>(failed), failed_value);
+    // One MSRPDU of two Messages: the first's Message, then the second's, then the PDU's EndMark.
+    auto const two_messages = [](std::vector<uint8_t> const& first, std::vector<uint8_t> const& second) {
+        std::vector<uint8_t> pdu(first.begin(), first.end() - 2);
+        pdu.insert(pdu.end(), second.begin() + 1, second.end());
+        return pdu;
+    };
+
+    auto const registered = build_vector_pdu(AttributeType::TalkerAdvertise, 25, advertise, {AttributeEvent::JoinMt});
+    b.receive_pdu(std::span<uint8_t const>(registered), clock.now);
+    run(b, clock, 150);
+    EXPECT_NE(b.find_registered_talker_advertise(sid), nullptr);
+
+    auto const turned = two_messages(
+        build_vector_pdu(AttributeType::TalkerAdvertise, 25, advertise, {AttributeEvent::Lv}),
+        build_vector_pdu(AttributeType::TalkerFailed, 34, failed, {AttributeEvent::New}));
+    b.receive_pdu(std::span<uint8_t const>(turned), clock.now);
+    run(b, clock, 150);
+    std::vector<AttributeType> const expected{AttributeType::TalkerAdvertise, AttributeType::TalkerFailed};
+    EXPECT_TRUE(indicated == expected);
+    EXPECT_EQ(left, 0);
+    EXPECT_NE(b.find_registered_talker_failed(sid), nullptr);
+    EXPECT_EQ(b.find_registered_talker_advertise(sid), nullptr);
+
+    // And back, the Failed's Lv after the Advertise's New: no Leave either.
+    auto const back = two_messages(
+        build_vector_pdu(AttributeType::TalkerAdvertise, 25, advertise, {AttributeEvent::New}),
+        build_vector_pdu(AttributeType::TalkerFailed, 34, failed, {AttributeEvent::Lv}));
+    b.receive_pdu(std::span<uint8_t const>(back), clock.now);
+    run(b, clock, 150);
+    EXPECT_EQ(left, 0);
+    EXPECT_NE(b.find_registered_talker_advertise(sid), nullptr);
+}
+
+// A Leave with nothing to replace it is told as before, once, when its MSRPDU has been read; and a stream that
+// leaves in the same MSRPDU in which another registers is told as left.
+TEST(msrp_end_station, milan_a_leave_with_no_other_type_registered_is_still_told_when_its_pdu_has_been_read)
+{
+    MsrpParticipant b{test_msrp_config(), 0xf105};
+    TestClock clock{};
+    b.start(clock.now);
+    b.set_instant_leave(true);
+    std::vector<int> log{};  // +unique_id registered, -unique_id left
+    Observer obs{};
+    obs.on_talker_advertise = [&](TalkerAdvertiseFirstValue const& fv, Operation) { log.push_back(fv.stream_id.get_unique_id()); };
+    obs.on_talker_leave = [&](tsn::StreamId const& id) { log.push_back(-static_cast<int>(id.get_unique_id())); };
+    b.subscribe(obs);
+    std::array<uint8_t, 25> first{};
+    (void)store_unchecked(std::span<uint8_t>(first), make_talker_adv(0x0061));
+    auto const receive = [&](std::vector<AttributeEvent> const& events) {
+        auto const pdu = build_vector_pdu(AttributeType::TalkerAdvertise, 25, first, events);
+        b.receive_pdu(std::span<uint8_t const>(pdu), clock.now);
+        run(b, clock, 150);
+    };
+    receive({AttributeEvent::JoinMt});
+    receive({AttributeEvent::Lv, AttributeEvent::JoinMt});  // stream 0x61 leaves, 0x62 registers
+    receive({AttributeEvent::Mt, AttributeEvent::Lv});
+    std::vector<int> const expected{0x0061, 0x0062, -0x0061, -0x0062};
+    EXPECT_TRUE(log == expected);
+}
+
 // AVnu 35.e3.5: two Talker Advertises that share one vector are each indicated
 // once, and each deregistration once.
 TEST(msrp_end_station, e3_5_two_talkers_in_one_vector_are_each_indicated_once)

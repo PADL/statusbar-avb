@@ -671,6 +671,8 @@ class MsrpParticipantT
     // talker blink out and drop its reservation. Re-declaring synchronously beats
     // that window.
     bool rx_leaveall_seen_{false};
+    /// The Talker registrations the events of the MSRPDU being read have ended (defer_talker_leave).
+    statusbar::sg14::inplace_vector<tsn::StreamId, Limits::max_talker_advertise> rx_talker_leaves_;
 
     // ============================================================
     // Internal helpers
@@ -1140,6 +1142,18 @@ class MsrpParticipantT
     void notify_talker_advertise(TalkerAdvertiseFirstValue const& fv, Operation op);
     void notify_talker_failed(TalkerFailedFirstValue const& fv, Operation op);
     void notify_talker_leave(tsn::StreamId const& id);
+    /// A received event ended a Talker registration of @p id (an instant leave). The observers hear of it
+    /// when the whole MSRPDU has been read (tell_deferred_talker_leaves), not here: a station that turns its
+    /// Talker Advertise into a Talker Failed sends the Lv of the one and the New of the other in one
+    /// MSRPDU, the Advertise's Message first, and between the two the stream is not declared by anyone's
+    /// account but the order of the Messages.
+    void defer_talker_leave(tsn::StreamId const& id);
+    /// The observers are told of each deferred leave whose stream neither Talker type has registered now.
+    /// IEEE 802.1Q 35.2.6: a declaration of the other type replaces a registration, and the application
+    /// is not told of a Leave.
+    void tell_deferred_talker_leaves();
+    /// Whether a peer's Talker Advertise or Talker Failed for @p id is registered.
+    [[nodiscard]] auto talker_registered(tsn::StreamId const& id) const -> bool;
     void notify_listener(tsn::StreamId const& id, ListenerDeclaration decl, Operation op);
     void notify_listener_leave(tsn::StreamId const& id);
     void notify_domain(DomainFirstValue const& fv, Operation op);
