@@ -33,6 +33,17 @@ namespace statusbar::avb_entity {
 
 namespace {
 
+/// Whether an AVTPDU of @p subtype is one of a stream: its header has sv, the stream_id, sequence_num and
+/// mr where the common stream header has them (IEEE 1722-2025 4.7.4). Those are the subtypes of that
+/// header (Table 7: the audio and video formats, TSCF, the vendor and experimental stream formats) and
+/// CRF, whose own header has the four in the same places (10.4). No other subtype is known to: the
+/// control formats have no stream, NTSCF is a control format though it names one, AEF has its key_id in
+/// those octets, and a reserved subtype has no header to read.
+[[nodiscard]] constexpr auto is_of_a_stream(uint8_t const subtype) noexcept -> bool
+{
+    return avtp::avtp_is_stream_subtype(subtype) || subtype == avtp::AvtpSubtype::crf;
+}
+
 /// StreamKind name as a static-storage log token (the deferred-formatting
 /// logger rejects transient pointers; stream_kind_name() returns char const*).
 auto kind_lit(ListenerStreamSlot const* slot)
@@ -1000,18 +1011,66 @@ void ListenerStreams::end_port_cycle(StreamPort& port)
     (void)port.end_cycle();  // and a counter reset asked for (StreamPort::reset_counters)
 }
 
-void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns)
+auto ListenerStreams::offer_to_inputs_that_take(
+    StreamKind const kind, std::span<uint8_t const> const frame, int64_t const gptp_now_ns) -> ListenerStreamSlot*
 {
-    auto const kind = subtype_kind(frame);
-    // Every input connected to the frame's stream receives it: several may share one talker stream. The
-    // frame's timestamps are on its own AVB interface's gPTP time, and so is everything they are read
-    // against: the "now" a 32-bit avtp_timestamp is widened around, the LATE and EARLY bounds, and the
-    // receive time its own consumers are handed. Two networks' grandmasters stand any distance apart.
-    for (auto& slot : slots_) {
-        if (rx_slot_matches(slot, frame)) {
-            receive_into(slot, kind, frame, gptp_now_ns + time_offset_of(slot).count());
+    // An input has the frame when the frame's stream_id is the stream connected to it (the promiscuous
+    // socket also sees our own TX and any other stream on the segment). A controller may give one stream
+    // to several inputs, so the walk does not end at the first. Each slot is tested as it is in hand:
+    // a frame for no slot - our own transmit, another stream on the segment - pays one walk and no more.
+    ListenerStreamSlot* first_that_does_not = nullptr;
+    bool taken = false;
+    for (auto& s : slots_) {
+        if (!rx_slot_matches(s, frame)) {
+            continue;
+        }
+        if (s.kind.load(std::memory_order_relaxed) == kind) {
+            offer_frame(s, kind, frame, gptp_now_ns);
+            taken = true;
+        } else if (first_that_does_not == nullptr) {
+            first_that_does_not = &s;
         }
     }
+    return taken ? nullptr : first_that_does_not;
+}
+
+void ListenerStreams::offer_to_inputs_from(
+    ListenerStreamSlot& first, StreamKind const kind, std::span<uint8_t const> const frame, int64_t const gptp_now_ns)
+{
+    for (auto& s : std::span{&first, slots_.data() + slots_.size()}) {
+        if (rx_slot_matches(s, frame)) {
+            offer_frame(s, kind, frame, gptp_now_ns);
+        }
+    }
+}
+
+void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns)
+{
+    if (frame.empty() || !is_of_a_stream(frame[0])) {
+        return;
+    }
+    // Each input that has the stream and takes the subtype takes the frame. With none, each input that has
+    // the stream is handed it, and refuses it (receive_into): it is an AVTPDU of that input's stream, and
+    // not of its format. IEEE 1722.1-2021 Table 7-157 counts UNSUPPORTED_FORMAT for a stream data AVTPDU
+    // "that contains an unsupported media type", and each STREAM_INPUT keeps its own counters, so each
+    // counts it: an AAF AVTPDU on a CRF input's stream, and a video one on any input's here.
+    auto const kind = subtype_kind(frame);
+    if (ListenerStreamSlot* const first = offer_to_inputs_that_take(kind, frame, gptp_now_ns); first != nullptr) {
+        offer_to_inputs_from(*first, kind, frame, gptp_now_ns);
+    }
+}
+
+void ListenerStreams::offer_frame(
+    ListenerStreamSlot& slot, StreamKind const kind, std::span<uint8_t const> const frame, int64_t const gptp_now_ns)
+{
+    if (stream_stopped(slot.spec.index)) {
+        tally_discarded_stream_input_packet(slot.counters);  // Milan v1.3 Section 5.3.8.7
+        return;
+    }
+    // The frame's timestamps are on its own AVB interface's gPTP time, and so is everything they are read
+    // against: the "now" a 32-bit avtp_timestamp is widened around, the LATE and EARLY bounds, and the
+    // receive time its own consumers are handed. Two networks' grandmasters stand any distance apart.
+    receive_into(slot, kind, frame, gptp_now_ns + time_offset_of(slot).count());
 }
 
 auto ListenerStreams::time_offset_of(ListenerStreamSlot const& slot) noexcept -> avtp::Nanoseconds
@@ -1022,10 +1081,6 @@ auto ListenerStreams::time_offset_of(ListenerStreamSlot const& slot) noexcept ->
 void ListenerStreams::receive_into(
     ListenerStreamSlot& slot, StreamKind const kind, std::span<uint8_t const> frame, int64_t const gptp_now_ns)
 {
-    if (stream_stopped(slot.spec.index)) {
-        tally_discarded_stream_input_packet(slot.counters);  // Milan v1.3 Section 5.3.8.7
-        return;
-    }
     std::unique_lock const entry{slot.guard, std::try_to_lock};
     if (!entry.owns_lock()) {
         return;  // being re-shaped (reformat_stream)
