@@ -417,8 +417,9 @@ struct ListenerStreams
     [[nodiscard]] auto current_gptp_ns() const noexcept -> int64_t { return last_gptp_ns_.load(std::memory_order_relaxed); }
 
     /// Decode one received AVTP stream frame: match it to every slot whose
-    /// connected stream_id it carries (kind checked against the subtype),
-    /// deserialize, update counters, and offer the accepted audio to the sink.
+    /// connected stream_id it carries, those of the subtype's kind first, else
+    /// those of another kind, which refuse it; deserialize, update counters, and
+    /// offer the accepted audio to the sink.
     /// @p gptp_now_ns is the gPTP receive time used for the deserialize anchor and the
     /// LATE/EARLY classification. Reactor/RX thread.
     ///
