@@ -263,7 +263,7 @@ TEST(ptp4l_grandmaster, the_instance_params_are_ptp4ls_defaults_and_the_followed
     EXPECT_EQ(set.offset_scaled_log_variance, uint16_t{0x4E5D});
     EXPECT_EQ(set.priority1, uint8_t{128});
 
-    state.port_state = PortState::listening;  // no grandmaster on its link: the instance's params still
+    state.port_state = PortState::faulty;  // its link out of the domain, no grandmaster: the instance's params still
     EXPECT_FALSE(gptp_state_for_ptp4l(state, 0).grandmaster.is_set());
     EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).instance_params == set);
 
@@ -299,32 +299,72 @@ TEST(ptp4l_grandmaster, a_report_is_settled_once_every_port_has_a_state)
     }
 }
 
-// With a followed port (the AVB port) that port alone decides for its link: ptp4l's own clock while another port is
-// MASTER and it LISTENING is no grandmaster there, nor is a grandmaster followed on another port while it is FAULTY;
-// one it relays (MASTER) is. A client told to follow a port ptp4l has not named gives an AVB interface no state; one
-// told to follow none goes by any port, as ptp4l_has_grandmaster does.
-TEST(ptp4l_grandmaster, the_followed_port_alone_decides_for_its_link)
+// The grandmaster is the clock's (parentDS, IEEE 1588-2019 Clause 8.2.3), on every port in its domain. One ptp4l
+// boundary clock following a grandmaster on its AES67 port 1 (SLAVE), the AVB port 2 a client-only standby in
+// LISTENING: the AVB interface names that grandmaster, locked, with a path ending at ptp4l's clock.
+TEST(ptp4l_grandmaster, a_listening_avb_port_names_the_grandmaster_its_clock_follows)
 {
-    auto own = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::listening, 2, 2);
-    own.port_states[0] = PortState::master;  // the other port
-    EXPECT_FALSE(ptp4l_has_grandmaster(own));
-    EXPECT_FALSE(gptp_state_for_ptp4l(own, 0).grandmaster.is_set());
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::listening, 2, 2);
+    state.port_states[0] = PortState::slave;
+    EXPECT_TRUE(ptp4l_has_grandmaster(state));
+    auto const gptp = gptp_state_for_ptp4l(state, 0);
+    EXPECT_TRUE(gptp.grandmaster == gptp::ClockIdentity{kSwitch});
+    EXPECT_FALSE(gptp.own_grandmaster);
+    EXPECT_EQ(gptp.path_trace.size(), size_t{2});
+    EXPECT_TRUE(gptp.path_trace.back() == kOwnClock);
+    EXPECT_TRUE(followed_grandmaster(state, 0).identity == gptp::ClockIdentity{kSwitch});
+}
+
+// The AVB port in any state of the domain has the clock's grandmaster: PASSIVE, MASTER (relaying it), PRE_MASTER,
+// UNCALIBRATED and SLAVE. FAULTY, DISABLED and INITIALIZING are out of the domain: none.
+TEST(ptp4l_grandmaster, the_avb_port_has_the_clocks_grandmaster_while_in_its_domain)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::passive, 2, 2);
+    state.port_states[0] = PortState::slave;
+    for (auto const avb :
+         {PortState::passive, PortState::master, PortState::pre_master, PortState::uncalibrated, PortState::slave}) {
+        state.port_state = avb;
+        state.port_states[1] = avb;
+        EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).grandmaster == gptp::ClockIdentity{kSwitch});
+    }
+    for (auto const avb : {PortState::faulty, PortState::disabled, PortState::initializing}) {
+        state.port_state = avb;
+        state.port_states[1] = avb;
+        EXPECT_FALSE(ptp4l_has_grandmaster(state));
+        EXPECT_FALSE(gptp_state_for_ptp4l(state, 0).grandmaster.is_set());
+    }
+}
+
+// No grandmaster: ptp4l's clock follows none and no port is MASTER (all LISTENING), or ptp4l is unreachable. Its own
+// clock as grandmaster (a port MASTER) is named on the AVB port, LISTENING or MASTER.
+TEST(ptp4l_grandmaster, the_clock_without_a_grandmaster_names_none_and_its_own_names_itself)
+{
+    auto none = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::listening, 2, 2);
+    EXPECT_FALSE(ptp4l_has_grandmaster(none));
+    EXPECT_FALSE(gptp_state_for_ptp4l(none, 0).grandmaster.is_set());
+    auto unreachable = followed(PtpManagementStatus::unreachable, kSwitch, PortState::slave, 2, 2);
+    EXPECT_FALSE(gptp_state_for_ptp4l(unreachable, 0).grandmaster.is_set());
+
+    auto own = none;
+    own.port_states[0] = PortState::master;  // the other port: this clock is the grandmaster
+    auto const listening = gptp_state_for_ptp4l(own, 0);
+    EXPECT_TRUE(listening.grandmaster == gptp::ClockIdentity{kOwnClock});
+    EXPECT_TRUE(listening.own_grandmaster);
     own.port_state = PortState::master;
     own.port_states[1] = PortState::master;
     EXPECT_TRUE(gptp_state_for_ptp4l(own, 0).own_grandmaster);
+}
 
-    auto relayed = followed(PtpManagementStatus::locked, kSwitch, PortState::faulty, 2, 2);
-    relayed.port_states[0] = PortState::slave;  // the grandmaster is reached through the other port
-    EXPECT_FALSE(ptp4l_has_grandmaster(relayed));
-    relayed.port_state = PortState::master;
-    EXPECT_TRUE(gptp_state_for_ptp4l(relayed, 0).grandmaster == gptp::ClockIdentity{kSwitch});
-
+// A client told to follow a port ptp4l has not named gives an AVB interface no state; one told to follow none goes by
+// the clock alone.
+TEST(ptp4l_grandmaster, an_unnamed_followed_port_names_none_and_no_followed_port_the_clocks)
+{
     auto no_such_port = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);
     no_such_port.follows_port = true;
     EXPECT_FALSE(gptp_state_for_ptp4l(no_such_port, 0).grandmaster.is_set());
 
     auto unfollowed = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);  // no port_interface
-    EXPECT_TRUE(ptp4l_has_grandmaster(unfollowed));                                   // with none followed, any port
+    EXPECT_TRUE(ptp4l_has_grandmaster(unfollowed));
     auto const any_port = gptp_state_for_ptp4l(unfollowed, 0);
     EXPECT_TRUE(any_port.grandmaster == gptp::ClockIdentity{kSwitch});
     EXPECT_EQ(any_port.path_trace.size(), size_t{1});  // no DEFAULT_DATA_SET clock to end it with

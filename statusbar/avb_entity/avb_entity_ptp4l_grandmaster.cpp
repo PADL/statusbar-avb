@@ -106,30 +106,31 @@ void set_clock_quality(
     return params;
 }
 
-/// Whether a port in @p port carries the time of a grandmaster ptp4l follows on its link: it is synchronised to it, or
-/// passes it on (IEEE 1588-2019 Table 20); LISTENING, FAULTY, DISABLED and INITIALIZING carry none.
-[[nodiscard]] auto carries_followed_time(PortState const port) noexcept -> bool
+/// Whether a port in @p port is in the clock's domain, so the clock's grandmaster (parentDS, IEEE 1588-2019 Clause
+/// 8.2.3) is its link's too: every state but INITIALIZING, FAULTY and DISABLED (IEEE 1588-2019 Table 20).
+[[nodiscard]] auto port_in_domain(PortState const port) noexcept -> bool
 {
-    return port == PortState::slave || port == PortState::uncalibrated || port == PortState::master ||
-        port == PortState::pre_master || port == PortState::passive;
+    return port != PortState::initializing && port != PortState::faulty && port != PortState::disabled;
+}
+
+/// Whether ptp4l's clock in @p state has a grandmaster: it follows another clock, or it is the grandmaster itself with
+/// a port in MASTER (linuxptp reports PS_GRAND_MASTER as MASTER).
+[[nodiscard]] auto clock_has_grandmaster(PtpManagementState const& state) noexcept -> bool
+{
+    if (state.status == PtpManagementStatus::locked) {
+        return true;
+    }
+    return state.status == PtpManagementStatus::no_grandmaster &&
+        std::ranges::any_of(state.port_states, [](std::optional<PortState> const& s) { return s == PortState::master; });
 }
 
 }  // namespace
 
 auto ptp4l_has_grandmaster(PtpManagementState const& state) noexcept -> bool
 {
-    // The followed port decides for its own link; with none followed, any port. linuxptp reports its grandmaster
-    // state (PS_GRAND_MASTER) as MASTER.
-    if (state.port.has_value()) {
-        auto const port = state.port_state;
-        bool const followed = state.status == PtpManagementStatus::locked && port && carries_followed_time(*port);
-        return followed || (state.status == PtpManagementStatus::no_grandmaster && port == PortState::master);
-    }
-    if (state.status == PtpManagementStatus::locked) {
-        return true;
-    }
-    return state.status == PtpManagementStatus::no_grandmaster &&
-        std::ranges::any_of(state.port_states, [](std::optional<PortState> const& s) { return s == PortState::master; });
+    // The grandmaster is the clock's, on every port in its domain: a followed port only says whether its link is in it.
+    bool const in_domain = !state.port.has_value() || (state.port_state && port_in_domain(*state.port_state));
+    return in_domain && clock_has_grandmaster(state);
 }
 
 auto ptp4l_names_grandmaster(PtpManagementState const& state) noexcept -> bool
