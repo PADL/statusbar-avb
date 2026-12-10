@@ -1003,12 +1003,16 @@ void ListenerStreams::end_port_cycle(StreamPort& port)
 void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns)
 {
     auto const kind = subtype_kind(frame);
-    // Every input connected to the frame's stream receives it: several may share one talker stream. The
-    // frame's timestamps are on its own AVB interface's gPTP time, and so is everything they are read
+    // The inputs of the subtype's kind connected to the frame's stream receive it (several may share one talker
+    // stream); with none, each input of another kind that has the stream receives it and refuses it (receive_into).
+    bool const own_kind = std::ranges::any_of(slots_, [&](ListenerStreamSlot const& s) {
+        return s.kind.load(std::memory_order_relaxed) == kind && rx_slot_matches(s, frame);
+    });
+    // The frame's timestamps are on its own AVB interface's gPTP time, and so is everything they are read
     // against: the "now" a 32-bit avtp_timestamp is widened around, the LATE and EARLY bounds, and the
     // receive time its own consumers are handed. Two networks' grandmasters stand any distance apart.
     for (auto& slot : slots_) {
-        if (rx_slot_matches(slot, frame)) {
+        if (rx_slot_matches(slot, frame) && (!own_kind || slot.kind.load(std::memory_order_relaxed) == kind)) {
             receive_into(slot, kind, frame, gptp_now_ns + time_offset_of(slot).count());
         }
     }
