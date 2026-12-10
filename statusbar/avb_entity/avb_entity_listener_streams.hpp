@@ -417,7 +417,8 @@ struct ListenerStreams
     [[nodiscard]] auto current_gptp_ns() const noexcept -> int64_t { return last_gptp_ns_.load(std::memory_order_relaxed); }
 
     /// Decode one received AVTP stream frame: match it to every slot whose
-    /// connected stream_id it carries (kind checked against the subtype),
+    /// connected stream_id it carries, those of the subtype's kind first, else
+    /// each of another kind, which refuses it (a subtype of no kind here too);
     /// deserialize, update counters, and offer the accepted audio to the sink.
     /// @p gptp_now_ns is the gPTP receive time used for the deserialize anchor and the
     /// LATE/EARLY classification. Reactor/RX thread.
@@ -438,8 +439,16 @@ struct ListenerStreams
     [[nodiscard]] static auto subtype_kind(std::span<uint8_t const> frame) noexcept -> StreamKind;
     /// Whether @p frame is for @p slot: it carries the slot's connected stream_id, whatever its subtype.
     [[nodiscard]] auto rx_slot_matches(ListenerStreamSlot const& slot, std::span<uint8_t const> frame) const -> bool;
-    /// @p frame, of subtype_kind() @p kind, into @p slot unless it is stopped or being re-shaped; another kind
-    /// is counted rejected (tally_rejected_pdu). Reactor/RX thread.
+    /// A received frame of a subtype of @p kind to each input of that kind its stream is connected to
+    /// (offer_frame). One stream may be connected to several inputs, and each of them is handed the frame.
+    /// When no input of @p kind has the stream: the first input of another kind that has it; nullptr otherwise.
+    [[nodiscard]] auto offer_to_inputs_of_kind(StreamKind kind, std::span<uint8_t const> frame, int64_t gptp_now_ns)
+        -> ListenerStreamSlot*;
+    /// One received frame of @p slot's stream: counted and left unread while the input is stopped, else
+    /// received (receive_into) on the slot's own interface's gPTP time. @p gptp_now_ns is the stream timeline's.
+    void offer_frame(ListenerStreamSlot& slot, StreamKind kind, std::span<uint8_t const> frame, int64_t gptp_now_ns);
+    /// @p frame, of subtype_kind() @p kind, into @p slot unless it is being re-shaped; another kind is counted
+    /// rejected (tally_rejected_pdu). Reactor/RX thread.
     void receive_into(ListenerStreamSlot& slot, StreamKind kind, std::span<uint8_t const> frame, int64_t gptp_now_ns);
     /// One AM824 or AAF frame into @p slot (held under its guard) and its engaged @p ctx: checked,
     /// delivered, counted.
