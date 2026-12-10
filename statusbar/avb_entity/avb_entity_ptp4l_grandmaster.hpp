@@ -41,6 +41,41 @@ struct Ptp4lLink
 /// The link ptp4l's @p state describes: a delay below zero reads 0, one past 32 bits reads the most they hold.
 [[nodiscard]] auto followed_link(ptpclient::PtpManagementState const& state) noexcept -> Ptp4lLink;
 
+/// What one AVB interface's ptp4l says of its own PTP instance and of the port it follows, for the
+/// AVB_INTERFACE descriptor (IEEE 1722.1-2021 7.2.8): the instance's clockIdentity, priorities, clockQuality
+/// and domain from its DEFAULT_DATA_SET, and the port's number and message intervals. The descriptor then
+/// agrees with what ptp4l sends in its Announce, whatever its configuration says, and with the identity at
+/// the end of GET_AS_PATH where one ptp4l serves an interface whose MAC is not the one its identity is from.
+struct Ptp4lInstance
+{
+    ieee::Eui64 clock_identity{};
+    uint16_t port_number{1};  ///< the followed port's; 1 until ptp4l has named it
+    uint8_t priority1{0};
+    uint8_t clock_class{0};
+    uint8_t clock_accuracy{0};
+    uint16_t offset_scaled_log_variance{0};
+    uint8_t priority2{0};
+    uint8_t domain_number{0};
+    std::optional<ptpclient::PortIntervals> intervals{};  ///< the followed port's, once ptp4l has told them
+
+    auto operator==(Ptp4lInstance const&) const noexcept -> bool = default;
+};
+
+/// The default message intervals of IEEE 802.1AS-2020 (Sync 11.5.2.3, Announce 10.7.2.2, Pdelay_Req
+/// 11.5.2.2), which stand for a port ptp4l has not described: 125 ms, 1 s and 1 s.
+inline constexpr ptpclient::PortIntervals GPTP_DEFAULT_INTERVALS{
+    .log_sync_interval = -3, .log_announce_interval = 0, .log_min_pdelay_req_interval = 0};
+
+/// The instance ptp4l's @p state describes. None while ptp4l is unreachable or has not answered with its
+/// DEFAULT_DATA_SET.
+[[nodiscard]] auto followed_instance(ptpclient::PtpManagementState const& state) noexcept -> std::optional<Ptp4lInstance>;
+
+/// The runtime fields of an AVB_INTERFACE on the NIC @p nic describes, with @p instance's in place of what
+/// the NIC alone suggests: the clock identity, the port number and every gPTP field. The address stays
+/// the NIC's, unset where the NIC's is not known. @p nic as it is with no instance.
+[[nodiscard]] auto interface_runtime_with(
+    nanoavb::AvbInterfaceRuntime const& nic, std::optional<Ptp4lInstance> const& instance) noexcept -> nanoavb::AvbInterfaceRuntime;
+
 /// A measured link delay wanders a nanosecond or two from one reading to the next. Controllers hear of
 /// it again once it has moved this far from what they last heard.
 inline constexpr uint32_t LINK_DELAY_NOTIFY_NS = 50;

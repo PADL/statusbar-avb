@@ -483,6 +483,9 @@ class AvbEntityHost
     void follow_link(uint16_t avb_interface, Ptp4lLink const& now);
     /// The link GET_AVB_INFO reports for AVB interface @p i: its ptp4l's, the delay an owner told before it.
     [[nodiscard]] auto reported_link(uint16_t i) const noexcept -> Ptp4lLink;
+    /// Take what AVB interface @p avb_interface's ptp4l says of its own PTP instance; a change of it
+    /// goes into the AVB_INTERFACE descriptors (apply_interface_runtime).
+    void follow_instance(uint16_t avb_interface, std::optional<Ptp4lInstance> const& now);
     void apply_interface_runtime();
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
 
@@ -579,8 +582,9 @@ class AvbEntityHost
         Ptp4lGrandmasterPort* port{nullptr};                                                 ///< owned by the reactor once attached
         ptpclient::PtpManagementStatus status{ptpclient::PtpManagementStatus::unreachable};  ///< the last logged
         std::error_code error{};                                                             ///< the last logged
-        Ptp4lLink link{};  ///< its port's link as ptp4l last told it (GET_AVB_INFO answers with it)
-        Ptp4lLink told{};  ///< the link the controllers last heard in a notification
+        Ptp4lLink link{};                         ///< its port's link as ptp4l last told it (GET_AVB_INFO answers with it)
+        Ptp4lLink told{};                         ///< the link the controllers last heard in a notification
+        std::optional<Ptp4lInstance> instance{};  ///< its own PTP instance as ptp4l last told it
     };
     std::array<Ptp4lClient, nanoavb::MAX_AVB_INTERFACES> ptp4l_{};
     /// Mirrored state per AVB_INTERFACE index (see mirror_avb_info_from).

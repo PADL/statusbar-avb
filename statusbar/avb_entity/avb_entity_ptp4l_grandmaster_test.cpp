@@ -140,6 +140,107 @@ TEST(ptp4l_link, the_link_is_the_followed_ports_delay_and_as_capable)
     EXPECT_FALSE(followed_link(state).as_capable.has_value());
 }
 
+// IEEE 1722.1-2021 7.2.8: the AVB_INTERFACE descriptor's clock_identity, priorities, clock quality and domain
+// are the PTP instance's, and its port number and intervals the port's. ptp4l says them in its DEFAULT_DATA_SET
+// and the followed port's PORT_DATA_SET, whatever its configuration file gave it.
+TEST(ptp4l_instance, the_instance_is_ptp4ls_own_data_set_with_the_followed_ports_number_and_intervals)
+{
+    using statusbar::avb_entity::followed_instance;
+    using statusbar::ptpclient::DefaultDataSet;
+    using statusbar::ptpclient::PortIntervals;
+    PtpManagementState state{.status = PtpManagementStatus::locked};
+    EXPECT_FALSE(followed_instance(state).has_value());  // not told yet
+
+    state.default_data_set = DefaultDataSet{
+        .priority1 = 246,
+        .clock_class = 248,
+        .clock_accuracy = 0xFE,
+        .offset_scaled_log_variance = 0xFFFF,
+        .priority2 = 254,
+        .clock_identity = kOwnClock,
+        .domain_number = 3};
+    auto const alone = followed_instance(state);
+    EXPECT_TRUE(alone.has_value());
+    if (!alone.has_value()) {
+        return;
+    }
+    EXPECT_TRUE(alone->clock_identity == kOwnClock);
+    EXPECT_EQ(alone->port_number, uint16_t{1});  // no port named yet
+    EXPECT_EQ(alone->priority1, uint8_t{246});
+    EXPECT_EQ(alone->clock_class, uint8_t{248});
+    EXPECT_EQ(alone->clock_accuracy, uint8_t{0xFE});
+    EXPECT_EQ(alone->offset_scaled_log_variance, uint16_t{0xFFFF});
+    EXPECT_EQ(alone->priority2, uint8_t{254});
+    EXPECT_EQ(alone->domain_number, uint8_t{3});
+    EXPECT_FALSE(alone->intervals.has_value());
+
+    state.port = gptp::SourcePortIdentity{gptp::ClockIdentity{kOwnClock}, 2};
+    state.port_intervals = PortIntervals{.log_sync_interval = -2, .log_announce_interval = 1, .log_min_pdelay_req_interval = 3};
+    auto const with_port = followed_instance(state);
+    EXPECT_TRUE(with_port.has_value() && with_port->port_number == 2);
+    EXPECT_TRUE(with_port.has_value() && with_port->intervals == state.port_intervals);
+
+    // Its own grandmaster, it is still what it says it is; unreachable, nothing is known of it.
+    state.status = PtpManagementStatus::no_grandmaster;
+    EXPECT_TRUE(followed_instance(state).has_value());
+    state.status = PtpManagementStatus::unreachable;
+    EXPECT_FALSE(followed_instance(state).has_value());
+}
+
+TEST(ptp4l_instance, the_interface_reads_with_the_instance_in_place_of_what_its_address_suggests)
+{
+    using statusbar::avb_entity::GPTP_DEFAULT_INTERVALS;
+    using statusbar::avb_entity::interface_runtime_with;
+    using statusbar::avb_entity::Ptp4lInstance;
+    using statusbar::ptpclient::PortIntervals;
+    ieee::Eui48 const mac{0x2C, 0xCF, 0x67, 0x00, 0x00, 0x0E};
+    nanoavb::AvbInterfaceRuntime const nic{
+        .identity_valid = true, .mac_address = mac, .clock_identity = mac.to_modified_eui64(), .port_number = 1};
+
+    // No instance told: the NIC as it is.
+    auto const untold = interface_runtime_with(nic, std::nullopt);
+    EXPECT_TRUE(untold.identity_valid && !untold.gptp_valid);
+    EXPECT_TRUE(untold.clock_identity == mac.to_modified_eui64());
+
+    // One ptp4l over two NICs: its identity is from the other one's address.
+    Ptp4lInstance instance{
+        .clock_identity = kOwnClock,
+        .port_number = 2,
+        .priority1 = 246,
+        .clock_class = 248,
+        .clock_accuracy = 0xFE,
+        .offset_scaled_log_variance = 0xFFFF,
+        .priority2 = 254,
+        .domain_number = 3};
+    auto const told = interface_runtime_with(nic, instance);
+    EXPECT_TRUE(told.identity_valid && told.gptp_valid);
+    EXPECT_TRUE(told.mac_address == mac);  // the address stays the NIC's
+    EXPECT_TRUE(told.clock_identity == kOwnClock);
+    EXPECT_EQ(told.port_number, uint16_t{2});
+    EXPECT_EQ(told.priority1, uint8_t{246});
+    EXPECT_EQ(told.clock_class, uint8_t{248});
+    EXPECT_EQ(told.offset_scaled_log_variance, uint16_t{0xFFFF});
+    EXPECT_EQ(told.clock_accuracy, uint8_t{0xFE});
+    EXPECT_EQ(told.priority2, uint8_t{254});
+    EXPECT_EQ(told.domain_number, uint8_t{3});
+    // A port ptp4l has not described reads with the gPTP default intervals.
+    EXPECT_EQ(told.log_sync_interval, GPTP_DEFAULT_INTERVALS.log_sync_interval);
+    EXPECT_EQ(told.log_announce_interval, GPTP_DEFAULT_INTERVALS.log_announce_interval);
+    EXPECT_EQ(told.log_pdelay_interval, GPTP_DEFAULT_INTERVALS.log_min_pdelay_req_interval);
+    EXPECT_EQ(GPTP_DEFAULT_INTERVALS.log_sync_interval, int8_t{-3});
+
+    instance.intervals = PortIntervals{.log_sync_interval = -2, .log_announce_interval = 1, .log_min_pdelay_req_interval = 3};
+    auto const described = interface_runtime_with(nic, instance);
+    EXPECT_EQ(described.log_sync_interval, int8_t{-2});
+    EXPECT_EQ(described.log_announce_interval, int8_t{1});
+    EXPECT_EQ(described.log_pdelay_interval, int8_t{3});
+
+    // A NIC whose address could not be read: the instance is told all the same, with no address.
+    auto const no_nic = interface_runtime_with(nanoavb::AvbInterfaceRuntime{}, instance);
+    EXPECT_TRUE(no_nic.identity_valid && no_nic.clock_identity == kOwnClock);
+    EXPECT_TRUE(no_nic.mac_address == ieee::Eui48{});
+}
+
 // Milan v1.3 Table 5.20, GET_AVB_INFO: sent when the gPTP propagation delay or asCapable changes. A
 // measured delay wanders a nanosecond or two between readings; that is not told each time.
 TEST(ptp4l_link, a_change_of_as_capable_or_a_moved_delay_is_notified)

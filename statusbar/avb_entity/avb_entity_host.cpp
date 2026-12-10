@@ -290,6 +290,17 @@ void AvbEntityHost::on_ptp4l_state(uint16_t const avb_interface, int64_t const n
         handlers->gptp_handler().follow_grandmaster(now_ns, followed_grandmaster(state, client.config->domain));
     }
     follow_link(avb_interface, followed_link(state));
+    follow_instance(avb_interface, followed_instance(state));
+}
+
+void AvbEntityHost::follow_instance(uint16_t const avb_interface, std::optional<Ptp4lInstance> const& now)
+{
+    auto& client = ptp4l_.at(avb_interface);
+    if (client.instance == now) {
+        return;
+    }
+    client.instance = now;
+    apply_interface_runtime();
 }
 
 void AvbEntityHost::follow_link(uint16_t const avb_interface, Ptp4lLink const& now)
@@ -475,14 +486,16 @@ void AvbEntityHost::apply_interface_runtime()
     auto const* storage = descriptor_storage();
     // Each AVB_INTERFACE the control plane runs on is its own NIC; one the
     // model authors beyond them is interface 0's. A mirrored device's
-    // descriptor supplies the gPTP port fields; otherwise only the NIC
-    // identity is known (nic_runtime).
+    // descriptor supplies the gPTP port fields; else the interface's ptp4l
+    // does, with its own clock identity (IEEE 1722.1-2021 7.2.8: they are
+    // the PTP instance's); otherwise only the NIC identity is known
+    // (nic_runtime).
     for (uint16_t index = 0;; ++index) {
         if (index > 0 && (storage == nullptr || !storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, index))) {
             break;
         }
         auto const mac = net::read_interface_mac(run(index < run_count_ ? index : 0).interface_name);
-        auto rt = nic_runtime(mac);
+        auto rt = interface_runtime_with(nic_runtime(mac), ptp4l_.at(index < run_count_ ? index : 0).instance);
         auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
             return x.index == index && x.descriptor.has_value();
         });
@@ -505,9 +518,8 @@ void AvbEntityHost::apply_interface_runtime()
             rt.log_announce_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_announce_interval));
             rt.log_pdelay_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_pdelay_interval));
         }
-        if (rt.identity_valid || rt.gptp_valid) {
-            handler_->set_avb_interface_runtime(index, rt);
-        }
+        // Told even when nothing is known: what a ptp4l or a mirrored device said before it went is taken back.
+        handler_->set_avb_interface_runtime(index, rt);
     }
 }
 

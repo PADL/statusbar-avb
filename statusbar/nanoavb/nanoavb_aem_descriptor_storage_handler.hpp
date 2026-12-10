@@ -327,7 +327,8 @@ class DescriptorStorageHandler : public AemEntityHandler
         // runs on: reflect what the host pushed in over the blob's placeholders.
         if (auto const* rt = find_avb_interface_runtime(id.ref.descriptor_index)) {
             if (rt->identity_valid) {
-                desc.mac_address = rt->mac_address;
+                // An identity told with no address (the NIC's could not be read) leaves the address as it is.
+                desc.mac_address = rt->mac_address == ieee::Eui48{} ? desc.mac_address : rt->mac_address;
                 desc.clock_identity = rt->clock_identity;
                 desc.port_number = rt->port_number;
             }

@@ -68,6 +68,48 @@ auto followed_link(PtpManagementState const& state) noexcept -> Ptp4lLink
     return link;
 }
 
+auto followed_instance(PtpManagementState const& state) noexcept -> std::optional<Ptp4lInstance>
+{
+    if (state.status == PtpManagementStatus::unreachable || !state.default_data_set.has_value()) {
+        return std::nullopt;
+    }
+    auto const& own = *state.default_data_set;
+    return Ptp4lInstance{
+        .clock_identity = own.clock_identity,
+        .port_number = state.port.has_value() ? state.port->port_number.get() : uint16_t{1},
+        .priority1 = own.priority1,
+        .clock_class = own.clock_class,
+        .clock_accuracy = own.clock_accuracy,
+        .offset_scaled_log_variance = own.offset_scaled_log_variance,
+        .priority2 = own.priority2,
+        .domain_number = own.domain_number,
+        .intervals = state.port_intervals};
+}
+
+auto interface_runtime_with(nanoavb::AvbInterfaceRuntime const& nic, std::optional<Ptp4lInstance> const& instance) noexcept
+    -> nanoavb::AvbInterfaceRuntime
+{
+    if (!instance.has_value()) {
+        return nic;
+    }
+    auto const intervals = instance->intervals.value_or(GPTP_DEFAULT_INTERVALS);
+    return nanoavb::AvbInterfaceRuntime{
+        .identity_valid = true,
+        .mac_address = nic.mac_address,
+        .clock_identity = instance->clock_identity,
+        .port_number = instance->port_number,
+        .gptp_valid = true,
+        .priority1 = instance->priority1,
+        .clock_class = instance->clock_class,
+        .offset_scaled_log_variance = instance->offset_scaled_log_variance,
+        .clock_accuracy = instance->clock_accuracy,
+        .priority2 = instance->priority2,
+        .domain_number = instance->domain_number,
+        .log_sync_interval = intervals.log_sync_interval,
+        .log_announce_interval = intervals.log_announce_interval,
+        .log_pdelay_interval = intervals.log_min_pdelay_req_interval};
+}
+
 auto link_change_is_notified(Ptp4lLink const& told, Ptp4lLink const& now) noexcept -> bool
 {
     if (told.as_capable != now.as_capable || told.propagation_delay_ns.has_value() != now.propagation_delay_ns.has_value()) {

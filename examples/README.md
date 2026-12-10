@@ -267,7 +267,9 @@ elsewhere:
 
 - **AVB_INTERFACE** `mac_address`, `clock_identity`, and the gPTP BMCA parameters
   (`priority1`, `clock_class`, `clock_accuracy`, `priority2`, …, `port_number`) — filled
-  at runtime from the live NIC and gPTP.
+  at runtime from the live NIC and gPTP: where the interface's ptp4l is followed, from
+  ptp4l's own DEFAULT_DATA_SET and its port's PORT_DATA_SET; otherwise the NIC's
+  address, the clock identity made from it, and the gPTP defaults.
 - **STREAM_INPUT/OUTPUT** the 2021 `redundant_offset` / `number_of_redundant_streams` /
   `timing` trailer-offset fields (bytes 132–137) — computed by `flatten.py` during
   serialization. `redundant_offset` is the end of the formats, 138 + 8 × N, whether or

@@ -5734,6 +5734,58 @@ void record_notifications(KitUnderTest& kit, Eui64 const& entity_id, std::vector
 
 }  // namespace
 
+// IEEE 1722.1-2021 7.2.8: the AVB_INTERFACE's clock_identity is the PTP instance's. Where one ptp4l serves
+// an interface whose address is not the one its identity is from, the descriptor, and the identity GET_AS_PATH
+// ends with, are ptp4l's own and not one made from the interface's address.
+TEST(avb_entity_kit_avb_info, the_interfaces_clock_identity_is_the_one_its_ptp4l_has)
+{
+    KitUnderTest kit{make_io_config(TALKER_ID, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto& host = kit->host();
+    Eui64 const ptp4l_clock{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0x09};
+    Eui64 const gm{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55};
+    ptpclient::PtpManagementState state{.status = ptpclient::PtpManagementStatus::locked, .grandmaster = gm};
+    state.parent = ptpclient::ParentDataSet{.grandmaster_priority1 = 246, .grandmaster_identity = gm};
+    state.default_data_set = ptpclient::DefaultDataSet{
+        .priority1 = 248,
+        .clock_class = 248,
+        .clock_accuracy = 0xFE,
+        .offset_scaled_log_variance = 0xFFFF,
+        .priority2 = 254,
+        .clock_identity = ptp4l_clock};
+    // The path a tapped Announce gives, as GET_AS_PATH answers it: it ends with the interface's own clock.
+    auto const path = [&host, &gm](int64_t const now_ns) {
+        nanoavb::AsPath trace{};
+        trace.push_back(gm);
+        gptp::AnnounceMessage announce{};
+        announce.init(1);
+        announce.grandmaster_identity = gptp::ClockIdentity{gm};
+        host.net_handlers()->gptp_handler().observe_announce(now_ns, announce, trace);
+        nanoavb::AsPath answered{};
+        EXPECT_TRUE(host.as_path(0, answered));
+        return answered;
+    };
+
+    // No ptp4l is followed: what one would say of itself is not taken.
+    host.on_ptp4l_state(0, 2'000'000'000, state);
+    auto const before = path(2'500'000'000);
+    EXPECT_FALSE(before.empty());
+    EXPECT_TRUE(std::ranges::find(before, ptp4l_clock) == before.end());
+
+    host.follow_ptp4l_grandmaster(
+        ptpclient::PtpManagementConfig{.uds_address = "/no-such-directory/ptp4l", .port_interface = "no-such-interface-0"});
+    host.on_ptp4l_state(0, 3'000'000'000, state);
+    auto const followed = path(3'500'000'000);
+    EXPECT_EQ(followed.size(), size_t{2});
+    EXPECT_TRUE(!followed.empty() && followed.front() == gm && followed.back() == ptp4l_clock);
+
+    // ptp4l gone: its identity is no longer the interface's.
+    host.on_ptp4l_state(0, 5'000'000'000, ptpclient::PtpManagementState{});
+    auto const after = path(5'500'000'000);
+    EXPECT_TRUE(std::ranges::find(after, ptp4l_clock) == after.end());
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
 // Milan v1.3 5.4.2.23, GET_AVB_INFO, as IEEE 1722.1-2021 7.4.40.2: propagation_delay is the link's measured
 // delay and AS_CAPABLE the port's asCapable, both as the interface's ptp4l tells them. Table 5.20: a change
 // of either is notified; a delay that wanders a few nanoseconds is read by a GET and not told each time.
