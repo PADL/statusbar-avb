@@ -622,16 +622,28 @@ void ListenerStreams::end_port_cycle(StreamPort& port)
     (void)port.port().end_cycle();
 }
 
+namespace {
+
+/// The kind of stream an AVTPDU of @p subtype is of; other for a subtype no stream input here takes.
+[[nodiscard]] constexpr auto kind_of_subtype(uint8_t const subtype) noexcept -> StreamKind
+{
+    return subtype == avtp::AvtpSubtype::iec_61883_iidc ? StreamKind::am824
+        : subtype == avtp::AvtpSubtype::aaf             ? StreamKind::aaf
+        : subtype == avtp::AvtpSubtype::crf             ? StreamKind::crf
+                                                        : StreamKind::other;
+}
+
+}  // namespace
+
 auto ListenerStreams::find_slot_for_frame(std::span<uint8_t const> frame) -> ListenerStreamSlot*
 {
-    // Find the slot this frame belongs to: kind must match the AVTP subtype and
-    // the frame's stream_id must match the stream connected to that input (the
-    // promiscuous socket also sees our own TX and any other stream on the
-    // segment). Stream_ids are unique, so the first match is the only match.
-    auto const subtype_kind = frame[0] == avtp::AvtpSubtype::iec_61883_iidc ? StreamKind::am824
-        : frame[0] == avtp::AvtpSubtype::aaf                                ? StreamKind::aaf
-        : frame[0] == avtp::AvtpSubtype::crf                                ? StreamKind::crf
-                                                                            : StreamKind::other;
+    // Find the slot this frame belongs to: the frame's stream_id must match
+    // the stream connected to that input (the promiscuous socket also sees
+    // our own TX and any other stream on the segment). An input of the
+    // subtype's kind comes first. With none, an input of another kind that
+    // has the stream takes the frame, and refuses it (receive_frame): it is
+    // an AVTPDU of that input's stream, and not of its format.
+    auto const subtype_kind = kind_of_subtype(frame[0]);
     if (subtype_kind == StreamKind::other) {
         return nullptr;
     }
@@ -639,12 +651,17 @@ auto ListenerStreams::find_slot_for_frame(std::span<uint8_t const> frame) -> Lis
     // would walk the slots a second time for each one, and a frame for no
     // slot - our own transmit, another stream on the segment - pays the whole
     // walk on every frame.
+    ListenerStreamSlot* of_another_kind = nullptr;
     for (auto& s : slots_) {
-        if (s.spec.format.kind == subtype_kind && slot_receives(s, frame)) {
+        if (!slot_receives(s, frame)) {
+            continue;
+        }
+        if (s.spec.format.kind == subtype_kind) {
             return &s;
         }
+        of_another_kind = of_another_kind != nullptr ? of_another_kind : &s;
     }
-    return nullptr;
+    return of_another_kind;
 }
 
 namespace {
@@ -942,6 +959,14 @@ auto ListenerStreams::time_offset_of(ListenerStreamSlot const& slot) noexcept ->
 
 void ListenerStreams::receive_frame(ListenerStreamSlot& slot, std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
 {
+    // Milan v1.3 Table 5.6 counts UNSUPPORTED_FORMAT for "a Stream Data AVTPDU ... received with a format
+    // that did not match the current format of the Stream Input". An AVTPDU of the input's stream in the
+    // subtype of another kind of stream is one: refused as any other, with its place in the sequence kept.
+    if (slot.spec.format.kind != kind_of_subtype(frame[0])) {
+        slot.rx_bad.add(1);
+        tally_rejected_pdu(slot, frame, now);
+        return;
+    }
     if (slot.am824) {
         receive_am824_frame(slot, frame, now);
     } else if (slot.aaf) {
@@ -1339,8 +1364,8 @@ void ListenerStreams::update_stream_input_counters(
 void ListenerStreams::tally_rejected_pdu(
     ListenerStreamSlot& slot, std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
 {
-    // find_slot_for_frame() has matched the subtype and the stream_id, so the frame holds the header's first
-    // twelve octets; the version says whether sequence_num and mr are where version 0 has them.
+    // find_slot_for_frame() has matched the stream_id of a stream's subtype, so the frame holds the header's
+    // first twelve octets; the version says whether sequence_num and mr are where version 0 has them.
     auto const seq = avtp::avtp_get_sequence_num(frame);
     auto const mr = avtp::avtp_get_mr(frame);
     if (avtp::avtp_get_version(frame) != uint8_t{0} || !seq.has_value() || !mr.has_value()) {
