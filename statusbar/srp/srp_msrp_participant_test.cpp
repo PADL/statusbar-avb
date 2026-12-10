@@ -1576,6 +1576,48 @@ TEST(msrp_participant, another_value_after_a_withdrawal_waits_two_leaveall_perio
     EXPECT_TRUE(told_new);
 }
 
+// Milan v1.3 Table 5.3 has a talker that lost its destination address withdraw its Talker attribute, wait "2
+// LeaveAll periods" and declare with the new address; a test of it measures thirty seconds between the Lv and
+// the New it sees. The Lv follows the withdrawal by up to a JoinTime, and the wait allows for that: whenever in
+// the participant's second the address is lost, and though the new one is asked for at once, the two are
+// more than thirty seconds apart on the wire, by a margin that a late pass of the loop does not use up.
+// Counted from the withdrawal alone the two came exactly thirty seconds apart at the nearest.
+TEST(msrp_participant, another_value_follows_the_lv_on_the_wire_by_no_less_than_two_leaveall_periods)
+{
+    for (int offset_ms = 0; offset_ms < 1000; offset_ms += 50) {
+        MsrpParticipant a{test_msrp_config(), 0xc012};
+        Fabric fab{};
+        a.set_send_pdu(fab.make_a_sender());
+        TestClock clock{};
+        a.start(clock.now);
+        EXPECT_TRUE(is_success(a.declare_talker_advertise(make_talker_adv(1), clock.now)));
+        for (int step = 0; step < 300 + (offset_ms / 10); ++step) {
+            a.tick(clock.advance(std::chrono::milliseconds(10)));
+        }
+        fab.a_to_b.clear();
+
+        EXPECT_TRUE(is_success(a.withdraw_talker(make_stream_id(1), clock.now)));
+        auto after = make_talker_adv(1);
+        after.max_frame_size = 300;
+        EXPECT_TRUE(is_success(a.declare_talker_advertise(after, clock.now)));
+        std::optional<TimePoint> lv{};
+        std::optional<TimePoint> anew{};
+        for (int step = 0; step < 4500 && !anew.has_value(); ++step) {
+            a.tick(clock.advance(std::chrono::milliseconds(10)));
+            for (auto const& carried : all_talkers_carried(fab.a_to_b)) {
+                lv = !lv.has_value() && carried.event == AttributeEvent::Lv ? std::optional{clock.now} : lv;
+                anew = carried.event == AttributeEvent::New && carried.max_frame_size == 300U ? std::optional{clock.now} : anew;
+            }
+            fab.a_to_b.clear();
+        }
+        EXPECT_TRUE(lv.has_value() && anew.has_value());
+        if (lv.has_value() && anew.has_value()) {
+            EXPECT_TRUE(*anew - *lv >= std::chrono::seconds(30) + std::chrono::milliseconds(100));
+            EXPECT_TRUE(*anew - *lv < std::chrono::seconds(32));  // and no longer than a LeaveAll pass makes it
+        }
+    }
+}
+
 // A station that restarts has removed its registration as surely as one that
 // withdrew it, and the participant of the new run remembers nothing. Told the
 // value the old run declared, it holds another value under the StreamID for

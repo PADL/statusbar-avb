@@ -514,18 +514,21 @@ auto MsrpParticipantT<Limits>::talker_value_hold() const noexcept -> std::chrono
     return 2 * port_.timers().config().leave_all_time_max;
 }
 
-/// The wait starts at the withdrawal, not at the Lv that follows it within a
-/// JoinTime: the hold is two of the longest LeaveAll periods (30 s by Table
-/// 10-7) where the standard asks for two LeaveAllTime (20 s), which covers
-/// the difference many times over. A record with nothing of ours on the wire
-/// (a change whose old value has already left, or nothing declared at all)
-/// keeps the wait it has.
+/// The wait is counted from the Lv on the wire, which follows the withdrawal
+/// within a JoinTime: that JoinTime is added, so that no less than the hold
+/// lies between the Lv and the New of another value, whenever the Lv went.
+/// The hold is two of the longest LeaveAll periods (30 s by Table 10-7) where
+/// the standard asks for two LeaveAllTime; Milan v1.3 Table 5.3 has a talker
+/// that lost its address wait "2 LeaveAll periods", and a test of that
+/// measures 30 s from the Lv it saw. A record with nothing of ours on the
+/// wire (a change whose old value has already left, or nothing declared at
+/// all) keeps the wait it has.
 template <class Limits>
 void MsrpParticipantT<Limits>::hold_other_values_after_withdrawal(
     AttributeRecord<TalkerAdvertiseFirstValue>& rec, TimePoint now) const noexcept
 {
     if (is_actively_declared(rec)) {
-        rec.pending_not_before = now + talker_value_hold();
+        rec.pending_not_before = now + talker_value_hold() + port_.timers().config().join_time;
     }
 }
 
