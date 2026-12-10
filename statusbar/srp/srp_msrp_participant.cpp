@@ -934,9 +934,25 @@ void MsrpParticipantT<Limits>::transmit_pending(TimePoint now)
     build_and_send_pdu(now);
 }
 
+/// A Domain's new value waits for the Lv of the value it replaces. A port
+/// that restarts owes no Lv: the bridge on the new link never heard the old
+/// value. The new one is declared at once, so the LeaveAll of the restart
+/// carries it and nothing of the old.
+template <class Limits>
+void MsrpParticipantT<Limits>::take_waiting_domains(TimePoint now)
+{
+    for (auto& rec : domains_) {
+        if (rec.pending_first_value.has_value()) {
+            rec.pending_not_before.reset();
+            declare_new_value(rec, *rec.pending_first_value, now);
+        }
+    }
+}
+
 template <class Limits>
 void MsrpParticipantT<Limits>::restart_port(TimePoint now)
 {
+    take_waiting_domains(now);
     restart_registrations(now);
     rearm_leave_timer();
     on_leaveall_timer(now);  // the leavealltimer! of a Flush! (10.7.5.2); sends the PDU

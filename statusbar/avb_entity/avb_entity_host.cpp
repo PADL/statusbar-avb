@@ -615,13 +615,18 @@ void AvbEntityHost::restart_srp(uint16_t const i, TimePoint const time)
     // has forgotten ours. Without this the listener kept its old Talker registration and declared
     // nothing new, and the reservation came back only after the bridge's next LeaveAll and our
     // LeaveTime, up to 40 s for a 3 s link drop (IEEE 802.1Q 10.3, 10.7.5.2, 10.7.5.3).
-    components_.msrp(i).restart_port(time);
-    components_.mvrp(i).restart_port(time);
+    //
     // Milan v1.3 4.2.7.2.1: after a Link Up the Class A Domain is the
     // configured one again and is declared at once; "Transmission of MSRP
     // Domain Messages shall not be dependent on the state of gPTP on the
-    // port". An adoption follows from what the wire then says.
+    // port". An adoption follows from what the wire then says. The return
+    // comes before the restart, whose LeaveAll goes out at once with what is
+    // declared: the first MSRPDU and MVRPDU on the new link then carry the
+    // configured Domain and its VLAN, not the ones adopted from the bridge
+    // the link went to before.
     (void)components_.msrp(i).return_to_configured_domain(time);
+    components_.msrp(i).restart_port(time);
+    components_.mvrp(i).restart_port(time);
     (void)components_.msrp(i).declare_domain(time);
 }
 

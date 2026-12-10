@@ -705,6 +705,8 @@ class MsrpParticipantT
     [[nodiscard]] static auto change_may_complete(Record& rec, std::chrono::milliseconds hold, TimePoint now) -> bool;
     void complete_pending_changes(TimePoint now);
     void restart_registrations(TimePoint now);
+    /// Each Domain value that waits for another's Lv is declared now (a port restart owes none).
+    void take_waiting_domains(TimePoint now);
     /// Two LeaveAll periods: what IEEE 802.1Q 35.2.2.8 puts between a Talker
     /// removing a Stream registration and declaring another under its StreamID.
     [[nodiscard]] auto talker_value_hold() const noexcept -> std::chrono::milliseconds;

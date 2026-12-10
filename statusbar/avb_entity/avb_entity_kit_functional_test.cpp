@@ -345,6 +345,124 @@ TEST(avb_entity_kit_domain, a_link_up_returns_to_the_configured_domain)
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
 }
 
+namespace {
+
+/// One Class A Domain value an MSRPDU carries, and whether its event declares it (New, JoinIn, JoinMt).
+struct CarriedClassA
+{
+    uint8_t priority{0};
+    uint16_t vid{0};
+    bool declared{false};
+};
+
+/// The Class A Domain values of @p pdu, in order (IEEE 802.1Q 35.2.2.9: the Domain attribute is type 4, four
+/// octets, and the values of a vector count up from its FirstValue by one in class and priority).
+auto class_a_domains_carried(std::span<uint8_t const> const pdu) -> std::vector<CarriedClassA>
+{
+    std::vector<CarriedClassA> out{};
+    size_t pos = 1;
+    while (pos + 4 <= pdu.size() && (pdu[pos] != 0 || pdu[pos + 1] != 0)) {
+        uint8_t const type = pdu[pos];
+        size_t const length = pdu[pos + 1];
+        size_t const list_end = pos + 4 + ((size_t{pdu[pos + 2]} << 8U) | pdu[pos + 3]);
+        for (size_t v = pos + 4; type == 4 && v + 2 + length < list_end && (pdu[v] != 0 || pdu[v + 1] != 0);) {
+            size_t const values = ((size_t{pdu[v]} & 0x1FU) << 8U) | pdu[v + 1];
+            for (size_t k = 0; k < values; ++k) {
+                uint8_t const packed = pdu[v + 2 + length + (k / 3)];
+                uint8_t const event = k % 3 == 0 ? packed / 36 : (k % 3 == 1 ? (packed / 6) % 6 : packed % 6);
+                if (pdu[v + 2] + k == 6) {
+                    out.push_back(CarriedClassA{
+                        .priority = static_cast<uint8_t>(pdu[v + 3] + k),
+                        .vid = static_cast<uint16_t>((pdu[v + 4] << 8U) | pdu[v + 5]),
+                        .declared = event == 0 || event == 1 || event == 3});
+                }
+            }
+            v += 2 + length + ((values + 2) / 3);
+        }
+        pos = list_end;
+    }
+    return out;
+}
+
+/// One VID an MVRPDU carries, and whether its event declares it (IEEE 802.1Q 11.2.3.1.7: attribute type 1, two octets).
+struct CarriedVid
+{
+    uint16_t vid{0};
+    bool declared{false};
+};
+
+auto vids_carried(std::span<uint8_t const> const pdu) -> std::vector<CarriedVid>
+{
+    std::vector<CarriedVid> out{};
+    size_t v = 3;  // version, attribute type, attribute length
+    while (pdu.size() >= 3 && pdu[1] == 1 && v + 4 < pdu.size() && (pdu[v] != 0 || pdu[v + 1] != 0)) {
+        size_t const values = ((size_t{pdu[v]} & 0x1FU) << 8U) | pdu[v + 1];
+        for (size_t k = 0; k < values; ++k) {
+            uint8_t const packed = pdu[v + 4 + (k / 3)];
+            uint8_t const event = k % 3 == 0 ? packed / 36 : (k % 3 == 1 ? (packed / 6) % 6 : packed % 6);
+            out.push_back(CarriedVid{
+                .vid = static_cast<uint16_t>(((pdu[v + 2] << 8U) | pdu[v + 3]) + k),
+                .declared = event == 0 || event == 1 || event == 3});
+        }
+        v += 4 + ((values + 2) / 3);
+    }
+    return out;
+}
+
+}  // namespace
+
+// Milan v1.3 4.2.7.2.1: "After startup or a Link Up event, a PAAD shall use SR Class Priority 3 and Default VLAN ID
+// 2 for Class A, and send MSRPDUs declaring an MSRP Domain for Class A using these parameters." The first MSRPDU
+// on the new link is the LeaveAll of the port's restart, which goes out at once with what is declared: it
+// carries the configured Domain, and no MSRPDU after the Link Up declares the one adopted on the old link.
+TEST(avb_entity_kit_domain, after_a_link_up_no_msrpdu_declares_the_domain_adopted_before_it)
+{
+    KitUnderTest kit{make_config(7, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
+    expect_kit_on_vlan(kit, 5, 5);
+    std::vector<std::vector<uint8_t>> sent;
+    std::vector<std::vector<uint8_t>> sent_mvrp;
+    auto& msrp = kit->host().components().msrp_handler;
+    auto& mvrp = kit->host().components().mvrp_handler;
+    msrp.set_send_packet([&sent](std::span<uint8_t const> const packet) {
+        sent.emplace_back(packet.begin(), packet.end());
+        return true;
+    });
+    mvrp.set_send_packet([&sent_mvrp](std::span<uint8_t const> const packet) {
+        sent_mvrp.emplace_back(packet.begin(), packet.end());
+        return true;
+    });
+
+    TimePoint now{std::chrono::seconds{3}};
+    kit->on_link_up(now);
+    for (int round = 0; round < 12; ++round) {
+        now += std::chrono::milliseconds{100};
+        msrp.tick(now);
+        mvrp.tick(now);
+    }
+    // The first MSRPDU declares the configured Domain and names no other; none after it does either.
+    EXPECT_FALSE(sent.empty());
+    auto const first = sent.empty() ? std::vector<CarriedClassA>{} : class_a_domains_carried(sent.front());
+    EXPECT_EQ(first.size(), size_t{1});
+    EXPECT_TRUE(first.size() == 1 && first.front().declared && first.front().priority == 3 && first.front().vid == 7);
+    for (auto const& pdu : sent) {
+        for (auto const& domain : class_a_domains_carried(pdu)) {
+            EXPECT_TRUE(domain.priority == 3 && domain.vid == 7);
+        }
+    }
+    // And MVRP: the first MVRPDU declares the configured VLAN, and none declares the one left behind.
+    EXPECT_FALSE(sent_mvrp.empty());
+    auto const first_vids = sent_mvrp.empty() ? std::vector<CarriedVid>{} : vids_carried(sent_mvrp.front());
+    EXPECT_TRUE(std::ranges::any_of(first_vids, [](CarriedVid const& v) { return v.vid == 7 && v.declared; }));
+    for (auto const& pdu : sent_mvrp) {
+        for (auto const& vid : vids_carried(pdu)) {
+            EXPECT_TRUE(vid.vid == 7 || !vid.declared);
+        }
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
+}
+
 // Milan v1.3 4.3.5.1: "A PAAD shall implement Multicast Address Allocation Protocol (MAAP) as defined by [AVTP, Annex
 // B]."
 TEST(avb_entity_kit_maap, a_maap_kit_is_stopped_started_and_bounced_without_a_port_left_behind)
