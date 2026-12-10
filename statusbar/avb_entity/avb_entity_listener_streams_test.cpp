@@ -2846,6 +2846,28 @@ TEST(listener_crf, a_refused_crf_avtpdu_keeps_its_place_in_the_sequence)
     EXPECT_TRUE(crf.ls.crf_media_clock_events(1) == events);  // and the domain's outputs are not restarted for it
 }
 
+// Milan v1.3 Table 5.6 counts UNSUPPORTED_FORMAT for "a Stream Data AVTPDU ... received with a format that did not
+// match the current format of the Stream Input". One AVTPDU of a CRF input's stream in the AAF subtype is that:
+// received, refused, and its sequence_num followed, so the CRF AVTPDU after it is in sequence.
+TEST(listener_crf, an_avtpdu_of_a_crf_inputs_stream_in_the_aaf_subtype_is_unsupported_and_keeps_its_place_in_the_sequence)
+{
+    CrfInputUnderTest crf;
+    crf.receive(4);
+    auto const events = crf.ls.crf_media_clock_events(1);
+    auto frame = crf.next_frame();  // the fifth AVTPDU, with its sequence number, as another subtype
+    frame[0] = avtp::AvtpSubtype::aaf;
+    crf.ls.on_stream_rx_frame(frame, crf.now);
+    crf.now += CrfInputUnderTest::PDU_PERIOD;
+    crf.receive(4);
+    EXPECT_EQ(crf.fed, 8);
+    EXPECT_EQ(crf.counters().frames_rx.load(), 9U);
+    EXPECT_EQ(crf.counters().unsupported_format.load(), 1U);
+    EXPECT_EQ(crf.counters().seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(crf.counters().media_reset.load(), 0U);
+    EXPECT_EQ(crf.bad(), 1U);
+    EXPECT_TRUE(crf.ls.crf_media_clock_events(1) == events);
+}
+
 // IEEE 1722-2025 10.4.2: "CRF AVTPDUs with sv set to zero (0) are ignored by a Listener." Such a frame has no
 // stream_id, whatever octets stand where one would be: it is not counted, its sequence_num is not followed, and a
 // toggle of mr in it is no restart of the media clock.
@@ -2952,6 +2974,21 @@ struct KeepingSink : StreamRxAudioSink
 
 }  // namespace
 
+// The same of a whole AAF AVTPDU alone, of an AAF header's size and fields, on a CRF input's stream: received,
+// refused, and no SEQ_NUM_MISMATCH.
+TEST(listener_crf, a_lone_aaf_avtpdu_on_a_crf_inputs_stream_is_an_unsupported_format)
+{
+    CrfInputUnderTest crf;
+    auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_2));
+    crf.ls.on_stream_rx_frame(frame, crf.now);
+    EXPECT_EQ(crf.fed, 0);
+    EXPECT_EQ(crf.counters().frames_rx.load(), 1U);
+    EXPECT_EQ(crf.counters().unsupported_format.load(), 1U);
+    EXPECT_EQ(crf.counters().seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(crf.bad(), 1U);
+}
+
 TEST(listener_format, an_input_reports_the_format_it_was_opened_with_until_another_is_set)
 {
     auto donor = make_donor();
@@ -2996,6 +3033,269 @@ TEST(listener_format, an_input_takes_every_base_channel_count_at_its_rate)
     }
     EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{5});
     EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
+}
+
+// Milan v1.3 Table 5.6, UNSUPPORTED_FORMAT: an AVTPDU of an AAF input's stream in the CRF subtype is not of
+// the input's format. It is received and refused, and its sequence_num is followed.
+TEST(listener_format, an_avtpdu_of_the_inputs_stream_in_another_subtype_is_unsupported_and_keeps_its_place_in_the_sequence)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    auto const& c = ls.slot_for(0)->counters;
+    auto receive = [&ls](uint8_t const subtype, uint8_t const seq) {
+        auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+        frame[0] = subtype;
+        frame[2] = seq;
+        ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    };
+    receive(avtp::AvtpSubtype::aaf, 40);
+    receive(avtp::AvtpSubtype::crf, 41);
+    receive(avtp::AvtpSubtype::aaf, 42);
+    EXPECT_EQ(c.frames_rx.load(), 3U);
+    EXPECT_EQ(c.unsupported_format.load(), 1U);
+    EXPECT_EQ(c.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(c.media_reset.load(), 0U);
+    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{2});
+    EXPECT_EQ(ls.slot_for(0)->rx_bad.load(), uint64_t{1});
+}
+
+// The same of an AM824 input, whose own header is longer than a whole CRF AVTPDU of one timestamp. The AVTPDU is
+// refused for its subtype before it is read as one of the input's kind, so it is counted though it is that short.
+TEST(listener_format, a_crf_avtpdu_shorter_than_an_am824_header_is_unsupported_on_an_am824_inputs_stream)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    StreamSpec spec{};
+    spec.index = 0;
+    spec.format_word = AM824_48K_8CH;
+    spec.format = decode_stream_format(AM824_48K_8CH);
+    EXPECT_TRUE(ls.open_stream(spec).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+
+    std::vector<uint8_t> frame(avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE, 0);
+    EXPECT_TRUE(frame.size() < avtp::Am824Pdu::HEADER_LENGTH);
+    frame[0] = avtp::AvtpSubtype::crf;
+    frame[1] = 0x80;  // sv
+    span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
+    ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    EXPECT_EQ(ls.slot_for(0)->counters.frames_rx.load(), 1U);
+    EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 1U);
+    EXPECT_EQ(ls.slot_for(0)->rx_bad.load(), uint64_t{1});
+}
+
+// Two inputs may be given one stream. Its AVTPDUs go to the input of their own kind, whichever was opened
+// first, and the other input is handed none of them.
+TEST(listener_format, an_avtpdu_goes_to_the_input_of_its_own_kind_when_two_inputs_have_its_stream)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    StreamSpec crf{};
+    crf.index = 0;
+    crf.format_word = CRF_MILAN_48K;
+    crf.format = decode_stream_format(CRF_MILAN_48K);
+    EXPECT_TRUE(ls.open_stream(crf).has_value());
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(1)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(1, STREAM_1, GROUP, sm::TimePoint{});
+
+    ls.on_stream_rx_frame(aaf_frame_of_word(AAF_96K_INT32_8CH), FORMAT_NOW);
+    EXPECT_EQ(ls.slot_for(1)->counters.frames_rx.load(), 1U);
+    EXPECT_EQ(ls.slot_for(1)->counters.unsupported_format.load(), 0U);
+    EXPECT_EQ(ls.slot_for(0)->counters.frames_rx.load(), 0U);
+    EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
+}
+
+// A controller may connect one stream to several inputs of one kind. Each of them is handed the stream's
+// AVTPDUs and follows the sequence for itself; an input of another kind that has the stream is handed none.
+TEST(listener_format, each_input_of_an_avtpdus_kind_that_has_its_stream_is_handed_it)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    StreamSpec crf{};
+    crf.index = 1;
+    crf.format_word = CRF_MILAN_48K;
+    crf.format = decode_stream_format(CRF_MILAN_48K);
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf).has_value());
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(2)).has_value());
+    std::array<HeardChannels, 3> heard{};
+    for (uint16_t const input : {uint16_t{0}, uint16_t{1}, uint16_t{2}}) {
+        ls.on_listener_connected(input, STREAM_1, GROUP, sm::TimePoint{});
+        ls.set_consume(input, heard.at(input).consumer());
+    }
+
+    for (uint8_t const seq : {uint8_t{7}, uint8_t{8}, uint8_t{9}}) {
+        auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+        frame[2] = seq;
+        ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    }
+    for (uint16_t const input : {uint16_t{0}, uint16_t{2}}) {
+        EXPECT_EQ(heard.at(input).total(), 3 * 8);
+        EXPECT_EQ(ls.slot_for(input)->rx_packets.load(), uint64_t{3});
+        EXPECT_EQ(ls.slot_for(input)->counters.frames_rx.load(), 3U);
+        EXPECT_EQ(ls.slot_for(input)->counters.seq_num_mismatch.load(), 0U);
+        EXPECT_EQ(ls.slot_for(input)->counters.unsupported_format.load(), 0U);
+    }
+    EXPECT_EQ(heard.at(1).total(), 0);
+    EXPECT_EQ(ls.slot_for(1)->counters.frames_rx.load(), 0U);
+    EXPECT_EQ(ls.slot_for(1)->rx_bad.load(), uint64_t{0});
+}
+
+// Each input that has the stream treats its AVTPDUs by its own state: one stopped, or set to another
+// format, discards or refuses them while the other goes on taking them.
+TEST(listener_format, two_inputs_of_one_stream_each_take_or_refuse_its_avtpdus_for_themselves)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(1)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(1, STREAM_1, GROUP, sm::TimePoint{});
+    auto const& taking = *ls.slot_for(0);
+    auto const& other = *ls.slot_for(1);
+
+    // Stopped (Milan v1.3 5.3.8.7): counted as received and left unread.
+    ls.set_stream_stopped(1, true);
+    ls.on_stream_rx_frame(aaf_frame_of_word(AAF_96K_INT32_8CH), FORMAT_NOW);
+    EXPECT_EQ(taking.rx_packets.load(), uint64_t{1});
+    EXPECT_EQ(other.rx_packets.load(), uint64_t{0});
+    EXPECT_EQ(other.counters.frames_rx.load(), 1U);
+    EXPECT_EQ(other.counters.unsupported_format.load(), 0U);
+
+    // Started again and set to two channels: the eight channel AVTPDU is not of its format.
+    ls.set_stream_stopped(1, false);
+    EXPECT_TRUE(ls.set_stream_format(1, aaf_96k_of(2)));
+    ls.on_stream_rx_frame(aaf_frame_of_word(AAF_96K_INT32_8CH), FORMAT_NOW);
+    EXPECT_EQ(taking.rx_packets.load(), uint64_t{2});
+    EXPECT_EQ(taking.counters.unsupported_format.load(), 0U);
+    EXPECT_EQ(other.rx_packets.load(), uint64_t{0});
+    EXPECT_EQ(other.counters.frames_rx.load(), 2U);
+    EXPECT_EQ(other.counters.unsupported_format.load(), 1U);
+}
+
+// IEEE 1722.1-2021 Table 7-157, UNSUPPORTED_FORMAT: "a stream data AVTPDU ... that contains an unsupported
+// media type", counted by each STREAM_INPUT for itself. When no input that has the stream takes the
+// AVTPDU's subtype, each input that has it is handed the AVTPDU and refuses it, not the first alone.
+TEST(listener_format, an_avtpdu_no_input_takes_is_refused_by_each_input_that_has_its_stream)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    StreamSpec am824{};
+    am824.index = 0;
+    am824.format_word = AM824_48K_8CH;
+    am824.format = decode_stream_format(AM824_48K_8CH);
+    StreamSpec crf{};
+    crf.index = 1;
+    crf.format_word = CRF_MILAN_48K;
+    crf.format = decode_stream_format(CRF_MILAN_48K);
+    StreamSpec of_another_stream{crf};
+    of_another_stream.index = 2;
+    EXPECT_TRUE(ls.open_stream(am824).has_value());
+    EXPECT_TRUE(ls.open_stream(crf).has_value());
+    EXPECT_TRUE(ls.open_stream(of_another_stream).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(1, STREAM_1, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(2, STREAM_2, GROUP, sm::TimePoint{});
+
+    // Two AAF AVTPDUs of the stream, in sequence: each of its two inputs refuses both, and follows them.
+    for (uint8_t const seq : {uint8_t{40}, uint8_t{41}}) {
+        auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+        frame[2] = seq;
+        ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    }
+    for (uint16_t const input : {uint16_t{0}, uint16_t{1}}) {
+        auto const& slot = *ls.slot_for(input);
+        EXPECT_EQ(slot.counters.frames_rx.load(), 2U);
+        EXPECT_EQ(slot.counters.unsupported_format.load(), 2U);
+        EXPECT_EQ(slot.counters.seq_num_mismatch.load(), 0U);
+        EXPECT_EQ(slot.rx_bad.load(), uint64_t{2});
+        EXPECT_EQ(slot.rx_packets.load(), uint64_t{0});
+    }
+    EXPECT_EQ(ls.slot_for(2)->counters.frames_rx.load(), 0U);
+    EXPECT_EQ(ls.slot_for(2)->rx_bad.load(), uint64_t{0});
+}
+
+// The same of a subtype no input here takes at all: a video or a control stream's AVTPDU that carries an
+// input's stream_id is a stream data AVTPDU of that stream, and of no format the input has. Each input on
+// the stream counts it and follows its sequence_num; the input goes on with its own AVTPDUs after it.
+TEST(listener_format, an_avtpdu_of_a_stream_subtype_no_input_takes_is_unsupported_on_each_input_of_its_stream)
+{
+    for (uint8_t const subtype :
+         {avtp::AvtpSubtype::mma_stream,
+          avtp::AvtpSubtype::cvf,
+          avtp::AvtpSubtype::tscf,
+          avtp::AvtpSubtype::svf,
+          avtp::AvtpSubtype::rvf,
+          avtp::AvtpSubtype::vsf_stream,
+          avtp::AvtpSubtype::ef_stream}) {
+        auto donor = make_donor();
+        std::atomic<int64_t> gptp{0};
+        ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+        EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+        EXPECT_TRUE(ls.open_stream(make_aaf_spec(1)).has_value());
+        EXPECT_TRUE(ls.open_stream(make_aaf_spec(2)).has_value());
+        ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+        ls.on_listener_connected(1, STREAM_1, GROUP, sm::TimePoint{});
+        ls.on_listener_connected(2, STREAM_2, GROUP, sm::TimePoint{});
+        auto const receive = [&ls](uint8_t const of_subtype, uint8_t const seq) {
+            auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+            frame[0] = of_subtype;
+            frame[2] = seq;
+            ls.on_stream_rx_frame(frame, FORMAT_NOW);
+        };
+        receive(avtp::AvtpSubtype::aaf, 40);
+        receive(subtype, 41);
+        receive(avtp::AvtpSubtype::aaf, 42);
+        for (uint16_t const input : {uint16_t{0}, uint16_t{1}}) {
+            auto const& slot = *ls.slot_for(input);
+            EXPECT_EQ(slot.counters.frames_rx.load(), 3U);
+            EXPECT_EQ(slot.counters.unsupported_format.load(), 1U);
+            EXPECT_EQ(slot.counters.seq_num_mismatch.load(), 0U);
+            EXPECT_EQ(slot.rx_packets.load(), uint64_t{2});
+            EXPECT_EQ(slot.rx_bad.load(), uint64_t{1});
+        }
+        EXPECT_EQ(ls.slot_for(2)->counters.frames_rx.load(), 0U);
+    }
+}
+
+// What is not an AVTPDU of a stream is counted by no input, whatever its octets 4 to 11 hold: a control
+// format (NTSCF names a stream and is one all the same), AEF, whose key_id is in those octets, and a
+// subtype IEEE 1722-2025 Table 7 reserves, which has no header to read a stream_id from.
+TEST(listener_format, an_avtpdu_of_a_subtype_that_is_of_no_stream_is_counted_by_no_input)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    for (uint8_t const subtype :
+         {avtp::AvtpSubtype::ntscf,
+          avtp::AvtpSubtype::aef_continuous,
+          avtp::AvtpSubtype::aef_discrete,
+          avtp::AvtpSubtype::adp,
+          avtp::AvtpSubtype::maap,
+          uint8_t{0x08},
+          uint8_t{0x7E},
+          uint8_t{0x80}}) {
+        auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+        frame[0] = subtype;
+        ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    }
+    EXPECT_EQ(ls.slot_for(0)->counters.frames_rx.load(), 0U);
+    EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
+    EXPECT_EQ(ls.slot_for(0)->rx_bad.load(), uint64_t{0});
+
+    // The input is there, and takes its own.
+    ls.on_stream_rx_frame(aaf_frame_of_word(AAF_96K_INT32_8CH), FORMAT_NOW);
+    EXPECT_EQ(ls.slot_for(0)->counters.frames_rx.load(), 1U);
 }
 
 TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_is_discarded)
