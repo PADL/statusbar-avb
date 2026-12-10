@@ -150,7 +150,8 @@ both busy (on igb, SP_WAIT_SR holds the strict-priority queues while an SR
 queue has credit). A placeholder never falls under 1% of the link; only when
 admitted streams leave less than that does the total pass the budget.
 The shaper also hands the kit the link speed (`set_link_mbps`), whose budget
-refuses a talker format or rate change that would oversubscribe class A.
+refuses a talker format or rate change that would oversubscribe class A; an
+unshaped kit has the speed its loop tells at each Link Up (`tell_link_speed`).
 
 A driver without cbs offload (EOPNOTSUPP: igb on anything but an i210, a
 driver with no cbs `ndo_setup_tc`) is logged once and the shaper sends no
@@ -328,8 +329,11 @@ credits are in octets on the wire. The link speed comes from
 `/sys/class/net/<if>/speed`, re-read once a second. When the kernel has no
 speed (EINVAL or -1: link down, or a NIC that never reports one) the last
 known speed is kept, so a flap does not churn the shaper; before any is known,
-1 Gbit/s is assumed. igb computes its own credits from idleSlope; the others
-matter to drivers that use them.
+1 Gbit/s is assumed. That is the only speed assumed: idleSlope is the streams'
+bandwidth at any speed, and sendSlope and the credits follow the speed read.
+igb and igc compute their own credits from idleSlope; ice offloads no cbs, and
+the software cbs reads the port rate itself; the others matter to drivers that
+use them.
 
 Example (one admitted 8-channel 48 kHz INT_32 AAF talker, 6 frames a packet,
 1 Gbit/s, MTU 1500, as captured on an i210 below): MaxFrameSize 24 + 6 x 8 x 4

@@ -259,8 +259,9 @@ lock at its own format's rate.
 
 A talker format that raises every talker's TSpec bandwidth together (Milan
 v1.2 Table 4.4, the shaper's arithmetic) past the class A budget, 75% of
-`link_mbps()` (IEEE 802.1Q-2022 Clause 34.3.1; the shaper keeps the speed
-current, 1000 Mbit/s until it does), is refused NO_RESOURCES. Every
+`link_mbps()` (IEEE 802.1Q-2022 Clause 34.3.1; each Link Up's told speed,
+`tell_link_speed`, and the shaper keep it current, 1000 Mbit/s until either
+does), is refused NO_RESOURCES. Every
 talker counts, admitted or not: an output's format changes only while it does
 not stream, so the check is the last chance to keep them all admissible.
 Milan v1.2 Section 5.4.2.7 names no status for this. Listeners do not count.
