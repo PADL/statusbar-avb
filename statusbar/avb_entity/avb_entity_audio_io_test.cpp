@@ -13,9 +13,11 @@
 
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
+#include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_input.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
+#include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -27,6 +29,7 @@
 #include "statusbar/test/test.hpp"
 #include "statusbar/tsn/tsn.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -331,6 +334,37 @@ TEST(audio_io_model, declares_streams_and_ports)
     // mappings being dynamic (5.3.3.7).
     EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER), 32u);
     EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_AUDIO_MAP), 2u);
+}
+
+// Milan v1.3 6.5: a Stream Input that supports one Base format at a rate supports all of them, and the model's
+// AAF input lists its format as "up to" its channels. This entity opens the input from fields alone, and what it
+// opens takes each of the five Base channel counts of the format the model has in force.
+TEST(audio_io_model, the_aaf_input_this_entity_opens_takes_every_base_channel_count_of_its_models_format)
+{
+    auto blob = load_file(entity_audio_bin_path());
+    auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage.has_value());
+    auto const desc = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_STREAM_INPUT, AvbEntityAudioIO::AAF_STREAM_INDEX);
+    EXPECT_TRUE(desc.has_value());
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(blob));  // a copy: desc is a view into blob
+    EXPECT_TRUE(result.has_value());
+    if (!desc.has_value() || !result.has_value()) {
+        return;
+    }
+    atdecc::aem::DescriptorStream input{};
+    span_load_padded(input, *desc);
+    uint64_t const in_force = input.current_format.to_uint64();
+
+    auto const& specs = (*result)->listener_specs();
+    auto const* const opened = std::ranges::find(specs, AvbEntityAudioIO::AAF_STREAM_INDEX, &StreamSpec::index);
+    EXPECT_TRUE(opened != specs.end());
+    if (opened == specs.end()) {
+        return;
+    }
+    for (uint64_t const channels : {1U, 2U, 4U, 6U, 8U}) {
+        uint64_t const word = (in_force & ~avtp::AAF_STREAM_FORMAT_CHANNELS_MASK) | (channels << 22);
+        EXPECT_TRUE(aaf_input_can_take(opened->format, word));
+    }
 }
 
 TEST(audio_io_model, crf_stream_output_is_milan_48k)

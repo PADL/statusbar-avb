@@ -274,12 +274,15 @@ inline constexpr uint16_t MAX_AAF_INPUT_CHANNELS = 64;
 /// to MAX_AAF_INPUT_CHANNELS. The sample rate is the media clock's, and the
 /// sample format, bit depth and samples per AVTPDU stay as the input was
 /// opened; a format that changes one of them is not one this input takes.
+/// The samples per AVTPDU are compared as aaf_samples_per_pdu() gives them:
+/// an input opened from fields alone names no count, and its count is the
+/// table's for its rate, which is the count a Milan Base format names.
 [[nodiscard]] constexpr auto aaf_input_can_take(StreamFormatFields const& opened, uint64_t const word) noexcept -> bool
 {
     auto const wanted = decode_stream_format(word);
     bool const both_aaf = opened.kind == StreamKind::aaf && wanted.kind == StreamKind::aaf;
     bool const same_but_channels = wanted.sample_rate_hz == opened.sample_rate_hz && wanted.aaf_format == opened.aaf_format &&
-        wanted.bit_depth == opened.bit_depth && wanted.aaf_samples_per_frame == opened.aaf_samples_per_frame;
+        wanted.bit_depth == opened.bit_depth && aaf_samples_per_pdu(wanted) == aaf_samples_per_pdu(opened);
     bool const channels_ok = wanted.channels >= 1 && wanted.channels <= MAX_AAF_INPUT_CHANNELS;
     return both_aaf && same_but_channels && channels_ok && !avtp::AafStreamFormat::from_u64(word).ut();
 }
