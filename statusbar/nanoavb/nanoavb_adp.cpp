@@ -17,6 +17,7 @@ auto NanoAvbAdpAdvertiser::start(TimePoint now) -> Status
 
     state_ = AdpAdvertiserState::Advertising;
     link_paused_ = false;
+    hold_since_ = now;
     if (config_.milan_advertise) {
         start_milan(now);
     } else {
@@ -37,6 +38,9 @@ void NanoAvbAdpAdvertiser::start_at_once(TimePoint const now)
 
 void NanoAvbAdpAdvertiser::hold(bool const on, TimePoint const now)
 {
+    if (on && !held_) {
+        hold_since_ = now;
+    }
     held_ = on;
     if (on || state_ != AdpAdvertiserState::Advertising) {
         return;
@@ -208,9 +212,18 @@ auto NanoAvbAdpAdvertiser::receive_adpdu(AdpDu const& adpdu, TimePoint now) -> v
     // 3. Handle entity departing messages
 }
 
+auto NanoAvbAdpAdvertiser::end_hold_past_its_limit(TimePoint const now) -> bool
+{
+    if (!held_ || state_ != AdpAdvertiserState::Advertising || now - hold_since_ < ADP_HOLD_LIMIT) {
+        return false;
+    }
+    hold(false, now);
+    return true;
+}
+
 auto NanoAvbAdpAdvertiser::tick(TimePoint now) -> void
 {
-    if (state_ != AdpAdvertiserState::Advertising) {
+    if (state_ != AdpAdvertiserState::Advertising || end_hold_past_its_limit(now)) {
         return;
     }
     if (config_.milan_advertise) {

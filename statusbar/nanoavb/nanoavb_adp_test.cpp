@@ -749,14 +749,71 @@ TEST(nanoavb_adp, a_held_start_sends_at_the_release)
     advertiser.set_callbacks(callbacks);
     advertiser.hold(true, TimePoint{});
     (void)advertiser.start(TimePoint{});
-    advertiser.tick(TimePoint{} + std::chrono::seconds{30});
+    advertiser.tick(TimePoint{} + std::chrono::seconds{3});
     AdpDu discover{};
     discover.init_entity_discover();
-    advertiser.receive_adpdu(discover, TimePoint{} + std::chrono::seconds{30});
+    advertiser.receive_adpdu(discover, TimePoint{} + std::chrono::seconds{3});
     advertiser.notify_entity_changed();
     EXPECT_EQ(sent, size_t{0});
-    advertiser.hold(false, TimePoint{} + std::chrono::seconds{31});
+    advertiser.hold(false, TimePoint{} + std::chrono::seconds{4});
     EXPECT_EQ(sent, size_t{1});
+}
+
+// A hold that nothing releases ends ADP_HOLD_LIMIT after the start: the ENTITY_AVAILABLE owed goes then, and the
+// advertiser carries on as one never held. A talker whose MAAP block is never acquired is discovered all the same;
+// every test of a tester starts by discovering the entity.
+TEST(nanoavb_adp_milan, a_hold_nothing_releases_ends_at_its_limit)
+{
+    MilanAdvertiser m;
+    m.next_delay = milliseconds{700};
+    m.advertiser.hold(true, m.at());
+    (void)m.advertiser.start(m.at());
+    m.run_until(ADP_HOLD_LIMIT - milliseconds{10});
+    EXPECT_TRUE(m.available.empty() && m.advertiser.held());
+    m.run_until(ADP_HOLD_LIMIT + milliseconds{6'000});
+    EXPECT_FALSE(m.advertiser.held());
+    // At the limit, then TMR_ADVERTISE and the delay later, as Table 5.54 runs from there.
+    EXPECT_TRUE(m.available == (std::vector<milliseconds>{ADP_HOLD_LIMIT, ADP_HOLD_LIMIT + milliseconds{5'700}}));
+    m.advertiser.hold(false, m.at());  // the release that comes late owes nothing
+    EXPECT_EQ(m.available.size(), size_t{2});
+}
+
+// The limit counts from the start() where the hold was set before it: a hold kept across a stop() gives the next
+// start its whole limit.
+TEST(nanoavb_adp_milan, the_limit_of_a_hold_counts_from_the_start_under_it)
+{
+    MilanAdvertiser m;
+    m.advertiser.hold(true, m.at());
+    m.run_until(milliseconds{20'000});  // not started: nothing to release
+    EXPECT_TRUE(m.available.empty() && m.advertiser.held());
+    (void)m.advertiser.start(m.at());
+    auto const started = m.now;
+    m.run_until(started + ADP_HOLD_LIMIT - milliseconds{10});
+    EXPECT_TRUE(m.available.empty() && m.advertiser.held());
+    m.run_until(started + ADP_HOLD_LIMIT);
+    EXPECT_TRUE(m.available == (std::vector<milliseconds>{started + ADP_HOLD_LIMIT}));
+}
+
+// Without Milan too: start()'s ENTITY_AVAILABLE goes at the limit, and the reannouncements follow from there.
+TEST(nanoavb_adp, a_held_start_nothing_releases_sends_at_the_limit)
+{
+    NanoAvbAdpAdvertiser advertiser{create_test_entity_descriptor()};
+    std::vector<std::chrono::milliseconds> sent{};
+    std::chrono::milliseconds now{0};
+    AdpAdvertiserCallbacks callbacks;
+    callbacks.send_adpdu = [&](AdpDu const& adpdu) {
+        if (adpdu.is_entity_available()) {
+            sent.push_back(now);
+        }
+        return true;
+    };
+    advertiser.set_callbacks(callbacks);
+    advertiser.hold(true, TimePoint{});
+    (void)advertiser.start(TimePoint{});
+    for (; now <= ADP_HOLD_LIMIT + std::chrono::seconds{10}; now += std::chrono::milliseconds{10}) {
+        advertiser.tick(TimePoint{} + now);
+    }
+    EXPECT_TRUE(sent == (std::vector<std::chrono::milliseconds>{ADP_HOLD_LIMIT, ADP_HOLD_LIMIT + std::chrono::seconds{10}}));
 }
 
 // A stop() while held: ENTITY_DEPARTING goes (Milan v1.3 5.6.3.5.11 has it from DELAY too) and nothing is owed;

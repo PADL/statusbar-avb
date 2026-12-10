@@ -613,6 +613,40 @@ TEST(avb_entity_kit_maap, the_first_entity_available_waits_for_the_talker_addres
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{9}}));
 }
 
+// A tester that keeps MAAP from ever acquiring (to have a talker with no destination address) must still discover
+// the entity: the hold of the Link Up ends at its limit, the ENTITY_AVAILABLE goes, and the defend that comes
+// later, if one does, finds nothing owed on the wire.
+TEST(avb_entity_kit_maap, the_first_entity_available_does_not_wait_for_ever)
+{
+    using nanoavb::AdpAdvertiserState;
+    KitUnderTest kit{make_config(2, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto& host = kit->host();
+    auto& adp = host.components().adp_advertiser;
+    size_t available = 0;
+    nanoavb::AdpAdvertiserCallbacks callbacks;
+    callbacks.send_adpdu = [&available](atdecc::AdpDu const& pdu) {
+        available += pdu.is_entity_available() ? 1U : 0U;
+        return true;
+    };
+    adp.set_callbacks(callbacks);
+    host.hold_adp(true);
+    TimePoint now{std::chrono::seconds{2}};
+    host.on_link_up(now);
+    for (auto const end = now + nanoavb::ADP_HOLD_LIMIT - std::chrono::milliseconds{10}; now < end;) {
+        now += std::chrono::milliseconds{10};
+        adp.tick(now);
+    }
+    EXPECT_TRUE(adp.held());
+    EXPECT_EQ(available, size_t{0});
+    adp.tick(now + std::chrono::milliseconds{10});
+    EXPECT_TRUE(adp.state() == AdpAdvertiserState::Advertising && !adp.held());
+    EXPECT_EQ(available, size_t{1});
+    host.release_adp(now + std::chrono::seconds{1});  // the block defended late
+    EXPECT_EQ(available, size_t{1});
+    EXPECT_TRUE(kit.stop(now + std::chrono::seconds{2}));
+}
+
 namespace {
 
 /// What an advertiser sent: (ENTITY_AVAILABLE or not, available_index), and TMR_DELAY drawn as nothing.

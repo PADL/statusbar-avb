@@ -59,6 +59,11 @@ struct AdpAdvertiserConfig
 /// Milan v1.3 5.6.2: "The valid_time field shall be set to 10 in
 /// ENTITY_AVAILABLE messages" (units of 2 s: 20 s).
 inline constexpr uint8_t MILAN_ADP_VALID_TIME = 10;
+/// The longest NanoAvbAdpAdvertiser::hold() keeps a started advertiser silent. A hold waits for something an
+/// ENTITY_AVAILABLE is better sent after (a talker's MAAP addresses, 1.8 s when nothing contests them); a wait that
+/// never ends, MAAP kept from ever acquiring, must not leave the entity undiscovered for good. A listener that probes
+/// meanwhile is told TALKER_DEST_MAC_FAIL, as IEEE 1722.1-2021 Table 8-3 has it.
+inline constexpr std::chrono::milliseconds ADP_HOLD_LIMIT{5000};
 /// Milan v1.3 Table 5.55, TMR_ADVERTISE: "a timer with a fixed value of 5 seconds".
 inline constexpr std::chrono::milliseconds MILAN_TMR_ADVERTISE{5000};
 /// Milan v1.3 Table 5.55, TMR_DELAY: "a timer with a random value between 0 and 4 seconds".
@@ -174,7 +179,10 @@ class NanoAvbAdpAdvertiser
 
     /// For a start: while @p on, nothing is sent; advertising and Milan's TMR_DELAY run as without it. Released at @p
     /// now, what is owed goes at once if its delay has ended, else when it does. Off by default; kept across stop().
+    /// A hold ends by itself ADP_HOLD_LIMIT after the later of its being set and the start(): tick() releases it.
     void hold(bool on, TimePoint now);
+    /// Release a hold that has lasted ADP_HOLD_LIMIT; true when it did.
+    auto end_hold_past_its_limit(TimePoint now) -> bool;
     /// Whether hold() holds what is owed.
     [[nodiscard]] auto held() const noexcept -> bool { return held_; }
 
@@ -365,6 +373,7 @@ class NanoAvbAdpAdvertiser
     bool milan_started_before_ = false;  ///< a start() after the first is a LINK_UP
     bool milan_change_pending_ = false;  ///< notify_entity_changed() since the last tick()
     bool held_ = false;                  ///< see hold()
+    TimePoint hold_since_{};             ///< the later of hold(true) and the start() under it: ADP_HOLD_LIMIT counts from here
     bool owed_ = false;                  ///< without Milan: start()'s ENTITY_AVAILABLE, held
     bool link_paused_ = false;           ///< link_down() since the last start(): stop() still departs
     uint32_t random_state_;              ///< xorshift32, for TMR_DELAY

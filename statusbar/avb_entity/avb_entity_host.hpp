@@ -190,7 +190,10 @@ class AvbEntityHost
     /// TMR_DELAY runs alongside the probing: the ENTITY_AVAILABLE goes at the
     /// later of its end and release_adp(). A Link Down cancels what is owed;
     /// the next Link Up asks again. Off by default: static addresses, or a
-    /// MAAP set-up that fell back to them, hold nothing.
+    /// MAAP set-up that fell back to them, hold nothing. The advertiser ends
+    /// a hold by itself after nanoavb::ADP_HOLD_LIMIT, so a block that is
+    /// never defended does not keep the entity from being discovered; the
+    /// release_adp() that comes after that changes nothing.
     /// Each AVB interface holds its own (@p avb_interface); the form without one is interface 0's.
     void hold_adp(uint16_t const avb_interface, bool const on) noexcept { run(avb_interface).adp_held = on; }
     void hold_adp(bool const on) noexcept { hold_adp(0, on); }
