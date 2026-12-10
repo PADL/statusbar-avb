@@ -89,6 +89,20 @@ install(
   DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
   COMPONENT runtime)
 
+# AAF and CRF audio-io blob (the audio entity with no AM824 stream: an AAF and a
+# CRF stream each way). entity_audio_aaf.bin; run the audio-io tool with
+# --descriptor-storage naming it.
+set(STATUSBAR_AVB_AUDIO_AAF_BLOB
+    "${CMAKE_CURRENT_BINARY_DIR}/entity_audio_aaf.bin")
+_statusbar_avb_entity_blob("${STATUSBAR_AVB_AUDIO_AAF_BLOB}" "audio-aaf"
+                           "entity_audio_aaf.bin")
+add_custom_target(statusbar_avb_audio_aaf_blob ALL
+                  DEPENDS "${STATUSBAR_AVB_AUDIO_AAF_BLOB}")
+install(
+  FILES "${STATUSBAR_AVB_AUDIO_AAF_BLOB}"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
+  COMPONENT runtime)
+
 # Talker-only tone-generator blob (3 stream outputs, no inputs).
 # entity_tone.bin.
 set(STATUSBAR_AVB_TONE_BLOB "${CMAKE_CURRENT_BINARY_DIR}/entity_tone.bin")
@@ -187,6 +201,7 @@ foreach(
   am824-aaf-bridge
   am824-aaf-bridge-mac
   am824-aaf-bridge-redundant
+  audio-aaf
   bridge
   crf-generator
   dual

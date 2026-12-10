@@ -339,6 +339,56 @@ TEST(audio_io_model, the_entity_runs_the_streams_of_its_model_at_the_models_inde
     EXPECT_EQ(*(*result)->crf_clock_source_index(), uint16_t{2});
 }
 
+// examples/audio-aaf.json is the entity's model with no AM824 stream: an AAF and a CRF stream each way, and one
+// stream port each way. The entity made from it runs those streams where that model has them, AAF at 0 and CRF at
+// 1; its AAF input takes the five Base channel counts (Milan v1.3 6.5); and the clock source behind its CRF input
+// is the model's second.
+TEST(audio_io_model, the_model_with_no_am824_stream_makes_an_aaf_and_crf_entity)
+{
+    auto const path = std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_audio_aaf.bin";
+    auto blob = load_file(path);
+    auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage.has_value());
+    auto const count = [&](uint16_t type) -> size_t {
+        size_t n = 0;
+        while (storage->get_descriptor(0, type, static_cast<uint16_t>(n)).has_value()) {
+            ++n;
+        }
+        return n;
+    };
+    EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_STREAM_INPUT), 2u);
+    EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_STREAM_OUTPUT), 2u);
+    EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT), 1u);
+    EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT), 1u);
+    EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER), 16u);
+    EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_AUDIO_MAP), 1u);  // the output port's; the input port's mappings are dynamic
+    EXPECT_EQ(count(atdecc::aem::DESCRIPTOR_CLOCK_SOURCE), 2u);
+
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(std::move(blob)));
+    EXPECT_TRUE(result.has_value());
+    if (!result.has_value()) {
+        return;
+    }
+    auto const& entity = **result;
+    auto const& specs = entity.listener_specs();
+    EXPECT_EQ(specs.size(), size_t{2});
+    if (specs.size() != 2) {
+        return;
+    }
+    EXPECT_EQ(specs[0].index, uint16_t{0});
+    EXPECT_TRUE(specs[0].format.kind == StreamKind::aaf);
+    EXPECT_EQ(specs[1].index, uint16_t{1});
+    EXPECT_TRUE(specs[1].format.kind == StreamKind::crf);
+    for (uint64_t const channels : {1U, 2U, 4U, 6U, 8U}) {
+        uint64_t const word = (0x020702200200C000ULL & ~avtp::AAF_STREAM_FORMAT_CHANNELS_MASK) | (channels << 22);
+        EXPECT_TRUE(aaf_input_can_take(specs[0].format, word));
+    }
+    EXPECT_TRUE(entity.crf_clock_source_index().has_value());
+    EXPECT_EQ(*entity.crf_clock_source_index(), uint16_t{1});
+    EXPECT_EQ(entity.active_clock_source(), uint16_t{0});
+    entity.print_state();  // with no AM824 stream to speak of
+}
+
 TEST(audio_io_model, crf_stream_output_is_milan_48k)
 {
     // The CRF (STREAM_OUTPUT[2]) descriptor must advertise the exact Milan Clock
