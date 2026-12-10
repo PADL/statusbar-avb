@@ -311,6 +311,34 @@ TEST(audio_io_model, the_aaf_input_this_entity_opens_takes_every_base_channel_co
     }
 }
 
+// The entity takes its streams from its model, each at the model's index and in the entity's own format for
+// the stream's kind. The model it ships with gives AM824 at 0, AAF at 1 and CRF at 2, each way.
+TEST(audio_io_model, the_entity_runs_the_streams_of_its_model_at_the_models_indexes)
+{
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(load_file(entity_audio_bin_path())));
+    EXPECT_TRUE(result.has_value());
+    if (!result.has_value()) {
+        return;
+    }
+    auto const& specs = (*result)->listener_specs();
+    EXPECT_EQ(specs.size(), size_t{3});
+    if (specs.size() != 3) {
+        return;
+    }
+    EXPECT_EQ(specs[0].index, AvbEntityAudioIO::AM824_STREAM_INDEX);
+    EXPECT_TRUE(specs[0].format.kind == StreamKind::am824);
+    EXPECT_EQ(specs[1].index, AvbEntityAudioIO::AAF_STREAM_INDEX);
+    EXPECT_TRUE(specs[1].format.kind == StreamKind::aaf);
+    EXPECT_EQ(specs[2].index, AvbEntityAudioIO::CRF_INPUT_STREAM_INDEX);
+    EXPECT_TRUE(specs[2].format.kind == StreamKind::crf);
+    for (auto const& spec : specs) {
+        EXPECT_EQ(spec.format.sample_rate_hz, AvbEntityAudioIO::SAMPLE_RATE);
+        EXPECT_EQ(spec.format_word, uint64_t{0});  // the entity's own format, from fields alone
+    }
+    EXPECT_TRUE((*result)->crf_clock_source_index().has_value());
+    EXPECT_EQ(*(*result)->crf_clock_source_index(), uint16_t{2});
+}
+
 TEST(audio_io_model, crf_stream_output_is_milan_48k)
 {
     // The CRF (STREAM_OUTPUT[2]) descriptor must advertise the exact Milan Clock

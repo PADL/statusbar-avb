@@ -74,13 +74,17 @@ using AudioProcessCallback = statusbar::sg14::inplace_function<void(std::span<fl
 
 /// AVB Entity with dual-format (AM824 + AAF) N-channel audio streams.
 ///
-/// Talker stream 0 transmits AM824 to am824_talker_dest_mac; talker stream 1
-/// transmits AAF (int32 PCM) to aaf_talker_dest_mac. The single stream RX port
-/// joins both multicast groups and dispatches received frames by AVTP subtype
-/// (0x00 -> AM824, 0x02 -> AAF). Both talkers carry the same per-channel sine
-/// source (distinct phase per channel) so the two formats are directly
-/// comparable on the wire. Coordination (gPTP, MVRP, MSRP, ACMP, ADP) reuses the
-/// nanoavb supervisor stack exactly as the single-format AM824 entity does.
+/// The entity runs AM824, AAF (int32 PCM) and CRF streams, and its model says
+/// which of them it has and at which index: the model it ships with
+/// (examples/dual.json) has all three each way, and a model with no AM824
+/// stream (examples/audio-aaf.json) makes an AAF and CRF entity. An AM824
+/// talker transmits to am824_talker_dest_mac and an AAF one to
+/// aaf_talker_dest_mac. The single stream RX port joins the multicast groups
+/// and dispatches received frames by stream_id. The audio talkers carry the
+/// same per-channel sine source (distinct phase per channel) so the two
+/// formats are directly comparable on the wire. Coordination (gPTP, MVRP,
+/// MSRP, ACMP, ADP) reuses the nanoavb supervisor stack exactly as the
+/// single-format AM824 entity does.
 class AvbEntityAudioIO
 {
   public:
@@ -112,11 +116,12 @@ class AvbEntityAudioIO
     static constexpr avtp::AafSampleRate AAF_SAMPLE_RATE = ClassA96k::AAF_SAMPLE_RATE;
     static constexpr uint8_t AAF_BIT_DEPTH = ClassA96k::AAF_BIT_DEPTH;
 
-    /// Stream descriptor indices.
+    /// Stream descriptor indices in the model the entity ships with (examples/dual.json).
+    /// The entity itself takes each stream's index from its model.
     static constexpr uint16_t AM824_STREAM_INDEX = 0;
     static constexpr uint16_t AAF_STREAM_INDEX = 1;
     static constexpr uint16_t CRF_STREAM_INDEX = 2;  // media-clock (no audio, no listener sink)
-    /// STREAM_INPUT index of the CRF media-clock input (kit phase 3c).
+    /// STREAM_INPUT index of the CRF media-clock input in that model (kit phase 3c).
     static constexpr uint16_t CRF_INPUT_STREAM_INDEX = 2;
 
     /// Factory method — constructs and validates the entity from configuration.

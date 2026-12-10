@@ -84,44 +84,63 @@ namespace {
     return format;
 }
 
-/// This entity's fixed 3-stream topology (AM824@0, AAF@1, CRF@2) as a
-/// StreamSpec table for the kit. The input side mirrors the output side (the
-/// CRF input is the media-clock input), so one table serves both. (The tone
-/// generator derives its specs from the blob; migrating this entity's whole
-/// topology to the blob is future kit work.)
-[[nodiscard]] auto fixed_stream_specs(AvbEntityAudioIOConfig const& config, size_t channels) -> StreamSpecs
+/// This entity's streams of one direction as a StreamSpec table for the
+/// kit: each stream of @p model, at the model's index, in this entity's own
+/// format for the stream's kind. The entity runs AM824, AAF and CRF streams,
+/// and its model says which of them it has and where (the code is a menu,
+/// the model is the selection): AM824@0, AAF@1, CRF@2 each way in the model
+/// it ships with, AAF@0 and CRF@1 in one with no AM824. A stream of a kind
+/// this entity does not run is left out.
+[[nodiscard]] auto stream_specs_of(AvbEntityAudioIOConfig const& config, size_t const channels, StreamSpecs const& model)
+    -> StreamSpecs
 {
     StreamSpecs specs{};
-    for (auto const& [index, kind] :
-         {std::pair{AvbEntityAudioIO::AM824_STREAM_INDEX, StreamKind::am824},
-          std::pair{AvbEntityAudioIO::AAF_STREAM_INDEX, StreamKind::aaf},
-          std::pair{AvbEntityAudioIO::CRF_STREAM_INDEX, StreamKind::crf}}) {
-        (void)specs.try_push_back(StreamSpec{.index = index, .format = fixed_stream_format(config, channels, kind)});
+    for (auto const& stream : model) {
+        if (stream.format.kind != StreamKind::other) {
+            (void)specs.try_push_back(
+                StreamSpec{.index = stream.index, .format = fixed_stream_format(config, channels, stream.format.kind)});
+        }
     }
     return specs;
+}
+
+/// The clock source behind the CRF stream input of @p listener_specs (kit
+/// phase 3c: the INPUT_STREAM source located at that STREAM_INPUT), where
+/// the model has both.
+[[nodiscard]] auto crf_input_clock_source(DescriptorStorage const& storage, StreamSpecs const& listener_specs)
+    -> std::optional<uint16_t>
+{
+    auto const* const crf = std::ranges::find(listener_specs, StreamKind::crf, [](StreamSpec const& s) { return s.format.kind; });
+    return crf != listener_specs.end() ? find_input_stream_clock_source(storage, crf->index) : std::nullopt;
 }
 
 /// Everything the entity is built from that the descriptor blob decides.
 struct AudioIoPlan
 {
     EntityIdentityDescriptorHandler handler;
-    StreamSpecs specs;
+    StreamSpecs talker_specs;
+    StreamSpecs listener_specs;
     uint16_t initial_clock_source;
     std::optional<uint16_t> crf_clock_source;
     size_t channels;
 };
 
-[[nodiscard]] auto plan_audio_io(AvbEntityAudioIOConfig const& config, DescriptorStorage const& storage) -> AudioIoPlan
+[[nodiscard]] auto plan_audio_io(AvbEntityAudioIOConfig const& config, DescriptorStorage const& storage) -> StatusValue<AudioIoPlan>
 {
+    auto const talkers = talker_stream_specs(storage, 0);
+    auto const listeners = listener_stream_specs(storage, 0);
+    if (!talkers || !listeners) {
+        return failure(!talkers ? talkers.error() : listeners.error());
+    }
     size_t const channels = channels_from_storage(storage, 2);
-    // Kit phase 3c: the clock source backed by the CRF stream input
-    // (INPUT_STREAM located at STREAM_INPUT CRF_INPUT_STREAM_INDEX) and the
-    // CLOCK_DOMAIN's authored default selection.
+    auto const listener_specs = stream_specs_of(config, channels, *listeners);
+    // The CLOCK_DOMAIN's authored default selection, and the source its CRF input stands behind.
     return AudioIoPlan{
         .handler = identity_handler(config, storage),
-        .specs = fixed_stream_specs(config, channels),
+        .talker_specs = stream_specs_of(config, channels, *talkers),
+        .listener_specs = listener_specs,
         .initial_clock_source = authored_clock_source(storage),
-        .crf_clock_source = find_input_stream_clock_source(storage, AvbEntityAudioIO::CRF_INPUT_STREAM_INDEX),
+        .crf_clock_source = crf_input_clock_source(storage, listener_specs),
         .channels = channels};
 }
 
@@ -163,20 +182,20 @@ auto AvbEntityAudioIO::create(AvbEntityAudioIOConfig config, std::pmr::memory_re
     if (!storage_result) {
         return failure(storage_result.error());
     }
-    AudioIoPlan plan = plan_audio_io(config, *storage_result);
+    auto plan = plan_audio_io(config, *storage_result);
+    if (!plan) {
+        return failure(plan.error());
+    }
     auto entity = std::make_unique<AvbEntityAudioIO>(
         AvbEntityAudioIO::CreateKey{},
         std::move(config),
-        std::move(plan.handler),
-        plan.specs,
-        plan.specs,
-        plan.initial_clock_source,
-        plan.crf_clock_source,
-        plan.channels,
+        std::move(plan->handler),
+        plan->talker_specs,
+        plan->listener_specs,
+        plan->initial_clock_source,
+        plan->crf_clock_source,
+        plan->channels,
         memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource());
-
-    entity->configure_filter(entity->config_.filter_freq_hz, entity->config_.filter_gain_db, entity->config_.filter_q);
-
     return success(std::move(entity));
 }
 
@@ -226,6 +245,7 @@ AvbEntityAudioIO::AvbEntityAudioIO(
             0);
         oscillators_[ch].coeffs_.set_amplitude(config_.tone_amplitude, 0);
     }
+    configure_filter(config_.filter_freq_hz, config_.filter_gain_db, config_.filter_q);
 }
 
 AvbEntityAudioIO::~AvbEntityAudioIO()
@@ -285,6 +305,18 @@ auto AvbEntityAudioIO::stop(TimePoint const now) -> Status
     return kit_.stop(now);
 }
 
+namespace {
+
+/// The ACMP connections of @p kit's talker stream of @p kind; none when its model has no such stream.
+[[nodiscard]] auto talker_connections(AvbEntityKit const& kit, StreamKind const kind) -> size_t
+{
+    auto const& specs = kit.talker_specs();
+    auto const* const spec = std::ranges::find(specs, kind, [](StreamSpec const& s) { return s.format.kind; });
+    return spec != specs.end() ? kit.host().components().acmp_talker.connection_count(spec->index) : 0;
+}
+
+}  // namespace
+
 void AvbEntityAudioIO::print_state() const
 {
     auto log = logging::console();
@@ -295,8 +327,8 @@ void AvbEntityAudioIO::print_state() const
         kit_.current_vlan_id(),
         logging::static_str(kit_.host().mvrp_declares(kit_.current_vlan_id()) ? "yes" : "no"),
         logging::static_str(kit_.host().mvrp_peer_declares(kit_.current_vlan_id()) ? "yes" : "no"),
-        kit_.host().components().acmp_talker.connection_count(AM824_STREAM_INDEX),
-        kit_.host().components().acmp_talker.connection_count(AAF_STREAM_INDEX),
+        talker_connections(kit_, StreamKind::am824),
+        talker_connections(kit_, StreamKind::aaf),
         channels_);
     log_stream_counters(log, "  AM824", kit_.talker().slot_of(StreamKind::am824), kit_.listener()->slot_of(StreamKind::am824));
     log_stream_counters(log, "  AAF", kit_.talker().slot_of(StreamKind::aaf), kit_.listener()->slot_of(StreamKind::aaf));
