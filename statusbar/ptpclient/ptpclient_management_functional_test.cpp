@@ -207,17 +207,19 @@ TEST(ptp_management, client_probes_then_fetches_once_and_polls_only_the_unnotifi
     EXPECT_EQ(count(fetch, management_id::parent_data_set, ManagementAction::get), 1);
     EXPECT_EQ(count(fetch, management_id::current_data_set, ManagementAction::get), 1);
     EXPECT_EQ(count(fetch, management_id::time_properties_data_set, ManagementAction::get), 1);
+    EXPECT_EQ(count(fetch, management_id::default_data_set, ManagementAction::get), 1);
     EXPECT_EQ(count(fetch, management_id::subscribe_events_np, ManagementAction::set), 1);
     EXPECT_TRUE(std::ranges::all_of(fetch, [](Received const& r) { return r.transport_specific == 1; }));
 
-    // Subscribed: a poll asks only for TIME_PROPERTIES_DATA_SET.
+    // Subscribed: a poll asks only for what ptp4l notifies no change of, DEFAULT_DATA_SET and TIME_PROPERTIES_DATA_SET.
     c.handle(held_subscription(6), SECOND);
     EXPECT_TRUE(c.state().subscribed);
     c.tick(SECOND * 5 / 2);
     EXPECT_TRUE(ptp4l.drain().empty());  // one poll period after the fetch is not yet over
     c.tick(3 * SECOND);
     auto const poll = ptp4l.drain();
-    EXPECT_EQ(poll.size(), size_t{1});
+    EXPECT_EQ(poll.size(), size_t{2});
+    EXPECT_EQ(count(poll, management_id::default_data_set, ManagementAction::get), 1);
     EXPECT_EQ(count(poll, management_id::time_properties_data_set, ManagementAction::get), 1);
     EXPECT_EQ(calls, 2);  // locked, then subscribed
     client->reset();
@@ -613,6 +615,72 @@ TEST(ptp_management, a_change_of_time_properties_is_reported)
     EXPECT_TRUE(last.time_properties && (last.time_properties->flags & time_flag::time_traceable) != 0);
     c.handle(response(management_id::time_properties_data_set, traceable), 20);
     EXPECT_EQ(calls, before + 1);  // the same again: no report
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
+// ptp4l's own DEFAULT_DATA_SET is kept and each change of it reported: a SET PRIORITY1 moves it with no
+// notification, which is why it is polled.
+TEST(ptp_management, ptp4l_s_own_data_set_is_kept_and_a_change_of_it_reported)
+{
+    auto const dir = socket_dir("default");
+    Ptp4l ptp4l{dir};
+    int calls = 0;
+    PtpManagementState last{};
+    auto client = PtpManagementClient::create(PtpManagementConfig{.uds_address = ptp4l.path}, [&](PtpManagementState const& state) {
+        ++calls;
+        last = state;
+    });
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    c.handle(PARENT_RESPONSE, 0);
+    EXPECT_FALSE(last.default_data_set.has_value());
+    int const before = calls;
+    c.handle(response(management_id::default_data_set, default_data(248, 254)), 10);
+    EXPECT_EQ(calls, before + 1);
+    EXPECT_TRUE(last.default_data_set.has_value());
+    EXPECT_TRUE(last.default_data_set && last.default_data_set->clock_identity == BRIDGE);
+    EXPECT_TRUE(last.default_data_set && last.default_data_set->priority1 == 248 && last.default_data_set->priority2 == 254);
+    EXPECT_TRUE(last.default_data_set && last.default_data_set->offset_scaled_log_variance == 0xFFFF);
+    c.handle(response(management_id::default_data_set, default_data(248, 254)), 20);
+    EXPECT_EQ(calls, before + 1);  // the same again: no report
+    c.handle(response(management_id::default_data_set, default_data(200, 254)), 30);
+    EXPECT_EQ(calls, before + 2);
+    EXPECT_TRUE(last.default_data_set && last.default_data_set->priority1 == 200);
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
+// The followed port's message intervals come with its PORT_DATA_SET, and no other port's are taken.
+TEST(ptp_management, the_followed_port_s_intervals_are_kept)
+{
+    auto const dir = socket_dir("intervals");
+    Ptp4l ptp4l{dir};
+    PtpManagementState last{};
+    auto client = PtpManagementClient::create(
+        PtpManagementConfig{.uds_address = ptp4l.path, .port_interface = "eth1"},
+        [&](PtpManagementState const& state) { last = state; });
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    c.handle(PARENT_RESPONSE, 0);
+    c.handle(response(management_id::port_properties_np, port_properties(2, "eth1")), 10);
+    c.handle(response(management_id::port_data_set, port_data(1, 0)), 20);  // another port: not the one followed
+    EXPECT_FALSE(c.state().port_intervals.has_value());
+    auto other = port_data(2, 74 * 65536);
+    other[20] = 0x01;                      // logAnnounceInterval 1
+    other[22] = static_cast<uint8_t>(-2);  // logSyncInterval -2
+    other[24] = 0x03;                      // logMinPdelayReqInterval 3
+    c.handle(response(management_id::port_data_set, other), 30);
+    EXPECT_TRUE(last.port_intervals.has_value());
+    EXPECT_TRUE(
+        last.port_intervals ==
+        (PortIntervals{.log_sync_interval = -2, .log_announce_interval = 1, .log_min_pdelay_req_interval = 3}));
     client->reset();
     std::filesystem::remove_all(dir);
 }

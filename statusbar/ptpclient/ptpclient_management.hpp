@@ -58,6 +58,25 @@ enum class ManagementAction : uint8_t
     acknowledge = 4,
 };
 
+/// DEFAULT_DATA_SET (15.5.3.1.1): the PTP instance's own identity, priorities, quality and domain.
+struct DefaultDataSet
+{
+    bool two_step{false};
+    bool slave_only{false};
+    uint16_t number_ports{0};
+    uint8_t priority1{0};
+    uint8_t clock_class{0};
+    uint8_t clock_accuracy{0};
+    uint16_t offset_scaled_log_variance{0};
+    uint8_t priority2{0};
+    ieee::Eui64 clock_identity{};
+    uint8_t domain_number{0};
+
+    auto operator==(DefaultDataSet const&) const noexcept -> bool = default;
+
+    static constexpr size_t SIZE = DefaultDataSetPayload::LENGTH;
+};
+
 /// PARENT_DATA_SET (15.5.3.3.1).
 struct ParentDataSet
 {
@@ -139,6 +158,16 @@ struct PortDataSet
     uint8_t version_number{0};
 
     static constexpr size_t SIZE = PortDataSetPayload::LENGTH;
+};
+
+/// The message intervals of a port's PORT_DATA_SET, as base-2 logarithms of seconds.
+struct PortIntervals
+{
+    int8_t log_sync_interval{0};
+    int8_t log_announce_interval{0};
+    int8_t log_min_pdelay_req_interval{0};
+
+    auto operator==(PortIntervals const&) const noexcept -> bool = default;
 };
 
 /// linuxptp's PORT_PROPERTIES_NP: portIdentity, portState, timestamping, then the
@@ -267,6 +296,7 @@ struct ManagementMessage
     std::optional<uint16_t> error;
     std::variant<
         std::monostate,
+        DefaultDataSet,
         ParentDataSet,
         CurrentDataSet,
         TimePropertiesDataSet,
@@ -336,6 +366,9 @@ struct PtpManagementState
     /// clock when no_grandmaster: then it is, or is becoming, the grandmaster).
     std::optional<ieee::Eui64> grandmaster;
     std::optional<ParentDataSet> parent;
+    /// ptp4l's DEFAULT_DATA_SET: its own clockIdentity, priorities, clockQuality and domain. Fetched
+    /// with the rest and polled, since ptp4l notifies no change of it (a SET PRIORITY1 moves it).
+    std::optional<DefaultDataSet> default_data_set;
     std::optional<CurrentDataSet> current;
     std::optional<TimePropertiesDataSet> time_properties;
     /// The port named PtpManagementConfig::port_interface, once PORT_PROPERTIES_NP names it.
@@ -345,6 +378,8 @@ struct PtpManagementState
     std::optional<int64_t> peer_mean_path_delay_ns;
     std::optional<PortState> port_state;
     std::optional<DelayMechanism> delay_mechanism;
+    /// That port's message intervals, from the same PORT_DATA_SET.
+    std::optional<PortIntervals> port_intervals;
     /// That port's asCapable, from CMLDS_INFO_NP: fetched once, then notified (NOTIFY_CMLDS); not_capable,
     /// once known, while the port is DISABLED or FAULTY. Unknown with a ptp4l before 4.3.
     std::optional<AsCapable> as_capable;
@@ -376,7 +411,7 @@ struct PtpManagementConfig
 {
     std::string uds_address{"/var/run/ptp4l"};  ///< ptp4l's uds_address; absolute
     uint8_t domain{0};                          ///< ptp4l's domainNumber (pmc -d)
-    /// Between polls of what ptp4l pushes no notification for: TIME_PROPERTIES_DATA_SET, the followed
+    /// Between polls of what ptp4l pushes no notification for: DEFAULT_DATA_SET, TIME_PROPERTIES_DATA_SET, the followed
     /// port's PORT_DATA_SET until its first CMLDS_INFO_NP, and everything while it refuses a subscription.
     int64_t poll_period_ns{2'000'000'000};
     int64_t retry_period_ns{1'000'000'000};  ///< between probes while ptp4l is unreachable
@@ -395,7 +430,8 @@ class PtpManagementClient final : public net::Pollable
 {
   public:
     /// Called on the reactor thread when the status, the grandmaster, the error, the followed port's
-    /// peer delay, asCapable, state or delay mechanism, any port's state, the time properties, the
+    /// peer delay, asCapable, state, delay mechanism or intervals, any port's state, the default data
+    /// set, the time properties, the
     /// grandmaster settings, a refusal or the subscription changes.
     using Listener = sg14::inplace_function<void(PtpManagementState const&), 64>;
 
@@ -440,6 +476,8 @@ class PtpManagementClient final : public net::Pollable
     /// A port's state @p now into @p held; a change while subscribed asks for the parent.
     void notify_port_state(std::optional<PortState>& held, PortState now);
     void apply_port_data_set(PortDataSet const& port_data);
+    /// The followed port's delay, state, delay mechanism and intervals from its PORT_DATA_SET.
+    void keep_followed_port(PortDataSet const& port_data);
     /// The followed port moved to @p now: its asCapable again, which a state change may reset unnotified.
     void notify_followed_port_state(PortState now);
     /// The followed port's asCapable and peer delay from @p sender's CMLDS_INFO_NP.
@@ -498,6 +536,8 @@ class PtpManagementClient final : public net::Pollable
     bool cmlds_seen_{false};
     std::optional<GrandmasterSettingsNp> reported_settings_;
     std::optional<TimePropertiesDataSet> reported_time_properties_;
+    std::optional<DefaultDataSet> reported_default_data_set_;
+    std::optional<PortIntervals> reported_port_intervals_;
     std::optional<uint16_t> reported_refused_;
     bool reported_subscribed_{false};
     std::array<uint8_t, 1500> buffer_{};

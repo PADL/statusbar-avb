@@ -37,10 +37,12 @@ constexpr gptp::SourcePortIdentity ALL_PORTS{gptp::ClockIdentity{0xFF, 0xFF, 0xF
 
 /// What fetch_all() asks for, in order: the clock's data sets, then (with a port
 /// interface) PORT_PROPERTIES_NP, then every port's PORT_DATA_SET and (with one) CMLDS_INFO_NP.
-constexpr std::array<uint16_t, 6> FETCHED_DATA_SETS{
+constexpr size_t CLOCK_DATA_SETS = 4;
+constexpr std::array<uint16_t, 7> FETCHED_DATA_SETS{
     management_id::parent_data_set,
     management_id::current_data_set,
     management_id::time_properties_data_set,
+    management_id::default_data_set,
     management_id::port_properties_np,
     management_id::port_data_set,
     management_id::cmlds_info_np};
@@ -51,7 +53,8 @@ struct DataSetSize
     uint16_t id;
     size_t size;
 };
-constexpr std::array<DataSetSize, 9> DATA_SET_SIZES{{
+constexpr std::array<DataSetSize, 10> DATA_SET_SIZES{{
+    {.id = management_id::default_data_set, .size = DefaultDataSet::SIZE},
     {.id = management_id::parent_data_set, .size = ParentDataSet::SIZE},
     {.id = management_id::current_data_set, .size = CurrentDataSet::SIZE},
     {.id = management_id::time_properties_data_set, .size = TimePropertiesDataSet::SIZE},
@@ -163,6 +166,23 @@ struct Tlv
         return bad_message();
     }
     return Tlv{.type = tlv.tlv_type, .value = message.subspan(TLV_OFFSET + TlvHeaderPayload::LENGTH, length)};
+}
+
+[[nodiscard]] auto decode_default(std::span<uint8_t const> const data) noexcept -> DefaultDataSet
+{
+    auto const p = load<DefaultDataSetPayload>(data);
+    return DefaultDataSet{
+        .two_step = (p.flags.get() & 0x01U) != 0,
+        .slave_only = (p.flags.get() & 0x02U) != 0,
+        .number_ports = p.number_ports,
+        .priority1 = p.priority1,
+        .clock_class = p.clock_class,
+        .clock_accuracy = p.clock_accuracy,
+        .offset_scaled_log_variance = p.offset_scaled_log_variance,
+        .priority2 = p.priority2,
+        .clock_identity = p.clock_identity,
+        .domain_number = p.domain_number,
+    };
 }
 
 [[nodiscard]] auto decode_parent(std::span<uint8_t const> const data) noexcept -> ParentDataSet
@@ -287,6 +307,9 @@ void copy_interface_name(PortPropertiesNp& properties, std::span<uint8_t const> 
     -> StatusValue<ManagementMessage>
 {  // NOLINT(statusbar-block-statements): one case per data set
     switch (message.management_id) {
+        case management_id::default_data_set:
+            message.data = decode_default(data);
+            break;
         case management_id::parent_data_set:
             message.data = decode_parent(data);
             break;
@@ -488,6 +511,8 @@ void PtpManagementClient::apply(ManagementMessage const& message, int64_t const 
         state_.refused = ours ? message.error : state_.refused;
     } else if (auto const* parent = std::get_if<ParentDataSet>(&message.data)) {
         apply_parent(*parent, message.source.clock_identity);
+    } else if (auto const* own = std::get_if<DefaultDataSet>(&message.data)) {
+        state_.default_data_set = *own;
     } else if (auto const* current = std::get_if<CurrentDataSet>(&message.data)) {
         state_.current = *current;
     } else if (auto const* properties = std::get_if<TimePropertiesDataSet>(&message.data)) {
@@ -533,9 +558,18 @@ void PtpManagementClient::apply_port_data_set(PortDataSet const& port_data)
     if (state_.port_state && *state_.port_state != port_data.port_state) {
         notify_followed_port_state(port_data.port_state);
     }
+    keep_followed_port(port_data);
+}
+
+void PtpManagementClient::keep_followed_port(PortDataSet const& port_data)
+{
     state_.peer_mean_path_delay_ns = time_interval_ns(port_data.peer_mean_path_delay_scaled);
     state_.port_state = port_data.port_state;
     state_.delay_mechanism = port_data.delay_mechanism;
+    state_.port_intervals = PortIntervals{
+        .log_sync_interval = port_data.log_sync_interval,
+        .log_announce_interval = port_data.log_announce_interval,
+        .log_min_pdelay_req_interval = port_data.log_min_pdelay_req_interval};
 }
 
 void PtpManagementClient::notify_followed_port_state(PortState const now)
@@ -604,9 +638,12 @@ void PtpManagementClient::publish_if_changed()
         state_.as_capable == reported_as_capable_ && state_.port_states == reported_port_states_ &&
         state_.delay_mechanism == reported_delay_mechanism_ && state_.grandmaster_settings == reported_settings_ &&
         state_.refused == reported_refused_ && state_.subscribed == reported_subscribed_ &&
-        state_.time_properties == reported_time_properties_) {
+        state_.time_properties == reported_time_properties_ && state_.default_data_set == reported_default_data_set_ &&
+        state_.port_intervals == reported_port_intervals_) {
         return;
     }
+    reported_default_data_set_ = state_.default_data_set;
+    reported_port_intervals_ = state_.port_intervals;
     reported_settings_ = state_.grandmaster_settings;
     reported_time_properties_ = state_.time_properties;
     reported_refused_ = state_.refused;
@@ -681,8 +718,8 @@ void PtpManagementClient::fetch_all(int64_t const now_ns)
     state_.port_states = {};  // a restarted ptp4l may have other ports
     // PORT_PROPERTIES_NP before PORT_DATA_SET: ptp4l answers in order, so the port is known first.
     // Every port's PORT_DATA_SET either way: clock_synchronized() reads their states.
-    send_gets(std::span{FETCHED_DATA_SETS}.first(config_.port_interface.empty() ? 3 : 4));
-    send_gets(std::span{FETCHED_DATA_SETS}.subspan(4, config_.port_interface.empty() ? 1 : 2));
+    send_gets(std::span{FETCHED_DATA_SETS}.first(CLOCK_DATA_SETS + (config_.port_interface.empty() ? 0 : 1)));
+    send_gets(std::span{FETCHED_DATA_SETS}.subspan(CLOCK_DATA_SETS + 1, config_.port_interface.empty() ? 1 : 2));
     send_settings();
     send_subscription(now_ns);
     next_poll_ns_ = now_ns + config_.poll_period_ns;
@@ -698,13 +735,15 @@ void PtpManagementClient::poll_if_due(int64_t const now_ns)
     // port's PORT_DATA_SET, CMLDS_INFO_NP and PARENT_DATA_SET too. Subscribed, the followed port's CMLDS_INFO_NP
     // brings its peer delay, once one has come (a ptp4l before 4.3 sends none: its PORT_DATA_SET is polled).
     bool const follows = !config_.port_interface.empty() && state_.port;
-    std::array<uint16_t, 5> const ids{
+    std::array<uint16_t, 6> const ids{
+        management_id::default_data_set,
         management_id::time_properties_data_set,
         management_id::port_properties_np,
         management_id::port_data_set,
         management_id::cmlds_info_np,
         management_id::parent_data_set};
-    std::array<bool, 5> const wanted{
+    std::array<bool, 6> const wanted{
+        true,
         true,
         !config_.port_interface.empty() && !state_.port,
         !state_.subscribed || (follows && !cmlds_seen_),

@@ -132,6 +132,14 @@ inline auto response(uint16_t const id, std::vector<uint8_t> const& data, uint8_
     return out;
 }
 
+/// DEFAULT_DATA_SET's data for BRIDGE as a gPTP clock of one port: two-step, `priority1` and `priority2`,
+/// clockClass 248, clockAccuracy 0xFE, offsetScaledLogVariance 0xFFFF, domain 0.
+inline auto default_data(uint8_t const priority1, uint8_t const priority2) -> std::vector<uint8_t>
+{
+    return {0x01, 0x00, 0x00, 0x01, priority1, 248,  0xFE, 0xFF, 0xFF, priority2,
+            0x8C, 0x1F, 0x64, 0xFF, 0xFE,      0xE8, 0x90, 0x00, 0x00, 0x00};
+}
+
 inline auto parent_data(ieee::Eui64 const& gm) -> std::vector<uint8_t>
 {
     std::vector<uint8_t> data(PARENT_RESPONSE.begin() + 54, PARENT_RESPONSE.end());

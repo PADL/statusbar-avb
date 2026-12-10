@@ -122,6 +122,38 @@ TEST(ptp_management, parses_current_and_time_properties)
     EXPECT_EQ(tp->time_source, uint8_t{0x20});
 }
 
+TEST(ptp_management, parses_default_data_set)
+{
+    auto const parsed = parse_management_message(response(management_id::default_data_set, default_data(246, 254)));
+    EXPECT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->management_id, management_id::default_data_set);
+    auto const* own = std::get_if<DefaultDataSet>(&parsed->data);
+    EXPECT_TRUE(own != nullptr);
+    if (own == nullptr) {
+        return;
+    }
+    EXPECT_TRUE(own->two_step);
+    EXPECT_FALSE(own->slave_only);
+    EXPECT_EQ(own->number_ports, uint16_t{1});
+    EXPECT_EQ(own->priority1, uint8_t{246});
+    EXPECT_EQ(own->clock_class, uint8_t{248});
+    EXPECT_EQ(own->clock_accuracy, uint8_t{0xFE});
+    EXPECT_EQ(own->offset_scaled_log_variance, uint16_t{0xFFFF});
+    EXPECT_EQ(own->priority2, uint8_t{254});
+    EXPECT_TRUE(own->clock_identity == BRIDGE);
+    EXPECT_EQ(own->domain_number, uint8_t{0});
+    // the SO flag, and a domain
+    auto slave_only = default_data(248, 248);
+    slave_only[0] = 0x02;
+    slave_only[18] = 7;
+    auto const other = parse_management_message(response(management_id::default_data_set, slave_only));
+    EXPECT_TRUE(other.has_value() && std::get_if<DefaultDataSet>(&other->data) != nullptr);
+    EXPECT_TRUE(std::get<DefaultDataSet>(other->data).slave_only && !std::get<DefaultDataSet>(other->data).two_step);
+    EXPECT_EQ(std::get<DefaultDataSet>(other->data).domain_number, uint8_t{7});
+    // too short for the data set
+    EXPECT_FALSE(parse_management_message(response(management_id::default_data_set, std::vector<uint8_t>(18))).has_value());
+}
+
 TEST(ptp_management, parses_port_data_set)
 {
     auto const parsed = parse_management_message(PORT_RESPONSE);
