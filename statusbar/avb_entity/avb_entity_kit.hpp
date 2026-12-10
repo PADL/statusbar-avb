@@ -228,9 +228,13 @@ class AvbEntityKit
     void tell_realtime(int64_t const realtime_ns) noexcept { realtime_told_ns_ = realtime_ns; }
     /// The speed of the link the streams go out on, in Mbit/s, as the loop read it: told before each Link Up it
     /// tells (tell_link_speed_of). It scales the AccumulatedLatency the stream outputs declare
-    /// (talker_accumulated_latency_ns). A kit told none takes the slowest link a stream runs on, 100 Mbit/s, so
-    /// that it never declares too little. Reactor thread only.
-    void tell_link_speed(uint32_t const mbps) noexcept { link_mbps_told_ = mbps; }
+    /// (talker_accumulated_latency_ns) and is the class A budget's link (set_link_mbps). A kit told none takes
+    /// the slowest link a stream runs on, 100 Mbit/s, so that it never declares too little. Reactor thread only.
+    void tell_link_speed(uint32_t const mbps) noexcept
+    {
+        link_mbps_told_ = mbps;
+        link_mbps_ = mbps;
+    }
     /// The gate's clock at reactor-clock @p now_ns: the pair last told, carried
     /// forward by the reactor clock. The two clocks' rates differ by parts per
     /// million and a cycle lasts milliseconds, so within the cycle it is the
@@ -473,8 +477,8 @@ class AvbEntityKit
     /// Whether the kit's own engines are the entity's data plane (AvbEntityAudioIOConfig::kit_data_plane):
     /// a SET_SAMPLING_RATE moves them, and dynamic ports start at their identity mappings.
     [[nodiscard]] auto kit_data_plane() const noexcept -> bool { return config_.kit_data_plane; }
-    /// The link speed (Mbit/s, reactor thread; 1000 until set, the shaper keeps it current) whose
-    /// SR_BANDWIDTH_PERCENT is the talkers' class A budget: a format change that
+    /// The link speed (Mbit/s, reactor thread; 1000 until set or told, tell_link_speed and the shaper keep it
+    /// current) whose SR_BANDWIDTH_PERCENT is the talkers' class A budget: a format change that
     /// pushes every talker's TSpec bandwidth together past it, and raises it, is refused NO_RESOURCES.
     void set_link_mbps(uint32_t const mbps) noexcept { link_mbps_ = mbps; }
     /// With @p across, an output stream's mappings (static AUDIO_MAPs, or the kit's identity) also hold at
