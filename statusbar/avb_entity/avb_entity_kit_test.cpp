@@ -3035,6 +3035,26 @@ TEST(avb_entity_kit_formats, a_talker_change_keeps_within_the_class_a_budget)
         atdecc::AEM_STATUS_SUCCESS);
 }
 
+// IEEE 802.1Q-2022 Clause 34.3.1: with no shaper, the link speed told at Link Up is the class A
+// budget's link, so a faster link admits what a slower one refuses
+TEST(avb_entity_kit_formats, a_told_link_speed_sets_the_class_a_budget)
+{
+    RateKit m;
+    EXPECT_TRUE(m.start_ready());
+    auto const output = [&m](uint64_t const word) {
+        return m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, word));
+    };
+    // INT32 8 ch beside the CRF needs 22208 kbit/s: past 28 Mbit/s's 21000, within 30 Mbit/s's 22500.
+    m.kit.tell_link_speed(28);
+    EXPECT_EQ(m.kit.link_mbps(), 28U);
+    EXPECT_EQ(output(base_format(48000, 8)), atdecc::AEM_STATUS_NO_RESOURCES);
+    EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), INT24_8CH_48K);
+    m.kit.tell_link_speed(30);
+    EXPECT_EQ(m.kit.link_mbps(), 30U);
+    EXPECT_EQ(output(base_format(48000, 8)), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), base_format(48000, 8));
+}
+
 // --- The Milan listener -------------------------------------------------------
 
 namespace {
