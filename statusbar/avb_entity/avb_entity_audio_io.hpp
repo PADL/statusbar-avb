@@ -190,6 +190,8 @@ class AvbEntityAudioIO
     auto print_state() const -> void;
     /// The listener RX path (its per-input counters and margin histograms), or nullptr.
     [[nodiscard]] auto listener_streams() const noexcept -> ListenerStreams const* { return kit_.listener(); }
+    /// The stream inputs as this entity opens them at start().
+    [[nodiscard]] auto listener_specs() const noexcept -> StreamSpecs const& { return kit_.listener_specs(); }
 
     auto on_link_up(TimePoint time) -> void { kit_.on_link_up(time); }
     auto on_link_down(TimePoint time) -> void { kit_.on_link_down(time); }
