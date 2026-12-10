@@ -531,11 +531,12 @@ the Announce tap's path trace gets the interface's clock appended for
 GET_AS_PATH. A proxy entity's AVB info mirror reports
 the mirrored device's grandmaster. A host feeding the source
 from ptp4l builds each state with `gptp_state_for_ptp4l` for the port its
-client follows, the interface's own (`port_interface`): the grandmaster ptp4l
-follows while that port carries its time (SLAVE, UNCALIBRATED, MASTER,
-PRE_MASTER, PASSIVE), or its own clock only while that port is MASTER and it
-may be grandmaster; none while it LISTENs or is FAULTY, whatever ptp4l's other
-ports do, and none while a client told to follow a port has not had it named
+client follows, the interface's own (`port_interface`): the clock's
+grandmaster (parentDS, IEEE 1588-2019 Clause 8.2.3), the one ptp4l follows or
+its own clock while a port is MASTER and it may be grandmaster, whichever port
+ptp4l follows it through, while that port is in the domain (any state but
+INITIALIZING, FAULTY and DISABLED: a client-only standby in LISTENING has
+it); none otherwise, and none while a client told to follow a port has not had it named
 (a client told to follow none goes by any port); its PATH_TRACE_LIST as the
 path, or the grandmaster then ptp4l's clock when the list is empty or refused,
 an empty list held for a new grandmaster included
