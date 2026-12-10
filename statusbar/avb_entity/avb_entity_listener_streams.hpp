@@ -169,6 +169,7 @@ struct ListenerStreamSlot
     /// Per-slot data-plane counters (written on the reactor/RX thread, read for status).
     itc::TelemetryCounter<uint64_t> rx_packets{};
     itc::TelemetryCounter<uint64_t> rx_samples{};
+    /// The frames received on the input's stream and not delivered; one refused counts here and in UNSUPPORTED_FORMAT.
     itc::TelemetryCounter<uint64_t> rx_bad{};
 
     /// IEEE 1722.1 STREAM_INPUT health counters (Clause 7.4.42). The
