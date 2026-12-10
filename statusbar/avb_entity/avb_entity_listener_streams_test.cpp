@@ -2082,7 +2082,7 @@ TEST(listener_kind, frames_follow_a_change_between_aaf_and_am824)
         EXPECT_EQ(sink.seen[3].packet.channels, aaf_spec.format.channels);
     }
     EXPECT_EQ(slot->rx_packets.load(), uint64_t{4});
-    EXPECT_EQ(slot->rx_bad.load(), uint64_t{0});
+    EXPECT_EQ(slot->rx_bad.load(), uint64_t{3});
     EXPECT_EQ(slot->counters.unsupported_format.load(), uint32_t{3});
 }
 
@@ -3017,7 +3017,7 @@ TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_is_discarded)
     ls.on_stream_rx_frame(aaf_frame_of_word(AAF_96K_INT32_8CH, 6), FORMAT_NOW.count());
     EXPECT_EQ(heard.total(), 0);
     EXPECT_EQ(slot.rx_packets.load(), uint64_t{0});
-    EXPECT_EQ(slot.rx_bad.load(), uint64_t{0});  // read, so not bad: discarded as UNSUPPORTED_FORMAT
+    EXPECT_EQ(slot.rx_bad.load(), uint64_t{2});
     EXPECT_EQ(slot.counters.frames_rx.load(), 2U);
     EXPECT_EQ(slot.counters.unsupported_format.load(), 2U);
 
@@ -3136,7 +3136,7 @@ TEST(listener_format, a_length_that_is_not_whole_frames_is_discarded_when_the_fo
     ls.on_stream_rx_frame(aaf_frame_cut_to(whole, 0), FORMAT_NOW);
     EXPECT_EQ(heard.total(), 0);
     EXPECT_EQ(slot.rx_packets.load(), uint64_t{0});
-    EXPECT_EQ(slot.rx_bad.load(), uint64_t{0});  // read, so not bad: discarded as UNSUPPORTED_FORMAT
+    EXPECT_EQ(slot.rx_bad.load(), uint64_t{3});
     EXPECT_EQ(slot.counters.frames_rx.load(), 3U);
     EXPECT_EQ(slot.counters.unsupported_format.load(), 3U);
 

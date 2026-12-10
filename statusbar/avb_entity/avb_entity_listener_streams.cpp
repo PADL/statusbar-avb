@@ -1045,6 +1045,7 @@ void ListenerStreams::receive_into(
     }
     follow_stream_format(slot);
     if (slot.kind.load(std::memory_order_relaxed) != kind) {
+        slot.rx_bad.add(1);
         tally_rejected_pdu(slot, frame, gptp_now_ns);  // another subtype on its stream_id
         return;
     }
@@ -1089,6 +1090,7 @@ void ListenerStreams::receive_am824(
         return;
     }
     if (!am824_header_matches_format(slot.spec.format, pdu)) {
+        slot.rx_bad.add(1);
         tally_rejected_pdu(slot, frame, gptp_now_ns);  // discarded, UNSUPPORTED_FORMAT, as for AAF
         return;
     }
@@ -1187,6 +1189,7 @@ void ListenerStreams::receive_aaf(
     }
     // Milan v1.2 Section 4.4.2.2: a mismatched format is discarded, counted in UNSUPPORTED_FORMAT.
     if (!aaf_header_matches_format(received_format(slot), *pdu)) {
+        slot.rx_bad.add(1);
         tally_rejected_pdu(slot, frame, gptp_now_ns);
         return;
     }
