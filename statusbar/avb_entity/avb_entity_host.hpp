@@ -583,8 +583,8 @@ class AvbEntityHost
     /// goes into the AVB_INTERFACE descriptors (apply_interface_runtime).
     void follow_instance(uint16_t avb_interface, std::optional<Ptp4lInstance> const& now);
     void apply_interface_runtime();
-    /// AVB_INTERFACE @p index's runtime fields: the NIC's identity from @p mac, with a supplied source's clockIdentity,
-    /// the gPTP fields from a mirrored device's descriptor when there is one.
+    /// AVB_INTERFACE @p index's runtime fields: the NIC's identity from @p mac, its ptp4l's PTP instance over it, a
+    /// supplied source's clockIdentity and params over that, and a mirrored device's descriptor over all.
     [[nodiscard]] auto interface_runtime(uint16_t index, std::optional<ieee::Eui48> const& mac) const
         -> nanoavb::AvbInterfaceRuntime;
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
