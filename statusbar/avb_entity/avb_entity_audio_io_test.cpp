@@ -804,7 +804,7 @@ auto get_float_control(AvbEntityAudioIO& entity, uint16_t const index) -> float
     return tone_control_payload(values).value_or(std::numeric_limits<float>::quiet_NaN());
 }
 
-/// CONTROL indexes in examples/audio-aaf.json: IDENTIFY is 0, then tone n's frequency and gain (n from 1).
+/// CONTROL indexes in examples/audio-tones-aaf.json: IDENTIFY is 0, then tone n's frequency and gain (n from 1).
 constexpr auto frequency_control(uint16_t const n) -> uint16_t
 {
     return static_cast<uint16_t>((2 * n) - 1);
@@ -816,11 +816,11 @@ constexpr auto gain_control(uint16_t const n) -> uint16_t
 
 }  // namespace
 
-// examples/audio-aaf.json gives each of its eight tones a FREQUENCY control in hertz and a GAIN control in
+// examples/audio-tones-aaf.json gives each of its eight tones a FREQUENCY control in hertz and a GAIN control in
 // dBFS (IEEE 1722.1-2021 7.3.5.66, 7.3.5.5), each one LINEAR_FLOAT value, under the symbols the entity binds.
-TEST(audio_io_tones, the_aaf_model_has_a_frequency_and_a_gain_control_for_each_of_its_eight_tones)
+TEST(audio_io_tones, the_tones_model_has_a_frequency_and_a_gain_control_for_each_of_its_eight_tones)
 {
-    auto blob = testdata_blob("entity_audio_aaf.bin");
+    auto blob = testdata_blob("entity_audio_tones_aaf.bin");
     auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
     EXPECT_TRUE(storage.has_value());
     for (uint16_t n = 1; n <= MAX_TONE_CONTROLS; ++n) {
@@ -857,10 +857,57 @@ TEST(audio_io_tones, the_aaf_model_has_a_frequency_and_a_gain_control_for_each_o
     EXPECT_EQ(counts.unusable, size_t{0});
 }
 
+// examples/audio-aaf.json is the model as the Milan tests ran it, and stays so: its one CONTROL is IDENTIFY, it
+// carries no tone's symbol, and its tones play as the entity is configured. examples/audio-tones-aaf.json is that
+// model with the sixteen controls and nothing else changed but its model name.
+TEST(audio_io_tones, the_tested_aaf_model_has_no_tone_controls_and_the_tones_model_differs_in_them_alone)
+{
+    auto blob = testdata_blob("entity_audio_aaf.bin");
+    auto tones_blob = testdata_blob("entity_audio_tones_aaf.bin");
+    auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    auto tones_storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(tones_blob));
+    EXPECT_TRUE(storage.has_value() && tones_storage.has_value());
+    EXPECT_TRUE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 0).has_value());
+    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 1).has_value());
+    for (auto const& tone : TONE_SYMBOLS) {
+        EXPECT_FALSE(storage->find_by_symbol(symbol_code(tone.frequency_hz)).has_value());
+        EXPECT_FALSE(storage->find_by_symbol(symbol_code(tone.gain_dbfs)).has_value());
+    }
+    // Every stream, stream port, cluster, map, clock source and clock domain of the one is the other's, octet for octet.
+    for (uint16_t const type :
+         {atdecc::aem::DESCRIPTOR_STREAM_INPUT,
+          atdecc::aem::DESCRIPTOR_STREAM_OUTPUT,
+          atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT,
+          atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT,
+          atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER,
+          atdecc::aem::DESCRIPTOR_AUDIO_MAP,
+          atdecc::aem::DESCRIPTOR_CLOCK_SOURCE,
+          atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN,
+          atdecc::aem::DESCRIPTOR_AVB_INTERFACE}) {
+        for (uint16_t index = 0; index < 17; ++index) {
+            auto const tested = storage->get_descriptor(0, type, index);
+            auto const tones = tones_storage->get_descriptor(0, type, index);
+            EXPECT_EQ(tested.has_value(), tones.has_value());
+            EXPECT_TRUE(!tested.has_value() || !tones.has_value() || std::ranges::equal(*tested, *tones));
+        }
+    }
+
+    auto config = make_config_with_blob(std::move(blob));
+    config.tone_freq_hz = 440.0;
+    auto result = AvbEntityAudioIO::create(std::move(config));
+    EXPECT_TRUE(result.has_value());
+    auto const counts = (*result)->tone_control_counts();
+    EXPECT_EQ(counts.frequency + counts.gain + counts.unusable, size_t{0});
+    TonePlayer player{**result};
+    auto const heard = player.second_of(5);
+    EXPECT_TRUE(plays_at(heard, 440.0));
+    EXPECT_TRUE(as_loud_as(heard, 0.5));
+}
+
 // A tone with controls starts at what they hold in the model, whatever the entity was configured with.
 TEST(audio_io_tones, a_tone_starts_at_the_frequency_and_level_its_controls_hold)
 {
-    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_aaf.bin")));
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_tones_aaf.bin")));
     EXPECT_TRUE(result.has_value());
     TonePlayer player{**result};
     for (size_t const channel : {size_t{0}, size_t{7}}) {
@@ -890,7 +937,7 @@ TEST(audio_io_tones, a_model_with_no_tone_controls_plays_the_configured_tone)
 
 TEST(audio_io_tones, a_set_control_moves_its_tone_and_no_other)
 {
-    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_aaf.bin")));
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_tones_aaf.bin")));
     EXPECT_TRUE(result.has_value());
     auto& entity = **result;
     TonePlayer player{entity};
@@ -928,7 +975,7 @@ TEST(audio_io_tones, a_set_control_moves_its_tone_and_no_other)
 // that is refused leaves the tone and the control as they were.
 TEST(audio_io_tones, a_value_outside_the_models_range_is_refused_and_changes_nothing)
 {
-    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_aaf.bin")));
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_tones_aaf.bin")));
     EXPECT_TRUE(result.has_value());
     auto& entity = **result;
     for (float const hz : {0.0F, 19.0F, 20'001.0F, -1000.0F, std::numeric_limits<float>::quiet_NaN()}) {

@@ -120,7 +120,7 @@ auto float_control(float const current, atdecc::aem::ControlUnits const unit) ->
 }  // namespace
 
 // The model compiler makes a symbol's code from its name (python/aemxml/flatten.py). These are the codes
-// it gave the first tone's controls in examples/audio-aaf.json, CONTROL 1 and CONTROL 2.
+// it gave the first tone's controls in examples/audio-tones-aaf.json, CONTROL 1 and CONTROL 2.
 static_assert(symbol_code(TONE_SYMBOLS[0].frequency_hz) == 0xE5B7CCCCU);
 static_assert(symbol_code(TONE_SYMBOLS[0].gain_dbfs) == 0xFDB8EDC6U);
 

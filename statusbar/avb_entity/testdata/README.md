@@ -26,15 +26,15 @@ If regenerated, the expected descriptor counts in
 To inspect the blob, run `statusbar-descriptor-storage` (see
 `statusbar/atdecc/atdecc_descriptor_storage_tool.cpp`).
 
-## `entity_audio.bin`, `entity_audio_aaf.bin`, `entity_tone.bin`, `entity_tone_aaf.bin`, `entity_tone_aaf_crf.bin`, `entity_am824_aaf_bridge_mac.bin`, `entity_am824_aaf_bridge_redundant.bin`
+## `entity_audio.bin`, `entity_audio_aaf.bin`, `entity_audio_tones_aaf.bin`, `entity_tone.bin`, `entity_tone_aaf.bin`, `entity_tone_aaf_crf.bin`, `entity_am824_aaf_bridge_mac.bin`, `entity_am824_aaf_bridge_redundant.bin`
 
-The shipped models of `examples/` (`dual.json`, `audio-aaf.json`, `tone.json`,
+The shipped models of `examples/` (`dual.json`, `audio-aaf.json`, `audio-tones-aaf.json`, `tone.json`,
 `tone-aaf.json`, `tone-aaf-crf.json`, `am824-aaf-bridge-mac.json`, `am824-aaf-bridge-redundant.json`), compiled with the version the
 tests expect. After a model changes, write them again from the top of the
 repository and commit them with it:
 
 ```
-for pair in dual:entity_audio audio-aaf:entity_audio_aaf tone:entity_tone tone-aaf:entity_tone_aaf tone-aaf-crf:entity_tone_aaf_crf \
+for pair in dual:entity_audio audio-aaf:entity_audio_aaf audio-tones-aaf:entity_audio_tones_aaf tone:entity_tone tone-aaf:entity_tone_aaf tone-aaf-crf:entity_tone_aaf_crf \
             am824-aaf-bridge-mac:entity_am824_aaf_bridge_mac am824-aaf-bridge-redundant:entity_am824_aaf_bridge_redundant; do
     python3 python/aemxml/aemxml_tool.py json2bin "examples/${pair%%:*}.json" \
         "statusbar/avb_entity/testdata/${pair##*:}.bin" --set version=0.0.0-test
@@ -57,7 +57,7 @@ python3 python/aemxml/aemxml_tool.py json2bin examples/crf-generator.json \
 ## `entity_tone_controls.bin`
 
 The model `entity_tone_controls.json` beside it, compiled the same way:
-`examples/audio-aaf.json` with other tone controls
+`examples/audio-tones-aaf.json` with other tone controls
 (`avb_entity_tone_controls.hpp`), for what the audio entity does with a
 control it cannot use. Tone 1 has both controls with ranges wider than a
 tone can play (1 Hz to 100 kHz, up to +20 dBFS); tone 2 a LINEAR_UINT16

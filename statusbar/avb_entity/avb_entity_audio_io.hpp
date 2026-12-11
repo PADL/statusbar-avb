@@ -77,7 +77,8 @@ using AudioProcessCallback = statusbar::sg14::inplace_function<void(std::span<fl
 /// The entity runs AM824, AAF (int32 PCM) and CRF streams, and its model says
 /// which of them it has and at which index: the model it ships with
 /// (examples/dual.json) has all three each way, and a model with no AM824
-/// stream (examples/audio-aaf.json) makes an AAF and CRF entity. An AM824
+/// stream (examples/audio-aaf.json, and examples/audio-tones-aaf.json with a
+/// frequency and a gain CONTROL for each tone) makes an AAF and CRF entity. An AM824
 /// talker transmits to am824_talker_dest_mac and an AAF one to
 /// aaf_talker_dest_mac. The single stream RX port joins the multicast groups
 /// and dispatches received frames by stream_id. The audio talkers carry the

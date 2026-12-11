@@ -103,6 +103,20 @@ install(
   DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
   COMPONENT runtime)
 
+# The same entity with a frequency and a gain CONTROL for each tone of its AAF
+# output (examples/audio-tones-aaf.json). entity_audio_tones_aaf.bin; the
+# audio-tones-aaf kind of statusbar-avb-entity runs it.
+set(STATUSBAR_AVB_AUDIO_TONES_AAF_BLOB
+    "${CMAKE_CURRENT_BINARY_DIR}/entity_audio_tones_aaf.bin")
+_statusbar_avb_entity_blob("${STATUSBAR_AVB_AUDIO_TONES_AAF_BLOB}"
+                           "audio-tones-aaf" "entity_audio_tones_aaf.bin")
+add_custom_target(statusbar_avb_audio_tones_aaf_blob ALL
+                  DEPENDS "${STATUSBAR_AVB_AUDIO_TONES_AAF_BLOB}")
+install(
+  FILES "${STATUSBAR_AVB_AUDIO_TONES_AAF_BLOB}"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
+  COMPONENT runtime)
+
 # Talker-only tone-generator blob (3 stream outputs, no inputs).
 # entity_tone.bin.
 set(STATUSBAR_AVB_TONE_BLOB "${CMAKE_CURRENT_BINARY_DIR}/entity_tone.bin")
@@ -202,6 +216,7 @@ foreach(
   am824-aaf-bridge-mac
   am824-aaf-bridge-redundant
   audio-aaf
+  audio-tones-aaf
   bridge
   crf-generator
   dual

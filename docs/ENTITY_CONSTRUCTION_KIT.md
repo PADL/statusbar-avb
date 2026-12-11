@@ -83,7 +83,7 @@ part it wants. In the code:
 - The audio entity's tones are an instance. `AvbEntityAudioIO` binds
   `tone_<n>_frequency_hz` and `tone_<n>_gain_dbfs` for each of its first
   eight tones (`avb_entity_tone_controls.hpp`): with a model that has them
-  (`examples/audio-aaf.json`) a controller sets each tone's frequency and
+  (`examples/audio-tones-aaf.json`) a controller sets each tone's frequency and
   level while it plays, and with a model that has none every tone plays
   `tone.freq_hz` at `tone.amplitude`. See "Tone controls" in
   `examples/README.md`.

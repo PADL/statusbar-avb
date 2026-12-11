@@ -73,6 +73,9 @@ entity set audio-aaf > /dev/null
 calls > /dev/null
 expect_eq "run audio-aaf" "statusbar-avb-audio-io --config-load=$T/etc/audio-aaf.toml" "$(entity run)"
 entity list | grep -q "$T/etc/audio-aaf.toml" || fail "list does not show audio-aaf's configuration"
+entity set audio-tones-aaf > /dev/null
+calls > /dev/null
+expect_eq "run audio-tones-aaf" "statusbar-avb-audio-io --config-load=$T/etc/audio-tones-aaf.toml" "$(entity run)"
 
 # set none disables the node unit and stops it; run then exits successfully.
 running

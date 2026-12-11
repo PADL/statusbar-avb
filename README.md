@@ -85,8 +85,8 @@ data the package ships. Highlights:
 - **Choosing a node's entity**: `statusbar-avb-entity set <kind>` writes
   `ENTITY=<kind>` to `/etc/statusbar-avb/node.conf` and runs that kind
   under `statusbar-avb-node.service` with its own configuration file;
-  `list` shows the kinds (audio-io, audio-aaf, tone-generator,
-  am824-aaf-bridge).
+  `list` shows the kinds (audio-io, audio-aaf, audio-tones-aaf,
+  tone-generator, am824-aaf-bridge).
 - **ATDECC**: `statusbar-atdecc-ctl` (scriptable connect / clock-source /
   signal-selector / batch / supervise), `statusbar-acmp-controller` (one-shot
   connect), `statusbar-atdecc-controller` (interactive TUI),

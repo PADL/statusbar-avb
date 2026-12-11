@@ -7,10 +7,9 @@
 #
 # It is the audio entity (`statusbar-avb-audio-io`) with the model that has no
 # AM824 stream: an AAF and a CRF stream each way at 96 kHz, as a Milan device.
-# Its AAF output carries eight tones, one a channel, and the model gives each
-# a frequency control in hertz and a gain control in dBFS that a controller
-# sets while the tone plays: CONTROL 1 and 2 for tone 1, up to 15 and 16 for
-# tone 8 (CONTROL 0 is IDENTIFY). Each tone starts at 1 kHz and -20 dBFS.
+# Its AAF output carries a test tone on each of its eight channels. The
+# `audio-tones-aaf` kind is the same entity with a model that gives each tone
+# a frequency and a gain control.
 #
 # Every option below maps 1:1 to a `statusbar-avb-audio-io` command-line flag:
 # the CLI and this file share one config system. Run
@@ -29,6 +28,10 @@ descriptor-storage = "/usr/local/share/statusbar-avb/entity_audio_aaf.bin"
 # otherwise.
 [entity]
 milan = true
+
+# The test tone's frequency (Hz), the same on every channel.
+[tone]
+freq_hz = 440.0
 
 # The LED that shows the IDENTIFY control: while a controller has it on, the LED
 # blinks, and when it is off again the LED goes back to what it did (Milan v1.3

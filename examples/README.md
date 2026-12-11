@@ -35,7 +35,8 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 |------|-------|--------|
 | `bridge.json` | 1 AM824 in + 1 out | `AvbEntityAm824IO` |
 | `dual.json` | 2 in (AM824, AAF) + 3 out (AM824, AAF, CRF) | `AvbEntityAudioIO` |
-| `audio-aaf.json` | 2 in (AAF, CRF) + 2 out (AAF, CRF), 96 kHz: `dual.json` with no AM824 stream, one stream port each way, clock sources Internal and the CRF input; and for each of the eight tones of its AAF output a frequency and a gain CONTROL (below) | `AvbEntityAudioIO`, run with `--descriptor-storage` naming `entity_audio_aaf.bin`: the `audio-aaf` kind of `statusbar-avb-entity` |
+| `audio-aaf.json` | 2 in (AAF, CRF) + 2 out (AAF, CRF), 96 kHz: `dual.json` with no AM824 stream, one stream port each way, clock sources Internal and the CRF input. The model the Milan tests ran on | `AvbEntityAudioIO`, run with `--descriptor-storage` naming `entity_audio_aaf.bin`: the `audio-aaf` kind of `statusbar-avb-entity` |
+| `audio-tones-aaf.json` | `audio-aaf.json` with a frequency and a gain CONTROL for each of the eight tones of its AAF output (below), and its own model name; nothing else differs | `AvbEntityAudioIO` with `entity_audio_tones_aaf.bin`: the `audio-tones-aaf` kind |
 | `tone.json` | talker, 3 out (AM824, AAF, CRF) + a CRF clock input | `AvbEntityToneGenerator` (All) |
 | `tone-aaf.json` | talker, 1 out (AAF) + a CRF clock input | ToneGenerator (AafOnly) |
 | `tone-aaf-crf.json` | talker, 2 out (AAF, CRF) + a CRF clock input | ToneGenerator (AafCrf) |
@@ -47,7 +48,7 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 
 ## Tone controls
 
-`audio-aaf.json` gives the AUDIO_UNIT sixteen CONTROL descriptors after the
+`audio-tones-aaf.json` gives the AUDIO_UNIT sixteen CONTROL descriptors after the
 IDENTIFY control, two for each tone the entity plays on its output, tone *n*
 (1 to 8) being channel *n* of the AAF stream output:
 
@@ -87,6 +88,7 @@ These JSON files are the **single source of truth** for the shipped `.aem` blobs
 `statusbar/tools/CMakeLists.txt` generates the runtime `entity_*.bin` blobs from them at
 build time via `aemxml_tool.py json2bin` (`dual.json -> entity_audio.bin`,
 `audio-aaf.json -> entity_audio_aaf.bin`,
+`audio-tones-aaf.json -> entity_audio_tones_aaf.bin`,
 `tone.json -> entity_tone.bin`, `tone-aaf.json -> entity_tone_aaf.bin`,
 `tone-aaf-crf.json -> entity_tone_aaf_crf.bin`,
 `am824-aaf-bridge.json -> entity_am824_aaf_bridge.bin`,

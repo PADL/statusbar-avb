@@ -1,0 +1,563 @@
+{
+  "$schema": "../standards/ieee1722.1-schema/atdecc_aem.schema.json",
+  "entity": {
+    "vendor": "Statusbar",
+    "model": "Audio Tones AAF",
+    "name": "AVB Audio IO",
+    "firmware": "${version}",
+    "capabilities": [
+      "AEM_SUPPORTED",
+      "CLASS_A_SUPPORTED",
+      "GPTP_SUPPORTED"
+    ],
+    "talker": {
+      "capabilities": [
+        "IMPLEMENTED",
+        "AUDIO_SOURCE",
+        "MEDIA_CLOCK_SOURCE"
+      ],
+      "stream_sources": 2
+    },
+    "listener": {
+      "capabilities": [
+        "IMPLEMENTED",
+        "AUDIO_SINK",
+        "MEDIA_CLOCK_SINK"
+      ],
+      "stream_sinks": 2
+    },
+    "configurations": [
+      {
+        "name": "AudioIO",
+        "streams_in": [
+          {
+            "name": "StreamInputAAF",
+            "symbol": "aaf_in",
+            "format": {
+              "type": "AAF",
+              "rate": 96000,
+              "channels": 8,
+              "depth": 32
+            },
+            "formats": [
+              {
+                "type": "AAF",
+                "rate": 96000,
+                "channels": 8,
+                "depth": 32,
+                "up_to": true
+              }
+            ],
+            "flags": [
+              "CLASS_A"
+            ],
+            "buffer_length": 2126000,
+            "localized_description": {
+              "en": "StreamInputAAF"
+            }
+          },
+          {
+            "name": "StreamInputCRF",
+            "symbol": "crf_in",
+            "format": "0x041060010000BB80",
+            "flags": [
+              "CLASS_A"
+            ],
+            "buffer_length": 2126000,
+            "localized_description": {
+              "en": "StreamInputCRF"
+            }
+          }
+        ],
+        "streams_out": [
+          {
+            "name": "StreamOutputAAF",
+            "symbol": "aaf_out",
+            "format": {
+              "type": "AAF",
+              "rate": 96000,
+              "channels": 8,
+              "depth": 32
+            },
+            "flags": [
+              "CLASS_A"
+            ],
+            "localized_description": {
+              "en": "StreamOutputAAF"
+            }
+          },
+          {
+            "name": "StreamOutputCRF",
+            "symbol": "crf_out",
+            "format": "0x041060010000BB80",
+            "flags": [
+              "CLASS_A"
+            ],
+            "localized_description": {
+              "en": "StreamOutputCRF"
+            }
+          }
+        ],
+        "audio_units": [
+          {
+            "name": "AudioUnit",
+            "rates": [
+              96000
+            ],
+            "input_ports": [
+              {
+                "clusters": [
+                  {
+                    "name": "Input 1",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Input 2",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Input 3",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Input 4",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Input 5",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Input 6",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Input 7",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Input 8",
+                    "channels": 1
+                  }
+                ]
+              }
+            ],
+            "output_ports": [
+              {
+                "clusters": [
+                  {
+                    "name": "Output 1",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Output 2",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Output 3",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Output 4",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Output 5",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Output 6",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Output 7",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Output 8",
+                    "channels": 1
+                  }
+                ],
+                "maps": [
+                  {
+                    "stream": 0,
+                    "stream_ch": 0,
+                    "cluster": 0,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 1,
+                    "cluster": 1,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 2,
+                    "cluster": 2,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 3,
+                    "cluster": 3,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 4,
+                    "cluster": 4,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 5,
+                    "cluster": 5,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 6,
+                    "cluster": 6,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 0,
+                    "stream_ch": 7,
+                    "cluster": 7,
+                    "cluster_ch": 0
+                  }
+                ]
+              }
+            ],
+            "controls": [
+              {
+                "name": "Tone 1 Frequency",
+                "control_type": "FREQUENCY",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": 20.0,
+                    "max": 20000.0,
+                    "step": 1.0,
+                    "default": 1000.0,
+                    "unit": "FREQUENCY_HERTZ"
+                  }
+                ],
+                "symbol": "tone_1_frequency_hz"
+              },
+              {
+                "name": "Tone 1 Gain",
+                "control_type": "GAIN",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": -100.0,
+                    "max": 0.0,
+                    "step": 0.1,
+                    "default": -20.0,
+                    "unit": "LEVEL_DBFS"
+                  }
+                ],
+                "symbol": "tone_1_gain_dbfs"
+              },
+              {
+                "name": "Tone 2 Frequency",
+                "control_type": "FREQUENCY",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": 20.0,
+                    "max": 20000.0,
+                    "step": 1.0,
+                    "default": 1000.0,
+                    "unit": "FREQUENCY_HERTZ"
+                  }
+                ],
+                "symbol": "tone_2_frequency_hz"
+              },
+              {
+                "name": "Tone 2 Gain",
+                "control_type": "GAIN",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": -100.0,
+                    "max": 0.0,
+                    "step": 0.1,
+                    "default": -20.0,
+                    "unit": "LEVEL_DBFS"
+                  }
+                ],
+                "symbol": "tone_2_gain_dbfs"
+              },
+              {
+                "name": "Tone 3 Frequency",
+                "control_type": "FREQUENCY",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": 20.0,
+                    "max": 20000.0,
+                    "step": 1.0,
+                    "default": 1000.0,
+                    "unit": "FREQUENCY_HERTZ"
+                  }
+                ],
+                "symbol": "tone_3_frequency_hz"
+              },
+              {
+                "name": "Tone 3 Gain",
+                "control_type": "GAIN",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": -100.0,
+                    "max": 0.0,
+                    "step": 0.1,
+                    "default": -20.0,
+                    "unit": "LEVEL_DBFS"
+                  }
+                ],
+                "symbol": "tone_3_gain_dbfs"
+              },
+              {
+                "name": "Tone 4 Frequency",
+                "control_type": "FREQUENCY",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": 20.0,
+                    "max": 20000.0,
+                    "step": 1.0,
+                    "default": 1000.0,
+                    "unit": "FREQUENCY_HERTZ"
+                  }
+                ],
+                "symbol": "tone_4_frequency_hz"
+              },
+              {
+                "name": "Tone 4 Gain",
+                "control_type": "GAIN",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": -100.0,
+                    "max": 0.0,
+                    "step": 0.1,
+                    "default": -20.0,
+                    "unit": "LEVEL_DBFS"
+                  }
+                ],
+                "symbol": "tone_4_gain_dbfs"
+              },
+              {
+                "name": "Tone 5 Frequency",
+                "control_type": "FREQUENCY",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": 20.0,
+                    "max": 20000.0,
+                    "step": 1.0,
+                    "default": 1000.0,
+                    "unit": "FREQUENCY_HERTZ"
+                  }
+                ],
+                "symbol": "tone_5_frequency_hz"
+              },
+              {
+                "name": "Tone 5 Gain",
+                "control_type": "GAIN",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": -100.0,
+                    "max": 0.0,
+                    "step": 0.1,
+                    "default": -20.0,
+                    "unit": "LEVEL_DBFS"
+                  }
+                ],
+                "symbol": "tone_5_gain_dbfs"
+              },
+              {
+                "name": "Tone 6 Frequency",
+                "control_type": "FREQUENCY",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": 20.0,
+                    "max": 20000.0,
+                    "step": 1.0,
+                    "default": 1000.0,
+                    "unit": "FREQUENCY_HERTZ"
+                  }
+                ],
+                "symbol": "tone_6_frequency_hz"
+              },
+              {
+                "name": "Tone 6 Gain",
+                "control_type": "GAIN",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": -100.0,
+                    "max": 0.0,
+                    "step": 0.1,
+                    "default": -20.0,
+                    "unit": "LEVEL_DBFS"
+                  }
+                ],
+                "symbol": "tone_6_gain_dbfs"
+              },
+              {
+                "name": "Tone 7 Frequency",
+                "control_type": "FREQUENCY",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": 20.0,
+                    "max": 20000.0,
+                    "step": 1.0,
+                    "default": 1000.0,
+                    "unit": "FREQUENCY_HERTZ"
+                  }
+                ],
+                "symbol": "tone_7_frequency_hz"
+              },
+              {
+                "name": "Tone 7 Gain",
+                "control_type": "GAIN",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": -100.0,
+                    "max": 0.0,
+                    "step": 0.1,
+                    "default": -20.0,
+                    "unit": "LEVEL_DBFS"
+                  }
+                ],
+                "symbol": "tone_7_gain_dbfs"
+              },
+              {
+                "name": "Tone 8 Frequency",
+                "control_type": "FREQUENCY",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": 20.0,
+                    "max": 20000.0,
+                    "step": 1.0,
+                    "default": 1000.0,
+                    "unit": "FREQUENCY_HERTZ"
+                  }
+                ],
+                "symbol": "tone_8_frequency_hz"
+              },
+              {
+                "name": "Tone 8 Gain",
+                "control_type": "GAIN",
+                "value_type": "LINEAR_FLOAT",
+                "values": [
+                  {
+                    "min": -100.0,
+                    "max": 0.0,
+                    "step": 0.1,
+                    "default": -20.0,
+                    "unit": "LEVEL_DBFS"
+                  }
+                ],
+                "symbol": "tone_8_gain_dbfs"
+              }
+            ],
+            "localized_description": {
+              "en": "Audio"
+            }
+          }
+        ],
+        "jacks_in": [
+          {
+            "name": "JackInput",
+            "type": "DIGITAL"
+          }
+        ],
+        "jacks_out": [
+          {
+            "name": "JackOutput",
+            "type": "DIGITAL"
+          }
+        ],
+        "controls": [
+          {
+            "name": "Identify",
+            "control_type": "IDENTIFY",
+            "value_type": "LINEAR_UINT8",
+            "localized_description": {
+              "en-US": "Identify"
+            },
+            "values": [
+              {
+                "min": 0,
+                "max": 255,
+                "step": 255,
+                "default": 0,
+                "unit": "UNITLESS"
+              }
+            ],
+            "symbol": "identify"
+          }
+        ],
+        "avb_interfaces": [
+          {
+            "name": "eth0",
+            "flags": [
+              "GPTP_SUPPORTED",
+              "SRP_SUPPORTED"
+            ],
+            "localized_description": {
+              "en": "Ethernet"
+            }
+          }
+        ],
+        "clock_sources": [
+          {
+            "name": "Internal",
+            "type": "INTERNAL",
+            "location_type": 2,
+            "location_index": 0,
+            "localized_description": {
+              "en": "Internal"
+            }
+          },
+          {
+            "name": "CRFInput",
+            "type": "INPUT_STREAM",
+            "location_type": 5,
+            "location_index": 1,
+            "localized_description": {
+              "en": "CRF Input"
+            }
+          }
+        ],
+        "clock_domains": [
+          {
+            "name": "ClockDomain",
+            "source": 0,
+            "sources": [
+              0,
+              1
+            ],
+            "localized_description": {
+              "en": "Media Clock"
+            }
+          }
+        ],
+        "localized_description": {
+          "en": "Audio 96 kHz AAF"
+        }
+      }
+    ]
+  }
+}

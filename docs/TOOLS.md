@@ -474,8 +474,8 @@ The Debian runtime package (`statusbar-avb`) ships, beside the binaries above:
 | `/usr/local/bin/statusbar-avb-entity` | Lists the entity kinds and selects one: `list`, `show`, `set <kind>`, `set none`. |
 | `/etc/statusbar-avb/node.conf` | `ENTITY=<kind>`: the kind `statusbar-avb-node.service` runs. A dpkg conffile. |
 | `/usr/local/share/statusbar-avb/entities.list` | The selectable kinds: name, program, configuration file in `/etc/statusbar-avb/`, description. |
-| `/etc/statusbar-avb/entity.toml`, `/etc/statusbar-avb/audio-aaf.toml`, `/etc/statusbar-avb/tone-generator.toml`, `/etc/statusbar-avb/am824-aaf-bridge.toml` | The entities' configuration; dpkg conffiles, so site edits survive upgrades. Every key is the tool's flag of the same name. The shipped files hold generic defaults only (`interface = "eth0"`, the packaged model, the test tone); peers, keys and CPU pinning are left commented out. |
-| `/usr/local/share/statusbar-avb/entity_audio.bin`, `entity_tone.bin`, `entity_tone_aaf.bin`, `entity_tone_aaf_crf.bin`, `entity_am824_aaf_bridge.bin`, `entity_am824_aaf_bridge_mac.bin` | The packaged AEM models, compiled at build time from `examples/*.json` by `statusbar-aemxml json2bin`; the defaults of `--descriptor-storage` on the service entities and the bridge. The `_mac` blob is the bridge's Mac-compatible model, used only when its configuration names it. |
+| `/etc/statusbar-avb/entity.toml`, `/etc/statusbar-avb/audio-aaf.toml`, `/etc/statusbar-avb/audio-tones-aaf.toml`, `/etc/statusbar-avb/tone-generator.toml`, `/etc/statusbar-avb/am824-aaf-bridge.toml` | The entities' configuration; dpkg conffiles, so site edits survive upgrades. Every key is the tool's flag of the same name. The shipped files hold generic defaults only (`interface = "eth0"`, the packaged model, the test tone); peers, keys and CPU pinning are left commented out. |
+| `/usr/local/share/statusbar-avb/entity_audio.bin`, `entity_audio_aaf.bin`, `entity_audio_tones_aaf.bin`, `entity_tone.bin`, `entity_tone_aaf.bin`, `entity_tone_aaf_crf.bin`, `entity_am824_aaf_bridge.bin`, `entity_am824_aaf_bridge_mac.bin` | The packaged AEM models, compiled at build time from `examples/*.json` by `statusbar-aemxml json2bin`; the defaults of `--descriptor-storage` on the service entities and the bridge. The `_mac` blob is the bridge's Mac-compatible model, used only when its configuration names it. |
 | `/lib/udev/rules.d/60-statusbar-ptp.rules` | Makes `/dev/ptp*` world-readable so an unprivileged talker timestamps in the gPTP domain instead of falling back to the system clock. |
 | `/usr/lib/python3/dist-packages/aemxml/` | The Python AEM model package behind `statusbar-aemxml`. |
 
@@ -519,6 +519,7 @@ sudo statusbar-avb-entity set none        # no entity
 which would run a second entity on the same interface. Editing `node.conf` by
 hand and restarting `statusbar-avb-node.service` does the same. Each kind's
 settings stay in its own file (`entity.toml` for audio-io, `audio-aaf.toml` for audio-aaf, the same program as a
-Milan device with the model `entity_audio_aaf.bin`, `am824-aaf-bridge.toml` for the bridge, `tone-generator.toml`
+Milan device with the model `entity_audio_aaf.bin`, `audio-tones-aaf.toml` for audio-tones-aaf, that entity with
+the model `entity_audio_tones_aaf.bin`, whose tones have controls, `am824-aaf-bridge.toml` for the bridge, `tone-generator.toml`
 for the tone generator), so switching kinds keeps both. A new kind is one line
 in `entities.list` and its configuration file.
