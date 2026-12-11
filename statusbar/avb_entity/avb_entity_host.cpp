@@ -675,6 +675,7 @@ void AvbEntityHost::apply_supplied_instance(uint16_t const index, nanoavb::AvbIn
     auto const& state = source->gptp_state();
     if (state.clock_identity.is_set() && (rt.identity_valid || served_identity(index, rt))) {
         rt.clock_identity = state.clock_identity.to_eui64();  // the PTP Instance's: one clockIdentity for all of its ports
+        rt.port_number = state.port_number != 0 ? state.port_number : rt.port_number;  // its port on this link
     }
     if (state.instance_params.has_value()) {
         set_gptp_params(rt, *state.instance_params, state.domain_number);
@@ -979,9 +980,10 @@ void AvbEntityHost::follow_gptp_state(uint16_t const i, int64_t const now_ns, na
 
 void AvbEntityHost::follow_source_instance(nanoavb::GptpState const& state, nanoavb::GptpState const& before)
 {
-    // AVB_INTERFACE's clock_identity, gPTP params and domain_number are the PTP Instance's (IEEE 1722.1-2021 7.2.8).
-    bool const moved = state.clock_identity != before.clock_identity || state.instance_params != before.instance_params ||
-        state.domain_number != before.domain_number;
+    // AVB_INTERFACE's clock_identity, port_number, gPTP params and domain_number are the PTP Instance's
+    // (IEEE 1722.1-2021 Clause 7.2.8).
+    bool const moved = state.clock_identity != before.clock_identity || state.port_number != before.port_number ||
+        state.instance_params != before.instance_params || state.domain_number != before.domain_number;
     if (moved) {
         apply_interface_runtime();
     }
