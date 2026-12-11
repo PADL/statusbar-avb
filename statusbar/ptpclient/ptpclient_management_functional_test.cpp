@@ -1015,7 +1015,9 @@ TEST(ptp_management, a_restarted_ptp4l_keeps_nothing_of_the_old_instance)
     }
     auto& c = **client;
     c.handle(PARENT_RESPONSE, 0);  // the old instance: two ports, port 2 (enp8s0) MASTER
-    c.handle(response(management_id::default_data_set, default_data(BRIDGE.to_eui64(), 2)), 1);
+    auto two_ports = default_data(248, 254);
+    two_ports[3] = 2;  // numberPorts
+    c.handle(response(management_id::default_data_set, two_ports), 1);
     c.handle(response(management_id::port_properties_np, port_properties(2, "enp8s0")), 2);
     c.handle(port_in(PortState::master), 3);
     c.handle(held_subscription(6, true), 4);
