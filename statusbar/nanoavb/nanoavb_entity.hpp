@@ -369,9 +369,20 @@ class AemCommandHandler
         shared,
     };
     /// exclusive unless said otherwise. Under milan13 no ACQUIRE_ENTITY is
-    /// granted (Milan v1.3 5.4.2.1), so the mode has nothing to act on.
+    /// granted (Milan v1.3 5.4.2.1), so the mode has nothing to act on, unless
+    /// set_milan_acquire() has one granted: that one is always shared.
     void set_acquire_mode(AcquireMode const mode) noexcept { acquire_mode_ = mode; }
     [[nodiscard]] auto acquire_mode() const noexcept -> AcquireMode { return acquire_mode_; }
+
+    /// Under milan13: whether an ACQUIRE_ENTITY is granted. Milan v1.3 5.4.2.1: "The PAAD-AE shall
+    /// not reply SUCCESS to an ACQUIRE_ENTITY command. It should reply with the NOT_SUPPORTED error
+    /// code", its Note giving the reason: the one valid cause to keep other controllers' set requests
+    /// out is "a short sequence of atomic operations", which LOCK_ENTITY serves. That is the default.
+    /// @p granted is a departure from it, for a controller that will not use an entity it cannot
+    /// acquire: the acquisition is granted, kept and reported as AcquireMode::shared has it, whatever
+    /// the mode set, so it keeps no controller out, and LOCK_ENTITY stays the one exclusive access.
+    void set_milan_acquire(bool const granted) noexcept { milan_acquire_ = granted; }
+    [[nodiscard]] auto milan_acquire() const noexcept -> bool { return milan_acquire_; }
 
     /// The specification the entity answers to where IEEE 1722.1-2021 and
     /// Milan v1.3 differ. Under classic, 7.5.2 is read as written: every
@@ -918,11 +929,16 @@ class AemCommandHandler
     /// check_exclusive_access() for a command from @p controller_entity_id, AEM or MVU.
     [[nodiscard]] auto exclusive_access_status(Eui64 const& controller_entity_id) const noexcept -> std::optional<uint8_t>;
     /// Whether the acquisition in force shuts @p controller out: another controller's, under
-    /// AcquireMode::exclusive. Never under AcquireMode::shared.
+    /// AcquireMode::exclusive. Never under AcquireMode::shared, and never under milan13, where an
+    /// acquisition is shared when there is one at all (set_milan_acquire).
     [[nodiscard]] auto acquisition_shuts_out(Eui64 const& controller) const noexcept -> bool
     {
-        return acquire_mode_ == AcquireMode::exclusive && acquired_ && !(acquiring_controller_ == controller);
+        bool const exclusive = profile_ != Profile::milan13 && acquire_mode_ == AcquireMode::exclusive;
+        return exclusive && acquired_ && !(acquiring_controller_ == controller);
     }
+    /// Whether an ACQUIRE_ENTITY is one this entity grants at all: not under milan13 (Milan v1.3
+    /// 5.4.2.1) unless set_milan_acquire() says so.
+    [[nodiscard]] auto grants_acquisitions() const noexcept -> bool { return profile_ != Profile::milan13 || milan_acquire_; }
 
     /// Build a rejection response: the given status, echoing the command payload so
     /// the controller can match the response. Applies no mutation.
@@ -1706,6 +1722,7 @@ class AemCommandHandler
     // the standards refuse it like any other SET_CONTROL).
     bool identify_bypasses_exclusive_access_ = false;
     AcquireMode acquire_mode_{AcquireMode::exclusive};
+    bool milan_acquire_{false};
 
     // Which specification settles the points where 1722.1 and Milan differ.
     Profile profile_ = Profile::classic;

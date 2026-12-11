@@ -338,10 +338,17 @@ void AvbEntityKit::apply_profile()
     install_milan_info();
     apply_acmp_profile(milan);
     apply_srp_profile(milan);
+    apply_acquire_mode();
+}
+
+void AvbEntityKit::apply_acquire_mode()
+{
     // An acquisition shuts the other controllers out unless the configuration says it is shared.
     host_.components().aem_handler.set_acquire_mode(
         config_.acquire_shared ? nanoavb::AemCommandHandler::AcquireMode::shared
                                : nanoavb::AemCommandHandler::AcquireMode::exclusive);
+    // The Milan profile grants none (Milan v1.3 5.4.2.1); its variant "milan13-acquire" a shared one.
+    host_.components().aem_handler.set_milan_acquire(milan_grants_acquire(config_));
 }
 
 void AvbEntityKit::apply_acmp_profile(bool const milan)

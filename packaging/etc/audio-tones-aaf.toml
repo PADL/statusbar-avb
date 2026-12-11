@@ -30,6 +30,14 @@ descriptor-storage = "/usr/local/share/statusbar-avb/entity_audio_tones_aaf.bin"
 [entity]
 milan = true
 
+# A controller that will not use an entity it cannot acquire is refused by a
+# Milan device: Milan v1.3 5.4.2.1 has ACQUIRE_ENTITY never answered SUCCESS.
+# The profile below is the Milan one with that answer changed: the acquisition
+# is granted and keeps no other controller out. Uncomment for such a
+# controller; the entity is then not a compliant Milan device in that answer.
+# [atdecc]
+# profile = "milan13-acquire"
+
 # The LED that shows the IDENTIFY control: while a controller has it on, the LED
 # blinks, and when it is off again the LED goes back to what it did (Milan v1.3
 # 5.3.12). A directory of the kernel's LED class; this one is the Raspberry Pi

@@ -99,7 +99,9 @@ IEEE 1722.1-2021 and Milan v1.3 disagree in a few places, so the entity kit
 answers to one of them at a time: `atdecc.profile = "classic"` (1722.1 as
 written) or `"milan13"`. Left empty, the default, the model decides: a Milan
 model (`entity.milan = true`) answers to Milan v1.3, any other to 1722.1 as
-written; an explicit value wins either way. The AEM handler
+written; an explicit value wins either way. A third value, `"milan13-acquire"`,
+is `"milan13"` in every row of the table but the first: it grants an
+ACQUIRE_ENTITY (see "The variant that grants an acquisition" below). The AEM handler
 (`AemCommandHandler::set_profile`), the MSRP handler and connection
 management take the choice from the kit (`AvbEntityKit::milan_profile`).
 Everything not listed here is the same under both.
@@ -1184,6 +1186,31 @@ shuts nobody out with it:
 | a SET from another controller | ENTITY_ACQUIRED | answered as the acquirer's is |
 | LOCK_ENTITY from another controller | ENTITY_ACQUIRED | SUCCESS: the lock is then the exclusive access, the acquirer shut out with the rest |
 | under the Milan profile | NOT_SUPPORTED to every ACQUIRE_ENTITY | the same: the key has nothing to act on |
+
+#### The variant that grants an acquisition
+
+Milan v1.3 5.4.2.1: "The PAAD-AE shall not reply SUCCESS to an ACQUIRE_ENTITY
+command. It should reply with the NOT_SUPPORTED error code." Its Note gives
+the reason: the one valid cause to keep other controllers' set requests out
+is "a short sequence of atomic operations", and LOCK_ENTITY serves that.
+
+Some controllers will not use an entity they cannot acquire. For those,
+`atdecc.profile = "milan13-acquire"` is the Milan profile with that one
+answer changed (`AemCommandHandler::set_milan_acquire`):
+
+| | `"milan13"` | `"milan13-acquire"` |
+|---|---|---|
+| ACQUIRE_ENTITY of a free entity | NOT_SUPPORTED | SUCCESS |
+| ACQUIRE_ENTITY by a second controller | NOT_SUPPORTED | as under classic: the CONTROLLER_AVAILABLE handshake, then ENTITY_ACQUIRED or the entity |
+| a SET from another controller | answered | answered: the acquisition is a shared one, whatever `acquire_shared` says |
+| LOCK_ENTITY | the one exclusive access | the same, and it shuts the acquirer out with the rest |
+| everything else | Milan v1.3 | Milan v1.3 |
+
+It is a departure from a "shall not", so an entity under it is not a
+compliant Milan PAAD-AE in that answer. What 5.4.2.1 is there to prevent, a
+controller kept out by another's acquisition, does not happen under it. A
+Milan model with no profile named is plain `"milan13"`: the variant is never
+chosen for an entity, only named.
 
 ### The gPTP grandmaster: the one ptp4l follows
 

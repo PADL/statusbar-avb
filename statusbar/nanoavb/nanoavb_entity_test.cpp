@@ -928,6 +928,18 @@ struct AcquiredHandler
             command(AEM_COMMAND_ACQUIRE_ENTITY, owner, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0)).status, AEM_STATUS_SUCCESS);
     }
 
+    /// Under milan13 with an acquisition granted (set_milan_acquire), acquired by `owner`.
+    struct MilanGranted
+    {};
+    AcquiredHandler(MilanGranted, AemCommandHandler::AcquireMode const mode)
+    {
+        handler.set_profile(AemCommandHandler::Profile::milan13);
+        handler.set_milan_acquire(true);
+        handler.set_acquire_mode(mode);
+        EXPECT_EQ(
+            command(AEM_COMMAND_ACQUIRE_ENTITY, owner, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0)).status, AEM_STATUS_SUCCESS);
+    }
+
     auto command(uint16_t const type, statusbar::ieee::Eui64 const& controller, std::span<uint8_t const> const body)
         -> TestCommandResult
     {
@@ -1023,6 +1035,62 @@ TEST(nanoavb_entity_acquire, a_shared_acquisition_is_still_an_acquisition_to_who
     auto const release_by_owner =
         shared.command(AEM_COMMAND_ACQUIRE_ENTITY, shared.owner, exclusive_access_body(0x80000000U, DESCRIPTOR_ENTITY, 0));
     EXPECT_EQ(release_by_owner.status, AEM_STATUS_SUCCESS);
+}
+
+// Milan v1.3 5.4.2.1: "The PAAD-AE shall not reply SUCCESS to an ACQUIRE_ENTITY command. It should reply
+// with the NOT_SUPPORTED error code." milan13 as it stands, whatever acquire mode is set.
+TEST(nanoavb_entity_acquire, under_milan13_no_acquisition_is_granted_whatever_the_mode)
+{
+    for (auto const mode : {AemCommandHandler::AcquireMode::exclusive, AemCommandHandler::AcquireMode::shared}) {
+        EntityModel model{create_test_model()};
+        AemCommandHandler handler{model};
+        handler.set_profile(AemCommandHandler::Profile::milan13);
+        handler.set_acquire_mode(mode);
+        EXPECT_FALSE(handler.milan_acquire());
+        auto header = create_aem_header(AEM_COMMAND_ACQUIRE_ENTITY);
+        auto const asked = make_test_result(handler, header, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0));
+        EXPECT_EQ(asked.status, AEM_STATUS_NOT_SUPPORTED);
+        EXPECT_FALSE(handler.is_acquired());
+    }
+}
+
+// The departure from 5.4.2.1 an entity can be told to make (set_milan_acquire): the acquisition is granted,
+// and keeps no controller out, whichever acquire mode is set. The reason 5.4.2.1 gives for refusing stands:
+// LOCK_ENTITY is the one exclusive access, and it shuts the acquirer out with the rest.
+TEST(nanoavb_entity_acquire, under_milan13_a_granted_acquisition_keeps_no_controller_out_whatever_the_mode)
+{
+    for (auto const mode : {AemCommandHandler::AcquireMode::exclusive, AemCommandHandler::AcquireMode::shared}) {
+        AcquiredHandler milan{AcquiredHandler::MilanGranted{}, mode};
+        EXPECT_TRUE(milan.handler.is_acquired());
+        EXPECT_TRUE(milan.handler.acquiring_controller() == milan.owner);
+        EXPECT_TRUE(milan.sets_from(milan.other) == milan.sets_from(milan.owner));
+        for (uint8_t const status : milan.sets_from(milan.other)) {
+            EXPECT_NE(status, AEM_STATUS_ENTITY_ACQUIRED);
+        }
+        // Still an acquisition to whoever asks for one, and the owner's to release.
+        auto const contender =
+            milan.command(AEM_COMMAND_ACQUIRE_ENTITY, milan.other, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0));
+        EXPECT_EQ(contender.status, AEM_STATUS_ENTITY_ACQUIRED);
+        auto const locked = milan.command(AEM_COMMAND_LOCK_ENTITY, milan.other, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0));
+        EXPECT_EQ(locked.status, AEM_STATUS_SUCCESS);
+        for (uint8_t const status : milan.sets_from(milan.owner)) {
+            EXPECT_EQ(status, AEM_STATUS_ENTITY_LOCKED);
+        }
+        auto const released =
+            milan.command(AEM_COMMAND_ACQUIRE_ENTITY, milan.owner, exclusive_access_body(0x80000000U, DESCRIPTOR_ENTITY, 0));
+        EXPECT_EQ(released.status, AEM_STATUS_SUCCESS);
+        EXPECT_FALSE(milan.handler.is_acquired());
+    }
+}
+
+// set_milan_acquire() is of milan13 alone: under classic the acquire mode decides, as before.
+TEST(nanoavb_entity_acquire, granting_milan_acquisitions_changes_nothing_under_classic)
+{
+    AcquiredHandler exclusive{AemCommandHandler::AcquireMode::exclusive};
+    exclusive.handler.set_milan_acquire(true);
+    for (uint8_t const status : exclusive.sets_from(exclusive.other)) {
+        EXPECT_EQ(status, AEM_STATUS_ENTITY_ACQUIRED);
+    }
 }
 
 // Milan v1.3 5.4.2.2, LOCK_ENTITY: as IEEE 1722.1-2021 7.4.2.

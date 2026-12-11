@@ -2358,8 +2358,9 @@ auto AemCommandHandler::handle_acquire_entity(
     // descriptor types; one that does not answers NOT_SUPPORTED. This entity is
     // acquired whole or not at all, release included. Under Milan v1.3 it is
     // not acquired at all: 5.4.2.1 has a Milan entity answer NOT_SUPPORTED to
-    // every ACQUIRE_ENTITY, the lock being the one exclusive access it grants.
-    if (profile_ == Profile::milan13 || cmd.descriptor_type.get() != DESCRIPTOR_ENTITY) {
+    // every ACQUIRE_ENTITY, the lock being the one exclusive access it grants
+    // (grants_acquisitions(): unless the entity was told to grant a shared one).
+    if (!grants_acquisitions() || cmd.descriptor_type.get() != DESCRIPTOR_ENTITY) {
         return build_acquire_response(
             {.status = AEM_STATUS_NOT_SUPPORTED,
              .flags = cmd.flags,

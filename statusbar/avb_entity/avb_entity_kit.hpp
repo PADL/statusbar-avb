@@ -757,6 +757,9 @@ class AvbEntityKit
     /// Milan v1.3's (NanoAvbComponents::use_milan_acmp), with the transmit
     /// gate to match.
     void apply_acmp_profile(bool milan);
+    /// What an ACQUIRE_ENTITY gets: exclusive or shared (config acquire_shared), and under the Milan
+    /// profile none at all unless the profile is its variant that grants one (milan_grants_acquire).
+    void apply_acquire_mode();
     void apply_srp_profile(bool milan);
     /// Each stream output's stream id and static destination address into ACMP's picture.
     void seed_talker_streams();
