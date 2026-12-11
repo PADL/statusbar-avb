@@ -124,6 +124,12 @@ void set_clock_quality(
         std::ranges::any_of(state.port_states, [](std::optional<PortState> const& s) { return s == PortState::master; });
 }
 
+/// The portNumber of the port @p state follows, as PORT_PROPERTIES_NP names it; 0 while none is named.
+[[nodiscard]] auto followed_port_number(PtpManagementState const& state) noexcept -> uint16_t
+{
+    return state.port.has_value() ? state.port->port_number.get() : uint16_t{0};
+}
+
 }  // namespace
 
 auto ptp4l_has_grandmaster(PtpManagementState const& state) noexcept -> bool
@@ -154,13 +160,16 @@ auto ptp4l_report_settled(PtpManagementState const& state) noexcept -> bool
 
 auto gptp_state_for_ptp4l(PtpManagementState const& state, uint8_t const domain) -> nanoavb::GptpState
 {
-    // ptp4l's clockIdentity is this system's on every port (DEFAULT_DATA_SET), not the AVB NIC's.
+    // ptp4l's clockIdentity is this system's on every port (DEFAULT_DATA_SET), not the AVB NIC's; the port is the followed one.
     auto const clock = state.default_data_set ? gptp::ClockIdentity{state.default_data_set->clock_identity} : gptp::ClockIdentity{};
     // A client told to follow a port names nothing until ptp4l names that port; one told none follows any port.
     bool const port_unnamed = state.follows_port && !state.port.has_value();
     if (port_unnamed || !ptp4l_names_grandmaster(state)) {
         return nanoavb::GptpState{
-            .domain_number = domain, .clock_identity = clock, .instance_params = instance_params_for_ptp4l(state)};
+            .domain_number = domain,
+            .clock_identity = clock,
+            .port_number = followed_port_number(state),
+            .instance_params = instance_params_for_ptp4l(state)};
     }
     auto const grandmaster = state.grandmaster.value_or(ieee::Eui64{});  // named: ptp4l_names_grandmaster
     return nanoavb::GptpState{
@@ -169,6 +178,7 @@ auto gptp_state_for_ptp4l(PtpManagementState const& state, uint8_t const domain)
         .domain_number = domain,
         .path_trace = path_trace_from_grandmaster(grandmaster, clock, state),
         .clock_identity = clock,
+        .port_number = followed_port_number(state),
         .instance_params = instance_params_for_ptp4l(state)};
 }
 
