@@ -635,33 +635,27 @@ namespace {
 
 }  // namespace
 
-auto ListenerStreams::find_slot_for_frame(std::span<uint8_t const> frame) -> ListenerStreamSlot*
+auto ListenerStreams::offer_to_inputs_of_kind(
+    StreamKind const kind, std::span<uint8_t const> const frame, avtp::Nanoseconds const now) -> ListenerStreamSlot*
 {
-    // Find the slot this frame belongs to: the frame's stream_id must match
-    // the stream connected to that input (the promiscuous socket also sees
-    // our own TX and any other stream on the segment). An input of the
-    // subtype's kind comes first. With none, an input of another kind that
-    // has the stream takes the frame, and refuses it (receive_frame): it is
-    // an AVTPDU of that input's stream, and not of its format.
-    auto const subtype_kind = kind_of_subtype(frame[0]);
-    if (subtype_kind == StreamKind::other) {
-        return nullptr;
-    }
-    // The slot in hand is tested as it is: looking it up again by its index
-    // would walk the slots a second time for each one, and a frame for no
-    // slot - our own transmit, another stream on the segment - pays the whole
-    // walk on every frame.
+    // An input has the frame when the frame's stream_id is the stream connected to it (the promiscuous
+    // socket also sees our own TX and any other stream on the segment). A controller may give one stream
+    // to several inputs, so the walk does not end at the first. Each slot is tested as it is in hand:
+    // a frame for no slot - our own transmit, another stream on the segment - pays one walk and no more.
     ListenerStreamSlot* of_another_kind = nullptr;
+    bool taken = false;
     for (auto& s : slots_) {
         if (!slot_receives(s, frame)) {
             continue;
         }
-        if (s.spec.format.kind == subtype_kind) {
-            return &s;
+        if (s.spec.format.kind == kind) {
+            offer_frame(s, frame, now);
+            taken = true;
+        } else if (of_another_kind == nullptr) {
+            of_another_kind = &s;
         }
-        of_another_kind = of_another_kind != nullptr ? of_another_kind : &s;
     }
-    return of_another_kind;
+    return taken ? nullptr : of_another_kind;
 }
 
 namespace {
@@ -937,19 +931,29 @@ void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t
 
 void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, avtp::Nanoseconds const now)
 {
-    ListenerStreamSlot* const slot = frame.empty() ? nullptr : find_slot_for_frame(frame);
-    if (slot == nullptr) {
+    auto const kind = frame.empty() ? StreamKind::other : kind_of_subtype(frame[0]);
+    if (kind == StreamKind::other) {
         return;
     }
-    if (stream_stopped(slot->spec.index)) {
-        tally_discarded_stream_input_packet(slot->counters);  // Milan v1.3 5.3.8.7
+    // Each input of the subtype's kind that has the stream takes the frame. With none, an input of another
+    // kind that has the stream takes it, and refuses it (receive_frame): it is an AVTPDU of that input's
+    // stream, and not of its format.
+    if (ListenerStreamSlot* const of_another_kind = offer_to_inputs_of_kind(kind, frame, now); of_another_kind != nullptr) {
+        offer_frame(*of_another_kind, frame, now);
+    }
+}
+
+void ListenerStreams::offer_frame(ListenerStreamSlot& slot, std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
+{
+    if (stream_stopped(slot.spec.index)) {
+        tally_discarded_stream_input_packet(slot.counters);  // Milan v1.3 5.3.8.7
         return;
     }
     // The frame's timestamps are on its own AVB interface's gPTP time, and so is everything they are
     // read against: the "now" a 32-bit avtp_timestamp is widened around, the LATE and EARLY bounds, and
     // the receive time its own consumers are handed. Two networks' grandmasters stand any distance apart,
     // and each interface's time is the stream timeline's plus its offset, interface 0's included.
-    receive_frame(*slot, frame, now + time_offset_of(*slot));
+    receive_frame(slot, frame, now + time_offset_of(slot));
 }
 
 auto ListenerStreams::time_offset_of(ListenerStreamSlot const& slot) noexcept -> avtp::Nanoseconds
@@ -1364,7 +1368,7 @@ void ListenerStreams::update_stream_input_counters(
 void ListenerStreams::tally_rejected_pdu(
     ListenerStreamSlot& slot, std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
 {
-    // find_slot_for_frame() has matched the stream_id of a stream's subtype, so the frame holds the header's
+    // slot_receives() has matched the stream_id of a stream's subtype, so the frame holds the header's
     // first twelve octets; the version says whether sequence_num and mr are where version 0 has them.
     auto const seq = avtp::avtp_get_sequence_num(frame);
     auto const mr = avtp::avtp_get_mr(frame);

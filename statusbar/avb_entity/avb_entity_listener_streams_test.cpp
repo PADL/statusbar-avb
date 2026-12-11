@@ -2257,6 +2257,76 @@ TEST(listener_format, an_avtpdu_goes_to_the_input_of_its_own_kind_when_two_input
     EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
 }
 
+// A controller may connect one stream to several inputs of one kind. Each of them is handed the stream's
+// AVTPDUs and follows the sequence for itself; an input of another kind that has the stream is handed none.
+TEST(listener_format, each_input_of_an_avtpdus_kind_that_has_its_stream_is_handed_it)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    StreamSpec crf{};
+    crf.index = 1;
+    crf.format_word = CRF_MILAN_48K;
+    crf.format = decode_stream_format(CRF_MILAN_48K);
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf).has_value());
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(2)).has_value());
+    std::array<HeardChannels, 3> heard{};
+    for (uint16_t const input : {uint16_t{0}, uint16_t{1}, uint16_t{2}}) {
+        ls.on_listener_connected(input, STREAM_1, GROUP, sm::TimePoint{});
+        ls.set_consume(input, heard.at(input).consumer());
+    }
+
+    for (uint8_t const seq : {uint8_t{7}, uint8_t{8}, uint8_t{9}}) {
+        auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+        frame[2] = seq;
+        ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    }
+    for (uint16_t const input : {uint16_t{0}, uint16_t{2}}) {
+        EXPECT_EQ(heard.at(input).total(), 3 * 8);
+        EXPECT_EQ(ls.slot_for(input)->rx_packets.load(), uint64_t{3});
+        EXPECT_EQ(ls.slot_for(input)->counters.frames_rx.load(), 3U);
+        EXPECT_EQ(ls.slot_for(input)->counters.seq_num_mismatch.load(), 0U);
+        EXPECT_EQ(ls.slot_for(input)->counters.unsupported_format.load(), 0U);
+    }
+    EXPECT_EQ(heard.at(1).total(), 0);
+    EXPECT_EQ(ls.slot_for(1)->counters.frames_rx.load(), 0U);
+    EXPECT_EQ(ls.slot_for(1)->rx_bad.load(), uint64_t{0});
+}
+
+// Each input that has the stream treats its AVTPDUs by its own state: one stopped, or set to another
+// format, discards or refuses them while the other goes on taking them.
+TEST(listener_format, two_inputs_of_one_stream_each_take_or_refuse_its_avtpdus_for_themselves)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(1)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(1, STREAM_1, GROUP, sm::TimePoint{});
+    auto const& taking = *ls.slot_for(0);
+    auto const& other = *ls.slot_for(1);
+
+    // Stopped (Milan v1.3 5.3.8.7): counted as received and left unread.
+    ls.set_stream_stopped(1, true);
+    ls.on_stream_rx_frame(aaf_frame_of_word(AAF_96K_INT32_8CH), FORMAT_NOW);
+    EXPECT_EQ(taking.rx_packets.load(), uint64_t{1});
+    EXPECT_EQ(other.rx_packets.load(), uint64_t{0});
+    EXPECT_EQ(other.counters.frames_rx.load(), 1U);
+    EXPECT_EQ(other.counters.unsupported_format.load(), 0U);
+
+    // Started again and set to two channels: the eight channel AVTPDU is not of its format.
+    ls.set_stream_stopped(1, false);
+    EXPECT_TRUE(ls.set_stream_format(1, aaf_96k_of(2)));
+    ls.on_stream_rx_frame(aaf_frame_of_word(AAF_96K_INT32_8CH), FORMAT_NOW);
+    EXPECT_EQ(taking.rx_packets.load(), uint64_t{2});
+    EXPECT_EQ(taking.counters.unsupported_format.load(), 0U);
+    EXPECT_EQ(other.rx_packets.load(), uint64_t{0});
+    EXPECT_EQ(other.counters.frames_rx.load(), 2U);
+    EXPECT_EQ(other.counters.unsupported_format.load(), 1U);
+}
+
 TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_is_discarded)
 {
     // Milan v1.3 4.4.2.2: "A Listener PAAD shall discard the incoming AVTPDUs
