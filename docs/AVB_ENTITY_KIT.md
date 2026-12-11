@@ -518,9 +518,13 @@ Clauses 8.5.2.2, 10.2.4.22), so a stack over several NICs names the one it
 derived from its first, and the AVB_INTERFACE descriptor's clock_identity
 reports it, with or without a readable NIC MAC (without one, the descriptor
 keeps the MAC it serves) (`gptp_state_for_ptp4l` gives ptp4l's DEFAULT_DATA_SET
-clockIdentity). A stack may also name the instance's params
-(`instance_params`): AVB_INTERFACE's priority1, clockQuality, priority2 and
-message intervals then report them with the state's domain (IEEE 1722.1-2021
+clockIdentity). With it the stack names that instance's port on the
+interface's link (`port_number`, IEEE 1588-2019 Clause 7.5.2.3), which the
+descriptor's port_number reports (`gptp_state_for_ptp4l` gives the followed
+port's, as PORT_PROPERTIES_NP names it: port 2 of a ptp4l whose second port is
+the AVB one); 0 leaves the descriptor's own. A stack may also name the
+instance's params (`instance_params`): AVB_INTERFACE's priority1, clockQuality,
+priority2 and message intervals then report them with the state's domain (IEEE 1722.1-2021
 Clause 7.2.8), and without them the model's or the descriptor handler's stand.
 `gptp_state_for_ptp4l` gives DEFAULT_DATA_SET's priorities and clockQuality,
 read when ptp4l is found (a priority changes with a restart of ptp4l, which

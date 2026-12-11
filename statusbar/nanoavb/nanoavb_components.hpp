@@ -400,6 +400,9 @@ struct GptpState
     /// This system's PTP Instance, thisClock (IEEE 802.1AS-2020 Clause 10.2.4.22): one clockIdentity for all of its
     /// ports, reported as AVB_INTERFACE's clock_identity. Unset: the interface's own stands for it.
     gptp::ClockIdentity clock_identity{};
+    /// That PTP Instance's port on this interface's link, its portIdentity.portNumber (IEEE 1588-2019 Clause 7.5.2.3),
+    /// reported as AVB_INTERFACE's port_number with clock_identity. 0: the interface's own stands.
+    uint16_t port_number{0};
     /// That PTP Instance's params, reported in AVB_INTERFACE with domain_number. Unset: the descriptor's stand.
     std::optional<PtpInstanceParams> instance_params{};
 
