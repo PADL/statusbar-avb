@@ -305,6 +305,27 @@ class AvbEntityAudioIO
     void rx_to_reactor(net::MessageReactor& reactor) { kit_.rx_to_reactor(reactor); }
 
   private:
+    /// What one wake of the media timer settles for the inter-site tunnel before its packets: the TAI
+    /// playout time of the wake (0 while there is none) and whether the tunnel's source sends silence.
+    struct TunnelWake
+    {
+        int64_t now_tai_ns;
+        bool emit_silence;
+    };
+    /// The tunnel's work once per wake: the punch service, the egress drain and its playout time.
+    [[nodiscard]] auto tunnel_wake(uint64_t base_now_ns) -> TunnelWake;
+    /// Packet @p p of the wake at @p base_now_ns: its audio made, given to the tunnel and transmitted.
+    void process_packet(uint64_t base_now_ns, size_t p, TunnelWake const& tunnel, realtime::MonotonicRawClock::time_point raw_now);
+    /// The media clock told the packet's wake @p wake_ns: how many samples the packet has, and which.
+    [[nodiscard]] auto advance_media_clock(uint64_t wake_ns) -> ptpclient::MediaClockGenerator::Emit;
+    /// @p samples frames of the tones, filtered, into audio_buffer_.
+    void generate_audio(size_t samples);
+    /// Packet @p p's slot on the tunnel's TAI timeline: the egress fills audio_buffer_, the source sends.
+    void tunnel_packet(TunnelWake const& tunnel, size_t p, size_t samples);
+    /// The packet's audio to the audio callback and to each talker stream that is due.
+    void emit_packet(
+        ptpclient::MediaClockGenerator::Emit const& tick, size_t samples, realtime::MonotonicRawClock::time_point raw_now);
+
     /// Periodically (re)estimate the GPS frequency ratio r = switch/GPS by
     /// sampling CLOCK_REALTIME (GPS, via chrony) against the gPTP media time, and
     /// feed it to the deterministic media-clock generator. Runs on the media

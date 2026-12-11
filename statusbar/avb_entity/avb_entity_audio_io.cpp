@@ -349,11 +349,17 @@ void AvbEntityAudioIO::print_state() const
 // Audio processing
 //
 
+namespace {
+
+/// One packet's worth of gPTP time: 12 samples @ 96 kHz = 125 us.
+constexpr uint64_t PACKET_INTERVAL_NS =
+    (static_cast<uint64_t>(AvbEntityAudioIO::SAMPLES_PER_PACKET) * 1'000'000'000ULL) / AvbEntityAudioIO::SAMPLE_RATE;
+
+}  // namespace
+
 void AvbEntityAudioIO::process_audio(TimePoint time, realtime::MonotonicRawClock::time_point const raw_now)
-{  // NOLINT(statusbar-block-statements) the start sequence, one step after another; pre-dates the gate
+{
     auto const base_now_ns = static_cast<uint64_t>(time.time_since_epoch().count());
-    // One packet's worth of gPTP time: 12 samples @ 96 kHz = 125 us.
-    constexpr uint64_t PACKET_INTERVAL_NS = (static_cast<uint64_t>(SAMPLES_PER_PACKET) * 1'000'000'000ULL) / SAMPLE_RATE;
 
     // Emit config_.packets_per_wake packets per stream this wake. Each packet
     // carries a fresh SAMPLES_PER_PACKET block (oscillators advance) and an
@@ -369,7 +375,14 @@ void AvbEntityAudioIO::process_audio(TimePoint time, realtime::MonotonicRawClock
     // The system clock is judged either way: the tunnel's timestamps are made
     // from it even when the media clock does not follow it.
     update_gps_ratio(base_now_ns);
+    auto const tunnel = tunnel_wake(base_now_ns);
+    for (size_t p = 0; p < config_.packets_per_wake; ++p) {
+        process_packet(base_now_ns, p, tunnel, raw_now);
+    }
+}
 
+auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns) -> TunnelWake
+{
     // Inter-site rendezvous punch-retry (media-thread half): install a freshly
     // hole-punched socket staged by the worker and watchdog the RX. Runs before
     // the drain so a just-installed socket is drained this same wake.
@@ -399,78 +412,93 @@ void AvbEntityAudioIO::process_audio(TimePoint time, realtime::MonotonicRawClock
     // tunnel TX alive only while no real AVTP audio flows -- the moment real
     // audio arrives on the reactor thread, this media thread must stand down.
     // See EntityUdptunBridge::should_emit_silence for the full contract.
-    bool const udptun_emit_silence = udptun_->should_emit_silence(udptun_now_tai_ns);
+    return TunnelWake{.now_tai_ns = udptun_now_tai_ns, .emit_silence = udptun_->should_emit_silence(udptun_now_tai_ns)};
+}
 
-    for (size_t p = 0; p < config_.packets_per_wake;
-         ++p) {  // NOLINT(statusbar-block-statements) the media tick, pre-dates the gate
-        uint64_t const wake_ns = base_now_ns + (static_cast<uint64_t>(p) * PACKET_INTERVAL_NS);
-        // Publish the gPTP media time so the RX thread can judge LATE/EARLY_TIMESTAMP
-        // against gPTP (the reactor's own clock is monotonic, not gPTP).
-        last_gptp_ns_.store(static_cast<int64_t>(wake_ns), std::memory_order_relaxed);
-
-        // Deterministic, GPS-rate-pinned media clock: how many samples to emit
-        // this tick (nominal +/- 1, paced to GPS) and the jitter-free presentation
-        // timestamp of the packet's first sample. The wake time only paces the
-        // count; the timestamp does NOT carry its jitter.
-        // Rate source per the active CLOCK_DOMAIN selection (kit phase 3c):
-        // the CRF-input clock source slaves the media clock to the recovered
-        // remote rate (nominal 1.0 until the recovery locks); otherwise the
-        // GPS-pinned tracker (or 1.0 when locked to gPTP) as before.
-        double const r = kit_.media_rate(rate_tracker_.r());
-        auto const tick = media_clock_.advance(wake_ns, r, static_cast<uint32_t>(SAMPLES_PER_PACKET));
-        auto const samples = static_cast<size_t>(tick.samples);
-        if (samples == 0) {
-            continue;
-        }
-
-        // Source: generate the per-channel sine into the interleaved buffer.
-        for (size_t i = 0; i < samples; ++i) {
-            for (size_t ch = 0; ch < channels_; ++ch) {
-                audio_buffer_[(i * channels_) + ch] = oscillators_[ch](0.0F);
-            }
-        }
-        // Per-channel biquad filters (interleaved layout).
-        for (size_t i = 0; i < samples; ++i) {
-            for (size_t ch = 0; ch < channels_; ++ch) {
-                audio_buffer_[(i * channels_) + ch] = biquads_[ch](audio_buffer_[(i * channels_) + ch]);
-            }
-        }
-
-        // Inter-site tunnel, this packet's slot on the TAI timeline (now + p*125us).
-        // Egress: replace the oscillator content with the de-tunneled audio for
-        // this presentation time (the talkers below then emit the received stream
-        // instead of the test tone). Source: the TAI-paced test sweep or the
-        // silence filler -- the pacing/gating lives in the bridge (phase C).
-        int64_t const udptun_pkt_tai =
-            (udptun_now_tai_ns != 0) ? udptun_now_tai_ns + (static_cast<int64_t>(p) * static_cast<int64_t>(PACKET_INTERVAL_NS)) : 0;
-        if (udptun_->egress_active() && udptun_pkt_tai != 0) {
-            udptun_->egress_fill(udptun_pkt_tai, samples);
-        }
-        udptun_->source_tick(udptun_pkt_tai, samples, udptun_emit_silence);
-
-        if (audio_callback_) {
-            audio_callback_(std::span{audio_buffer_}.first(samples * channels_), samples);
-        }
-
-        // Transmit both formats from the same audio with the deterministic
-        // presentation timestamp of this packet's first sample. We do NOT gate on
-        // the announce-based supervisor lock; process_audio() only runs while the
-        // PTP bridge is healthy (the media timer fires), so we have a usable clock.
-        uint64_t const pts_base = media_clock_.timestamp_for(tick.first_index);
-        // Gate each talker stream on a ready/connected listener (SRP): don't put
-        // a stream on the wire when nobody is listening. The CRF media clock is
-        // emitted whenever any audio talker is transmitting (its listeners lock
-        // to it for the audio streams).
-        // The gate is told this wake's RAW instant (its grace window's clock).
-        // Each slot gates on ITS OWN ACMP connection + reservation and emits per
-        // its kind (AM824 direct, AAF reframed, CRF decimated).
-        (void)pts_base;
-        for (auto& slot : kit_.talker().slots_) {
-            kit_.talker().transmit_if_due(
-                slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now), samples, audio_buffer_);
-        }
-        kit_.talker().flush_tx();
+void AvbEntityAudioIO::process_packet(
+    uint64_t const base_now_ns, size_t const p, TunnelWake const& tunnel, realtime::MonotonicRawClock::time_point const raw_now)
+{
+    auto const tick = advance_media_clock(base_now_ns + (static_cast<uint64_t>(p) * PACKET_INTERVAL_NS));
+    auto const samples = static_cast<size_t>(tick.samples);
+    if (samples == 0) {
+        return;
     }
+    generate_audio(samples);
+    tunnel_packet(tunnel, p, samples);
+    emit_packet(tick, samples, raw_now);
+}
+
+auto AvbEntityAudioIO::advance_media_clock(uint64_t const wake_ns) -> ptpclient::MediaClockGenerator::Emit
+{
+    // Publish the gPTP media time so the RX thread can judge LATE/EARLY_TIMESTAMP
+    // against gPTP (the reactor's own clock is monotonic, not gPTP).
+    last_gptp_ns_.store(static_cast<int64_t>(wake_ns), std::memory_order_relaxed);
+
+    // Deterministic, GPS-rate-pinned media clock: how many samples to emit
+    // this tick (nominal +/- 1, paced to GPS) and the jitter-free presentation
+    // timestamp of the packet's first sample. The wake time only paces the
+    // count; the timestamp does NOT carry its jitter.
+    // Rate source per the active CLOCK_DOMAIN selection (kit phase 3c):
+    // the CRF-input clock source slaves the media clock to the recovered
+    // remote rate (nominal 1.0 until the recovery locks); otherwise the
+    // GPS-pinned tracker (or 1.0 when locked to gPTP) as before.
+    double const r = kit_.media_rate(rate_tracker_.r());
+    return media_clock_.advance(wake_ns, r, static_cast<uint32_t>(SAMPLES_PER_PACKET));
+}
+
+void AvbEntityAudioIO::generate_audio(size_t const samples)
+{
+    // Source: generate the per-channel sine into the interleaved buffer.
+    for (size_t i = 0; i < samples; ++i) {
+        for (size_t ch = 0; ch < channels_; ++ch) {
+            audio_buffer_[(i * channels_) + ch] = oscillators_[ch](0.0F);
+        }
+    }
+    // Per-channel biquad filters (interleaved layout).
+    for (size_t i = 0; i < samples; ++i) {
+        for (size_t ch = 0; ch < channels_; ++ch) {
+            audio_buffer_[(i * channels_) + ch] = biquads_[ch](audio_buffer_[(i * channels_) + ch]);
+        }
+    }
+}
+
+void AvbEntityAudioIO::tunnel_packet(TunnelWake const& tunnel, size_t const p, size_t const samples)
+{
+    // Inter-site tunnel, this packet's slot on the TAI timeline (now + p*125us).
+    // Egress: replace the oscillator content with the de-tunneled audio for
+    // this presentation time (the talkers below then emit the received stream
+    // instead of the test tone). Source: the TAI-paced test sweep or the
+    // silence filler -- the pacing/gating lives in the bridge (phase C).
+    int64_t const udptun_pkt_tai =
+        (tunnel.now_tai_ns != 0) ? tunnel.now_tai_ns + (static_cast<int64_t>(p) * static_cast<int64_t>(PACKET_INTERVAL_NS)) : 0;
+    if (udptun_->egress_active() && udptun_pkt_tai != 0) {
+        udptun_->egress_fill(udptun_pkt_tai, samples);
+    }
+    udptun_->source_tick(udptun_pkt_tai, samples, tunnel.emit_silence);
+}
+
+void AvbEntityAudioIO::emit_packet(
+    ptpclient::MediaClockGenerator::Emit const& tick, size_t const samples, realtime::MonotonicRawClock::time_point const raw_now)
+{
+    if (audio_callback_) {
+        audio_callback_(std::span{audio_buffer_}.first(samples * channels_), samples);
+    }
+
+    // Transmit both formats from the same audio with the deterministic
+    // presentation timestamp of this packet's first sample. We do NOT gate on
+    // the announce-based supervisor lock; process_audio() only runs while the
+    // PTP bridge is healthy (the media timer fires), so we have a usable clock.
+    // Gate each talker stream on a ready/connected listener (SRP): don't put
+    // a stream on the wire when nobody is listening. The CRF media clock is
+    // emitted whenever any audio talker is transmitting (its listeners lock
+    // to it for the audio streams).
+    // The gate is told this wake's RAW instant (its grace window's clock).
+    // Each slot gates on ITS OWN ACMP connection + reservation and emits per
+    // its kind (AM824 direct, AAF reframed, CRF decimated).
+    for (auto& slot : kit_.talker().slots_) {
+        kit_.talker().transmit_if_due(slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now), samples, audio_buffer_);
+    }
+    kit_.talker().flush_tx();
 }
 
 void AvbEntityAudioIO::update_gps_ratio(uint64_t gptp_now_ns)
