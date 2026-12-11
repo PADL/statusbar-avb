@@ -3035,6 +3035,44 @@ TEST(listener_format, an_input_takes_every_base_channel_count_at_its_rate)
     EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
 }
 
+// The audio entity opens its AAF input from fields alone: it has no format word, and so names no count of
+// samples per AVTPDU. Its count is the table's for its rate, the one a Milan Base format names, and the
+// input takes each Base channel count (Milan v1.3 6.5) as an input opened from a format word does.
+TEST(listener_format, an_input_opened_from_fields_alone_takes_every_base_channel_count_at_its_rate)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    StreamSpec spec{};
+    spec.index = 0;
+    spec.format = StreamFormatFields{
+        .kind = StreamKind::aaf,
+        .sample_rate_hz = 96'000,
+        .channels = 8,
+        .bit_depth = 32,
+        .aaf_format = avtp::AafFormat::int_32bit};
+    EXPECT_TRUE(ls.open_stream(spec).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    HeardChannels heard{};
+    ls.set_consume(0, heard.consumer());
+
+    int frames = 0;
+    for (uint64_t const channels : {1U, 2U, 4U, 6U, 8U}) {
+        EXPECT_TRUE(ls.set_stream_format(0, aaf_96k_of(channels)));
+        EXPECT_EQ(ls.stream_format(0), aaf_96k_of(channels));
+        ls.on_stream_rx_frame(aaf_frame_of_word(aaf_96k_of(channels)), FORMAT_NOW.count());
+        ++frames;
+        EXPECT_EQ(heard.total(), frames * 8);
+    }
+    EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{5});
+    EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
+
+    // A format of another count of samples per AVTPDU than the rate's is still not one it takes.
+    uint64_t const of_6_samples = (aaf_96k_of(2) & ~(0x3FFULL << 12)) | (6ULL << 12);
+    EXPECT_FALSE(ls.set_stream_format(0, of_6_samples));
+    EXPECT_EQ(ls.stream_format(0), aaf_96k_of(8));
+}
+
 // Milan v1.3 Table 5.6, UNSUPPORTED_FORMAT: an AVTPDU of an AAF input's stream in the CRF subtype is not of
 // the input's format. It is received and refused, and its sequence_num is followed.
 TEST(listener_format, an_avtpdu_of_the_inputs_stream_in_another_subtype_is_unsupported_and_keeps_its_place_in_the_sequence)
