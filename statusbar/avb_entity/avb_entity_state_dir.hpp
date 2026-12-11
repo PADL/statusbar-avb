@@ -131,6 +131,7 @@ inline constexpr std::array ENTITY_STATE_KINDS_OF_ONE_MODEL{
     entity_state_file::AUDIO_MAPPINGS,
     entity_state_file::CLOCK_SOURCES,
     entity_state_file::CONTROL_VALUES,
+    entity_state_file::ENTITY_STATE,
     entity_state_file::LISTENER_BINDINGS,
     entity_state_file::MAX_TRANSIT_TIMES,
     entity_state_file::MILAN_SETTINGS,

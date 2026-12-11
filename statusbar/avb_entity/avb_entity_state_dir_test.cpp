@@ -67,13 +67,14 @@ auto model_files_in(std::filesystem::path const& dir, std::string const& mark) -
 
 }  // namespace
 
-TEST(avb_entity_state_dir, the_files_of_one_model_are_the_nine_kinds_that_name_descriptors)
+TEST(avb_entity_state_dir, the_files_of_one_model_are_the_ten_kinds_that_name_descriptors)
 {
-    EXPECT_EQ(ENTITY_STATE_KINDS_OF_ONE_MODEL.size(), size_t{9});
+    EXPECT_EQ(ENTITY_STATE_KINDS_OF_ONE_MODEL.size(), size_t{10});
     for (char const* const kind :
          {"audio-mappings",
           "clock-sources",
           "control-values",
+          "entity-state",
           "listener-bindings",
           "max-transit-times",
           "milan-settings",
@@ -92,14 +93,14 @@ TEST(avb_entity_state_dir, a_directory_no_model_had_claimed_keeps_its_files_and_
     EXPECT_TRUE(settled.has_value());
     EXPECT_EQ(*settled, (EntityStateModel{.previous = "", .set_aside = false}));
     EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000a\n"});
-    EXPECT_EQ(model_files_in(dir, " old"), size_t{9});
+    EXPECT_EQ(model_files_in(dir, " old"), size_t{10});
     EXPECT_FALSE(std::filesystem::exists(dir / A_ASIDE));
 
     // The same model again: nothing moves, and it says whose the files were.
     auto const again = settle_entity_state_for_model(dir.string(), MODEL_A);
     EXPECT_TRUE(again.has_value());
     EXPECT_EQ(*again, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = false}));
-    EXPECT_EQ(model_files_in(dir, " old"), size_t{9});
+    EXPECT_EQ(model_files_in(dir, " old"), size_t{10});
     std::filesystem::remove_all(dir);
 }
 
@@ -114,7 +115,7 @@ TEST(avb_entity_state_dir, another_models_files_are_set_aside_and_what_is_the_en
     EXPECT_EQ(*settled, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = true}));
     EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000b\n"});
     EXPECT_EQ(model_files_in(dir, " of A"), size_t{0});
-    EXPECT_EQ(model_files_in(dir / A_ASIDE, " of A"), size_t{9});
+    EXPECT_EQ(model_files_in(dir / A_ASIDE, " of A"), size_t{10});
     for (auto const kind : ENTITY_STATE_KINDS_OF_ONE_MODEL) {
         EXPECT_FALSE(std::filesystem::exists(dir / kind));
     }
