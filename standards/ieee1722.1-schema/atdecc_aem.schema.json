@@ -810,6 +810,13 @@
           },
           "description": "Audio mappings (stream channel to cluster channel)."
         },
+        "controls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/control"
+          },
+          "description": "Controls of this stream port. CONTROL descriptor indices and the port's number_of_controls/base_control fields are assigned automatically."
+        },
         "symbol": {
           "$ref": "#/$defs/symbol"
         }
@@ -954,6 +961,13 @@
             "$ref": "#/$defs/external_port"
           },
           "description": "Output external ports."
+        },
+        "controls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/control"
+          },
+          "description": "Controls of this audio unit (e.g. the FREQUENCY and GAIN of a signal generator in it). CONTROL descriptor indices and the unit's number_of_controls/base_control fields are assigned automatically."
         },
         "symbol": {
           "$ref": "#/$defs/symbol"
