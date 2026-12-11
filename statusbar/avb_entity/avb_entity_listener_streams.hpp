@@ -418,7 +418,8 @@ struct ListenerStreams
 
     /// Decode one received AVTP stream frame: match it to every slot whose
     /// connected stream_id it carries, those of the subtype's kind first, else
-    /// each of another kind, which refuses it (a subtype of no kind here too);
+    /// each of another kind, which refuses it (a stream subtype of no kind here
+    /// too; a control subtype is not counted);
     /// deserialize, update counters, and offer the accepted audio to the sink.
     /// @p gptp_now_ns is the gPTP receive time used for the deserialize anchor and the
     /// LATE/EARLY classification. Reactor/RX thread.

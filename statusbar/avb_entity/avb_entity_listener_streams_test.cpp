@@ -3272,6 +3272,38 @@ TEST(listener_format, an_avtpdu_of_a_subtype_no_input_receives_is_unsupported_on
     }
 }
 
+// IEEE 1722.1-2021 Clause 7.4.42.2.4 counts FRAMES_RX and UNSUPPORTED_FORMAT for stream data AVTPDUs only. An NTSCF
+// AVTPDU, of a control subtype (IEEE 1722-2016 Table 6), carrying an AAF input's stream_id is neither, and its
+// sequence_num is not followed; a CVF AVTPDU on the same stream is still received and refused.
+TEST(listener_format, a_control_format_avtpdu_on_an_inputs_stream_is_not_counted_and_a_stream_format_one_is)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    auto const& slot = *ls.slot_for(0);
+    auto receive = [&ls](uint8_t const subtype, uint8_t const seq) {
+        auto frame = aaf_frame_of_word(AAF_96K_INT32_8CH);
+        frame[0] = subtype;
+        frame[2] = seq;
+        ls.on_stream_rx_frame(frame, FORMAT_NOW);
+    };
+    receive(avtp::AvtpSubtype::aaf, 40);
+    receive(avtp::AvtpSubtype::ntscf, 41);
+    EXPECT_EQ(slot.counters.frames_rx.load(), 1U);
+    EXPECT_EQ(slot.counters.unsupported_format.load(), 0U);
+    EXPECT_EQ(slot.rx_bad.load(), uint64_t{0});
+    receive(avtp::AvtpSubtype::cvf, 41);
+    EXPECT_EQ(slot.counters.frames_rx.load(), 2U);
+    EXPECT_EQ(slot.counters.unsupported_format.load(), 1U);
+    EXPECT_EQ(slot.rx_bad.load(), uint64_t{1});
+    receive(avtp::AvtpSubtype::aaf, 42);
+    EXPECT_EQ(slot.counters.frames_rx.load(), 3U);
+    EXPECT_EQ(slot.counters.seq_num_mismatch.load(), 0U);
+    EXPECT_EQ(slot.rx_packets.load(), uint64_t{2});
+}
+
 TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_is_discarded)
 {
     // Milan v1.3 4.4.2.2: "A Listener PAAD shall discard the incoming AVTPDUs

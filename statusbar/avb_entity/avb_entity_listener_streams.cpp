@@ -33,6 +33,10 @@ namespace statusbar::avb_entity {
 
 namespace {
 
+/// The first control format subtype: below it, the stream format subtypes (IEEE 1722-2016 Table 6).
+constexpr uint8_t FIRST_CONTROL_SUBTYPE = 0x80U;
+static_assert(avtp::AvtpSubtype::ef_stream < FIRST_CONTROL_SUBTYPE && avtp::AvtpSubtype::ntscf >= FIRST_CONTROL_SUBTYPE);
+
 /// StreamKind name as a static-storage log token (the deferred-formatting
 /// logger rejects transient pointers; stream_kind_name() returns char const*).
 auto kind_lit(ListenerStreamSlot const* slot)
@@ -1026,11 +1030,11 @@ auto ListenerStreams::offer_to_inputs_of_kind(
 void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns)
 {
     // Each input of the subtype's kind that has the stream takes the frame. With none, each input of another kind
-    // that has it receives it and refuses it (receive_into), for a subtype of no kind here too: Milan v1.3 Section
-    // 5.3.8.10 counts UNSUPPORTED_FORMAT for each Stream Input.
+    // that has it receives it and refuses it (receive_into), for a stream subtype of no kind here too: Milan v1.3
+    // Section 5.3.8.10 counts UNSUPPORTED_FORMAT for each Stream Input; a control format AVTPDU is no stream data.
     auto const kind = subtype_kind(frame);
     ListenerStreamSlot* const of_another_kind = offer_to_inputs_of_kind(kind, frame, gptp_now_ns);
-    if (of_another_kind == nullptr) {
+    if (of_another_kind == nullptr || frame[0] >= FIRST_CONTROL_SUBTYPE) {
         return;
     }
     for (auto& slot : std::span{slots_}.subspan(static_cast<size_t>(of_another_kind - slots_.data()))) {
