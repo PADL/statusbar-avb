@@ -14,8 +14,6 @@
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/buffer/buffer.hpp"
-#include "statusbar/dsp/dsp.hpp"
-#include "statusbar/dsp/dsp_biquad.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb.hpp"
@@ -216,7 +214,6 @@ AvbEntityAudioIO::AvbEntityAudioIO(
     : config_{std::move(config)}
     , channels_{channels}
     , mem_resource_{memory_resource}
-    , biquads_(channels, dsp::BiQuad<float>{}, mem_resource_)
     , audio_buffer_((SAMPLES_PER_PACKET + 1) * channels, 0.0f, mem_resource_)  // +1: GPS pacing may emit nominal+1
     , tone_banks_((channels + ToneBank::TONES - 1) / ToneBank::TONES, ToneBank{}, mem_resource_)
     , handler_{std::move(handler)}  // The kit owns the control plane + stream paths + their wiring; the
@@ -235,7 +232,6 @@ AvbEntityAudioIO::AvbEntityAudioIO(
           mem_resource_}
 {
     start_tones();
-    configure_filter(config_.filter_freq_hz, config_.filter_gain_db, config_.filter_q);
 }
 
 //
@@ -541,12 +537,6 @@ void AvbEntityAudioIO::generate_audio(size_t const samples)
     for (size_t i = 0; i < samples; ++i) {
         store_tone_banks(tone_banks_, std::span{audio_buffer_}.subspan(i * channels_, channels_));
     }
-    // Per-channel biquad filters (interleaved layout).
-    for (size_t i = 0; i < samples; ++i) {
-        for (size_t ch = 0; ch < channels_; ++ch) {
-            audio_buffer_[(i * channels_) + ch] = biquads_[ch](audio_buffer_[(i * channels_) + ch]);
-        }
-    }
 }
 
 void AvbEntityAudioIO::tunnel_packet(TunnelWake const& tunnel, size_t const p, size_t const samples)
@@ -693,16 +683,6 @@ void AvbEntityAudioIO::log_media_clock(ptpclient::RatioEstimate const& est, uint
         udptun_->telemetry().utc_accuracy_ns().load(),
         rate_tracker_.self_corrections());
     rate_tracker_.mark_logged(gptp_now_ns);
-}
-
-void AvbEntityAudioIO::configure_filter(double const freq_hz, double const gain_db, double const q)
-{
-    double const sample_rate_recip = 1.0 / static_cast<double>(SAMPLE_RATE);
-    for (size_t ch = 0; ch < channels_; ++ch) {
-        biquads_[ch].coeffs.calculate_peak(
-            {.sample_rate_recip = sample_rate_recip, .frequency = freq_hz, .q = q, .gain_db = gain_db, .channel = 0});
-        biquads_[ch].reset();
-    }
 }
 
 }  // namespace statusbar::avb_entity

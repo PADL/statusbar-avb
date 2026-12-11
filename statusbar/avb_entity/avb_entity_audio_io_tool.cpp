@@ -14,7 +14,7 @@
 //
 // The main loop, common CLI arguments, PTP setup and telemetry all come
 // from the shared kit runner (avb_entity_runner.hpp, kit phase 5d) — this
-// file keeps the audio-io-specific pieces: tunnel/sweep/filter/RX-timer
+// file keeps the audio-io-specific pieces: tunnel/sweep/tone/RX-timer
 // arguments, the optional dedicated RT RX drain timer and its telemetry.
 
 #include "statusbar/avb_entity/avb_entity_audio_io.hpp"
@@ -72,9 +72,6 @@ struct Config
         // The stream frames spread across each wake (Milan v1.3 4.3.4); the library's default leaves them be.
         .stream_shaping = "spread",
         .vlan_id = 2,
-        .filter_freq_hz = 1000.0,
-        .filter_gain_db = 0.0,
-        .filter_q = 0.707,
         .entity_name = "",
         .firmware_version = std::string{statusbar::avb_entity::build_version},
     };
@@ -336,18 +333,9 @@ void add_tunnel_packet_args(args::ArgumentSpecs& specs, Config& config)
         [&](auto v) { config.entity.udptun_temporal_shift_ms = v; });
 }
 
-/// The filter and the test tone.
-void add_filter_and_tone_args(args::ArgumentSpecs& specs, Config& config)
+/// The test tone.
+void add_tone_args(args::ArgumentSpecs& specs, Config& config)
 {
-    specs.add<double>("filter.freq_hz", "Filter center frequency (Hz)", config.entity.filter_freq_hz, [&](auto v) {
-        config.entity.filter_freq_hz = v;
-    });
-    specs.add<double>(
-        "filter.gain_db", "Filter gain (dB, negative=cut, positive=boost)", config.entity.filter_gain_db, [&](auto v) {
-            config.entity.filter_gain_db = v;
-        });
-    specs.add<double>("filter.q", "Filter Q factor", config.entity.filter_q, [&](auto v) { config.entity.filter_q = v; });
-
     specs.add<double>(
         "tone.freq_hz",
         "Test-tone frequency in Hz of each channel whose model has no frequency control (default 96000/7 ~= 13714)",
@@ -378,7 +366,7 @@ void add_audio_io_args(args::ArgumentSpecs& specs, Config& config)
     add_stream_rx_args(specs, config);
     add_stream_tx_args(specs, config);
     add_tunnel_args(specs, config);
-    add_filter_and_tone_args(specs, config);
+    add_tone_args(specs, config);
 }
 
 auto build_arg_specs(Config& config) -> args::ArgumentSpecs

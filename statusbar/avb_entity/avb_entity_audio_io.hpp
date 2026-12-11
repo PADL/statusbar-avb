@@ -8,7 +8,7 @@
 /// sinks, each N-channel 96 kHz:
 ///   - stream 0: AM824 (IEC 61883-6, MBLA 24-in-32)
 ///   - stream 1: AAF (IEEE 1722 AVTP Audio Format, 32-bit PCM)
-/// Both streams share one audio engine (per-channel sine + biquad), one AVTP
+/// Both streams share one audio engine (a sine tone for each channel), one AVTP
 /// transmit socket, and one stream RX port that dispatches by AVTP subtype.
 /// The entity model is loaded from a descriptor storage blob that declares two
 /// stream inputs and two stream outputs.
@@ -17,7 +17,7 @@
 // the transmit gate are each their own collaborator now (god-object phases 0-4);
 // this coordinator includes those collaborator headers (which re-export the avtp /
 // udptun / colbin / stun / itc / ptpclient internals they own) plus only what it
-// uses directly: the ATDECC/nanoavb control plane, DSP, the AAF reframer, the media
+// uses directly: the ATDECC/nanoavb control plane, the tones, the AAF reframer, the media
 // clock, and the reactor/clock/status glue.
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/avb_entity/avb_entity_aaf_reframe.hpp"
@@ -35,7 +35,6 @@
 #include "statusbar/avb_entity/avb_entity_udptun_bridge.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/avtp/avtp_maap_handler.hpp"
-#include "statusbar/dsp/dsp.hpp"
 #include "statusbar/gptp/gptp.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_atomic_triple_buffer.hpp"
@@ -263,7 +262,6 @@ class AvbEntityAudioIO
     {
         kit_.listener()->set_consume_timed(stream_index, std::move(fn));
     }
-    auto configure_filter(double freq_hz, double gain_db, double q) -> void;
 
     [[nodiscard]] auto components() -> nanoavb::NanoAvbComponents& { return kit_.host().components(); }
     [[nodiscard]] auto components() const -> nanoavb::NanoAvbComponents const& { return kit_.host().components(); }
@@ -333,8 +331,8 @@ class AvbEntityAudioIO
     void process_packet(uint64_t base_now_ns, size_t p, TunnelWake const& tunnel, realtime::MonotonicRawClock::time_point raw_now);
     /// The media clock told the packet's wake @p wake_ns: how many samples the packet has, and which.
     [[nodiscard]] auto advance_media_clock(uint64_t wake_ns) -> ptpclient::MediaClockGenerator::Emit;
-    /// @p samples frames of the tones, filtered, into audio_buffer_. Each tone with controls is first
-    /// aimed at what they ask for now.
+    /// @p samples frames of the tones into audio_buffer_. Each tone with controls is first aimed at what
+    /// they ask for now.
     void generate_audio(size_t samples);
 
     /// What a tone begins as.
@@ -417,10 +415,9 @@ class AvbEntityAudioIO
     size_t channels_{0};
 
     //
-    // DSP processing (shared by both talker streams)
+    // The audio (shared by both talker streams)
     //
     std::pmr::memory_resource* mem_resource_{std::pmr::get_default_resource()};
-    std::pmr::vector<dsp::BiQuad<float>> biquads_;
     std::pmr::vector<float> audio_buffer_;
     /// The tones, eight to a bank: channel ch is tone ch % 8 of bank ch / 8. Media thread once the
     /// entity runs.

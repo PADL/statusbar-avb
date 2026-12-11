@@ -88,7 +88,9 @@ takes the profile's: 2 ms under Milan, 1 ms otherwise),
 AccumulatedLatency its stream outputs declare, 125000 by default; see
 `ENTITY_CONSTRUCTION_KIT.md`),
 `--net.backend=rawnet|mmap|xdp`
-(+ `--net.xdp_queue`), `--filter.freq_hz`/`--filter.gain_db`/`--filter.q`.
+(+ `--net.xdp_queue`). `avb-am824-io` and `avb-stereo-io` also take
+`--filter.freq_hz`/`--filter.gain_db`/`--filter.q`, the peak filter their
+audio passes through.
 `avb-am824-io` and `avb-stereo-io` take `--stream.address_mode=maap|static`
 too (empty, the default, is `maap`): under `maap` the talker's address comes
 from MAAP, with the same waits as below and no range file (each start draws

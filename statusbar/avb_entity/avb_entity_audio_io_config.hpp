@@ -549,15 +549,6 @@ struct AvbEntityAudioIOConfig
     /// lock (e.g. when the talker batches packets per wake or runs hot).
     uint32_t lock_tolerance_ns{5'000};
 
-    /// DSP filter center frequency (Hz)
-    double filter_freq_hz{1000.0};
-
-    /// DSP filter gain (dB) - negative for cut, positive for boost
-    double filter_gain_db{0.0};
-
-    /// DSP filter Q factor
-    double filter_q{0.707};
-
     /// Stream test-tone frequency (Hz) of each channel whose model has no frequency
     /// control (avb_entity_tone_controls.hpp); one that has starts at its control's
     /// value. Default 96000/7.
