@@ -384,12 +384,13 @@ struct ListenerStreams
     /// stream_id at offset 4 matches it. RX thread.
     [[nodiscard]] auto frame_is_for_listener(uint16_t stream_index, std::span<uint8_t const> frame) const -> bool;
 
-    /// A received frame of a subtype of @p kind to each input of that kind its stream is connected to
+    /// A received frame to each input that takes its subtype and that its stream is connected to
     /// (offer_frame). One stream may be connected to several inputs, and each of them is handed the frame.
-    /// When no input of @p kind has the stream: the first input of another kind that has it, which
-    /// receive_frame() refuses the frame for; nullptr otherwise.
-    [[nodiscard]] auto offer_to_inputs_of_kind(StreamKind kind, std::span<uint8_t const> frame, avtp::Nanoseconds now)
-        -> ListenerStreamSlot*;
+    /// When no such input has the stream: the first input that has it, nullptr when none has.
+    [[nodiscard]] auto offer_to_inputs_that_take(std::span<uint8_t const> frame, avtp::Nanoseconds now) -> ListenerStreamSlot*;
+    /// A received frame that no input takes to each input from @p first on that its stream is connected
+    /// to: receive_frame() refuses it for each, which counts it and follows its sequence for itself.
+    void offer_to_inputs_from(ListenerStreamSlot& first, std::span<uint8_t const> frame, avtp::Nanoseconds now);
     /// One received frame of @p slot's stream: counted and left unread while the input is stopped, else
     /// received on the slot's own interface's gPTP time. @p now is interface 0's.
     void offer_frame(ListenerStreamSlot& slot, std::span<uint8_t const> frame, avtp::Nanoseconds now);

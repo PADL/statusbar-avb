@@ -633,29 +633,57 @@ namespace {
                                                         : StreamKind::other;
 }
 
+/// Whether an AVTPDU of @p subtype is one of a stream: its header has sv, the stream_id, sequence_num and
+/// mr where the common stream header has them (IEEE 1722-2025 4.7.4). Those are the subtypes of that
+/// header (Table 7: the audio and video formats, TSCF, the vendor and experimental stream formats) and
+/// CRF, whose own header has the four in the same places (10.4). No other subtype is known to: the
+/// control formats have no stream, NTSCF is a control format though it names one, AEF has its key_id in
+/// those octets, and a reserved subtype has no header to read.
+[[nodiscard]] constexpr auto is_of_a_stream(uint8_t const subtype) noexcept -> bool
+{
+    return avtp::avtp_is_stream_subtype(subtype) || subtype == avtp::AvtpSubtype::crf;
+}
+
+/// Whether an input of @p input_kind takes AVTPDUs of @p subtype: the subtype is that of its kind. No
+/// input is of the kind other (open_stream), so a subtype of no kind here is one no input takes.
+[[nodiscard]] constexpr auto input_takes(StreamKind const input_kind, uint8_t const subtype) noexcept -> bool
+{
+    return kind_of_subtype(subtype) == input_kind;
+}
+
 }  // namespace
 
-auto ListenerStreams::offer_to_inputs_of_kind(
-    StreamKind const kind, std::span<uint8_t const> const frame, avtp::Nanoseconds const now) -> ListenerStreamSlot*
+auto ListenerStreams::offer_to_inputs_that_take(std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
+    -> ListenerStreamSlot*
 {
     // An input has the frame when the frame's stream_id is the stream connected to it (the promiscuous
     // socket also sees our own TX and any other stream on the segment). A controller may give one stream
     // to several inputs, so the walk does not end at the first. Each slot is tested as it is in hand:
     // a frame for no slot - our own transmit, another stream on the segment - pays one walk and no more.
-    ListenerStreamSlot* of_another_kind = nullptr;
+    ListenerStreamSlot* first_that_does_not = nullptr;
     bool taken = false;
     for (auto& s : slots_) {
         if (!slot_receives(s, frame)) {
             continue;
         }
-        if (s.spec.format.kind == kind) {
+        if (input_takes(s.spec.format.kind, frame[0])) {
             offer_frame(s, frame, now);
             taken = true;
-        } else if (of_another_kind == nullptr) {
-            of_another_kind = &s;
+        } else if (first_that_does_not == nullptr) {
+            first_that_does_not = &s;
         }
     }
-    return taken ? nullptr : of_another_kind;
+    return taken ? nullptr : first_that_does_not;
+}
+
+void ListenerStreams::offer_to_inputs_from(
+    ListenerStreamSlot& first, std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
+{
+    for (auto& s : std::span{&first, slots_.data() + slots_.size()}) {
+        if (slot_receives(s, frame)) {
+            offer_frame(s, frame, now);
+        }
+    }
 }
 
 namespace {
@@ -931,15 +959,16 @@ void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t
 
 void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, avtp::Nanoseconds const now)
 {
-    auto const kind = frame.empty() ? StreamKind::other : kind_of_subtype(frame[0]);
-    if (kind == StreamKind::other) {
+    if (frame.empty() || !is_of_a_stream(frame[0])) {
         return;
     }
-    // Each input of the subtype's kind that has the stream takes the frame. With none, an input of another
-    // kind that has the stream takes it, and refuses it (receive_frame): it is an AVTPDU of that input's
-    // stream, and not of its format.
-    if (ListenerStreamSlot* const of_another_kind = offer_to_inputs_of_kind(kind, frame, now); of_another_kind != nullptr) {
-        offer_frame(*of_another_kind, frame, now);
+    // Each input that has the stream and takes the subtype takes the frame. With none, each input that has
+    // the stream is handed it, and refuses it (receive_frame): it is an AVTPDU of that input's stream, and
+    // not of its format. IEEE 1722.1-2021 Table 7-157 counts UNSUPPORTED_FORMAT for a stream data AVTPDU
+    // "that contains an unsupported media type", and each STREAM_INPUT keeps its own counters, so each
+    // counts it: an AAF AVTPDU on a CRF input's stream, and a video one on any input's here.
+    if (ListenerStreamSlot* const first = offer_to_inputs_that_take(frame, now); first != nullptr) {
+        offer_to_inputs_from(*first, frame, now);
     }
 }
 
@@ -964,9 +993,10 @@ auto ListenerStreams::time_offset_of(ListenerStreamSlot const& slot) noexcept ->
 void ListenerStreams::receive_frame(ListenerStreamSlot& slot, std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
 {
     // Milan v1.3 Table 5.6 counts UNSUPPORTED_FORMAT for "a Stream Data AVTPDU ... received with a format
-    // that did not match the current format of the Stream Input". An AVTPDU of the input's stream in the
-    // subtype of another kind of stream is one: refused as any other, with its place in the sequence kept.
-    if (slot.spec.format.kind != kind_of_subtype(frame[0])) {
+    // that did not match the current format of the Stream Input". An AVTPDU of the input's stream in a
+    // subtype the input does not take is one, whether another input here takes that subtype or none does:
+    // refused as any other, with its place in the sequence kept.
+    if (!input_takes(slot.spec.format.kind, frame[0])) {
         slot.rx_bad.add(1);
         tally_rejected_pdu(slot, frame, now);
         return;
