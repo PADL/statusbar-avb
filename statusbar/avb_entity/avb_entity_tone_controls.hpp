@@ -1,0 +1,235 @@
+#pragma once
+
+// Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
+// SPDX-License-Identifier: MIT
+
+/// @file avb_entity_tone_controls.hpp
+/// @brief A tone's frequency and level, set through CONTROL descriptors while it plays.
+///
+/// An entity with a sine oscillator for each channel lets a controller set each tone through two CONTROLs
+/// of its model, which it finds by their symbols (TONE_SYMBOLS), tone n counted from 1:
+///
+///   tone_<n>_frequency_hz   the tone's frequency in hertz: control type FREQUENCY, "used to specify the
+///                           frequency of a receiver, transmitter or signal generator", whose "unit field's
+///                           code is HERTZ" (IEEE 1722.1-2021 7.3.5.66);
+///   tone_<n>_gain_dbfs      the tone's peak level in dBFS, 0 dBFS being full scale: control type GAIN,
+///                           whose unit is "one of the level and loudness quantities" (7.3.5.5), here DBFS.
+///
+/// Each is one LINEAR_FLOAT value with a multiplier of 0, so the number on the wire is the number of hertz
+/// or of dBFS. The code is a menu and the model the selection: a tone whose model has no such control, or
+/// one of another value type or unit, plays as the entity was configured.
+///
+/// The tones are made eight at a time. ToneFrame, two vectors of four floats, is the oscillator's sample
+/// type, and so the type of its coefficient and of its state: one multiply and one subtract of that type
+/// make the next sample of all eight tones (ToneBank).
+///
+/// Two threads meet here. A SET_CONTROL is handled on the reactor thread and writes ToneTargets; the media
+/// thread reads the targets once for each packet and aims its ToneBank at them. The oscillator is the
+/// simplest there is and a change is made in the simplest way: a new frequency seeds the tone's oscillator
+/// again at the phase the tone started with, and a new level is in force from the next sample. Either one
+/// may put a step in the signal.
+
+#include "statusbar/atdecc/atdecc_aem_control_accessors.hpp"
+#include "statusbar/atdecc/atdecc_aem_control_values.hpp"
+#include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc/atdecc_aem_units.hpp"
+#include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/dsp/dsp_oscillator.hpp"
+#include "statusbar/dsp/dsp_vec.hpp"
+#include "statusbar/ieee/ieee.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace statusbar::avb_entity {
+
+/// The tones a model can give controls to: the channels of the widest Milan Base audio format.
+inline constexpr size_t MAX_TONE_CONTROLS = 8;
+
+/// The symbols of one tone's two CONTROLs.
+struct ToneSymbols
+{
+    std::string_view frequency_hz;
+    std::string_view gain_dbfs;
+};
+
+/// TONE_SYMBOLS[n - 1] names the controls of tone n.
+inline constexpr std::array<ToneSymbols, MAX_TONE_CONTROLS> TONE_SYMBOLS{{
+    {.frequency_hz = "tone_1_frequency_hz", .gain_dbfs = "tone_1_gain_dbfs"},
+    {.frequency_hz = "tone_2_frequency_hz", .gain_dbfs = "tone_2_gain_dbfs"},
+    {.frequency_hz = "tone_3_frequency_hz", .gain_dbfs = "tone_3_gain_dbfs"},
+    {.frequency_hz = "tone_4_frequency_hz", .gain_dbfs = "tone_4_gain_dbfs"},
+    {.frequency_hz = "tone_5_frequency_hz", .gain_dbfs = "tone_5_gain_dbfs"},
+    {.frequency_hz = "tone_6_frequency_hz", .gain_dbfs = "tone_6_gain_dbfs"},
+    {.frequency_hz = "tone_7_frequency_hz", .gain_dbfs = "tone_7_gain_dbfs"},
+    {.frequency_hz = "tone_8_frequency_hz", .gain_dbfs = "tone_8_gain_dbfs"},
+}};
+
+/// The peak amplitude of a sine at @p dbfs: 1 at 0 dBFS, a tenth for each 20 dB below it.
+[[nodiscard]] inline auto amplitude_of_dbfs(float const dbfs) noexcept -> float
+{
+    return std::pow(10.0F, dbfs / 20.0F);
+}
+
+/// Whether an oscillator at @p sample_rate_hz can play @p hz: a number above 0 and below half the rate.
+/// Not a number is neither.
+[[nodiscard]] constexpr auto tone_frequency_plays(float const hz, uint32_t const sample_rate_hz) noexcept -> bool
+{
+    return hz > 0.0F && hz < static_cast<float>(sample_rate_hz) / 2.0F;
+}
+
+/// Whether @p dbfs is a level a tone can have: a number at or below full scale.
+[[nodiscard]] constexpr auto tone_level_plays(float const dbfs) noexcept -> bool
+{
+    return dbfs <= 0.0F;
+}
+
+/// The value a SET_CONTROL gives a control of one LINEAR_FLOAT value: its four octets in network order.
+/// None when @p value is of another size.
+[[nodiscard]] inline auto tone_control_payload(std::span<uint8_t const> const value) noexcept -> std::optional<float>
+{
+    if (value.size() != sizeof(float)) {
+        return std::nullopt;
+    }
+    ieee::quadlet_t raw{};
+    span_load(raw, value);
+    return std::bit_cast<float>(raw.get());
+}
+
+/// The current value of the CONTROL descriptor @p descriptor (its octets as READ_DESCRIPTOR gives them)
+/// when it is one LINEAR_FLOAT value in the unit @p unit_code with a multiplier of 0. None when it is
+/// anything else: the number could not be read as hertz or as dBFS.
+[[nodiscard]] inline auto tone_control_current(std::span<uint8_t const> const descriptor, uint8_t const unit_code) noexcept
+    -> std::optional<float>
+{
+    if (descriptor.size() < atdecc::aem::DescriptorControl::LENGTH) {
+        return std::nullopt;
+    }
+    atdecc::aem::DescriptorControl control{};
+    span_load_padded(control, descriptor);
+    auto const entry = atdecc::aem::linear_entry<float>(control, 0);
+    bool const one_value_in_the_unit =
+        entry.has_value() && control.number_of_values.get() == 1 && entry->unit == atdecc::aem::ControlUnits{0, unit_code};
+    return one_value_in_the_unit ? std::optional<float>{entry->current()} : std::nullopt;
+}
+
+/// What each tone is asked to be. Written by the reactor thread (a SET_CONTROL), read by the media thread
+/// (once for each packet); each value is one atomic, so neither thread waits for the other. A frequency
+/// and its level are set by separate commands and are read separately.
+class ToneTargets
+{
+  public:
+    void set_frequency(size_t const tone, float const hz) noexcept { frequency_hz_[tone].store(hz, std::memory_order_relaxed); }
+    void set_amplitude(size_t const tone, float const amplitude) noexcept
+    {
+        amplitude_[tone].store(amplitude, std::memory_order_relaxed);
+    }
+    [[nodiscard]] auto frequency(size_t const tone) const noexcept -> float
+    {
+        return frequency_hz_[tone].load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] auto amplitude(size_t const tone) const noexcept -> float
+    {
+        return amplitude_[tone].load(std::memory_order_relaxed);
+    }
+
+  private:
+    std::array<std::atomic<float>, MAX_TONE_CONTROLS> frequency_hz_{};
+    std::array<std::atomic<float>, MAX_TONE_CONTROLS> amplitude_{};
+};
+
+/// The sample of eight tones at once: two vectors of four floats. A 128-bit register holds each four, so
+/// one operation on a ToneFrame is two operations of the CPU.
+using ToneFrame = dsp::SIMDVec<dsp::simd_float32x4, 2>;
+
+/// The first out.size() tones of @p frame into @p out, tone 0 first: one frame of interleaved audio.
+inline void store_tone_frame(ToneFrame const& frame, std::span<float> const out) noexcept
+{
+    std::array<float, dsp::simd_flattened_size<ToneFrame>::value> lanes{};
+    std::ranges::copy(frame[0], lanes.begin());
+    std::ranges::copy(frame[1], lanes.begin() + dsp::simd_size<dsp::simd_float32x4>::value);
+    std::ranges::copy_n(lanes.begin(), static_cast<std::ptrdiff_t>(std::min(out.size(), lanes.size())), out.begin());
+}
+
+/// Eight sine tones made together by one oscillator whose sample, coefficient and state are each a
+/// ToneFrame. Each tone has its own frequency, level and starting phase. Media thread.
+class ToneBank
+{
+  public:
+    static constexpr size_t TONES = dsp::simd_flattened_size<ToneFrame>::value;
+
+    /// Tone @p tone from its next sample: @p hz at @p amplitude (peak, 1 = full scale), beginning at
+    /// @p phase radians, at a sample rate of 1 / @p sample_rate_recip. A tone never set is silent.
+    void set(size_t const tone, double const sample_rate_recip, float const hz, float const amplitude, double const phase) noexcept
+    {
+        sample_rate_recip_ = sample_rate_recip;
+        phase_[tone] = phase;
+        amplitude_[tone] = amplitude;
+        oscillator_.coeffs_.set_amplitude(amplitude, tone);
+        seed(tone, hz);
+    }
+
+    /// What tone @p tone is to be from here on. Another frequency seeds its oscillator again at the phase
+    /// the tone began with, wherever it was; another amplitude is the next sample's. A tone aimed at what
+    /// it is plays on untouched. The caller gives a frequency the oscillator can play
+    /// (tone_frequency_plays).
+    void aim(size_t const tone, float const hz, float const amplitude) noexcept
+    {
+        if (hz != hz_[tone]) {
+            seed(tone, hz);
+        }
+        if (amplitude != amplitude_[tone]) {
+            amplitude_[tone] = amplitude;
+            oscillator_.coeffs_.set_amplitude(amplitude, tone);
+        }
+    }
+
+    /// The next sample of all eight tones.
+    [[nodiscard]] auto operator()() noexcept -> ToneFrame { return oscillator_(silence_); }
+
+    /// The frequency tone @p tone runs at.
+    [[nodiscard]] auto frequency_hz(size_t const tone) const noexcept -> float { return hz_[tone]; }
+    /// The peak amplitude tone @p tone has.
+    [[nodiscard]] auto amplitude(size_t const tone) const noexcept -> float { return amplitude_[tone]; }
+
+  private:
+    /// Tone @p tone's oscillator begun again at @p hz and the tone's own phase.
+    void seed(size_t const tone, float const hz) noexcept
+    {
+        hz_[tone] = hz;
+        oscillator_.state_.set_frequency(
+            dsp::FrequencyParameters<double>{
+                .sample_rate_recip = sample_rate_recip_, .frequency = static_cast<double>(hz), .phase_in_radians = phase_[tone]},
+            tone);
+    }
+
+    dsp::Oscillator<ToneFrame> oscillator_{};
+    /// What the oscillator adds its tones to: nothing.
+    ToneFrame silence_{ToneFrame::zero()};
+    double sample_rate_recip_{0.0};
+    std::array<double, TONES> phase_{};
+    std::array<float, TONES> hz_{};
+    std::array<float, TONES> amplitude_{};
+};
+
+static_assert(ToneBank::TONES == MAX_TONE_CONTROLS, "the tones with controls are those of the first bank");
+
+/// One frame of interleaved audio from the next sample of each of @p banks: channel ch of @p out is tone
+/// ch % 8 of bank ch / 8. A bank whose tones @p out has no room for is run all the same.
+inline void store_tone_banks(std::span<ToneBank> const banks, std::span<float> const out) noexcept
+{
+    for (size_t bank = 0; bank < banks.size(); ++bank) {
+        size_t const first = std::min(bank * ToneBank::TONES, out.size());
+        store_tone_frame(banks[bank](), out.subspan(first, std::min(ToneBank::TONES, out.size() - first)));
+    }
+}
+
+}  // namespace statusbar::avb_entity
