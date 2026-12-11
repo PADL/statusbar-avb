@@ -2797,6 +2797,61 @@ TEST(msrp_end_station, milan_an_advertise_left_and_declared_failed_in_one_pdu_is
     EXPECT_NE(b.find_registered_talker_advertise(sid), nullptr);
 }
 
+// The leaves of one MSRPDU are held for the Talker Failed registrations as well as for the Talker Advertises.
+// Every Advertise the table holds leaves in the MSRPDU in which a Talker Failed is left and declared again:
+// the Failed's leave is held with the others, and is not told, since the stream is registered at the end.
+TEST(msrp_end_station, milan_a_failed_leave_is_held_when_every_advertise_leaves_in_the_same_pdu)
+{
+    constexpr size_t ADVERTISES = DefaultMsrpLimits::max_talker_advertise;
+    auto config = test_msrp_config();
+    config.max_talker_advertise = ADVERTISES;
+    MsrpParticipant b{config, 0xf106};
+    TestClock clock{};
+    b.start(clock.now);
+    b.set_instant_leave(true);
+    std::vector<uint16_t> left{};
+    Observer obs{};
+    obs.on_talker_leave = [&](tsn::StreamId const& id) { left.push_back(id.get_unique_id()); };
+    b.subscribe(obs);
+    std::array<uint8_t, 25> advertise{};
+    (void)store_unchecked(std::span<uint8_t>(advertise), make_talker_adv(0x0100));
+    TalkerFailedFirstValue failed_value{};
+    failed_value.advertise = make_talker_adv(0x0044);
+    failed_value.set_failure_code(FailureCode::InsufficientBandwidth);
+    std::array<uint8_t, 34> failed{};
+    (void)store_unchecked(std::span<uint8_t>(failed), failed_value);
+    // One MSRPDU of the Messages of several: each one's Message in turn, then the PDU's EndMark.
+    auto const messages = [](std::vector<std::vector<uint8_t>> const& pdus) {
+        std::vector<uint8_t> pdu{PROTOCOL_VERSION};
+        for (auto const& one : pdus) {
+            pdu.insert(pdu.end(), one.begin() + 1, one.end() - 2);
+        }
+        pdu.insert(pdu.end(), {0, 0});
+        return pdu;
+    };
+
+    auto const registered = messages(
+        {build_vector_pdu(
+             AttributeType::TalkerAdvertise, 25, advertise, std::vector<AttributeEvent>(ADVERTISES, AttributeEvent::JoinMt)),
+         build_vector_pdu(AttributeType::TalkerFailed, 34, failed, {AttributeEvent::JoinMt})});
+    b.receive_pdu(std::span<uint8_t const>(registered), clock.now);
+    run(b, clock, 150);
+    EXPECT_NE(b.find_registered_talker_advertise(make_stream_id(0x0100)), nullptr);
+    EXPECT_NE(b.find_registered_talker_advertise(make_stream_id(static_cast<uint16_t>(0x0100 + ADVERTISES - 1))), nullptr);
+    EXPECT_NE(b.find_registered_talker_failed(make_stream_id(0x0044)), nullptr);
+
+    auto const all_leave = messages(
+        {build_vector_pdu(
+             AttributeType::TalkerAdvertise, 25, advertise, std::vector<AttributeEvent>(ADVERTISES, AttributeEvent::Lv)),
+         build_vector_pdu(AttributeType::TalkerFailed, 34, failed, {AttributeEvent::Lv}),
+         build_vector_pdu(AttributeType::TalkerFailed, 34, failed, {AttributeEvent::New})});
+    b.receive_pdu(std::span<uint8_t const>(all_leave), clock.now);
+    run(b, clock, 150);
+    EXPECT_EQ(left.size(), ADVERTISES);
+    EXPECT_TRUE(std::ranges::find(left, uint16_t{0x0044}) == left.end());
+    EXPECT_NE(b.find_registered_talker_failed(make_stream_id(0x0044)), nullptr);
+}
+
 // A Leave with nothing to replace it is told as before, once, when its MSRPDU has been read; and a stream that
 // leaves in the same MSRPDU in which another registers is told as left.
 TEST(msrp_end_station, milan_a_leave_with_no_other_type_registered_is_still_told_when_its_pdu_has_been_read)

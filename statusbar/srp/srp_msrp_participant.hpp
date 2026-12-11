@@ -671,8 +671,9 @@ class MsrpParticipantT
     // talker blink out and drop its reservation. Re-declaring synchronously beats
     // that window.
     bool rx_leaveall_seen_{false};
-    /// The Talker registrations the events of the MSRPDU being read have ended (defer_talker_leave).
-    statusbar::sg14::inplace_vector<tsn::StreamId, Limits::max_talker_advertise> rx_talker_leaves_;
+    /// The Talker registrations the events of the MSRPDU being read have ended (defer_talker_leave): room
+    /// for each Talker Advertise and each Talker Failed there can be, since a leave of either type is held.
+    statusbar::sg14::inplace_vector<tsn::StreamId, Limits::max_talker_advertise + Limits::max_talker_failed> rx_talker_leaves_;
 
     // ============================================================
     // Internal helpers
