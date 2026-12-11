@@ -36,7 +36,7 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 | `bridge.json` | 1 AM824 in + 1 out | `AvbEntityAm824IO` |
 | `dual.json` | 2 in (AM824, AAF) + 3 out (AM824, AAF, CRF) | `AvbEntityAudioIO` |
 | `audio-aaf.json` | 2 in (AAF, CRF) + 2 out (AAF, CRF), 96 kHz: `dual.json` with no AM824 stream, one stream port each way, clock sources Internal and the CRF input. The model the Milan tests ran on | `AvbEntityAudioIO`, run with `--descriptor-storage` naming `entity_audio_aaf.bin`: the `audio-aaf` kind of `statusbar-avb-entity` |
-| `audio-tones-aaf.json` | `audio-aaf.json` with a frequency, a gain and a mute CONTROL for each of the eight tones of its AAF output (below), and its own model name; nothing else differs | `AvbEntityAudioIO` with `entity_audio_tones_aaf.bin`: the `audio-tones-aaf` kind |
+| `audio-tones-aaf.json` | 3 in (AAF, AAF, CRF) + 2 out (AAF, CRF): `audio-aaf.json` with a frequency, a gain and a mute CONTROL for each of the eight tones of its AAF output, a second AAF input whose stream port has static mappings (both below), and its own model name | `AvbEntityAudioIO` with `entity_audio_tones_aaf.bin`: the `audio-tones-aaf` kind |
 | `tone.json` | talker, 3 out (AM824, AAF, CRF) + a CRF clock input | `AvbEntityToneGenerator` (All) |
 | `tone-aaf.json` | talker, 1 out (AAF) + a CRF clock input | ToneGenerator (AafOnly) |
 | `tone-aaf-crf.json` | talker, 2 out (AAF, CRF) + a CRF clock input | ToneGenerator (AafCrf) |
@@ -45,6 +45,35 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 | `am824-aaf-bridge-redundant.json` | the bridge model on two AVB interfaces (Milan v1.3 Section 8): its AAF and CRF outputs and inputs each with a copy on AVB_INTERFACE 1, the two of a pair naming each other in redundant_streams, each mapping and clock source of one mirrored on the other; run with `interface_1`; entity model ID `70:b3:d5:ff:fe:ed:c0:06` | `AvbEntityAm824AafBridge`, sending each output's audio on both interfaces and taking each input's from whichever network has it |
 | `crf-generator.json` | talker, 1 out (CRF); clock sources Local, gPTP, system time and IEEE 1588 PTP | none yet: a dedicated media clock reference (Milan v1.3 Table 7.3) |
 | `simple_stereo.json` | 2-ch stereo AM824 in + out | the `descriptor_storage_cross_check` fixture |
+
+## Two AAF inputs: one Milan, one with static mappings
+
+`audio-tones-aaf.json` has two AAF stream inputs, each with a stream port
+and eight clusters of its own, and its CRF input after them:
+
+| STREAM_INPUT | Name | Formats | STREAM_PORT_INPUT | Mappings |
+|---|---|---|---|---|
+| 0 | `StreamInputAAF` | AAF 96 kHz, up to 8 channels | 0, clusters `Input 1` to `Input 8` | dynamic: no AUDIO_MAP, as Milan v1.3 5.3.3.7 has it; a controller sets them with ADD_AUDIO_MAPPINGS |
+| 1 | `StreamInputAAFStatic` | AAF 96 kHz, 8 channels | 1, clusters `Static Input 1` to `Static Input 8` | static: one AUDIO_MAP, channel *k* of the stream to cluster *k*; ADD_AUDIO_MAPPINGS is answered NOT_SUPPORTED |
+| 2 | `StreamInputCRF` | CRF | | |
+
+The first is the input of `audio-aaf.json`, unchanged. The second is for a
+controller that reads a listener's channels from static maps alone, as a Mac
+does, and cannot use an input whose mappings are dynamic.
+
+The second input is not a Milan input, in two rules: its port has an
+AUDIO_MAP (5.3.3.7: "The STREAM_PORT_INPUT descriptors shall not have any
+attached AUDIO_MAP descriptors"), and it lists one channel count where 6.5
+has an input list all five. Its eight static mappings take every channel of
+its one format, and a format of fewer channels would leave some of them
+naming channels the stream no longer has. `verify_models.py` lets the model
+through by naming that input (`STATIC_INPUT_MODELS`); every other Milan rule
+holds for the model.
+
+The two inputs are separate in the model and in the entity: each has its
+own clusters, both can be connected at once, and each is received on its
+own. The model does not say that only one of them is meant to be used at a
+time. AEM has no way to say that of two stream inputs of one configuration.
 
 ## Tone controls
 

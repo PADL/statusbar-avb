@@ -57,7 +57,8 @@ python3 python/aemxml/aemxml_tool.py json2bin examples/crf-generator.json \
 ## `entity_tone_controls.bin`
 
 The model `entity_tone_controls.json` beside it, compiled the same way:
-`examples/audio-tones-aaf.json` with other tone controls
+`examples/audio-aaf.json` with tone controls other than those of
+`examples/audio-tones-aaf.json`
 (`avb_entity_tone_controls.hpp`), for what the audio entity does with a
 control it cannot use. Tone 1 has both controls with ranges wider than a
 tone can play (1 Hz to 100 kHz, up to +20 dBFS); tone 2 a LINEAR_UINT16

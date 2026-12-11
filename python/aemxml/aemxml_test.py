@@ -1999,7 +1999,39 @@ def test_milan_input_ports_have_no_audio_map():
     assert len(faults) == 1 and "STREAM_PORT_INPUT 0" in faults[0], faults
     assert any("AUDIO_MAP" in f for f in rules.milan_model_faults(mapped))
 
+    # A model may name a Stream Input as one set beside its Milan ones for a
+    # controller that reads static maps only: a port mapped from that input
+    # alone is let through, and one mapped from any other input is not.
+    config = mapped.configurations[0]
+    assert rules._input_mapping_faults(config, static_inputs=frozenset({0})) == []
+    assert len(rules._input_mapping_faults(config, static_inputs=frozenset({1}))) == 1
+    assert not any(
+        "AUDIO_MAP" in f
+        for f in rules.milan_model_faults(mapped, static_inputs=frozenset({0}))
+    )
+
     print("  [+] Milan input ports have no AUDIO_MAP: OK")
+
+
+def test_a_static_input_lists_its_one_format():
+    """Milan v1.3 6.5 has a Stream Input list every Base channel count at a rate.
+    An input set beside the Milan ones for a controller that reads static maps
+    lists the one format its maps take, and is let through by name only."""
+    from aemxml.json_reader import read_json
+
+    rules = _verify_models_module()
+    path = Path(__file__).parent.parent.parent / "examples" / "audio-tones-aaf.json"
+    entity = read_json(path.read_text(), variables={"version": "0.0.0-test"})
+    config = entity.configurations[0]
+    assert rules._input_format_faults(config, frozenset({1})) == []
+    faults = rules._input_format_faults(config)
+    assert len(faults) == 1 and "StreamInputAAFStatic" in faults[0], faults
+    assert rules._input_mapping_faults(config, static_inputs=frozenset({1})) == []
+    assert len(rules._input_mapping_faults(config)) == 1
+    assert rules.milan_model_faults(entity, static_inputs=frozenset({1})) == []
+    assert rules.STATIC_INPUT_MODELS["audio-tones-aaf"] == frozenset({1})
+
+    print("  [+] A static input lists its one format: OK")
 
 
 def test_capabilities_say_which_streams_the_entity_has():
@@ -3469,6 +3501,7 @@ def main():
         test_aemxml_ptp_port_flags_are_the_ports,
         test_milan_gptp_clock_source_rules,
         test_milan_input_ports_have_no_audio_map,
+        test_a_static_input_lists_its_one_format,
         test_capabilities_say_which_streams_the_entity_has,
         test_configuration_counts_list_top_level_types_only,
         test_json_to_xml_round_trip,

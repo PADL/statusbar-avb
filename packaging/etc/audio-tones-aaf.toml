@@ -6,7 +6,10 @@
 #     sudo statusbar-avb-entity set audio-tones-aaf
 #
 # It is the `audio-aaf` kind (an AAF and a CRF stream each way at 96 kHz, as a
-# Milan device) with another model: the eight tones of its AAF output, one a
+# Milan device) with another model. It has a second AAF input, STREAM_INPUT 1,
+# whose channels are mapped statically, for a controller that cannot use an
+# input with dynamic mappings; STREAM_INPUT 0 is the Milan one and the CRF
+# input is STREAM_INPUT 2. And the eight tones of its AAF output, one a
 # channel, each have a frequency control in hertz, a gain control in dBFS and
 # a mute control that a controller sets while the tone plays. CONTROL 1, 2 and
 # 3 are tone 1's, up to 22, 23 and 24 for tone 8 (CONTROL 0 is IDENTIFY). Each

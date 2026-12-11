@@ -87,11 +87,17 @@ def _base_formats_described(fmt: int) -> tuple[int, set[int]] | None:
     return (aaf["rate"], counts) if counts else None
 
 
-def _input_format_faults(config) -> list[str]:
+def _input_format_faults(config, static_inputs: frozenset = frozenset()) -> list[str]:
     """6.5: a Stream Input that lists a Base format at a rate lists them all,
-    1, 2, 4, 6 and 8 channels."""
+    1, 2, 4, 6 and 8 channels.
+
+    A Stream Input of @p static_inputs is not held to it: its static mappings take
+    every channel of the one format it lists, and a format of fewer channels would
+    leave some of them naming channels the stream no longer has."""
     faults = []
-    for stream in config.streams_input:
+    for index, stream in enumerate(config.streams_input):
+        if index in static_inputs:
+            continue
         by_rate: dict[int, set[int]] = {}
         for described in map(_base_formats_described, stream.formats):
             if described is not None:
@@ -328,18 +334,34 @@ def _maps_only_am824(config, port) -> bool:
     )
 
 
-def _input_mapping_faults(config, static_am824_inputs: bool = False) -> list[str]:
+def _maps_only_streams(port, streams: frozenset) -> bool:
+    """Whether every static mapping of @p port takes a channel of one of the
+    Stream Inputs @p streams (indexes)."""
+    mappings = [m for amap in port.maps for m in amap.mappings]
+    return bool(mappings) and all(m.stream_index in streams for m in mappings)
+
+
+def _input_mapping_faults(
+    config, static_am824_inputs: bool = False, static_inputs: frozenset = frozenset()
+) -> list[str]:
     """5.3.3.7, 5.3.3.9: a Stream Port Input has no AUDIO_MAP; its mappings are dynamic.
 
     With @p static_am824_inputs, a port whose static mappings all take AM824 stream
     channels is let through: the one rule a Mac-compatible model breaks (a Mac reads
     a listener's channels from static maps only), and only for AM824, which Milan
-    controllers do not connect."""
+    controllers do not connect.
+
+    A port whose static mappings all take channels of the Stream Inputs
+    @p static_inputs is let through too: a model may give a second input, beside
+    its Milan one, to a controller that reads static maps only. That input is no
+    Milan input, and the model says which it is."""
     return [
         f"STREAM_PORT_INPUT {index} of AUDIO_UNIT '{unit.object_name}' has {len(port.maps)} AUDIO_MAP"
         for unit in config.audio_units
         for index, port in enumerate(unit.input_stream_ports)
-        if port.maps and not (static_am824_inputs and _maps_only_am824(config, port))
+        if port.maps
+        and not (static_am824_inputs and _maps_only_am824(config, port))
+        and not _maps_only_streams(port, static_inputs)
     ]
 
 
@@ -383,18 +405,25 @@ def stream_offset_faults(descs) -> list[str]:
     return faults
 
 
-def milan_model_faults(entity, static_am824_inputs: bool = False) -> list[str]:
+def milan_model_faults(
+    entity, static_am824_inputs: bool = False, static_inputs: frozenset = frozenset()
+) -> list[str]:
     """What in @p entity breaks a Milan v1.3 5.3.3 rule a model decides.
 
     Not held here: what the entity adds when it runs as a Milan one (the
     ENTITY capabilities of 5.3.3.1, the 2021 descriptor lengths).
+
+    @p static_inputs are the Stream Inputs (indexes) a model sets beside its Milan
+    ones for a controller that reads static maps only: their ports may have an
+    AUDIO_MAP and they may list one channel count (_input_mapping_faults,
+    _input_format_faults). Every other rule holds for them.
     """
     faults = []
     for config in entity.configurations:
         faults += _cluster_faults(config)
         faults += _output_mapping_faults(config)
-        faults += _input_mapping_faults(config, static_am824_inputs)
-        faults += _input_format_faults(config)
+        faults += _input_mapping_faults(config, static_am824_inputs, static_inputs)
+        faults += _input_format_faults(config, static_inputs)
         faults += _current_format_faults(config)
         faults += _exact_current_format_faults(config)
         faults += _media_clock_stream_faults(config)
@@ -470,6 +499,12 @@ def capability_faults(entity) -> list[str]:
 # _input_mapping_faults); every other Milan rule holds for them.
 STATIC_AM824_INPUT_MODELS = {"am824-aaf-bridge-mac"}
 
+# The models with a Stream Input beside their Milan ones for a controller that
+# reads static maps only, and which input it is: that input's port has an
+# AUDIO_MAP (5.3.3.7 has none) and it lists its one eight-channel format (6.5
+# has all five channel counts). Every other Milan rule holds for the model.
+STATIC_INPUT_MODELS = {"audio-tones-aaf": frozenset({1})}
+
 
 def main() -> int:
     failures = 0
@@ -480,7 +515,9 @@ def main() -> int:
         try:
             entity = read_json(str(path), variables=variables)
             if faults := milan_model_faults(
-                entity, path.stem in STATIC_AM824_INPUT_MODELS
+                entity,
+                path.stem in STATIC_AM824_INPUT_MODELS,
+                STATIC_INPUT_MODELS.get(path.stem, frozenset()),
             ):
                 raise ValueError("not a Milan model: " + "; ".join(faults))
             if faults := capability_faults(entity):

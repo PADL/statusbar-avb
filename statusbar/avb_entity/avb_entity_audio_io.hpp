@@ -78,7 +78,8 @@ using AudioProcessCallback = statusbar::sg14::inplace_function<void(std::span<fl
 /// which of them it has and at which index: the model it ships with
 /// (examples/dual.json) has all three each way, and a model with no AM824
 /// stream (examples/audio-aaf.json, and examples/audio-tones-aaf.json with a
-/// frequency, a gain and a mute CONTROL for each tone) makes an AAF and CRF entity. An AM824
+/// frequency, a gain and a mute CONTROL for each tone and a second AAF input
+/// with static mappings) makes an AAF and CRF entity. An AM824
 /// talker transmits to am824_talker_dest_mac and an AAF one to
 /// aaf_talker_dest_mac. The single stream RX port joins the multicast groups
 /// and dispatches received frames by stream_id. The audio talkers carry the

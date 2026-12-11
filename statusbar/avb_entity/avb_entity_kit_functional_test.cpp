@@ -5995,6 +5995,43 @@ TEST(avb_entity_kit_mappings, a_kit_started_again_with_no_state_directory_keeps_
     stop_both(pair);
 }
 
+// examples/audio-tones-aaf.json has two AAF inputs, each with a stream port of its own. The first port's
+// mappings are dynamic, as Milan has them (v1.3 5.3.3.7): they begin in order from its own stream and take
+// no other stream's channels. The second port has the model's AUDIO_MAP, for a controller that reads a
+// listener's channels from static maps alone: no controller changes it. Both inputs are open at once.
+TEST(avb_entity_kit_mappings, of_the_tones_models_two_aaf_inputs_the_first_is_mapped_dynamically_and_the_second_statically)
+{
+    for (std::string_view const profile : {std::string_view{"milan13"}, std::string_view{"classic"}}) {
+        auto config = tones_config({});
+        config.atdecc_profile = std::string{profile};
+        KitUnderTest kit{std::move(config)};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        auto const& aem = kit->host().components().aem_handler;
+        EXPECT_TRUE(aem.has_dynamic_map(PORT_INPUT, 0));
+        EXPECT_FALSE(aem.has_dynamic_map(PORT_INPUT, 1));
+
+        auto const map = reported_map(kit, 0);
+        EXPECT_EQ(map.status, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(map.mappings == first_eight(0));
+        DynamicAudioMapping const from_the_static_input{
+            .stream_index = 1, .stream_channel = 0, .cluster_offset = 0, .cluster_channel = 0};
+        EXPECT_EQ(remove_mappings(kit, 0, {first_eight(0).front()}), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(add_mappings(kit, 0, {from_the_static_input}), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+
+        // "its mappings are static" (5.4.2.26, 5.4.2.27): read with READ_DESCRIPTOR of its AUDIO_MAP.
+        EXPECT_EQ(reported_map(kit, 1).status, atdecc::AEM_STATUS_NOT_SUPPORTED);
+        EXPECT_EQ(add_mappings(kit, 1, {from_the_static_input}), atdecc::AEM_STATUS_NOT_SUPPORTED);
+        EXPECT_EQ(remove_mappings(kit, 1, {from_the_static_input}), atdecc::AEM_STATUS_NOT_SUPPORTED);
+
+        auto const* const listener = kit->listener();
+        EXPECT_TRUE(listener != nullptr && listener->slot_for(0) != nullptr && listener->slot_for(1) != nullptr);
+        EXPECT_TRUE(listener != nullptr && listener->slot_for(0)->spec.format.kind == StreamKind::aaf);
+        EXPECT_TRUE(listener != nullptr && listener->slot_for(1)->spec.format.kind == StreamKind::aaf);
+        EXPECT_TRUE(listener != nullptr && listener->slot_for(2)->spec.format.kind == StreamKind::crf);
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+}
+
 //
 // READ_DESCRIPTOR of a STREAM descriptor - IEEE 1722.1-2021 Table 7-8
 //

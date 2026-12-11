@@ -396,6 +396,73 @@ TEST(audio_io_model, the_model_with_no_am824_stream_makes_an_aaf_and_crf_entity)
     entity.print_state();  // with no AM824 stream to speak of
 }
 
+// examples/audio-tones-aaf.json has two AAF stream inputs and a CRF one. The first is the Milan input: its
+// stream port has no AUDIO_MAP, so its mappings are dynamic (Milan v1.3 5.3.3.7), and it lists every Base
+// channel count (6.5). The second is for a controller that reads a listener's channels from static maps
+// alone: it lists its one eight-channel format, and has a stream port of its own whose AUDIO_MAP takes each
+// channel of that stream to a cluster of that port. The CRF input is the third, and the clock source that
+// follows it is located there.
+TEST(audio_io_model, the_tones_model_has_a_milan_aaf_input_and_one_with_static_mappings)
+{
+    auto blob = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_audio_tones_aaf.bin");
+    auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage.has_value());
+    auto const descriptor = [&](uint16_t const type, uint16_t const index) { return storage->get_descriptor(0, type, index); };
+    EXPECT_TRUE(descriptor(atdecc::aem::DESCRIPTOR_STREAM_INPUT, 2).has_value());
+    EXPECT_FALSE(descriptor(atdecc::aem::DESCRIPTOR_STREAM_INPUT, 3).has_value());
+    EXPECT_TRUE(descriptor(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 1).has_value());
+    EXPECT_FALSE(descriptor(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 2).has_value());
+
+    atdecc::aem::DescriptorStream milan_input{};
+    atdecc::aem::DescriptorStream static_input{};
+    span_load_padded(milan_input, *descriptor(atdecc::aem::DESCRIPTOR_STREAM_INPUT, 0));
+    span_load_padded(static_input, *descriptor(atdecc::aem::DESCRIPTOR_STREAM_INPUT, 1));
+    EXPECT_TRUE(milan_input.current_format == static_input.current_format);  // AAF, 96 kHz, 8 channels, 32 bit
+    EXPECT_EQ(milan_input.number_of_formats.get(), uint16_t{1});             // one "up to" eight channels
+    EXPECT_EQ(static_input.number_of_formats.get(), uint16_t{1});            // eight channels and no other count
+    EXPECT_FALSE(milan_input.stream_formats[0] == static_input.stream_formats[0]);
+
+    atdecc::aem::DescriptorStreamPort milan_port{};
+    atdecc::aem::DescriptorStreamPort static_port{};
+    span_load_padded(milan_port, *descriptor(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0));
+    span_load_padded(static_port, *descriptor(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 1));
+    EXPECT_EQ(milan_port.number_of_maps.get(), uint16_t{0});
+    EXPECT_EQ(milan_port.number_of_clusters.get(), uint16_t{8});
+    EXPECT_EQ(static_port.number_of_maps.get(), uint16_t{1});
+    EXPECT_EQ(static_port.number_of_clusters.get(), uint16_t{8});
+    EXPECT_EQ(static_port.base_cluster.get(), uint16_t{8});  // its own clusters, after the Milan port's
+
+    atdecc::aem::DescriptorAudioMap map{};
+    span_load_padded(map, *descriptor(atdecc::aem::DESCRIPTOR_AUDIO_MAP, static_port.base_map.get()));
+    EXPECT_EQ(map.number_of_mappings.get(), uint16_t{8});
+    for (uint16_t channel = 0; channel < 8; ++channel) {
+        auto const& mapping = map.mappings.at(channel);
+        EXPECT_EQ(mapping.mapping_stream_index.get(), uint16_t{1});
+        EXPECT_EQ(mapping.mapping_stream_channel.get(), channel);
+        EXPECT_EQ(mapping.mapping_cluster_offset.get(), channel);
+        EXPECT_EQ(mapping.mapping_cluster_channel.get(), uint16_t{0});
+    }
+
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(std::move(blob)));
+    EXPECT_TRUE(result.has_value());
+    if (!result.has_value()) {
+        return;
+    }
+    auto const& entity = **result;
+    EXPECT_EQ(entity.channels(), size_t{8});
+    auto const& specs = entity.listener_specs();
+    EXPECT_EQ(specs.size(), size_t{3});
+    if (specs.size() != 3) {
+        return;
+    }
+    EXPECT_TRUE(specs[0].index == 0 && specs[0].format.kind == StreamKind::aaf);
+    EXPECT_TRUE(specs[1].index == 1 && specs[1].format.kind == StreamKind::aaf);
+    EXPECT_TRUE(specs[2].index == 2 && specs[2].format.kind == StreamKind::crf);
+    EXPECT_TRUE(entity.crf_clock_source_index().has_value());
+    EXPECT_EQ(*entity.crf_clock_source_index(), uint16_t{1});
+    entity.print_state();  // with two AAF inputs to speak of
+}
+
 TEST(audio_io_model, crf_stream_output_is_milan_48k)
 {
     // The CRF (STREAM_OUTPUT[2]) descriptor must advertise the exact Milan Clock
@@ -984,8 +1051,9 @@ TEST(audio_io_tones, a_mute_takes_0_and_255_and_nothing_else)
 
 // examples/audio-aaf.json is the model as the Milan tests ran it, and stays so: its one CONTROL is IDENTIFY, it
 // carries no tone's symbol, and its tones play as the entity is configured. examples/audio-tones-aaf.json is that
-// model with the sixteen controls and nothing else changed but its model name.
-TEST(audio_io_tones, the_tested_aaf_model_has_no_tone_controls_and_the_tones_model_differs_in_them_alone)
+// model with the tone controls and a second AAF input after the first: what the tested model has is in the tones
+// model unchanged, its CRF input one index further on.
+TEST(audio_io_tones, the_tested_aaf_model_has_no_tone_controls_and_what_it_has_is_in_the_tones_model_unchanged)
 {
     auto blob = testdata_blob("entity_audio_aaf.bin");
     auto tones_blob = testdata_blob("entity_audio_tones_aaf.bin");
@@ -997,24 +1065,35 @@ TEST(audio_io_tones, the_tested_aaf_model_has_no_tone_controls_and_the_tones_mod
     for (auto const& tone : TONE_SYMBOLS) {
         EXPECT_FALSE(storage->find_by_symbol(symbol_code(tone.frequency_hz)).has_value());
         EXPECT_FALSE(storage->find_by_symbol(symbol_code(tone.gain_dbfs)).has_value());
+        EXPECT_FALSE(storage->find_by_symbol(symbol_code(tone.mute)).has_value());
     }
-    // Every stream, stream port, cluster, map, clock source and clock domain of the one is the other's, octet for octet.
-    for (uint16_t const type :
-         {atdecc::aem::DESCRIPTOR_STREAM_INPUT,
-          atdecc::aem::DESCRIPTOR_STREAM_OUTPUT,
-          atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT,
-          atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT,
-          atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER,
-          atdecc::aem::DESCRIPTOR_AUDIO_MAP,
-          atdecc::aem::DESCRIPTOR_CLOCK_SOURCE,
-          atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN,
-          atdecc::aem::DESCRIPTOR_AVB_INTERFACE}) {
-        for (uint16_t index = 0; index < 17; ++index) {
-            auto const tested = storage->get_descriptor(0, type, index);
-            auto const tones = tones_storage->get_descriptor(0, type, index);
-            EXPECT_EQ(tested.has_value(), tones.has_value());
-            EXPECT_TRUE(!tested.has_value() || !tones.has_value() || std::ranges::equal(*tested, *tones));
-        }
+    // Each of these descriptors of the tested model is the tones model's, octet for octet but for its own
+    // index: both streams each way, the Milan input's stream port and its clusters, the Internal clock
+    // source, the clock domain and the AVB interface.
+    struct Same
+    {
+        uint16_t type;
+        uint16_t tested;
+        uint16_t tones;
+    };
+    std::vector<Same> same{
+        {atdecc::aem::DESCRIPTOR_STREAM_INPUT, 0, 0},
+        {atdecc::aem::DESCRIPTOR_STREAM_INPUT, 1, 2},
+        {atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, 0, 0},
+        {atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, 1, 1},
+        {atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0, 0},
+        {atdecc::aem::DESCRIPTOR_CLOCK_SOURCE, 0, 0},
+        {atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, 0, 0},
+        {atdecc::aem::DESCRIPTOR_AVB_INTERFACE, 0, 0}};
+    for (uint16_t cluster = 0; cluster < 8; ++cluster) {
+        same.push_back({atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER, cluster, cluster});
+    }
+    for (auto const& one : same) {
+        auto const tested = storage->get_descriptor(0, one.type, one.tested);
+        auto const tones = tones_storage->get_descriptor(0, one.type, one.tones);
+        EXPECT_TRUE(tested.has_value() && tones.has_value());
+        // Octets 2 and 3 are the descriptor's own index.
+        EXPECT_TRUE(tested.has_value() && tones.has_value() && std::ranges::equal(tested->subspan(4), tones->subspan(4)));
     }
 
     auto config = make_config_with_blob(std::move(blob));
@@ -1022,7 +1101,7 @@ TEST(audio_io_tones, the_tested_aaf_model_has_no_tone_controls_and_the_tones_mod
     auto result = AvbEntityAudioIO::create(std::move(config));
     EXPECT_TRUE(result.has_value());
     auto const counts = (*result)->tone_control_counts();
-    EXPECT_EQ(counts.frequency + counts.gain + counts.unusable, size_t{0});
+    EXPECT_EQ(counts.frequency + counts.gain + counts.mute + counts.unusable, size_t{0});
     TonePlayer player{**result};
     auto const heard = player.second_of(5);
     EXPECT_TRUE(plays_at(heard, 440.0));

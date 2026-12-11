@@ -24,7 +24,7 @@
         "AUDIO_SINK",
         "MEDIA_CLOCK_SINK"
       ],
-      "stream_sinks": 2
+      "stream_sinks": 3
     },
     "configurations": [
       {
@@ -55,6 +55,28 @@
             "localized_description": {
               "en": "StreamInputAAF"
             }
+          },
+          {
+            "name": "StreamInputAAFStatic",
+            "symbol": "aaf_static_in",
+            "format": {
+              "type": "AAF",
+              "rate": 96000,
+              "channels": 8,
+              "depth": 32
+            },
+            "formats": [
+              {
+                "type": "AAF",
+                "rate": 96000,
+                "channels": 8,
+                "depth": 32
+              }
+            ],
+            "flags": [
+              "CLASS_A"
+            ],
+            "buffer_length": 2126000
           },
           {
             "name": "StreamInputCRF",
@@ -138,6 +160,92 @@
                   {
                     "name": "Input 8",
                     "channels": 1
+                  }
+                ]
+              },
+              {
+                "clusters": [
+                  {
+                    "name": "Static Input 1",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Static Input 2",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Static Input 3",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Static Input 4",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Static Input 5",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Static Input 6",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Static Input 7",
+                    "channels": 1
+                  },
+                  {
+                    "name": "Static Input 8",
+                    "channels": 1
+                  }
+                ],
+                "maps": [
+                  {
+                    "stream": 1,
+                    "stream_ch": 0,
+                    "cluster": 0,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 1,
+                    "cluster": 1,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 2,
+                    "cluster": 2,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 3,
+                    "cluster": 3,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 4,
+                    "cluster": 4,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 5,
+                    "cluster": 5,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 6,
+                    "cluster": 6,
+                    "cluster_ch": 0
+                  },
+                  {
+                    "stream": 1,
+                    "stream_ch": 7,
+                    "cluster": 7,
+                    "cluster_ch": 0
                   }
                 ]
               }
@@ -655,7 +763,7 @@
             "name": "CRFInput",
             "type": "INPUT_STREAM",
             "location_type": 5,
-            "location_index": 1,
+            "location_index": 2,
             "localized_description": {
               "en": "CRF Input"
             }
