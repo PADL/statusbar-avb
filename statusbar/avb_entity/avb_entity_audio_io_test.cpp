@@ -13,6 +13,7 @@
 
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
+#include "statusbar/avb_entity/avb_entity_tone_controls.hpp"
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_input.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
@@ -29,11 +30,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -686,6 +689,339 @@ TEST(audio_io_clocking, set_clock_source_switches_active_rate_source)
 
     // Invalid selection: not one of the domain's authored sources.
     EXPECT_EQ(run_set(5), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+}
+
+//
+// Tone controls (avb_entity_tone_controls.hpp): a frequency and a gain CONTROL for each tone of the model,
+// set by SET_CONTROL while the tone plays.
+//
+
+namespace {
+
+auto testdata_blob(char const* const name) -> std::vector<uint8_t>
+{
+    return load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / name);
+}
+
+/// An entity played on told time: each wake one packet interval after the one before, none read from a clock.
+struct TonePlayer
+{
+    AvbEntityAudioIO& entity;
+    std::vector<float> heard{};
+    sm::TimePoint time{SM_NOW};
+
+    /// At least @p frames more frames of every channel, interleaved.
+    auto play(size_t const frames) -> std::vector<float>
+    {
+        heard.clear();
+        entity.set_audio_callback(
+            [this](std::span<float> const samples, size_t) { heard.insert(heard.end(), samples.begin(), samples.end()); });
+        while (heard.size() < frames * entity.channels()) {
+            entity.process_audio(time, RAW_NOW);
+            time += std::chrono::microseconds{125};
+        }
+        return heard;
+    }
+
+    /// The next second of channel @p channel.
+    auto second_of(size_t const channel) -> std::vector<float>
+    {
+        auto const all = play(AvbEntityAudioIO::SAMPLE_RATE);
+        std::vector<float> one(AvbEntityAudioIO::SAMPLE_RATE);
+        for (size_t i = 0; i < one.size(); ++i) {
+            one[i] = all[(i * entity.channels()) + channel];
+        }
+        return one;
+    }
+};
+
+/// The frequency of the tone in @p samples: its whole cycles, from the first rise through zero to the last.
+auto tone_frequency(std::span<float const> const samples) -> double
+{
+    size_t rises = 0;
+    size_t first = 0;
+    size_t last = 0;
+    for (size_t i = 1; i < samples.size(); ++i) {
+        if (samples[i - 1] < 0.0F && samples[i] >= 0.0F) {
+            first = rises == 0 ? i : first;
+            last = i;
+            ++rises;
+        }
+    }
+    return rises < 2 ? 0.0 : static_cast<double>(rises - 1) * AvbEntityAudioIO::SAMPLE_RATE / static_cast<double>(last - first);
+}
+
+/// The peak amplitude of the sine in @p samples, from its mean square.
+auto tone_amplitude(std::span<float const> const samples) -> double
+{
+    double sum = 0.0;
+    for (float const s : samples) {
+        sum += static_cast<double>(s) * static_cast<double>(s);
+    }
+    return std::sqrt(2.0 * sum / static_cast<double>(samples.size()));
+}
+
+/// Whether the tone in @p samples is at @p hz to a part in a thousand: what the oscillator's single precision gives.
+auto plays_at(std::span<float const> const samples, double const hz) -> bool
+{
+    return std::abs(tone_frequency(samples) - hz) <= hz * 0.001;
+}
+
+/// Whether the tone in @p samples has the peak amplitude @p amplitude to a part in a hundred.
+auto as_loud_as(std::span<float const> const samples, double const amplitude) -> bool
+{
+    return std::abs(tone_amplitude(samples) - amplitude) <= amplitude * 0.01;
+}
+
+/// A SET_CONTROL of CONTROL @p index to the one float @p value: the status the entity answers.
+auto set_float_control(AvbEntityAudioIO& entity, uint16_t const index, float const value) -> uint8_t
+{
+    atdecc::aem::AemControlPayloadHeader const payload{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index};
+    std::vector<uint8_t> body(atdecc::aem::AemControlPayloadHeader::LENGTH + sizeof(float), 0);
+    span_store(std::span<uint8_t>{body}, payload);
+    span_store(
+        std::span<uint8_t>{body}.subspan(atdecc::aem::AemControlPayloadHeader::LENGTH),
+        ieee::quadlet_t{std::bit_cast<uint32_t>(value)});
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+    std::array<uint8_t, 128> out{};
+    return entity.components().aem_handler.handle_command(header, body, std::span<uint8_t>{out}).status;
+}
+
+/// The one float a GET_CONTROL of CONTROL @p index answers; not a number when it answers anything else.
+auto get_float_control(AvbEntityAudioIO& entity, uint16_t const index) -> float
+{
+    atdecc::aem::AemControlPayloadHeader const payload{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index};
+    std::vector<uint8_t> body(atdecc::aem::AemControlPayloadHeader::LENGTH, 0);
+    span_store(std::span<uint8_t>{body}, payload);
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_GET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+    std::array<uint8_t, 128> out{};
+    auto const response = entity.components().aem_handler.handle_command(header, body, std::span<uint8_t>{out});
+    auto const values = std::span<uint8_t const>{out}.first(response.size).subspan(atdecc::aem::AemControlPayloadHeader::LENGTH);
+    return tone_control_payload(values).value_or(std::numeric_limits<float>::quiet_NaN());
+}
+
+/// CONTROL indexes in examples/audio-aaf.json: IDENTIFY is 0, then tone n's frequency and gain (n from 1).
+constexpr auto frequency_control(uint16_t const n) -> uint16_t
+{
+    return static_cast<uint16_t>((2 * n) - 1);
+}
+constexpr auto gain_control(uint16_t const n) -> uint16_t
+{
+    return static_cast<uint16_t>(2 * n);
+}
+
+}  // namespace
+
+// examples/audio-aaf.json gives each of its eight tones a FREQUENCY control in hertz and a GAIN control in
+// dBFS (IEEE 1722.1-2021 7.3.5.66, 7.3.5.5), each one LINEAR_FLOAT value, under the symbols the entity binds.
+TEST(audio_io_tones, the_aaf_model_has_a_frequency_and_a_gain_control_for_each_of_its_eight_tones)
+{
+    auto blob = testdata_blob("entity_audio_aaf.bin");
+    auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage.has_value());
+    for (uint16_t n = 1; n <= MAX_TONE_CONTROLS; ++n) {
+        auto const frequency = storage->find_by_symbol(symbol_code(TONE_SYMBOLS[n - 1U].frequency_hz));
+        auto const gain = storage->find_by_symbol(symbol_code(TONE_SYMBOLS[n - 1U].gain_dbfs));
+        EXPECT_TRUE(frequency.has_value() && gain.has_value());
+        if (!frequency.has_value() || !gain.has_value()) {
+            return;
+        }
+        EXPECT_EQ(frequency->descriptor_type.get(), atdecc::aem::DESCRIPTOR_CONTROL);
+        EXPECT_EQ(frequency->descriptor_index.get(), frequency_control(n));
+        EXPECT_EQ(gain->descriptor_type.get(), atdecc::aem::DESCRIPTOR_CONTROL);
+        EXPECT_EQ(gain->descriptor_index.get(), gain_control(n));
+
+        atdecc::aem::DescriptorControl control{};
+        span_load_padded(control, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, frequency_control(n)));
+        EXPECT_TRUE(control.control_type == atdecc::aem::CONTROL_TYPE_FREQUENCY);
+        auto const hertz = atdecc::aem::linear_entry<float>(control, 0);
+        EXPECT_TRUE(hertz.has_value() && hertz->minimum() == 20.0F && hertz->maximum() == 20'000.0F && hertz->current() == 1000.0F);
+        span_load_padded(control, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, gain_control(n)));
+        EXPECT_TRUE(control.control_type == atdecc::aem::CONTROL_TYPE_GAIN);
+        auto const dbfs = atdecc::aem::linear_entry<float>(control, 0);
+        EXPECT_TRUE(dbfs.has_value() && dbfs->minimum() == -100.0F && dbfs->maximum() == 0.0F && dbfs->current() == -20.0F);
+    }
+    // The IDENTIFY control and sixteen more.
+    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 17).has_value());
+    EXPECT_TRUE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 16).has_value());
+
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(std::move(blob)));
+    EXPECT_TRUE(result.has_value());
+    auto const counts = (*result)->tone_control_counts();
+    EXPECT_EQ(counts.frequency, size_t{8});
+    EXPECT_EQ(counts.gain, size_t{8});
+    EXPECT_EQ(counts.unusable, size_t{0});
+}
+
+// A tone with controls starts at what they hold in the model, whatever the entity was configured with.
+TEST(audio_io_tones, a_tone_starts_at_the_frequency_and_level_its_controls_hold)
+{
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_aaf.bin")));
+    EXPECT_TRUE(result.has_value());
+    TonePlayer player{**result};
+    for (size_t const channel : {size_t{0}, size_t{7}}) {
+        auto const heard = player.second_of(channel);
+        EXPECT_TRUE(plays_at(heard, 1000.0));
+        EXPECT_TRUE(as_loud_as(heard, 0.1));  // -20 dBFS
+    }
+    EXPECT_EQ(get_float_control(**result, frequency_control(1)), 1000.0F);
+    EXPECT_EQ(get_float_control(**result, gain_control(1)), -20.0F);
+}
+
+// A model with no tone controls (examples/dual.json) leaves every tone as the entity was configured.
+TEST(audio_io_tones, a_model_with_no_tone_controls_plays_the_configured_tone)
+{
+    auto config = make_config_with_blob(load_file(entity_audio_bin_path()));
+    config.tone_freq_hz = 2000.0;
+    config.tone_amplitude = 0.25F;
+    auto result = AvbEntityAudioIO::create(std::move(config));
+    EXPECT_TRUE(result.has_value());
+    auto const counts = (*result)->tone_control_counts();
+    EXPECT_EQ(counts.frequency + counts.gain + counts.unusable, size_t{0});
+    TonePlayer player{**result};
+    auto const heard = player.second_of(3);
+    EXPECT_TRUE(plays_at(heard, 2000.0));
+    EXPECT_TRUE(as_loud_as(heard, 0.25));
+}
+
+TEST(audio_io_tones, a_set_control_moves_its_tone_and_no_other)
+{
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_aaf.bin")));
+    EXPECT_TRUE(result.has_value());
+    auto& entity = **result;
+    TonePlayer player{entity};
+    (void)player.play(1000);
+
+    EXPECT_EQ(set_float_control(entity, frequency_control(3), 440.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_float_control(entity, gain_control(3), -6.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(get_float_control(entity, frequency_control(3)), 440.0F);
+    EXPECT_EQ(get_float_control(entity, gain_control(3)), -6.0F);
+    // The last tone's controls are the sixteenth pair the entity binds.
+    EXPECT_EQ(set_float_control(entity, frequency_control(8), 5000.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_float_control(entity, gain_control(8), -40.0F), atdecc::AEM_STATUS_SUCCESS);
+    // The media thread takes what the controls ask for at its next packet.
+    (void)player.play(AvbEntityAudioIO::SAMPLE_RATE / 100);
+
+    auto const all = player.play(AvbEntityAudioIO::SAMPLE_RATE);
+    auto const channel = [&all, &entity](size_t const ch) {
+        std::vector<float> one(AvbEntityAudioIO::SAMPLE_RATE);
+        for (size_t i = 0; i < one.size(); ++i) {
+            one[i] = all[(i * entity.channels()) + ch];
+        }
+        return one;
+    };
+    EXPECT_TRUE(plays_at(channel(2), 440.0));
+    EXPECT_TRUE(as_loud_as(channel(2), 0.501187));  // -6 dBFS
+    EXPECT_TRUE(plays_at(channel(7), 5000.0));
+    EXPECT_TRUE(as_loud_as(channel(7), 0.01));  // -40 dBFS
+    for (size_t const other : {size_t{0}, size_t{1}, size_t{3}, size_t{6}}) {
+        EXPECT_TRUE(plays_at(channel(other), 1000.0));
+        EXPECT_TRUE(as_loud_as(channel(other), 0.1));
+    }
+}
+
+// The model's range is checked before the entity sees the value (IEEE 1722.1-2021 7.3.5.2.1), and a value
+// that is refused leaves the tone and the control as they were.
+TEST(audio_io_tones, a_value_outside_the_models_range_is_refused_and_changes_nothing)
+{
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_aaf.bin")));
+    EXPECT_TRUE(result.has_value());
+    auto& entity = **result;
+    for (float const hz : {0.0F, 19.0F, 20'001.0F, -1000.0F, std::numeric_limits<float>::quiet_NaN()}) {
+        EXPECT_EQ(set_float_control(entity, frequency_control(1), hz), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    }
+    for (float const dbfs : {0.5F, -100.5F, std::numeric_limits<float>::quiet_NaN()}) {
+        EXPECT_EQ(set_float_control(entity, gain_control(1), dbfs), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    }
+    EXPECT_EQ(get_float_control(entity, frequency_control(1)), 1000.0F);
+    EXPECT_EQ(get_float_control(entity, gain_control(1)), -20.0F);
+    TonePlayer player{entity};
+    auto const heard = player.second_of(0);
+    EXPECT_TRUE(plays_at(heard, 1000.0));
+    EXPECT_TRUE(as_loud_as(heard, 0.1));
+
+    // The ends of the range are in it.
+    EXPECT_EQ(set_float_control(entity, frequency_control(1), 20.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_float_control(entity, frequency_control(1), 20'000.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_float_control(entity, gain_control(1), 0.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_float_control(entity, gain_control(1), -100.0F), atdecc::AEM_STATUS_SUCCESS);
+}
+
+// testdata/entity_tone_controls.json: tone 1 with ranges wider than a tone can play (CONTROL 1 and 2); tone 2
+// with a LINEAR_UINT16 frequency control (3) and a usable gain control (4); tone 3 with a usable frequency
+// control (5) and a gain control in dB, not dBFS (6); tone 4 with a frequency control holding 0 Hz (7) and no
+// gain control; tones 5 to 8 with none.
+TEST(audio_io_tones, a_control_a_tone_cannot_be_set_by_is_left_out_and_its_tone_plays_as_configured)
+{
+    auto config = make_config_with_blob(testdata_blob("entity_tone_controls.bin"));
+    config.tone_freq_hz = 2000.0;
+    config.tone_amplitude = 0.25F;
+    auto result = AvbEntityAudioIO::create(std::move(config));
+    EXPECT_TRUE(result.has_value());
+    auto& entity = **result;
+    auto const counts = entity.tone_control_counts();
+    EXPECT_EQ(counts.frequency, size_t{2});  // tones 1 and 3
+    EXPECT_EQ(counts.gain, size_t{2});       // tones 1 and 2
+    EXPECT_EQ(counts.unusable, size_t{3});   // CONTROL 3, 6 and 7
+
+    TonePlayer player{entity};
+    auto const all = player.play(AvbEntityAudioIO::SAMPLE_RATE);
+    auto const channel = [&all, &entity](size_t const ch) {
+        std::vector<float> one(AvbEntityAudioIO::SAMPLE_RATE);
+        for (size_t i = 0; i < one.size(); ++i) {
+            one[i] = all[(i * entity.channels()) + ch];
+        }
+        return one;
+    };
+    struct Expected
+    {
+        size_t channel;
+        double hz;
+        double amplitude;
+    };
+    for (auto const& tone :
+         {Expected{.channel = 0, .hz = 440.0, .amplitude = 0.501187},  // both from its controls
+          Expected{.channel = 1, .hz = 2000.0, .amplitude = 0.01},     // -40 dBFS from its gain control
+          Expected{.channel = 2, .hz = 250.0, .amplitude = 0.25},      // 250 Hz from its frequency control
+          Expected{.channel = 3, .hz = 2000.0, .amplitude = 0.25},     // neither
+          Expected{.channel = 7, .hz = 2000.0, .amplitude = 0.25}}) {
+        EXPECT_TRUE(plays_at(channel(tone.channel), tone.hz));
+        EXPECT_TRUE(as_loud_as(channel(tone.channel), tone.amplitude));
+    }
+}
+
+// Whatever range the model gives a control, its tone takes a frequency below half the sample rate and a
+// level at or below full scale alone.
+TEST(audio_io_tones, a_value_the_model_allows_and_no_tone_can_play_is_refused)
+{
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_tone_controls.bin")));
+    EXPECT_TRUE(result.has_value());
+    auto& entity = **result;
+    // Tone 1's frequency control allows 1 Hz to 100 kHz, its gain control -100 to +20 dBFS.
+    EXPECT_EQ(set_float_control(entity, 1, 60'000.0F), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(set_float_control(entity, 1, 48'000.0F), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(set_float_control(entity, 2, 6.0F), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(get_float_control(entity, 1), 440.0F);
+    EXPECT_EQ(get_float_control(entity, 2), -6.0F);
+    EXPECT_EQ(set_float_control(entity, 1, 47'000.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_float_control(entity, 2, 0.0F), atdecc::AEM_STATUS_SUCCESS);
+
+    TonePlayer player{entity};
+    (void)player.play(AvbEntityAudioIO::SAMPLE_RATE / 100);
+    auto const heard = player.second_of(0);
+    EXPECT_TRUE(plays_at(heard, 47'000.0));
+    EXPECT_TRUE(as_loud_as(heard, 1.0));
+
+    // A control that was left out is still a control of the model: it keeps the value it is given, and its
+    // tone does not move (tone 3's gain control, in dB).
+    EXPECT_EQ(set_float_control(entity, 6, -60.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(get_float_control(entity, 6), -60.0F);
+    (void)player.play(AvbEntityAudioIO::SAMPLE_RATE / 100);
+    EXPECT_TRUE(as_loud_as(player.second_of(2), 0.5));  // the default tone_amplitude
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_audio_io_test)

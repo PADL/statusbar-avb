@@ -80,6 +80,13 @@ part it wants. In the code:
   symbol table, so callbacks registered for absent symbols never match. Do
   not add symbol validation that would reject a registration because the
   current model leaves it out.
+- The audio entity's tones are an instance. `AvbEntityAudioIO` binds
+  `tone_<n>_frequency_hz` and `tone_<n>_gain_dbfs` for each of its first
+  eight tones (`avb_entity_tone_controls.hpp`): with a model that has them
+  (`examples/audio-aaf.json`) a controller sets each tone's frequency and
+  level while it plays, and with a model that has none every tone plays
+  `tone.freq_hz` at `tone.amplitude`. See "Tone controls" in
+  `examples/README.md`.
 
 Validation stays loud where it protects correctness (stream format vs
 cluster mismatch, unknown format words, over-capacity tables) — the

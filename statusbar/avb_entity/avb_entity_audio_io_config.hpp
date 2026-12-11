@@ -558,10 +558,13 @@ struct AvbEntityAudioIOConfig
     /// DSP filter Q factor
     double filter_q{0.707};
 
-    /// Stream test-tone frequency (Hz) generated per channel. Default 96000/7.
+    /// Stream test-tone frequency (Hz) of each channel whose model has no frequency
+    /// control (avb_entity_tone_controls.hpp); one that has starts at its control's
+    /// value. Default 96000/7.
     double tone_freq_hz{96000.0 / 7.0};
 
-    /// Stream test-tone amplitude (0..1 linear).
+    /// Stream test-tone amplitude (0..1 linear) of each channel whose model has no
+    /// gain control.
     float tone_amplitude{0.5F};
 
     /// Entity name (displayed in ATDECC controllers)

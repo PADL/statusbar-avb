@@ -35,7 +35,7 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 |------|-------|--------|
 | `bridge.json` | 1 AM824 in + 1 out | `AvbEntityAm824IO` |
 | `dual.json` | 2 in (AM824, AAF) + 3 out (AM824, AAF, CRF) | `AvbEntityAudioIO` |
-| `audio-aaf.json` | 2 in (AAF, CRF) + 2 out (AAF, CRF), 96 kHz: `dual.json` with no AM824 stream, one stream port each way, clock sources Internal and the CRF input | `AvbEntityAudioIO`, run with `--descriptor-storage` naming `entity_audio_aaf.bin` |
+| `audio-aaf.json` | 2 in (AAF, CRF) + 2 out (AAF, CRF), 96 kHz: `dual.json` with no AM824 stream, one stream port each way, clock sources Internal and the CRF input; and for each of the eight tones of its AAF output a frequency and a gain CONTROL (below) | `AvbEntityAudioIO`, run with `--descriptor-storage` naming `entity_audio_aaf.bin` |
 | `tone.json` | talker, 3 out (AM824, AAF, CRF) + a CRF clock input | `AvbEntityToneGenerator` (All) |
 | `tone-aaf.json` | talker, 1 out (AAF) + a CRF clock input | ToneGenerator (AafOnly) |
 | `tone-aaf-crf.json` | talker, 2 out (AAF, CRF) + a CRF clock input | ToneGenerator (AafCrf) |
@@ -44,6 +44,42 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 | `am824-aaf-bridge-redundant.json` | the bridge model on two AVB interfaces (Milan v1.3 Section 8): its AAF and CRF outputs and inputs each with a copy on AVB_INTERFACE 1, the two of a pair naming each other in redundant_streams, each mapping and clock source of one mirrored on the other; run with `interface_1`; entity model ID `70:b3:d5:ff:fe:ed:c0:06` | `AvbEntityAm824AafBridge`, sending each output's audio on both interfaces and taking each input's from whichever network has it |
 | `crf-generator.json` | talker, 1 out (CRF); clock sources Local, gPTP, system time and IEEE 1588 PTP | none yet: a dedicated media clock reference (Milan v1.3 Table 7.3) |
 | `simple_stereo.json` | 2-ch stereo AM824 in + out | the `descriptor_storage_cross_check` fixture |
+
+## Tone controls
+
+`audio-aaf.json` gives the AUDIO_UNIT sixteen CONTROL descriptors after the
+IDENTIFY control, two for each tone the entity plays on its output, tone *n*
+(1 to 8) being channel *n* of the AAF stream output:
+
+| CONTROL | Name | Symbol | Control type | Value | Range | Default |
+|---------|------|--------|--------------|-------|-------|---------|
+| 2*n* - 1 | `Tone n Frequency` | `tone_<n>_frequency_hz` | FREQUENCY (IEEE 1722.1-2021 7.3.5.66) | one LINEAR_FLOAT, hertz | 20 to 20000, step 1 | 1000 |
+| 2*n* | `Tone n Gain` | `tone_<n>_gain_dbfs` | GAIN (7.3.5.5) | one LINEAR_FLOAT, dBFS, the tone's peak level | -100 to 0, step 0.1 | -20 |
+
+`AvbEntityAudioIO` binds the two symbols of each of its first eight tones
+(`statusbar/avb_entity/avb_entity_tone_controls.hpp`). A tone that has a
+control starts at the value the control holds in the model, and a
+SET_CONTROL moves it while it plays, at the entity's next packet. The
+oscillator is a simple one: a new frequency starts the tone again at the
+phase it began with and a new level is in force at once, so either may be
+heard as a click. A value outside the control's range is answered
+BAD_ARGUMENTS, as is a frequency at or above half the sample rate or a level
+above 0 dBFS whatever the range says. The values are not saved: after a
+restart each tone is at its model's default again.
+
+The eight tones are made together. The oscillator's sample type is two
+vectors of four floats (`ToneFrame`), and its coefficient and state are of
+that type, so one multiply and one subtract make a sample of all eight.
+
+A tone whose model has no such control, or one that is not a single
+LINEAR_FLOAT value in hertz or in dBFS, plays `tone.freq_hz` at
+`tone.amplitude` as every tone did before; the tool's banner says how many
+controls it bound and how many it left out. To set one from another unit:
+
+```
+statusbar-aem-control --interface=eth0 --target-entity-id=<entity> --descriptor-index=1 --set=440
+statusbar-aem-control --interface=eth0 --target-entity-id=<entity> --descriptor-index=2 --set=-12
+```
 
 ## Source of truth
 

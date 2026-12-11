@@ -350,12 +350,13 @@ void add_filter_and_tone_args(args::ArgumentSpecs& specs, Config& config)
 
     specs.add<double>(
         "tone.freq_hz",
-        "Test-tone frequency per channel in Hz (default 96000/7 ~= 13714)",
+        "Test-tone frequency in Hz of each channel whose model has no frequency control (default 96000/7 ~= 13714)",
         config.entity.tone_freq_hz,
         [&](auto v) { config.entity.tone_freq_hz = v; });
     specs.add<double>(
         "tone.amplitude",
-        "Test-tone amplitude, 0..1 linear (1.0 = 0 dBFS; default 0.5 = -6 dBFS)",
+        "Test-tone amplitude, 0..1 linear, of each channel whose model has no gain control (1.0 = 0 dBFS; default 0.5 = "
+        "-6 dBFS)",
         static_cast<double>(config.entity.tone_amplitude),
         [&](auto v) { config.entity.tone_amplitude = static_cast<float>(v); });
 }
@@ -417,7 +418,7 @@ void print_entity_identity(Config const& config, auto const& ecfg)
     std::print("Interface:        {}\n", ecfg.interface_name);
 }
 
-/// The banner's streams: where each talker sends, and the test tone.
+/// The banner's streams: where each talker sends.
 void print_entity_streams(auto const& ecfg, size_t const channels)
 {
     std::print("VLAN ID:          {}\n", ecfg.vlan_id);
@@ -429,11 +430,24 @@ void print_entity_streams(auto const& ecfg, size_t const channels)
         ecfg.crf_timestamps_per_packet,
         ecfg.crf_timestamp_interval);
     std::print("Channels:         {}\n", channels);
+}
+
+/// The banner's tones: what a tone with no control plays, and how many tones the model's controls set
+/// (avb_entity_tone_controls.hpp).
+void print_entity_tones(auto const& ecfg, Entity::ToneControlCounts const& controls)
+{
     std::print(
-        "Test Tone:        {:.1f} Hz, amplitude {:.3f} ({:+.1f} dBFS)\n",
+        "Test Tone:        {:.1f} Hz, amplitude {:.3f} ({:+.1f} dBFS){}\n",
         ecfg.tone_freq_hz,
         ecfg.tone_amplitude,
-        ecfg.tone_amplitude > 0.0F ? 20.0 * std::log10(static_cast<double>(ecfg.tone_amplitude)) : -120.0);
+        ecfg.tone_amplitude > 0.0F ? 20.0 * std::log10(static_cast<double>(ecfg.tone_amplitude)) : -120.0,
+        controls.frequency + controls.gain > 0 ? ", where the model has no control" : "");
+    std::print("Tone Controls:    {} frequency, {} gain\n", controls.frequency, controls.gain);
+    if (controls.unusable > 0) {
+        std::print(
+            "                  {} more left out: not one LINEAR_FLOAT value in Hz or dBFS that a tone can have\n",
+            controls.unusable);
+    }
 }
 
 /// The banner's timing: the packet cadence and what the media clock follows.
@@ -465,6 +479,7 @@ void print_entity_config(Config const& config, Entity const& entity)
     auto const& ecfg = entity.config();
     print_entity_identity(config, ecfg);
     print_entity_streams(ecfg, entity.channels());
+    print_entity_tones(ecfg, entity.tone_control_counts());
     print_entity_clocking(ecfg);
 }
 

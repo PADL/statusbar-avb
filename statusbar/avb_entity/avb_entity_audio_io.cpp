@@ -218,7 +218,7 @@ AvbEntityAudioIO::AvbEntityAudioIO(
     , mem_resource_{memory_resource}
     , biquads_(channels, dsp::BiQuad<float>{}, mem_resource_)
     , audio_buffer_((SAMPLES_PER_PACKET + 1) * channels, 0.0f, mem_resource_)  // +1: GPS pacing may emit nominal+1
-    , oscillators_(channels, dsp::Oscillator<float>{}, mem_resource_)
+    , tone_banks_((channels + ToneBank::TONES - 1) / ToneBank::TONES, ToneBank{}, mem_resource_)
     , handler_{std::move(handler)}  // The kit owns the control plane + stream paths + their wiring; the
     // listener delivers accepted stream audio to the tunnel (StreamRxAudioSink).
     , kit_{
@@ -234,18 +234,103 @@ AvbEntityAudioIO::AvbEntityAudioIO(
           udptun_.get(),
           mem_resource_}
 {
-    // Per-channel sine source: identical frequency, distinct initial phase.
+    start_tones();
+    configure_filter(config_.filter_freq_hz, config_.filter_gain_db, config_.filter_q);
+}
+
+//
+// The tones and their controls
+//
+
+void AvbEntityAudioIO::start_tones()
+{
+    // Per-channel sine source, distinct initial phase.
     double const sr_recip = 1.0 / static_cast<double>(SAMPLE_RATE);
     for (size_t ch = 0; ch < channels_; ++ch) {
-        double const phase =
-            channels_ > 0 ? (2.0 * std::numbers::pi * static_cast<double>(ch) / static_cast<double>(channels_)) : 0.0;
-        oscillators_[ch].state_.set_frequency(
-            dsp::FrequencyParameters<double>{
-                .sample_rate_recip = sr_recip, .frequency = config_.tone_freq_hz, .phase_in_radians = phase},
-            0);
-        oscillators_[ch].coeffs_.set_amplitude(config_.tone_amplitude, 0);
+        double const phase = 2.0 * std::numbers::pi * static_cast<double>(ch) / static_cast<double>(channels_);
+        auto const begin = ch < MAX_TONE_CONTROLS
+            ? bind_tone(ch)
+            : ToneStart{.frequency_hz = static_cast<float>(config_.tone_freq_hz), .amplitude = config_.tone_amplitude};
+        tone_banks_[ch / ToneBank::TONES].set(ch % ToneBank::TONES, sr_recip, begin.frequency_hz, begin.amplitude, phase);
     }
-    configure_filter(config_.filter_freq_hz, config_.filter_gain_db, config_.filter_q);
+}
+
+auto AvbEntityAudioIO::bind_tone(size_t const tone) -> ToneStart
+{
+    ToneStart const begin{.frequency_hz = bind_tone_frequency(tone), .amplitude = bind_tone_gain(tone)};
+    tone_targets_.set_frequency(tone, begin.frequency_hz);
+    tone_targets_.set_amplitude(tone, begin.amplitude);
+    return begin;
+}
+
+auto AvbEntityAudioIO::bind_tone_frequency(size_t const tone) -> float
+{
+    auto const model = model_tone_control(TONE_SYMBOLS[tone].frequency_hz, atdecc::aem::UNIT_CODE_HERTZ);
+    auto const hz = tone_value_that_plays(model, model.has_value() && tone_frequency_plays(*model, SAMPLE_RATE));
+    if (!hz.has_value()) {
+        return static_cast<float>(config_.tone_freq_hz);
+    }
+    kit_.on_control_symbol(
+        symbol_code(TONE_SYMBOLS[tone].frequency_hz),
+        [this, tone](std::span<uint8_t const> const value) -> uint8_t { return set_tone_frequency(tone, value); });
+    ++tone_control_counts_.frequency;
+    return *hz;
+}
+
+auto AvbEntityAudioIO::bind_tone_gain(size_t const tone) -> float
+{
+    auto const model = model_tone_control(TONE_SYMBOLS[tone].gain_dbfs, atdecc::aem::UNIT_CODE_DBFS);
+    auto const dbfs = tone_value_that_plays(model, model.has_value() && tone_level_plays(*model));
+    if (!dbfs.has_value()) {
+        return config_.tone_amplitude;
+    }
+    kit_.on_control_symbol(
+        symbol_code(TONE_SYMBOLS[tone].gain_dbfs),
+        [this, tone](std::span<uint8_t const> const value) -> uint8_t { return set_tone_gain(tone, value); });
+    ++tone_control_counts_.gain;
+    return amplitude_of_dbfs(*dbfs);
+}
+
+auto AvbEntityAudioIO::model_tone_control(std::string_view const symbol, uint8_t const unit_code) -> std::optional<float>
+{
+    auto const entry = kit_.host().descriptor_for_symbol(symbol_code(symbol));
+    if (!entry.has_value() || entry->descriptor_type.get() != atdecc::aem::DESCRIPTOR_CONTROL) {
+        return std::nullopt;
+    }
+    auto const descriptor = kit_.host().get_descriptor(
+        atdecc::aem::DESCRIPTOR_CONTROL, entry->descriptor_index.get(), entry->configuration_index.get());
+    auto const value = descriptor.has_value() ? tone_control_current(*descriptor, unit_code) : std::optional<float>{};
+    tone_control_counts_.unusable += value.has_value() ? 0U : 1U;
+    return value;
+}
+
+auto AvbEntityAudioIO::tone_value_that_plays(std::optional<float> const value, bool const plays) -> std::optional<float>
+{
+    if (value.has_value() && !plays) {
+        ++tone_control_counts_.unusable;
+        return std::nullopt;
+    }
+    return value;
+}
+
+auto AvbEntityAudioIO::set_tone_frequency(size_t const tone, std::span<uint8_t const> const value) -> uint8_t
+{
+    auto const hz = tone_control_payload(value);
+    if (!hz.has_value() || !tone_frequency_plays(*hz, SAMPLE_RATE)) {
+        return atdecc::AEM_STATUS_BAD_ARGUMENTS;
+    }
+    tone_targets_.set_frequency(tone, *hz);
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+auto AvbEntityAudioIO::set_tone_gain(size_t const tone, std::span<uint8_t const> const value) -> uint8_t
+{
+    auto const dbfs = tone_control_payload(value);
+    if (!dbfs.has_value() || !tone_level_plays(*dbfs)) {
+        return atdecc::AEM_STATUS_BAD_ARGUMENTS;
+    }
+    tone_targets_.set_amplitude(tone, amplitude_of_dbfs(*dbfs));
+    return atdecc::AEM_STATUS_SUCCESS;
 }
 
 AvbEntityAudioIO::~AvbEntityAudioIO()
@@ -448,11 +533,13 @@ auto AvbEntityAudioIO::advance_media_clock(uint64_t const wake_ns) -> ptpclient:
 
 void AvbEntityAudioIO::generate_audio(size_t const samples)
 {
-    // Source: generate the per-channel sine into the interleaved buffer.
+    // Each tone that may have controls is aimed at what they ask for now.
+    for (size_t ch = 0; ch < std::min(channels_, MAX_TONE_CONTROLS); ++ch) {
+        tone_banks_.front().aim(ch, tone_targets_.frequency(ch), tone_targets_.amplitude(ch));
+    }
+    // Source: generate the per-channel sine into the interleaved buffer, eight channels to an oscillator.
     for (size_t i = 0; i < samples; ++i) {
-        for (size_t ch = 0; ch < channels_; ++ch) {
-            audio_buffer_[(i * channels_) + ch] = oscillators_[ch](0.0F);
-        }
+        store_tone_banks(tone_banks_, std::span{audio_buffer_}.subspan(i * channels_, channels_));
     }
     // Per-channel biquad filters (interleaved layout).
     for (size_t i = 0; i < samples; ++i) {
