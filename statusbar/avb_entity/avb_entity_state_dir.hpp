@@ -57,6 +57,9 @@ namespace entity_state_file {
 inline constexpr std::string_view AUDIO_MAPPINGS{"audio-mappings"};
 /// The entity name a controller set (Milan v1.3 5.3.13), in the form avb_entity_entity_name_file.hpp reads.
 inline constexpr std::string_view ENTITY_NAME{"entity-name"};
+/// The current values of the CONTROLs the entity keeps across a restart (AvbEntityKit::keep_control_value),
+/// in the form avb_entity_control_values_file.hpp reads.
+inline constexpr std::string_view CONTROL_VALUES{"control-values"};
 /// The clock domains' chosen clock sources (Milan v1.3 5.3.11.1), in the form avb_entity_clock_sources.hpp reads.
 inline constexpr std::string_view CLOCK_SOURCES{"clock-sources"};
 /// What the Milan vendor unique commands set: the system unique id and each clock domain's media
@@ -124,6 +127,7 @@ inline constexpr std::string_view ENTITY_STATE_OTHER_MODEL_PREFIX{"model-"};
 inline constexpr std::array ENTITY_STATE_KINDS_OF_ONE_MODEL{
     entity_state_file::AUDIO_MAPPINGS,
     entity_state_file::CLOCK_SOURCES,
+    entity_state_file::CONTROL_VALUES,
     entity_state_file::LISTENER_BINDINGS,
     entity_state_file::MAX_TRANSIT_TIMES,
     entity_state_file::MILAN_SETTINGS,

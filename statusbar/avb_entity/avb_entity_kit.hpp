@@ -29,6 +29,7 @@
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_mappings_file.hpp"
 #include "statusbar/avb_entity/avb_entity_clock_sources.hpp"
+#include "statusbar/avb_entity/avb_entity_control_values_file.hpp"
 #include "statusbar/avb_entity/avb_entity_crf_clock_recovery.hpp"
 #include "statusbar/avb_entity/avb_entity_entity_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_entity_name_file.hpp"
@@ -39,6 +40,7 @@
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
 #include "statusbar/avb_entity/avb_entity_milan_settings_file.hpp"
 #include "statusbar/avb_entity/avb_entity_sampling_rates_file.hpp"
+#include "statusbar/avb_entity/avb_entity_save_pacer.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
@@ -333,6 +335,19 @@ class AvbEntityKit
     /// unknown symbol is recorded but inert (listed at start()); controls with
     /// no handler still get the generic store/serve built-in.
     void on_control_symbol(uint32_t symbol_code, ControlChangedFn fn);
+    /// The CONTROL whose blob symbol code is @p symbol_code keeps its value across a restart. Each
+    /// value a SET_CONTROL gives it is saved in the state directory (control-values), no more than
+    /// once a second however fast the values come, the last of them always; and is put back at the
+    /// next start as a SET_CONTROL of it would be: checked against what the model's control takes
+    /// and handed to the control's handler. The code is a menu and the model the selection: a symbol
+    /// the model lacks keeps nothing. Not for a control whose value is of the moment, such as
+    /// IDENTIFY. Before start().
+    void keep_control_value(uint32_t symbol_code);
+    /// Whether CONTROL @p control_index is one whose value is kept across a restart.
+    [[nodiscard]] auto keeps_control_value(uint16_t const control_index) const noexcept -> bool
+    {
+        return std::ranges::contains(kept_controls_, control_index);
+    }
 
     // --- Presentation time offset (IEEE 1722.1-2021 Clauses 7.4.76, 7.4.77) ---
     /// The entity puts talker stream @p idx's new presentation time offset in force in its
@@ -1017,6 +1032,18 @@ class AvbEntityKit
     /// What every start puts back: the configured Domain, valid stream
     /// addresses, the stream callbacks, the VID, and Milan sinks at startup.
     void restore_control_state(TimePoint now);
+    /// A SET_CONTROL of CONTROL @p control_index the storage handler took: its bound handler's
+    /// verdict (SUCCESS with none), and a kept control's new value noted for saving.
+    [[nodiscard]] auto control_changed(uint16_t control_index, std::span<uint8_t const> value) -> uint8_t;
+    /// The kept controls' values saved when a change of one waits and the pacer's second is over.
+    void save_control_values_if_due(int64_t now_ns);
+    /// Every kept control a controller has set, to control-values in the state directory.
+    void save_control_values();
+    /// The saved control values back in force (keep_control_value), each as a SET_CONTROL of it.
+    void restore_control_values();
+    void restore_control_value(SavedControlValue const& saved);
+    /// The first part of a stop: what waits to be saved, then the streams and their gates.
+    void stop_data_plane();
     /// What the state directory kept of the last run and a start reads back: the clock sources,
     /// and the Talker Advertises a changed stream has to wait out.
     void restore_saved_state(TimePoint now);
@@ -1302,6 +1329,11 @@ class AvbEntityKit
     /// (avb_entity_tone_controls.hpp) and eight more.
     static constexpr size_t MAX_CONTROL_BINDINGS = 32;
     sg14::inplace_vector<ControlBinding, MAX_CONTROL_BINDINGS> control_bindings_{};
+    /// The CONTROL descriptor indexes whose values are kept across a restart (keep_control_value).
+    sg14::inplace_vector<uint16_t, MAX_SAVED_CONTROL_VALUES> kept_controls_{};
+    /// A kept control's value is written to the state directory at most once in this long.
+    static constexpr int64_t CONTROL_VALUES_SAVE_PERIOD_NS = 1'000'000'000;
+    SavePacer control_values_pacer_{CONTROL_VALUES_SAVE_PERIOD_NS};
 };
 
 }  // namespace statusbar::avb_entity

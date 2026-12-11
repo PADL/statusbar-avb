@@ -293,6 +293,12 @@ class AvbEntityAudioIO
         size_t unusable{0};
     };
     [[nodiscard]] auto tone_control_counts() const noexcept -> ToneControlCounts { return tone_control_counts_; }
+    /// Whether CONTROL @p control_index is one whose value the entity keeps across a restart: each tone
+    /// control it took (AvbEntityKit::keep_control_value), and no other.
+    [[nodiscard]] auto keeps_control_value(uint16_t const control_index) const noexcept -> bool
+    {
+        return kit_.keeps_control_value(control_index);
+    }
 
     /// TX stream-capture (see AvbEntityAudioIOConfig::tx_pcap_path). The capture
     /// itself runs RT-safe on the media thread; the FILE write must happen off the
@@ -357,6 +363,9 @@ class AvbEntityAudioIO
     /// Tone @p tone's MUTE CONTROL bound to it when the model has a usable one: whether it holds the
     /// tone muted. A tone with none is never muted.
     [[nodiscard]] auto bind_tone_mute(size_t tone) -> bool;
+    /// The CONTROL of symbol @p symbol handed to @p fn at each SET_CONTROL, and its value kept across
+    /// a restart (AvbEntityKit::keep_control_value).
+    void bind_tone_control(std::string_view symbol, AvbEntityKit::ControlChangedFn fn);
     /// The descriptor of the model's CONTROL of symbol @p symbol as READ_DESCRIPTOR gives it, when the
     /// model has one.
     [[nodiscard]] auto model_control(std::string_view symbol) -> std::optional<std::span<uint8_t const>>;

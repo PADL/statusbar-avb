@@ -1149,6 +1149,25 @@ class DescriptorStorageHandler : public AemEntityHandler
         return state != nullptr;
     }
 
+    /// The current values a SET_CONTROL gave CONTROL @p descriptor_index of configuration 0, as it
+    /// carried them. Empty for a control nobody has set: that one has the values its model authors.
+    [[nodiscard]] auto set_control_values(uint16_t const descriptor_index) const noexcept -> std::span<uint8_t const>
+    {
+        auto const* const state = find_control_state(descriptor_index);
+        return state != nullptr ? std::span<uint8_t const>{state->value.data(), state->value.size()} : std::span<uint8_t const>{};
+    }
+
+    /// The values saved before a restart back as the current values of CONTROL @p descriptor_index of
+    /// configuration 0, as a SET_CONTROL of them would put them: checked against what the model's
+    /// control takes, handed to the control hook, and kept when the hook takes them. No controller is
+    /// told. The AEM status; nothing changes unless SUCCESS.
+    [[nodiscard]] auto restore_control_values(uint16_t const descriptor_index, std::span<uint8_t const> const value) -> uint8_t
+    {
+        DescriptorRef const ref{
+            .configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = descriptor_index};
+        return set_control(ref, value);
+    }
+
   private:
     statusbar::sg14::inplace_vector<ClockDomainState, MAX_CLOCK_DOMAIN_STATES> clock_domain_states_;
 

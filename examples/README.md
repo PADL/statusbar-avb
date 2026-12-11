@@ -68,8 +68,13 @@ heard as a click. A muted tone is silent and keeps its frequency and its
 gain, a SET of either while it is muted included: it plays with them when it
 is unmuted. A value outside the control's range is answered
 BAD_ARGUMENTS, as is a frequency at or above half the sample rate or a level
-above 0 dBFS whatever the range says. The values are not saved: after a
-restart each tone is at its model's default again.
+above 0 dBFS whatever the range says.
+
+What a controller set is kept: the entity saves the value of each tone
+control in its state directory, at most once a second however fast the
+values come, and each tone starts at its saved values after a restart
+("Control values across a restart" in `docs/ENTITY_CONSTRUCTION_KIT.md`). A
+control nobody has set starts at its model's default.
 
 The eight tones are made together. The oscillator's sample type is two
 vectors of four floats (`ToneFrame`), and its coefficient and state are of

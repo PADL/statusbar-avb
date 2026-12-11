@@ -825,6 +825,7 @@ different programs on one machine never share a file
 ```
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/audio-mappings
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/clock-sources
+/var/lib/statusbar-avb/2ccf67fffe0a0b0c/control-values
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/entity-name
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/listener-bindings
 /var/lib/statusbar-avb/2ccf67fffe0a0b0c/maap-range
@@ -841,6 +842,7 @@ different programs on one machine never share a file
 |---|---|---|
 | `audio-mappings` | the audio mappings of each stream port that has dynamic ones (Milan v1.3 5.3.10.1, 5.3.9.1): a line for the port, then one for each of its mappings | under either profile, from the first time a controller changes a mapping; until then the ports have the mappings they start with and there is no such file |
 | `clock-sources` | the clock source of each clock domain (Milan v1.3 5.3.11.1), one line per domain | under either profile, from the first time a controller changes a clock source |
+| `control-values` | the current values of the CONTROLs the entity keeps across a restart, as hex: one line per control a controller has set (below) | under either profile, by an entity that keeps a control (`keep_control_value`), from the first SET_CONTROL of one; written at most once a second |
 | `entity-name` | the entity name a controller set with SET_NAME (Milan v1.3 5.3.13), as hex | under either profile, from the first time a controller names the entity; until then the entity has its configured name and no such file |
 | `listener-bindings` | the stream inputs' bindings: under Milan their binding parameters (Milan v1.3 5.3.8.3), under IEEE 1722.1 the connections the listener makes again after a restart (the Fast Connect mode of IEEE 1722.1-2013) | under either profile, from the first connect or bind; a goal for a stream input the model lacks is left out when it is read, since every kind of node on one interface has the same entity ID |
 | `maap-range` | the MAAP block the entity defended, probed first at the next start | wherever the addresses come from MAAP: under either profile, unless `stream.address_mode = "static"` |
@@ -870,8 +872,8 @@ any saved state is read, the kit holds the directory to its own model
 | names another model | moves that model's files to `model-<its ID>/` inside the directory, takes back the files this model left in `model-<this ID>/` on an earlier run, writes `model`, and says so in one status line |
 
 The files of one model are `audio-mappings`, `clock-sources`,
-`listener-bindings`, `max-transit-times`, `milan-settings`,
-`sampling-rates`, `stream-formats` and `user-names`. The others are the
+`control-values`, `listener-bindings`, `max-transit-times`,
+`milan-settings`, `sampling-rates`, `stream-formats` and `user-names`. The others are the
 entity's whatever its model and stay where they are: `entity-name`, the
 `maap-range` files, and `talker-advertises`, which records what the
 bridges last had registered for the entity's stream IDs.
@@ -882,6 +884,45 @@ therefore starts that model's saved state afresh on such an entity; what
 was saved before is in `model-<the old ID>/` and can be copied back by
 hand where it still fits. An entity with a configured model ID keeps its
 state through such an edit.
+
+### Control values across a restart
+
+A CONTROL's current value is the entity's state, and neither IEEE
+1722.1-2021 nor Milan v1.3 says whether it outlasts a power cycle. The
+entity chooses, control by control: `AvbEntityKit::keep_control_value(symbol)`
+names one whose value is kept. The audio entity keeps each tone control it
+took (frequency, gain and mute); nothing keeps IDENTIFY, whose value is of
+the moment.
+
+A kept control's value is saved in `control-values` when a SET_CONTROL of it
+is answered SUCCESS:
+
+```
+statusbar-control-values v1
+control 1 43dc0000
+control 3 ff
+```
+
+Each line is a CONTROL descriptor index and its values as SET_CONTROL
+carries them. A control nobody has set has no line and keeps its model's
+value.
+
+A control under a moving slider is set many times a second, so the saves
+are paced (`SavePacer`): the file is written at the end of the reactor
+cycle in which a value was set when nothing was written within the second
+before, and otherwise when that second is over. The first value of a run
+is on disk at once, the last one always within a second, and the file is
+written no more than once a second however fast the values come. A value
+that still waits when the entity stops is saved by the stop. A stop that is
+not orderly, such as a power cut, can lose the last second.
+
+At the next start each saved value is put back as a SET_CONTROL of it
+would be (`DescriptorStorageHandler::restore_control_values()`): checked
+against the range and step the model's control has, and handed to the
+control's handler, so the entity's data plane begins at it. One the model
+no longer takes, or for a control the entity no longer keeps, is left out
+with a status line, and that control has its model's value. No controller
+is told: none is registered at a start.
 
 ### The sampling rate across a restart
 

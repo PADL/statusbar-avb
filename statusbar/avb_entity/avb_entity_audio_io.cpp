@@ -268,9 +268,9 @@ auto AvbEntityAudioIO::bind_tone_frequency(size_t const tone) -> float
     if (!hz.has_value()) {
         return static_cast<float>(config_.tone_freq_hz);
     }
-    kit_.on_control_symbol(
-        symbol_code(TONE_SYMBOLS[tone].frequency_hz),
-        [this, tone](std::span<uint8_t const> const value) -> uint8_t { return set_tone_frequency(tone, value); });
+    bind_tone_control(TONE_SYMBOLS[tone].frequency_hz, [this, tone](std::span<uint8_t const> const value) -> uint8_t {
+        return set_tone_frequency(tone, value);
+    });
     ++tone_control_counts_.frequency;
     return *hz;
 }
@@ -282,9 +282,9 @@ auto AvbEntityAudioIO::bind_tone_gain(size_t const tone) -> float
     if (!dbfs.has_value()) {
         return config_.tone_amplitude;
     }
-    kit_.on_control_symbol(
-        symbol_code(TONE_SYMBOLS[tone].gain_dbfs),
-        [this, tone](std::span<uint8_t const> const value) -> uint8_t { return set_tone_gain(tone, value); });
+    bind_tone_control(TONE_SYMBOLS[tone].gain_dbfs, [this, tone](std::span<uint8_t const> const value) -> uint8_t {
+        return set_tone_gain(tone, value);
+    });
     ++tone_control_counts_.gain;
     return amplitude_of_dbfs(*dbfs);
 }
@@ -296,12 +296,19 @@ auto AvbEntityAudioIO::bind_tone_mute(size_t const tone) -> bool
     // A control of the tone's symbol that cannot be read as a mute is left out, and counted.
     tone_control_counts_.unusable += descriptor.has_value() && !muted.has_value() ? 1U : 0U;
     if (muted.has_value()) {
-        kit_.on_control_symbol(symbol_code(TONE_SYMBOLS[tone].mute), [this, tone](std::span<uint8_t const> const value) -> uint8_t {
+        bind_tone_control(TONE_SYMBOLS[tone].mute, [this, tone](std::span<uint8_t const> const value) -> uint8_t {
             return set_tone_mute(tone, value);
         });
         ++tone_control_counts_.mute;
     }
     return muted.value_or(false);
+}
+
+void AvbEntityAudioIO::bind_tone_control(std::string_view const symbol, AvbEntityKit::ControlChangedFn fn)
+{
+    // What a controller set a tone's control to is the tone's after a restart as well.
+    kit_.on_control_symbol(symbol_code(symbol), std::move(fn));
+    kit_.keep_control_value(symbol_code(symbol));
 }
 
 auto AvbEntityAudioIO::model_control(std::string_view const symbol) -> std::optional<std::span<uint8_t const>>

@@ -945,6 +945,27 @@ TEST(audio_io_tones, a_muted_tone_is_silent_and_plays_as_its_controls_say_when_i
     EXPECT_TRUE(as_loud_as(heard, 0.501187));
 }
 
+// What a controller set a tone to is the tone's after a restart: the entity has the kit keep the value of
+// each tone control it took. IDENTIFY is of the moment and is not kept, nor is a control it left out.
+TEST(audio_io_tones, the_entity_keeps_the_value_of_each_tone_control_it_took_and_of_no_other)
+{
+    auto tones = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_tones_aaf.bin")));
+    EXPECT_TRUE(tones.has_value());
+    EXPECT_FALSE((*tones)->keeps_control_value(0));
+    for (uint16_t control = 1; control <= mute_control(MAX_TONE_CONTROLS); ++control) {
+        EXPECT_TRUE((*tones)->keeps_control_value(control));
+    }
+    EXPECT_FALSE((*tones)->keeps_control_value(mute_control(MAX_TONE_CONTROLS) + 1));
+
+    // testdata/entity_tone_controls.json: CONTROL 1, 2, 4, 5 and 8 are the ones a tone took.
+    auto some = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_tone_controls.bin")));
+    EXPECT_TRUE(some.has_value());
+    for (uint16_t control = 0; control <= 11; ++control) {
+        bool const taken = control == 1 || control == 2 || control == 4 || control == 5 || control == 8;
+        EXPECT_EQ((*some)->keeps_control_value(control), taken);
+    }
+}
+
 // "Zero (0) is used to indicate unmuted, and 255 is used to indicate muted" (IEEE 1722.1-2021 7.3.5.3): no
 // other number is a mute, and a value of another size is not one either.
 TEST(audio_io_tones, a_mute_takes_0_and_255_and_nothing_else)

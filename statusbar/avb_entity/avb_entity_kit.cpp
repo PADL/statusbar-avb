@@ -424,12 +424,7 @@ void AvbEntityKit::install_storage_hooks()
     // back with each accepted SET_CONTROL; bound symbols get their handler's
     // verdict, everything else is accepted (store/serve only).
     storage_handler_.set_on_control_changed([this](uint16_t control_index, std::span<uint8_t const> value) -> uint8_t {
-        for (auto& binding : control_bindings_) {
-            if (binding.resolved && binding.control_index == control_index && binding.fn) {
-                return binding.fn(value);
-            }
-        }
-        return atdecc::AEM_STATUS_SUCCESS;
+        return control_changed(control_index, value);
     });
     storage_handler_.set_on_streaming_changed(
         [this](uint16_t type, uint16_t index, bool streaming) -> uint8_t { return on_streaming_changed(type, index, streaming); });
@@ -1095,6 +1090,83 @@ void AvbEntityKit::apply_input_stopped_states()
     }
     for (auto const& spec : listener_specs_) {
         set_input_stopped(spec.index, input_stopped(spec.index));
+    }
+}
+
+auto AvbEntityKit::control_changed(uint16_t const control_index, std::span<uint8_t const> const value) -> uint8_t
+{
+    auto const bound = std::ranges::find_if(control_bindings_, [control_index](ControlBinding const& binding) {
+        return binding.resolved && binding.control_index == control_index && binding.fn;
+    });
+    uint8_t const status = bound != control_bindings_.end() ? bound->fn(value) : atdecc::AEM_STATUS_SUCCESS;
+    // The value is the control's once this returns SUCCESS: a kept control's is saved at the pacer's next turn.
+    if (status == atdecc::AEM_STATUS_SUCCESS && std::ranges::contains(kept_controls_, control_index)) {
+        control_values_pacer_.note_change();
+    }
+    return status;
+}
+
+void AvbEntityKit::keep_control_value(uint32_t const symbol_code)
+{
+    auto const entry = host_.descriptor_for_symbol(symbol_code);
+    bool const a_control = entry.has_value() && entry->descriptor_type == atdecc::aem::DESCRIPTOR_CONTROL;
+    if (a_control && !std::ranges::contains(kept_controls_, entry->descriptor_index.get())) {
+        (void)kept_controls_.try_push_back(entry->descriptor_index.get());
+    }
+}
+
+void AvbEntityKit::save_control_values_if_due(int64_t const now_ns)
+{
+    if (control_values_pacer_.take_due(now_ns)) {
+        save_control_values();
+    }
+}
+
+void AvbEntityKit::save_control_values()
+{
+    auto const path = state_kind_file(entity_state_file::CONTROL_VALUES, true);
+    if (path.empty()) {
+        return;
+    }
+    // Each kept control a controller has set; one nobody set has its model's values and no line.
+    SavedControlValues values{};
+    for (uint16_t const index : kept_controls_) {
+        SavedControlValue one{.control = index, .value = {}};
+        std::ranges::copy(storage_handler_.set_control_values(index), std::back_inserter(one.value));
+        (void)values.try_push_back(one);
+    }
+    if (auto const saved = avb_entity::save_control_values(path, values); !saved) {
+        host_.ctl_log().error("state: the control values were not saved (error {})", saved.error().value());
+    }
+}
+
+void AvbEntityKit::restore_control_values()
+{
+    auto const path = state_kind_file(entity_state_file::CONTROL_VALUES, false);
+    auto const saved = path.empty() ? success(SavedControlValues{}) : load_control_values(path);
+    if (!saved) {
+        host_.ctl_log().error(
+            "state: the saved control values could not be read (error {}); the model's are used", saved.error().value());
+        return;
+    }
+    for (auto const& one : *saved) {
+        restore_control_value(one);
+    }
+    // Putting the values back was no change of them: nothing waits to be saved.
+    control_values_pacer_.reset();
+}
+
+void AvbEntityKit::restore_control_value(SavedControlValue const& saved)
+{
+    // A value saved for a control the entity no longer keeps is left where it is: the control has its model's.
+    if (!std::ranges::contains(kept_controls_, saved.control)) {
+        return;
+    }
+    uint8_t const status =
+        storage_handler_.restore_control_values(saved.control, std::span<uint8_t const>{saved.value.data(), saved.value.size()});
+    if (status != atdecc::AEM_STATUS_SUCCESS) {
+        host_.ctl_log().status(
+            "state: the saved value of CONTROL {} was not put back (status {}); it has its model's", saved.control, status);
     }
 }
 
@@ -2141,14 +2213,6 @@ void AvbEntityKit::notify_talker_of_grandmaster(bool const in_force) noexcept
     talker_->notify_grandmaster_lost();
 }
 
-void AvbEntityKit::restore_control_state(TimePoint const now)
-{
-    restore_srp_state(now);
-    wire_stream_callbacks();
-    restart_milan_sinks(now);
-    restore_saved_state(now);
-}
-
 void AvbEntityKit::restore_srp_state(TimePoint const now)
 {
     for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
@@ -2175,6 +2239,15 @@ void AvbEntityKit::restore_saved_state(TimePoint const now)
     restore_milan_settings();
     restore_clock_sources();
     restore_talker_holds(now);
+}
+
+void AvbEntityKit::restore_control_state(TimePoint const now)
+{
+    restore_srp_state(now);
+    wire_stream_callbacks();
+    restart_milan_sinks(now);
+    restore_saved_state(now);
+    restore_control_values();
 }
 
 void AvbEntityKit::restore_milan_settings()
@@ -2725,13 +2798,22 @@ auto AvbEntityKit::stop(TimePoint const now) -> Status
     // it, then the MAAP range (Table B.7 Release!: no longer defended, its
     // port off the reactor), then the control plane. start() builds all
     // three again.
-    close_streams();
-    notify_talker_gates();  // no slot: every gate closes
+    stop_data_plane();
     for (auto& maap : maaps_) {
         maap.stop(now);
     }
     end_start();
     return host_.stop_control_plane(now);
+}
+
+void AvbEntityKit::stop_data_plane()
+{
+    // A control value that waited for its turn to be saved is saved now: a stop is not held back.
+    if (control_values_pacer_.take_waiting()) {
+        save_control_values();
+    }
+    close_streams();
+    notify_talker_gates();  // no slot: every gate closes
 }
 
 void AvbEntityKit::end_start() noexcept
@@ -3061,6 +3143,7 @@ void AvbEntityKit::end_cycle(int64_t const now_ns)
     on_admission_timer(raw_at(now_ns));
     tell_changed_stream_info();
     save_talker_advertises(now_ns);
+    save_control_values_if_due(now_ns);
 }
 
 void AvbEntityKit::follow_media_clock(int64_t const now_ns)
