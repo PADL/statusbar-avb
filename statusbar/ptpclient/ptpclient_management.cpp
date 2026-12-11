@@ -534,6 +534,26 @@ void PtpManagementClient::apply(ManagementMessage const& message, int64_t const 
     }
 }
 
+namespace {
+
+/// Whether the priorities and clockQuality @p parent gives its grandmaster are @p own's.
+[[nodiscard]] auto grandmaster_is_as(ParentDataSet const& parent, DefaultDataSet const& own) noexcept -> bool
+{
+    return parent.grandmaster_priority1 == own.priority1 && parent.grandmaster_clock_class == own.clock_class &&
+        parent.grandmaster_clock_accuracy == own.clock_accuracy &&
+        parent.grandmaster_offset_scaled_log_variance == own.offset_scaled_log_variance &&
+        parent.grandmaster_priority2 == own.priority2;
+}
+
+/// Whether the clockQuality of @p settings is @p own's.
+[[nodiscard]] auto quality_is_as(GrandmasterSettingsNp const& settings, DefaultDataSet const& own) noexcept -> bool
+{
+    return settings.clock_class == own.clock_class && settings.clock_accuracy == own.clock_accuracy &&
+        settings.offset_scaled_log_variance == own.offset_scaled_log_variance;
+}
+
+}  // namespace
+
 void PtpManagementClient::apply_parent(ParentDataSet const& parent, gptp::ClockIdentity const& sender)
 {
     // A new parent (a notification): what ptp4l pushes nothing for may have changed with it.
@@ -545,6 +565,17 @@ void PtpManagementClient::apply_parent(ParentDataSet const& parent, gptp::ClockI
     state_.grandmaster = parent.grandmaster_identity;
     bool const self = parent.grandmaster_identity.get() == sender.get();
     state_.status = self ? PtpManagementStatus::no_grandmaster : PtpManagementStatus::locked;
+    // ptp4l as the grandmaster gives its parent data set its own priorities and clockQuality (IEEE 1588-2019
+    // Table 30), and a change of them is notified there.
+    fetch_own_data_set_unless(!self || !state_.default_data_set || grandmaster_is_as(parent, *state_.default_data_set));
+}
+
+void PtpManagementClient::fetch_own_data_set_unless(bool const agrees)
+{
+    if (!agrees) {
+        std::array<uint16_t, 1> const own{management_id::default_data_set};
+        send_gets(own);
+    }
 }
 
 void PtpManagementClient::apply_port_data_set(PortDataSet const& port_data)
@@ -609,6 +640,9 @@ void PtpManagementClient::notify_port_state(std::optional<PortState>& held, Port
 
 void PtpManagementClient::apply_settings(GrandmasterSettingsNp const& settings)
 {
+    // The clockQuality of the settings is the clockQuality of ptp4l's own data set: linuxptp keeps one value
+    // for both. Settings that say another than the data set held have changed it.
+    fetch_own_data_set_unless(!state_.default_data_set || quality_is_as(settings, *state_.default_data_set));
     state_.grandmaster_settings = settings;
     if (settings_ && settings != *settings_) {
         send_settings();  // ptp4l holds others: it restarted, or another client set them

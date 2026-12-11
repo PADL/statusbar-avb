@@ -367,7 +367,9 @@ struct PtpManagementState
     std::optional<ieee::Eui64> grandmaster;
     std::optional<ParentDataSet> parent;
     /// ptp4l's DEFAULT_DATA_SET: its own clockIdentity, priorities, clockQuality and domain. Fetched
-    /// with the rest and polled, since ptp4l notifies no change of it (a SET PRIORITY1 moves it).
+    /// with the rest and polled, since ptp4l notifies no change of it (a SET PRIORITY1 moves it), and
+    /// fetched at once when a GRANDMASTER_SETTINGS_NP answer, or the parent data set of a ptp4l that is
+    /// the grandmaster itself, says other values than it holds.
     std::optional<DefaultDataSet> default_data_set;
     std::optional<CurrentDataSet> current;
     std::optional<TimePropertiesDataSet> time_properties;
@@ -473,6 +475,10 @@ class PtpManagementClient final : public net::Pollable
     /// Apply what the RESPONSE @p message carries to state_.
     void apply(ManagementMessage const& message, int64_t now_ns);
     void apply_parent(ParentDataSet const& parent, gptp::ClockIdentity const& sender);
+    /// GET DEFAULT_DATA_SET now, not at the next poll, unless what was just heard @p agrees with the one
+    /// held: the answer to a GRANDMASTER_SETTINGS_NP, or the parent data set of a ptp4l that is the
+    /// grandmaster itself, each carries values the DEFAULT_DATA_SET has too.
+    void fetch_own_data_set_unless(bool agrees);
     /// A port's state @p now into @p held; a change while subscribed asks for the parent.
     void notify_port_state(std::optional<PortState>& held, PortState now);
     void apply_port_data_set(PortDataSet const& port_data);

@@ -654,6 +654,78 @@ TEST(ptp_management, ptp4l_s_own_data_set_is_kept_and_a_change_of_it_reported)
     std::filesystem::remove_all(dir);
 }
 
+// ptp4l keeps one clockQuality for its settings and for its own data set, and notifies no change of the data
+// set. The answer to a GRANDMASTER_SETTINGS_NP that says another clockQuality than the data set held asks for
+// the data set at once, ahead of the poll; one that agrees with it, or differs in something else, asks nothing.
+TEST(ptp_management, a_settings_answer_of_another_clock_quality_fetches_the_own_data_set)
+{
+    auto const dir = socket_dir("settings-own");
+    Ptp4l ptp4l{dir};
+    auto client = PtpManagementClient::create(PtpManagementConfig{.uds_address = ptp4l.path}, [](PtpManagementState const&) {});
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    auto const fetches_after = [&](GrandmasterSettingsNp const& settings, int64_t const now_ns) {
+        auto const data = encode(settings);
+        c.handle(response(management_id::grandmaster_settings_np, {data.begin(), data.end()}), now_ns);
+        return count(ptp4l.drain(), management_id::default_data_set, ManagementAction::get);
+    };
+    c.handle(PARENT_RESPONSE, 0);
+    (void)ptp4l.drain();
+    // No data set held yet: the fetch under way brings it.
+    EXPECT_EQ(fetches_after(GrandmasterSettingsNp{.clock_class = 13}, 10), 0);
+    c.handle(response(management_id::default_data_set, default_data(248, 254)), 20);  // 248, 0xFE, 0xFFFF
+    (void)ptp4l.drain();
+
+    EXPECT_EQ(fetches_after(GrandmasterSettingsNp{}, 30), 0);
+    EXPECT_EQ(fetches_after(GrandmasterSettingsNp{.current_utc_offset = 36, .time_source = 0x20}, 40), 0);
+    EXPECT_EQ(fetches_after(GrandmasterSettingsNp{.clock_class = 13}, 50), 1);
+    EXPECT_EQ(fetches_after(GrandmasterSettingsNp{.clock_accuracy = 0x21}, 60), 1);
+    EXPECT_EQ(fetches_after(GrandmasterSettingsNp{.offset_scaled_log_variance = 0x4E5D}, 70), 1);
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
+// A ptp4l that is the grandmaster itself gives its parent data set its own priorities and clockQuality, and
+// notifies a change of that one. A parent data set of its own clock that says other values than the own data
+// set held asks for the data set at once; the parent data set of another clock says nothing of ptp4l's own.
+TEST(ptp_management, the_parent_of_a_grandmaster_ptp4l_with_other_values_fetches_the_own_data_set)
+{
+    auto const dir = socket_dir("parent-own");
+    Ptp4l ptp4l{dir};
+    auto client = PtpManagementClient::create(PtpManagementConfig{.uds_address = ptp4l.path}, [](PtpManagementState const&) {});
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    ieee::Eui64 const self{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0xAA, 0xBB, 0xCC};  // the clock the answers come from
+    // The parent data set of ptp4l as grandmaster, as default_data(248, 254) has its own, with one octet other.
+    auto const fetches_after = [&](size_t const octet, uint8_t const value, int64_t const now_ns) {
+        auto data = parent_data(self);
+        std::ranges::copy(std::array<uint8_t, 6>{248, 248, 0xFE, 0xFF, 0xFF, 254}, data.begin() + 18);
+        data.at(octet) = value;
+        c.handle(response(management_id::parent_data_set, data), now_ns);
+        return count(ptp4l.drain(), management_id::default_data_set, ManagementAction::get);
+    };
+    (void)fetches_after(18, 248, 0);
+    c.handle(response(management_id::default_data_set, default_data(248, 254)), 10);
+    (void)ptp4l.drain();
+
+    EXPECT_EQ(fetches_after(18, 248, 20), 0);   // as the own data set has it
+    EXPECT_EQ(fetches_after(18, 200, 30), 1);   // grandmasterPriority1
+    EXPECT_EQ(fetches_after(19, 13, 40), 1);    // clockClass
+    EXPECT_EQ(fetches_after(20, 0x21, 50), 1);  // clockAccuracy
+    EXPECT_EQ(fetches_after(22, 0x5D, 60), 1);  // offsetScaledLogVariance
+    EXPECT_EQ(fetches_after(23, 200, 70), 1);   // grandmasterPriority2
+    c.handle(PARENT_RESPONSE, 80);              // another clock is the grandmaster, of other priorities and quality
+    EXPECT_EQ(count(ptp4l.drain(), management_id::default_data_set, ManagementAction::get), 0);
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
 // The followed port's message intervals come with its PORT_DATA_SET, and no other port's are taken.
 TEST(ptp_management, the_followed_port_s_intervals_are_kept)
 {

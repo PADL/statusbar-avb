@@ -108,6 +108,11 @@ ptp4l's own DEFAULT_DATA_SET (15.5.3.1.1) is kept in `state().default_data_set`:
 its clockIdentity, priorities, clockQuality and domain, as it sends them in its
 Announce, whatever its configuration file gave it. ptp4l notifies no change of
 it (a SET PRIORITY1 moves it), so it is polled with TIME_PROPERTIES_DATA_SET.
+Two answers carry values it has too, and one that says other values than the
+data set held fetches it at once, ahead of the poll: the answer to a
+GRANDMASTER_SETTINGS_NP, whose clockQuality is ptp4l's own, and the
+PARENT_DATA_SET of a ptp4l that is the grandmaster itself, whose grandmaster
+priorities and clockQuality are its own (ptp4l notifies a change of that one).
 The followed port's message intervals are kept in `state().port_intervals`, from
 the same PORT_DATA_SET as its delay. An entity's AVB_INTERFACE descriptor reads
 with both (IEEE 1722.1-2021 7.2.8: the fields are the PTP instance's and its
