@@ -163,7 +163,7 @@ inline void add_atdecc_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCon
         "reported as the owner, and any controller's SET and LOCK_ENTITY still goes through. For a controller that "
         "insists on acquiring the entity while another sets its controls. Default off: IEEE 1722.1-2021 7.4.1 "
         "answers the others ENTITY_ACQUIRED. No effect under the Milan profile, which grants no acquisition; its "
-        "variant atdecc.profile = 'milan13-acquire' grants a shared one whatever this says.",
+        "variant atdecc.profile = 'milan13-shared-acquire' grants every one, and shuts nobody out, whatever this says.",
         entity.acquire_shared,
         [&entity](auto v) { entity.acquire_shared = v; });
     specs.add<std::string>(
@@ -171,8 +171,9 @@ inline void add_atdecc_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCon
         "Where IEEE 1722.1-2021 and Milan v1.3 differ: 'classic' reads 1722.1 as written (every SET answered SUCCESS "
         "is notified, 7.5.2); 'milan13' applies Milan v1.3 (a SET to the value already in force is not notified, "
         "5.4.5.3), and makes the entity a Milan device that answers the MVU commands, whatever entity.milan says; "
-        "'milan13-acquire' is milan13 with an ACQUIRE_ENTITY granted, which Milan v1.3 5.4.2.1 never grants: the "
-        "acquisition keeps no other controller out, for a controller that will not use an entity it cannot acquire. "
+        "'milan13-shared-acquire' is milan13 with every ACQUIRE_ENTITY answered SUCCESS, which Milan v1.3 5.4.2.1 never "
+        "answers: the acquisition keeps no other controller out and a second controller's is granted at once, for "
+        "controllers that will not use an entity they cannot acquire. "
         "Default empty: the model decides, milan13 when entity.milan is set, classic otherwise.",
         entity.atdecc_profile,
         [&entity](auto v) { entity.atdecc_profile = std::string{v}; });

@@ -379,8 +379,10 @@ class AemCommandHandler
     /// code", its Note giving the reason: the one valid cause to keep other controllers' set requests
     /// out is "a short sequence of atomic operations", which LOCK_ENTITY serves. That is the default.
     /// @p granted is a departure from it, for a controller that will not use an entity it cannot
-    /// acquire: the acquisition is granted, kept and reported as AcquireMode::shared has it, whatever
-    /// the mode set, so it keeps no controller out, and LOCK_ENTITY stays the one exclusive access.
+    /// acquire: the acquisition is granted and keeps no controller out, whatever the mode set, and
+    /// LOCK_ENTITY stays the one exclusive access. It is granted to every controller that asks, at
+    /// once and over the owner there was (share_acquisition): there may be several such controllers,
+    /// and one refused is one that cannot use the entity.
     void set_milan_acquire(bool const granted) noexcept { milan_acquire_ = granted; }
     [[nodiscard]] auto milan_acquire() const noexcept -> bool { return milan_acquire_; }
 
@@ -966,6 +968,17 @@ class AemCommandHandler
     /// acquired here: any other descriptor type answers NOT_SUPPORTED.
     [[nodiscard]] auto handle_acquire_entity(
         AemDu const& header, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse;
+
+    /// What an ACQUIRE_ENTITY this entity grants does: the acquisition or release of the standard
+    /// (take_acquisition, release_acquisition), or under milan13 the shared one (share_acquisition).
+    [[nodiscard]] auto apply_acquire(AemDu const& header, AemAcquireEntityPayload const& cmd, std::span<uint8_t const> command_data)
+        -> uint8_t;
+
+    /// The acquisition of milan13 with one granted (set_milan_acquire): every acquire and every
+    /// release is SUCCESS, with no CONTROLLER_AVAILABLE asked of the owner. An acquire makes its
+    /// sender the owner reported, over whoever was; a release frees the entity when its sender is
+    /// that owner, and otherwise changes nothing.
+    [[nodiscard]] auto share_acquisition(AemDu const& header, AemAcquireEntityPayload const& cmd) -> uint8_t;
 
     /// The acquisition's RELEASE: SUCCESS for the owner, ENTITY_ACQUIRED for
     /// anyone else. An owner letting go while a CONTROLLER_AVAILABLE handshake

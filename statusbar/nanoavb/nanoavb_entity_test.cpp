@@ -1067,10 +1067,6 @@ TEST(nanoavb_entity_acquire, under_milan13_a_granted_acquisition_keeps_no_contro
         for (uint8_t const status : milan.sets_from(milan.other)) {
             EXPECT_NE(status, AEM_STATUS_ENTITY_ACQUIRED);
         }
-        // Still an acquisition to whoever asks for one, and the owner's to release.
-        auto const contender =
-            milan.command(AEM_COMMAND_ACQUIRE_ENTITY, milan.other, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0));
-        EXPECT_EQ(contender.status, AEM_STATUS_ENTITY_ACQUIRED);
         auto const locked = milan.command(AEM_COMMAND_LOCK_ENTITY, milan.other, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0));
         EXPECT_EQ(locked.status, AEM_STATUS_SUCCESS);
         for (uint8_t const status : milan.sets_from(milan.owner)) {
@@ -1081,6 +1077,89 @@ TEST(nanoavb_entity_acquire, under_milan13_a_granted_acquisition_keeps_no_contro
         EXPECT_EQ(released.status, AEM_STATUS_SUCCESS);
         EXPECT_FALSE(milan.handler.is_acquired());
     }
+}
+
+namespace {
+
+/// The owner an ACQUIRE_ENTITY response names: owner_entity_id, octets 4 to 11 (IEEE 1722.1-2021 Figure 7-27).
+auto owner_named_in(TestCommandResult const& response) -> statusbar::ieee::Eui64
+{
+    AemAcquireEntityPayload said{};
+    EXPECT_EQ(response.response_data().size(), AemAcquireEntityPayload::LENGTH);
+    if (response.response_data().size() == AemAcquireEntityPayload::LENGTH) {
+        span_load(said, response.response_data());
+    }
+    return said.owner_entity_id;
+}
+
+}  // namespace
+
+// The acquisition milan13 grants is for a controller that will not use an entity it cannot acquire, and
+// two such controllers may be on one network. Each is answered SUCCESS and named the owner, the second
+// over the first, with the first's acquisition PERSISTENT or not.
+TEST(nanoavb_entity_acquire, under_milan13_a_granted_acquisition_is_granted_to_every_controller_that_asks)
+{
+    for (uint32_t const first_flags : {uint32_t{0}, aem_acquire_flags::PERSISTENT}) {
+        AcquiredHandler milan{AcquiredHandler::MilanGranted{}, AemCommandHandler::AcquireMode::exclusive};
+        auto const again =
+            milan.command(AEM_COMMAND_ACQUIRE_ENTITY, milan.owner, exclusive_access_body(first_flags, DESCRIPTOR_ENTITY, 0));
+        EXPECT_EQ(again.status, AEM_STATUS_SUCCESS);
+        auto const second = milan.command(AEM_COMMAND_ACQUIRE_ENTITY, milan.other, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0));
+        EXPECT_EQ(second.status, AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(owner_named_in(second) == milan.other);
+        EXPECT_TRUE(milan.handler.is_acquired());
+        EXPECT_TRUE(milan.handler.acquiring_controller() == milan.other);
+        // And back to the first, which asks again.
+        auto const first = milan.command(AEM_COMMAND_ACQUIRE_ENTITY, milan.owner, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0));
+        EXPECT_EQ(first.status, AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(owner_named_in(first) == milan.owner);
+    }
+}
+
+// No owner is asked whether it is still there: the second controller has its answer in the response,
+// not IN_PROGRESS and a wait for the first to answer or time out.
+TEST(nanoavb_entity_acquire, under_milan13_a_granted_acquisition_asks_no_owner_whether_it_is_there)
+{
+    AcquiredHandler milan{AcquiredHandler::MilanGranted{}, AemCommandHandler::AcquireMode::exclusive};
+    int asked = 0;
+    milan.handler.send_controller_available = [&asked](statusbar::ieee::Eui64 const&) {
+        ++asked;
+        return true;
+    };
+    auto const second = milan.command(AEM_COMMAND_ACQUIRE_ENTITY, milan.other, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0));
+    EXPECT_EQ(second.status, AEM_STATUS_SUCCESS);
+    EXPECT_EQ(asked, 0);
+
+    // The standard's acquisition, with the same callback: the owner is asked, and the answer waits.
+    AcquiredHandler classic{AemCommandHandler::AcquireMode::shared};
+    classic.handler.send_controller_available = milan.handler.send_controller_available;
+    auto const contender =
+        classic.command(AEM_COMMAND_ACQUIRE_ENTITY, classic.other, exclusive_access_body(0, DESCRIPTOR_ENTITY, 0));
+    EXPECT_EQ(contender.status, AEM_STATUS_IN_PROGRESS);
+    EXPECT_EQ(asked, 1);
+}
+
+// A release is SUCCESS from any controller. The owner's frees the entity; another's changes nothing,
+// and its response names the owner still there. A release of a free entity names nobody.
+TEST(nanoavb_entity_acquire, under_milan13_a_release_of_a_granted_acquisition_succeeds_from_any_controller)
+{
+    AcquiredHandler milan{AcquiredHandler::MilanGranted{}, AemCommandHandler::AcquireMode::exclusive};
+    auto const release = exclusive_access_body(aem_acquire_flags::RELEASE, DESCRIPTOR_ENTITY, 0);
+    auto const by_other = milan.command(AEM_COMMAND_ACQUIRE_ENTITY, milan.other, release);
+    EXPECT_EQ(by_other.status, AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(owner_named_in(by_other) == milan.owner);
+    EXPECT_TRUE(milan.handler.is_acquired());
+    EXPECT_TRUE(milan.handler.acquiring_controller() == milan.owner);
+
+    auto const by_owner = milan.command(AEM_COMMAND_ACQUIRE_ENTITY, milan.owner, release);
+    EXPECT_EQ(by_owner.status, AEM_STATUS_SUCCESS);
+    EXPECT_FALSE(milan.handler.is_acquired());
+    EXPECT_TRUE(owner_named_in(by_owner) == statusbar::ieee::Eui64{});
+
+    auto const of_a_free_entity = milan.command(AEM_COMMAND_ACQUIRE_ENTITY, milan.other, release);
+    EXPECT_EQ(of_a_free_entity.status, AEM_STATUS_SUCCESS);
+    EXPECT_FALSE(milan.handler.is_acquired());
+    EXPECT_TRUE(owner_named_in(of_a_free_entity) == statusbar::ieee::Eui64{});
 }
 
 // set_milan_acquire() is of milan13 alone: under classic the acquire mode decides, as before.

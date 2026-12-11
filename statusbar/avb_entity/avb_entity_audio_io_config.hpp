@@ -254,7 +254,8 @@ struct AvbEntityAudioIOConfig
     /// IEEE 1722.1-2021 7.4.1 has it: an acquired entity answers the others
     /// ENTITY_ACQUIRED. It is for the classic profile; under the Milan one
     /// no acquisition is granted at all (Milan v1.3 5.4.2.1), and under its
-    /// variant "milan13-acquire" the one granted is shared whatever this says.
+    /// variant "milan13-shared-acquire" every one asked for is granted and
+    /// keeps nobody out, whatever this says.
     bool acquire_shared{false};
 
     /// Where the gPTP grandmaster the entity reports (ADP, GET_AVB_INFO,
@@ -288,12 +289,13 @@ struct AvbEntityAudioIOConfig
     /// is not notified, 5.4.5.3). Empty (the default), the model decides:
     /// "milan13" for a Milan model (`milan`), "classic" for any other.
     ///
-    /// "milan13-acquire" is the Milan profile with one departure from it: an
-    /// ACQUIRE_ENTITY is granted, where Milan v1.3 5.4.2.1 has it never
-    /// answered SUCCESS. The acquisition keeps no controller out (it is a
-    /// shared one, see acquire_shared), so every controller goes on setting
-    /// the entity as Milan intends, and one that will not use an entity it
-    /// cannot acquire can use this one. Everything else is "milan13".
+    /// "milan13-shared-acquire" is the Milan profile with one departure from
+    /// it: every ACQUIRE_ENTITY is answered SUCCESS, where Milan v1.3 5.4.2.1
+    /// has none answered so. The acquisition keeps no controller out, and a
+    /// second controller's is granted over the first's at once, so every
+    /// controller goes on setting the entity as Milan intends, and each one
+    /// that will not use an entity it cannot acquire can use this one.
+    /// Everything else is "milan13".
     std::string atdecc_profile{};
 
     /// The model is a Milan PAAD-AE. The entity then answers the Milan
@@ -604,15 +606,15 @@ inline constexpr uint16_t MAX_CRF_TIMESTAMP_INTERVAL = 0x0FFF;
 
 /// The names an atdecc_profile holds the entity to Milan v1.3 with.
 inline constexpr std::string_view PROFILE_MILAN13{"milan13"};
-/// PROFILE_MILAN13 with an ACQUIRE_ENTITY granted (milan_grants_acquire).
-inline constexpr std::string_view PROFILE_MILAN13_ACQUIRE{"milan13-acquire"};
+/// PROFILE_MILAN13 with every ACQUIRE_ENTITY granted (milan_grants_acquire).
+inline constexpr std::string_view PROFILE_MILAN13_SHARED_ACQUIRE{"milan13-shared-acquire"};
 
 /// Whether @p config holds the entity to Milan v1.3: said outright by
-/// atdecc_profile ("milan13" or its variant "milan13-acquire"), or, when
-/// that is empty, by the model being a Milan one.
+/// atdecc_profile ("milan13" or its variant "milan13-shared-acquire"), or,
+/// when that is empty, by the model being a Milan one.
 [[nodiscard]] inline auto is_milan_profile(AvbEntityAudioIOConfig const& config) noexcept -> bool
 {
-    bool const named = config.atdecc_profile == PROFILE_MILAN13 || config.atdecc_profile == PROFILE_MILAN13_ACQUIRE;
+    bool const named = config.atdecc_profile == PROFILE_MILAN13 || config.atdecc_profile == PROFILE_MILAN13_SHARED_ACQUIRE;
     return config.atdecc_profile.empty() ? config.milan : named;
 }
 
@@ -621,7 +623,7 @@ inline constexpr std::string_view PROFILE_MILAN13_ACQUIRE{"milan13-acquire"};
 /// profile named is plain "milan13", which grants none (Milan v1.3 5.4.2.1).
 [[nodiscard]] inline auto milan_grants_acquire(AvbEntityAudioIOConfig const& config) noexcept -> bool
 {
-    return config.atdecc_profile == PROFILE_MILAN13_ACQUIRE;
+    return config.atdecc_profile == PROFILE_MILAN13_SHARED_ACQUIRE;
 }
 
 /// The presentation offset the entity's talkers use: what the configuration

@@ -347,7 +347,7 @@ void AvbEntityKit::apply_acquire_mode()
     host_.components().aem_handler.set_acquire_mode(
         config_.acquire_shared ? nanoavb::AemCommandHandler::AcquireMode::shared
                                : nanoavb::AemCommandHandler::AcquireMode::exclusive);
-    // The Milan profile grants none (Milan v1.3 5.4.2.1); its variant "milan13-acquire" a shared one.
+    // The Milan profile grants none (Milan v1.3 5.4.2.1); its variant "milan13-shared-acquire" grants every one.
     host_.components().aem_handler.set_milan_acquire(milan_grants_acquire(config_));
 }
 

@@ -36,11 +36,14 @@ milan = true
 
 # A controller that will not use an entity it cannot acquire is refused by a
 # Milan device: Milan v1.3 5.4.2.1 has ACQUIRE_ENTITY never answered SUCCESS.
-# The profile below is the Milan one with that answer changed: the acquisition
-# is granted and keeps no other controller out. Uncomment for such a
-# controller; the entity is then not a compliant Milan device in that answer.
-# [atdecc]
-# profile = "milan13-acquire"
+# The profile below is the Milan one with that answer changed: every
+# controller's ACQUIRE_ENTITY is answered SUCCESS, a second controller's at
+# once, and the acquisition keeps no controller out. This kind is a test
+# source, so it is set up to work with such controllers; the entity is then
+# not a compliant Milan device in that one answer. For a Milan device that
+# refuses as the specification has it, remove the two lines or name "milan13".
+[atdecc]
+profile = "milan13-shared-acquire"
 
 # The LED that shows the IDENTIFY control: while a controller has it on, the LED
 # blinks, and when it is off again the LED goes back to what it did (Milan v1.3

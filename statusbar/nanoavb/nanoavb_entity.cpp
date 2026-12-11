@@ -2368,8 +2368,33 @@ auto AemCommandHandler::handle_acquire_entity(
              .command_data = command_data},
             out_buffer);
     }
-    auto const status = cmd.is_release() ? release_acquisition(header) : take_acquisition(header, cmd, command_data);
-    return acquire_outcome(status, cmd, command_data, out_buffer);
+    return acquire_outcome(apply_acquire(header, cmd, command_data), cmd, command_data, out_buffer);
+}
+
+auto AemCommandHandler::apply_acquire(
+    AemDu const& header, AemAcquireEntityPayload const& cmd, std::span<uint8_t const> command_data) -> uint8_t
+{
+    if (profile_ == Profile::milan13) {
+        return share_acquisition(header, cmd);
+    }
+    return cmd.is_release() ? release_acquisition(header) : take_acquisition(header, cmd, command_data);
+}
+
+auto AemCommandHandler::share_acquisition(AemDu const& header, AemAcquireEntityPayload const& cmd) -> uint8_t
+{
+    // The acquisition milan13 grants when told to (set_milan_acquire) is there for a controller that
+    // will not use an entity it cannot acquire, and there may be several of those. So each is answered
+    // SUCCESS, and at once: the entity is nobody's to defend, and no owner is asked whether it is still
+    // there. The owner the entity reports is the controller that acquired it last and has not let go.
+    // PERSISTENT is what keeps the question from being asked, so here it has nothing to say.
+    bool const holder = acquired_ && acquiring_controller_ == header.controller_entity_id;
+    if (!cmd.is_release()) {
+        acquired_ = true;
+        take_acquirer(header.controller_entity_id, current_src_mac_, sending_interface_);
+    } else if (holder) {
+        release_acquisition();
+    }
+    return AEM_STATUS_SUCCESS;
 }
 
 auto AemCommandHandler::release_acquisition(AemDu const& header) -> uint8_t

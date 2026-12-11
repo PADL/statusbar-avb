@@ -99,9 +99,10 @@ IEEE 1722.1-2021 and Milan v1.3 disagree in a few places, so the entity kit
 answers to one of them at a time: `atdecc.profile = "classic"` (1722.1 as
 written) or `"milan13"`. Left empty, the default, the model decides: a Milan
 model (`entity.milan = true`) answers to Milan v1.3, any other to 1722.1 as
-written; an explicit value wins either way. A third value, `"milan13-acquire"`,
-is `"milan13"` in every row of the table but the first: it grants an
-ACQUIRE_ENTITY (see "The variant that grants an acquisition" below). The AEM handler
+written; an explicit value wins either way. A third value,
+`"milan13-shared-acquire"`, is `"milan13"` in every row of the table but the
+first: it grants an ACQUIRE_ENTITY, to every controller that asks (see "The
+variant that grants an acquisition" below). The AEM handler
 (`AemCommandHandler::set_profile`), the MSRP handler and connection
 management take the choice from the kit (`AvbEntityKit::milan_profile`).
 Everything not listed here is the same under both.
@@ -424,9 +425,9 @@ itself is refused NOT_SUPPORTED, as is a format no entry describes.
 | When | while the input is not in use (the profile table above). The format in force named again is accepted at any time |
 | A stream output | keeps the one format its serializer was made for; any other is NOT_SUPPORTED |
 | An AVTPDU that is not of the input's format | discarded and counted UNSUPPORTED_FORMAT (4.4.2.2): its nsr, sample format, bit depth and channels per frame are compared, and its length when the format names the samples per AVTPDU. Its sequence_num and mr are still followed, so the AVTPDU after it is not counted out of sequence for it. Under both profiles |
-| A frame with sv clear | ignored (IEEE 1722-2025 4.7.4.2, 10.4.2 for CRF): its header carries no stream_id, so it is no AVTPDU of the input's stream whatever octets stand there. Nothing of it is counted, and its sequence_num and mr are not followed. Under both profiles |
 | An AVTPDU of the input's stream in a subtype the input does not take | the same: counted UNSUPPORTED_FORMAT (IEEE 1722.1-2021 Table 7-157: "a stream data AVTPDU ... that contains an unsupported media type") and its sequence_num and mr followed. That is a CRF AVTPDU on an audio input's stream or audio on a CRF input's, and a subtype no input here takes: MMA_STREAM, CVF, TSCF, SVF, RVF, VSF_STREAM, EF_STREAM. When several inputs have the stream, each one that takes the subtype takes the AVTPDU and the others are handed none of it; when none takes it, each of them refuses and counts it for itself. Under both profiles |
 | A frame of a subtype that is of no stream | ignored: the control formats (NTSCF among them, though it names a stream), AEF, whose key_id stands where a stream_id would, and the subtypes IEEE 1722-2025 Table 7 reserves. Nothing of it is counted |
+| A frame with sv clear | ignored (IEEE 1722-2025 4.7.4.2, 10.4.2 for CRF): its header carries no stream_id, so it is no AVTPDU of the input's stream whatever octets stand there. Nothing of it is counted, and its sequence_num and mr are not followed. Under both profiles |
 | What the input feeds | keeps the width the model authors. A consumer (`set_consume`) is handed every channel a narrower stream does not carry as silence, and the raw audio sink gets frames of the authored channel count, zero in the channels the stream lacks. Which channel of the stream each of those channels comes from is the port's audio mappings (below) |
 | Where it is reported | GET_STREAM_FORMAT, the STREAM_INPUT descriptor's current_format and GET_STREAM_INFO all give the format in force; the registered controllers are notified of a change (7.5.2) |
 | Across a restart | saved in `stream-formats` (below) and restored at the next start (5.3.8.1). A saved format the model no longer describes is left, with a status line, and the input keeps its authored one |
@@ -1237,15 +1238,19 @@ command. It should reply with the NOT_SUPPORTED error code." Its Note gives
 the reason: the one valid cause to keep other controllers' set requests out
 is "a short sequence of atomic operations", and LOCK_ENTITY serves that.
 
-Some controllers will not use an entity they cannot acquire. For those,
-`atdecc.profile = "milan13-acquire"` is the Milan profile with that one
-answer changed (`AemCommandHandler::set_milan_acquire`):
+Some controllers will not use an entity they cannot acquire, and there may
+be several of them on one network. For those,
+`atdecc.profile = "milan13-shared-acquire"` is the Milan profile with that one
+answer changed (`AemCommandHandler::set_milan_acquire`): every
+ACQUIRE_ENTITY is answered SUCCESS.
 
-| | `"milan13"` | `"milan13-acquire"` |
+| | `"milan13"` | `"milan13-shared-acquire"` |
 |---|---|---|
 | ACQUIRE_ENTITY of a free entity | NOT_SUPPORTED | SUCCESS |
-| ACQUIRE_ENTITY by a second controller | NOT_SUPPORTED | as under classic: the CONTROLLER_AVAILABLE handshake, then ENTITY_ACQUIRED or the entity |
-| a SET from another controller | answered | answered: the acquisition is a shared one, whatever `acquire_shared` says |
+| ACQUIRE_ENTITY by a second controller | NOT_SUPPORTED | SUCCESS, at once: the owner is not asked CONTROLLER_AVAILABLE, and its PERSISTENT flag holds nobody off |
+| the owner the entity reports | none | the controller that acquired it last and has not released it |
+| a release | NOT_SUPPORTED | SUCCESS from any controller: the owner's frees the entity, another's changes nothing |
+| a SET from another controller | answered | answered: the acquisition keeps nobody out, whatever `acquire_shared` says |
 | LOCK_ENTITY | the one exclusive access | the same, and it shuts the acquirer out with the rest |
 | everything else | Milan v1.3 | Milan v1.3 |
 
@@ -1253,7 +1258,12 @@ It is a departure from a "shall not", so an entity under it is not a
 compliant Milan PAAD-AE in that answer. What 5.4.2.1 is there to prevent, a
 controller kept out by another's acquisition, does not happen under it. A
 Milan model with no profile named is plain `"milan13"`: the variant is never
-chosen for an entity, only named.
+chosen for an entity by the kit, only named in its configuration. The
+packaged `audio-tones-aaf` kind names it; `audio-io` does not.
+
+The acquisition of the standard, with its CONTROLLER_AVAILABLE handshake and
+the others shut out, is the classic profile with `acquire_shared` off:
+`entity.milan = false`, or `atdecc.profile = "classic"`.
 
 ### The gPTP grandmaster: the one ptp4l follows
 
