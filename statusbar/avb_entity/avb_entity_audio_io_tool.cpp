@@ -80,12 +80,9 @@ struct Config
     };
 };
 
-auto build_arg_specs(Config& config) -> args::ArgumentSpecs
-{  // NOLINT(statusbar-block-statements) the argument table, one spec after another; pre-dates the gate
-    args::ArgumentSpecs specs;
-    ptpclient::add_ptp_arg_specs(specs, config.ptp_app);
-    avb_entity::add_common_entity_arg_specs(specs, config.entity, config.tool);
-
+/// The sweep test signal.
+void add_sweep_args(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<bool>(
         "sweep.enable",
         "Test signal: emit a repeating logarithmic sine sweep as the UDP TUNNEL source (replaces the listener "
@@ -113,6 +110,11 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         "Sweep amplitude 0..1 full scale (default 0.5)",
         static_cast<double>(config.entity.sweep_amplitude),
         [&](auto v) { config.entity.sweep_amplitude = static_cast<float>(v); });
+}
+
+/// What the media clock follows, and how far the system clock may be off.
+void add_media_clock_args(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<uint64_t>(
         "lock.tolerance_ns",
         "MEDIA_LOCKED detector tolerance in ns (default 5000 = 5us). Widen to tolerate talker media-timer "
@@ -156,6 +158,11 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         "daemon takes as symmetric; default 0)",
         config.entity.utc_fixed_error_ns,
         [&](auto v) { config.entity.utc_fixed_error_ns = v < 0 ? 0 : v; });
+}
+
+/// The stream RX drain timer.
+void add_stream_rx_args(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<bool>(
         "stream_rx.rt_timer",
         "Drain the AM824/AAF stream RX on a dedicated SCHED_FIFO timer (its own isolated core) instead of the "
@@ -174,7 +181,11 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         "RX drain tick period in microseconds (stream_rx.rt_timer). Default 50 (2.5x the 125us packet interval)",
         static_cast<uint64_t>(config.entity.stream_rx_period_us),
         [&](auto v) { config.entity.stream_rx_period_us = static_cast<uint32_t>((v < 5) ? 5 : ((v > 1000) ? 1000 : v)); });
+}
 
+/// The stream TX kick.
+void add_stream_tx_args(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<bool>(
         "stream_tx.kicker",
         "Kick the stream port's TX ring from a dedicated SCHED_FIFO timer instead of at the end of each media tick, so "
@@ -199,7 +210,11 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         "TX kick period in microseconds (stream_tx.kicker). Default 50",
         static_cast<uint64_t>(config.entity.stream_tx_period_us),
         [&](auto v) { config.entity.stream_tx_period_us = static_cast<uint32_t>((v < 5) ? 5 : ((v > 1000) ? 1000 : v)); });
+}
 
+/// The inter-site tunnel's ingest: what it sends, and where.
+void add_tunnel_ingest_args(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<bool>(
         "udptun.enable",
         "Enable the inter-site UDPTUN ingest: forward the AAF (int32) listener audio to a far-site peer as "
@@ -225,6 +240,11 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         "Listener stream feeding the tunnel: 0 = AM824 (stream 0), 1 = AAF int32 (stream 1, default)",
         static_cast<uint64_t>(config.entity.udptun_source_stream),
         [&](auto v) { config.entity.udptun_source_stream = static_cast<uint16_t>(v & 0x1ULL); });
+}
+
+/// The inter-site tunnel's egress: what it receives and when it plays it.
+void add_tunnel_egress_args(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<bool>(
         "udptun.egress",
         "Enable the inter-site UDPTUN egress: receive AAF-v1/AnnexJ packets on --udptun.listen, reclock them at "
@@ -241,6 +261,11 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         "Egress worst-case-latency / playout delay in ns (de-jitter buffer depth; default 25e6 = 25 ms)",
         static_cast<uint64_t>(config.entity.udptun_wcl_ns),
         [&](auto v) { config.entity.udptun_wcl_ns = static_cast<int64_t>(v); });
+}
+
+/// The tunnel's rendezvous through a STUN server.
+void add_tunnel_rendezvous_args(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<std::string>(
         "udptun.rendezvous",
         "STUN rendezvous server HOST:PORT for NAT traversal (e.g. reflex.statusbar.com:3478). When set, the entity "
@@ -264,6 +289,11 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         {"initiator", "responder"},
         "initiator",
         [&](auto v) { config.entity.udptun_rendezvous_role = std::string{v}; });
+}
+
+/// The tunnel's packets: their size, the silence source, the record and the redundant copy.
+void add_tunnel_packet_args(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<uint64_t>(
         "udptun.frames_per_packet",
         "Frames (samples/channel) per inter-site packet. Default 44 = 458us @ 96kHz, the largest that fits one "
@@ -304,7 +334,11 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         "Delay (ms) between a primary and its redundant copy (default 5). Only used with --udptun.redundant",
         config.entity.udptun_temporal_shift_ms,
         [&](auto v) { config.entity.udptun_temporal_shift_ms = v; });
+}
 
+/// The filter and the test tone.
+void add_filter_and_tone_args(args::ArgumentSpecs& specs, Config& config)
+{
     specs.add<double>("filter.freq_hz", "Filter center frequency (Hz)", config.entity.filter_freq_hz, [&](auto v) {
         config.entity.filter_freq_hz = v;
     });
@@ -324,7 +358,34 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         "Test-tone amplitude, 0..1 linear (1.0 = 0 dBFS; default 0.5 = -6 dBFS)",
         static_cast<double>(config.entity.tone_amplitude),
         [&](auto v) { config.entity.tone_amplitude = static_cast<float>(v); });
+}
 
+/// The inter-site tunnel.
+void add_tunnel_args(args::ArgumentSpecs& specs, Config& config)
+{
+    add_tunnel_ingest_args(specs, config);
+    add_tunnel_egress_args(specs, config);
+    add_tunnel_rendezvous_args(specs, config);
+    add_tunnel_packet_args(specs, config);
+}
+
+/// The audio entity's own options.
+void add_audio_io_args(args::ArgumentSpecs& specs, Config& config)
+{
+    add_sweep_args(specs, config);
+    add_media_clock_args(specs, config);
+    add_stream_rx_args(specs, config);
+    add_stream_tx_args(specs, config);
+    add_tunnel_args(specs, config);
+    add_filter_and_tone_args(specs, config);
+}
+
+auto build_arg_specs(Config& config) -> args::ArgumentSpecs
+{
+    args::ArgumentSpecs specs;
+    ptpclient::add_ptp_arg_specs(specs, config.ptp_app);
+    avb_entity::add_common_entity_arg_specs(specs, config.entity, config.tool);
+    add_audio_io_args(specs, config);
     return specs;
 }
 
