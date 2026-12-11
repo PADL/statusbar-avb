@@ -79,8 +79,8 @@ transportSpecific is not its UDS port's (the global `transportSpecific`, 1 in a
 gPTP configuration, unless `ignore_transport_specific`). The first answer gives
 the UDS port's value, used from then on (a port's notifications carry that port's
 own, which is not used), and starts the fetch: GET PARENT_DATA_SET,
-CURRENT_DATA_SET, TIME_PROPERTIES_DATA_SET and every port's PORT_DATA_SET
-(15.5.3.6.1); with `port_interface` set also linuxptp's PORT_PROPERTIES_NP (each
+CURRENT_DATA_SET, TIME_PROPERTIES_DATA_SET, DEFAULT_DATA_SET and every port's
+PORT_DATA_SET (15.5.3.6.1); with `port_interface` set also linuxptp's PORT_PROPERTIES_NP (each
 port's interface name, so the port identity is learnt, not configured), before the
 PORT_DATA_SET; the grandmaster settings,
 if any; and SET SUBSCRIBE_EVENTS_NP. The status stays unreachable until
@@ -104,6 +104,17 @@ The message layout is IEEE 1588-2019 Clause 15: the common header (13.3, as
 sets as its `tlv.h` lays them out). `build_management_message()` and
 `parse_management_message()` are pure and portable, so the wire format is unit
 tested without a ptp4l, and fuzzed.
+
+ptp4l's own DEFAULT_DATA_SET (15.5.3.1.1) is kept in `state().default_data_set`:
+its clockIdentity, priorities, clockQuality and domain, as it sends them in its
+Announce, whatever its configuration file gave it. ptp4l notifies no change of
+it (a SET PRIORITY1 moves it), so it is polled with TIME_PROPERTIES_DATA_SET.
+The followed port's message intervals are kept in `state().port_intervals`, from
+the same PORT_DATA_SET as its delay. An entity's AVB_INTERFACE descriptor reads
+with both (IEEE 1722.1-2021 7.2.8: the fields are the PTP instance's and its
+port's), so the descriptor agrees with the wire and with the clock identity at
+the end of GET_AS_PATH, also where one ptp4l serves an interface whose address
+is not the one its identity is made from.
 
 Every port's portState is kept in `state().port_states` (by portNumber, the
 first `MAX_PTP4L_PORTS`), from each PORT_DATA_SET answered or notified, and a
@@ -286,17 +297,6 @@ channel wanted. The channel stays its owner's (ts2phc enables it with
 the mask ioctls one queue is shared, and reading it would steal the owner's events,
 so `open()` refuses with `not_supported`. One `read()` per readiness:
 `ptp_read()` blocks on an empty queue whatever `O_NONBLOCK` says.
-
-ptp4l's own DEFAULT_DATA_SET (15.5.3.1.1) is kept in `state().default_data_set`:
-its clockIdentity, priorities, clockQuality and domain, as it sends them in its
-Announce, whatever its configuration file gave it. ptp4l notifies no change of
-it (a SET PRIORITY1 moves it), so it is polled with TIME_PROPERTIES_DATA_SET.
-The followed port's message intervals are kept in `state().port_intervals`, from
-the same PORT_DATA_SET as its delay. An entity's AVB_INTERFACE descriptor reads
-with both (IEEE 1722.1-2021 7.2.8: the fields are the PTP instance's and its
-port's), so the descriptor agrees with the wire and with the clock identity at
-the end of GET_AS_PATH, also where one ptp4l serves an interface whose address
-is not the one its identity is made from.
 
 ## ptpclient: waking on a PTP deadline
 
