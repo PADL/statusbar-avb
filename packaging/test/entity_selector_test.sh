@@ -68,6 +68,12 @@ expect_eq "systemctl calls for set in a chroot" \
     "$(calls)"
 expect_eq "run audio-io" "statusbar-avb-audio-io --config-load=$T/etc/entity.toml" "$(entity run)"
 
+# Two kinds may run one program, each with its own configuration.
+entity set audio-aaf > /dev/null
+calls > /dev/null
+expect_eq "run audio-aaf" "statusbar-avb-audio-io --config-load=$T/etc/audio-aaf.toml" "$(entity run)"
+entity list | grep -q "$T/etc/audio-aaf.toml" || fail "list does not show audio-aaf's configuration"
+
 # set none disables the node unit and stops it; run then exits successfully.
 running
 entity set none > /dev/null

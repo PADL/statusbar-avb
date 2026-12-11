@@ -1,0 +1,43 @@
+# /etc/statusbar-avb/audio-aaf.toml
+#
+# Configuration for the Milan audio entity, the `audio-aaf` kind of
+# `statusbar-avb-entity`: select it with
+#
+#     sudo statusbar-avb-entity set audio-aaf
+#
+# It is the audio entity (`statusbar-avb-audio-io`) with the model that has no
+# AM824 stream: an AAF and a CRF stream each way at 96 kHz, as a Milan device.
+# Its AAF output carries eight tones, one a channel, and the model gives each
+# a frequency control in hertz and a gain control in dBFS that a controller
+# sets while the tone plays: CONTROL 1 and 2 for tone 1, up to 15 and 16 for
+# tone 8 (CONTROL 0 is IDENTIFY). Each tone starts at 1 kHz and -20 dBFS.
+#
+# Every option below maps 1:1 to a `statusbar-avb-audio-io` command-line flag:
+# the CLI and this file share one config system. Run
+# `statusbar-avb-audio-io --help` for the full list; entity.toml, the
+# `audio-io` kind's file, shows the site-specific ones (CPU pinning, the
+# inter-site tunnel).
+
+# Network interface the entity binds to.
+interface = "eth0"
+
+# The entity model: examples/audio-aaf.json as the package compiled it.
+descriptor-storage = "/usr/local/share/statusbar-avb/entity_audio_aaf.bin"
+
+# A Milan device: it answers GET_MILAN_INFO and the other Milan commands, and
+# takes the Milan profile (atdecc.profile = "milan13") unless that is set
+# otherwise.
+[entity]
+milan = true
+
+# The LED that shows the IDENTIFY control: while a controller has it on, the LED
+# blinks, and when it is off again the LED goes back to what it did (Milan v1.3
+# 5.3.12). A directory of the kernel's LED class; this one is the Raspberry Pi
+# 5's green ACT LED, which shows SD card activity otherwise. On a host with no
+# such LED the entity says so in its log and carries on. led = "" for none.
+[identify]
+led = "/sys/class/leds/ACT"
+
+[gate]
+# Send a stream only while a listener is connected to it.
+talker_on_listener = true
