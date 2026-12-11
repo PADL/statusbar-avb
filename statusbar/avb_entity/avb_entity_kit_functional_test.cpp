@@ -18,6 +18,7 @@
 #include "statusbar/avb_entity/avb_entity_listener_bindings.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
+#include "statusbar/avb_entity/avb_entity_ptp4l_grandmaster.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
@@ -4679,6 +4680,75 @@ TEST(avb_entity_kit_ptp4l, the_grandmaster_comes_from_ptp4l_over_its_management_
 
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
     EXPECT_TRUE(kit->host().ptp4l_state() == nullptr);
+    std::filesystem::remove_all(dir);
+}
+
+namespace {
+
+/// AVB_INTERFACE 0 of @p kit as READ_DESCRIPTOR answers it (IEEE 1722.1-2021 Clauses 7.2.8, 7.4.5).
+auto read_avb_interface(KitUnderTest& kit) -> atdecc::aem::DescriptorAvbInterface
+{
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, atdecc::aem::AemReadDescriptorCommandPayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemReadDescriptorCommandPayload asked{};
+    asked.descriptor_type = atdecc::aem::DESCRIPTOR_AVB_INTERFACE;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const result = kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out);
+    EXPECT_EQ(result.status, atdecc::AEM_STATUS_SUCCESS);
+    atdecc::aem::DescriptorAvbInterface desc{};
+    span_load_padded(desc, std::span<uint8_t const>{out}.subspan(atdecc::aem::AemReadDescriptorResponsePayload::LENGTH));
+    return desc;
+}
+
+}  // namespace
+
+// A host feeding the kit from ptp4l as a bridge does (use_gptp_state_source, gptp_state_for_ptp4l): of a ptp4l over
+// two ports whose second is the AVB interface's, AVB_INTERFACE reports that port's portIdentity: ptp4l's clock_identity
+// and port_number 2 (IEEE 1722.1-2021 Clause 7.2.8), not the model's.
+TEST(avb_entity_kit_ptp4l, avb_interface_reports_the_port_number_of_ptp4ls_port_on_its_link)
+{
+    namespace mts = ptpclient::management_test_support;
+    using ptpclient::management_id::default_data_set;
+    using ptpclient::management_id::port_data_set;
+    using ptpclient::management_id::port_properties_np;
+    auto const dir = std::filesystem::temp_directory_path() / std::format("kit-ptp4l-port-{}", ::getpid());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    StandInPtp4l ptp4l{dir};
+    auto config = make_io_config(LISTENER_ID, "milan13");
+    nanoavb::SuppliedGptpState stack;
+    KitUnderTest kit{config};
+    EXPECT_TRUE(kit->host().use_gptp_state_source(stack).has_value());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_NE(read_avb_interface(kit).port_number.get(), uint16_t{2});  // the model's
+
+    auto client = ptpclient::PtpManagementClient::create(
+        ptpclient::PtpManagementConfig{.uds_address = ptp4l.path, .port_interface = config.interface_name},
+        [&](ptpclient::PtpManagementState const& state) {
+            if (avb_entity::ptp4l_report_settled(state)) {
+                stack.supply(5'000'000'000, avb_entity::gptp_state_for_ptp4l(state, 0));
+            }
+        });
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    auto two_ports = mts::default_data(128, 128);
+    two_ports[3] = 2;  // numberPorts
+    c.handle(mts::response(default_data_set, two_ports), 10);
+    c.handle(mts::PARENT_RESPONSE, 11);
+    c.handle(mts::response(port_properties_np, mts::port_properties(1, "aes67-port")), 12);
+    c.handle(mts::response(port_properties_np, mts::port_properties(2, config.interface_name)), 13);
+    c.handle(mts::response(port_data_set, mts::port_data(1, 0)), 14);
+    c.handle(mts::response(port_data_set, mts::port_data(2, 0)), 15);
+
+    auto const desc = read_avb_interface(kit);
+    EXPECT_EQ(desc.clock_identity.to_uint64(), mts::BRIDGE.get());
+    EXPECT_EQ(desc.port_number.get(), uint16_t{2});
+    client->reset();
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
     std::filesystem::remove_all(dir);
 }
 
