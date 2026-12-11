@@ -430,10 +430,10 @@ void print_entity_tones(auto const& ecfg, Entity::ToneControlCounts const& contr
         ecfg.tone_amplitude,
         ecfg.tone_amplitude > 0.0F ? 20.0 * std::log10(static_cast<double>(ecfg.tone_amplitude)) : -120.0,
         controls.frequency + controls.gain > 0 ? ", where the model has no control" : "");
-    std::print("Tone Controls:    {} frequency, {} gain\n", controls.frequency, controls.gain);
+    std::print("Tone Controls:    {} frequency, {} gain, {} mute\n", controls.frequency, controls.gain, controls.mute);
     if (controls.unusable > 0) {
         std::print(
-            "                  {} more left out: not one LINEAR_FLOAT value in Hz or dBFS that a tone can have\n",
+            "                  {} more left out: not one float in Hz or dBFS that a tone can have, nor a mute of 0 or 255\n",
             controls.unusable);
     }
 }

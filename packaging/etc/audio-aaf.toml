@@ -9,7 +9,7 @@
 # AM824 stream: an AAF and a CRF stream each way at 96 kHz, as a Milan device.
 # Its AAF output carries a test tone on each of its eight channels. The
 # `audio-tones-aaf` kind is the same entity with a model that gives each tone
-# a frequency and a gain control.
+# a frequency, a gain and a mute control.
 #
 # Every option below maps 1:1 to a `statusbar-avb-audio-io` command-line flag:
 # the CLI and this file share one config system. Run

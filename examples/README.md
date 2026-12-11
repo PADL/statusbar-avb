@@ -36,7 +36,7 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 | `bridge.json` | 1 AM824 in + 1 out | `AvbEntityAm824IO` |
 | `dual.json` | 2 in (AM824, AAF) + 3 out (AM824, AAF, CRF) | `AvbEntityAudioIO` |
 | `audio-aaf.json` | 2 in (AAF, CRF) + 2 out (AAF, CRF), 96 kHz: `dual.json` with no AM824 stream, one stream port each way, clock sources Internal and the CRF input. The model the Milan tests ran on | `AvbEntityAudioIO`, run with `--descriptor-storage` naming `entity_audio_aaf.bin`: the `audio-aaf` kind of `statusbar-avb-entity` |
-| `audio-tones-aaf.json` | `audio-aaf.json` with a frequency and a gain CONTROL for each of the eight tones of its AAF output (below), and its own model name; nothing else differs | `AvbEntityAudioIO` with `entity_audio_tones_aaf.bin`: the `audio-tones-aaf` kind |
+| `audio-tones-aaf.json` | `audio-aaf.json` with a frequency, a gain and a mute CONTROL for each of the eight tones of its AAF output (below), and its own model name; nothing else differs | `AvbEntityAudioIO` with `entity_audio_tones_aaf.bin`: the `audio-tones-aaf` kind |
 | `tone.json` | talker, 3 out (AM824, AAF, CRF) + a CRF clock input | `AvbEntityToneGenerator` (All) |
 | `tone-aaf.json` | talker, 1 out (AAF) + a CRF clock input | ToneGenerator (AafOnly) |
 | `tone-aaf-crf.json` | talker, 2 out (AAF, CRF) + a CRF clock input | ToneGenerator (AafCrf) |
@@ -48,22 +48,25 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 
 ## Tone controls
 
-`audio-tones-aaf.json` gives the AUDIO_UNIT sixteen CONTROL descriptors after the
-IDENTIFY control, two for each tone the entity plays on its output, tone *n*
-(1 to 8) being channel *n* of the AAF stream output:
+`audio-tones-aaf.json` gives the AUDIO_UNIT twenty-four CONTROL descriptors
+after the IDENTIFY control, three for each tone the entity plays on its output,
+tone *n* (1 to 8) being channel *n* of the AAF stream output:
 
 | CONTROL | Name | Symbol | Control type | Value | Range | Default |
 |---------|------|--------|--------------|-------|-------|---------|
-| 2*n* - 1 | `Tone n Frequency` | `tone_<n>_frequency_hz` | FREQUENCY (IEEE 1722.1-2021 7.3.5.66) | one LINEAR_FLOAT, hertz | 20 to 20000, step 1 | 1000 |
-| 2*n* | `Tone n Gain` | `tone_<n>_gain_dbfs` | GAIN (7.3.5.5) | one LINEAR_FLOAT, dBFS, the tone's peak level | -100 to 0, step 0.1 | -20 |
+| 3*n* - 2 | `Tone n Frequency` | `tone_<n>_frequency_hz` | FREQUENCY (IEEE 1722.1-2021 7.3.5.66) | one LINEAR_FLOAT, hertz | 20 to 20000, step 1 | 1000 |
+| 3*n* - 1 | `Tone n Gain` | `tone_<n>_gain_dbfs` | GAIN (7.3.5.5) | one LINEAR_FLOAT, dBFS, the tone's peak level | -100 to 0, step 0.1 | -20 |
+| 3*n* | `Tone n Mute` | `tone_<n>_mute` | MUTE (7.3.5.3) | one LINEAR_UINT8, no unit | 0 (unmuted) or 255 (muted) | 0 |
 
-`AvbEntityAudioIO` binds the two symbols of each of its first eight tones
+`AvbEntityAudioIO` binds the three symbols of each of its first eight tones
 (`statusbar/avb_entity/avb_entity_tone_controls.hpp`). A tone that has a
 control starts at the value the control holds in the model, and a
 SET_CONTROL moves it while it plays, at the entity's next packet. The
 oscillator is a simple one: a new frequency starts the tone again at the
 phase it began with and a new level is in force at once, so either may be
-heard as a click. A value outside the control's range is answered
+heard as a click. A muted tone is silent and keeps its frequency and its
+gain, a SET of either while it is muted included: it plays with them when it
+is unmuted. A value outside the control's range is answered
 BAD_ARGUMENTS, as is a frequency at or above half the sample rate or a level
 above 0 dBFS whatever the range says. The values are not saved: after a
 restart each tone is at its model's default again.

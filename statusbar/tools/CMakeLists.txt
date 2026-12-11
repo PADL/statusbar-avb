@@ -103,9 +103,9 @@ install(
   DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
   COMPONENT runtime)
 
-# The same entity with a frequency and a gain CONTROL for each tone of its AAF
-# output (examples/audio-tones-aaf.json). entity_audio_tones_aaf.bin; the
-# audio-tones-aaf kind of statusbar-avb-entity runs it.
+# The same entity with a frequency, a gain and a mute CONTROL for each tone of
+# its AAF output (examples/audio-tones-aaf.json). entity_audio_tones_aaf.bin;
+# the audio-tones-aaf kind of statusbar-avb-entity runs it.
 set(STATUSBAR_AVB_AUDIO_TONES_AAF_BLOB
     "${CMAKE_CURRENT_BINARY_DIR}/entity_audio_tones_aaf.bin")
 _statusbar_avb_entity_blob("${STATUSBAR_AVB_AUDIO_TONES_AAF_BLOB}"

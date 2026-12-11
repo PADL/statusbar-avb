@@ -808,21 +808,61 @@ auto get_float_control(AvbEntityAudioIO& entity, uint16_t const index) -> float
     return tone_control_payload(values).value_or(std::numeric_limits<float>::quiet_NaN());
 }
 
-/// CONTROL indexes in examples/audio-tones-aaf.json: IDENTIFY is 0, then tone n's frequency and gain (n from 1).
+/// A SET_CONTROL of CONTROL @p index to the one octet @p value: the status the entity answers.
+auto set_octet_control(AvbEntityAudioIO& entity, uint16_t const index, uint8_t const value) -> uint8_t
+{
+    atdecc::aem::AemControlPayloadHeader const payload{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index};
+    std::vector<uint8_t> body(atdecc::aem::AemControlPayloadHeader::LENGTH + 1, value);
+    span_store(std::span<uint8_t>{body}.first(atdecc::aem::AemControlPayloadHeader::LENGTH), payload);
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+    std::array<uint8_t, 128> out{};
+    return entity.components().aem_handler.handle_command(header, body, std::span<uint8_t>{out}).status;
+}
+
+/// The one octet a GET_CONTROL of CONTROL @p index answers; none when it answers anything else.
+auto get_octet_control(AvbEntityAudioIO& entity, uint16_t const index) -> std::optional<uint8_t>
+{
+    atdecc::aem::AemControlPayloadHeader const payload{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index};
+    std::vector<uint8_t> body(atdecc::aem::AemControlPayloadHeader::LENGTH, 0);
+    span_store(std::span<uint8_t>{body}, payload);
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_GET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+    std::array<uint8_t, 128> out{};
+    auto const response = entity.components().aem_handler.handle_command(header, body, std::span<uint8_t>{out});
+    auto const values = std::span<uint8_t const>{out}.first(response.size).subspan(atdecc::aem::AemControlPayloadHeader::LENGTH);
+    return values.size() == 1 ? std::optional{values[0]} : std::nullopt;
+}
+
+/// Whether @p samples are silence: a tone at 0 amplitude, to what single precision leaves of one.
+auto is_silent(std::span<float const> const samples) -> bool
+{
+    return tone_amplitude(samples) < 1e-6;
+}
+
+/// CONTROL indexes in examples/audio-tones-aaf.json: IDENTIFY is 0, then tone n's frequency, gain and mute
+/// (n from 1).
 constexpr auto frequency_control(uint16_t const n) -> uint16_t
 {
-    return static_cast<uint16_t>((2 * n) - 1);
+    return static_cast<uint16_t>((3 * n) - 2);
 }
 constexpr auto gain_control(uint16_t const n) -> uint16_t
 {
-    return static_cast<uint16_t>(2 * n);
+    return static_cast<uint16_t>((3 * n) - 1);
+}
+constexpr auto mute_control(uint16_t const n) -> uint16_t
+{
+    return static_cast<uint16_t>(3 * n);
 }
 
 }  // namespace
 
 // examples/audio-tones-aaf.json gives each of its eight tones a FREQUENCY control in hertz and a GAIN control in
-// dBFS (IEEE 1722.1-2021 7.3.5.66, 7.3.5.5), each one LINEAR_FLOAT value, under the symbols the entity binds.
-TEST(audio_io_tones, the_tones_model_has_a_frequency_and_a_gain_control_for_each_of_its_eight_tones)
+// dBFS (IEEE 1722.1-2021 7.3.5.66, 7.3.5.5), each one LINEAR_FLOAT value, and a MUTE control (7.3.5.3), under
+// the symbols the entity binds.
+TEST(audio_io_tones, the_tones_model_has_a_frequency_a_gain_and_a_mute_control_for_each_of_its_eight_tones)
 {
     auto blob = testdata_blob("entity_audio_tones_aaf.bin");
     auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
@@ -848,17 +888,77 @@ TEST(audio_io_tones, the_tones_model_has_a_frequency_and_a_gain_control_for_each
         EXPECT_TRUE(control.control_type == atdecc::aem::CONTROL_TYPE_GAIN);
         auto const dbfs = atdecc::aem::linear_entry<float>(control, 0);
         EXPECT_TRUE(dbfs.has_value() && dbfs->minimum() == -100.0F && dbfs->maximum() == 0.0F && dbfs->current() == -20.0F);
+
+        // "a boolean value implemented using a CONTROL_LINEAR_UINT8 value type with a minimum of zero, a
+        // maximum of 255, a step of 255 and a unit with a multiplier of zero and a code of UNITLESS".
+        auto const mute = storage->find_by_symbol(symbol_code(TONE_SYMBOLS[n - 1U].mute));
+        EXPECT_TRUE(mute.has_value() && mute->descriptor_index.get() == mute_control(n));
+        span_load_padded(control, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, mute_control(n)));
+        EXPECT_TRUE(control.control_type == atdecc::aem::CONTROL_TYPE_MUTE);
+        auto const muted = atdecc::aem::linear_entry<uint8_t>(control, 0);
+        EXPECT_TRUE(muted.has_value() && muted->minimum() == 0 && muted->maximum() == 255 && muted->step() == 255);
+        EXPECT_TRUE(muted.has_value() && muted->current() == 0);
+        EXPECT_TRUE(muted.has_value() && muted->unit == atdecc::aem::ControlUnits(0, atdecc::aem::UNIT_CODE_UNITLESS));
     }
-    // The IDENTIFY control and sixteen more.
-    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 17).has_value());
-    EXPECT_TRUE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 16).has_value());
+    // The IDENTIFY control and twenty-four more.
+    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 25).has_value());
+    EXPECT_TRUE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 24).has_value());
 
     auto result = AvbEntityAudioIO::create(make_config_with_blob(std::move(blob)));
     EXPECT_TRUE(result.has_value());
     auto const counts = (*result)->tone_control_counts();
     EXPECT_EQ(counts.frequency, size_t{8});
     EXPECT_EQ(counts.gain, size_t{8});
+    EXPECT_EQ(counts.mute, size_t{8});
     EXPECT_EQ(counts.unusable, size_t{0});
+}
+
+// A muted tone is silent, and no other tone is. Its frequency and its gain stay its own through the mute, a
+// SET of either while it is muted included, and are what it plays with when it is unmuted.
+TEST(audio_io_tones, a_muted_tone_is_silent_and_plays_as_its_controls_say_when_it_is_unmuted)
+{
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_tones_aaf.bin")));
+    EXPECT_TRUE(result.has_value());
+    auto& entity = **result;
+    TonePlayer player{entity};
+    EXPECT_EQ(get_octet_control(entity, mute_control(3)).value_or(1), 0);
+    EXPECT_FALSE(is_silent(player.second_of(2)));
+
+    EXPECT_EQ(set_octet_control(entity, mute_control(3), 255), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(get_octet_control(entity, mute_control(3)).value_or(1), 255);
+    (void)player.play(AvbEntityAudioIO::SAMPLE_RATE / 100);
+    EXPECT_TRUE(is_silent(player.second_of(2)));
+    EXPECT_TRUE(as_loud_as(player.second_of(1), 0.1));  // tone 2 plays on at -20 dBFS
+    EXPECT_TRUE(as_loud_as(player.second_of(3), 0.1));
+
+    // Set while muted: kept, heard of only through GET_CONTROL.
+    EXPECT_EQ(set_float_control(entity, gain_control(3), -6.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_float_control(entity, frequency_control(3), 440.0F), atdecc::AEM_STATUS_SUCCESS);
+    (void)player.play(AvbEntityAudioIO::SAMPLE_RATE / 100);
+    EXPECT_TRUE(is_silent(player.second_of(2)));
+    EXPECT_EQ(get_float_control(entity, gain_control(3)), -6.0F);
+
+    EXPECT_EQ(set_octet_control(entity, mute_control(3), 0), atdecc::AEM_STATUS_SUCCESS);
+    (void)player.play(AvbEntityAudioIO::SAMPLE_RATE / 100);
+    auto const heard = player.second_of(2);
+    EXPECT_TRUE(plays_at(heard, 440.0));
+    EXPECT_TRUE(as_loud_as(heard, 0.501187));
+}
+
+// "Zero (0) is used to indicate unmuted, and 255 is used to indicate muted" (IEEE 1722.1-2021 7.3.5.3): no
+// other number is a mute, and a value of another size is not one either.
+TEST(audio_io_tones, a_mute_takes_0_and_255_and_nothing_else)
+{
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_tones_aaf.bin")));
+    EXPECT_TRUE(result.has_value());
+    auto& entity = **result;
+    for (uint8_t const value : {uint8_t{1}, uint8_t{127}, uint8_t{254}}) {
+        EXPECT_EQ(set_octet_control(entity, mute_control(1), value), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    }
+    EXPECT_EQ(set_float_control(entity, mute_control(1), 255.0F), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(get_octet_control(entity, mute_control(1)).value_or(1), 0);
+    TonePlayer player{entity};
+    EXPECT_TRUE(as_loud_as(player.second_of(0), 0.1));
 }
 
 // examples/audio-aaf.json is the model as the Milan tests ran it, and stays so: its one CONTROL is IDENTIFY, it
@@ -1005,7 +1105,8 @@ TEST(audio_io_tones, a_value_outside_the_models_range_is_refused_and_changes_not
 // testdata/entity_tone_controls.json: tone 1 with ranges wider than a tone can play (CONTROL 1 and 2); tone 2
 // with a LINEAR_UINT16 frequency control (3) and a usable gain control (4); tone 3 with a usable frequency
 // control (5) and a gain control in dB, not dBFS (6); tone 4 with a frequency control holding 0 Hz (7) and no
-// gain control; tones 5 to 8 with none.
+// gain control; tones 5 to 8 with a mute control alone: tone 5's holds 255 (8), tone 6's is a LINEAR_UINT16
+// (9), tone 7's has a unit (10) and tone 8's holds 7, which is no mute (11).
 TEST(audio_io_tones, a_control_a_tone_cannot_be_set_by_is_left_out_and_its_tone_plays_as_configured)
 {
     auto config = make_config_with_blob(testdata_blob("entity_tone_controls.bin"));
@@ -1017,7 +1118,8 @@ TEST(audio_io_tones, a_control_a_tone_cannot_be_set_by_is_left_out_and_its_tone_
     auto const counts = entity.tone_control_counts();
     EXPECT_EQ(counts.frequency, size_t{2});  // tones 1 and 3
     EXPECT_EQ(counts.gain, size_t{2});       // tones 1 and 2
-    EXPECT_EQ(counts.unusable, size_t{3});   // CONTROL 3, 6 and 7
+    EXPECT_EQ(counts.mute, size_t{1});       // tone 5
+    EXPECT_EQ(counts.unusable, size_t{6});   // CONTROL 3, 6, 7, 9, 10 and 11
 
     TonePlayer player{entity};
     auto const all = player.play(AvbEntityAudioIO::SAMPLE_RATE);
@@ -1039,10 +1141,19 @@ TEST(audio_io_tones, a_control_a_tone_cannot_be_set_by_is_left_out_and_its_tone_
           Expected{.channel = 1, .hz = 2000.0, .amplitude = 0.01},     // -40 dBFS from its gain control
           Expected{.channel = 2, .hz = 250.0, .amplitude = 0.25},      // 250 Hz from its frequency control
           Expected{.channel = 3, .hz = 2000.0, .amplitude = 0.25},     // neither
+          Expected{.channel = 5, .hz = 2000.0, .amplitude = 0.25},     // a mute that is no mute: never muted
+          Expected{.channel = 6, .hz = 2000.0, .amplitude = 0.25},
           Expected{.channel = 7, .hz = 2000.0, .amplitude = 0.25}}) {
         EXPECT_TRUE(plays_at(channel(tone.channel), tone.hz));
         EXPECT_TRUE(as_loud_as(channel(tone.channel), tone.amplitude));
     }
+    // Tone 5 begins muted, as its control holds it, and plays as configured once unmuted.
+    EXPECT_TRUE(is_silent(channel(4)));
+    EXPECT_EQ(set_octet_control(entity, 8, 0), atdecc::AEM_STATUS_SUCCESS);
+    (void)player.play(AvbEntityAudioIO::SAMPLE_RATE / 100);
+    auto const unmuted = player.second_of(4);
+    EXPECT_TRUE(plays_at(unmuted, 2000.0));
+    EXPECT_TRUE(as_loud_as(unmuted, 0.25));
 }
 
 // Whatever range the model gives a control, its tone takes a frequency below half the sample rate and a

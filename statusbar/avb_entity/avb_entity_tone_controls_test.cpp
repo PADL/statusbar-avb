@@ -117,6 +117,24 @@ auto float_control(float const current, atdecc::aem::ControlUnits const unit) ->
     return octets;
 }
 
+/// A CONTROL descriptor of one LINEAR_UINT8 value @p current in @p unit, as READ_DESCRIPTOR gives it.
+auto octet_control(uint8_t const current, atdecc::aem::ControlUnits const unit) -> std::vector<uint8_t>
+{
+    atdecc::aem::LinearValueEntry<uint8_t> entry{};
+    entry.set_maximum(255);
+    entry.set_current(current);
+    entry.unit = unit;
+    std::array<atdecc::aem::LinearValueEntry<uint8_t>, 1> const entries{entry};
+    atdecc::aem::DescriptorControl control{};
+    EXPECT_TRUE(atdecc::aem::init_linear<uint8_t>(control, std::span<atdecc::aem::LinearValueEntry<uint8_t> const>{entries}));
+    std::vector<uint8_t> octets(sizeof(control));
+    span_store(std::span<uint8_t>{octets}, control);
+    octets.resize(control.wire_size());
+    return octets;
+}
+
+constexpr atdecc::aem::ControlUnits NO_UNIT{0, atdecc::aem::UNIT_CODE_UNITLESS};
+
 }  // namespace
 
 // The model compiler makes a symbol's code from its name (python/aemxml/flatten.py). These are the codes
@@ -128,8 +146,46 @@ TEST(tone_controls, a_tones_symbols_say_its_number_its_quantity_and_its_unit)
 {
     EXPECT_TRUE(TONE_SYMBOLS[0].frequency_hz == "tone_1_frequency_hz");
     EXPECT_TRUE(TONE_SYMBOLS[0].gain_dbfs == "tone_1_gain_dbfs");
+    EXPECT_TRUE(TONE_SYMBOLS[0].mute == "tone_1_mute");
     EXPECT_TRUE(TONE_SYMBOLS[7].frequency_hz == "tone_8_frequency_hz");
     EXPECT_TRUE(TONE_SYMBOLS[7].gain_dbfs == "tone_8_gain_dbfs");
+    EXPECT_TRUE(TONE_SYMBOLS[7].mute == "tone_8_mute");
+}
+
+// IEEE 1722.1-2021 7.3.5.3: "Zero (0) is used to indicate unmuted, and 255 is used to indicate muted."
+static_assert(tone_mute_payload(std::array<uint8_t, 1>{0}) == std::optional<bool>{false});
+static_assert(tone_mute_payload(std::array<uint8_t, 1>{255}) == std::optional<bool>{true});
+static_assert(!tone_mute_payload(std::array<uint8_t, 1>{1}).has_value());
+static_assert(!tone_mute_payload(std::array<uint8_t, 1>{254}).has_value());
+static_assert(!tone_mute_payload(std::array<uint8_t, 2>{0, 255}).has_value());
+static_assert(!tone_mute_payload(std::span<uint8_t const>{}).has_value());
+
+TEST(tone_controls, a_mute_is_read_from_a_control_of_one_octet_with_no_unit_that_holds_0_or_255)
+{
+    EXPECT_TRUE(tone_mute_current(octet_control(0, NO_UNIT)) == std::optional<bool>{false});
+    EXPECT_TRUE(tone_mute_current(octet_control(255, NO_UNIT)) == std::optional<bool>{true});
+    // Another number, a unit, a multiplier, another value type, and too few octets.
+    EXPECT_FALSE(tone_mute_current(octet_control(7, NO_UNIT)).has_value());
+    EXPECT_FALSE(tone_mute_current(octet_control(255, atdecc::aem::ControlUnits{0, atdecc::aem::UNIT_CODE_HERTZ})).has_value());
+    EXPECT_FALSE(tone_mute_current(octet_control(255, atdecc::aem::ControlUnits{3, atdecc::aem::UNIT_CODE_UNITLESS})).has_value());
+    EXPECT_FALSE(tone_mute_current(float_control(255.0F, NO_UNIT)).has_value());
+    auto const muted = octet_control(255, NO_UNIT);
+    EXPECT_FALSE(tone_mute_current(std::span<uint8_t const>{muted}.first(50)).has_value());
+}
+
+TEST(tone_controls, a_muted_tone_sounds_at_nothing_and_keeps_its_gain_for_when_it_is_unmuted)
+{
+    ToneLevels levels{};
+    EXPECT_EQ(levels.set_amplitude(2, 0.5F), 0.5F);
+    EXPECT_EQ(levels.set_muted(2, true), 0.0F);
+    EXPECT_TRUE(levels.muted(2));
+    // A gain set while muted is kept, and no other tone is muted with it.
+    EXPECT_EQ(levels.set_amplitude(2, 0.25F), 0.0F);
+    EXPECT_EQ(levels.set_amplitude(3, 0.75F), 0.75F);
+    EXPECT_FALSE(levels.muted(3));
+    EXPECT_EQ(levels.set_muted(2, false), 0.25F);
+    EXPECT_EQ(levels.sounding(2), 0.25F);
+    EXPECT_EQ(levels.sounding(3), 0.75F);
 }
 
 TEST(tone_controls, full_scale_is_0_dbfs_and_each_20_db_below_it_is_a_tenth)

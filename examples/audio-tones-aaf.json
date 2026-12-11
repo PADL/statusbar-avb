@@ -262,6 +262,21 @@
                 "symbol": "tone_1_gain_dbfs"
               },
               {
+                "name": "Tone 1 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 0,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_1_mute"
+              },
+              {
                 "name": "Tone 2 Frequency",
                 "control_type": "FREQUENCY",
                 "value_type": "LINEAR_FLOAT",
@@ -290,6 +305,21 @@
                   }
                 ],
                 "symbol": "tone_2_gain_dbfs"
+              },
+              {
+                "name": "Tone 2 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 0,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_2_mute"
               },
               {
                 "name": "Tone 3 Frequency",
@@ -322,6 +352,21 @@
                 "symbol": "tone_3_gain_dbfs"
               },
               {
+                "name": "Tone 3 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 0,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_3_mute"
+              },
+              {
                 "name": "Tone 4 Frequency",
                 "control_type": "FREQUENCY",
                 "value_type": "LINEAR_FLOAT",
@@ -350,6 +395,21 @@
                   }
                 ],
                 "symbol": "tone_4_gain_dbfs"
+              },
+              {
+                "name": "Tone 4 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 0,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_4_mute"
               },
               {
                 "name": "Tone 5 Frequency",
@@ -382,6 +442,21 @@
                 "symbol": "tone_5_gain_dbfs"
               },
               {
+                "name": "Tone 5 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 0,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_5_mute"
+              },
+              {
                 "name": "Tone 6 Frequency",
                 "control_type": "FREQUENCY",
                 "value_type": "LINEAR_FLOAT",
@@ -410,6 +485,21 @@
                   }
                 ],
                 "symbol": "tone_6_gain_dbfs"
+              },
+              {
+                "name": "Tone 6 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 0,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_6_mute"
               },
               {
                 "name": "Tone 7 Frequency",
@@ -442,6 +532,21 @@
                 "symbol": "tone_7_gain_dbfs"
               },
               {
+                "name": "Tone 7 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 0,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_7_mute"
+              },
+              {
                 "name": "Tone 8 Frequency",
                 "control_type": "FREQUENCY",
                 "value_type": "LINEAR_FLOAT",
@@ -470,6 +575,21 @@
                   }
                 ],
                 "symbol": "tone_8_gain_dbfs"
+              },
+              {
+                "name": "Tone 8 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 0,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_8_mute"
               }
             ],
             "localized_description": {

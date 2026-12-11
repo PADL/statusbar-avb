@@ -1298,8 +1298,8 @@ class AvbEntityKit
         bool resolved{false};
         ControlChangedFn fn{};
     };
-    /// Room for a frequency and a gain control of each of eight tones (avb_entity_tone_controls.hpp)
-    /// and as many again.
+    /// Room for a frequency, a gain and a mute control of each of eight tones
+    /// (avb_entity_tone_controls.hpp) and eight more.
     static constexpr size_t MAX_CONTROL_BINDINGS = 32;
     sg14::inplace_vector<ControlBinding, MAX_CONTROL_BINDINGS> control_bindings_{};
 };

@@ -78,14 +78,14 @@ using AudioProcessCallback = statusbar::sg14::inplace_function<void(std::span<fl
 /// which of them it has and at which index: the model it ships with
 /// (examples/dual.json) has all three each way, and a model with no AM824
 /// stream (examples/audio-aaf.json, and examples/audio-tones-aaf.json with a
-/// frequency and a gain CONTROL for each tone) makes an AAF and CRF entity. An AM824
+/// frequency, a gain and a mute CONTROL for each tone) makes an AAF and CRF entity. An AM824
 /// talker transmits to am824_talker_dest_mac and an AAF one to
 /// aaf_talker_dest_mac. The single stream RX port joins the multicast groups
 /// and dispatches received frames by stream_id. The audio talkers carry the
 /// same per-channel sine source (distinct phase per channel) so the two
 /// formats are directly comparable on the wire. The tones are made eight
 /// at a time by one oscillator of two vectors of four floats, and a model
-/// may give each tone a frequency and a gain CONTROL, which a controller
+/// may give each tone a frequency, a gain and a mute CONTROL, which a controller
 /// sets while the tone plays (avb_entity_tone_controls.hpp). Coordination (gPTP, MVRP,
 /// MSRP, ACMP, ADP) reuses the nanoavb supervisor stack exactly as the
 /// single-format AM824 entity does.
@@ -282,12 +282,14 @@ class AvbEntityAudioIO
     [[nodiscard]] auto channels() const noexcept -> size_t { return channels_; }
 
     /// How the model's tone controls were taken (avb_entity_tone_controls.hpp): the tones whose frequency
-    /// follows a CONTROL, those whose level does, and the controls of the model that carry a tone's symbol
-    /// and are not one LINEAR_FLOAT value in hertz or dBFS that a tone can have, which are left out.
+    /// follows a CONTROL, those whose level does, those a CONTROL mutes, and the controls of the model that
+    /// carry a tone's symbol and are not what a tone can take (one LINEAR_FLOAT value in hertz or dBFS that
+    /// a tone can have, or one LINEAR_UINT8 mute of 0 or 255), which are left out.
     struct ToneControlCounts
     {
         size_t frequency{0};
         size_t gain{0};
+        size_t mute{0};
         size_t unusable{0};
     };
     [[nodiscard]] auto tone_control_counts() const noexcept -> ToneControlCounts { return tone_control_counts_; }
@@ -352,6 +354,12 @@ class AvbEntityAudioIO
     [[nodiscard]] auto bind_tone_frequency(size_t tone) -> float;
     /// The same for the tone's gain CONTROL: the amplitude of the level it holds, or the configured one.
     [[nodiscard]] auto bind_tone_gain(size_t tone) -> float;
+    /// Tone @p tone's MUTE CONTROL bound to it when the model has a usable one: whether it holds the
+    /// tone muted. A tone with none is never muted.
+    [[nodiscard]] auto bind_tone_mute(size_t tone) -> bool;
+    /// The descriptor of the model's CONTROL of symbol @p symbol as READ_DESCRIPTOR gives it, when the
+    /// model has one.
+    [[nodiscard]] auto model_control(std::string_view symbol) -> std::optional<std::span<uint8_t const>>;
     /// The current value of the model's CONTROL of symbol @p symbol when it is one LINEAR_FLOAT value in
     /// @p unit_code; none when the model has no such control, and none, counted as unusable, when its
     /// control is anything else.
@@ -364,6 +372,8 @@ class AvbEntityAudioIO
     [[nodiscard]] auto set_tone_frequency(size_t tone, std::span<uint8_t const> value) -> uint8_t;
     /// A SET_CONTROL of tone @p tone's level in dBFS, likewise (tone_level_plays). Reactor thread.
     [[nodiscard]] auto set_tone_gain(size_t tone, std::span<uint8_t const> value) -> uint8_t;
+    /// A SET_CONTROL of tone @p tone's mute: BAD_ARGUMENTS unless it is one octet of 0 or 255. Reactor thread.
+    [[nodiscard]] auto set_tone_mute(size_t tone, std::span<uint8_t const> value) -> uint8_t;
     /// Packet @p p's slot on the tunnel's TAI timeline: the egress fills audio_buffer_, the source sends.
     void tunnel_packet(TunnelWake const& tunnel, size_t p, size_t samples);
     /// The packet's audio to the audio callback and to each talker stream that is due.
@@ -426,6 +436,8 @@ class AvbEntityAudioIO
     /// What the controls ask of the tones of the first bank: written by SET_CONTROL on the reactor
     /// thread, read by the media thread once a packet.
     ToneTargets tone_targets_{};
+    /// Each tone's gain and mute as its controls leave them; what tone_targets_ is told of the level.
+    ToneLevels tone_levels_{};
     ToneControlCounts tone_control_counts_{};
 
     //

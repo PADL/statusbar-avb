@@ -335,6 +335,66 @@
                   }
                 ],
                 "symbol": "tone_4_frequency_hz"
+              },
+              {
+                "name": "Tone 5 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 255,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_5_mute"
+              },
+              {
+                "name": "Tone 6 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT16",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 0,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_6_mute"
+              },
+              {
+                "name": "Tone 7 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 255,
+                    "default": 0,
+                    "unit": "LEVEL_DB"
+                  }
+                ],
+                "symbol": "tone_7_mute"
+              },
+              {
+                "name": "Tone 8 Mute",
+                "control_type": "MUTE",
+                "value_type": "LINEAR_UINT8",
+                "values": [
+                  {
+                    "min": 0,
+                    "max": 255,
+                    "step": 1,
+                    "default": 7,
+                    "unit": "UNITLESS"
+                  }
+                ],
+                "symbol": "tone_8_mute"
               }
             ],
             "localized_description": {

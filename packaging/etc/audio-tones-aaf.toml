@@ -7,10 +7,10 @@
 #
 # It is the `audio-aaf` kind (an AAF and a CRF stream each way at 96 kHz, as a
 # Milan device) with another model: the eight tones of its AAF output, one a
-# channel, each have a frequency control in hertz and a gain control in dBFS
-# that a controller sets while the tone plays. CONTROL 1 and 2 are tone 1's,
-# up to 15 and 16 for tone 8 (CONTROL 0 is IDENTIFY). Each tone starts at
-# 1 kHz and -20 dBFS.
+# channel, each have a frequency control in hertz, a gain control in dBFS and
+# a mute control that a controller sets while the tone plays. CONTROL 1, 2 and
+# 3 are tone 1's, up to 22, 23 and 24 for tone 8 (CONTROL 0 is IDENTIFY). Each
+# tone starts at 1 kHz and -20 dBFS, unmuted.
 #
 # Every option below maps 1:1 to a `statusbar-avb-audio-io` command-line flag:
 # the CLI and this file share one config system. Run

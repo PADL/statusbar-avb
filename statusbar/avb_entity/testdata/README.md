@@ -63,7 +63,9 @@ control it cannot use. Tone 1 has both controls with ranges wider than a
 tone can play (1 Hz to 100 kHz, up to +20 dBFS); tone 2 a LINEAR_UINT16
 frequency control and a usable gain control; tone 3 a usable frequency
 control and a gain control in dB where dBFS is wanted; tone 4 a frequency
-control that holds 0 Hz and no gain control; tones 5 to 8 none. Loaded by
+control that holds 0 Hz and no gain control; tones 5 to 8 a mute control
+alone: tone 5's holds 255, tone 6's is a LINEAR_UINT16, tone 7's has a
+unit, and tone 8's holds 7, which is no mute. Loaded by
 `avb_entity_audio_io_test.cpp`. Write it again from the top of the
 repository:
 

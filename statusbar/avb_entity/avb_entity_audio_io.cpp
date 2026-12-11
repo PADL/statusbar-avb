@@ -253,7 +253,9 @@ void AvbEntityAudioIO::start_tones()
 
 auto AvbEntityAudioIO::bind_tone(size_t const tone) -> ToneStart
 {
-    ToneStart const begin{.frequency_hz = bind_tone_frequency(tone), .amplitude = bind_tone_gain(tone)};
+    float const hz = bind_tone_frequency(tone);
+    (void)tone_levels_.set_amplitude(tone, bind_tone_gain(tone));
+    ToneStart const begin{.frequency_hz = hz, .amplitude = tone_levels_.set_muted(tone, bind_tone_mute(tone))};
     tone_targets_.set_frequency(tone, begin.frequency_hz);
     tone_targets_.set_amplitude(tone, begin.amplitude);
     return begin;
@@ -287,7 +289,22 @@ auto AvbEntityAudioIO::bind_tone_gain(size_t const tone) -> float
     return amplitude_of_dbfs(*dbfs);
 }
 
-auto AvbEntityAudioIO::model_tone_control(std::string_view const symbol, uint8_t const unit_code) -> std::optional<float>
+auto AvbEntityAudioIO::bind_tone_mute(size_t const tone) -> bool
+{
+    auto const descriptor = model_control(TONE_SYMBOLS[tone].mute);
+    auto const muted = descriptor.has_value() ? tone_mute_current(*descriptor) : std::optional<bool>{};
+    // A control of the tone's symbol that cannot be read as a mute is left out, and counted.
+    tone_control_counts_.unusable += descriptor.has_value() && !muted.has_value() ? 1U : 0U;
+    if (muted.has_value()) {
+        kit_.on_control_symbol(symbol_code(TONE_SYMBOLS[tone].mute), [this, tone](std::span<uint8_t const> const value) -> uint8_t {
+            return set_tone_mute(tone, value);
+        });
+        ++tone_control_counts_.mute;
+    }
+    return muted.value_or(false);
+}
+
+auto AvbEntityAudioIO::model_control(std::string_view const symbol) -> std::optional<std::span<uint8_t const>>
 {
     auto const entry = kit_.host().descriptor_for_symbol(symbol_code(symbol));
     if (!entry.has_value() || entry->descriptor_type.get() != atdecc::aem::DESCRIPTOR_CONTROL) {
@@ -295,7 +312,16 @@ auto AvbEntityAudioIO::model_tone_control(std::string_view const symbol, uint8_t
     }
     auto const descriptor = kit_.host().get_descriptor(
         atdecc::aem::DESCRIPTOR_CONTROL, entry->descriptor_index.get(), entry->configuration_index.get());
-    auto const value = descriptor.has_value() ? tone_control_current(*descriptor, unit_code) : std::optional<float>{};
+    return descriptor.has_value() ? std::optional{*descriptor} : std::nullopt;
+}
+
+auto AvbEntityAudioIO::model_tone_control(std::string_view const symbol, uint8_t const unit_code) -> std::optional<float>
+{
+    auto const descriptor = model_control(symbol);
+    if (!descriptor.has_value()) {
+        return std::nullopt;
+    }
+    auto const value = tone_control_current(*descriptor, unit_code);
     tone_control_counts_.unusable += value.has_value() ? 0U : 1U;
     return value;
 }
@@ -325,7 +351,17 @@ auto AvbEntityAudioIO::set_tone_gain(size_t const tone, std::span<uint8_t const>
     if (!dbfs.has_value() || !tone_level_plays(*dbfs)) {
         return atdecc::AEM_STATUS_BAD_ARGUMENTS;
     }
-    tone_targets_.set_amplitude(tone, amplitude_of_dbfs(*dbfs));
+    tone_targets_.set_amplitude(tone, tone_levels_.set_amplitude(tone, amplitude_of_dbfs(*dbfs)));
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+auto AvbEntityAudioIO::set_tone_mute(size_t const tone, std::span<uint8_t const> const value) -> uint8_t
+{
+    auto const muted = tone_mute_payload(value);
+    if (!muted.has_value()) {
+        return atdecc::AEM_STATUS_BAD_ARGUMENTS;
+    }
+    tone_targets_.set_amplitude(tone, tone_levels_.set_muted(tone, *muted));
     return atdecc::AEM_STATUS_SUCCESS;
 }
 

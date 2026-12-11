@@ -81,11 +81,11 @@ part it wants. In the code:
   not add symbol validation that would reject a registration because the
   current model leaves it out.
 - The audio entity's tones are an instance. `AvbEntityAudioIO` binds
-  `tone_<n>_frequency_hz` and `tone_<n>_gain_dbfs` for each of its first
-  eight tones (`avb_entity_tone_controls.hpp`): with a model that has them
-  (`examples/audio-tones-aaf.json`) a controller sets each tone's frequency and
-  level while it plays, and with a model that has none every tone plays
-  `tone.freq_hz` at `tone.amplitude`. See "Tone controls" in
+  `tone_<n>_frequency_hz`, `tone_<n>_gain_dbfs` and `tone_<n>_mute` for each
+  of its first eight tones (`avb_entity_tone_controls.hpp`): with a model that
+  has them (`examples/audio-tones-aaf.json`) a controller sets each tone's
+  frequency and level and mutes it while it plays, and with a model that has
+  none every tone plays `tone.freq_hz` at `tone.amplitude`. See "Tone controls" in
   `examples/README.md`.
 
 Validation stays loud where it protects correctness (stream format vs

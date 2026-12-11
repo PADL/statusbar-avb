@@ -6,18 +6,22 @@
 /// @file avb_entity_tone_controls.hpp
 /// @brief A tone's frequency and level, set through CONTROL descriptors while it plays.
 ///
-/// An entity with a sine oscillator for each channel lets a controller set each tone through two CONTROLs
+/// An entity with a sine oscillator for each channel lets a controller set each tone through three CONTROLs
 /// of its model, which it finds by their symbols (TONE_SYMBOLS), tone n counted from 1:
 ///
 ///   tone_<n>_frequency_hz   the tone's frequency in hertz: control type FREQUENCY, "used to specify the
 ///                           frequency of a receiver, transmitter or signal generator", whose "unit field's
 ///                           code is HERTZ" (IEEE 1722.1-2021 7.3.5.66);
 ///   tone_<n>_gain_dbfs      the tone's peak level in dBFS, 0 dBFS being full scale: control type GAIN,
-///                           whose unit is "one of the level and loudness quantities" (7.3.5.5), here DBFS.
+///                           whose unit is "one of the level and loudness quantities" (7.3.5.5), here DBFS;
+///   tone_<n>_mute           the tone silenced: control type MUTE, "a boolean value implemented using a
+///                           CONTROL_LINEAR_UINT8 value type", where "Zero (0) is used to indicate unmuted,
+///                           and 255 is used to indicate muted" (7.3.5.3).
 ///
-/// Each is one LINEAR_FLOAT value with a multiplier of 0, so the number on the wire is the number of hertz
-/// or of dBFS. The code is a menu and the model the selection: a tone whose model has no such control, or
-/// one of another value type or unit, plays as the entity was configured.
+/// The first two are each one LINEAR_FLOAT value with a multiplier of 0, so the number on the wire is the
+/// number of hertz or of dBFS. A muted tone keeps its frequency and its gain, and has them again when it is
+/// unmuted. The code is a menu and the model the selection: a tone whose model has no such control, or one
+/// of another value type or unit, plays as the entity was configured, and is never muted.
 ///
 /// The tones are made eight at a time. ToneFrame, two vectors of four floats, is the oscillator's sample
 /// type, and so the type of its coefficient and of its state: one multiply and one subtract of that type
@@ -54,23 +58,24 @@ namespace statusbar::avb_entity {
 /// The tones a model can give controls to: the channels of the widest Milan Base audio format.
 inline constexpr size_t MAX_TONE_CONTROLS = 8;
 
-/// The symbols of one tone's two CONTROLs.
+/// The symbols of one tone's three CONTROLs.
 struct ToneSymbols
 {
     std::string_view frequency_hz;
     std::string_view gain_dbfs;
+    std::string_view mute;
 };
 
 /// TONE_SYMBOLS[n - 1] names the controls of tone n.
 inline constexpr std::array<ToneSymbols, MAX_TONE_CONTROLS> TONE_SYMBOLS{{
-    {.frequency_hz = "tone_1_frequency_hz", .gain_dbfs = "tone_1_gain_dbfs"},
-    {.frequency_hz = "tone_2_frequency_hz", .gain_dbfs = "tone_2_gain_dbfs"},
-    {.frequency_hz = "tone_3_frequency_hz", .gain_dbfs = "tone_3_gain_dbfs"},
-    {.frequency_hz = "tone_4_frequency_hz", .gain_dbfs = "tone_4_gain_dbfs"},
-    {.frequency_hz = "tone_5_frequency_hz", .gain_dbfs = "tone_5_gain_dbfs"},
-    {.frequency_hz = "tone_6_frequency_hz", .gain_dbfs = "tone_6_gain_dbfs"},
-    {.frequency_hz = "tone_7_frequency_hz", .gain_dbfs = "tone_7_gain_dbfs"},
-    {.frequency_hz = "tone_8_frequency_hz", .gain_dbfs = "tone_8_gain_dbfs"},
+    {.frequency_hz = "tone_1_frequency_hz", .gain_dbfs = "tone_1_gain_dbfs", .mute = "tone_1_mute"},
+    {.frequency_hz = "tone_2_frequency_hz", .gain_dbfs = "tone_2_gain_dbfs", .mute = "tone_2_mute"},
+    {.frequency_hz = "tone_3_frequency_hz", .gain_dbfs = "tone_3_gain_dbfs", .mute = "tone_3_mute"},
+    {.frequency_hz = "tone_4_frequency_hz", .gain_dbfs = "tone_4_gain_dbfs", .mute = "tone_4_mute"},
+    {.frequency_hz = "tone_5_frequency_hz", .gain_dbfs = "tone_5_gain_dbfs", .mute = "tone_5_mute"},
+    {.frequency_hz = "tone_6_frequency_hz", .gain_dbfs = "tone_6_gain_dbfs", .mute = "tone_6_mute"},
+    {.frequency_hz = "tone_7_frequency_hz", .gain_dbfs = "tone_7_gain_dbfs", .mute = "tone_7_mute"},
+    {.frequency_hz = "tone_8_frequency_hz", .gain_dbfs = "tone_8_gain_dbfs", .mute = "tone_8_mute"},
 }};
 
 /// The peak amplitude of a sine at @p dbfs: 1 at 0 dBFS, a tenth for each 20 dB below it.
@@ -120,6 +125,56 @@ inline constexpr std::array<ToneSymbols, MAX_TONE_CONTROLS> TONE_SYMBOLS{{
         entry.has_value() && control.number_of_values.get() == 1 && entry->unit == atdecc::aem::ControlUnits{0, unit_code};
     return one_value_in_the_unit ? std::optional<float>{entry->current()} : std::nullopt;
 }
+
+/// The value a SET_CONTROL gives a MUTE control: one octet, 0 for unmuted and 255 for muted (IEEE
+/// 1722.1-2021 7.3.5.3). None when @p value is of another size or is another number.
+[[nodiscard]] constexpr auto tone_mute_payload(std::span<uint8_t const> const value) noexcept -> std::optional<bool>
+{
+    bool const one_of_the_two = value.size() == 1 && (value[0] == 0 || value[0] == 255);
+    return one_of_the_two ? std::optional<bool>{value[0] == 255} : std::nullopt;
+}
+
+/// Whether the CONTROL descriptor @p descriptor (its octets as READ_DESCRIPTOR gives them) is muted now,
+/// when it is one LINEAR_UINT8 value with no unit whose current value is 0 or 255. None when it is anything
+/// else: it could not be read as a mute.
+[[nodiscard]] inline auto tone_mute_current(std::span<uint8_t const> const descriptor) noexcept -> std::optional<bool>
+{
+    if (descriptor.size() < atdecc::aem::DescriptorControl::LENGTH) {
+        return std::nullopt;
+    }
+    atdecc::aem::DescriptorControl control{};
+    span_load_padded(control, descriptor);
+    auto const entry = atdecc::aem::linear_entry<uint8_t>(control, 0);
+    bool const one_value_with_no_unit = entry.has_value() && control.number_of_values.get() == 1 &&
+        entry->unit == atdecc::aem::ControlUnits{0, atdecc::aem::UNIT_CODE_UNITLESS};
+    return one_value_with_no_unit ? tone_mute_payload(std::array<uint8_t, 1>{entry->current()}) : std::nullopt;
+}
+
+/// The level each tone sounds at, as its gain and its mute leave it: the gain's amplitude, and nothing
+/// while the tone is muted. The gain is kept through a mute, and is the tone's again when it is unmuted.
+/// One thread: the one that handles the SET_CONTROLs.
+class ToneLevels
+{
+  public:
+    /// Tone @p tone's gain is @p amplitude (peak, 1 = full scale). The amplitude it sounds at now.
+    auto set_amplitude(size_t const tone, float const amplitude) noexcept -> float
+    {
+        amplitude_[tone] = amplitude;
+        return sounding(tone);
+    }
+    /// Tone @p tone is @p muted. The amplitude it sounds at now.
+    auto set_muted(size_t const tone, bool const muted) noexcept -> float
+    {
+        muted_[tone] = muted;
+        return sounding(tone);
+    }
+    [[nodiscard]] auto sounding(size_t const tone) const noexcept -> float { return muted_[tone] ? 0.0F : amplitude_[tone]; }
+    [[nodiscard]] auto muted(size_t const tone) const noexcept -> bool { return muted_[tone]; }
+
+  private:
+    std::array<float, MAX_TONE_CONTROLS> amplitude_{};
+    std::array<bool, MAX_TONE_CONTROLS> muted_{};
+};
 
 /// What each tone is asked to be. Written by the reactor thread (a SET_CONTROL), read by the media thread
 /// (once for each packet); each value is one atomic, so neither thread waits for the other. A frequency
