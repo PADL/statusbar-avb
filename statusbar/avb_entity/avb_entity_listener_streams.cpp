@@ -633,12 +633,22 @@ namespace {
                                                         : StreamKind::other;
 }
 
-/// Whether an AVTPDU of @p subtype is one of a stream: its header has sv, the stream_id, sequence_num and
-/// mr where the common stream header has them (IEEE 1722-2025 4.7.4). Those are the subtypes of that
-/// header (Table 7: the audio and video formats, TSCF, the vendor and experimental stream formats) and
-/// CRF, whose own header has the four in the same places (10.4). No other subtype is known to: the
-/// control formats have no stream, NTSCF is a control format though it names one, AEF has its key_id in
-/// those octets, and a reserved subtype has no header to read.
+/// Whether an AVTPDU of @p subtype is one of a stream, to be matched to an input by its stream_id and
+/// counted. The rule: the subtype is defined, is a continuous format and has a stream_id field, for then
+/// it is known what is read. Today those are the subtypes of the common stream header (IEEE 1722-2025
+/// 4.7.4, Table 7: the audio and video formats, TSCF, the vendor and experimental stream formats) and
+/// CRF, whose own header has sv, stream_id, sequence_num and mr in the same places (10.4).
+///
+/// What the rule leaves out:
+///  - a subtype Table 7 reserves. One that is not defined yet may have no stream_id, or have it in
+///    another place, and that cannot be known before it is defined.
+///  - AEF_CONTINUOUS, the one assigned value below 0x80 that is no stream format. It wraps a complete
+///    encrypted AVTPDU (Clause 13) and is for a handler at packet ingress, which decrypts it and hands
+///    the inner AVTPDU on, to be taken or refused here by its own subtype. There is no such handler yet,
+///    so an AEF AVTPDU reaches no input.
+///  - NTSCF. It names a stream in the same octets, but it has the alternative header, with sequence_num
+///    an octet later and no mr (9.2): it would need its own following, and no input here is of that kind.
+///  - the other control formats, which have no stream.
 [[nodiscard]] constexpr auto is_of_a_stream(uint8_t const subtype) noexcept -> bool
 {
     return avtp::avtp_is_stream_subtype(subtype) || subtype == avtp::AvtpSubtype::crf;

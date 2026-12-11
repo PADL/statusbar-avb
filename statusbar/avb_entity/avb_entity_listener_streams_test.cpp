@@ -2414,8 +2414,9 @@ TEST(listener_format, an_avtpdu_of_a_stream_subtype_no_input_takes_is_unsupporte
 }
 
 // What is not an AVTPDU of a stream is counted by no input, whatever its octets 4 to 11 hold: a control
-// format (NTSCF names a stream and is one all the same), AEF, whose key_id is in those octets, and a
-// subtype IEEE 1722-2025 Table 7 reserves, which has no header to read a stream_id from.
+// format (NTSCF names a stream and is one all the same), a subtype IEEE 1722-2025 Table 7 reserves, which
+// may have no stream_id or have it elsewhere once it is defined, and AEF, which wraps an encrypted
+// AVTPDU for a handler at packet ingress to unwrap: the inner AVTPDU is the one an input would count.
 TEST(listener_format, an_avtpdu_of_a_subtype_that_is_of_no_stream_is_counted_by_no_input)
 {
     auto donor = make_donor();
