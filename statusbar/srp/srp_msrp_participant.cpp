@@ -1200,12 +1200,7 @@ void MsrpParticipantT<Limits>::notify_talker_failed(TalkerFailedFirstValue const
 template <class Limits>
 void MsrpParticipantT<Limits>::notify_talker_leave(tsn::StreamId const& id)
 {
-    // Held while an MRPDU is read: a Talker Failed replacing an Advertise follows its Lv (immediate leave).
-    bool const held =
-        reading_pdu_ && (std::ranges::contains(rx_talker_leaves_, id) || rx_talker_leaves_.try_push_back(id) != nullptr);
-    if (!held) {
-        notify_all(&Observer::on_talker_leave, id);
-    }
+    notify_all(&Observer::on_talker_leave, id);
 }
 
 template <class Limits>
@@ -1282,34 +1277,11 @@ void MsrpParticipantT<Limits>::receive_pdu(std::span<uint8_t const> pdu, TimePoi
     if (pdu.size() < 3 || pdu[0] != PROTOCOL_VERSION) {  // version + EndMark at least; another version is not ours
         return;
     }
-    read_pdu(pdu, now);
+    rx_leaveall_seen_ = false;
+    decode_messages(pdu, now);
     finish_receive(now);
 }
 
-template <class Limits>
-void MsrpParticipantT<Limits>::read_pdu(std::span<uint8_t const> pdu, TimePoint now)
-{
-    rx_leaveall_seen_ = false;
-    reading_pdu_ = true;
-    decode_messages(pdu, now);
-    reading_pdu_ = false;
-    deliver_rx_talker_leaves();  // before the LeaveAll answer, which then carries what observers re-declared
-}
-
-template <class Limits>
-void MsrpParticipantT<Limits>::deliver_rx_talker_leaves()
-{
-    // Each once, after the whole MRPDU: an observer reads the registrations it left (a Failed's Lv with the
-    // Advertise registered in the same MRPDU is a change too, back to the Advertise).
-    for (auto const& id : rx_talker_leaves_) {
-        notify_all(&Observer::on_talker_leave, id);
-    }
-    rx_talker_leaves_.clear();
-}
-
-/// The Messages of one MSRPDU in order, up to the PDU's EndMark. Milan v1.3
-/// 4.2.7.1.2: what precedes an invalid field has been processed; what follows
-/// it in the same AttributeList is discarded, and so is every later Message.
 template <class Limits>
 void MsrpParticipantT<Limits>::decode_messages(std::span<uint8_t const> pdu, TimePoint now)
 {
@@ -1460,6 +1432,7 @@ void MsrpParticipantT<Limits>::finish_receive(TimePoint now)
     // and tear down its reservation (observed feeding a downstream listener through an
     // AVB switch: the downstream stream stopped being forwarded). Emitting our re-declarations
     // immediately keeps our registration continuously visible to the bridge.
+    tell_deferred_talker_leaves();
     if (rx_leaveall_seen_) {
         build_and_send_pdu(now);
     }

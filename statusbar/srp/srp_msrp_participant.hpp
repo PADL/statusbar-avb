@@ -723,10 +723,8 @@ class MsrpParticipantT
     // talker blink out and drop its reservation. Re-declaring synchronously beats
     // that window.
     bool rx_leaveall_seen_{false};
-    /// Talker leaves received in the MRPDU receive_pdu is reading: delivered once it is read, before the
-    /// LeaveAll answer (deliver_rx_talker_leaves); a full list delivers at once.
-    statusbar::sg14::inplace_vector<tsn::StreamId, Limits::max_talker_advertise + Limits::max_talker_failed> rx_talker_leaves_{};
-    bool reading_pdu_{false};
+    /// The Talker registrations the events of the MSRPDU being read have ended (defer_talker_leave).
+    statusbar::sg14::inplace_vector<tsn::StreamId, Limits::max_talker_advertise> rx_talker_leaves_;
 
     // ============================================================
     // Internal helpers
@@ -1229,11 +1227,18 @@ class MsrpParticipantT
     void notify_talker_advertise(TalkerAdvertiseFirstValue const& fv, Operation op);
     void notify_talker_failed(TalkerFailedFirstValue const& fv, Operation op);
     void notify_talker_leave(tsn::StreamId const& id);
-    /// Read @p pdu's messages, then deliver the Talker leaves it held (deliver_rx_talker_leaves).
-    void read_pdu(std::span<uint8_t const> pdu, TimePoint now);
-    /// The Talker leaves of the MRPDU just read, one per StreamID; an observer reads what is registered then
-    /// (the other Talker attribute, for a Talker Advertise turned Talker Failed, or back).
-    void deliver_rx_talker_leaves();
+    /// A received event ended a Talker registration of @p id (an instant leave). The observers hear of it
+    /// when the whole MSRPDU has been read (tell_deferred_talker_leaves), not here: a station that turns its
+    /// Talker Advertise into a Talker Failed sends the Lv of the one and the New of the other in one
+    /// MSRPDU, the Advertise's Message first, and between the two the stream is not declared by anyone's
+    /// account but the order of the Messages.
+    void defer_talker_leave(tsn::StreamId const& id);
+    /// The observers are told of each deferred leave whose stream neither Talker type has registered now.
+    /// IEEE 802.1Q 35.2.6: a declaration of the other type replaces a registration, and the application
+    /// is not told of a Leave.
+    void tell_deferred_talker_leaves();
+    /// Whether a peer's Talker Advertise or Talker Failed for @p id is registered.
+    [[nodiscard]] auto talker_registered(tsn::StreamId const& id) const -> bool;
     /// An Lv (@p event) of a peer Talker attribute @p fv on another destination or VLAN than @p rec's registered
     /// one: it leaves an attribute not registered, so @p rec stays. A join adopts its value (a talker that moved).
     template <class Record>
