@@ -1034,6 +1034,11 @@ class AvbEntityKit
     /// The entity's own state directory, made at the first call that needs it; empty when the
     /// machine has no state directory or it may not be written, which one status line then says.
     [[nodiscard]] auto entity_state_dir() -> std::string const&;
+    /// Make the files of the entity's state directory this model's, before any is read: another
+    /// model's are set aside (settle_entity_state_for_model). Nothing to do with no directory yet.
+    void settle_state_for_model();
+    /// Say in the log what settle_state_for_model() found, when it is worth a line.
+    void note_state_model(StatusValue<EntityStateModel> const& settled);
     /// A settled Milan input's VID joins MVRP and the NIC's VLAN filter at @p now (refcounted;
     /// the Class A VID is the host's), and leaves both when the last such input goes.
     void join_sink_vlan(uint16_t vid, TimePoint now);
