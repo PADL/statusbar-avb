@@ -12,9 +12,11 @@
 # input is STREAM_INPUT 2. And the eight tones of its AAF output, one a
 # channel, each have a frequency control in hertz, a gain control in dBFS and
 # a mute control that a controller sets while the tone plays. CONTROL 1, 2 and
-# 3 are tone 1's, up to 22, 23 and 24 for tone 8 (CONTROL 0 is IDENTIFY). Each
-# tone starts at 1 kHz and -20 dBFS, unmuted, until a controller sets it: what
-# was set is saved in the state directory and is the tone's after a restart.
+# 3 are tone 1's, up to 22, 23 and 24 for tone 8 (CONTROL 0 is IDENTIFY). The
+# tones start a hertz apart, tone 1 at 1000 Hz up to tone 8 at 1007 Hz, so
+# that eight channels are heard to be eight; each at -20 dBFS, unmuted, until
+# a controller sets it: what was set is saved in the state directory and is
+# the tone's after a restart.
 #
 # Every option below maps 1:1 to a `statusbar-avb-audio-io` command-line flag:
 # the CLI and this file share one config system. Run

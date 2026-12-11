@@ -393,7 +393,7 @@
                     "min": 20.0,
                     "max": 20000.0,
                     "step": 1.0,
-                    "default": 1000.0,
+                    "default": 1001.0,
                     "unit": "FREQUENCY_HERTZ"
                   }
                 ],
@@ -438,7 +438,7 @@
                     "min": 20.0,
                     "max": 20000.0,
                     "step": 1.0,
-                    "default": 1000.0,
+                    "default": 1002.0,
                     "unit": "FREQUENCY_HERTZ"
                   }
                 ],
@@ -483,7 +483,7 @@
                     "min": 20.0,
                     "max": 20000.0,
                     "step": 1.0,
-                    "default": 1000.0,
+                    "default": 1003.0,
                     "unit": "FREQUENCY_HERTZ"
                   }
                 ],
@@ -528,7 +528,7 @@
                     "min": 20.0,
                     "max": 20000.0,
                     "step": 1.0,
-                    "default": 1000.0,
+                    "default": 1004.0,
                     "unit": "FREQUENCY_HERTZ"
                   }
                 ],
@@ -573,7 +573,7 @@
                     "min": 20.0,
                     "max": 20000.0,
                     "step": 1.0,
-                    "default": 1000.0,
+                    "default": 1005.0,
                     "unit": "FREQUENCY_HERTZ"
                   }
                 ],
@@ -618,7 +618,7 @@
                     "min": 20.0,
                     "max": 20000.0,
                     "step": 1.0,
-                    "default": 1000.0,
+                    "default": 1006.0,
                     "unit": "FREQUENCY_HERTZ"
                   }
                 ],
@@ -663,7 +663,7 @@
                     "min": 20.0,
                     "max": 20000.0,
                     "step": 1.0,
-                    "default": 1000.0,
+                    "default": 1007.0,
                     "unit": "FREQUENCY_HERTZ"
                   }
                 ],

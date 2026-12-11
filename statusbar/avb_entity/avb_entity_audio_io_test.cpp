@@ -950,7 +950,9 @@ TEST(audio_io_tones, the_tones_model_has_a_frequency_a_gain_and_a_mute_control_f
         span_load_padded(control, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, frequency_control(n)));
         EXPECT_TRUE(control.control_type == atdecc::aem::CONTROL_TYPE_FREQUENCY);
         auto const hertz = atdecc::aem::linear_entry<float>(control, 0);
-        EXPECT_TRUE(hertz.has_value() && hertz->minimum() == 20.0F && hertz->maximum() == 20'000.0F && hertz->current() == 1000.0F);
+        EXPECT_TRUE(hertz.has_value() && hertz->minimum() == 20.0F && hertz->maximum() == 20'000.0F);
+        // Each tone a hertz above the one before, 1000 Hz to 1007 Hz: eight tones that are heard to be eight.
+        EXPECT_EQ(hertz.has_value() ? hertz->current() : 0.0F, 999.0F + static_cast<float>(n));
         span_load_padded(control, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, gain_control(n)));
         EXPECT_TRUE(control.control_type == atdecc::aem::CONTROL_TYPE_GAIN);
         auto const dbfs = atdecc::aem::linear_entry<float>(control, 0);
@@ -1114,12 +1116,14 @@ TEST(audio_io_tones, a_tone_starts_at_the_frequency_and_level_its_controls_hold)
     auto result = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_tones_aaf.bin")));
     EXPECT_TRUE(result.has_value());
     TonePlayer player{**result};
-    for (size_t const channel : {size_t{0}, size_t{7}}) {
+    for (size_t const channel : {size_t{0}, size_t{1}, size_t{7}}) {
         auto const heard = player.second_of(channel);
-        EXPECT_TRUE(plays_at(heard, 1000.0));
+        // To a quarter of a hertz: the tones are a hertz apart, and each is its own.
+        EXPECT_TRUE(std::abs(tone_frequency(heard) - (1000.0 + static_cast<double>(channel))) < 0.25);
         EXPECT_TRUE(as_loud_as(heard, 0.1));  // -20 dBFS
     }
     EXPECT_EQ(get_float_control(**result, frequency_control(1)), 1000.0F);
+    EXPECT_EQ(get_float_control(**result, frequency_control(8)), 1007.0F);
     EXPECT_EQ(get_float_control(**result, gain_control(1)), -20.0F);
 }
 
@@ -1170,7 +1174,7 @@ TEST(audio_io_tones, a_set_control_moves_its_tone_and_no_other)
     EXPECT_TRUE(plays_at(channel(7), 5000.0));
     EXPECT_TRUE(as_loud_as(channel(7), 0.01));  // -40 dBFS
     for (size_t const other : {size_t{0}, size_t{1}, size_t{3}, size_t{6}}) {
-        EXPECT_TRUE(plays_at(channel(other), 1000.0));
+        EXPECT_TRUE(std::abs(tone_frequency(channel(other)) - (1000.0 + static_cast<double>(other))) < 0.25);
         EXPECT_TRUE(as_loud_as(channel(other), 0.1));
     }
 }
