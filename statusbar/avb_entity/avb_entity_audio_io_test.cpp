@@ -293,14 +293,18 @@ TEST(audio_io_model, the_aaf_input_this_entity_opens_takes_every_base_channel_co
     EXPECT_TRUE(storage.has_value());
     auto const desc = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_STREAM_INPUT, AvbEntityAudioIO::AAF_STREAM_INDEX);
     EXPECT_TRUE(desc.has_value());
-    auto result = AvbEntityAudioIO::create(make_config_with_blob(std::move(blob)));
-    EXPECT_TRUE(result.has_value());
-    if (!desc.has_value() || !result.has_value()) {
+    if (!desc.has_value()) {
         return;
     }
+    // Read here: desc is a view into the blob, and the blob is the entity's from the next line on.
     atdecc::aem::DescriptorStream input{};
     span_load_padded(input, *desc);
     uint64_t const in_force = input.current_format.to_uint64();
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(std::move(blob)));
+    EXPECT_TRUE(result.has_value());
+    if (!result.has_value()) {
+        return;
+    }
 
     auto const& specs = (*result)->listener_specs();
     auto const* const opened = std::ranges::find(specs, AvbEntityAudioIO::AAF_STREAM_INDEX, &StreamSpec::index);
