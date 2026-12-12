@@ -115,6 +115,9 @@ new Talker Advertise for tens of seconds; with no file named it is
 (default `/var/lib/statusbar-avb`, made by the package) is where each
 entity keeps its saved state, in `<dir>/<entity ID as 16 hex digits>/`:
 see "Saved state" in `ENTITY_CONSTRUCTION_KIT.md`.
+`--stream.talker_advertises_file=<path>` keeps the Talker Advertise each
+stream output last declared there instead of in `talker-advertises` of
+that directory (IEEE 802.1Q-2022 35.2.2.8).
 
 `avb-tone-generator`, `avb-audio-io` and `avb-am824-aaf-bridge` take
 `--interface_1=<name>` for an entity on two AVB networks (Milan v1.3

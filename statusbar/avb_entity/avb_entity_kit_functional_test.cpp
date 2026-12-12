@@ -2662,6 +2662,62 @@ TEST(avb_entity_kit_talker_hold, a_corrupt_file_holds_nothing_back_and_is_replac
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
 }
 
+// IEEE 802.1Q-2022 35.2.2.8 across a switch between two configurations of one entity ID, each with
+// its own state directory and the one talker-advertises file: a stream whose TSpec the second has
+// otherwise is held back two LeaveAll periods from its start, and then declared; the other is not.
+TEST(avb_entity_kit_talker_hold, configurations_naming_one_file_hold_back_a_stream_whose_tspec_differs)
+{
+    StateDir const first_dir{"statusbar_state_dir_talker_first_configuration_functional_test"};
+    StateDir const second_dir{"statusbar_state_dir_talker_second_configuration_functional_test"};
+    auto const shared = (first_dir.state / "device-talker-advertises").string();
+    auto first = talker_config(first_dir, false);
+    first.talker_advertises_file = shared;
+    auto second = talker_config(second_dir, false);
+    second.talker_advertises_file = shared;
+    second.entity_model_id = Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x78};
+    {
+        KitUnderTest kit{first};
+        bring_up(kit);
+        end_cycle_at(kit, 4);
+        auto const kept = load_talker_advertises(shared);
+        EXPECT_TRUE(kept.has_value() && kept->size() == kit.talker_specs().size());
+        EXPECT_FALSE(std::filesystem::exists(talker_advertises_path(first_dir, first)));
+        EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
+    }
+
+    auto const audio = [](StreamSpec const& spec) { return spec.format.kind != StreamKind::crf; };
+    auto const fewer_channels = [&audio](StreamSpecs& specs) {
+        auto const spec = std::ranges::find_if(specs, audio);
+        if (spec != specs.end()) {
+            spec->format.channels = static_cast<uint16_t>(spec->format.channels - 1U);
+        }
+    };
+    KitUnderTest kit{second, std::nullopt, fewer_channels};
+    auto const changed = *std::ranges::find_if(kit.talker_specs(), audio);
+    auto const beside =
+        *std::ranges::find_if(kit.talker_specs(), [&changed](StreamSpec const& s) { return s.index != changed.index; });
+    bring_up(kit);
+    auto& msrp = kit->host().components().msrp_handler;
+    auto const changed_id = kit->make_talker_srp_info(changed).stream_id;
+    auto const raw = [](int64_t const seconds) { return realtime::MonotonicRawClock::time_point{std::chrono::seconds{seconds}}; };
+    // Started at 1 s: the two LeaveAll periods run to 30 s at least, and the value goes out with the next PDU.
+    for (int64_t seconds = 4; seconds <= 30; ++seconds) {
+        msrp.tick(TimePoint{std::chrono::seconds{seconds}});
+        end_cycle_at(kit, seconds);
+        EXPECT_TRUE(msrp.talker_held(changed_id));
+        EXPECT_FALSE(kit->talker_should_transmit(changed.index, raw(seconds)));
+    }
+    EXPECT_FALSE(msrp.talker_held(kit->make_talker_srp_info(beside).stream_id));
+    EXPECT_TRUE(kit->talker_should_transmit(beside.index, raw(30)));
+    for (int64_t seconds = 31; seconds <= 47; ++seconds) {
+        msrp.tick(TimePoint{std::chrono::seconds{seconds}});
+        end_cycle_at(kit, seconds);
+    }
+    EXPECT_FALSE(msrp.talker_held(changed_id));
+    EXPECT_TRUE(kit->talker_should_transmit(changed.index, raw(47)));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{48}}));
+}
+
 // With no state directory nothing is kept and nothing is held back.
 TEST(avb_entity_kit_talker_hold, with_no_state_directory_nothing_is_kept)
 {
