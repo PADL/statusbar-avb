@@ -1007,35 +1007,44 @@ class EntityMainLoop
     {
         if (tool.verbose && ctx.bridge && now - last_telemetry_time >= std::chrono::seconds(1)) {
             last_telemetry_time = now;
-            auto const bt = ctx.bridge->telemetry();
-            logging::console().status(
-                "[bridge] healthy={} epoch={} rms={}ns reject={} step={} overruns={}",
-                bt.healthy,
-                bt.epoch,
-                bt.rms_residual_ns,
-                bt.reject_count,
-                bt.step_count,
-                bt.regression_overruns);
-            logging::console().status(
-                "[bridge] timer recovery={} missed={} wake={} err={:+}ns state={} timer_errors={}",
-                timer.recovery_count(),
-                timer.missed_cycles(),
-                last_wake_count.load(),
-                last_wake_error_ns.load(),
-                logging::static_str(entity.state_string()),
-                timer_error_count.load());
-            logging::console().status(
-                "[bridge] phc read mean={}ns max={}ns long={} preempted={} slow={} again={}",
-                bt.bracket_mean_ns,
-                bt.bracket_max_ns,
-                bt.long_read_count,
-                bt.long_read_preempted,
-                bt.long_read_slow,
-                bt.read_again_count);
+            print_bridge_telemetry(timer);
+            // What the stream ports refused on the real-time path is counted there and said here.
+            log_port_refusals(logging::console(), PORT_REFUSALS_IN_TELEMETRY, entity.port_refusals());
             if (hooks.extra_telemetry) {
                 hooks.extra_telemetry();
             }
         }
+    }
+
+    /// The PTP bridge's health, the media timer's wakes and the PHC read, one status line each.
+    template <typename Timer>
+    void print_bridge_telemetry(Timer& timer)
+    {
+        auto const bt = ctx.bridge->telemetry();
+        logging::console().status(
+            "[bridge] healthy={} epoch={} rms={}ns reject={} step={} overruns={}",
+            bt.healthy,
+            bt.epoch,
+            bt.rms_residual_ns,
+            bt.reject_count,
+            bt.step_count,
+            bt.regression_overruns);
+        logging::console().status(
+            "[bridge] timer recovery={} missed={} wake={} err={:+}ns state={} timer_errors={}",
+            timer.recovery_count(),
+            timer.missed_cycles(),
+            last_wake_count.load(),
+            last_wake_error_ns.load(),
+            logging::static_str(entity.state_string()),
+            timer_error_count.load());
+        logging::console().status(
+            "[bridge] phc read mean={}ns max={}ns long={} preempted={} slow={} again={}",
+            bt.bracket_mean_ns,
+            bt.bracket_max_ns,
+            bt.long_read_count,
+            bt.long_read_preempted,
+            bt.long_read_slow,
+            bt.read_again_count);
     }
 
     /// One pass of the loop: the reactor, then what the main thread watches.

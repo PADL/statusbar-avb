@@ -19,6 +19,7 @@
 /// TX shape follows its declarative model instead of per-entity C++ enums.
 
 #include "statusbar/avb_entity/avb_entity_aaf_reframe.hpp"
+#include "statusbar/avb_entity/avb_entity_port_refusals.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_port.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avb_entity/tx_pcap_recorder.hpp"
@@ -281,6 +282,18 @@ struct TalkerStreams
     [[nodiscard]] auto tx_spreading() const noexcept -> bool { return pacing_window_ns_ > 0; }
     /// Frames sent at once, unspread, because their interface's hold was full. Any thread.
     [[nodiscard]] auto held_overflows() const noexcept -> uint64_t { return held_overflows_.load(std::memory_order_relaxed); }
+    /// What the stream ports refused on the transmit path since this was made: AVTPDUs with no slot
+    /// (tx_start) or not taken (tx_commit), flushes (tx_flush) and ends of a cycle (end_cycle). The
+    /// thread that met a refusal counted it and went on; rx_end_cycle is the listener's and stays 0
+    /// here. Any thread.
+    [[nodiscard]] auto port_refusals() const noexcept -> PortRefusals
+    {
+        return PortRefusals{
+            .tx_start = starts_refused_.load(std::memory_order_relaxed),
+            .tx_commit = commits_refused_.load(std::memory_order_relaxed),
+            .tx_flush = flushes_refused_.load(std::memory_order_relaxed),
+            .tx_end_cycle = cycle_ends_refused_.load(std::memory_order_relaxed)};
+    }
     /// The departure of the next stream frame of AVB interface @p avb_interface in the wake last told
     /// (tell_wake_time), counted: the k-th frame of the wake on that interface leaves k slots after the
     /// wake, a slot being the window shared among the AVTPDUs the interface's streams owe in it, plus
@@ -617,6 +630,12 @@ struct TalkerStreams
     static constexpr size_t HELD_FRAMES = 16;
     std::array<itc::MessagePipe<HeldFrame, HELD_FRAMES, itc::Policy::Timestamped>, nanoavb::MAX_AVB_INTERFACES> held_{};
     std::atomic<uint64_t> held_overflows_{0};
+    /// Calls a stream port refused, counted by the thread that made them (port_refusals): the media
+    /// thread and the kicking thread both commit and flush, so each is a real add.
+    std::atomic<uint64_t> starts_refused_{0};
+    std::atomic<uint64_t> commits_refused_{0};
+    std::atomic<uint64_t> flushes_refused_{0};
+    std::atomic<uint64_t> cycle_ends_refused_{0};
     /// The held frames of AVB interface @p avb_interface due by @p now_ns, committed on @p port. The kicking thread.
     void send_held(uint16_t avb_interface, StreamPort& port, uint64_t now_ns);
     /// @p payload of @p slot held until its departure; false, counted, when it cannot be (its hold full).

@@ -347,6 +347,7 @@ void AvbEntityToneGenerator::print_state() const
             kit_.host().components().acmp_talker.connection_count(spec.index),
             slot != nullptr ? slot->tx_packets : 0);
     }
+    log_port_refusals(logging::console(), PORT_REFUSALS_IN_STATE, port_refusals());
 }
 
 //

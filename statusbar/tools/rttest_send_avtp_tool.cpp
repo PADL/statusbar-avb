@@ -16,7 +16,9 @@
 #include "statusbar/tsn/tsn.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <expected>
@@ -339,6 +341,48 @@ auto send_jdks_status(Port& port, int64_t timestamp_ns) -> bool
     return status.has_value();
 }
 
+/// What the port refused at the end of a packet timer tick, counted there and printed with the
+/// final statistics. The tick is the path this tool measures: nothing is printed from it, and a
+/// refusal changes nothing in what it sends next.
+struct CycleRefusals
+{
+    std::atomic<uint64_t> tap_drain{0};
+    std::atomic<uint64_t> tx_flush{0};
+    std::atomic<uint64_t> end_cycle{0};
+};
+constinit CycleRefusals cycle_refusals{};
+
+/// One more in @p count when @p result is a refusal: one relaxed atomic add, safe on the timer thread.
+template <typename Result>
+void count_refusal(Result const& result, std::atomic<uint64_t>& count) noexcept
+{
+    if (!result.has_value()) {
+        count.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+/// The end of a tick: the TAP's frames to the wire (XDP bridge mode), the port flushed, its cycle
+/// ended. Each call the port refuses is counted (cycle_refusals).
+template <net::EthernetPort Port>
+void end_tx_cycle(Port& port, net::TapBridge* const tap)
+{
+    if (tap != nullptr && tap->valid()) {
+        count_refusal(tap->drain_to_wire(port), cycle_refusals.tap_drain);
+    }
+    count_refusal(port.tx_flush(), cycle_refusals.tx_flush);
+    count_refusal(port.end_cycle(), cycle_refusals.end_cycle);
+}
+
+/// The refusals of the run, one line, for the final statistics.
+void print_cycle_refusals()
+{
+    std::print(
+        "port refused: tap_drain={} tx_flush={} end_cycle={}\n",
+        cycle_refusals.tap_drain.load(std::memory_order_relaxed),
+        cycle_refusals.tx_flush.load(std::memory_order_relaxed),
+        cycle_refusals.end_cycle.load(std::memory_order_relaxed));
+}
+
 /// Common packet timer callback logic — performs full TX cycle per tick:
 /// begin_cycle → send packets → TAP drain → flush → end_cycle
 /// @tparam ClockT The clock type for the timer event
@@ -375,13 +419,7 @@ auto make_packet_timer_callback(realtime::TripwireMonitor& tripwire_monitor, Con
             (void)send_avtp_stream(port, config.avb_tx1, timestamp_ns, audio1);
         }
 
-        // Drain non-RT frames from TAP to wire (XDP bridge mode)
-        if (tap && tap->valid()) {
-            (void)tap->drain_to_wire(port);
-        }
-
-        (void)port.tx_flush();
-        (void)port.end_cycle();
+        end_tx_cycle(port, tap);
     };
 }
 
@@ -470,6 +508,7 @@ auto run_timers(std::vector<realtime::AnyTimer>& timers, Config const& config) -
     // Print final statistics
     if (config.dump_stats_on_exit) {
         realtime::print_timer_stats(timers);
+        print_cycle_refusals();
     }
 
     return EXIT_SUCCESS;

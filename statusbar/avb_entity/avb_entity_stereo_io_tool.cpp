@@ -525,6 +525,7 @@ class MainLoop
                 timer_error_count.load(),
                 timer.recovery_count(),
                 timer.missed_cycles());
+            avb_entity::log_port_refusals(logging::console(), avb_entity::PORT_REFUSALS_IN_TELEMETRY, entity.port_refusals());
             print_rx_telemetry(rx_timer);
         }
     }

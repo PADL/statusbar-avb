@@ -223,6 +223,10 @@ class AvbEntityStereoIO
     /// Get current supervisor state as string
     [[nodiscard]] auto state_string() const -> std::string_view { return host_.state_string(); }
 
+    /// What the entity's stream ports refused on the real-time data path, talker and listener
+    /// (avb_entity_port_refusals.hpp). Any thread.
+    [[nodiscard]] auto port_refusals() const noexcept -> PortRefusals { return port_refusals_of(talker_, listener_.get()); }
+
     /// Print current state of all state machines
     auto print_state() const -> void;
 

@@ -514,6 +514,7 @@ void AvbEntityStereoIO::print_state() const
         talker_.slot_for(0) != nullptr ? talker_.slot_for(0)->tx_packets : 0,
         listener_ != nullptr && listener_->slot_for(0) != nullptr ? listener_->slot_for(0)->rx_packets.load() : 0,
         listener_ != nullptr && listener_->slot_for(0) != nullptr ? listener_->slot_for(0)->rx_bad.load() : 0);
+    log_port_refusals(logging::console(), PORT_REFUSALS_IN_STATE, port_refusals());
     if (listener_ != nullptr) {
         listener_->print_timing();
     }

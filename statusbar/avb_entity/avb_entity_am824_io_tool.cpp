@@ -569,6 +569,7 @@ class MainLoop
                 last_wake_error_ns.load(),
                 entity.state_string(),
                 timer_error_count.load());
+            avb_entity::log_port_refusals(logging::console(), avb_entity::PORT_REFUSALS_IN_TELEMETRY, entity.port_refusals());
             print_rx_telemetry(rx_timer);
         }
     }

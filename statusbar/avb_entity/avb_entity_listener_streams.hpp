@@ -26,6 +26,7 @@
 /// It knows nothing about where the audio goes -- only the StreamRxAudioSink.
 
 #include "statusbar/avb_entity/avb_entity_input_routes.hpp"
+#include "statusbar/avb_entity/avb_entity_port_refusals.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_port.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_sink.hpp"
@@ -265,6 +266,13 @@ struct ListenerStreams
     /// Print each input's presentation-margin report (late/early counts,
     /// margin and lateness statistics, histogram) to stdout. Exit report.
     void print_timing() const;
+
+    /// Ends of a drain's port cycle that the port refused since this was made (a receive ring not
+    /// refilled, a port closed under the listener). The RX thread counted each and went on. Any thread.
+    [[nodiscard]] auto cycle_ends_refused() const noexcept -> uint64_t
+    {
+        return cycle_ends_refused_.load(std::memory_order_relaxed);
+    }
 
     /// Write each input's presentation-margin histogram as CSV to
     /// "<stem>-in<index><ext>" of @p path. Returns how many were written.
@@ -827,7 +835,9 @@ struct ListenerStreams
     /// One drain_rx pass is one port cycle: begin resets the XDP backend's
     /// per-cycle receive budget, end refills its ring. Each under the guard.
     static void begin_port_cycle(StreamPort& port);
-    static void end_port_cycle(StreamPort& port);
+    void end_port_cycle(StreamPort& port);
+    /// Ends of a port's cycle the port refused (cycle_ends_refused), counted by the RX thread.
+    std::atomic<uint64_t> cycle_ends_refused_{0};
     /// The AVTPDU of @p frame into rx_buf_: its length, 0 for a frame that is not AVTP.
     [[nodiscard]] auto copy_avtpdu(std::span<uint8_t const> frame) -> size_t;
     /// Frames per drain_rx call at most, so a flood cannot pin the RX thread.

@@ -1427,4 +1427,66 @@ TEST(talker_streams, a_full_hold_sends_at_once_and_counts_it)
     EXPECT_EQ(at_once, size_t{talker.held_overflows()});
 }
 
+// The real-time path counts what its port refuses, by the call refused, and does nothing else about
+// it: a frame the port will not take, then a frame, a flush and the end of a cycle on a port closed
+// under the talker. A port that takes everything counts nothing.
+TEST(talker_streams, what_the_port_refuses_is_counted_by_the_call_refused)
+{
+    using statusbar::avb_entity::PortRefusals;
+    using statusbar::avb_entity::StreamPort;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* const slot = open_aaf_on(talker, 0, 0);
+    EXPECT_TRUE(slot != nullptr);
+    if (slot == nullptr) {
+        return;
+    }
+    std::vector<float> const audio(size_t{slot->aaf_samples} * 8U);
+    auto const send = [&] { talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio); };
+
+    send();
+    talker.flush_tx();
+    talker.kick_tx();
+    EXPECT_EQ(port.test_port()->tx_pending(), size_t{1});
+    EXPECT_TRUE(talker.port_refusals() == PortRefusals{});
+
+    port.test_port()->refuse_commits(true);
+    send();
+    send();
+    EXPECT_EQ(port.test_port()->tx_pending(), size_t{1});  // neither left
+    EXPECT_TRUE(talker.port_refusals() == PortRefusals{.tx_commit = 2});
+
+    port.close();  // the port taken away under the talker: every call on it is refused from here
+    send();
+    EXPECT_TRUE(talker.port_refusals() == (PortRefusals{.tx_start = 1, .tx_commit = 2}));
+    talker.flush_tx();
+    EXPECT_TRUE(talker.port_refusals() == (PortRefusals{.tx_start = 1, .tx_commit = 2, .tx_flush = 1, .tx_end_cycle = 1}));
+    talker.kick_tx();
+    EXPECT_TRUE(talker.port_refusals() == (PortRefusals{.tx_start = 1, .tx_commit = 2, .tx_flush = 2, .tx_end_cycle = 1}));
+}
+
+// A talker whose transmit is kicked by another thread leaves the flush to that thread: its own
+// flush_tx() ends the cycle and flushes nothing, so only the end of the cycle can be refused there.
+TEST(talker_streams, a_kicked_talkers_own_flush_counts_the_end_of_the_cycle_alone)
+{
+    using statusbar::avb_entity::PortRefusals;
+    using statusbar::avb_entity::StreamPort;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    EXPECT_TRUE(talker.set_external_kick(true));
+    port.close();
+    talker.flush_tx();
+    EXPECT_TRUE(talker.port_refusals() == PortRefusals{.tx_end_cycle = 1});
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_talker_streams_test)

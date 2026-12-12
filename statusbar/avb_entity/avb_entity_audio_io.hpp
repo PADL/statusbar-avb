@@ -197,6 +197,8 @@ class AvbEntityAudioIO
     /// See AvbEntityKit::tell_link_speed.
     void tell_link_speed(uint32_t const mbps) noexcept { kit_.tell_link_speed(mbps); }
     [[nodiscard]] auto state_string() const -> std::string_view { return kit_.host().state_string(); }
+    /// What the entity's stream ports refused on the real-time data path (AvbEntityKit::port_refusals).
+    [[nodiscard]] auto port_refusals() const noexcept -> PortRefusals { return kit_.port_refusals(); }
     auto print_state() const -> void;
     /// The listener RX path (its per-input counters and margin histograms), or nullptr.
     [[nodiscard]] auto listener_streams() const noexcept -> ListenerStreams const* { return kit_.listener(); }

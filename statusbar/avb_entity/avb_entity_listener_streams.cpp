@@ -635,9 +635,10 @@ void ListenerStreams::begin_port_cycle(StreamPort& port)
 
 void ListenerStreams::end_port_cycle(StreamPort& port)
 {
-    // The ring backends refill their receive ring here; rawnet has nothing to do.
+    // The ring backends refill their receive ring here; rawnet has nothing to do. A refill the
+    // port refuses is counted and nothing more: this may be the real-time RX thread.
     StreamPort::Guard const guard{port};
-    (void)port.port().end_cycle();
+    count_refusal(port.port().end_cycle(), cycle_ends_refused_);
 }
 
 namespace {

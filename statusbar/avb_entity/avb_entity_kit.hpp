@@ -510,6 +510,9 @@ class AvbEntityKit
         }
     }
     [[nodiscard]] auto talker() const noexcept -> TalkerStreams const& { return *talker_; }
+    /// What the entity's stream ports refused on the real-time data path, talker and listener
+    /// (avb_entity_port_refusals.hpp). Counted there and shown by the entity's status. Any thread.
+    [[nodiscard]] auto port_refusals() const noexcept -> PortRefusals { return port_refusals_of(*talker_, listener_.get()); }
     /// The port the streams of AVB interface @p avb_interface go through. One the host opened before
     /// start() (a test port, StreamPort::open_test) is kept by it; stop() closes it either way.
     [[nodiscard]] auto stream_port(uint16_t const avb_interface = 0) noexcept -> StreamPort&

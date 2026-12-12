@@ -597,6 +597,40 @@ TEST(listener_drain, both_drain_forms_are_a_no_op_without_a_port)
     EXPECT_EQ(ls.current_gptp_ns(), 4'000'000'000LL);
 }
 
+// The end of a drain's port cycle is where a ring backend refills its receive ring. One the port
+// refuses is counted and the drain goes on: here the port is closed under the listener, so every
+// drain after that ends in a refusal. A port that ends its cycles counts nothing.
+TEST(listener_drain, an_end_of_cycle_the_port_refuses_is_counted)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{4'000'000'000LL};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    itc::StopToken stop{};
+    net::MessageReactor reactor{stop, []() noexcept -> int64_t { return 0; }, 5};
+    EXPECT_TRUE(ls.attach_rx(port, {}, reactor, true, 0).has_value());
+    auto const drain = [&] { return ls.drain_rx(statusbar::realtime::GptpClock0::from_ns(4'000'000'000LL), net::RxTimePoint{}); };
+
+    EXPECT_EQ(drain(), 0U);
+    EXPECT_EQ(port.test_port()->cycles_ended(), size_t{1});
+    EXPECT_EQ(ls.cycle_ends_refused(), uint64_t{0});
+
+    port.close();
+    EXPECT_EQ(drain(), 0U);
+    EXPECT_EQ(drain(), 0U);
+    EXPECT_EQ(ls.cycle_ends_refused(), uint64_t{2});
+
+    // An entity's status shows the listener's count beside its talker's; an entity with no stream
+    // input shows the talker's alone.
+    struct
+    {
+        [[nodiscard]] auto port_refusals() const noexcept -> PortRefusals { return PortRefusals{.tx_commit = 3}; }
+    } const talker;
+    EXPECT_TRUE(port_refusals_of(talker, &ls) == (PortRefusals{.tx_commit = 3, .rx_end_cycle = 2}));
+    EXPECT_TRUE(port_refusals_of(talker, static_cast<ListenerStreams const*>(nullptr)) == PortRefusals{.tx_commit = 3});
+}
+
 namespace {
 
 /// A donor on two AVB interfaces: its components run MSRP on each.

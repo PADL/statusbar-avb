@@ -439,6 +439,14 @@ namespace {
     return spec != specs.end() ? kit.host().components().acmp_talker.connection_count(spec->index) : 0;
 }
 
+/// Each stream kind's counters and what the stream ports refused, for AvbEntityAudioIO::print_state().
+void log_streams(logging::Logger log, AvbEntityKit const& kit)
+{
+    log_stream_counters(log, "  AM824", kit.talker().slot_of(StreamKind::am824), kit.listener()->slot_of(StreamKind::am824));
+    log_stream_counters(log, "  AAF", kit.talker().slot_of(StreamKind::aaf), kit.listener()->slot_of(StreamKind::aaf));
+    log_port_refusals(log, PORT_REFUSALS_IN_STATE, kit.port_refusals());
+}
+
 }  // namespace
 
 void AvbEntityAudioIO::print_state() const
@@ -454,8 +462,7 @@ void AvbEntityAudioIO::print_state() const
         talker_connections(kit_, StreamKind::am824),
         talker_connections(kit_, StreamKind::aaf),
         channels_);
-    log_stream_counters(log, "  AM824", kit_.talker().slot_of(StreamKind::am824), kit_.listener()->slot_of(StreamKind::am824));
-    log_stream_counters(log, "  AAF", kit_.talker().slot_of(StreamKind::aaf), kit_.listener()->slot_of(StreamKind::aaf));
+    log_streams(log, kit_);
     log.status(
         "  egress[resets={} repunch={}] | tunnel-clock[utc_error_ns={} excursions={} tu_tx={} tu_rx={}]",
         udptun_->telemetry().egress_reset_count().load(),

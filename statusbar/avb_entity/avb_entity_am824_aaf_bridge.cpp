@@ -247,6 +247,7 @@ void AvbEntityAm824AafBridge::print_state() const
         am824_to_aaf_.overruns(),
         aaf_to_am824_.underruns(),
         aaf_to_am824_.overruns());
+    log_port_refusals(logging::console(), PORT_REFUSALS_IN_STATE, port_refusals());
 }
 
 void AvbEntityAm824AafBridge::process_audio(TimePoint const time, realtime::MonotonicRawClock::time_point const raw_now)

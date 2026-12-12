@@ -611,6 +611,8 @@ void TalkerStreams::send_on(
     StreamPort::Guard const guard{port};
     auto tx = port.port().tx_start();
     if (!tx) {
+        // No slot for the frame: it is not sent. Counted and nothing more, as on all of this path.
+        starts_refused_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     size_t const length = build_stream_frame(
@@ -631,7 +633,8 @@ void TalkerStreams::commit_stream_frame(
     if (tx_pcap_recorder_.recording()) {
         tx_pcap_recorder_.record(slot.buffer.first(length), tap_gptp_ns);
     }
-    (void)port.port().tx_commit(slot.handle, length);
+    // A frame the port will not take is counted and nothing more: this is the real-time path.
+    count_refusal(port.port().tx_commit(slot.handle, length), commits_refused_);
 }
 
 auto TalkerStreams::streams_on(uint16_t const avb_interface) const noexcept -> uint32_t
@@ -662,9 +665,9 @@ void TalkerStreams::flush_tx()
         }
         StreamPort::Guard const guard{*port};
         if (!external_kick_) {
-            (void)port->port().tx_flush();
+            count_refusal(port->port().tx_flush(), flushes_refused_);
         }
-        (void)port->port().end_cycle();
+        count_refusal(port->port().end_cycle(), cycle_ends_refused_);
     }
 }
 
@@ -681,7 +684,7 @@ void TalkerStreams::kick_tx(RawTimePoint const now)
     for (uint16_t i = 0; i < ports_.size(); ++i) {
         if (ports_.at(i) != nullptr) {
             send_held(i, *ports_.at(i), now_ns);
-            (void)ports_.at(i)->port().tx_flush();
+            count_refusal(ports_.at(i)->port().tx_flush(), flushes_refused_);
         }
     }
 }
