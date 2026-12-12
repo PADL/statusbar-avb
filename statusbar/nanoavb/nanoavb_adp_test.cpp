@@ -156,8 +156,7 @@ TEST(nanoavb_adp_advertiser, stop_advertising)
     (void)advertiser.start(TimePoint{});
     EXPECT_EQ(advertiser.state(), AdpAdvertiserState::Advertising);
 
-    auto result = advertiser.stop(TimePoint{});
-    EXPECT_TRUE(result.has_value());
+    advertiser.stop(TimePoint{});
     EXPECT_EQ(advertiser.state(), AdpAdvertiserState::Stopped);
     EXPECT_TRUE(departing_sent);
 }
@@ -190,7 +189,7 @@ TEST(nanoavb_adp_advertiser, departing_available_index_zero)
     EXPECT_TRUE(available_count >= 2);
 
     // Stop should send departing with available_index == 0
-    (void)advertiser.stop(t);
+    advertiser.stop(t);
     EXPECT_EQ(captured_departing.available_index.get(), 0U);
 }
 
@@ -320,8 +319,7 @@ TEST(nanoavb_adp_advertiser, stop_idempotent)
     NanoAvbAdpAdvertiser advertiser{entity};
 
     // Stop when already stopped should succeed
-    auto result = advertiser.stop(TimePoint{});
-    EXPECT_TRUE(result.has_value());
+    advertiser.stop(TimePoint{});
     EXPECT_EQ(advertiser.state(), AdpAdvertiserState::Stopped);
 }
 
@@ -1184,7 +1182,7 @@ TEST(nanoavb_adp_milan, a_start_after_a_stop_draws_its_delay_from_four_seconds)
     MilanAdvertiser m;
     (void)m.advertiser.start(m.at());
     m.run_until(milliseconds{1000});
-    (void)m.advertiser.stop(m.at());
+    m.advertiser.stop(m.at());
     m.next_delay = milliseconds{3500};
     (void)m.advertiser.start(m.at());  // 5.6.3.5.3: LINK_UP after DOWN
     EXPECT_EQ(m.asked_longest.back(), MILAN_ADP_TMR_DELAY_MAX);
