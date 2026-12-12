@@ -5499,6 +5499,244 @@ TEST(avb_entity_kit_clock_source, a_saved_source_the_entity_names_is_restored_an
 }
 
 //
+// The value of a CONTROL the entity keeps is saved, no more than once a second, and is the control's again
+// after a restart (AvbEntityKit::keep_control_value)
+//
+
+namespace {
+
+/// CONTROL 1 and CONTROL 2 of examples/audio-tones-aaf.json: tone 1's frequency (20 to 20000 Hz, 1000 in the
+/// model) and its gain, each one LINEAR_FLOAT value.
+constexpr uint16_t TONE_FREQUENCY = 1;
+constexpr uint16_t TONE_GAIN = 2;
+constexpr std::string_view TONE_FREQUENCY_SYMBOL{"tone_1_frequency_hz"};
+
+auto tones_config(std::string state_dir) -> AvbEntityAudioIOConfig
+{
+    auto config = make_config(2, "classic");
+    config.descriptor_storage_blob =
+        load_file(statusbar::test::functional_test_data(__FILE__, "testdata/entity_audio_tones_aaf.bin"));
+    config.state_dir = std::move(state_dir);
+    return config;
+}
+
+/// A state directory of this process's own for the control values, removed with the object.
+struct ControlValuesDir
+{
+    std::filesystem::path state{
+        std::filesystem::temp_directory_path() / ("statusbar_control_values_test_" + std::to_string(::getpid()))};
+
+    ControlValuesDir()
+    {
+        std::filesystem::remove_all(state);
+        std::filesystem::create_directories(state);
+    }
+    ControlValuesDir(ControlValuesDir const&) = delete;
+    auto operator=(ControlValuesDir const&) -> ControlValuesDir& = delete;
+    ~ControlValuesDir() { std::filesystem::remove_all(state); }
+
+    [[nodiscard]] auto file() const -> std::filesystem::path
+    {
+        return state / entity_state_dir_name(tones_config({}).entity_id) / entity_state_file::CONTROL_VALUES;
+    }
+    void save(std::string_view const text) const
+    {
+        std::filesystem::create_directories(file().parent_path());
+        std::ofstream{file(), std::ios::binary} << text;
+    }
+    [[nodiscard]] auto saved() const -> std::string
+    {
+        std::ifstream in(file(), std::ios::binary);
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    }
+};
+
+/// A SET_CONTROL of CONTROL @p index to the one float @p value, as a controller asks it; the status answered.
+auto set_float_control(KitUnderTest& kit, uint16_t const index, float const value) -> uint8_t
+{
+    atdecc::aem::AemControlPayloadHeader const payload{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index};
+    std::vector<uint8_t> body(atdecc::aem::AemControlPayloadHeader::LENGTH + sizeof(float), 0);
+    span_store(std::span<uint8_t>{body}, payload);
+    span_store(
+        std::span<uint8_t>{body}.subspan(atdecc::aem::AemControlPayloadHeader::LENGTH),
+        ieee::quadlet_t{std::bit_cast<uint32_t>(value)});
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+    header.controller_entity_id = CONTROLLER_ID;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    return kit->host().components().aem_handler.handle_command(header, body, out).status;
+}
+
+/// The one float a GET_CONTROL of CONTROL @p index answers; 0 when it answers anything else.
+auto get_float_control(KitUnderTest& kit, uint16_t const index) -> float
+{
+    atdecc::aem::AemControlPayloadHeader const payload{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = index};
+    std::vector<uint8_t> body(atdecc::aem::AemControlPayloadHeader::LENGTH, 0);
+    span_store(std::span<uint8_t>{body}, payload);
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_GET_CONTROL, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const response = kit->host().components().aem_handler.handle_command(header, body, out);
+    auto const values = std::span<uint8_t const>{out}.first(response.size).subspan(atdecc::aem::AemControlPayloadHeader::LENGTH);
+    ieee::quadlet_t raw{};
+    if (values.size() != sizeof(float)) {
+        return 0.0F;
+    }
+    span_load(raw, values);
+    return std::bit_cast<float>(raw.get());
+}
+
+/// A frequency the model's control allows and KeepingKit's handler refuses.
+constexpr float REFUSED_HZ = 666.0F;
+
+/// A kit of the tones model that keeps tone 1's frequency, and says what its handler was last handed.
+struct KeepingKit
+{
+    KitUnderTest kit;
+    float handed{0.0F};
+
+    explicit KeepingKit(std::string state_dir)
+        : kit{tones_config(std::move(state_dir))}
+    {
+        kit->on_control_symbol(symbol_code(TONE_FREQUENCY_SYMBOL), [this](std::span<uint8_t const> const value) -> uint8_t {
+            ieee::quadlet_t raw{};
+            span_load(raw, value);
+            handed = std::bit_cast<float>(raw.get());
+            return handed == REFUSED_HZ ? atdecc::AEM_STATUS_BAD_ARGUMENTS : atdecc::AEM_STATUS_SUCCESS;
+        });
+        kit->keep_control_value(symbol_code(TONE_FREQUENCY_SYMBOL));
+    }
+};
+
+constexpr int64_t CONTROL_TEST_NS = 5'000'000'000;
+constexpr int64_t CONTROL_TEST_MS = 1'000'000;
+constexpr int64_t CONTROL_TEST_SECOND = 1'000'000'000;
+constexpr std::string_view SAVED_440{"statusbar-control-values v1\ncontrol 1 43dc0000\n"};
+constexpr std::string_view SAVED_442{"statusbar-control-values v1\ncontrol 1 43dd0000\n"};
+constexpr std::string_view SAVED_443{"statusbar-control-values v1\ncontrol 1 43dd8000\n"};
+
+}  // namespace
+
+TEST(avb_entity_kit_control_values, a_kept_controls_value_is_saved_at_the_end_of_the_cycle_it_was_set_in)
+{
+    ControlValuesDir const dir;
+    KeepingKit keeping{dir.state.string()};
+    auto& kit = keeping.kit;
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    kit->end_cycle(CONTROL_TEST_NS);
+    EXPECT_FALSE(std::filesystem::exists(dir.file()));  // nothing set, nothing saved
+
+    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 440.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(keeping.handed, 440.0F);
+    EXPECT_FALSE(std::filesystem::exists(dir.file()));  // the command saves nothing itself
+    kit->end_cycle(CONTROL_TEST_NS + (10 * CONTROL_TEST_MS));
+    EXPECT_EQ(dir.saved(), std::string{SAVED_440});
+
+    // A control the entity does not keep is set and not saved; a value refused saves nothing, be it by
+    // the model's range or by the control's handler.
+    EXPECT_EQ(set_float_control(kit, TONE_GAIN, -6.0F), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 5.0F), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, REFUSED_HZ), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(get_float_control(kit, TONE_FREQUENCY), 440.0F);
+    std::filesystem::remove(dir.file());
+    kit->end_cycle(CONTROL_TEST_NS + (5 * CONTROL_TEST_SECOND));
+    EXPECT_FALSE(std::filesystem::exists(dir.file()));
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    EXPECT_FALSE(std::filesystem::exists(dir.file()));  // nothing waited at the stop
+}
+
+TEST(avb_entity_kit_control_values, values_set_within_a_second_of_a_save_are_saved_once_when_the_second_is_over)
+{
+    ControlValuesDir const dir;
+    KeepingKit keeping{dir.state.string()};
+    auto& kit = keeping.kit;
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 440.0F), atdecc::AEM_STATUS_SUCCESS);
+    kit->end_cycle(CONTROL_TEST_NS);
+    EXPECT_EQ(dir.saved(), std::string{SAVED_440});
+
+    // A value every 10 ms, as a moving slider gives them: none is written until a second after the save.
+    int writes = 0;
+    for (int64_t ms = 10; ms < 1000; ms += 10) {
+        EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 441.0F + static_cast<float>(ms)), atdecc::AEM_STATUS_SUCCESS);
+        kit->end_cycle(CONTROL_TEST_NS + (ms * CONTROL_TEST_MS));
+        writes += dir.saved() == SAVED_440 ? 0 : 1;
+    }
+    EXPECT_EQ(writes, 0);
+    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 442.0F), atdecc::AEM_STATUS_SUCCESS);
+    kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_SECOND - 1);
+    EXPECT_EQ(dir.saved(), std::string{SAVED_440});
+    // The second is over: the last value set is the one saved, with no further command.
+    kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_SECOND);
+    EXPECT_EQ(dir.saved(), std::string{SAVED_442});
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_control_values, a_value_that_waits_at_a_stop_is_saved_and_is_the_controls_after_a_restart)
+{
+    ControlValuesDir const dir;
+    {
+        KeepingKit keeping{dir.state.string()};
+        auto& kit = keeping.kit;
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 440.0F), atdecc::AEM_STATUS_SUCCESS);
+        kit->end_cycle(CONTROL_TEST_NS);
+        EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 443.0F), atdecc::AEM_STATUS_SUCCESS);
+        kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_MS);
+        EXPECT_EQ(dir.saved(), std::string{SAVED_440});  // held back by the pacer
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+        EXPECT_EQ(dir.saved(), std::string{SAVED_443});  // a stop is not
+    }
+    // Another process: the model's 1000 Hz until the start puts the saved value back, through the handler.
+    KeepingKit again{dir.state.string()};
+    EXPECT_EQ(get_float_control(again.kit, TONE_FREQUENCY), 1000.0F);
+    EXPECT_TRUE(again.kit.start(CLOCK_TEST_START));
+    EXPECT_EQ(again.handed, 443.0F);
+    EXPECT_EQ(get_float_control(again.kit, TONE_FREQUENCY), 443.0F);
+    // Putting it back was no change: nothing is written again.
+    std::filesystem::remove(dir.file());
+    again.kit->end_cycle(CONTROL_TEST_NS);
+    EXPECT_FALSE(std::filesystem::exists(dir.file()));
+    EXPECT_TRUE(again.kit.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_control_values, a_saved_value_is_put_back_only_where_the_entity_keeps_it_and_the_model_takes_it)
+{
+    ControlValuesDir const dir;
+    // 5 Hz, below the control's range, for the kept control; -6 dBFS for one nobody keeps.
+    dir.save("statusbar-control-values v1\ncontrol 1 40a00000\ncontrol 2 c0c00000\n");
+    {
+        KeepingKit keeping{dir.state.string()};
+        EXPECT_TRUE(keeping.kit.start(CLOCK_TEST_START));
+        EXPECT_EQ(keeping.handed, 0.0F);
+        EXPECT_EQ(get_float_control(keeping.kit, TONE_FREQUENCY), 1000.0F);
+        EXPECT_EQ(get_float_control(keeping.kit, TONE_GAIN), -20.0F);
+        EXPECT_TRUE(keeping.kit.stop(CLOCK_TEST_START));
+    }
+    // A file that is not one: the model's values, and the kit starts.
+    dir.save("statusbar-control-values v1\ncontrol 1 zz\n");
+    KeepingKit corrupt{dir.state.string()};
+    EXPECT_TRUE(corrupt.kit.start(CLOCK_TEST_START));
+    EXPECT_EQ(get_float_control(corrupt.kit, TONE_FREQUENCY), 1000.0F);
+    EXPECT_TRUE(corrupt.kit.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_control_values, with_no_state_directory_a_kept_control_is_set_and_nothing_is_saved)
+{
+    ControlValuesDir const dir;
+    KeepingKit keeping{std::string{}};
+    auto& kit = keeping.kit;
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 440.0F), atdecc::AEM_STATUS_SUCCESS);
+    kit->end_cycle(CONTROL_TEST_NS);
+    EXPECT_EQ(get_float_control(kit, TONE_FREQUENCY), 440.0F);
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    EXPECT_TRUE(std::filesystem::is_empty(dir.state));
+}
+
+//
 // The entity name a controller set is kept across a restart (Milan v1.3 5.3.13)
 //
 
