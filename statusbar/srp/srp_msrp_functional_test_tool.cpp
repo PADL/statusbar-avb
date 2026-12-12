@@ -244,6 +244,8 @@ struct RunStats
     size_t domain_events{0};
     size_t vlan_register_events{0};
     size_t vlan_leave_events{0};
+    /// PDUs the --output capture would not take: the file is short of them and the run fails.
+    size_t capture_writes_refused{0};
 };
 
 auto format_ms(double v) -> std::string
@@ -261,7 +263,7 @@ auto format_sr_class_vid(srp::msrp::DomainFirstValue const& fv) -> std::string
 }
 
 auto run(ToolConfig const& cfg) -> int
-{
+{  // NOLINT(statusbar-block-statements) long function, waits for a split: open, observers, replay, expectations, summary
     auto driver_result = pcap::PcapReplayDriver::open(cfg.input_path);
     if (!driver_result) {
         std::print(stderr, "error: open pcap '{}': {}\n", cfg.input_path, driver_result.error().message());
@@ -356,7 +358,11 @@ auto run(ToolConfig const& cfg) -> int
                     ? static_cast<uint64_t>(
                           std::chrono::duration_cast<std::chrono::microseconds>(current_time - *base_time).count())
                     : 0ULL;
-                (void)writer->write_packet(ts_us, da, cfg.our_mac, ethertype, pdu);
+                // --output is a product of the run. A PDU the file refuses is counted, and the
+                // run fails at its end: the participants are still told the PDU was sent.
+                if (!writer->write_packet(ts_us, da, cfg.our_mac, ethertype, pdu)) {
+                    ++stats.capture_writes_refused;
+                }
             }
             return true;
         };
@@ -476,8 +482,11 @@ auto run(ToolConfig const& cfg) -> int
         stats.domain_events);
     std::print(stderr, "        vlan_reg={} vlan_leave={}\n", stats.vlan_register_events, stats.vlan_leave_events);
     std::print(stderr, "expectations: {} total, {} unmatched\n", expectations.size(), unmatched);
+    if (stats.capture_writes_refused != 0) {
+        std::print(stderr, "error: --output is short of {} PDU(s) the file refused\n", stats.capture_writes_refused);
+    }
 
-    return unmatched == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    return unmatched == 0 && stats.capture_writes_refused == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 }  // namespace

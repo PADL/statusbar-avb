@@ -203,7 +203,7 @@ void log_open(std::string const& path, AvtpAudioFormat const& fmt, std::optional
 }
 
 auto run(ToolConfig const& cfg) -> int
-{
+{  // NOLINT(statusbar-block-statements) long function, waits for a split: options, decoder and sink, the capture walk, summary
     if (cfg.stream_format != "auto" && cfg.stream_format != "aaf" && cfg.stream_format != "am824") {
         std::print(stderr, "error: --stream-format must be 'auto', 'aaf', or 'am824'\n");
         return EXIT_FAILURE;
@@ -271,6 +271,7 @@ auto run(ToolConfig const& cfg) -> int
         return true;
     });
 
+    // NOLINTNEXTLINE(statusbar-block-statements) long lambda, waits for a split: one frame's filters, its stream id, the decode
     auto walk_status = driver.for_each([&](pcap::ReplayEvent const& evt) -> bool {
         if (evt.frame.ethertype != avtp::AVTP_ETHERTYPE) {
             ++non_avtp_frames;
@@ -314,6 +315,7 @@ auto run(ToolConfig const& cfg) -> int
                 describe_stream_id(decoder.format().stream_id),
                 describe_stream_id(sid));
             if (writer_open) {
+                // The file is removed on the next line: a close that fails loses nothing that is kept.
                 (void)writer.close();
                 std::remove(cfg.output_path.c_str());
             }

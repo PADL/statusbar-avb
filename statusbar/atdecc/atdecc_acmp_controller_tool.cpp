@@ -98,7 +98,9 @@ class AcmpControllerHandler : public Pollable
         , talker_uid_{talker_uid}
         , listener_id_{listener_id}
         , listener_uid_{listener_uid}
-    {
+    {  // NOLINT(statusbar-block-statements) long constructor, waits for a split: socket, ACMP context, callbacks, banner
+        // A constructor has nobody to hand the result to. valid() says whether
+        // the socket opened, and main() reads it before the handler is run.
         (void)context_.open(interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
 
         // Initialize context

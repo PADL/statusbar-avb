@@ -172,7 +172,9 @@ class AemControlHandler : public net::Pollable
         , stop_{stop}
         , exit_code_{exit_code}
         , controller_{MY_CONTROLLER_ENTITY_ID}
-    {
+    {  // NOLINT(statusbar-block-statements) long constructor, waits for a split: socket, callbacks, controller set-up
+        // A constructor has nobody to hand the result to. valid() says whether
+        // the socket opened, and main() reads it before the handler is run.
         (void)context_.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
 
         nanoavb::AemControllerEntityCallbacks callbacks;

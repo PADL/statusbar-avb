@@ -252,7 +252,7 @@ void process_aa_tlv(
 
 void process_aa_command(
     ConversationStats& conv, AnalysisState& state, AecpAaDu const& pdu, std::span<uint8_t const> payload, uint64_t capture_us)
-{
+{  // NOLINT(statusbar-block-statements) long function, waits for a split: the retransmit check, the new command, its TLVs
     uint16_t const seq = pdu.common.sequence_id.get();
     PendingKey const pkey{.controller = pdu.common.controller_entity_id, .sequence_id = seq};
 
@@ -273,6 +273,8 @@ void process_aa_command(
     cmd.tlv_count = pdu.tlv_count.get();
 
     auto const tlv_payload = payload.subspan(AecpAaDu::LENGTH);
+    // A command cut short in the capture is still a command that was sent: the TLVs that parsed
+    // are counted with it, and the analysis goes on to its response.
     (void)aa_parse_tlvs(
         pdu.tlv_count.get(), tlv_payload, [&](uint16_t, uint8_t mode, uint64_t address, std::span<uint8_t const> data) {
             process_aa_tlv(cmd, conv, state, mode, address, data, seq, capture_us);
