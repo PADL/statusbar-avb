@@ -290,6 +290,7 @@ void AvbEntityAm824AafBridge::transmit(
                 src.first(std::min(src.size(), frames * CHANNELS)));
         }
     }
+    // The media thread logs nothing: what the port did not send goes with the next flush.
     (void)kit_.talker().flush_tx();
 }
 

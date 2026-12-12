@@ -202,7 +202,8 @@ auto SrpPort::find_registered_talker_failed(Eui48 const& destination, uint16_t c
 void SrpPort::on_domain_moved(uint16_t const old_vid, TimePoint const now)
 {
     if (old_vid != vid_) {
-        (void)mvrp_.withdraw_vlan(old_vid, now);
+        mvrp_.withdraw_vlan(old_vid, now);
+        // A VLAN with no record free waits in the handler, declared at a tick once one is (register_vlan).
         (void)mvrp_.register_vlan(vid_, now);
     }
     for (size_t i = 0; i < msrp_.talker_streams().size(); ++i) {

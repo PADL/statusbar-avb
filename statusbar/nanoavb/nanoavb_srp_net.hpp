@@ -109,6 +109,9 @@ class SrpNetHandlerT : public net::Pollable
     SrpNetHandlerT(std::string_view interface_name, Handler& handler)
         : handler_{handler}
     {
+        // A constructor has nobody to hand the result to. valid() says whether
+        // the socket opened, and NanoAvbNetHandlers::add_to_reactor() reads it:
+        // a handler that did not open stays off the reactor and is warned of.
         (void)context_.open(interface_name, Wire::ETHERTYPE, &Wire::MULTICAST_MAC);
     }
 
