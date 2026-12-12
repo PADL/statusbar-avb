@@ -1003,12 +1003,12 @@ namespace {
 /// Hand @p handler to the reactor when its socket opened and keep it in
 /// @p unopened when it did not, so the pointer returned is good either way.
 template <typename Handler>
-auto place_handler(net::MessageReactor& reactor, std::unique_ptr<Handler> handler, std::unique_ptr<Handler>& unopened, bool& valid)
-    -> Handler*
+auto place_handler(
+    net::MessageReactor& reactor, std::unique_ptr<Handler> handler, std::unique_ptr<Handler>& unopened, Status& opened) -> Handler*
 {
     Handler* const raw = handler.get();
-    valid = raw->valid();
-    if (valid) {
+    opened = raw->open_status();
+    if (opened.has_value()) {
         reactor.add(std::move(handler));
     } else {
         unopened = std::move(handler);
@@ -1070,19 +1070,28 @@ void NanoAvbNetHandlers::wire_acmp(AtdeccNetHandler& atdecc)
 void NanoAvbNetHandlers::add_to_reactor(net::MessageReactor& reactor)
 {
     mvrp_ptr_ = place_handler(
-        reactor, std::make_unique<MvrpNetHandler>(interface_name_, components_->mvrp(avb_interface_)), unopened_mvrp_, mvrp_valid_);
+        reactor, std::make_unique<MvrpNetHandler>(interface_name_, components_->mvrp(avb_interface_)), unopened_mvrp_, mvrp_open_);
     msrp_ptr_ = place_handler(
-        reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp(avb_interface_)), unopened_msrp_, msrp_valid_);
-    atdecc_ptr_ = place_handler(reactor, make_atdecc_handler(), unopened_atdecc_, atdecc_valid_);
-    gptp_ptr_ = place_handler(reactor, std::make_unique<GptpAnnounceHandler>(interface_name_), unopened_gptp_, gptp_valid_);
+        reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp(avb_interface_)), unopened_msrp_, msrp_open_);
+    atdecc_ptr_ = place_handler(reactor, make_atdecc_handler(), unopened_atdecc_, atdecc_open_);
+    gptp_ptr_ = place_handler(reactor, std::make_unique<GptpAnnounceHandler>(interface_name_), unopened_gptp_, gptp_open_);
 }
 
 namespace {
 
 /// "OK" or "FAIL", for the handlers' status line.
-[[nodiscard]] auto ok_or_fail(bool const valid) noexcept -> logging::StaticStr
+[[nodiscard]] auto ok_or_fail(Status const& opened) noexcept -> logging::StaticStr
 {
-    return logging::static_str(valid ? "OK" : "FAIL");
+    return logging::static_str(opened.has_value() ? "OK" : "FAIL");
+}
+
+/// A warning for a handler of @p protocol whose socket did not open on @p name, with why.
+void warn_unopened(logging::StrLit const protocol, logging::ShortStr<16> const& name, Status const& opened)
+{
+    if (!opened.has_value()) {
+        logging::console().warning(
+            "Warning: Could not open {} socket on {}: {}", protocol, name, logging::embed<40>(opened.error().message()));
+    }
 }
 
 }  // namespace
@@ -1091,28 +1100,19 @@ void NanoAvbNetHandlers::print_status() const
 {
     logging::console().status(
         "Network handlers: MVRP={} MSRP={} ATDECC={} gPTP={}",
-        ok_or_fail(mvrp_valid_),
-        ok_or_fail(msrp_valid_),
-        ok_or_fail(atdecc_valid_),
-        ok_or_fail(gptp_valid_));
+        ok_or_fail(mvrp_open_),
+        ok_or_fail(msrp_open_),
+        ok_or_fail(atdecc_open_),
+        ok_or_fail(gptp_open_));
 }
 
 void NanoAvbNetHandlers::print_warnings(std::string_view interface_name) const
 {
-    auto log = logging::console();
     auto const name = logging::embed<16>(interface_name);
-    if (!mvrp_valid_) {
-        log.warning("Warning: Could not open MVRP socket on {}", name);
-    }
-    if (!msrp_valid_) {
-        log.warning("Warning: Could not open MSRP socket on {}", name);
-    }
-    if (!atdecc_valid_) {
-        log.warning("Warning: Could not open ATDECC socket on {}", name);
-    }
-    if (!gptp_valid_) {
-        log.warning("Warning: Could not open gPTP socket on {}", name);
-    }
+    warn_unopened("MVRP", name, mvrp_open_);
+    warn_unopened("MSRP", name, msrp_open_);
+    warn_unopened("ATDECC", name, atdecc_open_);
+    warn_unopened("gPTP", name, gptp_open_);
 }
 
 namespace {

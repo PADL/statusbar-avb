@@ -46,8 +46,8 @@ class StreamRxHandler : public net::Pollable
     {
         StreamPort::Guard const guard{port_};
         for (auto const& group : groups) {
-            if (group.is_set() && !port_.port().join_multicast(group).has_value()) {
-                ++not_joined_;
+            if (group.is_set()) {
+                note_join(port_.port().join_multicast(group));
             }
         }
     }
@@ -56,6 +56,9 @@ class StreamRxHandler : public net::Pollable
     /// sent to those do not reach this port, and a constructor has nobody to
     /// tell: the one that made the handler reads this.
     [[nodiscard]] auto groups_not_joined() const noexcept -> size_t { return not_joined_; }
+    /// Success when every group was joined, else the error the port gave for
+    /// the first one it would not join: why, for whoever warns of it.
+    [[nodiscard]] auto join_status() const noexcept -> Status const& { return join_status_; }
 
     [[nodiscard]] auto valid() const noexcept -> bool { return port_.valid(); }
 
@@ -72,8 +75,21 @@ class StreamRxHandler : public net::Pollable
   private:
     StreamPort& port_;
     uint32_t generation_;
+    /// One join's result: a refusal is counted and the first one's error kept (join_status).
+    void note_join(Status const& joined) noexcept
+    {
+        if (joined.has_value()) {
+            return;
+        }
+        ++not_joined_;
+        if (join_status_.has_value()) {
+            join_status_ = joined;
+        }
+    }
+
     DrainFn drain_;
     size_t not_joined_{0};
+    Status join_status_{};
 };
 
 }  // namespace statusbar::avb_entity

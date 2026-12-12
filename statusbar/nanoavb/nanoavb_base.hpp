@@ -161,6 +161,18 @@ constexpr size_t default_max_audio_maps = 8;
 /// Default maximum number of controls
 constexpr size_t default_max_controls = 32;
 
+/// What a handler's socket says of itself: success while it is open (@p valid), the error its
+/// open gave (@p opened) when it never opened, and not_connected when it opened and has been
+/// closed since. A handler keeps its open's result for this, so whoever warns of a socket that is
+/// not there can say why.
+[[nodiscard]] inline auto socket_status(bool const valid, Status const& opened) noexcept -> Status
+{
+    if (valid) {
+        return success();
+    }
+    return opened.has_value() ? Status{failure(std::make_error_code(std::errc::not_connected))} : opened;
+}
+
 //
 // Entity Capabilities (subset for minimal implementation)
 //

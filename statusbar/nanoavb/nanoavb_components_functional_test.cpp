@@ -1185,6 +1185,39 @@ TEST(nanoavb_net_handlers, a_handler_whose_socket_did_not_open_can_still_be_reac
     EXPECT_EQ(handlers.atdecc_handler().tick_count(), 0);
 }
 
+// A socket that did not open is known by the error its open gave, and valid() is that as a bool.
+// A test's send tap stands in for the socket: the handler then counts as open.
+TEST(nanoavb_net_handlers, a_handler_whose_socket_did_not_open_says_why)
+{
+    auto components = two_stream_components();
+    itc::StopToken stop{};
+    net::MessageReactor reactor{stop, []() noexcept -> int64_t { return 0; }, 5};
+    NanoAvbNetHandlers handlers{"no-such-interface-0", *components};
+    handlers.add_to_reactor(reactor);
+    Status const atdecc = handlers.atdecc_handler().open_status();
+    EXPECT_FALSE(atdecc.has_value());
+    // The open's own error, not the not_connected of a socket that opened and was closed.
+    EXPECT_TRUE(!atdecc.has_value() && atdecc.error() != std::make_error_code(std::errc::not_connected));
+    EXPECT_FALSE(handlers.gptp_handler().open_status().has_value());
+    EXPECT_FALSE(handlers.msrp_handler().open_status().has_value());
+    EXPECT_EQ(handlers.mvrp_handler().valid(), handlers.mvrp_handler().open_status().has_value());
+
+    handlers.mvrp_handler().set_send_tap([](ieee::Eui48 const&, std::span<uint8_t const>) { return true; });
+    EXPECT_TRUE(handlers.mvrp_handler().open_status().has_value());
+    EXPECT_TRUE(handlers.mvrp_handler().valid());
+}
+
+// socket_status(): open is success; never opened is the open's own error; opened and closed since
+// is not_connected, so a socket that is not there never reads as open.
+TEST(nanoavb_net_handlers, a_sockets_status_is_its_opens_error_or_not_connected)
+{
+    Status const refused{failure(std::make_error_code(std::errc::no_such_device))};
+    EXPECT_TRUE(socket_status(true, Status{}).has_value());
+    EXPECT_TRUE(socket_status(true, refused).has_value());  // a tap stands in for a socket that did not open
+    EXPECT_TRUE(socket_status(false, refused) == refused);
+    EXPECT_TRUE(socket_status(false, Status{}) == Status{failure(std::make_error_code(std::errc::not_connected))});
+}
+
 //
 // setup_nanoavb_callbacks(): the components wired to the reactor's handlers,
 // as an entity host wires them

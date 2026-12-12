@@ -331,8 +331,8 @@ class MaapAddressAcquirer
         net::MessageReactor& reactor, std::string_view const interface_name, std::unique_ptr<avtp::MaapHandler> handler) -> Status
     {
         auto net_handler = std::make_unique<nanoavb::MaapNetHandler>(interface_name, std::move(handler));
-        if (!net_handler->valid()) {
-            return socket_failed();
+        if (Status const opened = net_handler->open_status(); !opened) {
+            return socket_failed(opened);
         }
         set_ready(false);
         net_ = net_handler.get();
@@ -345,15 +345,19 @@ class MaapAddressAcquirer
     [[nodiscard]] auto open_with(std::unique_ptr<avtp::MaapHandler> handler) -> Status
     {
         if (!port_opener_(std::move(handler))) {
-            return socket_failed();
+            return socket_failed(failure(std::make_error_code(std::errc::not_connected)));
         }
         set_ready(false);
         return {};
     }
 
-    [[nodiscard]] auto socket_failed() -> Status
+    /// The set-up's failure for a port that did not open, @p opened saying why in the log. The
+    /// error returned is the set-up's own: no address for the streams.
+    [[nodiscard]] auto socket_failed(Status const& opened) -> Status
     {
-        log_->error("maap: the socket did not open; no stream address (stream.address_mode = \"static\" names one)");
+        log_->error(
+            "maap: the socket did not open ({}); no stream address (stream.address_mode = \"static\" names one)",
+            logging::embed<40>(opened.error().message()));
         return failure(std::make_error_code(std::errc::address_not_available));
     }
 

@@ -116,14 +116,17 @@ class MvrpNetHandler : public net::Pollable
     MvrpNetHandler(std::string_view interface_name, MvrpHandler& handler)
         : handler_{handler}
     {
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and NanoAvbNetHandlers::add_to_reactor() reads it:
-        // a handler that did not open stays off the reactor and is warned of.
-        (void)context_.open(interface_name, ETHERTYPE_MVRP, &MVRP_MULTICAST_MAC);
+        // A constructor has nobody to hand the result to: it is kept, with the
+        // error that says why, for open_status(). NanoAvbNetHandlers::add_to_reactor()
+        // reads that: a handler that did not open stays off the reactor and is warned of.
+        opened_ = context_.open(interface_name, ETHERTYPE_MVRP, &MVRP_MULTICAST_MAC);
     }
 
-    /// Check if the handler is valid (socket opened successfully)
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
+    /// Whether the handler can send and receive: success, or the error its socket's open gave
+    /// (socket_status).
+    [[nodiscard]] auto open_status() const noexcept -> Status { return socket_status(context_.valid(), opened_); }
+    /// open_status() as a bool.
+    [[nodiscard]] auto valid() const noexcept -> bool { return open_status().has_value(); }
 
     /// A test's stand-in for the socket (TappableRawnetContext).
     void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
@@ -163,6 +166,8 @@ class MvrpNetHandler : public net::Pollable
 
   private:
     TappableRawnetContext context_{};
+    /// What the constructor's open of context_ returned (open_status).
+    Status opened_{};
     MvrpHandler& handler_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     std::array<uint8_t, 2048> payload_buf_{};
 };
@@ -187,14 +192,17 @@ class MsrpNetHandler : public net::Pollable
     MsrpNetHandler(std::string_view interface_name, MsrpHandler<>& handler)
         : handler_{handler}
     {
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and NanoAvbNetHandlers::add_to_reactor() reads it:
-        // a handler that did not open stays off the reactor and is warned of.
-        (void)context_.open(interface_name, ETHERTYPE_MSRP, &MSRP_MULTICAST_MAC);
+        // A constructor has nobody to hand the result to: it is kept, with the
+        // error that says why, for open_status(). NanoAvbNetHandlers::add_to_reactor()
+        // reads that: a handler that did not open stays off the reactor and is warned of.
+        opened_ = context_.open(interface_name, ETHERTYPE_MSRP, &MSRP_MULTICAST_MAC);
     }
 
-    /// Check if the handler is valid (socket opened successfully)
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
+    /// Whether the handler can send and receive: success, or the error its socket's open gave
+    /// (socket_status).
+    [[nodiscard]] auto open_status() const noexcept -> Status { return socket_status(context_.valid(), opened_); }
+    /// open_status() as a bool.
+    [[nodiscard]] auto valid() const noexcept -> bool { return open_status().has_value(); }
 
     /// A test's stand-in for the socket (TappableRawnetContext).
     void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
@@ -234,6 +242,8 @@ class MsrpNetHandler : public net::Pollable
 
   private:
     TappableRawnetContext context_{};
+    /// What the constructor's open of context_ returned (open_status).
+    Status opened_{};
     MsrpHandler<>& handler_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     std::array<uint8_t, 2048> payload_buf_{};
 };
@@ -265,10 +275,10 @@ class MaapNetHandler : public net::Pollable
     MaapNetHandler(std::string_view interface_name, std::unique_ptr<avtp::MaapHandler> handler)
         : handler_{std::move(handler)}
     {
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and the owner reads it before the handler goes to
-        // the reactor: a set-up whose socket did not open fails.
-        (void)context_.open(interface_name, ETHERTYPE_AVTP, &MAAP_MULTICAST_MAC);
+        // A constructor has nobody to hand the result to: it is kept, with the
+        // error that says why, for open_status(). The owner reads that before the
+        // handler goes to the reactor: a set-up whose socket did not open fails.
+        opened_ = context_.open(interface_name, ETHERTYPE_AVTP, &MAAP_MULTICAST_MAC);
         // The handler names each PDU's destination: the MAAP group for a PROBE or
         // an ANNOUNCE, the prober for a DEFEND (IEEE 1722-2025 B.2.1).
         handler_->set_send([this](ieee::Eui48 const& dest, std::span<uint8_t const> bytes) -> bool {
@@ -276,8 +286,11 @@ class MaapNetHandler : public net::Pollable
         });
     }
 
-    /// Check if the handler is valid (socket opened successfully)
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
+    /// Whether the handler can send and receive: success, or the error its socket's open gave
+    /// (socket_status).
+    [[nodiscard]] auto open_status() const noexcept -> Status { return socket_status(context_.valid(), opened_); }
+    /// open_status() as a bool.
+    [[nodiscard]] auto valid() const noexcept -> bool { return open_status().has_value(); }
 
     /// The protocol handler this port hosts.
     [[nodiscard]] auto handler() noexcept -> avtp::MaapHandler& { return *handler_; }
@@ -329,6 +342,8 @@ class MaapNetHandler : public net::Pollable
 
   private:
     net::RawnetContext context_{};
+    /// What the constructor's open of context_ returned (open_status).
+    Status opened_{};
     std::unique_ptr<avtp::MaapHandler> handler_;
     bool retired_{false};
     std::array<uint8_t, 2048> payload_buf_{};
@@ -369,14 +384,17 @@ class AtdeccNetHandler : public net::Pollable
         , acmp_listener_{acmp_listener}
         , aem_handler_{aem_handler}
     {
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and NanoAvbNetHandlers::add_to_reactor() reads it:
-        // a handler that did not open stays off the reactor and is warned of.
-        (void)context_.open(interface_name, ETHERTYPE_AVTP, &atdecc::ATDECC_MULTICAST_MAC);
+        // A constructor has nobody to hand the result to: it is kept, with the
+        // error that says why, for open_status(). NanoAvbNetHandlers::add_to_reactor()
+        // reads that: a handler that did not open stays off the reactor and is warned of.
+        opened_ = context_.open(interface_name, ETHERTYPE_AVTP, &atdecc::ATDECC_MULTICAST_MAC);
     }
 
-    /// Check if the handler is valid (socket opened successfully)
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
+    /// Whether the handler can send and receive: success, or the error its socket's open gave
+    /// (socket_status).
+    [[nodiscard]] auto open_status() const noexcept -> Status { return socket_status(context_.valid(), opened_); }
+    /// open_status() as a bool.
+    [[nodiscard]] auto valid() const noexcept -> bool { return open_status().has_value(); }
 
     /// A test's stand-in for the socket (TappableRawnetContext).
     void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
@@ -513,6 +531,8 @@ class AtdeccNetHandler : public net::Pollable
     void log_status();
 
     TappableRawnetContext context_{};
+    /// What the constructor's open of context_ returned (open_status).
+    Status opened_{};
     NanoAvbAdpAdvertiser& adp_advertiser_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     NanoAvbAcmpTalker& acmp_talker_;        // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     NanoAvbAcmpListener& acmp_listener_;    // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
@@ -608,14 +628,17 @@ class GptpAnnounceHandler : public net::Pollable
     GptpAnnounceHandler(std::string_view interface_name, GptpAnnounceCallbacks callbacks = {})
         : callbacks_{std::move(callbacks)}
     {
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and NanoAvbNetHandlers::add_to_reactor() reads it:
-        // a handler that did not open stays off the reactor and is warned of.
-        (void)context_.open(interface_name, gptp::GPTP_ETHERTYPE, &gptp::GPTP_MULTICAST_MAC);
+        // A constructor has nobody to hand the result to: it is kept, with the
+        // error that says why, for open_status(). NanoAvbNetHandlers::add_to_reactor()
+        // reads that: a handler that did not open stays off the reactor and is warned of.
+        opened_ = context_.open(interface_name, gptp::GPTP_ETHERTYPE, &gptp::GPTP_MULTICAST_MAC);
     }
 
-    /// Check if the handler is valid (socket opened successfully)
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
+    /// Whether the handler can send and receive: success, or the error its socket's open gave
+    /// (socket_status).
+    [[nodiscard]] auto open_status() const noexcept -> Status { return socket_status(context_.valid(), opened_); }
+    /// open_status() as a bool.
+    [[nodiscard]] auto valid() const noexcept -> bool { return open_status().has_value(); }
 
     /// Set or replace the callbacks
     /// @param callbacks The new callback interface
@@ -715,6 +738,8 @@ class GptpAnnounceHandler : public net::Pollable
     void set_path_trace(int64_t now_ns, AsPath const& path);
 
     net::RawnetContext context_{};
+    /// What the constructor's open of context_ returned (open_status).
+    Status opened_{};
     GptpAnnounceCallbacks callbacks_;
     PathTraceChangedFn on_path_trace_changed_;
     GrandmasterChangedFn on_grandmaster_changed_;
@@ -1105,7 +1130,7 @@ class NanoAvbNetHandlers
     /// Print status of all handlers
     void print_status() const;
 
-    /// Print warnings for any handlers that failed to open
+    /// Print a warning for each handler that failed to open, with the error its socket's open gave
     /// @param interface_name The network interface name for warning messages
     void print_warnings(std::string_view interface_name) const;
 
@@ -1133,10 +1158,11 @@ class NanoAvbNetHandlers
     MsrpNetHandler* msrp_ptr_{nullptr};
     AtdeccNetHandler* atdecc_ptr_{nullptr};
     GptpAnnounceHandler* gptp_ptr_{nullptr};
-    bool mvrp_valid_{false};
-    bool msrp_valid_{false};
-    bool atdecc_valid_{false};
-    bool gptp_valid_{false};
+    /// Each handler's open_status() as add_to_reactor() found it; not_connected before that.
+    Status mvrp_open_{failure(std::make_error_code(std::errc::not_connected))};
+    Status msrp_open_{failure(std::make_error_code(std::errc::not_connected))};
+    Status atdecc_open_{failure(std::make_error_code(std::errc::not_connected))};
+    Status gptp_open_{failure(std::make_error_code(std::errc::not_connected))};
 };
 
 /// Helper to create a byte span from a packed struct.

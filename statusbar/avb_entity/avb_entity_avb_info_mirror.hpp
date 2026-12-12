@@ -115,7 +115,11 @@ class AvbInfoMirrorPort : public net::Pollable
   public:
     AvbInfoMirrorPort(std::string_view interface_name, AvbInfoMirror::Config config);
 
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
+    /// Whether the port can send and receive: success, or the error its socket's open gave
+    /// (nanoavb::socket_status).
+    [[nodiscard]] auto open_status() const noexcept -> Status { return nanoavb::socket_status(context_.valid(), opened_); }
+    /// open_status() as a bool.
+    [[nodiscard]] auto valid() const noexcept -> bool { return open_status().has_value(); }
     [[nodiscard]] auto mirror() noexcept -> AvbInfoMirror& { return mirror_; }
 
     // -- net::Pollable --
@@ -126,6 +130,8 @@ class AvbInfoMirrorPort : public net::Pollable
 
   private:
     net::RawnetContext context_{};
+    /// What the constructor's open of context_ returned (open_status).
+    Status opened_{};
     AvbInfoMirror mirror_;
     std::array<uint8_t, 2048> payload_buf_{};
 };
