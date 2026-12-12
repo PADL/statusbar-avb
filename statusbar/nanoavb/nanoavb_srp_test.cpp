@@ -2324,6 +2324,66 @@ TEST(nanoavb_srp_msrp, a_listener_already_registered_declares_the_talker_without
     EXPECT_TRUE(link.registered());
 }
 
+// The Listener such a talker finds registered came while the stream was not
+// yet its own, and its registration brings no further event: the handover
+// tells on_talker_listener of it, once, at the handover's time.
+TEST(nanoavb_srp_msrp, a_listener_registered_before_the_handover_is_told_at_the_handover)
+{
+    using statusbar::srp::msrp::ListenerDeclaration;
+    TalkerLink link{};
+    std::vector<std::pair<bool, TimePoint>> told;
+    link.talker.set_on_talker_listener([&](StreamId const& s, bool const ready, TimePoint const at) {
+        if (s == link.sid) {
+            told.emplace_back(ready, at);
+        }
+    });
+    EXPECT_TRUE(link.bridge.declare_listener(link.sid, ListenerDeclaration::Ready, link.now).has_value());
+    link.run(ROUNDS_PER_SECOND);
+    EXPECT_TRUE(told.empty());
+
+    auto const handed_at = link.now;
+    (void)link.talker.talker_advertise(link.info(), link.now);
+    EXPECT_EQ(told.size(), size_t{1});
+    EXPECT_TRUE(!told.empty() && told.front().first);
+    EXPECT_TRUE(!told.empty() && told.front().second == handed_at);
+
+    link.run(30 * ROUNDS_PER_SECOND);                           // LeaveAlls from both ends: the registration stands throughout
+    (void)link.talker.talker_advertise(link.info(), link.now);  // a stream already handed over
+    EXPECT_EQ(told.size(), size_t{1});
+    EXPECT_TRUE(link.registered());
+}
+
+// A stream withdrawn and handed over again while its Listener stays registered
+// is told that Listener again: the withdrawal made its consumers forget it.
+// A Listener that does not permit transmit (Asking Failed) is not told.
+TEST(nanoavb_srp_msrp, a_stream_handed_over_again_is_told_the_listener_that_stayed)
+{
+    using statusbar::srp::msrp::ListenerDeclaration;
+    TalkerLink link{};
+    std::vector<bool> told;
+    link.talker.set_on_talker_listener([&](StreamId const& s, bool const ready, TimePoint) {
+        if (s == link.sid) {
+            told.push_back(ready);
+        }
+    });
+    EXPECT_TRUE(link.bridge.declare_listener(link.sid, ListenerDeclaration::Ready, link.now).has_value());
+    (void)link.talker.talker_advertise(link.info(), link.now);
+    link.run(ROUNDS_PER_SECOND);
+    EXPECT_TRUE(link.talker.talker_withdraw(link.sid, link.now).has_value());
+    link.run(ROUNDS_PER_SECOND);
+    told.clear();
+
+    (void)link.talker.talker_advertise(link.info(), link.now);
+    EXPECT_TRUE(told == std::vector<bool>{true});
+
+    EXPECT_TRUE(link.bridge.declare_listener(link.sid, ListenerDeclaration::AskingFailed, link.now).has_value());
+    link.run(ROUNDS_PER_SECOND);
+    EXPECT_TRUE(link.talker.talker_withdraw(link.sid, link.now).has_value());
+    told.clear();
+    (void)link.talker.talker_advertise(link.info(), link.now);
+    EXPECT_TRUE(told.empty());
+}
+
 // A probe that arrives before the entity has handed the stream over (gPTP
 // not yet locked, say) is remembered: the stream is declared when it is
 // handed over inside the 15 seconds, and not when it comes later.

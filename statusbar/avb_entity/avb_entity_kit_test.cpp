@@ -2033,6 +2033,24 @@ TEST(avb_entity_kit_milan_talker, a_listener_redeclaring_after_a_leave_all_keeps
     EXPECT_TRUE(held);
 }
 
+// A restarted talker can find the bridge still declaring the Listener Ready of a stream it was
+// sending, registered before the stream is handed over (here before gPTP locks). The handover
+// declares the stream (Milan v1.3 Section 4.3.3.1) and the gate admits it: no event follows.
+TEST(avb_entity_kit_milan_talker, a_listener_registered_before_the_handover_admits_the_stream)
+{
+    MilanKit m{std::nullopt, 0x1F};
+    EXPECT_TRUE(m.kit.start(m.reactor));
+    m.kit.on_link_up(sm::Clock::now());
+    m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
+    EXPECT_FALSE(m.advertising(0));
+    EXPECT_TRUE(m.kit.admitted_talker_streams(MilanKit::raw_now()).empty());
+
+    m.kit.on_gptp_announce(sm::Clock::now(), true);
+    EXPECT_TRUE(m.kit.host().is_ready());
+    EXPECT_TRUE(m.advertising(0));
+    EXPECT_TRUE(m.kit.admitted_talker_streams(MilanKit::raw_now()) == AvbEntityKit::AdmittedStreams{0});
+}
+
 // ---- The persistent state -----------------------------------------------------
 
 namespace {

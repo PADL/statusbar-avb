@@ -460,7 +460,9 @@ struct MsrpCallbacks
     /// streams changes. `ready` is true when at least one registered listener
     /// permits transmit on `stream_id` (the talker may start sending), false
     /// otherwise. Fires from receive_packet()/tick() on listener register/leave,
-    /// told that call's time: the talker drives its own SM from it.
+    /// told that call's time: the talker drives its own SM from it. A stream
+    /// handed to talker_advertise() while new or withdrawn, whose Listener is
+    /// already registered and permits transmit, is told `ready` from that call.
     statusbar::sg14::inplace_function<void(StreamId const& stream_id, bool ready, TimePoint now), 64> on_talker_listener;
 
     /// Called when the Class A Domain in force changed: adopted from the
@@ -719,7 +721,9 @@ class MsrpHandler
     /// once, or under set_talker_waits_for_listener() while a listener wants
     /// the stream. Called again with other parameters for a stream already
     /// declared, the participant leaves the old value first and holds the
-    /// new one for two LeaveAll periods (IEEE 802.1Q 35.2.2.8).
+    /// new one for two LeaveAll periods (IEEE 802.1Q 35.2.2.8). A stream new
+    /// or withdrawn whose Listener is already registered is told to
+    /// on_talker_listener now: that registration brings no further event.
     /// Errors: NanoAvbError::SrpRegistrationFailed (table full), the participant's.
     [[nodiscard]] auto talker_advertise(TalkerStreamSrpInfo const& info, TimePoint now) -> StatusValue<size_t>
     {
@@ -729,9 +733,9 @@ class MsrpHandler
             return idx;
         }
         ensure_started(now);
-        if (Status const followed = follow_talker(talker_streams_[*idx], now); !followed) {
+        if (Status const handed = hand_talker_over(talker_streams_[*idx], now); !handed) {
             talker_streams_ = kept;
-            return failure(followed.error());
+            return failure(handed.error());
         }
         return idx;
     }
@@ -1223,6 +1227,30 @@ class MsrpHandler
     {
         bool const known = idx < talker_streams_.size() && talker_streams_[idx].stream_id == stream_id;
         return known ? talker_streams_[idx].state : TalkerReservationState::Idle;
+    }
+
+    /// @p stream followed (follow_talker); when it was Idle (new to the table, or withdrawn), a
+    /// Listener registered for it in the meantime is told to on_talker_listener at @p now.
+    [[nodiscard]] auto hand_talker_over(TalkerStreamSrpInfo& stream, TimePoint const now) -> Status
+    {
+        bool const handed_over = stream.state == TalkerReservationState::Idle;
+        if (Status const followed = follow_talker(stream, now); !followed) {
+            return followed;
+        }
+        if (handed_over) {
+            notify_registered_listener(stream.stream_id, now);
+        }
+        return success();
+    }
+
+    /// The registration standing for @p sid told to on_talker_listener at @p now, when a peer's
+    /// Listener permits transmit: the one read of the participant's state for a stream that becomes
+    /// ours, whose registration may have come while nothing here followed it.
+    void notify_registered_listener(tsn::StreamId const& sid, TimePoint const now)
+    {
+        if (participant_.listener_permits_transmit(sid) && callbacks_.on_talker_listener) {
+            callbacks_.on_talker_listener(sid, true, now);
+        }
     }
 
     /// Declare @p stream when a listener wants it (talker_wanted), else let it wait.
