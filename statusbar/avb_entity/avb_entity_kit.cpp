@@ -185,6 +185,28 @@ auto AvbEntityKit::check_avb_interfaces() -> Status
     return success();
 }
 
+auto AvbEntityKit::check_talker_stream_indexes() -> Status
+{
+    for (uint16_t index = 0; index < talker_specs_.size(); ++index) {
+        if (std::ranges::none_of(talker_specs_, [index](StreamSpec const& spec) { return spec.index == index; })) {
+            host_.ctl_log().error(
+                "streams: the {} talker streams are not numbered from 0 with none left out: STREAM_OUTPUT {} is missing",
+                talker_specs_.size(),
+                index);
+            return failure(std::make_error_code(std::errc::invalid_argument));
+        }
+    }
+    return success();
+}
+
+auto AvbEntityKit::check_model() -> Status
+{
+    if (auto status = check_avb_interfaces(); !status) {
+        return status;
+    }
+    return check_talker_stream_indexes();
+}
+
 auto AvbEntityKit::known_interface_mac(uint16_t const avb_interface) const -> std::optional<ieee::Eui48>
 {
     bool const first = avb_interface == 0 || avb_interface > config_.further_interfaces.size();
@@ -436,8 +458,9 @@ void AvbEntityKit::seed_talker_streams()
     }
     for (auto const& spec : talker_specs_) {
         auto const i = host_.components().talker_stream_interface(spec.index);
-        // Taken: the host was made with a talker stream for each spec, and the specs are numbered
-        // from 0 with none left out (stream_table); an index with no slot is all this refuses.
+        // The host was made with a talker stream for each spec, and an index with no slot is all
+        // this refuses. Specs numbered from 0 with none left out have none: stream_table() makes
+        // them so, and start() refuses a kit handed any others (check_talker_stream_indexes).
         (void)host_.components().configure_talker_stream(
             spec.index, stream_id_for(bases.at(i), spec.index, i), static_dest_mac_for(spec.format.kind), config_.vlan_id);
     }
@@ -2182,7 +2205,7 @@ auto AvbEntityKit::bring_up_control_plane(net::MessageReactor& reactor, TimePoin
 {
     // Bring up the shared control plane (net handlers + generic SM wiring),
     // then attach the stream-specific callbacks (hooks + ACMP + AEM handlers).
-    if (auto status = check_avb_interfaces(); !status) {
+    if (auto status = check_model(); !status) {
         return status;
     }
     log_to_control_plane();

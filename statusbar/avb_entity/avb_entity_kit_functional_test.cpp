@@ -7013,6 +7013,25 @@ TEST(avb_entity_kit_two_interfaces, a_stream_on_an_interface_not_configured_refu
     EXPECT_TRUE(two.stop(TimePoint{std::chrono::seconds{2}}));
 }
 
+// The host has one talker stream for each spec and the kit addresses it by the spec's index, so the
+// specs are numbered from 0 with none left out. A kit handed specs with an index left out, or one
+// given twice, would leave a stream with no stream ID and no destination: it does not start.
+TEST(avb_entity_kit, talker_specs_not_numbered_from_0_with_none_left_out_refuse_the_start)
+{
+    auto const last_one_higher = [](StreamSpecs& specs) { specs.back().index = static_cast<uint16_t>(specs.size()); };
+    KitUnderTest gap{make_config(2, "classic"), std::nullopt, last_one_higher};
+    EXPECT_FALSE(gap.start(TimePoint{std::chrono::seconds{1}}));
+
+    auto const last_is_0_again = [](StreamSpecs& specs) { specs.back().index = 0; };
+    KitUnderTest twice{make_config(2, "classic"), std::nullopt, last_is_0_again};
+    EXPECT_FALSE(twice.start(TimePoint{std::chrono::seconds{1}}));
+
+    KitUnderTest whole{make_config(2, "classic")};
+    EXPECT_TRUE(whole.talker_specs().size() > 1);
+    EXPECT_TRUE(whole.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(whole.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
 // Each interface's MSRP declares the streams on that interface, once the interface is Ready.
 TEST(avb_entity_kit_two_interfaces, each_interface_declares_its_own_streams)
 {

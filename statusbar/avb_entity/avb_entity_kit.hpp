@@ -592,6 +592,14 @@ class AvbEntityKit
     /// first one again (check_distinct_interfaces), or whose model puts a stream on an AVB_INTERFACE no
     /// network interface is configured for: invalid_argument, said in the log.
     [[nodiscard]] auto check_avb_interfaces() -> Status;
+    /// start() refuses talker specs that are not numbered from 0 with none left out, naming in the log
+    /// the first index that is missing: invalid_argument. The host has one talker stream for each spec
+    /// and seed_talker_streams() addresses it by the spec's index, so a spec past the last slot (an
+    /// index left out, or one given twice) would be a stream with no stream ID and no destination.
+    [[nodiscard]] auto check_talker_stream_indexes() -> Status;
+    /// What start() checks of the model before anything is brought up: check_avb_interfaces(), then
+    /// check_talker_stream_indexes().
+    [[nodiscard]] auto check_model() -> Status;
     /// Milan v1.3 8.3.1: a further AVB interface on the network interface of AVB_INTERFACE 0, or with its
     /// MAC address, is refused. A MAC neither told nor readable (no such interface) is not compared.
     [[nodiscard]] auto check_distinct_interfaces() -> Status;
