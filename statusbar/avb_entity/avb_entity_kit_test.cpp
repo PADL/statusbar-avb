@@ -442,7 +442,7 @@ struct MilanKit
     /// The bridge port withdraws its Listener for talker stream @p idx.
     void bridge_withdraw(uint16_t const idx)
     {
-        (void)bridge.withdraw_listener(sid(idx), bridge_now);
+        bridge.withdraw_listener(sid(idx), bridge_now);
         for (int i = 0; i < 4; ++i) {
             bridge_now += std::chrono::milliseconds(250);
             bridge.tick(bridge_now);
@@ -1975,7 +1975,7 @@ TEST(avb_entity_kit_milan_talker, the_last_listeners_leave_withdraws_at_once)
     EXPECT_TRUE(rig.streaming());
     EXPECT_EQ(rig.set_offset(3'000'000), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
 
-    (void)rig.m.bridge.withdraw_listener(rig.m.sid(0), rig.m.bridge_now);
+    rig.m.bridge.withdraw_listener(rig.m.sid(0), rig.m.bridge_now);
     for (int i = 0; i < 5; ++i) {
         rig.step(true);  // the bridge's Lv goes on its JoinTime
     }
@@ -2008,7 +2008,7 @@ TEST(avb_entity_kit_milan_talker, a_listeners_leave_after_a_leave_all_withdraws_
     EXPECT_TRUE(rig.ok);
     rig.leave_all();
     EXPECT_TRUE(rig.streaming());
-    (void)rig.m.bridge.withdraw_listener(rig.m.sid(0), rig.m.bridge_now);
+    rig.m.bridge.withdraw_listener(rig.m.sid(0), rig.m.bridge_now);
     for (int i = 0; i < 5; ++i) {
         rig.step(true);  // the bridge's Lv goes on its JoinTime, well within LeaveTime
     }
@@ -6029,7 +6029,7 @@ TEST(avb_entity_kit_admission, a_withdrawal_over_msrp_is_known_at_the_cycle_the_
     EXPECT_FALSE(kit->admission_deadline().has_value());  // registered: no grace runs
 
     // The bridge withdraws. The kit's registrar lets go a LeaveTime later, in one of the cycles told.
-    EXPECT_TRUE(wire.bridge.listener_withdraw(talker_sid(kit, idx), wire.now).has_value());
+    wire.bridge.listener_withdraw(talker_sid(kit, idx), wire.now);
     auto const before = BridgeOverMsrp::raw_of(wire.now);
     wire.cycles_until(100, [&] { return kit->admission_deadline().has_value(); });
     auto const deadline = kit->admission_deadline();

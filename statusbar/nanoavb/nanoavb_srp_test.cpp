@@ -593,7 +593,7 @@ TEST(nanoavb_srp_msrp, on_talker_listener_permits_ready_and_ready_failed_only)
     run(12);
     EXPECT_TRUE(permits.value_or(false));
 
-    (void)listener.withdraw_listener(sid, now);
+    listener.withdraw_listener(sid, now);
     run(40);
     EXPECT_FALSE(permits.value_or(true));
 }
@@ -674,7 +674,7 @@ TEST(nanoavb_srp_msrp, milan_listener_declares_only_for_a_registered_talker)
     // The talker leaves: the declaration goes; the lingering record is no
     // registration.
     int const before = hooks;
-    (void)talker.withdraw_talker(sid, now);
+    talker.withdraw_talker(sid, now);
     run(12);
     EXPECT_EQ(listener.get_listener_stream(sid)->state, ListenerReservationState::Waiting);
     EXPECT_TRUE(listener.peer_talker_advertise(sid) == nullptr);
@@ -692,7 +692,7 @@ TEST(nanoavb_srp_msrp, milan_listener_declares_only_for_a_registered_talker)
     EXPECT_TRUE(listener.peer_talker_failed(sid) != nullptr);
 
     // Withdrawn while Waiting or declared: Idle, nothing left declared.
-    EXPECT_TRUE(listener.listener_withdraw(sid, now).has_value());
+    listener.listener_withdraw(sid, now);
     run(12);
     EXPECT_EQ(listener.get_listener_stream(sid)->state, ListenerReservationState::Idle);
     EXPECT_TRUE(registered() == ListenerDeclaration::Ignore);
@@ -1377,7 +1377,7 @@ TEST(nanoavb_srp_msrp, withdrawn_streams_free_their_entries)
         EXPECT_TRUE(handler.talker_advertise(info, now).has_value());
         EXPECT_TRUE(handler.listener_attach(sid, now).has_value());
         EXPECT_TRUE(handler.talker_withdraw(sid, now).has_value());
-        EXPECT_TRUE(handler.listener_withdraw(sid, now).has_value());
+        handler.listener_withdraw(sid, now);
         for (int i = 0; i < 8; ++i) {  // the participant reclaims what was withdrawn
             now += std::chrono::milliseconds{500};
             handler.tick(now);
@@ -1887,7 +1887,7 @@ TEST(nanoavb_srp_msrp, a_talker_advertise_replaced_by_a_talker_failed_in_one_mrp
     statusbar::srp::msrp::TalkerFailedFirstValue failed{};
     failed.advertise = *b.listener.peer_talker_advertise(sid);
     failed.failure_code = 1;
-    (void)b.talker.withdraw_talker(sid, b.now);
+    b.talker.withdraw_talker(sid, b.now);
     (void)b.talker.declare_talker_failed(failed, b.now);
     std::vector<ListenerReservationState> states{};
     for (int round = 0; round < 12; ++round) {
@@ -1915,11 +1915,11 @@ TEST(nanoavb_srp_msrp, a_talker_failed_replaced_by_an_advertise_in_one_mrpdu_is_
     statusbar::srp::msrp::TalkerFailedFirstValue failed{};
     failed.advertise = adv;
     failed.failure_code = 1;
-    (void)b.talker.withdraw_talker(sid, b.now);
+    b.talker.withdraw_talker(sid, b.now);
     (void)b.talker.declare_talker_failed(failed, b.now);
     b.run(12);
     EXPECT_EQ(b.state(sid), ListenerReservationState::AskingFailed);
-    (void)b.talker.withdraw_talker(sid, b.now);
+    b.talker.withdraw_talker(sid, b.now);
     (void)b.talker.declare_talker_advertise(adv, b.now);
     b.run(12);
     EXPECT_EQ(b.state(sid), ListenerReservationState::Ready);
@@ -1952,7 +1952,7 @@ TEST(nanoavb_srp_msrp, a_talker_advertise_on_another_vlan_declares_no_listener)
     EXPECT_TRUE(b.listener.listener_asking_failed(sid, b.now).has_value());  // declared again: the match stays
     EXPECT_TRUE(b.listener.get_listener_stream(sid)->follows.has_value());
 
-    (void)b.talker.withdraw_talker(sid, b.now);
+    b.talker.withdraw_talker(sid, b.now);
     fv.vlan_identifier = 2;
     (void)b.talker.declare_talker_advertise(fv, b.now);
     b.run(270);  // the changed Talker Advertise is held two LeaveAll periods (IEEE 802.1Q-2022 Clause 35.2.2.8)

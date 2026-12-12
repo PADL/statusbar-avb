@@ -791,7 +791,7 @@ struct ListenerLeaveRig
         (void)b.declare_listener(sid, ListenerDeclaration::Ready, clock.now);
         exchange();
         EXPECT_TRUE(a.listener_permits_transmit(sid));
-        (void)b.withdraw_listener(sid, clock.now);
+        b.withdraw_listener(sid, clock.now);
         exchange();
     }
 
@@ -836,7 +836,7 @@ TEST(msrp_participant, a_listener_leave_in_lv_ends_the_registration)
     rig.exchange();
     rig.a.receive_pdu(listener_leave_all_pdu(), rig.clock.now);  // IN to LV, not re-declared
     EXPECT_TRUE(rig.a.listener_permits_transmit(rig.sid));
-    (void)rig.b.withdraw_listener(rig.sid, rig.clock.now);
+    rig.b.withdraw_listener(rig.sid, rig.clock.now);
     rig.exchange();
     EXPECT_FALSE(rig.a.listener_permits_transmit(rig.sid));
     EXPECT_TRUE(rig.left.has_value());
@@ -3909,7 +3909,7 @@ TEST(msrp_participant, a_registered_talker_is_found_by_destination_and_vid)
     }
     EXPECT_EQ(b.find_registered_talker_failed(group_a, default_sr_class_vid), nullptr);
 
-    EXPECT_TRUE(bool(a.withdraw_talker(first.stream_id, clock.now)));
+    a.withdraw_talker(first.stream_id, clock.now);
     run(12);
     EXPECT_EQ(b.find_registered_talker_advertise(group_a, default_sr_class_vid), nullptr);
     EXPECT_NE(b.find_registered_talker_advertise(group_b, default_sr_class_vid), nullptr);
