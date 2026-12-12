@@ -416,7 +416,10 @@ name; `read_only: true` / `unsettable: true` set the R/U flag bits. The typed `v
 form covers LINEAR_* (list of `{current/min/max/step/default/unit/string_ref}` items),
 numeric SELECTOR_* (`{current/default/options/unit}`), and UTF8 (a plain string); each
 value item's `string_ref` accepts the dict form. `unit` takes a UnitsCode name
-(LEVEL_DB, PERCENT, …). The ARRAY_* types are authored with `array` in place of `values`:
+(LEVEL_DB, PERCENT, …), and `unit_multiplier` the power of ten the item's numbers are
+multiplied by (IEEE 1722.1-2021 7.3.3), 0 when left out: an integer item with
+`"unit": "TEMPERATURE_KELVIN", "unit_multiplier": -1` holds tenths of a kelvin, 3426 for
+342.6 K. The ARRAY_* types are authored with `array` in place of `values`:
 
 ```json
 { "name": "Levels", "control_type": "GAIN", "value_type": "ARRAY_FLOAT",

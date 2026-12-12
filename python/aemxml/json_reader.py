@@ -442,6 +442,32 @@ def _parse_unit(v, context: str) -> int:
     return int(v)
 
 
+def _parse_item_unit(item: dict, context: str) -> int:
+    """A value item's units as the 16-bit field a descriptor holds: the unit
+    code in the low octet and, above it, the power of ten its numbers are
+    multiplied by (IEEE 1722.1-2021 7.3.3). 'unit' names the code;
+    'unit_multiplier' is the power, -128 to 127, and 0 when left out: with
+    -1, a value of 3426 is 342.6 of the unit. A raw integer 'unit' above 255
+    holds a multiplier already, so the two are not given together."""
+    code = _parse_unit(item.get("unit", 0), context)
+    if "unit_multiplier" not in item:
+        return code
+    multiplier = item["unit_multiplier"]
+    if isinstance(multiplier, bool) or not isinstance(multiplier, int):
+        raise ValueError(f"{context}: 'unit_multiplier' is a whole number")
+    if not -128 <= multiplier <= 127:
+        raise ValueError(
+            f"{context}: 'unit_multiplier' is {multiplier}; a power of ten "
+            f"from -128 to 127"
+        )
+    if code > 0xFF:
+        raise ValueError(
+            f"{context}: 'unit' {code:#06x} holds a multiplier already; give "
+            f"the unit code alone with 'unit_multiplier'"
+        )
+    return ((multiplier & 0xFF) << 8) | code
+
+
 def _parse_value_string_ref(
     item: dict, strings: _LocalizedStrings, context: str
 ) -> int:
@@ -486,7 +512,7 @@ def _parse_array_values(c: dict, value_type: int, context: str) -> bytes:
             maximum=array.get("max", 0),
             step=array.get("step", 0),
             default_value=default,
-            unit=_parse_unit(array.get("unit", 0), f"{context}.array"),
+            unit=_parse_item_unit(array, f"{context}.array"),
             current=current,
         ),
     )
@@ -528,7 +554,7 @@ def _parse_control_values(
                 maximum=i.get("max", i.get("maximum", 0)),
                 step=i.get("step", 0),
                 default_value=i.get("default", i.get("default_value", 0)),
-                unit=_parse_unit(i.get("unit", 0), f"{context}.values"),
+                unit=_parse_item_unit(i, f"{context}.values"),
                 string_ref=_parse_value_string_ref(i, strings, f"{context}.values"),
             )
             for i in items
@@ -547,7 +573,7 @@ def _parse_control_values(
                 current=i.get("current", i.get("default", 0)),
                 default_value=i.get("default", i.get("default_value", 0)),
                 options=i.get("options", []),
-                unit=_parse_unit(i.get("unit", 0), f"{context}.values"),
+                unit=_parse_item_unit(i, f"{context}.values"),
             )
             for i in items
         ]

@@ -564,6 +564,12 @@
       ],
       "description": "Value unit: a UnitsCode name (IEEE 1722.1 Clause 7.3.3) or the raw code."
     },
+    "unit_multiplier": {
+      "type": "integer",
+      "minimum": -128,
+      "maximum": 127,
+      "description": "The power of ten the item's numbers are multiplied by (IEEE 1722.1 Clause 7.3.3): with -1, a value of 3426 is 342.6 of the unit. 0 when left out. Not given with a raw integer 'unit' above 255, which holds one already."
+    },
     "linear_value": {
       "type": "object",
       "description": "One LINEAR_* control value item. Wire encoding (min/max/step/default/current + unit + string_ref, IEEE 1722.1-2021 Table 7-14) is generated.",
@@ -590,6 +596,9 @@
         },
         "unit": {
           "$ref": "#/$defs/unit"
+        },
+        "unit_multiplier": {
+          "$ref": "#/$defs/unit_multiplier"
         },
         "string_ref": {
           "$ref": "#/$defs/localized_string_ref",
@@ -619,6 +628,9 @@
         },
         "unit": {
           "$ref": "#/$defs/unit"
+        },
+        "unit_multiplier": {
+          "$ref": "#/$defs/unit_multiplier"
         }
       },
       "additionalProperties": false
@@ -645,6 +657,9 @@
         },
         "unit": {
           "$ref": "#/$defs/unit"
+        },
+        "unit_multiplier": {
+          "$ref": "#/$defs/unit_multiplier"
         },
         "count": {
           "type": "integer",

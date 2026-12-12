@@ -3531,6 +3531,74 @@ def _counts_of(config_wire: bytes) -> dict[int, int]:
     )
 
 
+def test_json_unit_multiplier():
+    """A value item's units are a code and a power of ten (IEEE 1722.1-2021
+    7.3.3). 'unit_multiplier' is the power: the 16-bit field holds it above
+    the code, two's complement, for a linear item, a selector's and an
+    array's alike; left out it is 0. A raw integer 'unit' that holds a
+    multiplier already is not given one more."""
+    import struct
+
+    from aemxml.flatten import flatten
+    from aemxml.json_reader import read_json
+
+    def model(control):
+        return json.dumps(
+            {
+                "entity": {
+                    "vendor": "V",
+                    "model": "M",
+                    "name": "N",
+                    "configuration": {"name": "C", "controls": [control]},
+                }
+            }
+        )
+
+    def units(control, offset):
+        descs, _ = flatten(read_json(model(control)))
+        wire = next(d.wire_bytes for d in descs if d.descriptor_type == 0x001A)
+        return struct.unpack_from(">H", wire, 104 + offset)[0]
+
+    tenths = {"unit": "TEMPERATURE_KELVIN", "unit_multiplier": -1}
+    # An INT16 array: min, max, step, default, then the units.
+    array = {"name": "T", "control_type": "TEMPERATURE", "value_type": "ARRAY_INT16"}
+    array["array"] = {"min": 2731, "max": 3581, "step": 1, "count": 2, **tenths}
+    assert units(array, 4 * 2) == 0xFF20
+    # A linear INT16 item: min, max, step, default, current, then the units.
+    linear = {"name": "T", "control_type": "TEMPERATURE", "value_type": "LINEAR_INT16"}
+    linear["values"] = [{"min": 2731, "max": 3581, "step": 1, **tenths}]
+    assert units(linear, 5 * 2) == 0xFF20
+    # A selector of two options: current, default, the options, then the units.
+    selector = {"name": "S", "control_type": "GAIN", "value_type": "SELECTOR_INT16"}
+    selector["values"] = [{"options": [0, 5], "unit": "LEVEL_DB", "unit_multiplier": 3}]
+    assert units(selector, 4 * 2) == 0x03B0
+    # Left out, the power is 0, and so is one that says 0.
+    linear["values"] = [{"min": 0, "max": 9, "step": 1, "unit": "PERCENT"}]
+    assert units(linear, 5 * 2) == 0x0002
+    linear["values"][0]["unit_multiplier"] = 0
+    assert units(linear, 5 * 2) == 0x0002
+    # The ends of the range.
+    linear["values"][0]["unit_multiplier"] = -128
+    assert units(linear, 5 * 2) == 0x8002
+    linear["values"][0]["unit_multiplier"] = 127
+    assert units(linear, 5 * 2) == 0x7F02
+
+    for bad, said in (
+        ({"unit": "PERCENT", "unit_multiplier": 128}, "-128 to 127"),
+        ({"unit": "PERCENT", "unit_multiplier": -129}, "-128 to 127"),
+        ({"unit": "PERCENT", "unit_multiplier": 0.5}, "whole number"),
+        ({"unit": "PERCENT", "unit_multiplier": True}, "whole number"),
+        ({"unit": 0xFF02, "unit_multiplier": -1}, "holds a multiplier already"),
+    ):
+        linear["values"] = [{"min": 0, "max": 9, "step": 1, **bad}]
+        try:
+            read_json(model(linear))
+        except ValueError as e:
+            assert said in str(e), (said, str(e))
+        else:
+            raise AssertionError(f"accepted {bad}")
+
+
 def test_json_control_blocks_in_an_audio_unit():
     """An audio unit may hold control blocks. They are numbered after the
     configuration's own, the unit's number_of_control_blocks /
@@ -4550,6 +4618,7 @@ def main():
         test_json_localized_dict,
         test_json_control_values,
         test_json_array_control,
+        test_json_unit_multiplier,
         test_json_signal_selector_and_control_grouping,
         test_json_signal_sources_by_symbol,
         test_json_signal_source_defaults_to_invalid,
