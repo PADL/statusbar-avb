@@ -158,16 +158,16 @@ auto SrpPort::attach_listener(StreamId const& stream_id, TimePoint const now) ->
     return msrp_.listener_attach(stream_id, now);
 }
 
-auto SrpPort::withdraw_listener(StreamId const& stream_id, TimePoint const now) -> Status
+void SrpPort::withdraw_listener(StreamId const& stream_id, TimePoint const now)
 {
-    return msrp_.listener_withdraw(stream_id, now);
+    msrp_.listener_withdraw(stream_id, now);
 }
 
 void SrpPort::withdraw_all(TimePoint const now)
 {
     for (auto const& listener : msrp_.listener_streams()) {
         for (auto inputs = listener.attached; inputs > 0; --inputs) {
-            (void)msrp_.listener_withdraw(listener.stream_id, now);  // a Waiting one too: not followed next run
+            msrp_.listener_withdraw(listener.stream_id, now);  // a Waiting one too: not followed next run
         }
     }
     msrp_.withdraw_all(now);
