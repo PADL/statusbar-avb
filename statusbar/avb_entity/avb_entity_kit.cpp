@@ -218,6 +218,30 @@ void AvbEntityKit::route_streams_by_interface()
     for (auto const& spec : listener_specs_) {
         components.set_listener_stream_interface(spec.index, spec.avb_interface_index < count ? spec.avb_interface_index : 0);
     }
+    keep_talker_records();
+    keep_vlan_records();
+}
+
+void AvbEntityKit::keep_vlan_records()
+{
+    // The VLANs a bridge declares arrive from link-up on, in the records the entity's own VLAN
+    // needs one of. The VLAN it registers at a start has its record then; the one a Domain adopted
+    // from the wire moves it to (follow_domain) comes later, to a table the network may have filled.
+    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
+        host_.components().mvrp(i).keep_vlan_records(1);
+    }
+}
+
+void AvbEntityKit::keep_talker_records()
+{
+    // Each interface's MSRP keeps a Talker Advertise record for every talker stream it will be handed:
+    // the streams the network declares arrive from link-up on, before the hand-over, and would
+    // otherwise take them all on a network with as many streams as the table has records.
+    auto& components = host_.components();
+    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
+        auto const on_i = [&components, i](StreamSpec const& spec) { return components.talker_stream_interface(spec.index) == i; };
+        components.msrp(i).keep_talker_records(static_cast<size_t>(std::ranges::count_if(talker_specs_, on_i)));
+    }
 }
 
 auto AvbEntityKit::check_avb_interfaces() -> Status
@@ -365,6 +389,8 @@ void AvbEntityKit::configure_talker_streams()
     }
     for (auto const& spec : talker_specs_) {
         auto const i = host_.components().talker_stream_interface(spec.index);
+        // Taken: the host was made with a talker stream for each spec, and the specs are numbered
+        // from 0 with none left out (stream_table); an index with no slot is all this refuses.
         (void)host_.components().configure_talker_stream(
             spec.index, stream_id_for(bases.at(i), spec.index, i), talker_dest_mac(config_, spec.format.kind), config_.vlan_id);
     }
@@ -849,7 +875,12 @@ void AvbEntityKit::restore_talker_holds(TimePoint const now)
     kept_talker_advertises_ = *saved;
     for (auto const& one : kept_talker_advertises_) {
         auto const info = talker_srp_info(one);
-        (void)msrp_of_stream_id(info.stream_id).talker_hold_after_restart(info, now);
+        if (auto const held = msrp_of_stream_id(info.stream_id).talker_hold_after_restart(info, now); !held) {
+            // No Talker Advertise record for it: more streams saved than this entity has (the port keeps
+            // one for each of its own). The stream, handed over with other parameters, is not held back.
+            host_.ctl_log().warning(
+                "msrp: a saved Talker Advertise could not be held (error {}); its stream is not held back", held.error().value());
+        }
     }
 }
 
@@ -878,12 +909,16 @@ auto AvbEntityKit::follow_talker_hold(StreamSpec const& spec) -> bool
 auto AvbEntityKit::talker_hold_words(uint16_t const index, nanoavb::StreamId const& stream_id, bool const held) const
     -> logging::StrLit
 {
+    auto const* const stream = talker_msrp(index).get_talker_stream(stream_id);
     if (held) {
-        return logging::lit("held back two LeaveAll periods: its parameters are not those of the last run (IEEE 802.1Q 35.2.2.8)");
+        // Failed: the stream was declared and handed a greater latency (35.2.2.8.6).
+        bool const failed = stream != nullptr && stream->state == nanoavb::TalkerReservationState::Failed;
+        return failed
+            ? logging::lit("held back two LeaveAll periods: its latency grew (IEEE 802.1Q 35.2.2.8.6)")
+            : logging::lit("held back two LeaveAll periods: its parameters are not those of the last run (IEEE 802.1Q 35.2.2.8)");
     }
     // A hold ends with the value declared, or, where the handler waits for a
     // listener, with nobody wanting the stream any more: then nothing went out.
-    auto const* const stream = talker_msrp(index).get_talker_stream(stream_id);
     bool const declared = stream != nullptr && stream->state == nanoavb::TalkerReservationState::Advertising;
     return declared ? logging::lit("no longer held back: declared")
                     : logging::lit("no longer held back: no listener wants the stream now");
@@ -2380,8 +2415,8 @@ void AvbEntityKit::follow_class_a_filter([[maybe_unused]] uint16_t const vid)
 void AvbEntityKit::move_vlan_registrations(
     uint16_t const avb_interface, uint16_t const old_vlan, uint16_t const new_vlan, TimePoint const now)
 {
-    (void)host_.components().mvrp(avb_interface).withdraw_vlan(old_vlan, now);
-    (void)host_.components().mvrp(avb_interface).register_vlan(new_vlan, now);
+    host_.components().mvrp(avb_interface).withdraw_vlan(old_vlan, now);
+    host_.register_vlan(avb_interface, new_vlan, now);
     // Keep the VIDs settled listener streams still use (the inputs' VLANs are interface 0's).
     for (auto const& [vid, count] :
          avb_interface == 0 ? std::span{sink_vlans_} : std::span<std::pair<uint16_t, uint16_t> const>{}) {
@@ -2819,6 +2854,8 @@ void AvbEntityKit::withdraw_talker_streams(uint16_t const avb_interface, TimePoi
 {
     for (auto const& spec : talker_specs_) {
         if (host_.components().talker_stream_interface(spec.index) == avb_interface) {
+            // talker_withdraw() refuses only a stream that was never handed over,
+            // and nothing is declared for that one: there is nothing to undo.
             (void)host_.components().msrp(avb_interface).talker_withdraw(make_talker_srp_info(spec).stream_id, time);
         }
     }
@@ -3353,8 +3390,12 @@ auto AvbEntityKit::milan_source_stream_info(uint16_t const index) const -> std::
     }
     auto const declared = make_talker_srp_info(*spec);
     auto const registration = talker_msrp(index).talker_registration(declared.stream_id);
+    auto const* const stream = talker_msrp(index).get_talker_stream(declared.stream_id);
     return MilanSourceStreamInfo{
-        .declared = registration.declared, .listener = registration.listener, .accumulated_latency = declared.accumulated_latency};
+        .declared = registration.declared,
+        .listener = registration.listener,
+        .accumulated_latency = declared.accumulated_latency,
+        .failure_code = stream != nullptr ? stream->failure_code : uint8_t{0}};
 }
 
 auto AvbEntityKit::milan_sink_stream_info(uint16_t const index) const -> std::optional<MilanSinkStreamInfo>
@@ -3719,7 +3760,7 @@ void AvbEntityKit::restore_srp_state(TimePoint const now)
         // The VID in force, registered on every start: stop() withdraws it with
         // the rest, but the Domain adopted from the wire outlives a stop, and
         // MVRP must say what the MSRP Domain declares.
-        (void)host_.components().mvrp(i).register_vlan(current_vlan_id(i), now);
+        host_.register_vlan(i, current_vlan_id(i), now);
     }
 }
 
@@ -3891,6 +3932,8 @@ void AvbEntityKit::open_stream_tx()
         }
     }
     for (uint16_t i = 1; i < host_.avb_interface_count(); ++i) {
+        // As for the first port: one that did not open was reported by open_stream_port_on(), and
+        // the entity runs with no streams there (i is below the interface count, so in range).
         (void)talker_->open_tx_on(i, stream_port(i));
     }
     choose_tx_kick();

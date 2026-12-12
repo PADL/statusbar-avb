@@ -803,6 +803,12 @@ class AvbEntityKit
     /// The clock source of the CRF input's redundant peer, which is_crf_clock_source() counts as the CRF's.
     void adopt_crf_pair_clock_source();
     void route_streams_by_interface();
+    /// Each interface's MSRP keeps a Talker Advertise record for every talker stream routed to it
+    /// (MsrpHandler::keep_talker_records). route_streams_by_interface() calls it.
+    void keep_talker_records();
+    /// Each interface's MVRP keeps a VLAN record for the VLAN of the entity's SR class Domain
+    /// (MvrpHandler::keep_vlan_records). route_streams_by_interface() calls it.
+    void keep_vlan_records();
     /// start() refuses an entity that could not add its interfaces, whose further interface is the
     /// first one again (check_distinct_interfaces), or whose model puts a stream on an AVB_INTERFACE no
     /// network interface is configured for: invalid_argument, said in the log.
