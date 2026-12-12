@@ -1374,13 +1374,18 @@ def _flatten_walk(entity: Entity) -> tuple[list[FlatDescriptor], list[FlatSymbol
         add_count(DESCRIPTOR_TIMING, len(config.timings))
         add_count(DESCRIPTOR_PTP_INSTANCE, len(config.ptp_instances))
 
-        # Nothing else is counted. IEEE 1722.1-2021 7.2.2 has descriptor_counts
-        # list the top level descriptors only, the types above. STRINGS, the
-        # stream, external and internal ports, the clusters, the maps and the
-        # PTP_PORTs are reached from the descriptor that owns them (a LOCALE's
-        # base_strings, a unit's base_stream_input_port, a stream port's
-        # base_cluster and base_map, a PTP_INSTANCE's base_ptp_port), and a
-        # count of them here would give each a second parent.
+        # A count is of the descriptors the configuration owns itself: IEEE
+        # 1722.1-2021 7.2.2 has descriptor_counts hold "the counts of the top
+        # level descriptors". A CONTROL of a CONTROL_BLOCK, a unit, a port or
+        # an AVB_INTERFACE, and a CONTROL_BLOCK of a unit, belong to that
+        # owner alone and are reached through its base index and count, as
+        # are STRINGS, the ports, the clusters, the maps and the PTP_PORTs (a
+        # LOCALE's base_strings, a unit's base_stream_input_port, a stream
+        # port's base_cluster and base_map, a PTP_INSTANCE's base_ptp_port).
+        # A count of any of them here would give it a second parent.
+        #
+        # The configuration's own CONTROLs and CONTROL_BLOCKs are emitted
+        # first, so a count of N means the indices 0 to N-1 of that type.
 
         # Serialize configuration descriptor
         descriptors.append(
