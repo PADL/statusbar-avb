@@ -2049,6 +2049,18 @@ TEST(avb_entity_kit_milan_talker, a_listener_registered_before_the_handover_admi
     EXPECT_TRUE(m.kit.host().is_ready());
     EXPECT_TRUE(m.advertising(0));
     EXPECT_TRUE(m.kit.admitted_talker_streams(MilanKit::raw_now()) == AvbEntityKit::AdmittedStreams{0});
+
+    bool held = true;
+    for (int i = 0; i < 300; ++i) {  // 30 s: LeaveAlls from both ends, the Registrar IN -> LV -> IN
+        m.bridge_now += std::chrono::milliseconds{100};
+        m.bridge.tick(m.bridge_now);
+        for (auto const& p : std::exchange(m.bridge_out, {})) {
+            m.kit.host().components().msrp_handler.receive_packet(p, m.bridge_now);
+        }
+        m.kit.host().components().msrp_handler.tick(m.bridge_now);
+        held = held && m.kit.admitted_talker_streams(MilanKit::raw_now()) == AvbEntityKit::AdmittedStreams{0};
+    }
+    EXPECT_TRUE(held);
 }
 
 // ---- The persistent state -----------------------------------------------------
