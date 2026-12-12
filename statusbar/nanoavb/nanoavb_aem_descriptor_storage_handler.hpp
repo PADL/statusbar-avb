@@ -1168,6 +1168,37 @@ class DescriptorStorageHandler : public AemEntityHandler
         return set_control(ref, value);
     }
 
+    /// What became of a value the entity measured (set_measured_control_values).
+    enum class Measured : uint8_t
+    {
+        unchanged,  ///< the control had that value already
+        changed,    ///< it is the control's current value now
+        refused,    ///< no such read-only control, or not a value of its size
+    };
+
+    /// What the entity itself measured as the current values of CONTROL @p descriptor_index of
+    /// configuration 0: a temperature, a load, a level. The control is a read-only one, which no
+    /// controller's SET_CONTROL changes; one a controller may set takes its values as a SET_CONTROL does. The
+    /// value is checked for its size alone and not against the control's minimum and maximum: a
+    /// reading beyond them is what IEEE 1722.1-2021 7.3.5.13 has a controller take for a sign of
+    /// trouble, so it is shown and not refused. The control hook is not asked, and nobody is told
+    /// here: whoever measured tells the controllers when the answer is changed.
+    [[nodiscard]] auto set_measured_control_values(uint16_t const descriptor_index, std::span<uint8_t const> const value)
+        -> Measured
+    {
+        DescriptorRef const ref{
+            .configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = descriptor_index};
+        if (!takes_measured_values(ref, value)) {
+            return Measured::refused;
+        }
+        std::array<uint8_t, MAX_CONTROL_VALUE_BYTES> current{};
+        size_t const held = get_control(ref, current);
+        if (std::ranges::equal(std::span<uint8_t const>{current}.first(held), value)) {
+            return Measured::unchanged;
+        }
+        return store_control_value(descriptor_index, value) == atdecc::AEM_STATUS_SUCCESS ? Measured::changed : Measured::refused;
+    }
+
   private:
     statusbar::sg14::inplace_vector<ClockDomainState, MAX_CLOCK_DOMAIN_STATES> clock_domain_states_;
 
@@ -1275,9 +1306,30 @@ class DescriptorStorageHandler : public AemEntityHandler
         return store_control_value(ref.descriptor_index, value);
     }
 
+    /// Whether the CONTROL descriptor @p blob is read only: the r bit of its control_value_type (IEEE
+    /// 1722.1-2021 7.3.5.1.1, "Control value may not be changed by an ATDECC Controller").
+    [[nodiscard]] static auto is_read_only_control(std::span<uint8_t const> blob) noexcept -> bool
+    {
+        return (control_field(blob, CONTROL_VALUE_TYPE_FIELD) & atdecc::aem::CONTROL_VALUE_TYPE_READONLY_FLAG) != 0;
+    }
+
+    /// Whether @p value can be a measured value of the CONTROL at @p ref: the control is there and read
+    /// only, and the value is of its size and fits the store.
+    [[nodiscard]] auto takes_measured_values(DescriptorRef ref, std::span<uint8_t const> value) const -> bool
+    {
+        auto const blob = storage_.get_descriptor(ref.configuration_index, ref.descriptor_type, ref.descriptor_index);
+        if (!blob.has_value() || blob->size() < atdecc::aem::DescriptorControl::LENGTH || !is_read_only_control(*blob)) {
+            return false;
+        }
+        auto const expected = expected_control_value_size(*blob);
+        return value.size() <= MAX_CONTROL_VALUE_BYTES && (!expected.has_value() || value.size() == *expected);
+    }
+
     /// Why @p value cannot be the current values of the CONTROL at @p ref (SUCCESS when it can): no
     /// such control, the wrong size, more than the store holds, or a value outside the control's range
-    /// or off its step.
+    /// or off its step. A read-only control is not refused here: this is how an entity puts a value in
+    /// one of its own (a proxy that mirrors a device's meters does), and a controller's SET_CONTROL of
+    /// one is refused before it comes this far (AemCommandHandler).
     [[nodiscard]] auto control_value_refusal(DescriptorRef ref, std::span<uint8_t const> value) const -> uint8_t
     {
         auto const blob = storage_.get_descriptor(ref.configuration_index, ref.descriptor_type, ref.descriptor_index);

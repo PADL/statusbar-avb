@@ -4,6 +4,7 @@
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
 
 #include "statusbar/atdecc/atdecc_addresses.hpp"
+#include "statusbar/atdecc/atdecc_aem_control_values.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc/atdecc_utf8.hpp"
 #include "statusbar/avtp/avtp_stream_format.hpp"
@@ -647,10 +648,45 @@ auto AemCommandHandler::answered_before_hook(
     if (names_running_stream(command_type, command_data)) {
         return refused_set(AEM_STATUS_STREAM_IS_RUNNING, command_type, command_data, out_buffer);
     }
-    if (auto const refusal = mappings_refusal(command_type, command_data)) {
+    if (auto const refusal =
+            mappings_refusal(command_type, command_data).or_else([&] { return read_only_refusal(command_data); })) {
         return refused_set(*refusal, command_type, command_data, out_buffer);
     }
     return unchanged_set_answer(command_type, command_data, out_buffer);
+}
+
+auto AemCommandHandler::read_only_refusal(std::span<uint8_t const> command_data) const -> std::optional<uint8_t>
+{
+    // IEEE 1722.1-2021 Table 7-126, NOT_SUPPORTED: "The command is implemented but the target of the
+    // command is not supported. For example trying to set the value of a read only control." The r bit
+    // of the control's control_value_type says so (7.3.5.1.1). This is a controller's command: the
+    // entity itself puts values in its read-only controls, a reading or a mirrored meter, by other ways.
+    auto const control = named_control(command_data);
+    return control.has_value() && control_is_read_only(*control) ? std::optional<uint8_t>{AEM_STATUS_NOT_SUPPORTED} : std::nullopt;
+}
+
+auto AemCommandHandler::named_control(std::span<uint8_t const> command_data) const -> std::optional<std::span<uint8_t const>>
+{
+    auto const* const storage = handler_->descriptor_storage();
+    aem::AemControlPayloadHeader named{};
+    if (storage == nullptr || command_data.size() < aem::AemControlPayloadHeader::LENGTH) {
+        return std::nullopt;
+    }
+    span_load(named, command_data);
+    auto const blob = storage->get_descriptor(current_configuration_, named.descriptor_type.get(), named.descriptor_index.get());
+    return named.descriptor_type.get() == DESCRIPTOR_CONTROL && blob.has_value() ? std::optional<std::span<uint8_t const>>{*blob}
+                                                                                 : std::nullopt;
+}
+
+auto AemCommandHandler::control_is_read_only(std::span<uint8_t const> const control) noexcept -> bool
+{
+    constexpr size_t VALUE_TYPE_FIELD = offsetof(aem::DescriptorControl, control_value_type);
+    if (control.size() < VALUE_TYPE_FIELD + sizeof(uint16_t)) {
+        return false;
+    }
+    doublet_t value_type{};
+    span_load(value_type, control.subspan(VALUE_TYPE_FIELD, sizeof(uint16_t)));
+    return (value_type.get() & aem::CONTROL_VALUE_TYPE_READONLY_FLAG) != 0;
 }
 
 auto AemCommandHandler::names_running_stream(uint16_t const command_type, std::span<uint8_t const> const command_data) const -> bool

@@ -34,6 +34,7 @@
 #include "statusbar/avb_entity/avb_entity_entity_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_entity_name_file.hpp"
 #include "statusbar/avb_entity/avb_entity_host.hpp"
+#include "statusbar/avb_entity/avb_entity_host_sensors.hpp"
 #include "statusbar/avb_entity/avb_entity_identify_led.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
@@ -343,6 +344,17 @@ class AvbEntityKit
     /// the model lacks keeps nothing. Not for a control whose value is of the moment, such as
     /// IDENTIFY. Before start().
     void keep_control_value(uint32_t symbol_code);
+    /// What the entity itself measured as the value of the read-only CONTROL whose blob symbol code is
+    /// @p symbol_code, as a GET_CONTROL carries it: a reading, which no controller sets. It is the
+    /// control's current value from now on, and when it differs from the one before, every registered
+    /// controller is told with an unsolicited GET_CONTROL response (IEEE 1722.1-2021 7.5.2: "If the
+    /// object, such as a CONTROL, is read only then the GET version of the response is sent"). The
+    /// value may lie beyond the control's minimum and maximum: for a sensor that is the sign of
+    /// trouble a controller looks for (7.3.5.13). A lock does not hold a reading back: it is no change
+    /// of the entity's state by its user (Milan v1.3 5.3.4.1). The code is a menu and the model the
+    /// selection: false, and nothing done, for a symbol the model lacks, a control that is not read
+    /// only, or a value that is not of the control's size. Reactor thread.
+    auto publish_control_value(uint32_t symbol_code, std::span<uint8_t const> value) -> bool;
     /// Whether CONTROL @p control_index is one whose value is kept across a restart.
     [[nodiscard]] auto keeps_control_value(uint16_t const control_index) const noexcept -> bool
     {
@@ -1039,6 +1051,27 @@ class AvbEntityKit
     void save_control_values_if_due(int64_t now_ns);
     /// Every kept control a controller has set, to control-values in the state directory.
     void save_control_values();
+    /// The CONTROL of the model whose blob symbol code is @p symbol_code, nullopt when it has none.
+    [[nodiscard]] auto control_of_symbol(uint32_t symbol_code) const -> std::optional<uint16_t>;
+    /// @p value as the measured value of the read-only CONTROL @p control_index, the registered
+    /// controllers told when it changed (publish_control_value). False when it was refused.
+    auto publish_measured(uint16_t control_index, std::span<uint8_t const> value) -> bool;
+    /// One unsolicited GET_CONTROL response of CONTROL @p control_index with the values @p value.
+    void tell_measured_control(uint16_t control_index, std::span<uint8_t const> value);
+    /// The one LINEAR_FLOAT @p value as the measured value of CONTROL @p control_index.
+    void publish_reading(uint16_t control_index, float value);
+    /// What end_cycle() does for the controls: a kept value saved when its save is due, and the host's
+    /// sensors read when a reading is.
+    void follow_controls(int64_t now_ns);
+    /// The host's sensors read and shown when a reading is due (config sensors_period_ms): each
+    /// reading the model has a control for, and no other. end_cycle() calls it.
+    void poll_host_sensors(int64_t now_ns);
+    /// The model's controls for the host's readings, by their symbols.
+    void find_host_sensor_controls();
+    void publish_cpu_temperature();
+    void publish_cpu_usage();
+    /// CPU @p cpu's usage since the reading before, from its times @p now, when it has a control.
+    void publish_cpu_usage_of(size_t cpu, std::optional<CpuTimes> const& now);
     /// The saved control values back in force (keep_control_value), each as a SET_CONTROL of it.
     void restore_control_values();
     void restore_control_value(SavedControlValue const& saved);
@@ -1293,6 +1326,17 @@ class AvbEntityKit
     TalkerGateFn on_talker_gate_changed_{};
     /// The end of the counters' observation interval (end_cycle), unset before the first.
     std::optional<int64_t> next_counters_fold_ns_{};
+    /// The host's own readings (avb_entity_host_sensors.hpp): the read-only CONTROLs of the model that
+    /// show them, found at the first poll, and the CPU times of the reading before.
+    struct HostSensorControls
+    {
+        std::optional<uint16_t> cpu_temperature{};
+        std::array<std::optional<uint16_t>, MAX_SENSED_CPUS> cpu_usage{};
+        CpuTimesByNumber cpu_times{};
+    };
+    HostSensorControls host_sensors_{};
+    /// When the host's sensors are read next (end_cycle), unset before the first reading.
+    std::optional<int64_t> next_host_sensor_poll_ns_{};
     /// The intervals ended since the descriptors were last notified (fold_stream_counters).
     unsigned counters_folds_{0};
     /// The stream inputs and outputs whose counters changed since they were last notified.

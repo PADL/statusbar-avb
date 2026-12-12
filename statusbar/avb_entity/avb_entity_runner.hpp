@@ -135,6 +135,31 @@ inline void add_identity_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOC
     });
 }
 
+/// Where the host's own readings come from (avb_entity_host_sensors.hpp).
+inline void add_sensor_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
+{
+    specs.add<std::string>(
+        "sensors.cpu_temperature",
+        "The file the CPU temperature control reads (symbol cpu_temperature_k, a read-only TEMPERATURE control in "
+        "kelvin): a thermal zone's temp file, in thousandths of a degree Celsius. A model with no such control reads "
+        "nothing; a host with no such file leaves the control at its model's value",
+        entity.sensors_cpu_temperature,
+        [&entity](auto v) { entity.sensors_cpu_temperature = std::string{v}; });
+    specs.add<std::string>(
+        "sensors.cpu_times",
+        "The file the CPU usage controls read (symbols cpu_<n>_usage_percent, read-only, CPU n - 1): the per-CPU time "
+        "counters in the form of /proc/stat. Each control shows the share of the time since the last reading that "
+        "its CPU was not idle",
+        entity.sensors_cpu_times,
+        [&entity](auto v) { entity.sensors_cpu_times = std::string{v}; });
+    specs.add<uint32_t>(
+        "sensors.period_ms",
+        "Milliseconds between two readings of the host's sensors (default 1000). A reading that changed is told to "
+        "the registered controllers",
+        entity.sensors_period_ms,
+        [&entity](auto v) { entity.sensors_period_ms = v; });
+}
+
 /// The ATDECC wire version and profile.
 inline void add_atdecc_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
 {
@@ -450,6 +475,7 @@ inline void add_profile_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCo
     add_atdecc_arg_specs(specs, entity);
     add_milan_arg_specs(specs, entity);
     add_gptp_arg_specs(specs, entity);
+    add_sensor_arg_specs(specs, entity);
 }
 
 /// The network, SRP and stream options together.

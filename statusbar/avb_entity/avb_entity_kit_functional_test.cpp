@@ -217,6 +217,9 @@ auto make_config(uint16_t const vlan_id, std::string_view const profile, bool co
     // The fixture's interface has no MAAP socket: a test of MAAP says "maap" and opens its
     // port with set_port_opener(); the rest are not about addresses.
     config.stream_address_mode = "static";
+    // No sensor of the host the test runs on is read: a test of the readings names files of its own.
+    config.sensors_cpu_temperature.clear();
+    config.sensors_cpu_times.clear();
     return config;
 }
 
@@ -4599,10 +4602,13 @@ TEST(avb_entity_kit_clock_source, a_saved_source_the_entity_names_is_restored_an
 
 namespace {
 
-/// CONTROL 1 and CONTROL 2 of examples/audio-tones-aaf.json: tone 1's frequency (20 to 20000 Hz, 1000 in the
-/// model) and its gain, each one LINEAR_FLOAT value.
-constexpr uint16_t TONE_FREQUENCY = 1;
-constexpr uint16_t TONE_GAIN = 2;
+/// CONTROL 6 and CONTROL 7 of examples/audio-tones-aaf.json: tone 1's frequency (20 to 20000 Hz, 1000 in the
+/// model) and its gain, each one LINEAR_FLOAT value. CONTROL 1 is the CPU's temperature and CONTROL 2 the
+/// usage of CPU 1, each one read-only LINEAR_FLOAT value.
+constexpr uint16_t TONE_FREQUENCY = 6;
+constexpr uint16_t TONE_GAIN = 7;
+constexpr uint16_t CPU_TEMPERATURE = 1;
+constexpr uint16_t CPU_1_USAGE = 2;
 constexpr std::string_view TONE_FREQUENCY_SYMBOL{"tone_1_frequency_hz"};
 
 auto tones_config(std::string state_dir) -> AvbEntityAudioIOConfig
@@ -4707,9 +4713,9 @@ struct KeepingKit
 constexpr int64_t CONTROL_TEST_NS = 5'000'000'000;
 constexpr int64_t CONTROL_TEST_MS = 1'000'000;
 constexpr int64_t CONTROL_TEST_SECOND = 1'000'000'000;
-constexpr std::string_view SAVED_440{"statusbar-control-values v1\ncontrol 1 43dc0000\n"};
-constexpr std::string_view SAVED_442{"statusbar-control-values v1\ncontrol 1 43dd0000\n"};
-constexpr std::string_view SAVED_443{"statusbar-control-values v1\ncontrol 1 43dd8000\n"};
+constexpr std::string_view SAVED_440{"statusbar-control-values v1\ncontrol 6 43dc0000\n"};
+constexpr std::string_view SAVED_442{"statusbar-control-values v1\ncontrol 6 43dd0000\n"};
+constexpr std::string_view SAVED_443{"statusbar-control-values v1\ncontrol 6 43dd8000\n"};
 
 }  // namespace
 
@@ -4800,7 +4806,7 @@ TEST(avb_entity_kit_control_values, a_saved_value_is_put_back_only_where_the_ent
 {
     ControlValuesDir const dir;
     // 5 Hz, below the control's range, for the kept control; -6 dBFS for one nobody keeps.
-    dir.save("statusbar-control-values v1\ncontrol 1 40a00000\ncontrol 2 c0c00000\n");
+    dir.save("statusbar-control-values v1\ncontrol 6 40a00000\ncontrol 7 c0c00000\n");
     {
         KeepingKit keeping{dir.state.string()};
         EXPECT_TRUE(keeping.kit.start(CLOCK_TEST_START));
@@ -4810,7 +4816,7 @@ TEST(avb_entity_kit_control_values, a_saved_value_is_put_back_only_where_the_ent
         EXPECT_TRUE(keeping.kit.stop(CLOCK_TEST_START));
     }
     // A file that is not one: the model's values, and the kit starts.
-    dir.save("statusbar-control-values v1\ncontrol 1 zz\n");
+    dir.save("statusbar-control-values v1\ncontrol 6 zz\n");
     KeepingKit corrupt{dir.state.string()};
     EXPECT_TRUE(corrupt.kit.start(CLOCK_TEST_START));
     EXPECT_EQ(get_float_control(corrupt.kit, TONE_FREQUENCY), 1000.0F);
@@ -4828,6 +4834,353 @@ TEST(avb_entity_kit_control_values, with_no_state_directory_a_kept_control_is_se
     EXPECT_EQ(get_float_control(kit, TONE_FREQUENCY), 440.0F);
     EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
     EXPECT_TRUE(std::filesystem::is_empty(dir.state));
+}
+
+//
+// The host's own readings as read-only CONTROLs (avb_entity_host_sensors.hpp)
+//
+
+namespace {
+
+/// Files of this process's own that stand for the host's sensors, removed with the object.
+struct SensorFiles
+{
+    std::filesystem::path dir{
+        std::filesystem::temp_directory_path() / ("statusbar_host_sensors_test_" + std::to_string(::getpid()))};
+
+    SensorFiles()
+    {
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+    }
+    SensorFiles(SensorFiles const&) = delete;
+    auto operator=(SensorFiles const&) -> SensorFiles& = delete;
+    ~SensorFiles() { std::filesystem::remove_all(dir); }
+
+    void temperature(std::string_view const text) const { std::ofstream{dir / "temp", std::ios::binary} << text; }
+    void cpu_times(std::string_view const text) const { std::ofstream{dir / "stat", std::ios::binary} << text; }
+
+    /// The tones model, its sensors read from these files.
+    [[nodiscard]] auto config(std::string_view const profile = "classic") const -> AvbEntityAudioIOConfig
+    {
+        auto config = tones_config({});
+        config.atdecc_profile = std::string{profile};
+        config.sensors_cpu_temperature = (dir / "temp").string();
+        config.sensors_cpu_times = (dir / "stat").string();
+        return config;
+    }
+};
+
+/// A controller registered for a kit's notifications: the unsolicited control responses it is sent.
+struct ControlWatcher
+{
+    struct Notice
+    {
+        uint16_t command{0};
+        uint16_t control{0};
+        float value{0.0F};
+        auto operator==(Notice const&) const noexcept -> bool = default;
+    };
+    std::vector<Notice> notified{};
+
+    explicit ControlWatcher(KitUnderTest& kit)
+    {
+        auto& aem = kit->host().components().aem_handler;
+        aem.set_send_response([this](Eui48 const&, std::span<uint8_t const> const frame) {
+            take(frame);
+            return true;
+        });
+        atdecc::AemDu reg{};
+        reg.init_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, atdecc::AemDu::AEM_DATA_LENGTH);
+        reg.target_entity_id = tones_config({}).entity_id;
+        reg.controller_entity_id = OTHER_CONTROLLER_ID;
+        std::array<uint8_t, atdecc::AemDu::LENGTH> frame{};
+        span_store(frame, reg);
+        (void)aem.process_packet(Eui48{0x02, 0, 0, 0, 0, 0x99}, frame, reg.target_entity_id);
+    }
+
+    void take(std::span<uint8_t const> const frame)
+    {
+        atdecc::AemDu header{};
+        span_load(header, frame);
+        bool const of_a_control =
+            header.command_code() == atdecc::AEM_COMMAND_GET_CONTROL || header.command_code() == atdecc::AEM_COMMAND_SET_CONTROL;
+        auto const body = frame.subspan(atdecc::AemDu::LENGTH);
+        if (!header.is_unsolicited() || !of_a_control ||
+            body.size() != atdecc::aem::AemControlPayloadHeader::LENGTH + sizeof(float)) {
+            return;
+        }
+        atdecc::aem::AemControlPayloadHeader control{};
+        ieee::quadlet_t raw{};
+        span_load(control, body);
+        span_load(raw, body.subspan(atdecc::aem::AemControlPayloadHeader::LENGTH));
+        notified.push_back(
+            {.command = header.command_code(),
+             .control = control.descriptor_index.get(),
+             .value = std::bit_cast<float>(raw.get())});
+    }
+};
+
+/// 45.678 degrees Celsius as the kit shows it: in kelvin, to a tenth.
+constexpr float KELVIN_45_678 = 318.8F;
+constexpr float KELVIN_47_123 = 320.3F;
+
+/// The tones model's own value of its temperature control: what a host with no sensor shows.
+constexpr float MODEL_KELVIN = 323.15F;
+
+/// /proc/stat lines of four CPUs: @p busy and @p idle time of each, in that order.
+auto stat_of(std::array<std::array<uint64_t, 2>, 4> const& cpus) -> std::string
+{
+    std::string text{"cpu  0 0 0 0 0 0 0 0 0 0\n"};
+    for (size_t cpu = 0; cpu < cpus.size(); ++cpu) {
+        text += "cpu" + std::to_string(cpu) + " " + std::to_string(cpus[cpu][0]) + " 0 0 " + std::to_string(cpus[cpu][1]) +
+            " 0 0 0 0 0 0\n";
+    }
+    return text + "intr 1 2 3\n";
+}
+
+}  // namespace
+
+// The CPU's temperature is a read-only TEMPERATURE control in kelvin (IEEE 1722.1-2021 7.3.5.13). The kit
+// reads the sensor once a second, and tells the registered controllers a reading that changed with an
+// unsolicited GET_CONTROL response (7.5.2: "If the object, such as a CONTROL, is read only then the GET
+// version of the response is sent").
+TEST(avb_entity_kit_host_sensors, the_cpu_temperature_is_read_each_second_and_told_when_it_changed)
+{
+    using Notice = ControlWatcher::Notice;
+    SensorFiles const files;
+    files.temperature("45678\n");
+    KitUnderTest kit{files.config()};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    ControlWatcher watcher{kit};
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), MODEL_KELVIN);  // nothing is read before the first cycle
+
+    kit->end_cycle(CONTROL_TEST_NS);
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), KELVIN_45_678);
+    EXPECT_EQ(watcher.notified.size(), size_t{1});
+    EXPECT_TRUE(watcher.notified.back() == (Notice{atdecc::AEM_COMMAND_GET_CONTROL, CPU_TEMPERATURE, KELVIN_45_678}));
+
+    // The sensor moves, and is not looked at until a second after the reading before.
+    files.temperature("47123\n");
+    kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_SECOND - 1);
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), KELVIN_45_678);
+    kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_SECOND);
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), KELVIN_47_123);
+    EXPECT_EQ(watcher.notified.size(), size_t{2});
+    EXPECT_TRUE(watcher.notified.back() == (Notice{atdecc::AEM_COMMAND_GET_CONTROL, CPU_TEMPERATURE, KELVIN_47_123}));
+
+    // A reading that is the one before is told to nobody, and neither is one that moved by less than a tenth.
+    kit->end_cycle(CONTROL_TEST_NS + (2 * CONTROL_TEST_SECOND));
+    files.temperature("47149\n");
+    kit->end_cycle(CONTROL_TEST_NS + (3 * CONTROL_TEST_SECOND));
+    EXPECT_EQ(watcher.notified.size(), size_t{2});
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_host_sensors, the_time_between_two_readings_is_the_configurations)
+{
+    SensorFiles const files;
+    files.temperature("45678\n");
+    auto config = files.config();
+    config.sensors_period_ms = 250;
+    KitUnderTest kit{std::move(config)};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    kit->end_cycle(CONTROL_TEST_NS);
+    files.temperature("47123\n");
+    kit->end_cycle(CONTROL_TEST_NS + (249 * CONTROL_TEST_MS));
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), KELVIN_45_678);
+    kit->end_cycle(CONTROL_TEST_NS + (250 * CONTROL_TEST_MS));
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), KELVIN_47_123);
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+// How busy each CPU is, a read-only control in percent for each: the share of the time since the reading
+// before that the CPU was not idle. The first reading has none before it, and shows nothing.
+TEST(avb_entity_kit_host_sensors, each_cpus_usage_is_its_busy_share_of_the_time_since_the_reading_before)
+{
+    using Notice = ControlWatcher::Notice;
+    SensorFiles const files;
+    files.cpu_times(stat_of({{{200, 800}, {0, 1000}, {500, 500}, {7, 7}}}));
+    KitUnderTest kit{files.config()};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    ControlWatcher watcher{kit};
+    kit->end_cycle(CONTROL_TEST_NS);
+    EXPECT_TRUE(watcher.notified.empty());
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE), 0.0F);
+
+    // A second on: CPU 1 was busy for 50 of 100, CPU 2 for none, CPU 3 for all, CPU 4 for 1 of 3,
+    // which is shown to a tenth.
+    files.cpu_times(stat_of({{{250, 850}, {0, 1100}, {600, 500}, {8, 9}}}));
+    kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_SECOND);
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE), 50.0F);
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE + 1), 0.0F);
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE + 2), 100.0F);
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE + 3), 33.3F);
+    // CPU 2's 0 is the value it had: three are told.
+    EXPECT_EQ(watcher.notified.size(), size_t{3});
+    EXPECT_TRUE(watcher.notified.front() == (Notice{atdecc::AEM_COMMAND_GET_CONTROL, CPU_1_USAGE, 50.0F}));
+
+    // The figure is of the last second alone: idle since, CPU 1 is at 0, whatever it did before.
+    files.cpu_times(stat_of({{{250, 950}, {100, 1100}, {600, 500}, {8, 9}}}));
+    kit->end_cycle(CONTROL_TEST_NS + (2 * CONTROL_TEST_SECOND));
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE), 0.0F);
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE + 1), 100.0F);
+    // No time passed on CPU 3 and CPU 4: they show the figure they had.
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE + 2), 100.0F);
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE + 3), 33.3F);
+    EXPECT_EQ(watcher.notified.size(), size_t{5});
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+// IEEE 1722.1-2021 Table 7-126, NOT_SUPPORTED: "trying to set the value of a read only control". The
+// response carries the value in force, and nobody is told of a change there was not.
+TEST(avb_entity_kit_host_sensors, a_reading_is_not_a_controllers_to_set)
+{
+    SensorFiles const files;
+    files.temperature("45678\n");
+    KitUnderTest kit{files.config()};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    kit->end_cycle(CONTROL_TEST_NS);
+    ControlWatcher watcher{kit};
+    EXPECT_EQ(set_float_control(kit, CPU_TEMPERATURE, 300.0F), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(set_float_control(kit, CPU_1_USAGE, 50.0F), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), KELVIN_45_678);
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE), 0.0F);
+    EXPECT_TRUE(watcher.notified.empty());
+    // A control a controller may set is set as before.
+    EXPECT_EQ(set_float_control(kit, TONE_FREQUENCY, 440.0F), atdecc::AEM_STATUS_SUCCESS);
+
+    // The refusal is of a controller's command. An entity still puts a value in a read-only control of
+    // its own as it puts one in any control, which a proxy that mirrors a device's meters relies on.
+    std::array<uint8_t, atdecc::aem::AemControlPayloadHeader::LENGTH + sizeof(float)> body{};
+    span_store(
+        std::span<uint8_t>{body},
+        atdecc::aem::AemControlPayloadHeader{
+            .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = CPU_TEMPERATURE});
+    span_store(
+        std::span<uint8_t>{body}.subspan(atdecc::aem::AemControlPayloadHeader::LENGTH),
+        ieee::quadlet_t{std::bit_cast<uint32_t>(273.15F)});
+    auto& aem = kit->host().components().aem_handler;
+    EXPECT_EQ(aem.apply_local_descriptor_value(atdecc::AEM_COMMAND_SET_CONTROL, body), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), 273.15F);
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+// IEEE 1722.1-2021 7.3.5.13: the current value "may be beyond the range specified by minimum and maximum
+// ... an ATDECC Controller interprets this as a signal that there is a problem with the temperature". So
+// a reading above the model's 358.15 K is shown, where a SET_CONTROL of it to a control would be refused.
+TEST(avb_entity_kit_host_sensors, a_reading_beyond_the_controls_range_is_shown)
+{
+    SensorFiles const files;
+    files.temperature("91000\n");
+    KitUnderTest kit{files.config()};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    ControlWatcher watcher{kit};
+    kit->end_cycle(CONTROL_TEST_NS);
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), 364.2F);
+    EXPECT_EQ(watcher.notified.size(), size_t{1});
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+// Milan v1.3 5.3.4.1 keeps a locked entity's state from being changed by other than the controller that
+// locked it. A reading is no such change: the entity goes on measuring, and telling, while it is locked.
+TEST(avb_entity_kit_host_sensors, a_locked_entity_goes_on_measuring)
+{
+    SensorFiles const files;
+    files.temperature("45678\n");
+    KitUnderTest kit{files.config("milan13")};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    ControlWatcher watcher{kit};
+    atdecc::AemDu lock{};
+    lock.init_command(atdecc::AEM_COMMAND_LOCK_ENTITY, atdecc::aem::AemLockEntityPayload::LENGTH);
+    lock.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemLockEntityPayload const asked{};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto& aem = kit->host().components().aem_handler;
+    EXPECT_EQ(aem.handle_command(lock, make_const_span(asked), out).status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(aem.is_locked());
+    // What the lock does hold back: a change the entity makes of its own.
+    EXPECT_EQ(aem.set_local_identify(true), atdecc::AEM_STATUS_ENTITY_LOCKED);
+
+    kit->end_cycle(CONTROL_TEST_NS);
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), KELVIN_45_678);
+    EXPECT_EQ(watcher.notified.size(), size_t{1});
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_host_sensors, a_host_without_the_sensor_leaves_the_control_at_its_models_value)
+{
+    SensorFiles const files;  // and no file in it
+    KitUnderTest kit{files.config()};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    ControlWatcher watcher{kit};
+    kit->end_cycle(CONTROL_TEST_NS);
+    kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_SECOND);
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), MODEL_KELVIN);
+    EXPECT_EQ(get_float_control(kit, CPU_1_USAGE), 0.0F);
+    EXPECT_TRUE(watcher.notified.empty());
+
+    // A file that holds no temperature is the same, and the sensor is read again when it has one.
+    files.temperature("warm\n");
+    kit->end_cycle(CONTROL_TEST_NS + (2 * CONTROL_TEST_SECOND));
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), MODEL_KELVIN);
+    files.temperature("45678\n");
+    kit->end_cycle(CONTROL_TEST_NS + (3 * CONTROL_TEST_SECOND));
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), KELVIN_45_678);
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+// The code is a menu and the model the selection. An entity publishes a reading of its own by the
+// control's symbol: taken for a read-only control of that size, and for nothing else.
+TEST(avb_entity_kit_host_sensors, an_entity_publishes_a_reading_by_its_controls_symbol)
+{
+    SensorFiles const files;
+    KitUnderTest kit{files.config()};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    ControlWatcher watcher{kit};
+    std::array<uint8_t, sizeof(float)> value{};
+    span_store(value, ieee::quadlet_t{std::bit_cast<uint32_t>(300.5F)});
+
+    EXPECT_TRUE(kit->publish_control_value(symbol_code("cpu_temperature_k"), value));
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), 300.5F);
+    EXPECT_EQ(watcher.notified.size(), size_t{1});
+    // The same value again is taken, and is no news.
+    EXPECT_TRUE(kit->publish_control_value(symbol_code("cpu_temperature_k"), value));
+    EXPECT_EQ(watcher.notified.size(), size_t{1});
+
+    // Not of the control's size; a control a controller sets; a symbol the model lacks; one that is no control.
+    EXPECT_FALSE(kit->publish_control_value(symbol_code("cpu_temperature_k"), std::span<uint8_t const>{value}.first(2)));
+    EXPECT_FALSE(kit->publish_control_value(symbol_code(TONE_FREQUENCY_SYMBOL), value));
+    EXPECT_FALSE(kit->publish_control_value(symbol_code("cpu_5_usage_percent"), value));
+    EXPECT_FALSE(kit->publish_control_value(symbol_code("aaf_static_in"), value));
+    EXPECT_EQ(get_float_control(kit, CPU_TEMPERATURE), 300.5F);
+    EXPECT_EQ(get_float_control(kit, TONE_FREQUENCY), 1000.0F);
+    EXPECT_EQ(watcher.notified.size(), size_t{1});
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+// A model with no control for a reading has nothing read and nothing told.
+TEST(avb_entity_kit_host_sensors, a_model_without_the_controls_reads_nothing)
+{
+    SensorFiles const files;
+    files.temperature("45678\n");
+    files.cpu_times(stat_of({{{200, 800}, {0, 1000}, {500, 500}, {7, 7}}}));
+    auto config = make_config(2, "classic");
+    config.sensors_cpu_temperature = (files.dir / "temp").string();
+    config.sensors_cpu_times = (files.dir / "stat").string();
+    KitUnderTest kit{std::move(config)};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    int sent = 0;
+    kit->host().components().aem_handler.set_send_response([&sent](Eui48 const&, std::span<uint8_t const>) {
+        ++sent;
+        return true;
+    });
+    kit->end_cycle(CONTROL_TEST_NS);
+    kit->end_cycle(CONTROL_TEST_NS + CONTROL_TEST_SECOND);
+    EXPECT_EQ(sent, 0);
+    std::array<uint8_t, sizeof(float)> const value{};
+    EXPECT_FALSE(kit->publish_control_value(symbol_code("cpu_temperature_k"), value));
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
 }
 
 //

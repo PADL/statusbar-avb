@@ -79,6 +79,9 @@ auto make_config_with_blob(std::vector<uint8_t> blob) -> AvbEntityAudioIOConfig
     config.descriptor_storage_blob = std::move(blob);
     // The interface's address is told, so creating the entity asks the system for nothing.
     config.interface_mac = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+    // No sensor of the host the test runs on is read: a test of the readings names files of its own.
+    config.sensors_cpu_temperature.clear();
+    config.sensors_cpu_times.clear();
     return config;
 }
 
@@ -909,19 +912,25 @@ auto is_silent(std::span<float const> const samples) -> bool
     return tone_amplitude(samples) < 1e-6;
 }
 
-/// CONTROL indexes in examples/audio-tones-aaf.json: IDENTIFY is 0, then tone n's frequency, gain and mute
-/// (n from 1).
+/// CONTROL indexes in examples/audio-tones-aaf.json. The configuration's own come first: IDENTIFY is 0,
+/// the CPU's temperature 1, and the usage of CPU 1 to 4 is 2 to 5. Then the audio unit's: tone n's
+/// frequency, gain and mute (n from 1), from CONTROL 6 on.
+constexpr uint16_t CPU_TEMPERATURE_CONTROL = 1;
+constexpr auto cpu_usage_control(uint16_t const n) -> uint16_t
+{
+    return static_cast<uint16_t>(1 + n);
+}
 constexpr auto frequency_control(uint16_t const n) -> uint16_t
 {
-    return static_cast<uint16_t>((3 * n) - 2);
+    return static_cast<uint16_t>((3 * n) + 3);
 }
 constexpr auto gain_control(uint16_t const n) -> uint16_t
 {
-    return static_cast<uint16_t>((3 * n) - 1);
+    return static_cast<uint16_t>((3 * n) + 4);
 }
 constexpr auto mute_control(uint16_t const n) -> uint16_t
 {
-    return static_cast<uint16_t>(3 * n);
+    return static_cast<uint16_t>((3 * n) + 5);
 }
 
 }  // namespace
@@ -969,9 +978,10 @@ TEST(audio_io_tones, the_tones_model_has_a_frequency_a_gain_and_a_mute_control_f
         EXPECT_TRUE(muted.has_value() && muted->current() == 0);
         EXPECT_TRUE(muted.has_value() && muted->unit == atdecc::aem::ControlUnits(0, atdecc::aem::UNIT_CODE_UNITLESS));
     }
-    // The IDENTIFY control and twenty-four more.
-    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 25).has_value());
-    EXPECT_TRUE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 24).has_value());
+    // The configuration's six controls, and the tones' twenty-four after them.
+    EXPECT_EQ(mute_control(MAX_TONE_CONTROLS), 29);
+    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 30).has_value());
+    EXPECT_TRUE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 29).has_value());
 
     auto result = AvbEntityAudioIO::create(make_config_with_blob(std::move(blob)));
     EXPECT_TRUE(result.has_value());
@@ -1021,7 +1031,11 @@ TEST(audio_io_tones, the_entity_keeps_the_value_of_each_tone_control_it_took_and
     auto tones = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_tones_aaf.bin")));
     EXPECT_TRUE(tones.has_value());
     EXPECT_FALSE((*tones)->keeps_control_value(0));
-    for (uint16_t control = 1; control <= mute_control(MAX_TONE_CONTROLS); ++control) {
+    // A reading is of the moment too: the CPU's temperature and usage are measured again, not remembered.
+    for (uint16_t control = CPU_TEMPERATURE_CONTROL; control <= cpu_usage_control(4); ++control) {
+        EXPECT_FALSE((*tones)->keeps_control_value(control));
+    }
+    for (uint16_t control = frequency_control(1); control <= mute_control(MAX_TONE_CONTROLS); ++control) {
         EXPECT_TRUE((*tones)->keeps_control_value(control));
     }
     EXPECT_FALSE((*tones)->keeps_control_value(mute_control(MAX_TONE_CONTROLS) + 1));

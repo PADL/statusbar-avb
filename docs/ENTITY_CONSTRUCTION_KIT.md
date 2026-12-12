@@ -888,6 +888,41 @@ was saved before is in `model-<the old ID>/` and can be copied back by
 hand where it still fits. An entity with a configured model ID keeps its
 state through such an edit.
 
+### Read-only controls and the host's readings
+
+A CONTROL whose control_value_type has the r bit set "may not be changed by
+an ATDECC Controller" (IEEE 1722.1-2021 7.3.5.1.1). A SET_CONTROL of one is
+answered NOT_SUPPORTED, the status Table 7-126 gives for "trying to set the
+value of a read only control", with the value in force in the response and no
+notification.
+
+Its value comes from the entity. `AvbEntityKit::publish_control_value(symbol,
+value)` makes a value the entity measured the control's current value:
+
+| What | How it goes |
+|---|---|
+| Which control | the read-only CONTROL the symbol names. A symbol the model lacks, or a control a controller may set, takes nothing |
+| The value | as a GET_CONTROL carries it. Checked for its size, and not against minimum and maximum: for a sensor a reading beyond them is the sign of a problem a controller looks for (7.3.5.13) |
+| Who is told | every registered controller, when the value differs from the one before: an unsolicited GET_CONTROL response, since 7.5.2 has it that "If the object, such as a CONTROL, is read only then the GET version of the response is sent" |
+| A locked entity | goes on measuring and telling. A reading is no change of the entity's state by its user (Milan v1.3 5.3.4.1) |
+| Across a restart | nothing is kept: a reading is measured again |
+
+The kit itself shows two readings of the host, for a model that has a control
+for them (`avb_entity_host_sensors.hpp`):
+
+| Symbol | Control | Read from | Option |
+|---|---|---|---|
+| `cpu_temperature_k` | TEMPERATURE (7.3.5.13), one LINEAR_FLOAT in kelvin | a thermal zone's `temp` file, in thousandths of a degree Celsius | `sensors.cpu_temperature`, default `/sys/class/thermal/thermal_zone0/temp` |
+| `cpu_<n>_usage_percent`, n from 1 to 16 | the vendor type `jdks::CONTROL_CPU_USAGE`, one LINEAR_FLOAT in percent | the `cpu<n - 1>` line of the kernel's per-CPU time counters | `sensors.cpu_times`, default `/proc/stat` |
+
+They are read in `end_cycle()`, on the reactor thread, each
+`sensors.period_ms` (1000 by default) of the time the kit is told: no timer
+and no clock of its own. A usage figure is the share of the time between two
+readings that the CPU was not idle, so the first reading shows none. Each
+reading is rounded to a tenth before it is shown, which keeps a sensor's noise
+from being told as news. A file that is not there, or holds no reading, leaves
+the control as it was; a model with none of the controls has nothing read.
+
 ### Control values across a restart
 
 A CONTROL's current value is the entity's state, and neither IEEE

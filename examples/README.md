@@ -36,7 +36,7 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 | `bridge.json` | 1 AM824 in + 1 out | `AvbEntityAm824IO` |
 | `dual.json` | 2 in (AM824, AAF) + 3 out (AM824, AAF, CRF) | `AvbEntityAudioIO` |
 | `audio-aaf.json` | 2 in (AAF, CRF) + 2 out (AAF, CRF), 96 kHz: `dual.json` with no AM824 stream, one stream port each way, clock sources Internal and the CRF input. The model the Milan tests ran on | `AvbEntityAudioIO`, run with `--descriptor-storage` naming `entity_audio_aaf.bin`: the `audio-aaf` kind of `statusbar-avb-entity` |
-| `audio-tones-aaf.json` | 3 in (AAF, AAF, CRF) + 2 out (AAF, CRF): `audio-aaf.json` with a frequency, a gain and a mute CONTROL for each of the eight tones of its AAF output, a second AAF input whose stream port has static mappings (both below), and its own model name | `AvbEntityAudioIO` with `entity_audio_tones_aaf.bin`: the `audio-tones-aaf` kind |
+| `audio-tones-aaf.json` | 3 in (AAF, AAF, CRF) + 2 out (AAF, CRF): `audio-aaf.json` with a frequency, a gain and a mute CONTROL for each of the eight tones of its AAF output, read-only CONTROLs for the CPU's temperature and the usage of four CPUs, a second AAF input whose stream port has static mappings (both below), and its own model name | `AvbEntityAudioIO` with `entity_audio_tones_aaf.bin`: the `audio-tones-aaf` kind |
 | `tone.json` | talker, 3 out (AM824, AAF, CRF) + a CRF clock input | `AvbEntityToneGenerator` (All) |
 | `tone-aaf.json` | talker, 1 out (AAF) + a CRF clock input | ToneGenerator (AafOnly) |
 | `tone-aaf-crf.json` | talker, 2 out (AAF, CRF) + a CRF clock input | ToneGenerator (AafCrf) |
@@ -75,17 +75,48 @@ own clusters, both can be connected at once, and each is received on its
 own. The model does not say that only one of them is meant to be used at a
 time. AEM has no way to say that of two stream inputs of one configuration.
 
+## Host readings
+
+`audio-tones-aaf.json` gives the configuration five read-only CONTROL
+descriptors after IDENTIFY, which show what the host says of itself:
+
+| CONTROL | Name | Symbol | Control type | Value | Range | Default |
+|---------|------|--------|--------------|-------|-------|---------|
+| 1 | `CPU Temperature` | `cpu_temperature_k` | TEMPERATURE (IEEE 1722.1-2021 7.3.5.13) | one LINEAR_FLOAT, kelvin | 273.15 to 358.15 (0 to 85 degrees Celsius), step 0.1 | 323.15 |
+| 1 + *n* | `CPU n Usage` | `cpu_<n>_usage_percent` | `70-B3-D5-ED-C0-00-00-02`, the vendor type `JDKS_CPU_USAGE` (`statusbar/atdecc/atdecc_jdks.hpp`) | one LINEAR_FLOAT, percent | 0 to 100, step 0.1 | 0 |
+
+The entity kit reads the sensors once a second
+(`statusbar/avb_entity/avb_entity_host_sensors.hpp`): the temperature from a
+thermal zone's file and each CPU's times from `/proc/stat`, CPU *n* of the
+model being the kernel's `cpu<n - 1>`. A usage figure is the share of the time
+since the reading before that the CPU was not idle. Each reading is shown to a
+tenth, and a reading that changed is told to the registered controllers with
+an unsolicited GET_CONTROL response, the form 7.5.2 gives for a read-only
+object. A SET_CONTROL of one of them is answered NOT_SUPPORTED.
+
+The temperature may be shown beyond the control's range: 7.3.5.13 has a
+controller take that as the sign of a problem. The range here ends at 85
+degrees Celsius, where a Raspberry Pi 5 throttles its CPU. A host with no such
+sensor leaves the control at the model's value. The files and the time between
+readings are the options `sensors.cpu_temperature`, `sensors.cpu_times` and
+`sensors.period_ms`.
+
+Any model may have these controls: the kit shows a reading for each of the
+symbols a model has, `cpu_1_usage_percent` to `cpu_16_usage_percent` among
+them, and reads nothing for a model that has none.
+
 ## Tone controls
 
-`audio-tones-aaf.json` gives the AUDIO_UNIT twenty-four CONTROL descriptors
-after the IDENTIFY control, three for each tone the entity plays on its output,
+`audio-tones-aaf.json` gives the AUDIO_UNIT twenty-four CONTROL descriptors,
+CONTROL 6 to 29 after the configuration's own six (IDENTIFY and the host
+readings below), three for each tone the entity plays on its output,
 tone *n* (1 to 8) being channel *n* of the AAF stream output:
 
 | CONTROL | Name | Symbol | Control type | Value | Range | Default |
 |---------|------|--------|--------------|-------|-------|---------|
-| 3*n* - 2 | `Tone n Frequency` | `tone_<n>_frequency_hz` | FREQUENCY (IEEE 1722.1-2021 7.3.5.66) | one LINEAR_FLOAT, hertz | 20 to 20000, step 1 | 999 + *n*: 1000 for tone 1 up to 1007 for tone 8 |
-| 3*n* - 1 | `Tone n Gain` | `tone_<n>_gain_dbfs` | GAIN (7.3.5.5) | one LINEAR_FLOAT, dBFS, the tone's peak level | -100 to 0, step 0.1 | -20 |
-| 3*n* | `Tone n Mute` | `tone_<n>_mute` | MUTE (7.3.5.3) | one LINEAR_UINT8, no unit | 0 (unmuted) or 255 (muted) | 0 |
+| 3*n* + 3 | `Tone n Frequency` | `tone_<n>_frequency_hz` | FREQUENCY (IEEE 1722.1-2021 7.3.5.66) | one LINEAR_FLOAT, hertz | 20 to 20000, step 1 | 999 + *n*: 1000 for tone 1 up to 1007 for tone 8 |
+| 3*n* + 4 | `Tone n Gain` | `tone_<n>_gain_dbfs` | GAIN (7.3.5.5) | one LINEAR_FLOAT, dBFS, the tone's peak level | -100 to 0, step 0.1 | -20 |
+| 3*n* + 5 | `Tone n Mute` | `tone_<n>_mute` | MUTE (7.3.5.3) | one LINEAR_UINT8, no unit | 0 (unmuted) or 255 (muted) | 0 |
 
 `AvbEntityAudioIO` binds the three symbols of each of its first eight tones
 (`statusbar/avb_entity/avb_entity_tone_controls.hpp`). A tone that has a

@@ -1170,6 +1170,104 @@ void AvbEntityKit::restore_control_value(SavedControlValue const& saved)
     }
 }
 
+auto AvbEntityKit::control_of_symbol(uint32_t const symbol_code) const -> std::optional<uint16_t>
+{
+    auto const entry = host_.descriptor_for_symbol(symbol_code);
+    bool const a_control = entry.has_value() && entry->descriptor_type == atdecc::aem::DESCRIPTOR_CONTROL;
+    return a_control ? std::optional<uint16_t>{entry->descriptor_index.get()} : std::nullopt;
+}
+
+auto AvbEntityKit::publish_control_value(uint32_t const symbol_code, std::span<uint8_t const> const value) -> bool
+{
+    auto const control = control_of_symbol(symbol_code);
+    return control.has_value() && publish_measured(*control, value);
+}
+
+auto AvbEntityKit::publish_measured(uint16_t const control_index, std::span<uint8_t const> const value) -> bool
+{
+    using Measured = nanoavb::DescriptorStorageHandler::Measured;
+    auto const measured = storage_handler_.set_measured_control_values(control_index, value);
+    if (measured == Measured::changed) {
+        tell_measured_control(control_index, value);
+    }
+    return measured != Measured::refused;
+}
+
+void AvbEntityKit::tell_measured_control(uint16_t const control_index, std::span<uint8_t const> const value)
+{
+    // IEEE 1722.1-2021 7.5.2: "If the object, such as a CONTROL, is read only then the GET version of
+    // the response is sent." The body is a GET_CONTROL response's: the control, then its values.
+    atdecc::aem::AemControlPayloadHeader const header{
+        .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = control_index};
+    sg14::inplace_vector<uint8_t, atdecc::aem::AemControlPayloadHeader::LENGTH + MAX_SAVED_CONTROL_VALUE_OCTETS> body(
+        atdecc::aem::AemControlPayloadHeader::LENGTH);
+    span_store(std::span<uint8_t>{body.data(), body.size()}, header);
+    std::ranges::copy(value.first(std::min(value.size(), MAX_SAVED_CONTROL_VALUE_OCTETS)), std::back_inserter(body));
+    host_.components().aem_handler.emit_unsolicited(
+        atdecc::AEM_COMMAND_GET_CONTROL, std::span<uint8_t const>{body.data(), body.size()});
+}
+
+void AvbEntityKit::publish_reading(uint16_t const control_index, float const value)
+{
+    std::array<uint8_t, sizeof(float)> octets{};
+    span_store(octets, atdecc::quadlet_t{std::bit_cast<uint32_t>(value)});
+    (void)publish_measured(control_index, octets);
+}
+
+void AvbEntityKit::poll_host_sensors(int64_t const now_ns)
+{
+    if (next_host_sensor_poll_ns_.has_value() && now_ns < *next_host_sensor_poll_ns_) {
+        return;
+    }
+    if (!next_host_sensor_poll_ns_.has_value()) {
+        find_host_sensor_controls();
+    }
+    next_host_sensor_poll_ns_ = now_ns + (int64_t{config_.sensors_period_ms} * 1'000'000);
+    publish_cpu_temperature();
+    publish_cpu_usage();
+}
+
+void AvbEntityKit::find_host_sensor_controls()
+{
+    host_sensors_.cpu_temperature = control_of_symbol(symbol_code(CPU_TEMPERATURE_SYMBOL));
+    for (size_t cpu = 0; cpu < host_sensors_.cpu_usage.size(); ++cpu) {
+        host_sensors_.cpu_usage[cpu] = control_of_symbol(symbol_code(cpu_usage_symbol(cpu)));
+    }
+}
+
+void AvbEntityKit::publish_cpu_temperature()
+{
+    // The file is read for a model that has the control, and for no other.
+    auto const kelvin =
+        host_sensors_.cpu_temperature.has_value() ? read_temperature_kelvin(config_.sensors_cpu_temperature) : std::nullopt;
+    if (kelvin.has_value()) {
+        publish_reading(*host_sensors_.cpu_temperature, to_a_tenth(*kelvin));
+    }
+}
+
+void AvbEntityKit::publish_cpu_usage()
+{
+    if (std::ranges::none_of(host_sensors_.cpu_usage, [](auto const& control) { return control.has_value(); })) {
+        return;
+    }
+    auto const now = read_cpu_times(config_.sensors_cpu_times);
+    for (size_t cpu = 0; cpu < now.size(); ++cpu) {
+        publish_cpu_usage_of(cpu, now[cpu]);
+    }
+    host_sensors_.cpu_times = now;
+}
+
+void AvbEntityKit::publish_cpu_usage_of(size_t const cpu, std::optional<CpuTimes> const& now)
+{
+    // The first reading of a CPU has none before it to measure from: its usage is told from the second on.
+    auto const& before = host_sensors_.cpu_times[cpu];
+    bool const measurable = host_sensors_.cpu_usage[cpu].has_value() && before.has_value() && now.has_value();
+    auto const usage = measurable ? cpu_usage_percent(*before, *now) : std::nullopt;
+    if (usage.has_value()) {
+        publish_reading(*host_sensors_.cpu_usage[cpu], to_a_tenth(*usage));
+    }
+}
+
 void AvbEntityKit::on_control_symbol(uint32_t const symbol_code, ControlChangedFn fn)
 {
     ControlBinding binding{};
@@ -3143,7 +3241,13 @@ void AvbEntityKit::end_cycle(int64_t const now_ns)
     on_admission_timer(raw_at(now_ns));
     tell_changed_stream_info();
     save_talker_advertises(now_ns);
+    follow_controls(now_ns);
+}
+
+void AvbEntityKit::follow_controls(int64_t const now_ns)
+{
     save_control_values_if_due(now_ns);
+    poll_host_sensors(now_ns);
 }
 
 void AvbEntityKit::follow_media_clock(int64_t const now_ns)

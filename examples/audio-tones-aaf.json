@@ -735,6 +735,86 @@
               }
             ],
             "symbol": "identify"
+          },
+          {
+            "name": "CPU Temperature",
+            "control_type": "TEMPERATURE",
+            "value_type": "LINEAR_FLOAT",
+            "read_only": true,
+            "values": [
+              {
+                "min": 273.15,
+                "max": 358.15,
+                "step": 0.1,
+                "default": 323.15,
+                "unit": "TEMPERATURE_KELVIN"
+              }
+            ],
+            "symbol": "cpu_temperature_k"
+          },
+          {
+            "name": "CPU 1 Usage",
+            "control_type": "0x70B3D5EDC0000002",
+            "value_type": "LINEAR_FLOAT",
+            "read_only": true,
+            "values": [
+              {
+                "min": 0.0,
+                "max": 100.0,
+                "step": 0.1,
+                "default": 0.0,
+                "unit": "PERCENT"
+              }
+            ],
+            "symbol": "cpu_1_usage_percent"
+          },
+          {
+            "name": "CPU 2 Usage",
+            "control_type": "0x70B3D5EDC0000002",
+            "value_type": "LINEAR_FLOAT",
+            "read_only": true,
+            "values": [
+              {
+                "min": 0.0,
+                "max": 100.0,
+                "step": 0.1,
+                "default": 0.0,
+                "unit": "PERCENT"
+              }
+            ],
+            "symbol": "cpu_2_usage_percent"
+          },
+          {
+            "name": "CPU 3 Usage",
+            "control_type": "0x70B3D5EDC0000002",
+            "value_type": "LINEAR_FLOAT",
+            "read_only": true,
+            "values": [
+              {
+                "min": 0.0,
+                "max": 100.0,
+                "step": 0.1,
+                "default": 0.0,
+                "unit": "PERCENT"
+              }
+            ],
+            "symbol": "cpu_3_usage_percent"
+          },
+          {
+            "name": "CPU 4 Usage",
+            "control_type": "0x70B3D5EDC0000002",
+            "value_type": "LINEAR_FLOAT",
+            "read_only": true,
+            "values": [
+              {
+                "min": 0.0,
+                "max": 100.0,
+                "step": 0.1,
+                "default": 0.0,
+                "unit": "PERCENT"
+              }
+            ],
+            "symbol": "cpu_4_usage_percent"
           }
         ],
         "avb_interfaces": [

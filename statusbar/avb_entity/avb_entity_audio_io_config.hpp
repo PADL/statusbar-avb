@@ -247,6 +247,20 @@ struct AvbEntityAudioIOConfig
     /// when it is back at 0 the LED goes back to what it did. Empty: no LED, and a line in the log.
     std::string identify_led{};
 
+    /// Where the host's own readings come from, for a model with a CONTROL that shows one
+    /// (avb_entity_host_sensors.hpp). A model with no such control has nothing read.
+    ///
+    /// The CPU's temperature, symbol `cpu_temperature_k`: a thermal zone's `temp` file, which holds
+    /// thousandths of a degree Celsius. This one is the CPU's on a Raspberry Pi. A host with no such
+    /// file leaves the control at the value its model authors.
+    std::string sensors_cpu_temperature{"/sys/class/thermal/thermal_zone0/temp"};
+    /// How busy each CPU is, symbols `cpu_<n>_usage_percent` for CPU n - 1: the kernel's per-CPU
+    /// time counters, in the form of /proc/stat.
+    std::string sensors_cpu_times{"/proc/stat"};
+    /// The time between two readings, in milliseconds. A usage figure covers the time since the
+    /// reading before it.
+    uint32_t sensors_period_ms{1000};
+
     /// Grant an ACQUIRE_ENTITY and shut no other controller out with it
     /// (AemCommandHandler::AcquireMode::shared): the acquirer is answered
     /// SUCCESS and stays the owner the entity reports, and every other

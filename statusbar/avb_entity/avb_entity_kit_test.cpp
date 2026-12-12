@@ -188,6 +188,9 @@ auto make_config(uint16_t const vlan_id, std::string_view const profile, bool co
     // The fixture's interface has no MAAP socket: a test of MAAP says "maap" and opens its
     // port with set_port_opener(); the rest are not about addresses.
     config.stream_address_mode = "static";
+    // No sensor of the host the test runs on is read: a test of the readings names files of its own.
+    config.sensors_cpu_temperature.clear();
+    config.sensors_cpu_times.clear();
     return config;
 }
 

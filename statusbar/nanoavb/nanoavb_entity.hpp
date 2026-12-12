@@ -1376,6 +1376,15 @@ class AemCommandHandler
     /// a stream that runs (set_stream_running).
     [[nodiscard]] auto names_running_stream(uint16_t command_type, std::span<uint8_t const> command_data) const -> bool;
 
+    /// NOT_SUPPORTED for a command that sets a value and names a read-only CONTROL of the configuration
+    /// in force (IEEE 1722.1-2021 Table 7-126), else nullopt. A controller's command alone comes this way.
+    [[nodiscard]] auto read_only_refusal(std::span<uint8_t const> command_data) const -> std::optional<uint8_t>;
+    /// The CONTROL descriptor of the configuration in force that the command body @p command_data
+    /// names in its first four octets; nullopt when it names none, or something that is no CONTROL.
+    [[nodiscard]] auto named_control(std::span<uint8_t const> command_data) const -> std::optional<std::span<uint8_t const>>;
+    /// Whether the CONTROL descriptor @p control has the r bit of its control_value_type set.
+    [[nodiscard]] static auto control_is_read_only(std::span<uint8_t const> control) noexcept -> bool;
+
     /// What a value SET is answered without its hook running: IN_PROGRESS
     /// again for the retransmit of a deferred command, NO_RESOURCES when no
     /// pending slot is left for it, STREAM_IS_RUNNING for a stream that runs,
