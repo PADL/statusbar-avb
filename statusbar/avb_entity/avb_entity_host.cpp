@@ -266,7 +266,7 @@ void AvbEntityHost::withdraw_from_the_network(TimePoint const now)
     for (uint16_t i = 0; i < run_count_; ++i) {
         components_.msrp(i).withdraw_all(now);
         components_.mvrp(i).withdraw_all(now);
-        (void)components_.adp(i).stop(now);
+        components_.adp(i).stop(now);
         run(i).supervisor.handle_event(run(i).supervisor_ctx, nanoavb::supervisor_sm::Def::Event::LinkDown, now);
     }
 }

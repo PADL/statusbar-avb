@@ -157,10 +157,11 @@ class NanoAvbAdpAdvertiser
     /// @return Success or error if already advertising
     [[nodiscard]] auto start(TimePoint now) -> Status;
 
-    /// Stop advertising (send Entity Departing and stop)
+    /// Stop advertising (send Entity Departing and stop). An advertiser that
+    /// is stopped already is left as it is: there is nothing the call can
+    /// fail on.
     /// @param now Current time
-    /// @return Success or error if not advertising
-    [[nodiscard]] auto stop(TimePoint now) -> Status;
+    void stop(TimePoint now);
 
     /// The link went down: advertising pauses until the next start(), and
     /// nothing is sent. Milan v1.3 5.6.3.5.6 and 5.6.3.5.10: LINK_DOWN stops

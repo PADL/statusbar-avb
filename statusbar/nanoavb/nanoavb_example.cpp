@@ -889,7 +889,7 @@ void shut_down(
     // state machine of shutdown (simulated link down)
     auto stop_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
     if (components.adp_advertiser.state() != statusbar::nanoavb::AdpAdvertiserState::Stopped) {
-        (void)components.adp_advertiser.stop(stop_time);
+        components.adp_advertiser.stop(stop_time);
         std::print("ADP: Sent Entity Departing\n");
     }
     supervised.on_link_down(stop_time);
