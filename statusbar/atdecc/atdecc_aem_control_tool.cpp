@@ -7,6 +7,11 @@
 // control_value_type and number_of_values, so values are encoded/decoded in
 // the control's own linear/array element format — no per-control flags.
 //
+// A value is shown and taken in its unit: the number on the wire multiplied
+// by the power of ten its units carry (IEEE 1722.1 Clause 7.3.3), so an
+// INT16 of 3426 in tenths of a kelvin is 342.6, and --set=342.6 sends 3426.
+// --raw shows and takes the numbers as they are on the wire.
+//
 //   statusbar-aem-control --interface=eth0 \
 //     --target-entity-id=70:b3:d5:ed:c2:00:c8:f0 --descriptor-index=1
 //   statusbar-aem-control --interface=eth0 \
@@ -31,14 +36,17 @@
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <print>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -58,6 +66,7 @@ struct Config
     Eui64 target_entity_id{};
     uint16_t descriptor_index{0};
     bool do_set{false};
+    bool raw{false};
     std::vector<double> set_values;
     int64_t timeout_ms{5000};
 };
@@ -121,9 +130,12 @@ struct Config
 
 void encode_element(uint16_t value_type, double value, std::vector<uint8_t>& out)
 {
+    // A whole-number element takes the nearest whole number: 342.6 / 0.1 is
+    // a hair under 3426, and a cast alone would send 3425.
     auto store = [&]<typename T>() {
         std::array<uint8_t, sizeof(T)> b{};
-        statusbar::atdecc::aem::detail::encode_linear_field(static_cast<T>(value), b);
+        T const element = std::is_integral_v<T> ? static_cast<T>(std::llround(value)) : static_cast<T>(value);
+        statusbar::atdecc::aem::detail::encode_linear_field(element, b);
         out.insert(out.end(), b.begin(), b.end());
     };
     switch (value_type) {
@@ -268,43 +280,88 @@ class AemControlHandler : public net::Pollable
     /// READ_DESCRIPTOR response: 4-byte config/reserved echo + descriptor.
     void on_descriptor(std::span<uint8_t const> data)
     {
-        if (data.size() < 4 + DescriptorControl::LENGTH) {
-            std::print(stderr, "short CONTROL descriptor ({} bytes)\n", data.size());
+        if (!learn_control(data)) {
             finish(EXIT_FAILURE);
             return;
+        }
+        pending_payload_ = control_header();
+        if (config_.do_set && !append_set_values(pending_payload_)) {
+            finish(EXIT_FAILURE);
+            return;
+        }
+        pending_cmd_ = config_.do_set ? AEM_COMMAND_SET_CONTROL : AEM_COMMAND_GET_CONTROL;
+    }
+
+    /// What the CONTROL descriptor in @p data says of the control's values:
+    /// their type, how many, and the scale of each. False, with the reason
+    /// printed, for a descriptor cut short or a value type this tool does
+    /// not decode.
+    [[nodiscard]] auto learn_control(std::span<uint8_t const> data) -> bool
+    {
+        if (data.size() < 4 + DescriptorControl::LENGTH) {
+            std::print(stderr, "short CONTROL descriptor ({} bytes)\n", data.size());
+            return false;
         }
         DescriptorControl desc{};
         span_load_padded(desc, data.subspan(4));
-        auto const bits = unpack_control_value_type(static_cast<uint16_t>(desc.control_value_type.get()));
-        value_type_ = bits.value_type;
+        take_value_layout(desc);
+        learn_scales(desc, data.subspan(4));
+        return value_layout_supported();
+    }
+
+    void take_value_layout(DescriptorControl const& desc)
+    {
+        value_type_ = unpack_control_value_type(static_cast<uint16_t>(desc.control_value_type.get())).value_type;
         count_ = desc.number_of_values.get();
         element_size_ = control_value_element_size(value_type_);
         object_name_ = std::string{desc.object_name.as_string_view()};
-        if (element_size_ == 0 || count_ == 0) {
-            std::print(
-                stderr,
-                "CONTROL[{}] '{}' has unsupported value_type {} ({})\n",
-                config_.descriptor_index,
-                object_name_,
-                value_type_,
-                control_value_type_name(value_type_));
-            finish(EXIT_FAILURE);
-            return;
-        }
+    }
 
+    /// For each value, what its number on the wire is multiplied by to be in
+    /// its unit: ten to the power its units carry, read from @p descriptor,
+    /// the CONTROL descriptor's octets. 1 for a value with no units field,
+    /// and for every value with --raw.
+    void learn_scales(DescriptorControl const& desc, std::span<uint8_t const> descriptor)
+    {
+        auto const details = descriptor.subspan(std::min<size_t>(desc.values_offset.get(), descriptor.size()));
+        scales_.assign(count_, 1.0);
+        for (size_t i = 0; i < count_ && !config_.raw; ++i) {
+            auto const units = control_value_units(value_type_, details, i);
+            scales_[i] = units.has_value() ? units_scale(*units) : 1.0;
+        }
+    }
+
+    [[nodiscard]] auto value_layout_supported() const -> bool
+    {
+        if (element_size_ != 0 && count_ != 0) {
+            return true;
+        }
+        std::print(
+            stderr,
+            "CONTROL[{}] '{}' has unsupported value_type {} ({})\n",
+            config_.descriptor_index,
+            object_name_,
+            value_type_,
+            control_value_type_name(value_type_));
+        return false;
+    }
+
+    /// The start of a GET_CONTROL or SET_CONTROL body: the control it is of.
+    [[nodiscard]] auto control_header() const -> std::vector<uint8_t>
+    {
         AemControlPayloadHeader header{};
         header.descriptor_type = doublet_t{DESCRIPTOR_CONTROL};
         header.descriptor_index = doublet_t{config_.descriptor_index};
         std::vector<uint8_t> payload(AemControlPayloadHeader::LENGTH);
         span_store(std::span{payload.data(), AemControlPayloadHeader::LENGTH}, header);
+        return payload;
+    }
 
-        if (!config_.do_set) {
-            pending_payload_ = std::move(payload);
-            pending_cmd_ = AEM_COMMAND_GET_CONTROL;
-            return;
-        }
-
-        // SET: exactly N values, or one value fanned out to all N.
+    /// The values of --set after @p payload, each taken out of its unit's
+    /// scale: exactly N values, or one value fanned out to all N. False,
+    /// with the reason printed, for any other number of them.
+    [[nodiscard]] auto append_set_values(std::vector<uint8_t>& payload) const -> bool
+    {
         auto values = config_.set_values;
         if (values.size() == 1 && count_ > 1) {
             values.assign(count_, values[0]);
@@ -317,14 +374,12 @@ class AemControlHandler : public net::Pollable
                 object_name_,
                 count_,
                 config_.set_values.size());
-            finish(EXIT_FAILURE);
-            return;
+            return false;
         }
-        for (auto v : values) {
-            encode_element(value_type_, v, payload);
+        for (size_t i = 0; i < values.size(); ++i) {
+            encode_element(value_type_, values[i] / scales_[i], payload);
         }
-        pending_payload_ = std::move(payload);
-        pending_cmd_ = AEM_COMMAND_SET_CONTROL;
+        return true;
     }
 
     void print_values(uint16_t cmd, std::span<uint8_t const> data)
@@ -334,7 +389,8 @@ class AemControlHandler : public net::Pollable
         std::string line = std::format(
             "CONTROL[{}] '{}' ({} x {}): ", config_.descriptor_index, object_name_, count_, control_value_type_name(value_type_));
         for (size_t i = 0; i + element_size_ <= values.size() && i / element_size_ < count_; i += element_size_) {
-            std::format_to(std::back_inserter(line), "{}{:g}", i == 0 ? "" : " ", decode_element(value_type_, values.subspan(i)));
+            double const shown = decode_element(value_type_, values.subspan(i)) * scales_[i / element_size_];
+            std::format_to(std::back_inserter(line), "{}{:g}", i == 0 ? "" : " ", shown);
         }
         std::print("{}{}\n", cmd == AEM_COMMAND_SET_CONTROL ? "SET ok — " : "", line);
         finish(EXIT_SUCCESS);
@@ -358,6 +414,8 @@ class AemControlHandler : public net::Pollable
     uint16_t value_type_{0};
     uint16_t count_{0};
     size_t element_size_{0};
+    /// Each value's scale (learn_scales).
+    std::vector<double> scales_;
     std::string object_name_;
     int64_t start_ns_{0};
     uint16_t pending_cmd_{0};
@@ -366,9 +424,9 @@ class AemControlHandler : public net::Pollable
     bool done_{false};
 };
 
-auto build_arg_specs(Config& config, std::string& set_text) -> statusbar::args::ArgumentSpecs
+/// The options that say which control of which entity, and how long to wait.
+void add_target_specs(statusbar::args::ArgumentSpecs& specs, Config& config)
 {
-    statusbar::args::ArgumentSpecs specs;
     specs.add_device(
         "interface", "Network interface (e.g., en0, eth0)", "", [&](auto v) { config.interface_name = std::string{v}; });
     specs.add<Eui64>(
@@ -376,8 +434,21 @@ auto build_arg_specs(Config& config, std::string& set_text) -> statusbar::args::
     specs.add<int64_t>("descriptor-index", "CONTROL descriptor index (default 0)", 0, [&](auto v) {
         config.descriptor_index = static_cast<uint16_t>(v);
     });
-    specs.add<std::string>("set", "Set values, comma-separated (omit to GET)", "", [&](auto v) { set_text = std::string{v}; });
     specs.add<int64_t>("timeout-ms", "Overall deadline (default 5000)", 5000, [&](auto v) { config.timeout_ms = v; });
+}
+
+/// The options about the values: what to set, and in which scale they are shown and taken.
+void add_value_specs(statusbar::args::ArgumentSpecs& specs, Config& config, std::string& set_text)
+{
+    specs.add<std::string>("set", "Set values, comma-separated (omit to GET)", "", [&](auto v) { set_text = std::string{v}; });
+    specs.add_flag("raw", "Show and take the numbers as they are on the wire, not in their unit", [&](auto v) { config.raw = v; });
+}
+
+auto build_arg_specs(Config& config, std::string& set_text) -> statusbar::args::ArgumentSpecs
+{
+    statusbar::args::ArgumentSpecs specs;
+    add_target_specs(specs, config);
+    add_value_specs(specs, config, set_text);
     return specs;
 }
 
