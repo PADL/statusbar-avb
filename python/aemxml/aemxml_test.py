@@ -3172,6 +3172,97 @@ def _chain_control(name, **more):
     }
 
 
+def test_json_array_control():
+    """An ARRAY_* control is authored with 'array': the range, step, default
+    and unit its items share, and the items as 'count' (each at the default)
+    or 'current' (their values). number_of_values on the wire is the number
+    of items, the items' string reference is NO_STRING, and the control
+    survives blob -> json -> blob."""
+    import struct
+
+    from aemxml.control_values import ArrayValue, parse_value_details
+    from aemxml.flatten import flatten
+    from aemxml.json_reader import read_json
+    from aemxml.json_writer import write_json
+    from aemxml.unflatten import unflatten
+
+    def model(*controls):
+        return json.dumps(
+            {
+                "entity": {
+                    "vendor": "V",
+                    "model": "M",
+                    "name": "N",
+                    "configuration": {"name": "C", "controls": list(controls)},
+                }
+            }
+        )
+
+    shared = {"min": 0.0, "max": 100.0, "step": 0.5, "default": 12.5, "unit": "PERCENT"}
+    usage = {
+        "name": "Usage",
+        "control_type": "0x70B3D5EDC0000002",
+        "value_type": "ARRAY_FLOAT",
+        "read_only": True,
+        "array": {**shared, "count": 4},
+    }
+    levels = {
+        "name": "Levels",
+        "control_type": "GAIN",
+        "value_type": "ARRAY_INT16",
+        "array": {
+            "min": -60,
+            "max": 12,
+            "step": 1,
+            "unit": "LEVEL_DB",
+            "current": [-3, 0, 6],
+        },
+    }
+    descs, symbols = flatten(read_json(model(usage, levels)))
+    wire = {
+        d.descriptor_index: d.wire_bytes for d in descs if d.descriptor_type == 0x001A
+    }
+
+    # CONTROL: control_value_type @80, number_of_values @96, value_details @104.
+    assert struct.unpack_from(">H", wire[0], 80)[0] == 0x801D
+    assert struct.unpack_from(">H", wire[0], 96)[0] == 4
+    assert len(wire[0]) == 104 + (4 + 4) * 4 + 4
+    parsed = parse_value_details(0x001D, wire[0][104:], 4)
+    assert parsed == ArrayValue(0.0, 100.0, 0.5, 12.5, 0x02, 0xFFFF, [12.5] * 4)
+    assert struct.unpack_from(">H", wire[1], 80)[0] == 0x0017
+    assert struct.unpack_from(">H", wire[1], 96)[0] == 3
+    parsed = parse_value_details(0x0017, wire[1][104:], 3)
+    assert parsed == ArrayValue(-60, 12, 1, 0, 0xB0, 0xFFFF, [-3, 0, 6])
+
+    # Read back from the blob and written as JSON, the model compiles to the
+    # same two controls.
+    again, _ = flatten(read_json(write_json(unflatten(descs, symbols))))
+    for d in again:
+        if d.descriptor_type == 0x001A:
+            assert d.wire_bytes == wire[d.descriptor_index], d.descriptor_index
+
+    # What is refused: no item count, a count that is not the values', the
+    # form on another value type, and the form beside another one.
+    for bad, said in (
+        ({**usage, "array": shared}, "'count'"),
+        ({**usage, "array": {**shared, "count": 0}}, "'count'"),
+        (
+            {**usage, "array": {**shared, "count": 3, "current": [1.0, 2.0]}},
+            "'current' holds 2",
+        ),
+        ({**usage, "value_type": "LINEAR_FLOAT"}, "ARRAY_"),
+        ({**usage, "values": [shared]}, "one of them"),
+        ({**usage, "value_details": "0x00"}, "one of them"),
+    ):
+        try:
+            read_json(model(bad))
+        except ValueError as e:
+            assert said in str(e), (said, str(e))
+        else:
+            raise AssertionError(f"accepted: {bad}")
+    print("  [+] json array control: OK")
+
+
 def test_json_signal_sources_by_symbol():
     """A control, control block or cluster may name its signal source by the
     source's symbol, and a control block the end of its chain by the symbol
@@ -4458,6 +4549,7 @@ def main():
         test_json_stream_format_up_to,
         test_json_localized_dict,
         test_json_control_values,
+        test_json_array_control,
         test_json_signal_selector_and_control_grouping,
         test_json_signal_sources_by_symbol,
         test_json_signal_source_defaults_to_invalid,

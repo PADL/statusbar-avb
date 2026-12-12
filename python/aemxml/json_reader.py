@@ -51,12 +51,14 @@ from .model import (
 )
 from .control_values import (
     CONTROL_TYPE_NAMES,
+    ArrayValue,
     ControlValueType,
     LinearValue,
     SelectorValue,
     UnitsCode,
     Utf8Value,
     count_values,
+    is_array_type,
     is_linear_type,
     is_selector_type,
     linear_item_size,
@@ -449,14 +451,58 @@ def _parse_value_string_ref(
     return ((ref.offset & 0x1FFF) << 3) | (ref.index & 0x07)
 
 
+def _parse_array_values(c: dict, value_type: int, context: str) -> bytes:
+    """Encode an ARRAY_* control's value payload from its 'array' object:
+    one min/max/step/default/unit for every item, and the items themselves
+    as 'count' (each starts at the default) or 'current' (their values). The
+    items' string reference is NO_STRING; the control's description is where
+    a model says what each item is."""
+    array = c["array"]
+    if "values" in c or "value_details" in c:
+        raise ValueError(
+            f"{context}: give 'array', typed 'values' or raw 'value_details', "
+            f"one of them"
+        )
+    if not is_array_type(value_type):
+        raise ValueError(f"{context}: 'array' is for an ARRAY_* value_type")
+    default = array.get("default", 0)
+    current = array.get("current")
+    count = array.get("count", None if current is None else len(current))
+    if count is None or count < 1:
+        raise ValueError(
+            f"{context}.array: give 'count', the number of items, or "
+            f"'current', their values"
+        )
+    current = [default] * count if current is None else list(current)
+    if len(current) != count:
+        raise ValueError(
+            f"{context}.array: 'current' holds {len(current)} values and "
+            f"'count' says {count}"
+        )
+    return serialize_value_details(
+        value_type,
+        ArrayValue(
+            minimum=array.get("min", 0),
+            maximum=array.get("max", 0),
+            step=array.get("step", 0),
+            default_value=default,
+            unit=_parse_unit(array.get("unit", 0), f"{context}.array"),
+            current=current,
+        ),
+    )
+
+
 def _parse_control_values(
     c: dict, value_type: int, strings: _LocalizedStrings, context: str
 ) -> bytes:
     """Encode a control's value payload. The typed 'values' form covers the
     LINEAR_* types (list of {current/min/max/step/default/unit/string_ref}),
     the numeric SELECTOR_* types ({current/default/options/unit} — selector
-    wire items have no string_ref), and UTF8 (a plain string); anything else
-    is authored as raw hex bytes in 'value_details'."""
+    wire items have no string_ref), and UTF8 (a plain string); the 'array'
+    form covers the ARRAY_* types; anything else is authored as raw hex
+    bytes in 'value_details'."""
+    if "array" in c:
+        return _parse_array_values(c, value_type, context)
     values = c.get("values")
     if values is None:
         if "value_details" not in c:

@@ -623,6 +623,57 @@
       },
       "additionalProperties": false
     },
+    "array_value": {
+      "type": "object",
+      "description": "The value details of an ARRAY_* control: one minimum, maximum, step, default and unit for every item, then the items (IEEE 1722.1-2021 7.3.6.2.3, Table 7-124). The wire encoding and number_of_values, the number of items, are generated. The items' string reference is written NO_STRING: the control's localized_description is where a model says what each item is.",
+      "properties": {
+        "min": {
+          "type": "number",
+          "description": "The minimum any item may have."
+        },
+        "max": {
+          "type": "number",
+          "description": "The maximum any item may have."
+        },
+        "step": {
+          "type": "number",
+          "description": "Step size of every item."
+        },
+        "default": {
+          "type": "number",
+          "description": "The default of every item."
+        },
+        "unit": {
+          "$ref": "#/$defs/unit"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The number of items; each starts at the default. May be left out when 'current' is given."
+        },
+        "current": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 1,
+          "description": "The items' current values, in place of 'count' or of its length."
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "count"
+          ]
+        },
+        {
+          "required": [
+            "current"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
     "control": {
       "type": "object",
       "description": "Control descriptor (IEEE 1722.1 Clause 7.2.22).",
@@ -694,9 +745,13 @@
           ],
           "description": "Typed value payload for LINEAR_* (list of items), numeric SELECTOR_* (single item or list), or UTF8 (string) value types. The value_details bytes and number_of_values are generated. Mutually exclusive with value_details."
         },
+        "array": {
+          "$ref": "#/$defs/array_value",
+          "description": "Typed value payload for the ARRAY_* value types. Mutually exclusive with values and value_details."
+        },
         "value_details": {
           "$ref": "#/$defs/hex_string",
-          "description": "Raw hex bytes for the value payload — for value types the typed 'values' form does not cover. Mutually exclusive with values."
+          "description": "Raw hex bytes for the value payload — for value types the typed 'values' and 'array' forms do not cover. Mutually exclusive with them."
         },
         "signal": {
           "$ref": "#/$defs/symbol",

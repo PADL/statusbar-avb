@@ -17,10 +17,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from aemxml.control_values import (
     ControlValueType,
     LinearValue,
+    ArrayValue,
     SelectorValue,
     Utf8Value,
     VendorValue,
     UnknownValue,
+    parse_array_value,
+    serialize_array_value,
     parse_linear_values,
     serialize_linear_values,
     parse_selector_values,
@@ -261,6 +264,59 @@ def test_count_values():
     assert count_values(ControlValueType.LINEAR_UINT8, b"") == 0
 
 
+def test_array_wire_layout():
+    """Byte-exact layout (IEEE 1722.1-2021 7.3.6.2.3, Table 7-124): minimum,
+    maximum, step, default, unit, string, then each item's current value.
+    The descriptor's number_of_values is the item count, and the length is
+    (N + 4) * V + 4."""
+    value = ArrayValue(
+        minimum=1,
+        maximum=2,
+        step=3,
+        default_value=4,
+        unit=0x00B0,
+        string_ref=0xFFFF,
+        current=[5, 6, 7],
+    )
+    data = serialize_array_value(ControlValueType.ARRAY_UINT16, value)
+    assert data == bytes.fromhex("0001000200030004" + "00b0" + "ffff" + "000500060007")
+    assert len(data) == (3 + 4) * 2 + 4
+    assert count_values(ControlValueType.ARRAY_UINT16, data) == 3
+    # The r and u bits are no part of the type.
+    assert count_values(0x8000 | ControlValueType.ARRAY_UINT16, data) == 3
+    # An array of no items, and one cut short of its shared fields, count none.
+    assert count_values(ControlValueType.ARRAY_UINT16, data[:12]) == 0
+    assert count_values(ControlValueType.ARRAY_UINT16, data[:6]) == 0
+
+
+def test_array_float_roundtrip():
+    value = ArrayValue(
+        minimum=0.0,
+        maximum=100.0,
+        step=0.5,
+        default_value=25.0,
+        unit=0x02,
+        current=[25.0, 50.0, 12.5, 100.0],
+    )
+    data = serialize_value_details(ControlValueType.ARRAY_FLOAT, value)
+    assert len(data) == (4 + 4) * 4 + 4
+    parsed = parse_value_details(0x8000 | ControlValueType.ARRAY_FLOAT, data, 4)
+    assert parsed == value
+    assert parsed.string_ref == 0xFFFF  # NO_STRING unless a model says otherwise
+    # The items read are as many as the descriptor says, in their order.
+    assert parse_array_value(ControlValueType.ARRAY_FLOAT, data, 2).current == [
+        25.0,
+        50.0,
+    ]
+    # More items than the bytes hold is no array, and neither is another type.
+    assert parse_array_value(ControlValueType.ARRAY_FLOAT, data, 5) is None
+    assert parse_array_value(ControlValueType.LINEAR_FLOAT, data, 4) is None
+    assert isinstance(
+        parse_value_details(ControlValueType.ARRAY_FLOAT, data, 5), UnknownValue
+    )
+    assert serialize_array_value(ControlValueType.LINEAR_FLOAT, value) == b""
+
+
 def main():
     tests = [
         test_linear_int16_roundtrip,
@@ -276,6 +332,8 @@ def main():
         test_serialize_value_details_roundtrip,
         test_readonly_flag_stripped,
         test_count_values,
+        test_array_wire_layout,
+        test_array_float_roundtrip,
     ]
     passed = 0
     failed = 0

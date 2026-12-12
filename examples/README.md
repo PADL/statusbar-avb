@@ -416,7 +416,18 @@ name; `read_only: true` / `unsettable: true` set the R/U flag bits. The typed `v
 form covers LINEAR_* (list of `{current/min/max/step/default/unit/string_ref}` items),
 numeric SELECTOR_* (`{current/default/options/unit}`), and UTF8 (a plain string); each
 value item's `string_ref` accepts the dict form. `unit` takes a UnitsCode name
-(LEVEL_DB, PERCENT, …). Other value types are authored as raw hex in `value_details`.
+(LEVEL_DB, PERCENT, …). The ARRAY_* types are authored with `array` in place of `values`:
+
+```json
+{ "name": "Levels", "control_type": "GAIN", "value_type": "ARRAY_FLOAT",
+  "array": { "min": -60.0, "max": 12.0, "step": 0.5, "default": 0.0, "unit": "LEVEL_DB", "count": 8 } }
+```
+
+An array's items share one minimum, maximum, step, default and unit (IEEE 1722.1-2021
+7.3.6.2.3). `count` is the number of items, each starting at the default; `current` gives
+their values in place of it. The descriptor's number_of_values is the number of items, and
+the one string reference an array has for its items is written NO_STRING.
+Other value types are authored as raw hex in `value_details`.
 `block_latency`, `control_latency`, `control_domain`, and `reset_time` are plain
 integers. The schema completes and validates all of these names in the editor.
 

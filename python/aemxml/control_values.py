@@ -136,6 +136,19 @@ _LINEAR_TYPE_INFO: dict[int, tuple[str, int]] = {
     ControlValueType.LINEAR_DOUBLE: (">d", 8),
 }
 
+_ARRAY_TYPE_INFO: dict[int, tuple[str, int]] = {
+    ControlValueType.ARRAY_INT8: (">b", 1),
+    ControlValueType.ARRAY_UINT8: (">B", 1),
+    ControlValueType.ARRAY_INT16: (">h", 2),
+    ControlValueType.ARRAY_UINT16: (">H", 2),
+    ControlValueType.ARRAY_INT32: (">i", 4),
+    ControlValueType.ARRAY_UINT32: (">I", 4),
+    ControlValueType.ARRAY_INT64: (">q", 8),
+    ControlValueType.ARRAY_UINT64: (">Q", 8),
+    ControlValueType.ARRAY_FLOAT: (">f", 4),
+    ControlValueType.ARRAY_DOUBLE: (">d", 8),
+}
+
 _SELECTOR_TYPE_INFO: dict[int, tuple[str, int]] = {
     ControlValueType.SELECTOR_INT8: (">b", 1),
     ControlValueType.SELECTOR_UINT8: (">B", 1),
@@ -264,6 +277,22 @@ class SelectorValue:
 
 
 @dataclass
+class ArrayValue:
+    """An ARRAY control's value details: one minimum, maximum, step, default,
+    unit and string for every item, then each item's current value (IEEE
+    1722.1-2021 7.3.6.2.3, Table 7-124). The descriptor's number_of_values
+    is the number of items."""
+
+    minimum: int | float = 0
+    maximum: int | float = 0
+    step: int | float = 0
+    default_value: int | float = 0
+    unit: int = 0
+    string_ref: int = 0xFFFF
+    current: list[int | float] = field(default_factory=list)
+
+
+@dataclass
 class Utf8Value:
     """A UTF8 control value."""
 
@@ -385,6 +414,55 @@ def serialize_selector_values(
     return b"".join(parts)
 
 
+def parse_array_value(
+    control_value_type: int, data: bytes, number_of_values: int
+) -> ArrayValue | None:
+    """Parse an ARRAY control's value_details from wire bytes; None when the
+    type is not an ARRAY type or the bytes end before the last item."""
+    info = _ARRAY_TYPE_INFO.get(control_value_type)
+    if info is None:
+        return None
+    fmt, val_size = info
+    head = val_size * 4 + 4
+    if len(data) < head + number_of_values * val_size:
+        return None
+    minimum, maximum, step, default_value = (
+        struct.unpack_from(fmt, data, val_size * k)[0] for k in range(4)
+    )
+    unit, string_ref = struct.unpack_from(">HH", data, val_size * 4)
+    current = [
+        struct.unpack_from(fmt, data, head + val_size * k)[0]
+        for k in range(number_of_values)
+    ]
+    return ArrayValue(minimum, maximum, step, default_value, unit, string_ref, current)
+
+
+def serialize_array_value(control_value_type: int, value: ArrayValue) -> bytes:
+    """Serialize an ARRAY control's value_details to wire bytes."""
+    info = _ARRAY_TYPE_INFO.get(control_value_type)
+    if info is None:
+        return b""
+    fmt, _ = info
+    shared = (value.minimum, value.maximum, value.step, value.default_value)
+    parts = [struct.pack(fmt, v) for v in shared]
+    parts.append(struct.pack(">HH", value.unit, value.string_ref))
+    parts.extend(struct.pack(fmt, v) for v in value.current)
+    return b"".join(parts)
+
+
+def is_array_type(control_value_type: int) -> bool:
+    """True if the base type (flag bits masked) is an ARRAY_* value type."""
+    return (control_value_type & 0x3FFF) in _ARRAY_TYPE_INFO
+
+
+def array_head_size(control_value_type: int) -> int | None:
+    """Wire size of an ARRAY control's shared fields (minimum, maximum, step,
+    default, unit, string) and of one item, as (head, item); None if the
+    type is not ARRAY."""
+    info = _ARRAY_TYPE_INFO.get(control_value_type & 0x3FFF)
+    return None if info is None else (info[1] * 4 + 4, info[1])
+
+
 def is_linear_type(control_value_type: int) -> bool:
     """True if the base type (flag bits masked) is a LINEAR_* value type."""
     return (control_value_type & 0x3FFF) in _LINEAR_TYPE_INFO
@@ -406,8 +484,9 @@ def count_values(control_value_type: int, data: bytes) -> int:
     """The CONTROL descriptor's number_of_values field for the given
     value_details wire bytes. LINEAR items are fixed-size; for SELECTOR
     types the field is the OPTION count, recovered from the payload length
-    ((N + 2) * V + 2); UTF8 and VENDOR/unknown payloads count as one value
-    when non-empty."""
+    ((N + 2) * V + 2); for ARRAY types it is the item count, recovered the
+    same way ((N + 4) * V + 4); UTF8 and VENDOR/unknown payloads count as one
+    value when non-empty."""
     if not data:
         return 0
     base_type = control_value_type & 0x3FFF
@@ -421,18 +500,32 @@ def count_values(control_value_type: int, data: bytes) -> int:
         if len(data) < val_size * 2 + 2:
             return 0
         return (len(data) - val_size * 2 - 2) // val_size
+    info = _ARRAY_TYPE_INFO.get(base_type)
+    if info is not None:
+        val_size = info[1]
+        return max(0, len(data) - val_size * 4 - 4) // val_size
     return 1
 
 
 def parse_value_details(
     control_value_type: int, data: bytes, number_of_values: int = 1
-) -> list[LinearValue] | list[SelectorValue] | Utf8Value | VendorValue | UnknownValue:
+) -> (
+    list[LinearValue]
+    | list[SelectorValue]
+    | ArrayValue
+    | Utf8Value
+    | VendorValue
+    | UnknownValue
+):
     """Parse value_details bytes into typed control values."""
     base_type = control_value_type & 0x3FFF
     if base_type in _LINEAR_TYPE_INFO:
         return parse_linear_values(base_type, data, number_of_values)
     if base_type in _SELECTOR_TYPE_INFO:
         return parse_selector_values(base_type, data, number_of_values)
+    if base_type in _ARRAY_TYPE_INFO:
+        array = parse_array_value(base_type, data, number_of_values)
+        return array if array is not None else UnknownValue(data)
     if base_type == ControlValueType.UTF8:
         text = data.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
         return Utf8Value(text)
@@ -445,12 +538,15 @@ def serialize_value_details(
     control_value_type: int,
     values: list[LinearValue]
     | list[SelectorValue]
+    | ArrayValue
     | Utf8Value
     | VendorValue
     | UnknownValue,
 ) -> bytes:
     """Serialize typed control values back to wire bytes."""
     base_type = control_value_type & 0x3FFF
+    if isinstance(values, ArrayValue):
+        return serialize_array_value(base_type, values)
     if base_type in _LINEAR_TYPE_INFO and isinstance(values, list):
         return serialize_linear_values(base_type, values)  # type: ignore[arg-type]
     if base_type in _SELECTOR_TYPE_INFO and isinstance(values, list):
