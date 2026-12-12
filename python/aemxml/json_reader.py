@@ -606,16 +606,11 @@ def _parse_control_values(
 def _parse_control(c: dict, strings: _LocalizedStrings, context: str) -> Control:
     """Parse a control descriptor from JSON."""
     control_type = _parse_control_type(c, context)
-    identify = control_type == CONTROL_TYPE_NAMES["IDENTIFY"]
+    sig_type, sig_index, sig_output, sig_symbol = _parse_signal(c, context)
     # An IDENTIFY control has no signal: signal_type INVALID and
     # signal_index 0 (IEEE 1722.1-2021 7.2.22).
-    sig_type = _parse_enum(
-        c.get("signal_type", "INVALID" if identify else "ENTITY"),
-        DESCRIPTOR_TYPE_NAMES,
-        f"{context}.signal_type",
-    )
-    if identify and (
-        sig_type != DESCRIPTOR_TYPE_NAMES["INVALID"] or c.get("signal_index", 0) != 0
+    if control_type == CONTROL_TYPE_NAMES["IDENTIFY"] and (
+        sig_type != DESCRIPTOR_TYPE_NAMES["INVALID"] or sig_index != 0 or sig_symbol is not None
     ):
         raise ValueError(
             f"{context}: an IDENTIFY control's signal_type is INVALID and its "
