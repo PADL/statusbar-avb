@@ -631,7 +631,7 @@ TEST(mvrp_participant, withdraw_notifies_leave)
     auto t1 = c.advance(std::chrono::milliseconds(250));
     a.tick(t1);
     fab.deliver_a_to_b(b, t1);
-    (void)a.withdraw_vlan(200, c.now);
+    a.withdraw_vlan(200, c.now);
     auto t2 = c.advance(std::chrono::milliseconds(250));
     a.tick(t2);
     fab.deliver_a_to_b(b, t2);
@@ -713,7 +713,7 @@ TEST(mvrp_participant, received_leave_runs_the_leave_timer)
     a.tick(t);
     fab.deliver_a_to_b(b, t);
     EXPECT_TRUE(b.is_vlan_registered(300));
-    (void)a.withdraw_vlan(300, c.now);
+    a.withdraw_vlan(300, c.now);
     t = c.advance(std::chrono::milliseconds(250));
     a.tick(t);
     fab.deliver_a_to_b(b, t);
@@ -746,7 +746,7 @@ TEST(mvrp_participant, milan_timers_lengthen_the_leave_timer)
     auto t = c.advance(std::chrono::milliseconds(250));
     a.tick(t);
     fab.deliver_a_to_b(b, t);
-    (void)a.withdraw_vlan(300, c.now);
+    a.withdraw_vlan(300, c.now);
     t = c.advance(std::chrono::milliseconds(250));
     a.tick(t);
     fab.deliver_a_to_b(b, t);

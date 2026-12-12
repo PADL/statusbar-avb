@@ -3568,7 +3568,7 @@ void AvbEntityKit::leave_sink_vlan(uint16_t const vid, TimePoint const now)
         if (--it->second == 0) {
             sink_vlans_.erase(it);
             if (vid != host_.components().msrp_handler.domain().sr_class_vid) {
-                (void)host_.components().mvrp_handler.withdraw_vlan(vid, now);
+                host_.components().mvrp_handler.withdraw_vlan(vid, now);
             }
         }
         return;

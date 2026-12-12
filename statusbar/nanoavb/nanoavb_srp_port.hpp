@@ -120,7 +120,7 @@ class SrpPort
     /// Talker Failed is, Waiting (nothing declared) otherwise; then following it. Returns the state.
     [[nodiscard]] auto attach_listener(StreamId const& stream_id, TimePoint now) -> StatusValue<ListenerReservationState>;
     /// Withdraw the Listener declaration for @p stream_id (idempotent).
-    [[nodiscard]] auto withdraw_listener(StreamId const& stream_id, TimePoint now) -> Status;
+    void withdraw_listener(StreamId const& stream_id, TimePoint now);
     /// Withdraw every talker, every listener (a Waiting one detached too), the Domain and its VID, and send
     /// the Leaves now rather than at the next join timer: before the port closes, so its peer need not wait
     /// out LeaveAll. The next declare_domain() starts afresh: nothing of this run is declared again.
