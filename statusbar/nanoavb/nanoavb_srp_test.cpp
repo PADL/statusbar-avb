@@ -1245,10 +1245,9 @@ TEST(nanoavb_srp_msrp, talker_advertise_failure_leaves_no_reservation)
     EXPECT_TRUE(handler.talker_advertise(info(1), now).has_value());
 }
 
-// A full Listener attribute table: the declaration fails, and the local
-// reservation entry must not stay marked as if it had been declared -- a new
-// entry is dropped, an existing one keeps its previous state.
-TEST(nanoavb_srp_msrp, listener_declare_failure_leaves_no_reservation)
+// A full Listener attribute table: a declaration the participant refuses leaves its input
+// attached and Waiting, and the stream that holds the record keeps its state.
+TEST(nanoavb_srp_msrp, a_listener_the_full_participant_refuses_waits_and_the_declared_one_is_untouched)
 {
     statusbar::srp::msrp::MsrpConfig config{};
     config.max_listeners = 1;
@@ -1262,11 +1261,11 @@ TEST(nanoavb_srp_msrp, listener_declare_failure_leaves_no_reservation)
     TimePoint const now{std::chrono::seconds{1}};
 
     EXPECT_TRUE(handler.listener_ready(sid(1), now).has_value());
-    EXPECT_FALSE(handler.listener_ready(sid(2), now).has_value());
-    EXPECT_TRUE(handler.get_listener_stream(sid(2)) == nullptr);
-    EXPECT_FALSE(handler.listener_asking_failed(sid(3), now).has_value());
-    EXPECT_TRUE(handler.get_listener_stream(sid(3)) == nullptr);
-    EXPECT_EQ(handler.listener_streams().size(), size_t{1});
+    // The participant's one Listener record is sid(1)'s: the others are attached, Waiting.
+    EXPECT_TRUE(handler.listener_ready(sid(2), now).has_value());
+    EXPECT_EQ(handler.get_listener_stream(sid(2))->state, ListenerReservationState::Waiting);
+    EXPECT_TRUE(handler.listener_asking_failed(sid(3), now).has_value());
+    EXPECT_EQ(handler.get_listener_stream(sid(3))->state, ListenerReservationState::Waiting);
 
     // The declared stream is untouched, and re-declaring it still works.
     EXPECT_EQ(handler.get_listener_stream(sid(1))->state, ListenerReservationState::Ready);

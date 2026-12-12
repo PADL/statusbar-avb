@@ -796,18 +796,43 @@ class MsrpHandler
     /// the stream. Called again with other parameters for a stream already
     /// declared, the participant leaves the old value first and holds the
     /// new one for two LeaveAll periods (IEEE 802.1Q 35.2.2.8).
-    /// Errors: NanoAvbError::SrpRegistrationFailed (table full), the participant's.
+    ///
+    /// A stream handed over here that the handler did not have (one new to
+    /// it, or one the entity withdrew) may have a Listener registered
+    /// already: on_talker_listener is told of one that permits transmit from
+    /// inside this call, with @p now (hand_talker_over).
+    ///
+    /// A declared stream handed a greater AccumulatedLatency is failed (IEEE
+    /// 802.1Q 35.2.2.8.6: the latency reported "is not intended to increase
+    /// during the life of the reservation"): it reads
+    /// TalkerReservationState::Failed with failure_code 7,
+    /// on_talker_listener is told false from inside this call, its Advertise
+    /// leaves and a Talker Failed with Failure Code 7 and the new latency is
+    /// declared in its place. The Advertise with the new latency is declared
+    /// two LeaveAll periods after the old one left (35.2.2.8); a tick() then
+    /// finds the stream Advertising again and tells on_talker_listener of
+    /// the Listener still registered, as at a handover. A Listener that
+    /// registers meanwhile is told of as not ready. Handed the latency it
+    /// had, a failed stream is declared again at once. A stream that waits
+    /// for a listener has no reservation and fails nothing.
+    ///
+    /// A failure is the handler's table being full, or the participant
+    /// refusing the declaration because its attribute table is: that table
+    /// also holds every Talker Advertise the port has registered from the
+    /// network. The talker table is then as it was before the call, nothing
+    /// is declared and nothing is told of the stream; the call may be made
+    /// again.
     [[nodiscard]] auto talker_advertise(TalkerStreamSrpInfo const& info, TimePoint now) -> StatusValue<size_t>
     {
-        auto const kept = talker_streams_;  // a refused declaration leaves the table as it was
+        auto const before = talker_record(info.stream_id);
         auto const idx = remember_talker(info);
         if (!idx) {
             return idx;
         }
         ensure_started(now);
-        if (Status const followed = follow_talker(talker_streams_[*idx], now); !followed) {
-            talker_streams_ = kept;
-            return failure(followed.error());
+        if (Status const handed = hand_talker_over(talker_streams_[*idx], now); !handed) {
+            put_talker_back(*idx, before);
+            return failure(handed.error());
         }
         return idx;
     }
@@ -864,30 +889,45 @@ class MsrpHandler
     /// port as an SRP domain boundary (IEEE 802.1Q-2022 Clauses 35.2.1.4, 35.2.2.9): Class B at priority
     /// 2 and Class A at the Domain's, or the Domain's class alone under set_single_sr_class(). Idempotent;
     /// the one start of a run after withdraw_all() (resume()).
+    /// A failure is the participant refusing a class (its Domain table is
+    /// full of classes registered from the network): the other class is
+    /// declared all the same, and the failure is the refused one's. With
+    /// one record left it goes to Class A, the class the streams use.
     [[nodiscard]] auto declare_domain(TimePoint now) -> Status
     {
         bool const resumed = std::exchange(withdrawn_, false);
-        if (!started_) {
-            participant_.start(now);
-            started_ = true;
-        }
-        declare_sr_classes(now);
+        ensure_started(now);
+        Status const declared = declare_sr_classes(now);
         if (resumed) {
             resume(now);
         }
-        return success();
+        return declared;
+    }
+
+    /// Whether Class B, declared first, would take a record Class A then
+    /// lacks: Class B has none yet and the table has room for one more only.
+    [[nodiscard]] auto class_a_takes_the_last_record() const noexcept -> bool
+    {
+        return participant_.domain_records_free() < 2 && participant_.find_domain(statusbar::srp::msrp::SR_CLASS_B) == nullptr;
     }
 
     /// The Domain's SR class alone (set_single_sr_class()), else Class B at its default priority 2 and
-    /// Class A at the Domain's priority, both on its VLAN.
-    void declare_sr_classes(TimePoint now)
+    /// Class A at the Domain's priority, both on its VLAN. A class refused is the failure returned.
+    [[nodiscard]] auto declare_sr_classes(TimePoint now) -> Status
     {
         if (single_sr_class_) {
-            declare_sr_class(domain_.sr_class_id, domain_.sr_class_priority, now);
-            return;
+            return declare_sr_class(domain_.sr_class_id, domain_.sr_class_priority, now);
         }
-        declare_sr_class(statusbar::srp::msrp::SR_CLASS_B, srp::SR_CLASS_B_PRIORITY, now);
-        declare_sr_class(statusbar::srp::msrp::SR_CLASS_A, domain_.sr_class_priority, now);
+        // Class B's record is made first, so the two go out as one vector
+        // from {5, 2, VID}, unless that would leave none for Class A.
+        if (class_a_takes_the_last_record()) {
+            Status const class_a = declare_sr_class(statusbar::srp::msrp::SR_CLASS_A, domain_.sr_class_priority, now);
+            Status const class_b = declare_sr_class(statusbar::srp::msrp::SR_CLASS_B, srp::SR_CLASS_B_PRIORITY, now);
+            return class_a ? class_b : class_a;
+        }
+        Status const class_b = declare_sr_class(statusbar::srp::msrp::SR_CLASS_B, srp::SR_CLASS_B_PRIORITY, now);
+        Status const class_a = declare_sr_class(statusbar::srp::msrp::SR_CLASS_A, domain_.sr_class_priority, now);
+        return class_b ? class_a : class_b;
     }
 
     /// Declare one SR class Domain on the handler's VLAN.
@@ -1273,7 +1313,7 @@ class MsrpHandler
         participant_.tick(now);
         follow_talker_demand(now);
         follow_failed_talkers(now);
-        retry_refused_listeners();
+        retry_refused_listeners(now);
     }
 
     [[nodiscard]] auto talker_streams() const noexcept -> std::span<TalkerStreamSrpInfo const> { return talker_streams_; }
@@ -1323,18 +1363,9 @@ class MsrpHandler
         return known ? talker_streams_[idx].state : TalkerReservationState::Idle;
     }
 
-    /// Declare @p stream when a listener wants it (talker_wanted), else let it wait.
-    [[nodiscard]] auto follow_talker(TalkerStreamSrpInfo& stream, TimePoint const now) -> Status
-    {
-        if (talker_wanted(stream.stream_id, now)) {
-            return declare_talker(stream, now);
-        }
-        stand_talker_down(stream, now);
-        return success();
-    }
-
-    /// Declare @p stream's Talker Advertise with the parameters it holds; a declaration the
-    /// participant's full table refuses leaves the stream as it was.
+    /// Declare @p stream's Talker Advertise with the parameters it holds. A
+    /// declaration the participant refuses (its attribute table is full)
+    /// leaves the stream in the state it had: nothing of it went to the wire.
     [[nodiscard]] auto declare_talker(TalkerStreamSrpInfo& stream, TimePoint const now) -> Status
     {
         statusbar::srp::msrp::TalkerAdvertiseFirstValue fv{};
@@ -1383,11 +1414,13 @@ class MsrpHandler
         }
     }
 
-    /// A copy of @p stream_id's entry in the talker table, when it has one.
+    /// A copy of the talker table entry remember_talker() puts @p stream_id in (its own, or a
+    /// withdrawn one it reuses), when there is one.
     [[nodiscard]] auto talker_record(StreamId const& stream_id) const -> std::optional<TalkerStreamSrpInfo>
     {
-        auto const* const stream = get_talker_stream(stream_id);
-        return stream != nullptr ? std::optional<TalkerStreamSrpInfo>{*stream} : std::nullopt;
+        auto const idx = stream_slot(talker_streams_, stream_id, TalkerReservationState::Idle);
+        bool const held = idx.has_value() && *idx < talker_streams_.size();
+        return held ? std::optional<TalkerStreamSrpInfo>{talker_streams_[*idx]} : std::nullopt;
     }
 
     /// The talker table as it was before a handover the participant
@@ -1641,24 +1674,6 @@ class MsrpHandler
         (void)streams.try_push_back(entry);
     }
 
-    /// Declare @p stream_id's Listener @p decl, then attach one more input in @p state. A declaration
-    /// the participant's full table refuses leaves the record as it was; a full record table
-    /// withdraws a declaration made for a stream no record holds.
-    [[nodiscard]] auto attach_declared(
-        StreamId const& stream_id, ListenerReservationState state, statusbar::srp::msrp::ListenerDeclaration decl, TimePoint now)
-        -> StatusValue<size_t>
-    {
-        ensure_started(now);
-        if (auto const r = participant_.declare_listener(stream_id, decl, now); !r) {
-            return failure(r.error());
-        }
-        auto const idx = attach_listener_record(stream_id, state);
-        if (!idx) {
-            (void)participant_.withdraw_listener(stream_id, now);
-        }
-        return idx;
-    }
-
     /// The record for @p stream_id, made when there is none, put in @p state
     /// with one more input attached. All inputs of one stream share its
     /// state: Ready or Asking Failed is a fact about the talker's
@@ -1689,7 +1704,7 @@ class MsrpHandler
             return failure(r.error());
         }
         if (declared) {
-            (void)participant_.withdraw_listener(stream_id, now);
+            participant_.withdraw_listener(stream_id, now);
         }
         return success();
     }
@@ -1914,8 +1929,8 @@ class MsrpHandler
     /// Attached stream @p stream to @p want at @p now: its Listener withdrawn while it waits, else
     /// declared Ready or Asking Failed. Whether it moved: a declaration the participant refuses (a
     /// first one, its attribute table full) leaves the stream as it was (retry_refused_listeners).
-    [[nodiscard]] auto move_attached_listener(ListenerStreamSrpInfo& stream, ListenerReservationState const want, TimePoint const now)
-        -> bool
+    [[nodiscard]] auto move_attached_listener(
+        ListenerStreamSrpInfo& stream, ListenerReservationState const want, TimePoint const now) -> bool
     {
         if (!listener_is_declared(want)) {
             stream.state = want;

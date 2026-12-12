@@ -707,7 +707,7 @@ void MsrpParticipantT<Limits>::fail_talker_latency(
 template <class Limits>
 void MsrpParticipantT<Limits>::declare_latency_failure(TalkerAdvertiseFirstValue const& fv, TimePoint now)
 {
-    auto* const failed = find_or_create_talker_failed(fv.stream_id);
+    auto* const failed = find_or_create_talker_failed(fv.stream_id, true);
     if (failed != nullptr && !is_actively_declared(*failed)) {
         declare_new_value(*failed, detail_msrp::latency_failure_of(fv), now);
     }
@@ -716,9 +716,10 @@ void MsrpParticipantT<Limits>::declare_latency_failure(TalkerAdvertiseFirstValue
 template <class Limits>
 void MsrpParticipantT<Limits>::leave_latency_failure(tsn::StreamId const& stream_id, TimePoint now)
 {
-    auto* rec_ptr = find_or_create_talker_failed(fv.advertise.stream_id, true);
-    if (rec_ptr == nullptr) {
-        return failure(make_error_code(tsn::TsnError::attribute_table_full));
+    for (auto& rec : talker_failed_) {
+        if (rec.first_value.advertise.stream_id == stream_id && rec.operation == Operation::Declare) {
+            mrp::dispatch_applicant(rec, applicant_sm::Def::Event::Leave, now);
+        }
     }
 }
 
@@ -1581,7 +1582,7 @@ void MsrpParticipantT<Limits>::handle_talker_advertise_rx(
         [this, registrar_event](TalkerAdvertiseFirstValue const& fv) {
             supersede_talker_registration(
                 talker_failed_, fv.stream_id, registrar_event, [](auto const& rec) { return rec.first_value.advertise.stream_id; });
-            return find_or_create_talker_advertise(fv.stream_id, false);
+            return find_or_create_registered_talker_advertise(fv.stream_id);
         },
         [this](TalkerAdvertiseFirstValue const& fv) { notify_talker_advertise(fv, Operation::Register); },
         [this](TalkerAdvertiseFirstValue const& fv) { defer_talker_leave(fv.stream_id); });
