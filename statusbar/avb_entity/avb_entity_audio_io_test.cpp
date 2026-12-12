@@ -935,6 +935,36 @@ constexpr auto mute_control(uint16_t const n) -> uint16_t
 
 }  // namespace
 
+// examples/audio-tones-aaf.json groups the three controls of each tone in a CONTROL_BLOCK of the tone's name
+// (IEEE 1722.1-2021 7.2.34: "a grouping of Controls within the Configuration or Unit"), so a controller
+// shows a tone as one thing. A block holds controls and no block: the eight are the configuration's own.
+TEST(audio_io_tones, the_tones_model_groups_each_tones_controls_in_a_control_block)
+{
+    auto blob = testdata_blob("entity_audio_tones_aaf.bin");
+    auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage.has_value());
+    for (uint16_t n = 1; n <= MAX_TONE_CONTROLS; ++n) {
+        auto const raw = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, static_cast<uint16_t>(n - 1U));
+        EXPECT_TRUE(raw.has_value());
+        atdecc::aem::DescriptorControlBlock block{};
+        if (raw.has_value()) {
+            span_load_padded(block, *raw);
+        }
+        EXPECT_EQ(block.object_name.as_string_view(), "Tone " + std::to_string(n));
+        EXPECT_EQ(block.number_of_controls.get(), 3);
+        EXPECT_EQ(block.base_control.get(), frequency_control(n));
+        // The three in the block are the tone's own, in the order every block has them.
+        EXPECT_EQ(gain_control(n), block.base_control.get() + 1);
+        EXPECT_EQ(mute_control(n), block.base_control.get() + 2);
+    }
+    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, MAX_TONE_CONTROLS).has_value());
+
+    // The tone controls are the blocks' now, and the audio unit has none of its own.
+    atdecc::aem::DescriptorAudioUnit unit{};
+    span_load_padded(unit, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AUDIO_UNIT, 0));
+    EXPECT_EQ(unit.number_of_controls.get(), 0);
+}
+
 // examples/audio-tones-aaf.json gives each of its eight tones a FREQUENCY control in hertz and a GAIN control in
 // dBFS (IEEE 1722.1-2021 7.3.5.66, 7.3.5.5), each one LINEAR_FLOAT value, and a MUTE control (7.3.5.3), under
 // the symbols the entity binds.

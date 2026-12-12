@@ -107,9 +107,9 @@ them, and reads nothing for a model that has none.
 
 ## Tone controls
 
-`audio-tones-aaf.json` gives the AUDIO_UNIT twenty-four CONTROL descriptors,
+`audio-tones-aaf.json` has twenty-four CONTROL descriptors for its tones,
 CONTROL 6 to 29 after the configuration's own six (IDENTIFY and the host
-readings below), three for each tone the entity plays on its output,
+readings above), three for each tone the entity plays on its output,
 tone *n* (1 to 8) being channel *n* of the AAF stream output:
 
 | CONTROL | Name | Symbol | Control type | Value | Range | Default |
@@ -117,6 +117,14 @@ tone *n* (1 to 8) being channel *n* of the AAF stream output:
 | 3*n* + 3 | `Tone n Frequency` | `tone_<n>_frequency_hz` | FREQUENCY (IEEE 1722.1-2021 7.3.5.66) | one LINEAR_FLOAT, hertz | 20 to 20000, step 1 | 999 + *n*: 1000 for tone 1 up to 1007 for tone 8 |
 | 3*n* + 4 | `Tone n Gain` | `tone_<n>_gain_dbfs` | GAIN (7.3.5.5) | one LINEAR_FLOAT, dBFS, the tone's peak level | -100 to 0, step 0.1 | -20 |
 | 3*n* + 5 | `Tone n Mute` | `tone_<n>_mute` | MUTE (7.3.5.3) | one LINEAR_UINT8, no unit | 0 (unmuted) or 255 (muted) | 0 |
+
+The three controls of a tone are grouped in a CONTROL_BLOCK named for it,
+`Tone 1` to `Tone 8` (CONTROL_BLOCK 0 to 7, symbols `tone_1` to `tone_8`), so
+that a controller shows a tone as one thing: IEEE 1722.1-2021 7.2.34 has a
+control block "group a functional set of Controls together". The blocks are
+the configuration's. A CONTROL_BLOCK holds controls and cannot hold another
+block, so there is no one descriptor for the eight together; a controller
+that wants them under one heading makes it from their names.
 
 `AvbEntityAudioIO` binds the three symbols of each of its first eight tones
 (`statusbar/avb_entity/avb_entity_tone_controls.hpp`). A tone that has a
