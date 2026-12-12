@@ -2439,7 +2439,151 @@ auto i32_at(std::span<uint8_t const> bytes, size_t const offset) -> int32_t
     return static_cast<int32_t>(q.get());
 }
 
+/// The items an array control of make_blob_with_array_control() authors.
+constexpr std::array<int32_t, 3> ARRAY_AUTHORED{7, 8, 9};
+
+/// Build a blob with one CONTROL descriptor (index 0) of CONTROL_ARRAY_INT32: minimum -60, maximum 12,
+/// step 1 and default 0 for every item, a unit and a string, then three items, ARRAY_AUTHORED (IEEE
+/// 1722.1-2021 7.3.6.2.3, Table 7-124). Read only when @p read_only.
+auto make_blob_with_array_control(bool const read_only) -> std::vector<uint8_t>
+{
+    constexpr uint32_t toc_entry_size = 12;
+    constexpr size_t elem = 4;
+    constexpr uint32_t desc_size = DescriptorControl::LENGTH + ((4 + ARRAY_AUTHORED.size()) * elem) + 4;
+    constexpr uint32_t desc_offset = 20 + toc_entry_size;
+
+    std::vector<uint8_t> blob(desc_offset + sizeof(DescriptorControl), 0);
+    store_single_descriptor_container(make_span(blob), DESCRIPTOR_CONTROL, desc_size, desc_offset);
+    DescriptorControl desc{};
+    desc.descriptor_type = DESCRIPTOR_CONTROL;
+    desc.control_value_type =
+        static_cast<uint16_t>(atdecc::aem::CONTROL_ARRAY_INT32 | (read_only ? atdecc::aem::CONTROL_VALUE_TYPE_READONLY_FLAG : 0));
+    desc.values_offset = DescriptorControl::LENGTH;
+    desc.number_of_values = static_cast<uint16_t>(ARRAY_AUTHORED.size());
+    span_store(make_span(blob, {.start = desc_offset}), desc);
+    blob.resize(desc_offset + desc_size);
+
+    size_t const details = desc_offset + DescriptorControl::LENGTH;
+    auto const put_i32 = [&blob](size_t off, int32_t v) {
+        span_store(make_span(blob, {.start = off, .length = 4}), ieee::quadlet_t{static_cast<uint32_t>(v)});
+    };
+    put_i32(details + (0 * elem), -60);  // minimum
+    put_i32(details + (1 * elem), 12);   // maximum
+    put_i32(details + (2 * elem), 1);    // step
+    put_i32(details + (3 * elem), 0);    // default
+    for (size_t i = 0; i < ARRAY_AUTHORED.size(); ++i) {
+        put_i32(details + (4 * elem) + 4 + (i * elem), ARRAY_AUTHORED[i]);
+    }
+    return blob;
+}
+
+/// The octets a SET_CONTROL or a measurement carries for the items @p items.
+auto array_items(std::vector<int32_t> const& items) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> octets(items.size() * 4, 0);
+    for (size_t i = 0; i < items.size(); ++i) {
+        span_store(make_span(octets, {.start = i * 4, .length = 4}), ieee::quadlet_t{static_cast<uint32_t>(items[i])});
+    }
+    return octets;
+}
+
+/// A SET_CONTROL body of CONTROL 0 with the items @p items.
+auto set_array_body(std::vector<int32_t> const& items) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> body{0x00, DESCRIPTOR_CONTROL, 0x00, 0x00};
+    std::ranges::copy(array_items(items), std::back_inserter(body));
+    return body;
+}
+
+/// The three items at @p offset of a response body.
+auto items_at(std::span<uint8_t const> bytes, size_t const offset) -> std::array<int32_t, 3>
+{
+    return {i32_at(bytes, offset), i32_at(bytes, offset + 4), i32_at(bytes, offset + 8)};
+}
+
 }  // namespace
+
+// An array control's values are its items: GET_CONTROL carries them one after another, as many as the
+// descriptor's number_of_values, from the descriptor's own value_details until one is set (IEEE
+// 1722.1-2021 7.3.6.2.3). A SET_CONTROL carries as many, and READ_DESCRIPTOR shows what was set where the
+// items sit, after the fields they share.
+TEST(control, an_array_controls_values_are_its_items)
+{
+    auto blob = make_blob_with_array_control(false);
+    auto storage_result = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage_result.has_value());
+    DescriptorStorageHandler handler{*storage_result};
+    AemCommandHandler cmd_handler{handler};
+    std::array<uint8_t, 4> const get_body{0x00, DESCRIPTOR_CONTROL, 0x00, 0x00};
+    std::array<uint8_t, 8> const read_body{0x00, 0x00, 0x00, 0x00, 0x00, DESCRIPTOR_CONTROL, 0x00, 0x00};
+    // In a READ_DESCRIPTOR response: 4 octets, the 104 fixed ones, four shared fields, unit and string.
+    constexpr size_t details = 4 + DescriptorControl::LENGTH;
+    constexpr size_t items = details + (4 * 4) + 4;
+
+    auto const authored = run_aem_command(cmd_handler, atdecc::AEM_COMMAND_GET_CONTROL, get_body);
+    EXPECT_EQ(authored.status, AEM_STATUS_SUCCESS);
+    EXPECT_EQ(authored.bytes.size(), size_t{4 + 12});
+    EXPECT_TRUE(items_at(authored.bytes, 4) == ARRAY_AUTHORED);
+    EXPECT_TRUE(handler.control_value_type(0) == std::optional<uint16_t>{atdecc::aem::CONTROL_ARRAY_INT32});
+    EXPECT_FALSE(handler.control_value_type(1).has_value());
+
+    EXPECT_EQ(run_aem_command(cmd_handler, atdecc::AEM_COMMAND_SET_CONTROL, set_array_body({1, 2, 3})).status, AEM_STATUS_SUCCESS);
+    auto const set = run_aem_command(cmd_handler, atdecc::AEM_COMMAND_GET_CONTROL, get_body);
+    EXPECT_TRUE(items_at(set.bytes, 4) == (std::array<int32_t, 3>{1, 2, 3}));
+    auto const read = run_aem_command(cmd_handler, atdecc::AEM_COMMAND_READ_DESCRIPTOR, read_body);
+    EXPECT_EQ(read.status, AEM_STATUS_SUCCESS);
+    EXPECT_EQ(read.bytes.size(), items + 12);
+    EXPECT_TRUE(items_at(read.bytes, items) == (std::array<int32_t, 3>{1, 2, 3}));
+    // The fields the items share are still the authored ones.
+    EXPECT_EQ(i32_at(read.bytes, details + 0), -60);
+    EXPECT_EQ(i32_at(read.bytes, details + 4), 12);
+    EXPECT_EQ(i32_at(read.bytes, details + 8), 1);
+    EXPECT_EQ(i32_at(read.bytes, details + 12), 0);
+
+    // Fewer values than the control has items, or more, is not a value of it: nothing changes.
+    EXPECT_EQ(
+        run_aem_command(cmd_handler, atdecc::AEM_COMMAND_SET_CONTROL, set_array_body({4, 5})).status, AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(
+        run_aem_command(cmd_handler, atdecc::AEM_COMMAND_SET_CONTROL, set_array_body({4, 5, 6, 7})).status,
+        AEM_STATUS_BAD_ARGUMENTS);
+    std::array<uint8_t, 12> current{};
+    EXPECT_EQ(handler.current_control_values(0, current), size_t{12});
+    EXPECT_TRUE(items_at(current, 0) == (std::array<int32_t, 3>{1, 2, 3}));
+    // A buffer the items do not fit in gets none of them, and neither does a control that is not there.
+    EXPECT_EQ(handler.current_control_values(0, std::span<uint8_t>{current}.first(8)), size_t{0});
+    EXPECT_EQ(handler.current_control_values(1, current), size_t{0});
+}
+
+// What an entity measured for a read-only array control is taken as many items at a time as the control
+// has: before any measurement its current values are the descriptor's, and a measurement of other items
+// is the control's value from then on, in GET_CONTROL and in READ_DESCRIPTOR alike.
+TEST(control, a_measured_array_is_taken_whole_and_shown_where_the_items_sit)
+{
+    using Measured = DescriptorStorageHandler::Measured;
+    auto blob = make_blob_with_array_control(true);
+    auto storage_result = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage_result.has_value());
+    DescriptorStorageHandler handler{*storage_result};
+    AemCommandHandler cmd_handler{handler};
+    std::array<uint8_t, 12> current{};
+    EXPECT_EQ(handler.current_control_values(0, current), size_t{12});
+    EXPECT_TRUE(items_at(current, 0) == ARRAY_AUTHORED);
+
+    // The items it has already are no change; other items are one; another number of them is refused.
+    EXPECT_TRUE(handler.set_measured_control_values(0, array_items({7, 8, 9})) == Measured::unchanged);
+    EXPECT_TRUE(handler.set_measured_control_values(0, array_items({7, 100, 9})) == Measured::changed);
+    EXPECT_TRUE(handler.set_measured_control_values(0, array_items({7, 100})) == Measured::refused);
+    EXPECT_TRUE(handler.set_measured_control_values(0, array_items({7, 100, 9, 1})) == Measured::refused);
+    EXPECT_EQ(handler.current_control_values(0, current), size_t{12});
+    EXPECT_TRUE(items_at(current, 0) == (std::array<int32_t, 3>{7, 100, 9}));
+
+    std::array<uint8_t, 8> const read_body{0x00, 0x00, 0x00, 0x00, 0x00, DESCRIPTOR_CONTROL, 0x00, 0x00};
+    auto const read = run_aem_command(cmd_handler, atdecc::AEM_COMMAND_READ_DESCRIPTOR, read_body);
+    EXPECT_TRUE(items_at(read.bytes, 4 + DescriptorControl::LENGTH + (4 * 4) + 4) == (std::array<int32_t, 3>{7, 100, 9}));
+    // A controller's SET_CONTROL of it is refused, whatever it carries (Table 7-126).
+    EXPECT_EQ(
+        run_aem_command(cmd_handler, atdecc::AEM_COMMAND_SET_CONTROL, set_array_body({1, 2, 3})).status, AEM_STATUS_NOT_SUPPORTED);
+}
 
 // Milan v1.3 5.4.2.18, GET_CONTROL: as IEEE 1722.1-2021 7.4.26.
 TEST(control, read_descriptor_serves_the_value_a_set_control_stored)

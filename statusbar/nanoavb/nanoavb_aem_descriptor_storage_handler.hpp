@@ -1199,6 +1199,27 @@ class DescriptorStorageHandler : public AemEntityHandler
         return store_control_value(descriptor_index, value) == atdecc::AEM_STATUS_SUCCESS ? Measured::changed : Measured::refused;
     }
 
+    /// The value type of CONTROL @p descriptor_index of configuration 0, without its r and u bits
+    /// (one of atdecc::aem::CONTROL_LINEAR_* and the rest); nullopt for no such control.
+    [[nodiscard]] auto control_value_type(uint16_t const descriptor_index) const -> std::optional<uint16_t>
+    {
+        auto const blob = storage_.get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, descriptor_index);
+        bool const whole = blob.has_value() && blob->size() >= atdecc::aem::DescriptorControl::LENGTH;
+        return whole ? std::optional<uint16_t>{control_base_type(*blob)} : std::nullopt;
+    }
+
+    /// The current values of CONTROL @p descriptor_index of configuration 0, one after another as a
+    /// GET_CONTROL carries them: what was last set or measured, or else what its model authors. For an
+    /// entity that measures some of a control's values and leaves the others as they are (an array
+    /// with a sensor missing). The octets written; 0 for no such control, a value type with no run
+    /// of values, or more than @p out holds.
+    [[nodiscard]] auto current_control_values(uint16_t const descriptor_index, std::span<uint8_t> const out) const -> size_t
+    {
+        DescriptorRef const ref{
+            .configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_CONTROL, .descriptor_index = descriptor_index};
+        return get_control(ref, out);
+    }
+
   private:
     statusbar::sg14::inplace_vector<ClockDomainState, MAX_CLOCK_DOMAIN_STATES> clock_domain_states_;
 
@@ -1238,20 +1259,46 @@ class DescriptorStorageHandler : public AemEntityHandler
         return find_state(control_states_, by_index(descriptor_index));
     }
 
-    /// The expected SET/GET_CONTROL value payload size for the CONTROL at
-    /// @p blob: number_of_values x element size for linear types; nullopt for
-    /// non-linear types (accepted un-validated up to the store's capacity).
-    [[nodiscard]] static auto expected_control_value_size(std::span<uint8_t const> blob) noexcept -> std::optional<size_t>
+    /// Where a control's current values sit in its value_details: the size of one, the first one's
+    /// offset from the start of value_details, and the distance from one to the next. A linear
+    /// control keeps one in each of its entries; an array control keeps them together, after the
+    /// fields its items share (IEEE 1722.1-2021 7.3.6.2.1, 7.3.6.2.3).
+    struct CurrentLayout
     {
-        atdecc::doublet_t vt{};
-        atdecc::doublet_t n{};
-        span_load(vt, blob.subspan(CONTROL_VALUE_TYPE_FIELD, 2));
-        span_load(n, blob.subspan(CONTROL_NUMBER_OF_VALUES_FIELD, 2));
-        uint16_t const base = static_cast<uint16_t>(vt.get() & atdecc::aem::CONTROL_VALUE_TYPE_MASK);
-        if (!atdecc::aem::is_linear_value_type(base)) {
+        size_t elem{0};
+        size_t first{0};
+        size_t stride{0};
+    };
+
+    /// The layout of value type @p base; nullopt for a type whose current values are not a run of
+    /// numbers of one size (a selector, a string, a vendor's own).
+    [[nodiscard]] static auto current_layout(uint16_t const base) noexcept -> std::optional<CurrentLayout>
+    {
+        bool const linear = atdecc::aem::is_linear_value_type(base);
+        if (!linear && !atdecc::aem::is_array_value_type(base)) {
             return std::nullopt;
         }
-        return static_cast<size_t>(n.get()) * atdecc::aem::control_value_element_size(base);
+        size_t const elem = atdecc::aem::control_value_element_size(base);
+        return linear
+            ? CurrentLayout{.elem = elem, .first = atdecc::aem::linear_entry_current_offset(elem), .stride = atdecc::aem::linear_entry_size(elem)}
+            : CurrentLayout{.elem = elem, .first = atdecc::aem::array_current_offset(elem), .stride = elem};
+    }
+
+    /// The value type of the CONTROL descriptor @p blob, without its r and u bits.
+    [[nodiscard]] static auto control_base_type(std::span<uint8_t const> blob) noexcept -> uint16_t
+    {
+        return static_cast<uint16_t>(control_field(blob, CONTROL_VALUE_TYPE_FIELD) & atdecc::aem::CONTROL_VALUE_TYPE_MASK);
+    }
+
+    /// The expected SET/GET_CONTROL value payload size for the CONTROL at
+    /// @p blob: number_of_values x element size for linear and array types;
+    /// nullopt for the others (accepted un-validated up to the store's
+    /// capacity).
+    [[nodiscard]] static auto expected_control_value_size(std::span<uint8_t const> blob) noexcept -> std::optional<size_t>
+    {
+        auto const layout = current_layout(control_base_type(blob));
+        size_t const n = control_field(blob, CONTROL_NUMBER_OF_VALUES_FIELD);
+        return layout.has_value() ? std::optional<size_t>{n * layout->elem} : std::nullopt;
     }
 
     /// Whether each of @p value's elements is one the linear CONTROL at @p blob takes: within its
@@ -1361,89 +1408,83 @@ class DescriptorStorageHandler : public AemEntityHandler
     }
 
     /// Serve GET_CONTROL for the CONTROL at @p ref: the stored value when a
-    /// SET happened, otherwise the CURRENT fields extracted from the blob's
-    /// authored value_details (linear types). Returns bytes written (0 =>
-    /// not implemented for this control).
+    /// SET happened or the entity measured one, otherwise the current values
+    /// the blob's value_details authors (linear and array types). Returns
+    /// bytes written (0 => not implemented for this control).
     [[nodiscard]] auto get_control(DescriptorRef ref, std::span<uint8_t> out) const -> size_t
     {
         if (auto const* state = find_control_state(ref.descriptor_index)) {
-            if (out.size() < state->value.size()) {
-                return 0;
-            }
-            for (size_t i = 0; i < state->value.size(); ++i) {
-                out[i] = state->value[i];
-            }
-            return state->value.size();
+            return copy_whole(std::span<uint8_t const>{state->value.data(), state->value.size()}, out);
         }
         auto const blob = storage_.get_descriptor(ref.configuration_index, ref.descriptor_type, ref.descriptor_index);
-        if (!blob.has_value() || blob->size() < atdecc::aem::DescriptorControl::LENGTH) {
-            return 0;
-        }
-        atdecc::doublet_t vt{};
-        atdecc::doublet_t n{};
-        atdecc::doublet_t values_offset{};
-        span_load(vt, blob->subspan(CONTROL_VALUE_TYPE_FIELD, 2));
-        span_load(n, blob->subspan(CONTROL_NUMBER_OF_VALUES_FIELD, 2));
-        span_load(values_offset, blob->subspan(CONTROL_VALUES_OFFSET_FIELD, 2));
-        uint16_t const base = static_cast<uint16_t>(vt.get() & atdecc::aem::CONTROL_VALUE_TYPE_MASK);
-        if (!atdecc::aem::is_linear_value_type(base)) {
-            return 0;  // non-linear defaults need type-specific extraction
-        }
-        size_t const elem = atdecc::aem::control_value_element_size(base);
-        size_t const item = atdecc::aem::linear_entry_size(elem);
-        size_t const total = static_cast<size_t>(n.get()) * elem;
-        if (out.size() < total) {
-            return 0;
-        }
-        for (uint16_t i = 0; i < n.get(); ++i) {
-            size_t const current_off = values_offset.get() + (size_t{i} * item) + atdecc::aem::linear_entry_current_offset(elem);
-            if (current_off + elem > blob->size()) {
-                return 0;
-            }
-            for (size_t b = 0; b < elem; ++b) {
-                out[(size_t{i} * elem) + b] = (*blob)[current_off + b];
-            }
-        }
-        return total;
+        bool const whole = blob.has_value() && blob->size() >= atdecc::aem::DescriptorControl::LENGTH;
+        return whole ? authored_current_values(*blob, out) : 0;
     }
 
-    /// READ_DESCRIPTOR agrees with GET_CONTROL: a value a SET_CONTROL stored
-    /// replaces the CURRENT field of each value entry in the loaded
-    /// descriptor's value_details, for the linear types whose entries have
-    /// one, the same scope GET_CONTROL's fallback reads. Other types, and a
-    /// stored value of another size than the entries say, leave the authored
-    /// trailer as it is.
+    /// @p from into @p out when all of it fits; the octets written, 0 when it does not.
+    [[nodiscard]] static auto copy_whole(std::span<uint8_t const> const from, std::span<uint8_t> const out) noexcept -> size_t
+    {
+        if (out.size() < from.size()) {
+            return 0;
+        }
+        std::ranges::copy(from, out.begin());
+        return from.size();
+    }
+
+    /// The current values the CONTROL descriptor @p blob authors, one after another in @p out as a
+    /// GET_CONTROL carries them. 0 for a value type with no such run of values (current_layout), for
+    /// more than @p out holds, and for a descriptor that ends before its last value.
+    [[nodiscard]] static auto authored_current_values(std::span<uint8_t const> const blob, std::span<uint8_t> const out) noexcept
+        -> size_t
+    {
+        auto const layout = current_layout(control_base_type(blob));
+        size_t const n = control_field(blob, CONTROL_NUMBER_OF_VALUES_FIELD);
+        size_t const first = control_field(blob, CONTROL_VALUES_OFFSET_FIELD) + (layout.has_value() ? layout->first : 0);
+        if (!layout.has_value() || n == 0 || out.size() < n * layout->elem ||
+            first + ((n - 1) * layout->stride) + layout->elem > blob.size()) {
+            return 0;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            std::ranges::copy(blob.subspan(first + (i * layout->stride), layout->elem), out.subspan(i * layout->elem).begin());
+        }
+        return n * layout->elem;
+    }
+
+    /// READ_DESCRIPTOR agrees with GET_CONTROL: a value a SET_CONTROL stored,
+    /// or the entity measured, replaces the current values in the loaded
+    /// descriptor's value_details, for the linear and array types, the same
+    /// scope GET_CONTROL's fallback reads. Other types, and a stored value
+    /// of another size than the descriptor says, leave the authored trailer
+    /// as it is.
     void apply_current_control_values(DescriptorRef const ref, atdecc::aem::DescriptorControl& desc) const noexcept
     {
         auto const* state = find_control_state(ref.descriptor_index);
-        uint16_t const base = static_cast<uint16_t>(desc.control_value_type.get() & atdecc::aem::CONTROL_VALUE_TYPE_MASK);
-        if (state == nullptr || !atdecc::aem::is_linear_value_type(base)) {
+        auto const layout =
+            current_layout(static_cast<uint16_t>(desc.control_value_type.get() & atdecc::aem::CONTROL_VALUE_TYPE_MASK));
+        if (state == nullptr || !layout.has_value()) {
             return;
         }
-        size_t const elem = atdecc::aem::control_value_element_size(base);
-        if (state->value.size() == size_t{desc.number_of_values.get()} * elem) {
-            overlay_linear_current(desc, std::span<uint8_t const>{state->value.data(), state->value.size()}, elem);
+        if (state->value.size() == size_t{desc.number_of_values.get()} * layout->elem) {
+            overlay_current(desc, std::span<uint8_t const>{state->value.data(), state->value.size()}, *layout);
         }
     }
 
-    /// Write @p current, one @p elem-octet element per value entry, into the
-    /// CURRENT field of each linear entry in @p desc's value_details.
-    static void overlay_linear_current(
-        atdecc::aem::DescriptorControl& desc, std::span<uint8_t const> current, size_t const elem) noexcept
+    /// Write @p current, one element after another, over the current values
+    /// in @p desc's value_details, where @p layout says they sit.
+    static void overlay_current(
+        atdecc::aem::DescriptorControl& desc, std::span<uint8_t const> current, CurrentLayout const& layout) noexcept
     {
         auto trailer = desc.value_details_bytes_mutable();
-        size_t const item = atdecc::aem::linear_entry_size(elem);
-        // The entries begin at values_offset in the wire descriptor, so at
-        // values_offset - LENGTH in the trailer that follows the fixed fields.
+        // The value details begin at values_offset in the wire descriptor, so
+        // at values_offset - LENGTH in the trailer that follows the fixed fields.
         size_t const first = std::max<size_t>(desc.values_offset.get(), atdecc::aem::DescriptorControl::LENGTH) -
-            atdecc::aem::DescriptorControl::LENGTH;
-        for (size_t i = 0; (i * elem) < current.size(); ++i) {
-            size_t const at = first + (i * item) + atdecc::aem::linear_entry_current_offset(elem);
-            if (at + elem > trailer.size()) {
+            atdecc::aem::DescriptorControl::LENGTH + layout.first;
+        for (size_t i = 0; (i * layout.elem) < current.size(); ++i) {
+            size_t const at = first + (i * layout.stride);
+            if (at + layout.elem > trailer.size()) {
                 return;
             }
-            std::copy_n(
-                current.begin() + static_cast<std::ptrdiff_t>(i * elem), elem, trailer.begin() + static_cast<std::ptrdiff_t>(at));
+            std::ranges::copy(current.subspan(i * layout.elem, layout.elem), trailer.subspan(at).begin());
         }
     }
 

@@ -291,6 +291,15 @@ struct LinearValueEntry
     return element_size * 4;
 }
 
+/// Byte offset of current[0] within an array control's value_details: after
+/// the minimum, maximum, step and default its items share, and the unit and
+/// localized-string doublets (IEEE 1722.1-2021 Table 7-124). The items
+/// follow one another from there, @p element_size apart.
+[[nodiscard]] constexpr auto array_current_offset(size_t const element_size) noexcept -> size_t
+{
+    return (element_size * 4) + 4;
+}
+
 namespace detail {
 
 /// The first sizeof(T) octets of @p bytes as a T (decode_linear_field).
