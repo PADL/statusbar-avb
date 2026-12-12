@@ -823,8 +823,8 @@ void AvbEntityKit::restore_entity_name()
 
 auto AvbEntityKit::talker_advertises_file(bool const make) -> std::string
 {
-    if (make) {
-        return state_file(std::string{}, entity_state_file::TALKER_ADVERTISES, true);
+    if (make || !config_.talker_advertises_file.empty()) {
+        return state_file(config_.talker_advertises_file, entity_state_file::TALKER_ADVERTISES, make);
     }
     if (config_.state_dir.empty()) {
         return {};

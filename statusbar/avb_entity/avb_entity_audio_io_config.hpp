@@ -378,6 +378,11 @@ struct AvbEntityAudioIOConfig
     /// Each AVB interface acquires its own block: this file is interface 0's,
     /// a further interface's is this name with "." and its index after it.
     std::string stream_maap_range_file{};
+    /// Where the Talker Advertise each stream output last declared is kept, read at the next start
+    /// to hold back a stream whose parameters changed under its StreamID (IEEE 802.1Q-2022
+    /// 35.2.2.8). A host that runs one entity ID under several state directories names one file
+    /// for all of them. Empty (the default): talker-advertises in the entity's state directory.
+    std::string talker_advertises_file{};
     /// How the talker shapes its stream frames (Milan v1.3 4.3.4, IEEE 802.1Q 34.6.1), under either
     /// profile: "spread" spreads the frames of each wake on each AVB interface evenly across the wake,
     /// each held until its departure and sent by the TX kick (stream_tx_kicker, or the RX timer's kick),
