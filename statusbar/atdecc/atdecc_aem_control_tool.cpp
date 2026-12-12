@@ -12,6 +12,10 @@
 // INT16 of 3426 in tenths of a kelvin is 342.6, and --set=342.6 sends 3426.
 // --raw shows and takes the numbers as they are on the wire.
 //
+// A control whose descriptor has the u bit of its value type set (7.3.6.1:
+// the value "is not known or does not yet exist") is shown as not known,
+// with the numbers it holds beside that for what they are worth.
+//
 //   statusbar-aem-control --interface=eth0 \
 //     --target-entity-id=70:b3:d5:ed:c2:00:c8:f0 --descriptor-index=1
 //   statusbar-aem-control --interface=eth0 \
@@ -311,7 +315,9 @@ class AemControlHandler : public net::Pollable
 
     void take_value_layout(DescriptorControl const& desc)
     {
-        value_type_ = unpack_control_value_type(static_cast<uint16_t>(desc.control_value_type.get())).value_type;
+        auto const bits = unpack_control_value_type(static_cast<uint16_t>(desc.control_value_type.get()));
+        value_type_ = bits.value_type;
+        unknown_ = bits.unknown;
         count_ = desc.number_of_values.get();
         element_size_ = control_value_element_size(value_type_);
         object_name_ = std::string{desc.object_name.as_string_view()};
@@ -386,14 +392,33 @@ class AemControlHandler : public net::Pollable
     {
         auto const values = data.size() > AemControlPayloadHeader::LENGTH ? data.subspan(AemControlPayloadHeader::LENGTH)
                                                                           : std::span<uint8_t const>{};
-        std::string line = std::format(
-            "CONTROL[{}] '{}' ({} x {}): ", config_.descriptor_index, object_name_, count_, control_value_type_name(value_type_));
+        std::string numbers;
         for (size_t i = 0; i + element_size_ <= values.size() && i / element_size_ < count_; i += element_size_) {
             double const shown = decode_element(value_type_, values.subspan(i)) * scales_[i / element_size_];
-            std::format_to(std::back_inserter(line), "{}{:g}", i == 0 ? "" : " ", shown);
+            std::format_to(std::back_inserter(numbers), "{}{:g}", i == 0 ? "" : " ", shown);
         }
-        std::print("{}{}\n", cmd == AEM_COMMAND_SET_CONTROL ? "SET ok — " : "", line);
+        print_line(cmd, shown_values(numbers));
         finish(EXIT_SUCCESS);
+    }
+
+    /// @p numbers as the control's values are shown: as they are, or, for a
+    /// control whose descriptor said its values are not known, as what the
+    /// control holds and the entity does not vouch for.
+    [[nodiscard]] auto shown_values(std::string const& numbers) const -> std::string
+    {
+        return unknown_ ? std::format("not known (holds {})", numbers) : numbers;
+    }
+
+    void print_line(uint16_t cmd, std::string const& shown) const
+    {
+        std::print(
+            "{}CONTROL[{}] '{}' ({} x {}): {}\n",
+            cmd == AEM_COMMAND_SET_CONTROL ? "SET ok — " : "",
+            config_.descriptor_index,
+            object_name_,
+            count_,
+            control_value_type_name(value_type_),
+            shown);
     }
 
     void finish(int code)
@@ -412,6 +437,8 @@ class AemControlHandler : public net::Pollable
     nanoavb::NanoAvbAemController controller_;
     std::array<uint8_t, 2048> payload_buf_{};
     uint16_t value_type_{0};
+    /// The u bit of the descriptor's value type: the entity does not know the values.
+    bool unknown_{false};
     uint16_t count_{0};
     size_t element_size_{0};
     /// Each value's scale (learn_scales).
