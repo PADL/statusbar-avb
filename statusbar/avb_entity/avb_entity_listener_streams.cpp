@@ -877,7 +877,7 @@ auto ListenerStreams::attach_rx(
     }
     ports_.at(avb_interface) = &port;
     auto rx = make_rx_handler(port, static_groups, avb_interface);
-    if (keep_handler) {
+    if (keep_handler || port.single_threaded()) {  // a single-threaded port's RX is its host's to drain
         return success(std::unique_ptr<net::Pollable>{std::move(rx)});
     }
     reactor.add(std::move(rx));
@@ -893,8 +893,13 @@ auto ListenerStreams::make_rx_handler(
     auto rx = std::make_unique<StreamRxHandler>(port, static_groups, [this, avb_interface] {
         (void)drain_port(avb_interface, realtime::GptpClock0::from_ns(current_gptp_ns()), net::rx_clock_now());
     });
-    if (keep_handler || port.single_threaded()) {  // a single-threaded port's RX is its host's to drain
-        return success(std::unique_ptr<net::Pollable>{std::move(rx)});
+    if (rx->groups_not_joined() != 0 && logger_) {
+        logger_->warning(
+            "stream rx: {} of the {} stream groups joined at the start could not be joined on AVB interface {}: "
+            "frames sent to them will not arrive",
+            rx->groups_not_joined(),
+            static_groups.size(),
+            avb_interface);
     }
     return rx;
 }
@@ -1897,6 +1902,9 @@ auto ListenerStreams::attach_ready(
     // the handler waits with nothing declared and declares Ready when it
     // appears; a registered Talker Failed gets Asking Failed.
     auto const result = components_.msrp(avb_interface).listener_attach(to_stream_id(stream_id), now, only);
+    if (logger_) {
+        log_attach_shortfall(avb_interface, stream_id, result);
+    }
     return result.has_value() && *result == nanoavb::ListenerReservationState::Ready;
 }
 
