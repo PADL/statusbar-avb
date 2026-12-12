@@ -520,6 +520,7 @@ void AvbEntityAudioIO::emit_packet(
     for (auto& slot : kit_.talker().slots_) {
         kit_.talker().transmit_if_due(slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now), samples, audio_buffer_);
     }
+    // The media thread logs nothing: what the port did not send goes with the next flush.
     (void)kit_.talker().flush_tx();
 }
 

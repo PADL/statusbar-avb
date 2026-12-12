@@ -374,6 +374,7 @@ void AvbEntityKit::configure_milan()
 {
     // Advertised, so reported from the start: no signal until the application says otherwise.
     for (auto const& spec : reports_signal_presence() ? std::span{talker_specs_} : std::span<StreamSpec const>{}) {
+        // A talker spec's index is below MAX_ENTITY_STREAMS, and an index past it is all this refuses.
         (void)talker_->set_signal_presence(spec.index, 0);
     }
 }
@@ -1531,6 +1532,7 @@ auto AvbEntityKit::install_stream_format(uint16_t const type, bool const output,
         return atdecc::AEM_STATUS_NOT_SUPPORTED;
     }
     if (auto const status = on_stream_format_changed_(type, spec.index, updated.format); status != atdecc::AEM_STATUS_SUCCESS) {
+        // Back to the format it had a moment ago: refused only where the first reshape was (no stream open).
         (void)reshape_stream(output, original);
         return status;
     }
@@ -1646,9 +1648,11 @@ void AvbEntityKit::rejoin_static_rx_groups()
 void AvbEntityKit::swap_static_rx_group(ieee::Eui48& held, ieee::Eui48 const& group)
 {
     if (held.is_set()) {
+        // A group the port did not hold is left as it is: nothing to undo.
         (void)stream_port_.port().leave_multicast(held);
     }
     if (group.is_set()) {
+        // Best effort, as the RX handler's joins at the start: a group not joined only keeps its frames away.
         (void)stream_port_.port().join_multicast(group);
     }
     held = group;
@@ -2416,7 +2420,7 @@ void AvbEntityKit::move_vlan_registrations(
     // Keep the VIDs settled listener streams still use (the inputs' VLANs are interface 0's).
     for (auto const& [vid, count] :
          avb_interface == 0 ? std::span{sink_vlans_} : std::span<std::pair<uint16_t, uint16_t> const>{}) {
-        (void)host_.components().mvrp_handler.register_vlan(vid, now);
+        host_.register_vlan(0, vid, now);
     }
 }
 
@@ -3589,7 +3593,7 @@ void AvbEntityKit::join_sink_vlan(uint16_t const vid, TimePoint const now)
     (void)sink_vlans_.try_push_back({vid, uint16_t{1}});
     // The Class A VID in use is the host's (always joined).
     if (vid != host_.components().msrp_handler.domain().sr_class_vid) {
-        (void)host_.components().mvrp_handler.register_vlan(vid, now);
+        host_.register_vlan(0, vid, now);
     }
 }
 
@@ -3870,6 +3874,7 @@ auto AvbEntityKit::start_declarations(net::MessageReactor& reactor, TimePoint co
     // then the configured default must not reach a listener (TALKER_DEST_MAC_FAIL).
     for (auto const& spec : talker_specs_) {
         if (auto const s = host_.components().talker_stream(spec.index); s.has_value() && !maap_of_talker(spec.index).ready()) {
+            // The stream was read from this index a line above, so it has its slot.
             (void)host_.components().configure_talker_stream(spec.index, s->stream_id, ieee::Eui48{}, s->stream_vlan_id);
         }
     }

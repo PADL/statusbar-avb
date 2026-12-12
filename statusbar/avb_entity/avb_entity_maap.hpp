@@ -391,6 +391,7 @@ class MaapAddressAcquirer
             // The media slot keeps its MAC; the control plane's is zeroed (Milan v1.2 Table 5.3).
             for (auto const idx : indices_) {
                 if (auto const s = components.talker_stream(idx); s.has_value()) {
+                    // The stream was read from this index a line above, so it has its slot.
                     (void)components.configure_talker_stream(idx, s->stream_id, ieee::Eui48{}, s->stream_vlan_id);
                 }
             }

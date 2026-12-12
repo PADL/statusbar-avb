@@ -302,6 +302,7 @@ class StreamPort
     void stamp_launch_time(uint64_t const handle, uint64_t const requested_ns) noexcept
     {
         if (int64_t const at = launch_time(requested_ns); at != 0) {
+            // A backend without launch time refuses it: the frame then goes untimed.
             (void)port_.tx_set_launch_time(handle, at);
         }
     }

@@ -263,6 +263,7 @@ AvbInfoMirrorPort::AvbInfoMirrorPort(std::string_view const interface_name, AvbI
     // ADP and AECP only (AvbInfoMirror::receive_frame): not woken by every
     // AVB stream frame on the segment.
     static constexpr std::array<uint8_t, 2> mirror_subtypes{avtp::AvtpSubtype::adp, avtp::AvtpSubtype::aecp};
+    // A filter the kernel refuses costs wake-ups only: receive_frame() reads ADP and AECP alone.
     (void)context_.set_subtype_filter(mirror_subtypes);
 }
 
