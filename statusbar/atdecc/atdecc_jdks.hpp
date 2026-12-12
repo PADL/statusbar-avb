@@ -16,6 +16,7 @@
 /// Public vendor control types:
 ///   70:B3:D5:ED:C0:00:00:00 = LOG_TEXT for logging string value control
 ///   70:B3:D5:ED:C0:00:00:01 = IPV4_PARAMETERS for IPv4 ethernet parameters
+///   70:B3:D5:ED:C0:00:00:02 = CPU_USAGE for how busy one CPU of the entity's host is
 
 #include "statusbar/atdecc/atdecc_aecp.hpp"
 #include "statusbar/atdecc/atdecc_aecp_aem.hpp"
@@ -80,6 +81,13 @@ inline constexpr Eui64 CONTROL_LOG_TEXT(0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00
 
 /// Vendor control type for IPv4 parameters
 inline constexpr Eui64 CONTROL_IPV4_PARAMETERS(0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x01);
+
+/// Vendor control type for how busy one CPU of the entity's host is: a read-only control of one
+/// linear value, 0 to 100, whose unit is PERCENT (IEEE 1722.1-2021 Table 7-78), the share of the time
+/// since the reading before that the CPU was not idle. IEEE 1722.1-2021 Table 7-93 has a control type
+/// for a temperature, a fan and a power supply, and none for a processor's load. An entity has one
+/// such control for each CPU it reports.
+inline constexpr Eui64 CONTROL_CPU_USAGE(0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x02);
 
 //
 // JDKS Log Control Constants

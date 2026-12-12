@@ -102,25 +102,27 @@ TEST(aem_control_types, known_vendor_types_name_themselves)
     EXPECT_EQ(control_type_name(meyer::CONTROL_TYPE_LED_INDICATOR_FIRMWARE_VERSION), "MEYER_LED_INDICATOR_FIRMWARE_VERSION");
     EXPECT_EQ(control_type_name(atdecc::jdks::CONTROL_LOG_TEXT), "JDKS_LOG_TEXT");
     EXPECT_EQ(control_type_name(atdecc::jdks::CONTROL_IPV4_PARAMETERS), "JDKS_IPV4_PARAMETERS");
+    EXPECT_EQ(control_type_name(atdecc::jdks::CONTROL_CPU_USAGE), "JDKS_CPU_USAGE");
 
     // The exact wire values the devices report.
     EXPECT_EQ(meyer::CONTROL_TYPE_ERASE_IDENTITY, (Eui64{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x10, 0x00, 0x2F}));
     EXPECT_EQ(meyer::CONTROL_TYPE_ENGINE_CODE, (Eui64{0x00, 0x1C, 0xAB, 0x00, 0x00, 0xF0, 0x00, 0x0C}));
     EXPECT_EQ(atdecc::jdks::CONTROL_LOG_TEXT, (Eui64{0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x00}));
+    EXPECT_EQ(atdecc::jdks::CONTROL_CPU_USAGE, (Eui64{0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x02}));
 
     // Neither vendor's OUI is the standard one; a sibling value in the
     // same vendor range that nobody registered stays generic.
     EXPECT_FALSE(is_standard_control_type(meyer::CONTROL_TYPE_ERASE_IDENTITY));
     EXPECT_FALSE(is_standard_control_type(atdecc::jdks::CONTROL_LOG_TEXT));
     EXPECT_EQ(control_type_name(Eui64{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x10, 0x00, 0x30}), "VENDOR_DEFINED");
-    EXPECT_EQ(control_type_name(Eui64{0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x02}), "VENDOR_DEFINED");
+    EXPECT_EQ(control_type_name(Eui64{0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x03}), "VENDOR_DEFINED");
 }
 
 TEST(aem_control_types, known_vendor_entries_enumerable_sorted_and_distinct)
 {
     auto const vendor = known_vendor_control_type_entries();
     auto const standard = standard_control_type_entries();
-    EXPECT_EQ(vendor.size(), size_t{13});
+    EXPECT_EQ(vendor.size(), size_t{14});
     for (size_t i = 1; i < vendor.size(); ++i) {
         EXPECT_TRUE(vendor[i - 1].type < vendor[i].type);
     }

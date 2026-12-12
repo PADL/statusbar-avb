@@ -110,7 +110,7 @@ static_assert(
 /// The vendor types the library knows, sorted ascending by EUI-64
 /// (Meyer's OUI 00:1c:ab sorts before JDKS's 70:b3:d5). Names carry the
 /// vendor as a prefix so they never collide with Table 7.4.
-constexpr std::array<ControlTypeEntry, 13> KNOWN_VENDOR_CONTROL_TYPES{{
+constexpr std::array<ControlTypeEntry, 14> KNOWN_VENDOR_CONTROL_TYPES{{
     {.type = meyer::CONTROL_TYPE_FAN_STATUS, .name = "MEYER_FAN_STATUS"},
     {.type = meyer::CONTROL_TYPE_TEMPERATURE, .name = "MEYER_TEMPERATURE"},
     {.type = meyer::CONTROL_TYPE_DC_SUPPLY, .name = "MEYER_DC_SUPPLY"},
@@ -124,6 +124,7 @@ constexpr std::array<ControlTypeEntry, 13> KNOWN_VENDOR_CONTROL_TYPES{{
     {.type = meyer::CONTROL_TYPE_ENGINE_CODE, .name = "MEYER_ENGINE_CODE"},
     {.type = jdks::CONTROL_LOG_TEXT, .name = "JDKS_LOG_TEXT"},
     {.type = jdks::CONTROL_IPV4_PARAMETERS, .name = "JDKS_IPV4_PARAMETERS"},
+    {.type = jdks::CONTROL_CPU_USAGE, .name = "JDKS_CPU_USAGE"},
 }};
 
 static_assert(
