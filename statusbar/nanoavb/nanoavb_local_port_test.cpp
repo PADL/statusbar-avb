@@ -301,7 +301,7 @@ TEST(nanoavb_local_port, a_local_client_sees_available_index_strictly_increase)
 TEST(nanoavb_local_port, a_local_discover_is_answered_while_the_network_is_down)
 {
     Bench bench;
-    (void)bench.components.adp_advertiser.stop(bench.time());
+    bench.components.adp_advertiser.stop(bench.time());
     auto client = open_client(bench.path);
     EXPECT_TRUE(send(client, entity_discover()));
     bench.pump();
