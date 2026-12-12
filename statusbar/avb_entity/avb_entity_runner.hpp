@@ -58,6 +58,7 @@
 #include "statusbar/stats/stats_atomic_wake_stats.hpp"
 #include "statusbar/status/status.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -112,9 +113,26 @@ inline void add_identity_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOC
 {
     specs.add<ieee::Eui64>("entity.id", "Entity ID (EUI-64)", entity.entity_id, [&entity](auto v) { entity.entity_id = v; });
     specs.add<ieee::Eui64>(
-        "entity.model_id", "Entity Model ID (EUI-64)", entity.entity_model_id, [&entity](auto v) { entity.entity_model_id = v; });
+        "entity.model_id",
+        "Entity Model ID (EUI-64). Not given, it is derived from the model: the same model has the same ID everywhere, "
+        "and any change of the model gives another",
+        entity.entity_model_id,
+        [&entity](auto v) { entity.entity_model_id = v; });
     specs.add_device(
         "interface", "Network interface (required, e.g. eth0)", "", [&entity](auto v) { entity.interface_name = std::string{v}; });
+    specs.add_device(
+        "interface_1",
+        "Network interface of AVB_INTERFACE 1, for an entity on two AVB networks (Milan v1.3 Section 8; not "
+        "'interface.1', which a configuration file could not hold beside 'interface'): its own gPTP, "
+        "ADP, MVRP, MSRP, MAAP and stream port, carrying the stream outputs the model puts on AVB_INTERFACE 1. Default "
+        "empty: the entity is on 'interface' alone.",
+        "",
+        [&entity](auto v) {
+            entity.further_interfaces.clear();
+            if (!std::string_view{v}.empty()) {
+                entity.further_interfaces.push_back({.name = std::string{v}});
+            }
+        });
     specs.add<std::string>("entity.name", "Entity name (shown in ATDECC controllers)", entity.entity_name, [&entity](auto v) {
         entity.entity_name = v;
     });
@@ -188,19 +206,30 @@ inline void add_atdecc_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCon
         "other SET_CONTROL (ENTITY_ACQUIRED / ENTITY_LOCKED).",
         entity.identify_bypasses_lock,
         [&entity](auto v) { entity.identify_bypasses_lock = v; });
+    specs.add<std::string>(
+        "identify.led",
+        "The LED that blinks while the IDENTIFY control is on (Milan v1.3 5.3.12): a kernel LED class directory, "
+        "e.g. /sys/class/leds/ACT. It goes back to what it did when identify is off. Empty: no LED, a log line only",
+        entity.identify_led,
+        [&entity](auto v) { entity.identify_led = std::string{v}; });
     specs.add<bool>(
         "atdecc.acquire_shared",
         "Grant an ACQUIRE_ENTITY without shutting the other controllers out: the acquirer is answered SUCCESS and "
         "reported as the owner, and any controller's SET and LOCK_ENTITY still goes through. For a controller that "
         "insists on acquiring the entity while another sets its controls. Default off: IEEE 1722.1-2021 7.4.1 "
-        "answers the others ENTITY_ACQUIRED. No effect under the Milan profile, which grants no acquisition.",
+        "answers the others ENTITY_ACQUIRED. No effect under the Milan profile, which grants no acquisition; its "
+        "variant atdecc.profile = 'milan13-shared-acquire' grants every one, and shuts nobody out, whatever this says.",
         entity.acquire_shared,
         [&entity](auto v) { entity.acquire_shared = v; });
     specs.add<std::string>(
         "atdecc.profile",
         "Where IEEE 1722.1-2021 and Milan v1.3 differ: 'classic' reads 1722.1 as written (every SET answered SUCCESS "
         "is notified, 7.5.2); 'milan13' applies Milan v1.3 (a SET to the value already in force is not notified, "
-        "5.4.5.3). Default empty: the model decides, milan13 when entity.milan is set, classic otherwise.",
+        "5.4.5.3), and makes the entity a Milan device that answers the MVU commands, whatever entity.milan says; "
+        "'milan13-shared-acquire' is milan13 with every ACQUIRE_ENTITY answered SUCCESS, which Milan v1.3 5.4.2.1 never "
+        "answers: the acquisition keeps no other controller out and a second controller's is granted at once, for "
+        "controllers that will not use an entity they cannot acquire. "
+        "Default empty: the model decides, milan13 when entity.milan is set, classic otherwise.",
         entity.atdecc_profile,
         [&entity](auto v) { entity.atdecc_profile = std::string{v}; });
     add_local_atdecc_arg_specs(specs, entity);
@@ -223,6 +252,14 @@ inline void add_gptp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfi
         "Default /var/run/ptp4l.",
         entity.gptp_ptp4l_uds,
         [&entity](auto v) { entity.gptp_ptp4l_uds = std::string{v}; });
+    specs.add<std::string>(
+        "gptp.ptp4l_uds_1",
+        "AVB interface 1's ptp4l management socket (with interface_1 and gptp.grandmaster_source=ptp4l): each "
+        "interface is its own gPTP end station with its own ptp4l. Default 'auto': /var/run/ptp4l-<interface_1>, the "
+        "socket of linuxptp4avb's gptp@<interface_1> instance. Empty: interface 1's grandmaster comes from the "
+        "Announces it sees.",
+        entity.gptp_ptp4l_uds_1,
+        [&entity](auto v) { entity.gptp_ptp4l_uds_1 = std::string{v}; });
     specs.add<uint8_t>(
         "gptp.ptp4l_domain",
         "ptp4l's domainNumber: it answers management only in its own domain. Default 0.",
@@ -237,14 +274,15 @@ inline void add_milan_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConf
         "entity.milan",
         "The model is a Milan PAAD-AE: answer GET_MILAN_INFO (Milan v1.3 5.4.4.1) and the other MVU commands, and "
         "take milan13 as the profile unless atdecc.profile says otherwise. Default off: a plain 1722.1 entity, which "
-        "leaves every MVU command unanswered.",
+        "leaves every MVU command unanswered, unless atdecc.profile is milan13.",
         entity.milan,
         [&entity](auto v) { entity.milan = v; });
     specs.add<uint32_t>(
         "milan.features_flags",
-        "GET_MILAN_INFO features_flags (Milan v1.3 Table 5.17): REDUNDANCY 1, TALKER_DYNAMIC_MAPPINGS_WHILE_RUNNING 2, "
+        "GET_MILAN_INFO features_flags (Milan v1.3 Table 5.17): TALKER_DYNAMIC_MAPPINGS_WHILE_RUNNING 2, "
         "TALKER_SIGNAL_PRESENCE 8. Default 0. MVU_BINDING (4) is set by the entity under the Milan profile and cleared "
-        "under any other, whatever is given here.",
+        "under any other, REDUNDANCY (1) while it runs a redundant pair of streams on two AVB interfaces, whatever is "
+        "given here.",
         entity.milan_features_flags,
         [&entity](auto v) { entity.milan_features_flags = v; });
     specs.add<std::string>(
@@ -937,40 +975,10 @@ class EntityMainLoop
 
     void watch_grandmaster()
     {
-        if (net_handlers != nullptr) {
-            net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
-                .grandmaster_id_changed =
-                    [&entity = entity](
-                        int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
-                        auto const id = grandmaster_id.span();
-                        logging::console().status(
-                            "gPTP: Grandmaster changed to {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} "
-                            "(priority1={}, priority2={})",
-                            id[0],
-                            id[1],
-                            id[2],
-                            id[3],
-                            id[4],
-                            id[5],
-                            id[6],
-                            id[7],
-                            announce.grandmaster_priority1.get(),
-                            announce.grandmaster_priority2.get());
-                        nanoavb::report_grandmaster(
-                            entity.components(),
-                            grandmaster_id,
-                            announce.header.domain_number.get(),
-                            std::chrono::steady_clock::now());
-                        auto const sm_now = std::chrono::steady_clock::now();
-                        entity.on_gptp_announce(sm_now, true);
-                    },
-                .grandmaster_lost =
-                    [&entity = entity, handlers = net_handlers](int64_t /*now_ns*/) {
-                        logging::console().status(
-                            "gPTP: Grandmaster lost ({})", logging::static_str(handlers->gptp_handler().grandmaster_lost_reason()));
-                        nanoavb::report_grandmaster(
-                            entity.components(), gptp::ClockIdentity{}, 0, std::chrono::steady_clock::now());
-                    }});
+        for (uint16_t i = 0; i < avb_interfaces_of(entity); ++i) {
+            if (auto* const handlers = entity_net_handlers(entity, i); handlers != nullptr) {
+                handlers->gptp_handler().set_callbacks(grandmaster_callbacks(i, handlers));
+            }
         }
     }
 
@@ -1072,7 +1080,6 @@ class EntityMainLoop
                 logging::console().status("State: {} -> {}", logging::static_str(last_state), logging::static_str(current_state));
             }
             last_state = current_state;
-            lock_timeout_reported = false;
         }
     }
 
@@ -1118,14 +1125,12 @@ class EntityMainLoop
     {
         reactor_cycle();
         auto const now = std::chrono::steady_clock::now();
-        auto const current_state = watch_state(now);
-        poll_grandmaster_edge(TimePoint{now.time_since_epoch()});
-        // The gPTP watchdog reports once per stay in Init (as EntityUpkeep): on_timeout
-        // leaves the entity in Init, so re-arming it would log the timeout every period.
-        if (current_state == "Init" && !lock_timeout_reported && now - last_state_change_time > GPTP_LOCK_TIMEOUT) {
-            entity.on_timeout(TimePoint{now.time_since_epoch()});
-            lock_timeout_reported = true;
-        }
+        watch_state();
+        // Each interface's grandmaster edge and lock timeout, here on the reactor/main thread (NOT the
+        // SCHED_FIFO media-timer callback) so the non-atomic SM/MSRP stack is only ever driven from one
+        // thread. First-acquire is also handled promptly by the grandmaster_id_changed callback.
+        interface_watch->cycle(now);
+        follow_interface_1_clock(now);
         print_telemetry(timer, now);
     }
 
@@ -1214,7 +1219,6 @@ class EntityMainLoop
 
     // What the loop last saw of the entity; set by begin_monitoring() after the link is up.
     decltype(std::declval<Entity&>().state_string()) last_state{};
-    bool lock_timeout_reported{false};  // the gPTP watchdog fired in this stay in the state
     std::chrono::steady_clock::time_point last_telemetry_time{};
 
     logging::LogCollector<4> log_collector;
