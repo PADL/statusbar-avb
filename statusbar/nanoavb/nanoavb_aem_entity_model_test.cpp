@@ -2439,6 +2439,17 @@ auto i32_at(std::span<uint8_t const> bytes, size_t const offset) -> int32_t
     return static_cast<int32_t>(q.get());
 }
 
+/// The doublet at @p offset of @p bytes; 0 when they end before it.
+auto u16_at(std::span<uint8_t const> bytes, size_t const offset) -> uint16_t
+{
+    if (bytes.size() < offset + 2) {
+        return 0;
+    }
+    ieee::doublet_t raw{};
+    span_load(raw, bytes.subspan(offset, 2));
+    return raw.get();
+}
+
 /// The items an array control of make_blob_with_array_control() authors.
 constexpr std::array<int32_t, 3> ARRAY_AUTHORED{7, 8, 9};
 
@@ -2502,6 +2513,78 @@ auto items_at(std::span<uint8_t const> bytes, size_t const offset) -> std::array
 }
 
 }  // namespace
+
+// IEEE 1722.1-2021 7.3.6.1: the u bit of control_value_type says the "Control value stated in this
+// descriptor is not known or does not yet exist". An entity that could not measure a control says so, and
+// READ_DESCRIPTOR serves the bit set until it says the values are known. It is run-time state: the blob
+// the model is, and so the entity model ID made from it, are what they were, and GET_CONTROL, which
+// carries values alone, answers as before.
+TEST(control, an_entity_says_when_a_controls_values_are_not_known)
+{
+    auto blob = make_blob_with_array_control(true);
+    auto const authored_blob = blob;
+    auto storage_result = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage_result.has_value());
+    DescriptorStorageHandler handler{*storage_result};
+    AemCommandHandler cmd_handler{handler};
+    std::array<uint8_t, 4> const get_body{0x00, DESCRIPTOR_CONTROL, 0x00, 0x00};
+    std::array<uint8_t, 8> const read_body{0x00, 0x00, 0x00, 0x00, 0x00, DESCRIPTOR_CONTROL, 0x00, 0x00};
+    // In a READ_DESCRIPTOR response: 4 octets, then the descriptor.
+    constexpr size_t value_type = 4 + offsetof(DescriptorControl, control_value_type);
+    constexpr uint16_t known = atdecc::aem::CONTROL_VALUE_TYPE_READONLY_FLAG | atdecc::aem::CONTROL_ARRAY_INT32;
+    constexpr uint16_t unknown = known | atdecc::aem::CONTROL_VALUE_TYPE_UNKNOWN_FLAG;
+    auto const served = [&cmd_handler, &read_body] {
+        return run_aem_command(cmd_handler, atdecc::AEM_COMMAND_READ_DESCRIPTOR, read_body).bytes;
+    };
+
+    // Nothing said: the descriptor is as the model has it.
+    auto const authored = served();
+    EXPECT_EQ(u16_at(authored, value_type), known);
+
+    // Not known: the u bit, and nothing else of the descriptor. Saying it again changes nothing.
+    EXPECT_TRUE(handler.set_control_values_unknown(0, true));
+    EXPECT_FALSE(handler.set_control_values_unknown(0, true));
+    auto marked = served();
+    EXPECT_EQ(u16_at(marked, value_type), unknown);
+    marked[value_type] = authored[value_type];
+    EXPECT_TRUE(marked == authored);
+    // The value type an entity asks of is the type alone, whatever the bit.
+    EXPECT_TRUE(handler.control_value_type(0) == std::optional<uint16_t>{atdecc::aem::CONTROL_ARRAY_INT32});
+    // GET_CONTROL carries the values, the ones the control had.
+    auto const values = run_aem_command(cmd_handler, atdecc::AEM_COMMAND_GET_CONTROL, get_body);
+    EXPECT_EQ(values.status, AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(items_at(values.bytes, 4) == ARRAY_AUTHORED);
+
+    // Known again: the bit is served clear.
+    EXPECT_TRUE(handler.set_control_values_unknown(0, false));
+    EXPECT_FALSE(handler.set_control_values_unknown(0, false));
+    EXPECT_EQ(u16_at(served(), value_type), known);
+    // The model the entity serves from is untouched throughout.
+    EXPECT_TRUE(blob == authored_blob);
+}
+
+// A model may author the u bit for a control the entity measures: the entity saying the values are known
+// serves it clear, where a control it says nothing of keeps what its model has.
+TEST(control, an_entity_that_knows_a_controls_values_clears_the_bit_its_model_authors)
+{
+    auto blob = make_blob_with_array_control(true);
+    constexpr size_t authored_type = 20 + 12 + offsetof(DescriptorControl, control_value_type);
+    blob[authored_type] |= 0x40;  // the u bit, in the high octet of control_value_type
+    auto storage_result = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage_result.has_value());
+    DescriptorStorageHandler handler{*storage_result};
+    AemCommandHandler cmd_handler{handler};
+    std::array<uint8_t, 8> const read_body{0x00, 0x00, 0x00, 0x00, 0x00, DESCRIPTOR_CONTROL, 0x00, 0x00};
+    constexpr size_t value_type = 4 + offsetof(DescriptorControl, control_value_type);
+    constexpr uint16_t known = atdecc::aem::CONTROL_VALUE_TYPE_READONLY_FLAG | atdecc::aem::CONTROL_ARRAY_INT32;
+    constexpr uint16_t unknown = known | atdecc::aem::CONTROL_VALUE_TYPE_UNKNOWN_FLAG;
+
+    EXPECT_EQ(u16_at(run_aem_command(cmd_handler, atdecc::AEM_COMMAND_READ_DESCRIPTOR, read_body).bytes, value_type), unknown);
+    // The first word of a control is a change in what the entity has said, though the bit is as it was.
+    EXPECT_TRUE(handler.set_control_values_unknown(0, false));
+    EXPECT_EQ(u16_at(run_aem_command(cmd_handler, atdecc::AEM_COMMAND_READ_DESCRIPTOR, read_body).bytes, value_type), known);
+    EXPECT_TRUE(handler.control_value_type(0) == std::optional<uint16_t>{atdecc::aem::CONTROL_ARRAY_INT32});
+}
 
 // The units an array's items share are read for an entity that writes a measurement in the control's
 // own scale: the code, and the power of ten the numbers on the wire are multiplied by (IEEE

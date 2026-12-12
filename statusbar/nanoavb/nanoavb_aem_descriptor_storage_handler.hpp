@@ -424,6 +424,7 @@ class DescriptorStorageHandler : public AemEntityHandler
         }
         apply_object_name(id.ref, desc.object_name);  // READ_DESCRIPTOR agrees with SET_NAME
         apply_current_control_values(id.ref, desc);   // ... and with GET_CONTROL
+        apply_control_values_known(id.ref, desc);     // ... and says whether the entity knows them
         return true;
     }
 
@@ -1236,6 +1237,28 @@ class DescriptorStorageHandler : public AemEntityHandler
             control_base_type(*blob), blob->subspan(std::min(values_offset, blob->size())), item);
     }
 
+    /// Whether the entity knows the values of CONTROL @p descriptor_index of configuration 0, from
+    /// now on. While @p unknown, READ_DESCRIPTOR serves the control with the u bit of its
+    /// control_value_type set: "Control value stated in this descriptor is not known or does not yet
+    /// exist" (IEEE 1722.1-2021 7.3.6.1). Once it is not, the bit is served clear, whatever the model
+    /// authors. A control the entity has said nothing of is served as its model has it. For an
+    /// entity that measures a control and could not read one of its values: the value stays as it
+    /// was, and the bit is what says not to trust it.
+    ///
+    /// It is run-time state: the model, and the entity model ID made from it, are what they were.
+    /// GET_CONTROL carries values alone, so a controller learns of the bit from the descriptor, and
+    /// no notification tells of its change. Whether the call changed what is served; false too when
+    /// more controls have been spoken of than MAX_KNOWN_CONTROL_STATES, and this one is new.
+    auto set_control_values_unknown(uint16_t const descriptor_index, bool const unknown) -> bool
+    {
+        auto* const said = find_state(control_knowledge_, by_index(descriptor_index));
+        if (said != nullptr) {
+            return std::exchange(said->unknown, unknown) != unknown;
+        }
+        return control_knowledge_.try_push_back(ControlKnowledge{.descriptor_index = descriptor_index, .unknown = unknown}) !=
+            nullptr;
+    }
+
   private:
     statusbar::sg14::inplace_vector<ClockDomainState, MAX_CLOCK_DOMAIN_STATES> clock_domain_states_;
 
@@ -1273,6 +1296,28 @@ class DescriptorStorageHandler : public AemEntityHandler
     [[nodiscard]] auto find_control_state(uint16_t const descriptor_index) const noexcept -> ControlState const*
     {
         return find_state(control_states_, by_index(descriptor_index));
+    }
+
+    /// What the entity has said of whether it knows a CONTROL's values (set_control_values_unknown).
+    /// Few controls are measured, so few are spoken of.
+    static constexpr size_t MAX_KNOWN_CONTROL_STATES = 64;
+    struct ControlKnowledge
+    {
+        uint16_t descriptor_index{0};
+        bool unknown{false};
+    };
+
+    /// The u bit of @p desc's control_value_type as the entity has said it is for the control
+    /// (set_control_values_unknown); left as the model has it for one it has said nothing of.
+    void apply_control_values_known(DescriptorRef const ref, atdecc::aem::DescriptorControl& desc) const noexcept
+    {
+        auto const* const said = find_state(control_knowledge_, by_index(ref.descriptor_index));
+        if (said == nullptr) {
+            return;
+        }
+        auto const without = static_cast<uint16_t>(desc.control_value_type.get() & ~atdecc::aem::CONTROL_VALUE_TYPE_UNKNOWN_FLAG);
+        desc.control_value_type =
+            static_cast<uint16_t>(without | (said->unknown ? atdecc::aem::CONTROL_VALUE_TYPE_UNKNOWN_FLAG : uint16_t{0}));
     }
 
     /// Where a control's current values sit in its value_details: the size of one, the first one's
@@ -1505,6 +1550,7 @@ class DescriptorStorageHandler : public AemEntityHandler
     }
 
     statusbar::sg14::inplace_vector<ControlState, MAX_CONTROL_STATES> control_states_;
+    statusbar::sg14::inplace_vector<ControlKnowledge, MAX_KNOWN_CONTROL_STATES> control_knowledge_;
     statusbar::sg14::inplace_function<uint8_t(uint16_t, std::span<uint8_t const>), 64> on_control_changed_{};
 
     // MATRIX built-in machinery. DescriptorMatrix wire offsets and the
