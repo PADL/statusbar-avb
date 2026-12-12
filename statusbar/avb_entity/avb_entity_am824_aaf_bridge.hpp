@@ -154,7 +154,7 @@ class AvbEntityAm824AafBridge
     void set_interface_usable(uint16_t const i, bool const usable) noexcept { kit_.set_interface_usable(i, usable); }
     /// The TX kick off the media tick, at @p now (AvbEntityKit::kick_stream_tx), and the media tick taking
     /// it back when the kicker will not run.
-    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }
+    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { (void)kit_.kick_stream_tx(now); }
     void kick_from_media_tick() { kit_.kick_from_media_tick(); }
 
     /// The media tick (SCHED_FIFO media thread): for each packet of the wake, the media clock
