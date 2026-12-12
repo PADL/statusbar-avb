@@ -723,6 +723,11 @@ class MsrpHandler
     /// the stream. Called again with other parameters for a stream already
     /// declared, the participant leaves the old value first and holds the
     /// new one for two LeaveAll periods (IEEE 802.1Q 35.2.2.8).
+    ///
+    /// A stream handed over here that the handler did not have (one new to
+    /// it, or one the entity withdrew) may have a Listener registered
+    /// already: on_talker_listener is told of one that permits transmit from
+    /// inside this call, with @p now (hand_talker_over).
     /// Errors: NanoAvbError::SrpRegistrationFailed (table full), the participant's.
     [[nodiscard]] auto talker_advertise(TalkerStreamSrpInfo const& info, TimePoint now) -> StatusValue<size_t>
     {
@@ -732,9 +737,9 @@ class MsrpHandler
             return idx;
         }
         ensure_started(now);
-        if (Status const followed = follow_talker(talker_streams_[*idx], now); !followed) {
+        if (Status const handed = hand_talker_over(talker_streams_[*idx], now); !handed) {
             talker_streams_ = kept;
-            return failure(followed.error());
+            return failure(handed.error());
         }
         return idx;
     }
@@ -1271,20 +1276,19 @@ class MsrpHandler
     }
 
     /// @p stream, in the table with the parameters just handed over, is
-    /// declared or left waiting as talker_wanted() says. When the handler did
+    /// declared or left waiting as talker_wanted() says (follow_talker). When the handler did
     /// not have it before (Idle: new to the table, or withdrawn), the
     /// Listener the port may already have registered for it is told of.
-    void hand_talker_over(TalkerStreamSrpInfo& stream, TimePoint const now)
+    [[nodiscard]] auto hand_talker_over(TalkerStreamSrpInfo& stream, TimePoint const now) -> Status
     {
         bool const had = stream.state != TalkerReservationState::Idle;
-        if (talker_wanted(stream.stream_id, now)) {
-            declare_talker(stream, now);
-        } else {
-            stand_talker_down(stream, now);
+        if (Status const followed = follow_talker(stream, now); !followed) {
+            return followed;
         }
         if (!had) {
             tell_of_registered_listener(stream.stream_id, now);
         }
+        return success();
     }
 
     /// A Listener registered for @p sid that permits transmit, told to
