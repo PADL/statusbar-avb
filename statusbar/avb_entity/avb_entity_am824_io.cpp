@@ -224,7 +224,8 @@ auto AvbEntityAm824IO::open_data_plane(net::MessageReactor& reactor) -> Status
         return status;
     }
     open_stream_port();
-    // Transmit on the stream port (PTP-thread egress).
+    // Transmit on the stream port (PTP-thread egress). A port that did not open is all open_tx()
+    // refuses, and open_stream_port() said so: the entity then runs with no streams.
     (void)talker_.open_tx(stream_port_);
     attach_stream_rx(reactor);
     return success();

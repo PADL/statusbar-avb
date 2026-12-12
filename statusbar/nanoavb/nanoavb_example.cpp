@@ -594,7 +594,8 @@ std::unique_ptr<statusbar::nanoavb::NanoAvbComponents> create_nanoavb_components
     auto components = std::make_unique<NanoAvbComponents>(create_entity_model(), example_adp_config(), 2, 4, 2);
     configure_example_streams(*components);
 
-    // Register VLAN with MVRP and set the MSRP SR-class domain.
+    // Register VLAN with MVRP and set the MSRP SR-class domain. Nothing here refuses the VLAN:
+    // 2 is a VLAN ID, and a handler just made holds no VLAN of the network's to be full of.
     (void)components->mvrp_handler.register_vlan(2, statusbar::sm::Clock::now());
     components->msrp_handler.set_domain(DomainInfo{
         .sr_class_id = 6,        // SR Class A
