@@ -2503,6 +2503,26 @@ auto items_at(std::span<uint8_t const> bytes, size_t const offset) -> std::array
 
 }  // namespace
 
+// The units an array's items share are read for an entity that writes a measurement in the control's
+// own scale: the code, and the power of ten the numbers on the wire are multiplied by (IEEE
+// 1722.1-2021 7.3.3). They sit after the four numbers the items share.
+TEST(control, the_units_of_an_array_control_are_read_from_its_descriptor)
+{
+    auto blob = make_blob_with_array_control(true);
+    // The blob's one descriptor follows the 20-octet header and its 12-octet table entry.
+    constexpr size_t units = 20 + 12 + DescriptorControl::LENGTH + (4 * 4);
+    blob[units] = 0xFF;  // a multiplier of -1: tenths
+    blob[units + 1] = atdecc::aem::UNIT_CODE_KELVIN;
+    auto storage_result = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage_result.has_value());
+    DescriptorStorageHandler const handler{*storage_result};
+
+    auto const tenths_of_a_kelvin = std::optional{atdecc::aem::ControlUnits{-1, atdecc::aem::UNIT_CODE_KELVIN}};
+    EXPECT_TRUE(handler.control_value_units(0, 0) == tenths_of_a_kelvin);
+    EXPECT_TRUE(handler.control_value_units(0, 2) == tenths_of_a_kelvin);  // every item's
+    EXPECT_FALSE(handler.control_value_units(1, 0).has_value());           // no such control
+}
+
 // An array control's values are its items: GET_CONTROL carries them one after another, as many as the
 // descriptor's number_of_values, from the descriptor's own value_details until one is set (IEEE
 // 1722.1-2021 7.3.6.2.3). A SET_CONTROL carries as many, and READ_DESCRIPTOR shows what was set where the

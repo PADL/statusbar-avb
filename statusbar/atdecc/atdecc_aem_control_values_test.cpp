@@ -208,3 +208,51 @@ TEST(aem_control_values, a_linear_value_is_within_its_range_and_on_its_step)
 }
 
 TEST_MAIN(statusbar_atdecc, atdecc_aem_control_values_test)
+
+// IEEE 1722.1-2021 7.3.3: a value's units are a code and a power of ten. A linear control's entry
+// holds its own after its five numbers; an array's items share one, after the four numbers they share.
+TEST(aem_control_values, the_units_of_a_value_are_read_from_where_its_value_type_keeps_them)
+{
+    using statusbar::atdecc::aem::control_value_units;
+    using statusbar::atdecc::aem::control_value_units_offset;
+
+    // Two LINEAR_INT16 entries of 14 octets: the units of the second are at 14 + 10.
+    EXPECT_TRUE(control_value_units_offset(CONTROL_LINEAR_INT16, 0) == std::optional<size_t>{10});
+    EXPECT_TRUE(control_value_units_offset(CONTROL_LINEAR_INT16, 1) == std::optional<size_t>{24});
+    std::array<uint8_t, 28> linear{};
+    linear[10] = 0x00;
+    linear[11] = UNIT_CODE_PERCENT;
+    linear[24] = 0xFF;
+    linear[25] = UNIT_CODE_KELVIN;
+    auto const percent = std::optional{ControlUnits{0, UNIT_CODE_PERCENT}};
+    auto const tenths_of_a_kelvin = std::optional{ControlUnits{-1, UNIT_CODE_KELVIN}};
+    EXPECT_TRUE(control_value_units(CONTROL_LINEAR_INT16, linear, 0) == percent);
+    EXPECT_TRUE(control_value_units(CONTROL_LINEAR_INT16, linear, 1) == tenths_of_a_kelvin);
+    // A third entry the details do not hold.
+    EXPECT_FALSE(control_value_units(CONTROL_LINEAR_INT16, linear, 2).has_value());
+
+    // An ARRAY_INT16 of any number of items: one units field, after minimum, maximum, step and default.
+    EXPECT_TRUE(control_value_units_offset(CONTROL_ARRAY_INT16, 0) == std::optional<size_t>{8});
+    EXPECT_TRUE(control_value_units_offset(CONTROL_ARRAY_INT16, 3) == std::optional<size_t>{8});
+    EXPECT_TRUE(control_value_units_offset(CONTROL_ARRAY_FLOAT, 1) == std::optional<size_t>{16});
+    std::array<uint8_t, 16> array{};
+    array[8] = 0xFF;
+    array[9] = UNIT_CODE_KELVIN;
+    EXPECT_TRUE(control_value_units(CONTROL_ARRAY_INT16, array, 0) == tenths_of_a_kelvin);
+    EXPECT_TRUE(control_value_units(CONTROL_ARRAY_INT16, array, 1) == tenths_of_a_kelvin);
+    // Details that end inside the units field, and a value type that has none.
+    EXPECT_FALSE(control_value_units(CONTROL_ARRAY_INT16, std::span<uint8_t const>{array}.first(9), 0).has_value());
+    EXPECT_FALSE(control_value_units_offset(CONTROL_UTF8, 0).has_value());
+    EXPECT_FALSE(control_value_units(CONTROL_UTF8, array, 0).has_value());
+}
+
+// The multiplier is a signed power of ten: -1 makes tenths of the numbers on the wire.
+TEST(aem_control_values, the_scale_of_units_is_ten_to_their_multiplier)
+{
+    using statusbar::atdecc::aem::units_scale;
+    auto const scale = [](int8_t const multiplier) { return units_scale(ControlUnits{multiplier, UNIT_CODE_PERCENT}); };
+    EXPECT_EQ(scale(0), 1.0);
+    EXPECT_EQ(scale(-1), 0.1);
+    EXPECT_EQ(scale(-2), 0.01);
+    EXPECT_EQ(scale(3), 1000.0);
+}

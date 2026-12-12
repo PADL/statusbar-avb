@@ -32,13 +32,16 @@
 /// per-family layouts.
 
 #include "statusbar/atdecc/atdecc_aem_units.hpp"
+#include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/ieee/ieee.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -298,6 +301,43 @@ struct LinearValueEntry
 [[nodiscard]] constexpr auto array_current_offset(size_t const element_size) noexcept -> size_t
 {
     return (element_size * 4) + 4;
+}
+
+/// Byte offset, within the value_details of a control of @p value_type
+/// (without its r and u bits), of the units of its value @p item. A linear
+/// control's entry holds its own, after its five numbers (Table 7.13); an
+/// array's items share one, after the four numbers they share (IEEE
+/// 1722.1-2021 Table 7-124). nullopt for a value type that is neither.
+[[nodiscard]] inline auto control_value_units_offset(uint16_t const value_type, size_t const item) noexcept -> std::optional<size_t>
+{
+    size_t const elem = control_value_element_size(value_type);
+    if (is_linear_value_type(value_type)) {
+        return (item * linear_entry_size(elem)) + (elem * 5);
+    }
+    return is_array_value_type(value_type) ? std::optional<size_t>{elem * 4} : std::nullopt;
+}
+
+/// The units of value @p item of a control of @p value_type whose
+/// value_details are @p details: the unit code, and the power of ten the
+/// numbers on the wire are multiplied by (IEEE 1722.1-2021 7.3.3). nullopt
+/// for a value type with no units field, and for details that end before it.
+[[nodiscard]] inline auto control_value_units(
+    uint16_t const value_type, std::span<uint8_t const> const details, size_t const item) noexcept -> std::optional<ControlUnits>
+{
+    auto const offset = control_value_units_offset(value_type, item);
+    if (!offset.has_value() || details.size() < *offset + sizeof(ControlUnits)) {
+        return std::nullopt;
+    }
+    ControlUnits units{};
+    span_load(units, details.subspan(*offset, sizeof(ControlUnits)));
+    return units;
+}
+
+/// What a number on the wire is multiplied by to be in the unit itself: 10
+/// to the power of @p units' multiplier, 0.1 for a control that holds tenths.
+[[nodiscard]] inline auto units_scale(ControlUnits const units) noexcept -> double
+{
+    return std::pow(10.0, static_cast<double>(units.signed_multiplier()));
 }
 
 namespace detail {

@@ -1220,6 +1220,22 @@ class DescriptorStorageHandler : public AemEntityHandler
         return get_control(ref, out);
     }
 
+    /// The units of value @p item of CONTROL @p descriptor_index of configuration 0: the unit code, and
+    /// the power of ten its numbers on the wire are multiplied by (IEEE 1722.1-2021 7.3.3). For an
+    /// entity that writes a measurement into a control in the control's own scale. nullopt for no
+    /// such control, and for one whose value type has no units field or whose descriptor ends before it.
+    [[nodiscard]] auto control_value_units(uint16_t const descriptor_index, size_t const item) const
+        -> std::optional<atdecc::aem::ControlUnits>
+    {
+        auto const blob = storage_.get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, descriptor_index);
+        if (!blob.has_value() || blob->size() < atdecc::aem::DescriptorControl::LENGTH) {
+            return std::nullopt;
+        }
+        size_t const values_offset = control_field(*blob, CONTROL_VALUES_OFFSET_FIELD);
+        return atdecc::aem::control_value_units(
+            control_base_type(*blob), blob->subspan(std::min(values_offset, blob->size())), item);
+    }
+
   private:
     statusbar::sg14::inplace_vector<ClockDomainState, MAX_CLOCK_DOMAIN_STATES> clock_domain_states_;
 
