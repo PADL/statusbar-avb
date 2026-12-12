@@ -418,7 +418,10 @@ struct MsrpCallbacks
     /// streams changes. `ready` is true when at least one registered listener
     /// permits transmit on `stream_id` (the talker may start sending), false
     /// otherwise. Fires from receive_packet()/tick() on listener register/leave,
-    /// told that call's time: the talker drives its own SM from it.
+    /// told that call's time: the talker drives its own SM from it. It also
+    /// fires, with `ready` true, from inside the talker_advertise() that hands
+    /// over a stream whose Listener was registered before the handler had the
+    /// stream: no register would follow to tell of that one.
     statusbar::sg14::inplace_function<void(StreamId const& stream_id, bool ready, TimePoint now), 64> on_talker_listener;
 
     /// Called when the Class A Domain in force changed: adopted from the
@@ -666,18 +669,17 @@ class MsrpHandler
     /// the stream. Called again with other parameters for a stream already
     /// declared, the participant leaves the old value first and holds the
     /// new one for two LeaveAll periods (IEEE 802.1Q 35.2.2.8).
+    ///
+    /// A stream handed over here that the handler did not have (one new to
+    /// it, or one the entity withdrew) may have a Listener registered
+    /// already: on_talker_listener is told of one that permits transmit from
+    /// inside this call, with @p now (hand_talker_over).
     [[nodiscard]] auto talker_advertise(TalkerStreamSrpInfo const& info, TimePoint now) -> StatusValue<size_t>
     {
         auto const idx = remember_talker(info);
-        if (!idx) {
-            return idx;
-        }
-        ensure_started(now);
-        auto& stream = talker_streams_[*idx];
-        if (talker_wanted(stream.stream_id, now)) {
-            declare_talker(stream, now);
-        } else {
-            stand_talker_down(stream, now);
+        if (idx) {
+            ensure_started(now);
+            hand_talker_over(talker_streams_[*idx], now);
         }
         return idx;
     }
@@ -1118,6 +1120,40 @@ class MsrpHandler
         fv.set_priority(stream.priority);
         fv.set_rank(statusbar::srp::msrp::RANK_NON_EMERGENCY);
         fv.accumulated_latency = stream.accumulated_latency;
+    }
+
+    /// @p stream, in the table with the parameters just handed over, is
+    /// declared or left waiting as talker_wanted() says. When the handler did
+    /// not have it before (Idle: new to the table, or withdrawn), the
+    /// Listener the port may already have registered for it is told of.
+    void hand_talker_over(TalkerStreamSrpInfo& stream, TimePoint const now)
+    {
+        bool const had = stream.state != TalkerReservationState::Idle;
+        if (talker_wanted(stream.stream_id, now)) {
+            declare_talker(stream, now);
+        } else {
+            stand_talker_down(stream, now);
+        }
+        if (!had) {
+            tell_of_registered_listener(stream.stream_id, now);
+        }
+    }
+
+    /// A Listener registered for @p sid that permits transmit, told to
+    /// on_talker_listener at @p now. MRP indicates a registration once, when
+    /// it is made (IEEE 802.1Q-2022 Table 10-4: Join on MT to IN; a rJoinIn!
+    /// in IN and a LeaveAll's IN, LV, IN indicate nothing), and
+    /// notify_talker_listener() passes an indication on only for a stream in
+    /// the table. One made before the stream was handed over (a talker back
+    /// from a restart, its bridge still declaring the Listener of the stream
+    /// it was sending) is therefore never indicated again: it is read here,
+    /// once. A Listener that does not permit transmit is not told of: no
+    /// change is the same as nothing told yet.
+    void tell_of_registered_listener(StreamId const& sid, TimePoint const now)
+    {
+        if (callbacks_.on_talker_listener && participant_.listener_permits_transmit(sid)) {
+            callbacks_.on_talker_listener(sid, true, now);
+        }
     }
 
     /// @p stream waits for a listener: what it declared is withdrawn.

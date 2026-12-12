@@ -869,6 +869,58 @@ TEST(avb_entity_kit_talker, a_restarted_milan_kit_holds_its_addresses_valid_agai
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{7}}));
 }
 
+namespace {
+
+/// A bridge on the wire declares Listener Ready for @p stream_id from @p from on, its PDUs handed
+/// to the kit's MSRP handler: what a bridge does toward a talker whose stream a listener behind it
+/// has asked for.
+void bridge_declares_listener_ready(KitUnderTest& kit, nanoavb::StreamId const& stream_id, TimePoint const from)
+{
+    std::vector<std::vector<uint8_t>> out;
+    nanoavb::MsrpHandler<> bridge{
+        statusbar::srp::msrp::MsrpConfig{}, nanoavb::MsrpCallbacks{.send_packet = [&out](std::span<uint8_t const> p) {
+            out.emplace_back(p.begin(), p.end());
+            return true;
+        }}};
+    TimePoint now = from;
+    (void)bridge.listener_ready(stream_id, now);
+    for (int round = 0; round < 6; ++round) {
+        now += std::chrono::milliseconds{120};
+        bridge.tick(now);
+        kit->host().components().msrp_handler.tick(now);
+        for (auto const& p : std::exchange(out, {})) {
+            kit->host().components().msrp_handler.receive_packet(p, now);
+        }
+    }
+}
+
+}  // namespace
+
+// A talker that restarts finds its bridge still declaring the Listener of the stream it was
+// sending, and its port registers that Listener as soon as the link is up: before gPTP has a
+// grandmaster, so before the kit hands its streams to MSRP. MRP indicates a registration once
+// (IEEE 802.1Q-2022 Table 10-4), and that once is past by the handover. The gate opens at the
+// handover all the same, or the stream would be declared (Milan v1.3 4.3.3.1: a Listener is
+// registered) and never sent until the next restart. A Milan kit: its gate waits for nothing
+// but the Listener (5.5.4.1), where a classic kit's waits for an ACMP connection as well.
+TEST(avb_entity_kit_talker, a_listener_registered_before_the_streams_are_handed_over_opens_the_gate)
+{
+    KitUnderTest kit{make_config(2, "milan13")};
+    auto const& spec = kit.talker_specs().front();
+    auto const stream_id = kit->make_talker_srp_info(spec).stream_id;
+    auto const raw = realtime::MonotonicRawClock::time_point{std::chrono::seconds{4}};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    kit->on_link_up(TimePoint{std::chrono::seconds{2}});
+    bridge_declares_listener_ready(kit, stream_id, TimePoint{std::chrono::seconds{2}});
+    EXPECT_TRUE(kit->host().components().msrp_handler.get_talker_stream(stream_id) == nullptr);
+    EXPECT_FALSE(kit->talker_should_transmit(spec.index, raw));
+
+    kit->on_gptp_announce(TimePoint{std::chrono::seconds{3}}, true);
+    EXPECT_EQ(talker_state(kit, spec), nanoavb::TalkerReservationState::Advertising);
+    EXPECT_TRUE(kit->talker_should_transmit(spec.index, raw));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
+}
+
 //
 // Connection management: IEEE 1722.1-2021 ACMP or Milan v1.3's, by the profile
 //

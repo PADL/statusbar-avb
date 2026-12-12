@@ -1797,6 +1797,131 @@ TEST(nanoavb_srp_msrp, a_talker_that_does_not_wait_declares_at_once_and_ignores_
     EXPECT_TRUE(link.registered());
 }
 
+//
+// A Listener registered before its stream is handed to talker_advertise()
+//
+namespace {
+
+/// What on_talker_listener told of a TalkerLink's stream, in order.
+struct ListenerReports
+{
+    std::vector<bool> ready{};
+    std::vector<TimePoint> at{};
+
+    void watch(TalkerLink& link)
+    {
+        link.talker.set_on_talker_listener(
+            [this, sid = link.sid](StreamId const& stream_id, bool const is_ready, TimePoint const when) {
+                if (stream_id == sid) {
+                    ready.push_back(is_ready);
+                    at.push_back(when);
+                }
+            });
+    }
+
+    [[nodiscard]] auto count() const -> size_t { return ready.size(); }
+    /// Whether the last thing told was that the stream may be sent; false when nothing was told.
+    [[nodiscard]] auto last_ready() const -> bool { return !ready.empty() && ready.back(); }
+    [[nodiscard]] auto last_at() const -> TimePoint { return at.empty() ? TimePoint{} : at.back(); }
+};
+
+}  // namespace
+
+// A talker back from a restart starts with nothing registered, while the
+// bridge still declares the Listener of the stream it was sending. The port
+// registers that Listener before the entity has handed the stream over (gPTP
+// not yet locked, its address not yet defended), when it is not yet one of
+// the talker's streams. MRP tells of a registration once, as it is made
+// (IEEE 802.1Q-2022 Table 10-4: Join on MT to IN; nothing for a rJoinIn! in
+// IN, nor for a LeaveAll's IN, LV, IN), so nothing would tell of it again:
+// the handover does, with the time it was called with.
+TEST(nanoavb_srp_msrp, a_listener_registered_before_the_handover_is_told_at_the_handover)
+{
+    using statusbar::srp::msrp::ListenerDeclaration;
+    for (bool const waits : {true, false}) {
+        TalkerLink link{};
+        link.talker.set_talker_waits_for_listener(waits);
+        ListenerReports reports{};
+        reports.watch(link);
+        EXPECT_TRUE(link.bridge.declare_listener(link.sid, ListenerDeclaration::Ready, link.now).has_value());
+        link.run(ROUNDS_PER_SECOND);
+        EXPECT_EQ(reports.count(), 0U);  // not yet a stream of the talker's
+
+        link.now += std::chrono::milliseconds{60};  // a time no tick() or packet came at
+        (void)link.talker.talker_advertise(link.info(), link.now);
+        EXPECT_EQ(reports.count(), 1U);
+        EXPECT_TRUE(reports.last_ready());
+        EXPECT_EQ(reports.last_at(), link.now);
+
+        link.run(30 * ROUNDS_PER_SECOND);  // LeaveAlls from both ends: no more is told, and nothing is lost
+        EXPECT_EQ(reports.count(), 1U);
+        EXPECT_TRUE(link.registered());
+    }
+}
+
+// Only a Listener that permits transmit is told of at the handover. One
+// that asks and has failed is not, and when it turns ready that is told as
+// any change is.
+TEST(nanoavb_srp_msrp, a_listener_asking_failed_before_the_handover_is_told_when_it_turns_ready)
+{
+    using statusbar::srp::msrp::ListenerDeclaration;
+    TalkerLink link{};
+    ListenerReports reports{};
+    reports.watch(link);
+    EXPECT_TRUE(link.bridge.declare_listener(link.sid, ListenerDeclaration::AskingFailed, link.now).has_value());
+    link.run(ROUNDS_PER_SECOND);
+
+    (void)link.talker.talker_advertise(link.info(), link.now);
+    EXPECT_EQ(reports.count(), 0U);
+    link.run(ROUNDS_PER_SECOND);
+    EXPECT_FALSE(reports.last_ready());
+
+    EXPECT_TRUE(link.bridge.declare_listener(link.sid, ListenerDeclaration::Ready, link.now).has_value());
+    link.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_EQ(reports.count(), 1U);
+    EXPECT_TRUE(reports.last_ready());
+}
+
+// A stream the handler already has is not told of again when it is handed
+// over once more: its Listener's registration came as an event. A stream
+// the entity withdrew is handed over anew, and is told of.
+TEST(nanoavb_srp_msrp, a_stream_handed_over_again_is_told_of_its_listener_only_after_a_withdrawal)
+{
+    using statusbar::srp::msrp::ListenerDeclaration;
+    TalkerLink link{};
+    ListenerReports reports{};
+    reports.watch(link);
+    (void)link.talker.talker_advertise(link.info(), link.now);
+    EXPECT_TRUE(link.bridge.declare_listener(link.sid, ListenerDeclaration::Ready, link.now).has_value());
+    link.run(ROUNDS_PER_SECOND);
+    EXPECT_EQ(link.state(), TalkerReservationState::Advertising);
+    size_t const told = reports.count();
+    EXPECT_TRUE(reports.last_ready());
+
+    (void)link.talker.talker_advertise(link.info(), link.now);
+    EXPECT_EQ(reports.count(), told);
+
+    EXPECT_TRUE(link.talker.talker_withdraw(link.sid, link.now).has_value());
+    (void)link.talker.talker_advertise(link.info(), link.now);
+    EXPECT_EQ(reports.count(), told + 1);
+    EXPECT_TRUE(reports.last_ready());
+}
+
+// A handler nobody listens to hands a stream over as before: the Listener
+// already registered has it declared, and there is nobody to tell.
+TEST(nanoavb_srp_msrp, a_handover_with_a_listener_registered_and_no_hook_tells_nobody)
+{
+    using statusbar::srp::msrp::ListenerDeclaration;
+    TalkerLink link{};
+    EXPECT_TRUE(link.bridge.declare_listener(link.sid, ListenerDeclaration::Ready, link.now).has_value());
+    link.run(ROUNDS_PER_SECOND);
+
+    EXPECT_TRUE(link.talker.talker_advertise(link.info(), link.now).has_value());
+    EXPECT_EQ(link.state(), TalkerReservationState::Advertising);
+    link.run(ROUNDS_PER_SECOND);
+    EXPECT_TRUE(link.registered());
+}
+
 namespace {
 
 /// A MSRPDU carrying one Domain vector with the LeaveAll flag and no
