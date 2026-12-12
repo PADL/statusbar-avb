@@ -1022,6 +1022,8 @@ auto ListenerStreams::receive_in_place(StreamPort& port, int64_t const gptp_now_
     if (auto const avtpdu = avtpdu_of((*rx)->buffer); !avtpdu.empty()) {
         on_stream_rx_frame(avtpdu, gptp_now_ns);
     }
+    // The handle is the one rx_start() gave above, and a handle that is not the port's own is
+    // all a release refuses.
     (void)port.port().rx_release((*rx)->handle);
     return true;
 }

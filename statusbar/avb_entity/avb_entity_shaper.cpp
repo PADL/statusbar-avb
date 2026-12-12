@@ -666,7 +666,7 @@ void ShaperQdiscs::clear_root_classes(int const ifindex, net::tc::QdiscInfo cons
     uint16_t const major = net::tc::handle_major(root.handle);
     auto const queues = std::accumulate(root.mqprio.count.begin(), root.mqprio.count.begin() + root.mqprio.num_tc, 0U);
     for (auto queue = static_cast<uint16_t>(queues); queue > 0; --queue) {
-        (void)tc_.replace_kind(ifindex, net::tc::make_handle(major, queue), "pfifo_fast");
+        (void)tc_.replace_kind(ifindex, net::tc::make_handle(major, queue), "pfifo_fast");  // best effort, as above
     }
 }
 
@@ -881,6 +881,7 @@ void PortShaper::settle(std::string driver, QueueLayout const& layout)
     qdiscs_.set_launch_time(config_.launch_time, config_.etf_delta_ns);
     adopt(std::move(driver), layout);
     (void)refresh_link_speed();
+    // Each netlink failure is logged, and a cbs left unprogrammed is retried at the next tick().
     (void)reprogram();
 }
 

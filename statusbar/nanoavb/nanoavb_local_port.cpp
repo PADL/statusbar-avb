@@ -680,6 +680,7 @@ void AtdeccLocalClient::tick(int64_t const now_ns) noexcept
     }
     atdecc::AdpDu discover{};
     discover.init_entity_discover();
+    // Refused, nothing counts as sent: the next tick() sends it again.
     (void)send(nullptr, make_const_span(discover));
 }
 

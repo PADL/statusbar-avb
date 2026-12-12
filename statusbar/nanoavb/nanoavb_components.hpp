@@ -91,6 +91,7 @@ class MaapNetHandler : public net::Pollable
         (void)context_.open(interface_name, ETHERTYPE_AVTP, &MAAP_MULTICAST_MAC);
         // MAAP only: not woken by every AVB stream frame on the segment.
         static constexpr std::array<uint8_t, 1> maap_subtype{avtp::AvtpSubtype::maap};
+        // A filter the kernel refuses costs wake-ups only: the handler reads MAAP PDUs alone.
         (void)context_.set_subtype_filter(maap_subtype);
         // The handler names each PDU's destination: the MAAP group for a PROBE or
         // an ANNOUNCE, the prober for a DEFEND (IEEE 1722-2025 B.2.1).
@@ -205,6 +206,7 @@ class AtdeccNetHandler : public net::Pollable
         // stream frame on the segment.
         static constexpr std::array<uint8_t, 3> atdecc_subtypes{
             avtp::AvtpSubtype::adp, avtp::AvtpSubtype::aecp, avtp::AvtpSubtype::acmp};
+        // A filter the kernel refuses costs wake-ups only: dispatch_frame() reads these alone.
         (void)context_.set_subtype_filter(atdecc_subtypes);
     }
 
