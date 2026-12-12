@@ -36,7 +36,7 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 | `bridge.json` | 1 AM824 in + 1 out | `AvbEntityAm824IO` |
 | `dual.json` | 2 in (AM824, AAF) + 3 out (AM824, AAF, CRF) | `AvbEntityAudioIO` |
 | `audio-aaf.json` | 2 in (AAF, CRF) + 2 out (AAF, CRF), 96 kHz: `dual.json` with no AM824 stream, one stream port each way, clock sources Internal and the CRF input. The model the Milan tests ran on | `AvbEntityAudioIO`, run with `--descriptor-storage` naming `entity_audio_aaf.bin`: the `audio-aaf` kind of `statusbar-avb-entity` |
-| `audio-tones-aaf.json` | 3 in (AAF, AAF, CRF) + 2 out (AAF, CRF): `audio-aaf.json` with a frequency, a gain and a mute CONTROL for each of the eight tones of its AAF output, read-only CONTROLs for the CPU's temperature and the usage of four CPUs, a second AAF input whose stream port has static mappings (both below), and its own model name | `AvbEntityAudioIO` with `entity_audio_tones_aaf.bin`: the `audio-tones-aaf` kind |
+| `audio-tones-aaf.json` | 3 in (AAF, AAF, CRF) + 2 out (AAF, CRF): `audio-aaf.json` with a frequency, a gain and a mute CONTROL for each of the eight tones of its AAF output, a control block of the host's readings (the temperatures and the usage of the CPUs, each one read-only array CONTROL), a second AAF input whose stream port has static mappings (both below), and its own model name | `AvbEntityAudioIO` with `entity_audio_tones_aaf.bin`: the `audio-tones-aaf` kind |
 | `tone.json` | talker, 3 out (AM824, AAF, CRF) + a CRF clock input | `AvbEntityToneGenerator` (All) |
 | `tone-aaf.json` | talker, 1 out (AAF) + a CRF clock input | ToneGenerator (AafOnly) |
 | `tone-aaf-crf.json` | talker, 2 out (AAF, CRF) + a CRF clock input | ToneGenerator (AafCrf) |
@@ -77,61 +77,126 @@ time. AEM has no way to say that of two stream inputs of one configuration.
 
 ## Host readings
 
-`audio-tones-aaf.json` gives the configuration five read-only CONTROL
-descriptors after IDENTIFY, which show what the host says of itself:
+`audio-tones-aaf.json` gives the configuration one control block, `Host`
+(CONTROL_BLOCK 0, symbol `host`), which holds two read-only CONTROL
+descriptors that show what the host says of itself:
 
 | CONTROL | Name | Symbol | Control type | Value | Range | Default |
 |---------|------|--------|--------------|-------|-------|---------|
-| 1 | `CPU Temperature` | `cpu_temperature_k` | TEMPERATURE (IEEE 1722.1-2021 7.3.5.13) | one LINEAR_FLOAT, kelvin | 273.15 to 358.15 (0 to 85 degrees Celsius), step 0.1 | 323.15 |
-| 1 + *n* | `CPU n Usage` | `cpu_<n>_usage_percent` | `70-B3-D5-ED-C0-00-00-02`, the vendor type `JDKS_CPU_USAGE` (`statusbar/atdecc/atdecc_jdks.hpp`) | one LINEAR_FLOAT, percent | 0 to 100, step 0.1 | 0 |
+| 1 | `Temperature: SoC, RP1` | `temperature_k` | TEMPERATURE (IEEE 1722.1-2021 7.3.5.13) | ARRAY_INT16 of two items, tenths of a kelvin: the processor, then the I/O controller | 2731 to 3581 (273.1 to 358.1 K, about 0 to 85 degrees Celsius), step 1 | 3231 (323.1 K) |
+| 2 | `CPU Usage: CPU 1 to CPU 4` | `cpu_usage_percent` | `70-B3-D5-ED-C0-00-00-02`, the vendor type `JDKS_CPU_USAGE` (`statusbar/atdecc/atdecc_jdks.hpp`) | ARRAY_INT16 of four items, tenths of a percent: item *n* is the kernel's `cpu<n>` | 0 to 1000 (0 to 100.0 %), step 1 | 0 |
+
+Each reading is one control of an array value type (7.3.6.2.3): its items
+share one minimum, maximum, step, default and unit, and a GET_CONTROL
+carries them one after another. An array has one string reference for all its
+items, which the model leaves at NO_STRING: the control's name and
+description say what the items are, in their order.
+
+The items are whole numbers, and their units say what scale they are in: a
+unit is a code and a power of ten the number is multiplied by (7.3.3). Both
+controls have `"unit_multiplier": -1`, so 3426 on the wire is 342.6 K and 471
+is 47.1 %. A controller that applies the multiplier shows a tenth; one that
+does not shows the whole number.
+
+The block is the configuration's because the readings act on no signal: its
+signal source and the controls' are INVALID, and its final_control_index is
+0, which 7.2.33 has for a block with no internal signal chain.
 
 The entity kit reads the sensors once a second
-(`statusbar/avb_entity/avb_entity_host_sensors.hpp`): the temperature from a
-thermal zone's file and each CPU's times from `/proc/stat`, CPU *n* of the
-model being the kernel's `cpu<n - 1>`. A usage figure is the share of the time
-since the reading before that the CPU was not idle. Each reading is shown to a
-tenth, and a reading that changed is told to the registered controllers with
-an unsolicited GET_CONTROL response, the form 7.5.2 gives for a read-only
-object. A SET_CONTROL of one of them is answered NOT_SUPPORTED.
+(`statusbar/avb_entity/avb_entity_host_sensors.hpp`):
 
-The temperature may be shown beyond the control's range: 7.3.5.13 has a
-controller take that as the sign of a problem. The range here ends at 85
-degrees Celsius, where a Raspberry Pi 5 throttles its CPU. A host with no such
-sensor leaves the control at the model's value. The files and the time between
-readings are the options `sensors.cpu_temperature`, `sensors.cpu_times` and
+- A temperature is the `temp1_input` file of a hardware monitor, a directory
+  of `/sys/class/hwmon` found by the name its `name` file holds, since the
+  kernel numbers the directories anew at each boot. On a Raspberry Pi 5 the
+  processor's is `cpu_thermal` and the I/O controller's is `rp1_adc`.
+- The CPU times come from `/proc/stat`. A usage figure is the share of the
+  time since the reading before that the CPU was not idle.
+
+Each item is the nearest whole number of the control's scale, a tenth here.
+A reading in which any item changed is told to the registered controllers
+with one unsolicited GET_CONTROL response that carries every item, the form
+7.5.2 gives for a read-only object. A SET_CONTROL of a reading is answered
+NOT_SUPPORTED.
+
+A temperature may be shown beyond the control's range: 7.3.5.13 has a
+controller take that as the sign of a problem. The range here ends at about
+85 degrees Celsius, where a Raspberry Pi 5 throttles its CPU.
+
+An item the entity could not read keeps the number it had, and no number
+stands for "not known". The control says so instead: while any item of the
+latest reading was not read, its descriptor is served with the u bit of
+`control_value_type` set, which 7.3.6.1 has for a value that "is not known
+or does not yet exist", and without the bit once every item was read. An
+item is not read when its sensor is missing or holds no temperature, when
+the configuration names no sensor for it, when the host has no CPU for it,
+and, for the usage, at the first reading, which has none before it to
+measure from. The bit is the running entity's: the model does not author it,
+so the blob and the entity model ID are the same with a sensor as without.
+A GET_CONTROL carries values alone, so a controller finds the bit by reading
+the descriptor, and nothing tells it when the bit changes; the items that do
+change are told as always.
+
+The options are `sensors.hwmon` (the directory of the monitors),
+`sensors.temperatures` (the monitors' names in the items' order,
+`cpu_thermal,rp1_adc` by default), `sensors.cpu_times` and
 `sensors.period_ms`.
 
-Any model may have these controls: the kit shows a reading for each of the
-symbols a model has, `cpu_1_usage_percent` to `cpu_16_usage_percent` among
-them, and reads nothing for a model that has none.
+Any model may have these two controls, with as many items as it wants shown
+and in the scale it wants: the kit fills the items a control has, the first
+sensors named or the first CPUs, in the scale the control's own units give,
+and reads nothing for a model that has neither symbol. A control under one of
+the symbols that is not an ARRAY_INT16 is left as the model has it.
+
+The Raspberry Pi 5 has a third temperature, of its power management IC,
+which the kernel does not show as a file: the firmware answers for it over
+its mailbox device, to root. The model has no item for it.
 
 ## Tone controls
 
 `audio-tones-aaf.json` has twenty-four CONTROL descriptors for its tones,
-CONTROL 6 to 29 after the configuration's own six (IDENTIFY and the host
-readings above), three for each tone the entity plays on its output,
-tone *n* (1 to 8) being channel *n* of the AAF stream output:
+CONTROL 3 to 26 after IDENTIFY and the two host readings above, three for
+each tone the entity plays on its output, tone *n* (1 to 8) being channel
+*n* of the AAF stream output:
 
 | CONTROL | Name | Symbol | Control type | Value | Range | Default |
 |---------|------|--------|--------------|-------|-------|---------|
-| 3*n* + 3 | `Tone n Frequency` | `tone_<n>_frequency_hz` | FREQUENCY (IEEE 1722.1-2021 7.3.5.66) | one LINEAR_FLOAT, hertz | 20 to 20000, step 1 | 999 + *n*: 1000 for tone 1 up to 1007 for tone 8 |
-| 3*n* + 4 | `Tone n Gain` | `tone_<n>_gain_dbfs` | GAIN (7.3.5.5) | one LINEAR_FLOAT, dBFS, the tone's peak level | -100 to 0, step 0.1 | -20 |
-| 3*n* + 5 | `Tone n Mute` | `tone_<n>_mute` | MUTE (7.3.5.3) | one LINEAR_UINT8, no unit | 0 (unmuted) or 255 (muted) | 0 |
+| 3*n* | `Tone n Frequency` | `tone_<n>_frequency_hz` | FREQUENCY (IEEE 1722.1-2021 7.3.5.66) | one LINEAR_FLOAT, hertz | 20 to 20000, step 1 | 999 + *n*: 1000 for tone 1 up to 1007 for tone 8 |
+| 3*n* + 1 | `Tone n Gain` | `tone_<n>_gain_dbfs` | GAIN (7.3.5.5) | one LINEAR_FLOAT, dBFS, the tone's peak level | -100 to 0, step 0.1 | -20 |
+| 3*n* + 2 | `Tone n Mute` | `tone_<n>_mute` | MUTE (7.3.5.3) | one LINEAR_UINT8, no unit | 0 (unmuted) or 255 (muted) | 0 |
 
 The three controls of a tone are grouped in a CONTROL_BLOCK named for it,
-`Tone 1` to `Tone 8` (CONTROL_BLOCK 0 to 7, symbols `tone_1` to `tone_8`), so
+`Tone 1` to `Tone 8` (CONTROL_BLOCK 1 to 8, symbols `tone_1` to `tone_8`), so
 that a controller shows a tone as one thing: IEEE 1722.1-2021 7.2.33 has a
-control block "group a functional set of Controls together". The hierarchy
-is CONFIGURATION, CONTROL_BLOCK, CONTROL: the eight blocks are the
-configuration's, and a tone's three controls are its block's alone, reached
-through the block's `base_control` and `number_of_controls`. The
-configuration's descriptor_counts count what the configuration owns itself
-(7.2.2, "the counts of the top level descriptors"): the eight blocks and
-six controls, IDENTIFY and the host readings, which are CONTROL 0 to 5. The
-audio unit names no block and no control. A CONTROL_BLOCK holds controls
-and cannot hold another block, so there is no one descriptor for the eight
-together; a controller that wants them under one heading makes it from
-their names.
+control block "group a functional set of Controls together". The eight
+blocks are the audio unit's, since a tone's signal is made and stays inside
+the unit: the hierarchy is CONFIGURATION, AUDIO_UNIT, CONTROL_BLOCK,
+CONTROL. The unit names its blocks with `number_of_control_blocks` and
+`base_control_block`, and a tone's three controls are its block's alone,
+reached through the block's `base_control` and `number_of_controls`.
+
+Each owner counts what it owns itself and nothing beneath that. The
+configuration's descriptor_counts (7.2.2, "the counts of the top level
+descriptors") say one CONTROL, IDENTIFY, and one CONTROL_BLOCK, the `Host`
+block; the audio unit has eight blocks and no control of its own. The
+configuration's own come first in each run of indexes, so its block is
+CONTROL_BLOCK 0 and the tones follow it:
+
+```
+CONFIGURATION 0            counts: CONTROL 1, CONTROL_BLOCK 1
+  CONTROL 0                  Identify
+  CONTROL_BLOCK 0 "Host"
+    CONTROL 1                  Temperature: SoC, RP1
+    CONTROL 2                  CPU Usage: CPU 1 to CPU 4
+  AUDIO_UNIT 0               number_of_control_blocks 8, base_control_block 1
+    CONTROL_BLOCK n "Tone n"   n = 1 to 8
+      CONTROL 3n                 Tone n Frequency
+      CONTROL 3n + 1             Tone n Gain
+      CONTROL 3n + 2             Tone n Mute
+```
+
+A CONTROL_BLOCK holds controls and cannot hold another block, so there is
+no one descriptor for the eight tones together; a controller that wants them
+under one heading makes it from their names.
 
 The model also says how a tone's signal runs, in the signal source fields of
 the descriptors it passes (`signal_type`, `signal_index`). Read from the
@@ -140,7 +205,7 @@ stream back to the oscillator, for tone *n*:
 ```
 STREAM_OUTPUT 0 (aaf_out), channel n-1
   AUDIO_MAP of STREAM_PORT_OUTPUT 0: stream 0 channel n-1 = cluster n-1 channel 0
-    AUDIO_CLUSTER "Output n"     signal: CONTROL_BLOCK n-1
+    AUDIO_CLUSTER "Output n"     signal: CONTROL_BLOCK n
       CONTROL_BLOCK "Tone n"     final_control_index: the mute; signal: AUDIO_UNIT 0
         CONTROL "Tone n Mute"        signal: CONTROL "Tone n Gain"
         CONTROL "Tone n Gain"        signal: CONTROL "Tone n Frequency"

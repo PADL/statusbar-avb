@@ -139,17 +139,25 @@ inline void add_identity_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOC
 inline void add_sensor_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
 {
     specs.add<std::string>(
-        "sensors.cpu_temperature",
-        "The file the CPU temperature control reads (symbol cpu_temperature_k, a read-only TEMPERATURE control in "
-        "kelvin): a thermal zone's temp file, in thousandths of a degree Celsius. A model with no such control reads "
-        "nothing; a host with no such file leaves the control at its model's value",
-        entity.sensors_cpu_temperature,
-        [&entity](auto v) { entity.sensors_cpu_temperature = std::string{v}; });
+        "sensors.hwmon",
+        "The directory of the kernel's hardware monitors, where the temperature control (symbol temperature_k, a "
+        "read-only TEMPERATURE control in kelvin with an array of values) finds its sensors: each monitor is a "
+        "directory with a name file and a temp1_input file in thousandths of a degree Celsius. A model with no such "
+        "control reads nothing",
+        entity.sensors_hwmon,
+        [&entity](auto v) { entity.sensors_hwmon = std::string{v}; });
+    specs.add<std::string>(
+        "sensors.temperatures",
+        "The names of the hardware monitors the temperature control's values are of, in the values' order, with "
+        "commas between them (the default is a Raspberry Pi 5's processor and I/O controller). A host with no "
+        "monitor of a name leaves that value as it was, and the control marked as not known",
+        entity.sensors_temperatures,
+        [&entity](auto v) { entity.sensors_temperatures = std::string{v}; });
     specs.add<std::string>(
         "sensors.cpu_times",
-        "The file the CPU usage controls read (symbols cpu_<n>_usage_percent, read-only, CPU n - 1): the per-CPU time "
-        "counters in the form of /proc/stat. Each control shows the share of the time since the last reading that "
-        "its CPU was not idle",
+        "The file the CPU usage control reads (symbol cpu_usage_percent, read-only, an array whose value n is "
+        "cpu<n>): the per-CPU time counters in the form of /proc/stat. Each value is the share of the time since the "
+        "last reading that its CPU was not idle",
         entity.sensors_cpu_times,
         [&entity](auto v) { entity.sensors_cpu_times = std::string{v}; });
     specs.add<uint32_t>(

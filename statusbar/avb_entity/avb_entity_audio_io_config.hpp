@@ -250,12 +250,17 @@ struct AvbEntityAudioIOConfig
     /// Where the host's own readings come from, for a model with a CONTROL that shows one
     /// (avb_entity_host_sensors.hpp). A model with no such control has nothing read.
     ///
-    /// The CPU's temperature, symbol `cpu_temperature_k`: a thermal zone's `temp` file, which holds
-    /// thousandths of a degree Celsius. This one is the CPU's on a Raspberry Pi. A host with no such
-    /// file leaves the control at the value its model authors.
-    std::string sensors_cpu_temperature{"/sys/class/thermal/thermal_zone0/temp"};
-    /// How busy each CPU is, symbols `cpu_<n>_usage_percent` for CPU n - 1: the kernel's per-CPU
-    /// time counters, in the form of /proc/stat.
+    /// The temperatures, symbol `temperature_k`, an array control with an item for each sensor: the
+    /// directory of the kernel's hardware monitors, each a directory with a `name` file and a
+    /// `temp1_input` file of thousandths of a degree Celsius. Empty: no temperature is read.
+    std::string sensors_hwmon{"/sys/class/hwmon"};
+    /// The monitors the items of the temperature control are of, by the names their `name` files
+    /// hold, in the items' order, with commas between them. These two are the processor and the I/O
+    /// controller of a Raspberry Pi 5. A host with no monitor of a name leaves that item as it was,
+    /// and the control marked as not known (the u bit of its value type) for as long as that is so.
+    std::string sensors_temperatures{"cpu_thermal,rp1_adc"};
+    /// How busy each CPU is, symbol `cpu_usage_percent`, an array control whose item n is cpu<n>:
+    /// the kernel's per-CPU time counters, in the form of /proc/stat.
     std::string sensors_cpu_times{"/proc/stat"};
     /// The time between two readings, in milliseconds. A usage figure covers the time since the
     /// reading before it.

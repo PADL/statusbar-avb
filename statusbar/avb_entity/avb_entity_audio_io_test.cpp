@@ -81,7 +81,7 @@ auto make_config_with_blob(std::vector<uint8_t> blob) -> AvbEntityAudioIOConfig
     // The interface's address is told, so creating the entity asks the system for nothing.
     config.interface_mac = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
     // No sensor of the host the test runs on is read: a test of the readings names files of its own.
-    config.sensors_cpu_temperature.clear();
+    config.sensors_hwmon.clear();
     config.sensors_cpu_times.clear();
     return config;
 }
@@ -913,25 +913,30 @@ auto is_silent(std::span<float const> const samples) -> bool
     return tone_amplitude(samples) < 1e-6;
 }
 
-/// CONTROL indexes in examples/audio-tones-aaf.json. The configuration's own come first: IDENTIFY is 0,
-/// the CPU's temperature 1, and the usage of CPU 1 to 4 is 2 to 5. Then the audio unit's: tone n's
-/// frequency, gain and mute (n from 1), from CONTROL 6 on.
-constexpr uint16_t CPU_TEMPERATURE_CONTROL = 1;
-constexpr auto cpu_usage_control(uint16_t const n) -> uint16_t
-{
-    return static_cast<uint16_t>(1 + n);
-}
+/// CONTROL indexes in examples/audio-tones-aaf.json. The configuration's own come first: IDENTIFY is 0.
+/// Then the two of its Host block, the host's readings: the temperatures are 1 and the usage of the CPUs
+/// is 2. Then the audio unit's blocks': tone n's frequency, gain and mute (n from 1), from CONTROL 3 on.
+constexpr uint16_t TEMPERATURE_CONTROL = 1;
+constexpr uint16_t CPU_USAGE_CONTROL = 2;
 constexpr auto frequency_control(uint16_t const n) -> uint16_t
 {
-    return static_cast<uint16_t>((3 * n) + 3);
+    return static_cast<uint16_t>(3 * n);
 }
 constexpr auto gain_control(uint16_t const n) -> uint16_t
 {
-    return static_cast<uint16_t>((3 * n) + 4);
+    return static_cast<uint16_t>((3 * n) + 1);
 }
 constexpr auto mute_control(uint16_t const n) -> uint16_t
 {
-    return static_cast<uint16_t>((3 * n) + 5);
+    return static_cast<uint16_t>((3 * n) + 2);
+}
+
+/// CONTROL_BLOCK indexes there: the configuration's Host block is 0, and tone n's block, the audio
+/// unit's, is n.
+constexpr uint16_t HOST_BLOCK = 0;
+constexpr auto tone_block(uint16_t const n) -> uint16_t
+{
+    return n;
 }
 
 }  // namespace
@@ -945,7 +950,7 @@ TEST(audio_io_tones, the_tones_model_groups_each_tones_controls_in_a_control_blo
     auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
     EXPECT_TRUE(storage.has_value());
     for (uint16_t n = 1; n <= MAX_TONE_CONTROLS; ++n) {
-        auto const raw = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, static_cast<uint16_t>(n - 1U));
+        auto const raw = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, tone_block(n));
         EXPECT_TRUE(raw.has_value());
         atdecc::aem::DescriptorControlBlock block{};
         if (raw.has_value()) {
@@ -958,12 +963,58 @@ TEST(audio_io_tones, the_tones_model_groups_each_tones_controls_in_a_control_blo
         EXPECT_EQ(gain_control(n), block.base_control.get() + 1);
         EXPECT_EQ(mute_control(n), block.base_control.get() + 2);
     }
-    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, MAX_TONE_CONTROLS).has_value());
+    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, tone_block(MAX_TONE_CONTROLS) + 1).has_value());
 
-    // The tone controls are the blocks' now, and the audio unit has none of its own.
+    // The eight blocks are the audio unit's, which names them; the tone controls are the blocks', and the
+    // unit has none of its own.
     atdecc::aem::DescriptorAudioUnit unit{};
     span_load_padded(unit, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AUDIO_UNIT, 0));
+    EXPECT_EQ(unit.number_of_control_blocks.get(), MAX_TONE_CONTROLS);
+    EXPECT_EQ(unit.base_control_block.get(), tone_block(1));
     EXPECT_EQ(unit.number_of_controls.get(), 0);
+}
+
+// The host's readings act on no signal, so their block is the configuration's (IEEE 1722.1-2021 7.2.33:
+// "If a Control does not act on a signal ... the signal_type and signal_index are set to INVALID and zero";
+// a block with no internal signal chain has a final_control_index of zero). It holds two read-only controls,
+// each of an array value type (7.3.6.2.3): the temperatures, an item for each sensor, and the usage of the
+// CPUs, an item for each CPU. An item is an INT16, and the power of ten of -1 in the items' units (7.3.3)
+// makes it tenths: 3231 is 323.1 K, 1000 is 100.0 percent. The model authors no u bit: whether a reading
+// is known is the running entity's to say.
+TEST(audio_io_tones, the_tones_models_host_block_holds_the_two_readings_as_arrays)
+{
+    auto blob = testdata_blob("entity_audio_tones_aaf.bin");
+    auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage.has_value());
+    atdecc::aem::DescriptorControlBlock block{};
+    span_load_padded(block, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, HOST_BLOCK));
+    EXPECT_EQ(block.object_name.as_string_view(), "Host");
+    EXPECT_EQ(block.number_of_controls.get(), 2);
+    EXPECT_EQ(block.base_control.get(), TEMPERATURE_CONTROL);
+    EXPECT_EQ(block.final_control_index.get(), 0);
+    EXPECT_EQ(block.signal_source.signal_type.get(), atdecc::aem::DESCRIPTOR_INVALID);
+
+    atdecc::aem::DescriptorControl control{};
+    span_load_padded(control, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, TEMPERATURE_CONTROL));
+    EXPECT_TRUE(control.control_type == atdecc::aem::CONTROL_TYPE_TEMPERATURE);
+    auto const tenths_of_a_kelvin = atdecc::aem::ControlUnits{-1, atdecc::aem::UNIT_CODE_KELVIN};
+    auto const tenths_of_a_percent = atdecc::aem::ControlUnits{-1, atdecc::aem::UNIT_CODE_PERCENT};
+    EXPECT_TRUE(atdecc::aem::unpack_control_value_type(control.control_value_type.get()).read_only);
+    EXPECT_FALSE(atdecc::aem::unpack_control_value_type(control.control_value_type.get()).unknown);
+    auto const kelvin = atdecc::aem::array_view<int16_t>(control);
+    EXPECT_TRUE(kelvin.has_value() && kelvin->current == (std::vector<int16_t>{3231, 3231}));
+    EXPECT_TRUE(kelvin.has_value() && kelvin->minimum == 2731 && kelvin->maximum == 3581 && kelvin->step == 1);
+    EXPECT_TRUE(kelvin.has_value() && kelvin->unit == tenths_of_a_kelvin);
+    EXPECT_EQ(control.signal_source.signal_type.get(), atdecc::aem::DESCRIPTOR_INVALID);
+
+    span_load_padded(control, *storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, CPU_USAGE_CONTROL));
+    EXPECT_TRUE(control.control_type == atdecc::jdks::CONTROL_CPU_USAGE);
+    EXPECT_TRUE(atdecc::aem::unpack_control_value_type(control.control_value_type.get()).read_only);
+    EXPECT_FALSE(atdecc::aem::unpack_control_value_type(control.control_value_type.get()).unknown);
+    auto const percent = atdecc::aem::array_view<int16_t>(control);
+    EXPECT_TRUE(percent.has_value() && percent->current == (std::vector<int16_t>{0, 0, 0, 0}));
+    EXPECT_TRUE(percent.has_value() && percent->minimum == 0 && percent->maximum == 1000 && percent->step == 1);
+    EXPECT_TRUE(percent.has_value() && percent->unit == tenths_of_a_percent);
 }
 
 namespace {
@@ -978,45 +1029,44 @@ auto counted_by(std::span<uint8_t const> const config, uint16_t const type) -> u
     return entry == counts.end() ? uint16_t{0} : entry->count.get();
 }
 
-/// Whether @p owner names a CONTROL or a CONTROL_BLOCK among the descriptors it owns.
-auto names_a_control_or_a_block(std::span<uint8_t const> const owner) -> bool
-{
-    auto const owned = atdecc::aem::child_descriptor_ranges(owner);
-    return std::ranges::any_of(owned, [](atdecc::aem::DescriptorRange const& range) {
-        return range.type == atdecc::aem::DESCRIPTOR_CONTROL || range.type == atdecc::aem::DESCRIPTOR_CONTROL_BLOCK;
-    });
-}
-
 }  // namespace
 
-// The hierarchy is CONFIGURATION, CONTROL_BLOCK, CONTROL. The configuration owns the eight blocks and counts
-// them, with the six controls that are its own: IDENTIFY and the five host readings (IEEE 1722.1-2021 7.2.2,
-// "the counts of the top level descriptors"). A tone's three controls are its block's alone and are not counted.
-// The audio unit names neither a block nor a control.
-TEST(audio_io_tones, the_tones_models_configuration_counts_its_blocks_and_only_its_own_controls)
+// Each owner counts what it owns itself and nothing beneath that (IEEE 1722.1-2021 7.2.2, "the counts of the
+// top level descriptors"). The configuration owns one control, IDENTIFY, and one block, the Host block of
+// the host's readings. The audio unit owns the eight tone blocks and no control. A block's controls are the
+// block's alone and are counted by nobody else.
+TEST(audio_io_tones, the_tones_models_configuration_counts_only_the_control_and_the_block_it_owns)
 {
     auto blob = testdata_blob("entity_audio_tones_aaf.bin");
     auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
     EXPECT_TRUE(storage.has_value());
     auto const config = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONFIGURATION, 0);
-    EXPECT_EQ(counted_by(*config, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK), MAX_TONE_CONTROLS);
-    EXPECT_EQ(counted_by(*config, atdecc::aem::DESCRIPTOR_CONTROL), frequency_control(1));
-    EXPECT_FALSE(names_a_control_or_a_block(*storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AUDIO_UNIT, 0)));
+    EXPECT_EQ(counted_by(*config, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK), 1);
+    EXPECT_EQ(counted_by(*config, atdecc::aem::DESCRIPTOR_CONTROL), 1);
+    auto const unit = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AUDIO_UNIT, 0);
+    auto const owned = atdecc::aem::child_descriptor_ranges(*unit);
+    EXPECT_TRUE(std::ranges::contains(
+        owned, atdecc::aem::DescriptorRange{atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, tone_block(1), MAX_TONE_CONTROLS}));
+    EXPECT_TRUE(std::ranges::none_of(owned, [](auto const& range) { return range.type == atdecc::aem::DESCRIPTOR_CONTROL; }));
 }
 
-// A walk from each block to what it owns reaches the tone's three controls, so a controller that reads the
-// counted descriptors and follows each to the ones beneath it sees all thirty controls, each one once.
-TEST(audio_io_tones, each_block_of_the_tones_model_names_its_three_controls)
+// A walk from each block to what it owns reaches its controls, so a controller that reads the counted
+// descriptors and follows each to the ones beneath it sees all twenty-seven controls, each one once.
+TEST(audio_io_tones, each_block_of_the_tones_model_names_its_controls)
 {
     auto blob = testdata_blob("entity_audio_tones_aaf.bin");
     auto storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
     EXPECT_TRUE(storage.has_value());
     for (uint16_t n = 1; n <= MAX_TONE_CONTROLS; ++n) {
-        auto const block = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, static_cast<uint16_t>(n - 1U));
+        auto const block = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, tone_block(n));
         auto const owned = atdecc::aem::child_descriptor_ranges(*block);
         EXPECT_EQ(owned.size(), 1U);
         EXPECT_TRUE(owned.front() == (atdecc::aem::DescriptorRange{atdecc::aem::DESCRIPTOR_CONTROL, frequency_control(n), 3}));
     }
+    auto const host =
+        atdecc::aem::child_descriptor_ranges(*storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK, HOST_BLOCK));
+    EXPECT_EQ(host.size(), 1U);
+    EXPECT_TRUE(host.front() == (atdecc::aem::DescriptorRange{atdecc::aem::DESCRIPTOR_CONTROL, TEMPERATURE_CONTROL, 2}));
     EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, mute_control(MAX_TONE_CONTROLS) + 1).has_value());
 }
 
@@ -1063,10 +1113,10 @@ TEST(audio_io_tones, the_tones_model_has_a_frequency_a_gain_and_a_mute_control_f
         EXPECT_TRUE(muted.has_value() && muted->current() == 0);
         EXPECT_TRUE(muted.has_value() && muted->unit == atdecc::aem::ControlUnits(0, atdecc::aem::UNIT_CODE_UNITLESS));
     }
-    // The configuration's six controls, and the tones' twenty-four after them.
-    EXPECT_EQ(mute_control(MAX_TONE_CONTROLS), 29);
-    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 30).has_value());
-    EXPECT_TRUE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 29).has_value());
+    // IDENTIFY, the two readings of the Host block, and the tones' twenty-four after them.
+    EXPECT_EQ(mute_control(MAX_TONE_CONTROLS), 26);
+    EXPECT_FALSE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 27).has_value());
+    EXPECT_TRUE(storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_CONTROL, 26).has_value());
 
     auto result = AvbEntityAudioIO::create(make_config_with_blob(std::move(blob)));
     EXPECT_TRUE(result.has_value());
@@ -1116,10 +1166,9 @@ TEST(audio_io_tones, the_entity_keeps_the_value_of_each_tone_control_it_took_and
     auto tones = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_tones_aaf.bin")));
     EXPECT_TRUE(tones.has_value());
     EXPECT_FALSE((*tones)->keeps_control_value(0));
-    // A reading is of the moment too: the CPU's temperature and usage are measured again, not remembered.
-    for (uint16_t control = CPU_TEMPERATURE_CONTROL; control <= cpu_usage_control(4); ++control) {
-        EXPECT_FALSE((*tones)->keeps_control_value(control));
-    }
+    // A reading is of the moment too: the temperatures and the usage are measured again, not remembered.
+    EXPECT_FALSE((*tones)->keeps_control_value(TEMPERATURE_CONTROL));
+    EXPECT_FALSE((*tones)->keeps_control_value(CPU_USAGE_CONTROL));
     for (uint16_t control = frequency_control(1); control <= mute_control(MAX_TONE_CONTROLS); ++control) {
         EXPECT_TRUE((*tones)->keeps_control_value(control));
     }

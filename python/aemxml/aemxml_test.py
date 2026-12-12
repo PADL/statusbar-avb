@@ -3599,6 +3599,46 @@ def test_json_unit_multiplier():
             raise AssertionError(f"accepted {bad}")
 
 
+def test_a_control_with_the_unknown_bit_goes_round():
+    """The u bit of control_value_type (0x4000) says a control's value "is
+    not known or does not yet exist" (IEEE 1722.1-2021 7.3.6.1). A running
+    entity sets it for a reading it could not take; the tone model authors
+    none. A descriptor that has it is read back and written again with it:
+    the JSON writer keeps the value type as its number, bits and all, and
+    the reader's 'unsettable' key is the one that sets the bit on a named
+    type."""
+    import struct
+
+    from aemxml.flatten import flatten
+    from aemxml.json_reader import read_json
+    from aemxml.json_writer import write_json
+    from aemxml.unflatten import unflatten
+
+    control = {
+        "name": "T",
+        "control_type": "TEMPERATURE",
+        "value_type": "ARRAY_INT16",
+        "read_only": True,
+        "unsettable": True,
+        "array": {
+            "min": 2731,
+            "max": 3581,
+            "step": 1,
+            "unit": "TEMPERATURE_KELVIN",
+            "unit_multiplier": -1,
+            "count": 2,
+        },
+    }
+    model = {"vendor": "V", "model": "M", "name": "N"}
+    model["configuration"] = {"name": "C", "controls": [control]}
+    descs, symbols = flatten(read_json(json.dumps({"entity": model})))
+    wire = next(d.wire_bytes for d in descs if d.descriptor_type == 0x001A)
+    assert struct.unpack_from(">H", wire, 80)[0] == 0xC017
+
+    again, _ = flatten(read_json(write_json(unflatten(descs, symbols))))
+    assert next(d.wire_bytes for d in again if d.descriptor_type == 0x001A) == wire
+
+
 def test_json_control_blocks_in_an_audio_unit():
     """An audio unit may hold control blocks. They are numbered after the
     configuration's own, the unit's number_of_control_blocks /
@@ -3942,8 +3982,10 @@ def test_the_tone_model_has_a_signal_path_to_every_stream_channel():
     """audio-tones-aaf: each channel of the AAF stream output is mapped to a
     cluster whose signal is one tone's control block, and the chain inside
     the block runs from the mute back through the gain to the oscillator's
-    frequency control, whose signal is made in the audio unit. The blocks
-    are the configuration's, and a tone's controls are its block's."""
+    frequency control, whose signal is made in the audio unit. The tone
+    blocks are the audio unit's, and a tone's controls are its block's. The
+    configuration owns IDENTIFY and the Host block, whose two controls are
+    the host's readings, each an array."""
     import struct
 
     from aemxml.flatten import flatten
@@ -4000,30 +4042,64 @@ def test_the_tone_model_has_a_signal_path_to_every_stream_channel():
         seen.add(stream_ch)
     assert seen == set(range(8))
 
-    # The eight blocks are the configuration's, which counts them. The
-    # audio unit names no block (number_of_control_blocks /
-    # base_control_block @132) and no control of its own (@96).
+    # The eight tone blocks are the audio unit's, which names them
+    # (number_of_control_blocks / base_control_block @132) and has no control
+    # outside a block (@96). The configuration counts what it owns itself:
+    # IDENTIFY, and the one block of the host's readings. Its own come
+    # first in each run of indexes, so the Host block is CONTROL_BLOCK 0 and
+    # the tones are 1 to 8.
     counts = _counts_of(wire[0x0001, 0])
-    assert counts[BLOCK] == 8
-    assert struct.unpack_from(">HH", wire[UNIT, 0], 132) == (0, 0)
+    assert (counts[CONTROL], counts[BLOCK]) == (1, 1)
+    assert struct.unpack_from(">HH", wire[UNIT, 0], 132) == (8, 1)
     assert struct.unpack_from(">HH", wire[UNIT, 0], 96) == (0, 0)
-    assert len(entity.configurations[0].control_blocks) == 8
-    assert entity.configurations[0].audio_units[0].control_blocks == []
-    # A tone's controls are its block's alone. The configuration counts the
-    # six it owns itself, IDENTIFY and the host readings, which are the
-    # first six; the 24 of the blocks follow, three to a block.
-    assert counts[CONTROL] == 6
-    assert sorted(i for t, i in wire if t == CONTROL) == list(range(30))
-    for b in range(8):
-        assert struct.unpack_from(">HH", wire[BLOCK, b], 70) == (3, 6 + 3 * b)
-    assert [name[CONTROL, i] for i in range(6)] == [
-        "identify",
-        "cpu_temperature_k",
-        "cpu_1_usage_percent",
-        "cpu_2_usage_percent",
-        "cpu_3_usage_percent",
-        "cpu_4_usage_percent",
+    assert len(entity.configurations[0].control_blocks) == 1
+    assert len(entity.configurations[0].audio_units[0].control_blocks) == 8
+    assert [name[BLOCK, b] for b in range(9)] == ["host"] + [
+        f"tone_{n}" for n in range(1, 9)
     ]
+    # A block's controls are the block's alone: the Host block's two after
+    # IDENTIFY, then the 24 of the tones, three to a block. The Host block
+    # has no signal and no chain, so its source is INVALID and its final
+    # control index 0 (IEEE 1722.1-2021 7.2.33).
+    assert sorted(i for t, i in wire if t == CONTROL) == list(range(27))
+    assert struct.unpack_from(">HHHHH", wire[BLOCK, 0], 70) == (2, 1, 0, 0xFFFF, 0)
+    for b in range(1, 9):
+        assert struct.unpack_from(">HH", wire[BLOCK, b], 70) == (3, 3 * b)
+    assert [name[CONTROL, i] for i in range(3)] == [
+        "identify",
+        "temperature_k",
+        "cpu_usage_percent",
+    ]
+    # Each reading is one read-only control of ARRAY_INT16 (0x8017 @80):
+    # two temperatures and four CPUs (number_of_values @96), on no signal
+    # (@98). The items are whole numbers, and the power of ten in their
+    # units makes them tenths: units of 0xff20 are 10^-1 kelvin and 0xff02
+    # 10^-1 percent (IEEE 1722.1-2021 7.3.3), so 3231 is 323.1 K and 1000
+    # is 100.0 %. The u bit (0x4000) is not authored: whether a reading is
+    # known is the running entity's to say. The items share their range,
+    # default and units, and name no string of their own (7.3.6.2.3).
+    from aemxml.control_values import ArrayValue, parse_value_details
+
+    kelvin, percent = (
+        parse_value_details(
+            0x0017,
+            wire[CONTROL, i][104:],
+            struct.unpack_from(">H", wire[CONTROL, i], 96)[0],
+        )
+        for i in (1, 2)
+    )
+    for i in (1, 2):
+        assert struct.unpack_from(">H", wire[CONTROL, i], 80)[0] == 0x8017
+        assert struct.unpack_from(">HH", wire[CONTROL, i], 98) == (0xFFFF, 0)
+    assert isinstance(kelvin, ArrayValue) and isinstance(percent, ArrayValue)
+    assert kelvin.current == [3231, 3231]
+    assert (kelvin.minimum, kelvin.maximum, kelvin.step) == (2731, 3581, 1)
+    assert (kelvin.unit, kelvin.string_ref) == (0xFF20, 0xFFFF)
+    assert percent.current == [0, 0, 0, 0]
+    assert (percent.minimum, percent.maximum, percent.step) == (0, 1000, 1)
+    assert (percent.unit, percent.string_ref) == (0xFF02, 0xFFFF)
+    assert struct.unpack_from(">Q", wire[CONTROL, 1], 82)[0] == 0x90E0F0000000000C
+    assert struct.unpack_from(">Q", wire[CONTROL, 2], 82)[0] == 0x70B3D5EDC0000002
     # Read back from its descriptors, the model gives the same unit and
     # the same blocks.
     from aemxml.unflatten import unflatten
@@ -4088,7 +4164,7 @@ def test_the_tone_model_declares_a_sample_of_latency_for_each_stage():
 
     # A control no signal passes declares no latency, and neither do the
     # clusters of the stream input ports.
-    for index in range(6):
+    for index in range(3):
         assert struct.unpack_from(">I", wire[CONTROL, index], 70)[0] == 0
     inputs = 0
     for port in (0, 1):
@@ -4619,6 +4695,7 @@ def main():
         test_json_control_values,
         test_json_array_control,
         test_json_unit_multiplier,
+        test_a_control_with_the_unknown_bit_goes_round,
         test_json_signal_selector_and_control_grouping,
         test_json_signal_sources_by_symbol,
         test_json_signal_source_defaults_to_invalid,

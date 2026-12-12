@@ -1260,11 +1260,29 @@ void AvbEntityKit::tell_measured_control(uint16_t const control_index, std::span
         atdecc::AEM_COMMAND_GET_CONTROL, std::span<uint8_t const>{body.data(), body.size()});
 }
 
-void AvbEntityKit::publish_reading(uint16_t const control_index, float const value)
+auto AvbEntityKit::current_readings(uint16_t const control_index) const -> Readings
 {
-    std::array<uint8_t, sizeof(float)> octets{};
-    span_store(octets, atdecc::quadlet_t{std::bit_cast<uint32_t>(value)});
-    (void)publish_measured(control_index, octets);
+    Readings readings(MAX_SAVED_CONTROL_VALUE_OCTETS);
+    readings.resize(storage_handler_.current_control_values(control_index, std::span<uint8_t>{readings.data(), readings.size()}));
+    return readings;
+}
+
+void AvbEntityKit::put_reading(Readings& readings, size_t const item, int16_t const value)
+{
+    span_store(
+        std::span<uint8_t>{readings.data(), readings.size()}.subspan(item * READING_ITEM_OCTETS, READING_ITEM_OCTETS),
+        atdecc::doublet_t{static_cast<uint16_t>(value)});
+}
+
+void AvbEntityKit::publish_readings(uint16_t const control_index, Readings const& readings, bool const every_item_read)
+{
+    // The u bit first, so that a controller that reads the descriptor on hearing of the values finds
+    // it as it is now. An item that was not read keeps the number it had, and the bit is what says
+    // not to trust it: no number is set aside to mean "not known".
+    storage_handler_.set_control_values_unknown(control_index, !every_item_read);
+    // What the store refuses is logged nowhere: reading_control() took the control for one of INT16
+    // items, and the items written here are the ones read from it.
+    (void)publish_measured(control_index, std::span<uint8_t const>{readings.data(), readings.size()});
 }
 
 void AvbEntityKit::poll_host_sensors(int64_t const now_ns)
@@ -1276,49 +1294,88 @@ void AvbEntityKit::poll_host_sensors(int64_t const now_ns)
         find_host_sensor_controls();
     }
     next_host_sensor_poll_ns_ = now_ns + (int64_t{config_.sensors_period_ms} * 1'000'000);
-    publish_cpu_temperature();
+    publish_temperatures();
     publish_cpu_usage();
 }
 
 void AvbEntityKit::find_host_sensor_controls()
 {
-    host_sensors_.cpu_temperature = control_of_symbol(symbol_code(CPU_TEMPERATURE_SYMBOL));
-    for (size_t cpu = 0; cpu < host_sensors_.cpu_usage.size(); ++cpu) {
-        host_sensors_.cpu_usage[cpu] = control_of_symbol(symbol_code(cpu_usage_symbol(cpu)));
-    }
+    host_sensors_.temperature = reading_control(TEMPERATURE_SYMBOL);
+    host_sensors_.cpu_usage = reading_control(CPU_USAGE_SYMBOL);
+    host_sensors_.temperature_sensors = sensor_names(config_.sensors_temperatures);
 }
 
-void AvbEntityKit::publish_cpu_temperature()
+auto AvbEntityKit::reading_control(std::string_view const symbol) const -> std::optional<ReadingControl>
 {
-    // The file is read for a model that has the control, and for no other.
-    auto const kelvin =
-        host_sensors_.cpu_temperature.has_value() ? read_temperature_kelvin(config_.sensors_cpu_temperature) : std::nullopt;
-    if (kelvin.has_value()) {
-        publish_reading(*host_sensors_.cpu_temperature, to_a_tenth(*kelvin));
+    auto const control = control_of_symbol(symbol_code(symbol));
+    auto const type = control.has_value() ? storage_handler_.control_value_type(*control) : std::nullopt;
+    if (!type.has_value() || !shows_readings(*type)) {
+        return std::nullopt;
     }
+    // The scale is the control's own: a model whose items are tenths says so in their units, and one
+    // that says nothing of a power of ten holds whole kelvin or whole percent.
+    auto const units = storage_handler_.control_value_units(*control, 0);
+    return ReadingControl{.index = *control, .multiplier = units.has_value() ? units->signed_multiplier() : int8_t{0}};
+}
+
+void AvbEntityKit::publish_temperatures()
+{
+    // The sensors are read for a model that has the control, and for no other.
+    if (!host_sensors_.temperature.has_value()) {
+        return;
+    }
+    auto const& control = *host_sensors_.temperature;
+    auto readings = current_readings(control.index);
+    size_t const read = take_temperatures(readings, control.multiplier);
+    publish_readings(control.index, readings, read == readings.size() / READING_ITEM_OCTETS);
+}
+
+auto AvbEntityKit::take_temperatures(Readings& readings, int8_t const multiplier) const -> size_t
+{
+    // The control has an item for each sensor the configuration names, in its order. Fewer items
+    // than names shows the first sensors. An item no sensor is named for, like one whose sensor the
+    // host lacks or that holds no temperature now, is not read: it keeps the number it had.
+    size_t const items = std::min(readings.size() / READING_ITEM_OCTETS, host_sensors_.temperature_sensors.size());
+    size_t read = 0;
+    for (size_t item = 0; item < items; ++item) {
+        auto const millikelvin = read_hwmon_temperature_millikelvin(config_.sensors_hwmon, host_sensors_.temperature_sensors[item]);
+        if (millikelvin.has_value()) {
+            put_reading(readings, item, reading_item(*millikelvin, multiplier));
+            ++read;
+        }
+    }
+    return read;
 }
 
 void AvbEntityKit::publish_cpu_usage()
 {
-    if (std::ranges::none_of(host_sensors_.cpu_usage, [](auto const& control) { return control.has_value(); })) {
+    if (!host_sensors_.cpu_usage.has_value()) {
         return;
     }
+    auto const& control = *host_sensors_.cpu_usage;
     auto const now = read_cpu_times(config_.sensors_cpu_times);
-    for (size_t cpu = 0; cpu < now.size(); ++cpu) {
-        publish_cpu_usage_of(cpu, now[cpu]);
-    }
-    host_sensors_.cpu_times = now;
+    auto readings = current_readings(control.index);
+    size_t const read = take_cpu_usages(readings, std::exchange(host_sensors_.cpu_times, now), now, control.multiplier);
+    publish_readings(control.index, readings, read == readings.size() / READING_ITEM_OCTETS);
 }
 
-void AvbEntityKit::publish_cpu_usage_of(size_t const cpu, std::optional<CpuTimes> const& now)
+auto AvbEntityKit::take_cpu_usages(
+    Readings& readings, CpuTimesByNumber const& before, CpuTimesByNumber const& now, int8_t const multiplier) -> size_t
 {
-    // The first reading of a CPU has none before it to measure from: its usage is told from the second on.
-    auto const& before = host_sensors_.cpu_times[cpu];
-    bool const measurable = host_sensors_.cpu_usage[cpu].has_value() && before.has_value() && now.has_value();
-    auto const usage = measurable ? cpu_usage_percent(*before, *now) : std::nullopt;
-    if (usage.has_value()) {
-        publish_reading(*host_sensors_.cpu_usage[cpu], to_a_tenth(*usage));
+    // Item n is cpu<n>: a control with fewer items than the host has CPUs shows the first of them,
+    // and an item with no CPU behind it is not read.
+    size_t read = 0;
+    for (size_t cpu = 0; cpu < std::min(readings.size() / READING_ITEM_OCTETS, now.size()); ++cpu) {
+        // The first reading of a CPU has none before it to measure from: its usage is known from the
+        // second on. A CPU that is offline keeps the figure it had, and is not read.
+        bool const both = before[cpu].has_value() && now[cpu].has_value();
+        auto const usage = both ? cpu_usage_millipercent(*before[cpu], *now[cpu]) : std::nullopt;
+        if (usage.has_value()) {
+            put_reading(readings, cpu, reading_item(*usage, multiplier));
+            ++read;
+        }
     }
+    return read;
 }
 
 void AvbEntityKit::on_control_symbol(uint32_t const symbol_code, ControlChangedFn fn)

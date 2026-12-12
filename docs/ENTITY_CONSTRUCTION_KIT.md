@@ -908,20 +908,34 @@ value)` makes a value the entity measured the control's current value:
 | Across a restart | nothing is kept: a reading is measured again |
 
 The kit itself shows two readings of the host, for a model that has a control
-for them (`avb_entity_host_sensors.hpp`):
+for them (`avb_entity_host_sensors.hpp`). Each is one control of an array
+value type (7.3.6.2.3), an item for each sensor or CPU:
 
-| Symbol | Control | Read from | Option |
+| Symbol | Control | Read from | Options |
 |---|---|---|---|
-| `cpu_temperature_k` | TEMPERATURE (7.3.5.13), one LINEAR_FLOAT in kelvin | a thermal zone's `temp` file, in thousandths of a degree Celsius | `sensors.cpu_temperature`, default `/sys/class/thermal/thermal_zone0/temp` |
-| `cpu_<n>_usage_percent`, n from 1 to 16 | the vendor type `jdks::CONTROL_CPU_USAGE`, one LINEAR_FLOAT in percent | the `cpu<n - 1>` line of the kernel's per-CPU time counters | `sensors.cpu_times`, default `/proc/stat` |
+| `temperature_k` | TEMPERATURE (7.3.5.13), ARRAY_INT16 in kelvin scaled by the units' power of ten (tenths, in the tones model), an item for each sensor named | the `temp1_input` file, in thousandths of a degree Celsius, of the hardware monitor whose `name` file holds the sensor's name | `sensors.hwmon`, default `/sys/class/hwmon`; `sensors.temperatures`, the names in the items' order, default `cpu_thermal,rp1_adc` |
+| `cpu_usage_percent` | the vendor type `jdks::CONTROL_CPU_USAGE`, ARRAY_INT16 in percent scaled the same way, item n for `cpu<n>`, up to 16 | the `cpu<n>` lines of the kernel's per-CPU time counters | `sensors.cpu_times`, default `/proc/stat` |
 
 They are read in `end_cycle()`, on the reactor thread, each
 `sensors.period_ms` (1000 by default) of the time the kit is told: no timer
 and no clock of its own. A usage figure is the share of the time between two
-readings that the CPU was not idle, so the first reading shows none. Each
-reading is rounded to a tenth before it is shown, which keeps a sensor's noise
-from being told as news. A file that is not there, or holds no reading, leaves
-the control as it was; a model with none of the controls has nothing read.
+readings that the CPU was not idle, so the first reading shows none. An
+item is a whole number in the scale the control's units give (7.3.3: a power
+of ten of -1 makes it tenths), the nearest to what was read, which keeps a
+sensor's noise from being told as news. A reading in which any item changed
+is told once, with all of them.
+
+The model says how many items a control has and the configuration which
+sensors there are; the kit fills the items both have. A monitor that is not
+there, or holds no reading, leaves its item as it was, and so does a CPU the
+host lacks and an item no sensor is named for. No number stands for "not
+known": while any item of the latest reading was not read, the kit has the
+control's descriptor served with the u bit of its value type set (7.3.6.1),
+and clear once every item was read
+(`DescriptorStorageHandler::set_control_values_unknown()`). That is run-time
+state, not the model, and nothing notifies a controller of it. A control
+under one of the symbols that is not an ARRAY_INT16 is left as the model has
+it. A model with neither control has nothing read.
 
 ### Control values across a restart
 

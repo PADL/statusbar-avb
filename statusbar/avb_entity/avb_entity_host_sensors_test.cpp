@@ -7,7 +7,9 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 using namespace statusbar;
 using namespace statusbar::avb_entity;
@@ -53,11 +55,11 @@ TEST(host_sensors_temperature, what_is_not_one_number_is_no_temperature)
 // 0 degrees Celsius is 273.15 K, and a degree Celsius is a kelvin.
 TEST(host_sensors_temperature, kelvin_is_celsius_and_273_15)
 {
-    EXPECT_EQ(kelvin_of(0), 273.15F);
-    EXPECT_EQ(kelvin_of(45'678), 318.828F);
-    EXPECT_EQ(kelvin_of(85'000), 358.15F);
-    EXPECT_EQ(kelvin_of(-273'150), 0.0F);
-    EXPECT_EQ(kelvin_of(-5'250), 267.9F);
+    EXPECT_EQ(millikelvin_of(0), int64_t{273'150});
+    EXPECT_EQ(millikelvin_of(45'678), int64_t{318'828});
+    EXPECT_EQ(millikelvin_of(85'000), int64_t{358'150});
+    EXPECT_EQ(millikelvin_of(-273'150), int64_t{0});
+    EXPECT_EQ(millikelvin_of(-5'250), int64_t{267'900});
 }
 
 // proc_pid_stat(5): user, nice, system, idle, iowait, irq, softirq, steal. Idle and iowait are the time a
@@ -103,48 +105,131 @@ TEST(host_sensors_cpu, a_cpu_with_no_line_has_no_times_and_a_line_that_is_none_i
 TEST(host_sensors_cpu, usage_is_the_busy_share_of_the_time_between_two_readings)
 {
     CpuTimes const before{.busy = 200, .total = 1000};
-    EXPECT_TRUE(cpu_usage_percent(before, {.busy = 250, .total = 1100}) == std::optional{50.0F});
-    EXPECT_TRUE(cpu_usage_percent(before, {.busy = 200, .total = 1100}) == std::optional{0.0F});
-    EXPECT_TRUE(cpu_usage_percent(before, {.busy = 300, .total = 1100}) == std::optional{100.0F});
-    EXPECT_TRUE(cpu_usage_percent(before, {.busy = 201, .total = 1008}) == std::optional{12.5F});
-    // What it was before the first reading does not come into it.
-    EXPECT_TRUE(cpu_usage_percent({.busy = 0, .total = 0}, {.busy = 1, .total = 4}) == std::optional{25.0F});
+    EXPECT_TRUE(cpu_usage_millipercent(before, {.busy = 250, .total = 1100}) == std::optional<int64_t>{50'000});
+    EXPECT_TRUE(cpu_usage_millipercent(before, {.busy = 200, .total = 1100}) == std::optional<int64_t>{0});
+    EXPECT_TRUE(cpu_usage_millipercent(before, {.busy = 300, .total = 1100}) == std::optional<int64_t>{100'000});
+    EXPECT_TRUE(cpu_usage_millipercent(before, {.busy = 201, .total = 1008}) == std::optional<int64_t>{12'500});
+    // The first reading after boot: all the time there has been.
+    EXPECT_TRUE(cpu_usage_millipercent({.busy = 0, .total = 0}, {.busy = 1, .total = 4}) == std::optional<int64_t>{25'000});
+    // A third and two thirds, to the nearest thousandth of a percent.
+    EXPECT_TRUE(cpu_usage_millipercent(before, {.busy = 201, .total = 1003}) == std::optional<int64_t>{33'333});
+    EXPECT_TRUE(cpu_usage_millipercent(before, {.busy = 202, .total = 1003}) == std::optional<int64_t>{66'667});
 }
 
 TEST(host_sensors_cpu, there_is_no_usage_when_no_time_passed_or_the_counters_went_back)
 {
     CpuTimes const before{.busy = 200, .total = 1000};
-    EXPECT_FALSE(cpu_usage_percent(before, before).has_value());
-    EXPECT_FALSE(cpu_usage_percent(before, {.busy = 250, .total = 1000}).has_value());
+    EXPECT_FALSE(cpu_usage_millipercent(before, before).has_value());
+    EXPECT_FALSE(cpu_usage_millipercent(before, {.busy = 250, .total = 1000}).has_value());
     // A CPU that went offline and came back counts from nothing again.
-    EXPECT_FALSE(cpu_usage_percent(before, {.busy = 5, .total = 20}).has_value());
-    EXPECT_FALSE(cpu_usage_percent(before, {.busy = 100, .total = 2000}).has_value());
-    // More busy time than time is the counters read while they moved: 100, and no more.
-    EXPECT_TRUE(cpu_usage_percent(before, {.busy = 320, .total = 1100}) == std::optional{100.0F});
+    EXPECT_FALSE(cpu_usage_millipercent(before, {.busy = 5, .total = 20}).has_value());
+    EXPECT_FALSE(cpu_usage_millipercent(before, {.busy = 100, .total = 2000}).has_value());
+    // More busy time than time is the counters read while they moved: 100 percent, and no more.
+    EXPECT_TRUE(cpu_usage_millipercent(before, {.busy = 320, .total = 1100}) == std::optional<int64_t>{100'000});
 }
 
-TEST(host_sensors, a_reading_is_told_to_a_tenth)
+// A reading goes into an INT16 item in the scale its control's units give: with a power of ten of -1
+// the item is tenths, the nearest of them, so a controller shows 318.8 for 3188. The reading is in
+// thousandths, whole numbers, and so is the arithmetic: a half goes away from nothing, every time.
+TEST(host_sensors, a_reading_is_the_nearest_whole_number_of_its_controls_scale)
 {
-    EXPECT_EQ(to_a_tenth(318.828F), 318.8F);
-    EXPECT_EQ(to_a_tenth(318.86F), 318.9F);
-    EXPECT_EQ(to_a_tenth(12.5F), 12.5F);
-    EXPECT_EQ(to_a_tenth(0.04F), 0.0F);
-    EXPECT_EQ(to_a_tenth(100.0F), 100.0F);
+    EXPECT_EQ(reading_item(318'828, -1), int16_t{3188});
+    EXPECT_EQ(reading_item(318'860, -1), int16_t{3189});
+    EXPECT_EQ(reading_item(12'500, -1), int16_t{125});
+    EXPECT_EQ(reading_item(40, -1), int16_t{0});
+    EXPECT_EQ(reading_item(100'000, -1), int16_t{1000});
+    // 69.450 degrees Celsius is 342.600 K; 70.000 is 343.150 K, half way between two tenths.
+    EXPECT_EQ(reading_item(millikelvin_of(69'450), -1), int16_t{3426});
+    EXPECT_EQ(reading_item(millikelvin_of(70'000), -1), int16_t{3432});
+    EXPECT_EQ(reading_item(318'849, -1), int16_t{3188});
+    EXPECT_EQ(reading_item(318'850, -1), int16_t{3189});
+    // The scale is the control's: whole units with no power of ten, hundredths with -2, thousandths
+    // with -3, tens with 1.
+    EXPECT_EQ(reading_item(47'140, 0), int16_t{47});
+    EXPECT_EQ(reading_item(47'500, 0), int16_t{48});
+    EXPECT_EQ(reading_item(47'146, -2), int16_t{4715});
+    EXPECT_EQ(reading_item(4'714, -3), int16_t{4714});
+    EXPECT_EQ(reading_item(318'860, 1), int16_t{32});
+    // A scale finer than the reading has: ten-thousandths.
+    EXPECT_EQ(reading_item(1'234, -4), int16_t{12340});
+    // A reading below nothing rounds as one above it does.
+    EXPECT_EQ(reading_item(-260, -1), int16_t{-3});
+    EXPECT_EQ(reading_item(-250, -1), int16_t{-3});
+    EXPECT_EQ(reading_item(-249, -1), int16_t{-2});
 }
 
-// The symbols a model names its controls with: the people who read the names count CPUs from 1.
-TEST(host_sensors, the_symbol_of_a_cpus_usage_control_counts_from_one)
+// An INT16 holds -32768 to 32767: a reading that would lie beyond them is held at the end, in a
+// scale as fine or as coarse as a multiplier can say.
+TEST(host_sensors, a_reading_beyond_an_int16_is_held_at_its_end)
 {
-    EXPECT_EQ(CPU_TEMPERATURE_SYMBOL, "cpu_temperature_k");
-    EXPECT_EQ(cpu_usage_symbol(0), "cpu_1_usage_percent");
-    EXPECT_EQ(cpu_usage_symbol(3), "cpu_4_usage_percent");
-    EXPECT_EQ(cpu_usage_symbol(15), "cpu_16_usage_percent");
+    EXPECT_EQ(reading_item(3'276'700, -1), int16_t{32767});
+    EXPECT_EQ(reading_item(3'276'800, -1), int16_t{32767});
+    EXPECT_EQ(reading_item(400'000, -2), int16_t{32767});
+    EXPECT_EQ(reading_item(-3'276'900, -1), int16_t{-32768});
+    EXPECT_EQ(reading_item(40'000, -4), int16_t{32767});
+    EXPECT_EQ(reading_item(1, -128), int16_t{32767});
+    EXPECT_EQ(reading_item(-1, -128), int16_t{-32768});
+    EXPECT_EQ(reading_item(0, -128), int16_t{0});
+    EXPECT_EQ(reading_item(INT64_MAX, 127), int16_t{0});
+    EXPECT_EQ(reading_item(INT64_MAX, 15), int16_t{9});
+    EXPECT_EQ(reading_item(INT64_MIN + 1, -1), int16_t{-32768});
+}
+
+// The symbols a model names its two controls with: one control for each reading, an item for each
+// sensor or CPU.
+TEST(host_sensors, each_reading_has_one_symbol)
+{
+    EXPECT_EQ(TEMPERATURE_SYMBOL, "temperature_k");
+    EXPECT_EQ(CPU_USAGE_SYMBOL, "cpu_usage_percent");
+}
+
+// A reading is shown in an array of INT16 items and in no control of another value type: the kit
+// writes whole numbers, one for each item, in the scale the control's units give.
+TEST(host_sensors, a_reading_is_shown_in_an_array_of_int16_alone)
+{
+    EXPECT_TRUE(shows_readings(atdecc::aem::CONTROL_ARRAY_INT16));
+    EXPECT_FALSE(shows_readings(atdecc::aem::CONTROL_LINEAR_INT16));
+    EXPECT_FALSE(shows_readings(atdecc::aem::CONTROL_ARRAY_UINT16));
+    EXPECT_FALSE(shows_readings(atdecc::aem::CONTROL_ARRAY_FLOAT));
+    EXPECT_FALSE(shows_readings(atdecc::aem::CONTROL_ARRAY_INT32));
+    EXPECT_FALSE(shows_readings(atdecc::aem::CONTROL_UTF8));
+}
+
+// What a monitor's name file holds is its name and a line end.
+TEST(host_sensors, a_name_is_the_text_without_the_blanks_around_it)
+{
+    EXPECT_EQ(trimmed("cpu_thermal\n"), "cpu_thermal");
+    EXPECT_EQ(trimmed("  rp1_adc \t\r\n"), "rp1_adc");
+    EXPECT_EQ(trimmed("two words"), "two words");
+    EXPECT_EQ(trimmed(""), "");
+    EXPECT_EQ(trimmed(" \n"), "");
+}
+
+// The configuration names the sensors of the temperature control's items in their order, with commas
+// between them.
+TEST(host_sensors, the_sensors_named_are_the_items_in_their_order)
+{
+    using Names = std::vector<std::string>;
+    EXPECT_TRUE(sensor_names("cpu_thermal,rp1_adc") == (Names{"cpu_thermal", "rp1_adc"}));
+    EXPECT_TRUE(sensor_names(" cpu_thermal , rp1_adc ") == (Names{"cpu_thermal", "rp1_adc"}));
+    EXPECT_TRUE(sensor_names("one") == Names{"one"});
+    // A name left empty between two commas is an item nothing is read for, and keeps its place.
+    EXPECT_TRUE(sensor_names("a,,c") == (Names{"a", "", "c"}));
+    EXPECT_TRUE(sensor_names(",b") == (Names{"", "b"}));
+    // Nothing after the last comma is no item, and a list of nothing names none; a comma alone is
+    // one item with no name.
+    EXPECT_TRUE(sensor_names("a,") == Names{"a"});
+    EXPECT_TRUE(sensor_names("").empty());
+    EXPECT_TRUE(sensor_names(" , ") == Names{""});
 }
 
 TEST(host_sensors, a_file_that_is_not_there_gives_no_reading)
 {
-    EXPECT_FALSE(read_temperature_kelvin("").has_value());
-    EXPECT_FALSE(read_temperature_kelvin("/no/such/directory/temp").has_value());
+    EXPECT_FALSE(read_temperature_millikelvin("").has_value());
+    EXPECT_FALSE(read_temperature_millikelvin("/no/such/directory/temp").has_value());
+    EXPECT_TRUE(hwmon_temperature_file("", "cpu_thermal").empty());
+    EXPECT_TRUE(hwmon_temperature_file("/no/such/directory/hwmon", "cpu_thermal").empty());
+    EXPECT_FALSE(read_hwmon_temperature_millikelvin("/no/such/directory/hwmon", "cpu_thermal").has_value());
     EXPECT_TRUE(read_cpu_times("") == CpuTimesByNumber{});
     EXPECT_TRUE(read_cpu_times("/no/such/directory/stat") == CpuTimesByNumber{});
 }

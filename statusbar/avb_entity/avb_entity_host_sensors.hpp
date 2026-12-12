@@ -6,50 +6,69 @@
 /// @file avb_entity_host_sensors.hpp
 /// @brief What the host says of itself, as the values of read-only CONTROLs.
 ///
-/// Two readings: the CPU's temperature, and how busy each CPU is. An entity
-/// whose model has a control for one shows it there (AvbEntityKit); a model
-/// with none has nothing read for it.
+/// Two readings: the temperatures of the host's sensors, and how busy each CPU
+/// is. Each is one read-only CONTROL of an array value type (IEEE 1722.1-2021
+/// 7.3.6.2.3), an item for each sensor or CPU. An entity whose model has the
+/// control shows the reading there (AvbEntityKit); a model without it has
+/// nothing read for it.
 ///
 /// Both come from files the kernel keeps, named by the configuration:
 ///
-///  - the temperature from a thermal zone's `temp` file, which holds the
-///    temperature in thousandths of a degree Celsius as one decimal number
-///    (/sys/class/thermal/thermal_zone0/temp is the CPU's on a Raspberry Pi);
+///  - a temperature from the `temp1_input` file of a hardware monitor, a
+///    directory of /sys/class/hwmon whose `name` file says which sensor it is
+///    (`cpu_thermal` is the processor and `rp1_adc` the I/O controller of a
+///    Raspberry Pi 5). The file holds thousandths of a degree Celsius as one
+///    decimal number. A monitor is found by its name, since the number the
+///    kernel gives its directory is not the same from one boot to the next;
 ///  - the CPU times from /proc/stat, whose `cpu<N>` lines count the time CPU N
 ///    has spent in each state since boot. How busy a CPU is over a span of
 ///    time is the share of its time, between two readings, that it was not
 ///    idle.
 ///
+/// A reading is kept in thousandths of its unit, whole numbers, from the file
+/// to the control: a control's item is a whole number too, in the scale its
+/// units give (tenths, with a power of ten of -1), and reading_item() makes
+/// one of the other with no floating point between them.
+///
 /// The parsing and the arithmetic are pure and are told what they work on; the
-/// two read functions do the file I/O, on the reactor thread. Nothing here
-/// reads a clock: the span a usage figure covers is the time between the two
-/// readings it is made of, whenever the caller took them.
+/// read functions do the file I/O, on the reactor thread. Nothing here reads a
+/// clock: the span a usage figure covers is the time between the two readings
+/// it is made of, whenever the caller took them.
 
+#include "statusbar/atdecc/atdecc_aem_control_values.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_bindings.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <vector>
 
 namespace statusbar::avb_entity {
 
-/// The CPUs a usage control can be of: cpu0 to cpu15.
+/// The CPUs the usage control can have an item for: cpu0 to cpu15.
 inline constexpr size_t MAX_SENSED_CPUS = 16;
 
-/// The symbol of the CONTROL that shows the CPU's temperature, in kelvin.
-inline constexpr std::string_view CPU_TEMPERATURE_SYMBOL = "cpu_temperature_k";
+/// The symbol of the CONTROL that shows the temperatures, in kelvin: an item for each sensor the
+/// configuration names, in the order it names them.
+inline constexpr std::string_view TEMPERATURE_SYMBOL = "temperature_k";
 
-/// The symbol of the CONTROL that shows how busy CPU @p cpu is, in percent: `cpu_<n>_usage_percent`,
-/// n counted from 1 as the controls are named for a person, so cpu0's is `cpu_1_usage_percent`.
-[[nodiscard]] inline auto cpu_usage_symbol(size_t const cpu) -> std::string
+/// The symbol of the CONTROL that shows how busy the CPUs are, in percent: item n is cpu<n>.
+inline constexpr std::string_view CPU_USAGE_SYMBOL = "cpu_usage_percent";
+
+/// Whether a control of value type @p value_type (one of atdecc::aem::CONTROL_*, without its r and u
+/// bits) is one a reading is shown in: an array of INT16 items, whole numbers that the power of ten in
+/// the control's units makes tenths, or whatever its model chose. A control of any other type under
+/// one of the two symbols is left as its model has it.
+[[nodiscard]] constexpr auto shows_readings(uint16_t const value_type) noexcept -> bool
 {
-    return "cpu_" + std::to_string(cpu + 1) + "_usage_percent";
+    return value_type == atdecc::aem::CONTROL_ARRAY_INT16;
 }
 
 /// 0 degrees Celsius in thousandths of a kelvin.
@@ -145,10 +164,10 @@ constexpr void take_cpu_line(std::string_view line, CpuTimesByNumber& cpus) noex
     return ends ? value : std::nullopt;
 }
 
-/// @p millidegrees_celsius in kelvin.
-[[nodiscard]] constexpr auto kelvin_of(int32_t const millidegrees_celsius) noexcept -> float
+/// @p millidegrees_celsius in thousandths of a kelvin.
+[[nodiscard]] constexpr auto millikelvin_of(int32_t const millidegrees_celsius) noexcept -> int64_t
 {
-    return static_cast<float>(static_cast<double>(millidegrees_celsius + ZERO_CELSIUS_MILLIKELVIN) / 1000.0);
+    return int64_t{millidegrees_celsius} + ZERO_CELSIUS_MILLIKELVIN;
 }
 
 /// The CPU times /proc/stat's text holds, by CPU number. The line of all CPUs together, and the lines
@@ -162,33 +181,128 @@ constexpr void take_cpu_line(std::string_view line, CpuTimesByNumber& cpus) noex
     return cpus;
 }
 
-/// How busy a CPU was between two readings of its times, 0 to 100: the share of the time that passed
-/// that it was not idle. nullopt when no time passed between them, or the counters went back (the
-/// CPU went offline and came back, and counts from nothing again).
-[[nodiscard]] constexpr auto cpu_usage_percent(CpuTimes const& before, CpuTimes const& now) noexcept -> std::optional<float>
+/// 100 percent in thousandths of a percent.
+inline constexpr int64_t ALL_OF_IT_MILLIPERCENT = 100'000;
+
+/// How busy a CPU was between two readings of its times, in thousandths of a percent, 0 to 100000:
+/// the share of the time that passed that it was not idle, to the nearest. nullopt when no time
+/// passed between them, or the counters went back (the CPU went offline and came back, and counts
+/// from nothing again).
+[[nodiscard]] constexpr auto cpu_usage_millipercent(CpuTimes const& before, CpuTimes const& now) noexcept -> std::optional<int64_t>
 {
     if (now.total <= before.total || now.busy < before.busy) {
         return std::nullopt;
     }
-    auto const total = static_cast<double>(now.total - before.total);
-    auto const busy = static_cast<double>(now.busy - before.busy);
-    return static_cast<float>(std::min(100.0, 100.0 * busy / total));
+    uint64_t const total = now.total - before.total;
+    // More busy time than time is the counters read while they moved: all of it, and no more.
+    uint64_t const busy = std::min(now.busy - before.busy, total);
+    return static_cast<int64_t>(((busy * static_cast<uint64_t>(ALL_OF_IT_MILLIPERCENT)) + (total / 2)) / total);
 }
 
-/// @p value to one decimal place. A reading told to controllers each time it changes is told when it
-/// has moved by a tenth, and not for the noise below that.
-[[nodiscard]] inline auto to_a_tenth(float const value) noexcept -> float
+namespace host_sensors_detail {
+
+/// 10 to the power @p places, for 0 to 18 of them: what an int64_t holds.
+[[nodiscard]] constexpr auto power_of_ten(int const places) noexcept -> int64_t
 {
-    return std::round(value * 10.0F) / 10.0F;
+    int64_t power = 1;
+    for (int i = 0; i < places; ++i) {
+        power *= 10;
+    }
+    return power;
 }
 
-/// The temperature the thermal zone file @p path holds, in kelvin; nullopt when there is no such file
-/// or it does not hold a temperature.
-[[nodiscard]] inline auto read_temperature_kelvin(std::string const& path) -> std::optional<float>
+/// @p value divided by @p divisor, which is above nothing, to the nearest whole number: a half goes
+/// away from nothing. No sum here is larger than @p value or @p divisor, so none runs over.
+[[nodiscard]] constexpr auto to_nearest(int64_t const value, int64_t const divisor) noexcept -> int64_t
+{
+    int64_t const whole = value / divisor;  // towards nothing
+    int64_t const rest = value % divisor;   // of value's sign, and smaller than the divisor
+    int64_t const left_over = rest < 0 ? -rest : rest;
+    bool const half_or_more = left_over >= divisor - left_over;
+    return half_or_more ? whole + (value < 0 ? -1 : 1) : whole;
+}
+
+/// @p value held at the ends of INT16 when it lies beyond them.
+[[nodiscard]] constexpr auto held_in_int16(int64_t const value) noexcept -> int16_t
+{
+    return static_cast<int16_t>(std::clamp<int64_t>(value, INT16_MIN, INT16_MAX));
+}
+
+}  // namespace host_sensors_detail
+
+/// A reading of @p thousandths of its unit (millikelvin, thousandths of a percent) as the INT16 item
+/// of a control whose units carry the power of ten @p multiplier (IEEE 1722.1-2021 7.3.3): the
+/// nearest whole number of that scale. 342570 with -1 is 3426, tenths; with 0 it is 343, whole units.
+/// Held at the ends of INT16 when it would lie beyond them.
+[[nodiscard]] constexpr auto reading_item(int64_t const thousandths, int8_t const multiplier) noexcept -> int16_t
+{
+    using namespace host_sensors_detail;
+    // The decimal places a thousandth has more than the item's scale (or, below nothing, fewer).
+    int const places = 3 + int{multiplier};
+    if (places > 18) {
+        return 0;  // a scale so coarse that every reading an int64_t holds is less than half of one
+    }
+    if (places >= 0) {
+        return held_in_int16(to_nearest(thousandths, power_of_ten(places)));
+    }
+    // A scale finer than thousandths: a reading an INT16 cannot hold in thousandths it cannot hold there.
+    return held_in_int16(int64_t{held_in_int16(thousandths)} * power_of_ten(std::min(-places, 5)));
+}
+
+/// @p text without the blanks and line ends around it: what a monitor's `name` file holds, or one
+/// name of a list.
+[[nodiscard]] constexpr auto trimmed(std::string_view text) noexcept -> std::string_view
+{
+    constexpr std::string_view BLANKS = " \t\r\n";
+    text.remove_prefix(std::min(text.find_first_not_of(BLANKS), text.size()));
+    size_t const last = text.find_last_not_of(BLANKS);
+    return last == std::string_view::npos ? std::string_view{} : text.substr(0, last + 1);
+}
+
+/// The names of a list with commas between them, in its order, each trimmed(). A name left empty
+/// between two commas stays in its place: it is an item nothing is read for.
+[[nodiscard]] inline auto sensor_names(std::string_view list) -> std::vector<std::string>
+{
+    std::vector<std::string> names{};
+    while (!trimmed(list).empty()) {
+        size_t const comma = std::min(list.find(','), list.size());
+        names.emplace_back(trimmed(list.substr(0, comma)));
+        list.remove_prefix(std::min(comma + 1, list.size()));
+    }
+    return names;
+}
+
+/// The temperature the file @p path holds, in thousandths of a kelvin; nullopt when there is no such
+/// file or it does not hold a temperature.
+[[nodiscard]] inline auto read_temperature_millikelvin(std::string const& path) -> std::optional<int64_t>
 {
     auto const text = listener_bindings_detail::read_file(path);
     auto const millidegrees = text.has_value() ? parse_millidegrees_celsius(*text) : std::nullopt;
-    return millidegrees.has_value() ? std::optional{kelvin_of(*millidegrees)} : std::nullopt;
+    return millidegrees.has_value() ? std::optional{millikelvin_of(*millidegrees)} : std::nullopt;
+}
+
+/// The `temp1_input` file of the hardware monitor named @p name among the directories of
+/// @p hwmon_dir (/sys/class/hwmon); empty when @p name is, or no monitor there has that name.
+[[nodiscard]] inline auto hwmon_temperature_file(std::string const& hwmon_dir, std::string_view const name) -> std::string
+{
+    std::error_code ignored{};
+    std::filesystem::directory_iterator monitors{hwmon_dir, ignored};
+    for (; !name.empty() && !ignored && monitors != std::filesystem::directory_iterator{}; monitors.increment(ignored)) {
+        auto const said = listener_bindings_detail::read_file((monitors->path() / "name").string());
+        if (said.has_value() && trimmed(*said) == name) {
+            return (monitors->path() / "temp1_input").string();
+        }
+    }
+    return {};
+}
+
+/// The temperature of the hardware monitor named @p name under @p hwmon_dir, in thousandths of a
+/// kelvin; nullopt when the host has no such monitor or it holds no temperature now.
+[[nodiscard]] inline auto read_hwmon_temperature_millikelvin(std::string const& hwmon_dir, std::string_view const name)
+    -> std::optional<int64_t>
+{
+    auto const file = hwmon_temperature_file(hwmon_dir, name);
+    return file.empty() ? std::nullopt : read_temperature_millikelvin(file);
 }
 
 /// The CPU times the file @p path holds, in the form of /proc/stat; every CPU nullopt when there is no such file.
