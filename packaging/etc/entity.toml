@@ -61,7 +61,8 @@ talker_on_listener = true
 #   stream-formats      its stream inputs' formats, once a controller has
 #                       set one
 # The package creates the default directory. dir = "" saves nothing there;
-# listener.bindings and stream.maap_range_file name a file of your own.
+# listener.bindings, stream.maap_range_file and stream.talker_advertises_file
+# name a file of your own.
 # [state]
 # dir = "/var/lib/statusbar-avb"
 

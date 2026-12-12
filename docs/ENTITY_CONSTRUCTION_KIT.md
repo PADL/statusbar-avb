@@ -1032,14 +1032,24 @@ registered (`avb_entity_talker_advertises.hpp`):
 A changed AccumulatedLatency holds nothing back: it is the one field a
 Talker may change in place (35.2.2.8.6), and the file does not keep it.
 A file that cannot be read holds nothing back and is replaced; with no
-state directory nothing is kept and nothing is held back.
+state directory and no `stream.talker_advertises_file` nothing is kept
+and nothing is held back.
+
+The bridges key a registration on the StreamID alone, so the file
+belongs to the entity ID, not to one state directory. A host that runs
+one entity ID with several state directories, one per configuration it
+can switch between, names one `stream.talker_advertises_file`
+(`AvbEntityAudioIOConfig::talker_advertises_file`) for all of them, as
+it names one `stream.maap_range_file`: a switch that changes a stream's
+TSpec or address then holds that stream back as a restart does.
 
 The usual way to meet this is a MAAP block that changed between two
 runs. Keeping `maap-range` (above) is what makes it rare: the entity
 probes the block it defended last time first.
 
-A key that names a file (`listener.bindings`, `stream.maap_range_file`)
-is used as given and the state directory is left alone for that kind. A
+A key that names a file (`listener.bindings`, `stream.maap_range_file`,
+`stream.talker_advertises_file`) is used as given and the state directory
+is left alone for that kind. A
 new kind of saved state is a new file name in the entity's directory,
 not a new path key.
 

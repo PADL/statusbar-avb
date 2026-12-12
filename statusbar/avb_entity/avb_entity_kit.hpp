@@ -1137,8 +1137,9 @@ class AvbEntityKit
     [[nodiscard]] auto milan_settings_to_keep() const -> SavedMilanSettings;
 
     // --- The Talker Advertises of the last run (IEEE 802.1Q 35.2.2.8) -------
-    /// The file the stream outputs' declared Talker Advertises are kept in, empty when the machine
-    /// has no state directory; @p make as for clock_sources_file().
+    /// The file the stream outputs' declared Talker Advertises are kept in: the configured
+    /// talker_advertises_file, else the state directory's, empty with neither; @p make as for
+    /// clock_sources_file().
     [[nodiscard]] auto talker_advertises_file(bool make) -> std::string;
     /// At a start: the MSRP handler is told what each stream output declared in the last run, so a
     /// stream whose parameters changed since is held back two LeaveAll periods from @p now.

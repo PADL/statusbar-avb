@@ -428,6 +428,13 @@ inline void add_saved_state_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudio
         "5.3.8.3, written at every bind and unbind.",
         entity.listener_bindings_path,
         [&entity](auto v) { entity.listener_bindings_path = std::string{v}; });
+    specs.add<std::string>(
+        "stream.talker_advertises_file",
+        "The file the Talker Advertise each stream output last declared is kept in, so that a start with other "
+        "parameters under a StreamID holds that stream back two LeaveAll periods (IEEE 802.1Q-2022 35.2.2.8); empty = "
+        "the talker-advertises file of the entity's state directory (state.dir).",
+        entity.talker_advertises_file,
+        [&entity](auto v) { entity.talker_advertises_file = std::string{v}; });
     // The installed tools save under the directory the package creates; an entity built from a bare
     // configuration (a test, an embedding program) saves nothing it was not told to.
     if (entity.state_dir.empty()) {
@@ -437,8 +444,9 @@ inline void add_saved_state_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudio
         "state.dir",
         "Directory for saved power-on state. An entity keeps its own in <state.dir>/<entity ID as 16 hex digits>/, one "
         "file per kind: listener-bindings under either profile, maap-range under stream.address_mode=maap. A key "
-        "that names a file (listener.bindings, stream.maap_range_file) is used as given. Where the directory is not "
-        "there, or with an empty value, nothing is saved that no key names. The package creates the default.",
+        "that names a file (listener.bindings, stream.maap_range_file, stream.talker_advertises_file) is used as "
+        "given. Where the directory is not there, or with an empty value, nothing is saved that no key names. The "
+        "package creates the default.",
         entity.state_dir,
         [&entity](auto v) { entity.state_dir = std::string{v}; });
 }
