@@ -101,7 +101,8 @@ AvbEntityKit::AvbEntityKit(
               .sample_rate = sample_rate,
               .vlan_id = config.vlan_id,
               .stream_pcp = config.stream_pcp,
-              .held_frame_octets = largest_talker_frames(talker_specs_, handler.storage(), 0)},
+              .held_frame_octets = largest_talker_frames(talker_specs_, handler.storage(), 0),
+              .frame_octets = std::ranges::max(largest_talker_frames(talker_specs_, handler.storage(), 0))},
           media_clock,
           last_gptp_ns,
           memory_resource)}

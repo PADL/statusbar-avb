@@ -63,6 +63,7 @@ audio entity/kit/talker streams/stream slots,12864
 audio entity/kit/talker streams/per-stream counters and flags,1536
 audio entity/kit/talker streams/held frame queues,1344
 audio entity/kit/talker streams/capture recorder,128
+audio entity/kit/talker streams/frame room,512
 audio entity/kit/talker streams/held frames, AVB interface 0,7872
 audio entity/kit/talker streams/(other members and padding),448
 audio entity/kit/listener streams/receive buffer,2176

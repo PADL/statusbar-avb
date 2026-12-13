@@ -268,13 +268,23 @@ auto TalkerStreams::slot_of(StreamKind const kind) const noexcept -> TalkerStrea
     return nullptr;
 }
 
+namespace {
+
+/// The octets of @p slot's CRF AVTPDU: its header and its timestamps.
+[[nodiscard]] auto crf_avtpdu_octets(TalkerStreamSlot const& slot) noexcept -> size_t
+{
+    return avtp::CrfPdu::HEADER_LENGTH + (static_cast<size_t>(slot.crf->timestamps_per_packet) * avtp::CrfPdu::TIMESTAMP_SIZE);
+}
+
+}  // namespace
+
 void TalkerStreams::transmit_am824(
     TalkerStreamSlot& slot, realtime::GptpClock0::time_point const presentation, uint32_t const samples, std::span<float const> src)
 {
     if (!slot.am824 || port_ == nullptr) {
         return;
     }
-    std::array<uint8_t, MAX_AM824_FRAME> frame{};
+    std::span<uint8_t> const frame{frame_room_};
     avtp::Am824Pdu pdu{};
     size_t const audio_bytes = serialize_am824(slot, pdu, frame, presentation, samples, src);
     if (audio_bytes != 0) {
@@ -327,7 +337,7 @@ void TalkerStreams::transmit_aaf(
     if (!slot.aaf || port_ == nullptr) {
         return;
     }
-    std::array<uint8_t, MAX_AAF_FRAME> frame{};
+    std::span<uint8_t> const frame{frame_room_};
     avtp::AafPdu pdu{};
     size_t const audio_bytes = serialize_aaf(slot, pdu, frame, presentation, samples, src);
     if (audio_bytes != 0) {
@@ -407,13 +417,13 @@ void fill_crf_timestamps(
 
 void TalkerStreams::transmit_crf(TalkerStreamSlot& slot, uint64_t const base_index)
 {
-    if (!slot.crf || port_ == nullptr || !media_clock_.anchored()) {
+    if (!slot.crf || port_ == nullptr || !media_clock_.anchored() || frame_room_.size() < crf_avtpdu_octets(slot)) {
         return;
     }
-    std::array<uint8_t, MAX_CRF_FRAME> frame{};
-    fill_crf_slot_timestamps(slot, base_index, std::span<uint8_t>{frame}.subspan(avtp::CrfPdu::HEADER_LENGTH));
+    std::span<uint8_t> const frame{frame_room_};
+    fill_crf_slot_timestamps(slot, base_index, frame.subspan(avtp::CrfPdu::HEADER_LENGTH));
     avtp::CrfPdu const pdu = next_crf_header(slot);
-    span_store(std::span<uint8_t>{frame}.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
+    span_store(frame.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
     send_crf_frame(slot, pdu, frame);
 }
 
@@ -443,8 +453,7 @@ auto TalkerStreams::next_crf_header(TalkerStreamSlot& slot) noexcept -> avtp::Cr
 
 void TalkerStreams::send_crf_frame(TalkerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> const frame)
 {
-    size_t const frame_len =
-        avtp::CrfPdu::HEADER_LENGTH + (static_cast<size_t>(slot.crf->timestamps_per_packet) * avtp::CrfPdu::TIMESTAMP_SIZE);
+    size_t const frame_len = crf_avtpdu_octets(slot);
     last_tx_gptp_ns_ = last_gptp_ns_.load(std::memory_order_relaxed);  // gPTP timestamp for the optional TX pcap tap
     send_stream_frame(slot, frame.first(frame_len));
     slot.crf->sequence_num = static_cast<uint8_t>((slot.crf->sequence_num + 1U) & 0xFFU);
@@ -1003,6 +1012,13 @@ void TalkerStreams::map_memory(nanoavb::MemoryMap& map, std::string_view const a
     map.member(at, "held frame queues", sizeof(held_), MemoryKind::build, "HELD_FRAMES slots, STATUSBAR_MAX_AVB_INTERFACES");
     map.member(
         at, "capture recorder", sizeof(tx_pcap_recorder_), MemoryKind::fixed, "its arena is taken when a capture is asked for");
+    map_frame_rooms(map, at);
+}
+
+void TalkerStreams::map_frame_rooms(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    using nanoavb::MemoryKind;
+    map.table(at, "frame room", frame_room_, MemoryKind::model, "octets: the longest frame of the model's outputs");
     for (size_t i = 0; i < held_bytes_.size(); ++i) {
         map.table(
             at,

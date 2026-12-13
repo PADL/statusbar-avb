@@ -65,6 +65,9 @@ struct TalkerStreamsConfig
     /// frames go when they are made. Not given, each interface has room for the longest AVTPDU any
     /// stream makes, LONGEST_HELD_AVTPDU.
     std::optional<std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES>> held_frame_octets{};
+    /// The longest AVTPDU the model's outputs make: the room the media thread builds each one in. Not
+    /// given, the room is LONGEST_HELD_AVTPDU, the longest AVTPDU any stream makes.
+    std::optional<uint16_t> frame_octets{};
 };
 
 /// One TX stream slot: the StreamSpec that shaped it, its destination MAC,
@@ -163,6 +166,7 @@ struct TalkerStreams
         , last_gptp_ns_{last_gptp_ns}
         , mem_resource_{memory_resource}
         , held_bytes_{held_rooms(config, memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource())}
+        , frame_room_(frame_octets(config), memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource())
     {
         for (size_t i = 0; i < vlan_ids_.size(); ++i) {
             vlan_ids_.at(i).store(config_.vlan_id, std::memory_order_relaxed);
@@ -172,6 +176,8 @@ struct TalkerStreams
 
     /// What the talker holds (MemoryMap).
     void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
+    /// The rooms the talker's frames are built and held in (map_memory).
+    void map_frame_rooms(nanoavb::MemoryMap& map, std::string_view at) const;
 
     /// Tag the frames of AVB interface @p avb_interface's streams with @p vlan_id and priority @p pcp from now on
     /// (the SR class Domain that interface's MSRP adopted from the wire), told to the frames hook. Each interface
@@ -656,6 +662,15 @@ struct TalkerStreams
     std::array<itc::MessagePipe<HeldFrame, HELD_FRAMES, itc::Policy::Timestamped>, nanoavb::MAX_AVB_INTERFACES> held_{};
     /// Each interface's HELD_SLOTS slots of held_frame_octets octets, taken when the streams are made.
     std::array<std::pmr::vector<uint8_t>, nanoavb::MAX_AVB_INTERFACES> held_bytes_;
+    /// The room each AVTPDU is built in: the configuration's frame_octets, else LONGEST_HELD_AVTPDU.
+    [[nodiscard]] static auto frame_octets(TalkerStreamsConfig const& config) noexcept -> size_t
+    {
+        return config.frame_octets.has_value() ? size_t{*config.frame_octets} : size_t{LONGEST_HELD_AVTPDU};
+    }
+    /// Where the media thread builds each AVTPDU before it is sent or held: frame_octets() octets, taken
+    /// when the streams are made, so a stream's frame is never built on the media thread's stack in
+    /// room for the longest frame any format could make. The media thread's alone.
+    std::pmr::vector<uint8_t> frame_room_;
     /// The slot each interface's next held frame takes, counted on. The media thread.
     std::array<uint32_t, nanoavb::MAX_AVB_INTERFACES> held_next_{};
     /// held_bytes_ for @p config, taken from @p resource.

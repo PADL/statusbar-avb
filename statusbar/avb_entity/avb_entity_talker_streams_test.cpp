@@ -1431,6 +1431,56 @@ TEST(talker_streams, a_full_hold_sends_at_once_and_counts_it)
     EXPECT_EQ(at_once, size_t{talker.held_overflows()});
 }
 
+namespace {
+
+/// The AVTPDUs @p port's test port was given to send, each without its Ethernet header and VLAN tag.
+auto sent_avtpdus(statusbar::avb_entity::StreamPort& port) -> std::vector<std::vector<uint8_t>>
+{
+    constexpr size_t AVTPDU_AT = 18;  // after the addresses, the VLAN tag and the ethertype
+    std::vector<std::vector<uint8_t>> avtpdus;
+    while (auto const tx = port.test_port()->pop_tx()) {
+        avtpdus.emplace_back(tx->frame.data() + AVTPDU_AT, tx->frame.data() + tx->frame.size());
+    }
+    return avtpdus;
+}
+
+/// What one unspread AAF transmit of @p talker's first 8-channel stream sends, a talker on a test port.
+auto one_aaf_transmit(avb_entity::TalkerStreams& talker) -> std::vector<std::vector<uint8_t>>
+{
+    statusbar::avb_entity::StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* const slot = open_aaf_on(talker, 0, 0);
+    std::vector<float> const audio(size_t{slot->aaf_samples} * 8U);
+    talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio);
+    return sent_avtpdus(port);
+}
+
+}  // namespace
+
+// Each AVTPDU is built in room the talker takes when it is made, of the length the configuration gives
+// (the kit gives the longest frame of the model's outputs), and not on the media thread's stack in room
+// for the longest AVTPDU any format makes: 8 KB, which ran a microcontroller's media thread off its stack.
+// A room one octet short of the stream's AVTPDU sends nothing; the AVTPDU's own length sends it whole.
+TEST(talker_streams, a_frame_is_built_in_the_room_the_configuration_gives)
+{
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams probe{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    size_t const length = one_aaf_transmit(probe).front().size();
+    for (size_t const room : {length, length - 1}) {
+        avb_entity::TalkerStreams talker{
+            avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .frame_octets = static_cast<uint16_t>(room)},
+            mc,
+            gptp_now,
+            std::pmr::get_default_resource()};
+        auto const avtpdus = one_aaf_transmit(talker);
+        EXPECT_EQ(avtpdus.size(), room < length ? size_t{0} : size_t{1});
+        EXPECT_TRUE(avtpdus.empty() || avtpdus.front().size() == length);
+    }
+}
+
 // The held slots take what the configuration says a held AVTPDU of each interface needs (the model's,
 // from the kit): in turn, more times over than there are slots, each frame leaves whole and in its order.
 // A frame longer than the room is not held: it goes at once and is counted.
