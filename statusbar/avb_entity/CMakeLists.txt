@@ -9,6 +9,7 @@ statusbar_add_module(
   avb_entity_am824_io.cpp
   avb_entity_audio_io.cpp
   avb_entity_tone_generator.cpp
+  avb_entity_tone_set.cpp
   avb_entity_am824_aaf_bridge.cpp
   avb_entity_host.cpp
   avb_entity_avb_info_mirror.cpp

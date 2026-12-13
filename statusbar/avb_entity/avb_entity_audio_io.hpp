@@ -32,6 +32,7 @@
 #include "statusbar/avb_entity/avb_entity_talker_gate.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_tone_controls.hpp"
+#include "statusbar/avb_entity/avb_entity_tone_set.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_bridge.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/avtp/avtp_maap_handler.hpp"
@@ -284,18 +285,9 @@ class AvbEntityAudioIO
     [[nodiscard]] auto config() const noexcept -> AvbEntityAudioIOConfig const& { return config_; }
     [[nodiscard]] auto channels() const noexcept -> size_t { return channels_; }
 
-    /// How the model's tone controls were taken (avb_entity_tone_controls.hpp): the tones whose frequency
-    /// follows a CONTROL, those whose level does, those a CONTROL mutes, and the controls of the model that
-    /// carry a tone's symbol and are not what a tone can take (one LINEAR_FLOAT value in hertz or dBFS that
-    /// a tone can have, or one LINEAR_UINT8 mute of 0 or 255), which are left out.
-    struct ToneControlCounts
-    {
-        size_t frequency{0};
-        size_t gain{0};
-        size_t mute{0};
-        size_t unusable{0};
-    };
-    [[nodiscard]] auto tone_control_counts() const noexcept -> ToneControlCounts { return tone_control_counts_; }
+    /// How the model's tone controls were taken (ToneSet).
+    using ToneControlCounts = avb_entity::ToneControlCounts;
+    [[nodiscard]] auto tone_control_counts() const noexcept -> ToneControlCounts { return tones_.control_counts(); }
     /// Whether CONTROL @p control_index is one whose value the entity keeps across a restart: each tone
     /// control it took (AvbEntityKit::keep_control_value), and no other.
     [[nodiscard]] auto keeps_control_value(uint16_t const control_index) const noexcept -> bool
@@ -343,50 +335,7 @@ class AvbEntityAudioIO
     void process_packet(uint64_t base_now_ns, size_t p, TunnelWake const& tunnel, realtime::MonotonicRawClock::time_point raw_now);
     /// The media clock told the packet's wake @p wake_ns: how many samples the packet has, and which.
     [[nodiscard]] auto advance_media_clock(uint64_t wake_ns) -> ptpclient::MediaClockGenerator::Emit;
-    /// @p samples frames of the tones into audio_buffer_. Each tone with controls is first aimed at what
-    /// they ask for now.
-    void generate_audio(size_t samples);
-
-    /// What a tone begins as.
-    struct ToneStart
-    {
-        float frequency_hz;
-        float amplitude;
-    };
-    /// Every tone begun, each a part of a turn ahead of the one before: at its controls' values where
-    /// the model has them, and as configured (tone_freq_hz, tone_amplitude) where it has not.
-    void start_tones();
-    /// What tone @p tone begins as, with its controls bound and its targets set.
-    [[nodiscard]] auto bind_tone(size_t tone) -> ToneStart;
-    /// Tone @p tone's frequency CONTROL bound to it when the model has a usable one: the frequency it
-    /// holds, or the configured one.
-    [[nodiscard]] auto bind_tone_frequency(size_t tone) -> float;
-    /// The same for the tone's gain CONTROL: the amplitude of the level it holds, or the configured one.
-    [[nodiscard]] auto bind_tone_gain(size_t tone) -> float;
-    /// Tone @p tone's MUTE CONTROL bound to it when the model has a usable one: whether it holds the
-    /// tone muted. A tone with none is never muted.
-    [[nodiscard]] auto bind_tone_mute(size_t tone) -> bool;
-    /// The CONTROL of symbol @p symbol handed to @p fn at each SET_CONTROL, and its value kept across
-    /// a restart (AvbEntityKit::keep_control_value).
-    void bind_tone_control(std::string_view symbol, AvbEntityKit::ControlChangedFn fn);
-    /// The descriptor of the model's CONTROL of symbol @p symbol as READ_DESCRIPTOR gives it, when the
-    /// model has one.
-    [[nodiscard]] auto model_control(std::string_view symbol) -> std::optional<std::span<uint8_t const>>;
-    /// The current value of the model's CONTROL of symbol @p symbol when it is one LINEAR_FLOAT value in
-    /// @p unit_code; none when the model has no such control, and none, counted as unusable, when its
-    /// control is anything else.
-    [[nodiscard]] auto model_tone_control(std::string_view symbol, uint8_t unit_code) -> std::optional<float>;
-    /// @p value when there is one and it @p plays. One that does not is counted as unusable and gives
-    /// none: the control's own value is one no tone can have.
-    [[nodiscard]] auto tone_value_that_plays(std::optional<float> value, bool plays) -> std::optional<float>;
-    /// A SET_CONTROL of tone @p tone's frequency: BAD_ARGUMENTS unless it is one float a tone can play
-    /// (tone_frequency_plays), whatever range the model gave the control. Reactor thread.
-    [[nodiscard]] auto set_tone_frequency(size_t tone, std::span<uint8_t const> value) -> uint8_t;
-    /// A SET_CONTROL of tone @p tone's level in dBFS, likewise (tone_level_plays). Reactor thread.
-    [[nodiscard]] auto set_tone_gain(size_t tone, std::span<uint8_t const> value) -> uint8_t;
-    /// A SET_CONTROL of tone @p tone's mute: BAD_ARGUMENTS unless it is one octet of 0 or 255. Reactor thread.
-    [[nodiscard]] auto set_tone_mute(size_t tone, std::span<uint8_t const> value) -> uint8_t;
-    /// Packet @p p's slot on the tunnel's TAI timeline: the egress fills audio_buffer_, the source sends.
+    /// Packet @p p's slot on the tunnel's TAI timeline: the egress fills the tones' buffer, the source sends.
     void tunnel_packet(TunnelWake const& tunnel, size_t p, size_t samples);
     /// The packet's audio to the audio callback and to each talker stream that is due.
     void emit_packet(
@@ -441,16 +390,8 @@ class AvbEntityAudioIO
     // The audio (shared by both talker streams)
     //
     std::pmr::memory_resource* mem_resource_{std::pmr::get_default_resource()};
-    std::pmr::vector<float> audio_buffer_;
-    /// The tones, eight to a bank: channel ch is tone ch % 8 of bank ch / 8. Media thread once the
-    /// entity runs.
-    std::pmr::vector<ToneBank> tone_banks_;
-    /// What the controls ask of the tones of the first bank: written by SET_CONTROL on the reactor
-    /// thread, read by the media thread once a packet.
-    ToneTargets tone_targets_{};
-    /// Each tone's gain and mute as its controls leave them; what tone_targets_ is told of the level.
-    ToneLevels tone_levels_{};
-    ToneControlCounts tone_control_counts_{};
+    /// The tones and the buffer each packet's audio is made in, shared by every talker stream.
+    ToneSet tones_;
 
     //
     // Stream data plane (one TX socket shared by both talkers)
@@ -497,10 +438,10 @@ class AvbEntityAudioIO
     /// collaborators behind it; refactor phase C): the entity talks to it only
     /// through methods (start/stop, punch_service, egress drain+fill,
     /// should_emit_silence, source_tick). Declared AFTER the members it references
-    /// (config_, rate_tracker_, tai_snapshot_, audio_buffer_, channels_, last_gptp_ns_)
+    /// (config_, rate_tracker_, tai_snapshot_, tones_, channels_, last_gptp_ns_)
     /// so those bind constructed and outlive it (it destructs first). Always allocated.
     std::unique_ptr<EntityUdptunBridge> udptun_{
-        std::make_unique<EntityUdptunBridge>(config_, rate_tracker_, tai_snapshot_, audio_buffer_, channels_, last_gptp_ns_)};
+        std::make_unique<EntityUdptunBridge>(config_, rate_tracker_, tai_snapshot_, tones_.buffer(), channels_, last_gptp_ns_)};
 
     /// The blob-backed descriptor handler: serves the entity model, patches
     /// the runtime ENTITY / AVB_INTERFACE identity, carries the built-ins the
