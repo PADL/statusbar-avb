@@ -223,11 +223,72 @@ class DescriptorStorage
 
     [[nodiscard]] auto blob() const noexcept -> std::span<uint8_t const> { return blob_; }
 
+    /// Call @p fn(configuration_index, descriptor_index, bytes) for each
+    /// descriptor of @p type the blob holds, in table order. The bytes are
+    /// empty for an entry whose bytes lie outside the blob.
+    template <typename Fn>
+    void for_each_descriptor(uint16_t const type, Fn&& fn) const
+    {
+        auto const count = static_cast<uint32_t>(header_.toc_count);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto const entry = toc_entry(i);
+            if (static_cast<uint16_t>(entry.descriptor_type) == type) {
+                fn(static_cast<uint16_t>(entry.configuration_index),
+                   static_cast<uint16_t>(entry.descriptor_index),
+                   bytes_of(entry));
+            }
+        }
+    }
+
+    /// How many descriptors of @p type the blob holds, an index that several
+    /// configurations share counted once: the room a table kept by descriptor
+    /// index needs for them.
+    [[nodiscard]] auto distinct_indexes(uint16_t const type) const noexcept -> size_t
+    {
+        size_t distinct = 0;
+        auto const count = static_cast<uint32_t>(header_.toc_count);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto const entry = toc_entry(i);
+            bool const of_type = static_cast<uint16_t>(entry.descriptor_type) == type;
+            distinct += of_type && !index_seen_before(type, static_cast<uint16_t>(entry.descriptor_index), i) ? 1U : 0U;
+        }
+        return distinct;
+    }
+
   private:
     explicit DescriptorStorage(std::span<uint8_t const> blob, DescriptorStorageHeader header)
         : blob_{blob}
         , header_{header}
     {}
+
+    /// Table entry @p i; create() checked that the table lies inside the blob.
+    [[nodiscard]] auto toc_entry(uint32_t const i) const noexcept -> DescriptorStorageTocEntry
+    {
+        DescriptorStorageTocEntry entry{};
+        span_load(entry, blob_.subspan(static_cast<uint32_t>(header_.toc_offset) + (i * DescriptorStorageTocEntry::LENGTH)));
+        return entry;
+    }
+
+    /// The bytes @p entry names, or none when they lie outside the blob.
+    [[nodiscard]] auto bytes_of(DescriptorStorageTocEntry const& entry) const noexcept -> std::span<uint8_t const>
+    {
+        auto const offset = static_cast<size_t>(static_cast<uint32_t>(entry.offset));
+        auto const length = static_cast<size_t>(static_cast<uint16_t>(entry.length));
+        bool const inside = can_add(offset, length) && offset + length <= blob_.size();
+        return inside ? blob_.subspan(offset, length) : std::span<uint8_t const>{};
+    }
+
+    /// Whether an entry before table entry @p before is a @p type descriptor at @p index.
+    [[nodiscard]] auto index_seen_before(uint16_t const type, uint16_t const index, uint32_t const before) const noexcept -> bool
+    {
+        for (uint32_t i = 0; i < before; ++i) {
+            auto const entry = toc_entry(i);
+            if (static_cast<uint16_t>(entry.descriptor_type) == type && static_cast<uint16_t>(entry.descriptor_index) == index) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     std::span<uint8_t const> blob_;
     DescriptorStorageHeader header_;

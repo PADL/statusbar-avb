@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 using namespace statusbar;
@@ -159,6 +160,69 @@ TEST(descriptor_storage_get, config_count_with_entries)
     auto storage = DescriptorStorage::create(std::span<uint8_t const>(blob));
     EXPECT_TRUE(storage.has_value());
     EXPECT_EQ(storage->get_configuration_count(), 1u);
+}
+
+/// A blob whose table lists @p entries, each with 4 bytes of its own after the table.
+static auto make_blob_listing(std::span<DescriptorStorageTocEntry const> const entries) -> std::vector<uint8_t>
+{
+    constexpr uint32_t header_size = 20;
+    auto const toc_bytes = static_cast<uint32_t>(entries.size() * DescriptorStorageTocEntry::LENGTH);
+    auto const total = header_size + toc_bytes + static_cast<uint32_t>(entries.size() * 4);
+    std::vector<uint8_t> blob(total, 0);
+    DescriptorStorageHeader const header{
+        .magic = DescriptorStorage::MAGIC,
+        .toc_count = static_cast<uint32_t>(entries.size()),
+        .toc_offset = header_size,
+        .symbol_count = 0,
+        .symbol_offset = total};
+    span_store(make_span(blob), header);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        DescriptorStorageTocEntry entry = entries[i];
+        entry.length = 4;
+        entry.offset = header_size + toc_bytes + static_cast<uint32_t>(i * 4);
+        span_store(make_span(blob, {.start = header_size + (i * DescriptorStorageTocEntry::LENGTH)}), entry);
+    }
+    return blob;
+}
+
+/// Two configurations: CONTROL 0 and 1 in the first, CONTROL 0 and 2 in the second, and one STREAM_INPUT.
+static auto make_blob_of_two_configurations() -> std::vector<uint8_t>
+{
+    std::array<DescriptorStorageTocEntry, 5> const entries{{
+        {.descriptor_type = DESCRIPTOR_CONTROL, .descriptor_index = 0, .configuration_index = 0},
+        {.descriptor_type = DESCRIPTOR_CONTROL, .descriptor_index = 1, .configuration_index = 0},
+        {.descriptor_type = DESCRIPTOR_STREAM_INPUT, .descriptor_index = 0, .configuration_index = 0},
+        {.descriptor_type = DESCRIPTOR_CONTROL, .descriptor_index = 0, .configuration_index = 1},
+        {.descriptor_type = DESCRIPTOR_CONTROL, .descriptor_index = 2, .configuration_index = 1},
+    }};
+    return make_blob_listing(entries);
+}
+
+// The room a table kept by descriptor index needs: each index once, whichever configurations have it.
+TEST(descriptor_storage_count, an_index_two_configurations_share_counts_once)
+{
+    auto const blob = make_blob_of_two_configurations();
+    auto const storage = DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage.has_value());
+    EXPECT_EQ(storage->distinct_indexes(DESCRIPTOR_CONTROL), 3U);
+    EXPECT_EQ(storage->distinct_indexes(DESCRIPTOR_STREAM_INPUT), 1U);
+    EXPECT_EQ(storage->distinct_indexes(DESCRIPTOR_STREAM_OUTPUT), 0U);
+}
+
+// Each descriptor of a type is visited once, in table order, with its configuration, index and bytes.
+TEST(descriptor_storage_count, each_descriptor_of_a_type_is_visited)
+{
+    auto const blob = make_blob_of_two_configurations();
+    auto const storage = DescriptorStorage::create(std::span<uint8_t const>(blob));
+    std::vector<std::pair<uint16_t, uint16_t>> seen;
+    size_t bytes = 0;
+    storage->for_each_descriptor(DESCRIPTOR_CONTROL, [&](uint16_t const configuration, uint16_t const index, auto const desc) {
+        seen.emplace_back(configuration, index);
+        bytes += desc.size();
+    });
+    std::vector<std::pair<uint16_t, uint16_t>> const expected{{0, 0}, {0, 1}, {1, 0}, {1, 2}};
+    EXPECT_TRUE(seen == expected);
+    EXPECT_EQ(bytes, 16U);
 }
 
 // Helper: build a blob with one entity descriptor and one symbol
