@@ -167,6 +167,7 @@ struct TalkerStreams
         , mem_resource_{memory_resource}
         , held_bytes_{held_rooms(config, memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource())}
         , frame_room_(frame_octets(config), memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource())
+        , sample_room_(frame_octets(config) / 2, memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource())
     {
         for (size_t i = 0; i < vlan_ids_.size(); ++i) {
             vlan_ids_.at(i).store(config_.vlan_id, std::memory_order_relaxed);
@@ -540,7 +541,7 @@ struct TalkerStreams
         uint32_t samples,
         std::span<float const> src) const -> size_t;
     void finish_am824(TalkerStreamSlot& slot, avtp::Am824Pdu& pdu, std::span<uint8_t> frame, size_t audio_bytes);
-    [[nodiscard]] static auto serialize_aaf(
+    [[nodiscard]] auto serialize_aaf(
         TalkerStreamSlot& slot,
         avtp::AafPdu& pdu,
         std::span<uint8_t> frame,
@@ -671,6 +672,9 @@ struct TalkerStreams
     /// when the streams are made, so a stream's frame is never built on the media thread's stack in
     /// room for the longest frame any format could make. The media thread's alone.
     std::pmr::vector<uint8_t> frame_room_;
+    /// Where the media thread gathers an AAF frame's samples before they are encoded: room for the
+    /// samples of a frame_octets() frame of 16-bit samples, the shortest AAF has. The media thread's alone.
+    std::pmr::vector<float> sample_room_;
     /// The slot each interface's next held frame takes, counted on. The media thread.
     std::array<uint32_t, nanoavb::MAX_AVB_INTERFACES> held_next_{};
     /// held_bytes_ for @p config, taken from @p resource.

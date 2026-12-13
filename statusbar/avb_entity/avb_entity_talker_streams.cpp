@@ -354,7 +354,7 @@ auto TalkerStreams::serialize_aaf(
     std::span<float const> src) -> size_t
 {
     size_t const channels = slot.spec.format.channels;
-    return avtp::aaf_stream_serialize(
+    return avtp::aaf_stream_serialize_with(
         *slot.aaf,
         pdu,
         frame.subspan(avtp::AafPdu::HEADER_LENGTH),
@@ -364,7 +364,8 @@ auto TalkerStreams::serialize_aaf(
             for (size_t s = 0; s < dest.size(); ++s) {
                 dest[s] = src[(s * channels) + ch];
             }
-        });
+        },
+        sample_room_);
 }
 
 void TalkerStreams::finish_aaf(TalkerStreamSlot& slot, avtp::AafPdu& pdu, std::span<uint8_t> const frame, size_t const audio_bytes)
@@ -1019,6 +1020,7 @@ void TalkerStreams::map_frame_rooms(nanoavb::MemoryMap& map, std::string_view co
 {
     using nanoavb::MemoryKind;
     map.table(at, "frame room", frame_room_, MemoryKind::model, "octets: the longest frame of the model's outputs");
+    map.table(at, "sample room", sample_room_, MemoryKind::model, "floats: the samples of the longest frame");
     for (size_t i = 0; i < held_bytes_.size(); ++i) {
         map.table(
             at,

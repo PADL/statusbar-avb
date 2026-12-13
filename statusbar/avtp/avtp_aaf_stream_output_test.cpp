@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <vector>
 
 using namespace statusbar;
 using namespace statusbar::avtp;
@@ -193,6 +194,34 @@ TEST(aaf_stream_output_ser, insufficient_payload_returns_zero)
     });
     EXPECT_EQ(bytes, 0U);
     EXPECT_EQ(ctx.packets_sent, 0U);
+}
+
+// aaf_stream_serialize_with() gathers the samples in the caller's scratch, not on the stack: the same
+// octets as aaf_stream_serialize() with a scratch of exactly channels x samples, and nothing written,
+// no header built, with one float less.
+TEST(aaf_stream_output_ser, a_callers_scratch_of_the_frames_samples_serializes_the_same)
+{
+    auto ramp = [](uint8_t ch, std::span<float> dest) {
+        for (size_t s = 0; s < dest.size(); ++s) {
+            dest[s] = (static_cast<float>(ch) * 0.1f) - (static_cast<float>(s) * 0.01f);
+        }
+    };
+    using Payload = std::array<uint8_t, 8 * 12 * 4>;
+    AafStreamOutputContext reference_ctx{StreamId{}, AafFormat::int_32bit, AafSampleRate::rate_96_khz, 8, 32, 2'000'000};
+    AafPdu reference_pdu{};
+    Payload reference{};
+    EXPECT_EQ(aaf_stream_serialize(reference_ctx, reference_pdu, std::span{reference}, 12, 100'000'000U, ramp), reference.size());
+    for (size_t const floats : {size_t{8 * 12}, size_t{(8 * 12) - 1}}) {
+        AafStreamOutputContext ctx{StreamId{}, AafFormat::int_32bit, AafSampleRate::rate_96_khz, 8, 32, 2'000'000};
+        AafPdu pdu{};
+        Payload payload{};
+        std::vector<float> scratch(floats);
+        size_t const bytes = aaf_stream_serialize_with(ctx, pdu, std::span{payload}, 12, 100'000'000U, ramp, std::span{scratch});
+        bool const room = floats == size_t{8 * 12};
+        EXPECT_EQ(bytes, room ? payload.size() : size_t{0});
+        EXPECT_TRUE(room ? payload == reference : payload == Payload{});
+        EXPECT_EQ(ctx.packets_sent, room ? 1U : 0U);
+    }
 }
 
 // ============================================================================

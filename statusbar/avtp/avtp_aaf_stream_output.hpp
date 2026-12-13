@@ -92,11 +92,33 @@ struct AafStreamOutputContext
 
 /// Serialize AAF audio stream — encodes float audio to any PCM format
 ///
-/// Calls get_audio once per channel to obtain float samples, then encodes them
-/// to the configured AAF format in channel-interleaved big-endian wire order.
+/// The samples @p get_audio gives for @p channels channels, @p samples_per_channel of each, into
+/// @p scratch channel after channel, then into @p payload as channel-interleaved big-endian AAF samples
+/// of @p format. @p scratch holds channels x samples_per_channel floats and @p payload their octets.
+template <typename AudioSource>
+void fill_aaf_payload(
+    std::span<float> const scratch,
+    uint16_t const channels,
+    uint16_t const samples_per_channel,
+    AafFormat const format,
+    AudioSource const& get_audio,
+    std::span<uint8_t> const payload)
+{
+    for (uint16_t ch = 0; ch < channels; ++ch) {
+        get_audio(static_cast<uint8_t>(ch), scratch.subspan(size_t{ch} * samples_per_channel, samples_per_channel));
+    }
+    size_t offset = 0;
+    for (uint16_t s = 0; s < samples_per_channel; ++s) {
+        for (uint16_t ch = 0; ch < channels; ++ch) {
+            offset += encode_aaf_sample(scratch[(size_t{ch} * samples_per_channel) + s], payload, offset, format);
+        }
+    }
+}
+
+/// Serialize one AAF packet with the caller's @p scratch for its samples, so nothing of the packet is
+/// on the stack: the pdu's header built, the samples get_audio gives encoded into @p payload in
+/// channel-interleaved big-endian wire order.
 ///
-/// @tparam MaxChannels   Maximum channel count for scratch allocation
-/// @tparam MaxSamples    Maximum samples per packet for scratch allocation
 /// @param ctx                  Stream output context (updated with sequence state)
 /// @param pdu                  PDU header to fill
 /// @param payload              Output buffer for encoded audio samples
@@ -104,6 +126,51 @@ struct AafStreamOutputContext
 /// @param gptp_now_ns          Current gPTP time (for timestamp generation)
 /// @param get_audio            Callback: void(uint8_t channel, std::span<float> dest)
 ///                             Called once per channel. Caller fills dest with samples_per_channel floats.
+/// @param scratch              At least channels x samples_per_channel floats
+/// @return Number of bytes written to payload; 0, writing nothing, when there is nothing to write or
+///         @p scratch or @p payload is too short
+template <typename AudioSource>
+auto aaf_stream_serialize_with(
+    AafStreamOutputContext& ctx,
+    AafPdu& pdu,
+    std::span<uint8_t> payload,
+    uint16_t samples_per_channel,
+    uint64_t gptp_now_ns,
+    AudioSource const& get_audio,
+    std::span<float> scratch) -> size_t
+{
+    size_t const count = size_t{samples_per_channel} * ctx.channel_count;
+    size_t const required = count * aaf_bytes_per_sample(ctx.format);
+    if (required == 0 || scratch.size() < count || payload.size() < required) {
+        return 0;
+    }
+    ctx.build_packet_header(pdu, samples_per_channel, gptp_now_ns);
+    fill_aaf_payload(scratch.first(count), ctx.channel_count, samples_per_channel, ctx.format, get_audio, payload);
+    return required;
+}
+
+/// aaf_stream_serialize_with() told the time as a signed Nanoseconds value: the AVTPDU's timestamp is
+/// @p first_sample_time plus ctx.presentation_offset_ns.
+template <typename AudioSource>
+auto aaf_stream_serialize_with(
+    AafStreamOutputContext& ctx,
+    AafPdu& pdu,
+    std::span<uint8_t> payload,
+    uint16_t samples_per_channel,
+    Nanoseconds const first_sample_time,
+    AudioSource const& get_audio,
+    std::span<float> scratch) -> size_t
+{
+    return aaf_stream_serialize_with(
+        ctx, pdu, payload, samples_per_channel, static_cast<uint64_t>(first_sample_time.count()), get_audio, scratch);
+}
+
+/// Serialize one AAF packet, its samples gathered in a scratch array on the stack of MaxChannels x
+/// MaxSamples floats (64 KB at the defaults): aaf_stream_serialize_with() with that array. A caller with
+/// a small stack, or one that sends often, gives its own scratch to aaf_stream_serialize_with() instead.
+///
+/// @tparam MaxChannels   Maximum channel count for scratch allocation
+/// @tparam MaxSamples    Maximum samples per packet for scratch allocation
 /// @return Number of bytes written to payload
 template <size_t MaxChannels = 64, size_t MaxSamples = 256, typename AudioSource>
 auto aaf_stream_serialize(
@@ -114,35 +181,12 @@ auto aaf_stream_serialize(
     uint64_t gptp_now_ns,
     AudioSource const& get_audio) -> size_t
 {
-    uint16_t const channels = ctx.channel_count;
     size_t const bps = aaf_bytes_per_sample(ctx.format);
-    if (!is_valid_aaf_serialize_params<MaxChannels, MaxSamples>(samples_per_channel, channels, bps)) {
+    if (!is_valid_aaf_serialize_params<MaxChannels, MaxSamples>(samples_per_channel, ctx.channel_count, bps)) {
         return 0;
     }
-
-    size_t const required = static_cast<size_t>(samples_per_channel) * channels * bps;
-    if (payload.size() < required) {
-        return 0;
-    }
-
-    ctx.build_packet_header(pdu, samples_per_channel, gptp_now_ns);
-
-    // Collect float samples from source into per-channel scratch buffers
-    std::array<std::array<float, MaxSamples>, MaxChannels> scratch{};
-    for (uint16_t ch = 0; ch < channels; ++ch) {
-        get_audio(static_cast<uint8_t>(ch), std::span<float>{scratch[ch].data(), samples_per_channel});
-    }
-
-    // Encode as channel-interleaved big-endian samples
-    size_t offset = 0;
-    for (uint16_t s = 0; s < samples_per_channel; ++s) {
-        for (uint16_t ch = 0; ch < channels; ++ch) {
-            (void)encode_aaf_sample(scratch[ch][s], payload, offset, ctx.format);
-            offset += bps;
-        }
-    }
-
-    return required;
+    std::array<float, MaxChannels * MaxSamples> scratch{};
+    return aaf_stream_serialize_with(ctx, pdu, payload, samples_per_channel, gptp_now_ns, get_audio, scratch);
 }
 
 /// aaf_stream_serialize() told the time as a signed Nanoseconds value.

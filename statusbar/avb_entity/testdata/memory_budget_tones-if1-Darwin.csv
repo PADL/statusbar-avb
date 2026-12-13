@@ -64,8 +64,9 @@ tones entity/kit/talker streams/per-stream counters and flags,1536
 tones entity/kit/talker streams/held frame queues,704
 tones entity/kit/talker streams/capture recorder,128
 tones entity/kit/talker streams/frame room,512
+tones entity/kit/talker streams/sample room,960
 tones entity/kit/talker streams/held frames, AVB interface 0,7872
-tones entity/kit/talker streams/(other members and padding),384
+tones entity/kit/talker streams/(other members and padding),448
 tones entity/kit/listener streams/receive buffer,2176
 tones entity/kit/listener streams/channel routes,2368
 tones entity/kit/listener streams/pending consumers,11200
