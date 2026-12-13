@@ -202,6 +202,7 @@ struct ListenerStreams
         , last_gptp_ns_{last_gptp_ns}
         , audio_sink_{audio_sink}
         , slots_{std::min(max_streams, MAX_ENTITY_STREAMS), resource}
+        , sample_room_(RX_FRAME_OCTETS / 2, resource)
     {}
 
     /// Add an RX slot shaped by @p spec, constructing the kind-matching
@@ -431,7 +432,7 @@ struct ListenerStreams
     [[nodiscard]] static auto deliver_am824_as_it_is(
         ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds now) -> uint64_t;
     /// deliver_aaf_audio() for an input that hands its channels on as they are.
-    [[nodiscard]] static auto deliver_aaf_as_it_is(
+    [[nodiscard]] auto deliver_aaf_as_it_is(
         ListenerStreamSlot& slot, avtp::AafPdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds now) -> uint64_t;
     /// The decode of deliver_am824_audio() with the channels handed on as @p sources say; the samples per channel.
     [[nodiscard]] static auto decode_routed_am824(
@@ -446,7 +447,7 @@ struct ListenerStreams
     /// The accepted AM824 audio to the raw sink, by the input's channel table when it has one.
     void offer_am824_to_sink(ListenerStreamSlot const& slot, std::span<uint8_t const> audio);
     /// The decode of deliver_aaf_audio() with the channels handed on as @p sources say; the samples per channel.
-    [[nodiscard]] static auto decode_routed_aaf(
+    [[nodiscard]] auto decode_routed_aaf(
         ListenerStreamSlot& slot,
         avtp::AafPdu const& pdu,
         std::span<uint8_t const> audio,
@@ -824,7 +825,8 @@ struct ListenerStreams
     std::optional<logging::Logger> logger_{};
     /// Receive scratch for drain_rx: one AVTPDU copied out of the port's slot. 2 KB
     /// covers a full AVB stream frame; drain_rx is single-threaded so one buffer is enough.
-    std::array<uint8_t, 2048> rx_buf_{};
+    static constexpr size_t RX_FRAME_OCTETS = 2048;
+    std::array<uint8_t, RX_FRAME_OCTETS> rx_buf_{};
     /// One frame out of the port into rx_buf_: the AVTPDU length, 0 for a
     /// frame that was not AVTP (taken and released all the same), nullopt
     /// when nothing was queued. The two have to differ: drain_rx ends its
@@ -856,6 +858,15 @@ struct ListenerStreams
     // --- Owned RX state --------------------------------------------------------
     /// The RX slots (atomics inside: constructed in place, never moved/erased).
     nanoavb::ModelSlots<ListenerStreamSlot> slots_;
+    /// Where an AAF AVTPDU's samples are decoded: room for the samples of the longest frame rx_buf_
+    /// takes, in 16-bit samples, the shortest AAF has. Taken when the listener is made, so no packet is
+    /// decoded on the stack. The RX thread's alone.
+    std::pmr::vector<float> sample_room_;
+    /// sample_room_ for an AAF AVTPDU of @p slot: none for an input of more than MAX_AAF_INPUT_CHANNELS,
+    /// whose packets are not decoded.
+    [[nodiscard]] auto aaf_scratch(ListenerStreamSlot const& slot) noexcept -> std::span<float>;
+    /// The rooms a received frame is copied and decoded in (map_memory).
+    void map_receive_rooms(nanoavb::MemoryMap& map, std::string_view at) const;
 
     /// Consume registrations made before their slot exists (bound in
     /// open_stream; indexes the model never declares stay here, inert).

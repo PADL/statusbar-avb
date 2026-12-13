@@ -877,10 +877,15 @@ auto ListenerStreams::decode_routed_aaf(
     InputChannelSources const& sources) -> uint64_t
 {
     RoutedLanes lanes{.slot = slot, .sources = sources, .carried = slot.aaf->channel_count};
-    avtp::aaf_stream_deserialize<MAX_AAF_INPUT_CHANNELS>(
-        *slot.aaf, pdu, audio, now, [&lanes](uint8_t ch, std::span<float> s, avtp::Nanoseconds pts, avtp::Nanoseconds period) {
+    avtp::aaf_stream_deserialize_with(
+        *slot.aaf,
+        pdu,
+        audio,
+        now,
+        [&lanes](uint8_t ch, std::span<float> s, avtp::Nanoseconds pts, avtp::Nanoseconds period) {
             lanes.take(ch, s, pts, period);
-        });
+        },
+        aaf_scratch(slot));
     return lanes.samples;
 }
 
@@ -1053,11 +1058,16 @@ auto ListenerStreams::deliver_aaf_audio(
     return samples;
 }
 
+auto ListenerStreams::aaf_scratch(ListenerStreamSlot const& slot) noexcept -> std::span<float>
+{
+    return slot.aaf->channel_count <= MAX_AAF_INPUT_CHANNELS ? std::span<float>{sample_room_} : std::span<float>{};
+}
+
 auto ListenerStreams::deliver_aaf_as_it_is(
     ListenerStreamSlot& slot, avtp::AafPdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds const now) -> uint64_t
 {
     AafDelivery delivery{};
-    avtp::aaf_stream_deserialize<MAX_AAF_INPUT_CHANNELS>(
+    avtp::aaf_stream_deserialize_with(
         *slot.aaf,
         pdu,
         audio,
@@ -1065,7 +1075,8 @@ auto ListenerStreams::deliver_aaf_as_it_is(
         [&delivery, &slot](uint8_t ch, std::span<float> s, avtp::Nanoseconds pts, avtp::Nanoseconds period) {
             delivery = AafDelivery{.samples = s.size(), .pts = pts, .period = period};
             offer_audio(slot, ch, s, pts, period);
-        });
+        },
+        aaf_scratch(slot));
     offer_silent_channels(slot, slot.aaf->channel_count, delivery);
     slot.rx_packets.add(1);
     slot.rx_samples.add(delivery.samples);
@@ -1866,11 +1877,18 @@ void ListenerStreams::on_listener_disconnected(uint16_t const stream_index, sm::
     }
 }
 
+void ListenerStreams::map_receive_rooms(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    using nanoavb::MemoryKind;
+    map.member(at, "receive buffer", sizeof(rx_buf_), MemoryKind::fixed, "one frame");
+    map.table(at, "sample room", sample_room_, MemoryKind::fixed, "floats: the samples of the longest frame received");
+}
+
 void ListenerStreams::map_memory(nanoavb::MemoryMap& map, std::string_view const at) const
 {
     using nanoavb::MemoryKind;
     map.table(at, "input slots", slots_, MemoryKind::model, "the model's stream inputs");
-    map.member(at, "receive buffer", sizeof(rx_buf_), MemoryKind::fixed, "one frame");
+    map_receive_rooms(map, at);
     map.member(
         at,
         "channel routes",

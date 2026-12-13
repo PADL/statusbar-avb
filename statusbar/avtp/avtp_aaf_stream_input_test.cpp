@@ -337,6 +337,31 @@ TEST(aaf_stream_input_safety, a_packet_over_the_scratch_capacity_is_rejected)
     EXPECT_EQ(ctx.packets_received, 0U);
 }
 
+// aaf_stream_deserialize_with() decodes into the caller's scratch, not the stack: a scratch of the
+// packet's 12 samples in all takes it and hands each channel its 6 samples; one float less takes nothing,
+// not even the header.
+TEST(aaf_stream_input_safety, a_callers_scratch_of_the_packets_samples_decodes_it)
+{
+    for (size_t const floats : {size_t{12}, size_t{11}}) {
+        AafStreamInputContext ctx{AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24};
+        auto payload = build_int24_payload(2, 6, 0.25f);
+        auto pdu = build_aaf_pdu(AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24, 6, true, 1'000'000U, 0);
+        std::vector<float> scratch(floats);
+        size_t taken = 0;
+        aaf_stream_deserialize_with(
+            ctx,
+            pdu,
+            std::span<uint8_t const>{payload},
+            Nanoseconds{1'000'000},
+            [&](uint8_t, std::span<float> samples, Nanoseconds, Nanoseconds) {
+                taken += std::ranges::count_if(samples, [](float s) { return std::abs(s - 0.25f) < 0.001f; });
+            },
+            std::span{scratch});
+        EXPECT_EQ(taken, floats == 12 ? size_t{12} : size_t{0});
+        EXPECT_EQ(ctx.packets_received, floats == 12 ? 1U : 0U);
+    }
+}
+
 // The bound is the scratch's capacity, not MaxSamples per channel: a mono int16 packet
 // filling an Ethernet frame carries 700-odd samples, which the per-channel bound of
 // 256 dropped before the header was read.

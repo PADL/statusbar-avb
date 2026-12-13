@@ -248,8 +248,50 @@ void aaf_stream_deserialize(
     }
 }
 
+/// The samples per channel of a packet of @p payload_size octets whose samples @p scratch_floats floats
+/// hold: 0 when it is empty, malformed for the context or more than that.
+[[nodiscard]] constexpr auto aaf_samples_that_fit(
+    AafStreamInputContext const& ctx, size_t payload_size, size_t scratch_floats) noexcept -> size_t
+{
+    size_t const bps = aaf_bytes_per_sample(ctx.format);
+    if (bps == 0 || ctx.channel_count == 0) {
+        return 0;
+    }
+    size_t const samples = payload_size / (bps * ctx.channel_count);
+    return samples * ctx.channel_count <= scratch_floats ? samples : 0;
+}
+
+/// aaf_stream_deserialize() on the signed time with the caller's @p scratch for the samples, so nothing
+/// of the packet is on the stack: a packet whose samples @p scratch does not hold is not taken.
+///
+/// @param now       Approximate time on the stream's timeline when the packet was received
+/// @param on_audio  Callback: void(uint8_t channel, std::span<float> samples,
+///                             Nanoseconds pts, Nanoseconds sample_period)
+/// @param scratch   Room for the packet's samples, all channels
+template <typename AudioCallback>
+void aaf_stream_deserialize_with(
+    AafStreamInputContext& ctx,
+    AafPdu const& pdu,
+    std::span<uint8_t const> payload,
+    Nanoseconds const now,
+    AudioCallback const& on_audio,
+    std::span<float> scratch)
+{
+    size_t const samples = aaf_samples_that_fit(ctx, payload.size(), scratch.size());
+    if (samples == 0) {
+        return;
+    }
+    Nanoseconds const pts = aaf_account_packet(ctx, pdu, now, samples);
+    aaf_decode_lanes(payload, ctx.format, ctx.channel_count, samples, scratch);
+    for (uint16_t ch = 0; ch < ctx.channel_count; ++ch) {
+        on_audio(static_cast<uint8_t>(ch), scratch.subspan(size_t{ch} * samples, samples), pts, ctx.sample_period());
+    }
+}
+
 /// aaf_stream_deserialize() on the signed time: told @p now as Nanoseconds, it
-/// hands each channel's presentation time and sample period on as Nanoseconds.
+/// hands each channel's presentation time and sample period on as Nanoseconds. Its
+/// samples are decoded in a scratch array on the stack of MaxChannels x MaxSamples
+/// floats (64 KB at the defaults): aaf_stream_deserialize_with() with that array.
 ///
 /// @param now       Approximate time on the stream's timeline when the packet was received
 /// @param on_audio  Callback: void(uint8_t channel, std::span<float> samples,
@@ -262,16 +304,11 @@ void aaf_stream_deserialize(
     Nanoseconds const now,
     AudioCallback const& on_audio)
 {
-    size_t const samples = aaf_samples_in_packet<MaxChannels, MaxSamples>(ctx, payload.size());
-    if (samples == 0) {
+    if (aaf_samples_in_packet<MaxChannels, MaxSamples>(ctx, payload.size()) == 0) {
         return;
     }
-    Nanoseconds const pts = aaf_account_packet(ctx, pdu, now, samples);
     std::array<float, MaxChannels * MaxSamples> scratch{};
-    aaf_decode_lanes(payload, ctx.format, ctx.channel_count, samples, scratch);
-    for (uint16_t ch = 0; ch < ctx.channel_count; ++ch) {
-        on_audio(static_cast<uint8_t>(ch), std::span<float>{scratch.data() + (ch * samples), samples}, pts, ctx.sample_period());
-    }
+    aaf_stream_deserialize_with(ctx, pdu, payload, now, on_audio, scratch);
 }
 
 }  // namespace statusbar::avtp
