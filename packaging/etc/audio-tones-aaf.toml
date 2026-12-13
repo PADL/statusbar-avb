@@ -11,14 +11,15 @@
 # input with dynamic mappings; STREAM_INPUT 0 is the Milan one and the CRF
 # input is STREAM_INPUT 2. And the eight tones of its AAF output, one a
 # channel, each have a frequency control in hertz, a gain control in dBFS and
-# a mute control that a controller sets while the tone plays. CONTROL 6, 7 and
-# 8 are tone 1's, up to 27, 28 and 29 for tone 8, and each tone's three are
-# grouped in a control block of its name, "Tone 1" to "Tone 8". The
-# configuration's own controls come before them: CONTROL 0 is IDENTIFY,
-# CONTROL 1 shows the CPU's temperature in kelvin and CONTROL 2 to 5 how busy
-# each of four CPUs is, in percent. Those five are read only: the entity
-# measures them once a second. The tones start a hertz apart, tone 1 at
-# 1000 Hz up to tone 8 at 1007 Hz, so
+# a mute control that a controller sets while the tone plays. The configuration
+# owns CONTROL 0, IDENTIFY, and CONTROL_BLOCK 0, "Host": CONTROL 1 is the
+# temperatures, two items (the SoC and the RP1) in tenths of a kelvin, and
+# CONTROL 2 how busy each of four CPUs is, in tenths of a percent, both read
+# only: the entity measures them once a second, and marks a control as not
+# known while an item of it could not be read. The audio unit owns
+# CONTROL_BLOCK 1 to 8, "Tone 1" to "Tone 8", each holding its tone's three
+# controls: CONTROL 3, 4 and 5 are tone 1's, up to 24, 25 and 26 for tone 8.
+# The tones start a hertz apart, tone 1 at 1000 Hz up to tone 8 at 1007 Hz, so
 # that eight channels are heard to be eight; each at -20 dBFS, unmuted, until
 # a controller sets it: what was set is saved in the state directory and is
 # the tone's after a restart.
@@ -65,9 +66,11 @@ led = "/sys/class/leds/ACT"
 talker_on_listener = true
 
 # Where the read-only controls take the host's readings from, once a second:
-# the CPU's temperature and the kernel's per-CPU time counters. These are the
-# defaults, right for a Raspberry Pi; uncomment to name others.
+# the kernel's hardware monitors, named by the `name` file of each, in the
+# temperature control's item order, and the kernel's per-CPU time counters.
+# These are the defaults, right for a Raspberry Pi 5; uncomment to name others.
 # [sensors]
-# cpu_temperature = "/sys/class/thermal/thermal_zone0/temp"
+# hwmon = "/sys/class/hwmon"
+# temperatures = "cpu_thermal,rp1_adc"
 # cpu_times = "/proc/stat"
 # period_ms = 1000
