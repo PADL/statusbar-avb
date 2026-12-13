@@ -65,8 +65,15 @@ struct AvbEntityAm824IOConfig
     /// Entity Model ID (EUI-64) - identifies the entity model/class
     ieee::Eui64 entity_model_id{};
 
-    /// Descriptor storage blob (serialized AEM descriptors)
+    /// Descriptor storage blob (serialized AEM descriptors), held by the
+    /// configuration: what a tool that reads the model from a file gives.
     std::vector<uint8_t> descriptor_storage_blob{};
+
+    /// The same blob in bytes the configuration does not own, read in place
+    /// and never copied. Set, it is the model and descriptor_storage_blob is
+    /// not read; the bytes must outlive every entity made from this
+    /// configuration (model_blob()).
+    std::span<uint8_t const> descriptor_storage_view{};
 
     /// Network interface name (e.g., "en0" on macOS, "eth0" on Linux)
     std::string interface_name{"eth0"};
@@ -131,6 +138,16 @@ struct AvbEntityAm824IOConfig
     int stream_rx_cpu_affinity{2};     ///< isolated core for the RX timer (media timer = 3)
     uint32_t stream_rx_period_us{50};  ///< RX drain tick
 };
+
+/// The entity model's blob: the view when the configuration was given one,
+/// else the bytes it holds. What reads the model reads it through this.
+[[nodiscard]] inline auto model_blob(AvbEntityAm824IOConfig const& config) noexcept -> std::span<uint8_t const>
+{
+    if (!config.descriptor_storage_view.empty()) {
+        return config.descriptor_storage_view;
+    }
+    return std::span<uint8_t const>{config.descriptor_storage_blob};
+}
 
 /// Audio processing callback type
 /// Called with interleaved N-channel samples

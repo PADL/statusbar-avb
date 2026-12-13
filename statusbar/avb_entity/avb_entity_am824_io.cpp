@@ -65,15 +65,14 @@ auto AvbEntityAm824IO::create(AvbEntityAm824IOConfig config, std::pmr::memory_re
     -> StatusValue<std::unique_ptr<AvbEntityAm824IO>>
 {
     // Step 1: Validate the descriptor storage blob
-    auto storage_result = DescriptorStorage::create(std::span<uint8_t const>{config.descriptor_storage_blob});
+    auto storage_result = DescriptorStorage::create(model_blob(config));
     if (!storage_result) {
         return failure(storage_result.error());
     }
 
     // Step 2: Symbol-aware. Serve descriptors from the blob through a
     // DescriptorStorageHandler (retains the blob + symbol table) instead of a parsed
-    // EntityModel; extract the channel count for the data plane.
-    size_t const channels = channels_from_storage(*storage_result, 2);
+    // EntityModel; the channel count for the data plane comes from the blob too.
     EntityIdentityDescriptorHandler handler{
         *storage_result,
         config.entity_id,
@@ -86,9 +85,12 @@ auto AvbEntityAm824IO::create(AvbEntityAm824IOConfig config, std::pmr::memory_re
     // Step 3: Construct entity via make_unique (gated by CreateKey). The entity holds
     // the handler and builds NanoAvbComponents in place (it is non-movable), then
     // wires the talker stream / VLAN / MSRP domain.
-    std::pmr::memory_resource* const mr = memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource();
-    auto entity =
-        std::make_unique<AvbEntityAm824IO>(AvbEntityAm824IO::CreateKey{}, std::move(config), std::move(handler), channels, mr);
+    auto entity = std::make_unique<AvbEntityAm824IO>(
+        AvbEntityAm824IO::CreateKey{},
+        std::move(config),
+        std::move(handler),
+        channels_from_storage(*storage_result, 2),
+        memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource());
 
     // Step 5: Configure filter
     entity->configure_filter(entity->config_.filter_freq_hz, entity->config_.filter_gain_db, entity->config_.filter_q);

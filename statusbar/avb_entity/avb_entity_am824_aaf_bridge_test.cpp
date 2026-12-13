@@ -207,6 +207,26 @@ TEST(am824_aaf_bridge, the_dual_model_is_one_the_bridge_runs)
     EXPECT_TRUE((*bridge)->kit().crf_clock_source_index() == std::optional<uint16_t>{2});
 }
 
+// A model in bytes the configuration does not own (a microcontroller's flash) is read where it is:
+// the entity's descriptors are those bytes, not a copy, and its model ID is the one the bytes give.
+TEST(am824_aaf_bridge, a_model_given_as_a_view_is_read_in_place)
+{
+    auto const owned = config_with("entity_audio.bin");
+    std::vector<uint8_t> const flash = owned.descriptor_storage_blob;
+    auto config = config_with("entity_audio.bin");
+    config.descriptor_storage_blob.clear();
+    config.descriptor_storage_view = flash;
+    config.entity_model_id = ieee::Eui64{};
+    EXPECT_EQ(entity_model_id_of(config), derived_entity_model_id(flash, "2016", false));
+    auto bridge = AvbEntityAm824AafBridge::create(std::move(config));
+    EXPECT_TRUE(bridge.has_value());
+    if (!bridge) {
+        return;
+    }
+    auto const* const storage = (*bridge)->kit().host().descriptor_storage();
+    EXPECT_TRUE(storage != nullptr && storage->blob().data() == flash.data());
+}
+
 // A model without an AM824 and an AAF input is not one: the tone generator's has no audio input.
 TEST(am824_aaf_bridge, a_model_without_audio_inputs_is_refused)
 {

@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -51,8 +52,15 @@ struct AvbEntityAudioIOConfig
     ieee::Eui64 entity_model_id{};
 
     /// Descriptor storage blob (serialized AEM descriptors; must declare 2
-    /// stream inputs and 2 stream outputs)
+    /// stream inputs and 2 stream outputs), held by the configuration: what
+    /// a tool that reads the model from a file gives.
     std::vector<uint8_t> descriptor_storage_blob{};
+
+    /// The same blob in bytes the configuration does not own: a model kept in
+    /// a microcontroller's flash, read in place and never copied. Set, it is
+    /// the model and descriptor_storage_blob is not read; the bytes must
+    /// outlive every entity made from this configuration (model_blob()).
+    std::span<uint8_t const> descriptor_storage_view{};
 
     /// Network interface name (e.g., "en0" on macOS, "eth0" on Linux)
     std::string interface_name{"eth0"};
@@ -594,6 +602,16 @@ struct AvbEntityAudioIOConfig
     /// Firmware version string
     std::string firmware_version{"1.0.0"};
 };
+
+/// The entity model's blob: the view when the configuration was given one,
+/// else the bytes it holds. What reads the model reads it through this.
+[[nodiscard]] inline auto model_blob(AvbEntityAudioIOConfig const& config) noexcept -> std::span<uint8_t const>
+{
+    if (!config.descriptor_storage_view.empty()) {
+        return config.descriptor_storage_view;
+    }
+    return std::span<uint8_t const>{config.descriptor_storage_blob};
+}
 
 /// The presentation offset of a talker that is given none, by profile: Milan
 /// v1.3 5.3.7.6 has 2 ms as the default of a PAAD; an entity held to 1722.1

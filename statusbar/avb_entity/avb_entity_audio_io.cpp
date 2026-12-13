@@ -155,7 +155,7 @@ static_assert(
     if (!crf_cadence_fits(config)) {
         return failure(std::make_error_code(std::errc::invalid_argument));
     }
-    return DescriptorStorage::create(std::span<uint8_t const>{config.descriptor_storage_blob});
+    return DescriptorStorage::create(model_blob(config));
 }
 
 /// One stream kind's counters, for AvbEntityAudioIO::print_state().

@@ -111,7 +111,7 @@ template <typename Bytes>
 {
     return config.entity_model_id.is_set()
         ? config.entity_model_id
-        : derived_entity_model_id(config.descriptor_storage_blob, effective_atdecc_version(config), is_milan_profile(config));
+        : derived_entity_model_id(model_blob(config), effective_atdecc_version(config), is_milan_profile(config));
 }
 
 /// The descriptor handler of the entity @p config describes. Symbol-aware: the

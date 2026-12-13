@@ -165,7 +165,7 @@ auto AvbEntityToneGenerator::create(
     AvbEntityAudioIOConfig config, uint8_t base_midi_note, std::pmr::memory_resource* memory_resource)
     -> StatusValue<std::unique_ptr<AvbEntityToneGenerator>>
 {
-    auto storage_result = DescriptorStorage::create(std::span<uint8_t const>{config.descriptor_storage_blob});
+    auto storage_result = DescriptorStorage::create(model_blob(config));
     if (!storage_result) {
         return failure(storage_result.error());
     }

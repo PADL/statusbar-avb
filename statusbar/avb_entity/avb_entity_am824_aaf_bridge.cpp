@@ -147,7 +147,7 @@ struct BridgePlan
 auto AvbEntityAm824AafBridge::create(AvbEntityAudioIOConfig config, std::pmr::memory_resource* memory_resource)
     -> StatusValue<std::unique_ptr<AvbEntityAm824AafBridge>>
 {
-    auto storage = DescriptorStorage::create(std::span<uint8_t const>{config.descriptor_storage_blob});
+    auto storage = DescriptorStorage::create(model_blob(config));
     if (!storage) {
         return failure(storage.error());
     }
