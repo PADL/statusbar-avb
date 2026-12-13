@@ -92,4 +92,49 @@ TEST(model_table, an_entry_removed_frees_its_room)
     EXPECT_EQ(table.size(), 2U);
 }
 
+namespace {
+
+/// An entry that cannot be moved, which counts the live ones.
+struct Pinned
+{
+    explicit Pinned(int* const live, uint16_t const index)
+        : live_{live}
+        , index{index}
+    {
+        ++*live_;
+    }
+    Pinned(Pinned const&) = delete;
+    auto operator=(Pinned const&) -> Pinned& = delete;
+    Pinned(Pinned&&) = delete;
+    auto operator=(Pinned&&) -> Pinned& = delete;
+    ~Pinned() { --*live_; }
+
+    int* live_;
+    uint16_t index;
+};
+
+}  // namespace
+
+// Entries that cannot be moved are made where they stay, in the room taken when the slots were made;
+// a full table makes none; clear() destroys them and the room is there again.
+TEST(model_slots, entries_are_made_in_place_in_the_room_taken_once)
+{
+    CountingResource resource;
+    int live = 0;
+    {
+        statusbar::nanoavb::ModelSlots<Pinned> slots{2, &resource};
+        EXPECT_EQ(resource.allocations, 1U);
+        auto* const first = slots.emplace_back(&live, uint16_t{1});
+        EXPECT_TRUE(slots.emplace_back(&live, uint16_t{2}) != nullptr);
+        EXPECT_TRUE(slots.emplace_back(&live, uint16_t{3}) == nullptr);
+        EXPECT_TRUE(first == slots.data() && slots.back().index == 2);
+        EXPECT_EQ(live, 2);
+        slots.clear();
+        EXPECT_EQ(live, 0);
+        EXPECT_TRUE(slots.emplace_back(&live, uint16_t{4}) != nullptr);
+        EXPECT_EQ(resource.allocations, 1U);
+    }
+    EXPECT_EQ(live, 0);
+}
+
 TEST_MAIN(statusbar_nanoavb, nanoavb_model_table_test)

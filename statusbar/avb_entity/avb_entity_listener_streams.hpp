@@ -38,6 +38,7 @@
 #include "statusbar/itc/itc_published.hpp"
 #include "statusbar/itc/itc_telemetry_counter.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
+#include "statusbar/nanoavb/nanoavb_model_table.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sg14/inplace_function.h"
@@ -184,17 +185,22 @@ struct ListenerStreams
     ///                           for StereoIO) -- used for the media-lock nominal step.
     /// Taking the two values it actually needs (rather than a whole entity config) lets
     /// any listener entity reuse ListenerStreams, not just AvbEntityAudioIO.
+    /// Room for @p max_streams stream inputs, the ones the model declares, taken from @p resource
+    /// now; a further one is refused when it opens. Told nothing, room for MAX_ENTITY_STREAMS.
     ListenerStreams(
         uint32_t lock_tolerance_ns,
         uint32_t sample_rate,
         nanoavb::NanoAvbComponents& components,
         std::atomic<int64_t> const& last_gptp_ns,
-        StreamRxAudioSink* audio_sink) noexcept
+        StreamRxAudioSink* audio_sink,
+        size_t const max_streams = MAX_ENTITY_STREAMS,
+        std::pmr::memory_resource* const resource = std::pmr::get_default_resource())
         : lock_tolerance_ns_{lock_tolerance_ns}
         , sample_rate_{sample_rate}
         , components_{components}
         , last_gptp_ns_{last_gptp_ns}
         , audio_sink_{audio_sink}
+        , slots_{std::min(max_streams, MAX_ENTITY_STREAMS), resource}
     {}
 
     /// Add an RX slot shaped by @p spec, constructing the kind-matching
@@ -845,7 +851,7 @@ struct ListenerStreams
 
     // --- Owned RX state --------------------------------------------------------
     /// The RX slots (atomics inside: constructed in place, never moved/erased).
-    sg14::inplace_vector<ListenerStreamSlot, MAX_ENTITY_STREAMS> slots_{};
+    nanoavb::ModelSlots<ListenerStreamSlot> slots_;
 
     /// Consume registrations made before their slot exists (bound in
     /// open_stream; indexes the model never declares stay here, inert).

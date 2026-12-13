@@ -119,6 +119,22 @@ TEST(listener_connection, only_a_multicast_destination_is_a_group_to_join)
     EXPECT_EQ(group->to_uint64(), 0x91E0F0001234ULL);
 }
 
+// A listener has room for the inputs its model declares and refuses a further one; closed, its room is
+// there again for the same number.
+TEST(listener_streams, a_listener_has_room_for_the_inputs_it_was_made_for)
+{
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr, 2};
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(1)).has_value());
+    auto const third = ls.open_stream(make_aaf_spec(2));
+    EXPECT_TRUE(!third.has_value() && third.error() == std::errc::result_out_of_range);
+    ls.close_rx();
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_TRUE(ls.open_stream(make_aaf_spec(1)).has_value());
+}
+
 // The line of a connect says where the input's MSRP declaration stood then. When MSRP moves it later, because
 // the talker's registration arrived or went, the listener is told the stream and says which input that is.
 TEST(listener_connection, a_change_of_the_msrp_declaration_is_spoken_of_for_the_input_on_that_stream)

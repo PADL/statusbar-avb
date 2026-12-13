@@ -788,7 +788,8 @@ class AvbEntityKit
     void move_talker_streams_to(uint16_t avb_interface, nanoavb::DomainInfo const& domain, TimePoint now);
 
     // The constructor's steps.
-    void make_listener_streams(std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* audio_sink);
+    void make_listener_streams(
+        std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* audio_sink, std::pmr::memory_resource* memory_resource);
     /// The AEM handler's options, the profile, and the SRP handler's defaults.
     void configure_control_plane();
     /// The IDENTIFY control shown on the configured LED (identify_led), when one is named.

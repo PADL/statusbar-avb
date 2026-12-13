@@ -113,7 +113,7 @@ void ListenerStreams::set_interface_time_offset(uint16_t const avb_interface, in
 
 auto ListenerStreams::open_slot(StreamSpec const& spec) -> Status
 {
-    if (slots_.size() == MAX_ENTITY_STREAMS) {
+    if (slots_.size() == slots_.capacity()) {
         return failure(std::errc::result_out_of_range);
     }
     switch (spec.format.kind) {
@@ -240,7 +240,7 @@ void ListenerStreams::follow_stream_format(ListenerStreamSlot& slot)
 
 auto ListenerStreams::new_slot(StreamSpec const& spec) -> ListenerStreamSlot&
 {
-    auto& slot = slots_.emplace_back();  // in place: the slot holds atomics
+    auto& slot = *slots_.emplace_back();  // in place: the slot holds atomics; open_slot() saw room
     slot.spec = spec;
     slot.connection.avb_interface = spec.avb_interface_index;
     slot.counters.margin_histogram.configure(margin_histogram_config_);

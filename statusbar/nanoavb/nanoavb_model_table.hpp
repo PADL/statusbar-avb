@@ -14,7 +14,9 @@
 /// written for one keeps working.
 
 #include <cstddef>
+#include <memory>
 #include <memory_resource>
+#include <utility>
 #include <vector>
 
 namespace statusbar::nanoavb {
@@ -72,6 +74,83 @@ class ModelTable
   private:
     std::pmr::vector<T> items_{};
     size_t capacity_{0};
+};
+
+/// ModelSlots: a ModelTable for entries that cannot be moved, one that holds atomics, say. Its
+/// room is taken when its owner is made, from the memory resource the owner gives, and each entry
+/// is made where it stays: emplace_back() never moves one, and clear() destroys them all.
+template <typename T>
+class ModelSlots
+{
+  public:
+    using value_type = T;
+    using iterator = T*;
+    using const_iterator = T const*;
+
+    /// No room.
+    ModelSlots() = default;
+
+    /// Room for @p capacity entries, taken from @p resource now.
+    ModelSlots(size_t const capacity, std::pmr::memory_resource* const resource)
+        : resource_{resource}
+        , items_{capacity == 0 ? nullptr : static_cast<T*>(resource->allocate(capacity * sizeof(T), alignof(T)))}
+        , capacity_{capacity}
+    {}
+
+    ModelSlots(ModelSlots const&) = delete;
+    auto operator=(ModelSlots const&) -> ModelSlots& = delete;
+    ModelSlots(ModelSlots&&) = delete;
+    auto operator=(ModelSlots&&) -> ModelSlots& = delete;
+
+    ~ModelSlots()
+    {
+        clear();
+        if (items_ != nullptr) {
+            resource_->deallocate(items_, capacity_ * sizeof(T), alignof(T));
+        }
+    }
+
+    /// A new entry made in place at the end, from @p args. The caller has seen that there is room
+    /// (size() < capacity()); with none, nothing is made and nullptr is the answer.
+    template <typename... Args>
+    auto emplace_back(Args&&... args) -> T*
+    {
+        if (size_ >= capacity_) {
+            return nullptr;
+        }
+        T* const made = std::construct_at(items_ + size_, std::forward<Args>(args)...);
+        ++size_;
+        return made;
+    }
+
+    /// Destroy every entry, the last first. The room stays.
+    void clear() noexcept
+    {
+        while (size_ > 0) {
+            --size_;
+            std::destroy_at(items_ + size_);
+        }
+    }
+
+    [[nodiscard]] auto data() noexcept -> T* { return items_; }
+    [[nodiscard]] auto data() const noexcept -> T const* { return items_; }
+    [[nodiscard]] auto size() const noexcept -> size_t { return size_; }
+    [[nodiscard]] auto capacity() const noexcept -> size_t { return capacity_; }
+    [[nodiscard]] auto empty() const noexcept -> bool { return size_ == 0; }
+    [[nodiscard]] auto begin() noexcept -> T* { return items_; }
+    [[nodiscard]] auto end() noexcept -> T* { return items_ + size_; }
+    [[nodiscard]] auto begin() const noexcept -> T const* { return items_; }
+    [[nodiscard]] auto end() const noexcept -> T const* { return items_ + size_; }
+    [[nodiscard]] auto back() noexcept -> T& { return items_[size_ - 1]; }
+    [[nodiscard]] auto back() const noexcept -> T const& { return items_[size_ - 1]; }
+    [[nodiscard]] auto operator[](size_t const i) noexcept -> T& { return items_[i]; }
+    [[nodiscard]] auto operator[](size_t const i) const noexcept -> T const& { return items_[i]; }
+
+  private:
+    std::pmr::memory_resource* resource_{nullptr};
+    T* items_{nullptr};
+    size_t capacity_{0};
+    size_t size_{0};
 };
 
 }  // namespace statusbar::nanoavb

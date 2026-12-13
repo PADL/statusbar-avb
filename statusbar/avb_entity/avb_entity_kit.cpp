@@ -111,7 +111,7 @@ AvbEntityKit::AvbEntityKit(
 {
     add_further_interfaces();
     adopt_saved_state(initial_clock_source, crf_clock_source_index);
-    make_listener_streams(last_gptp_ns, audio_sink);
+    make_listener_streams(last_gptp_ns, audio_sink, memory_resource);
     configure_control_plane();
     seed_talker_streams();
     install_hooks();
@@ -327,13 +327,20 @@ void AvbEntityKit::install_hooks()
         [this](uint16_t const type, uint16_t const index) { return stream_running(type, index); });
 }
 
-void AvbEntityKit::make_listener_streams(std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* const audio_sink)
+void AvbEntityKit::make_listener_streams(
+    std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* const audio_sink, std::pmr::memory_resource* const memory_resource)
 {
     if (listener_specs_.empty()) {
         return;
     }
-    listener_ =
-        std::make_unique<ListenerStreams>(config_.lock_tolerance_ns, sample_rate_, host_.components(), last_gptp_ns, audio_sink);
+    listener_ = std::make_unique<ListenerStreams>(
+        config_.lock_tolerance_ns,
+        sample_rate_,
+        host_.components(),
+        last_gptp_ns,
+        audio_sink,
+        listener_specs_.size(),
+        memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource());
     listener_->set_presentation_offset_ns(effective_presentation_offset_ns(config_));
 }
 
