@@ -383,8 +383,9 @@ void TalkerStreams::send_audio_frame(TalkerStreamSlot& slot, std::span<uint8_t c
     // the wall clock lets a capture reveal the real presentation lead
     // (avtp_ts - wall_clock = presentation_offset).
     last_tx_gptp_ns_ = last_gptp_ns_.load(std::memory_order_relaxed);
-    send_stream_frame(slot, frame);
-    count_sent(slot, tu, mr);
+    if (send_unless_late(slot, frame)) {
+        count_sent(slot, tu, mr);
+    }
 }
 
 void fill_crf_timestamps(
@@ -456,10 +457,12 @@ void TalkerStreams::send_crf_frame(TalkerStreamSlot& slot, avtp::CrfPdu const& p
 {
     size_t const frame_len = crf_avtpdu_octets(slot);
     last_tx_gptp_ns_ = last_gptp_ns_.load(std::memory_order_relaxed);  // gPTP timestamp for the optional TX pcap tap
-    send_stream_frame(slot, frame.first(frame_len));
+    bool const sent = send_unless_late(slot, frame.first(frame_len));
     slot.crf->sequence_num = static_cast<uint8_t>((slot.crf->sequence_num + 1U) & 0xFFU);
     ++slot.crf->packets_sent;
-    count_sent(slot, pdu.tu(), pdu.mr());
+    if (sent) {
+        count_sent(slot, pdu.tu(), pdu.mr());
+    }
 }
 
 auto TalkerStreams::open_tx(StreamPort& port, TxPcapConfig const& pcap) -> Status
@@ -596,6 +599,16 @@ void TalkerStreams::send_stream_frame(TalkerStreamSlot const& slot, std::span<ui
         return;  // no port, or held for its departure: the kick sends it
     }
     send_on(*port, slot.spec.avb_interface_index, slot.dest_mac, payload, last_tx_gptp_ns_);
+}
+
+auto TalkerStreams::send_unless_late(TalkerStreamSlot const& slot, std::span<uint8_t const> const payload) -> bool
+{
+    if (dropping_late_) {
+        late_drops_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    send_stream_frame(slot, payload);
+    return true;
 }
 
 auto TalkerStreams::hold(TalkerStreamSlot const& slot, std::span<uint8_t const> const payload) noexcept -> bool

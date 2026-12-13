@@ -1481,6 +1481,40 @@ TEST(talker_streams, a_frame_is_built_in_the_room_the_configuration_gives)
     }
 }
 
+// A frame made while the talker drops late frames (a device that reached the packet's due time too
+// late) is made in full and not sent: not on the port, not counted as sent, counted as dropped late, and
+// its sequence number is spent, so the frame after it shows the listener the gap. Synthetic time: the
+// frames are made at a presentation time the test names, no clock is read.
+TEST(talker_streams, a_frame_dropped_late_is_made_but_neither_sent_nor_counted_as_sent)
+{
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    statusbar::avb_entity::StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* const slot = open_aaf_on(talker, 0, 0);
+    std::vector<float> const audio(size_t{slot->aaf_samples} * 8U);
+    auto const send = [&](bool const late) {
+        talker.drop_late(late);
+        talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio);
+        talker.drop_late(false);
+        return sent_avtpdus(port);
+    };
+    auto const first = send(false);
+    auto const dropped = send(true);
+    auto const after = send(false);
+    EXPECT_EQ(first.size(), size_t{1});
+    EXPECT_TRUE(dropped.empty());
+    EXPECT_EQ(after.size(), size_t{1});
+    EXPECT_EQ(talker.late_drops(), uint64_t{1});
+    auto const* const counts = talker.tx_counters(0);
+    EXPECT_EQ(counts != nullptr ? counts->pdus.load() : 0U, 2U);
+    bool const both = !first.empty() && !after.empty();
+    EXPECT_EQ(both ? static_cast<uint8_t>(after.front()[2] - first.front()[2]) : uint8_t{0}, uint8_t{2});  // sequence_num
+}
+
 // The held slots take what the configuration says a held AVTPDU of each interface needs (the model's,
 // from the kit): in turn, more times over than there are slots, each frame leaves whole and in its order.
 // A frame longer than the room is not held: it goes at once and is counted.

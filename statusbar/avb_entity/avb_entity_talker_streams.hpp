@@ -301,6 +301,13 @@ struct TalkerStreams
     [[nodiscard]] auto tx_spreading() const noexcept -> bool { return pacing_window_ns_ > 0; }
     /// Frames sent at once, unspread, because their interface's hold was full. Any thread.
     [[nodiscard]] auto held_overflows() const noexcept -> uint64_t { return held_overflows_.load(std::memory_order_relaxed); }
+    /// Whether the stream frames made from here on are dropped for being late: each is made as if
+    /// it were sent, its sequence number spent, its stream's samples and CRF schedule moved on, and
+    /// is neither sent nor counted as sent, only as dropped late (late_drops). A listener sees a
+    /// frame missing, as it is. Until told false again. Media thread.
+    void drop_late(bool const drop) noexcept { dropping_late_ = drop; }
+    /// Stream frames dropped for being late (drop_late). Any thread.
+    [[nodiscard]] auto late_drops() const noexcept -> uint64_t { return late_drops_.load(std::memory_order_relaxed); }
     /// What the stream ports refused on the transmit path since this was made: AVTPDUs with no slot
     /// (tx_start) or not taken (tx_commit), flushes (tx_flush) and ends of a cycle (end_cycle). The
     /// thread that met a refusal counted it and went on; rx_end_cycle is the listener's and stays 0
@@ -730,6 +737,11 @@ struct TalkerStreams
     /// its AVB interface (nothing without one): VLAN tag from config_, source
     /// the port's address, recorded to the pcap tap when that is armed.
     void send_stream_frame(TalkerStreamSlot const& slot, std::span<uint8_t const> payload);
+    /// send_stream_frame() unless the frame is dropped late (drop_late), when it is counted as
+    /// such: whether it went on.
+    [[nodiscard]] auto send_unless_late(TalkerStreamSlot const& slot, std::span<uint8_t const> payload) -> bool;
+    bool dropping_late_{false};
+    std::atomic<uint64_t> late_drops_{0};
     void send_on(
         StreamPort& port,
         uint16_t avb_interface,

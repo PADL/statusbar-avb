@@ -80,12 +80,15 @@ auto AvbEntityTones::stop(TimePoint const now) -> Status
     return kit_.stop(now);
 }
 
-void AvbEntityTones::process_audio(TimePoint const time, realtime::MonotonicRawClock::time_point const raw_now)
+void AvbEntityTones::process_audio(
+    TimePoint const time, realtime::MonotonicRawClock::time_point const raw_now, PacketSend const send)
 {
     auto const base_now_ns = static_cast<uint64_t>(time.time_since_epoch().count());
+    kit_.talker().drop_late(send == PacketSend::drop_late);
     for (size_t p = 0; p < config_.packets_per_wake; ++p) {
         process_packet(base_now_ns, p, raw_now);
     }
+    kit_.talker().drop_late(false);
 }
 
 void AvbEntityTones::process_packet(

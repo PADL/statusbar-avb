@@ -77,10 +77,21 @@ class AvbEntityTones
     /// Stop the entity at control-plane time @p now; not_connected when it is not running.
     [[nodiscard]] auto stop(TimePoint now = sm::Clock::now()) -> Status;
 
+    /// Whether a packet's frames go on the wire (now) or are made and dropped for being late
+    /// (TalkerStreams::drop_late): a device that runs each packet at the first wake at or after
+    /// its due time drops one it reaches too late.
+    enum class PacketSend : uint8_t
+    {
+        now,
+        drop_late,
+    };
+
     /// One wake of the media timer at gPTP time @p time: config.packets_per_wake packets of the tones,
     /// each to every talker stream that is due. @p raw_now is the same wake on CLOCK_MONOTONIC_RAW (the
     /// transmit gate's clock), so the wake reads no clock. Media thread.
-    void process_audio(TimePoint time, realtime::MonotonicRawClock::time_point raw_now);
+    /// @p send drop_late makes the packets and their tones, moves the media clock on and sends none
+    /// of their frames.
+    void process_audio(TimePoint time, realtime::MonotonicRawClock::time_point raw_now, PacketSend send = PacketSend::now);
     /// The gPTP time the next packet is due: when the media clock (gPTP time at r = 1, or the rate a
     /// selected CRF input recovers) has run one packet's samples past the last packet. A device that
     /// runs each packet at the time this gives, told that time, sends one packet's samples in each
