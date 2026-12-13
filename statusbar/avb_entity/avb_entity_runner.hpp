@@ -936,7 +936,7 @@ class EntityMainLoop
     /// "" for interface 0, " on AVB interface 1" for the next: what a log line about one says.
     [[nodiscard]] static auto interface_tag(uint16_t const i) noexcept -> logging::StrLit
     {
-        static_assert(nanoavb::MAX_AVB_INTERFACES == 2, "interface_tag names interface 1 alone");
+        static_assert(nanoavb::MAX_AVB_INTERFACES <= 2, "interface_tag names interface 1 alone");
         return i == 0 ? logging::lit("") : logging::lit(" on AVB interface 1");
     }
 

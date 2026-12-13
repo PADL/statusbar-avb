@@ -112,7 +112,8 @@ TEST(talker_streams_functional, held_frames_leave_whole_while_the_slots_are_fill
     EXPECT_TRUE(length.has_value());
     avb_entity::TalkerStreams talker{
         avb_entity::TalkerStreamsConfig{
-            .sample_rate = 48'000, .held_frame_octets = std::array<uint16_t, 2>{static_cast<uint16_t>(length.value_or(0)), 0}},
+            .sample_rate = 48'000,
+            .held_frame_octets = std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES>{static_cast<uint16_t>(length.value_or(0))}},
         mc,
         gptp_now,
         std::pmr::get_default_resource()};

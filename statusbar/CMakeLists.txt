@@ -6,14 +6,29 @@
 set(STATUSBAR_MAX_ENTITY_STREAMS
     34
     CACHE STRING "Streams per direction an entity may have")
+# How many AVB interfaces an entity may run (nanoavb/nanoavb_capacity.hpp): 2 is
+# Milan redundancy's primary and secondary; a device with one network port
+# builds with 1 and keeps no room for a second. Carried the same way.
+set(STATUSBAR_MAX_AVB_INTERFACES
+    2
+    CACHE STRING "AVB interfaces an entity may run, 1 or 2")
 set(STATUSBAR_GENERATED_INCLUDE_DIR ${PROJECT_BINARY_DIR}/generated)
 configure_file(
   srp/srp_capacity_config.hpp.in
   ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/srp/srp_capacity_config.hpp
   @ONLY)
+configure_file(
+  nanoavb/nanoavb_capacity_config.hpp.in
+  ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/nanoavb/nanoavb_capacity_config.hpp
+  @ONLY)
 install(
   FILES ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/srp/srp_capacity_config.hpp
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/statusbar/srp
+  COMPONENT devel)
+install(
+  FILES
+    ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/nanoavb/nanoavb_capacity_config.hpp
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/statusbar/nanoavb
   COMPONENT devel)
 
 # Package INTERFACE library, include path and the global accumulation properties

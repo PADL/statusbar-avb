@@ -13,6 +13,7 @@
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/avtp/avtp_crf.hpp"
 #include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/test/test.hpp"
 
@@ -333,6 +334,7 @@ TEST(talker_streams, close_tx_lets_a_restart_open_the_streams_afresh)
 
 TEST(talker_streams, each_interface_has_its_port_and_a_flush_reaches_every_one)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using statusbar::avb_entity::StreamPort;
     ptpclient::MediaClockGenerator const mc{};
     std::atomic<int64_t> const gptp_now{0};
@@ -1221,6 +1223,7 @@ TEST(stream_frame_template, a_talker_stream_s_template_follows_its_destination_a
 
 TEST(stream_frame_template, each_change_of_a_stream_s_frames_is_told_and_nothing_else)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     ptpclient::MediaClockGenerator const mc{};
     std::atomic<int64_t> const gptp_now{0};
     avb_entity::TalkerStreams talker{
@@ -1295,6 +1298,7 @@ auto open_aaf_on(avb_entity::TalkerStreams& talker, uint16_t const index, uint16
 // past the last slot leaves at that slot. Each interface counts its own, and a new wake starts again.
 TEST(talker_streams, the_frames_of_a_wake_are_spread_across_it_per_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using std::chrono::nanoseconds;
     using RawTimePoint = avb_entity::TalkerStreams::RawTimePoint;
     ptpclient::MediaClockGenerator const mc{};
@@ -1460,7 +1464,8 @@ TEST(talker_streams, held_frames_take_slots_of_the_room_the_configuration_gives)
     for (size_t const room : {length, length - 1}) {
         avb_entity::TalkerStreams talker{
             avb_entity::TalkerStreamsConfig{
-                .sample_rate = 48'000, .held_frame_octets = std::array<uint16_t, 2>{static_cast<uint16_t>(room), 0}},
+                .sample_rate = 48'000,
+                .held_frame_octets = std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES>{static_cast<uint16_t>(room)}},
             mc,
             gptp_now,
             std::pmr::get_default_resource()};

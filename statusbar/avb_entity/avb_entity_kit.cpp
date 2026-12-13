@@ -2971,7 +2971,7 @@ void AvbEntityKit::finish_start()
 {
     // TX on the stream port + optional pcap capture.
     (void)talker_->open_tx(
-        stream_port_,
+        stream_ports_[0],
         TalkerStreams::TxPcapConfig{
             .path = config_.tx_pcap_path, .max_bytes = config_.tx_pcap_max_bytes, .seconds = config_.tx_pcap_seconds});
     for (uint16_t i = 1; i < host_.avb_interface_count(); ++i) {
@@ -3131,8 +3131,7 @@ void AvbEntityKit::close_streams() noexcept
     if (listener_ != nullptr) {
         listener_->close_rx();
     }
-    stream_port_.close();
-    for (auto& port : further_ports_) {
+    for (auto& port : stream_ports_) {
         port.close();
     }
 }

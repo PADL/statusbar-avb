@@ -14,6 +14,7 @@
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_blob_writer.hpp"
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <array>
@@ -429,6 +430,7 @@ TEST(stream_spec_capacity, a_table_of_max_entity_streams_loads_and_one_more_is_r
 // second; the redundant bridge's on each of its two interfaces.
 TEST(stream_spec_frames, a_held_frame_has_room_for_the_largest_its_interface_sends)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto const tones_blob = testdata("entity_audio_tones_aaf.bin");
     auto const tones = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{tones_blob});
     auto const tones_specs = talker_stream_specs(*tones, 0);

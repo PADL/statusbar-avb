@@ -517,7 +517,7 @@ class AvbEntityKit
     /// start() (a test port, StreamPort::open_test) is kept by it; stop() closes it either way.
     [[nodiscard]] auto stream_port(uint16_t const avb_interface = 0) noexcept -> StreamPort&
     {
-        return avb_interface == 0 ? stream_port_ : further_ports_.at(avb_interface - 1U);
+        return stream_ports_.at(avb_interface);
     }
     /// The MAAP acquirer of the addresses of the talker streams on AVB interface @p avb_interface ("maap"
     /// address mode), probing on that interface's link. Reactor thread. The kit installs its
@@ -1272,12 +1272,11 @@ class AvbEntityKit
     /// Per-stream transmit gate (ACMP-AND-MSRP + grace). Binds config_ + components.
     TalkerGate gate_;
 
-    /// The one port every stream frame goes through, backend from
+    /// The port every stream frame of each AVB interface goes through, backend from
     /// config_.net_backend or opened by the host (stream_port()). Declared before the talker, the listener and the
-    /// RX handler, which hold it by reference.
-    StreamPort stream_port_{};
-    /// The stream ports of AVB interfaces 1 and on, as stream_port_ is interface 0's.
-    std::array<StreamPort, nanoavb::MAX_AVB_INTERFACES - 1U> further_ports_{};
+    /// RX handler, which hold them by reference. One array of them all: an array of none would still
+    /// take a port's room in some standard libraries, and a build for one interface keeps no second.
+    std::array<StreamPort, nanoavb::MAX_AVB_INTERFACES> stream_ports_{};
 
     /// Stream TX path: spec-shaped serializer slots + TX counters + capture
     /// recorder on stream_port_. Binds the ENTITY's media clock + gPTP atomic.

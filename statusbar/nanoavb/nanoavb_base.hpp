@@ -7,6 +7,7 @@
 /// Minimal AVB/ATDECC implementation wrapping statusbar.atdecc
 
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/nanoavb/nanoavb_capacity.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <cstddef>
@@ -128,11 +129,6 @@ constexpr size_t default_max_jack_outputs = 8;
 
 /// Default maximum number of AVB interfaces
 constexpr size_t default_max_avb_interfaces = 1;
-
-/// The AVB interfaces one entity runs at most: Milan redundancy's primary and
-/// secondary (Milan v1.3 8.2). Each has its own ADP advertiser, MVRP and MSRP
-/// (NanoAvbComponents::add_avb_interface()).
-constexpr size_t MAX_AVB_INTERFACES = 2;
 
 /// Default maximum number of clock sources
 constexpr size_t default_max_clock_sources = 4;

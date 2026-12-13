@@ -22,6 +22,7 @@
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/test/test.hpp"
 
@@ -355,6 +356,7 @@ auto aaf_payloads(net::TestPortContext& wire) -> std::vector<std::vector<uint8_t
 // the stream port of its interface.
 TEST(am824_aaf_bridge, a_redundant_pair_sends_the_same_audio_on_both_interfaces)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto config = config_with("entity_am824_aaf_bridge_redundant.bin");
     config.interface_mac = BridgeUnderTest::port_mac(0);
     config.further_interfaces.push_back({.name = "no-such-interface-1", .mac = BridgeUnderTest::port_mac(1)});
@@ -484,6 +486,7 @@ auto set_max_transit_time(BridgeUnderTest& bridge, uint16_t const index, uint64_
 // for both (5.4.2.7): the secondary's change would change the primary's channels too.
 TEST(am824_aaf_bridge, a_format_set_on_either_input_of_a_pair_is_taken_by_both_or_neither)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
     auto config = redundant_bridge_config();
     config.atdecc_profile = "milan13";
@@ -595,6 +598,7 @@ struct Notified
 // the response to the command.
 TEST(am824_aaf_bridge, the_change_a_peer_takes_is_notified)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
     BridgeUnderTest bridge{redundant_bridge_config(), false, false};
     Notified notified{bridge};
@@ -629,6 +633,7 @@ TEST(am824_aaf_bridge, the_change_a_peer_takes_is_notified)
 // the other; an ADD or a REMOVE of one adds or removes both, the change a controller did not list notified.
 TEST(am824_aaf_bridge, the_mappings_of_a_pair_are_mirrored)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS;
     using atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS;
     BridgeUnderTest bridge{redundant_bridge_config(), false, false};
@@ -686,6 +691,7 @@ TEST(am824_aaf_bridge, the_mappings_of_a_pair_are_mirrored)
 // Milan v1.3 5.3.8.1: the formats a pair takes are both saved.
 TEST(am824_aaf_bridge, the_formats_a_pair_takes_are_both_saved)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
     auto const dir = std::filesystem::temp_directory_path() / "statusbar_bridge_pair_formats_test";
     std::filesystem::remove_all(dir);
@@ -716,6 +722,7 @@ TEST(am824_aaf_bridge, the_formats_a_pair_takes_are_both_saved)
 // A format the peer's descriptor does not list is taken by neither (Milan v1.3 8.3.2.3.1).
 TEST(am824_aaf_bridge, a_format_the_peer_does_not_list_is_taken_by_neither)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
     auto config = redundant_bridge_config();
     config.descriptor_storage_blob = patched_redundant_blob(
@@ -741,6 +748,7 @@ TEST(am824_aaf_bridge, a_format_the_peer_does_not_list_is_taken_by_neither)
 // refuses changes neither.
 TEST(am824_aaf_bridge, a_presentation_offset_set_on_either_output_of_a_pair_is_taken_by_both_or_neither)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     BridgeUnderTest bridge{redundant_bridge_config(), false, false};
     auto const primary = bridge->streams().aaf_out;
     auto const secondary = *bridge->streams().aaf_out_secondary;
@@ -854,6 +862,7 @@ TEST(am824_aaf_bridge, the_media_clock_runs_at_the_am824_talkers_rate_under_its_
 // source toggles mr.
 TEST(am824_aaf_bridge, the_clock_sources_of_a_crf_pair_are_one_clock)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     BridgeUnderTest bridge{redundant_bridge_config(), false, false};
     auto& kit = bridge->kit();
     EXPECT_TRUE(bridge->streams().crf_in_secondary.has_value());
@@ -886,6 +895,7 @@ TEST(am824_aaf_bridge, the_clock_sources_of_a_crf_pair_are_one_clock)
 // pair is: the primary's network may fail.
 TEST(am824_aaf_bridge, the_media_clock_of_a_crf_pair_is_locked_while_either_stream_is)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     BridgeUnderTest bridge{redundant_bridge_config(), false, false};
     auto& kit = bridge->kit();
     auto* const secondary = kit.listener()->slot_for(*bridge->streams().crf_in_secondary);
@@ -917,6 +927,7 @@ TEST(am824_aaf_bridge, the_media_clock_of_a_crf_pair_is_locked_while_either_stre
 // GET_AVB_INFO, not of interface 0's.
 TEST(am824_aaf_bridge, a_domain_adopted_on_interface_1_is_told_as_its_avb_info)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto config = redundant_bridge_config();
     config.atdecc_profile = "milan13";
     BridgeUnderTest bridge{std::move(config), false, false};
@@ -949,6 +960,7 @@ TEST(am824_aaf_bridge, a_domain_adopted_on_interface_1_is_told_as_its_avb_info)
 // the one its owner told of it, and a notification names the interface it is of.
 TEST(am824_aaf_bridge, each_interface_reports_its_own_link_delay)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto config = redundant_bridge_config();
     config.atdecc_profile = "milan13";
     BridgeUnderTest bridge{std::move(config), false, false};
@@ -1037,7 +1049,12 @@ TEST(entity_model_id, each_model_reports_its_own_unless_the_configuration_gives_
 // told each change.
 TEST(am824_aaf_bridge, each_model_has_an_identify_control_a_controller_can_set)
 {
-    for (char const* const model : {"entity_am824_aaf_bridge_mac.bin", "entity_am824_aaf_bridge_redundant.bin"}) {
+    // The redundant model runs on two AVB interfaces: a build with room for one leaves it out.
+    std::vector<char const*> models{"entity_am824_aaf_bridge_mac.bin"};
+    if constexpr (nanoavb::MAX_AVB_INTERFACES >= 2) {
+        models.push_back("entity_am824_aaf_bridge_redundant.bin");
+    }
+    for (char const* const model : models) {
         auto config = config_with(model);
         if (std::string_view{model}.find("redundant") != std::string_view::npos) {
             config = redundant_bridge_config();

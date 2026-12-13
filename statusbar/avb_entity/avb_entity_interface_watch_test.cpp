@@ -8,6 +8,7 @@
 
 #include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
 
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <array>
@@ -74,6 +75,7 @@ struct OneInterfaceEntity
 // A grandmaster gained or lost on one interface goes to that interface alone, once per edge.
 TEST(interface_watch, a_grandmaster_edge_is_told_to_its_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     TwoInterfaceEntity entity{};
     InterfaceWatch watch{entity, at(0)};
     EXPECT_EQ(watch.count(), uint16_t{2});
@@ -92,6 +94,7 @@ TEST(interface_watch, a_grandmaster_edge_is_told_to_its_interface)
 // is told on_timeout, once per timeout; one whose state moved starts its wait again.
 TEST(interface_watch, an_interface_left_in_init_times_out_on_its_own)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using Watch = InterfaceWatch<TwoInterfaceEntity>;
     constexpr int64_t TIMEOUT_MS = std::chrono::duration_cast<std::chrono::milliseconds>(Watch::GPTP_LOCK_TIMEOUT).count();
     TwoInterfaceEntity entity{};

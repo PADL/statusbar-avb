@@ -32,6 +32,7 @@
 #include "statusbar/logging/logging_sink.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/ptpclient/ptpclient_management.hpp"
@@ -3558,6 +3559,7 @@ TEST(avb_entity_kit_identify, a_controllers_identify_blinks_the_configured_led_a
 // a change of what the interface's time offset rests on (GptpOffsetGate).
 TEST(avb_entity_kit_entity_counters, the_grandmaster_an_interface_follows_is_read_as_a_number)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
     bring_up(kit);
     EXPECT_EQ(entity_grandmaster(kit->host(), 0), uint64_t{0});
@@ -6747,6 +6749,7 @@ TEST(avb_entity_kit_descriptors, a_milan_stream_descriptor_s_redundant_offset_en
 // before the start.
 TEST(avb_entity_kit_two_interfaces, a_second_interface_is_added_before_the_start_and_not_after)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using std::chrono::seconds;
     KitUnderTest kit{make_config(2, "milan13")};
     auto& host = kit->host();
@@ -6933,6 +6936,7 @@ TEST(avb_entity_kit_avb_info, the_link_delay_and_as_capable_are_what_ptp4l_tells
 // starts its own ADP (5.6.1), and GET_AVB_INFO of it (5.4.2.23) reports its own state.
 TEST(avb_entity_kit_two_interfaces, each_interface_comes_up_on_its_own_link_and_lock)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using std::chrono::seconds;
     using namespace atdecc::aem::avb_info_flags;
     KitUnderTest kit{make_config(2, "milan13")};
@@ -6980,6 +6984,7 @@ TEST(avb_entity_kit_two_interfaces, each_interface_comes_up_on_its_own_link_and_
 // The gPTP lock timeout and the ADP hold are of their interface.
 TEST(avb_entity_kit_two_interfaces, the_lock_timeout_and_the_adp_hold_are_of_their_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using std::chrono::seconds;
     KitUnderTest kit{make_config(2, "milan13")};
     auto& host = kit->host();
@@ -7013,6 +7018,7 @@ TEST(avb_entity_kit_two_interfaces, the_lock_timeout_and_the_adp_hold_are_of_the
 // the hook of interface 0 is told of interface 0 only.
 TEST(avb_entity_kit_two_interfaces, the_streams_hooks_are_told_the_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using std::chrono::seconds;
     KitUnderTest kit{make_config(2, "milan13")};
     auto& host = kit->host();
@@ -7073,6 +7079,7 @@ void second_stream_on_interface_1(StreamSpecs& specs)
 // interface 1 as much as interface 0's.
 TEST(avb_entity_kit_two_interfaces, each_interface_advertises_the_milan_capabilities_and_the_identify_control)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using namespace atdecc::entity_capabilities;
     uint32_t const milan_bits = VENDOR_UNIQUE_SUPPORTED | AEM_INTERFACE_INDEX_VALID;
     KitUnderTest kit{two_interface_config("milan13")};
@@ -7091,6 +7098,7 @@ TEST(avb_entity_kit_two_interfaces, each_interface_advertises_the_milan_capabili
 // that are neither told nor readable are not compared.
 TEST(avb_entity_kit_two_interfaces, the_second_interface_is_another_port_with_another_mac)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto const starts = [](AvbEntityAudioIOConfig config) {
         KitUnderTest kit{std::move(config), std::nullopt, second_stream_on_interface_1};
         bool const started = kit.start(TimePoint{std::chrono::seconds{1}});
@@ -7120,6 +7128,7 @@ TEST(avb_entity_kit_two_interfaces, the_second_interface_is_another_port_with_an
 // gptp@<interface> instance opens; empty leaves it on the Announces it sees.
 TEST(avb_entity_kit_two_interfaces, each_interface_asks_its_own_ptp4l)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto const sockets = [](std::string_view const source, std::string_view const uds_1) {
         auto config = two_interface_config("milan13");
         config.gptp_grandmaster_source = std::string{source};
@@ -7147,6 +7156,7 @@ TEST(avb_entity_kit_two_interfaces, each_interface_asks_its_own_ptp4l)
 // Each interface's grandmaster is the one its own ptp4l follows, whatever the other's follows.
 TEST(avb_entity_kit_two_interfaces, interface_1s_grandmaster_comes_from_its_own_ptp4l)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     namespace mts = ptpclient::management_test_support;
     auto const dir = std::filesystem::temp_directory_path() / std::format("kit-ptp4l-two-{}", ::getpid());
     std::filesystem::remove_all(dir);
@@ -7186,6 +7196,7 @@ TEST(avb_entity_kit_two_interfaces, interface_1s_grandmaster_comes_from_its_own_
 // (IEEE 1722-2025 4.4.4.11); GET_MILAN_INFO says REDUNDANCY for an entity running a pair (5.4.4.1).
 TEST(avb_entity_kit_two_interfaces, a_stream_on_the_second_interface_is_routed_and_named_by_it)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{two_interface_config("milan13"), std::nullopt, second_stream_on_interface_1};
     auto const& components = kit->host().components();
     auto const s0 = kit.talker_specs()[0].index;
@@ -7209,6 +7220,7 @@ TEST(avb_entity_kit_two_interfaces, a_stream_on_the_second_interface_is_routed_a
 // kept is what is handed over later, interface by interface.
 TEST(avb_entity_kit_two_interfaces, each_interface_keeps_a_talker_record_for_each_stream_it_is_handed)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using std::chrono::seconds;
     for (char const* const profile : {"classic", "milan13"}) {
         KitUnderTest kit{two_interface_config(profile), std::nullopt, second_stream_on_interface_1};
@@ -7236,6 +7248,7 @@ TEST(avb_entity_kit_two_interfaces, each_interface_keeps_a_talker_record_for_eac
 // StreamID keeps their streams apart.
 TEST(avb_entity_kit_two_interfaces, two_unreadable_macs_still_name_the_streams_apart)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{two_interface_config("milan13", false), std::nullopt, second_stream_on_interface_1};
     auto const& components = kit->host().components();
     auto const id0 = components.talker_stream(kit.talker_specs()[0].index)->stream_id;
@@ -7248,6 +7261,7 @@ TEST(avb_entity_kit_two_interfaces, two_unreadable_macs_still_name_the_streams_a
 // A model that puts a stream on an AVB_INTERFACE no network interface is configured for does not start.
 TEST(avb_entity_kit_two_interfaces, a_stream_on_an_interface_not_configured_refuses_the_start)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{make_config(2, "classic"), std::nullopt, second_stream_on_interface_1};
     EXPECT_FALSE(kit.start(TimePoint{std::chrono::seconds{1}}));
     KitUnderTest two{two_interface_config("classic"), std::nullopt, second_stream_on_interface_1};
@@ -7277,6 +7291,7 @@ TEST(avb_entity_kit, talker_specs_not_numbered_from_0_with_none_left_out_refuse_
 // Each interface's MSRP declares the streams on that interface, once the interface is Ready.
 TEST(avb_entity_kit_two_interfaces, each_interface_declares_its_own_streams)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using std::chrono::seconds;
     KitUnderTest kit{two_interface_config("classic"), std::nullopt, second_stream_on_interface_1};
     auto& components = kit->host().components();
@@ -7313,6 +7328,7 @@ void bring_up_interface(KitUnderTest& kit, uint16_t const avb_interface, int64_t
 // among them (Milan v1.3 4.2.7.2.1, 8.3.5).
 TEST(avb_entity_kit_two_interfaces, each_interfaces_srp_takes_the_profile)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest milan{two_interface_config("milan13"), std::nullopt, second_stream_on_interface_1};
     auto const& components = milan->host().components();
     EXPECT_TRUE(components.msrp(1).talker_waits_for_listener());
@@ -7333,6 +7349,7 @@ TEST(avb_entity_kit_two_interfaces, each_interfaces_srp_takes_the_profile)
 // streams, frames, MVRP and GET_AVB_INFO, and leaves the other interface's on its own.
 TEST(avb_entity_kit_two_interfaces, a_domain_is_adopted_on_its_own_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{two_interface_config("milan13"), std::nullopt, second_stream_on_interface_1};
     auto const& components = kit->host().components();
     auto const vlan_of = [&kit, &components](size_t const k) {
@@ -7372,6 +7389,7 @@ TEST(avb_entity_kit_two_interfaces, a_domain_is_adopted_on_its_own_interface)
 // A start puts each interface's SRP back: addresses an earlier run gave up are valid again.
 TEST(avb_entity_kit_two_interfaces, a_restart_holds_the_addresses_valid_on_each_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{two_interface_config("milan13"), std::nullopt, second_stream_on_interface_1};
     auto& components = kit->host().components();
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
@@ -7385,6 +7403,7 @@ TEST(avb_entity_kit_two_interfaces, a_restart_holds_the_addresses_valid_on_each_
 // The loop's wait counts the MRP timers of every interface.
 TEST(avb_entity_kit_two_interfaces, the_control_deadline_counts_each_interfaces_srp)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using std::chrono::seconds;
     KitUnderTest kit{two_interface_config("classic"), std::nullopt, second_stream_on_interface_1};
     auto& components = kit->host().components();
@@ -7404,6 +7423,7 @@ TEST(avb_entity_kit_two_interfaces, the_control_deadline_counts_each_interfaces_
 // Milan v1.3 4.3.3.1: a probe of the stream on interface 1, arriving there, declares it on interface 1.
 TEST(avb_entity_kit_two_interfaces, a_probe_declares_the_stream_on_its_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using nanoavb::TalkerReservationState;
     KitUnderTest kit{two_interface_config("milan13"), std::nullopt, second_stream_on_interface_1};
     auto const& components = kit->host().components();
@@ -7422,6 +7442,7 @@ TEST(avb_entity_kit_two_interfaces, a_probe_declares_the_stream_on_its_interface
 // gates of its streams, and hands that interface's MSRP its streams once the interface is Ready.
 TEST(avb_entity_kit_two_interfaces, each_interface_acquires_its_own_addresses)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using std::chrono::seconds;
     auto config = two_interface_config("classic");
     config.stream_address_mode = "maap";
@@ -7491,6 +7512,7 @@ auto two_interface_maap_config(std::string_view const profile) -> AvbEntityAudio
 // Interface 1's block defended or lost says so to interface 1's MSRP alone (Milan v1.3 4.3.3.1).
 TEST(avb_entity_kit_two_interfaces, a_block_defended_or_lost_is_told_to_its_interfaces_msrp)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{two_interface_maap_config("classic"), std::nullopt, second_stream_on_interface_1};
     auto& components = kit->host().components();
     HeldMaapPort port0;
@@ -7508,6 +7530,7 @@ TEST(avb_entity_kit_two_interfaces, a_block_defended_or_lost_is_told_to_its_inte
 // A Link Up holds the first ENTITY_AVAILABLE of its interface while that interface's block is not defended.
 TEST(avb_entity_kit_two_interfaces, a_link_up_holds_adp_by_its_own_interfaces_block)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{two_interface_maap_config("classic"), std::nullopt, second_stream_on_interface_1};
     HeldMaapPort port0;
     HeldMaapPort port1;
@@ -7524,6 +7547,7 @@ TEST(avb_entity_kit_two_interfaces, a_link_up_holds_adp_by_its_own_interfaces_bl
 // is told TALKER_DEST_MAC_FAIL; one on the interface whose block is defended is answered.
 TEST(avb_entity_kit_two_interfaces, a_probe_is_answered_by_its_interfaces_block)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{two_interface_maap_config("milan13"), std::nullopt, second_stream_on_interface_1};
     HeldMaapPort port0;
     HeldMaapPort port1;
@@ -7546,6 +7570,7 @@ TEST(avb_entity_kit_two_interfaces, a_probe_is_answered_by_its_interfaces_block)
 // An interface with no stream output on it acquires nothing: no MAAP socket is opened for it.
 TEST(avb_entity_kit_two_interfaces, an_interface_without_streams_acquires_no_addresses)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{two_interface_maap_config("classic")};  // every stream on interface 0
     HeldMaapPort port0;
     port0.open(kit->maap(0));
@@ -7558,6 +7583,7 @@ TEST(avb_entity_kit_two_interfaces, an_interface_without_streams_acquires_no_add
 // a further interface's with its index after a dot.
 TEST(avb_entity_kit_two_interfaces, each_interface_saves_its_own_range)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     StateDir const dir{"statusbar_state_dir_two_interface_range_functional_test"};
     auto config = two_interface_config("classic");
     config.stream_address_mode = "maap";
@@ -7582,6 +7608,7 @@ TEST(avb_entity_kit_two_interfaces, each_interface_saves_its_own_range)
 // closes both.
 TEST(avb_entity_kit_two_interfaces, a_streams_frames_go_out_of_its_interfaces_port)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     Eui48 const port_0_mac{0x02, 0x00, 0x00, 0x00, 0x00, 0x21};
     Eui48 const port_1_mac{0x02, 0x00, 0x00, 0x00, 0x00, 0x22};
     KitUnderTest kit{two_interface_config("classic"), std::nullopt, [](StreamSpecs& specs) {
@@ -7626,6 +7653,7 @@ TEST(avb_entity_kit_two_interfaces, a_streams_frames_go_out_of_its_interfaces_po
 // interface 1's MSRP, its gate shut, the stream of interface 0 running, and the file keeps the old line.
 TEST(avb_entity_kit_two_interfaces, a_changed_stream_on_interface_1_is_held_back_there)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     StateDir const dir{"statusbar_state_dir_two_interface_hold_functional_test"};
     auto config = talker_config(dir, false);
     config.further_interfaces.push_back({.name = "no-such-interface-1", .mac = MAC_1});
@@ -7668,6 +7696,7 @@ TEST(avb_entity_kit_two_interfaces, a_changed_stream_on_interface_1_is_held_back
 // stream alone.
 TEST(avb_entity_kit_two_interfaces, addresses_lost_on_one_interface_fail_its_streams_alone)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{two_interface_config("milan13"), std::nullopt, second_stream_on_interface_1};
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     bring_up_interface(kit, 0, 2);
@@ -7689,6 +7718,7 @@ TEST(avb_entity_kit_two_interfaces, addresses_lost_on_one_interface_fail_its_str
 // there and starts; with no network interface for AVB_INTERFACE 1 it does not.
 TEST(avb_entity_kit_two_interfaces, a_stream_input_on_interface_1_is_taken_and_routed_there)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto const input_on_1 = [](StreamSpecs& specs) { specs[0].avb_interface_index = 1; };
     KitUnderTest kit{two_interface_config("milan13"), std::nullopt, {}, input_on_1};
     auto const& components = kit->host().components();
@@ -7753,6 +7783,7 @@ void bridge_on_interface_1_declares(KitUnderTest& kit, nanoavb::TalkerStreamSrpI
 // interface 1's grandmaster, probes it there, settles, and finds its Talker attribute registered by interface 1's MSRP.
 TEST(avb_entity_kit_two_interfaces, a_sink_on_interface_1_settles_on_what_interface_1_registers)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using std::chrono::seconds;
     KitUnderTest kit{
         two_interface_config("milan13"), std::nullopt, {}, [](StreamSpecs& specs) { specs[0].avb_interface_index = 1; }};
@@ -7834,6 +7865,7 @@ TEST(avb_entity_kit_two_interfaces, a_sink_on_interface_1_settles_on_what_interf
 // The time offset of interface 1 reaches the talker and the listener alike.
 TEST(avb_entity_kit_two_interfaces, the_time_offset_reaches_the_talker_and_the_listener)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{
         two_interface_config("milan13"), std::nullopt, {}, [](StreamSpecs& specs) { specs[0].avb_interface_index = 1; }};
     kit->set_interface_time_offset(1, -2'500);
@@ -7852,6 +7884,7 @@ TEST(avb_entity_kit_two_interfaces, the_time_offset_reaches_the_talker_and_the_l
 // The listener receives on interface 1's stream port too.
 TEST(avb_entity_kit_two_interfaces, the_listener_receives_on_each_interfaces_port)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{
         two_interface_config("milan13"), std::nullopt, {}, [](StreamSpecs& specs) { specs[0].avb_interface_index = 1; }};
     EXPECT_TRUE(kit->stream_port(0).open_test({.hardware_address = MAC_0}).has_value());
@@ -7866,6 +7899,7 @@ TEST(avb_entity_kit_two_interfaces, the_listener_receives_on_each_interfaces_por
 // GET_MILAN_INFO says REDUNDANCY for an entity whose stream inputs alone are redundant pairs.
 TEST(avb_entity_kit_two_interfaces, redundant_inputs_alone_say_redundancy)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto config = make_io_config(Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x31}, "milan13");
     config.milan = true;
     config.further_interfaces.push_back({.name = "no-such-interface-1", .mac = MAC_1});
@@ -7881,6 +7915,7 @@ TEST(avb_entity_kit_two_interfaces, redundant_inputs_alone_say_redundancy)
 // More further interfaces than the host runs: the entity does not start.
 TEST(avb_entity_kit_two_interfaces, more_interfaces_than_the_host_runs_refuse_the_start)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto config = two_interface_config("classic");
     config.further_interfaces.push_back({.name = "no-such-interface-2"});
     KitUnderTest kit{std::move(config)};

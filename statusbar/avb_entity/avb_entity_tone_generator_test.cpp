@@ -21,6 +21,7 @@
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/status/status.hpp"
@@ -149,6 +150,7 @@ TEST(tone_create, tone_blob_succeeds)
 // generator configured on two: its count, its network interface, its own state.
 TEST(tone_create, the_main_loop_sees_each_avb_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using statusbar::avb_entity::avb_interfaces_of;
     using statusbar::avb_entity::entity_interface_name;
     using statusbar::avb_entity::entity_net_handlers;

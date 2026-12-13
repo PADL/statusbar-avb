@@ -12,6 +12,7 @@
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/test/test.hpp"
@@ -1368,6 +1369,7 @@ auto adp_interface_index(std::vector<uint8_t> const& frame) -> uint16_t
 // IEEE 1722.1-2021 6.2.2.20: each AVB interface advertises the entity with its own interface_index, out of itself.
 TEST(nanoavb_two_interfaces, each_interface_advertises_the_entity_out_of_itself)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     EXPECT_EQ(wired.components->avb_interface_count(), size_t{2});
     EXPECT_TRUE(&wired.components->adp(1) != &wired.components->adp_advertiser);
@@ -1387,6 +1389,7 @@ TEST(nanoavb_two_interfaces, each_interface_advertises_the_entity_out_of_itself)
 // on the interface of its stream alone (here interface 0's).
 TEST(nanoavb_two_interfaces, an_aecp_command_is_answered_out_of_the_interface_it_came_in_on)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, WATCHER_MAC, register_frame(WATCHER));
     EXPECT_EQ(wired.sent[0].atdecc.size(), size_t{0});
@@ -1407,6 +1410,7 @@ TEST(nanoavb_two_interfaces, an_aecp_command_is_answered_out_of_the_interface_it
 // A controller that departs, or ages out, on one network loses its registration there and keeps the other.
 TEST(nanoavb_two_interfaces, a_controller_gone_from_one_interface_keeps_its_registration_on_the_other)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     auto& aem = wired.components->aem_handler;
     auto adp_from_watcher = [](uint8_t const message_type) {
@@ -1440,6 +1444,7 @@ TEST(nanoavb_two_interfaces, a_controller_gone_from_one_interface_keeps_its_regi
 // removes it: a controller whose ADP departs or ages out stays registered until the monitor finds it silent.
 TEST(nanoavb_two_interfaces, under_milan13_a_departed_controller_stays_registered_for_the_monitor)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     auto& aem = wired.components->aem_handler;
     aem.set_profile(AemCommandHandler::Profile::milan13);
@@ -1468,6 +1473,7 @@ TEST(nanoavb_two_interfaces, under_milan13_a_departed_controller_stays_registere
 // by; each registration hears them out of its own interface, and a deregistration on one leaves the other.
 TEST(nanoavb_two_interfaces, each_registration_is_notified_out_of_its_own_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     auto& aem = wired.components->aem_handler;
     aem.set_get_as_path([](uint16_t const index, AsPath& path) {
@@ -1492,6 +1498,7 @@ TEST(nanoavb_two_interfaces, each_registration_is_notified_out_of_its_own_interf
 // Milan v1.3 8.3.3, 8.3.5: MVRP and MSRP run on each interface, with nothing between them.
 TEST(nanoavb_two_interfaces, each_interface_declares_its_own_vlans_and_streams)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     auto const t0 = sm::TimePoint{std::chrono::seconds{1}};
     (void)wired.components->mvrp(1).register_vlan(5, t0);
@@ -1522,6 +1529,7 @@ TEST(nanoavb_two_interfaces, each_interface_declares_its_own_vlans_and_streams)
 // held CONNECT_TX to it (IEEE 1722.1-2021 8.2.2).
 TEST(nanoavb_two_interfaces, only_interface_0_ticks_the_commands)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     auto& talker = wired.components->acmp_talker;
     talker.set_address_ready([](uint16_t /*stream_index*/) { return false; });
@@ -1538,6 +1546,7 @@ TEST(nanoavb_two_interfaces, only_interface_0_ticks_the_commands)
 // Milan v1.3 8.3.4: each interface is its own gPTP end station; its grandmaster is its ADP's.
 TEST(nanoavb_two_interfaces, each_interface_advertises_its_own_grandmaster)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     wired.secondary.gptp_handler().observe_announce(ONE_SECOND_NS, announce_from(kGmA));
     EXPECT_TRUE(wired.components->adp(1).adpdu().gptp_grandmaster_id == kGmA);
@@ -1551,6 +1560,7 @@ TEST(nanoavb_two_interfaces, each_interface_advertises_its_own_grandmaster)
 // it as interface 0 does; an entity with no such control claims none on either.
 TEST(nanoavb_two_interfaces, a_further_interface_advertises_the_identify_control_interface_0_does)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     constexpr uint32_t VALID = atdecc::entity_capabilities::AEM_IDENTIFY_CONTROL_INDEX_VALID;
     auto none = two_stream_components();
     EXPECT_TRUE(none->add_avb_interface().has_value());
@@ -1568,6 +1578,7 @@ TEST(nanoavb_two_interfaces, a_further_interface_advertises_the_identify_control
 // whichever came first.
 TEST(nanoavb_two_interfaces, interfaces_are_added_up_to_the_most_and_advertise_alike)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto early = two_stream_components();
     early->use_milan_acmp();
     EXPECT_TRUE(early->add_avb_interface().has_value());
@@ -1612,6 +1623,7 @@ constexpr ieee::Eui64 OTHER_LISTENER{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0
 // answered out of it.
 TEST(nanoavb_two_interfaces, a_talker_command_is_taken_and_answered_on_its_streams_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     auto& talker = wired.components->acmp_talker;
     (void)talker.configure_stream(0, ieee::Eui64{}, ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x01});
@@ -1634,6 +1646,7 @@ TEST(nanoavb_two_interfaces, a_talker_command_is_taken_and_answered_on_its_strea
 // The same for a listener stream: a command to it is taken on its interface, and answered out of it.
 TEST(nanoavb_two_interfaces, a_listener_command_is_taken_and_answered_on_its_streams_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     wired.components->set_listener_stream_interface(1, 1);
     auto const get_rx_state = acmp_frame_for(atdecc::ACMP_MESSAGE_TYPE_GET_RX_STATE_COMMAND, REMOTE_TALKER, 0, ENTITY, 1);
@@ -1648,6 +1661,7 @@ TEST(nanoavb_two_interfaces, a_listener_command_is_taken_and_answered_on_its_str
 // answered out of the interface it came in on. Outside a dispatch, the listener's ACMP leaves by its stream's interface.
 TEST(nanoavb_two_interfaces, a_milan_listener_command_is_taken_on_either_interface_and_answered_where_it_came_in)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired{true};
     wired.components->set_listener_stream_interface(1, 1);
     auto const get_rx_state = acmp_frame_for(atdecc::ACMP_MESSAGE_TYPE_GET_RX_STATE_COMMAND, REMOTE_TALKER, 0, ENTITY, 1);
@@ -1690,6 +1704,7 @@ auto acmp_among(std::vector<std::vector<uint8_t>> const& frames) -> std::vector<
 // interface 1, and once settled has its VLAN declared by interface 1's MVRP.
 TEST(nanoavb_two_interfaces, a_milan_sink_on_interface_1_discovers_probes_and_declares_there)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired{true};
     wired.components->set_listener_stream_interface(1, 1);
     auto& listener = *wired.components->milan_acmp_listener;
@@ -1737,6 +1752,7 @@ TEST(nanoavb_two_interfaces, a_milan_sink_on_interface_1_discovers_probes_and_de
 // handler ticks the talker, out of the stream's interface.
 TEST(nanoavb_two_interfaces, a_held_connect_is_answered_out_of_its_streams_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     auto& talker = wired.components->acmp_talker;
     (void)talker.configure_stream(1, ieee::Eui64{}, ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x02});
@@ -1755,6 +1771,7 @@ TEST(nanoavb_two_interfaces, a_held_connect_is_answered_out_of_its_streams_inter
 // interface: a talker's response by the talker stream's, a listener's command or response by the listener stream's.
 TEST(nanoavb_two_interfaces, acmp_is_routed_by_the_stream_it_names)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired;
     auto const& components = *wired.components;
     wired.components->set_talker_stream_interface(1, 1);
@@ -1788,6 +1805,7 @@ TEST(nanoavb_two_interfaces, acmp_is_routed_by_the_stream_it_names)
 // and answered out of it, by the Milan talker interface 0's handler holds the senders of.
 TEST(nanoavb_two_interfaces, a_milan_probe_is_taken_and_answered_on_its_streams_interface)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired{true};
     (void)wired.components->configure_talker_stream(1, ieee::Eui64{}, ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x02}, 2);
     wired.components->set_talker_stream_interface(1, 1);
@@ -1811,6 +1829,7 @@ TEST(nanoavb_two_interfaces, a_milan_probe_is_taken_and_answered_on_its_streams_
 // advertisement heard on interface 1 discovers no bound sink's talker.
 TEST(nanoavb_two_interfaces, a_milan_sink_hears_its_talkers_adp_on_interface_0)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     WiredOnTwoInterfaces wired{true};
     auto const& sink = *wired.components->milan_acmp_listener->sink(0);
     wired.primary.atdecc_handler().dispatch_frame(

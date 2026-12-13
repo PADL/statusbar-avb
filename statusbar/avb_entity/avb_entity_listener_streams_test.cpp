@@ -26,6 +26,7 @@
 #include "statusbar/buffer/stream_utils.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/nanoavb/nanoavb_acmp.hpp"
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/test/test.hpp"
 
@@ -690,6 +691,7 @@ auto srp_state_on(nanoavb::NanoAvbComponents& components, uint16_t const i, ieee
 // talker's group on that interface's port; each port is drained.
 TEST(listener_two_interfaces, an_input_on_interface_1_declares_joins_and_receives_there)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto donor = make_two_interface_donor();
     auto& components = donor->components();
     std::atomic<int64_t> gptp{4'000'000'000LL};
@@ -756,6 +758,7 @@ struct AafTalker
 // presentation times are on interface 1's gPTP time and are moved onto interface 0's.
 TEST(listener_two_interfaces, a_redundant_pair_renders_each_avtpdu_once_from_whichever_network_has_it)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto donor = make_two_interface_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
@@ -868,6 +871,7 @@ TEST(listener_two_interfaces, a_redundant_pair_renders_each_avtpdu_once_from_whi
 // interface 1's offset, whatever interface 0's is.
 TEST(listener_two_interfaces, a_drain_reads_each_port_on_its_own_time_whatever_interface_0s_offset)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto donor = make_two_interface_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
@@ -948,6 +952,7 @@ auto crf_pair_spec(uint16_t const index, uint16_t const avb_interface, uint16_t 
 // network fills and a toggle of mr are.
 TEST(listener_two_interfaces, a_crf_pair_feeds_the_recovery_from_whichever_network_has_it)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto donor = make_two_interface_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
@@ -1029,6 +1034,7 @@ TEST(listener_two_interfaces, a_crf_pair_feeds_the_recovery_from_whichever_netwo
 // recovery is told to hold only when neither feeds it: the other network silent, or uncertain too.
 TEST(listener_two_interfaces, a_crf_pair_holds_only_when_neither_network_gives_it_a_certain_timestamp)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto donor = make_two_interface_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
@@ -1085,6 +1091,7 @@ TEST(listener_two_interfaces, a_crf_pair_holds_only_when_neither_network_gives_i
 // the pair holds at once, though each fed it a few milliseconds ago.
 TEST(listener_two_interfaces, a_crf_pair_holds_at_once_when_both_networks_go_uncertain)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     auto donor = make_two_interface_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
