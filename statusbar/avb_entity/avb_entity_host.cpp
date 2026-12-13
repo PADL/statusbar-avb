@@ -69,7 +69,7 @@ AvbEntityHost::~AvbEntityHost()
     if (mirror_ != nullptr) {
         mirror_->mirror().set_on_update({});
     }
-    detach_ptp4l();
+    detach_gptp_source();
 }
 
 void AvbEntityHost::wire_identify_control()
@@ -156,7 +156,7 @@ void AvbEntityHost::wire_net_handlers(net::MessageReactor& reactor)
         nanoavb::setup_nanoavb_callbacks(components_, *run(i).net_handlers);
         wire_callbacks(i);
     }
-    attach_ptp4l(reactor);
+    attach_gptp_source(reactor);
 }
 
 void AvbEntityHost::join_reactor(net::MessageReactor& reactor)
@@ -202,7 +202,7 @@ void AvbEntityHost::release_net_handlers()
         components_.msrp(i).drop_sender();
         components_.mvrp(i).drop_sender();
     }
-    detach_ptp4l();
+    detach_gptp_source();
     for (auto& r : runs_) {
         r.net_handlers.reset();
     }
@@ -213,112 +213,65 @@ void AvbEntityHost::release_net_handlers()
 }
 
 //
-// The grandmaster ptp4l follows
+// The gPTP facts of each interface: its source tells them (ptp4l's client, avb_entity_host_gptp.cpp,
+// or the stack the entity runs beside, tell_gptp)
 //
 
-void AvbEntityHost::follow_ptp4l_grandmaster(ptpclient::PtpManagementConfig config, uint16_t const avb_interface)
+void AvbEntityHost::tell_gptp(
+    uint16_t const avb_interface,
+    int64_t const now_ns,
+    nanoavb::FollowedGrandmaster const& grandmaster,
+    GptpLink const& link,
+    std::optional<GptpInstance> const& instance)
 {
-    if (avb_interface < ptp4l_.size()) {
-        ptp4l_.at(avb_interface).config = std::move(config);
-    }
-}
-
-void AvbEntityHost::attach_ptp4l(net::MessageReactor& reactor)
-{
-    for (uint16_t i = 0; i < run_count_; ++i) {
-        attach_ptp4l_on(i, reactor);
-    }
-}
-
-void AvbEntityHost::attach_ptp4l_on(uint16_t const avb_interface, net::MessageReactor& reactor)
-{
-    if (!wants_ptp4l_port(avb_interface)) {
+    auto* const handlers = told_handlers(avb_interface);
+    if (handlers == nullptr) {
         return;
     }
-    auto port = Ptp4lGrandmasterPort::create(
-        *ptp4l_.at(avb_interface).config, [this, avb_interface](int64_t const now_ns, ptpclient::PtpManagementState const& state) {
-            on_ptp4l_state(avb_interface, now_ns, state);
-        });
-    if (!port) {
-        ctl_log().warning(
-            "ptp4l of interface {}: no management client (errno {}): its grandmaster comes from the Announces",
-            avb_interface,
-            port.error().value());
+    handlers->gptp_handler().follow_grandmaster(now_ns, grandmaster);
+    follow_link(avb_interface, link);
+    follow_instance(avb_interface, instance);
+}
+
+auto AvbEntityHost::told_handlers(uint16_t const avb_interface) -> nanoavb::NanoAvbNetHandlers*
+{
+    if (avb_interface >= run_count_ || avb_interface >= gptp_.size()) {
+        return nullptr;
+    }
+    auto* const handlers = run(avb_interface).net_handlers.get();
+    if (handlers != nullptr && !gptp_.at(avb_interface).told_by_stack) {
+        handlers->gptp_handler().use_followed_grandmaster();  // the stack's grandmaster, not the Announces'
+        gptp_.at(avb_interface).told_by_stack = true;
+    }
+    return handlers;
+}
+
+void AvbEntityHost::follow_instance(uint16_t const avb_interface, std::optional<GptpInstance> const& now)
+{
+    auto& facts = gptp_.at(avb_interface);
+    if (facts.instance == now) {
         return;
     }
-    run(avb_interface).net_handlers->gptp_handler().use_followed_grandmaster();  // that interface's own ptp4l
-    ptp4l_.at(avb_interface).port = port->get();
-    reactor.add(std::move(*port));
-}
-
-auto AvbEntityHost::wants_ptp4l_port(uint16_t const avb_interface) const -> bool
-{
-    auto const& client = ptp4l_.at(avb_interface);
-    return client.config.has_value() && client.port == nullptr && run(avb_interface).net_handlers != nullptr;
-}
-
-void AvbEntityHost::detach_ptp4l() noexcept
-{
-    for (auto& client : ptp4l_) {
-        if (client.port != nullptr) {
-            client.port->detach();
-            client.port = nullptr;
-        }
-        client.status = ptpclient::PtpManagementStatus::unreachable;
-        client.error = {};
-    }
-}
-
-void AvbEntityHost::on_ptp4l_state(uint16_t const avb_interface, int64_t const now_ns, ptpclient::PtpManagementState const& state)
-{
-    // Logged on a change of status or error: a socket ptp4l refuses (EACCES off root) is unreachable from the start.
-    auto& client = ptp4l_.at(avb_interface);
-    if (!client.config.has_value()) {
-        return;
-    }
-    if (state.status != client.status || state.error != client.error) {
-        client.status = state.status;
-        client.error = state.error;
-        ctl_log().status(
-            "ptp4l of interface {}: status {} grandmaster {:016x} (errno {})",
-            avb_interface,
-            static_cast<uint8_t>(state.status),
-            state.grandmaster.has_value() ? state.grandmaster->to_uint64() : uint64_t{0},
-            state.error.value());
-    }
-    if (auto* const handlers = run(avb_interface).net_handlers.get(); handlers != nullptr) {
-        handlers->gptp_handler().follow_grandmaster(now_ns, followed_grandmaster(state, client.config->domain));
-    }
-    follow_link(avb_interface, followed_link(state));
-    follow_instance(avb_interface, followed_instance(state));
-}
-
-void AvbEntityHost::follow_instance(uint16_t const avb_interface, std::optional<Ptp4lInstance> const& now)
-{
-    auto& client = ptp4l_.at(avb_interface);
-    if (client.instance == now) {
-        return;
-    }
-    client.instance = now;
+    facts.instance = now;
     apply_interface_runtime();
 }
 
-void AvbEntityHost::follow_link(uint16_t const avb_interface, Ptp4lLink const& now)
+void AvbEntityHost::follow_link(uint16_t const avb_interface, GptpLink const& now)
 {
     // Milan v1.3 Table 5.20: GET_AVB_INFO is sent when the gPTP propagation delay or asCapable changes.
     // What a GET reads is the link as it is; a notification waits for a change worth one.
-    auto& client = ptp4l_.at(avb_interface);
-    client.link = now;
+    auto& facts = gptp_.at(avb_interface);
+    facts.link = now;
     auto const reported = reported_link(avb_interface);
-    if (link_change_is_notified(client.told, reported)) {
-        client.told = reported;
+    if (link_change_is_notified(facts.told, reported)) {
+        facts.told = reported;
         (void)components_.aem_handler.notify_avb_info_changed(avb_interface);
     }
 }
 
-auto AvbEntityHost::reported_link(uint16_t const i) const noexcept -> Ptp4lLink
+auto AvbEntityHost::reported_link(uint16_t const i) const noexcept -> GptpLink
 {
-    auto link = ptp4l_.at(i).link;
+    auto link = gptp_.at(i).link;
     if (auto const told = propagation_delay_told_ns_.at(i); told.has_value()) {
         link.propagation_delay_ns = told;
     }
@@ -437,7 +390,7 @@ void AvbEntityHost::set_propagation_delay_ns(uint32_t const ns, uint16_t const a
         return;
     }
     propagation_delay_told_ns_.at(avb_interface) = ns;
-    follow_link(avb_interface, ptp4l_.at(avb_interface).link);
+    follow_link(avb_interface, gptp_.at(avb_interface).link);
 }
 
 void AvbEntityHost::on_mirror_update(
@@ -495,7 +448,7 @@ void AvbEntityHost::apply_interface_runtime()
             break;
         }
         auto const mac = net::interface_hardware_address(run(index < run_count_ ? index : 0).interface_name);
-        auto rt = interface_runtime_with(nic_runtime(mac), ptp4l_.at(index < run_count_ ? index : 0).instance);
+        auto rt = interface_runtime_with(nic_runtime(mac), gptp_.at(index < run_count_ ? index : 0).instance);
         auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
             return x.index == index && x.descriptor.has_value();
         });
@@ -1031,12 +984,13 @@ void AvbEntityHost::map_memory(nanoavb::MemoryMap& map, std::string_view const a
     components_.map_memory(map, map.member(at, "components", sizeof(components_), MemoryKind::fixed));
     map.member(at, "log channels", sizeof(ctl_log_channel_) + sizeof(media_log_channel_), MemoryKind::fixed, "256 and 64 lines");
     map.member(at, "interface runs", sizeof(runs_), MemoryKind::build, "STATUSBAR_MAX_AVB_INTERFACES");
+    map.member(at, "gPTP facts", sizeof(gptp_), MemoryKind::build, "STATUSBAR_MAX_AVB_INTERFACES");
     map.member(
         at,
-        "ptp4l clients",
-        sizeof(ptp4l_),
+        "gPTP sources",
+        sizeof(sources_),
         MemoryKind::platform,
-        "a ptp4l management client for each interface, STATUSBAR_MAX_AVB_INTERFACES");
+        "STATUSBAR_GPTP_SOURCE: a ptp4l management client or nothing, for each interface");
     map.member(at, "AVB info", sizeof(last_avb_info_) + sizeof(propagation_delay_told_ns_), MemoryKind::fixed);
 }
 

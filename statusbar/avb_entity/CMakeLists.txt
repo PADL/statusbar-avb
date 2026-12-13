@@ -1,6 +1,12 @@
 # Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
 # SPDX-License-Identifier: MIT
 
+# Where the entity's gPTP facts come from (cmake/avb_platform_choices.cmake).
+statusbar_choice_source(avb_entity_host_gptp_source avb_entity_host_gptp
+                        STATUSBAR_GPTP_SOURCE)
+statusbar_choice_source(avb_entity_kit_gptp_source avb_entity_kit_gptp
+                        STATUSBAR_GPTP_SOURCE)
+
 statusbar_add_module(
   NAME
   avb_entity
@@ -15,10 +21,13 @@ statusbar_add_module(
   avb_entity_tone_set.cpp
   avb_entity_am824_aaf_bridge.cpp
   avb_entity_host.cpp
+  ${avb_entity_host_gptp_source}
+  avb_entity_gptp_facts.cpp
   avb_entity_avb_info_mirror.cpp
   avb_entity_ptp4l_grandmaster.cpp
   avb_entity_talker_transit_times.cpp
   avb_entity_kit.cpp
+  ${avb_entity_kit_gptp_source}
   avb_entity_stream_counters.cpp
   avb_entity_stream_spec.cpp
   avb_entity_listener_streams.cpp

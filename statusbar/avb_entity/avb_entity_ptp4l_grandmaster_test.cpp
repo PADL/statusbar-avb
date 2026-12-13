@@ -178,7 +178,9 @@ TEST(ptp4l_instance, the_instance_is_ptp4ls_own_data_set_with_the_followed_ports
     state.port_intervals = PortIntervals{.log_sync_interval = -2, .log_announce_interval = 1, .log_min_pdelay_req_interval = 3};
     auto const with_port = followed_instance(state);
     EXPECT_TRUE(with_port.has_value() && with_port->port_number == 2);
-    EXPECT_TRUE(with_port.has_value() && with_port->intervals == state.port_intervals);
+    auto const told_intervals =
+        avb_entity::GptpPortIntervals{.log_sync_interval = -2, .log_announce_interval = 1, .log_min_pdelay_req_interval = 3};
+    EXPECT_TRUE(with_port.has_value() && with_port->intervals == told_intervals);
 
     // Its own grandmaster, it is still what it says it is; unreachable, nothing is known of it.
     state.status = PtpManagementStatus::no_grandmaster;
@@ -229,7 +231,8 @@ TEST(ptp4l_instance, the_interface_reads_with_the_instance_in_place_of_what_its_
     EXPECT_EQ(told.log_pdelay_interval, GPTP_DEFAULT_INTERVALS.log_min_pdelay_req_interval);
     EXPECT_EQ(GPTP_DEFAULT_INTERVALS.log_sync_interval, int8_t{-3});
 
-    instance.intervals = PortIntervals{.log_sync_interval = -2, .log_announce_interval = 1, .log_min_pdelay_req_interval = 3};
+    instance.intervals =
+        avb_entity::GptpPortIntervals{.log_sync_interval = -2, .log_announce_interval = 1, .log_min_pdelay_req_interval = 3};
     auto const described = interface_runtime_with(nic, instance);
     EXPECT_EQ(described.log_sync_interval, int8_t{-2});
     EXPECT_EQ(described.log_announce_interval, int8_t{1});

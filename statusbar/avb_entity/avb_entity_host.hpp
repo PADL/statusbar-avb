@@ -48,7 +48,15 @@
 
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_avb_info_mirror.hpp"
-#include "statusbar/avb_entity/avb_entity_ptp4l_grandmaster.hpp"
+#include "statusbar/avb_entity/avb_entity_gptp_facts.hpp"
+// Where an interface's gPTP facts come from: the build writes the _chosen header from
+// STATUSBAR_GPTP_SOURCE (avb's cmake/avb_platform_choices.cmake), and a source tree read without it
+// takes ptp4l, the default.
+#if __has_include("statusbar/avb_entity/avb_entity_gptp_source_chosen.hpp")
+#    include "statusbar/avb_entity/avb_entity_gptp_source_chosen.hpp"
+#else
+#    include "statusbar/avb_entity/avb_entity_gptp_source.hpp"
+#endif
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_entity_handler.hpp"
@@ -67,6 +75,11 @@
 #include <string_view>
 #include <system_error>
 #include <vector>
+
+namespace statusbar::ptpclient {
+struct PtpManagementConfig;
+struct PtpManagementState;
+}  // namespace statusbar::ptpclient
 
 namespace statusbar::avb_entity {
 
@@ -364,26 +377,34 @@ class AvbEntityHost
     /// own socket; an interface given none keeps the Announces. Call before start_control_plane(); the
     /// client joins the reactor with the control plane. Where it cannot be made (off Linux) the
     /// Announces' grandmaster stays in use. An interface past nanoavb::MAX_AVB_INTERFACES is ignored.
+    ///
+    /// This and the three below are a ptp4l build's (STATUSBAR_GPTP_SOURCE=ptp4l, the default): a build
+    /// that is told its gPTP facts (told) declares them and has none of them.
     void follow_ptp4l_grandmaster(ptpclient::PtpManagementConfig config, uint16_t avb_interface = 0);
 
     /// The ptp4l management socket AVB interface @p avb_interface takes its grandmaster from
     /// (follow_ptp4l_grandmaster); nullopt for one that keeps the Announces.
-    [[nodiscard]] auto ptp4l_socket(uint16_t const avb_interface) const -> std::optional<std::string>
-    {
-        auto const* const client = avb_interface < ptp4l_.size() ? &ptp4l_.at(avb_interface) : nullptr;
-        return client != nullptr && client->config.has_value() ? std::optional{client->config->uds_address} : std::nullopt;
-    }
+    [[nodiscard]] auto ptp4l_socket(uint16_t avb_interface) const -> std::optional<std::string>;
     /// Take AVB interface @p avb_interface's ptp4l's @p state at @p now_ns: the grandmaster it puts in
     /// force, and its port's link delay and asCapable for GET_AVB_INFO. Its management client calls this;
     /// an interface follow_ptp4l_grandmaster() was not called for takes nothing. Reactor thread.
     void on_ptp4l_state(uint16_t avb_interface, int64_t now_ns, ptpclient::PtpManagementState const& state);
     /// AVB interface @p avb_interface's ptp4l management client's state while it is attached, nullptr
     /// otherwise. Reactor thread.
-    [[nodiscard]] auto ptp4l_state(uint16_t const avb_interface = 0) const noexcept -> ptpclient::PtpManagementState const*
-    {
-        auto const* const port = avb_interface < ptp4l_.size() ? ptp4l_.at(avb_interface).port : nullptr;
-        return port != nullptr ? &port->state() : nullptr;
-    }
+    [[nodiscard]] auto ptp4l_state(uint16_t avb_interface = 0) const noexcept -> ptpclient::PtpManagementState const*;
+
+    /// Tell AVB interface @p avb_interface's gPTP facts at @p now_ns, from the gPTP stack this entity
+    /// runs beside (Zephyr's, say): the grandmaster it follows, put in force in place of the Announces'
+    /// for ADP, GET_AVB_INFO and AS_PATH; its port's link delay and asCapable for GET_AVB_INFO; and
+    /// its own PTP instance for the AVB_INTERFACE descriptor (nullopt while unknown). Every build has
+    /// it; a told build (STATUSBAR_GPTP_SOURCE=told) has nothing else to learn them by. An interface
+    /// with no control plane running, or past nanoavb::MAX_AVB_INTERFACES, takes nothing. Reactor thread.
+    void tell_gptp(
+        uint16_t avb_interface,
+        int64_t now_ns,
+        nanoavb::FollowedGrandmaster const& grandmaster,
+        GptpLink const& link,
+        std::optional<GptpInstance> const& instance);
 
     /// The entity whose AVB interface state is mirrored, if any.
     [[nodiscard]] auto mirror_target() const noexcept -> std::optional<ieee::Eui64>;
@@ -483,22 +504,27 @@ class AvbEntityHost
     void attach_mirror(net::MessageReactor& reactor);
     /// The mirror's ATDECC port on interface 0, its updates wired; null (logged) if it cannot open.
     [[nodiscard]] auto open_mirror_port() -> std::unique_ptr<AvbInfoMirrorPort>;
-    /// Each interface's ptp4l management client onto @p reactor, where follow_ptp4l_grandmaster() asked for one.
-    void attach_ptp4l(net::MessageReactor& reactor);
-    /// attach_ptp4l() for AVB interface @p avb_interface.
-    void attach_ptp4l_on(uint16_t avb_interface, net::MessageReactor& reactor);
-    /// Whether AVB interface @p avb_interface was asked for a ptp4l client, has none attached, and is up.
+    /// Each interface's gPTP source onto @p reactor: in a ptp4l build its management client, where
+    /// follow_ptp4l_grandmaster() asked for one; nothing in a told build.
+    void attach_gptp_source(net::MessageReactor& reactor);
+    /// attach_gptp_source() for AVB interface @p avb_interface.
+    void attach_gptp_source_on(uint16_t avb_interface, net::MessageReactor& reactor);
+    /// Stop the gPTP sources telling this host anything; the reactor drops them.
+    void detach_gptp_source() noexcept;
+    /// AVB interface @p avb_interface's net handlers, for tell_gptp(), with the stack's grandmaster put
+    /// in force in place of the Announces' the first time; nullptr for an interface with none.
+    [[nodiscard]] auto told_handlers(uint16_t avb_interface) -> nanoavb::NanoAvbNetHandlers*;
+    /// Whether AVB interface @p avb_interface was asked for a ptp4l client, has none attached, and is
+    /// up. A ptp4l build's.
     [[nodiscard]] auto wants_ptp4l_port(uint16_t avb_interface) const -> bool;
-    /// Stop the ptp4l clients telling this host anything; the reactor drops them.
-    void detach_ptp4l() noexcept;
     /// Take the link @p now of AVB interface @p avb_interface, and notify GET_AVB_INFO when controllers
     /// are owed it (link_change_is_notified).
-    void follow_link(uint16_t avb_interface, Ptp4lLink const& now);
+    void follow_link(uint16_t avb_interface, GptpLink const& now);
     /// The link GET_AVB_INFO reports for AVB interface @p i: its ptp4l's, the delay an owner told before it.
-    [[nodiscard]] auto reported_link(uint16_t i) const noexcept -> Ptp4lLink;
+    [[nodiscard]] auto reported_link(uint16_t i) const noexcept -> GptpLink;
     /// Take what AVB interface @p avb_interface's ptp4l says of its own PTP instance; a change of it
     /// goes into the AVB_INTERFACE descriptors (apply_interface_runtime).
-    void follow_instance(uint16_t avb_interface, std::optional<Ptp4lInstance> const& now);
+    void follow_instance(uint16_t avb_interface, std::optional<GptpInstance> const& now);
     void apply_interface_runtime();
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
 
@@ -588,18 +614,18 @@ class AvbEntityHost
     net::MessageReactor* reactor_{nullptr};  ///< set while the control plane is up
     std::optional<AvbInfoMirror::Config> mirror_config_{};
     AvbInfoMirrorPort* mirror_{nullptr};  ///< owned by the reactor once attached
-    /// Each AVB interface's ptp4l client (follow_ptp4l_grandmaster).
-    struct Ptp4lClient
+    /// Each AVB interface's gPTP facts, as its source last told them.
+    struct GptpFacts
     {
-        std::optional<ptpclient::PtpManagementConfig> config{};
-        Ptp4lGrandmasterPort* port{nullptr};                                                 ///< owned by the reactor once attached
-        ptpclient::PtpManagementStatus status{ptpclient::PtpManagementStatus::unreachable};  ///< the last logged
-        std::error_code error{};                                                             ///< the last logged
-        Ptp4lLink link{};                         ///< its port's link as ptp4l last told it (GET_AVB_INFO answers with it)
-        Ptp4lLink told{};                         ///< the link the controllers last heard in a notification
-        std::optional<Ptp4lInstance> instance{};  ///< its own PTP instance as ptp4l last told it
+        GptpLink link{};                         ///< its port's link (GET_AVB_INFO answers with it)
+        GptpLink told{};                         ///< the link the controllers last heard in a notification
+        std::optional<GptpInstance> instance{};  ///< its own PTP instance
+        bool told_by_stack{false};               ///< tell_gptp() has put its grandmaster in force
     };
-    std::array<Ptp4lClient, nanoavb::MAX_AVB_INTERFACES> ptp4l_{};
+    std::array<GptpFacts, nanoavb::MAX_AVB_INTERFACES> gptp_{};
+    /// Each AVB interface's gPTP source: a ptp4l client in a ptp4l build (follow_ptp4l_grandmaster),
+    /// nothing in a told build (avb_entity_gptp_source*.hpp).
+    std::array<GptpSourceClient, nanoavb::MAX_AVB_INTERFACES> sources_{};
     /// Mirrored state per AVB_INTERFACE index (see mirror_avb_info_from).
     struct MirroredInterface
     {

@@ -29,6 +29,18 @@ void describe(nanoavb::FollowedGrandmaster& followed, ptpclient::ParentDataSet c
     followed.clock_quality.offset_scaled_log_variance = parent.grandmaster_offset_scaled_log_variance;
 }
 
+/// ptp4l's message intervals as the gPTP facts carry them.
+[[nodiscard]] auto gptp_intervals(std::optional<ptpclient::PortIntervals> const& port) noexcept -> std::optional<GptpPortIntervals>
+{
+    if (!port.has_value()) {
+        return std::nullopt;
+    }
+    return GptpPortIntervals{
+        .log_sync_interval = port->log_sync_interval,
+        .log_announce_interval = port->log_announce_interval,
+        .log_min_pdelay_req_interval = port->log_min_pdelay_req_interval};
+}
+
 }  // namespace
 
 auto ptp4l_has_grandmaster(PtpManagementState const& state) noexcept -> bool
@@ -83,40 +95,7 @@ auto followed_instance(PtpManagementState const& state) noexcept -> std::optiona
         .offset_scaled_log_variance = own.offset_scaled_log_variance,
         .priority2 = own.priority2,
         .domain_number = own.domain_number,
-        .intervals = state.port_intervals};
-}
-
-auto interface_runtime_with(nanoavb::AvbInterfaceRuntime const& nic, std::optional<Ptp4lInstance> const& instance) noexcept
-    -> nanoavb::AvbInterfaceRuntime
-{
-    if (!instance.has_value()) {
-        return nic;
-    }
-    auto const intervals = instance->intervals.value_or(GPTP_DEFAULT_INTERVALS);
-    return nanoavb::AvbInterfaceRuntime{
-        .identity_valid = true,
-        .mac_address = nic.mac_address,
-        .clock_identity = instance->clock_identity,
-        .port_number = instance->port_number,
-        .gptp_valid = true,
-        .priority1 = instance->priority1,
-        .clock_class = instance->clock_class,
-        .offset_scaled_log_variance = instance->offset_scaled_log_variance,
-        .clock_accuracy = instance->clock_accuracy,
-        .priority2 = instance->priority2,
-        .domain_number = instance->domain_number,
-        .log_sync_interval = intervals.log_sync_interval,
-        .log_announce_interval = intervals.log_announce_interval,
-        .log_pdelay_interval = intervals.log_min_pdelay_req_interval};
-}
-
-auto link_change_is_notified(Ptp4lLink const& told, Ptp4lLink const& now) noexcept -> bool
-{
-    if (told.as_capable != now.as_capable || told.propagation_delay_ns.has_value() != now.propagation_delay_ns.has_value()) {
-        return true;
-    }
-    int64_t const moved = int64_t{now.propagation_delay_ns.value_or(0)} - int64_t{told.propagation_delay_ns.value_or(0)};
-    return moved >= int64_t{LINK_DELAY_NOTIFY_NS} || moved <= -int64_t{LINK_DELAY_NOTIFY_NS};
+        .intervals = gptp_intervals(state.port_intervals)};
 }
 
 Ptp4lGrandmasterPort::Ptp4lGrandmasterPort(Target target) noexcept

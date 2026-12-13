@@ -30,6 +30,14 @@ install(
     ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/nanoavb/nanoavb_capacity_config.hpp
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/statusbar/nanoavb
   COMPONENT devel)
+# The headers avb's platform choices pick (cmake/avb_platform_choices.cmake).
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/avb_platform_choices.cmake)
+statusbar_avb_platform_headers(${STATUSBAR_GENERATED_INCLUDE_DIR})
+install(
+  FILES
+    ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/avb_entity/avb_entity_gptp_source_chosen.hpp
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/statusbar/avb_entity
+  COMPONENT devel)
 
 # Package INTERFACE library, include path and the global accumulation properties
 # (statusbar_package_module_init in cmake/module.cmake).
