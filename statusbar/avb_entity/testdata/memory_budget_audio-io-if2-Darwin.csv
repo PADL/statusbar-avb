@@ -2,7 +2,7 @@
 # build: entity=audio-io platform=Darwin interfaces=2 streams=34 pointer=8 library=libc++
 audio entity/configuration,1152
 audio entity/tone set/audio buffer,448
-audio entity/tone set/oscillator banks,384
+audio entity/tone set/oscillator banks,576
 audio entity/tone set/(other members and padding),256
 audio entity/descriptor handler/control states,512
 audio entity/descriptor handler/control values,128

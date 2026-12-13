@@ -23,9 +23,13 @@
 /// unmuted. The code is a menu and the model the selection: a tone whose model has no such control, or one
 /// of another value type or unit, plays as the entity was configured, and is never muted.
 ///
-/// The tones are made eight at a time. ToneFrame, two vectors of four floats, is the oscillator's sample
-/// type, and so the type of its coefficient and of its state: one multiply and one subtract of that type
-/// make the next sample of all eight tones (ToneBank).
+/// The tones are made eight at a time (ToneBank). The oscillator runs in double precision: its coefficient
+/// and its state are ToneFrame64, eight doubles, and one multiply and one subtract of that type make the
+/// next sample of all eight tones as unit sines. A float coefficient would put a tone off its frequency for
+/// as long as it plays, by up to 0.35 Hz at 20 Hz and 0.007 Hz at 1 kHz at 96 kHz, and float state lets
+/// its level wander; in double both are far below anything a 24-bit sample can show. Each sample is then
+/// made single precision, a ToneFrame of two vectors of four floats, and only then given each tone's level,
+/// its gain and its mute, in float.
 ///
 /// Two threads meet here. A SET_CONTROL is handled on the reactor thread and writes ToneTargets; the media
 /// thread reads the targets once for each packet and aims its ToneBank at them. The oscillator is the
@@ -205,6 +209,21 @@ class ToneTargets
 /// one operation on a ToneFrame is two operations of the CPU.
 using ToneFrame = dsp::SIMDVec<dsp::simd_float32x4, 2>;
 
+/// The oscillator's sample, coefficient and state: eight doubles, four vectors of two. A 128-bit register
+/// holds each two, so one operation on a ToneFrame64 is four operations of the CPU, or eight on a processor
+/// without vectors of doubles.
+using ToneFrame64 = dsp::SIMDVec<dsp::simd_float64x2, 4>;
+
+/// @p frame in single precision, tone by tone.
+[[nodiscard]] inline auto tone_frame_of(ToneFrame64 const& frame) noexcept -> ToneFrame
+{
+    ToneFrame out{};
+    for (size_t tone = 0; tone < dsp::simd_flattened_size<ToneFrame>::value; ++tone) {
+        dsp::set_flattened_item(out, static_cast<float>(dsp::get_flattened_item(frame, tone)), tone);
+    }
+    return out;
+}
+
 /// The first out.size() tones of @p frame into @p out, tone 0 first: one frame of interleaved audio.
 inline void store_tone_frame(ToneFrame const& frame, std::span<float> const out) noexcept
 {
@@ -215,11 +234,13 @@ inline void store_tone_frame(ToneFrame const& frame, std::span<float> const out)
 }
 
 /// Eight sine tones made together by one oscillator whose sample, coefficient and state are each a
-/// ToneFrame. Each tone has its own frequency, level and starting phase. Media thread.
+/// ToneFrame64, in double precision. Each tone has its own frequency, level and starting phase; its level
+/// is applied in single precision, after the sample is made single precision. Media thread.
 class ToneBank
 {
   public:
     static constexpr size_t TONES = dsp::simd_flattened_size<ToneFrame>::value;
+    static_assert(dsp::simd_flattened_size<ToneFrame64>::value == TONES, "one double for each tone");
 
     /// Tone @p tone from its next sample: @p hz at @p amplitude (peak, 1 = full scale), beginning at
     /// @p phase radians, at a sample rate of 1 / @p sample_rate_recip. A tone never set is silent.
@@ -227,8 +248,7 @@ class ToneBank
     {
         sample_rate_recip_ = sample_rate_recip;
         phase_[tone] = phase;
-        amplitude_[tone] = amplitude;
-        oscillator_.coeffs_.set_amplitude(amplitude, tone);
+        set_level(tone, amplitude);
         seed(tone, hz);
     }
 
@@ -242,13 +262,15 @@ class ToneBank
             seed(tone, hz);
         }
         if (amplitude != amplitude_[tone]) {
-            amplitude_[tone] = amplitude;
-            oscillator_.coeffs_.set_amplitude(amplitude, tone);
+            set_level(tone, amplitude);
         }
     }
 
-    /// The next sample of all eight tones.
-    [[nodiscard]] auto operator()() noexcept -> ToneFrame { return oscillator_(silence_); }
+    /// The next sample of all eight tones as unit sines, in double precision: before their levels.
+    [[nodiscard]] auto unit() noexcept -> ToneFrame64 { return oscillator_(silence_); }
+
+    /// The next sample of all eight tones at their levels, in single precision.
+    [[nodiscard]] auto operator()() noexcept -> ToneFrame { return tone_frame_of(unit()) * level_; }
 
     /// The frequency tone @p tone runs at.
     [[nodiscard]] auto frequency_hz(size_t const tone) const noexcept -> float { return hz_[tone]; }
@@ -256,19 +278,29 @@ class ToneBank
     [[nodiscard]] auto amplitude(size_t const tone) const noexcept -> float { return amplitude_[tone]; }
 
   private:
-    /// Tone @p tone's oscillator begun again at @p hz and the tone's own phase.
+    /// Tone @p tone's oscillator begun again at @p hz and the tone's own phase, as a unit sine.
     void seed(size_t const tone, float const hz) noexcept
     {
         hz_[tone] = hz;
+        oscillator_.coeffs_.set_amplitude(1.0, tone);
         oscillator_.state_.set_frequency(
             dsp::FrequencyParameters<double>{
                 .sample_rate_recip = sample_rate_recip_, .frequency = static_cast<double>(hz), .phase_in_radians = phase_[tone]},
             tone);
     }
 
-    dsp::Oscillator<ToneFrame> oscillator_{};
+    /// Tone @p tone's level from its next sample.
+    void set_level(size_t const tone, float const amplitude) noexcept
+    {
+        amplitude_[tone] = amplitude;
+        dsp::set_flattened_item(level_, amplitude, tone);
+    }
+
+    dsp::Oscillator<ToneFrame64> oscillator_{};
     /// What the oscillator adds its tones to: nothing.
-    ToneFrame silence_{ToneFrame::zero()};
+    ToneFrame64 silence_{ToneFrame64::zero()};
+    /// Each tone's level, in single precision: the amplitude its gain and its mute leave it.
+    ToneFrame level_{ToneFrame::zero()};
     double sample_rate_recip_{0.0};
     std::array<double, TONES> phase_{};
     std::array<float, TONES> hz_{};

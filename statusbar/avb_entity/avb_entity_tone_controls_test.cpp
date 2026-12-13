@@ -9,6 +9,7 @@
 #include "statusbar/atdecc/atdecc_aem_units.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/dsp/dsp_constants.hpp"
 #include "statusbar/dsp/dsp_oscillator.hpp"
 #include "statusbar/dsp/dsp_vec.hpp"
 #include "statusbar/test/test.hpp"
@@ -134,6 +135,112 @@ auto octet_control(uint8_t const current, atdecc::aem::ControlUnits const unit) 
 }
 
 constexpr atdecc::aem::ControlUnits NO_UNIT{0, atdecc::aem::UNIT_CODE_UNITLESS};
+
+/// A quarter of the step of a 24-bit sample, full scale being 1: 2^-25.
+constexpr double QUARTER_OF_A_24_BIT_STEP = 1.0 / static_cast<double>(1U << 25U);
+
+/// Tone @p tone's phase at its start in the precision runs: each a part of a turn ahead of the last.
+auto start_phase(size_t const tone) -> double
+{
+    return 0.4 * static_cast<double>(tone);
+}
+
+/// The amplitude of a sine at @p w radians a sample whose two samples in a row are @p y then @p next: a
+/// sine of amplitude A keeps y * y + next * next - 2 cos(w) y next equal to (A sin w) squared.
+auto level_of(double const y, double const next, double const w) -> double
+{
+    return std::sqrt((next * next) + (y * y) - (2.0 * std::cos(w) * y * next)) / std::sin(w);
+}
+
+/// The phase of a sine at @p w radians a sample whose two samples in a row are @p y then @p next: that of
+/// @p next.
+auto phase_of(double const y, double const next, double const w) -> double
+{
+    return std::atan2(next * std::sin(w), (next * std::cos(w)) - y);
+}
+
+/// What a run of a bank's unit sines showed against exact sines.
+struct Precision
+{
+    /// The largest difference of a sample from the exact sine's.
+    double sample_error{0.0};
+    /// The largest change of a tone's level from the start to the end.
+    double level_change{0.0};
+    /// The largest difference of a tone's frequency from its own, in hertz, from its phase at the end.
+    double frequency_error_hz{0.0};
+};
+
+/// Eight tones of one frequency, each from its own phase, at a sample rate, held sample by sample against
+/// the exact sine computed in double precision: tone t's sample n is sin((n + 1) w + its phase).
+class PrecisionRun
+{
+  public:
+    PrecisionRun(double const rate, float const hz)
+        : w_{dsp::constants::two_pi<double>() * static_cast<double>(hz) * (1.0 / rate)}
+    {
+        for (size_t tone = 0; tone < ToneBank::TONES; ++tone) {
+            bank_.set(tone, 1.0 / rate, hz, 1.0F, start_phase(tone));
+        }
+    }
+
+    /// The next sample of every tone, held against the exact sine.
+    void take()
+    {
+        auto const frame = bank_.unit();
+        for (size_t tone = 0; tone < ToneBank::TONES; ++tone) {
+            take(tone, dsp::get_flattened_item(frame, tone));
+        }
+        ++n_;
+    }
+
+    /// What the run showed, @p seconds of samples after its start.
+    [[nodiscard]] auto result(double const seconds) const -> Precision
+    {
+        Precision shown{.sample_error = sample_error_};
+        for (size_t tone = 0; tone < ToneBank::TONES; ++tone) {
+            double const level = level_of(before_.at(tone), last_.at(tone), w_);
+            shown.level_change = std::max(shown.level_change, std::abs(level - start_level_.at(tone)));
+            double const hz = std::abs(phase_error(tone)) / (dsp::constants::two_pi<double>() * seconds);
+            shown.frequency_error_hz = std::max(shown.frequency_error_hz, hz);
+        }
+        return shown;
+    }
+
+  private:
+    void take(size_t const tone, double const y)
+    {
+        double const exact = std::sin((static_cast<double>(n_ + 1) * w_) + start_phase(tone));
+        sample_error_ = std::max(sample_error_, std::abs(y - exact));
+        start_level_.at(tone) = n_ == 1 ? level_of(last_.at(tone), y, w_) : start_level_.at(tone);
+        before_.at(tone) = last_.at(tone);
+        last_.at(tone) = y;
+    }
+
+    /// How far tone @p tone's phase at its last sample is from the exact sine's, in radians.
+    [[nodiscard]] auto phase_error(size_t const tone) const -> double
+    {
+        double const exact = (static_cast<double>(n_) * w_) + start_phase(tone);
+        return std::remainder(phase_of(before_.at(tone), last_.at(tone), w_) - exact, dsp::constants::two_pi<double>());
+    }
+
+    ToneBank bank_{};
+    double w_;
+    size_t n_{0};
+    double sample_error_{0.0};
+    std::array<double, ToneBank::TONES> start_level_{};
+    std::array<double, ToneBank::TONES> before_{};
+    std::array<double, ToneBank::TONES> last_{};
+};
+
+/// Ten seconds of eight tones of @p hz at @p rate, held against the exact sine.
+auto precision_over_ten_seconds(double const rate, float const hz) -> Precision
+{
+    PrecisionRun run{rate, hz};
+    for (size_t n = 0; n < static_cast<size_t>(10.0 * rate); ++n) {
+        run.take();
+    }
+    return run.result(10.0);
+}
 
 }  // namespace
 
@@ -281,14 +388,61 @@ TEST(tone_controls, the_targets_keep_each_tones_frequency_and_amplitude_apart)
     }
 }
 
-// The tone generator's sample is two vectors of four floats, and its coefficient and state are of that type.
+// The tones' sample is two vectors of four floats. Their oscillator's sample, coefficient and state are
+// eight doubles, which the bank gives before their levels.
 static_assert(sizeof(ToneFrame) == 8 * sizeof(float));
 static_assert(dsp::simd_size<ToneFrame>::value == 2);
 static_assert(dsp::simd_flattened_size<ToneFrame>::value == 8);
-static_assert(std::is_same_v<dsp::Oscillator<ToneFrame>::value_type, ToneFrame>);
-static_assert(std::is_same_v<decltype(dsp::Oscillator<ToneFrame>::Coeffs::amplitude_), ToneFrame>);
-static_assert(std::is_same_v<decltype(dsp::Oscillator<ToneFrame>::State::z1_), ToneFrame>);
+static_assert(sizeof(ToneFrame64) == 8 * sizeof(double));
+static_assert(dsp::simd_flattened_size<ToneFrame64>::value == 8);
+static_assert(std::is_same_v<decltype(dsp::Oscillator<ToneFrame64>::State::z1_), ToneFrame64>);
+static_assert(std::is_same_v<decltype(std::declval<ToneBank&>().unit()), ToneFrame64>);
 static_assert(std::is_same_v<decltype(std::declval<ToneBank&>()()), ToneFrame>);
+
+TEST(tone_controls, a_frame_of_doubles_is_made_single_precision_tone_by_tone)
+{
+    ToneFrame64 frame{};
+    for (size_t tone = 0; tone < ToneBank::TONES; ++tone) {
+        dsp::set_flattened_item(frame, 0.1 * static_cast<double>(tone + 1), tone);
+    }
+    auto const single = tone_frame_of(frame);
+    for (size_t tone = 0; tone < ToneBank::TONES; ++tone) {
+        EXPECT_EQ(dsp::get_flattened_item(single, tone), static_cast<float>(0.1 * static_cast<double>(tone + 1)));
+    }
+}
+
+// In double precision a 20 Hz tone keeps its frequency to well under a millionth of a hertz; a float
+// coefficient would put it as much as 0.35 Hz off at 96 kHz. Ten seconds of every tone stay on the exact
+// sine to a quarter of a 24-bit sample's step: what is left is the double coefficient's own rounding,
+// which moves a 20 Hz tone by under a billionth of a hertz.
+TEST(tone_controls, the_oscillator_holds_each_tone_to_the_exact_sine_in_double_precision)
+{
+    for (double const rate : {48'000.0, 96'000.0}) {
+        for (float const hz : {20.0F, 1000.0F, 20'000.0F}) {
+            auto const shown = precision_over_ten_seconds(rate, hz);
+            EXPECT_TRUE(shown.sample_error < QUARTER_OF_A_24_BIT_STEP);
+            EXPECT_TRUE(shown.frequency_error_hz < 1e-6);
+            EXPECT_TRUE(shown.level_change < 1e-9);
+        }
+    }
+}
+
+TEST(tone_controls, a_sample_is_made_single_precision_and_then_given_its_tones_level)
+{
+    auto bank = eight_tones();
+    auto alike = eight_tones();
+    bank.aim(3, bank.frequency_hz(3), 0.0F);  // muted: its level is nothing
+    alike.aim(3, alike.frequency_hz(3), 0.0F);
+    for (int i = 0; i < 1000; ++i) {
+        auto const heard = bank();
+        auto const unit = alike.unit();
+        for (size_t tone = 0; tone < ToneBank::TONES; ++tone) {
+            auto const single = static_cast<float>(dsp::get_flattened_item(unit, tone));
+            EXPECT_EQ(dsp::get_flattened_item(heard, tone), single * bank.amplitude(tone));
+        }
+    }
+    EXPECT_EQ(bank.amplitude(3), 0.0F);
+}
 
 TEST(tone_controls, a_frame_is_stored_tone_0_first_and_as_many_tones_as_there_is_room_for)
 {

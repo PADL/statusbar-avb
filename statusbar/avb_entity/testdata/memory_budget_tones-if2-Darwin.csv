@@ -2,7 +2,7 @@
 # build: entity=tones platform=Darwin interfaces=2 streams=34 pointer=8 library=libc++
 tones entity/configuration,1152
 tones entity/tone set/audio buffer,448
-tones entity/tone set/oscillator banks,384
+tones entity/tone set/oscillator banks,576
 tones entity/tone set/(other members and padding),256
 tones entity/descriptor handler/control states,512
 tones entity/descriptor handler/control values,128
