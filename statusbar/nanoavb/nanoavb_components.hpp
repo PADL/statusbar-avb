@@ -85,10 +85,10 @@ class MaapNetHandler : public net::Pollable
     MaapNetHandler(std::string_view interface_name, std::unique_ptr<avtp::MaapHandler> handler)
         : handler_{std::move(handler)}
     {
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and the owner reads it before the handler goes to
-        // the reactor: a set-up whose socket did not open fails.
-        (void)context_.open(interface_name, ETHERTYPE_AVTP, &MAAP_MULTICAST_MAC);
+        // A constructor has nobody to hand the result to: it is kept, with the
+        // error that says why, for open_status(). The owner reads that before the
+        // handler goes to the reactor: a set-up whose socket did not open fails.
+        opened_ = context_.open(interface_name, ETHERTYPE_AVTP, &MAAP_MULTICAST_MAC);
         // MAAP only: not woken by every AVB stream frame on the segment.
         static constexpr std::array<uint8_t, 1> maap_subtype{avtp::AvtpSubtype::maap};
         // A filter the kernel refuses costs wake-ups only: the handler reads MAAP PDUs alone.
@@ -198,10 +198,10 @@ class AtdeccNetHandler : public net::Pollable
         , acmp_listener_{acmp_listener}
         , aem_handler_{aem_handler}
     {
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and NanoAvbNetHandlers::add_to_reactor() reads it:
-        // a handler that did not open stays off the reactor and is warned of.
-        (void)context_.open(interface_name, ETHERTYPE_AVTP, &atdecc::ATDECC_MULTICAST_MAC);
+        // A constructor has nobody to hand the result to: it is kept, with the
+        // error that says why, for open_status(). NanoAvbNetHandlers::add_to_reactor()
+        // reads that: a handler that did not open stays off the reactor and is warned of.
+        opened_ = context_.open(interface_name, ETHERTYPE_AVTP, &atdecc::ATDECC_MULTICAST_MAC);
         // ADP, AECP and ACMP only (dispatch_frame): not woken by every AVB
         // stream frame on the segment.
         static constexpr std::array<uint8_t, 3> atdecc_subtypes{
@@ -364,6 +364,8 @@ class AtdeccNetHandler : public net::Pollable
 
     TappableRawnetContext context_{};
     AtdeccLocalPort* local_port_{nullptr};
+    /// What the constructor's open of context_ returned (open_status).
+    Status opened_{};
     NanoAvbAdpAdvertiser& adp_advertiser_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     NanoAvbAcmpTalker& acmp_talker_;        // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     NanoAvbAcmpListener& acmp_listener_;    // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
@@ -1142,10 +1144,11 @@ class NanoAvbNetHandlers
     AtdeccLocalPort::Config local_port_config_{};
     AtdeccLocalPort* local_ptr_{nullptr};
     std::error_code local_port_error_{};
-    bool mvrp_valid_{false};
-    bool msrp_valid_{false};
-    bool atdecc_valid_{false};
-    bool gptp_valid_{false};
+    /// Each handler's open_status() as add_to_reactor() found it; not_connected before that.
+    Status mvrp_open_{failure(std::make_error_code(std::errc::not_connected))};
+    Status msrp_open_{failure(std::make_error_code(std::errc::not_connected))};
+    Status atdecc_open_{failure(std::make_error_code(std::errc::not_connected))};
+    Status gptp_open_{failure(std::make_error_code(std::errc::not_connected))};
     bool announce_tap_{true};
 };
 
