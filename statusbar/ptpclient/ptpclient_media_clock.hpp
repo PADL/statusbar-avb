@@ -158,6 +158,14 @@ class MediaClockGenerator
     }
 
     [[nodiscard]] std::uint64_t samples_emitted() const noexcept { return n_; }
+
+    // The gPTP time at which the media clock has run @p samples samples past
+    // the last packet: the time sample samples_emitted() + samples is
+    // presented, less the presentation offset. advance() told this time
+    // emits exactly @p samples, so a caller that runs each packet at the time
+    // this gives sends packets of one size on the media clock's own grid,
+    // which follows r, rather than on a grid of gPTP time. Anchored only.
+    [[nodiscard]] std::uint64_t due_ns(std::uint32_t samples) const { return timestamp_for(n_ + samples) - offset_ns_; }
     [[nodiscard]] bool anchored() const noexcept { return anchored_; }
     [[nodiscard]] double ns_per_sample() const noexcept { return slope_; }
     [[nodiscard]] double ratio() const noexcept { return r_; }

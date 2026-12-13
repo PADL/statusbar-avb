@@ -106,6 +106,32 @@ TEST(media_clock_generator, gps_rate_pacing_and_offset)
 
 // At a fixed anchor, timestamp_for() is exactly linear in the sample index
 // (the per-sample step is the GPS-pinned slope, +/- 1 ns rounding).
+// Packets run at the times due_ns() gives carry 12 samples each, whatever r is, and those times step
+// by 12 samples of the media clock: 125 us of gPTP time at r = 1, more or less as r differs. Run
+// on a 125 us grid of gPTP time instead, the same clock at r = 1.001 sends a packet of 11 now and
+// then to keep up.
+TEST(media_clock_generator, packets_run_when_due_carry_one_packets_samples_on_the_media_clocks_grid)
+{
+    for (double const r : {1.0, 1.001, 0.999}) {
+        MediaClockGenerator mc{};
+        (void)mc.advance(1'000'000'000ULL, r, 12);
+        for (int k = 0; k < 2000; ++k) {
+            std::uint64_t const due = mc.due_ns(12);
+            std::uint64_t const before = mc.samples_emitted() == 0 ? 0 : mc.timestamp_for(mc.samples_emitted());
+            EXPECT_EQ(mc.advance(due, r, 12).samples, 12U);
+            auto const step = static_cast<double>(mc.timestamp_for(mc.samples_emitted()) - before);
+            EXPECT_TRUE(std::abs(step - (12.0 * 1e9 / 96000.0 * r)) < 2.0);
+        }
+    }
+    MediaClockGenerator gptp_grid{};
+    (void)gptp_grid.advance(1'000'000'000ULL, 1.001, 12);
+    bool short_packet = false;
+    for (std::uint64_t k = 1; k <= 2000; ++k) {
+        short_packet = short_packet || gptp_grid.advance(1'000'000'000ULL + (k * 125'000ULL), 1.001, 12).samples == 11U;
+    }
+    EXPECT_TRUE(short_packet);
+}
+
 TEST(media_clock_generator, timestamp_is_linear_in_index)
 {
     constexpr double r = 1.000045;

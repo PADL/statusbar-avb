@@ -119,6 +119,30 @@ TEST(tones_entity, a_made_entity_takes_no_more_room)
     EXPECT_EQ(resource.most(), made);
 }
 
+// The first packet anchors the media clock and goes at once, a packet ahead of its samples' time, so
+// the second is due two packets later; each after it is due one packet's samples later on the media
+// clock: 125 us at r = 1, the media clock being gPTP time until a CRF input is selected.
+TEST(tones_entity, the_next_packet_is_due_one_packets_samples_later_on_the_media_clock)
+{
+    auto entity = AvbEntityTones::create(config());
+    EXPECT_TRUE(entity.has_value());
+    if (!entity.has_value()) {
+        return;
+    }
+    auto& tones = **entity;
+    EXPECT_FALSE(tones.next_packet_due().has_value());
+    auto time = sm::TimePoint{std::chrono::seconds{1}};
+    for (int k = 0; k < 100; ++k) {
+        tones.process_audio(time, realtime::MonotonicRawClock::time_point{time.time_since_epoch()});
+        auto const due = tones.next_packet_due();
+        EXPECT_TRUE(due.has_value());
+        auto const step = (due.value_or(time) - time).count();
+        int64_t const packets = k == 0 ? 2 : 1;
+        EXPECT_TRUE(step >= (packets * 125'000) - 1 && step <= (packets * 125'000) + 1);
+        time = due.value_or(time);
+    }
+}
+
 // A CRF cadence no stream can have is refused before the model is read, as the audio entity refuses it.
 TEST(tones_entity, a_crf_cadence_no_stream_can_have_is_refused)
 {

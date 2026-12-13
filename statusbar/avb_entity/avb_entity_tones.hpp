@@ -81,6 +81,12 @@ class AvbEntityTones
     /// each to every talker stream that is due. @p raw_now is the same wake on CLOCK_MONOTONIC_RAW (the
     /// transmit gate's clock), so the wake reads no clock. Media thread.
     void process_audio(TimePoint time, realtime::MonotonicRawClock::time_point raw_now);
+    /// The gPTP time the next packet is due: when the media clock (gPTP time at r = 1, or the rate a
+    /// selected CRF input recovers) has run one packet's samples past the last packet. A device that
+    /// runs each packet at the time this gives, told that time, sends one packet's samples in each
+    /// on the media clock's grid. nullopt before the first packet: its wake anchors the media clock.
+    /// Media thread.
+    [[nodiscard]] auto next_packet_due() const -> std::optional<TimePoint>;
 
     [[nodiscard]] auto is_running() const noexcept -> bool { return kit_.host().is_running(); }
     [[nodiscard]] auto is_ready() const noexcept -> bool { return kit_.host().is_ready(); }

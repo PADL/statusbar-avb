@@ -103,6 +103,15 @@ void AvbEntityTones::process_packet(
     kit_.talker().flush_tx();
 }
 
+auto AvbEntityTones::next_packet_due() const -> std::optional<TimePoint>
+{
+    if (!media_clock_.anchored()) {
+        return std::nullopt;
+    }
+    auto const due_ns = media_clock_.due_ns(static_cast<uint32_t>(SAMPLES_PER_PACKET));
+    return TimePoint{std::chrono::nanoseconds{static_cast<int64_t>(due_ns)}};
+}
+
 auto AvbEntityTones::advance_media_clock(uint64_t const wake_ns) -> ptpclient::MediaClockGenerator::Emit
 {
     // The RX path reads the media time as gPTP now (its LATE and EARLY timestamps).
