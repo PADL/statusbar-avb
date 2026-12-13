@@ -111,7 +111,7 @@ AvbEntityKit::AvbEntityKit(
     , media_gptp_ns_{last_gptp_ns}
     , admitted_{admitted_talker_streams(RawTimePoint{})}  // a new gate has no stamp: any instant will do
 {
-    add_further_interfaces();
+    add_further_interfaces(memory_resource);
     adopt_saved_state(initial_clock_source, crf_clock_source_index);
     make_listener_streams(last_gptp_ns, audio_sink, memory_resource);
     configure_control_plane();
@@ -119,8 +119,10 @@ AvbEntityKit::AvbEntityKit(
     install_hooks();
 }
 
-void AvbEntityKit::add_further_interfaces()
+void AvbEntityKit::add_further_interfaces(std::pmr::memory_resource* const memory_resource)
 {
+    // What the components make for the profile and the further interfaces comes from the entity's room.
+    host_.components().set_memory_resource(memory_resource);
     for (auto const& further : config_.further_interfaces) {
         if (auto const added = host_.add_avb_interface(further.name); !added) {
             interfaces_error_ = added.error();

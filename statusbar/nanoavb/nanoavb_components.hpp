@@ -22,6 +22,7 @@
 #include "statusbar/nanoavb/nanoavb_entity_model.hpp"
 #include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/nanoavb/nanoavb_milan_acmp.hpp"
+#include "statusbar/nanoavb/nanoavb_model_table.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
@@ -36,6 +37,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <print>
 #include <span>
@@ -835,8 +837,8 @@ struct NanoAvbComponents
     MvrpHandler mvrp_handler;
     MsrpHandler<> msrp_handler;
     /// Milan v1.3 connection management, null until use_milan_acmp().
-    std::unique_ptr<NanoAvbMilanAcmpTalker> milan_acmp_talker;
-    std::unique_ptr<NanoAvbMilanAcmpListener> milan_acmp_listener;
+    ModelPtr<NanoAvbMilanAcmpTalker> milan_acmp_talker;
+    ModelPtr<NanoAvbMilanAcmpListener> milan_acmp_listener;
 
     void print_info() const;
 
@@ -925,6 +927,15 @@ struct NanoAvbComponents
     [[nodiscard]] auto mvrp(uint16_t avb_interface) const noexcept -> MvrpHandler const&;
     [[nodiscard]] auto msrp(uint16_t avb_interface) const noexcept -> MsrpHandler<> const&;
 
+    /// Where use_milan_acmp() and add_avb_interface() take the room of what they make (the Milan
+    /// ACMP talker and listener, a further interface's protocols): an entity's own resource, so
+    /// that what it holds comes from the room it was given. Call before either; null keeps the
+    /// default, new and delete.
+    void set_memory_resource(std::pmr::memory_resource* resource) noexcept
+    {
+        resource_ = resource != nullptr ? resource : std::pmr::new_delete_resource();
+    }
+
     /// Run Milan v1.3 connection management (section 5.5) in place of IEEE
     /// 1722.1-2021's. A start-up choice: call it before the stream outputs
     /// are configured and before the net handlers are created. The two
@@ -982,7 +993,9 @@ struct NanoAvbComponents
     DescriptorEntity entity_;
     AdpAdvertiserConfig adp_config_;
     /// The protocols of AVB interfaces 1.., made by add_avb_interface().
-    std::array<std::unique_ptr<InterfaceProtocols>, MAX_AVB_INTERFACES - 1> further_{};
+    std::array<ModelPtr<InterfaceProtocols>, MAX_AVB_INTERFACES - 1> further_{};
+    /// Where use_milan_acmp() and add_avb_interface() take their room (set_memory_resource()).
+    std::pmr::memory_resource* resource_{std::pmr::new_delete_resource()};
     size_t further_count_{0};
     /// @p further, the advertiser of an interface just added, advertises as interface 0's does:
     /// as Milan does when the entity is a Milan one, and naming the IDENTIFY control found.

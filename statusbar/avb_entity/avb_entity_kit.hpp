@@ -584,7 +584,7 @@ class AvbEntityKit
     /// The constructor's first step: the host runs on each of config.further_interfaces too, and each
     /// stream's ACMP goes by the interface its spec names (route_streams_by_interface). A failure is
     /// kept for start() to report (check_avb_interfaces).
-    void add_further_interfaces();
+    void add_further_interfaces(std::pmr::memory_resource* memory_resource);
     void route_streams_by_interface();
     /// Each interface's MSRP keeps a Talker Advertise record for every talker stream routed to it
     /// (MsrpHandler::keep_talker_records). route_streams_by_interface() calls it.

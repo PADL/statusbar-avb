@@ -260,10 +260,10 @@ void NanoAvbComponents::use_milan_acmp()
     if (acmp_is_milan()) {
         return;
     }
-    milan_acmp_talker =
-        std::make_unique<NanoAvbMilanAcmpTalker>(acmp_talker.entity_id(), AcmpTalkerCallbacks{}, acmp_talker.max_streams());
-    milan_acmp_listener =
-        std::make_unique<NanoAvbMilanAcmpListener>(acmp_listener.entity_id(), AcmpListenerCallbacks{}, acmp_listener.max_streams());
+    milan_acmp_talker = make_model_ptr<NanoAvbMilanAcmpTalker>(
+        resource_, acmp_talker.entity_id(), AcmpTalkerCallbacks{}, acmp_talker.max_streams());
+    milan_acmp_listener = make_model_ptr<NanoAvbMilanAcmpListener>(
+        resource_, acmp_listener.entity_id(), AcmpListenerCallbacks{}, acmp_listener.max_streams());
     // Milan v1.3 4.4.1: the VLANs of the settled sinks are declared by MVRP, each by the MVRP of
     // its sink's interface (8.3.5.2).
     milan_acmp_listener->set_sink_interface_of([this](uint16_t const stream) { return listener_stream_interface(stream); });
@@ -801,7 +801,7 @@ auto NanoAvbComponents::add_avb_interface() -> StatusValue<uint16_t>
         return failure(std::errc::result_out_of_range);
     }
     auto const index = static_cast<uint16_t>(avb_interface_count());
-    auto& added = further_.at(further_count_) = std::make_unique<InterfaceProtocols>(entity_, adp_config_, index);
+    auto& added = further_.at(further_count_) = make_model_ptr<InterfaceProtocols>(resource_, entity_, adp_config_, index);
     advertise_as_the_first_does(added->adp);
     ++further_count_;
     return success(index);
@@ -1293,14 +1293,12 @@ void NanoAvbComponents::map_protocols(MemoryMap& map, std::string_view const at)
 
 void NanoAvbComponents::map_further(MemoryMap& map, std::string_view const at) const
 {
-    // Made on the global heap, not from the entity's resource: the components are given none.
+    // Made from the resource set_memory_resource() gave: an entity's own.
     if (milan_acmp_talker != nullptr) {
-        map.block(
-            at, "Milan ACMP talker", sizeof(*milan_acmp_talker), MemoryKind::fixed, "the Milan profile's; on the global heap");
+        map.block(at, "Milan ACMP talker", sizeof(*milan_acmp_talker), MemoryKind::fixed, "the Milan profile's");
     }
     if (milan_acmp_listener != nullptr) {
-        map.block(
-            at, "Milan ACMP listener", sizeof(*milan_acmp_listener), MemoryKind::fixed, "the Milan profile's; on the global heap");
+        map.block(at, "Milan ACMP listener", sizeof(*milan_acmp_listener), MemoryKind::fixed, "the Milan profile's");
     }
     for (size_t i = 0; i < further_count_; ++i) {
         map.block(
@@ -1308,7 +1306,7 @@ void NanoAvbComponents::map_further(MemoryMap& map, std::string_view const at) c
             "AVB interface " + std::to_string(i + 1) + " protocols",
             sizeof(*further_.at(i)),
             MemoryKind::fixed,
-            "ADP, MVRP and MSRP of a further interface; on the global heap");
+            "ADP, MVRP and MSRP of a further interface");
     }
 }
 
