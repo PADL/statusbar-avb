@@ -52,15 +52,17 @@
 #include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_entity_handler.hpp"
+#include "statusbar/nanoavb/nanoavb_model_table.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
-#include "statusbar/srp/srp_capacity.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory_resource>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace statusbar::nanoavb {
 
@@ -108,9 +110,29 @@ using atdecc::aem::SignalSource;
 class DescriptorStorageHandler : public AemEntityHandler
 {
   public:
-    explicit DescriptorStorageHandler(DescriptorStorage storage) noexcept
-        : storage_{storage}
-    {}
+    /// Serve the descriptors of @p storage. The run-time tables (selections, current values,
+    /// formats, names) get their room now, from @p resource, for what the model declares: each
+    /// table is allocated here and nothing is allocated after. A change the model leaves no room
+    /// for is refused, as a full table of fixed size refused one.
+    explicit DescriptorStorageHandler(
+        DescriptorStorage storage, std::pmr::memory_resource* const resource = std::pmr::get_default_resource())
+        : selector_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_SIGNAL_SELECTOR), resource}
+        , clock_domain_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN), resource}
+        , avb_interface_runtime_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_AVB_INTERFACE), resource}
+        , control_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_CONTROL), resource}
+        , control_bytes_{resource}
+        , control_knowledge_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_CONTROL), resource}
+        , matrix_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_MATRIX), resource}
+        , matrix_bytes_{resource}
+        , mixer_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_MIXER), resource}
+        , stream_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_STREAM_INPUT) + storage.distinct_indexes(atdecc::aem::DESCRIPTOR_STREAM_OUTPUT), resource}
+        , sampling_rate_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_AUDIO_UNIT), resource}
+        , storage_{storage}
+        , object_names_{nameable_descriptors(storage), resource}
+    {
+        lay_out_control_values();
+        lay_out_matrix_values();
+    }
 
     /// Expose the backing blob so the dispatch can resolve descriptor symbols.
     [[nodiscard]] auto descriptor_storage() const noexcept -> DescriptorStorage const* override { return &storage_; }
@@ -355,9 +377,8 @@ class DescriptorStorageHandler : public AemEntityHandler
                 return;
             }
         }
-        if (avb_interface_runtime_.size() < MAX_AVB_INTERFACE_RUNTIME) {
-            avb_interface_runtime_.push_back({.descriptor_index = descriptor_index, .runtime = runtime});
-        }
+        // An interface the model has no AVB_INTERFACE for has no room: nothing would serve it.
+        (void)avb_interface_runtime_.try_push_back({.descriptor_index = descriptor_index, .runtime = runtime});
     }
 
     /// The runtime fields pushed in for AVB_INTERFACE @p descriptor_index, or
@@ -731,15 +752,12 @@ class DescriptorStorageHandler : public AemEntityHandler
         -> size_t
     {
         auto* const state = find_or_init_matrix_state(ref);
-        if (state == nullptr || column >= state->width || row >= state->height) {
+        if (state == nullptr || column >= state->width || row >= state->height || out.size() < state->elem_size) {
             return 0;
         }
         size_t const elem = state->elem_size;
         size_t const off = ((size_t{row} * state->width) + column) * elem;
-        if (out.size() < elem) {
-            return 0;
-        }
-        span_copy(out.first(elem), make_const_span(state->values, {.start = off, .length = elem}));
+        span_copy(out.first(elem), matrix_values(*state).subspan(off, elem));
         return elem;
     }
 
@@ -1026,8 +1044,6 @@ class DescriptorStorageHandler : public AemEntityHandler
         SignalSource source{};
     };
 
-    static constexpr size_t MAX_SELECTOR_STATES = 8;
-
     [[nodiscard]] auto find_selector_state(uint16_t const descriptor_index) const noexcept -> SelectorState const*
     {
         return find_state(selector_states_, by_index(descriptor_index));
@@ -1068,7 +1084,7 @@ class DescriptorStorageHandler : public AemEntityHandler
         return atdecc::AEM_STATUS_SUCCESS;
     }
 
-    statusbar::sg14::inplace_vector<SelectorState, MAX_SELECTOR_STATES> selector_states_;
+    ModelTable<SelectorState> selector_states_;
     statusbar::sg14::inplace_function<uint8_t(uint16_t, SignalSource const&), 64> on_signal_selector_changed_{};
 
     // CLOCK_SOURCE built-in machinery. DescriptorClockDomain wire offsets and
@@ -1079,7 +1095,6 @@ class DescriptorStorageHandler : public AemEntityHandler
     static constexpr size_t CLOCK_DOMAIN_SOURCES_COUNT_FIELD = offsetof(atdecc::aem::DescriptorClockDomain, clock_sources_count);
     static constexpr size_t CLOCK_SOURCE_VALUE_WIRE_SIZE =
         atdecc::aem::AemClockSourcePayload::LENGTH - offsetof(atdecc::aem::AemClockSourcePayload, clock_source_index);
-    static constexpr size_t MAX_CLOCK_DOMAIN_STATES = 4;
 
     /// The runtime clock-source selection for one CLOCK_DOMAIN descriptor.
     struct ClockDomainState
@@ -1155,7 +1170,7 @@ class DescriptorStorageHandler : public AemEntityHandler
     [[nodiscard]] auto set_control_values(uint16_t const descriptor_index) const noexcept -> std::span<uint8_t const>
     {
         auto const* const state = find_control_state(descriptor_index);
-        return state != nullptr ? std::span<uint8_t const>{state->value.data(), state->value.size()} : std::span<uint8_t const>{};
+        return state != nullptr ? held_values(*state) : std::span<uint8_t const>{};
     }
 
     /// The values saved before a restart back as the current values of CONTROL @p descriptor_index of
@@ -1247,8 +1262,8 @@ class DescriptorStorageHandler : public AemEntityHandler
     ///
     /// It is run-time state: the model, and the entity model ID made from it, are what they were.
     /// GET_CONTROL carries values alone, so a controller learns of the bit from the descriptor, and
-    /// no notification tells of its change. Whether the call changed what is served; false too when
-    /// more controls have been spoken of than MAX_KNOWN_CONTROL_STATES, and this one is new.
+    /// no notification tells of its change. Whether the call changed what is served; false too for a
+    /// new one when the table has no room left: it has room for each CONTROL the model declares.
     auto set_control_values_unknown(uint16_t const descriptor_index, bool const unknown) -> bool
     {
         auto* const said = find_state(control_knowledge_, by_index(descriptor_index));
@@ -1260,16 +1275,15 @@ class DescriptorStorageHandler : public AemEntityHandler
     }
 
   private:
-    statusbar::sg14::inplace_vector<ClockDomainState, MAX_CLOCK_DOMAIN_STATES> clock_domain_states_;
+    ModelTable<ClockDomainState> clock_domain_states_;
 
     // ---- AVB_INTERFACE runtime fields (see set_avb_interface_runtime) ------
-    static constexpr size_t MAX_AVB_INTERFACE_RUNTIME = 4;
     struct AvbInterfaceRuntimeState
     {
         uint16_t descriptor_index{0};
         AvbInterfaceRuntime runtime{};
     };
-    statusbar::sg14::inplace_vector<AvbInterfaceRuntimeState, MAX_AVB_INTERFACE_RUNTIME> avb_interface_runtime_;
+    ModelTable<AvbInterfaceRuntimeState> avb_interface_runtime_;
     statusbar::sg14::inplace_function<uint8_t(uint16_t, uint16_t), 64> on_clock_source_changed_{};
 
     // Generic CONTROL built-in machinery. DescriptorControl wire offsets
@@ -1278,29 +1292,68 @@ class DescriptorStorageHandler : public AemEntityHandler
     static constexpr size_t CONTROL_TYPE_FIELD = offsetof(atdecc::aem::DescriptorControl, control_type);
     static constexpr size_t CONTROL_VALUES_OFFSET_FIELD = offsetof(atdecc::aem::DescriptorControl, values_offset);
     static constexpr size_t CONTROL_NUMBER_OF_VALUES_FIELD = offsetof(atdecc::aem::DescriptorControl, number_of_values);
-    // Sized for a full DSP control surface (a GALAXY-816-scale proxy has
-    // 1021 CONTROLs; its widest ARRAY control carries 32 floats = 128
-    // value bytes). ~170 KB of state when every slot is used — fine for
-    // hosted entities; embedded models with a handful of controls only
-    // touch the slots they set.
+    // The most octets one control's current values take: a control whose value type does not fix
+    // the size (a string, a vendor's own) gets this much room, and no control gets more. The
+    // widest ARRAY control a proxy has carries 32 floats, 128 octets.
     static constexpr size_t MAX_CONTROL_VALUE_BYTES = 160;
-    static constexpr size_t MAX_CONTROL_STATES = 1024;
 
-    /// The stored current-values payload for one CONTROL descriptor.
+    /// The current values one CONTROL descriptor holds in RAM: room for them in control_bytes_, laid
+    /// out for the control when the handler was made (lay_out_control_values).
     struct ControlState
     {
         uint16_t descriptor_index{0};
-        statusbar::sg14::inplace_vector<uint8_t, MAX_CONTROL_VALUE_BYTES> value{};
+        uint32_t offset{0};  ///< where its room begins in control_bytes_
+        uint16_t room{0};    ///< the octets its values can take
+        uint16_t length{0};  ///< the octets it holds
+        bool held{false};    ///< whether a SET or a measurement gave it values
     };
 
+    /// The state of CONTROL @p descriptor_index while a SET or a measurement gave it values; nullptr
+    /// while it has the values its model authors.
     [[nodiscard]] auto find_control_state(uint16_t const descriptor_index) const noexcept -> ControlState const*
     {
-        return find_state(control_states_, by_index(descriptor_index));
+        auto const* const state = find_state(control_states_, by_index(descriptor_index));
+        return state != nullptr && state->held ? state : nullptr;
+    }
+
+    /// The values @p state holds.
+    [[nodiscard]] auto held_values(ControlState const& state) const noexcept -> std::span<uint8_t const>
+    {
+        return std::span<uint8_t const>{control_bytes_}.subspan(state.offset, state.length);
+    }
+
+    /// The room the values of the CONTROL descriptor @p desc can take: the size its value type and
+    /// number_of_values give, else MAX_CONTROL_VALUE_BYTES, and never more than that.
+    [[nodiscard]] static auto control_value_room(std::span<uint8_t const> const desc) noexcept -> uint16_t
+    {
+        if (desc.size() < atdecc::aem::DescriptorControl::LENGTH) {
+            return 0;
+        }
+        auto const room = std::min(expected_control_value_size(desc).value_or(MAX_CONTROL_VALUE_BYTES), MAX_CONTROL_VALUE_BYTES);
+        return static_cast<uint16_t>(room);
+    }
+
+    /// A state for each CONTROL the model declares, with the room its values need (the most of any
+    /// configuration that has the index), then the octets they all take, allocated once.
+    void lay_out_control_values()
+    {
+        storage_.for_each_descriptor(
+            atdecc::aem::DESCRIPTOR_CONTROL,
+            [this](uint16_t /*configuration*/, uint16_t const index, std::span<uint8_t const> const desc) {
+                auto* const state = find_or_push_state(control_states_, by_index(index), ControlState{.descriptor_index = index});
+                if (state != nullptr) {
+                    state->room = std::max(state->room, control_value_room(desc));
+                }
+            });
+        size_t total = 0;
+        for (auto& state : control_states_) {
+            state.offset = static_cast<uint32_t>(total);
+            total += state.room;
+        }
+        control_bytes_.resize(total);
     }
 
     /// What the entity has said of whether it knows a CONTROL's values (set_control_values_unknown).
-    /// Few controls are measured, so few are spoken of.
-    static constexpr size_t MAX_KNOWN_CONTROL_STATES = 64;
     struct ControlKnowledge
     {
         uint16_t descriptor_index{0};
@@ -1456,15 +1509,13 @@ class DescriptorStorageHandler : public AemEntityHandler
     /// Keep @p value as the current values of CONTROL @p descriptor_index.
     [[nodiscard]] auto store_control_value(uint16_t const descriptor_index, std::span<uint8_t const> value) -> uint8_t
     {
-        auto* const state = find_or_push_state(
-            control_states_, by_index(descriptor_index), ControlState{.descriptor_index = descriptor_index, .value = {}});
-        if (state == nullptr) {
+        auto* const state = find_state(control_states_, by_index(descriptor_index));
+        if (state == nullptr || value.size() > state->room) {
             return atdecc::AEM_STATUS_NO_RESOURCES;
         }
-        state->value.clear();
-        for (auto const b : value) {
-            state->value.push_back(b);
-        }
+        std::ranges::copy(value, control_bytes_.begin() + state->offset);
+        state->length = static_cast<uint16_t>(value.size());
+        state->held = true;
         return atdecc::AEM_STATUS_SUCCESS;
     }
 
@@ -1475,7 +1526,7 @@ class DescriptorStorageHandler : public AemEntityHandler
     [[nodiscard]] auto get_control(DescriptorRef ref, std::span<uint8_t> out) const -> size_t
     {
         if (auto const* state = find_control_state(ref.descriptor_index)) {
-            return copy_whole(std::span<uint8_t const>{state->value.data(), state->value.size()}, out);
+            return copy_whole(held_values(*state), out);
         }
         auto const blob = storage_.get_descriptor(ref.configuration_index, ref.descriptor_type, ref.descriptor_index);
         bool const whole = blob.has_value() && blob->size() >= atdecc::aem::DescriptorControl::LENGTH;
@@ -1525,8 +1576,8 @@ class DescriptorStorageHandler : public AemEntityHandler
         if (state == nullptr || !layout.has_value()) {
             return;
         }
-        if (state->value.size() == size_t{desc.number_of_values.get()} * layout->elem) {
-            overlay_current(desc, std::span<uint8_t const>{state->value.data(), state->value.size()}, *layout);
+        if (state->length == size_t{desc.number_of_values.get()} * layout->elem) {
+            overlay_current(desc, held_values(*state), *layout);
         }
     }
 
@@ -1549,8 +1600,9 @@ class DescriptorStorageHandler : public AemEntityHandler
         }
     }
 
-    statusbar::sg14::inplace_vector<ControlState, MAX_CONTROL_STATES> control_states_;
-    statusbar::sg14::inplace_vector<ControlKnowledge, MAX_KNOWN_CONTROL_STATES> control_knowledge_;
+    ModelTable<ControlState> control_states_;
+    std::pmr::vector<uint8_t> control_bytes_;  ///< every control's room for its values, laid out once
+    ModelTable<ControlKnowledge> control_knowledge_;
     statusbar::sg14::inplace_function<uint8_t(uint16_t, std::span<uint8_t const>), 64> on_control_changed_{};
 
     // MATRIX built-in machinery. DescriptorMatrix wire offsets and the
@@ -1577,7 +1629,6 @@ class DescriptorStorageHandler : public AemEntityHandler
     // 8-byte elements (a DSP routing matrix the size of a GALAXY 816's);
     // grids beyond this are rejected at state-init time, not truncated.
     static constexpr size_t MAX_MATRIX_VALUE_BYTES = 4096;
-    static constexpr size_t MAX_MATRIX_STATES = 4;
 
     /// The in-RAM value grid for one MATRIX descriptor (row-major).
     struct MatrixState
@@ -1586,8 +1637,51 @@ class DescriptorStorageHandler : public AemEntityHandler
         uint16_t width{0};
         uint16_t height{0};
         uint8_t elem_size{0};
-        std::array<uint8_t, MAX_MATRIX_VALUE_BYTES> values{};
+        uint32_t offset{0};  ///< where its grid begins in matrix_bytes_
+        uint32_t room{0};    ///< the octets its grid can take: 0 for a matrix whose grid is not kept
+        bool seeded{false};  ///< whether the grid holds its cells yet
     };
+
+    /// The grid @p state keeps, row-major.
+    [[nodiscard]] auto matrix_values(MatrixState const& state) noexcept -> std::span<uint8_t>
+    {
+        return std::span<uint8_t>{matrix_bytes_}.subspan(state.offset, state.room);
+    }
+
+    /// The octets the grid of the MATRIX descriptor @p desc takes, or 0 for one that is not kept:
+    /// a value type that is not linear, no cells, or more than MAX_MATRIX_VALUE_BYTES.
+    [[nodiscard]] static auto matrix_grid_room(std::span<uint8_t const> const desc) noexcept -> uint32_t
+    {
+        if (desc.size() < atdecc::aem::DescriptorMatrix::LENGTH) {
+            return 0;
+        }
+        auto const value_type = matrix_value_type(desc);
+        size_t const elem = atdecc::aem::control_value_element_size(value_type);
+        size_t const bytes = size_t{read_u16(desc, MATRIX_WIDTH_FIELD)} * read_u16(desc, MATRIX_HEIGHT_FIELD) * elem;
+        bool const kept = atdecc::aem::is_linear_value_type(value_type) && bytes <= MAX_MATRIX_VALUE_BYTES;
+        return kept ? static_cast<uint32_t>(bytes) : 0;
+    }
+
+    /// A state for each MATRIX the model declares, with the room its grid needs (the most of any
+    /// configuration that has the index), then the octets they all take, allocated once. The grids
+    /// are seeded when first used (find_or_init_matrix_state).
+    void lay_out_matrix_values()
+    {
+        storage_.for_each_descriptor(
+            atdecc::aem::DESCRIPTOR_MATRIX,
+            [this](uint16_t /*configuration*/, uint16_t const index, std::span<uint8_t const> const desc) {
+                auto* const state = find_or_push_state(matrix_states_, by_index(index), MatrixState{.descriptor_index = index});
+                if (state != nullptr) {
+                    state->room = std::max(state->room, matrix_grid_room(desc));
+                }
+            });
+        size_t total = 0;
+        for (auto& state : matrix_states_) {
+            state.offset = static_cast<uint32_t>(total);
+            total += state.room;
+        }
+        matrix_bytes_.resize(total);
+    }
 
     /// Find (or lazily create from the blob) the value grid for @p ref.
     /// Returns nullptr when the blob has no such MATRIX, its value type is
@@ -1595,37 +1689,54 @@ class DescriptorStorageHandler : public AemEntityHandler
     /// seed every cell from the authored linear entry's `current` field.
     [[nodiscard]] auto find_or_init_matrix_state(DescriptorRef ref) noexcept -> MatrixState*
     {
-        if (auto* const s = find_state(matrix_states_, by_index(ref.descriptor_index))) {
-            return s;
+        auto* const state = find_state(matrix_states_, by_index(ref.descriptor_index));
+        if (state == nullptr || state->seeded) {
+            return state;
         }
         auto const blob = storage_.get_descriptor(ref.configuration_index, ref.descriptor_type, ref.descriptor_index);
-        if (!blob.has_value() || blob->size() < atdecc::aem::DescriptorMatrix::LENGTH) {
+        if (!blob.has_value() || !has_room_for_grid(*state, *blob)) {
             return nullptr;
         }
-        auto const value_type =
-            static_cast<uint16_t>(read_u16(*blob, MATRIX_CONTROL_VALUE_TYPE_FIELD) & atdecc::aem::CONTROL_VALUE_TYPE_MASK);
-        auto const elem = atdecc::aem::control_value_element_size(value_type);
-        uint16_t const width = read_u16(*blob, MATRIX_WIDTH_FIELD);
-        uint16_t const height = read_u16(*blob, MATRIX_HEIGHT_FIELD);
-        size_t const cells = size_t{width} * height;
-        if (!atdecc::aem::is_linear_value_type(value_type) || elem == 0 || cells == 0 || cells * elem > MAX_MATRIX_VALUE_BYTES) {
-            return nullptr;
+        seed_matrix(*state, *blob);
+        return state;
+    }
+
+    /// Whether the grid of the MATRIX descriptor @p desc is one that is kept and @p state has room for it.
+    [[nodiscard]] static auto has_room_for_grid(MatrixState const& state, std::span<uint8_t const> const desc) noexcept -> bool
+    {
+        uint32_t const room = matrix_grid_room(desc);
+        return room != 0 && room <= state.room;
+    }
+
+    /// The value type of the MATRIX descriptor @p desc, without its r and u bits.
+    [[nodiscard]] static auto matrix_value_type(std::span<uint8_t const> const desc) noexcept -> uint16_t
+    {
+        return static_cast<uint16_t>(read_u16(desc, MATRIX_CONTROL_VALUE_TYPE_FIELD) & atdecc::aem::CONTROL_VALUE_TYPE_MASK);
+    }
+
+    /// Give @p state the dimensions of the MATRIX descriptor @p desc, a grid it has room for, and
+    /// seed every cell from the authored linear entry's `current` field.
+    void seed_matrix(MatrixState& state, std::span<uint8_t const> const desc) noexcept
+    {
+        size_t const elem = atdecc::aem::control_value_element_size(matrix_value_type(desc));
+        state.width = read_u16(desc, MATRIX_WIDTH_FIELD);
+        state.height = read_u16(desc, MATRIX_HEIGHT_FIELD);
+        state.elem_size = static_cast<uint8_t>(elem);
+        state.seeded = true;
+        seed_matrix_cells(matrix_values(state), desc, elem);
+    }
+
+    /// Every @p elem-octet cell of @p grid set to the authored linear entry's `current` field of
+    /// the MATRIX descriptor @p desc; left as it is when the descriptor ends before that field.
+    static void seed_matrix_cells(std::span<uint8_t> const grid, std::span<uint8_t const> const desc, size_t const elem) noexcept
+    {
+        size_t const current_offset = read_u16(desc, MATRIX_VALUES_OFFSET_FIELD) + atdecc::aem::linear_entry_current_offset(elem);
+        if (current_offset + elem > desc.size()) {
+            return;
         }
-        MatrixState state{
-            .descriptor_index = ref.descriptor_index,
-            .width = width,
-            .height = height,
-            .elem_size = static_cast<uint8_t>(elem),
-            .values = {}};
-        // Seed every cell from the authored linear entry's `current` field.
-        size_t const values_offset = read_u16(*blob, MATRIX_VALUES_OFFSET_FIELD);
-        size_t const current_offset = values_offset + atdecc::aem::linear_entry_current_offset(elem);
-        if (current_offset + elem <= blob->size()) {
-            for (size_t cell = 0; cell < cells; ++cell) {
-                span_copy(make_span(state.values, {.start = cell * elem, .length = elem}), blob->subspan(current_offset, elem));
-            }
+        for (size_t cell = 0; (cell + 1) * elem <= grid.size(); ++cell) {
+            span_copy(grid.subspan(cell * elem, elem), desc.subspan(current_offset, elem));
         }
-        return matrix_states_.try_push_back(state);
     }
 
     /// Enumerate the region's cell grid offsets in `direction` order,
@@ -1659,6 +1770,50 @@ class DescriptorStorageHandler : public AemEntityHandler
         }
     }
 
+    /// A SET_MATRIX or GET_MATRIX region header (Clause 7.4.33, 7.4.34), read.
+    struct RegionRequest
+    {
+        MatrixRegion region{};
+        uint16_t item_offset{0};
+        uint16_t direction{0};    ///< Table 7-146: 0 horizontal, 1 vertical
+        uint16_t value_count{0};  ///< 0 in a GET_MATRIX: the whole (remaining) region
+        bool rep{false};
+    };
+
+    /// The region header at the start of @p header, which holds MATRIX_REGION_HEADER_SIZE octets.
+    [[nodiscard]] static auto read_region_request(std::span<uint8_t const> const header) noexcept -> RegionRequest
+    {
+        uint16_t const rep_dir_count = read_u16(header, REGION_REP_DIR_COUNT_FIELD);
+        return RegionRequest{
+            .region =
+                {.column = read_u16(header, REGION_COLUMN_FIELD),
+                 .row = read_u16(header, REGION_ROW_FIELD),
+                 .width = read_u16(header, REGION_WIDTH_FIELD),
+                 .height = read_u16(header, REGION_HEIGHT_FIELD)},
+            .item_offset = read_u16(header, REGION_ITEM_OFFSET_FIELD),
+            .direction = static_cast<uint16_t>(
+                (rep_dir_count >> atdecc::aem::AemMatrixPayloadHeader::DIRECTION_SHIFT) &
+                atdecc::aem::AemMatrixPayloadHeader::DIRECTION_MASK),
+            .value_count = static_cast<uint16_t>(rep_dir_count & atdecc::aem::AemMatrixPayloadHeader::VALUE_COUNT_MASK),
+            .rep = (rep_dir_count & atdecc::aem::AemMatrixPayloadHeader::REP_FLAG) != 0};
+    }
+
+    /// Whether @p request's region is a non-empty one inside @p state's grid, its direction one
+    /// of the two, and its item_offset inside the region.
+    [[nodiscard]] static auto region_fits(MatrixState const& state, RegionRequest const& request) noexcept -> bool
+    {
+        auto const& r = request.region;
+        size_t const cells = size_t{r.width} * r.height;
+        return r.width != 0 && r.height != 0 && r.column + r.width <= state.width && r.row + r.height <= state.height &&
+            request.direction <= atdecc::aem::AemMatrixPayloadHeader::DIRECTION_VERTICAL && request.item_offset < cells;
+    }
+
+    /// The cells of @p request's region after its item_offset.
+    [[nodiscard]] static auto cells_left(RegionRequest const& request) noexcept -> size_t
+    {
+        return (size_t{request.region.width} * request.region.height) - request.item_offset;
+    }
+
     /// Apply a SET_MATRIX region write (Clause 7.4.33). @p value is the
     /// payload after the 4-byte descriptor header: the 12-byte region header
     /// followed by value_count matrix point values.
@@ -1671,51 +1826,52 @@ class DescriptorStorageHandler : public AemEntityHandler
         if (state == nullptr) {
             return atdecc::AEM_STATUS_NO_SUCH_DESCRIPTOR;
         }
-        MatrixRegion const region{
-            .column = read_u16(value, REGION_COLUMN_FIELD),
-            .row = read_u16(value, REGION_ROW_FIELD),
-            .width = read_u16(value, REGION_WIDTH_FIELD),
-            .height = read_u16(value, REGION_HEIGHT_FIELD)};
-        uint16_t const rep_dir_count = read_u16(value, REGION_REP_DIR_COUNT_FIELD);
-        uint16_t const item_offset = read_u16(value, REGION_ITEM_OFFSET_FIELD);
-        bool const rep = (rep_dir_count & atdecc::aem::AemMatrixPayloadHeader::REP_FLAG) != 0;
-        uint16_t const direction = static_cast<uint16_t>(
-            (rep_dir_count >> atdecc::aem::AemMatrixPayloadHeader::DIRECTION_SHIFT) &
-            atdecc::aem::AemMatrixPayloadHeader::DIRECTION_MASK);
-        uint16_t const value_count = static_cast<uint16_t>(rep_dir_count & atdecc::aem::AemMatrixPayloadHeader::VALUE_COUNT_MASK);
+        auto const request = read_region_request(value);
+        auto const status = matrix_write_refusal(ref, *state, request, value.subspan(MATRIX_REGION_HEADER_SIZE));
+        return status == atdecc::AEM_STATUS_SUCCESS ? write_region(*state, request, value.subspan(MATRIX_REGION_HEADER_SIZE))
+                                                    : status;
+    }
 
-        size_t const region_cells = size_t{region.width} * region.height;
-        size_t const elem = state->elem_size;
-        auto const values = value.subspan(MATRIX_REGION_HEADER_SIZE);
-        if (region.width == 0 || region.height == 0 || region.column + region.width > state->width ||
-            region.row + region.height > state->height || direction > atdecc::aem::AemMatrixPayloadHeader::DIRECTION_VERTICAL ||
-            value_count == 0 || item_offset >= region_cells || values.size() < size_t{value_count} * elem) {
+    /// Why the region write @p request with @p values cannot be made to @p state (SUCCESS when it
+    /// can): a region that does not fit, no values, fewer values than it names, or the change
+    /// callback's refusal. The callback is asked last, before the grid is changed.
+    [[nodiscard]] auto matrix_write_refusal(
+        DescriptorRef const ref, MatrixState const& state, RegionRequest const& request, std::span<uint8_t const> const values)
+        -> uint8_t
+    {
+        size_t const elem = state.elem_size;
+        if (!region_fits(state, request) || request.value_count == 0 || values.size() < size_t{request.value_count} * elem) {
             return atdecc::AEM_STATUS_BAD_ARGUMENTS;
         }
-
-        if (on_matrix_changed_) {
-            MatrixWrite const write{
-                .region = region,
-                .direction = direction,
-                .item_offset = item_offset,
-                .value_count = value_count,
-                .rep = rep,
-                .elem_size = static_cast<uint8_t>(elem),
-                .values = values.first(size_t{value_count} * elem)};
-            if (auto const status = on_matrix_changed_(ref.descriptor_index, write); status != atdecc::AEM_STATUS_SUCCESS) {
-                return status;
-            }
+        if (!on_matrix_changed_) {
+            return atdecc::AEM_STATUS_SUCCESS;
         }
+        MatrixWrite const write{
+            .region = request.region,
+            .direction = request.direction,
+            .item_offset = request.item_offset,
+            .value_count = request.value_count,
+            .rep = request.rep,
+            .elem_size = static_cast<uint8_t>(elem),
+            .values = values.first(size_t{request.value_count} * elem)};
+        return on_matrix_changed_(ref.descriptor_index, write);
+    }
 
-        size_t const writes = rep ? (region_cells - item_offset) : std::min<size_t>(value_count, region_cells - item_offset);
-        for_each_region_cell(*state, region, direction, item_offset, [&](size_t const n, size_t const cell_off) {
-            if (n >= writes) {
-                return false;
-            }
-            size_t const src = (n % value_count) * elem;
-            span_copy(make_span(state->values, {.start = cell_off, .length = elem}), values.subspan(src, elem));
-            return true;
-        });
+    /// Write @p values into @p state's grid over @p request's region, repeating them when it says.
+    auto write_region(MatrixState const& state, RegionRequest const& request, std::span<uint8_t const> const values) -> uint8_t
+    {
+        size_t const writes = request.rep ? cells_left(request) : std::min<size_t>(request.value_count, cells_left(request));
+        auto const grid = matrix_values(state);
+        for_each_region_cell(
+            state, request.region, request.direction, request.item_offset, [&](size_t const n, size_t const cell_off) {
+                if (n >= writes) {
+                    return false;
+                }
+                span_copy(
+                    grid.subspan(cell_off, state.elem_size),
+                    values.subspan((n % request.value_count) * state.elem_size, state.elem_size));
+                return true;
+            });
         return atdecc::AEM_STATUS_SUCCESS;
     }
 
@@ -1729,52 +1885,53 @@ class DescriptorStorageHandler : public AemEntityHandler
             return 0;
         }
         auto* const state = find_or_init_matrix_state(ref);
-        if (state == nullptr) {
-            return 0;
-        }
-        MatrixRegion const region{
-            .column = read_u16(request, REGION_COLUMN_FIELD),
-            .row = read_u16(request, REGION_ROW_FIELD),
-            .width = read_u16(request, REGION_WIDTH_FIELD),
-            .height = read_u16(request, REGION_HEIGHT_FIELD)};
-        uint16_t const rep_dir_count = read_u16(request, REGION_REP_DIR_COUNT_FIELD);
-        uint16_t const item_offset = read_u16(request, REGION_ITEM_OFFSET_FIELD);
-        uint16_t const direction = static_cast<uint16_t>(
-            (rep_dir_count >> atdecc::aem::AemMatrixPayloadHeader::DIRECTION_SHIFT) &
-            atdecc::aem::AemMatrixPayloadHeader::DIRECTION_MASK);
-        uint16_t const requested = static_cast<uint16_t>(rep_dir_count & atdecc::aem::AemMatrixPayloadHeader::VALUE_COUNT_MASK);
-
-        size_t const region_cells = size_t{region.width} * region.height;
-        size_t const elem = state->elem_size;
-        if (region.width == 0 || region.height == 0 || region.column + region.width > state->width ||
-            region.row + region.height > state->height || direction > atdecc::aem::AemMatrixPayloadHeader::DIRECTION_VERTICAL ||
-            item_offset >= region_cells) {
+        auto const asked = read_region_request(request);
+        if (state == nullptr || !region_fits(*state, asked)) {
             return 0;
         }
         // value_count 0 reads the whole (remaining) region.
-        size_t const remaining = region_cells - item_offset;
-        size_t const count = (requested == 0) ? remaining : std::min<size_t>(requested, remaining);
+        size_t const count = asked.value_count == 0 ? cells_left(asked) : std::min<size_t>(asked.value_count, cells_left(asked));
+        return read_region(*state, asked, count, request, out);
+    }
+
+    /// The GET_MATRIX response value for @p count cells of @p asked's region of @p state: @p header
+    /// with the count, then the values. 0 when @p out cannot hold it.
+    auto read_region(
+        MatrixState const& state,
+        RegionRequest const& asked,
+        size_t const count,
+        std::span<uint8_t const> const header,
+        std::span<uint8_t> const out) noexcept -> size_t
+    {
+        size_t const elem = state.elem_size;
         if (out.size() < MATRIX_REGION_HEADER_SIZE + (count * elem)) {
             return 0;
         }
-
-        span_copy(out.first(MATRIX_REGION_HEADER_SIZE), request.first(MATRIX_REGION_HEADER_SIZE));
+        span_copy(out.first(MATRIX_REGION_HEADER_SIZE), header.first(MATRIX_REGION_HEADER_SIZE));
         write_u16(
             out,
             REGION_REP_DIR_COUNT_FIELD,
-            static_cast<uint16_t>((direction << atdecc::aem::AemMatrixPayloadHeader::DIRECTION_SHIFT) | count));
-        auto const values_out = out.subspan(MATRIX_REGION_HEADER_SIZE);
-        for_each_region_cell(*state, region, direction, item_offset, [&](size_t const n, size_t const cell_off) {
-            if (n >= count) {
-                return false;
-            }
-            span_copy(values_out.subspan(n * elem, elem), make_const_span(state->values, {.start = cell_off, .length = elem}));
-            return true;
-        });
+            static_cast<uint16_t>((asked.direction << atdecc::aem::AemMatrixPayloadHeader::DIRECTION_SHIFT) | count));
+        copy_region_out(state, asked, count, out.subspan(MATRIX_REGION_HEADER_SIZE));
         return MATRIX_REGION_HEADER_SIZE + (count * elem);
     }
 
-    statusbar::sg14::inplace_vector<MatrixState, MAX_MATRIX_STATES> matrix_states_;
+    /// @p count cells of @p asked's region of @p state, one after another into @p values_out.
+    void copy_region_out(
+        MatrixState const& state, RegionRequest const& asked, size_t const count, std::span<uint8_t> const values_out) noexcept
+    {
+        auto const grid = matrix_values(state);
+        for_each_region_cell(state, asked.region, asked.direction, asked.item_offset, [&](size_t const n, size_t const cell_off) {
+            if (n >= count) {
+                return false;
+            }
+            span_copy(values_out.subspan(n * state.elem_size, state.elem_size), grid.subspan(cell_off, state.elem_size));
+            return true;
+        });
+    }
+
+    ModelTable<MatrixState> matrix_states_;
+    std::pmr::vector<uint8_t> matrix_bytes_;  ///< every matrix's grid, laid out once
     statusbar::sg14::inplace_function<uint8_t(uint16_t, MatrixWrite const&), 64> on_matrix_changed_{};
 
     // MIXER built-in machinery. DescriptorMixer wire offsets (the value
@@ -1784,7 +1941,6 @@ class DescriptorStorageHandler : public AemEntityHandler
     static constexpr size_t MIXER_VALUE_OFFSET_FIELD = offsetof(atdecc::aem::DescriptorMixer, value_offset);
 
     static constexpr size_t MAX_MIXER_VALUE_BYTES = 8;
-    static constexpr size_t MAX_MIXER_STATES = 8;
 
     /// The in-RAM value for one MIXER descriptor.
     struct MixerState
@@ -1848,14 +2004,13 @@ class DescriptorStorageHandler : public AemEntityHandler
     /// Serve a GET_MIXER value read (Clause 7.4.36): the stored value.
     [[nodiscard]] auto get_mixer(DescriptorRef ref, std::span<uint8_t> out) noexcept -> size_t { return mixer_value(ref, out); }
 
-    statusbar::sg14::inplace_vector<MixerState, MAX_MIXER_STATES> mixer_states_;
+    ModelTable<MixerState> mixer_states_;
     statusbar::sg14::inplace_function<uint8_t(uint16_t, std::span<uint8_t const>), 64> on_mixer_changed_{};
 
     // STREAM lifecycle machinery (kit phase 5). DescriptorStream wire offsets.
     static constexpr size_t STREAM_CURRENT_FORMAT_FIELD = offsetof(atdecc::aem::DescriptorStream, current_format);
     static constexpr size_t STREAM_FORMATS_OFFSET_FIELD = offsetof(atdecc::aem::DescriptorStream, formats_offset);
     static constexpr size_t STREAM_NUMBER_OF_FORMATS_FIELD = offsetof(atdecc::aem::DescriptorStream, number_of_formats);
-    static constexpr size_t MAX_STREAM_STATES = std::max<size_t>(16, 2 * statusbar::srp::MAX_ENTITY_STREAMS);  // inputs and outputs
 
     /// Runtime state for one STREAM_INPUT/OUTPUT descriptor.
     struct StreamRuntimeState
@@ -1961,7 +2116,7 @@ class DescriptorStorageHandler : public AemEntityHandler
         return atdecc::AEM_STATUS_SUCCESS;
     }
 
-    statusbar::sg14::inplace_vector<StreamRuntimeState, MAX_STREAM_STATES> stream_states_;
+    ModelTable<StreamRuntimeState> stream_states_;
     statusbar::sg14::inplace_function<uint8_t(uint16_t, uint16_t, uint64_t), 64> on_stream_format_changed_{};
     statusbar::sg14::inplace_function<uint8_t(uint16_t, uint16_t, bool), 64> on_streaming_changed_{};
 
@@ -1969,7 +2124,6 @@ class DescriptorStorageHandler : public AemEntityHandler
     static constexpr size_t AUDIO_UNIT_CURRENT_RATE_FIELD = offsetof(atdecc::aem::DescriptorAudioUnit, current_sampling_rate);
     static constexpr size_t AUDIO_UNIT_RATES_OFFSET_FIELD = offsetof(atdecc::aem::DescriptorAudioUnit, sampling_rates_offset);
     static constexpr size_t AUDIO_UNIT_RATES_COUNT_FIELD = offsetof(atdecc::aem::DescriptorAudioUnit, sampling_rates_count);
-    static constexpr size_t MAX_AUDIO_UNIT_STATES = 4;
 
     /// The runtime sampling rate for one AUDIO_UNIT descriptor.
     struct SamplingRateState
@@ -2020,7 +2174,7 @@ class DescriptorStorageHandler : public AemEntityHandler
         return atdecc::AEM_STATUS_SUCCESS;
     }
 
-    statusbar::sg14::inplace_vector<SamplingRateState, MAX_AUDIO_UNIT_STATES> sampling_rate_states_;
+    ModelTable<SamplingRateState> sampling_rate_states_;
     statusbar::sg14::inplace_function<uint8_t(uint16_t, uint32_t), 64> on_sampling_rate_changed_{};
 
     /// Load the descriptor bytes for `ref` into `desc` via
@@ -2070,24 +2224,25 @@ class DescriptorStorageHandler : public AemEntityHandler
 
     /// The descriptor types Milan v1.3 5.3.13 lists an object_name of, and the jacks: 5.4.2.11 and
     /// 5.4.2.12 have SET_NAME and GET_NAME serve every name the entity's descriptors hold.
+    static constexpr std::array<uint16_t, 14> USER_NAMED_TYPES{
+        atdecc::aem::DESCRIPTOR_CONFIGURATION,
+        atdecc::aem::DESCRIPTOR_AUDIO_UNIT,
+        atdecc::aem::DESCRIPTOR_STREAM_INPUT,
+        atdecc::aem::DESCRIPTOR_STREAM_OUTPUT,
+        atdecc::aem::DESCRIPTOR_JACK_INPUT,
+        atdecc::aem::DESCRIPTOR_JACK_OUTPUT,
+        atdecc::aem::DESCRIPTOR_AVB_INTERFACE,
+        atdecc::aem::DESCRIPTOR_CLOCK_SOURCE,
+        atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER,
+        atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN,
+        atdecc::aem::DESCRIPTOR_CONTROL,
+        atdecc::aem::DESCRIPTOR_TIMING,
+        atdecc::aem::DESCRIPTOR_PTP_INSTANCE,
+        atdecc::aem::DESCRIPTOR_PTP_PORT};
+
     [[nodiscard]] static constexpr auto user_named(uint16_t const descriptor_type) noexcept -> bool
     {
-        constexpr std::array<uint16_t, 14> TYPES{
-            atdecc::aem::DESCRIPTOR_CONFIGURATION,
-            atdecc::aem::DESCRIPTOR_AUDIO_UNIT,
-            atdecc::aem::DESCRIPTOR_STREAM_INPUT,
-            atdecc::aem::DESCRIPTOR_STREAM_OUTPUT,
-            atdecc::aem::DESCRIPTOR_JACK_INPUT,
-            atdecc::aem::DESCRIPTOR_JACK_OUTPUT,
-            atdecc::aem::DESCRIPTOR_AVB_INTERFACE,
-            atdecc::aem::DESCRIPTOR_CLOCK_SOURCE,
-            atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER,
-            atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN,
-            atdecc::aem::DESCRIPTOR_CONTROL,
-            atdecc::aem::DESCRIPTOR_TIMING,
-            atdecc::aem::DESCRIPTOR_PTP_INSTANCE,
-            atdecc::aem::DESCRIPTOR_PTP_PORT};
-        return std::ranges::find(TYPES, descriptor_type) != TYPES.end();
+        return std::ranges::find(USER_NAMED_TYPES, descriptor_type) != USER_NAMED_TYPES.end();
     }
 
     /// True if @p ref names the entity's single entity_name (ENTITY descriptor,
@@ -2157,16 +2312,26 @@ class DescriptorStorageHandler : public AemEntityHandler
             it->name = name;
             return atdecc::AEM_STATUS_SUCCESS;
         }
-        if (object_names_.size() >= MAX_OBJECT_NAMES) {
-            return atdecc::AEM_STATUS_NO_RESOURCES;
-        }
-        object_names_.push_back({.descriptor_type = ref.descriptor_type, .descriptor_index = ref.descriptor_index, .name = name});
-        return atdecc::AEM_STATUS_SUCCESS;
+        auto const* const added = object_names_.try_push_back(
+            {.descriptor_type = ref.descriptor_type, .descriptor_index = ref.descriptor_index, .name = name});
+        return added != nullptr ? atdecc::AEM_STATUS_SUCCESS : atdecc::AEM_STATUS_NO_RESOURCES;
     }
 
-    // GALAXY-816-scale rename surface: 1021 CONTROLs + 8 selectors + 4
-    // matrices + 36 blocks, with headroom. ~74 KB when every slot is used.
-    static constexpr size_t MAX_OBJECT_NAMES = 1088;
+    /// How many objects of @p storage's model can be given a name of their own: every descriptor
+    /// of a type user_named() or object_name_renameable() takes in, each index counted once.
+    [[nodiscard]] static auto nameable_descriptors(DescriptorStorage const& storage) noexcept -> size_t
+    {
+        constexpr std::array<uint16_t, 3> RENAMEABLE_ONLY{
+            atdecc::aem::DESCRIPTOR_SIGNAL_SELECTOR, atdecc::aem::DESCRIPTOR_MATRIX, atdecc::aem::DESCRIPTOR_CONTROL_BLOCK};
+        size_t named = 0;
+        for (auto const type : USER_NAMED_TYPES) {
+            named += storage.distinct_indexes(type);
+        }
+        for (auto const type : RENAMEABLE_ONLY) {
+            named += storage.distinct_indexes(type);
+        }
+        return named;
+    }
 
     DescriptorStorage storage_;
     AtdeccString entity_name_{};
@@ -2176,7 +2341,7 @@ class DescriptorStorageHandler : public AemEntityHandler
     std::optional<AtdeccString> group_name_{};
     statusbar::sg14::inplace_function<void(), 64> on_names_changed_{};
     uint32_t added_entity_capabilities_{0};
-    statusbar::sg14::inplace_vector<ObjectNameState, MAX_OBJECT_NAMES> object_names_;
+    ModelTable<ObjectNameState> object_names_;
     statusbar::sg14::inplace_function<uint8_t(AtdeccString const&), 64> on_entity_name_changed_{};
 };
 

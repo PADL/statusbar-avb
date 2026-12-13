@@ -44,6 +44,7 @@ statusbar_add_module(
   nanoavb_adp_test.cpp
   nanoavb_milan_acmp_test.cpp
   nanoavb_model_table_test.cpp
+  nanoavb_aem_handler_room_test.cpp
   nanoavb_aem_blob_writer_test.cpp
   nanoavb_aem_fingerprint_test.cpp
   nanoavb_aem_model_store_test.cpp
