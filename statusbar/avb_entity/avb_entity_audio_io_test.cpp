@@ -944,6 +944,22 @@ constexpr auto tone_block(uint16_t const n) -> uint16_t
 // examples/audio-tones-aaf.json groups the three controls of each tone in a CONTROL_BLOCK of the tone's name
 // (IEEE 1722.1-2021 7.2.33: "a grouping of Controls within the Configuration or Unit"), so a controller
 // shows a tone as one thing. A block holds controls and no block, so the eight stand side by side.
+// The store of the dynamic mappings takes the room its model needs when the entity is made: the
+// tones model's Milan input (STREAM_PORT_INPUT 0) maps its one 8-channel cluster dynamically, and its
+// other input and its outputs map statically, so 8 mappings, all of one port.
+TEST(audio_io_tones, the_store_of_the_dynamic_mappings_has_the_room_of_the_milan_input)
+{
+    auto entity = AvbEntityAudioIO::create(make_config_with_blob(testdata_blob("entity_audio_tones_aaf.bin")));
+    EXPECT_TRUE(entity.has_value());
+    if (!entity.has_value()) {
+        return;
+    }
+    auto const* const maps = (*entity)->components().aem_handler.dynamic_audio_maps();
+    EXPECT_TRUE(maps != nullptr);
+    EXPECT_EQ(
+        maps != nullptr ? maps->room() : nanoavb::DynamicAudioMapRoom{}, (nanoavb::DynamicAudioMapRoom{.total = 8, .port = 8}));
+}
+
 TEST(audio_io_tones, the_tones_model_groups_each_tones_controls_in_a_control_block)
 {
     auto blob = testdata_blob("entity_audio_tones_aaf.bin");

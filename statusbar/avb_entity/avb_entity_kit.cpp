@@ -91,6 +91,7 @@ AvbEntityKit::AvbEntityKit(
     , sample_rate_{sample_rate}
     , storage_handler_{handler}
     , retimed_clock_domain_{retimed_clock_domain(handler.storage())}
+    , audio_maps_{memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource()}
     , clock_source_kinds_{clock_source_kinds(handler.storage())}
     , host_{handler, default_adp_advertiser_config(), talker_specs_.size(), 4, listener_specs_.size()}
     , gate_{config.gate_talker_on_listener, host_.components()}
@@ -949,6 +950,8 @@ void AvbEntityKit::restore_input_formats()
 void AvbEntityKit::watch_audio_mappings()
 {
     auto& aem = host_.components().aem_handler;
+    // The room the model's ports with dynamic mappings can hold, taken now and never again.
+    audio_maps_.make_room(aem.dynamic_mapping_room());
     aem.set_dynamic_audio_maps(&audio_maps_);
     aem.set_on_audio_mappings_changed(
         [this](uint16_t const type, uint16_t const index, std::span<nanoavb::DynamicAudioMapping const> const mappings) {

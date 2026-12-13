@@ -19,6 +19,7 @@
 #include <functional>
 #include <iterator>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <utility>
 
@@ -1866,6 +1867,48 @@ auto AemCommandHandler::has_dynamic_map(uint16_t const port_type, uint16_t const
     return dynamic_port(port_type, port_index, port) == AEM_STATUS_SUCCESS;
 }
 
+auto AemCommandHandler::dynamic_mapping_room() const -> DynamicAudioMapRoom
+{
+    DynamicAudioMapRoom room{};
+    add_port_room(DESCRIPTOR_STREAM_PORT_INPUT, room);
+    add_port_room(DESCRIPTOR_STREAM_PORT_OUTPUT, room);
+    return room;
+}
+
+void AemCommandHandler::add_port_room(uint16_t const port_type, DynamicAudioMapRoom& room) const
+{
+    PortModel port{};
+    for (uint16_t index = 0; index < UINT16_MAX; ++index) {
+        auto const status = dynamic_port(port_type, index, port);
+        if (status == AEM_STATUS_NO_SUCH_DESCRIPTOR) {
+            return;
+        }
+        auto const held = status == AEM_STATUS_SUCCESS ? port_room(port) : size_t{0};
+        room = DynamicAudioMapRoom{.total = room.total + held, .port = std::max(room.port, held)};
+    }
+}
+
+auto AemCommandHandler::port_room(PortModel const& port) const -> size_t
+{
+    size_t const channels = partitioned_channels(port);
+    bool const paired = port.port_type == DESCRIPTOR_STREAM_PORT_INPUT && inputs_have_peers();
+    return paired ? 2 * channels : channels;
+}
+
+auto AemCommandHandler::inputs_have_peers() const -> bool
+{
+    for (uint16_t index = 0; index < UINT16_MAX; ++index) {
+        auto const stream = read_model_descriptor<DescriptorStream>(DESCRIPTOR_STREAM_INPUT, index);
+        if (!stream) {
+            return false;
+        }
+        if (stream->number_of_redundant_streams.get() > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 auto AemCommandHandler::handle_get_audio_map(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
     -> AemCommandResponse
 {
@@ -2008,7 +2051,9 @@ auto AemCommandHandler::next_mappings(
 {
     auto const current = audio_maps_->port(port.port_type, port_index);
     if (add) {
-        audio_maps_->next().assign(current.begin(), current.end());
+        if (!audio_maps_->next().assign(current.begin(), current.end())) {
+            return AEM_STATUS_NO_RESOURCES;
+        }
         return add_mappings(port_index, port, listed);
     }
     // IEEE 1722.1-2021 Clause 7.4.46.1: a REMOVE listing a mapping not held removes nothing.
@@ -2154,10 +2199,14 @@ auto AemCommandHandler::remove_mappings(
     // Milan v1.3 8.3.2.3.7: the removal of a mapping of either stream of a pair removes the other's too.
     auto& next = audio_maps_->next();
     next.clear();
-    std::ranges::copy_if(current, std::back_inserter(next), [this, &port, listed](DynamicAudioMapping const& m) {
+    auto const kept = [this, &port, listed](DynamicAudioMapping const& m) {
         auto const mirror = pair_mirror(port.port_type, m);
         return std::ranges::find(listed, m) == listed.end() && (!mirror || std::ranges::find(listed, *mirror) == listed.end());
-    });
+    };
+    // What a port holds fits its own room, so what is left of it does as well.
+    for (auto const& mapping : current | std::views::filter(kept)) {
+        (void)next.try_push_back(mapping);  // a part of current, which fits
+    }
     return AEM_STATUS_SUCCESS;
 }
 

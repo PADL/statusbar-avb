@@ -70,7 +70,7 @@ class Model final : public AemEntityHandler
 /// What the fuzzer saw: the data plane's last accepted set of each port, and the last response.
 struct Observed
 {
-    std::array<DynamicAudioMaps::Mappings, 2> in_force{};  ///< the input port's, the output port's
+    std::array<std::vector<DynamicAudioMapping>, 2> in_force{};  ///< the input port's, the output port's
     std::array<uint8_t, AemDu::LENGTH + MAX_AEM_RESPONSE_SIZE> response{};
     size_t response_size{0};
 };
@@ -124,7 +124,7 @@ void check_store(AemCommandHandler const& aem, DynamicAudioMaps const& maps, Obs
         }
         previous = std::pair{type, m};
     });
-    if (maps.size() > DynamicAudioMaps::MAX_MAPPINGS || !aem.mappings_hold() ||
+    if (maps.size() > maps.room().total || !aem.mappings_hold() ||
         !std::ranges::equal(maps.port(DESCRIPTOR_STREAM_PORT_INPUT, 0), seen.in_force[0]) ||
         !std::ranges::equal(maps.port(DESCRIPTOR_STREAM_PORT_OUTPUT, 0), seen.in_force[1])) {
         __builtin_trap();
@@ -163,7 +163,7 @@ extern "C" int LLVMFuzzerTestOneInput(uint8_t const* data, size_t size)
     uint8_t const verdict = (control & VERDICT_REFUSES) == 0 ? AEM_STATUS_SUCCESS : (control & VERDICT_MASK);
     uint16_t const port_type = (control & PORT_OUTPUT) != 0 ? DESCRIPTOR_STREAM_PORT_OUTPUT : uint16_t{0};
     auto const bodies = input.subspan(std::min<size_t>(input.size(), 1));
-    static DynamicAudioMaps maps;  // the entity's store: 20 KB, kept off the stack
+    static DynamicAudioMaps maps{DynamicAudioMapRoom{.total = 1024, .port = 1024}};  // the entity's store, as large as any
     maps.clear();
     Model model;
     AemCommandHandler aem{model};

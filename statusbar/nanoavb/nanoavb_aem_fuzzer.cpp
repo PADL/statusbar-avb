@@ -460,7 +460,7 @@ void check_sent(Rig const& rig, size_t const first, Kind const kind, uint16_t co
 /// well-formed UTF-8 (Section 5.4.4.2); the registrations and the deferred commands within their capacities.
 void check_state(AemCommandHandler const& aem, DynamicAudioMaps const& maps)
 {
-    require(maps.size() <= DynamicAudioMaps::MAX_MAPPINGS && aem.mappings_hold());
+    require(maps.size() <= maps.room().total && aem.mappings_hold());
     std::optional<std::pair<uint32_t, DynamicAudioMapping>> previous{};
     maps.for_each([&previous](uint16_t const type, uint16_t const index, DynamicAudioMapping const& m) {
         uint32_t const port = (uint32_t{type} << 16U) | index;
@@ -513,7 +513,7 @@ extern "C" int LLVMFuzzerTestOneInput(uint8_t const* data, size_t size)
     }
     uint8_t const control = input[0];
     uint8_t const verdict = (control & CONTROL_REFUSES) == 0 ? AEM_STATUS_SUCCESS : (control & CONTROL_VERDICT_MASK);
-    static DynamicAudioMaps maps;  // the entity's store: 20 KB, kept off the stack
+    static DynamicAudioMaps maps{DynamicAudioMapRoom{.total = 1024, .port = 1024}};  // the entity's store, as large as any
     Rig rig{control, maps};
     install_hooks(rig, verdict);
     input = input.subspan(1);

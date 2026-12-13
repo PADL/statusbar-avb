@@ -14,6 +14,7 @@
 /// written for one keeps working.
 
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <memory_resource>
 #include <utility>
@@ -48,6 +49,19 @@ class ModelTable
         }
         items_.push_back(item);
         return &items_.back();
+    }
+
+    /// Make the entries a copy of [@p first, @p last). False, with no entry kept, when they do not
+    /// fit in the room the table has.
+    template <typename Iterator>
+    [[nodiscard]] auto assign(Iterator const first, Iterator const last) -> bool
+    {
+        items_.clear();
+        if (static_cast<size_t>(std::distance(first, last)) > capacity_) {
+            return false;
+        }
+        items_.assign(first, last);
+        return true;
     }
 
     /// Remove the entry at @p position; the ones after it move up.

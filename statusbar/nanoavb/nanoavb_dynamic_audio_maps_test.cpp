@@ -7,6 +7,7 @@
 #include "statusbar/test/test.hpp"
 
 #include <cstdint>
+#include <memory_resource>
 #include <span>
 #include <tuple>
 #include <vector>
@@ -16,6 +17,9 @@ using statusbar::atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT;
 using statusbar::atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT;
 
 namespace {
+
+/// Room for the mappings of 16 ports of 64 channels: more than the tests below put in.
+constexpr DynamicAudioMapRoom ROOM{.total = 1024, .port = 1024};
 
 auto m(uint16_t const stream, uint16_t const stream_ch, uint16_t const cluster, uint16_t const cluster_ch = 0)
     -> DynamicAudioMapping
@@ -43,7 +47,7 @@ auto visited(DynamicAudioMaps const& maps) -> std::vector<std::tuple<uint16_t, u
 
 TEST(nanoavb_dynamic_audio_maps, a_port_keeps_its_mappings_in_cluster_order_without_duplicates)
 {
-    DynamicAudioMaps maps;
+    DynamicAudioMaps maps{ROOM};
     std::vector<DynamicAudioMapping> const given{m(0, 1, 2), m(1, 0, 0, 1), m(0, 3, 0), m(0, 1, 2), m(0, 0, 0)};
     EXPECT_TRUE(maps.replace(DESCRIPTOR_STREAM_PORT_INPUT, 0, given));
     std::vector<DynamicAudioMapping> const ordered{m(0, 0, 0), m(0, 3, 0), m(1, 0, 0, 1), m(0, 1, 2)};
@@ -53,7 +57,7 @@ TEST(nanoavb_dynamic_audio_maps, a_port_keeps_its_mappings_in_cluster_order_with
 
 TEST(nanoavb_dynamic_audio_maps, each_port_is_replaced_alone)
 {
-    DynamicAudioMaps maps;
+    DynamicAudioMaps maps{ROOM};
     std::vector<DynamicAudioMapping> const a{m(0, 0, 0), m(0, 1, 1)};
     std::vector<DynamicAudioMapping> const b{m(1, 0, 0)};
     std::vector<DynamicAudioMapping> const c{m(2, 2, 2)};
@@ -83,10 +87,10 @@ TEST(nanoavb_dynamic_audio_maps, each_port_is_replaced_alone)
 
 TEST(nanoavb_dynamic_audio_maps, a_set_past_the_capacity_changes_nothing)
 {
-    DynamicAudioMaps maps;
+    DynamicAudioMaps maps{ROOM};
     std::vector<DynamicAudioMapping> full;
-    full.reserve(DynamicAudioMaps::MAX_MAPPINGS);
-    for (uint16_t ch = 0; ch < DynamicAudioMaps::MAX_MAPPINGS; ++ch) {
+    full.reserve(ROOM.total);
+    for (uint16_t ch = 0; ch < ROOM.total; ++ch) {
         full.push_back(m(0, 0, 0, ch));
     }
     std::vector<DynamicAudioMapping> const one{m(1, 1, 1)};
@@ -99,8 +103,40 @@ TEST(nanoavb_dynamic_audio_maps, a_set_past_the_capacity_changes_nothing)
     // In place of the port's own it fits.
     EXPECT_TRUE(maps.fits(DESCRIPTOR_STREAM_PORT_INPUT, 1, full.size()));
     EXPECT_TRUE(maps.replace(DESCRIPTOR_STREAM_PORT_INPUT, 1, full));
-    EXPECT_EQ(maps.size(), DynamicAudioMaps::MAX_MAPPINGS);
+    EXPECT_EQ(maps.size(), ROOM.total);
     EXPECT_FALSE(maps.replace(DESCRIPTOR_STREAM_PORT_INPUT, 0, one));
+}
+
+// A store holds no mapping until it has room, and takes all of it when it is made: room for one
+// port's set and for all ports together.
+TEST(nanoavb_dynamic_audio_maps, a_store_refuses_a_set_past_a_ports_room_or_past_the_whole_room)
+{
+    DynamicAudioMaps none;
+    EXPECT_FALSE(none.replace(DESCRIPTOR_STREAM_PORT_INPUT, 0, std::vector<DynamicAudioMapping>{m(0, 0, 0)}));
+    EXPECT_EQ(none.room(), DynamicAudioMapRoom{});
+
+    DynamicAudioMaps maps{DynamicAudioMapRoom{.total = 5, .port = 3}};
+    std::vector<DynamicAudioMapping> const three{m(0, 0, 0, 0), m(0, 0, 0, 1), m(0, 0, 0, 2)};
+    std::vector<DynamicAudioMapping> const four{m(0, 0, 0, 0), m(0, 0, 0, 1), m(0, 0, 0, 2), m(0, 0, 0, 3)};
+    EXPECT_FALSE(maps.fits(DESCRIPTOR_STREAM_PORT_INPUT, 0, four.size()));  // past one port's room
+    EXPECT_FALSE(maps.replace(DESCRIPTOR_STREAM_PORT_INPUT, 0, four));
+    EXPECT_TRUE(maps.replace(DESCRIPTOR_STREAM_PORT_INPUT, 0, three));  // at it
+    EXPECT_TRUE(maps.replace(DESCRIPTOR_STREAM_PORT_OUTPUT, 0, std::vector<DynamicAudioMapping>{m(0, 0, 0), m(0, 1, 0)}));
+    EXPECT_EQ(maps.size(), size_t{5});                                                                          // the whole room
+    EXPECT_FALSE(maps.replace(DESCRIPTOR_STREAM_PORT_INPUT, 1, std::vector<DynamicAudioMapping>{m(1, 0, 0)}));  // past it
+    EXPECT_EQ(maps.size(), size_t{5});
+}
+
+// A store made before its owner knows the room takes it once, from the resource it was made with.
+TEST(nanoavb_dynamic_audio_maps, a_store_made_first_takes_its_room_when_told_it)
+{
+    std::pmr::monotonic_buffer_resource arena{};
+    DynamicAudioMaps maps{&arena};
+    EXPECT_FALSE(maps.replace(DESCRIPTOR_STREAM_PORT_INPUT, 0, std::vector<DynamicAudioMapping>{m(0, 0, 0)}));
+    maps.make_room(DynamicAudioMapRoom{.total = 2, .port = 2});
+    EXPECT_EQ(maps.room(), (DynamicAudioMapRoom{.total = 2, .port = 2}));
+    EXPECT_TRUE(maps.replace(DESCRIPTOR_STREAM_PORT_INPUT, 0, std::vector<DynamicAudioMapping>{m(0, 0, 0), m(0, 1, 1)}));
+    EXPECT_EQ(maps.next().capacity(), size_t{2});
 }
 
 TEST_MAIN(statusbar_nanoavb, nanoavb_dynamic_audio_maps_test)

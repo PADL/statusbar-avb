@@ -6515,8 +6515,8 @@ TEST(avb_entity_kit_mappings, an_entity_that_gives_the_handler_its_own_store_kee
 {
     StateDir const dir{"statusbar_state_dir_own_store_functional_test"};
     KitUnderTest kit{dir.listener_config("milan13")};
-    nanoavb::DynamicAudioMaps own{};
     auto& aem = kit->host().components().aem_handler;
+    nanoavb::DynamicAudioMaps own{aem.dynamic_mapping_room()};
     aem.set_dynamic_audio_maps(&own);
     bring_up(kit);
     // The kit seeds nothing into a store that is not its own, and its listener is left alone.

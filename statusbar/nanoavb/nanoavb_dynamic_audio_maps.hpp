@@ -4,19 +4,25 @@
 // SPDX-License-Identifier: MIT
 
 /// The dynamic audio mappings of an entity's stream ports (IEEE 1722.1-2021 Clauses 7.4.44-7.4.46):
-/// a fixed-capacity store kept sorted by port, then cluster order, so that each port's mappings
-/// are one contiguous span. An entity with dynamic ports owns one (about 20 KB, no heap) and hands
-/// it to AemCommandHandler, which validates what goes in; the store only orders it.
+/// a store kept sorted by port, then cluster order, so that each port's mappings are one
+/// contiguous span. An entity with dynamic ports owns one and hands it to AemCommandHandler, which
+/// validates what goes in; the store only orders it.
+///
+/// Its room is set once, when it is made, from what the model allows
+/// (AemCommandHandler::dynamic_mapping_room()), and taken then from the memory resource its owner
+/// gives: a change of mappings never allocates, and one that does not fit is refused.
 
-#include "statusbar/sg14/inplace_vector.h"
+#include "statusbar/nanoavb/nanoavb_model_table.hpp"
 
 #include <algorithm>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <memory_resource>
 #include <span>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace statusbar::nanoavb {
 
@@ -42,14 +48,59 @@ struct DynamicAudioMapping
     return key(a) < key(b);
 }
 
+/// The room a store needs: @p total mappings over every port, and @p port for the largest set one
+/// port may hold.
+struct DynamicAudioMapRoom
+{
+    size_t total{0};
+    size_t port{0};
+
+    auto operator<=>(DynamicAudioMapRoom const&) const noexcept = default;
+};
+
 class DynamicAudioMaps
 {
   public:
-    /// Mappings kept over all ports of both directions: an input's cluster channel and an output's
-    /// stream channel have at most one each, so 16 ports of 64 channels fit.
-    static constexpr size_t MAX_MAPPINGS = 1024;
     /// A port's mappings as a value, for a caller that builds a new set beside the store.
-    using Mappings = sg14::inplace_vector<DynamicAudioMapping, MAX_MAPPINGS>;
+    using Mappings = ModelTable<DynamicAudioMapping>;
+
+    /// No room: every port's mappings are refused.
+    DynamicAudioMaps() = default;
+
+    /// No room yet; make_room() takes it from @p resource.
+    explicit DynamicAudioMaps(std::pmr::memory_resource* const resource)
+        : resource_{resource}
+        , keys_{resource}
+        , mappings_{resource}
+        , next_{0, resource}
+    {}
+
+    /// Room for @p room, taken now from @p resource; none is taken after.
+    explicit DynamicAudioMaps(
+        DynamicAudioMapRoom const room, std::pmr::memory_resource* const resource = std::pmr::get_default_resource())
+        : DynamicAudioMaps{resource}
+    {
+        make_room(room);
+    }
+
+    DynamicAudioMaps(DynamicAudioMaps const&) = delete;
+    auto operator=(DynamicAudioMaps const&) -> DynamicAudioMaps& = delete;
+    DynamicAudioMaps(DynamicAudioMaps&&) = delete;
+    auto operator=(DynamicAudioMaps&&) -> DynamicAudioMaps& = delete;
+    ~DynamicAudioMaps() = default;
+
+    /// Take room for @p room now, from the resource the store was made with: once, by an owner that
+    /// learns the room after the store is made (an entity, from its model). It holds no mapping then.
+    void make_room(DynamicAudioMapRoom const room)
+    {
+        room_ = room;
+        keys_.reserve(room.total);
+        mappings_.reserve(room.total);
+        next_ = Mappings{room.port, resource_};
+    }
+
+    /// The room the store was made with.
+    [[nodiscard]] auto room() const noexcept -> DynamicAudioMapRoom { return room_; }
 
     /// Port (@p port_type, @p port_index)'s mappings in cluster order: a view into the store,
     /// valid until the store next changes.
@@ -64,7 +115,7 @@ class DynamicAudioMaps
     /// nothing changed, when they (duplicates counted) do not fit beside the other ports'.
     /// @p mappings must not be a view of this store.
     [[nodiscard]] auto replace(
-        uint16_t const port_type, uint16_t const port_index, std::span<DynamicAudioMapping const> const mappings) noexcept -> bool
+        uint16_t const port_type, uint16_t const port_index, std::span<DynamicAudioMapping const> const mappings) -> bool
     {
         if (!fits(port_type, port_index, mappings.size())) {
             return false;
@@ -75,10 +126,11 @@ class DynamicAudioMaps
         return true;
     }
 
-    /// Whether @p count mappings fit as the port's in place of those it has.
+    /// Whether @p count mappings fit as the port's in place of those it has: within the room of one
+    /// port, and of all of them together.
     [[nodiscard]] auto fits(uint16_t const port_type, uint16_t const port_index, size_t const count) const noexcept -> bool
     {
-        return size() - port(port_type, port_index).size() + count <= MAX_MAPPINGS;
+        return count <= room_.port && size() - port(port_type, port_index).size() + count <= room_.total;
     }
 
     /// @p fn(port_type, port_index, mapping) for every mapping, by port, each port's in cluster order.
@@ -118,28 +170,41 @@ class DynamicAudioMaps
     }
 
     /// Erase the port's mappings; where they began, and where its new ones go.
-    auto erase_port(uint32_t const key) noexcept -> size_t
+    auto erase_port(uint32_t const key) -> size_t
     {
         auto const [first, last] = bounds(key);
-        keys_.erase(keys_.begin() + first, keys_.begin() + last);
-        mappings_.erase(mappings_.begin() + first, mappings_.begin() + last);
+        keys_.erase(keys_.begin() + static_cast<std::ptrdiff_t>(first), keys_.begin() + static_cast<std::ptrdiff_t>(last));
+        mappings_.erase(
+            mappings_.begin() + static_cast<std::ptrdiff_t>(first), mappings_.begin() + static_cast<std::ptrdiff_t>(last));
         return first;
     }
 
-    /// Insert @p mappings at @p first as the port's, then sort them and drop duplicates.
-    void insert_port(uint32_t const key, size_t const first, std::span<DynamicAudioMapping const> const mappings) noexcept
+    /// Insert @p mappings at @p first as the port's, then sort them and drop duplicates. They fit
+    /// (fits()), so the room taken when the store was made holds them.
+    void insert_port(uint32_t const key, size_t const first, std::span<DynamicAudioMapping const> const mappings)
     {
-        auto* const at = mappings_.insert(mappings_.begin() + first, mappings.begin(), mappings.end());
-        std::ranges::sort(at, at + mappings.size(), cluster_order);
-        auto const duplicates = std::ranges::unique(at, at + mappings.size());
-        auto const kept = static_cast<size_t>(duplicates.begin() - at);
-        mappings_.erase(duplicates.begin(), duplicates.end());
-        keys_.insert(keys_.begin() + first, kept, key);
+        auto const at = mappings_.insert(mappings_.begin() + static_cast<std::ptrdiff_t>(first), mappings.begin(), mappings.end());
+        size_t const kept = sort_unique(at, at + static_cast<std::ptrdiff_t>(mappings.size()));
+        keys_.insert(keys_.begin() + static_cast<std::ptrdiff_t>(first), kept, key);
     }
 
+    /// Sort [@p at, @p end) of the store into cluster order and erase its duplicates: how many are kept.
+    auto sort_unique(
+        std::pmr::vector<DynamicAudioMapping>::iterator const at, std::pmr::vector<DynamicAudioMapping>::iterator const end)
+        -> size_t
+    {
+        std::ranges::sort(at, end, cluster_order);
+        auto const duplicates = std::ranges::unique(at, end);
+        auto const kept = static_cast<size_t>(duplicates.begin() - at);
+        mappings_.erase(duplicates.begin(), duplicates.end());
+        return kept;
+    }
+
+    std::pmr::memory_resource* resource_{std::pmr::get_default_resource()};
+    DynamicAudioMapRoom room_{};
     // Each mapping's port (port_type << 16 | port_index), parallel to mappings_; both sorted by it.
-    sg14::inplace_vector<uint32_t, MAX_MAPPINGS> keys_{};
-    sg14::inplace_vector<DynamicAudioMapping, MAX_MAPPINGS> mappings_{};
+    std::pmr::vector<uint32_t> keys_{};
+    std::pmr::vector<DynamicAudioMapping> mappings_{};
     Mappings next_{};
 };
 

@@ -52,6 +52,10 @@ using SavedAudioMappings = std::vector<SavedPortMappings>;
 
 /// The ports a file may name.
 inline constexpr size_t MAX_SAVED_MAPPED_PORTS = 64;
+/// The mappings one port of a saved file may name: more makes the file malformed. What the
+/// entity's store takes is decided by its model when it is made (DynamicAudioMaps::room()), and the
+/// mappings read are put back through the command handler, which refuses what does not fit.
+inline constexpr size_t MAX_SAVED_PORT_MAPPINGS = 1024;
 
 inline constexpr std::string_view AUDIO_MAPPINGS_MAGIC = "statusbar-audio-mappings v1";
 
@@ -121,7 +125,7 @@ inline constexpr std::string_view OUTPUT_WORD = "output ";
     auto const mapping = port.has_value() ? take_mapping(rest) : std::nullopt;
     bool const of_last = mapping.has_value() && !saved.empty() && saved.back().port_type == port->port_type &&
         saved.back().port_index == port->port_index;
-    if (!of_last || saved.back().mappings.size() >= nanoavb::DynamicAudioMaps::MAX_MAPPINGS) {
+    if (!of_last || saved.back().mappings.size() >= MAX_SAVED_PORT_MAPPINGS) {
         return false;
     }
     saved.back().mappings.push_back(*mapping);

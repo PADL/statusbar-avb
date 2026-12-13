@@ -538,6 +538,12 @@ class AemCommandHandler
     /// Whether STREAM_PORT_INPUT or STREAM_PORT_OUTPUT (@p port_type, @p port_index) of the current
     /// configuration has dynamic mappings (no AUDIO_MAP descriptor).
     [[nodiscard]] auto has_dynamic_map(uint16_t port_type, uint16_t port_index) const -> bool;
+    /// The room a DynamicAudioMaps store needs for the current configuration's ports with dynamic
+    /// mappings: all of them together, and the largest one. An input port holds at most one mapping
+    /// for each cluster channel, an output port one for each channel of every STREAM_OUTPUT
+    /// (IEEE 1722.1-2021 7.2.19, Milan v1.3 Section 5.4.2.27); an input port whose streams have
+    /// redundant peers holds a second for each cluster channel, its peer's (Milan v1.3 8.3.2.3.6).
+    [[nodiscard]] auto dynamic_mapping_room() const -> DynamicAudioMapRoom;
     /// Make @p mappings dynamic port (@p port_type, @p port_index)'s, checked as an ADD onto an empty
     /// port, without the hook and without notifying: an entity's defaults, or mappings it restores to
     /// a data plane it has set itself. The AEM status; nothing changes unless SUCCESS.
@@ -1215,6 +1221,12 @@ class AemCommandHandler
     /// Port (@p port_type, @p port_index)'s model in @p port when its mappings are dynamic; else
     /// NOT_SUPPORTED (not a stream port, or AUDIO_MAP descriptors) or NO_SUCH_DESCRIPTOR.
     [[nodiscard]] auto dynamic_port(uint16_t port_type, uint16_t port_index, PortModel& port) const -> uint8_t;
+    /// Add the room of every port of @p port_type with dynamic mappings to @p room.
+    void add_port_room(uint16_t port_type, DynamicAudioMapRoom& room) const;
+    /// The mappings dynamic @p port can hold (dynamic_mapping_room()).
+    [[nodiscard]] auto port_room(PortModel const& port) const -> size_t;
+    /// Whether a STREAM_INPUT of the current configuration names a redundant peer.
+    [[nodiscard]] auto inputs_have_peers() const -> bool;
     /// ADD_AUDIO_MAPPINGS (@p add) or REMOVE_AUDIO_MAPPINGS (7.4.45, 7.4.46) on a dynamic stream port.
     [[nodiscard]] auto handle_audio_mappings(bool add, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
         -> AemCommandResponse;

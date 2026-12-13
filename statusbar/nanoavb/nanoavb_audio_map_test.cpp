@@ -34,6 +34,10 @@ Eui64 const CONTROLLER_B{0xC0, 0, 0, 0, 0, 0, 0, 0x0B};
 Eui48 const MAC_A{0x02, 0, 0, 0, 0, 0x0A};
 Eui48 const MAC_B{0x02, 0, 0, 0, 0, 0x0B};
 
+/// A store with room for more than any port of the model below: a test of the store's own limit
+/// fills it with mappings the model does not decide.
+constexpr DynamicAudioMapRoom ROOMY{.total = 1024, .port = 1024};
+
 constexpr uint64_t AAF_4CH_48K = 0x0205022001006000ULL;
 constexpr uint64_t AAF_8CH_96K = 0x020702200200C000ULL;
 constexpr uint64_t AAF_200CH_48K = 0x0205022032006000ULL;
@@ -96,6 +100,9 @@ class Model final : public AemEntityHandler
             return false;
         }
         desc.current_format.from_uint64(formats.at(id.ref.descriptor_index));
+        if (!output && input_peers && id.ref.descriptor_index < 2) {
+            (void)desc.push_redundant_stream(static_cast<uint16_t>(1 - id.ref.descriptor_index));
+        }
         if (output && id.ref.descriptor_index == 0) {
             (void)desc.push_stream_format(Eui64{}.from_uint64(AAF_4CH_48K));
             (void)desc.push_stream_format(Eui64{}.from_uint64(AAF_8CH_96K));
@@ -129,6 +136,8 @@ class Model final : public AemEntityHandler
     uint32_t unit_rate{48000};
     uint16_t port0_flags{0};
     uint16_t output_flags{0};
+    /// STREAM_INPUT 0 and 1 name each other as redundant peers.
+    bool input_peers{false};
     std::array<uint64_t, 3> input_formats{AAF_4CH_48K, AAF_8CH_96K, CRF_48K};
     std::array<uint64_t, 3> output_formats{AAF_4CH_48K, AAF_200CH_48K, AAF_8CH_96K};
 };
@@ -144,7 +153,7 @@ struct Bench
 {
     Model model;
     AemCommandHandler aem{model};
-    std::unique_ptr<DynamicAudioMaps> maps{std::make_unique<DynamicAudioMaps>()};
+    std::unique_ptr<DynamicAudioMaps> maps{std::make_unique<DynamicAudioMaps>(ROOMY)};
     std::vector<Sent> sent;
     /// What the data plane was handed, the port it was for, and what it answers.
     std::vector<std::vector<DynamicAudioMapping>> applied;
@@ -575,8 +584,8 @@ TEST(nanoavb_audio_map, an_add_past_the_stores_capacity_is_refused)
 {
     Bench b;
     std::vector<DynamicAudioMapping> others;
-    others.reserve(DynamicAudioMaps::MAX_MAPPINGS - 1);
-    for (uint16_t i = 0; i < DynamicAudioMaps::MAX_MAPPINGS - 1; ++i) {
+    others.reserve(ROOMY.total - 1);
+    for (uint16_t i = 0; i < ROOMY.total - 1; ++i) {
         others.push_back(m(0, 0, 0, i));
     }
     EXPECT_TRUE(b.maps->replace(DESCRIPTOR_STREAM_PORT_INPUT, 9, others));  // a port the entity seeded
@@ -584,7 +593,7 @@ TEST(nanoavb_audio_map, an_add_past_the_stores_capacity_is_refused)
     EXPECT_EQ(b.mappings(true, 0, {m(0, 1, 1)}), AEM_STATUS_NO_RESOURCES);
     EXPECT_EQ(b.applied.size(), size_t{1});
     EXPECT_TRUE(b.get_map(0, 0).mappings == (std::vector<DynamicAudioMapping>{m(0, 0, 0)}));
-    EXPECT_EQ(b.maps->size(), DynamicAudioMaps::MAX_MAPPINGS);
+    EXPECT_EQ(b.maps->size(), ROOMY.total);
 }
 
 // Milan v1.3 Section 5.4.5.3: the largest ADD an AECPDU carries (63 mappings, 512 octets) is
@@ -843,6 +852,61 @@ TEST(nanoavb_audio_map, a_ports_cluster_sizes_are_told_in_cluster_order)
     EXPECT_FALSE(b.aem.port_cluster_channels(DESCRIPTOR_STREAM_PORT_INPUT, 3).has_value());
     EXPECT_FALSE(b.aem.port_cluster_channels(DESCRIPTOR_AUDIO_UNIT, 0).has_value());
     EXPECT_FALSE(b.aem.port_cluster_channels(DESCRIPTOR_STREAM_INPUT, 0).has_value());
+}
+
+// IEEE 1722.1-2021 7.2.19 and Milan v1.3 Section 5.4.2.27: an input port holds at most one
+// mapping per cluster channel, an output port one per channel of each STREAM_OUTPUT. The room a
+// store needs is theirs, over the ports with dynamic mappings: input 0's 4 channels and input 1's
+// 200 (input 2 has an AUDIO_MAP), output 0's 8 + 200 + 8 stream channels (the most of each
+// stream's formats). The largest port is output 0.
+TEST(nanoavb_audio_map, the_room_is_what_the_models_dynamic_ports_hold)
+{
+    Bench b;
+    EXPECT_EQ(b.aem.dynamic_mapping_room(), (DynamicAudioMapRoom{.total = 4 + 200 + 216, .port = 216}));
+}
+
+// Milan v1.3 8.3.2.3.6: with redundant peers an input's cluster channel holds a peer's mapping beside
+// its own, so an input port's room is twice its channels.
+TEST(nanoavb_audio_map, an_input_port_whose_streams_have_peers_has_room_for_each_peers_mapping)
+{
+    Bench b;
+    b.model.input_peers = true;
+    EXPECT_EQ(b.aem.dynamic_mapping_room(), (DynamicAudioMapRoom{.total = 8 + 400 + 216, .port = 400}));
+}
+
+// A store of the model's room takes every channel of every dynamic port mapped, and is then full: a
+// further mapping names a channel already mapped, which is BAD_ARGUMENTS, so no valid set needs more.
+// The output port converts rates and STREAM_OUTPUT 0 is at its widest format, so each output stream
+// channel the room counts can be mapped.
+TEST(nanoavb_audio_map, a_store_of_the_models_room_holds_every_port_full)
+{
+    Bench b;
+    b.model.output_flags = PORT_FLAG_ASYNC_SAMPLE_RATE_CONV;
+    b.model.output_formats[0] = AAF_8CH_96K;
+    auto const room = b.aem.dynamic_mapping_room();
+    DynamicAudioMaps sized{room};
+    b.aem.set_dynamic_audio_maps(&sized);
+    std::vector<DynamicAudioMapping> input0;
+    std::vector<DynamicAudioMapping> input1;
+    std::vector<DynamicAudioMapping> output0;
+    for (uint16_t ch = 0; ch < 4; ++ch) {
+        input0.push_back(m(0, ch, ch));
+    }
+    for (uint16_t ch = 0; ch < 200; ++ch) {
+        input1.push_back(m(0, static_cast<uint16_t>(ch % 4), 0, ch));
+    }
+    for (uint16_t const stream : {uint16_t{0}, uint16_t{1}, uint16_t{2}}) {
+        uint16_t const channels = stream == 1 ? 200 : 8;
+        for (uint16_t ch = 0; ch < channels; ++ch) {
+            output0.push_back(m(stream, ch, 0));
+        }
+    }
+    EXPECT_EQ(b.aem.seed_audio_mappings(DESCRIPTOR_STREAM_PORT_INPUT, 0, input0), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(b.aem.seed_audio_mappings(DESCRIPTOR_STREAM_PORT_INPUT, 1, input1), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(b.aem.seed_audio_mappings(DESCRIPTOR_STREAM_PORT_OUTPUT, 0, output0), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(sized.size(), room.total);
+    EXPECT_EQ(b.mappings(true, 0, {m(0, 1, 0)}), AEM_STATUS_BAD_ARGUMENTS);  // cluster 0's channel is taken
+    EXPECT_EQ(sized.size(), room.total);
 }
 
 TEST_MAIN(statusbar_nanoavb, nanoavb_audio_map_test)
