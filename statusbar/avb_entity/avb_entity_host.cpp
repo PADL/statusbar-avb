@@ -11,7 +11,7 @@
 
 #include "statusbar/atdecc/atdecc_aem_control_types.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_bindings.hpp"
-#include "statusbar/net/net_posix_util.hpp"
+#include "statusbar/net/net_interface_address.hpp"
 #include "statusbar/srp/srp_msrp.hpp"
 
 #include <algorithm>
@@ -494,7 +494,7 @@ void AvbEntityHost::apply_interface_runtime()
         if (index > 0 && (storage == nullptr || !storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, index))) {
             break;
         }
-        auto const mac = net::read_interface_mac(run(index < run_count_ ? index : 0).interface_name);
+        auto const mac = net::interface_hardware_address(run(index < run_count_ ? index : 0).interface_name);
         auto rt = interface_runtime_with(nic_runtime(mac), ptp4l_.at(index < run_count_ ? index : 0).instance);
         auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
             return x.index == index && x.descriptor.has_value();

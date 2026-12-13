@@ -217,7 +217,7 @@ auto AvbEntityKit::known_interface_mac(uint16_t const avb_interface) const -> st
 {
     bool const first = avb_interface == 0 || avb_interface > config_.further_interfaces.size();
     auto const& told = first ? config_.interface_mac : config_.further_interfaces[avb_interface - 1U].mac;
-    return told.has_value() ? told : net::read_interface_mac(interface_name(avb_interface));
+    return told.has_value() ? told : net::interface_hardware_address(interface_name(avb_interface));
 }
 
 auto AvbEntityKit::check_distinct_interfaces() -> Status

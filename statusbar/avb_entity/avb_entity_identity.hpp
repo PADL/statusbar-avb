@@ -13,7 +13,7 @@
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/ieee/ieee_ethernet.hpp"
 #include "statusbar/logging/logging.hpp"
-#include "statusbar/net/net_posix_util.hpp"
+#include "statusbar/net/net_interface_address.hpp"
 
 #include <unistd.h>
 
@@ -57,7 +57,7 @@ namespace statusbar::avb_entity {
 /// 6 bytes when the interface can't be read (the stream-id / MAAP base).
 [[nodiscard]] inline auto stream_base_mac_for(std::string_view const interface_name, ieee::Eui64 const& entity_id) -> ieee::Eui48
 {
-    if (auto const mac = net::read_interface_mac(interface_name)) {
+    if (auto const mac = net::interface_hardware_address(interface_name)) {
         return *mac;
     }
     ieee::Eui48 fallback{};
@@ -132,7 +132,7 @@ template <typename Bytes>
         entity_model_id_of(config),
         config.firmware_version,
         config.entity_name,
-        config.interface_mac ? config.interface_mac : net::read_interface_mac(config.interface_name),
+        config.interface_mac ? config.interface_mac : net::interface_hardware_address(config.interface_name),
         /*patch_avb_interface=*/true,
         resource};
 }
@@ -145,7 +145,7 @@ inline void apply_node_identity_defaults(
     std::string_view fallback_name)
 {
     if (!entity_id.is_set()) {
-        if (auto const mac = net::read_interface_mac(interface_name)) {
+        if (auto const mac = net::interface_hardware_address(interface_name)) {
             entity_id = mac->to_modified_eui64();
         } else {
             logging::console().warning(
