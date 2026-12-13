@@ -539,12 +539,15 @@ class AemCommandHandler
     /// Whether STREAM_PORT_INPUT or STREAM_PORT_OUTPUT (@p port_type, @p port_index) of the current
     /// configuration has dynamic mappings (no AUDIO_MAP descriptor).
     [[nodiscard]] auto has_dynamic_map(uint16_t port_type, uint16_t port_index) const -> bool;
-    /// The room a DynamicAudioMaps store needs for the current configuration's ports with dynamic
-    /// mappings: all of them together, and the largest one. An input port holds at most one mapping
-    /// for each cluster channel, an output port one for each channel of every STREAM_OUTPUT
-    /// (IEEE 1722.1-2021 7.2.19, Milan v1.3 Section 5.4.2.27); an input port whose streams have
-    /// redundant peers holds a second for each cluster channel, its peer's (Milan v1.3 8.3.2.3.6).
-    [[nodiscard]] auto dynamic_mapping_room() const -> DynamicAudioMapRoom;
+    /// The room a DynamicAudioMaps store needs for the ports with dynamic mappings of whichever of
+    /// the model's configurations needs the most: all of them together, and the largest one, so a
+    /// SET_CONFIGURATION never needs more room than the store was made with. An input port holds at
+    /// most one mapping for each cluster channel, an output port one for each channel of every
+    /// STREAM_OUTPUT (IEEE 1722.1-2021 7.2.19, Milan v1.3 Section 5.4.2.27); an input port whose
+    /// streams have redundant peers holds a second for each cluster channel, its peer's (Milan v1.3
+    /// 8.3.2.3.6). It reads each configuration in turn and leaves the current one as it was; the
+    /// thread that serves commands, before it serves any.
+    [[nodiscard]] auto dynamic_mapping_room() -> DynamicAudioMapRoom;
     /// Make @p mappings dynamic port (@p port_type, @p port_index)'s, checked as an ADD onto an empty
     /// port, without the hook and without notifying: an entity's defaults, or mappings it restores to
     /// a data plane it has set itself. The AEM status; nothing changes unless SUCCESS.
@@ -1242,6 +1245,10 @@ class AemCommandHandler
     /// Port (@p port_type, @p port_index)'s model in @p port when its mappings are dynamic; else
     /// NOT_SUPPORTED (not a stream port, or AUDIO_MAP descriptors) or NO_SUCH_DESCRIPTOR.
     [[nodiscard]] auto dynamic_port(uint16_t port_type, uint16_t port_index, PortModel& port) const -> uint8_t;
+    /// dynamic_mapping_room() of the current configuration alone.
+    [[nodiscard]] auto configuration_mapping_room() const -> DynamicAudioMapRoom;
+    /// The ENTITY descriptor's configurations_count, at least 1.
+    [[nodiscard]] auto model_configurations() const -> uint16_t;
     /// Add the room of every port of @p port_type with dynamic mappings to @p room.
     void add_port_room(uint16_t port_type, DynamicAudioMapRoom& room) const;
     /// The mappings dynamic @p port can hold (dynamic_mapping_room()).

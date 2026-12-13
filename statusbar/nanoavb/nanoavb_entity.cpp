@@ -1867,12 +1867,32 @@ auto AemCommandHandler::has_dynamic_map(uint16_t const port_type, uint16_t const
     return dynamic_port(port_type, port_index, port) == AEM_STATUS_SUCCESS;
 }
 
-auto AemCommandHandler::dynamic_mapping_room() const -> DynamicAudioMapRoom
+auto AemCommandHandler::dynamic_mapping_room() -> DynamicAudioMapRoom
+{
+    // Each configuration is read as the current one, and the room is the most any needs.
+    DynamicAudioMapRoom room{};
+    uint16_t const current = current_configuration_;
+    for (uint16_t c = 0; c < model_configurations(); ++c) {
+        current_configuration_ = c;
+        auto const of_c = configuration_mapping_room();
+        room = DynamicAudioMapRoom{.total = std::max(room.total, of_c.total), .port = std::max(room.port, of_c.port)};
+    }
+    current_configuration_ = current;
+    return room;
+}
+
+auto AemCommandHandler::configuration_mapping_room() const -> DynamicAudioMapRoom
 {
     DynamicAudioMapRoom room{};
     add_port_room(DESCRIPTOR_STREAM_PORT_INPUT, room);
     add_port_room(DESCRIPTOR_STREAM_PORT_OUTPUT, room);
     return room;
+}
+
+auto AemCommandHandler::model_configurations() const -> uint16_t
+{
+    auto const entity = read_model_descriptor<DescriptorEntity>(DESCRIPTOR_ENTITY, 0);
+    return entity ? std::max<uint16_t>(1, entity->configurations_count.get()) : uint16_t{1};
 }
 
 void AemCommandHandler::add_port_room(uint16_t const port_type, DynamicAudioMapRoom& room) const

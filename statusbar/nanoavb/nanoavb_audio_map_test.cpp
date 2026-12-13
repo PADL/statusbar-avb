@@ -89,7 +89,9 @@ class Model final : public AemEntityHandler
         if (id.ref.descriptor_index > 7) {
             return false;
         }
-        desc.channel_count = static_cast<uint16_t>(id.ref.descriptor_index == 4 ? 200 : 1);
+        bool const wide = id.ref.descriptor_index == 4;
+        bool const second = id.ref.configuration_index == 1 && second_configuration_wide != 0;
+        desc.channel_count = static_cast<uint16_t>(wide ? (second ? second_configuration_wide : 200) : 1);
         return true;
     }
     auto on_get_stream(DescriptorId id, DescriptorStream& desc) -> bool override
@@ -138,6 +140,8 @@ class Model final : public AemEntityHandler
     uint16_t output_flags{0};
     /// STREAM_INPUT 0 and 1 name each other as redundant peers.
     bool input_peers{false};
+    /// Not 0: configuration 1's wide cluster has this many channels (configuration 0's has 200).
+    uint16_t second_configuration_wide{0};
     std::array<uint64_t, 3> input_formats{AAF_4CH_48K, AAF_8CH_96K, CRF_48K};
     std::array<uint64_t, 3> output_formats{AAF_4CH_48K, AAF_200CH_48K, AAF_8CH_96K};
 };
@@ -862,6 +866,19 @@ TEST(nanoavb_audio_map, a_ports_cluster_sizes_are_told_in_cluster_order)
 TEST(nanoavb_audio_map, the_room_is_what_the_models_dynamic_ports_hold)
 {
     Bench b;
+    EXPECT_EQ(b.aem.dynamic_mapping_room(), (DynamicAudioMapRoom{.total = 4 + 200 + 216, .port = 216}));
+}
+
+// A SET_CONFIGURATION must find the store's room enough, so the room is that of the configuration
+// that needs the most: here configuration 1's wide cluster has 300 channels to configuration 0's 200.
+// The current configuration is as it was afterwards.
+TEST(nanoavb_audio_map, the_room_is_that_of_the_configuration_that_needs_the_most)
+{
+    Bench b;
+    b.model.second_configuration_wide = 300;
+    EXPECT_EQ(b.aem.dynamic_mapping_room(), (DynamicAudioMapRoom{.total = 4 + 300 + 216, .port = 300}));
+    EXPECT_EQ(b.aem.current_configuration(), uint16_t{0});
+    b.model.second_configuration_wide = 100;
     EXPECT_EQ(b.aem.dynamic_mapping_room(), (DynamicAudioMapRoom{.total = 4 + 200 + 216, .port = 216}));
 }
 
