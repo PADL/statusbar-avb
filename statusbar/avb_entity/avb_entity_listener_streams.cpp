@@ -893,13 +893,14 @@ auto ListenerStreams::make_rx_handler(
     auto rx = std::make_unique<StreamRxHandler>(port, static_groups, [this, avb_interface] {
         (void)drain_port(avb_interface, realtime::GptpClock0::from_ns(current_gptp_ns()), net::rx_clock_now());
     });
-    if (rx->groups_not_joined() != 0 && logger_) {
+    if (Status const& joined = rx->join_status(); !joined.has_value() && logger_) {
         logger_->warning(
-            "stream rx: {} of the {} stream groups joined at the start could not be joined on AVB interface {}: "
+            "stream rx: {} of the {} stream groups joined at the start could not be joined on AVB interface {} ({}): "
             "frames sent to them will not arrive",
             rx->groups_not_joined(),
             static_groups.size(),
-            avb_interface);
+            avb_interface,
+            logging::embed<40>(joined.error().message()));
     }
     return rx;
 }

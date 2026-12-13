@@ -105,18 +105,21 @@ class SrpNetHandlerT : public net::Pollable
   public:
     static constexpr int PROTOCOL_TICK_PERIOD_MS = 10;
 
-    /// Opens the socket on @p interface_name (valid() says whether it did); @p handler outlives this.
+    /// Opens the socket on @p interface_name (open_status() says whether it did); @p handler outlives this.
     SrpNetHandlerT(std::string_view interface_name, Handler& handler)
         : handler_{handler}
     {
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and NanoAvbNetHandlers::add_to_reactor() reads it:
-        // a handler that did not open stays off the reactor and is warned of.
-        (void)context_.open(interface_name, Wire::ETHERTYPE, &Wire::MULTICAST_MAC);
+        // A constructor has nobody to hand the result to: it is kept, with the
+        // error that says why, for open_status(). NanoAvbNetHandlers::add_to_reactor()
+        // reads that: a handler that did not open stays off the reactor and is warned of.
+        opened_ = context_.open(interface_name, Wire::ETHERTYPE, &Wire::MULTICAST_MAC);
     }
 
-    /// Whether the socket opened.
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.valid(); }
+    /// Whether the handler can send and receive: success, or the error its socket's open gave
+    /// (socket_status).
+    [[nodiscard]] auto open_status() const noexcept -> Status { return socket_status(context_.valid(), opened_); }
+    /// open_status() as a bool.
+    [[nodiscard]] auto valid() const noexcept -> bool { return open_status().has_value(); }
 
     /// A test's stand-in for the socket (TappableRawnetContext).
     void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
@@ -149,6 +152,8 @@ class SrpNetHandlerT : public net::Pollable
 
   private:
     TappableRawnetContext context_{};
+    /// What the constructor's open of context_ returned (open_status).
+    Status opened_{};
     Handler& handler_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     std::array<uint8_t, 2048> payload_buf_{};
 };

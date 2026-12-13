@@ -1183,22 +1183,22 @@ void NanoAvbNetHandlers::add_to_reactor(net::MessageReactor& reactor)
     mvrp_ptr_ = place_handler(
         reactor, std::make_unique<MvrpNetHandler>(interface_name_, components_->mvrp(avb_interface_)), unopened_mvrp_, mvrp_open_);
     msrp_ptr_ = place_handler(
-        reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp(avb_interface_)), unopened_msrp_, msrp_valid_);
+        reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp(avb_interface_)), unopened_msrp_, msrp_open_);
     atdecc_ptr_ = place_atdecc_handler(reactor);
     gptp_ptr_ = place_handler(
         reactor,
         announce_tap_ ? std::make_unique<GptpAnnounceHandler>(interface_name_) : std::make_unique<GptpAnnounceHandler>(),
         unopened_gptp_,
-        gptp_valid_);
+        gptp_open_);
 }
 
 auto NanoAvbNetHandlers::place_atdecc_handler(net::MessageReactor& reactor) -> AtdeccNetHandler*
 {
     auto atdecc = make_atdecc_handler();
-    atdecc_valid_ = atdecc->valid();
+    atdecc_open_ = atdecc->open_status();
     open_local_port(reactor, *atdecc);
     AtdeccNetHandler* const raw = atdecc.get();
-    if (atdecc_valid_ || local_ptr_ != nullptr) {
+    if (atdecc_open_.has_value() || local_ptr_ != nullptr) {
         reactor.add(std::move(atdecc));
     } else {
         unopened_atdecc_ = std::move(atdecc);
@@ -1256,33 +1256,26 @@ void NanoAvbNetHandlers::print_status() const
 {
     logging::console().status(
         "Network handlers: MVRP={} MSRP={} ATDECC={} gPTP={}",
-        ok_or_fail(mvrp_valid_),
-        ok_or_fail(msrp_valid_),
-        ok_or_fail(atdecc_valid_),
-        announce_tap_ ? ok_or_fail(gptp_valid_) : logging::static_str("off (supplied)"));
+        ok_or_fail(mvrp_open_),
+        ok_or_fail(msrp_open_),
+        ok_or_fail(atdecc_open_),
+        announce_tap_ ? ok_or_fail(gptp_open_) : logging::static_str("off (supplied)"));
 }
 
 void NanoAvbNetHandlers::print_warnings(std::string_view interface_name) const
-{  // NOLINT(statusbar-block-statements) one warning per socket, read top to bottom
-    auto log = logging::console();
+{
     auto const name = logging::embed<16>(interface_name);
-    if (!mvrp_valid_) {
-        log.warning("Warning: Could not open MVRP socket on {}", name);
-    }
-    if (!msrp_valid_) {
-        log.warning("Warning: Could not open MSRP socket on {}", name);
-    }
-    if (!atdecc_valid_) {
-        log.warning("Warning: Could not open ATDECC socket on {}", name);
-    }
+    warn_unopened("MVRP", name, mvrp_open_);
+    warn_unopened("MSRP", name, msrp_open_);
+    warn_unopened("ATDECC", name, atdecc_open_);
     if (local_port_error_) {
-        log.warning(
+        logging::console().warning(
             "Warning: Could not open local ATDECC socket {}: {}",
             logging::embed<24>(local_port_config_.path),
             logging::embed<32>(local_port_error_.message()));
     }
-    if (!gptp_valid_ && announce_tap_) {
-        log.warning("Warning: Could not open gPTP socket on {}", name);
+    if (announce_tap_) {
+        warn_unopened("gPTP", name, gptp_open_);
     }
 }
 

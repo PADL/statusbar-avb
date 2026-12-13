@@ -482,8 +482,8 @@ auto AvbEntityHost::mirror_target() const noexcept -> std::optional<ieee::Eui64>
 auto AvbEntityHost::open_mirror_port() -> std::unique_ptr<AvbInfoMirrorPort>
 {
     auto port = std::make_unique<AvbInfoMirrorPort>(run(0).interface_name, *mirror_config_);
-    if (!port->valid()) {
-        ctl_log().warning("avb info mirror: cannot open the ATDECC socket");
+    if (Status const opened = port->open_status(); !opened) {
+        ctl_log().warning("avb info mirror: cannot open the ATDECC socket: {}", logging::embed<48>(opened.error().message()));
         return nullptr;
     }
     port->mirror().set_on_update(

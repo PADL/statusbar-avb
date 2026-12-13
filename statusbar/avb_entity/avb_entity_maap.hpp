@@ -321,8 +321,8 @@ class MaapAddressAcquirer
         net::MessageReactor& reactor, std::string_view const interface_name, std::unique_ptr<avtp::MaapHandler> handler) -> Status
     {
         auto net_handler = std::make_unique<nanoavb::MaapNetHandler>(interface_name, std::move(handler));
-        if (!net_handler->valid()) {
-            return socket_failed();
+        if (Status const opened = net_handler->open_status(); !opened) {
+            return socket_failed(opened);
         }
         set_ready(false);
         net_ = net_handler.get();
