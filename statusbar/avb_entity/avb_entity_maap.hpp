@@ -29,8 +29,6 @@
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
 #include "statusbar/avtp/avtp_maap_handler.hpp"
-#include "statusbar/buffer/file_descriptor.hpp"
-#include "statusbar/buffer/file_write.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
@@ -40,9 +38,6 @@
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/tsn/tsn.hpp"
-
-#include <fcntl.h>
-#include <unistd.h>
 
 #include <array>
 #include <atomic>
@@ -77,12 +72,14 @@ struct SavedMaapRange
 [[nodiscard]] auto decode_maap_range(std::string_view text) noexcept -> std::optional<SavedMaapRange>;
 
 /// Write @p range to @p path durably (write_file_durably: a temporary beside
-/// it, synced and renamed over it). Errors: the write's.
+/// it, synced and renamed over it). Errors: the write's. Where the build keeps
+/// no state (STATUSBAR_STATE_STORE=none, avb's cmake/avb_platform_choices.cmake)
+/// it writes nothing and fails with not_supported.
 [[nodiscard]] auto save_maap_range(std::string_view path, SavedMaapRange const& range) -> Status;
 
 /// The range saved at @p path, or nullopt when there is no file, it cannot be
 /// read, or it does not hold one: a missing or damaged file is a fresh draw,
-/// not a failure.
+/// not a failure. Always nullopt where the build keeps no state.
 [[nodiscard]] auto load_maap_range(std::string_view path) -> std::optional<SavedMaapRange>;
 
 inline auto encode_maap_range(SavedMaapRange const& range) -> std::string
@@ -127,23 +124,6 @@ inline auto decode_maap_range(std::string_view const text) noexcept -> std::opti
     SavedMaapRange range{.count = *count};
     range.start.from_uint64(*start);
     return avtp::MaapHandler::range_fits_pool(range.start, range.count) ? std::optional{range} : std::nullopt;
-}
-
-inline auto save_maap_range(std::string_view const path, SavedMaapRange const& range) -> Status
-{
-    std::string const text = encode_maap_range(range);
-    return write_file_durably(path, make_const_span(text));
-}
-
-inline auto load_maap_range(std::string_view const path) -> std::optional<SavedMaapRange>
-{
-    FileDescriptor const fd{::open(std::string{path}.c_str(), O_RDONLY | O_CLOEXEC)};
-    std::array<char, 64> text{};  // the one line is 20 octets; anything near the buffer's size is not ours
-    ssize_t const got = fd.valid() ? ::read(fd.get(), text.data(), text.size()) : -1;
-    if (got <= 0 || static_cast<size_t>(got) >= text.size()) {
-        return std::nullopt;
-    }
-    return decode_maap_range(std::string_view{text.data(), static_cast<size_t>(got)});
 }
 
 /// B.3.6.1: the address draw is seeded from the least-significant octets of

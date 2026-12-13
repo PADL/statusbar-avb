@@ -16,6 +16,13 @@
 statusbar_platform_choice(STATUSBAR_GPTP_SOURCE ptp4l "ptp4l;told"
                           "Where an entity's gPTP facts come from")
 
+# Where an entity keeps what it saves across a restart: files in its state
+# directory (avb_entity_maap_store.cpp), or none, where a start remembers
+# nothing (the _none files). The MAAP range is the first thing it covers.
+statusbar_platform_choice(
+  STATUSBAR_STATE_STORE files "files;none"
+  "Where an entity keeps what it saves across a restart")
+
 # The headers avb's choices pick, written under DIR, the build's generated
 # include root.
 function(statusbar_avb_platform_headers dir)
@@ -30,7 +37,10 @@ function(statusbar_avb_platform_sources avb_root out_var)
   set(dir "${avb_root}/statusbar")
   statusbar_choice_source(host_gptp avb_entity_host_gptp STATUSBAR_GPTP_SOURCE)
   statusbar_choice_source(kit_gptp avb_entity_kit_gptp STATUSBAR_GPTP_SOURCE)
+  statusbar_choice_source(maap_store avb_entity_maap_store
+                          STATUSBAR_STATE_STORE)
   set(${out_var}
       "${dir}/avb_entity/${host_gptp}" "${dir}/avb_entity/${kit_gptp}"
+      "${dir}/avb_entity/${maap_store}"
       PARENT_SCOPE)
 endfunction()

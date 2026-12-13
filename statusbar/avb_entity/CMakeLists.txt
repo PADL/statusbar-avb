@@ -6,6 +6,9 @@ statusbar_choice_source(avb_entity_host_gptp_source avb_entity_host_gptp
                         STATUSBAR_GPTP_SOURCE)
 statusbar_choice_source(avb_entity_kit_gptp_source avb_entity_kit_gptp
                         STATUSBAR_GPTP_SOURCE)
+# Where it keeps what it saves across a restart.
+statusbar_choice_source(avb_entity_maap_store_source avb_entity_maap_store
+                        STATUSBAR_STATE_STORE)
 
 statusbar_add_module(
   NAME
@@ -28,6 +31,7 @@ statusbar_add_module(
   avb_entity_talker_transit_times.cpp
   avb_entity_kit.cpp
   ${avb_entity_kit_gptp_source}
+  ${avb_entity_maap_store_source}
   avb_entity_stream_counters.cpp
   avb_entity_stream_spec.cpp
   avb_entity_listener_streams.cpp
