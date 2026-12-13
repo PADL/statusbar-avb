@@ -555,7 +555,12 @@ auto TalkerStreams::send_in_place(
     Serialize const& serialize) -> bool
 {
     auto const frame = port.port().tx_start();  // timed at the commit: after the render
-    return frame && serialize_into(port, slot, ctx, *frame, max_frame, launch_time_ns, serialize);
+    if (!frame) {
+        // No slot for the frame: it is not sent. Counted and nothing more, as on all of this path.
+        starts_refused_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return serialize_into(port, slot, ctx, *frame, max_frame, launch_time_ns, serialize);
 }
 
 template <typename Context, typename Serialize>
@@ -1007,6 +1012,7 @@ auto TalkerStreams::send_to_port(
     auto slot = port.port().tx_start(port.launch_time(launch_time_ns));
     if (!slot) {
         port.withdraw_launch_time();  // no frame to carry it
+        starts_refused_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     size_t const length = build_stream_frame(
@@ -1030,6 +1036,7 @@ auto TalkerStreams::commit_stream_frame(
     }
     if (!port.port().tx_commit(slot.handle, length)) {
         port.withdraw_launch_time();  // the ring refused it: never sent
+        commits_refused_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     return true;
@@ -1050,11 +1057,15 @@ auto TalkerStreams::flush_tx() -> Status
 auto TalkerStreams::flush_port(StreamPort& port) -> Status
 {
     StreamPort::Guard const guard{port};
+    Status kicked = success();
     if (external_kick_) {
         port.kicked_elsewhere();  // the kicker thread's kick: nothing for the port to check
+    } else {
+        kicked = port.tx_flush();
+        count_refusal(kicked, flushes_refused_);
     }
-    auto kicked = external_kick_ ? success() : port.tx_flush();
     auto ended = port.end_cycle();
+    count_refusal(ended, cycle_ends_refused_);
     return kicked ? ended : kicked;
 }
 
@@ -1075,6 +1086,7 @@ auto TalkerStreams::flush_ports() -> Status
     Status result = success();
     for (auto* const port : ports_) {
         if (auto kicked = port != nullptr ? port->port().tx_flush() : success(); !kicked) {
+            flushes_refused_.fetch_add(1, std::memory_order_relaxed);
             result = kicked;
         }
     }

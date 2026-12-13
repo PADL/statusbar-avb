@@ -723,6 +723,9 @@ class AvbEntityKit
         }
     }
     [[nodiscard]] auto talker() const noexcept -> TalkerStreams const& { return *talker_; }
+    /// What the entity's stream ports refused on the real-time data path, talker and listener
+    /// (avb_entity_port_refusals.hpp). Counted there and shown by the entity's status. Any thread.
+    [[nodiscard]] auto port_refusals() const noexcept -> PortRefusals { return port_refusals_of(*talker_, listener_.get()); }
     /// nullptr when the blob declares no stream inputs.
     [[nodiscard]] auto listener() noexcept -> ListenerStreams* { return listener_.get(); }
     [[nodiscard]] auto listener() const noexcept -> ListenerStreams const* { return listener_.get(); }
