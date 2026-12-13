@@ -9,6 +9,7 @@ statusbar_add_module(
   avb_entity_am824_io.cpp
   avb_entity_audio_io.cpp
   avb_entity_audio_plan.cpp
+  avb_entity_tones.cpp
   avb_entity_tone_generator.cpp
   avb_entity_tone_set.cpp
   avb_entity_am824_aaf_bridge.cpp
@@ -72,6 +73,7 @@ statusbar_add_module(
   avb_entity_am824_io_test.cpp
   avb_entity_host_addresses_test.cpp
   avb_entity_audio_io_test.cpp
+  avb_entity_tones_test.cpp
   avb_entity_tone_generator_test.cpp
   avb_entity_am824_aaf_bridge_test.cpp
   avb_entity_sampling_rates_file_test.cpp
@@ -148,6 +150,20 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                         PROPERTIES OUTPUT_NAME statusbar-avb-tone-generator)
   set_property(GLOBAL APPEND PROPERTY STATUSBAR_INSTALL_TARGETS
                                       avb_entity_tone_generator_tool)
+
+  add_executable(avb_entity_tones_tool avb_entity_tones_tool.cpp)
+  target_link_libraries(avb_entity_tones_tool PRIVATE statusbar)
+  # Default --descriptor-storage to the tones model shipped by the package
+  # (generated in statusbar/tools/CMakeLists.txt).
+  target_compile_definitions(
+    avb_entity_tones_tool
+    PRIVATE
+      STATUSBAR_AVB_DEFAULT_TONES_BLOB="${CMAKE_INSTALL_FULL_DATADIR}/statusbar-avb/entity_audio_tones_aaf.bin"
+  )
+  set_target_properties(avb_entity_tones_tool PROPERTIES OUTPUT_NAME
+                                                         statusbar-avb-tones)
+  set_property(GLOBAL APPEND PROPERTY STATUSBAR_INSTALL_TARGETS
+                                      avb_entity_tones_tool)
 
   add_executable(avb_entity_am824_aaf_bridge_tool
                  avb_entity_am824_aaf_bridge_tool.cpp)

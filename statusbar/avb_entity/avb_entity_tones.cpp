@@ -1,0 +1,131 @@
+// Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
+// SPDX-License-Identifier: MIT
+
+#include "statusbar/avb_entity/avb_entity_tones.hpp"
+
+#include "statusbar/logging/logging.hpp"
+#include "statusbar/status/catch_or_status.hpp"
+
+#include <algorithm>
+#include <system_error>
+#include <utility>
+
+namespace statusbar::avb_entity {
+
+auto AvbEntityTones::create(AvbEntityAudioIOConfig config, std::pmr::memory_resource* const memory_resource)
+    -> StatusValue<nanoavb::ModelPtr<AvbEntityTones>>
+{
+    auto const storage = checked_audio_storage(config);
+    if (!storage) {
+        return failure(storage.error());
+    }
+    auto* const resource = memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource();
+    auto plan = plan_audio_io(config, *storage, resource);
+    if (!plan) {
+        return failure(plan.error());
+    }
+    return success(nanoavb::make_model_ptr<AvbEntityTones>(resource, CreateKey{}, std::move(config), std::move(*plan), resource));
+}
+
+AvbEntityTones::AvbEntityTones(
+    CreateKey, AvbEntityAudioIOConfig config, AudioIoPlan plan, std::pmr::memory_resource* const memory_resource)
+    : config_{std::move(config)}
+    , mem_resource_{memory_resource}
+    , tones_{plan.channels, SAMPLE_RATE, SAMPLES_PER_PACKET + 1, mem_resource_}  // +1: a packet the media clock lengthens
+    , handler_{std::move(plan.handler)}
+    , kit_{
+          config_,
+          handler_,
+          plan.talker_specs,
+          plan.listener_specs,
+          SAMPLE_RATE,
+          plan.initial_clock_source,
+          plan.crf_clock_source,
+          media_clock_,
+          last_gptp_ns_,
+          nullptr,  // the inputs' audio goes nowhere
+          mem_resource_}
+{
+    tones_.start(kit_, ToneSet::Defaults{.frequency_hz = config_.tone_freq_hz, .amplitude = config_.tone_amplitude});
+}
+
+AvbEntityTones::~AvbEntityTones()
+{
+    // Destructors must not throw; catch_or_status contains any exception from stop() (and compiles to a
+    // plain call under -fno-exceptions).
+    (void)statusbar::catch_or_status(
+        [&]() -> statusbar::Status {
+            if (is_running()) {
+                (void)stop();  // running (the line above): not running is all stop() refuses
+            }
+            return {};
+        },
+        std::errc::io_error);
+}
+
+auto AvbEntityTones::start(net::MessageReactor& reactor, TimePoint const now) -> Status
+{
+    // The media clock owns the presentation offset and gives the avtp_timestamp; the stream outputs add
+    // none. Set before the kit opens the talker streams, which read it.
+    media_clock_ = ptpclient::MediaClockGenerator{ptpclient::MediaClockGenerator::Config{
+        .sample_rate_hz = static_cast<double>(SAMPLE_RATE), .presentation_offset_ns = effective_presentation_offset_ns(config_)}};
+    return kit_.start(reactor, now);
+}
+
+auto AvbEntityTones::stop(TimePoint const now) -> Status
+{
+    if (!is_running()) {
+        return failure(std::make_error_code(std::errc::not_connected));
+    }
+    return kit_.stop(now);
+}
+
+void AvbEntityTones::process_audio(TimePoint const time, realtime::MonotonicRawClock::time_point const raw_now)
+{
+    auto const base_now_ns = static_cast<uint64_t>(time.time_since_epoch().count());
+    for (size_t p = 0; p < config_.packets_per_wake; ++p) {
+        process_packet(base_now_ns, p, raw_now);
+    }
+}
+
+void AvbEntityTones::process_packet(
+    uint64_t const base_now_ns, size_t const p, realtime::MonotonicRawClock::time_point const raw_now)
+{
+    auto const tick = advance_media_clock(base_now_ns + (static_cast<uint64_t>(p) * ClassA96k::PACKET_INTERVAL_NS));
+    auto const samples = static_cast<size_t>(tick.samples);
+    if (samples == 0) {
+        return;
+    }
+    auto const audio = tones_.generate(samples);
+    for (auto& slot : kit_.talker().slots_) {
+        kit_.talker().transmit_if_due(slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now), samples, audio);
+    }
+    kit_.talker().flush_tx();
+}
+
+auto AvbEntityTones::advance_media_clock(uint64_t const wake_ns) -> ptpclient::MediaClockGenerator::Emit
+{
+    // The RX path reads the media time as gPTP now (its LATE and EARLY timestamps).
+    last_gptp_ns_.store(static_cast<int64_t>(wake_ns), std::memory_order_relaxed);
+    // gPTP time, or the rate a CRF input recovers when a controller has selected it (AvbEntityKit::media_rate).
+    return media_clock_.advance(wake_ns, kit_.media_rate(1.0), static_cast<uint32_t>(SAMPLES_PER_PACKET));
+}
+
+void AvbEntityTones::print_state() const
+{
+    auto log = logging::console();
+    log.status(
+        "State: supervisor={} gptp={} mvrp[vlan={} declared={} registered={}] channels={}",
+        logging::static_str(state_string()),
+        logging::static_str(kit_.host().gptp_locked() ? "Locked" : "Unlocked"),
+        kit_.current_vlan_id(),
+        logging::static_str(kit_.host().mvrp_declares(kit_.current_vlan_id()) ? "yes" : "no"),
+        logging::static_str(kit_.host().mvrp_peer_declares(kit_.current_vlan_id()) ? "yes" : "no"),
+        tones_.channels());
+    log_port_refusals(log, PORT_REFUSALS_IN_STATE, kit_.port_refusals());
+    if (auto const* listener = kit_.listener(); listener != nullptr) {
+        listener->print_timing();
+    }
+}
+
+}  // namespace statusbar::avb_entity
