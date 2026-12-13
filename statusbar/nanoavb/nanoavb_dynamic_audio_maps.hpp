@@ -12,6 +12,7 @@
 /// (AemCommandHandler::dynamic_mapping_room()), and taken then from the memory resource its owner
 /// gives: a change of mappings never allocates, and one that does not fit is refused.
 
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/nanoavb/nanoavb_model_table.hpp"
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <memory_resource>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -148,6 +150,14 @@ class DynamicAudioMaps
     /// Room for the set a change of one port builds before replace() keeps it, so whoever changes
     /// the store needs none of its own; it holds nothing between changes.
     [[nodiscard]] auto next() noexcept -> Mappings& { return next_; }
+
+    /// Its blocks, taken when its room was (MemoryMap).
+    void map_memory(MemoryMap& map, std::string_view const at) const
+    {
+        map.table(at, "mappings", mappings_, MemoryKind::model, "what the ports with dynamic mappings hold");
+        map.table(at, "port keys", keys_, MemoryKind::model, "one for each mapping");
+        map.table(at, "next set", next_, MemoryKind::model, "the largest port's mappings");
+    }
 
     /// Forget every port's mappings.
     void clear() noexcept

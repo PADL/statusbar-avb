@@ -31,6 +31,7 @@
 #include "statusbar/itc/itc_message_pipe.hpp"
 #include "statusbar/itc/itc_seqlock_value.hpp"
 #include "statusbar/nanoavb/nanoavb_base.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sg14/inplace_function.h"
@@ -168,6 +169,9 @@ struct TalkerStreams
             stream_pcps_.at(i).store(config_.stream_pcp, std::memory_order_relaxed);
         }
     }
+
+    /// What the talker holds (MemoryMap).
+    void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
 
     /// Tag the frames of AVB interface @p avb_interface's streams with @p vlan_id and priority @p pcp from now on
     /// (the SR class Domain that interface's MSRP adopted from the wire), told to the frames hook. Each interface

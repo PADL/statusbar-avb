@@ -489,4 +489,16 @@ void AvbEntityAudioIO::log_media_clock(ptpclient::RatioEstimate const& est, uint
     rate_tracker_.mark_logged(gptp_now_ns);
 }
 
+void AvbEntityAudioIO::map_memory(nanoavb::MemoryMap& map) const
+{
+    auto const at =
+        map.block("", "audio entity", sizeof(*this), nanoavb::MemoryKind::fixed, "the entity object, on the global heap");
+    map_configuration(map, at, config_);
+    tones_.map_memory(map, map.member(at, "tone set", sizeof(tones_), nanoavb::MemoryKind::fixed));
+    handler_.map_memory(map, map.member(at, "descriptor handler", sizeof(handler_), nanoavb::MemoryKind::fixed));
+    kit_.map_memory(map, map.member(at, "kit", sizeof(kit_), nanoavb::MemoryKind::fixed));
+    map.block(
+        at, "inter-site tunnel", sizeof(EntityUdptunBridge), nanoavb::MemoryKind::fixed, "the UDP tunnel, on the global heap");
+}
+
 }  // namespace statusbar::avb_entity

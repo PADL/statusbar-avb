@@ -1866,4 +1866,29 @@ void ListenerStreams::on_listener_disconnected(uint16_t const stream_index, sm::
     }
 }
 
+void ListenerStreams::map_memory(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    using nanoavb::MemoryKind;
+    map.table(at, "input slots", slots_, MemoryKind::model, "the model's stream inputs");
+    map.member(at, "receive buffer", sizeof(rx_buf_), MemoryKind::fixed, "one frame");
+    map.member(
+        at,
+        "channel routes",
+        sizeof(channel_source_) + sizeof(channels_routed_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS x MAX_ROUTED_CHANNELS");
+    map.member(
+        at,
+        "pending consumers",
+        sizeof(pending_consume_) + sizeof(pending_crf_) + sizeof(pending_media_timestamps_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(
+        at,
+        "per-stream flags and formats",
+        sizeof(stream_stopped_) + sizeof(stream_format_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+}
+
 }  // namespace statusbar::avb_entity

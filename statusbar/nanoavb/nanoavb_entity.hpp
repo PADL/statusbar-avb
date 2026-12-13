@@ -15,6 +15,7 @@
 #include "statusbar/nanoavb/nanoavb_dynamic_audio_maps.hpp"
 #include "statusbar/nanoavb/nanoavb_entity_model.hpp"
 #include "statusbar/nanoavb/nanoavb_entity_model_adapter.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/status/status.hpp"
@@ -905,6 +906,26 @@ class AemCommandHandler
     /// Set the current configuration index
     /// @param config The configuration index to set as current
     void set_current_configuration(uint16_t config) noexcept { current_configuration_ = config; }
+
+    /// The tables it keeps whatever the model (MemoryMap).
+    void map_memory(MemoryMap& map, std::string_view const at) const
+    {
+        map.member(at, "pending commands", sizeof(pending_commands_), MemoryKind::build, "MAX_PENDING_COMMANDS");
+        map.member(
+            at,
+            "unsolicited registrations",
+            sizeof(unsolicited_registrations_),
+            MemoryKind::build,
+            "16 x STATUSBAR_MAX_AVB_INTERFACES");
+        map.member(
+            at,
+            "queued notifications",
+            sizeof(queued_notifications_) + sizeof(after_response_),
+            MemoryKind::build,
+            "MAX_QUEUED_NOTIFICATIONS, MAX_AFTER_RESPONSE");
+        map.member(at, "mirrored body", sizeof(mirrors_body_), MemoryKind::fixed, "an AEM response");
+        map.member(at, "media clock reference info", sizeof(mcr_info_), MemoryKind::build, "MAX_CLOCK_DOMAINS");
+    }
 
   private:
     // Command Handlers — each writes its response body into `out_buffer` and

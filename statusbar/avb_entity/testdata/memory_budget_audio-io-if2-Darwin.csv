@@ -1,0 +1,75 @@
+# The most bytes each part may hold of its own (avb/docs/MEMORY_BUDGET.md).
+# build: entity=audio-io platform=Darwin interfaces=2 streams=34 pointer=8 library=libc++
+audio entity/configuration,1152
+audio entity/tone set/audio buffer,448
+audio entity/tone set/oscillator banks,384
+audio entity/tone set/(other members and padding),256
+audio entity/descriptor handler/control states,512
+audio entity/descriptor handler/control values,128
+audio entity/descriptor handler/control knowledge,128
+audio entity/descriptor handler/clock domain states,64
+audio entity/descriptor handler/AVB interface states,64
+audio entity/descriptor handler/stream states,128
+audio entity/descriptor handler/sampling rate states,64
+audio entity/descriptor handler/object names,5248
+audio entity/descriptor handler/(other members and padding),1536
+audio entity/kit/host/components/AEM command handler/pending commands,4800
+audio entity/kit/host/components/AEM command handler/unsolicited registrations,1920
+audio entity/kit/host/components/AEM command handler/queued notifications,6528
+audio entity/kit/host/components/AEM command handler/mirrored body,1600
+audio entity/kit/host/components/AEM command handler/media clock reference info,320
+audio entity/kit/host/components/AEM command handler/(other members and padding),1856
+audio entity/kit/host/components/ACMP talker/connections,12224
+audio entity/kit/host/components/ACMP talker/held connects,3776
+audio entity/kit/host/components/ACMP talker/(other members and padding),512
+audio entity/kit/host/components/ACMP listener/sinks,2112
+audio entity/kit/host/components/ACMP listener/fast connect goals,448
+audio entity/kit/host/components/ACMP listener/(other members and padding),576
+audio entity/kit/host/components/MVRP/VLANs,128
+audio entity/kit/host/components/MVRP/participant,6272
+audio entity/kit/host/components/MVRP/(other members and padding),384
+audio entity/kit/host/components/MSRP/talker streams,2048
+audio entity/kit/host/components/MSRP/listener streams,832
+audio entity/kit/host/components/MSRP/participant,25344
+audio entity/kit/host/components/MSRP/(other members and padding),512
+audio entity/kit/host/components/ADP advertiser,768
+audio entity/kit/host/components/parsed model store,1088
+audio entity/kit/host/components/stream interfaces,128
+audio entity/kit/host/components/ATDECC senders,128
+audio entity/kit/host/components/Milan ACMP talker,1216
+audio entity/kit/host/components/Milan ACMP listener,12608
+audio entity/kit/host/components/(other members and padding),448
+audio entity/kit/host/log channels,35392
+audio entity/kit/host/interface runs,3840
+audio entity/kit/host/AVB info,128
+audio entity/kit/host/(other members and padding),640
+audio entity/kit/dynamic audio maps/mappings,128
+audio entity/kit/dynamic audio maps/port keys,64
+audio entity/kit/dynamic audio maps/next set,128
+audio entity/kit/dynamic audio maps/(other members and padding),192
+audio entity/kit/stream specs,3456
+audio entity/kit/stream info told,3520
+audio entity/kit/stream counters,2560
+audio entity/kit/stream offsets and flags,384
+audio entity/kit/admission, retiming, kept advertises,2688
+audio entity/kit/control bindings,2816
+audio entity/kit/MAAP acquirers,576
+audio entity/kit/CRF recovery,1152
+audio entity/kit/host sensors,448
+audio entity/kit/counters,64
+audio entity/kit/clock sources,64
+audio entity/kit/talker streams/stream slots,12864
+audio entity/kit/talker streams/per-stream counters and flags,1536
+audio entity/kit/talker streams/held frame queues,1344
+audio entity/kit/talker streams/capture recorder,128
+audio entity/kit/talker streams/held frames, AVB interface 0,7872
+audio entity/kit/talker streams/(other members and padding),448
+audio entity/kit/listener streams/receive buffer,2176
+audio entity/kit/listener streams/channel routes,2368
+audio entity/kit/listener streams/pending consumers,11200
+audio entity/kit/listener streams/per-stream flags and formats,384
+audio entity/kit/listener streams/input slots,29440
+audio entity/kit/listener streams/(other members and padding),256
+audio entity/kit/(other members and padding),1536
+audio entity/inter-site tunnel,117888
+audio entity/(other members and padding),1344

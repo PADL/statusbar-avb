@@ -20,6 +20,7 @@
 #include "statusbar/nanoavb/nanoavb_base.hpp"
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
 #include "statusbar/nanoavb/nanoavb_entity_model.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/nanoavb/nanoavb_milan_acmp.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
@@ -938,6 +939,14 @@ struct NanoAvbComponents
     /// True once use_milan_acmp() has been called.
     [[nodiscard]] auto acmp_is_milan() const noexcept -> bool { return milan_acmp_talker != nullptr; }
 
+    /// What the components hold, the protocols' tables among it (MemoryMap).
+    void map_memory(MemoryMap& map, std::string_view at) const;
+
+  private:
+    void map_protocols(MemoryMap& map, std::string_view at) const;
+    void map_further(MemoryMap& map, std::string_view at) const;
+
+  public:
     /// ACMP's picture of one stream output: what a PROBE_TX or
     /// CONNECT_TX response and GET_STREAM_INFO carry.
     struct TalkerStream

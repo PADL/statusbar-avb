@@ -38,6 +38,7 @@
 #include "statusbar/itc/itc_published.hpp"
 #include "statusbar/itc/itc_telemetry_counter.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/nanoavb/nanoavb_model_table.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
@@ -228,6 +229,9 @@ struct ListenerStreams
             ? interface_time_offset_ns_.at(avb_interface).load(std::memory_order_acquire)
             : 0;
     }
+
+    /// What the listener holds (MemoryMap).
+    void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
 
     /// Whether the inputs on AVB interface @p avb_interface may be rendered by their redundant pairs. An
     /// interface is usable until it is told otherwise. One that is not is still received, counted and

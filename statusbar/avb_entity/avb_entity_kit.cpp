@@ -3497,4 +3497,89 @@ auto AvbEntityKit::output_channels(uint16_t const index) const noexcept -> uint1
     return it == talker_specs_.end() ? uint16_t{0} : it->format.channels;
 }
 
+using MemoryKind = nanoavb::MemoryKind;
+
+void AvbEntityKit::map_memory(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    host_.map_memory(map, map.member(at, "host", sizeof(host_), nanoavb::MemoryKind::fixed));
+    map_stream_paths(map, at);
+    map_per_stream(map, at);
+    map_tables(map, at);
+}
+
+void AvbEntityKit::map_stream_paths(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    for (size_t i = 0; i < stream_ports_.size(); ++i) {
+        stream_ports_.at(i).map_memory(
+            map,
+            map.member(
+                at,
+                "stream port " + std::to_string(i),
+                sizeof(StreamPort),
+                MemoryKind::platform,
+                "one for each interface, STATUSBAR_MAX_AVB_INTERFACES"));
+    }
+    talker_->map_memory(
+        map, map.block(at, "talker streams", sizeof(TalkerStreams), MemoryKind::fixed, "from the entity's resource"));
+    if (listener_ != nullptr) {
+        listener_->map_memory(
+            map, map.block(at, "listener streams", sizeof(ListenerStreams), MemoryKind::fixed, "from the entity's resource"));
+    }
+    audio_maps_.map_memory(map, map.member(at, "dynamic audio maps", sizeof(audio_maps_), MemoryKind::fixed));
+}
+
+void AvbEntityKit::map_per_stream(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    map.member(
+        at, "stream specs", sizeof(talker_specs_) + sizeof(listener_specs_), MemoryKind::build, "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(
+        at,
+        "stream info told",
+        sizeof(input_info_told_) + sizeof(output_info_told_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(
+        at,
+        "stream counters",
+        sizeof(output_counters_) + sizeof(output_presence_) + sizeof(input_counters_changed_) + sizeof(output_counters_changed_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(
+        at,
+        "stream offsets and flags",
+        sizeof(presentation_offsets_) + sizeof(talker_gates_) + sizeof(input_bound_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(
+        at,
+        "admission, retiming, kept advertises",
+        sizeof(admitted_) + sizeof(retimed_notices_) + sizeof(kept_talker_advertises_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+}
+
+void AvbEntityKit::map_tables(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    map.member(
+        at,
+        "control bindings",
+        sizeof(control_bindings_) + sizeof(kept_controls_),
+        MemoryKind::build,
+        "MAX_CONTROL_BINDINGS, MAX_SAVED_CONTROL_VALUES");
+    map.member(at, "MAAP acquirers", sizeof(maaps_), MemoryKind::build, "STATUSBAR_MAX_AVB_INTERFACES");
+    map.member(
+        at,
+        "CRF recovery",
+        sizeof(crf_recovery_) + sizeof(stream_recovery_) + sizeof(crf_phase_) + sizeof(stream_phase_),
+        MemoryKind::fixed);
+    map.member(at, "host sensors", sizeof(host_sensors_), MemoryKind::fixed);
+    map.member(at, "counters", sizeof(interface_counters_) + sizeof(domain_counters_), MemoryKind::fixed);
+    map.member(
+        at,
+        "clock sources",
+        sizeof(clock_source_kinds_) + sizeof(external_clock_sources_run_),
+        MemoryKind::build,
+        "MAX_CLOCK_SOURCES");
+}
+
 }  // namespace statusbar::avb_entity

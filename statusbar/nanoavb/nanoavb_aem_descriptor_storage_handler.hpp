@@ -52,6 +52,7 @@
 #include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_entity_handler.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/nanoavb/nanoavb_model_table.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
@@ -136,6 +137,14 @@ class DescriptorStorageHandler : public AemEntityHandler
 
     /// Expose the backing blob so the dispatch can resolve descriptor symbols.
     [[nodiscard]] auto descriptor_storage() const noexcept -> DescriptorStorage const* override { return &storage_; }
+
+    /// Its run-time tables, each sized from the model when the handler was made (MemoryMap).
+    void map_memory(MemoryMap& map, std::string_view const at) const
+    {
+        map_value_tables(map, at);
+        map_state_tables(map, at);
+        map.table(at, "object names", object_names_, MemoryKind::model, "descriptors with an object_name");
+    }
 
     // ---- Top-level ------------------------------------------------------
 
@@ -2331,6 +2340,24 @@ class DescriptorStorageHandler : public AemEntityHandler
             named += storage.distinct_indexes(type);
         }
         return named;
+    }
+
+    void map_value_tables(MemoryMap& map, std::string_view const at) const
+    {
+        map.table(at, "control states", control_states_, MemoryKind::model, "CONTROL descriptors");
+        map.table(at, "control values", control_bytes_, MemoryKind::model, "each CONTROL's value octets");
+        map.table(at, "control knowledge", control_knowledge_, MemoryKind::model, "CONTROL descriptors");
+        map.table(at, "matrix states", matrix_states_, MemoryKind::model, "MATRIX descriptors");
+        map.table(at, "matrix values", matrix_bytes_, MemoryKind::model, "each MATRIX's grid");
+    }
+    void map_state_tables(MemoryMap& map, std::string_view const at) const
+    {
+        map.table(at, "selector states", selector_states_, MemoryKind::model, "SIGNAL_SELECTOR descriptors");
+        map.table(at, "clock domain states", clock_domain_states_, MemoryKind::model, "CLOCK_DOMAIN descriptors");
+        map.table(at, "AVB interface states", avb_interface_runtime_, MemoryKind::model, "AVB_INTERFACE descriptors");
+        map.table(at, "mixer states", mixer_states_, MemoryKind::model, "MIXER descriptors");
+        map.table(at, "stream states", stream_states_, MemoryKind::model, "STREAM_INPUT and STREAM_OUTPUT descriptors");
+        map.table(at, "sampling rate states", sampling_rate_states_, MemoryKind::model, "AUDIO_UNIT descriptors");
     }
 
     DescriptorStorage storage_;

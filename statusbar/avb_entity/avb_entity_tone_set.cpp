@@ -166,4 +166,11 @@ auto ToneSet::set_tone_mute(size_t const tone, std::span<uint8_t const> const va
     return atdecc::AEM_STATUS_SUCCESS;
 }
 
+void ToneSet::map_memory(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    map.table(
+        at, "audio buffer", buffer_, nanoavb::MemoryKind::model, "floats: the model's channels x a packet's samples and one more");
+    map.table(at, "oscillator banks", banks_, nanoavb::MemoryKind::model, "one for each eight of the model's channels");
+}
+
 }  // namespace statusbar::avb_entity

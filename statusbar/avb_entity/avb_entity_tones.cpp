@@ -128,4 +128,14 @@ void AvbEntityTones::print_state() const
     }
 }
 
+void AvbEntityTones::map_memory(nanoavb::MemoryMap& map) const
+{
+    using nanoavb::MemoryKind;
+    auto const at = map.block("", "tones entity", sizeof(*this), MemoryKind::fixed, "the entity object, from its resource");
+    map_configuration(map, at, config_);
+    tones_.map_memory(map, map.member(at, "tone set", sizeof(tones_), MemoryKind::fixed));
+    handler_.map_memory(map, map.member(at, "descriptor handler", sizeof(handler_), MemoryKind::fixed));
+    kit_.map_memory(map, map.member(at, "kit", sizeof(kit_), MemoryKind::fixed));
+}
+
 }  // namespace statusbar::avb_entity

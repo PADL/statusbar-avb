@@ -56,6 +56,7 @@
 #include "statusbar/avb_entity/avb_entity_talker_transit_times.hpp"
 #include "statusbar/avb_entity/avb_entity_user_names_file.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_descriptor_storage_handler.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
@@ -568,6 +569,9 @@ class AvbEntityKit
     /// The rate the kit's engines were built with; a SET_SAMPLING_RATE does not change it
     /// (set_on_unit_rate_changed()), so any thread may read it.
     [[nodiscard]] auto sample_rate() const noexcept -> uint32_t { return sample_rate_; }
+
+    /// What the kit holds: the host, the stream paths, the per-stream tables (MemoryMap).
+    void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
 
   private:
     /// Attach the stream-specific control-plane behavior to the host: MSRP
@@ -1244,6 +1248,10 @@ class AvbEntityKit
     [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
     /// The stream kind of talker stream @p index ("other" when not in the table).
     [[nodiscard]] auto talker_kind_of(uint16_t index) const noexcept -> StreamKind;
+
+    void map_stream_paths(nanoavb::MemoryMap& map, std::string_view at) const;
+    void map_per_stream(nanoavb::MemoryMap& map, std::string_view at) const;
+    void map_tables(nanoavb::MemoryMap& map, std::string_view at) const;
 
     AvbEntityAudioIOConfig const& config_;
     StreamSpecs talker_specs_;

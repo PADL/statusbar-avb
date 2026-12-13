@@ -9,6 +9,7 @@
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/nanoavb/nanoavb_base.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/sm/sm.hpp"
@@ -233,6 +234,13 @@ class NanoAvbAcmpTalker
     /// The CONNECT_TX_COMMANDs held for an address.
     [[nodiscard]] auto held_connects() const noexcept -> size_t { return held_.size(); }
 
+    /// Its tables (MemoryMap).
+    void map_memory(MemoryMap& map, std::string_view const at) const
+    {
+        map.member(at, "connections", sizeof(ctx_), MemoryKind::build, "streams and listeners each the IEEE 1722.1 talker keeps");
+        map.member(at, "held connects", sizeof(held_), MemoryKind::build, "MAX_HELD_CONNECTS");
+    }
+
   private:
     /// A CONNECT_TX_COMMAND waiting for its stream's address, and when it stops waiting.
     struct HeldConnect
@@ -433,6 +441,13 @@ class NanoAvbAcmpListener
 
     /// Get the current state machine state
     [[nodiscard]] auto current_state() const noexcept -> ListenerState { return sm_.current_state(); }
+
+    /// Its tables (MemoryMap).
+    void map_memory(MemoryMap& map, std::string_view const at) const
+    {
+        map.member(at, "sinks", sizeof(ctx_), MemoryKind::build, "the sinks the IEEE 1722.1 listener keeps");
+        map.member(at, "fast connect goals", sizeof(fast_connect_goals_), MemoryKind::build, "MAX_FAST_CONNECT_GOALS");
+    }
 
   private:
     void wire_listener_callbacks();

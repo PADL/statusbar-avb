@@ -989,4 +989,28 @@ void TalkerStreams::count_offload_sent(TalkerStreamSlot& slot, OffloadSent const
     }
 }
 
+void TalkerStreams::map_memory(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    using nanoavb::MemoryKind;
+    map.member(at, "stream slots", sizeof(slots_), MemoryKind::build, "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(
+        at,
+        "per-stream counters and flags",
+        sizeof(tx_counters_) + sizeof(stream_stopped_) + sizeof(presentation_shift_ns_) + sizeof(signal_presence_) +
+            sizeof(mr_requests_) + sizeof(stream_open_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(at, "held frame queues", sizeof(held_), MemoryKind::build, "HELD_FRAMES slots, STATUSBAR_MAX_AVB_INTERFACES");
+    map.member(
+        at, "capture recorder", sizeof(tx_pcap_recorder_), MemoryKind::fixed, "its arena is taken when a capture is asked for");
+    for (size_t i = 0; i < held_bytes_.size(); ++i) {
+        map.table(
+            at,
+            "held frames, AVB interface " + std::to_string(i),
+            held_bytes_.at(i),
+            MemoryKind::model,
+            "octets: its outputs' largest frame in each slot");
+    }
+}
+
 }  // namespace statusbar::avb_entity

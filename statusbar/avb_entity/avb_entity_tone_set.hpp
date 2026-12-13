@@ -10,6 +10,7 @@
 
 #include "statusbar/avb_entity/avb_entity_kit.hpp"
 #include "statusbar/avb_entity/avb_entity_tone_controls.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -67,6 +68,9 @@ class ToneSet
     [[nodiscard]] auto buffer() noexcept -> std::pmr::vector<float>& { return buffer_; }
     [[nodiscard]] auto channels() const noexcept -> size_t { return channels_; }
     [[nodiscard]] auto control_counts() const noexcept -> ToneControlCounts { return control_counts_; }
+
+    /// Its blocks, sized from the model's channels (MemoryMap).
+    void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
 
   private:
     /// What a tone begins as.

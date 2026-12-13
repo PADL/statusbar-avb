@@ -8,6 +8,7 @@
 
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/nanoavb/nanoavb_base.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/sm/sm.hpp"
@@ -377,6 +378,13 @@ class MvrpHandler
             return std::nullopt;
         }
         return std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count();
+    }
+
+    /// Its tables (MemoryMap).
+    void map_memory(MemoryMap& map, std::string_view const at) const
+    {
+        map.member(at, "VLANs", sizeof(vlans_), MemoryKind::build, "DefaultMvrpLimits::max_vlans");
+        map.member(at, "participant", sizeof(participant_), MemoryKind::build, "MVRP attribute tables, DefaultMvrpLimits");
     }
 
   private:
@@ -1181,6 +1189,20 @@ class MsrpHandler
 
     [[nodiscard]] auto talker_streams() const noexcept -> std::span<TalkerStreamSrpInfo const> { return talker_streams_; }
     [[nodiscard]] auto listener_streams() const noexcept -> std::span<ListenerStreamSrpInfo const> { return listener_streams_; }
+
+    /// Its tables, sized for the build's streams (MemoryMap).
+    void map_memory(MemoryMap& map, std::string_view const at) const
+    {
+        map.member(
+            at,
+            "talker streams",
+            sizeof(talker_streams_) + sizeof(talker_probes_),
+            MemoryKind::build,
+            "STATUSBAR_MAX_ENTITY_STREAMS");
+        map.member(at, "listener streams", sizeof(listener_streams_), MemoryKind::build, "STATUSBAR_MAX_ENTITY_STREAMS");
+        map.member(
+            at, "participant", sizeof(participant_), MemoryKind::build, "MSRP attribute tables, STATUSBAR_MAX_ENTITY_STREAMS");
+    }
 
   private:
     /// A PROBE_TX_COMMAND remembered for a talker stream (note_talker_probe).

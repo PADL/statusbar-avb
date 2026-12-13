@@ -1,0 +1,74 @@
+# The most bytes each part may hold of its own (avb/docs/MEMORY_BUDGET.md).
+# build: entity=tones platform=Darwin interfaces=1 streams=34 pointer=8 library=libc++
+tones entity/configuration,1152
+tones entity/tone set/audio buffer,448
+tones entity/tone set/oscillator banks,384
+tones entity/tone set/(other members and padding),256
+tones entity/descriptor handler/control states,512
+tones entity/descriptor handler/control values,128
+tones entity/descriptor handler/control knowledge,128
+tones entity/descriptor handler/clock domain states,64
+tones entity/descriptor handler/AVB interface states,64
+tones entity/descriptor handler/stream states,128
+tones entity/descriptor handler/sampling rate states,64
+tones entity/descriptor handler/object names,5248
+tones entity/descriptor handler/(other members and padding),1536
+tones entity/kit/host/components/AEM command handler/pending commands,4800
+tones entity/kit/host/components/AEM command handler/unsolicited registrations,960
+tones entity/kit/host/components/AEM command handler/queued notifications,6528
+tones entity/kit/host/components/AEM command handler/mirrored body,1600
+tones entity/kit/host/components/AEM command handler/media clock reference info,320
+tones entity/kit/host/components/AEM command handler/(other members and padding),1856
+tones entity/kit/host/components/ACMP talker/connections,12224
+tones entity/kit/host/components/ACMP talker/held connects,3776
+tones entity/kit/host/components/ACMP talker/(other members and padding),512
+tones entity/kit/host/components/ACMP listener/sinks,2112
+tones entity/kit/host/components/ACMP listener/fast connect goals,448
+tones entity/kit/host/components/ACMP listener/(other members and padding),576
+tones entity/kit/host/components/MVRP/VLANs,128
+tones entity/kit/host/components/MVRP/participant,6272
+tones entity/kit/host/components/MVRP/(other members and padding),384
+tones entity/kit/host/components/MSRP/talker streams,2048
+tones entity/kit/host/components/MSRP/listener streams,832
+tones entity/kit/host/components/MSRP/participant,25344
+tones entity/kit/host/components/MSRP/(other members and padding),512
+tones entity/kit/host/components/ADP advertiser,768
+tones entity/kit/host/components/parsed model store,1088
+tones entity/kit/host/components/stream interfaces,128
+tones entity/kit/host/components/ATDECC senders,64
+tones entity/kit/host/components/Milan ACMP talker,1216
+tones entity/kit/host/components/Milan ACMP listener,12608
+tones entity/kit/host/components/(other members and padding),448
+tones entity/kit/host/log channels,35392
+tones entity/kit/host/interface runs,1920
+tones entity/kit/host/AVB info,128
+tones entity/kit/host/(other members and padding),640
+tones entity/kit/dynamic audio maps/mappings,128
+tones entity/kit/dynamic audio maps/port keys,64
+tones entity/kit/dynamic audio maps/next set,128
+tones entity/kit/dynamic audio maps/(other members and padding),192
+tones entity/kit/stream specs,3456
+tones entity/kit/stream info told,3520
+tones entity/kit/stream counters,2560
+tones entity/kit/stream offsets and flags,384
+tones entity/kit/admission, retiming, kept advertises,2688
+tones entity/kit/control bindings,2816
+tones entity/kit/MAAP acquirers,320
+tones entity/kit/CRF recovery,1152
+tones entity/kit/host sensors,448
+tones entity/kit/counters,64
+tones entity/kit/clock sources,64
+tones entity/kit/talker streams/stream slots,12864
+tones entity/kit/talker streams/per-stream counters and flags,1536
+tones entity/kit/talker streams/held frame queues,704
+tones entity/kit/talker streams/capture recorder,128
+tones entity/kit/talker streams/held frames, AVB interface 0,7872
+tones entity/kit/talker streams/(other members and padding),384
+tones entity/kit/listener streams/receive buffer,2176
+tones entity/kit/listener streams/channel routes,2368
+tones entity/kit/listener streams/pending consumers,11200
+tones entity/kit/listener streams/per-stream flags and formats,384
+tones entity/kit/listener streams/input slots,29440
+tones entity/kit/listener streams/(other members and padding),256
+tones entity/kit/(other members and padding),1536
+tones entity/(other members and padding),192

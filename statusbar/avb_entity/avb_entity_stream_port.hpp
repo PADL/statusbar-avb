@@ -33,6 +33,7 @@
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_spin_lock.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/net/net_any_ethernet_port.hpp"
 #include "statusbar/net/net_error.hpp"
 #include "statusbar/net/net_test_port.hpp"
@@ -178,6 +179,14 @@ class StreamPort
     /// The port. Take a Guard around any use from a thread that is not the
     /// only one using it.
     [[nodiscard]] auto port() noexcept -> net::AnyEthernetPort& { return port_; }
+
+    /// What a port holds: its back ends, as the platform builds them (MemoryMap).
+    void map_memory(nanoavb::MemoryMap& map, std::string_view const at) const
+    {
+        map.member(
+            at, "Ethernet back ends", sizeof(port_), nanoavb::MemoryKind::platform, "the largest back end the platform builds");
+        map.member(at, "XDP receive rules", sizeof(rules_), nanoavb::MemoryKind::platform, "net::AvtpStreamRules");
+    }
 
   private:
     net::AnyEthernetPort port_{};

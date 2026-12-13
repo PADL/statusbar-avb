@@ -1025,4 +1025,19 @@ void AvbEntityHost::save_milan_bindings()
     }
 }
 
+void AvbEntityHost::map_memory(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    using nanoavb::MemoryKind;
+    components_.map_memory(map, map.member(at, "components", sizeof(components_), MemoryKind::fixed));
+    map.member(at, "log channels", sizeof(ctl_log_channel_) + sizeof(media_log_channel_), MemoryKind::fixed, "256 and 64 lines");
+    map.member(at, "interface runs", sizeof(runs_), MemoryKind::build, "STATUSBAR_MAX_AVB_INTERFACES");
+    map.member(
+        at,
+        "ptp4l clients",
+        sizeof(ptp4l_),
+        MemoryKind::platform,
+        "a ptp4l management client for each interface, STATUSBAR_MAX_AVB_INTERFACES");
+    map.member(at, "AVB info", sizeof(last_avb_info_) + sizeof(propagation_delay_told_ns_), MemoryKind::fixed);
+}
+
 }  // namespace statusbar::avb_entity

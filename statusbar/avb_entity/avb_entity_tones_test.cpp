@@ -82,24 +82,23 @@ class Counting final : public std::pmr::memory_resource
 }  // namespace
 
 // The whole entity, the object and every table its model sizes, comes from the resource it is given
-// and goes back to it: a device that gives a resource over a fixed region holds the entity there.
-// The budget holds the tones model's entity, less its stream ports, to what it took when it was
-// first made: 202,743 octets on a 64-bit host with two AVB interfaces, 198,743 with one. The stream
-// ports are left out because their size is the platform's (a Darwin port keeps a 90 KB read
-// buffer). The budget is for the build's default of 34 streams; a build with room for more skips.
-TEST(tones_entity, the_tones_model_takes_its_room_from_the_resource_within_its_budget)
+// and goes back to it, and its memory map names every byte of it. Without the Milan profile nothing
+// of it is on the global heap, so the map's total is what the resource holds, exactly. (The tool's
+// own tests, statusbar/avb/memory_map_*_counted, count the global heap as well, Milan profile and
+// all, and statusbar/avb/memory_budget_* hold each part to its budget.)
+TEST(tones_entity, the_memory_map_names_every_byte_the_entity_takes_from_its_resource)
 {
-    if constexpr (srp::MAX_ENTITY_STREAMS > 34) {
-        SKIP("the budget is for 34 streams or fewer");
-    }
-    constexpr size_t BUDGET_WITHOUT_PORTS = 210'000;
+    auto c = config();
+    c.milan = false;
     Counting resource;
     {
-        auto entity = AvbEntityTones::create(config(), &resource);
+        auto entity = AvbEntityTones::create(std::move(c), &resource);
         EXPECT_TRUE(entity.has_value());
-        size_t const ports = sizeof(StreamPort) * nanoavb::MAX_AVB_INTERFACES;
-        EXPECT_TRUE(resource.held() > ports);
-        EXPECT_TRUE(resource.held() - ports <= BUDGET_WITHOUT_PORTS);
+        if (entity.has_value()) {
+            nanoavb::MemoryMap map;
+            (*entity)->map_memory(map);
+            EXPECT_EQ(map.total(), resource.held());
+        }
     }
     EXPECT_EQ(resource.held(), size_t{0});  // all of it given back
 }

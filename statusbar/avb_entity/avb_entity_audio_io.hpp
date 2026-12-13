@@ -269,6 +269,9 @@ class AvbEntityAudioIO
         kit_.listener()->set_consume_timed(stream_index, std::move(fn));
     }
 
+    /// Every part the entity holds, the entity object first (MemoryMap; avb/docs/MEMORY_BUDGET.md).
+    void map_memory(nanoavb::MemoryMap& map) const;
+
     /// The kit the entity is built on, for a test that opens its stream ports itself (test ports).
     [[nodiscard]] auto kit() noexcept -> AvbEntityKit& { return kit_; }
     [[nodiscard]] auto kit() const noexcept -> AvbEntityKit const& { return kit_; }

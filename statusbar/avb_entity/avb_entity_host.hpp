@@ -54,6 +54,7 @@
 #include "statusbar/nanoavb/nanoavb_aem_entity_handler.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sm/sm.hpp"
@@ -446,6 +447,9 @@ class AvbEntityHost
     {
         on_listener_ready_ = std::move(fn);
     }
+
+    /// What the host holds, the components' protocols among it (MemoryMap).
+    void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
 
   private:
     /// Scan configuration 0's CONTROL descriptors for the standard IDENTIFY

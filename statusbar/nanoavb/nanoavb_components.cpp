@@ -1267,4 +1267,49 @@ void report_grandmaster(
     (void)components.aem_handler.notify_avb_info_changed(avb_interface);
 }
 
+void NanoAvbComponents::map_memory(MemoryMap& map, std::string_view const at) const
+{
+    map_protocols(map, at);
+    map_further(map, at);
+    map.member(at, "parsed model store", sizeof(entity_model), MemoryKind::fixed, "empty: a handler serves the descriptors");
+    map.member(
+        at,
+        "stream interfaces",
+        sizeof(talker_interfaces_) + sizeof(listener_interfaces_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(at, "ATDECC senders", sizeof(atdecc_senders_), MemoryKind::build, "STATUSBAR_MAX_AVB_INTERFACES");
+}
+
+void NanoAvbComponents::map_protocols(MemoryMap& map, std::string_view const at) const
+{
+    aem_handler.map_memory(map, map.member(at, "AEM command handler", sizeof(aem_handler), MemoryKind::fixed));
+    acmp_talker.map_memory(map, map.member(at, "ACMP talker", sizeof(acmp_talker), MemoryKind::fixed));
+    acmp_listener.map_memory(map, map.member(at, "ACMP listener", sizeof(acmp_listener), MemoryKind::fixed));
+    mvrp_handler.map_memory(map, map.member(at, "MVRP", sizeof(mvrp_handler), MemoryKind::fixed));
+    msrp_handler.map_memory(map, map.member(at, "MSRP", sizeof(msrp_handler), MemoryKind::fixed));
+    map.member(at, "ADP advertiser", sizeof(adp_advertiser), MemoryKind::fixed);
+}
+
+void NanoAvbComponents::map_further(MemoryMap& map, std::string_view const at) const
+{
+    // Made on the global heap, not from the entity's resource: the components are given none.
+    if (milan_acmp_talker != nullptr) {
+        map.block(
+            at, "Milan ACMP talker", sizeof(*milan_acmp_talker), MemoryKind::fixed, "the Milan profile's; on the global heap");
+    }
+    if (milan_acmp_listener != nullptr) {
+        map.block(
+            at, "Milan ACMP listener", sizeof(*milan_acmp_listener), MemoryKind::fixed, "the Milan profile's; on the global heap");
+    }
+    for (size_t i = 0; i < further_count_; ++i) {
+        map.block(
+            at,
+            "AVB interface " + std::to_string(i + 1) + " protocols",
+            sizeof(*further_.at(i)),
+            MemoryKind::fixed,
+            "ADP, MVRP and MSRP of a further interface; on the global heap");
+    }
+}
+
 }  // namespace statusbar::nanoavb

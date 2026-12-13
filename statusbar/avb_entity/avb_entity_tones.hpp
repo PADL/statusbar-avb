@@ -189,6 +189,9 @@ class AvbEntityTones
     [[nodiscard]] auto flush_tx_pcap() -> Status { return kit_.talker().flush_tx_pcap(); }
     [[nodiscard]] auto tx_pcap_frame_count() const noexcept -> size_t { return kit_.talker().tx_pcap_frame_count(); }
 
+    /// Every part the entity holds, the entity object first (MemoryMap; avb/docs/MEMORY_BUDGET.md).
+    void map_memory(nanoavb::MemoryMap& map) const;
+
   private:
     /// Packet @p p of the wake at @p base_now_ns: its tones made and transmitted.
     void process_packet(uint64_t base_now_ns, size_t p, realtime::MonotonicRawClock::time_point raw_now);
