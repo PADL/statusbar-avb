@@ -625,7 +625,7 @@ TEST(listener_drain, an_end_of_cycle_the_port_refuses_is_counted)
 {
     auto donor = make_donor();
     std::atomic<int64_t> gptp{4'000'000'000LL};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
     StreamPort port;
     EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
     itc::StopToken stop{};

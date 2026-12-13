@@ -919,7 +919,9 @@ struct ListenerStreams
     /// One drain_rx pass is one port cycle: begin resets the XDP backend's
     /// per-cycle receive budget, end refills its ring. Each under the guard.
     static void begin_port_cycle(StreamPort& port);
-    static void end_port_cycle(StreamPort& port);
+    void end_port_cycle(StreamPort& port);
+    /// Ends of a port's cycle the port refused (cycle_ends_refused), counted by the RX thread.
+    std::atomic<uint64_t> cycle_ends_refused_{0};
     /// Where @p frame's AVTPDU lies (at most rx_buf_'s size), empty for a frame that is not AVTP.
     [[nodiscard]] auto avtpdu_of(std::span<uint8_t const> frame) const noexcept -> std::span<uint8_t const>;
     /// The AVTPDU of @p frame into rx_buf_: its length, 0 for a frame that is not AVTP.

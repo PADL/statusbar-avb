@@ -20,6 +20,7 @@
 /// TX shape follows its declarative model instead of per-entity C++ enums.
 
 #include "statusbar/avb_entity/avb_entity_aaf_reframe.hpp"
+#include "statusbar/avb_entity/avb_entity_port_refusals.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_port.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avb_entity/tx_pcap_recorder.hpp"
@@ -686,6 +687,12 @@ struct TalkerStreams
     static constexpr size_t HELD_FRAMES = 16;
     std::array<itc::MessagePipe<HeldFrame, HELD_FRAMES, itc::Policy::Timestamped>, nanoavb::MAX_AVB_INTERFACES> held_{};
     std::atomic<uint64_t> held_overflows_{0};
+    /// Calls a stream port refused, counted by the thread that made them (port_refusals): the media
+    /// thread and the kicking thread both commit and flush, so each is a real add.
+    std::atomic<uint64_t> starts_refused_{0};
+    std::atomic<uint64_t> commits_refused_{0};
+    std::atomic<uint64_t> flushes_refused_{0};
+    std::atomic<uint64_t> cycle_ends_refused_{0};
     /// The held frames of AVB interface @p avb_interface due by @p now_ns, committed on @p port. The kicking thread.
     void send_held(uint16_t avb_interface, StreamPort& port, uint64_t now_ns);
     /// @p frame of @p slot to its interface's port, or held for its departure: false when the port refused it.
