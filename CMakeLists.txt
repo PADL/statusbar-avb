@@ -113,6 +113,7 @@ if(NOT STATUSBAR_AGGREGATE_BUILD)
       FILES ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/entity.toml
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/audio-aaf.toml
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/audio-tones-aaf.toml
+            ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/tones.toml
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/tone-generator.toml
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/am824-aaf-bridge.toml
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/node.conf

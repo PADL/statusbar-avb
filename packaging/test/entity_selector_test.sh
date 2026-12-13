@@ -19,7 +19,7 @@ expect_eq() {  # expect_eq <what> <expected> <actual>
 
 mkdir -p "$T/etc" "$T/bin" "$T/run-systemd"
 cp "$SRC/packaging/etc/node.conf" "$T/etc/node.conf"
-for program in statusbar-avb-audio-io statusbar-avb-tone-generator; do
+for program in statusbar-avb-audio-io statusbar-avb-tones statusbar-avb-tone-generator; do
     printf '#!/bin/sh\necho "%s $*"\n' "$program" > "$T/bin/$program"
     chmod +x "$T/bin/$program"
 done
@@ -76,6 +76,9 @@ entity list | grep -q "$T/etc/audio-aaf.toml" || fail "list does not show audio-
 entity set audio-tones-aaf > /dev/null
 calls > /dev/null
 expect_eq "run audio-tones-aaf" "statusbar-avb-audio-io --config-load=$T/etc/audio-tones-aaf.toml" "$(entity run)"
+entity set tones > /dev/null
+calls > /dev/null
+expect_eq "run tones" "statusbar-avb-tones --config-load=$T/etc/tones.toml" "$(entity run)"
 
 # set none disables the node unit and stops it; run then exits successfully.
 running
@@ -95,7 +98,8 @@ if entity run > /dev/null 2>&1; then fail "run started an unlisted kind"; fi
 # The registry names only configurations the package ships and programs it builds.
 grep -vE '^[[:space:]]*(#|$)' "$SRC/packaging/share/entities.list" | while read -r kind program config description; do
     [ -f "$SRC/packaging/etc/$config" ] || fail "$kind: packaging/etc/$config does not exist"
-    grep -q "OUTPUT_NAME $program)" "$SRC/statusbar/avb_entity/CMakeLists.txt" ||
+    # The formatter may break a target's properties over two lines.
+    tr '\n' ' ' < "$SRC/statusbar/avb_entity/CMakeLists.txt" | grep -Eq "OUTPUT_NAME[[:space:]]+$program\)" ||
         fail "$kind: no target builds $program"
     [ -n "$description" ] || fail "$kind: no description"
 done

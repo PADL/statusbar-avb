@@ -4,5 +4,6 @@
 audio-io          statusbar-avb-audio-io          entity.toml            audio entity: talker and listener
 audio-aaf         statusbar-avb-audio-io          audio-aaf.toml         Milan audio entity: AAF and CRF each way
 audio-tones-aaf   statusbar-avb-audio-io          audio-tones-aaf.toml   Milan audio entity: AAF and CRF each way, a second AAF input with static mappings, eight tones with frequency, gain and mute controls
+tones             statusbar-avb-tones             tones.toml             Milan tones entity: the audio-tones-aaf model and answers, its inputs counted and discarded, for a device with no audio of its own
 tone-generator    statusbar-avb-tone-generator    tone-generator.toml    talker: test tones over AAF with a CRF clock reference
 am824-aaf-bridge  statusbar-avb-am824-aaf-bridge  am824-aaf-bridge.toml  AM824 in to AAF out and AAF in to AM824 out, 96 kHz, with CRF

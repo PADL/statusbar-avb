@@ -1,0 +1,49 @@
+# /etc/statusbar-avb/tones.toml
+#
+# Configuration for the tones entity, the `tones` kind of statusbar-avb-entity:
+# select it with
+#
+#     sudo statusbar-avb-entity set tones
+#
+# It serves the model of the `audio-tones-aaf` kind and answers a controller as
+# that kind does: the same descriptors, controls, streams and Milan answers. It
+# is the entity of a device with no audio of its own: the eight tones of its
+# AAF output are its only audio, and what its AAF and CRF inputs receive is
+# counted and discarded. Its media clock is gPTP time. It carries none of the
+# audio entity's inter-site tunnel or AM824 streams, so it takes far less
+# memory; it is the entity the statusbar zephyr repository builds for a board.
+#
+# Every option below maps 1:1 to a `statusbar-avb-tones` command-line flag:
+# the CLI and this file share one config system. Run
+# `statusbar-avb-tones --help` for the full list.
+
+# Network interface the entity binds to.
+interface = "eth0"
+
+# The entity model: examples/audio-tones-aaf.json as the package compiled it.
+descriptor-storage = "/usr/local/share/statusbar-avb/entity_audio_tones_aaf.bin"
+
+# A Milan device: it answers GET_MILAN_INFO and the other Milan commands.
+[entity]
+milan = true
+
+# The Milan profile with ACQUIRE_ENTITY answered SUCCESS for every controller,
+# as the audio-tones-aaf kind has it (see audio-tones-aaf.toml for why).
+[atdecc]
+profile = "milan13-shared-acquire"
+
+# The Raspberry Pi 5's green ACT LED shows the IDENTIFY control.
+[identify]
+led = "/sys/class/leds/ACT"
+
+[gate]
+# Send a stream only while a listener is connected to it.
+talker_on_listener = true
+
+# Where the read-only controls take the host's readings from, once a second.
+# These are the defaults, right for a Raspberry Pi 5; uncomment to name others.
+# [sensors]
+# hwmon = "/sys/class/hwmon"
+# temperatures = "cpu_thermal,rp1_adc"
+# cpu_times = "/proc/stat"
+# period_ms = 1000
