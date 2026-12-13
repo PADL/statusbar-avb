@@ -46,6 +46,8 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
+#include <utility>
+#include <vector>
 
 namespace statusbar::avb_entity {
 
@@ -57,6 +59,11 @@ struct TalkerStreamsConfig
     uint32_t sample_rate;  ///< stream sample rate (Hz), e.g. 96000 or 48000
     uint16_t vlan_id;      ///< AVB VLAN id
     uint8_t stream_pcp;    ///< AVB priority code point
+    /// The largest AVTPDU a frame held for its departure carries on each AVB interface: what the
+    /// model's outputs there send (largest_talker_frames); 0 holds none on that interface, and its
+    /// frames go when they are made. Not given, each interface has room for the longest AVTPDU any
+    /// stream makes, LONGEST_HELD_AVTPDU.
+    std::optional<std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES>> held_frame_octets{};
 };
 
 /// One TX stream slot: the StreamSpec that shaped it, its destination MAC,
@@ -149,11 +156,12 @@ struct TalkerStreams
         TalkerStreamsConfig const& config,
         ptpclient::MediaClockGenerator const& media_clock,
         std::atomic<int64_t> const& last_gptp_ns,
-        std::pmr::memory_resource* memory_resource) noexcept
+        std::pmr::memory_resource* memory_resource)
         : config_{config}
         , media_clock_{media_clock}
         , last_gptp_ns_{last_gptp_ns}
         , mem_resource_{memory_resource}
+        , held_bytes_{held_rooms(config, memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource())}
     {
         for (size_t i = 0; i < vlan_ids_.size(); ++i) {
             vlan_ids_.at(i).store(config_.vlan_id, std::memory_order_relaxed);
@@ -617,18 +625,42 @@ struct TalkerStreams
     std::array<uint32_t, nanoavb::MAX_AVB_INTERFACES> paced_frames_{};
     /// The open stream outputs on AVB interface @p avb_interface.
     [[nodiscard]] auto streams_on(uint16_t avb_interface) const noexcept -> uint32_t;
-    /// A spread frame waiting for its departure: its destination, the pcap tap's gPTP stamp, the AVTPDU.
+    /// A spread frame waiting for its departure: its destination, the pcap tap's gPTP stamp, the
+    /// AVTPDU's length, and which of its interface's held slots holds the AVTPDU.
     struct HeldFrame
     {
         ieee::Eui48 dest_mac{};
         uint64_t tap_gptp_ns{0};
         uint16_t length{0};
-        std::array<uint8_t, std::max({MAX_AM824_FRAME, MAX_AAF_FRAME, MAX_CRF_FRAME})> bytes{};
+        uint8_t slot{0};
     };
     /// Spread frames per AVB interface, in departure order: the media thread holds, the kicking thread
     /// sends what is due. Room for a few wakes of a port's streams.
     static constexpr size_t HELD_FRAMES = 16;
+    /// The AVTPDU slots of each interface, one more than its pipe holds: the frame the kicking thread
+    /// is sending has left the pipe, so the media thread may fill HELD_FRAMES slots while it does,
+    /// and the slots are used in turn, so the one it is sending is the last to be filled again.
+    static constexpr size_t HELD_SLOTS = HELD_FRAMES + 1;
+    /// The longest AVTPDU any stream makes: the room each held slot has when the configuration names none.
+    static constexpr uint16_t LONGEST_HELD_AVTPDU =
+        static_cast<uint16_t>(std::max({MAX_AM824_FRAME, MAX_AAF_FRAME, MAX_CRF_FRAME}));
+    /// The room each held slot of interface @p i has: the configuration's, else LONGEST_HELD_AVTPDU.
+    [[nodiscard]] static auto held_octets(TalkerStreamsConfig const& config, size_t const i) noexcept -> size_t
+    {
+        return config.held_frame_octets.has_value() ? size_t{config.held_frame_octets->at(i)} : size_t{LONGEST_HELD_AVTPDU};
+    }
     std::array<itc::MessagePipe<HeldFrame, HELD_FRAMES, itc::Policy::Timestamped>, nanoavb::MAX_AVB_INTERFACES> held_{};
+    /// Each interface's HELD_SLOTS slots of held_frame_octets octets, taken when the streams are made.
+    std::array<std::pmr::vector<uint8_t>, nanoavb::MAX_AVB_INTERFACES> held_bytes_;
+    /// The slot each interface's next held frame takes, counted on. The media thread.
+    std::array<uint32_t, nanoavb::MAX_AVB_INTERFACES> held_next_{};
+    /// held_bytes_ for @p config, taken from @p resource.
+    [[nodiscard]] static auto held_rooms(TalkerStreamsConfig const& config, std::pmr::memory_resource* resource)
+        -> std::array<std::pmr::vector<uint8_t>, nanoavb::MAX_AVB_INTERFACES>;
+    /// @p payload into the next held slot of interface @p i: which slot. The media thread.
+    [[nodiscard]] auto store_held(size_t i, std::span<uint8_t const> payload) noexcept -> uint8_t;
+    /// The AVTPDU @p frame of interface @p i holds.
+    [[nodiscard]] auto held_avtpdu(size_t i, HeldFrame const& frame) const noexcept -> std::span<uint8_t const>;
     std::atomic<uint64_t> held_overflows_{0};
     /// Calls a stream port refused, counted by the thread that made them (port_refusals): the media
     /// thread and the kicking thread both commit and flush, so each is a real add.

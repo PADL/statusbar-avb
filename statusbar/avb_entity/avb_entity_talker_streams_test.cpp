@@ -1427,6 +1427,67 @@ TEST(talker_streams, a_full_hold_sends_at_once_and_counts_it)
     EXPECT_EQ(at_once, size_t{talker.held_overflows()});
 }
 
+// The held slots take what the configuration says a held AVTPDU of each interface needs (the model's,
+// from the kit): in turn, more times over than there are slots, each frame leaves whole and in its order.
+// A frame longer than the room is not held: it goes at once and is counted.
+TEST(talker_streams, held_frames_take_slots_of_the_room_the_configuration_gives)
+{
+    using RawTimePoint = avb_entity::TalkerStreams::RawTimePoint;
+    using statusbar::avb_entity::StreamPort;
+    constexpr size_t AVTPDU_AT = 18;  // after the addresses, the VLAN tag and the ethertype
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    auto const sent = [](StreamPort& port) {
+        std::vector<std::vector<uint8_t>> avtpdus;
+        while (auto const tx = port.test_port()->pop_tx()) {
+            avtpdus.emplace_back(tx->frame.data() + AVTPDU_AT, tx->frame.data() + tx->frame.size());
+        }
+        return avtpdus;
+    };
+    // The AVTPDU this stream makes, sent unspread, is the room the configuration gives.
+    size_t length = 0;
+    {
+        avb_entity::TalkerStreams probe{
+            avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+        StreamPort port;
+        EXPECT_TRUE(port.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+        EXPECT_TRUE(probe.open_tx(port).has_value());
+        auto* const slot = open_aaf_on(probe, 0, 0);
+        std::vector<float> const audio(size_t{slot->aaf_samples} * 8U);
+        probe.transmit_aaf(*slot, probe.presentation_for(*slot, 0), slot->aaf_samples, audio);
+        length = sent(port).front().size();
+    }
+    for (size_t const room : {length, length - 1}) {
+        avb_entity::TalkerStreams talker{
+            avb_entity::TalkerStreamsConfig{
+                .sample_rate = 48'000, .held_frame_octets = std::array<uint16_t, 2>{static_cast<uint16_t>(room), 0}},
+            mc,
+            gptp_now,
+            std::pmr::get_default_resource()};
+        StreamPort port;
+        EXPECT_TRUE(port.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+        EXPECT_TRUE(talker.open_tx(port).has_value());
+        auto* const slot = open_aaf_on(talker, 0, 0);
+        std::vector<float> const audio(size_t{slot->aaf_samples} * 8U);
+        talker.set_tx_spreading(125'000);
+        std::vector<std::vector<uint8_t>> avtpdus;
+        for (int wake = 0; wake < 3; ++wake) {  // 48 frames through 17 slots
+            talker.tell_wake_time(RawTimePoint{std::chrono::seconds{9 + wake}});
+            for (int k = 0; k < 16; ++k) {
+                talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio);
+            }
+            talker.kick_tx();
+            std::ranges::move(sent(port), std::back_inserter(avtpdus));
+        }
+        EXPECT_EQ(avtpdus.size(), size_t{48});
+        EXPECT_EQ(talker.held_overflows(), room < length ? uint64_t{48} : uint64_t{0});
+        for (size_t k = 0; k < avtpdus.size(); ++k) {
+            EXPECT_EQ(avtpdus[k].size(), length);
+            EXPECT_EQ(avtpdus[k][2], static_cast<uint8_t>(avtpdus[0][2] + k));  // sequence_num, each in its turn
+        }
+    }
+}
+
 // The real-time path counts what its port refuses, by the call refused, and does nothing else about
 // it: a frame the port will not take, then a frame, a flush and the end of a cycle on a port closed
 // under the talker. A port that takes everything counts nothing.

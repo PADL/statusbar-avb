@@ -95,7 +95,11 @@ AvbEntityKit::AvbEntityKit(
     , host_{handler, default_adp_advertiser_config(), talker_specs_.size(), 4, listener_specs_.size()}
     , gate_{config.gate_talker_on_listener, host_.components()}
     , talker_{std::make_unique<TalkerStreams>(
-          TalkerStreamsConfig{.sample_rate = sample_rate, .vlan_id = config.vlan_id, .stream_pcp = config.stream_pcp},
+          TalkerStreamsConfig{
+              .sample_rate = sample_rate,
+              .vlan_id = config.vlan_id,
+              .stream_pcp = config.stream_pcp,
+              .held_frame_octets = largest_talker_frames(talker_specs_, handler.storage(), 0)},
           media_clock,
           last_gptp_ns,
           memory_resource)}

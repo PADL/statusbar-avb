@@ -590,15 +590,40 @@ void TalkerStreams::send_stream_frame(TalkerStreamSlot const& slot, std::span<ui
 
 auto TalkerStreams::hold(TalkerStreamSlot const& slot, std::span<uint8_t const> const payload) noexcept -> bool
 {
-    auto& held = held_.at(std::min<size_t>(slot.spec.avb_interface_index, held_.size() - 1U));
-    if (payload.size() > HeldFrame{}.bytes.size() || !held.can_publish()) {
+    auto const i = std::min<size_t>(slot.spec.avb_interface_index, held_.size() - 1U);
+    auto& held = held_.at(i);
+    if (payload.size() > held_octets(config_, i) || !held.can_publish()) {
         held_overflows_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    HeldFrame frame{.dest_mac = slot.dest_mac, .tap_gptp_ns = last_tx_gptp_ns_, .length = static_cast<uint16_t>(payload.size())};
-    std::ranges::copy(payload, frame.bytes.begin());
+    HeldFrame const frame{
+        .dest_mac = slot.dest_mac,
+        .tap_gptp_ns = last_tx_gptp_ns_,
+        .length = static_cast<uint16_t>(payload.size()),
+        .slot = store_held(i, payload)};
     held.publish(static_cast<uint64_t>(RawTimePoint::clock::to_ns(next_departure(slot.spec.avb_interface_index))), frame);
     return true;
+}
+
+auto TalkerStreams::held_rooms(TalkerStreamsConfig const& config, std::pmr::memory_resource* const resource)
+    -> std::array<std::pmr::vector<uint8_t>, nanoavb::MAX_AVB_INTERFACES>
+{
+    return [&]<size_t... I>(std::index_sequence<I...>) {
+        return std::array<std::pmr::vector<uint8_t>, nanoavb::MAX_AVB_INTERFACES>{
+            std::pmr::vector<uint8_t>(HELD_SLOTS * held_octets(config, I), resource)...};
+    }(std::make_index_sequence<nanoavb::MAX_AVB_INTERFACES>{});
+}
+
+auto TalkerStreams::store_held(size_t const i, std::span<uint8_t const> const payload) noexcept -> uint8_t
+{
+    auto const slot = static_cast<uint8_t>(held_next_.at(i)++ % HELD_SLOTS);
+    std::ranges::copy(payload, held_bytes_.at(i).begin() + static_cast<ptrdiff_t>(slot * held_octets(config_, i)));
+    return slot;
+}
+
+auto TalkerStreams::held_avtpdu(size_t const i, HeldFrame const& frame) const noexcept -> std::span<uint8_t const>
+{
+    return std::span<uint8_t const>{held_bytes_.at(i)}.subspan(frame.slot * held_octets(config_, i), frame.length);
 }
 
 void TalkerStreams::send_on(
@@ -698,8 +723,7 @@ void TalkerStreams::send_held(uint16_t const avb_interface, StreamPort& port, ui
 {
     // Every frame due by now: more than one after a late wake, sent back to back to catch up.
     while (auto const frame = held_.at(avb_interface).try_consume_due(now_ns)) {
-        send_on(
-            port, avb_interface, frame->dest_mac, std::span<uint8_t const>{frame->bytes}.first(frame->length), frame->tap_gptp_ns);
+        send_on(port, avb_interface, frame->dest_mac, held_avtpdu(avb_interface, *frame), frame->tap_gptp_ns);
     }
 }
 

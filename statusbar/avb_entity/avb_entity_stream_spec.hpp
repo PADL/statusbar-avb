@@ -31,11 +31,13 @@
 #include "statusbar/avtp/avtp_stream_common.hpp"
 #include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/avtp/avtp_types.hpp"
+#include "statusbar/nanoavb/nanoavb_base.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/status/status.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -246,6 +248,15 @@ inline constexpr uint16_t MAX_AAF_INPUT_CHANNELS = 64;
 /// exactly from its timestamps-per-PDU. Returns 0 for StreamKind::other or a
 /// format with an unknown rate.
 [[nodiscard]] auto srp_max_frame_size(StreamFormatFields const& format) noexcept -> uint16_t;
+
+/// The largest AVTPDU a talker of @p specs on each AVB interface sends, under
+/// any format its STREAM_OUTPUT lists in configuration @p config_idx of
+/// @p storage (srp_max_frame_size: one sample of headroom): the room a frame
+/// held for its departure needs. 0 for an interface with no talker. A stream
+/// on an interface past nanoavb::MAX_AVB_INTERFACES counts for the last.
+[[nodiscard]] auto largest_talker_frames(
+    StreamSpecs const& specs, atdecc::aem::DescriptorStorage const& storage, uint16_t config_idx)
+    -> std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES>;
 
 /// The MSRP TSpec max_frame_size for @p format under Milan v1.3: Table 4.4
 /// sizes the frame exactly, AVTPDU header plus the nominal payload (AAF

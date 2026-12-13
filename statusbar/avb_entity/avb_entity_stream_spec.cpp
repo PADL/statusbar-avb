@@ -166,6 +166,35 @@ auto milan_srp_max_frame_size(StreamFormatFields const& format) noexcept -> uint
     return tspec_frame_size(format, 0);
 }
 
+namespace {
+
+/// The largest srp_max_frame_size() of @p spec's current format and of each format its
+/// STREAM_OUTPUT descriptor in configuration @p config_idx of @p storage lists.
+auto largest_listed_frame(atdecc::aem::DescriptorStorage const& storage, uint16_t const config_idx, StreamSpec const& spec)
+    -> uint16_t
+{
+    auto const desc = load_descriptor<DescriptorStream>(storage, config_idx, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, spec.index);
+    size_t const listed = desc ? desc->held_format_count() : 0;
+    uint16_t largest = srp_max_frame_size(spec.format);
+    for (size_t f = 0; f < listed; ++f) {
+        largest = std::max(largest, srp_max_frame_size(decode_stream_format(desc->stream_formats.at(f).to_uint64())));
+    }
+    return largest;
+}
+
+}  // namespace
+
+auto largest_talker_frames(StreamSpecs const& specs, atdecc::aem::DescriptorStorage const& storage, uint16_t const config_idx)
+    -> std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES>
+{
+    std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES> largest{};
+    for (auto const& spec : specs) {
+        auto& room = largest.at(std::min<size_t>(spec.avb_interface_index, largest.size() - 1U));
+        room = std::max(room, largest_listed_frame(storage, config_idx, spec));
+    }
+    return largest;
+}
+
 auto common_audio_sample_rate(StreamSpecs const& specs, uint32_t const fallback_hz) -> StatusValue<uint32_t>
 {
     uint32_t rate = 0;
