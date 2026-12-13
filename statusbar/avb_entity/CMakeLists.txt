@@ -8,6 +8,7 @@ statusbar_add_module(
   avb_entity_stereo_io.cpp
   avb_entity_am824_io.cpp
   avb_entity_audio_io.cpp
+  avb_entity_audio_plan.cpp
   avb_entity_tone_generator.cpp
   avb_entity_tone_set.cpp
   avb_entity_am824_aaf_bridge.cpp

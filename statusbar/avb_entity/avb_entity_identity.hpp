@@ -120,8 +120,11 @@ template <typename Bytes>
 /// and the handler patches in what a static blob cannot hold: the ENTITY
 /// identity and the AVB_INTERFACE's network and gPTP fields. The interface's
 /// MAC is the one the config tells, else the one the system reports.
-[[nodiscard]] inline auto identity_handler(AvbEntityAudioIOConfig const& config, nanoavb::DescriptorStorage const& storage)
-    -> EntityIdentityDescriptorHandler
+/// Its run-time tables take their room from @p resource.
+[[nodiscard]] inline auto identity_handler(
+    AvbEntityAudioIOConfig const& config,
+    nanoavb::DescriptorStorage const& storage,
+    std::pmr::memory_resource* const resource = std::pmr::get_default_resource()) -> EntityIdentityDescriptorHandler
 {
     return EntityIdentityDescriptorHandler{
         storage,
@@ -130,7 +133,8 @@ template <typename Bytes>
         config.firmware_version,
         config.entity_name,
         config.interface_mac ? config.interface_mac : net::read_interface_mac(config.interface_name),
-        /*patch_avb_interface=*/true};
+        /*patch_avb_interface=*/true,
+        resource};
 }
 
 inline void apply_node_identity_defaults(

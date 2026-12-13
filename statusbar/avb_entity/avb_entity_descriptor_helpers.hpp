@@ -170,8 +170,9 @@ class EntityIdentityDescriptorHandler : public nanoavb::DescriptorStorageHandler
         std::string_view firmware_version,
         std::string_view entity_name,
         std::optional<ieee::Eui48> iface_mac,
-        bool patch_avb_interface)
-        : DescriptorStorageHandler{storage}
+        bool patch_avb_interface,
+        std::pmr::memory_resource* const resource = std::pmr::get_default_resource())
+        : DescriptorStorageHandler{storage, resource}
         , entity_id_{entity_id}
         , entity_model_id_{entity_model_id}
         , firmware_version_{firmware_version}

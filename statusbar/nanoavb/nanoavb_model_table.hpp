@@ -167,4 +167,44 @@ class ModelSlots
     size_t size_{0};
 };
 
+/// Deletes what make_model_ptr() made: destroyed, and its room given back to the resource it came from.
+template <typename T>
+struct ModelDelete
+{
+    std::pmr::memory_resource* resource{nullptr};
+
+    void operator()(T* const made) const noexcept
+    {
+        std::destroy_at(made);
+        resource->deallocate(made, sizeof(T), alignof(T));
+    }
+};
+
+/// Gives room taken for an object back to its resource, the object never made.
+struct ModelRoomRelease
+{
+    std::pmr::memory_resource* resource{nullptr};
+    size_t size{0};
+    size_t alignment{0};
+
+    void operator()(void* const room) const noexcept { resource->deallocate(room, size, alignment); }
+};
+
+/// One object whose room came from a memory resource: an entity's part, made when the entity is.
+template <typename T>
+using ModelPtr = std::unique_ptr<T, ModelDelete<T>>;
+
+/// A @p T made from @p args in room taken from @p resource: one allocation, given back when the
+/// pointer lets it go.
+template <typename T, typename... Args>
+[[nodiscard]] auto make_model_ptr(std::pmr::memory_resource* const resource, Args&&... args) -> ModelPtr<T>
+{
+    void* const room = resource->allocate(sizeof(T), alignof(T));
+    // The room goes back if the constructor throws, as a new-expression's would.
+    std::unique_ptr<void, ModelRoomRelease> guard{room, ModelRoomRelease{resource, sizeof(T), alignof(T)}};
+    T* const made = std::construct_at(static_cast<T*>(room), std::forward<Args>(args)...);
+    (void)guard.release();  // the object owns the room now
+    return ModelPtr<T>{made, ModelDelete<T>{resource}};
+}
+
 }  // namespace statusbar::nanoavb

@@ -95,7 +95,8 @@ AvbEntityKit::AvbEntityKit(
     , clock_source_kinds_{clock_source_kinds(handler.storage())}
     , host_{handler, default_adp_advertiser_config(), talker_specs_.size(), 4, listener_specs_.size()}
     , gate_{config.gate_talker_on_listener, host_.components()}
-    , talker_{std::make_unique<TalkerStreams>(
+    , talker_{nanoavb::make_model_ptr<TalkerStreams>(
+          memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource(),
           TalkerStreamsConfig{
               .sample_rate = sample_rate,
               .vlan_id = config.vlan_id,
@@ -334,14 +335,16 @@ void AvbEntityKit::make_listener_streams(
     if (listener_specs_.empty()) {
         return;
     }
-    listener_ = std::make_unique<ListenerStreams>(
+    auto* const resource = memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource();
+    listener_ = nanoavb::make_model_ptr<ListenerStreams>(
+        resource,
         config_.lock_tolerance_ns,
         sample_rate_,
         host_.components(),
         last_gptp_ns,
         audio_sink,
         listener_specs_.size(),
-        memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource());
+        resource);
     listener_->set_presentation_offset_ns(effective_presentation_offset_ns(config_));
 }
 

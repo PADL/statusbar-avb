@@ -1280,10 +1280,10 @@ class AvbEntityKit
 
     /// Stream TX path: spec-shaped serializer slots + TX counters + capture
     /// recorder on stream_port_. Binds the ENTITY's media clock + gPTP atomic.
-    std::unique_ptr<TalkerStreams> talker_;
+    nanoavb::ModelPtr<TalkerStreams> talker_;
 
     /// Stream RX path (only allocated when the blob declares stream inputs).
-    std::unique_ptr<ListenerStreams> listener_{};
+    nanoavb::ModelPtr<ListenerStreams> listener_{};
 
     /// The stream RX socket handler when config.stream_rx_rt_timer keeps it
     /// out of the reactor (drained via drain_stream_rx()).

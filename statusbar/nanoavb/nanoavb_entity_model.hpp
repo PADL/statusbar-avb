@@ -54,6 +54,28 @@ struct EntityModelConfig
     size_t max_audio_clusters = default_max_audio_clusters;
     size_t max_audio_maps = default_max_audio_maps;
     size_t max_controls = default_max_controls;
+
+    /// Room for no descriptor: a model that holds none, for an entity whose descriptors a handler serves.
+    [[nodiscard]] static constexpr auto none() noexcept -> EntityModelConfig
+    {
+        return EntityModelConfig{
+            .max_configurations = 0,
+            .max_audio_units = 0,
+            .max_stream_inputs = 0,
+            .max_stream_outputs = 0,
+            .max_jack_inputs = 0,
+            .max_jack_outputs = 0,
+            .max_avb_interfaces = 0,
+            .max_clock_sources = 0,
+            .max_clock_domains = 0,
+            .max_locales = 0,
+            .max_strings = 0,
+            .max_stream_port_inputs = 0,
+            .max_stream_port_outputs = 0,
+            .max_audio_clusters = 0,
+            .max_audio_maps = 0,
+            .max_controls = 0};
+    }
 };
 
 //

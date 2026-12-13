@@ -22,6 +22,7 @@
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/avb_entity/avb_entity_aaf_reframe.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
+#include "statusbar/avb_entity/avb_entity_audio_plan.hpp"
 #include "statusbar/avb_entity/avb_entity_crf_clock_recovery.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avb_entity/avb_entity_host.hpp"
@@ -108,7 +109,7 @@ class AvbEntityAudioIO
     /// SAMPLE_RATE (96 kHz), so each CRF timestamp covers SAMPLE_RATE/CRF_BASE_FREQUENCY
     /// (= 2) audio samples -- the on-wire timestamp values stay spaced at
     /// 1/CRF_BASE_FREQUENCY s. Must divide SAMPLE_RATE evenly.
-    static constexpr uint32_t CRF_BASE_FREQUENCY = 48000;
+    static constexpr uint32_t CRF_BASE_FREQUENCY = AUDIO_CRF_BASE_FREQUENCY;
     static_assert(SAMPLE_RATE % CRF_BASE_FREQUENCY == 0, "CRF base must divide the audio sample rate");
 
     /// Tunnel stream_id redundancy constants (canonical definition + full
@@ -268,6 +269,9 @@ class AvbEntityAudioIO
         kit_.listener()->set_consume_timed(stream_index, std::move(fn));
     }
 
+    /// The kit the entity is built on, for a test that opens its stream ports itself (test ports).
+    [[nodiscard]] auto kit() noexcept -> AvbEntityKit& { return kit_; }
+    [[nodiscard]] auto kit() const noexcept -> AvbEntityKit const& { return kit_; }
     [[nodiscard]] auto components() -> nanoavb::NanoAvbComponents& { return kit_.host().components(); }
     [[nodiscard]] auto components() const -> nanoavb::NanoAvbComponents const& { return kit_.host().components(); }
     [[nodiscard]] auto net_handlers() -> nanoavb::NanoAvbNetHandlers* { return kit_.host().net_handlers(); }
