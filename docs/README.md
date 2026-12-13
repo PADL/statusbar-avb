@@ -25,6 +25,7 @@ Release notes are in the statusbar umbrella repository, under
 | Guide | What it covers |
 |---|---|
 | [ENTITY_CONSTRUCTION_KIT.md](ENTITY_CONSTRUCTION_KIT.md) | The entity kit: profiles, counters, the talker gate, clock sources and media clock recovery (CRF and AM824), the AM824 <-> AAF bridge, saved state |
+| [MEMORY_BUDGET.md](MEMORY_BUDGET.md) | What an entity holds once it is made, part by part, its budget test, and where the room goes |
 | [AEM_ENTITY_MODEL.md](AEM_ENTITY_MODEL.md) | The AEM entity model in C++ and where the descriptor blobs come from |
 | [NANOAVB_ARCHITECTURE.md](NANOAVB_ARCHITECTURE.md) | The nanoavb stack under every entity: its components, the supervisor, start-up and threading |
 | [ATDECC_DESCRIPTOR_2013_COMPAT.md](ATDECC_DESCRIPTOR_2013_COMPAT.md) | IEEE 1722.1-2013 and -2021 descriptor lengths, and the zero-copy cast |
