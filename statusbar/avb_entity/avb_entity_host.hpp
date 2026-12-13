@@ -471,6 +471,8 @@ class AvbEntityHost
 
     /// What the host holds, the components' protocols among it (MemoryMap).
     void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
+    /// map_memory()'s parts kept for each AVB interface, the control plane start() makes among them.
+    void map_interfaces(nanoavb::MemoryMap& map, std::string_view at) const;
 
   private:
     /// Scan configuration 0's CONTROL descriptors for the standard IDENTIFY

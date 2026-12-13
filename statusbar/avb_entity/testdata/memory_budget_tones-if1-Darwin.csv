@@ -41,6 +41,7 @@ tones entity/kit/host/components/Milan ACMP listener,12608
 tones entity/kit/host/components/(other members and padding),448
 tones entity/kit/host/log channels,35392
 tones entity/kit/host/interface runs,1920
+tones entity/kit/host/gPTP facts,64
 tones entity/kit/host/AVB info,128
 tones entity/kit/host/(other members and padding),640
 tones entity/kit/dynamic audio maps/mappings,128

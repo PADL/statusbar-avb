@@ -21,6 +21,7 @@
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/nanoavb/nanoavb.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/test/test_data.hpp"
@@ -395,6 +396,26 @@ constexpr TimePoint START{std::chrono::seconds{1}};
 // READ_DESCRIPTOR of every descriptor of the model answers the same octets: the blob as served, with
 // the entity's own fields patched in (the ENTITY's identity, the AVB_INTERFACE's gPTP state, the
 // current formats and names).
+// What start() makes is in the entity's memory map once it is started: here each interface's control
+// plane (a bridge's talker transit times too, which the tones entity has none of). A created entity's
+// map has no control plane (the map tool's).
+TEST(tones_equivalence, a_started_entitys_map_shows_what_start_made)
+{
+    Both both;
+    auto const has = [](nanoavb::MemoryMap const& map, std::string_view const name) {
+        return std::ranges::any_of(map.parts(), [name](nanoavb::MemoryPart const& part) {
+            return part.path.ends_with(name) && part.heap && part.bytes > 0;
+        });
+    };
+    nanoavb::MemoryMap created;
+    both.tones->map_memory(created);
+    EXPECT_FALSE(has(created, "control plane of interface 0"));
+    both.bring_up(START);
+    nanoavb::MemoryMap started;
+    both.tones->map_memory(started);
+    EXPECT_TRUE(has(started, "control plane of interface 0"));
+}
+
 TEST(tones_equivalence, every_descriptor_reads_the_same)
 {
     Both both;

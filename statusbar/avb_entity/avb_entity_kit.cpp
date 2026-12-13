@@ -3493,6 +3493,9 @@ void AvbEntityKit::map_stream_paths(nanoavb::MemoryMap& map, std::string_view co
             map, map.block(at, "listener streams", sizeof(ListenerStreams), MemoryKind::fixed, "from the entity's resource"));
     }
     audio_maps_.map_memory(map, map.member(at, "dynamic audio maps", sizeof(audio_maps_), MemoryKind::fixed));
+    if (transit_times_ != nullptr) {
+        map.block(at, "talker transit times", sizeof(TalkerTransitTimes), MemoryKind::fixed, "made at start(), on the global heap");
+    }
 }
 
 void AvbEntityKit::map_per_stream(nanoavb::MemoryMap& map, std::string_view const at) const

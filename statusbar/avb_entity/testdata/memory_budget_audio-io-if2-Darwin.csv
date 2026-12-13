@@ -41,8 +41,9 @@ audio entity/kit/host/components/Milan ACMP listener,12608
 audio entity/kit/host/components/(other members and padding),448
 audio entity/kit/host/log channels,35392
 audio entity/kit/host/interface runs,3840
+audio entity/kit/host/gPTP facts,128
 audio entity/kit/host/AVB info,128
-audio entity/kit/host/(other members and padding),640
+audio entity/kit/host/(other members and padding),704
 audio entity/kit/dynamic audio maps/mappings,128
 audio entity/kit/dynamic audio maps/port keys,64
 audio entity/kit/dynamic audio maps/next set,128

@@ -983,6 +983,13 @@ void AvbEntityHost::map_memory(nanoavb::MemoryMap& map, std::string_view const a
     using nanoavb::MemoryKind;
     components_.map_memory(map, map.member(at, "components", sizeof(components_), MemoryKind::fixed));
     map.member(at, "log channels", sizeof(ctl_log_channel_) + sizeof(media_log_channel_), MemoryKind::fixed, "256 and 64 lines");
+    map_interfaces(map, at);
+    map.member(at, "AVB info", sizeof(last_avb_info_) + sizeof(propagation_delay_told_ns_), MemoryKind::fixed);
+}
+
+void AvbEntityHost::map_interfaces(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    using nanoavb::MemoryKind;
     map.member(at, "interface runs", sizeof(runs_), MemoryKind::build, "STATUSBAR_MAX_AVB_INTERFACES");
     map.member(at, "gPTP facts", sizeof(gptp_), MemoryKind::build, "STATUSBAR_MAX_AVB_INTERFACES");
     map.member(
@@ -991,7 +998,17 @@ void AvbEntityHost::map_memory(nanoavb::MemoryMap& map, std::string_view const a
         sizeof(sources_),
         MemoryKind::platform,
         "STATUSBAR_GPTP_SOURCE: a ptp4l management client or nothing, for each interface");
-    map.member(at, "AVB info", sizeof(last_avb_info_) + sizeof(propagation_delay_told_ns_), MemoryKind::fixed);
+    // Made by start_control_plane(), so only a started host has them.
+    for (uint16_t i = 0; i < run_count_; ++i) {
+        if (run(i).net_handlers != nullptr) {
+            map.block(
+                at,
+                "control plane of interface " + std::to_string(i),
+                sizeof(nanoavb::NanoAvbNetHandlers),
+                MemoryKind::platform,
+                "made at start(): its protocols' sockets, on the global heap");
+        }
+    }
 }
 
 }  // namespace statusbar::avb_entity
