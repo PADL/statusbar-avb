@@ -1516,20 +1516,47 @@ class AvbEntityKit
     auto publish_measured(uint16_t control_index, std::span<uint8_t const> value) -> bool;
     /// One unsolicited GET_CONTROL response of CONTROL @p control_index with the values @p value.
     void tell_measured_control(uint16_t control_index, std::span<uint8_t const> value);
-    /// The one LINEAR_FLOAT @p value as the measured value of CONTROL @p control_index.
-    void publish_reading(uint16_t control_index, float value);
+    /// The items of a reading, INT16 each, one after another as a GET_CONTROL carries them.
+    using Readings = sg14::inplace_vector<uint8_t, MAX_SAVED_CONTROL_VALUE_OCTETS>;
+    static constexpr size_t READING_ITEM_OCTETS = sizeof(int16_t);
+    /// A CONTROL of the model that shows a reading, and the power of ten its units carry: the scale
+    /// its items are written in (-1 for tenths).
+    struct ReadingControl
+    {
+        uint16_t index{0};
+        int8_t multiplier{0};
+    };
+    /// The current items of the reading CONTROL @p control_index: what was measured last, or else
+    /// what the model authors.
+    [[nodiscard]] auto current_readings(uint16_t control_index) const -> Readings;
+    /// @p value as item @p item of @p readings.
+    static void put_reading(Readings& readings, size_t item, int16_t value);
+    /// @p readings as the measured values of CONTROL @p control_index: the registered controllers
+    /// are told once, of all its items, when any of them changed. The control's descriptor is served
+    /// with the u bit of its value type set while not @p every_item_read (IEEE 1722.1-2021 7.3.6.1:
+    /// the value "is not known or does not yet exist"), and without it once every item was.
+    void publish_readings(uint16_t control_index, Readings const& readings, bool every_item_read);
     /// What end_cycle() does for the controls: a kept value saved when its save is due, and the host's
     /// sensors read when a reading is.
     void follow_controls(int64_t now_ns);
     /// The host's sensors read and shown when a reading is due (config sensors_period_ms): each
     /// reading the model has a control for, and no other. end_cycle() calls it.
     void poll_host_sensors(int64_t now_ns);
-    /// The model's controls for the host's readings, by their symbols.
+    /// The model's controls for the host's readings, by their symbols, and the sensors the
+    /// configuration names.
     void find_host_sensor_controls();
-    void publish_cpu_temperature();
+    /// The CONTROL of @p symbol when the model has one that shows readings (shows_readings): an
+    /// array of INT16 items. A reading is put in no other.
+    [[nodiscard]] auto reading_control(std::string_view symbol) const -> std::optional<ReadingControl>;
+    void publish_temperatures();
+    /// The temperatures of the sensors the configuration names as the items of @p readings, in the
+    /// scale of @p multiplier. The number of items read.
+    [[nodiscard]] auto take_temperatures(Readings& readings, int8_t multiplier) const -> size_t;
     void publish_cpu_usage();
-    /// CPU @p cpu's usage since the reading before, from its times @p now, when it has a control.
-    void publish_cpu_usage_of(size_t cpu, std::optional<CpuTimes> const& now);
+    /// The usage of each CPU between the readings @p before and @p now of its times, as its item of
+    /// @p readings in the scale of @p multiplier. The number of items read.
+    [[nodiscard]] static auto take_cpu_usages(
+        Readings& readings, CpuTimesByNumber const& before, CpuTimesByNumber const& now, int8_t multiplier) -> size_t;
     /// The saved control values back in force (keep_control_value), each as a SET_CONTROL of it.
     void restore_control_values();
     void restore_control_value(SavedControlValue const& saved);
@@ -1701,12 +1728,14 @@ class AvbEntityKit
     TalkerGateFn on_talker_gate_changed_{};
     /// The end of the counters' observation interval (end_cycle), unset before the first.
     std::optional<int64_t> next_counters_fold_ns_{};
-    /// The host's own readings (avb_entity_host_sensors.hpp): the read-only CONTROLs of the model that
-    /// show them, found at the first poll, and the CPU times of the reading before.
+    /// The host's own readings (avb_entity_host_sensors.hpp): the two read-only CONTROLs of the model
+    /// that show them and the sensors the temperature control's items are of, found at the first
+    /// poll, and the CPU times of the reading before.
     struct HostSensorControls
     {
-        std::optional<uint16_t> cpu_temperature{};
-        std::array<std::optional<uint16_t>, MAX_SENSED_CPUS> cpu_usage{};
+        std::optional<ReadingControl> temperature{};
+        std::optional<ReadingControl> cpu_usage{};
+        std::vector<std::string> temperature_sensors{};
         CpuTimesByNumber cpu_times{};
     };
     HostSensorControls host_sensors_{};
