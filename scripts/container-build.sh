@@ -51,8 +51,8 @@ IMAGE="localhost/statusbar-deb-builder:$DEBIAN_VERSION-$TARGET_ARCH-$STATUSBAR_T
 # revision (version becomes 1.2.0-<rev>), so every rebuild produces a
 # strictly-newer package and `apt-get install` always upgrades it instead of
 # skipping a same-version reinstall. The upstream version (1.2.0) is bumped only
-# on real releases. Overridable; the umbrella container-build.sh sets one shared
-# value per run so a multi-package build gets a consistent revision.
+# on real releases. Overridable; the umbrella's scripts/container-build.sh sets
+# one shared value per run so a multi-package build gets a consistent revision.
 DEB_REVISION="${STATUSBAR_DEB_REVISION:-$(date -u +%Y%m%d%H%M%S)}"
 
 # Package version = the tree's latest release tag, resolved HERE on the host:
@@ -136,7 +136,7 @@ check_mountable "$DEB_OUTPUT"
 for d in $DEPS; do
   if ! ls "$DEB_OUTPUT"/statusbar-"$d"-dev_*.deb >/dev/null 2>&1; then
     echo "error: dependency statusbar-$d is not built (no .deb in $DEB_OUTPUT)" >&2
-    echo "       build dependencies first via the top-level container-build.sh" >&2
+    echo "       build dependencies first via the umbrella's scripts/container-build.sh" >&2
     exit 1
   fi
 done

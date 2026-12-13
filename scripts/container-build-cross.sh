@@ -51,9 +51,9 @@ fi
 # Debian package revision: a monotonic build id appended as the package's
 # Debian revision (version becomes x.y.z-<rev>), so every rebuild produces a
 # strictly-newer package and apt always upgrades instead of refusing an
-# equal-or-older version. The umbrella container-build-cross.sh exports one
-# shared STATUSBAR_DEB_REVISION per run so a multi-package build gets a
-# consistent revision.
+# equal-or-older version. The umbrella's scripts/container-build-cross.sh
+# exports one shared STATUSBAR_DEB_REVISION per run so a multi-package build
+# gets a consistent revision.
 DEB_REVISION="${STATUSBAR_DEB_REVISION:-$(date -u +%Y%m%d%H%M%S)}"
 
 # Package version = the tree's latest release tag, resolved HERE on the host:
