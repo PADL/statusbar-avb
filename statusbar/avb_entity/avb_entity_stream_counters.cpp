@@ -3,6 +3,8 @@
 
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 
+#include "statusbar/avb_entity/avb_entity_stream_margin_chosen.hpp"
+
 #include <format>
 #include <iterator>
 #include <utility>
@@ -42,11 +44,15 @@ void tally_presentation_margin(StreamInputCounters& c, uint32_t const avtp_ts, i
         return;
     }
     int32_t const diff = static_cast<int32_t>(avtp_ts - static_cast<uint32_t>(gptp_now_ns));
-    c.margin.update(diff);
-    c.margin_histogram.update(diff);
+    if constexpr (KEEP_MARGIN_STATS) {
+        c.margin.update(diff);
+        c.margin_histogram.update(diff);
+        if (diff < 0) {
+            c.lateness.update(-static_cast<int64_t>(diff));
+        }
+    }
     if (diff < 0) {
         c.late_timestamp.fetch_add(1, relaxed);
-        c.lateness.update(-static_cast<int64_t>(diff));
     } else if (static_cast<uint32_t>(diff) > EARLY_THRESHOLD_NS) {
         c.early_timestamp.fetch_add(1, relaxed);
     }

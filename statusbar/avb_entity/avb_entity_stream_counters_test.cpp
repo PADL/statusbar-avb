@@ -9,6 +9,7 @@
 
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 
+#include "statusbar/avb_entity/avb_entity_stream_margin_chosen.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
@@ -374,6 +375,9 @@ TEST(stream_counters, a_started_input_begins_from_the_stream_as_it_is)
 
 TEST(stream_counters, margin_stats_record_how_late_and_how_early)
 {
+    if (!statusbar::avb_entity::KEEP_MARGIN_STATS) {
+        SKIP("STATUSBAR_STREAM_MARGIN=counts keeps no margin statistics");
+    }
     StreamInputCounters c;
     // gPTP now = 10 ms. Stamps at +900 us, +950 us (healthy), -20 us, -40 us (late).
     constexpr uint64_t NOW = 10'000'000;
@@ -407,8 +411,38 @@ TEST(stream_counters, margin_stats_record_how_late_and_how_early)
     EXPECT_EQ(late.sum_ns, 60'000);
 }
 
+// LATE_TIMESTAMP and EARLY_TIMESTAMP count whatever STATUSBAR_STREAM_MARGIN keeps besides.
+TEST(stream_counters, late_and_early_are_counted_with_or_without_the_statistics)
+{
+    StreamInputCounters c;
+    constexpr uint64_t NOW = 100'000'000;
+    int64_t const margins[] = {900'000, -20'000, 60'000'000, -1};
+    uint8_t seq = 0;
+    for (auto const m : margins) {
+        tally_stream_input_packet(
+            c,
+            seq++,
+            static_cast<uint32_t>(static_cast<int64_t>(NOW) + m),
+            true,
+            false,
+            false,
+            true,
+            SAMPLES_PER_PKT,
+            false,
+            NOW,
+            LOCK_TOL_NS,
+            FS);
+    }
+    EXPECT_EQ(c.late_timestamp.load(), 2U);
+    EXPECT_EQ(c.early_timestamp.load(), 1U);
+    EXPECT_EQ(c.margin.count(), statusbar::avb_entity::KEEP_MARGIN_STATS ? 4 : 0);
+}
+
 TEST(stream_counters, margin_histogram_bins_by_presentation_offset)
 {
+    if (!statusbar::avb_entity::KEEP_MARGIN_STATS) {
+        SKIP("STATUSBAR_STREAM_MARGIN=counts keeps no margin statistics");
+    }
     StreamInputCounters c;
     // 1 ms offset: [-500 us, +1.5 ms) in 15.625 us bins. A stamp 900 us ahead
     // lands in bin (900000 + 500000) / 15625 = 89; one 20 us late in bin 30.
@@ -457,6 +491,9 @@ TEST(stream_counters, margin_skipped_without_gptp_now)
 
 TEST(stream_counters, timing_report_names_the_input_and_the_late_frames)
 {
+    if (!statusbar::avb_entity::KEEP_MARGIN_STATS) {
+        SKIP("STATUSBAR_STREAM_MARGIN=counts keeps no margin statistics");
+    }
     StreamInputCounters c;
     std::string report;
     statusbar::avb_entity::format_stream_input_timing_to(report, 2, c);

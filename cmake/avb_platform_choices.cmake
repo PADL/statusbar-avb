@@ -30,6 +30,16 @@ statusbar_platform_choice(
 statusbar_platform_choice(STATUSBAR_IDENTIFY_LED sysfs "sysfs;none"
                           "How an entity shows its IDENTIFY control")
 
+# What a listener keeps of each received AVTPDU's presentation margin (its
+# avtp_timestamp less gPTP now): stats keeps the LATE_TIMESTAMP and
+# EARLY_TIMESTAMP counters and, for the exit report and the margin CSV, the
+# margin's statistics, the lateness's, and a 128-bin histogram
+# (avb_entity_stream_margin.hpp); counts keeps the two counters alone
+# (avb_entity_stream_margin_counts.hpp), for a board where the statistics'
+# 64-bit atomics take a lock each, and nothing prints them.
+statusbar_platform_choice(STATUSBAR_STREAM_MARGIN stats "stats;counts"
+                          "What a listener keeps of each AVTPDU's margin")
+
 # The headers avb's choices pick, written under DIR, the build's generated
 # include root.
 function(statusbar_avb_platform_headers dir)
@@ -37,6 +47,8 @@ function(statusbar_avb_platform_headers dir)
                           STATUSBAR_GPTP_SOURCE)
   statusbar_choice_header(${dir} avb_entity avb_entity_identify_led
                           STATUSBAR_IDENTIFY_LED)
+  statusbar_choice_header(${dir} avb_entity avb_entity_stream_margin
+                          STATUSBAR_STREAM_MARGIN)
 endfunction()
 
 # avb's chosen platform files, as absolute paths under AVB_ROOT/statusbar, for a
