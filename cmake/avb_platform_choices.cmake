@@ -23,11 +23,20 @@ statusbar_platform_choice(
   STATUSBAR_STATE_STORE files "files;none"
   "Where an entity keeps what it saves across a restart")
 
+# How an entity shows its IDENTIFY control (Milan v1.3 5.3.12): sysfs blinks a
+# kernel LED class LED through its files (avb_entity_identify_led.hpp); none
+# keeps the state and shows it nowhere (avb_entity_identify_led_none.hpp), for a
+# board with no such LED, which then links no file streams for it.
+statusbar_platform_choice(STATUSBAR_IDENTIFY_LED sysfs "sysfs;none"
+                          "How an entity shows its IDENTIFY control")
+
 # The headers avb's choices pick, written under DIR, the build's generated
 # include root.
 function(statusbar_avb_platform_headers dir)
   statusbar_choice_header(${dir} avb_entity avb_entity_gptp_source
                           STATUSBAR_GPTP_SOURCE)
+  statusbar_choice_header(${dir} avb_entity avb_entity_identify_led
+                          STATUSBAR_IDENTIFY_LED)
 endfunction()
 
 # avb's chosen platform files, as absolute paths under AVB_ROOT/statusbar, for a

@@ -35,7 +35,7 @@
 #include "statusbar/avb_entity/avb_entity_entity_name_file.hpp"
 #include "statusbar/avb_entity/avb_entity_host.hpp"
 #include "statusbar/avb_entity/avb_entity_host_sensors.hpp"
-#include "statusbar/avb_entity/avb_entity_identify_led.hpp"
+#include "statusbar/avb_entity/avb_entity_identify_led_chosen.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
