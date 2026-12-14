@@ -175,6 +175,67 @@ TEST(media_clock_generator, long_run_float_accumulator_stays_accurate)
     EXPECT_TRUE(std::llabs(step - std::llround(12.0 * slope)) <= 1);
 }
 
+// index_for() is timestamp_for() backwards: over a long run, at r = 1 and 0.1 % either way, every
+// sample of the last packets and of packets well before them maps back to its own index, and a time
+// between two samples maps to the nearer.
+TEST(media_clock_generator, index_for_inverts_timestamp_for)
+{
+    for (double const r : {1.0, 1.001, 0.999}) {
+        MediaClockGenerator mc{};
+        for (std::uint64_t k = 0; k < 100'000; ++k) {  // 12.5 s of packets
+            (void)mc.advance(k_base + (k * k_wake_ns), r, 12);
+        }
+        auto const last = static_cast<std::int64_t>(mc.samples_emitted());
+        for (std::int64_t n = last - 20'000; n < last + 200; ++n) {
+            EXPECT_EQ(mc.index_for(mc.timestamp_for(static_cast<std::uint64_t>(n))), n);
+        }
+        auto const t = mc.timestamp_for(static_cast<std::uint64_t>(last - 5));
+        auto const period = static_cast<std::uint64_t>(mc.ns_per_sample());
+        EXPECT_EQ(mc.index_for(t + (period / 3)), last - 5);
+        EXPECT_EQ(mc.index_for(t + ((2 * period) / 3)), last - 4);
+    }
+}
+
+// Every whole nanosecond the fractional phase carries is a place timestamp_for() rounds: across
+// a run of packets whose phase carries, each sample still maps back to itself.
+TEST(media_clock_generator, index_for_holds_across_the_fraction_carrying)
+{
+    MediaClockGenerator mc{};
+    for (std::uint64_t k = 0; k < 3; ++k) {
+        (void)mc.advance(k_base + (k * k_wake_ns), 1.000037, 12);
+    }
+    for (std::uint64_t k = 3; k < 3'000; ++k) {
+        auto const e = mc.advance(k_base + (k * k_wake_ns), 1.000037, 12);
+        for (std::uint64_t i = e.first_index; i < e.first_index + e.samples; ++i) {
+            EXPECT_EQ(mc.index_for(mc.timestamp_for(i)), static_cast<std::int64_t>(i));
+        }
+    }
+}
+
+// A re-anchor moves the grid onto the new timeline, and the indexes carry on: a time on the new
+// timeline maps to the index the packet after the step has, and to none of the old timeline's.
+TEST(media_clock_generator, index_for_follows_a_reanchor)
+{
+    MediaClockGenerator mc{};
+    for (std::uint64_t k = 0; k < 100; ++k) {
+        (void)mc.advance(k_base + (k * k_wake_ns), 1.0, 12);
+    }
+    std::uint64_t const jumped = k_base + (100ULL * k_wake_ns) + 10'000'000'000ULL;
+    auto const e = mc.advance(jumped, 1.0, 12);
+    EXPECT_EQ(mc.step_count(), std::uint64_t{1});
+    EXPECT_EQ(mc.index_for(mc.timestamp_for(e.first_index)), static_cast<std::int64_t>(e.first_index));
+    EXPECT_EQ(mc.index_for(jumped + 1'000'000), static_cast<std::int64_t>(e.first_index));
+}
+
+// A time before the anchor's first sample is a negative index, not one wrapped past 2^63.
+TEST(media_clock_generator, index_for_before_the_anchor_is_negative)
+{
+    MediaClockGenerator mc{};
+    (void)mc.advance(k_base, 1.0, 12);
+    auto const first = mc.timestamp_for(0);
+    EXPECT_EQ(mc.index_for(first - (96ULL * 10'417ULL)), std::int64_t{-96});
+}
+
 //
 // Main test runner
 //

@@ -41,6 +41,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 
 namespace statusbar::ptpclient {
 
@@ -157,6 +158,21 @@ class MediaClockGenerator
         return base_ + static_cast<std::uint64_t>(pres_off);
     }
 
+    // The index of the sample this clock presents nearest @p presentation_ns: the
+    // inverse of timestamp_for(), told a presentation time (avtp_timestamp, the
+    // offset included), as a listener hands one in. A stream on this clock's
+    // media clock lands on its grid; one on another clock drifts across it. For
+    // every index the current packet reaches, index_for(timestamp_for(n)) == n.
+    // Signed: a time before the anchor's first sample is a negative index.
+    // Anchored only. The one division runs in double, as set_rate() does.
+    [[nodiscard]] std::int64_t index_for(std::uint64_t presentation_ns) const
+    {
+        auto const first = static_cast<std::int64_t>(packet_index0_);
+        auto const delta = static_cast<std::int64_t>(presentation_ns - timestamp_for(packet_index0_));
+        std::int64_t const guess = first + std::llround(static_cast<double>(delta) / slope_);
+        return nearest_index(guess, presentation_ns);
+    }
+
     [[nodiscard]] std::uint64_t samples_emitted() const noexcept { return n_; }
 
     // The gPTP time at which the media clock has run @p samples samples past
@@ -199,6 +215,25 @@ class MediaClockGenerator
         slope_ = nominal_period_ns_ * r;
         slope_int_ = static_cast<std::int64_t>(slope_);  // floor (slope_ > 0)
         slope_frac_ = static_cast<real_t>(slope_ - static_cast<double>(slope_int_));
+    }
+
+    // How far sample @p index is presented from @p t, in ns either way.
+    [[nodiscard]] std::uint64_t distance_ns(std::int64_t index, std::uint64_t t) const
+    {
+        std::uint64_t const at = timestamp_for(static_cast<std::uint64_t>(index));
+        return at > t ? at - t : t - at;
+    }
+
+    // Of @p guess and its two neighbours, the index presented nearest @p t (a tie
+    // keeps the guess, or of the neighbours the lower). The guess's division is
+    // off by under a sample, so the three hold the answer.
+    [[nodiscard]] std::int64_t nearest_index(std::int64_t guess, std::uint64_t t) const
+    {
+        std::int64_t best = guess;
+        for (std::int64_t const candidate : {guess - 1, guess + 1}) {
+            best = distance_ns(candidate, t) < distance_ns(best, t) ? candidate : best;
+        }
+        return best;
     }
 
     // Per-sample slope as a single small real_t (~10416.67 @ 96 kHz) for pacing.
