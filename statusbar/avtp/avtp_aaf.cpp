@@ -129,7 +129,7 @@ void store_int24(float const sample, std::span<uint8_t, 3> const out) noexcept
 
 void store_int32(float const sample, std::span<uint8_t, 4> const out) noexcept
 {
-    ieee::quadlet_t const raw{std::bit_cast<uint32_t>(float_to_aaf_int32(sample))};
+    ieee::quadlet_t const raw{std::bit_cast<uint32_t>(float_to_aaf_int32_rounded(sample))};
     span_copy(out, raw.span());
 }
 

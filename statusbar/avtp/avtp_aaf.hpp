@@ -15,6 +15,7 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -573,6 +574,28 @@ static_assert(offsetof(AafPdu, stream_data_length) == 20, "stream_data_length mu
         return -2147483648;
     }
     return static_cast<int32_t>(rounded);
+}
+
+/// float_to_aaf_int32() in float arithmetic, without branches: the same value for every float
+/// but NaN, which gives INT32_MIN here (avtp_aaf_test compares the two). Scaling by 2^31 is exact
+/// in float. std::lround rounds half away from zero, as float_to_aaf_int32() does, on a value
+/// clamped into int32 range: 2147483520 is the largest float below 2^31. From 2^31 up,
+/// float_to_aaf_int32() gives INT32_MAX, 127 more: @c top is 127 there and 0 below. On a
+/// Cortex-M7 built with -fno-math-errno this is float arithmetic, VMAXNM, VMINNM and VCVTA.
+[[nodiscard]] inline auto float_to_aaf_int32_rounded(float const sample) noexcept -> int32_t
+{
+    struct Range
+    {
+        float scale{2147483648.0F};
+        float lowest{-2147483648.0F};
+        float highest{2147483520.0F};
+        float above_highest{127.0F};
+    };
+    constexpr Range range{};
+    float const scaled = sample * range.scale;
+    auto const rounded = static_cast<int32_t>(std::lround(std::fmin(std::fmax(scaled, range.lowest), range.highest)));
+    auto const top = static_cast<int32_t>(std::fmin(std::fmax(scaled - range.highest, 0.0F), range.above_highest));
+    return rounded + top;
 }
 
 /// Reinterpret float bits as uint32_t for network serialization

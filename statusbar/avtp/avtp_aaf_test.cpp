@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -325,6 +326,47 @@ TEST(aaf_sample_convert_32, round_trip)
     int32_t const restored = float_to_aaf_int32(f);
     // Allow more error due to float precision limits
     EXPECT_TRUE(std::abs(original - restored) < 256);
+}
+
+/// The float-only conversion against the double one: the floats from -2 to 2 in steps of 2^-6
+/// of their unit in the last place, every float near each place where the rounding or the clamp
+/// changes, and a stride of all bit patterns (NaN aside).
+TEST(aaf_sample_convert_32, rounded_matches_reference)
+{
+    uint64_t mismatches = 0;
+    uint32_t first_bad_bits = 0;
+    auto const check = [&](float const f) {
+        if (!std::isnan(f) && float_to_aaf_int32_rounded(f) != float_to_aaf_int32(f)) {
+            first_bad_bits = mismatches == 0 ? std::bit_cast<uint32_t>(f) : first_bad_bits;
+            ++mismatches;
+        }
+    };
+    for (uint64_t bits = 0; bits <= 0xFFFFFFFFULL; bits += 4099) {
+        check(std::bit_cast<float>(static_cast<uint32_t>(bits)));
+    }
+    std::vector<float> const places{0.0F,          0.5F,          1.0F,          1.5F,
+                                    2.0F,          3.5F,          1000.5F,       8388607.5F,
+                                    8388608.0F,    16777216.5F,   1073741824.5F, 2147483520.0F,
+                                    2147483583.5F, 2147483584.0F, 2147483647.0F, 2147483648.0F,
+                                    2147483776.0F, 4294967296.0F, 3.0e38F,       std::numeric_limits<float>::infinity()};
+    for (float const place : places) {
+        for (float const sign : {1.0F, -1.0F}) {
+            float f = sign * place / 2147483648.0F;
+            for (int i = 0; i < 64; ++i) {
+                f = std::nextafter(f, -std::numeric_limits<float>::infinity());
+            }
+            for (int i = 0; i < 128; ++i) {
+                check(f);
+                f = std::nextafter(f, std::numeric_limits<float>::infinity());
+            }
+        }
+    }
+    for (uint32_t bits = 0; bits <= std::bit_cast<uint32_t>(2.0F); bits += 64) {
+        check(std::bit_cast<float>(bits));
+        check(-std::bit_cast<float>(bits));
+    }
+    EXPECT_EQ(mismatches, uint64_t{0});
+    EXPECT_EQ(first_bad_bits, uint32_t{0});
 }
 
 //
