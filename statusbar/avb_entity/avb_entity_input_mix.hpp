@@ -36,6 +36,7 @@
 
 #include "statusbar/audio/audio_presentation_queue.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
+#include "statusbar/itc/itc_counter.hpp"
 #include "statusbar/itc/itc_message_pipe.hpp"
 #include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/nanoavb/nanoavb_model_table.hpp"
@@ -86,20 +87,21 @@ class InputMix
         uint16_t channels{0};
     };
 
-    /// What an input has seen. Any thread reads them.
+    /// What an input has seen. Any thread reads them. The counts are itc::Count, as wide as the
+    /// build's STATUSBAR_COUNTER_BITS makes them; the fill is in frames.
     struct InputCounts
     {
-        uint64_t blocks{0};            ///< packets taken from the pipe
-        uint64_t blocks_dropped{0};    ///< packets the pipe had no room for
-        uint64_t frames_written{0};    ///< frames placed in the buffer
-        uint64_t frames_late{0};       ///< frames that came after their read point: played as silence
-        uint64_t frames_too_early{0};  ///< frames past the buffer's window
-        uint64_t frames_raced{0};      ///< frames the buffer lost to a writer it raced, or held stale
-        uint64_t lock_losses{0};       ///< times the input's phase moved past the bound
-        uint64_t blocks_muted{0};      ///< packets taken while the input was out of lock
-        bool locked{false};            ///< whether the input plays now
-        int64_t fill_min{0};           ///< fewest frames ahead of the read point a packet ended at
-        int64_t fill_max{0};           ///< most frames ahead of the read point a packet ended at
+        itc::Count blocks{0};            ///< packets taken from the pipe
+        itc::Count blocks_dropped{0};    ///< packets the pipe had no room for
+        itc::Count frames_written{0};    ///< frames placed in the buffer
+        itc::Count frames_late{0};       ///< frames that came after their read point: played as silence
+        itc::Count frames_too_early{0};  ///< frames past the buffer's window
+        itc::Count frames_raced{0};      ///< frames the buffer lost to a writer it raced, or held stale
+        itc::Count lock_losses{0};       ///< times the input's phase moved past the bound
+        itc::Count blocks_muted{0};      ///< packets taken while the input was out of lock
+        bool locked{false};              ///< whether the input plays now
+        int32_t fill_min{0};             ///< fewest frames ahead of the read point a packet ended at
+        int32_t fill_max{0};             ///< most frames ahead of the read point a packet ended at
     };
 
     /// The AAF inputs among the model's stream inputs @p inputs, mixed into @p output_channels
@@ -140,7 +142,7 @@ class InputMix
     /// What input @p input has seen. Any thread.
     [[nodiscard]] auto counts(size_t input) const noexcept -> InputCounts;
     /// Output samples clamped to full scale. Any thread.
-    [[nodiscard]] auto clips() const noexcept -> uint64_t { return clips_.load(std::memory_order_relaxed); }
+    [[nodiscard]] auto clips() const noexcept -> itc::Count { return clips_.load(std::memory_order_relaxed); }
     /// D in samples.
     [[nodiscard]] auto delay_frames() const noexcept -> int64_t { return delay_frames_; }
     /// The phase bound in nanoseconds.
@@ -171,17 +173,17 @@ class InputMix
     /// What on_channel() and mix() count, for counts().
     struct Counters
     {
-        std::atomic<uint64_t> blocks{0};
-        std::atomic<uint64_t> blocks_dropped{0};
-        std::atomic<uint64_t> frames_written{0};
-        std::atomic<uint64_t> frames_late{0};
-        std::atomic<uint64_t> frames_too_early{0};
-        std::atomic<uint64_t> frames_raced{0};
-        std::atomic<uint64_t> lock_losses{0};
-        std::atomic<uint64_t> blocks_muted{0};
+        std::atomic<itc::Count> blocks{0};
+        std::atomic<itc::Count> blocks_dropped{0};
+        std::atomic<itc::Count> frames_written{0};
+        std::atomic<itc::Count> frames_late{0};
+        std::atomic<itc::Count> frames_too_early{0};
+        std::atomic<itc::Count> frames_raced{0};
+        std::atomic<itc::Count> lock_losses{0};
+        std::atomic<itc::Count> blocks_muted{0};
         std::atomic<bool> locked{false};
-        std::atomic<int64_t> fill_min{0};
-        std::atomic<int64_t> fill_max{0};
+        std::atomic<int32_t> fill_min{0};
+        std::atomic<int32_t> fill_max{0};
     };
 
     /// One input: its buffer, the pipe to it and the packet being gathered, what mix() reads into,
@@ -246,7 +248,7 @@ class InputMix
     uint64_t clock_steps_{0};
     int64_t read_at_{0};
     bool aligned_{false};
-    std::atomic<uint64_t> clips_{0};
+    std::atomic<itc::Count> clips_{0};
 };
 
 }  // namespace statusbar::avb_entity

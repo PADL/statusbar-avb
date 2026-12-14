@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 namespace statusbar::avb_entity {
@@ -31,14 +32,14 @@ auto phase_of(ptpclient::MediaClockGenerator const& clock, uint64_t const pts) n
     return static_cast<int64_t>(pts - clock.timestamp_for(static_cast<uint64_t>(clock.index_for(pts))));
 }
 
-void store_max(std::atomic<int64_t>& at, int64_t const value) noexcept
+void store_max(std::atomic<int32_t>& at, int32_t const value) noexcept
 {
     if (value > at.load(std::memory_order_relaxed)) {
         at.store(value, std::memory_order_relaxed);
     }
 }
 
-void store_min(std::atomic<int64_t>& at, int64_t const value) noexcept
+void store_min(std::atomic<int32_t>& at, int32_t const value) noexcept
 {
     if (value < at.load(std::memory_order_relaxed)) {
         at.store(value, std::memory_order_relaxed);
@@ -237,7 +238,7 @@ void InputMix::write(Lane& lane, Block const& block, int64_t const index) noexce
         from[c].sample = std::span<float const>{block.samples}.subspan(c * MAX_BLOCK_FRAMES, block.frames);
     }
     lane.counters.frames_written.fetch_add(
-        lane.buffer.write(index, std::span{from}.first(lane.spec.channels)), std::memory_order_relaxed);
+        static_cast<itc::Count>(lane.buffer.write(index, std::span{from}.first(lane.spec.channels))), std::memory_order_relaxed);
     count_outside(lane, index, static_cast<int64_t>(block.frames));
 }
 
@@ -247,13 +248,15 @@ void InputMix::count_outside(Lane& lane, int64_t const index, int64_t const fram
     int64_t const late = std::clamp<int64_t>(read_at_ - index, 0, frames);
     int64_t const window_end = read_at_ + static_cast<int64_t>(lane.buffer.capacity());
     int64_t const early = std::clamp<int64_t>((index + frames) - window_end, 0, frames);
-    lane.counters.frames_late.fetch_add(static_cast<uint64_t>(late), std::memory_order_relaxed);
-    lane.counters.frames_too_early.fetch_add(static_cast<uint64_t>(early), std::memory_order_relaxed);
+    lane.counters.frames_late.fetch_add(static_cast<itc::Count>(late), std::memory_order_relaxed);
+    lane.counters.frames_too_early.fetch_add(static_cast<itc::Count>(early), std::memory_order_relaxed);
     note_fill(lane, (index + frames) - read_at_);
 }
 
-void InputMix::note_fill(Lane& lane, int64_t const ahead) noexcept
+void InputMix::note_fill(Lane& lane, int64_t const ahead_frames) noexcept
 {
+    auto const ahead = static_cast<int32_t>(
+        std::clamp<int64_t>(ahead_frames, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
     if (!lane.filled) {
         lane.counters.fill_min.store(ahead, std::memory_order_relaxed);
         lane.counters.fill_max.store(ahead, std::memory_order_relaxed);
@@ -271,7 +274,8 @@ auto InputMix::read(Lane& lane, size_t const frames) noexcept -> bool
         into[c].sample = std::span<float>{lane.read_room}.subspan(c * MAX_BLOCK_FRAMES, frames);
     }
     auto const result = lane.buffer.read(std::span{into}.first(lane.spec.channels));
-    lane.counters.frames_raced.fetch_add(result.frames_dropped_racing + result.frames_stale, std::memory_order_relaxed);
+    lane.counters.frames_raced.fetch_add(
+        static_cast<itc::Count>(result.frames_dropped_racing + result.frames_stale), std::memory_order_relaxed);
     return result.frames_with_data > 0;
 }
 
@@ -289,7 +293,7 @@ void InputMix::add(Lane const& lane, size_t const frames) noexcept
 auto InputMix::finish(size_t const frames) noexcept -> std::span<float const>
 {
     auto const out = std::span<float>{mixed_}.first(frames * output_channels_);
-    uint64_t clipped = 0;
+    itc::Count clipped = 0;
     for (float& sample : out) {
         clipped += std::abs(sample) > 1.0F ? 1U : 0U;
         sample = std::clamp(sample, -1.0F, 1.0F);
