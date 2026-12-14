@@ -14,7 +14,9 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <memory_resource>
 #include <optional>
 
 using namespace statusbar;
@@ -350,6 +352,96 @@ TEST(gptp_slave_port, unstamped_pdelay_resp_is_a_lost_response_not_a_measurement
 // ===========================================================================
 // Observer unsubscribe
 // ===========================================================================
+
+// ===========================================================================
+// Nothing is allocated after construction
+// ===========================================================================
+
+namespace {
+
+/// A resource that counts what is taken from it, over the new and delete resource.
+class Counting final : public std::pmr::memory_resource
+{
+  public:
+    [[nodiscard]] auto taken() const noexcept -> size_t { return taken_; }
+
+  private:
+    auto do_allocate(size_t const bytes, size_t const alignment) -> void* override
+    {
+        ++taken_;
+        return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+    }
+    void do_deallocate(void* const p, size_t const bytes, size_t const alignment) override
+    {
+        std::pmr::new_delete_resource()->deallocate(p, bytes, alignment);
+    }
+    [[nodiscard]] auto do_is_equal(std::pmr::memory_resource const& other) const noexcept -> bool override
+    {
+        return this == &other;
+    }
+
+    size_t taken_{0};
+};
+
+/// Sets the default resource for as long as it lives.
+class DefaultResource
+{
+  public:
+    explicit DefaultResource(std::pmr::memory_resource* const r)
+        : previous_{std::pmr::set_default_resource(r)}
+    {}
+    DefaultResource(DefaultResource const&) = delete;
+    auto operator=(DefaultResource const&) -> DefaultResource& = delete;
+    ~DefaultResource() { (void)std::pmr::set_default_resource(previous_); }  // the one it gives back is ours
+
+  private:
+    std::pmr::memory_resource* previous_;
+};
+
+}  // namespace
+
+// The port takes its observer slots when it is made, from the resource it is given, and nothing after:
+// subscribing, unsubscribing, starting, Sync and Follow_Up, ticks and a link that goes down and up
+// take nothing from it nor from the default resource. A device that arms an allocation guard once it
+// has made its port relies on this.
+TEST(gptp_slave_port, takes_nothing_after_it_is_made)
+{
+    SoftwareOps sw;
+    auto cfg = GptpConfig::avnu_automotive_slave_defaults();
+    cfg.pdelay_mode = PdelayMode::Disabled;
+    cfg.manual_peer_delay_ns = 500;
+    Counting given;
+    Counting fallback;
+    GptpSlavePort port{cfg, sw.make_ops(), &given};
+    size_t const at_making = given.taken();
+    EXPECT_TRUE(at_making > 0);
+    DefaultResource const watch{&fallback};
+
+    TestClock clock;
+    int updates = 0;
+    Observer obs{};
+    obs.on_sync_update = [&](int64_t, double) { ++updates; };
+    auto const sub = port.subscribe(obs);
+    port.start(clock.now, true);
+    auto const gm = gm_port_identity();
+    for (uint16_t seq = 1; seq <= 8; ++seq) {
+        auto const t = clock.advance(std::chrono::milliseconds(125));
+        sw.current_time_ns = 2'000'000'000LL + (static_cast<int64_t>(seq) * 125'000'000LL);
+        auto const sync_buf = make_sync(seq, gm);
+        port.receive_frame(std::span<uint8_t const>(sync_buf), sw.current_time_ns, t);
+        auto const fup_buf = make_follow_up_with_tlv(seq, Timestamp{2, static_cast<uint32_t>(seq) * 125'000'000U}, 0, gm, 0);
+        port.receive_frame(std::span<uint8_t const>(fup_buf), 0, t);
+        port.tick(t);
+    }
+    port.on_link_down(clock.now);
+    port.on_link_up(clock.advance(std::chrono::milliseconds(100)));
+    port.unsubscribe(sub);
+    (void)port.subscribe(obs);  // into a slot it already has
+
+    EXPECT_TRUE(updates > 0);
+    EXPECT_EQ(given.taken(), at_making);
+    EXPECT_EQ(fallback.taken(), size_t{0});
+}
 
 TEST(gptp_slave_port, unsubscribe_stops_callbacks)
 {
