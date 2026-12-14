@@ -7,9 +7,10 @@
 #
 # It serves the model of the `audio-tones-aaf` kind and answers a controller as
 # that kind does: the same descriptors, controls, streams and Milan answers. It
-# is the entity of a device with no audio of its own: the eight tones of its
-# AAF output are its only audio, and what its AAF and CRF inputs receive is
-# counted and discarded. Its media clock is gPTP time. It carries none of the
+# is the entity of a device with no audio of its own: its AAF output carries its
+# eight tones, and what its AAF inputs receive is added to them (see [mix]
+# below) while the input's talker runs on the same media clock; what its CRF
+# input receives is counted. Its media clock is gPTP time. It carries none of the
 # audio entity's inter-site tunnel or AM824 streams, so it takes far less
 # memory; it is the entity the statusbar zephyr repository builds for a board.
 #
@@ -47,3 +48,13 @@ talker_on_listener = true
 # temperatures = "cpu_thermal,rp1_adc"
 # cpu_times = "/proc/stat"
 # period_ms = 1000
+
+# The AAF inputs' audio, added to the tones: input channel 1 to output channel 1
+# and so on, every input at its full level. A sample is played delay_ns after the
+# time it was presented: the entity makes its packets 2 ms ahead, and a talker's
+# packets arrive a little less ahead than that, so a sample cannot be played at
+# its own presentation time. An input plays only while its talker runs on the
+# entity's media clock (the talker follows this entity's CRF output, or both
+# follow one CRF stream); a talker on another clock is muted, not slipped.
+# [mix]
+# delay_ns = 1000000

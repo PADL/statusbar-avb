@@ -597,6 +597,13 @@ struct AvbEntityAudioIOConfig
     /// gain control.
     float tone_amplitude{0.5F};
 
+    /// The tones entity's input mix (InputMix): how much later than it was presented a
+    /// sample its AAF inputs receive is played, added to the tones, in nanoseconds. It
+    /// covers the time an input arrives later than the entity makes its packets: the
+    /// entity makes them a presentation offset (2 ms) ahead, and a Milan talker's
+    /// packets arrive somewhat less ahead than that. Default 1 ms.
+    uint64_t input_mix_delay_ns{1'000'000};
+
     /// Entity name (displayed in ATDECC controllers)
     std::string entity_name{"AVB Audio IO"};
 

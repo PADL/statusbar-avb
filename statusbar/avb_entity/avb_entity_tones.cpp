@@ -35,6 +35,7 @@ AvbEntityTones::AvbEntityTones(
     , samples_per_packet_{plan.sample_rate_hz / ClassA96k::CLASS_A_PACKETS_PER_SEC}
     , tones_{plan.channels, sample_rate_hz_, samples_per_packet_ + 1, mem_resource_}  // +1: a packet the media clock lengthens
     , media_clock_{media_clock_config()}
+    , input_mix_{plan.listener_specs, plan.channels, sample_rate_hz_, InputMix::Config{.delay_ns = config_.input_mix_delay_ns}, mem_resource_}
     , handler_{std::move(plan.handler)}
     , kit_{
           config_,
@@ -50,6 +51,19 @@ AvbEntityTones::AvbEntityTones(
           mem_resource_}
 {
     tones_.start(kit_, ToneSet::Defaults{.frequency_hz = config_.tone_freq_hz, .amplitude = config_.tone_amplitude});
+    connect_input_mix();
+}
+
+void AvbEntityTones::connect_input_mix()
+{
+    auto* const listener = kit_.listener();
+    for (size_t i = 0; listener != nullptr && i < input_mix_.inputs(); ++i) {
+        listener->set_consume_timed(
+            input_mix_.stream_index(i),
+            [this, i](uint8_t const ch, std::span<float const> const s, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
+                input_mix_.on_channel(i, ch, s, pts.count());
+            });
+    }
 }
 
 AvbEntityTones::~AvbEntityTones()
@@ -108,7 +122,7 @@ void AvbEntityTones::process_packet(
     if (samples == 0) {
         return;
     }
-    auto const audio = tones_.generate(samples);
+    auto const audio = input_mix_.mix(media_clock_, tick.first_index, tones_.generate(samples), samples);
     for (auto& slot : kit_.talker().slots_) {
         kit_.talker().transmit_if_due(slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now), samples, audio);
     }
@@ -151,12 +165,13 @@ void AvbEntityTones::print_state() const
 
 void AvbEntityTones::map_memory(nanoavb::MemoryMap& map) const
 {
-    using nanoavb::MemoryKind;
-    auto const at = map.block("", "tones entity", sizeof(*this), MemoryKind::fixed, "the entity object, from its resource");
+    auto const at =
+        map.block("", "tones entity", sizeof(*this), nanoavb::MemoryKind::fixed, "the entity object, from its resource");
     map_configuration(map, at, config_);
-    tones_.map_memory(map, map.member(at, "tone set", sizeof(tones_), MemoryKind::fixed));
-    handler_.map_memory(map, map.member(at, "descriptor handler", sizeof(handler_), MemoryKind::fixed));
-    kit_.map_memory(map, map.member(at, "kit", sizeof(kit_), MemoryKind::fixed));
+    tones_.map_memory(map, map.member(at, "tone set", sizeof(tones_), nanoavb::MemoryKind::fixed));
+    input_mix_.map_memory(map, map.member(at, "input mix", sizeof(input_mix_), nanoavb::MemoryKind::fixed));
+    handler_.map_memory(map, map.member(at, "descriptor handler", sizeof(handler_), nanoavb::MemoryKind::fixed));
+    kit_.map_memory(map, map.member(at, "kit", sizeof(kit_), nanoavb::MemoryKind::fixed));
 }
 
 }  // namespace statusbar::avb_entity

@@ -82,14 +82,20 @@ void add_tone_args(args::ArgumentSpecs& specs, Config& config)
         [&](auto v) { config.entity.tone_amplitude = static_cast<float>(v); });
 }
 
-/// The listener's media lock detector.
-void add_lock_args(args::ArgumentSpecs& specs, Config& config)
+/// The inputs: the listener's media lock detector, and how the AAF inputs are added to the tones
+/// (InputMix).
+void add_input_args(args::ArgumentSpecs& specs, Config& config)
 {
     specs.add<uint64_t>(
         "lock.tolerance_ns",
         "MEDIA_LOCKED detector tolerance in ns (default 5000)",
         static_cast<uint64_t>(config.entity.lock_tolerance_ns),
         [&](auto v) { config.entity.lock_tolerance_ns = static_cast<uint32_t>(std::min<uint64_t>(v, 0xFFFFFFFFULL)); });
+    specs.add<uint64_t>(
+        "mix.delay_ns",
+        "How much later than it was presented an AAF input's sample is added to the tones, in ns (default 1000000)",
+        config.entity.input_mix_delay_ns,
+        [&](auto v) { config.entity.input_mix_delay_ns = v; });
 }
 
 auto build_arg_specs(Config& config) -> args::ArgumentSpecs
@@ -98,7 +104,7 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
     ptpclient::add_ptp_arg_specs(specs, config.ptp_app);
     avb_entity::add_common_entity_arg_specs(specs, config.entity, config.tool);
     add_tone_args(specs, config);
-    add_lock_args(specs, config);
+    add_input_args(specs, config);
     return specs;
 }
 

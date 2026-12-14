@@ -4,6 +4,15 @@ tones entity/configuration,1152
 tones entity/tone set/audio buffer,448
 tones entity/tone set/oscillator banks,576
 tones entity/tone set/(other members and padding),256
+tones entity/input mix/inputs,19776
+tones entity/input mix/mixed packet,576
+tones entity/input mix/input 0 buffer,8896
+tones entity/input mix/input 0 buffer slots,2432
+tones entity/input mix/input 0 read room,576
+tones entity/input mix/input 1 buffer,8896
+tones entity/input mix/input 1 buffer slots,2432
+tones entity/input mix/input 1 read room,576
+tones entity/input mix/(other members and padding),192
 tones entity/descriptor handler/control states,512
 tones entity/descriptor handler/control values,128
 tones entity/descriptor handler/control knowledge,128

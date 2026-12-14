@@ -11,14 +11,19 @@
 /// entity carries for a host: the inter-site tunnel, the media clock rate taken from a
 /// GPS-disciplined system clock, and the audio callback. Its media clock is gPTP time (r = 1, or the
 /// rate a CRF input recovers when a controller selects it). Its stream inputs are connected,
-/// declared and counted as the kit does, and their audio goes nowhere. A device with no codec runs
-/// this one: examples/audio-tones-aaf.json is its model.
+/// declared and counted as the kit does. What its AAF inputs receive is added to the tones it sends
+/// (InputMix), each input channel to the output channel of its number, D later than it was
+/// presented (AvbEntityAudioIOConfig::input_mix_delay_ns), while the input's talker is on the same
+/// media clock; with no input connected the tones go out as they are. That is where the two
+/// entities part: the audio entity hands its inputs to the host. A device with no codec runs this
+/// one: examples/audio-tones-aaf.json is its model.
 ///
 /// The streams and the clock sources come from the model (AudioIoPlan), as the audio entity takes
 /// them, so the same model makes the same entity.
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_plan.hpp"
+#include "statusbar/avb_entity/avb_entity_input_mix.hpp"
 #include "statusbar/avb_entity/avb_entity_kit.hpp"
 #include "statusbar/avb_entity/avb_entity_tone_set.hpp"
 #include "statusbar/nanoavb/nanoavb.hpp"
@@ -184,6 +189,9 @@ class AvbEntityTones
         return kit_.keeps_control_value(control_index);
     }
 
+    /// The AAF inputs' mix into the tones (its counters).
+    [[nodiscard]] auto input_mix() const noexcept -> InputMix const& { return input_mix_; }
+
     /// The listener RX path (its per-input counters), or nullptr.
     [[nodiscard]] auto listener_streams() const noexcept -> ListenerStreams const* { return kit_.listener(); }
     /// The stream inputs as this entity opens them at start().
@@ -219,6 +227,8 @@ class AvbEntityTones
     void process_packet(uint64_t base_now_ns, size_t p, realtime::MonotonicRawClock::time_point raw_now);
     /// The media clock's rate (the model's) and presentation offset (the configuration's).
     [[nodiscard]] auto media_clock_config() const -> ptpclient::MediaClockGenerator::Config;
+    /// Each AAF input's samples handed to the input mix as the listener decodes them.
+    void connect_input_mix();
     /// The media clock told the packet's wake @p wake_ns: how many samples the packet has, and which.
     [[nodiscard]] auto advance_media_clock(uint64_t wake_ns) -> ptpclient::MediaClockGenerator::Emit;
 
@@ -234,6 +244,9 @@ class AvbEntityTones
     /// The presentation timestamps of every talker stream, at the model's rate from creation (start()
     /// sets it again, fresh).
     ptpclient::MediaClockGenerator media_clock_;
+    /// What the AAF inputs receive, added to the tones. Declared before kit_, whose listener hands it
+    /// the inputs' samples.
+    InputMix input_mix_;
     /// The blob-backed descriptor handler. Declared before kit_, which binds it.
     EntityIdentityDescriptorHandler handler_;
     /// The control plane, the stream paths and their wiring. Declared after what it holds by reference.

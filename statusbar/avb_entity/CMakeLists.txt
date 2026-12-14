@@ -22,6 +22,7 @@ statusbar_add_module(
   avb_entity_tones.cpp
   avb_entity_tone_generator.cpp
   avb_entity_tone_set.cpp
+  avb_entity_input_mix.cpp
   avb_entity_am824_aaf_bridge.cpp
   avb_entity_host.cpp
   ${avb_entity_host_gptp_source}
@@ -43,6 +44,7 @@ statusbar_add_module(
   avb_entity_udptun_egress_path.cpp
   DEPS
   statusbar::atdecc
+  statusbar::audio
   statusbar::avtp
   statusbar::buffer
   statusbar::crypto
@@ -106,6 +108,7 @@ statusbar_add_module(
   avb_entity_listener_bindings_test.cpp
   avb_entity_crf_clock_recovery_test.cpp
   avb_entity_bridge_lane_test.cpp
+  avb_entity_input_mix_test.cpp
   avb_entity_media_rate_test.cpp
   avb_entity_udptun_egress_test.cpp
   avb_entity_udptun_ingest_test.cpp
@@ -117,6 +120,7 @@ statusbar_add_module(
   avb_entity_kit_functional_test.cpp
   avb_entity_talker_streams_functional_test.cpp
   avb_entity_tones_equivalence_functional_test.cpp
+  avb_entity_input_mix_functional_test.cpp
   FUNCTIONAL_TEST_DATA
   testdata/entity_tone.bin
   testdata/entity_audio.bin
