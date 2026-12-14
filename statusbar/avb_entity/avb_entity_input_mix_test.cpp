@@ -80,10 +80,13 @@ class Bench
 
     /// The talker's packet of samples [@p first, @p first + frames), presented @p phase_ns off the
     /// grid, handed in channel by channel.
-    void talk(int64_t const first, int64_t const phase_ns = 0, size_t const frames = PACKET)
+    void talk(int64_t const first, int64_t const phase_ns = 0, size_t const frames = PACKET, size_t const skip = CH)
     {
         auto const pts = static_cast<int64_t>(clock_.timestamp_for(static_cast<uint64_t>(first))) + phase_ns;
         for (size_t ch = 0; ch < CH; ++ch) {
+            if (ch == skip) {
+                continue;
+            }
             std::vector<float> s(frames);
             for (size_t i = 0; i < frames; ++i) {
                 s[i] = talker_sample(first + static_cast<int64_t>(i), ch);
@@ -182,6 +185,30 @@ TEST(input_mix, each_input_sample_plays_exactly_d_later)
         EXPECT_EQ(counts.frames_late, uint64_t{0});
         EXPECT_EQ(bench.mix().clips(), uint64_t{0});
     }
+}
+
+// A channel that never comes plays silence, though the pipe's slot its packet is gathered in held
+// a full packet before (the pipe's slots are reused every 16 packets).
+TEST(input_mix, a_channel_that_never_comes_is_silent)
+{
+    constexpr size_t MISSING = 3;
+    Bench bench{1.0, 8};
+    size_t silent = 0;
+    size_t played = 0;
+    for (int k = 0; k < 400; ++k) {
+        bool const skipping = k >= 200;
+        bench.talk(bench.next_index() + TALKER_AHEAD, 0, PACKET, skipping ? MISSING : CH);
+        auto const [first, out] = bench.step();
+        if (k < 240) {  // the packets with every channel are still being played
+            continue;
+        }
+        for (size_t i = 0; i < out.size() / CH; ++i) {
+            silent += out[(i * CH) + MISSING] == 0.0F ? 1U : 0U;
+            played += out[(i * CH) + MISSING - 1] == talker_sample(first + static_cast<int64_t>(i) - D, MISSING - 1) ? 1U : 0U;
+        }
+    }
+    EXPECT_EQ(silent, size_t{160 * PACKET});
+    EXPECT_EQ(played, size_t{160 * PACKET});
 }
 
 // Packets that arrive in bunches, and presentation times a few hundred nanoseconds off the grid, as a

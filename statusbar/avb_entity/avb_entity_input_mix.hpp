@@ -22,8 +22,8 @@
 /// a while (Config::steady_blocks).
 ///
 /// The listener hands each received packet one channel at a time (StreamTimedConsumeFn, on the RX
-/// thread): on_channel() gathers them into a block and queues it on a lock-free single-producer
-/// single-consumer pipe. mix() runs on the media thread: it takes the queued blocks into the
+/// thread): on_channel() gathers them into a block in the next slot of a lock-free single-producer
+/// single-consumer pipe, in place, and queues it. mix() runs on the media thread: it takes the queued blocks into the
 /// buffers at their places on the grid, reads each buffer at m - D and adds what it reads to the
 /// packet's audio, input channel c to output channel c, every input at unity gain, then clamps the
 /// sum to full scale and counts the samples it clamped. With no input to add, mix() hands back the
@@ -57,6 +57,7 @@ class InputMix
   public:
     /// The channels of an input that are mixed: an input with more mixes its first eight.
     static constexpr size_t MAX_CHANNELS = 8;
+    static_assert(MAX_CHANNELS <= 8, "Lane::received keeps a bit for each channel in 8 bits");
     /// The most frames a packet of a 96 kHz Class A stream carries: 12, and one more or less when a
     /// talker paces its media clock, with room to spare.
     static constexpr size_t MAX_BLOCK_FRAMES = 16;
@@ -192,8 +193,11 @@ class InputMix
         InputSpec spec;
         audio::AudioPresentationQueue<float> buffer;
         itc::MessagePipe<Block, PIPE_BLOCKS, itc::Policy::Fifo> pipe{};
-        Block pending{};
-        bool gathering{false};
+        /// The pipe's slot the packet being gathered goes into, claimed at its channel 0 and
+        /// committed at its last; nullptr between packets, or when the pipe had no room.
+        Block* pending{nullptr};
+        /// The channels of the pending packet that came, a bit each.
+        uint8_t received{0};
         /// Channel by channel, MAX_BLOCK_FRAMES each: what mix() reads the buffer into.
         std::pmr::vector<float> read_room;
         LockState lock{};
@@ -209,7 +213,10 @@ class InputMix
     [[nodiscard]] auto mix_lanes(ptpclient::MediaClockGenerator const& clock, std::span<float const> audio, size_t frames) noexcept
         -> bool;
     void begin_block(Lane& lane, size_t frames, int64_t pts_ns) noexcept;
-    void publish(Lane& lane) noexcept;
+    /// Channel @p channel's @p samples copied into the pending packet; frames it lacks are silent.
+    static void gather(Lane& lane, uint8_t channel, std::span<float const> samples) noexcept;
+    /// The pending packet queued, the channels that never came silent.
+    static void publish(Lane& lane) noexcept;
     /// The read point of every buffer moved to @p read_at; the buffers cleared when it jumped.
     void align(int64_t read_at) noexcept;
     void take_blocks(Lane& lane, ptpclient::MediaClockGenerator const& clock) noexcept;

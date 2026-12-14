@@ -91,34 +91,47 @@ void InputMix::on_channel(
     if (channel == 0) {
         begin_block(lane, samples.size(), pts_ns);
     }
-    if (!lane.gathering || channel >= lane.spec.channels) {
+    if (lane.pending == nullptr || channel >= lane.spec.channels) {
         return;
     }
-    std::ranges::copy(
-        samples.first(std::min<size_t>(samples.size(), lane.pending.frames)),
-        lane.pending.samples.begin() + static_cast<std::ptrdiff_t>(channel * MAX_BLOCK_FRAMES));
+    gather(lane, channel, samples);
     if (channel + 1U == lane.spec.channels) {
         publish(lane);
     }
 }
 
+void InputMix::gather(Lane& lane, uint8_t const channel, std::span<float const> const samples) noexcept
+{
+    auto const row = std::span{lane.pending->samples}.subspan(channel * MAX_BLOCK_FRAMES, lane.pending->frames);
+    auto const end = std::ranges::copy(samples.first(std::min(samples.size(), row.size())), row.begin()).out;
+    std::fill(end, row.end(), 0.0F);
+    lane.received = static_cast<uint8_t>(lane.received | (1U << channel));
+}
+
 void InputMix::begin_block(Lane& lane, size_t const frames, int64_t const pts_ns) noexcept
 {
-    if (lane.gathering) {
+    if (lane.pending != nullptr) {
         publish(lane);  // its last channel never came: what came of it goes on
     }
-    lane.pending.samples.fill(0.0F);
-    lane.pending.pts_ns = pts_ns;
-    lane.pending.frames = static_cast<uint32_t>(std::min(frames, MAX_BLOCK_FRAMES));
-    lane.gathering = true;
+    lane.pending = lane.pipe.claim();
+    if (lane.pending == nullptr) {
+        lane.counters.blocks_dropped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    lane.pending->pts_ns = pts_ns;
+    lane.pending->frames = static_cast<uint32_t>(std::min(frames, MAX_BLOCK_FRAMES));
+    lane.received = 0;
 }
 
 void InputMix::publish(Lane& lane) noexcept
 {
-    lane.gathering = false;
-    if (!lane.pipe.try_publish(lane.pending)) {
-        lane.counters.blocks_dropped.fetch_add(1, std::memory_order_relaxed);
+    for (size_t c = 0; c < lane.spec.channels; ++c) {
+        if ((lane.received & (1U << c)) == 0) {
+            std::ranges::fill(std::span{lane.pending->samples}.subspan(c * MAX_BLOCK_FRAMES, lane.pending->frames), 0.0F);
+        }
     }
+    lane.pipe.commit();
+    lane.pending = nullptr;
 }
 
 // --- Media side ------------------------------------------------------------------------------
@@ -173,9 +186,10 @@ auto InputMix::mix_lanes(
 
 void InputMix::take_blocks(Lane& lane, ptpclient::MediaClockGenerator const& clock) noexcept
 {
-    while (auto const block = lane.pipe.try_consume()) {
+    while (Block const* const block = lane.pipe.front()) {
         lane.counters.blocks.fetch_add(1, std::memory_order_relaxed);
         place(lane, *block, clock);
+        lane.pipe.pop();
     }
 }
 
