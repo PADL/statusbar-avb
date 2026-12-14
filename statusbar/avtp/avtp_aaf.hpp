@@ -598,6 +598,25 @@ static_assert(offsetof(AafPdu, stream_data_length) == 20, "stream_data_length mu
 [[nodiscard]] auto encode_aaf_sample(float sample_float, std::span<uint8_t> payload, size_t offset, AafFormat format) noexcept
     -> size_t;
 
+/// The samples of @p lanes, @p channels lanes of @p samples each (channel after channel), into
+/// @p payload as channel-interleaved big-endian AAF samples of @p format: octet for octet what
+/// encode_aaf_sample() writes sample by sample, with the format chosen once for the packet and
+/// each sample stored at its fixed size.
+/// @return the octets written; 0, writing nothing, for an unsupported format or when @p lanes or
+///         @p payload is too short
+[[nodiscard]] auto encode_aaf_lanes(
+    std::span<float const> lanes, uint16_t channels, size_t samples, AafFormat format, std::span<uint8_t> payload) noexcept
+    -> size_t;
+
+/// The channel-interleaved big-endian AAF samples of @p format in @p payload, @p channels of each
+/// of @p samples frames, into @p lanes channel after channel: what decode_aaf_sample() reads sample
+/// by sample, with the format chosen once for the packet.
+/// @return the samples decoded; 0, writing nothing, for an unsupported format or when @p payload
+///         or @p lanes is too short
+[[nodiscard]] auto decode_aaf_lanes(
+    std::span<uint8_t const> payload, AafFormat format, uint16_t channels, size_t samples, std::span<float> lanes) noexcept
+    -> size_t;
+
 //
 // AAF Audio Deserialization - Extract audio from payload to float buffer
 //

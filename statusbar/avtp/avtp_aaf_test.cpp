@@ -8,11 +8,14 @@
 #include "statusbar/test/test.hpp"
 #include "statusbar/tsn/tsn.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <vector>
 
 using namespace statusbar;
 using namespace statusbar::avtp;
@@ -1069,6 +1072,106 @@ TEST(aaf_packet, get_audio_payload_with_the_header_stops_at_the_declared_length)
     EXPECT_EQ(aaf_get_audio_payload(padded).size(), 12U);
     std::span<uint8_t const> const truncated{packet.data(), 30};
     EXPECT_EQ(aaf_get_audio_payload(*pdu, truncated).size(), 6U);
+}
+
+//
+// The batch codec: encode_aaf_lanes() and decode_aaf_lanes() against the sample-by-sample one
+//
+
+namespace {
+
+constexpr std::array<AafFormat, 4> CODEC_FORMATS{
+    AafFormat::int_16bit, AafFormat::int_24bit, AafFormat::int_32bit, AafFormat::float_32bit};
+
+/// Samples that reach every branch of the conversions: both rails and past them, both signs of
+/// zero, halves that round away, the smallest steps of each width, and a fixed spread between.
+auto codec_samples(size_t const count) -> std::vector<float>
+{
+    std::vector<float> out{
+        -2.0F, -1.0F, -0.99999994F, -0.5F, -0.0F, 0.0F, 1.0F / 65536.0F, 1.0F / 16777216.0F, 0.5F, 0.99999994F, 1.0F, 2.0F};
+    uint32_t x = 12345U;
+    while (out.size() < count) {
+        x = (x * 1664525U) + 1013904223U;
+        out.push_back((static_cast<float>(x >> 8) / 8388608.0F) - 1.0F);
+    }
+    out.resize(count);
+    return out;
+}
+
+/// What encode_aaf_sample() writes for @p lanes, sample by sample, channel-interleaved.
+auto encoded_one_by_one(std::span<float const> const lanes, size_t const channels, size_t const samples, AafFormat const format)
+    -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> out(channels * samples * aaf_bytes_per_sample(format), 0xEE);
+    size_t offset = 0;
+    for (size_t s = 0; s < samples; ++s) {
+        for (size_t ch = 0; ch < channels; ++ch) {
+            offset += encode_aaf_sample(lanes[(ch * samples) + s], out, offset, format);
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST(aaf_codec_lanes, encode_writes_what_encode_aaf_sample_writes)
+{
+    size_t wrong = 0;
+    for (AafFormat const format : CODEC_FORMATS) {
+        for (size_t channels = 1; channels <= 16; channels += 3) {
+            for (size_t samples = 1; samples <= 13; samples += 4) {
+                auto const lanes = codec_samples(channels * samples);
+                std::vector<uint8_t> batch(channels * samples * aaf_bytes_per_sample(format), 0xEE);
+                size_t const written = encode_aaf_lanes(lanes, static_cast<uint16_t>(channels), samples, format, batch);
+                wrong += written == batch.size() && batch == encoded_one_by_one(lanes, channels, samples, format) ? 0U : 1U;
+            }
+        }
+    }
+    EXPECT_EQ(wrong, 0U);
+}
+
+TEST(aaf_codec_lanes, decode_reads_what_decode_aaf_sample_reads)
+{
+    size_t wrong = 0;
+    for (AafFormat const format : CODEC_FORMATS) {
+        size_t const bps = aaf_bytes_per_sample(format);
+        for (size_t channels = 1; channels <= 16; channels += 3) {
+            size_t const samples = 7;
+            std::vector<uint8_t> payload(channels * samples * bps);
+            uint32_t x = 777U;
+            for (auto& octet : payload) {
+                x = (x * 1664525U) + 1013904223U;
+                octet = static_cast<uint8_t>(x >> 24);
+            }
+            std::vector<float> lanes(channels * samples, -9.0F);
+            EXPECT_EQ(decode_aaf_lanes(payload, format, static_cast<uint16_t>(channels), samples, lanes), channels * samples);
+            for (size_t s = 0; s < samples; ++s) {
+                for (size_t ch = 0; ch < channels; ++ch) {
+                    float const one = decode_aaf_sample(payload, ((s * channels) + ch) * bps, format);
+                    float const got = lanes[(ch * samples) + s];
+                    // Bit for bit, so a NaN from the float format compares too.
+                    wrong += std::bit_cast<uint32_t>(one) == std::bit_cast<uint32_t>(got) ? 0U : 1U;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(wrong, 0U);
+}
+
+// A payload or lanes too short, or a format with no samples, is refused whole: nothing written.
+TEST(aaf_codec_lanes, a_packet_that_does_not_fit_is_refused_whole)
+{
+    std::vector<float> const lanes(8 * 6, 0.25F);
+    std::vector<uint8_t> payload(8 * 6 * 4 - 1, 0xEE);
+    EXPECT_EQ(encode_aaf_lanes(lanes, 8, 6, AafFormat::int_32bit, payload), 0U);
+    EXPECT_TRUE(std::ranges::all_of(payload, [](uint8_t const o) { return o == 0xEE; }));
+    std::vector<uint8_t> room(8 * 6 * 4, 0xEE);
+    EXPECT_EQ(encode_aaf_lanes(std::span{lanes}.first(47), 8, 6, AafFormat::int_32bit, room), 0U);
+    EXPECT_EQ(encode_aaf_lanes(lanes, 8, 6, AafFormat::user_specified, room), 0U);
+    EXPECT_TRUE(std::ranges::all_of(room, [](uint8_t const o) { return o == 0xEE; }));
+    std::vector<float> into(8 * 6 - 1, -9.0F);
+    EXPECT_EQ(decode_aaf_lanes(room, AafFormat::int_32bit, 8, 6, into), 0U);
+    EXPECT_TRUE(std::ranges::all_of(into, [](float const v) { return v == -9.0F; }));
 }
 
 //

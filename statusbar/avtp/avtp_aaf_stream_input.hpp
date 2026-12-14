@@ -204,14 +204,7 @@ template <size_t MaxChannels, size_t MaxSamples>
 inline void aaf_decode_lanes(
     std::span<uint8_t const> payload, AafFormat format, uint16_t channels, size_t samples, std::span<float> lanes) noexcept
 {
-    size_t const bps = aaf_bytes_per_sample(format);
-    size_t offset = 0;
-    for (size_t s = 0; s < samples; ++s) {
-        for (uint16_t ch = 0; ch < channels; ++ch) {
-            lanes[(ch * samples) + s] = decode_aaf_sample(payload, offset, format);
-            offset += bps;
-        }
-    }
+    (void)decode_aaf_lanes(payload, format, channels, samples, lanes);  // the callers checked the sizes
 }
 
 /// Deserialize AAF audio stream — decodes any PCM format to float per-channel

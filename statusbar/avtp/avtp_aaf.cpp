@@ -78,6 +78,153 @@ auto encode_aaf_sample(float sample_float, std::span<uint8_t> payload, size_t of
     }
 }
 
+namespace {
+
+/// Each sample of @p lanes stored by @p store at its place in @p payload, BPS octets apart.
+template <size_t BPS, typename Store>
+auto interleave_lanes(
+    std::span<float const> const lanes, size_t const channels, size_t const samples, std::span<uint8_t> const payload, Store store)
+    -> size_t
+{
+    size_t offset = 0;
+    for (size_t s = 0; s < samples; ++s) {
+        for (size_t ch = 0; ch < channels; ++ch) {
+            store(lanes[(ch * samples) + s], payload.subspan(offset).first<BPS>());
+            offset += BPS;
+        }
+    }
+    return offset;
+}
+
+/// Each sample of @p payload, BPS octets apart, read by @p load to its place in @p lanes.
+template <size_t BPS, typename Load>
+auto deinterleave_lanes(
+    std::span<uint8_t const> const payload, size_t const channels, size_t const samples, std::span<float> const lanes, Load load)
+    -> size_t
+{
+    size_t offset = 0;
+    for (size_t s = 0; s < samples; ++s) {
+        for (size_t ch = 0; ch < channels; ++ch) {
+            lanes[(ch * samples) + s] = load(payload.subspan(offset).first<BPS>());
+            offset += BPS;
+        }
+    }
+    return channels * samples;
+}
+
+void store_int16(float const sample, std::span<uint8_t, 2> const out) noexcept
+{
+    ieee::doublet_t const raw{std::bit_cast<uint16_t>(float_to_aaf_int16(sample))};
+    span_copy(out, raw.span());
+}
+
+// 24-bit samples have no ieee ordered type: split and assembled by hand, as encode_aaf_sample() does.
+void store_int24(float const sample, std::span<uint8_t, 3> const out) noexcept
+{
+    auto const raw = static_cast<uint32_t>(float_to_aaf_int24(sample)) & 0xFFFFFFU;
+    out[0] = static_cast<uint8_t>((raw >> 16) & 0xFFU);
+    out[1] = static_cast<uint8_t>((raw >> 8) & 0xFFU);
+    out[2] = static_cast<uint8_t>(raw & 0xFFU);
+}
+
+void store_int32(float const sample, std::span<uint8_t, 4> const out) noexcept
+{
+    ieee::quadlet_t const raw{std::bit_cast<uint32_t>(float_to_aaf_int32(sample))};
+    span_copy(out, raw.span());
+}
+
+void store_float32(float const sample, std::span<uint8_t, 4> const out) noexcept
+{
+    ieee::quadlet_t const raw{float_to_bits(sample)};
+    span_copy(out, raw.span());
+}
+
+auto load_int16(std::span<uint8_t const, 2> const in) noexcept -> float
+{
+    ieee::doublet_t raw{};
+    span_copy(raw.span(), in);
+    return aaf_int16_to_float(std::bit_cast<int16_t>(raw.get()));
+}
+
+auto load_int24(std::span<uint8_t const, 3> const in) noexcept -> float
+{
+    uint32_t const raw = (static_cast<uint32_t>(in[0]) << 16) | (static_cast<uint32_t>(in[1]) << 8) | static_cast<uint32_t>(in[2]);
+    int32_t const sample = (raw & 0x800000U) != 0 ? static_cast<int32_t>(raw | 0xFF000000U) : static_cast<int32_t>(raw);
+    return aaf_int24_to_float(sample);
+}
+
+auto load_int32(std::span<uint8_t const, 4> const in) noexcept -> float
+{
+    ieee::quadlet_t raw{};
+    span_copy(raw.span(), in);
+    return aaf_int32_to_float(std::bit_cast<int32_t>(raw.get()));
+}
+
+auto load_float32(std::span<uint8_t const, 4> const in) noexcept -> float
+{
+    ieee::quadlet_t raw{};
+    span_copy(raw.span(), in);
+    return bits_to_float(raw.get());
+}
+
+/// Whether @p lanes holds @p channels x @p samples floats and @p octets holds them as @p format.
+[[nodiscard]] auto lanes_fit(
+    size_t const lanes, size_t const octets, uint16_t const channels, size_t const samples, AafFormat const format) -> bool
+{
+    size_t const bps = aaf_bytes_per_sample(format);
+    return bps != 0 && lanes >= size_t{channels} * samples && octets >= size_t{channels} * samples * bps;
+}
+
+}  // namespace
+
+auto encode_aaf_lanes(
+    std::span<float const> const lanes,
+    uint16_t const channels,
+    size_t const samples,
+    AafFormat const format,
+    std::span<uint8_t> const payload) noexcept -> size_t
+{
+    if (!lanes_fit(lanes.size(), payload.size(), channels, samples, format)) {
+        return 0;
+    }
+    switch (format) {
+        case AafFormat::int_16bit:
+            return interleave_lanes<2>(lanes, channels, samples, payload, store_int16);
+        case AafFormat::int_24bit:
+            return interleave_lanes<3>(lanes, channels, samples, payload, store_int24);
+        case AafFormat::int_32bit:
+            return interleave_lanes<4>(lanes, channels, samples, payload, store_int32);
+        case AafFormat::float_32bit:
+            return interleave_lanes<4>(lanes, channels, samples, payload, store_float32);
+        default:
+            return 0;
+    }
+}
+
+auto decode_aaf_lanes(
+    std::span<uint8_t const> const payload,
+    AafFormat const format,
+    uint16_t const channels,
+    size_t const samples,
+    std::span<float> const lanes) noexcept -> size_t
+{
+    if (!lanes_fit(lanes.size(), payload.size(), channels, samples, format)) {
+        return 0;
+    }
+    switch (format) {
+        case AafFormat::int_16bit:
+            return deinterleave_lanes<2>(payload, channels, samples, lanes, load_int16);
+        case AafFormat::int_24bit:
+            return deinterleave_lanes<3>(payload, channels, samples, lanes, load_int24);
+        case AafFormat::int_32bit:
+            return deinterleave_lanes<4>(payload, channels, samples, lanes, load_int32);
+        case AafFormat::float_32bit:
+            return deinterleave_lanes<4>(payload, channels, samples, lanes, load_float32);
+        default:
+            return 0;
+    }
+}
+
 auto aaf_deserialize_interleaved(
     std::span<uint8_t const> const payload,
     AafFormat const format,

@@ -107,12 +107,7 @@ void fill_aaf_payload(
     for (uint16_t ch = 0; ch < channels; ++ch) {
         get_audio(static_cast<uint8_t>(ch), scratch.subspan(size_t{ch} * samples_per_channel, samples_per_channel));
     }
-    size_t offset = 0;
-    for (uint16_t s = 0; s < samples_per_channel; ++s) {
-        for (uint16_t ch = 0; ch < channels; ++ch) {
-            offset += encode_aaf_sample(scratch[(size_t{ch} * samples_per_channel) + s], payload, offset, format);
-        }
-    }
+    (void)encode_aaf_lanes(scratch, channels, samples_per_channel, format, payload);  // the caller checked the sizes
 }
 
 /// Serialize one AAF packet with the caller's @p scratch for its samples, so nothing of the packet is
