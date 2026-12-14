@@ -503,7 +503,10 @@ STATIC_AM824_INPUT_MODELS = {"am824-aaf-bridge-mac"}
 # reads static maps only, and which input it is: that input's port has an
 # AUDIO_MAP (5.3.3.7 has none) and it lists its one eight-channel format (6.5
 # has all five channel counts). Every other Milan rule holds for the model.
-STATIC_INPUT_MODELS = {"audio-tones-aaf": frozenset({1})}
+STATIC_INPUT_MODELS = {
+    "audio-tones-aaf": frozenset({1}),
+    "audio-tones-aaf-48k": frozenset({1}),
+}
 
 
 def main() -> int:

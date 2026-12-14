@@ -609,6 +609,7 @@ def test_the_committed_test_blobs_are_their_models():
         "entity_audio": "examples/dual.json",
         "entity_audio_aaf": "examples/audio-aaf.json",
         "entity_audio_tones_aaf": "examples/audio-tones-aaf.json",
+        "entity_audio_tones_aaf_48k": "examples/audio-tones-aaf-48k.json",
         "entity_tone": "examples/tone.json",
         "entity_tone_aaf": "examples/tone-aaf.json",
         "entity_tone_aaf_crf": "examples/tone-aaf-crf.json",

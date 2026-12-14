@@ -86,8 +86,10 @@ auto AvbEntityAudioIO::create(AvbEntityAudioIOConfig config, std::pmr::memory_re
     }
     auto plan =
         plan_audio_io(config, *storage_result, memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource());
-    if (!plan) {
-        return failure(plan.error());
+    if (!plan || plan->sample_rate_hz != SAMPLE_RATE) {
+        // This entity runs at SAMPLE_RATE only: its packet loop, its AM824 path and the UDP tunnel are
+        // fixed to it (ClassA96k). A model at another rate is refused, not run at the wrong one.
+        return failure(plan ? std::make_error_code(std::errc::invalid_argument) : plan.error());
     }
     auto entity = std::make_unique<AvbEntityAudioIO>(
         AvbEntityAudioIO::CreateKey{},

@@ -8,6 +8,8 @@
 #include "statusbar/avtp/avtp.hpp"
 
 #include <algorithm>
+#include <optional>
+#include <ranges>
 #include <system_error>
 
 namespace statusbar::avb_entity {
@@ -20,18 +22,19 @@ static_assert(
 
 namespace {
 
-/// The format this entity gives a stream of @p kind.
-[[nodiscard]] auto fixed_stream_format(AvbEntityAudioIOConfig const& config, size_t channels, StreamKind kind) -> StreamFormatFields
+/// The format this entity gives a stream of @p kind, its audio at @p sample_rate_hz.
+[[nodiscard]] auto fixed_stream_format(
+    AvbEntityAudioIOConfig const& config, size_t channels, StreamKind kind, uint32_t const sample_rate_hz) -> StreamFormatFields
 {
     StreamFormatFields format{
         .kind = kind,
-        .sample_rate_hz = ClassA96k::SAMPLE_RATE,
+        .sample_rate_hz = sample_rate_hz,
         .channels = static_cast<uint16_t>(channels),
         .bit_depth = kind == StreamKind::aaf ? ClassA96k::AAF_BIT_DEPTH : uint8_t{24},
         .aaf_format = ClassA96k::AAF_FORMAT};
     if (kind == StreamKind::crf) {
         // Milan 48 kHz audio-sample reference, pull x1.0: both 48 kHz and
-        // 96 kHz clients lock to it; our 96 kHz audio rides as a 2x multiple.
+        // 96 kHz clients lock to it; 96 kHz audio rides as a 2x multiple.
         format.crf_type = static_cast<uint8_t>(avtp::CrfType::audio_sample);
         format.crf_base_frequency_hz = AUDIO_CRF_BASE_FREQUENCY;
         format.crf_timestamp_interval = config.crf_timestamp_interval;
@@ -48,17 +51,39 @@ namespace {
 /// the model is the selection): AM824@0, AAF@1, CRF@2 each way in the model
 /// it ships with, AAF@0 and CRF@1 in one with no AM824. A stream of a kind
 /// this entity does not run is left out.
-[[nodiscard]] auto stream_specs_of(AvbEntityAudioIOConfig const& config, size_t const channels, StreamSpecs const& model)
+[[nodiscard]] auto stream_specs_of(
+    AvbEntityAudioIOConfig const& config, size_t const channels, StreamSpecs const& model, uint32_t const sample_rate_hz)
     -> StreamSpecs
 {
     StreamSpecs specs{};
     for (auto const& stream : model) {
         if (stream.format.kind != StreamKind::other) {
-            (void)specs.try_push_back(
-                StreamSpec{.index = stream.index, .format = fixed_stream_format(config, channels, stream.format.kind)});
+            (void)specs.try_push_back(StreamSpec{
+                .index = stream.index, .format = fixed_stream_format(config, channels, stream.format.kind, sample_rate_hz)});
         }
     }
     return specs;
+}
+
+[[nodiscard]] auto is_audio(StreamSpec const& stream) noexcept -> bool
+{
+    return stream.format.kind == StreamKind::aaf || stream.format.kind == StreamKind::am824;
+}
+
+/// The one sample rate of every AAF and AM824 stream in @p talkers and @p listeners: nullopt when two
+/// differ or one is not a rate this kind runs, ClassA96k::SAMPLE_RATE when there is none.
+[[nodiscard]] auto model_sample_rate(StreamSpecs const& talkers, StreamSpecs const& listeners) -> std::optional<uint32_t>
+{
+    std::optional<uint32_t> rate;
+    for (auto const* const specs : {&talkers, &listeners}) {
+        for (auto const& stream : *specs | std::views::filter(is_audio)) {
+            if (!is_class_a_audio_rate(stream.format.sample_rate_hz) || (rate && *rate != stream.format.sample_rate_hz)) {
+                return std::nullopt;
+            }
+            rate = stream.format.sample_rate_hz;
+        }
+    }
+    return rate.value_or(ClassA96k::SAMPLE_RATE);
 }
 
 /// The clock source behind the CRF stream input of @p listener_specs (kit
@@ -69,6 +94,33 @@ namespace {
 {
     auto const* const crf = std::ranges::find(listener_specs, StreamKind::crf, [](StreamSpec const& s) { return s.format.kind; });
     return crf != listener_specs.end() ? find_input_stream_clock_source(storage, crf->index) : std::nullopt;
+}
+
+/// The model's streams each way and their one sample rate.
+struct ModelStreams
+{
+    StreamSpecs const& talkers;
+    StreamSpecs const& listeners;
+    uint32_t sample_rate_hz;
+};
+
+[[nodiscard]] auto plan_of(
+    AvbEntityAudioIOConfig const& config,
+    DescriptorStorage const& storage,
+    std::pmr::memory_resource* const resource,
+    ModelStreams const& model) -> AudioIoPlan
+{
+    size_t const channels = channels_from_storage(storage, 2);
+    auto const listener_specs = stream_specs_of(config, channels, model.listeners, model.sample_rate_hz);
+    // The CLOCK_DOMAIN's authored default selection, and the source its CRF input stands behind.
+    return AudioIoPlan{
+        .handler = identity_handler(config, storage, resource),
+        .talker_specs = stream_specs_of(config, channels, model.talkers, model.sample_rate_hz),
+        .listener_specs = listener_specs,
+        .initial_clock_source = authored_clock_source(storage),
+        .crf_clock_source = crf_input_clock_source(storage, listener_specs),
+        .channels = channels,
+        .sample_rate_hz = model.sample_rate_hz};
 }
 
 }  // namespace
@@ -90,16 +142,11 @@ auto plan_audio_io(
     if (!talkers || !listeners) {
         return failure(!talkers ? talkers.error() : listeners.error());
     }
-    size_t const channels = channels_from_storage(storage, 2);
-    auto const listener_specs = stream_specs_of(config, channels, *listeners);
-    // The CLOCK_DOMAIN's authored default selection, and the source its CRF input stands behind.
-    return AudioIoPlan{
-        .handler = identity_handler(config, storage, resource),
-        .talker_specs = stream_specs_of(config, channels, *talkers),
-        .listener_specs = listener_specs,
-        .initial_clock_source = authored_clock_source(storage),
-        .crf_clock_source = crf_input_clock_source(storage, listener_specs),
-        .channels = channels};
+    auto const rate = model_sample_rate(*talkers, *listeners);
+    if (!rate) {
+        return failure(std::make_error_code(std::errc::invalid_argument));
+    }
+    return plan_of(config, storage, resource, ModelStreams{.talkers = *talkers, .listeners = *listeners, .sample_rate_hz = *rate});
 }
 
 }  // namespace statusbar::avb_entity

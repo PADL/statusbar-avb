@@ -5,7 +5,7 @@
 
 /// AVB Entity Tones: the tones of an audio model, and nothing else.
 ///
-/// An entity of the Class A 96 kHz audio kind built on AvbEntityKit, whose talker streams carry a
+/// An entity of the Class A audio kind, at its model's sample rate, built on AvbEntityKit, whose talker streams carry a
 /// sine for each channel that the model's tone controls set (ToneSet): what the audio entity
 /// (AvbEntityAudioIO) sends when it is given the same model, made the same way, without what that
 /// entity carries for a host: the inter-site tunnel, the media clock rate taken from a
@@ -45,8 +45,8 @@ class AvbEntityTones
     using TimePoint = sm::TimePoint;
     using ToneControlCounts = avb_entity::ToneControlCounts;
 
-    static constexpr uint32_t SAMPLE_RATE = ClassA96k::SAMPLE_RATE;
-    static constexpr size_t SAMPLES_PER_PACKET = ClassA96k::SAMPLES_PER_PACKET;
+    /// One Class A packet's time: 8,000 packets a second at any of this kind's rates.
+    static constexpr uint64_t PACKET_INTERVAL_NS = 1'000'000'000ULL / ClassA96k::CLASS_A_PACKETS_PER_SEC;
 
     /// The entity of @p config's model, its room taken from @p memory_resource (the default resource
     /// when none). invalid_argument for a CRF cadence no stream can have; the model's own refusals
@@ -98,6 +98,11 @@ class AvbEntityTones
     /// on the media clock's grid. nullopt before the first packet: its wake anchors the media clock.
     /// Media thread.
     [[nodiscard]] auto next_packet_due() const -> std::optional<TimePoint>;
+
+    /// The model's sample rate (AudioIoPlan::sample_rate_hz): 48 kHz or 96 kHz for the tones models.
+    [[nodiscard]] auto sample_rate_hz() const noexcept -> uint32_t { return sample_rate_hz_; }
+    /// The samples of each packet at that rate: 6 at 48 kHz, 12 at 96 kHz.
+    [[nodiscard]] auto samples_per_packet() const noexcept -> size_t { return samples_per_packet_; }
 
     [[nodiscard]] auto is_running() const noexcept -> bool { return kit_.host().is_running(); }
     [[nodiscard]] auto is_ready() const noexcept -> bool { return kit_.host().is_ready(); }
@@ -212,16 +217,22 @@ class AvbEntityTones
   private:
     /// Packet @p p of the wake at @p base_now_ns: its tones made and transmitted.
     void process_packet(uint64_t base_now_ns, size_t p, realtime::MonotonicRawClock::time_point raw_now);
+    /// The media clock's rate (the model's) and presentation offset (the configuration's).
+    [[nodiscard]] auto media_clock_config() const -> ptpclient::MediaClockGenerator::Config;
     /// The media clock told the packet's wake @p wake_ns: how many samples the packet has, and which.
     [[nodiscard]] auto advance_media_clock(uint64_t wake_ns) -> ptpclient::MediaClockGenerator::Emit;
 
     AvbEntityAudioIOConfig config_;
     std::pmr::memory_resource* mem_resource_;
+    /// The model's rate, and a packet's samples at it. Declared before what is sized from them.
+    uint32_t sample_rate_hz_;
+    size_t samples_per_packet_;
     /// The tones and the buffer each packet's audio is made in, shared by every talker stream.
     ToneSet tones_;
     /// The latest gPTP time the media timer was told; the RX path reads it as gPTP now.
     std::atomic<int64_t> last_gptp_ns_{0};
-    /// The presentation timestamps of every talker stream (start() sets its rate and offset).
+    /// The presentation timestamps of every talker stream, at the model's rate from creation (start()
+    /// sets it again, fresh).
     ptpclient::MediaClockGenerator media_clock_;
     /// The blob-backed descriptor handler. Declared before kit_, which binds it.
     EntityIdentityDescriptorHandler handler_;

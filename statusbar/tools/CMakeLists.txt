@@ -117,6 +117,21 @@ install(
   DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
   COMPONENT runtime)
 
+# The tones model at 48 kHz only (examples/audio-tones-aaf-48k.json), with its
+# own model ID: what a board that has the time for 48 kHz and not for 96 kHz
+# serves. entity_audio_tones_aaf_48k.bin.
+set(STATUSBAR_AVB_AUDIO_TONES_AAF_48K_BLOB
+    "${CMAKE_CURRENT_BINARY_DIR}/entity_audio_tones_aaf_48k.bin")
+_statusbar_avb_entity_blob(
+  "${STATUSBAR_AVB_AUDIO_TONES_AAF_48K_BLOB}" "audio-tones-aaf-48k"
+  "entity_audio_tones_aaf_48k.bin")
+add_custom_target(statusbar_avb_audio_tones_aaf_48k_blob ALL
+                  DEPENDS "${STATUSBAR_AVB_AUDIO_TONES_AAF_48K_BLOB}")
+install(
+  FILES "${STATUSBAR_AVB_AUDIO_TONES_AAF_48K_BLOB}"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
+  COMPONENT runtime)
+
 # Talker-only tone-generator blob (3 stream outputs, no inputs).
 # entity_tone.bin.
 set(STATUSBAR_AVB_TONE_BLOB "${CMAKE_CURRENT_BINARY_DIR}/entity_tone.bin")
@@ -217,6 +232,7 @@ foreach(
   am824-aaf-bridge-redundant
   audio-aaf
   audio-tones-aaf
+  audio-tones-aaf-48k
   bridge
   crf-generator
   dual

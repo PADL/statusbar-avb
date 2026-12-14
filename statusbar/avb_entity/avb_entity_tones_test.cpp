@@ -7,13 +7,18 @@
 
 #include "statusbar/avb_entity/avb_entity_tones.hpp"
 
+#include "statusbar/avb_entity/avb_entity_audio_io.hpp"
+#include "statusbar/avb_entity/avb_entity_audio_plan.hpp"
+#include "statusbar/avb_entity/avb_entity_tone_controls.hpp"
 #include "statusbar/nanoavb/nanoavb_capacity.hpp"
 #include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -27,24 +32,33 @@ using namespace statusbar::avb_entity;
 
 namespace {
 
+auto read_blob(char const* const name) -> std::vector<uint8_t>
+{
+    std::ifstream in(std::filesystem::path{__FILE__}.parent_path() / "testdata" / name, std::ios::binary);
+    return std::vector<uint8_t>{std::istreambuf_iterator<char>(in), {}};
+}
+
 auto tones_blob() -> std::vector<uint8_t> const&
 {
-    static std::vector<uint8_t> const blob = [] {
-        std::ifstream in(
-            std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_audio_tones_aaf.bin", std::ios::binary);
-        return std::vector<uint8_t>{std::istreambuf_iterator<char>(in), {}};
-    }();
+    static std::vector<uint8_t> const blob = read_blob("entity_audio_tones_aaf.bin");
+    return blob;
+}
+
+/// The same model at 48 kHz only (examples/audio-tones-aaf-48k.json).
+auto tones_48k_blob() -> std::vector<uint8_t> const&
+{
+    static std::vector<uint8_t> const blob = read_blob("entity_audio_tones_aaf_48k.bin");
     return blob;
 }
 
 /// The tones model's configuration, the model given as a view of bytes the entity does not own, as a
-/// device gives the one it keeps in flash.
-auto config() -> AvbEntityAudioIOConfig
+/// device gives the one it keeps in flash: @p blob, the 96 kHz model unless another is named.
+auto tones_config(std::vector<uint8_t> const& blob = tones_blob()) -> AvbEntityAudioIOConfig
 {
     AvbEntityAudioIOConfig c{};
     c.entity_id = ieee::Eui64{0x02, 0x00, 0x00, 0xFF, 0xFE, 0x00, 0x00, 0x71};
     c.interface_mac = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x71};
-    c.descriptor_storage_view = std::span<uint8_t const>{tones_blob()};
+    c.descriptor_storage_view = std::span<uint8_t const>{blob};
     c.milan = true;
     c.sensors_hwmon.clear();
     c.sensors_cpu_times.clear();
@@ -88,7 +102,7 @@ class Counting final : public std::pmr::memory_resource
 // all, and statusbar/avb/memory_budget_* hold each part to its budget.)
 TEST(tones_entity, the_memory_map_names_every_byte_the_entity_takes_from_its_resource)
 {
-    auto c = config();
+    auto c = tones_config();
     c.milan = false;
     Counting resource;
     {
@@ -108,7 +122,7 @@ TEST(tones_entity, the_memory_map_names_every_byte_the_entity_takes_from_its_res
 TEST(tones_entity, a_made_entity_takes_no_more_room)
 {
     Counting resource;
-    auto entity = AvbEntityTones::create(config(), &resource);
+    auto entity = AvbEntityTones::create(tones_config(), &resource);
     EXPECT_TRUE(entity.has_value());
     size_t const made = resource.held();
     if (entity.has_value()) {
@@ -119,12 +133,10 @@ TEST(tones_entity, a_made_entity_takes_no_more_room)
     EXPECT_EQ(resource.most(), made);
 }
 
-// The first packet anchors the media clock and goes at once, a packet ahead of its samples' time, so
-// the second is due two packets later; each after it is due one packet's samples later on the media
-// clock: 125 us at r = 1, the media clock being gPTP time until a CRF input is selected.
-TEST(tones_entity, the_next_packet_is_due_one_packets_samples_later_on_the_media_clock)
+/// The due times of @p blob's entity over 100 packets: see the test below.
+void expect_packets_due_125_us_apart(std::vector<uint8_t> const& blob)
 {
-    auto entity = AvbEntityTones::create(config());
+    auto entity = AvbEntityTones::create(tones_config(blob));
     EXPECT_TRUE(entity.has_value());
     if (!entity.has_value()) {
         return;
@@ -143,10 +155,104 @@ TEST(tones_entity, the_next_packet_is_due_one_packets_samples_later_on_the_media
     }
 }
 
+// The first packet anchors the media clock and goes at once, a packet ahead of its samples' time, so
+// the second is due two packets later; each after it is due one packet's samples later on the media
+// clock: 125 us at r = 1, the media clock being gPTP time until a CRF input is selected. A packet is
+// 125 us at either rate: 12 samples at 96 kHz, 6 at 48 kHz.
+TEST(tones_entity, the_next_packet_is_due_one_packets_samples_later_on_the_media_clock)
+{
+    expect_packets_due_125_us_apart(tones_blob());
+    expect_packets_due_125_us_apart(tones_48k_blob());
+}
+
+// The entity runs at its model's rate: the 96 kHz model's 12 samples a packet, the 48 kHz model's 6.
+TEST(tones_entity, the_sample_rate_and_a_packets_samples_come_from_the_model)
+{
+    auto const at_96k = AvbEntityTones::create(tones_config());
+    auto const at_48k = AvbEntityTones::create(tones_config(tones_48k_blob()));
+    EXPECT_TRUE(at_96k.has_value() && at_48k.has_value());
+    if (!at_96k.has_value() || !at_48k.has_value()) {
+        return;
+    }
+    EXPECT_EQ((*at_96k)->sample_rate_hz(), uint32_t{96'000});
+    EXPECT_EQ((*at_96k)->samples_per_packet(), size_t{12});
+    EXPECT_EQ((*at_48k)->sample_rate_hz(), uint32_t{48'000});
+    EXPECT_EQ((*at_48k)->samples_per_packet(), size_t{6});
+}
+
+// Each of the model's streams gets the model's rate: the plan of the 48 kHz model has every AAF
+// stream, each way, at 48 kHz, and its CRF streams at the 48 kHz base they have at either rate.
+TEST(tones_entity, the_plan_gives_every_stream_the_models_rate)
+{
+    auto const storage = checked_audio_storage(tones_config(tones_48k_blob()));
+    EXPECT_TRUE(storage.has_value());
+    if (!storage.has_value()) {
+        return;
+    }
+    auto const plan = plan_audio_io(tones_config(tones_48k_blob()), *storage);
+    EXPECT_TRUE(plan.has_value());
+    if (!plan.has_value()) {
+        return;
+    }
+    EXPECT_EQ(plan->sample_rate_hz, uint32_t{48'000});
+    for (auto const* const specs : {&plan->talker_specs, &plan->listener_specs}) {
+        for (auto const& stream : *specs) {
+            EXPECT_TRUE(stream.format.kind != StreamKind::aaf || stream.format.sample_rate_hz == 48'000);
+            EXPECT_TRUE(stream.format.kind != StreamKind::crf || stream.format.crf_base_frequency_hz == AUDIO_CRF_BASE_FREQUENCY);
+        }
+    }
+}
+
+// The rates this kind runs: a whole number of samples in a Class A packet and in a CRF timestamp's
+// period at the 48 kHz base.
+TEST(tones_entity, a_class_a_audio_rate_is_a_multiple_of_8000_and_of_48000)
+{
+    EXPECT_TRUE(is_class_a_audio_rate(48'000));
+    EXPECT_TRUE(is_class_a_audio_rate(96'000));
+    EXPECT_TRUE(is_class_a_audio_rate(192'000));
+    EXPECT_FALSE(is_class_a_audio_rate(0));
+    EXPECT_FALSE(is_class_a_audio_rate(44'100));
+    EXPECT_FALSE(is_class_a_audio_rate(32'000));
+    EXPECT_FALSE(is_class_a_audio_rate(88'200));
+}
+
+// The audio entity runs at 96 kHz only, so it refuses the 48 kHz model rather than play it at the
+// wrong rate.
+TEST(tones_entity, the_audio_entity_refuses_the_48k_model)
+{
+    auto const entity = AvbEntityAudioIO::create(tones_config(tones_48k_blob()));
+    EXPECT_FALSE(entity.has_value());
+    EXPECT_TRUE(!entity.has_value() && entity.error() == std::make_error_code(std::errc::invalid_argument));
+}
+
+// A tone at 48 kHz is the frequency asked for: f Hz crosses zero upward 10 f times, give or take
+// the one at the window's edge, in ten seconds of samples made at the rate the entity gives the bank.
+TEST(tones_entity, a_tone_at_48k_is_the_frequency_asked_for)
+{
+    ToneBank bank{};
+    for (size_t tone = 0; tone < ToneBank::TONES; ++tone) {
+        bank.set(tone, 1.0 / 48'000.0, 1000.0F + static_cast<float>(tone), 0.5F, 0.0);
+    }
+    std::array<size_t, ToneBank::TONES> rising{};
+    std::array<float, ToneBank::TONES> last{};
+    std::array<float, ToneBank::TONES> now{};
+    for (int n = 0; n < 480'000; ++n) {
+        store_tone_frame(bank(), now);
+        for (size_t tone = 0; tone < ToneBank::TONES; ++tone) {
+            rising[tone] += last[tone] < 0.0F && now[tone] >= 0.0F ? 1U : 0U;
+        }
+        last = now;
+    }
+    for (size_t tone = 0; tone < ToneBank::TONES; ++tone) {
+        auto const expected = static_cast<int64_t>(10 * (1000 + tone));
+        EXPECT_TRUE(std::abs(static_cast<int64_t>(rising[tone]) - expected) <= 1);
+    }
+}
+
 // A CRF cadence no stream can have is refused before the model is read, as the audio entity refuses it.
 TEST(tones_entity, a_crf_cadence_no_stream_can_have_is_refused)
 {
-    auto c = config();
+    auto c = tones_config();
     c.crf_timestamps_per_packet = 0;
     auto const entity = AvbEntityTones::create(std::move(c));
     EXPECT_FALSE(entity.has_value());
@@ -156,7 +262,7 @@ TEST(tones_entity, a_crf_cadence_no_stream_can_have_is_refused)
 // The tones model's 24 tone controls are taken: a frequency, a gain and a mute for each of eight tones.
 TEST(tones_entity, the_tones_model_gives_each_of_eight_tones_its_three_controls)
 {
-    auto const entity = AvbEntityTones::create(config());
+    auto const entity = AvbEntityTones::create(tones_config());
     EXPECT_TRUE(entity.has_value());
     if (!entity.has_value()) {
         return;

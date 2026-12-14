@@ -31,14 +31,17 @@ AvbEntityTones::AvbEntityTones(
     CreateKey, AvbEntityAudioIOConfig config, AudioIoPlan plan, std::pmr::memory_resource* const memory_resource)
     : config_{std::move(config)}
     , mem_resource_{memory_resource}
-    , tones_{plan.channels, SAMPLE_RATE, SAMPLES_PER_PACKET + 1, mem_resource_}  // +1: a packet the media clock lengthens
+    , sample_rate_hz_{plan.sample_rate_hz}
+    , samples_per_packet_{plan.sample_rate_hz / ClassA96k::CLASS_A_PACKETS_PER_SEC}
+    , tones_{plan.channels, sample_rate_hz_, samples_per_packet_ + 1, mem_resource_}  // +1: a packet the media clock lengthens
+    , media_clock_{media_clock_config()}
     , handler_{std::move(plan.handler)}
     , kit_{
           config_,
           handler_,
           plan.talker_specs,
           plan.listener_specs,
-          SAMPLE_RATE,
+          sample_rate_hz_,
           plan.initial_clock_source,
           plan.crf_clock_source,
           media_clock_,
@@ -67,9 +70,15 @@ auto AvbEntityTones::start(net::MessageReactor& reactor, TimePoint const now) ->
 {
     // The media clock owns the presentation offset and gives the avtp_timestamp; the stream outputs add
     // none. Set before the kit opens the talker streams, which read it.
-    media_clock_ = ptpclient::MediaClockGenerator{ptpclient::MediaClockGenerator::Config{
-        .sample_rate_hz = static_cast<double>(SAMPLE_RATE), .presentation_offset_ns = effective_presentation_offset_ns(config_)}};
+    media_clock_ = ptpclient::MediaClockGenerator{media_clock_config()};
     return kit_.start(reactor, now);
+}
+
+auto AvbEntityTones::media_clock_config() const -> ptpclient::MediaClockGenerator::Config
+{
+    return ptpclient::MediaClockGenerator::Config{
+        .sample_rate_hz = static_cast<double>(sample_rate_hz_),
+        .presentation_offset_ns = effective_presentation_offset_ns(config_)};
 }
 
 auto AvbEntityTones::stop(TimePoint const now) -> Status
@@ -94,7 +103,7 @@ void AvbEntityTones::process_audio(
 void AvbEntityTones::process_packet(
     uint64_t const base_now_ns, size_t const p, realtime::MonotonicRawClock::time_point const raw_now)
 {
-    auto const tick = advance_media_clock(base_now_ns + (static_cast<uint64_t>(p) * ClassA96k::PACKET_INTERVAL_NS));
+    auto const tick = advance_media_clock(base_now_ns + (static_cast<uint64_t>(p) * PACKET_INTERVAL_NS));
     auto const samples = static_cast<size_t>(tick.samples);
     if (samples == 0) {
         return;
@@ -111,7 +120,7 @@ auto AvbEntityTones::next_packet_due() const -> std::optional<TimePoint>
     if (!media_clock_.anchored()) {
         return std::nullopt;
     }
-    auto const due_ns = media_clock_.due_ns(static_cast<uint32_t>(SAMPLES_PER_PACKET));
+    auto const due_ns = media_clock_.due_ns(static_cast<uint32_t>(samples_per_packet_));
     return TimePoint{std::chrono::nanoseconds{static_cast<int64_t>(due_ns)}};
 }
 
@@ -120,7 +129,7 @@ auto AvbEntityTones::advance_media_clock(uint64_t const wake_ns) -> ptpclient::M
     // The RX path reads the media time as gPTP now (its LATE and EARLY timestamps).
     last_gptp_ns_.store(static_cast<int64_t>(wake_ns), std::memory_order_relaxed);
     // gPTP time, or the rate a CRF input recovers when a controller has selected it (AvbEntityKit::media_rate).
-    return media_clock_.advance(wake_ns, kit_.media_rate(1.0), static_cast<uint32_t>(SAMPLES_PER_PACKET));
+    return media_clock_.advance(wake_ns, kit_.media_rate(1.0), static_cast<uint32_t>(samples_per_packet_));
 }
 
 void AvbEntityTones::print_state() const
