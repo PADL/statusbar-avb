@@ -37,9 +37,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <format>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -88,7 +89,14 @@ inline constexpr std::string_view USER_NAMES{"user-names"};
 /// The name of an entity's own directory: its entity ID as sixteen lowercase hex digits.
 [[nodiscard]] inline auto entity_state_dir_name(ieee::Eui64 const& entity_id) -> std::string
 {
-    return std::format("{:016x}", entity_id.to_uint64());
+    // By hand, so a build that formats nothing else links no std::format.
+    constexpr std::string_view HEX_DIGITS{"0123456789abcdef"};
+    uint64_t const id = entity_id.to_uint64();
+    std::string name(16, '0');
+    for (size_t digit = 0; digit < name.size(); ++digit) {
+        name[name.size() - 1 - digit] = HEX_DIGITS[(id >> (4 * digit)) & 0xFU];
+    }
+    return name;
 }
 
 /// @p entity_id's directory inside @p state_dir, named and not made: where

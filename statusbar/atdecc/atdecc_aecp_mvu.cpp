@@ -3,8 +3,8 @@
 
 #include "statusbar/atdecc/atdecc_aecp_mvu.hpp"
 
+#include <array>
 #include <charconv>
-#include <format>
 #include <string>
 #include <string_view>
 
@@ -117,7 +117,15 @@ auto mvu_version_from_dotted(std::string_view text) noexcept -> std::optional<ui
 
 auto mvu_version_to_dotted(uint32_t const version) -> std::string
 {
-    return std::format("{}.{}.{}.{}", (version >> 24) & 0xFF, (version >> 16) & 0xFF, (version >> 8) & 0xFF, version & 0xFF);
+    // Integer to_chars, so a build that formats nothing else links no std::format.
+    std::string out;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        std::array<char, 3> digits{};
+        char const* const end = std::to_chars(digits.data(), digits.data() + digits.size(), (version >> shift) & 0xFFU).ptr;
+        out.append(std::string_view{digits.data(), end});
+        out.append(shift > 0 ? "." : "");
+    }
+    return out;
 }
 
 }  // namespace statusbar::atdecc

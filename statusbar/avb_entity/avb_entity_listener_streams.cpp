@@ -9,6 +9,7 @@
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 
 #include "statusbar/avb_entity/avb_entity_histogram_csv.hpp"
+#include "statusbar/avb_entity/avb_entity_stream_margin_chosen.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_handler.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/buffer/buffer.hpp"
@@ -257,6 +258,11 @@ void ListenerStreams::set_presentation_offset_ns(uint64_t const presentation_off
 
 void ListenerStreams::print_timing() const
 {
+    // STATUSBAR_STREAM_MARGIN=counts keeps no statistics to print: the late and early counts reach a
+    // controller as the input's counters, and the board links no printing.
+    if constexpr (!KEEP_MARGIN_STATS) {
+        return;
+    }
     std::string report;
     for (auto const& slot : slots_) {
         format_stream_input_timing_to(report, slot.spec.index, slot.counters);
@@ -266,6 +272,9 @@ void ListenerStreams::print_timing() const
 
 auto ListenerStreams::write_margin_histogram_csvs(std::string const& path) const -> size_t
 {
+    if constexpr (!KEEP_MARGIN_STATS) {
+        return 0;  // no histogram is kept, and the board links no files
+    }
     std::filesystem::path const p{path};
     size_t written = 0;
     for (auto const& slot : slots_) {
