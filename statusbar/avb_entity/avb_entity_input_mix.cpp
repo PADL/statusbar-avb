@@ -327,7 +327,7 @@ void InputMix::map_lane(nanoavb::MemoryMap& map, std::string_view const at, Lane
     map.block(
         at,
         name + " buffer slots",
-        frames * (sizeof(std::atomic<uint8_t>) + sizeof(std::atomic<int64_t>)),
+        frames * audio::AudioPresentationQueueBase::SLOT_OCTETS,
         nanoavb::MemoryKind::model,
         "a state and a time for each frame of the window");
     map.table(
