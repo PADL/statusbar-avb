@@ -31,6 +31,11 @@
 /// an earlier run (settle_entity_state_for_model). What is the entity's
 /// whatever its model stays where it is: its name, its MAAP blocks, and what
 /// its stream outputs last declared to the bridges.
+///
+/// Whether any of it is kept is the build's choice (STATUSBAR_STATE_STORE,
+/// avb's cmake/avb_platform_choices.cmake): files, the default, keeps it in
+/// these files (avb_entity_state_store.cpp); none keeps nothing
+/// (avb_entity_state_store_none.cpp), for a board with no file system.
 
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/status/status.hpp"
@@ -39,8 +44,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -99,31 +102,22 @@ inline constexpr std::string_view USER_NAMES{"user-names"};
     return name;
 }
 
+/// Whether this build keeps an entity's state across a restart: true for STATUSBAR_STATE_STORE=files,
+/// false for none, which finds nothing saved and saves nothing.
+[[nodiscard]] auto entity_state_is_kept() noexcept -> bool;
+
 /// @p entity_id's directory inside @p state_dir, named and not made: where
 /// the entity's state is when it has saved any.
-[[nodiscard]] inline auto entity_state_dir_path(std::string const& state_dir, ieee::Eui64 const& entity_id) -> std::string
-{
-    return (std::filesystem::path{state_dir} / entity_state_dir_name(entity_id)).string();
-}
+[[nodiscard]] auto entity_state_dir_path(std::string const& state_dir, ieee::Eui64 const& entity_id) -> std::string;
 
 /// @p entity_id's directory inside @p state_dir, made when it is not there yet.
 /// @p state_dir itself is the installation's to make: with none there this
 /// fails with no_such_file_or_directory and makes nothing. Other failures are
 /// the directory's own (permission_denied for one the caller may not write).
-[[nodiscard]] inline auto ensure_entity_state_dir(std::string const& state_dir, ieee::Eui64 const& entity_id)
-    -> StatusValue<std::string>
-{
-    std::error_code error;
-    if (state_dir.empty() || !std::filesystem::is_directory(state_dir, error)) {
-        return failure(std::errc::no_such_file_or_directory);
-    }
-    auto const dir = std::filesystem::path{state_dir} / entity_state_dir_name(entity_id);
-    std::filesystem::create_directory(dir, error);
-    if (error) {
-        return failure(error);
-    }
-    return dir.string();
-}
+[[nodiscard]] auto ensure_entity_state_dir(std::string const& state_dir, ieee::Eui64 const& entity_id) -> StatusValue<std::string>;
+
+/// Whether @p entity_dir is a directory there now: whether the entity has saved any state.
+[[nodiscard]] auto entity_state_dir_exists(std::string const& entity_dir) -> bool;
 
 /// The file of an entity's directory that names the model its files were saved for.
 inline constexpr std::string_view ENTITY_STATE_MODEL_FILE{"model"};
@@ -156,105 +150,16 @@ struct EntityStateModel
     auto operator==(EntityStateModel const&) const noexcept -> bool = default;
 };
 
-namespace entity_state_detail {
-
-/// The model @p dir's `model` file names: sixteen hex digits. nullopt for no file, or one that
-/// holds anything else.
-[[nodiscard]] inline auto read_model(std::filesystem::path const& dir) -> std::optional<std::string>
-{
-    char text[17]{};
-    std::FILE* const f = std::fopen((dir / ENTITY_STATE_MODEL_FILE).c_str(), "rb");
-    if (f != nullptr) {
-        (void)std::fread(text, 1, 16, f);
-        (void)std::fclose(f);
-    }
-    // A shorter file leaves zeros, which are no hex digits.
-    bool const hex = std::ranges::all_of(
-        std::string_view{text, 16}, [](char const c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
-    return hex ? std::optional<std::string>{std::string{text, 16}} : std::nullopt;
-}
-
-/// Write @p model to @p dir's `model` file.
-[[nodiscard]] inline auto write_model(std::filesystem::path const& dir, std::string const& model) -> std::error_code
-{
-    std::FILE* const f = std::fopen((dir / ENTITY_STATE_MODEL_FILE).c_str(), "wb");
-    bool const written = f != nullptr && std::fputs((model + "\n").c_str(), f) >= 0;
-    bool const closed = f != nullptr && std::fclose(f) == 0;
-    return written && closed ? std::error_code{} : std::make_error_code(std::errc::io_error);
-}
-
-/// Move each file of one model that is in @p from to @p to. The first failure ends it.
-[[nodiscard]] inline auto move_model_files(std::filesystem::path const& from, std::filesystem::path const& to) -> std::error_code
-{
-    std::error_code error;
-    for (auto const kind : ENTITY_STATE_KINDS_OF_ONE_MODEL) {
-        if (!error && std::filesystem::exists(from / kind, error)) {
-            std::filesystem::rename(from / kind, to / kind, error);
-        }
-    }
-    return error;
-}
-
-/// Take back into @p dir the files a model left in its own directory @p own, which goes when it
-/// is empty. Nothing to do where there is no such directory.
-[[nodiscard]] inline auto take_back(std::filesystem::path const& own, std::filesystem::path const& dir) -> std::error_code
-{
-    std::error_code error;
-    if (!std::filesystem::exists(own, error)) {
-        return error;
-    }
-    error = move_model_files(own, dir);
-    std::error_code ignored;
-    std::filesystem::remove(own, ignored);
-    return error;
-}
-
-/// @p dir's files are model @p was's and the entity is now @p model: set them aside in @p was's
-/// directory, and take back what @p model left in its own.
-[[nodiscard]] inline auto change_model(std::filesystem::path const& dir, std::string const& was, std::string const& model)
-    -> std::error_code
-{
-    std::error_code error;
-    auto const aside = dir / (std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + was);
-    std::filesystem::create_directory(aside, error);
-    error = error ? error : move_model_files(dir, aside);
-    return error ? error : take_back(dir / (std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + model), dir);
-}
-
-/// Make @p dir model @p model's: the files of the model it named, if any, change places with
-/// @p model's own, and `model` says so last, so a start cut short is done again by the next.
-[[nodiscard]] inline auto claim(std::filesystem::path const& dir, std::optional<std::string> const& was, std::string const& model)
-    -> std::error_code
-{
-    std::error_code const moved = was ? change_model(dir, *was, model) : std::error_code{};
-    return moved ? moved : write_model(dir, model);
-}
-
-}  // namespace entity_state_detail
-
 /// Make the files of the entity directory @p entity_dir those of model @p model_id, before any of
 /// them is read: a directory no model had claimed is this model's from now on, its files kept (they
 /// are from before the directory said whose they were); another model's files are set aside in
 /// `model-<its ID>`, and this model's own come back from `model-<this ID>` when it left any.
 /// Fails with what the file system said, and with io_error where `model` cannot be written
 /// (a directory that is not there).
-[[nodiscard]] inline auto settle_entity_state_for_model(std::string const& entity_dir, ieee::Eui64 const& model_id)
-    -> StatusValue<EntityStateModel>
-{
-    std::filesystem::path const dir{entity_dir};
-    std::string const model = entity_state_dir_name(model_id);
-    auto const was = entity_state_detail::read_model(dir);
-    std::error_code const error = was == model ? std::error_code{} : entity_state_detail::claim(dir, was, model);
-    if (error) {
-        return failure(error);
-    }
-    return EntityStateModel{.previous = was.value_or(std::string{}), .set_aside = was.has_value() && was != model};
-}
+[[nodiscard]] auto settle_entity_state_for_model(std::string const& entity_dir, ieee::Eui64 const& model_id)
+    -> StatusValue<EntityStateModel>;
 
 /// The path of the file @p name in the entity's directory @p entity_dir.
-[[nodiscard]] inline auto entity_state_file_path(std::string const& entity_dir, std::string_view const name) -> std::string
-{
-    return (std::filesystem::path{entity_dir} / name).string();
-}
+[[nodiscard]] auto entity_state_file_path(std::string const& entity_dir, std::string_view name) -> std::string;
 
 }  // namespace statusbar::avb_entity

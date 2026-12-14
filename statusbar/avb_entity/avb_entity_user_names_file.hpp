@@ -151,19 +151,9 @@ inline constexpr std::string_view OBJECT_WORD = "object ";
 
 /// Load the names saved in @p path. A missing file is no saved name, not an error; a file that
 /// is there and corrupt is one.
-[[nodiscard]] inline auto load_user_names(std::string const& path) -> StatusValue<SavedUserNames>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    if (!text.has_value()) {
-        return success(SavedUserNames{});
-    }
-    return parse_user_names(*text);
-}
+[[nodiscard]] auto load_user_names(std::string const& path) -> StatusValue<SavedUserNames>;
 
 /// Save @p names to @p path, atomically.
-[[nodiscard]] inline auto save_user_names(std::string const& path, SavedUserNames const& names) -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_user_names(names));
-}
+[[nodiscard]] auto save_user_names(std::string const& path, SavedUserNames const& names) -> Status;
 
 }  // namespace statusbar::avb_entity

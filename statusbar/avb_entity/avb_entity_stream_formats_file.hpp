@@ -136,16 +136,9 @@ inline constexpr std::string_view OUTPUT_WORD = "output ";
 
 /// Load the formats saved in @p path. A missing file is no saved format (a
 /// first start), not an error; a file that is there and corrupt is one.
-[[nodiscard]] inline auto load_stream_formats(std::string const& path) -> StatusValue<SavedStreamFormats>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    return text.has_value() ? parse_stream_formats(*text) : success(SavedStreamFormats{});
-}
+[[nodiscard]] auto load_stream_formats(std::string const& path) -> StatusValue<SavedStreamFormats>;
 
 /// Save @p formats to @p path, atomically.
-[[nodiscard]] inline auto save_stream_formats(std::string const& path, std::span<SavedStreamFormat const> const formats) -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_stream_formats(formats));
-}
+[[nodiscard]] auto save_stream_formats(std::string const& path, std::span<SavedStreamFormat const> const formats) -> Status;
 
 }  // namespace statusbar::avb_entity

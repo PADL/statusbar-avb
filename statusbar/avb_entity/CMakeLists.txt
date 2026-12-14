@@ -9,6 +9,11 @@ statusbar_choice_source(avb_entity_kit_gptp_source avb_entity_kit_gptp
 # Where it keeps what it saves across a restart.
 statusbar_choice_source(avb_entity_maap_store_source avb_entity_maap_store
                         STATUSBAR_STATE_STORE)
+statusbar_choice_source(avb_entity_state_store_source avb_entity_state_store
+                        STATUSBAR_STATE_STORE)
+# Where the host's sensor readings come from.
+statusbar_choice_source(avb_entity_kit_sensors_source avb_entity_kit_sensors
+                        STATUSBAR_HOST_SENSORS)
 
 statusbar_add_module(
   NAME
@@ -33,6 +38,8 @@ statusbar_add_module(
   avb_entity_kit.cpp
   ${avb_entity_kit_gptp_source}
   ${avb_entity_maap_store_source}
+  ${avb_entity_state_store_source}
+  ${avb_entity_kit_sensors_source}
   avb_entity_stream_counters.cpp
   avb_entity_stream_spec.cpp
   avb_entity_listener_streams.cpp

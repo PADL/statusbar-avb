@@ -183,17 +183,9 @@ inline constexpr std::string_view STREAM_WORD = "stream ";
 
 /// Load the Talker Advertises saved in @p path. A missing file is none saved
 /// (a first start), not an error; a file that is there and corrupt is one.
-[[nodiscard]] inline auto load_talker_advertises(std::string const& path) -> StatusValue<SavedTalkerAdvertises>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    return text.has_value() ? parse_talker_advertises(*text) : success(SavedTalkerAdvertises{});
-}
+[[nodiscard]] auto load_talker_advertises(std::string const& path) -> StatusValue<SavedTalkerAdvertises>;
 
 /// Save @p streams to @p path, atomically.
-[[nodiscard]] inline auto save_talker_advertises(std::string const& path, std::span<SavedTalkerAdvertise const> const streams)
-    -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_talker_advertises(streams));
-}
+[[nodiscard]] auto save_talker_advertises(std::string const& path, std::span<SavedTalkerAdvertise const> const streams) -> Status;
 
 }  // namespace statusbar::avb_entity

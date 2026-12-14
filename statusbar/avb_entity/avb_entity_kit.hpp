@@ -1434,4 +1434,8 @@ class AvbEntityKit
     SavePacer control_values_pacer_{CONTROL_VALUES_SAVE_PERIOD_NS};
 };
 
+/// Whether this build reads the host's sensors for the model's temperature and CPU usage CONTROLs:
+/// true for STATUSBAR_HOST_SENSORS=procfs, false for none, which marks those CONTROLs unknown.
+[[nodiscard]] auto host_sensors_are_read() noexcept -> bool;
+
 }  // namespace statusbar::avb_entity

@@ -129,23 +129,9 @@ inline void append_hex(std::string& out, atdecc::aem::AtdeccString const& name)
 
 /// Load the name saved in @p path. A missing file is no saved name (nobody set one), not an error;
 /// a file that is there and corrupt is one.
-[[nodiscard]] inline auto load_entity_name(std::string const& path) -> StatusValue<std::optional<atdecc::aem::AtdeccString>>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    if (!text.has_value()) {
-        return success(std::optional<atdecc::aem::AtdeccString>{});
-    }
-    auto const name = parse_entity_name(*text);
-    if (!name.has_value()) {
-        return failure(name.error());
-    }
-    return success(std::optional{*name});
-}
+[[nodiscard]] auto load_entity_name(std::string const& path) -> StatusValue<std::optional<atdecc::aem::AtdeccString>>;
 
 /// Save @p name to @p path, atomically.
-[[nodiscard]] inline auto save_entity_name(std::string const& path, atdecc::aem::AtdeccString const& name) -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_entity_name(name));
-}
+[[nodiscard]] auto save_entity_name(std::string const& path, atdecc::aem::AtdeccString const& name) -> Status;
 
 }  // namespace statusbar::avb_entity

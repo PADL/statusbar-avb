@@ -111,19 +111,9 @@ inline constexpr std::string_view UNIT_WORD = "unit ";
 
 /// Load the rates saved in @p path. A missing file is no saved rate, not an error; a file that
 /// is there and corrupt is one.
-[[nodiscard]] inline auto load_sampling_rates(std::string const& path) -> StatusValue<SavedSamplingRates>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    if (!text.has_value()) {
-        return success(SavedSamplingRates{});
-    }
-    return parse_sampling_rates(*text);
-}
+[[nodiscard]] auto load_sampling_rates(std::string const& path) -> StatusValue<SavedSamplingRates>;
 
 /// Save @p rates to @p path, atomically.
-[[nodiscard]] inline auto save_sampling_rates(std::string const& path, std::span<SavedSamplingRate const> const rates) -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_sampling_rates(rates));
-}
+[[nodiscard]] auto save_sampling_rates(std::string const& path, std::span<SavedSamplingRate const> const rates) -> Status;
 
 }  // namespace statusbar::avb_entity

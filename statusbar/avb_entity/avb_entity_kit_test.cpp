@@ -14,6 +14,7 @@
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
+#include "statusbar/avb_entity/avb_entity_choices_test_support.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
@@ -322,6 +323,7 @@ TEST(avb_entity_kit_domain, a_classic_kit_keeps_its_configured_domain)
 
 TEST(avb_entity_kit_maap, the_range_file_holds_one_line_and_reads_back_what_was_written)
 {
+    SKIP_WITHOUT_STATE_STORE();
     SavedMaapRange const range{.start = Eui48{0x91, 0xE0, 0xF0, 0x00, 0x12, 0x34}, .count = 3};
     EXPECT_EQ(encode_maap_range(range), std::string{"91e0f0001234 3\n"});
     EXPECT_TRUE(decode_maap_range("91e0f0001234 3\n") == std::optional{range});

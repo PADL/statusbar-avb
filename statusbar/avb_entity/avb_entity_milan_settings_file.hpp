@@ -199,19 +199,9 @@ inline void append_system(std::string& out, SavedSystemUniqueId const& system)
 
 /// Load the settings saved in @p path. A missing file is no saved setting, not an error; a file
 /// that is there and corrupt is one.
-[[nodiscard]] inline auto load_milan_settings(std::string const& path) -> StatusValue<SavedMilanSettings>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    if (!text.has_value()) {
-        return success(SavedMilanSettings{});
-    }
-    return parse_milan_settings(*text);
-}
+[[nodiscard]] auto load_milan_settings(std::string const& path) -> StatusValue<SavedMilanSettings>;
 
 /// Save @p settings to @p path, atomically.
-[[nodiscard]] inline auto save_milan_settings(std::string const& path, SavedMilanSettings const& settings) -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_milan_settings(settings));
-}
+[[nodiscard]] auto save_milan_settings(std::string const& path, SavedMilanSettings const& settings) -> Status;
 
 }  // namespace statusbar::avb_entity

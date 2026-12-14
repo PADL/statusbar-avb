@@ -145,19 +145,9 @@ inline void append_control(std::string& out, SavedControlValue const& saved)
 
 /// Load the values saved in @p path. A missing file is no saved value, not an error; a file that
 /// is there and corrupt is one.
-[[nodiscard]] inline auto load_control_values(std::string const& path) -> StatusValue<SavedControlValues>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    if (!text.has_value()) {
-        return success(SavedControlValues{});
-    }
-    return parse_control_values(*text);
-}
+[[nodiscard]] auto load_control_values(std::string const& path) -> StatusValue<SavedControlValues>;
 
 /// Save @p values to @p path, atomically.
-[[nodiscard]] inline auto save_control_values(std::string const& path, std::span<SavedControlValue const> const values) -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_control_values(values));
-}
+[[nodiscard]] auto save_control_values(std::string const& path, std::span<SavedControlValue const> const values) -> Status;
 
 }  // namespace statusbar::avb_entity

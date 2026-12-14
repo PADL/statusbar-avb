@@ -17,11 +17,20 @@ statusbar_platform_choice(STATUSBAR_GPTP_SOURCE ptp4l "ptp4l;told"
                           "Where an entity's gPTP facts come from")
 
 # Where an entity keeps what it saves across a restart: files in its state
-# directory (avb_entity_maap_store.cpp), or none, where a start remembers
-# nothing (the _none files). The MAAP range is the first thing it covers.
+# directory (avb_entity_maap_store.cpp for the MAAP range,
+# avb_entity_state_store.cpp for every other kind and the directory itself), or
+# none, where a start remembers nothing and the build links no file system for
+# it (the _none files).
 statusbar_platform_choice(
   STATUSBAR_STATE_STORE files "files;none"
   "Where an entity keeps what it saves across a restart")
+
+# Where the host's readings come from, for the model's temperature and CPU usage
+# CONTROLs: procfs reads the kernel's hardware monitors and /proc/stat
+# (avb_entity_kit_sensors.cpp); none reads nothing and marks the CONTROLs
+# unknown (avb_entity_kit_sensors_none.cpp), for a board with neither.
+statusbar_platform_choice(STATUSBAR_HOST_SENSORS procfs "procfs;none"
+                          "Where the host's sensor readings come from")
 
 # How an entity shows its IDENTIFY control (Milan v1.3 5.3.12): sysfs blinks a
 # kernel LED class LED through its files (avb_entity_identify_led.hpp); none
@@ -60,8 +69,13 @@ function(statusbar_avb_platform_sources avb_root out_var)
   statusbar_choice_source(kit_gptp avb_entity_kit_gptp STATUSBAR_GPTP_SOURCE)
   statusbar_choice_source(maap_store avb_entity_maap_store
                           STATUSBAR_STATE_STORE)
+  statusbar_choice_source(state_store avb_entity_state_store
+                          STATUSBAR_STATE_STORE)
+  statusbar_choice_source(kit_sensors avb_entity_kit_sensors
+                          STATUSBAR_HOST_SENSORS)
   set(${out_var}
       "${dir}/avb_entity/${host_gptp}" "${dir}/avb_entity/${kit_gptp}"
-      "${dir}/avb_entity/${maap_store}"
+      "${dir}/avb_entity/${maap_store}" "${dir}/avb_entity/${state_store}"
+      "${dir}/avb_entity/${kit_sensors}"
       PARENT_SCOPE)
 endfunction()

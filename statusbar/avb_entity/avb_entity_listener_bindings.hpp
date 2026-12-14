@@ -282,30 +282,16 @@ template <typename T>
 
 /// Load bindings from @p path. A missing file is an empty table (first
 /// boot), not an error; a present-but-corrupt file is an error.
-[[nodiscard]] inline auto load_listener_bindings(std::string const& path) -> StatusValue<ListenerBindings>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    return text.has_value() ? parse_listener_bindings(*text) : success(ListenerBindings{});
-}
+[[nodiscard]] auto load_listener_bindings(std::string const& path) -> StatusValue<ListenerBindings>;
 
 /// Load full bindings from @p path, as load_listener_bindings() does.
-[[nodiscard]] inline auto load_saved_listener_bindings(std::string const& path) -> StatusValue<SavedListenerBindings>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    return text.has_value() ? parse_saved_listener_bindings(*text) : success(SavedListenerBindings{});
-}
+[[nodiscard]] auto load_saved_listener_bindings(std::string const& path) -> StatusValue<SavedListenerBindings>;
 
 /// Save the IEEE 1722.1 listener's goals to @p path, atomically.
-[[nodiscard]] inline auto save_listener_bindings(std::string const& path, std::span<ListenerBinding const> const bindings) -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_listener_bindings(bindings));
-}
+[[nodiscard]] auto save_listener_bindings(std::string const& path, std::span<ListenerBinding const> const bindings) -> Status;
 
 /// Save the Milan listener's binding parameters to @p path, atomically.
-[[nodiscard]] inline auto save_milan_listener_bindings(
-    std::string const& path, std::span<SavedListenerBinding const> const bindings) -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_milan_listener_bindings(bindings));
-}
+[[nodiscard]] auto save_milan_listener_bindings(std::string const& path, std::span<SavedListenerBinding const> const bindings)
+    -> Status;
 
 }  // namespace statusbar::avb_entity

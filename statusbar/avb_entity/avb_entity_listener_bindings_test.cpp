@@ -8,6 +8,7 @@
 
 #include "statusbar/avb_entity/avb_entity_listener_bindings.hpp"
 
+#include "statusbar/avb_entity/avb_entity_choices_test_support.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
@@ -64,6 +65,7 @@ TEST(listener_bindings, corrupt_files_rejected_loudly)
 
 TEST(listener_bindings, file_round_trip_and_missing_file_is_empty)
 {
+    SKIP_WITHOUT_STATE_STORE();
     std::string const path = "/tmp/statusbar_listener_bindings_test.txt";
     (void)std::remove(path.c_str());
 
@@ -180,6 +182,7 @@ TEST(listener_bindings, more_bindings_than_the_ieee_listener_has_goals_is_refuse
 
 TEST(listener_bindings, a_milan_file_round_trips_and_a_missing_one_is_empty)
 {
+    SKIP_WITHOUT_STATE_STORE();
     std::string const path = "/tmp/statusbar_milan_listener_bindings_test.txt";
     (void)std::remove(path.c_str());
     auto const empty = load_saved_listener_bindings(path);

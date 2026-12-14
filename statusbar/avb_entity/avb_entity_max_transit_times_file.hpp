@@ -119,20 +119,9 @@ inline constexpr std::string_view OUTPUT_WORD = "output ";
 
 /// Load the offsets saved in @p path. A missing file is no saved offset, not an error; a file
 /// that is there and corrupt is one.
-[[nodiscard]] inline auto load_max_transit_times(std::string const& path) -> StatusValue<SavedMaxTransitTimes>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    if (!text.has_value()) {
-        return success(SavedMaxTransitTimes{});
-    }
-    return parse_max_transit_times(*text);
-}
+[[nodiscard]] auto load_max_transit_times(std::string const& path) -> StatusValue<SavedMaxTransitTimes>;
 
 /// Save @p times to @p path, atomically.
-[[nodiscard]] inline auto save_max_transit_times(std::string const& path, std::span<SavedMaxTransitTime const> const times)
-    -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_max_transit_times(times));
-}
+[[nodiscard]] auto save_max_transit_times(std::string const& path, std::span<SavedMaxTransitTime const> const times) -> Status;
 
 }  // namespace statusbar::avb_entity

@@ -186,16 +186,9 @@ inline constexpr std::string_view DOMAIN_WORD = "domain ";
 
 /// Load the clock sources saved in @p path. A missing file is no saved clock
 /// source (a first start), not an error; a file that is there and corrupt is one.
-[[nodiscard]] inline auto load_clock_sources(std::string const& path) -> StatusValue<SavedClockSources>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    return text.has_value() ? parse_clock_sources(*text) : success(SavedClockSources{});
-}
+[[nodiscard]] auto load_clock_sources(std::string const& path) -> StatusValue<SavedClockSources>;
 
 /// Save @p sources to @p path, atomically.
-[[nodiscard]] inline auto save_clock_sources(std::string const& path, std::span<SavedClockSource const> const sources) -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_clock_sources(sources));
-}
+[[nodiscard]] auto save_clock_sources(std::string const& path, std::span<SavedClockSource const> const sources) -> Status;
 
 }  // namespace statusbar::avb_entity

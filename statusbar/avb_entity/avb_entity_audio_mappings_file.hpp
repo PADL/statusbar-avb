@@ -193,19 +193,9 @@ inline void append_port(std::string& out, SavedPortMappings const& port)
 
 /// Load the mappings saved in @p path. A missing file names no port, and is not an error; a file
 /// that is there and corrupt is one.
-[[nodiscard]] inline auto load_audio_mappings(std::string const& path) -> StatusValue<SavedAudioMappings>
-{
-    auto const text = listener_bindings_detail::read_file(path);
-    if (!text.has_value()) {
-        return success(SavedAudioMappings{});
-    }
-    return parse_audio_mappings(*text);
-}
+[[nodiscard]] auto load_audio_mappings(std::string const& path) -> StatusValue<SavedAudioMappings>;
 
 /// Save @p saved to @p path, atomically.
-[[nodiscard]] inline auto save_audio_mappings(std::string const& path, SavedAudioMappings const& saved) -> Status
-{
-    return listener_bindings_detail::save_text(path, serialize_audio_mappings(saved));
-}
+[[nodiscard]] auto save_audio_mappings(std::string const& path, SavedAudioMappings const& saved) -> Status;
 
 }  // namespace statusbar::avb_entity

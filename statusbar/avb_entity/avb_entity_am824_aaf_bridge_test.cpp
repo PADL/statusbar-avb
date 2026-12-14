@@ -12,6 +12,7 @@
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
+#include "statusbar/avb_entity/avb_entity_choices_test_support.hpp"
 #include "statusbar/avb_entity/avb_entity_entity_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
@@ -691,6 +692,7 @@ TEST(am824_aaf_bridge, the_mappings_of_a_pair_are_mirrored)
 // Milan v1.3 5.3.8.1: the formats a pair takes are both saved.
 TEST(am824_aaf_bridge, the_formats_a_pair_takes_are_both_saved)
 {
+    SKIP_WITHOUT_STATE_STORE();
     SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
     auto const dir = std::filesystem::temp_directory_path() / "statusbar_bridge_pair_formats_test";

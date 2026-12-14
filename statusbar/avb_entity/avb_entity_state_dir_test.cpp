@@ -3,6 +3,7 @@
 
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 
+#include "statusbar/avb_entity/avb_entity_choices_test_support.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/test/test.hpp"
 
@@ -86,6 +87,7 @@ TEST(avb_entity_state_dir, the_files_of_one_model_are_the_nine_kinds_that_name_d
 
 TEST(avb_entity_state_dir, a_directory_no_model_had_claimed_keeps_its_files_and_is_this_models_from_now_on)
 {
+    SKIP_WITHOUT_STATE_STORE();
     auto const dir = fresh_dir("statusbar-state-model-adopt");
     write_every_kind(dir, " old");
     auto const settled = settle_entity_state_for_model(dir.string(), MODEL_A);
@@ -105,6 +107,7 @@ TEST(avb_entity_state_dir, a_directory_no_model_had_claimed_keeps_its_files_and_
 
 TEST(avb_entity_state_dir, another_models_files_are_set_aside_and_what_is_the_entitys_own_stays)
 {
+    SKIP_WITHOUT_STATE_STORE();
     auto const dir = fresh_dir("statusbar-state-model-aside");
     write_every_kind(dir, " of A");
     EXPECT_TRUE(settle_entity_state_for_model(dir.string(), MODEL_A).has_value());
@@ -128,6 +131,7 @@ TEST(avb_entity_state_dir, another_models_files_are_set_aside_and_what_is_the_en
 
 TEST(avb_entity_state_dir, a_model_that_comes_back_finds_its_own_files_again)
 {
+    SKIP_WITHOUT_STATE_STORE();
     auto const dir = fresh_dir("statusbar-state-model-back");
     write(dir / "user-names", "names of A");
     write(dir / "clock-sources", "sources of A");
@@ -149,6 +153,7 @@ TEST(avb_entity_state_dir, a_model_that_comes_back_finds_its_own_files_again)
 
 TEST(avb_entity_state_dir, a_model_file_that_names_no_model_is_as_good_as_none)
 {
+    SKIP_WITHOUT_STATE_STORE();
     for (char const* const text :
          {"",
           "70b3d5edc000000",
@@ -172,6 +177,7 @@ TEST(avb_entity_state_dir, a_model_file_that_names_no_model_is_as_good_as_none)
 
 TEST(avb_entity_state_dir, a_directory_that_is_not_there_is_not_made_and_the_failure_is_said)
 {
+    SKIP_WITHOUT_STATE_STORE();
     auto const state = fresh_dir("statusbar-state-model-missing");
     auto const settled = settle_entity_state_for_model((state / "absent").string(), MODEL_A);
     EXPECT_FALSE(settled.has_value());
@@ -190,6 +196,7 @@ TEST(avb_entity_state_dir, the_directory_name_is_the_entity_id_as_sixteen_hex_di
 
 TEST(avb_entity_state_dir, the_entity_directory_is_made_inside_a_state_directory_that_is_there)
 {
+    SKIP_WITHOUT_STATE_STORE();
     auto const state = fresh_dir("statusbar-state-dir-test");
     auto const made = ensure_entity_state_dir(state.string(), ENTITY);
     EXPECT_TRUE(made.has_value());
@@ -210,6 +217,7 @@ TEST(avb_entity_state_dir, the_entity_directory_is_made_inside_a_state_directory
 
 TEST(avb_entity_state_dir, nothing_is_made_where_the_state_directory_is_not_there)
 {
+    SKIP_WITHOUT_STATE_STORE();
     auto const state = fresh_dir("statusbar-state-dir-absent-test");
     std::filesystem::remove_all(state);
     auto const made = ensure_entity_state_dir(state.string(), ENTITY);
@@ -223,6 +231,7 @@ TEST(avb_entity_state_dir, nothing_is_made_where_the_state_directory_is_not_ther
 
 TEST(avb_entity_state_dir, a_file_of_a_kind_of_state_is_in_the_entity_directory)
 {
+    SKIP_WITHOUT_STATE_STORE();
     auto const dir = (std::filesystem::path{"/var/lib/statusbar-avb"} / "2ccf67fffe0a0b0c").string();
     EXPECT_EQ(
         entity_state_file_path(dir, entity_state_file::LISTENER_BINDINGS),
