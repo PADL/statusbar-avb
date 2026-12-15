@@ -267,19 +267,14 @@ class StreamPort
     }
 
     /// The launch time for a frame wanted at @p requested_ns (0: now), in
-    /// commit order (net::LaunchOrder); 0, no launch time, on a port without
+    /// commit order (net::LaunchStamper); 0, no launch time, on a port without
     /// or with no PHC set. Media thread.
     [[nodiscard]] auto launch_time(uint64_t const requested_ns) noexcept -> int64_t
     {
         if (!phc_ || !timed_) {  // timed_: tx_launch_time() as the port opened
             return 0;
         }
-        uint64_t const now_ns = net::phc_now_ns(phc_);
-        uint64_t const given = launch_order_.next(requested_ns, now_ns);
-        if (late_at_kick_) {
-            kick_check_.record(given, requested_ns, now_ns);
-        }
-        return static_cast<int64_t>(given);
+        return static_cast<int64_t>(stamper_.next(requested_ns, net::phc_now_ns(phc_)));
     }
 
     /// With late_at_kick, the frame last given a launch time was never committed (no slot, or the
@@ -287,9 +282,8 @@ class StreamPort
     /// nothing. Media thread, before the next launch_time(); safe to call twice.
     void withdraw_launch_time() noexcept
     {
-        if (late_at_kick_ && phc_) {
-            launch_order_.withdraw();
-            kick_check_.withdraw();
+        if (stamper_.late_at_kick() && phc_) {
+            stamper_.withdraw();
         }
     }
 
@@ -308,9 +302,9 @@ class StreamPort
     }
 
     /// The launch-time ordering's counters (clamps, steps, late frames). Any thread.
-    [[nodiscard]] auto launch_order() const noexcept -> net::LaunchOrder const& { return launch_order_; }
+    [[nodiscard]] auto launch_order() const noexcept -> net::LaunchOrder const& { return stamper_.order(); }
     /// With late_at_kick, the frames late at the kick though on time at their commit. Any thread.
-    [[nodiscard]] auto kick_check() const noexcept -> net::LaunchKickCheck const& { return kick_check_; }
+    [[nodiscard]] auto kick_check() const noexcept -> net::LaunchKickCheck const& { return stamper_.kick_check(); }
 
     /// The TX kick (net::AnyEthernetPort::tx_flush). With late_at_kick, after a kick that handed the
     /// frames over, the PHC is read once (with a frame held) and each kicked after its time counts in
@@ -318,18 +312,18 @@ class StreamPort
     /// forgotten (its NAPI thread sends them). Media thread, under the guard. Errors: the kick's.
     [[nodiscard]] auto tx_flush() -> Status
     {
-        if (!late_at_kick_) {
+        if (!stamper_.late_at_kick()) {
             return port_.tx_flush();
         }
         uint64_t const kicks = kicks_made();
         auto flushed = port_.tx_flush();
-        check_kick(kicks_made() != kicks);
+        stamper_.kicked(kick_for(kicks_made() != kicks), phc_);
         return flushed;
     }
 
     /// The cycle's frames were kicked by another thread (TalkerStreams::set_external_kick): with
     /// late_at_kick there is no kick here to check, so they are forgotten. Media thread.
-    void kicked_elsewhere() noexcept { kick_check_.forget(); }
+    void kicked_elsewhere() noexcept { stamper_.forget(); }
 
     /// Zero the socket's and the ordering's counters at the next end_cycle(),
     /// on the thread that drives the port. Any thread; not with an external
@@ -356,17 +350,15 @@ class StreamPort
         auto const* const test = port_.as<net::TestPortContext>();
         return test != nullptr ? test->tx_flushes() : 0;
     }
-    /// tx_flush()'s check, @p kicked when the kick handed the frames over.
-    void check_kick(bool const kicked) noexcept
+    /// What tx_flush()'s kick did, @p kicked when it handed the frames over: on a busy-polled zero-copy
+    /// queue no kick sends them, its NAPI thread does.
+    [[nodiscard]] auto kick_for(bool const kicked) const noexcept -> net::LaunchKick
     {
-        if (auto const* const xdp_socket = xdp();
-            xdp_socket != nullptr && xdp_socket->zero_copy() && xdp_socket->napi_busy_poll()) {
-            kick_check_.forget();
-            return;
+        auto const* const xdp_socket = xdp();
+        if (xdp_socket != nullptr && xdp_socket->zero_copy() && xdp_socket->napi_busy_poll()) {
+            return net::LaunchKick::busy_polled;
         }
-        if (kicked && kick_check_.holding()) {
-            kick_check_.kicked(net::phc_now_ns(phc_));
-        }
+        return kicked ? net::LaunchKick::accepted : net::LaunchKick::refused;
     }
 
     /// open(), and once more untimed when a timed open is refused, the refusal kept.
@@ -391,8 +383,7 @@ class StreamPort
         single_threaded_ = ok && want_single_threaded_;
         serialize_ = ok && !port_.tx_rx_independent() && !single_threaded_;
         timed_ = ok && tx_launch_time();
-        late_at_kick_ = timed_ && want_late_at_kick_;
-        kick_check_.forget();
+        stamper_.set_late_at_kick(timed_ && want_late_at_kick_);
     }
 
     void reset_now() noexcept
@@ -400,8 +391,7 @@ class StreamPort
         if (auto* const xdp_socket = xdp(); xdp_socket != nullptr) {
             xdp_socket->reset_stats();
         }
-        launch_order_.reset();
-        kick_check_.reset();
+        stamper_.reset();
     }
 
     net::AnyEthernetPort port_{};
@@ -414,10 +404,8 @@ class StreamPort
     bool timed_{false};                 ///< the port in force's frames carry launch times
     bool test_launch_time_{false};
     bool want_late_at_kick_{false};  ///< the last open's StreamPortConfig::late_at_kick
-    bool late_at_kick_{false};       ///< the port in force's frames are checked at the kick
     net::ClockFn phc_{};
-    net::LaunchOrder launch_order_{};
-    net::LaunchKickCheck kick_check_{};  ///< media thread; its counters any thread
+    net::LaunchStamper stamper_{};  ///< media thread; its counters any thread
     std::atomic<bool> reset_pending_{false};
     std::error_code xdp_error_{};          ///< open_resolved()'s
     std::error_code launch_time_error_{};  ///< open_resolved()'s
