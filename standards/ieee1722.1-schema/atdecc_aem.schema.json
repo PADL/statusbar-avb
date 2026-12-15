@@ -1996,17 +1996,6 @@
           ],
           "description": "Entity ID (EUI-64, hex string or integer). Usually omitted: the runtime derives it from the NIC MAC."
         },
-        "model_id": {
-          "oneOf": [
-            {
-              "$ref": "#/$defs/hex_string"
-            },
-            {
-              "type": "integer"
-            }
-          ],
-          "description": "Entity model ID (EUI-64, hex string or integer)."
-        },
         "capabilities": {
           "type": "array",
           "items": {

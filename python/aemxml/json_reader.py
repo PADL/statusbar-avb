@@ -1264,11 +1264,17 @@ def read_json(path_or_string: str, variables: dict[str, str] | None = None) -> E
         else entity_obj.get("entity_id", 0)
     )
 
-    model_id = (
-        int(entity_obj.get("model_id", "0x0"), 16)
-        if isinstance(entity_obj.get("model_id"), str)
-        else entity_obj.get("model_id", 0)
-    )
+    # The entity reports the model ID its configuration gives, else one
+    # derived from the blob (entity_model_id_of() in avb_entity_identity.hpp);
+    # it never reads the blob's own field. A model_id here would do nothing,
+    # so it is refused, and the blob's field is 0.
+    if "model_id" in entity_obj:
+        raise ValueError(
+            "entity.model_id: a JSON model does not set the entity model ID; "
+            "give it to the entity as [entity] model_id in its configuration "
+            "file or --entity.model_id, or leave it out and the entity derives "
+            "one from the model"
+        )
 
     entity_caps = _parse_flags(
         entity_obj.get("capabilities", []),
@@ -1310,7 +1316,7 @@ def read_json(path_or_string: str, variables: dict[str, str] | None = None) -> E
 
     entity = Entity(
         entity_id=entity_id,
-        entity_model_id=model_id,
+        entity_model_id=0,
         entity_capabilities=entity_caps,
         talker_stream_sources=talker_sources,
         talker_capabilities=talker_caps,

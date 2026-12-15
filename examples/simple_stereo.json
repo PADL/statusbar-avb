@@ -2,7 +2,6 @@
   "$schema": "../standards/ieee1722.1-schema/atdecc_aem.schema.json",
   "entity": {
     "entity_id": "0x0000000000000001",
-    "model_id": "0x0000000000000001",
     "name": "Simple Stereo Device",
     "firmware": "1.0.0",
     "vendor": "Example Vendor",

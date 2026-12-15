@@ -1627,7 +1627,7 @@ def test_json_read_simple_stereo():
 
     assert entity.entity_name == "Simple Stereo Device"
     assert entity.entity_id == 1
-    assert entity.entity_model_id == 1
+    assert entity.entity_model_id == 0  # a JSON model gives none
     assert entity.firmware_version == "1.0.0"
 
     # Capabilities
@@ -1699,6 +1699,49 @@ def test_json_read_simple_stereo():
     assert au.input_stream_ports[0].clusters[1].symbol == "INPUT_RIGHT"
 
     print("  [+] JSON read simple_stereo: OK")
+
+
+def test_a_json_model_with_a_model_id_is_refused():
+    """The entity reports the model ID its configuration gives, else one it
+    derives from the model; it never reads the blob's field. So json2bin
+    refuses entity.model_id, naming the option that does set it."""
+    from aemxml.json_reader import read_json
+
+    model = json.loads(
+        (
+            Path(__file__).parent.parent.parent / "examples" / "simple_stereo.json"
+        ).read_text()
+    )
+    for value in ("0x0000000000000001", 1):
+        model["entity"]["model_id"] = value
+        try:
+            read_json(json.dumps(model))
+        except ValueError as e:
+            message = str(e)
+        else:
+            raise AssertionError(f"model_id {value!r} was taken")
+        assert message.startswith("entity.model_id:"), message
+        assert "[entity] model_id" in message, message
+        assert "--entity.model_id" in message, message
+    print("  [+] JSON model_id refused, naming --entity.model_id: OK")
+
+
+def test_a_model_id_does_not_come_through_to_json():
+    """write_json leaves the model ID out, so what bin2json and xml2json
+    write compiles again: an entity_model_id from a blob or AEMXML becomes 0
+    on the way back."""
+    from aemxml.json_reader import read_json
+    from aemxml.json_writer import write_json
+
+    json_path = Path(__file__).parent.parent.parent / "examples" / "simple_stereo.json"
+    entity = read_json(str(json_path))
+    entity.entity_model_id = 0x08090A0B0C0D0E0F
+    written = write_json(entity)
+    assert "model_id" not in json.loads(written)["entity"]
+    again = read_json(written)
+    assert again.entity_model_id == 0
+    assert again.entity_id == entity.entity_id
+    print("  [+] model_id left out of JSON, reads back as 0: OK")
 
 
 def test_json_round_trip():
@@ -2455,7 +2498,6 @@ def test_json_pull_rates():
             "entity": {
                 "name": "Pull Rate Test",
                 "entity_id": "0x0000000000000001",
-                "model_id": "0x0000000000000001",
                 "capabilities": ["AEM_SUPPORTED"],
                 "vendor": "Test",
                 "model": "Pull",
@@ -4735,6 +4777,8 @@ def main():
         test_symbolic_enum_round_trip_blob,
         test_stream_format_aaf_encode_decode,
         test_json_read_simple_stereo,
+        test_a_json_model_with_a_model_id_is_refused,
+        test_a_model_id_does_not_come_through_to_json,
         test_json_round_trip,
         test_json_to_blob,
         test_json_timing_and_ptp_descriptors,

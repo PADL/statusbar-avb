@@ -478,7 +478,9 @@ def write_json(entity: Entity, path: str | None = None) -> str:
     if entity.entity_name:
         entity_obj["name"] = entity.entity_name
     entity_obj["entity_id"] = f"0x{entity.entity_id:016X}"
-    entity_obj["model_id"] = f"0x{entity.entity_model_id:016X}"
+    # No model_id: json2bin refuses one (the entity's configuration gives the
+    # model ID, else the entity derives it), so a blob's or an AEMXML file's
+    # entity_model_id does not come through to JSON.
 
     caps = _flags_to_names(entity.entity_capabilities, ENTITY_CAPABILITIES_NAMES)
     if caps:

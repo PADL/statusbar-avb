@@ -205,6 +205,14 @@ so a model can move between this repository and other tools in either
 direction. A model that references a `${name}` with no `--set` fails to
 compile, so an unfilled variable never reaches the wire.
 
+A JSON model gives no entity model ID. The entity reports the one its
+configuration gives (`[entity] model_id`, or `--entity.model_id`), else one
+it derives from the model, and never reads the blob's field, so `json2bin`
+refuses a model with `entity.model_id` and writes 0 in that field.
+`bin2json` and `xml2json` leave the ID out of the JSON they write, so a
+model ID in a blob or an AEMXML file reads back as 0 once it has been
+through JSON.
+
 ```
 statusbar-aemxml json2bin examples/tone-aaf.json tone-aaf.aem --set version=1.0.0
 statusbar-aemxml dump tone-aaf.aem
