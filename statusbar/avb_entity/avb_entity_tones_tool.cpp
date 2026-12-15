@@ -4,11 +4,11 @@
 // AVB Entity Tones Tool: the tones entity (avb_entity_tones.hpp) on a Linux host.
 //
 // Runs the entity a device with no codec runs: the tones of an audio model, each set by the
-// model's tone controls, on the model's AAF and CRF outputs, with the model's inputs connected
-// and counted. Given examples/audio-tones-aaf.json it is what the audio-tones-aaf kind of
-// statusbar-avb-entity sends, without that entity's inter-site tunnel and with its media clock on
-// gPTP time. It runs on a host to be compared with that kind, before a device runs the same
-// entity.
+// model's tone controls, on the model's AAF and CRF outputs, with what the model's AAF inputs
+// receive added to the tones (InputMix). Given examples/audio-tones-aaf.json it is what the
+// audio-tones-aaf kind of statusbar-avb-entity sends, without that entity's inter-site tunnel and
+// with its media clock on gPTP time. It runs on a host to be compared with that kind, before a
+// device runs the same entity.
 //
 // Usage: statusbar-avb-tones --interface=eth0 --descriptor-storage=entity_audio_tones_aaf.bin
 //
@@ -126,7 +126,7 @@ void print_usage(char const* program_name, args::ArgumentSpecs const& specs)
         program_name,
         specs,
         "AVB Entity Tones Tool\n"
-        "Runs the tones of an audio model, each set by the model's tone controls, with its inputs counted.",
+        "Runs the tones of an audio model, each set by the model's tone controls, with its AAF inputs mixed in.",
         examples);
     std::print(stderr, "\nPress Ctrl-C to stop.\n");
 }
