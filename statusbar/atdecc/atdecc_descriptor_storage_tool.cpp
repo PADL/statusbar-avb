@@ -122,16 +122,19 @@ void dump_descriptors(DescriptorStorage const& storage, uint16_t const config_co
     }
 }
 
+// A descriptor need not have a symbol, so the walk runs over the descriptors and prints the symbol
+// of each one that has one: CLOCK_SOURCE 1 may have a symbol when CLOCK_SOURCE 0 has none.
 void dump_symbols(DescriptorStorage const& storage, uint16_t const config_count)
 {
     for (uint16_t cfg = 0; cfg < config_count; ++cfg) {
         for (auto const type : TYPES_TO_TRY) {
             for (uint16_t idx = 0; idx < 65535; ++idx) {
-                auto sym = storage.get_symbol(cfg, type, idx);
-                if (!sym.has_value()) {
+                if (!storage.get_descriptor(cfg, type, idx).has_value()) {
                     break;
                 }
-                std::println("SYMBOL config={} type=0x{:04x} index={} code=0x{:08x}", cfg, type, idx, *sym);
+                if (auto const sym = storage.get_symbol(cfg, type, idx)) {
+                    std::println("SYMBOL config={} type=0x{:04x} index={} code=0x{:08x}", cfg, type, idx, *sym);
+                }
             }
         }
     }
