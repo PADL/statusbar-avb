@@ -402,14 +402,15 @@ its static mappings hold in that one format.
 The data plane takes its channel count from the first stream port: the
 channels of its clusters, summed.
 
-Four ctests guard the pipeline: `statusbar/avb/aem_json_models_compile`
+Five ctests guard the pipeline: `statusbar/avb/aem_json_models_compile`
 (`verify_models.py` — every model compiles and parses back, and keeps the rules above),
 `statusbar/avb/aem_json_models_schema` (`validate_schema.py` — every model matches the
 authoring schema; skips without jsonschema — `uv sync --group validate` in `../python/`,
 or Debian python3-jsonschema, activates it),
-`statusbar/avb/aem_descriptor_storage_cross_check` (`descriptor_storage_cross_check.py` —
-the C++ DescriptorStorage parser reads a Python-written blob and sees the same
-descriptor/symbol tables), and `statusbar/avb/aemxml_python_unit` (the aemxml unit
+`statusbar/avb/aem_descriptor_storage_cross_check` and
+`statusbar/avb/aem_descriptor_storage_cross_check_tones_48k` (`descriptor_storage_cross_check.py`
+— the C++ DescriptorStorage parser reads a Python-written blob and sees the same
+descriptor/symbol tables, for `simple_stereo.json` and `audio-tones-aaf-48k.json`), and `statusbar/avb/aemxml_python_unit` (the aemxml unit
 suite).
 
 ## Editor support (JSON Schema)

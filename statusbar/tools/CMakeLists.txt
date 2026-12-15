@@ -275,6 +275,16 @@ add_test(
     "${CMAKE_CURRENT_LIST_DIR}/../../python/aemxml/descriptor_storage_cross_check.py"
     --tool $<TARGET_FILE:descriptor_storage_tool>)
 
+# The same check on a second model, the 48 kHz tones model: two AAF inputs, CRF
+# each way, a control block, and a ${version} reference set as json2bin sets it.
+add_test(
+  NAME statusbar/avb/aem_descriptor_storage_cross_check_tones_48k
+  COMMAND
+    ${Python3_EXECUTABLE}
+    "${CMAKE_CURRENT_LIST_DIR}/../../python/aemxml/descriptor_storage_cross_check.py"
+    --tool $<TARGET_FILE:descriptor_storage_tool> --set
+    "version=${PROJECT_VERSION}" "${_aem_examples}/audio-tones-aaf-48k.json")
+
 # Unit suite for the aemxml pipeline (model / flatten / blob / AEMXML / JSON).
 add_test(NAME statusbar/avb/aemxml_python_unit
          COMMAND ${Python3_EXECUTABLE}

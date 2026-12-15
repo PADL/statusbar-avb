@@ -8,12 +8,18 @@
 """
 Cross-validation: verify C++ DescriptorStorage reads Python-generated .aem blobs.
 
-Generates a blob from simple_stereo.json, runs the C++ descriptor_storage_tool,
-and verifies the output matches what Python wrote.
+Generates a blob from a JSON model (examples/simple_stereo.json when none is
+named), runs the C++ descriptor_storage_tool on it, and verifies the output
+matches what Python wrote.
 
 Usage:
     python3 descriptor_storage_cross_check.py --tool path/to/statusbar-descriptor-storage
     python3 descriptor_storage_cross_check.py --build-dir build/build-Debug
+    python3 descriptor_storage_cross_check.py --tool ... --set version=4.1.0 \
+        examples/audio-tones-aaf-48k.json
+
+A model with ${name} references needs each one given with --set NAME=VALUE,
+as json2bin does.
 """
 
 from __future__ import annotations
@@ -107,9 +113,28 @@ def main():
     parser.add_argument(
         "--build-dir", default="build/build-Debug", help="Path to CMake build directory"
     )
+    parser.add_argument(
+        "--set",
+        action="append",
+        metavar="NAME=VALUE",
+        help="Define a variable for ${name} references in the JSON model "
+        "(repeatable), as json2bin does",
+    )
+    parser.add_argument(
+        "model",
+        nargs="?",
+        help="JSON model to compile and check (default: examples/simple_stereo.json)",
+    )
     args = parser.parse_args()
 
     repo_root = Path(__file__).parent.parent.parent
+    # A model named on the command line is relative to where the script was
+    # run from, so resolve it before moving to the repository root.
+    json_path = (
+        Path(args.model).resolve()
+        if args.model
+        else repo_root / "examples" / "simple_stereo.json"
+    )
     os.chdir(repo_root)
 
     # Find C++ tool
@@ -117,10 +142,17 @@ def main():
     print(f"Using tool: {tool_path}")
 
     # Read JSON and generate blob
-    json_path = str(repo_root / "examples" / "simple_stereo.json")
-    entity = read_json(json_path)
+    print(f"Model: {json_path}")
+    variables: dict[str, str] = {}
+    for pair in args.set or []:
+        name, sep, value = pair.partition("=")
+        if not sep or not name:
+            parser.error(f"--set expects NAME=VALUE, got '{pair}'")
+        variables[name] = value
+    entity = read_json(str(json_path), variables=variables)
     descs, syms = flatten(entity)
     blob = write_blob(descs, syms)
+    config_count = len(entity.configurations)
 
     print(
         f"Generated blob: {len(blob)} bytes, {len(descs)} descriptors, {len(syms)} symbols"
@@ -140,8 +172,9 @@ def main():
         assert header["blob_size"] == len(blob), (
             f"Blob size mismatch: C++ got {header['blob_size']}, Python wrote {len(blob)}"
         )
-        assert header["config_count"] == 1, (
-            f"Config count mismatch: {header['config_count']}"
+        assert header["config_count"] == config_count, (
+            f"Config count mismatch: C++ got {header['config_count']}, "
+            f"Python wrote {config_count}"
         )
         print(
             f"  [+] header: blob_size={header['blob_size']}, config_count={header['config_count']}"
@@ -188,11 +221,9 @@ def main():
                 (s.config_index, s.descriptor_type, s.descriptor_index, s.symbol_code)
                 for s in syms
             ],
-            key=lambda x: (x[0], x[1], x[2]),
         )
         cpp_sym_sorted = sorted(
             [(s["config"], s["type"], s["index"], s["code"]) for s in cpp_syms],
-            key=lambda x: (x[0], x[1], x[2]),
         )
 
         for py, cpp in zip(py_sym_sorted, cpp_sym_sorted):

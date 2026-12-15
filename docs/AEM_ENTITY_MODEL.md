@@ -235,9 +235,11 @@ compile. The tests that guard the pipeline:
 - `statusbar/avb/aem_json_models_schema` (`examples/validate_schema.py`):
   every model matches the authoring JSON schema; skipped when
   python3-jsonschema is not installed.
-- `statusbar/avb/aem_descriptor_storage_cross_check`: the C++
+- `statusbar/avb/aem_descriptor_storage_cross_check` and
+  `statusbar/avb/aem_descriptor_storage_cross_check_tones_48k`: the C++
   `DescriptorStorage` reader sees the same descriptor and symbol tables as
-  the Python writer.
+  the Python writer, for `examples/simple_stereo.json` and
+  `examples/audio-tones-aaf-48k.json`.
 - `statusbar/avb/aemxml_python_unit`: the aemxml unit tests.
 
 Because the compiler is host Python, a cross build needs no generator
