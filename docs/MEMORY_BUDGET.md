@@ -119,9 +119,15 @@ runs. Two ways:
 
 ## Where the room goes
 
-The tones entity holds 397,111 bytes with two AVB interfaces and 34
-streams (the defaults), 302,503 with one interface, and 262,879 with
-one interface and five streams. With two interfaces:
+In 4.1.0 the tones entity holds 441,919 bytes with two AVB interfaces
+and 34 streams (the defaults), and the audio entity 516,327. The tables
+and maps from here on were made before the tones entity mixed its
+inputs, which is most of what it has gained since. The tool prints the
+map of the build at hand.
+
+The tones entity then held 397,111 bytes with two interfaces, 302,503
+with one interface, and 262,879 with one interface and five streams.
+With two interfaces:
 
 | Kind | Bytes |
 |---|---:|

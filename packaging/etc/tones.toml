@@ -51,10 +51,11 @@ talker_on_listener = true
 # period_ms = 1000
 
 # The AAF inputs' audio, added to the tones: input channel 1 to output channel 1
-# and so on, every input at its full level. A sample is played delay_ns after the
-# time it was presented: the entity makes its packets 2 ms ahead, and a talker's
-# packets arrive a little less ahead than that, so a sample cannot be played at
-# its own presentation time. An input plays only while its talker runs on the
+# and so on, every input at half its level (-6.02 dB), so two such entities that
+# stream to each other do not build up until they clip. A sample is played
+# delay_ns after the time it was presented: the entity makes its packets 2 ms
+# ahead, and a talker's packets arrive a little less ahead than that, so a sample
+# cannot be played at its own presentation time. An input plays only while its talker runs on the
 # entity's media clock (the talker follows this entity's CRF output, or both
 # follow one CRF stream); a talker on another clock is muted, not slipped.
 # [mix]
