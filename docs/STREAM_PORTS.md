@@ -99,6 +99,10 @@ caller wants a frame on the wire (0: now) and `launch_time()` orders it after
 the previous one (`net::LaunchOrder`), counting holds, clock steps and frames
 committed late (`launch_order()`). When to use a lead is the host's decision;
 the NIC's etf offload is the shaper's (SHAPER.md, "Launch time (etf)").
+`set_launch_window(net::LaunchWindow)` names what the NIC reads (none by
+default): a frame past its horizon goes untimed and counts in
+`out_of_window()`, and with `send_untimed` a frame with no time wanted, or late
+at its commit, goes untimed (`net::LaunchStamper`).
 
 The ring backends hand a tick's frames to the NIC at `flush_tx()`'s kick, so a
 frame committed before its launch time can still reach the NIC after it and

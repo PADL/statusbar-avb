@@ -265,15 +265,19 @@ class StreamPort
         return xdp_socket != nullptr ? xdp_socket->tx_launch_time() : test_launch_time_;
     }
 
+    /// The NIC's launch-time window (net::LaunchWindow) from the next frame; a frame past its horizon goes untimed.
+    /// None by default. Control thread, before the media thread runs.
+    void set_launch_window(net::LaunchWindow const& window) noexcept { stamper_.set_window(window); }
+
     /// The launch time for a frame wanted at @p requested_ns (0: now), in
-    /// commit order (net::LaunchStamper); 0, no launch time, on a port without
-    /// or with no PHC set. Media thread.
+    /// commit order inside the window (net::LaunchStamper::stamp()); 0, no launch
+    /// time, on a port without, with no PHC set, or where the window says untimed. Media thread.
     [[nodiscard]] auto launch_time(uint64_t const requested_ns) noexcept -> int64_t
     {
         if (!phc_ || !timed_) {  // timed_: tx_launch_time() as the port opened
             return 0;
         }
-        return static_cast<int64_t>(stamper_.next(requested_ns, net::phc_now_ns(phc_)));
+        return static_cast<int64_t>(stamper_.stamp(requested_ns, net::phc_now_ns(phc_)).time_ns);
     }
 
     /// With late_at_kick, the frame last given a launch time was never committed (no slot, or the
@@ -304,6 +308,8 @@ class StreamPort
     [[nodiscard]] auto launch_order() const noexcept -> net::LaunchOrder const& { return stamper_.order(); }
     /// With late_at_kick, the frames late at the kick though on time at their commit. Any thread.
     [[nodiscard]] auto kick_check() const noexcept -> net::LaunchKickCheck const& { return stamper_.kick_check(); }
+    /// Frames whose time lay past the window's horizon, sent untimed. Any thread.
+    [[nodiscard]] auto out_of_window() const noexcept -> uint64_t { return stamper_.out_of_window(); }
 
     /// The TX kick (net::AnyEthernetPort::tx_flush). With late_at_kick, after a kick that handed the
     /// frames over, the PHC is read once (with a frame held) and each kicked after its time counts in
