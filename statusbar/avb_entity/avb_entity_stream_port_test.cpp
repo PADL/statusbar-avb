@@ -294,6 +294,32 @@ TEST(stream_port, at_the_kick_frames_kicked_elsewhere_are_forgotten_and_a_reset_
     EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{0});
 }
 
+// With a kick clock, the commits read the PHC clock (a reading cached at the tick's start) and the kick reads the kick
+// clock, once, with a frame held: a frame on time at the cached reading counts late at the kick clock's.
+TEST(stream_port, the_kick_is_checked_against_the_kick_clock_when_one_is_set)
+{
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 4}}, true, /*late_at_kick=*/true).has_value());
+    int phc_reads = 0;
+    int kick_reads = 0;
+    port.set_phc_clock([&phc_reads] {
+        ++phc_reads;
+        return int64_t{KICK_T};
+    });
+    port.set_kick_clock([&kick_reads] {
+        ++kick_reads;
+        return int64_t{KICK_T + 60'000};
+    });
+    EXPECT_TRUE(commit_timed(port, KICK_T + 50'000));
+    EXPECT_TRUE(commit_timed(port, KICK_T + 200'000));
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_EQ(phc_reads, 2);
+    EXPECT_EQ(kick_reads, 1);
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});
+    EXPECT_TRUE(port.tx_flush().has_value());  // nothing held: no read
+    EXPECT_EQ(kick_reads, 1);
+}
+
 // With a launch window and send_untimed, a frame past its horizon goes untimed, counted, and holds back no later frame,
 // and a frame with no wanted time goes untimed rather than at the PHC's reading. Without a window, as before.
 TEST(stream_port, a_launch_window_untimes_a_frame_past_its_horizon)
