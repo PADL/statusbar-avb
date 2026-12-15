@@ -294,6 +294,31 @@ TEST(stream_port, at_the_kick_frames_kicked_elsewhere_are_forgotten_and_a_reset_
     EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{0});
 }
 
+// With a launch window and send_untimed, a frame past its horizon goes untimed, counted, and holds back no later frame,
+// and a frame with no wanted time goes untimed rather than at the PHC's reading. Without a window, as before.
+TEST(stream_port, a_launch_window_untimes_a_frame_past_its_horizon)
+{
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 4}}, true, /*late_at_kick=*/true).has_value());
+    port.set_phc_clock([] { return int64_t{KICK_T}; });
+    EXPECT_EQ(port.launch_time(0), int64_t{KICK_T});  // no window: now
+    port.set_launch_window({.horizon_ns = 1'000'000, .send_untimed = true});
+    EXPECT_TRUE(commit_timed(port, KICK_T + 100'000));
+    EXPECT_TRUE(commit_timed(port, KICK_T + 5'000'000));
+    EXPECT_TRUE(commit_timed(port, 0));
+    EXPECT_TRUE(commit_timed(port, KICK_T + 200'000));
+    auto const next_launch = [wire = port.test_port()] {
+        auto const frame = wire->pop_tx();
+        return frame ? frame->launch_time_ns : int64_t{-1};
+    };
+    EXPECT_EQ(next_launch(), int64_t{KICK_T + 100'000});
+    EXPECT_EQ(next_launch(), int64_t{0});  // past the horizon
+    EXPECT_EQ(next_launch(), int64_t{0});  // no time wanted
+    EXPECT_EQ(next_launch(), int64_t{KICK_T + 200'000});
+    EXPECT_EQ(port.out_of_window(), uint64_t{1});
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
+}
+
 // The groups a handler joins at its start are joined in its constructor, which has nobody to tell.
 // It keeps how many the port would not join and the error the port gave for the first of them, so
 // the one that made the handler can warn and say why. A group that is not set is not joined at all.
