@@ -53,9 +53,9 @@ struct MemoryMapRow
 [[nodiscard]] auto memory_map_kind_totals(nanoavb::MemoryMap const& map) -> std::array<size_t, 4>;
 
 /// @p map in @p format, headed by @p title, with @p measured bytes held (the map's total and the
-/// rest unattributed).
-[[nodiscard]] auto format_memory_map(nanoavb::MemoryMap const& map, MemoryMapFormat format, std::string_view title, size_t measured)
-    -> std::string;
+/// rest unattributed); nothing about them when none were counted.
+[[nodiscard]] auto format_memory_map(
+    nanoavb::MemoryMap const& map, MemoryMapFormat format, std::string_view title, std::optional<size_t> measured) -> std::string;
 
 /// The build a budget is for, as one line: entity, platform, interfaces, streams, pointer size,
 /// standard library.

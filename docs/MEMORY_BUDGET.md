@@ -56,7 +56,11 @@ build-if1/avb/statusbar/avb_entity/statusbar-avb-memory-map \
 
 - `statusbar/avb/memory_map_tones_counted` and
   `statusbar/avb/memory_map_audio-io_counted`: the map's total and the
-  bytes the heap held agree within 1024 bytes.
+  bytes the heap held agree within 1024 bytes. The count replaces the
+  tool's `operator new` and `operator delete`, which a build turns off with
+  `-DSTATUSBAR_ALLOCATION_COUNT=none`; an AddressSanitizer build does so by
+  itself. The tool then still makes the entity, and these two tests are
+  skipped.
 - `statusbar/avb/memory_budget_<entity>-if<N>`: each part holds no more
   than its budget, in
   `testdata/memory_budget_<entity>-if<N>-<platform>.csv`. A budget is

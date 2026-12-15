@@ -153,15 +153,17 @@ void summary_line(MemoryMapFormat const format, std::string_view const what, siz
     }
 }
 
-void summary(MemoryMap const& map, MemoryMapFormat const format, size_t const measured, std::string& out)
+void summary(MemoryMap const& map, MemoryMapFormat const format, std::optional<size_t> const measured, std::string& out)
 {
     auto const totals = memory_map_kind_totals(map);
     out += format == MemoryMapFormat::markdown ? "\n| Kind | Bytes |\n|---|---:|\n" : "\n";
     for (auto const kind : {MemoryKind::fixed, MemoryKind::model, MemoryKind::build, MemoryKind::platform}) {
         summary_line(format, nanoavb::memory_kind_name(kind), totals.at(static_cast<size_t>(kind)), out);
     }
-    summary_line(format, "unattributed", measured > map.total() ? measured - map.total() : 0, out);
-    summary_line(format, "measured", measured, out);
+    if (measured.has_value()) {
+        summary_line(format, "unattributed", *measured > map.total() ? *measured - map.total() : 0, out);
+        summary_line(format, "measured", *measured, out);
+    }
 }
 
 auto standard_library() -> std::string_view
@@ -231,7 +233,8 @@ auto memory_map_kind_totals(MemoryMap const& map) -> std::array<size_t, 4>
     return totals;
 }
 
-auto format_memory_map(MemoryMap const& map, MemoryMapFormat const format, std::string_view const title, size_t const measured)
+auto format_memory_map(
+    MemoryMap const& map, MemoryMapFormat const format, std::string_view const title, std::optional<size_t> const measured)
     -> std::string
 {
     auto const rows = memory_map_rows(map);

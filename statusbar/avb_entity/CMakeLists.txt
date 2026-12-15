@@ -139,7 +139,10 @@ statusbar_add_module(
 # entity, and the audio entity of the same model, and fail when the map's total
 # and the heap the tool counts differ by more than its tolerance, or a part
 # holds more than its budget for this build (skipped for another build).
-add_executable(avb_entity_memory_map_tool avb_entity_memory_map_tool.cpp)
+statusbar_choice_source(_allocation_count avb_entity_allocation_count
+                        STATUSBAR_ALLOCATION_COUNT)
+add_executable(avb_entity_memory_map_tool avb_entity_memory_map_tool.cpp
+                                          ${_allocation_count})
 target_link_libraries(avb_entity_memory_map_tool PRIVATE statusbar)
 set_target_properties(avb_entity_memory_map_tool
                       PROPERTIES OUTPUT_NAME statusbar-avb-memory-map)
@@ -155,6 +158,8 @@ foreach(_entity tones audio-io)
   add_test(NAME statusbar/avb/memory_map_${_entity}_counted
            COMMAND avb_entity_memory_map_tool ${_tones_blob}
                    --entity=${_entity} --check)
+  set_tests_properties(statusbar/avb/memory_map_${_entity}_counted
+                       PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
 foreach(_budget tones-if2 tones-if1 audio-io-if2)
   string(REGEX REPLACE "-if[0-9]$" "" _entity ${_budget})

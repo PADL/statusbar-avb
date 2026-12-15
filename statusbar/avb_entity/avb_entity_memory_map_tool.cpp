@@ -11,11 +11,13 @@
 // Usage: statusbar-avb-memory-map <model.bin> [--entity=tones|audio-io] [--format=text|csv|md]
 //                                 [--check] [--budget=<file>] [--write-budget]
 //
-//   --check         fail when the map's total and the bytes counted differ by more than 1024
+//   --check         fail when the map's total and the bytes counted differ by more than 1024; skip
+//                   (77) in a build that counts none (STATUSBAR_ALLOCATION_COUNT=none)
 //   --budget=<file> fail when a part holds more than its budget; skip (77) when the budget is for
 //                   another build
 //   --write-budget  print a budget for this build: each part's bytes and 5 % more
 
+#include "statusbar/avb_entity/avb_entity_allocation_count.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io.hpp"
 #include "statusbar/avb_entity/avb_entity_memory_map.hpp"
 #include "statusbar/avb_entity/avb_entity_tones.hpp"
@@ -26,93 +28,11 @@
 #include <format>
 #include <fstream>
 #include <iterator>
-#include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace {
-
-// The bytes the heap holds while counting is on; each block carries its size in front.
-size_t g_held = 0;
-bool g_counting = false;
-constexpr size_t SIZE_HEADER = alignof(std::max_align_t);
-
-auto take(size_t const bytes) -> void*
-{
-    auto* const block = static_cast<unsigned char*>(std::malloc(bytes + SIZE_HEADER));  // NOLINT(cppcoreguidelines-no-malloc)
-    if (block == nullptr) {
-        std::abort();
-    }
-    *reinterpret_cast<size_t*>(block) = bytes;  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-    g_held += g_counting ? bytes : 0;
-    return block + SIZE_HEADER;
-}
-
-void give(void* const p) noexcept
-{
-    if (p == nullptr) {
-        return;
-    }
-    auto* const block = static_cast<unsigned char*>(p) - SIZE_HEADER;
-    size_t const bytes = *reinterpret_cast<size_t*>(block);  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-    g_held -= g_counting && g_held >= bytes ? bytes : 0;
-    std::free(block);  // NOLINT(cppcoreguidelines-no-malloc)
-}
-
-}  // namespace
-
-// Every allocation of the program goes through these, so the count sees all the entity takes.
-auto operator new(size_t const n) -> void*
-{
-    return take(n);
-}
-auto operator new[](size_t const n) -> void*
-{
-    return take(n);
-}
-auto operator new(size_t const n, std::align_val_t) -> void*
-{
-    return take(n);
-}
-auto operator new[](size_t const n, std::align_val_t) -> void*
-{
-    return take(n);
-}
-void operator delete(void* const p) noexcept
-{
-    give(p);
-}
-void operator delete[](void* const p) noexcept
-{
-    give(p);
-}
-void operator delete(void* const p, size_t) noexcept
-{
-    give(p);
-}
-void operator delete[](void* const p, size_t) noexcept
-{
-    give(p);
-}
-void operator delete(void* const p, std::align_val_t) noexcept
-{
-    give(p);
-}
-void operator delete[](void* const p, std::align_val_t) noexcept
-{
-    give(p);
-}
-void operator delete(void* const p, size_t, std::align_val_t) noexcept
-{
-    give(p);
-}
-void operator delete[](void* const p, size_t, std::align_val_t) noexcept
-{
-    give(p);
-}
 
 namespace {
 
@@ -217,21 +137,20 @@ auto entity_config(std::span<uint8_t const> const model) -> AvbEntityAudioIOConf
     return c;
 }
 
-/// What @p make makes, and the bytes the heap holds after it that it did not before.
+/// What @p make makes, and the bytes the heap holds after it that it did not before: none in a build
+/// that does not count them.
 template <typename Make>
 auto counted(Make&& make)
 {
-    g_held = 0;
-    g_counting = true;
+    start_allocation_count();
     auto made = std::forward<Make>(make)();
-    size_t const held = g_held;
-    g_counting = false;
+    auto const held = stop_allocation_count();
     return std::pair{std::move(made), held};
 }
 
 /// The map of the entity @p options names, made from @p model, and the bytes the heap holds for it.
 template <typename Entity>
-auto map_of(std::span<uint8_t const> const model) -> std::optional<std::pair<nanoavb::MemoryMap, size_t>>
+auto map_of(std::span<uint8_t const> const model) -> std::optional<std::pair<nanoavb::MemoryMap, std::optional<size_t>>>
 {
     auto config = entity_config(model);
     auto [entity, held] = counted([&config] { return Entity::create(std::move(config)); });
@@ -263,16 +182,21 @@ auto budget_result(nanoavb::MemoryMap const& map, Options const& options) -> int
     return check.over.empty() && check.new_parts.empty() ? 0 : 1;
 }
 
-/// Whether the map's total and the bytes @p held agree within CHECK_TOLERANCE, said on stdout.
-auto totals_agree(nanoavb::MemoryMap const& map, size_t const held) -> bool
+/// Whether the map's total and the bytes @p held agree within CHECK_TOLERANCE, said on stdout, as the
+/// exit code: 0 when they do, 1 when not, 77 when none were counted.
+auto check_result(nanoavb::MemoryMap const& map, std::optional<size_t> const held) -> int
 {
     size_t const total = map.total();
-    size_t const apart = total > held ? total - held : held - total;
-    std::printf("map %zu bytes, heap %zu bytes held, %zu apart (tolerance %zu)\n", total, held, apart, CHECK_TOLERANCE);
-    return apart <= CHECK_TOLERANCE;
+    if (!held.has_value()) {
+        std::printf("map %zu bytes: this build counts no allocation, so it is not checked\n", total);
+        return SKIPPED;
+    }
+    size_t const apart = total > *held ? total - *held : *held - total;
+    std::printf("map %zu bytes, heap %zu bytes held, %zu apart (tolerance %zu)\n", total, *held, apart, CHECK_TOLERANCE);
+    return apart <= CHECK_TOLERANCE ? 0 : 1;
 }
 
-auto report(nanoavb::MemoryMap const& map, size_t const held, Options const& options) -> int
+auto report(nanoavb::MemoryMap const& map, std::optional<size_t> const held, Options const& options) -> int
 {
     if (options.write_budget) {
         std::fputs(write_memory_budget(map, memory_budget_key(options.entity), 5).c_str(), stdout);
@@ -282,7 +206,7 @@ auto report(nanoavb::MemoryMap const& map, size_t const held, Options const& opt
         return budget_result(map, options);
     }
     if (options.check) {
-        return totals_agree(map, held) ? 0 : 1;
+        return check_result(map, held);
     }
     auto const title = std::format("Memory map: the {} entity, {}", options.entity, memory_budget_key(options.entity));
     std::fputs(format_memory_map(map, options.format, title, held).c_str(), stdout);
