@@ -499,13 +499,15 @@ def capability_faults(entity) -> list[str]:
 # _input_mapping_faults); every other Milan rule holds for them.
 STATIC_AM824_INPUT_MODELS = {"am824-aaf-bridge-mac"}
 
-# The models with a Stream Input beside their Milan ones for a controller that
-# reads static maps only, and which input it is: that input's port has an
-# AUDIO_MAP (5.3.3.7 has none) and it lists its one eight-channel format (6.5
-# has all five channel counts). Every other Milan rule holds for the model.
+# The models with a Stream Input for a controller that reads static maps only,
+# and which input it is: that input's port has an AUDIO_MAP (5.3.3.7 has none)
+# and it lists its one eight-channel format (6.5 has all five channel counts).
+# It stands beside a Milan input, but for audio-tones-aaf-48k-mac, whose only
+# AAF input it is. Every other Milan rule holds for the model.
 STATIC_INPUT_MODELS = {
     "audio-tones-aaf": frozenset({1}),
     "audio-tones-aaf-48k": frozenset({1}),
+    "audio-tones-aaf-48k-mac": frozenset({0}),
 }
 
 

@@ -233,6 +233,7 @@ foreach(
   audio-aaf
   audio-tones-aaf
   audio-tones-aaf-48k
+  audio-tones-aaf-48k-mac
   bridge
   crf-generator
   dual

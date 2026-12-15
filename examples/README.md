@@ -37,6 +37,8 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 | `dual.json` | 2 in (AM824, AAF) + 3 out (AM824, AAF, CRF) | `AvbEntityAudioIO` |
 | `audio-aaf.json` | 2 in (AAF, CRF) + 2 out (AAF, CRF), 96 kHz: `dual.json` with no AM824 stream, one stream port each way, clock sources Internal and the CRF input. The model the Milan tests ran on | `AvbEntityAudioIO`, run with `--descriptor-storage` naming `entity_audio_aaf.bin`: the `audio-aaf` kind of `statusbar-avb-entity` |
 | `audio-tones-aaf.json` | 3 in (AAF, AAF, CRF) + 2 out (AAF, CRF): `audio-aaf.json` with a frequency, a gain and a mute CONTROL for each of the eight tones of its AAF output, a control block of the host's readings (the temperatures and the usage of the CPUs, each one read-only array CONTROL), a second AAF input whose stream port has static mappings (both below), and its own model name | `AvbEntityAudioIO` with `entity_audio_tones_aaf.bin`: the `audio-tones-aaf` kind |
+| `audio-tones-aaf-48k.json` | 3 in (AAF, AAF, CRF) + 2 out (AAF, CRF): `audio-tones-aaf.json` at 48 kHz | `AvbEntityTones` with `entity_audio_tones_aaf_48k.bin` |
+| `audio-tones-aaf-48k-mac.json` | 2 in (AAF, CRF) + 2 out (AAF, CRF): `audio-tones-aaf-48k.json` without its Milan AAF input; the AAF input left has static mappings (below) | `AvbEntityTones` on the NUCLEO-H753ZI (the `zephyr` repository's `tones_entity`) |
 | `tone.json` | talker, 3 out (AM824, AAF, CRF) + a CRF clock input | `AvbEntityToneGenerator` (All) |
 | `tone-aaf.json` | talker, 1 out (AAF) + a CRF clock input | ToneGenerator (AafOnly) |
 | `tone-aaf-crf.json` | talker, 2 out (AAF, CRF) + a CRF clock input | ToneGenerator (AafCrf) |
@@ -74,6 +76,12 @@ The two inputs are separate in the model and in the entity: each has its
 own clusters, both can be connected at once, and each is received on its
 own. The model does not say that only one of them is meant to be used at a
 time. AEM has no way to say that of two stream inputs of one configuration.
+
+`audio-tones-aaf-48k-mac.json` is for a small board, which has the time to
+mix one AAF input and little to spare with two. It keeps the static input
+alone, as STREAM_INPUT 0, so a Mac can use it. With no Milan AAF input it is
+not a Milan listener for audio: a controller cannot change which channel
+goes where. `audio-tones-aaf-48k.json` has both inputs.
 
 ## Host readings
 

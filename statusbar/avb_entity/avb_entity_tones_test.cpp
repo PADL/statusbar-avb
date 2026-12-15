@@ -51,6 +51,13 @@ auto tones_48k_blob() -> std::vector<uint8_t> const&
     return blob;
 }
 
+/// The 48 kHz model with one AAF input, its mappings static (examples/audio-tones-aaf-48k-mac.json).
+auto tones_48k_mac_blob() -> std::vector<uint8_t> const&
+{
+    static std::vector<uint8_t> const blob = read_blob("entity_audio_tones_aaf_48k_mac.bin");
+    return blob;
+}
+
 /// The tones model's configuration, the model given as a view of bytes the entity does not own, as a
 /// device gives the one it keeps in flash: @p blob, the 96 kHz model unless another is named.
 auto tones_config(std::vector<uint8_t> const& blob = tones_blob()) -> AvbEntityAudioIOConfig
@@ -201,6 +208,30 @@ TEST(tones_entity, the_plan_gives_every_stream_the_models_rate)
             EXPECT_TRUE(stream.format.kind != StreamKind::crf || stream.format.crf_base_frequency_hz == AUDIO_CRF_BASE_FREQUENCY);
         }
     }
+}
+
+// The model with one AAF input: that input and then the CRF input, and the same two streams out.
+TEST(tones_entity, the_one_input_model_has_one_aaf_stream_each_way)
+{
+    auto const storage = checked_audio_storage(tones_config(tones_48k_mac_blob()));
+    EXPECT_TRUE(storage.has_value());
+    if (!storage.has_value()) {
+        return;
+    }
+    auto const plan = plan_audio_io(tones_config(tones_48k_mac_blob()), *storage);
+    EXPECT_TRUE(plan.has_value());
+    if (!plan.has_value()) {
+        return;
+    }
+    EXPECT_EQ(plan->sample_rate_hz, uint32_t{48'000});
+    for (auto const* const specs : {&plan->talker_specs, &plan->listener_specs}) {
+        EXPECT_EQ(specs->size(), size_t{2});
+        if (specs->size() == 2) {
+            EXPECT_TRUE((*specs)[0].format.kind == StreamKind::aaf);
+            EXPECT_TRUE((*specs)[1].format.kind == StreamKind::crf);
+        }
+    }
+    EXPECT_TRUE(AvbEntityTones::create(tones_config(tones_48k_mac_blob())).has_value());
 }
 
 // The rates this kind runs: a whole number of samples in a Class A packet and in a CRF timestamp's
