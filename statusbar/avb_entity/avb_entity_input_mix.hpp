@@ -25,7 +25,7 @@
 /// thread): on_channel() gathers them into a block in the next slot of a lock-free single-producer
 /// single-consumer pipe, in place, and queues it. mix() runs on the media thread: it takes the queued blocks into the
 /// buffers at their places on the grid, reads each buffer at m - D and adds what it reads to the
-/// packet's audio, input channel c to output channel c, every input at unity gain, then clamps the
+/// packet's audio, input channel c to output channel c, every input at INPUT_GAIN, then clamps the
 /// sum to full scale and counts the samples it clamped. With no input to add, mix() hands back the
 /// audio it was given, untouched.
 ///
@@ -65,6 +65,10 @@ class InputMix
     /// Packets queued between the RX side and the media side: 2 ms of a stream at 8000 a second,
     /// more than a reactor drains in one go.
     static constexpr size_t PIPE_BLOCKS = 16;
+    /// Each input's samples are ducked by 6.02 dB before they are added: one half, a power of two,
+    /// so the product is exact. Two entities that mix each other's streams then pass their own
+    /// tones back at a quarter, and the loop dies away instead of adding up to a clamp.
+    static constexpr float INPUT_GAIN = 0.5F;
 
     struct Config
     {

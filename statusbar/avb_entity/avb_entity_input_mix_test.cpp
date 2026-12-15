@@ -60,6 +60,12 @@ auto talker_sample(int64_t const index, size_t const ch) -> float
     return static_cast<float>(n - 2000) / 8000.0F;
 }
 
+/// The talker's sample @p index of channel @p ch as the mix adds it: ducked by its input gain.
+auto heard(int64_t const index, size_t const ch) -> float
+{
+    return talker_sample(index, ch) * InputMix::INPUT_GAIN;
+}
+
 auto config(uint32_t const steady_blocks) -> InputMix::Config
 {
     return InputMix::Config{.delay_ns = 1'000'000, .window_frames = 256, .lock_bound_ns = 0, .steady_blocks = steady_blocks};
@@ -123,13 +129,13 @@ class Bench
 };
 
 /// The samples of @p out (a packet beginning at @p first) that are not the talker's sample @p shift
-/// earlier than D before them.
+/// earlier than D before them, ducked by the mix's input gain.
 auto mismatches(int64_t const first, std::vector<float> const& out, int64_t const shift = 0) -> size_t
 {
     size_t wrong = 0;
     for (size_t i = 0; i < out.size() / CH; ++i) {
         for (size_t ch = 0; ch < CH; ++ch) {
-            wrong += out[(i * CH) + ch] == talker_sample(first + static_cast<int64_t>(i) - D - shift, ch) ? 0U : 1U;
+            wrong += out[(i * CH) + ch] == heard(first + static_cast<int64_t>(i) - D - shift, ch) ? 0U : 1U;
         }
     }
     return wrong;
@@ -147,7 +153,7 @@ auto wrong_around(int64_t const first, std::vector<float> const& out, int64_t co
         bool const held_back = from >= lo && from < hi;
         silent += held_back && std::ranges::all_of(frame, [](float const s) { return s == 0.0F; }) ? 1U : 0U;
         for (size_t ch = 0; !held_back && ch < CH; ++ch) {
-            wrong += frame[ch] == talker_sample(from, ch) ? 0U : 1U;
+            wrong += frame[ch] == heard(from, ch) ? 0U : 1U;
         }
     }
     return wrong;
@@ -204,7 +210,7 @@ TEST(input_mix, a_channel_that_never_comes_is_silent)
         }
         for (size_t i = 0; i < out.size() / CH; ++i) {
             silent += out[(i * CH) + MISSING] == 0.0F ? 1U : 0U;
-            played += out[(i * CH) + MISSING - 1] == talker_sample(first + static_cast<int64_t>(i) - D, MISSING - 1) ? 1U : 0U;
+            played += out[(i * CH) + MISSING - 1] == heard(first + static_cast<int64_t>(i) - D, MISSING - 1) ? 1U : 0U;
         }
     }
     EXPECT_EQ(silent, size_t{160 * PACKET});
@@ -327,7 +333,7 @@ TEST(input_mix, clipping_is_clamped_and_counted)
         bench.talk(bench.next_index() + TALKER_AHEAD);
         auto const [at, out] = bench.step();
         for (size_t i = 0; k > 40 && i < out.size(); ++i) {
-            float const want = 0.95F + talker_sample(at + static_cast<int64_t>(i / CH) - D, i % CH);
+            float const want = 0.95F + heard(at + static_cast<int64_t>(i / CH) - D, i % CH);
             over += want > 1.0F ? 1U : 0U;
             EXPECT_TRUE(out[i] == std::fmin(want, 1.0F));
         }

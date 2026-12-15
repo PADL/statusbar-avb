@@ -9,6 +9,7 @@
 
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/atdecc/atdecc_acmp_pdu.hpp"
+#include "statusbar/avb_entity/avb_entity_input_mix.hpp"
 #include "statusbar/avb_entity/avb_entity_tones.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
@@ -255,7 +256,8 @@ TEST(input_mix_functional, a_connected_talkers_samples_are_added_d_after_they_we
     EXPECT_EQ(counts.blocks_dropped, uint64_t{0});
     EXPECT_EQ(mixer->input_mix().clips(), uint64_t{0});
     // The mixer's tones are the talker's (one model, one configuration, one clock): each sample it
-    // sent once locked is the talker's sample at its place plus the talker's sample D before it.
+    // sent once locked is the talker's sample at its place plus half the talker's sample D before it
+    // (the mix's input gain).
     size_t checked = 0;
     size_t wrong = 0;
     int64_t const locked_from = mixed.rbegin()->first - (300 * 12);
@@ -266,7 +268,8 @@ TEST(input_mix_functional, a_connected_talkers_samples_are_added_d_after_they_we
             continue;
         }
         for (size_t ch = 0; ch < CH; ++ch) {
-            wrong += std::fabs(frame[ch] - (own->second[ch] + delayed->second[ch])) <= 4e-7F ? 0U : 1U;
+            float const want = own->second[ch] + (delayed->second[ch] * InputMix::INPUT_GAIN);
+            wrong += std::fabs(frame[ch] - want) <= 4e-7F ? 0U : 1U;
             ++checked;
         }
     }

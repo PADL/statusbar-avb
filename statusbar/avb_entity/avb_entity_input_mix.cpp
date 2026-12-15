@@ -285,7 +285,7 @@ void InputMix::add(Lane const& lane, size_t const frames) noexcept
     for (size_t c = 0; c < channels; ++c) {
         auto const from = std::span<float const>{lane.read_room}.subspan(c * MAX_BLOCK_FRAMES, frames);
         for (size_t i = 0; i < frames; ++i) {
-            mixed_[(i * output_channels_) + c] += from[i];
+            mixed_[(i * output_channels_) + c] += from[i] * INPUT_GAIN;
         }
     }
 }
