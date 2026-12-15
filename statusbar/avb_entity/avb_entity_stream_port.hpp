@@ -257,6 +257,9 @@ class StreamPort
     /// read is a syscall: a host caches one per tick). Set on the control thread before the
     /// media thread runs; without it frames are untimed.
     void set_phc_clock(net::ClockFn clock) noexcept { phc_ = std::move(clock); }
+    /// The clock tx_flush() reads after a kick with late_at_kick, for a host whose PHC clock is a reading cached at the
+    /// tick's start; without one (the default), the PHC clock. Control thread, before the media thread runs.
+    void set_kick_clock(net::ClockFn clock) noexcept { kick_clock_ = std::move(clock); }
 
     /// Whether this port's frames carry launch times (an xdp socket opened
     /// with TX metadata).
@@ -313,7 +316,7 @@ class StreamPort
     [[nodiscard]] auto out_of_window() const noexcept -> uint64_t { return stamper_.out_of_window(); }
 
     /// The TX kick (net::AnyEthernetPort::tx_flush). With late_at_kick, after a kick that handed the
-    /// frames over, the PHC is read once (with a frame held) and each kicked after its time counts in
+    /// frames over, the kick clock is read once (with a frame held) and each kicked after its time counts in
     /// kick_check(); a refused kick's frames wait for the next, a busy-polled zero-copy queue's are
     /// forgotten (its NAPI thread sends them). Media thread, under the guard. Errors: the kick's.
     [[nodiscard]] auto tx_flush() -> Status
@@ -323,7 +326,7 @@ class StreamPort
         }
         uint64_t const kicks = kicks_made();
         auto flushed = port_.tx_flush();
-        stamper_.kicked(kick_for(kicks_made() != kicks), phc_);
+        stamper_.kicked(kick_for(kicks_made() != kicks), kick_clock_ ? kick_clock_ : phc_);
         return flushed;
     }
 
@@ -411,6 +414,7 @@ class StreamPort
     bool test_launch_time_{false};
     bool want_late_at_kick_{false};  ///< the last open's StreamPortConfig::late_at_kick
     net::ClockFn phc_{};
+    net::ClockFn kick_clock_{};     ///< set_kick_clock()'s; empty: phc_
     net::LaunchStamper stamper_{};  ///< media thread; its counters any thread
     std::atomic<bool> reset_pending_{false};
     std::error_code xdp_error_{};          ///< open_resolved()'s
