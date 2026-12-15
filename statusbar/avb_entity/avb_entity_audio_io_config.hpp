@@ -107,6 +107,9 @@ struct AvbEntityAudioIOConfig
     /// Give each stream frame a launch time (AF_XDP TX metadata, the NIC's
     /// etf/TBS), in the sending PHC's time; xdp backend only.
     bool stream_launch_time{false};
+    /// With stream_launch_time, also count the frames committed before their time and kicked after it
+    /// (StreamPortConfig::late_at_kick). Off: as before.
+    bool stream_late_at_kick{false};
 
     // Destination multicast MACs for the talker streams. NOTE: the IEEE-1722
     // AVTP multicast OUI 91:E0:F0 (00:00:00..00:FD:FF) is the MAAP dynamic
