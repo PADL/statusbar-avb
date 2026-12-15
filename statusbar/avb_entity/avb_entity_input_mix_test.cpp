@@ -264,7 +264,8 @@ TEST(input_mix, a_late_packet_is_counted_and_silent)
             bench.talk(*late_first);
         }
         auto const [at, out] = bench.step();
-        int64_t const lo = late_first.value_or(INT64_MAX);
+        // Until a packet is held back: an index no packet reaches, with room for a packet after it.
+        int64_t const lo = late_first.value_or(INT64_MAX - static_cast<int64_t>(PACKET));
         wrong += k > 40 ? wrong_around(at, out, lo, lo + static_cast<int64_t>(PACKET), silent) : 0U;
     }
     EXPECT_EQ(bench.mix().counts(0).frames_late, uint64_t{PACKET});
