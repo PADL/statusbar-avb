@@ -1286,6 +1286,65 @@ def test_xsd_validate_invalid():
         os.unlink(tmp_path)
 
 
+def test_validate_without_lxml_says_so_in_one_line():
+    """With lxml missing, validate prints one line naming lxml and exits 2;
+    json2bin, which needs no lxml, still runs."""
+    import contextlib
+    import io
+    import os
+    import tempfile
+    from unittest import mock
+
+    from aemxml import aemxml_tool
+
+    examples = Path(__file__).parent.parent.parent / "examples"
+    # None in sys.modules makes "import lxml" raise ImportError, as if it
+    # were not installed, whether it is or not.
+    no_lxml = {"lxml": None, "lxml.etree": None}
+
+    err = io.StringIO()
+    with (
+        mock.patch.dict(sys.modules, no_lxml),
+        mock.patch.object(
+            sys,
+            "argv",
+            ["aemxml_tool.py", "validate", str(examples / "bareminimum_2021.aemxml")],
+        ),
+        contextlib.redirect_stderr(err),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        try:
+            aemxml_tool.main()
+        except SystemExit as e:
+            code = e.code
+        else:
+            code = 0
+    lines = err.getvalue().splitlines()
+    assert code == aemxml_tool.EXIT_NEEDS_LXML, f"exit {code}, want 2"
+    assert len(lines) == 1, f"want one line, got {lines}"
+    assert "lxml" in lines[0] and "validate" in lines[0], lines[0]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "simple_stereo.aem")
+        with (
+            mock.patch.dict(sys.modules, no_lxml),
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "aemxml_tool.py",
+                    "json2bin",
+                    str(examples / "simple_stereo.json"),
+                    out,
+                ],
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            aemxml_tool.main()
+        assert os.path.getsize(out) > 0, "json2bin wrote nothing"
+    print("  [+] validate without lxml: one line, exit 2; json2bin runs: OK")
+
+
 def test_error_messages():
     """Test that parse errors include context."""
     from aemxml.aemxml_reader import _safe_hex, _local_name, _require_text
@@ -4670,6 +4729,7 @@ def main():
         test_xsd_validate_bareminimum,
         test_xsd_validate_bareminimum_2021,
         test_xsd_validate_invalid,
+        test_validate_without_lxml_says_so_in_one_line,
         test_error_messages,
         test_symbolic_enum_write_read,
         test_symbolic_enum_round_trip_blob,

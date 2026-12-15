@@ -58,7 +58,24 @@ def cmd_bin2json(args: argparse.Namespace) -> None:
     )
 
 
+#: Exit status of validate when lxml is missing, apart from 1 for an invalid file.
+EXIT_NEEDS_LXML = 2
+
+
 def cmd_validate(args: argparse.Namespace) -> None:
+    # Only validate needs lxml (the XSD check); the package is otherwise
+    # pure-stdlib, so a missing lxml is one line here, not a traceback.
+    try:
+        import lxml.etree  # noqa: F401
+    except ImportError:
+        print(
+            "error: validate needs the lxml package for the XSD check: "
+            "pip install lxml, apt install python3-lxml, "
+            "or uv run --with lxml in python/",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_NEEDS_LXML)
+
     from aemxml.aemxml_reader import validate_aemxml
 
     errors = validate_aemxml(args.input)

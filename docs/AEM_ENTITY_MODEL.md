@@ -185,7 +185,7 @@ every shipped blob. `examples/README.md` describes the JSON keys, the
 models keep.
 
 The compiler is `python/aemxml/aemxml_tool.py`, pure standard-library
-Python, installed as `statusbar-aemxml`. Its subcommands:
+Python apart from `validate`, installed as `statusbar-aemxml`. Its subcommands:
 
 | Subcommand | Converts | Options |
 |------------|----------|---------|
@@ -196,7 +196,7 @@ Python, installed as `statusbar-aemxml`. Its subcommands:
 | `bin2xml IN.aem OUT.aemxml` | blob to AEMXML | `--schema-year {2013,2021}` (default 2021) |
 | `bin2json IN.aem OUT.json` | blob to JSON model | |
 | `dump IN.aem` | lists every descriptor (configuration, type, index, size) and symbol in a blob | |
-| `validate IN.aemxml` | checks AEMXML against the XSD schema | |
+| `validate IN.aemxml` | checks AEMXML against the XSD schema; the one subcommand that needs `lxml`: without it, it says so in one line and exits 2 (1 is an invalid file) | |
 | `upgrade IN.aemxml` | AEMXML 2013 schema to 2021 | `-o OUT` (default stdout) |
 | `downgrade IN.aemxml` | AEMXML 2021 schema to 2013 | `-o OUT`; `--strip` drops 2021-only descriptors (TIMING, PTP_INSTANCE) instead of failing |
 
