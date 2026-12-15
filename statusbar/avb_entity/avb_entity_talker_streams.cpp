@@ -932,7 +932,10 @@ auto TalkerStreams::commit_frame(
     size_t const length,
     uint64_t const launch_time_ns) -> bool
 {
-    port.stamp_launch_time(frame.handle, launch_time_ns);                 // after the render: a refused render holds no place
+    if (!port.stamp_launch_time(frame.handle, launch_time_ns)) {  // after the render: a refused render holds no place
+        (void)port.port().tx_cancel(frame.handle);                // past the window's horizon: dropped
+        return false;
+    }
     auto const flags = sent_flags(frame.buffer.subspan(header, length));  // read now: the slot is the port's after the commit
     last_tx_gptp_ns_ = last_gptp_ns_.load(std::memory_order_relaxed);
     if (!commit_stream_frame(port, frame, header + length, last_tx_gptp_ns_)) {
@@ -1009,10 +1012,8 @@ auto TalkerStreams::send_to_port(
     uint64_t const tap_gptp_ns) -> bool
 {
     StreamPort::Guard const guard{port};
-    auto slot = port.port().tx_start(port.launch_time(launch_time_ns));
+    auto slot = start_timed(port, launch_time_ns);
     if (!slot) {
-        port.withdraw_launch_time();  // no frame to carry it
-        starts_refused_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     size_t const length = build_stream_frame(
@@ -1025,6 +1026,20 @@ auto TalkerStreams::send_to_port(
         return false;
     }
     return commit_stream_frame(port, *slot, length, tap_gptp_ns);
+}
+
+auto TalkerStreams::start_timed(StreamPort& port, uint64_t const launch_time_ns) -> StatusValue<net::EthernetTxSlot>
+{
+    int64_t const launch = port.launch_time(launch_time_ns);
+    if (launch == StreamPort::LAUNCH_REFUSED) {
+        return failure(std::errc::result_out_of_range);  // past the window's horizon: StreamPort::out_of_window()
+    }
+    auto slot = port.port().tx_start(launch);
+    if (!slot) {
+        port.withdraw_launch_time();  // no frame to carry it
+        starts_refused_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return slot;
 }
 
 auto TalkerStreams::commit_stream_frame(

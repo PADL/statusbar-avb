@@ -2244,6 +2244,38 @@ TEST(talker_port, at_the_kick_a_refused_commit_holds_no_place_and_flush_counts_t
     EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});  // the externally kicked frame is not counted
 }
 
+// On a port whose launch window has a horizon and no send_untimed, a frame due past the horizon is dropped by the
+// talker, staged or rendered in place: nothing reaches the wire, it is counted, and the next frame keeps its own time.
+TEST(talker_port, a_frame_past_the_window_s_horizon_is_dropped)
+{
+    for (bool const single : {false, true}) {
+        avb_entity::StreamPort port;
+        EXPECT_TRUE(port.set_single_threaded(single).has_value());
+        EXPECT_TRUE(port.open_test({.hardware_address = kPortMac}, true).has_value());
+        EXPECT_EQ(port.writes_in_place(), single);
+        auto& wire = *port.test_port();
+        port.set_phc_clock([] { return int64_t{5'000'000'000}; });
+        port.set_launch_window({.horizon_ns = 1'000'000});
+        ptpclient::MediaClockGenerator const media_clock{};
+        std::atomic<int64_t> const last_gptp_ns{0};
+        avb_entity::TalkerStreams talker{
+            avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+            media_clock,
+            last_gptp_ns,
+            std::pmr::get_default_resource()};
+        EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+        EXPECT_TRUE(talker.open_tx(port).has_value());
+        avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+        EXPECT_FALSE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 5'009'000'000, 12, render, 5'005'000'000));
+        EXPECT_FALSE(wire.pop_tx().has_value());
+        EXPECT_TRUE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 5'002'000'000, 12, render, 5'000'100'000));
+        auto const sent = wire.pop_tx();
+        EXPECT_EQ(sent ? sent->launch_time_ns : int64_t{-1}, int64_t{5'000'100'000});
+        EXPECT_EQ(port.out_of_window(), uint64_t{1});
+        EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
+    }
+}
+
 // A 96 kHz AM824 stream under a 48 kHz media clock (reformatted from 48 kHz) is labelled 96 kHz on
 // the wire by both the raw and the float paths; the raw frame is the tagged frame around what
 // serialize_am824_raw builds, and a refused commit consumes no sequence number.

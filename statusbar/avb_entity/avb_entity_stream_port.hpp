@@ -269,19 +269,25 @@ class StreamPort
         return xdp_socket != nullptr ? xdp_socket->tx_launch_time() : test_launch_time_;
     }
 
-    /// The NIC's launch-time window (net::LaunchWindow) from the next frame; a frame past its horizon goes untimed.
-    /// None by default. Control thread, before the media thread runs.
+    /// launch_time()'s answer for a frame past the window's horizon on a NIC without send_untimed
+    /// (net::LaunchWindow): the frame is dropped.
+    static constexpr int64_t LAUNCH_REFUSED = -1;
+
+    /// The NIC's launch-time window (net::LaunchWindow) from the next frame; a frame past its horizon goes untimed
+    /// with send_untimed, else is refused. None by default. Control thread, before the media thread runs.
     void set_launch_window(net::LaunchWindow const& window) noexcept { stamper_.set_window(window); }
 
     /// The launch time for a frame wanted at @p requested_ns (0: now), in
     /// commit order inside the window (net::LaunchStamper::stamp()); 0, no launch
-    /// time, on a port without, with no PHC set, or where the window says untimed. Media thread.
+    /// time, on a port without, with no PHC set, or where the window says untimed;
+    /// LAUNCH_REFUSED where the window refuses the frame. Media thread.
     [[nodiscard]] auto launch_time(uint64_t const requested_ns) noexcept -> int64_t
     {
         if (!phc_ || !timed_) {  // timed_: tx_launch_time() as the port opened
             return 0;
         }
-        return static_cast<int64_t>(stamper_.stamp(requested_ns, net::phc_now_ns(phc_)).time_ns);
+        auto const stamp = stamper_.stamp(requested_ns, net::phc_now_ns(phc_));
+        return stamp.outside && !stamper_.window().send_untimed ? LAUNCH_REFUSED : static_cast<int64_t>(stamp.time_ns);
     }
 
     /// With late_at_kick, the frame last given a launch time was never committed (no slot, or the
@@ -299,20 +305,23 @@ class StreamPort
     [[nodiscard]] auto writes_in_place() const noexcept -> bool { return !serialize_; }
 
     /// Give frame @p handle, started untimed, the launch time for @p requested_ns (launch_time()), fixed
-    /// now, after its render: a render refused holds no place in the order. Media thread.
-    void stamp_launch_time(uint64_t const handle, uint64_t const requested_ns) noexcept
+    /// now, after its render: a render refused holds no place in the order. False when the window
+    /// refuses the frame (LAUNCH_REFUSED): the caller drops it. Media thread.
+    [[nodiscard]] auto stamp_launch_time(uint64_t const handle, uint64_t const requested_ns) noexcept -> bool
     {
-        if (int64_t const at = launch_time(requested_ns); at != 0) {
+        int64_t const at = launch_time(requested_ns);
+        if (at > 0) {
             // A backend without launch time refuses it: the frame then goes untimed.
             (void)port_.tx_set_launch_time(handle, at);
         }
+        return at != LAUNCH_REFUSED;
     }
 
     /// The launch-time ordering's counters (clamps, steps, late frames). Any thread.
     [[nodiscard]] auto launch_order() const noexcept -> net::LaunchOrder const& { return stamper_.order(); }
     /// With late_at_kick, the frames late at the kick though on time at their commit. Any thread.
     [[nodiscard]] auto kick_check() const noexcept -> net::LaunchKickCheck const& { return stamper_.kick_check(); }
-    /// Frames whose time lay past the window's horizon, sent untimed. Any thread.
+    /// Frames whose time lay past the window's horizon: sent untimed with send_untimed, else dropped. Any thread.
     [[nodiscard]] auto out_of_window() const noexcept -> uint64_t { return stamper_.out_of_window(); }
 
     /// The TX kick (net::AnyEthernetPort::tx_flush). With late_at_kick, after a kick that handed the
