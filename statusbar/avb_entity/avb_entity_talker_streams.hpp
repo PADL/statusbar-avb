@@ -704,6 +704,9 @@ struct TalkerStreams
         std::span<uint8_t const> payload,
         uint64_t launch_time_ns,
         uint64_t tap_gptp_ns) -> bool;
+    /// A slot on @p port for a frame due at @p launch_time_ns, timed (StreamPort::launch_time()); refused when
+    /// the window refuses the frame, or the port has no slot (counted, its time withdrawn). Under the guard.
+    [[nodiscard]] auto start_timed(StreamPort& port, uint64_t launch_time_ns) -> StatusValue<net::EthernetTxSlot>;
     /// send_serialized() on a @p port only this thread drives: the AVTPDU rendered into the port's slot.
     template <typename Context, typename Serialize>
     [[nodiscard]] auto send_in_place(

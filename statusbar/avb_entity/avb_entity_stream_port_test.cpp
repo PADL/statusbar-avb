@@ -195,7 +195,10 @@ auto commit_timed(StreamPort& port, uint64_t const wanted_ns) -> bool
     if (!slot) {
         return false;
     }
-    port.stamp_launch_time(slot->handle, wanted_ns);
+    if (!port.stamp_launch_time(slot->handle, wanted_ns)) {
+        (void)port.port().tx_cancel(slot->handle);  // refused by the window: dropped
+        return false;
+    }
     bool const committed = port.port().tx_commit(slot->handle, 60).has_value();
     if (!committed) {
         port.withdraw_launch_time();
@@ -342,6 +345,30 @@ TEST(stream_port, a_launch_window_untimes_a_frame_past_its_horizon)
     EXPECT_EQ(next_launch(), int64_t{0});  // no time wanted
     EXPECT_EQ(next_launch(), int64_t{KICK_T + 200'000});
     EXPECT_EQ(port.out_of_window(), uint64_t{1});
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
+}
+
+// Without send_untimed (a NIC that needs every frame timed), a frame past the window's horizon is refused and dropped,
+// counted, and holds back no later frame; the frames inside it keep their times.
+TEST(stream_port, a_frame_past_the_horizon_is_dropped_without_send_untimed)
+{
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 4}}, true, /*late_at_kick=*/true).has_value());
+    port.set_phc_clock([] { return int64_t{KICK_T}; });
+    port.set_launch_window({.horizon_ns = 1'000'000});
+    EXPECT_EQ(port.launch_time(KICK_T + 5'000'000), StreamPort::LAUNCH_REFUSED);
+    EXPECT_TRUE(commit_timed(port, KICK_T + 100'000));
+    EXPECT_FALSE(commit_timed(port, KICK_T + 5'000'000));
+    EXPECT_TRUE(commit_timed(port, KICK_T + 200'000));
+    auto* const wire = port.test_port();
+    auto const next_launch = [wire] {
+        auto const frame = wire->pop_tx();
+        return frame ? frame->launch_time_ns : int64_t{-1};
+    };
+    EXPECT_EQ(next_launch(), int64_t{KICK_T + 100'000});
+    EXPECT_EQ(next_launch(), int64_t{KICK_T + 200'000});
+    EXPECT_EQ(next_launch(), int64_t{-1});  // the far frame never reached the wire
+    EXPECT_EQ(port.out_of_window(), uint64_t{2});
     EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
 }
 
