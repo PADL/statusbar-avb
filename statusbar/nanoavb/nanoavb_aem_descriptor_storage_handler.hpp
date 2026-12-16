@@ -62,6 +62,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory_resource>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -112,13 +113,29 @@ using atdecc::aem::SignalSource;
 class DescriptorStorageHandler : public AemEntityHandler
 {
   public:
-    /// STREAM_INPUT + STREAM_OUTPUT descriptors with runtime state: 32 per direction, as the
-    /// ACMP contexts hold (MAX_STREAMS). A stream past the table answers NO_SUCH_DESCRIPTOR.
-    static constexpr size_t MAX_STREAM_STATES = std::max<size_t>(64, 2 * statusbar::srp::MAX_ENTITY_STREAMS);  // inputs and outputs
-
-    explicit DescriptorStorageHandler(DescriptorStorage storage) noexcept
-        : storage_{storage}
-    {}
+    /// Serve the descriptors of @p storage. The run-time tables (selections, current values,
+    /// formats, names) get their room now, from @p resource, for what the model declares: each
+    /// table is allocated here and nothing is allocated after. A change the model leaves no room
+    /// for is refused, as a full table of fixed size refused one.
+    explicit DescriptorStorageHandler(
+        DescriptorStorage storage, std::pmr::memory_resource* const resource = std::pmr::get_default_resource())
+        : selector_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_SIGNAL_SELECTOR), resource}
+        , clock_domain_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN), resource}
+        , avb_interface_runtime_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_AVB_INTERFACE), resource}
+        , control_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_CONTROL), resource}
+        , control_bytes_{resource}
+        , control_knowledge_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_CONTROL), resource}
+        , matrix_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_MATRIX), resource}
+        , matrix_bytes_{resource}
+        , mixer_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_MIXER), resource}
+        , stream_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_STREAM_INPUT) + storage.distinct_indexes(atdecc::aem::DESCRIPTOR_STREAM_OUTPUT), resource}
+        , sampling_rate_states_{storage.distinct_indexes(atdecc::aem::DESCRIPTOR_AUDIO_UNIT), resource}
+        , storage_{storage}
+        , object_names_{nameable_descriptors(storage), resource}
+    {
+        lay_out_control_values();
+        lay_out_matrix_values();
+    }
 
     /// Expose the backing blob so the dispatch can resolve descriptor symbols.
     [[nodiscard]] auto descriptor_storage() const noexcept -> DescriptorStorage const* override { return &storage_; }
@@ -1198,7 +1215,8 @@ class DescriptorStorageHandler : public AemEntityHandler
         }
 
         // No room to keep the selection: refused before the application re-clocks.
-        if (find_clock_domain_state(ref.descriptor_index) == nullptr && clock_domain_states_.size() == MAX_CLOCK_DOMAIN_STATES) {
+        if (find_clock_domain_state(ref.descriptor_index) == nullptr &&
+            clock_domain_states_.size() == clock_domain_states_.capacity()) {
             return atdecc::AEM_STATUS_NO_RESOURCES;
         }
         if (on_clock_source_changed_) {
@@ -2219,7 +2237,8 @@ class DescriptorStorageHandler : public AemEntityHandler
         if (!requested) {
             return requested.error();
         }
-        if (find_sampling_rate_state(ref.descriptor_index) == nullptr && sampling_rate_states_.size() == MAX_AUDIO_UNIT_STATES) {
+        if (find_sampling_rate_state(ref.descriptor_index) == nullptr &&
+            sampling_rate_states_.size() == sampling_rate_states_.capacity()) {
             return atdecc::AEM_STATUS_NO_RESOURCES;  // checked before the application re-clocks
         }
         if (auto const status = on_sampling_rate_changed_ ? on_sampling_rate_changed_(ref.descriptor_index, *requested)

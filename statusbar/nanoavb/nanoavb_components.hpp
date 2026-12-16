@@ -21,7 +21,9 @@
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
 #include "statusbar/nanoavb/nanoavb_entity_model.hpp"
 #include "statusbar/nanoavb/nanoavb_local_port.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/nanoavb/nanoavb_milan_acmp.hpp"
+#include "statusbar/nanoavb/nanoavb_model_table.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/nanoavb/nanoavb_srp_net.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
@@ -885,6 +887,15 @@ struct NanoAvbComponents
     [[nodiscard]] auto mvrp(uint16_t avb_interface) const noexcept -> MvrpHandler const&;
     [[nodiscard]] auto msrp(uint16_t avb_interface) const noexcept -> MsrpHandler<> const&;
 
+    /// Where use_milan_acmp() and add_avb_interface() take the room of what they make (the Milan
+    /// ACMP talker and listener, a further interface's protocols): an entity's own resource, so
+    /// that what it holds comes from the room it was given. Call before either; null keeps the
+    /// default, new and delete.
+    void set_memory_resource(std::pmr::memory_resource* resource) noexcept
+    {
+        resource_ = resource != nullptr ? resource : std::pmr::new_delete_resource();
+    }
+
     /// Run Milan v1.3 connection management (section 5.5) in place of IEEE
     /// 1722.1-2021's. A start-up choice: call it before the stream outputs
     /// are configured and before the net handlers are created. The two
@@ -899,6 +910,14 @@ struct NanoAvbComponents
     /// True once use_milan_acmp() has been called.
     [[nodiscard]] auto acmp_is_milan() const noexcept -> bool { return milan_acmp_talker != nullptr; }
 
+    /// What the components hold, the protocols' tables among it (MemoryMap).
+    void map_memory(MemoryMap& map, std::string_view at) const;
+
+  private:
+    void map_protocols(MemoryMap& map, std::string_view at) const;
+    void map_further(MemoryMap& map, std::string_view at) const;
+
+  public:
     /// ACMP's picture of one stream output: what a PROBE_TX or
     /// CONNECT_TX response and GET_STREAM_INFO carry.
     struct TalkerStream
@@ -934,7 +953,9 @@ struct NanoAvbComponents
     DescriptorEntity entity_;
     AdpAdvertiserConfig adp_config_;
     /// The protocols of AVB interfaces 1.., made by add_avb_interface().
-    std::array<std::unique_ptr<InterfaceProtocols>, MAX_AVB_INTERFACES - 1> further_{};
+    std::array<ModelPtr<InterfaceProtocols>, MAX_AVB_INTERFACES - 1> further_{};
+    /// Where use_milan_acmp() and add_avb_interface() take their room (set_memory_resource()).
+    std::pmr::memory_resource* resource_{std::pmr::new_delete_resource()};
     size_t further_count_{0};
     /// @p further, the advertiser of an interface just added, advertises as interface 0's does:
     /// as Milan does when the entity is a Milan one, and naming the IDENTIFY control found.

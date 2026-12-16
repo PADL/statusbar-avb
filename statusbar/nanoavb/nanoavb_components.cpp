@@ -886,7 +886,7 @@ NanoAvbComponents::NanoAvbComponents(
     size_t const talker_max_streams,
     size_t const talker_max_listeners,
     size_t const listener_max_streams)
-    : entity_model{}  // empty: descriptors are served by the handler, not this member
+    : entity_model{EntityModelConfig::none()}  // empty, and no room kept: the handler serves the descriptors
     , aem_handler{handler}
     , adp_advertiser{entity, AdpAdvertiserCallbacks{}, adp_config}
     , acmp_talker{entity.entity_id, AcmpTalkerCallbacks{}, talker_max_streams, talker_max_listeners}
