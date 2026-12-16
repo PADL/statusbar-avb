@@ -21,6 +21,7 @@
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/nanoavb/nanoavb_test_support.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sm/sm.hpp"

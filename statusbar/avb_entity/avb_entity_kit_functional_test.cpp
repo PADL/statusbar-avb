@@ -3955,6 +3955,7 @@ TEST(avb_entity_kit_state, a_restarted_ieee_1722_1_input_connects_again_from_its
 //
 TEST(avb_entity_kit_acmp, an_ieee_1722_1_listener_started_with_a_saved_connection_connects_to_its_talker_again)
 {
+    SKIP_WITHOUT_STATE_STORE();
     // The Fast Connect mode of IEEE 1722.1-2013 (1722.1-2021 Table 8-4 and its
     // NOTE): a listener restoring a saved connection is its own controller. Its
     // CONNECT_TX_COMMAND crosses the wire as octets here, so the talker answers
@@ -4578,6 +4579,7 @@ TEST(avb_entity_kit_identify, a_controllers_identify_blinks_the_configured_led_a
 // a change of what the interface's time offset rests on (GptpOffsetGate).
 TEST(avb_entity_kit_entity_counters, the_grandmaster_an_interface_follows_is_read_as_a_number)
 {
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     KitUnderTest kit{make_io_config(LISTENER_ID, "milan13")};
     bring_up(kit);
     EXPECT_EQ(entity_grandmaster(kit->host(), 0), uint64_t{0});
@@ -5755,6 +5757,7 @@ TEST(avb_entity_kit_clock_source, a_source_the_entity_names_by_its_symbol_is_tak
 }
 TEST(avb_entity_kit_clock_source, the_chosen_source_is_saved_and_in_force_again_after_a_restart)
 {
+    SKIP_WITHOUT_STATE_STORE();
     OwnStateDir const dir;
     {
         KitUnderTest kit{crf_generator_config(dir.state.string())};
@@ -5782,6 +5785,7 @@ TEST(avb_entity_kit_clock_source, the_chosen_source_is_saved_and_in_force_again_
 }
 TEST(avb_entity_kit_clock_source, a_saved_source_the_entity_names_is_restored_and_one_nothing_follows_is_not)
 {
+    SKIP_WITHOUT_STATE_STORE();
     OwnStateDir const dir;
     dir.save("statusbar-clock-sources v1\ndomain 0 2\n");
     {
@@ -5926,6 +5930,7 @@ constexpr std::string_view SAVED_443{"statusbar-control-values v1\ncontrol 3 43d
 
 TEST(avb_entity_kit_control_values, a_kept_controls_value_is_saved_at_the_end_of_the_cycle_it_was_set_in)
 {
+    SKIP_WITHOUT_STATE_STORE();
     ControlValuesDir const dir;
     KeepingKit keeping{dir.state.string()};
     auto& kit = keeping.kit;
@@ -5954,6 +5959,7 @@ TEST(avb_entity_kit_control_values, a_kept_controls_value_is_saved_at_the_end_of
 
 TEST(avb_entity_kit_control_values, values_set_within_a_second_of_a_save_are_saved_once_when_the_second_is_over)
 {
+    SKIP_WITHOUT_STATE_STORE();
     ControlValuesDir const dir;
     KeepingKit keeping{dir.state.string()};
     auto& kit = keeping.kit;
@@ -5981,6 +5987,7 @@ TEST(avb_entity_kit_control_values, values_set_within_a_second_of_a_save_are_sav
 
 TEST(avb_entity_kit_control_values, a_value_that_waits_at_a_stop_is_saved_and_is_the_controls_after_a_restart)
 {
+    SKIP_WITHOUT_STATE_STORE();
     ControlValuesDir const dir;
     {
         KeepingKit keeping{dir.state.string()};
@@ -6244,6 +6251,7 @@ auto stat_of(std::array<std::array<uint64_t, 2>, 4> const& cpus) -> std::string
 // read only then the GET version of the response is sent").
 TEST(avb_entity_kit_host_sensors, the_temperatures_are_read_each_second_and_told_once_when_any_changed)
 {
+    SKIP_WITHOUT_HOST_SENSORS();
     using Notice = ControlWatcher::Notice;
     SensorFiles const files;
     files.soc("45678\n");
@@ -6282,6 +6290,7 @@ TEST(avb_entity_kit_host_sensors, the_temperatures_are_read_each_second_and_told
 
 TEST(avb_entity_kit_host_sensors, the_time_between_two_readings_is_the_configurations)
 {
+    SKIP_WITHOUT_HOST_SENSORS();
     SensorFiles const files;
     files.soc("45678\n");
     auto config = files.config();
@@ -6301,6 +6310,7 @@ TEST(avb_entity_kit_host_sensors, the_time_between_two_readings_is_the_configura
 // and is another after the next boot. The items are in the order the configuration names the sensors.
 TEST(avb_entity_kit_host_sensors, a_sensor_is_found_by_its_monitors_name_and_shown_in_the_configurations_order)
 {
+    SKIP_WITHOUT_HOST_SENSORS();
     SensorFiles const files;
     files.monitor(0, "rpi_volt", "1\n");
     files.monitor(3, "rp1_adc", "51234\n");
@@ -6325,6 +6335,7 @@ TEST(avb_entity_kit_host_sensors, a_sensor_is_found_by_its_monitors_name_and_sho
 // nothing reads them; more sensors than items shows the first, and every item is read.
 TEST(avb_entity_kit_host_sensors, the_items_shown_are_as_many_as_the_model_and_the_configuration_both_have)
 {
+    SKIP_WITHOUT_HOST_SENSORS();
     SensorFiles const files;
     files.soc("45678\n");
     files.rp1("51234\n");
@@ -6364,6 +6375,7 @@ TEST(avb_entity_kit_host_sensors, the_items_shown_are_as_many_as_the_model_and_t
 // figure changed is told once, with every item.
 TEST(avb_entity_kit_host_sensors, each_cpus_usage_is_its_busy_share_of_the_time_since_the_reading_before)
 {
+    SKIP_WITHOUT_HOST_SENSORS();
     using Notice = ControlWatcher::Notice;
     SensorFiles const files;
     files.cpu_times(stat_of({{{200, 800}, {0, 1000}, {500, 500}, {7, 7}}}));
@@ -6410,6 +6422,7 @@ TEST(avb_entity_kit_host_sensors, each_cpus_usage_is_its_busy_share_of_the_time_
 // control says its values are not all known for as long as that is so.
 TEST(avb_entity_kit_host_sensors, an_item_with_no_cpu_behind_it_leaves_the_usage_marked_not_known)
 {
+    SKIP_WITHOUT_HOST_SENSORS();
     using Notice = ControlWatcher::Notice;
     SensorFiles const files;
     files.cpu_times("cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 200 0 0 800 0 0 0 0 0 0\ncpu1 0 0 0 1000 0 0 0 0 0 0\n");
@@ -6440,6 +6453,7 @@ TEST(avb_entity_kit_host_sensors, an_item_with_no_cpu_behind_it_leaves_the_usage
 // response carries the value in force, and nobody is told of a change there was not.
 TEST(avb_entity_kit_host_sensors, a_reading_is_not_a_controllers_to_set)
 {
+    SKIP_WITHOUT_HOST_SENSORS();
     SensorFiles const files;
     files.soc("45678\n");
     KitUnderTest kit{files.config()};
@@ -6480,6 +6494,7 @@ TEST(avb_entity_kit_host_sensors, a_reading_is_not_a_controllers_to_set)
 // 91 degrees Celsius is 364.15 K, and 3642 tenths.
 TEST(avb_entity_kit_host_sensors, a_reading_beyond_the_controls_range_is_shown)
 {
+    SKIP_WITHOUT_HOST_SENSORS();
     SensorFiles const files;
     files.rp1("91000\n");
     KitUnderTest kit{files.config()};
@@ -6495,6 +6510,7 @@ TEST(avb_entity_kit_host_sensors, a_reading_beyond_the_controls_range_is_shown)
 // locked it. A reading is no such change: the entity goes on measuring, and telling, while it is locked.
 TEST(avb_entity_kit_host_sensors, a_locked_entity_goes_on_measuring)
 {
+    SKIP_WITHOUT_HOST_SENSORS();
     SensorFiles const files;
     files.soc("45678\n");
     KitUnderTest kit{files.config("milan13")};
@@ -6525,6 +6541,7 @@ TEST(avb_entity_kit_host_sensors, a_locked_entity_goes_on_measuring)
 // told as before, and nothing is told of the bit.
 TEST(avb_entity_kit_host_sensors, a_reading_with_an_item_that_was_not_read_is_marked_not_known)
 {
+    SKIP_WITHOUT_HOST_SENSORS();
     SensorFiles const files;  // and no monitor in it
     KitUnderTest kit{files.config()};
     EXPECT_TRUE(kit.start(CLOCK_TEST_START));
@@ -6802,6 +6819,7 @@ struct UnitRateHook
 
 TEST(avb_entity_kit_rate_kept, a_rate_a_controller_sets_is_saved_and_asked_of_the_data_plane_again_at_the_next_start)
 {
+    SKIP_WITHOUT_STATE_STORE();
     OwnStateDir const dir;
     {
         KitUnderTest kit{rates_config(dir.state.string())};
@@ -6826,6 +6844,7 @@ TEST(avb_entity_kit_rate_kept, a_rate_a_controller_sets_is_saved_and_asked_of_th
 
 TEST(avb_entity_kit_rate_kept, a_rate_the_data_plane_refuses_is_not_saved_and_a_saved_one_it_refuses_is_not_in_force)
 {
+    SKIP_WITHOUT_STATE_STORE();
     OwnStateDir const dir;
     {
         KitUnderTest kit{rates_config(dir.state.string())};
@@ -6871,6 +6890,7 @@ TEST(avb_entity_kit_rate_kept, a_saved_rate_is_left_by_an_entity_with_no_rate_ho
 
 TEST(avb_entity_kit_rate_kept, a_rate_put_back_at_a_start_is_told_to_no_controller)
 {
+    SKIP_WITHOUT_STATE_STORE();
     OwnStateDir const dir;
     std::filesystem::create_directories(sampling_rates_file_of(dir).parent_path());
     std::ofstream{sampling_rates_file_of(dir), std::ios::binary} << "statusbar-sampling-rates v1\nunit 0 96000\n";
@@ -6963,6 +6983,7 @@ void set_system_unique_id(KitUnderTest& kit, uint64_t const id, std::string_view
 
 TEST(avb_entity_kit_milan_settings, what_a_controller_sets_is_saved_and_in_force_again_after_a_restart)
 {
+    SKIP_WITHOUT_STATE_STORE();
     OwnStateDir const dir;
     {
         KitUnderTest kit{milan_device_config(dir.state.string())};
@@ -6988,6 +7009,7 @@ TEST(avb_entity_kit_milan_settings, what_a_controller_sets_is_saved_and_in_force
 
 TEST(avb_entity_kit_milan_settings, a_saved_file_that_cannot_be_read_leaves_the_defaults)
 {
+    SKIP_WITHOUT_STATE_STORE();
     OwnStateDir const dir;
     std::filesystem::create_directories(milan_settings_file_of(dir).parent_path());
     std::ofstream{milan_settings_file_of(dir), std::ios::binary} << "not the file\n";
@@ -7024,6 +7046,7 @@ auto max_transit_times_file_of(OwnStateDir const& dir) -> std::filesystem::path
 
 TEST(avb_entity_kit_max_transit_time, an_offset_a_controller_sets_is_saved_and_in_force_again_after_a_restart)
 {
+    SKIP_WITHOUT_STATE_STORE();
     OwnStateDir const dir;
     uint16_t index = 0;
     {
@@ -7065,6 +7088,7 @@ TEST(avb_entity_kit_max_transit_time, a_saved_file_that_cannot_be_read_or_names_
 
 TEST(avb_entity_kit_max_transit_time, only_the_stream_outputs_a_controller_set_have_a_line)
 {
+    SKIP_WITHOUT_STATE_STORE();
     // The tone generator's model has two stream outputs.
     OwnStateDir const dir;
     auto config = make_config(2, "classic");
@@ -7131,6 +7155,7 @@ TEST(avb_entity_kit_user_names, each_kind_of_object_the_model_has_takes_a_name_a
 // implements." 5.4.2.12 says it of GET_NAME. A jack's name is none of 5.3.13's list.
 TEST(avb_entity_kit_user_names, a_jack_takes_a_name_too_and_keeps_it_over_a_restart)
 {
+    SKIP_WITHOUT_STATE_STORE();
     using namespace atdecc::aem;
     OwnStateDir const dir;
     auto config = make_io_config(LISTENER_ID, "milan13");
@@ -7160,6 +7185,7 @@ TEST(avb_entity_kit_user_names, a_jack_takes_a_name_too_and_keeps_it_over_a_rest
 // not applied to another, and is there again when the first model is back.
 TEST(avb_entity_kit_user_names, a_name_saved_for_one_model_is_not_given_to_another_model_of_the_same_entity)
 {
+    SKIP_WITHOUT_STATE_STORE();
     using namespace atdecc::aem;
     OwnStateDir const dir;
     NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
@@ -7197,6 +7223,7 @@ TEST(avb_entity_kit_user_names, a_name_saved_for_one_model_is_not_given_to_anoth
 
 TEST(avb_entity_kit_user_names, the_group_name_and_object_names_are_saved_and_in_force_again_after_a_restart)
 {
+    SKIP_WITHOUT_STATE_STORE();
     using namespace atdecc::aem;
     OwnStateDir const dir;
     NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
@@ -7249,6 +7276,7 @@ TEST(avb_entity_kit_user_names, a_name_that_is_none_of_the_list_is_still_refused
 
 TEST(avb_entity_kit_user_names, a_saved_file_that_cannot_be_read_or_names_objects_now_gone_leaves_the_models_names)
 {
+    SKIP_WITHOUT_STATE_STORE();
     using namespace atdecc::aem;
     NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
     KitUnderTest plain{crf_generator_config()};
@@ -7271,6 +7299,7 @@ TEST(avb_entity_kit_user_names, a_saved_file_that_cannot_be_read_or_names_object
 
 TEST(avb_entity_kit_entity_name, a_name_a_controller_sets_is_saved_and_the_entitys_again_after_a_restart)
 {
+    SKIP_WITHOUT_STATE_STORE();
     OwnStateDir const dir;
     std::string configured;
     {
@@ -7297,6 +7326,7 @@ TEST(avb_entity_kit_entity_name, a_name_a_controller_sets_is_saved_and_the_entit
 
 TEST(avb_entity_kit_entity_name, a_saved_name_that_cannot_be_read_leaves_the_configured_one)
 {
+    SKIP_WITHOUT_STATE_STORE();
     OwnStateDir const dir;
     std::filesystem::create_directories(entity_name_file_of(dir).parent_path());
     std::ofstream{entity_name_file_of(dir), std::ios::binary} << "not the file\n";
@@ -7329,6 +7359,7 @@ TEST(avb_entity_kit_entity_name, with_no_state_directory_a_name_is_taken_and_not
 
 TEST(avb_entity_kit_clock_source, a_saved_file_that_names_no_source_of_the_model_or_cannot_be_read_changes_nothing)
 {
+    SKIP_WITHOUT_STATE_STORE();
     for (std::string_view const text :
          {"statusbar-clock-sources v1\ndomain 0 9\n", "statusbar-clock-sources v1\ndomain 3 1\n", "not the file\n"}) {
         OwnStateDir const dir;

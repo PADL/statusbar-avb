@@ -475,4 +475,25 @@ TEST(stream_spec_capacity, a_table_of_max_entity_streams_loads_and_one_more_is_r
     EXPECT_TRUE(!over.has_value() && over.error() == std::make_error_code(std::errc::result_out_of_range));
 }
 
+// A frame held for its departure has room for the largest AVTPDU the outputs on its interface send: the
+// tones model's 8-channel 96 kHz AAF output (one sample of headroom) on its one interface, nothing on a
+// second; the redundant bridge's on each of its two interfaces.
+TEST(stream_spec_frames, a_held_frame_has_room_for_the_largest_its_interface_sends)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    auto const tones_blob = testdata("entity_audio_tones_aaf.bin");
+    auto const tones = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{tones_blob});
+    auto const tones_specs = talker_stream_specs(*tones, 0);
+    EXPECT_TRUE(tones_specs.has_value());
+    auto const per_interface = largest_talker_frames(*tones_specs, *tones, 0);
+    EXPECT_EQ(per_interface[0], uint16_t{24 + (13 * 8 * 4)});
+    EXPECT_EQ(per_interface[1], uint16_t{0});
+
+    auto const bridge_blob = testdata("entity_am824_aaf_bridge_redundant.bin");
+    auto const bridge = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{bridge_blob});
+    auto const bridge_specs = talker_stream_specs(*bridge, 0);
+    auto const both = largest_talker_frames(*bridge_specs, *bridge, 0);
+    EXPECT_TRUE(both[0] > 0 && both[1] > 0);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_stream_spec_test)

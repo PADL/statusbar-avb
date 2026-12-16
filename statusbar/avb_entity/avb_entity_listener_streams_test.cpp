@@ -28,6 +28,7 @@
 #include "statusbar/buffer/stream_utils.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/nanoavb/nanoavb_acmp.hpp"
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/nanoavb/nanoavb_test_support.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/test/test.hpp"
@@ -130,7 +131,7 @@ TEST(listener_streams, a_listener_has_room_for_the_inputs_it_was_made_for)
 {
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr, 2};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr, 2};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(1)).has_value());
     auto const third = ls.open_stream(make_aaf_spec(2));
