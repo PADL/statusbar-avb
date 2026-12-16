@@ -616,6 +616,7 @@ def test_the_committed_test_blobs_are_their_models():
         "entity_tone_aaf_crf": "examples/tone-aaf-crf.json",
         "entity_am824_aaf_bridge_mac": "examples/am824-aaf-bridge-mac.json",
         "entity_am824_aaf_bridge_redundant": "examples/am824-aaf-bridge-redundant.json",
+        "entity_am824_to_aaf_48k": "examples/am824-to-aaf-48k.json",
         "entity_crf_generator": "examples/crf-generator.json",
         "entity_tone_controls": "statusbar/avb_entity/testdata/entity_tone_controls.json",
         "entity_rates": "statusbar/avb_entity/testdata/entity_rates.json",

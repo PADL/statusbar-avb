@@ -1,7 +1,7 @@
 // Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
 // SPDX-License-Identifier: MIT
 
-/// AvbEntityAm824AafBridge: the model check, the two lanes and the media tick. See the header.
+/// AvbEntityAm824AafBridge: the model check, the lanes and the media tick. See the header.
 
 #include "statusbar/avb_entity/avb_entity_am824_aaf_bridge.hpp"
 
@@ -12,7 +12,9 @@
 #include "statusbar/status/catch_or_status.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -24,91 +26,152 @@ using atdecc::aem::DescriptorStorage;
 
 namespace {
 
-/// Whether every audio stream of @p specs runs at the bridge's rate, the outputs with its channels.
-[[nodiscard]] auto audio_agrees(StreamSpecs const& specs, bool const outputs) -> bool
+[[nodiscard]] auto is_audio(StreamSpec const& spec) -> bool
 {
-    return std::ranges::all_of(specs, [outputs](StreamSpec const& spec) {
-        bool const audio = spec.format.kind == StreamKind::am824 || spec.format.kind == StreamKind::aaf;
-        bool const rate = spec.format.sample_rate_hz == AvbEntityAm824AafBridge::SAMPLE_RATE;
+    return spec.format.kind == StreamKind::am824 || spec.format.kind == StreamKind::aaf;
+}
+
+/// Whether a lane carries @p rate: a whole number of samples a Class A packet, and no more than a block holds.
+[[nodiscard]] auto lane_carries(uint32_t const rate) -> bool
+{
+    uint32_t const samples = rate / AvbEntityAm824AafBridge::CLASS_A_PACKETS_PER_SEC;
+    return samples > 0 && samples <= BridgeLane::MAX_BLOCK_FRAMES && rate % AvbEntityAm824AafBridge::CLASS_A_PACKETS_PER_SEC == 0;
+}
+
+/// Whether every audio stream of @p specs runs at @p rate, the outputs with the bridge's channels.
+[[nodiscard]] auto audio_agrees(StreamSpecs const& specs, uint32_t const rate, bool const outputs) -> bool
+{
+    return std::ranges::all_of(specs, [rate, outputs](StreamSpec const& spec) {
         bool const channels = !outputs || spec.format.channels == AvbEntityAm824AafBridge::CHANNELS;
-        return !audio || (rate && channels);
+        return !is_audio(spec) || (spec.format.sample_rate_hz == rate && channels);
     });
 }
 
-/// The stream of @p kind in @p specs, input or output: its one stream, or the primary of a redundant
-/// pair (Milan v1.3 8.2) and its secondary. The primary is the stream on AVB_INTERFACE 0, else the first. nullopt for
-/// none, for more than two, and for two that are not each other's pair.
-struct BridgeOutput
+/// The rate the audio streams of @p listener run at: the first one's. 0 for none.
+[[nodiscard]] auto audio_rate(StreamSpecs const& listener) -> uint32_t
+{
+    auto const audio = std::ranges::find_if(listener, is_audio);
+    return audio != listener.end() ? audio->format.sample_rate_hz : 0;
+}
+
+/// A stream of the model, input or output: one stream, or the primary of a redundant pair (Milan v1.3
+/// 8.2) and its secondary. The primary is the stream on AVB_INTERFACE 0, else the first.
+struct BridgeStream
 {
     uint16_t primary;
-    std::optional<uint16_t> secondary;
+    std::optional<uint16_t> secondary{};
 };
-/// The output that the streams of one kind @p found make: one stream, or a redundant pair.
-[[nodiscard]] auto output_from(std::span<StreamSpec const> const found) -> std::optional<BridgeOutput>
+using BridgeStreams = sg14::inplace_vector<BridgeStream, MAX_ENTITY_STREAMS>;
+
+/// The secondary of @p spec's redundant pair in @p specs when @p spec is its primary; nullptr when it has
+/// no peer. talker_stream_specs() and listener_stream_specs() have checked that a stream's redundant peer
+/// names it back (check_redundant_pairs).
+[[nodiscard]] auto peer_of(StreamSpecs const& specs, StreamSpec const& spec) -> StreamSpec const*
 {
-    if (found.size() == 1) {
-        return BridgeOutput{.primary = found[0].index, .secondary = std::nullopt};
-    }
-    // talker_stream_specs() has checked that a stream's redundant peer names it back (check_redundant_pairs).
-    if (found.size() != 2 || found[0].redundant_peer != found[1].index) {
-        return std::nullopt;
-    }
-    bool const first_primary = found[0].avb_interface_index == 0 || found[1].avb_interface_index != 0;
-    return BridgeOutput{.primary = found[first_primary ? 0 : 1].index, .secondary = found[first_primary ? 1 : 0].index};
+    auto const peer = std::ranges::find_if(specs, [&spec](StreamSpec const& other) {
+        return spec.redundant_peer == other.index && other.format.kind == spec.format.kind;
+    });
+    return peer != specs.end() ? &*peer : nullptr;
 }
 
-[[nodiscard]] auto output_of(StreamSpecs const& specs, StreamKind const kind) -> std::optional<BridgeOutput>;
-
-/// The primary of @p output; nullopt for none.
-[[nodiscard]] auto primary_of(std::optional<BridgeOutput> const& output) -> std::optional<uint16_t>
+/// Whether @p spec is the primary of the pair it makes with @p peer.
+[[nodiscard]] auto is_primary(StreamSpec const& spec, StreamSpec const& peer) -> bool
 {
-    return output ? std::optional{output->primary} : std::nullopt;
+    if ((spec.avb_interface_index == 0) == (peer.avb_interface_index == 0)) {
+        return spec.index < peer.index;
+    }
+    return spec.avb_interface_index == 0;
 }
 
-[[nodiscard]] auto output_of(StreamSpecs const& specs, StreamKind const kind) -> std::optional<BridgeOutput>
+/// The streams of @p kind in @p specs, in the order of their indices, a redundant pair as one.
+[[nodiscard]] auto streams_of(StreamSpecs const& specs, StreamKind const kind) -> BridgeStreams
 {
-    sg14::inplace_vector<StreamSpec, 2> found{};
+    BridgeStreams found{};
     for (auto const& spec : specs) {
-        if (spec.format.kind == kind && !found.try_push_back(spec)) {
-            return std::nullopt;  // a third
+        auto const* const peer = spec.format.kind == kind ? peer_of(specs, spec) : nullptr;
+        if (spec.format.kind != kind || (peer != nullptr && !is_primary(spec, *peer))) {
+            continue;
         }
+        found.push_back({.primary = spec.index, .secondary = peer != nullptr ? std::optional{peer->index} : std::nullopt});
     }
-    return output_from(found);
+    return found;
 }
 
-/// Whether a model of these streams is one the bridge runs: an AM824 and an AAF input and output
-/// each (one stream or a redundant pair), the audio at SAMPLE_RATE, the outputs with CHANNELS
-/// channels.
-[[nodiscard]] auto is_bridge_shaped(StreamSpecs const& talker, StreamSpecs const& listener) -> bool
+/// The routes from @p inputs of format @p from to @p outputs, the first to the first, added to @p routes:
+/// false, and the routes not all there, when their numbers differ or there is no room.
+[[nodiscard]] auto add_routes(
+    AvbEntityAm824AafBridge::Routes& routes, StreamKind const from, BridgeStreams const& inputs, BridgeStreams const& outputs)
+    -> bool
 {
-    bool const inputs = output_of(listener, StreamKind::am824).has_value() && output_of(listener, StreamKind::aaf).has_value();
-    bool const outputs = output_of(talker, StreamKind::am824).has_value() && output_of(talker, StreamKind::aaf).has_value();
-    return inputs && outputs && audio_agrees(talker, true) && audio_agrees(listener, false);
+    if (inputs.size() != outputs.size() || routes.size() + inputs.size() > routes.capacity()) {
+        return false;
+    }
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        routes.push_back(
+            {.from = from,
+             .input = inputs[i].primary,
+             .output = outputs[i].primary,
+             .input_secondary = inputs[i].secondary,
+             .output_secondary = outputs[i].secondary});
+    }
+    return true;
 }
 
-/// The stream indices of a model the bridge runs (is_bridge_shaped()), and at most one CRF input (one
-/// stream or a redundant pair).
-[[nodiscard]] auto bridge_streams(StreamSpecs const& talker, StreamSpecs const& listener)
-    -> StatusValue<AvbEntityAm824AafBridge::Streams>
+/// The routes of a model of these streams; none for a model the bridge does not run (create()).
+[[nodiscard]] auto routes_of(StreamSpecs const& talker, StreamSpecs const& listener) -> AvbEntityAm824AafBridge::Routes
 {
-    if (!is_bridge_shaped(talker, listener)) {
-        return failure(std::errc::invalid_argument);
+    AvbEntityAm824AafBridge::Routes routes{};
+    uint32_t const rate = audio_rate(listener);
+    bool const all =
+        add_routes(routes, StreamKind::am824, streams_of(listener, StreamKind::am824), streams_of(talker, StreamKind::aaf)) &&
+        add_routes(routes, StreamKind::aaf, streams_of(listener, StreamKind::aaf), streams_of(talker, StreamKind::am824));
+    if (!all || !lane_carries(rate) || !audio_agrees(talker, rate, true) || !audio_agrees(listener, rate, false)) {
+        routes.clear();
     }
-    auto const am824 = *output_of(talker, StreamKind::am824);
-    auto const aaf = *output_of(talker, StreamKind::aaf);
-    auto const am824_in = *output_of(listener, StreamKind::am824);
-    auto const aaf_in = *output_of(listener, StreamKind::aaf);
-    return AvbEntityAm824AafBridge::Streams{
-        .am824_in = am824_in.primary,
-        .aaf_in = aaf_in.primary,
-        .crf_in = primary_of(output_of(listener, StreamKind::crf)),
-        .am824_out = am824.primary,
-        .aaf_out = aaf.primary,
-        .am824_out_secondary = am824.secondary,
-        .aaf_out_secondary = aaf.secondary,
-        .am824_in_secondary = am824_in.secondary,
-        .aaf_in_secondary = aaf_in.secondary,
-        .crf_in_secondary = output_of(listener, StreamKind::crf).value_or(BridgeOutput{}).secondary};
+    return routes;
+}
+
+/// The first route of @p routes from @p from; one of NO_STREAM to NO_STREAM when there is none.
+[[nodiscard]] auto first_from(AvbEntityAm824AafBridge::Routes const& routes, StreamKind const from)
+    -> AvbEntityAm824AafBridge::Route
+{
+    constexpr uint16_t NONE = AvbEntityAm824AafBridge::NO_STREAM;
+    auto const found = std::ranges::find(routes, from, &AvbEntityAm824AafBridge::Route::from);
+    return found != routes.end() ? *found : AvbEntityAm824AafBridge::Route{.from = from, .input = NONE, .output = NONE};
+}
+
+/// The CRF input of @p listener: one stream or a redundant pair; nullopt for a model with none or with several.
+[[nodiscard]] auto crf_input(StreamSpecs const& listener) -> std::optional<BridgeStream>
+{
+    auto const crf = streams_of(listener, StreamKind::crf);
+    return crf.size() == 1 ? std::optional{crf[0]} : std::nullopt;
+}
+
+/// The first route of @p routes from each format, and the CRF input.
+[[nodiscard]] auto first_streams(AvbEntityAm824AafBridge::Routes const& routes, StreamSpecs const& listener)
+    -> AvbEntityAm824AafBridge::Streams
+{
+    auto const am824 = first_from(routes, StreamKind::am824);
+    auto const aaf = first_from(routes, StreamKind::aaf);
+    auto const crf = crf_input(listener);
+    return {
+        .am824_in = am824.input,
+        .aaf_in = aaf.input,
+        .crf_in = crf ? std::optional{crf->primary} : std::nullopt,
+        .am824_out = aaf.output,
+        .aaf_out = am824.output,
+        .am824_out_secondary = aaf.output_secondary,
+        .aaf_out_secondary = am824.output_secondary,
+        .am824_in_secondary = am824.input_secondary,
+        .aaf_in_secondary = aaf.input_secondary,
+        .crf_in_secondary = crf ? crf->secondary : std::nullopt};
+}
+
+/// The clock source located at the CRF input of @p listener; nullopt for none.
+[[nodiscard]] auto crf_clock_source(DescriptorStorage const& storage, StreamSpecs const& listener) -> std::optional<uint16_t>
+{
+    auto const crf = crf_input(listener);
+    return crf ? find_input_stream_clock_source(storage, crf->primary) : std::nullopt;
 }
 
 /// Everything the entity is made of that the blob decides.
@@ -117,7 +180,9 @@ struct BridgePlan
     EntityIdentityDescriptorHandler handler;
     StreamSpecs talker;
     StreamSpecs listener;
+    AvbEntityAm824AafBridge::Routes routes;
     AvbEntityAm824AafBridge::Streams streams;
+    uint32_t sample_rate;
     uint16_t initial_clock_source;
     std::optional<uint16_t> crf_clock_source;
 };
@@ -129,17 +194,19 @@ struct BridgePlan
     if (!talker || !listener) {
         return failure(!talker ? talker.error() : listener.error());
     }
-    auto const streams = bridge_streams(*talker, *listener);
-    if (!streams) {
-        return failure(streams.error());
+    auto const routes = routes_of(*talker, *listener);
+    if (routes.empty()) {
+        return failure(std::errc::invalid_argument);
     }
     return BridgePlan{
         .handler = identity_handler(config, storage),
         .talker = *talker,
         .listener = *listener,
-        .streams = *streams,
+        .routes = routes,
+        .streams = first_streams(routes, *listener),
+        .sample_rate = audio_rate(*listener),
         .initial_clock_source = authored_clock_source(storage),
-        .crf_clock_source = streams->crf_in ? find_input_stream_clock_source(storage, *streams->crf_in) : std::nullopt};
+        .crf_clock_source = crf_clock_source(storage, *listener)};
 }
 
 }  // namespace
@@ -161,11 +228,20 @@ auto AvbEntityAm824AafBridge::create(AvbEntityAudioIOConfig config, std::pmr::me
         std::move(plan->handler),
         plan->talker,
         plan->listener,
+        plan->routes,
         plan->streams,
+        plan->sample_rate,
         plan->initial_clock_source,
         plan->crf_clock_source,
         memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource()));
 }
+
+AvbEntityAm824AafBridge::RouteLane::RouteLane(
+    Route const& of, uint32_t const samples_per_packet, std::pmr::memory_resource* const memory)
+    : route{of}  // Two packets may wait after a tick, at any rate.
+    , lane{BridgeLane::Config{.max_fill_frames = 2 * static_cast<size_t>(samples_per_packet)}}
+    , out((static_cast<size_t>(samples_per_packet) + 1) * CHANNELS, 0.0F, memory)
+{}
 
 AvbEntityAm824AafBridge::AvbEntityAm824AafBridge(
     CreateKey,
@@ -173,22 +249,25 @@ AvbEntityAm824AafBridge::AvbEntityAm824AafBridge(
     EntityIdentityDescriptorHandler handler,
     StreamSpecs talker_specs,
     StreamSpecs listener_specs,
+    Routes routes,
     Streams streams,
+    uint32_t const sample_rate,
     uint16_t const initial_clock_source,
     std::optional<uint16_t> const crf_clock_source_index,
     std::pmr::memory_resource* memory_resource)
     : config_{std::move(config)}
+    , routes_{routes}
     , streams_{streams}
+    , sample_rate_{sample_rate}
     , mem_resource_{memory_resource}
-    , aaf_out_((static_cast<size_t>(samples_per_packet_) + 1) * CHANNELS, 0.0F, mem_resource_)
-    , am824_out_((static_cast<size_t>(samples_per_packet_) + 1) * CHANNELS, 0.0F, mem_resource_)
+    , lanes_{memory_resource}
     , handler_{std::move(handler)}
     , kit_{
           config_,
           handler_,
           talker_specs,
           listener_specs,
-          SAMPLE_RATE,
+          sample_rate,
           initial_clock_source,
           crf_clock_source_index,
           media_clock_,
@@ -216,15 +295,32 @@ AvbEntityAm824AafBridge::~AvbEntityAm824AafBridge()
 
 void AvbEntityAm824AafBridge::connect_lanes()
 {
-    auto* const listener = kit_.listener();
-    listener->set_consume_timed(
-        streams_.am824_in, [this](uint8_t ch, std::span<float const> s, avtp::Nanoseconds pts, avtp::Nanoseconds) {
-            am824_to_aaf_.on_channel(ch, s, pts.count());
-        });
-    listener->set_consume_timed(
-        streams_.aaf_in, [this](uint8_t ch, std::span<float const> s, avtp::Nanoseconds pts, avtp::Nanoseconds) {
-            aaf_to_am824_.on_channel(ch, s, pts.count());
-        });
+    for (auto const& route : routes_) {
+        auto& lane = lanes_.emplace_back(route, samples_per_packet_, mem_resource_).lane;
+        kit_.listener()->set_consume_timed(
+            route.input, [&lane](uint8_t const ch, std::span<float const> const s, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
+                lane.on_channel(ch, s, pts.count());
+            });
+    }
+}
+
+auto AvbEntityAm824AafBridge::first_route(StreamKind const from) const noexcept -> size_t
+{
+    return static_cast<size_t>(std::ranges::distance(routes_.begin(), std::ranges::find(routes_, from, &Route::from)));
+}
+
+auto AvbEntityAm824AafBridge::lane(size_t const i) const noexcept -> BridgeLane const*
+{
+    return i < lanes_.size() ? &std::next(lanes_.begin(), static_cast<std::ptrdiff_t>(i))->lane : nullptr;
+}
+
+auto AvbEntityAm824AafBridge::out_frames(size_t const i) const noexcept -> std::span<float const>
+{
+    if (i >= lanes_.size()) {
+        return {};
+    }
+    auto const& out = std::next(lanes_.begin(), static_cast<std::ptrdiff_t>(i))->out;
+    return {out.data(), last_frames_ * CHANNELS};
 }
 
 auto AvbEntityAm824AafBridge::start(net::MessageReactor& reactor, TimePoint const now) -> Status
@@ -232,28 +328,33 @@ auto AvbEntityAm824AafBridge::start(net::MessageReactor& reactor, TimePoint cons
     // The media clock owns the presentation offset; assigned before the kit opens the TX slots
     // (its talker holds a reference to it).
     media_clock_ = ptpclient::MediaClockGenerator{ptpclient::MediaClockGenerator::Config{
-        .sample_rate_hz = static_cast<double>(SAMPLE_RATE), .presentation_offset_ns = effective_presentation_offset_ns(config_)}};
+        .sample_rate_hz = static_cast<double>(sample_rate_), .presentation_offset_ns = effective_presentation_offset_ns(config_)}};
     return kit_.start(reactor, now);
 }
 
 void AvbEntityAm824AafBridge::print_state() const
 {
     logging::console().status(
-        "State: supervisor={} gptp={} clock_source={} am824->aaf under={} over={} | aaf->am824 under={} over={}",
+        "State: supervisor={} gptp={} clock_source={}",
         logging::static_str(state_string()),
         logging::static_str(kit_.host().gptp_locked() ? "Locked" : "Unlocked"),
-        kit_.active_clock_source(),
-        am824_to_aaf_.underruns(),
-        am824_to_aaf_.overruns(),
-        aaf_to_am824_.underruns(),
-        aaf_to_am824_.overruns());
+        kit_.active_clock_source());
+    for (auto const& r : lanes_) {
+        logging::console().status(
+            "  {} input {} -> output {}: under={} over={}",
+            logging::static_str(r.route.from == StreamKind::am824 ? "am824" : "aaf"),
+            r.route.input,
+            r.route.output,
+            r.lane.underruns(),
+            r.lane.overruns());
+    }
     log_port_refusals(logging::console(), PORT_REFUSALS_IN_STATE, port_refusals());
 }
 
 void AvbEntityAm824AafBridge::process_audio(TimePoint const time, realtime::MonotonicRawClock::time_point const raw_now)
 {
     auto const base_now_ns = static_cast<uint64_t>(time.time_since_epoch().count());
-    uint64_t const packet_interval_ns = (static_cast<uint64_t>(samples_per_packet_) * 1'000'000'000ULL) / SAMPLE_RATE;
+    uint64_t const packet_interval_ns = (static_cast<uint64_t>(samples_per_packet_) * 1'000'000'000ULL) / sample_rate_;
     for (size_t p = 0; p < config_.packets_per_wake; ++p) {
         tick(base_now_ns + (static_cast<uint64_t>(p) * packet_interval_ns), raw_now);
     }
@@ -264,15 +365,16 @@ void AvbEntityAm824AafBridge::tick(uint64_t const wake_ns, realtime::MonotonicRa
     last_gptp_ns_.store(static_cast<int64_t>(wake_ns), std::memory_order_relaxed);
     last_media_rate_ = kit_.media_rate(1.0);
     auto const emit = media_clock_.advance(wake_ns, last_media_rate_, samples_per_packet_);
-    last_frames_ = std::min(static_cast<size_t>(emit.samples), aaf_out_.size() / CHANNELS);
+    last_frames_ = std::min<size_t>(emit.samples, samples_per_packet_ + 1U);  // a buffer holds no more
     pull_lanes(wake_ns);
     transmit(emit, last_frames_, raw_now);
 }
 
 void AvbEntityAm824AafBridge::pull_lanes(uint64_t const wake_ns)
 {
-    am824_to_aaf_.pull(aaf_out_, last_frames_, wake_ns);    // the AM824 input's audio, for the AAF output
-    aaf_to_am824_.pull(am824_out_, last_frames_, wake_ns);  // and the AAF input's, for the AM824 output
+    for (auto& r : lanes_) {
+        r.lane.pull(r.out, last_frames_, wake_ns);
+    }
 }
 
 void AvbEntityAm824AafBridge::transmit(
@@ -283,7 +385,7 @@ void AvbEntityAm824AafBridge::transmit(
     }
     for (auto const& spec : kit_.talker_specs()) {
         auto* const slot = kit_.talker().slot_for(spec.index);
-        auto const src = audio_for(spec.format.kind);
+        auto const src = audio_for(spec.index);
         if (slot != nullptr) {
             kit_.talker().transmit_if_due(
                 *slot,
@@ -296,16 +398,14 @@ void AvbEntityAm824AafBridge::transmit(
     kit_.talker().flush_tx();
 }
 
-auto AvbEntityAm824AafBridge::audio_for(StreamKind const kind) const noexcept -> std::span<float const>
+auto AvbEntityAm824AafBridge::audio_for(uint16_t const index) const noexcept -> std::span<float const>
 {
-    switch (kind) {
-        case StreamKind::am824:
-            return am824_out_;
-        case StreamKind::aaf:
-            return aaf_out_;
-        default:
-            return {};
+    for (auto const& r : lanes_) {
+        if (r.route.output == index || r.route.output_secondary == index) {
+            return r.out;
+        }
     }
+    return {};
 }
 
 }  // namespace statusbar::avb_entity

@@ -2559,4 +2559,29 @@ TEST(avb_entity_kit_am824_clock, a_consumer_kept_for_another_input_leaves_the_re
     EXPECT_EQ(kit->stream_recovery().estimate().samples, uint64_t{40});
 }
 
+// Two AM824 inputs, each with a clock source: each feeds a recovery of its own, and the media clock runs
+// at the rate of the one in force. am824_clock_source() names the first; the others are found by index.
+TEST(avb_entity_kit_am824_clock, each_am824_input_clock_source_is_followed)
+{
+    auto config = make_config(2, "classic");
+    config.descriptor_storage_blob =
+        load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_am824_to_aaf_48k.bin");
+    KitUnderTest kit{config, /*crf_clock_source=*/3};
+    EXPECT_TRUE(kit->am824_clock_source() == std::optional<uint16_t>{1});
+    EXPECT_TRUE(kit->is_am824_clock_source(1) && kit->is_am824_clock_source(2));
+    EXPECT_FALSE(kit->is_am824_clock_source(0) || kit->is_am824_clock_source(3));
+    EXPECT_TRUE(kit->stream_recovery(1) == &kit->stream_recovery());
+    EXPECT_TRUE(kit->stream_recovery(3) == nullptr);
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    double const slow = 1.0 - 20e-6;
+    double const fast = 1.0 + 20e-6;
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 2000, slow) && feed_am824_timestamps(kit, 1, 2000, fast));
+    EXPECT_EQ(set_clock_source(kit, 2), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(std::abs(kit->media_rate(1.0) - fast) < 1e-7);
+    EXPECT_EQ(set_clock_source(kit, 1), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(std::abs(kit->media_rate(1.0) - slow) < 1e-7);
+    EXPECT_EQ(set_clock_source(kit, 0), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(kit->media_rate(1.0) == 1.0);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_kit_test)

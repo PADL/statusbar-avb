@@ -45,6 +45,7 @@ stamped by the build so the blob's ENTITY descriptor matches the package version
 | `am824-aaf-bridge.json` | 3 in (AM824, AAF, CRF) + 3 out (AM824, AAF, CRF), 96 kHz; clock sources Local (default), the AM824 input and the CRF input | `AvbEntityAm824AafBridge` (`statusbar-avb-am824-aaf-bridge`): AM824 in to AAF out, AAF in to AM824 out |
 | `am824-aaf-bridge-mac.json` | the bridge model with a static AUDIO_MAP on the AM824 input port; the AAF input port's mappings stay dynamic; its own entity model ID, `70:b3:d5:ff:fe:ed:c0:05` | `AvbEntityAm824AafBridge`, for a Mac (below) |
 | `am824-aaf-bridge-redundant.json` | the bridge model on two AVB interfaces (Milan v1.3 Section 8): its AAF and CRF outputs and inputs each with a copy on AVB_INTERFACE 1, the two of a pair naming each other in redundant_streams, each mapping and clock source of one mirrored on the other; run with `interface_1`; entity model ID `70:b3:d5:ff:fe:ed:c0:06` | `AvbEntityAm824AafBridge`, sending each output's audio on both interfaces and taking each input's from whichever network has it |
+| `am824-to-aaf-48k.json` | 3 in (AM824, AM824, CRF) + 3 out (AAF, AAF, CRF), 48 kHz; clock sources Local, AM824 Input 1 (default), AM824 Input 2 and the CRF input; static AUDIO_MAPs on both AM824 input ports (below) | `AvbEntityAm824AafBridge` with `entity_am824_to_aaf_48k.bin`: AM824 Input 1 to AAF Output 1 and Input 2 to Output 2, sixteen channels, the `am824-to-aaf-48k` kind |
 | `crf-generator.json` | talker, 1 out (CRF); clock sources Local, gPTP, system time and IEEE 1588 PTP | none yet: a dedicated media clock reference (Milan v1.3 Table 7.3) |
 | `simple_stereo.json` | 2-ch stereo AM824 in + out | the `descriptor_storage_cross_check` fixture |
 
@@ -288,7 +289,8 @@ build time via `aemxml_tool.py json2bin` (`dual.json -> entity_audio.bin`,
 `tone-aaf-crf.json -> entity_tone_aaf_crf.bin`,
 `am824-aaf-bridge.json -> entity_am824_aaf_bridge.bin`,
 `am824-aaf-bridge-mac.json -> entity_am824_aaf_bridge_mac.bin`,
-`am824-aaf-bridge-redundant.json -> entity_am824_aaf_bridge_redundant.bin`). They are declarative, editable without
+`am824-aaf-bridge-redundant.json -> entity_am824_aaf_bridge_redundant.bin`,
+`am824-to-aaf-48k.json -> entity_am824_to_aaf_48k.bin`). They are declarative, editable without
 recompiling, and able to express arbitrary entities (Mixer/Matrix/Selector/Splitter
 descriptors included). Because the generator is host Python, cross builds need no
 build-host-runnable generator binary. The C++ `DescriptorStorage` *parser*
@@ -302,8 +304,9 @@ byte-equivalent at the descriptor level, then deleted.)
 
 Every model here keeps the Milan v1.3 descriptor rules that a model decides
 (section 5.3.3), and `verify_models.py` fails a model that breaks one. The
-one exception is the bridge's Mac-compatible variant, which breaks one rule
-on purpose (see "The Mac-compatible bridge model" below):
+exceptions are the bridge's Mac-compatible variant and the 48 kHz bridge,
+which break one rule on purpose, on their AM824 inputs alone (see "The
+Mac-compatible bridge model" below):
 
 | Rule | In the model |
 |---|---|
@@ -337,6 +340,10 @@ the one on input port maps, and to that one too for any port with a static
 mapping of a stream that is not AM824. To run it, uncomment the line in
 `/etc/statusbar-avb/am824-aaf-bridge.toml` that names
 `entity_am824_aaf_bridge_mac.bin`.
+
+`am824-to-aaf-48k.json` has static maps on both its AM824 input ports for the
+same reason. It has no AAF input, so it has no port a Milan controller would
+map, and no second variant without the maps.
 
 ### gPTP as a media clock source
 

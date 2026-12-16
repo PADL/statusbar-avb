@@ -40,7 +40,7 @@ The entities built on the kit:
 |---|---|---|
 | `AvbEntityAudioIO` | `statusbar-avb-audio-io` | AM824 and AAF in and out, a CRF output, a test tone when nothing feeds it |
 | `AvbEntityToneGenerator` | `statusbar-avb-tone-generator` | a talker of eight sine tones as AAF (and AM824), with CRF |
-| `AvbEntityAm824AafBridge` | `statusbar-avb-am824-aaf-bridge` | AM824 in to AAF out and AAF in to AM824 out, 96 kHz, eight channels (below) |
+| `AvbEntityAm824AafBridge` | `statusbar-avb-am824-aaf-bridge` | each AM824 input out on an AAF output and each AAF input out on an AM824 output, eight channels a stream, at the model's rate (below) |
 
 `AvbEntityAm824IO` and `AvbEntityStereoIO` are older entities that use
 `AvbEntityHost` directly. Each tool runs its entity through the shared main
@@ -568,11 +568,12 @@ its authored source.
 #### Frequency and phase from an AM824 stream
 
 A model may list an INPUT_STREAM clock source located at an AM824 stream
-input, as `dual.json` and `am824-aaf-bridge.json` do. The kit finds the
-first such source (`am824_clock_source()`, fixed at construction) and, at
-`start()`, binds that input's timestamps to a recovery of its own,
-`stream_recovery()`, unless the host bound a consumer there first (next
-section). While that source is in force `media_rate()` gives the rate
+input, as `dual.json` and `am824-aaf-bridge.json` do, or several, as
+`am824-to-aaf-48k.json` does. The kit finds them (`is_am824_clock_source()`,
+the first `am824_clock_source()`, fixed at construction) and, at `start()`,
+binds each one's input's timestamps to a recovery of its own
+(`stream_recovery(source)`, the first's `stream_recovery()`), unless the host
+bound a consumer there first (next section). While such a source is in force `media_rate()` gives the rate
 recovered from the stream, held on its samples' phase by a
 `CrfPhaseFollower`, as it does for a CRF input.
 
@@ -635,28 +636,40 @@ bool const kept = kit.listener()->set_media_timestamps(
 ### The AM824 <-> AAF bridge
 
 `AvbEntityAm824AafBridge` (`avb_entity_am824_aaf_bridge.hpp`, the tool
-`statusbar-avb-am824-aaf-bridge`) is a 96 kHz entity for a node between an
-AM824 device and Milan devices. The AM824 input's eight channels go out on
-the AAF output; the AAF input's channels (1, 2, 4, 6 or 8) go out on the
-AM824 output, the channels the AAF input does not carry silent; and the CRF
+`statusbar-avb-am824-aaf-bridge`) is an entity for a node between AM824
+devices and Milan devices. Each AM824 input's eight channels go out on an
+AAF output; each AAF input's channels (1, 2, 4, 6 or 8) go out on an AM824
+output, the channels the AAF input does not carry silent; and the CRF
 output carries the entity's media clock.
 
-`create()` takes a model with one AM824 and one AAF stream input and output
-each and at most one CRF input, its audio at 96 kHz and eight channels on
-each output (`examples/am824-aaf-bridge.json`, or `dual.json`'s layout),
-and refuses any other. The model's clock domain has three sources, picked
-with SET_CLOCK_SOURCE and saved by the kit:
+The model says which routes there are (`routes()`): the AM824 inputs and the
+AAF outputs are taken in the order of their stream indices, the first to the
+first, and so are the AAF inputs and the AM824 outputs. `create()` takes a
+model with as many outputs of the one format as inputs of the other, one to
+`MAX_ROUTES` (4) routes in all, at most one CRF input, every audio stream at
+one rate and eight channels on each output, and refuses any other. Two
+models ship:
 
-- the local clock, the default: the entity is the media clock master;
-- the AM824 input (`am824_clock_source()`): the media clock follows that
-  talker's;
+| Model | Routes | Rate |
+|---|---|---|
+| `examples/am824-aaf-bridge.json` (`dual.json`'s layout) | AM824 to AAF and AAF to AM824 | 96 kHz |
+| `examples/am824-to-aaf-48k.json` | AM824 Input 1 to AAF Output 1, AM824 Input 2 to AAF Output 2 | 48 kHz |
+
+The model's clock domain has these sources, picked with SET_CLOCK_SOURCE and
+saved by the kit:
+
+- the local clock: the entity is the media clock master. The default of the
+  96 kHz model;
+- an AM824 input (`is_am824_clock_source()`): the media clock follows that
+  talker's. AM824 Input 1 is the default of the 48 kHz model, which is there
+  to send on what an AM824 device plays;
 - the CRF input (`crf_clock_source_index()`): the media clock follows that
   CRF stream.
 
 The CRF output follows whichever is in force, so devices locked to it
 follow the entity's source in turn.
 
-Each direction is a `BridgeLane` (`avb_entity_bridge_lane.hpp`):
+Each route is a `BridgeLane` (`avb_entity_bridge_lane.hpp`):
 
 1. The listener hands each received packet one channel at a time
    (`set_consume_timed()`). The lane gathers the channels of a packet into
@@ -675,7 +688,7 @@ lane counts that rather than resample:
 | Counter | What it counts |
 |---|---|
 | `underruns()`, `underrun_frames()` | ticks that found fewer frames than they needed once the stream had begun to play out and while it still arrives, and the silent frames they were filled with |
-| `overruns()`, `overrun_frames()` | ticks after which more than `max_fill_frames` waited (two packets at 96 kHz by default), and the oldest frames dropped down to it |
+| `overruns()`, `overrun_frames()` | ticks after which more than `max_fill_frames` waited (the bridge sets two packets at the model's rate), and the oldest frames dropped down to it |
 | `blocks_dropped()` | blocks the pipe had no room for |
 
 Nothing is counted while no stream arrives (its last block more than 10 ms
@@ -684,13 +697,14 @@ is silence then. So the counters stay at zero when the bridge follows the
 talker it bridges, through the AM824 input's or a shared CRF clock source,
 and climb with the talker's frequency offset from the local clock when the
 local clock is in force.
+Two AM824 talkers must share one clock: the bridge follows one of them, and
+the other's lane slips by the difference.
 
 `process_audio()` runs on the media thread: for each packet of the wake it
 advances the media clock at `media_rate()`, pulls each lane's frames and
-sends the AM824 output from the AAF input, the AAF output from the AM824
-input and the CRF output from the clock. `last_media_rate()` and the lanes'
-counters show what it did; the tool's telemetry prints them as `[bridge]`
-lines. The stream inputs are drained by a SCHED_FIFO RX timer
+sends each output from its route's input and the CRF output from the clock.
+`last_media_rate()` and the lanes' counters (`lane()`) show what it did; the
+tool's telemetry prints them as `[lanes]` lines. The stream inputs are drained by a SCHED_FIFO RX timer
 (`stream_rx.rt_timer`, on by default): drained by the reactor, a packet was
 sometimes read after its presentation time and left its lane short.
 
@@ -698,7 +712,9 @@ The package ships the bridge's model as `entity_am824_aaf_bridge.bin`, a
 Mac-compatible variant as `entity_am824_aaf_bridge_mac.bin`
 (`examples/README.md`), and its configuration as
 `/etc/statusbar-avb/am824-aaf-bridge.toml`; `statusbar-avb-entity set
-am824-aaf-bridge` runs it as the node's entity ([`TOOLS.md`](TOOLS.md)).
+am824-aaf-bridge` runs it as the node's entity ([`TOOLS.md`](TOOLS.md)). The
+48 kHz model is `entity_am824_to_aaf_48k.bin`, its configuration
+`am824-to-aaf-48k.toml` and its kind `am824-to-aaf-48k`.
 
 ### Streams carried beside the stream port
 

@@ -3,10 +3,10 @@
 
 // AVB Entity AM824 <-> AAF Bridge Tool
 //
-// Runs AvbEntityAm824AafBridge: the AM824 input's eight channels out on the AAF output, the AAF
-// input's (1, 2, 4, 6 or 8) out on the AM824 output, 96 kHz, and a CRF output carrying the media
-// clock. The media clock follows the clock source a controller picks: the local clock (the
-// default), the AM824 input or the CRF input.
+// Runs AvbEntityAm824AafBridge: each AM824 input's eight channels out on an AAF output, each AAF
+// input's (1, 2, 4, 6 or 8) out on an AM824 output, and a CRF output carrying the media clock. The
+// entity model says how many of each there are and at which rate. The media clock follows the clock
+// source a controller picks: the local clock, an AM824 input or the CRF input.
 //
 // Usage: statusbar-avb-am824-aaf-bridge --interface=eth0
 //   (the default model is the package's entity_am824_aaf_bridge.bin, built from
@@ -90,15 +90,17 @@ void print_usage(char const* program_name, args::ArgumentSpecs const& specs)
 {
     static constexpr std::array<std::string_view, 2> examples{
         "--interface=eth0",
-        "--interface=eth0 --descriptor-storage=entity_am824_aaf_bridge.bin",
+        "--interface=eth0 --descriptor-storage=entity_am824_to_aaf_48k.bin",
     };
     config::default_print_usage(
         program_name,
         specs,
-        "AVB Entity AM824 <-> AAF Bridge (96 kHz)\n"
-        "Sends an AM824 input's eight channels out as AAF and an AAF input's out as AM824, with a CRF output\n"
-        "carrying the media clock. The media clock follows the clock source picked with SET_CLOCK_SOURCE:\n"
-        "the local clock (default), the AM824 input or the CRF input.",
+        "AVB Entity AM824 <-> AAF Bridge\n"
+        "Sends each AM824 input's eight channels out as AAF and each AAF input's out as AM824, with a CRF\n"
+        "output carrying the media clock. The entity model says how many there are and at which rate: the\n"
+        "default one each way at 96 kHz, entity_am824_to_aaf_48k.bin two AM824 inputs to AAF at 48 kHz.\n"
+        "The media clock follows the clock source picked with SET_CLOCK_SOURCE: the local clock, an AM824\n"
+        "input or the CRF input.",
         examples);
     std::print(stderr, "\nPress Ctrl-C to stop.\n");
 }
@@ -119,14 +121,16 @@ void print_identity(Config const& config, avb_entity::AvbEntityAudioIOConfig con
 void print_entity_config(Config const& config, Entity& entity)
 {
     print_identity(config, entity.config());
-    auto const& s = entity.streams();
-    std::print("AM824 input {} -> AAF output {}; AAF input {} -> AM824 output {}\n", s.am824_in, s.aaf_out, s.aaf_in, s.am824_out);
+    for (auto const& route : entity.routes()) {
+        bool const am824 = route.from == avb_entity::StreamKind::am824;
+        std::print("{} input {} -> {} output {}\n", am824 ? "AM824" : "AAF", route.input, am824 ? "AAF" : "AM824", route.output);
+    }
     std::print(
-        "Clock source:     {} in force (AM824 input's: {}, CRF input's: {})\n",
+        "Clock source:     {} in force (first AM824 input's: {}, CRF input's: {})\n",
         entity.kit().active_clock_source(),
         entity.kit().am824_clock_source().value_or(0xFFFF),
         entity.kit().crf_clock_source_index().value_or(0xFFFF));
-    std::print("Sample Rate:      {} Hz, {} channels each way\n", Entity::SAMPLE_RATE, Entity::CHANNELS);
+    std::print("Sample Rate:      {} Hz, {} channels a stream\n", entity.sample_rate(), Entity::CHANNELS);
 }
 
 /// A configuration with the tool's default entity model, when the build names one.
@@ -287,13 +291,22 @@ void start_timers(
 /// The lanes' slips and the RX timer's frames, once per verbose telemetry tick.
 void print_telemetry(Entity const& entity, RxTimerStats const& stats)
 {
+    std::print(stderr, "[lanes]");
+    for (size_t i = 0; i < entity.routes().size(); ++i) {
+        auto const& route = entity.routes()[i];
+        auto const* const lane = entity.lane(i);
+        std::print(
+            stderr,
+            " {} {}->{} under={} over={} |",
+            route.from == avb_entity::StreamKind::am824 ? "am824->aaf" : "aaf->am824",
+            route.input,
+            route.output,
+            lane->underruns(),
+            lane->overruns());
+    }
     std::print(
         stderr,
-        "[lanes] am824->aaf under={} over={} | aaf->am824 under={} over={} | rx-timer frames={} errors={} | media r={:.9f}\n",
-        entity.am824_to_aaf().underruns(),
-        entity.am824_to_aaf().overruns(),
-        entity.aaf_to_am824().underruns(),
-        entity.aaf_to_am824().overruns(),
+        " rx-timer frames={} errors={} | media r={:.9f}\n",
         stats.frames.load(),
         stats.errors.load(),
         entity.last_media_rate());

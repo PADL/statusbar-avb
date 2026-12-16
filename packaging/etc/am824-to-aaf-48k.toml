@@ -1,0 +1,59 @@
+# /etc/statusbar-avb/am824-to-aaf-48k.toml
+#
+# Configuration for the 48 kHz bridge from AM824 to AAF, the
+# `am824-to-aaf-48k` kind of `statusbar-avb-entity`: select it with
+#
+#     sudo statusbar-avb-entity set am824-to-aaf-48k
+#
+# It has two AM824 inputs of eight channels and two AAF outputs of eight, at
+# 48 kHz: what comes in on AM824 Input 1 goes out on AAF Output 1, and AM824
+# Input 2 on AAF Output 2. It sends nothing back the other way. It has a CRF
+# input and a CRF output; the CRF output carries its media clock.
+#
+# A controller picks the media clock with SET_CLOCK_SOURCE, and the choice is
+# saved:
+#   - AM824 Input 1, as delivered, or AM824 Input 2: the clock of the device
+#     that sends that stream. The AAF listeners then take their clock from this
+#     entity's CRF output or from its AAF streams.
+#   - CRF Input: the clock of another device's CRF stream. The AM824 talkers
+#     must run from that same clock.
+#   - Local: this host's own clock.
+# The audio is not resampled. A stream on another clock than the one picked
+# slips every so often: samples are dropped, or silence fills in for them. So
+# both AM824 talkers must run from one clock.
+#
+# Every option below maps 1:1 to a `statusbar-avb-am824-aaf-bridge`
+# command-line flag: the CLI and this file share one config system. Run
+# `statusbar-avb-am824-aaf-bridge --help` for the full list.
+
+# Network interface the entity binds to.
+interface = "eth0"
+
+# The entity model: examples/am824-to-aaf-48k.json as the package compiled it.
+descriptor-storage = "/usr/local/share/statusbar-avb/entity_am824_to_aaf_48k.bin"
+
+# A Milan device: it answers GET_MILAN_INFO and the other Milan commands.
+[entity]
+milan = true
+
+# A controller that will not use an entity it cannot acquire is refused by a
+# Milan device: Milan v1.3 5.4.2.1 has ACQUIRE_ENTITY never answered SUCCESS.
+# The profile below is the Milan one with that answer changed: every
+# controller's ACQUIRE_ENTITY is answered SUCCESS, a second controller's at
+# once, and the acquisition keeps no controller out. The entity is then not a
+# compliant Milan device in that one answer. For one that refuses as the
+# specification has it, remove the two lines or name "milan13".
+[atdecc]
+profile = "milan13-shared-acquire"
+
+# The LED that shows the IDENTIFY control: while a controller has it on, the LED
+# blinks, and when it is off again the LED goes back to what it did (Milan v1.3
+# 5.3.12). A directory of the kernel's LED class; this one is the Raspberry Pi
+# 5's green ACT LED, which shows SD card activity otherwise. On a host with no
+# such LED the entity says so in its log and carries on. led = "" for none.
+[identify]
+led = "/sys/class/leds/ACT"
+
+[gate]
+# Send a stream only while a listener is connected to it.
+talker_on_listener = true

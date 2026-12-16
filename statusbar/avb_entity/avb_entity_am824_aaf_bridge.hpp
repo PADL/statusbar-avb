@@ -4,25 +4,31 @@
 // SPDX-License-Identifier: MIT
 
 /// @file avb_entity_am824_aaf_bridge.hpp
-/// @brief AvbEntityAm824AafBridge — an entity that sends an AM824 input's audio out as AAF and an
-/// AAF input's audio out as AM824, 96 kHz, eight channels each way, with a CRF output that carries
-/// its media clock.
+/// @brief AvbEntityAm824AafBridge — an entity that sends each AM824 input's audio out on an AAF
+/// output and each AAF input's out on an AM824 output, eight channels a stream, with a CRF output
+/// that carries its media clock.
 ///
-/// The model (examples/am824-aaf-bridge.json, dual.json's shape) has three stream inputs (AM824,
-/// AAF, CRF) and three outputs (AM824, AAF, CRF), and a clock domain with three sources:
-///   - the local clock, the default: the entity is the media clock master;
-///   - the AM824 input: the media clock follows that talker's (AvbEntityKit::am824_clock_source());
+/// The model says which routes there are. The AM824 inputs and the AAF outputs are taken in the
+/// order of their stream indices, the first to the first; so are the AAF inputs and the AM824
+/// outputs. A model has as many outputs of the one format as inputs of the other, one at least:
+///   - examples/am824-aaf-bridge.json (dual.json's streams), 96 kHz: an input and an output of each;
+///   - examples/am824-to-aaf-48k.json, 48 kHz: two AM824 inputs to two AAF outputs, sixteen channels,
+///     and no way back.
+/// Its clock domain has the sources:
+///   - the local clock: the entity is the media clock master;
+///   - an AM824 input: the media clock follows that talker's (AvbEntityKit::is_am824_clock_source());
 ///   - the CRF input: the media clock follows that CRF stream (AvbEntityKit::crf_clock_source_index()).
 /// A controller picks one with SET_CLOCK_SOURCE; the kit saves it. The CRF output follows whichever
 /// is in force, so the devices locked to it follow the entity's source in turn.
 ///
-/// Each direction is a BridgeLane: the listener's samples of each packet gathered, queued at their
+/// Each route is a BridgeLane: the listener's samples of each packet gathered, queued at their
 /// presentation time, and handed to the talker a media tick at a time. An AAF input of fewer than
 /// eight channels fills the first of the AM824 output's; the others are silent. An input on another
-/// media clock than the entity's fills or drains its lane, and the lane counts those slips.
+/// media clock than the entity's fills or drains its lane, and the lane counts those slips: two AM824
+/// talkers on two clocks cannot both be followed.
 ///
 /// The control plane, the stream paths, the clock sources and their saving are AvbEntityKit's; this
-/// class is the model check, the two lanes and process_audio().
+/// class is the model check, the lanes and process_audio().
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_bridge_lane.hpp"
@@ -33,11 +39,14 @@
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -52,25 +61,40 @@ class AvbEntityAm824AafBridge
   public:
     using TimePoint = sm::TimePoint;
 
-    /// The rate every audio stream of the model runs at.
-    static constexpr uint32_t SAMPLE_RATE = 96'000;
     static constexpr uint32_t CLASS_A_PACKETS_PER_SEC = 8000;
     /// The channels of each output, and the most an input carries.
     static constexpr size_t CHANNELS = BridgeLane::CHANNELS;
 
-    /// The stream indices of a model the bridge can run, by kind. An output may have a redundant
-    /// copy on the other AVB interface (Milan v1.3 8.2): the secondary of its pair, which sends the
-    /// same audio.
+    /// The most routes a model may have.
+    static constexpr size_t MAX_ROUTES = 4;
+    /// Streams' index of a stream the model does not have.
+    static constexpr uint16_t NO_STREAM = 0xFFFF;
+
+    /// One input's way to the output that sends its audio in the other format, by stream index. Each
+    /// may have a redundant copy on the other AVB interface (Milan v1.3 8.2), the secondary of its
+    /// pair: an output's sends the same audio, an input's AVTPDUs are rendered through the primary's
+    /// (ListenerStreams::link_pair).
+    struct Route
+    {
+        StreamKind from;  ///< am824 (to an AAF output) or aaf (to an AM824 output)
+        uint16_t input;
+        uint16_t output;
+        std::optional<uint16_t> input_secondary{};
+        std::optional<uint16_t> output_secondary{};
+    };
+    using Routes = sg14::inplace_vector<Route, MAX_ROUTES>;
+
+    /// The stream indices of the first route from each format, NO_STREAM where the model has none,
+    /// and the CRF input. routes() has them all.
     struct Streams
     {
-        uint16_t am824_in;
-        uint16_t aaf_in;
-        std::optional<uint16_t> crf_in;
-        uint16_t am824_out;
-        uint16_t aaf_out;
+        uint16_t am824_in{NO_STREAM};
+        uint16_t aaf_in{NO_STREAM};
+        std::optional<uint16_t> crf_in{};
+        uint16_t am824_out{NO_STREAM};
+        uint16_t aaf_out{NO_STREAM};
         std::optional<uint16_t> am824_out_secondary{};
         std::optional<uint16_t> aaf_out_secondary{};
-        /// An input's secondary: its AVTPDUs are rendered through the primary's (ListenerStreams::link_pair).
         std::optional<uint16_t> am824_in_secondary{};
         std::optional<uint16_t> aaf_in_secondary{};
         /// The CRF input's secondary: its timestamps feed the primary's recovery, its clock source
@@ -78,12 +102,13 @@ class AvbEntityAm824AafBridge
         std::optional<uint16_t> crf_in_secondary{};
     };
 
-    /// An entity of the model in @p config's descriptor blob. Fails for a blob that does not parse
-    /// and for a model that lacks an AM824 or an AAF stream input or output, has another audio
-    /// stream, or runs its audio at another rate than SAMPLE_RATE or its outputs with other than
-    /// CHANNELS channels. A stream of each kind, input or output, may be a redundant pair instead of
-    /// one stream (the two naming each other, IEEE 1722.1-2021 Table 7-8); its primary is the one on
-    /// AVB_INTERFACE 0.
+    /// An entity of the model in @p config's descriptor blob. Fails for a blob that does not parse,
+    /// for a model whose AAF outputs are not as many as its AM824 inputs or whose AM824 outputs are
+    /// not as many as its AAF inputs, that has no audio input or more than MAX_ROUTES, or whose audio
+    /// streams do not all run at one rate a lane can carry (a whole number of samples a packet,
+    /// BridgeLane::MAX_BLOCK_FRAMES at most), its outputs with CHANNELS channels. A stream, input or
+    /// output, may be a redundant pair instead (the two naming each other, IEEE 1722.1-2021 Table
+    /// 7-8), counted as one; its primary is the one on AVB_INTERFACE 0.
     [[nodiscard]] static auto create(AvbEntityAudioIOConfig config, std::pmr::memory_resource* memory_resource = nullptr)
         -> StatusValue<std::unique_ptr<AvbEntityAm824AafBridge>>;
 
@@ -105,7 +130,9 @@ class AvbEntityAm824AafBridge
         EntityIdentityDescriptorHandler handler,
         StreamSpecs talker_specs,
         StreamSpecs listener_specs,
+        Routes routes,
         Streams streams,
+        uint32_t sample_rate,
         uint16_t initial_clock_source,
         std::optional<uint16_t> crf_clock_source_index,
         std::pmr::memory_resource* memory_resource);
@@ -161,7 +188,7 @@ class AvbEntityAm824AafBridge
 
     /// The media tick (SCHED_FIFO media thread): for each packet of the wake, the media clock
     /// advanced at the rate of the clock source in force, each lane's frames pulled, and each
-    /// output sent: AM824 from the AAF input, AAF from the AM824 input, CRF from the clock.
+    /// output sent: the audio from its route's input, CRF from the clock.
     auto process_audio(TimePoint time, realtime::MonotonicRawClock::time_point raw_now) -> void;
 
     /// The stream inputs drained by the tool's SCHED_FIFO RX timer (config.stream_rx_rt_timer), told
@@ -174,18 +201,24 @@ class AvbEntityAm824AafBridge
     void rx_to_reactor(net::MessageReactor& reactor) { kit_.rx_to_reactor(reactor); }
 
     [[nodiscard]] auto streams() const noexcept -> Streams const& { return streams_; }
-    /// The AM824 input's way to the AAF output, and the AAF input's to the AM824 output, with their
-    /// slip counters. Any thread.
-    [[nodiscard]] auto am824_to_aaf() const noexcept -> BridgeLane const& { return am824_to_aaf_; }
-    [[nodiscard]] auto aaf_to_am824() const noexcept -> BridgeLane const& { return aaf_to_am824_; }
-    /// The frames handed to the AAF and the AM824 output at the last tick, interleaved. Media thread.
+    /// Every route of the model, those from its AM824 inputs first.
+    [[nodiscard]] auto routes() const noexcept -> Routes const& { return routes_; }
+    /// The rate every audio stream of the model runs at.
+    [[nodiscard]] auto sample_rate() const noexcept -> uint32_t { return sample_rate_; }
+    /// The lane of route @p i of routes(), with its slip counters; nullptr past the last. Any thread.
+    [[nodiscard]] auto lane(size_t i) const noexcept -> BridgeLane const*;
+    /// The frames handed to route @p i's output at the last tick, interleaved; none past the last
+    /// route. Media thread.
+    [[nodiscard]] auto out_frames(size_t i) const noexcept -> std::span<float const>;
+    /// The frames handed to the first AAF and to the first AM824 output at the last tick, interleaved.
+    /// Media thread.
     [[nodiscard]] auto aaf_out_frames() const noexcept -> std::span<float const>
     {
-        return {aaf_out_.data(), last_frames_ * CHANNELS};
+        return out_frames(first_route(StreamKind::am824));
     }
     [[nodiscard]] auto am824_out_frames() const noexcept -> std::span<float const>
     {
-        return {am824_out_.data(), last_frames_ * CHANNELS};
+        return out_frames(first_route(StreamKind::aaf));
     }
 
     /// The rate the last tick ran the media clock at (AvbEntityKit::media_rate()): 1.0 under the
@@ -212,22 +245,32 @@ class AvbEntityAm824AafBridge
     void pull_lanes(uint64_t wake_ns);
     /// Each output of the tick @p tick of @p frames frames sent, if its gate is open.
     void transmit(ptpclient::MediaClockGenerator::Emit const& tick, size_t frames, realtime::MonotonicRawClock::time_point raw_now);
-    /// The audio a stream output of @p kind sends this tick: the AM824 output's or the AAF output's,
-    /// the secondary of a pair the same as its primary; none for any other kind.
-    [[nodiscard]] auto audio_for(StreamKind kind) const noexcept -> std::span<float const>;
-    /// The listener's channels of the two audio inputs to their lanes. Constructor.
+    /// The audio stream output @p index sends this tick: its route's, the secondary of a pair the same
+    /// as its primary; none for an output of no route (CRF).
+    [[nodiscard]] auto audio_for(uint16_t index) const noexcept -> std::span<float const>;
+    /// The listener's channels of each route's input to its lane. Constructor.
     void connect_lanes();
+    /// The index in routes() of the first route from a @p from input; their number when there is none.
+    [[nodiscard]] auto first_route(StreamKind from) const noexcept -> size_t;
+
+    /// A route's lane, and the interleaved frames of a tick for its output.
+    struct RouteLane
+    {
+        RouteLane(Route const& of, uint32_t samples_per_packet, std::pmr::memory_resource* memory);
+        Route route;
+        BridgeLane lane;
+        std::pmr::vector<float> out;  ///< a packet and one more (gPTP pacing)
+    };
 
     AvbEntityAudioIOConfig config_;
+    Routes routes_;
     Streams streams_;
-    uint32_t samples_per_packet_{SAMPLE_RATE / CLASS_A_PACKETS_PER_SEC};
+    uint32_t sample_rate_;
+    uint32_t samples_per_packet_{sample_rate_ / CLASS_A_PACKETS_PER_SEC};
     std::pmr::memory_resource* mem_resource_;
 
-    BridgeLane am824_to_aaf_{};
-    BridgeLane aaf_to_am824_{};
-    /// The interleaved frames of a tick for each output: a packet and one more (gPTP pacing).
-    std::pmr::vector<float> aaf_out_;
-    std::pmr::vector<float> am824_out_;
+    /// One per route, in routes()'s order: made in the constructor, its members not moved after.
+    std::pmr::list<RouteLane> lanes_;
     size_t last_frames_{0};
     double last_media_rate_{1.0};
 

@@ -497,7 +497,7 @@ def capability_faults(entity) -> list[str]:
 
 # The Mac-compatible models: static maps on their AM824 Stream Port Inputs (see
 # _input_mapping_faults); every other Milan rule holds for them.
-STATIC_AM824_INPUT_MODELS = {"am824-aaf-bridge-mac"}
+STATIC_AM824_INPUT_MODELS = {"am824-aaf-bridge-mac", "am824-to-aaf-48k"}
 
 # The models with a Stream Input for a controller that reads static maps only,
 # and which input it is: that input's port has an AUDIO_MAP (5.3.3.7 has none)

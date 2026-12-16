@@ -232,6 +232,7 @@ to `<datadir>/statusbar-avb/`:
 | `entity_tone_aaf_crf.bin` | `examples/tone-aaf-crf.json` |
 | `entity_am824_aaf_bridge.bin` | `examples/am824-aaf-bridge.json` |
 | `entity_am824_aaf_bridge_mac.bin` | `examples/am824-aaf-bridge-mac.json` |
+| `entity_am824_to_aaf_48k.bin` | `examples/am824-to-aaf-48k.json` |
 
 The same file also compiles every model in `examples/` to
 `<build>/statusbar/tools/aem/<model>.aem` (target

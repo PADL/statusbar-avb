@@ -216,6 +216,21 @@ install(
   DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
   COMPONENT runtime)
 
+# The 48 kHz bridge from AM824 to AAF: two AM824 inputs, each out on an AAF
+# output, with CRF in and out. Its AM824 input ports have static AUDIO_MAPs, as
+# the Mac-compatible bridge's has. am824-to-aaf-48k.toml names it.
+# entity_am824_to_aaf_48k.bin.
+set(STATUSBAR_AVB_AM824_TO_AAF_48K_BLOB
+    "${CMAKE_CURRENT_BINARY_DIR}/entity_am824_to_aaf_48k.bin")
+_statusbar_avb_entity_blob("${STATUSBAR_AVB_AM824_TO_AAF_48K_BLOB}"
+                           "am824-to-aaf-48k" "entity_am824_to_aaf_48k.bin")
+add_custom_target(statusbar_avb_am824_to_aaf_48k_blob ALL
+                  DEPENDS "${STATUSBAR_AVB_AM824_TO_AAF_48K_BLOB}")
+install(
+  FILES "${STATUSBAR_AVB_AM824_TO_AAF_48K_BLOB}"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/statusbar-avb"
+  COMPONENT runtime)
+
 # --- AEM model JSON -> blob build-proof + validation tests ---
 # Compile every declarative model to a build-tree blob (build-time proof the
 # json2bin pipeline runs for all shapes, including the ones with no runtime
@@ -230,6 +245,7 @@ foreach(
   am824-aaf-bridge
   am824-aaf-bridge-mac
   am824-aaf-bridge-redundant
+  am824-to-aaf-48k
   audio-aaf
   audio-tones-aaf
   audio-tones-aaf-48k
