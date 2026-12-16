@@ -107,7 +107,8 @@ AvbEntityKit::AvbEntityKit(
           last_gptp_ns,
           memory_resource)}
     , crf_recovery_{CrfClockRecovery::Config{.event_rate_hz = sample_rate}}
-    , stream_recovery_{CrfClockRecovery::Config{.event_rate_hz = sample_rate}}
+    , first_am824_clock_{sample_rate}
+    , further_am824_clocks_{memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource()}
     , media_clock_{media_clock}
     , media_gptp_ns_{last_gptp_ns}
     , admitted_{admitted_talker_streams(RawTimePoint{})}  // a new gate has no stamp: any instant will do
@@ -319,7 +320,7 @@ void AvbEntityKit::adopt_clock_sources(uint16_t const initial_clock_source, std:
     auto const crf_input = crf_clock_source_input();
     auto const peer = crf_input ? redundant_peer_of(DESCRIPTOR_STREAM_INPUT, *crf_input) : std::nullopt;
     crf_pair_clock_source_ = peer ? find_input_stream_clock_source(storage_handler_.storage(), *peer) : std::nullopt;
-    am824_clock_source_ = find_am824_clock_source();
+    adopt_am824_clock_sources();
 }
 
 void AvbEntityKit::install_hooks()
@@ -2009,8 +2010,11 @@ auto AvbEntityKit::retime_streams(uint32_t const rate, RetimedFormats const& ret
 
 void AvbEntityKit::follow_unit_rate(uint32_t const rate)
 {
-    crf_recovery_.set_event_rate(rate);     // a CRF stream followed is counted in events of the new rate
-    stream_recovery_.set_event_rate(rate);  // and an AM824 stream's samples are at the new rate
+    crf_recovery_.set_event_rate(rate);                // a CRF stream followed is counted in events of the new rate
+    first_am824_clock_.recovery.set_event_rate(rate);  // and an AM824 stream's samples are at the new rate
+    for (auto& clock : further_am824_clocks_) {
+        clock.recovery.set_event_rate(rate);
+    }
     // Milan v1.3 5.3.5.1: "The current sampling rate shall be saved in a non-volatile memory".
     save_sampling_rate(rate);
 }
@@ -2766,13 +2770,14 @@ void AvbEntityKit::bind_crf_recovery(StreamSpec const& spec)
 void AvbEntityKit::bind_stream_recovery(StreamSpec const& spec)
 {
     auto const* slot = listener_->slot_for(spec.index);
-    if (slot != nullptr && !slot->on_media_timestamp && am824_clock_source_ && am824_clock_source_->input == spec.index) {
-        (void)listener_->set_media_timestamps(spec.index, stream_recovery_.make_counted_consumer());
-        (void)listener_->set_timestamp_hold(spec.index, stream_recovery_.make_hold());  // free-wheel on tu
+    auto* const clock = am824_clock_at(spec.index);
+    if (slot != nullptr && !slot->on_media_timestamp && clock != nullptr) {
+        (void)listener_->set_media_timestamps(spec.index, clock->recovery.make_counted_consumer());
+        (void)listener_->set_timestamp_hold(spec.index, clock->recovery.make_hold());  // free-wheel on tu
     }
 }
 
-auto AvbEntityKit::find_am824_clock_source() const -> std::optional<Am824ClockSource>
+void AvbEntityKit::adopt_am824_clock_sources()
 {
     auto const is_am824 = [this](uint16_t const input) {
         return std::ranges::any_of(listener_specs_, [input](StreamSpec const& spec) {
@@ -2783,11 +2788,36 @@ auto AvbEntityKit::find_am824_clock_source() const -> std::optional<Am824ClockSo
         auto const input = clock_source_kinds_[source] == ClockSourceKind::InputStream
             ? located_stream_input(storage_handler_.storage(), source)
             : std::nullopt;
-        if (input.has_value() && is_am824(*input)) {
-            return Am824ClockSource{.source = source, .input = *input};
+        if (!input.has_value() || !is_am824(*input)) {
+            continue;
+        }
+        Am824ClockSource const at{.source = source, .input = *input};
+        if (!first_am824_clock_.located) {
+            first_am824_clock_.located = at;
+        } else {
+            further_am824_clocks_.emplace_back(sample_rate_, at);
         }
     }
-    return std::nullopt;
+}
+
+auto AvbEntityKit::am824_clock_input(uint16_t const source) const noexcept -> std::optional<uint16_t>
+{
+    auto const is_it = [source](Am824Clock const& clock) { return clock.located && clock.located->source == source; };
+    if (is_it(first_am824_clock_)) {
+        return first_am824_clock_.located->input;
+    }
+    auto const further = std::ranges::find_if(further_am824_clocks_, is_it);
+    return further != further_am824_clocks_.end() ? std::optional{further->located->input} : std::nullopt;
+}
+
+auto AvbEntityKit::am824_clock_at(uint16_t const input) noexcept -> Am824Clock*
+{
+    auto const is_at = [input](Am824Clock const& clock) { return clock.located && clock.located->input == input; };
+    if (is_at(first_am824_clock_)) {
+        return &first_am824_clock_;
+    }
+    auto const further = std::ranges::find_if(further_am824_clocks_, is_at);
+    return further != further_am824_clocks_.end() ? &*further : nullptr;
 }
 
 auto AvbEntityKit::crf_clock_source_input() const -> std::optional<uint16_t>
@@ -2990,13 +3020,12 @@ auto AvbEntityKit::followed_input() const -> std::optional<uint16_t>
     if (is_crf_clock_source(active)) {
         return crf_recovery_input();
     }
-    return am824_clock_source_ && active == am824_clock_source_->source ? std::optional{am824_clock_source_->input} : std::nullopt;
+    return am824_clock_input(active);
 }
 
 auto AvbEntityKit::media_clock_locked() const -> bool
 {
-    bool const input_in_force =
-        is_crf_clock_source(active_clock_source()) || (am824_clock_source_ && active_clock_source() == am824_clock_source_->source);
+    bool const input_in_force = is_crf_clock_source(active_clock_source()) || is_am824_clock_source(active_clock_source());
     if (input_in_force) {
         // Of a redundant pair, either stream locked holds the clock (Milan v1.3 8.3.2.1.3).
         auto const input = followed_input();
@@ -3479,7 +3508,7 @@ void AvbEntityKit::map_tables(nanoavb::MemoryMap& map, std::string_view const at
     map.member(
         at,
         "CRF recovery",
-        sizeof(crf_recovery_) + sizeof(stream_recovery_) + sizeof(crf_phase_) + sizeof(stream_phase_),
+        sizeof(crf_recovery_) + sizeof(crf_phase_) + sizeof(first_am824_clock_) + sizeof(further_am824_clocks_),
         MemoryKind::fixed);
     map.member(at, "host sensors", sizeof(host_sensors_), MemoryKind::fixed);
     map.member(at, "counters", sizeof(interface_counters_) + sizeof(domain_counters_), MemoryKind::fixed);
