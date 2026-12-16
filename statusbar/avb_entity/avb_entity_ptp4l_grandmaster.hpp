@@ -19,6 +19,10 @@
 
 namespace statusbar::avb_entity {
 
+/// ptp4l's link and instance are the gPTP facts any source tells (avb_entity_gptp_facts.hpp).
+using Ptp4lLink = GptpLink;
+using Ptp4lInstance = GptpInstance;
+
 /// Whether @p state names a grandmaster in force: ptp4l's clock follows another clock, or it is the grandmaster itself
 /// with a port in MASTER; none while ptp4l is unreachable. The grandmaster is clock-wide (parentDS): a followed port
 /// (PtpManagementConfig::port_interface) has it in any state but INITIALIZING, FAULTY or DISABLED, LISTENING included.

@@ -40,6 +40,18 @@ void describe(nanoavb::FollowedGrandmaster& followed, ptpclient::ParentDataSet c
     return path;
 }
 
+/// ptp4l's message intervals as the gPTP facts carry them.
+[[nodiscard]] auto gptp_intervals(std::optional<ptpclient::PortIntervals> const& port) noexcept -> std::optional<GptpPortIntervals>
+{
+    if (!port.has_value()) {
+        return std::nullopt;
+    }
+    return GptpPortIntervals{
+        .log_sync_interval = port->log_sync_interval,
+        .log_announce_interval = port->log_announce_interval,
+        .log_min_pdelay_req_interval = port->log_min_pdelay_req_interval};
+}
+
 /// @p grandmaster then @p clock, ptp4l's own, when that is known and another.
 [[nodiscard]] auto grandmaster_then_clock(ieee::Eui64 const& grandmaster, gptp::ClockIdentity const& clock) -> nanoavb::AsPath
 {

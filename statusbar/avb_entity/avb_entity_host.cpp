@@ -69,8 +69,8 @@ auto avb_info_changed(NotifiedAvbInfo const& before_notified, NotifiedAvbInfo co
     auto const& before = before_notified.info;
     auto const& now = now_notified.info;
     bool const delay_moved = link_change_is_notified(
-        Ptp4lLink{.propagation_delay_ns = before_notified.propagation_delay_ns},
-        Ptp4lLink{.propagation_delay_ns = now_notified.propagation_delay_ns});
+        GptpLink{.propagation_delay_ns = before_notified.propagation_delay_ns},
+        GptpLink{.propagation_delay_ns = now_notified.propagation_delay_ns});
     return now.gptp_grandmaster_id != before.gptp_grandmaster_id || delay_moved ||
         now.gptp_domain_number != before.gptp_domain_number || (now.flags & AS_CAPABLE) != (before.flags & AS_CAPABLE) ||
         class_a_mapping(now) != class_a_mapping(before);
@@ -107,7 +107,7 @@ AvbEntityHost::~AvbEntityHost()
     if (mirror_ != nullptr) {
         mirror_->mirror().set_on_update({});
     }
-    detach_ptp4l();
+    detach_gptp_source();
     for (size_t i = 0; i < gptp_state_sources_.size(); ++i) {
         detach_gptp_state_source(static_cast<uint16_t>(i));  // the sources outlive the host
     }
@@ -224,7 +224,7 @@ void AvbEntityHost::set_announces_own_clock(uint16_t const i)
     // The clock the interface reports as its own, the host gPTP instance's; without a model to say, the NIC's
     // MAC as an EUI-64, as linuxptp derives its own (IEEE 802.1AS-2020 Clause 8.5.2.2).
     auto own = interface_clock_identity(i);
-    if (auto const mac = net::read_interface_mac(run(i).interface_name); !own.has_value() && mac.has_value()) {
+    if (auto const mac = net::interface_hardware_address(run(i).interface_name); !own.has_value() && mac.has_value()) {
         own = mac->to_modified_eui64();
     }
     if (own.has_value()) {
@@ -281,7 +281,7 @@ void AvbEntityHost::release_net_handlers()
         components_.mvrp(i).drop_sender();
         run(i).net_handlers->close_local_port();
     }
-    detach_ptp4l();
+    detach_gptp_source();
     for (auto& r : runs_) {
         r.net_handlers.reset();
     }
@@ -339,7 +339,7 @@ void AvbEntityHost::follow_link(uint16_t const avb_interface, GptpLink const& no
 {
     // Milan v1.3 Table 5.20: GET_AVB_INFO is sent when the gPTP propagation delay or asCapable changes.
     // What a GET reads is the link as it is; a notification waits for a change worth one.
-    ptp4l_.at(avb_interface).link = now;
+    gptp_.at(avb_interface).link = now;
     refresh_avb_info(avb_interface);
 }
 
@@ -519,7 +519,7 @@ void AvbEntityHost::set_propagation_delay_ns(uint32_t const ns, uint16_t const a
         return;
     }
     propagation_delay_told_ns_.at(avb_interface) = ns;
-    follow_link(avb_interface, ptp4l_.at(avb_interface).link);
+    follow_link(avb_interface, gptp_.at(avb_interface).link);
 }
 
 void AvbEntityHost::on_mirror_update(
@@ -578,7 +578,7 @@ void AvbEntityHost::apply_interface_runtime()
         if (index > 0 && (storage == nullptr || !storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, index))) {
             break;
         }
-        auto const mac = net::read_interface_mac(run(index < run_count_ ? index : 0).interface_name);
+        auto const mac = net::interface_hardware_address(run(index < run_count_ ? index : 0).interface_name);
         auto const rt = interface_runtime(index, mac);  // pushed even with nothing valid: what was pushed is gone
         if (index == 0 && rt.identity_valid) {
             own_clock_identity_ = rt.clock_identity;
@@ -591,7 +591,7 @@ void AvbEntityHost::apply_interface_runtime()
 auto AvbEntityHost::interface_runtime(uint16_t const index, std::optional<ieee::Eui48> const& mac) const
     -> nanoavb::AvbInterfaceRuntime
 {
-    auto rt = interface_runtime_with(nic_runtime(mac), ptp4l_.at(index < run_count_ ? index : 0).instance);
+    auto rt = interface_runtime_with(nic_runtime(mac), gptp_.at(index < run_count_ ? index : 0).instance);
     apply_supplied_instance(index, rt);
     auto const m = std::find_if(mirrored_.begin(), mirrored_.end(), [index](MirroredInterface const& x) {
         return x.index == index && x.descriptor.has_value();
@@ -709,7 +709,7 @@ void AvbEntityHost::add_gptp_state(uint16_t const i, nanoavb::AvbInfo& info) con
     info.propagation_delay = link.propagation_delay_ns.value_or(0);
 }
 
-auto AvbEntityHost::as_capable(uint16_t const i, Ptp4lLink const& link) const -> bool
+auto AvbEntityHost::as_capable(uint16_t const i, GptpLink const& link) const -> bool
 {
     // The link's asCapable is its ptp4l's when it tells it (IEEE 1722.1-2021 7.4.40.2). Else an owner's
     // (notify_port_as_capable), or once the gPTP state says so or the time is locked; neither on a link that
@@ -1407,7 +1407,7 @@ void AvbEntityHost::map_memory(nanoavb::MemoryMap& map, std::string_view const a
     components_.map_memory(map, map.member(at, "components", sizeof(components_), MemoryKind::fixed));
     map.member(at, "log channels", sizeof(ctl_log_channel_) + sizeof(media_log_channel_), MemoryKind::fixed, "256 and 64 lines");
     map_interfaces(map, at);
-    map.member(at, "AVB info", sizeof(last_avb_info_) + sizeof(propagation_delay_told_ns_), MemoryKind::fixed);
+    map.member(at, "AVB info", sizeof(notified_avb_info_) + sizeof(propagation_delay_told_ns_), MemoryKind::fixed);
 }
 
 void AvbEntityHost::map_interfaces(nanoavb::MemoryMap& map, std::string_view const at) const
