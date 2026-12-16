@@ -579,17 +579,22 @@ namespace {
 
 void PtpManagementClient::apply_parent(ParentDataSet const& parent, gptp::ClockIdentity const& sender)
 {
+    record_parent(parent);
+    bool const self = parent.grandmaster_identity.get() == sender.get();
+    state_.status = self ? PtpManagementStatus::no_grandmaster : PtpManagementStatus::locked;
+    // ptp4l as the grandmaster gives its parent data set its own priorities and clockQuality (IEEE 1588-2019
+    // Table 30), and a change of them is notified there.
+    fetch_own_data_set_unless(!self || !state_.default_data_set || grandmaster_is_as(parent, *state_.default_data_set));
+}
+
+void PtpManagementClient::record_parent(ParentDataSet const& parent)
+{
     if (!state_.grandmaster || *state_.grandmaster != parent.grandmaster_identity) {
         follow_new_grandmaster();
     }
     ask_path_trace();
     state_.parent = parent;
     state_.grandmaster = parent.grandmaster_identity;
-    bool const self = parent.grandmaster_identity.get() == sender.get();
-    state_.status = self ? PtpManagementStatus::no_grandmaster : PtpManagementStatus::locked;
-    // ptp4l as the grandmaster gives its parent data set its own priorities and clockQuality (IEEE 1588-2019
-    // Table 30), and a change of them is notified there.
-    fetch_own_data_set_unless(!self || !state_.default_data_set || grandmaster_is_as(parent, *state_.default_data_set));
 }
 
 void PtpManagementClient::fetch_own_data_set_unless(bool const agrees)

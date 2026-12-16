@@ -499,6 +499,8 @@ class PtpManagementClient final : public net::Pollable
     /// Apply what the RESPONSE @p message carries to state_.
     void apply(ManagementMessage const& message, int64_t now_ns);
     void apply_parent(ParentDataSet const& parent, gptp::ClockIdentity const& sender);
+    /// @p parent kept in state_, a new grandmaster followed first; its PATH_TRACE_LIST asked for.
+    void record_parent(ParentDataSet const& parent);
     /// A new grandmaster: the data sets ptp4l notifies nothing for asked again, and its path awaited.
     void follow_new_grandmaster();
     /// A new grandmaster: its PATH_TRACE_LIST awaited while the last one's is held, or none when none is asked.
