@@ -358,6 +358,14 @@ class StreamPort
         return port_.end_cycle();
     }
 
+    /// What a port holds: its back ends, as the platform builds them (MemoryMap).
+    void map_memory(nanoavb::MemoryMap& map, std::string_view const at) const
+    {
+        map.member(
+            at, "Ethernet back ends", sizeof(port_), nanoavb::MemoryKind::platform, "the largest back end the platform builds");
+        map.member(at, "XDP receive rules", sizeof(rules_), nanoavb::MemoryKind::platform, "net::AvtpStreamRules");
+    }
+
   private:
     /// Kicks that handed the frames over: the xdp socket's accepted kicks, a test port's flushes.
     [[nodiscard]] auto kicks_made() const noexcept -> uint64_t

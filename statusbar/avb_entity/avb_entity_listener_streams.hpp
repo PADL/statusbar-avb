@@ -247,6 +247,8 @@ struct ListenerStreams
 {
     /// @param lock_tolerance_ns  MEDIA_LOCKED step tolerance (config.lock_tolerance_ns); each
     ///                           stream's nominal step is at its own format's rate.
+    /// Room for @p max_streams stream inputs, the ones the model declares, taken from @p resource
+    /// now; a further one is refused when it opens. Told nothing, room for MAX_ENTITY_STREAMS.
     ListenerStreams(
         uint32_t lock_tolerance_ns,
         nanoavb::NanoAvbComponents& components,
@@ -259,7 +261,6 @@ struct ListenerStreams
         , last_gptp_ns_{last_gptp_ns}
         , audio_sink_{audio_sink}
         , slots_{std::min(max_streams, MAX_ENTITY_STREAMS), resource}
-        , sample_room_(RX_FRAME_OCTETS / 2, resource)
     {}
 
     /// Add an RX slot shaped by @p spec, constructing the kind-matching
@@ -962,7 +963,8 @@ struct ListenerStreams
     std::optional<logging::Logger> logger_{};
     /// Receive scratch for drain_rx: one AVTPDU copied out of the port's slot. 2 KB
     /// covers a full AVB stream frame; drain_rx is single-threaded so one buffer is enough.
-    std::array<uint8_t, 2048> rx_buf_{};
+    static constexpr size_t RX_FRAME_OCTETS = 2048;
+    std::array<uint8_t, RX_FRAME_OCTETS> rx_buf_{};
 
     /// Per-stream stopped states (see set_stream_stopped).
     std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> stream_stopped_{};
@@ -979,14 +981,7 @@ struct ListenerStreams
     // --- Owned RX state --------------------------------------------------------
     /// The RX slots (atomics inside: constructed in place, never moved/erased).
     nanoavb::ModelSlots<ListenerStreamSlot> slots_;
-    /// Where an AAF AVTPDU's samples are decoded: room for the samples of the longest frame rx_buf_
-    /// takes, in 16-bit samples, the shortest AAF has. Taken when the listener is made, so no packet is
-    /// decoded on the stack. The RX thread's alone.
-    std::pmr::vector<float> sample_room_;
-    /// sample_room_ for an AAF AVTPDU of @p slot: none for an input of more than MAX_AAF_INPUT_CHANNELS,
-    /// whose packets are not decoded.
-    [[nodiscard]] auto aaf_scratch(ListenerStreamSlot const& slot) noexcept -> std::span<float>;
-    /// The rooms a received frame is copied and decoded in (map_memory).
+    /// The room a received frame is copied in (map_memory).
     void map_receive_rooms(nanoavb::MemoryMap& map, std::string_view at) const;
 
     /// Consume registrations made before their slot exists (bound in

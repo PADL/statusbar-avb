@@ -58,6 +58,7 @@
 #include "statusbar/avb_entity/avb_entity_talker_transit_times.hpp"
 #include "statusbar/avb_entity/avb_entity_user_names_file.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_descriptor_storage_handler.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/net/net_ethernet_port.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
@@ -93,9 +94,6 @@ static_assert(
     nanoavb::NanoAvbMilanAcmpTalker::MAX_STREAMS >= MAX_ENTITY_STREAMS &&
         nanoavb::NanoAvbMilanAcmpListener::MAX_STREAMS >= MAX_ENTITY_STREAMS,
     "Milan ACMP talker/listener: one entry per STREAM_OUTPUT/STREAM_INPUT");
-static_assert(
-    nanoavb::DescriptorStorageHandler::MAX_STREAM_STATES >= 2 * MAX_ENTITY_STREAMS,
-    "AEM stream runtime state (SET_STREAM_FORMAT, START/STOP_STREAMING): inputs and outputs share the table");
 static_assert(MAX_ENTITY_CRF_STREAMS == AvbEntityHost::MAX_CLOCK_DOMAINS, "one CRF input and one CRF output per CLOCK_DOMAIN");
 static_assert(
     nanoavb::NanoAvbAcmpListener::MAX_FAST_CONNECT_GOALS >= MAX_ENTITY_STREAMS,
@@ -545,7 +543,7 @@ class AvbEntityKit
     /// force: fall back to the default (unmapped if that is refused too), warned,
     /// without the hook, and saved once start() has restored the saved ones. Returns
     /// the mappings now in force.
-    auto fall_back_to_default_mappings(uint16_t port_index) -> nanoavb::DynamicAudioMaps::Mappings;
+    auto fall_back_to_default_mappings(uint16_t port_index) -> std::vector<nanoavb::DynamicAudioMapping>;
     /// Whether STREAM_PORT_INPUT @p port_index keeps dynamic mappings.
     [[nodiscard]] auto has_dynamic_input_map(uint16_t const port_index) const noexcept -> bool
     {
@@ -559,7 +557,7 @@ class AvbEntityKit
     /// The mappings STREAM_PORT_INPUT @p port_index starts with (see above), for the stream
     /// input's current format; none while it is at another rate than the unit's (the caller
     /// restores a port's mappings when its stream comes back to the unit's rate).
-    [[nodiscard]] auto default_input_mappings(uint16_t port_index) const -> nanoavb::DynamicAudioMaps::Mappings;
+    [[nodiscard]] auto default_input_mappings(uint16_t port_index) const -> std::vector<nanoavb::DynamicAudioMapping>;
     /// Whether STREAM_PORT_OUTPUT @p port_index carries the kit's identity (no static AUDIO_MAP).
     [[nodiscard]] auto has_dynamic_output_map(uint16_t const port_index) const noexcept -> bool
     {
@@ -567,7 +565,7 @@ class AvbEntityKit
     }
     /// The identity a dynamic STREAM_PORT_OUTPUT @p port_index carries: as the input default,
     /// for STREAM_OUTPUT @p port_index, none while it is at another rate than the unit's.
-    [[nodiscard]] auto default_output_mappings(uint16_t port_index) const -> nanoavb::DynamicAudioMaps::Mappings;
+    [[nodiscard]] auto default_output_mappings(uint16_t port_index) const -> std::vector<nanoavb::DynamicAudioMapping>;
 
     /// Whether STREAM_INPUT @p idx is bound (Milan) or connected (classic):
     /// its format is not to change (Milan v1.2 Section 5.4.2.7).
@@ -785,12 +783,15 @@ class AvbEntityKit
     /// launch-time order). Acquire its Guard off the media thread.
     [[nodiscard]] auto stream_port(uint16_t const avb_interface = 0) noexcept -> StreamPort&
     {
-        return avb_interface == 0 ? stream_port_ : further_ports_.at(avb_interface - 1U);
+        return stream_ports_.at(avb_interface);
     }
     /// The MAAP acquirer of the talker streams' addresses ("maap" address mode). Reactor thread. The kit
     /// installs its set_on_ready_changed() hook, which keeps the talker gates; a caller must not replace it.
     [[nodiscard]] auto maap(uint16_t const avb_interface = 0) noexcept -> MaapAddressAcquirer& { return maaps_.at(avb_interface); }
-    [[nodiscard]] auto stream_port() const noexcept -> StreamPort const& { return stream_port_; }
+    [[nodiscard]] auto stream_port() const noexcept -> StreamPort const& { return stream_ports_[0]; }
+
+    /// What the kit holds: the host, the stream paths, the per-stream tables (MemoryMap).
+    void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
 
   private:
     /// Write @p text as the persistent state and remember it as saved; a failure is logged.
@@ -802,9 +803,12 @@ class AvbEntityKit
     /// The constructor's first step: the host runs on each of config.further_interfaces too, and each
     /// stream's ACMP goes by the interface its spec names (route_streams_by_interface). A failure is
     /// kept for start() to report (check_avb_interfaces).
-    void add_further_interfaces();
+    void add_further_interfaces(std::pmr::memory_resource* memory_resource);
     /// The clock source of the CRF input's redundant peer, which is_crf_clock_source() counts as the CRF's.
     void adopt_crf_pair_clock_source();
+    /// The listener streams, room for the model's inputs from @p memory_resource; none for a model with none.
+    void make_listener_streams(
+        std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* audio_sink, std::pmr::memory_resource* memory_resource);
     void route_streams_by_interface();
     /// Each interface's MSRP keeps a Talker Advertise record for every talker stream routed to it
     /// (MsrpHandler::keep_talker_records). route_streams_by_interface() calls it.
@@ -1300,7 +1304,8 @@ class AvbEntityKit
     [[nodiscard]] auto static_map_channels(uint16_t port_type, uint16_t stream_index, bool unconverted_only) const -> uint16_t;
     /// Stream @p port_index's channels in order onto port (@p port_type, @p port_index)'s cluster
     /// channels in order, as far as both go; none for a stream identity_spec() leaves out.
-    [[nodiscard]] auto identity_mappings(uint16_t port_type, uint16_t port_index) const -> nanoavb::DynamicAudioMaps::Mappings;
+    [[nodiscard]] auto identity_mappings(uint16_t port_type, uint16_t port_index) const
+        -> std::vector<nanoavb::DynamicAudioMapping>;
     /// The spec of the stream port (@p port_type, @p port_index)'s identity names; nullptr when it has none or it is
     /// at another rate than the unit's, unless the port converts or an output under set_output_mappings_across_rates.
     [[nodiscard]] auto identity_spec(uint16_t port_type, uint16_t port_index) const -> StreamSpec const*;
@@ -1434,7 +1439,7 @@ class AvbEntityKit
     /// @p port_index) with @p mappings, which the store takes only after the hook returns.
     void save_audio_mappings(uint16_t port_type, uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings);
     /// A copy of the mappings the port holds now.
-    [[nodiscard]] auto held_mappings(uint16_t port_type, uint16_t port_index) const -> nanoavb::DynamicAudioMaps::Mappings;
+    [[nodiscard]] auto held_mappings(uint16_t port_type, uint16_t port_index) const -> std::vector<nanoavb::DynamicAudioMapping>;
     /// The AEM GET_COUNTERS and GET_STREAM_INFO fills.
     void wire_aecp_queries();
     /// The GET_STREAM_INFO answer for a stream: the talker's or the
@@ -1452,7 +1457,7 @@ class AvbEntityKit
     /// Stream @p port_index's @p channels onto @p port's cluster channels in order, as far as both go.
     [[nodiscard]] auto cluster_identity_mappings(
         uint16_t port_index, atdecc::aem::DescriptorStreamPort const& port, uint16_t channels) const
-        -> nanoavb::DynamicAudioMaps::Mappings;
+        -> std::vector<nanoavb::DynamicAudioMapping>;
     /// change_stream_format() for a known stream whose format changes: checks, installs, announces.
     [[nodiscard]] auto reformat_stream(uint16_t type, StreamSpec& spec, StreamSpec const& updated) -> uint8_t;
     /// The AEM status refusing @p spec's change to @p updated (Milan v1.2 Section 5.4.2.7); SUCCESS if none.
@@ -1650,6 +1655,10 @@ class AvbEntityKit
     /// With AUDIO_UNIT 0 off its authored rate, every audio stream of it not yet in @p state, at its format.
     void collect_unit_formats(PersistentState& state) const;
 
+    void map_stream_paths(nanoavb::MemoryMap& map, std::string_view at) const;
+    void map_per_stream(nanoavb::MemoryMap& map, std::string_view at) const;
+    void map_tables(nanoavb::MemoryMap& map, std::string_view at) const;
+
     AvbEntityAudioIOConfig const& config_;
     StreamSpecs talker_specs_;
     /// The VLAN adopted from the wire (adopt_domain), 0 while it is the configured one.
@@ -1768,12 +1777,11 @@ class AvbEntityKit
     /// entity_state_dir()'s answer once asked for; unset before.
     std::optional<std::string> entity_state_dir_{};
 
-    /// The one port every stream frame goes through, backend from
-    /// config_.net_backend. Declared before the talker, the listener and the
-    /// RX handler, which hold it by reference.
-    StreamPort stream_port_{};
-    /// The stream ports of AVB interfaces 1 and on, as stream_port_ is interface 0's.
-    std::array<StreamPort, nanoavb::MAX_AVB_INTERFACES - 1U> further_ports_{};
+    /// The port every stream frame of each AVB interface goes through, backend from
+    /// config_.net_backend or opened by the host (stream_port()). Declared before the talker, the listener and the
+    /// RX handler, which hold them by reference. One array of them all: an array of none would still
+    /// take a port's room in some standard libraries, and a build for one interface keeps no second.
+    std::array<StreamPort, nanoavb::MAX_AVB_INTERFACES> stream_ports_{};
 
     /// Stream TX path: spec-shaped serializer slots + TX counters + capture
     /// recorder on stream_port_. Binds the ENTITY's media clock + gPTP atomic.

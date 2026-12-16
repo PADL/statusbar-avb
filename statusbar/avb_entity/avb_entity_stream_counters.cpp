@@ -3,6 +3,7 @@
 
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 
+#include "statusbar/avb_entity/avb_entity_stream_margin_chosen.hpp"
 #include "statusbar/avtp/avtp_stream_common.hpp"
 
 #include <format>

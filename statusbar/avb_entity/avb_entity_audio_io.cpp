@@ -138,145 +138,7 @@ AvbEntityAudioIO::AvbEntityAudioIO(
           mem_resource_}
 {
     handler_.set_serial_number(config_.serial_number);
-    start_tones();
-}
-
-//
-// The tones and their controls
-//
-
-void AvbEntityAudioIO::start_tones()
-{
-    // Per-channel sine source, distinct initial phase.
-    double const sr_recip = 1.0 / static_cast<double>(SAMPLE_RATE);
-    for (size_t ch = 0; ch < channels_; ++ch) {
-        double const phase = 2.0 * std::numbers::pi * static_cast<double>(ch) / static_cast<double>(channels_);
-        auto const begin = ch < MAX_TONE_CONTROLS
-            ? bind_tone(ch)
-            : ToneStart{.frequency_hz = static_cast<float>(config_.tone_freq_hz), .amplitude = config_.tone_amplitude};
-        tone_banks_[ch / ToneBank::TONES].set(ch % ToneBank::TONES, sr_recip, begin.frequency_hz, begin.amplitude, phase);
-    }
-}
-
-auto AvbEntityAudioIO::bind_tone(size_t const tone) -> ToneStart
-{
-    float const hz = bind_tone_frequency(tone);
-    (void)tone_levels_.set_amplitude(tone, bind_tone_gain(tone));
-    ToneStart const begin{.frequency_hz = hz, .amplitude = tone_levels_.set_muted(tone, bind_tone_mute(tone))};
-    tone_targets_.set_frequency(tone, begin.frequency_hz);
-    tone_targets_.set_amplitude(tone, begin.amplitude);
-    return begin;
-}
-
-auto AvbEntityAudioIO::bind_tone_frequency(size_t const tone) -> float
-{
-    auto const model = model_tone_control(TONE_SYMBOLS[tone].frequency_hz, atdecc::aem::UNIT_CODE_HERTZ);
-    auto const hz = tone_value_that_plays(model, model.has_value() && tone_frequency_plays(*model, SAMPLE_RATE));
-    if (!hz.has_value()) {
-        return static_cast<float>(config_.tone_freq_hz);
-    }
-    bind_tone_control(TONE_SYMBOLS[tone].frequency_hz, [this, tone](std::span<uint8_t const> const value) -> uint8_t {
-        return set_tone_frequency(tone, value);
-    });
-    ++tone_control_counts_.frequency;
-    return *hz;
-}
-
-auto AvbEntityAudioIO::bind_tone_gain(size_t const tone) -> float
-{
-    auto const model = model_tone_control(TONE_SYMBOLS[tone].gain_dbfs, atdecc::aem::UNIT_CODE_DBFS);
-    auto const dbfs = tone_value_that_plays(model, model.has_value() && tone_level_plays(*model));
-    if (!dbfs.has_value()) {
-        return config_.tone_amplitude;
-    }
-    bind_tone_control(TONE_SYMBOLS[tone].gain_dbfs, [this, tone](std::span<uint8_t const> const value) -> uint8_t {
-        return set_tone_gain(tone, value);
-    });
-    ++tone_control_counts_.gain;
-    return amplitude_of_dbfs(*dbfs);
-}
-
-auto AvbEntityAudioIO::bind_tone_mute(size_t const tone) -> bool
-{
-    auto const descriptor = model_control(TONE_SYMBOLS[tone].mute);
-    auto const muted = descriptor.has_value() ? tone_mute_current(*descriptor) : std::optional<bool>{};
-    // A control of the tone's symbol that cannot be read as a mute is left out, and counted.
-    tone_control_counts_.unusable += descriptor.has_value() && !muted.has_value() ? 1U : 0U;
-    if (muted.has_value()) {
-        bind_tone_control(TONE_SYMBOLS[tone].mute, [this, tone](std::span<uint8_t const> const value) -> uint8_t {
-            return set_tone_mute(tone, value);
-        });
-        ++tone_control_counts_.mute;
-    }
-    return muted.value_or(false);
-}
-
-void AvbEntityAudioIO::bind_tone_control(std::string_view const symbol, AvbEntityKit::ControlChangedFn fn)
-{
-    // What a controller set a tone's control to is the tone's after a restart as well.
-    kit_.on_control_symbol(symbol_code(symbol), std::move(fn));
-    kit_.keep_control_value(symbol_code(symbol));
-}
-
-auto AvbEntityAudioIO::model_control(std::string_view const symbol) -> std::optional<std::span<uint8_t const>>
-{
-    auto const entry = kit_.host().descriptor_for_symbol(symbol_code(symbol));
-    if (!entry.has_value() || entry->descriptor_type.get() != atdecc::aem::DESCRIPTOR_CONTROL) {
-        return std::nullopt;
-    }
-    auto const descriptor = kit_.host().get_descriptor(
-        atdecc::aem::DESCRIPTOR_CONTROL, entry->descriptor_index.get(), entry->configuration_index.get());
-    return descriptor.has_value() ? std::optional{*descriptor} : std::nullopt;
-}
-
-auto AvbEntityAudioIO::model_tone_control(std::string_view const symbol, uint8_t const unit_code) -> std::optional<float>
-{
-    auto const descriptor = model_control(symbol);
-    if (!descriptor.has_value()) {
-        return std::nullopt;
-    }
-    auto const value = tone_control_current(*descriptor, unit_code);
-    tone_control_counts_.unusable += value.has_value() ? 0U : 1U;
-    return value;
-}
-
-auto AvbEntityAudioIO::tone_value_that_plays(std::optional<float> const value, bool const plays) -> std::optional<float>
-{
-    if (value.has_value() && !plays) {
-        ++tone_control_counts_.unusable;
-        return std::nullopt;
-    }
-    return value;
-}
-
-auto AvbEntityAudioIO::set_tone_frequency(size_t const tone, std::span<uint8_t const> const value) -> uint8_t
-{
-    auto const hz = tone_control_payload(value);
-    if (!hz.has_value() || !tone_frequency_plays(*hz, SAMPLE_RATE)) {
-        return atdecc::AEM_STATUS_BAD_ARGUMENTS;
-    }
-    tone_targets_.set_frequency(tone, *hz);
-    return atdecc::AEM_STATUS_SUCCESS;
-}
-
-auto AvbEntityAudioIO::set_tone_gain(size_t const tone, std::span<uint8_t const> const value) -> uint8_t
-{
-    auto const dbfs = tone_control_payload(value);
-    if (!dbfs.has_value() || !tone_level_plays(*dbfs)) {
-        return atdecc::AEM_STATUS_BAD_ARGUMENTS;
-    }
-    tone_targets_.set_amplitude(tone, tone_levels_.set_amplitude(tone, amplitude_of_dbfs(*dbfs)));
-    return atdecc::AEM_STATUS_SUCCESS;
-}
-
-auto AvbEntityAudioIO::set_tone_mute(size_t const tone, std::span<uint8_t const> const value) -> uint8_t
-{
-    auto const muted = tone_mute_payload(value);
-    if (!muted.has_value()) {
-        return atdecc::AEM_STATUS_BAD_ARGUMENTS;
-    }
-    tone_targets_.set_amplitude(tone, tone_levels_.set_muted(tone, *muted));
-    return atdecc::AEM_STATUS_SUCCESS;
+    tones_.start(kit_, ToneSet::Defaults{.frequency_hz = config_.tone_freq_hz, .amplitude = config_.tone_amplitude});
 }
 
 AvbEntityAudioIO::~AvbEntityAudioIO()
@@ -518,7 +380,7 @@ void AvbEntityAudioIO::emit_packet(
     // Each slot gates on ITS OWN ACMP connection + reservation and emits per
     // its kind (AM824 direct, AAF reframed, CRF decimated).
     for (auto& slot : kit_.talker().slots_) {
-        kit_.talker().transmit_if_due(slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now), samples, audio_buffer_);
+        kit_.talker().transmit_if_due(slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now), samples, tones_.buffer());
     }
     // The media thread logs nothing: what the port did not send goes with the next flush.
     (void)kit_.talker().flush_tx();

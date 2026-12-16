@@ -424,13 +424,13 @@ auto ListenerStreams::shape(ListenerStreamSlot& slot, StreamSpec const& spec) ->
 
 auto ListenerStreams::open_stream(StreamSpec const& spec) -> Status
 {
-    if (slots_.size() == MAX_ENTITY_STREAMS) {
+    if (slots_.size() == slots_.capacity()) {
         return failure(std::errc::result_out_of_range);
     }
     if (spec.format.kind == StreamKind::other) {
         return failure(std::errc::not_supported);
     }
-    auto& slot = slots_.emplace_back();  // in place: the slot holds atomics
+    auto& slot = *slots_.emplace_back();  // in place: the slot holds atomics; the caller saw room
     if (auto status = shape(slot, spec); !status) {
         slots_.pop_back();
         return status;
@@ -2165,7 +2165,6 @@ void ListenerStreams::map_receive_rooms(nanoavb::MemoryMap& map, std::string_vie
 {
     using nanoavb::MemoryKind;
     map.member(at, "receive buffer", sizeof(rx_buf_), MemoryKind::fixed, "one frame");
-    map.table(at, "sample room", sample_room_, MemoryKind::fixed, "floats: the samples of the longest frame received");
 }
 
 void ListenerStreams::map_memory(nanoavb::MemoryMap& map, std::string_view const at) const

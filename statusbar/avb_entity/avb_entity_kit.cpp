@@ -149,12 +149,19 @@ AvbEntityKit::AvbEntityKit(
     , sample_rate_{sample_rate}
     , initial_rate_{sample_rate}
     , storage_handler_{handler}
+    , audio_maps_{memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource()}
     , host_{handler, default_adp_advertiser_config(), talker_specs_.size(), 4, listener_specs_.size()}
     , unit_zero_{load_descriptor<atdecc::aem::DescriptorAudioUnit>(host_, atdecc::aem::DESCRIPTOR_AUDIO_UNIT, 0)}
     , unit_zero_shares_domain_{shares_clock_domain(host_, unit_zero_)}
     , gate_{config.gate_talker_on_listener, host_.components()}
-    , talker_{std::make_unique<TalkerStreams>(
-          TalkerStreamsConfig{.sample_rate = sample_rate, .vlan_id = config.vlan_id, .stream_pcp = config.stream_pcp},
+    , talker_{nanoavb::make_model_ptr<TalkerStreams>(
+          memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource(),
+          TalkerStreamsConfig{
+              .sample_rate = sample_rate,
+              .vlan_id = config.vlan_id,
+              .stream_pcp = config.stream_pcp,
+              .held_frame_octets = largest_talker_frames(talker_specs_, handler.storage(), 0),
+              .frame_octets = std::ranges::max(largest_talker_frames(talker_specs_, handler.storage(), 0))},
           media_clock,
           last_gptp_ns,
           memory_resource)}
@@ -167,13 +174,10 @@ AvbEntityKit::AvbEntityKit(
     , clock_source_kinds_{clock_source_kinds(handler.storage())}
     , am824_clock_source_{find_am824_clock_source()}
 {  // NOLINT(statusbar-block-statements) the kit's construction phases, in order
-    add_further_interfaces();
+    add_further_interfaces(memory_resource);
     settle_state_for_model();  // before any saved state is read
     adopt_crf_pair_clock_source();
-    if (!listener_specs_.empty()) {
-        listener_ = std::make_unique<ListenerStreams>(config_.lock_tolerance_ns, host_.components(), last_gptp_ns, audio_sink);
-        listener_->set_presentation_offset_ns(effective_presentation_offset_ns(config_));
-    }
+    make_listener_streams(last_gptp_ns, audio_sink, memory_resource);
 
     admitted_ = admitted_talker_streams(RawTimePoint{});  // a new gate has no stamp: any instant will do
     configure_milan();
@@ -195,8 +199,22 @@ void AvbEntityKit::adopt_crf_pair_clock_source()
     crf_pair_clock_source_ = peer ? find_input_stream_clock_source(storage_handler_.storage(), *peer) : std::nullopt;
 }
 
-void AvbEntityKit::add_further_interfaces()
+void AvbEntityKit::make_listener_streams(
+    std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* const audio_sink, std::pmr::memory_resource* const memory_resource)
 {
+    if (listener_specs_.empty()) {
+        return;
+    }
+    auto* const resource = memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource();
+    listener_ = nanoavb::make_model_ptr<ListenerStreams>(
+        resource, config_.lock_tolerance_ns, host_.components(), last_gptp_ns, audio_sink, listener_specs_.size(), resource);
+    listener_->set_presentation_offset_ns(effective_presentation_offset_ns(config_));
+}
+
+void AvbEntityKit::add_further_interfaces(std::pmr::memory_resource* const memory_resource)
+{
+    // What the components make for the profile and the further interfaces comes from the entity's room.
+    host_.components().set_memory_resource(memory_resource);
     for (auto const& further : config_.further_interfaces) {
         if (auto const added = host_.add_avb_interface(further.name); !added) {
             interfaces_error_ = added.error();
@@ -293,7 +311,7 @@ auto AvbEntityKit::known_interface_mac(uint16_t const avb_interface) const -> st
 {
     bool const first = avb_interface == 0 || avb_interface > config_.further_interfaces.size();
     auto const& told = first ? config_.interface_mac : config_.further_interfaces[avb_interface - 1U].mac;
-    return told.has_value() ? told : net::read_interface_mac(interface_name(avb_interface));
+    return told.has_value() ? told : net::interface_hardware_address(interface_name(avb_interface));
 }
 
 auto AvbEntityKit::check_distinct_interfaces() -> Status
@@ -1055,6 +1073,8 @@ auto AvbEntityKit::dynamic_ports(uint16_t const port_type) const -> std::vector<
 void AvbEntityKit::watch_audio_mappings()
 {
     auto& aem = host_.components().aem_handler;
+    // The room the model's ports with dynamic mappings can hold, taken now and never again.
+    audio_maps_.make_room(aem.dynamic_mapping_room());
     aem.set_dynamic_audio_maps(&audio_maps_);
     aem.set_on_audio_mappings_changed(
         [this](uint16_t const type, uint16_t const index, std::span<nanoavb::DynamicAudioMapping const> const mappings) {
@@ -1210,18 +1230,18 @@ void AvbEntityKit::save_audio_mappings(
     }
 }
 
-auto AvbEntityKit::default_input_mappings(uint16_t const port_index) const -> nanoavb::DynamicAudioMaps::Mappings
+auto AvbEntityKit::default_input_mappings(uint16_t const port_index) const -> std::vector<nanoavb::DynamicAudioMapping>
 {
     return identity_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index);
 }
 
-auto AvbEntityKit::default_output_mappings(uint16_t const port_index) const -> nanoavb::DynamicAudioMaps::Mappings
+auto AvbEntityKit::default_output_mappings(uint16_t const port_index) const -> std::vector<nanoavb::DynamicAudioMapping>
 {
     return identity_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT, port_index);
 }
 
 auto AvbEntityKit::identity_mappings(uint16_t const port_type, uint16_t const port_index) const
-    -> nanoavb::DynamicAudioMaps::Mappings
+    -> std::vector<nanoavb::DynamicAudioMapping>
 {
     auto const* const spec = identity_spec(port_type, port_index);
     auto const port = load_descriptor<atdecc::aem::DescriptorStreamPort>(host_, port_type, port_index);
@@ -1246,18 +1266,16 @@ auto AvbEntityKit::identity_spec(uint16_t const port_type, uint16_t const port_i
 
 auto AvbEntityKit::cluster_identity_mappings(
     uint16_t const port_index, atdecc::aem::DescriptorStreamPort const& port, uint16_t const channels) const
-    -> nanoavb::DynamicAudioMaps::Mappings
+    -> std::vector<nanoavb::DynamicAudioMapping>
 {
-    nanoavb::DynamicAudioMaps::Mappings out{};
+    std::vector<nanoavb::DynamicAudioMapping> out{};
     uint16_t stream_channel = 0;
     for (uint16_t offset = 0; offset < port.number_of_clusters.get() && stream_channel < channels; ++offset) {
         auto const cluster = audio_cluster(host_, port, offset);
         if (!cluster) {
             break;
         }
-        for (uint16_t ch = 0; ch < cluster->channel_count.get() && stream_channel < channels &&
-             out.size() < nanoavb::DynamicAudioMaps::Mappings::capacity();
-             ++ch) {
+        for (uint16_t ch = 0; ch < cluster->channel_count.get() && stream_channel < channels; ++ch) {
             out.push_back(
                 {.stream_index = port_index, .stream_channel = stream_channel++, .cluster_offset = offset, .cluster_channel = ch});
         }
@@ -1292,7 +1310,7 @@ auto AvbEntityKit::input_cluster_channel(uint16_t const port_index, nanoavb::Dyn
     return ordinal <= UINT16_MAX ? std::optional{static_cast<uint16_t>(ordinal)} : std::nullopt;
 }
 
-auto AvbEntityKit::fall_back_to_default_mappings(uint16_t const port_index) -> nanoavb::DynamicAudioMaps::Mappings
+auto AvbEntityKit::fall_back_to_default_mappings(uint16_t const port_index) -> std::vector<nanoavb::DynamicAudioMapping>
 {
     auto mappings = default_input_mappings(port_index);
     if (put_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index, mappings) != atdecc::AEM_STATUS_SUCCESS) {
@@ -1321,10 +1339,11 @@ auto AvbEntityKit::put_mappings(
     return status;
 }
 
-auto AvbEntityKit::held_mappings(uint16_t const port_type, uint16_t const port_index) const -> nanoavb::DynamicAudioMaps::Mappings
+auto AvbEntityKit::held_mappings(uint16_t const port_type, uint16_t const port_index) const
+    -> std::vector<nanoavb::DynamicAudioMapping>
 {
     auto const held = audio_maps_.port(port_type, port_index);
-    nanoavb::DynamicAudioMaps::Mappings out{};
+    std::vector<nanoavb::DynamicAudioMapping> out{};
     out.assign(held.begin(), held.end());
     return out;
 }
@@ -1655,11 +1674,11 @@ auto AvbEntityKit::crf_recovery_input() const -> std::optional<uint16_t>
 
 void AvbEntityKit::rejoin_static_rx_groups()
 {
-    if (listener_ == nullptr || !stream_port_.valid()) {
+    if (listener_ == nullptr || !stream_ports_[0].valid()) {
         return;
     }
     // Under the guard where it is held. The port counts memberships: one per input, a changed group swapped.
-    StreamPort::Guard const guard{stream_port_};
+    StreamPort::Guard const guard{stream_ports_[0]};
     for (size_t i = 0; i < rx_static_groups_.size() && i < listener_specs_.size(); ++i) {
         auto const group = static_rx_group(listener_specs_[i]);
         if (group != rx_static_groups_[i]) {
@@ -1672,11 +1691,11 @@ void AvbEntityKit::swap_static_rx_group(ieee::Eui48& held, ieee::Eui48 const& gr
 {
     if (held.is_set()) {
         // A group the port did not hold is left as it is: nothing to undo.
-        (void)stream_port_.port().leave_multicast(held);
+        (void)stream_ports_[0].port().leave_multicast(held);
     }
     if (group.is_set()) {
         // Best effort, as the RX handler's joins at the start: a group not joined only keeps its frames away.
-        (void)stream_port_.port().join_multicast(group);
+        (void)stream_ports_[0].port().join_multicast(group);
     }
     held = group;
 }
@@ -3796,21 +3815,6 @@ void AvbEntityKit::log_to_control_plane()
     }
 }
 
-void AvbEntityKit::follow_configured_grandmaster()
-{
-    if (config_.gptp_grandmaster_source == "ptp4l") {
-        // Each ptp4l is asked for its port on the interface too: its link delay and asCapable are what
-        // GET_AVB_INFO reports (AvbEntityHost::on_ptp4l_state).
-        host_.follow_ptp4l_grandmaster(ptpclient::PtpManagementConfig{
-            .uds_address = config_.gptp_ptp4l_uds, .domain = config_.gptp_ptp4l_domain, .port_interface = config_.interface_name});
-        follow_interface_1_ptp4l();
-        return;
-    }
-    if (config_.gptp_grandmaster_source != "announces") {
-        host_.ctl_log().warning("gptp.grandmaster_source: not ptp4l or announces; the Announces name the grandmaster");
-    }
-}
-
 void AvbEntityKit::spread_stream_frames(bool const kicked_elsewhere)
 {
     // Milan v1.3 4.3.4, under either profile: each stream, and the SR class, shaped. The frames wait
@@ -3824,26 +3828,6 @@ void AvbEntityKit::spread_stream_frames(bool const kicked_elsewhere)
     }
     auto const window_ns = TalkerStreams::CLASS_A_INTERVAL_NS * static_cast<int64_t>(std::max<size_t>(1, config_.packets_per_wake));
     talker_->set_tx_spreading(wanted && kicked_elsewhere ? window_ns : 0);
-}
-
-void AvbEntityKit::follow_interface_1_ptp4l()
-{
-    // Interface 1 is its own gPTP end station (Milan v1.3 8.3.4): its own ptp4l names its grandmaster.
-    if (config_.further_interfaces.empty() || config_.gptp_ptp4l_uds_1.empty()) {
-        return;
-    }
-    host_.follow_ptp4l_grandmaster(
-        ptpclient::PtpManagementConfig{
-            .uds_address = interface_1_ptp4l_uds(),
-            .domain = config_.gptp_ptp4l_domain,
-            .port_interface = config_.further_interfaces.front().name},
-        1);
-}
-
-auto AvbEntityKit::interface_1_ptp4l_uds() const -> std::string
-{
-    return config_.gptp_ptp4l_uds_1 == "auto" ? "/var/run/ptp4l-" + config_.further_interfaces.front().name
-                                              : config_.gptp_ptp4l_uds_1;
 }
 
 void AvbEntityKit::prepare_control_plane()
@@ -3952,7 +3936,7 @@ void AvbEntityKit::open_stream_tx()
     if (!stream_tx_error_) {
         auto const pcap = TalkerStreams::TxPcapConfig{
             .path = config_.tx_pcap_path, .max_bytes = config_.tx_pcap_max_bytes, .seconds = config_.tx_pcap_seconds};
-        if (auto tx = talker_->open_tx(stream_port_, pcap); !tx) {
+        if (auto tx = talker_->open_tx(stream_ports_[0], pcap); !tx) {
             stream_tx_error_ = tx.error();
         }
     }
@@ -4001,7 +3985,7 @@ void AvbEntityKit::open_stream_port()
         open_stream_port_on(i);
     }
     stream_tx_error_ = stream_rx_error_ = stream_xdp_error_ = stream_launch_time_error_ = std::error_code{};
-    if (stream_port_.valid()) {
+    if (stream_ports_[0].valid()) {
         log_stream_port();  // the host opened it before start() (a test port): kept
         return;
     }
@@ -4037,9 +4021,9 @@ void AvbEntityKit::open_stream_port_on(uint16_t const avb_interface)
 
 auto AvbEntityKit::open_configured_stream_port() -> Status
 {
-    auto opened = stream_port_.open_resolved(stream_port_config(config_.net_backend));
-    stream_xdp_error_ = stream_port_.xdp_error();
-    stream_launch_time_error_ = stream_port_.launch_time_error();
+    auto opened = stream_ports_[0].open_resolved(stream_port_config(config_.net_backend));
+    stream_xdp_error_ = stream_ports_[0].xdp_error();
+    stream_launch_time_error_ = stream_ports_[0].launch_time_error();
     return opened;
 }
 
@@ -4062,9 +4046,9 @@ void AvbEntityKit::log_stream_port()
     }
     host_.ctl_log().status(
         "stream port: {}{}{}",
-        logging::embed<48>(stream_port_.describe()),
-        stream_port_.serialized() ? logging::lit(", TX and RX serialised") : logging::lit(""),
-        stream_port_.tx_launch_time() ? logging::lit(", TX metadata for launch times") : logging::lit(""));
+        logging::embed<48>(stream_ports_[0].describe()),
+        stream_ports_[0].serialized() ? logging::lit(", TX and RX serialised") : logging::lit(""),
+        stream_ports_[0].tx_launch_time() ? logging::lit(", TX metadata for launch times") : logging::lit(""));
 }
 
 auto AvbEntityKit::start_listener_streams(net::MessageReactor& reactor) -> Status
@@ -4093,7 +4077,7 @@ void AvbEntityKit::attach_listener_rx(net::MessageReactor& reactor)
     if (stream_rx_error_) {
         return;
     }
-    if (auto rx = listener_->attach_rx(stream_port_, rx_static_groups_, reactor, config_.stream_rx_rt_timer)) {
+    if (auto rx = listener_->attach_rx(stream_ports_[0], rx_static_groups_, reactor, config_.stream_rx_rt_timer)) {
         rt_rx_handlers_.at(0) = std::move(*rx);
     } else {
         stream_rx_error_ = rx.error();  // tolerated here; a host may refuse (stream_rx_error())
@@ -4360,9 +4344,8 @@ void AvbEntityKit::settle_state_for_model()
 {
     // Before any saved state is read: every kind of node on one interface has the same entity ID,
     // and what was saved for another model names other descriptors (avb_entity_state_dir.hpp).
-    std::error_code error;
     auto const dir = entity_state_dir_path(config_.state_dir, host_.components().acmp_listener.entity_id());
-    if (config_.state_dir.empty() || !std::filesystem::is_directory(dir, error)) {
+    if (config_.state_dir.empty() || !entity_state_dir_exists(dir)) {
         return;  // nothing saved yet: entity_state_dir() claims the directory when it makes it
     }
     note_state_model(settle_entity_state_for_model(dir, entity_model_id_of(config_)));
@@ -4431,7 +4414,7 @@ void AvbEntityKit::rx_to_reactor(net::MessageReactor& reactor)
     if (config_.stream_tx_kick_in_rx_timer) {
         kick_from_media_tick();
     }
-    if (stream_port_.single_threaded()) {
+    if (stream_ports_[0].single_threaded()) {
         // Its host drains RX on the transmitting thread (drain_stream_rx()), which runs whatever timer
         // failed: RX stays there. On the reactor it would race that thread's unlocked TX.
         host_.ctl_log().warning("stream RX: a single-threaded stream port is drained by its host, not the reactor");
@@ -4873,6 +4856,94 @@ void AvbEntityKit::follow_crf_media_clock()
     if (restarted) {
         restart_media_clock(0);
     }
+}
+
+using MemoryKind = nanoavb::MemoryKind;
+
+void AvbEntityKit::map_memory(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    host_.map_memory(map, map.member(at, "host", sizeof(host_), nanoavb::MemoryKind::fixed));
+    map_stream_paths(map, at);
+    map_per_stream(map, at);
+    map_tables(map, at);
+}
+
+void AvbEntityKit::map_stream_paths(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    for (size_t i = 0; i < stream_ports_.size(); ++i) {
+        stream_ports_.at(i).map_memory(
+            map,
+            map.member(
+                at,
+                "stream port " + std::to_string(i),
+                sizeof(StreamPort),
+                MemoryKind::platform,
+                "one for each interface, STATUSBAR_MAX_AVB_INTERFACES"));
+    }
+    talker_->map_memory(
+        map, map.block(at, "talker streams", sizeof(TalkerStreams), MemoryKind::fixed, "from the entity's resource"));
+    if (listener_ != nullptr) {
+        listener_->map_memory(
+            map, map.block(at, "listener streams", sizeof(ListenerStreams), MemoryKind::fixed, "from the entity's resource"));
+    }
+    audio_maps_.map_memory(map, map.member(at, "dynamic audio maps", sizeof(audio_maps_), MemoryKind::fixed));
+    if (transit_times_ != nullptr) {
+        map.block(at, "talker transit times", sizeof(TalkerTransitTimes), MemoryKind::fixed, "made at start(), on the global heap");
+    }
+}
+
+void AvbEntityKit::map_per_stream(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    map.member(
+        at, "stream specs", sizeof(talker_specs_) + sizeof(listener_specs_), MemoryKind::build, "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(
+        at,
+        "stream info told",
+        sizeof(input_info_told_) + sizeof(output_info_told_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(
+        at,
+        "stream counters",
+        sizeof(output_counters_) + sizeof(output_presence_) + sizeof(input_counters_changed_) + sizeof(output_counters_changed_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(
+        at,
+        "stream offsets and flags",
+        sizeof(presentation_offset_ns_) + sizeof(talker_gates_) + sizeof(input_bound_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+    map.member(
+        at,
+        "admission, kept advertises",
+        sizeof(admitted_) + sizeof(kept_talker_advertises_),
+        MemoryKind::build,
+        "STATUSBAR_MAX_ENTITY_STREAMS");
+}
+
+void AvbEntityKit::map_tables(nanoavb::MemoryMap& map, std::string_view const at) const
+{
+    map.member(
+        at,
+        "control bindings",
+        sizeof(control_bindings_) + sizeof(kept_controls_),
+        MemoryKind::build,
+        "MAX_CONTROL_BINDINGS, MAX_SAVED_CONTROL_VALUES");
+    map.member(at, "MAAP acquirers", sizeof(maaps_), MemoryKind::build, "STATUSBAR_MAX_AVB_INTERFACES");
+    map.member(
+        at,
+        "CRF recovery",
+        sizeof(crf_recovery_) + sizeof(stream_recovery_) + sizeof(crf_phase_) + sizeof(stream_phase_),
+        MemoryKind::fixed);
+    map.member(at, "host sensors", sizeof(host_sensors_), MemoryKind::fixed);
+    map.member(at, "counters", sizeof(interface_counters_) + sizeof(domain_counters_), MemoryKind::fixed);
+    map.member(
+        at,
+        "clock sources",
+        sizeof(clock_source_kinds_) + sizeof(external_clock_sources_run_),
+        MemoryKind::build,
+        "MAX_CLOCK_SOURCES");
 }
 
 }  // namespace statusbar::avb_entity

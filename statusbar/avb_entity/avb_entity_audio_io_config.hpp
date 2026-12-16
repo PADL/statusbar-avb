@@ -9,6 +9,7 @@
 
 #include "statusbar/avb_entity/avb_entity_talker_latency.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/net/net_linux_xdp.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/udptun/udptun_csv_record.hpp"  // udptun::default_colbin_capacity_bytes
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -668,6 +670,31 @@ struct AvbEntityAudioIOConfig
         priorities.push_back(value);
     }
     return priorities;
+}
+
+/// The entity model's blob: the view when the configuration was given one,
+/// else the bytes it holds. What reads the model reads it through this.
+/// @p config as a member of the entity at @p at, and the model's blob it holds on the heap when it owns
+/// a copy (MemoryMap). Its strings are left to the map's unattributed bytes: short ones are held inside.
+inline void map_configuration(nanoavb::MemoryMap& map, std::string_view const at, AvbEntityAudioIOConfig const& config)
+{
+    map.member(at, "configuration", sizeof(config), nanoavb::MemoryKind::fixed, "AvbEntityAudioIOConfig");
+    if (config.descriptor_storage_blob.capacity() > 0) {
+        map.table(
+            at,
+            "model blob copy",
+            config.descriptor_storage_blob,
+            nanoavb::MemoryKind::model,
+            "octets of the model the configuration owns");
+    }
+}
+
+[[nodiscard]] inline auto model_blob(AvbEntityAudioIOConfig const& config) noexcept -> std::span<uint8_t const>
+{
+    if (!config.descriptor_storage_view.empty()) {
+        return config.descriptor_storage_view;
+    }
+    return std::span<uint8_t const>{config.descriptor_storage_blob};
 }
 
 /// The presentation offset of a talker that is given none, by profile: Milan
