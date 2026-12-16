@@ -355,7 +355,7 @@ inline void add_xdp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig
 
 /// The VLAN, the stream packet backend and where the stream addresses come from.
 inline void add_network_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
-{
+{  // NOLINT(statusbar-block-statements) one argument table, read top to bottom
     specs.add<uint16_t>("vlan_id", "VLAN ID for AVB streams", entity.vlan_id, [&entity](auto v) { entity.vlan_id = v; });
     specs.add<std::string>(
         "net.backend",
