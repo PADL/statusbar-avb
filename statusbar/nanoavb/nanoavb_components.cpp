@@ -618,6 +618,14 @@ void AtdeccNetHandler::dispatch_frame(
     }
 }
 
+void AtdeccNetHandler::advertiser_receive(
+    atdecc::AdpDu const& adp, ieee::Eui48 const& src_mac, sm::TimePoint const now, bool const local)
+{
+    // The local socket is not an AVB interface (Milan v1.2 Section 5.6.3): a local discover
+    // is answered at once, to that controller alone, outside the advertise state machine.
+    if (!local) {
+        adp_advertiser_.receive_adpdu(adp, now);
+    } else if (local_port_ != nullptr && adp_advertiser_.is_discover_for_us(adp)) {
         (void)adp_advertiser_.reply_available([&](atdecc::AdpDu const& du) { return local_port_->send(src_mac, as_bytes(du)); });
     }
 }
@@ -630,6 +638,7 @@ void AtdeccNetHandler::dispatch_adp(
     }
     atdecc::AdpDu adp{};
     span_load(adp, payload);
+    advertiser_receive(adp, src_mac, now, local);
     if (adp_discovery_ != nullptr) {
         adp_discovery_->receive_adpdu(adp, src_mac, now);
     }
@@ -1305,7 +1314,6 @@ void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
         .grandmaster_id_changed =
             [&components,
              &handlers](int64_t now_ns, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) -> void {
-            (void)now_ns;
             auto const id = grandmaster_id.span();
             logging::console().status(
                 "gPTP: Grandmaster changed to {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} "
@@ -1323,7 +1331,7 @@ void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
                 announce.steps_removed.get());
             report_grandmaster(components, grandmaster_id, announce.header.domain_number.get(), handlers.avb_interface());
         },
-        .grandmaster_lost = [&components, &handlers](int64_t /*now_ns*/) -> void {
+        .grandmaster_lost = [&components, &handlers](int64_t const now_ns) -> void {
             logging::console().status(
                 "gPTP: Grandmaster lost ({})", logging::static_str(handlers.gptp_handler().grandmaster_lost_reason()));
             auto const* last = handlers.gptp_handler().last_announce();
