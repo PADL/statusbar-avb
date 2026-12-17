@@ -1624,7 +1624,7 @@ void MsrpParticipantT<Limits>::handle_listener_rx(
     ListenerDeclaration decl,
     AttributeEvent wire_event,
     TimePoint now)
-{
+{  // NOLINT(statusbar-block-statements) one listener attribute received; pre-dates the gate
     if (attr_length < ListenerFirstValue::LENGTH) {
         return;
     }
