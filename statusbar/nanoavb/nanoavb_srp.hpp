@@ -896,8 +896,13 @@ class MsrpHandler
     /// one record left it goes to Class A, the class the streams use.
     [[nodiscard]] auto declare_domain(TimePoint now) -> Status
     {
+        bool const resumed = std::exchange(withdrawn_, false);
         ensure_started(now);
+        Status const declared = declare_sr_classes(now);
+        if (resumed) {
+            resume(now);
         }
+        return declared;
     }
 
     /// Whether Class B, declared first, would take a record Class A then
@@ -914,6 +919,16 @@ class MsrpHandler
         if (single_sr_class_) {
             return declare_sr_class(domain_.sr_class_id, domain_.sr_class_priority, now);
         }
+        // Class B's record is made first, so the two go out as one vector
+        // from {5, 2, VID}, unless that would leave none for Class A.
+        if (class_a_takes_the_last_record()) {
+            Status const class_a = declare_sr_class(statusbar::srp::msrp::SR_CLASS_A, domain_.sr_class_priority, now);
+            Status const class_b = declare_sr_class(statusbar::srp::msrp::SR_CLASS_B, srp::SR_CLASS_B_PRIORITY, now);
+            return class_a ? class_b : class_a;
+        }
+        Status const class_b = declare_sr_class(statusbar::srp::msrp::SR_CLASS_B, srp::SR_CLASS_B_PRIORITY, now);
+        Status const class_a = declare_sr_class(statusbar::srp::msrp::SR_CLASS_A, domain_.sr_class_priority, now);
+        return class_b ? class_a : class_b;
     }
 
     /// Declare one SR class Domain on the handler's VLAN.
@@ -926,6 +941,8 @@ class MsrpHandler
         return participant_.declare_domain(fv, now);
     }
 
+    /// Whether withdraw_all() ended a run and no declare_domain() has begun one since: the next resumes.
+    [[nodiscard]] auto withdrawn() const noexcept -> bool { return withdrawn_; }
 
     [[nodiscard]] auto get_talker_stream(StreamId const& stream_id) const noexcept -> TalkerStreamSrpInfo const*
     {
@@ -970,7 +987,7 @@ class MsrpHandler
     /// input is attached to is left as it is: there is nothing the call can
     /// fail on.
     void listener_withdraw(StreamId const& stream_id, TimePoint now)
-    {
+    {  // NOLINT(statusbar-block-statements) the counted record released, then the wire's Leave
         size_t const idx = listener_index(stream_id);
         if (idx == listener_streams_.size() || listener_streams_[idx].attached == 0) {
             return;
@@ -978,10 +995,13 @@ class MsrpHandler
         if (--listener_streams_[idx].attached > 0) {
             return;
         }
+        bool const declared = listener_is_declared(listener_streams_[idx].state);
         // Idle, and following nothing: the next attach says what it follows.
         listener_streams_[idx] = ListenerStreamSrpInfo{.stream_id = stream_id};
         participant_.unfollow_talker(stream_id);
-        participant_.withdraw_listener(stream_id, now);
+        if (declared) {
+            participant_.withdraw_listener(stream_id, now);
+        }
     }
 
     /// The end of a run: withdraw every talker, every listener and the
@@ -991,9 +1011,14 @@ class MsrpHandler
     /// port's reservations until its own LeaveAll lapsed. Nothing declared:
     /// nothing sent. The participant then stops; the next use of this
     /// handler starts it again (BEGIN!, IEEE 802.1Q-2022 10.7.5.1), as the
-    /// first did.
+    /// first did. A listener attached Waiting stays attached, for the next
+    /// run's declare_domain().
     void withdraw_all(TimePoint now)
-    {
+    {  // NOLINT(statusbar-block-statements) every declaration withdrawn, kind by kind
+        withdrawn_ = true;
+        for (auto const& stream : listener_streams_) {
+            participant_.unfollow_talker(stream.stream_id);  // a Waiting one is followed again when the next run resumes
+        }
         if (!started_) {
             return;
         }
@@ -1139,7 +1164,20 @@ class MsrpHandler
     /// to declare Ready.
     [[nodiscard]] auto talker_advertise_registered(StreamId const& stream_id) const noexcept -> bool
     {
-        return listener_state_wanted(stream_id) == ListenerReservationState::Ready;
+        return talker_advertise_registered(stream_id, std::nullopt);
+    }
+    /// As above, counting only a Talker Advertise or Failed on @p talker's destination and VLAN (any without one).
+    [[nodiscard]] auto talker_advertise_registered(
+        StreamId const& stream_id, std::optional<TalkerMatch> const& talker) const noexcept -> bool
+    {
+        return listener_state_wanted(stream_id, talker) == ListenerReservationState::Ready;
+    }
+    /// A peer's Talker Failed for @p stream_id is registered on @p talker's destination and VLAN (any without one).
+    [[nodiscard]] auto talker_failed_registered(StreamId const& stream_id, std::optional<TalkerMatch> const& talker) const noexcept
+        -> bool
+    {
+        auto const registered = registered_talker(stream_id, talker);
+        return registered.has_value() && registered->failed;
     }
 
     /// What an attached listener declares while neither a Talker Advertise
@@ -1175,9 +1213,8 @@ class MsrpHandler
     /// declaration is made when one arrives (see on_remote_talker_changed).
     [[nodiscard]] auto listener_waiting(StreamId const& stream_id, TimePoint now) -> Status
     {
-        auto const idx = attach_listener_record(stream_id, ListenerReservationState::Waiting);
-        if (!idx) {
-            return failure(idx.error());
+        if (auto const attached = attach_waiting(stream_id, now); !attached) {
+            return failure(attached.error());
         }
         ensure_started(now);
         return success();
@@ -1207,13 +1244,17 @@ class MsrpHandler
         StreamId const& stream_id, TimePoint now, std::optional<TalkerMatch> const& only = std::nullopt)
         -> StatusValue<ListenerReservationState>
     {
-        ListenerReservationState const want = listener_state_wanted(stream_id, only);
-        if (Status const attached = attach_listener_in(stream_id, want, now); !attached) {
+        auto const state = listener_state_wanted(stream_id, only);
+        auto const attached = attach_as(stream_id, state, now);
+        // Recorded even when the attach failed: an earlier connection's match is not this one's.
+        if (auto* const entry = std::ranges::find(listener_streams_, stream_id, &ListenerStreamSrpInfo::stream_id);
+            entry != listener_streams_.end()) {
+            entry->follows = only;
+        }
+        if (!attached) {
             return failure(attached.error());
         }
-        auto& stream = listener_streams_[listener_index(stream_id)];
-        stream.follows = only;
-        return success(stream.state);
+        return success(listener_streams_[listener_index(stream_id)].state);
     }
 
     /// Whether @p stream_id is attached and declares nothing though its
@@ -1249,7 +1290,7 @@ class MsrpHandler
         stream.follows = only;
         if (auto const want = listener_state_wanted(stream_id, only); want != stream.state) {
             last_event_time_ = now;
-            (void)move_attached_listener(stream, want);  // refused: the state returned is the one still held
+            (void)move_attached_listener(stream, want, now);  // refused: the state returned is the one still held
         }
         return stream.state;
     }
@@ -1277,7 +1318,7 @@ class MsrpHandler
         participant_.tick(now);
         follow_talker_demand(now);
         follow_failed_talkers(now);
-        retry_refused_listeners();
+        retry_refused_listeners(now);
     }
 
     [[nodiscard]] auto talker_streams() const noexcept -> std::span<TalkerStreamSrpInfo const> { return talker_streams_; }
@@ -1326,19 +1367,19 @@ class MsrpHandler
     {
         auto const idx = stream_slot(talker_streams_, info.stream_id, TalkerReservationState::Idle);
         if (!idx) {
-        for (size_t i = 0; i < talker_streams_.size(); ++i) {
-            if (talker_streams_[i].stream_id == info.stream_id) {
-                auto const state = talker_streams_[i].state;
-                talker_streams_[i] = info;
-                talker_streams_[i].state = state;
-                return i;
-            }
-        }
-        if (talker_streams_.try_push_back(info) == nullptr) {
             return failure(make_error_code(NanoAvbError::SrpRegistrationFailed));
         }
-        talker_streams_.back().state = TalkerReservationState::Idle;
-        return talker_streams_.size() - 1;
+        TalkerStreamSrpInfo entry = info;
+        entry.state = talker_state_at(*idx, info.stream_id);
+        store_stream(talker_streams_, *idx, entry);
+        return *idx;
+    }
+
+    /// The state of talker table entry @p idx when it is @p stream_id's, else Idle (a new or reused entry).
+    [[nodiscard]] auto talker_state_at(size_t const idx, StreamId const& stream_id) const noexcept -> TalkerReservationState
+    {
+        bool const known = idx < talker_streams_.size() && talker_streams_[idx].stream_id == stream_id;
+        return known ? talker_streams_[idx].state : TalkerReservationState::Idle;
     }
 
     /// Declare @p stream's Talker Advertise with the parameters it holds. A
@@ -1392,11 +1433,13 @@ class MsrpHandler
         }
     }
 
-    /// A copy of @p stream_id's entry in the talker table, when it has one.
+    /// A copy of the talker table entry remember_talker() puts @p stream_id in (its own, or a
+    /// withdrawn one it reuses), when there is one.
     [[nodiscard]] auto talker_record(StreamId const& stream_id) const -> std::optional<TalkerStreamSrpInfo>
     {
-        auto const* const stream = get_talker_stream(stream_id);
-        return stream != nullptr ? std::optional<TalkerStreamSrpInfo>{*stream} : std::nullopt;
+        auto const idx = stream_slot(talker_streams_, stream_id, TalkerReservationState::Idle);
+        bool const held = idx.has_value() && *idx < talker_streams_.size();
+        return held ? std::optional<TalkerStreamSrpInfo>{talker_streams_[*idx]} : std::nullopt;
     }
 
     /// The talker table as it was before a handover the participant
@@ -1564,18 +1607,53 @@ class MsrpHandler
         return next;
     }
 
-    /// Every listener that is attached, withdrawn (withdraw_all), whatever
-    /// its inputs: the run is over for all of them.
+    /// Every listener that is declared, withdrawn (withdraw_all); one still Waiting stays attached:
+    /// the next run declares it when its talker is registered (follow_waiting_listeners).
     void withdraw_listeners(TimePoint now)
     {
         for (auto& stream : listener_streams_) {
-            if (stream.state != ListenerReservationState::Idle) {
-                stream.state = ListenerReservationState::Idle;
-                stream.attached = 0;
-                participant_.unfollow_talker(stream.stream_id);
+            if (stream.state == ListenerReservationState::Waiting) {
+                continue;  // never declared; its inputs stay attached
+            }
+            if (listener_is_declared(stream.state)) {
                 participant_.withdraw_listener(stream.stream_id, now);
             }
+            stream.state = ListenerReservationState::Idle;
+            stream.attached = 0;
         }
+    }
+
+    /// A run's start after withdraw_all(): the peer's registrations of the last run forgotten and asked for again
+    /// (MsrpParticipant::restart_port()), then every Waiting listener re-checked against what is registered, at @p now.
+    void resume(TimePoint now)
+    {
+        last_event_time_ = now;
+        participant_.restart_port(now);
+        follow_waiting_listeners(now);
+    }
+
+    /// Every Waiting listener re-checked against the peer's registrations, at @p now.
+    void follow_waiting_listeners(TimePoint now)
+    {
+        for (size_t i = 0; i < listener_streams_.size(); ++i) {
+            if (listener_streams_[i].state == ListenerReservationState::Waiting) {
+                (void)participant_.follow_talker(listener_streams_[i].stream_id);  // refused past max_listeners, as at attach
+                follow_remote_talker(listener_streams_[i].stream_id, now);
+            }
+        }
+    }
+
+    /// Attach @p stream_id in @p state (Ready, Waiting or Asking Failed) at @p now.
+    [[nodiscard]] auto attach_as(StreamId const& stream_id, ListenerReservationState const state, TimePoint now) -> Status
+    {
+        if (state != ListenerReservationState::Ready) {
+            return state == ListenerReservationState::Waiting ? attach_waiting(stream_id, now)
+                                                              : listener_asking_failed(stream_id, now);
+        }
+        if (auto const r = listener_ready(stream_id, now); !r) {
+            return failure(r.error());
+        }
+        return success();
     }
 
     /// The index of @p stream_id's record, or listener_streams_.size().
@@ -1643,6 +1721,27 @@ class MsrpHandler
         ++record.attached;
         // Refused only past the participant's max_listeners: attached all the same, with no record kept.
         (void)participant_.follow_talker(record.stream_id);
+    }
+
+    /// One more input attached to @p stream_id in Waiting: counted, nothing declared (a
+    /// declaration the record still had is withdrawn).
+    [[nodiscard]] auto attach_waiting(StreamId const& stream_id, TimePoint now) -> Status
+    {
+        size_t const idx = listener_index(stream_id);
+        bool const declared = idx < listener_streams_.size() && listener_is_declared(listener_streams_[idx].state);
+        if (auto const r = attach_listener_record(stream_id, ListenerReservationState::Waiting); !r) {
+            return failure(r.error());
+        }
+        if (declared) {
+            participant_.withdraw_listener(stream_id, now);
+        }
+        return success();
+    }
+
+    /// Whether a record in @p state has a Listener declaration on the wire.
+    [[nodiscard]] static constexpr auto listener_is_declared(ListenerReservationState const state) noexcept -> bool
+    {
+        return state != ListenerReservationState::Idle && state != ListenerReservationState::Waiting;
     }
 
     /// One more input attached to @p stream_id and the stream declared in
@@ -1756,6 +1855,9 @@ class MsrpHandler
         if (!adopt_domain_ || op != statusbar::srp::msrp::Operation::Register || !our_class || same || !adoptable(fv)) {
             return;
         }
+        if (withdrawn_) {
+            return;  // withdrawn: nothing declares until the next run's declare_domain(), which receives it again
+        }
         take_domain(
             DomainInfo{
                 .sr_class_id = domain_.sr_class_id,
@@ -1787,16 +1889,14 @@ class MsrpHandler
         }
     }
 
+    /// The remote talker's registration for @p sid changed: an attached listener's declaration re-derived
+    /// (Ready while the Advertise is registered, Asking Failed when it goes) and reported to on_listener_state_change,
+    /// told the time of the receive_packet()/tick() this fires from (a leave once the MRPDU is read).
     void on_remote_talker_changed(tsn::StreamId const& sid)
     {
-        for (auto& stream : listener_streams_) {
-            if (stream.stream_id == sid) {
-                redeclare_attached_listener(stream);
-                break;
-            }
-        }
+        follow_remote_talker(sid, last_event_time_);
         if (callbacks_.on_remote_talker) {
-            callbacks_.on_remote_talker(sid, last_event_time_);
+            callbacks_.on_remote_talker(sid, last_event_time_);  // the receive or tick this fires from
         }
     }
 
@@ -1833,19 +1933,18 @@ class MsrpHandler
             state == TalkerReservationState::Failed;
     }
 
-    /// One more input attached to @p stream_id in @p state: declared Ready or
-    /// Asking Failed, or Waiting with nothing declared.
-    [[nodiscard]] auto attach_listener_in(StreamId const& stream_id, ListenerReservationState const state, TimePoint const now)
-        -> Status
+    /// The attached listener of @p sid re-derived from the talker's registration, declared or withdrawn at @p now.
+    void follow_remote_talker(tsn::StreamId const& sid, TimePoint now)
     {
-        if (state == ListenerReservationState::Waiting) {
-            return listener_waiting(stream_id, now);
+        if (withdrawn_) {
+            return;  // between withdraw_all() and the next declare_domain(): nothing declares
         }
-        if (state == ListenerReservationState::AskingFailed) {
-            return listener_asking_failed(stream_id, now);
+        for (auto& stream : listener_streams_) {
+            if (stream.stream_id == sid) {
+                redeclare_attached_listener(stream, now);
+                return;
+            }
         }
-        auto const ready = listener_ready(stream_id, now);
-        return ready ? success() : Status{failure(ready.error())};
     }
 
     /// Whether an input is attached to a stream in @p state (anything but
@@ -1856,26 +1955,18 @@ class MsrpHandler
             state == ListenerReservationState::Waiting;
     }
 
-    /// Whether a stream in @p state has a Listener declaration on the wire.
-    [[nodiscard]] static constexpr auto listener_is_declared(ListenerReservationState const state) noexcept -> bool
-    {
-        return state == ListenerReservationState::Ready || state == ListenerReservationState::AskingFailed;
-    }
-
-    /// Take an attached stream to @p want: declared (a first declaration is
-    /// New; Ready to Asking Failed and back is a Join carrying the new type,
-    /// IEEE 802.1Q 35.2.6), or withdrawn when it goes back to Waiting.
-    /// Whether it moved: a declaration the participant refuses (a first one,
-    /// its attribute table full) leaves the stream in the state it had, and
-    /// tick() tries it again (retry_refused_listeners).
-    [[nodiscard]] auto move_attached_listener(ListenerStreamSrpInfo& stream, ListenerReservationState const want) -> bool
+    /// Attached stream @p stream to @p want at @p now: its Listener withdrawn while it waits, else
+    /// declared Ready or Asking Failed. Whether it moved: a declaration the participant refuses (a
+    /// first one, its attribute table full) leaves the stream as it was (retry_refused_listeners).
+    [[nodiscard]] auto move_attached_listener(
+        ListenerStreamSrpInfo& stream, ListenerReservationState const want, TimePoint const now) -> bool
     {
         if (!listener_is_declared(want)) {
             stream.state = want;
-            participant_.withdraw_listener(stream.stream_id, last_event_time_);
+            participant_.withdraw_listener(stream.stream_id, now);
             return true;
         }
-        if (!participant_.declare_listener(stream.stream_id, listener_declaration(want), last_event_time_)) {
+        if (!participant_.declare_listener(stream.stream_id, listener_declaration(want), now)) {
             listener_refused_ = true;
             return false;
         }
@@ -1888,30 +1979,30 @@ class MsrpHandler
     /// calls for, at each tick() until none is refused. Without a refusal
     /// the listeners follow the registration events alone, and nothing is
     /// done here.
-    void retry_refused_listeners()
+    void retry_refused_listeners(TimePoint const now)
     {
         if (!std::exchange(listener_refused_, false)) {
             return;
         }
         for (auto& stream : listener_streams_) {
             if (stream.state == ListenerReservationState::Waiting) {
-                redeclare_attached_listener(stream);
+                redeclare_attached_listener(stream, now);
             }
         }
     }
 
-    /// Re-derive one attached listener stream's state from the remote
-    /// talker's registration and act on it when it changed, telling the
-    /// on_listener_state_change hook the event's time. A stream that is not
-    /// attached (Idle/withdrawn) has nothing to follow.
-    void redeclare_attached_listener(ListenerStreamSrpInfo& stream)
+    /// Re-derive one attached listener stream's declaration from the remote
+    /// talker's registration and declare it at @p now when it changed, telling the
+    /// on_listener_state_change hook that time. A stream that is not
+    /// attached (Idle/withdrawn) has nothing to re-declare.
+    void redeclare_attached_listener(ListenerStreamSrpInfo& stream, TimePoint now)
     {
         ListenerReservationState const want = listener_state_wanted(stream.stream_id, stream.follows);
         if (!listener_is_attached(stream.state) || stream.state == want) {
             return;
         }
-        if (move_attached_listener(stream, want) && callbacks_.on_listener_state_change) {
-            callbacks_.on_listener_state_change(stream.stream_id, stream.state, last_event_time_);
+        if (move_attached_listener(stream, want, now) && callbacks_.on_listener_state_change) {
+            callbacks_.on_listener_state_change(stream.stream_id, stream.state, now);
         }
     }
 
@@ -1930,6 +2021,7 @@ class MsrpHandler
     TimePoint last_event_time_{};   ///< time of the current receive_packet()/tick() (for observer re-declares)
     bool listener_refused_{false};  ///< a Listener declaration was refused since the last retry (retry_refused_listeners)
     bool started_{false};
+    bool withdrawn_{false};  ///< withdraw_all() ran and no declare_domain() has begun a run since
 };
 
 }  // namespace statusbar::nanoavb
