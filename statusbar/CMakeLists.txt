@@ -36,6 +36,8 @@ statusbar_avb_platform_headers(${STATUSBAR_GENERATED_INCLUDE_DIR})
 install(
   FILES
     ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/avb_entity/avb_entity_gptp_source_chosen.hpp
+    ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/avb_entity/avb_entity_identify_led_chosen.hpp
+    ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/avb_entity/avb_entity_stream_margin_chosen.hpp
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/statusbar/avb_entity
   COMPONENT devel)
 
