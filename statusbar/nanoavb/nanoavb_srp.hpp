@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -166,7 +167,7 @@ struct ListenerStreamSrpInfo
     std::optional<TalkerMatch> follows{};
 };
 
-/// Domain info for MSRP
+/// Domain info for MSRP: one SR class's SRclassID, SRclassPriority and SRclassVID (IEEE 802.1Q-2022 Clause 35.2.2.9).
 struct DomainInfo
 {
     uint8_t sr_class_id = 6;  // Class A
@@ -175,6 +176,25 @@ struct DomainInfo
 
     [[nodiscard]] constexpr auto operator==(DomainInfo const&) const noexcept -> bool = default;
 };
+
+/// The default Class B Domain (IEEE 802.1Q-2022 Clause 35.2.2.9): SRclassID 5, priority 2, VID 2.
+inline constexpr DomainInfo CLASS_B_DOMAIN{
+    .sr_class_id = statusbar::srp::msrp::SR_CLASS_B,
+    .sr_class_priority = srp::SR_CLASS_B_PRIORITY,
+    .sr_class_vid = srp::DEFAULT_SR_CLASS_B_VID};
+
+/// The MSRP participant's tables at the full capacity of @p Limits. The records kept for the
+/// port's own streams are MsrpHandler::keep_talker_records() and keep_input_records().
+template <class Limits = statusbar::srp::msrp::DefaultMsrpLimits>
+[[nodiscard]] constexpr auto entity_msrp_config() noexcept -> statusbar::srp::msrp::MsrpConfig
+{
+    statusbar::srp::msrp::MsrpConfig config{};
+    config.max_talker_advertise = Limits::max_talker_advertise;
+    config.max_talker_failed = Limits::max_talker_failed;
+    config.max_listeners = Limits::max_listeners;
+    config.max_interesting_stream_ids = std::min(config.max_interesting_stream_ids, Limits::max_interesting_stream_ids);
+    return config;
+}
 
 //
 // MVRP Handler Callback Interface
@@ -499,8 +519,12 @@ struct MsrpCallbacks
 // MSRP Handler
 //
 /// MsrpHandler - skeleton class for MSRP stream reservation
-/// @tparam MaxStreams Compile-time capacity for talker/listener stream tracking
-template <size_t MaxStreams = std::max<size_t>(32, statusbar::srp::MAX_ENTITY_STREAMS)>
+/// @tparam MaxStreams Compile-time capacity for talker/listener stream tracking; a withdrawn
+///         (Idle) entry is reused by the next new StreamID
+/// @tparam Limits The MSRP participant's table capacities
+template <
+    size_t MaxStreams = std::max<size_t>(32, statusbar::srp::MAX_ENTITY_STREAMS),
+    class Limits = statusbar::srp::msrp::DefaultMsrpLimits>
 class MsrpHandler
 {
   public:
@@ -902,6 +926,7 @@ class MsrpHandler
         return participant_.declare_domain(fv, now);
     }
 
+
     [[nodiscard]] auto get_talker_stream(StreamId const& stream_id) const noexcept -> TalkerStreamSrpInfo const*
     {
         for (auto const& stream : talker_streams_) {
@@ -1005,6 +1030,45 @@ class MsrpHandler
             }
         }
         return nullptr;
+    }
+
+    /// A peer's Talker Advertise / Talker Failed for @p stream_id while its registrar holds it,
+    /// or nullptr; never our own (Milan v1.2 Section 5.3.8.8).
+    [[nodiscard]] auto peer_talker_advertise(StreamId const& stream_id) const noexcept
+        -> statusbar::srp::msrp::TalkerAdvertiseFirstValue const*
+    {
+        return participant_.find_registered_talker_advertise(stream_id);
+    }
+    [[nodiscard]] auto peer_talker_failed(StreamId const& stream_id) const noexcept
+        -> statusbar::srp::msrp::TalkerFailedFirstValue const*
+    {
+        return participant_.find_registered_talker_failed(stream_id);
+    }
+    /// Whether a peer's Talker Advertise or Failed for @p stream_id is registered In, not Leaving.
+    [[nodiscard]] auto peer_talker_in(StreamId const& stream_id) const noexcept -> bool
+    {
+        return participant_.talker_registered_in(stream_id);
+    }
+
+    /// A peer's registered Talker Advertise / Talker Failed for the stream sent to @p destination on
+    /// @p vid, or nullptr (IEEE 802.1Q-2022 Clause 35.2.2.8.3: one stream per destination).
+    [[nodiscard]] auto peer_talker_advertise(Eui48 const& destination, uint16_t const vid) const noexcept
+        -> statusbar::srp::msrp::TalkerAdvertiseFirstValue const*
+    {
+        return participant_.find_registered_talker_advertise(destination, vid);
+    }
+    [[nodiscard]] auto peer_talker_failed(Eui48 const& destination, uint16_t const vid) const noexcept
+        -> statusbar::srp::msrp::TalkerFailedFirstValue const*
+    {
+        return participant_.find_registered_talker_failed(destination, vid);
+    }
+
+    /// Subscribe @p observer to the participant's registrations beside this handler's own; it is
+    /// called after the handler has followed each one. See MsrpParticipant::subscribe.
+    [[nodiscard]] auto subscribe(statusbar::srp::msrp::Observer observer) ->
+        typename statusbar::srp::msrp::MsrpParticipantT<Limits>::SubscriptionId
+    {
+        return participant_.subscribe(std::move(observer));
     }
 
     /// The registered (peer-declared, registrar In or Leaving) Listener
@@ -1260,6 +1324,8 @@ class MsrpHandler
     /// more talker streams than MaxStreams is refused, not a crash.
     [[nodiscard]] auto remember_talker(TalkerStreamSrpInfo const& info) -> StatusValue<size_t>
     {
+        auto const idx = stream_slot(talker_streams_, info.stream_id, TalkerReservationState::Idle);
+        if (!idx) {
         for (size_t i = 0; i < talker_streams_.size(); ++i) {
             if (talker_streams_[i].stream_id == info.stream_id) {
                 auto const state = talker_streams_[i].state;
@@ -1523,22 +1589,51 @@ class MsrpHandler
         return listener_streams_.size();
     }
 
+    /// The index of @p stream_id's entry in @p streams, else of a withdrawn (@p idle) entry to reuse,
+    /// else the end while there is room; nullopt when the table is full.
+    template <class Streams, class State>
+    [[nodiscard]] static auto stream_slot(Streams const& streams, StreamId const& stream_id, State const idle) noexcept
+        -> std::optional<size_t>
+    {
+        auto found = std::ranges::find(streams, stream_id, &Streams::value_type::stream_id);
+        if (found == streams.end()) {
+            found = std::ranges::find(streams, idle, &Streams::value_type::state);
+        }
+        if (found != streams.end()) {
+            return static_cast<size_t>(found - streams.begin());
+        }
+        return streams.size() < MaxStreams ? std::optional<size_t>{streams.size()} : std::nullopt;
+    }
+
+    /// Put @p entry at @p idx of @p streams (a stream_slot() index: an entry, or the end).
+    template <class Streams, class Entry>
+    static void store_stream(Streams& streams, size_t const idx, Entry const& entry) noexcept
+    {
+        if (idx < streams.size()) {
+            streams[idx] = entry;
+            return;
+        }
+        (void)streams.try_push_back(entry);
+    }
+
     /// The record for @p stream_id, made when there is none, put in @p state
     /// with one more input attached. All inputs of one stream share its
     /// state: Ready or Asking Failed is a fact about the talker's
     /// registration, not about the input. Fails when the table is full.
     [[nodiscard]] auto attach_listener_record(StreamId const& stream_id, ListenerReservationState state) -> StatusValue<size_t>
-    {
-        size_t const idx = listener_index(stream_id);
-        if (idx == listener_streams_.size() &&
-            listener_streams_.try_push_back({.stream_id = stream_id, .state = state}) == nullptr) {
+    {  // NOLINT(statusbar-block-statements) the counted record found or made, in order
+        auto const idx = stream_slot(listener_streams_, stream_id, ListenerReservationState::Idle);
+        if (!idx) {
             // Reject rather than throw when the reservation table is full (reactor path).
             return failure(make_error_code(NanoAvbError::SrpRegistrationFailed));
         }
-        auto& record = listener_streams_[idx];
+        if (*idx == listener_streams_.size() || listener_streams_[*idx].stream_id != stream_id) {
+            store_stream(listener_streams_, *idx, ListenerStreamSrpInfo{.stream_id = stream_id});
+        }
+        auto& record = listener_streams_[*idx];
         record.state = state;
         count_attached_input(record);
-        return idx;
+        return *idx;
     }
 
     /// One more input on @p record: the participant keeps a record for the
@@ -1653,15 +1748,12 @@ class MsrpHandler
     /// differs from ours becomes ours (see set_adopt_domain); anything else -
     /// another class, the same values, a VID or priority outside what 802.1Q
     /// allows - is noted and left alone, the Domain in force kept.
-    /// A Domain registered from the wire. Under adoption, a Class A Domain
-    /// whose priority or VLAN differs from ours becomes ours (see
     void on_remote_domain(statusbar::srp::msrp::DomainFirstValue const& fv, statusbar::srp::msrp::Operation const op)
     {  // NOLINT(statusbar-block-statements) the adoption's checks, then the new Domain declared
         uint8_t const followed = single_sr_class_ ? domain_.sr_class_id : uint8_t{statusbar::srp::msrp::SR_CLASS_A};
         bool const our_class = fv.sr_class_id.get() == followed;
-        bool const class_a = fv.sr_class_id.get() == statusbar::srp::msrp::SR_CLASS_A;
         bool const same = fv.sr_class_priority.get() == domain_.sr_class_priority && fv.sr_class_vid.get() == domain_.sr_class_vid;
-        if (!adopt_domain_ || op != statusbar::srp::msrp::Operation::Register || !class_a || same || !adoptable(fv)) {
+        if (!adopt_domain_ || op != statusbar::srp::msrp::Operation::Register || !our_class || same || !adoptable(fv)) {
             return;
         }
         take_domain(
@@ -1834,7 +1926,7 @@ class MsrpHandler
     statusbar::sg14::inplace_vector<TalkerStreamSrpInfo, MaxStreams> talker_streams_;
     statusbar::sg14::inplace_vector<TalkerProbe, MaxStreams> talker_probes_;
     statusbar::sg14::inplace_vector<ListenerStreamSrpInfo, MaxStreams> listener_streams_;
-    statusbar::srp::msrp::MsrpParticipant participant_;
+    statusbar::srp::msrp::MsrpParticipantT<Limits> participant_;
     TimePoint last_event_time_{};   ///< time of the current receive_packet()/tick() (for observer re-declares)
     bool listener_refused_{false};  ///< a Listener declaration was refused since the last retry (retry_refused_listeners)
     bool started_{false};
