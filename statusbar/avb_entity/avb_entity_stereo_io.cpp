@@ -86,7 +86,7 @@ AvbEntityStereoIO::AvbEntityStereoIO(AvbEntityStereoIOConfig config)
     span_copy(stream_id.span().first(6), entity.entity_id.span().first(6));
     // Taken: the host above was made with one talker stream, and a stream
     // index with no slot is all configure_stream() refuses.
-    (void)host_.components().acmp_talker.configure_stream(0, stream_id, config_.talker_dest_mac);
+    (void)host_.components().acmp_talker.configure_stream(0, stream_id, config_.talker_dest_mac, config_.vlan_id);
 
     // The MSRP SR-class domain; the VID itself is registered at start().
     host_.components().msrp_handler.set_domain(DomainInfo{
