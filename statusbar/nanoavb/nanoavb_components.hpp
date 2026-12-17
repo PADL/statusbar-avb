@@ -442,6 +442,9 @@ struct FollowedGrandmaster
     uint8_t priority2{255};
     gptp::ClockQuality clock_quality{};
     uint16_t steps_removed{0};
+    /// The instance's path to it, grandmaster first, where it keeps one (IEEE 802.1AS-2020 Clause 10.3.9.23,
+    /// ptp4l's PATH_TRACE_LIST): the handler's path_trace() is then this, not the Announces'. Unset: theirs.
+    std::optional<AsPath> path_trace{};
 };
 
 /// The PATH_TRACE TLV of the gPTP Announce message @p announce (IEEE 802.1AS-2020 Clause

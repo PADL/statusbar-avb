@@ -200,24 +200,35 @@ void GptpAnnounceHandler::observe_grandmaster(int64_t const now_ns, gptp::Announ
 void GptpAnnounceHandler::follow_path_trace(int64_t const now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace)
 {
     // Only the Announces of the grandmaster in force describe the path to it: not those of another
-    // domain's, nor those of this host's own gPTP instance before it follows another clock.
-    if (has_grandmaster() && announce.grandmaster_identity == grandmaster_identity_) {
+    // domain's, nor those of this host's own gPTP instance before it follows another clock. A path
+    // the follower tells stands over theirs.
+    if (!path_followed_ && has_grandmaster() && announce.grandmaster_identity == grandmaster_identity_) {
         set_path_trace(now_ns, announced_path(announce, path_trace));
     }
 }
 
 void GptpAnnounceHandler::follow_grandmaster(int64_t const now_ns, FollowedGrandmaster const& followed)
 {
-    if (source_ != GrandmasterSource::followed || followed.identity == grandmaster_identity_) {
+    if (source_ != GrandmasterSource::followed) {
         return;
     }
+    path_followed_ = followed.path_trace.has_value();
+    if (followed.identity != grandmaster_identity_) {
+        adopt_followed(now_ns, followed);
+    } else if (path_followed_ && has_grandmaster()) {
+        set_path_trace(now_ns, *followed.path_trace);  // the same grandmaster by another path
+    }
+}
+
+void GptpAnnounceHandler::adopt_followed(int64_t const now_ns, FollowedGrandmaster const& followed)
+{
     grandmaster_identity_ = followed.identity;
     if (!grandmaster_identity_.is_set()) {
         tell_grandmaster_lost(now_ns);
         return;
     }
     auto const announce = announce_of(followed);
-    set_path_trace(now_ns, announced_path(announce, AsPath{}));
+    set_path_trace(now_ns, followed.path_trace.value_or(announced_path(announce, AsPath{})));
     tell_grandmaster_changed(now_ns, announce);
 }
 
