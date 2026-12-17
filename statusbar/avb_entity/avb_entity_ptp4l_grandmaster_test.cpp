@@ -16,7 +16,10 @@
 
 using namespace statusbar;
 using statusbar::avb_entity::followed_grandmaster;
+using statusbar::avb_entity::gptp_state_for_ptp4l;
 using statusbar::avb_entity::ptp4l_has_grandmaster;
+using statusbar::avb_entity::ptp4l_names_grandmaster;
+using statusbar::avb_entity::ptp4l_report_settled;
 using statusbar::ptpclient::CurrentDataSet;
 using statusbar::ptpclient::ParentDataSet;
 using statusbar::ptpclient::PortState;
@@ -40,6 +43,26 @@ auto ptp4l(PtpManagementStatus const status, ieee::Eui64 const& gm, PortState co
         .grandmaster_priority2 = 248,
         .grandmaster_identity = gm};
     state.port_states[0] = port;
+    return state;
+}
+
+/// ptp4l() with @p ports ports, its port @p number in @p port followed (PtpManagementConfig::port_interface), every
+/// other port LISTENING, all of them told.
+auto followed(
+    PtpManagementStatus const status,
+    ieee::Eui64 const& gm,
+    PortState const port,
+    uint16_t const number = 1,
+    uint16_t const ports = 1) -> PtpManagementState
+{
+    auto state = ptp4l(status, gm, PortState::listening);
+    state.default_data_set = ptpclient::DefaultDataSet{.number_ports = ports, .clock_identity = kOwnClock};
+    for (uint16_t i = 0; i < ports; ++i) {
+        state.port_states.at(i) = PortState::listening;
+    }
+    state.port_states.at(number - 1U) = port;
+    state.port = gptp::SourcePortIdentity{gptp::ClockIdentity{kOwnClock}, number};
+    state.port_state = port;
     return state;
 }
 
@@ -103,6 +126,248 @@ TEST(ptp4l_grandmaster, the_domain_is_the_one_given)
 {
     auto const state = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);
     EXPECT_EQ(followed_grandmaster(state, 7).domain_number, uint8_t{7});
+}
+
+// One rule for both the kit's own ptp4l source and a host's supplied state: a clientOnly ptp4l (clockClass 255) or
+// one with priority1 255 names no grandmaster even with a port in MASTER (IEEE 802.1AS-2020 Clauses 8.6.2.1, 8.6.2.2).
+TEST(ptp4l_grandmaster, a_ptp4l_that_may_not_be_grandmaster_names_none_in_either_form)
+{
+    for (auto const field : {0, 1}) {
+        auto state = ptp4l(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master);
+        (field == 0 ? state.parent->grandmaster_priority1 : state.parent->grandmaster_clock_class) = 255;
+        EXPECT_FALSE(ptp4l_names_grandmaster(state));
+        EXPECT_FALSE(followed_grandmaster(state, 0).identity.is_set());
+        EXPECT_FALSE(gptp_state_for_ptp4l(state, 0).grandmaster.is_set());
+        auto with_port = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master);
+        (field == 0 ? with_port.parent->grandmaster_priority1 : with_port.parent->grandmaster_clock_class) = 255;
+        EXPECT_FALSE(gptp_state_for_ptp4l(with_port, 0).grandmaster.is_set());
+    }
+}
+
+// A host's gPTP state from ptp4l: the clock it follows with its PATH_TRACE_LIST, or its own clock as its own
+// grandmaster; a list that does not start at that grandmaster (an older one) gives the grandmaster then ptp4l's clock.
+TEST(ptp4l_grandmaster, the_supplied_state_is_the_grandmaster_with_its_path_trace)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::slave);
+    state.path_trace = ptpclient::PathTraceList{};
+    state.path_trace->path.push_back(kSwitch);
+    state.path_trace->path.push_back(kOwnClock);
+    auto gptp = gptp_state_for_ptp4l(state, 4);
+    EXPECT_TRUE(gptp.grandmaster == gptp::ClockIdentity{kSwitch});
+    EXPECT_FALSE(gptp.own_grandmaster);
+    EXPECT_EQ(gptp.domain_number, uint8_t{4});
+    EXPECT_EQ(gptp.path_trace.size(), size_t{2});
+    state.path_trace->path.front() = kOwnClock;  // another grandmaster's
+    gptp = gptp_state_for_ptp4l(state, 4);
+    EXPECT_EQ(gptp.path_trace.size(), size_t{2});
+    EXPECT_TRUE(gptp.path_trace.front() == kSwitch);
+    EXPECT_TRUE(gptp.path_trace.back() == kOwnClock);
+
+    EXPECT_TRUE(gptp.clock_identity == gptp::ClockIdentity{kOwnClock});  // ptp4l's DEFAULT_DATA_SET clockIdentity
+
+    auto const master = gptp_state_for_ptp4l(followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master), 0);
+    EXPECT_TRUE(master.grandmaster == gptp::ClockIdentity{kOwnClock});
+    EXPECT_TRUE(master.own_grandmaster);
+    auto const listening = gptp_state_for_ptp4l(followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::listening), 0);
+    EXPECT_FALSE(listening.grandmaster.is_set());
+    EXPECT_TRUE(listening.path_trace.empty());
+}
+
+// While a new grandmaster's PATH_TRACE_LIST is awaited the last path stands, so the path changes once per grandmaster,
+// when the new one's comes; with none held, none. Once the wait is over (a refusal) the grandmaster then ptp4l's clock.
+TEST(ptp4l_grandmaster, a_new_grandmasters_path_holds_the_last_one_until_it_comes)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::slave);
+    state.path_trace = ptpclient::PathTraceList{};
+    state.path_trace->path.push_back(kOwnClock);  // the last grandmaster's path
+    state.path_trace->path.push_back(kSwitch);
+    state.path_trace_awaited = true;
+    auto const held = gptp_state_for_ptp4l(state, 0);
+    EXPECT_TRUE(held.grandmaster == gptp::ClockIdentity{kSwitch});
+    EXPECT_EQ(held.path_trace.size(), size_t{2});
+    EXPECT_TRUE(held.path_trace.front() == kOwnClock);
+    state.path_trace.reset();
+    EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).path_trace.empty());
+    state.path_trace_awaited = false;
+    EXPECT_EQ(gptp_state_for_ptp4l(state, 0).path_trace.size(), size_t{2});
+}
+
+// A held list that is empty, the last grandmaster's parent sending no path trace, is that parent's empty list: while
+// the new grandmaster's is awaited the path is that grandmaster then ptp4l's clock, never empty while one is named,
+// and the same once its own empty list comes, so GET_AS_PATH changes once (IEEE 802.1AS-2020 10.3.11.2.1 (d)).
+TEST(ptp4l_grandmaster, a_held_empty_list_is_the_new_grandmaster_then_ptp4ls_clock)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::master, 2, 2);
+    state.path_trace = ptpclient::PathTraceList{};  // the last grandmaster's, empty
+    state.path_trace_awaited = true;
+    auto const held = gptp_state_for_ptp4l(state, 0);
+    EXPECT_EQ(held.path_trace.size(), size_t{2});
+    EXPECT_TRUE(held.path_trace.front() == kSwitch);
+    EXPECT_TRUE(held.path_trace.back() == kOwnClock);
+    state.path_trace_awaited = false;  // the new grandmaster's list, empty too
+    EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).path_trace == held.path_trace);
+}
+
+// A ptp4l whose parent sends no path trace (a PTPv1 or Dante grandmaster on another port) answers an empty
+// PATH_TRACE_LIST and sends none (IEEE 802.1AS-2020 Clause 10.3.11.2.1 (d)). The path is the grandmaster then
+// ptp4l's clock, the AVB_INTERFACE clock_identity, on the AVB port it serves as MASTER; its own grandmaster once.
+TEST(ptp4l_grandmaster, a_parent_without_a_path_trace_gives_the_grandmaster_then_ptp4ls_clock)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::master, 2, 2);
+    state.port_states[0] = PortState::slave;  // the grandmaster's port
+    state.path_trace = ptpclient::PathTraceList{};
+    auto const relayed = gptp_state_for_ptp4l(state, 0);
+    EXPECT_TRUE(relayed.grandmaster == gptp::ClockIdentity{kSwitch});
+    EXPECT_EQ(relayed.path_trace.size(), size_t{2});
+    EXPECT_TRUE(relayed.path_trace.front() == kSwitch);
+    EXPECT_TRUE(gptp::ClockIdentity{relayed.path_trace.back()} == relayed.clock_identity);
+    EXPECT_TRUE(relayed.clock_identity == gptp::ClockIdentity{kOwnClock});
+
+    state.path_trace.reset();  // refused: a ptp4l without PATH_TRACE_LIST
+    state.path_trace_refused = true;
+    EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).path_trace == relayed.path_trace);
+
+    auto own = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master);
+    own.path_trace = ptpclient::PathTraceList{};
+    auto const grandmaster = gptp_state_for_ptp4l(own, 0);
+    EXPECT_EQ(grandmaster.path_trace.size(), size_t{1});
+    EXPECT_TRUE(grandmaster.path_trace.front() == kOwnClock);
+}
+
+// AVB_INTERFACE's gPTP params are ptp4l's (IEEE 1722.1-2021 Clause 7.2.8): DEFAULT_DATA_SET's priorities and
+// clockQuality, the latter as GRANDMASTER_SETTINGS_NP last answered, with the followed port's intervals, whether or
+// not a grandmaster is named; none until the port's PORT_DATA_SET is known.
+TEST(ptp4l_grandmaster, the_instance_params_are_ptp4ls_defaults_and_the_followed_ports_intervals)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::master, 2, 2);
+    state.default_data_set->priority1 = 128;
+    state.default_data_set->clock_class = 248;
+    state.default_data_set->clock_accuracy = 0xFE;
+    state.default_data_set->offset_scaled_log_variance = 0xFFFF;
+    state.default_data_set->priority2 = 128;
+    EXPECT_FALSE(gptp_state_for_ptp4l(state, 0).instance_params.has_value());
+    state.port_intervals =
+        ptpclient::PortIntervals{.log_sync_interval = -3, .log_announce_interval = 0, .log_min_pdelay_req_interval = 0};
+    auto const params = gptp_state_for_ptp4l(state, 0).instance_params.value_or(nanoavb::PtpInstanceParams{});
+    EXPECT_EQ(params.priority1, uint8_t{128});
+    EXPECT_EQ(params.priority2, uint8_t{128});
+    EXPECT_EQ(params.clock_class, uint8_t{248});
+    EXPECT_EQ(params.offset_scaled_log_variance, uint16_t{0xFFFF});
+    EXPECT_EQ(params.log_sync_interval, int8_t{-3});
+
+    state.grandmaster_settings =
+        ptpclient::GrandmasterSettingsNp{.clock_class = 6, .clock_accuracy = 0x21, .offset_scaled_log_variance = 0x4E5D};
+    auto const set = gptp_state_for_ptp4l(state, 0).instance_params.value_or(nanoavb::PtpInstanceParams{});
+    EXPECT_EQ(set.clock_class, uint8_t{6});
+    EXPECT_EQ(set.clock_accuracy, uint8_t{0x21});
+    EXPECT_EQ(set.offset_scaled_log_variance, uint16_t{0x4E5D});
+    EXPECT_EQ(set.priority1, uint8_t{128});
+
+    state.port_state = PortState::faulty;  // its link out of the domain, no grandmaster: the instance's params still
+    EXPECT_FALSE(gptp_state_for_ptp4l(state, 0).grandmaster.is_set());
+    EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).instance_params == set);
+
+    // Its own grandmaster: PARENT_DATA_SET is its defaultDS, notified when a SET changes it.
+    auto own = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::master);
+    own.port_intervals = state.port_intervals;
+    own.parent->grandmaster_clock_class = 13;
+    auto const served = gptp_state_for_ptp4l(own, 0).instance_params.value_or(nanoavb::PtpInstanceParams{});
+    EXPECT_EQ(served.clock_class, uint8_t{13});
+    EXPECT_EQ(served.priority1, uint8_t{246});
+    EXPECT_EQ(served.priority2, uint8_t{248});
+}
+
+// A report says what ptp4l has chosen once it answers and has said every port's state (DEFAULT_DATA_SET's
+// numberPorts): after a fetch the PORT_DATA_SETs come one by one, and a first port alone says nothing yet, whether
+// ptp4l follows another clock or its own; an unreachable ptp4l, or one whose port count is unknown, neither.
+TEST(ptp4l_grandmaster, a_report_is_settled_once_every_port_has_a_state)
+{
+    EXPECT_FALSE(ptp4l_report_settled(PtpManagementState{}));
+    EXPECT_FALSE(ptp4l_report_settled(followed(PtpManagementStatus::unreachable, kSwitch, PortState::slave)));
+    for (auto const status : {PtpManagementStatus::no_grandmaster, PtpManagementStatus::locked}) {
+        auto state = followed(status, status == PtpManagementStatus::locked ? kSwitch : kOwnClock, PortState::master, 2, 2);
+        EXPECT_TRUE(ptp4l_report_settled(state));
+        auto const second = state.port_states[1];
+        state.port_states = {};
+        EXPECT_FALSE(ptp4l_report_settled(state));  // a fetch: the parent before any port
+        state.port_states[0] = PortState::faulty;
+        EXPECT_FALSE(ptp4l_report_settled(state));  // the first port alone
+        state.port_states[1] = second;
+        EXPECT_TRUE(ptp4l_report_settled(state));
+        state.default_data_set.reset();
+        EXPECT_FALSE(ptp4l_report_settled(state));
+    }
+}
+
+// The grandmaster is the clock's (parentDS, IEEE 1588-2019 Clause 8.2.3), on every port in its domain. One ptp4l
+// boundary clock following a grandmaster on its AES67 port 1 (SLAVE), the AVB port 2 a client-only standby in
+// LISTENING: the AVB interface names that grandmaster, locked, with a path ending at ptp4l's clock.
+TEST(ptp4l_grandmaster, a_listening_avb_port_names_the_grandmaster_its_clock_follows)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::listening, 2, 2);
+    state.port_states[0] = PortState::slave;
+    EXPECT_TRUE(ptp4l_has_grandmaster(state));
+    auto const gptp = gptp_state_for_ptp4l(state, 0);
+    EXPECT_TRUE(gptp.grandmaster == gptp::ClockIdentity{kSwitch});
+    EXPECT_FALSE(gptp.own_grandmaster);
+    EXPECT_EQ(gptp.path_trace.size(), size_t{2});
+    EXPECT_TRUE(gptp.path_trace.back() == kOwnClock);
+    EXPECT_TRUE(followed_grandmaster(state, 0).identity == gptp::ClockIdentity{kSwitch});
+}
+
+// The AVB port in any state of the domain has the clock's grandmaster: PASSIVE, MASTER (relaying it), PRE_MASTER,
+// UNCALIBRATED and SLAVE. FAULTY, DISABLED and INITIALIZING are out of the domain: none.
+TEST(ptp4l_grandmaster, the_avb_port_has_the_clocks_grandmaster_while_in_its_domain)
+{
+    auto state = followed(PtpManagementStatus::locked, kSwitch, PortState::passive, 2, 2);
+    state.port_states[0] = PortState::slave;
+    for (auto const avb :
+         {PortState::passive, PortState::master, PortState::pre_master, PortState::uncalibrated, PortState::slave}) {
+        state.port_state = avb;
+        state.port_states[1] = avb;
+        EXPECT_TRUE(gptp_state_for_ptp4l(state, 0).grandmaster == gptp::ClockIdentity{kSwitch});
+    }
+    for (auto const avb : {PortState::faulty, PortState::disabled, PortState::initializing}) {
+        state.port_state = avb;
+        state.port_states[1] = avb;
+        EXPECT_FALSE(ptp4l_has_grandmaster(state));
+        EXPECT_FALSE(gptp_state_for_ptp4l(state, 0).grandmaster.is_set());
+    }
+}
+
+// No grandmaster: ptp4l's clock follows none and no port is MASTER (all LISTENING), or ptp4l is unreachable. Its own
+// clock as grandmaster (a port MASTER) is named on the AVB port, LISTENING or MASTER.
+TEST(ptp4l_grandmaster, the_clock_without_a_grandmaster_names_none_and_its_own_names_itself)
+{
+    auto none = followed(PtpManagementStatus::no_grandmaster, kOwnClock, PortState::listening, 2, 2);
+    EXPECT_FALSE(ptp4l_has_grandmaster(none));
+    EXPECT_FALSE(gptp_state_for_ptp4l(none, 0).grandmaster.is_set());
+    auto unreachable = followed(PtpManagementStatus::unreachable, kSwitch, PortState::slave, 2, 2);
+    EXPECT_FALSE(gptp_state_for_ptp4l(unreachable, 0).grandmaster.is_set());
+
+    auto own = none;
+    own.port_states[0] = PortState::master;  // the other port: this clock is the grandmaster
+    auto const listening = gptp_state_for_ptp4l(own, 0);
+    EXPECT_TRUE(listening.grandmaster == gptp::ClockIdentity{kOwnClock});
+    EXPECT_TRUE(listening.own_grandmaster);
+    own.port_state = PortState::master;
+    own.port_states[1] = PortState::master;
+    EXPECT_TRUE(gptp_state_for_ptp4l(own, 0).own_grandmaster);
+}
+
+// A client told to follow a port ptp4l has not named gives an AVB interface no state; one told to follow none goes by
+// the clock alone.
+TEST(ptp4l_grandmaster, an_unnamed_followed_port_names_none_and_no_followed_port_the_clocks)
+{
+    auto no_such_port = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);
+    no_such_port.follows_port = true;
+    EXPECT_FALSE(gptp_state_for_ptp4l(no_such_port, 0).grandmaster.is_set());
+
+    auto unfollowed = ptp4l(PtpManagementStatus::locked, kSwitch, PortState::slave);  // no port_interface
+    EXPECT_TRUE(ptp4l_has_grandmaster(unfollowed));
+    auto const any_port = gptp_state_for_ptp4l(unfollowed, 0);
+    EXPECT_TRUE(any_port.grandmaster == gptp::ClockIdentity{kSwitch});
+    EXPECT_EQ(any_port.path_trace.size(), size_t{1});  // no DEFAULT_DATA_SET clock to end it with
 }
 
 // IEEE 1722.1-2021 7.4.40.2, GET_AVB_INFO: propagation_delay and AS_CAPABLE are the port's, as ptp4l tells them.
