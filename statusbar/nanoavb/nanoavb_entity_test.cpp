@@ -6584,6 +6584,64 @@ TEST(nanoavb_entity_aecp, non_aem_commands_get_not_implemented)
     EXPECT_EQ(sent.size(), size_t{1});
 }
 
+TEST(nanoavb_entity_milan_notify, get_counters_notifications_at_most_once_a_second_per_descriptor)
+{
+    auto model = create_test_model();
+    AemCommandHandler handler{model};
+    handler.set_entity_id(kEntity);
+    uint32_t value = 0;
+    handler.set_get_counters([&value](uint16_t type, uint16_t, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
+        if (type != DESCRIPTOR_STREAM_INPUT && type != DESCRIPTOR_AVB_INTERFACE) {
+            return false;
+        }
+        valid = 1U;
+        counters[0] = value;
+        return true;
+    });
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    auto const t0 = sm::TimePoint{} + std::chrono::seconds(100);
+    handler.set_event_time(t0);  // B's monitor timer runs from here
+    register_controller(handler, kEntity, kControllerB, kMacB);
+    sends.clear();
+    handler.set_counters_notification_hold(true);
+
+    handler.tick(t0);
+    value = 1;
+    EXPECT_EQ(handler.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, 0), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_COUNTERS, kMacB), 0);  // sent by tick()
+    handler.tick(t0 + std::chrono::milliseconds(1));
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_COUNTERS, kMacB), 1);  // the first at the next tick
+    // A descriptor without counters is refused as GET_COUNTERS would refuse it, and nothing is held.
+    EXPECT_EQ(handler.notify_counters_changed(DESCRIPTOR_STREAM_OUTPUT, 0), AEM_STATUS_NO_SUCH_DESCRIPTOR);
+
+    // Changes within the second are held back; another descriptor is not.
+    value = 2;
+    EXPECT_EQ(handler.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, 0), AEM_STATUS_SUCCESS);
+    value = 3;
+    EXPECT_EQ(handler.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, 0), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(handler.notify_counters_changed(DESCRIPTOR_AVB_INTERFACE, 0), AEM_STATUS_SUCCESS);
+    handler.tick(t0 + std::chrono::milliseconds(300));
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_COUNTERS, kMacB), 2);
+    handler.tick(t0 + std::chrono::milliseconds(1000));
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_COUNTERS, kMacB), 2);
+
+    // A second after the first: one notification, with the counters as they are then.
+    handler.tick(t0 + std::chrono::milliseconds(1001));
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_COUNTERS, kMacB), 3);
+    AemCountersPayload payload{};
+    span_load(payload, body_of(sends.back()).first(sizeof(AemCountersPayload)));
+    EXPECT_EQ(payload.descriptor_type.get(), DESCRIPTOR_STREAM_INPUT);
+    EXPECT_EQ(payload.counters[0].get(), 3U);
+    handler.tick(t0 + std::chrono::seconds(3));
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_COUNTERS, kMacB), 3);  // nothing pending
+
+    // Quiet for over a second: the next change goes at the next tick.
+    EXPECT_EQ(handler.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, 0), AEM_STATUS_SUCCESS);
+    handler.tick(t0 + std::chrono::seconds(3) + std::chrono::milliseconds(1));
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_COUNTERS, kMacB), 4);
+}
+
 // Without the hold (the default) each GET_COUNTERS notification goes when asked, tick() or not.
 TEST(nanoavb_entity_milan_notify, get_counters_notifications_are_not_held_by_default)
 {
@@ -6596,6 +6654,15 @@ TEST(nanoavb_entity_milan_notify, get_counters_notifications_are_not_held_by_def
     });
     std::vector<CapturedSend> sends;
     capture_sends(handler, sends);
+    auto const t0 = sm::TimePoint{} + std::chrono::seconds(100);
+    handler.set_event_time(t0);
+    register_controller(handler, kEntity, kControllerB, kMacB);
+    sends.clear();
+
+    handler.tick(t0);
+    EXPECT_EQ(handler.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, 0), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(handler.notify_counters_changed(DESCRIPTOR_STREAM_INPUT, 0), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_COUNTERS, kMacB), 2);
     handler.tick(t0 + std::chrono::seconds(2));
     EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_COUNTERS, kMacB), 2);  // nothing was held
 }
