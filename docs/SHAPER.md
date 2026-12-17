@@ -452,6 +452,60 @@ Advertise closes every stream at once. With
 `gate_talker_on_listener = false` every talker stream is admitted. Every kit talker stream is class A today (the kit
 declares only the class A SR domain); class B is laid out but stays empty.
 
+## Listener VLAN (the NIC's receive VLAN filter)
+
+Not shaping, but the same kind of NIC setup, on the listener side. A NIC
+with `rx-vlan-filter` on drops VLAN-tagged frames on a VID nobody
+registered before any socket sees them; on igb (i210) the filter is
+`on [fixed]`, so the listener's VID 2 stream frames never reached the stream
+RX socket although its multicast join was in place. The kernel registers a
+VID with the NIC (`ndo_vlan_rx_add_vid`) while a VLAN link on it exists,
+up or not. So when the blob declares stream inputs, `AvbEntityKit::start()`
+creates `<if>.<vid>` (`ip link add link <if> name <if>.<vid> type vlan id
+<vid>`, left down; the interface part is cut short past 15 characters) for
+the Class A VID in use, through `avb_entity::ListenerVlan`
+(`statusbar/avb_entity/avb_entity_listener_vlan.hpp`) over
+`net::vlan::VlanLinkClient` (`core/statusbar/net/net_vlan_link.hpp`), one
+per VID in the kit's `VlanFilterTable`. An adopted MSRP Domain VID moves it
+(the new VID held first, then the old one dropped), and
+the return to the configured VID on link up moves it back; `stop()` (and the
+kit's destructor) deletes it, only if the kit created it. A link already
+there (EEXIST: an operator's `ip link add ...`, or one a crashed run left)
+is used and never deleted; it is not checked, so a link of that name on
+another VID or parent leaves the VID unregistered (the kit logs a warning
+naming it). A failed create changes nothing and is tried again at the next
+VID change or `start()`. A down VLAN link accepts no addresses, and the
+stream RX socket (bound to the real device for all protocols) still sees the
+frames. Without CAP_NET_ADMIN (or 8021q) the kit logs a warning and goes on;
+on a filtering NIC the listener's streams then stay dropped. A talker-only
+entity creates nothing: transmitting tagged frames needs no filter entry.
+
+A Milan input settles on the VID its talker's probe answer names (Milan v1.3
+table refcounts each VID: the Class A VID is one holder and each settled
+input another, so a link is created at the first hold and deleted with the
+last, and a Domain move that lands on a VID an input uses, or leaves one,
+neither deletes nor re-creates that link. A link whose create was refused
+stays held and is tried again at the next hold of its VID. `stop()` deletes
+them all. A talker whose stream frames carry another VID than the probe
+answer's is not covered, and its Talker Advertise is not followed.
+
+A listener of IP streams on the SR class VLAN (AES67-2018 Annex C.1.1.2)
+constructs its `ListenerVlan` with `ListenerLinkUse::ip_multicast`: the link
+it creates is brought up with no address (`addrgenmode none`, then up), so a
+socket can join a group on it and the kernel reports the membership tagged
+with the VID, which an IGMP-snooping switch on that VLAN needs before it
+forwards the group (RFC 4541). IGMPv3 reports from an address-less link
+carry source 0.0.0.0 (RFC 3376 Section 4.2.13). A link already there (a
+crashed run's) is adopted: brought up the same way, and deleted at the end
+as if created. Up, the link sees the tagged frames an AF_XDP program passes
+to the stack (IGMP queries among them); frames redirected to a socket never
+reach it. A group left on the link is reported on a timer two jiffies on,
+which deleting the link cancels: leave before the link goes.
+
+```
+ip -d link show type vlan     # <if>.2@<if>: ... state DOWN ... vlan protocol 802.1Q id 2
+```
+
 ## Verifying on a target
 
 On an i210 (igb, 4 TX queues, 1 Gbit/s) with one admitted 8-channel INT_32
