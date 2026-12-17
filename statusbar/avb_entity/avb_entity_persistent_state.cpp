@@ -222,6 +222,12 @@ auto append_descriptor_tables(std::string& out, PersistentState const& state) ->
     return true;
 }
 
+struct DescriptorKey
+{
+    uint16_t type{0};
+    uint16_t index{0};
+};
+
 /// A table's descriptor_type and descriptor_index
 [[nodiscard]] auto descriptor_at(Table const& t) -> std::optional<DescriptorKey>
 {
