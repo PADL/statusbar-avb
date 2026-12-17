@@ -208,23 +208,18 @@ struct ListenerStreamSlot
 
 struct ListenerStreams
 {
-    /// @param lock_tolerance_ns  MEDIA_LOCKED step tolerance (config.lock_tolerance_ns).
-    /// @param sample_rate        Stream sample rate in Hz (96000 for AudioIO/AM824, 48000
-    ///                           for StereoIO) -- used for the media-lock nominal step.
-    /// Taking the two values it actually needs (rather than a whole entity config) lets
-    /// any listener entity reuse ListenerStreams, not just AvbEntityAudioIO.
+    /// @param lock_tolerance_ns  MEDIA_LOCKED step tolerance (config.lock_tolerance_ns); each
+    ///                           stream's nominal step is at its own format's rate.
     /// Room for @p max_streams stream inputs, the ones the model declares, taken from @p resource
     /// now; a further one is refused when it opens. Told nothing, room for MAX_ENTITY_STREAMS.
     ListenerStreams(
         uint32_t lock_tolerance_ns,
-        uint32_t sample_rate,
         nanoavb::NanoAvbComponents& components,
         std::atomic<int64_t> const& last_gptp_ns,
         StreamRxAudioSink* audio_sink,
         size_t const max_streams = MAX_ENTITY_STREAMS,
         std::pmr::memory_resource* const resource = std::pmr::get_default_resource())
         : lock_tolerance_ns_{lock_tolerance_ns}
-        , sample_rate_{sample_rate}
         , components_{components}
         , last_gptp_ns_{last_gptp_ns}
         , audio_sink_{audio_sink}
@@ -232,23 +227,14 @@ struct ListenerStreams
     {}
 
     /// Add an RX slot shaped by @p spec, constructing the kind-matching
-    /// deserializer. Pending set_consume(), set_consume_timed(), set_crf() and
-    /// set_media_timestamps() registrations for spec.index are bound here (a
-    /// media timestamp consumer only to an AM824 input). Errors: unsupported kind
-    /// (`other`), unknown rate, or more than MAX_ENTITY_STREAMS slots.
-    auto open_stream(StreamSpec const& spec) -> Status;
+    /// deserializer. Pending set_consume(), set_crf() and set_media_timestamps() registrations
+    /// for spec.index are bound here (a media timestamp consumer only to an AM824 input).
+    /// Errors: kind `other`, unknown rate, or more than MAX_ENTITY_STREAMS slots.
+    [[nodiscard]] auto open_stream(StreamSpec const& spec) -> Status;
 
-    /// AVB interface @p avb_interface's gPTP time less the stream timeline's, in nanoseconds, of any size
-    /// (two networks' grandmasters need share no epoch). The timeline is the one time every redundant pair
-    /// is rendered on. An input on that interface reads its frames against the timeline's time plus the
-    /// offset, and its presentation times are moved by it onto the timeline when its pair's primary
-    /// renders them.
-    ///
-    /// Interface 0's offset is 0 until it is told, which makes interface 0's gPTP time the timeline. An
-    /// owner that keeps a timeline of its own tells every interface's offset from it, interface 0's too:
-    /// when the primary network's grandmaster steps, it moves interface 0's offset by the step and leaves
-    /// the others', and the pair carries on from the secondary with nothing moved. An index past the last
-    /// is ignored. Any thread.
+    /// AVB interface @p avb_interface's gPTP time less interface 0's, in nanoseconds: the presentation
+    /// times of an input on that interface are moved by it onto interface 0's timeline when its pair's
+    /// primary renders them. Interface 0's is 0; an index past the last is ignored. Any thread.
     void set_interface_time_offset(uint16_t avb_interface, int64_t offset_ns) noexcept;
     [[nodiscard]] auto interface_time_offset(uint16_t const avb_interface) const noexcept -> int64_t
     {
@@ -314,6 +300,7 @@ struct ListenerStreams
     /// Write each input's presentation-margin histogram as CSV to
     /// "<stem>-in<index><ext>" of @p path. Returns how many were written.
     auto write_margin_histogram_csvs(std::string const& path) const -> size_t;
+
 
     /// Register a per-stream RX consumer for STREAM_INPUT @p stream_index:
     /// each decoded channel is delivered as floats with its reconstructed
@@ -753,6 +740,11 @@ struct ListenerStreams
     void defer_crf(uint16_t stream_index, StreamCrfFn fn);
     /// As defer_crf(); false when there is no room to keep it.
     [[nodiscard]] auto defer_media_timestamps(uint16_t stream_index, StreamMediaTimestampFn fn) -> bool;
+    /// Build @p slot's deserializer for @p spec: what open_stream and
+    /// reformat_stream share. Errors as open_stream's.
+    [[nodiscard]] static auto shape(ListenerStreamSlot& slot, StreamSpec const& spec) -> Status;
+    /// Apply @p spec to the newly shaped @p slot, bind its pending callbacks and tell the input hook.
+    void begin_slot(ListenerStreamSlot& slot, StreamSpec const& spec);
 
     /// open_stream() but for the notice: the slot and its deserializer.
     auto open_slot(StreamSpec const& spec) -> Status;
@@ -764,7 +756,6 @@ struct ListenerStreams
     /// Margin histogram range for new slots (set_presentation_offset_ns).
     stats::AtomicHistogramConfig margin_histogram_config_{
         StreamInputCounters::margin_histogram_config_for(StreamInputCounters::DEFAULT_PRESENTATION_OFFSET_NS)};
-    uint32_t sample_rate_;                    ///< stream sample rate (Hz) for the media-lock nominal step
     nanoavb::NanoAvbComponents& components_;  ///< for acmp_listener (connection state) + msrp_handler (reservation)
     std::atomic<int64_t> const& last_gptp_ns_;
     /// Told what each input receives (set_on_input_changed). Reactor thread.
