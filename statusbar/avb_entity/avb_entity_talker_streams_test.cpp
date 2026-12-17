@@ -1564,6 +1564,43 @@ TEST(raw_crf, transmit_without_a_socket_sends_nothing)
     EXPECT_FALSE(talker.transmit_crf_raw(not_crf, one));
 }
 
+// Milan v1.2 Section 4.3.5.2 / AVTP 4.4.4.7: the raw serializers carry the tu
+// bit they are given (TalkerStreams passes timestamp_uncertain()).
+TEST(raw_tu, aaf_and_crf_carry_the_timestamp_uncertain_bit)
+{
+    avtp::AafStreamOutputContext aaf{
+        avtp::StreamId{}, avtp::AafFormat::int_32bit, avtp::AafSampleRate::rate_48_khz, 2, 32, /*pres_offset=*/0};
+    std::array<uint8_t, 128> frame{};
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    size_t len = avb_entity::serialize_aaf_raw(aaf, frame, 6, 0, 1'000, render);
+    EXPECT_FALSE(avtp::aaf_parse_header(std::span<uint8_t const>{frame.data(), len})->tu());
+    len = avb_entity::serialize_aaf_raw(aaf, frame, 6, 6, 126'000, render, /*timestamp_uncertain=*/true);
+    EXPECT_TRUE(avtp::aaf_parse_header(std::span<uint8_t const>{frame.data(), len})->tu());
+
+    avtp::CrfStreamOutputContext crf{avtp::StreamId{}, avtp::CrfType::audio_sample, 48'000, avtp::CrfPull::multiply_1_0, 96, 1};
+    std::array<uint64_t, 1> const ts{0x0123'4567'89AB'CDEFULL};
+    std::array<uint8_t, avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE> crf_frame{};
+    EXPECT_EQ(avb_entity::serialize_crf_raw(crf, crf_frame, ts), crf_frame.size());
+    EXPECT_FALSE(avtp::crf_parse_header(crf_frame)->tu());
+    EXPECT_EQ(avb_entity::serialize_crf_raw(crf, crf_frame, ts, /*timestamp_uncertain=*/true), crf_frame.size());
+    EXPECT_TRUE(avtp::crf_parse_header(crf_frame)->tu());
+}
+
+// IEEE 1722-2016 Clause 4.4.4.3: the raw AAF serializer carries the mr bit it is given, beside tu.
+TEST(raw_mr, an_aaf_frame_carries_the_media_clock_restart_bit)
+{
+    avtp::AafStreamOutputContext aaf{
+        avtp::StreamId{}, avtp::AafFormat::int_32bit, avtp::AafSampleRate::rate_48_khz, 2, 32, /*pres_offset=*/0};
+    std::array<uint8_t, 128> frame{};
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    size_t len = avb_entity::serialize_aaf_raw(aaf, frame, 6, 0, 1'000, render);
+{
+    ptpclient::MediaClockGenerator media_clock{};
+    std::atomic<int64_t> last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3}, media_clock, last_gptp_ns, nullptr};
+    constexpr int64_t t0 = 5'000'000'000;
+    talker.notify_grandmaster_changed(t0);
     auto* slot = talker.slot_for(1);
     avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
     avb_entity::StreamRawRenderFn const refuse = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return false; };
