@@ -998,6 +998,14 @@ void ListenerStreams::close_rx() noexcept
     ports_.fill(nullptr);
 }
 
+void ListenerStreams::release_connections(sm::TimePoint const now)
+{
+    for (auto& slot : slots_) {
+        publish_rx_stream(slot, 0);  // no frame is this input's any more
+        release_connection(slot.connection, now);
+    }
+}
+
 auto ListenerStreams::take_rx_frame(StreamPort& port, net::RxTimePoint const rx_now) -> std::optional<size_t>
 {
     StreamPort::Guard const guard{port};
