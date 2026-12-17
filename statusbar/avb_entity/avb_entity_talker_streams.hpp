@@ -47,6 +47,7 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -166,8 +167,6 @@ struct TalkerStreams
         , last_gptp_ns_{last_gptp_ns}
         , mem_resource_{memory_resource}
         , held_bytes_{held_rooms(config, memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource())}
-        , frame_room_(frame_octets(config), memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource())
-        , sample_room_(frame_octets(config) / 2, memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource())
     {
         for (size_t i = 0; i < vlan_ids_.size(); ++i) {
             vlan_ids_.at(i).store(config_.vlan_id, std::memory_order_relaxed);
@@ -678,6 +677,12 @@ struct TalkerStreams
     std::atomic<int64_t> const& last_gptp_ns_;
     std::pmr::memory_resource* mem_resource_;
 
+    /// send_serialized() while frames are dropped late (drop_late): the AVTPDU rendered into tx_buf_, counted
+    /// in late_drops() when made, and not sent: false.
+    template <typename Serialize>
+    [[nodiscard]] auto drop_late_frame(size_t max_frame, Serialize const& serialize) -> bool;
+    /// send_serialized() on a @p port only this thread drives: the AVTPDU rendered into the port's slot.
+    template <typename Context, typename Serialize>
     // Owned TX state.
     sg14::inplace_vector<TalkerStreamSlot, MAX_ENTITY_STREAMS> slots_{};
     /// Per-stream STOP_STREAMING latches (see set_stream_stopped).
@@ -705,6 +710,7 @@ struct TalkerStreams
     [[nodiscard]] auto mr_requests(uint16_t stream_index) const noexcept -> uint32_t;
     /// Whether @p slot owes a toggle of mr: a request or a re-anchor it has not followed. Media thread.
     [[nodiscard]] auto restart_owed(TalkerStreamSlot const& slot) const noexcept -> bool;
+    /// drop_late(): whether the frames made now are dropped, and how many were. The media thread sets it.
     /// One AVTP stream frame of @p slot to its destination, out of the port of
     /// its AVB interface (nothing without one): VLAN tag from config_, source
     /// the port's address, recorded to the pcap tap when that is armed.
@@ -727,6 +733,7 @@ struct TalkerStreams
     /// AVB interface @p avb_interface's port to @p port when it is open, else none; port_ follows.
     void bind_port(uint16_t avb_interface, StreamPort& port) noexcept;
 
+    /// Each AVB interface's stream port (open_tx, open_tx_on), null where none is bound; borrowed.
     /// Each AVB interface's stream port (open_tx, open_tx_on), null where none is bound.
     std::array<StreamPort*, nanoavb::MAX_AVB_INTERFACES> ports_{};
     /// The first port bound, null with none: whether there is a port at all.
