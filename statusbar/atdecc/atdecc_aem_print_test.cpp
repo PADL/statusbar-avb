@@ -1541,6 +1541,42 @@ auto holds(DescriptorStream const& loaded, std::span<Eui64 const> formats) -> bo
 
 }  // namespace
 
+// As a 1722.1-2013 entity sends it (formats at 132, twelve of them): it parses, and each format
+// prints where it was received.
+TEST(aem_stream_formats_offset, a_2013_descriptor_prints_each_format)
+{
+    auto const formats = test_formats(12);
+    auto const wire = stream_wire(132, formats);
+    EXPECT_TRUE(parse_descriptor(wire).has_value());
+    auto const out = formatted(wire);
+    EXPECT_NE(out.find(text_of(formats.front())), std::string::npos);
+    EXPECT_NE(out.find(text_of(formats.back())), std::string::npos);
+    EXPECT_EQ(out.find("Failed to parse"), std::string::npos);
+}
+
+// A count no descriptor can hold, and formats_offset past the end with formats to read there, are refused.
+TEST(aem_stream_formats_offset, a_count_or_offset_past_the_end_is_refused)
+{
+    auto huge = stream_wire(132, test_formats(1));
+    span_store(make_span(huge, {.start = offsetof(DescriptorStream, number_of_formats), .length = 2}), doublet_t{0xFFFF});
+    EXPECT_FALSE(parse_descriptor(huge).has_value());
+    auto far = stream_wire(132, test_formats(1));
+    span_store(make_span(far, {.start = offsetof(DescriptorStream, formats_offset), .length = 2}), doublet_t{400});
+    EXPECT_FALSE(parse_descriptor(far).has_value());
+    auto const shifted = stream_wire(132, test_formats(1));  // fits at 132, not at 138
+    auto moved = shifted;
+    span_store(make_span(moved, {.start = offsetof(DescriptorStream, formats_offset), .length = 2}), doublet_t{138});
+    EXPECT_FALSE(parse_descriptor(moved).has_value());
+}
+
+// A descriptor listing no formats parses whatever its formats_offset says: there is nothing to read there.
+TEST(aem_stream_formats_offset, no_formats_parse_at_any_offset)
+{
+    auto wire = stream_wire(138, {});
+    span_store(make_span(wire, {.start = offsetof(DescriptorStream, formats_offset), .length = 2}), doublet_t{400});
+    EXPECT_TRUE(parse_descriptor(wire).has_value());
+}
+
 TEST(aem_stream_formats_offset, a_2021_descriptor_loads_as_it_is)
 {
     auto const formats = test_formats(5);
