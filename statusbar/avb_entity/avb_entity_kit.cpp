@@ -14,6 +14,7 @@
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
+#include "statusbar/net/net_interface_info.hpp"
 #include "statusbar/tsn/tsn.hpp"
 
 #include <algorithm>
@@ -1433,7 +1434,6 @@ void AvbEntityKit::follow_domain(uint16_t const avb_interface, DomainInfo const&
         host_.register_vlan(avb_interface, domain.sr_class_vid, now);
     }
     move_talker_streams_to(avb_interface, domain, now);
-    (void)host_.components().aem_handler.notify_avb_info_changed(avb_interface);
     host_.ctl_log().status(
         "msrp: the Class A domain in force on interface {}: priority {} vlan {} ({})",
         avb_interface,
@@ -1443,6 +1443,19 @@ void AvbEntityKit::follow_domain(uint16_t const avb_interface, DomainInfo const&
                                                                                  : logging::lit("adopted from the wire"));
 }
 
+void AvbEntityKit::follow_class_a_filter([[maybe_unused]] uint16_t const vid)
+{
+#if defined(__linux__)
+    // Past the NIC's receive VLAN filter; the new VID held before the old is dropped, so a
+    // link an input also holds stays as it is.
+    vlan_filters_.hold(vid);
+    vlan_filters_.drop(std::exchange(class_a_filtered_, vid));
+#endif
+}
+
+void AvbEntityKit::move_vlan_registrations(
+    uint16_t const avb_interface, uint16_t const old_vlan, uint16_t const new_vlan, TimePoint const now)
+{
     host_.components().mvrp(avb_interface).withdraw_vlan(old_vlan, now);
     host_.register_vlan(avb_interface, new_vlan, now);
     // Keep the VIDs settled listener streams still use (the inputs' VLANs are interface 0's).
@@ -3269,6 +3282,8 @@ auto AvbEntityKit::output_channels(uint16_t const index) const noexcept -> uint1
 {
     auto const* const it = std::ranges::find(talker_specs_, index, &StreamSpec::index);
     return it == talker_specs_.end() ? uint16_t{0} : it->format.channels;
+            if (stream_index < input_vid_.size()) {
+                leave_sink_vlan(std::exchange(input_vid_[stream_index], uint16_t{0}), now);
 auto AvbEntityKit::apply_pair_presentation_offset(uint16_t const idx, uint32_t const offset_ns) -> uint8_t
 {
     // Milan v1.3 8.3.2.3.2: both streams of a redundant pair take the offset; the peer's is notified
@@ -3284,6 +3299,7 @@ auto AvbEntityKit::apply_pair_presentation_offset(uint16_t const idx, uint32_t c
     }
     host_.components().aem_handler.call_after_response([this, other = *peer] { notify_presentation_offset(other); });
     return atdecc::AEM_STATUS_SUCCESS;
+{
 auto AvbEntityKit::setup_maap_addresses(net::MessageReactor& reactor, TimePoint const now) -> Status
 {
     for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
@@ -3416,6 +3432,14 @@ auto AvbEntityKit::open_talker_streams() -> Status
     for (auto const& spec : talker_specs_) {
         return status;
     }
+#if defined(__linux__)
+    // The VID's tagged stream frames must get past the NIC's VLAN filter.
+    // Never fatal: without CAP_NET_ADMIN this only warns.
+    // (A control bound before start() -- a test's -- is used as it is.)
+    if (!vlan_filters_.bound()) {
+        open_listener_vlan_filter();
+    }
+#endif
     if (auto rx = listener_->attach_rx(stream_ports_[0], rx_static_groups_, reactor, config_.stream_rx_rt_timer)) {
         rt_rx_handlers_.at(0) = std::move(*rx);
     } else {
@@ -3427,6 +3451,22 @@ auto AvbEntityKit::open_talker_streams() -> Status
             rt_rx_handlers_.at(i) = std::move(*rx);
         }
     }
+#if defined(__linux__)
+void AvbEntityKit::bind_listener_vlan(net::vlan::VlanControl& control, int const ifindex)
+{
+    if (listener_ == nullptr) {
+        return;
+    }
+    vlan_filters_.bind(control, config_.interface_name, ifindex);
+    class_a_filtered_ = current_vlan_id();
+    vlan_filters_.hold(class_a_filtered_);
+    for (auto const vid : input_vid_) {
+        vlan_filters_.hold(vid);  // the inputs settled before (0: none)
+    }
+}
+#endif
+
+auto AvbEntityKit::stop(TimePoint const now) -> Status
     }
 }
 
