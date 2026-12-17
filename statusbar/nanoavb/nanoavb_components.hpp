@@ -31,6 +31,7 @@
 #include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/status/status.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
