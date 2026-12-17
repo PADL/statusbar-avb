@@ -3704,6 +3704,62 @@ TEST(msrp_quiet_opportunity, an_opportunity_nobody_asked_for_sends_nothing)
 
 namespace {
 
+/// One TalkerAdvertise (or TalkerFailed) MSRPDU message: one value, one event.
+auto talker_message(TalkerAdvertiseFirstValue const& fv, AttributeEvent const event) -> std::vector<uint8_t>
+{
+    std::array<uint8_t, 25> bytes{};
+    (void)store_unchecked(std::span<uint8_t>(bytes), fv);
+    return build_vector_pdu(AttributeType::TalkerAdvertise, 25, bytes, {event});
+}
+auto talker_message(TalkerFailedFirstValue const& fv, AttributeEvent const event) -> std::vector<uint8_t>
+{
+    std::array<uint8_t, 34> bytes{};
+    (void)store_unchecked(std::span<uint8_t>(bytes), fv);
+    return build_vector_pdu(AttributeType::TalkerFailed, 34, bytes, {event});
+}
+/// A participant with Milan's immediate leave, counting the Talker leaves and Failed registrations it reports.
+struct TalkerRig
+{
+    MsrpParticipant p;
+    TestClock clock{};
+    int leaves{0};
+    int failed{0};
+
+    TalkerRig()
+        : p{test_msrp_config(), 0xa00e}
+    {
+        p.set_instant_leave(true);
+        p.start(clock.now);
+        p.subscribe(Observer{
+            .on_talker_failed = [this](TalkerFailedFirstValue const&, Operation) { ++failed; },
+            .on_talker_leave = [this](tsn::StreamId const&) { ++leaves; },
+        });
+    }
+    void receive(std::vector<uint8_t> const& pdu) { p.receive_pdu(std::span<uint8_t const>(pdu.data(), pdu.size()), clock.now); }
+};
+
+}  // namespace
+
+// A Talker attribute's Lv on another VLAN than the one registered for its StreamID leaves an attribute not
+// registered: the registered one stays, and no leave is reported.
+TEST(msrp_participant, an_lv_on_another_vlan_leaves_the_registered_talker_advertise)
+{
+    TalkerRig rig{};
+    auto const ta = make_talker_adv(0x0011);
+    rig.receive(talker_message(ta, AttributeEvent::New));
+    auto other = ta;
+    other.vlan_identifier = 3;
+    rig.receive(talker_message(other, AttributeEvent::Lv));
+    auto const* registered = rig.p.find_registered_talker_advertise(ta.stream_id);
+    EXPECT_NE(registered, nullptr);
+    EXPECT_EQ(registered != nullptr ? registered->vlan_identifier.get() : uint16_t{0}, ta.vlan_identifier.get());
+    EXPECT_EQ(rig.leaves, 0);
+    rig.receive(talker_message(ta, AttributeEvent::Lv));
+    EXPECT_EQ(rig.p.find_registered_talker_advertise(ta.stream_id), nullptr);
+    EXPECT_EQ(rig.leaves, 1);
+}
+namespace {
+
 /// a declares a Talker Advertise, b registers it and declares a Ready Listener for it, a registers
 /// that: the reservation of a stream across one link, both ends settled.
 auto settle_talker_and_listener(MsrpParticipant& a, MsrpParticipant& b, Fabric& fab, TestClock& clock) -> StreamId
