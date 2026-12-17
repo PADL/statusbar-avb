@@ -595,6 +595,13 @@ class MsrpParticipantT
     /// the bridge keeps the reservations until its own LeaveAll lapses.
     void transmit_pending(TimePoint now);
 
+    /// A run resumed after a stop (withdraw_all() with no tick since): every peer registration, Talkers,
+    /// Listeners and Domains, is forgotten and reported as a leave (Flush!, Clause 10.7.5.2), then leave_all()
+    /// asks the peer for what it still declares; a talker gone meanwhile is not treated as registered.
+    void resume(TimePoint now);
+    /// A LeaveAll sent now (Clause 10.7.5.8), suppress_leaveall() or not: our declarations re-declared in it,
+    /// the peer asked to re-declare its own.
+    void leave_all(TimePoint now);
     /// The link came back after it went away (IEEE 802.1Q 10.3): what the peer had declared is
     /// forgotten, each registration with its Leave to the observers (Flush!, 10.7.5.2), every
     /// declaration of ours goes out again (Re-declare!, 10.7.5.3), and with them a LeaveAll (the
@@ -822,11 +829,16 @@ class MsrpParticipantT
     //
     // Timer expiry handlers
     //
+    /// Flush! into the registrar of each registered record of `records`, `notify_leave`(record) for each.
+    template <typename Records, typename NotifyLeave>
+    void flush_registered(Records& records, TimePoint now, NotifyLeave const& notify_leave);
     void on_join_timer(TimePoint now);
     void on_leave_timer(TimePoint now);
     /// The scheduler's Leave slot from the Registrars still in Lv.
     void rearm_leave_timer() noexcept;
     void on_leaveall_timer(TimePoint now);
+    /// Our applicants' TxLeaveAll and the PDU carrying the LeaveAll flag, the LeaveAll FSM Active.
+    void send_leave_all(TimePoint now);
     void on_periodic_timer(TimePoint now);
     /// The timers that expired in one tick(), each given its turn.
     void run_expired_timers(mrp::TimerScheduler::Expired const& expired, TimePoint now);
