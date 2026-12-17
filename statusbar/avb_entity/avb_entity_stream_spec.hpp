@@ -229,6 +229,8 @@ inline constexpr uint32_t CLASS_A_PACKETS_PER_SEC = 8000;
     return format.aaf_samples_per_frame != 0 ? format.aaf_samples_per_frame : aaf_table_samples_per_pdu(format.sample_rate_hz);
 }
 
+/// The byte Milan v1.3 Table 4.4 adds for a sampling clock a little faster than nominal, to the
+/// frame after the minimum-size rule (step 3).
 inline constexpr uint16_t MILAN_TSPEC_SPARE_BYTES = 1;
 /// The most channels an AAF stream input decodes.
 inline constexpr uint16_t MAX_AAF_INPUT_CHANNELS = 64;
@@ -283,6 +285,9 @@ struct TSpec
 {
     uint16_t max_frame_size{0};       ///< L2 payload octets (MaxFrameSize)
     uint16_t max_interval_frames{1};  ///< frames per class measurement interval (MaxIntervalFrames)
+    /// Octets the shaper adds to each frame after the minimum-size rule, not declared (Milan
+    /// v1.3 Table 4.4 step 3: MILAN_TSPEC_SPARE_BYTES).
+    uint16_t clock_drift_bytes{0};
 
     auto operator==(TSpec const&) const noexcept -> bool = default;
 };

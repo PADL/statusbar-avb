@@ -1166,6 +1166,11 @@ class NanoAvbNetHandlers
     [[nodiscard]] auto make_atdecc_handler() -> std::unique_ptr<AtdeccNetHandler>;
     /// The ATDECC handler's ACMP: the filter of its interface, and the Milan pair, held or shared.
     void wire_acmp(AtdeccNetHandler& atdecc);
+    /// The ATDECC handler, in the reactor when its socket or a local port opened: tick-only
+    /// without the socket, it still serves the local port and runs the ADP/ACMP/AEM timers.
+    [[nodiscard]] auto place_atdecc_handler(net::MessageReactor& reactor) -> AtdeccNetHandler*;
+    /// Open the configured local ATDECC port into @p reactor and attach it to @p atdecc.
+    void open_local_port(net::MessageReactor& reactor, AtdeccNetHandler& atdecc);
     void wire_discovery_ageout();
 
     std::string interface_name_;

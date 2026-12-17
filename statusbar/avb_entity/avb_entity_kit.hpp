@@ -796,6 +796,14 @@ class AvbEntityKit
         if (!milan || spec.format.kind == StreamKind::am824) {
             return TSpec{.max_frame_size = srp_max_frame_size(spec.format), .max_interval_frames = 1};
         }
+        return TSpec{
+            .max_frame_size = milan_srp_max_frame_size(spec.format),
+            .max_interval_frames = 1,
+            .clock_drift_bytes = MILAN_TSPEC_SPARE_BYTES};
+    }
+    /// talker_tspec under this entity's profile (milan_profile()).
+    [[nodiscard]] auto talker_tspec(StreamSpec const& spec) const noexcept -> TSpec { return talker_tspec(spec, milan_profile()); }
+
     // --- Stream socket health (after start()) ---------------------------------
     /// Why start() could not open the stream TX socket (empty: it opened); the kit carries on
     /// without it, a control-plane-only entity.
@@ -910,6 +918,20 @@ class AvbEntityKit
     /// Say in the ENTITY descriptor and in ADP what a Milan PAAD-AE is held
     /// to say of itself (Milan v1.3 5.3.3.1, 5.6.2).
     void advertise_milan_capabilities();
+    /// The features_flags of GET_MILAN_INFO: the configuration's, with MVU_BINDING set under
+    /// the Milan profile and clear under any other, and signal presence when reported.
+    [[nodiscard]] auto milan_features_flags() const noexcept -> uint32_t;
+    /// The CLOCK_DOMAINs the model has, at most AemCommandHandler::MAX_CLOCK_DOMAINS.
+    [[nodiscard]] auto clock_domain_count() const -> size_t;
+    /// @p text as a Milan version word, or @p fallback (logged against the
+    /// configuration key @p key) when it is not dotted numbers.
+    [[nodiscard]] auto milan_version_or(std::string const& text, uint32_t fallback, std::string_view key) -> uint32_t;
+    /// Let go of the data plane start() built: the RX handler kept for an RX
+    /// timer, the talker's and the listener's slots, then the port. What the
+    /// next start() opens is then the whole of it, as on a first start.
+    void close_streams() noexcept;
+    /// What this start alone holds let go at stop(): its Link Up seen, its upstream offsets' reader.
+    void end_start() noexcept;
     /// The ACMP third, for whichever ACMP the components run.
     /// (apply_presentation_offset), said in the log and saved. Its AEM status.
     [[nodiscard]] auto change_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
@@ -1314,6 +1336,18 @@ class AvbEntityKit
     /// The formats saved before the last stop, back to the stream inputs.
     void restore_input_formats();
 
+    //
+    // Construction phases
+    //
+
+    /// GET_MILAN_INFO's features and the outputs' signal presence (construction).
+    void configure_milan();
+    /// The IDENTIFY control shown on the configured LED (identify_led), when one is named.
+    void show_identify_on_led();
+    /// The IDENTIFY control went on or off: the LED follows, and the log says so.
+    void on_identify_changed(bool identifying);
+    /// The talker streams' ACMP identities, address validity and presentation offsets.
+    void configure_talker_streams();
     /// The constructor's hooks: the storage handler's, then the audio mappings'.
     void install_hooks();
     /// What a start puts back for the stream inputs, in the order each needs the one before:
@@ -1545,8 +1579,6 @@ class AvbEntityKit
     /// Say in the ENTITY descriptor and in ADP what a Milan PAAD-AE is held
     /// to say of itself (Milan v1.3 5.3.3.1, 5.6.2).
     void advertise_milan_capabilities();
-    /// The features_flags of GET_MILAN_INFO: the configuration's, with
-    /// MVU_BINDING set under the Milan profile and clear under any other.
     [[nodiscard]] auto milan_features_flags() const noexcept -> uint32_t;
     /// @p text as a Milan version word, or @p fallback (logged against the
     /// configuration key @p key) when it is not dotted numbers.
