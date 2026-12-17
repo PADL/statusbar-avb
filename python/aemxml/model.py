@@ -269,6 +269,13 @@ STREAM_FLAGS_NAMES: dict[str, int] = {
     "SUPPORTS_NO_SRP": 0x8000,
 }
 
+# STREAM_PORT_INPUT/OUTPUT port_flags (IEEE 1722.1-2021 Clause 7.2.13.1).
+PORT_FLAGS_NAMES: dict[str, int] = {
+    "CLOCK_SYNC_SOURCE": 0x0001,
+    "ASYNC_SAMPLE_RATE_CONV": 0x0002,
+    "SYNC_SAMPLE_RATE_CONV": 0x0004,
+}
+
 JACK_FLAGS_NAMES: dict[str, int] = {
     "CLOCK_SYNC_SOURCE": 0x0001,
     "CAPTIVE": 0x0002,
@@ -360,6 +367,13 @@ class AudioCluster:
     # The symbol of the signal source (JSON "signal"); flatten() resolves it
     # into signal_type / signal_index.
     signal_symbol: str | None = None
+
+
+# The most mappings one AUDIO_MAP descriptor carries (IEEE 1722.1-2021
+# 7.2.19.1 number_of_mappings: 62, the 508-octet descriptor less its 8-octet
+# header, 8 octets a mapping; atdecc::aem::DescriptorAudioMap::MAX_MAPPINGS).
+# A stream port with more mappings spreads them over consecutive AUDIO_MAPs.
+AUDIO_MAP_MAX_MAPPINGS = 62
 
 
 @dataclass
@@ -1060,4 +1074,11 @@ class Entity:
     group_name: str = ""
     serial_number: str = ""
     schema_year: int = 2021
+    # The entity's ATDECC profile, a property of the device model: True for
+    # Milan, False for classic IEEE 1722.1, None when the model does not say
+    # (the kit then runs Milan). Not part of any descriptor: it is carried in
+    # the blob's symbol table only, as the ENTITY descriptor's well-known
+    # symbol ENTITY_PROFILE_MILAN_SYMBOL or ENTITY_PROFILE_CLASSIC_SYMBOL
+    # (flatten.py), so nothing a controller reads changes.
+    milan: bool | None = None
     configurations: list[Configuration] = field(default_factory=list)
