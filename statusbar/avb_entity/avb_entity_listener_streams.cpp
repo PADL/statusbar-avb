@@ -40,6 +40,7 @@ auto kind_lit(ListenerStreamSlot const* slot)
     if (slot == nullptr) {
         return logging::lit("?");
     }
+    switch (slot->kind.load(std::memory_order_relaxed)) {
         case StreamKind::am824:
             return logging::lit("AM824");
         case StreamKind::aaf:
@@ -137,8 +138,40 @@ auto am824_timed_packet(
     return StreamRxPacket{
         .stream_index = stream_index,
         .fmt = StreamAudioFormat::am824_mbla,
+        .bytes_per_sample = static_cast<uint8_t>(avtp::Am824Pdu::BYTES_PER_SAMPLE),
+        .payload = payload.first(std::min(payload.size(), bytes)),
+        .frames = frames,
+        .channels = channels,
+        .pts_ns = pts_ns,
+        .pts_valid = ctx.has_valid_anchor,
         .tu = pdu.stream_header.tu(),
         .mr = pdu.stream_header.mr(),
+        .sequence_num = pdu.sequence_num()};
+}
+
+auto am824_rx_packet(
+    uint16_t const stream_index,
+    avtp::Am824StreamInputContext& ctx,
+    avtp::Am824Pdu const& pdu,
+    std::span<uint8_t const> const payload,
+    uint64_t const gptp_now_ns) noexcept -> StreamRxPacket
+{
+    uint8_t const channels = ctx.config.channel_count;
+    uint8_t const samples = am824_rx_samples(channels, payload.size());
+    if (!avtp::is_valid_am824_deserialize_params<avtp::Am824Pdu::MAX_CHANNELS, avtp::Am824Pdu::MAX_SAMPLES_PER_PACKET>(
+            samples, channels)) {
+        return StreamRxPacket{.stream_index = stream_index, .fmt = StreamAudioFormat::am824_mbla, .channels = channels};
+    }
+    ctx.process_packet_header(pdu, samples, gptp_now_ns);
+    return am824_timed_packet(stream_index, ctx, pdu, payload, samples, ctx.compute_base_pts_ns());
+}
+
+auto am824_header_matches_format(StreamFormatFields const& format, avtp::Am824Pdu const& pdu) noexcept -> bool
+{
+    return format.kind == StreamKind::am824 && pdu.channel_count() == format.channels &&
+        avtp::am824_sample_rate_hz(pdu.sample_rate()) == format.sample_rate_hz;
+}
+
 auto ListenerStreams::shape(ListenerStreamSlot& slot, StreamSpec const& spec) -> Status
 {
     switch (spec.format.kind) {
@@ -344,11 +377,23 @@ auto ListenerStreams::received_format(ListenerStreamSlot const& slot) noexcept -
 
 void ListenerStreams::offer_aaf_to_sink(ListenerStreamSlot const& slot, std::span<uint8_t const> const audio)
 {
+    // The accepted audio to the RX sink, which decides whether to consume it, at the width the input was opened with.
+    if (audio_sink_ == nullptr || !slot.aaf.has_value()) {
+        return;
+    }
+    if (auto const sources = channel_sources(slot.spec.index)) {
+        auto const silence = std::span{SILENT_PCM}.first(avtp::aaf_bytes_per_sample(slot.aaf->format));
+        offer_routed_to_sink(slot, StreamAudioFormat::aaf_int32, audio, slot.aaf->channel_count, silence, *sources);
+        return;
+    }
 auto ListenerStreams::new_slot(StreamSpec const& spec) -> ListenerStreamSlot&
 {
     auto& slot = *slots_.emplace_back();  // in place: the slot holds atomics; open_slot() saw room
     slot.spec = spec;
     slot.counters.margin_histogram.configure(margin_histogram_config_);
+    slot.kind.store(spec.format.kind, std::memory_order_relaxed);
+    bind_pending_consume(slot);
+    link_pair(slot);
     return slot;
 }
 
@@ -404,7 +449,12 @@ auto ListenerStreams::reformat_stream(StreamSpec const& spec) -> Status
         // One CRF format a stream: nothing to re-shape.
         return spec.format_word == slot->spec.format_word ? Status{} : Status{failure(std::errc::not_supported)};
     }
+    // A trial first, so that a refused format leaves the slot as it was.
+    ListenerStreamSlot trial{};
+    if (auto status = shape(trial, spec); !status) {
+        return status;
     }
+    slot.kind.store(spec.format.kind, std::memory_order_relaxed);
     // The index stays (slot_for reads it unlocked); the format is the new one.
 void ListenerStreams::set_consume(uint16_t const stream_index, StreamConsumeFn fn)
 {
@@ -655,6 +705,7 @@ auto ListenerStreams::slot_for(uint16_t const stream_index) const noexcept -> Li
 auto ListenerStreams::slot_of(StreamKind const kind) noexcept -> ListenerStreamSlot*
 {
     for (auto& slot : slots_) {
+        if (slot.kind.load(std::memory_order_relaxed) == kind) {
             return &slot;
         }
     }
@@ -664,6 +715,7 @@ auto ListenerStreams::slot_of(StreamKind const kind) noexcept -> ListenerStreamS
 auto ListenerStreams::slot_of(StreamKind const kind) const noexcept -> ListenerStreamSlot const*
 {
     for (auto const& slot : slots_) {
+        if (slot.kind.load(std::memory_order_relaxed) == kind) {
             return &slot;
         }
     }
@@ -918,6 +970,10 @@ void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t
     if (frame.empty()) {
         return StreamKind::other;
     }
+    return frame[0] == avtp::AvtpSubtype::iec_61883_iidc ? StreamKind::am824
+        : frame[0] == avtp::AvtpSubtype::aaf             ? StreamKind::aaf
+        : frame[0] == avtp::AvtpSubtype::crf             ? StreamKind::crf
+                                                         : StreamKind::other;
 }
 
 {
@@ -939,7 +995,22 @@ void ListenerStreams::receive_am824(
         tally_rejected_pdu(slot, frame, gptp_now_ns);
         return;
     }
+    if (!am824_header_matches_format(slot.spec.format, pdu)) {
+        slot.rx_bad.add(1);
+        tally_rejected_pdu(slot, frame, gptp_now_ns);  // discarded, UNSUPPORTED_FORMAT, as for AAF
+        return;
+    }
+    auto const& header = pdu.stream_header;
+    // The declared audio length, not the Ethernet padding past it.
     std::span<uint8_t const> const audio = avtp::am824_get_audio_payload(pdu, frame);
+    // 61883-6 SYT cadence: tv=0 between SYT packets is normal (ts_sparse).
+    update_stream_input_counters(
+        slot,
+        pdu.sequence_num(),
+        pdu.avtp_timestamp(),
+        header.tv(),
+        header.tu(),
+        header.mr(),
         /*format_ok=*/true,
         samples,
         /*ts_sparse=*/true,
@@ -1019,6 +1090,7 @@ auto ListenerStreams::decode_aaf(
 
 auto ListenerStreams::decode_routed_am824(
     ListenerStreamSlot& slot,
+    avtp::Am824StreamInputContext& ctx,
     avtp::Am824Pdu const& pdu,
     std::span<uint8_t const> const audio,
     uint64_t& pts_first) -> uint64_t
@@ -1067,6 +1139,7 @@ void ListenerStreams::offer_routed_to_sink(
 
 void ListenerStreams::offer_am824_to_sink(ListenerStreamSlot const& slot, std::span<uint8_t const> const audio)
 {
+    // The accepted audio to the RX sink, which decides whether to consume it.
         return;
     }
     if (auto const sources = channel_sources(slot.spec.index)) {
