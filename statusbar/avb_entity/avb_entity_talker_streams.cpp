@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -277,6 +278,7 @@ namespace {
 }
 
 }  // namespace
+    pdu.set_tu(timestamp_uncertain);
 
 void TalkerStreams::transmit_am824(
     TalkerStreamSlot& slot, realtime::GptpClock0::time_point const presentation, uint32_t const samples, std::span<float const> src)
@@ -349,8 +351,6 @@ void TalkerStreams::transmit_aaf(
             }
 }
 
-    pdu.set_tu(wake_timestamp_uncertain(slot.spec.avb_interface_index));
-    pdu.set_mr(next_mr(slot));
     span_store(frame.first(avtp::AafPdu::HEADER_LENGTH), pdu);
 }
 
@@ -367,6 +367,7 @@ auto serialize_aaf_raw(
     uint16_t const frames,
     uint64_t const first_index,
     uint64_t const pts_ns,
+    StreamRawRenderFn const& render,
     size_t const bps = avtp::aaf_bytes_per_sample(ctx.format);
     size_t const payload_len = static_cast<size_t>(frames) * ctx.channel_count * bps;
     if (bps == 0 || payload_len == 0 || !render || frame.size() < avtp::AafPdu::HEADER_LENGTH + payload_len) {
@@ -399,6 +400,7 @@ auto TalkerStreams::transmit_aaf_raw(
     uint64_t const first_index,
     uint64_t const pts_ns,
     uint16_t const frames,
+    StreamRawRenderFn const& render,
     }
     // Not zeroed: serialize_aaf_raw writes every byte it sends.
     return send_serialized(slot, *slot.aaf, MAX_AUDIO_PAYLOAD, launch_time_ns, [&](std::span<uint8_t> const frame) {
@@ -412,11 +414,13 @@ auto serialize_am824_raw(
     uint16_t const frames,
     uint64_t const first_index,
     uint64_t const pts_ns,
+    StreamRawRenderFn const& render,
     fill_crf_timestamps(media_clock, base_index, sample_stride, n_ts, 0, ts_data);
     // Render first: a refused packet must not consume a sequence number.
     uint64_t const first_index,
     uint64_t const pts_ns,
     uint16_t const frames,
+    StreamRawRenderFn const& render,
     }
 {
     // Frames carry the SR class VID + PCP (untagged AVTP is in no SR class). The pcap stamp is the
@@ -448,6 +452,9 @@ void fill_crf_timestamps(
 }
 
 auto serialize_crf_raw(
+    avtp::CrfStreamOutputContext& ctx,
+    std::span<uint8_t> const frame,
+    std::span<uint64_t const> const timestamps,
     uint16_t const n_ts = ctx.timestamps_per_packet;
     size_t const frame_len = avtp::CrfPdu::HEADER_LENGTH + (static_cast<size_t>(n_ts) * avtp::CrfPdu::TIMESTAMP_SIZE);
     if (n_ts == 0 || timestamps.size() != n_ts || frame.size() < frame_len) {
