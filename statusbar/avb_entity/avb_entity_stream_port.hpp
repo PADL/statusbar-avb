@@ -20,10 +20,9 @@
 /// shares a core with a SCHED_FIFO waiter would be spun against until the
 /// kernel's RT throttling let it run.
 ///
-/// Guard holds that lock for the shortest stretch that is still right: a
-/// tx_start/tx_commit pair, or an rx_start/copy/rx_release triple. The
-/// listener copies each frame out under the guard and decodes it outside,
-/// so the media timer never waits on a decode.
+/// Guard holds that lock for a tx_start/copy/tx_commit or rx_start/copy/rx_release triple; frames are
+/// built and decoded outside it. A host that drives both sides from one thread says so (set_single_threaded()):
+/// no lock then, the talker renders into the slot and the listener decodes in place.
 ///
 /// The XDP backend is opened with the AVTP stream rules from
 /// net_xdp_avtp_rules.hpp: only the three stream subtypes are steered into
@@ -37,30 +36,51 @@
 #include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/net/net_any_ethernet_port.hpp"
 #include "statusbar/net/net_error.hpp"
+#include "statusbar/net/net_launch_order.hpp"
+#include "statusbar/net/net_linux_xdp.hpp"
+#include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_tc_launch_time.hpp"
 #include "statusbar/net/net_test_port.hpp"
 #include "statusbar/net/net_xdp_avtp_rules.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace statusbar::avb_entity {
+
+/// The backend name that opens xdp, else rawnet (StreamPort::open_resolved()).
+inline constexpr std::string_view STREAM_BACKEND_AUTO{"auto"};
 
 struct StreamPortConfig
 {
     /// One of net::ETHERNET_BACKEND_CHOICES. Not a backend name: refused.
+    /// Or STREAM_BACKEND_AUTO: xdp, else rawnet (StreamPort::open_resolved()).
     std::string_view backend{"rawnet"};
     std::string_view interface_name;
     /// skb->priority for the stream frames, where the backend takes one.
     uint8_t stream_pcp{3};
     /// The NIC queue the xdp backend binds to.
     uint32_t xdp_queue{0};
+    /// The xdp backend's bind and attach modes (net::XdpConfig).
+    net::XdpBindMode xdp_bind_mode{net::XdpBindMode::auto_};
+    net::XdpAttachMode xdp_attach_mode{net::XdpAttachMode::native};
+    /// Where the xdp backend pins its program, to be adopted by the next open; empty for none.
+    std::string_view xdp_pin_path{};
+    /// The xdp backend's frames carry launch times (AF_XDP TX metadata; the
+    /// driver must honour them, net::netdev::launch_time_supported()).
+    bool tx_launch_time{false};
+    /// With launch times, also count the frames committed before their time but kicked
+    /// after it (net::LaunchKickCheck, StreamPort::tx_flush()), and withdraw a refused
+    /// frame's time; for a talker whose flush_tx kicks once a tick. Off: as before.
+    bool late_at_kick{false};
 };
 
 /// How the frames of a port opened on @p backend from @p config come to one of the interface's TX
@@ -140,7 +160,10 @@ class StreamPort
     };
 
     [[nodiscard]] auto open(StreamPortConfig const& config) -> Status
-    {
+    {  // NOLINT(statusbar-block-statements) the port's open steps, in order
+        if (config.backend == STREAM_BACKEND_AUTO) {
+            return open_resolved(config);
+        }
         auto const backend = net::parse_ethernet_backend(config.backend);
         if (!backend) {
             return failure(net::NetError::invalid_argument);
@@ -153,31 +176,63 @@ class StreamPort
                 .priority = config.stream_pcp,
                 .xdp_queue_id = config.xdp_queue,
                 .xdp_filter_rules = rules_,
+                .xdp_attach_mode = config.xdp_attach_mode,
+                .xdp_bind_mode = config.xdp_bind_mode,
+                .xdp_tx_launch_time = config.tx_launch_time,
+                .xdp_pin_path = config.xdp_pin_path,
             });
-        serialize_ = status.has_value() && !port_.tx_rx_independent();
         if (status) {
             ++generation_;
             tx_queue_path_ = tx_queue_path_of(*backend, config);
         }
+        test_launch_time_ = false;
+        want_late_at_kick_ = config.late_at_kick;
+        settle_mode(status.has_value());
         return status;
     }
-    /// Open an in-process test port (net::AnyEthernetPort::open_test) in place of a backend, for a
-    /// unit test of what sends and receives through this port; test_port() captures and injects.
-    [[nodiscard]] auto open_test(net::TestPortConfig const& config) -> Status
+    /// open() on @p config's backend, STREAM_BACKEND_AUTO being xdp, else rawnet (xdp_error() says why);
+    /// a launch time the backend refuses is dropped and the port opened untimed (launch_time_error()).
+    [[nodiscard]] auto open_resolved(StreamPortConfig const& config) -> Status
+    {
+        xdp_error_ = launch_time_error_ = std::error_code{};
+        if (config.backend != STREAM_BACKEND_AUTO) {
+            return open_timed(config);
+        }
+        auto opened = open_timed(on_backend(config, "xdp"));
+        if (!opened) {
+            xdp_error_ = opened.error();
+            opened = open_timed(on_backend(config, "rawnet"));
+        }
+        return opened;
+    }
+    /// Why the last open_resolved()'s auto backend did not open xdp; empty when it did or was not asked.
+    [[nodiscard]] auto xdp_error() const noexcept -> std::error_code { return xdp_error_; }
+    /// Why the last open_resolved() opened the port untimed; empty when it did not.
+    [[nodiscard]] auto launch_time_error() const noexcept -> std::error_code { return launch_time_error_; }
+    /// An in-process test port (net::AnyEthernetPort::open_test), its frames
+    /// timed as an xdp socket with TX metadata would be when @p launch_time
+    /// (test_launch_time_: the one thing a test port cannot report itself),
+    /// and checked at the kick when @p late_at_kick (StreamPortConfig's).
+    [[nodiscard]] auto open_test(net::TestPortConfig const& config, bool const launch_time = false, bool const late_at_kick = false)
+        -> Status
     {
         auto status = port_.open_test(config);
-        serialize_ = status.has_value() && !port_.tx_rx_independent();
         if (status) {
             ++generation_;
         }
+        test_launch_time_ = launch_time;
+        want_late_at_kick_ = late_at_kick;
+        settle_mode(status.has_value());
         return status;
     }
-    /// The test port open_test() opened, nullptr on any other port or none.
+    /// The test port's context, nullptr unless open_test() opened one.
     [[nodiscard]] auto test_port() noexcept -> net::TestPortContext* { return port_.as<net::TestPortContext>(); }
+
     void close() noexcept
     {
         port_.close();
-        serialize_ = false;
+        test_launch_time_ = false;
+        settle_mode(false);
     }
 
     [[nodiscard]] auto valid() const noexcept -> bool { return port_.valid(); }
@@ -193,6 +248,19 @@ class StreamPort
     [[nodiscard]] auto describe() const -> std::string { return port_.describe(); }
     /// Whether TX and RX go through Guard's lock.
     [[nodiscard]] auto serialized() const noexcept -> bool { return serialize_; }
+    /// The host will drive TX and RX from one thread, never both at once: Guard uses no lock, the talker
+    /// renders into the slot, the listener decodes in place and RX is never the reactor's. Adopted by the
+    /// next open; refused (device_or_resource_busy) while the port is open.
+    [[nodiscard]] auto set_single_threaded(bool const single) noexcept -> Status
+    {
+        if (valid()) {
+            return failure(std::errc::device_or_resource_busy);
+        }
+        want_single_threaded_ = single;
+        return success();
+    }
+    /// Whether the port in force was opened single threaded.
+    [[nodiscard]] auto single_threaded() const noexcept -> bool { return single_threaded_; }
 
     /// The launch-time queue this port's frames reach with no launch time on them, or nullopt
     /// (net::AnyEthernetPort::untimed_frames_reach, asked with the queue or priority this port was
@@ -209,6 +277,116 @@ class StreamPort
     /// only one using it.
     [[nodiscard]] auto port() noexcept -> net::AnyEthernetPort& { return port_; }
 
+    /// The xdp backend's socket, for what only it offers (busy poll, counters,
+    /// pinning); nullptr on another backend.
+    [[nodiscard]] auto xdp() noexcept -> net::XdpContext* { return port_.as<net::XdpContext>(); }
+    [[nodiscard]] auto xdp() const noexcept -> net::XdpContext const* { return port_.as<net::XdpContext>(); }
+
+    /// The sending NIC's PHC, which an AF_XDP launch time is in, read once a frame (a PHC
+    /// read is a syscall: a host caches one per tick). Set on the control thread before the
+    /// media thread runs; without it frames are untimed.
+    void set_phc_clock(net::ClockFn clock) noexcept { phc_ = std::move(clock); }
+    /// The clock tx_flush() reads after a kick with late_at_kick, for a host whose PHC clock is a reading cached at the
+    /// tick's start; without one (the default), the PHC clock. Control thread, before the media thread runs.
+    void set_kick_clock(net::ClockFn clock) noexcept { kick_clock_ = std::move(clock); }
+
+    /// Whether this port's frames carry launch times (an xdp socket opened
+    /// with TX metadata).
+    [[nodiscard]] auto tx_launch_time() const noexcept -> bool
+    {
+        auto const* const xdp_socket = xdp();
+        return xdp_socket != nullptr ? xdp_socket->tx_launch_time() : test_launch_time_;
+    }
+
+    /// launch_time()'s answer for a frame past the window's horizon on a NIC without send_untimed
+    /// (net::LaunchWindow): the frame is dropped.
+    static constexpr int64_t LAUNCH_REFUSED = -1;
+
+    /// The NIC's launch-time window (net::LaunchWindow) from the next frame; a frame past its horizon goes untimed
+    /// with send_untimed, else is refused. None by default. Control thread, before the media thread runs.
+    void set_launch_window(net::LaunchWindow const& window) noexcept { stamper_.set_window(window); }
+
+    /// The launch time for a frame wanted at @p requested_ns (0: now), in
+    /// commit order inside the window (net::LaunchStamper::stamp()); 0, no launch
+    /// time, on a port without, with no PHC set, or where the window says untimed;
+    /// LAUNCH_REFUSED where the window refuses the frame. Media thread.
+    [[nodiscard]] auto launch_time(uint64_t const requested_ns) noexcept -> int64_t
+    {
+        if (!phc_ || !timed_) {  // timed_: tx_launch_time() as the port opened
+            return 0;
+        }
+        auto const stamp = stamper_.stamp(requested_ns, net::phc_now_ns(phc_));
+        return stamp.outside && !stamper_.window().send_untimed ? LAUNCH_REFUSED : static_cast<int64_t>(stamp.time_ns);
+    }
+
+    /// With late_at_kick, the frame last given a launch time was never committed (no slot, or the
+    /// ring refused it): its time holds back no later frame and is not checked at the kick. Without,
+    /// nothing. Media thread, before the next launch_time(); safe to call twice.
+    void withdraw_launch_time() noexcept
+    {
+        if (stamper_.late_at_kick() && phc_) {
+            stamper_.withdraw();
+        }
+    }
+
+    /// Whether a talker writes its frames straight into the port's slots: no other thread drives the
+    /// port (rawnet, or opened single threaded). A timed frame is then timed after its render.
+    [[nodiscard]] auto writes_in_place() const noexcept -> bool { return !serialize_; }
+
+    /// Give frame @p handle, started untimed, the launch time for @p requested_ns (launch_time()), fixed
+    /// now, after its render: a render refused holds no place in the order. False when the window
+    /// refuses the frame (LAUNCH_REFUSED): the caller drops it. Media thread.
+    [[nodiscard]] auto stamp_launch_time(uint64_t const handle, uint64_t const requested_ns) noexcept -> bool
+    {
+        int64_t const at = launch_time(requested_ns);
+        if (at > 0) {
+            // A backend without launch time refuses it: the frame then goes untimed.
+            (void)port_.tx_set_launch_time(handle, at);
+        }
+        return at != LAUNCH_REFUSED;
+    }
+
+    /// The launch-time ordering's counters (clamps, steps, late frames). Any thread.
+    [[nodiscard]] auto launch_order() const noexcept -> net::LaunchOrder const& { return stamper_.order(); }
+    /// With late_at_kick, the frames late at the kick though on time at their commit. Any thread.
+    [[nodiscard]] auto kick_check() const noexcept -> net::LaunchKickCheck const& { return stamper_.kick_check(); }
+    /// Frames whose time lay past the window's horizon: sent untimed with send_untimed, else dropped. Any thread.
+    [[nodiscard]] auto out_of_window() const noexcept -> uint64_t { return stamper_.out_of_window(); }
+
+    /// The TX kick (net::AnyEthernetPort::tx_flush). With late_at_kick, after a kick that handed the
+    /// frames over, the kick clock is read once (with a frame held) and each kicked after its time counts in
+    /// kick_check(); a refused kick's frames wait for the next, a busy-polled zero-copy queue's are
+    /// forgotten (its NAPI thread sends them). Media thread, under the guard. Errors: the kick's.
+    [[nodiscard]] auto tx_flush() -> Status
+    {
+        if (!stamper_.late_at_kick()) {
+            return port_.tx_flush();
+        }
+        uint64_t const kicks = kicks_made();
+        auto flushed = port_.tx_flush();
+        stamper_.kicked(kick_for(kicks_made() != kicks), kick_clock_ ? kick_clock_ : phc_);
+        return flushed;
+    }
+
+    /// The cycle's frames were kicked by another thread (TalkerStreams::set_external_kick): with
+    /// late_at_kick there is no kick here to check, so they are forgotten. Media thread.
+    void kicked_elsewhere() noexcept { stamper_.forget(); }
+
+    /// Zero the socket's and the ordering's counters at the next end_cycle(),
+    /// on the thread that drives the port. Any thread; not with an external
+    /// kick, whose thread writes the flush counters (TalkerStreams::set_external_kick).
+    void reset_counters() noexcept { reset_pending_.store(true, std::memory_order_relaxed); }
+
+    /// End the port's cycle (net::AnyEthernetPort::end_cycle), and apply a
+    /// counter reset asked for since the last. Under the guard.
+    [[nodiscard]] auto end_cycle() -> Status
+    {
+        if (reset_pending_.exchange(false, std::memory_order_relaxed)) {
+            reset_now();
+        }
+        return port_.end_cycle();
+    }
+
     /// What a port holds: its back ends, as the platform builds them (MemoryMap).
     void map_memory(nanoavb::MemoryMap& map, std::string_view const at) const
     {
@@ -218,11 +396,75 @@ class StreamPort
     }
 
   private:
+    /// Kicks that handed the frames over: the xdp socket's accepted kicks, a test port's flushes.
+    [[nodiscard]] auto kicks_made() const noexcept -> uint64_t
+    {
+        if (auto const* const xdp_socket = xdp(); xdp_socket != nullptr) {
+            return xdp_socket->stats().tx_kicks();
+        }
+        auto const* const test = port_.as<net::TestPortContext>();
+        return test != nullptr ? test->tx_flushes() : 0;
+    }
+    /// What tx_flush()'s kick did, @p kicked when it handed the frames over: on a busy-polled zero-copy
+    /// queue no kick sends them, its NAPI thread does.
+    [[nodiscard]] auto kick_for(bool const kicked) const noexcept -> net::LaunchKick
+    {
+        auto const* const xdp_socket = xdp();
+        if (xdp_socket != nullptr && xdp_socket->zero_copy() && xdp_socket->napi_busy_poll()) {
+            return net::LaunchKick::busy_polled;
+        }
+        return kicked ? net::LaunchKick::accepted : net::LaunchKick::refused;
+    }
+
+    /// open(), and once more untimed when a timed open is refused, the refusal kept.
+    [[nodiscard]] auto open_timed(StreamPortConfig config) -> Status
+    {
+        auto opened = open(config);
+        if (opened || !config.tx_launch_time) {
+            return opened;
+        }
+        config.tx_launch_time = false;
+        return open(config).transform([&] { launch_time_error_ = opened.error(); });
+    }
+    /// @p config on @p backend.
+    [[nodiscard]] static auto on_backend(StreamPortConfig config, std::string_view const backend) noexcept -> StreamPortConfig
+    {
+        config.backend = backend;
+        return config;
+    }
+    /// The mode of the port open() opened (or none, when @p ok is false): its threading and timing.
+    void settle_mode(bool const ok) noexcept
+    {
+        single_threaded_ = ok && want_single_threaded_;
+        serialize_ = ok && !port_.tx_rx_independent() && !single_threaded_;
+        timed_ = ok && tx_launch_time();
+        stamper_.set_late_at_kick(timed_ && want_late_at_kick_);
+    }
+
+    void reset_now() noexcept
+    {
+        if (auto* const xdp_socket = xdp(); xdp_socket != nullptr) {
+            xdp_socket->reset_stats();
+        }
+        stamper_.reset();
+    }
+
     net::AnyEthernetPort port_{};
     net::AvtpStreamRules rules_{net::avtp_stream_rules()};
     itc::SpinLock lock_{};
     bool serialize_{false};
     uint32_t generation_{0};
+    bool want_single_threaded_{false};  ///< set_single_threaded()'s, for the next open
+    bool single_threaded_{false};       ///< the port in force's: open() adopted it
+    bool timed_{false};                 ///< the port in force's frames carry launch times
+    bool test_launch_time_{false};
+    bool want_late_at_kick_{false};  ///< the last open's StreamPortConfig::late_at_kick
+    net::ClockFn phc_{};
+    net::ClockFn kick_clock_{};     ///< set_kick_clock()'s; empty: phc_
+    net::LaunchStamper stamper_{};  ///< media thread; its counters any thread
+    std::atomic<bool> reset_pending_{false};
+    std::error_code xdp_error_{};          ///< open_resolved()'s
+    std::error_code launch_time_error_{};  ///< open_resolved()'s
     net::tc::TxQueuePath tx_queue_path_{};
 };
 
