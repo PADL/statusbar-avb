@@ -1174,7 +1174,7 @@ void NanoAvbNetHandlers::add_to_reactor(net::MessageReactor& reactor)
     msrp_ptr_ = place_handler(
         reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp(avb_interface_)), unopened_msrp_, msrp_open_);
     atdecc_ptr_ = place_atdecc_handler(reactor);
-        gptp_open_);
+    gptp_ptr_ = place_handler(reactor, std::make_unique<GptpAnnounceHandler>(interface_name_), unopened_gptp_, gptp_open_);
 }
 
 auto NanoAvbNetHandlers::place_atdecc_handler(net::MessageReactor& reactor) -> AtdeccNetHandler*
@@ -1244,7 +1244,6 @@ void NanoAvbNetHandlers::print_status() const
         ok_or_fail(mvrp_open_),
         ok_or_fail(msrp_open_),
         ok_or_fail(atdecc_open_),
-        ok_or_fail(gptp_open_));
         ok_or_fail(gptp_open_));
 }
 
