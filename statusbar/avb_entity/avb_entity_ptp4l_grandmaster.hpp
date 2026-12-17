@@ -23,10 +23,20 @@ namespace statusbar::avb_entity {
 using Ptp4lLink = GptpLink;
 using Ptp4lInstance = GptpInstance;
 
-/// Whether @p state names a grandmaster in force: ptp4l follows another clock, or it is the
-/// grandmaster itself with a port in MASTER. Its own clock while no port is MASTER (listening,
-/// after a link change or at start) is none, as is everything while ptp4l is unreachable.
+/// Whether @p state names a grandmaster in force: ptp4l's clock follows another clock, or it is the grandmaster itself
+/// with a port in MASTER; none while ptp4l is unreachable. The grandmaster is clock-wide (parentDS): a followed port
+/// (PtpManagementConfig::port_interface) has it in any state but INITIALIZING, FAULTY or DISABLED, LISTENING included.
 [[nodiscard]] auto ptp4l_has_grandmaster(ptpclient::PtpManagementState const& state) noexcept -> bool;
+
+/// Whether ptp4l's @p state names a grandmaster an entity reports: another clock it follows, or its own while it
+/// is grandmaster (ptp4l_has_grandmaster) and may be one, priority1 and clockClass below 255 (IEEE 802.1AS-2020
+/// Clauses 8.6.2.1, 8.6.2.2; a clientOnly ptp4l keeps clockClass 255).
+[[nodiscard]] auto ptp4l_names_grandmaster(ptpclient::PtpManagementState const& state) noexcept -> bool;
+
+/// Whether ptp4l's @p state says what it has chosen: it answers, and has said every one of its ports' states
+/// (DEFAULT_DATA_SET's numberPorts). Not settled (unreachable, or a fetch whose PORT_DATA_SETs are still
+/// arriving one by one), a host keeps what it had.
+[[nodiscard]] auto ptp4l_report_settled(ptpclient::PtpManagementState const& state) noexcept -> bool;
 
 /// The grandmaster an entity reports for ptp4l's @p state in @p domain (IEEE 1722.1-2021 6.2.2.16:
 /// the primary PTP instance's): the PARENT_DATA_SET's grandmaster, priorities and quality, and
@@ -37,9 +47,16 @@ using Ptp4lInstance = GptpInstance;
 /// The link ptp4l's @p state describes: a delay below zero reads 0, one past 32 bits reads the most they hold.
 [[nodiscard]] auto followed_link(ptpclient::PtpManagementState const& state) noexcept -> Ptp4lLink;
 
-/// The instance ptp4l's @p state describes. None while ptp4l is unreachable or has not answered with its
-/// DEFAULT_DATA_SET.
+/// The instance ptp4l's @p state describes: its DEFAULT_DATA_SET, the clockQuality GRANDMASTER_SETTINGS_NP last
+/// answered, and its own PARENT_DATA_SET's priorities and quality while it is its own grandmaster. None while ptp4l
+/// is unreachable or has not answered with its DEFAULT_DATA_SET.
 [[nodiscard]] auto followed_instance(ptpclient::PtpManagementState const& state) noexcept -> std::optional<Ptp4lInstance>;
+
+/// The path ptp4l's @p state gives from the grandmaster ptp4l_names_grandmaster() names to ptp4l's own clock, for
+/// FollowedGrandmaster::path_trace: its PATH_TRACE_LIST (IEEE 802.1AS-2020 Clause 10.3.9.23) when that starts at the
+/// grandmaster, the last one held while a new grandmaster's is awaited, else the grandmaster then ptp4l's clock (a
+/// parent without a path trace, or a ptp4l that refuses the list); empty without a grandmaster.
+[[nodiscard]] auto followed_path_trace(ptpclient::PtpManagementState const& state) -> nanoavb::AsPath;
 
 /// A ptpclient::PtpManagementClient on the reactor that tells its owner each state it publishes,
 /// with the instant of the reactor cycle that learnt it. The owner keeps a pointer to it: it stays
