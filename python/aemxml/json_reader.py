@@ -590,7 +590,17 @@ def _parse_control_values(
 
 def _parse_control(c: dict, strings: _LocalizedStrings, context: str) -> Control:
     """Parse a control descriptor from JSON."""
+    control_type = _parse_control_type(c, context)
     sig_type, sig_index, sig_output, sig_symbol = _parse_signal(c, context)
+    # An IDENTIFY control has no signal: signal_type INVALID and
+    # signal_index 0 (IEEE 1722.1-2021 7.2.22).
+    if control_type == CONTROL_TYPE_NAMES["IDENTIFY"] and (
+        sig_type != DESCRIPTOR_TYPE_NAMES["INVALID"] or sig_index != 0 or sig_symbol is not None
+    ):
+        raise ValueError(
+            f"{context}: an IDENTIFY control's signal_type is INVALID and its "
+            f"signal_index 0 (IEEE 1722.1-2021 7.2.22)"
+        )
     value_type = _parse_control_value_type(c, context)
     return Control(
         object_name=c.get("name", ""),
@@ -599,7 +609,7 @@ def _parse_control(c: dict, strings: _LocalizedStrings, context: str) -> Control
         control_latency=c.get("control_latency", 0),
         control_domain=c.get("control_domain", 0),
         control_value_type=value_type,
-        control_type=_parse_control_type(c, context),
+        control_type=control_type,
         reset_time=c.get("reset_time", 0),
         signal_type=sig_type,
         signal_index=sig_index,
