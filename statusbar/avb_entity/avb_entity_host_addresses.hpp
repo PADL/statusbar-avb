@@ -170,6 +170,7 @@ class HostTalkerAddresses
             indices_,
             host_.ctl_log(),
             [this](sm::TimePoint const time) { on_defended(time); },
+            {},
             setup.now,
             {},
             setup.realtime_ns);
