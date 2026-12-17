@@ -717,7 +717,6 @@ class GptpAnnounceHandler : public net::Pollable
     void follow_grandmaster(int64_t now_ns, FollowedGrandmaster const& followed);
 
     /// Handle one Announce received at @p now_ns, @p path_trace its PATH_TRACE
-    /// (parse_announce_path_trace): record it, then tell the callbacks what changed.
     /// on_ready() calls this for every Announce the socket delivers; a test can call it directly.
     void observe_announce(int64_t now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace = {});
 

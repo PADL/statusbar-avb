@@ -1057,6 +1057,8 @@ auto AemCommandHandler::completion_body(
 void AemCommandHandler::tick(sm::TimePoint const now)
 {  // NOLINT(statusbar-block-statements) one timer of the handler after another
     event_time_ = std::max(event_time_, now);
+    have_now_ = true;
+    tick_notifications(now);
     if (locked_ && now >= lock_expiry_time_) {
         release_lock();
         emit_lock_released();
@@ -1145,15 +1147,55 @@ auto AemCommandHandler::notify_counters_changed(uint16_t const descriptor_type, 
     // Held (set_counters_notification_hold): at most one per descriptor per second (Milan v1.3
     // Table 5.20), sent from tick(); before the first tick there is no clock, so send at once.
     if (!hold_counters_notifications_ || !have_now_) {
-    AemGetCountersCommandPayload const cmd{.descriptor_type = descriptor_type, .descriptor_index = descriptor_index};
-    std::array<uint8_t, AemGetCountersCommandPayload::LENGTH> request{};
-    span_store(request, cmd);
-    std::array<uint8_t, sizeof(AemCountersPayload)> out{};
-    auto const r = handle_get_counters(AemDu{}, request, out);
-    if (r.status == AEM_STATUS_SUCCESS) {
-        emit_unsolicited(AEM_COMMAND_GET_COUNTERS, std::span<uint8_t const>{out}.first(r.size));
+        return send_counters_notification(descriptor_type, descriptor_index);
     }
-    return r.status;
+    if (auto const status = counters_of(descriptor_type, descriptor_index).response.status; status != AEM_STATUS_SUCCESS) {
+        return status;  // no counters for it (no callback, no such descriptor): nothing held
+    }
+    auto at = counters_notifications_.find_if([&](CountersNotification const& n) {
+        return n.descriptor_type == descriptor_type && n.descriptor_index == descriptor_index;
+    });
+    if (at >= counters_notifications_.capacity()) {
+        if (!counters_notifications_.add(
+                CountersNotification{.descriptor_type = descriptor_type, .descriptor_index = descriptor_index})) {
+            // More descriptors than any entity has: unlimited.
+            return send_counters_notification(descriptor_type, descriptor_index);
+        }
+        at = counters_notifications_.size() - 1;
+    }
+    counters_notifications_[at].pending = true;
+    return AEM_STATUS_SUCCESS;
+}
+
+auto AemCommandHandler::counters_of(uint16_t const descriptor_type, uint16_t const descriptor_index) -> CountersResponse
+{
+    std::array<uint8_t, AemGetCountersCommandPayload::LENGTH> request{};
+    span_store(request, AemGetCountersCommandPayload{.descriptor_type = descriptor_type, .descriptor_index = descriptor_index});
+    CountersResponse r{};
+    r.response = handle_get_counters(AemDu{}, request, r.payload);
+    return r;
+}
+
+auto AemCommandHandler::send_counters_notification(uint16_t const descriptor_type, uint16_t const descriptor_index) -> uint8_t
+{
+    auto const r = counters_of(descriptor_type, descriptor_index);
+    if (r.response.status == AEM_STATUS_SUCCESS) {
+        emit_unsolicited(AEM_COMMAND_GET_COUNTERS, std::span<uint8_t const>{r.payload}.first(r.response.size));
+    }
+    return r.response.status;
+}
+
+void AemCommandHandler::tick_notifications(sm::TimePoint const now)
+{
+    // A GET_COUNTERS change held back within a second of the last one goes
+    // once the second has passed, with the counters as they are then.
+    for (auto& n : counters_notifications_) {
+        if (n.pending && now >= n.next_allowed) {
+            n.pending = false;
+            n.next_allowed = now + COUNTERS_NOTIFICATION_INTERVAL;
+            (void)send_counters_notification(n.descriptor_type, n.descriptor_index);
+        }
+    }
 }
 
 auto AemCommandHandler::handle_get_avb_info(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
