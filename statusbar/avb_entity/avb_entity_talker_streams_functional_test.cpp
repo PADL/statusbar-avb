@@ -53,7 +53,7 @@ void kick_until(
     size_t const length)
 {
     while (received.load(std::memory_order_acquire) < FRAMES) {
-        talker.kick_tx();
+        (void)talker.kick_tx();
         while (auto const tx = port.test_port()->pop_tx()) {
             seen.sequence_numbers.push_back(tx->frame.data()[AVTPDU_AT + 2]);
             seen.samples.push_back(first_sample(*tx));
