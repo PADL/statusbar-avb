@@ -415,6 +415,8 @@ auto serialize_aaf_float(
         return 0;
     }
     pdu.set_tu(timestamp_uncertain);
+    pdu.set_mr(media_clock_restart);
+    span_store(frame.first(avtp::AafPdu::HEADER_LENGTH), pdu);
     return avtp::AafPdu::HEADER_LENGTH + audio_bytes;
 }
 
@@ -428,6 +430,8 @@ void TalkerStreams::transmit_am824(
     auto const presentation_ns = static_cast<uint64_t>(realtime::GptpClock0::to_ns(presentation));
     bool const tu = wake_timestamp_uncertain(slot.spec.avb_interface_index);
     (void)send_serialized(slot, *slot.am824, MAX_AUDIO_PAYLOAD, 0, [&](std::span<uint8_t> const frame) {
+        return serialize_am824_float(*slot.am824, frame, samples, presentation_ns, src, tu, next_mr(slot));
+    });
 }
 
 void TalkerStreams::transmit_aaf(
@@ -439,10 +443,18 @@ void TalkerStreams::transmit_aaf(
     auto const presentation_ns = static_cast<uint64_t>(realtime::GptpClock0::to_ns(presentation));
     bool const tu = wake_timestamp_uncertain(slot.spec.avb_interface_index);
     (void)send_serialized(slot, *slot.aaf, MAX_AUDIO_PAYLOAD, 0, [&](std::span<uint8_t> const frame) {
+        return serialize_aaf_float(*slot.aaf, frame, samples, presentation_ns, src, tu, next_mr(slot));
     });
 }
 
 namespace {
+
+/// The tu and mr bits of a raw packet's stream header.
+struct HeaderFlags
+{
+    bool timestamp_uncertain{false};
+    bool media_clock_restart{false};
+};
 
 /// The AAF header of a raw packet of @p frames presented at @p pts_ns into @p frame.
 void store_aaf_raw_header(
@@ -450,12 +462,15 @@ void store_aaf_raw_header(
     std::span<uint8_t> const frame,
     uint16_t const frames,
     uint64_t const pts_ns,
+    HeaderFlags const flags) noexcept
 {
     avtp::AafPdu pdu{};
     ctx.build_packet_header(pdu, frames, pts_ns);
     // The wire timestamp is pts_ns itself: build_packet_header adds the context's
     // presentation offset, which the caller has already applied to pts_ns.
     pdu.set_avtp_timestamp(static_cast<uint32_t>(pts_ns & 0xFFFF'FFFFU));
+    pdu.set_tu(flags.timestamp_uncertain);
+    pdu.set_mr(flags.media_clock_restart);
     span_store(frame.first(avtp::AafPdu::HEADER_LENGTH), pdu);
 }
 
@@ -467,6 +482,8 @@ void store_am824_raw_header(
     uint16_t const frames,
     uint64_t const first_index,
     uint64_t const pts_ns,
+    HeaderFlags const flags) noexcept
+{  // NOLINT(statusbar-block-statements): a header, built field by field
     avtp::Am824Pdu pdu{};
     pdu.init(ctx.stream_id, ctx.config.channel_count, ctx.config.sample_rate);
     // The DBC is the sample index; build_packet_header adds the context's offset, already in pts_ns.
@@ -483,6 +500,9 @@ void store_crf_header(avtp::CrfStreamOutputContext const& ctx, std::span<uint8_t
     avtp::CrfPdu pdu{};
     pdu.init_audio_sample(ctx.stream_id, ctx.base_frequency, ctx.pull, ctx.timestamp_interval, ctx.timestamps_per_packet);
     pdu.set_sequence_num(ctx.sequence_num);
+    pdu.set_tu(flags.timestamp_uncertain);
+    pdu.set_mr(flags.media_clock_restart);
+    span_store(frame.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
 }
 
 }  // namespace
@@ -633,6 +653,13 @@ auto serialize_am824_raw(
     if (!render(frame.subspan(avtp::Am824Pdu::HEADER_LENGTH, payload_len), frames, first_index, pts_ns)) {
         return 0;
     }
+    store_am824_raw_header(
+        ctx,
+        frame,
+        frames,
+        first_index,
+        pts_ns,
+        {.timestamp_uncertain = timestamp_uncertain, .media_clock_restart = media_clock_restart});
     return avtp::Am824Pdu::HEADER_LENGTH + payload_len;
 }
 
