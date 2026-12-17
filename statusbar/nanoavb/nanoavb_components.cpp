@@ -566,6 +566,7 @@ void AtdeccNetHandler::dispatch_frame(int64_t now_ns, ieee::Eui48 const& src_mac
     // First byte is the AVTP subtype
     switch (payload[0]) {
         case avtp::AvtpSubtype::adp:
+            dispatch_adp(src_mac, payload, sm_now, local);
             dispatch_adp(src_mac, payload, sm_now);
             break;
         case avtp::AvtpSubtype::acmp:
@@ -580,14 +581,18 @@ void AtdeccNetHandler::dispatch_frame(int64_t now_ns, ieee::Eui48 const& src_mac
     }
 }
 
-void AtdeccNetHandler::dispatch_adp(ieee::Eui48 const& src_mac, std::span<uint8_t const> const payload, sm::TimePoint const now)
+        (void)adp_advertiser_.reply_available([&](atdecc::AdpDu const& du) { return local_port_->send(src_mac, as_bytes(du)); });
+    }
+}
+
+void AtdeccNetHandler::dispatch_adp(
+    ieee::Eui48 const& src_mac, std::span<uint8_t const> const payload, sm::TimePoint const now, bool const local)
 {
     if (payload.size() < atdecc::AdpDu::LENGTH) {
         return;
     }
     atdecc::AdpDu adp{};
     span_load(adp, payload);
-    adp_advertiser_.receive_adpdu(adp, now);
     if (adp_discovery_ != nullptr) {
         adp_discovery_->receive_adpdu(adp, src_mac, now);
     }
@@ -736,6 +741,7 @@ NanoAvbComponents::NanoAvbComponents(
     , acmp_talker{entity_model.get_entity().entity_id, AcmpTalkerCallbacks{}, talker_max_streams, talker_max_listeners}
     , acmp_listener{entity_model.get_entity().entity_id, AcmpListenerCallbacks{}, listener_max_streams}
     , mvrp_handler{statusbar::srp::mvrp::MvrpConfig{}, MvrpCallbacks{}}
+    , msrp_handler{entity_msrp_config(talker_max_streams, listener_max_streams), MsrpCallbacks{}}
     , entity_{entity_model.get_entity()}
     , adp_config_{adp_config}
 {}
@@ -781,6 +787,7 @@ NanoAvbComponents::NanoAvbComponents(
     , acmp_talker{entity.entity_id, AcmpTalkerCallbacks{}, talker_max_streams, talker_max_listeners}
     , acmp_listener{entity.entity_id, AcmpListenerCallbacks{}, listener_max_streams}
     , mvrp_handler{statusbar::srp::mvrp::MvrpConfig{}, MvrpCallbacks{}}
+    , msrp_handler{entity_msrp_config(talker_max_streams, listener_max_streams), MsrpCallbacks{}}
     , entity_{entity}
     , adp_config_{adp_config}
 {}
@@ -1072,6 +1079,35 @@ void NanoAvbNetHandlers::add_to_reactor(net::MessageReactor& reactor)
         reactor, std::make_unique<MvrpNetHandler>(interface_name_, components_->mvrp(avb_interface_)), unopened_mvrp_, mvrp_open_);
     msrp_ptr_ = place_handler(
         reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp(avb_interface_)), unopened_msrp_, msrp_open_);
+    atdecc_ptr_ = place_atdecc_handler(reactor);
+}
+
+auto NanoAvbNetHandlers::place_atdecc_handler(net::MessageReactor& reactor) -> AtdeccNetHandler*
+{
+    auto atdecc = make_atdecc_handler();
+    atdecc_open_ = atdecc->open_status();
+    open_local_port(reactor, *atdecc);
+    AtdeccNetHandler* const raw = atdecc.get();
+    if (atdecc_open_.has_value() || local_ptr_ != nullptr) {
+        reactor.add(std::move(atdecc));
+    } else {
+        unopened_atdecc_ = std::move(atdecc);
+    }
+    return raw;
+}
+
+void NanoAvbNetHandlers::open_local_port(net::MessageReactor& reactor, AtdeccNetHandler& atdecc)
+{
+    if (local_port_config_.path.empty()) {
+        return;
+    }
+    auto port = AtdeccLocalPort::open(local_port_config_);
+    if (!port) {
+        local_port_error_ = port.error();
+        return;
+    }
+    local_ptr_ = port->get();
+    atdecc.attach_local_port(local_ptr_);
     atdecc_ptr_ = place_handler(reactor, make_atdecc_handler(), unopened_atdecc_, atdecc_open_);
     gptp_ptr_ = place_handler(reactor, std::make_unique<GptpAnnounceHandler>(interface_name_), unopened_gptp_, gptp_open_);
 }
