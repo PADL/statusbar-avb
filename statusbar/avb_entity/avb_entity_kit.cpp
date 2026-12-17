@@ -4690,6 +4690,44 @@ void AvbEntityKit::save_data_plane_formats()
 
 auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb::TalkerStreamSrpInfo
 {
+    // TSpec from the format word — no per-entity byte math to keep in step
+    // with the model; the hardware shaper sizes by the same one.
+    auto const tspec = talker_tspec(spec);
+    nanoavb::TalkerStreamSrpInfo info{
+        .max_frame_size = tspec.max_frame_size,
+        .max_interval_frames = tspec.max_interval_frames,
+        .accumulated_latency = talker_accumulated_latency_ns(spec.avb_interface_index)};
+    fill_talker_srp_identity(spec.index, info);
+    return info;
+}
+
+auto AvbEntityKit::talker_accumulated_latency_ns(uint16_t const avb_interface) const noexcept -> uint32_t
+{
+    // IEEE 802.1Q-2022 35.2.2.8.6: the stream outputs on one AVB interface are of the one class, on the one
+    // port, so each has the others' frames ahead of its own in the queue. Another interface's are in
+    // another port's queue, on a link of its own speed.
+    bool const run = avb_interface < link_mbps_told_.size();
+    TalkerPortLatency port{
+        .link_mbps = run ? link_mbps_told_[avb_interface].value_or(0U) : 0U, .internal_ns = config_.talker_internal_latency_ns};
+    for (auto const& spec : talker_specs_) {
+        if (spec.avb_interface_index == avb_interface) {
+            auto const tspec = talker_tspec(spec);
+            port.class_interval_octets += stream_interval_octets(tspec.max_frame_size, tspec.max_interval_frames);
+        }
+    }
+    return port_tc_max_latency_ns(port);
+}
+
+void AvbEntityKit::fill_talker_srp_identity(uint16_t const index, nanoavb::TalkerStreamSrpInfo& info) const
+{
+    // VLAN and priority are the SR class domain's in force: the configured
+    // one, or the one adopted from the wire (adopt_domain); never the
+    // header's defaults, which know nothing of how the frames are tagged.
+    // ACMP's picture of the stream, where there is one, has the identity.
+    auto const& domain = talker_msrp(index).domain();
+    info.vlan_id = domain.sr_class_vid;
+    info.priority = domain.sr_class_priority;
+    if (auto const stream = host_.components().talker_stream(index); stream.has_value()) {
         (void)statusbar::tsn::load_unchecked(stream->stream_id.span(), &info.stream_id);
         info.dest_address = stream->stream_dest_mac;
         info.vlan_id = stream->stream_vlan_id;
