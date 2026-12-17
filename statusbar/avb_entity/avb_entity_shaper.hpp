@@ -158,6 +158,11 @@ inline constexpr uint8_t PTP_TC = 3;
 
 /// A stream's reserved bandwidth in kbit/s, rounded up:
 /// wire_frame_size * 8 * max_interval_frames * @p intervals_per_sec / 1000
+/// (Milan v1.3 Table 4.4's "Bandwidth (kbps)" column at class A).
+[[nodiscard]] constexpr auto stream_bandwidth_kbps(TSpec const& tspec, uint32_t const intervals_per_sec) noexcept -> uint32_t
+{
+    uint64_t const bits_per_sec = uint64_t{wire_frame_size(tspec.max_frame_size, tspec.clock_drift_bytes)} * 8U *
+        tspec.max_interval_frames * intervals_per_sec;
     return static_cast<uint32_t>((bits_per_sec + 999U) / 1000U);
 }
 
