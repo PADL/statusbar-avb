@@ -107,6 +107,21 @@ TEST(avb_persistent_state, malformed_rejected)
     EXPECT_TRUE(is_malformed("version = 0\nentity_model_id = \"0x01\"\n"));
 }
 
+// A [[sampling_rate]] table round-trips: the unit's rate a controller set
+TEST(avb_persistent_state, a_saved_sampling_rate_is_kept)
+{
+    std::string const text = "version = 1\nentity_model_id = \"0x001b92fffe000001\"\n"
+                             "[[sampling_rate]]\naudio_unit = 0\nrate = 96000\n"
+                             "[[clock_source]]\nclock_domain = 0\nclock_source = 1\n";
+    auto const parsed = parse_persistent_state(text);
+    EXPECT_TRUE(parsed.has_value());
+    if (parsed) {
+        EXPECT_EQ(parsed->sampling_rates.size(), size_t{1});
+        EXPECT_TRUE(parsed->sampling_rates.front() == (PersistedSamplingRate{.audio_unit = 0, .rate = 96000}));
+        EXPECT_NE(serialize_persistent_state(*parsed).find("[[sampling_rate]]\naudio_unit = 0\nrate = 96000"), std::string::npos);
+    }
+}
+
 // The write is whole and atomic: a temporary file beside the target renamed
 // over it, none left behind; a missing state directory is created
 TEST(avb_persistent_state, atomic_write)

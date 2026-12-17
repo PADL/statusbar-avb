@@ -26,6 +26,14 @@ struct PersistedStreamFormat
     auto operator==(PersistedStreamFormat const&) const -> bool = default;
 };
 
+struct PersistedSamplingRate
+{
+    uint16_t audio_unit{0};
+    uint32_t rate{0};
+
+    auto operator==(PersistedSamplingRate const&) const -> bool = default;
+};
+
 struct PersistedClockSource
 {
     uint16_t clock_domain{0};
