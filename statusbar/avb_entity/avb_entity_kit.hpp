@@ -224,14 +224,10 @@ class AvbEntityKit
     /// Whether talker stream @p idx should put its AVTP stream on the wire this
     /// tick (gating disabled, or a downstream listener is ready/connected), told
     /// the wake's CLOCK_MONOTONIC_RAW instant @p now (the gate's grace clock).
-    /// Also gated on MAAP-address readiness in "maap" mode. The talker is told
-    /// that instant too (TalkerStreams::tell_wake_time): it is what the AVTPDUs
-    /// of this wake take their tu at, so call this before transmit_if_due().
     [[nodiscard]] auto talker_should_transmit(uint16_t const idx, realtime::MonotonicRawClock::time_point const now) noexcept
         -> bool
     {
         talker_->tell_wake_time(now);
-        if (!maap_of_talker(idx).ready()) {
             return false;
         }
         return gate_.should_transmit(idx, now);
@@ -569,6 +565,13 @@ class AvbEntityKit
     /// The rate the kit's engines were built with; a SET_SAMPLING_RATE does not change it
     /// (set_on_unit_rate_changed()), so any thread may read it.
     [[nodiscard]] auto sample_rate() const noexcept -> uint32_t { return sample_rate_; }
+    // --- Stream socket health (after start()) ---------------------------------
+    /// Why start() could not open the stream TX socket (empty: it opened); the kit carries on
+    /// without it, a control-plane-only entity.
+    [[nodiscard]] auto stream_tx_error() const noexcept -> std::error_code { return stream_tx_error_; }
+    /// Why start() could not open the stream RX socket (empty: it opened, or
+    /// the blob declares no stream inputs).
+    [[nodiscard]] auto stream_rx_error() const noexcept -> std::error_code { return stream_rx_error_; }
 
     /// What the kit holds: the host, the stream paths, the per-stream tables (MemoryMap).
     void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
@@ -640,7 +643,51 @@ class AvbEntityKit
     /// What every start puts back on each AVB interface's SRP: the configured Domain, valid stream
     /// addresses, the VID in force.
     void restore_srp_state(TimePoint now);
+
+    /// AVB interface @p avb_interface's SRP handler's Class A Domain in force changed: adopted from the
+    /// wire, or back to the configured one after a startup or Link Up (Milan
+    /// v1.3 4.2.7.2.1). Move that interface's stream frames, MVRP and GET_AVB_INFO to it: each network
+    /// has its own Domain (8.3.5).
+    void follow_domain(uint16_t avb_interface, nanoavb::DomainInfo const& domain, TimePoint now);
+    /// The NIC's receive VLAN filter holds @p vid in place of the Class A VID it held (interface 0).
+    void follow_class_a_filter(uint16_t vid);
+
+    /// Move the data plane, ACMP's stream picture and the Talker Advertises
+    /// to @p domain's VLAN and priority (the follow_domain half that is the
+    /// streams'; MVRP and GET_AVB_INFO are the caller's).
+    /// MVRP of each AVB interface moves from @p old_vlan to @p new_vlan; the inputs' VIDs stay registered.
+    void move_vlan_registrations(uint16_t avb_interface, uint16_t old_vlan, uint16_t new_vlan, TimePoint now);
+    void move_talker_streams_to(uint16_t avb_interface, nanoavb::DomainInfo const& domain, TimePoint now);
+
+    /// The MRP timers of both SRP handlers: Milan v1.3 Table 4.3's under the
+    /// Milan profile, IEEE 802.1Q Table 10-7's otherwise.
+    void apply_mrp_timers(bool milan);
+    /// Give the AEM handler the GET_MILAN_INFO answer a Milan model makes, or
+    /// none for any other model.
+    void install_milan_info();
+    /// Say in the ENTITY descriptor and in ADP what a Milan PAAD-AE is held
+    /// to say of itself (Milan v1.3 5.3.3.1, 5.6.2).
+    void advertise_milan_capabilities();
     /// The ACMP third, for whichever ACMP the components run.
+    /// (apply_presentation_offset), said in the log and saved. Its AEM status.
+    [[nodiscard]] auto change_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// @p offset_ns put in force for talker stream @p idx: through on_presentation_offset_changed_
+    /// where the entity installed it, else by the kit's own talker (shift_presentation). The offset
+    /// is the stream's from then on when the status is SUCCESS.
+    [[nodiscard]] auto apply_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// apply_presentation_offset() to @p idx and, for one of a redundant pair, to its peer too, both or
+    /// neither (Milan v1.3 8.3.2.3.2), the peer's change notified after the response.
+    [[nodiscard]] auto apply_pair_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// The SET_MAX_TRANSIT_TIME notification of stream output @p idx's offset now.
+    void notify_presentation_offset(uint16_t idx);
+    /// The kit's own way: the talker shifts the stream's timestamps by the difference from the
+    /// configured offset, which the media clock carries. STREAM_IS_RUNNING while the stream is on
+    /// the wire (Milan v1.3 5.4.2.30), BAD_ARGUMENTS past 0x7FFFFFFF.
+    [[nodiscard]] auto shift_presentation(uint16_t idx, uint32_t offset_ns) -> uint8_t;
+    /// The offsets controllers set, written to the file max-transit-times.
+    void save_presentation_offsets();
+    /// At a start: the offsets saved before the last stop are in force again.
+    void restore_presentation_offsets();
     void wire_acmp_callbacks();
     /// Talker stream @p idx's IEEE 1722.1 ACMP connection count to the gate, then admission re-evaluated.
     void publish_talker_connections(uint16_t idx);
@@ -1298,11 +1345,17 @@ class AvbEntityKit
     /// Each AVB interface's, kept the same way and drained with the others by drain_stream_rx().
     std::array<std::unique_ptr<net::Pollable>, nanoavb::MAX_AVB_INTERFACES> rt_rx_handlers_{};
 
+    /// What opening the stream TX / RX sockets failed with (see stream_tx_error()).
+    std::error_code stream_tx_error_{};
+    std::error_code stream_rx_error_{};
+    std::error_code stream_xdp_error_{};
+    std::error_code stream_launch_time_error_{};
+
     /// MAAP dynamic-address acquisition (active only in "maap"
     /// stream_address_mode; ready() defaults true for static MACs).
     std::array<MaapAddressAcquirer, nanoavb::MAX_AVB_INTERFACES> maaps_{};
-    UpstreamTransitFn on_upstream_transit_{};              ///< set_on_upstream_max_transit_time()
-    std::unique_ptr<TalkerTransitTimes> transit_times_{};  ///< this start's, its senders on its handler
+    UpstreamTransitFn on_upstream_transit_{};                  ///< set_on_upstream_max_transit_time()
+    std::unique_ptr<TalkerTransitTimes> transit_times_{};      ///< this start's, its senders on its handler
     /// entity_state_dir()'s answer once asked for; unset before.
     std::optional<std::string> entity_state_dir_{};
     std::array<bool, nanoavb::MAX_AVB_INTERFACES> link_up_{};  ///< see link_up()

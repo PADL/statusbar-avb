@@ -716,7 +716,7 @@ auto AvbEntityHost::state_string(uint16_t const avb_interface) const -> std::str
 }
 
 //
-// Generic SM-callback wiring (no stream specifics), per AVB interface
+// Generic SM-callback wiring (no stream specifics)
 //
 
 void AvbEntityHost::wire_callbacks(uint16_t const i)

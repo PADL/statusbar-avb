@@ -784,6 +784,304 @@ struct SentFrame
     }
 };
 
+
+//
+// From the upstream series: counters, tu and mr, admission, the stream port and its gates
+//
+
+using namespace statusbar;
+using namespace statusbar::avb_entity;
+using statusbar::ieee::Eui48;
+using statusbar::ieee::Eui64;
+using statusbar::nanoavb::DomainInfo;
+using TimePoint = statusbar::sm::TimePoint;
+
+namespace {
+
+auto load_file(std::filesystem::path const& path) -> std::vector<uint8_t>
+{
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// Talker-only descriptor blob (committed fixture; source: examples/tone.json).
+auto entity_tone_bin_path() -> std::filesystem::path
+{
+    return std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_tone.bin";
+}
+
+/// The reactor's clock for a kit started in a test: deterministic, 1 ms a read.
+struct FakeClock
+{
+    std::atomic<int64_t>* now_ns;
+    auto operator()() noexcept -> int64_t { return now_ns->fetch_add(1'000'000LL); }
+};
+
+/// A kit over the tone blob, the way the tone generator builds its own, with
+/// the collaborators the kit binds declared before it. start() brings up its
+/// control plane on an interface that does not exist: every socket fails to
+/// open (the handlers say so and carry on), so no frame leaves the test, and
+/// the protocol handlers are fed by hand.
+class KitUnderTest
+{
+  public:
+    explicit KitUnderTest(AvbEntityAudioIOConfig config, std::optional<uint16_t> const crf_clock_source = std::nullopt)
+        : config_{std::move(config)}
+        , storage_{*atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{config_.descriptor_storage_blob})}
+        , handler_{storage_, config_.entity_id, config_.entity_model_id, "1.0", "kit test", std::nullopt, true}
+        , talker_specs_{*talker_stream_specs(storage_, 0)}
+        , listener_specs_{*listener_stream_specs(storage_, 0)}
+        , kit_{
+              config_,
+              handler_,
+              talker_specs_,
+              listener_specs_,
+              48000,
+              0,
+              crf_clock_source,
+              media_clock_,
+              last_gptp_ns_,
+              nullptr,
+              std::pmr::get_default_resource()}
+    {}
+
+    auto operator->() noexcept -> AvbEntityKit* { return &kit_; }
+
+    /// The ENTITY descriptor's entity_capabilities, as a controller reads them.
+    [[nodiscard]] auto entity_capabilities() -> uint32_t
+    {
+        atdecc::aem::DescriptorEntity entity{};
+        nanoavb::DescriptorId const id{
+            .ref = {.configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_ENTITY, .descriptor_index = 0},
+            .symbol = 0};
+        return handler_.on_get_entity(id, entity) ? entity.entity_capabilities.get() : 0;
+    }
+    [[nodiscard]] auto talker_specs() const noexcept -> StreamSpecs const& { return talker_specs_; }
+    /// The media clock the kit's talker timestamps from, driven by hand as the media thread would.
+    [[nodiscard]] auto media_clock() noexcept -> ptpclient::MediaClockGenerator& { return media_clock_; }
+
+    /// Bring the control plane up (or up again), as the tool does at @p now.
+    [[nodiscard]] auto start(TimePoint const now) -> bool { return kit_.start(reactor_, now).has_value(); }
+    [[nodiscard]] auto stop(TimePoint const now) -> bool { return kit_.stop(now).has_value(); }
+
+  private:
+    AvbEntityAudioIOConfig config_;
+    itc::StopToken stop_{};
+    std::atomic<int64_t> now_ns_{1};
+    net::MessageReactor reactor_{stop_, FakeClock{&now_ns_}, 5};
+    atdecc::aem::DescriptorStorage storage_;
+    EntityIdentityDescriptorHandler handler_;
+    StreamSpecs talker_specs_;
+    StreamSpecs listener_specs_;
+    ptpclient::MediaClockGenerator media_clock_;
+    std::atomic<int64_t> last_gptp_ns_{0};
+    AvbEntityKit kit_;
+};
+
+auto make_config(uint16_t const vlan_id, std::string_view const profile, bool const milan = false) -> AvbEntityAudioIOConfig
+{
+    AvbEntityAudioIOConfig config{};
+    config.entity_id = Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    config.entity_model_id = Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    config.descriptor_storage_blob = load_file(entity_tone_bin_path());
+    config.vlan_id = vlan_id;
+    config.atdecc_profile = std::string{profile};
+    config.milan = milan;
+    config.interface_name = "no-such-interface-0";
+    config.stream_address_mode = "static";  // no MAAP socket here: a MAAP test opens its port in hand
+    return config;
+}
+
+using Profile = nanoavb::AemCommandHandler::Profile;
+
+auto profile_of(KitUnderTest& kit) -> Profile
+{
+    return kit->host().components().aem_handler.profile();
+}
+
+/// The entity_capabilities @p kit advertises in ADP.
+auto advertised_capabilities(KitUnderTest& kit) -> uint32_t
+{
+    return kit->host().components().adp_advertiser.adpdu().entity_capabilities.get();
+}
+
+auto milan_info_of(KitUnderTest& kit) -> std::optional<nanoavb::AemCommandHandler::MilanInfo> const&
+{
+    return kit->host().components().aem_handler.milan_info();
+}
+
+/// A bridge on the wire declaring a Class A Domain, its PDUs handed to the
+/// kit's MSRP handler.
+void bridge_declares_domain(KitUnderTest& kit, DomainInfo const& domain)
+{
+    std::vector<std::vector<uint8_t>> out;
+    nanoavb::MsrpHandler<> bridge{
+        statusbar::srp::msrp::MsrpConfig{}, nanoavb::MsrpCallbacks{.send_packet = [&out](std::span<uint8_t const> p) {
+            out.emplace_back(p.begin(), p.end());
+            return true;
+        }}};
+    bridge.set_domain(domain);
+    TimePoint now{std::chrono::seconds{1}};
+    (void)bridge.declare_domain(now);
+    for (int round = 0; round < 6; ++round) {
+        now += std::chrono::milliseconds{120};
+        bridge.tick(now);
+        kit->host().components().msrp_handler.tick(now);
+        for (auto const& p : out) {
+            kit->host().components().msrp_handler.receive_packet(p, now);
+        }
+        out.clear();
+    }
+}
+
+}  // namespace
+
+// A data plane beside the port follows each stream's frames: a Domain adopted from the wire (Milan v1.3
+// 4.2.7.2.1) moves every stream's tag, a MAAP block (IEEE 1722-2025 Annex B) the destinations it gives.
+TEST(avb_entity_kit_domain, an_adopted_domain_and_a_maap_block_are_told_as_changes_of_the_frames)
+{
+    KitUnderTest kit{make_config(7, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    std::vector<uint16_t> told;
+    kit->talker().set_on_frames_changed([&told](uint16_t const index) { told.push_back(index); });
+    bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
+    std::vector<uint16_t> every{};
+    for (auto const& spec : kit.talker_specs()) {
+        every.push_back(spec.index);
+    }
+    EXPECT_TRUE(told == every);
+
+    told.clear();
+    std::array<uint16_t, 1> const indices{every.front()};
+    Eui48 const block{0x91, 0xE0, 0xF0, 0x00, 0x56, 0x78};
+    MaapAddressAcquirer::publish_block(kit->host().components(), kit->talker(), indices, block);
+    EXPECT_TRUE(told == std::vector<uint16_t>{every.front()});
+    MaapAddressAcquirer::publish_block(kit->host().components(), kit->talker(), indices, block);  // the same block
+    EXPECT_EQ(told.size(), size_t{1});
+    kit->talker().set_on_frames_changed({});
+}
+// IEEE 1722-2025 Annex B.3: the streams have their addresses while the block is defended; each change of
+// that is told on the reactor, and the addresses of a block defended are the streams' before it is told.
+TEST(avb_entity_kit_maap, ready_is_told_at_each_change_and_only_then)
+{
+    constexpr int64_t SEC = 1'000'000'000;
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    itc::StopToken stop{};
+    std::atomic<int64_t> now_ns{1};
+    net::MessageReactor reactor{stop, FakeClock{&now_ns}, 5};
+    Eui48 const mac{0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+    std::array<uint16_t, 1> const indices{1};
+    MaapAddressAcquirer maap;
+    std::vector<bool> told;
+    maap.set_on_ready_changed([&told, &kit](bool const ready) {
+        told.push_back(ready);
+        auto const dest = kit->talker().slot_for(1)->dest_mac.to_uint64();
+        bool const in_pool = dest >= avtp::MAAP_DYNAMIC_POOL_START.to_uint64() && dest <= avtp::MAAP_DYNAMIC_POOL_END.to_uint64();
+        if (ready) {
+            EXPECT_TRUE(in_pool);
+        }
+    });
+    // The port opens (in the test's hands): the streams wait for the block, a change.
+    HeldMaapPort port;
+    port.open(maap);
+    EXPECT_TRUE(maap.setup(
+                        reactor,
+                        "no-such-interface-0",
+                        mac,
+                        kit->host().components(),
+                        kit->talker(),
+                        indices,
+                        kit->host().ctl_log(),
+                        {},
+                        {},
+                        TimePoint{})
+                    .has_value());
+    EXPECT_TRUE(told == std::vector<bool>{false});
+    EXPECT_FALSE(maap.ready());
+
+    port.defend(SEC);
+    EXPECT_TRUE((told == std::vector<bool>{false, true}));
+    port.handler->release(20 * SEC);
+    EXPECT_TRUE((told == std::vector<bool>{false, true, false}));
+    EXPECT_FALSE(maap.ready());
+    port.defend(30 * SEC);
+    EXPECT_TRUE((told == std::vector<bool>{false, true, false, true}));
+
+    maap.set_on_ready_changed({});
+    port.handler->release(60 * SEC);
+    EXPECT_EQ(told.size(), size_t{4});
+}
+
+// An entity in "maap" address mode has no address it may send to without MAAP: a MAAP socket that does not open
+// fails the set-up, and nothing is gated or told. "static" is the mode that names an address.
+TEST(avb_entity_kit_maap, a_maap_set_up_without_a_socket_fails)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    itc::StopToken stop{};
+    std::atomic<int64_t> now_ns{1};
+    net::MessageReactor reactor{stop, FakeClock{&now_ns}, 5};
+    std::array<uint16_t, 1> const indices{1};
+    MaapAddressAcquirer maap;
+    std::vector<bool> told;
+    maap.set_on_ready_changed([&told](bool const ready) { told.push_back(ready); });
+    auto const set_up = maap.setup(
+        reactor,
+        "no-such-interface-0",
+        Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+        kit->host().components(),
+        kit->talker(),
+        indices,
+        kit->host().ctl_log(),
+        {},
+        {},
+        TimePoint{});
+    EXPECT_FALSE(set_up.has_value());
+    EXPECT_TRUE(!set_up.has_value() && set_up.error() == std::make_error_code(std::errc::address_not_available));
+    EXPECT_TRUE(told.empty());
+    EXPECT_FALSE(maap.next_deadline_ns().has_value());
+
+    // A port opener that did not open fails the set-up the same way.
+    maap.set_port_opener([](std::unique_ptr<avtp::MaapHandler> /*made*/) { return false; });
+    auto const refused = maap.setup(
+        reactor,
+        "no-such-interface-0",
+        Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+        kit->host().components(),
+        kit->talker(),
+        indices,
+        kit->host().ctl_log(),
+        {},
+        {},
+        TimePoint{});
+    EXPECT_TRUE(!refused.has_value() && refused.error() == std::make_error_code(std::errc::address_not_available));
+    EXPECT_TRUE(told.empty());
+
+    auto config = make_config(2, "classic");
+    config.stream_address_mode = "maap";
+    KitUnderTest maap_kit{std::move(config)};
+    EXPECT_FALSE(maap_kit.start(TimePoint{std::chrono::seconds{1}}));  // the kit's start() says so
+}
+
+TEST(avb_entity_kit_counters, the_loop_wakes_for_the_end_of_an_observation_interval)
+{
+    // The counters' interval is at most a second (Milan v1.3 5.3.8.10), and here half of one: the
+    // loop's wait is cut to what is left of it, not up to 100 ms past it.
+    constexpr int64_t interval = AvbEntityKit::COUNTERS_INTERVAL_NS;
+    constexpr int64_t ms = 1'000'000;
+    static_assert(interval <= 1'000'000'000);
+    KitUnderTest kit{make_config(2, "classic")};
+    int64_t const start_ns = 5'000'000'000;
+    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns), 100);  // no interval begun
+    kit->end_cycle(start_ns);
+    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + interval - (50 * ms)), 50);
+    kit->end_cycle(start_ns + interval - ms);  // not yet over
+    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + interval - ms), 1);
+    kit->end_cycle(start_ns + interval);  // over: the next one begins
+    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + (2 * interval) - (50 * ms)), 50);
+}
+
 /// The kit's AEM handler as two controllers see it: commands go in through process_packet(),
 /// every frame it sends is kept.
 struct RateControllers
@@ -1520,6 +1818,7 @@ TEST(avb_entity_kit_stream_port, the_stream_frames_are_spread_under_either_profi
     std::vector<float> const audio(size_t{slot->aaf_samples} * slot->spec.format.channels);
     kit->talker().transmit_aaf(*slot, kit->talker().presentation_for(0), slot->aaf_samples, audio);
     EXPECT_FALSE(wire->pop_tx().has_value());  // held
+    (void)kit->kick_stream_tx(wake);
     kit->kick_stream_tx(wake);
     EXPECT_TRUE(wire->pop_tx().has_value());
     // Each stream owes two AVTPDUs in a 250 us wake, and there is a spare: so many slots across it.
