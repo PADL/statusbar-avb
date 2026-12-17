@@ -188,6 +188,30 @@ void AvbEntityHost::wire_net_handlers(net::MessageReactor& reactor)
         wire_callbacks(i);
     }
     attach_gptp_source(reactor);
+    follow_told_stacks();
+}
+
+void AvbEntityHost::follow_told_stacks()
+{
+    // Before any Announce is read: each interface told from its start, at every start.
+    for (size_t i = 0; i < run_count_; ++i) {
+        if (gptp_.at(i).from_start) {
+            follow_told_stack(static_cast<uint16_t>(i));
+        }
+    }
+}
+
+void AvbEntityHost::set_announces_own_clock(uint16_t const i)
+{
+    // The clock the interface reports as its own, the host gPTP instance's; without a model to say, the NIC's
+    // MAC as an EUI-64, as linuxptp derives its own (IEEE 802.1AS-2020 Clause 8.5.2.2).
+    auto own = interface_clock_identity(i);
+    if (auto const mac = net::interface_hardware_address(run(i).interface_name); !own.has_value() && mac.has_value()) {
+        own = mac->to_modified_eui64();
+    }
+    if (own.has_value()) {
+        run(i).net_handlers->gptp_handler().set_own_clock_identity(gptp::ClockIdentity{*own});
+    }
 }
 
 void AvbEntityHost::join_reactor(net::MessageReactor& reactor, TimePoint const now)
@@ -198,6 +222,9 @@ void AvbEntityHost::join_reactor(net::MessageReactor& reactor, TimePoint const n
     // The AVB_INTERFACE descriptor reports the NIC we are actually on from
     // the start; a mirrored device's descriptors refine it as they arrive.
     apply_interface_runtime();
+    for (uint16_t i = 0; i < run_count_; ++i) {
+        set_announces_own_clock(i);  // after the AVB_INTERFACEs know their clocks
+    }
     attach_mirror(reactor);
 }
 
