@@ -4655,6 +4655,39 @@ void AvbEntityKit::save_data_plane_formats()
 
 auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb::TalkerStreamSrpInfo
 {
+    // TSpec from the format word — no per-entity byte math to keep in step
+    // with the model; the hardware shaper sizes by the same one.
+    auto const tspec = talker_tspec(spec);
+    nanoavb::TalkerStreamSrpInfo info{
+        .max_frame_size = tspec.max_frame_size,
+        .max_interval_frames = tspec.max_interval_frames,
+        .accumulated_latency = talker_accumulated_latency_ns()};
+    fill_talker_srp_identity(spec.index, info);
+    return info;
+}
+
+auto AvbEntityKit::talker_accumulated_latency_ns() const noexcept -> uint32_t
+{
+    // IEEE 802.1Q-2022 35.2.2.8.6: every stream output is of the one class, on the one port, so
+    // each has all the others' frames ahead of its own in the queue.
+    TalkerPortLatency port{.link_mbps = link_mbps_told_.value_or(0U), .internal_ns = config_.talker_internal_latency_ns};
+    for (auto const& spec : talker_specs_) {
+        auto const tspec = talker_tspec(spec);
+        port.class_interval_octets += stream_interval_octets(tspec.max_frame_size, tspec.max_interval_frames);
+    }
+    return port_tc_max_latency_ns(port);
+}
+
+void AvbEntityKit::fill_talker_srp_identity(uint16_t const index, nanoavb::TalkerStreamSrpInfo& info) const
+{
+    // VLAN and priority are the SR class domain's in force: the configured
+    // one, or the one adopted from the wire (adopt_domain); never the
+    // header's defaults, which know nothing of how the frames are tagged.
+    // ACMP's picture of the stream, where there is one, has the identity.
+    auto const& domain = talker_msrp(index).domain();
+    info.vlan_id = domain.sr_class_vid;
+    info.priority = domain.sr_class_priority;
+    if (auto const stream = host_.components().talker_stream(index); stream.has_value()) {
         (void)statusbar::tsn::load_unchecked(stream->stream_id.span(), &info.stream_id);
         info.dest_address = stream->stream_dest_mac;
         info.vlan_id = stream->stream_vlan_id;
