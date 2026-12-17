@@ -137,6 +137,7 @@ AvbEntityAudioIO::AvbEntityAudioIO(
           udptun_.get(),
           mem_resource_}
 {
+    handler_.set_serial_number(config_.serial_number);
     tones_.start(kit_, ToneSet::Defaults{.frequency_hz = config_.tone_freq_hz, .amplitude = config_.tone_amplitude});
 }
 
