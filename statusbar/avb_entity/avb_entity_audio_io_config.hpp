@@ -433,6 +433,10 @@ struct AvbEntityAudioIOConfig
     /// at every bind and unbind, and each saved stream input starts bound.
     std::string listener_bindings_path{};
 
+    std::string atdecc_socket_path{};
+    /// The local ATDECC socket file's mode.
+    int atdecc_socket_mode{0660};
+
     /// The machine's state directory (avb_entity_state_dir.hpp). The entity
     /// keeps what must outlast a restart in <state_dir>/<entity ID as sixteen
     /// hex digits>/, one file per kind, for each kind no key of its own
