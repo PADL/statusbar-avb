@@ -144,11 +144,18 @@ void AvbEntityHost::install_net_handlers(net::MessageReactor& reactor)
         r.net_handlers = std::make_unique<nanoavb::NanoAvbNetHandlers>(r.interface_name, components_, i);
         r.net_handlers->add_to_reactor(reactor);
         r.net_handlers->print_warnings(r.interface_name);
-        // Reactor-thread logging for the ATDECC handler's once-per-second status
-        // and the MSRP participant's Debug-level MRP diagnostics.
-        r.net_handlers->atdecc_handler().set_logger(ctl_log());
-        components_.msrp(i).set_logger(ctl_log());
     }
+}
+
+{
+    // Reactor-thread logging for the local ATDECC socket, the ATDECC handler's once-per-second
+    // status and the MSRP participant's Debug-level MRP diagnostics.
+    auto& handlers = *run(i).net_handlers;
+    if (auto* local = handlers.local_port(); local != nullptr) {
+        local->set_logger(ctl_log());
+    }
+    handlers.atdecc_handler().set_logger(ctl_log());
+    components_.msrp(i).set_logger(ctl_log());
 }
 
 void AvbEntityHost::wire_net_handlers(net::MessageReactor& reactor)
