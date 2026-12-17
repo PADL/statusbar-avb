@@ -337,6 +337,13 @@ The two ACMP implementations are described in
 [ACMP_STATE_MACHINES.md](ACMP_STATE_MACHINES.md) and
 [MILAN_ACMP.md](MILAN_ACMP.md).
 
+  the same offset. A change through either is notified as that command's
+  response, to every registered controller but the requester in Milan
+  (v1.2 Section 5.4.5.2, v1.3 Section 5.4.5.3; Table 5.22 lists no
+  GET_STREAM_INFO for an output's offset). In the IEEE 1722.1-2021
+  GET_STREAM_INFO layout (the milan13 profile's `stream_info_length()`) SET_STREAM_INFO's
+  MSRP_ACC_LAT_VALID is BAD_ARGUMENTS (Milan v1.3 Section 5.4.2.9) and only
+  SET_MAX_TRANSIT_TIME sets the offset.
   reserve a path to the entity. `declare_domain()` declares Class B
   (SRclassID 5, priority 2) and Class A (SRclassID 6, the Domain's priority)
   on the VID in use, the default Domain vector a bridge declares, from the

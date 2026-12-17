@@ -1659,9 +1659,6 @@ class AvbEntityKit
         uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) const -> bool;
     /// Stream @p index's identity (ACMP), VLAN and priority (the domain in force) into @p info.
     void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
-    /// Hand MSRP of AVB interface @p avb_interface the talker streams on it, once their addresses are final.
-    void advertise_talker_streams(uint16_t avb_interface, TimePoint time);
-    /// The same on each AVB interface whose streams are up (AvbEntityHost::streams_up).
     void advertise_talker_streams(TimePoint time);
     [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
     /// The stream kind of talker stream @p index ("other" when not in the table).
