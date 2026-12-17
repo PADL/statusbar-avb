@@ -58,10 +58,10 @@ void AvbEntityTones::connect_input_mix()
 {
     auto* const listener = kit_.listener();
     for (size_t i = 0; listener != nullptr && i < input_mix_.inputs(); ++i) {
-        listener->set_consume_timed(
+        listener->set_consume(
             input_mix_.stream_index(i),
-            [this, i](uint8_t const ch, std::span<float const> const s, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
-                input_mix_.on_channel(i, ch, s, pts.count());
+            [this, i](uint8_t const ch, std::span<float const> const s, uint64_t const pts_ns, uint64_t) {
+                input_mix_.on_channel(i, ch, s, static_cast<int64_t>(pts_ns));
             });
     }
 }
@@ -126,7 +126,8 @@ void AvbEntityTones::process_packet(
     for (auto& slot : kit_.talker().slots_) {
         kit_.talker().transmit_if_due(slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now), samples, audio);
     }
-    kit_.talker().flush_tx();
+    // The media thread logs nothing: what the port did not send goes with the next flush.
+    (void)kit_.talker().flush_tx();
 }
 
 auto AvbEntityTones::next_packet_due() const -> std::optional<TimePoint>
