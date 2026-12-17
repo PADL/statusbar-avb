@@ -84,6 +84,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace statusbar::avb_entity {
 
@@ -1187,6 +1188,8 @@ class AvbEntityKit
     void publish_talker_connections(uint16_t idx);
     [[nodiscard]] auto is_talker_index(uint16_t idx) const noexcept -> bool;
     [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
+    /// The presentation offset a talker stream starts with.
+    [[nodiscard]] auto default_presentation_offset_ns() const noexcept -> uint32_t;
     [[nodiscard]] auto static_dest_mac_for(StreamKind kind) const noexcept -> ieee::Eui48;
     /// The descriptor storage handler's CONTROL, streaming and clock source hooks.
     void install_storage_hooks();
@@ -1626,26 +1629,38 @@ class AvbEntityKit
     void open_listener_vlan_filter();
 #endif
 
-    /// The MRP timers of both SRP handlers: Milan v1.3 Table 4.3's under the
-    /// Milan profile, IEEE 802.1Q Table 10-7's otherwise.
-    void apply_mrp_timers(bool milan);
-    /// Give the AEM handler the GET_MILAN_INFO answer a Milan model makes, or
-    /// none for any other model.
-    void install_milan_info();
-    /// Say in the ENTITY descriptor and in ADP what a Milan PAAD-AE is held
-    /// to say of itself (Milan v1.3 5.3.3.1, 5.6.2).
-    void advertise_milan_capabilities();
-    [[nodiscard]] auto milan_features_flags() const noexcept -> uint32_t;
-    /// @p text as a Milan version word, or @p fallback (logged against the
-    /// configuration key @p key) when it is not dotted numbers.
-    [[nodiscard]] auto milan_version_or(std::string const& text, uint32_t fallback, std::string_view key) -> uint32_t;
-    /// Let go of the data plane start() built: the RX handler kept for an RX
-    /// timer, the talker's and the listener's slots, then the port. What the
-    /// next start() opens is then the whole of it, as on a first start.
-    void close_streams() noexcept;
-    /// What this start alone holds let go at stop(): its Link Up seen, its upstream offsets' reader.
-    void end_start() noexcept;
+    //
+    // A kit data plane's settings - Milan v1.3 Sections 5.3.5.1, 5.3.7.1, 5.3.8.1, 5.3.11.1
+    //
 
+    /// With kit_data_plane: the state directory's sampling rate, stream formats and clock sources back in force
+    /// through their commands (restore_data_plane_values), and every later format change saved
+    /// (save_data_plane_formats). Without it the storage handler and the listener restore them. Before the
+    /// entity shows itself to the network.
+    void restore_data_plane_settings();
+    /// The saved rate, then the formats, then the clock sources, each through its SET command.
+    void restore_data_plane_values();
+    /// The state directory's file of @p kind read by @p load; empty when there is none or it cannot be
+    /// read (logged, and the file then left unwritten this run: left_unread).
+    template <typename Saved>
+    [[nodiscard]] auto load_saved(StatusValue<Saved> (*load)(std::string const&), std::string_view kind) -> Saved;
+    /// Before saved formats or rates go back (@p reshaped): the dynamic input ports emptied, which name channels
+    /// of the formats in force; restore_audio_mappings() gives them their mappings again.
+    void restore_formats_unmapped(bool reshaped);
+    /// SET @p command of descriptor (@p type, @p index) to @p value, as a controller's; a refusal is logged.
+    void apply_saved_value(uint16_t command, uint16_t type, uint16_t index, std::span<uint8_t const> value);
+    void apply_saved_sampling_rates(std::span<SavedSamplingRate const> rates);
+    void apply_saved_stream_formats(std::span<SavedStreamFormat const> formats);
+    void apply_saved_clock_sources(std::span<SavedClockSource const> sources);
+    /// Whether the file of @p kind could not be read at this start: it is not written over this run.
+    [[nodiscard]] auto left_unread(std::string_view kind) const noexcept -> bool;
+    /// Each stream's format away from the model's, and add_unit_formats().
+    [[nodiscard]] auto data_plane_formats() const -> SavedStreamFormats;
+    /// With AUDIO_UNIT 0 off its authored rate, every audio stream of it not yet in @p formats, at its format.
+    void add_unit_formats(SavedStreamFormats& formats) const;
+    /// With kit_data_plane: data_plane_formats() written to the stream-formats file when they differ from the
+    /// last read or written (Milan v1.3 Sections 5.3.7.1, 5.3.8.1). Reactor thread.
+    void save_data_plane_formats();
     // --- AVB_INTERFACE and CLOCK_DOMAIN counters (Milan v1.3 5.4.2.25) -------
     /// The link went @p up, as the Link Up or Link Down the kit takes says: LINK_UP or LINK_DOWN.
     void count_link(bool up) noexcept;
@@ -1668,8 +1683,6 @@ class AvbEntityKit
     void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
     void advertise_talker_streams(TimePoint time);
     [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
-    /// The stream kind of talker stream @p index ("other" when not in the table).
-    [[nodiscard]] auto talker_kind_of(uint16_t index) const noexcept -> StreamKind;
 
     void map_stream_paths(nanoavb::MemoryMap& map, std::string_view at) const;
     void map_per_stream(nanoavb::MemoryMap& map, std::string_view at) const;
@@ -1710,6 +1723,10 @@ class AvbEntityKit
     /// read by the data plane and GET_STREAM_INFO).
     std::array<std::atomic<uint32_t>, MAX_ENTITY_STREAMS> presentation_offset_ns_{};
     PresentationOffsetFn on_presentation_offset_changed_{};
+    /// With kit_data_plane: what the stream-formats file holds, as last read or written.
+    SavedStreamFormats saved_formats_{};
+    /// With kit_data_plane: the kinds whose file could not be read at this start (left_unread).
+    sg14::inplace_vector<std::string_view, 3> unread_kinds_{};
     /// The VIDs connected or settled inputs use, each with its count.
     sg14::inplace_vector<std::pair<uint16_t, uint16_t>, MAX_ENTITY_STREAMS> sink_vlans_{};
     /// The VID each settled Milan input joined (join_sink_vlan), by STREAM_INPUT; 0: none.
@@ -1773,8 +1790,6 @@ class AvbEntityKit
     UpstreamTransitFn on_upstream_transit_{};  ///< set_on_upstream_max_transit_time()
     /// This start's, by AVB interface: each one's senders on its interface's handler.
     std::array<std::unique_ptr<TalkerTransitTimes>, nanoavb::MAX_AVB_INTERFACES> transit_times_{};
-    /// entity_state_dir()'s answer once asked for; unset before.
-    std::optional<std::string> entity_state_dir_{};
     std::array<bool, nanoavb::MAX_AVB_INTERFACES> link_up_{};  ///< see link_up()
     /// Why the host could not run on config.further_interfaces (add_further_interfaces); empty when it can.
     std::error_code interfaces_error_{};
