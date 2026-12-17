@@ -151,10 +151,19 @@ struct StreamSpec
     std::optional<uint16_t> redundant_peer{};
 };
 
+/// Audio (AM824/AAF) streams per direction the data plane is sized for: 16
+/// talker and 16 listener streams.
+inline constexpr size_t MAX_ENTITY_AUDIO_STREAMS = 16;
+
+/// Clock-reference (CRF) streams per direction beside the audio: one media
+/// clock output (Milan v1.2 Section 7.3) and one media clock input per
+/// CLOCK_DOMAIN, up to AvbEntityHost::MAX_CLOCK_DOMAINS domains.
+inline constexpr size_t MAX_ENTITY_CRF_STREAMS = 4;
+
 /// Upper bound on streams per direction the data plane composes. The blob may
 /// declare more (the spec allows 65535); deriving specs from such a blob is an
 /// error rather than a silent truncation. The build sets it (see
-/// srp_capacity.hpp).
+/// srp_capacity.hpp). What it sizes: docs/AVB_ENTITY_KIT.md.
 inline constexpr size_t MAX_ENTITY_STREAMS = srp::MAX_ENTITY_STREAMS;
 
 using StreamSpecs = sg14::inplace_vector<StreamSpec, MAX_ENTITY_STREAMS>;
@@ -267,8 +276,15 @@ inline constexpr uint16_t MAX_AAF_INPUT_CHANNELS = 64;
 /// the same exact way. Returns 0 for StreamKind::other or an unknown rate.
 [[nodiscard]] auto milan_srp_max_frame_size(StreamFormatFields const& format) noexcept -> uint16_t;
 
+/// One stream's MSRP TSpec (IEEE 802.1Q 35.2.2.8.4).
+struct TSpec
+{
+    uint16_t max_frame_size{0};       ///< L2 payload octets (MaxFrameSize)
+    uint16_t max_interval_frames{1};  ///< frames per class measurement interval (MaxIntervalFrames)
 
     auto operator==(TSpec const&) const noexcept -> bool = default;
+};
+
 /// The single audio sample rate shared by every AM824/AAF stream in @p specs
 /// — the rate the entity's one media clock must run at. CRF streams don't
 /// constrain it (a 48 kHz CRF base is routinely advertised under 96 kHz

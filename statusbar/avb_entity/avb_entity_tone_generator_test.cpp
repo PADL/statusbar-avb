@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -337,26 +338,93 @@ TEST(tone_gate, crf_gates_independently_of_audio_streams)
     EXPECT_FALSE(gate.should_transmit(k_aaf, RAW_NOW));
     EXPECT_TRUE(gate.should_transmit(k_crf, RAW_NOW));
 
-    // The grace window runs from the instant the reactor stamped CRF's Listener
-    // Ready withdrawn, on the clock the media wake is told: a LeaveAll blip keeps
-    // it up for GRACE past that and no longer.
-    gate.note_listener_ready(crf_sid, false, RAW_NOW);
-    EXPECT_TRUE(gate.should_transmit(k_crf, RAW_NOW + std::chrono::seconds{4}));
-    EXPECT_FALSE(gate.should_transmit(k_crf, RAW_NOW + TalkerGate::GRACE));
-    // Re-declared and withdrawn again: the window restarts at the new withdrawal.
-    gate.note_listener_ready(crf_sid, true, RAW_NOW + std::chrono::seconds{10});
-    EXPECT_TRUE(gate.should_transmit(k_crf, RAW_NOW + std::chrono::seconds{10}));
-    gate.note_listener_ready(crf_sid, false, RAW_NOW + std::chrono::seconds{10});
-    EXPECT_TRUE(gate.should_transmit(k_crf, RAW_NOW + std::chrono::seconds{14}));
+namespace {
 
-    // A gate given no grace closes at the first wake that finds Listener Ready gone.
-    gate.set_listener_grace(std::chrono::seconds{0});
-    EXPECT_FALSE(gate.should_transmit(k_crf, RAW_NOW + std::chrono::seconds{14}));
-    gate.note_listener_ready(crf_sid, true, RAW_NOW + std::chrono::seconds{15});
-    EXPECT_TRUE(gate.should_transmit(k_crf, RAW_NOW + std::chrono::seconds{15}));
-    gate.note_listener_ready(crf_sid, false, RAW_NOW + std::chrono::seconds{15});
-    EXPECT_FALSE(gate.should_transmit(k_crf, RAW_NOW + std::chrono::seconds{15}));
-    EXPECT_FALSE(gate.should_transmit(k_crf, RAW_NOW + std::chrono::seconds{15}));
+/// The tone entity's AAF talker stream id (index 1), for the gate tests.
+auto tone_aaf_sid(nanoavb::NanoAvbComponents const& comps) -> std::optional<nanoavb::StreamId>
+{
+    auto const stream = comps.talker_stream(1);  // the ACMP talker that runs
+    if (!stream.has_value()) {
+        return std::nullopt;
+    }
+    nanoavb::StreamId sid;
+    sid.from_uint64(stream->stream_id.to_uint64());
+    return sid;
+}
+
+/// Connect a classic 1722.1 listener to talker stream @p talker_unique (an
+/// ACMP CONNECT_TX_COMMAND, as a classic listener sends after CONNECT_RX).
+void acmp_connect(nanoavb::NanoAvbComponents& comps, uint16_t talker_unique)
+{
+    atdecc::AcmpCommandResponse cmd{};
+    cmd.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
+    cmd.talker_entity_id = Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};  // == make_config_with_blob
+    cmd.talker_unique_id = talker_unique;
+    cmd.listener_entity_id = Eui64{0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0x11, 0x22, 0x33};
+    cmd.listener_unique_id = 0;
+    cmd.sequence_id = 1;
+    (void)comps.acmp_talker.receive_command(cmd, sm::TimePoint{});
+}
+
+}  // namespace
+
+// Milan (1.2 5.3.7.3): a listener bound with PROBE_TX makes no ACMP connection;
+// the talker streams while a Listener Ready (or Ready Failed) is registered and
+// stops when the declaration goes (Milan v1.3 Section 4.2.7.2.2).
+TEST(tone_gate, milan_listener_ready_admits_without_acmp_connection)
+{
+    auto config = make_config_with_blob(load_file(entity_tone_bin_path()));
+    auto const sid = tone_aaf_sid(comps);
+    EXPECT_TRUE(sid.has_value());
+    if (!sid) {
+        return;
+    }
+    constexpr uint16_t k_aaf = 1;
+    EXPECT_EQ(comps.acmp_talker.connection_count(k_aaf), size_t{0});
+    EXPECT_FALSE(gate.admitted(k_aaf, t0));
+
+    gate.note_listener_ready(*sid, true, t0);
+    EXPECT_TRUE(gate.admitted(k_aaf, t0));
+    EXPECT_TRUE(gate.should_transmit(k_aaf, RAW_NOW));
+    // Registered: no expiry however long it stays.
+    EXPECT_TRUE(gate.admitted(k_aaf, t0 + later));
+
+    // Withdrawn at t1 (the registrar's Lv state already rode out any LeaveAll): closed from then.
+    auto const t1 = t0 + later;
+    gate.note_listener_ready(*sid, false, t1);
+    EXPECT_FALSE(gate.admitted(k_aaf, t1 - nanoseconds{1}));
+    EXPECT_FALSE(gate.admitted(k_aaf, t1));
+
+    // Registered again: open again.
+    auto const t2 = t1 + later;
+    gate.note_listener_ready(*sid, true, t2);
+    EXPECT_TRUE(gate.admitted(k_aaf, t2 + later));
+
+    // Our Talker withdrawn: closed at once, listener state forgotten.
+    gate.notify_talker_withdrawn();
+    EXPECT_FALSE(gate.admitted(k_aaf, t2 + later));
+    EXPECT_FALSE(gate.grace_ends(k_aaf).has_value());
+
+    // Out of range is never admitted.
+    EXPECT_FALSE(gate.admitted(TalkerGate::STREAM_COUNT, t0));
+}
+
+// gate_talker_on_listener=false: always admitted, always transmitting, even
+// with no listener and a Stopped stream.
+TEST(tone_gate, disabled_gate_always_admits)
+{
+    auto blob = load_file(entity_tone_bin_path());
+    auto result = AvbEntityToneGenerator::create(make_config_with_blob(std::move(blob)));
+    EXPECT_TRUE(result.has_value());
+    if (!result.has_value()) {
+        return;
+    }
+    TalkerGate open{/*gate_enabled=*/false, (*result)->components()};
+    open.note_stream_started(1, false);
+    for (uint16_t idx = 0; idx < 3; ++idx) {
+        EXPECT_TRUE(open.admitted(idx, RAW_NOW));
+        EXPECT_TRUE(open.should_transmit(idx, RAW_NOW));
+    }
 }
 
 //
