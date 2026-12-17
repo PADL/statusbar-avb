@@ -192,7 +192,6 @@ void AvbEntityHost::withdraw_from_the_network(TimePoint const now)
 {
     // The reservations and the VID first, their Leaves sent at once: the net
     // handlers that carry them are released right after, and a Leave left
-    // for the join timer would never go. Then ENTITY_DEPARTING. On each AVB interface.
     for (uint16_t i = 0; i < run_count_; ++i) {
         components_.msrp(i).withdraw_all(now);
         components_.mvrp(i).withdraw_all(now);
@@ -430,8 +429,6 @@ void AvbEntityHost::on_mirror_update(
             info->propagation_delay);
         if (index == 0) {
             // ADP carries the grandmaster too; keep it in step with what we report.
-            components_.adp_advertiser.set_gptp_info(tsn::ClockIdentity{info->gptp_grandmaster_id}, info->gptp_domain_number);
-            components_.adp_advertiser.notify_entity_changed();
         }
         // IEEE 1722.1 7.5.2: gPTP changes are unsolicited GET_AVB_INFO notifications.
         (void)components_.aem_handler.notify_avb_info_changed(index);
