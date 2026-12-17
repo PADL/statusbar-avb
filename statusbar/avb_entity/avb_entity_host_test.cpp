@@ -567,4 +567,5 @@ TEST(avb_entity_host_gptp, a_restarted_control_plane_follows_its_told_stack_agai
     }
 }
 
+    EXPECT_EQ(named_grandmaster(host), uint64_t{0});  // the stack has named none yet
 TEST_MAIN(statusbar_avb_entity, avb_entity_host_test)

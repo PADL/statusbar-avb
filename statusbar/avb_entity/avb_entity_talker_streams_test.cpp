@@ -2801,7 +2801,9 @@ TEST(talker_streams, what_the_port_refuses_is_counted_by_the_call_refused)
     port.close();  // the port taken away under the talker: every call on it is refused from here
     send();
     EXPECT_TRUE(talker.port_refusals() == (PortRefusals{.tx_start = 1, .tx_commit = 2}));
+    EXPECT_FALSE(talker.flush_tx().has_value());
     EXPECT_TRUE(talker.port_refusals() == (PortRefusals{.tx_start = 1, .tx_commit = 2, .tx_flush = 1, .tx_end_cycle = 1}));
+    EXPECT_FALSE(talker.kick_tx().has_value());
     EXPECT_TRUE(talker.port_refusals() == (PortRefusals{.tx_start = 1, .tx_commit = 2, .tx_flush = 2, .tx_end_cycle = 1}));
 }
 
@@ -2820,6 +2822,7 @@ TEST(talker_streams, a_kicked_talkers_own_flush_counts_the_end_of_the_cycle_alon
     EXPECT_TRUE(talker.open_tx(port).has_value());
     EXPECT_TRUE(talker.set_external_kick(true));
     port.close();
+    EXPECT_FALSE(talker.flush_tx().has_value());
     EXPECT_TRUE(talker.port_refusals() == PortRefusals{.tx_end_cycle = 1});
 }
 
