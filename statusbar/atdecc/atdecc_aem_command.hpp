@@ -321,6 +321,21 @@ constexpr uint32_t STREAM_ID_VALID = 0x40000000;
 constexpr uint32_t STREAM_FORMAT_VALID = 0x80000000;
 }  // namespace stream_info_flags
 
+/// pbsta (3 bits, the most significant) and acmpsta (5) in one octet: Milan v1.2 Figure 5.1's
+/// GET_STREAM_INFO tail and v1.3 Figure 5.12's GET_STREAM_INPUT_INFO_EX.
+[[nodiscard]] constexpr auto pack_probing(uint8_t const pbsta, uint8_t const acmpsta) noexcept -> uint8_t
+{
+    return static_cast<uint8_t>(((pbsta & 0x07U) << 5U) | (acmpsta & 0x1FU));
+}
+[[nodiscard]] constexpr auto probing_status_for(uint8_t const packed) noexcept -> uint8_t
+{
+    return static_cast<uint8_t>(packed >> 5U);
+}
+[[nodiscard]] constexpr auto acmp_status_for(uint8_t const packed) noexcept -> uint8_t
+{
+    return static_cast<uint8_t>(packed & 0x1FU);
+}
+
 /// GET_STREAM_INFO command payload
 struct AemGetStreamInfoCommandPayload
 {
