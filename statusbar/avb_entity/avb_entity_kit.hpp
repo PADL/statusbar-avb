@@ -178,6 +178,11 @@ class AvbEntityKit
     /// Whether the kit has seen a Link Up of AVB interface @p avb_interface since start(), stop() or its last
     /// Link Down: the state on_link_up() tells a repeat from a bounce by.
     [[nodiscard]] auto link_up(uint16_t const avb_interface = 0) const noexcept -> bool { return link_up_.at(avb_interface); }
+    /// gPTP grandmaster @p grandmaster found or changed / lost (EntityUpkeep wires these to the Announce
+    /// handler): GPTP_GM_CHANGED follows the grandmaster in force. AVTP tu follows the Announce handler
+    /// itself (follow_grandmaster), or the gPTP stack when the host follows it. Reactor thread.
+    void notify_grandmaster_changed(gptp::ClockIdentity const& grandmaster) { host_.notify_grandmaster_changed(grandmaster); }
+    void notify_grandmaster_lost() { host_.notify_grandmaster_lost(); }
     /// The Announces' gPTP path trace changed (GET_AS_PATH). Reactor thread.
     void notify_as_path_changed() { host_.notify_as_path_changed(); }
     void on_gptp_announce(uint16_t const avb_interface, TimePoint const time, bool const has_grandmaster)
@@ -1424,6 +1429,7 @@ class AvbEntityKit
     void configure_profile();
     /// MVRP/MSRP for the configured Class A VLAN, and following a Domain's VID.
     void configure_class_a_domain();
+    /// AVTP tu after a gPTP stack's @p transition (IEEE 1722-2016 Clause 4.4.4.7): the usual window for
     /// a change, set while none is named, clear while this entity is the grandmaster; GPTP_GM_CHANGED
     /// counts a change and this entity becoming the grandmaster.
     /// The constructor's hooks: the storage handler's, then the audio mappings'.
@@ -1431,6 +1437,28 @@ class AvbEntityKit
     /// What a start puts back for the stream inputs, in the order each needs the one before:
     /// the unit's rate, the inputs' formats, the ports' audio mappings.
     void restore_input_state();
+    /// The host takes the grandmaster from ptp4l, or from the Announces, as gptp_grandmaster_source says.
+    void follow_configured_grandmaster();
+    /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.
+    void attach_transit_times();
+    /// A reader that sends through @p handlers' ATDECC handler and finds a talker's MAC in their discovery database.
+    [[nodiscard]] auto make_transit_times(nanoavb::NanoAvbNetHandlers& handlers) -> std::unique_ptr<TalkerTransitTimes>;
+    /// @p atdecc offers the reader its AEM responses and ticks it.
+    void serve_transit_times(nanoavb::AtdeccNetHandler& atdecc);
+    /// The binding of Milan sink @p stream_index while it is settled, or @p settling; nullptr otherwise.
+    [[nodiscard]] auto settled_binding(uint16_t stream_index, bool settling) const -> atdecc::MilanBinding const*;
+    /// The reader asked for Milan sink @p stream_index: @p settling, or settled with its talker rediscovered.
+    auto ask_transit_time(uint16_t stream_index, bool settling) -> bool;
+    /// The talker told whether the Announces name a grandmaster in force (@p in_force), as of the
+    /// cycle's instant; none is lose_announced_grandmaster().
+    void notify_talker_of_grandmaster(bool in_force) noexcept;
+    /// AVTP tu after the Announces timed out: clear at once when this entity is now its own grandmaster
+    /// (its time base does not step), else set until a grandmaster is found.
+    void lose_announced_grandmaster();
+    /// The storage handler's, the dynamic mappings' and the Milan talker's and listener's hooks.
+    void wire_controller_hooks();
+    void wire_storage_hooks();
+    void wire_dynamic_mappings();
     /// The model's dynamic ports found, and the AEM handler told the output identity is the kit's to drop.
     void install_dynamic_maps();
     /// The ports of @p port_type with dynamic mappings (no AUDIO_MAP), in index order.
