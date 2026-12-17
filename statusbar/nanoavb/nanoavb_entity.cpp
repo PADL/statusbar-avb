@@ -443,6 +443,10 @@ auto AemCommandHandler::dispatch_command(AemDu const& header, std::span<uint8_t 
             }
             return handle_set_descriptor_value(AEM_COMMAND_STOP_STREAMING, command_data, out_buffer);
 
+        case AEM_COMMAND_SET_STREAM_INFO:
+            if (auto const blocked = check_exclusive_access(header)) {
+                return refused_set(*blocked, AEM_COMMAND_SET_STREAM_INFO, command_data, out_buffer);
+            }
             return stream_info_set_answer(handle_set_stream_info(command_data, out_buffer), command_data, out_buffer);
 
         case AEM_COMMAND_SET_MAX_TRANSIT_TIME:
@@ -1655,6 +1659,10 @@ auto AemCommandHandler::store_stream_info(AemStreamInfoPayload const& resp, std:
     return {.status = AEM_STATUS_SUCCESS, .size = size};
 }
 
+auto AemCommandHandler::handle_set_stream_info(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
+    -> AemCommandResponse
+{
+    auto const cmd = load_payload<AemStreamInfoPayload>(command_data);
     if (value_in_force(AEM_COMMAND_SET_STREAM_INFO, command_data, in_force) == 0) {
         return r;  // unreadable: the handler's own echo
     }
@@ -1663,6 +1671,20 @@ auto AemCommandHandler::store_stream_info(AemStreamInfoPayload const& resp, std:
 
     // Milan v1.2 Section 5.4.2.9: "The PAAD-AE shall not implement the SET_STREAM_INFO command on Stream Inputs".
     return max_transit_time_target(cmd.descriptor_type.get(), cmd.descriptor_index.get(), current);
+}
+
+auto AemCommandHandler::set_stream_info(
+    AemStreamInfoPayload const& cmd, uint32_t const current, std::span<uint8_t const> const response) -> AemCommandResponse
+{
+    if (auto const refused = set_stream_info_refusal(cmd.flags.get())) {
+        setting_unchanged_ = true;  // nothing asked, or refused: nothing to save
+        return {.status = *refused, .size = response.size()};
+    }
+    uint32_t const offset = cmd.msrp_accumulated_latency.get();
+    if (status == AEM_STATUS_SUCCESS && offset != current) {
+        emit_unsolicited(AEM_COMMAND_SET_STREAM_INFO, response);
+    }
+    return {.status = status, .size = response.size()};
 }
 
 //
