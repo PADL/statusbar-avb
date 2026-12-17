@@ -361,6 +361,14 @@ The smallest figure is the one to read: here the kernel never woke the thread
 more than 29 us late, so a 30 us window (`--ptp.spin_ns=30000`) would still
 have been enough.
 
+A program with its own `PtpTimer` reads the same statistics from
+`wake_headroom()`. Beside it, `stats()` gives each wake's lateness, its
+`duration` (the callback's time) and `skipped_counts` (the periods a late
+wake skipped, as `missed_cycles()`); `reset_stats()` starts them all afresh,
+from any thread, as `start()` does. The timer thread is named `ptp-timer`
+(`set_thread_name()`, before `start()`, names it otherwise) and the bridge's
+sampler thread `ptp-sampler`, so `top -H` and `perf` tell them apart.
+
 The startup lines above print one `CLOCK_MONOTONIC_RAW` reading and the
 PTP-minus-RAW difference for orientation; the mapping the timer runs on is
 the continuously sampled RAW fit.

@@ -79,20 +79,12 @@ auto setup_failed(std::error_code const& error) -> int
     return EXIT_FAILURE;
 }
 
-/// What was left of the spin window at each wake that slept (written by the
-/// timer thread, read for the report).
-statusbar::stats::AtomicTimeStats spin_headroom_stats{};
-
-/// The example's wake: the spin headroom into its statistics, and a line
-/// every 10000 wakes with the wake error.
+/// The example's wake: a line every 10000 wakes with the wake error.
 void on_wake(statusbar::StatusValue<statusbar::ptpclient::TimerWakeInfo> const& wake_info)
 {
     if (!wake_info) {
         std::print(stderr, "Warning: Timer error: {}\n", wake_info.error().message());
         return;
-    }
-    if (wake_info->spin_headroom) {
-        spin_headroom_stats.update(wake_info->spin_headroom->count());
     }
     if (wake_info->wake_count % 10000 == 0) {
         std::print(
@@ -115,9 +107,8 @@ void print_report(StatsT const& stats, int64_t const compensation_ns)
 /// woke the thread, over every wake that slept. The window less the
 /// smallest figure is the latest the kernel woke it; a smallest figure at
 /// or below zero means a sleep overran the window and that wake was late.
-void print_spin_headroom(int64_t const window_ns)
+void print_spin_headroom(statusbar::stats::AtomicTimeStats::Snapshot const& headroom, int64_t const window_ns)
 {
-    auto const headroom = spin_headroom_stats.snapshot();
     if (headroom.count == 0) {
         std::print("Spin headroom: no wake slept (window {} ns)\n", window_ns);
         return;
@@ -147,7 +138,7 @@ void stop_and_report(TimerT& timer, statusbar::ptpclient::PtpAppContext& ctx, in
     timer.stop();
     stop_sampling(ctx);
     print_report(timer.stats(), ctx.compensation_ns);
-    print_spin_headroom(spin_window_ns);
+    print_spin_headroom(timer.wake_headroom(), spin_window_ns);
 }
 
 /// Run the timer on the PHC until a shutdown signal.
