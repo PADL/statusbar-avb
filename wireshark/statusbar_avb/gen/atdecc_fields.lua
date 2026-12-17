@@ -1709,6 +1709,14 @@ M.f.atdecc_desc_sensor_format_value = ProtoField.uint64("avb.atdecc.desc.sensor_
 M.f.atdecc_desc_as_path_entry_clock_identity = ProtoField.eui64("avb.atdecc.desc.as_path_entry.clock_identity", "clock_identity", "clock identity")
 M.f.atdecc_desc_clock_identity_value = ProtoField.eui64("avb.atdecc.desc.clock_identity.value", "value", "clock identity")
 M.f.atdecc_desc_key_eui_value = ProtoField.eui64("avb.atdecc.desc.key_eui.value", "value", "key EUI-64")
+M.f.atdecc_desc_stream_info_milan_flags_ex = ProtoField.uint32("avb.atdecc.desc.stream_info_milan.flags_ex", "flags_ex", base.HEX, nil, nil, "flags_ex (Milan 1.2 Table 5.8: 0x00000001 REGISTERING)")
+M.f.atdecc_desc_stream_info_milan_pbsta = ProtoField.uint8("avb.atdecc.desc.stream_info_milan.pbsta", "pbsta", base.DEC, nil, 0xE0, "probing status (Milan 1.2 Table 5.5)")
+M.f.atdecc_desc_stream_info_milan_acmpsta = ProtoField.uint8("avb.atdecc.desc.stream_info_milan.acmpsta", "acmpsta", base.DEC, nil, 0x1F, "ACMP status of the last probe")
+M.f.atdecc_desc_stream_info_milan_reserved = ProtoField.bytes("avb.atdecc.desc.stream_info_milan.reserved", "reserved", base.NONE, "reserved")
+M.f.atdecc_desc_stream_info_2021_source_port = ProtoField.uint16("avb.atdecc.desc.stream_info_2021.source_port", "source_port", base.DEC, nil, nil, "UDP source port")
+M.f.atdecc_desc_stream_info_2021_destination_port = ProtoField.uint16("avb.atdecc.desc.stream_info_2021.destination_port", "destination_port", base.DEC, nil, nil, "UDP destination port")
+M.f.atdecc_desc_stream_info_2021_source_ip_address = ProtoField.bytes("avb.atdecc.desc.stream_info_2021.source_ip_address", "source_ip_address", base.NONE, "source IP address (IPv6)")
+M.f.atdecc_desc_stream_info_2021_destination_ip_address = ProtoField.bytes("avb.atdecc.desc.stream_info_2021.destination_ip_address", "destination_ip_address", base.NONE, "destination IP address (IPv6)")
 M.f.atdecc_control_value_i8 = ProtoField.int8("avb.atdecc.control.value_i8", "value_i8", base.DEC, nil, nil, "INT8 value")
 M.f.atdecc_control_value_u8 = ProtoField.uint8("avb.atdecc.control.value_u8", "value_u8", base.DEC, nil, nil, "UINT8 value")
 M.f.atdecc_control_value_i16 = ProtoField.int16("avb.atdecc.control.value_i16", "value_i16", base.DEC, nil, nil, "INT16 value")
@@ -1765,12 +1773,17 @@ M.f.atdecc_stream_format_aaf_channels_per_frame = ProtoField.uint16("avb.atdecc.
 M.f.atdecc_stream_format_aaf_samples_per_frame = ProtoField.uint16("avb.atdecc.stream_format.aaf.samples_per_frame", "samples_per_frame", base.DEC, nil, 0x3FF000, "samples per frame")
 M.f.atdecc_stream_format_iec61883_sf = ProtoField.bool("avb.atdecc.stream_format.iec61883.sf", "sf", 8, nil, 0x80, "sf (1 = IEC 61883)")
 M.f.atdecc_stream_format_iec61883_fmt = ProtoField.uint8("avb.atdecc.stream_format.iec61883.fmt", "fmt", base.HEX, nil, 0x7E, "FMT")
-M.f.atdecc_stream_format_iec61883_sfc = ProtoField.uint8("avb.atdecc.stream_format.iec61883.sfc", "sfc", base.DEC, M.values_am824_fdf, nil, "sampling frequency code")
-M.f.atdecc_stream_format_iec61883_dbs = ProtoField.uint8("avb.atdecc.stream_format.iec61883.dbs", "dbs", base.DEC, nil, nil, "data block size (channels)")
+M.f.atdecc_stream_format_iec61883_evt = ProtoField.uint8("avb.atdecc.stream_format.iec61883.evt", "evt", base.DEC, nil, 0xF8, "FDF event type")
+M.f.atdecc_stream_format_iec61883_sfc = ProtoField.uint8("avb.atdecc.stream_format.iec61883.sfc", "sfc", base.DEC, M.values_am824_fdf, 0x7, "sampling frequency code")
+M.f.atdecc_stream_format_iec61883_dbs = ProtoField.uint8("avb.atdecc.stream_format.iec61883.dbs", "dbs", base.DEC, nil, nil, "data block size (quadlets)")
 M.f.atdecc_stream_format_iec61883_b = ProtoField.bool("avb.atdecc.stream_format.iec61883.b", "b", 8, nil, 0x80, "blocking")
 M.f.atdecc_stream_format_iec61883_nb = ProtoField.bool("avb.atdecc.stream_format.iec61883.nb", "nb", 8, nil, 0x40, "non-blocking")
-M.f.atdecc_stream_format_iec61883_sph = ProtoField.bool("avb.atdecc.stream_format.iec61883.sph", "sph", 8, nil, 0x2, "source packet header")
-M.f.atdecc_stream_format_iec61883_label = ProtoField.uint8("avb.atdecc.stream_format.iec61883.label", "label", base.HEX, M.values_am824_label, nil, "AM824 label")
+M.f.atdecc_stream_format_iec61883_ut = ProtoField.bool("avb.atdecc.stream_format.iec61883.ut", "ut", 8, nil, 0x20, "up to DBS channels")
+M.f.atdecc_stream_format_iec61883_sc = ProtoField.bool("avb.atdecc.stream_format.iec61883.sc", "sc", 8, nil, 0x10, "synchronous clock")
+M.f.atdecc_stream_format_iec61883_label_iec_60958_cnt = ProtoField.uint8("avb.atdecc.stream_format.iec61883.label_iec_60958_cnt", "label_iec_60958_cnt", base.DEC, nil, nil, "IEC 60958 label count")
+M.f.atdecc_stream_format_iec61883_label_mbla_cnt = ProtoField.uint8("avb.atdecc.stream_format.iec61883.label_mbla_cnt", "label_mbla_cnt", base.DEC, nil, nil, "MBLA label count")
+M.f.atdecc_stream_format_iec61883_label_midi_cnt = ProtoField.uint8("avb.atdecc.stream_format.iec61883.label_midi_cnt", "label_midi_cnt", base.DEC, nil, 0xF0, "MIDI label count")
+M.f.atdecc_stream_format_iec61883_label_smpte_cnt = ProtoField.uint8("avb.atdecc.stream_format.iec61883.label_smpte_cnt", "label_smpte_cnt", base.DEC, nil, 0xF, "SMPTE label count")
 M.f.atdecc_stream_format_crf_type = ProtoField.uint8("avb.atdecc.stream_format.crf.type", "type", base.DEC, M.values_crf_type, 0xF0, "CRF type")
 M.f.atdecc_stream_format_crf_timestamp_interval = ProtoField.uint16("avb.atdecc.stream_format.crf.timestamp_interval", "timestamp_interval", base.DEC, nil, 0xFFF, "timestamp interval")
 M.f.atdecc_stream_format_crf_timestamps_per_pdu = ProtoField.uint8("avb.atdecc.stream_format.crf.timestamps_per_pdu", "timestamps_per_pdu", base.DEC, nil, nil, "timestamps per PDU")
@@ -1780,8 +1793,9 @@ M.f.atdecc_mvu_reserved = ProtoField.uint16("avb.atdecc.mvu.reserved", "reserved
 M.f.atdecc_mvu_protocol_version = ProtoField.uint32("avb.atdecc.mvu.protocol_version", "protocol_version", base.DEC, nil, nil, "protocol_version")
 M.f.atdecc_mvu_features_flags = ProtoField.uint32("avb.atdecc.mvu.features_flags", "features_flags", base.DEC, nil, nil, "features_flags (Table 5.17)")
 M.f.atdecc_mvu_certification_version = ProtoField.uint32("avb.atdecc.mvu.certification_version", "certification_version", base.DEC, nil, nil, "certification_version")
-M.f.atdecc_mvu_specification_version = ProtoField.uint32("avb.atdecc.mvu.specification_version", "specification_version", base.DEC, nil, nil, "specification_version")
-M.f.atdecc_mvu_system_unique_id = ProtoField.uint64("avb.atdecc.mvu.system_unique_id", "system_unique_id", base.HEX, nil, nil, "system_unique_id")
+M.f.atdecc_mvu_specification_version = ProtoField.uint32("avb.atdecc.mvu.specification_version", "specification_version", base.DEC, nil, nil, "specification_version (Milan 1.3, optional)")
+M.f.atdecc_mvu_system_unique_id = ProtoField.uint32("avb.atdecc.mvu.system_unique_id", "system_unique_id", base.DEC, nil, nil, "system_unique_id")
+M.f.atdecc_mvu_system_unique_number = ProtoField.uint64("avb.atdecc.mvu.system_unique_number", "system_unique_number", base.HEX, nil, nil, "system unique id number (Milan 1.3)")
 M.f.atdecc_mvu_system_name = ProtoField.string("avb.atdecc.mvu.system_name", "system_name", base.ASCII, "name (Milan 1.3, 64 octets, optional)")
 M.f.atdecc_mvu_clock_domain_index = ProtoField.uint16("avb.atdecc.mvu.clock_domain_index", "clock_domain_index", base.DEC, nil, nil, "CLOCK_DOMAIN descriptor_index")
 M.f.atdecc_mvu_mcr_flags = ProtoField.uint8("avb.atdecc.mvu.mcr_flags", "mcr_flags", base.DEC, nil, nil, "flags (Table 5.18)")
@@ -3033,6 +3047,14 @@ M.fields = {
     M.f.atdecc_desc_as_path_entry_clock_identity,
     M.f.atdecc_desc_clock_identity_value,
     M.f.atdecc_desc_key_eui_value,
+    M.f.atdecc_desc_stream_info_milan_flags_ex,
+    M.f.atdecc_desc_stream_info_milan_pbsta,
+    M.f.atdecc_desc_stream_info_milan_acmpsta,
+    M.f.atdecc_desc_stream_info_milan_reserved,
+    M.f.atdecc_desc_stream_info_2021_source_port,
+    M.f.atdecc_desc_stream_info_2021_destination_port,
+    M.f.atdecc_desc_stream_info_2021_source_ip_address,
+    M.f.atdecc_desc_stream_info_2021_destination_ip_address,
     M.f.atdecc_control_value_i8,
     M.f.atdecc_control_value_u8,
     M.f.atdecc_control_value_i16,
@@ -3089,12 +3111,17 @@ M.fields = {
     M.f.atdecc_stream_format_aaf_samples_per_frame,
     M.f.atdecc_stream_format_iec61883_sf,
     M.f.atdecc_stream_format_iec61883_fmt,
+    M.f.atdecc_stream_format_iec61883_evt,
     M.f.atdecc_stream_format_iec61883_sfc,
     M.f.atdecc_stream_format_iec61883_dbs,
     M.f.atdecc_stream_format_iec61883_b,
     M.f.atdecc_stream_format_iec61883_nb,
-    M.f.atdecc_stream_format_iec61883_sph,
-    M.f.atdecc_stream_format_iec61883_label,
+    M.f.atdecc_stream_format_iec61883_ut,
+    M.f.atdecc_stream_format_iec61883_sc,
+    M.f.atdecc_stream_format_iec61883_label_iec_60958_cnt,
+    M.f.atdecc_stream_format_iec61883_label_mbla_cnt,
+    M.f.atdecc_stream_format_iec61883_label_midi_cnt,
+    M.f.atdecc_stream_format_iec61883_label_smpte_cnt,
     M.f.atdecc_stream_format_crf_type,
     M.f.atdecc_stream_format_crf_timestamp_interval,
     M.f.atdecc_stream_format_crf_timestamps_per_pdu,
@@ -3106,6 +3133,7 @@ M.fields = {
     M.f.atdecc_mvu_certification_version,
     M.f.atdecc_mvu_specification_version,
     M.f.atdecc_mvu_system_unique_id,
+    M.f.atdecc_mvu_system_unique_number,
     M.f.atdecc_mvu_system_name,
     M.f.atdecc_mvu_clock_domain_index,
     M.f.atdecc_mvu_mcr_flags,
@@ -4989,6 +5017,22 @@ function M.add_desc_key_eui(tree, tvb, off)
     tree:add(M.f.atdecc_desc_key_eui_value, tvb(off + 0, 8))
 end
 
+--- GET_STREAM_INFO Milan v1.2 tail (Section 5.4.2.10, Figure 5.1)
+function M.add_desc_stream_info_milan(tree, tvb, off)
+    tree:add(M.f.atdecc_desc_stream_info_milan_flags_ex, tvb(off + 0, 4))
+    tree:add(M.f.atdecc_desc_stream_info_milan_pbsta, tvb(off + 4, 1))
+    tree:add(M.f.atdecc_desc_stream_info_milan_acmpsta, tvb(off + 4, 1))
+    tree:add(M.f.atdecc_desc_stream_info_milan_reserved, tvb(off + 5, 3))
+end
+
+--- SET/GET_STREAM_INFO IEEE 1722.1-2021 IP fields (Clause 7.4.15.1, Figure 7-40)
+function M.add_desc_stream_info_2021(tree, tvb, off)
+    tree:add(M.f.atdecc_desc_stream_info_2021_source_port, tvb(off + 0, 2))
+    tree:add(M.f.atdecc_desc_stream_info_2021_destination_port, tvb(off + 2, 2))
+    tree:add(M.f.atdecc_desc_stream_info_2021_source_ip_address, tvb(off + 4, 16))
+    tree:add(M.f.atdecc_desc_stream_info_2021_destination_ip_address, tvb(off + 20, 16))
+end
+
 --- control value elements
 function M.add_control(tree, tvb, off)
     tree:add(M.f.atdecc_control_value_i8, tvb(off + 0, 1))
@@ -5069,16 +5113,21 @@ function M.add_stream_format_aaf(tree, tvb, off)
     tree:add(M.f.atdecc_stream_format_aaf_samples_per_frame, tvb(off + 4, 4))
 end
 
---- IEC 61883-6 stream format (IEEE 1722.1 Annex A.5)
+--- IEC 61883-6 stream format (IEEE 1722-2016 Annex I)
 function M.add_stream_format_iec61883(tree, tvb, off)
     tree:add(M.f.atdecc_stream_format_iec61883_sf, tvb(off + 1, 1))
     tree:add(M.f.atdecc_stream_format_iec61883_fmt, tvb(off + 1, 1))
+    tree:add(M.f.atdecc_stream_format_iec61883_evt, tvb(off + 2, 1))
     tree:add(M.f.atdecc_stream_format_iec61883_sfc, tvb(off + 2, 1))
     tree:add(M.f.atdecc_stream_format_iec61883_dbs, tvb(off + 3, 1))
     tree:add(M.f.atdecc_stream_format_iec61883_b, tvb(off + 4, 1))
     tree:add(M.f.atdecc_stream_format_iec61883_nb, tvb(off + 4, 1))
-    tree:add(M.f.atdecc_stream_format_iec61883_sph, tvb(off + 4, 1))
-    tree:add(M.f.atdecc_stream_format_iec61883_label, tvb(off + 5, 1))
+    tree:add(M.f.atdecc_stream_format_iec61883_ut, tvb(off + 4, 1))
+    tree:add(M.f.atdecc_stream_format_iec61883_sc, tvb(off + 4, 1))
+    tree:add(M.f.atdecc_stream_format_iec61883_label_iec_60958_cnt, tvb(off + 5, 1))
+    tree:add(M.f.atdecc_stream_format_iec61883_label_mbla_cnt, tvb(off + 6, 1))
+    tree:add(M.f.atdecc_stream_format_iec61883_label_midi_cnt, tvb(off + 7, 1))
+    tree:add(M.f.atdecc_stream_format_iec61883_label_smpte_cnt, tvb(off + 7, 1))
 end
 
 --- CRF stream format (IEEE 1722 10.4 as carried in AEM)
@@ -5095,19 +5144,24 @@ function M.add_mvu_mvu_reserved(tree, tvb, off)
     tree:add(M.f.atdecc_mvu_reserved, tvb(off + 30, 2))
 end
 
---- GET_MILAN_INFO response (Milan 1.3 Figure 5.6)
+--- GET_MILAN_INFO response (Milan 1.2 Figure 5.4, 1.3 Figure 5.6)
 function M.add_mvu_mvu_get_milan_info_response(tree, tvb, off)
     tree:add(M.f.atdecc_mvu_reserved, tvb(off + 30, 2))
     tree:add(M.f.atdecc_mvu_protocol_version, tvb(off + 32, 4))
     tree:add(M.f.atdecc_mvu_features_flags, tvb(off + 36, 4))
     tree:add(M.f.atdecc_mvu_certification_version, tvb(off + 40, 4))
-    tree:add(M.f.atdecc_mvu_specification_version, tvb(off + 44, 4))
 end
 
---- SET_SYSTEM_UNIQUE_ID command/response, GET_SYSTEM_UNIQUE_ID response (Figure 5.7)
+--- SET_SYSTEM_UNIQUE_ID command/response, GET_SYSTEM_UNIQUE_ID response (Milan 1.2 Figure 5.5: one quadlet)
 function M.add_mvu_mvu_system_unique_id(tree, tvb, off)
     tree:add(M.f.atdecc_mvu_reserved, tvb(off + 30, 2))
-    tree:add(M.f.atdecc_mvu_system_unique_id, tvb(off + 32, 8))
+    tree:add(M.f.atdecc_mvu_system_unique_id, tvb(off + 32, 4))
+end
+
+--- SET_SYSTEM_UNIQUE_ID command/response, GET_SYSTEM_UNIQUE_ID response (Milan 1.3 Figure 5.7)
+function M.add_mvu_mvu_system_unique_id_v13(tree, tvb, off)
+    tree:add(M.f.atdecc_mvu_reserved, tvb(off + 30, 2))
+    tree:add(M.f.atdecc_mvu_system_unique_number, tvb(off + 32, 8))
 end
 
 --- SET_MEDIA_CLOCK_REFERENCE_INFO command/response, GET_... response (Figure 5.8)
@@ -5182,8 +5236,8 @@ M.aem_payloads[0x000A] = { cmd = { name = "video_format", length = 16, add = M.a
 M.aem_payloads[0x000B] = { cmd = { name = "get_video_format_command", length = 4, add = M.add_aem_get_video_format_command, trailer = nil }, rsp = { name = "video_format", length = 16, add = M.add_aem_video_format, trailer = nil } }
 M.aem_payloads[0x000C] = { cmd = { name = "sensor_format", length = 12, add = M.add_aem_sensor_format, trailer = nil }, rsp = { name = "sensor_format", length = 12, add = M.add_aem_sensor_format, trailer = nil } }
 M.aem_payloads[0x000D] = { cmd = { name = "get_sensor_format_command", length = 4, add = M.add_aem_get_sensor_format_command, trailer = nil }, rsp = { name = "sensor_format", length = 12, add = M.add_aem_sensor_format, trailer = nil } }
-M.aem_payloads[0x000E] = { cmd = { name = "stream_info", length = 48, add = M.add_aem_stream_info, trailer = nil }, rsp = { name = "stream_info", length = 48, add = M.add_aem_stream_info, trailer = nil } }
-M.aem_payloads[0x000F] = { cmd = { name = "get_stream_info_command", length = 4, add = M.add_aem_get_stream_info_command, trailer = nil }, rsp = { name = "stream_info", length = 48, add = M.add_aem_stream_info, trailer = nil } }
+M.aem_payloads[0x000E] = { cmd = { name = "stream_info", length = 48, add = M.add_aem_stream_info, trailer = { kind = "tail", tails = { [36] = { element = "stream_info_2021", element_add = M.add_desc_stream_info_2021 } } } }, rsp = { name = "stream_info", length = 48, add = M.add_aem_stream_info, trailer = { kind = "tail", tails = { [36] = { element = "stream_info_2021", element_add = M.add_desc_stream_info_2021 } } } } }
+M.aem_payloads[0x000F] = { cmd = { name = "get_stream_info_command", length = 4, add = M.add_aem_get_stream_info_command, trailer = nil }, rsp = { name = "stream_info", length = 48, add = M.add_aem_stream_info, trailer = { kind = "tail", tails = { [8] = { element = "stream_info_milan", element_add = M.add_desc_stream_info_milan }, [36] = { element = "stream_info_2021", element_add = M.add_desc_stream_info_2021 } } } } }
 M.aem_payloads[0x0010] = { cmd = { name = "name", length = 72, add = M.add_aem_name, trailer = nil }, rsp = { name = "name", length = 72, add = M.add_aem_name, trailer = nil } }
 M.aem_payloads[0x0011] = { cmd = { name = "name_command", length = 8, add = M.add_aem_name_command, trailer = nil }, rsp = { name = "name", length = 72, add = M.add_aem_name, trailer = nil } }
 M.aem_payloads[0x0012] = { cmd = { name = "association_id", length = 8, add = M.add_aem_association_id, trailer = nil }, rsp = { name = "association_id", length = 8, add = M.add_aem_association_id, trailer = nil } }
@@ -5371,16 +5425,16 @@ M.stream_format_add = {
     [0x04] = M.add_stream_format_crf,
 }
 
---- MVU command_type -> { cmd = spec, rsp = spec }; spec = { name, length, add, name_field }
+--- MVU command_type -> { cmd = spec, rsp = spec }; spec = { name, length, add, tail_field, tail_length, long }
 M.mvu_payloads = {}
-M.mvu_payloads[0x0000] = { cmd = { name = "mvu_reserved", length = 2, add = M.add_mvu_mvu_reserved, name_field = nil }, rsp = { name = "mvu_get_milan_info_response", length = 18, add = M.add_mvu_mvu_get_milan_info_response, name_field = nil } }
-M.mvu_payloads[0x0001] = { cmd = { name = "mvu_system_unique_id", length = 10, add = M.add_mvu_mvu_system_unique_id, name_field = M.f.atdecc_mvu_system_name }, rsp = { name = "mvu_system_unique_id", length = 10, add = M.add_mvu_mvu_system_unique_id, name_field = M.f.atdecc_mvu_system_name } }
-M.mvu_payloads[0x0002] = { cmd = { name = "mvu_reserved", length = 2, add = M.add_mvu_mvu_reserved, name_field = nil }, rsp = { name = "mvu_system_unique_id", length = 10, add = M.add_mvu_mvu_system_unique_id, name_field = M.f.atdecc_mvu_system_name } }
-M.mvu_payloads[0x0003] = { cmd = { name = "mvu_media_clock_reference_info", length = 10, add = M.add_mvu_mvu_media_clock_reference_info, name_field = M.f.atdecc_mvu_media_clock_domain_name }, rsp = { name = "mvu_media_clock_reference_info", length = 10, add = M.add_mvu_mvu_media_clock_reference_info, name_field = M.f.atdecc_mvu_media_clock_domain_name } }
-M.mvu_payloads[0x0004] = { cmd = { name = "mvu_get_media_clock_reference_info_command", length = 2, add = M.add_mvu_mvu_get_media_clock_reference_info_command, name_field = nil }, rsp = { name = "mvu_media_clock_reference_info", length = 10, add = M.add_mvu_mvu_media_clock_reference_info, name_field = M.f.atdecc_mvu_media_clock_domain_name } }
-M.mvu_payloads[0x0005] = { cmd = { name = "mvu_bind_stream", length = 18, add = M.add_mvu_mvu_bind_stream, name_field = nil }, rsp = { name = "mvu_bind_stream", length = 18, add = M.add_mvu_mvu_bind_stream, name_field = nil } }
-M.mvu_payloads[0x0006] = { cmd = { name = "mvu_stream_input_ref", length = 6, add = M.add_mvu_mvu_stream_input_ref, name_field = nil }, rsp = { name = "mvu_stream_input_ref", length = 6, add = M.add_mvu_mvu_stream_input_ref, name_field = nil } }
-M.mvu_payloads[0x0007] = { cmd = { name = "mvu_stream_input_ref", length = 6, add = M.add_mvu_mvu_stream_input_ref, name_field = nil }, rsp = { name = "mvu_stream_input_info_ex_response", length = 18, add = M.add_mvu_mvu_stream_input_info_ex_response, name_field = nil } }
+M.mvu_payloads[0x0000] = { cmd = { name = "mvu_reserved", length = 2, add = M.add_mvu_mvu_reserved, tail_field = nil, tail_length = 0, long = nil }, rsp = { name = "mvu_get_milan_info_response", length = 14, add = M.add_mvu_mvu_get_milan_info_response, tail_field = M.f.atdecc_mvu_specification_version, tail_length = 4, long = nil } }
+M.mvu_payloads[0x0001] = { cmd = { name = "mvu_system_unique_id", length = 6, add = M.add_mvu_mvu_system_unique_id, tail_field = nil, tail_length = 0, long = { name = "mvu_system_unique_id_v13", length = 10, add = M.add_mvu_mvu_system_unique_id_v13, tail_field = M.f.atdecc_mvu_system_name, tail_length = 64, long = nil } }, rsp = { name = "mvu_system_unique_id", length = 6, add = M.add_mvu_mvu_system_unique_id, tail_field = nil, tail_length = 0, long = { name = "mvu_system_unique_id_v13", length = 10, add = M.add_mvu_mvu_system_unique_id_v13, tail_field = M.f.atdecc_mvu_system_name, tail_length = 64, long = nil } } }
+M.mvu_payloads[0x0002] = { cmd = { name = "mvu_reserved", length = 2, add = M.add_mvu_mvu_reserved, tail_field = nil, tail_length = 0, long = nil }, rsp = { name = "mvu_system_unique_id", length = 6, add = M.add_mvu_mvu_system_unique_id, tail_field = nil, tail_length = 0, long = { name = "mvu_system_unique_id_v13", length = 10, add = M.add_mvu_mvu_system_unique_id_v13, tail_field = M.f.atdecc_mvu_system_name, tail_length = 64, long = nil } } }
+M.mvu_payloads[0x0003] = { cmd = { name = "mvu_media_clock_reference_info", length = 10, add = M.add_mvu_mvu_media_clock_reference_info, tail_field = M.f.atdecc_mvu_media_clock_domain_name, tail_length = 64, long = nil }, rsp = { name = "mvu_media_clock_reference_info", length = 10, add = M.add_mvu_mvu_media_clock_reference_info, tail_field = M.f.atdecc_mvu_media_clock_domain_name, tail_length = 64, long = nil } }
+M.mvu_payloads[0x0004] = { cmd = { name = "mvu_get_media_clock_reference_info_command", length = 2, add = M.add_mvu_mvu_get_media_clock_reference_info_command, tail_field = nil, tail_length = 0, long = nil }, rsp = { name = "mvu_media_clock_reference_info", length = 10, add = M.add_mvu_mvu_media_clock_reference_info, tail_field = M.f.atdecc_mvu_media_clock_domain_name, tail_length = 64, long = nil } }
+M.mvu_payloads[0x0005] = { cmd = { name = "mvu_bind_stream", length = 18, add = M.add_mvu_mvu_bind_stream, tail_field = nil, tail_length = 0, long = nil }, rsp = { name = "mvu_bind_stream", length = 18, add = M.add_mvu_mvu_bind_stream, tail_field = nil, tail_length = 0, long = nil } }
+M.mvu_payloads[0x0006] = { cmd = { name = "mvu_stream_input_ref", length = 6, add = M.add_mvu_mvu_stream_input_ref, tail_field = nil, tail_length = 0, long = nil }, rsp = { name = "mvu_stream_input_ref", length = 6, add = M.add_mvu_mvu_stream_input_ref, tail_field = nil, tail_length = 0, long = nil } }
+M.mvu_payloads[0x0007] = { cmd = { name = "mvu_stream_input_ref", length = 6, add = M.add_mvu_mvu_stream_input_ref, tail_field = nil, tail_length = 0, long = nil }, rsp = { name = "mvu_stream_input_info_ex_response", length = 18, add = M.add_mvu_mvu_stream_input_info_ex_response, tail_field = nil, tail_length = 0, long = nil } }
 M.mvu_features_flag_fields = {
     M.f.atdecc_mvu_features_flags_redundancy,
     M.f.atdecc_mvu_features_flags_talker_dynamic_mappings,
