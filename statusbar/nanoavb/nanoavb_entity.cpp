@@ -294,6 +294,7 @@ auto AemCommandHandler::dispatch_aem_command(
     // need to emit an out-of-band late response (e.g. ACQUIRE_ENTITY's
     // CONTROLLER_AVAILABLE handshake). Cleared after dispatch.
     current_src_mac_ = src_mac;
+    setting_unchanged_ = false;  // here, not in handle_command: a read_back() dispatches too
     dispatching_ = true;
     auto const response = handle_command(header, command_data, out_buffer);
     dispatching_ = false;
@@ -669,6 +670,8 @@ auto AemCommandHandler::echo_command(std::span<uint8_t const> command_data, std:
 }
 
 auto AemCommandHandler::handle_set_name(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse
+{
+    setting_unchanged_ = name_in_force(command_data);  // a rename to the name in force: nothing to save
     return answer_set_name(command_data, out_buffer);
 }
 
@@ -692,8 +695,13 @@ auto AemCommandHandler::answer_set_name(std::span<uint8_t const> command_data, s
 auto AemCommandHandler::applied_set_name(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse
 {
     // A controller renamed a descriptor: notify every registered controller,
-    // like handle_set_descriptor_value does for values.
+    // like handle_set_descriptor_value does for values, with the name in force
+    // (an empty one is the configured or authored name again).
     size_t const size = echo_command(command_data, out_buffer);
+    if (auto const ref = name_ref_of(command_data)) {
+        AemEntityModel const aem_model{*handler_};
+        (void)aem_model.get_name_for_wire(*ref, out_buffer);
+    }
     emit_unsolicited(AEM_COMMAND_SET_NAME, out_buffer.first(size));
     return {.status = AEM_STATUS_SUCCESS, .size = size};
 }
@@ -702,6 +710,7 @@ auto AemCommandHandler::answered_before_hook(
     uint16_t const command_type, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
     -> std::optional<AemCommandResponse>
 {
+    setting_unchanged_ = is_persistent_setting_command(command_type) && value_is_in_force(command_type, command_data);
     // A controller that heard nothing for 250 ms sends its command again
     // (9.2.2.3.1.2) under the same sequence_id: the one already deferred is
     // answered IN_PROGRESS once more from its slot, its hook not run twice.
@@ -875,6 +884,20 @@ auto AemCommandHandler::value_is_in_force(uint16_t const command_type, std::span
     std::array<uint8_t, MAX_AEM_RESPONSE_SIZE> in_force{};
     auto const n = value_in_force(command_type, command_data, in_force);
     return n == command_data.size() && std::equal(command_data.begin(), command_data.end(), in_force.begin());
+}
+
+auto AemCommandHandler::name_in_force(std::span<uint8_t const> const command_data) const -> bool
+{
+    auto const ref = name_ref_of(command_data);
+    if (!ref) {
+        return false;
+    }
+    std::array<uint8_t, MAX_AEM_RESPONSE_SIZE> current{};
+    AemEntityModel const aem_model{*handler_};
+    size_t const n = aem_model.get_name_for_wire(*ref, current);
+    return n != 0 && n <= command_data.size() && std::ranges::equal(std::span{current}.first(n), command_data.first(n));
+}
+
 void AemCommandHandler::report_setting_changed(uint16_t const command_type) const
 {
     if (is_persistent_setting_command(command_type) && callbacks_.on_settings_changed) {
@@ -2311,6 +2334,7 @@ auto AemCommandHandler::commit_mappings_command(
     std::span<uint8_t> const out_buffer) -> AemCommandResponse
 {
     bool const changed = !std::ranges::equal(audio_maps_->next(), audio_maps_->port(port_type, cmd.descriptor_index));
+    setting_unchanged_ = !changed;  // nothing to save
     if (auto const status = changed ? admit_and_keep(port_type, cmd.descriptor_index, true) : AEM_STATUS_SUCCESS;
         status != AEM_STATUS_SUCCESS) {
         return reject_command(status, command_data, out_buffer);
@@ -4109,6 +4133,13 @@ auto AemCommandHandler::apply_local_descriptor_value(uint16_t const command_type
     return apply_and_notify(command_type, command_body);
 }
 
+auto AemCommandHandler::apply_local_name(std::span<uint8_t const> const command_body) -> uint8_t
+{
+    if (auto const refusal = local_change_refusal()) {
+        return *refusal;
+    }
+    requester_ = {};  // nobody asked over ATDECC: every registered controller is told
+    std::array<uint8_t, MAX_AEM_RESPONSE_SIZE> echo{};
     auto const r = handle_set_name(command_body, echo);
     if (r.status == AEM_STATUS_SUCCESS && !setting_unchanged_) {
         report_setting_changed(AEM_COMMAND_SET_NAME);  // a rename to the name in force has nothing to save
