@@ -170,6 +170,7 @@ statusbar-acmp-controller --interface=eth0 --action=CONNECT \
   --listener-entity-id=aa:bb:cc:dd:ee:ff:00:11 --listener-uid=1
 statusbar-atdecc-controller --interface=eth0
 statusbar-atdecc-monitor --interface=eth0 --show-descriptors
+statusbar-atdecc-monitor --socket=/run/avb-entity/atdecc.sock --enumerate
 statusbar-atdecc-monitor --pcap=capture.pcapng --enumerate
 statusbar-aem-control --interface=eth0 --target-entity-id=00:11:22:ff:fe:33:44:55 --descriptor-index=1          # GET
 statusbar-aem-control --interface=eth0 --target-entity-id=00:11:22:ff:fe:33:44:55 --descriptor-index=1 --set=-3.0
