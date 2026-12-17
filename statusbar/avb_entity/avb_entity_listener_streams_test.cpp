@@ -1958,11 +1958,13 @@ TEST(listener_stopped, the_stopped_state_is_kept_by_stream_index_and_outlives_th
 
 {
     auto donor = make_connected_donor(kAm824Id, kAafId);
+    auto const aaf_spec = audio_specs()[1];
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(aaf_spec).has_value());
     publish_connections(ls, *donor);
     ls.set_timed_audio_sink(&sink);
+        aaf_spec.format.channels,
         aaf_spec.format.bit_depth,
         0};
     uint16_t const spp = static_cast<uint16_t>(class_a_samples_per_packet(aaf_spec.format.sample_rate_hz));
@@ -1974,6 +1976,120 @@ TEST(listener_stopped, the_stopped_state_is_kept_by_stream_index_and_outlives_th
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
 
+//
+// Raw AM824 receive (IEC 61883-6, IEEE 1722-2016 Clause 5)
+//
+
+namespace {
+
+/// The presentation time of sample @p index on a 48/96/192 kHz grid anchored at @p t0 for @p i0.
+auto grid_pts(uint64_t const t0, uint64_t const i0, uint64_t const index, uint32_t const rate_hz) -> uint64_t
+{
+    return t0 + ((((index - i0) * 1'000'000'000ULL) + (rate_hz / 2U)) / rate_hz);
+}
+
+/// The sample index whose presentation time @p pts is nearest on that grid.
+auto grid_index(uint64_t const t0, uint64_t const i0, uint64_t const pts, uint32_t const rate_hz) -> uint64_t
+{
+    return i0 + ((((pts - t0) * rate_hz) + 500'000'000ULL) / 1'000'000'000ULL);
+}
+
+/// An AM824 frame built by the raw talker: block b, channel c carries 0x40 | (index * channels + c).
+auto am824_frame(avtp::Am824StreamOutputContext& tx, uint16_t const frames, uint64_t const first_index, uint64_t const pts)
+    -> std::vector<uint8_t>
+{
+    uint8_t const channels = tx.config.channel_count;
+    std::vector<uint8_t> frame(avtp::Am824Pdu::HEADER_LENGTH + (size_t{frames} * channels * 4U));
+    StreamRawRenderFn const render = [channels](std::span<uint8_t> payload, uint32_t n, uint64_t first, uint64_t) {
+        for (uint32_t i = 0; i < n * channels; ++i) {
+            uint32_t const v = static_cast<uint32_t>((first * channels) + i) & 0x00FF'FFFFU;
+            payload[(i * 4U) + 0] = avtp::AM824_LABEL_MBLA;
+            payload[(i * 4U) + 1] = static_cast<uint8_t>(v >> 16U);
+            payload[(i * 4U) + 2] = static_cast<uint8_t>(v >> 8U);
+            payload[(i * 4U) + 3] = static_cast<uint8_t>(v);
+        }
+        return true;
+    };
+    EXPECT_EQ(serialize_am824_raw(tx, frame, frames, first_index, pts, render), frame.size());
+    return frame;
+}
+
+}  // namespace
+
+// am824_rx_packet places each packet by its first block: tv 3 packets in 4, the rest extrapolated by
+// DBC, map to the sample index the talker sent; the quadlets pass as received. A lost packet is one
+// DBC discontinuity and one sequence gap, and the next packet still lands at its index.
+TEST(listener_timed, am824_rx_packet_frames_land_by_sample_index)
+{
+    for (auto const& [rate, frames] :
+         {std::pair{avtp::Am824SampleRate::rate_48_khz, uint16_t{6}},
+          std::pair{avtp::Am824SampleRate::rate_96_khz, uint16_t{12}},
+          std::pair{avtp::Am824SampleRate::rate_192_khz, uint16_t{24}}}) {
+        uint32_t const rate_hz = avtp::am824_sample_rate_hz(rate);
+        avtp::Am824StreamOutputContext tx{kAm824Id, rate, 2, 0};
+        avtp::Am824StreamInputContext rx{rate, 2};
+        uint64_t const i0 = 480'000;
+        uint64_t const t0 = (uint64_t{9} << 32U) - 1'000'000;  // crosses a 2^32 ns wrap
+        size_t delivered = 0;
+        for (uint64_t k = 0; k < 16; ++k) {
+            uint64_t const first = i0 + (k * frames);
+            uint64_t const pts = grid_pts(t0, i0, first, rate_hz);
+            auto const frame = am824_frame(tx, frames, first, pts);
+            if (k == 9) {
+                continue;  // lost on the wire
+            }
+            auto const pdu = avtp::am824_parse_header(frame);
+            EXPECT_TRUE(pdu.has_value());
+            auto const audio = avtp::am824_get_audio_payload(frame);
+            auto const packet = am824_rx_packet(2, rx, *pdu, audio, pts - 2'000'000);
+            ++delivered;
+            EXPECT_EQ(packet.stream_index, uint16_t{2});
+            EXPECT_TRUE(packet.fmt == StreamAudioFormat::am824_mbla);
+            EXPECT_EQ(packet.frames, uint32_t{frames});
+            EXPECT_EQ(packet.channels, uint16_t{2});
+            EXPECT_EQ(packet.bytes_per_sample, uint8_t{4});
+            EXPECT_EQ(packet.payload.size(), size_t{frames} * 2U * 4U);
+            EXPECT_EQ(packet.payload.data(), audio.data());
+            EXPECT_EQ(packet.payload[0], avtp::AM824_LABEL_MBLA);
+            EXPECT_TRUE(packet.pts_valid);
+            EXPECT_EQ(grid_index(t0, i0, packet.pts_ns, rate_hz), first);
+            uint64_t const err = packet.pts_ns > pts ? packet.pts_ns - pts : pts - packet.pts_ns;
+            EXPECT_TRUE(err < 50);
+        }
+        EXPECT_EQ(rx.packets_received, static_cast<uint32_t>(delivered));
+        EXPECT_EQ(rx.dbc_discontinuities, uint32_t{1});
+        EXPECT_EQ(rx.sequence_gaps, uint32_t{1});
+    }
+}
+
+// Before the first tv packet there is no anchor: pts_valid is false; an empty payload is refused
+// with the context untouched.
+TEST(listener_timed, am824_rx_packet_before_an_anchor_and_refusals)
+{
+    avtp::Am824StreamOutputContext tx{kAm824Id, avtp::Am824SampleRate::rate_48_khz, 2, 0};
+    avtp::Am824StreamInputContext rx{avtp::Am824SampleRate::rate_48_khz, 2};
+    auto const untimed = am824_frame(tx, 6, 18, 1'000'000'000ULL);  // blocks 18..23: no multiple of 8
+    auto const pdu = *avtp::am824_parse_header(untimed);
+    EXPECT_FALSE(pdu.tv());
+    auto const none = am824_rx_packet(0, rx, pdu, avtp::am824_get_audio_payload(untimed).first(7), 0);
+    EXPECT_EQ(none.frames, uint32_t{0});
+    EXPECT_EQ(rx.packets_received, uint32_t{0});
+    auto const first = am824_rx_packet(0, rx, pdu, avtp::am824_get_audio_payload(untimed), 999'000'000ULL);
+    EXPECT_EQ(first.frames, uint32_t{6});
+    EXPECT_FALSE(first.pts_valid);
+    auto const timed = am824_frame(tx, 6, 24, 1'000'125'000ULL);
+    auto const anchored =
+        am824_rx_packet(0, rx, *avtp::am824_parse_header(timed), avtp::am824_get_audio_payload(timed), 999'000'000ULL);
+    EXPECT_TRUE(anchored.pts_valid);
+    EXPECT_EQ(anchored.pts_ns, uint64_t{1'000'125'000ULL});
+    EXPECT_EQ(rx.dbc_discontinuities, uint32_t{0});
+}
+
+// Through on_stream_rx_frame: with no consumer the timed sink gets the quadlets without the float
+// decode, the same packets as the decoding path; a packet whose DBS or SFC is not the input's format
+// is discarded and counted in UNSUPPORTED_FORMAT.
+TEST(listener_timed, am824_raw_delivery_through_on_stream_rx_frame)
+{
     auto donor = make_connected_donor(kAm824Id, kAafId);
     auto const specs = audio_specs();
     auto const& spec = specs[0];
@@ -1983,6 +2099,30 @@ TEST(listener_stopped, the_stopped_state_is_kept_by_stream_index_and_outlives_th
     RecordingSink decoded_sink;
     ListenerStreams raw{1'000'000, donor->components(), gptp, nullptr};
     ListenerStreams decoded{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(raw.open_stream(spec).has_value());
+    publish_connections(raw, *donor);
+    EXPECT_TRUE(decoded.open_stream(spec).has_value());
+    publish_connections(decoded, *donor);
+    raw.set_timed_audio_sink(&raw_sink);
+    decoded.set_timed_audio_sink(&decoded_sink);
+    int decoded_channels = 0;
+    decoded.set_consume(0, [&](uint8_t, std::span<float const>, uint64_t, uint64_t) { ++decoded_channels; });
+
+    auto const rate = *avtp::am824_sample_rate_from_hz(spec.format.sample_rate_hz);
+    auto const channels = static_cast<uint8_t>(spec.format.channels);
+    auto const spp = static_cast<uint16_t>(class_a_samples_per_packet(spec.format.sample_rate_hz));
+    avtp::Am824StreamOutputContext tx{kAm824Id, rate, channels, 0};
+    uint64_t const t0 = 9'000'000'000ULL;
+    for (uint64_t k = 0; k < 4; ++k) {
+        auto frame = am824_frame(tx, spp, k * spp, t0 + (k * 125'000));
+        frame.resize(frame.size() + 4);  // padding past stream_data_length
+        raw.on_stream_rx_frame(frame, static_cast<int64_t>(t0 - 1'000'000));
+        decoded.on_stream_rx_frame(frame, static_cast<int64_t>(t0 - 1'000'000));
+    }
+    EXPECT_EQ(raw_sink.seen.size(), size_t{4});
+    EXPECT_EQ(decoded_sink.seen.size(), size_t{4});
+    EXPECT_EQ(decoded_channels, 4 * channels);
+    for (size_t i = 0; i < raw_sink.seen.size() && i < decoded_sink.seen.size(); ++i) {
         auto const& a = raw_sink.seen[i];
         auto const& b = decoded_sink.seen[i];
         EXPECT_EQ(a.packet.pts_ns, b.packet.pts_ns);
@@ -1991,11 +2131,88 @@ TEST(listener_stopped, the_stopped_state_is_kept_by_stream_index_and_outlives_th
         EXPECT_EQ(a.bytes.size(), size_t{spp} * channels * 4U);
         EXPECT_TRUE(a.bytes == b.bytes);
     }
+    auto const* slot = raw.slot_for(0);
+    EXPECT_EQ(slot->rx_packets.load(), decoded.slot_for(0)->rx_packets.load());
+    EXPECT_EQ(slot->am824->packets_received, decoded.slot_for(0)->am824->packets_received);
+
+    avtp::Am824StreamOutputContext narrow{kAm824Id, rate, 2, 0};
+    raw.on_stream_rx_frame(am824_frame(narrow, spp, 4U * spp, t0 + 500'000), static_cast<int64_t>(t0));
+    avtp::Am824StreamOutputContext slow{kAm824Id, avtp::Am824SampleRate::rate_48_khz, channels, 0};
+    raw.on_stream_rx_frame(am824_frame(slow, 6, 4U * spp, t0 + 500'000), static_cast<int64_t>(t0));
+    EXPECT_EQ(raw_sink.seen.size(), size_t{4});
+    EXPECT_EQ(slot->counters.unsupported_format.load(), uint32_t{2});
+    EXPECT_EQ(slot->rx_packets.load(), uint64_t{4});
+}
+
+// An AAF input re-shaped to AM824 and back (reformat_stream): each kind's frames land while it is the
+// slot's, the other kind's count in UNSUPPORTED_FORMAT (none parsed as the wrong kind), and a frame
+// arriving while the reactor holds the slot is dropped.
+TEST(listener_kind, frames_follow_a_change_between_aaf_and_am824)
+{
+    auto donor = make_connected_donor(kAm824Id, kAafId);
+    auto const aaf_spec = audio_specs()[1];
+    uint32_t const rate_hz = aaf_spec.format.sample_rate_hz;
+    StreamSpec am824_spec = aaf_spec;
+    am824_spec.format_word = rate_hz == 96000 ? 0x00a0040240000200ULL : 0x00a0020240000200ULL;  // 2 channels
+    am824_spec.format = decode_stream_format(am824_spec.format_word);
+    EXPECT_TRUE(am824_spec.format.kind == StreamKind::am824 && am824_spec.format.sample_rate_hz == rate_hz);
+    std::atomic<int64_t> gptp{0};
     RecordingSink sink;
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(aaf_spec).has_value());
     publish_connections(ls, *donor);
     ls.set_timed_audio_sink(&sink);
+    auto* const slot = ls.slot_for(1);
+
+    auto const spp = static_cast<uint16_t>(class_a_samples_per_packet(rate_hz));
+    avtp::AafStreamOutputContext aaf_tx{
+        kAafId,
+        aaf_spec.format.aaf_format,
+        *avtp::aaf_sample_rate_from_hz(rate_hz),
+        aaf_spec.format.channels,
+        aaf_spec.format.bit_depth,
+        0};
+    avtp::Am824StreamOutputContext am824_tx{kAafId, *avtp::am824_sample_rate_from_hz(rate_hz), 2, 0};
+    uint64_t const t0 = 9'000'000'000ULL;
+    auto const now = static_cast<int64_t>(t0 - 1'000'000);
+    uint64_t k = 0;
+    auto const aaf = [&] { return aaf_frame(aaf_tx, spp, t0 + (k++ * 125'000)); };
+    auto const am824 = [&] {
+        auto frame = am824_frame(am824_tx, spp, k * spp, t0 + (k * 125'000));
+        ++k;
+        return frame;
+    };
+
+    ls.on_stream_rx_frame(aaf(), now);
+    ls.on_stream_rx_frame(am824(), now);  // not this slot's kind yet
+    EXPECT_EQ(sink.seen.size(), size_t{1});
+
+    EXPECT_TRUE(ls.reformat_stream(am824_spec).has_value());
+    EXPECT_TRUE(slot->kind.load() == StreamKind::am824 && slot->am824.has_value() && !slot->aaf.has_value());
+    ls.on_stream_rx_frame(am824(), now);
+    ls.on_stream_rx_frame(aaf(), now);  // no longer this slot's kind
+    slot->guard.lock();
+    ls.on_stream_rx_frame(am824(), now);  // the reactor holds the slot: dropped
+    slot->guard.unlock();
+    ls.on_stream_rx_frame(am824(), now);
+    EXPECT_EQ(sink.seen.size(), size_t{3});
+
+    EXPECT_TRUE(ls.reformat_stream(aaf_spec).has_value());
+    EXPECT_TRUE(slot->kind.load() == StreamKind::aaf && slot->aaf.has_value() && !slot->am824.has_value());
+    ls.on_stream_rx_frame(am824(), now);
+    ls.on_stream_rx_frame(aaf(), now);
+    EXPECT_EQ(sink.seen.size(), size_t{4});
+
+    if (sink.seen.size() == 4) {
+        EXPECT_TRUE(sink.seen[0].packet.fmt == StreamAudioFormat::aaf_int32);
+        EXPECT_TRUE(sink.seen[1].packet.fmt == StreamAudioFormat::am824_mbla);
+        EXPECT_TRUE(sink.seen[2].packet.fmt == StreamAudioFormat::am824_mbla);
+        EXPECT_TRUE(sink.seen[3].packet.fmt == StreamAudioFormat::aaf_int32);
+        EXPECT_EQ(sink.seen[1].packet.channels, uint16_t{2});
+        EXPECT_EQ(sink.seen[1].packet.frames, uint32_t{spp});
+        EXPECT_EQ(sink.seen[3].packet.channels, aaf_spec.format.channels);
+    }
+    EXPECT_EQ(slot->rx_packets.load(), uint64_t{4});
 }
 
 // An AM824 input's media clock timestamps: each AVTPDU whose avtp_timestamp is valid hands it to
@@ -2438,6 +2655,8 @@ TEST(listener_consume, a_refused_am824_avtpdu_keeps_its_place_in_the_sequence)
     EXPECT_EQ(c.media_reset.load(), 1U);
 }
 
+// A CRF slot never changes kind, nor an audio slot to CRF.
+TEST(listener_kind, crf_kind_changes_are_refused)
 {
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
@@ -2445,6 +2664,16 @@ TEST(listener_consume, a_refused_am824_avtpdu_keeps_its_place_in_the_sequence)
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     StreamSpec crf{};
     crf.index = 1;
+    crf.format_word = CRF_MILAN_48K;
+    crf.format = decode_stream_format(CRF_MILAN_48K);
+    EXPECT_TRUE(ls.open_stream(crf).has_value());
+    StreamSpec to_crf = crf;
+    to_crf.index = 0;
+    EXPECT_FALSE(ls.reformat_stream(to_crf).has_value());
+    EXPECT_TRUE(ls.slot_for(0)->kind.load() == StreamKind::aaf && ls.slot_for(0)->aaf.has_value());
+    StreamSpec to_aaf = make_aaf_spec(1);
+    EXPECT_FALSE(ls.reformat_stream(to_aaf).has_value());
+    EXPECT_TRUE(ls.slot_for(1)->kind.load() == StreamKind::crf && ls.slot_for(1)->crf.has_value());
 }
 
 namespace {
@@ -2479,8 +2708,6 @@ struct CrfInputUnderTest
     size_t cut{0};                 ///< octets cut off the end of each frame
     ieee::Eui64 stream{STREAM_2};  ///< the stream_id the AVTPDUs carry
 
-    explicit CrfInputUnderTest(CrfClock const clock = {}, uint32_t const entity_sample_rate = 48'000)
-        : ls{1'000'000, entity_sample_rate, donor->components(), gptp, nullptr}
         , talker{tsn::StreamId{}, clock.type, clock.base_frequency, clock.pull, clock.timestamp_interval, clock.timestamps_per_pdu}
     {
         StreamSpec spec{};
@@ -2724,7 +2951,6 @@ TEST(listener_crf, a_crf_input_counts_the_restarts_and_disruptions_of_the_media_
     EXPECT_FALSE(crf.ls.crf_media_clock_events(7).has_value());  // no such input
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
-    ListenerStreams audio{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(audio.open_stream(make_aaf_spec(0)).has_value());
     EXPECT_FALSE(audio.crf_media_clock_events(0).has_value());  // an audio input carries no media clock reference
 }
@@ -2742,7 +2968,6 @@ TEST(listener_crf, an_avtpdu_of_another_stream_id_than_the_last_is_a_new_source)
         avtp::CrfPdu pdu{};
         pdu.init_audio_sample(
             tsn::StreamId{ieee::Eui48{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00}, unique_id}, 48000, avtp::CrfPull::multiply_1_0, 96, 1);
-        crf.ls.deliver_crf_timestamps(slot, pdu, data, crf.now);
     }
     EXPECT_TRUE(sources == (std::vector<uint32_t>{1, 1, 2}));
 }
@@ -2952,7 +3177,6 @@ TEST(listener_format, an_input_reports_the_format_it_was_opened_with_until_anoth
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_EQ(ls.stream_format(0), uint64_t{0});  // not open
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     EXPECT_EQ(ls.stream_format(0), AAF_96K_INT32_8CH);
@@ -2970,7 +3194,6 @@ TEST(listener_format, an_input_takes_every_base_channel_count_at_its_rate)
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     HeardChannels heard{};
@@ -2979,7 +3202,6 @@ TEST(listener_format, an_input_takes_every_base_channel_count_at_its_rate)
     int frames = 0;
     for (uint64_t const channels : {1U, 2U, 4U, 6U, 8U}) {
         EXPECT_TRUE(ls.set_stream_format(0, aaf_96k_of(channels)));
-        ls.on_stream_rx_frame(aaf_frame_of_word(aaf_96k_of(channels)), FORMAT_NOW);
         ++frames;
         // Every channel of the opened input is handed on once per AVTPDU:
         // what the stream carries decoded, the rest silent.
@@ -3003,7 +3225,6 @@ TEST(listener_format, an_input_opened_from_fields_alone_takes_every_base_channel
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     StreamSpec spec{};
     spec.index = 0;
     spec.format = StreamFormatFields{
@@ -3021,7 +3242,6 @@ TEST(listener_format, an_input_opened_from_fields_alone_takes_every_base_channel
     for (uint64_t const channels : {1U, 2U, 4U, 6U, 8U}) {
         EXPECT_TRUE(ls.set_stream_format(0, aaf_96k_of(channels)));
         EXPECT_EQ(ls.stream_format(0), aaf_96k_of(channels));
-        ls.on_stream_rx_frame(aaf_frame_of_word(aaf_96k_of(channels)), FORMAT_NOW);
         ++frames;
         EXPECT_EQ(heard.total(), frames * 8);
     }
@@ -3041,7 +3261,6 @@ TEST(listener_format, an_avtpdu_of_the_inputs_stream_in_another_subtype_is_unsup
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     auto const& c = ls.slot_for(0)->counters;
@@ -3069,7 +3288,6 @@ TEST(listener_format, a_crf_avtpdu_shorter_than_an_am824_header_is_unsupported_o
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
     StreamSpec spec{};
     spec.index = 0;
     spec.format_word = AM824_48K_8CH;
@@ -3095,7 +3313,6 @@ TEST(listener_format, an_avtpdu_goes_to_the_input_of_its_own_kind_when_two_input
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     StreamSpec crf{};
     crf.index = 0;
     crf.format_word = CRF_MILAN_48K;
@@ -3119,7 +3336,6 @@ TEST(listener_format, each_input_of_an_avtpdus_kind_that_has_its_stream_is_hande
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     StreamSpec crf{};
     crf.index = 1;
     crf.format_word = CRF_MILAN_48K;
@@ -3157,7 +3373,6 @@ TEST(listener_format, two_inputs_of_one_stream_each_take_or_refuse_its_avtpdus_f
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(1)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
@@ -3192,7 +3407,6 @@ TEST(listener_format, an_avtpdu_no_input_takes_is_refused_by_each_input_that_has
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
     StreamSpec am824{};
     am824.index = 0;
     am824.format_word = AM824_48K_8CH;
@@ -3244,7 +3458,6 @@ TEST(listener_format, an_avtpdu_of_a_stream_subtype_no_input_takes_is_unsupporte
         auto donor = make_donor();
         std::atomic<int64_t> gptp{0};
         ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-        ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
         EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
         EXPECT_TRUE(ls.open_stream(make_aaf_spec(1)).has_value());
         EXPECT_TRUE(ls.open_stream(make_aaf_spec(2)).has_value());
@@ -3281,7 +3494,6 @@ TEST(listener_format, an_avtpdu_of_a_subtype_that_is_of_no_stream_is_counted_by_
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     for (uint8_t const subtype :
@@ -3314,7 +3526,6 @@ TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_is_discarded)
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     HeardChannels heard{};
@@ -3322,8 +3533,6 @@ TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_is_discarded)
     auto const& slot = *ls.slot_for(0);
 
     // Opened for eight channels: two channels, and six samples, are refused.
-    ls.on_stream_rx_frame(aaf_frame_of_word(aaf_96k_of(2)), FORMAT_NOW);
-    ls.on_stream_rx_frame(aaf_frame_of_word(AAF_96K_INT32_8CH, 6), FORMAT_NOW);
     EXPECT_EQ(heard.total(), 0);
     EXPECT_EQ(slot.rx_packets.load(), uint64_t{0});
     EXPECT_EQ(slot.rx_bad.load(), uint64_t{2});
@@ -3332,10 +3541,8 @@ TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_is_discarded)
 
     // Set to two channels: now the eight channel AVTPDU is the one refused.
     EXPECT_TRUE(ls.set_stream_format(0, aaf_96k_of(2)));
-    ls.on_stream_rx_frame(aaf_frame_of_word(AAF_96K_INT32_8CH), FORMAT_NOW);
     EXPECT_EQ(heard.total(), 0);
     EXPECT_EQ(slot.counters.unsupported_format.load(), 3U);
-    ls.on_stream_rx_frame(aaf_frame_of_word(aaf_96k_of(2)), FORMAT_NOW);
     EXPECT_EQ(heard.total(), 8);
     EXPECT_EQ(slot.rx_packets.load(), uint64_t{1});
     EXPECT_EQ(slot.counters.unsupported_format.load(), 3U);
@@ -3347,7 +3554,6 @@ TEST(listener_format, an_avtpdu_that_is_not_of_the_inputs_format_keeps_its_place
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     auto const& c = ls.slot_for(0)->counters;
@@ -3406,7 +3612,6 @@ TEST(listener_format, an_input_whose_format_names_no_count_plays_any_whole_count
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     auto const spec = make_aaf_spec_of_no_named_count();
     EXPECT_EQ(spec.format.aaf_samples_per_frame, 0);
     EXPECT_EQ(spec.format.channels, 8);
@@ -3432,7 +3637,6 @@ TEST(listener_format, a_length_that_is_not_whole_frames_is_discarded_when_the_fo
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     auto const spec = make_aaf_spec_of_no_named_count();
     EXPECT_TRUE(ls.open_stream(spec).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
@@ -3468,7 +3672,6 @@ TEST(listener_format, an_avtpdu_of_another_header_version_is_unsupported_and_lea
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     auto const& c = ls.slot_for(0)->counters;
@@ -3493,7 +3696,6 @@ TEST(listener_format, an_input_refuses_a_format_it_cannot_be_brought_to)
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     StreamSpec crf{};
     crf.index = 1;
@@ -3535,7 +3737,6 @@ TEST(listener_format, the_format_is_kept_by_stream_index_and_outlives_the_slots)
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     EXPECT_TRUE(ls.set_stream_format(0, aaf_96k_of(2)));
     ls.close_rx();
@@ -3543,7 +3744,6 @@ TEST(listener_format, the_format_is_kept_by_stream_index_and_outlives_the_slots)
     EXPECT_EQ(ls.stream_format(0), aaf_96k_of(2));
 
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
-    ls.on_stream_rx_frame(aaf_frame_of_word(aaf_96k_of(2)), FORMAT_NOW);
     EXPECT_EQ(ls.slot_for(0)->rx_packets.load(), uint64_t{1});
     EXPECT_EQ(ls.slot_for(0)->counters.unsupported_format.load(), 0U);
 }
@@ -3554,7 +3754,6 @@ TEST(listener_format, an_aaf_frame_with_sv_clear_is_ignored_and_not_refused)
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     KeepingSink sink{};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, &sink};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     HeardChannels heard{};
@@ -3582,18 +3781,15 @@ TEST(listener_format, the_raw_sink_is_handed_frames_of_the_opened_channel_count)
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     KeepingSink sink{};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, &sink};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
 
     auto const wide = aaf_frame_of_word(AAF_96K_INT32_8CH);
-    ls.on_stream_rx_frame(wide, FORMAT_NOW);
     EXPECT_EQ(sink.calls, 1);
     EXPECT_TRUE(std::ranges::equal(sink.last, std::span{wide}.subspan(avtp::AafPdu::HEADER_LENGTH)));
 
     EXPECT_TRUE(ls.set_stream_format(0, aaf_96k_of(2)));
     auto const narrow = aaf_frame_of_word(aaf_96k_of(2));
-    ls.on_stream_rx_frame(narrow, FORMAT_NOW);
     EXPECT_EQ(sink.calls, 2);
     EXPECT_EQ(sink.last.size(), size_t{12} * 8 * 4);
     auto const audio = std::span{narrow}.subspan(avtp::AafPdu::HEADER_LENGTH);
@@ -3650,7 +3846,6 @@ TEST(listener_lock, an_input_that_loses_its_stream_is_no_longer_locked)
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     auto const& counters = ls.slot_for(0)->counters;
@@ -3688,7 +3883,6 @@ TEST(listener_lock, an_avtpdu_taken_up_as_the_stream_is_lost_leaves_no_lock)
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     auto& slot = *ls.slot_for(0);
@@ -3702,7 +3896,6 @@ TEST(listener_lock, an_avtpdu_taken_up_as_the_stream_is_lost_leaves_no_lock)
     // What on_listener_disconnected does to the lock, the last AVTPDU read before it and counted after.
     slot.rx_stream_id.publish(0);
     unlock_stream_input(slot.counters);
-    ls.receive_aaf_frame(slot, frames[14], FORMAT_NOW);
 
     EXPECT_FALSE(slot.counters.is_locked.load());
     EXPECT_EQ(slot.counters.media_locked.load(), slot.counters.media_unlocked.load());
@@ -3716,7 +3909,6 @@ TEST(listener_lock, the_stream_after_a_disconnect_follows_nothing_of_the_last)
     auto donor = make_donor();
     std::atomic<int64_t> const gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     auto const& counters = ls.slot_for(0)->counters;
@@ -3745,7 +3937,6 @@ TEST(listener_lock, an_avtpdu_in_flight_at_a_disconnect_is_not_compared_with_the
     auto donor = make_donor();
     std::atomic<int64_t> const gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     auto& slot = *ls.slot_for(0);
@@ -3755,7 +3946,6 @@ TEST(listener_lock, an_avtpdu_in_flight_at_a_disconnect_is_not_compared_with_the
         ls.on_stream_rx_frame(frames[i], FORMAT_NOW);
     }
     ls.on_listener_disconnected(0, sm::TimePoint{}, StreamInputLoss::released);
-    ls.receive_aaf_frame(slot, frames[14], FORMAT_NOW);
 
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     auto second = aaf_talker();
@@ -3774,7 +3964,6 @@ TEST(listener_counters, an_input_whose_talker_goes_is_interrupted_and_a_released
     auto donor = make_donor();
     std::atomic<int64_t> const gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     auto const& counters = ls.slot_for(0)->counters;
     auto talker = aaf_talker();
@@ -3799,7 +3988,6 @@ TEST(listener_counters, get_counters_reports_an_interrupted_stream)
     // goes and STREAM_INTERRUPTED (bit 2, Milan v1.3 Table 5.13) counts it.
     auto donor = make_donor();
     std::atomic<int64_t> const gptp{0};
-    ListenerStreams ls{5'000, 96'000, donor->components(), gptp, nullptr};  // a 5 us step tolerance
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     auto talker = aaf_talker();
@@ -3827,7 +4015,6 @@ TEST(listener_counters, get_counters_reports_each_running_counter_at_its_own_bit
     auto donor = make_donor();
     std::atomic<int64_t> const gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     auto& c = ls.slot_for(0)->counters;
     uint32_t value = 100;
@@ -3895,7 +4082,6 @@ TEST(listener_offload, the_hook_is_told_what_each_input_receives)
     auto donor = make_donor();
     std::atomic<int64_t> const gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     InputRecorder recorder;
     recorder.install(ls);
     ls.set_stream_stopped(1, true);
@@ -3945,7 +4131,6 @@ TEST(listener_offload, a_report_reaches_the_counters_and_the_telemetry)
     auto donor = make_donor();
     std::atomic<int64_t> const gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     EXPECT_FALSE(ls.notify_offload_received(5, StreamInputCounts{.frames_rx = 1}, 12));  // no such input
@@ -3976,7 +4161,6 @@ TEST(listener_offload, a_lock_lost_while_stopped_or_without_a_stream_is_no_inter
     auto donor = make_donor();
     std::atomic<int64_t> const gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     auto const& c = ls.slot_for(0)->counters;
@@ -4013,7 +4197,6 @@ TEST(listener_offload, a_talker_lost_is_an_interruption_with_a_report_from_the_h
     auto donor = make_donor();
     std::atomic<int64_t> const gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
     EXPECT_TRUE(ls.notify_offload_received(0, StreamInputCounts{.frames_rx = 8, .media_locked = true}, 48));

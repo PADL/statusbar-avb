@@ -66,7 +66,7 @@ namespace statusbar::avb_entity {
 class StreamRxHandler;
 
 /// One RX stream slot: the StreamSpec that shaped it, its deserialize context
-/// (exactly one of am824/aaf engaged, per spec.format.kind), its data-plane
+/// (exactly one of am824/aaf/crf engaged, per kind), its data-plane
 /// telemetry, and its IEEE 1722.1 STREAM_INPUT health counters. Holds atomics,
 /// so slots are constructed in place and never moved.
 /// What a connected input holds on the network: the stream it declared to
@@ -141,6 +141,9 @@ struct ListenerStreamSlot
     /// against the ACMP listener's own record, which the reactor writes with
     /// no hand-off.
     itc::Published<uint64_t> rx_stream_id{};
+    /// spec.format.kind: what the RX thread matches frames by, unlocked. Changes (AAF and AM824
+    /// only) only under the guard, so the RX thread checks it again once entered.
+    std::atomic<StreamKind> kind{StreamKind::other};
     std::optional<avtp::Am824StreamInputContext> am824{};
     std::optional<avtp::AafStreamInputContext> aaf{};
     std::optional<avtp::CrfStreamInputContext> crf{};
@@ -224,6 +227,31 @@ struct ListenerStreamSlot
 /// Section 4.4.2.2): sample format, nominal rate and channels match, the length is sample frames
 /// (avtp::aaf_payload_is_sample_frames()'s rule), and the bit depth is valid for the container.
 [[nodiscard]] auto aaf_header_matches_format(StreamFormatFields const& format, avtp::AafPdu const& pdu) noexcept -> bool;
+
+/// The timed packet for @p frames data blocks of an accepted AM824 payload presented from @p pts_ns, after
+/// @p ctx processed its header: the payload trimmed to frames x channels quadlets, as received (label,
+/// 24-bit sample, big-endian). Both AM824 receive paths build their packet with it.
+[[nodiscard]] auto am824_timed_packet(
+    uint16_t stream_index,
+    avtp::Am824StreamInputContext const& ctx,
+    avtp::Am824Pdu const& pdu,
+    std::span<uint8_t const> payload,
+    uint32_t frames,
+    uint64_t pts_ns) noexcept -> StreamRxPacket;
+
+/// The timed packet for one AM824 frame without decoding it (the raw-only RX path): accepts what
+/// avtp::am824_deserialize_mbla accepts and updates @p ctx as it does; pts_ns is the first block's,
+/// from the last tv anchor (IEEE 1722-2016 Equation (7)). A refused payload returns frames == 0.
+[[nodiscard]] auto am824_rx_packet(
+    uint16_t stream_index,
+    avtp::Am824StreamInputContext& ctx,
+    avtp::Am824Pdu const& pdu,
+    std::span<uint8_t const> payload,
+    uint64_t gptp_now_ns) noexcept -> StreamRxPacket;
+
+/// Whether @p pdu's CIP header carries @p format, the STREAM_INPUT's current format: DBS is the
+/// channel count and the FDF's SFC the nominal rate (IEC 61883-6 Section 10.3.2).
+[[nodiscard]] auto am824_header_matches_format(StreamFormatFields const& format, avtp::Am824Pdu const& pdu) noexcept -> bool;
 
 struct ListenerStreams
 {
@@ -355,6 +383,10 @@ struct ListenerStreams
     /// "<stem>-in<index><ext>" of @p path. Returns how many were written.
     auto write_margin_histogram_csvs(std::string const& path) const -> size_t;
 
+    /// Re-shape @p spec.index's slot for @p spec, consumers and counters kept, AAF and AM824 interchangeable
+    /// (Milan v1.2 Section 4.4.2.2). Reactor thread, under the slot's lock. Errors (slot unchanged): no
+    /// such slot, a change to or from CRF, a format open_stream() refuses.
+    [[nodiscard]] auto reformat_stream(StreamSpec const& spec) -> Status;
 
     /// Register a per-stream RX consumer for STREAM_INPUT @p stream_index:
     /// each decoded channel is delivered as floats with its reconstructed
@@ -528,6 +560,41 @@ struct ListenerStreams
     /// deliver_crf_timestamps().
     /// A lock gained by an AVTPDU that crossed the input's loss of its stream is given up.
     void drop_lock_of_a_lost_stream(ListenerStreamSlot& slot);
+    /// An accepted packet's audio to the timed sink raw, or decoded to the slot's consumer: its samples per channel.
+    [[nodiscard]] auto deliver_am824(
+        ListenerStreamSlot& slot,
+        avtp::Am824StreamInputContext& ctx,
+        avtp::Am824Pdu const& pdu,
+        std::span<uint8_t const> audio,
+        int64_t gptp_now_ns) -> uint64_t;
+    [[nodiscard]] auto deliver_aaf(
+        ListenerStreamSlot& slot,
+        avtp::AafStreamInputContext& ctx,
+        avtp::AafPdu const& pdu,
+        std::span<uint8_t const> audio,
+        int64_t gptp_now_ns) -> uint64_t;
+    /// The float decode to the slot's consumer, then the timed sink: the samples per channel.
+    [[nodiscard]] auto decode_am824(
+        ListenerStreamSlot& slot,
+        avtp::Am824StreamInputContext& ctx,
+        avtp::Am824Pdu const& pdu,
+        std::span<uint8_t const> audio,
+        int64_t gptp_now_ns) -> uint64_t;
+    [[nodiscard]] auto decode_aaf(
+        ListenerStreamSlot& slot,
+        avtp::AafStreamInputContext& ctx,
+        avtp::AafPdu const& pdu,
+        std::span<uint8_t const> audio,
+        int64_t gptp_now_ns) -> uint64_t;
+    /// An accepted audio packet counted.
+    static void count_received(ListenerStreamSlot& slot, uint64_t samples);
+    /// The decode of decode_am824() and decode_aaf() with the channels handed on as @p sources say:
+    /// the samples per channel, and @p pts_first set to the packet's presentation time.
+    [[nodiscard]] static auto decode_routed_am824(
+        ListenerStreamSlot& slot,
+        avtp::Am824StreamInputContext& ctx,
+        avtp::Am824Pdu const& pdu,
+        std::span<uint8_t const> audio,
         int64_t gptp_now_ns,
         InputChannelSources const& sources,
         uint64_t& pts_first) -> uint64_t;
@@ -573,6 +640,11 @@ struct ListenerStreams
     /// An AM824 AVTPDU's audio decoded and delivered, and its timestamp to the media timestamp
     /// consumer if it moved the anchor: the samples it carried. RX thread.
     [[nodiscard]] auto take_am824_audio(
+        ListenerStreamSlot& slot,
+        avtp::Am824StreamInputContext& ctx,
+        avtp::Am824Pdu const& pdu,
+        std::span<uint8_t const> audio,
+        int64_t gptp_now_ns) -> uint64_t;
         ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, std::span<uint8_t const> audio, avtp::Nanoseconds now) -> uint64_t;
 
     /// Update STREAM_INPUT counters for one received packet (delegates to the pure,

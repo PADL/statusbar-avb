@@ -462,7 +462,12 @@ struct TalkerStreams
     /// blob is the single source. Errors: unknown/unsupported format kind or
     /// rate, a CRF format with no timestamps or more than
     /// MAX_CRF_TIMESTAMPS_PER_PDU, or more than MAX_ENTITY_STREAMS slots.
-    auto open_stream(StreamSpec const& spec, tsn::StreamId stream_id, ieee::Eui48 dest_mac) -> Status;
+    [[nodiscard]] auto open_stream(StreamSpec const& spec, tsn::StreamId stream_id, ieee::Eui48 dest_mac) -> Status;
+
+    /// Re-shape @p spec.index's slot for @p spec, its stream id, destination, sequence and sample count
+    /// kept. Reactor thread, under the slot's lock. Errors (slot unchanged): no such slot, a change to or
+    /// from CRF, a format open_stream() refuses.
+    [[nodiscard]] auto reformat_stream(StreamSpec const& spec) -> Status;
 
     /// The most timestamps one CRF AVTPDU of this talker carries: the frame
     /// transmit_crf() builds has room for these and no more. A stream format
@@ -863,11 +868,14 @@ struct TalkerStreams
     uint64_t pts_ns,
     StreamRawRenderFn const& render,
 
+[[nodiscard]] auto serialize_am824_raw(
+    avtp::Am824StreamOutputContext& ctx,
     std::span<uint8_t> frame,
     uint16_t frames,
     uint64_t first_index,
     uint64_t pts_ns,
     StreamRawRenderFn const& render,
+
 // ---------------------------------------------------------------------------
 // CRF timestamp math (pure, socket-free -- unit-testable in isolation).
 // ---------------------------------------------------------------------------
@@ -951,7 +959,6 @@ void fill_crf_timestamps(
     ptpclient::MediaClockGenerator const& media_clock,
     uint64_t base_index,
     uint32_t sample_stride,
-    uint16_t n_ts,
     int64_t shift_ns,
     std::span<uint64_t> timestamps) noexcept;
 
@@ -962,7 +969,6 @@ void fill_crf_timestamps(
     avtp::CrfStreamOutputContext& ctx,
     std::span<uint8_t> frame,
     std::span<uint64_t const> timestamps,
-    std::span<uint8_t> ts_data) noexcept;
 
 //
 // Stream frame templates (pure, socket-free)
