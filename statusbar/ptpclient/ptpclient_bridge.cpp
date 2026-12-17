@@ -336,6 +336,7 @@ auto PtpTimeBridge::start_sampling_impl(PtpTimeReader ptp_reader, BridgeSampling
 
 void PtpTimeBridge::sampler_loop()
 {
+    realtime::set_current_thread_name("ptp-sampler");
     run_guarded("PTP bridge sampler thread", [this]() { sampler_loop_impl(); });
 }
 

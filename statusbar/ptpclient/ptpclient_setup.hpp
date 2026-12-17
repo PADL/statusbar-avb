@@ -376,7 +376,7 @@ auto add_ptp_bridge_arg_specs(args::ArgumentSpecs& specs, Config& config) -> voi
     // before the deadline then busy-polls the rest for sub-us precision. Spinning
     // ~40% of every 125us period is heat-intensive; set 0 to drop the spin (just
     // clock_nanosleep, looser wakes, far lower CPU/heat -- useful on thermally
-    // marginal nodes).
+    // marginal nodes). Sizing the window: docs/LINUXPTP.md.
     specs.add<int64_t>(
         "ptp.spin_ns",
         "Busy-spin refinement window before each wake in ns (0 = no busy-wait)",

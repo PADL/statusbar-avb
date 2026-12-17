@@ -14,6 +14,7 @@
 #include "statusbar/status/catch_or_status.hpp"
 #include "statusbar/status/status.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <expected>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -208,13 +210,22 @@ class PtpTimer : public PtpTimerBase
             return failure(PtpError::bridge_not_running);  // Reuse error code
         }
 
-        stats_.reset();
-        reset_recovery_count();
-        reset_missed_cycles();
+        reset_stats();
 
         timer_thread_ = std::thread([this]() -> void { timer_loop(); });
 
         return success();
+    }
+
+    /// Start the statistics afresh, as start() does: wakes, lateness, work, missed cycles,
+    /// recoveries and headroom (the atomics are cleared one by one; a wake meanwhile may count
+    /// in some and not others). Any thread.
+    void reset_stats() noexcept
+    {
+        stats_.reset();
+        headroom_.reset();
+        reset_recovery_count();
+        reset_missed_cycles();
     }
 
     /// Stop the timer (blocks until thread joins)
@@ -229,8 +240,8 @@ class PtpTimer : public PtpTimerBase
     /// Check if timer is running
     [[nodiscard]] auto is_running() const noexcept -> bool { return is_running_atomic(); }
 
-    /// Get a snapshot of wake statistics (thread-safe)
-    /// @return Consistent copy of all statistics
+    /// Wake statistics (thread-safe copy): error = actual minus scheduled wake (positive = late),
+    /// duration = callback time per wake, skipped_counts = periods skipped by a late wake.
     [[nodiscard]] auto stats() const noexcept -> stats::AtomicWakeStats::Snapshot { return stats_.snapshot(); }
 
     /// Get configured period in nanoseconds
@@ -248,20 +259,36 @@ class PtpTimer : public PtpTimerBase
     /// Get the total number of missed cycles (periods skipped due to running behind)
     [[nodiscard]] auto missed_cycles() const noexcept -> int64_t { return load_missed_cycles(); }
 
+    /// Wake headroom (thread-safe copy): per wake that slept, what was left of the spin window
+    /// (BridgeSamplingParams::wake_refine_spin_ns) when the sleep returned; negative = overran.
+    /// The OS wake latency is the window minus the headroom.
+    [[nodiscard]] auto wake_headroom() const noexcept -> stats::AtomicTimeStats::Snapshot { return headroom_.snapshot(); }
+
+    /// Name the timer thread (default "media"; Linux keeps 15 characters, the
+    /// rest is dropped). Copied; applies from the next start(). Call it
+    /// while the timer is stopped.
+    void set_thread_name(std::string_view const name) noexcept
+    {
+        thread_name_ = {};
+        name.copy(thread_name_.data(), thread_name_.size() - 1);
+    }
+
   private:
     using PtpTimePoint = realtime::GptpClock0::time_point;
 
     /// The schedule after a wake at @p actual_wake: the next period, or,
     /// when that is already behind the wake, the first period boundary still
-    /// ahead, the skipped ones counted as missed cycles.
-    auto advance_schedule(PtpTimePoint const actual_wake, PtpTimePoint& next_wake) noexcept -> void
+    /// ahead, the skipped ones counted as missed cycles. Returns how many.
+    auto advance_schedule(PtpTimePoint const actual_wake, PtpTimePoint& next_wake) noexcept -> int64_t
     {
+        int64_t periods_behind = 0;
         next_wake += period();
         if (actual_wake > next_wake) {
-            int64_t const periods_behind = ((actual_wake - next_wake).count() / period_ns_) + 1;
+            periods_behind = ((actual_wake - next_wake).count() / period_ns_) + 1;
             next_wake += periods_behind * period();
             add_missed_cycles(periods_behind);
         }
+        return periods_behind;
     }
 
     [[nodiscard]] auto period() const noexcept -> realtime::Nanoseconds { return realtime::Nanoseconds{period_ns_}; }
@@ -283,15 +310,15 @@ class PtpTimer : public PtpTimerBase
     {
         realtime::Nanoseconds const error = wake.ptp - next_wake;
         stats_.update(error.count());
-        TimerWakeInfo const info{
+        callback_(success(TimerWakeInfo{
             .scheduled_time = next_wake,
             .actual_time = wake.ptp,
             .error = error,
             .wake_count = stats_.count(),
             .actual_raw = wake.raw,
-            .spin_headroom = headroom == NOT_SLEPT ? std::nullopt : std::optional{headroom}};
-        callback_(success(info));
-        advance_schedule(wake.ptp, next_wake);
+            .spin_headroom = headroom == NOT_SLEPT ? std::nullopt : std::optional{headroom}}));
+        int64_t const periods_behind = advance_schedule(wake.ptp, next_wake);
+        stats_.update_duration((realtime::read_monotonic_raw() - wake.raw).count(), periods_behind);
         return error;
     }
 
@@ -321,6 +348,7 @@ class PtpTimer : public PtpTimerBase
     void prepare_timer_thread()
     {
         realtime::prefault_stack(stack_prefault_bytes_);
+        realtime::set_current_thread_name(thread_name_.data());
         if (lock_memory_) {
             lock_thread_memory();
         }
@@ -388,6 +416,9 @@ class PtpTimer : public PtpTimerBase
             // Updates wake stats, invokes the callback, and advances the
             // schedule (catching up if we ran behind). A late wake is recorded
             // in the stats but never stops the timer.
+            if (headroom != NOT_SLEPT) {
+                headroom_.update(headroom.count());
+            }
             (void)process_wake(*wake_result, next_wake, headroom);
         }
     }
@@ -404,7 +435,9 @@ class PtpTimer : public PtpTimerBase
     Callback callback_;
     // Atomics are in PtpTimerBase
     std::thread timer_thread_;
+    std::array<char, 16> thread_name_{'m', 'e', 'd', 'i', 'a'};
     stats::AtomicWakeStats stats_;
+    stats::AtomicTimeStats headroom_;
 };
 
 /// Factory function to create a PtpTimer with type deduction
