@@ -128,6 +128,7 @@ void AvbEntityKit::make_listener_streams(
     auto* const resource = memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource();
     listener_ = nanoavb::make_model_ptr<ListenerStreams>(
         resource, config_.lock_tolerance_ns, host_.components(), last_gptp_ns, audio_sink, listener_specs_.size(), resource);
+    listener_->set_presentation_offset_ns(effective_presentation_offset_ns(config_));
 }
 
 void AvbEntityKit::add_further_interfaces(std::pmr::memory_resource* const memory_resource)
@@ -410,11 +411,24 @@ void AvbEntityKit::apply_profile()
     // answers, connection management, and the SRP rules (apply_srp_profile).
     // A Milan model also has GET_MILAN_INFO to answer, whichever profile it
     // is held to.
+{  // NOLINT(statusbar-block-statements) one setting per difference between the profiles
+    // IDENTIFY honours acquire and lock unless the configuration says otherwise.
+    host_.components().aem_handler.set_identify_bypasses_exclusive_access(config_.identify_bypasses_lock);
+    show_identify_on_led();
     bool const milan = milan_profile();
     host_.components().aem_handler.set_profile(
         milan ? nanoavb::AemCommandHandler::Profile::milan13 : nanoavb::AemCommandHandler::Profile::classic);
     install_milan_info();
     apply_acmp_profile(milan);
+    // Milan v1.3 4.3.3.1: a Talker attribute is declared only while a listener wants the stream. Each AVB
+    // interface adopts its own network's Domain (8.3.5).
+    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
+        auto& msrp = host_.components().msrp(i);
+        msrp.set_adopt_domain(milan);
+        msrp.set_instant_leave(milan);
+        msrp.set_talker_waits_for_listener(milan);
+    }
+    apply_mrp_timers(milan);
     apply_srp_profile(milan);
     apply_acquire_mode();
 }
@@ -628,6 +642,17 @@ void AvbEntityKit::restore_clock_source(SavedClockSource const& saved)
     }
 }
 
+        if (auto const held = msrp_of_stream_id(info.stream_id).talker_hold_after_restart(info, now); !held) {
+            // No Talker Advertise record for it: more streams saved than this entity has (the port keeps
+            // one for each of its own). The stream, handed over with other parameters, is not held back.
+            host_.ctl_log().warning(
+                "msrp: a saved Talker Advertise could not be held (error {}); its stream is not held back", held.error().value());
+        }
+        // Failed: the stream was declared and handed a greater latency (35.2.2.8.6).
+        bool const failed = stream != nullptr && stream->state == nanoavb::TalkerReservationState::Failed;
+        return failed
+            ? logging::lit("held back two LeaveAll periods: its latency grew (IEEE 802.1Q 35.2.2.8.6)")
+            : logging::lit("held back two LeaveAll periods: its parameters are not those of the last run (IEEE 802.1Q 35.2.2.8)");
 void AvbEntityKit::restart_media_clock(uint16_t const domain)
 {
     // IEEE 1722-2016 Clause 4.4.4.3: each stream the domain's media clock times toggles mr.
@@ -1434,6 +1459,15 @@ void AvbEntityKit::follow_domain(uint16_t const avb_interface, DomainInfo const&
                                                                                  : logging::lit("adopted from the wire"));
 }
 
+    host_.components().mvrp(avb_interface).withdraw_vlan(old_vlan, now);
+    host_.register_vlan(avb_interface, new_vlan, now);
+    // Keep the VIDs settled listener streams still use (the inputs' VLANs are interface 0's).
+    for (auto const& [vid, count] :
+         avb_interface == 0 ? std::span{sink_vlans_} : std::span<std::pair<uint16_t, uint16_t> const>{}) {
+        host_.register_vlan(0, vid, now);
+    }
+}
+
 void AvbEntityKit::move_talker_streams_to(uint16_t const avb_interface, DomainInfo const& domain, TimePoint const now)
 {
     // The stream frames take the new VLAN and priority at once; ACMP's
@@ -1461,8 +1495,9 @@ auto AvbEntityKit::current_vlan_id(uint16_t const avb_interface) const noexcept 
     return adopted != 0 ? adopted : config_.vlan_id;
 }
 
-void AvbEntityKit::wire_stream_callbacks()
+auto AvbEntityKit::admitted_talker_streams() const noexcept -> AdmittedStreams
 {
+    return admitted_talker_streams(gate_.told_time());
     wire_srp_callbacks();
     wire_acmp_callbacks();
     wire_aem_stream_callbacks();
@@ -1470,8 +1505,6 @@ void AvbEntityKit::wire_stream_callbacks()
 
 void AvbEntityKit::wire_srp_callbacks()
 {
-    // MSRP reservations for the talker streams. The host declares the SR class
-    // domain before calling these, then advertises/withdraws on the MSRP cycle.
                 }
             });
 }
@@ -3419,9 +3452,21 @@ auto AvbEntityKit::interface_name(uint16_t const avb_interface) const noexcept -
 
 auto AvbEntityKit::start(net::MessageReactor& reactor, TimePoint const now) -> Status
 {
+        host_.register_vlan(i, current_vlan_id(i), now);
+    }
+}
+
+void AvbEntityKit::log_to_control_plane()
+{
+    gate_.set_logger(host_.ctl_log());
+    if (listener_ != nullptr) {
+        listener_->set_logger(host_.ctl_log());
+    }
         if (auto tx = talker_->open_tx(stream_ports_[0], pcap); !tx) {
             stream_tx_error_ = tx.error();
         }
+        // As for the first port: one that did not open was reported by open_stream_port_on(), and
+        // the entity runs with no streams there (i is below the interface count, so in range).
         (void)talker_->open_tx_on(i, stream_port(i));
     }
     choose_tx_kick();
