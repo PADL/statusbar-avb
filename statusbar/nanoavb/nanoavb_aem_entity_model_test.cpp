@@ -1469,6 +1469,12 @@ TEST(entity_name, get_set_round_trip_and_callback_and_read_descriptor)
     EXPECT_EQ(get1.status, AEM_STATUS_SUCCESS);
     EXPECT_EQ(name_from_response(get1.bytes), std::string{"LiveName"});
 
+    // A name that is not well-formed UTF-8 (an ATDECC string is) is refused, the name in force kept.
+    auto const malformed =
+        run_aem_command(cmd_handler, atdecc::AEM_COMMAND_SET_NAME, make_set_name_body(DESCRIPTOR_ENTITY, 0, 0, "Caf\xC3\xA9 \x80"));
+    EXPECT_EQ(malformed.status, AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(std::string{handler.entity_name().as_string_view()}, std::string{"LiveName"});
+
     // READ_DESCRIPTOR of the ENTITY now reflects the updated name too.
     AemEntityModel const model{handler, *storage_result};
     std::array<uint8_t, MAX_AEM_DESCRIPTOR_SIZE> dbuf{};
@@ -2926,6 +2932,7 @@ TEST(stream_lifecycle, start_stop_streaming_latches_and_gates)
     EXPECT_TRUE(storage_result.has_value());
     DescriptorStorageHandler handler{*storage_result};
     AemCommandHandler cmd_handler{handler};
+    cmd_handler.set_profile(AemCommandHandler::Profile::classic);
 
     // Streams default to streaming.
     EXPECT_TRUE(handler.is_streaming(DESCRIPTOR_STREAM_OUTPUT, 0));
@@ -2962,6 +2969,30 @@ TEST(stream_lifecycle, start_stop_streaming_latches_and_gates)
     auto const vetoed = run_aem_command(cmd_handler, atdecc::AEM_COMMAND_START_STREAMING, make_streaming_body(0));
     EXPECT_EQ(vetoed.status, atdecc::AEM_STATUS_NOT_SUPPORTED);
     EXPECT_TRUE(!handler.is_streaming(DESCRIPTOR_STREAM_OUTPUT, 0));  // still stopped
+}
+
+// A SET_SAMPLING_RATE to the rate in force succeeds and has nothing for on_settings_changed to save.
+TEST(stream_lifecycle, a_set_sampling_rate_to_the_rate_in_force_is_not_saved)
+{
+    auto blob = make_blob_with_audio_unit();
+    auto storage_result = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage_result.has_value());
+    DescriptorStorageHandler handler{*storage_result};
+    AemCommandHandler cmd_handler{handler};
+    cmd_handler.set_send_response([](Eui48 const&, std::span<uint8_t const>) { return true; });
+    int saves = 0;
+    cmd_handler.set_on_settings_changed([&saves](uint16_t) { ++saves; });
+    auto const set_rate = [&cmd_handler](uint32_t const rate) {
+        auto const body = make_sampling_rate_body(0, rate);
+        atdecc::AemDu header{};
+        header.init_command(
+            atdecc::AEM_COMMAND_SET_SAMPLING_RATE, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+    set_rate(48000u);  // the authored rate
+    EXPECT_EQ(saves, 0);
+    set_rate(96000u);
+    EXPECT_EQ(saves, 1);
+    set_rate(96000u);
+    EXPECT_EQ(saves, 1);
 }
 
 // Milan v1.3 5.4.2.14, GET_SAMPLING_RATE: for each audio unit, as IEEE 1722.1-2021 7.4.22.

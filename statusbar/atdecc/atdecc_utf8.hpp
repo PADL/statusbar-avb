@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace statusbar::atdecc {
@@ -52,6 +53,27 @@ namespace statusbar::atdecc {
         text.remove_prefix(n);
     }
     return true;
+}
+
+/// The well-formed UTF-8 prefix of @p text: up to its first malformed sequence.
+[[nodiscard]] constexpr auto utf8_prefix(std::string_view const text) noexcept -> std::string_view
+{
+    size_t i = 0;
+    while (i < text.size()) {
+        size_t const n = utf8_sequence_length(text.substr(i));
+        if (n == 0) {
+            break;
+        }
+        i += n;
+    }
+    return text.substr(0, i);
+}
+
+/// The text of an ATDECC string field @p octets (64 octets, NUL padded): up to its first NUL.
+[[nodiscard]] constexpr auto atdecc_string_text(std::span<char const> const octets) noexcept -> std::string_view
+{
+    std::string_view const text{octets.data(), octets.size()};
+    return text.substr(0, text.find('\0'));
 }
 
 }  // namespace statusbar::atdecc

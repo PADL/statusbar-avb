@@ -53,6 +53,13 @@ auto crf_one_timestamp() -> StreamSpec
     return spec;
 }
 
+/// @p spec's TSpec with the clock-drift byte in MaxFrameSize, as Milan v1.2 Table 4.4 had it: the
+/// CBS arithmetic below and docs/SHAPER.md's worked examples use these.
+auto worked_tspec(StreamSpec const& spec) -> TSpec
+{
+    return TSpec{.max_frame_size = static_cast<uint16_t>(milan_srp_max_frame_size(spec.format) + 1), .max_interval_frames = 1};
+}
+
 }  // namespace
 
 // i210 7.2.7.4: queue 0 has the highest priority, queue 3 the lowest; PTP goes on queue 2, just below
@@ -229,6 +236,24 @@ TEST(shaper_mqprio, refuses_bad_priorities)
 
 TEST(shaper_cbs, frame_sizes_and_bandwidth)
 {
+    // The TSpecs the kit advertises (milan_srp_max_frame_size, Milan v1.3 Table 4.4):
+    //   AAF 8 ch INT_24 48 kHz: 24-byte AAF header + 6 samples x 8 ch x 3 B = 18*8 + 24 = 168
+    //   CRF, one timestamp a PDU: 20-byte CRF header + 1 x 8 = 28
+    auto const aaf = AvbEntityKit::talker_tspec(aaf_8ch_48k_int24(), true);
+    auto const crf = AvbEntityKit::talker_tspec(crf_one_timestamp(), true);
+    EXPECT_EQ(aaf.max_frame_size, uint16_t{168});
+    EXPECT_EQ(aaf.max_interval_frames, uint16_t{1});
+    EXPECT_EQ(crf.max_frame_size, uint16_t{28});
+    EXPECT_EQ(aaf.clock_drift_bytes, MILAN_TSPEC_SPARE_BYTES);
+    // On the wire (Table 4.4 notes): max(MFS + 22, 68) + 1 + 20
+    //   AAF: 168 + 22 = 190 (>= 68), + 1 + 20 = 211
+    //   CRF: 28 + 22 = 50 -> 68, + 1 + 20 = 89
+    EXPECT_EQ(wire_frame_size(168, 1), uint32_t{211});
+    EXPECT_EQ(wire_frame_size(28, 1), uint32_t{89});
+    // Class A: 8000 frames/s. AAF 211 x 8 x 8000 / 1000 = 13504 kbit/s
+    // (Table 4.4: 1152*8 + 4288); CRF 89 x 8 x 8000 / 1000 = 5696 (Table 4.4).
+    EXPECT_EQ(stream_bandwidth_kbps(aaf, CLASS_A_INTERVALS_PER_SEC), uint32_t{13504});
+    EXPECT_EQ(stream_bandwidth_kbps(crf, CLASS_A_INTERVALS_PER_SEC), uint32_t{5696});
     // Class B: 4000 frames/s: 211 x 8 x 4000 / 1000 = 6752 kbit/s
     EXPECT_EQ(stream_bandwidth_kbps(aaf, CLASS_B_INTERVALS_PER_SEC), uint32_t{6752});
     // MFS 100 -> 142 octets; 3 frames per 250 us: 142 x 8 x 3 x 4000 / 1000 = 13632.
@@ -238,6 +263,7 @@ TEST(shaper_cbs, frame_sizes_and_bandwidth)
     EXPECT_EQ(stream_bandwidth_kbps(TSpec{.max_frame_size = 100, .max_interval_frames = 1}, 1), uint32_t{2});
 }
 
+// Milan v1.3 Section 4.3.3.2, Table 4.4, every row: MaxFrameSize and the
 // class A bandwidth the CBS is configured with, for 1 to 32 channels.
 TEST(shaper_cbs, milan_table_4_4)
 {
@@ -328,6 +354,11 @@ TEST(shaper_cbs, class_a_at_the_kits_stream_bound)
 {
     auto aaf = aaf_8ch_48k_int24();
     aaf.format.channels = 32;
+    EXPECT_EQ(worked_tspec(aaf).max_frame_size, uint16_t{601});
+    EXPECT_EQ(stream_bandwidth_kbps(worked_tspec(aaf), CLASS_A_INTERVALS_PER_SEC), uint32_t{41152});
+    std::vector<TSpec> streams(MAX_ENTITY_AUDIO_STREAMS, worked_tspec(aaf));
+    streams.insert(streams.end(), MAX_ENTITY_CRF_STREAMS, worked_tspec(crf_one_timestamp()));
+    EXPECT_EQ(streams.size(), MAX_ENTITY_AUDIO_STREAMS + MAX_ENTITY_CRF_STREAMS);
     auto const a = class_a_cbs(streams, 1'000'000, 1500);
     EXPECT_EQ(a.idleslope_kbps, int32_t{680960});
     EXPECT_EQ(a.sendslope_kbps, int32_t{-319040});
@@ -336,6 +367,8 @@ TEST(shaper_cbs, class_a_at_the_kits_stream_bound)
     EXPECT_TRUE(a.idleslope_kbps < 750'000);
 
     aaf.format.aaf_format = avtp::AafFormat::int_32bit;
+    std::vector<TSpec> wide(MAX_ENTITY_AUDIO_STREAMS, worked_tspec(aaf));
+    wide.insert(wide.end(), MAX_ENTITY_CRF_STREAMS, worked_tspec(crf_one_timestamp()));
 }
 
 // The placeholder at half the 75% SR budget, 1 Gbit/s, MTU 1500 (wire frame 1542): idleSlope
@@ -381,6 +414,7 @@ TEST(shaper_cbs, placeholders)
     auto aaf = aaf_8ch_48k_int24();
     aaf.format.channels = 32;
     aaf.format.aaf_format = avtp::AafFormat::int_32bit;
+    std::vector<TSpec> wide(MAX_ENTITY_AUDIO_STREAMS, worked_tspec(aaf));
     EXPECT_EQ(cbs_targets(wide, {}, 1'000'000, 1500).class_b.idleslope_kbps, int32_t{10'000});
 }
 
@@ -390,6 +424,7 @@ TEST(shaper_cbs, one_int32_talker_as_captured_on_an_i210)
 {
     auto aaf = aaf_8ch_48k_int24();
     aaf.format.aaf_format = avtp::AafFormat::int_32bit;
+    std::array<TSpec, 1> const streams{worked_tspec(aaf)};
     EXPECT_EQ(streams[0].max_frame_size, uint16_t{217});
     auto const targets = cbs_targets(streams, {}, 1'000'000, 1500);
     EXPECT_EQ(targets.class_a.idleslope_kbps, int32_t{16576});
