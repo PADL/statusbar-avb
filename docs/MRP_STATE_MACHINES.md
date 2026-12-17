@@ -248,6 +248,20 @@ return `TsnError::AttributeTableFull`; peer-observed attributes that
 would exceed capacity are silently dropped (the peer's next periodic
 cycle retransmits them if room later becomes available).
 
+A bridge declares every stream of its network to an end station, so on a
+large network those registrations would fill the two Talker tables. Two
+groups of records are kept from them:
+
+- `set_own_talker_advertise_records(count)`: Talker Advertise records for
+  the streams this port will declare itself.
+- `set_followed_talker_records(count)` and `follow_talker(StreamId)`: a
+  Talker Advertise and a Talker Failed record for each stream this port
+  listens to. `MsrpHandler` follows a stream from the attach of an input
+  on, before the talker is there and before any Listener is declared: the
+  declaration waits for the talker's attribute, so that attribute must have
+  a record. The entity kit states the number of talker streams and of
+  inputs on each interface before the link comes up.
+
 The outgoing PDU is built into a single fixed-size
 `MutableBufferWithStorage<MAX_PDU_BYTES>` member owned by the
 participant and reused on every TX pass — no per-call allocation for

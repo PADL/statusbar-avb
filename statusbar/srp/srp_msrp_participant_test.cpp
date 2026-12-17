@@ -825,6 +825,48 @@ TEST(msrp_participant, interesting_stream_id_pruning)
     EXPECT_EQ(b.talker_advertise_count(), 1u);
 }
 
+// The streams this port listens to: two have a record kept, whatever the
+// peer's other streams do. A stream named twice counts once, one let go no
+// longer has a record kept, and the list holds max_listeners streams.
+TEST(msrp_participant, records_are_kept_for_followed_talkers)
+{
+    MsrpParticipant a{test_msrp_config(), 0x1111};
+    MsrpParticipant b{test_msrp_config(), 0x2222};
+    Fabric fab{};
+    a.set_send_pdu(fab.make_a_sender());
+    TestClock clock{};
+    a.start(clock.now);
+    b.start(clock.now);
+    b.set_followed_talker_records(1);
+    EXPECT_EQ(b.followed_talker_records(), 1U);
+    for (uint16_t const uid : {uint16_t{0x100}, uint16_t{0x101}, uint16_t{0x102}, uint16_t{0x100}}) {
+        EXPECT_TRUE(is_success(b.follow_talker(make_stream_id(uid))));
+    }
+    b.unfollow_talker(make_stream_id(0x102));
+    b.unfollow_talker(make_stream_id(0x102));
+    EXPECT_TRUE(b.follows_talker(make_stream_id(0x100)) && b.follows_talker(make_stream_id(0x101)));
+    EXPECT_FALSE(b.follows_talker(make_stream_id(0x102)));
+
+    for (uint16_t uid = 0; uid < 8; ++uid) {
+        EXPECT_TRUE(is_success(a.declare_talker_advertise(make_talker_adv(uid), clock.now)));
+    }
+    auto const t1 = clock.advance(std::chrono::milliseconds(250));
+    a.tick(t1);
+    fab.deliver_a_to_b(b, t1);
+    EXPECT_EQ(b.talker_advertise_count(), 6U);
+}
+
+TEST(msrp_participant, follow_talker_capacity)
+{
+    MsrpParticipant p{test_msrp_config(), 0x3333};
+    for (uint16_t uid = 0; uid < DefaultMsrpLimits::max_listeners; ++uid) {
+        EXPECT_TRUE(is_success(p.follow_talker(make_stream_id(uid))));
+    }
+    EXPECT_TRUE(is_failure(p.follow_talker(make_stream_id(0x1000))));
+    EXPECT_FALSE(p.follows_talker(make_stream_id(0x1000)));
+    EXPECT_TRUE(is_success(p.follow_talker(make_stream_id(0))));
+}
+
 TEST(msrp_participant, unsubscribe_stops_notifications)
 {
     MsrpParticipant p{test_msrp_config(), 0x3333};

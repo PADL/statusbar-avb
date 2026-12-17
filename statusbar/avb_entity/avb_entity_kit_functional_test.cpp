@@ -7323,6 +7323,9 @@ TEST(avb_entity_kit_two_interfaces, each_interface_keeps_a_talker_record_for_eac
         auto const kept_1 = components.msrp(1).talker_records_kept();
         EXPECT_EQ(kept_1, size_t{1});
         EXPECT_EQ(kept_0 + kept_1, kit.talker_specs().size());
+        // And for the talker of each of its inputs.
+        auto const inputs = components.msrp(0).input_records_kept() + components.msrp(1).input_records_kept();
+        EXPECT_EQ(inputs, kit->listener_specs().size());
         // And each interface's MVRP keeps a record for the VLAN of the entity's Domain.
         EXPECT_EQ(components.mvrp(0).vlan_records_kept(), size_t{1});
         EXPECT_EQ(components.mvrp(1).vlan_records_kept(), size_t{1});

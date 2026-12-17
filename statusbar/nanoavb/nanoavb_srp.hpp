@@ -730,6 +730,17 @@ class MsrpHandler
     void keep_talker_records(size_t const streams) noexcept { participant_.set_own_talker_advertise_records(streams); }
     [[nodiscard]] auto talker_records_kept() const noexcept -> size_t { return participant_.own_talker_advertise_records(); }
 
+    /// Keep a Talker Advertise and a Talker Failed record of the
+    /// participant's for each of the @p inputs stream inputs this port has.
+    /// An input attached before its talker is there declares nothing until
+    /// the talker's attribute is registered, and on a network with as many
+    /// streams as the table has records there would be no record for that
+    /// attribute: the input would wait for a talker that is there. Told
+    /// before the link comes up, as keep_talker_records() is. A stream an
+    /// input attaches to is kept for from the attach on without it.
+    void keep_input_records(size_t const inputs) noexcept { participant_.set_followed_talker_records(inputs); }
+    [[nodiscard]] auto input_records_kept() const noexcept -> size_t { return participant_.followed_talker_records(); }
+
     /// A PROBE_TX_COMMAND (IEEE 1722.1's CONNECT_TX_COMMAND) for talker
     /// stream @p stream_id arrived at @p now. Remembered for
     /// TALKER_PROBE_VALIDITY whether or not the stream has been handed to
@@ -939,6 +950,7 @@ class MsrpHandler
         }
         // Idle, and following nothing: the next attach says what it follows.
         listener_streams_[idx] = ListenerStreamSrpInfo{.stream_id = stream_id};
+        participant_.unfollow_talker(stream_id);
         participant_.withdraw_listener(stream_id, now);
     }
 
@@ -1477,6 +1489,7 @@ class MsrpHandler
             if (stream.state != ListenerReservationState::Idle) {
                 stream.state = ListenerReservationState::Idle;
                 stream.attached = 0;
+                participant_.unfollow_talker(stream.stream_id);
                 participant_.withdraw_listener(stream.stream_id, now);
             }
         }
@@ -1507,8 +1520,17 @@ class MsrpHandler
         }
         auto& record = listener_streams_[idx];
         record.state = state;
-        ++record.attached;
+        count_attached_input(record);
         return idx;
+    }
+
+    /// One more input on @p record: the participant keeps a record for the
+    /// talker's attribute from the first on (MsrpParticipantT::follow_talker).
+    void count_attached_input(ListenerStreamSrpInfo& record)
+    {
+        ++record.attached;
+        // Refused only past the participant's max_listeners: attached all the same, with no record kept.
+        (void)participant_.follow_talker(record.stream_id);
     }
 
     /// One more input attached to @p stream_id and the stream declared in

@@ -146,7 +146,7 @@ void AvbEntityKit::route_streams_by_interface()
     for (auto const& spec : listener_specs_) {
         components.set_listener_stream_interface(spec.index, spec.avb_interface_index < count ? spec.avb_interface_index : 0);
     }
-    keep_talker_records();
+    keep_stream_records();
     keep_vlan_records();
 }
 
@@ -160,15 +160,20 @@ void AvbEntityKit::keep_vlan_records()
     }
 }
 
-void AvbEntityKit::keep_talker_records()
+void AvbEntityKit::keep_stream_records()
 {
-    // Each interface's MSRP keeps a Talker Advertise record for every talker stream it will be handed:
-    // the streams the network declares arrive from link-up on, before the hand-over, and would
-    // otherwise take them all on a network with as many streams as the table has records.
+    // Each interface's MSRP keeps a Talker Advertise record for every talker stream it will be handed,
+    // and records for the talker of every input: the streams the network declares arrive from link-up
+    // on, before the hand-over and before an input is bound, and would otherwise take them all on a
+    // network with as many streams as the table has records.
     auto& components = host_.components();
     for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
-        auto const on_i = [&components, i](StreamSpec const& spec) { return components.talker_stream_interface(spec.index) == i; };
-        components.msrp(i).keep_talker_records(static_cast<size_t>(std::ranges::count_if(talker_specs_, on_i)));
+        auto const talks = [&components, i](StreamSpec const& spec) { return components.talker_stream_interface(spec.index) == i; };
+        auto const hears = [&components, i](StreamSpec const& spec) {
+            return components.listener_stream_interface(spec.index) == i;
+        };
+        components.msrp(i).keep_talker_records(static_cast<size_t>(std::ranges::count_if(talker_specs_, talks)));
+        components.msrp(i).keep_input_records(static_cast<size_t>(std::ranges::count_if(listener_specs_, hears)));
     }
 }
 

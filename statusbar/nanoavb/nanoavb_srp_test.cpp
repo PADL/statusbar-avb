@@ -2512,6 +2512,130 @@ TEST(nanoavb_srp_msrp, a_record_kept_is_not_kept_twice_once_the_stream_is_declar
     }
 }
 
+namespace {
+
+/// A network with more streams than a port's tables hold: two participants,
+/// since one could not declare them all, each heard by the input's port.
+struct FullNetwork
+{
+    ListenerLink link{};
+    std::vector<std::vector<uint8_t>> out{};
+    statusbar::srp::msrp::MsrpParticipant more{statusbar::srp::msrp::MsrpConfig{}, 0x7a12};
+
+    FullNetwork()
+    {
+        more.set_send_pdu([this](std::span<uint8_t const> p) {
+            out.emplace_back(p.begin(), p.end());
+            return true;
+        });
+        more.start(link.now);
+    }
+
+    void run(int const rounds)
+    {
+        for (int i = 0; i < rounds; ++i) {
+            link.run(1);
+            more.tick(link.now);
+            for (auto const& p : std::exchange(out, {})) {
+                link.listener.receive_packet(p, link.now);
+            }
+        }
+    }
+
+    /// Other streams advertised, as many as the port's table has records.
+    void advertise_others()
+    {
+        for (uint16_t n = 0; n < TALKER_RECORDS; ++n) {
+            EXPECT_TRUE(more.declare_talker_advertise(other_advertise(n), link.now).has_value());
+        }
+        run(8);
+    }
+
+    /// Other streams that failed, as many as the port's table has records.
+    void fail_others()
+    {
+        for (uint16_t n = 0; n < FAILED_RECORDS; ++n) {
+            statusbar::srp::msrp::TalkerFailedFirstValue fv{};
+            fv.advertise = other_advertise(n);
+            fv.set_failure_code(statusbar::srp::msrp::FailureCode::InsufficientBandwidth);
+            EXPECT_TRUE(more.declare_talker_failed(fv, link.now).has_value());
+        }
+        run(8);
+    }
+
+    static constexpr auto FAILED_RECORDS = static_cast<uint16_t>(statusbar::srp::msrp::MsrpConfig{}.max_talker_failed);
+};
+
+}  // namespace
+
+// An input bound before its talker is there declares nothing until the
+// talker's attribute is registered (listener_attach). The port keeps a
+// record for that attribute from the attach on: on a network that fills the
+// table meanwhile the input is Ready as soon as the talker advertises.
+TEST(nanoavb_srp_msrp, an_input_attached_before_its_talker_is_ready_on_a_network_that_fills_the_table)
+{
+    FullNetwork net{};
+    EXPECT_TRUE(net.link.listener.listener_attach(net.link.sid, net.link.now).has_value());
+    net.advertise_others();
+    EXPECT_EQ(net.link.state(), ListenerReservationState::Waiting);
+
+    EXPECT_TRUE(net.link.talker.declare_talker_advertise(net.link.advertise(), net.link.now).has_value());
+    net.run(8);
+    EXPECT_EQ(net.link.state(), ListenerReservationState::Ready);
+    EXPECT_TRUE(net.link.talker.listener_registered(net.link.sid));
+}
+
+// A Talker Failed has a table of its own, which other streams that failed
+// fill in the same way. The input then declares Asking Failed.
+TEST(nanoavb_srp_msrp, an_input_attached_before_its_talker_hears_of_its_failure_on_a_network_of_failed_streams)
+{
+    FullNetwork net{};
+    EXPECT_TRUE(net.link.listener.listener_attach(net.link.sid, net.link.now).has_value());
+    net.fail_others();
+
+    EXPECT_TRUE(net.link.talker.declare_talker_failed(net.link.failed(), net.link.now).has_value());
+    net.run(8);
+    EXPECT_EQ(net.link.state(), ListenerReservationState::AskingFailed);
+}
+
+// An input bound later, when the network has filled the table, finds a
+// record only if the port was told how many inputs it has (as an entity's
+// is). The talker's next declaration is then registered.
+TEST(nanoavb_srp_msrp, records_kept_for_the_inputs_outlast_a_network_that_fills_the_table)
+{
+    for (size_t const inputs : {size_t{0}, size_t{1}}) {
+        FullNetwork net{};
+        net.link.listener.keep_input_records(inputs);
+        EXPECT_EQ(net.link.listener.input_records_kept(), inputs);
+        net.advertise_others();
+        EXPECT_TRUE(net.link.listener.listener_attach(net.link.sid, net.link.now).has_value());
+
+        EXPECT_TRUE(net.link.talker.declare_talker_advertise(net.link.advertise(), net.link.now).has_value());
+        net.run(8);
+        auto const expected = inputs == 0 ? ListenerReservationState::Waiting : ListenerReservationState::Ready;
+        EXPECT_EQ(net.link.state(), expected);
+    }
+}
+
+// The record goes with the input: when it lets go, or the run ends, another
+// stream may have it.
+TEST(nanoavb_srp_msrp, a_record_kept_for_an_input_is_given_up_when_the_input_lets_go)
+{
+    for (bool const run_ends : {false, true}) {
+        FullNetwork net{};
+        EXPECT_TRUE(net.link.listener.listener_attach(net.link.sid, net.link.now).has_value());
+        if (run_ends) {
+            net.link.listener.withdraw_all(net.link.now);
+        } else {
+            net.link.listener.listener_withdraw(net.link.sid, net.link.now);
+        }
+        net.advertise_others();
+        EXPECT_EQ(
+            net.link.listener.listener_state_wanted(other_stream(static_cast<uint16_t>(TALKER_RECORDS - 1))),
+            ListenerReservationState::Ready);
+    }
+}
+
 // The Listener records are shared in the same way. An input whose Listener
 // declaration the participant refuses is attached all the same and waits:
 // the call is taken, the stream reads Waiting with the input counted, and

@@ -577,6 +577,35 @@ class MsrpParticipantT
 
     [[nodiscard]] auto own_talker_advertise_records() const noexcept -> size_t { return own_talker_advertise_records_; }
 
+    // -------------------- Records kept for the streams this port listens to --------------------
+
+    /// Keep a Talker Advertise and a Talker Failed record for each of
+    /// @p count streams this port will listen to (follow_talker), whichever
+    /// they turn out to be. The peer's other streams are given a record only
+    /// while that leaves these free, less those the followed streams already
+    /// have; a stream that gets none is dropped as when the table is full.
+    /// Told before the link comes up, since a record taken is not taken
+    /// back. Streams followed beyond @p count are kept for as well, from
+    /// then on. Zero, the default, keeps nothing in advance.
+    void set_followed_talker_records(size_t const count) noexcept { followed_talker_records_ = count; }
+
+    [[nodiscard]] auto followed_talker_records() const noexcept -> size_t { return followed_talker_records_; }
+
+    /// An application of this port listens to @p id: the peer's Talker
+    /// attribute for it may take a record kept for followed streams. Needed
+    /// before the talker is there and before any Listener is declared, since
+    /// the declaration waits for the registration. Again for a stream
+    /// already followed changes nothing. Fails when Limits::max_listeners
+    /// streams are followed: this one then shares the records with the rest
+    /// of the network.
+    [[nodiscard]] auto follow_talker(tsn::StreamId const& id) -> Status;
+
+    /// No application listens to @p id any more. A record it has stays until
+    /// the peer withdraws the attribute, as any other stream's does.
+    void unfollow_talker(tsn::StreamId const& id);
+
+    [[nodiscard]] auto follows_talker(tsn::StreamId const& id) const noexcept -> bool;
+
     // -------------------- Interesting Stream ID pruning --------------------
 
     /// Enable or disable the optional Interesting Stream ID pruning
@@ -696,6 +725,10 @@ class MsrpParticipantT
     bool pruning_enabled_{false};
     // Talker Advertise records kept for the port's own declarations (set_own_talker_advertise_records).
     size_t own_talker_advertise_records_{0};
+    // Records of each Talker type kept for followed streams (set_followed_talker_records), and those
+    // streams, sorted (follow_talker).
+    size_t followed_talker_records_{0};
+    statusbar::sg14::inplace_vector<uint64_t, Limits::max_listeners> followed_talkers_;
     // Sticky-Listener workaround (see set_redeclare_registered_listeners). When
     // true, registered Listener attributes are re-declared like our own.
     bool redeclare_registered_listeners_{false};
@@ -1131,12 +1164,22 @@ class MsrpParticipantT
     auto find_or_create_talker_advertise(tsn::StreamId const& id) -> AttributeRecord<TalkerAdvertiseFirstValue>*;
     /// The same for a Talker Advertise registered from the peer: nullptr
     /// also when a new record would take one of those kept for the port's
-    /// own declarations (set_own_talker_advertise_records).
+    /// own declarations (set_own_talker_advertise_records) or for a stream
+    /// this port listens to (set_followed_talker_records) and @p id is none.
     auto find_or_create_registered_talker_advertise(tsn::StreamId const& id) -> AttributeRecord<TalkerAdvertiseFirstValue>*;
     /// How many records the Talker Advertise table may hold once a record
-    /// new to it is the peer's: all of them, less those kept for the port's
-    /// own declarations that have no record yet.
-    [[nodiscard]] auto talker_advertise_records_for_peer() const noexcept -> size_t;
+    /// new to it is the peer's, for stream @p id: all of them, less those
+    /// kept for the port's own declarations that have no record yet, and
+    /// less those kept for followed streams unless @p id is one.
+    [[nodiscard]] auto talker_advertise_records_for_peer(tsn::StreamId const& id) const noexcept -> size_t;
+    /// How many records of @p table are kept for followed streams that have
+    /// none in it, when stream @p id asks for one: none of them when it is
+    /// followed itself. @p stream_of reads the StreamID of a record.
+    template <class Table, class StreamOf>
+    [[nodiscard]] auto records_kept_from(tsn::StreamId const& id, Table const& table, StreamOf stream_of) const noexcept -> size_t;
+    /// A Talker Failed registered from the peer: nullptr also when a new
+    /// record would take one kept for a stream this port listens to.
+    auto find_or_create_registered_talker_failed(tsn::StreamId const& id) -> AttributeRecord<TalkerFailedFirstValue>*;
     auto find_or_create_talker_failed(tsn::StreamId const& id) -> AttributeRecord<TalkerFailedFirstValue>*;
     auto find_or_create_listener(tsn::StreamId const& id) -> ListenerRecord*;
     auto find_or_create_domain(uint8_t sr_class_id) -> AttributeRecord<DomainFirstValue>*;

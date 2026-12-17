@@ -263,6 +263,38 @@ void MsrpParticipantT<Limits>::unsubscribe(SubscriptionId id)
 }
 
 // ============================================================
+// Streams this port listens to (sorted vector, binary searched)
+// ============================================================
+
+template <class Limits>
+auto MsrpParticipantT<Limits>::follow_talker(tsn::StreamId const& id) -> Status
+{
+    if (follows_talker(id)) {
+        return success();
+    }
+    if (followed_talkers_.size() == followed_talkers_.capacity()) {
+        return failure(make_error_code(tsn::TsnError::attribute_table_full));
+    }
+    auto const key = id.to_uint64();
+    followed_talkers_.insert(std::ranges::lower_bound(followed_talkers_, key), key);
+    return success();
+}
+
+template <class Limits>
+void MsrpParticipantT<Limits>::unfollow_talker(tsn::StreamId const& id)
+{
+    if (follows_talker(id)) {
+        followed_talkers_.erase(std::ranges::lower_bound(followed_talkers_, id.to_uint64()));
+    }
+}
+
+template <class Limits>
+auto MsrpParticipantT<Limits>::follows_talker(tsn::StreamId const& id) const noexcept -> bool
+{
+    return std::ranges::binary_search(followed_talkers_, id.to_uint64());
+}
+
+// ============================================================
 // Interesting Stream ID pruning (sorted vector, binary searched)
 // ============================================================
 
@@ -450,7 +482,7 @@ auto MsrpParticipantT<Limits>::find_or_create_registered_talker_advertise(tsn::S
 {
     return find_or_create(
         talker_adv_,
-        talker_advertise_records_for_peer(),
+        talker_advertise_records_for_peer(id),
         id,
         [](auto const& r) { return r.first_value.stream_id; },
         [](auto& r, auto const& k) { r.first_value.stream_id = k; });
@@ -459,14 +491,42 @@ auto MsrpParticipantT<Limits>::find_or_create_registered_talker_advertise(tsn::S
 /// A record is the port's own while the port declares its value, or holds
 /// the StreamID for a value that waits or has left (35.2.2.8).
 template <class Limits>
-auto MsrpParticipantT<Limits>::talker_advertise_records_for_peer() const noexcept -> size_t
+auto MsrpParticipantT<Limits>::talker_advertise_records_for_peer(tsn::StreamId const& id) const noexcept -> size_t
 {
     auto const own = [](auto const& rec) {
         return is_actively_declared(rec) || rec.pending_first_value.has_value() || rec.pending_not_before.has_value();
     };
     auto const present = static_cast<size_t>(std::count_if(talker_adv_.begin(), talker_adv_.end(), own));
-    size_t const kept = own_talker_advertise_records_ - std::min(own_talker_advertise_records_, present);
+    size_t const kept = own_talker_advertise_records_ - std::min(own_talker_advertise_records_, present) +
+        records_kept_from(id, talker_adv_, [](auto const& rec) { return rec.first_value.stream_id; });
     return config_.max_talker_advertise - std::min(config_.max_talker_advertise, kept);
+}
+
+template <class Limits>
+template <class Table, class StreamOf>
+auto MsrpParticipantT<Limits>::records_kept_from(tsn::StreamId const& id, Table const& table, StreamOf stream_of) const noexcept
+    -> size_t
+{
+    size_t const kept = std::max(followed_talker_records_, followed_talkers_.size());
+    if (kept == 0 || follows_talker(id)) {
+        return 0;
+    }
+    auto const followed = [this, stream_of](auto const& rec) { return follows_talker(stream_of(rec)); };
+    return kept - std::min(kept, static_cast<size_t>(std::count_if(table.begin(), table.end(), followed)));
+}
+
+template <class Limits>
+auto MsrpParticipantT<Limits>::find_or_create_registered_talker_failed(tsn::StreamId const& id)
+    -> AttributeRecord<TalkerFailedFirstValue>*
+{
+    auto const stream_of = [](auto const& rec) { return rec.first_value.advertise.stream_id; };
+    size_t const kept = records_kept_from(id, talker_failed_, stream_of);
+    return find_or_create(
+        talker_failed_,
+        config_.max_talker_failed - std::min(config_.max_talker_failed, kept),
+        id,
+        stream_of,
+        [](auto& r, auto const& k) { r.first_value.advertise.stream_id = k; });
 }
 
 template <class Limits>
@@ -1506,7 +1566,7 @@ void MsrpParticipantT<Limits>::handle_talker_failed_rx(
         [this, registrar_event](TalkerFailedFirstValue const& fv) {
             supersede_talker_registration(
                 talker_adv_, fv.advertise.stream_id, registrar_event, [](auto const& rec) { return rec.first_value.stream_id; });
-            return find_or_create_talker_failed(fv.advertise.stream_id);
+            return find_or_create_registered_talker_failed(fv.advertise.stream_id);
         },
         [this](TalkerFailedFirstValue const& fv) { notify_talker_failed(fv, Operation::Register); },
         [this](TalkerFailedFirstValue const& fv) { defer_talker_leave(fv.advertise.stream_id); });

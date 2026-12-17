@@ -603,8 +603,9 @@ class AvbEntityKit
     void add_further_interfaces(std::pmr::memory_resource* memory_resource);
     void route_streams_by_interface();
     /// Each interface's MSRP keeps a Talker Advertise record for every talker stream routed to it
-    /// (MsrpHandler::keep_talker_records). route_streams_by_interface() calls it.
-    void keep_talker_records();
+    /// (MsrpHandler::keep_talker_records), and a Talker Advertise and a Talker Failed record for every
+    /// stream input (keep_input_records). route_streams_by_interface() calls it.
+    void keep_stream_records();
     /// Each interface's MVRP keeps a VLAN record for the VLAN of the entity's SR class Domain
     /// (MvrpHandler::keep_vlan_records). route_streams_by_interface() calls it.
     void keep_vlan_records();
