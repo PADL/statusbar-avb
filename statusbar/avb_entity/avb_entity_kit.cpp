@@ -389,6 +389,8 @@ void AvbEntityKit::configure_milan()
 {
     // Advertised, so reported from the start: no signal until the application says otherwise.
     for (auto const& spec : reports_signal_presence() ? std::span{talker_specs_} : std::span<StreamSpec const>{}) {
+        // A talker spec's index is below MAX_ENTITY_STREAMS, and an index past it is all this refuses.
+        (void)talker_->set_signal_presence(spec.index, 0);
     // can enumerate the model; "2021" emits the full 2021 forms. Nothing said:
     // the profile's (effective_atdecc_version).
     host_.components().aem_handler.set_legacy_2016(effective_atdecc_version(config_) != "2021");
@@ -537,10 +539,9 @@ void AvbEntityKit::install_storage_hooks()
     storage_handler_.set_on_control_changed([this](uint16_t control_index, std::span<uint8_t const> value) -> uint8_t {
         return control_changed(control_index, value);
     });
-    storage_handler_.set_on_streaming_changed(
-        [this](uint16_t type, uint16_t index, bool streaming) -> uint8_t { return on_streaming_changed(type, index, streaming); });
-    storage_handler_.set_on_stream_format_changed([this](uint16_t type, uint16_t index, uint64_t format) -> uint8_t {
-        return on_stream_format_changed(type, index, format);
+    // A controller's STOP_STREAMING gates the talker slot and START reopens it. It shows in GET_STREAM_INFO
+    // as STREAMING_WAIT (IEEE 1722.1-2021 Table 7-145), notified unsolicited to every subscribed controller
+    // (Clause 7.5.2) beside the command's own echo.
     });
     // Under Milan the started/stopped state of an input is its sink's
     // (a bind's STREAMING_WAIT, START_STREAMING, STOP_STREAMING), and a bind
@@ -1576,7 +1577,6 @@ void AvbEntityKit::on_admission_timer(RawTimePoint const now)
                 listener_entity_id.to_uint64(),
                 listener_unique_id);
         });
-    wire_listener_connections(host_.components().acmp_listener);
 }
 
 void AvbEntityKit::wire_aem_stream_callbacks()
@@ -1588,20 +1588,8 @@ void AvbEntityKit::wire_aem_stream_callbacks()
     host_.components().aem_handler.set_get_counters(
         [this](uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
             if (descriptor_type == DESCRIPTOR_STREAM_OUTPUT) {
-                // Milan v1.3 Table 5.14 by observation interval; IEEE 1722.1's running counts otherwise.
-                return milan_profile() && descriptor_index < output_counters_.size()
-                    ? fill_interval_talker_stream_counters(
-                          *talker_,
-                          descriptor_index,
-                          output_counters_[descriptor_index],
-                          output_channels(descriptor_index),
-                          valid,
-                          counters)
-                    : fill_talker_stream_counters(*talker_, descriptor_index, valid, counters);
             }
             if (descriptor_type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
-                // Milan v1.3 Table 5.13 by observation interval; IEEE 1722.1's running counts otherwise.
-                return milan_profile() ? listener_->fill_interval_stream_input_counters(descriptor_index, valid, counters)
                                        : listener_->fill_stream_input_counters(descriptor_index, valid, counters);
             }
             // Milan v1.3 5.4.2.25: "for each AVB Interface, Clock Domain, Stream Input and Stream Output".
@@ -2841,8 +2829,15 @@ void AvbEntityKit::wire_stream_callbacks()
         [this](uint16_t const idx, uint32_t const offset_ns) -> uint8_t { return change_presentation_offset(idx, offset_ns); });
 }
 
+    host_.components().acmp_listener.set_connection_callbacks(
+        [this](uint16_t stream_index, ieee::Eui64 const& stream_id, ieee::Eui48 dest_mac, TimePoint now) {
+            listener_->on_listener_connected(stream_index, stream_id, dest_mac, now);
+        },
+        [this](uint16_t stream_index, TimePoint now) {
             if (stream_index < input_vid_.size()) {
                 leave_sink_vlan(std::exchange(input_vid_[stream_index], uint16_t{0}), now);
+            }
+            listener_->on_listener_disconnected(stream_index, now, milan_input_loss(stream_index));
     notify_input_info(index);
 }
 
@@ -2851,6 +2846,7 @@ void AvbEntityKit::notify_input_info(uint16_t const index)
     if (index < input_info_told_.size() && input_info_told_[index].has_value()) {
         input_info_told_[index] = told_input_info(index);
     }
+    (void)host_.components().aem_handler.notify_stream_info_changed(DESCRIPTOR_STREAM_INPUT, index);
 auto AvbEntityKit::told_input_info(uint16_t const index) -> std::optional<atdecc::aem::AemStreamInfoPayload>
 {
     return told_stream_info(DESCRIPTOR_STREAM_INPUT, index);
@@ -2980,6 +2976,48 @@ auto AvbEntityKit::apply_pair_presentation_offset(uint16_t const idx, uint32_t c
 }
 
 {
+}
+
+void AvbEntityKit::join_sink_vlan(uint16_t const vid, TimePoint const now)
+{
+    if (vid == 0 || vid > 4094) {
+        return;
+    }
+#if defined(__linux__)
+    vlan_filters_.hold(vid);  // one hold per input, beside the Class A VID's own
+#endif
+    for (auto& [joined, count] : sink_vlans_) {
+        if (joined == vid) {
+            ++count;
+            return;
+        }
+    }
+    (void)sink_vlans_.try_push_back({vid, uint16_t{1}});
+    // The Class A VID in use is the host's (always joined).
+    if (vid != host_.components().msrp_handler.domain().sr_class_vid) {
+        host_.register_vlan(0, vid, now);
+    }
+}
+
+void AvbEntityKit::leave_sink_vlan(uint16_t const vid, TimePoint const now)
+{
+    for (auto* it = sink_vlans_.begin(); it != sink_vlans_.end(); ++it) {
+        if (it->first != vid) {
+            continue;
+        }
+#if defined(__linux__)
+        vlan_filters_.drop(vid);
+#endif
+        if (--it->second == 0) {
+            sink_vlans_.erase(it);
+            if (vid != host_.components().msrp_handler.domain().sr_class_vid) {
+                host_.components().mvrp_handler.withdraw_vlan(vid, now);
+            }
+        }
+        return;
+    }
+}
+
 auto AvbEntityKit::setup_maap_addresses(net::MessageReactor& reactor, TimePoint const now) -> Status
 {
     for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
