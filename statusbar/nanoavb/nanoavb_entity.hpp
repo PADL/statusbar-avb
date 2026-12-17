@@ -158,6 +158,33 @@ using SetPresentationOffsetFn = statusbar::sg14::inplace_function<uint8_t(uint16
 /// input that is bound (Milan v1.3 Section 5.4.2.7) or connected, an output that is streaming.
 using StreamRunningFn = statusbar::sg14::inplace_function<bool(uint16_t descriptor_type, uint16_t descriptor_index), 32>;
 
+/// A successful command changed a persistent setting (is_persistent_setting_command): called
+/// on the reactor thread after the response and its notification, with the command's code.
+using SettingsChangedFn = statusbar::sg14::inplace_function<void(uint16_t command_type), 32>;
+
+/// A successful MVU command changed a setting the entity keeps (SET_SYSTEM_UNIQUE_ID,
+/// SET_MEDIA_CLOCK_REFERENCE_INFO): called after its response and notification, with its code.
+using MvuSettingsChangedFn = statusbar::sg14::inplace_function<void(uint16_t mvu_command_type), 32>;
+
+/// The AEM commands whose effect Milan v1.2 has the entity keep in non-volatile memory
+/// (Sections 5.3.5.1, 5.3.7.1, 5.3.7.6, 5.3.8.1, 5.3.9.1, 5.3.10.1, 5.3.11.1, 5.3.13).
+[[nodiscard]] constexpr auto is_persistent_setting_command(uint16_t const command_type) noexcept -> bool
+{
+    switch (command_type) {
+        case atdecc::AEM_COMMAND_SET_NAME:
+        case atdecc::AEM_COMMAND_SET_STREAM_FORMAT:
+        case atdecc::AEM_COMMAND_SET_SAMPLING_RATE:
+        case atdecc::AEM_COMMAND_SET_CLOCK_SOURCE:
+        case atdecc::AEM_COMMAND_SET_STREAM_INFO:
+        case atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME:
+        case atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS:
+        case atdecc::AEM_COMMAND_REMOVE_AUDIO_MAPPINGS:
+            return true;
+        default:
+            return false;
+    }
+}
+
 /// Put stream port (@p port_type, @p port_index)'s new dynamic mappings (all of them, in cluster
 /// order) in force in the data plane: SUCCESS once in force, any other AEM status refuses and leaves
 /// the port as it was. Called on the reactor thread before the response; it must not change mappings
@@ -237,6 +264,8 @@ struct AemCommandHandlerCallbacks
     /// ADD_AUDIO_MAPPINGS and REMOVE_AUDIO_MAPPINGS reply NOT_IMPLEMENTED.
     AudioMappingsChangedFn on_audio_mappings_changed;
 
+    /// A persistent setting changed (SettingsChangedFn). Optional.
+    SettingsChangedFn on_settings_changed;
     /// A kept MVU setting changed (MvuSettingsChangedFn). Optional.
     MvuSettingsChangedFn on_mvu_settings_changed;
 };
@@ -867,9 +896,16 @@ class AemCommandHandler
     /// events) but says nothing about rate, so the application decides when to
     /// call this: on a state change such as MEDIA_LOCKED, or at most a few times
     /// a second per descriptor. Counters are read through the get_counters
+    /// callback. With set_counters_notification_hold(true), once tick() has run, at most one goes a
+    /// second per descriptor (COUNTERS_NOTIFICATION_INTERVAL): a change is held for tick() and
+    /// SUCCESS answered. Returns the AEM status: NOT_IMPLEMENTED without a callback,
     /// callback. Returns the AEM status: NOT_IMPLEMENTED without a callback,
     /// NO_SUCH_DESCRIPTOR when the callback declines.
     [[nodiscard]] auto notify_counters_changed(uint16_t descriptor_type, uint16_t descriptor_index) -> uint8_t;
+
+    /// Hold GET_COUNTERS notifications to one a second per descriptor, whoever asks for them
+    /// (Milan v1.3 Table 5.20); off (the default), each is sent when asked and the caller paces.
+    void set_counters_notification_hold(bool const hold) noexcept { hold_counters_notifications_ = hold; }
 
     /// Push an unsolicited GET_AVB_INFO response for AVB_INTERFACE
     /// @p descriptor_index (IEEE 1722.1 7.5.2: a grandmaster, asCapable or
@@ -984,6 +1020,8 @@ class AemCommandHandler
     /// on_set_name, echoing the command as the response; the name is kept
     /// and answered zero-filled after its first NUL.
     [[nodiscard]] auto handle_set_name(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse;
+    /// handle_set_name() once the settings hook knows whether the name is the one in force.
+    [[nodiscard]] auto answer_set_name(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse;
 
     /// AVDECC exclusive-access gate (IEEE 1722.1 7.4). Returns the AEM status a
     /// mutating command must be rejected with when the entity is acquired or locked
@@ -1190,6 +1228,22 @@ class AemCommandHandler
     /// @p r itself when they cannot be read; SUCCESS and IN_PROGRESS (a deferred SET) pass as they are.
     [[nodiscard]] auto stream_info_set_answer(
         AemCommandResponse r, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse;
+    /// SET_STREAM_INFO's checks of @p cmd before its sub-commands: BAD_ARGUMENTS for
+    /// MSRP_ACC_LAT_VALID in the 84-octet form, else max_transit_time_target's.
+    [[nodiscard]] auto stream_info_target(AemStreamInfoPayload const& cmd, uint32_t& current) const -> uint8_t;
+    /// SET_STREAM_INFO's sub-commands of @p cmd on a stream output whose offset is @p current,
+    /// @p response (the echoed command) already in the output buffer.
+    [[nodiscard]] auto set_stream_info(AemStreamInfoPayload const& cmd, uint32_t current, std::span<uint8_t const> response)
+        -> AemCommandResponse;
+    /// What SET_STREAM_INFO answers for presentation offset @p offset before the hook runs, its echo
+    /// @p size octets: BAD_ARGUMENTS past the range, IN_PROGRESS for a repeat of one deferred,
+    /// NO_RESOURCES with no pending slot free; nullopt to run the hook.
+    [[nodiscard]] auto stream_info_offset_answered_before_hook(uint32_t offset, size_t size) const
+        -> std::optional<AemCommandResponse>;
+    /// STREAM_OUTPUT @p index's offset @p offset (@p current in force) given to the hook: deferred on
+    /// IN_PROGRESS (Clause 7.4.15.1, Table 7-141), a change notified as @p response, the echo.
+    [[nodiscard]] auto apply_stream_info_offset(
+        uint16_t index, uint32_t offset, uint32_t current, std::span<uint8_t const> response) -> AemCommandResponse;
 
     /// Handle GET_AVB_INFO (7.4.40) through the get_avb_info callback: the
     /// AemAvbInfoPayload followed by the MSRP mappings.
