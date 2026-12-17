@@ -4,6 +4,7 @@
 #include "statusbar/nanoavb/nanoavb_aem_fingerprint.hpp"
 
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/crypto/sha/sha256.hpp"
 
 #include <algorithm>
@@ -55,28 +56,35 @@ void append_u16(std::vector<std::uint8_t>& out, std::uint16_t v)
     out.push_back(std::uint8_t(v & 0xFF));
 }
 
+/// @p d's identity, length and canonical bytes onto @p canonical.
+void append_descriptor(std::vector<std::uint8_t>& canonical, AemRawDescriptor const& d)
+{
+    auto const bytes = canonical_bytes(d);
+    append_u16(canonical, d.configuration);
+    append_u16(canonical, d.descriptor_type);
+    append_u16(canonical, d.descriptor_index);
+    append_u16(canonical, std::uint16_t(bytes.size()));
+    canonical.insert(canonical.end(), bytes.begin(), bytes.end());
+}
+
 }  // namespace
 
 std::string aem_fingerprint(std::span<AemRawDescriptor const> descriptors)
-{
-    std::vector<AemRawDescriptor const*> order;
+{  // NOLINT(statusbar-block-statements) the hashed fields, in order; pre-dates the gate
+    std::vector<std::size_t> order;
     order.reserve(descriptors.size());
-    for (auto const& d : descriptors) {
-        order.push_back(&d);
+    for (std::size_t i = 0; i < descriptors.size(); ++i) {
+        order.push_back(i);
     }
-    std::sort(order.begin(), order.end(), [](AemRawDescriptor const* a, AemRawDescriptor const* b) {
-        return std::tuple(a->configuration, a->descriptor_type, a->descriptor_index) <
-            std::tuple(b->configuration, b->descriptor_type, b->descriptor_index);
-    });
+    auto const key = [descriptors](std::size_t const i) {
+        auto const& d = descriptors[i];
+        return std::tuple(d.configuration, d.descriptor_type, d.descriptor_index);
+    };
+    std::sort(order.begin(), order.end(), [&key](std::size_t const a, std::size_t const b) { return key(a) < key(b); });
 
     std::vector<std::uint8_t> canonical;
-    for (auto const* d : order) {
-        auto bytes = canonical_bytes(*d);
-        append_u16(canonical, d->configuration);
-        append_u16(canonical, d->descriptor_type);
-        append_u16(canonical, d->descriptor_index);
-        append_u16(canonical, std::uint16_t(bytes.size()));
-        canonical.insert(canonical.end(), bytes.begin(), bytes.end());
+    for (auto const i : order) {
+        append_descriptor(canonical, descriptors[i]);
     }
 
     auto digest = crypto::sha256_sw(canonical);
@@ -88,6 +96,29 @@ std::string aem_fingerprint(std::span<AemRawDescriptor const> descriptors)
         out.push_back(HEX[b & 0xF]);
     }
     return out;
+}
+
+std::string aem_fingerprint(atdecc::aem::DescriptorStorage const& storage)
+{
+    std::vector<AemRawDescriptor> descriptors;
+    storage.for_each_descriptor([&descriptors](
+                                    std::uint16_t const configuration,
+                                    std::uint16_t const type,
+                                    std::uint16_t const index,
+                                    std::span<std::uint8_t const> const bytes) {
+        descriptors.push_back(
+            {.configuration = configuration,
+             .descriptor_type = type,
+             .descriptor_index = index,
+             .bytes = {bytes.begin(), bytes.end()}});
+    });
+    return aem_fingerprint(descriptors);
+}
+
+std::string aem_fingerprint(std::span<std::uint8_t const> const blob)
+{
+    auto const storage = atdecc::aem::DescriptorStorage::create(blob);
+    return storage ? aem_fingerprint(*storage) : std::string{};
 }
 
 }  // namespace statusbar::nanoavb

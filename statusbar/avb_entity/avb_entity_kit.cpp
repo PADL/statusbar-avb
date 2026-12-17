@@ -90,9 +90,7 @@ AvbEntityKit::AvbEntityKit(
     , listener_specs_{listener_specs}
     , sample_rate_{sample_rate}
     , storage_handler_{handler}
-    , retimed_clock_domain_{retimed_clock_domain(handler.storage())}
     , audio_maps_{memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource()}
-    , clock_source_kinds_{clock_source_kinds(handler.storage())}
     , host_{handler, default_adp_advertiser_config(), talker_specs_.size(), 4, listener_specs_.size()}
     , gate_{config.gate_talker_on_listener, host_.components()}
     , talker_{nanoavb::make_model_ptr<TalkerStreams>(
@@ -116,6 +114,13 @@ AvbEntityKit::AvbEntityKit(
     add_further_interfaces(memory_resource);
     adopt_saved_state(initial_clock_source, crf_clock_source_index);
     make_listener_streams(last_gptp_ns, audio_sink, memory_resource);
+
+    admitted_ = admitted_talker_streams(RawTimePoint{});  // a new gate has no stamp: any instant will do
+    configure_milan();
+    // ATDECC descriptor wire version: "2016" emits descriptors at their 1722.1-2013/2016 lengths
+    // for controllers that reject the 2021 ones; "2021" the full forms; empty, the profile's
+    // (effective_atdecc_version).
+    host_.components().aem_handler.set_legacy_2016(effective_atdecc_version(config_) != "2021");
     configure_control_plane();
     seed_talker_streams();
     install_hooks();
@@ -294,6 +299,8 @@ auto AvbEntityKit::runs_redundant_streams() const noexcept -> bool
 
 void AvbEntityKit::on_link_up(uint16_t const avb_interface, TimePoint const time)
 {
+    // MAAP first, the host after; each interface has its own acquirer, on its own link. A repeat Link Up
+    // would restart the probe sequence. The first ENTITY_AVAILABLE goes once the block is defended (the acquirer's ready).
     // MAAP first, the host after: the host's Link Up starts ADP, held while
     // the block is being probed (a first acquisition, or a bounce re-probing
     // the range held), its TMR_DELAY running meanwhile. The first
@@ -304,6 +311,7 @@ void AvbEntityKit::on_link_up(uint16_t const avb_interface, TimePoint const time
     auto& maap = maaps_.at(avb_interface);
     if (!std::exchange(link_up_.at(avb_interface), true)) {
         maap.port_operational(time);
+        host_.hold_adp(avb_interface, !maap.ready());
     }
     if (avb_interface == 0) {
         count_link(true);
@@ -329,13 +337,11 @@ void AvbEntityKit::adopt_saved_state(uint16_t const initial_clock_source, std::o
 }
 
 void AvbEntityKit::adopt_clock_sources(uint16_t const initial_clock_source, std::optional<uint16_t> const crf_clock_source_index)
-{
     active_clock_source_.store(initial_clock_source, std::memory_order_relaxed);
     crf_clock_source_index_ = crf_clock_source_index;
     auto const crf_input = crf_clock_source_input();
     auto const peer = crf_input ? redundant_peer_of(DESCRIPTOR_STREAM_INPUT, *crf_input) : std::nullopt;
     crf_pair_clock_source_ = peer ? find_input_stream_clock_source(storage_handler_.storage(), *peer) : std::nullopt;
-    adopt_am824_clock_sources();
 }
 
 void AvbEntityKit::install_hooks()
@@ -346,26 +352,6 @@ void AvbEntityKit::install_hooks()
         [this](uint16_t const type, uint16_t const index) { return redundant_peer_of(type, index); });
     host_.components().aem_handler.set_stream_running(
         [this](uint16_t const type, uint16_t const index) { return stream_running(type, index); });
-
-void AvbEntityKit::make_listener_streams(
-    std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* const audio_sink, std::pmr::memory_resource* const memory_resource)
-{
-    if (listener_specs_.empty()) {
-        return;
-    }
-    auto* const resource = memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource();
-    listener_ = nanoavb::make_model_ptr<ListenerStreams>(
-        resource,
-        config_.lock_tolerance_ns,
-        sample_rate_,
-        host_.components(),
-        last_gptp_ns,
-        audio_sink,
-        listener_specs_.size(),
-        resource);
-    listener_->set_presentation_offset_ns(effective_presentation_offset_ns(config_));
-}
-
 void AvbEntityKit::show_identify_on_led()
 {
     if (config_.identify_led.empty()) {
@@ -385,15 +371,13 @@ void AvbEntityKit::on_identify_changed(bool const identifying)
         shown ? logging::lit("") : logging::lit(" (the identify LED could not be written)"));
 }
 
-void AvbEntityKit::configure_control_plane()
+void AvbEntityKit::configure_milan()
 {
-    // ATDECC descriptor wire version. "2016" emits descriptors at their
-    // 1722.1-2013/2016 lengths so controllers that reject 2021-length descriptors
+    // Advertised, so reported from the start: no signal until the application says otherwise.
+    for (auto const& spec : reports_signal_presence() ? std::span{talker_specs_} : std::span<StreamSpec const>{}) {
     // can enumerate the model; "2021" emits the full 2021 forms. Nothing said:
     // the profile's (effective_atdecc_version).
     host_.components().aem_handler.set_legacy_2016(effective_atdecc_version(config_) != "2021");
-    // IDENTIFY honours acquire and lock unless the configuration says otherwise.
-    host_.components().aem_handler.set_identify_bypasses_exclusive_access(config_.identify_bypasses_lock);
     show_identify_on_led();
     apply_profile();
     // The VID itself is registered at start() (stop() withdraws it). Each AVB interface has its own SRP.
@@ -3020,45 +3004,13 @@ void AvbEntityKit::advertise_milan_capabilities()
     // descriptor it serves, and to the copy of it that each AVB interface's
     // ADP advertises from (Milan v1.3 5.6.2 says it of every ADPDU).
     storage_handler_.add_entity_capabilities(MILAN_ENTITY_CAPABILITIES);
-    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
-        auto& adp = host_.components().adp(i);
         auto entity = adp.entity();
         entity.entity_capabilities.set_flag(MILAN_ENTITY_CAPABILITIES);
         adp.set_entity(entity);
-        adp.notify_entity_changed();
-    }
-}
-
-auto AvbEntityKit::milan_device() const noexcept -> bool
-{
-    return config_.milan || milan_profile();
-}
-
-void AvbEntityKit::install_milan_info()
-{
-    if (!milan_device()) {
-        host_.components().aem_handler.set_milan_info(std::nullopt);
-        return;
-    }
-    advertise_milan_capabilities();
-    host_.components().aem_handler.set_milan_info(nanoavb::AemCommandHandler::MilanInfo{
-        .features_flags = milan_features_flags(),
-        .certification_version = milan_version_or(config_.milan_certification_version, 0, "milan.certification_version"),
-        .specification_version =
-            milan_version_or(config_.milan_specification_version, atdecc::mvu_version(1, 3), "milan.specification_version")});
 }
 
 auto AvbEntityKit::milan_features_flags() const noexcept -> uint32_t
 {
-    // MVU_BINDING says that BIND_STREAM and UNBIND_STREAM are implemented
-    // (Milan v1.3 5.4.4.6, 5.4.4.7). They are whenever Milan connection
-    // management runs and never otherwise, so the bit follows the profile
-    // and not the configuration.
-    // REDUNDANCY says the entity implements Milan v1.3 Section 8: it follows
-    // the redundant pairs the entity runs (runs_redundant_streams).
-    uint32_t const configured = config_.milan_features_flags & ~(atdecc::MVU_FEATURE_MVU_BINDING | atdecc::MVU_FEATURE_REDUNDANCY);
-    return configured | (milan_profile() ? atdecc::MVU_FEATURE_MVU_BINDING : 0U) |
-        (runs_redundant_streams() ? atdecc::MVU_FEATURE_REDUNDANCY : 0U);
 }
 
 auto AvbEntityKit::milan_version_or(std::string const& text, uint32_t const fallback, std::string_view const key) -> uint32_t
@@ -3192,6 +3144,12 @@ void AvbEntityKit::poll_counters(int64_t const now_ns)
     if (!first) {  // else the first interval starts now
         fold_stream_counters();
     }
+}
+
+auto AvbEntityKit::talker_channels(uint16_t const idx) const noexcept -> uint16_t
+{
+    auto const* const spec = std::ranges::find(talker_specs_, idx, &StreamSpec::index);
+    return spec == talker_specs_.end() ? uint16_t{0} : spec->format.channels;
 }
 
 void AvbEntityKit::fold_stream_counters()
@@ -3374,6 +3332,25 @@ void AvbEntityKit::log_to_control_plane()
     if (listener_ != nullptr) {
         listener_->set_logger(host_.ctl_log());
     }
+            domains);
+    }
+    for (size_t index = 0; !priorities.empty() && index < domains; ++index) {
+        (void)host_.components().aem_handler.set_default_mcr_priority(
+            static_cast<uint16_t>(index), priorities[std::min(index, priorities.size() - 1)]);
+    }
+}
+
+auto AvbEntityKit::clock_domain_count() const -> size_t
+{
+    size_t count = 0;
+    while (count < nanoavb::AemCommandHandler::MAX_CLOCK_DOMAINS &&
+           host_.get_descriptor(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, static_cast<uint16_t>(count)).has_value()) {
+        ++count;
+    }
+    return count;
+}
+
+    if (effective_stream_address_mode(config_) == "maap") {
         if (auto tx = talker_->open_tx(stream_ports_[0], pcap); !tx) {
             stream_tx_error_ = tx.error();
         }
@@ -3510,6 +3487,23 @@ void AvbEntityKit::advertise_milan_capabilities()
         auto entity = adp.entity();
         entity.entity_capabilities.set_flag(MILAN_ENTITY_CAPABILITIES);
         adp.set_entity(entity);
+        adp.update_adpdu_from_model();  // before the entity is advertised
+    }
+}
+
+auto AvbEntityKit::milan_features_flags() const noexcept -> uint32_t
+{
+    // MVU_BINDING says that BIND_STREAM and UNBIND_STREAM are implemented (Milan v1.3 5.4.4.6,
+    // 5.4.4.7): whenever Milan connection management runs and never otherwise. Signal presence
+    // when the application reports it (Section 5.3.7.7.1).
+    // REDUNDANCY says the entity implements Milan v1.3 Section 8: it follows the redundant pairs the
+    // entity runs (runs_redundant_streams).
+    uint32_t const configured = config_.milan_features_flags & ~(atdecc::MVU_FEATURE_MVU_BINDING | atdecc::MVU_FEATURE_REDUNDANCY);
+    uint32_t const presence = config_.signal_presence ? atdecc::MVU_FEATURE_TALKER_SIGNAL_PRESENCE : 0U;
+    return configured | presence | (milan_profile() ? atdecc::MVU_FEATURE_MVU_BINDING : 0U) |
+        (runs_redundant_streams() ? atdecc::MVU_FEATURE_REDUNDANCY : 0U);
+}
+
     if (config_.state_dir.empty() || !entity_state_dir_exists(dir)) {
     if (stream_ports_[0].single_threaded()) {
 }
