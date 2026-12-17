@@ -143,13 +143,16 @@ Everything not listed here is the same under both.
 
 Milan v1.3 5.4.2.25 asks GET_COUNTERS "for each AVB Interface, Clock
 Domain, Stream Input and Stream Output". The kit counts AVB_INTERFACE 0
-and CLOCK_DOMAIN 0 (`AvbInterfaceCounters`, `ClockDomainCounters`); an
-index the model does not have answers NO_SUCH_DESCRIPTOR.
+and CLOCK_DOMAIN 0 (`AvbInterfaceCounters`, `ClockDomainCounters`), and
+CLOCK_DOMAINs 1 to 3 while the entity reports their lock
+(`notify_clock_domain_locked`, which takes domain 0 from the media clock
+too, until `release_clock_domain_lock`). The ENTITY, another AVB_INTERFACE
+and an unreported domain answer with no counter valid; an index the model
+does not have answers NO_SUCH_DESCRIPTOR.
 
 | Counter | Counted when |
 |---|---|
 | LINK_UP, LINK_DOWN | the Link Up or Link Down the kit is given changes the link's state; a repeat is not counted, and a stop counts the link down, so LINK_UP is LINK_DOWN or one more at any time (5.3.6.3) |
-| GPTP_GM_CHANGED | a grandmaster comes into force: the first, or another than the last. The Announces stopping, or ptp4l following none, changes no grandmaster |
 | LOCKED, UNLOCKED | at the end of a cycle, when the media clock's state changed since the last one. What locked means is the entity's (5.3.11.2): with the CRF input as the clock source in force, that input is locked on its stream; otherwise a grandmaster is in force, the gPTP time the media clock is made on |
 
 The optional FRAMES_TX, FRAMES_RX and RX_CRC_ERROR of Table 5.11 are not
@@ -172,6 +175,35 @@ gives the counters:
 | TIMESTAMP_VALID | each accepted one: a CRF AVTPDU always carries its timestamps |
 | LATE_TIMESTAMP, EARLY_TIMESTAMP | its first timestamp against the receive time, as an AAF AVTPDU's avtp_timestamp. A late one is counted and still feeds the clock recovery |
 | MEDIA_LOCKED, MEDIA_UNLOCKED | the steady step between first timestamps, judged at the stream's rate: timestamps a PDU times the timestamp interval over the base frequency, 2 ms for Milan's format whatever the entity's sampling rate |
+
+A lead window, off by default, narrows the media lock of every CRF input
+(`ListenerStreams::set_crf_lead_window()`). Each AVTPDU's first timestamp is
+checked against its receipt on gPTP time: one outside the window gains no
+lock and loses one held, and one with no gPTP time to read it against does
+neither. A 32-bit window reads every stamp from its low 32 bits widened to
+receipt (IEEE 1722-2016 Clause 4.4.4), for the lock and for the stamps the
+input's consumers are handed alike, for a talker that sign-extends gPTP's
+seconds; `crf_high_bits_differ()` says whether the newest stamp's high bits
+were other than its receipt's. A lock lost to the window counts
+MEDIA_UNLOCKED only, not STREAM_INTERRUPTED (the stream goes on), so
+`crf_media_clock_events()` does not move and no stream output toggles mr.
+The input then needs LOCK_RUN_THRESHOLD steady steps again. Under the CRF
+clock source CLOCK_DOMAIN 0 counts the input's lock, so it counts UNLOCKED
+with it; the timestamps still reach the input's consumer. The window covers
+both members of a redundant pair, and the AVTPDUs the kit receives: a data
+plane that reports an input's lock (`notify_offload_received()`) checks its
+own stamps.
+
+The owner of an input says what it makes of the media clock with
+`ListenerStreams::notify_media_lock_verdict()`, for instance whether the
+clock domain that selects it has locked from it: pending keeps a lock held
+and gains none, refused loses it as the window does (MEDIA_UNLOCKED only, a
+stopped input no different, Milan v1.3 Section 5.3.8.7), and either
+restarts the run, even when the input is accepted again before its next
+AVTPDU. A data plane's reported lock follows the verdict too. The verdict
+stands across connections until the owner changes it. A redundant pair
+holds its clock while either member is locked (Milan v1.3 Section
+8.3.2.1.3): refuse both.
 
 `AvbEntityKit::end_cycle(now_ns)` ends an
 observation interval on the reactor thread once `COUNTERS_INTERVAL_NS`,
@@ -789,7 +821,10 @@ so the state in force at open, the stopped state kept by index included;
 at each change of the stream (a classic input's connect and disconnect, a
 Milan sink's settle and loss), of the stopped state and of the format;
 and with stream ID 0 for each input `close_rx()` releases. An index with
-no slot is told nothing; `input_state()` answers the state now. The data
+no slot is told nothing; `input_state()` answers the state now. It holds
+`INPUT_CHANGED_CONSUMERS` consumers, each in its own place (0 by
+default), so a data plane and the entity's owner can both follow the
+inputs; each is told in place order. The data
 plane receives the stream's frames as `frame_is_for_listener()` would,
 discards those of a stopped input, and discards an AAF AVTPDU not of the
 format in force itself, as the kit's own path does (4.4.2.2).

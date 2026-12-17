@@ -3075,6 +3075,15 @@ TEST(avb_entity_kit_formats, milan_v1_3_tspec)
 // Clause 10.4) and unlocks on a lost PDU; a PDU of another format is discarded (Milan v1.2
 // Section 4.4.2.2) and counted in UNSUPPORTED_FORMAT.
 
+// Milan v1.3 Section 5.3.8.10: a CRF PDU the input rejects is still a Stream Data AVTPDU, counted
+// in UNSUPPORTED_FORMAT and holding its place in the sequence.
+
+// A CRF PDU cut short past its AVTP common header still counts in UNSUPPORTED_FORMAT and holds its
+// place in the sequence (Milan v1.3 Section 5.3.8.10).
+
+// A frame of another AVTP subtype carrying a CRF input's stream_id is a Stream Data AVTPDU of
+// that stream in a format it does not accept: UNSUPPORTED_FORMAT, in sequence (Milan v1.3 Section 5.3.8.10).
+
 // GET_AS_PATH (Milan v1.2 Section 5.4.2.24) from the Announces' path trace,
 // and its notification; GET_AVB_INFO notified asynchronously when the
 // grandmaster changes (Table 5.22).
@@ -4360,6 +4369,33 @@ TEST(avb_entity_kit_clock_source, a_host_clock_source_is_notified_without_the_ho
     std::filesystem::remove_all(dir);
 }
 
+namespace {
+
+/// The unsolicited GET_COUNTERS of descriptor @p type @p index the kit has sent.
+auto told_counters(MilanKit& m, uint16_t const type, uint16_t const index) -> int
+{
+    auto const told = unsolicited(m.aem, atdecc::AEM_COMMAND_GET_COUNTERS);
+    return static_cast<int>(std::ranges::count_if(told, [type, index](std::vector<uint8_t> const& body) {
+        auto const c = load_counters(body);
+        return c.descriptor_type.get() == type && c.descriptor_index.get() == index;
+    }));
+}
+
+/// Cycle ends past COUNTERS_NOTIFY_FOLDS observation intervals from @p now_ns: the kit notifies what changed.
+void notify_counters(MilanKit& m, int64_t& now_ns)
+{
+    for (unsigned fold = 0; fold <= AvbEntityKit::COUNTERS_NOTIFY_FOLDS; ++fold) {
+        now_ns += AvbEntityKit::COUNTERS_INTERVAL_NS;
+        m.kit.end_cycle(now_ns);
+    }
+}
+
+}  // namespace
+
+// IEEE 1722.1-2021 Clause 7.4.42.2.3: the entity's lock reports drive a CLOCK_DOMAIN's LOCKED and
+// UNLOCKED counters, a transition counting once; Milan v1.3 Table 5.20: the change is notified with
+// the counters' next notification; a domain the model lacks is refused.
+TEST(avb_entity_kit_clock_source, clock_domain_counters_follow_the_entity_s_reports)
 {
     using atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN;
     MilanKit m{std::nullopt, 0x82, true, make_clock_domains_blob()};
@@ -4382,11 +4418,47 @@ TEST(avb_entity_kit_clock_source, a_host_clock_source_is_notified_without_the_ho
     c = counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 1);
     EXPECT_EQ(c.counters[0].get(), 2U);  // LOCKED
     EXPECT_EQ(c.counters[1].get(), 1U);  // UNLOCKED
+    EXPECT_EQ(told_counters(m, DESCRIPTOR_CLOCK_DOMAIN, 1), 0);
+    notify_counters(m, now_ns);
+    EXPECT_EQ(told_counters(m, DESCRIPTOR_CLOCK_DOMAIN, 1), 1);
+    notify_counters(m, now_ns);
+    EXPECT_EQ(told_counters(m, DESCRIPTOR_CLOCK_DOMAIN, 1), 1);  // no change since
+
+    // Domain 0 is the entity's from its first report: the cycle's media clock no longer counts.
+    auto const before = counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 0);
+    EXPECT_TRUE(m.kit.notify_clock_domain_locked(0, true));
+    notify_counters(m, now_ns);
+    auto const after = counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 0);
+    EXPECT_EQ(after.counters[0].get(), before.counters[0].get() + 1);
+    EXPECT_EQ(after.counters[1].get(), before.counters[1].get());
+    EXPECT_FALSE(m.kit.notify_clock_domain_locked(2, true));
+}
+
+// Released, CLOCK_DOMAIN 0 follows the media clock again from the next cycle's end; another domain
+// counts as unlocked and reports no counters until the entity reports it again.
 TEST(avb_entity_kit_clock_source, a_released_clock_domain_hands_its_counters_back)
 {
     using atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN;
     MilanKit m{std::nullopt, 0x83, true, make_clock_domains_blob()};
     EXPECT_TRUE(m.start_ready());
+    int64_t now_ns = MilanKit::steady_ns();
+    notify_counters(m, now_ns);  // no grandmaster: the media clock is unlocked
+    auto const start = counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 0);
+    EXPECT_TRUE(m.kit.notify_clock_domain_locked(0, true));
+    notify_counters(m, now_ns);
+    auto c = counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 0);
+    EXPECT_EQ(c.counters[0].get(), start.counters[0].get() + 1);
+    EXPECT_EQ(c.counters[1].get(), start.counters[1].get());
+
+    EXPECT_TRUE(m.kit.release_clock_domain_lock(0));
+    EXPECT_EQ(counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 0).counters[1].get(), start.counters[1].get());  // at the cycle's end
+    notify_counters(m, now_ns);
+    c = counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 0);
+    EXPECT_EQ(c.counters_valid.get(), 0x3U);
+    EXPECT_EQ(c.counters[1].get(), start.counters[1].get() + 1);
+    EXPECT_TRUE(m.kit.release_clock_domain_lock(0));  // safe twice
+    notify_counters(m, now_ns);
+    EXPECT_EQ(counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 0).counters[1].get(), start.counters[1].get() + 1);
 
     // Domain 1 released while locked counts UNLOCKED, so its next lock counts again.
     EXPECT_TRUE(m.kit.notify_clock_domain_locked(1, true));
@@ -4398,6 +4470,43 @@ TEST(avb_entity_kit_clock_source, a_released_clock_domain_hands_its_counters_bac
     EXPECT_EQ(c.counters[0].get(), 2U);
     EXPECT_EQ(c.counters[1].get(), 1U);
     EXPECT_FALSE(m.kit.release_clock_domain_lock(2));
+}
+
+// IEEE 1722.1-2021 Clause 7.4.42: the ENTITY is answered with no counter valid (only ENTITY_SPECIFIC
+// ones are defined); an AVB_INTERFACE other than 0 is answered with none; one the model lacks is not.
+TEST(avb_entity_kit_counters, the_entity_and_other_interfaces_answer_no_counters)
+{
+    MilanKit m{std::nullopt, 0x84, true, make_clock_domains_blob()};
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_EQ(counters_of(m, atdecc::aem::DESCRIPTOR_ENTITY, 0).counters_valid.get(), 0U);
+    EXPECT_EQ(counters_of(m, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, 0).counters_valid.get(), AvbInterfaceCounters::VALID);
+    std::array<uint8_t, 4> body{0x00, 0x09, 0x00, 0x07};  // AVB_INTERFACE 7
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_GET_COUNTERS, body).status, atdecc::AEM_STATUS_NO_SUCH_DESCRIPTOR);
+}
+
+// Milan v1.3 Table 5.1, GPTP_GM_CHANGED: with a gPTP stack's state followed (use_gptp_state_source),
+// a grandmaster coming into force counts, the first, another, this entity's own clock, or one after
+// none; a repeat and a loss do not.
+TEST(avb_entity_kit_counters, gm_changed_follows_the_gptp_stack_s_reports)
+{
+    nanoavb::SuppliedGptpState stack;
+    MilanKit m{std::nullopt, 0x85, true, make_clock_domains_blob()};
+    auto& host = m.kit.host();
+    EXPECT_TRUE(host.use_gptp_state_source(stack).has_value());
+    EXPECT_FALSE(m.start_ready());  // no grandmaster named yet
+    auto const gm_changed = [&m] { return counters_of(m, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, 0).counters[5].get(); };
+    constexpr uint64_t gm_a = 0x0011'22FF'FE33'4455ULL;
+    constexpr uint64_t self = 0x70B3'D5FF'FEED'0001ULL;
+    uint32_t const start = gm_changed();
+    stack.supply(0, stack_naming(gm_a));
+    stack.supply(0, stack_naming(gm_a));
+    EXPECT_EQ(gm_changed(), start + 1);
+    stack.supply(0, stack_naming(self, true));
+    EXPECT_EQ(gm_changed(), start + 2);
+    stack.supply(0, {});
+    EXPECT_EQ(gm_changed(), start + 2);
+    stack.supply(0, stack_naming(self));
+    EXPECT_EQ(gm_changed(), start + 3);
 }
 
 #if defined(__linux__)
