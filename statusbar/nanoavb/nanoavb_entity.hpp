@@ -768,6 +768,11 @@ class AemCommandHandler
     /// acquisition (to a waiting controller, if any) and abandon an acquire it was waiting for.
     void forget_controller_at(Eui48 const& controller_mac);
 
+    /// GET_COUNTERS notifications go at most once a second per descriptor
+    /// (Milan v1.2 Table 5.22), from tick(): a change goes at the next tick,
+    /// or, within a second of the last one, at the tick a second after it.
+    static constexpr auto COUNTERS_NOTIFICATION_INTERVAL = std::chrono::seconds(1);
+
     /// Set our own entity_id, used as the target_entity_id of unsolicited
     /// notifications. process_packet() also keeps this current; call this so
     /// notifications emitted before any command is received carry the right id.
@@ -899,7 +904,6 @@ class AemCommandHandler
     /// callback. With set_counters_notification_hold(true), once tick() has run, at most one goes a
     /// second per descriptor (COUNTERS_NOTIFICATION_INTERVAL): a change is held for tick() and
     /// SUCCESS answered. Returns the AEM status: NOT_IMPLEMENTED without a callback,
-    /// callback. Returns the AEM status: NOT_IMPLEMENTED without a callback,
     /// NO_SUCH_DESCRIPTOR when the callback declines.
     [[nodiscard]] auto notify_counters_changed(uint16_t descriptor_type, uint16_t descriptor_index) -> uint8_t;
 
@@ -1689,6 +1693,15 @@ class AemCommandHandler
     /// DEREGISTER_UNSOLICITED_NOTIFICATION (IEEE 1722.1-2021 7.4.37.2, Milan v1.3 Section 5.4.5.4).
     void deregister_and_tell(size_t slot);
 
+    /// GET_COUNTERS for (@p descriptor_type, @p descriptor_index), answered locally.
+    struct CountersResponse
+    {
+        AemCommandResponse response{};
+        std::array<uint8_t, sizeof(AemCountersPayload)> payload{};
+    };
+    [[nodiscard]] auto counters_of(uint16_t descriptor_type, uint16_t descriptor_index) -> CountersResponse;
+    /// Send GET_COUNTERS for (@p descriptor_type, @p descriptor_index) now.
+    auto send_counters_notification(uint16_t descriptor_type, uint16_t descriptor_index) -> uint8_t;
     /// The GET_COUNTERS notifications held back that are due at @p now, from tick().
     void tick_notifications(sm::TimePoint now);
 
@@ -1929,6 +1942,16 @@ class AemCommandHandler
     // The MVU command answer_mvu_command() dispatches changed what it names: its response is notified.
     bool mvu_changed_{false};
 
+    // GET_COUNTERS notification hold-off per descriptor (COUNTERS_NOTIFICATION_INTERVAL).
+    struct CountersNotification
+    {
+        uint16_t descriptor_type{0};
+        uint16_t descriptor_index{0};
+        sm::TimePoint next_allowed{sm::TimePoint::min()};
+        bool pending{false};
+    };
+    static constexpr size_t MAX_COUNTERS_NOTIFICATIONS = 64;
+    SlotTable<CountersNotification, MAX_COUNTERS_NOTIFICATIONS> counters_notifications_{};
     // A tick() has run: the hold-off has a clock.
     bool have_now_{false};
     // GET_COUNTERS notifications held to COUNTERS_NOTIFICATION_INTERVAL (set_counters_notification_hold).
