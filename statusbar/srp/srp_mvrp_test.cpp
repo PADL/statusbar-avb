@@ -693,6 +693,69 @@ TEST(mvrp_participant, a_leaveall_in_the_same_tick_does_not_expire_the_registrar
     EXPECT_FALSE(b.has_vlan(200));
 }
 
+// MVRP keeps the standard registrar on rLv!: IN -> LV with the LeaveTimer
+// (IEEE 802.1Q-2018 Table 10-7: 1 s), even where MSRP leaves at once (Milan
+// v1.2 Section 4.2.7.2.2). The registration is Leaving until the timer expires.
+TEST(mvrp_participant, received_leave_runs_the_leave_timer)
+{
+    MvrpParticipant a{test_mvrp_config(), 0xcc35};
+    MvrpParticipant b{test_mvrp_config(), 0xdd46};
+    MvrpFabric fab{};
+    a.set_send_pdu(fab.make_a_sender());
+    b.set_send_pdu(fab.make_b_sender());
+    MvrpTestClock c{};
+    int leaves = 0;
+    (void)b.subscribe(Observer{.on_vlan_leave = [&leaves](uint16_t) { ++leaves; }});
+    a.start(c.now);
+    b.start(c.now);
+    (void)a.declare_vlan(300, c.now);
+    auto t = c.advance(std::chrono::milliseconds(250));
+    a.tick(t);
+    fab.deliver_a_to_b(b, t);
+    EXPECT_TRUE(b.is_vlan_registered(300));
+    a.withdraw_vlan(300, c.now);
+    t = c.advance(std::chrono::milliseconds(250));
+    a.tick(t);
+    fab.deliver_a_to_b(b, t);
+    EXPECT_FALSE(b.is_vlan_registered(300));
+    EXPECT_EQ(leaves, 1);  // the leave received: LV, not MT
+    b.tick(c.advance(std::chrono::milliseconds(500)));
+    EXPECT_EQ(leaves, 1);  // still inside the 1 s LeaveTime
+    b.tick(c.advance(std::chrono::milliseconds(600)));
+    EXPECT_EQ(leaves, 2);  // the LeaveTimer: MT
+    EXPECT_FALSE(b.is_vlan_registered(300));
+}
+
+// With Milan's timers (Milan v1.2 Table 4.3 covers every MRP application) the same Lv waits for
+// a 5 s LeaveTime; MVRP still has no immediate leave.
+TEST(mvrp_participant, milan_timers_lengthen_the_leave_timer)
+{
+    auto config = test_mvrp_config();
+    config.timers.leave_time = std::chrono::milliseconds(5000);
+    MvrpParticipant a{test_mvrp_config(), 0xcc35};
+    MvrpParticipant b{config, 0xdd46};
+    MvrpFabric fab{};
+    a.set_send_pdu(fab.make_a_sender());
+    b.set_send_pdu(fab.make_b_sender());
+    MvrpTestClock c{};
+    int leaves = 0;
+    (void)b.subscribe(Observer{.on_vlan_leave = [&leaves](uint16_t) { ++leaves; }});
+    a.start(c.now);
+    b.start(c.now);
+    (void)a.declare_vlan(300, c.now);
+    auto t = c.advance(std::chrono::milliseconds(250));
+    a.tick(t);
+    fab.deliver_a_to_b(b, t);
+    a.withdraw_vlan(300, c.now);
+    t = c.advance(std::chrono::milliseconds(250));
+    a.tick(t);
+    fab.deliver_a_to_b(b, t);
+    b.tick(c.advance(std::chrono::milliseconds(4000)));
+    EXPECT_EQ(leaves, 1);  // the leave received, still inside the 5 s LeaveTime
+    b.tick(c.advance(std::chrono::milliseconds(1100)));
+    EXPECT_EQ(leaves, 2);  // the LeaveTimer
+}
+
 namespace {
 
 /// The LeaveAllEvent bit of the first VectorAttribute of an MVRP PDU:
