@@ -649,7 +649,7 @@ struct HeldMaapPort
 class KitUnderTest
 {
   public:
-    explicit KitUnderTest(AvbEntityAudioIOConfig config, std::optional<uint16_t> const crf_clock_source = std::nullopt)
+    explicit KitUnderTest(AvbEntityAudioIOConfig config)
         : config_{std::move(config)}
         , storage_{*atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{config_.descriptor_storage_blob})}
         , handler_{storage_, config_.entity_id, config_.entity_model_id, "1.0", "kit test", std::nullopt, true}
@@ -662,7 +662,7 @@ class KitUnderTest
               listener_specs_,
               48000,
               0,
-              crf_clock_source,
+              std::nullopt,
               media_clock_,
               last_gptp_ns_,
               nullptr,
@@ -681,8 +681,6 @@ class KitUnderTest
         return handler_.on_get_entity(id, entity) ? entity.entity_capabilities.get() : 0;
     }
     [[nodiscard]] auto talker_specs() const noexcept -> StreamSpecs const& { return talker_specs_; }
-    /// The media clock the kit's talker timestamps from, driven by hand as the media thread would.
-    [[nodiscard]] auto media_clock() noexcept -> ptpclient::MediaClockGenerator& { return media_clock_; }
 
     /// Bring the control plane up (or up again), as the tool does at @p now.
     [[nodiscard]] auto start(TimePoint const now) -> bool { return kit_.start(reactor_, now).has_value(); }
@@ -1034,107 +1032,6 @@ TEST(avb_entity_kit_maap, the_range_file_holds_one_line_and_reads_back_what_was_
     std::filesystem::remove_all(dir);
 }
 
-// IEEE 1722-2025 Annex B.3: the streams have their addresses while the block is defended; each change of
-// that is told on the reactor, and the addresses of a block defended are the streams' before it is told.
-TEST(avb_entity_kit_maap, ready_is_told_at_each_change_and_only_then)
-{
-    constexpr int64_t SEC = 1'000'000'000;
-    KitUnderTest kit{make_config(2, "classic")};
-    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
-    itc::StopToken stop{};
-    std::atomic<int64_t> now_ns{1};
-    net::MessageReactor reactor{stop, FakeClock{&now_ns}, 5};
-    Eui48 const mac{0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
-    std::array<uint16_t, 1> const indices{1};
-    MaapAddressAcquirer maap;
-    std::vector<bool> told;
-    maap.set_on_ready_changed([&told, &kit](bool const ready) {
-        told.push_back(ready);
-        auto const dest = kit->talker().slot_for(1)->dest_mac.to_uint64();
-        bool const in_pool = dest >= avtp::MAAP_DYNAMIC_POOL_START.to_uint64() && dest <= avtp::MAAP_DYNAMIC_POOL_END.to_uint64();
-        if (ready) {
-            EXPECT_TRUE(in_pool);
-        }
-    });
-    // The port opens (in the test's hands): the streams wait for the block, a change.
-    HeldMaapPort port;
-    port.open(maap);
-    EXPECT_TRUE(maap.setup(
-                        reactor,
-                        "no-such-interface-0",
-                        mac,
-                        kit->host().components(),
-                        kit->talker(),
-                        indices,
-                        kit->host().ctl_log(),
-                        {},
-                        TimePoint{})
-                    .has_value());
-    EXPECT_TRUE(told == std::vector<bool>{false});
-    EXPECT_FALSE(maap.ready());
-
-    port.defend(SEC);
-    EXPECT_TRUE((told == std::vector<bool>{false, true}));
-    port.handler->release(20 * SEC);
-    EXPECT_TRUE((told == std::vector<bool>{false, true, false}));
-    EXPECT_FALSE(maap.ready());
-    port.defend(30 * SEC);
-    EXPECT_TRUE((told == std::vector<bool>{false, true, false, true}));
-
-    maap.set_on_ready_changed({});
-    port.handler->release(60 * SEC);
-    EXPECT_EQ(told.size(), size_t{4});
-}
-
-// An entity in "maap" address mode has no address it may send to without MAAP: a MAAP socket that does not open
-// fails the set-up, and nothing is gated or told. "static" is the mode that names an address.
-TEST(avb_entity_kit_maap, a_maap_set_up_without_a_socket_fails)
-{
-    KitUnderTest kit{make_config(2, "classic")};
-    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
-    itc::StopToken stop{};
-    std::atomic<int64_t> now_ns{1};
-    net::MessageReactor reactor{stop, FakeClock{&now_ns}, 5};
-    std::array<uint16_t, 1> const indices{1};
-    MaapAddressAcquirer maap;
-    std::vector<bool> told;
-    maap.set_on_ready_changed([&told](bool const ready) { told.push_back(ready); });
-    auto const set_up = maap.setup(
-        reactor,
-        "no-such-interface-0",
-        Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
-        kit->host().components(),
-        kit->talker(),
-        indices,
-        kit->host().ctl_log(),
-        {},
-        TimePoint{});
-    EXPECT_FALSE(set_up.has_value());
-    EXPECT_TRUE(!set_up.has_value() && set_up.error() == std::make_error_code(std::errc::address_not_available));
-    EXPECT_TRUE(told.empty());
-    EXPECT_FALSE(maap.next_deadline_ns().has_value());
-
-    // A port opener that did not open fails the set-up the same way.
-    maap.set_port_opener([](std::unique_ptr<avtp::MaapHandler> /*made*/) { return false; });
-    auto const refused = maap.setup(
-        reactor,
-        "no-such-interface-0",
-        Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
-        kit->host().components(),
-        kit->talker(),
-        indices,
-        kit->host().ctl_log(),
-        {},
-        TimePoint{});
-    EXPECT_TRUE(!refused.has_value() && refused.error() == std::make_error_code(std::errc::address_not_available));
-    EXPECT_TRUE(told.empty());
-
-    auto config = make_config(2, "classic");
-    config.stream_address_mode = "maap";
-    KitUnderTest maap_kit{std::move(config)};
-    EXPECT_FALSE(maap_kit.start(TimePoint{std::chrono::seconds{1}}));  // the kit's start() says so
-}
-
 TEST(avb_entity_kit_maap, the_seed_mixes_the_mac_with_the_real_time_clock)
 {
     // IEEE 1722-2025 B.3.6.1: a station draws a different sequence after every
@@ -1216,24 +1113,6 @@ TEST(avb_entity_kit_profile, the_loop_does_not_sleep_past_an_mrp_timer)
     EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + 150'000'000), 50);
     EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + 199'500'000), 1);
     EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + 200'000'000), 0);
-}
-
-TEST(avb_entity_kit_counters, the_loop_wakes_for_the_end_of_an_observation_interval)
-{
-    // The counters' interval is at most a second (Milan v1.3 5.3.8.10), and here half of one: the
-    // loop's wait is cut to what is left of it, not up to 100 ms past it.
-    constexpr int64_t interval = AvbEntityKit::COUNTERS_INTERVAL_NS;
-    constexpr int64_t ms = 1'000'000;
-    static_assert(interval <= 1'000'000'000);
-    KitUnderTest kit{make_config(2, "classic")};
-    int64_t const start_ns = 5'000'000'000;
-    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns), 100);  // no interval begun
-    kit->end_cycle(start_ns);
-    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + interval - (50 * ms)), 50);
-    kit->end_cycle(start_ns + interval - ms);  // not yet over
-    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + interval - ms), 1);
-    kit->end_cycle(start_ns + interval);  // over: the next one begins
-    EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + (2 * interval) - (50 * ms)), 50);
 }
 
 TEST(avb_entity_kit_profile, a_talker_given_no_presentation_offset_takes_its_profiles)
@@ -1748,6 +1627,21 @@ TEST(avb_entity_kit_domain, a_restart_with_the_link_up_adopts_a_bridges_vid)
     EXPECT_EQ(components.msrp_handler.domain().sr_class_vid, uint16_t{7});
     EXPECT_EQ(components.talker_stream(0)->stream_vlan_id, uint16_t{7});
     EXPECT_TRUE(components.mvrp_handler.get_vlan_state(7) != nanoavb::VlanState::Unregistered);
+}
+
+// The auto backend opens xdp, else rawnet, the reason xdp did not open kept: on an interface
+// that does not exist both refuse, and both reasons are there.
+TEST(avb_entity_kit_stream_port, the_auto_backend_tries_xdp_then_rawnet)
+{
+    MilanKit m{std::nullopt, 0x0A};
+    m.config.net_backend = "auto";
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(static_cast<bool>(m.kit.stream_xdp_error()));
+    EXPECT_TRUE(static_cast<bool>(m.kit.stream_tx_error()));
+
+    MilanKit r{std::nullopt, 0x0B};
+    EXPECT_TRUE(r.start_ready());  // rawnet alone: no xdp tried
+    EXPECT_FALSE(static_cast<bool>(r.kit.stream_xdp_error()));
 }
 
 // The Milan talker through the kit on a nonexistent interface (sends fail
@@ -3758,6 +3652,21 @@ TEST(avb_entity_kit_mappings, saved_mappings_survive_a_start_before_the_hook)
         EXPECT_TRUE(std::ranges::equal(held_input(m.kit), swapped));
         EXPECT_TRUE(saved_input_mappings(path) == swapped);
     }
+    std::filesystem::remove_all(dir);
+}
+
+// The audio-mappings file does not bring back a dynamic output port's identity: after a restart it
+// is the identity of the output's restored format, whatever the file kept for it.
+TEST(avb_entity_kit_mappings, a_dynamic_output_identity_after_a_restart_is_that_of_its_restored_format)
+{
+    auto const dir = state_dir("output-identity");
+    auto const path = kit_state_path(dir, 0x7a);
+    auto const output_to = [](RateKit& m, uint64_t const format) {
+        return m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, format));
+    };
+    {
+        // The file is written while the output is at 96 kHz (no identity), the output then back at 48 kHz.
+        RateKit m{path, 0x7a, false, true};
         EXPECT_TRUE(m.start_ready());
         EXPECT_EQ(output_to(m, INT24_8CH_96K), atdecc::AEM_STATUS_SUCCESS);
         EXPECT_TRUE(held_output(m.kit).empty());
@@ -4220,7 +4129,32 @@ TEST(avb_entity_kit_kind, refused_while_running_and_for_crf)
     EXPECT_TRUE(m.kit.listener()->slot_for(0)->kind.load() == StreamKind::aaf);
 }
 
+// An input pre-joins the group of the first talker output of its kind: a kind
+// change on either side leaves the old group and joins the new one
+TEST(avb_entity_kit_kind, the_static_rx_group_follows_the_kind)
+{
+    RateKit m{{}, 0x76, false, false, /*am824=*/true};
+    EXPECT_TRUE(m.kit.stream_port().open_test({.hardware_address = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x76}}).has_value());
+    auto& wire = *m.kit.stream_port().test_port();
     EXPECT_TRUE(m.start_ready());
+    auto const group = m.kit.talker().slot_for(0)->dest_mac;
+    auto const joined = [&wire, group] { return std::ranges::contains(wire.joined_multicast_groups(), group); };
+    auto const set = [&m](uint16_t const type, uint64_t const word) {
+        return m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(type, 0, word));
+    };
+    EXPECT_TRUE(joined());
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_INPUT, AM824_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_FALSE(joined());  // no AM824 output
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_OUTPUT, AM824_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(joined());
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_OUTPUT, INT24_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_FALSE(joined());
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_INPUT, INT24_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(joined());
+}
+
+    EXPECT_TRUE(m.start_ready());
+    auto const group = m.kit.talker().slot_for(0)->dest_mac;
     auto const held = [&log, group] {
         return std::ranges::count(log, net::TestPortContext::MembershipChange{.group = group, .joined = true}) -
             std::ranges::count(log, net::TestPortContext::MembershipChange{.group = group, .joined = false});

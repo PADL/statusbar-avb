@@ -15,6 +15,7 @@
 #include "statusbar/avtp/avtp_crf.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
+#include "statusbar/net/net_test_port.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/test/test.hpp"
 
@@ -23,7 +24,9 @@
 #include <atomic>
 #include <cstdint>
 #include <memory_resource>
+#include <random>
 #include <span>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -298,8 +301,8 @@ TEST(talker_streams, external_kick_needs_a_port)
     EXPECT_FALSE(talker.set_external_kick(true));
     EXPECT_FALSE(talker.external_kick());
     EXPECT_TRUE(talker.set_external_kick(false));
-    talker.flush_tx();  // no port: nothing happens, nothing crashes
-    talker.kick_tx();
+    EXPECT_TRUE(talker.flush_tx().has_value());  // no port: nothing happens, nothing crashes
+    EXPECT_TRUE(talker.kick_tx().has_value());
 }
 
 TEST(talker_streams, close_tx_lets_a_restart_open_the_streams_afresh)
@@ -839,6 +842,27 @@ TEST(talker_offload, what_it_sent_counts_as_the_kit_s_own_and_the_kit_goes_on_fr
     EXPECT_EQ(aaf.sequence_num, uint8_t{12});  // nothing sent: nothing moves
     EXPECT_EQ(c->pdus.load(), 12U);
     EXPECT_EQ(c->mr_toggles.load(), 0U);
+}
+
+// AVTPDUs the data plane numbered but did not send move the sequence on, as a lost AVTPDU's would, and count nowhere
+TEST(talker_offload, dropped_avtpdus_move_the_sequence_and_count_nowhere)
+{
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    auto& slot = open_aaf_output(talker, 3);
+    EXPECT_TRUE(slot.aaf.has_value());
+    (void)talker.notify_offload_sent(slot, true, Sent{.pdus = 4, .next_sequence = 4});
+    auto const header = talker.notify_offload_sent(slot, true, Sent{.next_sequence = 7, .dropped = 3});
+    EXPECT_EQ(header.sequence_num, uint8_t{7});
+    EXPECT_EQ(slot.aaf->sequence_num, uint8_t{7});  // the kit's own path goes on past them
+    auto const* const c = talker.tx_counters(3);
+    EXPECT_EQ(c->pdus.load(), 4U);
+    EXPECT_EQ(slot.tx_packets, 4U);
+    (void)talker.notify_offload_sent(slot, true, Sent{.pdus = 1, .next_sequence = 10, .dropped = 2});
+    EXPECT_EQ(slot.aaf->sequence_num, uint8_t{10});
+    EXPECT_EQ(c->pdus.load(), 5U);
 }
 
 TEST(talker_offload, the_stream_starts_and_stops_as_its_gate_and_stop_streaming_have_it)
@@ -1802,7 +1826,740 @@ TEST(raw_am824, refusals_keep_the_context_and_tu_is_carried)
     EXPECT_FALSE(avtp::am824_parse_header(frame)->stream_header.tu());
 }
 
+//
+// The whole transmit path over a StreamPort on an in-process test port
+//
+
+namespace {
+
+/// The 802.1Q-tagged Ethernet header build_stream_frame writes ahead of the AVTPDU.
+constexpr size_t VLAN_HEADER_LENGTH = 18;
+
+/// @p port opened on an in-process test port (frames timed when @p launch_time), and that port.
+auto open_test_port(avb_entity::StreamPort& port, bool const launch_time = false) -> net::TestPortContext&
+{
+    EXPECT_TRUE(port.open_test({.hardware_address = kPortMac}, launch_time).has_value());
+    return *port.test_port();
+}
+
+}  // namespace
+
+// An AAF frame committed on the port is byte-for-byte the frame the AF_PACKET
+// path sends: the tagged header with the talker's VID and PCP in front of the
+// AVTPDU serialize_aaf_raw builds; a VID change retags the next frame.
+TEST(talker_port, aaf_frame_is_the_tagged_frame_send_vlan_builds)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    auto const spec = spec_of(0, 0x020702200200C000ULL);  // AAF 96 kHz INT_32 8 ch
+    EXPECT_TRUE(talker.open_stream(spec, kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* slot = talker.slot_for(0);
+    EXPECT_TRUE(slot != nullptr && slot->aaf.has_value());
+
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t> payload, uint32_t, uint64_t first_index, uint64_t) {
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<uint8_t>(first_index + i);
+        }
+        return true;
+    };
+    auto twin = *slot->aaf;
+    uint64_t const pts = 0x0000'0002'0000'1000ULL;
+    EXPECT_TRUE(talker.transmit_aaf_raw(*slot, 1200, pts, 12, render));
+    std::array<uint8_t, 512> expected{};
+    size_t const len = avb_entity::serialize_aaf_raw(twin, expected, 12, 1200, pts, render);
+    EXPECT_EQ(len, avtp::AafPdu::HEADER_LENGTH + (12U * 8U * 4U));
+    auto const first = wire.pop_tx();
+    EXPECT_TRUE(first.has_value());
+    EXPECT_TRUE(same_bytes(first->frame, vlan_frame(std::span{expected}.first(len), 2, 3)));
+
+    talker.set_vlan(0x123, 3);
+    EXPECT_TRUE(talker.transmit_aaf_raw(*slot, 1212, pts + 125'000, 12, render));
+    size_t const len2 = avb_entity::serialize_aaf_raw(twin, expected, 12, 1212, pts + 125'000, render);
+    auto const second = wire.pop_tx();
+    EXPECT_TRUE(second.has_value());
+    EXPECT_TRUE(same_bytes(second->frame, vlan_frame(std::span{expected}.first(len2), 0x123, 3)));
+    EXPECT_EQ(slot->tx_packets, uint64_t{2});
+}
+
+namespace {
+
+/// One raw AAF frame sent on @p port (opened single threaded or not): its payload's size, and
+/// whether it was rendered in the port's frame, both read while the talker lives.
+auto rendered_in_port(avb_entity::StreamPort& port, bool const single_threaded) -> std::pair<size_t, bool>
+{
+    EXPECT_TRUE(port.set_single_threaded(single_threaded).has_value());
+    open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    std::span<uint8_t const> rendered;
+    avb_entity::StreamRawRenderFn const render = [&rendered](std::span<uint8_t> payload, uint32_t, uint64_t, uint64_t) {
+        rendered = payload;
+        return true;
+    };
+    EXPECT_TRUE(talker.transmit_aaf_raw(*talker.slot_for(0), 1200, 0x2'0000'1000ULL, 12, render));
+    EXPECT_EQ(talker.slot_for(0)->tx_packets, uint64_t{1});
+    auto const sent = port.test_port()->pop_tx();
+    EXPECT_TRUE(sent.has_value() && sent->frame.size() == VLAN_HEADER_LENGTH + avtp::AafPdu::HEADER_LENGTH + rendered.size());
+    return {rendered.size(), port.test_port()->holds(rendered)};
+}
+
+}  // namespace
+
+// On a port one thread drives, a raw AAF frame is rendered straight into the port's slot behind
+// the header; on a serialized one it is rendered outside the guard, then copied into the slot.
+TEST(talker_port, a_single_threaded_port_renders_in_the_slot)
+{
+    avb_entity::StreamPort single;
+    auto const [in_place, held] = rendered_in_port(single, true);
+    EXPECT_EQ(in_place, size_t{12 * 8 * 4});
+    EXPECT_TRUE(held);
+    avb_entity::StreamPort shared;
+    auto const [staged, staged_held] = rendered_in_port(shared, false);
+    EXPECT_EQ(staged, size_t{12 * 8 * 4});
+    EXPECT_FALSE(staged_held);
+}
+
+// A frame rendered in the port's slot is tagged as a staged one is: with the VID and the priority in force, which a
+// Domain adopted from the wire moves (set_vlan), not the configured priority.
+TEST(talker_port, a_frame_rendered_in_the_slot_carries_the_priority_in_force)
+{
+    for (bool const single_threaded : {true, false}) {
+        avb_entity::StreamPort port;
+        EXPECT_TRUE(port.set_single_threaded(single_threaded).has_value());
+        auto& wire = open_test_port(port);
+        ptpclient::MediaClockGenerator const media_clock{};
+        std::atomic<int64_t> const last_gptp_ns{0};
+        avb_entity::TalkerStreams talker{
+            avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+            media_clock,
+            last_gptp_ns,
+            std::pmr::get_default_resource()};
+        EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+        EXPECT_TRUE(talker.open_tx(port).has_value());
+        talker.set_vlan(0x123, 5);
+        avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+        EXPECT_TRUE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 0x2'0000'1000ULL, 12, render));
+        auto const sent = wire.pop_tx();
+        EXPECT_TRUE(sent.has_value() && sent->frame.size() > VLAN_HEADER_LENGTH);
+        // TCI after the TPID: PCP 5, VID 0x123.
+        EXPECT_TRUE(sent.has_value() && same_bytes(std::span{sent->frame}.subspan(14, 2), std::array<uint8_t, 2>{0xA1, 0x23}));
+    }
+}
+
+// On a timed port one thread drives, a raw frame is still rendered in the slot, and receives its launch
+// time after the render: the time the port records is the frame's, in commit order.
+TEST(talker_port, a_timed_single_threaded_port_renders_in_the_slot_and_times_it_after)
+{
+    avb_entity::StreamPort port;
+    EXPECT_TRUE(port.set_single_threaded(true).has_value());
+    auto& wire = open_test_port(port, /*launch_time=*/true);
+    port.set_phc_clock([] { return int64_t{4'999'000'000}; });
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    std::span<uint8_t const> rendered;
+    avb_entity::StreamRawRenderFn const render = [&rendered](std::span<uint8_t> payload, uint32_t, uint64_t, uint64_t) {
+        rendered = payload;
+        return true;
+    };
+    avb_entity::StreamRawRenderFn const refuse = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return false; };
+    EXPECT_FALSE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 5'002'000'000, 12, refuse, 5'000'500'000));
+    EXPECT_TRUE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 5'002'000'000, 12, render, 5'000'000'000));
+    EXPECT_TRUE(wire.holds(rendered));
+    auto const sent = wire.pop_tx();
+    EXPECT_TRUE(sent.has_value() && sent->launch_time_ns == 5'000'000'000);  // the refused frame held no place
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
+}
+
+// A frame sent by destination alone is the tagged frame around the payload, untimed and
+// counted on no slot.
+TEST(talker_port, a_frame_by_destination_is_the_tagged_frame_untimed)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3}, media_clock, last_gptp_ns, nullptr};
+    talker.send_stream_frame(kDest, std::array<uint8_t, 4>{0x02, 0x00, 0x00, 0x00});  // no port yet: nothing
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    std::array<uint8_t, 4> const payload{0x02, 0x81, 0x00, 0x07};
+    talker.send_stream_frame(kDest, payload);
+    auto const sent = wire.pop_tx();
+    EXPECT_TRUE(sent.has_value() && same_bytes(sent->frame, vlan_frame(payload, 2, 3)) && sent->launch_time_ns == 0);
+    EXPECT_EQ(wire.tx_pending(), size_t{0});
+}
+
+// A CRF PDU committed on the port is likewise the tagged frame around what
+// serialize_crf_raw builds.
+TEST(talker_port, crf_frame_is_the_tagged_frame_send_vlan_builds)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3}, media_clock, last_gptp_ns, nullptr};
+    EXPECT_TRUE(talker.open_stream(spec_of(1, 0x041060010000BB80ULL), kStreamId, kDest).has_value());  // Milan CRF
+    EXPECT_TRUE(talker.open_tx(port).has_value());
     auto* slot = talker.slot_for(1);
+    EXPECT_TRUE(slot != nullptr && slot->crf.has_value());
+
+    auto twin = *slot->crf;
+    std::array<uint64_t, 1> const ts{0x0123'4567'89AB'CDEFULL};
+    EXPECT_TRUE(talker.transmit_crf_raw(*slot, ts));
+    std::array<uint8_t, avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE> expected{};
+    EXPECT_EQ(avb_entity::serialize_crf_raw(twin, expected, ts), expected.size());
+    auto const sent = wire.pop_tx();
+    EXPECT_TRUE(sent.has_value());
+    EXPECT_TRUE(same_bytes(sent->frame, vlan_frame(expected, 2, 3)));
+    EXPECT_EQ(sent->frame.size(), VLAN_HEADER_LENGTH + expected.size());
+}
+
+// The float AM824 and AAF paths serialize into the port's window too: the
+// frame carries the tagged header and their AVTPDU.
+TEST(talker_port, float_paths_serialize_into_the_port_window)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    std::vector<float> const src(12U * 8U, 0.5F);
+
+    talker.transmit_aaf(*talker.slot_for(0), realtime::GptpClock0::from_ns(1'000'000), 12, src);
+    auto const aaf = wire.pop_tx();
+    EXPECT_TRUE(aaf.has_value());
+    EXPECT_EQ(aaf->frame.size(), VLAN_HEADER_LENGTH + avtp::AafPdu::HEADER_LENGTH + (12U * 8U * 4U));
+    std::span<uint8_t const> const frame = aaf->frame;
+    auto const header = vlan_frame({}, 2, 3);
+    EXPECT_TRUE(same_bytes(frame.first(18), header));
+    EXPECT_EQ(frame[18], avtp::AvtpSubtype::aaf);
+}
+
+// A transmit that sends nothing leaves no frame on the port, and flush()
+// reaches the port once a call.
+TEST(talker_port, a_refused_render_commits_nothing_and_flush_reaches_the_port)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.flush_tx().has_value());  // no port yet: nothing to flush
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* slot = talker.slot_for(0);
+    avb_entity::StreamRawRenderFn const refuse = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return false; };
+    EXPECT_FALSE(talker.transmit_aaf_raw(*slot, 0, 1'000'000, 12, refuse));
+    EXPECT_EQ(wire.tx_pending(), size_t{0});
+    EXPECT_EQ(slot->aaf->sequence_num, uint8_t{0});
+    EXPECT_TRUE(talker.flush_tx().has_value());
+    EXPECT_TRUE(talker.flush_tx().has_value());
+    EXPECT_EQ(wire.tx_flushes(), size_t{2});
+}
+
+// Each raw transmit hands a timed port the launch time it was given (when the frame is due on the
+// wire), in commit order; an untimed frame goes at the PHC's now, after the last. A port without
+// launch time, or without a PHC, is told 0 and sends at once.
+TEST(talker_port, each_frame_carries_its_launch_time_to_the_port)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port, /*launch_time=*/true);
+    port.set_phc_clock([] { return int64_t{4'999'000'000}; });  // 1 ms before the first is due
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_stream(spec_of(1, 0x041060010000BB80ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t> payload, uint32_t, uint64_t, uint64_t) {
+        std::ranges::fill(payload, uint8_t{0x5A});
+        return true;
+    };
+    uint64_t const pts = 5'002'000'000;  // presented 2 ms after it is due
+    EXPECT_TRUE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, pts, 12, render, pts - 2'000'000));
+    std::array<uint64_t, 1> const ts{pts + 125'000};
+    EXPECT_TRUE(talker.transmit_crf_raw(*talker.slot_for(1), ts, 5'000'125'000));
+    EXPECT_TRUE(talker.transmit_aaf_raw(*talker.slot_for(0), 12, pts + 125'000, 12, render));
+    auto const first = wire.pop_tx();
+    auto const second = wire.pop_tx();
+    auto const third = wire.pop_tx();
+    EXPECT_TRUE(first && second && third);
+    EXPECT_EQ(first->launch_time_ns, int64_t{5'000'000'000});
+    EXPECT_EQ(second->launch_time_ns, int64_t{5'000'125'000});
+    EXPECT_EQ(third->launch_time_ns, second->launch_time_ns);  // now is earlier: held at the last
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{1});
+
+    avb_entity::StreamPort untimed;
+    auto& untimed_wire = open_test_port(untimed);
+    EXPECT_TRUE(talker.open_tx(untimed).has_value());
+    EXPECT_TRUE(talker.transmit_crf_raw(*talker.slot_for(1), ts, 5'000'250'000));
+    auto const sent = untimed_wire.pop_tx();
+    EXPECT_TRUE(sent.has_value() && sent->launch_time_ns == 0);
+}
+
+// A frame the port refuses (a full ring) consumes no sequence number and is
+// not counted; the next accepted frame carries the number it would have.
+TEST(talker_port, a_refused_commit_consumes_no_sequence_number)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_stream(spec_of(1, 0x041060010000BB80ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* aaf = talker.slot_for(0);
+    auto* crf = talker.slot_for(1);
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t> payload, uint32_t, uint64_t, uint64_t) {
+        std::ranges::fill(payload, uint8_t{0x5A});
+        return true;
+    };
+    std::array<uint64_t, 1> const ts{1'000'000};
+
+    wire.refuse_commits(true);
+    EXPECT_FALSE(talker.transmit_aaf_raw(*aaf, 0, 1'000'000, 12, render));
+    EXPECT_FALSE(talker.transmit_crf_raw(*crf, ts));
+    EXPECT_EQ(aaf->aaf->sequence_num, uint8_t{0});
+    EXPECT_EQ(crf->crf->sequence_num, uint8_t{0});
+    EXPECT_EQ(aaf->tx_packets, uint64_t{0});
+    EXPECT_EQ(talker.tx_counters(0)->pdus.load(), 0U);
+    EXPECT_EQ(wire.tx_pending(), size_t{0});
+
+    wire.refuse_commits(false);
+    EXPECT_TRUE(talker.transmit_aaf_raw(*aaf, 0, 1'000'000, 12, render));
+    EXPECT_TRUE(talker.transmit_crf_raw(*crf, ts));
+    auto const sent_aaf = wire.pop_tx();
+    auto const sent_crf = wire.pop_tx();
+    EXPECT_TRUE(sent_aaf.has_value() && sent_crf.has_value());
+    if (sent_aaf && sent_crf) {
+        EXPECT_EQ(sent_aaf->frame[18 + 2], uint8_t{0});  // AAF sequence_num
+        EXPECT_EQ(sent_crf->frame[18 + 2], uint8_t{0});  // CRF sequence_num
+    }
+    EXPECT_EQ(aaf->aaf->sequence_num, uint8_t{1});
+    EXPECT_EQ(aaf->tx_packets, uint64_t{1});
+}
+
+// On a port checked at the kick (StreamPortConfig::late_at_kick), a frame the ring refuses is withdrawn by the talker:
+// the next frame is not held at its time and is the only one flush_tx() counts late; with the kick another thread's,
+// flush_tx() checks nothing.
+TEST(talker_port, at_the_kick_a_refused_commit_holds_no_place_and_flush_counts_the_rest)
+{
+    avb_entity::StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = kPortMac}, true, /*late_at_kick=*/true).has_value());
+    auto& wire = *port.test_port();
+    int64_t phc = 5'000'000'000;
+    port.set_phc_clock([&phc] { return phc; });
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_stream(spec_of(1, 0x041060010000BB80ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    std::array<uint64_t, 1> const ts{5'001'000'000};
+    wire.refuse_commits(true);
+    EXPECT_FALSE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 5'002'000'000, 12, render, 5'000'500'000));
+    EXPECT_FALSE(talker.transmit_crf_raw(*talker.slot_for(1), ts, 5'000'400'000));
+    wire.refuse_commits(false);
+    EXPECT_TRUE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 5'002'000'000, 12, render, 5'000'100'000));
+    auto const sent = wire.pop_tx();
+    EXPECT_TRUE(sent.has_value() && sent->launch_time_ns == 5'000'100'000);  // not held at a refused frame's time
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
+    phc = 5'000'150'000;
+    EXPECT_TRUE(talker.flush_tx().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});
+    phc = 5'000'200'000;
+    EXPECT_TRUE(talker.transmit_crf_raw(*talker.slot_for(1), ts, 5'000'250'000));
+    EXPECT_TRUE(talker.set_external_kick(true));
+    phc = 5'000'300'000;
+    EXPECT_TRUE(talker.flush_tx().has_value());
+    EXPECT_TRUE(talker.kick_tx().has_value());
+    EXPECT_TRUE(talker.set_external_kick(false));
+    EXPECT_TRUE(talker.flush_tx().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});  // the externally kicked frame is not counted
+}
+
+// On a port whose launch window has a horizon and no send_untimed, a frame due past the horizon is dropped by the
+// talker, staged or rendered in place: nothing reaches the wire, it is counted, and the next frame keeps its own time.
+TEST(talker_port, a_frame_past_the_window_s_horizon_is_dropped)
+{
+    for (bool const single : {false, true}) {
+        avb_entity::StreamPort port;
+        EXPECT_TRUE(port.set_single_threaded(single).has_value());
+        EXPECT_TRUE(port.open_test({.hardware_address = kPortMac}, true).has_value());
+        EXPECT_EQ(port.writes_in_place(), single);
+        auto& wire = *port.test_port();
+        port.set_phc_clock([] { return int64_t{5'000'000'000}; });
+        port.set_launch_window({.horizon_ns = 1'000'000});
+        ptpclient::MediaClockGenerator const media_clock{};
+        std::atomic<int64_t> const last_gptp_ns{0};
+        avb_entity::TalkerStreams talker{
+            avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+            media_clock,
+            last_gptp_ns,
+            std::pmr::get_default_resource()};
+        EXPECT_TRUE(talker.open_stream(spec_of(0, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+        EXPECT_TRUE(talker.open_tx(port).has_value());
+        avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+        EXPECT_FALSE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 5'009'000'000, 12, render, 5'005'000'000));
+        EXPECT_FALSE(wire.pop_tx().has_value());
+        EXPECT_TRUE(talker.transmit_aaf_raw(*talker.slot_for(0), 0, 5'002'000'000, 12, render, 5'000'100'000));
+        auto const sent = wire.pop_tx();
+        EXPECT_EQ(sent ? sent->launch_time_ns : int64_t{-1}, int64_t{5'000'100'000});
+        EXPECT_EQ(port.out_of_window(), uint64_t{1});
+        EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
+    }
+}
+
+// A 96 kHz AM824 stream under a 48 kHz media clock (reformatted from 48 kHz) is labelled 96 kHz on
+// the wire by both the raw and the float paths; the raw frame is the tagged frame around what
+// serialize_am824_raw builds, and a refused commit consumes no sequence number.
+TEST(talker_port, am824_frames_carry_the_streams_own_rate)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x00a0020240000200ULL), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.reformat_stream(spec_of(0, 0x00a0040240000200ULL)).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* slot = talker.slot_for(0);
+    EXPECT_TRUE(slot != nullptr && slot->am824.has_value());
+
+    auto twin = *slot->am824;
+    uint64_t const pts = 0x0000'0002'0000'1000ULL;
+    EXPECT_TRUE(talker.transmit_am824_raw(*slot, 9600, pts, 12, am824_render(2)));
+    std::array<uint8_t, 512> expected{};
+    size_t const len = avb_entity::serialize_am824_raw(twin, expected, 12, 9600, pts, am824_render(2));
+    EXPECT_EQ(len, avtp::Am824Pdu::HEADER_LENGTH + (12U * 2U * 4U));
+    auto const raw = wire.pop_tx();
+    EXPECT_TRUE(raw.has_value());
+    EXPECT_TRUE(same_bytes(raw->frame, vlan_frame(std::span{expected}.first(len), 2, 3)));
+    auto const raw_pdu = avtp::am824_parse_header(std::span<uint8_t const>{raw->frame}.subspan(18));
+    EXPECT_TRUE(raw_pdu.has_value() && raw_pdu->sample_rate() == avtp::Am824SampleRate::rate_96_khz);
+
+    std::vector<float> const src(12U * 2U, 0.25F);
+    talker.transmit_am824(*slot, realtime::GptpClock0::from_ns(1'000'000), 12, src);
+    auto const decoded = wire.pop_tx();
+    EXPECT_TRUE(decoded.has_value());
+    auto const float_pdu = avtp::am824_parse_header(std::span<uint8_t const>{decoded->frame}.subspan(18));
+    EXPECT_TRUE(float_pdu.has_value() && float_pdu->sample_rate() == avtp::Am824SampleRate::rate_96_khz);
+
+    wire.refuse_commits(true);
+    uint8_t const seq = slot->am824->sequence_num;
+    EXPECT_FALSE(talker.transmit_am824_raw(*slot, 9612, pts + 125'000, 12, am824_render(2)));
+    EXPECT_EQ(slot->am824->sequence_num, seq);
+    wire.refuse_commits(false);
+
+    // not an AM824 slot: nothing sent
+    EXPECT_TRUE(talker.open_stream(spec_of(1, 0x020702200200C000ULL), kStreamId, kDest).has_value());
+    EXPECT_FALSE(talker.transmit_am824_raw(*talker.slot_for(1), 0, pts, 12, am824_render(2)));
+    EXPECT_EQ(wire.tx_pending(), size_t{0});
+}
+
+// A stream re-shaped from AAF to AM824 and back (reformat_stream) sends the new kind's PDUs, its
+// sequence numbers going on across each change; the AAF reframer goes and comes with the kind.
+TEST(talker_port, a_kind_change_sends_the_new_kind_with_continuing_sequence_numbers)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    constexpr uint64_t AAF_48K_INT32_2CH = 0x0205022000806000ULL;
+    EXPECT_TRUE(talker.open_stream(spec_of(0, AAF_48K_INT32_2CH), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* const slot = talker.slot_for(0);
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    std::vector<std::pair<uint8_t, uint8_t>> sent;  // (subtype, sequence_num)
+    auto const pop = [&wire, &sent] {
+        while (auto const frame = wire.pop_tx()) {
+            sent.emplace_back(frame->frame[18], frame->frame[18 + 2]);
+        }
+    };
+    uint64_t index = 0;
+    for (int i = 0; i < 3; ++i, index += 6) {
+        EXPECT_TRUE(talker.transmit_aaf_raw(*slot, index, 1'000'000 + index, 6, render));
+    }
+    EXPECT_TRUE(talker.reformat_stream(spec_of(0, 0x00a0020240000200ULL)).has_value());
+    EXPECT_TRUE(slot->am824.has_value() && !slot->aaf.has_value() && !slot->reframer.has_value());
+    EXPECT_FALSE(talker.transmit_aaf_raw(*slot, index, 1'000'000 + index, 6, render));
+    for (int i = 0; i < 2; ++i, index += 6) {
+        EXPECT_TRUE(talker.transmit_am824_raw(*slot, index, 1'000'000 + index, 6, am824_render(2)));
+    }
+    EXPECT_TRUE(talker.reformat_stream(spec_of(0, AAF_48K_INT32_2CH)).has_value());
+    EXPECT_TRUE(slot->aaf.has_value() && !slot->am824.has_value() && slot->reframer.has_value());
+    EXPECT_FALSE(talker.transmit_am824_raw(*slot, index, 1'000'000 + index, 6, am824_render(2)));
+    EXPECT_TRUE(talker.transmit_aaf_raw(*slot, index, 1'000'000 + index, 6, render));
+    pop();
+    EXPECT_EQ(sent.size(), size_t{6});
+    for (size_t i = 0; i < sent.size(); ++i) {
+        bool const am824 = i == 3 || i == 4;
+        EXPECT_EQ(sent[i].first, am824 ? avtp::AvtpSubtype::iec_61883_iidc : avtp::AvtpSubtype::aaf);
+        EXPECT_EQ(sent[i].second, static_cast<uint8_t>(i));
+    }
+    auto const crf = spec_of(0, 0x041060010000BB80ULL);
+    EXPECT_FALSE(talker.reformat_stream(crf).has_value());  // never to CRF
+    EXPECT_TRUE(slot->aaf.has_value());
+}
+
+//
+// Stream frame templates
+//
+
+namespace {
+
+/// An AAF format word (IEEE 1722-2016 Clause 7.3.4): nsr, sample format, bit depth, channels, samples per frame.
+constexpr auto aaf_word(
+    uint8_t const nsr, avtp::AafFormat const format, uint8_t const depth, uint16_t const channels, uint16_t const samples)
+    -> uint64_t
+{
+    return (uint64_t{avtp::AvtpSubtype::aaf} << 56U) | (uint64_t{nsr} << 48U) | (uint64_t{static_cast<uint8_t>(format)} << 40U) |
+        (uint64_t{depth} << 32U) | (uint64_t{channels} << 22U) | (uint64_t{samples} << 12U);
+}
+
+constexpr std::array<uint64_t, 4> kTemplateFormats{
+    aaf_word(0x07, avtp::AafFormat::int_32bit, 32, 8, 12),
+    aaf_word(0x05, avtp::AafFormat::int_24bit, 24, 2, 6),
+    aaf_word(0x05, avtp::AafFormat::int_16bit, 16, 1, 6),
+    aaf_word(0x09, avtp::AafFormat::float_32bit, 32, 4, 24)};
+
+/// A render writing each payload byte from the packet's first index.
+avb_entity::StreamRawRenderFn const kPatternRender = [](std::span<uint8_t> payload, uint32_t, uint64_t first_index, uint64_t) {
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>(first_index + (i * 7U));
+    }
+    return true;
+};
+
+/// Whether @p frame is @p tmpl written with @p sequence, @p timestamp, @p mr and @p tu, then @p payload_length octets.
+auto is_template_frame(
+    avb_entity::StreamFrameTemplate const& tmpl,
+    std::span<uint8_t const> const frame,
+    size_t const payload_length,
+    uint8_t const sequence,
+    uint32_t const timestamp,
+    bool const mr,
+    bool const tu) -> bool
+{
+    std::array<uint8_t, avb_entity::StreamFrameTemplate::CAPACITY> expected{};
+    return tmpl.write(sequence, timestamp, mr, tu, expected) && frame.size() == tmpl.length + payload_length &&
+        same_bytes(frame.first(tmpl.length), std::span{expected}.first(tmpl.length));
+}
+
+}  // namespace
+
+// A template patched with random fields equals serialize_aaf_raw() behind build_stream_frame() byte for byte, over
+// random streams, formats, channel counts, frames, destinations, VIDs and PCPs.
+TEST(talker_template, a_patched_template_equals_the_serialized_frame)
+{
+    std::mt19937 rng{0x1722};
+    constexpr std::array<avtp::AafFormat, 4> formats{
+        avtp::AafFormat::float_32bit, avtp::AafFormat::int_32bit, avtp::AafFormat::int_24bit, avtp::AafFormat::int_16bit};
+    std::array<uint8_t, net::MAX_ETHERNET_PAYLOAD + 32> serialized{};
+    std::array<uint8_t, net::MAX_ETHERNET_PAYLOAD + 32> frame{};
+    for (int k = 0; k < 2000; ++k) {
+        auto const format = formats[rng() % formats.size()];
+        auto const channels = static_cast<uint16_t>(1 + (rng() % 64));
+        auto const frames = static_cast<uint16_t>(1 + (rng() % 24));
+        ieee::Eui48 dest{};
+        for (auto& b : dest.value) {
+            b = static_cast<uint8_t>(rng());
+        }
+        tsn::StreamId const id{dest, static_cast<uint16_t>(rng())};
+        avtp::AafStreamOutputContext ctx{id, format, avtp::AafSampleRate::rate_48_khz, channels, 24, /*pres_offset=*/0};
+        ctx.sequence_num = static_cast<uint8_t>(rng());
+        auto const vid = static_cast<uint16_t>(rng() & 0x0FFFU);
+        auto const pcp = static_cast<uint8_t>(rng() & 0x07U);
+        uint64_t const pts = (uint64_t{rng()} << 32U) | rng();
+        bool const tu = (rng() & 1U) != 0;
+        bool const mr = (rng() & 1U) != 0;
+        auto const tmpl = avb_entity::aaf_frame_template(ctx, frames, avb_entity::stream_frame_header(dest, kPortMac, vid, pcp));
+        uint8_t const sequence = ctx.sequence_num;
+        size_t const pdu = avb_entity::serialize_aaf_raw(
+            ctx, std::span{serialized}.first(net::MAX_ETHERNET_PAYLOAD), frames, 0, pts, kPatternRender, tu, mr);
+        EXPECT_EQ(tmpl.has_value(), pdu != 0);
+        if (!tmpl || pdu == 0) {
+            continue;
+        }
+        size_t const length = avb_entity::build_stream_frame(frame, dest, kPortMac, vid, pcp, std::span{serialized}.first(pdu));
+        EXPECT_TRUE(is_template_frame(
+            *tmpl,
+            std::span{frame}.first(length),
+            pdu - avtp::AafPdu::HEADER_LENGTH,
+            sequence,
+            static_cast<uint32_t>(pts),
+            mr,
+            tu));
+    }
+}
+
+//
+// A talker stream offloaded from the kit
+//
+
+// Each change of an open stream's frames is told, its template then the new one: a new VID or PCP for every open
+// stream, a new destination for its stream; a set_vlan() or set_destination() that changes nothing tells nothing,
+// and neither does reformat_stream(), whose change the kit tells once the entity accepted it.
+TEST(talker_offload, a_new_vid_pcp_or_format_is_told_as_a_change_of_the_frames)
+{
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, aaf_word(0x05, avtp::AafFormat::int_32bit, 32, 8, 6)), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_stream(spec_of(1, 0x041060010000BB80ULL), kStreamId, kDest).has_value());  // Milan CRF
+    std::vector<uint16_t> told;
+    talker.set_on_frames_changed([&told](uint16_t const idx) { told.push_back(idx); });
+    talker.set_vlan(2, 3);
+    EXPECT_TRUE(told.empty());
+    talker.set_vlan(5, 3);
+    EXPECT_TRUE(told == (std::vector<uint16_t>{0, 1}));
+    talker.set_vlan(5, 6);
+    EXPECT_TRUE(told == (std::vector<uint16_t>{0, 1, 0, 1}));
+    auto const tagged = talker.frame_template(0, kPortMac);
+    EXPECT_TRUE(tagged && same_bytes(std::span{tagged->bytes}.subspan(14, 2), std::array<uint8_t, 2>{0xC0, 0x05}));
+
+    ieee::Eui48 const moved{0x91, 0xE0, 0xF0, 0x00, 0xFE, 0x42};
+    talker.set_destination(1, kDest);
+    talker.set_destination(1, moved);
+    talker.set_destination(7, moved);  // no such stream
+    EXPECT_TRUE(told == (std::vector<uint16_t>{0, 1, 0, 1, 1}));
+    auto const crf = talker.frame_template(1, kPortMac);
+    EXPECT_TRUE(crf && same_bytes(std::span{crf->bytes}.first(6), moved.value));
+
+    EXPECT_TRUE(talker.reformat_stream(spec_of(0, aaf_word(0x05, avtp::AafFormat::int_32bit, 32, 2, 6))).has_value());
+    auto const narrowed = talker.frame_template(0, kPortMac);
+    EXPECT_TRUE(narrowed && same_bytes(std::span{narrowed->bytes}.subspan(38, 2), std::array<uint8_t, 2>{0x00, 48}));  // 6 x 2 x 4
+    EXPECT_EQ(told.size(), size_t{5});
+}
+
+// IEEE 1722-2016 Clause 10.4: a media clock restart toggles mr on the next CRF PDU and the bit
+// stays toggled; two requests before a PDU toggle it once; an index with no stream has none to toggle.
+TEST(talker_crf, a_toggled_restart_sets_mr_on_the_next_pdu)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x0205022000806000ULL), kStreamId, kDest).has_value());  // AAF
+    EXPECT_TRUE(talker.open_stream(spec_of(1, 0x041060010000BB80ULL), kStreamId, kDest).has_value());  // Milan CRF
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* slot = talker.slot_for(1);
+    EXPECT_FALSE(talker.toggle_media_clock_restart(5).has_value());
+    EXPECT_FALSE(talker.toggle_media_clock_restart(static_cast<uint16_t>(avb_entity::MAX_ENTITY_STREAMS)).has_value());
+
+    std::array<uint64_t, 1> const ts{1'000'000};
+    std::vector<bool> mr;
+    auto const send = [&] {
+        EXPECT_TRUE(talker.transmit_crf_raw(*slot, ts));
+        auto const sent = wire.pop_tx();
+        EXPECT_TRUE(sent.has_value());
+        auto const pdu = avtp::crf_parse_header(std::span<uint8_t const>{sent->frame}.subspan(VLAN_HEADER_LENGTH));
+        mr.push_back(pdu.has_value() && pdu->mr());
+    };
+    send();
+    EXPECT_TRUE(talker.toggle_media_clock_restart(1).has_value());
+    for (int i = 0; i < avb_entity::TalkerStreams::MR_HOLD_PDUS; ++i) {
+        send();
+    }
+    EXPECT_TRUE(talker.toggle_media_clock_restart(1).has_value());
+    EXPECT_TRUE(talker.toggle_media_clock_restart(1).has_value());
+    send();
+    send();
+    std::vector<bool> expected{false};
+    expected.insert(expected.end(), avb_entity::TalkerStreams::MR_HOLD_PDUS, true);
+    expected.insert(expected.end(), 2, false);
+    EXPECT_TRUE(mr == expected);
+    EXPECT_EQ(talker.tx_counters(1)->mr_toggles.load(), uint32_t{2});
+
+    // From another thread (a host's media tick), the request reaches the first PDU its hold allows all the same.
+    for (int i = 2; i < avb_entity::TalkerStreams::MR_HOLD_PDUS; ++i) {
+        send();
+    }
+    std::thread tick{[&talker] { EXPECT_TRUE(talker.toggle_media_clock_restart(1).has_value()); }};
+    tick.join();
+    send();
+    EXPECT_TRUE(mr.back());
+    EXPECT_EQ(talker.tx_counters(1)->mr_toggles.load(), uint32_t{3});
+}
+
+// A stop forgets each stream: a toggle is refused until a stream opens at the index again, and one
+// pending at the stop fires on nothing that reopens there.
+TEST(talker_crf, close_tx_forgets_the_open_streams)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
     constexpr uint64_t AAF = 0x0205022000806000ULL;
     constexpr uint64_t CRF = 0x041060010000BB80ULL;
     EXPECT_TRUE(talker.open_stream(spec_of(1, CRF), kStreamId, kDest).has_value());
@@ -1829,9 +2586,65 @@ TEST(raw_am824, refusals_keep_the_context_and_tu_is_carried)
     EXPECT_TRUE(talker.toggle_media_clock_restart(1).has_value());
 }
 
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
     avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
     avb_entity::StreamRawRenderFn const refuse = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return false; };
+    auto* const slot = talker.slot_for(0);
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x0205022000806000ULL), kStreamId, kDest).has_value());  // AAF
+    EXPECT_TRUE(talker.open_stream(spec_of(1, 0x00a0020240000200ULL), kStreamId, kDest).has_value());  // AM824
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    std::vector<float> const src(size_t{6} * 2, 0.25F);
+    EXPECT_TRUE(talker.toggle_media_clock_restart(0).has_value());
+    EXPECT_TRUE(talker.toggle_media_clock_restart(1).has_value());
+    talker.transmit_aaf(*talker.slot_for(0), realtime::GptpClock0::from_ns(1'000'000), 6, src);
+    auto const aaf = wire.pop_tx();
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    constexpr uint64_t AAF_48K_INT32_2CH = 0x0205022000806000ULL;
+    EXPECT_TRUE(talker.open_stream(spec_of(0, 0x00a0020240000200ULL), kStreamId, kDest).has_value());  // AM824
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* const slot = talker.slot_for(0);
+    auto const am824_mr = [&wire] {
+        auto const sent = wire.pop_tx();
+    EXPECT_TRUE(talker.reformat_stream(spec_of(0, AAF_48K_INT32_2CH)).has_value());
     avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
     constexpr uint64_t AAF = 0x0205022000806000ULL;
     avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
 namespace {
@@ -1939,6 +2752,7 @@ TEST(talker_streams, held_frames_take_slots_of_the_room_the_configuration_gives)
             for (int k = 0; k < 16; ++k) {
                 talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio);
             }
+            (void)talker.kick_tx();
             std::ranges::move(sent(port), std::back_inserter(avtpdus));
         }
         EXPECT_EQ(avtpdus.size(), size_t{48});
@@ -1973,6 +2787,8 @@ TEST(talker_streams, what_the_port_refuses_is_counted_by_the_call_refused)
     auto const send = [&] { talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio); };
 
     send();
+    EXPECT_TRUE(talker.flush_tx().has_value());
+    EXPECT_TRUE(talker.kick_tx().has_value());
     EXPECT_EQ(port.test_port()->tx_pending(), size_t{1});
     EXPECT_TRUE(talker.port_refusals() == PortRefusals{});
 
