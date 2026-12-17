@@ -872,6 +872,8 @@ struct TalkerStreams
     uint64_t first_index,
     uint64_t pts_ns,
     StreamRawRenderFn const& render,
+    bool timestamp_uncertain = false,
+    bool media_clock_restart = false) -> size_t;
 
 /// Build one AM824 frame from float samples into @p frame (zeroed first): @p samples per channel of the
 /// interleaved @p src, presented at @p now_ns plus the context's offset, tu and mr as given. The length, or 0 for none.
@@ -893,6 +895,9 @@ struct TalkerStreams
     bool timestamp_uncertain,
     bool media_clock_restart) -> size_t;
 
+/// One IEC 61883-6 AM824 frame of @p frames blocks from sample @p first_index (the DBC, mod 256) at @p pts_ns (no
+/// offset added), tu and mr as given; @p render writes frames x channels big-endian quadlets. The length (sequence
+/// advanced), or 0 with @p ctx untouched for > 32 blocks, a short @p frame or @p render false.
 [[nodiscard]] auto serialize_am824_raw(
     avtp::Am824StreamOutputContext& ctx,
     std::span<uint8_t> frame,
@@ -900,6 +905,8 @@ struct TalkerStreams
     uint64_t first_index,
     uint64_t pts_ns,
     StreamRawRenderFn const& render,
+    bool timestamp_uncertain = false,
+    bool media_clock_restart = false) -> size_t;
 
 // ---------------------------------------------------------------------------
 // CRF timestamp math (pure, socket-free -- unit-testable in isolation).
@@ -994,6 +1001,8 @@ void fill_crf_timestamps(
     avtp::CrfStreamOutputContext& ctx,
     std::span<uint8_t> frame,
     std::span<uint64_t const> timestamps,
+    bool timestamp_uncertain = false,
+    bool media_clock_restart = false) -> size_t;
 
 //
 // Stream frame templates (pure, socket-free)
