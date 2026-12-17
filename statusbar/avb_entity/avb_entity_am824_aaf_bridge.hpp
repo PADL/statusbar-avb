@@ -147,6 +147,8 @@ class AvbEntityAm824AafBridge
     auto on_timeout(uint16_t const i, TimePoint const time) -> void { kit_.on_timeout(i, time); }
     [[nodiscard]] auto state_string(uint16_t const i) const -> std::string_view { return kit_.host().state_string(i); }
     [[nodiscard]] auto net_handlers(uint16_t const i) -> nanoavb::NanoAvbNetHandlers* { return kit_.host().net_handlers(i); }
+    /// Where AVB interface @p i's gPTP state comes from (AvbEntityHost::gptp_source).
+    [[nodiscard]] auto gptp_source(uint16_t const i) const -> nanoavb::GptpStateSource const* { return kit_.host().gptp_source(i); }
     /// Interface @p i's gPTP time less interface 0's, for the timestamps of the streams on it (AvbEntityKit).
     void set_interface_time_offset(uint16_t const i, int64_t const offset_ns) noexcept
     {
@@ -156,7 +158,7 @@ class AvbEntityAm824AafBridge
     void set_interface_usable(uint16_t const i, bool const usable) noexcept { kit_.set_interface_usable(i, usable); }
     /// The TX kick off the media tick, at @p now (AvbEntityKit::kick_stream_tx), and the media tick taking
     /// it back when the kicker will not run.
-    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }
+    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { (void)kit_.kick_stream_tx(now); }
     void kick_from_media_tick() { kit_.kick_from_media_tick(); }
 
     /// The media tick (SCHED_FIFO media thread): for each packet of the wake, the media clock

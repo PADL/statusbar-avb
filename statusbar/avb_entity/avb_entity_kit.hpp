@@ -184,6 +184,8 @@ class AvbEntityKit
     void notify_grandmaster_lost() { host_.notify_grandmaster_lost(); }
     /// The Announces' gPTP path trace changed (GET_AS_PATH). Reactor thread.
     void notify_as_path_changed() { host_.notify_as_path_changed(); }
+    /// Where AVB interface @p i's gPTP state comes from (AvbEntityHost::gptp_source). Reactor thread.
+    [[nodiscard]] auto gptp_source(uint16_t const i = 0) const -> nanoavb::GptpStateSource const* { return host_.gptp_source(i); }
     void on_gptp_announce(uint16_t const avb_interface, TimePoint const time, bool const has_grandmaster)
     {
         host_.on_gptp_announce(avb_interface, time, has_grandmaster);
@@ -192,13 +194,16 @@ class AvbEntityKit
     void on_timeout(uint16_t const avb_interface, TimePoint const time) { host_.on_timeout(avb_interface, time); }
     void on_timeout(TimePoint const time) { on_timeout(0, time); }
 
+    /// The gate's clock, CLOCK_MONOTONIC_RAW (TalkerGate::RawTimePoint).
+    using RawTimePoint = TalkerGate::RawTimePoint;
+
     /// How long the loop driving the reactor may wait this cycle: @p max_ms,
     /// or less when a MAAP probe or announce, an MRP timer or the admission
     /// deadline falls due sooner, told the reactor-clock @p now_ns the loop
     /// read and the gate's clock @p raw_now. From the admission deadline on it
     /// answers 0 until end_cycle() runs: an entity that forwards this must
     /// forward end_cycle() too. Reactor thread only.
-    [[nodiscard]] auto poll_timeout_ms(int max_ms, int64_t now_ns, TalkerGate::RawTimePoint raw_now) const noexcept -> int;
+    [[nodiscard]] auto poll_timeout_ms(int max_ms, int64_t now_ns, RawTimePoint raw_now) const noexcept -> int;
     /// As above for a loop that holds the reactor clock alone: the gate's
     /// clock at @p now_ns is the pair last told (tell_cycle_time) carried
     /// forward by the reactor clock, raw_at().
@@ -211,7 +216,10 @@ class AvbEntityKit
     /// input of the cycle (a Listener Ready over MSRP, an ACMP connection) is
     /// known at @p raw_now, and so is the admitted set asked for with no
     /// instant. Reactor thread only.
-    void tell_cycle_time(int64_t now_ns, TalkerGate::RawTimePoint raw_now) noexcept;
+    void tell_cycle_time(int64_t now_ns, RawTimePoint raw_now) noexcept;
+    /// The reactor-clock instant of the cycle last told (tell_cycle_time): when a host supplies a gPTP state
+    /// (nanoavb::SuppliedGptpState::supply) from the reactor thread. Reactor thread only.
+    [[nodiscard]] auto cycle_time_ns() const noexcept -> int64_t { return cycle_ns_; }
     /// The local real-time clock (CLOCK_REALTIME, nanoseconds since 1970-01-01 UTC) as the loop read it, told
     /// before start(): entity_reactor_clock() tells it when the reactor's clock is made. It is the per-boot half of
     /// the MAAP seed (IEEE 1722-2025 B.3.6.1) and never a timing reference. A kit told none seeds the address draw
