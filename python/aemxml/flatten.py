@@ -10,6 +10,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from .control_values import CONTROL_TYPE_NAMES, count_values
 from .model import (
     DESCRIPTOR_INVALID,
+    AUDIO_MAP_MAX_MAPPINGS,
     DESCRIPTOR_TYPE_NAMES,
     DESCRIPTOR_TYPE_VALUES,
     DESCRIPTOR_ENTITY,
@@ -131,6 +132,14 @@ class FlatSymbol:
 def symbol_to_code(symbol: str) -> int:
     """Convert a symbol string to a 32-bit code via CRC32."""
     return zlib.crc32(symbol.encode("utf-8")) & 0xFFFFFFFF
+
+
+# The ENTITY descriptor's well-known symbols for Entity.milan (the entity's
+# ATDECC profile). Blob metadata only: the symbol table is read by the kit
+# (nanoavb::entity_profile_from_model), never served to a controller. The
+# C++ side hashes the same names (avb_entity::symbol_code).
+ENTITY_PROFILE_MILAN_SYMBOL = "entity_profile:milan"
+ENTITY_PROFILE_CLASSIC_SYMBOL = "entity_profile:classic"
 
 
 def _pack_localized_desc(ref: LocalizedStringRef) -> bytes:
@@ -507,6 +516,11 @@ def _serialize_audio_cluster(cluster: AudioCluster, desc_index: int) -> bytes:
 def _serialize_audio_map(am: AudioMap, desc_index: int) -> bytes:
     """Serialize AUDIO_MAP descriptor (8 + 8*N bytes)."""
     n = len(am.mappings)
+    if n > AUDIO_MAP_MAX_MAPPINGS:
+        raise ValueError(
+            f"AUDIO_MAP {desc_index}: {n} mappings, more than one AUDIO_MAP holds "
+            f"({AUDIO_MAP_MAX_MAPPINGS}); split them over several"
+        )
     parts = [
         pack_u16(DESCRIPTOR_AUDIO_MAP),
         pack_u16(desc_index),
@@ -1293,6 +1307,16 @@ def _flatten_walk(entity: Entity) -> tuple[list[FlatDescriptor], list[FlatSymbol
     descriptors.append(
         FlatDescriptor(0, DESCRIPTOR_ENTITY, 0, _serialize_entity(entity))
     )
+    if entity.milan is not None:
+        _add_symbol(
+            symbols,
+            0,
+            DESCRIPTOR_ENTITY,
+            0,
+            ENTITY_PROFILE_MILAN_SYMBOL
+            if entity.milan
+            else ENTITY_PROFILE_CLASSIC_SYMBOL,
+        )
 
     for config_idx, config in enumerate(entity.configurations):
         # Track indices for each descriptor type within this configuration
