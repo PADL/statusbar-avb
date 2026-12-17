@@ -27,6 +27,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 
 namespace statusbar::nanoavb {

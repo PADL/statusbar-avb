@@ -459,9 +459,13 @@ struct ListenerStreams
     /// (last_gptp_ns_). The RT-timer path passes its own, fresher wake time instead.
     [[nodiscard]] auto current_gptp_ns() const noexcept -> int64_t { return last_gptp_ns_.load(std::memory_order_relaxed); }
 
-    /// Decode one received AVTP stream frame: match it to the slot whose
-    /// connected stream_id it carries (kind checked against the subtype),
+    /// Decode one received AVTP stream frame: match it to every slot whose
+    /// connected stream_id it carries, those of its subtype's kind first, else
+    /// each that has the stream, which refuses it (a frame of no stream is ignored);
     /// deserialize, update counters, and offer the accepted audio to the sink.
+    /// @p gptp_now_ns is the gPTP receive time used for the deserialize anchor and the
+    /// LATE/EARLY classification. Reactor/RX thread.
+    ///
     /// @p gptp_now_ns is the receive time on the stream timeline (interface 0's gPTP time unless
     /// interface 0 was told an offset: set_interface_time_offset), whichever interface the frame came
     /// in on. The input's interface's offset is added, and that is the time its deserialize anchor,
@@ -474,6 +478,28 @@ struct ListenerStreams
     /// on the stream's timeline that is never below zero.
     void on_stream_rx_frame(std::span<uint8_t const> frame, avtp::Nanoseconds const now) { on_stream_rx_frame(frame, now.count()); }
 
+    /// The stream kind @p frame's AVTP subtype carries (other: none a listener receives).
+    [[nodiscard]] static auto subtype_kind(std::span<uint8_t const> frame) noexcept -> StreamKind;
+    /// Whether @p frame is for @p slot: it carries the slot's connected stream_id, whatever its subtype.
+    [[nodiscard]] auto rx_slot_matches(ListenerStreamSlot const& slot, std::span<uint8_t const> frame) const -> bool;
+    /// A received frame of subtype_kind() @p kind to each input of that kind that its stream is connected
+    /// to (offer_frame). One stream may be connected to several inputs, and each of them is handed the frame.
+    /// When no such input has the stream: the first input that has it, nullptr when none has.
+    [[nodiscard]] auto offer_to_inputs_that_take(StreamKind kind, std::span<uint8_t const> frame, int64_t gptp_now_ns)
+        -> ListenerStreamSlot*;
+    /// A received frame that no input takes to each input from @p first on that its stream is connected
+    /// to: receive_into() refuses it for each, which counts it and follows its sequence for itself.
+    void offer_to_inputs_from(ListenerStreamSlot& first, StreamKind kind, std::span<uint8_t const> frame, int64_t gptp_now_ns);
+    /// One received frame of @p slot's stream: counted and left unread while the input is stopped, else
+    /// received (receive_into) on the slot's own interface's gPTP time. @p gptp_now_ns is the stream timeline's.
+    void offer_frame(ListenerStreamSlot& slot, StreamKind kind, std::span<uint8_t const> frame, int64_t gptp_now_ns);
+    /// @p frame, of subtype_kind() @p kind, into @p slot unless it is being re-shaped; another kind is counted
+    /// rejected (tally_rejected_pdu). Reactor/RX thread.
+    void receive_into(ListenerStreamSlot& slot, StreamKind kind, std::span<uint8_t const> frame, int64_t gptp_now_ns);
+    /// One AM824 or AAF frame into @p slot (held under its guard) and its engaged @p ctx: checked,
+    /// delivered, counted.
+    void receive_am824(
+        ListenerStreamSlot& slot, avtp::Am824StreamInputContext& ctx, std::span<uint8_t const> frame, int64_t gptp_now_ns);
     void receive_aaf(
         ListenerStreamSlot& slot, avtp::AafStreamInputContext& ctx, std::span<uint8_t const> frame, int64_t gptp_now_ns);
     /// One received CRF frame for @p slot (held under its guard): each timestamp to the CRF consumer
@@ -732,9 +758,7 @@ struct ListenerStreams
     ///
     /// Kept by stream index, so it outlives close_rx() and open_stream().
     /// Reactor thread; the RX thread takes the change up at the next AVTPDU
-    /// of the input. A caller changes the format of an input that is not
-    /// receiving (5.4.2.7 refuses the command for a bound input), so no
-    /// stream is cut over in the middle.
+    /// of the input.
     [[nodiscard]] auto set_stream_format(uint16_t stream_index, uint64_t format_word) noexcept -> bool;
     /// Have STREAM_INPUT @p stream_index hand its audio on as @p sources say (Milan v1.3
     /// 5.3.10.1): channel k of what its consumers and the raw audio sink get is channel
@@ -799,9 +823,6 @@ struct ListenerStreams
     /// Whether CRF input @p stream_index's newest timestamp, widened under a 32-bit lead window, had other high bits
     /// than its receipt's: a talker that sign-extends gPTP's seconds. Nullopt for no such CRF input. Any thread.
     [[nodiscard]] auto crf_high_bits_differ(uint16_t stream_index) const noexcept -> std::optional<bool>;
-    /// The group a listener joins for a talker destination: the address when
-    /// it is multicast, nothing otherwise (8.2.1.13).
-    [[nodiscard]] static auto group_to_join(ieee::Eui48 dest_mac) noexcept -> std::optional<ieee::Eui48>;
 
     /// Install the reactor-thread logger for connect/disconnect status lines.
     void set_logger(logging::Logger const log) noexcept { logger_ = log; }
@@ -872,6 +893,16 @@ struct ListenerStreams
     void log_connected(uint16_t stream_index, ieee::Eui48 dest_mac, bool ready, bool joined);
     /// The same for a Milan sink: it settled on what it probed.
     void log_settled(uint16_t stream_index, nanoavb::TalkerMatch const& probed, bool ready, bool joined);
+    /// Make the slot's AAF context again when the format set for its input
+    /// is not the one the context was made for. RX thread.
+    void follow_stream_format(ListenerStreamSlot& slot);
+    /// The slot's AAF context for @p format, new: no stream state carried over.
+    static void make_aaf_context(ListenerStreamSlot& slot, StreamFormatFields const& format);
+    /// The format the slot's AAF frames must have: the one set (follow_stream_format), else as opened.
+    [[nodiscard]] static auto received_format(ListenerStreamSlot const& slot) noexcept -> StreamFormatFields;
+    /// The accepted AAF audio to the raw sink, as frames of the channel count
+    /// the input was opened with (see set_stream_format).
+    void offer_aaf_to_sink(ListenerStreamSlot const& slot, std::span<uint8_t const> audio);
 
     /// As defer_crf(), for set_clock_timestamps(), in place of what was kept of either other form; false when there is no room.
     [[nodiscard]] auto defer_clock(uint16_t stream_index, StreamClockFn fn) -> bool;
@@ -906,6 +937,13 @@ struct ListenerStreams
     /// when nothing was queued. Holds the port guard for exactly that - the
     /// decode happens outside it. @p rx_now is the RX clock drain_rx was told.
     [[nodiscard]] auto take_rx_frame(StreamPort& port, net::RxTimePoint rx_now) -> std::optional<size_t>;
+    /// The handler that drains @p port for attach_rx(), with @p static_groups joined; a group the
+    /// port would not join is warned of, since its frames will not arrive.
+    [[nodiscard]] auto make_rx_handler(StreamPort& port, std::span<ieee::Eui48 const> static_groups, uint16_t avb_interface)
+        -> std::unique_ptr<StreamRxHandler>;
+    /// One pass over the frames queued on AVB interface @p avb_interface's port (drain_rx's per port).
+    auto drain_port(uint16_t avb_interface, realtime::GptpClock0::time_point gptp_now, net::RxTimePoint rx_now) -> size_t;
+    /// The frames of one pass, up to MAX_DRAIN_PER_CALL, each told @p rx_now
     /// and stamped @p gptp_now_ns: how many the port gave.
     [[nodiscard]] auto drain_frames(StreamPort& port, int64_t gptp_now_ns, net::RxTimePoint rx_now) -> size_t;
     /// One drain_rx pass is one port cycle: begin resets the XDP backend's
@@ -1003,17 +1041,6 @@ struct ListenerStreams
     /// The last source generation source_for() handed out, over every slot: it outlives
     /// close_rx() and open_stream(), so a consumer kept across them sees a new source. RX thread.
     uint32_t crf_sources_{0};
-    /// Per-stream stopped states (see set_stream_stopped).
-    std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> stream_stopped_{};
-    /// Per-stream format words (see set_stream_format); 0 = as opened.
-    std::array<std::atomic<uint64_t>, MAX_ENTITY_STREAMS> stream_format_{};
-    /// Per-stream channel tables (see set_channel_sources): read only while the stream's
-    /// channels_routed_ is set.
-    std::array<std::array<std::atomic<uint8_t>, MAX_ROUTED_CHANNELS>, MAX_ENTITY_STREAMS> channel_source_{};
-    std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> channels_routed_{};
-    /// Room for one AVTPDU's audio widened for the sink: 24 samples of 16
-    /// channels of 32 bits, the largest Milan frame an input here is opened for.
-    static constexpr size_t SINK_SCRATCH_OCTETS = 2048;
 };
 
 }  // namespace statusbar::avb_entity
