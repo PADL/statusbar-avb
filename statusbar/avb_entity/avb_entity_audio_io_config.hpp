@@ -433,6 +433,8 @@ struct AvbEntityAudioIOConfig
     /// at every bind and unbind, and each saved stream input starts bound.
     std::string listener_bindings_path{};
 
+    /// Local ATDECC socket (nanoavb_local_port.hpp): an AF_UNIX datagram socket for
+    /// controllers on this host, without raw-socket privileges. Empty = off.
     std::string atdecc_socket_path{};
     /// The local ATDECC socket file's mode.
     int atdecc_socket_mode{0660};
