@@ -173,16 +173,44 @@ auto open_kind(TalkerStreamSlot& slot, StreamSpec const& spec, tsn::StreamId con
 
 }  // namespace
 
+auto TalkerStreams::shape(TalkerStreamSlot& slot, StreamSpec const& spec, tsn::StreamId const stream_id) -> Status
+{
+    return open_kind(slot, spec, stream_id, mem_resource_);
+}
+
 auto TalkerStreams::open_stream(StreamSpec const& spec, tsn::StreamId const stream_id, ieee::Eui48 const dest_mac) -> Status
 {
-    if (slots_.size() == MAX_ENTITY_STREAMS) {
+    if (slots_.size() == MAX_ENTITY_STREAMS || spec.index >= MAX_ENTITY_STREAMS) {
         return failure(std::errc::result_out_of_range);
     }
     TalkerStreamSlot slot{.spec = spec, .dest_mac = dest_mac};
-    if (auto opened = open_kind(slot, spec, stream_id, mem_resource_); !opened) {
-        return opened;
+    if (auto status = shape(slot, spec, stream_id); !status) {
+        return status;
     }
     keep_opened(std::move(slot));
+    return success();
+}
+
+auto TalkerStreams::reformat_stream(StreamSpec const& spec) -> Status
+{
+    auto* const slot = slot_for(spec.index);
+    if (slot == nullptr) {
+        return failure(std::errc::no_such_device);
+    }
+    if (!kind_change_allowed(slot->spec.format.kind, spec.format.kind)) {
+        return failure(std::errc::invalid_argument);
+    }
+    if (spec.format.kind == StreamKind::crf || spec.format.kind == StreamKind::other) {
+        // One CRF format a stream: nothing to re-shape.
+        return spec.format_word == slot->spec.format_word ? Status{} : Status{failure(std::errc::not_supported)};
+    }
+    // A trial first, so that a refused format leaves the slot as it was.
+    TalkerStreamSlot trial{};
+    if (auto status = shape(trial, spec, stream_id); !status) {
+        return status;
+    }
+    std::scoped_lock const lock{guards_[spec.index]};
+    adopt_shape(slot, std::move(trial), spec);
     return success();
 }
 
@@ -211,8 +239,6 @@ void TalkerStreams::set_vlan_on(uint16_t const avb_interface, uint16_t const vla
         return;
     }
     for (auto const& slot : slots_) {
-        if (on_frames_changed_ && slot.spec.avb_interface_index == avb_interface) {
-            on_frames_changed_(slot.spec.index);
         }
     }
 }
@@ -401,6 +427,7 @@ auto TalkerStreams::transmit_aaf_raw(
     uint64_t const pts_ns,
     uint16_t const frames,
     StreamRawRenderFn const& render,
+        return false;  // being re-shaped (reformat_stream), or not sending
     }
     // Not zeroed: serialize_aaf_raw writes every byte it sends.
     return send_serialized(slot, *slot.aaf, MAX_AUDIO_PAYLOAD, launch_time_ns, [&](std::span<uint8_t> const frame) {
@@ -421,6 +448,7 @@ auto serialize_am824_raw(
     uint64_t const pts_ns,
     uint16_t const frames,
     StreamRawRenderFn const& render,
+        return false;  // being re-shaped (reformat_stream), or not sending
     }
 {
     // Frames carry the SR class VID + PCP (untagged AVTP is in no SR class). The pcap stamp is the
@@ -865,6 +893,8 @@ void TalkerStreams::transmit_if_due(
     size_t const samples,
     std::span<float const> src)
 {
+        return;  // being re-shaped (reformat_stream): this tick sends nothing
+    }
     // A STOP_STREAMING'd stream behaves exactly like a closed SRP gate:
     // no emission, AAF FIFO cleared, CRF phase reset for a clean restart.
     bool const gate_open = srp_gate_open && !stream_stopped(slot.spec.index);
