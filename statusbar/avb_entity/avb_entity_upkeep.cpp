@@ -59,6 +59,8 @@ void EntityUpkeep::attach(
                         grandmaster.get(),
                         announce.grandmaster_priority1.get(),
                         announce.grandmaster_priority2.get());
+                    kit->notify_grandmaster_changed(grandmaster);  // ADP through the host; AVTP tu (Milan v1.2 B.1.1)
+                    kit->on_gptp_announce(time_point_at(now_ns), true);
                 },
             .grandmaster_lost =
                 [kit = &kit](int64_t /*now_ns*/) {
