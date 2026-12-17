@@ -133,6 +133,18 @@ TEST(am824_stream_format, a_non_am824_event_type_has_no_rate)
     EXPECT_TRUE(s == "AM824 8ch SFC=0x0a");
 }
 
+// IEEE 1722-2016 Figure I.12: ut is octet 1 bit 4, between header[7:5] and nsr
+TEST(stream_format, the_up_to_bit_sits_just_above_nsr)
+{
+    constexpr uint64_t XF24_48K = 0x0215022006006000ULL;
+    EXPECT_EQ(stream_format_bytes(XF24_48K)[1], uint8_t{0x15});
+    EXPECT_EQ(AafStreamFormat::from_u64(XF24_48K).nsr(), uint8_t{0x05});
+    EXPECT_TRUE(decode_aaf_stream_format(XF24_48K) == "AAF 24ch 48kHz 32-bit");
+    EXPECT_EQ(XF24_48K & AAF_STREAM_FORMAT_UT_BIT, AAF_STREAM_FORMAT_UT_BIT);
+    // A header bit is no ut: the word covers itself only
+    EXPECT_FALSE(stream_format_covers(0x0285022006006000ULL, 0x0205022003406000ULL));
+}
+
 // The Milan Base format at 96 kHz: AAF, 32 bit integer, 12 samples per AVTPDU
 // (Milan v1.3 Table 6.3), with @p channels channels.
 static constexpr auto base_96k(uint64_t const channels) noexcept -> uint64_t
