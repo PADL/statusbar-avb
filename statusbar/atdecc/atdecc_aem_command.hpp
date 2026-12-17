@@ -312,6 +312,12 @@ constexpr uint32_t SRP_REGISTRATION_FAILED = TALKER_FAILED;
 /// IEEE 1722.1-2021 Table 7-145 bit 7: a STREAM_INPUT that registers neither a Talker Advertise
 /// nor a Talker Failed attribute for its stream.
 constexpr uint32_t NOT_REGISTERING_SRP = 0x01000000;
+/// IEEE 1722.1-2021 Table 7-145 bits 12-8: the IP fields' VALID flags.
+constexpr uint32_t IP_FLAGS_VALID = 0x00080000;
+constexpr uint32_t IP_SRC_PORT_VALID = 0x00100000;
+constexpr uint32_t IP_DST_PORT_VALID = 0x00200000;
+constexpr uint32_t IP_SRC_ADDR_VALID = 0x00400000;
+constexpr uint32_t IP_DST_ADDR_VALID = 0x00800000;
 constexpr uint32_t STREAM_VLAN_ID_VALID = 0x02000000;
 constexpr uint32_t CONNECTED = 0x04000000;
 constexpr uint32_t MSRP_FAILURE_VALID = 0x08000000;
@@ -324,6 +330,9 @@ constexpr uint32_t REGISTERING_FAILED = TALKER_FAILED;
 constexpr uint32_t BOUND = CONNECTED;
 /// The SET_STREAM_INFO sub-commands (IEEE 1722.1 7.4.15.1: "the XXX_VALID
 /// flags ... indicate which parameters are to be set").
+constexpr uint32_t SET_SUB_COMMANDS = STREAM_VLAN_ID_VALID | MSRP_FAILURE_VALID | STREAM_DEST_MAC_VALID | MSRP_ACC_LAT_VALID |
+    STREAM_ID_VALID | STREAM_FORMAT_VALID | IP_FLAGS_VALID | IP_SRC_PORT_VALID | IP_DST_PORT_VALID | IP_SRC_ADDR_VALID |
+    IP_DST_ADDR_VALID;
 }  // namespace stream_info_flags
 
 /// GET_STREAM_INFO flags_ex (Milan v1.2 Table 5.8; written as masks, the

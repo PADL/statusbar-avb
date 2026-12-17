@@ -1433,6 +1433,11 @@ auto name_from_response(std::span<uint8_t const> bytes) -> std::string
 
 }  // namespace
 
+    // The same through a local rename (apply_local_name).
+    EXPECT_EQ(cmd_handler.apply_local_name(make_set_name_body(DESCRIPTOR_ENTITY, 0, 0, "LiveName")), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(saves, 1);
+    EXPECT_EQ(cmd_handler.apply_local_name(make_set_name_body(DESCRIPTOR_ENTITY, 0, 0, "LocalName")), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(saves, 2);
 // Milan v1.3 5.4.2.11 and 5.4.2.12, SET_NAME and GET_NAME: as IEEE 1722.1-2021 7.4.17 and 7.4.18.
 TEST(entity_name, get_set_round_trip_and_callback_and_read_descriptor)
 {
