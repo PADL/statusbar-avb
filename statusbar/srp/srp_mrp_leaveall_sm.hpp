@@ -24,7 +24,7 @@
 //   timer_restart       — set true when the driver must (re)arm the
 //                          per-port LeaveAll timer with a fresh
 //                          randomized LeaveAllTime interval
-//                          (Clause 10.7.4.2: 0.5 × LeaveAllTime to
+//                          (Clause 10.7.4.3: LeaveAllTime to
 //                          1.5 × LeaveAllTime).
 //
 // The participant driver MUST reset both fields via

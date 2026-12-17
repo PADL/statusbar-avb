@@ -540,7 +540,7 @@ TEST(tones_equivalence, acquire_and_lock_answer_the_same)
 
 // ADP: the advertisement as it stands, and every ADPDU, MVRPDU and MSRPDU sent over eight seconds of
 // cycles. Allowed difference: none, by keeping inside the first LeaveAll period. Each MRP participant
-// draws its leavealltimer at random, 10 to 15 s (IEEE 802.1Q 10.7.4.2 as the stack sets it), from its
+// draws its leavealltimer at random, 10 to 15 s (IEEE 802.1Q 10.7.4.3 as the stack sets it), from its
 // own random source, so past 10 s one entity's LeaveAll, and the declarations it brings, can fall in a
 // cycle the other's does not. That is when, not what, each sends; the tests stay inside 10 s of a start.
 TEST(tones_equivalence, adp_advertises_the_same)
