@@ -12,6 +12,8 @@
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_shaper.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
+#include "statusbar/buffer/file_write.hpp"
+#include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/net/net_interface_info.hpp"
@@ -30,10 +32,8 @@
 
 namespace statusbar::avb_entity {
 
-using statusbar::atdecc::aem::DESCRIPTOR_AUDIO_UNIT;
 using statusbar::atdecc::aem::DESCRIPTOR_STREAM_INPUT;
 using statusbar::atdecc::aem::DESCRIPTOR_STREAM_OUTPUT;
-using statusbar::atdecc::aem::DescriptorRef;
 using statusbar::nanoavb::DomainInfo;
 
 namespace {
@@ -67,6 +67,16 @@ constexpr uint16_t TALKER_MAX_INTERVAL_FRAMES = 1;
         auto const unit = load_descriptor<atdecc::aem::DescriptorAudioUnit>(storage, 0, DESCRIPTOR_AUDIO_UNIT, k);
         if (!unit || unit->clock_domain_index == unit_zero->clock_domain_index) {
             return unit ? std::nullopt : std::optional<uint16_t>{unit_zero->clock_domain_index.get()};
+    return nanoavb::DescriptorId{
+        .ref = {.configuration_index = 0, .descriptor_type = type, .descriptor_index = index}, .symbol = 0};
+}
+
+/// A saved value of descriptor (@p type, @p index) the model refused with @p status: the model's stands.
+void log_refused(logging::Logger log, uint16_t const type, uint16_t const index, uint8_t const status)
+{
+    log.warning("state: the saved value of descriptor {}:{} refused (status {}): the model's stands", type, index, status);
+}
+
         }
     }
     return std::nullopt;
@@ -113,6 +123,9 @@ AvbEntityKit::AvbEntityKit(
     , admitted_{admitted_talker_streams(RawTimePoint{})}  // a new gate has no stamp: any instant will do
 {
     add_further_interfaces(memory_resource);
+    settle_state_for_model();  // before any saved state is read
+    adopt_crf_pair_clock_source();
+    adopt_am824_clock_sources();
     adopt_saved_state(initial_clock_source, crf_clock_source_index);
     make_listener_streams(last_gptp_ns, audio_sink, memory_resource);
 
@@ -2343,8 +2356,6 @@ void AvbEntityKit::finish_start()
     spread_stream_frames(kicked_elsewhere);
 }
 
-void AvbEntityKit::report_inert_controls()
-{
     // Menu/selection diagnostics: registrations the model left inert. Status
     // level -- typo-finding, never an error.
     for (auto const& binding : control_bindings_) {
@@ -3037,6 +3048,18 @@ auto AvbEntityKit::interface_name(uint16_t const avb_interface) const noexcept -
 
 auto AvbEntityKit::start(net::MessageReactor& reactor, TimePoint const now) -> Status
 {
+    // The formats start() ended up with: a saved one the model refused is no longer kept.
+    save_data_plane_formats();
+    // Menu/selection diagnostics: registrations the model left inert. Status
+    // level -- typo-finding, never an error.
+    for (auto const& binding : control_bindings_) {
+        if (!binding.resolved) {
+            host_.ctl_log().status("control: registered symbol 0x{:08x} not a CONTROL in this model (inert)", binding.symbol);
+        }
+    }
+    return success();
+}
+
     if (auto status = check_model(); !status) {
         return status;
     }
@@ -3302,7 +3325,79 @@ auto AvbEntityKit::milan_features_flags() const noexcept -> uint32_t
         (runs_redundant_streams() ? atdecc::MVU_FEATURE_REDUNDANCY : 0U);
 }
 
+void AvbEntityKit::settle_state_for_model()
+{
+    // Before any saved state is read: every kind of node on one interface has the same entity ID,
+    // and what was saved for another model names other descriptors (avb_entity_state_dir.hpp).
     if (config_.state_dir.empty() || !entity_state_dir_exists(dir)) {
+        return;  // nothing saved yet: entity_state_dir() claims the directory when it makes it
+    }
+    note_state_model(settle_entity_state_for_model(dir, entity_model_id_of(config_)));
+}
+
+void AvbEntityKit::note_state_model(StatusValue<EntityStateModel> const& settled)
+{
+    if (!settled.has_value()) {
+        host_.ctl_log().status(
+            "state: the saved files could not be made this model's (error {}); another model's may be read",
+            settled.error().value());
+    } else if (settled->set_aside) {
+        // The directory's name says whose files they are: the prefix and the model ID's sixteen hex digits.
+        static constexpr size_t NAME_ROOM{ENTITY_STATE_OTHER_MODEL_PREFIX.size() + 16 + 1};
+        std::string const aside = std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + settled->previous;
+        host_.ctl_log().status("state: another model's saved files are set aside in {}", logging::embed<NAME_ROOM>(aside));
+    }
+}
+
+auto AvbEntityKit::state_file(std::string const& named, std::string_view const name, bool const wanted) -> std::string
+{
+    if (!named.empty() || !wanted || entity_state_dir().empty()) {
+        return named;
+    }
+    return entity_state_file_path(entity_state_dir(), name);
+}
+
+auto AvbEntityKit::entity_state_dir() -> std::string const&
+{
+    if (entity_state_dir_.has_value()) {
+        return *entity_state_dir_;
+    }
+    entity_state_dir_.emplace();
+    if (config_.state_dir.empty()) {
+        return *entity_state_dir_;
+    }
+    auto made = ensure_entity_state_dir(config_.state_dir, host_.components().acmp_listener.entity_id());
+    if (made.has_value()) {
+        *entity_state_dir_ = std::move(*made);
+        host_.ctl_log().status("state: saved in {}", logging::embed<56>(*entity_state_dir_));
+        settle_state_for_model();  // a directory just made is this model's
+    } else {
+        host_.ctl_log().status(
+            "state: no directory for this entity under {} (error {}); nothing is saved that no key names",
+            logging::embed<48>(config_.state_dir),
+            made.error().value());
+    }
+    return *entity_state_dir_;
+}
+
+auto AvbEntityKit::milan_version_or(std::string const& text, uint32_t const fallback, std::string_view const key) -> uint32_t
+{
+    auto const version = atdecc::mvu_version_from_dotted(text);
+    if (!version) {
+        host_.ctl_log().error(
+            "{}: '{}' is not dotted numbers; using {}",
+            logging::embed<32>(std::string{key}),
+            logging::embed<16>(text),
+            logging::embed<16>(atdecc::mvu_version_to_dotted(fallback)));
+    }
+    return version.value_or(fallback);
+}
+
+void AvbEntityKit::rx_to_reactor(net::MessageReactor& reactor)
+{
+    if (config_.stream_tx_kick_in_rx_timer) {
+        kick_from_media_tick();
+    }
     if (stream_ports_[0].single_threaded()) {
     readvertise_pending_.reset();      // a re-declaration asked for in this run: the next run declares afresh
     declaration_timer_token_.reset();  // the timer finishes
@@ -3319,6 +3414,166 @@ auto AvbEntityKit::milan_features_flags() const noexcept -> uint32_t
     }
 }
 
+auto AvbEntityKit::default_presentation_offset_ns() const noexcept -> uint32_t
+{
+    return static_cast<uint32_t>(
+        std::min<uint64_t>(effective_presentation_offset_ns(config_), atdecc::aem::MILAN_PRESENTATION_OFFSET_MAX_NS));
+}
+
+//
+// A kit data plane's settings - Milan v1.3 Sections 5.3.5.1, 5.3.7.1, 5.3.8.1, 5.3.11.1
+//
+
+void AvbEntityKit::restore_data_plane_settings()
+{
+    if (!config_.kit_data_plane) {
+        return;  // restore_sampling_rates(), restore_input_formats() and restore_clock_sources() instead
+    }
+    unread_kinds_.clear();
+    restore_data_plane_values();
+    // Every later format change is saved: a SET_STREAM_FORMAT, and the streams a SET_SAMPLING_RATE re-timed.
+    host_.components().aem_handler.set_on_settings_changed([this](uint16_t) { save_data_plane_formats(); });
+}
+
+void AvbEntityKit::restore_data_plane_values()
+{
+    // Each value through its command, so the kit's engines follow it: the rate first (it re-times the
+    // streams), then the formats (the mappings, which name their channels, off until restore_audio_mappings()),
+    // then the clock sources.
+    auto const rates = load_saved(load_sampling_rates, entity_state_file::SAMPLING_RATES);
+    saved_formats_ = load_saved(load_stream_formats, entity_state_file::STREAM_FORMATS);
+    restore_formats_unmapped(!rates.empty() || !saved_formats_.empty());
+    apply_saved_sampling_rates(rates);
+    apply_saved_stream_formats(saved_formats_);
+    apply_saved_clock_sources(load_saved(load_clock_sources, entity_state_file::CLOCK_SOURCES));
+}
+
+template <typename Saved>
+auto AvbEntityKit::load_saved(StatusValue<Saved> (*const load)(std::string const&), std::string_view const kind) -> Saved
+{
+    auto const path = state_kind_file(kind, false);
+    auto saved = path.empty() ? StatusValue<Saved>{} : load(path);
+    if (!saved) {
+        // Never written over this run: what could not be read stays for a later start to read.
+        host_.ctl_log().error(
+            "state: the saved {} cannot be read (error {}); the model's stand, and the file is left as it is",
+            logging::embed<24>(kind),
+            saved.error().value());
+        (void)unread_kinds_.try_push_back(kind);  // three kinds at most: the vector holds them
+        return {};
+    }
+    return std::move(*saved);
+}
+
+void AvbEntityKit::restore_formats_unmapped(bool const reshaped)
+{
+    if (!reshaped) {
+        return;  // nothing re-shapes a stream: each port keeps what it had
+    }
+    for (auto const port : dynamic_input_ports_) {
+        (void)put_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port, {});
+    }
+    first_mappings_given_ = false;  // a port the audio-mappings file does not name has its first ones again
+}
+
+void AvbEntityKit::apply_saved_value(
+    uint16_t const command, uint16_t const type, uint16_t const index, std::span<uint8_t const> const value)
+{
+    if (auto const status = storage_handler_.on_set_descriptor_value(command, descriptor_id(type, index), value);
+        status != atdecc::AEM_STATUS_SUCCESS) {
+        log_refused(host_.ctl_log(), type, index, status);
+    }
+}
+
+void AvbEntityKit::apply_saved_sampling_rates(std::span<SavedSamplingRate const> const rates)
+{
+    for (auto const& rate : rates) {
+        ieee::quadlet_t const value{rate.rate_hz};
+        apply_saved_value(
+            atdecc::AEM_COMMAND_SET_SAMPLING_RATE, atdecc::aem::DESCRIPTOR_AUDIO_UNIT, rate.audio_unit, make_const_span(value));
+    }
+    format_notifications_.clear();  // before any controller registers
+}
+
+void AvbEntityKit::apply_saved_stream_formats(std::span<SavedStreamFormat const> const formats)
+{
+    for (auto const& format : formats) {
+        ieee::Eui64 value{};
+        value.from_uint64(format.format);
+        apply_saved_value(
+            atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format.descriptor_type, format.descriptor_index, make_const_span(value));
+    }
+}
+
+void AvbEntityKit::apply_saved_clock_sources(std::span<SavedClockSource const> const sources)
+{
+    for (auto const& source : sources) {
+        if (storage_handler_.current_clock_source(clock_domain_ref(source.clock_domain)) == source.clock_source) {
+            continue;  // in force already: the entity's hook is not asked for it again
+        }
+        // clock_source_index and the reserved doublet (AemClockSourcePayload's tail)
+        std::array<uint8_t, 4> const value{
+            static_cast<uint8_t>(source.clock_source >> 8U), static_cast<uint8_t>(source.clock_source & 0xFFU), 0, 0};
+        apply_saved_value(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, source.clock_domain, value);
+    }
+}
+
+auto AvbEntityKit::left_unread(std::string_view const kind) const noexcept -> bool
+{
+    return std::ranges::find(unread_kinds_, kind) != unread_kinds_.end();
+}
+
+auto AvbEntityKit::data_plane_formats() const -> SavedStreamFormats
+{
+    SavedStreamFormats formats{};
+    storage_handler_.for_each_runtime_stream_format([this, &formats](
+                                                        uint16_t const type, uint16_t const index, ieee::Eui64 const& format) {
+        // A stream's own format is the model's: nothing to keep.
+        auto const authored =
+            storage_handler_.authored_stream_format({.configuration_index = 0, .descriptor_type = type, .descriptor_index = index});
+        if (!authored || *authored != format) {
+            (void)formats.try_push_back({.descriptor_type = type, .descriptor_index = index, .format = format.to_uint64()});
+        }
+    });
+    add_unit_formats(formats);
+    return formats;
+}
+
+void AvbEntityKit::add_unit_formats(SavedStreamFormats& formats) const
+{
+    // The rate is restored first and its streams follow it: while it is not the authored one, every stream of
+    // the unit keeps its own format too, so one that stayed (running, on a converting port) stays.
+    if (sample_rate_ == initial_rate_) {
+        return;
+    }
+    for (bool const output : {true, false}) {
+        for (auto const& spec : output ? talker_specs_ : listener_specs_) {
+            uint16_t const type = output ? DESCRIPTOR_STREAM_OUTPUT : DESCRIPTOR_STREAM_INPUT;
+            bool const kept = std::ranges::any_of(
+                formats, [&](SavedStreamFormat const& f) { return f.descriptor_type == type && f.descriptor_index == spec.index; });
+            if (!kept && is_audio_kind(spec.format.kind) && in_unit_zero(output, spec.index)) {
+                (void)formats.try_push_back({.descriptor_type = type, .descriptor_index = spec.index, .format = spec.format_word});
+            }
+        }
+    }
+}
+
+void AvbEntityKit::save_data_plane_formats()
+{
+    auto const formats = data_plane_formats();
+    if (!config_.kit_data_plane || formats == saved_formats_ || left_unread(entity_state_file::STREAM_FORMATS)) {
+        return;  // without kit_data_plane save_input_formats() keeps the inputs'; unchanged or unread: no write
+    }
+    auto const path = stream_formats_file(true);
+    if (auto const saved = path.empty() ? success() : save_stream_formats(path, formats); !saved) {
+        host_.ctl_log().error("state: the stream formats were not saved (error {})", saved.error().value());
+        return;
+    }
+    saved_formats_ = formats;
+}
+
+auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb::TalkerStreamSrpInfo
+{
         (void)statusbar::tsn::load_unchecked(stream->stream_id.span(), &info.stream_id);
         info.dest_address = stream->stream_dest_mac;
         info.vlan_id = stream->stream_vlan_id;
