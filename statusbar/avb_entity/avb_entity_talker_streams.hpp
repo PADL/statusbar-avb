@@ -58,7 +58,7 @@ namespace statusbar::avb_entity {
 /// a concrete entity config. Destructured at the call site (mirrors ListenerStreams).
 struct TalkerStreamsConfig
 {
-    uint32_t sample_rate;  ///< stream sample rate (Hz), e.g. 96000 or 48000
+    uint32_t sample_rate;  ///< the media clock's rate (Hz), e.g. 96000 or 48000: transmit_if_due's streams'
     uint16_t vlan_id;      ///< AVB VLAN id
     uint8_t stream_pcp;    ///< AVB priority code point
     /// The largest AVTPDU a frame held for its departure carries on each AVB interface: what the
@@ -693,18 +693,26 @@ struct TalkerStreams
     std::atomic<uint64_t> cycle_ends_refused_{0};
     /// The held frames of AVB interface @p avb_interface due by @p now_ns, committed on @p port. The kicking thread.
     void send_held(uint16_t avb_interface, StreamPort& port, uint64_t now_ns);
+    /// @p frame of @p slot to its interface's port, or held for its departure: false when the port refused it.
+    [[nodiscard]] auto send_or_hold(TalkerStreamSlot& slot, std::span<uint8_t const> frame, uint64_t launch_time_ns) -> bool;
     /// @p payload of @p slot held until its departure; false, counted, when it cannot be (its hold full).
     [[nodiscard]] auto hold(TalkerStreamSlot const& slot, std::span<uint8_t const> payload) noexcept -> bool;
     ptpclient::MediaClockGenerator const& media_clock_;
     std::atomic<int64_t> const& last_gptp_ns_;
     std::pmr::memory_resource* mem_resource_;
 
+    /// Build @p slot's serializer (and AAF reframer) for @p spec, its stream
+    /// @p stream_id: what open_stream and reformat_stream share.
+    [[nodiscard]] auto shape(TalkerStreamSlot& slot, StreamSpec const& spec, tsn::StreamId stream_id) -> Status;
+    /// Re-shape @p slot for @p spec through a trial, swapped in under the slot's guard.
+    [[nodiscard]] auto reshape(TalkerStreamSlot& slot, StreamSpec const& spec) -> Status;
     /// send_serialized() while frames are dropped late (drop_late): the AVTPDU rendered into tx_buf_, counted
     /// in late_drops() when made, and not sent: false.
     template <typename Serialize>
     [[nodiscard]] auto drop_late_frame(size_t max_frame, Serialize const& serialize) -> bool;
     /// send_serialized() on a @p port only this thread drives: the AVTPDU rendered into the port's slot.
     template <typename Context, typename Serialize>
+
     // Owned TX state.
     sg14::inplace_vector<TalkerStreamSlot, MAX_ENTITY_STREAMS> slots_{};
     /// Per-stream STOP_STREAMING latches (see set_stream_stopped).

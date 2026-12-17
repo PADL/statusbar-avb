@@ -40,7 +40,6 @@ auto kind_lit(ListenerStreamSlot const* slot)
     if (slot == nullptr) {
         return logging::lit("?");
     }
-    switch (slot->spec.format.kind) {
         case StreamKind::am824:
             return logging::lit("AM824");
         case StreamKind::aaf:
@@ -140,16 +139,35 @@ auto am824_timed_packet(
         .fmt = StreamAudioFormat::am824_mbla,
         .tu = pdu.stream_header.tu(),
         .mr = pdu.stream_header.mr(),
+auto ListenerStreams::shape(ListenerStreamSlot& slot, StreamSpec const& spec) -> Status
+{
+    switch (spec.format.kind) {
+        case StreamKind::am824: {
+            auto const rate = avtp::am824_sample_rate_from_hz(spec.format.sample_rate_hz);
+            if (!rate || spec.format.channels == 0) {
+                return failure(std::errc::invalid_argument);
+            }
+            slot.am824.emplace(*rate, static_cast<uint8_t>(spec.format.channels));
+            return success();
+        }
+        case StreamKind::aaf: {
+            auto const rate = avtp::aaf_sample_rate_from_hz(spec.format.sample_rate_hz);
+            if (!rate || spec.format.channels == 0) {
+                return failure(std::errc::invalid_argument);
+            }
 auto ListenerStreams::open_stream(StreamSpec const& spec) -> Status
 {
     if (slots_.size() == slots_.capacity()) {
         return failure(std::errc::result_out_of_range);
-    auto opened = open_slot(spec);
-    if (opened) {
-        link_pair(slots_.back());
-        notify_input_changed(slots_.back());
     }
-    return opened;
+    if (spec.format.kind == StreamKind::other) {
+        return failure(std::errc::not_supported);
+    }
+    auto& slot = *slots_.emplace_back();  // in place: the slot holds atomics; the caller saw room
+    if (auto status = shape(slot, spec); !status) {
+        slots_.pop_back();
+        return status;
+    }
 }
 
 void ListenerStreams::bind_interface_state(ListenerStreamSlot& slot) noexcept
@@ -192,20 +210,13 @@ void ListenerStreams::set_interface_time_offset(uint16_t const avb_interface, in
     }
 }
 
-auto ListenerStreams::open_slot(StreamSpec const& spec) -> Status
-{
-    if (slots_.size() == slots_.capacity()) {
-        return failure(std::errc::result_out_of_range);
-    }
     switch (spec.format.kind) {
         case StreamKind::am824: {
             auto const rate = avtp::am824_sample_rate_from_hz(spec.format.sample_rate_hz);
             if (!rate || spec.format.channels == 0) {
                 return failure(std::errc::invalid_argument);
             }
-            auto& slot = new_slot(spec);
             slot.am824.emplace(*rate, static_cast<uint8_t>(spec.format.channels));
-            bind_pending_consume(slot);
             return success();
         }
         case StreamKind::aaf: {
@@ -213,9 +224,6 @@ auto ListenerStreams::open_slot(StreamSpec const& spec) -> Status
             if (!rate || spec.format.channels == 0) {
                 return failure(std::errc::invalid_argument);
             }
-            auto& slot = new_slot(spec);
-            make_aaf_context(slot, spec.format);
-            bind_pending_consume(slot);
             return success();
         }
         case StreamKind::crf: {
@@ -225,13 +233,11 @@ auto ListenerStreams::open_slot(StreamSpec const& spec) -> Status
             if (spec.format.crf_base_frequency_hz == 0) {
                 return failure(std::errc::invalid_argument);
             }
-            auto& slot = new_slot(spec);
             slot.crf.emplace(
                 static_cast<avtp::CrfType>(spec.format.crf_type),
                 spec.format.crf_base_frequency_hz,
                 static_cast<avtp::CrfPull>(spec.format.crf_pull),
                 spec.format.crf_timestamp_interval);
-            bind_pending_consume(slot);
             return success();
         }
         case StreamKind::other:
@@ -312,6 +318,7 @@ void ListenerStreams::follow_stream_format(ListenerStreamSlot& slot)
 {
     uint64_t const wanted =
         slot.spec.index < stream_format_.size() ? stream_format_[slot.spec.index].load(std::memory_order_acquire) : 0;
+    if (wanted == slot.rx_format_word || !slot.aaf) {
     if (wanted == slot.rx_format_word) {
         return;
     }
@@ -319,6 +326,13 @@ void ListenerStreams::follow_stream_format(ListenerStreamSlot& slot)
     slot.rx_format_word = wanted;
 }
 
+auto ListenerStreams::received_format(ListenerStreamSlot const& slot) noexcept -> StreamFormatFields
+{
+    return slot.rx_format_word != 0 ? decode_stream_format(slot.rx_format_word) : slot.spec.format;
+}
+
+void ListenerStreams::offer_aaf_to_sink(ListenerStreamSlot const& slot, std::span<uint8_t const> const audio)
+{
 auto ListenerStreams::new_slot(StreamSpec const& spec) -> ListenerStreamSlot&
 {
     auto& slot = *slots_.emplace_back();  // in place: the slot holds atomics; open_slot() saw room
@@ -366,6 +380,21 @@ auto ListenerStreams::write_margin_histogram_csvs(std::string const& path) const
     return written;
 }
 
+auto ListenerStreams::reformat_stream(StreamSpec const& spec) -> Status
+{
+    auto* const slot = slot_for(spec.index);
+    if (slot == nullptr) {
+        return failure(std::errc::no_such_device);
+    }
+    if (!kind_change_allowed(slot->kind.load(std::memory_order_relaxed), spec.format.kind)) {
+        return failure(std::errc::invalid_argument);
+    }
+    if (spec.format.kind == StreamKind::crf) {
+        // One CRF format a stream: nothing to re-shape.
+        return spec.format_word == slot->spec.format_word ? Status{} : Status{failure(std::errc::not_supported)};
+    }
+    }
+    // The index stays (slot_for reads it unlocked); the format is the new one.
 void ListenerStreams::set_consume(uint16_t const stream_index, StreamConsumeFn fn)
 {
     if (auto* slot = slot_for(stream_index); slot != nullptr) {
@@ -615,7 +644,6 @@ auto ListenerStreams::slot_for(uint16_t const stream_index) const noexcept -> Li
 auto ListenerStreams::slot_of(StreamKind const kind) noexcept -> ListenerStreamSlot*
 {
     for (auto& slot : slots_) {
-        if (slot.spec.format.kind == kind) {
             return &slot;
         }
     }
@@ -625,7 +653,6 @@ auto ListenerStreams::slot_of(StreamKind const kind) noexcept -> ListenerStreamS
 auto ListenerStreams::slot_of(StreamKind const kind) const noexcept -> ListenerStreamSlot const*
 {
     for (auto const& slot : slots_) {
-        if (slot.spec.format.kind == kind) {
             return &slot;
         }
     }
@@ -880,6 +907,8 @@ void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t
     if (frame.empty()) {
         return StreamKind::other;
     }
+}
+
 {
     // The frame carries the slot's connected stream_id, whatever its subtype (the socket also sees our
     // own TX and other streams); several inputs may be connected to one stream.
@@ -1499,22 +1528,16 @@ void ListenerStreams::update_stream_input_counters(
         ts_sparse,
         now.count(),
         lock_tolerance_ns_,
-        sample_rate_);
     drop_lock_of_a_lost_stream(slot);
 }
 
-void ListenerStreams::tally_rejected_pdu(
-    ListenerStreamSlot& slot, std::span<uint8_t const> const frame, avtp::Nanoseconds const now)
 {
     // rx_slot_matches() has matched the stream_id, so the frame holds the header's first
     // twelve octets; the version says whether sequence_num and mr are where version 0 has them.
-    // slot_receives() has matched the stream_id of a stream's subtype, so the frame holds the header's
-    // first twelve octets; the version says whether sequence_num and mr are where version 0 has them.
     auto const seq = avtp::avtp_get_sequence_num(frame);
     auto const mr = avtp::avtp_get_mr(frame);
     if (avtp::avtp_get_version(frame) != uint8_t{0} || !seq.has_value() || !mr.has_value()) {
         update_stream_input_counters(slot, 0, 0, false, false, false, /*format_ok=*/false, 0, /*ts_sparse=*/false, gptp_now_ns);
-        update_stream_input_counters(slot, 0, 0, false, false, false, /*format_ok=*/false, 0, /*ts_sparse=*/false, now);
         return;
     }
     tally_rejected_stream_input_packet(slot.counters, *seq, *mr);
