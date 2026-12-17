@@ -17,7 +17,7 @@ namespace {
 
 using namespace statusbar::ptpclient;
 
-constexpr std::array<uint16_t, 9> DATA_SETS{
+constexpr std::array<uint16_t, 10> DATA_SETS{
     management_id::parent_data_set,
     management_id::current_data_set,
     management_id::time_properties_data_set,
@@ -27,6 +27,7 @@ constexpr std::array<uint16_t, 9> DATA_SETS{
     management_id::grandmaster_settings_np,
     management_id::subscribe_events_np,
     management_id::default_data_set,
+    management_id::path_trace_list,
 };
 
 /// A RESPONSE for @p id carrying @p data (at most a SET's largest), parsed.
@@ -35,7 +36,15 @@ void parse_as_response(uint16_t const id, std::span<uint8_t const> const data)
     std::array<uint8_t, MANAGEMENT_GET_SIZE + 256> message{};
     size_t const length =
         build_management_message(message, ManagementAction::response, id, data.first(std::min<size_t>(data.size(), 256)), {});
-    (void)parse_management_message(std::span<uint8_t const>{message}.first(length));
+    auto const parsed = parse_management_message(std::span<uint8_t const>{message}.first(length));
+    // A path trace holds every whole clock identity the data carries, up to its capacity, and no more.
+    if (auto const* trace = parsed.has_value() ? std::get_if<PathTraceList>(&parsed->data) : nullptr; trace != nullptr) {
+        size_t const sent = std::min<size_t>(data.size(), 256);
+        size_t const carried = (sent + (sent % 2)) / statusbar::ieee::Eui64::LENGTH;  // padded to even, as built
+        if (trace->path.size() != std::min(carried, PathTraceList::MAX_LENGTH)) {
+            __builtin_trap();
+        }
+    }
 }
 
 }  // namespace
