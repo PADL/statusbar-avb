@@ -344,6 +344,12 @@ The two ACMP implementations are described in
   GET_STREAM_INFO layout (the milan13 profile's `stream_info_length()`) SET_STREAM_INFO's
   MSRP_ACC_LAT_VALID is BAD_ARGUMENTS (Milan v1.3 Section 5.4.2.9) and only
   SET_MAX_TRANSIT_TIME sets the offset.
+  STREAM_PORT_OUTPUT answers GET_AUDIO_MAP with the entity's own mappings
+  (`set_output_mappings`, a store apart from the inputs', validated as an ADD
+  but for the unit's rate, which the entity keeps; a change notified as
+  REMOVE then ADD) and ADD/REMOVE NOT_SUPPORTED: controller mappings on it are
+  not implemented, which Milan v1.2 Sections 5.4.2.27-28 require of a port
+  without AUDIO_MAP; a Milan model gives its output ports static AUDIO_MAPs.
   reserve a path to the entity. `declare_domain()` declares Class B
   (SRclassID 5, priority 2) and Class A (SRclassID 6, the Domain's priority)
   on the VID in use, the default Domain vector a bridge declares, from the
