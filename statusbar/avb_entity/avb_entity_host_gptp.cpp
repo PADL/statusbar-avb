@@ -76,8 +76,9 @@ void AvbEntityHost::detach_gptp_source() noexcept
 void AvbEntityHost::on_ptp4l_state(uint16_t const avb_interface, int64_t const now_ns, ptpclient::PtpManagementState const& state)
 {
     // Logged on a change of status or error: a socket ptp4l refuses (EACCES off root) is unreachable from the start.
+    // An interface told from its start (tell_gptp_from_start) takes its stack's facts, not the client's.
     auto& client = sources_.at(avb_interface);
-    if (!client.config.has_value()) {
+    if (!client.config.has_value() || gptp_.at(avb_interface).from_start) {
         return;
     }
     if (state.status != client.status || state.error != client.error) {

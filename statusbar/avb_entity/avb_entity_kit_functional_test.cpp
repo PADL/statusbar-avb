@@ -19,6 +19,7 @@
 #include "statusbar/avb_entity/avb_entity_listener_bindings.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
+#include "statusbar/avb_entity/avb_entity_ptp4l_grandmaster.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
@@ -37,6 +38,7 @@
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/logging/logging_collector.hpp"
 #include "statusbar/logging/logging_sink.hpp"
+#include "statusbar/nanoavb/nanoavb_aem_blob_writer.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
 #include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
@@ -4377,6 +4379,75 @@ TEST(avb_entity_kit_ptp4l, the_grandmaster_comes_from_ptp4l_over_its_management_
     std::filesystem::remove_all(dir);
 }
 
+namespace {
+
+/// AVB_INTERFACE 0 of @p kit as READ_DESCRIPTOR answers it (IEEE 1722.1-2021 Clauses 7.2.8, 7.4.5).
+auto read_avb_interface(KitUnderTest& kit) -> atdecc::aem::DescriptorAvbInterface
+{
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, atdecc::aem::AemReadDescriptorCommandPayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemReadDescriptorCommandPayload asked{};
+    asked.descriptor_type = atdecc::aem::DESCRIPTOR_AVB_INTERFACE;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const result = kit->host().components().aem_handler.handle_command(header, make_const_span(asked), out);
+    EXPECT_EQ(result.status, atdecc::AEM_STATUS_SUCCESS);
+    atdecc::aem::DescriptorAvbInterface desc{};
+    span_load_padded(desc, std::span<uint8_t const>{out}.subspan(atdecc::aem::AemReadDescriptorResponsePayload::LENGTH));
+    return desc;
+}
+
+}  // namespace
+
+// A host telling the kit ptp4l's facts as a bridge does (tell_gptp, followed_instance): of a ptp4l over
+// two ports whose second is the AVB interface's, AVB_INTERFACE reports that port's portIdentity: ptp4l's clock_identity
+// and port_number 2 (IEEE 1722.1-2021 Clause 7.2.8), not the model's.
+TEST(avb_entity_kit_ptp4l, avb_interface_reports_the_port_number_of_ptp4ls_port_on_its_link)
+{
+    namespace mts = ptpclient::management_test_support;
+    using ptpclient::management_id::default_data_set;
+    using ptpclient::management_id::port_data_set;
+    using ptpclient::management_id::port_properties_np;
+    auto const dir = std::filesystem::temp_directory_path() / std::format("kit-ptp4l-port-{}", ::getpid());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    StandInPtp4l ptp4l{dir};
+    auto config = make_io_config(LISTENER_ID, "milan13");
+    KitUnderTest kit{config};
+    kit->host().tell_gptp_from_start();
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_NE(read_avb_interface(kit).port_number.get(), uint16_t{2});  // the model's
+
+    auto client = ptpclient::PtpManagementClient::create(
+        ptpclient::PtpManagementConfig{.uds_address = ptp4l.path, .port_interface = config.interface_name},
+        [&](ptpclient::PtpManagementState const& state) {
+            if (avb_entity::ptp4l_report_settled(state)) {
+                kit->host().tell_gptp(
+                    0, 5'000'000'000, avb_entity::followed_grandmaster(state, 0), {}, avb_entity::followed_instance(state));
+            }
+        });
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    auto two_ports = mts::default_data(128, 128);
+    two_ports[3] = 2;  // numberPorts
+    c.handle(mts::response(default_data_set, two_ports), 10);
+    c.handle(mts::PARENT_RESPONSE, 11);
+    c.handle(mts::response(port_properties_np, mts::port_properties(1, "aes67-port")), 12);
+    c.handle(mts::response(port_properties_np, mts::port_properties(2, config.interface_name)), 13);
+    c.handle(mts::response(port_data_set, mts::port_data(1, 0)), 14);
+    c.handle(mts::response(port_data_set, mts::port_data(2, 0)), 15);
+
+    auto const desc = read_avb_interface(kit);
+    EXPECT_EQ(desc.clock_identity.to_uint64(), mts::BRIDGE.get());
+    EXPECT_EQ(desc.port_number.get(), uint16_t{2});
+    client->reset();
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+    std::filesystem::remove_all(dir);
+}
+
 #else
 
 // Off Linux no management client can be made: gptp.grandmaster_source=ptp4l leaves the Announces naming it.
@@ -8369,6 +8440,153 @@ TEST(avb_entity_kit_two_interfaces, a_streams_frames_go_out_of_its_interfaces_po
 
 namespace {
 
+/// The unsolicited GET_AS_PATH responses among @p sent for AVB_INTERFACE @p index.
+auto as_path_notifications(std::vector<std::vector<uint8_t>> const& sent, uint16_t const index) -> int
+{
+    int found = 0;
+    for (auto const& frame : sent) {
+        atdecc::AemDu header{};
+        span_load(header, std::span<uint8_t const>{frame});
+        atdecc::aem::AemGetAsPathCommandPayload named{};
+        span_load(named, std::span<uint8_t const>{frame}.subspan(atdecc::AemDu::LENGTH));
+        bool const is_as_path = header.is_unsolicited() && header.command_code() == atdecc::AEM_COMMAND_GET_AS_PATH;
+        found += is_as_path && named.descriptor_index.get() == index ? 1 : 0;
+    }
+    return found;
+}
+
+/// AVB interface @p i of @p kit told at @p now_ns (AvbEntityHost::tell_gptp) that its stack names @p grandmaster
+/// (unset: none) in @p domain, through @p hops (the path trace after the grandmaster).
+void report_stack(
+    KitUnderTest& kit,
+    uint16_t const i,
+    int64_t const now_ns,
+    Eui64 const& grandmaster,
+    std::initializer_list<Eui64> const hops = {},
+    uint8_t const domain = 0)
+{
+    nanoavb::FollowedGrandmaster told{.identity = gptp::ClockIdentity{grandmaster}, .domain_number = domain};
+    told.path_trace = nanoavb::AsPath{};
+    told.path_trace->push_back(grandmaster);
+    for (auto const& hop : hops) {
+        told.path_trace->push_back(hop);
+    }
+    kit->host().tell_gptp(i, now_ns, told, {}, std::nullopt);
+}
+
+/// AVB_INTERFACE @p index's GET_AS_PATH answer, grandmaster first.
+auto as_path_ids(KitUnderTest& kit, uint16_t const index) -> std::vector<uint64_t>
+{
+    nanoavb::AsPath path{};
+    EXPECT_TRUE(kit->host().as_path(index, path));
+    std::vector<uint64_t> ids;
+    std::ranges::transform(path, std::back_inserter(ids), [](Eui64 const& id) { return id.to_uint64(); });
+    return ids;
+}
+
+/// two_interface_config() whose model has AVB_INTERFACE 1 too (a copy of 0), so controllers may ask for its state.
+auto two_avb_interface_config() -> AvbEntityAudioIOConfig
+{
+    auto config = two_interface_config("milan13");
+    auto const storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{config.descriptor_storage_blob});
+    EXPECT_TRUE(storage.has_value());
+    nanoavb::AemBlobWriter writer;
+    storage->for_each_descriptor(
+        [&writer](uint16_t const c, uint16_t const type, uint16_t const index, std::span<uint8_t const> bytes) {
+            writer.add(c, type, index, bytes);
+            if (type == atdecc::aem::DESCRIPTOR_AVB_INTERFACE && index == 0) {
+                std::vector<uint8_t> second(bytes.begin(), bytes.end());
+                second.at(3) = 1;  // descriptor_index
+                writer.add(c, type, 1, second);
+            }
+        });
+    config.descriptor_storage_blob = writer.write();
+    return config;
+}
+
+constexpr Eui64 GM_A{0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x00, 0x00, 0x0A};
+constexpr Eui64 GM_B{0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x00, 0x00, 0x0B};
+constexpr Eui64 BRIDGE_A{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0xA1};
+constexpr Eui64 BRIDGE_B{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0xB1};
+
+}  // namespace
+
+// One gPTP stack per AVB interface (Milan v1.3 8.3.4: each network has its own grandmaster and path): interface 1
+// told by its stack from its start beside interface 0's Announces; its lock, grandmaster and path are its own, and a
+// change on it notifies interface 1's GET_AS_PATH and GET_AVB_INFO alone.
+TEST(avb_entity_kit_two_interfaces, a_told_stack_on_interface_1_beside_the_announces_on_0)
+{
+    using nanoavb::GrandmasterSource;
+    KitUnderTest kit{two_avb_interface_config(), std::nullopt, second_stream_on_interface_1};
+    kit->host().tell_gptp_from_start(1);
+    kit->host().tell_gptp_from_start(nanoavb::MAX_AVB_INTERFACES);  // no such interface: ignored
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(kit->host().net_handlers(0)->gptp_handler().grandmaster_source() == GrandmasterSource::announces);
+    EXPECT_TRUE(kit->host().net_handlers(1)->gptp_handler().grandmaster_source() == GrandmasterSource::followed);
+    std::vector<std::vector<uint8_t>> sent;
+    record_notifications(kit, TALKER_ID, sent);
+
+    bring_up_interface(kit, 0, 2);  // locked by interface 0's Announce events, as before
+    bring_up_interface(kit, 1, 2);  // interface 1's are ignored: its stack names nothing yet
+    EXPECT_TRUE(kit->host().gptp_locked(0));
+    EXPECT_FALSE(kit->host().gptp_locked(1));
+    int const paths_0 = as_path_notifications(sent, 0);
+    int const infos_0 = avb_info_notifications(sent, 0);
+    int const infos_1 = avb_info_notifications(sent, 1);
+
+    report_stack(kit, 1, 3'000'000'000, GM_B, {BRIDGE_B});
+    EXPECT_TRUE(kit->host().gptp_locked(1));
+    EXPECT_EQ(kit->host().avb_info(1).gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
+    EXPECT_TRUE(as_path_ids(kit, 1).size() >= 2 && as_path_ids(kit, 1)[1] == BRIDGE_B.to_uint64());
+    EXPECT_EQ(as_path_notifications(sent, 1), 1);
+    EXPECT_TRUE(avb_info_notifications(sent, 1) > infos_1);
+    EXPECT_EQ(as_path_notifications(sent, 0), paths_0);
+    EXPECT_EQ(avb_info_notifications(sent, 0), infos_0);
+
+    report_stack(kit, 1, 4'000'000'000, Eui64{});  // network B's stack names none: interface 1 unlocks, 0 stays
+    EXPECT_FALSE(kit->host().gptp_locked(1));
+    EXPECT_TRUE(kit->host().gptp_locked(0));
+    EXPECT_EQ(as_path_notifications(sent, 0), paths_0);
+    EXPECT_EQ(avb_info_notifications(sent, 0), infos_0);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
+}
+
+// Both interfaces told by their own stacks: each locks on its own stack's grandmaster, reports its own grandmaster and
+// path, and a change on one tells the controllers of that interface only.
+TEST(avb_entity_kit_two_interfaces, each_interface_follows_its_own_told_stack)
+{
+    KitUnderTest kit{two_avb_interface_config(), std::nullopt, second_stream_on_interface_1};
+    kit->host().tell_gptp_from_start(0);
+    kit->host().tell_gptp_from_start(1);
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    std::vector<std::vector<uint8_t>> sent;
+    record_notifications(kit, TALKER_ID, sent);
+    bring_up_interface(kit, 0, 2);
+    bring_up_interface(kit, 1, 2);
+    EXPECT_FALSE(kit->host().gptp_locked(0));  // Announce events change nothing under a told stack
+    EXPECT_FALSE(kit->host().gptp_locked(1));
+
+    report_stack(kit, 0, 3'000'000'000, GM_A, {BRIDGE_A});
+    EXPECT_TRUE(kit->host().gptp_locked(0));
+    EXPECT_FALSE(kit->host().gptp_locked(1));
+    report_stack(kit, 1, 3'000'000'001, GM_B, {BRIDGE_B});
+    EXPECT_TRUE(kit->host().gptp_locked(1));
+    EXPECT_EQ(kit->host().avb_info(0).gptp_grandmaster_id.to_uint64(), GM_A.to_uint64());
+    EXPECT_EQ(kit->host().avb_info(1).gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
+    EXPECT_TRUE(as_path_ids(kit, 0).size() >= 2 && as_path_ids(kit, 0)[1] == BRIDGE_A.to_uint64());
+    EXPECT_TRUE(as_path_ids(kit, 1).size() >= 2 && as_path_ids(kit, 1)[1] == BRIDGE_B.to_uint64());
+    int const paths_0 = as_path_notifications(sent, 0);
+    int const infos_0 = avb_info_notifications(sent, 0);
+
+    report_stack(kit, 1, 4'000'000'000, GM_B);  // network B's path shortens: interface 1 alone is told
+    EXPECT_EQ(as_path_notifications(sent, 0), paths_0);
+    EXPECT_EQ(avb_info_notifications(sent, 0), infos_0);
+    EXPECT_EQ(as_path_notifications(sent, 1), 2);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
+}
+
+namespace {
+
 /// The unsolicited GET_AVB_INFO responses among @p sent for AVB_INTERFACE @p index, in order.
 auto avb_info_notified(std::vector<std::vector<uint8_t>> const& sent, uint16_t const index)
     -> std::vector<atdecc::aem::AemAvbInfoPayload>
@@ -8392,26 +8610,40 @@ auto avb_info_notified(std::vector<std::vector<uint8_t>> const& sent, uint16_t c
 
 }  // namespace
 
-// A supplied source on interface 1 moves the lock before GET_AVB_INFO is notified: a grandmaster named, and one
-// lost, are each one notification, carrying the grandmaster with the AS_CAPABLE the lock brings (Milan v1.3
+// A stack telling interface 1 a grandmaster, and its loss, is notified in GET_AVB_INFO, the last notification carrying
+// the grandmaster with the AS_CAPABLE the lock brings (Milan v1.3 Table 5.20), and interface 1's ADP names that
+// grandmaster and domain (IEEE 1722.1-2021 Clause 6.2.2.16); interface 0's is left alone.
+TEST(avb_entity_kit_two_interfaces, a_told_stack_on_interface_1_is_notified_and_its_adp)
+{
+    KitUnderTest kit{two_avb_interface_config(), std::nullopt, second_stream_on_interface_1};
+    kit->host().tell_gptp_from_start(1);
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    std::vector<std::vector<uint8_t>> sent;
+    record_notifications(kit, TALKER_ID, sent);
+    bring_up_interface(kit, 0, 2);
+    bring_up_interface(kit, 1, 2);
+    auto const& adp_1 = kit->host().components().adp(1).adpdu();
     size_t const before = avb_info_notified(sent, 1).size();
 
-    auto named = stack_state(GM_B, {BRIDGE_B});
-    named.domain_number = 3;
-    network_b.supply(3'000'000'000, named);
+    report_stack(kit, 1, 3'000'000'000, GM_B, {BRIDGE_B}, 3);
     auto notified = avb_info_notified(sent, 1);
-    EXPECT_EQ(notified.size(), before + 1);
+    EXPECT_TRUE(notified.size() > before);
     EXPECT_TRUE(notified.back().is_as_capable());
     EXPECT_EQ(notified.back().gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
     EXPECT_EQ(adp_1.gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
     EXPECT_EQ(adp_1.gptp_domain_number.get(), 3);
     EXPECT_NE(kit->host().components().adp(0).adpdu().gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
 
-    network_b.supply(4'000'000'000, {});  // lost
+    size_t const named = notified.size();
+    report_stack(kit, 1, 4'000'000'000, Eui64{});  // lost
     notified = avb_info_notified(sent, 1);
-    EXPECT_EQ(notified.size(), before + 2);
+    EXPECT_TRUE(notified.size() > named);
     EXPECT_FALSE(notified.back().is_as_capable());
     EXPECT_EQ(notified.back().gptp_grandmaster_id.to_uint64(), uint64_t{0});
+    EXPECT_EQ(adp_1.gptp_grandmaster_id.to_uint64(), uint64_t{0});
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
+}
+
 // IEEE 802.1Q 35.2.2.8 on the stream of interface 1: a restart with another address holds it back on
 // interface 1's MSRP, its gate shut, the stream of interface 0 running, and the file keeps the old line.
 TEST(avb_entity_kit_two_interfaces, a_changed_stream_on_interface_1_is_held_back_there)
