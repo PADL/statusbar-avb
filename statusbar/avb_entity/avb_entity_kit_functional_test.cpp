@@ -24,6 +24,7 @@
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
+#include "statusbar/avtp/avtp_maap.hpp"
 #include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/gptp/gptp.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -125,6 +126,17 @@ struct HeldMaapPort
         for (int k = 1; k <= 12 && !handler->is_acquired(); ++k) {
             handler->tick(from_ns + (k * SEC));
         }
+    }
+
+    /// An ANNOUNCE of the defended block at @p now_ns from a station whose MAC wins the
+    /// comparison (B.3.6.4), so the block is lost and another is probed (Table B.7 rAnnounce).
+    void lose(int64_t const now_ns) const
+    {
+        avtp::MaapDu du{};
+        du.init_announce(avtp::StreamId{}, handler->address(), handler->count());
+        std::array<uint8_t, avtp::MaapDu::LENGTH> frame{};
+        (void)protocol::store_unchecked(frame, du);
+        handler->receive(Eui48{}, frame, now_ns);
     }
 };
 
@@ -4473,6 +4485,38 @@ TEST(avb_entity_kit_stream_info, an_output_that_answers_in_84_octets_reports_the
     EXPECT_EQ(stream_info_of(output).msrp_accumulated_latency.get(), pair.talker->talker_accumulated_latency_ns());
     EXPECT_TRUE(pair.listener.stop(pair.now));
     EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+// Milan v1.3 Table 5.9 requires STREAM_DEST_MAC_VALID only while a Talker Advertise or Talker Failed is declared, and
+// leaves the field undefined otherwise. An output that declares nothing and has lost its MAAP block clears the flag
+// until a block is defended again; the address it reports stays the one it had.
+TEST(avb_entity_kit_stream_info, a_milan_output_that_lost_its_block_marks_no_address_valid_until_one_is_defended)
+{
+    auto config = make_config(2, "milan13");
+    config.stream_address_mode = "maap";
+    KitUnderTest kit{std::move(config)};
+    HeldMaapPort port;
+    port.open(kit->maap());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    kit->on_link_up(TimePoint{std::chrono::seconds{2}});
+    port.defend(std::chrono::nanoseconds{std::chrono::seconds{2}}.count());
+    EXPECT_TRUE(kit->maap().ready());
+    StreamOf const output{.kit = kit, .index = kit.talker_specs().front().index, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
+    auto const defended = stream_info_of(output);
+    EXPECT_EQ(defended.flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN);
+
+    port.lose(std::chrono::nanoseconds{std::chrono::seconds{20}}.count());
+    EXPECT_FALSE(kit->maap().ready());
+    auto const lost = stream_info_of(output);
+    EXPECT_EQ(lost.flags.get(), info_flag::STREAM_FORMAT_VALID | (OUTPUT_KNOWN & ~info_flag::STREAM_DEST_MAC_VALID));
+    EXPECT_EQ(lost.stream_dest_mac, defended.stream_dest_mac);
+
+    port.defend(std::chrono::nanoseconds{std::chrono::seconds{21}}.count());
+    EXPECT_TRUE(kit->maap().ready());
+    auto const again = stream_info_of(output);
+    EXPECT_EQ(again.flags.get(), info_flag::STREAM_FORMAT_VALID | OUTPUT_KNOWN);
+    EXPECT_EQ(again.stream_dest_mac, kit->host().components().talker_stream(output.index)->stream_dest_mac);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{40}}));
 }
 
 //

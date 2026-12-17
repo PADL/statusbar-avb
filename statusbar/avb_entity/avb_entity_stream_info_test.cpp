@@ -251,4 +251,20 @@ TEST(talker_stream_info, a_talker_with_no_address_of_its_own_now_claims_none)
     EXPECT_EQ(info.stream_vlan_id.get(), 2);
 }
 
+// Milan v1.3 Table 5.9: STREAM_DEST_MAC_VALID is required only while a Talker Advertise or Talker Failed is declared,
+// and the field is undefined otherwise. A Milan output with no address of its own keeps the one it had.
+TEST(talker_stream_info, a_milan_talker_with_no_address_of_its_own_marks_it_valid_only_while_declaring)
+{
+    AemStreamInfoPayload info{};
+    info.stream_dest_mac = ieee::Eui48{0x91, 0xE0, 0xF0, 0x00, 0x12, 0x34};
+    info.flags = ieee::quadlet_t{SETTLED | flag::MSRP_ACC_LAT_VALID | flag::STREAM_FORMAT_VALID};
+    auto undeclared = info;
+    withhold_talker_address(MilanSourceStreamInfo{}, undeclared);
+    EXPECT_TRUE(undeclared.stream_dest_mac == info.stream_dest_mac);
+    EXPECT_EQ(undeclared.flags.get(), info.flags.get() & ~flag::STREAM_DEST_MAC_VALID);
+    auto declared = info;
+    withhold_talker_address(MilanSourceStreamInfo{.declared = true}, declared);
+    EXPECT_TRUE(declared == info);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_stream_info_test)

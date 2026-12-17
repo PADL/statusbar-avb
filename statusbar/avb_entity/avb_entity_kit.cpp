@@ -1879,10 +1879,9 @@ auto AvbEntityKit::output_stream_info(uint16_t const index, atdecc::aem::AemStre
     uint64_t const latency = talker_latency_field(
         host_.components().aem_handler.stream_info_length(), talker_accumulated_latency_ns(), presentation_offset_ns(index));
     bool const filled = fill_talker_stream_info(host_, index, latency, talker_->stream_stopped(index), milan, out);
-    // Milan v1.3 Table 5.9 leaves the address's validity open while nothing is declared; IEEE
-    // 1722.1-2021 7.4.16.2 does not.
-    if (filled && !milan.has_value() && !talker_addresses_valid(index)) {
-        withhold_talker_address(out);
+    // No address of its own: withheld as IEEE 1722.1-2021 7.4.16.2 or Milan v1.3 Table 5.9 has it.
+    if (filled && !talker_addresses_valid(index)) {
+        withhold_talker_address(milan, out);
     }
     return filled;
 }

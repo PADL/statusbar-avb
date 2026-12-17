@@ -183,8 +183,9 @@ struct MilanSourceStreamInfo
 }
 
 /// Every flag of Table 5.9 but STREAM_FORMAT_VALID. The stream's id, address and VLAN are marked
-/// valid always: the table asks for it while the Talker attribute is declared and "does not
-/// define the validity" otherwise, and a stream output knows the three before it declares. The
+/// valid here in every state: the table asks for it while the Talker attribute is declared and
+/// "does not define the validity" otherwise, and a stream output knows its id and VLAN before it
+/// declares. An address it has no defended MAAP block for is withheld by withhold_talker_address(). The
 /// accumulated latency "shall always contain valid information". FAST_CONNECT, SAVED_STATE and
 /// STREAMING_WAIT are "always set to 0". MSRP_FAILURE_VALID: the failure fields "shall contain
 /// valid information when the Stream Output is declaring a Talker Failed attribute".
@@ -216,6 +217,21 @@ struct MilanSourceStreamInfo
         out.flags = ieee::quadlet_t{format | milan_source_stream_info_flags(*milan)};
     }
     return filled;
+}
+
+/// As withhold_talker_address() above, for a Milan output only while @p milan declares no Talker
+/// attribute, and keeping the address: Milan v1.3 Table 5.9 requires STREAM_DEST_MAC_VALID only while
+/// a Talker Advertise or Talker Failed is declared. nullopt: an IEEE 1722.1 talker, as above.
+inline void withhold_talker_address(
+    std::optional<MilanSourceStreamInfo> const& milan, atdecc::aem::AemStreamInfoPayload& out) noexcept
+{
+    if (!milan.has_value()) {
+        withhold_talker_address(out);
+        return;
+    }
+    if (!milan->declared) {
+        out.flags = ieee::quadlet_t{out.flags.get() & ~atdecc::aem::stream_info_flags::STREAM_DEST_MAC_VALID};
+    }
 }
 
 /// A connected sink knows the talker's stream identity: copy it into @p out

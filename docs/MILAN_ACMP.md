@@ -434,15 +434,20 @@ turns it into the flags:
 
 | The output is | Flags set |
 |---|---|
-| in any state | STREAM_FORMAT_VALID, STREAM_ID_VALID, STREAM_DEST_MAC_VALID, STREAM_VLAN_ID_VALID, MSRP_ACC_LAT_VALID |
+| in any state | STREAM_FORMAT_VALID, STREAM_ID_VALID, STREAM_VLAN_ID_VALID, MSRP_ACC_LAT_VALID |
+| in any state but one: no Talker attribute declared and no MAAP block defended | STREAM_DEST_MAC_VALID |
 | declaring its Talker Advertise, no Listener attribute registered for the stream | NOT_REGISTERING_SRP |
 | declaring, a Listener Ready or Listener Ready Failed registered | CONNECTED |
 | declaring, a Listener Asking Failed registered | SRP_REGISTRATION_FAILED |
 
 FAST_CONNECT, SAVED_STATE and STREAMING_WAIT are never set. The stream's
-id, destination address and VLAN are marked valid before the attribute is
-declared as well: the table leaves that case open, and the output knows
-the three by then. msrp_accumulated_latency is the AccumulatedLatency the
+id and VLAN are marked valid before the attribute is declared as well: the
+table leaves that case open, and the output knows them by then. So is its
+destination address, once the output has one. An output whose address comes
+from MAAP has none before its first block is defended, and none after a
+block is lost until the next is defended. STREAM_DEST_MAC_VALID is then
+clear, and stream_dest_mac keeps the address it had.
+msrp_accumulated_latency is the AccumulatedLatency the
 Talker attribute declares (`ENTITY_CONSTRUCTION_KIT.md`). The entity
 declares no Talker Failed, so MSRP_FAILURE_VALID is never set and the
 failure fields stay zero.
