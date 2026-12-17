@@ -319,7 +319,30 @@ constexpr uint32_t STREAM_DEST_MAC_VALID = 0x10000000;
 constexpr uint32_t MSRP_ACC_LAT_VALID = 0x20000000;
 constexpr uint32_t STREAM_ID_VALID = 0x40000000;
 constexpr uint32_t STREAM_FORMAT_VALID = 0x80000000;
+/// Milan v1.2 Section 5.4.2.10 renames TALKER_FAILED and CONNECTED.
+constexpr uint32_t REGISTERING_FAILED = TALKER_FAILED;
+constexpr uint32_t BOUND = CONNECTED;
+/// The SET_STREAM_INFO sub-commands (IEEE 1722.1 7.4.15.1: "the XXX_VALID
+/// flags ... indicate which parameters are to be set").
 }  // namespace stream_info_flags
+
+/// GET_STREAM_INFO flags_ex (Milan v1.2 Table 5.8; written as masks, the
+/// tables numbering bits from the MSB).
+namespace stream_info_flags_ex {
+/// Stream Input: registering a matching Talker Advertise or Talker Failed.
+/// Stream Output: declaring a Talker attribute and registering a matching
+/// Listener (Ready, Ready Failed or Asking Failed).
+constexpr uint32_t REGISTERING = 0x00000001;
+}  // namespace stream_info_flags_ex
+
+/// A Stream Input's probing status (Milan v1.2 Table 5.5), GET_STREAM_INFO's
+/// pbsta.
+namespace probing_status {
+constexpr uint8_t DISABLED = 0;   ///< not bound
+constexpr uint8_t PASSIVE = 1;    ///< waiting to discover the bound talker
+constexpr uint8_t ACTIVE = 2;     ///< querying the talker (PROBE_TX)
+constexpr uint8_t COMPLETED = 3;  ///< settled
+}  // namespace probing_status
 
 /// pbsta (3 bits, the most significant) and acmpsta (5) in one octet: Milan v1.2 Figure 5.1's
 /// GET_STREAM_INFO tail and v1.3 Figure 5.12's GET_STREAM_INPUT_INFO_EX.
