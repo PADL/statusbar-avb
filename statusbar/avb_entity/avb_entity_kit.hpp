@@ -1366,6 +1366,10 @@ class AvbEntityKit
     /// What a start puts back for the stream inputs, in the order each needs the one before:
     /// the unit's rate, the inputs' formats, the ports' audio mappings.
     void restore_input_state();
+    /// The model's dynamic ports found, and the AEM handler told the output identity is the kit's to drop.
+    void install_dynamic_maps();
+    /// The ports of @p port_type with dynamic mappings (no AUDIO_MAP), in index order.
+    [[nodiscard]] auto dynamic_ports(uint16_t port_type) const -> std::vector<uint16_t>;
     /// Give the AEM handler the store of the dynamic mappings and the hook each change of them
     /// goes through (change_audio_mappings).
     void watch_audio_mappings();
@@ -1396,15 +1400,13 @@ class AvbEntityKit
     /// the file does not name the port) when they still hold, else its first ones.
     void seed_port_mappings(uint16_t port_type, uint16_t port_index, std::vector<nanoavb::DynamicAudioMapping> const* kept);
     /// A stream port input's cluster channels in order from the channels of the stream input of
+    /// its index in order, as many as both have; a dynamic stream port output's, the kit's identity.
     /// its index in order, as many as both have; none for a stream port output.
     [[nodiscard]] auto first_port_mappings(uint16_t port_type, uint16_t port_index) const -> PortMappings;
     /// Every dynamic port's mappings to the file audio-mappings, port (@p port_type,
     /// @p port_index) with @p mappings, which the store takes only after the hook returns.
     void save_audio_mappings(uint16_t port_type, uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings);
-    /// One saved format to its input, when the model still describes it
-    /// and the listener takes it; else the input stays as authored, and a
-    /// status line says so.
-    void restore_input_format(SavedStreamFormat const& saved);
+    /// A copy of the mappings the port holds now.
     [[nodiscard]] auto held_mappings(uint16_t port_type, uint16_t port_index) const -> std::vector<nanoavb::DynamicAudioMapping>;
     /// The AEM GET_COUNTERS and GET_STREAM_INFO fills.
     void wire_aecp_queries();
@@ -1415,6 +1417,10 @@ class AvbEntityKit
     /// stream_info() of STREAM_OUTPUT @p index: the latency field by the layout the response goes
     /// out in, and no destination address claimed while an IEEE 1722.1 talker's is being probed.
     [[nodiscard]] auto output_stream_info(uint16_t index, atdecc::aem::AemStreamInfoPayload& out) -> bool;
+    /// One saved format to its input, when the model still describes it
+    /// and the listener takes it; else the input stays as authored, and a
+    /// status line says so.
+    void restore_input_format(SavedStreamFormat const& saved);
 
     //
     // Stream formats and mappings
