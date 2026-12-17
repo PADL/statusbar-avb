@@ -43,6 +43,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -53,8 +54,8 @@ using namespace statusbar::avb_entity;
 namespace {
 
 constexpr uint64_t AAF_96K_INT32_8CH = 0x020702200200C000ULL;
-constexpr uint64_t CRF_MILAN_48K = 0x041060010000BB80ULL;
 constexpr uint64_t AM824_48K_8CH = 0x00A0020840000800ULL;
+constexpr uint64_t CRF_MILAN_48K = 0x041060010000BB80ULL;
 
 auto load_file(std::filesystem::path const& path) -> std::vector<uint8_t>
 {
@@ -146,7 +147,6 @@ TEST(listener_connection, a_change_of_the_msrp_declaration_is_spoken_of_for_the_
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     auto const sid = [](ieee::Eui64 const& stream) {
         nanoavb::StreamId id{};
@@ -218,7 +218,6 @@ TEST(listener_connection, a_slot_connected_again_to_its_stream_follows_the_talke
     auto donor = make_donor();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
-    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
     EXPECT_TRUE(ls.open_stream(make_aaf_spec(0)).has_value());
     auto const record = [&donor](ieee::Eui64 const& stream) {
         nanoavb::StreamId sid{};
@@ -1404,6 +1403,7 @@ TEST(listener_timed, refusals_and_trailing_bytes)
     auto const rate = avtp::aaf_sample_rate_from_hz(aaf_spec.format.sample_rate_hz);
     EXPECT_TRUE(rate.has_value());
     uint16_t const spp = static_cast<uint16_t>(class_a_samples_per_packet(aaf_spec.format.sample_rate_hz));
+    avtp::AafStreamOutputContext tx{
 // The timed sink gets each AAF packet through on_stream_rx_frame, with or without a consume fn
 // (same packet, same counters); detaching stops delivery.
 TEST(listener_timed, delivery_through_on_stream_rx_frame)
@@ -1625,6 +1625,36 @@ TEST(listener_timed, am824_timed_path)
     (void)saw_invalid_before_anchor;
 }
 
+//
+// Receive through a StreamPort
+//
+
+namespace {
+
+ieee::Eui48 const kRxPortMac{0x00, 0x1B, 0x21, 0x0D, 0x0E, 0x0F};
+ieee::Eui48 const kTalkerMac{0x00, 0x1B, 0x21, 0x01, 0x02, 0x03};
+ieee::Eui48 const kAafGroup{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x01};  // the donor's STREAM_INPUT 1 destination
+
+/// @p avtpdu as an Ethernet frame from the talker to @p dest: untagged, or
+/// under one 802.1Q tag (a NIC with receive VLAN offload off), or with
+/// another @p ethertype.
+auto l2_frame(std::span<uint8_t const> const avtpdu, bool const tagged, uint16_t const ethertype = 0x22F0) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> frame{kAafGroup.value.begin(), kAafGroup.value.end()};
+    frame.insert(frame.end(), kTalkerMac.value.begin(), kTalkerMac.value.end());
+    if (tagged) {
+        for (uint8_t const b : {uint8_t{0x81}, uint8_t{0x00}, uint8_t{0x60}, uint8_t{0x02}}) {
+            frame.push_back(b);
+        }
+    }
+    frame.push_back(static_cast<uint8_t>(ethertype >> 8U));
+    frame.push_back(static_cast<uint8_t>(ethertype));
+    frame.insert(frame.end(), avtpdu.begin(), avtpdu.end());
+    return frame;
+}
+
+}  // namespace
+
 namespace {
 
 using AafFrame = std::array<uint8_t, avtp::AafPdu::HEADER_LENGTH + (12 * 8 * 4)>;
@@ -1712,6 +1742,10 @@ TEST(listener_stopped, the_stopped_state_is_kept_by_stream_index_and_outlives_th
     EXPECT_FALSE(ls.stream_stopped(60000));
 }
 
+// drain_rx reads frames from the port: an untagged and a tagged AAF frame both
+// reach the connected slot with the AVTPDU at its offset (14, 18), and a
+// frame of another ethertype between them reaches nothing and stops nothing.
+TEST(listener_port, tagged_and_untagged_frames_reach_their_slot)
 {
     auto donor = make_connected_donor(kAm824Id, kAafId);
     auto const specs = audio_specs();
@@ -1722,14 +1756,61 @@ TEST(listener_stopped, the_stopped_state_is_kept_by_stream_index_and_outlives_th
     EXPECT_TRUE(ls.open_stream(aaf_spec).has_value());
     publish_connections(ls, *donor);
     ls.set_timed_audio_sink(&sink);
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = kRxPortMac}).has_value());
+    auto& wire = *port.test_port();
+    itc::StopToken stop{};
+    net::MessageReactor reactor{stop, net::monotonic_ns, 0};
+    auto handler = ls.attach_rx(port, {}, reactor, /*keep_handler=*/true);
+    EXPECT_TRUE(handler.has_value() && *handler != nullptr);
+    EXPECT_EQ((*handler)->fd(), -1);  // nothing for the reactor to poll
 
     auto const rate = *avtp::aaf_sample_rate_from_hz(aaf_spec.format.sample_rate_hz);
     uint16_t const spp = static_cast<uint16_t>(class_a_samples_per_packet(aaf_spec.format.sample_rate_hz));
+    avtp::AafStreamOutputContext tx{
         kAafId, aaf_spec.format.aaf_format, rate, aaf_spec.format.channels, aaf_spec.format.bit_depth, 0};
     uint64_t const pts0 = 9'000'000'000ULL;
+    auto const untagged = aaf_frame(tx, spp, pts0);
+    auto const tagged = aaf_frame(tx, spp, pts0 + 125'000);
+    EXPECT_TRUE(wire.inject_rx(l2_frame(untagged, false)).has_value());
+    EXPECT_TRUE(wire.inject_rx(l2_frame(untagged, false, 0x88F7)).has_value());
+    EXPECT_TRUE(wire.inject_rx(l2_frame(tagged, true)).has_value());
 
+    EXPECT_EQ(
+        ls.drain_rx(statusbar::realtime::GptpClock0::from_ns(static_cast<int64_t>(pts0 - 1'000'000)), net::RxTimePoint{}),
+        size_t{3});  // the gPTP frame drained and dropped
+    EXPECT_EQ(
+        ls.drain_rx(statusbar::realtime::GptpClock0::from_ns(static_cast<int64_t>(pts0 - 1'000'000)), net::RxTimePoint{}),
+        size_t{0});
+    EXPECT_EQ(sink.seen.size(), size_t{2});
+    EXPECT_EQ(ls.slot_for(1)->rx_packets.load(), uint64_t{2});
+    if (sink.seen.size() == 2) {
+        auto const first = avtp::aaf_get_audio_payload(untagged);
+        auto const second = avtp::aaf_get_audio_payload(tagged);
+        EXPECT_EQ(sink.seen[0].packet.pts_ns, pts0);
+        EXPECT_EQ(sink.seen[1].packet.pts_ns, pts0 + 125'000);
+        EXPECT_TRUE(std::ranges::equal(sink.seen[0].bytes, first));
+        EXPECT_TRUE(std::ranges::equal(sink.seen[1].bytes, second));
+    }
 }
 
+namespace {
+
+/// Whether each packet's audio was read where the port holds the frame.
+struct InPlaceSink final : StreamRxTimedAudioSink
+{
+    net::TestPortContext const* wire{nullptr};
+    size_t packets{0};
+    size_t in_place{0};
+    void on_listener_packet(StreamRxPacket const& packet) override
+    {
+        ++packets;
+        in_place += wire->holds(packet.payload) ? 1U : 0U;
+    }
+};
+
+/// Frames drained from @p port (single threaded or not) into @p sink: one AAF frame each time.
+void drain_one_frame(StreamPort& port, bool const single_threaded, InPlaceSink& sink)
 {
     auto donor = make_connected_donor(kAm824Id, kAafId);
     auto const aaf_spec = audio_specs()[1];
@@ -1738,17 +1819,69 @@ TEST(listener_stopped, the_stopped_state_is_kept_by_stream_index_and_outlives_th
     EXPECT_TRUE(ls.open_stream(aaf_spec).has_value());
     publish_connections(ls, *donor);
     ls.set_timed_audio_sink(&sink);
+    EXPECT_TRUE(port.set_single_threaded(single_threaded).has_value());
+    EXPECT_TRUE(port.open_test({.hardware_address = kRxPortMac}).has_value());
+    sink.wire = port.test_port();
+    itc::StopToken stop{};
+    net::MessageReactor reactor{stop, net::monotonic_ns, 0};
+    EXPECT_TRUE(ls.attach_rx(port, {}, reactor, /*keep_handler=*/true).has_value());
+    avtp::AafStreamOutputContext tx{
+        kAafId,
+        aaf_spec.format.aaf_format,
+        *avtp::aaf_sample_rate_from_hz(aaf_spec.format.sample_rate_hz),
         aaf_spec.format.channels,
         aaf_spec.format.bit_depth,
         0};
     uint16_t const spp = static_cast<uint16_t>(class_a_samples_per_packet(aaf_spec.format.sample_rate_hz));
+    EXPECT_TRUE(port.test_port()->inject_rx(l2_frame(aaf_frame(tx, spp, 9'000'000'000ULL), true)).has_value());
+    EXPECT_EQ(ls.drain_rx(statusbar::realtime::GptpClock0::from_ns(8'999'000'000), net::RxTimePoint{}), size_t{1});
+}
 
+}  // namespace
 
+// A port one thread drives uses no lock, and its frames are decoded where the port
+// holds them; a serialized port's are copied out first, so the decode holds no lock.
+TEST(listener_port, a_single_threaded_port_is_decoded_in_place)
+{
+    StreamPort single;
+    InPlaceSink in_place;
+    drain_one_frame(single, true, in_place);
+    EXPECT_FALSE(single.serialized());
+    EXPECT_TRUE(in_place.packets == 1 && in_place.in_place == 1);
+    StreamPort shared;
+    InPlaceSink copied;
+    drain_one_frame(shared, false, copied);
+    EXPECT_TRUE(shared.serialized());
+    EXPECT_TRUE(copied.packets == 1 && copied.in_place == 0);
+}
 
+// attach_rx joins the static groups on the port; an ACMP connect joins the
+// talker's group and the disconnect leaves it.
+TEST(listener_port, groups_are_joined_and_left_on_the_port)
+{
     auto donor = make_connected_donor(kAm824Id, kAafId);
     auto const specs = audio_specs();
     std::atomic<int64_t> gptp{0};
     ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(specs[1]).has_value());
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = kRxPortMac}).has_value());
+    auto& wire = *port.test_port();
+    itc::StopToken stop{};
+    net::MessageReactor reactor{stop, net::monotonic_ns, 0};
+    ieee::Eui48 const static_group{0x91, 0xE0, 0xF0, 0x00, 0x00, 0x42};
+    std::array<ieee::Eui48, 1> const groups{static_group};
+    auto handler = ls.attach_rx(port, groups, reactor);
+    EXPECT_TRUE(handler.has_value() && *handler == nullptr);  // added to the reactor
+    EXPECT_EQ(wire.joined_multicast_groups().size(), size_t{1});
+
+    ls.on_listener_connected(1, ieee::Eui64{}, kAafGroup, sm::TimePoint{});
+    EXPECT_EQ(wire.joined_multicast_groups().size(), size_t{2});
+    EXPECT_TRUE(std::ranges::find(wire.joined_multicast_groups(), kAafGroup) != wire.joined_multicast_groups().end());
+    ls.on_listener_disconnected(1, sm::TimePoint{}, StreamInputLoss::released);
+    EXPECT_EQ(wire.joined_multicast_groups().size(), size_t{1});
+    EXPECT_TRUE(wire.joined_multicast_groups()[0] == static_group);
+}
 
 //
 // Raw AM824 receive (IEC 61883-6, IEEE 1722-2016 Clause 5)
