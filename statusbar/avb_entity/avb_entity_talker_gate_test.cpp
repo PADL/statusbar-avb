@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 using namespace statusbar;
@@ -259,6 +260,85 @@ TEST(talker_gate, told_no_time_a_withdrawal_opens_no_grace)
     gate.note_listener_ready(sid(2), true, T0);
     gate.note_listener_ready(sid(2), false, T0 + 1s);
     EXPECT_TRUE(gate.grace_ends(2) == T0 + 1s + GRACE);
+}
+
+// The gate finds a stream through a caller's own lookup, not an entity's ACMP table, and keeps
+// IEEE 802.1Q-2022 Clause 35.2.4.4's rule: transmit while a Ready declaration is registered.
+namespace {
+
+/// A caller's own table: talker stream n is sid(n), for n below STREAMS.
+auto lookup(nanoavb::StreamId const& s) -> std::optional<uint16_t>
+{
+    for (uint16_t idx = 0; idx < STREAMS; ++idx) {
+        if (s.to_uint64() == sid(idx).to_uint64()) {
+            return idx;
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+TEST(talker_gate, an_injected_lookup_admits_the_named_stream_only)
+{
+    TalkerGate gate{true, lookup};
+    gate.set_needs_acmp_connection(false);  // MSRP alone: no ACMP connection to count
+    gate.note_listener_ready(sid(2), true, T0);
+    EXPECT_TRUE(gate.admitted(2, T0));
+    EXPECT_FALSE(gate.admitted(1, T0));
+    EXPECT_FALSE(gate.admitted(3, T0));
+}
+
+TEST(talker_gate, a_stream_id_the_lookup_does_not_know_is_ignored)
+{
+    TalkerGate gate{true, lookup};
+    gate.set_needs_acmp_connection(false);
+    gate.note_listener_ready(sid(STREAMS), true, T0);
+    for (uint16_t idx = 0; idx < STREAMS; ++idx) {
+        EXPECT_FALSE(gate.admitted(idx, T0));
+    }
+}
+
+TEST(talker_gate, a_looked_up_index_beyond_the_gate_is_ignored)
+{
+    TalkerGate gate{true, [](nanoavb::StreamId const&) { return std::optional<uint16_t>{TalkerGate::STREAM_COUNT}; }};
+    gate.set_needs_acmp_connection(false);
+    gate.note_listener_ready(sid(0), true, T0);
+    EXPECT_FALSE(gate.admitted(0, T0));
+    EXPECT_FALSE(gate.admitted(TalkerGate::STREAM_COUNT, T0));
+    EXPECT_FALSE(gate.grace_ends(TalkerGate::STREAM_COUNT).has_value());
+}
+
+TEST(talker_gate, without_a_lookup_nothing_is_admitted)
+{
+    TalkerGate gate{true, TalkerGate::StreamIndexFn{}};
+    gate.set_needs_acmp_connection(false);
+    gate.note_listener_ready(sid(0), true, T0);
+    EXPECT_FALSE(gate.admitted(0, T0));
+}
+
+// A withdrawn Talker closes its stream at once, with no grace, and forgets the Listener until it
+// is registered again; listener_admitted() reads the Listener alone.
+TEST(talker_gate, a_talker_withdrawal_closes_at_once_and_a_later_ready_reopens)
+{
+    TalkerGate gate{true, lookup};
+    gate.set_needs_acmp_connection(false);
+    gate.note_listener_ready(sid(2), true, T0);
+    EXPECT_TRUE(gate.should_transmit(2, T0 + 125us));
+    gate.notify_talker_withdrawn(2);
+    EXPECT_FALSE(gate.should_transmit(2, T0 + 250us));
+    EXPECT_FALSE(gate.listener_admitted(2, T0 + 250us));
+    EXPECT_FALSE(gate.grace_ends(2).has_value());
+    gate.note_listener_ready(sid(2), true, T0 + 300us);
+    gate.note_stream_started(2, false);
+    EXPECT_TRUE(gate.listener_admitted(2, T0 + 310us));
+    EXPECT_FALSE(gate.admitted(2, T0 + 310us));
+    gate.note_stream_started(2, true);
+    gate.note_listener_ready(sid(2), false, T0 + 310us);
+    EXPECT_TRUE(gate.should_transmit(2, T0 + 375us));
+    EXPECT_FALSE(gate.should_transmit(2, T0 + 310us + GRACE));
+    gate.notify_talker_withdrawn();
+    EXPECT_FALSE(gate.should_transmit(2, T0 + 400us));
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_talker_gate_test)
