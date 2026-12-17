@@ -238,6 +238,14 @@ auto aaf_format_at_rate(uint64_t const word, uint32_t const rate_hz) noexcept ->
     return std::bit_cast<ieee::octlet_t>(fields).get();
 }
 
+auto with_format(StreamSpec const& spec, uint64_t const word) noexcept -> StreamSpec
+{
+    StreamSpec out = spec;
+    out.format_word = word;
+    out.format = decode_stream_format(word);
+    return out;
+}
+
 auto find_stream(StreamSpecs const& specs, StreamKind const kind) noexcept -> std::optional<uint16_t>
 {
     for (auto const& spec : specs) {
