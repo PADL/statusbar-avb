@@ -137,7 +137,9 @@ journal. A build with core's `STATUSBAR_LOGGING=OFF` compiles them out.
   channel interleaver, AVTP-to-WAV).
 - **`atdecc`** — IEEE 1722.1: ADP discovery, ACMP connection management,
   AECP including AEM and Address Access; descriptor storage and AEM control
-  value/type accessors.
+  value/type accessors. The Milan v1.2 ACMP talker and listener
+  (`atdecc_acmp_milan_*`) and the Milan Vendor Unique PDUs
+  (`atdecc_aecp_mvu`).
 - **`atdecc_tools`** — interactive ATDECC controller driver and TUI.
 - **`gptp`** — IEEE 802.1AS generalised PTP: messages, slave port + session
   state machines, link delay, servo, Linux clock/socket integration, and an
@@ -155,7 +157,9 @@ journal. A build with core's `STATUSBAR_LOGGING=OFF` compiles them out.
 - **`nanoavb`** — small, integrated AVB entity stack tying ADP, ACMP
   (IEEE 1722.1 or Milan, chosen at start-up), AECP, MSRP, MVRP and gPTP
   Announce handling together under a supervisor state machine
-  ([`docs/NANOAVB_ARCHITECTURE.md`](docs/NANOAVB_ARCHITECTURE.md)).
+  ([`docs/NANOAVB_ARCHITECTURE.md`](docs/NANOAVB_ARCHITECTURE.md)). It serves
+  MVU commands, dynamic audio mappings and object names, and a local
+  ATDECC socket for controllers on the same host.
 - **`avb_entity`** — the entity kit (`AvbEntityKit`) and the turn-key AVB
   audio entities built on `nanoavb` and `ptpclient`: audio I/O, the tone
   generator, the AM824 <-> AAF bridge (`AvbEntityAm824AafBridge`), stereo
@@ -165,6 +169,10 @@ journal. A build with core's `STATUSBAR_LOGGING=OFF` compiles them out.
   instead mirror another entity's AVB_INTERFACE descriptors and
   GET_AVB_INFO over IEEE 1722.1 (`AvbInfoMirror`,
   `AvbEntityHost::mirror_avb_info_from`) and serve them as its own.
+  Kit entities keep controller settings in a persistent state file, shape
+  their talker streams with mqprio and cbs, gate transmission on the Milan
+  talker rules, and send and receive through a stream port (packet socket
+  or AF_XDP).
 - **`udptun`** — gPTP-timestamped UDP framework with redundancy, per-source
   tracking, and CSV / columnar telemetry.
 - **`owlm`** — one-way latency measurement over a gPTP-locked link.
