@@ -203,6 +203,7 @@ void UdptunIngestPath::ingest_audio(std::span<uint8_t const> const audio, bool c
     if (!enable_ || !ingest_) {
         return;
     }
+    auto& ingest = *ingest_;
     size_t const frame_bytes = static_cast<size_t>(channels_) * 4;
     if (frame_bytes == 0 || audio.size() < frame_bytes) {
         return;
@@ -250,7 +251,7 @@ void UdptunIngestPath::ingest_audio(std::span<uint8_t const> const audio, bool c
             lock.unlock();
             return;
         }
-        ingest_->start(*anchor);
+        ingest.start(*anchor);
         anchored_ = true;
     }
     // Discipline the free-running ingest TAI to the live GPS-TAI. The ingest counts
@@ -261,9 +262,9 @@ void UdptunIngestPath::ingest_audio(std::span<uint8_t const> const audio, bool c
     // processor follows our GPS-rate CRF). The slew is gentle, so the emitted timestamps stay
     // smooth. Only when the translator has a global-epoch sample.
     if (gps_tai.tai.has_value()) {
-        ingest_->discipline(*gps_tai.tai);
+        ingest.discipline(*gps_tai.tai);
     }
-    (void)ingest_->submit(
+    (void)ingest.submit(
         audio.first(static_cast<size_t>(n_frames) * frame_bytes), n_frames, [this](auto const& pkt) { send(pkt.tai_ns, pkt.pcm); });
     lock.unlock();
 }
