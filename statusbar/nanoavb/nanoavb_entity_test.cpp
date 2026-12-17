@@ -6467,6 +6467,19 @@ namespace {
 struct StreamInfoOffsetStore
 {
     std::array<uint32_t, 2> offsets{2'000'000, 2'000'000};
+    uint8_t set_status{AEM_STATUS_SUCCESS};  ///< what the next set answers
+    int sets{0};
+    int calls{0};  ///< every call of the set hook, whatever it answered
+
+    void install(AemCommandHandler& handler)
+    {
+        handler.set_presentation_offset_hooks(
+            [this](uint16_t const index) -> std::optional<uint32_t> {
+                return index < offsets.size() ? std::optional<uint32_t>{offsets.at(index)} : std::nullopt;
+            },
+            [this](uint16_t const index, uint32_t const ns) -> uint8_t {
+                ++calls;
+                if (set_status == AEM_STATUS_SUCCESS) {
                     offsets.at(index) = ns;
                     ++sets;
                 }
@@ -6475,8 +6488,31 @@ struct StreamInfoOffsetStore
     }
 };
 
+auto set_stream_info_body(uint16_t const type, uint16_t const index, uint32_t const flags, uint32_t const latency)
+    -> std::array<uint8_t, AemStreamInfoPayload::LENGTH>
+{
+    AemStreamInfoPayload p{};
+    p.descriptor_type = doublet_t{type};
+    p.descriptor_index = doublet_t{index};
+    p.flags = quadlet_t{flags};
+    p.msrp_accumulated_latency = quadlet_t{latency};
+    std::array<uint8_t, AemStreamInfoPayload::LENGTH> bytes{};
+    span_store(bytes, p);
+    return bytes;
+}
+
+auto solicited_status(std::vector<CapturedSend> const& sends) -> int
+{
+    auto const* reply = solicited(sends);
+    return reply != nullptr ? header_of(*reply).status() : -1;
+}
+
 void serve_offsets_as_stream_info(AemCommandHandler& handler, StreamInfoOffsetStore& store)
 {
+        if (type != DESCRIPTOR_STREAM_OUTPUT || index >= store.offsets.size()) {
+            return false;
+        }
+        out.flags = quadlet_t{stream_info_flags::MSRP_ACC_LAT_VALID};
         out.msrp_accumulated_latency = quadlet_t{store.offsets.at(index)};
         return true;
     });
@@ -6549,11 +6585,132 @@ TEST(nanoavb_entity_aecp, non_aem_commands_get_not_implemented)
     EXPECT_EQ(sent.size(), size_t{1});
 }
 
+    inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_INFO, body);
     EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_BAD_ARGUMENTS});
+        inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_INFO, body);
+        return solicited_status(sends);
+    };
+    using namespace stream_info_flags;
+
+    EXPECT_EQ(body_of(*solicited(sends)).size(), AemStreamInfoPayload::LENGTH);
 }
 
+TEST(nanoavb_entity_presentation_offset, set_stream_info_refusals)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_profile(AemCommandHandler::Profile::classic);  // the 48-octet form
+    handler.set_entity_id(kEntity);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    auto const run = [&](std::array<uint8_t, AemStreamInfoPayload::LENGTH> const& body) {
+        sends.clear();
+        inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_INFO, body);
+        return solicited_status(sends);
+    };
+    using namespace stream_info_flags;
+
+    // No store: not implemented.
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, MSRP_ACC_LAT_VALID, 1)), int{AEM_STATUS_NOT_IMPLEMENTED});
+
     StreamInfoOffsetStore store;
+    store.install(handler);
+    // Stream inputs never (Milan v1.2 Section 5.4.2.9).
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_INPUT, 0, MSRP_ACC_LAT_VALID, 1)), int{AEM_STATUS_NOT_SUPPORTED});
+    // Any other sub-command refuses the whole command.
+    EXPECT_EQ(
+        run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, MSRP_ACC_LAT_VALID | STREAM_ID_VALID, 1)),
+        int{AEM_STATUS_NOT_SUPPORTED});
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, STREAM_FORMAT_VALID, 1)), int{AEM_STATUS_NOT_SUPPORTED});
+    // Past 0x7FFFFFFF ns.
+    EXPECT_EQ(
+        run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, MSRP_ACC_LAT_VALID, 0x80000000U)), int{AEM_STATUS_BAD_ARGUMENTS});
+    // No such stream output, or not a stream at all.
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 5, MSRP_ACC_LAT_VALID, 1)), int{AEM_STATUS_NO_SUCH_DESCRIPTOR});
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_ENTITY, 0, MSRP_ACC_LAT_VALID, 1)), int{AEM_STATUS_NO_SUCH_DESCRIPTOR});
+    // While streaming.
+    store.set_status = AEM_STATUS_STREAM_IS_RUNNING;
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, MSRP_ACC_LAT_VALID, 1)), int{AEM_STATUS_STREAM_IS_RUNNING});
+    EXPECT_EQ(store.sets, 0);
+    EXPECT_EQ(store.offsets[0], 2'000'000U);
+    // No sub-command at all: nothing to do, and nothing to save.
+    store.set_status = AEM_STATUS_SUCCESS;
+    int saves = 0;
+    handler.set_on_settings_changed([&saves](uint16_t) { ++saves; });
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, CLASS_B, 1)), int{AEM_STATUS_SUCCESS});
+    EXPECT_EQ(store.sets, 0);
+}
+
+TEST(nanoavb_entity_presentation_offset, set_stream_info_sets_it_and_notifies_a_change)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
     StreamInfoOffsetStore store;
+    store.install(handler);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    register_controller(handler, kEntity, kControllerA, kMacA);
+    register_controller(handler, kEntity, kControllerB, kMacB);
+    sends.clear();
+
+    auto const body = set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 1, stream_info_flags::MSRP_ACC_LAT_VALID, 3'000'000);
+    inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_INFO, body);
+    EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_SUCCESS});
+    EXPECT_EQ(store.offsets[1], 3'000'000U);
+    EXPECT_EQ(store.offsets[0], 2'000'000U);
+    // The response echoes MSRP_ACC_LAT_VALID and the offset.
+    AemStreamInfoPayload echoed{};
+    span_load(echoed, body_of(*solicited(sends)).first(AemStreamInfoPayload::LENGTH));
+    EXPECT_EQ(echoed.flags.get(), stream_info_flags::MSRP_ACC_LAT_VALID);
+    EXPECT_EQ(echoed.msrp_accumulated_latency.get(), 3'000'000U);
+    EXPECT_EQ(body_of(*solicited(sends)).size(), AemStreamInfoPayload::LENGTH);
+    // Milan v1.2 Section 5.4.5.2: the response alone, to the other registered controller.
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_SET_STREAM_INFO, kMacB), 1);
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_STREAM_INFO, kMacB), 0);
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_MAX_TRANSIT_TIME, kMacB), 0);
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_SET_STREAM_INFO, kMacA), 0);
+
+    // The same offset again changes nothing: no notification.
+    sends.clear();
+    inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_INFO, body);
+    EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_SUCCESS});
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_SET_STREAM_INFO, kMacB), 0);
+
+    // Both ends of the range are accepted.
+    for (uint32_t const ns : {0U, MILAN_PRESENTATION_OFFSET_MAX_NS}) {
+        sends.clear();
+        inject_command(
+            handler,
+            kEntity,
+            kControllerA,
+            kMacA,
+            AEM_COMMAND_SET_STREAM_INFO,
+            set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, stream_info_flags::MSRP_ACC_LAT_VALID, ns));
+        EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_SUCCESS});
+        EXPECT_EQ(store.offsets[0], ns);
+    }
+}
+
+    store.install(handler);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    register_controller(handler, kEntity, kControllerA, kMacA);
+    register_controller(handler, kEntity, kControllerB, kMacB);
+    sends.clear();
+
+    auto const body = set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 1, stream_info_flags::MSRP_ACC_LAT_VALID, 3'000'000);
+    StreamInfoOffsetStore store;
+    store.install(handler);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    handler.set_profile(AemCommandHandler::Profile::milan13);  // the 84-octet form
+
+    // Milan v1.3 Section 5.4.2.9: MSRP_ACC_LAT_VALID is BAD_ARGUMENTS, the offset unchanged.
+    auto const body = set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, stream_info_flags::MSRP_ACC_LAT_VALID, 3'000'000);
+    inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_INFO, body);
+    EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_BAD_ARGUMENTS});
+    EXPECT_EQ(store.sets, 0);
+    EXPECT_EQ(store.offsets[0], 2'000'000U);
 int statusbar_nanoavb_nanoavb_entity_test(int argc, char** argv)
 {
     (void)argc;
