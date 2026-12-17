@@ -17,13 +17,18 @@
 #include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
 #include "statusbar/avb_entity/avb_entity_kit.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_bindings.hpp"
+#include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
+#include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
+#include "statusbar/avtp/avtp_common_header.hpp"
+#include "statusbar/avtp/avtp_crf.hpp"
+#include "statusbar/avtp/avtp_crf_stream_output.hpp"
 #include "statusbar/avtp/avtp_maap.hpp"
 #include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/gptp/gptp.hpp"
@@ -3062,6 +3067,220 @@ TEST(avb_entity_kit_format, with_no_state_directory_the_format_is_set_and_nothin
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
+// A Milan input's counters - Milan v1.3 Section 5.3.8.10, Table 5.16
+//
+
+namespace {
+
+// examples/dual.json: STREAM_INPUT 2 and STREAM_OUTPUT 2 are the CRF pair, 48 kHz, 96 events a timestamp.
+constexpr uint16_t CRF_STREAM = 2;
+
+/// GET_COUNTERS of STREAM_INPUT @p index of @p kit.
+auto input_counters(KitUnderTest& kit, uint16_t const index) -> atdecc::aem::AemCountersPayload
+{
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_GET_COUNTERS, atdecc::AemDu::AEM_DATA_LENGTH + 4);
+    header.controller_entity_id = CONTROLLER_ID;
+    std::array<uint8_t, 4> const body{0x00, 0x05, 0x00, static_cast<uint8_t>(index)};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    EXPECT_EQ(kit->host().components().aem_handler.handle_command(header, body, out).status, atdecc::AEM_STATUS_SUCCESS);
+    atdecc::aem::AemCountersPayload counters{};
+    span_load(counters, std::span<uint8_t const>{out}.first(sizeof(atdecc::aem::AemCountersPayload)));
+    return counters;
+}
+
+// Table 5.16's positions in the counters block.
+constexpr size_t MEDIA_LOCKED = 0;
+constexpr size_t MEDIA_UNLOCKED = 1;
+constexpr size_t STREAM_INTERRUPTED = 2;
+constexpr size_t SEQ_NUM_MISMATCH = 3;
+constexpr size_t TIMESTAMP_UNCERTAIN = 5;
+constexpr size_t UNSUPPORTED_FORMAT = 8;
+constexpr size_t FRAMES_RX = 11;
+
+/// A KitPair with the listener's CRF input bound to the talker's CRF output, settled and reserved.
+struct CrfPair
+{
+    KitPair pair{"milan13"};
+    ListenerStreams* inputs{nullptr};
+    avtp::CrfStreamOutputContext tx;
+    std::array<uint8_t, avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE> frame{};
+    uint64_t ts{9'000'000'000ULL};
+    int64_t poll_ns{1'000'000'000};
+
+    CrfPair()
+        : tx{crf_context(96)}
+    {
+        pair.source = CRF_STREAM;
+        pair.sink = CRF_STREAM;
+        pair.bind();
+        pair.run(2 * ROUNDS_PER_SECOND);
+        inputs = pair.listener->listener();
+        EXPECT_TRUE(inputs != nullptr);
+        if (inputs != nullptr) {
+            EXPECT_TRUE(inputs->slot_for(CRF_STREAM) != nullptr);
+        }
+        pair.listener->end_cycle(poll_ns);  // the first interval starts
+    }
+    CrfPair(CrfPair const&) = delete;
+    auto operator=(CrfPair const&) -> CrfPair& = delete;
+    ~CrfPair() = default;
+
+    /// Both kits stopped.
+    void stop()
+    {
+        EXPECT_TRUE(pair.listener.stop(pair.now));
+        EXPECT_TRUE(pair.talker.stop(pair.now));
+    }
+
+    /// The talker's CRF stream as a sender at @p interval events a timestamp.
+    [[nodiscard]] auto crf_context(uint16_t const interval) -> avtp::CrfStreamOutputContext
+    {
+        StreamSpec const* spec = nullptr;
+        for (auto const& s : pair.talker.talker_specs()) {
+            spec = s.index == CRF_STREAM ? &s : spec;
+        }
+        auto const sid = spec != nullptr ? pair.talker->make_talker_srp_info(*spec).stream_id : nanoavb::StreamId{};
+        return {sid, avtp::CrfType::audio_sample, 48'000, avtp::CrfPull::multiply_1_0, interval, 1};
+    }
+
+    /// The next PDU of @p ctx, its header changed by @p edit, @p length octets of it received.
+    template <typename Edit>
+    void send(avtp::CrfStreamOutputContext& ctx, Edit&& edit, size_t const length)
+    {
+        std::array<uint64_t, 1> const one{ts};
+        EXPECT_EQ(serialize_crf_raw(ctx, frame, one), frame.size());
+        avtp::CrfPdu pdu{};
+        span_load(pdu, std::span<uint8_t const>{frame}.first(avtp::CrfPdu::HEADER_LENGTH));
+        std::forward<Edit>(edit)(pdu);
+        span_store(std::span{frame}.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
+        inputs->on_stream_rx_frame(std::span{frame}.first(length), static_cast<int64_t>(ts) - 2'000'000);
+        ts += 2'000'000;  // 96 events at 48 kHz
+    }
+    void send()
+    {
+        send(tx, [](avtp::CrfPdu&) {}, frame.size());
+    }
+
+    /// The counters a second on, as GET_COUNTERS answers them.
+    auto counters_after_a_second() -> atdecc::aem::AemCountersPayload
+    {
+        pair.listener->end_cycle(poll_ns += AvbEntityKit::COUNTERS_INTERVAL_NS);
+        return input_counters(pair.listener, CRF_STREAM);
+    }
+};
+
+}  // namespace
+
+TEST(avb_entity_kit_input_counters, a_bind_zeroes_an_inputs_counters_and_an_unbind_keeps_them)
+{
+    // Milan v1.3 Section 5.3.8.10: zeroed when the input becomes bound, not when it is unbound.
+    KitPair pair{"milan13"};
+    auto* const slot = pair.listener->listener()->slot_for(pair.sink);
+    EXPECT_TRUE(slot != nullptr);
+    int64_t t = 1'000'000'000;
+    pair.listener->end_cycle(t);
+    slot->counters.frames_rx.store(10);
+    slot->counters.seq_num_mismatch.store(3);
+    pair.listener->end_cycle(t += AvbEntityKit::COUNTERS_INTERVAL_NS);
+    auto counters = input_counters(pair.listener, pair.sink);
+    EXPECT_EQ(counters.counters_valid.get(), StreamInputIntervals::VALID);
+    EXPECT_EQ(counters.counters[FRAMES_RX].get(), 1U);  // one interval
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 1U);
+
+    pair.bind();
+    counters = input_counters(pair.listener, pair.sink);
+    EXPECT_EQ(counters.counters[FRAMES_RX].get(), 0U);
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 0U);
+    slot->counters.frames_rx.store(20);
+    pair.listener->end_cycle(t += AvbEntityKit::COUNTERS_INTERVAL_NS - 1);  // not yet a second
+    EXPECT_EQ(input_counters(pair.listener, pair.sink).counters[FRAMES_RX].get(), 0U);
+    pair.listener->end_cycle(t + 1);
+    EXPECT_EQ(input_counters(pair.listener, pair.sink).counters[FRAMES_RX].get(), 1U);
+
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
+    EXPECT_EQ(input_counters(pair.listener, pair.sink).counters[FRAMES_RX].get(), 1U);
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+TEST(avb_entity_kit_input_counters, a_crf_input_counts_media_lock_from_its_timestamps)
+{
+    // A CRF input locks on a steady timestamp step (IEEE 1722-2016 Clause 10.4) and unlocks on a
+    // lost PDU; a PDU of another format is discarded and counted in UNSUPPORTED_FORMAT.
+    CrfPair crf;
+    for (int k = 0; k < 20; ++k) {
+        crf.send();
+    }
+    auto counters = crf.counters_after_a_second();
+    EXPECT_EQ(counters.counters[MEDIA_LOCKED].get(), 1U);
+    EXPECT_EQ(counters.counters[MEDIA_UNLOCKED].get(), 0U);
+    EXPECT_EQ(counters.counters[FRAMES_RX].get(), 1U);  // one interval, however many PDUs
+    EXPECT_EQ(counters.counters[UNSUPPORTED_FORMAT].get(), 0U);
+
+    crf.ts += 2'000'000;  // one PDU lost
+    crf.send();
+    auto other = crf.crf_context(160);
+    crf.send(other, [](avtp::CrfPdu&) {}, crf.frame.size());
+    counters = crf.counters_after_a_second();
+    EXPECT_EQ(counters.counters[MEDIA_UNLOCKED].get(), 1U);
+    EXPECT_EQ(counters.counters[STREAM_INTERRUPTED].get(), 1U);
+    EXPECT_EQ(counters.counters[UNSUPPORTED_FORMAT].get(), 1U);
+    crf.stop();
+}
+
+TEST(avb_entity_kit_input_counters, a_rejected_crf_pdu_is_unsupported_and_keeps_its_place_in_the_sequence)
+{
+    // Milan v1.3 Section 5.3.8.10: a CRF PDU the input rejects is still a Stream Data AVTPDU of the
+    // stream (tally_rejected_pdu), counted in the interval it came in; one with sv=0 is ignored
+    // (IEEE 1722-2025 Clause 10.4.2).
+    CrfPair crf;
+    auto const typed = [](uint8_t const type, bool const sv) {
+        return [type, sv](avtp::CrfPdu& pdu) {
+            pdu.set_type(type);
+            pdu.set_sv(sv);
+        };
+    };
+    crf.send(crf.tx, typed(1, true), crf.frame.size());
+    crf.send(crf.tx, typed(7, true), crf.frame.size());  // a CRF type IEEE 1722-2016 does not define
+    crf.send(crf.tx, typed(1, true), crf.frame.size());
+    auto counters = crf.counters_after_a_second();
+    EXPECT_EQ(counters.counters[UNSUPPORTED_FORMAT].get(), 1U);
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 0U);
+    crf.send(crf.tx, typed(1, false), crf.frame.size());
+    EXPECT_EQ(crf.counters_after_a_second().counters[UNSUPPORTED_FORMAT].get(), 1U);  // not the sv=0 one
+    crf.stop();
+}
+
+TEST(avb_entity_kit_input_counters, a_short_crf_pdu_is_unsupported_and_keeps_its_place_in_the_sequence)
+{
+    CrfPair crf;
+    crf.send();
+    crf.send(crf.tx, [](avtp::CrfPdu&) {}, avtp::AVTP_COMMON_HEADER_LENGTH + 4);  // the common header, then cut short
+    crf.send();
+    auto const counters = crf.counters_after_a_second();
+    EXPECT_EQ(counters.counters[UNSUPPORTED_FORMAT].get(), 1U);
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 0U);
+    crf.stop();
+}
+
+TEST(avb_entity_kit_input_counters, a_frame_of_another_subtype_on_an_inputs_stream_is_an_unsupported_format)
+{
+    // A frame of another AVTP subtype carrying the input's stream_id is a Stream Data AVTPDU of that
+    // stream in a format it does not accept (Milan v1.3 Section 5.3.8.10).
+    CrfPair crf;
+    auto const subtype = [](uint8_t const value) { return [value](avtp::CrfPdu& pdu) { pdu.subtype = value; }; };
+    crf.send(crf.tx, subtype(avtp::AvtpSubtype::crf), crf.frame.size());
+    crf.send(crf.tx, subtype(avtp::AvtpSubtype::aaf), crf.frame.size());
+    crf.send(crf.tx, subtype(avtp::AvtpSubtype::crf), crf.frame.size());
+    auto const counters = crf.counters_after_a_second();
+    EXPECT_EQ(counters.counters[UNSUPPORTED_FORMAT].get(), 1U);
+    EXPECT_EQ(counters.counters[SEQ_NUM_MISMATCH].get(), 0U);
+    crf.stop();
+}
+
+//
 
     pair.bind();
     pair.run(2 * ROUNDS_PER_SECOND);
@@ -3797,6 +4016,29 @@ TEST(avb_entity_kit_output_counters, a_classic_output_reports_no_signal_presence
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
+TEST(avb_entity_kit_output_counters, an_output_marks_stream_interrupted_valid_when_configured)
+{
+    // IEEE 1722.1-2021 Table 7-158 bit 2 as 0 beside Milan v1.3 Table 5.14's bits: 0x9F
+    // also holds the bits 0-4 that Milan before v1.3 numbered its mandatory counters.
+    auto config = make_io_config(TALKER_ID, "milan13");
+    config.stream_interrupted_counter = true;
+    KitUnderTest kit{std::move(config)};
+    bring_up(kit);
+    auto const counters = counters_of(StreamOf{.kit = kit, .index = AAF_STREAM, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT});
+    EXPECT_EQ(counters.counters_valid.get(), 0x0000'009FU);
+    EXPECT_EQ(counters.counters[stream_output_stream_interrupted_bit].get(), 0U);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
+TEST(avb_entity_kit_output_counters, an_output_leaves_stream_interrupted_unmarked_by_default)
+{
+    KitUnderTest kit{make_io_config(TALKER_ID, "milan13")};
+    bring_up(kit);
+    auto const counters = counters_of(StreamOf{.kit = kit, .index = AAF_STREAM, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT});
+    EXPECT_EQ(counters.counters_valid.get(), 0x0000'009BU);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
+}
+
 //
 // AVB_INTERFACE and CLOCK_DOMAIN counters - Milan v1.3 5.3.6.3, 5.3.11.2, 5.4.2.25
 //
@@ -4225,6 +4467,74 @@ TEST(avb_entity_kit_entity_counters, under_the_crf_clock_source_the_clock_domain
     slot->counters.is_locked.store(false);
     end_cycle_at(kit, 11);
     EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{2, 2}));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
+}
+
+// Under the CRF clock source, AVTPDUs whose stamps leave the input's lead window (its talker's seconds now sign-extended,
+// the low 32 bits as steady as before) unlock the input, and the CLOCK_DOMAIN that counts its lock with it; the stream
+// goes on, so no STREAM_INTERRUPTED, no media clock restart, and no stream output toggles mr (IEEE 1722-2025 Clause
+// 4.7.4.4 asks that for a disruption).
+TEST(avb_entity_kit_entity_counters, a_crf_input_outside_its_lead_window_unlocks_its_clock_domain_without_a_restart)
+{
+    KitUnderTest kit{make_config(2, "classic"), uint16_t{1}};  // the tone model: source 1 is its CRF input
+    bring_up(kit);
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, atdecc::aem::AemClockSourcePayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemClockSourcePayload const crf_source{
+        .descriptor_type = CLOCK_DOMAIN, .descriptor_index = 0, .clock_source_index = 1};
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    EXPECT_EQ(
+        kit->host().components().aem_handler.handle_command(header, make_const_span(crf_source), out).status,
+        atdecc::AEM_STATUS_SUCCESS);
+    auto const crf = std::ranges::find(kit->listener_specs(), StreamKind::crf, [](StreamSpec const& s) { return s.format.kind; });
+    EXPECT_TRUE(crf != kit->listener_specs().end());
+    if (crf == kit->listener_specs().end()) {
+        return;
+    }
+    uint16_t const index = crf->index;
+    EXPECT_EQ(
+        streaming_command(StreamOf{.kit = kit, .index = index}, atdecc::AEM_COMMAND_START_STREAMING), atdecc::AEM_STATUS_SUCCESS);
+    constexpr uint64_t STREAM = 0x001C'AB00'0000'0042ULL;
+    constexpr uint64_t SECONDS_2_32_NS = (uint64_t{1} << 32U) * 1'000'000'000U;
+    kit->listener()->set_crf_lead_window(CrfLeadWindow{.behind_ns = 100'000'000, .ahead_ns = 100'000'000});
+    kit->listener()->on_listener_connected(index, Eui64{}.from_uint64(STREAM), Eui48{0x91, 0xE0, 0xF0, 0, 0x12, 0x34}, TimePoint{});
+    avtp::CrfStreamOutputContext talker{
+        tsn::StreamId{}.from_uint64(STREAM), avtp::CrfType::audio_sample, 48'000, avtp::CrfPull::multiply_1_0, 96, 1};
+    int64_t now = 1'795'000'000'000'000'000;
+    auto const send = [&kit, &talker, &now](int const count, uint64_t const early_ns) {
+        for (int k = 0; k < count; ++k, now += 2'000'000) {
+            std::vector<uint8_t> frame(avtp::CrfPdu::HEADER_LENGTH + avtp::CrfPdu::TIMESTAMP_SIZE);
+            avtp::CrfPdu pdu{};
+            auto const data = std::span<uint8_t>{frame}.subspan(avtp::CrfPdu::HEADER_LENGTH);
+            (void)talker.build_packet(pdu, data, static_cast<uint64_t>(now) + 2'000'000);
+            span_store(std::span<uint8_t>{frame}.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
+            ieee::octlet_t first{};
+            span_load(first, std::span<uint8_t const>{data});
+            span_store(data, ieee::octlet_t{first.get() - early_ns});
+            kit->listener()->on_stream_rx_frame(frame, now);
+        }
+    };
+    auto const input = [&kit, index] { return entity_counters(kit, atdecc::aem::DESCRIPTOR_STREAM_INPUT, index).second; };
+    auto const mr_toggles = [&kit] {
+        uint32_t sum = 0;
+        for (auto const& spec : kit->talker_specs()) {
+            auto const* const c = kit->talker().tx_counters(spec.index);
+            sum += c != nullptr ? c->mr_toggles.load() : 0U;
+        }
+        return sum;
+    };
+    send(20, 0);
+    end_cycle_at(kit, 2);
+    EXPECT_EQ(input().counters[MEDIA_LOCKED].get(), 1U);
+    auto const locked = lock_counts(kit);
+    uint32_t const toggles = mr_toggles();
+    send(20, SECONDS_2_32_NS);
+    end_cycle_at(kit, 3);
+    EXPECT_EQ(input().counters[MEDIA_UNLOCKED].get(), 1U);
+    EXPECT_EQ(input().counters[STREAM_INTERRUPTED].get(), 0U);
+    EXPECT_TRUE((lock_counts(kit) == std::pair<uint32_t, uint32_t>{locked.first, locked.second + 1}));
+    EXPECT_EQ(mr_toggles(), toggles);
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{20}}));
 }
 
@@ -4934,7 +5244,6 @@ TEST(avb_entity_kit_clock_source, the_kit_knows_what_each_clock_source_of_the_mo
     EXPECT_FALSE(kit->clock_source_runs(SYSTEM_SOURCE));
     EXPECT_FALSE(kit->clock_source_runs(PTP_SOURCE));
 }
-
 TEST(avb_entity_kit_clock_source, a_source_nothing_can_follow_is_refused_not_supported_and_the_source_in_force_stays)
 {
     KitUnderTest kit{crf_generator_config()};
@@ -4956,7 +5265,6 @@ TEST(avb_entity_kit_clock_source, a_source_nothing_can_follow_is_refused_not_sup
     EXPECT_TRUE(kit->active_clock_source_kind() == ClockSourceKind::Internal);
     EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
 }
-
 TEST(avb_entity_kit_clock_source, a_source_the_entity_names_by_its_symbol_is_taken)
 {
     KitUnderTest kit{crf_generator_config()};
@@ -4974,7 +5282,6 @@ TEST(avb_entity_kit_clock_source, a_source_the_entity_names_by_its_symbol_is_tak
     EXPECT_EQ(reported_clock_source(kit), SYSTEM_SOURCE);
     EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
 }
-
 TEST(avb_entity_kit_clock_source, the_chosen_source_is_saved_and_in_force_again_after_a_restart)
 {
     SKIP_WITHOUT_STATE_STORE();
@@ -5003,7 +5310,6 @@ TEST(avb_entity_kit_clock_source, the_chosen_source_is_saved_and_in_force_again_
     EXPECT_EQ(dir.saved(), std::string{"statusbar-clock-sources v1\ndomain 0 0\n"});
     EXPECT_TRUE(again.stop(CLOCK_TEST_START));
 }
-
 TEST(avb_entity_kit_clock_source, a_saved_source_the_entity_names_is_restored_and_one_nothing_follows_is_not)
 {
     SKIP_WITHOUT_STATE_STORE();
