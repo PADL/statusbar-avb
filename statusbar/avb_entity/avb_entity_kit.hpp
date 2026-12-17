@@ -37,6 +37,7 @@
 #include "statusbar/avb_entity/avb_entity_host_sensors.hpp"
 #include "statusbar/avb_entity/avb_entity_identify_led_chosen.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
+#include "statusbar/avb_entity/avb_entity_listener_vlan.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
 #include "statusbar/avb_entity/avb_entity_milan_settings_file.hpp"
@@ -147,20 +148,23 @@ class AvbEntityKit
     /// to open leaves those opened, as their hooks were told, until stop().
     [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now) -> Status;
     /// Stop the control plane (fails with not_connected when not running),
-    /// withdrawing its declarations at @p now.
+    /// withdrawing its declarations at @p now. Deletes the listener's VLAN link
+    /// first if the kit created it (even when not running).
     [[nodiscard]] auto stop(TimePoint now) -> Status;
 
+#if defined(__linux__)
+    // --- The listener's VID on the NIC's VLAN filter (Linux) -------------------
+
+    /// Keep the SR-class VID in use, and each other VID a settled input uses, on @p ifindex's
+    /// receive VLAN filter through @p control until stop(); a no-op without stream inputs. start()
+    /// calls it unless called first; @p control must outlive the kit.
+    void bind_listener_vlan(net::vlan::VlanControl& control, int ifindex);
+#endif
+
     // --- Event handlers (drive the shared SM stack) ---------------------------
-    /// The link is up: the control plane's Link Up, and MAAP's
-    /// PortOperational! (IEEE 1722-2025 B.3.5.9) — the first begins acquiring
-    /// the stream addresses, a later one re-probes the range held. A Link Up
-    /// while the link is already up is a repeat, not a bounce (a runner that
-    /// drives the start-up Link Up itself and then installs a link monitor
-    /// reporting the first state it sees raises two within milliseconds):
-    /// the supervisor's table has no row for it, and MAAP is not told, or the
-    /// second one would restart the probe sequence the first began (five
-    /// PROBEs for four). A Link Down, or stop(), ends the link-up state, so a
-    /// genuine bounce and the Link Up after a restart both go through.
+    /// A link up: the control plane's Link Up and MAAP's PortOperational! (IEEE 1722-2025 B.3.5.9), ADP held
+    /// until the block is defended; an unshaped port's speed and MTU read again (IEEE 802.1Q-2022 35.2.2.8.6).
+    /// Idempotent while the link is up (the probe is not restarted); a Link Down, or stop(), ends that state.
     ///
     /// Each takes the AVB interface the event is of (config.further_interfaces: 1 and on); the forms without one
     /// are interface 0's. Each interface's MAAP acquirer follows its link; the AVB_INTERFACE counters, interface 0's.
@@ -1155,6 +1159,8 @@ class AvbEntityKit
     void note_state_model(StatusValue<EntityStateModel> const& settled);
     /// Say in a status line how many files set aside the model took a copy of, when it took any.
     void note_carried_over(size_t carried_over);
+    /// A settled Milan input's VID joins MVRP and the NIC's VLAN filter at @p now (refcounted;
+    /// the Class A VID is the host's), and leaves both when the last such input goes.
     [[nodiscard]] auto static_dest_mac_for(StreamKind kind) const noexcept -> ieee::Eui48;
     /// The descriptor storage handler's CONTROL, streaming and clock source hooks.
     void install_storage_hooks();
@@ -1531,6 +1537,8 @@ class AvbEntityKit
     auto ask_transit_time(uint16_t stream_index, bool settling) -> bool;
     /// What follows the control plane's start, in order: the reader, the saved control state, the grandmaster.
     void attach_control_plane(TimePoint now);
+    /// Loggers, the local ATDECC socket and the saved settings, before the control plane starts.
+    void prepare_control_plane();
     /// A reader that sends through @p handlers' ATDECC handler and finds a talker's MAC in their discovery database.
     [[nodiscard]] auto make_transit_times(nanoavb::NanoAvbNetHandlers& handlers) -> std::unique_ptr<TalkerTransitTimes>;
     /// @p atdecc offers @p reader its AEM responses and ticks it.
@@ -1545,6 +1553,7 @@ class AvbEntityKit
     void open_stream_port();
     [[nodiscard]] auto claim_stream_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
     [[nodiscard]] auto open_streams(net::MessageReactor& reactor) -> Status;
+    /// One TX slot per talker stream, with the identity the ACMP model carries.
     [[nodiscard]] auto open_talker_streams() -> Status;
     [[nodiscard]] auto open_listener_streams(net::MessageReactor& reactor) -> Status;
     /// Open stream input @p spec; the group it joins from the start (zero: none).
@@ -1579,6 +1588,12 @@ class AvbEntityKit
     /// The TX path, the diagnostics, then each talker gate open now told.
     void finish_start();
     void report_inert_controls();
+    /// One RX slot per listener stream, the CRF recovery input and the static RX groups.
+    [[nodiscard]] auto open_listener_streams() -> Status;
+#if defined(__linux__)
+    /// Bind the listener's VLAN filter control (rtnetlink), warning when it cannot.
+    void open_listener_vlan_filter();
+#endif
 
     /// The MRP timers of both SRP handlers: Milan v1.3 Table 4.3's under the
     /// Milan profile, IEEE 802.1Q Table 10-7's otherwise.
@@ -1659,6 +1674,20 @@ class AvbEntityKit
 
     /// Per-stream transmit gate (MSRP listener declaration + grace). Binds config_ + components.
     TalkerGate gate_;
+    /// The VIDs connected or settled inputs use, each with its count.
+    sg14::inplace_vector<std::pair<uint16_t, uint16_t>, MAX_ENTITY_STREAMS> sink_vlans_{};
+    /// The VID each settled Milan input joined (join_sink_vlan), by STREAM_INPUT; 0: none.
+    std::array<uint16_t, MAX_ENTITY_STREAMS> input_vid_{};
+    /// The admitted set last told (notify_admission), and the hook told it.
+    AdmittedStreams admitted_{};
+    AdmissionChangedFn on_admission_changed_{};
+    std::optional<RawTimePoint> admission_deadline_{};  ///< see admission_deadline()
+    /// The reactor-clock half of the pair last told (tell_cycle_time); the gate holds the RAW half.
+    int64_t cycle_ns_{0};
+    /// Each talker stream's gate as last evaluated (notify_talker_gates), and the hook told its changes.
+    std::array<bool, MAX_ENTITY_STREAMS> talker_gates_{};
+    TalkerGateFn on_talker_gate_changed_{};
+    /// The end of the counters' observation interval (end_cycle), unset before the first.
     /// The host's own readings (avb_entity_host_sensors.hpp): the two read-only CONTROLs of the model
     /// that show them and the sensors the temperature control's items are of, found at the first
     /// poll, and the CPU times of the reading before.
@@ -1789,59 +1818,15 @@ class AvbEntityKit
     /// When save_talker_advertises() next looks (reactor cycle time, ns).
     int64_t talker_advertises_look_ns_{0};
 
-    /// Each talker stream's presentation offset a controller set (reactor thread); unset,
-    /// the configured one.
-    std::array<std::optional<uint32_t>, MAX_ENTITY_STREAMS> presentation_offsets_{};
-    PresentationOffsetFn on_presentation_offset_changed_{};
-    UnitRateFn on_unit_rate_changed_{};
-    /// The streams a SET_SAMPLING_RATE re-timed, notified after its response.
-    RetimedFormats retimed_notices_{};
-    /// The admitted set last told (notify_admission), and the hook told it.
-    AdmittedStreams admitted_{};
-    AdmissionChangedFn on_admission_changed_{};
-    std::optional<RawTimePoint> admission_deadline_{};  ///< see admission_deadline()
-    /// The reactor-clock half of the pair last told (tell_cycle_time); the gate holds the RAW half.
-    int64_t cycle_ns_{0};
-    /// Each talker stream's gate as last evaluated (notify_talker_gates), and the hook told its changes.
-    std::array<bool, MAX_ENTITY_STREAMS> talker_gates_{};
-    TalkerGateFn on_talker_gate_changed_{};
-    /// The end of the counters' observation interval (end_cycle), unset before the first.
-    std::optional<int64_t> next_counters_fold_ns_{};
-    /// The host's own readings (avb_entity_host_sensors.hpp): the two read-only CONTROLs of the model
-    /// that show them and the sensors the temperature control's items are of, found at the first
-    /// poll, and the CPU times of the reading before.
-    struct HostSensorControls
-    {
-        std::optional<ReadingControl> temperature{};
-        std::optional<ReadingControl> cpu_usage{};
-        std::vector<std::string> temperature_sensors{};
-        CpuTimesByNumber cpu_times{};
-    };
-    HostSensorControls host_sensors_{};
-    /// When the host's sensors are read next (end_cycle), unset before the first reading.
-    std::optional<int64_t> next_host_sensor_poll_ns_{};
-    /// The intervals ended since the descriptors were last notified (fold_stream_counters).
-    unsigned counters_folds_{0};
-    /// The stream inputs and outputs whose counters changed since they were last notified.
-    std::array<bool, MAX_ENTITY_STREAMS> input_counters_changed_{};
-    std::array<bool, MAX_ENTITY_STREAMS> output_counters_changed_{};
-    /// AVB_INTERFACE 0's and CLOCK_DOMAIN 0's counters (Milan v1.3 5.3.6.3, 5.3.11.2), kept for the
-    /// life of the kit, and whether each changed since its last notification.
-    AvbInterfaceCounters interface_counters_{};
-    ClockDomainCounters domain_counters_{};
-    bool interface_counters_changed_{false};
-    bool domain_counters_changed_{false};
-    /// Each stream input as tell_changed_input_info() last found it; unset before its first look.
-    std::array<std::optional<atdecc::aem::AemStreamInfoPayload>, MAX_ENTITY_STREAMS> input_info_told_{};
-    /// Each stream output as tell_changed_output_info() last found it; unset before its first look.
-    std::array<std::optional<atdecc::aem::AemStreamInfoPayload>, MAX_ENTITY_STREAMS> output_info_told_{};
-    /// Each Milan stream input's bound state as last followed (follow_input_bound).
-    std::array<bool, MAX_ENTITY_STREAMS> input_bound_{};
-    /// Each stream output's Milan counters, by observation interval (reactor thread).
-    std::array<StreamOutputIntervals, MAX_ENTITY_STREAMS> output_counters_{};
-    /// Each stream output's signal presence within its channels as of the last fold, to tell a
-    /// change (TalkerStreams::signal_presence).
-    std::array<std::optional<uint64_t>, MAX_ENTITY_STREAMS> output_presence_{};
+#if defined(__linux__)
+    /// The listener's VIDs on the NIC's VLAN filter: start()'s own client
+    /// (when no other control was bound), declared before the table whose
+    /// links it deletes on destruction.
+    std::unique_ptr<net::vlan::VlanLinkClient> vlan_client_{};
+    /// Every VID the listener receives on, refcounted: the Class A VID's hold, and one per settled input.
+    VlanFilterTable<MAX_ENTITY_STREAMS + 1> vlan_filters_{host_.ctl_log()};
+    uint16_t class_a_filtered_{0};  ///< the Class A VID vlan_filters_ holds for the SR class
+#endif
 
     /// Symbol-bound control handlers (kit phase 4): resolved bindings carry
     /// the CONTROL descriptor index; unresolved ones stay inert (diag at start).
