@@ -8,6 +8,7 @@
 #include "statusbar/avb_entity/avb_entity_kit.hpp"
 
 #include "statusbar/atdecc/atdecc.hpp"
+#include "statusbar/atdecc/atdecc_acmp.hpp"
 #include "statusbar/atdecc/atdecc_aecp_mvu.hpp"
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
@@ -43,6 +44,8 @@
 #include "statusbar/srp/srp_msrp_test_support.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/test/test_temp_dir.hpp"
+
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -1872,11 +1875,170 @@ TEST(avb_entity_kit_milan_talker, a_listener_redeclaring_after_a_leave_all_keeps
     EXPECT_TRUE(held);
 }
 
+// ---- What the state directory keeps ----------------------------------------------
+
+namespace {
+
+/// A fresh, empty directory for one test
+auto state_dir(std::string const& name) -> std::filesystem::path
+{
+    auto dir = std::filesystem::temp_directory_path() / ("avb-kit-state-" + std::to_string(::getpid()) + "-" + name);
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+ieee::Eui48 const CONTROLLER_MAC{0x02, 0x00, 0x00, 0xC0, 0x00, 0x01};
+
+/// The stream-formats file of the MilanKit with @p entity_low in state directory @p dir, its directory made; the
+/// entity's other files are beside it.
+auto kit_state_path(std::filesystem::path const& dir, uint64_t const entity_low = 0x30) -> std::string
+{
+    auto const entity_dir = entity_state_dir_path(dir.string(), ieee::Eui64{}.from_uint64(0x020000fffe000000ULL | entity_low));
+    std::filesystem::create_directories(entity_dir);
+    return entity_state_file_path(entity_dir, entity_state_file::STREAM_FORMATS);
+}
+
+/// The file of @p kind beside @p path, in the same entity directory.
+auto beside(std::string const& path, std::string_view const kind) -> std::string
+{
+    return (std::filesystem::path{path}.parent_path() / kind).string();
+}
+
+/// The stream formats saved beside @p path; none when there is no file or it cannot be read.
+auto saved_formats(std::string const& path) -> SavedStreamFormats
+{
+    return load_stream_formats(beside(path, entity_state_file::STREAM_FORMATS)).value_or(SavedStreamFormats{});
+}
+
+/// The sampling rates saved beside @p path; none when there is no file or it cannot be read.
+auto saved_rates(std::string const& path) -> SavedSamplingRates
+{
+    return load_sampling_rates(beside(path, entity_state_file::SAMPLING_RATES)).value_or(SavedSamplingRates{});
+}
+
+/// Whether the clock-sources file beside @p path keeps @p source for clock domain @p domain.
+auto saved_source(std::string const& path, uint16_t const domain, uint16_t const source) -> bool
+{
+    auto const saved = load_clock_sources(beside(path, entity_state_file::CLOCK_SOURCES)).value_or(SavedClockSources{});
+    return std::ranges::contains(saved, SavedClockSource{.clock_domain = domain, .clock_source = source});
+}
+
+/// A kit keeping its state in the entity directory @p path is in, with a capture of what its
+/// MVU handler sends
+struct PersistentKit : MilanKit
+{
         std::vector<uint8_t> model = make_blob(1, 1),
         bool const gate = true)
         : MilanKit{milan, entity_low, gate, std::move(model)}
+    {
+        if (!path.empty()) {
+            // The state directory the file is in: <state_dir>/<entity ID>/stream-formats.
+            config.state_dir = std::filesystem::path{path}.parent_path().parent_path().string();
+        }
+    }
+
+    /// An AEM command through process_packet (as from the network: the
+    /// settings hook runs after the response)
+    auto aem_packet(uint16_t const command, std::span<uint8_t const> const body) -> uint8_t
+    {
+        nanoavb::AemDu header{};
+        header.init_command(command, static_cast<uint16_t>(nanoavb::AemDu::AEM_DATA_LENGTH + body.size()));
+        header.controller_entity_id = TEST_CONTROLLER;  // a real one: zero is nobody's (Milan v1.3 5.4.5.3)
+        header.target_entity_id = config.entity_id;
+        std::vector<uint8_t> frame(nanoavb::AemDu::LENGTH + body.size());
+        span_store(std::span<uint8_t>{frame}.first(nanoavb::AemDu::LENGTH), header);
+        std::ranges::copy(body, frame.begin() + nanoavb::AemDu::LENGTH);
+        aem.clear();
+        (void)kit.host().components().aem_handler.process_packet(CONTROLLER_MAC, frame, config.entity_id);
+        nanoavb::AemDu reply{};
+        span_load(reply, std::span<uint8_t const>{aem.front()}.first(nanoavb::AemDu::LENGTH));
+        return reply.status();
+    }
+
+    /// An MVU command through the MVU handler; the response's status
+    auto mvu_packet(uint16_t const command, std::span<uint8_t const> const body) -> uint8_t
+    {
+        atdecc::AecpMvuDu header{};
+        header.init_command(command, static_cast<uint16_t>(body.size()));
+        header.common.target_entity_id = config.entity_id;
+        std::vector<uint8_t> frame(atdecc::AecpMvuDu::LENGTH + body.size());
+        span_store(std::span<uint8_t>{frame}.first(atdecc::AecpMvuDu::LENGTH), header);
+        std::ranges::copy(body, frame.begin() + atdecc::AecpMvuDu::LENGTH);
+        std::vector<uint8_t> response;
+        kit.host().components().aem_handler.set_send_response([&response](ieee::Eui48 const&, std::span<uint8_t const> bytes) {
+            response.assign(bytes.begin(), bytes.end());
+            return true;
+        });
+        (void)kit.host().components().aem_handler.process_packet(CONTROLLER_MAC, frame, config.entity_id);
+        atdecc::AecpMvuDu reply{};
+        span_load(reply, std::span<uint8_t const>{response}.first(atdecc::AecpMvuDu::LENGTH));
+        return reply.common.status();
+    }
+
+    /// READ_DESCRIPTOR of the ENTITY: its entity_name
+    auto entity_name() -> std::string
+    {
+        atdecc::aem::AemReadDescriptorCommandPayload read{};
+        read.descriptor_type = DESCRIPTOR_ENTITY;
+        std::array<uint8_t, atdecc::aem::AemReadDescriptorCommandPayload::LENGTH> body{};
+        span_store(body, read);
+        auto const r = aem_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, body);
+        EXPECT_EQ(r.status, atdecc::AEM_STATUS_SUCCESS);
+        atdecc::aem::DescriptorEntity entity{};
+        span_load_padded(entity, std::span<uint8_t const>{r.body}.subspan(atdecc::aem::AemReadDescriptorResponsePayload::LENGTH));
+        return std::string{entity.entity_name.as_string_view()};
+    }
+
+    auto set_entity_name(std::string_view const name) -> uint8_t
+    {
+        std::array<uint8_t, 8 + 64> body{};  // ENTITY 0, name_index 0, configuration 0, the name
+        std::ranges::copy(name, body.begin() + 8);
+        return aem_packet(atdecc::AEM_COMMAND_SET_NAME, body);
+    }
+        std::array<uint8_t, atdecc::aem::AemReadDescriptorCommandPayload::LENGTH> body{};
+        span_store(body, read);
+        auto const r = aem_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, body);
+        EXPECT_EQ(r.status, atdecc::AEM_STATUS_SUCCESS);
         atdecc::aem::DescriptorStream stream{};
+};
+
+}  // namespace
+
+// SET_NAME is saved (Milan v1.3 5.3.13, the entity-name file); a kit rebuilt on the same
+// state directory serves the name in READ_DESCRIPTOR
+TEST(avb_entity_kit_persistence, set_name_survives_a_rebuild)
+{
+    auto const dir = state_dir("name");
+    auto const path = kit_state_path(dir, 0x30);
+    auto const file = std::filesystem::path{path}.parent_path() / entity_state_file::ENTITY_NAME;
+    {
+        PersistentKit m{path};
         EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(m.entity_name() == "kit milan");
+        EXPECT_EQ(m.set_entity_name("FOH bridge"), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(m.entity_name() == "FOH bridge");
+        EXPECT_TRUE(std::filesystem::exists(file));
+    }
+    {
+        PersistentKit m{path};
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(m.entity_name() == "FOH bridge");
+        // An empty name: the configured one again, a saved name or not
+        EXPECT_EQ(m.set_entity_name(""), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(m.entity_name() == "kit milan");
+    }
+    std::filesystem::remove_all(dir);
+}
+
+    }
+    {
+        PersistentKit m{path};
+        EXPECT_TRUE(m.start_ready());
+    }
+    std::filesystem::remove_all(dir);
+}
+
 namespace {
 
 /// LOCK_ENTITY (@p unlock: UNLOCK) of @p m from another controller, through the AEM handler.
@@ -1929,6 +2091,15 @@ TEST(avb_entity_kit_lock, every_local_aem_path_is_refused_while_locked)
 }
 
     m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
+    EXPECT_TRUE(m.entity_name() == "kit milan");
+    std::filesystem::remove_all(dir);
+}
+
+// The talker presentation offset (SET_STREAM_INFO) is saved and
+// handed to the entity's data plane again at the next start
+TEST(avb_entity_kit_persistence, presentation_offset_survives_a_rebuild)
+{
+    auto const dir = state_dir("offset");
     std::vector<std::pair<uint16_t, uint32_t>> applied;
     auto const hook = [&applied](uint16_t const idx, uint32_t const ns) -> uint8_t {
         applied.emplace_back(idx, ns);
@@ -1941,7 +2112,91 @@ TEST(avb_entity_kit_lock, every_local_aem_path_is_refused_while_locked)
         EXPECT_EQ(
             m.aem_packet(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, max_transit_body(1, 2'500'000)), atdecc::AEM_STATUS_SUCCESS);
         EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
+    }
+    applied.clear();
+    {
+        PersistentKit m{path};
+        m.kit.set_on_presentation_offset_changed(hook);
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE((applied.size() == 1 && applied.front() == std::pair<uint16_t, uint32_t>(1, 2'500'000)));
+        EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
+        EXPECT_EQ(m.kit.presentation_offset_ns(0), 2'000'000U);
+    }
+    // An entity with no hook: the kit's own talker puts it back (Milan v1.3 5.4.2.30)
+    {
+        PersistentKit m{path};
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
+        EXPECT_EQ(m.kit.talker().presentation_shift(1), 500'000);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// A saved format the model refuses is dropped at the start: the file is written again with the formats in force,
+// here the model's own, which it does not keep; a file that cannot be read leaves the model's formats
+TEST(avb_entity_kit_persistence, a_saved_format_the_model_refuses_is_dropped)
+{
+    auto const dir = state_dir("refused");
+    auto const path = kit_state_path(dir, 0x30);
+    std::array<SavedStreamFormat, 2> const formats{{
+        {.descriptor_type = DESCRIPTOR_STREAM_INPUT, .descriptor_index = 0, .format = 0x1},
+        {.descriptor_type = DESCRIPTOR_STREAM_INPUT, .descriptor_index = 0, .format = AAF_48K_INT24_32CH},
+    }};
+    EXPECT_TRUE(save_stream_formats(path, formats).has_value());
+    {
+        PersistentKit m{path};
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(m.entity_name() == "kit milan");
+        EXPECT_TRUE(saved_formats(path).empty());  // the model's own format is nothing to keep
+    }
+    {
+        std::ofstream out{path};
+        out << "not the format\n";
+    }
+    {
+        PersistentKit m{path};
+        EXPECT_TRUE(m.start_ready());                         // the model's formats stand
+        EXPECT_FALSE(load_stream_formats(path).has_value());  // left until a format changes
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// Without the entity's hooks only the stream's own format and the kit's rate
+// are accepted, so nothing else is saved
+TEST(avb_entity_kit_persistence, formats_and_rates_follow_the_data_plane)
+{
+    auto const dir = state_dir("formats");
+    auto const path = kit_state_path(dir, 0x30);
+    PersistentKit m{path};
+    EXPECT_TRUE(m.start_ready());
+    std::array<uint8_t, 12> body{0x00, 0x05, 0x00, 0x00};  // STREAM_INPUT 0
+    ieee::Eui64 other{};
+    other.from_uint64(CRF_MILAN_48K);
+    span_store(std::span{body}.subspan(4, 8), other);
+    EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, body), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    ieee::Eui64 same{};
+    same.from_uint64(AAF_48K_INT24_32CH);
+    span_store(std::span{body}.subspan(4, 8), same);
+    EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, body), atdecc::AEM_STATUS_SUCCESS);
+    std::filesystem::remove_all(dir);
+}
+
         bool const am824 = false,
+ieee::Eui64 const OTHER_CONTROLLER{0x02, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x02};
+ieee::Eui48 const OTHER_CONTROLLER_MAC{0x02, 0x00, 0x00, 0xC0, 0x00, 0x02};
+
+/// Register a second controller for unsolicited notifications.
+void register_other_controller(MilanKit& m)
+{
+    nanoavb::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, nanoavb::AemDu::AEM_DATA_LENGTH);
+    header.target_entity_id = m.config.entity_id;
+    header.controller_entity_id = OTHER_CONTROLLER;
+    std::array<uint8_t, nanoavb::AemDu::LENGTH> frame{};
+    span_store(frame, header);
+    (void)m.kit.host().components().aem_handler.process_packet(OTHER_CONTROLLER_MAC, frame, m.config.entity_id);
+}
+
 // A re-declaration is per stream: SET_STREAM_FORMAT on one of two declared outputs re-advertises
 // that one with its new TSpec at the next reactor pass (the hook is told no time), not the table.
 TEST(avb_entity_kit_formats, a_format_change_re_advertises_one_output)
@@ -2012,6 +2267,7 @@ TEST(avb_entity_kit_formats, a_format_change_re_advertises_one_output)
     EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), base_format(48000, 8));
 }
 
+
 // A stream's new format is told as a change of its frames once the entity's hook accepted it, after the kit's stream
 // path has the new shape; a format the hook refuses, and the format in force, tell nothing.
 TEST(avb_entity_kit_offload, an_accepted_format_is_told_as_a_change_of_the_frames)
@@ -2061,6 +2317,8 @@ TEST(avb_entity_kit_formats, milan_v1_3_tspec)
     EXPECT_TRUE(m.start_ready());
         EXPECT_TRUE(m.start_ready());
         m.kit.tell_cycle_time(0, TU_RAW);
+    std::array<uint8_t, atdecc::aem::AemReadDescriptorCommandPayload::LENGTH> body{};
+    span_store(body, read);
     EXPECT_TRUE(m.start_ready());
     EXPECT_TRUE(m.start_ready());
     EXPECT_TRUE(m.start_ready());
@@ -2071,10 +2329,15 @@ TEST(avb_entity_kit_formats, milan_v1_3_tspec)
         EXPECT_TRUE(m.start_ready());
         EXPECT_TRUE(std::ranges::equal(held_input(m.kit), m.kit.default_input_mappings(0)));
         EXPECT_EQ(held_input(m.kit).size(), size_t{2});  // the 2-channel identity
+    }
+    std::filesystem::remove_all(dir);
+}
+
         EXPECT_TRUE(m.start_ready());
     m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
         EXPECT_TRUE(m.start_ready());
         EXPECT_TRUE(m.start_ready());
+    }
         EXPECT_TRUE(m.start_ready());
         EXPECT_EQ(output_to(m, INT24_8CH_96K), atdecc::AEM_STATUS_SUCCESS);
         EXPECT_TRUE(held_output(m.kit).empty());
@@ -2086,6 +2349,7 @@ TEST(avb_entity_kit_formats, milan_v1_3_tspec)
         RateKit m{path, 0x7a, false, true};
         EXPECT_TRUE(m.start_ready());
     EXPECT_TRUE(m.start_ready());
+    auto const path = kit_state_path(dir, 0x76);
         EXPECT_TRUE(m.start_ready());
     EXPECT_TRUE(m.start_ready());
     EXPECT_TRUE(m.start_ready());
@@ -2095,6 +2359,52 @@ TEST(avb_entity_kit_formats, milan_v1_3_tspec)
     m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
     EXPECT_TRUE(m.kit.output_streaming(0, MilanKit::raw_now()));
     EXPECT_TRUE(m.start_ready());
+    auto const held = [&log, group] {
+        return std::ranges::count(log, net::TestPortContext::MembershipChange{.group = group, .joined = true}) -
+            std::ranges::count(log, net::TestPortContext::MembershipChange{.group = group, .joined = false});
+    };
+    EXPECT_EQ(held(), 1);  // pre-joined
+
+    std::vector<atdecc::AcmpCommandResponse> sent;
+    auto const keep = [&sent](atdecc::AcmpCommandResponse const& pdu) {
+        sent.push_back(pdu);
+        return true;
+    };
+    m.kit.host().components().milan_acmp_listener->set_senders(keep, keep);
+    auto const receive = [&m](atdecc::AcmpCommandResponse const& pdu) {
+        std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
+        m.kit.host().net_handlers()->atdecc_handler().dispatch_frame(
+            MilanKit::steady_ns(), ieee::Eui48{0x02, 0, 0, 0, 0, 0x09}, atdecc::acmp_serialize_2016(pdu, buf));
+    };
+    atdecc::AcmpCommandResponse bind{};
+    bind.init_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);  // BIND_RX
+    bind.controller_entity_id = TEST_CONTROLLER;
+    bind.talker_entity_id = ieee::Eui64{}.from_uint64(0x0200000000000042ULL);
+    bind.listener_entity_id = m.config.entity_id;
+    receive(bind);
+    auto probe = std::ranges::find_if(
+        sent, [](auto const& pdu) { return pdu.message_type() == atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND; });
+    EXPECT_TRUE(probe != sent.end());
+    if (probe != sent.end()) {
+        auto answer = *probe;
+        answer.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+        answer.stream_id = ieee::Eui64{}.from_uint64(0x0200000000000777ULL);
+        answer.stream_dest_mac = group;
+        answer.stream_vlan_id = uint16_t{2};
+        receive(answer);
+    }
+    EXPECT_TRUE(m.kit.host().components().milan_acmp_listener->sink(0)->is_settled());
+    EXPECT_EQ(held(), 2);
+
+    EXPECT_EQ(
+        m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, AM824_8CH_48K)),
+        atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(held(), 1);
+    bind.set_message_type(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND);  // UNBIND_RX
+    receive(bind);
+    EXPECT_EQ(held(), 0);
+}
+
 // Milan v1.3 Sections 5.4.4.2 and 5.4.4.4: SET_SYSTEM_UNIQUE_ID and SET_MEDIA_CLOCK_REFERENCE_INFO are
 // non-volatile: a rebuilt kit answers what the last run was given.
 TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
@@ -2106,6 +2416,13 @@ TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
         EXPECT_TRUE(m.start_ready());
         atdecc::MvuSystemUniqueIdPayload id{};
         id.system_unique_id = uint64_t{4242};
+        EXPECT_EQ(m.mvu_packet(atdecc::MVU_COMMAND_SET_SYSTEM_UNIQUE_ID, make_const_span(id)), atdecc::MVU_STATUS_SUCCESS);
+        atdecc::MvuMediaClockReferenceInfoPayload mcr{};
+        mcr.flags = atdecc::MVU_MCR_FLAGS_SUPPORTED;
+        mcr.user_mcr_prio = uint8_t{210};
+        mcr.media_clock_domain_name = atdecc::aem::AtdeccString{"Stage"};
+        EXPECT_EQ(
+            m.mvu_packet(atdecc::MVU_COMMAND_SET_MEDIA_CLOCK_REFERENCE_INFO, make_const_span(mcr)), atdecc::MVU_STATUS_SUCCESS);
         auto const kept =
             load_milan_settings((std::filesystem::path{path}.parent_path() / entity_state_file::MILAN_SETTINGS).string());
         EXPECT_TRUE(kept.has_value() && kept->domains.size() == 1 && kept->system.has_value());
@@ -2118,7 +2435,13 @@ TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
         auto const info = aem.media_clock_reference_info(0);
         EXPECT_EQ(info.user_mcr_prio, uint8_t{210});
         EXPECT_TRUE(info.media_clock_domain_name.value == atdecc::aem::AtdeccString{"Stage"}.value);
+    }
+    std::filesystem::remove_all(dir);
+}
+
         return atdecc::AEM_STATUS_SUCCESS;
+    };
+    {
         return atdecc::AEM_STATUS_SUCCESS;
     });
     EXPECT_TRUE(m.start_ready());
