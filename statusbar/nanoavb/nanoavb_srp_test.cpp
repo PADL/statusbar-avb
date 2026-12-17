@@ -564,6 +564,141 @@ TEST(nanoavb_srp_msrp, on_talker_listener_permits_ready_and_ready_failed_only)
     info.max_frame_size = 416;
     info.max_interval_frames = 1;
     (void)talker.talker_advertise(info, now);
+
+    auto const run = [&](int rounds) {
+        for (int round = 0; round < rounds; ++round) {
+            now += std::chrono::milliseconds{120};
+            talker.tick(now);
+            listener.tick(now);
+            for (auto const& p : talker_out) {
+                listener.receive_pdu(p, now);
+            }
+            talker_out.clear();
+            for (auto const& p : listener_out) {
+                talker.receive_packet(p, now);
+            }
+            listener_out.clear();
+        }
+    };
+
+    (void)listener.declare_listener(sid, ListenerDeclaration::AskingFailed, now);
+    run(12);
+    EXPECT_TRUE(permits.has_value());
+    EXPECT_FALSE(permits.value_or(true));
+
+    (void)listener.declare_listener(sid, ListenerDeclaration::ReadyFailed, now);
+    run(12);
+    EXPECT_TRUE(permits.value_or(false));
+
+    (void)listener.declare_listener(sid, ListenerDeclaration::Ready, now);
+    run(12);
+    EXPECT_TRUE(permits.value_or(false));
+
+    listener.withdraw_listener(sid, now);
+    run(40);
+    EXPECT_FALSE(permits.value_or(true));
+}
+
+// The Milan listener (v1.2 Section 5.3.8.5) declares only for a registered talker, never Ready
+// Failed, and withdraws when it leaves; peer_talker_* see only the live registration.
+TEST(nanoavb_srp_msrp, milan_listener_declares_only_for_a_registered_talker)
+{
+    using statusbar::srp::msrp::ListenerDeclaration;
+    using statusbar::srp::msrp::MsrpConfig;
+    using statusbar::srp::msrp::MsrpParticipant;
+
+    TimePoint now{std::chrono::seconds{1}};
+    statusbar::tsn::StreamId sid;
+    sid.set_system_address(Eui48{0x00, 0x01, 0x02, 0x03, 0x04, 0x05});
+    sid.set_unique_id(9);
+
+    std::vector<std::vector<uint8_t>> talker_out;
+    std::vector<std::vector<uint8_t>> listener_out;
+    MsrpParticipant talker{MsrpConfig{.timers = MILAN_MRP_TIMERS}, 0x7a1};
+    talker.set_instant_leave(true);
+    talker.set_send_pdu([&talker_out](std::span<uint8_t const> p) {
+        talker_out.emplace_back(p.begin(), p.end());
+        return true;
+    });
+    talker.start(now);
+    MsrpHandler<> listener{
+        MsrpConfig{.timers = MILAN_MRP_TIMERS}, MsrpCallbacks{.send_packet = [&listener_out](std::span<uint8_t const> p) {
+            listener_out.emplace_back(p.begin(), p.end());
+            return true;
+        }}};
+    listener.set_listener_waits_for_talker(true);
+    listener.set_instant_leave(true);  // Milan v1.3 Section 4.2.7.2.2, as atdecc.profile = "milan13"
+    int hooks = 0;
+    listener.set_on_remote_talker([&](StreamId const& s, TimePoint) {
+        if (s == sid) {
+            ++hooks;
+        }
+    });
+    auto run = [&](int const rounds) {
+        for (int round = 0; round < rounds; ++round) {
+            now += std::chrono::milliseconds{120};
+            talker.tick(now);
+            listener.tick(now);
+            for (auto const& p : talker_out) {
+                listener.receive_packet(p, now);
+            }
+            talker_out.clear();
+            for (auto const& p : listener_out) {
+                talker.receive_pdu(p, now);
+            }
+            listener_out.clear();
+        }
+    };
+    auto const registered = [&] {
+        auto const* rec = talker.find_listener(sid);
+        return rec != nullptr && rec->registrar_is_registered() ? rec->substate : ListenerDeclaration::Ignore;
+    };
+
+    auto const attached = listener.listener_attach(sid, now);
+    EXPECT_TRUE(attached.has_value());
+    EXPECT_EQ(*attached, ListenerReservationState::Waiting);
+    run(12);
+    EXPECT_TRUE(registered() == ListenerDeclaration::Ignore);  // nothing declared
+
+    statusbar::srp::msrp::TalkerAdvertiseFirstValue fv{};
+    fv.stream_id = sid;
+    fv.vlan_identifier = 2;
+    fv.max_frame_size = 416;
+    fv.max_interval_frames = 1;
+    (void)talker.declare_talker_advertise(fv, now);
+    run(12);
+    EXPECT_EQ(listener.get_listener_stream(sid)->state, ListenerReservationState::Ready);
+    EXPECT_TRUE(registered() == ListenerDeclaration::Ready);
+    EXPECT_TRUE(listener.peer_talker_advertise(sid) != nullptr);
+    EXPECT_TRUE(hooks > 0);
+
+    // The talker leaves: the declaration goes; the lingering record is no
+    // registration.
+    int const before = hooks;
+    talker.withdraw_talker(sid, now);
+    run(12);
+    EXPECT_EQ(listener.get_listener_stream(sid)->state, ListenerReservationState::Waiting);
+    EXPECT_TRUE(listener.peer_talker_advertise(sid) == nullptr);
+    EXPECT_TRUE(registered() == ListenerDeclaration::Ignore);
+    EXPECT_TRUE(hooks > before);
+
+    // A Talker Failed: Asking Failed.
+    statusbar::srp::msrp::TalkerFailedFirstValue failed{};
+    failed.advertise = fv;
+    failed.failure_code = 8;
+    (void)talker.declare_talker_failed(failed, now);
+    run(12);
+    EXPECT_EQ(listener.get_listener_stream(sid)->state, ListenerReservationState::AskingFailed);
+    EXPECT_TRUE(registered() == ListenerDeclaration::AskingFailed);
+    EXPECT_TRUE(listener.peer_talker_failed(sid) != nullptr);
+
+    // Withdrawn while Waiting or declared: Idle, nothing left declared.
+    listener.listener_withdraw(sid, now);
+    run(12);
+    EXPECT_EQ(listener.get_listener_stream(sid)->state, ListenerReservationState::Idle);
+    EXPECT_TRUE(registered() == ListenerDeclaration::Ignore);
+}
+
 // The hook for an attached listener's state may be installed by itself, the other hooks left as they are.
 TEST(nanoavb_srp_msrp, the_listener_state_hook_can_be_installed_alone)
 {
@@ -1115,6 +1250,11 @@ TEST(nanoavb_srp_msrp, talker_advertise_failure_leaves_no_reservation)
     EXPECT_TRUE(handler.talker_advertise(info(1), now).has_value());
 }
 
+// A full Listener attribute table: a declaration the participant refuses leaves its input
+// attached and Waiting, and the stream that holds the record keeps its state.
+TEST(nanoavb_srp_msrp, a_listener_the_full_participant_refuses_waits_and_the_declared_one_is_untouched)
+{
+    statusbar::srp::msrp::MsrpConfig config{};
     config.max_listeners = 1;
     MsrpHandler<> handler{config};
     auto const sid = [](uint16_t unique) {
@@ -1126,6 +1266,11 @@ TEST(nanoavb_srp_msrp, talker_advertise_failure_leaves_no_reservation)
     TimePoint const now{std::chrono::seconds{1}};
 
     EXPECT_TRUE(handler.listener_ready(sid(1), now).has_value());
+    // The participant's one Listener record is sid(1)'s: the others are attached, Waiting.
+    EXPECT_TRUE(handler.listener_ready(sid(2), now).has_value());
+    EXPECT_EQ(handler.get_listener_stream(sid(2))->state, ListenerReservationState::Waiting);
+    EXPECT_TRUE(handler.listener_asking_failed(sid(3), now).has_value());
+    EXPECT_EQ(handler.get_listener_stream(sid(3))->state, ListenerReservationState::Waiting);
 
     // The declared stream is untouched, and re-declaring it still works.
     EXPECT_EQ(handler.get_listener_stream(sid(1))->state, ListenerReservationState::Ready);
@@ -1540,6 +1685,287 @@ TEST(nanoavb_srp_msrp, withdraw_all_sends_the_leaves_at_once)
                        }}};
     idle.withdraw_all(now);
     EXPECT_EQ(idle_sent, 0U);
+}
+
+namespace {
+
+/// A Milan listener handler (listener_waits_for_talker) on a direct link with a talker participant.
+struct WaitingBench
+{
+    using ListenerDeclaration = statusbar::srp::msrp::ListenerDeclaration;
+    TimePoint now{std::chrono::seconds{1}};
+    std::vector<std::vector<uint8_t>> talker_out;
+    std::vector<std::vector<uint8_t>> listener_out;
+    statusbar::srp::msrp::MsrpParticipant talker{statusbar::srp::msrp::MsrpConfig{.timers = MILAN_MRP_TIMERS}, 0x7a3};
+    MsrpHandler<> listener{
+        statusbar::srp::msrp::MsrpConfig{.timers = MILAN_MRP_TIMERS},
+        MsrpCallbacks{.send_packet = [this](std::span<uint8_t const> p) {
+            listener_out.emplace_back(p.begin(), p.end());
+            return true;
+        }}};
+    bool talker_alive{true};
+
+    WaitingBench()
+    {
+        talker.set_send_pdu([this](std::span<uint8_t const> p) {
+            talker_out.emplace_back(p.begin(), p.end());
+            return true;
+        });
+        talker.start(now);
+        listener.set_listener_waits_for_talker(true);
+    }
+
+    static auto stream(uint16_t const unique) -> statusbar::tsn::StreamId
+    {
+        statusbar::tsn::StreamId sid;
+        sid.set_system_address(Eui48{0x00, 0x01, 0x02, 0x03, 0x04, 0x05});
+        sid.set_unique_id(unique);
+        return sid;
+    }
+
+    /// The talker advertises `sid` (received by the listener on the next run()).
+    void advertise(statusbar::tsn::StreamId const& sid)
+    {
+        statusbar::srp::msrp::TalkerAdvertiseFirstValue fv{};
+        fv.stream_id = sid;
+        fv.vlan_identifier = 2;
+        fv.max_frame_size = 416;
+        fv.max_interval_frames = 1;
+        (void)talker.declare_talker_advertise(fv, now);
+    }
+
+    /// `rounds` ticks of 120 ms each, PDUs exchanged; a talker not alive (powered off) sends nothing.
+    void run(int const rounds)
+    {
+        for (int round = 0; round < rounds; ++round) {
+            now += std::chrono::milliseconds{120};
+            if (talker_alive) {
+                talker.tick(now);
+            }
+            listener.tick(now);
+            for (auto const& p : talker_out) {
+                listener.receive_packet(p, now);
+            }
+            talker_out.clear();
+            for (auto const& p : listener_out) {
+                if (talker_alive) {
+                    talker.receive_pdu(p, now);
+                }
+            }
+            listener_out.clear();
+        }
+    }
+
+    /// What the talker has registered of the listener's declaration for `sid`.
+    auto registered(statusbar::tsn::StreamId const& sid) const -> ListenerDeclaration
+    {
+        auto const* rec = talker.find_listener(sid);
+        return rec != nullptr && rec->registrar_is_registered() ? rec->substate : ListenerDeclaration::Ignore;
+    }
+
+    auto state(statusbar::tsn::StreamId const& sid) const -> ListenerReservationState
+    {
+        return listener.get_listener_stream(sid)->state;
+    }
+
+    /// A run: domain declared, `sid` attached (Waiting: no talker yet), then stopped with withdraw_all().
+    void attach_and_stop(statusbar::tsn::StreamId const& sid)
+    {
+        EXPECT_TRUE(listener.declare_domain(now).has_value());
+        EXPECT_EQ(*listener.listener_attach(sid, now), ListenerReservationState::Waiting);
+        run(4);
+        listener.withdraw_all(now);
+        EXPECT_EQ(state(sid), ListenerReservationState::Waiting);
+    }
+};
+
+}  // namespace
+
+// A listener attached Waiting (listener_waits_for_talker) stays attached across withdraw_all(): a
+// stopped handler declares nothing for a talker received meanwhile, and the next run (declare_domain)
+// forgets the last run's registrations, receives the talker again and declares the Listener.
+TEST(nanoavb_srp_msrp, a_waiting_listener_survives_withdraw_all_and_declares_in_the_next_run)
+{
+    using ListenerDeclaration = WaitingBench::ListenerDeclaration;
+    WaitingBench b;
+    auto const sid = WaitingBench::stream(11);
+    b.attach_and_stop(sid);
+
+    // Stopped: the talker's Advertise received now declares nothing.
+    b.advertise(sid);
+    b.run(12);
+    EXPECT_TRUE(b.listener.peer_talker_advertise(sid) != nullptr);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Waiting);
+    EXPECT_TRUE(b.registered(sid) == ListenerDeclaration::Ignore);
+
+    // The next run: the last run's registrations are forgotten, the talker received again, the Listener declared.
+    EXPECT_TRUE(b.listener.declare_domain(b.now).has_value());
+    EXPECT_TRUE(b.listener.peer_talker_advertise(sid) == nullptr);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Waiting);
+    b.run(12);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Ready);
+    EXPECT_TRUE(b.registered(sid) == ListenerDeclaration::Ready);
+}
+
+// A talker received while stopped, then powered off before the next run, is not declared for: the run's
+// start forgets what the last run registered, and the talker never advertises again.
+TEST(nanoavb_srp_msrp, a_talker_gone_while_stopped_is_not_declared_for_at_resume)
+{
+    WaitingBench b;
+    auto const sid = WaitingBench::stream(12);
+    b.attach_and_stop(sid);
+    b.advertise(sid);
+    b.run(12);
+    EXPECT_TRUE(b.listener.peer_talker_advertise(sid) != nullptr);
+    b.talker_alive = false;
+
+    EXPECT_TRUE(b.listener.declare_domain(b.now).has_value());
+    b.run(24);  // past the talker's leave timer and a LeaveAll
+    EXPECT_TRUE(b.listener.peer_talker_advertise(sid) == nullptr);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Waiting);
+}
+
+// Only declare_domain() begins a run: a listener attached before it is declared, but the last run's
+// Waiting listener is followed at declare_domain(), not before.
+TEST(nanoavb_srp_msrp, a_run_begun_with_listener_attach_follows_the_waiting_listener_at_declare_domain)
+{
+    using ListenerDeclaration = WaitingBench::ListenerDeclaration;
+    WaitingBench b;
+    auto const sid = WaitingBench::stream(13);
+    auto const other = WaitingBench::stream(14);
+    b.attach_and_stop(sid);
+    b.advertise(sid);
+    b.run(12);
+    EXPECT_TRUE(b.listener.peer_talker_advertise(sid) != nullptr);
+
+    EXPECT_EQ(*b.listener.listener_attach(other, b.now), ListenerReservationState::Waiting);
+    b.run(12);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Waiting);  // not resumed by the attach
+    EXPECT_TRUE(b.registered(sid) == ListenerDeclaration::Ignore);
+    EXPECT_TRUE(b.listener.declare_domain(b.now).has_value());
+    b.run(12);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Ready);
+    EXPECT_TRUE(b.registered(sid) == ListenerDeclaration::Ready);
+    EXPECT_EQ(b.state(other), ListenerReservationState::Waiting);
+}
+
+// A peer's Domain received while withdrawn resumes nothing: no VID is adopted and no Listener declared
+// until the next declare_domain(), which receives the Domain again and adopts it then.
+TEST(nanoavb_srp_msrp, a_peer_domain_while_withdrawn_declares_nothing)
+{
+    using ListenerDeclaration = WaitingBench::ListenerDeclaration;
+    WaitingBench b;
+    b.listener.set_adopt_domain(true);  // Milan v1.3 Section 4.2.7.2.1, as atdecc.profile = "milan13"
+    auto const sid = WaitingBench::stream(15);
+    b.attach_and_stop(sid);
+    b.advertise(sid);
+    statusbar::srp::msrp::DomainFirstValue domain{};
+    domain.sr_class_id = 6;
+    domain.sr_class_priority = 3;
+    domain.sr_class_vid = 7;
+    (void)b.talker.declare_domain(domain, b.now);
+    b.run(12);
+    EXPECT_EQ(b.listener.domain().sr_class_vid, 2);  // not adopted while withdrawn
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Waiting);
+    EXPECT_TRUE(b.registered(sid) == ListenerDeclaration::Ignore);
+
+    EXPECT_TRUE(b.listener.declare_domain(b.now).has_value());
+    b.run(12);
+    EXPECT_EQ(b.listener.domain().sr_class_vid, 7);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Ready);
+    EXPECT_TRUE(b.registered(sid) == ListenerDeclaration::Ready);
+}
+
+// A talker that turns its Talker Advertise into a Talker Failed sends the Advertise's Lv and the Failed in
+// one MRPDU: the listener follows that MRPDU once it is read whole, so its talker is never seen unregistered
+// and its Listener goes from Ready to Asking Failed without a withdrawal between.
+TEST(nanoavb_srp_msrp, a_talker_advertise_replaced_by_a_talker_failed_in_one_mrpdu_is_one_change)
+{
+    WaitingBench b;
+    auto const sid = WaitingBench::stream(16);
+    EXPECT_TRUE(b.listener.declare_domain(b.now).has_value());
+    EXPECT_EQ(*b.listener.listener_attach(sid, b.now), ListenerReservationState::Waiting);
+    b.advertise(sid);
+    b.run(12);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Ready);
+
+    int unregistered = 0;
+    b.listener.set_on_remote_talker([&b, &unregistered](statusbar::tsn::StreamId const& changed, TimePoint) {
+        unregistered += b.listener.peer_talker_advertise(changed) == nullptr && b.listener.peer_talker_failed(changed) == nullptr;
+    });
+    statusbar::srp::msrp::TalkerFailedFirstValue failed{};
+    failed.advertise = *b.listener.peer_talker_advertise(sid);
+    failed.failure_code = 1;
+    b.talker.withdraw_talker(sid, b.now);
+    (void)b.talker.declare_talker_failed(failed, b.now);
+    std::vector<ListenerReservationState> states{};
+    for (int round = 0; round < 12; ++round) {
+        b.run(1);
+        states.push_back(b.state(sid));
+    }
+    EXPECT_EQ(unregistered, 0);
+    EXPECT_TRUE(std::ranges::find(states, ListenerReservationState::Waiting) == states.end());
+    EXPECT_EQ(b.state(sid), ListenerReservationState::AskingFailed);
+}
+
+// The reverse: a Talker Failed replaced by the Advertise in one MRPDU (the Advertise's New first, then the
+// Failed's Lv) leaves the listener Ready, once the MRPDU is read, not Asking Failed.
+TEST(nanoavb_srp_msrp, a_talker_failed_replaced_by_an_advertise_in_one_mrpdu_is_one_change)
+{
+    WaitingBench b;
+    b.listener.set_instant_leave(true);  // the Failed's Lv ends it at once (Milan v1.3 Section 4.2.7.2.2)
+    auto const sid = WaitingBench::stream(26);
+    EXPECT_TRUE(b.listener.declare_domain(b.now).has_value());
+    EXPECT_EQ(*b.listener.listener_attach(sid, b.now), ListenerReservationState::Waiting);
+    b.advertise(sid);
+    b.run(12);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Ready);
+    auto const adv = *b.listener.peer_talker_advertise(sid);
+    statusbar::srp::msrp::TalkerFailedFirstValue failed{};
+    failed.advertise = adv;
+    failed.failure_code = 1;
+    b.talker.withdraw_talker(sid, b.now);
+    (void)b.talker.declare_talker_failed(failed, b.now);
+    b.run(12);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::AskingFailed);
+    b.talker.withdraw_talker(sid, b.now);
+    (void)b.talker.declare_talker_advertise(adv, b.now);
+    b.run(12);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Ready);
+}
+
+// A listener attached to the destination and VLAN its connection names declares nothing for a Talker
+// Advertise of its StreamID on another VLAN, and Ready once the talker declares it on the named one.
+TEST(nanoavb_srp_msrp, a_talker_advertise_on_another_vlan_declares_no_listener)
+{
+    WaitingBench b;
+    auto const sid = WaitingBench::stream(17);
+    Eui48 const group{0x91, 0xE0, 0xF0, 0x00, 0x01, 0x00};
+    statusbar::srp::msrp::TalkerAdvertiseFirstValue fv{};
+    fv.stream_id = sid;
+    fv.destination_address = group;
+    fv.vlan_identifier = 3;
+    fv.max_frame_size = 416;
+    fv.max_interval_frames = 1;
+    (void)b.talker.declare_talker_advertise(fv, b.now);
+    EXPECT_TRUE(b.listener.declare_domain(b.now).has_value());
+    b.run(12);
+    EXPECT_EQ(
+        *b.listener.listener_attach(sid, b.now, TalkerMatch{.dest_address = group, .vlan_id = 2}),
+        ListenerReservationState::Waiting);
+    b.run(12);
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Waiting);
+    auto const* const declared = b.talker.find_listener(sid);
+    EXPECT_FALSE(declared != nullptr && declared->registrar_is_registered());
+
+    EXPECT_TRUE(b.listener.listener_asking_failed(sid, b.now).has_value());  // declared again: the match stays
+    EXPECT_TRUE(b.listener.get_listener_stream(sid)->follows.has_value());
+
+    b.talker.withdraw_talker(sid, b.now);
+    fv.vlan_identifier = 2;
+    (void)b.talker.declare_talker_advertise(fv, b.now);
+    b.run(270);  // the changed Talker Advertise is held two LeaveAll periods (IEEE 802.1Q-2022 Clause 35.2.2.8)
+    EXPECT_EQ(b.state(sid), ListenerReservationState::Ready);
 }
 
 TEST(nanoavb_srp_mvrp, withdraw_all_sends_the_leave_at_once)

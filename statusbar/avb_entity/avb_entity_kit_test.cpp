@@ -1710,6 +1710,46 @@ TEST(avb_entity_kit_rate, a_held_mapping_is_re_timed_with_its_stream)
 
 using kit_domain::HeldMaapPort;
 
+// A restart with the link up declares the Domain again, which resumes MSRP, and the
+// bridge's Class A VID 7 is adopted once it re-declares (Milan v1.2 Section 4.2.7.2.1)
+TEST(avb_entity_kit_domain, a_restart_with_the_link_up_adopts_a_bridges_vid)
+{
+    MilanKit m{std::nullopt, 0x31};
+    EXPECT_TRUE(m.start_ready());
+    auto& components = m.kit.host().components();
+    components.msrp_handler.set_adopt_domain(true);  // as atdecc.profile = "milan13"
+    std::vector<std::vector<uint8_t>> bridge_out;
+    srp::msrp::MsrpParticipant bridge{srp::msrp::MsrpConfig{}, 0xb1d9e};
+    bridge.set_send_pdu([&bridge_out](std::span<uint8_t const> p) {
+        bridge_out.emplace_back(p.begin(), p.end());
+        return true;
+    });
+    auto now = sm::Clock::now();
+    auto const exchange = [&] {
+        for (int i = 0; i < 4; ++i) {
+            now += std::chrono::milliseconds(250);
+            bridge.tick(now);
+            for (auto const& p : std::exchange(bridge_out, {})) {
+                components.msrp_handler.receive_packet(p, now);
+            }
+        }
+    };
+    bridge.start(now);
+    (void)bridge.declare_domain(srp::msrp::DomainFirstValue{.sr_class_vid = 7}, now);
+    exchange();
+    EXPECT_EQ(components.msrp_handler.domain().sr_class_vid, uint16_t{7});
+
+    EXPECT_TRUE(m.kit.stop(sm::Clock::now()).has_value());
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_FALSE(components.msrp_handler.withdrawn());
+    components.msrp_handler.set_adopt_domain(true);
+    bridge.restart_port(now);  // the bridge's LeaveAll, which the resumed run answers
+    exchange();
+    EXPECT_EQ(components.msrp_handler.domain().sr_class_vid, uint16_t{7});
+    EXPECT_EQ(components.talker_stream(0)->stream_vlan_id, uint16_t{7});
+    EXPECT_TRUE(components.mvrp_handler.get_vlan_state(7) != nanoavb::VlanState::Unregistered);
+}
+
 // The Milan talker through the kit on a nonexistent interface (sends fail
 // quietly): declarations follow probes (Milan v1.2 Section 4.3.3.1), and the
 // presentation offset goes through the entity's hook where it has one, never while streaming.
@@ -2579,6 +2619,9 @@ TEST(avb_entity_kit_formats, a_format_change_re_advertises_one_output)
     };
     drain();
     sent = 0;
+    auto const frame_size = [&](uint16_t const idx) { return msrp.get_talker_stream(m.sid(idx))->max_frame_size; };
+    uint16_t const before0 = frame_size(0);
+    uint16_t const before1 = frame_size(1);
     EXPECT_EQ(
         m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, 8))),
         atdecc::AEM_STATUS_SUCCESS);
@@ -2588,6 +2631,10 @@ TEST(avb_entity_kit_formats, a_format_change_re_advertises_one_output)
     EXPECT_TRUE(sent > 0);
     EXPECT_TRUE(m.advertising(0) && m.advertising(1));
     EXPECT_EQ(m.kit.talker_specs()[0].format_word, base_format(48000, 8));
+    EXPECT_TRUE(frame_size(0) != before0);  // output 0's TSpec re-declared (INT24 -> INT32 samples)
+    EXPECT_EQ(frame_size(1), before1);      // output 1's as it was
+
+    // A re-declaration asked for just before a stop is not replayed after the next start.
     EXPECT_EQ(
         m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, INT24_8CH_48K)),
         atdecc::AEM_STATUS_SUCCESS);
