@@ -788,7 +788,7 @@ NanoAvbComponents::NanoAvbComponents(
     , acmp_talker{entity_model.get_entity().entity_id, AcmpTalkerCallbacks{}, talker_max_streams, talker_max_listeners}
     , acmp_listener{entity_model.get_entity().entity_id, AcmpListenerCallbacks{}, listener_max_streams}
     , mvrp_handler{statusbar::srp::mvrp::MvrpConfig{}, MvrpCallbacks{}}
-    , msrp_handler{entity_msrp_config(talker_max_streams, listener_max_streams), MsrpCallbacks{}}
+    , msrp_handler{entity_msrp_config(), MsrpCallbacks{}}
     , entity_{entity_model.get_entity()}
     , adp_config_{adp_config}
 {}
@@ -834,7 +834,7 @@ NanoAvbComponents::NanoAvbComponents(
     , acmp_talker{entity.entity_id, AcmpTalkerCallbacks{}, talker_max_streams, talker_max_listeners}
     , acmp_listener{entity.entity_id, AcmpListenerCallbacks{}, listener_max_streams}
     , mvrp_handler{statusbar::srp::mvrp::MvrpConfig{}, MvrpCallbacks{}}
-    , msrp_handler{entity_msrp_config(talker_max_streams, listener_max_streams), MsrpCallbacks{}}
+    , msrp_handler{entity_msrp_config(), MsrpCallbacks{}}
     , entity_{entity}
     , adp_config_{adp_config}
 {}
@@ -1127,6 +1127,7 @@ void NanoAvbNetHandlers::add_to_reactor(net::MessageReactor& reactor)
     msrp_ptr_ = place_handler(
         reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp(avb_interface_)), unopened_msrp_, msrp_open_);
     atdecc_ptr_ = place_atdecc_handler(reactor);
+        gptp_open_);
 }
 
 auto NanoAvbNetHandlers::place_atdecc_handler(net::MessageReactor& reactor) -> AtdeccNetHandler*
@@ -1197,6 +1198,7 @@ void NanoAvbNetHandlers::print_status() const
         ok_or_fail(msrp_open_),
         ok_or_fail(atdecc_open_),
         ok_or_fail(gptp_open_));
+        ok_or_fail(gptp_open_));
 }
 
 void NanoAvbNetHandlers::print_warnings(std::string_view interface_name) const
@@ -1226,6 +1228,7 @@ void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& 
     // The ATDECC sender of this interface, which the AEM sends are routed to.
     components.set_atdecc_sender(handlers.avb_interface(), [&handlers](Eui48 const& dest, std::span<uint8_t const> pdu) {
         auto& atdecc = handlers.atdecc_handler();
+        return atdecc.send(dest, pdu).has_value();  // a local port is reached without the socket
     });
     // ADP: send Entity Available/Departing to multicast, on the AVB interface these handlers serve.
     components.adp(handlers.avb_interface())
@@ -1336,6 +1339,7 @@ void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
             auto const* last = handlers.gptp_handler().last_announce();
             report_grandmaster(
                 components,
+                handlers.avb_interface() == 0 ? grandmaster_after_loss(components) : gptp::ClockIdentity{},
                 gptp::ClockIdentity{},
                 last != nullptr ? last->header.domain_number.get() : 0,
                 handlers.avb_interface());
