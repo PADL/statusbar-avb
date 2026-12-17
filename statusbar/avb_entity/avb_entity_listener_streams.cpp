@@ -82,11 +82,29 @@ auto aaf_timed_packet(
         .pts_ns = pts_ns,
         .pts_valid = ctx.has_valid_timestamp,
         .tu = pdu.tu(),
+        .mr = pdu.mr(),
+        .sequence_num = pdu.get_sequence_num()};
+}
+
     avtp::aaf_stream_deserialize(
         ctx,
         pdu,
         audio,
         static_cast<uint64_t>(gptp_now_ns),
+auto aaf_header_matches_format(StreamFormatFields const& format, avtp::AafPdu const& pdu) noexcept -> bool
+{
+    if (format.kind != StreamKind::aaf || pdu.get_format() != format.aaf_format ||
+        avtp::aaf_nsr_to_hz(static_cast<uint8_t>(pdu.nsr())) != format.sample_rate_hz ||
+        pdu.channels_per_frame() != format.channels) {
+        return false;
+    }
+    size_t const bps = avtp::aaf_bytes_per_sample(format.aaf_format);
+    if (bps != 0) {
+        uint8_t const depth = pdu.get_bit_depth();
+        if (depth == 0 || depth > bps * 8) {
+            return false;
+        }
+    }
 }
 
 auto aaf_rx_packet(
@@ -121,6 +139,7 @@ auto am824_timed_packet(
         .stream_index = stream_index,
         .fmt = StreamAudioFormat::am824_mbla,
         .tu = pdu.stream_header.tu(),
+        .mr = pdu.stream_header.mr(),
 auto ListenerStreams::open_stream(StreamSpec const& spec) -> Status
 {
     if (slots_.size() == slots_.capacity()) {
@@ -845,6 +864,9 @@ auto ListenerStreams::deliver_am824(
     count_received(slot, samples);
     avtp::Am824StreamInputContext& ctx,
     avtp::Am824Pdu const& pdu,
+    std::span<uint8_t const> const audio,
+    int64_t const gptp_now_ns) -> uint64_t
+{
         gptp_now_ns);
 }
 
