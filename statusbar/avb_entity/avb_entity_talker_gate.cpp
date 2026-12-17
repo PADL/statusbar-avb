@@ -18,20 +18,11 @@ void TalkerGate::note_listener_ready(nanoavb::StreamId const& stream_id, bool co
 {
     // Per-stream transmit gate: record whether this talker stream now has a
     // listener that permits transmit (MSRP Listener Ready), and when that was
-    // last known. Matched to the stream index by the ACMP stream_id (same
-    // value MSRP advertises).
     uint64_t const sid_u64 = stream_id.to_uint64();
+void TalkerGate::notify_talker_withdrawn() noexcept
+{
     for (uint16_t idx = 0; idx < static_cast<uint16_t>(listener_ready_.size()); ++idx) {
-        auto const s = components_.talker_stream(idx);
-        if (s.has_value() && s->stream_id.to_uint64() == sid_u64) {
-            bool const was = stamp(idx, ready, now);
             if (was != ready && logger_) {
-                logger_->status(
-                    "srp: talker stream {} MSRP listener-ready -> {} ({} gate)",
-                    idx,
-                    ready,
-                    needs_acmp_connection_ ? logging::lit("ACMP-AND-MSRP") : logging::lit("MSRP"));
-            }
         }
     }
 }
