@@ -177,6 +177,8 @@ class AvbEntityKit
     /// Whether the kit has seen a Link Up of AVB interface @p avb_interface since start(), stop() or its last
     /// Link Down: the state on_link_up() tells a repeat from a bounce by.
     [[nodiscard]] auto link_up(uint16_t const avb_interface = 0) const noexcept -> bool { return link_up_.at(avb_interface); }
+    /// The Announces' gPTP path trace changed (GET_AS_PATH). Reactor thread.
+    void notify_as_path_changed() { host_.notify_as_path_changed(); }
     void on_gptp_announce(uint16_t const avb_interface, TimePoint const time, bool const has_grandmaster)
     {
         host_.on_gptp_announce(avb_interface, time, has_grandmaster);
@@ -1735,6 +1737,7 @@ class AvbEntityKit
     std::array<bool, MAX_ENTITY_STREAMS> talker_gates_{};
     TalkerGateFn on_talker_gate_changed_{};
     /// The end of the counters' observation interval (end_cycle), unset before the first.
+    std::optional<int64_t> next_counters_fold_ns_{};
     /// The host's own readings (avb_entity_host_sensors.hpp): the two read-only CONTROLs of the model
     /// that show them and the sensors the temperature control's items are of, found at the first
     /// poll, and the CPU times of the reading before.
@@ -1753,6 +1756,14 @@ class AvbEntityKit
     /// The stream inputs and outputs whose counters changed since they were last notified.
     std::array<bool, MAX_ENTITY_STREAMS> input_counters_changed_{};
     std::array<bool, MAX_ENTITY_STREAMS> output_counters_changed_{};
+    std::array<bool, MAX_ENTITY_STREAMS> input_bound_{};
+    /// Each stream output's Milan counters, by observation interval (reactor thread).
+    std::array<StreamOutputIntervals, MAX_ENTITY_STREAMS> output_counters_{};
+    /// Each stream output's signal presence within its channels as of the last fold, to tell a
+    /// change (TalkerStreams::signal_presence).
+    std::array<std::optional<uint64_t>, MAX_ENTITY_STREAMS> output_presence_{};
+    /// entity_state_dir()'s answer once asked for; unset before.
+    std::optional<std::string> entity_state_dir_{};
 
     /// The port every stream frame of each AVB interface goes through, backend from
     /// config_.net_backend or opened by the host (stream_port()). Declared before the talker, the listener and the
