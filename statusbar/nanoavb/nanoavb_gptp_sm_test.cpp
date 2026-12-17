@@ -498,9 +498,139 @@ TEST(nanoavb_gptp_announce, the_announces_give_the_gptp_state_and_tell_each_chan
     announce.init();
     announce.header.domain_number = 3;
     announce.header.log_message_interval = 0;
-    announce.grandmaster_identity = ::statusbar::gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL};
-    statusbar::nanoavb::GptpAnnounceHandler handler{"nanoavb-announce-test2"};
-    std::vector<statusbar::nanoavb::GptpState> befores;
-    handler.set_on_gptp_state_changed([&](int64_t, statusbar::nanoavb::GptpState const& before) { befores.push_back(before); });
+    announce.grandmaster_identity = ClockIdentity{GM};
+    handler.observe_announce(t0 + 1'000'000'000, announce);  // the grandmaster alone, by the Announces
+    EXPECT_EQ(changes, 1);
+    EXPECT_EQ(handler.path_trace().size(), size_t{2});
+
+    followed.path_trace->pop_back();
+    handler.follow_grandmaster(t0 + 2'000'000'000, followed);  // the same grandmaster by another path
+    EXPECT_EQ(changes, 2);
+    EXPECT_EQ(handler.path_trace().size(), size_t{1});
+    followed.path_trace.reset();
+    handler.follow_grandmaster(t0 + 3'000'000'000, followed);
+    statusbar::nanoavb::AsPath announced{};
+    announced.push_back(Eui64{}.from_uint64(GM));
+    announced.push_back(Eui64{}.from_uint64(OWN));
+    handler.observe_announce(t0 + 4'000'000'000, announce, announced);
+    EXPECT_EQ(changes, 3);  // the Announces' path again
+}
+
+// The raw socket receives the host gPTP instance's own Announces too. Alone they count: the host is the
+// grandmaster. While a better grandmaster is in force they are ignored (IEEE 802.1AS-2020 Clauses
+// 10.3.11.2.1 (a), 10.3.5) and change neither the state nor the path; once that one times out they count again.
+TEST(nanoavb_gptp_announce, an_own_announce_is_ignored_while_a_better_grandmaster_is_in_force)
+{
+    using ::statusbar::gptp::AnnounceMessage;
+    using ::statusbar::gptp::ClockIdentity;
+    constexpr uint64_t OWN = 0x0200'00FF'FE00'00C1ULL;
+    constexpr uint64_t OTHER = 0x0011'22FF'FE33'4455ULL;
+    AnnounceMessage own{};
+    own.init();
+    own.header.log_message_interval = 0;
+    own.header.source_port_identity = ::statusbar::gptp::SourcePortIdentity{ClockIdentity{OWN}, 1};
+    own.grandmaster_identity = ClockIdentity{OWN};
+    own.grandmaster_priority1 = 128;
+    AnnounceMessage other = own;
+    other.header.source_port_identity = ::statusbar::gptp::SourcePortIdentity{ClockIdentity{OTHER}, 1};
+    other.grandmaster_identity = ClockIdentity{OTHER};
+    other.grandmaster_priority1 = 100;  // better than the host's
+
+    statusbar::nanoavb::GptpAnnounceHandler handler{"nanoavb-announce-test3"};
+    handler.set_own_clock_identity(ClockIdentity{OWN});
+    int changes = 0;
+    int path_changes = 0;
+    handler.set_on_grandmaster_changed([&](int64_t) { ++changes; });
+    handler.set_on_path_trace_changed([&](int64_t) { ++path_changes; });
     constexpr int64_t t0 = 100'000'000'000;
+    handler.observe_announce(t0, own);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), OWN);  // alone: the host is the grandmaster
+
+    handler.observe_announce(t0 + 500'000'000, other);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), OTHER);
+    EXPECT_EQ(changes, 2);
+    EXPECT_EQ(path_changes, 2);
+    for (int64_t n = 1; n <= 4; ++n) {
+        handler.observe_announce(t0 + 500'000'000 + (n * 250'000'000), n % 2 == 1 ? own : other);
+    }
+    EXPECT_EQ(changes, 2);
+    EXPECT_EQ(path_changes, 2);
+    EXPECT_EQ(handler.path_trace()[0].to_uint64(), OTHER);
+    EXPECT_EQ(handler.last_announce()->grandmaster_identity.to_uint64(), OTHER);
+
+    handler.tick(t0 + 10'000'000'000);  // the other grandmaster's Announces stopped
+    handler.observe_announce(t0 + 10'500'000'000, own);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), OWN);
+}
+
+// At a Link Up a bridge may still pass on a stale grandmaster's Announce, worse than the host's own. The host's own
+// Announce that follows wins at once (IEEE 802.1AS-2020 Clause 10.3.5), and the stale one's next does not win it back.
+TEST(nanoavb_gptp_announce, an_own_announce_wins_at_once_over_a_worse_grandmaster)
+{
+    using ::statusbar::gptp::AnnounceMessage;
+    using ::statusbar::gptp::ClockIdentity;
+    constexpr uint64_t OWN = 0x0200'00FF'FE00'00C1ULL;
+    constexpr uint64_t STALE = 0x0011'22FF'FE33'4455ULL;
+    AnnounceMessage own{};
+    own.init();
+    own.header.log_message_interval = 0;
+    own.header.source_port_identity = ::statusbar::gptp::SourcePortIdentity{ClockIdentity{OWN}, 1};
+    own.grandmaster_identity = ClockIdentity{OWN};
+    own.grandmaster_priority1 = 128;
+    AnnounceMessage stale = own;
+    stale.header.source_port_identity = ::statusbar::gptp::SourcePortIdentity{ClockIdentity{0x001B'21FF'FE00'0002ULL}, 3};
+    stale.grandmaster_identity = ClockIdentity{STALE};
+    stale.grandmaster_priority1 = 248;  // a Milan end station's: worse than the host's
+
+    statusbar::nanoavb::GptpAnnounceHandler handler{"nanoavb-announce-test4"};
+    handler.set_own_clock_identity(ClockIdentity{OWN});
+    constexpr int64_t t0 = 100'000'000'000;
+    handler.observe_announce(t0, stale);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), STALE);
+    handler.observe_announce(t0 + 125'000'000, own);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), OWN);
+    EXPECT_EQ(handler.path_trace()[0].to_uint64(), OWN);
+    handler.observe_announce(t0 + 250'000'000, stale);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), OWN);
+    EXPECT_EQ(handler.path_trace()[0].to_uint64(), OWN);
+}
+
+// A relaying host's own Announces name the grandmaster it follows. When that one fails over to a worse one, the
+// host's Announces naming the new one are its choice, not a contender: they are followed with no loss in between
+// (IEEE 802.1AS-2020 Clause 10.3.5 ranks a contender only against this system's own clock).
+TEST(nanoavb_gptp_announce, an_own_announce_relaying_a_worse_grandmaster_is_followed)
+{
+    using ::statusbar::gptp::AnnounceMessage;
+    using ::statusbar::gptp::ClockIdentity;
+    constexpr uint64_t OWN = 0x0200'00FF'FE00'00C1ULL;
+    constexpr uint64_t FIRST = 0x0011'22FF'FE33'4455ULL;
+    constexpr uint64_t SECOND = 0x0011'22FF'FE33'6677ULL;
+    AnnounceMessage relayed{};
+    relayed.init();
+    relayed.header.log_message_interval = 0;
+    relayed.header.source_port_identity = ::statusbar::gptp::SourcePortIdentity{ClockIdentity{OWN}, 2};
+    relayed.grandmaster_identity = ClockIdentity{FIRST};
+    relayed.grandmaster_priority1 = 100;
+    AnnounceMessage worse_relayed = relayed;
+    worse_relayed.grandmaster_identity = ClockIdentity{SECOND};
+    worse_relayed.grandmaster_priority1 = 200;  // worse than the first
+
+    statusbar::nanoavb::GptpAnnounceHandler handler{"nanoavb-announce-test5"};
+    handler.set_own_clock_identity(ClockIdentity{OWN});
+    std::vector<uint64_t> followed;
+    handler.set_on_grandmaster_changed([&](int64_t) { followed.push_back(handler.grandmaster_identity().to_uint64()); });
+    int lost = 0;
+    handler.set_callbacks({.grandmaster_lost = [&](int64_t) { ++lost; }});
+    constexpr int64_t t0 = 100'000'000'000;
+    handler.observe_announce(t0, relayed);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), FIRST);
+    handler.observe_announce(t0 + 1'000'000'000, worse_relayed);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), SECOND);
+    EXPECT_EQ(handler.path_trace()[0].to_uint64(), SECOND);
+    EXPECT_TRUE(followed == (std::vector<uint64_t>{FIRST, SECOND}));  // straight from the first to the second
+    handler.tick(t0 + 3'500'000'000);                                 // the first's receipt timeout, had it been kept: nothing lost
+    EXPECT_EQ(lost, 0);
+    EXPECT_EQ(handler.grandmaster_identity().to_uint64(), SECOND);
+}
+
 TEST_MAIN(statusbar_nanoavb, nanoavb_gptp_sm_test)
