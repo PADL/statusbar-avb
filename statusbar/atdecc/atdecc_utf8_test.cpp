@@ -55,4 +55,12 @@ TEST(atdecc_utf8, the_checks_hold_at_compile_time)
     EXPECT_TRUE(utf8_well_formed(std::string_view{"\xC3\xA9", 2}));
 }
 
+TEST(atdecc_utf8, the_prefix_ends_at_the_first_malformed_sequence)
+{
+    EXPECT_EQ(utf8_prefix("Caf\xC3\xA9 \x80 sale"), std::string_view{"Caf\xC3\xA9 "});
+    EXPECT_EQ(utf8_prefix("A\xE2\x82"), std::string_view{"A"});
+    EXPECT_EQ(utf8_prefix("\xED\xA0\x80x"), std::string_view{});
+    EXPECT_EQ(utf8_prefix("\xF0\x9F\x8E\xB5 ok"), std::string_view{"\xF0\x9F\x8E\xB5 ok"});
+}
+
 TEST_MAIN(statusbar_atdecc, atdecc_utf8_test)

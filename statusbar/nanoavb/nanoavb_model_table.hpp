@@ -137,6 +137,13 @@ class ModelSlots
         return made;
     }
 
+    /// Destroy the last entry, which the caller has seen there is. Its room stays.
+    void pop_back() noexcept
+    {
+        --size_;
+        std::destroy_at(items_ + size_);
+    }
+
     /// Destroy every entry, the last first. The room stays.
     void clear() noexcept
     {
