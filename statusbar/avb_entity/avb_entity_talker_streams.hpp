@@ -746,18 +746,6 @@ struct TalkerStreams
     std::array<itc::MessagePipe<HeldFrame, HELD_FRAMES, itc::Policy::Timestamped>, nanoavb::MAX_AVB_INTERFACES> held_{};
     /// Each interface's HELD_SLOTS slots of held_frame_octets octets, taken when the streams are made.
     std::array<std::pmr::vector<uint8_t>, nanoavb::MAX_AVB_INTERFACES> held_bytes_;
-    /// The room each AVTPDU is built in: the configuration's frame_octets, else LONGEST_HELD_AVTPDU.
-    [[nodiscard]] static auto frame_octets(TalkerStreamsConfig const& config) noexcept -> size_t
-    {
-        return config.frame_octets.has_value() ? size_t{*config.frame_octets} : size_t{LONGEST_HELD_AVTPDU};
-    }
-    /// Where the media thread builds each AVTPDU before it is sent or held: frame_octets() octets, taken
-    /// when the streams are made, so a stream's frame is never built on the media thread's stack in
-    /// room for the longest frame any format could make. The media thread's alone.
-    std::pmr::vector<uint8_t> frame_room_;
-    /// Where the media thread gathers an AAF frame's samples before they are encoded: room for the
-    /// samples of a frame_octets() frame of 16-bit samples, the shortest AAF has. The media thread's alone.
-    std::pmr::vector<float> sample_room_;
     /// The slot each interface's next held frame takes, counted on. The media thread.
     std::array<uint32_t, nanoavb::MAX_AVB_INTERFACES> held_next_{};
     /// held_bytes_ for @p config, taken from @p resource.
@@ -864,11 +852,13 @@ struct TalkerStreams
     uint16_t frames,
     uint64_t first_index,
     uint64_t pts_ns,
+    StreamRawRenderFn const& render,
 
     std::span<uint8_t> frame,
     uint16_t frames,
     uint64_t first_index,
     uint64_t pts_ns,
+    StreamRawRenderFn const& render,
 // ---------------------------------------------------------------------------
 // CRF timestamp math (pure, socket-free -- unit-testable in isolation).
 // ---------------------------------------------------------------------------
@@ -960,6 +950,9 @@ void fill_crf_timestamps(
 /// and sequence, and the tu and mr bits given. Returns the length (counters advanced), or 0 with @p ctx
 /// untouched for a count other than ctx.timestamps_per_packet (or zero) or a short @p frame. Pure.
 [[nodiscard]] auto serialize_crf_raw(
+    avtp::CrfStreamOutputContext& ctx,
+    std::span<uint8_t> frame,
+    std::span<uint64_t const> timestamps,
     std::span<uint8_t> ts_data) noexcept;
 
 //
