@@ -206,6 +206,9 @@ void AvbEntityHost::release_net_handlers()
     for (auto& r : runs_) {
         r.net_handlers.reset();
     }
+    for (auto& facts : gptp_) {
+        facts.told_by_stack = false;  // the next start's handlers follow the Announces until told again
+    }
     if (mirror_ != nullptr) {
         mirror_->mirror().set_on_update({});
         mirror_ = nullptr;

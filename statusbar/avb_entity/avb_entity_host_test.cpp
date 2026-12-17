@@ -15,8 +15,10 @@
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
 #include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_blob_writer.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_descriptor_storage_handler.hpp"
+#include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
@@ -518,6 +520,26 @@ TEST(avb_entity_host_stream_info, stopped_talker_reports_streaming_wait)
 
     // IEEE 1722.1-2021 Table 7-158: FRAMES_TX is STREAM_OUTPUT counter bit 7.
     EXPECT_EQ(stream_output_frames_tx_bit, 7U);
+}
+
+// A stack that tells an interface's facts (tell_gptp) tells the handlers a restart of the control plane made: the
+// grandmaster it names after the restart is in force, not left to the Announces.
+TEST(avb_entity_host_gptp, a_restarted_control_plane_follows_its_told_stack_again)
+{
+    auto const blob = make_interface_blob();
+    auto host = make_host_from_blob(blob);
+    statusbar::itc::StopToken stop{};
+    statusbar::net::MessageReactor reactor{stop, statusbar::net::monotonic_ns, 0};
+    statusbar::gptp::ClockIdentity const gm{0x0011'22FF'FE33'4455ULL};
+    statusbar::nanoavb::FollowedGrandmaster const told{.identity = gm};
+    for (int start = 0; start < 2; ++start) {
+        EXPECT_TRUE(host->start_control_plane(reactor, "host-told-restart0").has_value());
+        host->tell_gptp(0, 0, told, {}, std::nullopt);
+        auto const& announces = host->net_handlers()->gptp_handler();
+        EXPECT_TRUE(announces.grandmaster_source() == statusbar::nanoavb::GrandmasterSource::followed);
+        EXPECT_TRUE(announces.grandmaster_identity() == gm);
+        EXPECT_TRUE(host->stop_control_plane(statusbar::sm::TimePoint{}).has_value());
+    }
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_host_test)
