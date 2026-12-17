@@ -307,6 +307,13 @@ def _aem(data: bytes, stop: int, is_command: bool, out: dict) -> None:
                         break
                     out.update(decode_layout(element, data, at))
                     at += size
+            elif trailer.kind == "tail":
+                # the tail whose size is exactly what is left, if any
+                for element in trailer.tails:
+                    if stop - at == A.ELEMENT_SIZE[element]:
+                        out.update(decode_layout(A.TRAILER_ELEMENTS[element], data, at))
+                        at = stop
+                        break
             elif trailer.kind == "blob":
                 members = {
                     m["name"]: m for m in A.ALL_PAYLOAD_STRUCTS[spec.struct]["members"]
@@ -335,6 +342,12 @@ def _mvu(data: bytes, stop: int, is_command: bool, out: dict) -> None:
     specs = A.MVU_PAYLOADS.get(code)
     spec = (specs[0] if is_command else specs[1]) if specs else None
     at = A.MVU_HEADER_LENGTH
+    if (
+        spec is not None
+        and spec.long_form is not None
+        and stop - at >= spec.long_form.length
+    ):
+        spec = spec.long_form
     if spec is not None and stop - at >= spec.length:
         out.update(decode_layout(spec.layout, data))
         at += spec.length
@@ -352,12 +365,16 @@ def _mvu(data: bytes, stop: int, is_command: bool, out: dict) -> None:
             out.update(
                 decode_layout(A.Layout("mf", A.MVU_FLAGS.prefix, "", fields), data)
             )
-        if spec.optional_name is not None and stop - at >= 64:
-            f = next(f for f in spec.layout.fields if f.name == spec.optional_name)
+        tail = spec.optional_tail_length
+        if spec.optional_tail is not None and stop - at >= tail:
+            f = next(f for f in spec.layout.fields if f.name == spec.optional_tail)
+            chunk = data[at : at + tail]
             out[spec.layout.abbr(f)] = (
-                data[at : at + 64].split(b"\0", 1)[0].decode("utf-8", "replace")
+                chunk.split(b"\0", 1)[0].decode("utf-8", "replace")
+                if f.kind == "string"
+                else int.from_bytes(chunk, "big")
             )
-            at += 64
+            at += tail
     if stop > at:
         out[A.VU.abbr(A.VU_PAYLOAD)] = data[at:stop].hex()
 

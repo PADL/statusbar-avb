@@ -365,9 +365,14 @@ VU_HEADER_LENGTH = 28
 class PayloadTrailer:
     """What follows a fixed AEM payload struct."""
 
-    kind: str  # descriptor | values | raw | elements
-    element: str | None = None  # TRAILER_ELEMENTS key for kind == elements
+    kind: str  # descriptor | values | raw | elements | tail | blob
+    element: str | None = None  # TRAILER_ELEMENTS key (tail: keys joined by '|')
     count_field: str | None = None  # member of the struct holding the element count
+
+    @property
+    def tails(self) -> tuple[str, ...]:
+        """kind == tail: the elements one of which follows, told by the octets left."""
+        return tuple((self.element or "").split("|"))
 
 
 @dataclass(frozen=True)
@@ -412,6 +417,9 @@ def _payload_spec(text: str | None) -> PayloadSpec | None:
     elif trailer_text.startswith("elements:"):
         _, element, count = trailer_text.split(":")
         trailer = PayloadTrailer("elements", element, count)
+    elif trailer_text.startswith("tail:"):
+        # an optional fixed element after the payload, chosen by the octets left
+        trailer = PayloadTrailer("tail", trailer_text.split(":")[1])
     elif trailer_text.startswith("blob:"):
         _, field, count = trailer_text.split(":")
         trailer = PayloadTrailer("blob", field, count)
@@ -734,6 +742,35 @@ KEY_EUI_ENTRY = _elem(
     "keychain key entry",
     (Field("value", 0, 8, "eui64", "key EUI-64"),),
 )
+STREAM_INFO_MILAN = _elem(
+    "stream_info_milan",
+    "GET_STREAM_INFO Milan v1.2 tail (Section 5.4.2.10, Figure 5.1)",
+    (
+        Field(
+            "flags_ex",
+            0,
+            4,
+            "u32",
+            "flags_ex (Milan 1.2 Table 5.8: 0x00000001 REGISTERING)",
+            base="hex",
+        ),
+        Field("pbsta", 4, 1, "u8", "probing status (Milan 1.2 Table 5.5)", mask=0xE0),
+        Field("acmpsta", 4, 1, "u8", "ACMP status of the last probe", mask=0x1F),
+        Field("reserved", 5, 3, "bytes", "reserved"),
+    ),
+)
+STREAM_INFO_2021 = _elem(
+    "stream_info_2021",
+    "SET/GET_STREAM_INFO IEEE 1722.1-2021 IP fields (Clause 7.4.15.1, Figure 7-40)",
+    (
+        Field("source_port", 0, 2, "u16", "UDP source port"),
+        Field("destination_port", 2, 2, "u16", "UDP destination port"),
+        Field("source_ip_address", 4, 16, "bytes", "source IP address (IPv6)"),
+        Field(
+            "destination_ip_address", 20, 16, "bytes", "destination IP address (IPv6)"
+        ),
+    ),
+)
 TRAILER_ELEMENTS: dict[str, Layout] = {
     "count_entry": COUNT_ENTRY,
     "sampling_rate": SAMPLING_RATE,
@@ -753,6 +790,8 @@ TRAILER_ELEMENTS: dict[str, Layout] = {
     "as_path_entry": AS_PATH_ENTRY,
     "clock_identity": CLOCK_IDENTITY_ENTRY,
     "key_eui": KEY_EUI_ENTRY,
+    "stream_info_milan": STREAM_INFO_MILAN,
+    "stream_info_2021": STREAM_INFO_2021,
 }
 ELEMENT_SIZE: dict[str, int] = {
     "count_entry": 4,
@@ -773,6 +812,8 @@ ELEMENT_SIZE: dict[str, int] = {
     "as_path_entry": 8,
     "clock_identity": 8,
     "key_eui": 8,
+    "stream_info_milan": 8,
+    "stream_info_2021": 36,
 }
 DESCRIPTOR_RAW = Field("value_details", 0, 0, "bytes", "raw descriptor trailer octets")
 JDKS_LOG_TEXT = Field("text", 0, 0, "string", "log text")
@@ -945,16 +986,23 @@ SF_AAF = Layout(
 SF_IEC61883 = Layout(
     "stream_format.iec61883",
     f"{SF_PREFIX}.iec61883",
-    "IEC 61883-6 stream format (IEEE 1722.1 Annex A.5)",
+    "IEC 61883-6 stream format (IEEE 1722-2016 Annex I)",
     (
         Field("sf", 1, 1, "bool", "sf (1 = IEC 61883)", mask=0x80),
         Field("fmt", 1, 1, "u8", "FMT", mask=0x7E, base="hex"),
-        Field("sfc", 2, 1, "u8", "sampling frequency code", values="am824_fdf"),
-        Field("dbs", 3, 1, "u8", "data block size (channels)"),
+        Field("evt", 2, 1, "u8", "FDF event type", mask=0xF8),
+        Field(
+            "sfc", 2, 1, "u8", "sampling frequency code", mask=0x07, values="am824_fdf"
+        ),
+        Field("dbs", 3, 1, "u8", "data block size (quadlets)"),
         Field("b", 4, 1, "bool", "blocking", mask=0x80),
         Field("nb", 4, 1, "bool", "non-blocking", mask=0x40),
-        Field("sph", 4, 1, "bool", "source packet header", mask=0x02),
-        Field("label", 5, 1, "u8", "AM824 label", base="hex", values="am824_label"),
+        Field("ut", 4, 1, "bool", "up to DBS channels", mask=0x20),
+        Field("sc", 4, 1, "bool", "synchronous clock", mask=0x10),
+        Field("label_iec_60958_cnt", 5, 1, "u8", "IEC 60958 label count"),
+        Field("label_mbla_cnt", 6, 1, "u8", "MBLA label count"),
+        Field("label_midi_cnt", 7, 1, "u8", "MIDI label count", mask=0xF0),
+        Field("label_smpte_cnt", 7, 1, "u8", "SMPTE label count", mask=0x0F),
     ),
 )
 SF_CRF = Layout(
@@ -1031,15 +1079,11 @@ for _sname, _struct in STD.MVU_PAYLOAD_STRUCTS.items():
             MVU_HEADER_LENGTH,
         )
     )
-    if _sname in STD.MVU_OPTIONAL_NAME:
+    if _sname in STD.MVU_OPTIONAL_TAIL:
+        _tail, _octets, _kind, _doc = STD.MVU_OPTIONAL_TAIL[_sname]
+        # a placeholder (length 0): the walker adds it when the frame has it
         _fields.append(
-            Field(
-                STD.MVU_OPTIONAL_NAME[_sname],
-                MVU_HEADER_LENGTH + _struct["length"],
-                0,
-                "string",
-                "name (Milan 1.3, 64 octets, optional)",
-            )
+            Field(_tail, MVU_HEADER_LENGTH + _struct["length"], 0, _kind, _doc)
         )
     MVU_PAYLOAD_LAYOUTS[_sname] = Layout(
         f"mvu.{_snake(_sname)}", f"{PREFIX}.mvu", _struct["doc"], tuple(_fields)
@@ -1060,7 +1104,10 @@ class MvuSpec:
     struct: str
     layout: Layout
     length: int
-    optional_name: str | None
+    optional_tail: str | None
+    optional_tail_length: int
+    # decoded in place of this one when the payload is at least its length
+    long_form: "MvuSpec | None" = None
 
 
 def _mvu_spec(sname: str | None) -> MvuSpec | None:
@@ -1071,7 +1118,9 @@ def _mvu_spec(sname: str | None) -> MvuSpec | None:
         sname,
         MVU_PAYLOAD_LAYOUTS[sname],
         STD.MVU_PAYLOAD_STRUCTS[sname]["length"],
-        STD.MVU_OPTIONAL_NAME.get(sname),
+        STD.MVU_OPTIONAL_TAIL[sname][0] if sname in STD.MVU_OPTIONAL_TAIL else None,
+        STD.MVU_OPTIONAL_TAIL[sname][1] if sname in STD.MVU_OPTIONAL_TAIL else 0,
+        _mvu_spec(STD.MVU_LONG_FORM.get(sname)),
     )
 
 
