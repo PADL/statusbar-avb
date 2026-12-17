@@ -283,6 +283,19 @@ class AvbEntityHost
     /// is written anywhere the configuration did not name.
     void enable_listener_binding_persistence(std::string path);
 
+    /// Serve local ATDECC controllers on an AF_UNIX datagram socket at @p path with
+    /// file mode @p mode. Call before start_control_plane(); empty disables. A socket
+    /// that will not open is a warning: the entity still serves the network.
+    void set_local_atdecc_socket(std::string path, int mode = 0660)
+    {
+        local_atdecc_socket_ = nanoavb::AtdeccLocalPort::Config{.path = std::move(path), .mode = mode};
+    }
+    /// The local ATDECC port while the control plane is up, or nullptr.
+    [[nodiscard]] auto local_atdecc_port() noexcept -> nanoavb::AtdeccLocalPort*
+    {
+        return net_handlers() != nullptr ? net_handlers()->local_port() : nullptr;
+    }
+
     /// Called after any Milan sink's binding parameters changed (a bind, an
     /// unbind, a started/stopped change), once they are saved where they are
     /// saved at all, and before the controller is answered. For what follows
@@ -578,6 +591,8 @@ class AvbEntityHost
     void install_net_handlers(net::MessageReactor& reactor);
     void wire_net_handlers(net::MessageReactor& reactor);
     void join_reactor(net::MessageReactor& reactor, TimePoint now);
+    /// The net handlers' loggers: the local ATDECC socket's, the ATDECC handler's and MSRP's.
+    void set_net_loggers(uint16_t i);
     /// The IEEE 1722.1 and the Milan halves of enable_listener_binding_persistence().
     void enable_fast_connect_persistence();
     void enable_milan_binding_persistence();
@@ -675,6 +690,7 @@ class AvbEntityHost
     /// Each AVB interface's propagation delay as set_propagation_delay_ns() told it.
     std::array<std::optional<uint32_t>, nanoavb::MAX_AVB_INTERFACES> propagation_delay_told_ns_{};
     std::string listener_bindings_path_{};  ///< see enable_listener_binding_persistence
+    nanoavb::AtdeccLocalPort::Config local_atdecc_socket_{};  ///< see set_local_atdecc_socket
     statusbar::sg14::inplace_function<void(), 64> on_milan_bindings_changed_{};
     bool running_{false};
     TimePoint started_at_{};  ///< the time start_control_plane() was told; see last_told()
