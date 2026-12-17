@@ -46,6 +46,7 @@ statusbar_add_module(
   avb_entity_stream_counters.cpp
   avb_entity_stream_spec.cpp
   avb_entity_listener_streams.cpp
+  avb_entity_listener_vlan.cpp
   avb_entity_talker_streams.cpp
   avb_entity_talker_gate.cpp
   avb_entity_shaper.cpp
@@ -124,6 +125,7 @@ statusbar_add_module(
   avb_entity_max_transit_times_file_test.cpp
   avb_entity_milan_settings_file_test.cpp
   avb_entity_listener_bindings_test.cpp
+  avb_entity_listener_vlan_test.cpp
   avb_entity_crf_clock_recovery_test.cpp
   avb_entity_sequence_place_test.cpp
   avb_entity_timeline_move_test.cpp
