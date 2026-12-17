@@ -417,6 +417,31 @@ void AvbEntityKit::configure_talker_streams()
     for (auto& offset : presentation_offset_ns_) {
         offset.store(default_presentation_offset_ns(), std::memory_order_relaxed);
     }
+}
+
+void AvbEntityKit::notify_talker_of_transition(GrandmasterTransition const transition) noexcept
+{
+    count_grandmaster(transition == GrandmasterTransition::changed || transition == GrandmasterTransition::own);
+    switch (transition) {  // NOLINT(statusbar-block-statements) one case per transition
+        case GrandmasterTransition::changed:
+            talker_->notify_grandmaster_changed(gate_.told_time());  // the reactor cycle's instant, as the loop told it
+            return;
+        case GrandmasterTransition::lost:
+            talker_->notify_grandmaster_lost();
+            return;
+        case GrandmasterTransition::own:
+            talker_->notify_own_grandmaster();
+            return;
+        case GrandmasterTransition::unchanged:
+            return;
+    }
+}
+
+void AvbEntityKit::follow_grandmaster()
+{
+    // AVTP tu (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2) from the Announce
+    // handler's own observer, which an integrator's GptpAnnounceCallbacks do not replace.
+    auto& announces = host_.net_handlers()->gptp_handler();
     announces.set_on_grandmaster_changed([this, &announces](int64_t) {
         notify_talker_of_grandmaster(announces.has_grandmaster());
         count_grandmaster(announces.has_grandmaster() && !host_.follows_parent_grandmaster());
@@ -436,6 +461,13 @@ void AvbEntityKit::notify_talker_of_grandmaster(bool const in_force) noexcept
     lose_announced_grandmaster();
 }
 
+void AvbEntityKit::lose_announced_grandmaster()
+{
+    if (host_.own_grandmaster_in_force()) {
+        talker_->notify_own_grandmaster();  // a running window cut short
+        return;
+    }
+    talker_->notify_grandmaster_lost();
 }
 
 void AvbEntityKit::configure_profile()
@@ -2285,7 +2317,7 @@ auto AvbEntityKit::talker_kind_of(uint16_t const index) const noexcept -> Stream
 }
 
 void AvbEntityKit::follow_domain(uint16_t const avb_interface, DomainInfo const& domain, TimePoint const now)
-{
+{  // NOLINT(statusbar-block-statements) MVRP, the streams, the VLAN filter and the controllers follow the Domain
     // Milan v1.3 4.2.7.2.1: the Class A Domain registered from the wire has
     // replaced ours, or a startup or Link Up has brought the configured one
     // back, and the SRP handler has re-declared it. MVRP follows the VLAN,
@@ -2293,10 +2325,17 @@ void AvbEntityKit::follow_domain(uint16_t const avb_interface, DomainInfo const&
     // controllers hear the new mapping (GET_AVB_INFO, Table 5.20). All of it
     // on the interface whose Domain it is.
     if (uint16_t const old_vlan = current_vlan_id(avb_interface); domain.sr_class_vid != old_vlan) {
+        move_vlan_registrations(avb_interface, old_vlan, domain.sr_class_vid, now);
         host_.components().mvrp(avb_interface).withdraw_vlan(old_vlan, now);
         host_.register_vlan(avb_interface, domain.sr_class_vid, now);
     }
     move_talker_streams_to(avb_interface, domain, now);
+    if (avb_interface == 0) {
+        follow_class_a_filter(domain.sr_class_vid);
+        host_.refresh_avb_info();  // the msrp_mappings moved: notified once, as the host's last
+    } else {
+        (void)host_.components().aem_handler.notify_avb_info_changed(avb_interface);
+    }
     host_.ctl_log().status(
         "msrp: the Class A domain in force on interface {}: priority {} vlan {} ({})",
         avb_interface,
@@ -2822,29 +2861,6 @@ auto AvbEntityKit::start(net::MessageReactor& reactor, TimePoint const now) -> S
     }
     attach_control_plane(now);
     return success();
-}
-
-void AvbEntityKit::log_to_control_plane()
-{
-    gate_.set_logger(host_.ctl_log());
-    if (listener_ != nullptr) {
-        listener_->set_logger(host_.ctl_log());
-    }
-}
-
-void AvbEntityKit::spread_stream_frames(bool const kicked_elsewhere)
-{
-    // Milan v1.3 4.3.4, under either profile: each stream, and the SR class, shaped. The frames wait
-    // for their departures in a hold the kick sends from, so a kick off the media tick must run.
-    bool const wanted = config_.stream_shaping != "none";
-    if (wanted && config_.stream_shaping != "spread") {
-        host_.ctl_log().warning("stream.shaping: not spread or none; the stream frames are spread");
-    }
-    if (wanted && !kicked_elsewhere) {
-        host_.ctl_log().warning("stream.shaping: no TX kick off the media tick (stream_tx.kicker); frames go back to back");
-    }
-    auto const window_ns = TalkerStreams::CLASS_A_INTERVAL_NS * static_cast<int64_t>(std::max<size_t>(1, config_.packets_per_wake));
-    talker_->set_tx_spreading(wanted && kicked_elsewhere ? window_ns : 0);
 }
 
 void AvbEntityKit::attach_control_plane(TimePoint const now)
@@ -3500,6 +3516,13 @@ void AvbEntityKit::tell_changed_stream_info()
 
 void AvbEntityKit::tell_changed_input_info()
 {
+    // Milan v1.3 Table 5.20 names what of a stream input is told. IEEE 1722.1-2021 7.5.2 asks it of
+    // any entity, as for the outputs below: a connection made or lost, or an input stopped, changes
+    // what GET_STREAM_INFO answers, in the normal operation of the entity.
+    if (listener_ == nullptr) {
+        return;
+    }
+    for (auto const& spec : listener_specs_) {
         tell_input_info_if_changed(spec.index);
     }
 }
