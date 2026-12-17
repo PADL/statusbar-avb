@@ -249,6 +249,22 @@ class NanoAvbAdpAdvertiser
     /// @param now Current time for timeout tracking
     auto receive_adpdu(AdpDu const& adpdu, TimePoint now) -> void;
 
+    /// True for an ENTITY_DISCOVER for every entity or for this one (IEEE 1722.1-2021 Clause 6.2.6).
+    [[nodiscard]] auto is_discover_for_us(AdpDu const& adpdu) const noexcept -> bool
+    {
+        return adpdu.is_entity_discover() && (adpdu.entity_id == Eui64{} || adpdu.entity_id == entity_.entity_id);
+    }
+
+    /// Hand the current ENTITY_AVAILABLE to @p send now (a local controller's DISCOVER), outside
+    /// the advertise timers. A sent reply is a transmission: available_index advances (Clause
+    /// 6.2.2.15). Its result is not counted in consecutive_send_failures(), which is the network's.
+    template <typename Send>
+    [[nodiscard]] auto reply_available(Send&& send) -> bool
+    {
+        adpdu_.set_message_type(ADP_MESSAGE_TYPE_ENTITY_AVAILABLE);
+        return advance_available_index(std::forward<Send>(send)(std::as_const(adpdu_)));
+    }
+
     /// Periodic tick - call this regularly to process timers
     /// @param now Current time for timer processing
     auto tick(TimePoint now) -> void;
@@ -345,6 +361,10 @@ class NanoAvbAdpAdvertiser
     /// Send Entity Available message
     /// @return true if send succeeded, false if send failed or no callback
     auto send_entity_available() -> bool;
+
+    /// After an ENTITY_AVAILABLE @p sent, advance available_index and tell
+    /// on_available_index_change (IEEE 1722.1-2021 Clause 6.2.2.15); returns @p sent.
+    auto advance_available_index(bool sent) -> bool;
 
     /// Send Entity Departing message. An availability cycle ends with it:
     /// available_index starts again from zero (IEEE 1722.1-2021 6.2.2.15),

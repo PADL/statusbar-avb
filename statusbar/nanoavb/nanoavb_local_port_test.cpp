@@ -109,6 +109,13 @@ struct Bench
         handlers.set_local_port_config(std::move(config));
         handlers.add_to_reactor(reactor);
         setup_nanoavb_callbacks(components, handlers);
+        (void)components.adp_advertiser.start(time());  // a classic advertiser: its first ENTITY_AVAILABLE at once
+    }
+
+    [[nodiscard]] auto time() const -> sm::TimePoint { return sm::TimePoint{std::chrono::nanoseconds{now_ns}}; }
+
+    /// One ENTITY_AVAILABLE multicast: an entity change, which a classic advertiser sends at once.
+    void advertise() { components.adp_advertiser.notify_entity_changed(); }
 
     /// A few reactor cycles, 1 ms apart.
     void pump()
@@ -265,6 +272,32 @@ TEST(nanoavb_local_port, a_local_discover_is_answered_at_once_outside_the_advert
     EXPECT_EQ(count_of(frames, avtp::AvtpSubtype::adp, ADP_MESSAGE_TYPE_ENTITY_AVAILABLE), size_t{1});
     AdpDu adp{};
     span_load(adp, std::span<uint8_t const>{frames.front()});
+    EXPECT_EQ(adp.available_index.get(), index);
+    EXPECT_EQ(bench.components.adp_advertiser.available_index(), index + 1);  // a transmission
+    EXPECT_TRUE(bench.components.adp_advertiser.state() == AdpAdvertiserState::Advertising);
+}
+
+TEST(nanoavb_local_port, a_local_client_sees_available_index_strictly_increase)
+{
+    Bench bench;
+    auto client = open_client(bench.path);
+    EXPECT_TRUE(send(client, entity_discover()));  // joins the port
+    bench.pump();
+    (void)drain(client);
+    bench.advertise();
+    EXPECT_TRUE(send(client, entity_discover()));
+    bench.pump();
+    bench.advertise();
+    std::vector<uint32_t> indices;
+    for (auto const& f : drain(client)) {
+        AdpDu adp{};
+        span_load(adp, std::span<uint8_t const>{f});
+        indices.push_back(adp.available_index.get());
+    }
+    EXPECT_EQ(indices.size(), size_t{3});  // multicast, local reply, multicast
+    EXPECT_TRUE(std::ranges::adjacent_find(indices, std::greater_equal<>{}) == indices.end());
+}
+
 TEST(nanoavb_local_port, a_local_discover_is_answered_while_the_network_is_down)
 {
     Bench bench;
