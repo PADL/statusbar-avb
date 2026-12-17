@@ -9,6 +9,7 @@ import os
 import re
 
 from .model import (
+    AUDIO_MAP_MAX_MAPPINGS,
     AudioCluster,
     AudioMap,
     AudioMapping,
@@ -41,6 +42,7 @@ from .model import (
     LISTENER_CAPABILITIES_NAMES,
     STREAM_FLAGS_NAMES,
     JACK_FLAGS_NAMES,
+    PORT_FLAGS_NAMES,
     JACK_TYPE_NAMES,
     CLOCK_SOURCE_TYPE_NAMES,
     INTERFACE_FLAGS_NAMES,
@@ -304,9 +306,13 @@ def _parse_cluster(c: dict, strings: _LocalizedStrings, context: str) -> AudioCl
 
 
 def _parse_port(
-    port_obj: dict, strings: _LocalizedStrings, context: str
+    port_obj: dict,
+    strings: _LocalizedStrings,
+    context: str,
+    clock_domain_index: int = 0,
 ) -> AudioStreamPort:
-    """Parse a stream port (input_port or output_port) from JSON."""
+    """Parse a stream port (input_port or output_port) from JSON; its clock domain
+    defaults to its unit's (`clock_domain_index`)."""
     clusters = [
         _parse_cluster(c, strings, f"{context}.clusters[{i}]")
         for i, c in enumerate(port_obj.get("clusters", []))
@@ -317,12 +323,21 @@ def _parse_port(
         mappings = [
             _parse_mapping(m, f"{context}.maps[{i}]") for i, m in enumerate(maps_data)
         ]
-        audio_maps = [AudioMap(mappings=mappings)]
+        # One AUDIO_MAP holds at most AUDIO_MAP_MAX_MAPPINGS: a wider port
+        # (more than 62 channels mapped) needs several, in order.
+        audio_maps = [
+            AudioMap(mappings=mappings[i : i + AUDIO_MAP_MAX_MAPPINGS])
+            for i in range(0, len(mappings), AUDIO_MAP_MAX_MAPPINGS)
+        ]
     controls = [
         _parse_control(c, strings, f"{context}.controls[{i}]")
         for i, c in enumerate(port_obj.get("controls", []))
     ]
     return AudioStreamPort(
+        clock_domain_index=port_obj.get("clock_domain_index", clock_domain_index),
+        port_flags=_parse_flags(
+            port_obj.get("flags", []), PORT_FLAGS_NAMES, f"{context}.flags"
+        ),
         clusters=clusters,
         maps=audio_maps,
         controls=controls,
@@ -816,13 +831,14 @@ def _parse_audio_unit(au: dict, strings: _LocalizedStrings, context: str) -> Aud
     """Parse an audio unit from JSON."""
     rates = [_encode_sampling_rate(r) for r in au.get("rates", [])]
     current_rate = rates[0] if rates else 0
+    clock_domain_index = au.get("clock_domain_index", 0)
 
     input_ports = [
-        _parse_port(p, strings, f"{context}.input_ports[{i}]")
+        _parse_port(p, strings, f"{context}.input_ports[{i}]", clock_domain_index)
         for i, p in enumerate(au.get("input_ports", []))
     ]
     output_ports = [
-        _parse_port(p, strings, f"{context}.output_ports[{i}]")
+        _parse_port(p, strings, f"{context}.output_ports[{i}]", clock_domain_index)
         for i, p in enumerate(au.get("output_ports", []))
     ]
 
@@ -848,6 +864,7 @@ def _parse_audio_unit(au: dict, strings: _LocalizedStrings, context: str) -> Aud
     return AudioUnit(
         object_name=au.get("name", ""),
         localized_description=_parse_localized(au, strings, context=context),
+        clock_domain_index=clock_domain_index,
         current_sampling_rate=current_rate,
         sampling_rates=rates,
         input_stream_ports=input_ports,
@@ -1338,9 +1355,18 @@ def read_json(path_or_string: str, variables: dict[str, str] | None = None) -> E
         firmware_version=entity_obj.get("firmware", ""),
         group_name=entity_obj.get("group", ""),
         serial_number=entity_obj.get("serial", ""),
+        milan=_parse_milan(entity_obj.get("milan"), "entity.milan"),
         configurations=configurations,
     )
     # Sources named by symbol become descriptor types and indices here, so
     # that the XML and JSON writers see the same numbers the blob gets.
     resolve_signal_symbols(entity)
     return entity
+
+
+def _parse_milan(value, context: str) -> bool | None:
+    """The entity's profile: true (Milan), false (classic IEEE 1722.1), or
+    absent (None: the kit runs Milan)."""
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError(f"{context}: milan must be true or false")
