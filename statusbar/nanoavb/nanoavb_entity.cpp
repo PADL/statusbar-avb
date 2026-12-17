@@ -2592,7 +2592,10 @@ auto AemCommandHandler::take_acquisition(
         return AEM_STATUS_SUCCESS;
     }
     if (acquiring_controller_ == header.controller_entity_id) {
-        return AEM_STATUS_SUCCESS;  // already this controller's
+        // Already this controller's, which may have moved (a local controller that
+        // reconnected): its notifications and forget_controller_at follow the new address.
+        acquiring_controller_mac_ = current_src_mac_;
+        return AEM_STATUS_SUCCESS;
     }
     // While the owner is being asked on one contender's behalf the entity is
     // still the owner's: that contender asking again (its retransmit) is told
@@ -3670,6 +3673,47 @@ auto AemCommandHandler::remove_unsolicited_registrations_for(Eui64 controller_en
     return remove_registrations_if([&controller_entity_id, avb_interface](UnsolicitedRegistration const& r) {
         return r.controller_entity_id == controller_entity_id && r.avb_interface == avb_interface;
     });
+}
+
+auto AemCommandHandler::remove_unsolicited_registrations_for_mac(Eui48 const& controller_mac) noexcept -> size_t
+{
+    size_t removed = 0;
+    for (;;) {
+        auto const idx = unsolicited_registrations_.find_if(
+            [&](UnsolicitedRegistration const& r) { return r.controller_mac == controller_mac; });
+        if (idx >= unsolicited_registrations_.capacity()) {
+            break;
+        }
+        unsolicited_registrations_.remove(idx);
+        ++removed;
+    }
+    return removed;
+}
+
+void AemCommandHandler::forget_controller_at(Eui48 const& controller_mac)
+{
+    (void)remove_unsolicited_registrations_for_mac(controller_mac);
+    if (pending_acquire_.active && pending_acquire_.requester_mac == controller_mac) {
+        pending_acquire_ = {};
+    }
+    if (!acquired_ || acquiring_controller_mac_ != controller_mac) {
+        return;
+    }
+    if (pending_acquire_.active) {
+        // Someone is waiting for the owner to answer CONTROLLER_AVAILABLE: it
+        // never will, so the waiting controller gets the entity now.
+        controller_available_timed_out();
+        return;
+    }
+    drop_acquisition();
+}
+
+void AemCommandHandler::drop_acquisition() noexcept
+{
+    acquired_ = false;
+    acquired_persistent_ = false;
+    acquiring_controller_ = {};
+    acquiring_controller_mac_ = {};
 }
 
 auto AemCommandHandler::send_not_implemented(Eui48 const& dest_mac, std::span<uint8_t const> const command) const -> bool
