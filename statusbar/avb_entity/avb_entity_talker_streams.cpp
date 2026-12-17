@@ -386,6 +386,12 @@ void fill_crf_timestamps(
     uint64_t const base_index,
     uint32_t const sample_stride,
 {
+    if (!frame.empty() && serialize(frame) != 0) {
+        late_drops_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return false;
+}
+
 }
 
 auto TalkerStreams::transmit_aaf_raw(
@@ -460,7 +466,7 @@ auto serialize_crf_raw(
 
 void TalkerStreams::transmit_crf(TalkerStreamSlot& slot, uint64_t const base_index)
 {
-    if (!slot.crf || port_ == nullptr || !media_clock_.anchored() || frame_room_.size() < crf_avtpdu_octets(slot)) {
+    if (!slot.crf || port_ == nullptr || !media_clock_.anchored()) {
         return;
     }
     // Convert the DECLARED interval (in CRF base-frequency events) into the audio
@@ -756,26 +762,15 @@ void TalkerStreams::send_on(
     }
     size_t const length = build_stream_frame(
         tx->buffer, dest_mac, port.port().hardware_address(), vlan_id(avb_interface), stream_pcp(avb_interface), payload);
-    if (length == 0) {
         // The handle is the one tx_start() gave under this guard, and a handle that is
         // not the port's own is all a cancel refuses.
         (void)port.port().tx_cancel(tx->handle);
         return;
-    }
     commit_stream_frame(port, *tx, length, tap_gptp_ns);
-}
-
 void TalkerStreams::commit_stream_frame(
     StreamPort& port, net::EthernetTxSlot const& slot, size_t const length, uint64_t const tap_gptp_ns)
-{
-    // Recorded before the commit: a ring slot belongs to the kernel after it.
-    if (tx_pcap_recorder_.recording()) {
-        tx_pcap_recorder_.record(slot.buffer.first(length), tap_gptp_ns);
-    }
     // A frame the port will not take is counted and nothing more: this is the real-time path.
     count_commit_refusal(port.port().tx_commit(slot.handle, length), commits_refused_);
-}
-
 auto TalkerStreams::streams_on(uint16_t const avb_interface) const noexcept -> uint32_t
 {
     return static_cast<uint32_t>(
@@ -796,8 +791,12 @@ auto TalkerStreams::next_departure(uint16_t const avb_interface) noexcept -> Raw
     return wake_now_ + std::chrono::nanoseconds{std::min(k, slots - 1) * pacing_window_ns_ / slots};
 }
 
+void TalkerStreams::send_held(uint16_t const avb_interface, StreamPort& port, uint64_t const now_ns)
 void TalkerStreams::flush_tx()
 {
+    // Every frame due by now: more than one after a late wake, sent back to back to catch up.
+    while (auto const frame = held_.at(avb_interface).try_consume_due(now_ns)) {
+        (void)send_to_port(port, avb_interface, frame->dest_mac, held_avtpdu(avb_interface, *frame), 0, frame->tap_gptp_ns);
     for (auto* const port : ports_) {
         if (port == nullptr) {
             continue;
@@ -1137,8 +1136,7 @@ void TalkerStreams::map_memory(nanoavb::MemoryMap& map, std::string_view const a
 void TalkerStreams::map_frame_rooms(nanoavb::MemoryMap& map, std::string_view const at) const
 {
     using nanoavb::MemoryKind;
-    map.table(at, "frame room", frame_room_, MemoryKind::model, "octets: the longest frame of the model's outputs");
-    map.table(at, "sample room", sample_room_, MemoryKind::model, "floats: the samples of the longest frame");
+    map.member(at, "frame room", sizeof(tx_buf_), MemoryKind::fixed, "octets: the longest frame a port takes");
     for (size_t i = 0; i < held_bytes_.size(); ++i) {
         map.table(
             at,
