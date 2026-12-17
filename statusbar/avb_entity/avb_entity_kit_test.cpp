@@ -1532,6 +1532,28 @@ TEST(avb_entity_kit_formats, the_shaper_follows_an_admitted_streams_format)
 }
 #endif
 
+#if defined(__linux__)
+
+namespace {
+
+/// Records each VLAN link request as "add <name>" or "del <name>"; every one succeeds.
+class VlanRecorder final : public net::vlan::VlanControl
+{
+  public:
+    std::vector<std::string> requests;
+
+    auto add_vlan(int /*parent_ifindex*/, std::string_view const name, uint16_t /*vid*/)
+        -> StatusValue<net::vlan::LinkOwnership> override
+    {
+        requests.push_back("add " + std::string{name});
+        return net::vlan::LinkOwnership::created;
+    }
+    auto remove_link(std::string_view const name) -> Status override
+    {
+        requests.push_back("del " + std::string{name});
+        return success();
+    }
+    auto bring_up(std::string_view /*name*/) -> Status override { return success(); }
     [[nodiscard]] auto last_message() const noexcept -> std::string const& override { return message_; }
 
   private:
@@ -1540,6 +1562,14 @@ TEST(avb_entity_kit_formats, the_shaper_follows_an_admitted_streams_format)
 
 }  // namespace
 
+// A Milan input settled on VLAN 3 (its talker's probe answer) holds VID 3 on the NIC's filter beside the Class A
+// VID 2. When an adopted Domain moves Class A onto 3, the link both use stays and 2's goes; the input's unbind
+// leaves 3 to the Class A VID.
+
+// A probe answer naming no VLAN (0) matches the Talker Advertise on any; the input joins the VLAN that
+// Advertise is on (3) once it is registered, and leaves it at its unbind.
+
+#endif  // __linux__
 
 //
 // From the upstream series: counters, tu and mr, admission, the stream port and its gates
