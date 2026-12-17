@@ -25,8 +25,6 @@
 /// from that stamp (admitted, should_transmit), so the media thread and the
 /// reactor agree on when a grace runs out. The gate reads no clock: every
 /// instant is told it, by the caller or by the loop that drives the reactor
-/// (tell_time). Reads the stream ids through the components bound at
-/// construction.
 
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/itc/itc_published.hpp"
@@ -49,8 +47,6 @@ struct TalkerGate
         : gate_enabled_{gate_enabled}
         , components_{components}
     {
-        // Stream Started defaults true: a stream is admitted once ACMP-connected +
-        // Listener Ready unless explicitly stopped via note_stream_started().
         for (auto& started : stream_started_) {
             started.store(true, std::memory_order_relaxed);
         }
@@ -106,6 +102,9 @@ struct TalkerGate
     /// The instant last told (tell_time); RawTimePoint{} before the first.
     [[nodiscard]] auto told_time() const noexcept -> RawTimePoint { return told_now_; }
 
+    /// Reactor thread: our Talker declarations were withdrawn. Every stream closes at once (no
+    /// grace) and forgets its listener state until note_listener_ready re-learns it.
+    void notify_talker_withdrawn() noexcept;
     /// Reactor thread: talker stream @p idx's Talker Advertise is held back (a
     /// changed value waiting out the one it replaces, IEEE 802.1Q 35.2.2.8) or
     /// no longer. A held stream is not admitted, with the gate disabled too:
@@ -172,9 +171,6 @@ struct TalkerGate
 
     // --- References / values (bound at construction) ---------------------------
     bool gate_enabled_;                             ///< config.gate_talker_on_listener, destructured at the call site
-    bool needs_acmp_connection_{true};              ///< see set_needs_acmp_connection
-    std::chrono::nanoseconds grace_{GRACE};         ///< see set_listener_grace
-    nanoavb::NanoAvbComponents const& components_;  ///< reads acmp_talker connection state
     std::optional<logging::Logger> logger_{};       ///< reactor-thread gate-transition logging
     RawTimePoint told_now_{};                       ///< see tell_time; reactor thread
     bool untold_logged_{false};                     ///< the one log line of an untold note_listener_ready
