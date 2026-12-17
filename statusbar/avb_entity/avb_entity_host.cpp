@@ -329,9 +329,6 @@ auto AvbEntityHost::as_path(uint16_t const index, nanoavb::AsPath& path) const -
     if (index != 0 && (storage == nullptr || !storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AVB_INTERFACE, index))) {
         return false;
     }
-    // An interface the control plane runs on answers its own path; one the model has beyond them, interface 0's.
-    auto const* const handlers = run(index < run_count_ ? index : 0).net_handlers.get();
-    path = handlers != nullptr ? compose_as_path(handlers->gptp_handler().path_trace(), interface_clock_identity(index))
                                : nanoavb::AsPath{};
     return true;
 }
@@ -357,6 +354,16 @@ auto compose_as_path(nanoavb::AsPath const& path_trace, std::optional<ieee::Eui6
     return path;
 }
 
+void AvbEntityHost::notify_as_path_changed()
+{
+    (void)components_.aem_handler.notify_as_path_changed(0);
+}
+
+void AvbEntityHost::refresh_avb_info(uint16_t const i)
+{
+    if (mirror_config_.has_value()) {
+        return;
+    }
 void AvbEntityHost::mirror_avb_info_from(
     ieee::Eui64 const target_entity_id, ieee::Eui64 const controller_entity_id, int64_t const poll_interval_ns)
 {
@@ -490,12 +497,14 @@ void AvbEntityHost::apply_interface_runtime()
             rt.log_sync_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_sync_interval));
             rt.log_announce_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_announce_interval));
             rt.log_pdelay_interval = static_cast<int8_t>(static_cast<uint8_t>(d.log_pdelay_interval));
+            own_clock_identity_ = rt.clock_identity;
         }
         // Told even when nothing is known: what a ptp4l or a mirrored device said before it went is taken back.
         handler_->set_avb_interface_runtime(index, rt);
     }
 }
 
+{
 auto AvbEntityHost::avb_info(uint16_t const index) const -> nanoavb::AvbInfo
 {
     // A mirrored device's answer is reported as-is: it IS the state.
@@ -688,6 +697,8 @@ void AvbEntityHost::on_gptp_announce(uint16_t const avb_interface, TimePoint con
     if (!has_grandmaster && r.gptp.current_state() == nanoavb::gptp_sm::Def::State::Locked) {
         r.gptp.handle_event(r.gptp_ctx, nanoavb::gptp_sm::Def::Event::LockLost, time);
     }
+}
+
 }
 
 void AvbEntityHost::on_timeout(uint16_t const avb_interface, TimePoint const time)
