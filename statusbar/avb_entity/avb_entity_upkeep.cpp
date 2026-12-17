@@ -19,6 +19,14 @@ auto time_point_at(int64_t const now_ns) -> sm::TimePoint
     return sm::TimePoint{std::chrono::nanoseconds{now_ns}};
 }
 
+/// Whether @p kit's AVB interface 0 has a grandmaster in force, as its Announce handler names it (the
+/// Announces', or the gPTP stack's under AvbEntityHost::tell_gptp).
+auto has_grandmaster(AvbEntityKit const& kit) -> bool
+{
+    auto const* const handlers = kit.host().net_handlers();
+    return handlers != nullptr && handlers->gptp_handler().has_grandmaster();
+}
+
 }  // namespace
 
 EntityUpkeep::EntityUpkeep(AvbEntityKit& kit, logging::LogSink& sink)
@@ -28,9 +36,7 @@ EntityUpkeep::EntityUpkeep(AvbEntityKit& kit, logging::LogSink& sink)
 {
     (void)collector_.add(kit.host().ctl_log_channel());
     (void)collector_.add(kit.host().media_log_channel());
-    if (auto const* source = kit.gptp_source(); source != nullptr) {
-        had_grandmaster_ = source->grandmaster().is_set();
-    }
+    had_grandmaster_ = has_grandmaster(kit);
 }
 
 void EntityUpkeep::attach(
@@ -66,6 +72,7 @@ void EntityUpkeep::attach(
                 [kit = &kit](int64_t /*now_ns*/) {
                     kit->host().ctl_log().warning("gPTP: no Announce within the receipt timeout: grandmaster lost");
                     kit->notify_grandmaster_lost();  // AVTP tu until a grandmaster returns
+                }});
     }
 }
 
@@ -94,13 +101,11 @@ void EntityUpkeep::watch_gptp(sm::TimePoint const now)
     auto const sm_now = now;
     // Grandmaster regained under an unchanged identity; a changed identity is
     // handled by the announce callback. Here, so one thread drives the SM/MSRP.
-    if (auto const* source = kit_.gptp_source(); source != nullptr) {
-        bool const has_grandmaster = source->grandmaster().is_set();
-        if (has_grandmaster && !had_grandmaster_) {
-            kit_.on_gptp_announce(sm_now, true);
-        }
-        had_grandmaster_ = has_grandmaster;
+    bool const has = has_grandmaster(kit_);
+    if (has && !had_grandmaster_) {
+        kit_.on_gptp_announce(sm_now, true);
     }
+    had_grandmaster_ = has;
     // The gPTP watchdog reports once per stay in Init (the entity keeps
     // advertising and waiting for a lock either way).
     if (last_state_ == "Init" && !lock_timeout_reported_ && now - state_since_.value_or(now) > GPTP_LOCK_TIMEOUT) {
