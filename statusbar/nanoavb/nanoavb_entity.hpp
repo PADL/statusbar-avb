@@ -266,6 +266,7 @@ struct AemCommandHandlerCallbacks
 
     /// A persistent setting changed (SettingsChangedFn). Optional.
     SettingsChangedFn on_settings_changed;
+
     /// A kept MVU setting changed (MvuSettingsChangedFn). Optional.
     MvuSettingsChangedFn on_mvu_settings_changed;
 };
@@ -2154,6 +2155,7 @@ class AemCommandHandler
 
     // The stream ports' dynamic audio mappings, in the entity's store (set_dynamic_audio_maps).
     DynamicAudioMaps* audio_maps_{nullptr};
+    bool output_mappings_follow_streams_{false};
     // The entity re-times its streams with their unit (set_streams_follow_unit_rate).
     bool streams_follow_unit_rate_{false};
     RedundantPeerFn redundant_peer_of_{};  ///< see set_redundant_peer_of
