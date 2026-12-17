@@ -8,6 +8,7 @@
 #include "statusbar/srp/srp_mrp_pdu_writer.hpp"
 #include "statusbar/srp/srp_msrp_carried_test_support.hpp"
 #include "statusbar/srp/srp_msrp_format.hpp"
+#include "statusbar/srp/srp_msrp_test_support.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/tsn/tsn_stream_id.hpp"
 
@@ -768,6 +769,16 @@ TEST(msrp_participant, a_listener_left_in_lv_by_a_leaveall_ends_at_once_on_its_l
     EXPECT_FALSE(rig.a.listener_registered(rig.sid));
     EXPECT_FALSE(rig.a.listener_permits_transmit(rig.sid));
     EXPECT_TRUE(rig.left.has_value());
+}
+
+// The crafted Listener LeaveAll is the MSRPDU the receive path parses: a Listener message with an
+// empty LeaveAll vector and its FirstValue, then the EndMarks, as build_leave_all_pdu() writes it.
+TEST(msrp_test_support, the_listener_leave_all_pdu_has_the_wire_layout)
+{
+    std::array<uint8_t, 19> const wire{
+        0x00, 0x03, 0x08, 0x00, 0x0C, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    EXPECT_TRUE(std::ranges::equal(listener_leave_all_pdu(), wire));
+    EXPECT_TRUE(std::ranges::equal(listener_leave_all_pdu(), build_leave_all_pdu(AttributeType::Listener)));
 }
 
 TEST(msrp_participant, own_leaveall_does_not_drop_listener_reservation)
