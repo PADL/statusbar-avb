@@ -496,6 +496,10 @@ class GptpAnnounceHandler : public net::Pollable
     /// grandmaster is lost. Call before the first Announce.
     void use_followed_grandmaster() noexcept { source_ = GrandmasterSource::followed; }
 
+    /// This system's own clock identity (thisClock, IEEE 802.1AS-2020 Clause 10.2.4.22): the raw socket also
+    /// receives the host gPTP instance's own Announces: between its grandmaster and another, the better is in force.
+    void set_own_clock_identity(gptp::ClockIdentity const& own) noexcept { own_clock_identity_ = own; }
+
     /// Where grandmaster_identity() comes from.
     [[nodiscard]] auto grandmaster_source() const noexcept -> GrandmasterSource { return source_; }
 
@@ -514,6 +518,8 @@ class GptpAnnounceHandler : public net::Pollable
     void follow_grandmaster(int64_t now_ns, FollowedGrandmaster const& followed);
 
     /// Handle one Announce received at @p now_ns, @p path_trace its PATH_TRACE
+    /// (parse_announce_path_trace): record it, then tell the callbacks what changed; this system's own naming its own
+    /// clock is ignored under a better grandmaster, and another's worse than that clock is too (set_own_clock_identity).
     /// on_ready() calls this for every Announce the socket delivers; a test can call it directly.
     void observe_announce(int64_t now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace = {});
 
@@ -552,6 +558,16 @@ class GptpAnnounceHandler : public net::Pollable
     [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
 
   private:
+    /// Whether @p announce names a worse grandmaster than the one in force (IEEE 802.1AS-2020 Clause 10.3.5) where one
+    /// of the two is this system's own clock: its own Announces naming it (Clause 10.3.11.2.1 (a)) do not flip.
+    [[nodiscard]] auto announce_outranked(gptp::AnnounceMessage const& announce) const noexcept -> bool;
+
+    /// observe_announce() of an Announce not outranked: record @p announce, then follow what it names.
+    void record_announce(int64_t now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace);
+
+    /// follow_grandmaster() of another grandmaster: @p followed's in force, told to the callbacks.
+    void adopt_followed(int64_t now_ns, FollowedGrandmaster const& followed);
+
     /// Follow the grandmaster @p announce names, telling grandmaster_id_changed of a change.
     void observe_grandmaster(int64_t now_ns, gptp::AnnounceMessage const& announce);
 
@@ -575,6 +591,8 @@ class GptpAnnounceHandler : public net::Pollable
     GrandmasterChangedFn on_grandmaster_changed_;
     AsPath path_trace_{};
     gptp::ClockIdentity grandmaster_identity_{};
+    gptp::ClockIdentity own_clock_identity_{};  ///< unset: no Announce is known to be this system's own
+    bool path_followed_{false};                 ///< the last follow_grandmaster() told a path_trace
     GrandmasterSource source_{GrandmasterSource::announces};
     int64_t last_announce_time_ns_{0};
     gptp::AnnounceMessage last_announce_{};
@@ -1054,6 +1072,10 @@ template <typename T>
 /// @p avb_interface, its ADP and its AVB_INTERFACE descriptor.
 void report_grandmaster(
     NanoAvbComponents& components, gptp::ClockIdentity const& grandmaster_id, uint8_t domain, uint16_t avb_interface = 0);
+
+/// The grandmaster ADP names once no Announce names one: GET_AVB_INFO's for AVB_INTERFACE 0 (the
+/// entity's own clock while it is grandmaster), else none (no get_avb_info wired).
+[[nodiscard]] auto grandmaster_after_loss(NanoAvbComponents const& components) -> gptp::ClockIdentity;
 
 /// Wire up all callbacks between NanoAvbComponents and NanoAvbNetHandlers:
 /// the ADP, MVRP, MSRP and gPTP of the AVB interface @p handlers serve, and on
