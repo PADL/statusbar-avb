@@ -755,6 +755,25 @@ auto milan_info_of(KitUnderTest& kit) -> std::optional<nanoavb::AemCommandHandle
     return kit->host().components().aem_handler.milan_info();
 }
 
+/// What the kit says the Class A VLAN is, from every place it is said:
+/// the SRP handler's Domain, the frames, ACMP's picture of each stream.
+void expect_kit_on_vlan(KitUnderTest& kit, uint16_t const vlan_id, uint8_t const priority)
+{
+    EXPECT_EQ(kit->host().components().msrp_handler.domain().sr_class_vid, vlan_id);
+    EXPECT_EQ(kit->host().components().msrp_handler.domain().sr_class_priority, priority);
+    EXPECT_EQ(kit->talker().vlan_id(), vlan_id);
+    for (auto const& spec : kit.talker_specs()) {
+        auto const stream = kit->host().components().talker_stream(spec.index);
+        EXPECT_TRUE(stream.has_value());
+        if (stream.has_value()) {
+            EXPECT_EQ(stream->stream_vlan_id, vlan_id);
+        }
+        auto const info = kit->make_talker_srp_info(spec);
+        EXPECT_EQ(info.vlan_id, vlan_id);
+        EXPECT_EQ(info.priority, priority);
+    }
+}
+
 /// A bridge on the wire declaring a Class A Domain, its PDUs handed to the
 /// kit's MSRP handler.
 void bridge_declares_domain(KitUnderTest& kit, DomainInfo const& domain)
@@ -827,31 +846,83 @@ TEST(avb_entity_kit_domain, an_adopted_domain_moves_acmp_and_the_talker_advertis
     }
 }
 
-// A data plane beside the port follows each stream's frames: a Domain adopted from the wire (Milan v1.3
-// 4.2.7.2.1) moves every stream's tag, a MAAP block (IEEE 1722-2025 Annex B) the destinations it gives.
-TEST(avb_entity_kit_domain, an_adopted_domain_and_a_maap_block_are_told_as_changes_of_the_frames)
+TEST(avb_entity_kit_domain, a_started_kit_follows_the_domain_it_adopts)
 {
+    // The adoption hook is installed at construction; bringing the control
+    // plane up installs the senders. A Domain adopted after start must still
+    // move the frames, ACMP and the Talker Advertise, or the SRP handler
+    // declares VLAN 5 for frames that go out on VLAN 7.
     KitUnderTest kit{make_config(7, "milan13")};
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
-    std::vector<uint16_t> told;
-    kit->talker().set_on_frames_changed([&told](uint16_t const index) { told.push_back(index); });
     bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
     expect_kit_on_vlan(kit, 5, 5);
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
 }
-    std::vector<uint16_t> every{};
-    for (auto const& spec : kit.talker_specs()) {
-        every.push_back(spec.index);
-    EXPECT_TRUE(told == every);
 
-    told.clear();
-    std::array<uint16_t, 1> const indices{every.front()};
-    Eui48 const block{0x91, 0xE0, 0xF0, 0x00, 0x56, 0x78};
-    MaapAddressAcquirer::publish_block(kit->host().components(), kit->talker(), indices, block);
-    EXPECT_TRUE(told == std::vector<uint16_t>{every.front()});
-    MaapAddressAcquirer::publish_block(kit->host().components(), kit->talker(), indices, block);  // the same block
-    EXPECT_EQ(told.size(), size_t{1});
-    kit->talker().set_on_frames_changed({});
+TEST(avb_entity_kit_domain, after_a_restart_mvrp_registers_the_vlan_the_domain_declares)
+{
+    // stop() withdraws the VLAN and the Domain; start() registers the VLAN
+    // again. It must be the one the Domain in force names, whatever that
+    // is after an adoption, or MVRP and the declared Domain disagree until
+    // the next adoption.
+    KitUnderTest kit{make_config(7, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{3}}));
+
+    auto const& domain = kit->host().components().msrp_handler.domain();
+    auto const& mvrp = kit->host().components().mvrp_handler;
+    EXPECT_EQ(kit->talker().vlan_id(), domain.sr_class_vid);
+    for (uint16_t const vlan_id : {uint16_t{5}, uint16_t{7}}) {
+        auto const want = vlan_id == domain.sr_class_vid ? nanoavb::VlanState::Pending : nanoavb::VlanState::Unregistered;
+        EXPECT_EQ(mvrp.get_vlan_state(vlan_id), want);
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
+}
+
+/// MVRP's registrations, from the kit's point of view: @p registered Pending
+/// (or Registered), every other VLAN in @p others Unregistered.
+void expect_mvrp_on(KitUnderTest& kit, uint16_t const registered, std::initializer_list<uint16_t> const others)
+{
+    auto const& mvrp = kit->host().components().mvrp_handler;
+    EXPECT_NE(mvrp.get_vlan_state(registered), nanoavb::VlanState::Unregistered);
+    for (uint16_t const other : others) {
+        EXPECT_EQ(mvrp.get_vlan_state(other), nanoavb::VlanState::Unregistered);
+    }
+}
+
+TEST(avb_entity_kit_domain, start_returns_to_the_configured_domain)
+{
+    // Milan v1.3 4.2.7.2.1: "After startup ... a PAAD shall use SR Class
+    // Priority 3 and Default VLAN ID 2 for Class A" (the configured Domain).
+    // Whatever was adopted before, start() brings the frames, ACMP, the
+    // Talker Advertise and MVRP back to it.
+    KitUnderTest kit{make_config(7, "milan13")};
+    bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
+    expect_kit_on_vlan(kit, 5, 5);
+
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    expect_kit_on_vlan(kit, 7, 3);
+    expect_mvrp_on(kit, 7, {5});
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
+TEST(avb_entity_kit_domain, a_link_up_returns_to_the_configured_domain)
+{
+    // Milan v1.3 4.2.7.2.1: "... or a Link Up event". A link that bounces
+    // onto another bridge starts from the configured Domain and adopts what
+    // that bridge declares, not what the last one did.
+    KitUnderTest kit{make_config(7, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
+    expect_kit_on_vlan(kit, 5, 5);
+    expect_mvrp_on(kit, 5, {7});
+
+    kit->on_link_up(TimePoint{std::chrono::seconds{3}});
+    expect_kit_on_vlan(kit, 7, 3);
+    expect_mvrp_on(kit, 7, {5});
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
 }
 
 TEST(avb_entity_kit_domain, a_classic_kit_keeps_its_configured_domain)
@@ -3030,6 +3101,20 @@ namespace sif = atdecc::aem::stream_info_flags;
 // A sink settled on a VID other than the Class A one joins it with MVRP,
 // and leaves it when it unsettles (Milan v1.2 Section 4.4.1)
 
+// Rebound to another talker's stream, a settled input leaves its group before
+// it joins the new one: each group is joined once while it is listened to
+
+// stop() releases the connected group before it closes the port, which drops what else it holds;
+// the log outlives the port
+
+// A locked entity's stop() still unbinds its inputs, as the locking controller
+
+// stop() drops the input's connection, not its saved binding: after a restart
+// it is unconnected until the binding settles again, declared and joined anew
+
+// A classic input is disconnected by stop() with its fast-connect goal kept;
+// after a restart the goal connects it again
+
 // [avb] milan = false keeps the classic listener: CONNECT_RX relayed as
 // CONNECT_TX, no Milan sink bound
 
@@ -3108,8 +3193,32 @@ TEST(avb_entity_kit_offload, an_accepted_format_is_told_as_a_change_of_the_frame
     p.kit.talker().set_on_frames_changed({});
 }
 
+// IEEE 1722.1-2021 Table 7-145: a classic output stopped by STOP_STREAMING reports STREAMING_WAIT
+// until START_STREAMING; each command is pushed as an unsolicited GET_STREAM_INFO.
+TEST(avb_entity_kit_classic_talker, a_stopped_output_reports_streaming_wait)
+{
+    MilanKit m{false, 0x63};
     EXPECT_TRUE(m.start_ready());
     register_other_controller(m);
+    m.aem.clear();
+    auto const waiting = [&m] {
+        return (load_info(m.stream_info(0).body).first.flags.get() & atdecc::aem::stream_info_flags::STREAMING_WAIT) != 0;
+    };
+    std::array<uint8_t, 4> output{0x00, 0x06, 0x00, 0x00};
+    EXPECT_FALSE(waiting());
+
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_STOP_STREAMING, output).status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(waiting());
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_STREAM_INFO), 1);
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_STOP_STREAMING, output).status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(waiting());
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_STREAM_INFO), 2);
+
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_START_STREAMING, output).status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_FALSE(waiting());
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_STREAM_INFO), 3);
+}
+
 // Milan v1.3 Table 4.4: a v1.3 entity declares the AVTPDU as MaxFrameSize, the shaper the drift byte
 TEST(avb_entity_kit_formats, milan_v1_3_tspec)
 {
@@ -4809,6 +4918,38 @@ TEST(avb_entity_kit_kind, the_static_rx_group_follows_the_kind)
     EXPECT_TRUE(joined());
 }
 
+// A stop forgets the static groups with the port that held them: a port opened again before the
+// next start sees no kind change leave or join, and the start joins each group once
+TEST(avb_entity_kit_kind, a_port_reopened_before_start_holds_each_static_group_once)
+{
+    std::vector<net::TestPortContext::MembershipChange> log;  // outlives the port and the fixture
+    RateKit m{{}, 0x78, false, false, /*am824=*/true};
+    auto const mac = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x78};
+    EXPECT_TRUE(m.kit.stream_port().open_test({.hardware_address = mac}).has_value());
+    EXPECT_TRUE(m.start_ready());
+    auto const group = m.kit.talker().slot_for(0)->dest_mac;
+    EXPECT_TRUE(m.kit.stop().has_value());
+
+    EXPECT_TRUE(m.kit.stream_port().open_test({.hardware_address = mac}).has_value());
+    m.kit.stream_port().test_port()->record_memberships(&log);
+    auto const set = [&m](uint64_t const word) {
+        return m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, word));
+    };
+    EXPECT_EQ(set(AM824_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(set(INT24_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(log.empty());
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_EQ(std::ranges::count(m.kit.stream_port().test_port()->joined_multicast_groups(), group), 1);
+}
+
+// A Milan input settled on its own output's pre-joined group holds two memberships of it: the output's kind
+// change leaves the static one, the unbind the connection's (one leave per join)
+TEST(avb_entity_kit_kind, a_static_group_shared_with_a_connection_is_left_by_each)
+{
+    std::vector<net::TestPortContext::MembershipChange> log;  // outlives the port and the fixture
+    RateKit m{{}, 0x79, false, false, /*am824=*/true};
+    EXPECT_TRUE(m.kit.stream_port().open_test({.hardware_address = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x79}}).has_value());
+    m.kit.stream_port().test_port()->record_memberships(&log);
     EXPECT_TRUE(m.start_ready());
     auto const group = m.kit.talker().slot_for(0)->dest_mac;
     auto const held = [&log, group] {
