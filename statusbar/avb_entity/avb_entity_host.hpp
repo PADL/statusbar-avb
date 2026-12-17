@@ -69,6 +69,7 @@
 #include "statusbar/status/status.hpp"
 #include "statusbar/status/statusbar_deprecated.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -243,10 +244,12 @@ class AvbEntityHost
     /// v1.2 Table 5.22). Reactor thread.
     void notify_as_path_changed();
 
+    /// The most CLOCK_DOMAINs whose LOCKED/UNLOCKED counters the kit keeps (AvbEntityKit::notify_clock_domain_locked).
     static constexpr uint16_t MAX_CLOCK_DOMAINS = 4;
 
     /// The clock identity AVB_INTERFACE 0 reports, once known.
     [[nodiscard]] auto own_clock_identity() const noexcept -> std::optional<ieee::Eui64> const& { return own_clock_identity_; }
+
     // --- State queries (of AVB interface @p avb_interface, 0 by default) -------
     [[nodiscard]] auto is_ready(uint16_t avb_interface = 0) const noexcept -> bool;
     /// SRP and streaming are up: Ready, or Degraded, where a lost grandmaster
@@ -573,6 +576,7 @@ class AvbEntityHost
     void follow_instance(uint16_t avb_interface, std::optional<GptpInstance> const& now);
     void apply_interface_runtime();
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
+    /// @p grandmaster is in force.
 
     /// stop_control_plane's first half: the MSRP reservations and the MVRP
     /// VID withdrawn with their Leaves sent at once, then ENTITY_DEPARTING.
@@ -685,6 +689,8 @@ class AvbEntityHost
     nanoavb::AvbInfo last_avb_info_{};  ///< what the last notification carried
     /// The clock identity AVB_INTERFACE 0 reports (apply_interface_runtime).
     std::optional<ieee::Eui64> own_clock_identity_{};
+
+    std::optional<ieee::Eui64> grandmaster_in_force_{};   ///< none before the first
     /// Each AVB interface's propagation delay as set_propagation_delay_ns() told it.
     std::array<std::optional<uint32_t>, nanoavb::MAX_AVB_INTERFACES> propagation_delay_told_ns_{};
     std::string listener_bindings_path_{};  ///< see enable_listener_binding_persistence

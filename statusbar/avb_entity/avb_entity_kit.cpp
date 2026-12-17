@@ -423,6 +423,10 @@ void AvbEntityKit::configure_talker_streams()
     for (auto& offset : presentation_offset_ns_) {
         offset.store(default_presentation_offset_ns(), std::memory_order_relaxed);
     }
+    announces.set_on_grandmaster_changed([this, &announces](int64_t) {
+        notify_talker_of_grandmaster(announces.has_grandmaster());
+        count_grandmaster(announces.has_grandmaster() && !host_.follows_parent_grandmaster());
+    });
     notify_talker_of_grandmaster(announces.has_grandmaster());
 }
 
@@ -2484,7 +2488,6 @@ void AvbEntityKit::on_admission_timer(RawTimePoint const now)
 
 {
     // AECP GET_COUNTERS (STREAM_OUTPUT talker rate + STREAM_INPUT listener
-    // health) and GET_STREAM_INFO (talker stream identity, queried by a Milan
     // listener to verify the stream before sustaining a connection; listener
     // sink identity so a controller can read what an input is connected to).
     host_.components().aem_handler.set_get_counters(
@@ -2494,8 +2497,6 @@ void AvbEntityKit::on_admission_timer(RawTimePoint const now)
             if (descriptor_type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
                                        : listener_->fill_stream_input_counters(descriptor_index, valid, counters);
             }
-            // Milan v1.3 5.4.2.25: "for each AVB Interface, Clock Domain, Stream Input and Stream Output".
-            return fill_entity_counters(descriptor_type, descriptor_index, valid, counters);
         });
     host_.components().aem_handler.set_get_stream_info(
         });
@@ -3215,6 +3216,43 @@ auto AvbEntityKit::input_locked(std::optional<uint16_t> const input) const -> bo
 
 void AvbEntityKit::count_media_clock()
 {
+    if (!domain_lock_reported_[0]) {
+        count_clock_domain(0, media_clock_locked());
+    }
+}
+
+void AvbEntityKit::count_clock_domain(uint16_t const index, bool const locked) noexcept
+{
+    domain_counters_changed_[index] = domain_counters_[index].follow(locked) || domain_counters_changed_[index];
+}
+
+auto AvbEntityKit::has_counted_clock_domain(uint16_t const index) const -> bool
+{
+    return index < AvbEntityHost::MAX_CLOCK_DOMAINS &&
+        storage_handler_.storage().get_descriptor(0, atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, index).has_value();
+}
+
+auto AvbEntityKit::notify_clock_domain_locked(uint16_t const index, bool const locked) -> bool
+{
+    if (!has_counted_clock_domain(index)) {
+        return false;
+    }
+    domain_lock_reported_[index] = true;
+    count_clock_domain(index, locked);
+    return true;
+}
+
+auto AvbEntityKit::release_clock_domain_lock(uint16_t const index) -> bool
+{
+    if (!has_counted_clock_domain(index)) {
+        return false;
+    }
+    // Domain 0 follows the media clock again from the next cycle's end; another is unlocked, its next lock counted.
+    if (std::exchange(domain_lock_reported_[index], false) && index != 0) {
+        count_clock_domain(index, false);
+        domain_counters_changed_[index] = true;  // its counters leave the answer
+    }
+    return true;
     domain_counters_changed_ = domain_counters_.follow(media_clock_locked()) || domain_counters_changed_;
 }
 
@@ -3222,31 +3260,40 @@ auto AvbEntityKit::fill_entity_counters(
     uint16_t const descriptor_type, uint16_t const descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) const
     -> bool
 {
+    // AVB_INTERFACE 0 is counted, and the clock domains: 0, and another while the entity reports its lock.
+    if (descriptor_type == atdecc::aem::DESCRIPTOR_ENTITY) {
+        return descriptor_index == 0;  // only ENTITY_SPECIFIC_1..8 are defined: none valid
+    }
+    if (!storage_handler_.storage().get_descriptor(0, descriptor_type, descriptor_index).has_value()) {
+        return false;
+    }
+    if (descriptor_type == atdecc::aem::DESCRIPTOR_AVB_INTERFACE && descriptor_index == 0) {
     // One AVB interface and one clock domain are counted: their index 0, when the model has it.
     bool const counted = descriptor_index == 0 && storage_handler_.storage().get_descriptor(0, descriptor_type, 0).has_value();
     if (counted && descriptor_type == atdecc::aem::DESCRIPTOR_AVB_INTERFACE) {
         interface_counters_.fill(valid, counters);
         return true;
     }
+    bool const domain =
+        descriptor_type == atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN && descriptor_index < AvbEntityHost::MAX_CLOCK_DOMAINS;
+    if (domain && (descriptor_index == 0 || domain_lock_reported_[descriptor_index])) {
+        domain_counters_[descriptor_index].fill(valid, counters);
     if (counted && descriptor_type == atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN) {
         domain_counters_.fill(valid, counters);
         return true;
     }
+    return descriptor_type == atdecc::aem::DESCRIPTOR_AVB_INTERFACE || descriptor_type == atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN;
     return false;
 }
 
-void AvbEntityKit::close_streams() noexcept
+auto AvbEntityKit::raw_at(int64_t const now_ns) const noexcept -> RawTimePoint
 {
-    for (auto& handler : rt_rx_handlers_) {
-        handler.reset();
+    auto const told = gate_.told_time();
+    if (told == RawTimePoint{}) {
+        return told;
     }
-    talker_->close_tx();
-    if (listener_ != nullptr) {
-        listener_->close_rx();
-    }
-    for (auto& port : stream_ports_) {
-        port.close();
-    }
+    using RawClock = RawTimePoint::clock;
+    return RawClock::from_ns(RawClock::to_ns(told) + (now_ns - cycle_ns_));
 }
 
 auto AvbEntityKit::poll_timeout_ms(int const max_ms, int64_t const now_ns, RawTimePoint const raw_now) const noexcept -> int
@@ -3264,125 +3311,10 @@ auto AvbEntityKit::poll_timeout_ms(int const max_ms, int64_t const now_ns) const
     return poll_timeout_ms(max_ms, now_ns, raw_at(now_ns));
 }
 
-auto AvbEntityKit::next_control_deadline_ns() const noexcept -> std::optional<int64_t>
-{
-    std::optional<int64_t> earliest{};
-    auto const sooner = [&earliest](std::optional<int64_t> const next) {
-        if (next && (!earliest || *next < *earliest)) {
-            earliest = next;
-        }
-    };
-    auto const& components = host_.components();
-    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
-        sooner(maaps_.at(i).next_deadline_ns());
-        sooner(components.msrp(i).next_deadline_ns());
-        sooner(components.mvrp(i).next_deadline_ns());
-    }
-    sooner(next_counters_fold_ns_);
-    return earliest;
-}
-
-void AvbEntityKit::apply_mrp_timers(bool const milan)
-{
-    auto const timers = milan ? nanoavb::MILAN_MRP_TIMERS : srp::mrp::TimerConfig{};
-    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
-        bool const msrp_took = host_.components().msrp(i).set_mrp_timers(timers).has_value();
-        bool const mvrp_took = host_.components().mvrp(i).set_mrp_timers(timers).has_value();
-        if (!msrp_took || !mvrp_took) {
-            host_.ctl_log().error("mrp: the profile's MRP timers were refused on AVB interface {}: the ones in force stay", i);
-        }
-    }
-}
-
-auto AvbEntityKit::milan_profile() const noexcept -> bool
-{
-    // The configuration decides; left empty, the model does: a Milan model
-    // answers to Milan v1.3, any other to IEEE 1722.1-2021 as written.
-    return is_milan_profile(config_);
-}
-
-namespace {
-
-/// What a Milan PAAD-AE says of itself in its entity_capabilities (Milan v1.3
-/// 5.3.3.1, 5.6.2): it answers the MVU commands, and the ADPDU's
-/// interface_index names its AVB_INTERFACE.
-constexpr uint32_t MILAN_ENTITY_CAPABILITIES =
-    atdecc::entity_capabilities::VENDOR_UNIQUE_SUPPORTED | atdecc::entity_capabilities::AEM_INTERFACE_INDEX_VALID;
-
-}  // namespace
-
-void AvbEntityKit::advertise_milan_capabilities()
-{
-    // Both are what this entity does because it runs as a Milan device,
-    // whatever its model authors, so they are added here: to the ENTITY
-    // descriptor it serves, and to the copy of it that each AVB interface's
-    // ADP advertises from (Milan v1.3 5.6.2 says it of every ADPDU).
-    storage_handler_.add_entity_capabilities(MILAN_ENTITY_CAPABILITIES);
-        auto entity = adp.entity();
-        entity.entity_capabilities.set_flag(MILAN_ENTITY_CAPABILITIES);
-        adp.set_entity(entity);
-}
-
-auto AvbEntityKit::milan_features_flags() const noexcept -> uint32_t
-{
-}
-
-auto AvbEntityKit::milan_version_or(std::string const& text, uint32_t const fallback, std::string_view const key) -> uint32_t
-{
-    auto const version = atdecc::mvu_version_from_dotted(text);
-    if (!version) {
-        host_.ctl_log().error(
-            "{}: '{}' is not dotted numbers; using {}",
-            logging::embed<32>(std::string{key}),
-            logging::embed<16>(text),
-            logging::embed<16>(atdecc::mvu_version_to_dotted(fallback)));
-    }
-    return version.value_or(fallback);
-}
-
-auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb::TalkerStreamSrpInfo
-{
-    fill_talker_srp_identity(spec.index, info);
-    return info;
-}
-
-void AvbEntityKit::tell_link_speed(uint16_t const avb_interface, uint32_t const mbps) noexcept
-{
-    if (avb_interface >= link_mbps_told_.size()) {
-        return;
-    }
-    link_mbps_told_[avb_interface] = mbps;
-    if (avb_interface == 0) {
-        link_mbps_ = mbps;
-    }
-    host_.ctl_log().status(
-        "link: AVB interface {} told {} Mbit/s; its stream outputs declare an accumulated latency of {} ns",
-        avb_interface,
-        mbps,
-        talker_accumulated_latency_ns(avb_interface));
-}
-
-void AvbEntityKit::fill_talker_srp_identity(uint16_t const index, nanoavb::TalkerStreamSrpInfo& info) const
-{
-    // VLAN and priority are the SR class domain's in force: the configured
-    // one, or the one adopted from the wire (adopt_domain); never the
-    // header's defaults, which know nothing of how the frames are tagged.
-    // ACMP's picture of the stream, where there is one, has the identity.
-    auto const& domain = talker_msrp(index).domain();
-    info.vlan_id = domain.sr_class_vid;
-    info.priority = domain.sr_class_priority;
-    if (auto const stream = host_.components().talker_stream(index); stream.has_value()) {
-        info.dest_address = stream->stream_dest_mac;
-        info.vlan_id = stream->stream_vlan_id;
-    }
-}
-
-{
-}
-
 void AvbEntityKit::end_cycle(int64_t const now_ns)
-{
+{  // NOLINT(statusbar-block-statements) the cycle's end, one step after another
     follow_media_clock(now_ns);
+    run_held_work(now_ns);
     follow_talker_holds(raw_at(now_ns));
     on_admission_timer(raw_at(now_ns));
     tell_changed_stream_info();
@@ -3486,8 +3418,10 @@ void AvbEntityKit::notify_entity_counters()
     if (std::exchange(interface_counters_changed_, false) && milan_profile()) {
         (void)aem.notify_counters_changed(atdecc::aem::DESCRIPTOR_AVB_INTERFACE, 0);
     }
-    if (std::exchange(domain_counters_changed_, false) && milan_profile()) {
-        (void)aem.notify_counters_changed(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, 0);
+    for (uint16_t index = 0; index < AvbEntityHost::MAX_CLOCK_DOMAINS; ++index) {
+        if (std::exchange(domain_counters_changed_[index], false) && milan_profile()) {
+            (void)aem.notify_counters_changed(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, index);
+        }
     }
 }
 
@@ -3612,6 +3546,33 @@ void AvbEntityKit::wire_stream_callbacks()
 
 void AvbEntityKit::wire_aecp_queries()
 {
+    // GET_COUNTERS: the streams', the entity's, the AVB interface's and the clock domains'; GET_STREAM_INFO:
+    // a talker stream's identity (a Milan listener checks it), a listener sink's binding.
+    host_.components().aem_handler.set_get_counters(
+        [this](uint16_t descriptor_type, uint16_t descriptor_index, uint32_t& valid, std::array<uint32_t, 32>& counters) -> bool {
+            if (descriptor_type == DESCRIPTOR_STREAM_OUTPUT) {
+                // Milan v1.3 Table 5.14 by observation interval; IEEE 1722.1's running counts otherwise.
+                bool const filled = milan_profile() && is_talker_index(descriptor_index)
+                    ? fill_interval_talker_stream_counters(
+                          *talker_,
+                          descriptor_index,
+                          output_counters_[descriptor_index],
+                          talker_channels(descriptor_index),
+                          valid,
+                          counters)
+                    : fill_talker_stream_counters(*talker_, descriptor_index, valid, counters);
+                if (filled && config_.stream_interrupted_counter) {
+                    mark_stream_interrupted(valid, counters);
+                }
+                return filled;
+            }
+            if (descriptor_type == DESCRIPTOR_STREAM_INPUT && listener_ != nullptr) {
+                // Milan v1.3 Table 5.13 by observation interval; IEEE 1722.1's running counts otherwise.
+                return milan_profile() ? listener_->fill_interval_stream_input_counters(descriptor_index, valid, counters)
+                                       : listener_->fill_stream_input_counters(descriptor_index, valid, counters);
+            }
+            // Milan v1.3 5.4.2.25: "for each AVB Interface, Clock Domain, Stream Input and Stream Output".
+            return fill_entity_counters(descriptor_type, descriptor_index, valid, counters);
         });
     host_.components().aem_handler.set_get_stream_info(
         [this](uint16_t descriptor_type, uint16_t descriptor_index, atdecc::aem::AemStreamInfoPayload& out) -> bool {
@@ -4777,6 +4738,22 @@ auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb
         info.dest_address = stream->stream_dest_mac;
         info.vlan_id = stream->stream_vlan_id;
     }
+}
+
+void AvbEntityKit::tell_link_speed(uint16_t const avb_interface, uint32_t const mbps) noexcept
+{
+    if (avb_interface >= link_mbps_told_.size()) {
+        return;
+    }
+    link_mbps_told_[avb_interface] = mbps;
+    if (avb_interface == 0) {
+        link_mbps_ = mbps;
+    }
+    host_.ctl_log().status(
+        "link: AVB interface {} told {} Mbit/s; its stream outputs declare an accumulated latency of {} ns",
+        avb_interface,
+        mbps,
+        talker_accumulated_latency_ns(avb_interface));
 }
 
 void AvbEntityKit::advertise_talker_streams(TimePoint const time)
