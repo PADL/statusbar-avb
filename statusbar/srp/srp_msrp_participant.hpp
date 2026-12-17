@@ -63,10 +63,13 @@ namespace statusbar::srp::msrp {
 /// it as the Limits template parameter.
 struct DefaultMsrpLimits
 {
-    // 32, or an entity's streams and 16 peer records more (srp_capacity.hpp).
-    static constexpr size_t max_talker_advertise = std::max<size_t>(32, MAX_ENTITY_STREAMS + 16);
-    static constexpr size_t max_talker_failed = 16;
-    static constexpr size_t max_listeners = std::max<size_t>(32, MAX_ENTITY_STREAMS + 16);
+    /// Own talker streams, the peer's advertises for our listener streams, and the foreign
+    /// advertises a bridge propagates.
+    static constexpr size_t max_talker_advertise = std::max<size_t>(64, (2 * MAX_ENTITY_STREAMS) + 16);
+    /// One peer TalkerFailed per listener stream.
+    static constexpr size_t max_talker_failed = std::max<size_t>(32, MAX_ENTITY_STREAMS);
+    /// Its own Listener declarations and the peers' declarations for its talker streams.
+    static constexpr size_t max_listeners = std::max<size_t>(64, (2 * MAX_ENTITY_STREAMS) + 16);
     static constexpr size_t max_domains = 8;
     static constexpr size_t max_observers = 16;
     static constexpr size_t max_interesting_stream_ids = std::max<size_t>(32, MAX_ENTITY_STREAMS + 16);
@@ -74,6 +77,18 @@ struct DefaultMsrpLimits
 
 /// Back-compat alias.
 using MsrpCapacityLimits = DefaultMsrpLimits;
+
+/// Limits for an end station that finds streams by destination among every Talker attribute a
+/// bridge propagates (IEEE 802.1Q-2022 Clause 35.2.2.8.3); the tables are fixed, about 70 KiB.
+struct DiscoveryMsrpLimits
+{
+    static constexpr size_t max_talker_advertise = 256;
+    static constexpr size_t max_talker_failed = 256;
+    static constexpr size_t max_listeners = 64;
+    static constexpr size_t max_domains = 8;
+    static constexpr size_t max_observers = 16;
+    static constexpr size_t max_interesting_stream_ids = std::max<size_t>(32, MAX_ENTITY_STREAMS + 16);
+};
 
 using mrp::AttributeRecord;
 using mrp::Operation;
@@ -452,6 +467,19 @@ class MsrpParticipantT
     /// The Talker Failed for @p id while a peer's declaration of it is
     /// registered on this port, or nullptr.
     [[nodiscard]] auto find_registered_talker_failed(tsn::StreamId const& id) const noexcept -> TalkerFailedFirstValue const*;
+
+    /// Whether a peer's Talker Advertise or Talker Failed for @p id is registered In, not Leaving:
+    /// what a leave just processed leaves behind.
+    [[nodiscard]] auto talker_registered_in(tsn::StreamId const& id) const noexcept -> bool;
+
+    /// The registered Talker Advertise whose DataFrameParameters are @p destination and @p vid, or
+    /// nullptr; the first if several (IEEE 802.1Q-2022 Clause 35.2.2.8.3 allows one per destination).
+    [[nodiscard]] auto find_registered_talker_advertise(Eui48 const& destination, uint16_t vid) const noexcept
+        -> TalkerAdvertiseFirstValue const*;
+
+    /// The registered Talker Failed whose DataFrameParameters are @p destination and @p vid, or nullptr.
+    [[nodiscard]] auto find_registered_talker_failed(Eui48 const& destination, uint16_t vid) const noexcept
+        -> TalkerFailedFirstValue const*;
 
     /// Look up a locally known Listener by tsn::StreamId and return its
     /// current substate if found.
@@ -1318,5 +1346,7 @@ class MsrpParticipantT
 
 /// Back-compat alias — default capacity.
 using MsrpParticipant = MsrpParticipantT<>;
+/// A participant sized for stream discovery by destination.
+using DiscoveryMsrpParticipant = MsrpParticipantT<DiscoveryMsrpLimits>;
 
 }  // namespace statusbar::srp::msrp
