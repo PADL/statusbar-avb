@@ -1817,6 +1817,54 @@ def test_json_round_trip():
     print("  [+] JSON round-trip: OK")
 
 
+def test_json_round_trip_keeps_timing_ptp_and_clock_source_location():
+    """JSON keeps TIMING, PTP_INSTANCE/PTP_PORT and a clock source's location across a round trip."""
+    from aemxml.json_reader import read_json
+    from aemxml.json_writer import write_json
+    from aemxml.model import DESCRIPTOR_TYPE_NAMES
+
+    entity = Entity(
+        entity_id=0x0001,
+        entity_model_id=0x0002,
+        configurations=[
+            Configuration(
+                timings=[
+                    Timing(object_name="T0", algorithm=1, ptp_instance_indices=[0])
+                ],
+                ptp_instances=[
+                    PtpInstance(
+                        object_name="PTP0",
+                        clock_identity=0x0011223344556677,
+                        ptp_ports=[
+                            PtpPort(object_name="PP0", port_number=1, port_type=5)
+                        ],
+                    ),
+                ],
+                clock_sources=[
+                    ClockSource(
+                        object_name="Media",
+                        clock_source_location_type=DESCRIPTOR_TYPE_NAMES[
+                            "STREAM_INPUT"
+                        ],
+                        clock_source_location_index=2,
+                    )
+                ],
+                clock_domains=[ClockDomain(clock_source_index=0, clock_sources=[0])],
+            )
+        ],
+    )
+    c = read_json(write_json(entity)).configurations[0]
+    assert c.timings[0].algorithm == 1 and c.timings[0].ptp_instance_indices == [0]
+    assert c.ptp_instances[0].clock_identity == 0x0011223344556677
+    assert c.ptp_instances[0].ptp_ports[0].port_type == 5
+    assert (
+        c.clock_sources[0].clock_source_location_type
+        == DESCRIPTOR_TYPE_NAMES["STREAM_INPUT"]
+    )
+    assert c.clock_sources[0].clock_source_location_index == 2
+    print("  [+] JSON round-trip of TIMING, PTP and clock source location: OK")
+
+
 def test_json_to_blob():
     """Test JSON -> flatten -> blob produces valid storage."""
     from aemxml.json_reader import read_json
@@ -4771,6 +4819,383 @@ def test_downgrade_strip_removes_2021_only_descriptors():
     print("  [+] downgrade --strip removes 2021-only: OK")
 
 
+def test_json_audio_maps_split_at_62_mappings():
+    """A stream port's identity maps fill AUDIO_MAPs of at most 62 mappings.
+
+    32 channels (the media bridge's widest stream) fit one AUDIO_MAP of
+    8 + 32 x 8 = 264 octets; 64 channels need two (62 + 2), and the
+    STREAM_PORT counts both. One AudioMap of more than 62 is refused.
+    """
+    import struct
+
+    from aemxml.json_reader import read_json
+    from aemxml.model import (
+        AUDIO_MAP_MAX_MAPPINGS,
+        DESCRIPTOR_AUDIO_MAP,
+        AudioMap,
+        AudioMapping,
+    )
+
+    def model(channels: int) -> str:
+        return json.dumps(
+            {
+                "entity": {
+                    "name": "Wide",
+                    "configurations": [
+                        {
+                            "name": "Wide",
+                            "streams_in": [
+                                {
+                                    "name": "In",
+                                    "format": {
+                                        "type": "AAF",
+                                        "rate": 48000,
+                                        "channels": channels,
+                                        "depth": 32,
+                                    },
+                                }
+                            ],
+                            "audio_units": [
+                                {
+                                    "name": "Unit",
+                                    "rates": [48000],
+                                    "input_ports": [
+                                        {
+                                            "clusters": [
+                                                {"name": "In", "channels": channels}
+                                            ],
+                                            "maps": [
+                                                {
+                                                    "stream": 0,
+                                                    "stream_ch": ch,
+                                                    "cluster": 0,
+                                                    "cluster_ch": ch,
+                                                }
+                                                for ch in range(channels)
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                            "avb_interfaces": [{"name": "eth0"}],
+                            "clock_sources": [{"name": "Internal", "type": "INTERNAL"}],
+                            "clock_domains": [
+                                {"name": "Domain", "source": 0, "sources": [0]}
+                            ],
+                        }
+                    ],
+                }
+            }
+        )
+
+    assert AUDIO_MAP_MAX_MAPPINGS == 62
+    for channels, sizes in ((32, [264]), (62, [504]), (64, [504, 24])):
+        descs, _ = flatten(read_json(model(channels)))
+        maps = [d for d in descs if d.descriptor_type == DESCRIPTOR_AUDIO_MAP]
+        assert [len(d.wire_bytes) for d in maps] == sizes, (
+            channels,
+            [len(d.wire_bytes) for d in maps],
+        )
+        port = next(
+            d for d in descs if d.descriptor_type == DESCRIPTOR_STREAM_PORT_INPUT
+        )
+        number_of_maps, base_map = struct.unpack_from(">HH", port.wire_bytes, 16)
+        assert (number_of_maps, base_map) == (len(sizes), 0)
+        # The mappings run on across the maps: the second starts at stream channel 62.
+        if len(maps) > 1:
+            assert struct.unpack_from(">H", maps[1].wire_bytes, 10)[0] == 62
+
+    too_many = AudioMap(
+        mappings=[
+            AudioMapping(stream_channel=ch, cluster_channel=ch) for ch in range(63)
+        ]
+    )
+    try:
+        from aemxml.flatten import _serialize_audio_map
+
+        _serialize_audio_map(too_many, 0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an AUDIO_MAP of 63 mappings serialized")
+    print("  [+] json audio maps split at 62 mappings: OK")
+
+
+def test_json_timing_clock_source():
+    """A JSON model whose clock source is a TIMING descriptor (Milan 1.2 7.5:
+    EXTERNAL, located at TIMING -> PTP_INSTANCE -> PTP_PORT) compiles with the
+    IEEE 1722.1-2021 descriptor types and reads back."""
+    from aemxml.json_reader import read_json
+    from aemxml.model import (
+        DESCRIPTOR_PTP_INSTANCE,
+        DESCRIPTOR_PTP_PORT,
+        DESCRIPTOR_TIMING,
+    )
+    from aemxml.unflatten import unflatten
+
+    assert (DESCRIPTOR_TIMING, DESCRIPTOR_PTP_INSTANCE, DESCRIPTOR_PTP_PORT) == (
+        0x0026,
+        0x0027,
+        0x0028,
+    )
+    model = {
+        "entity": {
+            "vendor": "V",
+            "model": "M",
+            "name": "Timing",
+            "configurations": [
+                {
+                    "name": "C",
+                    "avb_interfaces": [{"name": "eth0"}],
+                    "clock_sources": [
+                        {"name": "Internal", "type": "INTERNAL", "location_type": 2},
+                        {
+                            "name": "gPTP",
+                            "type": "EXTERNAL",
+                            "location_type": "TIMING",
+                            "location_index": 0,
+                        },
+                    ],
+                    "clock_domains": [{"name": "CD", "source": 1, "sources": [0, 1]}],
+                    "timings": [
+                        {"name": "gPTP", "algorithm": "SINGLE", "ptp_instances": [0]}
+                    ],
+                    "ptp_instances": [
+                        {
+                            "name": "gPTP",
+                            "flags": ["GRANDMASTER_CAPABLE"],
+                            "ptp_ports": [
+                                {
+                                    "name": "gPTP",
+                                    "port_type": "P2P_LINK_LAYER",
+                                    "avb_interface_index": 0,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    }
+    entity = read_json(json.dumps(model))
+    config = entity.configurations[0]
+    assert len(config.timings) == 1 and config.timings[0].ptp_instance_indices == [0]
+    assert config.clock_sources[1].clock_source_location_type == 0x0026
+    descs, syms = flatten(entity)
+    types = {d.descriptor_type for d in descs}
+    assert {0x0026, 0x0027, 0x0028} <= types, sorted(types)
+    blob = write_blob(descs, syms)
+    back = unflatten(*read_blob(blob))
+    c2 = back.configurations[0]
+    assert len(c2.timings) == 1
+    assert c2.timings[0].algorithm == 0
+    assert c2.timings[0].ptp_instance_indices == [0]
+    assert len(c2.ptp_instances) == 1
+    assert c2.ptp_instances[0].flags == 0x80000000
+    assert len(c2.ptp_instances[0].ptp_ports) == 1
+    assert c2.ptp_instances[0].ptp_ports[0].avb_interface_index == 0
+    assert c2.clock_sources[1].clock_source_type == 1
+    assert c2.clock_sources[1].clock_source_location_type == 0x0026
+    assert c2.clock_sources[1].clock_source_location_index == 0
+    print("  [+] JSON TIMING clock source: OK")
+
+
+def test_json_unit_and_port_clock_domains():
+    """An AUDIO_UNIT's "clock_domain_index" reaches its descriptor and its stream
+    ports' (a port may name its own), and survives the JSON and blob round trips,
+    as a stream's does (IEEE 1722.1-2021 Clauses 7.2.3, 7.2.13)."""
+    from aemxml.json_reader import read_json
+    from aemxml.json_writer import write_json
+    from aemxml.unflatten import unflatten
+
+    def unit(name: str, **extra) -> dict:
+        return {
+            "name": name,
+            "rates": [48000],
+            "input_ports": [{"clusters": [{"name": f"{name} In", "channels": 2}]}],
+            "output_ports": [{"clusters": [{"name": f"{name} Out", "channels": 2}]}],
+            **extra,
+        }
+
+    second = unit("Two", clock_domain_index=1)
+    second["output_ports"][0]["clock_domain_index"] = 0
+    model = {
+        "entity": {
+            "vendor": "V",
+            "model": "M",
+            "name": "Domains",
+            "configurations": [
+                {
+                    "name": "C",
+                    "avb_interfaces": [{"name": "eth0"}],
+                    "clock_sources": [{"name": "Internal", "type": "INTERNAL"}],
+                    "clock_domains": [
+                        {"name": "CD0", "source": 0, "sources": [0]},
+                        {"name": "CD1", "source": 0, "sources": [0]},
+                    ],
+                    "streams_in": [
+                        {
+                            "name": "In",
+                            "format": {
+                                "type": "AAF",
+                                "rate": 48000,
+                                "channels": 2,
+                                "depth": 32,
+                            },
+                            "clock_domain_index": 1,
+                        }
+                    ],
+                    "audio_units": [unit("One"), second],
+                }
+            ],
+        }
+    }
+
+    def domains(entity) -> list:
+        config = entity.configurations[0]
+        return [config.streams_input[0].clock_domain_index] + [
+            (
+                u.clock_domain_index,
+                [
+                    p.clock_domain_index
+                    for p in u.input_stream_ports + u.output_stream_ports
+                ],
+            )
+            for u in config.audio_units
+        ]
+
+    expected = [1, (0, [0, 0]), (1, [1, 0])]
+    entity = read_json(json.dumps(model))
+    assert domains(entity) == expected, domains(entity)
+    # One configuration: the writer uses the singular key.
+    written = json.loads(write_json(entity))["entity"]["configuration"]
+    assert "clock_domain_index" not in written["audio_units"][0]
+    assert written["audio_units"][1]["clock_domain_index"] == 1
+    assert "clock_domain_index" not in written["audio_units"][1]["input_ports"][0]
+    assert written["audio_units"][1]["output_ports"][0]["clock_domain_index"] == 0
+    assert domains(read_json(write_json(entity))) == expected
+    assert domains(unflatten(*read_blob(write_blob(*flatten(entity))))) == expected
+    print("  [+] JSON unit and port clock domains: OK")
+
+
+def test_json_port_flags():
+    """A stream port's "flags" reach its port_flags (IEEE 1722.1-2021 Clause 7.2.13.1)
+    and survive the JSON and blob round trips; a port without them has none."""
+    from aemxml.json_reader import read_json
+    from aemxml.json_writer import write_json
+    from aemxml.unflatten import unflatten
+
+    model = {
+        "entity": {
+            "vendor": "V",
+            "model": "M",
+            "name": "Ports",
+            "configurations": [
+                {
+                    "name": "C",
+                    "avb_interfaces": [{"name": "eth0"}],
+                    "clock_sources": [{"name": "Internal", "type": "INTERNAL"}],
+                    "clock_domains": [{"name": "CD0", "source": 0, "sources": [0]}],
+                    "audio_units": [
+                        {
+                            "name": "U",
+                            "rates": [48000],
+                            "input_ports": [
+                                {
+                                    "flags": ["SYNC_SAMPLE_RATE_CONV"],
+                                    "clusters": [{"name": "In", "channels": 2}],
+                                }
+                            ],
+                            "output_ports": [
+                                {"clusters": [{"name": "Out", "channels": 2}]}
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    }
+
+    def flags(entity) -> list:
+        unit = entity.configurations[0].audio_units[0]
+        ports = unit.input_stream_ports + unit.output_stream_ports
+        return [p.port_flags for p in ports]
+
+    entity = read_json(json.dumps(model))
+    assert flags(entity) == [0x0004, 0], flags(entity)
+    # One configuration and one unit: the writer uses the singular keys.
+    written = json.loads(write_json(entity))["entity"]["configuration"]["audio_unit"]
+    assert written["input_ports"][0]["flags"] == ["SYNC_SAMPLE_RATE_CONV"]
+    assert "flags" not in written["output_ports"][0]
+    assert flags(read_json(write_json(entity))) == [0x0004, 0]
+    assert flags(unflatten(*read_blob(write_blob(*flatten(entity))))) == [0x0004, 0]
+    port = model["entity"]["configurations"][0]["audio_units"][0]["input_ports"][0]
+    port["flags"] = ["NO_SUCH_FLAG"]
+    try:
+        read_json(json.dumps(model))
+        raise AssertionError("an unknown port flag was accepted")
+    except ValueError as e:
+        assert "flags" in str(e)
+    print("  [+] JSON port flags: OK")
+
+
+def test_entity_milan_profile():
+    """The entity's "milan" profile reaches the blob only as the ENTITY
+    descriptor's well-known symbol (descriptor bytes unchanged), and survives
+    JSON, AEMXML and blob round trips; absent stays absent."""
+    from aemxml.aemxml_reader import read_aemxml
+    from aemxml.aemxml_writer import write_aemxml
+    from aemxml.flatten import (
+        ENTITY_PROFILE_CLASSIC_SYMBOL,
+        ENTITY_PROFILE_MILAN_SYMBOL,
+        symbol_to_code,
+    )
+    from aemxml.json_reader import read_json
+    from aemxml.json_writer import write_json
+    from aemxml.model import DESCRIPTOR_ENTITY
+    from aemxml.unflatten import unflatten
+
+    json_path = str(
+        Path(__file__).parent.parent.parent / "examples" / "simple_stereo.json"
+    )
+    with open(json_path, encoding="utf-8") as f:
+        base = json.load(f)
+    assert read_json(json.dumps(base)).milan is None
+    plain_descs, plain_syms = flatten(read_json(json.dumps(base)))
+
+    for value, name in (
+        (True, ENTITY_PROFILE_MILAN_SYMBOL),
+        (False, ENTITY_PROFILE_CLASSIC_SYMBOL),
+    ):
+        model = json.loads(json.dumps(base))
+        model["entity"]["milan"] = value
+        entity = read_json(json.dumps(model))
+        assert entity.milan is value
+        descs, syms = flatten(entity)
+        # Not in any descriptor: the wire bytes are those of the plain model.
+        assert [d.wire_bytes for d in descs] == [d.wire_bytes for d in plain_descs]
+        extra = [
+            s
+            for s in syms
+            if (s.config_index, s.descriptor_type, s.descriptor_index)
+            == (0, DESCRIPTOR_ENTITY, 0)
+        ]
+        assert len(extra) == 1 and extra[0].symbol_code == symbol_to_code(name)
+        assert len(syms) == len(plain_syms) + 1
+        assert unflatten(*read_blob(write_blob(descs, syms))).milan is value
+        assert read_json(write_json(entity)).milan is value
+        xml = write_aemxml(entity)
+        assert read_aemxml(xml).milan is value
+    try:
+        model = json.loads(json.dumps(base))
+        model["entity"]["milan"] = "yes"
+        read_json(json.dumps(model))
+        raise AssertionError("a non-boolean milan was accepted")
+    except ValueError as e:
+        assert "milan" in str(e)
+    print("  [+] entity milan profile: OK")
+
+
 def main():
     tests = [
         test_wire_pack_unpack,
@@ -4803,6 +5228,13 @@ def main():
         test_a_json_model_with_a_model_id_is_refused,
         test_a_model_id_does_not_come_through_to_json,
         test_json_round_trip,
+        test_json_round_trip_keeps_timing_ptp_and_clock_source_location,
+        test_json_stream_buffer_length,
+        test_static_maps_of_a_redundant_pair_are_mirrored,
+        test_json_stream_redundant_streams,
+        test_json_unit_and_port_clock_domains,
+        test_json_port_flags,
+        test_entity_milan_profile,
         test_json_to_blob,
         test_json_timing_and_ptp_descriptors,
         test_json_timing_round_trip_and_errors,
@@ -4815,9 +5247,6 @@ def main():
         test_json_to_xml_round_trip,
         test_json_symbols_to_blob,
         test_json_pull_rates,
-        test_json_stream_buffer_length,
-        test_static_maps_of_a_redundant_pair_are_mirrored,
-        test_json_stream_redundant_streams,
         test_json_stream_format_up_to,
         test_json_localized_dict,
         test_json_control_values,
@@ -4844,6 +5273,8 @@ def main():
         test_upgrade_then_downgrade_round_trip,
         test_downgrade_rejects_2021_only_descriptors,
         test_downgrade_strip_removes_2021_only_descriptors,
+        test_json_timing_clock_source,
+        test_json_audio_maps_split_at_62_mappings,
         test_stream_formats_are_read_at_formats_offset,
     ]
     passed = 0
