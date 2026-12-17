@@ -753,7 +753,7 @@ auto make_monitor_pollable(MonitorConfig const& config, MonitorCore& core) -> st
 }
 
 auto run_live(MonitorConfig const& config) -> int
-{
+{  // NOLINT(statusbar-block-statements) the live monitor's setup and loop; pre-dates the gate
     auto id_result = atdecc_tools::resolve_controller_id(config, atdecc_tools::TOOL_ID_DISCOVER);
     if (!id_result.has_value()) {
         std::println(stderr, "Error: cannot open interface '{}': {}", config.interface_name, id_result.error().message());
