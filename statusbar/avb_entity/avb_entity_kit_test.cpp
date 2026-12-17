@@ -17,6 +17,7 @@
 #include "statusbar/avb_entity/avb_entity_choices_test_support.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
+#include "statusbar/avb_entity/avb_entity_shaper.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
@@ -64,6 +65,7 @@
 
 using namespace statusbar;
 using namespace statusbar::avb_entity;
+    bool const am824 = false,
 using statusbar::ieee::Eui48;
 using statusbar::ieee::Eui64;
 using statusbar::nanoavb::DomainInfo;
@@ -783,6 +785,64 @@ struct SentFrame
         return std::span<uint8_t const>{frame}.subspan(atdecc::AemDu::LENGTH);
     }
 };
+
+        std::vector<uint8_t> model = make_blob(1, 1),
+        bool const gate = true)
+        : MilanKit{milan, entity_low, gate, std::move(model)}
+        bool const am824 = false,
+#if defined(__linux__)
+namespace {
+
+/// A TcControl that accepts every request (the shaper's qdisc requests are ShaperQdiscs' tests').
+class AcceptingTc final : public net::tc::TcControl
+{
+  public:
+    auto replace_mqprio(int, net::tc::MqprioQdisc const&) -> Status override { return success(); }
+    auto replace_cbs(int, net::tc::CbsQdisc const&) -> Status override { return success(); }
+    auto replace_etf(int, net::tc::EtfQdisc const&) -> Status override { return success(); }
+    auto replace_kind(int, uint32_t, std::string_view) -> Status override { return success(); }
+    auto remove(int, uint32_t, uint32_t) -> Status override { return success(); }
+    auto get(int, uint32_t) -> StatusValue<net::tc::QdiscInfo> override
+    {
+        return failure(std::make_error_code(std::errc::no_such_file_or_directory));
+    }
+    [[nodiscard]] auto last_message() const noexcept -> std::string const& override { return message_; }
+
+  private:
+    std::string message_{};
+};
+
+}  // namespace
+
+// With the gate off every output is admitted; a stopped one may change format (Milan v1.2
+// Section 5.4.2.7), and the shaper's class A follows the new TSpec at its next tick.
+TEST(avb_entity_kit_formats, the_shaper_follows_an_admitted_streams_format)
+{
+    RateKit m{{}, 0x72, false, false, false, /*gate=*/false};
+    EXPECT_TRUE(m.start_ready());
+    AcceptingTc tc{};
+    EntityShaper shaper{ShaperConfig{.interface_name = "kit-shaper0"}, m.kit, tc};
+    EXPECT_TRUE(shaper.install(ShaperPort{.ifindex = 3, .driver = "igb", .tx_queues = 4, .mtu = 1500}).has_value());
+    auto const before = shaper.class_a().idleslope_kbps;
+    EXPECT_FALSE(shaper.class_a().placeholder);
+
+    m.kit.talker().set_stream_stopped(0, true);
+    EXPECT_EQ(
+        m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, 8))),
+        atdecc::AEM_STATUS_SUCCESS);
+    shaper.tick(MilanKit::steady_ns());
+    EXPECT_TRUE(shaper.class_a().idleslope_kbps > before);
+    shaper.shutdown();
+}
+#endif
+
+    [[nodiscard]] auto last_message() const noexcept -> std::string const& override { return message_; }
+
+  private:
+    std::string message_{};
+};
+
+}  // namespace
 
 
 //
