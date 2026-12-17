@@ -483,6 +483,16 @@ struct AvbEntityAudioIOConfig
     /// media clock owns this lead; see ptpclient::MediaClockGenerator.)
     uint64_t presentation_offset_ns{0};
 
+    /// The kit's own engines are the entity's data plane: SET_STREAM_FORMAT and SET_SAMPLING_RATE re-shape them,
+    /// a streaming output's new offset is refused, dynamic ports start at their identity (docs/AVB_ENTITY_KIT.md).
+    /// Off (the default): the UnitRateFn and the listener carry those changes, and dynamic ports start unmapped.
+    bool kit_data_plane{false};
+
+    /// With kit_data_plane, a dynamic STREAM_PORT_OUTPUT's mappings are a controller's (Milan v1.3 Section 5.3.9.1):
+    /// seeded with the identity, saved and restored, never redrawn at a format or rate change; the entity must set
+    /// AudioMappingsChangedFn to put each ADD and REMOVE in force. Off (the default): the kit redraws its identity.
+    bool controller_output_mappings{false};
+
     /// The entity's own share of the AccumulatedLatency its stream outputs declare (IEEE
     /// 802.1Q-2022 35.2.2.8.6 c): the worst-case time from handing a frame over for sending
     /// to the frame standing in the port's output queue. The frames queued ahead, one frame
