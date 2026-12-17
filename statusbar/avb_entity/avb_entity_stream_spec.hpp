@@ -28,6 +28,8 @@
 
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avtp/avtp_aaf.hpp"
+#include "statusbar/avtp/avtp_am824.hpp"
+#include "statusbar/avtp/avtp_am824_v1.hpp"
 #include "statusbar/avtp/avtp_stream_common.hpp"
 #include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/avtp/avtp_types.hpp"
@@ -53,7 +55,7 @@ enum class StreamKind : uint8_t
     am824,  ///< IEC 61883-6 AM824 (MBLA audio)
     aaf,    ///< AVTP Audio Format
     crf,    ///< Clock Reference Format (media clock, no audio payload)
-    other,  ///< unrecognized subtype / non-AM824 61883 format
+    other,  ///< unrecognized subtype, or a 61883 format the kit does not carry (am824_format_supported)
 };
 
 [[nodiscard]] constexpr auto stream_kind_name(StreamKind kind) noexcept -> std::string_view
@@ -69,6 +71,19 @@ enum class StreamKind : uint8_t
         default:
             return "other";
     }
+}
+
+/// Whether @p kind carries audio (AAF or AM824): an audio stream may change between the two.
+[[nodiscard]] constexpr auto is_audio_kind(StreamKind const kind) noexcept -> bool
+{
+    return kind == StreamKind::aaf || kind == StreamKind::am824;
+}
+
+/// Whether a stream of kind @p from may adopt a format of kind @p to: its own kind, or AAF and AM824
+/// either way. CRF never changes kind.
+[[nodiscard]] constexpr auto kind_change_allowed(StreamKind const from, StreamKind const to) noexcept -> bool
+{
+    return from == to || (is_audio_kind(from) && is_audio_kind(to));
 }
 
 /// Structured decode of one 8-byte IEEE 1722 stream-format word (the field
@@ -92,6 +107,27 @@ struct StreamFormatFields
     uint32_t crf_base_frequency_hz{0};
 };
 
+/// An Ethernet frame's largest payload, its MAC client data (IEEE 802.3-2022 Clause 3.2.7).
+inline constexpr size_t ETHERNET_PAYLOAD_MAX = 1500;
+
+/// Whether an AM824 frame of @p channels at @p rate_hz fits the MTU: a class A packet's samples
+/// and one more, as the talker may send (srp_max_frame_size).
+[[nodiscard]] constexpr auto am824_frame_fits(uint32_t const channels, uint32_t const rate_hz) noexcept -> bool
+{
+    auto const samples = static_cast<uint8_t>((rate_hz / 8000U) + 1U);
+    return avtp::am824_packet_size(static_cast<uint8_t>(channels), samples) <= ETHERNET_PAYLOAD_MAX;
+}
+
+/// Whether the kit carries @p format (IEEE 1722-2016 Annex I): IEC 61883-6 AM824 data, non-blocking,
+/// MBLA only (DBS = MBLA count, no IEC 60958/MIDI/SMPTE), 32-192 kHz, 1 to Am824Pdu::MAX_CHANNELS in the MTU.
+[[nodiscard]] constexpr auto am824_format_supported(avtp::Am824StreamFormat const& format) noexcept -> bool
+{
+    return format.is_61883_6() && format.evt() == 0 && avtp::am824_sfc_to_hz(format.sfc()) != 0 && format.non_blocking() &&
+        !format.blocking() && format.label_iec_60958_cnt.get() == 0 && format.label_midi_cnt() == 0 &&
+        format.label_smpte_cnt() == 0 && format.label_mbla_cnt.get() == format.dbs.get() && format.dbs.get() >= 1 &&
+        format.dbs.get() <= avtp::Am824Pdu::MAX_CHANNELS && am824_frame_fits(format.dbs.get(), avtp::am824_sfc_to_hz(format.sfc()));
+}
+
 [[nodiscard]] constexpr auto decode_stream_format(uint64_t fmt) noexcept -> StreamFormatFields
 {
     StreamFormatFields f{};
@@ -107,16 +143,14 @@ struct StreamFormatFields
             f.aaf_samples_per_frame = aaf.samples_per_frame();
             break;
         }
-        case avtp::AvtpSubtype::iec_61883_iidc: {
-            // Byte 1 must indicate IEC 61883-6 AM824 (sf=1, fmt=0x10); other
-            // 61883 formats (e.g. 61883-4 MPEG-TS) decode as `other` rather
-            // than being mislabeled (same gate as decode_am824_stream_format).
-            if ((b[1] & 0xFEU) != 0xA0U) {
+        case avtp::AvtpSubtype::iec_61883_iidc: {  // NOLINT(statusbar-block-statements) one AM824 header field per statement
+            auto const am824 = avtp::Am824StreamFormat::from_u64(fmt);
+            if (!am824_format_supported(am824)) {
                 break;
             }
             f.kind = StreamKind::am824;
-            f.sample_rate_hz = avtp::am824_sfc_to_hz(b[2]);
-            f.channels = b[3];
+            f.sample_rate_hz = avtp::am824_sfc_to_hz(am824.sfc());
+            f.channels = am824.dbs.get();
             f.bit_depth = 24;
             break;
         }
@@ -340,6 +374,9 @@ static_assert(symbol_code("identify") == 0x12619917U);
 using StreamRenderFn =
     sg14::inplace_function<void(std::span<float> audio, uint32_t frames, uint64_t first_index, uint64_t pts_ns), 64>;
 
+/// Per-stream raw TX render: fill @p payload with exactly @p frames frames in the stream's wire layout
+/// (AAF samples, or AM824 quadlets) for the packet at sample index @p first_index, time @p pts_ns.
+/// Return false to send nothing. Same thread as StreamRenderFn.
 using StreamRawRenderFn =
     sg14::inplace_function<bool(std::span<uint8_t> payload, uint32_t frames, uint64_t first_index, uint64_t pts_ns), 64>;
 
