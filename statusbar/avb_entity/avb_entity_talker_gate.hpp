@@ -25,12 +25,15 @@
 /// from that stamp (admitted, should_transmit), so the media thread and the
 /// reactor agree on when a grace runs out. The gate reads no clock: every
 /// instant is told it, by the caller or by the loop that drives the reactor
+/// (tell_time). Finds a stream by its StreamID through the lookup given at
+/// construction (the kit's: the components' ACMP talker).
 
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/itc/itc_published.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/sg14/inplace_function.h"
 
 #include <array>
 #include <atomic>
@@ -43,14 +46,14 @@ namespace statusbar::avb_entity {
 
 struct TalkerGate
 {
-    TalkerGate(bool gate_enabled, nanoavb::NanoAvbComponents const& components) noexcept
-        : gate_enabled_{gate_enabled}
-        , components_{components}
-    {
-        for (auto& started : stream_started_) {
-            started.store(true, std::memory_order_relaxed);
-        }
-    }
+    /// The talker stream index (below STREAM_COUNT) a StreamID is declared on, or nullopt.
+    using StreamIndexFn = sg14::inplace_function<std::optional<uint16_t>(nanoavb::StreamId const&), 32>;
+
+    /// A gate whose note_listener_ready() finds streams by @p stream_index (reactor thread); with
+    /// @p gate_enabled false every stream is admitted.
+    TalkerGate(bool gate_enabled, StreamIndexFn stream_index) noexcept;
+    /// The kit's gate: the streams of @p components' ACMP talker, which must outlive it.
+    TalkerGate(bool gate_enabled, nanoavb::NanoAvbComponents const& components) noexcept;
 
     /// Install the reactor-thread logger for gate-transition status lines.
     void set_logger(logging::Logger const log) noexcept { logger_ = log; }
@@ -105,6 +108,9 @@ struct TalkerGate
     /// Reactor thread: our Talker declarations were withdrawn. Every stream closes at once (no
     /// grace) and forgets its listener state until note_listener_ready re-learns it.
     void notify_talker_withdrawn() noexcept;
+    /// Reactor thread: stream @p idx's Talker Advertise alone was withdrawn (a Milan talker's
+    /// declaration window closed, or MAAP lost its address): that stream closes at once, as above.
+    void notify_talker_withdrawn(uint16_t idx) noexcept;
     /// Reactor thread: talker stream @p idx's Talker Advertise is held back (a
     /// changed value waiting out the one it replaces, IEEE 802.1Q 35.2.2.8) or
     /// no longer. A held stream is not admitted, with the gate disabled too:
@@ -155,6 +161,9 @@ struct TalkerGate
     /// set_needs_acmp_connection(false)), is Started, and its MSRP Listener Ready is
     /// registered or was withdrawn less than the grace before @p now.
     [[nodiscard]] auto admitted(uint16_t idx, RawTimePoint now) const noexcept -> bool;
+    /// Whether stream @p idx's MSRP Listener Ready is registered at @p now or was withdrawn less
+    /// than the grace before it, regardless of gate_enabled, Started and ACMP (Milan v1.3 5.3.7.3).
+    [[nodiscard]] auto listener_admitted(uint16_t idx, RawTimePoint now) const noexcept -> bool;
 
     /// When talker stream @p idx's grace runs out: its Listener Ready's withdrawal
     /// stamp plus the grace (the withdrawal itself with no grace), whether or not the
@@ -170,10 +179,13 @@ struct TalkerGate
     }
 
     // --- References / values (bound at construction) ---------------------------
-    bool gate_enabled_;                             ///< config.gate_talker_on_listener, destructured at the call site
-    std::optional<logging::Logger> logger_{};       ///< reactor-thread gate-transition logging
-    RawTimePoint told_now_{};                       ///< see tell_time; reactor thread
-    bool untold_logged_{false};                     ///< the one log line of an untold note_listener_ready
+    bool gate_enabled_;                        ///< config.gate_talker_on_listener, destructured at the call site
+    bool needs_acmp_connection_{true};         ///< see set_needs_acmp_connection
+    std::chrono::nanoseconds grace_{GRACE};    ///< see set_listener_grace
+    StreamIndexFn stream_index_;               ///< maps stream_id -> talker stream index
+    std::optional<logging::Logger> logger_{};  ///< reactor-thread gate-transition logging
+    RawTimePoint told_now_{};                  ///< see tell_time; reactor thread
+    bool untold_logged_{false};                ///< the one log line of an untold note_listener_ready
 
     // --- Owned gate state (cross-thread) ---------------------------------------
     /// "A listener permits transmit" (MSRP Listener Ready), per stream. Written by

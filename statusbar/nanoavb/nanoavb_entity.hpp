@@ -512,6 +512,11 @@ class AemCommandHandler
         callbacks_.set_presentation_offset = std::move(set);
     }
 
+    /// Observe changes to the persistent settings (SettingsChangedFn).
+    void set_on_settings_changed(SettingsChangedFn fn) { callbacks_.on_settings_changed = std::move(fn); }
+    /// Observe changes to the kept MVU settings (MvuSettingsChangedFn).
+    void set_on_mvu_settings_changed(MvuSettingsChangedFn fn) { callbacks_.on_mvu_settings_changed = std::move(fn); }
+
     // ---- Dynamic audio mappings (IEEE 1722.1-2021 Clauses 7.4.44-7.4.46) --------
     // A STREAM_PORT without AUDIO_MAP descriptors has dynamic mappings, kept in the store the
     // entity hands the handler. A configuration switch forgets them.
@@ -529,6 +534,11 @@ class AemCommandHandler
     /// handler alone changes it. Without one (the default) GET_AUDIO_MAP, ADD_AUDIO_MAPPINGS and
     /// REMOVE_AUDIO_MAPPINGS answer NOT_IMPLEMENTED. @p maps must outlive the handler, or be withdrawn.
     void set_dynamic_audio_maps(DynamicAudioMaps* maps) noexcept { audio_maps_ = maps; }
+    /// Off (the default), a STREAM_PORT_OUTPUT's dynamic mappings hold its streams at the unit's rate as
+    /// an input port's do (Milan v1.3 Section 5.4.2.27). On, an output port's mappings are the entity's
+    /// to keep or drop at another rate: only their channels are checked or refuse a SET_STREAM_FORMAT or
+    /// SET_SAMPLING_RATE.
+    void set_output_mappings_follow_streams(bool const follow) noexcept { output_mappings_follow_streams_ = follow; }
     /// Install the data plane's hook for the dynamic mappings (AudioMappingsChangedFn).
     void set_on_audio_mappings_changed(AudioMappingsChangedFn fn) { callbacks_.on_audio_mappings_changed = std::move(fn); }
     /// The store of the dynamic mappings in force, nullptr without one.
@@ -556,6 +566,10 @@ class AemCommandHandler
     /// a data plane it has set itself. The AEM status; nothing changes unless SUCCESS.
     [[nodiscard]] auto seed_audio_mappings(uint16_t port_type, uint16_t port_index, std::span<DynamicAudioMapping const> mappings)
         -> uint8_t;
+    /// As seed_audio_mappings(), for mappings the data plane has already put in force: what changed is
+    /// told to every registered controller as REMOVE and ADD_AUDIO_MAPPINGS. Reactor thread.
+    [[nodiscard]] auto follow_local_audio_mappings(
+        uint16_t port_type, uint16_t port_index, std::span<DynamicAudioMapping const> mappings) -> uint8_t;
     /// The entity's own REMOVE of @p remove (a mapping not held ignored), then ADD of @p add, on
     /// dynamic port (@p port_type, @p port_index), all or nothing, checked and put in force through the
     /// hook as a controller's would be; a change is notified to every registered controller as REMOVE
@@ -1167,10 +1181,16 @@ class AemCommandHandler
     [[nodiscard]] auto store_stream_info(AemStreamInfoPayload const& resp, std::span<uint8_t> out_buffer) const
         -> AemCommandResponse;
 
+    /// SET_STREAM_INFO per Milan v1.2 Section 5.4.2.9: only MSRP_ACC_LAT_VALID on a STREAM_OUTPUT
+    /// (the presentation time offset); anything else NOT_SUPPORTED. Answered in stream_info_length()
+    /// octets; at 84 (milan13) MSRP_ACC_LAT_VALID is BAD_ARGUMENTS (Milan v1.3 Section 5.4.2.9).
+    [[nodiscard]] auto handle_set_stream_info(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
+        -> AemCommandResponse;
     /// SET_STREAM_INFO's answer @p r: a failure answers the values in force (Clause 7.4.15.1), or
     /// @p r itself when they cannot be read; SUCCESS and IN_PROGRESS (a deferred SET) pass as they are.
     [[nodiscard]] auto stream_info_set_answer(
         AemCommandResponse r, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse;
+
     /// Handle GET_AVB_INFO (7.4.40) through the get_avb_info callback: the
     /// AemAvbInfoPayload followed by the MSRP mappings.
     [[nodiscard]] auto handle_get_avb_info(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
