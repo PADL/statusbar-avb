@@ -545,4 +545,5 @@ TEST(avb_entity_host_stream_info, stopped_talker_reports_streaming_wait)
     EXPECT_EQ(stream_output_frames_tx_bit, 7U);
 }
 
+    EXPECT_EQ(named_grandmaster(host), uint64_t{0});  // the stack has named none yet
 TEST_MAIN(statusbar_avb_entity, avb_entity_host_test)
