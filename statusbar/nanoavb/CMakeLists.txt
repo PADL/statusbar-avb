@@ -62,6 +62,7 @@ statusbar_add_module(
   nanoavb_srp_test.cpp
   nanoavb_controller_test.cpp
   nanoavb_integration_test.cpp
+  nanoavb_local_port_test.cpp
   FUNCTIONAL_TESTS
   nanoavb_components_functional_test.cpp)
 
