@@ -244,6 +244,18 @@ auto append_descriptor_tables(std::string& out, PersistentState const& state) ->
     return true;
 }
 
+[[nodiscard]] auto load_sampling_rate(Table const& t, PersistentState& state) -> bool
+{
+    auto const unit = u16_at(t, "audio_unit");
+    auto const rate = u32_at(t, "rate");
+    if (!unit || !rate) {
+        return false;
+    }
+    state.sampling_rates.push_back({.audio_unit = *unit, .rate = *rate});
+    return true;
+}
+
+[[nodiscard]] auto load_clock_source(Table const& t, PersistentState& state) -> bool
 {
     auto const domain = u16_at(t, "clock_domain");
     auto const source = u16_at(t, "clock_source");
