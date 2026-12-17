@@ -1198,7 +1198,7 @@ class DescriptorStorageHandler : public AemEntityHandler
     /// Apply a SET_CLOCK_SOURCE value (clock_source_index doublet) to the
     /// CLOCK_DOMAIN at @p ref.
     [[nodiscard]] auto set_clock_source(DescriptorRef ref, std::span<uint8_t const> value) -> uint8_t
-    {
+    {  // NOLINT(statusbar-block-statements) the SET's checks and its write, in order
         if (value.size() < 2) {
             return atdecc::AEM_STATUS_BAD_ARGUMENTS;
         }
