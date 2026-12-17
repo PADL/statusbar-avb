@@ -119,7 +119,7 @@ AvbEntityAm824IO::AvbEntityAm824IO(
     , biquads_(channels, dsp::BiQuad<float>{}, mem_resource_)
     , audio_buffer_(SAMPLES_PER_PACKET * channels, 0.0f, mem_resource_)
     , oscillators_(channels, dsp::Oscillator<float>{}, mem_resource_)
-{
+{  // NOLINT(statusbar-block-statements) the entity's wiring, in order; pre-dates the gate
     // Configure the per-channel sine source: identical frequency, but a distinct
     // initial phase per channel so no two channels carry the same signal.
     double const sr_recip = 1.0 / static_cast<double>(SAMPLE_RATE);
@@ -144,7 +144,7 @@ AvbEntityAm824IO::AvbEntityAm824IO(
     span_copy(stream_id.span().first(6), config_.entity_id.span().first(6));
     // Taken: the host above was made with one talker stream, and a stream
     // index with no slot is all configure_stream() refuses.
-    (void)host_.components().acmp_talker.configure_stream(0, stream_id, config_.talker_dest_mac);
+    (void)host_.components().acmp_talker.configure_stream(0, stream_id, config_.talker_dest_mac, config_.vlan_id);
 
     // The MSRP SR-class domain; the VID itself is registered at start().
     host_.components().msrp_handler.set_domain(DomainInfo{
