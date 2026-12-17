@@ -329,6 +329,11 @@ credits are in octets on the wire. The link speed comes from
 `/sys/class/net/<if>/speed`, re-read once a second. When the kernel has no
 speed (EINVAL or -1: link down, or a NIC that never reports one) the last
 known speed is kept, so a flap does not churn the shaper; before any is known,
+1 Gbit/s is assumed. That is the only speed assumed: idleSlope is the streams'
+bandwidth at any speed, and sendSlope and the credits follow the speed read.
+igb and igc compute their own credits from idleSlope; ice offloads no cbs, and
+the software cbs reads the port rate itself; the others matter to drivers that
+use them.
 
 Example (one admitted 8-channel 48 kHz INT_32 AAF talker, 6 frames a packet,
 1 Gbit/s, MTU 1500, as captured on an i210 below): MaxFrameSize 24 + 6 x 8 x 4
@@ -423,6 +428,23 @@ ceil(-415.008) = -415.
 
 The shaper sizes class A by the kit's admitted set
 (`AvbEntityKit::admitted_talker_streams()`, reported through
+`set_on_admission_changed`): a Started talker stream for which an MSRP
+Listener Ready or Listener Ready Failed is registered, or was within the
+transmit gate's grace window (`TalkerGate::admitted`; 5 s for a classic entity,
+none for a Milan one, whose registrar holds a LeaveAll for LeaveTime). That is the
+Milan 1.2 5.3.7.3 streaming condition; Listener Asking Failed does not
+admit, and ACMP connections play no part (a Milan listener binds with
+PROBE_TX and makes none). The grace window runs from the last moment the
+declaration was known registered, so the LeaveAll re-registration blip
+never withdraws bandwidth from a stream still on the wire, and a listener that
+really leaves gives its bandwidth back when the grace runs out. The kit re-evaluates the
+set on every MSRP listener event and on every `EntityUpkeep` tick, which is
+what notices a grace expiry. The transmit gate is the same predicate (the
+kit's MAAP and STOP_STREAMING checks only narrow it), and the reactor
+evaluates it later than the media thread does, so the admitted set never
+drops a stream before it stops transmitting. Withdrawing our Talker
+Advertise closes every stream at once. With
+`gate_talker_on_listener = false` every talker stream is admitted. Every kit talker stream is class A today (the kit
 declares only the class A SR domain); class B is laid out but stays empty.
 
 ## Verifying on a target
