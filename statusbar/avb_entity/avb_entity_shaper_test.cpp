@@ -272,10 +272,16 @@ TEST(shaper_cbs, class_b_sees_class_a_as_interference)
     EXPECT_TRUE(class_b_cbs({}, a, 1'000'000, 1500).empty());
 }
 
+TEST(shaper_cbs, class_a_at_the_kits_stream_bound)
+{
+    auto aaf = aaf_8ch_48k_int24();
+    aaf.format.channels = 32;
     auto const a = class_a_cbs(streams, 1'000'000, 1500);
     EXPECT_EQ(a.idleslope_kbps, int32_t{680960});
     EXPECT_EQ(a.sendslope_kbps, int32_t{-319040});
     EXPECT_EQ(a.hicredit, int32_t{1051});
+}
+
 // The placeholder at half the 75% SR budget, 1 Gbit/s, MTU 1500 (wire frame 1542): idleSlope
 // 375000, sendSlope -625000, hiCredit 579 (L-10), loCredit -963 (L-12).
 TEST(shaper_cbs, placeholders)
@@ -316,12 +322,16 @@ TEST(shaper_cbs, placeholders)
     EXPECT_EQ(some.class_a.idleslope_kbps + some.class_b.idleslope_kbps, int32_t{750'000});
     // At the kit's INT_32 bound class A alone exceeds the budget: class B's
     // placeholder falls to its 1% floor.
+    auto aaf = aaf_8ch_48k_int24();
+    aaf.format.channels = 32;
     EXPECT_EQ(cbs_targets(wide, {}, 1'000'000, 1500).class_b.idleslope_kbps, int32_t{10'000});
 }
 
 // One admitted 8-channel 48 kHz INT_32 AAF talker (the CRF gated, no listener), 1 Gbit/s,
 // MTU 1500: the cbs an i210 was programmed with (docs/SHAPER.md, "Verifying on a target").
 TEST(shaper_cbs, one_int32_talker_as_captured_on_an_i210)
+{
+    auto aaf = aaf_8ch_48k_int24();
     EXPECT_EQ(streams[0].max_frame_size, uint16_t{217});
     auto const targets = cbs_targets(streams, {}, 1'000'000, 1500);
     EXPECT_EQ(targets.class_a.idleslope_kbps, int32_t{16576});
