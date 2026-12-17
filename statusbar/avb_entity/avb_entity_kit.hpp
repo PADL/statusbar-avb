@@ -1442,6 +1442,10 @@ class AvbEntityKit
     [[nodiscard]] auto input_locked(std::optional<uint16_t> input) const -> bool;
     /// After a kind change, leave each input's pre-joined group that changed and join the new one.
     void rejoin_static_rx_groups();
+    /// An input's pre-joined group @p held left and @p group joined in its place (zero: none).
+    void swap_static_rx_group(ieee::Eui48& held, ieee::Eui48 const& group);
+    /// The stream kind of talker stream @p index ("other" when not in the table).
+    [[nodiscard]] auto talker_kind_of(uint16_t index) const noexcept -> StreamKind;
 
     //
     // Construction phases
@@ -1728,6 +1732,7 @@ class AvbEntityKit
     void drop_listener_connections(TimePoint now);
     /// Clear classic input @p index's connection (its goal kept) with on_talker_departed(), the
     /// classic listener's local teardown; a Milan sink keeps its binding (its restart re-settles it).
+    void drop_listener_connection(uint16_t index, TimePoint now);
 
     //
     // A kit data plane's settings - Milan v1.3 Sections 5.3.5.1, 5.3.7.1, 5.3.8.1, 5.3.11.1
