@@ -222,6 +222,8 @@ class AvbEntityAudioIO
     auto on_timeout(uint16_t const i, TimePoint const time) -> void { kit_.on_timeout(i, time); }
     [[nodiscard]] auto state_string(uint16_t const i) const -> std::string_view { return kit_.host().state_string(i); }
     [[nodiscard]] auto net_handlers(uint16_t const i) -> nanoavb::NanoAvbNetHandlers* { return kit_.host().net_handlers(i); }
+    /// Where AVB interface @p i's gPTP state comes from (AvbEntityHost::gptp_source).
+    [[nodiscard]] auto gptp_source(uint16_t const i) const -> nanoavb::GptpStateSource const* { return kit_.host().gptp_source(i); }
     /// Interface @p i's gPTP time less interface 0's, for the timestamps of the streams on it (AvbEntityKit).
     void set_interface_time_offset(uint16_t const i, int64_t const offset_ns) noexcept
     {
@@ -231,7 +233,7 @@ class AvbEntityAudioIO
     void set_interface_usable(uint16_t const i, bool const usable) noexcept { kit_.set_interface_usable(i, usable); }
     /// The TX kick told the time, @p now, the kicking timer's wake: the held stream frames due by then go
     /// (AvbEntityKit::kick_stream_tx). kick_stream_tx() with no time sends every one held.
-    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }
+    [[nodiscard]] auto kick_stream_tx(TalkerStreams::RawTimePoint const now) -> Status { return kit_.kick_stream_tx(now); }
 
     /// Process one audio packet period (called from PTP timer at 8000 Hz):
     /// generate audio once, then transmit both an AM824 and an AAF packet.

@@ -47,6 +47,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -181,7 +182,7 @@ class AtdeccNetHandler : public net::Pollable
     static constexpr int PROTOCOL_TICK_PERIOD_MS = 10;
     /// Periodic-status interval, wall clock. (Was a tick-count modulus that
     /// assumed a 10 ms tick — reactors tick ~1 kHz, which made this line spam
-    /// journald ~10x/second.)
+    /// journald ~10x/second.) The line is pure telemetry, logged at Debug.
     static constexpr int64_t STATUS_INTERVAL_NS = 1'000'000'000;
 
     /// @param interface_name The network interface name
@@ -204,6 +205,12 @@ class AtdeccNetHandler : public net::Pollable
         // error that says why, for open_status(). NanoAvbNetHandlers::add_to_reactor()
         // reads that: a handler that did not open stays off the reactor and is warned of.
         opened_ = context_.open(interface_name, ETHERTYPE_AVTP, &atdecc::ATDECC_MULTICAST_MAC);
+        // ADP, AECP and ACMP only (dispatch_frame): not woken by every AVB
+        // stream frame on the segment.
+        static constexpr std::array<uint8_t, 3> atdecc_subtypes{
+            avtp::AvtpSubtype::adp, avtp::AvtpSubtype::aecp, avtp::AvtpSubtype::acmp};
+        // A filter the kernel refuses costs wake-ups only: dispatch_frame() reads these alone.
+        (void)context_.set_subtype_filter(atdecc_subtypes);
     }
 
     /// Whether the handler can send and receive: success, or the error its socket's open gave
@@ -381,6 +388,107 @@ class AtdeccNetHandler : public net::Pollable
 };
 
 //
+// gPTP state source - IEEE 1722.1-2021 Clauses 7.4.40, 7.4.41
+//
+
+/// A PTP Instance's own gPTP params as AVB_INTERFACE reports them (IEEE 1722.1-2021 Clause 7.2.8): its defaultDS
+/// priorities and clockQuality (IEEE 802.1AS-2020 Clause 14.2), and its port's message intervals as log2 seconds.
+struct PtpInstanceParams
+{
+    uint8_t priority1{0};
+    uint8_t clock_class{0};
+    uint16_t offset_scaled_log_variance{0};
+    uint8_t clock_accuracy{0};
+    uint8_t priority2{0};
+    int8_t log_sync_interval{0};
+    int8_t log_announce_interval{0};
+    int8_t log_pdelay_interval{0};
+
+    [[nodiscard]] auto operator==(PtpInstanceParams const&) const noexcept -> bool = default;
+};
+
+/// The gPTP state an AVB interface reports (GET_AVB_INFO, GET_AS_PATH, ADP) and locks on.
+struct GptpState
+{
+    gptp::ClockIdentity grandmaster{};  ///< the grandmaster in force; unset: none, and the interface is not locked
+    bool own_grandmaster{false};        ///< the grandmaster is this system's own gPTP instance
+    uint8_t domain_number{0};           ///< the gPTP domain the grandmaster serves
+    /// Grandmaster first (IEEE 802.1AS-2020 Clause 10.3.9.23). A supplied path is complete, as the stack gives it
+    /// (ptp4l's PATH_TRACE_LIST ends with its own clock), and the kit appends nothing; only the Announce tap's gets
+    /// this interface's clock appended for GET_AS_PATH.
+    AsPath path_trace{};
+    /// This system's PTP Instance, thisClock (IEEE 802.1AS-2020 Clause 10.2.4.22): one clockIdentity for all of its
+    /// ports, reported as AVB_INTERFACE's clock_identity. Unset: the interface's own stands for it.
+    gptp::ClockIdentity clock_identity{};
+    /// That PTP Instance's port on this interface's link, its portIdentity.portNumber (IEEE 1588-2019 Clause 7.5.2.3),
+    /// reported as AVB_INTERFACE's port_number with clock_identity. 0: the interface's own stands.
+    uint16_t port_number{0};
+    /// That PTP Instance's params, reported in AVB_INTERFACE with domain_number. Unset: the descriptor's stand.
+    std::optional<PtpInstanceParams> instance_params{};
+
+    [[nodiscard]] auto operator==(GptpState const&) const -> bool = default;
+};
+
+/// Told after GptpStateSource::gptp_state() changed, with the instant and the state @p before the change.
+using GptpStateChangedFn = statusbar::sg14::inplace_function<void(int64_t now_ns, GptpState const& before), 64>;
+
+/// Where an AVB interface's gPTP state comes from: the Announces on the wire (GptpAnnounceHandler), or a gPTP
+/// stack of the host's (SuppliedGptpState, or an integrator's own). A source pushes each change to its observer
+/// on the reactor thread; nothing polls it.
+class GptpStateSource
+{
+  public:
+    GptpStateSource() = default;
+    GptpStateSource(GptpStateSource const&) = delete;
+    auto operator=(GptpStateSource const&) -> GptpStateSource& = delete;
+    GptpStateSource(GptpStateSource&&) = delete;
+    auto operator=(GptpStateSource&&) -> GptpStateSource& = delete;
+    virtual ~GptpStateSource() = default;
+
+    /// The state in force now.
+    [[nodiscard]] virtual auto gptp_state() const -> GptpState = 0;
+
+    /// gptp_state().grandmaster, without copying the state (path included): for readers on every cycle.
+    [[nodiscard]] virtual auto grandmaster() const noexcept -> gptp::ClockIdentity = 0;
+
+    /// Observe the changes of gptp_state(); replaces the observer before. Reactor thread.
+    void set_on_gptp_state_changed(GptpStateChangedFn fn) { on_gptp_state_changed_ = std::move(fn); }
+
+  protected:
+    /// Tell the observer, when gptp_state() now differs from @p before.
+    void notify_gptp_state_changed(int64_t const now_ns, GptpState const& before)
+    {
+        if (on_gptp_state_changed_ && gptp_state() != before) {
+            on_gptp_state_changed_(now_ns, before);
+        }
+    }
+
+  private:
+    GptpStateChangedFn on_gptp_state_changed_;
+};
+
+/// A gPTP state its owner supplies from a gPTP stack of the host's (ptp4l's management data sets, or a stack
+/// built into the system); it receives nothing itself. Its path_trace is complete: GET_AS_PATH reports it as given.
+class SuppliedGptpState final : public GptpStateSource
+{
+  public:
+    /// The stack's state at @p now_ns, the reactor cycle's instant; the observer is told when it differs from the
+    /// last. Reactor thread.
+    void supply(int64_t const now_ns, GptpState const& state)
+    {
+        auto const before = std::exchange(state_, state);
+        notify_gptp_state_changed(now_ns, before);
+    }
+
+    [[nodiscard]] auto gptp_state() const -> GptpState override { return state_; }
+
+    [[nodiscard]] auto grandmaster() const noexcept -> gptp::ClockIdentity override { return state_.grandmaster; }
+
+  private:
+    GptpState state_{};
+};
+
+//
 // gPTP Announce Handler
 //
 
@@ -448,9 +556,14 @@ struct FollowedGrandmaster
 /// grandmaster it follows is the one to report (IEEE 1722.1-2021 6.2.2.16:
 /// the primary PTP instance's). use_followed_grandmaster() makes it so: the
 /// host then tells the handler that grandmaster with follow_grandmaster().
-class GptpAnnounceHandler : public net::Pollable
+class GptpAnnounceHandler final
+    : public net::Pollable
+    , public GptpStateSource
 {
   public:
+    /// A handler on no interface: no socket, nothing received (NanoAvbNetHandlers::set_announce_tap).
+    GptpAnnounceHandler() = default;
+
     /// @param interface_name The network interface name
     /// @param callbacks Callback interface for grandmaster change notifications
     GptpAnnounceHandler(std::string_view interface_name, GptpAnnounceCallbacks callbacks = {})
@@ -493,6 +606,10 @@ class GptpAnnounceHandler : public net::Pollable
     /// grandmaster is lost. Call before the first Announce.
     void use_followed_grandmaster() noexcept { source_ = GrandmasterSource::followed; }
 
+    /// This system's own clock identity (thisClock, IEEE 802.1AS-2020 Clause 10.2.4.22): the raw socket also
+    /// receives the host gPTP instance's own Announces: between its grandmaster and another, the better is in force.
+    void set_own_clock_identity(gptp::ClockIdentity const& own) noexcept { own_clock_identity_ = own; }
+
     /// Where grandmaster_identity() comes from.
     [[nodiscard]] auto grandmaster_source() const noexcept -> GrandmasterSource { return source_; }
 
@@ -511,12 +628,19 @@ class GptpAnnounceHandler : public net::Pollable
     void follow_grandmaster(int64_t now_ns, FollowedGrandmaster const& followed);
 
     /// Handle one Announce received at @p now_ns, @p path_trace its PATH_TRACE
+    /// (parse_announce_path_trace): record it, then tell the callbacks what changed; this system's own naming its own
+    /// clock is ignored under a better grandmaster, and another's worse than that clock is too (set_own_clock_identity).
     /// on_ready() calls this for every Announce the socket delivers; a test can call it directly.
     void observe_announce(int64_t now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace = {});
 
     /// The last Announce's path trace (IEEE 802.1AS-2020 Clause 10.6.3.3), the grandmaster
     /// alone when it carried none; empty while no grandmaster is in force.
     [[nodiscard]] auto path_trace() const noexcept -> AsPath const& { return path_trace_; }
+
+    /// The grandmaster in force, own when it is set_own_clock_identity()'s, the path trace and the last Announce's domain.
+    [[nodiscard]] auto gptp_state() const -> GptpState override;
+
+    [[nodiscard]] auto grandmaster() const noexcept -> gptp::ClockIdentity override { return grandmaster_identity_; }
 
     /// How long after its last Announce a grandmaster is held: three times
     /// the interval that Announce's header named (logMessageInterval, clamped
@@ -549,6 +673,16 @@ class GptpAnnounceHandler : public net::Pollable
     [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
 
   private:
+    /// Whether @p announce names a worse grandmaster than the one in force (IEEE 802.1AS-2020 Clause 10.3.5) where one
+    /// of the two is this system's own clock: its own Announces naming it (Clause 10.3.11.2.1 (a)) do not flip.
+    [[nodiscard]] auto announce_outranked(gptp::AnnounceMessage const& announce) const noexcept -> bool;
+
+    /// observe_announce() before its observer is told: record @p announce, then follow what it names.
+    void record_announce(int64_t now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace);
+
+    /// follow_grandmaster() before its observer is told: @p followed's grandmaster in force, told to the callbacks.
+    void adopt_followed(int64_t now_ns, FollowedGrandmaster const& followed);
+
     /// Follow the grandmaster @p announce names, telling grandmaster_id_changed of a change.
     void observe_grandmaster(int64_t now_ns, gptp::AnnounceMessage const& announce);
 
@@ -572,6 +706,7 @@ class GptpAnnounceHandler : public net::Pollable
     GrandmasterChangedFn on_grandmaster_changed_;
     AsPath path_trace_{};
     gptp::ClockIdentity grandmaster_identity_{};
+    gptp::ClockIdentity own_clock_identity_{};  ///< unset: no Announce is known to be this system's own
     GrandmasterSource source_{GrandmasterSource::announces};
     int64_t last_announce_time_ns_{0};
     gptp::AnnounceMessage last_announce_{};
@@ -955,7 +1090,13 @@ class NanoAvbNetHandlers
     /// add_to_reactor(). Call before it. An empty path opens none.
     void set_local_port_config(AtdeccLocalPort::Config config) { local_port_config_ = std::move(config); }
 
-    /// Create handlers, transfer ownership to reactor, and store raw pointers.
+    /// Whether add_to_reactor() opens the gPTP Announce socket (the default). Without it gptp_handler() is a
+    /// handler on no interface, for a host whose gPTP stack supplies the state (GptpStateSource). Call before it.
+    void set_announce_tap(bool const open) noexcept { announce_tap_ = open; }
+    /// Whether add_to_reactor() opens the gPTP Announce socket (set_announce_tap).
+    [[nodiscard]] auto announce_tap() const noexcept -> bool { return announce_tap_; }
+
+    /// Create handlers, transfer ownership to reactor, and store raw pointers. The ATDECC handler
     /// joins the reactor when its raw socket or the local port opened: a local port alone still reaches it.
     /// @param reactor The message reactor to register handlers with
     void add_to_reactor(net::MessageReactor& reactor);
@@ -1029,6 +1170,7 @@ class NanoAvbNetHandlers
     Status msrp_open_{failure(std::make_error_code(std::errc::not_connected))};
     Status atdecc_open_{failure(std::make_error_code(std::errc::not_connected))};
     Status gptp_open_{failure(std::make_error_code(std::errc::not_connected))};
+    bool announce_tap_{true};
 };
 
 /// Helper to create a byte span from a packed struct.
@@ -1051,6 +1193,10 @@ template <typename T>
 /// @p avb_interface, its ADP and its AVB_INTERFACE descriptor.
 void report_grandmaster(
     NanoAvbComponents& components, gptp::ClockIdentity const& grandmaster_id, uint8_t domain, uint16_t avb_interface = 0);
+
+/// The grandmaster ADP names once no Announce names one: GET_AVB_INFO's for AVB_INTERFACE 0 (the
+/// entity's own clock while it is grandmaster), else none (no get_avb_info wired).
+[[nodiscard]] auto grandmaster_after_loss(NanoAvbComponents const& components) -> gptp::ClockIdentity;
 
 /// Wire up all callbacks between NanoAvbComponents and NanoAvbNetHandlers:
 /// the ADP, MVRP, MSRP and gPTP of the AVB interface @p handlers serve, and on

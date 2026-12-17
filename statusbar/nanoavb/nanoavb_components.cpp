@@ -27,6 +27,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <tuple>
 
 namespace statusbar::nanoavb {
 
@@ -104,6 +105,21 @@ auto announced_path(gptp::AnnounceMessage const& announce, AsPath const& path_tr
     return path;
 }
 
+/// The systemIdentity of the grandmaster @p announce names (IEEE 802.1AS-2020 Clause 10.3.2), in the order the
+/// BMCA compares it (Clause 10.3.5): the lesser is the better grandmaster.
+auto system_identity(gptp::AnnounceMessage const& announce) noexcept
+    -> std::tuple<uint8_t, uint8_t, uint8_t, uint16_t, uint8_t, uint64_t>
+{
+    auto const& quality = announce.grandmaster_clock_quality;
+    return {
+        announce.grandmaster_priority1.get(),
+        quality.clock_class.get(),
+        quality.clock_accuracy.get(),
+        quality.offset_scaled_log_variance.get(),
+        announce.grandmaster_priority2.get(),
+        announce.grandmaster_identity.get()};
+}
+
 /// @p announce's grandmaster fields from @p followed.
 void describe_grandmaster(gptp::AnnounceMessage& announce, FollowedGrandmaster const& followed) noexcept
 {
@@ -137,6 +153,39 @@ auto parse_announce_path_trace(std::span<uint8_t const> const announce) noexcept
 }
 
 void GptpAnnounceHandler::observe_announce(int64_t const now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace)
+{
+    if (announce_outranked(announce)) {
+        return;
+    }
+    auto const before = gptp_state();
+    record_announce(now_ns, announce, path_trace);
+    notify_gptp_state_changed(now_ns, before);
+}
+
+auto GptpAnnounceHandler::announce_outranked(gptp::AnnounceMessage const& announce) const noexcept -> bool
+{
+    // The host's own transmissions reach the tap too: between its grandmaster and another, the better is in force,
+    // as the host's instance selects it. An own Announce relaying another grandmaster is the host's choice, not a
+    // contender (a failover to a worse one). Two others: the latest, as before.
+    bool const own_sent = own_clock_identity_.is_set() &&
+        announce.header.source_port_identity.clock_identity == own_clock_identity_ &&
+        announce.grandmaster_identity == own_clock_identity_;
+    bool const own_in_force = own_clock_identity_.is_set() && grandmaster_identity_ == own_clock_identity_;
+    bool const contest = source_ == GrandmasterSource::announces && has_grandmaster() &&
+        announce.grandmaster_identity != grandmaster_identity_ && (own_sent || own_in_force);
+    return contest && system_identity(last_announce_) < system_identity(announce);
+}
+
+auto GptpAnnounceHandler::gptp_state() const -> GptpState
+{
+    return GptpState{
+        .grandmaster = grandmaster_identity_,
+        .own_grandmaster = own_clock_identity_.is_set() && grandmaster_identity_ == own_clock_identity_,
+        .domain_number = has_announce_ ? last_announce_.header.domain_number.get() : uint8_t{0},
+        .path_trace = path_trace_};
+}
+
+void GptpAnnounceHandler::record_announce(int64_t const now_ns, gptp::AnnounceMessage const& announce, AsPath const& path_trace)
 {
     // Record first: a callback that asks last_announce() must be told the
     // Announce that named the grandmaster it is being told about.
@@ -174,6 +223,13 @@ void GptpAnnounceHandler::follow_grandmaster(int64_t const now_ns, FollowedGrand
     if (source_ != GrandmasterSource::followed || followed.identity == grandmaster_identity_) {
         return;
     }
+    auto const before = gptp_state();
+    adopt_followed(now_ns, followed);
+    notify_gptp_state_changed(now_ns, before);
+}
+
+void GptpAnnounceHandler::adopt_followed(int64_t const now_ns, FollowedGrandmaster const& followed)
+{
     grandmaster_identity_ = followed.identity;
     if (!grandmaster_identity_.is_set()) {
         tell_grandmaster_lost(now_ns);
@@ -227,8 +283,10 @@ void GptpAnnounceHandler::tick(int64_t const now_ns)
     }
     // The Announces have stopped: nothing is in force to follow. The last
     // Announce stays readable for the domain it was sent in.
+    auto const before = gptp_state();
     grandmaster_identity_ = {};
     tell_grandmaster_lost(now_ns);
+    notify_gptp_state_changed(now_ns, before);
 }
 
 void GptpAnnounceHandler::set_path_trace(int64_t const now_ns, AsPath const& path)
@@ -1126,6 +1184,10 @@ void NanoAvbNetHandlers::add_to_reactor(net::MessageReactor& reactor)
     msrp_ptr_ = place_handler(
         reactor, std::make_unique<MsrpNetHandler>(interface_name_, components_->msrp(avb_interface_)), unopened_msrp_, msrp_open_);
     atdecc_ptr_ = place_atdecc_handler(reactor);
+    gptp_ptr_ = place_handler(
+        reactor,
+        announce_tap_ ? std::make_unique<GptpAnnounceHandler>(interface_name_) : std::make_unique<GptpAnnounceHandler>(),
+        unopened_gptp_,
         gptp_open_);
 }
 
@@ -1197,7 +1259,6 @@ void NanoAvbNetHandlers::print_status() const
         ok_or_fail(msrp_open_),
         ok_or_fail(atdecc_open_),
         announce_tap_ ? ok_or_fail(gptp_open_) : logging::static_str("off (supplied)"));
-        ok_or_fail(gptp_open_));
 }
 
 void NanoAvbNetHandlers::print_warnings(std::string_view interface_name) const
@@ -1341,7 +1402,6 @@ void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
             report_grandmaster(
                 components,
                 handlers.avb_interface() == 0 ? grandmaster_after_loss(components) : gptp::ClockIdentity{},
-                gptp::ClockIdentity{},
                 last != nullptr ? last->header.domain_number.get() : 0,
                 handlers.avb_interface());
         }});
@@ -1354,6 +1414,14 @@ void setup_gptp_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& han
 }
 
 }  // namespace
+
+auto grandmaster_after_loss(NanoAvbComponents const& components) -> gptp::ClockIdentity
+{
+    // ADP names what GET_AVB_INFO answers: the entity's own clock while it is grandmaster (Milan v1.3
+    // Section 4.2.6.2.1), else none.
+    auto const info = components.aem_handler.avb_info(0);
+    return info.has_value() ? gptp::ClockIdentity{info->gptp_grandmaster_id.to_uint64()} : gptp::ClockIdentity{};
+}
 
 void report_grandmaster(
     NanoAvbComponents& components, gptp::ClockIdentity const& grandmaster_id, uint8_t const domain, uint16_t const avb_interface)

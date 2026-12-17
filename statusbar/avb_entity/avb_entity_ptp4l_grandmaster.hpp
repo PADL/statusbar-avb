@@ -23,10 +23,26 @@ namespace statusbar::avb_entity {
 using Ptp4lLink = GptpLink;
 using Ptp4lInstance = GptpInstance;
 
-/// Whether @p state names a grandmaster in force: ptp4l follows another clock, or it is the
-/// grandmaster itself with a port in MASTER. Its own clock while no port is MASTER (listening,
-/// after a link change or at start) is none, as is everything while ptp4l is unreachable.
+/// Whether @p state names a grandmaster in force: ptp4l's clock follows another clock, or it is the grandmaster itself
+/// with a port in MASTER; none while ptp4l is unreachable. The grandmaster is clock-wide (parentDS): a followed port
+/// (PtpManagementConfig::port_interface) has it in any state but INITIALIZING, FAULTY or DISABLED, LISTENING included.
 [[nodiscard]] auto ptp4l_has_grandmaster(ptpclient::PtpManagementState const& state) noexcept -> bool;
+
+/// Whether ptp4l's @p state names a grandmaster an entity reports: another clock it follows, or its own while it
+/// is grandmaster (ptp4l_has_grandmaster) and may be one, priority1 and clockClass below 255 (IEEE 802.1AS-2020
+/// Clauses 8.6.2.1, 8.6.2.2; a clientOnly ptp4l keeps clockClass 255).
+[[nodiscard]] auto ptp4l_names_grandmaster(ptpclient::PtpManagementState const& state) noexcept -> bool;
+
+/// Whether ptp4l's @p state says what it has chosen: it answers, and has said every one of its ports' states
+/// (DEFAULT_DATA_SET's numberPorts). Not settled (unreachable, or a fetch whose PORT_DATA_SETs are still
+/// arriving one by one), a host keeps what it had.
+[[nodiscard]] auto ptp4l_report_settled(ptpclient::PtpManagementState const& state) noexcept -> bool;
+
+/// The gPTP state of ptp4l's @p state in @p domain, for a host's nanoavb::SuppliedGptpState: the grandmaster
+/// ptp4l_names_grandmaster() gives, none while a followed port is unnamed; a path from it to ptp4l's clock_identity
+/// (DEFAULT_DATA_SET's); the followed port's port_number once named; the instance's params once DEFAULT_DATA_SET and
+/// the followed port's intervals are known.
+[[nodiscard]] auto gptp_state_for_ptp4l(ptpclient::PtpManagementState const& state, uint8_t domain) -> nanoavb::GptpState;
 
 /// The grandmaster an entity reports for ptp4l's @p state in @p domain (IEEE 1722.1-2021 6.2.2.16:
 /// the primary PTP instance's): the PARENT_DATA_SET's grandmaster, priorities and quality, and
