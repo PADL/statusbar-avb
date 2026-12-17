@@ -158,9 +158,10 @@ class AvbEntityTones
     void set_interface_usable(uint16_t const i, bool const usable) noexcept { kit_.set_interface_usable(i, usable); }
 
     /// The TX kick told the time, @p now: the held stream frames due by then go (AvbEntityKit::kick_stream_tx).
-    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { kit_.kick_stream_tx(now); }
+    /// A refused kick is counted by the talker (TalkerStreams::port_refusals).
+    void kick_stream_tx(TalkerStreams::RawTimePoint const now) { (void)kit_.kick_stream_tx(now); }
     /// Every held stream frame sent (AvbEntityKit::kick_stream_tx).
-    void kick_stream_tx() { kit_.kick_stream_tx(); }
+    void kick_stream_tx() { (void)kit_.kick_stream_tx(); }
     /// The kicker timer did not start: the media tick kicks again.
     void kick_from_media_tick() { kit_.kick_from_media_tick(); }
     /// Drain the stream inputs, told the RX timer's wake on both clocks (AvbEntityKit::drain_stream_rx).
