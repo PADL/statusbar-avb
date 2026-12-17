@@ -2268,6 +2268,48 @@ TEST(avb_entity_kit_formats, a_format_change_re_advertises_one_output)
 }
 
 
+// --- Counters, GET_AS_PATH and GET_AVB_INFO ----------------------------------
+
+namespace {
+
+/// The unsolicited AEM responses for @p command among @p sent.
+auto unsolicited_count(std::vector<std::vector<uint8_t>> const& sent, uint16_t const command) -> int
+{
+    int n = 0;
+    for (auto const& bytes : sent) {
+        if (bytes.size() < nanoavb::AemDu::LENGTH) {
+            continue;
+        }
+        nanoavb::AemDu hdr{};
+        span_load(hdr, std::span<uint8_t const>{bytes}.first(nanoavb::AemDu::LENGTH));
+        if (hdr.is_response() && hdr.is_unsolicited() && hdr.command_code() == command) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+auto load_counters(std::vector<uint8_t> const& body) -> atdecc::aem::AemCountersPayload
+{
+    atdecc::aem::AemCountersPayload c{};
+    span_load(c, std::span<uint8_t const>{body}.first(sizeof(atdecc::aem::AemCountersPayload)));
+    return c;
+}
+
+auto counters_of(MilanKit& m, uint16_t const type, uint16_t const index) -> atdecc::aem::AemCountersPayload
+{
+    std::array<uint8_t, 4> body{
+        static_cast<uint8_t>(type >> 8U),
+        static_cast<uint8_t>(type),
+        static_cast<uint8_t>(index >> 8U),
+        static_cast<uint8_t>(index)};
+    auto const r = m.aem_command(atdecc::AEM_COMMAND_GET_COUNTERS, body);
+    EXPECT_EQ(r.status, atdecc::AEM_STATUS_SUCCESS);
+    return load_counters(r.body);
+}
+
+}  // namespace
+
 // A stream's new format is told as a change of its frames once the entity's hook accepted it, after the kit's stream
 // path has the new shape; a format the hook refuses, and the format in force, tell nothing.
 TEST(avb_entity_kit_offload, an_accepted_format_is_told_as_a_change_of_the_frames)
@@ -2313,16 +2355,128 @@ TEST(avb_entity_kit_formats, milan_v1_3_tspec)
 // What an offload data plane received of an input reaches GET_COUNTERS as the kit's own reception does: Milan
 // v1.2 Table 5.16's interval counters, MEDIA_LOCKED from its check of the lock.
 
+// Milan v1.2 Table 5.16: the input's ten counters; zeroed when it becomes
+// bound (Section 5.3.8.10), not when it is unbound; the fold counts intervals.
+
+// GET_AS_PATH (Milan v1.2 Section 5.4.2.24) from the Announces' path trace,
+// and its notification; GET_AVB_INFO notified asynchronously when the
+// grandmaster changes (Table 5.22).
+TEST(avb_entity_kit_counters, as_path_and_avb_info_follow_gptp)
+{
+    MilanKit m{std::nullopt, 0x62};
     EXPECT_TRUE(m.start_ready());
+    auto* handlers = m.kit.host().net_handlers();
+    EXPECT_TRUE(handlers != nullptr);
+    std::array<uint8_t, 0> none{};
+    (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    m.aem.clear();
+
+    std::array<uint8_t, 4> query{};
+    auto r = m.aem_command(atdecc::AEM_COMMAND_GET_AS_PATH, query);
+    EXPECT_EQ(r.status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(r.body.size(), size_t{4});  // no grandmaster: an empty path
+
+    gptp::AnnounceMessage announce{};
+    announce.init();
+    announce.grandmaster_identity = gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL};
+    nanoavb::AsPath trace{};
+    trace.push_back(ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL));
+    trace.push_back(ieee::Eui64{}.from_uint64(0x001B'21FF'FE00'0002ULL));
+    handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
+        .grandmaster_id_changed = [&m](int64_t, gptp::ClockIdentity const& gm, gptp::AnnounceMessage const&) {
+            m.kit.notify_grandmaster_changed(gm);
+        }});
+    handlers->gptp_handler().set_on_path_trace_changed([&m](int64_t) { m.kit.notify_as_path_changed(); });
+    handlers->gptp_handler().observe_announce(MilanKit::steady_ns(), announce, trace);
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AS_PATH), 1);
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO), 1);
+    r = m.aem_command(atdecc::AEM_COMMAND_GET_AS_PATH, query);
+    EXPECT_EQ(r.body.size(), size_t{4 + 16});  // no MAC here: our own identity is not known
+    EXPECT_EQ(r.body[3], 2);
+    EXPECT_EQ(r.body[4 + 8 + 7], 0x02);
+
+    // The same Announce again: nothing new.
+    handlers->gptp_handler().observe_announce(MilanKit::steady_ns(), announce, trace);
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AS_PATH), 1);
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO), 1);
+}
+
+    gptp::AnnounceMessage announce{};
+    announce.init();
+    announce.header.log_message_interval = 0;  // 1 s: lost after 3 s
+    announce.grandmaster_identity = gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL};
+
+    int64_t t = MilanKit::steady_ns();
     EXPECT_TRUE(m.start_ready());
+    auto* handlers = m.kit.host().net_handlers();
+    EXPECT_TRUE(handlers != nullptr);
+    std::array<uint8_t, 0> none{};
+    (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    m.aem.clear();
+    auto const& adp = m.kit.host().components().adp_advertiser;
+
+    gptp::AnnounceMessage announce{};
+    announce.init();
+    announce.grandmaster_identity = gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL};
+    nanoavb::AsPath trace{};
+    trace.push_back(ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL));
+    int64_t const t0 = MilanKit::steady_ns();
+    handlers->gptp_handler().observe_announce(t0, announce, trace);
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AS_PATH), 1);
+    EXPECT_TRUE(m.start_ready());
+    std::array<uint8_t, 0> none{};
+    (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    gptp::AnnounceMessage announce{};
+    announce.init();
+    announce.header.log_message_interval = 0;  // 1 s: lost after 3 s
+    announce.grandmaster_identity = gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL};
+    auto const run = [&announce](MilanKit& m) {
         EXPECT_TRUE(m.start_ready());
         m.kit.tell_cycle_time(0, TU_RAW);
+                                           .grandmaster_id_changed =
+                                               [&m](int64_t, gptp::ClockIdentity const& gm, gptp::AnnounceMessage const&) {
+    gptp::AnnounceMessage announce{};
+    announce.init();
     std::array<uint8_t, atdecc::aem::AemReadDescriptorCommandPayload::LENGTH> body{};
     span_store(body, read);
     EXPECT_TRUE(m.start_ready());
+    std::array<uint8_t, 0> none{};
+    (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
     EXPECT_TRUE(m.start_ready());
+    std::array<uint8_t, 0> none{};
+    (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    gptp::AnnounceMessage announce{};
+    announce.init();
+    announce.header.log_message_interval = 0;
+    announce.grandmaster_identity = gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL};
+    auto& announces = host.net_handlers()->gptp_handler();
+    announces.observe_announce(1'000'000'000, announce);
+    announces.tick(20'000'000'000);
     EXPECT_TRUE(m.start_ready());
+    std::array<uint8_t, 0> none{};
+    (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
     m.kit.end_cycle(0);  // the first look (Milan v1.3 Table 5.20: changes are told at a cycle's end)
+TEST(avb_entity_kit_counters, as_path_ends_with_this_entity)
+{
+    nanoavb::AsPath trace{};
+    auto const gm = ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'4455ULL);
+    auto const self = ieee::Eui64{}.from_uint64(0x001B'21FF'FE00'00AAULL);
+    EXPECT_TRUE(compose_as_path(trace, self).empty());
+    trace.push_back(gm);
+    auto path = compose_as_path(trace, self);
+    EXPECT_EQ(path.size(), size_t{2});
+    EXPECT_TRUE(path.back() == self);
+    EXPECT_EQ(compose_as_path(trace, std::nullopt).size(), size_t{1});
+    // This entity's gPTP daemon is the grandmaster: its own Announce's trace.
+    nanoavb::AsPath own{};
+    own.push_back(self);
+    EXPECT_EQ(compose_as_path(own, self).size(), size_t{1});
+}
+
+// A binding restored at start is bound: unbinding it is no interruption, and
+// is a change of binding (notified, counters kept); a stopped input's
+// discarded stream is none either.
+
             return atdecc::AEM_STATUS_SUCCESS;
         });
         EXPECT_TRUE(m.start_ready());
@@ -2446,6 +2600,8 @@ TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
     });
     EXPECT_TRUE(m.start_ready());
     EXPECT_TRUE(m.start_ready());
+    std::array<uint8_t, 0> none{};
+    (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
     EXPECT_TRUE(m.start_ready());
 #if defined(__linux__)
 namespace {
