@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <mutex>
 #include <print>
 #include <span>
 #include <string>
@@ -51,6 +52,15 @@ auto kind_lit(ListenerStreamSlot const* slot)
         default:
             return logging::lit("other");
     }
+}
+
+/// The blocks (samples) of an AM824 payload of @p payload_size octets in @p channels channels,
+/// 0 when the deserializer would refuse them (avtp::am824_deserialize_mbla).
+constexpr auto am824_rx_samples(uint8_t const channels, size_t const payload_size) noexcept -> uint8_t
+{
+    constexpr size_t MAX_BLOCKS = avtp::Am824Pdu::MAX_SAMPLES_PER_PACKET;
+    size_t const blocks = channels == 0 ? 0 : payload_size / (avtp::Am824Pdu::BYTES_PER_SAMPLE * channels);
+    return blocks > MAX_BLOCKS ? 0 : static_cast<uint8_t>(blocks);
 }
 
 /// @p counts with no media lock in them.
@@ -86,11 +96,148 @@ auto aaf_timed_packet(
         .sequence_num = pdu.get_sequence_num()};
 }
 
+/// What one AAF AVTPDU gave the consumers: its samples per channel and their time.
+struct AafDelivery
+{
+    uint64_t samples{0};
+    uint64_t pts{0};
+    uint64_t period{0};
+};
+
+/// One channel's worth of silence, as long as the longest lane an AVTPDU
+/// that fits the receive buffer can hold.
+constexpr std::array<float, 1024> SILENT_LANE{};
+
+/// One decoded channel to the slot's own consumer.
+void offer_to(ListenerStreamSlot& slot, uint8_t const ch, std::span<float const> samples, uint64_t const pts, uint64_t const period)
+{
+    if (slot.consume) {
+        slot.consume(ch, samples, pts, period);
+    }
+}
+
+/// Whether a pair's AVTPDU presented at @p at, lasting @p span, is one its primary renders: the first,
+/// or one at least half an AVTPDU after the last rendered. The other input's copy of an AVTPDU already
+/// rendered is not: the two networks' timestamps of one AVTPDU differ by far less than half of it.
+[[nodiscard]] auto take_newer(ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span) -> bool
+{
+    bool const newer = !primary.pair_last_pts || at >= *primary.pair_last_pts + (span / 2);
+    if (newer) {
+        primary.pair_last_pts = at;
+    }
+    return newer;
+}
+
+/// One decoded channel of @p slot, a leg of a pair, to its @p primary's consumer when it is newer than the
+/// last the pair rendered, its times moved onto the stream timeline.
+void offer_to_pair(
+    ListenerStreamSlot& slot,
+    ListenerStreamSlot& primary,
+    uint8_t const ch,
+    std::span<float const> samples,
+    uint64_t const pts,
+    uint64_t const period)
+{
+    int64_t const offset = slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0;
+    auto const at = pts - static_cast<uint64_t>(offset);
+    if (ch == 0) {
+        auto const span = avtp::Nanoseconds{static_cast<int64_t>(period * samples.size())};
+        // A leg whose interface is held is not asked: it must not move the pair's last presentation time.
+        slot.pair_accepting =
+            ListenerStreams::leg_usable(slot) && take_newer(primary, avtp::Nanoseconds{static_cast<int64_t>(at)}, span);
+    }
+    if (slot.pair_accepting) {
+        offer_to(primary, ch, samples, at, period);
+    }
+}
+
+/// One decoded channel to the slot's consumer. An input of a redundant pair (Milan v1.3 8.2.5, Annex
+/// D) on a usable interface also hands its pair's primary every AVTPDU newer than the last the pair
+/// rendered, its times moved onto the stream timeline: whichever network delivers an AVTPDU first is
+/// rendered, once, and a network that fails leaves the other's.
+void offer_audio(
+    ListenerStreamSlot& slot, uint8_t const ch, std::span<float const> samples, uint64_t const pts, uint64_t const period)
+{
+    auto* const primary = slot.pair_primary;
+    if (primary == nullptr || &slot != primary) {
+        offer_to(slot, ch, samples, pts, period);  // an input in no pair, or a secondary's own consumer
+    }
+    if (primary != nullptr) {
+        offer_to_pair(slot, *primary, ch, samples, pts, period);
+    }
+}
+
+/// The channels of the opened input that a stream of @p carried channels
+/// does not carry, to the slot's consumer as silence of the AVTPDU's length
+/// and time (ListenerStreams::set_stream_format).
+void offer_silent_channels(ListenerStreamSlot& slot, uint16_t const carried, AafDelivery const& delivery)
+{
+    std::span<float const> const silence{SILENT_LANE.data(), std::min<size_t>(delivery.samples, SILENT_LANE.size())};
+    for (uint16_t ch = carried; !silence.empty() && ch < slot.spec.format.channels; ++ch) {
+        offer_audio(slot, static_cast<uint8_t>(ch), silence, delivery.pts, delivery.period);
+    }
+}
+
+/// The decode of an AAF AVTPDU to @p slot's consumer with its channels as they are, into @p delivery.
+void decode_aaf_as_it_is(
+    ListenerStreamSlot& slot,
+    avtp::AafStreamInputContext& ctx,
+    avtp::AafPdu const& pdu,
+    std::span<uint8_t const> const audio,
+    int64_t const gptp_now_ns,
+    AafDelivery& delivery)
+{
     avtp::aaf_stream_deserialize(
         ctx,
         pdu,
         audio,
         static_cast<uint64_t>(gptp_now_ns),
+        [&delivery, &slot](uint8_t ch, std::span<float> s, uint64_t pts, uint64_t period) {
+            delivery = AafDelivery{.samples = s.size(), .pts = pts, .period = period};
+            offer_audio(slot, ch, s, pts, period);
+        });
+    offer_silent_channels(slot, ctx.channel_count, delivery);
+}
+
+/// The lanes of one AVTPDU, kept as its deserializer hands them over (they stand until it
+/// returns), so that at the last of them the channels of the input go on in their own order.
+struct RoutedLanes
+{
+    ListenerStreamSlot& slot;
+    InputChannelSources const& sources;
+    uint16_t carried{0};
+    std::array<std::span<float const>, MAX_ROUTED_CHANNELS> lanes{};
+    uint64_t samples{0};
+    uint64_t pts{0};
+
+    /// Channel k of the input from the lane its source names, silent when it names none.
+    void offer_all(uint64_t const pts_ns, uint64_t const period) const
+    {
+        std::span<float const> const silence{SILENT_LANE.data(), std::min<size_t>(samples, SILENT_LANE.size())};
+        for (uint16_t k = 0; k < slot.spec.format.channels && k < sources.size(); ++k) {
+            bool const fed = sources[k] < carried && sources[k] < lanes.size();
+            offer_audio(slot, static_cast<uint8_t>(k), fed ? lanes[sources[k]] : silence, pts_ns, period);
+        }
+    }
+
+    /// One lane from the deserializer; the last one hands them all on.
+    void accept(uint8_t const ch, std::span<float const> const lane, uint64_t const pts_ns, uint64_t const period)
+    {
+        if (ch < lanes.size()) {
+            lanes[ch] = lane;
+        }
+        samples = lane.size();
+        pts = pts_ns;
+        if (ch + 1 == carried) {
+            offer_all(pts_ns, period);
+        }
+    }
+};
+
+/// One MBLA quadlet of silence, and one AAF sample of it at the longest sample there is.
+constexpr std::array<uint8_t, 4> SILENT_MBLA{0x40, 0x00, 0x00, 0x00};
+constexpr std::array<uint8_t, 4> SILENT_PCM{};
+
 auto aaf_header_matches_format(StreamFormatFields const& format, avtp::AafPdu const& pdu) noexcept -> bool
 {
     if (format.kind != StreamKind::aaf || pdu.get_format() != format.aaf_format ||
@@ -210,6 +357,8 @@ auto ListenerStreams::open_stream(StreamSpec const& spec) -> Status
         slots_.pop_back();
         return status;
     }
+    begin_slot(slot, spec);
+    return success();
 }
 
 void ListenerStreams::bind_interface_state(ListenerStreamSlot& slot) noexcept
@@ -217,6 +366,7 @@ void ListenerStreams::bind_interface_state(ListenerStreamSlot& slot) noexcept
     size_t const avb_interface = std::min<size_t>(slot.spec.avb_interface_index, interface_time_offset_ns_.size() - 1U);
     slot.time_offset_ns = &interface_time_offset_ns_.at(avb_interface);
     slot.interface_held = &interface_held_.at(avb_interface);
+    slot.connection.avb_interface = slot.spec.avb_interface_index;
 }
 
 void ListenerStreams::link_pair(ListenerStreamSlot& slot)
@@ -249,42 +399,6 @@ void ListenerStreams::set_interface_time_offset(uint16_t const avb_interface, in
 {
     if (avb_interface < interface_time_offset_ns_.size()) {
         interface_time_offset_ns_.at(avb_interface).store(offset_ns, std::memory_order_release);
-    }
-}
-
-    switch (spec.format.kind) {
-        case StreamKind::am824: {
-            auto const rate = avtp::am824_sample_rate_from_hz(spec.format.sample_rate_hz);
-            if (!rate || spec.format.channels == 0) {
-                return failure(std::errc::invalid_argument);
-            }
-            slot.am824.emplace(*rate, static_cast<uint8_t>(spec.format.channels));
-            return success();
-        }
-        case StreamKind::aaf: {
-            auto const rate = avtp::aaf_sample_rate_from_hz(spec.format.sample_rate_hz);
-            if (!rate || spec.format.channels == 0) {
-                return failure(std::errc::invalid_argument);
-            }
-            return success();
-        }
-        case StreamKind::crf: {
-            // CRF input (kit phase 3): a media-clock reference stream. The
-            // context tracks sequence/mr and delivers each 64-bit timestamp
-            // to the slot's on_crf consumer (see set_crf).
-            if (spec.format.crf_base_frequency_hz == 0) {
-                return failure(std::errc::invalid_argument);
-            }
-            slot.crf.emplace(
-                static_cast<avtp::CrfType>(spec.format.crf_type),
-                spec.format.crf_base_frequency_hz,
-                static_cast<avtp::CrfPull>(spec.format.crf_pull),
-                spec.format.crf_timestamp_interval);
-            return success();
-        }
-        case StreamKind::other:
-        default:
-            return failure(std::errc::not_supported);
     }
 }
 
@@ -361,7 +475,6 @@ void ListenerStreams::follow_stream_format(ListenerStreamSlot& slot)
     uint64_t const wanted =
         slot.spec.index < stream_format_.size() ? stream_format_[slot.spec.index].load(std::memory_order_acquire) : 0;
     if (wanted == slot.rx_format_word || !slot.aaf) {
-    if (wanted == slot.rx_format_word) {
         return;
     }
     make_aaf_context(slot, wanted != 0 ? decode_stream_format(wanted) : slot.spec.format);
@@ -384,15 +497,32 @@ void ListenerStreams::offer_aaf_to_sink(ListenerStreamSlot const& slot, std::spa
         offer_routed_to_sink(slot, StreamAudioFormat::aaf_int32, audio, slot.aaf->channel_count, silence, *sources);
         return;
     }
-auto ListenerStreams::new_slot(StreamSpec const& spec) -> ListenerStreamSlot&
+    offer_aaf_to_sink_as_it_is(slot, audio);
+}
+
+void ListenerStreams::offer_aaf_to_sink_as_it_is(ListenerStreamSlot const& slot, std::span<uint8_t const> const audio)
 {
-    auto& slot = *slots_.emplace_back();  // in place: the slot holds atomics; open_slot() saw room
+    uint16_t const width = slot.spec.format.channels;
+    if (slot.aaf->channel_count == width) {
+        audio_sink_->on_listener_audio(slot.spec.index, StreamAudioFormat::aaf_int32, audio);
+        return;
+    }
+    std::array<uint8_t, SINK_SCRATCH_OCTETS> widened{};
+    size_t const octets =
+        avtp::aaf_frames_to_width(audio, avtp::aaf_bytes_per_sample(slot.aaf->format), slot.aaf->channel_count, width, widened);
+    if (octets != 0) {
+        audio_sink_->on_listener_audio(slot.spec.index, StreamAudioFormat::aaf_int32, std::span{widened}.first(octets));
+    }
+}
+
+void ListenerStreams::begin_slot(ListenerStreamSlot& slot, StreamSpec const& spec)
+{
     slot.spec = spec;
     slot.counters.margin_histogram.configure(margin_histogram_config_);
     slot.kind.store(spec.format.kind, std::memory_order_relaxed);
     bind_pending_consume(slot);
     link_pair(slot);
-    return slot;
+    notify_input_changed(slot);  // open: the hook learns the input and the format in force
 }
 
 void ListenerStreams::set_presentation_offset_ns(uint64_t const presentation_offset_ns)
@@ -447,58 +577,59 @@ auto ListenerStreams::reformat_stream(StreamSpec const& spec) -> Status
         // One CRF format a stream: nothing to re-shape.
         return spec.format_word == slot->spec.format_word ? Status{} : Status{failure(std::errc::not_supported)};
     }
+    return reshape(*slot, spec);
+}
+
+auto ListenerStreams::reshape(ListenerStreamSlot& slot, StreamSpec const& spec) -> Status
+{
     // A trial first, so that a refused format leaves the slot as it was.
     ListenerStreamSlot trial{};
     if (auto status = shape(trial, spec); !status) {
         return status;
     }
+    uint64_t const before = stream_format(slot.spec.index);
+    {
+        std::scoped_lock const lock{slot.guard};
+        adopt_shape(slot, trial, spec);
+    }
+    if (stream_format(slot.spec.index) != before) {
+        notify_input_changed(slot);
+    }
+    return success();
+}
+
+void ListenerStreams::adopt_shape(ListenerStreamSlot& slot, ListenerStreamSlot const& trial, StreamSpec const& spec) noexcept
+{
+    slot.am824 = trial.am824;
+    slot.aaf = trial.aaf;
     slot.kind.store(spec.format.kind, std::memory_order_relaxed);
     // The index stays (slot_for reads it unlocked); the format is the new one.
+    slot.spec.format_word = spec.format_word;
+    slot.spec.format = spec.format;
+}
+
 void ListenerStreams::set_consume(uint16_t const stream_index, StreamConsumeFn fn)
 {
     if (auto* slot = slot_for(stream_index); slot != nullptr) {
+        std::scoped_lock const lock{slot->guard};  // the RX thread skips the frame meanwhile
         slot->consume = std::move(fn);
         return;
     }
     defer_consume(stream_index, std::move(fn));
 }
 
-void ListenerStreams::set_consume_timed(uint16_t const stream_index, StreamTimedConsumeFn fn)
-{
-    if (auto* slot = slot_for(stream_index); slot != nullptr) {
-        slot->consume_timed = std::move(fn);
-        return;
-    }
-    defer_consume_timed(stream_index, std::move(fn));
-}
-
-auto ListenerStreams::pending_consume_for(uint16_t const stream_index) -> PendingConsume*
-{
-    for (auto& pending : pending_consume_) {
-        if (pending.stream_index == stream_index) {
-            return &pending;
-        }
-    }
-    if (pending_consume_.size() >= MAX_ENTITY_STREAMS) {
-        return nullptr;
-    }
-    pending_consume_.push_back(PendingConsume{.stream_index = stream_index});
-    return &pending_consume_.back();
-}
-
 void ListenerStreams::defer_consume(uint16_t const stream_index, StreamConsumeFn fn)
 {
     // No slot (yet): keep it pending. open_stream() binds it when the model
     // declares the index; otherwise it stays here, inert (menu/selection).
-    if (auto* pending = pending_consume_for(stream_index); pending != nullptr) {
-        pending->fn = std::move(fn);
+    for (auto& pending : pending_consume_) {
+        if (pending.stream_index == stream_index) {
+            pending.fn = std::move(fn);
+            return;
+        }
     }
-}
-
-void ListenerStreams::defer_consume_timed(uint16_t const stream_index, StreamTimedConsumeFn fn)
-{
-    if (auto* pending = pending_consume_for(stream_index); pending != nullptr) {
-        pending->timed = std::move(fn);
+    if (pending_consume_.size() < MAX_ENTITY_STREAMS) {
+        pending_consume_.push_back(PendingConsume{.stream_index = stream_index, .fn = std::move(fn)});
     }
 }
 
@@ -546,6 +677,7 @@ void ListenerStreams::hold_recovery(ListenerStreamSlot& slot, avtp::Nanoseconds 
 void ListenerStreams::set_crf(uint16_t const stream_index, StreamCrfFn fn)
 {
     if (auto* slot = slot_for(stream_index); slot != nullptr) {
+        std::scoped_lock const lock{slot->guard};
         slot->on_crf = std::move(fn);
         if (slot->crf) {
             slot->on_clock = {};
@@ -665,10 +797,7 @@ void ListenerStreams::bind_pending_consume(ListenerStreamSlot& slot)
         if (pending.stream_index == slot.spec.index && pending.fn) {
             slot.consume = std::move(pending.fn);
             pending.fn = {};  // consumed; entry stays (never erased, slots are stable)
-        }
-        if (pending.stream_index == slot.spec.index && pending.timed) {
-            slot.consume_timed = std::move(pending.timed);
-            pending.timed = {};
+            break;
         }
     }
     for (auto& pending : pending_crf_) {
@@ -732,6 +861,7 @@ auto ListenerStreams::attach_rx(
     }
     ports_.at(avb_interface) = &port;
     auto rx = make_rx_handler(port, static_groups, avb_interface);
+    if (keep_handler || port.single_threaded()) {  // a single-threaded port's RX is its host's to drain
     if (keep_handler) {
         return success(std::unique_ptr<net::Pollable>{std::move(rx)});
     }
@@ -768,9 +898,6 @@ void ListenerStreams::close_rx() noexcept
         if (slot.consume) {
             defer_consume(slot.spec.index, std::move(slot.consume));
         }
-        if (slot.consume_timed) {
-            defer_consume_timed(slot.spec.index, std::move(slot.consume_timed));
-        }
         if (slot.on_crf) {
             defer_crf(slot.spec.index, std::move(slot.on_crf));
         }
@@ -797,17 +924,22 @@ auto ListenerStreams::take_rx_frame(StreamPort& port, net::RxTimePoint const rx_
     return length;
 }
 
-auto ListenerStreams::copy_avtpdu(std::span<uint8_t const> const frame) -> size_t
+auto ListenerStreams::avtpdu_of(std::span<uint8_t const> const frame) const noexcept -> std::span<uint8_t const>
 {
     // Where the AVTPDU starts depends on whether the frame arrived tagged;
     // a frame that is not AVTP at all is dropped here.
     auto const offset = net::avtp_payload_offset(frame);
     if (!offset || *offset >= frame.size()) {
-        return 0;
+        return {};
     }
-    size_t const length = std::min(frame.size() - *offset, rx_buf_.size());
-    span_copy(std::span<uint8_t>{rx_buf_}.first(length), frame.subspan(*offset, length));
-    return length;
+    return frame.subspan(*offset, std::min(frame.size() - *offset, rx_buf_.size()));
+}
+
+auto ListenerStreams::copy_avtpdu(std::span<uint8_t const> const frame) -> size_t
+{
+    auto const avtpdu = avtpdu_of(frame);
+    span_copy(std::span<uint8_t>{rx_buf_}.first(avtpdu.size()), avtpdu);
+    return avtpdu.size();
 }
 
 auto ListenerStreams::drain_rx(realtime::GptpClock0::time_point const gptp_now, net::RxTimePoint const rx_now) -> size_t
@@ -838,7 +970,7 @@ auto ListenerStreams::drain_port(
     begin_port_cycle(*port);
     // gptp_now is interface 0's gPTP time: less interface 0's offset it is the stream timeline's, which
     // is what each frame is told (on_stream_rx_frame).
-    size_t const drained = drain_frames(*port, gptp_now.time_since_epoch() - avtp::Nanoseconds{interface_time_offset(0)}, rx_now);
+    size_t const drained = drain_frames(*port, realtime::GptpClock0::to_ns(gptp_now) - interface_time_offset(0), rx_now);
     end_port_cycle(*port);
     return drained;
 }
@@ -848,23 +980,40 @@ auto ListenerStreams::port_of(uint16_t const avb_interface) const noexcept -> St
     return avb_interface < ports_.size() ? ports_.at(avb_interface) : nullptr;
 }
 
-auto ListenerStreams::drain_frames(StreamPort& port, avtp::Nanoseconds const now, net::RxTimePoint const rx_now) -> size_t
+auto ListenerStreams::drain_frames(StreamPort& port, int64_t const gptp_now_ns, net::RxTimePoint const rx_now) -> size_t
 {
     size_t drained = 0;
-    while (drained < MAX_DRAIN_PER_CALL) {
-        auto const length = take_rx_frame(port, rx_now);
-        if (!length) {
-            break;  // the port is empty: the one thing that ends a pass
-        }
-        // A frame that is not AVTP was taken and released like any other;
-        // it is simply not a stream frame. It must not end the pass, or every
-        // stream frame queued behind it waits for the next drain.
-        if (*length != 0) {
-            on_stream_rx_frame({rx_buf_.data(), *length}, now);
-        }
+    while (drained < MAX_DRAIN_PER_CALL && receive_one(port, gptp_now_ns, rx_now)) {
         ++drained;
     }
     return drained;
+}
+
+auto ListenerStreams::receive_one(StreamPort& port, int64_t const gptp_now_ns, net::RxTimePoint const rx_now) -> bool
+{
+    if (!port.serialized()) {
+        return receive_in_place(port, gptp_now_ns, rx_now);
+    }
+    auto const length = take_rx_frame(port, rx_now);
+    if (length && *length != 0) {  // a frame that is not AVTP goes, and the drain goes on
+        on_stream_rx_frame({rx_buf_.data(), *length}, gptp_now_ns);
+    }
+    return length.has_value();
+}
+
+auto ListenerStreams::receive_in_place(StreamPort& port, int64_t const gptp_now_ns, net::RxTimePoint const rx_now) -> bool
+{
+    auto rx = port.port().rx_start(rx_now);
+    if (!rx || !rx->has_value()) {
+        return false;
+    }
+    if (auto const avtpdu = avtpdu_of((*rx)->buffer); !avtpdu.empty()) {
+        on_stream_rx_frame(avtpdu, gptp_now_ns);
+    }
+    // The handle is the one rx_start() gave above, and a handle that is not the port's own is
+    // all a release refuses.
+    (void)port.port().rx_release((*rx)->handle);
+    return true;
 }
 
 void ListenerStreams::begin_port_cycle(StreamPort& port)
@@ -875,10 +1024,7 @@ void ListenerStreams::begin_port_cycle(StreamPort& port)
 
 void ListenerStreams::end_port_cycle(StreamPort& port)
 {
-    // The ring backends refill their receive ring here; rawnet has nothing to do. A refill the
-    // port refuses is counted and nothing more: this may be the real-time RX thread.
     StreamPort::Guard const guard{port};
-    count_refusal(port.port().end_cycle(), cycle_ends_refused_);
 }
 
 namespace {
@@ -1344,7 +1490,6 @@ void ListenerStreams::deliver_crf_timestamps(
         hold_recovery(slot, now);
     }
     hand_on_crf_timestamps(slot, pdu, timestamp_data, now, trusted);
-    slot.rx_packets.add(1);
     slot.rx_samples.add(slot.crf->last_timestamp_count);
 }
 
@@ -1551,7 +1696,7 @@ void ListenerStreams::tally_crf_pdu(ListenerStreamSlot& slot, avtp::CrfPdu const
         /*format_ok=*/true,
         uint64_t{format.crf_timestamps_per_pdu} * format.crf_timestamp_interval,
         /*ts_sparse=*/false,
-        now.count(),
+        gptp_now_ns,
         lock_tolerance_ns_,
         format.crf_base_frequency_hz);
     drop_lock_of_a_lost_stream(slot);
@@ -1606,10 +1751,10 @@ void ListenerStreams::update_stream_input_counters(
     bool const format_ok,
     uint64_t const samples_per_ch,
     bool const ts_sparse,
-    avtp::Nanoseconds const now)
+    int64_t const gptp_now_ns)
 {
     // The bookkeeping itself lives in avb_entity_stream_counters.* (unit-tested); feed
-    // it the entity-state inputs it can't see (gPTP-now, lock tolerance, Fs). now
+    // it the entity-state inputs it can't see (gPTP-now, lock tolerance, Fs). gptp_now_ns
     // is the caller's fresh receive time -- the reactor path passes current_gptp_ns()
     // (the media-timer wake), the RT-timer path passes its own wake time.
     tally_stream_input_packet(
@@ -1622,7 +1767,7 @@ void ListenerStreams::update_stream_input_counters(
         format_ok,
         samples_per_ch,
         ts_sparse,
-        now.count(),
+        gptp_now_ns,
         lock_tolerance_ns_,
         slot.spec.format.kind == StreamKind::crf ? slot.spec.format.crf_base_frequency_hz : slot.spec.format.sample_rate_hz);
     drop_lock_of_a_lost_stream(slot);
@@ -1812,10 +1957,7 @@ void ListenerStreams::log_connected(uint16_t const stream_index, ieee::Eui48 con
         stream_index,
         kind_lit(slot_for(stream_index)),
         dest_mac.to_uint64(),
-        ready ? logging::lit("Ready") : logging::lit("not Ready yet (no Talker Advertise registered)"),
-        joined ? logging::lit("ok") : logging::lit("none"));
-}
-
+        ready ? logging::lit("Ready") : logging::lit("AskingFailed (talker not advertising yet)"),
 void ListenerStreams::log_settled(
     uint16_t const stream_index, nanoavb::TalkerMatch const& probed, bool const ready, bool const joined)
 {
