@@ -33,11 +33,13 @@ install(
 # The headers avb's platform choices pick (cmake/avb_platform_choices.cmake).
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/avb_platform_choices.cmake)
 statusbar_avb_platform_headers(${STATUSBAR_GENERATED_INCLUDE_DIR})
+# All of them: an installed header may include any.
 install(
-  FILES
-    ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/avb_entity/avb_entity_gptp_source_chosen.hpp
+  DIRECTORY ${STATUSBAR_GENERATED_INCLUDE_DIR}/statusbar/avb_entity/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/statusbar/avb_entity
-  COMPONENT devel)
+  COMPONENT devel
+  FILES_MATCHING
+  PATTERN "*_chosen.hpp")
 
 # Package INTERFACE library, include path and the global accumulation properties
 # (statusbar_package_module_init in cmake/module.cmake).

@@ -171,6 +171,8 @@ echo "=== building statusbar-$PKG .deb packages (Debian $DEBIAN_VERSION) ==="
       -DCMAKE_C_COMPILER_LAUNCHER=ccache \
       -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
     cmake --build /build
+    # A header left out of the package shows only here: the build reads its own tree.
+    ctest --test-dir /build -R installed_headers --no-tests=error --output-on-failure
     ( cd /build && cpack -G DEB -D CPACK_DEBIAN_PACKAGE_RELEASE="$DEB_REVISION" )
     # Replace the older builds of exactly the packages this build made, by name
     # and architecture: statusbar-avb-wireshark (Architecture: all) included,

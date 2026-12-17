@@ -80,6 +80,18 @@ statusbar_prefix_tool_names()
 # aggregate build.
 statusbar_package_install_export(NAME avb)
 
+# Every header an installed header includes is installed too. Only a build of
+# this package alone installs anything, so the scripts that make the packages
+# run this test; the aggregate build has nothing to check.
+if(NOT STATUSBAR_AGGREGATE_BUILD)
+  add_test(
+    NAME statusbar/avb/installed_headers
+    COMMAND
+      ${CMAKE_COMMAND} -DBUILD_DIR=${PROJECT_BINARY_DIR}
+      -DPREFIX=${PROJECT_BINARY_DIR}/installed-headers-check -P
+      ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_installed_headers.cmake)
+endif()
+
 if(NOT STATUSBAR_AGGREGATE_BUILD)
 
   # ---- udev rule (runtime component) ----

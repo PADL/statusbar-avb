@@ -131,6 +131,8 @@ echo "=== cross-building statusbar-$PKG .deb (target $TARGET_ARCH) ==="
       ${PKG_VERSION:+-DSTATUSBAR_AVB_VERSION=$PKG_VERSION} \
       -DCPACK_DEBIAN_PACKAGE_ARCHITECTURE="$TARGET_ARCH"
     cmake --build /build
+    # A header left out of the package shows only here: the build reads its own tree.
+    ctest --test-dir /build -R installed_headers --no-tests=error --output-on-failure
     ( cd /build && cpack -G DEB -D CPACK_DEBIAN_PACKAGE_RELEASE="$DEB_REVISION" )
     # Replace the older builds of exactly the packages this build made, by name
     # and architecture: statusbar-avb-wireshark (Architecture: all) included,
