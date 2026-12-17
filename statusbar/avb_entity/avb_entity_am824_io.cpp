@@ -319,6 +319,7 @@ void AvbEntityAm824IO::wire_data_plane_callbacks()
     // every frame unless gate_talker_on_listener is set; an address MAAP has not yet
     // defended keeps it shut all the same.)
     host_.set_on_listener_ready(
+        [this](nanoavb::StreamId const& stream_id, bool ready, TimePoint) { gate_.note_listener_ready(stream_id, ready); });
     wire_talker_connections();
     // Listener connect/disconnect -> MSRP reserve + join/leave the talker's multicast
     // group on the RX socket. Wired as the acmp_listener connection callbacks.
