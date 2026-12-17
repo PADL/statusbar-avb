@@ -968,17 +968,33 @@ void AvbEntityKit::restart_retimed_outputs(RetimedFormats const& retimed)
 }
 
 {
+    // Dynamic mappings (Milan v1.3 5.3.10.1): the kit's store, each change through change_audio_mappings();
+    // a dynamic output port carries the kit's identity while at the unit's rate.
+    watch_audio_mappings();
+    install_dynamic_maps();
+    // Each dynamic port has its first mappings from here on, before a start() restores the saved ones.
+    for_each_dynamic_port([this](uint16_t const type, uint16_t const index) { seed_port_mappings(type, index, nullptr); });
     refresh_output_mappings();
 }
 
+void AvbEntityKit::install_dynamic_maps()
 {
+    auto& aem = host_.components().aem_handler;
+    aem.set_output_mappings_follow_streams(config_.kit_data_plane);  // the kit's output identity is its own to drop
+    dynamic_input_ports_ = dynamic_ports(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT);
+    dynamic_output_ports_ = dynamic_ports(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT);
 }
 
+auto AvbEntityKit::dynamic_ports(uint16_t const port_type) const -> std::vector<uint16_t>
 {
+    std::vector<uint16_t> ports;
+    auto const& aem = host_.components().aem_handler;
+    for (uint16_t port = 0; port < UINT16_MAX && host_.get_descriptor(port_type, port).has_value(); ++port) {
+        if (aem.has_dynamic_map(port_type, port)) {
+            ports.push_back(port);
         }
     }
-    return atdecc::AEM_STATUS_SUCCESS;
-    }
+    return ports;
 }
 
 //
@@ -1052,9 +1068,19 @@ void AvbEntityKit::for_each_dynamic_port(Fn const& fn) const
 auto AvbEntityKit::first_port_mappings(uint16_t const port_type, uint16_t const port_index) const -> PortMappings
 {
     auto const clusters = host_.components().aem_handler.port_cluster_channels(port_type, port_index);
+    if (port_type == DESCRIPTOR_STREAM_PORT_OUTPUT) {
+        auto const identity = default_output_mappings(port_index);
+        return PortMappings{identity.begin(), identity.end()};
+    }
+    if (!clusters.has_value()) {
         return {};
     }
     auto const format =
+        storage_handler_
+            .current_stream_format(
+                {.configuration_index = 0, .descriptor_type = DESCRIPTOR_STREAM_INPUT, .descriptor_index = port_index})
+            .value_or(ieee::Eui64{})
+            .to_uint64();
     return mappings_in_order(*clusters, port_index, decode_stream_format(format).channels);
 }
 
@@ -1086,6 +1112,7 @@ void AvbEntityKit::restore_kept_audio_mappings()
     for_each_dynamic_port(
         [this, &saved](uint16_t const type, uint16_t const index) { restore_port_mappings(type, index, *saved); });
     first_mappings_given_ = true;
+    refresh_output_mappings();  // an output's identity follows the formats restored, not the file
 }
 
 void AvbEntityKit::restore_port_mappings(uint16_t const port_type, uint16_t const port_index, SavedAudioMappings const& saved)
@@ -1162,6 +1189,85 @@ auto AvbEntityKit::identity_spec(uint16_t const port_type, uint16_t const port_i
     -> std::vector<nanoavb::DynamicAudioMapping>
 {
     std::vector<nanoavb::DynamicAudioMapping> out{};
+    uint16_t stream_channel = 0;
+    for (uint16_t offset = 0; offset < port.number_of_clusters.get() && stream_channel < channels; ++offset) {
+        auto const cluster = audio_cluster(host_, port, offset);
+        if (!cluster) {
+            break;
+        }
+        for (uint16_t ch = 0; ch < cluster->channel_count.get() && stream_channel < channels; ++ch) {
+            out.push_back(
+                {.stream_index = port_index, .stream_channel = stream_channel++, .cluster_offset = offset, .cluster_channel = ch});
+        }
+    }
+    return out;
+}
+
+auto AvbEntityKit::input_cluster_channel(uint16_t const port_index, nanoavb::DynamicAudioMapping const& mapping) const
+    -> std::optional<uint16_t>
+{
+    auto const port =
+        load_descriptor<atdecc::aem::DescriptorStreamPort>(host_, atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index);
+    if (!port || mapping.cluster_offset >= port->number_of_clusters.get()) {
+        return std::nullopt;
+    }
+    uint32_t ordinal = 0;
+    for (uint16_t offset = 0; offset <= mapping.cluster_offset; ++offset) {
+        auto const cluster = audio_cluster(host_, *port, offset);
+        if (!cluster) {
+            return std::nullopt;
+        }
+        uint16_t const channels = cluster->channel_count.get();
+        if (offset == mapping.cluster_offset) {
+            if (mapping.cluster_channel >= channels) {
+                return std::nullopt;
+            }
+            ordinal += mapping.cluster_channel;
+        } else {
+            ordinal += channels;
+        }
+    }
+    return ordinal <= UINT16_MAX ? std::optional{static_cast<uint16_t>(ordinal)} : std::nullopt;
+}
+
+auto AvbEntityKit::fall_back_to_default_mappings(uint16_t const port_index) -> std::vector<nanoavb::DynamicAudioMapping>
+{
+    auto mappings = default_input_mappings(port_index);
+    if (put_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index, mappings) != atdecc::AEM_STATUS_SUCCESS) {
+        mappings.clear();
+        (void)put_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index, {});
+    }
+    host_.ctl_log().warning(
+        "kit: STREAM_PORT_INPUT {}: the entity cannot route its mappings: {} default mapping(s) instead",
+        port_index,
+        mappings.size());
+    if (first_mappings_given_) {  // before the restore the store holds no saved mapping to write over the file
+        save_audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index, mappings);
+    }
+    return mappings;
+}
+
+auto AvbEntityKit::put_mappings(
+    uint16_t const port_type, uint16_t const port_index, std::span<nanoavb::DynamicAudioMapping const> const mappings) -> uint8_t
+{
+    auto const held = held_mappings(port_type, port_index);
+    (void)audio_maps_.replace(port_type, port_index, {});  // the handler seeds an empty port
+    auto const status = host_.components().aem_handler.seed_audio_mappings(port_type, port_index, mappings);
+    if (status != atdecc::AEM_STATUS_SUCCESS) {
+        (void)audio_maps_.replace(port_type, port_index, held);  // as it was
+    }
+    return status;
+}
+
+auto AvbEntityKit::held_mappings(uint16_t const port_type, uint16_t const port_index) const
+    -> std::vector<nanoavb::DynamicAudioMapping>
+{
+    auto const held = audio_maps_.port(port_type, port_index);
+    std::vector<nanoavb::DynamicAudioMapping> out{};
+    out.assign(held.begin(), held.end());
+    return out;
+}
+
 void AvbEntityKit::refresh_output_mappings()
 {
     if (config_.controller_output_mappings) {
@@ -1174,6 +1280,13 @@ void AvbEntityKit::refresh_output_mappings()
             status != atdecc::AEM_STATUS_SUCCESS) {
             host_.ctl_log().warning(
                 "kit: STREAM_PORT_OUTPUT {}: its identity mappings were refused (status {}): unmapped", port, status);
+            (void)aem.follow_local_audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT, port, {});
+        }
+    }
+}
+
+auto AvbEntityKit::output_static_map_channels(uint16_t const stream_index) const -> uint16_t
+{
     return static_map_channels(atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT, stream_index, /*unconverted_only=*/false);
 }
 
@@ -1182,8 +1295,23 @@ auto AvbEntityKit::static_map_channels(uint16_t const port_type, uint16_t const 
 {
     // Every such port's static AUDIO_MAPs (the model's), or only those of ports that convert no
     // rates: the channels of stream @p stream_index of the port's direction they name.
+    uint16_t needed = 0;
+    for (uint16_t p = 0; p < UINT16_MAX; ++p) {
+        auto const port = load_descriptor<atdecc::aem::DescriptorStreamPort>(host_, port_type, p);
+        if (!port) {
+            break;
+        }
         uint16_t const maps = unconverted_only && converts_rates(*port) ? uint16_t{0} : port->number_of_maps.get();
         for (uint16_t i = 0; i < maps; ++i) {
+                if (m.mapping_stream_index.get() == stream_index) {
+                    needed = std::max<uint16_t>(needed, static_cast<uint16_t>(m.mapping_stream_channel.get() + 1));
+                }
+            }
+        }
+    }
+    return needed;
+}
+
 auto AvbEntityKit::stream_mapped(bool const output, uint16_t const index) const -> bool
 {
     uint16_t const port_type = output ? atdecc::aem::DESCRIPTOR_STREAM_PORT_OUTPUT : atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT;
@@ -1300,6 +1428,18 @@ auto AvbEntityKit::reformat_stream(uint16_t const type, StreamSpec& spec, Stream
     return output && !talkers_fit(spec.index, updated.format_word) ? atdecc::AEM_STATUS_NO_RESOURCES : atdecc::AEM_STATUS_SUCCESS;
 }
     }
+    // ... and no mapped channel of the stream may go: an output's static
+    // map is the model's (the generator lists no narrower format; this is
+    // the backstop), an input's dynamic ones the controller removes first.
+    if (output) {
+        return updated.format.channels >= output_static_map_channels(updated.index);
+    }
+    bool lost = false;
+    audio_maps_.for_each([&](uint16_t const port_type, uint16_t /*port_index*/, nanoavb::DynamicAudioMapping const& m) {
+        lost = lost ||
+            (port_type == atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT && m.stream_index == updated.index &&
+             m.stream_channel >= updated.format.channels);
+    });
 {
     bool const output = type == DESCRIPTOR_STREAM_OUTPUT;
     if (output) {
@@ -1323,6 +1463,7 @@ auto AvbEntityKit::reformat_stream(uint16_t const type, StreamSpec& spec, Stream
 }
 
     StreamPort::Guard const guard{stream_ports_[0]};
+        // Best effort, as the RX handler's joins at the start: a group not joined only keeps its frames away.
         (void)stream_ports_[0].port().join_multicast(group);
 auto AvbEntityKit::talkers_fit(uint16_t const index, uint64_t const word) const noexcept -> bool
 {
@@ -1353,6 +1494,16 @@ auto AvbEntityKit::on_stream_format_changed(uint16_t const type, uint16_t const 
     // hook (stream_running()), whatever format was named.
     if (current_stream_format(type, index) == format) {
         return atdecc::AEM_STATUS_SUCCESS;
+    }
+    auto const peer = redundant_peer_of(type, index);
+    return peer.has_value() ? change_pair_format(type, index, *peer, format) : change_one_format(type, index, format);
+}
+
+auto AvbEntityKit::change_one_format(uint16_t const type, uint16_t const index, uint64_t const format) -> uint8_t
+{
+    if (current_stream_format(type, index) == format) {
+        return atdecc::AEM_STATUS_SUCCESS;
+    }
     // A stream output's serializer is made once, for the format its model authors (Milan v1.3 Section 5.3.3.4).
     return type == DESCRIPTOR_STREAM_INPUT ? change_input_format(index, format) : atdecc::AEM_STATUS_NOT_SUPPORTED;
 }
@@ -1754,11 +1905,26 @@ auto AvbEntityKit::local_change_refusal() const noexcept -> std::optional<uint8_
     return host_.components().aem_handler.local_change_refusal();
 }
 
+auto AvbEntityKit::request_entity_name(std::string_view const name) -> uint8_t
+{
+    auto& aem = host_.components().aem_handler;
+    if (name.size() > atdecc::aem::AtdeccString::LENGTH) {
+        return atdecc::AEM_STATUS_BAD_ARGUMENTS;
+    }
+    // SET_NAME of the ENTITY's entity_name: ENTITY 0, name_index 0, configuration 0, the name.
+    std::array<uint8_t, 8 + atdecc::aem::AtdeccString::LENGTH> body{};
+    std::ranges::copy(name, body.begin() + 8);
+    return aem.apply_local_name(body);
+}
+
 auto AvbEntityKit::request_audio_mappings(
     uint16_t const port_index,
     std::span<nanoavb::DynamicAudioMapping const> const add,
     std::span<nanoavb::DynamicAudioMapping const> const remove) -> uint8_t
 {
+    auto const status = host_.components().aem_handler.apply_local_audio_mappings(
+        atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index, add, remove);
+    return status;
 }
 
 auto AvbEntityKit::control_changed(uint16_t const control_index, std::span<uint8_t const> const value) -> uint8_t
@@ -3590,6 +3756,18 @@ auto AvbEntityKit::apply_pair_presentation_offset(uint16_t const idx, uint32_t c
     }
     host_.components().aem_handler.call_after_response([this, other = *peer] { notify_presentation_offset(other); });
     return atdecc::AEM_STATUS_SUCCESS;
+}
+
+void AvbEntityKit::notify_presentation_offset(uint16_t const idx)
+{
+    std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH> body{};
+    span_store(
+        std::span{body},
+        atdecc::aem::AemSetMaxTransitTimePayload{
+            .descriptor_type = DESCRIPTOR_STREAM_OUTPUT, .descriptor_index = idx, .max_transit_time = presentation_offset_ns(idx)});
+    host_.components().aem_handler.emit_unsolicited(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, body);
+}
+
 auto AvbEntityKit::apply_presentation_offset(uint16_t const idx, uint32_t const offset_ns) -> uint8_t
 {
     // Streaming as Milan v1.2 Section 5.3.7.3 has it: declaring and a Listener Ready / Ready
