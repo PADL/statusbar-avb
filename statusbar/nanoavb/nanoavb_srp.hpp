@@ -609,6 +609,12 @@ class MsrpHandler
     void set_adopt_domain(bool const on) noexcept { adopt_domain_ = on; }
     [[nodiscard]] auto adopts_domain() const noexcept -> bool { return adopt_domain_; }
 
+    /// A port that runs the Domain's SR class alone (IEEE 802.1Q-2022 Clause 35.2.1.4): it declares
+    /// that class's Domain only, and adopts (set_adopt_domain) a Domain of that class, Class A or B.
+    /// Off by default: Class A and Class B are declared and a Class A Domain is adopted. Set before declare_domain().
+    void set_single_sr_class(bool const on) noexcept { single_sr_class_ = on; }
+    [[nodiscard]] auto single_sr_class() const noexcept -> bool { return single_sr_class_; }
+
     /// Milan v1.3 4.2.7.2.2 instant leave for every Registrar of this port
     /// (see MsrpParticipant::set_instant_leave).
     void set_instant_leave(bool const on) noexcept { participant_.set_instant_leave(on); }
@@ -856,15 +862,10 @@ class MsrpHandler
         return failure(make_error_code(NanoAvbError::InvalidStreamIndex));
     }
 
-    /// Declare this port's MSRP SR class domain(s) so the bridge can locate the
-    /// SRP domain boundary (IEEE 802.1Q 35.2.1.4 / 35.2.2.9). Without an explicit
-    /// declaration the bridge treats the port as a boundary for every SR class it
-    /// supports, and converts inbound Talker Advertise declarations into Talker
-    /// Failed with failure_code 8 ("Egress port is not AVB-capable") -- so a remote
-    /// talker's stream can never reserve a path to us. We declare BOTH Class A
-    /// (SRclassID 6, priority 3) and Class B (SRclassID 5, priority 2) on the
-    /// configured VID, matching the default-case domain a bridge advertises
-    /// (FirstValue {5,2,VID} with NumberOfValues=2). Idempotent; call on link-up.
+    /// Declare this port's MSRP SR class Domains on the VID in use so the bridge does not treat the
+    /// port as an SRP domain boundary (IEEE 802.1Q-2022 Clauses 35.2.1.4, 35.2.2.9): Class B at priority
+    /// 2 and Class A at the Domain's, or the Domain's class alone under set_single_sr_class(). Idempotent;
+    /// the one start of a run after withdraw_all() (resume()).
     /// A failure is the participant refusing a class (its Domain table is
     /// full of classes registered from the network): the other class is
     /// declared all the same, and the failure is the refused one's. With
@@ -872,18 +873,7 @@ class MsrpHandler
     [[nodiscard]] auto declare_domain(TimePoint now) -> Status
     {
         ensure_started(now);
-        // Class B at its default priority 2; Class A at the domain's priority,
-        // 3 unless set_domain() or an adoption said otherwise; both on its VLAN.
-        // Class B's record is made first, so the two go out as one vector
-        // from {5, 2, VID}, unless that would leave none for Class A.
-        if (class_a_takes_the_last_record()) {
-            Status const class_a = declare_sr_class(statusbar::srp::msrp::SR_CLASS_A, domain_.sr_class_priority, now);
-            Status const class_b = declare_sr_class(statusbar::srp::msrp::SR_CLASS_B, 2, now);
-            return class_a ? class_b : class_a;
         }
-        Status const class_b = declare_sr_class(statusbar::srp::msrp::SR_CLASS_B, 2, now);
-        Status const class_a = declare_sr_class(statusbar::srp::msrp::SR_CLASS_A, domain_.sr_class_priority, now);
-        return class_b ? class_a : class_b;
     }
 
     /// Whether Class B, declared first, would take a record Class A then
@@ -891,6 +881,15 @@ class MsrpHandler
     [[nodiscard]] auto class_a_takes_the_last_record() const noexcept -> bool
     {
         return participant_.domain_records_free() < 2 && participant_.find_domain(statusbar::srp::msrp::SR_CLASS_B) == nullptr;
+    }
+
+    /// The Domain's SR class alone (set_single_sr_class()), else Class B at its default priority 2 and
+    /// Class A at the Domain's priority, both on its VLAN. A class refused is the failure returned.
+    [[nodiscard]] auto declare_sr_classes(TimePoint now) -> Status
+    {
+        if (single_sr_class_) {
+            return declare_sr_class(domain_.sr_class_id, domain_.sr_class_priority, now);
+        }
     }
 
     /// Declare one SR class Domain on the handler's VLAN.
@@ -1637,13 +1636,17 @@ class MsrpHandler
         return vid >= 1 && vid <= 4094 && fv.sr_class_priority.get() <= 7;
     }
 
+    /// A Domain registered from the wire. Under adoption, a Class A Domain (the
+    /// Domain's own class under set_single_sr_class()) whose priority or VLAN
+    /// differs from ours becomes ours (see set_adopt_domain); anything else -
+    /// another class, the same values, a VID or priority outside what 802.1Q
+    /// allows - is noted and left alone, the Domain in force kept.
     /// A Domain registered from the wire. Under adoption, a Class A Domain
     /// whose priority or VLAN differs from ours becomes ours (see
-    /// set_adopt_domain); anything else - another class, the same values, a
-    /// VID or priority outside what 802.1Q allows - is noted and left alone,
-    /// the Domain in force kept.
     void on_remote_domain(statusbar::srp::msrp::DomainFirstValue const& fv, statusbar::srp::msrp::Operation const op)
-    {
+    {  // NOLINT(statusbar-block-statements) the adoption's checks, then the new Domain declared
+        uint8_t const followed = single_sr_class_ ? domain_.sr_class_id : uint8_t{statusbar::srp::msrp::SR_CLASS_A};
+        bool const our_class = fv.sr_class_id.get() == followed;
         bool const class_a = fv.sr_class_id.get() == statusbar::srp::msrp::SR_CLASS_A;
         bool const same = fv.sr_class_priority.get() == domain_.sr_class_priority && fv.sr_class_vid.get() == domain_.sr_class_vid;
         if (!adopt_domain_ || op != statusbar::srp::msrp::Operation::Register || !class_a || same || !adoptable(fv)) {
@@ -1813,6 +1816,7 @@ class MsrpHandler
     DomainInfo domain_;                      ///< the Domain in force (configured, or adopted from the wire)
     DomainInfo configured_domain_;           ///< what set_domain() gave; return_to_configured_domain() goes back to it
     bool adopt_domain_{false};               ///< Milan v1.3 4.2.7.2.1 Domain adoption (set_adopt_domain)
+    bool single_sr_class_{false};            ///< the Domain's SR class alone (set_single_sr_class)
     bool talker_waits_for_listener_{false};  ///< Milan v1.3 4.3.3.1 (set_talker_waits_for_listener)
     bool talker_addresses_valid_{true};      ///< Milan v1.3 4.3.3.1 condition 1 (set_talker_addresses_valid)
     statusbar::sg14::inplace_vector<TalkerStreamSrpInfo, MaxStreams> talker_streams_;
