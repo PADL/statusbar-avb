@@ -315,27 +315,7 @@ void TalkerStreams::transmit_am824(
     // The wire carries the presentation time as unsigned nanoseconds (and keeps 32 bits of it).
     auto const presentation_ns = static_cast<uint64_t>(realtime::GptpClock0::to_ns(presentation));
     avtp::Am824Pdu pdu{};
-    size_t const audio_bytes = serialize_am824(slot, pdu, frame, presentation, samples, src);
-    if (audio_bytes != 0) {
-        finish_am824(slot, pdu, frame, audio_bytes);
-    }
-}
 
-auto TalkerStreams::serialize_am824(
-    TalkerStreamSlot& slot,
-    avtp::Am824Pdu& pdu,
-    std::span<uint8_t> const frame,
-    realtime::GptpClock0::time_point const presentation,
-    uint32_t const samples,
-    std::span<float const> src) const -> size_t
-{
-    size_t const channels = slot.spec.format.channels;
-    // Nominal AM824 rate (CIP FDF) from the configured sample rate: hardcoding
-    // 96 kHz would mislabel a 48 kHz stream on the wire; value_or keeps the
-    // 96 kHz default for any unmapped rate.
-    auto const am824_rate = avtp::am824_sample_rate_from_hz(config_.sample_rate).value_or(avtp::Am824SampleRate::rate_96_khz);
-    pdu.init(slot.am824->stream_id, static_cast<uint8_t>(channels), am824_rate);
-    return avtp::am824_serialize_mbla(
         *slot.am824,
         pdu,
         frame.subspan(avtp::Am824Pdu::HEADER_LENGTH),
@@ -345,11 +325,6 @@ auto TalkerStreams::serialize_am824(
             for (size_t s = 0; s < dest.size(); ++s) {
                 dest[s] = src[(s * channels) + ch];
             }
-void TalkerStreams::finish_am824(
-    TalkerStreamSlot& slot, avtp::Am824Pdu& pdu, std::span<uint8_t> const frame, size_t const audio_bytes)
-{
-    pdu.stream_header.set_tu(wake_timestamp_uncertain());
-    pdu.stream_header.set_mr(next_mr(slot));
 }
 
 void TalkerStreams::transmit_aaf(
@@ -380,9 +355,17 @@ void TalkerStreams::transmit_aaf(
     span_store(frame.first(avtp::AafPdu::HEADER_LENGTH), pdu);
 }
 
+    avtp::Am824StreamOutputContext& ctx,
+    std::span<uint8_t> const frame,
     uint16_t const frames,
     uint64_t const first_index,
     uint64_t const pts_ns,
+    // The DBC is the sample index; build_packet_header adds the context's offset, already in pts_ns.
+    ctx.running_dbc = static_cast<uint32_t>(first_index);
+    ctx.build_packet_header(pdu, static_cast<uint8_t>(frames), pts_ns - ctx.presentation_offset_ns);
+    pdu.stream_header.set_tu(flags.timestamp_uncertain);
+    pdu.stream_header.set_mr(flags.media_clock_restart);
+    span_store(frame.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
 {
     avtp::CrfPdu pdu{};
     pdu.init_audio_sample(ctx.stream_id, ctx.base_frequency, ctx.pull, ctx.timestamp_interval, ctx.timestamps_per_packet);
@@ -442,14 +425,34 @@ auto serialize_am824_raw(
     uint64_t const first_index,
     uint64_t const pts_ns,
     StreamRawRenderFn const& render,
-    fill_crf_timestamps(media_clock, base_index, sample_stride, n_ts, 0, ts_data);
+{
+    uint8_t const channels = ctx.config.channel_count;
+    size_t const payload_len = static_cast<size_t>(frames) * channels * avtp::Am824Pdu::BYTES_PER_SAMPLE;
+    if (frames == 0 || frames > avtp::Am824Pdu::MAX_SAMPLES_PER_PACKET || channels == 0 || !render ||
+        frame.size() < avtp::Am824Pdu::HEADER_LENGTH + payload_len) {
+        return 0;
+    }
     // Render first: a refused packet must not consume a sequence number.
+        return 0;
+    }
+    return avtp::Am824Pdu::HEADER_LENGTH + payload_len;
+}
+
+auto TalkerStreams::transmit_am824_raw(
+    TalkerStreamSlot& slot,
     uint64_t const first_index,
     uint64_t const pts_ns,
     uint16_t const frames,
     StreamRawRenderFn const& render,
         return false;  // being re-shaped (reformat_stream), or not sending
     }
+    // Not zeroed: serialize_am824_raw writes every byte it sends.
+    return send_serialized(slot, *slot.am824, MAX_AUDIO_PAYLOAD, launch_time_ns, [&](std::span<uint8_t> const frame) {
+        return serialize_am824_raw(
+            *slot.am824, frame, frames, first_index, pts_ns, render, wake_timestamp_uncertain(), next_mr(slot));
+    });
+}
+
 {
     // Frames carry the SR class VID + PCP (untagged AVTP is in no SR class). The pcap stamp is the
     // gPTP wall-clock transmit time, so a capture shows avtp_ts - wall_clock = presentation_offset.
@@ -457,16 +460,15 @@ auto serialize_am824_raw(
     if (!send_or_hold(slot, frame, launch_time_ns)) {
     std::span<uint64_t> const timestamps) noexcept
 {
+    fill_crf_timestamps(media_clock, base_index, sample_stride, 0, timestamps);
 }
 
 void fill_crf_timestamps(
     ptpclient::MediaClockGenerator const& media_clock,
     uint64_t const base_index,
     uint32_t const sample_stride,
-    uint16_t const n_ts,
     int64_t const shift_ns,
     std::span<uint64_t> const timestamps) noexcept
-    std::span<uint8_t> ts_data) noexcept
 {
     // Timestamps come from the media clock, so the CRF conveys exactly our media
     // clock (event times, evenly spaced by sample_stride in the SAMPLE_RATE domain).

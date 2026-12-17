@@ -1408,6 +1408,11 @@ auto AvbEntityKit::change_stream_format(uint16_t const type, uint16_t const inde
 auto AvbEntityKit::reformat_stream(uint16_t const type, StreamSpec& spec, StreamSpec const& updated) -> uint8_t
 {
     bool const output = type == DESCRIPTOR_STREAM_OUTPUT;
+        return atdecc::AEM_STATUS_BAD_ARGUMENTS;  // a listed format this stream cannot carry (IEEE 1722.1-2021 Clause 7.4.9)
+    }
+    if (!is_audio_kind(updated.format.kind)) {
+        return atdecc::AEM_STATUS_NOT_SUPPORTED;
+    }
     // Milan v1.2 Section 5.4.2.7.
     if (output ? output_streaming(spec.index, gate_.told_time()) : input_running(spec.index)) {
         return atdecc::AEM_STATUS_STREAM_IS_RUNNING;
@@ -1435,6 +1440,12 @@ auto AvbEntityKit::reformat_stream(uint16_t const type, StreamSpec& spec, Stream
             (port_type == atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT && m.stream_index == updated.index &&
              m.stream_channel >= updated.format.channels);
     });
+    if (updated.format.kind != original.format.kind) {
+        rejoin_static_rx_groups();
+    }
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
 {
     bool const output = type == DESCRIPTOR_STREAM_OUTPUT;
     if (output) {
@@ -1457,9 +1468,108 @@ auto AvbEntityKit::reformat_stream(uint16_t const type, StreamSpec& spec, Stream
     }
 }
 
+auto AvbEntityKit::static_rx_group(StreamSpec const& spec) const noexcept -> ieee::Eui48
+{
+    auto const* const slot = is_audio_kind(spec.format.kind) ? std::as_const(*talker_).slot_of(spec.format.kind) : nullptr;
+    return slot != nullptr ? slot->dest_mac : ieee::Eui48{};
+}
+
+void AvbEntityKit::bind_crf_recovery(StreamSpec const& spec)
+{
+    auto const* slot = listener_->slot_for(spec.index);
+    if (slot != nullptr && !slot->on_crf && crf_recovery_input() == spec.index) {
+        listener_->set_crf(spec.index, crf_recovery_.make_consumer());
+        (void)listener_->set_timestamp_hold(spec.index, crf_recovery_.make_hold());  // free-wheel on tu
+    }
+}
+
+void AvbEntityKit::bind_stream_recovery(StreamSpec const& spec)
+{
+    auto const* slot = listener_->slot_for(spec.index);
+    auto* const clock = am824_clock_at(spec.index);
+    if (slot != nullptr && !slot->on_media_timestamp && clock != nullptr) {
+        (void)listener_->set_media_timestamps(spec.index, clock->recovery.make_counted_consumer());
+        (void)listener_->set_timestamp_hold(spec.index, clock->recovery.make_hold());  // free-wheel on tu
+    }
+}
+
+void AvbEntityKit::adopt_am824_clock_sources()
+{
+    auto const is_am824 = [this](uint16_t const input) {
+        return std::ranges::any_of(listener_specs_, [input](StreamSpec const& spec) {
+            return spec.index == input && spec.format.kind == StreamKind::am824;
+        });
+    };
+    for (uint16_t source = 0; source < clock_source_kinds_.size(); ++source) {
+        auto const input = clock_source_kinds_[source] == ClockSourceKind::InputStream
+            ? located_stream_input(storage_handler_.storage(), source)
+            : std::nullopt;
+        if (!input.has_value() || !is_am824(*input)) {
+            continue;
+        }
+        Am824ClockSource const at{.source = source, .input = *input};
+        if (!first_am824_clock_.located) {
+            first_am824_clock_.located = at;
+        } else {
+            further_am824_clocks_.emplace_back(sample_rate_, at);
+        }
+    }
+}
+
+auto AvbEntityKit::am824_clock_input(uint16_t const source) const noexcept -> std::optional<uint16_t>
+{
+    auto const is_it = [source](Am824Clock const& clock) { return clock.located && clock.located->source == source; };
+    if (is_it(first_am824_clock_)) {
+        return first_am824_clock_.located->input;
+    }
+    auto const further = std::ranges::find_if(further_am824_clocks_, is_it);
+    return further != further_am824_clocks_.end() ? std::optional{further->located->input} : std::nullopt;
+}
+
+auto AvbEntityKit::am824_clock_at(uint16_t const input) noexcept -> Am824Clock*
+{
+    auto const is_at = [input](Am824Clock const& clock) { return clock.located && clock.located->input == input; };
+    if (is_at(first_am824_clock_)) {
+        return &first_am824_clock_;
+    }
+    auto const further = std::ranges::find_if(further_am824_clocks_, is_at);
+    return further != further_am824_clocks_.end() ? &*further : nullptr;
+}
+
+auto AvbEntityKit::crf_clock_source_input() const -> std::optional<uint16_t>
+{
+    bool const of_input = crf_clock_source_index_ && clock_source_kind(*crf_clock_source_index_) == ClockSourceKind::InputStream;
+    return of_input ? located_stream_input(storage_handler_.storage(), *crf_clock_source_index_) : std::nullopt;
+}
+
+auto AvbEntityKit::crf_recovery_input() const -> std::optional<uint16_t>
+{
+    if (!crf_clock_source_index_) {
+        auto const* const first =
+            std::ranges::find(listener_specs_, StreamKind::crf, [](StreamSpec const& spec) { return spec.format.kind; });
+        return first != listener_specs_.end() ? std::optional{first->index} : std::nullopt;
+    }
+    auto const input = crf_clock_source_input();
+    bool const is_crf = std::ranges::any_of(
+        listener_specs_, [input](StreamSpec const& spec) { return spec.index == input && spec.format.kind == StreamKind::crf; });
+    return is_crf ? input : std::nullopt;
+}
+
+void AvbEntityKit::rejoin_static_rx_groups()
+{
+    if (listener_ == nullptr || !stream_ports_[0].valid()) {
+        return;
+    }
     StreamPort::Guard const guard{stream_ports_[0]};
+    for (size_t i = 0; i < rx_static_groups_.size() && i < listener_specs_.size(); ++i) {
+        auto const group = static_rx_group(listener_specs_[i]);
+        if (group != rx_static_groups_[i]) {
+            swap_static_rx_group(rx_static_groups_[i], group);
+        }
+    }
         // Best effort, as the RX handler's joins at the start: a group not joined only keeps its frames away.
         (void)stream_ports_[0].port().join_multicast(group);
+    }
 auto AvbEntityKit::talkers_fit(uint16_t const index, uint64_t const word) const noexcept -> bool
 {
     std::array const changed{RetimedFormat{.type = DESCRIPTOR_STREAM_OUTPUT, .index = index, .to = word}};
