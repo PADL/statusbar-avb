@@ -772,7 +772,7 @@ auto AvbEntityHost::entity_state_string() const -> std::string_view
 }
 
 //
-// Generic SM-callback wiring (no stream specifics), per AVB interface
+// Generic SM-callback wiring (no stream specifics)
 //
 
 void AvbEntityHost::wire_callbacks(uint16_t const i)
