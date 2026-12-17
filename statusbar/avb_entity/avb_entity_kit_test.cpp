@@ -1784,9 +1784,27 @@ TEST(avb_entity_kit_milan_talker, presentation_offset_through_the_entity)
     EXPECT_FALSE(m.kit.talker().stream_stopped(0));
 }
 
+// IEEE 802.1Q-2022 Clause 35.2.2.8.6: the Talker declares its port's latency at the link speed told,
+// and GET_STREAM_INFO reports the value it declares.
+TEST(avb_entity_kit_milan_talker, a_talker_advertise_declares_the_port_latency_at_the_link_speed)
 {
     MilanKit m{std::nullopt, 0x16};
     EXPECT_TRUE(m.start_ready());
+    m.kit.tell_link_speed(100);
+    // Every talker's frames queue in class A behind one 1542-octet frame; 80 ns an octet at 100 Mbit/s.
+    uint64_t octets = MAX_INTERFERING_FRAME_OCTETS;
+    for (auto const& spec : m.kit.talker_specs()) {
+        auto const tspec = m.kit.talker_tspec(spec);
+        octets += stream_interval_octets(tspec.max_frame_size, tspec.max_interval_frames);
+    }
+    auto const at_100 = static_cast<uint32_t>((octets * 80) + DEFAULT_TALKER_INTERNAL_LATENCY_NS + MAX_LINK_PROPAGATION_NS);
+    EXPECT_EQ(load_info(m.stream_info(0).body).first.msrp_accumulated_latency.get(), at_100);  // not declared yet
+    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
+    auto const* declared = m.kit.host().components().msrp_handler.get_talker_stream(m.sid(0));
+    EXPECT_TRUE(declared != nullptr);
+    EXPECT_EQ(declared != nullptr ? declared->accumulated_latency : 0U, at_100);
+}
+
 // Milan v1.3 Section 5.4.2.10.2: in the IEEE 1722.1-2021 layout an output reports the
 // AccumulatedLatency its Talker Advertise declares; Milan v1.2's keeps the offset.
 TEST(avb_entity_kit_milan_talker, the_2021_layout_reports_the_declared_accumulated_latency)
@@ -2679,6 +2697,7 @@ TEST(avb_entity_kit_formats, set_stream_format_reshapes_the_stream)
     m.format_status = atdecc::AEM_STATUS_SUCCESS;
 
     // Milan v1.2 Section 5.4.2.7: a streaming output keeps its format.
+    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
     m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
     EXPECT_TRUE(m.kit.output_streaming(0, MilanKit::raw_now()));
     size_t const asked = m.formats.size();
@@ -3972,6 +3991,7 @@ TEST(avb_entity_kit_milan_talker, listeners_are_notified_through_registering_not
     EXPECT_TRUE(m.start_ready());
     std::array<uint8_t, 0> none{};
     (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
     m.kit.end_cycle(0);  // the first look (Milan v1.3 Table 5.20: changes are told at a cycle's end)
     m.aem.clear();
 
@@ -4386,6 +4406,7 @@ TEST(avb_entity_kit_mappings, an_output_keeps_the_channels_its_static_map_names)
         m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, 8))),
         atdecc::AEM_STATUS_SUCCESS);
     // Streaming, STREAM_IS_RUNNING comes first.
+    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
     m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
     EXPECT_EQ(
         m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, 2))),
@@ -4878,6 +4899,7 @@ TEST(avb_entity_kit_kind, refused_while_running_and_for_crf)
     auto const set = [&m](uint16_t const type, uint16_t const index, uint64_t const word) {
         return m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(type, index, word));
     };
+    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
     m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
     EXPECT_TRUE(m.kit.output_streaming(0, MilanKit::raw_now()));
     EXPECT_EQ(set(DESCRIPTOR_STREAM_OUTPUT, 0, AM824_8CH_48K), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
