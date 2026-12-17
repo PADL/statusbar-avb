@@ -2139,7 +2139,6 @@ auto AvbEntityKit::bring_up_control_plane(net::MessageReactor& reactor, TimePoin
     // Bring up the shared control plane (net handlers + generic SM wiring),
     // then attach the stream-specific callbacks (hooks + ACMP + AEM handlers).
     }
-    log_to_control_plane();
     follow_configured_grandmaster();
     if (auto status = host_.start_control_plane(reactor, config_.interface_name, now); !status) {
         return status;
@@ -3419,6 +3418,7 @@ void AvbEntityKit::log_to_control_plane()
     if (listener_ != nullptr) {
         listener_->set_logger(host_.ctl_log());
     }
+    host_.set_local_atdecc_socket(config_.atdecc_socket_path, config_.atdecc_socket_mode);
             domains);
     }
     for (size_t index = 0; !priorities.empty() && index < domains; ++index) {
