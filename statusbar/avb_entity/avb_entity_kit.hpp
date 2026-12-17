@@ -641,7 +641,7 @@ class AvbEntityKit
     void restart_media_clock(uint16_t domain);
 
     // --- CRF-input media-clock slaving (kit phase 3c) -------------------------
-    /// The CLOCK_DOMAIN's active clock-source index (runtime SET_CLOCK_SOURCE
+    /// CLOCK_DOMAIN 0's active clock-source index (runtime SET_CLOCK_SOURCE
     /// state; the blob's authored default until a controller changes it).
     [[nodiscard]] auto active_clock_source() const noexcept -> uint16_t
     {
@@ -1562,6 +1562,9 @@ class AvbEntityKit
     void attach_control_plane(TimePoint now);
     /// Loggers, the local ATDECC socket and the saved settings, before the control plane starts.
     void prepare_control_plane();
+    /// config_.default_mcr_priorities onto the MVU handler's clock domains (Milan v1.3 Section 7.6.1.1).
+    void apply_default_mcr_priorities();
+    /// MAAP's addresses in "maap" mode (none offered until defended) and the declarations' timer.
     /// A reader that sends through @p handlers' ATDECC handler and finds a talker's MAC in their discovery database.
     [[nodiscard]] auto make_transit_times(nanoavb::NanoAvbNetHandlers& handlers) -> std::unique_ptr<TalkerTransitTimes>;
     /// @p atdecc offers the reader its AEM responses and ticks it.
@@ -1733,6 +1736,8 @@ class AvbEntityKit
     /// read by the data plane and GET_STREAM_INFO).
     std::array<std::atomic<uint32_t>, MAX_ENTITY_STREAMS> presentation_offset_ns_{};
     PresentationOffsetFn on_presentation_offset_changed_{};
+    ClockSourceFn on_clock_source_changed_{};
+    bool applying_local_clock_source_{false};  ///< request_clock_source(): the hook is not asked
     /// The STREAM_PORT_INPUTs with dynamic mappings, and the STREAM_PORT_OUTPUTs.
     std::vector<uint16_t> dynamic_input_ports_{};
     std::vector<uint16_t> dynamic_output_ports_{};
