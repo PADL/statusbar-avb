@@ -172,6 +172,20 @@ TEST(stream_port, a_handler_on_a_closed_port_is_finished)
     EXPECT_EQ(handler.fd(), -1);
 }
 
+    int64_t phc = 5'000'000'000;
+    port.set_phc_clock([&phc] { return phc; });
+    EXPECT_EQ(port.launch_time(5'000'500'000), int64_t{5'000'500'000});
+    phc = 0;
+    EXPECT_EQ(port.launch_time(5'000'400'000), int64_t{5'000'500'000});  // behind the last: held, in order
+    EXPECT_EQ(port.launch_time(5'000'600'000), int64_t{5'000'600'000});
+    EXPECT_EQ(port.launch_time(0), int64_t{0});
+    EXPECT_EQ(port.launch_order().steps(), uint64_t{0});
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{0});
+    phc = 5'000'700'000;
+    EXPECT_EQ(port.launch_time(5'000'100'000), int64_t{5'000'600'000});  // held and, with a reading, counted
+    EXPECT_EQ(port.launch_order().clamped(), uint64_t{1});
+}
+
 // The groups a handler joins at its start are joined in its constructor, which has nobody to tell.
 // It keeps how many the port would not join and the error the port gave for the first of them, so
 // the one that made the handler can warn and say why. A group that is not set is not joined at all.
