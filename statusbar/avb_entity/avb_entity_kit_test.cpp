@@ -124,6 +124,13 @@ auto make_blob(
     iface.priority1 = priority1;
     iface.clock_identity = clock_identity;
     w.add(0, DESCRIPTOR_AVB_INTERFACE, 0, make_const_span(iface));
+    if (identify) {
+        atdecc::aem::DescriptorControl control{};
+        control.control_type = atdecc::aem::CONTROL_TYPE_IDENTIFY;
+        control.control_value_type = 0x0001;  // CONTROL_LINEAR_UINT8
+        control.number_of_values = 1;
+        w.add(0, atdecc::aem::DESCRIPTOR_CONTROL, 0, wire(control));
+    }
     return w.write();
 }
 
@@ -2631,6 +2638,9 @@ TEST(avb_entity_kit_formats, bound_inputs_and_saved_formats)
         EXPECT_EQ(m.formats.size(), size_t{1});  // the saved format, through the hook
         EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_INPUT, 0), base_format(48000, 6));
         EXPECT_EQ(m.kit.listener()->slot_for(0)->spec.format.channels, uint16_t{6});
+        EXPECT_TRUE(m.kit.host().components().milan_acmp_listener->restore_binding(
+            atdecc::MilanBinding{.listener_unique_id = 0, .talker_entity_id = ieee::Eui64{}.from_uint64(0x0200001111110001ULL)},
+            sm::Clock::now()));
         EXPECT_TRUE(m.kit.input_running(0));
         EXPECT_EQ(
             m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_INPUT, 0, base_format(48000, 8))),
@@ -4129,6 +4139,9 @@ TEST(avb_entity_kit_mappings, default_change_persist_restore_and_formats)
         std::vector<nanoavb::DynamicAudioMapping> const swapped{mapping(1, 0), mapping(0, 1), mapping(0, 5)};
         EXPECT_TRUE(std::ranges::equal(held_input(m.kit), swapped));
         EXPECT_TRUE(routed.empty());  // the saved set restored, not told: the entity reads it
+        EXPECT_TRUE(m.kit.host().components().milan_acmp_listener->restore_binding(
+            atdecc::MilanBinding{.listener_unique_id = 0, .talker_entity_id = ieee::Eui64{}.from_uint64(0x0200001111110001ULL)},
+            sm::Clock::now()));
         EXPECT_TRUE(m.kit.input_running(0));
         // Bound: the format stays, the mappings change.
         EXPECT_EQ(map_command(m, false, {mapping(0, 5)}), atdecc::AEM_STATUS_SUCCESS);
