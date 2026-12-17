@@ -148,6 +148,10 @@ class MaapAddressAcquirer
 {
   public:
     using ReadyFn = statusbar::sg14::inplace_function<void(sm::TimePoint), 32>;
+    /// Called on the reactor thread when the block is no longer defended (a
+    /// conflict, a Link Up re-probe, the stop), after each stream's ACMP
+    /// destination address has been zeroed (Milan v1.2 Table 5.3), told the reactor time.
+    using LostFn = statusbar::sg14::inplace_function<void(sm::TimePoint), 32>;
     /// Called on the reactor thread with ready() at each change: a set-up that gates, a block defended or lost, stop().
     /// Not for the state at install; a later install replaces an earlier one, an empty function removes it. It must
     /// not throw.
@@ -185,11 +189,12 @@ class MaapAddressAcquirer
         std::span<uint16_t const> const stream_indices,
         logging::Logger const log,
         ReadyFn on_addresses_ready,
+        LostFn on_addresses_lost = {},
         sm::TimePoint const now = sm::Clock::now(),
         std::string_view const range_file = {},
         std::optional<int64_t> const realtime_ns = std::nullopt) -> Status
     {
-        begin_setup(log, stream_indices, std::move(on_addresses_ready), now);
+        begin_setup(log, stream_indices, std::move(on_addresses_ready), std::move(on_addresses_lost), now);
         range_file_ = std::string{range_file};
         // One allocation covering all talker streams; the seed spreads our
         // initial draw per station and per boot.
@@ -284,7 +289,11 @@ class MaapAddressAcquirer
     }
 
     void begin_setup(
-        logging::Logger const log, std::span<uint16_t const> const stream_indices, ReadyFn on_ready, sm::TimePoint const now)
+        logging::Logger const log,
+        std::span<uint16_t const> const stream_indices,
+        ReadyFn on_ready,
+        LostFn on_lost,
+        sm::TimePoint const now)
     {
         log_ = log;
         stop(now);  // a set-up still standing is retired first
@@ -293,6 +302,7 @@ class MaapAddressAcquirer
             (void)indices_.try_push_back(idx);
         }
         on_addresses_ready_ = std::move(on_ready);
+        on_addresses_lost_ = std::move(on_lost);
     }
 
     /// Hand the handler to the reactor, which owns it from here: acquisition
@@ -370,7 +380,7 @@ class MaapAddressAcquirer
                     on_addresses_ready_(sm::TimePoint{std::chrono::nanoseconds{now_ns}});
                 }
             });
-        handler.set_on_lost([this, &components](ieee::Eui48 const& start, uint16_t /*count*/) {
+        handler.set_on_lost([this, &components](ieee::Eui48 const& start, uint16_t /*count*/, int64_t const now_ns) {
             // A conflict, a Link Up re-probing the range, or the stop: the TX
             // gate closes until a block is defended (on_acquired re-opens it),
             // and a talker that declares on demand withdraws its Talker
@@ -379,6 +389,9 @@ class MaapAddressAcquirer
             set_ready(false);
             components.msrp(avb_interface_).set_talker_addresses_valid(false);
             log_->warning("maap: no longer defending {:012x}; stream TX gated", start.to_uint64());
+            if (on_addresses_lost_) {
+                on_addresses_lost_(sm::TimePoint{std::chrono::nanoseconds{now_ns}});  // the reactor's clock, as on_acquired
+            }
         });
     }
 
@@ -425,6 +438,7 @@ class MaapAddressAcquirer
     std::atomic<bool> ready_{true};
     sg14::inplace_vector<uint16_t, MAX_ENTITY_STREAMS> indices_{};
     ReadyFn on_addresses_ready_{};
+    LostFn on_addresses_lost_{};
     ReadyChangedFn on_ready_changed_{};
     std::optional<logging::Logger> log_{};  ///< set by setup (Logger is not default-constructible)
     std::string range_file_{};              ///< empty: nothing saved, every start draws afresh
