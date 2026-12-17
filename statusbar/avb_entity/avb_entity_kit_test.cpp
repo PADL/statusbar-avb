@@ -2346,6 +2346,18 @@ TEST(avb_entity_kit_persistence, presentation_offset_survives_a_rebuild)
     std::filesystem::remove_all(dir);
 }
 
+// The text form of default_mcr_priorities: comma-separated octets, empty for none
+TEST(avb_entity_kit, default_mcr_priorities_parse)
+{
+    EXPECT_TRUE(parse_default_mcr_priorities("224") == std::vector<uint8_t>{224});
+    EXPECT_TRUE(parse_default_mcr_priorities("224,0,255") == (std::vector<uint8_t>{224, 0, 255}));
+    EXPECT_TRUE(parse_default_mcr_priorities("")->empty());
+    EXPECT_FALSE(parse_default_mcr_priorities("256").has_value());
+    EXPECT_FALSE(parse_default_mcr_priorities("224,").has_value());
+    EXPECT_FALSE(parse_default_mcr_priorities("-1").has_value());
+    EXPECT_FALSE(parse_default_mcr_priorities("0x10").has_value());
+}
+
 // A file for another entity model is discarded (and rewritten for this one);
 // a corrupt file is kept as .bad and the kit starts fresh
 TEST(avb_entity_kit_persistence, other_model_and_corrupt_files)
@@ -2996,6 +3008,36 @@ TEST(avb_entity_kit_formats, a_told_link_speed_sets_the_class_a_budget)
     EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), base_format(48000, 8));
 }
 
+// --- The Milan listener -------------------------------------------------------
+
+namespace {
+
+ieee::Eui64 const BINDING_CONTROLLER = ieee::Eui64{}.from_uint64(0x001B92FFFE00C001ULL);
+
+namespace sif = atdecc::aem::stream_info_flags;
+
+}  // namespace
+
+// BIND_RX answered at once; the probe makes the talker declare; the listener
+// settles and declares Ready; UNBIND withdraws without a DISCONNECT_TX.
+
+// Settled before the talker's Advertise reaches it, the listener declares
+// nothing (Milan v1.2 Section 5.3.8.5); once registered, Listener Ready
+
+// START/STOP_STREAMING on a bound input (Milan v1.2 Sections 5.4.2.19-20):
+// stopped discards the stream's AVTPDUs and shows STREAMING_WAIT; no effect
+// on an unbound input; outputs still refuse them
+
+// A locked entity accepts BIND_RX / UNBIND_RX only from the locking controller
+
+// A sink settled on a VID other than the Class A one joins it with MVRP,
+// and leaves it when it unsettles (Milan v1.2 Section 4.4.1)
+
+// [avb] milan = false keeps the classic listener: CONNECT_RX relayed as
+// CONNECT_TX, no Milan sink bound
+
+// The bound state is saved and restored: PRB_W_AVAIL until the talker
+// advertises, then a probe (Milan v1.2 Sections 5.3.8.2-3, 5.3.8.7, 5.5.3.5.2).
 
 // --- Counters, GET_AS_PATH and GET_AVB_INFO ----------------------------------
 
@@ -3087,6 +3129,10 @@ TEST(avb_entity_kit_formats, milan_v1_3_tspec)
 
 // Milan v1.2 Table 5.16: the input's ten counters; zeroed when it becomes
 // bound (Section 5.3.8.10), not when it is unbound; the fold counts intervals.
+
+// A CRF input locks on a steady timestamp step (timestamp_interval events, IEEE 1722-2016
+// Clause 10.4) and unlocks on a lost PDU; a PDU of another format is discarded (Milan v1.2
+// Section 4.4.2.2) and counted in UNSUPPORTED_FORMAT.
 
 // GET_AS_PATH (Milan v1.2 Section 5.4.2.24) from the Announces' path trace,
 // and its notification; GET_AVB_INFO notified asynchronously when the
@@ -4142,6 +4188,66 @@ TEST(avb_entity_kit_kind, refused_while_running_and_for_crf)
     EXPECT_EQ(held(), 0);
 }
 
+// ---- Clock sources and clock domain lock (IEEE 1722.1-2021 Clauses 7.2.32, 7.4.23-24, 7.4.42) ----
+
+namespace {
+
+/// make_blob(1, 1) plus three CLOCK_SOURCEs and two CLOCK_DOMAINs: domain 0 lists sources 0 and 1,
+/// domain 1 sources 1 and 2, each at its first.
+auto make_clock_domains_blob() -> std::vector<uint8_t>
+{
+    auto const base = make_blob(1, 1);
+    auto const storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{base});
+    nanoavb::AemBlobWriter w;
+    for (uint16_t const type : {DESCRIPTOR_ENTITY, DESCRIPTOR_CONFIGURATION, DESCRIPTOR_AVB_INTERFACE}) {
+        w.add(0, type, 0, *storage->get_descriptor(0, type, 0));
+    }
+    for (uint16_t const type : {DESCRIPTOR_STREAM_OUTPUT, DESCRIPTOR_STREAM_INPUT}) {
+        for (uint16_t index = 0; index < 2; ++index) {
+            w.add(0, type, index, *storage->get_descriptor(0, type, index));
+        }
+    }
+    for (uint16_t index = 0; index < 3; ++index) {
+        atdecc::aem::DescriptorClockSource source{};
+        source.descriptor_index = index;
+        w.add(0, atdecc::aem::DESCRIPTOR_CLOCK_SOURCE, index, make_const_span(source));
+    }
+    for (uint16_t index = 0; index < 2; ++index) {
+        atdecc::aem::DescriptorClockDomain domain{};
+        domain.descriptor_index = index;
+        domain.clock_source_index = index;
+        (void)domain.push_clock_source(index);
+        (void)domain.push_clock_source(static_cast<uint16_t>(index + 1));
+        w.add(0, atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, index, wire(domain));
+    }
+    return w.write();
+}
+
+/// The SET/GET_CLOCK_SOURCE body for CLOCK_DOMAIN @p domain and source @p source.
+auto clock_source_body(uint16_t const domain, uint16_t const source) -> std::array<uint8_t, 8>
+{
+    return {
+        0x00,
+        static_cast<uint8_t>(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN),
+        0x00,
+        static_cast<uint8_t>(domain),
+        0x00,
+        static_cast<uint8_t>(source),
+        0x00,
+        0x00};
+}
+
+/// GET_CLOCK_SOURCE of CLOCK_DOMAIN @p domain: its clock_source_index.
+auto get_clock_source(MilanKit& m, uint16_t const domain) -> uint16_t
+{
+    auto const body = clock_source_body(domain, 0);
+    auto const r = m.aem_command(atdecc::AEM_COMMAND_GET_CLOCK_SOURCE, std::span{body}.first(4));
+    EXPECT_EQ(r.status, atdecc::AEM_STATUS_SUCCESS);
+    return r.body.size() >= 6 ? static_cast<uint16_t>((r.body[4] << 8U) | r.body[5]) : uint16_t{0xFFFF};
+}
+
+}  // namespace
+
 // Milan v1.3 Sections 5.4.4.2 and 5.4.4.4: SET_SYSTEM_UNIQUE_ID and SET_MEDIA_CLOCK_REFERENCE_INFO are
 // non-volatile: a rebuilt kit answers what the last run was given.
 TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
@@ -4176,23 +4282,143 @@ TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
     std::filesystem::remove_all(dir);
 }
 
+// SET_CLOCK_SOURCE on CLOCK_DOMAIN 1 reaches the entity's hook; GET_CLOCK_SOURCE reports it, it is
+// notified and saved, and the saved source reaches the hook again at the next start.
+TEST(avb_entity_kit_clock_source, set_clock_source_on_domain_one_reaches_the_host)
+{
+    auto const dir = state_dir("clock-source");
+    auto const path = kit_state_path(dir, 0x80);
+    std::vector<std::pair<uint16_t, uint16_t>> calls;
+    auto const hook = [&calls](uint16_t const domain, uint16_t const source) -> uint8_t {
+        calls.emplace_back(domain, source);
         return atdecc::AEM_STATUS_SUCCESS;
     };
     {
+        PersistentKit m{path, 0x80, std::nullopt, make_clock_domains_blob()};
+        m.kit.set_on_clock_source_changed(hook);
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(calls.empty());
+        EXPECT_EQ(get_clock_source(m, 1), uint16_t{1});
+        register_other_controller(m);
+        EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, clock_source_body(1, 2)), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(calls == (std::vector<std::pair<uint16_t, uint16_t>>{{1, 2}}));
+        EXPECT_EQ(m.kit.clock_source(1).value_or(0), uint16_t{2});
+        EXPECT_EQ(get_clock_source(m, 1), uint16_t{2});
+        EXPECT_EQ(m.kit.active_clock_source(), uint16_t{0});  // domain 0's is unchanged
+        EXPECT_EQ(unsolicited(m.aem, atdecc::AEM_COMMAND_SET_CLOCK_SOURCE).size(), size_t{1});
+        // A source the domain does not list never reaches the hook.
+        EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, clock_source_body(1, 0)), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+        EXPECT_EQ(calls.size(), size_t{1});
+    }
+    calls.clear();
+    {
+        PersistentKit m{path, 0x80, std::nullopt, make_clock_domains_blob()};
+        m.kit.set_on_clock_source_changed(hook);
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(calls == (std::vector<std::pair<uint16_t, uint16_t>>{{1, 2}}));
+        EXPECT_EQ(m.kit.clock_source(1).value_or(0), uint16_t{2});
+        EXPECT_FALSE(m.kit.clock_source(2).has_value());
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// A refused SET_CLOCK_SOURCE answers the hook's status and changes, notifies and saves nothing; on
+// domain 0 an accepted one is the active source media_rate() reads.
+TEST(avb_entity_kit_clock_source, a_vetoed_clock_source_leaves_the_domain_unchanged)
+{
+    auto const dir = state_dir("clock-source-veto");
+    auto const path = kit_state_path(dir, 0x81);
+    PersistentKit m{path, 0x81, std::nullopt, make_clock_domains_blob()};
+    m.kit.set_on_clock_source_changed([](uint16_t const domain, uint16_t) -> uint8_t {
+        return domain == 1 ? atdecc::AEM_STATUS_NOT_SUPPORTED : atdecc::AEM_STATUS_SUCCESS;
+    });
+    EXPECT_TRUE(m.start_ready());
+    register_other_controller(m);
+    EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, clock_source_body(1, 2)), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(get_clock_source(m, 1), uint16_t{1});
+    EXPECT_TRUE(unsolicited(m.aem, atdecc::AEM_COMMAND_SET_CLOCK_SOURCE).empty());
+    EXPECT_TRUE(m.kit.collect_persistent_state().clock_sources.empty());
+
+    EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, clock_source_body(0, 1)), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(m.kit.active_clock_source(), uint16_t{1});
+    EXPECT_EQ(m.kit.collect_persistent_state().clock_sources.size(), size_t{1});
+    std::filesystem::remove_all(dir);
+}
+
+// A source the entity applied itself is reported by GET_CLOCK_SOURCE, notified and saved without
+// reaching its hook; a source the domain does not list is refused and changes nothing.
+TEST(avb_entity_kit_clock_source, a_host_clock_source_is_notified_without_the_hook)
+{
+    auto const dir = state_dir("clock-source-host");
+    auto const path = kit_state_path(dir, 0x83);
+    PersistentKit m{path, 0x83, std::nullopt, make_clock_domains_blob()};
+    int calls = 0;
+    m.kit.set_on_clock_source_changed([&calls](uint16_t, uint16_t) -> uint8_t {
+        ++calls;
         return atdecc::AEM_STATUS_SUCCESS;
     });
     EXPECT_TRUE(m.start_ready());
     register_other_controller(m);
+    EXPECT_EQ(m.kit.request_clock_source(1, 2), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(calls, 0);
+    EXPECT_EQ(get_clock_source(m, 1), uint16_t{2});
+    EXPECT_EQ(unsolicited(m.aem, atdecc::AEM_COMMAND_SET_CLOCK_SOURCE).size(), size_t{1});
+    EXPECT_EQ(m.kit.collect_persistent_state().clock_sources.size(), size_t{1});
+
+    EXPECT_EQ(m.kit.request_clock_source(1, 0), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(get_clock_source(m, 1), uint16_t{2});
     // A source the host has applied is followed while locked under milan13.
     EXPECT_EQ(lock_entity(m), atdecc::AEM_STATUS_SUCCESS);
     m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
     EXPECT_EQ(m.kit.request_clock_source(1, 2), atdecc::AEM_STATUS_SUCCESS);
     EXPECT_EQ(lock_entity(m, true), atdecc::AEM_STATUS_SUCCESS);
     m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::classic);
+    // A controller's change still asks the hook.
+    EXPECT_EQ(m.aem_packet(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, clock_source_body(1, 1)), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(calls, 1);
+    std::filesystem::remove_all(dir);
+}
+
+{
+    using atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN;
+    MilanKit m{std::nullopt, 0x82, true, make_clock_domains_blob()};
     EXPECT_TRUE(m.start_ready());
     std::array<uint8_t, 0> none{};
     (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    m.aem.clear();
+    int64_t now_ns = MilanKit::steady_ns();
+    EXPECT_EQ(counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 1).counters_valid.get(), 0U);  // not reported yet
+
+    EXPECT_TRUE(m.kit.notify_clock_domain_locked(1, false));  // already unlocked: no transition
+    auto c = counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 1);
+    EXPECT_EQ(c.counters_valid.get(), 0x3U);
+    EXPECT_EQ(c.counters[0].get(), 0U);
+    EXPECT_EQ(c.counters[1].get(), 0U);
+    EXPECT_TRUE(m.kit.notify_clock_domain_locked(1, true));
+    EXPECT_TRUE(m.kit.notify_clock_domain_locked(1, true));
+    EXPECT_TRUE(m.kit.notify_clock_domain_locked(1, false));
+    EXPECT_TRUE(m.kit.notify_clock_domain_locked(1, true));
+    c = counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 1);
+    EXPECT_EQ(c.counters[0].get(), 2U);  // LOCKED
+    EXPECT_EQ(c.counters[1].get(), 1U);  // UNLOCKED
+TEST(avb_entity_kit_clock_source, a_released_clock_domain_hands_its_counters_back)
+{
+    using atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN;
+    MilanKit m{std::nullopt, 0x83, true, make_clock_domains_blob()};
     EXPECT_TRUE(m.start_ready());
+
+    // Domain 1 released while locked counts UNLOCKED, so its next lock counts again.
+    EXPECT_TRUE(m.kit.notify_clock_domain_locked(1, true));
+    EXPECT_EQ(counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 1).counters_valid.get(), 0x3U);
+    EXPECT_TRUE(m.kit.release_clock_domain_lock(1));
+    EXPECT_EQ(counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 1).counters_valid.get(), 0U);
+    EXPECT_TRUE(m.kit.notify_clock_domain_locked(1, true));
+    c = counters_of(m, DESCRIPTOR_CLOCK_DOMAIN, 1);
+    EXPECT_EQ(c.counters[0].get(), 2U);
+    EXPECT_EQ(c.counters[1].get(), 1U);
+    EXPECT_FALSE(m.kit.release_clock_domain_lock(2));
+}
+
 #if defined(__linux__)
 namespace {
 

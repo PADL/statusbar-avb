@@ -75,6 +75,16 @@ constexpr uint16_t PORT_FLAGS_SAMPLE_RATE_CONV = 0x0002 | 0x0004;
 /// SET_CLOCK_SOURCE's body (IEEE 1722.1-2021 Clause 7.4.23.1): CLOCK_DOMAIN, its index, the source, reserved.
 auto clock_source_command(uint16_t const clock_domain_index, uint16_t const clock_source_index) -> std::array<uint8_t, 8>
 {
+    std::array<uint8_t, 8> body{};
+    span_store(std::span{body}.subspan(0, 2), atdecc::doublet_t{atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN});
+    span_store(std::span{body}.subspan(2, 2), atdecc::doublet_t{clock_domain_index});
+    span_store(std::span{body}.subspan(4, 2), atdecc::doublet_t{clock_source_index});
+    return body;
+}
+
+/// Descriptor (@p type, @p index) of configuration 0.
+auto descriptor_id(uint16_t const type, uint16_t const index) -> nanoavb::DescriptorId
+{
     return nanoavb::DescriptorId{
         .ref = {.configuration_index = 0, .descriptor_type = type, .descriptor_index = index}, .symbol = 0};
 }
@@ -536,8 +546,6 @@ void AvbEntityKit::install_storage_hooks()
         [this](uint16_t const unit, uint32_t const rate) -> uint8_t { return change_sampling_rate(unit, rate); });
     // SET_CLOCK_SOURCE (IEEE 1722.1-2021 Clause 7.4.23) on any CLOCK_DOMAIN: a source the entity
     // runs, then the entity's hook; domain 0's active source is what media_rate() reads per tick.
-    // Kit phase 3c: a controller's SET_CLOCK_SOURCE switches the active
-    // source; the media thread reads it per tick (media_rate()).
     storage_handler_.set_on_clock_source_changed(
         [this](uint16_t const domain, uint16_t const source) -> uint8_t { return change_clock_source(domain, source); });
 }
@@ -547,6 +555,9 @@ auto AvbEntityKit::change_clock_source(uint16_t const domain, uint16_t const sou
     // IEEE 1722.1-2021 Table 7-126: "the target of the command is not supported".
     if (domain == 0 && !clock_source_runs(source)) {
         return atdecc::AEM_STATUS_NOT_SUPPORTED;
+    }
+    if (auto const status = ask_clock_source_hook(domain, source); status != atdecc::AEM_STATUS_SUCCESS) {
+        return status;
     }
     // The two clock sources of a CRF pair are one clock (Milan v1.3 8.3.2.3.3): from one to the other
     // restarts nothing.
@@ -2019,6 +2030,16 @@ auto AvbEntityKit::request_entity_name(std::string_view const name) -> uint8_t
     std::array<uint8_t, 8 + atdecc::aem::AtdeccString::LENGTH> body{};
     std::ranges::copy(name, body.begin() + 8);
     return aem.apply_local_name(body);
+}
+
+auto AvbEntityKit::request_clock_source(uint16_t const clock_domain_index, uint16_t const clock_source_index) -> uint8_t
+{
+    auto& aem = host_.components().aem_handler;
+    auto const body = clock_source_command(clock_domain_index, clock_source_index);
+    applying_local_clock_source_ = true;
+    auto const status = aem.follow_local_descriptor_value(atdecc::AEM_COMMAND_SET_CLOCK_SOURCE, body);  // never refused
+    applying_local_clock_source_ = false;
+    return status;
 }
 
 auto AvbEntityKit::request_audio_mappings(
@@ -3981,6 +4002,19 @@ void AvbEntityKit::log_to_control_plane()
         listener_->set_logger(host_.ctl_log());
     }
     host_.set_local_atdecc_socket(config_.atdecc_socket_path, config_.atdecc_socket_mode);
+    // The vendor's defaults, then the saved settings, before the entity shows itself to the network.
+    apply_default_mcr_priorities();
+    load_persistent_state();
+}
+
+void AvbEntityKit::apply_default_mcr_priorities()
+{
+    auto const& priorities = config_.default_mcr_priorities;
+    size_t const domains = clock_domain_count();
+    if (domains != 0 && priorities.size() > domains) {
+        host_.ctl_log().warning(
+            "kit: {} default media clock reference priorities for {} clock domain(s): the rest ignored",
+            priorities.size(),
             domains);
     }
     for (size_t index = 0; !priorities.empty() && index < domains; ++index) {
