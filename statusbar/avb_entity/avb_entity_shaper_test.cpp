@@ -229,9 +229,60 @@ TEST(shaper_mqprio, refuses_bad_priorities)
 
 TEST(shaper_cbs, frame_sizes_and_bandwidth)
 {
+    // Class B: 4000 frames/s: 211 x 8 x 4000 / 1000 = 6752 kbit/s
+    EXPECT_EQ(stream_bandwidth_kbps(aaf, CLASS_B_INTERVALS_PER_SEC), uint32_t{6752});
+    // MFS 100 -> 142 octets; 3 frames per 250 us: 142 x 8 x 3 x 4000 / 1000 = 13632.
+    EXPECT_EQ(
+        stream_bandwidth_kbps(TSpec{.max_frame_size = 100, .max_interval_frames = 3}, CLASS_B_INTERVALS_PER_SEC), uint32_t{13632});
+    // Rounds up: one 142-octet frame a second is 142 x 8 / 1000 = 1.136 -> 2 kbit/s
     EXPECT_EQ(stream_bandwidth_kbps(TSpec{.max_frame_size = 100, .max_interval_frames = 1}, 1), uint32_t{2});
 }
 
+// class A bandwidth the CBS is configured with, for 1 to 32 channels.
+TEST(shaper_cbs, milan_table_4_4)
+{
+    struct Row
+    {
+        avtp::AafFormat format;
+        uint32_t rate;
+        uint32_t bytes_per_channel;  // per PDU: samples x sample size
+        uint32_t kbps_per_channel;
+    };
+    std::array<Row, 6> const rows{{
+        {avtp::AafFormat::int_32bit, 48000, 24, 1536},
+        {avtp::AafFormat::int_32bit, 96000, 48, 3072},
+        {avtp::AafFormat::int_32bit, 192000, 96, 6144},
+        {avtp::AafFormat::int_24bit, 48000, 18, 1152},
+        {avtp::AafFormat::int_24bit, 96000, 36, 2304},
+        {avtp::AafFormat::int_24bit, 192000, 72, 4608},
+    }};
+    for (auto const& row : rows) {
+        for (uint16_t n = 1; n <= 32; ++n) {
+            StreamSpec spec = aaf_8ch_48k_int24();
+            spec.format.aaf_format = row.format;
+            spec.format.sample_rate_hz = row.rate;
+            spec.format.channels = n;
+            uint32_t const mfs = (row.bytes_per_channel * n) + 24;
+            if (mfs > 1500) {
+                continue;  // past the MTU: not a stream the model allows
+            }
+            auto const tspec = AvbEntityKit::talker_tspec(spec, true);
+            EXPECT_EQ(uint32_t{tspec.max_frame_size}, mfs);
+            EXPECT_EQ(tspec.max_interval_frames, uint16_t{1});
+            // The column's linear formula holds while the frame is past the
+            // 68-octet minimum; below it the notes' rule 2 pads the frame.
+            uint32_t const expected = (mfs + 22 < 68) ? 5696 : (row.kbps_per_channel * n) + 4288;
+            EXPECT_EQ(stream_bandwidth_kbps(tspec, CLASS_A_INTERVALS_PER_SEC), expected);
+        }
+    }
+    auto const crf = AvbEntityKit::talker_tspec(crf_one_timestamp(), true);
+    EXPECT_EQ(crf.max_frame_size, uint16_t{28});
+    EXPECT_EQ(stream_bandwidth_kbps(crf, CLASS_A_INTERVALS_PER_SEC), uint32_t{5696});
+}
+
+TEST(shaper_cbs, class_a_aaf_and_crf_on_a_gigabit_link)
+{
+    // One 8-channel 48 kHz INT_24 AAF stream and the CRF, 1 Gbit/s, MTU 1500 interfering:
     // idleSlope 19136, sendSlope -980864, hiCredit 30, loCredit -206 (docs/SHAPER.md).
     std::array<TSpec, 2> const streams{worked_tspec(aaf_8ch_48k_int24()), worked_tspec(crf_one_timestamp())};
     auto const a = class_a_cbs(streams, 1'000'000, 1500);
@@ -272,6 +323,7 @@ TEST(shaper_cbs, class_b_sees_class_a_as_interference)
     EXPECT_TRUE(class_b_cbs({}, a, 1'000'000, 1500).empty());
 }
 
+// Arithmetic in docs/SHAPER.md ("Worked examples").
 TEST(shaper_cbs, class_a_at_the_kits_stream_bound)
 {
     auto aaf = aaf_8ch_48k_int24();
@@ -280,6 +332,10 @@ TEST(shaper_cbs, class_a_at_the_kits_stream_bound)
     EXPECT_EQ(a.idleslope_kbps, int32_t{680960});
     EXPECT_EQ(a.sendslope_kbps, int32_t{-319040});
     EXPECT_EQ(a.hicredit, int32_t{1051});
+    EXPECT_EQ(a.max_frame_size, uint32_t{643});
+    EXPECT_TRUE(a.idleslope_kbps < 750'000);
+
+    aaf.format.aaf_format = avtp::AafFormat::int_32bit;
 }
 
 // The placeholder at half the 75% SR budget, 1 Gbit/s, MTU 1500 (wire frame 1542): idleSlope
@@ -324,6 +380,7 @@ TEST(shaper_cbs, placeholders)
     // placeholder falls to its 1% floor.
     auto aaf = aaf_8ch_48k_int24();
     aaf.format.channels = 32;
+    aaf.format.aaf_format = avtp::AafFormat::int_32bit;
     EXPECT_EQ(cbs_targets(wide, {}, 1'000'000, 1500).class_b.idleslope_kbps, int32_t{10'000});
 }
 
@@ -332,6 +389,7 @@ TEST(shaper_cbs, placeholders)
 TEST(shaper_cbs, one_int32_talker_as_captured_on_an_i210)
 {
     auto aaf = aaf_8ch_48k_int24();
+    aaf.format.aaf_format = avtp::AafFormat::int_32bit;
     EXPECT_EQ(streams[0].max_frame_size, uint16_t{217});
     auto const targets = cbs_targets(streams, {}, 1'000'000, 1500);
     EXPECT_EQ(targets.class_a.idleslope_kbps, int32_t{16576});
