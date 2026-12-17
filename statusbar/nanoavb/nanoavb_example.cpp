@@ -824,7 +824,6 @@ void watch_grandmaster(
     statusbar::nanoavb::NanoAvbNetHandlers& net_handlers,
     SupervisedNanoAvb& supervised)
 {
-    auto original_gm_callback = net_handlers.gptp_handler().grandmaster_identity();
     net_handlers.gptp_handler().set_callbacks(statusbar::nanoavb::GptpAnnounceCallbacks{
         .grandmaster_id_changed = [&components, &supervised](
                                       int64_t now_ns,
@@ -840,12 +839,10 @@ void watch_grandmaster(
                 announce.grandmaster_priority2.get(),
                 announce.steps_removed.get());
 
-            // Update ADP advertiser with new grandmaster info
-            components.adp_advertiser.set_gptp_info(grandmaster_id, 0);
-            components.adp_advertiser.notify_entity_changed();
+            // ADP and GET_AVB_INFO follow the grandmaster in the Announce's domain
+            auto const sm_now = TimePoint{std::chrono::nanoseconds{now_ns}};
 
             // Notify state machine
-            auto const sm_now = TimePoint{std::chrono::nanoseconds{now_ns}};
             supervised.on_gptp_announce(sm_now, true);
         }});
 }
@@ -887,13 +884,14 @@ void shut_down(
 {
     std::print("\n\nShutting down...\n");
 
-    // Notify state machine of shutdown (simulated link down)
+    // Stop ADP while the link is up (sends Entity Departing), then notify the
+    // state machine of shutdown (simulated link down)
     auto stop_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
+    if (components.adp_advertiser.state() != statusbar::nanoavb::AdpAdvertiserState::Stopped) {
+        components.adp_advertiser.stop(stop_time);
+        std::print("ADP: Sent Entity Departing\n");
+    }
     supervised.on_link_down(stop_time);
-
-    // Stop ADP advertising (sends Entity Departing)
-    components.adp_advertiser.stop(stop_time);
-    std::print("ADP: Sent Entity Departing\n");
 
     // Print final status including wake statistics and state machine states
     print_final_status(
@@ -954,10 +952,17 @@ auto run_with_reactor(
     return run_loops(config, components, net_handlers, supervised, reactor, ptp_wake_count, *ctx_result);
 }
 
-// Add network handlers to reactor, and set up signal handlers for clean shutdown
-void prepare_reactor(statusbar::nanoavb::NanoAvbNetHandlers& net_handlers, statusbar::net::MessageReactor& reactor)
+// Add network handlers to reactor first (the callbacks reach the handlers it opens),
+// wire up the callbacks between components and handlers, set up signal handlers
+void prepare_reactor(
+    Config const& config,
+    statusbar::nanoavb::NanoAvbComponents& components,
+    statusbar::nanoavb::NanoAvbNetHandlers& net_handlers,
+    statusbar::net::MessageReactor& reactor)
 {
     net_handlers.add_to_reactor(reactor);
+    net_handlers.print_warnings(config.interface_name);
+    statusbar::nanoavb::setup_nanoavb_callbacks(components, net_handlers);
     statusbar::realtime::setup_shutdown_signal_handlers();
 }
 
@@ -972,7 +977,7 @@ auto run_supervised(
     // Create message reactor with shutdown flag and monotonic clock
     statusbar::itc::StopToken shutdown_flag{};
     statusbar::net::MessageReactor reactor{shutdown_flag, statusbar::net::monotonic_ns, 10};
-    prepare_reactor(net_handlers, reactor);
+    prepare_reactor(config, components, net_handlers, reactor);
     return run_with_reactor(config, components, net_handlers, supervised, reactor);
 }
 
@@ -986,10 +991,6 @@ auto run_example(Config& config) -> int
 
     // Create network handlers
     statusbar::nanoavb::NanoAvbNetHandlers net_handlers{config.interface_name, components};
-    net_handlers.print_warnings(config.interface_name);
-
-    // Wire up all callbacks between components and network handlers
-    statusbar::nanoavb::setup_nanoavb_callbacks(components, net_handlers);
     return run_supervised(config, components, net_handlers);
 }
 
