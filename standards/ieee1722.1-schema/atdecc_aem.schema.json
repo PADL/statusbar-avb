@@ -916,6 +916,22 @@
           },
           "description": "Audio mappings (stream channel to cluster channel)."
         },
+        "clock_domain_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Index of the CLOCK_DOMAIN this port belongs to. Defaults to its audio unit's."
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "CLOCK_SYNC_SOURCE",
+              "ASYNC_SAMPLE_RATE_CONV",
+              "SYNC_SAMPLE_RATE_CONV"
+            ]
+          },
+          "description": "Port flags (IEEE 1722.1-2021 Clause 7.2.13.1)."
+        },
         "controls": {
           "type": "array",
           "items": {
@@ -1039,6 +1055,12 @@
             ]
           },
           "description": "Supported sampling rates. Plain integer for nominal Hz, object for pull variants."
+        },
+        "clock_domain_index": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Index of the CLOCK_DOMAIN this audio unit belongs to."
         },
         "input_ports": {
           "type": "array",
@@ -2056,6 +2078,10 @@
         "serial": {
           "type": "string",
           "description": "Serial number string."
+        },
+        "milan": {
+          "type": "boolean",
+          "description": "The entity's ATDECC profile: true for Milan, false for classic IEEE 1722.1. Omitted: Milan. Carried as blob metadata (the ENTITY descriptor's well-known symbol), never in a served descriptor; a kit runtime setting overrides it."
         },
         "configuration": {
           "oneOf": [
