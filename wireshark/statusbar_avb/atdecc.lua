@@ -511,6 +511,14 @@ local function dissect_aem(t, tvb, pinfo, stop, is_command)
                     trailer.element_add(element, tvb, at)
                     at = at + trailer.element_size
                 end
+            elseif trailer.kind == "tail" then
+                -- a fixed tail told by its exact length (Milan 1.2's GET_STREAM_INFO, 1722.1-2021's IP fields)
+                local tail = trailer.tails[stop - at]
+                if tail ~= nil then
+                    local element = t:add(tvb(at, stop - at), tail.element)
+                    tail.element_add(element, tvb, at)
+                    at = stop
+                end
             elseif trailer.kind == "blob" then
                 local length = math.min(tvb(trailer.count_field_offset, 2):uint(), stop - at)
                 if length > 0 then
@@ -536,6 +544,10 @@ local function dissect_mvu(t, tvb, stop, is_command)
     local specs = gen.mvu_payloads[code]
     local spec = specs and (is_command and specs.cmd or specs.rsp)
     local at = gen.MVU_HEADER_LENGTH
+    -- a Milan 1.3 layout that replaces the 1.2 one when the payload holds it
+    if spec ~= nil and spec.long ~= nil and stop - at >= spec.long.length then
+        spec = spec.long
+    end
     if spec ~= nil and stop - at >= spec.length then
         spec.add(t, tvb, 0)
         at = at + spec.length
@@ -548,9 +560,10 @@ local function dissect_mvu(t, tvb, stop, is_command)
                 t:add(f, tvb(gen.MVU_HEADER_LENGTH + 2, 1))
             end
         end
-        if spec.name_field ~= nil and stop - at >= 64 then
-            t:add(spec.name_field, tvb(at, 64))
-            at = at + 64
+        -- a field Milan 1.3 appended (a 64-octet name, specification_version)
+        if spec.tail_field ~= nil and stop - at >= spec.tail_length then
+            t:add(spec.tail_field, tvb(at, spec.tail_length))
+            at = at + spec.tail_length
         end
     end
     if stop > at then
