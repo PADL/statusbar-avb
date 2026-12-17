@@ -1454,6 +1454,19 @@ class AvbEntityKit
     {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
     }
+    /// The group an input pre-joins at start: the first talker output's of its audio kind, else none
+    /// (the loopback topology listens on its own output group).
+    [[nodiscard]] auto static_rx_group(StreamSpec const& spec) const noexcept -> ieee::Eui48;
+    /// crf_recovery() to opened input @p spec when it is crf_recovery_input() and the host bound none.
+    void bind_crf_recovery(StreamSpec const& spec);
+    /// The recovery of the AM824 clock source that locates opened input @p spec to it, when there is
+    /// one and the host bound none.
+    void bind_stream_recovery(StreamSpec const& spec);
+    /// The model's INPUT_STREAM clock sources at AM824 stream inputs into first_am824_clock_ and
+    /// further_am824_clocks_. Constructor.
+    void adopt_am824_clock_sources();
+    /// After a kind change, leave each input's pre-joined group that changed and join the new one.
+    void rejoin_static_rx_groups();
 
     //
     // Construction phases
@@ -1779,9 +1792,11 @@ class AvbEntityKit
 
     AvbEntityAudioIOConfig const& config_;
     StreamSpecs talker_specs_;
-    /// Each AVB interface's VLAN adopted from the wire (adopt_domain), 0 while it is the configured one.
+    /// The VLAN adopted from the wire (adopt_domain), 0 while it is the configured one.
     std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES> active_vlan_ids_{};
     StreamSpecs listener_specs_;
+    /// Each input's pre-joined group (static_rx_group), by listener_specs_ position, from start().
+    sg14::inplace_vector<ieee::Eui48, MAX_ENTITY_STREAMS> rx_static_groups_{};
     uint32_t sample_rate_;   ///< AUDIO_UNIT 0's rate in force
     uint32_t initial_rate_;  ///< the rate the kit was built with: every other unit's
     bool retiming_{false};   ///< a rate change re-timing its streams: one mapping refresh at its end
