@@ -308,6 +308,39 @@ inline void add_milan_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConf
                 entity.default_mcr_priorities = std::move(*parsed);
                 return;
             }
+/// The xdp backend's options beyond its queue: bind and attach modes, pin
+/// path and launch time.
+inline void add_xdp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
+{
+    specs.add_choice(
+        "net.xdp_bind",
+        "AF_XDP bind: auto, zero_copy or copy",
+        {"auto", "zero_copy", "copy"},
+        "auto",
+        [&entity](std::string_view v) {
+            entity.net_xdp_bind_mode = v == "zero_copy" ? net::XdpBindMode::zero_copy
+                : v == "copy"                           ? net::XdpBindMode::copy
+                                                        : net::XdpBindMode::auto_;
+        });
+    specs.add_choice(
+        "net.xdp_attach",
+        "XDP program attach: native (driver) or generic",
+        {"native", "generic"},
+        "native",
+        [&entity](std::string_view v) {
+            entity.net_xdp_attach_mode = v == "generic" ? net::XdpAttachMode::generic : net::XdpAttachMode::native;
+        });
+    specs.add<std::string>(
+        "net.xdp_pin_path",
+        "bpffs directory to pin the XDP program and maps in (empty: not pinned)",
+        entity.net_xdp_pin_path,
+        [&entity](auto v) { entity.net_xdp_pin_path = std::string{v}; });
+    specs.add<bool>(
+        "stream.launch_time",
+        "Open the xdp socket with TX metadata for launch times (net.backend=xdp); frames are timed once the host "
+        "sets the PHC (StreamPort::set_phc_clock)",
+        entity.stream_launch_time,
+        [&entity](auto v) { entity.stream_launch_time = v; });
 }
 
 /// The VLAN, the stream packet backend and where the stream addresses come from.
@@ -323,6 +356,7 @@ inline void add_network_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCo
     specs.add<uint32_t>("net.xdp_queue", "NIC queue for net.backend=xdp (default 0)", entity.net_xdp_queue, [&entity](auto v) {
         entity.net_xdp_queue = v;
     });
+    add_xdp_arg_specs(specs, entity);
     specs.add<std::string>(
         "stream.address_mode",
         "Talker stream dest-address source: 'static' (the configured *_dest_mac) or 'maap' (acquire a block from "
