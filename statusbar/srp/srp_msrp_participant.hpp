@@ -285,6 +285,9 @@ class MsrpParticipantT
     /// participant whenever it needs to transmit an MSRPDU.
     void set_send_pdu(SendPduFn fn);
 
+    /// The configuration the participant runs with.
+    [[nodiscard]] auto config() const noexcept -> MsrpConfig const& { return config_; }
+
     /// Run BEGIN! on the LeaveAll and Periodic FSMs and arm the initial
     /// timers. Call once after construction, and again after stop() for the
     /// next run; the attribute database is kept across the two.

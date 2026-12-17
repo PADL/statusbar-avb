@@ -123,7 +123,8 @@ See `srp_mrp_applicant_sm.hpp` for the full table, cross-referenced to
 ## Timer scheduler — `srp_mrp_timers.hpp`
 
 `TimerScheduler` tracks four deadline-based timers as `std::optional<TimePoint>`
-fields:
+fields, with the durations of its `TimerConfig` (`MsrpConfig::timers` sets
+MSRP's):
 
 | Timer | IEEE 802.1Q Table 10-7 (the default) | Milan v1.3 Table 4.3 |
 |---|---|---|
@@ -446,6 +447,45 @@ A full declare → peer notification → withdraw cycle:
   declare→advertise→notify, withdraw→leave-timer→notify, listener
   declaration, interesting stream ID pruning, and observer
   subscription lifecycle.
+
+## End-station and Milan additions
+
+- **Immediate leave for MSRP.** Milan v1.2 Section 4.2.7.2.2 replaces the
+  registrar's `IN / rLv! -> (start leavetimer) -> LV` with
+  `IN / rLv! -> (Lv) -> MT` for MSRP, used when
+  `MsrpParticipant::set_instant_leave` is on (the `milan13` profile); Lv and
+  Mt behave as for the standard rLv!. MVRP keeps the standard transition.
+- **Timers.** Milan v1.2 Table 4.3 sets LeaveTime to 5000 ms, outside IEEE
+  802.1Q-2018's 600-1000 ms, so the defaults stay generic and an entity sets
+  Milan's through `MsrpConfig::timers` (nanoavb's `milan_msrp_config`, used for
+  a Milan entity profile). The long LeaveTime is safe only with the
+  immediate-leave rule: an explicit withdrawal is still seen at once. Both
+  draw LeaveAllTime uniformly from [10 s, 15 s) per period, with JoinTime 200 ms.
+- **Changed values are declared New.** When an attribute we declare is
+  re-declared with a different value, the participant declares it New (IEEE
+  802.1Q-2018 10.7.5.1) at the next transmit opportunity rather than at the
+  next periodic or LeaveAll. A changed Talker Advertise (a talker moved to an
+  adopted VID or priority) is declared New only after its two LeaveAll
+  periods (35.2.2.8, above).
+- **Reserved table slots.** Without pruning, a bridge propagates every Talker
+  Advertise on the network to an end station, and those registrations arrive
+  before the station's own declarations (made after gPTP lock and MAAP).
+  `MsrpConfig::reserved_*` keeps slots of each table for attributes that are
+  ours: a Talker Advertise or Talker Failed we declare or whose stream one of
+  our declared Listeners is bound to, and a Listener we declare or one for a
+  stream we advertise. Foreign attributes are held to `max - reserved`. Size
+  each reservation to the entity's own streams that use the table (Talker
+  Advertise: talker streams plus listener streams).
+- **Domain adoption.** `on_domain_declared` fires on every received Domain
+  declaration (New, JoinIn, JoinMt, refreshes included) with the value as on
+  the wire (SRclassID and SRclassPriority stepped per vector position,
+  SRclassVID unchanged), even when the station declares the same SRclassID
+  itself. An entity uses it to adopt the bridge's Class A parameters (Milan
+  v1.2 Section 4.2.7.2.1).
+- **Registered versus known advertises.** `find_registered_talker_advertise`
+  returns a Talker Advertise only while a peer's declaration is registered
+  (In or Leaving); `find_talker_advertise` also returns records the peer has
+  left (kept until reclaimed) and ones only we declare.
 
 ## References
 
