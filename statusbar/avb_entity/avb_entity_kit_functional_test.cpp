@@ -1077,14 +1077,12 @@ struct KitPair
         }
     }
 
-    /// @p rounds of 125 ms: both kits told the cycle's time (the pair's own, on both clocks),
-    /// their protocol timers, then the wire.
+    /// @p rounds of 125 ms: both kits' protocol timers, then the wire.
     void run(int const rounds)
     {
         for (int i = 0; i < rounds; ++i) {
             now += std::chrono::milliseconds{125};
             for (auto* kit : {&listener, &talker}) {
-                (*kit)->tell_cycle_time(ns_of(now), realtime::MonotonicRawClock::time_point{now.time_since_epoch()});
                 (*kit)->host().components().msrp_handler.tick(now);
                 (*kit)->host().net_handlers()->atdecc_handler().tick(ns_of(now));
             }
@@ -1812,43 +1810,6 @@ TEST(avb_entity_kit_acmp, a_milan_binding_is_in_the_file_before_the_answer_and_s
     again.controller_sends(
         controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, again.source, LISTENER_ID, sink_index));
     EXPECT_TRUE(load_saved_listener_bindings(path)->empty());
-    EXPECT_TRUE(again.listener.stop(again.now));
-    EXPECT_TRUE(again.talker.stop(again.now));
-    (void)std::filesystem::remove(path);
-}
-
-TEST(avb_entity_kit_acmp, an_ieee_1722_1_listener_started_with_a_saved_connection_connects_to_its_talker_again)
-{
-    SKIP_WITHOUT_STATE_STORE();
-    // The Fast Connect mode of IEEE 1722.1-2013 (1722.1-2021 Table 8-4 and its
-    // NOTE): a listener restoring a saved connection is its own controller. Its
-    // CONNECT_TX_COMMAND crosses the wire as octets here, so the talker answers
-    // only a well-formed ACMPDU.
-    auto const path = (std::filesystem::temp_directory_path() / "statusbar_ieee_bindings_functional_test.txt").string();
-    (void)std::filesystem::remove(path);
-    {
-        KitPair pair{"classic", path};
-        pair.bind();
-        pair.run(2 * ROUNDS_PER_SECOND);
-        EXPECT_TRUE(pair.listener->host().components().acmp_listener.is_connected(pair.sink));
-        EXPECT_EQ(load_saved_listener_bindings(path)->size(), 1U);
-        EXPECT_TRUE(pair.listener.stop(pair.now));
-        EXPECT_TRUE(pair.talker.stop(pair.now));
-    }
-
-    // Both entities started again, as after a power cycle, and no controller anywhere.
-    KitPair again{"classic", path};
-    EXPECT_FALSE(again.listener->host().components().acmp_listener.is_connected(again.sink));
-    again.run(4 * ROUNDS_PER_SECOND);
-    auto const asked = again.last(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
-    auto const answer = again.last(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
-    EXPECT_TRUE(asked.has_value() && answer.has_value());
-    EXPECT_EQ(asked.value_or(atdecc::AcmpCommandResponse{}).controller_entity_id, LISTENER_ID);
-    EXPECT_EQ(answer.value_or(atdecc::AcmpCommandResponse{}).connection_count.get(), 1);
-    EXPECT_TRUE(again.listener->host().components().acmp_listener.is_connected(again.sink));
-    EXPECT_EQ(again.listener_srp_state(), nanoavb::ListenerReservationState::Ready);
-    EXPECT_TRUE(again.talker_transmits());
-
     EXPECT_TRUE(again.listener.stop(again.now));
     EXPECT_TRUE(again.talker.stop(again.now));
     (void)std::filesystem::remove(path);
@@ -3103,6 +3064,100 @@ TEST(avb_entity_kit_format, with_no_state_directory_the_format_is_set_and_nothin
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
+
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    info = milan_stream_info(pair.listener, pair.sink).first;
+    EXPECT_EQ(info.flags.get(), settled | sif::MSRP_ACC_LAT_VALID);
+    EXPECT_EQ(
+        info.stream_id,
+        pair.talker->host().components().talker_stream(pair.source).value_or(nanoavb::NanoAvbComponents::TalkerStream{}).stream_id);
+    EXPECT_EQ(info.stream_vlan_id.get(), 2);
+
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, TALKER_ID, pair.source, LISTENER_ID, pair.sink));
+    EXPECT_EQ(milan_stream_info(pair.listener, pair.sink).first.flags.get(), sif::STREAM_FORMAT_VALID);
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+TEST(avb_entity_kit_stream_info, a_probed_milan_output_says_it_declares_until_its_probe_runs_out)
+{
+    // Probed and declared, no Listener yet: the stream's identity and latency, nothing of a
+    // binding; 15 s after the probe with no Listener it waits again (Milan v1.3 Section 4.3.3.1).
+    KitUnderTest kit{make_io_config(TALKER_ID, "milan13")};
+    bring_up(kit);
+    auto const& spec = kit.talker_specs().front();
+    TimePoint const now{std::chrono::seconds{4}};
+    probe_talker_stream(kit, spec.index, now);
+    EXPECT_EQ(talker_state(kit, spec), nanoavb::TalkerReservationState::Advertising);
+    auto const info = milan_stream_info(kit, spec.index, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT).first;
+    uint32_t const flags = info.flags.get();
+    EXPECT_EQ(
+        flags & (sif::STREAM_FORMAT_VALID | sif::STREAM_ID_VALID | sif::MSRP_ACC_LAT_VALID | sif::STREAM_VLAN_ID_VALID),
+        sif::STREAM_FORMAT_VALID | sif::STREAM_ID_VALID | sif::MSRP_ACC_LAT_VALID | sif::STREAM_VLAN_ID_VALID);
+    EXPECT_EQ(flags & (sif::BOUND | sif::FAST_CONNECT | sif::SAVED_STATE | sif::STREAMING_WAIT | sif::REGISTERING_FAILED), 0U);
+    EXPECT_NE(flags & sif::NOT_REGISTERING_SRP, 0U);  // declaring, no Listener (Milan v1.3 Table 5.9)
+
+    auto& msrp = kit->host().components().msrp_handler;
+    msrp.tick(now + std::chrono::seconds{5});
+    EXPECT_EQ(talker_state(kit, spec), nanoavb::TalkerReservationState::Advertising);
+    msrp.tick(now + nanoavb::MsrpHandler<>::TALKER_PROBE_VALIDITY + std::chrono::milliseconds{1});
+    EXPECT_EQ(talker_state(kit, spec), nanoavb::TalkerReservationState::Waiting);
+    EXPECT_TRUE(kit.stop(now + std::chrono::seconds{20}));
+}
+
+TEST(avb_entity_kit_stream_info, a_milan_output_reports_a_registered_listener_and_its_failure)
+{
+    // A Listener Asking Failed: REGISTERING_FAILED in GET_TX_STATE (Milan v1.3 Table 5.23) and
+    // GET_STREAM_INFO (Milan v1.3 Table 5.9); Listener Ready: CONNECTED, and streamed.
+    KitUnderTest kit{make_io_config(TALKER_ID, "milan13")};
+    bring_up(kit);
+    auto const& spec = kit.talker_specs().front();
+    TimePoint now{std::chrono::seconds{4}};
+    probe_talker_stream(kit, spec.index, now);
+
+    bridge_listener(kit, now, spec, srp::msrp::ListenerDeclaration::AskingFailed);
+    EXPECT_EQ(tx_state(kit, spec.index, now).flags.get(), atdecc::acmp_flags::SRP_REGISTRATION_FAILED);
+    auto info = milan_stream_info(kit, spec.index, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT).first;
+    EXPECT_NE(info.flags.get() & sif::REGISTERING_FAILED, 0U);
+    EXPECT_FALSE(kit->talker_should_transmit(spec.index, realtime::MonotonicRawClock::time_point{now.time_since_epoch()}));
+
+    bridge_listener(kit, now, spec, srp::msrp::ListenerDeclaration::Ready);
+    EXPECT_EQ(tx_state(kit, spec.index, now).flags.get(), 0);
+    info = milan_stream_info(kit, spec.index, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT).first;
+    EXPECT_EQ(info.flags.get() & sif::REGISTERING_FAILED, 0U);
+    EXPECT_NE(info.flags.get() & sif::CONNECTED, 0U);
+    EXPECT_TRUE(kit->talker_should_transmit(spec.index, realtime::MonotonicRawClock::time_point{now.time_since_epoch()}));
+    EXPECT_TRUE(kit.stop(now));
+}
+
+TEST(avb_entity_kit_stream_info, a_stopped_milan_talker_withdraws_and_a_restarted_one_declares_at_the_next_probe)
+{
+    KitUnderTest kit{make_io_config(TALKER_ID, "milan13")};
+    bring_up(kit);
+    auto const& spec = kit.talker_specs().front();
+    TimePoint now{std::chrono::seconds{4}};
+    probe_talker_stream(kit, spec.index, now);
+    bridge_listener(kit, now, spec, srp::msrp::ListenerDeclaration::Ready);
+    auto const raw = [&now] { return realtime::MonotonicRawClock::time_point{now.time_since_epoch()}; };
+    EXPECT_TRUE(kit->talker_should_transmit(spec.index, raw()));
+
+    EXPECT_TRUE(kit.stop(now));
+    EXPECT_NE(talker_state(kit, spec), nanoavb::TalkerReservationState::Advertising);
+    EXPECT_FALSE(kit->talker_should_transmit(spec.index, raw()));
+
+    now += std::chrono::seconds{30};  // the old probe long gone
+    EXPECT_TRUE(kit.start(now));
+    kit->on_link_up(now);
+    kit->on_gptp_announce(now, true);
+    EXPECT_EQ(talker_state(kit, spec), nanoavb::TalkerReservationState::Waiting);
+    probe_talker_stream(kit, spec.index, now);
+    EXPECT_EQ(talker_state(kit, spec), nanoavb::TalkerReservationState::Advertising);
+    EXPECT_TRUE(kit.stop(now));
+}
+
+//
 // Saved state over a restart - Milan v1.3 Sections 5.3.8.3, 5.3.8.7, 7.6.1.1
 //
 
@@ -3204,6 +3259,76 @@ TEST(avb_entity_kit_state, a_binding_saved_stopped_starts_stopped_and_settles_af
 
     talker_advertises(pair, 1);
     pair.run(3 * ROUNDS_PER_SECOND);  // TMR_DELAY (at most 1 s), the probe, the reservation
+    EXPECT_EQ(sink.state(), MilanSinkState::SettledRsvOk);
+    EXPECT_TRUE(pair.listener->listener()->stream_stopped(pair.sink));
+    EXPECT_TRUE(reports_streaming_wait(pair.listener, pair.sink));
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+TEST(avb_entity_kit_state, a_restarted_ieee_1722_1_input_connects_again_from_its_fast_connect_goal)
+{
+    // A stop disconnects a classic input and keeps its fast-connect goal in the file it was given:
+    // after a start the goal connects it again (IEEE 1722.1-2021 Clause 8.2.2.5.2.1).
+    StateDir const dir{"statusbar_state_dir_classic_restart_functional_test"};
+    KitPair pair{"classic", (dir.state / "fast-connect").string()};
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    auto const& acmp = pair.listener->host().components().acmp_listener;
+    EXPECT_TRUE(acmp.is_connected(pair.sink));
+
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    restart_listener(pair);
+    EXPECT_FALSE(acmp.is_connected(pair.sink));
+    EXPECT_EQ(acmp.fast_connect_goals().size(), 1U);
+    talker_advertises(pair, 1);
+    pair.run(4 * ROUNDS_PER_SECOND);  // the CONNECT_TX, the reservation
+    EXPECT_TRUE(acmp.is_connected(pair.sink));
+    EXPECT_EQ(pair.listener_srp_state(), nanoavb::ListenerReservationState::Ready);
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+//
+// From the upstream series: counters, tu and mr, admission, the stream port and its gates
+//
+TEST(avb_entity_kit_acmp, an_ieee_1722_1_listener_started_with_a_saved_connection_connects_to_its_talker_again)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    // The Fast Connect mode of IEEE 1722.1-2013 (1722.1-2021 Table 8-4 and its
+    // NOTE): a listener restoring a saved connection is its own controller. Its
+    // CONNECT_TX_COMMAND crosses the wire as octets here, so the talker answers
+    // only a well-formed ACMPDU.
+    auto const path = (std::filesystem::temp_directory_path() / "statusbar_ieee_bindings_functional_test.txt").string();
+    (void)std::filesystem::remove(path);
+    {
+        KitPair pair{"classic", path};
+        pair.bind();
+        pair.run(2 * ROUNDS_PER_SECOND);
+        EXPECT_TRUE(pair.listener->host().components().acmp_listener.is_connected(pair.sink));
+        EXPECT_EQ(load_saved_listener_bindings(path)->size(), 1U);
+        EXPECT_TRUE(pair.listener.stop(pair.now));
+        EXPECT_TRUE(pair.talker.stop(pair.now));
+    }
+
+    // Both entities started again, as after a power cycle, and no controller anywhere.
+    KitPair again{"classic", path};
+    EXPECT_FALSE(again.listener->host().components().acmp_listener.is_connected(again.sink));
+    again.run(4 * ROUNDS_PER_SECOND);
+    auto const asked = again.last(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
+    auto const answer = again.last(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+    EXPECT_TRUE(asked.has_value() && answer.has_value());
+    EXPECT_EQ(asked.value_or(atdecc::AcmpCommandResponse{}).controller_entity_id, LISTENER_ID);
+    EXPECT_EQ(answer.value_or(atdecc::AcmpCommandResponse{}).connection_count.get(), 1);
+    EXPECT_TRUE(again.listener->host().components().acmp_listener.is_connected(again.sink));
+    EXPECT_EQ(again.listener_srp_state(), nanoavb::ListenerReservationState::Ready);
+    EXPECT_TRUE(again.talker_transmits());
+
+    EXPECT_TRUE(again.listener.stop(again.now));
+    EXPECT_TRUE(again.talker.stop(again.now));
+    (void)std::filesystem::remove(path);
+}
+
 //
 // Stream counters - Milan v1.3 Sections 5.3.8.10, 5.4.2.25; IEEE 1722.1-2021 Clause 7.4.42
 //
