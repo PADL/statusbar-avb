@@ -579,6 +579,40 @@ TEST(descriptor_storage_handler, signal_selector_serves_blob_trailer)
     EXPECT_TRUE(std::equal(trailer.begin(), trailer.end(), buf2.begin() + DescriptorSignalSelector::LENGTH));
 }
 
+TEST(descriptor_storage_handler, timing_serves_its_ptp_instances)
+{
+    // TIMING's ptp_instances (IEEE 1722.1-2021 Clause 7.2.34) follow its fixed
+    // part: READ_DESCRIPTOR must serve number_of_ptp_instances indexes, or a
+    // controller reads past the end of the response.
+    using atdecc::aem::DESCRIPTOR_TIMING;
+    using atdecc::aem::DescriptorStorageHeader;
+    using atdecc::aem::DescriptorStorageTocEntry;
+    using atdecc::aem::DescriptorTiming;
+
+    constexpr uint32_t desc_offset = DescriptorStorageHeader::LENGTH + DescriptorStorageTocEntry::LENGTH;
+    constexpr uint16_t desc_len = DescriptorTiming::LENGTH + 4;  // two PTP_INSTANCE indexes
+    std::vector<uint8_t> blob(desc_offset + desc_len, 0);
+    store_single_descriptor_container(make_span(blob), DESCRIPTOR_TIMING, desc_len, desc_offset);
+
+    DescriptorTiming desc{};
+    desc.ptp_instances_offset = DescriptorTiming::LENGTH;
+    desc.number_of_ptp_instances = 2;
+    span_store(make_span(blob, {.start = desc_offset}), desc);
+    std::array<uint8_t, 4> const trailer{0x00, 0x00, 0x00, 0x01};  // PTP_INSTANCE 0 and 1
+    std::copy(trailer.begin(), trailer.end(), blob.begin() + desc_offset + DescriptorTiming::LENGTH);
+
+    auto storage_result = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage_result.has_value());
+    DescriptorStorageHandler handler{*storage_result};
+    AemEntityModel handler_only{handler};  // the command handler's READ_DESCRIPTOR path
+
+    std::array<uint8_t, MAX_AEM_DESCRIPTOR_SIZE> buf{};
+    auto const n = handler_only.get_descriptor_for_wire(
+        DescriptorRef{.configuration_index = 0, .descriptor_type = DESCRIPTOR_TIMING, .descriptor_index = 0}, make_span(buf));
+    EXPECT_EQ(n, size_t(desc_len));
+    EXPECT_TRUE(std::equal(trailer.begin(), trailer.end(), buf.begin() + DescriptorTiming::LENGTH));
+}
+
 TEST(descriptor_storage_handler, approves_descriptor_that_exists_in_storage)
 {
     auto blob = make_blob_with_entity("StorageTest");
