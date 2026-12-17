@@ -172,6 +172,15 @@ auto am824_header_matches_format(StreamFormatFields const& format, avtp::Am824Pd
         avtp::am824_sample_rate_hz(pdu.sample_rate()) == format.sample_rate_hz;
 }
 
+{
+    bool const clock = static_cast<uint8_t>(pdu.get_crf_type()) == format.crf_type &&
+        pdu.base_frequency() == format.crf_base_frequency_hz && static_cast<uint8_t>(pdu.get_pull()) == format.crf_pull &&
+        pdu.timestamp_interval() == format.crf_timestamp_interval;
+    bool const timestamps = pdu.timestamp_count() == format.crf_timestamps_per_pdu &&
+        timestamp_octets >= size_t{pdu.timestamp_count()} * avtp::CrfPdu::TIMESTAMP_SIZE;
+    return clock && timestamps;
+}
+
 auto ListenerStreams::shape(ListenerStreamSlot& slot, StreamSpec const& spec) -> Status
 {
     switch (spec.format.kind) {
@@ -1025,6 +1034,10 @@ auto ListenerStreams::deliver_am824(
         samples = decode_am824(slot, ctx, pdu, audio, gptp_now_ns);
     }
     count_received(slot, samples);
+    offer_am824_to_sink(slot, audio);
+    return samples;
+}
+
     avtp::Am824StreamInputContext& ctx,
     avtp::Am824Pdu const& pdu,
     std::span<uint8_t const> const audio,
@@ -1082,6 +1095,8 @@ auto ListenerStreams::decode_routed_am824(
     avtp::Am824StreamInputContext& ctx,
     avtp::Am824Pdu const& pdu,
     std::span<uint8_t const> const audio,
+    int64_t const gptp_now_ns,
+    InputChannelSources const& sources,
     uint64_t& pts_first) -> uint64_t
 {
     RoutedLanes lanes{.slot = slot, .sources = sources, .carried = ctx.config.channel_count};
@@ -1097,8 +1112,12 @@ auto ListenerStreams::decode_routed_am824(
 
 auto ListenerStreams::decode_routed_aaf(
     ListenerStreamSlot& slot,
+    avtp::AafStreamInputContext& ctx,
     avtp::AafPdu const& pdu,
     std::span<uint8_t const> const audio,
+    int64_t const gptp_now_ns,
+    InputChannelSources const& sources,
+    uint64_t& pts_first) -> uint64_t
 {
     avtp::aaf_stream_deserialize(
         ctx,
@@ -1311,7 +1330,10 @@ auto ListenerStreams::accepted_crf_pdu(ListenerStreamSlot& slot, std::span<uint8
 }
 
 void ListenerStreams::deliver_crf_timestamps(
-    ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> const timestamp_data, avtp::Nanoseconds const now)
+    ListenerStreamSlot& slot,
+    avtp::CrfPdu const& pdu,
+    std::span<uint8_t const> const timestamp_data,
+    int64_t const gptp_now_ns,
 {
     if (!slot.crf) {
         return;  // no CRF input: the dispatcher sends none here, and a direct caller gets nothing
@@ -1351,6 +1373,7 @@ void ListenerStreams::hand_on_crf_timestamps(
     ListenerStreamSlot& slot,
     avtp::CrfPdu const& pdu,
     std::span<uint8_t const> const timestamp_data,
+    int64_t const gptp_now_ns,
     avtp::Nanoseconds const now,
     bool const trusted)
 {
@@ -1601,9 +1624,11 @@ void ListenerStreams::update_stream_input_counters(
         ts_sparse,
         now.count(),
         lock_tolerance_ns_,
+        slot.spec.format.kind == StreamKind::crf ? slot.spec.format.crf_base_frequency_hz : slot.spec.format.sample_rate_hz);
     drop_lock_of_a_lost_stream(slot);
 }
 
+void ListenerStreams::tally_rejected_pdu(ListenerStreamSlot& slot, std::span<uint8_t const> const frame, int64_t const gptp_now_ns)
 {
     // rx_slot_matches() has matched the stream_id, so the frame holds the header's first
     // twelve octets; the version says whether sequence_num and mr are where version 0 has them.

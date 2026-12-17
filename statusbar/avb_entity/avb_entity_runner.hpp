@@ -297,6 +297,17 @@ inline void add_milan_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConf
         "The Milan specification supported, as dotted numbers. Default 1.3.0.0.",
         entity.milan_specification_version,
         [&entity](auto v) { entity.milan_specification_version = std::string{v}; });
+    specs.add<std::string>(
+        "mcr.default_priority",
+        "Default Media Clock Reference Priority of each CLOCK_DOMAIN by index, 0-255, comma-separated; the last also "
+        "serves the domains after it (Milan v1.3 Section 7.6.1.1: 192 audio interfaces, 224 signal routers). Empty = "
+        "128.",
+        "",
+        [&entity](auto v) {
+            if (auto parsed = parse_default_mcr_priorities(v)) {
+                entity.default_mcr_priorities = std::move(*parsed);
+                return;
+            }
 }
 
 /// The VLAN, the stream packet backend and where the stream addresses come from.

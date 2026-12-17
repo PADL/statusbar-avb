@@ -252,6 +252,10 @@ struct ListenerStreamSlot
 /// channel count and the FDF's SFC the nominal rate (IEC 61883-6 Section 10.3.2).
 [[nodiscard]] auto am824_header_matches_format(StreamFormatFields const& format, avtp::Am824Pdu const& pdu) noexcept -> bool;
 
+/// Whether @p pdu's CRF header carries @p format, the STREAM_INPUT's current format (Milan v1.2
+/// Section 4.4.2.2): type, timestamp interval, timestamps per PDU, pull and base frequency match.
+[[nodiscard]] auto crf_header_matches_format(StreamFormatFields const& format, avtp::CrfPdu const& pdu) noexcept -> bool;
+
 struct ListenerStreams
 {
     /// @param lock_tolerance_ns  MEDIA_LOCKED step tolerance (config.lock_tolerance_ns); each
@@ -568,6 +572,16 @@ struct ListenerStreams
         int64_t gptp_now_ns,
         InputChannelSources const& sources,
         uint64_t& pts_first) -> uint64_t;
+        StreamAudioFormat format,
+        std::span<uint8_t const> audio,
+        uint16_t carried,
+        std::span<uint8_t const> silence,
+        InputChannelSources const& sources);
+
+    /// True if @p frame belongs to the stream currently connected to STREAM_INPUT
+    /// @p stream_index: the slot's published connection is set and the
+    /// stream_id at offset 4 matches it. RX thread.
+    [[nodiscard]] auto frame_is_for_listener(uint16_t stream_index, std::span<uint8_t const> frame) const -> bool;
     /// @p frame, an AVTPDU of @p slot's stream that the input does not take, is counted
     /// (tally_rejected_stream_input_packet): received, UNSUPPORTED_FORMAT, and its sequence_num and mr
     /// kept, read from where every version 0 stream header and the CRF header have them (IEEE 1722-2025
