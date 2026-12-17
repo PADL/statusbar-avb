@@ -528,6 +528,7 @@ struct TalkerStreams
         TalkerStreamSlot& slot, realtime::GptpClock0::time_point presentation, uint32_t samples, std::span<float const> src);
     void transmit_aaf(
         TalkerStreamSlot& slot, realtime::GptpClock0::time_point presentation, uint16_t samples, std::span<float const> src);
+
     /// One CRF PDU whose timestamps start at `base_index` in the media-clock
     /// sample-index domain (callers pass the LIVE position; see crf_aligned_base).
     /// Fills the timestamps from the media clock (fill_crf_timestamps) and sends
