@@ -275,27 +275,36 @@ MVU_MCR_FLAGS: tuple[tuple[str, int], ...] = (
     ("media_clock_domain", 0x02),
 )
 
-# offsets relative to MVU_HEADER_LENGTH; a 64-octet name that Milan 1.3 added
-# after the fixed part is optional (OPTIONAL_NAME) so 1.2 frames still decode
+# offsets relative to MVU_HEADER_LENGTH; a field that Milan 1.3 appended after
+# the Milan 1.2 fixed part (a 64-octet name, GET_MILAN_INFO's
+# specification_version) is an optional tail (OPTIONAL_TAIL) so 1.2 frames
+# still decode
 MVU_PAYLOAD_STRUCTS: dict[str, dict] = {
     "MvuReserved": _struct(
         "MvuReserved", "GET_MILAN_INFO / GET_SYSTEM_UNIQUE_ID command", [_RSV2]
     ),
     "MvuGetMilanInfoResponse": _struct(
         "MvuGetMilanInfoResponse",
-        "GET_MILAN_INFO response (Milan 1.3 Figure 5.6)",
+        "GET_MILAN_INFO response (Milan 1.2 Figure 5.4, 1.3 Figure 5.6)",
         [
             _RSV2,
             ("protocol_version", 4, "u32", "protocol_version"),
             ("features_flags", 4, "u32", "features_flags (Table 5.17)"),
             ("certification_version", 4, "u32", "certification_version"),
-            ("specification_version", 4, "u32", "specification_version"),
         ],
     ),
     "MvuSystemUniqueId": _struct(
         "MvuSystemUniqueId",
-        "SET_SYSTEM_UNIQUE_ID command/response, GET_SYSTEM_UNIQUE_ID response (Figure 5.7)",
-        [_RSV2, ("system_unique_id", 8, "u64", "system_unique_id")],
+        "SET_SYSTEM_UNIQUE_ID command/response, GET_SYSTEM_UNIQUE_ID response (Milan 1.2 Figure 5.5: one quadlet)",
+        [_RSV2, ("system_unique_id", 4, "u32", "system_unique_id")],
+    ),
+    "MvuSystemUniqueIdV13": _struct(
+        "MvuSystemUniqueIdV13",
+        "SET_SYSTEM_UNIQUE_ID command/response, GET_SYSTEM_UNIQUE_ID response (Milan 1.3 Figure 5.7)",
+        [
+            _RSV2,
+            ("system_unique_number", 8, "u64", "system unique id number (Milan 1.3)"),
+        ],
     ),
     "MvuMediaClockReferenceInfo": _struct(
         "MvuMediaClockReferenceInfo",
@@ -370,9 +379,32 @@ MVU_PACKED_MEMBERS: dict[
         ),
     ),
 }
-MVU_OPTIONAL_NAME: dict[str, str] = {
-    "MvuSystemUniqueId": "system_name",
-    "MvuMediaClockReferenceInfo": "media_clock_domain_name",
+# struct -> (field, octets, kind, doc) of its optional tail
+MVU_OPTIONAL_TAIL: dict[str, tuple[str, int, str, str]] = {
+    "MvuGetMilanInfoResponse": (
+        "specification_version",
+        4,
+        "u32",
+        "specification_version (Milan 1.3, optional)",
+    ),
+    "MvuSystemUniqueIdV13": (
+        "system_name",
+        64,
+        "string",
+        "name (Milan 1.3, 64 octets, optional)",
+    ),
+    "MvuMediaClockReferenceInfo": (
+        "media_clock_domain_name",
+        64,
+        "string",
+        "name (Milan 1.3, 64 octets, optional)",
+    ),
+}
+# struct -> the Milan 1.3 struct that replaces it when the payload holds it
+# (Milan 1.3 widened system_unique_id from 1.2's quadlet to a u64 and a name;
+# la_avdecc tells the two apart the same way)
+MVU_LONG_FORM: dict[str, str] = {
+    "MvuSystemUniqueId": "MvuSystemUniqueIdV13",
 }
 MVU_PAYLOADS: dict[int, tuple[str | None, str | None]] = {
     0x0000: ("MvuReserved", "MvuGetMilanInfoResponse"),
