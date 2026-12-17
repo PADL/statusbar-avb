@@ -15,9 +15,11 @@
 #include "statusbar/atdecc/atdecc_aecp.hpp"
 #include "statusbar/atdecc/atdecc_aecp_aa.hpp"
 #include "statusbar/atdecc/atdecc_aecp_aem.hpp"
+#include "statusbar/atdecc/atdecc_aecp_mvu.hpp"
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc/atdecc_jdks.hpp"
+#include "statusbar/atdecc/atdecc_milan_acmp_talker.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/ieee/ieee_ethernet.hpp"
 
@@ -88,6 +90,22 @@ auto bytes_of(Payload const& payload) -> std::vector<uint8_t>
     return out;
 }
 
+/// The 8-octet tail of a Milan v1.1/v1.2 GET_STREAM_INFO response (56 octets in all), which
+/// Milan v1.3 drops for IEEE 1722.1-2021's 84: stream_info_flags_ex, then pbsta (3 bits) and
+/// acmpsta (5 bits), then three reserved octets. Kept here so the dissector's older form is tested.
+auto milan_v1_2_stream_info_tail(uint32_t const flags_ex, uint8_t const pbsta) -> std::vector<uint8_t>
+{
+    return {
+        static_cast<uint8_t>(flags_ex >> 24U),
+        static_cast<uint8_t>(flags_ex >> 16U),
+        static_cast<uint8_t>(flags_ex >> 8U),
+        static_cast<uint8_t>(flags_ex),
+        static_cast<uint8_t>(pbsta << 5U),
+        0,
+        0,
+        0};
+}
+
 /// A descriptor's on-wire image (its wire_size() octets)
 template <typename Descriptor>
 auto descriptor_bytes(Descriptor const& descriptor) -> std::vector<uint8_t>
@@ -127,6 +145,10 @@ auto read_descriptor_response(std::vector<uint8_t> const& descriptor, uint16_t c
 }
 
 using Frames = std::vector<AtdeccGoldenFrame>;
+
+/// The shortest AVTPDU in a frame: a 64-octet Ethernet frame (FCS included) less the 14-octet
+/// header and the 4-octet FCS. Shorter MVU PDUs are padded to this.
+constexpr size_t MIN_AVTPDU_LENGTH = 64 - 14 - 4;
 
 /// The AECP common header of a Milan vendor-unique command or response with
 /// @p payload_size octets from the command_type on.
@@ -254,6 +276,44 @@ void add_adp_acmp_and_acquire_frames(Frames& frames)
         frames.push_back({"acmp_get_tx_state_command", bytes_of(state)});
     }
 
+    // ---- ACMP: the Milan talker's answers (milan_talker_response, Milan v1.3
+    // Section 5.5.4), in the 56-octet form the entity sends ----
+    {  // NOLINT(statusbar-block-statements): golden frames, one per statement
+        MilanTalkerStream const stream{
+            .stream_id = Eui64{0x70, 0xB3, 0xD5, 0xED, 0xC8, 0xF0, 0x00, 0x00},
+            .stream_dest_mac = Eui48{0x91, 0xE0, 0xF0, 0x00, 0x83, 0x7E},
+            .stream_vlan_id = 2};
+        MilanTalkerSource const source{.stream = &stream, .dest_mac_valid = true, .registering_failed = true};
+        AcmpCommandResponse probe{};
+        probe.init_command(ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
+        probe.controller_entity_id = CONTROLLER;
+        probe.talker_entity_id = TALKER;
+        probe.listener_entity_id = TARGET;
+        probe.listener_unique_id = 1;
+        probe.sequence_id = 0x0103;
+        probe.flags = acmp_flags::FAST_CONNECT;
+        std::array<uint8_t, AcmpDu2021::LENGTH> buf{};
+        if (auto const probed = milan_talker_response(probe, source)) {
+            auto const pdu = acmp_serialize_2016(*probed, buf);
+            frames.push_back({"acmp_milan_probe_tx_response", {pdu.begin(), pdu.end()}});
+        }
+        auto unready = source;
+        unready.dest_mac_valid = false;
+        if (auto const refusal = milan_talker_response(probe, unready)) {
+            auto const refused = acmp_serialize_2016(*refusal, buf);
+            frames.push_back({"acmp_milan_probe_tx_response_dest_mac_fail", {refused.begin(), refused.end()}});
+        }
+        AcmpCommandResponse state{};
+        state.init_command(ACMP_MESSAGE_TYPE_GET_TX_STATE_COMMAND);
+        state.controller_entity_id = CONTROLLER;
+        state.talker_entity_id = TALKER;
+        state.sequence_id = 0x0104;
+        if (auto const answer = milan_talker_response(state, source)) {
+            auto const answered = acmp_serialize_2016(*answer, buf);
+            frames.push_back({"acmp_milan_get_tx_state_response", {answered.begin(), answered.end()}});
+        }
+    }
+
     // ---- AEM: ACQUIRE_ENTITY command + response ----
     {
         AemAcquireEntityPayload acquire{};
@@ -363,7 +423,7 @@ void add_more_read_descriptor_frames(Frames& frames)
 void add_aem_command_frames(Frames& frames)
 {
     // ---- AEM: GET_STREAM_INFO command + response ----
-    {
+    {  // NOLINT(statusbar-block-statements): one frame per layout, each built field by field
         AemGetStreamInfoCommandPayload command{};
         command.descriptor_type = DESCRIPTOR_STREAM_INPUT;
         command.descriptor_index = 1;
@@ -381,6 +441,70 @@ void add_aem_command_frames(Frames& frames)
         info.stream_vlan_id = 2;
         frames.push_back(
             {"aem_get_stream_info_response", aem(AEM_COMMAND_GET_STREAM_INFO, true, 8, std::span<uint8_t const>(bytes_of(info)))});
+
+        // Milan v1.2 Section 5.4.2.10: a talker's 56-octet answer (declaring,
+        // registering a Listener Asking Failed; msrp_accumulated_latency the
+        // presentation offset) and a settled listener's (pbsta COMPLETED).
+        namespace f = stream_info_flags;
+        AemStreamInfoPayload output{};
+        output.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
+        output.descriptor_index = 0;
+        output.flags = f::STREAM_FORMAT_VALID | f::STREAM_ID_VALID | f::MSRP_ACC_LAT_VALID | f::STREAM_DEST_MAC_VALID |
+            f::STREAM_VLAN_ID_VALID | f::REGISTERING_FAILED;
+        output.stream_format = {0x02, 0x05, 0x02, 0x20, 0x00, 0x80, 0x60, 0x00};
+        output.stream_id = Eui64{0x70, 0xB3, 0xD5, 0xED, 0xC8, 0xF0, 0x00, 0x00};
+        output.msrp_accumulated_latency = 2000000U;
+        output.stream_dest_mac = Eui48{0x91, 0xE0, 0xF0, 0x00, 0x83, 0x7E};
+        output.stream_vlan_id = 2;
+        auto const output_ex = milan_v1_2_stream_info_tail(stream_info_flags_ex::REGISTERING, 0);
+        frames.push_back(
+            {"aem_get_stream_info_response_milan_output",
+             aem(AEM_COMMAND_GET_STREAM_INFO,
+                 true,
+                 11,
+                 std::span<uint8_t const>(bytes_of(output)),
+                 std::span<uint8_t const>(output_ex))});
+        AemStreamInfoPayload input = info;
+        input.flags = f::STREAM_FORMAT_VALID | f::STREAM_ID_VALID | f::STREAM_DEST_MAC_VALID | f::STREAM_VLAN_ID_VALID |
+            f::MSRP_ACC_LAT_VALID | f::BOUND | f::FAST_CONNECT | f::SAVED_STATE;
+        auto const input_ex = milan_v1_2_stream_info_tail(stream_info_flags_ex::REGISTERING, probing_status::COMPLETED);
+        frames.push_back(
+            {"aem_get_stream_info_response_milan_input",
+             aem(AEM_COMMAND_GET_STREAM_INFO,
+                 true,
+                 12,
+                 std::span<uint8_t const>(bytes_of(input)),
+                 std::span<uint8_t const>(input_ex))});
+
+        // Milan v1.3 Section 5.4.2.30-31: the presentation offset as max transit time.
+        AemSetMaxTransitTimePayload transit{};
+        transit.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
+        transit.descriptor_index = 0;
+        transit.max_transit_time = uint64_t{2500000};
+        frames.push_back(
+            {"aem_set_max_transit_time_command",
+             aem(AEM_COMMAND_SET_MAX_TRANSIT_TIME, false, 13, std::span<uint8_t const>(bytes_of(transit)))});
+        frames.push_back(
+            {"aem_get_max_transit_time_response",
+             aem(AEM_COMMAND_GET_MAX_TRANSIT_TIME, true, 14, std::span<uint8_t const>(bytes_of(transit)))});
+
+        // IEEE 1722.1-2021 Clause 7.4.16.2 (Milan v1.3 Section 5.4.2.10.2): an output's 84-octet
+        // answer, the declared accumulated latency in msrp_accumulated_latency, then the IP fields.
+        AemStreamInfoPayload output_2021 = output;
+        output_2021.flags = f::STREAM_FORMAT_VALID | f::STREAM_ID_VALID | f::MSRP_ACC_LAT_VALID | f::STREAM_DEST_MAC_VALID |
+            f::STREAM_VLAN_ID_VALID | f::CONNECTED;
+        output_2021.msrp_accumulated_latency = 0U;
+        AemStreamInfoIpExtension ip{};
+        ip.source_port = 0x4E20;
+        ip.destination_port = 17220;
+        ip.destination_ip_address = statusbar::ip::IPv6Address{0xFF, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x17, 0x22};
+        frames.push_back(
+            {"aem_get_stream_info_response_2021_output",
+             aem(AEM_COMMAND_GET_STREAM_INFO,
+                 true,
+                 15,
+                 std::span<uint8_t const>(bytes_of(output_2021)),
+                 std::span<uint8_t const>(bytes_of(ip)))});
     }
 
     // ---- AEM: SET_NAME, GET_COUNTERS response, SET_CONTROL with a JDKS log blob ----
@@ -932,6 +1056,62 @@ void add_hdcp_avc_and_extended_frames(Frames& frames)
 void add_vendor_unique_and_address_access_frames(Frames& frames)
 {
     add_mvu_frames(frames);
+
+    // ---- Milan 1.2 MVU built with the entity's structs (atdecc_aecp_mvu.hpp): GET_MILAN_INFO without
+    // specification_version, and a NOT_IMPLEMENTED echo, both padded past control_data_length ----
+    {  // NOLINT(statusbar-block-statements): golden frames, one per statement
+        auto const padded = [](std::vector<uint8_t> out) {
+            out.resize(std::max(out.size(), MIN_AVTPDU_LENGTH), 0);
+            return out;
+        };
+        AecpMvuDu du{};
+        // v1.2's response (Figure 5.4): v1.3's (Figure 5.6) without specification_version
+        constexpr uint16_t V1_2_LENGTH = MvuGetMilanInfoResponse::LENGTH - 4;
+        du.init_response(MVU_COMMAND_GET_MILAN_INFO, MVU_STATUS_SUCCESS, V1_2_LENGTH);
+        du.common.target_entity_id = TARGET;
+        du.common.controller_entity_id = CONTROLLER;
+        du.common.sequence_id = 65;
+        MvuGetMilanInfoResponse info{};
+        info.protocol_version = MVU_PROTOCOL_VERSION;
+        info.features_flags = MVU_FEATURE_TALKER_DYNAMIC_MAPPINGS_WHILE_RUNNING;
+        info.certification_version = mvu_version(1, 2, 0, 0);
+        std::vector<uint8_t> out;
+        append(out, du);
+        append(out, info);
+        out.resize(out.size() - 4);
+        frames.push_back({"mvu_get_milan_info_response_v1_2", padded(out)});
+
+        du.init_response(MVU_COMMAND_GET_SYSTEM_UNIQUE_ID, MVU_STATUS_NOT_IMPLEMENTED, MVU_GET_MILAN_INFO_COMMAND_LENGTH);
+        du.common.sequence_id = 66;
+        std::vector<uint8_t> rout;
+        append(rout, du);
+        rout.resize(rout.size() + MVU_GET_MILAN_INFO_COMMAND_LENGTH, 0);
+        frames.push_back({"mvu_get_system_unique_id_not_implemented", padded(rout)});
+
+        // The 1.2 GET_SYSTEM_UNIQUE_ID response: one quadlet (Figure 5.5)
+        du.init_response(MVU_COMMAND_GET_SYSTEM_UNIQUE_ID, MVU_STATUS_SUCCESS, MvuSystemUniqueIdPayload::LENGTH);
+        du.common.sequence_id = 67;
+        MvuSystemUniqueIdPayload unique_id{};
+        unique_id.system_unique_id = uint32_t{0x12345678};
+        std::vector<uint8_t> uout;
+        append(uout, du);
+        append(uout, unique_id);
+        frames.push_back({"mvu_get_system_unique_id_response_v1_2", padded(uout)});
+
+        // An unsolicited SET_MEDIA_CLOCK_REFERENCE_INFO (u bit set)
+        du.init_response(MVU_COMMAND_SET_MEDIA_CLOCK_REFERENCE_INFO, MVU_STATUS_SUCCESS, MvuMediaClockReferenceInfoPayload::LENGTH);
+        du.set_command_type(du.command_type(), true);
+        du.common.sequence_id = 68;
+        MvuMediaClockReferenceInfoPayload mcr_info{};
+        mcr_info.flags = MVU_MCR_FLAGS_SUPPORTED;
+        mcr_info.default_mcr_prio = MVU_MCR_PRIO_AUDIO_INTERFACE;
+        mcr_info.user_mcr_prio = uint8_t{200};
+        mcr_info.media_clock_domain_name = AtdeccString{"S"};
+        std::vector<uint8_t> mout;
+        append(mout, du);
+        append(mout, mcr_info);
+        frames.push_back({"mvu_set_media_clock_reference_info_unsolicited", padded(mout)});
+    }
 
     // ---- Address Access: a command with a read and a write TLV ----
     {
