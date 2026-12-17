@@ -3736,6 +3736,8 @@ TEST(nanoavb_entity_mvu, the_other_mvu_commands_are_not_implemented_and_echo_the
     EXPECT_TRUE(std::equal(unique_id.begin(), unique_id.end(), body.begin(), body.end()));
 }
 
+}
+
 TEST(nanoavb_entity_mvu, another_vendors_protocol_and_a_response_are_not_ours)
 {
     auto model = create_test_model();
@@ -6459,6 +6461,99 @@ TEST(nanoavb_entity_two_interfaces, an_identification_notification_goes_out_of_e
     }
 }
 
+namespace {
+
+/// A two-output presentation offset store for SET_STREAM_INFO, as the kit keeps it.
+struct StreamInfoOffsetStore
+{
+    std::array<uint32_t, 2> offsets{2'000'000, 2'000'000};
+                    offsets.at(index) = ns;
+                    ++sets;
+                }
+                return set_status;
+            });
+    }
+};
+
+void serve_offsets_as_stream_info(AemCommandHandler& handler, StreamInfoOffsetStore& store)
+{
+        out.msrp_accumulated_latency = quadlet_t{store.offsets.at(index)};
+        return true;
+    });
+}
+
+}  // namespace
+
+// A non-AEM AECP command (MVU, ADDRESS_ACCESS) is answered NOT_IMPLEMENTED (IEEE 1722.1-2021
+// Clause 9.2.1.1.6, Milan v1.2 Section 5.4.3.3); responses and other targets get nothing.
+TEST(nanoavb_entity_aecp, non_aem_commands_get_not_implemented)
+{
+    auto model = create_test_model();
+    AemCommandHandler handler{model};
+    std::vector<std::vector<uint8_t>> sent;
+    handler.set_callbacks(AemCommandHandlerCallbacks{.send_response = [&](Eui48 const&, std::span<uint8_t const> resp) {
+        sent.emplace_back(resp.begin(), resp.end());
+        return true;
+    }});
+    auto const us = model.get_entity().entity_id;
+    // VENDOR_UNIQUE_COMMAND: 22-byte common header, protocol_id 00-1B-C5-0A-C1-00,
+    // command_type GET_MILAN_INFO (0), 2 reserved bytes.
+    std::array<uint8_t, 32> mvu{};
+    AecpDuCommon common{};
+    common.subtype = AvtpSubtype::aecp;
+    common.set_message_type(AECP_MESSAGE_TYPE_VENDOR_UNIQUE_COMMAND);
+    common.set_control_data_length(10 + 6 + 2 + 2);
+    common.target_entity_id = us;
+    common.controller_entity_id = Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    common.sequence_id = 0x1234;
+    span_store(std::span<uint8_t>{mvu}.first(AecpDuCommon::LENGTH), common);
+    std::array<uint8_t, 6> const protocol_id{0x00, 0x1B, 0xC5, 0x0A, 0xC1, 0x00};
+    std::copy(protocol_id.begin(), protocol_id.end(), mvu.begin() + 22);
+    Eui48 const src{0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+
+    // A VENDOR_UNIQUE command is Milan's, and this entity has no MilanInfo: not answered (Milan v1.3 5.4.4.1).
+    EXPECT_FALSE(handler.process_packet(src, mvu, us));
+    EXPECT_TRUE(sent.empty());
+
+    common.set_message_type(AECP_MESSAGE_TYPE_ADDRESS_ACCESS_COMMAND);
+    span_store(std::span<uint8_t>{mvu}.first(AecpDuCommon::LENGTH), common);
+    EXPECT_TRUE(handler.process_packet(src, mvu, us));
+    EXPECT_EQ(sent.size(), size_t{1});
+    AecpDuCommon reply{};
+    span_load(reply, std::span<uint8_t const>{sent[0]}.first(AecpDuCommon::LENGTH));
+    EXPECT_EQ(reply.message_type(), AECP_MESSAGE_TYPE_ADDRESS_ACCESS_RESPONSE);
+    EXPECT_EQ(reply.status(), AECP_STATUS_NOT_IMPLEMENTED);
+
+    // Malformed: control_data_length short of the AECP common fields
+    // (controller_entity_id + sequence_id): dropped, nothing read past it.
+    common.set_message_type(AECP_MESSAGE_TYPE_VENDOR_UNIQUE_COMMAND);
+    common.set_control_data_length(4);
+    span_store(std::span<uint8_t>{mvu}.first(AecpDuCommon::LENGTH), common);
+    EXPECT_FALSE(handler.process_packet(src, mvu, us));
+    EXPECT_EQ(sent.size(), size_t{1});
+    common.set_control_data_length(10 + 6 + 2 + 2);
+    // A reserved command type (10): not answered.
+    common.set_message_type(10);
+    span_store(std::span<uint8_t>{mvu}.first(AecpDuCommon::LENGTH), common);
+    EXPECT_FALSE(handler.process_packet(src, mvu, us));
+    EXPECT_EQ(sent.size(), size_t{1});
+
+    // A response, or a command for someone else: no reply.
+    common.set_message_type(AECP_MESSAGE_TYPE_VENDOR_UNIQUE_RESPONSE);
+    span_store(std::span<uint8_t>{mvu}.first(AecpDuCommon::LENGTH), common);
+    EXPECT_FALSE(handler.process_packet(src, mvu, us));
+    common.set_message_type(AECP_MESSAGE_TYPE_VENDOR_UNIQUE_COMMAND);
+    common.target_entity_id = Eui64{0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09};
+    span_store(std::span<uint8_t>{mvu}.first(AecpDuCommon::LENGTH), common);
+    EXPECT_FALSE(handler.process_packet(src, mvu, us));
+    EXPECT_EQ(sent.size(), size_t{1});
+}
+
+    EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_BAD_ARGUMENTS});
+}
+
+    StreamInfoOffsetStore store;
+    StreamInfoOffsetStore store;
 int statusbar_nanoavb_nanoavb_entity_test(int argc, char** argv)
 {
     (void)argc;
