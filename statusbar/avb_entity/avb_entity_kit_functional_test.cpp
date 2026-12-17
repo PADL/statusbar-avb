@@ -7709,14 +7709,15 @@ TEST(avb_entity_kit_avb_info, the_link_delay_and_as_capable_are_what_ptp4l_tells
     host.set_propagation_delay_ns(1000);
     EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{1000});
     EXPECT_EQ(avb_info_notifications(sent, 0), 6);
-    host.on_ptp4l_state(0, 9'000'000'000, state);  // ptp4l back at 400 ns, not capable: only that is news
+    // ptp4l back at 400 ns, not capable: GET_AVB_INFO answers as the last notification said, so no news.
+    host.on_ptp4l_state(0, 9'000'000'000, state);
     EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{1000});
-    EXPECT_EQ(avb_info_notifications(sent, 0), 7);
+    EXPECT_EQ(avb_info_notifications(sent, 0), 6);
     state.peer_mean_path_delay_ns = 9000;  // ptp4l's delay is not the one reported: no news
     host.on_ptp4l_state(0, 10'000'000'000, state);
     host.set_propagation_delay_ns(1001);
     EXPECT_EQ(host.avb_info(0).propagation_delay, uint32_t{1001});
-    EXPECT_EQ(avb_info_notifications(sent, 0), 7);
+    EXPECT_EQ(avb_info_notifications(sent, 0), 6);
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{10}}));
 }
 
@@ -8491,6 +8492,51 @@ TEST(avb_entity_kit_two_interfaces, a_streams_frames_go_out_of_its_interfaces_po
     EXPECT_FALSE(kit->stream_port(1).valid());
 }
 
+namespace {
+
+/// The unsolicited GET_AVB_INFO responses among @p sent for AVB_INTERFACE @p index, in order.
+auto avb_info_notified(std::vector<std::vector<uint8_t>> const& sent, uint16_t const index)
+    -> std::vector<atdecc::aem::AemAvbInfoPayload>
+{
+    std::vector<atdecc::aem::AemAvbInfoPayload> found;
+    for (auto const& frame : sent) {
+        atdecc::AemDu header{};
+        span_load(header, std::span<uint8_t const>{frame});
+        bool const is_avb_info = header.is_unsolicited() && header.command_code() == atdecc::AEM_COMMAND_GET_AVB_INFO &&
+            frame.size() >= atdecc::AemDu::LENGTH + atdecc::aem::AemAvbInfoPayload::LENGTH;
+        atdecc::aem::AemAvbInfoPayload info{};
+        if (is_avb_info) {
+            span_load(info, std::span<uint8_t const>{frame}.subspan(atdecc::AemDu::LENGTH));
+        }
+        if (is_avb_info && info.descriptor_index.get() == index) {
+            found.push_back(info);
+        }
+    }
+    return found;
+}
+
+}  // namespace
+
+// A supplied source on interface 1 moves the lock before GET_AVB_INFO is notified: a grandmaster named, and one
+// lost, are each one notification, carrying the grandmaster with the AS_CAPABLE the lock brings (Milan v1.3
+    size_t const before = avb_info_notified(sent, 1).size();
+
+    auto named = stack_state(GM_B, {BRIDGE_B});
+    named.domain_number = 3;
+    network_b.supply(3'000'000'000, named);
+    auto notified = avb_info_notified(sent, 1);
+    EXPECT_EQ(notified.size(), before + 1);
+    EXPECT_TRUE(notified.back().is_as_capable());
+    EXPECT_EQ(notified.back().gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
+    EXPECT_EQ(adp_1.gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
+    EXPECT_EQ(adp_1.gptp_domain_number.get(), 3);
+    EXPECT_NE(kit->host().components().adp(0).adpdu().gptp_grandmaster_id.to_uint64(), GM_B.to_uint64());
+
+    network_b.supply(4'000'000'000, {});  // lost
+    notified = avb_info_notified(sent, 1);
+    EXPECT_EQ(notified.size(), before + 2);
+    EXPECT_FALSE(notified.back().is_as_capable());
+    EXPECT_EQ(notified.back().gptp_grandmaster_id.to_uint64(), uint64_t{0});
 // IEEE 802.1Q 35.2.2.8 on the stream of interface 1: a restart with another address holds it back on
 // interface 1's MSRP, its gate shut, the stream of interface 0 running, and the file keeps the old line.
 TEST(avb_entity_kit_two_interfaces, a_changed_stream_on_interface_1_is_held_back_there)

@@ -1807,6 +1807,9 @@ TEST(raw_mr, an_aaf_frame_carries_the_media_clock_restart_bit)
     std::array<uint8_t, 128> frame{};
     avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
     size_t len = avb_entity::serialize_aaf_raw(aaf, frame, 6, 0, 1'000, render);
+// The grandmaster in force on AVB interface 0 is this entity's own clock: its time base does not step, so tu on that
+// interface's streams is clear at once, a running window or a loss cut short; another interface's loss stays.
+TEST(talker_tu, clear_while_this_entity_is_the_grandmaster)
 {
     ptpclient::MediaClockGenerator media_clock{};
     std::atomic<int64_t> last_gptp_ns{0};
@@ -1814,6 +1817,18 @@ TEST(raw_mr, an_aaf_frame_carries_the_media_clock_restart_bit)
         avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3}, media_clock, last_gptp_ns, nullptr};
     constexpr int64_t t0 = 5'000'000'000;
     talker.notify_grandmaster_changed(t0);
+    talker.notify_own_grandmaster(0);
+    EXPECT_FALSE(talker.timestamp_uncertain(t0 + 1));
+    talker.notify_grandmaster_lost();
+    talker.notify_own_grandmaster(0);
+    EXPECT_FALSE(talker.timestamp_uncertain(t0 + 2));
+    EXPECT_TRUE(talker.timestamp_uncertain(uint16_t{1}, t0 + 2));
+    talker.notify_grandmaster_changed(t0 + 3);
+    talker.notify_grandmaster_lost();
+    talker.notify_own_grandmaster(0);
+    EXPECT_FALSE(talker.timestamp_uncertain(t0 + 4));
+}
+
 //
 // Shared fixtures for the raw transmit paths
 //
