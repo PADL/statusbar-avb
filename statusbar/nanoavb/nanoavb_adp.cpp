@@ -250,22 +250,23 @@ auto NanoAvbAdpAdvertiser::send_entity_available() -> bool
 
     // Ensure we're sending Entity Available
     adpdu_.set_message_type(ADP_MESSAGE_TYPE_ENTITY_AVAILABLE);
-    bool const send_ok = callbacks_.send_adpdu(adpdu_);
-
-    if (send_ok) {
-        // Per IEEE 1722.1, increment available_index after each successful transmission
-        ++available_index_;
-        adpdu_.available_index = available_index_;
-        consecutive_send_failures_ = 0;
-
-        if (callbacks_.on_available_index_change) {
-            callbacks_.on_available_index_change(available_index_);
-        }
-    } else {
-        ++consecutive_send_failures_;
-    }
-
+    bool const send_ok = advance_available_index(callbacks_.send_adpdu(adpdu_));
+    consecutive_send_failures_ = send_ok ? 0 : consecutive_send_failures_ + 1;
     return send_ok;
+}
+
+auto NanoAvbAdpAdvertiser::advance_available_index(bool const sent) -> bool
+{
+    if (!sent) {
+        return false;
+    }
+    // Per IEEE 1722.1, increment available_index after each successful transmission
+    ++available_index_;
+    adpdu_.available_index = available_index_;
+    if (callbacks_.on_available_index_change) {
+        callbacks_.on_available_index_change(available_index_);
+    }
+    return true;
 }
 
 auto NanoAvbAdpAdvertiser::send_entity_departing() -> bool
