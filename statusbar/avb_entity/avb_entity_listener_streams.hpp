@@ -194,8 +194,9 @@ struct ListenerStreamSlot
     /// IEEE 1722.1 STREAM_INPUT health counters (Clause 7.4.42). The
     /// per-packet update lives in avb_entity_stream_counters.hpp (unit-tested).
     StreamInputCounters counters{};
-    /// Their Milan form, by observation interval (reactor thread only).
+    /// Their Milan observation-interval form (reactor thread only).
     StreamInputIntervals intervals{};
+
 };
 
 /// The timed packet for @p frames whole frames of an accepted AAF payload presented from @p pts_ns,
