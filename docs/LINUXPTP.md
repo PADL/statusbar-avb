@@ -89,7 +89,8 @@ minorVersionPTP is not checked (linuxptp sends 0x12 by default). The client
 reports that port's
 `peerMeanPathDelay` in ns: on a gPTP port it is 802.1AS-2020's neighborPropDelay,
 measured whatever the port's role (11.2.2), the `propagation_delay` of IEEE
-1722.1-2021 Clause 7.4.40. Its own socket is autobound to an abstract address
+1722.1-2021 Clause 7.4.40.
+`state().follows_port` says it was given a port to follow. Its own socket is autobound to an abstract address
 (Linux `bind()` with only the address family), unique to each client and gone
 with the socket; ptp4l answers to the sender's address (`recvfrom`, then
 `sendto`), so nothing is created in the filesystem. Each client has its own source
@@ -154,6 +155,16 @@ TIME_PROPERTIES_DATA_SET, so it is polled every `poll_period_ns`, with every
 port's PORT_DATA_SET, the followed port's CMLDS_INFO_NP and PARENT_DATA_SET too
 while ptp4l holds no subscription (it refuses one on the read-only socket; that
 refusal is not reported in `state().refused`).
+
+A client given `path_trace_period_ns` also asks for PATH_TRACE_LIST (managementId
+0x2015, IEEE 802.1AS-2020 Clause 14.6) once a period and at each
+PARENT_DATA_SET: `state().path_trace` is its pathSequence, grandmaster first,
+ptp4l's own clock last; empty when ptp4l's parent sends no path trace, and ptp4l
+then sends none (IEEE 802.1AS-2020 Clauses 10.3.11.2.1 (d), 10.3.16.2.1 (f)). A new grandmaster's is asked for at once and the last
+one's is held until it comes (`state().path_trace_awaited`), so a host sees the
+path change once per grandmaster. A ptp4l that refuses it is not asked again
+until it is found again (`state().path_trace_refused`), and the held path is
+then dropped. The default period, 0, asks nothing.
 
 The subscription lasts `subscription_duration_s` (6 s by default; 65535 would
 never expire and is refused) and is renewed three times per duration, as phc2sys
