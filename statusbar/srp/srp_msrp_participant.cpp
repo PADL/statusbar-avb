@@ -153,6 +153,17 @@ void erase_if(Container& c, Pred pred)
     return static_cast<bool>(buf.append(std::span<uint8_t const>(src)));
 }
 
+/// @p count octets of zero, all of them or a failure.
+[[nodiscard]] inline auto append_zeros(MutableBuffer& buf, size_t const count) noexcept -> bool
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (!append_u8(buf, 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// The Talker Failed a Talker Advertise becomes when the latency it reports
 /// has grown (IEEE 802.1Q 35.2.2.8.6): @p fv with Failure Code 7. An end
 /// station names no bridge in the failure.
@@ -171,6 +182,7 @@ void erase_if(Container& c, Pred pred)
 // pre-templatization code.
 using detail_msrp::append_be16;
 using detail_msrp::append_u8;
+using detail_msrp::append_zeros;
 using detail_msrp::erase_if;
 using detail_msrp::rx_events_for;
 using detail_msrp::translate_sndmsg;
@@ -1707,7 +1719,7 @@ template <class Limits>
 template <typename RecordVec>
 auto MsrpParticipantT<Limits>::append_attribute_message(
     MutableBuffer& out, RecordVec& records, AttributeType attr_type, uint8_t attr_length, bool include_leave_all) -> bool
-{
+{  // NOLINT(statusbar-block-statements): the length written first and the vectors after it walk the same runs
     // Count how many records actually want to tx in this pass. End-station
     // MAD-only participant: only attributes WE declared (operation==Declare) are
     // transmitted. Registered peer attributes (operation==Register) are tracked
@@ -1842,8 +1854,9 @@ auto MsrpParticipantT<Limits>::append_attribute_message(
         return false;
     }
     if (run_count == 0 && include_leave_all) {
-        // Empty-vector LeaveAll: VectorHeader(2) only, no FirstValue / events.
-        attr_list_length += size_t{2};
+        // Empty-vector LeaveAll: VectorHeader(2) and a FirstValue, which is there though NumberOfValues
+        // is 0 and the receiver ignores it (IEEE 802.1Q-2022 10.8.2.8 f); no events.
+        attr_list_length += size_t{2} + attr_length;
     }
     if (attr_list_length > 0xFFFFU) {
         return false;
@@ -1915,7 +1928,7 @@ auto MsrpParticipantT<Limits>::append_attribute_message(
     if (include_leave_all && !any_vector_emitted) {
         VectorAttributeHeader vh{};
         vh.set(true, 0);  // leave_all flag set, num_values = 0
-        if (!append_be16(out, vh.vector_header.get())) {
+        if (!append_be16(out, vh.vector_header.get()) || !append_zeros(out, attr_length)) {
             return false;
         }
     }
@@ -1939,12 +1952,12 @@ void MsrpParticipantT<Limits>::build_and_send_pdu(TimePoint now, bool leave_all)
 
 namespace {
 /// Whether any record of @p recs is about to re-declare something. The
-/// LeaveAll flag must ride a non-empty vector (with a FirstValue): a
-/// standalone EMPTY LeaveAll vector (NumberOfValues=0) for a type we have no
-/// records of -- e.g. TalkerFailed on a pure talker -- is mis-parsed by some
-/// peers (some AVB switches) AND tshark: they read a FirstValue for the
-/// 0-value vector and consume the following Listener/Domain messages' bytes,
-/// DESTROYING the rest of the PDU. A LeaveAll PDU must re-declare every
+/// LeaveAll flag rides a vector with values when there is one: the empty
+/// LeaveAll vector (NumberOfValues=0) for a type we have no records of
+/// -- e.g. TalkerFailed on a pure talker -- once went out without its
+/// FirstValue, which IEEE 802.1Q-2022 10.8.2.8 f) requires there too, and a
+/// peer that read one consumed the following Listener/Domain messages'
+/// bytes, DESTROYING the rest of the PDU. A LeaveAll PDU must re-declare every
 /// active attribute in the same packet (IEEE 802.1Q 10.7.6.2); losing the
 /// Domain re-declaration makes the bridge treat our port as non-AVB and fail
 /// the talker with code 8.
@@ -2168,8 +2181,7 @@ template <class Limits>
 void MsrpParticipantT<Limits>::finish_pdu(bool any_message, bool la_remaining)
 {
     // Empty-database LeaveAll: we owe a LeaveAll but have nothing to re-declare.
-    // A single standalone empty LeaveAll is safe here -- there are no later
-    // messages in the PDU for a mis-parsing peer to run into.
+    // One empty LeaveAll vector is the whole of the PDU then.
     if (la_remaining && !any_message) {
         any_message |= append_attribute_message(
             pdu_buffer_, talker_adv_, AttributeType::TalkerAdvertise, static_cast<uint8_t>(AttributeLength::TalkerAdvertise), true);

@@ -141,7 +141,8 @@ auto talker_advertise_unique_ids(std::span<uint8_t const> pdu) -> std::vector<ui
                 bool const leave_all = ((vh >> 13) & 0x7) != 0;
                 if (num_values == 0) {
                     if (leave_all) {
-                        continue;  // empty LeaveAll vector: no FirstValue/events
+                        vp += attr_len;  // empty LeaveAll vector: a FirstValue to ignore, no events
+                        continue;
                     }
                     break;
                 }
@@ -193,7 +194,7 @@ auto talker_advertise_carried(std::span<uint8_t const> pdu) -> std::vector<Carri
             uint16_t const num_values = vh & 0x1FFF;
             vp += 2;
             if (vh == 0 || num_values == 0 || vp + attr_len > list_end) {
-                break;  // EndMark, or an empty LeaveAll vector with no FirstValue
+                break;  // EndMark, or an empty LeaveAll vector, the only one of its list
             }
             uint16_t const base_uid = (static_cast<uint16_t>(pdu[vp + 6]) << 8) | pdu[vp + 7];
             uint16_t const max_frame_size = (static_cast<uint16_t>(pdu[vp + 16]) << 8) | pdu[vp + 17];
@@ -340,7 +341,8 @@ auto vector_num_values(std::span<uint8_t const> pdu, AttributeType want) -> std:
                 bool const leave_all = ((vh >> 13) & 0x7) != 0;
                 if (num_values == 0) {
                     if (leave_all) {
-                        continue;  // empty LeaveAll vector
+                        vp += attr_len;  // empty LeaveAll vector: a FirstValue to ignore
+                        continue;
                     }
                     break;
                 }
@@ -499,8 +501,8 @@ TEST(msrp_participant, leaveall_pdu_redeclares_listener_and_omits_recordless_tal
 {
     // Regression: build_and_send_pdu attached the LeaveAll flag to EVERY attribute
     // type, so a type with no records (TalkerFailed on a pure talker) emitted a
-    // standalone empty LeaveAll vector. Mis-parsing peers (some AVB switches,
-    // tshark) read a FirstValue for that 0-value vector and consumed the bytes of
+    // standalone empty LeaveAll vector, then without the FirstValue it must have.
+    // Peers that read one (some AVB switches, tshark) consumed the bytes of
     // the following Listener/Domain messages -- DESTROYING the re-declarations in
     // the same PDU. Losing the Domain re-declaration makes a bridge fail the
     // talker with code 8. The fired LeaveAll PDU must re-declare our Listener and
@@ -2452,6 +2454,24 @@ TEST(msrp_participant, a_leaveall_between_the_leave_and_the_new_declares_nothing
     }
     EXPECT_TRUE(a.talker_change_pending(make_stream_id(1)));
     EXPECT_EQ(a.find_talker_advertise(make_stream_id(1))->max_frame_size.get(), 150U);
+}
+
+// A port that declares nothing sends its LeaveAll in a vector of no values.
+// Its FirstValue is ignored and is there all the same, AttributeLength octets
+// of it (IEEE 802.1Q-2022 10.8.2.8 f): a peer that reads it, as ours does,
+// would otherwise find the PDU cut short.
+TEST(msrp_participant, a_leaveall_with_nothing_declared_carries_an_empty_vector_with_its_first_value)
+{
+    MsrpParticipant a{test_msrp_config(), 0xd100};
+    Fabric fab{};
+    a.set_send_pdu(fab.make_a_sender());
+    TestClock clock{};
+    a.start(clock.now);
+    a.tick(clock.advance(std::chrono::seconds(20)));  // past the leavealltimer
+    auto const expected =
+        build_leave_all_pdu(AttributeType::TalkerAdvertise, static_cast<uint8_t>(AttributeLength::TalkerAdvertise));
+    EXPECT_EQ(fab.a_to_b.size(), 1U);
+    EXPECT_TRUE(!fab.a_to_b.empty() && fab.a_to_b.front() == expected);
 }
 
 // The first declaration of an attribute the port was not declaring is told

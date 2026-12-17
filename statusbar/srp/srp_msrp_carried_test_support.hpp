@@ -50,13 +50,14 @@ inline void append_listener_vector(
 }
 
 /// The values of one Listener message, @p list being its AttributeList. A
-/// vector with no values (a LeaveAll with nothing to carry) has no FirstValue.
+/// vector with no values (a LeaveAll with nothing to carry) has a FirstValue,
+/// which is ignored, and no events.
 inline void append_listener_message(std::vector<CarriedListener>& out, std::span<uint8_t const> const list, uint8_t const attr_len)
 {
     size_t at = 0;
     while (at + 2 <= list.size() && (list[at] != 0 || list[at + 1] != 0)) {
         auto const num_values = static_cast<uint16_t>(((static_cast<uint16_t>(list[at]) << 8) | list[at + 1]) & 0x1FFF);
-        size_t const size = (num_values == 0) ? 0 : listener_vector_size(attr_len, num_values);
+        size_t const size = (num_values == 0) ? attr_len : listener_vector_size(attr_len, num_values);
         if (at + 2 + size > list.size()) {
             break;
         }
