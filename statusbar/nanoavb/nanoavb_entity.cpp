@@ -112,6 +112,33 @@ constexpr size_t LENGTH_2016 = atdecc::aem::DescriptorStream::MINIMUM_LENGTH;  /
     return common.subtype.get() == AvtpSubtype::aecp && defined && common.target_entity_id == our_entity_id;
 }
 
+/// What SET_STREAM_INFO with sub-commands @p flags answers before setting the presentation
+/// time offset, or nullopt to set it (Milan v1.2 Section 5.4.2.9).
+[[nodiscard]] auto set_stream_info_refusal(uint32_t const flags) noexcept -> std::optional<uint8_t>
+{
+    if ((flags & stream_info_flags::SET_SUB_COMMANDS & ~stream_info_flags::MSRP_ACC_LAT_VALID) != 0) {
+        return AEM_STATUS_NOT_SUPPORTED;  // any unsupported sub-command refuses the whole command
+    }
+    if ((flags & stream_info_flags::MSRP_ACC_LAT_VALID) == 0) {
+        return AEM_STATUS_SUCCESS;  // nothing asked
+    }
+    return std::nullopt;
+}
+
+/// SET_STREAM_INFO's response at the head of @p out: @p command echoed in @p size octets (the
+/// GET_STREAM_INFO length, stream_info_length()), zero past it. Empty when @p out is short.
+[[nodiscard]] auto echo_stream_info(size_t const size, std::span<uint8_t const> const command, std::span<uint8_t> const out)
+    -> std::span<uint8_t const>
+{
+    if (out.size() < size) {
+        return {};
+    }
+    std::ranges::fill(out.first(size), uint8_t{0});
+    size_t const echoed = std::min(size, command.size());
+    span_copy(out.first(echoed), command.first(echoed));
+    return out.first(size);
+}
+
 /// The AEM header in @p payload when it is a valid AEM command addressed to
 /// @p our_entity_id; nullopt for a response, another target, or a short or
 /// malformed header.
@@ -281,6 +308,8 @@ auto AemCommandHandler::answer_aem_command(
     bool const sent = send_response(src_mac, header, response.status, body);
     flush_notifications();
     run_after_response();
+    // Then let the entity save a changed setting (after the response: a
+    // write to non-volatile storage must not delay it).
     if (response.status == AEM_STATUS_SUCCESS && !setting_unchanged_) {
         report_setting_changed(header.command_code());
     }
@@ -640,6 +669,10 @@ auto AemCommandHandler::echo_command(std::span<uint8_t const> command_data, std:
 }
 
 auto AemCommandHandler::handle_set_name(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse
+    return answer_set_name(command_data, out_buffer);
+}
+
+auto AemCommandHandler::answer_set_name(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse
 {
     // Per-call model; the handler applies the name by (descriptor, name_index,
     // symbol). A name that was set is echoed back; one that was not is answered
@@ -789,7 +822,7 @@ auto AemCommandHandler::failed_set_body(
 
 auto AemCommandHandler::get_twin_of(uint16_t const set_command_type) noexcept -> std::optional<uint16_t>
 {
-    constexpr std::array<std::pair<uint16_t, uint16_t>, 10> twins{
+    constexpr std::array<std::pair<uint16_t, uint16_t>, 11> twins{
         {{AEM_COMMAND_SET_CONFIGURATION, AEM_COMMAND_GET_CONFIGURATION},
          {AEM_COMMAND_SET_NAME, AEM_COMMAND_GET_NAME},
          {AEM_COMMAND_SET_CONTROL, AEM_COMMAND_GET_CONTROL},
@@ -799,6 +832,7 @@ auto AemCommandHandler::get_twin_of(uint16_t const set_command_type) noexcept ->
          {AEM_COMMAND_SET_SIGNAL_SELECTOR, AEM_COMMAND_GET_SIGNAL_SELECTOR},
          {AEM_COMMAND_SET_MIXER, AEM_COMMAND_GET_MIXER},
          {AEM_COMMAND_SET_MATRIX, AEM_COMMAND_GET_MATRIX},
+         {AEM_COMMAND_SET_STREAM_INFO, AEM_COMMAND_GET_STREAM_INFO},  // 7.4.15.1, cut to the SET's length
          {AEM_COMMAND_SET_MAX_TRANSIT_TIME, AEM_COMMAND_GET_MAX_TRANSIT_TIME}}};
     auto const it = std::find_if(twins.begin(), twins.end(), [=](auto const& pair) { return pair.first == set_command_type; });
     return it == twins.end() ? std::nullopt : std::optional<uint16_t>{it->second};
@@ -829,9 +863,23 @@ auto AemCommandHandler::value_in_force(
     if (!twin || command_data.size() < request_size) {
         return 0;
     }
-    return read_back(*twin, command_data.first(request_size), out_buffer);
+    auto const n = read_back(*twin, command_data.first(request_size), out_buffer);
+    // GET_STREAM_INFO's Milan v1.2 extension is not SET_STREAM_INFO's.
+    return set_command_type == AEM_COMMAND_SET_STREAM_INFO ? std::min(n, stream_info_length()) : n;
+}
+
+auto AemCommandHandler::value_is_in_force(uint16_t const command_type, std::span<uint8_t const> command_data) -> bool
+{
+    // The GET twin's response has the SET body's shape (the descriptor head and
+    // the value, the region header too for a matrix), so the two compare whole.
+    std::array<uint8_t, MAX_AEM_RESPONSE_SIZE> in_force{};
+    auto const n = value_in_force(command_type, command_data, in_force);
+    return n == command_data.size() && std::equal(command_data.begin(), command_data.end(), in_force.begin());
 void AemCommandHandler::report_setting_changed(uint16_t const command_type) const
 {
+    if (is_persistent_setting_command(command_type) && callbacks_.on_settings_changed) {
+        callbacks_.on_settings_changed(command_type);
+    }
 }
 
 auto AemCommandHandler::refuse_unless_success(
@@ -1094,6 +1142,9 @@ void AemCommandHandler::emit_lock_released()
 
 auto AemCommandHandler::notify_counters_changed(uint16_t const descriptor_type, uint16_t const descriptor_index) -> uint8_t
 {
+    // Held (set_counters_notification_hold): at most one per descriptor per second (Milan v1.3
+    // Table 5.20), sent from tick(); before the first tick there is no clock, so send at once.
+    if (!hold_counters_notifications_ || !have_now_) {
     AemGetCountersCommandPayload const cmd{.descriptor_type = descriptor_type, .descriptor_index = descriptor_index};
     std::array<uint8_t, AemGetCountersCommandPayload::LENGTH> request{};
     span_store(request, cmd);
@@ -1663,12 +1714,37 @@ auto AemCommandHandler::handle_set_stream_info(std::span<uint8_t const> command_
     -> AemCommandResponse
 {
     auto const cmd = load_payload<AemStreamInfoPayload>(command_data);
+    auto const response = echo_stream_info(stream_info_length(), command_data, out_buffer);
+    if (!cmd || response.empty()) {
+        return reject_command(AEM_STATUS_BAD_ARGUMENTS, command_data, out_buffer);
+    }
+    uint32_t current = 0;
+    if (auto const status = stream_info_target(*cmd, current); status != AEM_STATUS_SUCCESS) {
+        return {.status = status, .size = response.size()};
+    }
+    return set_stream_info(*cmd, current, response);
+}
+
+auto AemCommandHandler::stream_info_set_answer(
+    AemCommandResponse const r, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse
+{
+    if (r.status == AEM_STATUS_SUCCESS || r.status == AEM_STATUS_IN_PROGRESS) {
+        return r;  // a deferred SET is answered from its slot when it completes
+    }
+    std::array<uint8_t, MAX_AEM_RESPONSE_SIZE> in_force{};
     if (value_in_force(AEM_COMMAND_SET_STREAM_INFO, command_data, in_force) == 0) {
         return r;  // unreadable: the handler's own echo
     }
     return refuse_unless_success(AEM_COMMAND_SET_STREAM_INFO, r, command_data, out_buffer);
 }
 
+auto AemCommandHandler::stream_info_target(AemStreamInfoPayload const& cmd, uint32_t& current) const -> uint8_t
+{
+    // Milan v1.3 Section 5.4.2.9: SET_MAX_TRANSIT_TIME sets the offset in this layout.
+    bool const latency = (cmd.flags.get() & stream_info_flags::MSRP_ACC_LAT_VALID) != 0;
+    if (latency && stream_info_length() == AEM_STREAM_INFO_2021_LENGTH) {
+        return AEM_STATUS_BAD_ARGUMENTS;
+    }
     // Milan v1.2 Section 5.4.2.9: "The PAAD-AE shall not implement the SET_STREAM_INFO command on Stream Inputs".
     return max_transit_time_target(cmd.descriptor_type.get(), cmd.descriptor_index.get(), current);
 }
@@ -1681,6 +1757,40 @@ auto AemCommandHandler::set_stream_info(
         return {.status = *refused, .size = response.size()};
     }
     uint32_t const offset = cmd.msrp_accumulated_latency.get();
+    if (auto const early = stream_info_offset_answered_before_hook(offset, response.size())) {
+        return *early;
+    }
+    return apply_stream_info_offset(cmd.descriptor_index.get(), offset, current, response);
+}
+
+auto AemCommandHandler::stream_info_offset_answered_before_hook(uint32_t const offset, size_t const size) const
+    -> std::optional<AemCommandResponse>
+{
+    if (offset > MILAN_PRESENTATION_OFFSET_MAX_NS) {
+        return AemCommandResponse{.status = AEM_STATUS_BAD_ARGUMENTS, .size = size};
+    }
+    // As SET_MAX_TRANSIT_TIME's (answered_before_hook): a repeat of one deferred is IN_PROGRESS again,
+    // its hook not run twice (the echo is the slot's); with no slot to defer to, NO_RESOURCES.
+    if (repeated_pending(AEM_COMMAND_SET_STREAM_INFO) != nullptr) {
+        return AemCommandResponse{.status = AEM_STATUS_IN_PROGRESS, .size = size};
+    }
+    if (pending_commands_.size() >= pending_commands_.capacity()) {
+        return AemCommandResponse{.status = AEM_STATUS_NO_RESOURCES, .size = size};
+    }
+    return std::nullopt;
+}
+
+auto AemCommandHandler::apply_stream_info_offset(
+    uint16_t const index, uint32_t const offset, uint32_t const current, std::span<uint8_t const> const response)
+    -> AemCommandResponse
+{
+    auto const status = callbacks_.set_presentation_offset(index, offset);
+    setting_unchanged_ = offset == current;
+    if (status == AEM_STATUS_IN_PROGRESS) {
+        return defer_command(AEM_COMMAND_SET_STREAM_INFO, response);  // finished by complete_pending_command()
+    }
+    // The response echoes the command (MSRP_ACC_LAT_VALID and the offset); a change goes to the
+    // other registered controllers as that response (Milan v1.2 Section 5.4.5.2).
     if (status == AEM_STATUS_SUCCESS && offset != current) {
         emit_unsolicited(AEM_COMMAND_SET_STREAM_INFO, response);
     }
@@ -3981,6 +4091,7 @@ auto AemCommandHandler::apply_and_notify(uint16_t const command_type, std::span<
     notify_on_success(command_type, {.status = r.status, .size = r.size}, echo);
     if (r.status == AEM_STATUS_SUCCESS) {
         report_setting_changed(command_type);
+    }
     return r.status;
 }
 
