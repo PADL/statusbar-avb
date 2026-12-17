@@ -398,6 +398,7 @@ void AvbEntityStereoIO::wire_data_plane_callbacks()
 {
     // The per-stream transmit gate tracks MSRP Listener Ready + the ACMP connection count.
     host_.set_on_listener_ready(
+        [this](nanoavb::StreamId const& stream_id, bool ready, TimePoint) { gate_.note_listener_ready(stream_id, ready); });
     wire_talker_connections();
     // Listener connect/disconnect: MSRP attach (Ready / AskingFailed per the
     // talker's registration) + multicast join/leave, via ListenerStreams.
