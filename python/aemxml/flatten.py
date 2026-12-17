@@ -7,8 +7,9 @@ from __future__ import annotations
 import zlib
 from dataclasses import dataclass, fields, is_dataclass
 
-from .control_values import count_values
+from .control_values import CONTROL_TYPE_NAMES, count_values
 from .model import (
+    DESCRIPTOR_INVALID,
     DESCRIPTOR_TYPE_NAMES,
     DESCRIPTOR_TYPE_VALUES,
     DESCRIPTOR_ENTITY,
@@ -522,6 +523,15 @@ def _serialize_audio_map(am: AudioMap, desc_index: int) -> bytes:
 
 def _serialize_control(ctrl: Control, desc_index: int) -> bytes:
     """Serialize CONTROL descriptor (104 + L bytes)."""
+    # Whatever the model came from (JSON, AEMXML): an IDENTIFY control has
+    # no signal (IEEE 1722.1-2021 7.2.22).
+    if ctrl.control_type == CONTROL_TYPE_NAMES["IDENTIFY"] and (
+        ctrl.signal_type != DESCRIPTOR_INVALID or ctrl.signal_index != 0
+    ):
+        raise ValueError(
+            f"CONTROL {desc_index} ({ctrl.object_name!r}): an IDENTIFY control's "
+            f"signal_type is INVALID and its signal_index 0 (IEEE 1722.1-2021 7.2.22)"
+        )
     val_len = len(ctrl.value_details)
     parts = [
         pack_u16(DESCRIPTOR_CONTROL),
