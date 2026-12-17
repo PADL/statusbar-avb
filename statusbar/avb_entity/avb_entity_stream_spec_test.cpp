@@ -303,6 +303,17 @@ TEST(stream_spec_rate, a_word_not_aaf_or_a_rate_without_a_code_is_not_retimed)
     EXPECT_FALSE(aaf_format_at_rate(0x0205022002006000ULL, 12'345U).has_value());
 }
 
+// with_format re-decodes the word it is given, keeping the spec's index
+TEST(stream_spec_rate, with_format_redecodes)
+{
+    StreamSpec spec{};
+    spec.index = 3;
+    auto const moved = with_format(spec, 0x020702200200C000ULL);
+    EXPECT_EQ(moved.index, uint16_t{3});
+    EXPECT_EQ(moved.format.sample_rate_hz, 96'000U);
+    EXPECT_EQ(moved.format.aaf_samples_per_frame, uint16_t{12});
+}
+
 }  // namespace
 
 //
