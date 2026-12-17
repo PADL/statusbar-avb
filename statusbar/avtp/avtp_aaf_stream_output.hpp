@@ -15,6 +15,7 @@
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/avtp/avtp_stream_common.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
