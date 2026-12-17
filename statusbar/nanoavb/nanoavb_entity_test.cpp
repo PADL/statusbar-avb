@@ -3736,6 +3736,36 @@ TEST(nanoavb_entity_mvu, the_other_mvu_commands_are_not_implemented_and_echo_the
     EXPECT_TRUE(std::equal(unique_id.begin(), unique_id.end(), body.begin(), body.end()));
 }
 
+// Milan v1.3 Section 5.4.4.2: a SET_SYSTEM_UNIQUE_ID that changes the id reaches the settings hook
+// once; the same again, or one refused for a name that is not UTF-8, does not.
+TEST(nanoavb_entity_mvu, a_changed_system_unique_id_reaches_the_settings_hook_once)
+{
+    auto model = create_test_model();
+    AemCommandHandler handler{model};
+    handler.set_entity_id(kEntity);
+    handler.set_milan_info(kMilanInfo);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    std::vector<uint16_t> saved;
+    handler.set_on_mvu_settings_changed([&saved](uint16_t const type) { saved.push_back(type); });
+
+    MvuSystemUniqueIdPayload const wanted{
+        .system_unique_id = uint64_t{0x0102030405060708}, .system_name = aem::AtdeccString{"FOH"}};
+    std::array<uint8_t, MvuSystemUniqueIdPayload::LENGTH> set{};
+    span_store(set, wanted);
+    EXPECT_TRUE(inject_mvu(handler, kControllerA, kMacA, MVU_COMMAND_SET_SYSTEM_UNIQUE_ID, set, 7));
+    EXPECT_EQ(mvu_header_of(sends.back()).common.status(), MVU_STATUS_SUCCESS);
+    EXPECT_EQ(handler.system_unique_id().system_unique_id.get(), uint64_t{0x0102030405060708});
+    EXPECT_TRUE((saved == std::vector<uint16_t>{MVU_COMMAND_SET_SYSTEM_UNIQUE_ID}));
+    EXPECT_TRUE(inject_mvu(handler, kControllerA, kMacA, MVU_COMMAND_SET_SYSTEM_UNIQUE_ID, set, 8));
+    EXPECT_EQ(saved.size(), size_t{1});  // the same again changes nothing
+
+    auto bad = set;
+    bad[offsetof(MvuSystemUniqueIdPayload, system_name)] = 0xFF;  // not UTF-8
+    EXPECT_TRUE(inject_mvu(handler, kControllerA, kMacA, MVU_COMMAND_SET_SYSTEM_UNIQUE_ID, bad, 10));
+    EXPECT_EQ(mvu_header_of(sends.back()).common.status(), MVU_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(saved.size(), size_t{1});
+    EXPECT_EQ(handler.system_unique_id().system_name.as_string_view(), std::string_view{"FOH"});
 }
 
 TEST(nanoavb_entity_mvu, another_vendors_protocol_and_a_response_are_not_ours)
@@ -6509,6 +6539,7 @@ auto solicited_status(std::vector<CapturedSend> const& sends) -> int
 
 void serve_offsets_as_stream_info(AemCommandHandler& handler, StreamInfoOffsetStore& store)
 {
+    handler.set_get_stream_info([&store](uint16_t const type, uint16_t const index, AemStreamInfoPayload& out) -> bool {
         if (type != DESCRIPTOR_STREAM_OUTPUT || index >= store.offsets.size()) {
             return false;
         }
@@ -6585,13 +6616,89 @@ TEST(nanoavb_entity_aecp, non_aem_commands_get_not_implemented)
     EXPECT_EQ(sent.size(), size_t{1});
 }
 
+// Without the hold (the default) each GET_COUNTERS notification goes when asked, tick() or not.
+TEST(nanoavb_entity_milan_notify, get_counters_notifications_are_not_held_by_default)
+{
+    auto model = create_test_model();
+    AemCommandHandler handler{model};
+    handler.set_entity_id(kEntity);
+    handler.set_get_counters([](uint16_t type, uint16_t, uint32_t& valid, std::array<uint32_t, 32>&) -> bool {
+        valid = 1U;
+        return type == DESCRIPTOR_STREAM_INPUT;
+    });
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    handler.tick(t0 + std::chrono::seconds(2));
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_GET_COUNTERS, kMacB), 2);  // nothing was held
+}
+
+// IEEE 1722.1-2021 Clause 7.4.15.1: a refused SET_STREAM_INFO answers the stream's values in force.
+TEST(nanoavb_entity_presentation_offset, a_refused_set_stream_info_answers_the_values_in_force)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    StreamInfoOffsetStore store;
+    store.install(handler);
+    serve_offsets_as_stream_info(handler, store);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    handler.set_profile(AemCommandHandler::Profile::milan13);  // the 84-octet form
+
+    using namespace stream_info_flags;
+    auto const body = set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, MSRP_ACC_LAT_VALID, 3'000'000);
     inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_INFO, body);
     EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_BAD_ARGUMENTS});
+    EXPECT_EQ(body_of(*solicited(sends)).size(), AEM_STREAM_INFO_2021_LENGTH);
+    AemStreamInfoPayload answered{};
+    span_load(answered, body_of(*solicited(sends)).first(AemStreamInfoPayload::LENGTH));
+    EXPECT_EQ(answered.msrp_accumulated_latency.get(), 2'000'000U);
+}
+
+TEST(nanoavb_entity_presentation_offset, set_stream_info_in_the_2021_layout)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    handler.set_profile(AemCommandHandler::Profile::milan13);  // the 84-octet form
+    auto const run = [&](std::span<uint8_t const> const body) {
+        sends.clear();
         inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_INFO, body);
         return solicited_status(sends);
     };
     using namespace stream_info_flags;
 
+    // MSRP_ACC_LAT_VALID is BAD_ARGUMENTS before anything else (Milan v1.3 Section 5.4.2.9):
+    // without the offset hooks, on an input, with another sub-command.
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, MSRP_ACC_LAT_VALID, 1)), int{AEM_STATUS_BAD_ARGUMENTS});
+    StreamInfoOffsetStore store;
+    store.install(handler);
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_INPUT, 0, MSRP_ACC_LAT_VALID, 1)), int{AEM_STATUS_BAD_ARGUMENTS});
+    EXPECT_EQ(
+        run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, MSRP_ACC_LAT_VALID | STREAM_ID_VALID, 1)),
+        int{AEM_STATUS_BAD_ARGUMENTS});
+    EXPECT_EQ(store.sets, 0);
+
+    // The echo is the 84-octet form: an 84-octet command's IP fields kept, a 48-octet one padded.
+    std::array<uint8_t, AEM_STREAM_INFO_2021_LENGTH> long_form{};
+    span_copy(
+        std::span<uint8_t>{long_form}.first(AemStreamInfoPayload::LENGTH), set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, 0, 0));
+    long_form[AemStreamInfoPayload::LENGTH + 1] = 0x42;  // source_port
+    EXPECT_EQ(run(long_form), int{AEM_STATUS_SUCCESS});
+    EXPECT_EQ(body_of(*solicited(sends)).size(), AEM_STREAM_INFO_2021_LENGTH);
+    EXPECT_EQ(body_of(*solicited(sends))[AemStreamInfoPayload::LENGTH + 1], uint8_t{0x42});
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, MSRP_ACC_LAT_VALID, 1)), int{AEM_STATUS_BAD_ARGUMENTS});
+    EXPECT_EQ(body_of(*solicited(sends)).size(), AEM_STREAM_INFO_2021_LENGTH);
+    EXPECT_EQ(body_of(*solicited(sends))[AemStreamInfoPayload::LENGTH + 1], uint8_t{0});
+
+    // The IP sub-commands (IEEE 1722.1-2021 Table 7-145) are refused as unsupported, in either layout.
+    for (uint32_t const bit : {IP_FLAGS_VALID, IP_SRC_PORT_VALID, IP_DST_PORT_VALID, IP_SRC_ADDR_VALID, IP_DST_ADDR_VALID}) {
+        EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, bit, 0)), int{AEM_STATUS_NOT_SUPPORTED});
+    }
+    handler.set_profile(AemCommandHandler::Profile::classic);  // the 48-octet form
+    EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, IP_DST_ADDR_VALID, 0)), int{AEM_STATUS_NOT_SUPPORTED});
     EXPECT_EQ(body_of(*solicited(sends)).size(), AemStreamInfoPayload::LENGTH);
 }
 
@@ -6639,12 +6746,15 @@ TEST(nanoavb_entity_presentation_offset, set_stream_info_refusals)
     handler.set_on_settings_changed([&saves](uint16_t) { ++saves; });
     EXPECT_EQ(run(set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, CLASS_B, 1)), int{AEM_STATUS_SUCCESS});
     EXPECT_EQ(store.sets, 0);
+    EXPECT_EQ(saves, 0);
 }
 
 TEST(nanoavb_entity_presentation_offset, set_stream_info_sets_it_and_notifies_a_change)
 {
     SetAcceptingHandler app;
     AemCommandHandler handler{app};
+    handler.set_profile(AemCommandHandler::Profile::classic);  // the 48-octet form, which sets the offset
+    handler.set_entity_id(kEntity);
     StreamInfoOffsetStore store;
     store.install(handler);
     std::vector<CapturedSend> sends;
@@ -6691,6 +6801,16 @@ TEST(nanoavb_entity_presentation_offset, set_stream_info_sets_it_and_notifies_a_
     }
 }
 
+// IEEE 1722.1-2021 Table 7-141, as SET_MAX_TRANSIT_TIME: a hook that needs time answers IN_PROGRESS,
+// the SET is held, a retransmit is answered from its slot, and complete_pending_command() answers it.
+TEST(nanoavb_entity_presentation_offset, a_set_stream_info_whose_hook_needs_time_is_deferred_and_completed)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_profile(AemCommandHandler::Profile::classic);  // the 48-octet form
+    handler.set_entity_id(kEntity);
+    StreamInfoOffsetStore store;
+    store.set_status = AEM_STATUS_IN_PROGRESS;
     store.install(handler);
     std::vector<CapturedSend> sends;
     capture_sends(handler, sends);
@@ -6699,6 +6819,30 @@ TEST(nanoavb_entity_presentation_offset, set_stream_info_sets_it_and_notifies_a_
     sends.clear();
 
     auto const body = set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 1, stream_info_flags::MSRP_ACC_LAT_VALID, 3'000'000);
+    inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_INFO, body, 7);
+    EXPECT_EQ(sends.size(), size_t{1});
+    EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_IN_PROGRESS});
+    EXPECT_EQ(handler.pending_command_count(), size_t{1});
+    inject_command(handler, kEntity, kControllerA, kMacA, AEM_COMMAND_SET_STREAM_INFO, body, 7);
+    EXPECT_EQ(header_of(sends.back()).status(), AEM_STATUS_IN_PROGRESS);
+    EXPECT_EQ(store.calls, 1);  // the retransmit did not run the hook again
+    EXPECT_EQ(handler.pending_command_count(), size_t{1});
+
+    store.offsets[1] = 3'000'000;
+    sends.clear();
+    EXPECT_TRUE(handler.complete_pending_command(AEM_COMMAND_SET_STREAM_INFO, DESCRIPTOR_STREAM_OUTPUT, 1, AEM_STATUS_SUCCESS));
+    EXPECT_EQ(handler.pending_command_count(), size_t{0});
+    EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_SUCCESS});
+    EXPECT_TRUE(std::ranges::equal(body_of(*solicited(sends)), body));
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_SET_STREAM_INFO, kMacB), 1);
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_SET_STREAM_INFO, kMacA), 0);
+}
+
+TEST(nanoavb_entity_presentation_offset, the_2021_layout_sets_it_by_max_transit_time_only)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
     StreamInfoOffsetStore store;
     store.install(handler);
     std::vector<CapturedSend> sends;
@@ -6711,6 +6855,32 @@ TEST(nanoavb_entity_presentation_offset, set_stream_info_sets_it_and_notifies_a_
     EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_BAD_ARGUMENTS});
     EXPECT_EQ(store.sets, 0);
     EXPECT_EQ(store.offsets[0], 2'000'000U);
+
+    // SET_MAX_TRANSIT_TIME sets it (Milan v1.3 Section 5.4.2.30).
+    sends.clear();
+    inject_command(
+        handler,
+        kEntity,
+        kControllerA,
+        kMacA,
+        AEM_COMMAND_SET_MAX_TRANSIT_TIME,
+        max_transit_time_body(DESCRIPTOR_STREAM_OUTPUT, 0, 3'000'000));
+    EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_SUCCESS});
+    EXPECT_EQ(store.offsets[0], 3'000'000U);
+
+    // Milan v1.2's layout keeps SET_STREAM_INFO's offset (v1.2 Section 5.4.2.9).
+    handler.set_profile(AemCommandHandler::Profile::classic);  // the 48-octet form
+    sends.clear();
+    inject_command(
+        handler,
+        kEntity,
+        kControllerA,
+        kMacA,
+        AEM_COMMAND_SET_STREAM_INFO,
+        set_stream_info_body(DESCRIPTOR_STREAM_OUTPUT, 0, stream_info_flags::MSRP_ACC_LAT_VALID, 2'500'000));
+    EXPECT_EQ(solicited_status(sends), int{AEM_STATUS_SUCCESS});
+    EXPECT_EQ(store.offsets[0], 2'500'000U);
+}
 int statusbar_nanoavb_nanoavb_entity_test(int argc, char** argv)
 {
     (void)argc;
