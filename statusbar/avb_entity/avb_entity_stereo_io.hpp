@@ -67,6 +67,11 @@ struct AvbEntityStereoIOConfig
     /// Network interface name (e.g., "en0" on macOS, "eth0" on Linux)
     std::string interface_name{"en0"};
 
+    /// The link speed (Mbit/s) and MTU of the Talker Advertise's AccumulatedLatency; 0: the
+    /// interface's, read at each declaration (IEEE 802.1Q-2022 Clause 35.2.2.8.6).
+    uint32_t link_mbps{0};
+    uint32_t mtu{0};
+
     /// Destination multicast MAC address for the talker stream under
     /// stream_address_mode "static"; under "maap" it stands only until MAAP
     /// has defended an address.
@@ -330,6 +335,9 @@ class AvbEntityStereoIO
     /// @param q Filter Q factor (bandwidth)
     auto configure_filter(double freq_hz, double gain_db, double q) -> void;
 
+    /// The Talker Advertise this entity declares for its stream (make_talker_srp_info()).
+    [[nodiscard]] auto talker_srp_info() const -> nanoavb::TalkerStreamSrpInfo { return make_talker_srp_info(); }
+
   private:
     /// Create the entity model with stereo I/O descriptors (hand-built in code -- the
     /// canonical STATIC example; no AEM blob needed).
@@ -370,6 +378,8 @@ class AvbEntityStereoIO
     /// sourcing stream id / destination / VLAN from the ACMP-configured talker
     /// stream 0 so MSRP, ACMP, and the AVTP stream share one identity.
     [[nodiscard]] auto make_talker_srp_info() const -> nanoavb::TalkerStreamSrpInfo;
+    /// The ACMP-configured talker stream 0's ID (zero before ACMP has one): what a withdrawal names.
+    [[nodiscard]] auto talker_stream_id() const noexcept -> nanoavb::StreamId;
 
     // --- Members (declaration order carries init dependencies) ------------------
     /// Configuration (declared first: host_ + talker_ read it).
