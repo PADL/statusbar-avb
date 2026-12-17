@@ -13,11 +13,14 @@
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/udptun/udptun_csv_record.hpp"  // udptun::default_colbin_capacity_bytes
 
+#include <charconv>
 #include <cstdint>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace statusbar::avb_entity {
@@ -345,6 +348,11 @@ struct AvbEntityAudioIOConfig
     /// GET_MILAN_INFO says TALKER_SIGNAL_PRESENCE (Milan v1.3 Section 5.3.7.7.1). Milan only.
     bool signal_presence{false};
 
+    /// Each CLOCK_DOMAIN's Default Media Clock Reference Priority (Milan v1.3 Section 7.6.1.1), by
+    /// index; the last also serves the domains after it, extras are ignored. Empty keeps the AEM
+    /// handler's MVU_MCR_PRIO_DEFAULT (128). Read at start().
+    std::vector<uint8_t> default_mcr_priorities{};
+
     /// Stream destination address source. "static" uses the
     /// *_talker_dest_mac fields above. "maap" acquires a contiguous block of
     /// addresses from the IEEE 1722 dynamic pool via MAAP at start() and assigns
@@ -620,6 +628,23 @@ struct AvbEntityAudioIOConfig
     /// Firmware version string
     std::string firmware_version{"1.0.0"};
 };
+
+/// @p text as AvbEntityAudioIOConfig::default_mcr_priorities: comma-separated values 0-255 ("224",
+/// "224,192"), empty for none; nullopt when an item is not one.
+[[nodiscard]] inline auto parse_default_mcr_priorities(std::string_view const text) -> std::optional<std::vector<uint8_t>>
+{
+    std::vector<uint8_t> priorities;
+    for (auto const field : std::views::split(text, ',')) {
+        std::string_view const item{field.begin(), field.end()};
+        uint8_t value = 0;
+        auto const [end, ec] = std::from_chars(item.data(), item.data() + item.size(), value);
+        if (ec != std::errc{} || end != item.data() + item.size()) {
+            return std::nullopt;
+        }
+        priorities.push_back(value);
+    }
+    return priorities;
+}
 
 /// The entity model's blob: the view when the configuration was given one,
 /// else the bytes it holds. What reads the model reads it through this.
