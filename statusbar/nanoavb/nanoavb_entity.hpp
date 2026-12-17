@@ -236,6 +236,9 @@ struct AemCommandHandlerCallbacks
     /// Put a stream port's dynamic mappings in force. Optional; if unset,
     /// ADD_AUDIO_MAPPINGS and REMOVE_AUDIO_MAPPINGS reply NOT_IMPLEMENTED.
     AudioMappingsChangedFn on_audio_mappings_changed;
+
+    /// A kept MVU setting changed (MvuSettingsChangedFn). Optional.
+    MvuSettingsChangedFn on_mvu_settings_changed;
 };
 
 /// What answers Milan's stream input commands over AECP MVU (Milan v1.3
@@ -777,6 +780,13 @@ class AemCommandHandler
     /// emitted only on AEM_STATUS_SUCCESS. local_change_refusal(), with nothing
     /// applied, while it refuses; mappings_refusal() for a stream format or rate.
     [[nodiscard]] auto apply_local_descriptor_value(uint16_t command_type, std::span<uint8_t const> command_body) -> uint8_t;
+    /// SET_NAME @p command_body by other than ATDECC, as apply_local_descriptor_value() applies a
+    /// value: local_change_refusal() while it refuses, else the name set and every registered
+    /// controller notified, and on_settings_changed told.
+    [[nodiscard]] auto apply_local_name(std::span<uint8_t const> command_body) -> uint8_t;
+    /// apply_local_descriptor_value() without the lock refusal: a value the host has already put in
+    /// force (its clock source following the hardware) is told, never refused.
+    [[nodiscard]] auto follow_local_descriptor_value(uint16_t command_type, std::span<uint8_t const> command_body) -> uint8_t;
 
     /// ENTITY_LOCKED while a controller holds the lock under milan13, else nullopt: a locked
     /// entity's state is not changed by other than ATDECC (Milan v1.3 Sections 5.3.4.1, 5.4.2.17).
@@ -1148,6 +1158,10 @@ class AemCommandHandler
     [[nodiscard]] auto store_stream_info(AemStreamInfoPayload const& resp, std::span<uint8_t> out_buffer) const
         -> AemCommandResponse;
 
+    /// SET_STREAM_INFO's answer @p r: a failure answers the values in force (Clause 7.4.15.1), or
+    /// @p r itself when they cannot be read; SUCCESS and IN_PROGRESS (a deferred SET) pass as they are.
+    [[nodiscard]] auto stream_info_set_answer(
+        AemCommandResponse r, std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse;
     /// Handle GET_AVB_INFO (7.4.40) through the get_avb_info callback: the
     /// AemAvbInfoPayload followed by the MSRP mappings.
     [[nodiscard]] auto handle_get_avb_info(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
@@ -1592,6 +1606,25 @@ class AemCommandHandler
     /// DEREGISTER_UNSOLICITED_NOTIFICATION (IEEE 1722.1-2021 7.4.37.2, Milan v1.3 Section 5.4.5.4).
     void deregister_and_tell(size_t slot);
 
+    /// The GET_COUNTERS notifications held back that are due at @p now, from tick().
+    void tick_notifications(sm::TimePoint now);
+
+    /// A rename to the name in force: nothing to save.
+    [[nodiscard]] auto name_in_force(std::span<uint8_t const> command_data) const -> bool;
+    /// A SET of the value in force (its GET twin answers the SET's body): nothing to save.
+    [[nodiscard]] auto value_is_in_force(uint16_t command_type, std::span<uint8_t const> command_data) -> bool;
+    /// Tell on_settings_changed of @p command_type when it is a persistent setting and changed one.
+    void report_setting_changed(uint16_t command_type) const;
+
+    /// Answer @p command (an AECP command of another type, as received) NOT_IMPLEMENTED.
+    [[nodiscard]] auto send_not_implemented(Eui48 const& dest_mac, std::span<uint8_t const> command) const -> bool;
+    /// An MVU command answered, or another AECP command type for us answered NOT_IMPLEMENTED:
+    /// process_packet()'s result; nullopt for anything else (an AEM PDU).
+    [[nodiscard]] auto answer_other_than_aem(Eui48 const& src_mac, std::span<uint8_t const> payload, Eui64 const& our_entity_id)
+        -> std::optional<bool>;
+    /// Drop the acquisition, whoever held it.
+    void drop_acquisition() noexcept;
+
     /// Send CONTROLLER_AVAILABLE (IEEE 1722.1-2021 Clause 7.4.4, no payload) to @p controller_id
     /// at @p dest_mac with @p sequence_id, this entity its controller.
     void send_controller_available_to(
@@ -1812,6 +1845,15 @@ class AemCommandHandler
     bool dispatching_{false};
     // The MVU command answer_mvu_command() dispatches changed what it names: its response is notified.
     bool mvu_changed_{false};
+
+    // A tick() has run: the hold-off has a clock.
+    bool have_now_{false};
+    // GET_COUNTERS notifications held to COUNTERS_NOTIFICATION_INTERVAL (set_counters_notification_hold).
+    bool hold_counters_notifications_{false};
+
+    // The command being dispatched succeeded without changing a persistent setting
+    // (a SET to the value in force): answer_aem_command does not report it to on_settings_changed.
+    bool setting_unchanged_{false};
 
     // Acquisition state. The acquirer's MAC is kept because IEEE 1722.1 7.5.2
     // implicitly registers the acquiring controller for unsolicited notifications.
