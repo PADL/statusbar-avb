@@ -43,13 +43,17 @@
 #include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
+#include "statusbar/net/net_test_port.hpp"
+#include "statusbar/net/net_vlan_link.hpp"
 #include "statusbar/ptpclient/ptpclient_management.hpp"
 #include "statusbar/ptpclient/ptpclient_management_test_support.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/srp/srp_msrp_participant.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/test/test_data.hpp"
+#include "statusbar/tsn/tsn_stream_id.hpp"
 
 #include <unistd.h>
 
@@ -72,6 +76,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -2964,6 +2969,27 @@ TEST(avb_entity_kit_format, the_format_of_an_input_is_saved_and_restored_at_the_
     EXPECT_TRUE(again.talker.stop(again.now));
 }
 
+TEST(avb_entity_kit_format, a_classic_input_restores_its_saved_format_at_the_next_start)
+{
+    // IEEE 1722.1 ACMP with a state directory: the fast-connect goals are restored from the
+    // entity's state, and the input's format from the stream-formats file all the same.
+    StateDir const dir{"statusbar_state_dir_classic_format_functional_test"};
+    auto const file = (dir.entity / entity_state_file::STREAM_FORMATS).string();
+    {
+        KitPair pair{"classic", dir.listener_config("classic")};
+        EXPECT_EQ(set_stream_format(unmapped_aaf_input_of(pair), aaf_96k_of(2)), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(load_stream_formats(file).has_value());
+        EXPECT_TRUE(pair.listener.stop(pair.now));
+        EXPECT_TRUE(pair.talker.stop(pair.now));
+    }
+    KitPair again{"classic", dir.listener_config("classic")};
+    auto const input = aaf_input_of(again);
+    EXPECT_EQ(reported_stream_format(input), aaf_96k_of(2));
+    EXPECT_EQ(again.listener->listener()->stream_format(AAF_STREAM), aaf_96k_of(2));
+    EXPECT_TRUE(again.listener.stop(again.now));
+    EXPECT_TRUE(again.talker.stop(again.now));
+}
+
 namespace {
 
 /// The lines a log channel holds, as a tool's collector hands them to its sink.
@@ -3092,6 +3118,277 @@ TEST(avb_entity_kit_format, with_no_state_directory_the_format_is_set_and_nothin
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
+//
+// The kit's Milan inputs on the NIC: VLANs and multicast groups - Milan v1.3 Section 4.4.1
+//
+
+namespace {
+
+/// A talker the pair has no kit for: the test answers the sink's probe for it.
+constexpr Eui64 ANSWERED_TALKER_ID{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0C};
+
+/// Bind @p pair's input to stream 0 of @p talker and answer the sink's probe with @p stream_id
+/// to @p group on VLAN @p vid: the input settles on those.
+void bind_answered(
+    KitPair& pair, uint64_t const stream_id, Eui48 const& group, uint16_t const vid, Eui64 const& talker = ANSWERED_TALKER_ID)
+{
+    pair.controller_sends(controller_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND, talker, 0, LISTENER_ID, pair.sink));
+    auto answer = pair.last(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
+    EXPECT_TRUE(answer.has_value() && answer->talker_entity_id == talker);
+    if (answer.has_value()) {
+        answer->set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+        answer->stream_id = Eui64{}.from_uint64(stream_id);
+        answer->stream_dest_mac = group;
+        answer->stream_vlan_id = vid;
+        receive_acmp(pair.listener, *answer, pair.now);
+    }
+}
+
+/// Start @p pair's stopped listener kit again at the pair's time and bring it to Ready, its sends hooked again.
+void restart_listener(KitPair& pair)
+{
+    EXPECT_TRUE(pair.listener.start(pair.now));
+    pair.listener->on_link_up(pair.now);
+    pair.listener->on_gptp_announce(pair.now, true);
+    EXPECT_TRUE(pair.listener->host().is_ready());
+    pair.hook(pair.listener, pair.acmp_to_talker, pair.msrp_to_talker);
+}
+
+/// @p pair's listener kit stopped and started again on a test port, every join and leave in @p log; that port.
+auto listener_on_test_port(KitPair& pair, std::vector<net::TestPortContext::MembershipChange>* const log = nullptr)
+    -> net::TestPortContext&
+{
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.listener->stream_port().open_test({.hardware_address = Eui48{0x02, 0, 0, 0, 0, 0x0A}}).has_value());
+    auto& port = *pair.listener->stream_port().test_port();
+    port.record_memberships(log);
+    restart_listener(pair);
+    return port;
+}
+
+/// A bridge port declaring @p declare to @p kit over MSRP from @p now, until it is registered; @p now moves on.
+template <typename Declare>
+void bridge_declares(KitUnderTest& kit, TimePoint& now, Declare&& declare)
+{
+    std::vector<std::vector<uint8_t>> out;
+    srp::msrp::MsrpParticipant bridge{srp::msrp::MsrpConfig{}, 0xb1d9e};
+    bridge.set_send_pdu([&out](std::span<uint8_t const> const pdu) {
+        out.emplace_back(pdu.begin(), pdu.end());
+        return true;
+    });
+    bridge.start(now);
+    std::forward<Declare>(declare)(bridge, now);
+    for (int i = 0; i < 4; ++i) {
+        now += std::chrono::milliseconds{250};
+        bridge.tick(now);
+        for (auto const& pdu : std::exchange(out, {})) {
+            kit->host().components().msrp_handler.receive_packet(pdu, now);
+        }
+    }
+}
+
+#if defined(__linux__)
+/// The NIC's VLAN links as the kit asks for them: "add <link>" and "del <link>", in order.
+class VlanRecorder final : public net::vlan::VlanControl
+{
+  public:
+    std::vector<std::string> requests;
+
+    auto add_vlan(int /*parent_ifindex*/, std::string_view const name, uint16_t /*vid*/)
+        -> StatusValue<net::vlan::LinkOwnership> override
+    {
+        requests.push_back("add " + std::string{name});
+        return net::vlan::LinkOwnership::created;
+    }
+    auto remove_link(std::string_view const name) -> Status override
+    {
+        requests.push_back("del " + std::string{name});
+        return success();
+    }
+    auto bring_up(std::string_view /*name*/) -> Status override { return success(); }
+    [[nodiscard]] auto last_message() const noexcept -> std::string const& override { return message_; }
+
+  private:
+    std::string message_{};
+};
+
+/// @p pair's listener kit stopped and started again with its VLAN filter on @p vlans.
+void listener_on_vlans(KitPair& pair, VlanRecorder& vlans)
+{
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    pair.listener->bind_listener_vlan(vlans, 9);
+    restart_listener(pair);
+}
+#endif
+
+}  // namespace
+
+TEST(avb_entity_kit_input_vlan, an_input_settled_on_another_vid_joins_it_with_mvrp_and_leaves_it_at_its_unbind)
+{
+    KitPair pair{"milan13"};
+    auto const& mvrp = pair.listener->host().components().mvrp_handler;
+    bind_answered(pair, 0x0200000000000777ULL, Eui48{0x91, 0xE0, 0xF0, 0x00, 0x07, 0x77}, 5);
+    EXPECT_TRUE(pair.listener->host().components().milan_acmp_listener->sink(pair.sink)->is_settled());
+    EXPECT_TRUE(mvrp.get_vlan_state(5) != nanoavb::VlanState::Unregistered);
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, ANSWERED_TALKER_ID, 0, LISTENER_ID, pair.sink));
+    EXPECT_TRUE(mvrp.get_vlan_state(5) == nanoavb::VlanState::Unregistered);
+    EXPECT_TRUE(mvrp.get_vlan_state(2) != nanoavb::VlanState::Unregistered);  // the Class A VID stays
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+TEST(avb_entity_kit_input_vlan, a_rebound_input_leaves_its_group_before_it_joins_the_next)
+{
+    KitPair pair{"milan13"};
+    auto const& port = listener_on_test_port(pair);
+    Eui48 const first{0x91, 0xE0, 0xF0, 0x00, 0x07, 0x01};
+    Eui48 const second{0x91, 0xE0, 0xF0, 0x00, 0x07, 0x02};
+    auto const joins = [&port](Eui48 const& group) { return std::ranges::count(port.joined_multicast_groups(), group); };
+    bind_answered(pair, 0x0200000000000777ULL, first, 2);
+    EXPECT_EQ(joins(first), 1);
+    bind_answered(pair, 0x0200000000000042ULL, second, 2, Eui64{}.from_uint64(0x0200000000000042ULL));
+    EXPECT_EQ(joins(first), 0);
+    EXPECT_EQ(joins(second), 1);
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+TEST(avb_entity_kit_input_vlan, a_stop_leaves_the_connected_group_and_closes_the_port)
+{
+    std::vector<net::TestPortContext::MembershipChange> log;  // outlives the port
+    KitPair pair{"milan13"};
+    (void)listener_on_test_port(pair, &log);
+    Eui48 const group{0x91, 0xE0, 0xF0, 0x00, 0x07, 0x03};
+    auto const held = [&log](Eui48 const& g) {
+        return std::ranges::count(log, net::TestPortContext::MembershipChange{.group = g, .joined = true}) -
+            std::ranges::count(log, net::TestPortContext::MembershipChange{.group = g, .joined = false});
+    };
+    bind_answered(pair, 0x0200000000000777ULL, group, 2);
+    EXPECT_EQ(held(group), 1);
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_FALSE(pair.listener->stream_port().valid());
+    EXPECT_EQ(held(group), 0);
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+TEST(avb_entity_kit_input_vlan, a_restarted_input_joins_its_group_again_once_its_saved_binding_settles)
+{
+    // stop() leaves the group with the connection, not the binding: after a restart the input is
+    // unconnected until the binding settles again, then reserves and joins anew (Milan v1.3 Section 5.3.8.3).
+    KitPair pair{"milan13"};
+    pair.bind();
+    pair.run(2 * ROUNDS_PER_SECOND);
+    EXPECT_EQ(pair.listener_srp_state(), nanoavb::ListenerReservationState::Ready);
+    auto const group = pair.listener->host().components().milan_acmp_listener->sink(pair.sink)->context().srp.stream_dest_mac;
+
+    auto const& port = listener_on_test_port(pair);
+    auto const joins = [&port, &group] { return std::ranges::count(port.joined_multicast_groups(), group); };
+    auto const static_joins = joins();  // the model's pre-joined group of the input may be the same
+    auto const& sink = *pair.listener->host().components().milan_acmp_listener->sink(pair.sink);
+    EXPECT_TRUE(sink.is_bound());
+    EXPECT_FALSE(sink.is_settled());
+    talker_advertises(pair, 1);
+    pair.run(3 * ROUNDS_PER_SECOND);  // TMR_DELAY, the probe, the reservation
+    EXPECT_EQ(sink.state(), atdecc::MilanSinkState::SettledRsvOk);
+    EXPECT_EQ(pair.listener_srp_state(), nanoavb::ListenerReservationState::Ready);
+    EXPECT_EQ(joins(), static_joins + 1);
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+#if defined(__linux__)
+TEST(avb_entity_kit_input_vlan, an_input_settled_on_another_vlan_holds_its_vid_on_the_filter)
+{
+    // VID 3 beside the Class A VID 2. When an adopted Domain moves Class A onto 3, the link both
+    // use stays and 2's goes; the input's unbind leaves 3 to the Class A VID.
+    VlanRecorder vlans;  // first: it outlives the kit, which deletes its links through it
+    KitPair pair{"milan13"};
+    listener_on_vlans(pair, vlans);
+    auto const link = [](uint16_t const vid) { return net::vlan::vlan_link_name("no-such-interface-0", vid); };
+    bind_answered(pair, 0x0200000000000777ULL, Eui48{0x91, 0xE0, 0xF0, 0x00, 0xFE, 0x10}, 3);
+    EXPECT_TRUE(vlans.requests == (std::vector<std::string>{"add " + link(2), "add " + link(3)}));
+
+    bridge_declares(pair.listener, pair.now, [](srp::msrp::MsrpParticipant& bridge, TimePoint const now) {
+        srp::msrp::DomainFirstValue class_a{};
+        class_a.sr_class_vid = 3;
+        (void)bridge.declare_domain(class_a, now);
+    });
+    EXPECT_EQ(pair.listener->host().components().msrp_handler.domain().sr_class_vid, 3);
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, ANSWERED_TALKER_ID, 0, LISTENER_ID, pair.sink));
+    EXPECT_TRUE(vlans.requests == (std::vector<std::string>{"add " + link(2), "add " + link(3), "del " + link(2)}));
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+TEST(avb_entity_kit_input_vlan, an_input_probed_without_a_vlan_joins_its_talker_advertises)
+{
+    // A probe answer naming VLAN 0 matches the Talker Advertise on any VLAN; the input joins the
+    // VLAN that Advertise is on (3) once it is registered, and leaves it at its unbind.
+    VlanRecorder vlans;
+    KitPair pair{"milan13"};
+    listener_on_vlans(pair, vlans);
+    auto const link = [](uint16_t const vid) { return net::vlan::vlan_link_name("no-such-interface-0", vid); };
+    Eui48 const group{0x91, 0xE0, 0xF0, 0x00, 0xFE, 0x11};
+    uint64_t const stream = 0x0200000000000888ULL;
+    bind_answered(pair, stream, group, 0);
+    EXPECT_TRUE(pair.listener->host().components().milan_acmp_listener->sink(pair.sink)->is_settled());
+    EXPECT_TRUE(vlans.requests == (std::vector<std::string>{"add " + link(2)}));  // no VID yet
+
+    bridge_declares(pair.listener, pair.now, [&](srp::msrp::MsrpParticipant& bridge, TimePoint const now) {
+        srp::msrp::TalkerAdvertiseFirstValue fv{};
+        (void)tsn::load_unchecked(Eui64{}.from_uint64(stream).span(), &fv.stream_id);
+        fv.destination_address = group;
+        fv.vlan_identifier = 3;
+        fv.max_frame_size = 416;
+        fv.max_interval_frames = 1;
+        (void)bridge.declare_talker_advertise(fv, now);
+    });
+    EXPECT_TRUE(vlans.requests == (std::vector<std::string>{"add " + link(2), "add " + link(3)}));
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, ANSWERED_TALKER_ID, 0, LISTENER_ID, pair.sink));
+    EXPECT_TRUE(vlans.requests == (std::vector<std::string>{"add " + link(2), "add " + link(3), "del " + link(3)}));
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+TEST(avb_entity_kit_input_vlan, an_input_probed_without_a_vlan_follows_its_talker_to_another_vlan)
+{
+    // Settled on a probe answer naming VLAN 0, the input follows the Talker Advertise when it is
+    // declared again on another VLAN (4 after 3): the new VID joined, then the old one left.
+    VlanRecorder vlans;
+    KitPair pair{"milan13"};
+    listener_on_vlans(pair, vlans);
+    auto const link = [](uint16_t const vid) { return net::vlan::vlan_link_name("no-such-interface-0", vid); };
+    Eui48 const group{0x91, 0xE0, 0xF0, 0x00, 0xFE, 0x12};
+    uint64_t const stream = 0x0200000000000889ULL;
+    bind_answered(pair, stream, group, 0);
+    auto const advertise_on = [&](uint16_t const vid) {
+        bridge_declares(pair.listener, pair.now, [&](srp::msrp::MsrpParticipant& bridge, TimePoint const now) {
+            srp::msrp::TalkerAdvertiseFirstValue fv{};
+            (void)tsn::load_unchecked(Eui64{}.from_uint64(stream).span(), &fv.stream_id);
+            fv.destination_address = group;
+            fv.vlan_identifier = vid;
+            fv.max_frame_size = 416;
+            fv.max_interval_frames = 1;
+            (void)bridge.declare_talker_advertise(fv, now);
+        });
+    };
+    advertise_on(3);
+    EXPECT_TRUE(vlans.requests == (std::vector<std::string>{"add " + link(2), "add " + link(3)}));
+    advertise_on(4);
+    EXPECT_TRUE(
+        vlans.requests == (std::vector<std::string>{"add " + link(2), "add " + link(3), "add " + link(4), "del " + link(3)}));
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, ANSWERED_TALKER_ID, 0, LISTENER_ID, pair.sink));
+    EXPECT_TRUE(vlans.requests.back() == "del " + link(4));
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+#endif
+
+//
 // A Milan input's counters - Milan v1.3 Section 5.3.8.10, Table 5.16
 //
 
@@ -3306,6 +3603,72 @@ TEST(avb_entity_kit_input_counters, a_frame_of_another_subtype_on_an_inputs_stre
 }
 
 //
+// GET_STREAM_INFO and GET_TX_STATE of Milan streams - Milan v1.2 Section 5.4.2.10, Table 5.9
+//
+
+namespace {
+
+namespace sif = atdecc::aem::stream_info_flags;
+
+/// GET_STREAM_INFO of stream @p index of @p kit (a STREAM_INPUT unless @p type says otherwise), in
+/// Milan v1.3's 84 octets (IEEE 1722.1-2021's): the payload and the IP tail.
+auto milan_stream_info(KitUnderTest& kit, uint16_t const index, uint16_t const type = atdecc::aem::DESCRIPTOR_STREAM_INPUT)
+    -> std::pair<atdecc::aem::AemStreamInfoPayload, atdecc::aem::AemStreamInfoIpExtension>
+{
+    auto& aem = kit->host().components().aem_handler;
+    atdecc::AemDu header{};
+    header.init_command(atdecc::AEM_COMMAND_GET_STREAM_INFO, atdecc::aem::AemGetStreamInfoCommandPayload::LENGTH);
+    header.controller_entity_id = CONTROLLER_ID;
+    atdecc::aem::AemGetStreamInfoCommandPayload asked{};
+    asked.descriptor_type = type;
+    asked.descriptor_index = index;
+    std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+    auto const result = aem.handle_command(header, make_const_span(asked), out);
+    EXPECT_EQ(result.status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(result.size, atdecc::aem::AEM_STREAM_INFO_2021_LENGTH);
+    atdecc::aem::AemStreamInfoPayload info{};
+    atdecc::aem::AemStreamInfoIpExtension ip{};
+    span_load(info, std::span<uint8_t const>{out}.first(atdecc::aem::AemStreamInfoPayload::LENGTH));
+    span_load(ip, std::span<uint8_t const>{out}.subspan(atdecc::aem::AemStreamInfoPayload::LENGTH));
+    return {info, ip};
+}
+
+/// A bridge port declaring a Listener @p declaration for @p kit's talker stream @p spec.
+void bridge_listener(KitUnderTest& kit, TimePoint& now, StreamSpec const& spec, srp::msrp::ListenerDeclaration const declaration)
+{
+    auto const sid = kit->make_talker_srp_info(spec).stream_id;
+    bridge_declares(kit, now, [&sid, declaration](srp::msrp::MsrpParticipant& bridge, TimePoint const at) {
+        (void)bridge.declare_listener(sid, declaration, at);
+    });
+}
+
+/// GET_TX_STATE of @p kit's talker stream @p index: its response.
+auto tx_state(KitUnderTest& kit, uint16_t const index, TimePoint const now) -> atdecc::AcmpCommandResponse
+{
+    std::vector<atdecc::AcmpCommandResponse> answers;
+    kit->host().components().milan_acmp_talker->set_tx_response([&answers](atdecc::AcmpCommandResponse const& pdu) {
+        answers.push_back(pdu);
+        return true;
+    });
+    receive_acmp(kit, controller_command(atdecc::ACMP_MESSAGE_TYPE_GET_TX_STATE_COMMAND, TALKER_ID, index, Eui64{}, 0), now);
+    EXPECT_EQ(answers.size(), 1U);
+    return answers.empty() ? atdecc::AcmpCommandResponse{} : answers.back();
+}
+
+}  // namespace
+
+TEST(avb_entity_kit_stream_info, a_bound_milan_input_says_how_far_it_has_come)
+{
+    // Bound and settled, the Talker attribute not yet registered: NOT_REGISTERING_SRP and no accumulated
+    // latency; registered and reserved: the latency, NOT_REGISTERING_SRP clear (Milan v1.3 Table 5.8).
+    KitPair pair{"milan13"};
+    auto const settled = sif::STREAM_FORMAT_VALID | sif::BOUND | sif::FAST_CONNECT | sif::SAVED_STATE | sif::STREAM_ID_VALID |
+        sif::STREAM_DEST_MAC_VALID | sif::STREAM_VLAN_ID_VALID;
+    bind_answered(pair, 0x0200000000000777ULL, Eui48{0x91, 0xE0, 0xF0, 0x00, 0x07, 0x77}, 2);
+    auto info = milan_stream_info(pair.listener, pair.sink).first;
+    EXPECT_EQ(info.flags.get(), settled | sif::NOT_REGISTERING_SRP);
+    pair.controller_sends(
+        controller_command(atdecc::ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND, ANSWERED_TALKER_ID, 0, LISTENER_ID, pair.sink));
 
     pair.bind();
     pair.run(2 * ROUNDS_PER_SECOND);
@@ -3717,7 +4080,6 @@ TEST(avb_entity_kit_input_counters, a_milan_input_whose_talker_withdraws_is_inte
     EXPECT_EQ(counters.media_unlocked.load(), 2U);
     EXPECT_EQ(counters.stream_interrupted.load(), 1U);
 }
-
 TEST(avb_entity_kit_input_counters, a_milan_input_is_notified_at_every_second_interval_and_an_ieee_one_never)
 {
     // Milan v1.3 Table 5.20: a GET_COUNTERS notification when a counter is updated, at most one a
@@ -3768,7 +4130,6 @@ TEST(avb_entity_kit_input_counters, a_milan_input_is_notified_at_every_second_in
         EXPECT_TRUE(pair.talker.stop(pair.now));
     }
 }
-
 TEST(avb_entity_kit_input_counters, a_stopped_milan_input_loses_its_lock_without_an_interruption)
 {
     // STOP_STREAMING discards the stream on purpose (5.3.8.7): when nothing
@@ -3824,7 +4185,6 @@ TEST(avb_entity_kit_input_counters, a_milan_input_counts_intervals_and_a_classic
         EXPECT_TRUE(pair.talker.stop(pair.now));
     }
 }
-
 TEST(avb_entity_kit_input_counters, a_bind_zeroes_a_milan_inputs_counters_and_an_unbind_keeps_them)
 {
     // Milan v1.3 Section 5.3.8.10: reset each time the input changes from not
@@ -3866,7 +4226,6 @@ TEST(avb_entity_kit_input_counters, a_bind_zeroes_a_milan_inputs_counters_and_an
     EXPECT_TRUE(pair.listener.stop(pair.now));
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
-
 TEST(avb_entity_kit_output_counters, a_classic_output_counts_its_starts_stops_and_avtpdus)
 {
     // IEEE 1722.1-2021 Table 7-158: STREAM_START, STREAM_STOP, MEDIA_RESET,
@@ -3906,7 +4265,6 @@ TEST(avb_entity_kit_output_counters, a_classic_output_counts_its_starts_stops_an
     EXPECT_TRUE(pair.listener.stop(pair.now));
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
-
 TEST(avb_entity_kit_output_counters, a_milan_output_counts_intervals_and_starts_them_again_at_each_start)
 {
     // Milan v1.3 Table 5.4: MEDIA_RESET, TIMESTAMP_UNCERTAIN and FRAMES_TX
@@ -3972,7 +4330,6 @@ TEST(avb_entity_kit_output_counters, a_milan_output_counts_intervals_and_starts_
     EXPECT_TRUE(pair.listener.stop(pair.now));
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
-
 TEST(avb_entity_kit_output_counters, signal_presence_puts_channel_0_at_the_msb_within_the_streams_channels)
 {
     // Milan v1.3 Section 5.3.7.7.1: ENTITY_SPECIFIC_9 for channels 0-31, _10 for 32-59, channel 0
@@ -3991,7 +4348,6 @@ TEST(avb_entity_kit_output_counters, signal_presence_puts_channel_0_at_the_msb_w
     EXPECT_EQ(out[23], 0x8000'0000U);  // channel 0 alone of the eight
     EXPECT_EQ(out[22], 0U);
 }
-
 TEST(avb_entity_kit_output_counters, a_milan_output_answers_the_signal_presence_reported_when_asked)
 {
     // Milan v1.3 Section 5.3.7.7.1: GET_COUNTERS answers the latest report, within the eight
@@ -4028,7 +4384,6 @@ TEST(avb_entity_kit_output_counters, a_milan_output_answers_the_signal_presence_
     EXPECT_EQ(watcher.of(AAF_STREAM, output.type), notified + 1);
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
-
 TEST(avb_entity_kit_output_counters, a_classic_output_reports_no_signal_presence)
 {
     // IEEE 1722.1-2021 Table 7-158 has no signal presence: the running counts alone.
