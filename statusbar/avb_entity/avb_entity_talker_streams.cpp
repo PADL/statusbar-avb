@@ -284,7 +284,8 @@ void TalkerStreams::transmit_am824(
     if (!slot.am824 || port_ == nullptr) {
         return;
     }
-    std::span<uint8_t> const frame{frame_room_};
+    // The wire carries the presentation time as unsigned nanoseconds (and keeps 32 bits of it).
+    auto const presentation_ns = static_cast<uint64_t>(realtime::GptpClock0::to_ns(presentation));
     avtp::Am824Pdu pdu{};
     size_t const audio_bytes = serialize_am824(slot, pdu, frame, presentation, samples, src);
     if (audio_bytes != 0) {
@@ -316,19 +317,11 @@ auto TalkerStreams::serialize_am824(
             for (size_t s = 0; s < dest.size(); ++s) {
                 dest[s] = src[(s * channels) + ch];
             }
-        });
-}
-
 void TalkerStreams::finish_am824(
     TalkerStreamSlot& slot, avtp::Am824Pdu& pdu, std::span<uint8_t> const frame, size_t const audio_bytes)
 {
     pdu.stream_header.set_tu(wake_timestamp_uncertain());
     pdu.stream_header.set_mr(next_mr(slot));
-    span_store(frame.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
-    // AVB stream frames must be VLAN-tagged with the SR class VID + PCP so bridges
-    // admit them to the reserved SR class (untagged AVTP is not part of any SR class).
-    send_audio_frame(
-        slot, frame.first(avtp::Am824Pdu::HEADER_LENGTH + audio_bytes), pdu.stream_header.tu(), pdu.stream_header.mr());
 }
 
 void TalkerStreams::transmit_aaf(
@@ -337,65 +330,95 @@ void TalkerStreams::transmit_aaf(
     if (!slot.aaf || port_ == nullptr) {
         return;
     }
-    std::span<uint8_t> const frame{frame_room_};
+    auto const presentation_ns = static_cast<uint64_t>(realtime::GptpClock0::to_ns(presentation));
     avtp::AafPdu pdu{};
-    size_t const audio_bytes = serialize_aaf(slot, pdu, frame, presentation, samples, src);
-    if (audio_bytes != 0) {
-        finish_aaf(slot, pdu, frame, audio_bytes);
-    }
+    });
 }
 
-auto TalkerStreams::serialize_aaf(
-    TalkerStreamSlot& slot,
-    avtp::AafPdu& pdu,
+    avtp::AafStreamOutputContext& ctx,
     std::span<uint8_t> const frame,
-    realtime::GptpClock0::time_point const presentation,
-    uint16_t const samples,
-    std::span<float const> src) -> size_t
+    uint16_t const frames,
 {
-    size_t const channels = slot.spec.format.channels;
-    return avtp::aaf_stream_serialize_with(
-        *slot.aaf,
-        pdu,
-        frame.subspan(avtp::AafPdu::HEADER_LENGTH),
-        samples,
-        presentation.time_since_epoch(),
-        [src, channels](uint8_t ch, std::span<float> dest) {
+    avtp::AafPdu pdu{};
+    ctx.build_packet_header(pdu, frames, pts_ns);
+    // The wire timestamp is pts_ns itself: build_packet_header adds the context's
+    // presentation offset, which the caller has already applied to pts_ns.
+    pdu.set_avtp_timestamp(static_cast<uint32_t>(pts_ns & 0xFFFF'FFFFU));
             for (size_t s = 0; s < dest.size(); ++s) {
                 dest[s] = src[(s * channels) + ch];
             }
-        },
-        sample_room_);
 }
 
-void TalkerStreams::finish_aaf(TalkerStreamSlot& slot, avtp::AafPdu& pdu, std::span<uint8_t> const frame, size_t const audio_bytes)
-{
     pdu.set_tu(wake_timestamp_uncertain());
     pdu.set_mr(next_mr(slot));
     span_store(frame.first(avtp::AafPdu::HEADER_LENGTH), pdu);
-    send_audio_frame(slot, frame.first(avtp::AafPdu::HEADER_LENGTH + audio_bytes), pdu.tu(), pdu.mr());
 }
 
-void TalkerStreams::send_audio_frame(TalkerStreamSlot& slot, std::span<uint8_t const> const frame, bool const tu, bool const mr)
+    uint16_t const frames,
+    uint64_t const first_index,
+    uint64_t const pts_ns,
 {
-    // pcap stamp = the gPTP WALL-CLOCK transmit time (not the presentation time,
-    // which is the media-clock timestamp written into the AVTP header). Using
-    // the wall clock lets a capture reveal the real presentation lead
-    // (avtp_ts - wall_clock = presentation_offset).
-    last_tx_gptp_ns_ = last_gptp_ns_.load(std::memory_order_relaxed);
-    if (send_unless_late(slot, frame)) {
-        count_sent(slot, tu, mr);
+    avtp::CrfPdu pdu{};
+    pdu.init_audio_sample(ctx.stream_id, ctx.base_frequency, ctx.pull, ctx.timestamp_interval, ctx.timestamps_per_packet);
+    pdu.set_sequence_num(ctx.sequence_num);
+auto serialize_aaf_raw(
+    avtp::AafStreamOutputContext& ctx,
+    std::span<uint8_t> const frame,
+    uint16_t const frames,
+    uint64_t const first_index,
+    uint64_t const pts_ns,
+    size_t const bps = avtp::aaf_bytes_per_sample(ctx.format);
+    size_t const payload_len = static_cast<size_t>(frames) * ctx.channel_count * bps;
+    if (bps == 0 || payload_len == 0 || !render || frame.size() < avtp::AafPdu::HEADER_LENGTH + payload_len) {
+        return 0;
     }
+    // Render first: a refused packet must not consume a sequence number.
+    if (!render(frame.subspan(avtp::AafPdu::HEADER_LENGTH, payload_len), frames, first_index, pts_ns)) {
+        return 0;
+    }
+    store_aaf_raw_header(
+        ctx, frame, frames, pts_ns, {.timestamp_uncertain = timestamp_uncertain, .media_clock_restart = media_clock_restart});
+    return avtp::AafPdu::HEADER_LENGTH + payload_len;
 }
 
 void fill_crf_timestamps(
     ptpclient::MediaClockGenerator const& media_clock,
     uint64_t const base_index,
     uint32_t const sample_stride,
-    uint16_t const n_ts,
-    std::span<uint8_t> ts_data) noexcept
 {
+}
+
+auto TalkerStreams::transmit_aaf_raw(
+    TalkerStreamSlot& slot,
+    uint64_t const first_index,
+    uint64_t const pts_ns,
+    uint16_t const frames,
+    }
+    // Not zeroed: serialize_aaf_raw writes every byte it sends.
+    return send_serialized(slot, *slot.aaf, MAX_AUDIO_PAYLOAD, launch_time_ns, [&](std::span<uint8_t> const frame) {
+        return serialize_aaf_raw(*slot.aaf, frame, frames, first_index, pts_ns, render, wake_timestamp_uncertain(), next_mr(slot));
+    });
+}
+
+auto serialize_am824_raw(
+    avtp::Am824StreamOutputContext& ctx,
+    std::span<uint8_t> const frame,
+    uint16_t const frames,
+    uint64_t const first_index,
+    uint64_t const pts_ns,
     fill_crf_timestamps(media_clock, base_index, sample_stride, n_ts, 0, ts_data);
+    // Render first: a refused packet must not consume a sequence number.
+    uint64_t const first_index,
+    uint64_t const pts_ns,
+    uint16_t const frames,
+    }
+{
+    // Frames carry the SR class VID + PCP (untagged AVTP is in no SR class). The pcap stamp is the
+    // gPTP wall-clock transmit time, so a capture shows avtp_ts - wall_clock = presentation_offset.
+    last_tx_gptp_ns_ = last_gptp_ns_.load(std::memory_order_relaxed);
+    if (!send_or_hold(slot, frame, launch_time_ns)) {
+    std::span<uint64_t> const timestamps) noexcept
+{
 }
 
 void fill_crf_timestamps(
@@ -404,6 +427,7 @@ void fill_crf_timestamps(
     uint32_t const sample_stride,
     uint16_t const n_ts,
     int64_t const shift_ns,
+    std::span<uint64_t> const timestamps) noexcept
     std::span<uint8_t> ts_data) noexcept
 {
     // Timestamps come from the media clock, so the CRF conveys exactly our media
@@ -411,10 +435,27 @@ void fill_crf_timestamps(
     // timestamp_for() already carries the presentation offset (Open1722's CRF
     // talker likewise offsets by the max transit time); shift_ns moves a stream
     // that has an offset of its own.
-    for (uint16_t i = 0; i < n_ts; ++i) {
-        uint64_t const ts = media_clock.timestamp_for(base_index + (static_cast<uint64_t>(i) * sample_stride));
-        (void)avtp::crf_set_timestamp(ts_data, i, ts + static_cast<uint64_t>(shift_ns));
+    for (size_t i = 0; i < timestamps.size(); ++i) {
+        timestamps[i] =
+            media_clock.timestamp_for(base_index + (static_cast<uint64_t>(i) * sample_stride)) + static_cast<uint64_t>(shift_ns);
     }
+}
+
+auto serialize_crf_raw(
+    uint16_t const n_ts = ctx.timestamps_per_packet;
+    size_t const frame_len = avtp::CrfPdu::HEADER_LENGTH + (static_cast<size_t>(n_ts) * avtp::CrfPdu::TIMESTAMP_SIZE);
+    if (n_ts == 0 || timestamps.size() != n_ts || frame.size() < frame_len) {
+        return 0;
+    }
+    std::span<uint8_t> const ts_data = frame.subspan(avtp::CrfPdu::HEADER_LENGTH, frame_len - avtp::CrfPdu::HEADER_LENGTH);
+    for (uint16_t i = 0; i < n_ts; ++i) {
+        (void)avtp::crf_set_timestamp(ts_data, i, timestamps[i]);
+    }
+    store_crf_header(ctx, frame, {.timestamp_uncertain = timestamp_uncertain, .media_clock_restart = media_clock_restart});
+    ctx.sequence_num = static_cast<uint8_t>((ctx.sequence_num + 1U) & 0xFFU);
+    ++ctx.packets_sent;
+    ctx.total_timestamps_sent += n_ts;
+    return frame_len;
 }
 
 void TalkerStreams::transmit_crf(TalkerStreamSlot& slot, uint64_t const base_index)
@@ -422,47 +463,37 @@ void TalkerStreams::transmit_crf(TalkerStreamSlot& slot, uint64_t const base_ind
     if (!slot.crf || port_ == nullptr || !media_clock_.anchored() || frame_room_.size() < crf_avtpdu_octets(slot)) {
         return;
     }
-    std::span<uint8_t> const frame{frame_room_};
-    fill_crf_slot_timestamps(slot, base_index, frame.subspan(avtp::CrfPdu::HEADER_LENGTH));
-    avtp::CrfPdu const pdu = next_crf_header(slot);
-    span_store(frame.first(avtp::CrfPdu::HEADER_LENGTH), pdu);
-    send_crf_frame(slot, pdu, frame);
-}
-
-void TalkerStreams::fill_crf_slot_timestamps(
-    TalkerStreamSlot const& slot, uint64_t const base_index, std::span<uint8_t> const ts_data) const noexcept
-{
-    uint16_t const n_ts = slot.crf->timestamps_per_packet;
-    uint16_t const interval = slot.crf->timestamp_interval;
     // Convert the DECLARED interval (in CRF base-frequency events) into the audio
     // sample-index domain that media_clock_.timestamp_for() speaks. With a 48 kHz
     // CRF base and 96 kHz audio, each declared CRF event spans SAMPLE_RATE/base
     // (= 2) audio samples, so the emitted timestamp VALUES stay spaced at
     // interval/base seconds regardless of the base we advertise.
-    uint32_t const sample_stride = crf_sample_stride(interval, slot.crf->base_frequency, config_.sample_rate);
-    int64_t const shift_ns = presentation_shift(slot.spec.index) + interface_time_offset(slot.spec.avb_interface_index);
-    fill_crf_timestamps(media_clock_, base_index, sample_stride, n_ts, shift_ns, ts_data);
+    uint32_t const sample_stride = crf_sample_stride(slot.crf->timestamp_interval, slot.crf->base_frequency, config_.sample_rate);
+    // Not zeroed: fill_crf_timestamps writes the n_ts sent (open_stream capped
+    // n_ts at MAX_CRF_TIMESTAMPS_PER_PDU).
+    std::array<uint64_t, MAX_CRF_TIMESTAMPS_PER_PDU> timestamps;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+    std::span<uint64_t> const used{timestamps.data(), slot.crf->timestamps_per_packet};
+    fill_crf_timestamps(
+        media_clock_,
+        base_index,
+        sample_stride,
+        presentation_shift(slot.spec.index) + interface_time_offset(slot.spec.avb_interface_index),
+        used);
+    (void)transmit_crf_raw(slot, used);
 }
 
-auto TalkerStreams::next_crf_header(TalkerStreamSlot& slot) noexcept -> avtp::CrfPdu
+auto TalkerStreams::transmit_crf_raw(
+    TalkerStreamSlot& slot, std::span<uint64_t const> const timestamps_ns, uint64_t const launch_time_ns) -> bool
 {
-    avtp::CrfPdu pdu = crf_header_for(*slot.crf);
-    pdu.set_sequence_num(slot.crf->sequence_num);
-    pdu.set_tu(wake_timestamp_uncertain());
-    pdu.set_mr(next_mr(slot));
-    return pdu;
-}
-
-void TalkerStreams::send_crf_frame(TalkerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> const frame)
-{
-    size_t const frame_len = crf_avtpdu_octets(slot);
-    last_tx_gptp_ns_ = last_gptp_ns_.load(std::memory_order_relaxed);  // gPTP timestamp for the optional TX pcap tap
-    bool const sent = send_unless_late(slot, frame.first(frame_len));
-    slot.crf->sequence_num = static_cast<uint8_t>((slot.crf->sequence_num + 1U) & 0xFFU);
-    ++slot.crf->packets_sent;
-    if (sent) {
-        count_sent(slot, pdu.tu(), pdu.mr());
+    if (!slot.crf || port_ == nullptr || stream_stopped(slot.spec.index)) {
+        return false;
     }
+    static constexpr size_t MAX_FRAME = avtp::CrfPdu::HEADER_LENGTH + (MAX_CRF_TIMESTAMPS_PER_PDU * avtp::CrfPdu::TIMESTAMP_SIZE);
+    static_assert(MAX_FRAME <= net::MAX_ETHERNET_PAYLOAD);
+    // Not zeroed: serialize_crf_raw writes every byte it sends.
+    return send_serialized(slot, *slot.crf, MAX_FRAME, launch_time_ns, [&](std::span<uint8_t> const frame) {
+        return serialize_crf_raw(*slot.crf, frame, timestamps_ns, wake_timestamp_uncertain(), next_mr(slot));
+    });
 }
 
 auto TalkerStreams::open_tx(StreamPort& port, TxPcapConfig const& pcap) -> Status
@@ -719,6 +750,20 @@ void TalkerStreams::flush_tx()
     }
 }
 
+{
+    // A flush or a kick reaches the port of every AVB interface.
+    Status result = success();
+    for (auto* const port : ports_) {
+        if (auto flushed = port != nullptr ? flush_port(*port) : success(); !flushed) {
+            result = flushed;
+        }
+    }
+    return result;
+}
+
+auto TalkerStreams::flush_port(StreamPort& port) -> Status
+{
+    StreamPort::Guard const guard{port};
 auto TalkerStreams::set_external_kick(bool const enable) noexcept -> bool
 {
     bool const kickable = port_ != nullptr;
