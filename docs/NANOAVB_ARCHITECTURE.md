@@ -421,6 +421,16 @@ talker's attribute is registered).
   Advertise is registered, Asking Failed while its Talker Failed is, and
   nothing otherwise (rather than Asking Failed); never Ready Failed. Only a
   peer's live registration counts (`peer_talker_advertise`: never one the
+Announces. Told the host's clock identity (`set_own_clock_identity`), the
+handler keeps the better of the host's grandmaster and another in force (IEEE
+802.1AS-2020 Clauses 10.3.5, 10.3.11.2.1 (a)): an own Announce under a better
+grandmaster, and another's naming one worse than the host's own, change
+nothing, so the two do not flip. Between two other grandmasters the latest
+Announce stands, as without the identity. Under
+`use_followed_grandmaster()` the host's gPTP stack names the grandmaster
+(`follow_grandmaster`, `AvbEntityHost::tell_gptp`), and a path it tells
+(`FollowedGrandmaster::path_trace`) stands over the Announces'.
+`path_trace()` is the last Announce's path trace TLV (IEEE
 ## The state machines
 
 All ten are tables built at compile time with core's `statusbar/sm` module
