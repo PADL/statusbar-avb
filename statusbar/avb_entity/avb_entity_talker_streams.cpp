@@ -549,6 +549,12 @@ auto TalkerStreams::send_in_place(
     Serialize const& serialize) -> bool
 {
     auto const frame = port.port().tx_start();  // timed at the commit: after the render
+    if (!frame) {
+        // No slot for the frame: it is not sent. Counted and nothing more, as on all of this path.
+        starts_refused_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return serialize_into(port, slot, ctx, *frame, max_frame, launch_time_ns, serialize);
 }
 
 template <typename Context, typename Serialize>
@@ -1133,6 +1139,15 @@ auto TalkerStreams::flush_tx() -> Status
 auto TalkerStreams::flush_port(StreamPort& port) -> Status
 {
     StreamPort::Guard const guard{port};
+    Status kicked = success();
+    if (external_kick_) {
+        port.kicked_elsewhere();  // the kicker thread's kick: nothing for the port to check
+    } else {
+        kicked = port.tx_flush();
+        count_refusal(kicked, flushes_refused_);
+    }
+    auto ended = port.end_cycle();
+    count_refusal(ended, cycle_ends_refused_);
     return kicked ? ended : kicked;
 }
 
@@ -1145,6 +1160,24 @@ auto TalkerStreams::set_external_kick(bool const enable) noexcept -> bool
 
 auto TalkerStreams::kick_tx() -> Status
 {
+    return kick_tx(RawTimePoint::max());  // no time told: everything held is due
+}
+
+auto TalkerStreams::flush_ports() -> Status
+{
+    Status result = success();
+    for (auto* const port : ports_) {
+        if (auto kicked = port != nullptr ? port->port().tx_flush() : success(); !kicked) {
+            flushes_refused_.fetch_add(1, std::memory_order_relaxed);
+            result = kicked;
+        }
+    }
+    return result;
+}
+
+auto TalkerStreams::kick_tx(RawTimePoint const now) -> Status
+{
+    // The held frames due by now first, on each AVB interface, then the kick.
     auto const now_ns = static_cast<uint64_t>(RawTimePoint::clock::to_ns(now));
     for (uint16_t i = 0; i < ports_.size(); ++i) {
         if (ports_.at(i) != nullptr) {
