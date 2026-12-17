@@ -131,6 +131,7 @@ statusbar_add_module(
   log_sweep_generator_test.cpp
   FUNCTIONAL_TESTS
   avb_entity_kit_functional_test.cpp
+  avb_entity_io_gate_functional_test.cpp
   avb_entity_talker_streams_functional_test.cpp
   avb_entity_tones_equivalence_functional_test.cpp
   avb_entity_input_mix_functional_test.cpp
