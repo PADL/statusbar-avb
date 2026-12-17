@@ -683,7 +683,7 @@ class AvbEntityHost
     TimePoint started_at_{};  ///< the time start_control_plane() was told; see last_told()
 
     // Each of AVB interface @p i:
-    /// Start the ADP advertiser, the failure logged.
+    /// The ADP advertiser told the link is up: it advertises after TMR_DELAY (Milan v1.2 Section 5.6.3.5.3).
     void start_adp(uint16_t i, TimePoint time);
     /// start_adp() on a Link Up: held for the talker addresses when hold_adp() asked for it.
     void start_adp_under_hold(uint16_t i, TimePoint time);
