@@ -13,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <string>
+#include <vector>
 
 using TimePoint = statusbar::sm::TimePoint;
 namespace sm_test = statusbar::sm::test;
@@ -490,13 +491,30 @@ TEST(nanoavb_gptp_announce, path_trace_from_the_tlv)
     EXPECT_EQ(changes, 3);
 }
 
-// The Announce handler as a gPTP state source: its state is the grandmaster, domain and path the Announces
-// name, and its observer is told each change once, with the state before it; a repeat tells nothing.
-TEST(nanoavb_gptp_announce, the_announces_give_the_gptp_state_and_tell_each_change)
+// A host's gPTP instance that keeps its path (FollowedGrandmaster::path_trace, IEEE 802.1AS-2020 Clause 10.3.9.23)
+// gives the path with the grandmaster: GET_AS_PATH changes once with it, again when the same grandmaster's path
+// moves, and the Announces naming that grandmaster no longer change it; told none, the Announces' path again.
+TEST(nanoavb_gptp_announce, a_followed_path_stands_over_the_announces)
 {
+    using ::statusbar::gptp::ClockIdentity;
+    using statusbar::ieee::Eui64;
+    constexpr uint64_t GM = 0x0011'22FF'FE33'4455ULL;
+    constexpr uint64_t OWN = 0x0200'00FF'FE00'00C1ULL;
+    statusbar::nanoavb::GptpAnnounceHandler handler{"nanoavb-announce-test2"};
+    handler.use_followed_grandmaster();
+    int changes = 0;
+    handler.set_on_path_trace_changed([&](int64_t) { ++changes; });
+    statusbar::nanoavb::FollowedGrandmaster followed{.identity = ClockIdentity{GM}};
+    followed.path_trace = statusbar::nanoavb::AsPath{};
+    followed.path_trace->push_back(Eui64{}.from_uint64(GM));
+    followed.path_trace->push_back(Eui64{}.from_uint64(OWN));
+    constexpr int64_t t0 = 100'000'000'000;
+    handler.follow_grandmaster(t0, followed);
+    EXPECT_EQ(changes, 1);
+    EXPECT_TRUE(handler.path_trace().size() == 2 && handler.path_trace()[1].to_uint64() == OWN);
+
     ::statusbar::gptp::AnnounceMessage announce{};
     announce.init();
-    announce.header.domain_number = 3;
     announce.header.log_message_interval = 0;
     announce.grandmaster_identity = ClockIdentity{GM};
     handler.observe_announce(t0 + 1'000'000'000, announce);  // the grandmaster alone, by the Announces
