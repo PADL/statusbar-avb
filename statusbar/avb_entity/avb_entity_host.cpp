@@ -38,6 +38,29 @@ auto nic_runtime(std::optional<ieee::Eui48> const& mac) -> nanoavb::AvbInterface
     return rt;
 }
 
+/// The Class A priority and VID of @p info (its traffic class the SRclassID); zeros when it has none.
+auto class_a_mapping(nanoavb::AvbInfo const& info) -> std::pair<uint8_t, uint16_t>
+{
+    auto const* const m =
+        std::ranges::find_if(info.msrp_mappings, [](auto const& x) { return x.traffic_class == srp::msrp::SR_CLASS_A; });
+    return m != info.msrp_mappings.end() ? std::pair{m->priority, m->vlan_id} : std::pair<uint8_t, uint16_t>{};
+}
+
+/// Whether GET_AVB_INFO's answer moved from @p before to @p now in a field it is notified for; the propagation
+/// delay once it became known or unknown or moved LINK_DELAY_NOTIFY_NS (link_change_is_notified).
+auto avb_info_changed(NotifiedAvbInfo const& before_notified, NotifiedAvbInfo const& now_notified) -> bool
+{
+    using atdecc::aem::avb_info_flags::AS_CAPABLE;
+    auto const& before = before_notified.info;
+    auto const& now = now_notified.info;
+    bool const delay_moved = link_change_is_notified(
+        GptpLink{.propagation_delay_ns = before_notified.propagation_delay_ns},
+        GptpLink{.propagation_delay_ns = now_notified.propagation_delay_ns});
+    return now.gptp_grandmaster_id != before.gptp_grandmaster_id || delay_moved ||
+        now.gptp_domain_number != before.gptp_domain_number || (now.flags & AS_CAPABLE) != (before.flags & AS_CAPABLE) ||
+        class_a_mapping(now) != class_a_mapping(before);
+}
+
 }  // namespace
 
 AvbEntityHost::AvbEntityHost(
@@ -282,13 +305,7 @@ void AvbEntityHost::follow_link(uint16_t const avb_interface, GptpLink const& no
 {
     // Milan v1.3 Table 5.20: GET_AVB_INFO is sent when the gPTP propagation delay or asCapable changes.
     // What a GET reads is the link as it is; a notification waits for a change worth one.
-    auto& facts = gptp_.at(avb_interface);
-    facts.link = now;
-    auto const reported = reported_link(avb_interface);
-    if (link_change_is_notified(facts.told, reported)) {
-        facts.told = reported;
-        (void)components_.aem_handler.notify_avb_info_changed(avb_interface);
-    }
+    refresh_avb_info(avb_interface);
 }
 
 auto AvbEntityHost::reported_link(uint16_t const i) const noexcept -> GptpLink
@@ -364,6 +381,27 @@ void AvbEntityHost::refresh_avb_info(uint16_t const i)
     if (mirror_config_.has_value()) {
         return;
     }
+    // The delay's baseline holds known and unknown apart: a measured 0 ns is a known delay.
+    NotifiedAvbInfo const now{.info = avb_info(i), .propagation_delay_ns = reported_link(i).propagation_delay_ns};
+    if (avb_info_owed(i, now)) {
+        notified_avb_info_.at(i) = now;
+        send_avb_info(i, now.info);
+    }
+}
+
+auto AvbEntityHost::avb_info_owed(uint16_t const i, NotifiedAvbInfo const& now) const -> bool
+{
+    bool const adp_differs = components_.adp(i).adpdu().gptp_grandmaster_id != tsn::ClockIdentity{now.info.gptp_grandmaster_id};
+    return adp_differs || avb_info_changed(notified_avb_info_.at(i), now);
+}
+
+void AvbEntityHost::send_avb_info(uint16_t const i, nanoavb::AvbInfo const& info)
+{
+    // Each interface's ADP names the grandmaster and domain its GET_AVB_INFO does (IEEE 1722.1-2021 Clause 6.2.2.16).
+    auto const domain = i == 0 ? reported_domain() : info.gptp_domain_number;
+    report_gptp_info(i, tsn::ClockIdentity{info.gptp_grandmaster_id}, domain);
+}
+
 void AvbEntityHost::mirror_avb_info_from(
     ieee::Eui64 const target_entity_id, ieee::Eui64 const controller_entity_id, int64_t const poll_interval_ns)
 {
@@ -413,6 +451,12 @@ void AvbEntityHost::attach_mirror(net::MessageReactor& reactor)
     ctl_log().status("avb info mirror: following entity {:016x}", mirror_config_->target_entity_id.to_uint64());
 }
 
+void AvbEntityHost::notify_port_as_capable(std::optional<bool> const as_capable)
+{
+    port_as_capable_ = as_capable;
+    refresh_avb_info();  // a change notifies GET_AVB_INFO's subscribers
+}
+
 void AvbEntityHost::set_propagation_delay_ns(uint32_t const ns, uint16_t const avb_interface)
 {
     if (avb_interface >= propagation_delay_told_ns_.size()) {
@@ -451,10 +495,14 @@ void AvbEntityHost::on_mirror_update(
             info->flags,
             info->propagation_delay);
         if (index == 0) {
-            // ADP carries the grandmaster too; keep it in step with what we report.
+            if (info->gptp_grandmaster_id.to_uint64() != 0) {
+                follow_parent_grandmaster(info->gptp_grandmaster_id, false);  // the mirrored device's parent data set
+            }
+            // ADP and the unsolicited GET_AVB_INFO (IEEE 1722.1 7.5.2) carry the mirrored grandmaster.
+            report_gptp_info(0, tsn::ClockIdentity{info->gptp_grandmaster_id}, info->gptp_domain_number);
+            return;
         }
-        // IEEE 1722.1 7.5.2: gPTP changes are unsolicited GET_AVB_INFO notifications.
-        (void)components_.aem_handler.notify_avb_info_changed(index);
+        (void)components_.aem_handler.notify_avb_info_changed(index);  // IEEE 1722.1 7.5.2
     }
 }
 
@@ -505,6 +553,8 @@ void AvbEntityHost::apply_interface_runtime()
 }
 
 {
+    atdecc::aem::DescriptorAvbInterface desc{};
+    nanoavb::DescriptorId const id{
 auto AvbEntityHost::avb_info(uint16_t const index) const -> nanoavb::AvbInfo
 {
     // A mirrored device's answer is reported as-is: it IS the state.
@@ -553,20 +603,10 @@ void AvbEntityHost::add_srp_mapping(uint16_t const i, nanoavb::AvbInfo& info) co
 void AvbEntityHost::add_gptp_state(uint16_t const i, nanoavb::AvbInfo& info) const
 {
     using namespace atdecc::aem::avb_info_flags;
-    if (auto const* const handlers = run(i).net_handlers.get(); handlers != nullptr) {
-        auto const& announce = handlers->gptp_handler();
-        if (announce.has_grandmaster()) {
-            info.gptp_grandmaster_id = announce.grandmaster_identity().to_eui64();
-        }
-        if (auto const* last = announce.last_announce()) {
             info.gptp_domain_number = last->header.domain_number.get();
         }
     }
-    // The link's delay and asCapable are its ptp4l's when it tells them (IEEE 1722.1-2021 7.4.40.2). A
-    // ptp4l before 4.3 tells no asCapable, and an interface with no ptp4l none of it: then the interface
-    // is asCapable once its gPTP state says so or its time is locked.
     auto const link = reported_link(i);
-    if (link.as_capable.value_or(run(i).gptp_ctx.as_capable || run(i).gptp_ctx.time_locked)) {
         info.flags |= AS_CAPABLE;
     }
     info.propagation_delay = link.propagation_delay_ns.value_or(0);
@@ -581,6 +621,7 @@ void AvbEntityHost::on_link_up(uint16_t const avb_interface, TimePoint const tim
     auto& r = run(avb_interface);
     r.supervisor_ctx.link_up = true;
     r.supervisor.handle_event(r.supervisor_ctx, nanoavb::supervisor_sm::Def::Event::LinkUp, time);
+    refresh_avb_info(avb_interface);
 }
 
 void AvbEntityHost::on_link_down(uint16_t const avb_interface, TimePoint const time)
@@ -589,6 +630,7 @@ void AvbEntityHost::on_link_down(uint16_t const avb_interface, TimePoint const t
     r.supervisor_ctx.link_up = false;
     r.adp_owed = false;  // the next Link Up asks again
     r.supervisor.handle_event(r.supervisor_ctx, nanoavb::supervisor_sm::Def::Event::LinkDown, time);
+    refresh_avb_info(avb_interface);
 }
 
 void AvbEntityHost::register_vlan(uint16_t const avb_interface, uint16_t const vlan_id, TimePoint const now)
@@ -699,6 +741,135 @@ void AvbEntityHost::on_gptp_announce(uint16_t const avb_interface, TimePoint con
     }
 }
 
+void AvbEntityHost::notify_grandmaster_changed(gptp::ClockIdentity const& grandmaster)
+{
+    announced_grandmaster_ = grandmaster.to_eui64();
+    if (!grandmaster_from_parent_) {
+        own_grandmaster_ = false;
+        notify_grandmaster_in_force(grandmaster.to_eui64());
+    }
+    refresh_avb_info();
+}
+
+void AvbEntityHost::notify_grandmaster_lost()
+{
+    // Nothing announced: a grandmaster-capable entity is grandmaster itself (Milan v1.3 Section 4.2.6.2.1).
+    announced_grandmaster_.reset();
+    if (!grandmaster_from_parent_ && grandmaster_capable()) {
+        own_grandmaster_ = true;
+        notify_grandmaster_in_force(own_clock());
+    }
+    refresh_avb_info();
+}
+
+{
+    if (!std::exchange(grandmaster_from_parent_, true)) {
+        grandmaster_in_force_.reset();
+        own_grandmaster_ = false;
+        refresh_avb_info();
+        notify_grandmaster_transition(GrandmasterTransition::lost);  // uncertain until the stack names one
+    }
+}
+
+void AvbEntityHost::detach_gptp_state_source(uint16_t const i) noexcept
+{
+    if (auto*& source = gptp_state_sources_.at(i); source != nullptr) {
+        source->set_on_gptp_state_changed({});
+        source = nullptr;
+    }
+}
+
+void AvbEntityHost::follow_gptp_state(uint16_t const i, int64_t const now_ns, nanoavb::GptpState const& before)
+{
+    auto const state = gptp_state_sources_.at(i)->gptp_state();
+    follow_source_grandmaster(i, state, before);
+    follow_source_instance(state, before);
+    follow_source_path(i, state, before);
+    // The lock first: one GET_AVB_INFO carries the grandmaster with the AS_CAPABLE the lock brings.
+    follow_gptp_lock(i, TimePoint{std::chrono::nanoseconds{now_ns}});
+    refresh_avb_info(i);
+}
+
+void AvbEntityHost::follow_parent_grandmaster(ieee::Eui64 const& grandmaster, bool const own)
+{
+    auto const transition = parent_transition(grandmaster, own);
+    record_parent_report(false, own);
+    notify_grandmaster_in_force(grandmaster);
+    notify_grandmaster_transition(transition);
+}
+
+void AvbEntityHost::lose_parent_grandmaster()
+{
+    record_parent_report(true, false);                           // the one in force stays, for the next comparison
+    notify_grandmaster_transition(GrandmasterTransition::lost);  // uncertain until one is named
+}
+
+void AvbEntityHost::record_parent_report(bool const names_none, bool const own) noexcept
+{
+    grandmaster_from_parent_ = true;
+    parent_names_none_ = names_none;
+    own_grandmaster_ = own;
+}
+
+auto AvbEntityHost::parent_transition(ieee::Eui64 const& grandmaster, bool const own) const -> GrandmasterTransition
+{
+    bool const same = grandmaster_from_parent_ && !parent_names_none_ && own == own_grandmaster_ &&
+        grandmaster_in_force_.has_value() && grandmaster == *grandmaster_in_force_;
+    if (same) {
+        return GrandmasterTransition::unchanged;
+    }
+    return own ? GrandmasterTransition::own : GrandmasterTransition::changed;
+}
+
+void AvbEntityHost::notify_grandmaster_transition(GrandmasterTransition const transition)
+{
+    if (on_grandmaster_transition_) {
+        on_grandmaster_transition_(transition);
+    }
+}
+
+void AvbEntityHost::notify_grandmaster_in_force(ieee::Eui64 const& grandmaster)
+{
+    grandmaster_in_force_ = grandmaster;
+}
+
+auto AvbEntityHost::reported_grandmaster() const -> ieee::Eui64
+{
+    if (grandmaster_from_parent_) {
+        return parent_names_none_ ? ieee::Eui64{} : grandmaster_in_force_.value_or(ieee::Eui64{});
+    }
+    if (announced_grandmaster_.has_value()) {
+        return *announced_grandmaster_;
+    }
+    if (auto const* const source = gptp_source(0); source != nullptr && source->grandmaster().is_set()) {
+        return source->grandmaster().to_eui64();
+    }
+    bool const own = run(0).supervisor_ctx.link_up && grandmaster_capable();  // Milan v1.3 Section 4.2.6.2.1
+    return own ? own_clock() : ieee::Eui64{};
+}
+
+auto AvbEntityHost::own_clock() const -> ieee::Eui64
+{
+    atdecc::aem::DescriptorAvbInterface desc{};
+    if (own_clock_identity_.has_value() || !interface_zero(desc)) {
+        return own_clock_identity_.value_or(ieee::Eui64{});
+    }
+    return desc.clock_identity;
+}
+
+auto AvbEntityHost::interface_zero(atdecc::aem::DescriptorAvbInterface& desc) const -> bool
+{
+    nanoavb::DescriptorId const id{
+        .ref = {.configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_AVB_INTERFACE, .descriptor_index = 0}};
+    return handler_ != nullptr && handler_->on_get_avb_interface(id, desc);
+}
+
+}
+
+auto AvbEntityHost::grandmaster_capable() const -> bool
+{
+    atdecc::aem::DescriptorAvbInterface desc{};
+    return interface_zero(desc) && static_cast<uint8_t>(desc.priority1) != 255;
 }
 
 void AvbEntityHost::on_timeout(uint16_t const avb_interface, TimePoint const time)
@@ -861,9 +1032,11 @@ void AvbEntityHost::wire_gptp_callbacks(uint16_t const i)
     callbacks.init = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     callbacks.start_servo = [](auto& /*ctx*/, TimePoint /*time*/) -> void {};
     callbacks.report_locked = [this, i](auto& /*ctx*/, TimePoint time) -> void {
+        refresh_avb_info(i);  // asCapable follows the gPTP lock
         run(i).supervisor.handle_event(run(i).supervisor_ctx, nanoavb::supervisor_sm::Def::Event::GptpLocked, time);
     };
     callbacks.report_unlocked = [this, i](auto& /*ctx*/, TimePoint time) -> void {
+        refresh_avb_info(i);  // asCapable follows the gPTP lock
         run(i).supervisor.handle_event(run(i).supervisor_ctx, nanoavb::supervisor_sm::Def::Event::GptpLost, time);
     };
 }
