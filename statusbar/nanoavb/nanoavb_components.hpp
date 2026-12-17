@@ -25,6 +25,7 @@
 #include "statusbar/nanoavb/nanoavb_milan_acmp.hpp"
 #include "statusbar/nanoavb/nanoavb_model_table.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
+#include "statusbar/nanoavb/nanoavb_srp_net.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
 #include "statusbar/sg14/inplace_function.h"
@@ -60,202 +61,6 @@ using ieee::protocols::MSRP_MULTICAST_MAC;
 using ieee::protocols::MVRP_MULTICAST_MAC;
 
 //
-// The raw socket of the MVRP, MSRP and ATDECC handlers
-//
-
-/// A handler's raw socket, which a test may stand in for. With a send tap set
-/// a frame goes to the tap and not to the socket, and the handler counts as
-/// open: what it sends can be read with no network, for an interface that
-/// does not exist.
-class TappableRawnetContext
-{
-  public:
-    /// Takes a frame in place of the socket: true when it was "sent".
-    using SendTapFn = statusbar::sg14::inplace_function<bool(ieee::Eui48 const& dest, std::span<uint8_t const> payload), 32>;
-
-    template <typename... Args>
-    auto open(Args&&... args)
-    {
-        return raw_.open(std::forward<Args>(args)...);
-    }
-
-    template <typename... Args>
-    auto recv(Args&&... args)
-    {
-        return raw_.recv(std::forward<Args>(args)...);
-    }
-
-    [[nodiscard]] auto send(ieee::Eui48 const* const dest, std::span<uint8_t const> const payload) -> StatusValue<ssize_t>
-    {
-        if (!tap_) {
-            return raw_.send(dest, payload);
-        }
-        return tap_(*dest, payload) ? StatusValue<ssize_t>{static_cast<ssize_t>(payload.size())}
-                                    : StatusValue<ssize_t>{failure(std::errc::io_error)};
-    }
-
-    [[nodiscard]] auto valid() const noexcept -> bool { return raw_.valid() || static_cast<bool>(tap_); }
-    [[nodiscard]] auto fd() const noexcept -> int { return raw_.fd(); }
-    void set_send_tap(SendTapFn tap) noexcept { tap_ = std::move(tap); }
-
-  private:
-    net::RawnetContext raw_{};
-    SendTapFn tap_{};
-};
-
-//
-// MVRP Network Handler
-//
-
-/// MVRP Network Handler - receives/sends MVRP packets via Pollable interface.
-/// Handles periodic ticks for MVRP state machine.
-///
-/// Threading: All methods (on_ready, tick) are called from
-/// the reactor's poll thread. Must not block — long operations should
-/// be deferred. Must not throw — errors should be logged and dropped.
-class MvrpNetHandler : public net::Pollable
-{
-  public:
-    static constexpr int PROTOCOL_TICK_PERIOD_MS = 10;
-
-    /// @param interface_name The network interface name
-    /// @param handler Reference to the MVRP protocol handler
-    MvrpNetHandler(std::string_view interface_name, MvrpHandler& handler)
-        : handler_{handler}
-    {
-        // A constructor has nobody to hand the result to: it is kept, with the
-        // error that says why, for open_status(). NanoAvbNetHandlers::add_to_reactor()
-        // reads that: a handler that did not open stays off the reactor and is warned of.
-        opened_ = context_.open(interface_name, ETHERTYPE_MVRP, &MVRP_MULTICAST_MAC);
-    }
-
-    /// Whether the handler can send and receive: success, or the error its socket's open gave
-    /// (socket_status).
-    [[nodiscard]] auto open_status() const noexcept -> Status { return socket_status(context_.valid(), opened_); }
-    /// open_status() as a bool.
-    [[nodiscard]] auto valid() const noexcept -> bool { return open_status().has_value(); }
-
-    /// A test's stand-in for the socket (TappableRawnetContext).
-    void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
-
-    /// Send a frame directly
-    [[nodiscard]] auto send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>
-    {
-        return context_.send(&dest_mac, payload);
-    }
-
-    // -- Pollable interface --
-
-    [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
-
-    void on_ready(int64_t now_ns) override
-    {
-        ieee::Eui48 src_mac{};
-        ieee::Eui48 dest_mac{};
-        while (true) {
-            auto result = context_.recv(&src_mac, &dest_mac, payload_buf_);
-            if (!result || *result <= 0) {
-                break;
-            }
-            auto const len = static_cast<size_t>(*result);
-            auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-            handler_.receive_packet({payload_buf_.data(), len}, sm_now);
-        }
-    }
-
-    void tick(int64_t now_ns) override
-    {
-        auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-        handler_.tick(sm_now);
-    }
-
-    [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
-
-  private:
-    TappableRawnetContext context_{};
-    /// What the constructor's open of context_ returned (open_status).
-    Status opened_{};
-    MvrpHandler& handler_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
-    std::array<uint8_t, 2048> payload_buf_{};
-};
-
-//
-// MSRP Network Handler
-//
-
-/// MSRP Network Handler - receives/sends MSRP packets via Pollable interface.
-/// Handles periodic ticks for MSRP state machine.
-///
-/// Threading: All methods (on_ready, tick) are called from
-/// the reactor's poll thread. Must not block — long operations should
-/// be deferred. Must not throw — errors should be logged and dropped.
-class MsrpNetHandler : public net::Pollable
-{
-  public:
-    static constexpr int PROTOCOL_TICK_PERIOD_MS = 10;
-
-    /// @param interface_name The network interface name
-    /// @param handler Reference to the MSRP protocol handler
-    MsrpNetHandler(std::string_view interface_name, MsrpHandler<>& handler)
-        : handler_{handler}
-    {
-        // A constructor has nobody to hand the result to: it is kept, with the
-        // error that says why, for open_status(). NanoAvbNetHandlers::add_to_reactor()
-        // reads that: a handler that did not open stays off the reactor and is warned of.
-        opened_ = context_.open(interface_name, ETHERTYPE_MSRP, &MSRP_MULTICAST_MAC);
-    }
-
-    /// Whether the handler can send and receive: success, or the error its socket's open gave
-    /// (socket_status).
-    [[nodiscard]] auto open_status() const noexcept -> Status { return socket_status(context_.valid(), opened_); }
-    /// open_status() as a bool.
-    [[nodiscard]] auto valid() const noexcept -> bool { return open_status().has_value(); }
-
-    /// A test's stand-in for the socket (TappableRawnetContext).
-    void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
-
-    /// Send a frame directly
-    [[nodiscard]] auto send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>
-    {
-        return context_.send(&dest_mac, payload);
-    }
-
-    // -- Pollable interface --
-
-    [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
-
-    void on_ready(int64_t now_ns) override
-    {
-        ieee::Eui48 src_mac{};
-        ieee::Eui48 dest_mac{};
-        while (true) {
-            auto result = context_.recv(&src_mac, &dest_mac, payload_buf_);
-            if (!result || *result <= 0) {
-                break;
-            }
-            auto const len = static_cast<size_t>(*result);
-            auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-            handler_.receive_packet({payload_buf_.data(), len}, sm_now);
-        }
-    }
-
-    void tick(int64_t now_ns) override
-    {
-        auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-        handler_.tick(sm_now);
-    }
-
-    [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
-
-  private:
-    TappableRawnetContext context_{};
-    /// What the constructor's open of context_ returned (open_status).
-    Status opened_{};
-    MsrpHandler<>& handler_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
-    std::array<uint8_t, 2048> payload_buf_{};
-};
-
-//
 // MAAP Network Handler
 //
 
@@ -286,6 +91,10 @@ class MaapNetHandler : public net::Pollable
         // error that says why, for open_status(). The owner reads that before the
         // handler goes to the reactor: a set-up whose socket did not open fails.
         opened_ = context_.open(interface_name, ETHERTYPE_AVTP, &MAAP_MULTICAST_MAC);
+        // MAAP only: not woken by every AVB stream frame on the segment.
+        static constexpr std::array<uint8_t, 1> maap_subtype{avtp::AvtpSubtype::maap};
+        // A filter the kernel refuses costs wake-ups only: the handler reads MAAP PDUs alone.
+        (void)context_.set_subtype_filter(maap_subtype);
         // The handler names each PDU's destination: the MAAP group for a PROBE or
         // an ANNOUNCE, the prober for a DEFEND (IEEE 1722-2025 B.2.1).
         handler_->set_send([this](ieee::Eui48 const& dest, std::span<uint8_t const> bytes) -> bool {
