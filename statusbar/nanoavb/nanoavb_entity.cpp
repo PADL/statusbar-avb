@@ -2534,12 +2534,12 @@ auto AemCommandHandler::mappings_refusal(uint16_t const command_type, std::span<
 }
 
 auto AemCommandHandler::format_change_refusal(AemStreamFormatPayload const& cmd) const -> std::optional<uint8_t>
-{
+{  // NOLINT(statusbar-block-statements) the command's stream, its peer and format, then one pass over the mappings
     // Milan v1.3 Section 5.4.2.7: every channel a mapping names stays; and, as Section 5.4.2.27
     // checks an ADD, at the unit's rate unless the port converts rates. A stream of a redundant pair
     // takes the format with its peer (8.3.2.3.1): the peer's mappings must hold too.
-    uint16_t const port_type =
-        cmd.descriptor_type.get() == DESCRIPTOR_STREAM_INPUT ? DESCRIPTOR_STREAM_PORT_INPUT : DESCRIPTOR_STREAM_PORT_OUTPUT;
+    bool const input = cmd.descriptor_type.get() == DESCRIPTOR_STREAM_INPUT;
+    uint16_t const port_type = input ? DESCRIPTOR_STREAM_PORT_INPUT : DESCRIPTOR_STREAM_PORT_OUTPUT;
     auto const format = format_channels(std::bit_cast<ieee::octlet_t>(cmd.stream_format).get());
     auto const peer = redundant_peer_of_ ? redundant_peer_of_(cmd.descriptor_type.get(), cmd.descriptor_index.get()) : std::nullopt;
     bool holds = true;

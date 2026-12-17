@@ -350,6 +350,53 @@ The two ACMP implementations are described in
   REMOVE then ADD) and ADD/REMOVE NOT_SUPPORTED: controller mappings on it are
   not implemented, which Milan v1.2 Sections 5.4.2.27-28 require of a port
   without AUDIO_MAP; a Milan model gives its output ports static AUDIO_MAPs.
+### SrpPort
+
+`SrpPort` (`nanoavb_srp_port.hpp`) is MSRP and MVRP on one interface without
+an ATDECC entity: the two handlers, their net handlers (`nanoavb_srp_net.hpp`,
+the same ones `NanoAvbNetHandlers` adds) and one SR class's Domain
+(`SrpPortConfig::domain`: Class A by default, `CLASS_B_DOMAIN` for Class B; the
+handler's `set_single_sr_class`, so that class alone is declared). It serves an
+end station that only declares Talker Advertise and Listener attributes (IEEE
+802.1Q-2022 Clause 35.2.4) and adopts the bridge's Domain as below:
+
+1. `add_to_reactor()` opens the sockets (or `set_senders()` and the
+   `receive_*()` / `tick()` calls stand in for them);
+2. `declare_domain()` declares the configured Domain and joins its VID,
+   at start and on each link up;
+3. `declare_talker()` advertises a stream on the Domain's VID and priority;
+   `attach_listener()` declares a Listener for a StreamID, found from a
+   stream's destination with `find_registered_talker_advertise(destination,
+   vid)` (Clause 35.2.2.8.3: one stream per destination);
+4. `SrpPortObserver` reports peers' registrations as they happen: the Domain
+   (SRP is in force while the peer's is registered), Talker Advertise, Talker
+   Failed and their leaving, the Listener declaration for each of our talker
+   streams, and an attached listener following its talker. A Domain of the
+   port's SR class adopted from the bridge (`MsrpHandler::set_adopt_domain`,
+   Milan v1.3 Section 4.2.7.2.1: priority and VID) moves the MVRP join and
+   re-advertises the talkers, each new Talker Advertise two LeaveAll periods
+   after the old one leaves (IEEE 802.1Q-2022 Clause 35.2.2.8). The Domain and a talker's leaving are reported
+   once the received PDU is done, with their final state: a peer's Domain
+   counts only at the SRclassPriority in use (Clause 35.2.1.4), and a talker
+   whose Advertise turns into a Talker Failed has not left.
+5. `restart_port()`, after a link down and up, as the AVB entity's Link Up:
+   every peer registration is flushed and reported gone, and ours go out
+   again at once with a LeaveAll that asks the peer to re-declare its own
+   (`MsrpHandler::restart_port()`, `MvrpHandler::restart_port()`; IEEE
+   802.1Q-2022 Clauses 10.7.5.2, 10.7.5.3).
+6. `withdraw_all()` withdraws every talker, listener, the Domain and its VID
+   and sends the Leaves at once (`MsrpHandler::withdraw_all()`,
+   `MvrpHandler::withdraw_all()`), before the port closes: its peer drops the
+   registrations at its leave timer instead of its next LeaveAll.
+
+The participant is `DiscoveryMsrpLimits`: matching by destination needs every
+Talker attribute the bridge propagates (it does not prune, Clause 35.2.1.4 b),
+so it holds 256 of each, 32 kept for the port's own streams. A withdrawn
+stream's entry in the handler's tables is reused by the next new StreamID.
+
+The listener behaves as the Milan listener below (nothing declared until the
+talker's attribute is registered).
+
   reserve a path to the entity. `declare_domain()` declares Class B
   (SRclassID 5, priority 2) and Class A (SRclassID 6, the Domain's priority)
   on the VID in use, the default Domain vector a bridge declares, from the
