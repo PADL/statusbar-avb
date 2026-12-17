@@ -389,6 +389,45 @@ void AtdeccNetHandler::on_ready(int64_t now_ns)
     }
 }
 
+auto AtdeccNetHandler::send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>
+{
+    auto const sent = static_cast<ssize_t>(payload.size());
+    if (AtdeccLocalPort::is_local_mac(dest_mac)) {
+        // A local controller's address (known now, forgotten, or of a port
+        // since closed): never the network's business.
+        if (local_port_ != nullptr && local_port_->send(dest_mac, payload)) {
+            return success(sent);
+        }
+        return failure(std::errc::host_unreachable);
+    }
+    if (local_port_ != nullptr && dest_mac.is_multicast()) {
+        bool const local = local_port_->send(dest_mac, payload);
+        if (!context_.valid()) {
+            return local ? StatusValue<ssize_t>{sent} : failure(std::errc::network_unreachable);
+        }
+    }
+    return context_.send(&dest_mac, payload);
+}
+
+void AtdeccNetHandler::attach_local_port(AtdeccLocalPort* const port)
+{
+    if (local_port_ != nullptr) {
+        local_port_->set_receiver({});
+        local_port_->set_on_client_gone({});
+    }
+    local_port_ = port;
+    if (port == nullptr) {
+        return;
+    }
+    port->set_receiver([this](int64_t const now_ns, ieee::Eui48 const& src_mac, std::span<uint8_t const> frame) {
+        receive_local_frame(now_ns, src_mac, frame);
+    });
+    // A controller that has gone cannot deregister or release: drop its
+    // registration (it holds a slot) and any acquisition (its MAC never comes
+    // back to release it). Its entity ID may not be known to discovery.
+    port->set_on_client_gone([this](ieee::Eui48 const& mac) { aem_handler_.forget_controller_at(mac); });
+}
+
 AtdeccNetHandler::~AtdeccNetHandler()
 {
     // The Milan pair outlives this handler and sent through it.
@@ -468,9 +507,6 @@ auto AtdeccNetHandler::route_acmp(atdecc::AcmpCommandResponse const& pdu) -> boo
 
 auto AtdeccNetHandler::send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
 {
-    if (!valid()) {
-        return false;
-    }
     // The 56-octet form on Layer 2 (see setup_nanoavb_callbacks), which is
     // also the truncated ACMPDU Milan v1.3 5.5.2.2 asks for.
     std::array<uint8_t, atdecc::AcmpDu2021::LENGTH> buf{};
@@ -534,7 +570,8 @@ void AtdeccNetHandler::log_status()
         talker_connections += acmp_talker_.connection_count(i);
     }
 
-    logger_->status(
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access) - tick() calls this only with a logger set
+    logger_->debug(
         "ticks={} ptp_wakes={} adp={} acmp_t={} acmp_l={}",
         tick_count_,
         wakes,
@@ -557,7 +594,8 @@ auto AtdeccNetHandler::listener_connections() const -> size_t
     return count;
 }
 
-void AtdeccNetHandler::dispatch_frame(int64_t now_ns, ieee::Eui48 const& src_mac, std::span<uint8_t const> payload)
+void AtdeccNetHandler::dispatch_frame(
+    int64_t now_ns, ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, bool const local)
 {
     if (payload.empty()) {
         return;
@@ -569,7 +607,6 @@ void AtdeccNetHandler::dispatch_frame(int64_t now_ns, ieee::Eui48 const& src_mac
     switch (payload[0]) {
         case avtp::AvtpSubtype::adp:
             dispatch_adp(src_mac, payload, sm_now, local);
-            dispatch_adp(src_mac, payload, sm_now);
             break;
         case avtp::AvtpSubtype::acmp:
             dispatch_acmp(payload, sm_now);
@@ -1123,8 +1160,19 @@ void NanoAvbNetHandlers::open_local_port(net::MessageReactor& reactor, AtdeccNet
     }
     local_ptr_ = port->get();
     atdecc.attach_local_port(local_ptr_);
-    atdecc_ptr_ = place_handler(reactor, make_atdecc_handler(), unopened_atdecc_, atdecc_open_);
-    gptp_ptr_ = place_handler(reactor, std::make_unique<GptpAnnounceHandler>(interface_name_), unopened_gptp_, gptp_open_);
+    reactor.add(std::move(*port));
+}
+
+void NanoAvbNetHandlers::close_local_port()
+{
+    if (local_ptr_ == nullptr) {
+        return;
+    }
+    // Closing first forgets its controllers through the entity (their
+    // registrations and acquisition go); then nothing more reaches it.
+    local_ptr_->close();  // finished(): the reactor drops it
+    atdecc_ptr_->attach_local_port(nullptr);
+    local_ptr_ = nullptr;
 }
 
 namespace {
@@ -1162,6 +1210,12 @@ void NanoAvbNetHandlers::print_warnings(std::string_view interface_name) const
     warn_unopened("MVRP", name, mvrp_open_);
     warn_unopened("MSRP", name, msrp_open_);
     warn_unopened("ATDECC", name, atdecc_open_);
+    if (local_port_error_) {
+        logging::console().warning(
+            "Warning: Could not open local ATDECC socket {}: {}",
+            logging::embed<24>(local_port_config_.path),
+            logging::embed<32>(local_port_error_.message()));
+    }
     warn_unopened("gPTP", name, gptp_open_);
 }
 
@@ -1177,15 +1231,11 @@ void setup_nanoavb_callbacks(NanoAvbComponents& components, NanoAvbNetHandlers& 
     // The ATDECC sender of this interface, which the AEM sends are routed to.
     components.set_atdecc_sender(handlers.avb_interface(), [&handlers](Eui48 const& dest, std::span<uint8_t const> pdu) {
         auto& atdecc = handlers.atdecc_handler();
-        return atdecc.valid() && atdecc.send(dest, pdu).has_value();
     });
     // ADP: send Entity Available/Departing to multicast, on the AVB interface these handlers serve.
     components.adp(handlers.avb_interface())
         .set_callbacks(AdpAdvertiserCallbacks{.send_adpdu = [&handlers](atdecc::AdpDu const& adpdu) -> bool {
             auto& atdecc = handlers.atdecc_handler();
-            if (!atdecc.valid()) {
-                return false;
-            }
             return atdecc.send(atdecc::ATDECC_MULTICAST_MAC, as_bytes(adpdu)).has_value();
         }});
     // The Milan pair's ACMP leaves by its stream's interface, whichever handler holds its senders.

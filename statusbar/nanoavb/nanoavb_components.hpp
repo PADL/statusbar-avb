@@ -20,6 +20,7 @@
 #include "statusbar/nanoavb/nanoavb_base.hpp"
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
 #include "statusbar/nanoavb/nanoavb_entity_model.hpp"
+#include "statusbar/nanoavb/nanoavb_local_port.hpp"
 #include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/nanoavb/nanoavb_milan_acmp.hpp"
 #include "statusbar/nanoavb/nanoavb_model_table.hpp"
@@ -44,7 +45,9 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <variant>
+#include <vector>
 
 namespace statusbar::nanoavb {
 
@@ -403,10 +406,19 @@ class AtdeccNetHandler : public net::Pollable
     /// A test's stand-in for the socket (TappableRawnetContext).
     void set_send_tap(TappableRawnetContext::SendTapFn tap) noexcept { context_.set_send_tap(std::move(tap)); }
 
-    /// Send a frame directly
-    [[nodiscard]] auto send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>
+    /// Send a frame from the entity: to a local controller's MAC only to that controller, never
+    /// the network; a multicast also to every local controller; everything else to the network.
+    [[nodiscard]] auto send(ieee::Eui48 const& dest_mac, std::span<uint8_t const> payload) -> StatusValue<ssize_t>;
+
+    /// Attach (nullptr: detach) a local ATDECC port: its controllers' frames
+    /// are dispatched as if received from the network, and send() reaches
+    /// them. Forgetting a controller drops its unsolicited registration.
+    void attach_local_port(AtdeccLocalPort* port);
+
+    /// Handle @p payload from local controller @p src_mac as a received frame.
+    void receive_local_frame(int64_t now_ns, ieee::Eui48 const& src_mac, std::span<uint8_t const> payload)
     {
-        return context_.send(&dest_mac, payload);
+        dispatch_frame(now_ns, src_mac, payload, true);
     }
 
     /// Set optional ADP discovery component for controller-side entity tracking
@@ -507,10 +519,10 @@ class AtdeccNetHandler : public net::Pollable
     /// octet on, sent by @p src_mac) to the protocol it belongs to. What
     /// on_ready() does with each frame it reads; public so that a frame can
     /// be handed in without a socket.
-    void dispatch_frame(int64_t now_ns, ieee::Eui48 const& src_mac, std::span<uint8_t const> payload);
+    /// @p local: from a local controller (see attach_local_port).
+    void dispatch_frame(int64_t now_ns, ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, bool local = false);
 
   private:
-    void dispatch_adp(ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, sm::TimePoint now);
     void dispatch_acmp(std::span<uint8_t const> payload, sm::TimePoint now);
     void dispatch_aecp(ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, sm::TimePoint now);
     /// See set_recheck_adp_on_grandmaster_change().
@@ -547,6 +559,7 @@ class AtdeccNetHandler : public net::Pollable
     void log_status();
 
     TappableRawnetContext context_{};
+    AtdeccLocalPort* local_port_{nullptr};
     /// What the constructor's open of context_ returned (open_status).
     Status opened_{};
     NanoAvbAdpAdvertiser& adp_advertiser_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
@@ -1143,9 +1156,21 @@ class NanoAvbNetHandlers
     /// The AVB interface these handlers serve.
     [[nodiscard]] auto avb_interface() const noexcept -> uint16_t { return avb_interface_; }
 
+    /// Also open a local ATDECC socket (nanoavb_local_port.hpp) in
+    /// add_to_reactor(). Call before it. An empty path opens none.
+    void set_local_port_config(AtdeccLocalPort::Config config) { local_port_config_ = std::move(config); }
+
     /// Create handlers, transfer ownership to reactor, and store raw pointers.
+    /// joins the reactor when its raw socket or the local port opened: a local port alone still reaches it.
     /// @param reactor The message reactor to register handlers with
     void add_to_reactor(net::MessageReactor& reactor);
+
+    /// The local ATDECC port, or nullptr (none configured, or it would not open).
+    [[nodiscard]] auto local_port() noexcept -> AtdeccLocalPort* { return local_ptr_; }
+
+    /// Close the local port and detach it from the ATDECC handler. Call while
+    /// the reactor (which owns both) is alive, before destroying this.
+    void close_local_port();
 
     /// Get the ATDECC handler (requires add_to_reactor called first)
     [[nodiscard]] auto atdecc_handler() -> AtdeccNetHandler& { return *atdecc_ptr_; }
@@ -1201,6 +1226,9 @@ class NanoAvbNetHandlers
     MsrpNetHandler* msrp_ptr_{nullptr};
     AtdeccNetHandler* atdecc_ptr_{nullptr};
     GptpAnnounceHandler* gptp_ptr_{nullptr};
+    AtdeccLocalPort::Config local_port_config_{};
+    AtdeccLocalPort* local_ptr_{nullptr};
+    std::error_code local_port_error_{};
     /// Each handler's open_status() as add_to_reactor() found it; not_connected before that.
     Status mvrp_open_{failure(std::make_error_code(std::errc::not_connected))};
     Status msrp_open_{failure(std::make_error_code(std::errc::not_connected))};
