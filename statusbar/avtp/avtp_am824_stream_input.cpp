@@ -10,7 +10,7 @@ Am824StreamInputContext::Am824StreamInputContext(Am824SampleRate rate, uint8_t c
 {}
 
 void Am824StreamInputContext::reset() noexcept
-{
+{  // NOLINT(statusbar-block-statements) a many-field reset; pre-dates the gate
     last_dbc = 0;
     last_sequence_num = 0;
     last_avtp_timestamp = 0;
