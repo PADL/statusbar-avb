@@ -42,6 +42,7 @@ statusbar_add_module(
   ${avb_entity_maap_store_source}
   ${avb_entity_state_store_source}
   ${avb_entity_kit_sensors_source}
+  avb_entity_upkeep.cpp
   avb_entity_stream_counters.cpp
   avb_entity_stream_spec.cpp
   avb_entity_listener_streams.cpp

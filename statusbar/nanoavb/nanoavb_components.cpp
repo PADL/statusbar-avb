@@ -515,7 +515,8 @@ void AtdeccNetHandler::tick(int64_t now_ns)
     tick_protocols(last_tick_time_);
     ++tick_count_;
 
-    // Periodic status (wall-clock gated; emitted only when a logger is set).
+    // Periodic telemetry (wall-clock gated; emitted only when a logger is set,
+    // at Debug: state changes and warnings are logged where they happen).
     if (logger_.has_value() && now_ns - last_status_ns_ >= STATUS_INTERVAL_NS) {
         last_status_ns_ = now_ns;
         log_status();
