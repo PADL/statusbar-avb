@@ -345,6 +345,42 @@ auto MsrpParticipantT<Limits>::find_registered_talker_failed(tsn::StreamId const
 }
 
 template <class Limits>
+auto MsrpParticipantT<Limits>::talker_registered_in(tsn::StreamId const& id) const noexcept -> bool
+{
+    auto const advertise = std::ranges::any_of(
+        talker_adv_, [&id](auto const& rec) { return rec.first_value.stream_id == id && rec.registrar_is_in(); });
+    return advertise || std::ranges::any_of(talker_failed_, [&id](auto const& rec) {
+               return rec.first_value.advertise.stream_id == id && rec.registrar_is_in();
+           });
+}
+
+template <class Limits>
+auto MsrpParticipantT<Limits>::find_registered_talker_advertise(Eui48 const& destination, uint16_t const vid) const noexcept
+    -> TalkerAdvertiseFirstValue const*
+{
+    for (auto const& rec : talker_adv_) {
+        auto const& fv = rec.first_value;
+        if (fv.destination_address == destination && fv.vlan_identifier.get() == vid && rec.registrar_is_registered()) {
+            return &fv;
+        }
+    }
+    return nullptr;
+}
+
+template <class Limits>
+auto MsrpParticipantT<Limits>::find_registered_talker_failed(Eui48 const& destination, uint16_t const vid) const noexcept
+    -> TalkerFailedFirstValue const*
+{
+    for (auto const& rec : talker_failed_) {
+        auto const& fv = rec.first_value.advertise;
+        if (fv.destination_address == destination && fv.vlan_identifier.get() == vid && rec.registrar_is_registered()) {
+            return &rec.first_value;
+        }
+    }
+    return nullptr;
+}
+
+template <class Limits>
 auto MsrpParticipantT<Limits>::find_listener(tsn::StreamId const& id) const noexcept -> ListenerRecord const*
 {
     for (auto const& rec : listeners_) {
@@ -1965,5 +2001,6 @@ void MsrpParticipantT<Limits>::finish_pdu(bool any_message)
 // ============================================================
 
 template class MsrpParticipantT<DefaultMsrpLimits>;
+template class MsrpParticipantT<DiscoveryMsrpLimits>;
 
 }  // namespace statusbar::srp::msrp
