@@ -3,7 +3,10 @@
 
 #include "statusbar/atdecc/atdecc_aecp_mvu.hpp"
 
+#include "statusbar/avtp/avtp.hpp"
+#include "statusbar/buffer/buffer.hpp"
 #include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/ieee/ieee.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
