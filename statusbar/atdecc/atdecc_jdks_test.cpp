@@ -5,6 +5,7 @@
 // Tests log control, IPv4 parameters, and packet generation/parsing
 
 #include "statusbar/atdecc/atdecc.hpp"
+#include "statusbar/atdecc/atdecc_jdks_format.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -13,6 +14,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <span>
 #include <string>
 #include <string_view>
@@ -466,6 +468,66 @@ TEST(jdks_parse_log, invalid_frame)
     LogMessage msg{};
     bool result = parse_log_message(buffer, msg);
     EXPECT_FALSE(result);
+}
+
+//
+// Tests: format_to(LogMessage)
+//
+
+namespace {
+
+/// The frame of a log response that carries @p text, written into @p buffer.
+[[nodiscard]] auto log_response_frame(std::span<uint8_t> const buffer, std::string_view const text) -> std::span<uint8_t const>
+{
+    ConsoleCommandContext ctx{};
+    ctx.my_entity_id = Eui64(0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11);
+    ctx.descriptor_index = 5;
+    uint16_t seq_id = 42;
+    return buffer.first(generate_log_response(buffer, ctx, seq_id, log_priority::WARNING, text));
+}
+
+/// A log response that carries @p text, parsed from its frame and formatted, as a listener on
+/// the log address would print it. Empty when the frame does not parse.
+[[nodiscard]] auto formatted_log_response(std::string_view const text) -> std::string
+{
+    std::array<uint8_t, 512> buffer{};
+    LogMessage msg{};
+    std::string out;
+    if (parse_log_message(log_response_frame(buffer, text), msg)) {
+        format_to(std::back_inserter(out), msg);
+    }
+    return out;
+}
+
+/// What formatted_log_response() has to give for @p text.
+[[nodiscard]] auto expected_log_response(std::string const& text) -> std::string
+{
+    return "JDKS Log: Warning (1): \"" + text + "\"\n        entity=aa:bb:cc:dd:ee:ff:00:11 desc_idx=5 seq=42";
+}
+
+}  // namespace
+
+TEST(jdks_format_log, short_text)
+{
+    EXPECT_EQ(formatted_log_response("Hello JDKS World!"), expected_log_response("Hello JDKS World!"));
+}
+
+// The text comes from the network, and 256 is the length that matters: some releases of libc++
+// format through a 256 byte buffer on the stack, and write past its end when an argument fills it
+// exactly and literal text follows, here the closing quote. The string they give is right all the
+// same, so it takes AddressSanitizer or a stack protector to see it.
+TEST(jdks_format_log, text_of_256_characters)
+{
+    std::string const text(256, 'x');
+    EXPECT_EQ(formatted_log_response(text), expected_log_response(text));
+}
+
+TEST(jdks_format_log, texts_around_256_characters_and_the_longest)
+{
+    for (size_t const length : {size_t{255}, size_t{257}, LOG_MAX_TEXT_LEN}) {
+        std::string const text(length, 'x');
+        EXPECT_EQ(formatted_log_response(text), expected_log_response(text));
+    }
 }
 
 //
