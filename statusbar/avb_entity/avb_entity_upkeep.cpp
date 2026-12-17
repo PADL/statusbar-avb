@@ -69,8 +69,9 @@ void EntityUpkeep::attach(
                     kit->on_gptp_announce(time_point_at(now_ns), true);
                 },
             .grandmaster_lost =
-                [kit = &kit](int64_t /*now_ns*/) {
-                    kit->host().ctl_log().warning("gPTP: no Announce within the receipt timeout: grandmaster lost");
+                [kit = &kit, handlers](int64_t /*now_ns*/) {
+                    kit->host().ctl_log().warning(
+                        "gPTP: grandmaster lost ({})", logging::static_str(handlers->gptp_handler().grandmaster_lost_reason()));
                     kit->notify_grandmaster_lost();  // AVTP tu until a grandmaster returns
                 }});
     }
