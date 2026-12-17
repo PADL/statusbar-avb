@@ -13,6 +13,7 @@
 
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/atdecc/atdecc_aem_children.hpp"
+#include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avb_entity/avb_entity_tone_controls.hpp"
 #include "statusbar/avtp/avtp_aaf.hpp"
@@ -187,6 +188,21 @@ TEST(audio_io_create, dual_blob_succeeds)
     EXPECT_TRUE(blob.size() > 0);
     auto result = AvbEntityAudioIO::create(make_config_with_blob(std::move(blob)));
     EXPECT_TRUE(result.has_value());
+}
+
+// A told interface address names the talker streams, whatever the system has under the interface's name.
+TEST(audio_io_create, talker_stream_ids_follow_the_told_interface_address)
+{
+    auto config = make_config_with_blob(load_file(entity_audio_bin_path()));
+    ieee::Eui48 const told = config.interface_mac.value_or(ieee::Eui48{});
+    auto const result = AvbEntityAudioIO::create(std::move(config));
+    EXPECT_TRUE(result.has_value());
+    if (!result) {
+        return;
+    }
+    auto const* stream = (*result)->components().acmp_talker.get_stream(0);
+    EXPECT_TRUE(stream != nullptr);
+    EXPECT_TRUE(stream != nullptr && stream->stream_id == stream_id_for(told, 0));
 }
 
 TEST(audio_io_create, empty_blob_fails)
@@ -544,7 +560,7 @@ TEST(audio_io_print, print_state_does_not_crash)
 TEST(audio_io_gate, default_suppresses_all_talkers_without_listener)
 {
     // Default config gates on listener readiness. Fresh entity has no MSRP
-    // Listener Ready and no ACMP connection on any stream, so every talker
+    // Listener Ready on any stream, so every talker
     // (AM824, AAF, CRF) must stay off the wire.
     auto blob = load_file(entity_audio_bin_path());
     auto config = make_config_with_blob(std::move(blob));
