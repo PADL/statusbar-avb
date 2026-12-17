@@ -35,10 +35,12 @@
 #include "statusbar/nanoavb/nanoavb_components.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/nanoavb/nanoavb_test_support.hpp"
+#include "statusbar/net/net_ethernet_port.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_test_port.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/srp/srp_msrp_test_support.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
@@ -136,11 +138,233 @@ auto adp_advertising(nanoavb::NanoAvbAdpAdvertiser const& adp) -> bool
 
 }  // namespace
 
+namespace {
+
+/// The controller the fixtures' AEM commands come from.
+ieee::Eui64 const TEST_CONTROLLER{0x02, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x01};
+
+struct MilanKit
+{
+    explicit MilanKit(
+        std::optional<bool> const milan,
+        uint64_t const entity_low,
+        bool const gate = true,
+        std::vector<uint8_t> model = make_blob(1, 1),
+        std::optional<uint16_t> const crf_clock_source = std::nullopt,
+        net::ClockFn clock = net::monotonic_ns,
+        bool const signal_presence = false)
+        : blob{milan == false ? nanoavb::with_classic_profile(model) : std::move(model)}
+        , storage{*atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{blob})}
+        , talkers{*talker_stream_specs(storage, 0)}
+        , listeners{*listener_stream_specs(storage, 0)}
+        , config{make_config(entity_low, gate, signal_presence, milan != false)}
+        , handler{storage, config.entity_id, ieee::Eui64{}, "1.0.0", "kit milan", std::nullopt, /*patch_avb_interface=*/false}
+        , kit{config,
               handler,
               talkers,
               listeners,
               48000,
               0,
+              crf_clock_source,
+              media_clock,
+              last_gptp_ns,
+              nullptr,
+              std::pmr::get_default_resource()}
+        , reactor{stop, std::move(clock), 0}
+    {
+        // A Milan entity's MSRP leaves at once on rLv! (Milan v1.3 Section 4.2.7.2.2), as atdecc.profile = "milan13".
+        kit.host().components().msrp_handler.set_instant_leave(milan != false);
+    }
+    MilanKit(MilanKit const&) = delete;
+    auto operator=(MilanKit const&) -> MilanKit& = delete;
+    MilanKit(MilanKit&&) = delete;
+    auto operator=(MilanKit&&) -> MilanKit& = delete;
+    ~MilanKit() { (void)kit.stop(sm::Clock::now()); }
+
+    /// The kit's configuration.
+    static auto make_config(uint64_t const entity_low, bool const gate, bool const signal_presence = false, bool const milan = true)
+        -> AvbEntityAudioIOConfig
+    {
+        AvbEntityAudioIOConfig c{};
+        c.signal_presence = signal_presence;
+        c.gate_talker_on_listener = gate;
+        c.interface_name = "kit-milan-test0";  // no such interface: no MAC, no sockets
+        c.entity_id = ieee::Eui64{}.from_uint64(0x020000fffe000000ULL | entity_low);
+        c.stream_address_mode = "static";
+        c.milan = milan;          // a Milan model (entity.milan): milan13, and GET_MILAN_INFO to answer
+        c.kit_data_plane = true;  // the kit's engines carry the audio: they re-time and route the identity
+        return c;
+    }
+
+    /// Start, capture what the ACMP talker and the AEM handler send, and bring
+    /// the control plane to Ready (link up, gPTP locked).
+    auto start_ready() -> bool
+    {
+        auto const now = sm::Clock::now();
+        if (!kit.start(reactor, now)) {
+            return false;
+        }
+        auto& c = kit.host().components();
+        c.acmp_talker.set_tx_response([this](atdecc::AcmpCommandResponse const& r) {
+            acmp.push_back(r);
+            return true;
+        });
+        if (c.milan_acmp_talker != nullptr) {
+            c.milan_acmp_talker->set_tx_response([this](atdecc::AcmpCommandResponse const& r) {
+                acmp.push_back(r);
+                return true;
+            });
+        }
+        c.aem_handler.set_send_response([this](ieee::Eui48 const&, std::span<uint8_t const> bytes) {
+            aem.emplace_back(bytes.begin(), bytes.end());
+            return true;
+        });
+        kit.on_link_up(now);
+        kit.on_gptp_announce(now, true);
+        return kit.host().is_ready();
+    }
+
+    [[nodiscard]] auto sid(uint16_t const idx) const -> tsn::StreamId
+    {
+        tsn::StreamId s{};
+        (void)tsn::load_unchecked(kit.host().components().talker_stream(idx)->stream_id.span(), &s);
+        return s;
+    }
+
+    [[nodiscard]] auto advertising(uint16_t const idx) const -> bool
+    {
+        auto const* t = kit.host().components().msrp_handler.get_talker_stream(sid(idx));
+        using State = nanoavb::TalkerReservationState;
+        return t != nullptr && t->state != State::Idle && t->state != State::Waiting;  // Waiting declares nothing
+    }
+
+    auto acmp_command(uint8_t const type, uint16_t const idx) -> atdecc::AcmpCommandResponse const&
+    {
+        atdecc::AcmpCommandResponse cmd{};
+        cmd.init_command(type);
+        cmd.talker_entity_id = config.entity_id;
+        cmd.talker_unique_id = idx;
+        cmd.listener_entity_id = ieee::Eui64{}.from_uint64(0x0200001111110001ULL);
+        auto& c = kit.host().components();
+        if (c.milan_acmp_talker != nullptr) {
+            (void)c.milan_acmp_talker->receive_command(cmd, sm::Clock::now());
+        } else {
+            (void)c.acmp_talker.receive_command(cmd, sm::Clock::now());
+        }
+        return acmp.back();
+    }
+
+    struct AemResult
+    {
+        uint8_t status{0};
+        std::vector<uint8_t> body;
+    };
+    auto aem_command(uint16_t const command, std::span<uint8_t const> body) -> AemResult
+    {
+        nanoavb::AemDu header{};
+        header.init_command(command, static_cast<uint16_t>(nanoavb::AemDu::AEM_DATA_LENGTH + body.size()));
+        header.controller_entity_id = TEST_CONTROLLER;  // a real one: zero is nobody's (Milan v1.3 5.4.5.3)
+        std::array<uint8_t, nanoavb::MAX_AEM_RESPONSE_SIZE> out{};
+        auto const r = kit.host().components().aem_handler.handle_command(header, body, out);
+        return {.status = r.status, .body = std::vector<uint8_t>(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(r.size))};
+    }
+    auto stream_info(uint16_t const idx) -> AemResult
+    {
+        std::array<uint8_t, 4> body{0x00, 0x06, 0x00, static_cast<uint8_t>(idx)};
+        return aem_command(atdecc::AEM_COMMAND_GET_STREAM_INFO, body);
+    }
+
+    /// A bridge port declaring a Listener @p decl for talker stream @p idx,
+    /// its MSRPDUs fed to the entity until registered.
+    void bridge_listener(uint16_t const idx, srp::msrp::ListenerDeclaration const decl)
+    {
+        if (!bridge_started) {
+            bridge_now = sm::Clock::now();
+            bridge.set_send_pdu([this](std::span<uint8_t const> p) {
+                bridge_out.emplace_back(p.begin(), p.end());
+                return true;
+            });
+            bridge.start(bridge_now);
+            bridge_started = true;
+        }
+        (void)bridge.declare_listener(sid(idx), decl, bridge_now);
+        for (int i = 0; i < 4; ++i) {
+            bridge_now += std::chrono::milliseconds(250);
+            bridge.tick(bridge_now);
+            for (auto const& p : bridge_out) {
+                kit.host().components().msrp_handler.receive_packet(p, bridge_now);
+            }
+            bridge_out.clear();
+        }
+    }
+
+    /// The bridge port withdraws its Listener for talker stream @p idx.
+    void bridge_withdraw(uint16_t const idx)
+    {
+        bridge.withdraw_listener(sid(idx), bridge_now);
+        for (int i = 0; i < 4; ++i) {
+            bridge_now += std::chrono::milliseconds(250);
+            bridge.tick(bridge_now);
+            for (auto const& p : bridge_out) {
+                kit.host().components().msrp_handler.receive_packet(p, bridge_now);
+            }
+            bridge_out.clear();
+        }
+    }
+
+    static auto steady_ns() -> int64_t
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    /// The gate's clock (CLOCK_MONOTONIC_RAW), as the reactor reads it once per event.
+    static auto raw_now() -> AvbEntityKit::RawTimePoint { return net::rx_clock_now(); }
+
+    std::vector<uint8_t> blob;
+    atdecc::aem::DescriptorStorage storage;
+    StreamSpecs talkers;
+    StreamSpecs listeners;
+    AvbEntityAudioIOConfig config;
+    EntityIdentityDescriptorHandler handler;
+    ptpclient::MediaClockGenerator media_clock{};
+    std::atomic<int64_t> last_gptp_ns{0};
+    AvbEntityKit kit;
+    itc::StopToken stop{};
+    net::MessageReactor reactor;
+    std::vector<atdecc::AcmpCommandResponse> acmp;
+    std::vector<std::vector<uint8_t>> aem;
+    srp::msrp::MsrpParticipant bridge{srp::msrp::MsrpConfig{}, 0xb1d9e};
+    std::vector<std::vector<uint8_t>> bridge_out;
+    sm::TimePoint bridge_now{};  ///< the bridge's clock, monotonic across declarations
+    bool bridge_started{false};
+};
+
+auto load_info(std::vector<uint8_t> const& body)
+    -> std::pair<atdecc::aem::AemStreamInfoPayload, atdecc::aem::AemStreamInfoIpExtension>
+{
+    atdecc::aem::AemStreamInfoPayload info{};
+    atdecc::aem::AemStreamInfoIpExtension ip{};
+    span_load(info, std::span<uint8_t const>{body}.first(atdecc::aem::AemStreamInfoPayload::LENGTH));
+    if (body.size() == atdecc::aem::AEM_STREAM_INFO_2021_LENGTH) {
+        span_load(ip, std::span<uint8_t const>{body}.subspan(atdecc::aem::AemStreamInfoPayload::LENGTH));
+    }
+    return {info, ip};
+}
+
+/// A SET_MAX_TRANSIT_TIME of @p ns for STREAM_OUTPUT @p index (Milan v1.3 Section 5.4.2.30).
+auto max_transit_body(uint16_t const index, uint64_t const ns)
+    -> std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH>
+{
+    atdecc::aem::AemSetMaxTransitTimePayload transit{};
+    transit.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
+    transit.descriptor_index = index;
+    transit.max_transit_time = ns;
+    std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH> body{};
+    span_store(body, transit);
+    return body;
+}
+
+}  // namespace
+
 TEST(avb_entity_kit_bounds, every_stream_of_a_full_model_opens)
 {
     constexpr auto audio = static_cast<uint16_t>(MAX_ENTITY_AUDIO_STREAMS);
@@ -1362,10 +1586,230 @@ TEST(avb_entity_kit_rate, a_held_mapping_is_re_timed_with_its_stream)
 
 using kit_domain::HeldMaapPort;
 
+// The Milan talker through the kit on a nonexistent interface (sends fail
+// quietly): declarations follow probes (Milan v1.2 Section 4.3.3.1), and the
+// presentation offset goes through the entity's hook where it has one, never while streaming.
+
+TEST(avb_entity_kit_milan_talker, presentation_offset_through_the_entity)
+{
+    MilanKit m{std::nullopt, 0x13};
+    EXPECT_TRUE(m.start_ready());
+    auto const body = max_transit_body(1, 2'500'000);
+
+    // An entity with no hook: the kit's own talker shifts the stream by the difference (Milan v1.3 5.4.2.30).
+    EXPECT_EQ(
+        m.aem_command(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, max_transit_body(1, 2'250'000)).status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'250'000U);
+    EXPECT_EQ(m.kit.talker().presentation_shift(1), 250'000);
+
+    // With the hook: applied, then stored, reported and readable.
+    std::vector<std::pair<uint16_t, uint32_t>> applied;
+    m.kit.set_on_presentation_offset_changed([&applied](uint16_t const idx, uint32_t const ns) -> uint8_t {
+        applied.emplace_back(idx, ns);
+        return atdecc::AEM_STATUS_SUCCESS;
+    });
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, body).status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE((applied.size() == 1 && applied.front() == std::pair<uint16_t, uint32_t>(1, 2'500'000)));
+    EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
+    EXPECT_EQ(m.kit.presentation_offset_ns(0), 2'000'000U);
+    std::array<uint8_t, 4> get{0x00, 0x06, 0x00, 0x01};
+    auto const transit = m.aem_command(atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME, get);
+    EXPECT_EQ(transit.status, atdecc::AEM_STATUS_SUCCESS);
+    atdecc::aem::AemGetMaxTransitTimeResponsePayload resp{};
+    span_load(resp, std::span<uint8_t const>{transit.body}.first(atdecc::aem::AemGetMaxTransitTimeResponsePayload::LENGTH));
+    EXPECT_EQ(resp.max_transit_time.get(), uint64_t{2'500'000});
+
+    // The entity may veto; the offset stays.
+    m.kit.set_on_presentation_offset_changed([](uint16_t, uint32_t) -> uint8_t { return atdecc::AEM_STATUS_BAD_ARGUMENTS; });
+    atdecc::aem::AemSetMaxTransitTimePayload transit_set{};
+    transit_set.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
+    transit_set.descriptor_index = uint16_t{1};
+    transit_set.max_transit_time = uint64_t{1'000'000};
+    std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH> transit_body{};
+    span_store(transit_body, transit_set);
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, transit_body).status, atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
+
+    // Milan stream outputs cannot be stopped.
+    std::array<uint8_t, 4> output{0x00, 0x06, 0x00, 0x00};
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_STOP_STREAMING, output).status, atdecc::AEM_STATUS_NOT_SUPPORTED);
+    EXPECT_FALSE(m.kit.talker().stream_stopped(0));
+}
+
+    EXPECT_TRUE(m.start_ready());
+// With the transmit gate disabled (bench debugging: every stream transmits)
+// the presentation offset is still settable while no Listener is registered:
+// "streaming" is Milan's (declaring and a Listener Ready registered).
+// Milan v1.3 5.4.2.30: a streaming output refuses SET_MAX_TRANSIT_TIME, the gate disabled or not.
+TEST(avb_entity_kit_milan_talker, offset_refused_while_streaming_with_the_gate_disabled)
+{
+    MilanKit m{std::nullopt, 0x18, /*gate=*/false};
+    EXPECT_TRUE(m.start_ready());
+    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
+    EXPECT_TRUE(m.advertising(0));
+    m.kit.set_on_presentation_offset_changed([](uint16_t, uint32_t) -> uint8_t { return atdecc::AEM_STATUS_SUCCESS; });
+    atdecc::aem::AemSetMaxTransitTimePayload set{};
+    set.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
+    set.descriptor_index = uint16_t{0};
+    set.max_transit_time = uint64_t{3'000'000};
+    std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH> body{};
+    span_store(body, set);
+    auto const before = m.kit.presentation_offset_ns(0);
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, body).status, atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_EQ(m.kit.presentation_offset_ns(0), before);
+}
+
+namespace {
+
+/// A Milan kit's talker stream 0, probed and registered by a bridge's Listener Ready, run past
+/// the 15 s probe window on the MRP clock so only the Listener keeps it declared.
+struct ListenerDepartureRig
+{
+    static constexpr auto STEP = std::chrono::milliseconds{100};
+
+    explicit ListenerDepartureRig(uint64_t const entity_low)
+        : m{std::nullopt, entity_low}
+    {
+        ok = m.start_ready();
+        (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
+        m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
+        run(std::chrono::seconds{16}, /*bridge=*/true);
+    }
+
+    /// One STEP of the MRP clock: the bridge's MSRPDUs delivered (when @p bridge), the entity ticked.
+    void step(bool const bridge)
+    {
+        m.bridge_now += STEP;
+        if (bridge) {
+            m.bridge.tick(m.bridge_now);
+            deliver();
+        }
+        m.kit.host().components().msrp_handler.tick(m.bridge_now);
+    }
+    void run(std::chrono::milliseconds const span, bool const bridge)
+    {
+        for (auto left = span; left > std::chrono::milliseconds{0}; left -= STEP) {
+            step(bridge);
+        }
+    }
+    void deliver()
+    {
+        for (auto const& p : std::exchange(m.bridge_out, {})) {
+            m.kit.host().components().msrp_handler.receive_packet(p, m.bridge_now);
+        }
+    }
+    void leave_all() { m.kit.host().components().msrp_handler.receive_packet(srp::msrp::listener_leave_all_pdu(), m.bridge_now); }
+
+    /// Stream 0 is declared and its gate open, on the gate's clock now.
+    [[nodiscard]] auto streaming() -> bool
+    {
+        return m.advertising(0) && !m.kit.admitted_talker_streams(MilanKit::raw_now()).empty();
+    }
+    /// Steps (the bridge silent) until stream 0 is neither declared nor admitted; returns the time elapsed.
+    auto time_to_withdrawal(std::chrono::milliseconds const limit) -> std::chrono::milliseconds
+    {
+        auto elapsed = std::chrono::milliseconds{0};
+        for (; elapsed < limit && (m.advertising(0) || !m.kit.admitted_talker_streams(MilanKit::raw_now()).empty());
+             elapsed += STEP) {
+            step(false);
+        }
+        return elapsed;
+    }
+    /// SET_MAX_TRANSIT_TIME on stream 0: STREAM_IS_RUNNING while it streams (Milan v1.3 Section 5.4.2.30).
+    auto set_offset(uint64_t const offset_ns) -> uint8_t
+    {
+        atdecc::aem::AemSetMaxTransitTimePayload set{};
+        set.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
+        set.descriptor_index = uint16_t{0};
+        set.max_transit_time = offset_ns;
+        std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH> body{};
+        span_store(body, set);
+        return m.aem_command(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, body).status;
+    }
+
+    MilanKit m;
+    bool ok{false};
+};
+
+}  // namespace
+
+// Milan v1.3 Sections 4.2.7.2.2 and 5.5.2.5: the last Listener's Lv withdraws the Talker
+// Advertise and stops the stream at once, and its settings are no longer STREAM_IS_RUNNING.
+TEST(avb_entity_kit_milan_talker, the_last_listeners_leave_withdraws_at_once)
+{
+    ListenerDepartureRig rig{0x19};
+    EXPECT_TRUE(rig.ok);
+    rig.m.kit.set_on_presentation_offset_changed([](uint16_t, uint32_t) -> uint8_t { return atdecc::AEM_STATUS_SUCCESS; });
+    EXPECT_TRUE(rig.streaming());
+    EXPECT_EQ(rig.set_offset(3'000'000), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+
+    rig.m.bridge.withdraw_listener(rig.m.sid(0), rig.m.bridge_now);
+    for (int i = 0; i < 5; ++i) {
+        rig.step(true);  // the bridge's Lv goes on its JoinTime
+    }
+    EXPECT_FALSE(rig.m.advertising(0));
+    EXPECT_TRUE(rig.m.kit.admitted_talker_streams(MilanKit::raw_now()).empty());
+    EXPECT_FALSE(rig.m.kit.admission_deadline().has_value());
+    EXPECT_EQ(rig.set_offset(3'000'000), atdecc::AEM_STATUS_SUCCESS);
+}
+
+// A Listener gone without an Lv is retired by the next LeaveAll after LeaveTime (5 s, Milan v1.3
+// Table 4.3): the stream is withdrawn then, within 6 s of the LeaveAll, and not before.
+TEST(avb_entity_kit_milan_talker, a_listener_lost_through_a_leave_all_withdraws_after_leave_time)
+{
+    ListenerDepartureRig rig{0x1C};
+    EXPECT_TRUE(rig.ok);
+    EXPECT_TRUE(rig.streaming());
+    rig.leave_all();
+    auto const elapsed = rig.time_to_withdrawal(std::chrono::seconds{10});
+    EXPECT_TRUE(elapsed >= nanoavb::MILAN_MRP_TIMERS.leave_time);
+    EXPECT_TRUE(elapsed <= nanoavb::MILAN_MRP_TIMERS.leave_time + ListenerDepartureRig::STEP);
+    EXPECT_FALSE(rig.m.advertising(0));
+    EXPECT_FALSE(rig.m.kit.admission_deadline().has_value());
+}
+
+// A Listener left in LV by a LeaveAll it was not re-declared in, then withdrawn with an Lv, goes
+// LV to MT (IEEE 802.1Q-2022 Clause 10.7.5, Milan v1.3 Section 4.2.7.2.2): the stream stops at once.
+TEST(avb_entity_kit_milan_talker, a_listeners_leave_after_a_leave_all_withdraws_at_once)
+{
+    ListenerDepartureRig rig{0x1E};
+    EXPECT_TRUE(rig.ok);
+    rig.leave_all();
+    EXPECT_TRUE(rig.streaming());
+    rig.m.bridge.withdraw_listener(rig.m.sid(0), rig.m.bridge_now);
+    for (int i = 0; i < 5; ++i) {
+        rig.step(true);  // the bridge's Lv goes on its JoinTime, well within LeaveTime
+    }
+    EXPECT_FALSE(rig.m.advertising(0));
+    EXPECT_TRUE(rig.m.kit.admitted_talker_streams(MilanKit::raw_now()).empty());
+}
+
+// A Listener re-declaring within LeaveTime of a LeaveAll (3 s late here) keeps the stream
+// declared and streaming throughout.
+TEST(avb_entity_kit_milan_talker, a_listener_redeclaring_after_a_leave_all_keeps_streaming)
+{
+    ListenerDepartureRig rig{0x1D};
+    EXPECT_TRUE(rig.ok);
+    rig.leave_all();
+    rig.m.bridge.receive_pdu(srp::msrp::listener_leave_all_pdu(), rig.m.bridge_now);  // its re-declaration held back
+    bool held = true;
+    for (int i = 0; i < 30; ++i) {
+        rig.step(false);
+        held = held && rig.streaming();
+    }
+    rig.deliver();
+    for (int i = 0; i < 100; ++i) {
+        rig.step(true);
+        held = held && rig.streaming();
+    }
+    EXPECT_TRUE(held);
+}
+
         std::vector<uint8_t> model = make_blob(1, 1),
         bool const gate = true)
         : MilanKit{milan, entity_low, gate, std::move(model)}
         atdecc::aem::DescriptorStream stream{};
+        EXPECT_TRUE(m.start_ready());
 namespace {
 
 /// LOCK_ENTITY (@p unlock: UNLOCK) of @p m from another controller, through the AEM handler.
@@ -1418,7 +1862,53 @@ TEST(avb_entity_kit_lock, every_local_aem_path_is_refused_while_locked)
 }
 
     m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
+    std::vector<std::pair<uint16_t, uint32_t>> applied;
+    auto const hook = [&applied](uint16_t const idx, uint32_t const ns) -> uint8_t {
+        applied.emplace_back(idx, ns);
+        return atdecc::AEM_STATUS_SUCCESS;
+    };
+    {
+        PersistentKit m{path};
+        m.kit.set_on_presentation_offset_changed(hook);
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_EQ(
+            m.aem_packet(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, max_transit_body(1, 2'500'000)), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(m.kit.presentation_offset_ns(1), 2'500'000U);
         bool const am824 = false,
+// A re-declaration is per stream: SET_STREAM_FORMAT on one of two declared outputs re-advertises
+// that one with its new TSpec at the next reactor pass (the hook is told no time), not the table.
+TEST(avb_entity_kit_formats, a_format_change_re_advertises_one_output)
+{
+    size_t sent = 0;  // before the kit, whose stop at destruction still sends
+    RateKit m{"", 0x1C};
+    EXPECT_TRUE(m.start_ready());
+    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 0);
+    (void)m.acmp_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 1);
+    EXPECT_TRUE(m.advertising(0) && m.advertising(1));
+    auto& msrp = m.kit.host().components().msrp_handler;
+    msrp.set_send_packet([&sent](std::span<uint8_t const> const p) {
+        sent += p.size();
+        return true;
+    });
+    auto now = sm::Clock::now();
+    auto const drain = [&] {  // a reactor pass, then the join timers of what it declared
+        m.kit.end_cycle(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
+        for (int i = 0; i < 4; ++i) {
+            now += std::chrono::milliseconds{250};
+            msrp.tick(now);
+        }
+    };
+    drain();
+    sent = 0;
+    EXPECT_EQ(sent, size_t{0});  // asked for, run at the next pass
+    EXPECT_EQ(frame_size(0), before0);
+    drain();
+    EXPECT_TRUE(sent > 0);
+    EXPECT_TRUE(m.advertising(0) && m.advertising(1));
+    EXPECT_EQ(m.kit.talker_specs()[0].format_word, base_format(48000, 8));
+    m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
+    EXPECT_TRUE(m.kit.output_streaming(0, MilanKit::raw_now()));
+    EXPECT_TRUE(m.start_ready());
     w.add(0, DESCRIPTOR_ENTITY, 0, make_const_span(entity));
     atdecc::aem::DescriptorConfiguration config{};
     w.add(0, DESCRIPTOR_CONFIGURATION, 0, make_const_span(config));
@@ -1431,6 +1921,7 @@ TEST(avb_entity_kit_lock, every_local_aem_path_is_refused_while_locked)
     return w.write();
 }
 
+    EXPECT_TRUE(m.start_ready());
     EXPECT_EQ(m.kit.link_mbps(), 1000U);
     auto const output = [&m](uint64_t const word) {
         return m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, word));
@@ -1439,6 +1930,7 @@ TEST(avb_entity_kit_lock, every_local_aem_path_is_refused_while_locked)
     // At 28 Mbit/s (21000 kbit/s) the INT32 output fits alone, not beside the CRF.
     m.kit.set_link_mbps(28);
     EXPECT_EQ(output(base_format(48000, 8)), atdecc::AEM_STATUS_NO_RESOURCES);
+    EXPECT_TRUE(m.start_ready());
     auto const output = [&m](uint64_t const word) {
         return m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, word));
     };
@@ -1453,6 +1945,37 @@ TEST(avb_entity_kit_lock, every_local_aem_path_is_refused_while_locked)
     EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), base_format(48000, 8));
 }
 
+// A stream's new format is told as a change of its frames once the entity's hook accepted it, after the kit's stream
+// path has the new shape; a format the hook refuses, and the format in force, tell nothing.
+TEST(avb_entity_kit_offload, an_accepted_format_is_told_as_a_change_of_the_frames)
+{
+    std::vector<uint16_t> told;  // outlives the kit
+    MilanKit p{std::nullopt, 0x67, true, make_multirate_blob(false, false, false, true)};
+    uint8_t answer = atdecc::AEM_STATUS_SUCCESS;
+    p.kit.set_on_stream_format_changed([&answer](uint16_t, uint16_t, StreamFormatFields const&) { return answer; });
+    EXPECT_TRUE(p.start_ready());
+    p.kit.talker().set_on_frames_changed([&told, &p](uint16_t const idx) {
+        told.push_back(idx);
+        told.push_back(p.kit.talker().slot_for(idx)->spec.format.channels);  // the frames are the new format's
+    });
+    auto const set = [&p](uint16_t const channels) {
+        return p
+            .aem_command(
+                atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, channels)))
+            .status;
+    };
+    answer = atdecc::AEM_STATUS_NOT_SUPPORTED;
+    EXPECT_EQ(set(2), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    EXPECT_TRUE(told.empty());
+    answer = atdecc::AEM_STATUS_SUCCESS;
+    EXPECT_EQ(set(2), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(told == (std::vector<uint16_t>{0, 2}));
+    EXPECT_EQ(set(2), atdecc::AEM_STATUS_SUCCESS);  // the format in force
+    EXPECT_EQ(told.size(), size_t{2});
+    p.kit.talker().set_on_frames_changed({});
+}
+
+    EXPECT_TRUE(m.start_ready());
 // Milan v1.3 Table 4.4: a v1.3 entity declares the AVTPDU as MaxFrameSize, the shaper the drift byte
 TEST(avb_entity_kit_formats, milan_v1_3_tspec)
 {
@@ -1467,6 +1990,44 @@ TEST(avb_entity_kit_formats, milan_v1_3_tspec)
 // What an offload data plane received of an input reaches GET_COUNTERS as the kit's own reception does: Milan
 // v1.2 Table 5.16's interval counters, MEDIA_LOCKED from its check of the lock.
 
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(m.start_ready());
+        m.kit.tell_cycle_time(0, TU_RAW);
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
+    m.kit.end_cycle(0);  // the first look (Milan v1.3 Table 5.20: changes are told at a cycle's end)
+            return atdecc::AEM_STATUS_SUCCESS;
+        });
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(std::ranges::equal(held_input(m.kit), m.kit.default_input_mappings(0)));
+        EXPECT_EQ(held_input(m.kit).size(), size_t{2});  // the 2-channel identity
+        EXPECT_TRUE(m.start_ready());
+    m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(m.start_ready());
+        EXPECT_EQ(output_to(m, INT24_8CH_96K), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(held_output(m.kit).empty());
+        EXPECT_EQ(map_command(m, false, {mapping(0, 0)}), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(output_to(m, INT24_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(held_output(m.kit).size(), size_t{8});
+    }
+    {
+        RateKit m{path, 0x7a, false, true};
+        EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
+        EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
+    m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
+    EXPECT_TRUE(m.kit.output_streaming(0, MilanKit::raw_now()));
+    EXPECT_TRUE(m.start_ready());
 // Milan v1.3 Sections 5.4.4.2 and 5.4.4.4: SET_SYSTEM_UNIQUE_ID and SET_MEDIA_CLOCK_REFERENCE_INFO are
 // non-volatile: a rebuilt kit answers what the last run was given.
 TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
@@ -1475,6 +2036,9 @@ TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
     auto const path = kit_state_path(dir, 0x84);
     {
         PersistentKit m{path, 0x84, std::nullopt, make_clock_domains_blob()};
+        EXPECT_TRUE(m.start_ready());
+        atdecc::MvuSystemUniqueIdPayload id{};
+        id.system_unique_id = uint64_t{4242};
         auto const kept =
             load_milan_settings((std::filesystem::path{path}.parent_path() / entity_state_file::MILAN_SETTINGS).string());
         EXPECT_TRUE(kept.has_value() && kept->domains.size() == 1 && kept->system.has_value());
@@ -1487,6 +2051,12 @@ TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
         auto const info = aem.media_clock_reference_info(0);
         EXPECT_EQ(info.user_mcr_prio, uint8_t{210});
         EXPECT_TRUE(info.media_clock_domain_name.value == atdecc::aem::AtdeccString{"Stage"}.value);
+        return atdecc::AEM_STATUS_SUCCESS;
+        return atdecc::AEM_STATUS_SUCCESS;
+    });
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_TRUE(m.start_ready());
 #if defined(__linux__)
 namespace {
 

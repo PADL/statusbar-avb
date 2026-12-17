@@ -14,16 +14,69 @@
 
 namespace statusbar::avb_entity {
 
+namespace {
+
+/// The kit's lookup: the first talker stream of the ACMP talker declaring @p stream_id.
+[[nodiscard]] auto acmp_talker_index(nanoavb::NanoAvbComponents const& components, nanoavb::StreamId const& stream_id) noexcept
+    -> std::optional<uint16_t>
+{
+    for (uint16_t idx = 0; idx < static_cast<uint16_t>(TalkerGate::STREAM_COUNT); ++idx) {
+        auto const s = components.talker_stream(idx);
+        if (s.has_value() && s->stream_id.to_uint64() == stream_id.to_uint64()) {
+            return idx;
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+TalkerGate::TalkerGate(bool const gate_enabled, StreamIndexFn stream_index) noexcept
+    : gate_enabled_{gate_enabled}
+    , stream_index_{std::move(stream_index)}
+{
+    // Stream Started defaults true: a stream is admitted once ACMP-connected +
+    // Listener Ready unless explicitly stopped via note_stream_started().
+    for (auto& started : stream_started_) {
+        started.store(true, std::memory_order_relaxed);
+    }
+}
+
+TalkerGate::TalkerGate(bool const gate_enabled, nanoavb::NanoAvbComponents const& components) noexcept
+    : TalkerGate{gate_enabled, [&components](nanoavb::StreamId const& sid) { return acmp_talker_index(components, sid); }}
+{}
+
 void TalkerGate::note_listener_ready(nanoavb::StreamId const& stream_id, bool const ready, RawTimePoint const now)
 {
     // Per-stream transmit gate: record whether this talker stream now has a
     // listener that permits transmit (MSRP Listener Ready), and when that was
-    uint64_t const sid_u64 = stream_id.to_uint64();
+    // last known. Matched to the stream index by the stream_id MSRP advertises.
+    auto const found = stream_index_ ? stream_index_(stream_id) : std::nullopt;
+    if (!found || *found >= listener_ready_.size()) {
+        return;
+    }
+    bool const was = stamp(*found, ready, now);
+    if (was != ready && logger_) {
+        logger_->status(
+            "srp: talker stream {} MSRP listener-ready -> {} ({} gate)",
+            *found,
+            ready,
+            needs_acmp_connection_ ? logging::lit("ACMP-AND-MSRP") : logging::lit("MSRP"));
+    }
+}
+
 void TalkerGate::notify_talker_withdrawn() noexcept
 {
     for (uint16_t idx = 0; idx < static_cast<uint16_t>(listener_ready_.size()); ++idx) {
-            if (was != ready && logger_) {
-        }
+        notify_talker_withdrawn(idx);
+    }
+}
+
+void TalkerGate::notify_talker_withdrawn(uint16_t const idx) noexcept
+{
+    if (idx < listener_ready_.size()) {
+        ready_raw_ns_[idx].store(0, std::memory_order_relaxed);  // forgotten before the flag drops
+        listener_ready_[idx].store(false, std::memory_order_release);
     }
 }
 
@@ -81,6 +134,11 @@ auto TalkerGate::admitted(uint16_t const idx, RawTimePoint const now) const noex
         return false;
     }
     return listener_ready_within_grace(idx, now);
+}
+
+auto TalkerGate::listener_admitted(uint16_t const idx, RawTimePoint const now) const noexcept -> bool
+{
+    return idx < listener_ready_.size() && listener_ready_within_grace(idx, now);
 }
 
 auto TalkerGate::grace_ends(uint16_t const idx) const noexcept -> std::optional<RawTimePoint>
