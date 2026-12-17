@@ -12,8 +12,10 @@
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_blob_writer.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_entity_handler.hpp"
+#include "statusbar/nanoavb/nanoavb_aem_entity_model.hpp"
 #include "statusbar/test/test.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -29,6 +31,8 @@ constexpr ieee::Eui48 MAC{0x00, 0x1C, 0xAB, 0x00, 0x12, 0x34};
 constexpr ieee::Eui64 MAC_CLOCK{0x00, 0x1C, 0xAB, 0xFF, 0xFE, 0x00, 0x12, 0x34};
 constexpr ieee::Eui64 NAMED_CLOCK{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0x07};
 constexpr ieee::Eui64 ENTITY{0x00, 0x1C, 0xAB, 0xFF, 0xFE, 0x00, 0x12, 0x34};
+constexpr ieee::Eui64 PTP_CLOCK{0x50, 0x7C, 0x6F, 0xFF, 0xFE, 0x69, 0xC4, 0xBA};    // a PTP Instance's, another NIC's MAC
+constexpr ieee::Eui64 MOVED_CLOCK{0x50, 0x7C, 0x6F, 0xFF, 0xFE, 0x69, 0xC4, 0xBC};  // the instance after a restart
 
 /// A model of one AVB_INTERFACE and two PTP_INSTANCEs, both
 /// GRANDMASTER_CAPABLE: instance 0 names no clock identity, as a model
@@ -75,6 +79,26 @@ struct ReadModel
         DescriptorAvbInterface desc{};
         EXPECT_TRUE(handler.on_get_avb_interface(id, desc));
         return desc;
+    }
+
+    /// READ_DESCRIPTOR of AVB_INTERFACE 0 as the wire carries it (IEEE 1722.1-2021 Clause 7.4.5.2).
+    [[nodiscard]] auto read_interface() -> DescriptorAvbInterface
+    {
+        nanoavb::AemEntityModel const model{handler};
+        std::array<uint8_t, 512> wire{};
+        auto const n = model.get_descriptor_for_wire(
+            {.configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_AVB_INTERFACE, .descriptor_index = 0}, wire);
+        DescriptorAvbInterface desc{};
+        EXPECT_TRUE(n >= DescriptorAvbInterface::MINIMUM_LENGTH);
+        span_load(desc, std::span<uint8_t const>{wire});
+        return desc;
+    }
+
+    /// What the host pushes when the PTP Instance names @p clock (AvbEntityHost::apply_interface_runtime).
+    void push_clock(ieee::Eui64 const& clock)
+    {
+        handler.set_avb_interface_runtime(
+            0, nanoavb::AvbInterfaceRuntime{.identity_valid = true, .mac_address = MAC, .clock_identity = clock, .port_number = 1});
     }
 
     [[nodiscard]] auto interface_clock() -> ieee::Eui64
@@ -202,6 +226,38 @@ TEST(avb_entity_descriptor_helpers, a_ptp_instance_the_model_lacks_is_not_read)
 {
     ReadModel model{MAC, true};
     EXPECT_FALSE(model.instance(2).has_value());
+}
+
+// IEEE 1722.1-2021 Clause 7.2.8: AVB_INTERFACE's clock_identity is the primary PTP Instance's. One instance over two
+// NICs is named from its first NIC's MAC, not this one's: the clock the host pushes is read back over the stored model
+// in place of this NIC's MAC-derived one, and a later one too; the PTP_INSTANCE follows it (Milan v1.3 7.5.4, 7.5.5).
+TEST(avb_entity_descriptor_helpers, read_descriptor_reports_the_ptp_instances_clock_the_host_pushed)
+{
+    ReadModel model{MAC, true};
+    EXPECT_EQ(model.read_interface().clock_identity, MAC_CLOCK);  // nothing pushed: this NIC's
+    model.push_clock(PTP_CLOCK);
+    auto const read = model.read_interface();
+    EXPECT_EQ(read.clock_identity, PTP_CLOCK);
+    EXPECT_EQ(read.mac_address, MAC);
+    EXPECT_EQ(model.instance(0).value_or(DescriptorPtpInstance{}).clock_identity, PTP_CLOCK);
+    EXPECT_EQ(model.instance(1).value_or(DescriptorPtpInstance{}).clock_identity, NAMED_CLOCK);
+    model.push_clock(MOVED_CLOCK);
+    EXPECT_EQ(model.read_interface().clock_identity, MOVED_CLOCK);
+    EXPECT_EQ(model.instance(0).value_or(DescriptorPtpInstance{}).clock_identity, MOVED_CLOCK);
+}
+
+// gPTP params the host pushed (a mirrored device's) are read as pushed; without them, a slave-only end station's.
+TEST(avb_entity_descriptor_helpers, pushed_gptp_params_stand_over_the_slave_only_defaults)
+{
+    ReadModel model{MAC, true};
+    model.push_clock(PTP_CLOCK);
+    EXPECT_EQ(static_cast<uint8_t>(model.read_interface().priority1), uint8_t{248});
+    model.handler.set_avb_interface_runtime(
+        0, nanoavb::AvbInterfaceRuntime{.gptp_valid = true, .priority1 = 128, .clock_class = 6});
+    auto const read = model.read_interface();
+    EXPECT_EQ(static_cast<uint8_t>(read.priority1), uint8_t{128});
+    EXPECT_EQ(static_cast<uint8_t>(read.clock_class), uint8_t{6});
+    EXPECT_EQ(read.clock_identity, MAC_CLOCK);  // no identity pushed with them: this NIC's
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_descriptor_helpers_test)
