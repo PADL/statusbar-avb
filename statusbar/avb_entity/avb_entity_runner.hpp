@@ -140,6 +140,9 @@ inline void add_identity_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOC
     });
 }
 
+/// The local ATDECC socket for controllers on this host.
+inline void add_local_atdecc_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
+{
     specs.add<std::string>(
         "atdecc.socket",
         "Serve local ATDECC controllers on an AF_UNIX datagram socket at this path (one AVTPDU per datagram, as "
@@ -162,6 +165,8 @@ inline void add_identity_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOC
             }
             entity.atdecc_socket_mode = static_cast<int>(mode);
         });
+}
+
 /// Where the host's own readings come from (avb_entity_host_sensors.hpp).
 inline void add_sensor_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
 {
@@ -237,6 +242,7 @@ inline void add_atdecc_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCon
         "Default empty: the model decides, milan13 when entity.milan is set, classic otherwise.",
         entity.atdecc_profile,
         [&entity](auto v) { entity.atdecc_profile = std::string{v}; });
+    add_local_atdecc_arg_specs(specs, entity);
 }
 
 /// Where the gPTP grandmaster the entity reports comes from.
@@ -317,6 +323,10 @@ inline void add_milan_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConf
                 entity.default_mcr_priorities = std::move(*parsed);
                 return;
             }
+            std::println(stderr, "warning: mcr.default_priority '{}' is not a list of 0-255; keeping 128", std::string_view{v});
+        });
+}
+
 /// The xdp backend's options beyond its queue: bind and attach modes, pin
 /// path and launch time.
 inline void add_xdp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
@@ -354,12 +364,13 @@ inline void add_xdp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig
 
 /// The VLAN, the stream packet backend and where the stream addresses come from.
 inline void add_network_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
-{
+{  // NOLINT(statusbar-block-statements) one argument table, read top to bottom
     specs.add<uint16_t>("vlan_id", "VLAN ID for AVB streams", entity.vlan_id, [&entity](auto v) { entity.vlan_id = v; });
     specs.add<std::string>(
         "net.backend",
-        "Stream packet I/O: rawnet (default; AF_PACKET, any platform), mmap (PACKET_MMAP rings, Linux) or xdp "
-        "(AF_XDP on one NIC queue, Linux). The ATDECC control plane keeps its own raw socket regardless.",
+        "Stream packet I/O: rawnet (default; AF_PACKET, any platform), mmap (PACKET_MMAP rings, Linux), xdp "
+        "(AF_XDP on one NIC queue, Linux) or auto (xdp, else rawnet). The ATDECC control plane keeps its own raw "
+        "socket regardless.",
         entity.net_backend,
         [&entity](auto v) { entity.net_backend = std::string{v}; });
     specs.add<uint32_t>("net.xdp_queue", "NIC queue for net.backend=xdp (default 0)", entity.net_xdp_queue, [&entity](auto v) {
@@ -459,6 +470,13 @@ inline void add_saved_state_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudio
         "5.3.8.3, written at every bind and unbind.",
         entity.listener_bindings_path,
         [&entity](auto v) { entity.listener_bindings_path = std::string{v}; });
+    specs.add<std::string>(
+        "stream.talker_advertises_file",
+        "The file the Talker Advertise each stream output last declared is kept in, so that a start with other "
+        "parameters under a StreamID holds that stream back two LeaveAll periods (IEEE 802.1Q-2022 35.2.2.8); empty = "
+        "the talker-advertises file of the entity's state directory (state.dir).",
+        entity.talker_advertises_file,
+        [&entity](auto v) { entity.talker_advertises_file = std::string{v}; });
     // The installed tools save under the directory the package creates; an entity built from a bare
     // configuration (a test, an embedding program) saves nothing it was not told to.
     if (entity.state_dir.empty()) {
@@ -468,8 +486,9 @@ inline void add_saved_state_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudio
         "state.dir",
         "Directory for saved power-on state. An entity keeps its own in <state.dir>/<entity ID as 16 hex digits>/, one "
         "file per kind: listener-bindings under either profile, maap-range under stream.address_mode=maap. A key "
-        "that names a file (listener.bindings, stream.maap_range_file) is used as given. Where the directory is not "
-        "there, or with an empty value, nothing is saved that no key names. The package creates the default.",
+        "that names a file (listener.bindings, stream.maap_range_file, stream.talker_advertises_file) is used as "
+        "given. Where the directory is not there, or with an empty value, nothing is saved that no key names. The "
+        "package creates the default.",
         entity.state_dir,
         [&entity](auto v) { entity.state_dir = std::string{v}; });
 }
