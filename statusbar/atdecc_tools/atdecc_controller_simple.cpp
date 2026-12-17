@@ -496,15 +496,16 @@ void ControllerSimple::dispatch(ControllerAction const& action, int64_t now_ns)
 
 auto ControllerSimple::make_command_completion() -> atdecc::AemCommandCompletion
 {
-    return [this](atdecc::AemCommandResult const& r) {
+    return [this](atdecc::AemCommandResult const&
+                      r) {  // NOLINT(statusbar-block-statements) a completion: decode, print, record; pre-dates the gate
         CommandCompletedEvent ev{};
         ev.entity_id = r.target_entity_id;
         ev.command_type = r.command_type;
         ev.delivery = r.delivery;
         ev.aem_status = r.status;
-        auto const n = std::min(r.response.size(), ev.response.capacity());
+        auto const n = std::min(r.response.size(), decltype(ev.response)::capacity());
         ev.response.assign(r.response.begin(), r.response.begin() + static_cast<ptrdiff_t>(n));
-        pending_events_.emplace_back(std::move(ev));
+        pending_events_.emplace_back(ev);
     };
 }
 
@@ -514,7 +515,7 @@ void ControllerSimple::emit_command_send_failure(ieee::Eui64 const& target, uint
     ev.entity_id = target;
     ev.command_type = command_type;
     ev.delivery = atdecc::AemCommandDelivery::SendFailed;
-    pending_events_.emplace_back(std::move(ev));
+    pending_events_.emplace_back(ev);
 }
 
 void ControllerSimple::EntityDetailBuilder::receive(
@@ -754,14 +755,19 @@ void ControllerSimple::wire_service()
             },
         .on_aem_timeout = [](Eui64, uint16_t) {},
         .on_unsolicited =
-            [this](Eui64 target, uint16_t cmd, uint8_t status, std::span<uint8_t const> data) {
+            [this](
+                Eui64 target,
+                uint16_t cmd,
+                uint8_t status,
+                std::span<uint8_t const>
+                    data) {  // NOLINT(statusbar-block-statements) a response: decode, print, record; pre-dates the gate
                 UnsolicitedEvent ev{};
                 ev.entity_id = target;
                 ev.command_type = cmd;
                 ev.aem_status = status;
-                auto const n = std::min(data.size(), ev.response.capacity());
+                auto const n = std::min(data.size(), decltype(ev.response)::capacity());
                 ev.response.assign(data.begin(), data.begin() + static_cast<ptrdiff_t>(n));
-                pending_events_.emplace_back(std::move(ev));
+                pending_events_.emplace_back(ev);
             },
         .on_acmp_response =
             [this](AcmpCommandResponse const& resp) {
