@@ -771,28 +771,6 @@ class AvbEntityKit
     /// and found by GET_MILAN_INFO, so an entity that runs it and answered neither could not be used.
     [[nodiscard]] auto milan_device() const noexcept -> bool;
     [[nodiscard]] auto listener_specs() const noexcept -> StreamSpecs const& { return listener_specs_; }
-
-    // --- Audio mappings (Milan v1.3 5.3.9.1, 5.3.10.1, 5.4.2.26 to 5.4.2.28) ---
-    /// The entity's own data plane for the dynamic mappings of its stream ports, in place of the
-    /// kit's (nanoavb::AudioMappingsChangedFn: all of a port's new mappings, an AEM status back).
-    /// The kit's own feeds stream port input p from stream input p, any channel of the stream to
-    /// any cluster channel of the port, and refuses a mapping of another stream as BAD_ARGUMENTS
-    /// and any mapping of a stream port output as NOT_SUPPORTED. With either, the mappings a
-    /// controller sets are saved, and the saved ones are in force again at the next start; an
-    /// entity with its own data plane reads them then with audio_mappings(). Before start().
-    /// An entity that instead gives components().aem_handler a store of its own has all of it
-    /// to itself: the kit seeds no mapping into it and saves none. It installs its own hook on
-    /// the handler too; with the kit's left there, the kit's listener still follows each change.
-    void set_on_audio_mappings_changed(nanoavb::AudioMappingsChangedFn fn) { on_audio_mappings_changed_ = std::move(fn); }
-    /// The dynamic mappings in force on stream port (@p port_type, @p port_index), in cluster
-    /// order: a view, good until they next change. Reactor thread.
-    [[nodiscard]] auto audio_mappings(uint16_t const port_type, uint16_t const port_index) const noexcept
-        -> std::span<nanoavb::DynamicAudioMapping const>
-    {
-        return audio_maps_.port(port_type, port_index);
-    }
-    /// The rate the kit's engines were built with; a SET_SAMPLING_RATE does not change it
-    /// (set_on_unit_rate_changed()), so any thread may read it.
     [[nodiscard]] auto sample_rate() const noexcept -> uint32_t { return sample_rate_; }
     /// The entity configuration the kit was built with (VLAN, stream PCP, ...).
     [[nodiscard]] auto config() const noexcept -> AvbEntityAudioIOConfig const& { return config_; }
@@ -835,8 +813,6 @@ class AvbEntityKit
     /// the ACMP talker log and listener connect/disconnect, the AEM GET_COUNTERS and GET_STREAM_INFO
     /// fills.
     void wire_stream_callbacks();
-    /// The MSRP third of wire_stream_callbacks(): advertise, withdraw, and the transmit gate's Listener Ready.
-    void wire_srp_callbacks();
     /// The constructor's first step: the host runs on each of config.further_interfaces too, and each
     /// stream's ACMP goes by the interface its spec names (route_streams_by_interface). A failure is
     /// kept for start() to report (check_avb_interfaces).
@@ -947,7 +923,7 @@ class AvbEntityKit
     void readvertise_talker(StreamSpec const& spec, TimePoint now);
     /// Before a probe declares talker @p idx: its parameters as they are now, unless it is declared.
     void refresh_waiting_talker(uint16_t idx, TimePoint now);
-    /// The ACMP third, for whichever ACMP the components run.
+    /// SET_STREAM_INFO / SET_MAX_TRANSIT_TIME's offset @p offset_ns for talker @p idx: put in force
     /// (apply_presentation_offset), said in the log and saved. Its AEM status.
     [[nodiscard]] auto change_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
     /// @p offset_ns put in force for talker stream @p idx: through on_presentation_offset_changed_
@@ -978,36 +954,13 @@ class AvbEntityKit
     /// The ACMP third of the stream callbacks, for whichever ACMP the components run.
     void wire_acmp_callbacks();
     /// IEEE 1722.1 ACMP: probes, the talker connection log, the listener's connect and disconnect.
-    /// Talker stream @p idx's IEEE 1722.1 ACMP connection count to the gate, then admission re-evaluated.
-    void publish_talker_connections(uint16_t idx);
-    /// Recompute the admitted set at @p now after a gate input changed, or at the admission
-    /// deadline; tell on_admission_changed_ when it differs from the one last told.
-    void notify_admission(RawTimePoint now);
-    /// Arm the admission deadline at the earliest grace end after @p now (none: disarmed).
-    void arm_admission_deadline(RawTimePoint now) noexcept;
-    /// At or past the admission deadline (@p now on the gate's clock), re-evaluate admission, so a
-    /// grace that runs out with no MSRP or ACMP event still leaves the set and is told to the hook.
-    /// Before it, nothing. end_cycle() calls it.
-    void on_admission_timer(RawTimePoint now);
-    /// Evaluate each talker stream's gate (evaluate_talker_gate()); tell on_talker_gate_changed_ each that moved.
-    void notify_talker_gates() noexcept;
-    /// Whether talker stream @p idx streams by the reactor's state: slot open, MAAP ready, admitted, not stopped.
-    [[nodiscard]] auto evaluate_talker_gate(uint16_t idx) const noexcept -> bool;
-    /// IEEE 1722.1 ACMP: probes, the talker connection log and gate, the listener's connect and disconnect.
     void wire_ieee_acmp_callbacks();
     /// Milan ACMP: what its talker and its listener ask of SRP, MAAP, gPTP and the AEM lock.
     void wire_milan_talker_callbacks();
     void wire_milan_listener_callbacks();
     /// The Milan listener's settle and its giving up of the SRP parameters, onto the stream
     /// inputs, with the Talker attribute each sink probed and its VLAN joined.
-    /// The IEEE 1722.1 listener's connect and disconnect, onto the stream inputs.
-    template <typename Listener>
-    void wire_listener_connections(Listener& listener);
-    /// The Milan listener's settle and its giving up of the SRP parameters,
-    /// onto the stream inputs, with the Talker attribute each sink probed.
     void wire_milan_listener_connections(nanoavb::NanoAvbMilanAcmpListener& listener);
-    /// Why Milan sink @p stream_index is stopping SRP, as its input's loss. Within stop_srp only.
-    [[nodiscard]] auto milan_input_loss(uint16_t stream_index) const -> StreamInputLoss;
     /// What a sink with the SRP parameters @p srp follows in SRP.
     [[nodiscard]] static auto probed_talker(atdecc::MilanSrpParameters const& srp) noexcept -> nanoavb::TalkerMatch;
     /// Stream output @p stream_index has a destination address that is its to use (Milan v1.3
@@ -1088,66 +1041,6 @@ class AvbEntityKit
     void log_to_control_plane();
     /// The file a kind of saved state goes in: @p named when the configuration names one; else,
     /// when @p wanted, the file @p name of the entity's state directory; else empty.
-    /// The AEM third: the GET_COUNTERS and GET_STREAM_INFO fills, and the
-    /// presentation offsets of SET and GET_MAX_TRANSIT_TIME.
-    void wire_aem_stream_callbacks();
-    /// SET_MAX_TRANSIT_TIME's @p offset_ns for talker stream @p idx: put in force
-    /// (apply_presentation_offset), said in the log and saved. Its AEM status.
-    [[nodiscard]] auto change_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
-    /// @p offset_ns put in force for talker stream @p idx: through on_presentation_offset_changed_
-    /// where the entity installed it, else by the kit's own talker (shift_presentation). The offset
-    /// is the stream's from then on when the status is SUCCESS.
-    [[nodiscard]] auto apply_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
-    /// apply_presentation_offset() to @p idx and, for one of a redundant pair, to its peer too, both or
-    /// neither (Milan v1.3 8.3.2.3.2), the peer's change notified after the response.
-    [[nodiscard]] auto apply_pair_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
-    /// The SET_MAX_TRANSIT_TIME notification of stream output @p idx's offset now.
-    void notify_presentation_offset(uint16_t idx);
-    /// The kit's own way: the talker shifts the stream's timestamps by the difference from the
-    /// configured offset, which the media clock carries. STREAM_IS_RUNNING while the stream is on
-    /// the wire (Milan v1.3 5.4.2.30), BAD_ARGUMENTS past 0x7FFFFFFF.
-    [[nodiscard]] auto shift_presentation(uint16_t idx, uint32_t offset_ns) -> uint8_t;
-    /// The offsets controllers set, written to the file max-transit-times.
-    void save_presentation_offsets();
-    /// At a start: the offsets saved before the last stop are in force again.
-    void restore_presentation_offsets();
-    /// Whether @p idx is one of the kit's talker streams.
-    [[nodiscard]] auto is_talker_index(uint16_t idx) const noexcept -> bool;
-    /// The storage handler's SET_SAMPLING_RATE hook: SUCCESS for the rate in force; another
-    /// rate re-times AUDIO_UNIT 0's streams through on_unit_rate_changed_, NOT_SUPPORTED without it.
-    [[nodiscard]] auto change_sampling_rate(uint16_t audio_unit, uint32_t rate) -> uint8_t;
-    /// AUDIO_UNIT 0's streams at @p from, each at @p rate; else NOT_SUPPORTED (an audio stream that
-    /// lists no such format) or STREAM_IS_RUNNING (an input runs, Milan v1.3 Section 5.4.2.7).
-    [[nodiscard]] auto retimed_formats(uint32_t from, uint32_t rate) -> std::expected<RetimedFormats, uint8_t>;
-    /// Stream @p spec (an output when @p output) added to @p out when a re-time from @p from to
-    /// @p rate moves it; else the status retimed_formats() refuses with, or SUCCESS.
-    [[nodiscard]] auto add_retimed(bool output, StreamSpec const& spec, uint32_t from, uint32_t rate, RetimedFormats& out)
-        -> uint8_t;
-    /// That stream's format in force when a re-time from @p from moves it: an audio stream at
-    /// that rate in AUDIO_UNIT 0's clock domain (IEEE 1722.1-2021 Clauses 7.2.3, 7.2.6); else nullopt.
-    [[nodiscard]] auto retimed_from(bool output, StreamSpec const& spec, uint32_t from) -> std::optional<uint64_t>;
-    /// Format @p word of stream @p index at @p rate; else NOT_SUPPORTED when the stream's descriptor
-    /// does not list it, or STREAM_IS_RUNNING for a running input (Milan v1.3 Section 5.4.2.7).
-    [[nodiscard]] auto retimed_to(bool output, uint16_t index, uint64_t word, uint32_t rate) const
-        -> std::expected<uint64_t, uint8_t>;
-    /// Whether the stream (@p type, @p index) runs, for the AEM handler (set_stream_running): an input
-    /// as input_running() says, an output while it is admitted to the wire. Neither its format nor
-    /// its presentation time offset is set while it does, the value in force included.
-    [[nodiscard]] auto stream_running(uint16_t type, uint16_t index) const noexcept -> bool;
-    /// Whether STREAM_INPUT @p index runs: its Milan sink bound (Milan v1.3 Section 5.4.2.7), or
-    /// connected under IEEE 1722.1 (Clause 7.4.9.2). Its format does not change while it does.
-    [[nodiscard]] auto input_running(uint16_t index) const noexcept -> bool;
-    /// @p retimed put in force at @p rate by the entity's data plane, then in the descriptors,
-    /// its notifications left for after the response; the data plane's status.
-    [[nodiscard]] auto retime_streams(uint32_t rate, RetimedFormats const& retimed) -> uint8_t;
-    /// Notify @p retimed as SET_STREAM_FORMATs once the SET_SAMPLING_RATE is answered.
-    void notify_after_response(RetimedFormats const& retimed);
-    /// The SET_STREAM_FORMAT notification of each stream notify_after_response() was given.
-    void notify_retimed();
-    /// A PROBE_TX_COMMAND arrived for stream output @p stream_index: tell the
-    /// SRP handler, which under the Milan profile declares the stream's
-    /// Talker attribute on it (Milan v1.3 4.3.3.1).
-    void note_talker_probe(uint16_t stream_index, TimePoint now);
     [[nodiscard]] auto state_file(std::string const& named, std::string_view name, bool wanted) -> std::string;
     /// The entity's own state directory, made at the first call that needs it; empty when the
     /// machine has no state directory or it may not be written, which one status line then says.
@@ -1326,6 +1219,15 @@ class AvbEntityKit
     /// describes: the status of the command. A stream input takes another
     /// channel count (change_input_format); a stream output keeps the one
     /// format its serializer was made for, and any other is NOT_SUPPORTED.
+    /// The storage handler's SET_STREAM_FORMAT and SET_SAMPLING_RATE hooks (the latter re-times AUDIO_UNIT 0's
+    /// streams at its rate through the former, all or none: docs/AVB_ENTITY_KIT.md).
+    [[nodiscard]] auto change_stream_format(uint16_t descriptor_type, uint16_t descriptor_index, uint64_t format) -> uint8_t;
+    /// Whether a SET_STREAM_FORMAT of @p type re-shapes the kit's engines (kit_data_plane, and for an
+    /// input the entity's format hook); else on_stream_format_changed() applies.
+    [[nodiscard]] auto engines_follow_format(uint16_t type) const noexcept -> bool;
+    [[nodiscard]] auto change_sampling_rate(uint16_t audio_unit, uint32_t rate) -> uint8_t;
+    /// Without kit_data_plane: a stream input's format through the listener alone, saved in the
+    /// stream-formats file; a stream output's is NOT_SUPPORTED (its serializer is made once).
     [[nodiscard]] auto on_stream_format_changed(uint16_t type, uint16_t index, uint64_t format) -> uint8_t;
     /// on_stream_format_changed() for a stream in no pair: an input takes another channel count, an output
     /// keeps its one format.
@@ -1342,6 +1244,9 @@ class AvbEntityKit
     /// be brought to; else the listener takes it and the inputs' formats
     /// are saved.
     [[nodiscard]] auto change_input_format(uint16_t index, uint64_t format) -> uint8_t;
+    /// The format in force of stream (@p type, @p index), 0 without one.
+    [[nodiscard]] auto current_stream_format(uint16_t type, uint16_t index) const -> uint64_t;
+    /// The stream-formats file of the entity's state directory, the directory made with @p make; empty without one.
     /// The GET_STREAM_INFO answer for a stream: the talker's or the
     /// listener's picture of it, with the format now in force. False for a
     /// stream the entity does not have.
@@ -1356,12 +1261,86 @@ class AvbEntityKit
     /// To save, @p make the entity's own directory when it is not there;
     /// to load, only name the file.
     [[nodiscard]] auto stream_formats_file(bool make) -> std::string;
+    /// Every input's format, @p index's at @p format, saved (Milan v1.3 Section 5.3.8.1).
     /// Save every stream input's current format, STREAM_INPUT @p index
     /// having @p format: its descriptor takes that once the command's hook
     /// has returned.
     void save_input_formats(uint16_t index, uint64_t format);
+    /// The saved input formats, each kept only when the listener and the model still accept it.
     /// The formats saved before the last stop, back to the stream inputs.
     void restore_input_formats();
+    void restore_input_format(SavedStreamFormat const& saved);
+    /// AUDIO_UNIT 0's idle audio streams at @p from, each at @p rate; else NOT_SUPPORTED (one on a port that
+    /// converts no rates cannot follow, Milan v1.3 Section 5.4.2.13) or NO_RESOURCES (the class A budget).
+    [[nodiscard]] auto retimed_formats(uint32_t from, uint32_t rate) const -> std::expected<RetimedFormats, uint8_t>;
+    /// Stream @p index of the direction (@p output) added to @p out at @p rate when its format in force is
+    /// at @p from in AUDIO_UNIT 0's domain; NOT_SUPPORTED when it lists no such format, STREAM_IS_RUNNING
+    /// for a running input. The UnitRateFn decides for an output.
+    [[nodiscard]] auto add_retimed(bool output, uint16_t index, uint32_t from, uint32_t rate, RetimedFormats& out) const -> uint8_t;
+    /// The format in force of that stream when SET_SAMPLING_RATE from @p from moves it; else nullopt.
+    [[nodiscard]] auto retimed_from(bool output, uint16_t index, uint32_t from) const -> std::optional<uint64_t>;
+    /// @p word at @p rate when the stream lists it and may change; else the refusal's status.
+    [[nodiscard]] auto retimed_to(bool output, uint16_t index, uint64_t word, uint32_t rate) const
+        -> std::expected<uint64_t, uint8_t>;
+    /// With kit_data_plane: stream @p spec added to @p out when the kit's engines follow; else as there.
+    [[nodiscard]] auto add_own_retimed(bool output, StreamSpec const& spec, uint32_t from, uint32_t rate, RetimedFormats& out) const
+        -> uint8_t;
+    /// Stream @p spec's format at @p rate when it is idle and its descriptor lists it; else nullopt.
+    [[nodiscard]] auto following_format(bool output, StreamSpec const& spec, uint32_t rate) const -> std::optional<uint64_t>;
+    /// Whether that stream is AUDIO_UNIT 0's: in its clock domain, whichever port carries it.
+    [[nodiscard]] auto in_unit_zero(bool output, uint16_t index) const noexcept -> bool;
+    /// The rate of the unit holding that stream: AUDIO_UNIT 0's in force, else the one the kit was built with.
+    [[nodiscard]] auto unit_rate_of(bool output, uint16_t index) const noexcept -> uint32_t;
+    /// The data plane (on_unit_rate_changed_), then @p retimed in force with the unit at @p rate, the output
+    /// mappings refreshed once; a refusal leaves both as they were.
+    [[nodiscard]] auto retime_streams(uint32_t rate, RetimedFormats const& retimed) -> uint8_t;
+    /// Without kit_data_plane: @p retimed in force in the descriptors alone, notified after the response.
+    [[nodiscard]] auto retime_descriptors(uint32_t rate, RetimedFormats const& retimed) -> uint8_t;
+    /// With kit_data_plane: the unit at @p rate, @p retimed through the kit's engines (retime_all), the output
+    /// mappings refreshed, notified after the response.
+    [[nodiscard]] auto retime_engines(uint32_t rate, RetimedFormats const& retimed) -> uint8_t;
+    /// The queued format notifications sent once the command is answered, its controller left out
+    /// (at once outside a command).
+    void notify_after_response();
+    /// Each of @p retimed at its new format, their notifications queued; a refusal puts the unit back at
+    /// @p before and those changed back at their formats, and answers its status.
+    [[nodiscard]] auto retime_all(uint32_t before, RetimedFormats const& retimed) -> uint8_t;
+    /// The first @p changed of @p retimed back at their formats, then the data plane back at @p before.
+    void undo_retimed(uint32_t before, RetimedFormats const& retimed, size_t changed);
+    /// Stream format @p word as a SET_STREAM_FORMAT applies it (the handler's checks, change_stream_format()).
+    [[nodiscard]] auto set_stream_word(uint16_t type, uint16_t index, uint64_t word) -> uint8_t;
+    /// The re-timed streams' SET_STREAM_FORMAT notifications, to every registered controller.
+    void flush_format_notifications();
+    /// Re-shape the TX (@p output) or RX slot for @p spec.
+    [[nodiscard]] auto reshape_stream(bool output, StreamSpec const& spec) -> Status;
+    /// Whether the talkers fit the class A budget (see set_link_mbps) with STREAM_OUTPUT
+    /// @p index at format @p word; a change that lowers the total always does.
+    [[nodiscard]] auto talkers_fit(uint16_t index, uint64_t word) const noexcept -> bool;
+    /// As talkers_fit() with every STREAM_OUTPUT of @p changed at its new format.
+    [[nodiscard]] auto talkers_fit(std::span<RetimedFormat const> changed) const noexcept -> bool;
+    /// Whether a map on a port that converts no rates names stream @p index of the direction (@p output): a static
+    /// AUDIO_MAP, or an input's dynamic mapping; the kit's own output identity does not count.
+    [[nodiscard]] auto stream_mapped(bool output, uint16_t index) const -> bool;
+    /// Whether the identity the kit installed on a dynamic output port that converts no rates maps STREAM_OUTPUT
+    /// @p index: a re-time that would leave the stream behind would unmap it under its stream.
+    [[nodiscard]] auto identity_installed(uint16_t index) const -> bool;
+    /// Whether stream port (@p port_type, @p port_index) sets ASYNC_ or SYNC_SAMPLE_RATE_CONV (Milan v1.3 Section 5.3.3.7).
+    [[nodiscard]] auto port_converts(uint16_t port_type, uint16_t port_index) const -> bool;
+    /// Whether stream @p index of that direction must stay at the unit's rate: mapped, and not an output
+    /// under set_output_mappings_across_rates().
+    [[nodiscard]] auto held_at_unit_rate(bool output, uint16_t index) const -> bool;
+    /// The channels of stream @p stream_index the static AUDIO_MAPs of @p port_type's ports name (with
+    /// @p unconverted_only, of the ports that convert no rates).
+    [[nodiscard]] auto static_map_channels(uint16_t port_type, uint16_t stream_index, bool unconverted_only) const -> uint16_t;
+    /// Stream @p port_index's channels in order onto port (@p port_type, @p port_index)'s cluster
+    /// channels in order, as far as both go; none for a stream identity_spec() leaves out.
+    [[nodiscard]] auto identity_mappings(uint16_t port_type, uint16_t port_index) const
+        -> std::vector<nanoavb::DynamicAudioMapping>;
+    /// The spec of the stream port (@p port_type, @p port_index)'s identity names; nullptr when it has none or it is
+    /// at another rate than the unit's, unless the port converts or an output under set_output_mappings_across_rates.
+    [[nodiscard]] auto identity_spec(uint16_t port_type, uint16_t port_index) const -> StreamSpec const*;
+    /// Every dynamic output port onto its identity for the formats now in force.
+    void refresh_output_mappings();
     /// Control-plane time @p time as the reactor's ns (the hooks are told the reactor's clock).
     [[nodiscard]] static auto steady_ns_of(TimePoint const time) noexcept -> int64_t
     {
@@ -1435,11 +1414,13 @@ class AvbEntityKit
     /// out in, and no destination address claimed while an IEEE 1722.1 talker's is being probed.
     [[nodiscard]] auto output_stream_info(uint16_t index, atdecc::aem::AemStreamInfoPayload& out) -> bool;
 
-    // start()'s steps, in order.
-    [[nodiscard]] auto bring_up_control_plane(net::MessageReactor& reactor, TimePoint now) -> Status;
-    /// What every start puts back: the configured Domain, valid stream
-    /// addresses, the stream callbacks, the VID, and Milan sinks at startup.
-    void restore_control_state(TimePoint now);
+    //
+    // Stream formats and mappings
+    //
+
+    /// Stream @p port_index's @p channels onto @p port's cluster channels in order, as far as both go.
+    [[nodiscard]] auto cluster_identity_mappings(
+        uint16_t port_index, atdecc::aem::DescriptorStreamPort const& port, uint16_t channels) const
         -> std::vector<nanoavb::DynamicAudioMapping>;
     /// change_stream_format() for a known stream whose format changes: checks, installs, announces.
     [[nodiscard]] auto reformat_stream(uint16_t type, StreamSpec& spec, StreamSpec const& updated) -> uint8_t;
@@ -1460,6 +1441,18 @@ class AvbEntityKit
     /// the last, at reactor-clock @p now_ns; under the Milan profile, at every COUNTERS_NOTIFY_FOLDS-th
     /// end, notify each stream descriptor whose counters changed since it was last told (GET_COUNTERS).
     /// The first call starts the first interval. end_cycle() calls it.
+    // start()'s steps, in order.
+    [[nodiscard]] auto bring_up_control_plane(net::MessageReactor& reactor, TimePoint now) -> Status;
+    /// What every start puts back: the configured Domain, valid stream
+    /// addresses, the stream callbacks, the VID, and Milan sinks at startup.
+    void restore_control_state(TimePoint now);
+    /// Every talker stream gated at once (no grace): its Talker Advertise was withdrawn.
+    void notify_all_talkers_withdrawn();
+
+    //
+    // start() and stop() phases
+    //
+
     /// A SET_CONTROL of CONTROL @p control_index the storage handler took: its bound handler's
     /// verdict (SUCCESS with none), and a kept control's new value noted for saving.
     [[nodiscard]] auto control_changed(uint16_t control_index, std::span<uint8_t const> value) -> uint8_t;
@@ -1665,13 +1658,14 @@ class AvbEntityKit
     /// Each AVB interface's VLAN adopted from the wire (adopt_domain), 0 while it is the configured one.
     std::array<uint16_t, nanoavb::MAX_AVB_INTERFACES> active_vlan_ids_{};
     StreamSpecs listener_specs_;
-    uint32_t sample_rate_;
+    uint32_t sample_rate_;   ///< AUDIO_UNIT 0's rate in force
+    uint32_t initial_rate_;  ///< the rate the kit was built with: every other unit's
+    bool retiming_{false};   ///< a rate change re-timing its streams: one mapping refresh at its end
+    uint32_t link_mbps_{1000};
+    bool output_mappings_across_rates_{false};  ///< set_output_mappings_across_rates()
     /// The owning entity's blob-backed descriptor handler; carries the
     /// built-ins the kit's lifecycle/CONTROL hooks dispatch from.
     nanoavb::DescriptorStorageHandler& storage_handler_;
-    /// AUDIO_UNIT 0's CLOCK_DOMAIN, whose streams a SET_SAMPLING_RATE re-times; nullopt without
-    /// the unit, or when another unit shares the domain (its rate would change with it).
-    std::optional<uint16_t> retimed_clock_domain_;
 
     /// The stream ports' dynamic audio mappings: the AEM handler in host_ changes them, so they
     /// stand before it and go after it.
@@ -1683,6 +1677,10 @@ class AvbEntityKit
     /// Reusable AVB control plane: talker/listener stream counts from the
     /// blob, 4 max listeners per talker stream.
     AvbEntityHost host_;
+    /// AUDIO_UNIT 0 as the blob has it (its clock domain); nullopt without one.
+    std::optional<atdecc::aem::DescriptorAudioUnit> unit_zero_;
+    /// Another AUDIO_UNIT is in unit 0's clock domain: no stream is unit 0's alone, so its rate stays.
+    bool unit_zero_shares_domain_{false};
 
     /// Per-stream transmit gate (MSRP listener declaration + grace). Binds config_ + components.
     TalkerGate gate_;
@@ -1695,6 +1693,17 @@ class AvbEntityKit
     /// read by the data plane and GET_STREAM_INFO).
     std::array<std::atomic<uint32_t>, MAX_ENTITY_STREAMS> presentation_offset_ns_{};
     PresentationOffsetFn on_presentation_offset_changed_{};
+    /// The STREAM_PORT_INPUTs with dynamic mappings, and the STREAM_PORT_OUTPUTs.
+    std::vector<uint16_t> dynamic_input_ports_{};
+    std::vector<uint16_t> dynamic_output_ports_{};
+    /// @p mappings seeded on dynamic port (@p port_type, @p port_index), without the hook; the AEM
+    /// status, the port as it was unless SUCCESS.
+    [[nodiscard]] auto put_mappings(uint16_t port_type, uint16_t port_index, std::span<nanoavb::DynamicAudioMapping const> mappings)
+        -> uint8_t;
+    StreamFormatFn on_stream_format_changed_{};
+    UnitRateFn on_unit_rate_changed_{};
+    /// Streams (descriptor type, index) a rate change re-timed, notified after its response.
+    sg14::inplace_vector<std::pair<uint16_t, uint16_t>, 2 * MAX_ENTITY_STREAMS> format_notifications_{};
     /// With kit_data_plane: what the stream-formats file holds, as last read or written.
     SavedStreamFormats saved_formats_{};
     /// With kit_data_plane: the kinds whose file could not be read at this start (left_unread).
