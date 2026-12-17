@@ -238,6 +238,13 @@ class AvbEntityHost
     /// Whether a Link Up has left the first ENTITY_AVAILABLE held for release_adp().
     [[nodiscard]] auto adp_owed(uint16_t const avb_interface = 0) const noexcept -> bool { return run(avb_interface).adp_owed; }
 
+    void notify_grandmaster_lost();
+    /// The Announces' path trace changed: an unsolicited GET_AS_PATH (Milan
+    /// v1.2 Table 5.22). Reactor thread.
+    void notify_as_path_changed();
+
+    /// The clock identity AVB_INTERFACE 0 reports, once known.
+    [[nodiscard]] auto own_clock_identity() const noexcept -> std::optional<ieee::Eui64> const& { return own_clock_identity_; }
     // --- State queries (of AVB interface @p avb_interface, 0 by default) -------
     [[nodiscard]] auto is_ready(uint16_t avb_interface = 0) const noexcept -> bool;
     /// SRP and streaming are up: Ready, or Degraded, where a lost grandmaster
@@ -687,6 +694,8 @@ class AvbEntityHost
     };
     std::vector<MirroredInterface> mirrored_{};
     nanoavb::AvbInfo last_avb_info_{};  ///< what the last notification carried
+    /// The clock identity AVB_INTERFACE 0 reports (apply_interface_runtime).
+    std::optional<ieee::Eui64> own_clock_identity_{};
     /// Each AVB interface's propagation delay as set_propagation_delay_ns() told it.
     std::array<std::optional<uint32_t>, nanoavb::MAX_AVB_INTERFACES> propagation_delay_told_ns_{};
     std::string listener_bindings_path_{};  ///< see enable_listener_binding_persistence
