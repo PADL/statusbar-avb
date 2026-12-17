@@ -229,6 +229,7 @@ inline constexpr uint32_t CLASS_A_PACKETS_PER_SEC = 8000;
     return format.aaf_samples_per_frame != 0 ? format.aaf_samples_per_frame : aaf_table_samples_per_pdu(format.sample_rate_hz);
 }
 
+inline constexpr uint16_t MILAN_TSPEC_SPARE_BYTES = 1;
 /// The most channels an AAF stream input decodes.
 inline constexpr uint16_t MAX_AAF_INPUT_CHANNELS = 64;
 
