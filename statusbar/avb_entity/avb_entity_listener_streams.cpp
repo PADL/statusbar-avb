@@ -34,6 +34,27 @@ namespace statusbar::avb_entity {
 
 namespace {
 
+/// Whether an AVTPDU of @p subtype is one of a stream, to be matched to an input by its stream_id and
+/// counted. The rule: the subtype is defined, is a continuous format and has a stream_id field, for then
+/// it is known what is read. Today those are the subtypes of the common stream header (IEEE 1722-2025
+/// 4.7.4, Table 7: the audio and video formats, TSCF, the vendor and experimental stream formats) and
+/// CRF, whose own header has sv, stream_id, sequence_num and mr in the same places (10.4).
+///
+/// What the rule leaves out:
+///  - a subtype Table 7 reserves. One that is not defined yet may have no stream_id, or have it in
+///    another place, and that cannot be known before it is defined.
+///  - AEF_CONTINUOUS, the one assigned value below 0x80 that is no stream format. It wraps a complete
+///    encrypted AVTPDU (Clause 13) and is for a handler at packet ingress, which decrypts it and hands
+///    the inner AVTPDU on, to be taken or refused here by its own subtype. There is no such handler yet,
+///    so an AEF AVTPDU reaches no input.
+///  - NTSCF. It names a stream in the same octets, but it has the alternative header, with sequence_num
+///    an octet later and no mr (9.2): it would need its own following, and no input here is of that kind.
+///  - the other control formats, which have no stream.
+[[nodiscard]] constexpr auto is_of_a_stream(uint8_t const subtype) noexcept -> bool
+{
+    return avtp::avtp_is_stream_subtype(subtype) || subtype == avtp::AvtpSubtype::crf;
+}
+
 /// StreamKind name as a static-storage log token (the deferred-formatting
 /// logger rejects transient pointers; stream_kind_name() returns char const*).
 auto kind_lit(ListenerStreamSlot const* slot)
@@ -238,6 +259,24 @@ struct RoutedLanes
 constexpr std::array<uint8_t, 4> SILENT_MBLA{0x40, 0x00, 0x00, 0x00};
 constexpr std::array<uint8_t, 4> SILENT_PCM{};
 
+namespace {
+
+/// Whether @p length octets of audio are sample frames of @p format, as avtp::aaf_payload_is_sample_frames() has it
+/// (IEEE 1722-2025 7.1): its samples per frame of them when it names a count, else one or more whole ones.
+[[nodiscard]] constexpr auto aaf_length_is_sample_frames(StreamFormatFields const& format, size_t const length) noexcept -> bool
+{
+    size_t const frame = size_t{format.channels} * avtp::aaf_bytes_per_sample(format.aaf_format);
+    if (frame == 0) {
+        return true;
+    }
+    if (format.aaf_samples_per_frame != 0) {
+        return length == frame * format.aaf_samples_per_frame;
+    }
+    return length != 0 && length % frame == 0;
+}
+
+}  // namespace
+
 auto aaf_header_matches_format(StreamFormatFields const& format, avtp::AafPdu const& pdu) noexcept -> bool
 {
     if (format.kind != StreamKind::aaf || pdu.get_format() != format.aaf_format ||
@@ -252,6 +291,7 @@ auto aaf_header_matches_format(StreamFormatFields const& format, avtp::AafPdu co
             return false;
         }
     }
+    return aaf_length_is_sample_frames(format, pdu.get_stream_data_length());
 }
 
 auto aaf_rx_packet(
@@ -359,6 +399,29 @@ auto ListenerStreams::shape(ListenerStreamSlot& slot, StreamSpec const& spec) ->
             if (!rate || spec.format.channels == 0) {
                 return failure(std::errc::invalid_argument);
             }
+            make_aaf_context(slot, spec.format);
+            return success();
+        }
+        case StreamKind::crf: {
+            // CRF input (kit phase 3): a media-clock reference stream. The
+            // context tracks sequence/mr and delivers each 64-bit timestamp
+            // to the slot's on_crf consumer (see set_crf).
+            if (spec.format.crf_base_frequency_hz == 0) {
+                return failure(std::errc::invalid_argument);
+            }
+            slot.crf.emplace(
+                static_cast<avtp::CrfType>(spec.format.crf_type),
+                spec.format.crf_base_frequency_hz,
+                static_cast<avtp::CrfPull>(spec.format.crf_pull),
+                spec.format.crf_timestamp_interval);
+            return success();
+        }
+        case StreamKind::other:
+        default:
+            return failure(std::errc::not_supported);
+    }
+}
+
 auto ListenerStreams::open_stream(StreamSpec const& spec) -> Status
 {
     if (slots_.size() == slots_.capacity()) {
@@ -888,7 +951,6 @@ auto ListenerStreams::attach_rx(
     ports_.at(avb_interface) = &port;
     auto rx = make_rx_handler(port, static_groups, avb_interface);
     if (keep_handler || port.single_threaded()) {  // a single-threaded port's RX is its host's to drain
-    if (keep_handler) {
         return success(std::unique_ptr<net::Pollable>{std::move(rx)});
     }
     reactor.add(std::move(rx));
@@ -1056,47 +1118,8 @@ void ListenerStreams::end_port_cycle(StreamPort& port)
     count_refusal(port.end_cycle(), cycle_ends_refused_);
 }
 
-namespace {
-
-/// The kind of stream an AVTPDU of @p subtype is of; other for a subtype no stream input here takes.
-[[nodiscard]] constexpr auto kind_of_subtype(uint8_t const subtype) noexcept -> StreamKind
-{
-    return subtype == avtp::AvtpSubtype::iec_61883_iidc ? StreamKind::am824
-        : subtype == avtp::AvtpSubtype::aaf             ? StreamKind::aaf
-        : subtype == avtp::AvtpSubtype::crf             ? StreamKind::crf
-                                                        : StreamKind::other;
-}
-
-/// Whether an AVTPDU of @p subtype is one of a stream, to be matched to an input by its stream_id and
-/// counted. The rule: the subtype is defined, is a continuous format and has a stream_id field, for then
-/// it is known what is read. Today those are the subtypes of the common stream header (IEEE 1722-2025
-/// 4.7.4, Table 7: the audio and video formats, TSCF, the vendor and experimental stream formats) and
-/// CRF, whose own header has sv, stream_id, sequence_num and mr in the same places (10.4).
-///
-/// What the rule leaves out:
-///  - a subtype Table 7 reserves. One that is not defined yet may have no stream_id, or have it in
-///    another place, and that cannot be known before it is defined.
-///  - AEF_CONTINUOUS, the one assigned value below 0x80 that is no stream format. It wraps a complete
-///    encrypted AVTPDU (Clause 13) and is for a handler at packet ingress, which decrypts it and hands
-///    the inner AVTPDU on, to be taken or refused here by its own subtype. There is no such handler yet,
-///    so an AEF AVTPDU reaches no input.
-///  - NTSCF. It names a stream in the same octets, but it has the alternative header, with sequence_num
-///    an octet later and no mr (9.2): it would need its own following, and no input here is of that kind.
-///  - the other control formats, which have no stream.
-[[nodiscard]] constexpr auto is_of_a_stream(uint8_t const subtype) noexcept -> bool
-{
-    return avtp::avtp_is_stream_subtype(subtype) || subtype == avtp::AvtpSubtype::crf;
-}
-
-/// Whether an input of @p input_kind takes AVTPDUs of @p subtype: the subtype is that of its kind. No
-/// input is of the kind other (open_stream), so a subtype of no kind here is one no input takes.
-[[nodiscard]] constexpr auto input_takes(StreamKind const input_kind, uint8_t const subtype) noexcept -> bool
-{
-    return kind_of_subtype(subtype) == input_kind;
-}
-
-}  // namespace
-
+auto ListenerStreams::offer_to_inputs_that_take(
+    StreamKind const kind, std::span<uint8_t const> const frame, int64_t const gptp_now_ns) -> ListenerStreamSlot*
 {
     // An input has the frame when the frame's stream_id is the stream connected to it (the promiscuous
     // socket also sees our own TX and any other stream on the segment). A controller may give one stream
@@ -1105,9 +1128,11 @@ namespace {
     ListenerStreamSlot* first_that_does_not = nullptr;
     bool taken = false;
     for (auto& s : slots_) {
-        if (!slot_receives(s, frame)) {
+        if (!rx_slot_matches(s, frame)) {
             continue;
         }
+        if (s.kind.load(std::memory_order_relaxed) == kind) {
+            offer_frame(s, kind, frame, gptp_now_ns);
             taken = true;
         } else if (first_that_does_not == nullptr) {
             first_that_does_not = &s;
@@ -1117,34 +1142,73 @@ namespace {
 }
 
 void ListenerStreams::offer_to_inputs_from(
+    ListenerStreamSlot& first, StreamKind const kind, std::span<uint8_t const> const frame, int64_t const gptp_now_ns)
 {
     for (auto& s : std::span{&first, slots_.data() + slots_.size()}) {
+        if (rx_slot_matches(s, frame)) {
+            offer_frame(s, kind, frame, gptp_now_ns);
         }
     }
 }
 
 void ListenerStreams::on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns)
 {
+    if (frame.empty() || !is_of_a_stream(frame[0])) {
         return;
     }
+    // Each input that has the stream and takes the subtype takes the frame. With none, each input that has
+    // the stream is handed it, and refuses it (receive_into): it is an AVTPDU of that input's stream, and
+    // not of its format. IEEE 1722.1-2021 Table 7-157 counts UNSUPPORTED_FORMAT for a stream data AVTPDU
+    // "that contains an unsupported media type", and each STREAM_INPUT keeps its own counters, so each
+    // counts it: an AAF AVTPDU on a CRF input's stream, and a video one on any input's here.
+    auto const kind = subtype_kind(frame);
+    if (ListenerStreamSlot* const first = offer_to_inputs_that_take(kind, frame, gptp_now_ns); first != nullptr) {
+        offer_to_inputs_from(*first, kind, frame, gptp_now_ns);
     }
 }
 
+void ListenerStreams::offer_frame(
+    ListenerStreamSlot& slot, StreamKind const kind, std::span<uint8_t const> const frame, int64_t const gptp_now_ns)
 {
+    if (stream_stopped(slot.spec.index)) {
+        tally_discarded_stream_input_packet(slot.counters);  // Milan v1.3 Section 5.3.8.7
+        return;
     }
+    // The frame's timestamps are on its own AVB interface's gPTP time, and so is everything they are read
+    // against: the "now" a 32-bit avtp_timestamp is widened around, the LATE and EARLY bounds, and the
+    // receive time its own consumers are handed. Two networks' grandmasters stand any distance apart.
+    receive_into(slot, kind, frame, gptp_now_ns + time_offset_of(slot).count());
 }
 
+auto ListenerStreams::time_offset_of(ListenerStreamSlot const& slot) noexcept -> avtp::Nanoseconds
 {
+    return avtp::Nanoseconds{slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0};
+}
 
+void ListenerStreams::receive_into(
+    ListenerStreamSlot& slot, StreamKind const kind, std::span<uint8_t const> frame, int64_t const gptp_now_ns)
 {
+    std::unique_lock const entry{slot.guard, std::try_to_lock};
     if (!entry.owns_lock()) {
         return;  // being re-shaped (reformat_stream)
     }
+    follow_stream_format(slot);
     if (slot.kind.load(std::memory_order_relaxed) != kind) {
         slot.rx_bad.add(1);
         tally_rejected_pdu(slot, frame, gptp_now_ns);  // another subtype on its stream_id
         return;
     }
+    if (slot.am824) {
+        receive_am824(slot, *slot.am824, frame, gptp_now_ns);
+    } else if (slot.aaf) {
+        receive_aaf(slot, *slot.aaf, frame, gptp_now_ns);
+    } else if (slot.crf) {
+        receive_crf(slot, frame, gptp_now_ns);
+    }
+}
+
+auto ListenerStreams::subtype_kind(std::span<uint8_t const> const frame) noexcept -> StreamKind
+{
     if (frame.empty()) {
         return StreamKind::other;
     }
@@ -1366,6 +1430,7 @@ auto ListenerStreams::decode_routed_aaf(
     InputChannelSources const& sources,
     uint64_t& pts_first) -> uint64_t
 {
+    RoutedLanes lanes{.slot = slot, .sources = sources, .carried = ctx.channel_count};
     avtp::aaf_stream_deserialize(
         ctx,
         pdu,
@@ -1420,7 +1485,6 @@ void ListenerStreams::receive_crf(ListenerStreamSlot& slot, std::span<uint8_t co
     auto const window = crf_lead_window_.load();  // once an AVTPDU
     deliver_crf_timestamps(slot, *pdu, frame.subspan(avtp::CrfPdu::HEADER_LENGTH), gptp_now_ns, window);
     tally_crf_pdu(slot, *pdu, gptp_now_ns, window);
-}
 }
 
 auto ListenerStreams::parse_crf_frame(ListenerStreamSlot& /*slot*/, std::span<uint8_t const> frame) -> std::optional<avtp::CrfPdu>
@@ -1852,6 +1916,14 @@ void ListenerStreams::reset_input_counters(uint16_t const descriptor_index)
 
 namespace {
 
+/// A rebind to another stream's first frame continues no sequence (Milan v1.3 Section 5.3.8.10).
+void restart_run_on_rebind(ListenerStreamSlot& slot, ieee::Eui64 const& stream_id) noexcept
+{
+    if (slot.connection.stream_id != ieee::Eui64{} && slot.connection.stream_id != stream_id) {
+        slot.counters.restart_run.store(true, std::memory_order_relaxed);
+    }
+}
+
 auto to_stream_id(ieee::Eui64 const& id) -> tsn::StreamId
 {
     tsn::StreamId sid{};
@@ -1937,19 +2009,6 @@ void ListenerStreams::log_connected(uint16_t const stream_index, ieee::Eui48 con
         kind_lit(slot_for(stream_index)),
         dest_mac.to_uint64(),
         ready ? logging::lit("Ready") : logging::lit("AskingFailed (talker not advertising yet)"),
-void ListenerStreams::log_settled(
-    uint16_t const stream_index, nanoavb::TalkerMatch const& probed, bool const ready, bool const joined)
-{
-    if (!logger_) {
-        return;
-    }
-    logger_->status(
-        "acmp: listener stream {} ({}) SETTLED on dest={:012x} vlan={} -> MSRP Listener {}, mcast join {}",
-        stream_index,
-        kind_lit(slot_for(stream_index)),
-        probed.dest_address.to_uint64(),
-        probed.vlan_id,
-        ready ? logging::lit("Ready") : logging::lit("waits for that Talker attribute"),
         joined ? logging::lit("ok") : logging::lit("none"));
 }
 
@@ -2059,14 +2118,16 @@ void ListenerStreams::on_listener_connected(
     ieee::Eui48 const dest_mac,
     sm::TimePoint const now,
     std::optional<nanoavb::TalkerMatch> const& only)
-{
+{  // NOLINT(statusbar-block-statements) the CONNECT's bookkeeping: rebind, attach, connect, publish, log
     auto* slot = slot_for(stream_index);
     if (slot == nullptr) {
         return;  // not one of our inputs: nothing to receive on, nothing to join for
     }
+    restart_run_on_rebind(*slot, stream_id);
     bool const ready = attach_or_held_ready(slot->connection, stream_id, now, only);
     take_connection(slot->connection, stream_id, group_to_join(dest_mac), now);
-    publish_connection(*slot, stream_id, only.has_value());
+    slot->connection.settled = only.has_value();
+    publish_rx_stream(*slot, stream_id.to_uint64());  // the RX thread may match its frames from here on
     log_attached(stream_index, dest_mac, only, ready);
 }
 
