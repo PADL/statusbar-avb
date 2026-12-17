@@ -1079,6 +1079,119 @@ TEST(nanoavb_adp_milan, an_entity_that_does_not_ask_for_it_advertises_as_before)
     EXPECT_EQ(sent, 3);  // at once
 }
 
+TEST(nanoavb_adp_milan, a_failed_send_does_not_advance_available_index)
+{
+    MilanAdvertiser m;
+    m.advertiser.set_callbacks(AdpAdvertiserCallbacks{.send_adpdu = [](AdpDu const&) { return false; }});
+    (void)m.advertiser.start(m.at());
+    m.run_until(milliseconds{0});
+    EXPECT_EQ(m.advertiser.available_index(), 0U);
+    EXPECT_EQ(m.advertiser.consecutive_send_failures(), 1U);
+    EXPECT_FALSE(m.advertiser.milan_advertise_delayed());  // WAITING all the same
+}
+
+TEST(nanoavb_adp_milan, available_index_advances_once_per_entity_available)
+{
+    MilanAdvertiser m;
+    std::vector<uint32_t> sent{};
+    uint32_t notified = 0;
+    m.advertiser.set_callbacks(AdpAdvertiserCallbacks{
+        .send_adpdu =
+            [&sent](AdpDu const& du) {
+                sent.push_back(du.available_index.get());
+                return true;
+            },
+        .on_available_index_change = [&notified](uint32_t const index) { notified = index; }});
+    (void)m.advertiser.start(m.at());
+    m.run_until(milliseconds{20'000});  // at 0, 5, 10, 15 and 20 s
+    m.discover();
+    m.run_until(milliseconds{20'100});
+    EXPECT_TRUE(sent == (std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+    EXPECT_EQ(m.advertiser.available_index(), 6U);
+    EXPECT_EQ(notified, 6U);
+}
+
+TEST(nanoavb_adp_milan, a_reply_advances_available_index_outside_the_advertise_timers)
+{
+    MilanAdvertiser m;
+    (void)m.advertiser.start(m.at());
+    m.run_until(milliseconds{1000});
+    EXPECT_EQ(m.available.size(), size_t{1});
+    std::vector<uint32_t> replied{};
+    EXPECT_TRUE(m.advertiser.reply_available([&replied](AdpDu const& du) {
+        replied.push_back(du.available_index.get());
+        return du.is_entity_available();
+    }));
+    EXPECT_FALSE(m.advertiser.reply_available([](AdpDu const&) { return false; }));  // not sent: no advance
+    EXPECT_TRUE(replied == (std::vector<uint32_t>{1}));
+    EXPECT_FALSE(m.advertiser.milan_advertise_delayed());  // no TMR_DELAY started
+    m.run_until(milliseconds{5000});
+    EXPECT_EQ(m.available.size(), size_t{2});  // TMR_ADVERTISE ran on from the multicast
+    EXPECT_EQ(m.last.available_index.get(), 2U);
+}
+
+TEST(nanoavb_adp_milan, a_reply_leaves_the_network_failure_count_alone)
+{
+    MilanAdvertiser m;
+    m.advertiser.set_callbacks(AdpAdvertiserCallbacks{.send_adpdu = [](AdpDu const&) { return false; }});
+    (void)m.advertiser.start(m.at());
+    m.run_until(milliseconds{0});
+    EXPECT_EQ(m.advertiser.consecutive_send_failures(), 1U);
+    EXPECT_TRUE(m.advertiser.reply_available([](AdpDu const&) { return true; }));
+    EXPECT_EQ(m.advertiser.consecutive_send_failures(), 1U);  // a sent reply clears no streak
+    EXPECT_FALSE(m.advertiser.reply_available([](AdpDu const&) { return false; }));
+    EXPECT_EQ(m.advertiser.consecutive_send_failures(), 1U);  // a gone local client is no failure
+    EXPECT_EQ(m.advertiser.available_index(), 1U);
+}
+
+TEST(nanoavb_adp_milan, a_discover_for_us_is_told_from_one_for_another)
+{
+    NanoAvbAdpAdvertiser const advertiser{create_test_entity_descriptor()};
+    AdpDu d{};
+    d.init_entity_discover();
+    EXPECT_TRUE(advertiser.is_discover_for_us(d));  // for every entity
+    d.entity_id = create_test_entity_descriptor().entity_id;
+    EXPECT_TRUE(advertiser.is_discover_for_us(d));
+    d.entity_id = Eui64{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    EXPECT_FALSE(advertiser.is_discover_for_us(d));
+    AdpDu available{};
+    available.init_entity_available(Eui64{}, 10);
+    EXPECT_FALSE(advertiser.is_discover_for_us(available));
+}
+
+TEST(nanoavb_adp_milan, a_domain_change_alone_is_advertised_after_a_delay)
+{
+    MilanAdvertiser m;
+    ClockIdentity const gm{0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0xDD, 0xEE, 0x02};
+    m.advertiser.set_gptp_info(gm, 0);
+    (void)m.advertiser.start(m.at());
+    m.run_until(milliseconds{1000});
+    EXPECT_EQ(m.available.size(), size_t{1});
+    m.next_delay = milliseconds{600};
+    m.advertiser.set_gptp_info(gm, 3);
+    m.advertiser.notify_entity_changed();
+    m.run_until(milliseconds{1590});
+    EXPECT_EQ(m.available.size(), size_t{1});
+    m.run_until(milliseconds{1610});
+    EXPECT_EQ(m.available.size(), size_t{2});
+    EXPECT_EQ(m.last.gptp_domain_number.get(), 3);
+}
+
+TEST(nanoavb_adp_milan, a_start_after_a_stop_draws_its_delay_from_four_seconds)
+{
+    MilanAdvertiser m;
+    (void)m.advertiser.start(m.at());
+    m.run_until(milliseconds{1000});
+    m.advertiser.stop(m.at());
+    m.next_delay = milliseconds{3500};
+    (void)m.advertiser.start(m.at());  // 5.6.3.5.3: LINK_UP after DOWN
+    EXPECT_EQ(m.asked_longest.back(), MILAN_ADP_TMR_DELAY_MAX);
+    m.run_until(milliseconds{4490});
+    EXPECT_EQ(m.available.size(), size_t{1});
+    m.run_until(milliseconds{4500});
+    EXPECT_EQ(m.available.size(), size_t{2});
+}
+
 //
 // NanoAvbAdpDiscovery Tests
 //
