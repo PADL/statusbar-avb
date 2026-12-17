@@ -89,7 +89,6 @@ minorVersionPTP is not checked (linuxptp sends 0x12 by default). The client
 reports that port's
 `peerMeanPathDelay` in ns: on a gPTP port it is 802.1AS-2020's neighborPropDelay,
 measured whatever the port's role (11.2.2), the `propagation_delay` of IEEE
-1722.1-2021 Clause 7.4.40. Its own socket is autobound to an abstract address
 (Linux `bind()` with only the address family), unique to each client and gone
 with the socket; ptp4l answers to the sender's address (`recvfrom`, then
 `sendto`), so nothing is created in the filesystem. Each client has its own source
@@ -291,3 +290,33 @@ channel wanted. The channel stays its owner's (ts2phc enables it with
 the mask ioctls one queue is shared, and reading it would steal the owner's events,
 so `open()` refuses with `not_supported`. One `read()` per readiness:
 `ptp_read()` blocks on an empty queue whatever `O_NONBLOCK` says.
+
+## ptpclient: waking on a PTP deadline
+
+`PtpTimeBridge::sleep_until_ptp` converts the PTP deadline to CLOCK_MONOTONIC,
+sleeps with `clock_nanosleep` to `wake_refine_spin_ns` (plus a slew term)
+before it, then busy-waits on CLOCK_MONOTONIC_RAW (a vDSO read, no syscall)
+with a CPU pause hint to the deadline itself. The spin calls `sched_yield` only
+every 20 us and not in the last 10 us: a yield lets an equal-priority
+SCHED_FIFO thread sharing the core run during a long spin, but a yield per
+iteration costs a syscall round trip each (about 1 us) and coarsens where the
+wake lands.
+
+`wake_refine_spin_ns` must cover the worst OS wake latency on the timer's core.
+The default 50 us absorbs stray kernel work on a shared core; on an isolated
+core (isolcpus/nohz_full, IRQs and kworkers moved off, deep C-states held off)
+15-20 us is enough and halves the spin's CPU.
+
+The optional `spin_headroom_ns` result is how far before the deadline the sleep
+returned, less the slew term: what was left of the spin window, so the OS wake
+latency is the window minus it. It is negative when the sleep overran the
+deadline, and set only on success when the call slept (not when the deadline was
+already inside the window). `PtpTimer::wake_headroom()` aggregates it; its
+`min_ns` is the closest call, and a negative minimum shows up as a late wake in
+`stats()`.
+
+## The media timer's busy-spin window
+
+`ptp.spin_ns` is how long before each wake the timer stops sleeping and busy-polls. The
+default 50 µs covers kernel work stalling a shared core; with the timer's core isolated
+(isolcpus/nohz_full, IRQs and kworkers off it, deep C-states disabled) 15000-20000 ns is enough.
