@@ -102,7 +102,7 @@ void aaf_v1_stream_deserialize(
     std::span<uint8_t const> payload,
     uint64_t gptp_now_ns,
     AudioCallback const& on_audio)
-{
+{  // NOLINT(statusbar-block-statements) one AVTPDU decoded in wire order
     uint16_t const channels = ctx.channel_count;
     size_t const bps = aaf_bytes_per_sample(ctx.format);
     if (!is_valid_aaf_deserialize_params<MaxChannels>(channels, bps)) {
@@ -121,9 +121,10 @@ void aaf_v1_stream_deserialize(
 
     ctx.advance_samples(samples);
 
-    // Decode payload into per-channel scratch buffers
-    // AAF wire layout: channel-interleaved, big-endian
-    std::array<std::array<float, MaxSamples>, MaxChannels> scratch{};
+    // Decode the channel-interleaved, big-endian payload into per-channel scratch buffers. Not
+    // zeroed (64 KB on the real-time stack at the defaults): only [0, channels) x [0, samples) is
+    // written and handed on.
+    std::array<std::array<float, MaxSamples>, MaxChannels> scratch;  // NOLINT(cppcoreguidelines-pro-type-member-init)
 
     size_t offset = 0;
     for (uint16_t s = 0; s < samples; ++s) {
@@ -183,7 +184,8 @@ void aaf_v1_stream_deserialize(
         return;
     }
     Nanoseconds const pts = aaf_v1_account_packet(ctx, pdu, now, samples);
-    std::array<float, MaxChannels * MaxSamples> scratch{};
+    // Not zeroed (64 KB on the stack at the defaults): the decoder writes every sample handed on.
+    std::array<float, MaxChannels * MaxSamples> scratch;  // NOLINT(cppcoreguidelines-pro-type-member-init)
     aaf_decode_lanes(payload, ctx.format, ctx.channel_count, samples, scratch);
     for (uint16_t ch = 0; ch < ctx.channel_count; ++ch) {
         on_audio(static_cast<uint8_t>(ch), std::span<float>{scratch.data() + (ch * samples), samples}, pts, ctx.sample_period());

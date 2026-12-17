@@ -234,7 +234,8 @@ void aaf_stream_deserialize(
         return;
     }
     uint64_t const pts = aaf_account_packet(ctx, pdu, gptp_now_ns, samples);
-    std::array<float, MaxChannels * MaxSamples> scratch{};
+    // Not zeroed (64 KB on the stack at the defaults): the decoder writes every sample handed on.
+    std::array<float, MaxChannels * MaxSamples> scratch;  // NOLINT(cppcoreguidelines-pro-type-member-init)
     aaf_decode_lanes(payload, ctx.format, ctx.channel_count, samples, scratch);
     for (uint16_t ch = 0; ch < ctx.channel_count; ++ch) {
         on_audio(static_cast<uint8_t>(ch), std::span<float>{scratch.data() + (ch * samples), samples}, pts, ctx.sample_period_ns);
@@ -300,7 +301,8 @@ void aaf_stream_deserialize(
     if (aaf_samples_in_packet<MaxChannels, MaxSamples>(ctx, payload.size()) == 0) {
         return;
     }
-    std::array<float, MaxChannels * MaxSamples> scratch{};
+    // Not zeroed (64 KB on the stack at the defaults): the decoder writes every sample handed on.
+    std::array<float, MaxChannels * MaxSamples> scratch;  // NOLINT(cppcoreguidelines-pro-type-member-init)
     aaf_stream_deserialize_with(ctx, pdu, payload, now, on_audio, scratch);
 }
 

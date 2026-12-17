@@ -17,6 +17,7 @@
 #include "statusbar/avtp/avtp_aaf_v1.hpp"
 #include "statusbar/avtp/avtp_stream_common.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -95,7 +96,7 @@ auto aaf_v1_stream_serialize(
     uint16_t samples_per_channel,
     uint64_t gptp_now_ns,
     AudioSource const& get_audio) -> size_t
-{
+{  // NOLINT(statusbar-block-statements) one AVTPDU built in wire order
     uint16_t const channels = ctx.channel_count;
     size_t const bps = aaf_bytes_per_sample(ctx.format);
     if (!is_valid_aaf_serialize_params<MaxChannels, MaxSamples>(samples_per_channel, channels, bps)) {
@@ -109,9 +110,11 @@ auto aaf_v1_stream_serialize(
 
     ctx.build_packet_header(pdu, samples_per_channel, gptp_now_ns);
 
-    // Collect float samples from source into per-channel scratch buffers
-    std::array<std::array<float, MaxSamples>, MaxChannels> scratch{};
+    // Collect float samples from source into per-channel scratch buffers. Only the region the
+    // encoder reads is zeroed (the array lives on the real-time stack), so unfilled dest is silence.
+    std::array<std::array<float, MaxSamples>, MaxChannels> scratch;  // NOLINT(cppcoreguidelines-pro-type-member-init)
     for (uint16_t ch = 0; ch < channels; ++ch) {
+        std::fill_n(scratch[ch].data(), samples_per_channel, 0.0F);
         get_audio(static_cast<uint8_t>(ch), std::span<float>{scratch[ch].data(), samples_per_channel});
     }
 

@@ -167,7 +167,8 @@ void am824_deserialize_mbla(
     if (samples == 0) {
         return;
     }
-    std::array<float, MaxChannels * MaxSamples> scratch{};
+    // Not zeroed (a large array on the stack at the defaults): the decoder writes every sample handed on.
+    std::array<float, MaxChannels * MaxSamples> scratch;  // NOLINT(cppcoreguidelines-pro-type-member-init)
     am824_decode_mbla_lanes(payload, ctx.config.channel_count, samples, scratch);
     uint64_t const base_pts = ctx.compute_base_pts_ns();
     for (uint8_t ch = 0; ch < ctx.config.channel_count; ++ch) {
@@ -193,7 +194,8 @@ void am824_deserialize_mbla(
     if (samples == 0) {
         return;
     }
-    std::array<float, MaxChannels * MaxSamples> scratch{};
+    // Not zeroed (a large array on the stack at the defaults): the decoder writes every sample handed on.
+    std::array<float, MaxChannels * MaxSamples> scratch;  // NOLINT(cppcoreguidelines-pro-type-member-init)
     am824_decode_mbla_lanes(payload, ctx.config.channel_count, samples, scratch);
     Nanoseconds const base_pts = ctx.compute_base_pts();
     for (uint8_t ch = 0; ch < ctx.config.channel_count; ++ch) {
@@ -204,12 +206,14 @@ void am824_deserialize_mbla(
 /// The scratch of the mixed deserializer: one lane per channel in each store (lane ch
 /// at ch * samples), with a fill count per lane, since a channel yields at most one
 /// sample, or three MIDI bytes, per data block and not every data block carries one.
+/// Only the counts start at zero: a lane is read no further than its count. Declare one
+/// without braces, since `{}` would clear the stores too.
 template <size_t MaxChannels, size_t MaxSamples>
 struct Am824MixedLanes
 {
-    std::array<float, MaxChannels * MaxSamples> audio{};
+    std::array<float, MaxChannels * MaxSamples> audio;
     std::array<size_t, MaxChannels> audio_count{};
-    std::array<uint8_t, MaxChannels * MaxSamples * 3> midi{};
+    std::array<uint8_t, MaxChannels * MaxSamples * 3> midi;
     std::array<size_t, MaxChannels> midi_count{};
 
     [[nodiscard]] auto audio_lane(uint8_t ch, size_t samples) noexcept -> std::span<float>
@@ -277,7 +281,7 @@ void am824_deserialize_mixed(
         return;
     }
     uint64_t const base_pts = ctx.compute_base_pts_ns();
-    Am824MixedLanes<MaxChannels, MaxSamples> lanes{};
+    Am824MixedLanes<MaxChannels, MaxSamples> lanes;  // NOLINT(cppcoreguidelines-pro-type-member-init)
     for (size_t s = 0; s < samples; ++s) {
         for (uint8_t ch = 0; ch < ctx.config.channel_count; ++ch) {
             ieee::quadlet_t q{};

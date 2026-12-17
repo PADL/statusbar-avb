@@ -5,6 +5,7 @@
 
 #include "statusbar/test/test.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 
@@ -144,6 +145,25 @@ TEST(aaf_v1_stream_output_ser, invalid_params_return_zero)
         aaf_v1_stream_serialize(ctx, pdu, std::span<uint8_t>(small_buf), 6, 1'000'000'000ULL, [](uint8_t, std::span<float>) {});
 
     EXPECT_EQ(written, 0U);
+}
+
+// A packet get_audio leaves unfilled is silence, also right after a full one whose samples the
+// scratch on the stack still holds.
+TEST(aaf_v1_stream_output_ser, a_source_that_fills_nothing_sends_silence)
+{
+    AafV1StreamOutputContext ctx{StreamId{}, AafFormat::float_32bit, AafSampleRate::rate_48_khz, 2, 32, 2'000'000};
+    AafV1Pdu pdu{};
+    std::array<uint8_t, 2 * 6 * 4> payload{};
+    for (float const level : {0.5F, 0.0F}) {
+        size_t const bytes = aaf_v1_stream_serialize(
+            ctx, pdu, std::span<uint8_t>(payload), 6, 1'000'000'000ULL, [&](uint8_t, std::span<float> dest) {
+                if (level != 0.0F) {
+                    std::ranges::fill(dest, level);
+                }
+            });
+        EXPECT_EQ(bytes, payload.size());
+        EXPECT_EQ(std::ranges::all_of(payload, [](uint8_t const octet) { return octet == 0; }), level == 0.0F);
+    }
 }
 
 TEST_MAIN(statusbar_avtp, avtp_aaf_v1_stream_output_test)

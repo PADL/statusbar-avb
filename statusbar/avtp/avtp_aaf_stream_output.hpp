@@ -15,6 +15,7 @@
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/avtp/avtp_stream_common.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -180,7 +181,9 @@ auto aaf_stream_serialize(
     if (!is_valid_aaf_serialize_params<MaxChannels, MaxSamples>(samples_per_channel, ctx.channel_count, bps)) {
         return 0;
     }
-    std::array<float, MaxChannels * MaxSamples> scratch{};
+    // Only the region the encoder reads is zeroed, so a dest get_audio leaves unfilled is silence.
+    std::array<float, MaxChannels * MaxSamples> scratch;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+    std::fill_n(scratch.data(), size_t{samples_per_channel} * ctx.channel_count, 0.0F);
     return aaf_stream_serialize_with(ctx, pdu, payload, samples_per_channel, gptp_now_ns, get_audio, scratch);
 }
 

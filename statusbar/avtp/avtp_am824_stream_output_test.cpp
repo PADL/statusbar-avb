@@ -190,6 +190,29 @@ TEST(am824_stream_output_mbla, stereo_6_samples)
     EXPECT_TRUE(std::abs(decoded - test_val) < 0.001f);
 }
 
+// A packet get_audio leaves unfilled is silence, also right after a full one whose samples the
+// scratch on the stack still holds.
+TEST(am824_stream_output_mbla, a_source_that_fills_nothing_sends_silence)
+{
+    StreamId const sid{};
+    Am824StreamOutputContext ctx{sid, Am824SampleRate::rate_48_khz, 2, 2'000'000};
+    Am824Pdu pdu{};
+    pdu.init(sid, 2, Am824SampleRate::rate_48_khz);
+    std::array<uint8_t, 2 * 6 * 4> payload{};
+    for (float const level : {0.5F, 0.0F}) {
+        size_t const bytes =
+            am824_serialize_mbla(ctx, pdu, std::span{payload}, 6, 100'000'000U, [&](uint8_t, std::span<float> dest) {
+                if (level != 0.0F) {
+                    std::ranges::fill(dest, level);
+                }
+            });
+        EXPECT_EQ(bytes, payload.size());
+        ieee::quadlet_t last{};
+        span_load(last, std::span<uint8_t const>{payload}.last<4>());
+        EXPECT_EQ(am824_sample_to_float(parse_am824_quadlet(last)) == 0.0F, level == 0.0F);
+    }
+}
+
 TEST(am824_stream_output_mbla, variable_sample_counts)
 {
     StreamId sid{};
@@ -282,6 +305,32 @@ TEST(am824_stream_output_mixed, audio_plus_midi)
     EXPECT_EQ(n, 2);
     EXPECT_EQ(midi_out[0], 0x90);
     EXPECT_EQ(midi_out[1], 0x3C);
+}
+
+// The audio channels of a mixed packet are silence too when get_audio leaves them unfilled.
+TEST(am824_stream_output_mixed, a_source_that_fills_nothing_sends_silence)
+{
+    StreamId const sid{};
+    Am824StreamOutputContext ctx{sid, Am824SampleRate::rate_48_khz, 2, 2'000'000};
+    Am824Pdu pdu{};
+    pdu.init(sid, 2, Am824SampleRate::rate_48_khz);
+    std::array<Am824ChannelType, 2> const types{Am824ChannelType::mbla, Am824ChannelType::mbla};
+    std::array<uint8_t, 2 * 6 * 4> payload{};
+    auto const no_midi = [](uint8_t, uint8_t, uint8_t*) -> uint8_t { return 0; };
+    auto const no_smpte = [](uint8_t, uint8_t, std::array<uint8_t, 3>&) -> uint8_t { return 0; };
+    for (float const level : {0.5F, 0.0F}) {
+        auto const audio = [&](uint8_t, std::span<float> dest) {
+            if (level != 0.0F) {
+                std::ranges::fill(dest, level);
+            }
+        };
+        size_t const bytes =
+            am824_serialize_mixed(ctx, pdu, std::span{payload}, 6, 100'000'000U, std::span{types}, audio, no_midi, no_smpte);
+        EXPECT_EQ(bytes, payload.size());
+        ieee::quadlet_t last{};
+        span_load(last, std::span<uint8_t const>{payload}.last<4>());
+        EXPECT_EQ(am824_sample_to_float(parse_am824_quadlet(last)) == 0.0F, level == 0.0F);
+    }
 }
 
 TEST(am824_stream_output_mixed, audio_plus_smpte)
