@@ -1214,6 +1214,7 @@ class DescriptorStorageHandler : public AemEntityHandler
             return atdecc::AEM_STATUS_BAD_ARGUMENTS;
         }
 
+        // No room to keep the selection: refused before the application re-clocks.
         if (find_clock_domain_state(ref.descriptor_index) == nullptr &&
             clock_domain_states_.size() == clock_domain_states_.capacity()) {
             return atdecc::AEM_STATUS_NO_RESOURCES;
