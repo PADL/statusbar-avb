@@ -284,6 +284,12 @@ void bridge_declares_domain(KitUnderTest& kit, DomainInfo const& domain, uint16_
     }
 }
 
+/// Whether ADP is advertising (NanoAvbAdpAdvertiser started, Milan v1.3 Table 5.54's DELAY or WAITING).
+auto adp_advertising(nanoavb::NanoAvbAdpAdvertiser const& adp) -> bool
+{
+    return adp.state() == nanoavb::AdpAdvertiserState::Advertising;
+}
+
 }  // namespace
 
 TEST(avb_entity_kit_domain, a_started_kit_follows_the_domain_it_adopts)
@@ -590,41 +596,41 @@ TEST(avb_entity_kit_maap, a_link_up_while_the_link_is_up_is_a_repeat_and_a_resta
 // listener"; and 4.3.5.1: its output streams use addresses MAAP allocated.
 TEST(avb_entity_kit_maap, the_first_entity_available_waits_for_the_talker_addresses)
 {
-    // A Milan listener that hears ENTITY_AVAILABLE while the block is still
+    // A Milan listener that receives ENTITY_AVAILABLE while the block is still
     // being probed probes at once, is told TALKER_DEST_MAC_FAIL and sits out
     // TMR_RETRY. Under the hold the host's Link Up starts ADP held, its
     // TMR_DELAY running, and owes the ENTITY_AVAILABLE; the acquirer's ready
     // callback releases it. A Link Down cancels the debt and the next Link Up
     // incurs it again. Driven at the host, since the fixture's MAAP socket
     // never opens (see below).
-    using nanoavb::AdpAdvertiserState;
     KitUnderTest kit{make_config(2, "milan13")};
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     auto& host = kit->host();
-    auto& adp = host.components().adp_advertiser;
+    auto const advertising = [&host] { return adp_advertising(host.components().adp_advertiser); };
+    auto const held = [&host] { return host.components().adp_advertiser.held(); };
     host.hold_adp(true);
     host.on_link_up(TimePoint{std::chrono::seconds{2}});
-    EXPECT_TRUE(adp.state() == AdpAdvertiserState::Advertising && adp.held());  // its TMR_DELAY runs, held
+    EXPECT_TRUE(advertising() && held());  // its TMR_DELAY runs, held
     EXPECT_TRUE(host.adp_owed());
     host.release_adp(TimePoint{std::chrono::seconds{3}});  // the block is defended
-    EXPECT_TRUE(adp.state() == AdpAdvertiserState::Advertising && !adp.held());
+    EXPECT_TRUE(advertising() && !held());
     EXPECT_FALSE(host.adp_owed());
     host.release_adp(TimePoint{std::chrono::seconds{3}});  // a re-defend owes nothing
-    EXPECT_TRUE(adp.state() == AdpAdvertiserState::Advertising);
+    EXPECT_TRUE(advertising());
 
     host.on_link_down(TimePoint{std::chrono::seconds{4}});
     EXPECT_FALSE(host.adp_owed());
-    EXPECT_TRUE(adp.state() != AdpAdvertiserState::Advertising);
+    EXPECT_FALSE(advertising());
     host.on_link_up(TimePoint{std::chrono::seconds{5}});
     EXPECT_TRUE(host.adp_owed());  // the bounce asks again
     host.on_link_down(TimePoint{std::chrono::seconds{6}});
     EXPECT_FALSE(host.adp_owed());  // and a Link Down before the defend cancels it
     host.release_adp(TimePoint{std::chrono::seconds{7}});
-    EXPECT_TRUE(adp.state() != AdpAdvertiserState::Advertising);  // nothing owed: stays down
+    EXPECT_FALSE(advertising());  // nothing owed: stays down
 
     host.hold_adp(false);
     host.on_link_up(TimePoint{std::chrono::seconds{8}});
-    EXPECT_TRUE(adp.state() == AdpAdvertiserState::Advertising);  // no hold: at once, as a static kit
+    EXPECT_TRUE(advertising());  // no hold: at once, as a static kit
     EXPECT_FALSE(host.adp_owed());
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{9}}));
 }
