@@ -157,6 +157,7 @@ inline constexpr uint8_t PTP_TC = 3;
 //
 
 /// A stream's reserved bandwidth in kbit/s, rounded up:
+/// wire_frame_size * 8 * max_interval_frames * @p intervals_per_sec / 1000
     return static_cast<uint32_t>((bits_per_sec + 999U) / 1000U);
 }
 
