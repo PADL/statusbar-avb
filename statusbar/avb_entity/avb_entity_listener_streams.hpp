@@ -8,11 +8,11 @@
 ///
 /// Owns N per-stream RX slots (each holding the kind-matching AM824/AAF
 /// deserialize context shaped by its StreamSpec, its RX telemetry, and its
-/// IEEE 1722.1 STREAM_INPUT health counters) and the borrowed RX socket
-/// handle, plus the methods that decode one received stream frame, gate it to
+/// IEEE 1722.1 STREAM_INPUT health counters) and the borrowed StreamPort,
+/// plus the methods that decode one received stream frame, gate it to
 /// the connected stream, update the counters, and hand the accepted audio to
 /// a StreamRxAudioSink. Runs on the reactor/RX thread (on_stream_rx_frame is
-/// invoked by the entity's StreamRxHandler; the ACMP connect/disconnect
+/// invoked by drain_rx; the ACMP connect/disconnect
 /// methods are wired as the acmp_listener connection callbacks).
 ///
 /// Entity Construction Kit phase 1: the input table is no longer two fixed
@@ -39,6 +39,7 @@
 #include "statusbar/avtp/avtp_crf_stream_input.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_published.hpp"
+#include "statusbar/itc/itc_spin_lock.hpp"
 #include "statusbar/itc/itc_telemetry_counter.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
 #include "statusbar/nanoavb/nanoavb_memory_map.hpp"
@@ -157,10 +158,6 @@ struct ListenerStreamSlot
     /// decode for counters only (and the raw-byte StreamRxAudioSink, if any).
     StreamConsumeFn consume{};
 
-    /// The same hand-off with its times as avtp::Nanoseconds
-    /// (set_consume_timed). Either, both or neither may be set.
-    StreamTimedConsumeFn consume_timed{};
-
     /// Per-stream CRF ingest (kit phase 3): receives each CRF timestamp with
     /// the local receive time, the PDU's mr bit and its source generation —
     /// feed for media-clock recovery. CRF slots only.
@@ -200,6 +197,9 @@ struct ListenerStreamSlot
     /// Their Milan observation-interval form (reactor thread only).
     StreamInputIntervals intervals{};
 
+    /// The RX thread's per-frame work (try_lock, never waits) against the reactor's reformat_stream
+    /// and consumer changes (lock).
+    itc::SpinLock guard{};
 };
 
 /// The timed packet for @p frames whole frames of an accepted AAF payload presented from @p pts_ns,
@@ -407,17 +407,13 @@ struct ListenerStreams
     /// each decoded channel is delivered as floats with its reconstructed
     /// presentation time. Callable before or after the slot exists — the code
     /// is a menu, the model is the selection: an index the model never
-    /// declares stays pending and inert (never an error). RX-thread callback.
+    /// declares stays pending and inert (never an error). RX-thread callback. Reactor thread: it
+    /// locks the slot, so never call it from a consumer.
     void set_consume(uint16_t stream_index, StreamConsumeFn fn);
-
-    /// set_consume() for a consumer that takes its times as avtp::Nanoseconds.
-    /// It is kept beside a set_consume() consumer for the same stream, not in
-    /// place of it. Same pending and menu/selection semantics.
-    void set_consume_timed(uint16_t stream_index, StreamTimedConsumeFn fn);
 
     /// Register a per-stream CRF timestamp consumer for STREAM_INPUT
     /// @p stream_index (a CRF input slot). Same menu/selection + pending
-    /// semantics as set_consume. RX-thread callback.
+    /// semantics as set_consume (never called from a consumer). RX-thread callback.
     void set_crf(uint16_t stream_index, StreamCrfFn fn);
 
     /// Register a media clock timestamp consumer for AM824 STREAM_INPUT @p stream_index: it is
@@ -467,13 +463,9 @@ struct ListenerStreams
     [[nodiscard]] auto slot_of(StreamKind kind) noexcept -> ListenerStreamSlot*;
     [[nodiscard]] auto slot_of(StreamKind kind) const noexcept -> ListenerStreamSlot const*;
 
-    /// Receive on @p port - the entity's stream port, already open - joined
-    /// to @p static_groups up front (pass zero MACs when every join is
-    /// dynamic, i.e. made on ACMP connect), and hand its drain handler to
-    /// @p reactor. When @p keep_handler is true the handler is returned
-    /// instead of added, so the entity can drain it from a dedicated
-    /// SCHED_FIFO RX timer (drain_rx with the timer's wake time). One call
-    /// from the owning entity's start().
+    /// Receive from @p port (outliving this and the handler) joined to @p static_groups
+    /// (only the first join's failure fails); add its drain handler to @p reactor, or
+    /// with @p keep_handler, or on a single-threaded port, return it for the host to drive. Reactor thread.
     ///
     /// @p avb_interface: the AVB interface @p port is the stream port of, its inputs' frames received
     /// there and their groups joined there (interface 0 by default); one call per interface. A
@@ -520,20 +512,14 @@ struct ListenerStreams
     /// @p gptp_now_ns is the receive time on the stream timeline (interface 0's gPTP time unless
     /// interface 0 was told an offset: set_interface_time_offset), whichever interface the frame came
     /// in on. The input's interface's offset is added, and that is the time its deserialize anchor,
-    /// its LATE/EARLY classification and its own consumers are given. Reactor/RX thread.
+    /// its LATE/EARLY classification and its own consumers are given.
     void on_stream_rx_frame(std::span<uint8_t const> frame, int64_t gptp_now_ns);
-
-    /// on_stream_rx_frame() told the receive time as avtp::Nanoseconds, a count
-    /// on the stream timeline that is never below zero.
-    void on_stream_rx_frame(std::span<uint8_t const> frame, avtp::Nanoseconds now);
-
-    /// True if @p frame belongs to the stream currently connected to STREAM_INPUT
-    /// @p stream_index: the slot's published connection is set and the
-    /// stream_id at offset 4 matches it. RX thread.
-    [[nodiscard]] auto frame_is_for_listener(uint16_t stream_index, std::span<uint8_t const> frame) const -> bool;
     /// @p slot's AVB interface's gPTP time less interface 0's, as last told.
     [[nodiscard]] static auto time_offset_of(ListenerStreamSlot const& slot) noexcept -> avtp::Nanoseconds;
 
+    /// on_stream_rx_frame() told the receive time as avtp::Nanoseconds, a count
+    /// on the stream's timeline that is never below zero.
+    void on_stream_rx_frame(std::span<uint8_t const> frame, avtp::Nanoseconds const now) { on_stream_rx_frame(frame, now.count()); }
 
     void receive_aaf(
         ListenerStreamSlot& slot, avtp::AafStreamInputContext& ctx, std::span<uint8_t const> frame, int64_t gptp_now_ns);
@@ -624,6 +610,15 @@ struct ListenerStreams
         int64_t gptp_now_ns,
         InputChannelSources const& sources,
         uint64_t& pts_first) -> uint64_t;
+    /// The accepted AAF audio to the raw sink there is, for an input that hands its channels on
+    /// as they are: at the opened width.
+    void offer_aaf_to_sink_as_it_is(ListenerStreamSlot const& slot, std::span<uint8_t const> audio);
+    /// The accepted AM824 audio to the raw sink, by the input's channel table when it has one.
+    void offer_am824_to_sink(ListenerStreamSlot const& slot, std::span<uint8_t const> audio);
+    /// @p audio, frames of @p carried samples each as long as @p silence, to the raw sink as
+    /// frames of the slot's opened width by @p sources.
+    void offer_routed_to_sink(
+        ListenerStreamSlot const& slot,
         StreamAudioFormat format,
         std::span<uint8_t const> audio,
         uint16_t carried,
@@ -906,7 +901,6 @@ struct ListenerStreams
     /// Keep a registration for a slot that does not exist (yet, or any more)
     /// under its stream index, replacing one already kept for that index.
     void defer_consume(uint16_t stream_index, StreamConsumeFn fn);
-    void defer_consume_timed(uint16_t stream_index, StreamTimedConsumeFn fn);
     void defer_crf(uint16_t stream_index, StreamCrfFn fn);
     /// As defer_crf(); false when there is no room to keep it.
     [[nodiscard]] auto defer_media_timestamps(uint16_t stream_index, StreamMediaTimestampFn fn) -> bool;
@@ -915,11 +909,34 @@ struct ListenerStreams
     [[nodiscard]] static auto shape(ListenerStreamSlot& slot, StreamSpec const& spec) -> Status;
     /// Apply @p spec to the newly shaped @p slot, bind its pending callbacks and tell the input hook.
     void begin_slot(ListenerStreamSlot& slot, StreamSpec const& spec);
-
-    /// open_stream() but for the notice: the slot and its deserializer.
-    auto open_slot(StreamSpec const& spec) -> Status;
-    /// A fresh slot for @p spec, its margin histogram sized for this listener.
-    auto new_slot(StreamSpec const& spec) -> ListenerStreamSlot&;
+    /// Re-shape @p slot for @p spec through a trial, swapped in under the slot's guard; a new format is told.
+    [[nodiscard]] auto reshape(ListenerStreamSlot& slot, StreamSpec const& spec) -> Status;
+    /// Move @p trial's deserializers and @p spec's format into @p slot. Under the guard.
+    static void adopt_shape(ListenerStreamSlot& slot, ListenerStreamSlot const& trial, StreamSpec const& spec) noexcept;
+    /// Receive one frame told @p rx_now (false: none queued): through rx_buf_ on a serialized
+    /// port, else in place (rawnet's sides share nothing; a single-threaded port has one user).
+    [[nodiscard]] auto receive_one(StreamPort& port, int64_t gptp_now_ns, net::RxTimePoint rx_now) -> bool;
+    /// One frame decoded where the port holds it, then released: false when none was queued.
+    [[nodiscard]] auto receive_in_place(StreamPort& port, int64_t gptp_now_ns, net::RxTimePoint rx_now) -> bool;
+    /// One frame out of the port into rx_buf_: the AVTPDU length, 0 for a
+    /// frame that was not AVTP (read and released all the same), nullopt
+    /// when nothing was queued. Holds the port guard for exactly that - the
+    /// decode happens outside it. @p rx_now is the RX clock drain_rx was told.
+    [[nodiscard]] auto take_rx_frame(StreamPort& port, net::RxTimePoint rx_now) -> std::optional<size_t>;
+    /// and stamped @p gptp_now_ns: how many the port gave.
+    [[nodiscard]] auto drain_frames(StreamPort& port, int64_t gptp_now_ns, net::RxTimePoint rx_now) -> size_t;
+    /// One drain_rx pass is one port cycle: begin resets the XDP backend's
+    /// per-cycle receive budget, end refills its ring. Each under the guard.
+    static void begin_port_cycle(StreamPort& port);
+    void end_port_cycle(StreamPort& port);
+    /// Ends of a port's cycle the port refused (cycle_ends_refused), counted by the RX thread.
+    std::atomic<uint64_t> cycle_ends_refused_{0};
+    /// Where @p frame's AVTPDU lies (at most rx_buf_'s size), empty for a frame that is not AVTP.
+    [[nodiscard]] auto avtpdu_of(std::span<uint8_t const> frame) const noexcept -> std::span<uint8_t const>;
+    /// The AVTPDU of @p frame into rx_buf_: its length, 0 for a frame that is not AVTP.
+    [[nodiscard]] auto copy_avtpdu(std::span<uint8_t const> frame) -> size_t;
+    /// Frames per drain_rx call at most, so a flood cannot pin the RX thread.
+    static constexpr size_t MAX_DRAIN_PER_CALL = 256;
 
     // --- References / collaborators (bound at construction) --------------------
     uint32_t lock_tolerance_ns_;  ///< MEDIA_LOCKED step tolerance
@@ -929,15 +946,14 @@ struct ListenerStreams
     nanoavb::NanoAvbComponents& components_;  ///< for acmp_listener (connection state) + msrp_handler (reservation)
     WakeTime<MediaGptpClock> last_gptp_ns_;
     /// Told what each input receives (set_on_input_changed). Reactor thread.
-    InputChangedFn on_input_changed_{};
     /// Where accepted listener audio goes (today the WAN tunnel). The listener does
     /// not know what the sink does with it. Nullable.
     StreamRxAudioSink* audio_sink_{nullptr};
-    /// Each AVB interface's stream port (outlives this class), null where none is attached. Set by
-    /// attach_rx; used to drain, and to join/leave a remote talker's stream multicast group on
-    /// connect/disconnect.
+    /// Timestamped raw sink (a host that moves the bytes undecoded). Nullable.
     StreamRxTimedAudioSink* timed_sink_{nullptr};
+    /// leave a remote talker's stream group on connect/disconnect. Borrowed.
     std::array<StreamPort*, nanoavb::MAX_AVB_INTERFACES> ports_{};
+    /// Each AVB interface's gPTP time less interface 0's (set_interface_time_offset).
     std::array<std::atomic<int64_t>, nanoavb::MAX_AVB_INTERFACES> interface_time_offset_ns_{};
     /// Each AVB interface held out of the redundant pairs (set_interface_usable: false holds it).
     std::array<std::atomic<bool>, nanoavb::MAX_AVB_INTERFACES> interface_held_{};
@@ -954,33 +970,18 @@ struct ListenerStreams
     /// covers a full AVB stream frame; drain_rx is single-threaded so one buffer is enough.
     static constexpr size_t RX_FRAME_OCTETS = 2048;
     std::array<uint8_t, RX_FRAME_OCTETS> rx_buf_{};
-    /// One frame out of the port into rx_buf_: the AVTPDU length, 0 for a
-    /// frame that was not AVTP (taken and released all the same), nullopt
-    /// when nothing was queued. The two have to differ: drain_rx ends its
-    /// pass on an empty port, never on a frame it has no use for. Holds the
-    /// port guard for exactly that - the decode happens outside it.
-    /// @p rx_now is the RX clock as drain_rx read it once for the pass:
-    /// the port is told it (net::EthernetPort::rx_start(now)), not asked.
-    [[nodiscard]] auto take_rx_frame(StreamPort& port, net::RxTimePoint rx_now) -> std::optional<size_t>;
-    /// The handler that drains @p port for attach_rx(), with @p static_groups joined; a group the
-    /// port would not join is warned of, since its frames will not arrive.
-    [[nodiscard]] auto make_rx_handler(StreamPort& port, std::span<ieee::Eui48 const> static_groups, uint16_t avb_interface)
-        -> std::unique_ptr<StreamRxHandler>;
-    /// One pass over the frames queued on AVB interface @p avb_interface's port (drain_rx's per port).
-    auto drain_port(uint16_t avb_interface, realtime::GptpClock0::time_point gptp_now, net::RxTimePoint rx_now) -> size_t;
-    /// The frames of one pass, up to MAX_DRAIN_PER_CALL, each told @p rx_now
-    /// and stamped @p now: how many the port gave.
-    [[nodiscard]] auto drain_frames(StreamPort& port, avtp::Nanoseconds now, net::RxTimePoint rx_now) -> size_t;
-    /// One drain_rx pass is one port cycle: begin resets the XDP backend's
-    /// per-cycle receive budget, end refills its ring. Each under the guard.
-    static void begin_port_cycle(StreamPort& port);
-    void end_port_cycle(StreamPort& port);
-    /// Ends of a port's cycle the port refused (cycle_ends_refused), counted by the RX thread.
-    std::atomic<uint64_t> cycle_ends_refused_{0};
-    /// The AVTPDU of @p frame into rx_buf_: its length, 0 for a frame that is not AVTP.
-    [[nodiscard]] auto copy_avtpdu(std::span<uint8_t const> frame) -> size_t;
-    /// Frames per drain_rx call at most, so a flood cannot pin the RX thread.
-    static constexpr size_t MAX_DRAIN_PER_CALL = 256;
+
+    /// Per-stream stopped states (see set_stream_stopped).
+    std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> stream_stopped_{};
+    /// Per-stream format words (see set_stream_format); 0 = as opened.
+    std::array<std::atomic<uint64_t>, MAX_ENTITY_STREAMS> stream_format_{};
+    /// Per-stream channel tables (see set_channel_sources): read only while the stream's
+    /// channels_routed_ is set.
+    std::array<std::array<std::atomic<uint8_t>, MAX_ROUTED_CHANNELS>, MAX_ENTITY_STREAMS> channel_source_{};
+    std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> channels_routed_{};
+    /// Room for one AVTPDU's audio widened for the sink: 24 samples of 16
+    /// channels of 32 bits, the largest Milan frame an input here is opened for.
+    static constexpr size_t SINK_SCRATCH_OCTETS = 2048;
 
     // --- Owned RX state --------------------------------------------------------
     /// The RX slots (atomics inside: constructed in place, never moved/erased).
@@ -994,10 +995,7 @@ struct ListenerStreams
     {
         uint16_t stream_index{0};
         StreamConsumeFn fn{};
-        StreamTimedConsumeFn timed{};
     };
-    /// The entry kept for @p stream_index, made if there is room; nullptr when there is none.
-    [[nodiscard]] auto pending_consume_for(uint16_t stream_index) -> PendingConsume*;
     sg14::inplace_vector<PendingConsume, MAX_ENTITY_STREAMS> pending_consume_{};
     struct PendingCrf
     {
