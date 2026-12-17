@@ -1718,6 +1718,7 @@ void AvbEntityKit::rejoin_static_rx_groups()
     if (listener_ == nullptr || !stream_ports_[0].valid()) {
         return;
     }
+    // Under the guard where it is held. The port counts memberships: one per input, a changed group swapped.
     StreamPort::Guard const guard{stream_ports_[0]};
     for (size_t i = 0; i < rx_static_groups_.size() && i < listener_specs_.size(); ++i) {
         auto const group = static_rx_group(listener_specs_[i]);
@@ -1725,9 +1726,19 @@ void AvbEntityKit::rejoin_static_rx_groups()
             swap_static_rx_group(rx_static_groups_[i], group);
         }
     }
+}
+
+void AvbEntityKit::swap_static_rx_group(ieee::Eui48& held, ieee::Eui48 const& group)
+{
+    if (held.is_set()) {
+        // A group the port did not hold is left as it is: nothing to undo.
+        (void)stream_ports_[0].port().leave_multicast(held);
+    }
+    if (group.is_set()) {
         // Best effort, as the RX handler's joins at the start: a group not joined only keeps its frames away.
         (void)stream_ports_[0].port().join_multicast(group);
     }
+    held = group;
 }
 
 auto AvbEntityKit::talkers_fit(uint16_t const index, uint64_t const word) const noexcept -> bool
@@ -2594,8 +2605,6 @@ void AvbEntityKit::tell_cycle_time(int64_t const now_ns, RawTimePoint const raw_
 {
     cycle_ns_ = now_ns;
     gate_.tell_time(raw_now);
-}
-{
 }
 
 void AvbEntityKit::count_link(bool const up) noexcept
@@ -3852,6 +3861,9 @@ void AvbEntityKit::restore_srp_state(TimePoint const now)
         // The stream addresses are valid until MAAP, where it runs, says they
         // are not: an earlier run's stop left them marked as given up.
         host_.components().msrp(i).set_talker_addresses_valid(true);
+        // The VID in force, registered on every start: stop() withdraws it with
+        // the rest, but the Domain adopted from the wire outlives a stop, and
+        // MVRP must say what the MSRP Domain declares.
         host_.register_vlan(i, current_vlan_id(i), now);
     }
 }
@@ -4223,8 +4235,32 @@ void AvbEntityKit::bind_listener_vlan(net::vlan::VlanControl& control, int const
 #endif
 
 auto AvbEntityKit::stop(TimePoint const now) -> Status
+{  // NOLINT(statusbar-block-statements) the stop sequence, the reverse of start's phases
+    if (listener_ != nullptr && host_.is_running()) {
+        listener_->release_connections(now);  // a Waiting declaration outlives withdraw_all()
+    }
+    stop_data_plane();
+    if (!host_.is_running()) {
+        return failure(std::make_error_code(std::errc::not_connected));
+    }
+    // Stopping the control plane runs no withdraw hook: withdraw here, so a restart starts undeclared,
+    // inactive, unconnected and gated; then the MAAP range (Table B.7 Release!, its port off the reactor),
     // then the control plane. start() builds all three again.
     withdraw_talker_streams(now);
+    drop_listener_connections(now);
+    for (auto& maap : maaps_) {
+        maap.stop(now);
+    }
+    end_start();
+    return host_.stop_control_plane(now);
+}
+
+void AvbEntityKit::stop_data_plane()
+{
+    // A control value that waited for its turn to be saved is saved now: a stop is not held back.
+    if (control_values_pacer_.take_waiting()) {
+        save_control_values();
+    }
     close_data_plane();
     notify_talker_gates();  // no slot: every gate closes
 }
@@ -4476,6 +4512,8 @@ void AvbEntityKit::close_data_plane()
 #if defined(__linux__)
     vlan_filters_.release();
 #endif
+    close_streams();                   // the port's memberships close with it
+    rx_static_groups_.clear();         // held on that port only: the next start joins them afresh
     readvertise_pending_.reset();      // a re-declaration asked for in this run: the next run declares afresh
     declaration_timer_token_.reset();  // the timer finishes
 }
