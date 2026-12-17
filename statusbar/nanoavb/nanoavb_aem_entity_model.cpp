@@ -149,7 +149,7 @@ constexpr size_t DISPATCH_TABLE_SIZE = 0x80;
 /// point to the SAME handler method but different table slots, so the
 /// handler branches on ref.descriptor_type to distinguish direction.
 [[nodiscard]] constexpr auto build_get_dispatch_table() -> std::array<GetWireFn, DISPATCH_TABLE_SIZE>
-{
+{  // NOLINT(statusbar-block-statements) one table, a row per descriptor type
     std::array<GetWireFn, DISPATCH_TABLE_SIZE> table{};
 
     table[DESCRIPTOR_ENTITY] = &dispatch_fixed<DescriptorEntity, &AemEntityHandler::on_get_entity>;
@@ -197,7 +197,10 @@ constexpr size_t DISPATCH_TABLE_SIZE = 0x80;
     table[DESCRIPTOR_SIGNAL_TRANSCODER] = &dispatch_fixed<DescriptorSignalTranscoder, &AemEntityHandler::on_get_signal_transcoder>;
     table[DESCRIPTOR_CLOCK_DOMAIN] = &dispatch_fixed<DescriptorClockDomain, &AemEntityHandler::on_get_clock_domain>;
     table[DESCRIPTOR_CONTROL_BLOCK] = &dispatch_fixed<DescriptorControlBlock, &AemEntityHandler::on_get_control_block>;
-    table[DESCRIPTOR_TIMING] = &dispatch_fixed<DescriptorTiming, &AemEntityHandler::on_get_timing>;
+    // TIMING's ptp_instances list is a trailer wire_size() does not model
+    // inline either: without it a controller reads number_of_ptp_instances
+    // entries past the end of the response.
+    table[DESCRIPTOR_TIMING] = &dispatch_fixed_with_raw_trailer<DescriptorTiming, &AemEntityHandler::on_get_timing>;
     table[DESCRIPTOR_PTP_INSTANCE] = &dispatch_fixed<DescriptorPtpInstance, &AemEntityHandler::on_get_ptp_instance>;
     table[DESCRIPTOR_PTP_PORT] = &dispatch_fixed<DescriptorPtpPort, &AemEntityHandler::on_get_ptp_port>;
 
