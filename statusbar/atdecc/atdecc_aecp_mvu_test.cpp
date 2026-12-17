@@ -245,7 +245,6 @@ TEST(aecp_mvu, a_media_clock_reference_info_is_laid_out_as_5_4_4_4_has_it)
     span_store(std::span<uint8_t>{get_bytes}, get);
     EXPECT_TRUE((get_bytes == std::array<uint8_t, 2>{0x01, 0x02}));
 }
-
 TEST(aecp_mvu, a_system_unique_id_is_laid_out_as_figure_5_7_has_it)
 {
     MvuSystemUniqueIdPayload id{};
