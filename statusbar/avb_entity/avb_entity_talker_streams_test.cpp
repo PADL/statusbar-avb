@@ -1909,9 +1909,36 @@ TEST(raw_mr, an_aaf_frame_carries_the_media_clock_restart_bit)
     constexpr int64_t t0 = 5'000'000'000;
     talker.notify_grandmaster_changed(t0);
     auto* slot = talker.slot_for(1);
+    constexpr uint64_t AAF = 0x0205022000806000ULL;
+    constexpr uint64_t CRF = 0x041060010000BB80ULL;
+    EXPECT_TRUE(talker.open_stream(spec_of(1, CRF), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    EXPECT_TRUE(talker.toggle_media_clock_restart(1).has_value());  // pending at the stop
+    talker.close_tx();
+    EXPECT_FALSE(talker.toggle_media_clock_restart(1).has_value());
+
+    // The index reopens as AAF: its stream toggles like any other.
+    EXPECT_TRUE(talker.open_stream(spec_of(1, AAF), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    EXPECT_TRUE(talker.toggle_media_clock_restart(1).has_value());
+    talker.close_tx();
+
+    // Reopened as CRF: the toggle pending at the stop is gone, so the first PDU carries mr clear.
+    EXPECT_TRUE(talker.open_stream(spec_of(1, CRF), kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    std::array<uint64_t, 1> const ts{1'000'000};
+    EXPECT_TRUE(talker.transmit_crf_raw(*talker.slot_for(1), ts));
+    auto const sent = wire.pop_tx();
+    EXPECT_TRUE(sent.has_value());
+    auto const pdu = avtp::crf_parse_header(std::span<uint8_t const>{sent->frame}.subspan(VLAN_HEADER_LENGTH));
+    EXPECT_TRUE(pdu.has_value() && !pdu->mr());
+    EXPECT_TRUE(talker.toggle_media_clock_restart(1).has_value());
+}
+
     avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
     avb_entity::StreamRawRenderFn const refuse = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return false; };
     avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    constexpr uint64_t AAF = 0x0205022000806000ULL;
     avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
 namespace {
 
