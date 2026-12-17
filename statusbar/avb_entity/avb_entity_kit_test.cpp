@@ -92,6 +92,12 @@ auto wire(Descriptor const& desc) -> std::span<uint8_t const>
     return std::span{reinterpret_cast<uint8_t const*>(&desc), desc.wire_size()};
 }
 
+/// streams in each direction; with @p identify, CONTROL 0 is an IDENTIFY control.
+auto make_blob(
+    uint16_t const audio_outputs,
+    uint16_t const audio_inputs,
+    uint16_t const crf = 1,
+    bool const identify = false,
 {
     nanoavb::AemBlobWriter w;
     atdecc::aem::DescriptorEntity entity{};
@@ -112,6 +118,7 @@ auto wire(Descriptor const& desc) -> std::span<uint8_t const>
         }
     }
     atdecc::aem::DescriptorAvbInterface iface{};
+    iface.priority1 = priority1;
     w.add(0, DESCRIPTOR_AVB_INTERFACE, 0, make_const_span(iface));
     return w.write();
 }
@@ -3161,12 +3168,36 @@ TEST(avb_entity_kit_counters, as_path_and_avb_info_follow_gptp)
     EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO), 1);
 }
 
+// GPTP_GM_CHANGED (Milan v1.3 Section 5.3.6.3, IEEE 1722.1-2021 Clause 7.4.42.2.2) follows the grandmaster
+// in force: the first is none; lost to the Announce receipt timeout, this grandmaster-capable entity is its
+// own (one), the same one found again another, and a different one another.
+TEST(avb_entity_kit_counters, gptp_gm_changed_follows_the_grandmaster_in_force)
+{
+    MilanKit m{std::nullopt, 0x9A};
+    EXPECT_TRUE(m.start_ready());
+    auto& announces = m.kit.host().net_handlers()->gptp_handler();
+    announces.set_callbacks(nanoavb::GptpAnnounceCallbacks{
+        .grandmaster_id_changed =
+            [&m](int64_t, gptp::ClockIdentity const& gm, gptp::AnnounceMessage const&) { m.kit.notify_grandmaster_changed(gm); },
+        .grandmaster_lost = [&m](int64_t) { m.kit.notify_grandmaster_lost(); }});
     gptp::AnnounceMessage announce{};
     announce.init();
     announce.header.log_message_interval = 0;  // 1 s: lost after 3 s
     announce.grandmaster_identity = gptp::ClockIdentity{0x0011'22FF'FE33'4455ULL};
 
     int64_t t = MilanKit::steady_ns();
+    announces.observe_announce(t, announce);
+    announces.tick(t += 10'000'000'000);
+    EXPECT_FALSE(announces.has_grandmaster());
+    announces.observe_announce(t += 1'000'000'000, announce);
+    EXPECT_TRUE(announces.has_grandmaster());
+    EXPECT_EQ(counters_of(m, DESCRIPTOR_AVB_INTERFACE, 0).counters[5].get(), 2U);  // GPTP_GM_CHANGED
+
+    announce.grandmaster_identity = gptp::ClockIdentity{0x0011'22FF'FE33'6677ULL};
+    announces.observe_announce(t + 1'000'000'000, announce);
+    EXPECT_EQ(counters_of(m, DESCRIPTOR_AVB_INTERFACE, 0).counters[5].get(), 3U);
+}
+
     EXPECT_TRUE(m.start_ready());
     auto* handlers = m.kit.host().net_handlers();
     EXPECT_TRUE(handlers != nullptr);
@@ -3183,9 +3214,109 @@ TEST(avb_entity_kit_counters, as_path_and_avb_info_follow_gptp)
     int64_t const t0 = MilanKit::steady_ns();
     handlers->gptp_handler().observe_announce(t0, announce, trace);
     EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AS_PATH), 1);
+namespace {
+
+/// A bridge port declaring Class A Domains to a started kit, and registering the kit's.
+struct DomainBridge
+{
+    explicit DomainBridge(MilanKit& kit)
+        : m{kit}
+    {
+        bridge.set_send_pdu([this](std::span<uint8_t const> p) {
+            to_entity.emplace_back(p.begin(), p.end());
+            return true;
+        });
+        (void)bridge.subscribe(srp::msrp::Observer{.on_domain = [this](srp::msrp::DomainFirstValue const& fv, srp::mrp::Operation) {
+            registered.push_back(fv.sr_class_vid.get());
+        }});
+        m.kit.host().components().msrp_handler.set_send_packet([this](std::span<uint8_t const> p) {
+            to_bridge.emplace_back(p.begin(), p.end());
+            return true;
+        });
+        bridge.start(now);
+    }
+    DomainBridge(DomainBridge const&) = delete;
+    auto operator=(DomainBridge const&) -> DomainBridge& = delete;
+    DomainBridge(DomainBridge&&) = delete;
+    auto operator=(DomainBridge&&) -> DomainBridge& = delete;
+    /// The kit outlives the bridge: what it sends at its stop goes nowhere.
+    ~DomainBridge() { m.kit.host().components().msrp_handler.set_send_packet({}); }
+    /// A second of MRP traffic both ways.
+    void exchange()
+    {
+        for (int i = 0; i < 4; ++i) {
+            now += std::chrono::milliseconds(250);
+            bridge.tick(now);
+            m.kit.host().components().msrp_handler.tick(now);
+            for (auto const& p : std::exchange(to_entity, {})) {
+                m.kit.host().components().msrp_handler.receive_packet(p, now);
+            }
+            for (auto const& p : std::exchange(to_bridge, {})) {
+                bridge.receive_pdu(p, now);
+            }
+        }
+    }
+    /// The kit's streams, ACMP, Talker Advertise and MVRP all on @p vid.
+    [[nodiscard]] auto all_on(uint16_t const vid) const -> bool
+    {
+        auto& c = m.kit.host().components();
+        auto const stream = c.talker_stream(0);
+        return c.msrp_handler.domain().sr_class_vid == vid && m.kit.talker().vlan_id() == vid && stream.has_value() &&
+            stream->stream_vlan_id == vid && m.kit.make_talker_srp_info(m.kit.talker_specs()[0]).vlan_id == vid &&
+            c.mvrp_handler.get_vlan_state(vid) != nanoavb::VlanState::Unregistered;
+    }
+
+    MilanKit& m;
+    sm::TimePoint now{sm::Clock::now()};
+    srp::msrp::MsrpParticipant bridge{srp::msrp::MsrpConfig{}, 0xb1d9f};
+    std::vector<std::vector<uint8_t>> to_entity;
+    std::vector<std::vector<uint8_t>> to_bridge;
+    std::vector<uint16_t> registered;  ///< the VIDs of the kit's Domain declarations, as the bridge registered them
+};
+
+}  // namespace
+
+// An adopted Domain is told to GET_AVB_INFO's subscribers through the host's refresh (Milan v1.3 Table 5.20),
+// so only a changed answer is notified, and once: here no MSRP socket is open, the answer lists no
+// msrp_mappings, and neither the adoption nor a later refresh notifies anything.
+TEST(avb_entity_kit_domain, an_adopted_domain_notifies_avb_info_only_for_a_changed_answer)
+{
+    MilanKit m{std::nullopt, 0x34};
     EXPECT_TRUE(m.start_ready());
     std::array<uint8_t, 0> none{};
     (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    DomainBridge b{m};
+    m.aem.clear();
+    auto const before = m.kit.host().avb_info(0);
+    EXPECT_TRUE(before.msrp_mappings.empty());
+    (void)b.bridge.declare_domain(srp::msrp::DomainFirstValue{.sr_class_vid = 100}, b.now);
+    b.exchange();
+    EXPECT_TRUE(b.all_on(100));
+    EXPECT_EQ(m.kit.host().avb_info(0).msrp_mappings.size(), before.msrp_mappings.size());  // none listed
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO), 0);
+    m.kit.host().notify_port_as_capable(std::nullopt);  // a refresh with nothing changed
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO), 0);
+}
+
+namespace {
+
+/// The instant the tu tests tell the kit: any instant will do, none is read from a clock.
+constexpr auto TU_RAW = TalkerGate::RawTimePoint{std::chrono::seconds{200}};
+
+/// Whether the kit's talker sets AVTP tu at TU_RAW, the cycle told, and one second later (past Milan v1.3
+/// Annex B.1.1's window).
+auto tu_now_and_later(MilanKit& m) -> std::pair<bool, bool>
+{
+    return {m.kit.talker().timestamp_uncertain(TU_RAW), m.kit.talker().timestamp_uncertain(TU_RAW + std::chrono::seconds{1})};
+}
+
+}  // namespace
+
+// AVTP tu on the Announce path (IEEE 1722-2016 Clause 4.4.4.7): a grandmaster coming into force opens the window;
+// a grandmaster-capable entity whose Announces time out is its own grandmaster, certain at once; one with
+// priority1 255 is uncertain.
+TEST(avb_entity_kit_tu, an_announce_timeout_is_certain_for_a_capable_entity_alone)
+{
     gptp::AnnounceMessage announce{};
     announce.init();
     announce.header.log_message_interval = 0;  // 1 s: lost after 3 s
@@ -3193,19 +3324,126 @@ TEST(avb_entity_kit_counters, as_path_and_avb_info_follow_gptp)
     auto const run = [&announce](MilanKit& m) {
         EXPECT_TRUE(m.start_ready());
         m.kit.tell_cycle_time(0, TU_RAW);
+        auto& announces = m.kit.host().net_handlers()->gptp_handler();
+        announces.set_callbacks(
+            nanoavb::GptpAnnounceCallbacks{// as EntityUpkeep wires them
                                            .grandmaster_id_changed =
                                                [&m](int64_t, gptp::ClockIdentity const& gm, gptp::AnnounceMessage const&) {
+                                           .grandmaster_lost = [&m](int64_t) { m.kit.notify_grandmaster_lost(); }});
+        announces.observe_announce(1'000'000'000, announce);
+        auto const found = tu_now_and_later(m);
+        announces.tick(20'000'000'000);  // the receipt timeout
+        return std::pair{found, tu_now_and_later(m)};
+    };
+    MilanKit capable{std::nullopt, 0xA1};
+    auto const [found, lost] = run(capable);
+    EXPECT_TRUE((found == std::pair{true, false}));
+    EXPECT_TRUE((lost == std::pair{false, false}));
+
+    MilanKit incapable{std::nullopt, 0xA2, true, make_blob(1, 1, 1, false, 255)};
+    EXPECT_TRUE((run(incapable).second == std::pair{true, true}));
+}
+
+{
     gptp::AnnounceMessage announce{};
     announce.init();
+// A grandmaster the stack names, and its loss, each move the lock before GET_AVB_INFO is notified: one notification
+// carries the grandmaster with the AS_CAPABLE the lock brings (Milan v1.3 Table 5.20), not one for each.
+TEST(avb_entity_kit_gptp, a_supplied_grandmaster_and_its_lock_are_one_notification)
+{
+    StackKit k;
+    k.m.aem.clear();
+    auto const notified = [&k] { return unsolicited_count(k.m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO); };
+    k.name_stack_gm(MilanKit::steady_ns());
+    EXPECT_EQ(notified(), 1);
+    EXPECT_TRUE((k.m.kit.host().avb_info(0).flags & atdecc::aem::avb_info_flags::AS_CAPABLE) != 0);
+    k.stack.supply(MilanKit::steady_ns(), {});
+    EXPECT_EQ(notified(), 2);
+    EXPECT_TRUE((k.m.kit.host().avb_info(0).flags & atdecc::aem::avb_info_flags::AS_CAPABLE) == 0);
+}
+
     std::array<uint8_t, atdecc::aem::AemReadDescriptorCommandPayload::LENGTH> body{};
     span_store(body, read);
     auto const r = m.aem_command(atdecc::AEM_COMMAND_READ_DESCRIPTOR, body);
+// GET_AVB_INFO is notified against one baseline, what the last notification carried (Milan v1.3 Table 5.20): a
+// delay that becomes known is told once, not again by a refresh for another field; a few nanoseconds of wander
+// are not told however the refresh comes about; LINK_DELAY_NOTIFY_NS is; and a delay that becomes unknown is.
+TEST(avb_entity_kit_counters, the_link_delay_is_notified_against_the_last_notification)
+{
+    MilanKit m{std::nullopt, 0xC2};
     EXPECT_TRUE(m.start_ready());
     std::array<uint8_t, 0> none{};
     (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    auto& host = m.kit.host();
+    host.notify_port_as_capable(true);
+    m.aem.clear();
+    auto const notified = [&m] { return unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO); };
+    host.set_propagation_delay_ns(30);  // known now, below the threshold
+    host.notify_port_as_capable(true);  // a refresh for asCapable, unchanged
+    EXPECT_EQ(notified(), 1);
+    for (uint32_t const wander : {33U, 28U, 41U}) {
+        host.set_propagation_delay_ns(wander);
+        host.notify_port_as_capable(true);
+    }
+    EXPECT_EQ(notified(), 1);
+    EXPECT_EQ(host.avb_info(0).propagation_delay, 41U);  // a GET reads the link as it is
+    host.set_propagation_delay_ns(30 + LINK_DELAY_NOTIFY_NS);
+    host.notify_port_as_capable(true);
+    EXPECT_EQ(notified(), 2);
+    host.set_propagation_delay_ns(0);  // unknown again
+    EXPECT_EQ(notified(), 3);
+}
+
+// A measured delay of 0 ns is a known delay, not an unknown one: readings that wander about zero (ptp4l's below
+// zero read 0, followed_link) are one known delay that never moves LINK_DELAY_NOTIFY_NS, so only the first is told.
+TEST(avb_entity_kit_counters, a_delay_wandering_through_zero_is_notified_once)
+{
+    MilanKit m{std::nullopt, 0xC3};
     EXPECT_TRUE(m.start_ready());
     std::array<uint8_t, 0> none{};
     (void)m.aem_command(atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, none);
+    auto& host = m.kit.host();
+    host.notify_port_as_capable(true);
+    m.aem.clear();
+    ptpclient::PtpManagementState state{.status = ptpclient::PtpManagementStatus::locked};
+    for (int64_t const reading : {3, -2, 4, 0, 5, -1, 2, 0, 6}) {
+        state.peer_mean_path_delay_ns = reading;
+        host.set_propagation_delay_ns(followed_link(state).propagation_delay_ns.value_or(0));
+    }
+    EXPECT_EQ(unsolicited_count(m.aem, atdecc::AEM_COMMAND_GET_AVB_INFO), 1);
+    EXPECT_EQ(host.avb_info(0).propagation_delay, 6U);
+}
+
+// AVTP tu following a gPTP stack: none named yet or none named is uncertain until one is, another clock opens the
+// window, the integrator's own clock is certain at once, and the Announce handler changes nothing.
+TEST(avb_entity_kit_tu, tu_follows_the_gptp_stack_once_used)
+{
+    nanoavb::SuppliedGptpState stack;
+    MilanKit m{std::nullopt, 0xA3};
+    auto& host = m.kit.host();
+    m.kit.tell_cycle_time(0, TU_RAW);
+    EXPECT_TRUE(host.use_gptp_state_source(stack).has_value());
+    EXPECT_TRUE((tu_now_and_later(m) == std::pair{true, true}));
+    stack.supply(0, stack_naming(0x0011'22FF'FE33'4455ULL));
+    EXPECT_TRUE((tu_now_and_later(m) == std::pair{true, false}));
+    stack.supply(0, stack_naming(0x001B'21FF'FE00'0001ULL, true));
+    EXPECT_TRUE((tu_now_and_later(m) == std::pair{false, false}));
+    m.kit.notify_grandmaster_changed(gptp::ClockIdentity{0x0011'22FF'FE33'6677ULL});
+    m.kit.notify_grandmaster_lost();
+    EXPECT_TRUE((tu_now_and_later(m) == std::pair{false, false}));
+    stack.supply(0, {});
+    EXPECT_TRUE((tu_now_and_later(m) == std::pair{true, true}));
+    stack.supply(0, stack_naming(0x0011'22FF'FE33'6677ULL));
+    EXPECT_TRUE((tu_now_and_later(m) == std::pair{true, false}));
+}
+
+// While a gPTP stack (ptp4l) names the grandmaster, its state alone decides tu: the Announce handler's receipt
+// timeout, which may fire in linuxptp's randomised Announce gap with nothing lost, leaves tu and ADP alone.
+TEST(avb_entity_kit_tu, an_announce_timeout_changes_nothing_while_the_stack_names_a_grandmaster)
+{
+    nanoavb::SuppliedGptpState stack;
+    MilanKit m{std::nullopt, 0xA4};
+    auto& host = m.kit.host();
     gptp::AnnounceMessage announce{};
     announce.init();
     announce.header.log_message_interval = 0;
@@ -3213,6 +3451,13 @@ TEST(avb_entity_kit_counters, as_path_and_avb_info_follow_gptp)
     auto& announces = host.net_handlers()->gptp_handler();
     announces.observe_announce(1'000'000'000, announce);
     announces.tick(20'000'000'000);
+    EXPECT_TRUE((tu_now_and_later(m) == std::pair{true, false}));  // the stack's first: the window alone
+    EXPECT_EQ(host.avb_info(0).gptp_grandmaster_id.to_uint64(), 0x0011'22FF'FE33'4455ULL);
+}
+
+// Milan v1.3 Section 5.5.2.7: connection_count stays 0 whatever listens; a Listener's
+// registration and its departure reach a controller as GET_STREAM_INFO notifications
+// with CONNECTED set and cleared (Table 5.9).
 TEST(avb_entity_kit_milan_talker, listeners_are_notified_through_registering_not_connection_count)
 {
     MilanKit m{std::nullopt, 0x1B};
