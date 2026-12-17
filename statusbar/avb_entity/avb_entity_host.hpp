@@ -103,7 +103,8 @@ using statusbar::Status;
 [[nodiscard]] auto compose_as_path(nanoavb::AsPath const& path_trace, std::optional<ieee::Eui64> const& own_clock_identity)
     -> nanoavb::AsPath;
 
-/// for AVTP tu (IEEE 1722-2016 Clause 4.4.4.7).
+/// What a gPTP stack's report did to the grandmaster the entity follows (AvbEntityHost::tell_gptp), for AVTP tu
+/// (IEEE 1722-2016 Clause 4.4.4.7).
 enum class GrandmasterTransition : uint8_t
 {
     unchanged,  ///< the same one again
@@ -215,7 +216,8 @@ class AvbEntityHost
 
     // --- Event handlers (forward the entity's events into the SM stack) --------
     // Each is of AVB interface @p avb_interface (below avb_interface_count());
-    // the forms without one are interface 0's.
+    // the forms without one are interface 0's. An interface's on_gptp_announce is ignored
+    // when it is told from its start: its told grandmaster is the lock (tell_gptp_from_start).
     void on_link_up(uint16_t avb_interface, TimePoint time);
     void on_link_down(uint16_t avb_interface, TimePoint time);
     void on_gptp_announce(uint16_t avb_interface, TimePoint time, bool has_grandmaster);
@@ -252,11 +254,20 @@ class AvbEntityHost
     /// Whether a Link Up has left the first ENTITY_AVAILABLE held for release_adp().
     [[nodiscard]] auto adp_owed(uint16_t const avb_interface = 0) const noexcept -> bool { return run(avb_interface).adp_owed; }
 
+    /// gPTP grandmaster @p grandmaster found by the Announce handler: the grandmaster in force unless
+    /// a gPTP stack (tell_gptp) or a mirrored device names it. Reactor thread.
     void notify_grandmaster_changed(gptp::ClockIdentity const& grandmaster);
     /// The grandmaster was lost (no Announce within the receipt timeout): a grandmaster-capable
     /// entity is its own grandmaster in force from now; GET_AVB_INFO and ADP name none on one that
     /// is not. Reactor thread.
     void notify_grandmaster_lost();
+    /// Whether a gPTP stack (tell_gptp) or a mirrored device, not the Announces, gives the grandmaster.
+    [[nodiscard]] auto follows_parent_grandmaster() const noexcept -> bool { return grandmaster_from_parent_; }
+    /// Whether this entity is the grandmaster in force: a grandmaster-capable one whose Announces timed
+    /// out, or one whose own PTP instance's clock a gPTP stack names (tell_gptp).
+    [[nodiscard]] auto own_grandmaster_in_force() const noexcept -> bool { return own_grandmaster_; }
+    /// Told each transition of the grandmaster a gPTP stack or a mirrored device names, and `lost` when interface 0
+    /// first follows a stack (tell_gptp, tell_gptp_from_start). Reactor thread.
     void set_on_grandmaster_transition(statusbar::sg14::inplace_function<void(GrandmasterTransition), 32> fn)
     {
         on_grandmaster_transition_ = std::move(fn);
@@ -462,12 +473,24 @@ class AvbEntityHost
     /// its own PTP instance for the AVB_INTERFACE descriptor (nullopt while unknown). Every build has
     /// it; a told build (STATUSBAR_GPTP_SOURCE=told) has nothing else to learn them by. An interface
     /// with no control plane running, or past nanoavb::MAX_AVB_INTERFACES, takes nothing. Reactor thread.
+    ///
+    /// The path is @p grandmaster's path_trace where the stack keeps one. An interface told from its start
+    /// (tell_gptp_from_start) goes further: see there.
     void tell_gptp(
         uint16_t avb_interface,
         int64_t now_ns,
         nanoavb::FollowedGrandmaster const& grandmaster,
         GptpLink const& link,
         std::optional<GptpInstance> const& instance);
+    /// AVB interface @p avb_interface's facts are told (tell_gptp) from its start: every start_control_plane()
+    /// puts it on the stack's grandmaster before any Announce is read, none in force until the stack tells
+    /// one, and the stack's facts stand over its ptp4l client's. Its lock follows the told grandmaster at
+    /// once (not on_gptp_announce), and GET_AVB_INFO and ADP report the told grandmaster's domain. Interface
+    /// 0's told grandmaster is the entity's: GPTP_GM_CHANGED counts each new one, AVTP tu follows it, it is
+    /// this entity's own when it is the told instance's clock, and none told is none (no own-clock fallback,
+    /// Milan v1.3 Section 4.2.6.2.1). Off by default; an interface past nanoavb::MAX_AVB_INTERFACES is ignored.
+    /// Before start_control_plane(); safe to call twice.
+    void tell_gptp_from_start(uint16_t avb_interface = 0);
 
     /// The entity whose AVB interface state is mirrored, if any.
     [[nodiscard]] auto mirror_target() const noexcept -> std::optional<ieee::Eui64>;
@@ -482,6 +505,10 @@ class AvbEntityHost
     [[nodiscard]] auto as_path(uint16_t index, nanoavb::AsPath& path) const -> bool;
 
     /// The propagation delay (ns) AVB interface @p avb_interface reports in the observed (non-mirrored)
+    /// state, for an owner that measures it itself (the gPTP port's neighborPropDelay); it stands before
+    /// the one the interface's ptp4l tells (follow_ptp4l_grandmaster with a port_interface). Controllers
+    /// are notified when it has moved LINK_DELAY_NOTIFY_NS or more from what they last heard (Milan v1.3
+    /// Table 5.20). Reactor thread.
     void set_propagation_delay_ns(uint32_t ns, uint16_t avb_interface = 0);
     /// The gPTP stack's asCapable for this port (IEEE 802.1AS-2020 Clause 10.2.5.1): GET_AVB_INFO's
     /// AS_CAPABLE (IEEE 1722.1-2021 Clause 7.4.40.2) follows it, not the entity's gPTP lock; nullopt
@@ -596,10 +623,33 @@ class AvbEntityHost
     void send_avb_info(uint16_t i, nanoavb::AvbInfo const& info);
     /// The link GET_AVB_INFO reports for AVB interface @p i: its ptp4l's, the delay an owner told before it.
     [[nodiscard]] auto reported_link(uint16_t i) const noexcept -> GptpLink;
+    /// Whether AVB interface @p i is asCapable, its gPTP source's @p link given (GET_AVB_INFO).
+    [[nodiscard]] auto as_capable(uint16_t i, GptpLink const& link) const -> bool;
+    /// The grandmaster AVB interface @p i's own gPTP names, for GET_AVB_INFO of a further interface; zero for none.
+    [[nodiscard]] auto interface_grandmaster(uint16_t i) const -> ieee::Eui64;
+    /// GET_AVB_INFO's gPTP domain of AVB interface @p i: the one its stack last told (tell_gptp), else its last
+    /// Announce's, else 0.
+    [[nodiscard]] auto gptp_domain(uint16_t i) const -> uint8_t;
+    /// follow_told_stack() for each interface told from its start (tell_gptp_from_start).
+    void follow_told_stacks();
+    /// AVB interface @p i follows the stack that tells its facts from now, on these net handlers: the Announce
+    /// handler takes the stack's grandmaster, and on interface 0 told from its start the Announces' is dropped.
+    void follow_told_stack(uint16_t i);
+    /// The grandmaster a stack tells for AVB interface @p i, told from its start, at @p now_ns: its domain,
+    /// interface 0's the entity's (follow_entity_grandmaster), and the interface's gPTP lock on it.
+    void follow_told_grandmaster(
+        uint16_t i, int64_t now_ns, nanoavb::FollowedGrandmaster const& grandmaster, std::optional<GptpInstance> const& instance);
+    /// The entity's grandmaster as a stack tells it: @p grandmaster in force, this entity's own when it is @p instance's
+    /// clock, or none.
+    void follow_entity_grandmaster(gptp::ClockIdentity const& grandmaster, std::optional<GptpInstance> const& instance);
     /// Take what AVB interface @p avb_interface's ptp4l says of its own PTP instance; a change of it
     /// goes into the AVB_INTERFACE descriptors (apply_interface_runtime).
     void follow_instance(uint16_t avb_interface, std::optional<GptpInstance> const& now);
     void apply_interface_runtime();
+    /// AVB_INTERFACE @p index's runtime fields: the NIC's identity from @p mac, its gPTP source's PTP instance over it,
+    /// and a mirrored device's descriptor over both.
+    [[nodiscard]] auto interface_runtime(uint16_t index, std::optional<ieee::Eui48> const& mac) const
+        -> nanoavb::AvbInterfaceRuntime;
     void on_mirror_update(uint16_t index, atdecc::aem::DescriptorAvbInterface const* desc, nanoavb::AvbInfo const* info);
     /// @p grandmaster is in force.
     void notify_grandmaster_in_force(ieee::Eui64 const& grandmaster);
@@ -607,6 +657,17 @@ class AvbEntityHost
     void follow_parent_grandmaster(ieee::Eui64 const& grandmaster, bool own);
     /// The stack or mirrored device names no grandmaster now (a clientOnly stack naming its own clock):
     /// GET_AVB_INFO and ADP name none once refreshed, and the next is compared with the last named.
+    void lose_parent_grandmaster();
+    /// The gPTP state machine of AVB interface @p i told whether a grandmaster is in force at @p time.
+    void drive_gptp_lock(uint16_t i, TimePoint time, bool has_grandmaster);
+    /// The entity's grandmaster follows a gPTP stack from now: the Announce handler's is dropped, once.
+    void drop_announced_grandmaster();
+    /// The grandmaster in force, the Announces' and the told domains forgotten at a stop: none until the next
+    /// start's source names one.
+    void forget_grandmaster() noexcept;
+    /// ADP's and an unsolicited GET_AVB_INFO's gPTP domain: the one interface 0's stack last told, the last
+    /// Announce's while the Announces give the grandmaster, else what ADP carries.
+    [[nodiscard]] auto reported_domain() const -> uint8_t;
     /// A gPTP stack report: it is followed from now, naming none (@p names_none) or this entity (@p own).
     void record_parent_report(bool names_none, bool own) noexcept;
     /// What the stack naming @p grandmaster (@p own) does to the grandmaster followed, before it is recorded.
@@ -643,6 +704,8 @@ class AvbEntityHost
     /// the interface's AVB_INTERFACE clock_identity, else the NIC's MAC-derived one.
     void set_announces_own_clock(uint16_t i);
     void join_reactor(net::MessageReactor& reactor, TimePoint now);
+    /// AVB interface @p i's net handlers before they join the reactor: interface 0's local ATDECC port.
+    void configure_net_handlers(uint16_t i);
     /// The net handlers' loggers: the local ATDECC socket's, the ATDECC handler's and MSRP's.
     void set_net_loggers(uint16_t i);
     /// The IEEE 1722.1 and the Milan halves of enable_listener_binding_persistence().
@@ -725,6 +788,8 @@ class AvbEntityHost
         GptpLink link{};                         ///< its port's link (GET_AVB_INFO answers with it)
         std::optional<GptpInstance> instance{};  ///< its own PTP instance
         bool told_by_stack{false};               ///< tell_gptp() has put its grandmaster in force
+        bool from_start{false};                  ///< tell_gptp_from_start()
+        std::optional<uint8_t> told_domain{};    ///< the domain of the grandmaster tell_gptp() last named
     };
     std::array<GptpFacts, nanoavb::MAX_AVB_INTERFACES> gptp_{};
     /// Each AVB interface's gPTP source: a ptp4l client in a ptp4l build (follow_ptp4l_grandmaster),
@@ -744,10 +809,9 @@ class AvbEntityHost
 
     std::optional<ieee::Eui64> grandmaster_in_force_{};   ///< none before the first
     std::optional<ieee::Eui64> announced_grandmaster_{};  ///< the Announces' while one is known (notify_grandmaster_*)
-    std::array<nanoavb::GptpStateSource*, nanoavb::MAX_AVB_INTERFACES> gptp_state_sources_{};  ///< use_gptp_state_source's
-    bool grandmaster_from_parent_{false};  ///< a gPTP stack or mirrored device names the grandmaster
-    bool parent_names_none_{false};        ///< lose_parent_grandmaster, until the next follow_parent_grandmaster
-    bool own_grandmaster_{false};          ///< this entity is the grandmaster in force (own_grandmaster_in_force)
+    bool grandmaster_from_parent_{false};                 ///< a gPTP stack or mirrored device names the grandmaster
+    bool parent_names_none_{false};                       ///< lose_parent_grandmaster, until the next follow_parent_grandmaster
+    bool own_grandmaster_{false};                         ///< this entity is the grandmaster in force (own_grandmaster_in_force)
     /// Each AVB interface's propagation delay as set_propagation_delay_ns() told it.
     std::array<std::optional<uint32_t>, nanoavb::MAX_AVB_INTERFACES> propagation_delay_told_ns_{};
     std::optional<bool> port_as_capable_{};                   ///< see notify_port_as_capable
