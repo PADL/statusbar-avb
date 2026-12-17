@@ -44,7 +44,7 @@ using namespace statusbar::ieee;
 
 namespace {
 
-/// The RAW instant the gate is told in these tests: any instant, the grace
+/// The media wake the gate is told in these tests: any instant, the grace
 /// window is measured from it.
 constexpr auto RAW_NOW = realtime::MonotonicRawClock::from_ns(1'000'000'000);
 /// The reactor's time these tests tell the entity: any instant will do, none is read from a clock.
@@ -338,6 +338,8 @@ TEST(tone_gate, crf_gates_independently_of_audio_streams)
     gate.note_stream_started(k_aaf, false);
     EXPECT_FALSE(gate.should_transmit(k_aaf, RAW_NOW));
     EXPECT_TRUE(gate.should_transmit(k_crf, RAW_NOW));
+    // The grace from the reactor's stamp: talker_gate_test.
+}
 
 namespace {
 
@@ -375,12 +377,25 @@ void acmp_connect(nanoavb::NanoAvbComponents& comps, uint16_t talker_unique)
 TEST(tone_gate, milan_listener_ready_admits_without_acmp_connection)
 {
     auto config = make_config_with_blob(load_file(entity_tone_bin_path()));
+    config.milan = true;  // a Milan device (entity.milan)
+    auto result = AvbEntityToneGenerator::create(std::move(config));
+    EXPECT_TRUE(result.has_value());
+    if (!result.has_value()) {
+        return;
+    }
+    auto& comps = (*result)->components();
     auto const sid = tone_aaf_sid(comps);
     EXPECT_TRUE(sid.has_value());
     if (!sid) {
         return;
     }
     constexpr uint16_t k_aaf = 1;
+    constexpr auto t0 = RAW_NOW;
+    constexpr auto later = std::chrono::seconds{60};
+    using std::chrono::nanoseconds;
+    TalkerGate gate{/*gate_enabled=*/true, comps};
+    gate.set_needs_acmp_connection(false);  // as the kit sets them under Milan
+    gate.set_listener_grace(nanoseconds{0});
     EXPECT_EQ(comps.acmp_talker.connection_count(k_aaf), size_t{0});
     EXPECT_FALSE(gate.admitted(k_aaf, t0));
 
