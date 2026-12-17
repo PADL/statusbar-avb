@@ -288,6 +288,8 @@ inline constexpr uint16_t MAX_AAF_INPUT_CHANNELS = 64;
 /// the same exact way. Returns 0 for StreamKind::other or an unknown rate.
 [[nodiscard]] auto milan_srp_max_frame_size(StreamFormatFields const& format) noexcept -> uint16_t;
 
+
+    auto operator==(TSpec const&) const noexcept -> bool = default;
 /// The single audio sample rate shared by every AM824/AAF stream in @p specs
 /// — the rate the entity's one media clock must run at. CRF streams don't
 /// constrain it (a 48 kHz CRF base is routinely advertised under 96 kHz
