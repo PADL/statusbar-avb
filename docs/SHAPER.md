@@ -340,6 +340,11 @@ Example (one admitted 8-channel 48 kHz INT_32 AAF talker, 6 frames a packet,
 = 216, wire 259, 16576 kbit/s; idleSlope 16576, sendSlope -983424,
 hiCredit 26, loCredit -254.
 
+The frame size follows the rules under Milan v1.3 Table 4.4: F = MaxFrameSize
++ 22 (Ethernet header with the VLAN tag, and the FCS), at least 68, plus the
+clock-drift byte (`TSpec::clock_drift_bytes`; none for AM824, whose
+MaxFrameSize reserves a spare sample); W = F + 20 (preamble and inter-packet
+gap).
 
 ## Worked examples
 
