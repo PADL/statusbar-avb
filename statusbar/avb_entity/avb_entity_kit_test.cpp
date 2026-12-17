@@ -34,6 +34,7 @@
 #include "statusbar/nanoavb/nanoavb_aem_blob_writer.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
+#include "statusbar/nanoavb/nanoavb_test_support.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_test_port.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
@@ -136,6 +137,7 @@ auto stream_id(uint64_t const value) -> tsn::StreamId
               talkers,
               listeners,
               48000,
+              0,
 TEST(avb_entity_kit_bounds, every_stream_of_a_full_model_opens)
 {
     constexpr auto audio = static_cast<uint16_t>(MAX_ENTITY_AUDIO_STREAMS);
@@ -894,6 +896,18 @@ TEST(avb_entity_kit_profile, the_milan_info_comes_from_the_configuration)
     }
 }
 
+// A Milan device (entity.milan) with no atdecc.profile runs milan13 throughout: its entity profile
+// (MRP timers, ACMP) and its AEM handler, and it adopts the bridge's Class A Domain (Milan v1.3 4.2.7.2.1).
+TEST(avb_entity_kit_domain, a_milan_device_without_a_profile_runs_milan13)
+{
+    KitUnderTest kit{make_config(7, "", true)};
+    EXPECT_TRUE(kit->host().components().acmp_is_milan());
+    EXPECT_TRUE(kit->host().components().aem_handler.profile() == nanoavb::AemCommandHandler::Profile::milan13);
+    bridge_declares_domain(kit, DomainInfo{.sr_class_id = 6, .sr_class_priority = 5, .sr_class_vid = 5});
+    EXPECT_EQ(kit->talker().vlan_id(), 5U);
+    EXPECT_EQ(kit->host().components().msrp_handler.domain().sr_class_vid, 5U);
+}
+
 TEST(avb_entity_kit_profile, mvu_binding_is_advertised_when_bind_stream_is_answered_and_only_then)
 {
     // Milan v1.3 5.4.4.6: the flag says the commands are implemented. They
@@ -955,6 +969,236 @@ struct SentFrame
     }
 };
 
+/// The kit's AEM handler as two controllers see it: commands go in through process_packet(),
+/// every frame it sends is kept.
+struct RateControllers
+{
+    KitUnderTest& kit;
+    std::vector<SentFrame> sent{};
+    uint16_t sequence_id{0};
+
+    explicit RateControllers(KitUnderTest& under_test)
+        : kit{under_test}
+    {
+        kit->host().components().aem_handler.set_send_response([this](Eui48 const& dest, std::span<uint8_t const> const frame) {
+            sent.push_back({.dest = dest, .frame = {frame.begin(), frame.end()}});
+            return true;
+        });
+    }
+
+    /// @p controller at @p mac sends AEM @p command with @p body; its response's status.
+    auto command(Eui64 const& controller, Eui48 const& mac, uint16_t const command, std::span<uint8_t const> const body) -> uint8_t
+    {
+        atdecc::AemDu header{};
+        header.init_command(command, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+        header.target_entity_id = RATE_ENTITY;
+        header.controller_entity_id = controller;
+        header.sequence_id = ++sequence_id;
+        std::vector<uint8_t> frame(atdecc::AemDu::LENGTH + body.size());
+        span_store(std::span{frame}, header);
+        std::ranges::copy(body, frame.begin() + atdecc::AemDu::LENGTH);
+        size_t const before = sent.size();
+        (void)kit->host().components().aem_handler.process_packet(mac, frame, header.target_entity_id);
+        auto const response = std::find_if(sent.begin() + static_cast<std::ptrdiff_t>(before), sent.end(), [](SentFrame const& f) {
+            return !f.header().is_unsolicited();
+        });
+        return response != sent.end() ? response->header().status() : uint8_t{0xFF};
+    }
+
+    auto set_rate(uint32_t const rate) -> uint8_t
+    {
+        std::array<uint8_t, atdecc::aem::AemSamplingRatePayload::LENGTH> body{};
+        span_store(
+            std::span{body},
+            atdecc::aem::AemSamplingRatePayload{
+                .descriptor_type = atdecc::aem::DESCRIPTOR_AUDIO_UNIT, .descriptor_index = 0, .sampling_rate = rate});
+        return command(RATE_CONTROLLER_A, RATE_MAC_A, atdecc::AEM_COMMAND_SET_SAMPLING_RATE, body);
+    }
+
+    /// The rate GET_SAMPLING_RATE answers for AUDIO_UNIT 0.
+    auto rate() -> uint32_t
+    {
+        std::array<uint8_t, 4> const body{0x00, 0x02, 0x00, 0x00};
+        (void)command(RATE_CONTROLLER_A, RATE_MAC_A, atdecc::AEM_COMMAND_GET_SAMPLING_RATE, body);
+        atdecc::aem::AemSamplingRatePayload answer{};
+        span_load(answer, sent.back().body());
+        return answer.sampling_rate.get();
+    }
+
+    /// The format GET_STREAM_FORMAT answers for stream (@p type, @p index).
+    auto format(uint16_t const type, uint16_t const index) -> uint64_t
+    {
+        std::array<uint8_t, 4> const body{0x00, static_cast<uint8_t>(type), 0x00, static_cast<uint8_t>(index)};
+        (void)command(RATE_CONTROLLER_A, RATE_MAC_A, atdecc::AEM_COMMAND_GET_STREAM_FORMAT, body);
+        ieee::octlet_t word{};
+        span_load(word, sent.back().body().subspan(offsetof(atdecc::aem::AemStreamFormatPayload, stream_format)));
+        return word.get();
+    }
+
+    void register_b()
+    {
+        (void)command(RATE_CONTROLLER_B, RATE_MAC_B, atdecc::AEM_COMMAND_REGISTER_UNSOLICITED_NOTIFICATION, {});
+        sent.clear();
+    }
+
+    /// The unsolicited SET_STREAM_FORMATs in sent: (type, index, format).
+    [[nodiscard]] auto format_notifications() const -> std::vector<std::tuple<uint16_t, uint16_t, uint64_t>>
+    {
+        std::vector<std::tuple<uint16_t, uint16_t, uint64_t>> found;
+        for (auto const& f : sent) {
+            if (f.header().is_unsolicited() && f.header().command_code() == atdecc::AEM_COMMAND_SET_STREAM_FORMAT) {
+                atdecc::aem::AemStreamFormatPayload payload{};
+                span_load(payload, f.body());
+                ieee::octlet_t word{};
+                span_load(word, f.body().subspan(offsetof(atdecc::aem::AemStreamFormatPayload, stream_format)));
+                found.emplace_back(payload.descriptor_type.get(), payload.descriptor_index.get(), word.get());
+            }
+        }
+        return found;
+    }
+};
+
+/// What the entity's data plane was asked: each rate with its streams.
+struct UnitRateRecorder
+{
+    std::vector<std::pair<uint32_t, std::vector<AvbEntityKit::RetimedFormat>>> asked{};
+    uint8_t answer{atdecc::AEM_STATUS_SUCCESS};
+
+    void install(KitUnderTest& kit)
+    {
+        kit->set_on_unit_rate_changed([this](uint32_t const rate, std::span<AvbEntityKit::RetimedFormat const> const streams) {
+            asked.emplace_back(rate, std::vector<AvbEntityKit::RetimedFormat>{streams.begin(), streams.end()});
+            return answer;
+        });
+    }
+};
+
+}  // namespace
+
+TEST(avb_entity_kit_rate, without_a_unit_rate_hook_only_the_rate_in_force_is_accepted)
+{
+    KitUnderTest kit{make_rates_config("classic")};
+    RateControllers controllers{kit};
+    EXPECT_EQ(controllers.set_rate(48'000), atdecc::AEM_STATUS_SUCCESS);
+    // The data plane keeps its rate, so the unit does not report another (IEEE 1722.1-2021 Clause 7.4.21).
+    EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(controllers.rate(), 48'000U);
+    EXPECT_EQ(controllers.format(atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, 0), AAF_48K_8CH);
+    EXPECT_EQ(kit->sample_rate(), 48'000U);
+}
+
+TEST(avb_entity_kit_rate, a_unit_rate_hook_retimes_the_units_streams_notified_after_the_response)
+{
+    KitUnderTest kit{make_rates_config("classic")};
+    RateControllers controllers{kit};
+    UnitRateRecorder data_plane;
+    data_plane.install(kit);
+    controllers.register_b();
+
+    EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_SUCCESS);
+    // The AAF output and input, their layout kept; the CRF output stays.
+    EXPECT_EQ(data_plane.asked.size(), size_t{1});
+    if (data_plane.asked.size() == 1) {
+        auto const& [rate, streams] = data_plane.asked.front();
+        EXPECT_EQ(rate, 96'000U);
+        EXPECT_EQ(streams.size(), size_t{2});
+        EXPECT_TRUE(std::ranges::all_of(streams, [](auto const& s) { return s.from == AAF_48K_8CH && s.to == AAF_96K_8CH; }));
+    }
+    // The response first, to A; then, to B alone, the rate's notification and each stream's.
+    EXPECT_FALSE(controllers.sent.empty());
+    EXPECT_FALSE(controllers.sent.front().header().is_unsolicited());
+    EXPECT_TRUE(std::ranges::all_of(
+        controllers.sent.begin() + 1, controllers.sent.end(), [](SentFrame const& f) { return f.dest == RATE_MAC_B; }));
+    EXPECT_EQ(controllers.sent.size(), size_t{4});
+    using Notice = std::tuple<uint16_t, uint16_t, uint64_t>;
+    EXPECT_TRUE(
+        controllers.format_notifications() ==
+        (std::vector<Notice>{
+            {atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, 0, AAF_96K_8CH}, {atdecc::aem::DESCRIPTOR_STREAM_INPUT, 0, AAF_96K_8CH}}));
+
+    // The descriptors report what the data plane runs.
+    EXPECT_EQ(controllers.rate(), 96'000U);
+    EXPECT_EQ(controllers.format(atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, 0), AAF_96K_8CH);
+    EXPECT_EQ(controllers.format(atdecc::aem::DESCRIPTOR_STREAM_INPUT, 0), AAF_96K_8CH);
+    EXPECT_EQ(controllers.format(atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, 1), CRF_48K);
+    // The kit's specs and engines keep the rate they were built with: the media thread reads them.
+    EXPECT_EQ(kit->sample_rate(), 48'000U);
+    EXPECT_EQ(kit->talker_specs().front().format.sample_rate_hz, 48'000U);
+    EXPECT_EQ(kit->talker_specs().front().format_word, AAF_48K_8CH);
+}
+
+TEST(avb_entity_kit_rate, a_refused_or_unlisted_rate_moves_nothing)
+{
+    KitUnderTest kit{make_rates_config("classic")};
+    RateControllers controllers{kit};
+    UnitRateRecorder data_plane;
+    data_plane.install(kit);
+    controllers.register_b();
+
+    // The unit lists 192 kHz, its AAF streams do not: the data plane is not asked.
+    EXPECT_EQ(controllers.set_rate(192'000), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    EXPECT_TRUE(data_plane.asked.empty());
+    // The data plane refuses: its status, and the rate and formats in force.
+    data_plane.answer = atdecc::AEM_STATUS_STREAM_IS_RUNNING;
+    EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_EQ(data_plane.asked.size(), size_t{1});
+    EXPECT_TRUE(controllers.format_notifications().empty());
+    EXPECT_EQ(controllers.rate(), 48'000U);
+    EXPECT_EQ(controllers.format(atdecc::aem::DESCRIPTOR_STREAM_INPUT, 0), AAF_48K_8CH);
+    EXPECT_EQ(kit->sample_rate(), 48'000U);
+}
+
+TEST(avb_entity_kit_rate, a_bound_milan_input_keeps_the_rate)
+{
+    KitUnderTest kit{make_rates_config("milan13")};
+    RateControllers controllers{kit};
+    UnitRateRecorder data_plane;
+    data_plane.install(kit);
+    auto& sinks = *kit->host().components().milan_acmp_listener;
+    EXPECT_TRUE(sinks.restore_binding(
+        atdecc::MilanBinding{.listener_unique_id = 0, .talker_entity_id = RATE_CONTROLLER_B}, TimePoint{std::chrono::seconds{1}}));
+
+    // Milan v1.3 Section 5.4.2.7: as the input's own SET_STREAM_FORMAT would be.
+    EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_TRUE(data_plane.asked.empty());
+    EXPECT_EQ(controllers.rate(), 48'000U);
+}
+
+// Milan v1.3 Section 5.4.2.13 lets a PAAD-AE refuse a rate that would leave a mapping on a stream
+// at another rate. The kit's data plane hook re-times every stream with its unit, so none is
+// left: a mapping held does not refuse the re-time, and holds after it. With no such hook the
+// stream would stay at its rate, and the rate is refused.
+TEST(avb_entity_kit_rate, a_held_mapping_is_re_timed_with_its_stream)
+{
+    KitUnderTest kit{make_rates_config("classic")};
+    RateControllers controllers{kit};
+    auto& aem = kit->host().components().aem_handler;
+    auto const mapping = [&controllers](uint16_t const command) {
+        std::array<uint8_t, atdecc::aem::AemAudioMappingsCommandHeader::LENGTH + atdecc::aem::AemAudioMapping::LENGTH> body{};
+        span_store(
+            std::span{body},
+            atdecc::aem::AemAudioMappingsCommandHeader{
+                .descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, .descriptor_index = 0, .number_of_mappings = 1});
+        span_store(
+            std::span{body}.subspan(atdecc::aem::AemAudioMappingsCommandHeader::LENGTH),
+            atdecc::aem::AemAudioMapping{.stream_index = 0, .stream_channel = 0, .cluster_offset = 0, .cluster_channel = 0});
+        return controllers.command(RATE_CONTROLLER_A, RATE_MAC_A, command, body);
+    };
+    EXPECT_EQ(mapping(atdecc::AEM_COMMAND_ADD_AUDIO_MAPPINGS), atdecc::AEM_STATUS_SUCCESS);
+    auto const held = kit->audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0).size();
+    EXPECT_TRUE(held != 0);
+    EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(controllers.rate(), 48'000U);
+
+    UnitRateRecorder data_plane;
+    data_plane.install(kit);
+    EXPECT_EQ(controllers.set_rate(96'000), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(data_plane.asked.size(), size_t{1});
+    EXPECT_EQ(controllers.rate(), 96'000U);
+    EXPECT_EQ(kit->audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0).size(), held);
+    EXPECT_TRUE(aem.mappings_hold());
+}
+
 }  // namespace kit_domain
 
 using kit_domain::HeldMaapPort;
@@ -963,6 +1207,58 @@ using kit_domain::HeldMaapPort;
         bool const gate = true)
         : MilanKit{milan, entity_low, gate, std::move(model)}
         atdecc::aem::DescriptorStream stream{};
+namespace {
+
+/// LOCK_ENTITY (@p unlock: UNLOCK) of @p m from another controller, through the AEM handler.
+auto lock_entity(MilanKit& m, bool const unlock = false) -> uint8_t
+{
+    std::array<uint8_t, atdecc::aem::AemLockEntityPayload::LENGTH> lock{};
+    lock[3] = unlock ? 0x01 : 0x00;
+}
+
+}  // namespace
+
+// Identify set by other than ATDECC, through the AEM handler or the host, is refused while a
+// controller holds the lock under milan13 (Milan v1.3 Section 5.4.2.17)
+TEST(avb_entity_kit_lock, a_local_identify_is_refused_while_locked)
+{
+    MilanKit m{std::nullopt, 0x3A, true, make_blob(1, 1, 1, /*identify=*/true)};
+    EXPECT_TRUE(m.start_ready());
+    auto& aem = m.kit.host().components().aem_handler;
+    aem.set_profile(nanoavb::AemCommandHandler::Profile::classic);  // as atdecc.profile = "classic"
+    std::vector<bool> told;
+    aem.set_identify_changed([&told](bool const on) { told.push_back(on); });
+    EXPECT_EQ(aem.set_local_identify(true), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(lock_entity(m), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(m.kit.host().set_local_identify(false));  // classic
+    m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
+    EXPECT_EQ(aem.set_local_identify(true), atdecc::AEM_STATUS_ENTITY_LOCKED);
+    EXPECT_FALSE(m.kit.host().set_local_identify(true));
+    EXPECT_TRUE(told == std::vector<bool>({true, false}));  // the refused changes applied nothing
+    EXPECT_EQ(lock_entity(m, true), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(m.kit.host().set_local_identify(true));
+}
+
+// Every local path of the AEM handler answers the lock refusal under milan13
+// (Milan v1.3 Section 5.3.4.1), its change not applied
+TEST(avb_entity_kit_lock, every_local_aem_path_is_refused_while_locked)
+{
+    PersistentKit m{"", 0x3B};
+    EXPECT_TRUE(m.start_ready());
+    auto& aem = m.kit.host().components().aem_handler;
+    EXPECT_EQ(lock_entity(m), atdecc::AEM_STATUS_SUCCESS);
+    m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
+    std::array<uint8_t, 8 + atdecc::aem::AtdeccString::LENGTH> name{};
+    std::ranges::copy(std::string_view{"Locked"}, name.begin() + 8);
+    EXPECT_EQ(aem.apply_local_name(name), atdecc::AEM_STATUS_ENTITY_LOCKED);
+    EXPECT_TRUE(m.entity_name() == "kit milan");
+    EXPECT_EQ(
+        aem.apply_local_audio_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0, {}, {}), atdecc::AEM_STATUS_ENTITY_LOCKED);
+    std::array<uint8_t, atdecc::aem::AemStreamFormatPayload::LENGTH> format{};
+    EXPECT_EQ(aem.apply_local_descriptor_value(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format), atdecc::AEM_STATUS_ENTITY_LOCKED);
+}
+
+    m.kit.host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
         bool const am824 = false,
     w.add(0, DESCRIPTOR_ENTITY, 0, make_const_span(entity));
     atdecc::aem::DescriptorConfiguration config{};
@@ -998,6 +1294,40 @@ using kit_domain::HeldMaapPort;
     EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), base_format(48000, 8));
 }
 
+// Milan v1.3 Table 4.4: a v1.3 entity declares the AVTPDU as MaxFrameSize, the shaper the drift byte
+TEST(avb_entity_kit_formats, milan_v1_3_tspec)
+{
+    MilanKit m{std::nullopt, 0x65, true, make_blob(1, 1), std::nullopt, net::monotonic_ns};
+    auto const tspec = m.kit.talker_tspec(m.kit.talker_specs().front());
+    EXPECT_EQ(tspec.max_frame_size, milan_srp_max_frame_size(m.kit.talker_specs().front().format));
+    EXPECT_EQ(tspec.clock_drift_bytes, MILAN_TSPEC_SPARE_BYTES);
+    EXPECT_TRUE(m.kit.host().components().acmp_is_milan());
+    EXPECT_TRUE(m.kit.host().components().aem_handler.stream_info_length() == atdecc::aem::AEM_STREAM_INFO_2021_LENGTH);
+}
+
+// What an offload data plane received of an input reaches GET_COUNTERS as the kit's own reception does: Milan
+// v1.2 Table 5.16's interval counters, MEDIA_LOCKED from its check of the lock.
+
+// Milan v1.3 Sections 5.4.4.2 and 5.4.4.4: SET_SYSTEM_UNIQUE_ID and SET_MEDIA_CLOCK_REFERENCE_INFO are
+// non-volatile: a rebuilt kit answers what the last run was given.
+TEST(avb_entity_kit_persistence, mvu_values_survive_a_rebuild)
+{
+    auto const dir = state_dir("mvu");
+    auto const path = kit_state_path(dir, 0x84);
+    {
+        PersistentKit m{path, 0x84, std::nullopt, make_clock_domains_blob()};
+        auto const kept =
+            load_milan_settings((std::filesystem::path{path}.parent_path() / entity_state_file::MILAN_SETTINGS).string());
+        EXPECT_TRUE(kept.has_value() && kept->domains.size() == 1 && kept->system.has_value());
+    }
+    {
+        PersistentKit m{path, 0x84, std::nullopt, make_clock_domains_blob()};
+        EXPECT_TRUE(m.start_ready());
+        auto const& aem = m.kit.host().components().aem_handler;
+        EXPECT_EQ(aem.system_unique_id().system_unique_id.get(), uint64_t{4242});
+        auto const info = aem.media_clock_reference_info(0);
+        EXPECT_EQ(info.user_mcr_prio, uint8_t{210});
+        EXPECT_TRUE(info.media_clock_domain_name.value == atdecc::aem::AtdeccString{"Stage"}.value);
 #if defined(__linux__)
 namespace {
 
@@ -1349,6 +1679,48 @@ TEST(avb_entity_kit_counters, the_loop_wakes_for_the_end_of_an_observation_inter
     kit->end_cycle(start_ns + interval);  // over: the next one begins
     EXPECT_EQ(kit->poll_timeout_ms(100, start_ns + (2 * interval) - (50 * ms)), 50);
 }
+
+//
+// SET_SAMPLING_RATE - IEEE 1722.1-2021 Clause 7.4.21
+//
+
+namespace {
+
+constexpr uint64_t AAF_48K_8CH = 0x0205022002006000ULL;  // AAF 48k INT_32 8ch 6 samples/frame
+constexpr uint64_t AAF_96K_8CH = 0x020702200200C000ULL;  // AAF 96k INT_32 8ch 12 samples/frame
+constexpr uint64_t CRF_48K = 0x041060010000BB80ULL;
+Eui64 const RATE_ENTITY{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};  // make_config's
+Eui64 const RATE_CONTROLLER_A{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0xA1};
+Eui64 const RATE_CONTROLLER_B{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0x00, 0x00, 0xB2};
+Eui48 const RATE_MAC_A{0x02, 0x00, 0x00, 0x00, 0x00, 0xA1};
+Eui48 const RATE_MAC_B{0x02, 0x00, 0x00, 0x00, 0x00, 0xB2};
+
+/// A model whose AUDIO_UNIT 0 lists 48, 96 and 192 kHz, with an AAF stream input and output listing
+/// their format at 48 and 96 kHz, a CRF output, and dynamic stream ports (source: entity_rates.json).
+auto make_rates_config(std::string_view const profile) -> AvbEntityAudioIOConfig
+{
+    auto config = make_config(2, profile);
+    config.descriptor_storage_blob = load_file(std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_rates.bin");
+    return config;
+}
+
+/// One frame the kit's AEM handler sent: where to, and the AECPDU.
+struct SentFrame
+{
+    Eui48 dest{};
+    std::vector<uint8_t> frame;
+
+    [[nodiscard]] auto header() const -> atdecc::AemDu
+    {
+        atdecc::AemDu du{};
+        span_load(du, std::span<uint8_t const>{frame});
+        return du;
+    }
+    [[nodiscard]] auto body() const -> std::span<uint8_t const>
+    {
+        return std::span<uint8_t const>{frame}.subspan(atdecc::AemDu::LENGTH);
+    }
+};
 
 /// The kit's AEM handler as two controllers see it: commands go in through process_packet(),
 /// every frame it sends is kept.

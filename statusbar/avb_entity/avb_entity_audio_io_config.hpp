@@ -350,6 +350,10 @@ struct AvbEntityAudioIOConfig
     /// The Milan specification the device supports, as dotted numbers.
     std::string milan_specification_version{"1.3.0.0"};
 
+    /// The application reports each output's signal presence (TalkerStreams::set_signal_presence):
+    /// GET_MILAN_INFO says TALKER_SIGNAL_PRESENCE (Milan v1.3 Section 5.3.7.7.1). Milan only.
+    bool signal_presence{false};
+
     /// Stream destination address source. "static" uses the
     /// *_talker_dest_mac fields above. "maap" acquires a contiguous block of
     /// addresses from the IEEE 1722 dynamic pool via MAAP at start() and assigns
