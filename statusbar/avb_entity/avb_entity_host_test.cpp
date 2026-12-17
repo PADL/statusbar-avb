@@ -568,6 +568,8 @@ TEST(avb_entity_host_gptp, a_restarted_control_plane_follows_its_told_stack_agai
     }
 }
 
+    EXPECT_EQ(named_grandmaster(host), uint64_t{0});  // the stack has named none yet
+
 #if STATUSBAR_HAS_DEPRECATED_API()
 // The start that is told no time starts the control plane at the epoch.
 TEST(avb_entity_host_start, a_start_told_no_time_is_at_the_epoch)
