@@ -515,6 +515,8 @@ class AtdeccNetHandler : public net::Pollable
     void dispatch_frame(int64_t now_ns, ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, bool local = false);
 
   private:
+    /// Hand @p adp to the ADP advertiser (a local controller's discover is answered locally).
+    void advertiser_receive(atdecc::AdpDu const& adp, ieee::Eui48 const& src_mac, sm::TimePoint now, bool local);
     void dispatch_acmp(std::span<uint8_t const> payload, sm::TimePoint now);
     void dispatch_aecp(ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, sm::TimePoint now);
     /// What an ADP message means for the listener side and the registered controllers.
