@@ -11,6 +11,7 @@
 #include "statusbar/tsn/tsn.hpp"
 #include "statusbar/tsn/tsn_error.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -615,6 +616,33 @@ TEST(mrp_timer_scheduler, the_leavealltimer_runs_ten_to_fifteen_seconds)
         now += std::chrono::seconds(20);
         (void)ts.tick(now);
     }
+}
+
+// IEEE 802.1Q-2022 Clause 10.7.4.3: each leavealltimer is drawn afresh, so the
+// draws reach both ends of the range, the default one and a configured one.
+TEST(mrp_timer_scheduler, the_leavealltimer_draws_spread_over_its_range)
+{
+    auto const spread = [](TimerConfig const& config) {
+        TimerScheduler ts{7, config};
+        auto const now = TimePoint{} + std::chrono::seconds(1);
+        auto lo = config.leave_all_time_max;
+        auto hi = std::chrono::milliseconds{0};
+        for (int i = 0; i < 2000; ++i) {
+            ts.arm_leaveall(now);
+            auto const wait = std::chrono::duration_cast<std::chrono::milliseconds>(ts.next_deadline() - now);
+            EXPECT_TRUE(wait >= config.leave_all_time_min && wait < config.leave_all_time_max);
+            lo = std::min(lo, wait);
+            hi = std::max(hi, wait);
+        }
+        auto const tenth = (config.leave_all_time_max - config.leave_all_time_min) / 10;
+        EXPECT_TRUE(lo < config.leave_all_time_min + tenth);
+        EXPECT_TRUE(hi >= config.leave_all_time_max - tenth);
+    };
+    spread(TimerConfig{});
+    TimerConfig configured{};
+    configured.leave_all_time_min = std::chrono::milliseconds(2000);
+    configured.leave_all_time_max = std::chrono::milliseconds(3000);
+    spread(configured);
 }
 
 // A profile's durations take effect as each timer is next armed, and an

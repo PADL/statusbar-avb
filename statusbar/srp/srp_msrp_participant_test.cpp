@@ -281,6 +281,29 @@ auto build_vector_pdu(
     return pdu;
 }
 
+// Build a single-message MSRPDU whose one VectorAttribute carries LeaveAll and
+// no values, its ignored FirstValue still present (IEEE 802.1Q-2022 Clause
+// 10.8.2.8 f): a bridge port's LeaveAll when it declares nothing of the type.
+auto build_leave_all_pdu(AttributeType type, uint8_t attr_len) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> pdu;
+    pdu.push_back(PROTOCOL_VERSION);
+    pdu.push_back(static_cast<uint8_t>(type));
+    pdu.push_back(attr_len);
+    auto const list_len = static_cast<uint16_t>(2 + attr_len + 2);
+    pdu.push_back(static_cast<uint8_t>(list_len >> 8));
+    pdu.push_back(static_cast<uint8_t>(list_len & 0xFFU));
+    uint16_t const vh = mrp::calculate_vector_header(true, 0);
+    pdu.push_back(static_cast<uint8_t>(vh >> 8));
+    pdu.push_back(static_cast<uint8_t>(vh & 0xFFU));
+    pdu.insert(pdu.end(), attr_len, 0x00);  // FirstValue, ignored
+    pdu.push_back(0x00);
+    pdu.push_back(0x00);  // attr-list EndMark
+    pdu.push_back(0x00);
+    pdu.push_back(0x00);  // message EndMark
+    return pdu;
+}
+
 // Collect the NumberOfValues of every VectorAttribute of the wanted AttributeType
 // the PDU carries (skipping empty LeaveAll vectors), so a test can assert how a
 // run of declared attributes was packed on the wire. Listener vectors carry an
@@ -761,6 +784,111 @@ TEST(msrp_participant, listener_declare_reaches_peer)
         EXPECT_EQ(std::get<0>(*listener_seen).get_unique_id(), 0x0099);
         EXPECT_EQ(static_cast<int>(std::get<1>(*listener_seen)), static_cast<int>(ListenerDeclaration::Ready));
     }
+}
+
+namespace {
+
+/// B declares a Ready Listener that A registers; B can withdraw it, and A
+/// records the Listener leave it is told of.
+struct ListenerLeaveRig
+{
+    ListenerLeaveRig()
+    {
+        a.set_send_pdu(fab.make_a_sender());
+        b.set_send_pdu(fab.make_b_sender());
+        Observer obs{};
+        obs.on_listener_leave = [this](tsn::StreamId const& id) { left = id; };
+        a.subscribe(obs);
+    }
+    void exchange()
+    {
+        auto const t = clock.advance(std::chrono::milliseconds(250));
+        b.tick(t);
+        fab.deliver_b_to_a(a, t);
+    }
+    void declare()
+    {
+        a.start(clock.now);
+        b.start(clock.now);
+        (void)b.declare_listener(sid, ListenerDeclaration::Ready, clock.now);
+        exchange();
+        EXPECT_TRUE(a.listener_permits_transmit(sid));
+    }
+    void withdraw()
+    {
+        b.withdraw_listener(sid, clock.now);
+        exchange();
+    }
+    /// A Listener LeaveAll from the bridge, which B does not see and so does not answer.
+    void leave_all()
+    {
+        auto const pdu = build_leave_all_pdu(AttributeType::Listener, static_cast<uint8_t>(AttributeLength::Listener));
+        a.receive_pdu(std::span<uint8_t const>(pdu), clock.now);
+    }
+    /// Milan's timers (v1.3 4.2.7.1.1 Table 4.3: LeaveTime 5 s) and instant leave (4.2.7.2.2).
+    void use_milan_leave()
+    {
+        mrp::TimerConfig milan{};
+        milan.leave_time = std::chrono::milliseconds(5000);
+        EXPECT_TRUE(is_success(a.set_mrp_timers(milan)));
+        a.set_instant_leave(true);
+    }
+
+    MsrpParticipant a{test_msrp_config(), 0xee55};
+    MsrpParticipant b{test_msrp_config(), 0xff66};
+    Fabric fab{};
+    TestClock clock{};
+    std::optional<tsn::StreamId> left{};
+    tsn::StreamId sid{make_stream_id(0x0077)};
+};
+
+}  // namespace
+
+// IEEE 802.1Q-2022 Table 10-7 by default: the Lv moves A's Registrar IN to LV,
+// still registered, and its 1 s leavetimer (Clause 10.7.4.2) ends it.
+TEST(msrp_participant, a_listener_leave_runs_the_default_one_second_leavetimer)
+{
+    ListenerLeaveRig rig{};
+    EXPECT_TRUE(rig.a.mrp_timers() == mrp::TimerConfig{});
+    rig.declare();
+    rig.withdraw();
+    EXPECT_TRUE(rig.a.listener_registered(rig.sid));
+    rig.a.tick(rig.clock.advance(std::chrono::milliseconds(500)));
+    EXPECT_TRUE(rig.a.listener_registered(rig.sid));
+    EXPECT_FALSE(rig.left.has_value());
+    rig.a.tick(rig.clock.advance(std::chrono::milliseconds(600)));
+    EXPECT_FALSE(rig.a.listener_registered(rig.sid));
+    EXPECT_TRUE(rig.left.has_value());
+}
+
+// A LeaveAll the Listener is not re-declared in moves its Registrar IN to LV
+// (IEEE 802.1Q-2022 Clause 10.7.5.20), and Milan's 5 s leavetimer ends it.
+TEST(msrp_participant, a_listener_not_redeclared_after_a_leaveall_ends_when_the_leavetimer_expires)
+{
+    ListenerLeaveRig rig{};
+    rig.use_milan_leave();
+    rig.declare();
+    rig.leave_all();
+    rig.a.tick(rig.clock.advance(std::chrono::milliseconds(4900)));
+    EXPECT_TRUE(rig.a.listener_registered(rig.sid));
+    rig.a.tick(rig.clock.advance(std::chrono::milliseconds(200)));
+    EXPECT_FALSE(rig.a.listener_registered(rig.sid));
+    EXPECT_TRUE(rig.left.has_value());
+}
+
+// The same Listener left in LV by the LeaveAll, then withdrawn: under instant
+// leave its Lv ends the registration at once, not when the 5 s leavetimer would.
+TEST(msrp_participant, a_listener_left_in_lv_by_a_leaveall_ends_at_once_on_its_lv)
+{
+    ListenerLeaveRig rig{};
+    rig.use_milan_leave();
+    rig.declare();
+    rig.leave_all();
+    EXPECT_TRUE(rig.a.listener_registered(rig.sid));
+    rig.withdraw();
+    EXPECT_FALSE(rig.a.listener_registered(rig.sid));
+    EXPECT_FALSE(rig.a.listener_permits_transmit(rig.sid));
+    EXPECT_TRUE(rig.left.has_value());
 }
 
 TEST(msrp_participant, own_leaveall_does_not_drop_listener_reservation)

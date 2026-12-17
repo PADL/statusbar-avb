@@ -643,6 +643,76 @@ TEST(mvrp_participant, withdraw_notifies_leave)
     }
 }
 
+namespace {
+
+/// A declares VLAN 300 to B, then withdraws it and B receives the Lv; B counts
+/// the leaves it is told of.
+struct MvrpLeaveRig
+{
+    MvrpLeaveRig()
+    {
+        a.set_send_pdu(fab.make_a_sender());
+        b.set_send_pdu(fab.make_b_sender());
+        (void)b.subscribe(Observer{.on_vlan_leave = [this](uint16_t) { ++leaves; }});
+    }
+    void exchange()
+    {
+        auto const t = c.advance(std::chrono::milliseconds(250));
+        a.tick(t);
+        fab.deliver_a_to_b(b, t);
+    }
+    void declare_then_withdraw()
+    {
+        a.start(c.now);
+        b.start(c.now);
+        (void)a.declare_vlan(300, c.now);
+        exchange();
+        EXPECT_TRUE(b.is_vlan_registered(300));
+        a.withdraw_vlan(300, c.now);
+        exchange();
+    }
+
+    MvrpParticipant a{test_mvrp_config(), 0xcc35};
+    MvrpParticipant b{test_mvrp_config(), 0xdd46};
+    MvrpFabric fab{};
+    MvrpTestClock c{};
+    int leaves{0};
+};
+
+}  // namespace
+
+// IEEE 802.1Q-2022 Table 10-7 by default: the Lv moves B's Registrar IN to LV
+// and its 1 s leavetimer (Clause 10.7.4.2) ends the registration, LV to MT.
+TEST(mvrp_participant, a_received_leave_runs_the_default_one_second_leavetimer)
+{
+    MvrpLeaveRig rig{};
+    EXPECT_TRUE(rig.b.mrp_timers() == srp::mrp::TimerConfig{});
+    rig.declare_then_withdraw();
+    EXPECT_FALSE(rig.b.is_vlan_registered(300));
+    EXPECT_EQ(rig.leaves, 1);  // the Lv: IN to LV
+    rig.b.tick(rig.c.advance(std::chrono::milliseconds(500)));
+    EXPECT_EQ(rig.leaves, 1);  // inside the LeaveTime
+    rig.b.tick(rig.c.advance(std::chrono::milliseconds(600)));
+    EXPECT_EQ(rig.leaves, 2);  // the leavetimer: LV to MT
+}
+
+// Milan v1.3 4.2.7.1.1 Table 4.3 sets LeaveTime to 5 s for every MRP
+// application; MVRP has no instant leave, so the Lv waits the whole 5 s.
+TEST(mvrp_participant, a_five_second_leave_time_holds_the_registration_in_lv_for_five_seconds)
+{
+    MvrpLeaveRig rig{};
+    srp::mrp::TimerConfig milan{};
+    milan.leave_time = std::chrono::milliseconds(5000);
+    EXPECT_TRUE(rig.b.set_mrp_timers(milan));
+    EXPECT_TRUE(rig.b.mrp_timers() == milan);
+    rig.declare_then_withdraw();
+    EXPECT_EQ(rig.leaves, 1);  // the Lv: IN to LV
+    rig.b.tick(rig.c.advance(std::chrono::milliseconds(4000)));
+    EXPECT_EQ(rig.leaves, 1);  // inside the 5 s LeaveTime
+    rig.b.tick(rig.c.advance(std::chrono::milliseconds(1100)));
+    EXPECT_EQ(rig.leaves, 2);  // the leavetimer: LV to MT
+}
+
 // A LeaveAll and a leave expiry in one tick: the LeaveAll moves every In
 // Registrar to Lv with a fresh LeaveTime, and only the Registrar whose own
 // timer was due goes to Mt. With one timer per port the just-left ones
