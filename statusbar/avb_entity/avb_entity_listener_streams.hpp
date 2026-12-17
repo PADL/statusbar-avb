@@ -242,7 +242,6 @@ struct ListenerStreams
         , last_gptp_ns_{last_gptp_ns}
         , audio_sink_{audio_sink}
         , slots_{std::min(max_streams, MAX_ENTITY_STREAMS), resource}
-        , sample_room_(RX_FRAME_OCTETS / 2, resource)
     {}
 
     /// The same, for a listener that is told each wake's gPTP time (tell_gptp_wake()) and given no count of it.
@@ -903,14 +902,7 @@ struct ListenerStreams
     // --- Owned RX state --------------------------------------------------------
     /// The RX slots (atomics inside: constructed in place, never moved/erased).
     nanoavb::ModelSlots<ListenerStreamSlot> slots_;
-    /// Where an AAF AVTPDU's samples are decoded: room for the samples of the longest frame rx_buf_
-    /// takes, in 16-bit samples, the shortest AAF has. Taken when the listener is made, so no packet is
-    /// decoded on the stack. The RX thread's alone.
-    std::pmr::vector<float> sample_room_;
-    /// sample_room_ for an AAF AVTPDU of @p slot: none for an input of more than MAX_AAF_INPUT_CHANNELS,
-    /// whose packets are not decoded.
-    [[nodiscard]] auto aaf_scratch(ListenerStreamSlot const& slot) noexcept -> std::span<float>;
-    /// The rooms a received frame is copied and decoded in (map_memory).
+    /// The room a received frame is copied in (map_memory).
     void map_receive_rooms(nanoavb::MemoryMap& map, std::string_view at) const;
 
     /// Consume registrations made before their slot exists (bound in

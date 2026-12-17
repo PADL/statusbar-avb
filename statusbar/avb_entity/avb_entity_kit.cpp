@@ -10,7 +10,7 @@
 #include "statusbar/atdecc/atdecc_aecp_mvu.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
-#include "statusbar/avb_entity/avb_entity_state_dir.hpp"
+#include "statusbar/avb_entity/avb_entity_shaper.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
@@ -119,6 +119,15 @@ AvbEntityKit::AvbEntityKit(
     configure_control_plane();
     seed_talker_streams();
     install_hooks();
+void AvbEntityKit::make_listener_streams(
+    std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* const audio_sink, std::pmr::memory_resource* const memory_resource)
+{
+    if (listener_specs_.empty()) {
+        return;
+    }
+    auto* const resource = memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource();
+    listener_ = nanoavb::make_model_ptr<ListenerStreams>(
+        resource, config_.lock_tolerance_ns, host_.components(), last_gptp_ns, audio_sink, listener_specs_.size(), resource);
 }
 
 void AvbEntityKit::add_further_interfaces(std::pmr::memory_resource* const memory_resource)
@@ -336,7 +345,6 @@ void AvbEntityKit::install_hooks()
         [this](uint16_t const type, uint16_t const index) { return redundant_peer_of(type, index); });
     host_.components().aem_handler.set_stream_running(
         [this](uint16_t const type, uint16_t const index) { return stream_running(type, index); });
-}
 
 void AvbEntityKit::make_listener_streams(
     std::atomic<int64_t>& last_gptp_ns, StreamRxAudioSink* const audio_sink, std::pmr::memory_resource* const memory_resource)
@@ -1110,6 +1118,22 @@ void AvbEntityKit::save_audio_mappings(
     }
 }
 
+auto AvbEntityKit::default_input_mappings(uint16_t const port_index) const -> std::vector<nanoavb::DynamicAudioMapping>
+{
+    return identity_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port_index);
+}
+
+auto AvbEntityKit::default_output_mappings(uint16_t const port_index) const -> std::vector<nanoavb::DynamicAudioMapping>
+    -> std::vector<nanoavb::DynamicAudioMapping>
+    -> std::vector<nanoavb::DynamicAudioMapping>
+{
+    std::vector<nanoavb::DynamicAudioMapping> out{};
+    // IEEE 802.1Q-2022 Clause 34.3.1: class A's share of the link. Milan v1.2 Section
+    // 5.4.2.7 names no status for it; NO_RESOURCES says what is short.
+    return output && !talkers_fit(spec.index, updated.format_word) ? atdecc::AEM_STATUS_NO_RESOURCES : atdecc::AEM_STATUS_SUCCESS;
+}
+    StreamPort::Guard const guard{stream_ports_[0]};
+        (void)stream_ports_[0].port().join_multicast(group);
 auto AvbEntityKit::change_pair_format(uint16_t const type, uint16_t const index, uint16_t const peer, uint64_t const format)
     -> uint8_t
 {
@@ -1448,49 +1472,8 @@ void AvbEntityKit::wire_srp_callbacks()
 {
     // MSRP reservations for the talker streams. The host declares the SR class
     // domain before calling these, then advertises/withdraws on the MSRP cycle.
-    host_.set_advertise_streams_on([this](uint16_t const i, TimePoint const time) { advertise_talker_streams(i, time); });
-    host_.set_withdraw_streams_on([this](uint16_t const i, TimePoint const time) { withdraw_talker_streams(i, time); });
-    // The per-stream transmit gate tracks MSRP Listener Ready, stamped with the cycle's told instant.
-    host_.set_on_listener_ready([this](nanoavb::StreamId const& stream_id, bool const ready) {
-        notify_listener_ready(stream_id, ready, gate_.told_time());
-    });
-    // A stream input's own declaration follows its talker's registration: each move gets its status line.
-    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
-        host_.components().msrp(i).set_on_listener_state_change(
-            [this](nanoavb::StreamId const& stream_id, nanoavb::ListenerReservationState const state, TimePoint) {
-                if (listener_ != nullptr) {
-                    (void)listener_->on_listener_reservation_changed(stream_id, state);
                 }
             });
-    }
-}
-
-void AvbEntityKit::tell_cycle_time(int64_t const now_ns, RawTimePoint const raw_now) noexcept
-{
-    cycle_ns_ = now_ns;
-    gate_.tell_time(raw_now);
-}
-
-auto AvbEntityKit::raw_at(int64_t const now_ns) const noexcept -> RawTimePoint
-{
-    auto const told = gate_.told_time();
-    if (told == RawTimePoint{}) {
-        return told;
-    }
-    using RawClock = RawTimePoint::clock;
-    return RawClock::from_ns(RawClock::to_ns(told) + (now_ns - cycle_ns_));
-}
-
-void AvbEntityKit::notify_listener_ready(nanoavb::StreamId const& stream_id, bool const ready, RawTimePoint const now)
-{
-    gate_.note_listener_ready(stream_id, ready, now);
-    notify_admission(now);
-}
-
-void AvbEntityKit::publish_talker_connections(uint16_t const idx)
-{
-    gate_.note_acmp_connections(idx, static_cast<uint32_t>(host_.components().acmp_talker.connection_count(idx)));
-    notify_admission(gate_.told_time());
 }
 
 auto AvbEntityKit::admitted_talker_streams(RawTimePoint const now) const noexcept -> AdmittedStreams
@@ -1502,11 +1485,6 @@ auto AvbEntityKit::admitted_talker_streams(RawTimePoint const now) const noexcep
         }
     }
     return admitted;
-}
-
-auto AvbEntityKit::admitted_talker_streams() const noexcept -> AdmittedStreams
-{
-    return admitted_talker_streams(gate_.told_time());
 }
 
 void AvbEntityKit::notify_admission(RawTimePoint const now)
@@ -1558,159 +1536,7 @@ void AvbEntityKit::on_admission_timer(RawTimePoint const now)
     }
 }
 
-void AvbEntityKit::note_talker_probe(uint16_t const stream_index, TimePoint const now)
 {
-    // Milan v1.3 4.3.3.1: a PROBE_TX_COMMAND for one of the stream outputs.
-    // The SRP handler declares the stream's Talker attribute for the next
-    // 15 seconds, by which time the listener that probed has declared its
-    // own; a handler that does not wait for a listener ignores it.
-    if (auto const stream = host_.components().talker_stream(stream_index); stream.has_value()) {
-        talker_msrp(stream_index).note_talker_probe(srp_stream_id(stream->stream_id), now);
-    }
-}
-
-void AvbEntityKit::wire_acmp_callbacks()
-{
-    if (host_.components().acmp_is_milan()) {
-        wire_milan_talker_callbacks();
-        wire_milan_listener_callbacks();
-        return;
-    }
-    wire_ieee_acmp_callbacks();
-}
-
-auto AvbEntityKit::talker_addresses_valid(uint16_t const stream_index) const noexcept -> bool
-{
-    // Milan v1.3 4.3.3.1 (1): MAAP has the address and has reported no conflict on the stream's interface.
-    return maap_of_talker(stream_index).ready() && talker_msrp(stream_index).talker_addresses_valid();
-}
-
-auto AvbEntityKit::talker_registering_failed(uint16_t const stream_index) const -> bool
-{
-    auto const stream = host_.components().talker_stream(stream_index);
-    return stream.has_value() && talker_msrp(stream_index).talker_listener_asking_failed(srp_stream_id(stream->stream_id));
-}
-
-void AvbEntityKit::wire_milan_talker_callbacks()
-{
-    // What the Milan talker asks of the rest of the entity (5.5.4): a probe
-    // is told to SRP, the address comes from MAAP, REGISTERING_FAILED from SRP.
-    auto& talker = *host_.components().milan_acmp_talker;
-    talker.set_on_probe([this](uint16_t const stream_index, TimePoint const now) { note_talker_probe(stream_index, now); });
-    talker.set_dest_mac_valid([this](uint16_t const stream_index) { return talker_addresses_valid(stream_index); });
-    talker.set_registering_failed([this](uint16_t const stream_index) { return talker_registering_failed(stream_index); });
-}
-
-auto AvbEntityKit::locked_out(ieee::Eui64 const& controller) const noexcept -> bool
-{
-    auto const& aem = host_.components().aem_handler;
-    return aem.is_locked() && aem.locking_controller() != controller;
-}
-
-auto AvbEntityKit::own_gptp_state(uint16_t const avb_interface) const noexcept -> atdecc::MilanGptpState
-{
-    // What this entity's own ENTITY_AVAILABLE on that interface says, kept
-    // current by its gPTP Announce handler (nanoavb::report_grandmaster).
-    auto const& adpdu = host_.components().adp(avb_interface < host_.avb_interface_count() ? avb_interface : 0).adpdu();
-    return atdecc::MilanGptpState{.grandmaster_id = adpdu.gptp_grandmaster_id, .domain_number = adpdu.gptp_domain_number.get()};
-}
-
-auto AvbEntityKit::talker_registration_for(atdecc::MilanSrpParameters const& srp) const -> atdecc::MilanTalkerRegistration
-{
-    // 5.3.8.8: the attribute counts only when its StreamID, destination
-    // address and VLAN are the ones the PROBE_TX_RESPONSE gave. The sink's
-    // Listener declaration follows the same match (wire_milan_listener_connections),
-    // so the two cannot disagree.
-    // A redundant pair's two streams have their own StreamIDs (Milan v1.3 8.3.5.1), each registered
-    // on its own network: the interface that registers this one is the sink's.
-    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
-        auto const registered = host_.components().msrp(i).registered_talker(srp_stream_id(srp.stream_id), probed_talker(srp));
-        if (registered.has_value()) {
-            return registered->failed ? atdecc::MilanTalkerRegistration::Failed : atdecc::MilanTalkerRegistration::Advertise;
-        }
-    }
-    return atdecc::MilanTalkerRegistration::None;
-}
-
-auto AvbEntityKit::probed_talker(atdecc::MilanSrpParameters const& srp) noexcept -> nanoavb::TalkerMatch
-{
-    return nanoavb::TalkerMatch{.dest_address = srp.stream_dest_mac, .vlan_id = srp.stream_vlan_id};
-}
-
-void AvbEntityKit::wire_milan_listener_connections(nanoavb::NanoAvbMilanAcmpListener& listener)
-{
-    // A sink that settles reserves and listens (5.5.3.6.18 step 4); one that
-    // gives its SRP parameters up stops. Its Listener declaration follows the
-    // Talker attribute it probed and no other (5.3.8.5).
-    if (listener_ == nullptr) {
-        return;
-    }
-    listener.set_connection_callbacks(
-        [this](uint16_t stream_index, ieee::Eui64 const& stream_id, ieee::Eui48 dest_mac, TimePoint now) {
-            auto const* sink = host_.components().milan_acmp_listener->sink(stream_index);
-            auto const only = sink != nullptr ? std::optional{probed_talker(sink->context().srp)} : std::nullopt;
-            listener_->on_listener_connected(stream_index, stream_id, dest_mac, now, only);
-            ask_transit_time(stream_index, true);  // its talker's offset read (GET_MAX_TRANSIT_TIME)
-        },
-        [this](uint16_t stream_index, TimePoint now) {
-            if (auto* const times = transit_times_of(stream_index); times != nullptr) {
-                times->forget(stream_index);
-            }
-            listener_->on_listener_disconnected(stream_index, now, milan_input_loss(stream_index));
-        });
-}
-
-auto AvbEntityKit::milan_input_loss(uint16_t const stream_index) const -> StreamInputLoss
-{
-    // Read as the sink stops SRP: why it does (Milan v1.3 Table 5.6 exempts only a controller's unbind).
-    auto const* const sink = host_.components().milan_acmp_listener->sink(stream_index);
-    bool const lost = sink != nullptr && sink->context().srp_stop == atdecc::MilanSrpStop::TalkerLost;
-    return lost ? StreamInputLoss::talker_lost : StreamInputLoss::released;
-}
-
-void AvbEntityKit::wire_milan_listener_callbacks()
-{
-    // What the Milan listener asks of the rest of the entity (5.5.3, 5.6.4):
-    // the lock from AEM, the grandmaster from gPTP, the Talker attribute from
-    // SRP, which also says when to look again.
-    auto& listener = *host_.components().milan_acmp_listener;
-    listener.set_locked_out([this](ieee::Eui64 const& controller) { return locked_out(controller); });
-    listener.set_gptp_state([this](uint16_t const avb_interface) { return own_gptp_state(avb_interface); });
-    listener.set_talker_registration([this](atdecc::MilanSrpParameters const& srp) { return talker_registration_for(srp); });
-    for (uint16_t i = 0; i < host_.avb_interface_count(); ++i) {
-        host_.components().msrp(i).set_on_remote_talker([this](nanoavb::StreamId const& /*stream_id*/, TimePoint const now) {
-            host_.components().milan_acmp_listener->on_srp_changed(now);
-        });
-    }
-    wire_milan_listener_connections(listener);
-}
-
-template <typename Listener>
-void AvbEntityKit::wire_listener_connections(Listener& listener)
-{
-    // Drive the stream input (MSRP attach + mcast join) when its sink
-    // connects, and release it when it disconnects.
-    if (listener_ == nullptr) {
-        return;
-    }
-    listener.set_connection_callbacks(
-        [this](uint16_t stream_index, ieee::Eui64 const& stream_id, ieee::Eui48 dest_mac, TimePoint now) {
-            listener_->on_listener_connected(stream_index, stream_id, dest_mac, now);
-        },
-        [this](uint16_t stream_index, TimePoint now) {
-            listener_->on_listener_disconnected(stream_index, now, StreamInputLoss::released);
-        });
-}
-
-void AvbEntityKit::wire_ieee_acmp_callbacks()
-{
-    host_.components().acmp_talker.set_on_probe(
-        [this](uint16_t const stream_index, TimePoint const now) { note_talker_probe(stream_index, now); });
-    // A CONNECT_TX for a stream whose MAAP address is not defended yet waits for it.
-    host_.components().acmp_talker.set_address_ready(
-        [this](uint16_t const stream_index) { return talker_addresses_valid(stream_index); });
-    // ACMP: log talker connections + publish the fresh connection count for
-    // the media-timer gate.
     host_.components().acmp_talker.set_connection_callbacks(
         [this](uint16_t stream_index, ieee::Eui64 listener_entity_id, uint16_t listener_unique_id) {
             host_.ctl_log().status(
@@ -1719,7 +1545,6 @@ void AvbEntityKit::wire_ieee_acmp_callbacks()
                 logging::static_str(stream_kind_name(talker_kind_of(stream_index))),
                 listener_entity_id.to_uint64(),
                 listener_unique_id);
-            publish_talker_connections(stream_index);
         },
         [this](uint16_t stream_index, ieee::Eui64 listener_entity_id, uint16_t listener_unique_id) {
             host_.ctl_log().status(
@@ -1728,7 +1553,6 @@ void AvbEntityKit::wire_ieee_acmp_callbacks()
                 logging::static_str(stream_kind_name(talker_kind_of(stream_index))),
                 listener_entity_id.to_uint64(),
                 listener_unique_id);
-            publish_talker_connections(stream_index);
         });
     wire_listener_connections(host_.components().acmp_listener);
 }
@@ -2297,8 +2121,6 @@ auto AvbEntityKit::bring_up_control_plane(net::MessageReactor& reactor, TimePoin
 {
     // Bring up the shared control plane (net handlers + generic SM wiring),
     // then attach the stream-specific callbacks (hooks + ACMP + AEM handlers).
-    if (auto status = check_model(); !status) {
-        return status;
     }
     log_to_control_plane();
     follow_configured_grandmaster();
@@ -3297,18 +3119,7 @@ auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb
 {
     nanoavb::TalkerStreamSrpInfo info{};
     fill_talker_srp_identity(spec.index, info);
-    info.max_interval_frames = TALKER_MAX_INTERVAL_FRAMES;
-    info.max_frame_size = talker_max_frame_size(spec);
-    info.accumulated_latency = talker_accumulated_latency_ns(spec.avb_interface_index);
     return info;
-}
-
-auto AvbEntityKit::talker_max_frame_size(StreamSpec const& spec) const noexcept -> uint16_t
-{
-    // TSpec frame size from the format word (kit phase 1) — no per-entity
-    // byte math to keep in step with the model. Milan v1.3 Table 4.4 sizes
-    // the frame exactly; classic keeps one sample of headroom.
-    return milan_profile() ? milan_srp_max_frame_size(spec.format) : srp_max_frame_size(spec.format);
 }
 
 void AvbEntityKit::tell_link_speed(uint16_t const avb_interface, uint32_t const mbps) noexcept
@@ -3317,27 +3128,14 @@ void AvbEntityKit::tell_link_speed(uint16_t const avb_interface, uint32_t const 
         return;
     }
     link_mbps_told_[avb_interface] = mbps;
+    if (avb_interface == 0) {
+        link_mbps_ = mbps;
+    }
     host_.ctl_log().status(
         "link: AVB interface {} told {} Mbit/s; its stream outputs declare an accumulated latency of {} ns",
         avb_interface,
         mbps,
         talker_accumulated_latency_ns(avb_interface));
-}
-
-auto AvbEntityKit::talker_accumulated_latency_ns(uint16_t const avb_interface) const noexcept -> uint32_t
-{
-    // IEEE 802.1Q-2022 35.2.2.8.6: the stream outputs on one AVB interface are of the one class, on the one
-    // port, so each has the others' frames ahead of its own in the queue. Another interface's are in
-    // another port's queue, on a link of its own speed.
-    bool const run = avb_interface < link_mbps_told_.size();
-    TalkerPortLatency port{
-        .link_mbps = run ? link_mbps_told_[avb_interface].value_or(0U) : 0U, .internal_ns = config_.talker_internal_latency_ns};
-    for (auto const& spec : talker_specs_) {
-        if (spec.avb_interface_index == avb_interface) {
-            port.class_interval_octets += stream_interval_octets(talker_max_frame_size(spec), TALKER_MAX_INTERVAL_FRAMES);
-        }
-    }
-    return port_tc_max_latency_ns(port);
 }
 
 void AvbEntityKit::fill_talker_srp_identity(uint16_t const index, nanoavb::TalkerStreamSrpInfo& info) const
@@ -3388,12 +3186,7 @@ void AvbEntityKit::advertise_talker_streams(uint16_t const avb_interface, TimePo
         return;
     }
     for (auto const& spec : talker_specs_) {
-        if (host_.components().talker_stream_interface(spec.index) != avb_interface) {
             continue;
-        }
-        auto result = host_.components().msrp(avb_interface).talker_advertise(make_talker_srp_info(spec), time);
-        if (!result) {
-            host_.ctl_log().warning("msrp: talker_advertise (stream {}) failed: errno {}", spec.index, result.error().value());
         }
     }
     talker_streams_handed_ = true;  // what MSRP now has is what the state directory keeps for the next start
@@ -3628,6 +3421,7 @@ auto AvbEntityKit::interface_name(uint16_t const avb_interface) const noexcept -
 
 auto AvbEntityKit::start(net::MessageReactor& reactor, TimePoint const now) -> Status
 {
+        if (auto tx = talker_->open_tx(stream_ports_[0], pcap); !tx) {
             stream_tx_error_ = tx.error();
         }
         (void)talker_->open_tx_on(i, stream_port(i));
@@ -3655,6 +3449,8 @@ auto AvbEntityKit::open_talker_streams() -> Status
     for (auto const& spec : talker_specs_) {
         return status;
     }
+    if (auto rx = listener_->attach_rx(stream_ports_[0], rx_static_groups_, reactor, config_.stream_rx_rt_timer)) {
+        rt_rx_handlers_.at(0) = std::move(*rx);
     } else {
         stream_rx_error_ = rx.error();  // tolerated here; a host may refuse (stream_rx_error())
     }
@@ -3759,6 +3555,8 @@ void AvbEntityKit::advertise_milan_capabilities()
         auto entity = adp.entity();
         entity.entity_capabilities.set_flag(MILAN_ENTITY_CAPABILITIES);
         adp.set_entity(entity);
+    if (config_.state_dir.empty() || !entity_state_dir_exists(dir)) {
+    if (stream_ports_[0].single_threaded()) {
 }
 
 using MemoryKind = nanoavb::MemoryKind;
@@ -3817,13 +3615,13 @@ void AvbEntityKit::map_per_stream(nanoavb::MemoryMap& map, std::string_view cons
     map.member(
         at,
         "stream offsets and flags",
-        sizeof(presentation_offsets_) + sizeof(talker_gates_) + sizeof(input_bound_),
+        sizeof(presentation_offset_ns_) + sizeof(talker_gates_) + sizeof(input_bound_),
         MemoryKind::build,
         "STATUSBAR_MAX_ENTITY_STREAMS");
     map.member(
         at,
-        "admission, retiming, kept advertises",
-        sizeof(admitted_) + sizeof(retimed_notices_) + sizeof(kept_talker_advertises_),
+        "admission, kept advertises",
+        sizeof(admitted_) + sizeof(kept_talker_advertises_),
         MemoryKind::build,
         "STATUSBAR_MAX_ENTITY_STREAMS");
 }
