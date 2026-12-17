@@ -529,7 +529,6 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
                 auto const k0 = std::chrono::steady_clock::now();
                 // Logged nowhere on the kicker's real-time thread: a refused kick leaves the frames for the next.
                 (void)entity.kick_stream_tx(wake_info->actual_raw);
-                entity.kick_stream_tx(wake_info->actual_raw);
                 note_kick(k0, wake_info->error_ns());
             }
         });
@@ -555,7 +554,6 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
             auto const cb_t0 = std::chrono::steady_clock::now();
             // Logged nowhere on the kicker's real-time thread: a refused kick leaves the frames for the next.
             (void)entity.kick_stream_tx(wake_info->actual_raw);
-            entity.kick_stream_tx(wake_info->actual_raw);
             note_kick(cb_t0, wake_info->error_ns());
         });
     tx_kicker.set_lock_memory(ctx.lock_memory);
