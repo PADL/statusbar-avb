@@ -97,9 +97,6 @@ void tally_media_lock(
         if (c.locked_run < LOCK_RUN_THRESHOLD) {
             ++c.locked_run;
         }
-        if (c.locked_run >= LOCK_RUN_THRESHOLD && !c.is_locked.load()) {
-            // Counted before it is shown as locked, so that the thread that
-            // clears it never counts MEDIA_UNLOCKED ahead of MEDIA_LOCKED.
             c.media_locked.fetch_add(1, relaxed);
             (void)c.is_locked.exchange(true);
         }
