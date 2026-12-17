@@ -128,10 +128,19 @@ constexpr auto base_format(uint32_t const rate, uint16_t const channels) -> uint
 }
 static_assert(base_format(48000, 2) == 0x0205022000806000ULL && base_format(96000, 8) == 0x020702200200C000ULL);
 
+/// IEC 61883-6 AM824, 8 MBLA channels at 48 kHz (SFC 2).
+constexpr uint64_t AM824_8CH_48K = 0x00a0020840000800ULL;
+
 /// A multi-rate model: 8 ch INT_24 output and input (+ CRF each) at 48/96 kHz.
 /// With @p ports, STREAM_PORT_INPUT 0 has eight 1-channel clusters and no
 /// AUDIO_MAP, plus every Milan v1.2 Section 5.3.13 name's descriptor. With
 /// @p one_rate the unit lists 48 kHz only and STREAM_PORT_OUTPUT 0 is dynamic.
+/// With @p am824 both audio streams also list AM824_8CH_48K.
+/// With @p narrow_output the output lists the 2-channel Base format too (and has no map to forbid it).
+/// @p port_flags are both stream ports' (IEEE 1722.1-2021 Clause 7.2.13.1).
+auto make_multirate_blob(
+    bool const ports = false,
+    bool const one_rate = false,
     bool const am824 = false,
     bool const narrow_output = false,
     uint16_t const port_flags = 0,
@@ -157,6 +166,11 @@ static_assert(base_format(48000, 2) == 0x0205022000806000ULL && base_format(9600
                     (void)stream.push_stream_format(ieee::Eui64{}.from_uint64(base_format(rate, channels)));
                 }
             }
+        }
+        if (am824) {
+            // And each kind the other stream has, which the kit refuses.
+            (void)stream.push_stream_format(ieee::Eui64{}.from_uint64(AM824_8CH_48K));
+            (void)stream.push_stream_format(ieee::Eui64{}.from_uint64(CRF_MILAN_48K));
         }
         w.add(0, type, 0, wire(stream));
         atdecc::aem::DescriptorStream crf{};
@@ -1155,7 +1169,8 @@ TEST(avb_entity_kit_tspec, a_milan_kit_declares_table_4_4_frame_sizes_and_a_clas
     EXPECT_FALSE(milan.talker_specs().empty());
     for (auto const& spec : milan.talker_specs()) {
         auto const info = milan->make_talker_srp_info(spec);
-        EXPECT_EQ(info.max_frame_size, milan_srp_max_frame_size(spec.format));
+        bool const am824 = spec.format.kind == StreamKind::am824;  // not a Milan format: its spare sample stays
+        EXPECT_EQ(info.max_frame_size, am824 ? srp_max_frame_size(spec.format) : milan_srp_max_frame_size(spec.format));
         EXPECT_EQ(info.max_interval_frames, 1U);
     }
     for (auto const& spec : classic.talker_specs()) {
@@ -2430,6 +2445,10 @@ auto rate_body(uint32_t const rate) -> std::array<uint8_t, 8>
 struct RateKit : PersistentKit
 {
     explicit RateKit(
+        std::string const& path = {},
+        uint64_t const entity_low = 0x70,
+        bool const ports = false,
+        bool const one_rate = false,
         bool const am824 = false,
         bool const gate = true,
         uint16_t const port_flags = 0,
@@ -4009,12 +4028,73 @@ TEST(avb_entity_kit_mixed_rates, a_converting_dynamic_output_keeps_its_identity_
     EXPECT_EQ(held_output(m.kit).size(), size_t{8});
 }
 
+// --- An audio stream's kind (AAF, AM824) ---------------------------------------
+
+// SET_STREAM_FORMAT moves a stream that lists both kinds between AAF and AM824
+// while it is not running: the entity is told, controllers notified, the format
+// reads back, and the TX slot's sequence number and sample count go on
+TEST(avb_entity_kit_kind, an_audio_stream_switches_between_aaf_and_am824)
+{
+    RateKit m{{}, 0x74, false, false, /*am824=*/true};
     EXPECT_TRUE(m.start_ready());
     register_other_controller(m);
+    auto const set = [&m](uint16_t const type, uint64_t const word) {
+        return m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(type, 0, word));
+    };
+
+    m.kit.talker().slot_for(0)->aaf->sequence_num = 41;
+    m.kit.talker().slot_for(0)->aaf->running_sample_count = 600;
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_OUTPUT, AM824_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(unsolicited(m.aem, atdecc::AEM_COMMAND_SET_STREAM_FORMAT).size(), size_t{1});
+    EXPECT_TRUE(m.formats.size() == 1 && m.formats.back().fields.kind == StreamKind::am824);
+    EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), AM824_8CH_48K);
+    auto const* out = m.kit.talker().slot_for(0);
+    EXPECT_TRUE(out->am824.has_value() && !out->aaf.has_value() && !out->reframer.has_value());
+    EXPECT_EQ(out->am824->sequence_num, uint8_t{41});
+    EXPECT_EQ(out->am824->running_dbc, uint32_t{600});
+    EXPECT_EQ(
+        m.kit.talker_tspec(m.kit.talker_specs().front()).max_frame_size, srp_max_frame_size(decode_stream_format(AM824_8CH_48K)));
+
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_INPUT, AM824_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+    auto const* in = m.kit.listener()->slot_for(0);
+    EXPECT_TRUE(in->kind.load() == StreamKind::am824 && in->am824.has_value() && !in->aaf.has_value());
+    EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_INPUT, 0), AM824_8CH_48K);
+
+    m.kit.talker().slot_for(0)->am824->sequence_num = 7;
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_OUTPUT, INT24_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(out->aaf.has_value() && !out->am824.has_value() && out->reframer.has_value());
+    EXPECT_EQ(out->aaf->sequence_num, uint8_t{7});
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_INPUT, INT24_8CH_48K), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(in->kind.load() == StreamKind::aaf && in->aaf.has_value() && !in->am824.has_value());
+    EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_INPUT, 0), INT24_8CH_48K);
+    EXPECT_EQ(m.formats.size(), size_t{4});
+}
+
+// Milan v1.2 Section 5.4.2.7: a streaming output keeps its kind as any format;
+// a CRF stream never changes kind, nor an audio stream to CRF
+TEST(avb_entity_kit_kind, refused_while_running_and_for_crf)
+{
+    RateKit m{{}, 0x75, false, false, /*am824=*/true};
+    EXPECT_TRUE(m.start_ready());
+    auto const set = [&m](uint16_t const type, uint16_t const index, uint64_t const word) {
+        return m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(type, index, word));
+    };
     m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready);
     EXPECT_TRUE(m.kit.output_streaming(0, MilanKit::raw_now()));
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_OUTPUT, 0, AM824_8CH_48K), atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_TRUE(m.kit.talker().slot_for(0)->aaf.has_value());
     EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_OUTPUT, 0), INT24_8CH_48K);
     EXPECT_TRUE(m.formats.empty());
+
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_OUTPUT, 1, AM824_8CH_48K), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_INPUT, 1, AM824_8CH_48K), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(set(DESCRIPTOR_STREAM_INPUT, 0, CRF_MILAN_48K), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(m.current_format(DESCRIPTOR_STREAM_INPUT, 1), CRF_MILAN_48K);
+    EXPECT_TRUE(m.formats.empty());
+    EXPECT_TRUE(m.kit.talker().slot_for(1)->crf.has_value());
+    EXPECT_TRUE(m.kit.listener()->slot_for(0)->kind.load() == StreamKind::aaf);
+}
+
     EXPECT_TRUE(m.start_ready());
     auto const held = [&log, group] {
         return std::ranges::count(log, net::TestPortContext::MembershipChange{.group = group, .joined = true}) -
