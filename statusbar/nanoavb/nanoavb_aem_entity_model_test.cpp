@@ -2977,6 +2977,21 @@ TEST(stream_lifecycle, start_stop_streaming_latches_and_gates)
     EXPECT_TRUE(!handler.is_streaming(DESCRIPTOR_STREAM_OUTPUT, 0));  // still stopped
 }
 
+// A SET_SAMPLING_RATE the application's hook refuses leaves the authored rate in force.
+TEST(stream_lifecycle, a_refused_sampling_rate_leaves_no_state)
+{
+    auto blob = make_blob_with_audio_unit();
+    auto storage_result = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage_result.has_value());
+    DescriptorStorageHandler handler{*storage_result};
+    AemCommandHandler cmd_handler{handler};
+    handler.set_on_sampling_rate_changed([](uint16_t, uint32_t) -> uint8_t { return atdecc::AEM_STATUS_NOT_SUPPORTED; });
+    auto const vetoed = run_aem_command(cmd_handler, atdecc::AEM_COMMAND_SET_SAMPLING_RATE, make_sampling_rate_body(0, 96000u));
+    EXPECT_EQ(vetoed.status, atdecc::AEM_STATUS_NOT_SUPPORTED);
+    auto const get = run_aem_command(cmd_handler, atdecc::AEM_COMMAND_GET_SAMPLING_RATE, make_sampling_rate_body(0));
+    EXPECT_EQ(response_sampling_rate(get.bytes), 48000u);
+}
+
 // A SET_SAMPLING_RATE to the rate in force succeeds and has nothing for on_settings_changed to save.
 TEST(stream_lifecycle, a_set_sampling_rate_to_the_rate_in_force_is_not_saved)
 {
