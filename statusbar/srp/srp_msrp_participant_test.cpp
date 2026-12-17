@@ -6,6 +6,7 @@
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/srp/srp_msrp_carried_test_support.hpp"
 #include "statusbar/srp/srp_msrp_format.hpp"
+#include "statusbar/srp/srp_msrp_test_support.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/tsn/tsn_stream_id.hpp"
 
@@ -763,6 +764,84 @@ TEST(msrp_participant, listener_declare_reaches_peer)
     }
 }
 
+/// Two participants, @p b's Ready listener registered on @p a (a's config @p config_a), then
+/// withdrawn and its Lv delivered to @p a.
+struct ListenerLeaveRig
+{
+    explicit ListenerLeaveRig(MsrpConfig const& config_a)
+        : a{config_a, 0xee55}
+        , b{test_msrp_config(), 0xff66}
+    {
+        a.set_send_pdu(fab.make_a_sender());
+        b.set_send_pdu(fab.make_b_sender());
+        a.start(clock.now);
+        b.start(clock.now);
+        Observer obs{};
+        obs.on_listener_leave = [this](tsn::StreamId const& id) { left = id; };
+        a.subscribe(obs);
+    }
+    void exchange()
+    {
+        auto const t = clock.advance(std::chrono::milliseconds(250));
+        b.tick(t);
+        fab.deliver_b_to_a(a, t);
+    }
+    void declare_then_withdraw()
+    {
+        (void)b.declare_listener(sid, ListenerDeclaration::Ready, clock.now);
+        exchange();
+        EXPECT_TRUE(a.listener_permits_transmit(sid));
+        b.withdraw_listener(sid, clock.now);
+        exchange();
+    }
+
+    MsrpParticipant a;
+    MsrpParticipant b;
+    Fabric fab{};
+    TestClock clock{};
+    std::optional<tsn::StreamId> left{};
+    tsn::StreamId sid{make_stream_id(0x0077)};
+};
+
+// IEEE 802.1Q-2018 Clause 10.7.8 (the default): an Lv moves the registrar to LV, still
+// registered, and the leavetimer (1 s) ends the registration.
+TEST(msrp_participant, listener_leave_runs_the_leavetimer_by_default)
+{
+    ListenerLeaveRig rig{test_msrp_config()};
+    rig.declare_then_withdraw();
+    EXPECT_TRUE(rig.a.listener_permits_transmit(rig.sid));
+    rig.a.tick(rig.clock.advance(std::chrono::milliseconds(500)));
+    EXPECT_TRUE(rig.a.listener_permits_transmit(rig.sid));
+    rig.a.tick(rig.clock.advance(std::chrono::milliseconds(600)));
+    EXPECT_FALSE(rig.a.listener_permits_transmit(rig.sid));
+}
+
+// The crafted Listener LeaveAll is the MSRPDU the receive path parses: a Listener message with an
+// empty LeaveAll vector, then the EndMarks.
+TEST(msrp_test_support, the_listener_leave_all_pdu_has_the_wire_layout)
+{
+    std::array<uint8_t, 11> const wire{0x00, 0x03, 0x08, 0x00, 0x04, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00};
+    EXPECT_TRUE(listener_leave_all_pdu() == wire);
+}
+
+// IEEE 802.1Q-2022 Clause 10.7.5 under MSRP instant leave: a Listener left in LV by a LeaveAll it
+// was not re-declared in, then withdrawn with an Lv, goes LV to MT and is reported gone.
+TEST(msrp_participant, a_listener_leave_in_lv_ends_the_registration)
+{
+    auto config = test_msrp_config();
+    config.timers.leave_time = std::chrono::milliseconds{5000};
+    ListenerLeaveRig rig{config};
+    rig.a.set_instant_leave(true);
+    (void)rig.b.declare_listener(rig.sid, ListenerDeclaration::Ready, rig.clock.now);
+    rig.exchange();
+    rig.a.receive_pdu(listener_leave_all_pdu(), rig.clock.now);  // IN to LV, not re-declared
+    EXPECT_TRUE(rig.a.listener_permits_transmit(rig.sid));
+    rig.b.withdraw_listener(rig.sid, rig.clock.now);
+    rig.exchange();
+    EXPECT_FALSE(rig.a.listener_permits_transmit(rig.sid));
+    EXPECT_TRUE(rig.left.has_value());
+}
+
 TEST(msrp_participant, own_leaveall_does_not_drop_listener_reservation)
 {
     // A's OWN periodic LeaveAll must NOT garbage-collect its registrar for a
@@ -1097,6 +1176,16 @@ TEST(msrp_config_validate, valid_default)
 {
     MsrpConfig cfg{};
     EXPECT_TRUE(is_success(cfg.validate()));
+}
+
+TEST(msrp_config_validate, bad_timers_are_refused)
+{
+    MsrpConfig empty_range{};
+    empty_range.timers.leave_all_time_max = empty_range.timers.leave_all_time_min;
+    EXPECT_TRUE(is_failure(empty_range.validate()));
+    MsrpConfig no_join{};
+    no_join.timers.join_time = std::chrono::milliseconds{0};
+    EXPECT_TRUE(is_failure(no_join.validate()));
 }
 
 TEST(msrp_config_validate, invalid_exceeds)
@@ -3485,7 +3574,7 @@ TEST(msrp_participant, transmit_pending_sends_a_withdrawal_without_waiting_for_t
     b.subscribe(obs);
 
     (void)a.declare_talker_advertise(make_talker_adv(0x0042), clock.now);
-    a.tick(clock.advance(std::chrono::milliseconds(250)));
+    a.tick(clock.advance(std::chrono::milliseconds(250)));  // past JoinTime (IEEE 802.1Q-2018 Table 10-7)
     fab.deliver_a_to_b(b, clock.now);
     EXPECT_NE(b.find_talker_advertise(make_stream_id(0x0042)), nullptr);
 
@@ -3758,6 +3847,7 @@ TEST(msrp_participant, an_lv_on_another_vlan_leaves_the_registered_talker_advert
     EXPECT_EQ(rig.p.find_registered_talker_advertise(ta.stream_id), nullptr);
     EXPECT_EQ(rig.leaves, 1);
 }
+
 namespace {
 
 /// a declares a Talker Advertise, b registers it and declares a Ready Listener for it, a registers
