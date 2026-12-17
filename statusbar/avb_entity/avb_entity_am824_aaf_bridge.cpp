@@ -297,10 +297,9 @@ void AvbEntityAm824AafBridge::connect_lanes()
 {
     for (auto const& route : routes_) {
         auto& lane = lanes_.emplace_back(route, samples_per_packet_, mem_resource_).lane;
-        kit_.listener()->set_consume_timed(
-            route.input, [&lane](uint8_t const ch, std::span<float const> const s, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
-                lane.on_channel(ch, s, pts.count());
-            });
+        kit_.listener()->set_consume(route.input, [&lane](uint8_t const ch, std::span<float const> const s, uint64_t const pts_ns, uint64_t) {
+            lane.on_channel(ch, s, static_cast<int64_t>(pts_ns));
+        });
     }
 }
 
