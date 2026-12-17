@@ -396,7 +396,8 @@ void AvbEntityAm824AafBridge::transmit(
                 src.first(std::min(src.size(), frames * CHANNELS)));
         }
     }
-    kit_.talker().flush_tx();
+    // The media thread logs nothing: what the port did not send goes with the next flush.
+    (void)kit_.talker().flush_tx();
 }
 
 auto AvbEntityAm824AafBridge::audio_for(uint16_t const index) const noexcept -> std::span<float const>
