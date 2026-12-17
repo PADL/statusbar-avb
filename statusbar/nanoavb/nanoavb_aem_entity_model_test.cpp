@@ -1433,11 +1433,42 @@ auto name_from_response(std::span<uint8_t const> bytes) -> std::string
 
 }  // namespace
 
+// A SET_NAME, or a SET_SAMPLING_RATE, to what is in force succeeds and has nothing for
+// on_settings_changed to save; a change does.
+TEST(entity_name, a_set_to_the_value_in_force_is_not_saved)
+{
+    auto blob = make_blob_with_entity("SeedName");
+    auto storage_result = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>(blob));
+    EXPECT_TRUE(storage_result.has_value());
+    DescriptorStorageHandler handler{*storage_result};
+    handler.manage_entity_name(AtdeccString{"SeedName"});
+    handler.set_on_entity_name_changed([](AtdeccString const&) { return AEM_STATUS_SUCCESS; });
+    AemCommandHandler cmd_handler{handler};
+    cmd_handler.set_send_response([](Eui48 const&, std::span<uint8_t const>) { return true; });
+    int saves = 0;
+    cmd_handler.set_on_settings_changed([&saves](uint16_t) { ++saves; });
+    auto const set_name = [&cmd_handler](char const* name) {
+        auto const body = make_set_name_body(DESCRIPTOR_ENTITY, 0, 0, name);
+        atdecc::AemDu header{};
+        header.init_command(atdecc::AEM_COMMAND_SET_NAME, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+        std::vector<uint8_t> packet(atdecc::AemDu::LENGTH + body.size());
+        span_store(std::span<uint8_t>{packet}.first(atdecc::AemDu::LENGTH), header);
+        std::ranges::copy(body, packet.begin() + atdecc::AemDu::LENGTH);
+        (void)cmd_handler.process_packet(Eui48{}, packet, Eui64{});
+    };
+    set_name("SeedName");
+    EXPECT_EQ(saves, 0);
+    set_name("LiveName");
+    EXPECT_EQ(saves, 1);
+    set_name("LiveName");
+    EXPECT_EQ(saves, 1);
     // The same through a local rename (apply_local_name).
     EXPECT_EQ(cmd_handler.apply_local_name(make_set_name_body(DESCRIPTOR_ENTITY, 0, 0, "LiveName")), AEM_STATUS_SUCCESS);
     EXPECT_EQ(saves, 1);
     EXPECT_EQ(cmd_handler.apply_local_name(make_set_name_body(DESCRIPTOR_ENTITY, 0, 0, "LocalName")), AEM_STATUS_SUCCESS);
     EXPECT_EQ(saves, 2);
+}
+
 // Milan v1.3 5.4.2.11 and 5.4.2.12, SET_NAME and GET_NAME: as IEEE 1722.1-2021 7.4.17 and 7.4.18.
 TEST(entity_name, get_set_round_trip_and_callback_and_read_descriptor)
 {
@@ -1478,6 +1509,11 @@ TEST(entity_name, get_set_round_trip_and_callback_and_read_descriptor)
     auto const malformed =
         run_aem_command(cmd_handler, atdecc::AEM_COMMAND_SET_NAME, make_set_name_body(DESCRIPTOR_ENTITY, 0, 0, "Caf\xC3\xA9 \x80"));
     EXPECT_EQ(malformed.status, AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(std::string{handler.entity_name().as_string_view()}, std::string{"LiveName"});
+
+    // A body shorter than AemNamePayload is refused, not read past (found by nanoavb_aem_fuzzer).
+    std::array<uint8_t, 2> const short_body{};
+    EXPECT_NE(run_aem_command(cmd_handler, atdecc::AEM_COMMAND_SET_NAME, short_body).status, AEM_STATUS_SUCCESS);
     EXPECT_EQ(std::string{handler.entity_name().as_string_view()}, std::string{"LiveName"});
 
     // READ_DESCRIPTOR of the ENTITY now reflects the updated name too.
@@ -3008,6 +3044,11 @@ TEST(stream_lifecycle, a_set_sampling_rate_to_the_rate_in_force_is_not_saved)
         atdecc::AemDu header{};
         header.init_command(
             atdecc::AEM_COMMAND_SET_SAMPLING_RATE, static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.size()));
+        std::vector<uint8_t> packet(atdecc::AemDu::LENGTH + body.size());
+        span_store(std::span<uint8_t>{packet}.first(atdecc::AemDu::LENGTH), header);
+        std::ranges::copy(body, packet.begin() + atdecc::AemDu::LENGTH);
+        (void)cmd_handler.process_packet(Eui48{}, packet, Eui64{});
+    };
     set_rate(48000u);  // the authored rate
     EXPECT_EQ(saves, 0);
     set_rate(96000u);
