@@ -338,7 +338,13 @@ auto MsrpParticipantT<Limits>::find_registered_talker_advertise(tsn::StreamId co
     -> TalkerAdvertiseFirstValue const*
 {
     for (auto const& rec : talker_adv_) {
-        if (rec.first_value.stream_id == id && rec.registrar_is_registered()) {
+        if (rec.first_value.stream_id == id) {
+            return rec.registrar_is_registered() ? &rec.first_value : nullptr;
+        }
+    }
+    return nullptr;
+}
+
 template <class Limits>
 auto MsrpParticipantT<Limits>::talker_registered_in(tsn::StreamId const& id) const noexcept -> bool
 {
@@ -380,8 +386,8 @@ auto MsrpParticipantT<Limits>::find_registered_talker_failed(tsn::StreamId const
     -> TalkerFailedFirstValue const*
 {
     for (auto const& rec : talker_failed_) {
-        if (rec.first_value.advertise.stream_id == id && rec.registrar_is_registered()) {
-            return &rec.first_value;
+        if (rec.first_value.advertise.stream_id == id) {
+            return rec.registrar_is_registered() ? &rec.first_value : nullptr;
         }
     }
     return nullptr;
@@ -701,7 +707,7 @@ void MsrpParticipantT<Limits>::fail_talker_latency(
 template <class Limits>
 void MsrpParticipantT<Limits>::declare_latency_failure(TalkerAdvertiseFirstValue const& fv, TimePoint now)
 {
-    auto* const failed = find_or_create_talker_failed(fv.stream_id);
+    auto* const failed = find_or_create_talker_failed(fv.stream_id, true);
     if (failed != nullptr && !is_actively_declared(*failed)) {
         declare_new_value(*failed, detail_msrp::latency_failure_of(fv), now);
     }
@@ -1366,9 +1372,6 @@ void MsrpParticipantT<Limits>::receive_pdu(std::span<uint8_t const> pdu, TimePoi
     finish_receive(now);
 }
 
-/// The Messages of one MSRPDU in order, up to the PDU's EndMark. Milan v1.3
-/// 4.2.7.1.2: what precedes an invalid field has been processed; what follows
-/// it in the same AttributeList is discarded, and so is every later Message.
 template <class Limits>
 void MsrpParticipantT<Limits>::decode_messages(std::span<uint8_t const> pdu, TimePoint now)
 {
@@ -1605,6 +1608,7 @@ void MsrpParticipantT<Limits>::handle_talker_failed_rx(
         [this, registrar_event](TalkerFailedFirstValue const& fv) {
             supersede_talker_registration(
                 talker_adv_, fv.advertise.stream_id, registrar_event, [](auto const& rec) { return rec.first_value.stream_id; });
+            return find_or_create_talker_failed(fv.advertise.stream_id, false);
         },
         [this](TalkerFailedFirstValue const& fv) { notify_talker_failed(fv, Operation::Register); },
         [this](TalkerFailedFirstValue const& fv) { defer_talker_leave(fv.advertise.stream_id); });
