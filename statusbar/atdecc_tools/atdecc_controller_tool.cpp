@@ -86,8 +86,8 @@ int main(int argc, char* argv[])
     if (!cli_result) {
         return config::handled_builtin_command(cli_result) ? 0 : 1;
     }
-    if (config.interface_name.empty()) {
-        std::println(stderr, "Error: --interface is required");
+    if (config.interface_name.empty() == config.socket_path.empty()) {
+        std::println(stderr, "Error: exactly one of --interface or --socket is required");
         return 1;
     }
 
@@ -101,7 +101,11 @@ int main(int argc, char* argv[])
     // Create the controller backend (platform default: AVB framework on
     // macOS, raw socket elsewhere) and the controller pollable on it.
     std::string backend_error;
-    auto service = atdecc_tools::make_controller_service(g_backend, config.interface_name, controller_id, backend_error);
+    // NOLINTBEGIN(readability-suspicious-call-argument): g_backend is the backend, backend_error the error out-parameter
+    auto service = config.socket_path.empty()
+        ? atdecc_tools::make_controller_service(g_backend, config.interface_name, controller_id, backend_error)
+        : atdecc_tools::make_local_controller_service(config.socket_path, controller_id, backend_error);
+    // NOLINTEND(readability-suspicious-call-argument)
     if (service == nullptr) {
         std::println(stderr, "Error: {}", backend_error);
         return 1;
@@ -115,7 +119,7 @@ int main(int argc, char* argv[])
     // Create TUI app (presentation layer). It subscribes to events from
     // the business layer (ControllerSimple) and emits actions back.
     ControllerTuiApp app{};
-    app.set_interface_name(config.interface_name);
+    app.set_interface_name(config.socket_path.empty() ? config.interface_name : config.socket_path);
 
     // Set up terminal
     tui::TerminalTui tui;
