@@ -243,6 +243,8 @@ class AvbEntityHost
     /// v1.2 Table 5.22). Reactor thread.
     void notify_as_path_changed();
 
+    static constexpr uint16_t MAX_CLOCK_DOMAINS = 4;
+
     /// The clock identity AVB_INTERFACE 0 reports, once known.
     [[nodiscard]] auto own_clock_identity() const noexcept -> std::optional<ieee::Eui64> const& { return own_clock_identity_; }
     // --- State queries (of AVB interface @p avb_interface, 0 by default) -------
