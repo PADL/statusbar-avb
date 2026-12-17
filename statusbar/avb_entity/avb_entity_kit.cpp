@@ -3985,6 +3985,7 @@ auto AvbEntityKit::start(net::MessageReactor& reactor, TimePoint const now) -> S
     return success();
 }
 
+{  // NOLINT(statusbar-block-statements) the control plane's start, one step after another
     if (auto status = check_model(); !status) {
         return status;
     }
