@@ -232,14 +232,12 @@ TEST(input_mix_functional, a_connected_talkers_samples_are_added_d_after_they_we
     Frames talked;
     int64_t const origin = ns_of(now);
     auto* const probe_listener = probe->kit().listener();
-    probe_listener->set_consume_timed(
-        0, [&mixed, origin](uint8_t ch, std::span<float const> s, avtp::Nanoseconds pts, avtp::Nanoseconds) {
-            keep(mixed, ch, s, pts.count(), origin);
-        });
-    probe_listener->set_consume_timed(
-        1, [&talked, origin](uint8_t ch, std::span<float const> s, avtp::Nanoseconds pts, avtp::Nanoseconds) {
-            keep(talked, ch, s, pts.count(), origin);
-        });
+    probe_listener->set_consume(0, [&mixed, origin](uint8_t ch, std::span<float const> s, uint64_t pts_ns, uint64_t) {
+        keep(mixed, ch, s, static_cast<int64_t>(pts_ns), origin);
+    });
+    probe_listener->set_consume(1, [&talked, origin](uint8_t ch, std::span<float const> s, uint64_t pts_ns, uint64_t) {
+        keep(talked, ch, s, static_cast<int64_t>(pts_ns), origin);
+    });
     // 1,200 wakes: the input locks after 800 of the talker's packets, then 400 more are checked.
     for (int k = 0; k < 1'200; ++k) {
         now += std::chrono::microseconds{125};
