@@ -41,6 +41,7 @@
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
 #include "statusbar/avb_entity/avb_entity_milan_settings_file.hpp"
+#include "statusbar/avb_entity/avb_entity_persistent_state.hpp"
 #include "statusbar/avb_entity/avb_entity_sampling_rates_file.hpp"
 #include "statusbar/avb_entity/avb_entity_save_pacer.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
@@ -84,6 +85,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace statusbar::avb_entity {
 
@@ -836,6 +838,8 @@ class AvbEntityKit
     void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
 
   private:
+    /// Write @p text as the persistent state and remember it as saved; a failure is logged.
+    void save_persisted(std::string text);
     /// Attach the stream behaviour to the host: MSRP advertise/withdraw (and the gate's listener feed),
     /// the ACMP talker log and listener connect/disconnect, the AEM GET_COUNTERS and GET_STREAM_INFO
     /// fills.
@@ -1174,6 +1178,14 @@ class AvbEntityKit
     void publish_talker_connections(uint16_t idx);
     [[nodiscard]] auto is_talker_index(uint16_t idx) const noexcept -> bool;
     [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
+    /// start(): load the persistent state and apply it.
+    void load_persistent_state();
+    /// Apply one saved setting, logging (and dropping) what the model refuses.
+    void apply_saved_settings(PersistentState const& saved);
+    /// The entity model id controllers see (the ENTITY descriptor served).
+    [[nodiscard]] auto served_entity_model_id() const -> uint64_t;
+    /// The presentation offset a talker stream starts with.
+    [[nodiscard]] auto default_presentation_offset_ns() const noexcept -> uint32_t;
     [[nodiscard]] auto static_dest_mac_for(StreamKind kind) const noexcept -> ieee::Eui48;
     /// The descriptor storage handler's CONTROL, streaming and clock source hooks.
     void install_storage_hooks();
@@ -1604,6 +1616,9 @@ class AvbEntityKit
     void open_listener_vlan_filter();
 #endif
 
+    //
+    // Persistent state
+    //
     /// The MRP timers of both SRP handlers: Milan v1.3 Table 4.3's under the
     /// Milan profile, IEEE 802.1Q Table 10-7's otherwise.
     void apply_mrp_timers(bool milan);
@@ -1624,6 +1639,29 @@ class AvbEntityKit
     /// What this start alone holds let go at stop(): its Link Up seen, its upstream offsets' reader.
     void end_start() noexcept;
 
+    /// load_persistent_state() with a file configured.
+    void restore_persistent_state();
+    /// Save every later AEM and MVU settings change.
+    void save_settings_changes();
+    /// Log what loading found; false when the file must not be applied nor overwritten.
+    [[nodiscard]] auto notify_persistent_state_outcome(LoadedPersistentState const& loaded) -> bool;
+    /// A Milan listener's bindings file after loading found @p outcome: emptied when the persistent state is another
+    /// model's, kept when no model can be known (none, or corrupt), and the persistent state saved for this model.
+    void follow_model_for_milan_bindings(PersistentStateOutcome outcome);
+    /// Whether @p outcome leaves the model of the state directory's own Milan bindings file unknown (none, or corrupt).
+    [[nodiscard]] auto milan_bindings_model_unknown(PersistentStateOutcome outcome) const noexcept -> bool;
+    /// Empty the Milan listener's bindings file at @p path durably, saying so once, when it holds any; false when it
+    /// could not be emptied.
+    [[nodiscard]] auto discard_milan_bindings(std::string const& path) -> bool;
+    /// The Milan listener's bindings file, made or not; empty with no Milan listener or nowhere to keep it.
+    [[nodiscard]] auto milan_bindings_file() const -> std::string;
+    /// Before @p saved's formats or rates go back: the dynamic input ports emptied, which name channels of
+    /// the formats in force; restore_audio_mappings() gives them their mappings again. Nothing without either.
+    void restore_formats_unmapped(PersistentState const& saved);
+    void apply_saved_descriptor_values(PersistentState const& saved);
+    void apply_saved_sampling_rates(PersistentState const& saved);
+    void collect_entity_settings(PersistentState& state) const;
+    void collect_stream_settings(PersistentState& state) const;
     // --- AVB_INTERFACE and CLOCK_DOMAIN counters (Milan v1.3 5.4.2.25) -------
     /// The link went @p up, as the Link Up or Link Down the kit takes says: LINK_UP or LINK_DOWN.
     void count_link(bool up) noexcept;
@@ -1645,8 +1683,6 @@ class AvbEntityKit
     void fill_talker_srp_identity(uint16_t index, nanoavb::TalkerStreamSrpInfo& info) const;
     void advertise_talker_streams(TimePoint time);
     [[nodiscard]] auto setup_maap_addresses(net::MessageReactor& reactor, TimePoint now) -> Status;
-    /// The stream kind of talker stream @p index ("other" when not in the table).
-    [[nodiscard]] auto talker_kind_of(uint16_t index) const noexcept -> StreamKind;
 
     void map_stream_paths(nanoavb::MemoryMap& map, std::string_view at) const;
     void map_per_stream(nanoavb::MemoryMap& map, std::string_view at) const;
@@ -1687,6 +1723,14 @@ class AvbEntityKit
     /// read by the data plane and GET_STREAM_INFO).
     std::array<std::atomic<uint32_t>, MAX_ENTITY_STREAMS> presentation_offset_ns_{};
     PresentationOffsetFn on_presentation_offset_changed_{};
+    /// The persistent state: the text last written (persist() skips an unchanged state).
+    bool milan_bindings_kept_aside_{false};  ///< another model's Milan bindings not discarded: neither restored nor saved
+    std::string persisted_text_{};
+    /// The persistent state's file: entity-state in the entity's state directory, empty without one.
+    std::string persistent_state_path_{};
+    bool persistence_active_{false};   ///< a state path is configured
+    bool persistence_blocked_{false};  ///< the file did not read at start: nothing written this run
+    bool persist_pending_{false};      ///< a listener goal changed this reactor pass
     /// The VIDs connected or settled inputs use, each with its count.
     sg14::inplace_vector<std::pair<uint16_t, uint16_t>, MAX_ENTITY_STREAMS> sink_vlans_{};
     /// The VID each settled Milan input joined (join_sink_vlan), by STREAM_INPUT; 0: none.
@@ -1749,8 +1793,6 @@ class AvbEntityKit
     std::array<MaapAddressAcquirer, nanoavb::MAX_AVB_INTERFACES> maaps_{};
     UpstreamTransitFn on_upstream_transit_{};                  ///< set_on_upstream_max_transit_time()
     std::unique_ptr<TalkerTransitTimes> transit_times_{};      ///< this start's, its senders on its handler
-    /// entity_state_dir()'s answer once asked for; unset before.
-    std::optional<std::string> entity_state_dir_{};
     std::array<bool, nanoavb::MAX_AVB_INTERFACES> link_up_{};  ///< see link_up()
     /// Why the host could not run on config.further_interfaces (add_further_interfaces); empty when it can.
     std::error_code interfaces_error_{};

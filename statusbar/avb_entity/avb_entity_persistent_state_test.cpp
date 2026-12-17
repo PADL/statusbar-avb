@@ -1,0 +1,209 @@
+// Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
+// SPDX-License-Identifier: MIT
+
+// The AVB entity's persistent state file: the text round trip, malformed
+// files, the atomic write, and the load outcomes (corrupt file moved aside,
+// another model's file discarded).
+
+#include "statusbar/avb_entity/avb_entity_persistent_state.hpp"
+
+#include "statusbar/test/test.hpp"
+
+#include <unistd.h>
+
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <string>
+
+using namespace statusbar;
+using namespace statusbar::avb_entity;
+
+namespace {
+
+/// A fresh, empty directory for one test
+auto temp_dir(std::string const& name) -> std::filesystem::path
+{
+    auto dir = std::filesystem::temp_directory_path() / ("avb-state-test-" + std::to_string(::getpid()) + "-" + name);
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+auto read_text(std::filesystem::path const& path) -> std::string
+{
+    std::ifstream in{path};
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+void write_text(std::filesystem::path const& path, std::string const& text)
+{
+    std::ofstream out{path};
+    out << text;
+}
+
+constexpr uint64_t MODEL = 0x001B92FFFE000001ULL;
+
+auto sample_state() -> PersistentState
+{
+    PersistentState state{};
+    state.entity_model_id = MODEL;
+    state.stream_formats.push_back({.descriptor_type = 5, .descriptor_index = 1, .format = 0x0205022002006000ULL});
+    state.sampling_rates.push_back({.audio_unit = 0, .rate = 96000});
+    state.clock_sources.push_back({.clock_domain = 0, .clock_source = 1});
+    state.clock_sources.push_back({.clock_domain = 1, .clock_source = 2});
+    return state;
+}
+
+}  // namespace
+
+TEST(avb_persistent_state, round_trip)
+{
+    auto const state = sample_state();
+    auto const text = serialize_persistent_state(state);
+    auto const parsed = parse_persistent_state(text);
+    EXPECT_TRUE(parsed.has_value());
+    EXPECT_TRUE(*parsed == state);
+
+    // The empty state too (no tables)
+    PersistentState empty{};
+    empty.entity_model_id = MODEL;
+    auto const reparsed = parse_persistent_state(serialize_persistent_state(empty));
+    EXPECT_TRUE(reparsed.has_value());
+    EXPECT_TRUE(*reparsed == empty);
+}
+
+// Unknown keys are ignored (a later version's additions); a missing version
+// or model id, a mistyped or out-of-range value, an over-long name, or TOML
+// that does not parse are malformed; another version is not supported
+TEST(avb_persistent_state, malformed_rejected)
+{
+    std::string const head = "version = 1\nentity_model_id = \"0x001b92fffe000001\"\n";
+    auto const extra =
+        parse_persistent_state(head + "future = 3\n[[clock_source]]\nclock_domain = 0\nclock_source = 1\nfuture = true\n");
+    EXPECT_TRUE(extra.has_value());
+    EXPECT_EQ(extra.has_value() ? extra->clock_sources.size() : 0, size_t{1});
+
+    auto const is_malformed = [](std::string const& text) {
+        auto const r = parse_persistent_state(text);
+        return !r.has_value() && r.error() == std::errc::illegal_byte_sequence;
+    };
+    EXPECT_TRUE(is_malformed("entity_model_id = \"0x01\"\n"));
+    EXPECT_TRUE(is_malformed("version = 1\n"));
+    EXPECT_TRUE(is_malformed("version = 1\nentity_model_id = 5\n"));
+    EXPECT_TRUE(is_malformed(head + "[[clock_source]]\nclock_domain = 0\n"));
+    EXPECT_TRUE(is_malformed(head + "[[sampling_rate]]\naudio_unit = 0\nrate = \"96000\"\n"));
+    EXPECT_TRUE(is_malformed("version = = 1\n"));
+    EXPECT_TRUE(is_malformed(""));
+
+    auto const v2 = parse_persistent_state("version = 2\nentity_model_id = \"0x01\"\n");
+    EXPECT_FALSE(v2.has_value());
+    EXPECT_TRUE(v2.error() == std::errc::not_supported);
+    // version 0 is no version: malformed (moved aside), not a later one left alone forever
+    EXPECT_TRUE(is_malformed("version = 0\nentity_model_id = \"0x01\"\n"));
+}
+
+// The write is whole and atomic: a temporary file beside the target renamed
+// over it, none left behind; a missing state directory is created
+TEST(avb_persistent_state, atomic_write)
+{
+    auto const dir = temp_dir("atomic");
+    auto const path = (dir / "state" / "avb-state.toml").string();
+    auto state = sample_state();
+    EXPECT_TRUE(save_persistent_state(path, serialize_persistent_state(state)).has_value());
+    EXPECT_TRUE(read_text(path) == serialize_persistent_state(state));
+
+    // The new state replaces the old whole, and the directory holds the file alone
+    state.clock_sources.pop_back();
+    EXPECT_TRUE(save_persistent_state(path, serialize_persistent_state(state)).has_value());
+    EXPECT_TRUE(read_text(path) == serialize_persistent_state(state));
+    auto const entries = std::distance(std::filesystem::directory_iterator{dir / "state"}, std::filesystem::directory_iterator{});
+    EXPECT_EQ(entries, std::ptrdiff_t{1});
+    auto const loaded = load_persistent_state(path, MODEL);
+    EXPECT_TRUE(loaded.outcome == PersistentStateOutcome::loaded);
+    EXPECT_TRUE(loaded.state == state);
+
+    // An unwritable place fails and leaves the old file alone
+    EXPECT_FALSE(
+        save_persistent_state((dir / "no" / "such" / "dir" / "f.toml").string(), serialize_persistent_state(state)).has_value());
+    std::filesystem::remove_all(dir);
+}
+
+// A later version's file is left alone (a downgrade must not destroy it)
+TEST(avb_persistent_state, newer_version_left_alone)
+{
+    auto const dir = temp_dir("newer");
+    auto const path = (dir / "avb-state.toml").string();
+    std::string const text = "version = 2\nentity_model_id = \"0x001b92fffe000001\"\n";
+    write_text(path, text);
+    auto const loaded = load_persistent_state(path, MODEL);
+    EXPECT_TRUE(loaded.outcome == PersistentStateOutcome::newer_version);
+    EXPECT_TRUE(read_text(path) == text);
+    EXPECT_FALSE(std::filesystem::exists(path + ".bad"));
+    std::filesystem::remove_all(dir);
+}
+
+TEST(avb_persistent_state, missing_file_is_fresh)
+{
+    auto const dir = temp_dir("fresh");
+    auto const loaded = load_persistent_state((dir / "avb-state.toml").string(), MODEL);
+    EXPECT_TRUE(loaded.outcome == PersistentStateOutcome::fresh);
+    EXPECT_EQ(loaded.state.entity_model_id, MODEL);
+    EXPECT_TRUE(loaded.state.stream_formats.empty());
+    std::filesystem::remove_all(dir);
+}
+
+// A corrupt file is moved to <path>.bad and the entity starts fresh
+TEST(avb_persistent_state, corrupt_file_kept_aside)
+{
+    auto const dir = temp_dir("corrupt");
+    auto const path = (dir / "avb-state.toml").string();
+    write_text(path, "version = 1\nentity_model_id = [\n");
+    auto const loaded = load_persistent_state(path, MODEL);
+    EXPECT_TRUE(loaded.outcome == PersistentStateOutcome::corrupt);
+    EXPECT_TRUE(loaded.error == std::errc::illegal_byte_sequence);
+    EXPECT_TRUE(loaded.bad_copy == path + ".bad");
+    EXPECT_TRUE(read_text(path + ".bad") == "version = 1\nentity_model_id = [\n");
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_EQ(loaded.state.entity_model_id, MODEL);
+    EXPECT_TRUE(loaded.state.stream_formats.empty());
+    std::filesystem::remove_all(dir);
+}
+
+// A file written for another entity model is discarded (Milan v1.2 Section
+// 5.5.1.4)
+TEST(avb_persistent_state, model_change_discards)
+{
+    auto const dir = temp_dir("model");
+    auto const path = (dir / "avb-state.toml").string();
+    EXPECT_TRUE(save_persistent_state(path, serialize_persistent_state(sample_state())).has_value());
+    auto const loaded = load_persistent_state(path, MODEL + 1);
+    EXPECT_TRUE(loaded.outcome == PersistentStateOutcome::model_changed);
+    EXPECT_EQ(loaded.discarded_model_id, MODEL);
+    EXPECT_EQ(loaded.state.entity_model_id, MODEL + 1);
+    EXPECT_TRUE(loaded.state.stream_formats.empty());
+    EXPECT_TRUE(loaded.state.clock_sources.empty());
+    std::filesystem::remove_all(dir);
+}
+
+// The Milan settings, the names, the audio mappings and the listener bindings are in files of their
+// own: an older file's keys and tables for them are left, the rest of it loaded.
+TEST(avb_persistent_state, an_older_files_settings_kept_elsewhere_are_left)
+{
+    std::string const head = "version = 1\nentity_model_id = \"0x001b92fffe000001\"\n";
+    auto const parsed = parse_persistent_state(
+        head +
+        "system_unique_id = 1234\nsystem_unique_name = \"FOH\"\n"
+        "[[media_clock_reference]]\nclock_domain = 0\nuser_priority = 256\ndomain_name = \"\"\n"
+        "[[audio_map]]\ndescriptor_type = 14\ndescriptor_index = 0\nmappings = [[0, 1, 0]]\n"
+        "[[listener_binding]]\nstream_input = 1\ntalker_entity_id = \"0x01\"\ntalker_unique_id = 0\nstarted = true\n"
+        "[[clock_source]]\nclock_domain = 0\nclock_source = 1\n");
+    EXPECT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed.has_value() ? parsed->clock_sources.size() : 0, size_t{1});
+}
+
+TEST_MAIN(statusbar_avb_entity, avb_entity_persistent_state_test)

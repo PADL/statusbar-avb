@@ -2356,6 +2356,98 @@ TEST(avb_entity_kit_state, a_milan_kit_saves_its_bindings_in_its_own_state_direc
     EXPECT_TRUE(again.talker.stop(again.now));
 }
 
+namespace {
+
+/// A state directory as a model change leaves it: @p dir's persistent state, if @p model_id, written for that model,
+/// and a bindings file of 16 bindings to TALKER_ID's outputs, one for each input index 0-15.
+void another_models_state(StateDir const& dir, std::optional<uint64_t> const model_id)
+{
+    std::filesystem::create_directories(dir.entity);
+    if (model_id) {
+        auto const path = (dir.entity / entity_state_file::ENTITY_STATE).string();
+        EXPECT_TRUE(save_persistent_state(path, serialize_persistent_state(PersistentState{.entity_model_id = *model_id})));
+    }
+    std::vector<SavedListenerBinding> bindings;
+    for (uint16_t k = 0; k < 16; ++k) {
+        bindings.push_back(SavedListenerBinding{.listener_unique_id = k, .talker_entity_id = TALKER_ID, .talker_unique_id = k});
+    }
+    EXPECT_TRUE(save_milan_listener_bindings(dir.bindings(), bindings));
+}
+
+/// Whether the Milan kit of @p pair starts with every input unbound, its bindings file emptied, and its persistent state
+/// no longer @p old_model's.
+auto started_unbound(KitPair& pair, StateDir const& dir, uint64_t const old_model) -> bool
+{
+    auto const& listener = *pair.listener->host().components().milan_acmp_listener;
+    bool const unbound = std::ranges::all_of(pair.listener->listener_specs(), [&](StreamSpec const& spec) {
+        auto const* sink = listener.sink(spec.index);
+        return sink == nullptr || sink->state() == atdecc::MilanSinkState::Unbound;
+    });
+    auto const saved = load_saved_listener_bindings(dir.bindings());
+    auto const state = load_persistent_state((dir.entity / entity_state_file::ENTITY_STATE).string(), old_model);
+    return unbound && saved.has_value() && saved->empty() && state.outcome == PersistentStateOutcome::model_changed;
+}
+
+}  // namespace
+
+// After a move to a new entity model the kit discarded its persistent state, yet its 16 saved Milan bindings were
+// restored by index, a CRF input bound to an AAF output. They are the old model's: discarded too.
+TEST(avb_entity_kit_state, a_milan_kit_of_another_model_discards_the_old_models_bindings)
+{
+    StateDir const dir{"statusbar_state_dir_model_changed_functional_test"};
+    another_models_state(dir, 0x0123456789abcdefULL);
+    KitPair pair{"milan13", dir.listener_config("milan13")};
+    EXPECT_TRUE(started_unbound(pair, dir, 0x0123456789abcdefULL));
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+// An entity on its defaults wrote no persistent state before, so an installed Milan listener has its bindings and none
+// beside them: no model can be known, so they are kept, and the persistent state is written for this model, so a
+// later model change is known (an upgrade)
+TEST(avb_entity_kit_state, a_milan_kit_keeps_bindings_beside_no_persistent_state_and_records_its_model)
+{
+    using atdecc::MilanSinkState;
+    StateDir const dir{"statusbar_state_dir_no_state_functional_test"};
+    another_models_state(dir, std::nullopt);  // as the kit before wrote them: no persistent state
+    KitPair pair{"milan13", dir.listener_config("milan13")};
+    auto const& sink = *pair.listener->host().components().milan_acmp_listener->sink(pair.sink);
+    EXPECT_EQ(sink.state(), MilanSinkState::PrbWAvail);  // bound, waiting for its talker
+    auto const saved = load_saved_listener_bindings(dir.bindings());
+    EXPECT_TRUE(saved.has_value() && saved->size() == 16U);
+    auto const state = load_persistent_state((dir.entity / entity_state_file::ENTITY_STATE).string(), 0x0123456789abcdefULL);
+    EXPECT_TRUE(state.outcome == PersistentStateOutcome::model_changed);  // written, for the running model
+    EXPECT_TRUE(pair.listener.stop(pair.now));
+    EXPECT_TRUE(pair.talker.stop(pair.now));
+}
+
+// Another model's bindings that cannot be discarded (the file's directory read-only) are not restored, and the
+// persistent state is not written for this model, so the next start finds the model change again
+TEST(avb_entity_kit_state, another_models_bindings_that_cannot_be_discarded_are_not_restored)
+{
+    if (::geteuid() == 0) {
+        return;  // root writes a read-only directory
+    }
+    StateDir const dir{"statusbar_state_dir_read_only_functional_test"};
+    another_models_state(dir, 0x0123456789abcdefULL);
+    auto const named_dir = dir.state / "read-only";
+    std::filesystem::create_directories(named_dir);
+    auto const named = (named_dir / "bindings").string();
+    std::filesystem::copy_file(dir.bindings(), named);
+    std::filesystem::permissions(named_dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    {
+        KitPair pair{"milan13", dir.listener_config("milan13", named)};
+        auto const& listener = *pair.listener->host().components().milan_acmp_listener;
+        EXPECT_EQ(listener.sink(pair.sink)->state(), atdecc::MilanSinkState::Unbound);
+        EXPECT_TRUE(pair.listener.stop(pair.now));
+        EXPECT_TRUE(pair.talker.stop(pair.now));
+    }
+    std::filesystem::permissions(named_dir, std::filesystem::perms::owner_all);
+    EXPECT_EQ(load_saved_listener_bindings(named)->size(), 16U);  // kept for a later start
+    auto const state = load_persistent_state((dir.entity / entity_state_file::ENTITY_STATE).string(), 0x0123456789abcdefULL);
+    EXPECT_TRUE(state.outcome == PersistentStateOutcome::loaded);  // still the old model's
+}
+
 TEST(avb_entity_kit_state, a_named_bindings_file_is_used_and_the_state_directory_left_alone)
 {
     SKIP_WITHOUT_STATE_STORE();
@@ -3032,6 +3124,107 @@ TEST(avb_entity_kit_format, with_no_state_directory_the_format_is_set_and_nothin
     EXPECT_TRUE(pair.talker.stop(pair.now));
 }
 
+// Saved state over a restart - Milan v1.3 Sections 5.3.8.3, 5.3.8.7, 7.6.1.1
+//
+
+namespace {
+
+/// The MVU command @p command with @p body to @p kit, as a controller sends it: the response's status.
+auto mvu_command(KitUnderTest& kit, uint16_t const command, std::span<uint8_t const> const body) -> uint8_t
+{
+    auto& aem = kit->host().components().aem_handler;
+    atdecc::AecpMvuDu header{};
+    header.init_command(command, static_cast<uint16_t>(body.size()));
+    header.common.target_entity_id = LISTENER_ID;
+    header.common.controller_entity_id = CONTROLLER_ID;
+    std::vector<uint8_t> frame(atdecc::AecpMvuDu::LENGTH + body.size());
+    span_store(std::span<uint8_t>{frame}.first(atdecc::AecpMvuDu::LENGTH), header);
+    std::ranges::copy(body, frame.begin() + atdecc::AecpMvuDu::LENGTH);
+    std::vector<uint8_t> response;
+    aem.set_send_response([&response](Eui48 const&, std::span<uint8_t const> const bytes) {
+        response.assign(bytes.begin(), bytes.end());
+        return true;
+    });
+    (void)aem.process_packet(Eui48{0x02, 0, 0, 0, 0, 0x77}, frame, LISTENER_ID);
+    atdecc::AecpMvuDu reply{};
+    if (response.size() < atdecc::AecpMvuDu::LENGTH) {
+        return atdecc::MVU_STATUS_NOT_IMPLEMENTED;  // no answer
+    }
+    span_load(reply, std::span<uint8_t const>{response});
+    return reply.common.status();
+}
+
+}  // namespace
+
+TEST(avb_entity_kit_state, the_configured_default_mcr_priority_holds_until_a_controller_sets_one)
+{
+    // Milan v1.3 Section 7.6.1.1: the configured priority is the clock domain's default and its user
+    // priority's; unset keeps MVU_MCR_PRIO_DEFAULT. A user priority is saved only away from the default,
+    // so one a controller set survives another default.
+    StateDir const dir{"statusbar_state_dir_mcr_default_functional_test"};
+    auto const milan_config = [&dir](std::vector<uint8_t> priorities) {
+        auto config = dir.listener_config("milan13");
+        config.milan = true;  // a Milan model: GET_MILAN_INFO and the MVU commands answered
+        config.default_mcr_priorities = std::move(priorities);
+        return config;
+    };
+    {
+        KitUnderTest kit{milan_config({})};
+        bring_up(kit);
+        auto const info = kit->host().components().aem_handler.media_clock_reference_info(0);
+        EXPECT_EQ(info.default_mcr_prio.get(), atdecc::MVU_MCR_PRIO_DEFAULT);
+        EXPECT_EQ(info.user_mcr_prio.get(), atdecc::MVU_MCR_PRIO_DEFAULT);
+        EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
+    }
+    {
+        KitUnderTest kit{milan_config({atdecc::MVU_MCR_PRIO_ROUTER, uint8_t{100}})};
+        bring_up(kit);
+        auto const info = kit->host().components().aem_handler.media_clock_reference_info(0);
+        EXPECT_EQ(info.default_mcr_prio.get(), atdecc::MVU_MCR_PRIO_ROUTER);
+        EXPECT_EQ(info.user_mcr_prio.get(), atdecc::MVU_MCR_PRIO_ROUTER);
+        atdecc::MvuMediaClockReferenceInfoPayload mcr{};
+        mcr.flags = atdecc::MVU_MCR_FLAGS_MEDIA_CLOCK_REFERENCE_PRIORITY_VALID;
+        mcr.user_mcr_prio = atdecc::MVU_MCR_PRIO_AUDIO_INTERFACE;
+        EXPECT_EQ(
+            mvu_command(kit, atdecc::MVU_COMMAND_SET_MEDIA_CLOCK_REFERENCE_INFO, make_const_span(mcr)), atdecc::MVU_STATUS_SUCCESS);
+        EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
+    }
+    KitUnderTest kit{milan_config({atdecc::MVU_MCR_PRIO_ROUTER})};
+    bring_up(kit);
+    EXPECT_EQ(
+        kit->host().components().aem_handler.media_clock_reference_info(0).user_mcr_prio.get(),
+        atdecc::MVU_MCR_PRIO_AUDIO_INTERFACE);
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
+}
+
+TEST(avb_entity_kit_state, a_binding_saved_stopped_starts_stopped_and_settles_after_its_talkers_adp)
+{
+    // The binding comes back with its stopped state: STREAMING_WAIT, unsettled until the
+    // talker's ADP, then probed and reserved, still stopped (Milan v1.3 Sections 5.3.8.3, 5.3.8.7).
+    using atdecc::MilanSinkState;
+    StateDir const dir{"statusbar_state_dir_stopped_binding_functional_test"};
+    {
+        KitPair pair{"milan13", dir.listener_config("milan13")};
+        pair.bind();
+        pair.run(2 * ROUNDS_PER_SECOND);
+        EXPECT_EQ(streaming_command(pair.listener, atdecc::AEM_COMMAND_STOP_STREAMING, pair.sink), atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(pair.listener.stop(pair.now));
+        EXPECT_TRUE(pair.talker.stop(pair.now));
+    }
+    KitPair pair{"milan13", dir.listener_config("milan13")};
+    auto const& sink = *pair.listener->host().components().milan_acmp_listener->sink(pair.sink);
+    EXPECT_EQ(sink.state(), MilanSinkState::PrbWAvail);
+    EXPECT_TRUE(pair.listener->listener()->stream_stopped(pair.sink));
+    auto info = milan_stream_info(pair.listener, pair.sink).first;
+    EXPECT_EQ(
+        info.flags.get(),
+        sif::STREAM_FORMAT_VALID | sif::BOUND | sif::FAST_CONNECT | sif::SAVED_STATE | sif::STREAMING_WAIT |
+            sif::NOT_REGISTERING_SRP);
+    pair.run(3 * ROUNDS_PER_SECOND);  // no ADP from the talker: it waits
+    EXPECT_EQ(sink.state(), MilanSinkState::PrbWAvail);
+
+    talker_advertises(pair, 1);
+    pair.run(3 * ROUNDS_PER_SECOND);  // TMR_DELAY (at most 1 s), the probe, the reservation
 //
 // Stream counters - Milan v1.3 Sections 5.3.8.10, 5.4.2.25; IEEE 1722.1-2021 Clause 7.4.42
 //

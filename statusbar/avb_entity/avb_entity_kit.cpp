@@ -12,6 +12,8 @@
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_shaper.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
+#include "statusbar/buffer/file_write.hpp"
+#include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/net/net_interface_info.hpp"
@@ -30,10 +32,8 @@
 
 namespace statusbar::avb_entity {
 
-using statusbar::atdecc::aem::DESCRIPTOR_AUDIO_UNIT;
 using statusbar::atdecc::aem::DESCRIPTOR_STREAM_INPUT;
 using statusbar::atdecc::aem::DESCRIPTOR_STREAM_OUTPUT;
-using statusbar::atdecc::aem::DescriptorRef;
 using statusbar::nanoavb::DomainInfo;
 
 namespace {
@@ -67,6 +67,16 @@ constexpr uint16_t TALKER_MAX_INTERVAL_FRAMES = 1;
         auto const unit = load_descriptor<atdecc::aem::DescriptorAudioUnit>(storage, 0, DESCRIPTOR_AUDIO_UNIT, k);
         if (!unit || unit->clock_domain_index == unit_zero->clock_domain_index) {
             return unit ? std::nullopt : std::optional<uint16_t>{unit_zero->clock_domain_index.get()};
+    return nanoavb::DescriptorId{
+        .ref = {.configuration_index = 0, .descriptor_type = type, .descriptor_index = index}, .symbol = 0};
+}
+
+/// A saved value the model refused is dropped (the file is rewritten without it).
+void log_refused(logging::Logger log, std::string_view const what, uint16_t const type, uint16_t const index, uint8_t const status)
+{
+    log.warning("kit: saved {} of descriptor {}:{} refused (status {}): dropped", logging::embed<24>(what), type, index, status);
+}
+
         }
     }
     return std::nullopt;
@@ -113,6 +123,9 @@ AvbEntityKit::AvbEntityKit(
     , admitted_{admitted_talker_streams(RawTimePoint{})}  // a new gate has no stamp: any instant will do
 {
     add_further_interfaces(memory_resource);
+    settle_state_for_model();  // before any saved state is read
+    adopt_crf_pair_clock_source();
+    adopt_am824_clock_sources();
     adopt_saved_state(initial_clock_source, crf_clock_source_index);
     make_listener_streams(last_gptp_ns, audio_sink, memory_resource);
 
@@ -2343,8 +2356,6 @@ void AvbEntityKit::finish_start()
     spread_stream_frames(kicked_elsewhere);
 }
 
-void AvbEntityKit::report_inert_controls()
-{
     // Menu/selection diagnostics: registrations the model left inert. Status
     // level -- typo-finding, never an error.
     for (auto const& binding : control_bindings_) {
@@ -3037,6 +3048,19 @@ auto AvbEntityKit::interface_name(uint16_t const avb_interface) const noexcept -
 
 auto AvbEntityKit::start(net::MessageReactor& reactor, TimePoint const now) -> Status
 {
+    // Write what start() ended up with: a fresh or pruned state
+    // (nothing when the file already says it).
+    persist();
+    // Menu/selection diagnostics: registrations the model left inert. Status
+    // level -- typo-finding, never an error.
+    for (auto const& binding : control_bindings_) {
+        if (!binding.resolved) {
+            host_.ctl_log().status("control: registered symbol 0x{:08x} not a CONTROL in this model (inert)", binding.symbol);
+        }
+    }
+    return success();
+}
+
     if (auto status = check_model(); !status) {
         return status;
     }
@@ -3302,11 +3326,91 @@ auto AvbEntityKit::milan_features_flags() const noexcept -> uint32_t
         (runs_redundant_streams() ? atdecc::MVU_FEATURE_REDUNDANCY : 0U);
 }
 
+void AvbEntityKit::settle_state_for_model()
+{
+    // Before any saved state is read: every kind of node on one interface has the same entity ID,
+    // and what was saved for another model names other descriptors (avb_entity_state_dir.hpp).
     if (config_.state_dir.empty() || !entity_state_dir_exists(dir)) {
+        return;  // nothing saved yet: entity_state_dir() claims the directory when it makes it
+    }
+    note_state_model(settle_entity_state_for_model(dir, entity_model_id_of(config_)));
+}
+
+void AvbEntityKit::note_state_model(StatusValue<EntityStateModel> const& settled)
+{
+    if (!settled.has_value()) {
+        host_.ctl_log().status(
+            "state: the saved files could not be made this model's (error {}); another model's may be read",
+            settled.error().value());
+    } else if (settled->set_aside) {
+        // The directory's name says whose files they are: the prefix and the model ID's sixteen hex digits.
+        static constexpr size_t NAME_ROOM{ENTITY_STATE_OTHER_MODEL_PREFIX.size() + 16 + 1};
+        std::string const aside = std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + settled->previous;
+        host_.ctl_log().status("state: another model's saved files are set aside in {}", logging::embed<NAME_ROOM>(aside));
+    }
+}
+
+auto AvbEntityKit::state_file(std::string const& named, std::string_view const name, bool const wanted) -> std::string
+{
+    if (!named.empty() || !wanted || entity_state_dir().empty()) {
+        return named;
+    }
+    return entity_state_file_path(entity_state_dir(), name);
+}
+
+auto AvbEntityKit::entity_state_dir() -> std::string const&
+{
+    if (entity_state_dir_.has_value()) {
+        return *entity_state_dir_;
+    }
+    entity_state_dir_.emplace();
+    if (config_.state_dir.empty()) {
+        return *entity_state_dir_;
+    }
+    auto made = ensure_entity_state_dir(config_.state_dir, host_.components().acmp_listener.entity_id());
+    if (made.has_value()) {
+        *entity_state_dir_ = std::move(*made);
+        host_.ctl_log().status("state: saved in {}", logging::embed<56>(*entity_state_dir_));
+        settle_state_for_model();  // a directory just made is this model's
+    } else {
+        host_.ctl_log().status(
+            "state: no directory for this entity under {} (error {}); nothing is saved that no key names",
+            logging::embed<48>(config_.state_dir),
+            made.error().value());
+    }
+    return *entity_state_dir_;
+}
+
+auto AvbEntityKit::milan_version_or(std::string const& text, uint32_t const fallback, std::string_view const key) -> uint32_t
+{
+    auto const version = atdecc::mvu_version_from_dotted(text);
+    if (!version) {
+        host_.ctl_log().error(
+            "{}: '{}' is not dotted numbers; using {}",
+            logging::embed<32>(std::string{key}),
+            logging::embed<16>(text),
+            logging::embed<16>(atdecc::mvu_version_to_dotted(fallback)));
+    }
+    return version.value_or(fallback);
+}
+
+void AvbEntityKit::rx_to_reactor(net::MessageReactor& reactor)
+{
+    if (config_.stream_tx_kick_in_rx_timer) {
+        kick_from_media_tick();
+    }
     if (stream_ports_[0].single_threaded()) {
     readvertise_pending_.reset();      // a re-declaration asked for in this run: the next run declares afresh
     declaration_timer_token_.reset();  // the timer finishes
+    if (persist_pending_) {
+        persist();  // a listener goal change of this pass
+    }
 {
+    // A listener goal change during this pass is saved now, after its ACMP
+    // response.
+    if (persist_pending_) {
+        persist();
+    }
     if (!host_.is_running()) {
         return;
     }
@@ -3319,6 +3423,256 @@ auto AvbEntityKit::milan_features_flags() const noexcept -> uint32_t
     }
 }
 
+auto AvbEntityKit::default_presentation_offset_ns() const noexcept -> uint32_t
+{
+    return static_cast<uint32_t>(
+        std::min<uint64_t>(effective_presentation_offset_ns(config_), atdecc::aem::MILAN_PRESENTATION_OFFSET_MAX_NS));
+}
+
+auto AvbEntityKit::served_entity_model_id() const -> uint64_t
+{
+    atdecc::aem::DescriptorEntity entity{};
+    nanoavb::DescriptorId const id{
+        .ref = {.configuration_index = 0, .descriptor_type = atdecc::aem::DESCRIPTOR_ENTITY, .descriptor_index = 0}, .symbol = 0};
+    if (!storage_handler_.on_get_entity(id, entity)) {
+        return config_.entity_model_id.to_uint64();
+    }
+    return entity.entity_model_id.to_uint64();
+}
+
+void AvbEntityKit::load_persistent_state()
+{  // NOLINT(statusbar-block-statements) the persistence flags reset together before a load
+    persistence_active_ = false;
+    persistence_blocked_ = false;
+    persist_pending_ = false;
+    milan_bindings_kept_aside_ = false;
+    persistent_state_path_ = persistent_state_file(false);  // the directory is made by the first save
+    if (!persistent_state_path_.empty()) {
+        restore_persistent_state();
+    }
+}
+
+void AvbEntityKit::restore_persistent_state()
+{
+    // The listener's bindings are the host's own file (restore_bindings()).
+    auto loaded = avb_entity::load_persistent_state(persistent_state_path_, served_entity_model_id());
+    save_settings_changes();
+    if (!notify_persistent_state_outcome(loaded)) {
+        return;
+    }
+    apply_saved_settings(loaded.state);
+    follow_model_for_milan_bindings(loaded.outcome);
+}
+
+void AvbEntityKit::follow_model_for_milan_bindings(PersistentStateOutcome const outcome)
+{
+    // Its bindings name stream inputs by index (Milan v1.3 Section 5.3.8.3): another model's bind other inputs. The
+    // persistent state is their model's record: discarded on a known model change, kept wherever it cannot be known.
+    auto const path = milan_bindings_file();
+    bool const changed = outcome == PersistentStateOutcome::model_changed;
+    if (path.empty() || (!changed && !milan_bindings_model_unknown(outcome))) {
+        return;
+    }
+    if (changed && !discard_milan_bindings(path)) {
+        milan_bindings_kept_aside_ = true;  // not emptied: not restored this start, nor recorded as this model's
+        persistence_blocked_ = true;        // so nothing says this model's beside them this run
+        return;
+    }
+    save_persisted(serialize_persistent_state(collect_persistent_state()));  // this model's: a later change is known
+}
+
+auto AvbEntityKit::milan_bindings_model_unknown(PersistentStateOutcome const outcome) const noexcept -> bool
+{
+    // The state directory's own bindings file, beside a persistent state that names no model.
+    return config_.listener_bindings_path.empty() &&
+        (outcome == PersistentStateOutcome::fresh || outcome == PersistentStateOutcome::corrupt);
+}
+
+auto AvbEntityKit::discard_milan_bindings(std::string const& path) -> bool
+{
+    auto const saved = load_saved_listener_bindings(path);
+    if (!saved.has_value() || saved->empty()) {
+        return true;  // none, or unreadable: the host says so as it loads them
+    }
+    // Durably, before the persistent state says this model's: a power loss never leaves the old ones beside it.
+    auto const text = serialize_milan_listener_bindings({});
+    if (auto const emptied = write_file_durably(path, make_const_span(text)); !emptied) {
+        host_.ctl_log().warning(
+            "kit: {} Milan listener binding(s) saved for another entity model could not be discarded (error {}): not "
+            "restored, and nothing is saved this run",
+            saved->size(),
+            emptied.error().value());
+        return false;
+    }
+    host_.ctl_log().warning("kit: {} Milan listener binding(s) saved for another entity model: discarded", saved->size());
+    return true;
+}
+
+auto AvbEntityKit::milan_bindings_file() const -> std::string
+{
+    if (listener_ == nullptr || !host_.components().acmp_is_milan()) {
+        return {};
+    }
+    if (!config_.listener_bindings_path.empty() || config_.state_dir.empty()) {
+        return config_.listener_bindings_path;  // named, or nowhere
+    }
+    auto const dir = entity_state_dir_path(config_.state_dir, host_.components().acmp_listener.entity_id());
+    return entity_state_file_path(dir, entity_state_file::LISTENER_BINDINGS);
+}
+
+void AvbEntityKit::save_settings_changes()
+{
+    persistence_active_ = true;
+    // Every later change is saved: AEM settings, the MVU values (the
+    // listener bindings once the listener is up).
+    host_.components().aem_handler.set_on_settings_changed([this](uint16_t) { persist(); });
+    host_.components().aem_handler.set_on_mvu_settings_changed([this](uint16_t) { persist(); });
+    switch (loaded.outcome) {
+        case PersistentStateOutcome::fresh:
+            log.status("kit: no persistent state yet; starting from the model's defaults");
+            persisted_text_ = serialize_persistent_state(collect_persistent_state());  // the defaults need no file
+            break;
+        case PersistentStateOutcome::loaded:
+            // Unchanged by what follows, it needs no rewrite.
+            persisted_text_ = serialize_persistent_state(loaded.state);
+            break;
+        case PersistentStateOutcome::corrupt:
+            log.warning(
+                "kit: the persistent state file is corrupt (error {}); starting fresh, the old file kept as {}",
+                loaded.error.value(),
+                logging::embed<48>(loaded.bad_copy.empty() ? std::string_view{"(not kept)"} : std::string_view{loaded.bad_copy}));
+            break;
+        case PersistentStateOutcome::unreadable:
+        case PersistentStateOutcome::newer_version:
+            // Never overwrite what could not be read: run on the model's
+            // defaults and write nothing this run.
+            log.warning(
+                "kit: the persistent state file {} (error {}); running on the model's defaults, saving nothing this run",
+                logging::static_str(
+                    loaded.outcome == PersistentStateOutcome::unreadable ? "cannot be read" : "is of a later version"),
+                loaded.error.value());
+            persistence_blocked_ = true;
+            return false;
+        case PersistentStateOutcome::model_changed:
+            log.warning(
+                "kit: the persistent state belongs to entity model {:016x}, not this model {:016x}: discarded",
+                loaded.discarded_model_id,
+                loaded.state.entity_model_id);
+            break;
+    }
+    return true;
+}
+
+void AvbEntityKit::apply_saved_settings(PersistentState const& saved)
+{
+    // Each value through the handler's validation: the rate (it re-times the streams), then the formats (the
+    // mappings, which name their channels, off until restore_audio_mappings()), then the clock sources.
+    apply_saved_descriptor_values(saved);
+}
+
+void AvbEntityKit::restore_formats_unmapped(PersistentState const& saved)
+{
+    if (saved.stream_formats.empty() && saved.sampling_rates.empty()) {
+        return;  // nothing re-shapes a stream: each port keeps what it had
+    }
+    for (auto const port : dynamic_input_ports_) {
+        (void)put_mappings(atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, port, {});
+    }
+    first_mappings_given_ = false;  // a port the audio-mappings file does not name has its first ones again
+}
+
+void AvbEntityKit::apply_saved_descriptor_values(PersistentState const& saved)
+{
+    restore_formats_unmapped(saved);
+    apply_saved_sampling_rates(saved);
+    for (auto const& format : saved.stream_formats) {
+        ieee::Eui64 value{};
+        value.from_uint64(format.format);
+        if (auto const status = storage_handler_.on_set_descriptor_value(
+                atdecc::AEM_COMMAND_SET_STREAM_FORMAT,
+                descriptor_id(format.descriptor_type, format.descriptor_index),
+                make_const_span(value));
+            status != atdecc::AEM_STATUS_SUCCESS) {
+            log_refused(host_.ctl_log(), "stream format", format.descriptor_type, format.descriptor_index, status);
+        }
+    }
+    for (auto const& source : saved.clock_sources) {
+        // clock_source_index and the reserved doublet (AemClockSourcePayload's tail)
+        std::array<uint8_t, 4> const value{
+            static_cast<uint8_t>(source.clock_source >> 8U), static_cast<uint8_t>(source.clock_source & 0xFFU), 0, 0};
+        if (auto const status = storage_handler_.on_set_descriptor_value(
+                atdecc::AEM_COMMAND_SET_CLOCK_SOURCE,
+                descriptor_id(atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, source.clock_domain),
+                value);
+            status != atdecc::AEM_STATUS_SUCCESS) {
+            log_refused(host_.ctl_log(), "clock source", atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN, source.clock_domain, status);
+        }
+    }
+}
+
+void AvbEntityKit::apply_saved_sampling_rates(PersistentState const& saved)
+{
+    for (auto const& rate : saved.sampling_rates) {
+        ieee::quadlet_t const value{rate.rate};
+        if (auto const status = storage_handler_.on_set_descriptor_value(
+auto AvbEntityKit::collect_persistent_state() const -> PersistentState
+{
+    PersistentState state{};
+    state.entity_model_id = served_entity_model_id();
+        });
+        storage_handler_.for_each_runtime_clock_source([&state](uint16_t const domain, uint16_t const source) {
+            state.clock_sources.push_back({.clock_domain = domain, .clock_source = source});
+        });
+    }
+}
+
+void AvbEntityKit::collect_stream_formats(PersistentState& state) const
+{
+    storage_handler_.for_each_runtime_stream_format([this,
+                                                     &state](uint16_t const type, uint16_t const index, ieee::Eui64 const& format) {
+        // A stream's own format is the model's: nothing to keep.
+        auto const authored =
+            storage_handler_.authored_stream_format({.configuration_index = 0, .descriptor_type = type, .descriptor_index = index});
+        if (!authored || *authored != format) {
+            state.stream_formats.push_back({.descriptor_type = type, .descriptor_index = index, .format = format.to_uint64()});
+        }
+    });
+    collect_unit_formats(state);
+}
+
+void AvbEntityKit::persist()
+{
+    persist_pending_ = false;
+    if (!persistence_active_ || persistence_blocked_) {
+        return;  // off, or the file did not read at start: never overwritten this run
+    }
+    auto text = serialize_persistent_state(collect_persistent_state());
+    if (text != persisted_text_) {
+        save_persisted(std::move(text));
+    }
+}
+
+auto AvbEntityKit::persistent_state_file(bool const make) -> std::string
+{
+    if (make) {
+        return state_file(std::string{}, entity_state_file::ENTITY_STATE, true);
+    return entity_state_file_path(dir, entity_state_file::ENTITY_STATE);
+}
+
+void AvbEntityKit::save_persisted(std::string text)
+{
+    if (persistent_state_file(true).empty()) {
+        return;  // no directory for this entity: nothing is saved
+    }
+    if (auto const saved = save_persistent_state(persistent_state_path_, text); !saved) {
+        host_.ctl_log().warning("kit: could not save the persistent state: error {}", saved.error().value());
+        return;
+    }
+    persisted_text_ = std::move(text);
+}
+
+auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb::TalkerStreamSrpInfo
+{
         (void)statusbar::tsn::load_unchecked(stream->stream_id.span(), &info.stream_id);
         info.dest_address = stream->stream_dest_mac;
         info.vlan_id = stream->stream_vlan_id;

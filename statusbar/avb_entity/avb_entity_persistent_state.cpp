@@ -1,0 +1,364 @@
+// Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
+// SPDX-License-Identifier: MIT
+
+#include "statusbar/avb_entity/avb_entity_persistent_state.hpp"
+
+#include "statusbar/buffer/file_write.hpp"
+#include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/net/net_socket.hpp"
+#include "statusbar/toml/toml.hpp"
+
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <cstdio>
+#include <filesystem>
+#include <format>
+#include <limits>
+#include <optional>
+#include <system_error>
+#include <utility>
+
+#include <sys/stat.h>
+
+namespace statusbar::avb_entity {
+
+namespace {
+
+//
+// TOML text
+//
+
+[[nodiscard]] auto toml_hex(uint64_t const value) -> std::string
+{
+    return std::format("\"0x{:016x}\"", value);
+}
+
+//
+// TOML values
+//
+
+using toml::Table;
+
+/// An integer key in [min, max]; nullopt when absent, mistyped or out of range.
+[[nodiscard]] auto int_at(Table const& table, std::string_view const key, int64_t const min, int64_t const max)
+    -> std::optional<int64_t>
+{
+    auto const* value = table.get(key);
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    auto const n = value->as_integer();
+    if (!n || *n < min || *n > max) {
+        return std::nullopt;
+    }
+    return n;
+}
+
+[[nodiscard]] auto u16_at(Table const& table, std::string_view const key) -> std::optional<uint16_t>
+{
+    if (auto const n = int_at(table, key, 0, std::numeric_limits<uint16_t>::max())) {
+        return static_cast<uint16_t>(*n);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] auto u32_at(Table const& table, std::string_view const key) -> std::optional<uint32_t>
+{
+    if (auto const n = int_at(table, key, 0, std::numeric_limits<uint32_t>::max())) {
+        return static_cast<uint32_t>(*n);
+    }
+    return std::nullopt;
+}
+
+/// A string key; nullopt when absent or mistyped
+[[nodiscard]] auto string_at(Table const& table, std::string_view const key) -> std::optional<std::string_view>
+{
+    auto const* value = table.get(key);
+    return value != nullptr ? value->as_string() : std::nullopt;
+}
+
+/// A u64 in hex ("0x" optional); nullopt unless all of @p text is hex digits.
+[[nodiscard]] auto parse_hex(std::string_view text) -> std::optional<uint64_t>
+{
+    if (text.starts_with("0x") || text.starts_with("0X")) {
+        text.remove_prefix(2);
+    }
+    uint64_t n = 0;
+    auto const [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n, 16);
+    if (ec != std::errc{} || end != text.data() + text.size() || text.empty()) {
+        return std::nullopt;
+    }
+    return n;
+}
+
+/// A u64 written as a hex string ("0x" optional)
+[[nodiscard]] auto hex_at(Table const& table, std::string_view const key) -> std::optional<uint64_t>
+{
+    auto const text = string_at(table, key);
+    return text ? parse_hex(*text) : std::nullopt;
+}
+
+/// Each table of the array of tables @p key (absent: none) through @p load into
+/// @p state; false when one is malformed.
+[[nodiscard]] auto each_table(
+    Table const& root, std::string_view const key, PersistentState& state, bool (*load)(Table const&, PersistentState&)) -> bool
+{
+    auto const* value = root.get(key);
+    if (value == nullptr) {
+        return true;
+    }
+    auto const* array = value->as_array();
+    if (array == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < array->size(); ++i) {
+        auto const* table = (*array)[i].as_table();
+        if (table == nullptr || !load(*table, state)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] auto malformed() -> std::error_code
+{
+    return std::make_error_code(std::errc::illegal_byte_sequence);
+}
+
+/// The rest of @p f; nullopt on a read error.
+[[nodiscard]] auto read_stream(std::FILE* const f) -> std::optional<std::string>
+{
+    std::string text;
+    char buf[4096];
+    size_t n = 0;
+    // NOLINTNEXTLINE(clang-analyzer-unix.Stream) - the read after EOF returns 0 and ends the loop
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+        text.append(buf, n);
+    }
+    if (std::ferror(f) != 0) {
+        return std::nullopt;
+    }
+    return text;
+}
+
+/// Read the whole of @p path; nullopt with @p error set (ENOENT: absent).
+[[nodiscard]] auto read_file(std::string const& path, std::error_code& error) -> std::optional<std::string>
+{
+    std::FILE* const f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        error = net::errno_code();
+        return std::nullopt;
+    }
+    auto text = read_stream(f);
+    (void)std::fclose(f);
+    if (!text) {
+        error = std::make_error_code(std::errc::io_error);
+    }
+    return text;
+}
+
+/// The directory part of @p path ("." for a bare file name)
+[[nodiscard]] auto parent_of(std::string const& path) -> std::string
+{
+    auto const parent = std::filesystem::path{path}.parent_path();
+    return parent.empty() ? std::string{"."} : parent.string();
+}
+
+//
+// Writing the file
+//
+
+/// The scalar keys, in file order
+auto append_scalars(std::string& out, PersistentState const& state) -> void
+{
+    out += std::format("version = {}\n", PersistentState::VERSION);
+    out += std::format("entity_model_id = {}\n", toml_hex(state.entity_model_id));
+}
+
+/// The [[stream_format]], [[sampling_rate]] and [[clock_source]] tables
+auto append_descriptor_tables(std::string& out, PersistentState const& state) -> void
+{
+    for (auto const& format : state.stream_formats) {
+        out += std::format(
+            "\n[[stream_format]]\ndescriptor_type = {}\ndescriptor_index = {}\nformat = {}\n",
+            format.descriptor_type,
+            format.descriptor_index,
+            toml_hex(format.format));
+    }
+    for (auto const& rate : state.sampling_rates) {
+        out += std::format("\n[[sampling_rate]]\naudio_unit = {}\nrate = {}\n", rate.audio_unit, rate.rate);
+    }
+    for (auto const& source : state.clock_sources) {
+        out += std::format("\n[[clock_source]]\nclock_domain = {}\nclock_source = {}\n", source.clock_domain, source.clock_source);
+    }
+}
+
+//
+// Reading the file
+//
+
+/// The file's version: not_supported for a later one, malformed for an earlier one or none.
+[[nodiscard]] auto check_version(Table const& root) -> Status
+{
+    auto const version = int_at(root, "version", 0, std::numeric_limits<int64_t>::max());
+    if (version && *version > PersistentState::VERSION) {
+        return failure(std::make_error_code(std::errc::not_supported));
+    }
+    if (!version || *version != PersistentState::VERSION) {
+        return failure(malformed());
+    }
+    return success();
+}
+
+/// The entity model id; false when it is malformed.
+[[nodiscard]] auto parse_scalars(Table const& root, PersistentState& state) -> bool
+{
+    auto const model_id = hex_at(root, "entity_model_id");
+    if (!model_id) {
+        return false;
+    }
+    state.entity_model_id = *model_id;
+    return true;
+}
+
+/// A table's descriptor_type and descriptor_index
+[[nodiscard]] auto descriptor_at(Table const& t) -> std::optional<DescriptorKey>
+{
+    auto const type = u16_at(t, "descriptor_type");
+    auto const index = u16_at(t, "descriptor_index");
+    if (!type || !index) {
+        return std::nullopt;
+    }
+    return DescriptorKey{.type = *type, .index = *index};
+}
+
+[[nodiscard]] auto load_stream_format(Table const& t, PersistentState& state) -> bool
+{
+    auto const key = descriptor_at(t);
+    auto const format = hex_at(t, "format");
+    if (!key || !format) {
+        return false;
+    }
+    state.stream_formats.push_back({.descriptor_type = key->type, .descriptor_index = key->index, .format = *format});
+    return true;
+}
+
+{
+    auto const domain = u16_at(t, "clock_domain");
+    auto const source = u16_at(t, "clock_source");
+    if (!domain || !source) {
+        return false;
+    }
+    state.clock_sources.push_back({.clock_domain = *domain, .clock_source = *source});
+    return true;
+}
+
+/// Every array of tables, in file order; false when a table is malformed.
+[[nodiscard]] auto parse_tables(Table const& root, PersistentState& state) -> bool
+{
+    return each_table(root, "stream_format", state, load_stream_format) &&
+        each_table(root, "sampling_rate", state, load_sampling_rate) && each_table(root, "clock_source", state, load_clock_source);
+}
+
+//
+// Saving and loading
+//
+
+/// No file could be read: unreadable, or absent (fresh).
+[[nodiscard]] auto load_unread(LoadedPersistentState loaded, std::error_code const read_error) -> LoadedPersistentState
+{
+    if (read_error != std::errc::no_such_file_or_directory) {
+        loaded.outcome = PersistentStateOutcome::unreadable;
+        loaded.error = read_error;
+    }
+    return loaded;
+}
+
+/// The file at @p path did not parse: a newer version is left alone, anything else
+/// is kept as <path>.bad for a post-mortem and the entity starts fresh.
+[[nodiscard]] auto load_rejected(LoadedPersistentState loaded, std::error_code const error, std::string const& path)
+    -> LoadedPersistentState
+{
+    loaded.error = error;
+    if (error == std::errc::not_supported) {
+        loaded.outcome = PersistentStateOutcome::newer_version;
+        return loaded;
+    }
+    loaded.outcome = PersistentStateOutcome::corrupt;
+    std::string const bad = path + ".bad";
+    if (std::rename(path.c_str(), bad.c_str()) == 0) {
+        loaded.bad_copy = bad;
+    }
+    return loaded;
+}
+
+/// The file parsed: it is used when written for this model (loaded.state's model id).
+[[nodiscard]] auto load_parsed(LoadedPersistentState loaded, StatusValue<PersistentState> parsed, std::string const& path)
+    -> LoadedPersistentState
+{
+    if (!parsed) {
+        return load_rejected(std::move(loaded), parsed.error(), path);
+    }
+    if (parsed->entity_model_id != loaded.state.entity_model_id) {
+        loaded.outcome = PersistentStateOutcome::model_changed;
+        loaded.discarded_model_id = parsed->entity_model_id;
+        return loaded;
+    }
+    loaded.state = std::move(*parsed);
+    loaded.outcome = PersistentStateOutcome::loaded;
+    return loaded;
+}
+
+}  // namespace
+
+auto serialize_persistent_state(PersistentState const& state) -> std::string
+{
+    std::string out = "# The AVB entity's persistent state (Milan non-volatile settings), written by the\n"
+                      "# entity whenever a controller changes one. Edit only while the entity is stopped.\n";
+    append_scalars(out, state);
+    append_descriptor_tables(out, state);
+    return out;
+}
+
+auto parse_persistent_state(std::string_view const text) -> StatusValue<PersistentState>
+{
+    auto parsed = toml::Parser::parse(text);
+    if (!parsed) {
+        return failure(malformed());
+    }
+    if (auto const version = check_version(*parsed); !version) {
+        return forward_failure(version);
+    }
+    PersistentState state{};
+    if (!parse_scalars(*parsed, state) || !parse_tables(*parsed, state)) {
+        return failure(malformed());
+    }
+    return success(std::move(state));
+}
+
+auto save_persistent_state(std::string const& path, std::string_view const text) -> Status
+{
+    auto const written = write_file_durably(path, make_const_span(text));
+    if (written || written.error() != std::errc::no_such_file_or_directory) {
+        return written;
+    }
+    if (::mkdir(parent_of(path).c_str(), 0755) != 0 && errno != EEXIST) {
+        return failure(net::errno_code());  // the state directory is made on the first start
+    }
+    return write_file_durably(path, make_const_span(text));
+}
+
+auto load_persistent_state(std::string const& path, uint64_t const model_id) -> LoadedPersistentState
+{
+    LoadedPersistentState loaded{};
+    loaded.state.entity_model_id = model_id;
+    std::error_code read_error;
+    auto const text = read_file(path, read_error);
+    if (!text) {
+        return load_unread(std::move(loaded), read_error);
+    }
+    return load_parsed(std::move(loaded), parse_persistent_state(*text), path);
+}
+
+}  // namespace statusbar::avb_entity

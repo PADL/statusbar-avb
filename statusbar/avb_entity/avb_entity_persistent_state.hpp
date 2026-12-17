@@ -1,0 +1,90 @@
+#pragma once
+
+// Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
+// SPDX-License-Identifier: MIT
+
+/// The AVB entity's persistent state: what controllers set that the entity
+/// keeps across a restart (Milan v1.2 Section 5.3.4), in one TOML file keyed
+/// by the entity model id. Schema and load rules: docs/PERSISTENT_STATE.md.
+
+#include "statusbar/status/status.hpp"
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace statusbar::avb_entity {
+
+struct PersistedStreamFormat
+{
+    uint16_t descriptor_type{0};
+    uint16_t descriptor_index{0};
+    uint64_t format{0};
+
+    auto operator==(PersistedStreamFormat const&) const -> bool = default;
+};
+
+struct PersistedClockSource
+{
+    uint16_t clock_domain{0};
+    uint16_t clock_source{0};
+
+    auto operator==(PersistedClockSource const&) const -> bool = default;
+};
+
+struct PersistentState
+{
+    static constexpr int64_t VERSION = 1;
+
+    uint64_t entity_model_id{0};
+    std::vector<PersistedStreamFormat> stream_formats;
+    std::vector<PersistedSamplingRate> sampling_rates;
+    std::vector<PersistedClockSource> clock_sources;
+
+    auto operator==(PersistentState const&) const -> bool = default;
+};
+
+/// The file's text for @p state (pure).
+[[nodiscard]] auto serialize_persistent_state(PersistentState const& state) -> std::string;
+
+/// Parse the file's text (pure). Fails with illegal_byte_sequence when it is
+/// not the format (TOML errors, a missing or mistyped key, a value out of
+/// range) and not_supported for another version.
+[[nodiscard]] auto parse_persistent_state(std::string_view text) -> StatusValue<PersistentState>;
+
+/// Write @p text (serialize_persistent_state's) to @p path through write_file_durably(): whole or
+/// not at all, and durable once this returns. A missing directory (one level) is created.
+[[nodiscard]] auto save_persistent_state(std::string const& path, std::string_view text) -> Status;
+
+/// What load_persistent_state found.
+enum class PersistentStateOutcome : uint8_t
+{
+    fresh,          ///< no file
+    loaded,         ///< the file, for this model
+    corrupt,        ///< not the format: moved to <path>.bad
+    model_changed,  ///< written for another model id: discarded
+    unreadable,     ///< present but could not be read (EACCES, EIO, EMFILE...): left alone
+    newer_version,  ///< a later format version: left alone
+};
+
+struct LoadedPersistentState
+{
+    /// What to run with: the file's state, or a fresh one. Its entity_model_id
+    /// is always the running model's.
+    PersistentState state;
+    PersistentStateOutcome outcome{PersistentStateOutcome::fresh};
+    /// corrupt, unreadable or newer_version: why (corrupt: bad_copy is the .bad path,
+    /// empty when the move failed); model_changed: see discarded_model_id. After
+    /// unreadable or newer_version the caller must not write the file this run.
+    std::error_code error;
+    std::string bad_copy;
+    uint64_t discarded_model_id{0};
+};
+
+/// Load @p path for model @p model_id. A corrupt file is moved to <path>.bad; another
+/// model's file is discarded; an unreadable or newer file is left alone.
+[[nodiscard]] auto load_persistent_state(std::string const& path, uint64_t model_id) -> LoadedPersistentState;
+
+}  // namespace statusbar::avb_entity

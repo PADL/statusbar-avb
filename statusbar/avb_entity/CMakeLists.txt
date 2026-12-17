@@ -40,6 +40,7 @@ statusbar_add_module(
   ${avb_entity_maap_store_source}
   ${avb_entity_state_store_source}
   ${avb_entity_kit_sensors_source}
+  avb_entity_persistent_state.cpp
   avb_entity_upkeep.cpp
   avb_entity_stream_counters.cpp
   avb_entity_stream_spec.cpp
@@ -70,6 +71,7 @@ statusbar_add_module(
   statusbar::stats
   statusbar::status
   statusbar::stun
+  statusbar::toml
   statusbar::tsn
   statusbar::udptun
   TESTS
@@ -117,6 +119,7 @@ statusbar_add_module(
   avb_entity_max_transit_times_file_test.cpp
   avb_entity_milan_settings_file_test.cpp
   avb_entity_listener_bindings_test.cpp
+  avb_entity_persistent_state_test.cpp
   avb_entity_listener_vlan_test.cpp
   avb_entity_crf_clock_recovery_test.cpp
   avb_entity_bridge_lane_test.cpp
@@ -256,3 +259,5 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(GLOBAL APPEND PROPERTY STATUSBAR_INSTALL_TARGETS
                                       avb_entity_am824_aaf_bridge_tool)
 endif()
+
+add_avb_fuzzer(${CMAKE_CURRENT_LIST_DIR}/avb_entity_persistent_state_fuzzer.cpp)

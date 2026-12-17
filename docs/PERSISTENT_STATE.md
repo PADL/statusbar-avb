@@ -1,0 +1,95 @@
+<!-- Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com> -->
+
+# AVB entity persistent state
+
+`avb_entity_persistent_state.hpp` keeps what controllers set on an AVB entity
+across a restart, in one TOML file the kit owns: `entity-state` in the entity's
+directory of the state directory (`<state_dir>/<entity ID>/entity-state`,
+`avb_entity_state_dir.hpp`), made by the first save. Milan v1.3 requires these
+settings to be saved in non-volatile memory.
+
+## What is kept
+
+- the AUDIO_UNIT's sampling rate, the clock sources and the stream formats when the
+  kit's engines are the data plane (`kit_data_plane`; otherwise they are the state
+  directory's `sampling-rates`, `clock-sources` and `stream-formats` files)
+
+The listener's bindings are the host's `listener-bindings` file in the same
+directory, under either profile (Milan v1.3 Section 5.3.8.3; the Fast Connect
+mode of IEEE 1722.1-2013, IEEE 1722.1-2021 Table 8-4).
+
+The names (SET_NAME), the talkers' presentation time offsets, the stream ports' audio
+mappings and what the Milan vendor unique commands set are the state directory's
+`entity-name`, `user-names`, `max-transit-times`, `audio-mappings` and `milan-settings`
+files; an older file's `[[name]]`, `[[presentation_offset]]`, `[[audio_map]]`,
+`[[media_clock_reference]]`, `[[listener_binding]]`, `system_unique_*` and `configured_*` keys are unknown
+keys, ignored.
+
+Not kept (Milan v1.2 Section 5.3.4): the lock and the registered controllers.
+The sampling rate is restored first, then the stream formats (a rate re-times
+the streams at the unit's rate; a saved format then stands on its own). While a
+unit is off its authored rate, every stream of it is saved at its format.
+
+## Format (version 1)
+
+Unknown keys are ignored, so a later version can add keys an older reader
+skips. u64 values are hex strings.
+
+```toml
+version = 1
+entity_model_id = "0x001b92fffe000001"
+
+[[stream_format]]
+descriptor_type = 5       # STREAM_INPUT, or 6 STREAM_OUTPUT
+descriptor_index = 0
+format = "0x0205022002006000"
+
+[[sampling_rate]]
+audio_unit = 0
+rate = 96000
+
+[[clock_source]]
+clock_domain = 0
+clock_source = 1
+```
+
+## Loading
+
+The file is keyed by the entity model id: a file written for another model is
+discarded (Milan v1.2 Section 5.5.1.4: the state belongs to the model).
+
+Before this file is read, the kit holds the entity's directory to its model
+(`settle_entity_state_for_model()`, ENTITY_CONSTRUCTION_KIT.md): `entity-state`
+is one of the files of one model, so another model's is set aside in
+`model-<its ID>/` with that model's bindings, and comes back when that model
+runs again. The discard below is then for a directory written before it had a
+`model` file.
+
+A Milan listener's `listener-bindings` file names stream inputs by index and
+carries no model id; this file is the model's record for it. When this file was
+written for another model, the kit empties the bindings file (durably, one
+warning saying how many it discarded) before the host restores it, and writes this
+file for the running model. Where no model can be known (no file yet, as on every
+install whose settings were never changed, or a corrupt one) the bindings are
+kept and this file is written for the running model, so a later model change is
+known. A bindings file that cannot be emptied is neither restored nor written
+over, and nothing is saved that run. A bindings file that `listener.bindings`
+names outside the state directory is emptied only for a model change, and no
+file is written for it. A file of a later version, or one that cannot be read,
+leaves the bindings as they are.
+
+- A corrupt file is moved to `<path>.bad` and the entity starts fresh.
+- A file that cannot be read, or is of a later version, is left as it is, and
+  the caller must not write the file that run: it would destroy what it could
+  not read.
+
+## Writing
+
+The file is written whole and atomically by core's `write_file_durably()`
+(a synced temporary file in the same directory renamed over it, the directory
+synced), from the reactor thread only, never the media thread.
+
+## See also
+
+- [`AVB_ENTITY_KIT.md`](AVB_ENTITY_KIT.md) - what the kit restores at start
+- [`MILAN_ACMP.md`](MILAN_ACMP.md) - a Milan listener's saved bindings
