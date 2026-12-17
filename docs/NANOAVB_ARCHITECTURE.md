@@ -272,6 +272,24 @@ The two ACMP implementations are described in
 [ACMP_STATE_MACHINES.md](ACMP_STATE_MACHINES.md) and
 [MILAN_ACMP.md](MILAN_ACMP.md).
 
+  reserve a path to the entity. `declare_domain()` declares Class B
+  (SRclassID 5, priority 2) and Class A (SRclassID 6, the Domain's priority)
+  on the VID in use, the default Domain vector a bridge declares, from the
+  talker advertise hook and at a restart, whether or not gPTP is up. A port
+  that runs one SR class (`set_single_sr_class(true)`, as `SrpPort` does)
+  declares the configured Domain's class alone (Clause 35.2.1.4).
+- **Domain adoption.** With `set_adopt_domain(true)` (`atdecc.profile =
+  "milan13"`) a peer's Class A Domain (the port's own class under
+  `set_single_sr_class`) with other parameters is adopted, its
+  SRclassPriority and SRclassVID both (Milan v1.3 Section 4.2.7.2.1), and
+  `on_domain_adopted` moves the MVRP join, the ACMP stream_vlan_id and the
+  stream frames. A talker's priority is its SR class's (IEEE 802.1Q-2022
+  Clause 35.2.2.8.5): `talker_advertise()` declares the priority its caller
+  gives, and the kit and `SrpPort` give the Domain's, re-advertising at an
+  adoption two LeaveAll periods after the Talker Advertise at the old
+  priority or VID leaves (Clause 35.2.2.8). The VID is the same at every position
+  of a Domain vector (a bridge's default `{5,2,VID},{6,3,VID}`); the
+  participant hands over the per-position value.
 ## The state machines
 
 All ten are tables built at compile time with core's `statusbar/sm` module
