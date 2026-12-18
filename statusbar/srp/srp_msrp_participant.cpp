@@ -1851,6 +1851,22 @@ auto MsrpParticipantT<Limits>::append_attribute_message(
         attr_list_length += run_encoded_size(run_len);
     }
 
+    // Clear stale tx flags on records we will NOT emit (registered peer
+    // attributes whose observer applicant fired the optional sIn, a value of
+    // ours that has left and answers a LeaveAll from LO). next_run skips them,
+    // so clear here, whether a message is written or not, to keep the flag from
+    // lingering into the next pass: a held Talker Advertise reads a flag left
+    // set as its Lv still owed and never takes its new value. See the
+    // count-loop comment above for why an end station never re-declares a
+    // registered attribute.
+    for (auto& rec : records) {
+        if (rec.applicant_ctx.tx_pending && !may_emit(rec)) {
+            rec.applicant_ctx.tx_pending = false;
+            rec.applicant_ctx.send_msg = applicant_sm::SendMessage::None;
+            rec.applicant_ctx.encode = applicant_sm::Encoding::None;
+        }
+    }
+
     // If no attributes want to tx and we don't need to broadcast a
     // LeaveAll, skip the whole message.
     if (run_count == 0 && !include_leave_all) {
@@ -1887,19 +1903,6 @@ auto MsrpParticipantT<Limits>::append_attribute_message(
     }
     if (!append_be16(out, static_cast<uint16_t>(attr_list_length))) {
         return false;
-    }
-
-    // Clear stale tx flags on records we will NOT emit (registered peer
-    // attributes whose observer applicant fired the optional sIn). next_run skips
-    // them, so clear here to keep the flag from lingering into the next pass --
-    // see the count-loop comment above for why an end station never re-declares a
-    // registered attribute.
-    for (auto& rec : records) {
-        if (rec.applicant_ctx.tx_pending && !may_emit(rec)) {
-            rec.applicant_ctx.tx_pending = false;
-            rec.applicant_ctx.send_msg = applicant_sm::SendMessage::None;
-            rec.applicant_ctx.encode = applicant_sm::Encoding::None;
-        }
     }
 
     // Emit one VectorAttribute per run (coalescing increment chains), or a single

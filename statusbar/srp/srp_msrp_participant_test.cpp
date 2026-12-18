@@ -3335,6 +3335,52 @@ TEST(msrp_participant, a_listener_redeclared_with_the_type_that_stands_is_not_ne
     }
 }
 
+// A value held after a restart is declared as its hold ends, also when only
+// the peer's LeaveAlls came in the meantime. Each was answered by a pass in
+// which the held record's Applicant (LO) took tx! with nothing of ours to
+// emit; the flag it left set read as an Lv still owed, and the value waited
+// for a LeaveAll of our own, which the peer's keep putting off (10.7.9).
+TEST(msrp_participant, a_held_value_is_declared_as_its_hold_ends_when_only_the_peer_sends_leavealls)
+{
+    MsrpParticipant a{test_msrp_config(), 0x77};
+    Fabric fab{};
+    a.set_send_pdu(fab.make_a_sender());
+    TestClock clock{};
+    auto const started_at = clock.now;
+    a.start(clock.now);
+    auto const old_value = make_talker_adv(1);
+    auto new_value = old_value;
+    new_value.destination_address = ieee::Eui48{0x91, 0xe0, 0xf0, 0x00, 0x12, 0x35};
+    EXPECT_TRUE(is_success(a.hold_talker_value_after_restart(old_value, clock.now)));
+    EXPECT_TRUE(is_success(a.declare_talker_advertise(new_value, clock.now)));
+    auto const peer_leaveall =
+        build_leave_all_pdu(AttributeType::TalkerAdvertise, static_cast<uint8_t>(AttributeLength::TalkerAdvertise));
+    auto run_until = [&](std::chrono::milliseconds const until) {
+        while (clock.now - started_at < until) {
+            a.tick(clock.advance(std::chrono::milliseconds(125)));
+            if ((clock.now - started_at) % std::chrono::seconds(9) == std::chrono::milliseconds(0)) {
+                a.receive_pdu(peer_leaveall, clock.now);  // restarts our leavealltimer each time
+            }
+        }
+    };
+    run_until(std::chrono::milliseconds(29'875));
+    EXPECT_TRUE(a.talker_change_pending(make_stream_id(1)));
+    for (auto const& pdu : fab.a_to_b) {
+        EXPECT_FALSE(pdu_has_leaveall(std::span<uint8_t const>(pdu.data(), pdu.size())));  // none of ours
+    }
+    fab.a_to_b.clear();
+
+    run_until(std::chrono::milliseconds(31'000));
+    EXPECT_FALSE(a.talker_change_pending(make_stream_id(1)));
+    bool declared_new = false;
+    for (auto const& pdu : fab.a_to_b) {
+        for (auto const& carried : talker_advertise_carried(pdu)) {
+            declared_new = declared_new || carried.event == AttributeEvent::New;
+        }
+    }
+    EXPECT_TRUE(declared_new);
+}
+
 TEST(msrp_participant, declared_attribute_reasserts_each_periodic)
 {
     // Regression (IEEE 802.1Q-2014 Clause 10.7.5.23): a declared attribute MUST
