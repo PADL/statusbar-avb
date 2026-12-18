@@ -757,7 +757,7 @@ class MsrpParticipantT
     TimePoint holds_checked_at_{TimePoint::min()};
     statusbar::sg14::inplace_vector<uint64_t, Limits::max_interesting_stream_ids> interesting_stream_ids_;
 
-    // Set by decode_vector_attribute when a received PDU carries a LeaveAll;
+    // Set by receive_leaveall when a received PDU carries a LeaveAll;
     // receive_pdu uses it to re-declare our attributes IMMEDIATELY rather than
     // waiting the full JoinTime (~100 ms). A bridge that issued the LeaveAll
     // declares our just-leaving registration as Mt toward downstream listeners on
@@ -848,37 +848,11 @@ class MsrpParticipantT
     void request_transmit_if_owed(TimePoint now);
 
     //
-    // PDU decode. Each step answers false for an invalid field, which ends
-    // the decoding of the PDU (Milan v1.3 4.2.7.1.2).
+    // PDU decode: mrp::read_pdu() walks the PDU (srp_mrp_pdu_reader.hpp)
+    // and hands what it reads to an RxVisitor.
     //
-    /// One Message's header: its type, AttributeLength and where its
-    /// AttributeList begins and ends in the PDU.
-    struct RxMessage
-    {
-        AttributeType type{};
-        uint8_t attr_length{0};
-        size_t list_begin{0};
-        size_t list_end{0};
-    };
-    /// One vector's FirstValue and packed events, as spans of the PDU.
-    struct RxVector
-    {
-        std::span<uint8_t const> first_value{};
-        std::span<uint8_t const> events{};
-        std::span<uint8_t const> declarations{};
-    };
-    /// False when an invalid field cut the PDU short (malformed_pdu_count).
-    [[nodiscard]] auto decode_messages(std::span<uint8_t const> pdu, TimePoint now) -> bool;
-    [[nodiscard]] static auto parse_message_header(std::span<uint8_t const> pdu, size_t pos) -> std::optional<RxMessage>;
-    [[nodiscard]] auto decode_message(std::span<uint8_t const> pdu, size_t& pos, TimePoint now) -> bool;
-    [[nodiscard]] auto decode_attribute_list(RxMessage const& message, std::span<uint8_t const> payload, TimePoint now) -> bool;
-    [[nodiscard]] auto decode_vector_attribute(
-        RxMessage const& message, std::span<uint8_t const> payload, size_t& pos, TimePoint now) -> bool;
+    struct RxVisitor;
     void receive_leaveall(AttributeType type, uint16_t num_values, TimePoint now);
-    [[nodiscard]] auto decode_vector_values(
-        RxMessage const& message, uint16_t num_values, std::span<uint8_t const> payload, size_t& pos, TimePoint now) -> bool;
-    [[nodiscard]] auto deliver_vector_values(RxMessage const& message, uint16_t num_values, RxVector const& vector, TimePoint now)
-        -> bool;
     /// What follows the decoding of a PDU: the re-declaration a received
     /// LeaveAll asks for, and a transmit opportunity.
     void finish_receive(TimePoint now);

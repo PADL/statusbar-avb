@@ -48,18 +48,6 @@ inline auto registrar_state_name(registrar_sm::Def::State s) noexcept -> char co
     }
 }
 
-/// The @p value_index-th Listener FirstValue of a vector that starts with
-/// the one encoded in @p first_value_bytes.
-inline auto listener_first_value_at(std::span<uint8_t const> first_value_bytes, uint16_t value_index) -> ListenerFirstValue
-{
-    ListenerFirstValue fv;
-    (void)protocol::load_unchecked(first_value_bytes, &fv);
-    for (uint16_t k = 0; k < value_index; ++k) {
-        increment_first_value(fv);
-    }
-    return fv;
-}
-
 using mrp::AttributeEvent;
 using mrp::AttributeListHeader;
 using mrp::VectorAttributeHeader;
@@ -84,16 +72,6 @@ constexpr auto translate_sndmsg(applicant_sm::SendMessage msg, bool registrar_is
         default:
             return AttributeEvent::Mt;  // unreachable in practice; harmless default
     }
-}
-
-/// The FirstValue length of an MSRP attribute type (IEEE 802.1Q Table 35-2),
-/// or 0 for a type MSRP does not define.
-constexpr auto first_value_length(AttributeType const type) noexcept -> size_t
-{
-    constexpr std::array<size_t, 5> lengths{
-        0, TalkerAdvertiseFirstValue::LENGTH, TalkerFailedFirstValue::LENGTH, ListenerFirstValue::LENGTH, DomainFirstValue::LENGTH};
-    auto const index = static_cast<size_t>(type);
-    return index < lengths.size() ? lengths[index] : 0;
 }
 
 /// Translate a wire AttributeEvent into the Applicant/Registrar input
@@ -1354,101 +1332,49 @@ void MsrpParticipantT<Limits>::reclaim()
 // PDU decode
 // ============================================================
 
+/// What mrp::read_pdu() reads of a received MSRPDU, handed to the
+/// participant: a vector's LeaveAll as soon as its header is read, before
+/// its FirstValue and events are known to be whole, then each value.
+template <class Limits>
+struct MsrpParticipantT<Limits>::RxVisitor : mrp::PduVisitor
+{
+    MsrpParticipantT& participant;
+    TimePoint now;
+
+    void vector_header(mrp::PduVectorHeader const& header)
+    {
+        if (header.leave_all) {
+            participant.receive_leaveall(static_cast<AttributeType>(header.attribute_type), header.number_of_values, now);
+        }
+    }
+
+    void value(mrp::PduVector const& vector, mrp::PduValue const& value)
+    {
+        participant.handle_rx_event(
+            static_cast<AttributeType>(vector.header.attribute_type),
+            vector.header.attribute_length,
+            vector.first_value,
+            value.index,
+            value.event,
+            static_cast<ListenerDeclaration>(value.four_packed_event),
+            now);
+    }
+};
+
+/// One received MSRPDU. Milan v1.3 4.2.7.1.2: what precedes an invalid field
+/// has been processed; what follows it in the same AttributeList is
+/// discarded, and so is every later Message (mrp::read_pdu).
 template <class Limits>
 void MsrpParticipantT<Limits>::receive_pdu(std::span<uint8_t const> pdu, TimePoint now)
 {
-    if (pdu.empty() || pdu[0] != PROTOCOL_VERSION) {  // another version is not ours
+    rx_leaveall_seen_ = false;
+    RxVisitor visitor{{}, *this, now};
+    mrp::PduRead const read = mrp::read_pdu(pdu, PDU_FORMAT, visitor);
+    if (read == mrp::PduRead::NotOurs) {  // another version is not ours
         return;
     }
-    rx_leaveall_seen_ = false;
-    if (pdu.size() < 3 || !decode_messages(pdu, now)) {  // the version and an EndMark at least
-        ++malformed_pdu_count_;
-    }
+    malformed_pdu_count_ += mrp::is_malformed(read) ? 1 : 0;
     finish_receive(now);
-}
-
-/// The Messages of one MSRPDU in order, up to the PDU's EndMark. Milan v1.3
-/// 4.2.7.1.2: what precedes an invalid field has been processed; what follows
-/// it in the same AttributeList is discarded, and so is every later Message.
-template <class Limits>
-auto MsrpParticipantT<Limits>::decode_messages(std::span<uint8_t const> pdu, TimePoint now) -> bool
-{
-    size_t pos = 1;
-    bool valid = true;
-    while (valid && pos + 2 <= pdu.size() && mrp::read_doublet_at(pdu, pos) != mrp::END_MARK) {
-        valid = decode_message(pdu, pos, now);
-    }
-    return valid;
-}
-
-/// The header of the Message at @p pos, or nullopt when the header or the
-/// AttributeListLength it gives (IEEE 802.1Q 10.8.2.3: the vectors and their
-/// EndMark) runs past the PDU.
-template <class Limits>
-auto MsrpParticipantT<Limits>::parse_message_header(std::span<uint8_t const> pdu, size_t const pos) -> std::optional<RxMessage>
-{
-    if (pos + AttributeListHeader::LENGTH + 2 > pdu.size()) {
-        return std::nullopt;
-    }
-    AttributeListHeader hdr;
-    (void)load_unchecked(pdu.subspan(pos), &hdr);
-    size_t const list_begin = pos + AttributeListHeader::LENGTH + 2;
-    RxMessage const message{
-        .type = static_cast<AttributeType>(hdr.attribute_type.get()),
-        .attr_length = hdr.attribute_length.get(),
-        .list_begin = list_begin,
-        .list_end = list_begin + mrp::read_doublet_at(pdu, pos + AttributeListHeader::LENGTH)};
-    return message.list_end > pdu.size() ? std::nullopt : std::optional<RxMessage>{message};
-}
-
-/// One Message. @p pos moves to the next one by the AttributeListLength,
-/// whatever the list decoder consumed. False when the Message is invalid.
-template <class Limits>
-auto MsrpParticipantT<Limits>::decode_message(std::span<uint8_t const> pdu, size_t& pos, TimePoint now) -> bool
-{
-    auto const message = parse_message_header(pdu, pos);
-    if (!message) {
-        return false;
-    }
-    pos = message->list_end;
-    return decode_attribute_list(*message, pdu.first(message->list_end), now);
-}
-
-/// The VectorAttributes of one Message up to the list's EndMark. A type MSRP
-/// does not define is passed over whole; a known type whose AttributeLength
-/// is short of its FirstValue, a vector that overruns the list and a list
-/// that ends without its EndMark are invalid.
-template <class Limits>
-auto MsrpParticipantT<Limits>::decode_attribute_list(RxMessage const& message, std::span<uint8_t const> payload, TimePoint now)
-    -> bool
-{
-    size_t const first_value_length = detail_msrp::first_value_length(message.type);
-    if (first_value_length == 0 || message.attr_length < first_value_length) {
-        return first_value_length == 0;
-    }
-    size_t pos = message.list_begin;
-    bool valid = true;
-    while (valid && pos + 2 <= payload.size() && mrp::read_doublet_at(payload, pos) != mrp::END_MARK) {
-        valid = decode_vector_attribute(message, payload, pos, now);
-    }
-    return valid && pos + 2 <= payload.size();
-}
-
-/// One VectorAttribute at @p pos: its header, the LeaveAll it may carry, then
-/// its FirstValue and packed events. False when it overruns the list or holds
-/// an event value outside the six.
-template <class Limits>
-auto MsrpParticipantT<Limits>::decode_vector_attribute(
-    RxMessage const& message, std::span<uint8_t const> payload, size_t& pos, TimePoint now) -> bool
-{
-    VectorAttributeHeader vec_hdr;
-    (void)load_unchecked(payload.subspan(pos), &vec_hdr);
-    pos += VectorAttributeHeader::LENGTH;
-    uint16_t const num_values = vec_hdr.get_number_of_values();
-    if (vec_hdr.get_leave_all()) {
-        receive_leaveall(message.type, num_values, now);
-    }
-    return decode_vector_values(message, num_values, payload, pos, now);
 }
 
 /// A LeaveAll in a vector's header applies to every attribute of the
@@ -1469,45 +1395,6 @@ void MsrpParticipantT<Limits>::receive_leaveall(AttributeType const type, uint16
     });
     // Also ack the LeaveAll into our LeaveAll FSM to restart its timer.
     port_.dispatch_leaveall(mrp::leaveall_sm::Def::Event::RLeaveAll, now);
-}
-
-/// The FirstValue, ThreePackedEvents and (for a Listener) FourPackedEvents of
-/// one vector of @p num_values values; @p pos moves past them.
-template <class Limits>
-auto MsrpParticipantT<Limits>::decode_vector_values(
-    RxMessage const& message, uint16_t const num_values, std::span<uint8_t const> payload, size_t& pos, TimePoint now) -> bool
-{
-    size_t const event_octets = mrp::threepacked_octet_count(num_values);
-    size_t const decl_octets = (message.type == AttributeType::Listener) ? mrp::fourpacked_octet_count(num_values) : 0;
-    if (pos + message.attr_length + event_octets + decl_octets > payload.size()) {
-        return false;
-    }
-    RxVector const vector{
-        .first_value = payload.subspan(pos, message.attr_length),
-        .events = payload.subspan(pos + message.attr_length, event_octets),
-        .declarations = payload.subspan(pos + message.attr_length + event_octets, decl_octets)};
-    pos += message.attr_length + event_octets + decl_octets;
-    return deliver_vector_values(message, num_values, vector, now);
-}
-
-/// Each value of one vector to the machines, in order. An AttributeEvent
-/// outside the six the standard defines is an invalid field: the values
-/// before it have been delivered, and nothing after it is.
-template <class Limits>
-auto MsrpParticipantT<Limits>::deliver_vector_values(
-    RxMessage const& message, uint16_t const num_values, RxVector const& vector, TimePoint now) -> bool
-{
-    for (uint16_t i = 0; i < num_values; ++i) {
-        AttributeEvent const event = mrp::nth_of_three(mrp::unpack3_events(vector.events[i / 3]), i);
-        if (detail_msrp::rx_events_for(event).applicant == applicant_sm::Def::Event::Count) {
-            return false;
-        }
-        uint8_t const decl =
-            vector.declarations.empty() ? uint8_t{0} : mrp::nth_of_four(mrp::unpack4_declarations(vector.declarations[i / 4]), i);
-        handle_rx_event(
-            message.type, message.attr_length, vector.first_value, i, event, static_cast<ListenerDeclaration>(decl), now);
-    }
-    return true;
 }
 
 template <class Limits>
@@ -1627,7 +1514,7 @@ void MsrpParticipantT<Limits>::handle_listener_rx(
     if (attr_length < ListenerFirstValue::LENGTH) {
         return;
     }
-    auto const fv = detail_msrp::listener_first_value_at(first_value_bytes, value_index);
+    auto const fv = nth_value<ListenerFirstValue>(first_value_bytes, value_index);
     auto* rec_ptr = find_or_create_listener(fv.stream_id);
     if (rec_ptr == nullptr) {
         return;  // peer attribute, table full — silently drop
