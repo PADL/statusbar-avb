@@ -126,12 +126,15 @@ void a_notify_lv_and_start_lvtimer(Context& ctx, TimePoint time) noexcept;
 // Transition table — IEEE 802.1Q-2014 Clause 10.7.8 Table 10-4.
 // Reference: OpenAvnu mrpd mrp.c:932-1054.
 //
-inline constexpr auto table = []() -> TransitionTable<Def> {
-    using S = Def::State;
-    using E = Def::Event;
-    using T = Transitions<Def>;
-    TransitionTable<Def> t{};
+namespace table_rows {
 
+using S = Def::State;
+using E = Def::Event;
+using T = Transitions<Def>;
+
+/// BEGIN! and rNew!
+constexpr void add_begin_and_new(TransitionTable<Def>& t)
+{
     // BEGIN! — initialization from Start via UCT (mrp.c:940-942)
     t.at(S::Start, E::UCT) = T::action<a_init>(S::Mt);
 
@@ -143,7 +146,11 @@ inline constexpr auto table = []() -> TransitionTable<Def> {
     t.at(S::Mt, E::RNew) = T::action<a_notify_new>(S::In);
     t.at(S::In, E::RNew) = T::action<a_notify_new>(S::In);  // self-loop with notify
     t.at(S::Lv, E::RNew) = T::action<a_notify_new>(S::In);
+}
 
+/// rJoinIn! and rJoinMt!
+constexpr void add_joins(TransitionTable<Def>& t)
+{
     // -----------------------------------------------------------------
     // rJoinIn! and rJoinMt! — mrp.c:980-1001
     // NOTE asymmetric with rNew!: the In case does NOT set notify. It
@@ -155,7 +162,11 @@ inline constexpr auto table = []() -> TransitionTable<Def> {
     t.at(S::Mt, E::RJoinMt) = T::action<a_notify_join>(S::In);
     t.at(S::Lv, E::RJoinMt) = T::action<a_notify_join>(S::In);
     // In -> In silent refresh: no entry = no-op
+}
 
+/// rLv!, rLA!, txLA! and Re-declare!
+constexpr void add_leaves(TransitionTable<Def>& t)
+{
     // -----------------------------------------------------------------
     // rLv! — mrp.c:943-961
     // notify=Lv set unconditionally; state transition only for In.
@@ -172,7 +183,11 @@ inline constexpr auto table = []() -> TransitionTable<Def> {
     t.at(S::In, E::TxLeaveAll) = T::action<a_start_lvtimer>(S::Lv);
     t.at(S::In, E::Redeclare) = T::action<a_start_lvtimer>(S::Lv);
     // Lv, Mt for all three events: no entry = no-op
+}
 
+/// leavetimer! and Flush!
+constexpr void add_timer_and_flush(TransitionTable<Def>& t)
+{
     // -----------------------------------------------------------------
     // LvTimer — mrp.c:1003-1016
     // Only Lv->Mt fires notify; Mt->Mt in mrp.c is an explicit self-loop
@@ -188,6 +203,16 @@ inline constexpr auto table = []() -> TransitionTable<Def> {
     t.at(S::In, E::Flush) = T::action<a_notify_lv>(S::Mt);
     t.at(S::Lv, E::Flush) = T::action<a_notify_lv>(S::Mt);
     t.at(S::Mt, E::Flush) = T::action<a_notify_lv>(S::Mt);  // self-loop with notify
+}
+
+}  // namespace table_rows
+
+inline constexpr auto table = []() -> TransitionTable<Def> {
+    TransitionTable<Def> t{};
+    table_rows::add_begin_and_new(t);
+    table_rows::add_joins(t);
+    table_rows::add_leaves(t);
+    table_rows::add_timer_and_flush(t);
 
     // -----------------------------------------------------------------
     // rIn! and rMt! — mrp.c:1031-1038 — intentionally ignored per
