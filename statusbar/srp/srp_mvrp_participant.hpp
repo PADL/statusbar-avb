@@ -26,13 +26,13 @@
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/srp/srp_mrp_attribute.hpp"
 #include "statusbar/srp/srp_mrp_participant.hpp"
+#include "statusbar/srp/srp_mrp_pdu_writer.hpp"
 #include "statusbar/srp/srp_mrp_timers.hpp"
 #include "statusbar/srp/srp_mvrp.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/tsn/tsn_error.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -92,7 +92,6 @@ struct Observer
 namespace detail_mvrp {
 
 using mrp::AttributeEvent;
-using mrp::VectorAttributeHeader;
 
 namespace applicant_sm = mrp::applicant_sm;
 namespace registrar_sm = mrp::registrar_sm;
@@ -142,28 +141,12 @@ constexpr auto rx_events_for(AttributeEvent event) noexcept -> RxEvents
     }
 }
 
-[[nodiscard]] inline auto append_u8(MutableBuffer& buf, uint8_t value) noexcept -> bool
-{
-    std::array<uint8_t, 1> const src{value};
-    return static_cast<bool>(buf.append(std::span<uint8_t const>(src)));
-}
-
-[[nodiscard]] inline auto append_be16(MutableBuffer& buf, uint16_t value) noexcept -> bool
-{
-    std::array<uint8_t, 2> const src{
-        static_cast<uint8_t>(value >> 8),
-        static_cast<uint8_t>(value & 0xFFU),
-    };
-    return static_cast<bool>(buf.append(std::span<uint8_t const>(src)));
-}
-
 }  // namespace detail_mvrp
 
 using mrp::AttributeRecord;
 using mrp::Operation;
 using mrp::PortState;
 using sm::TimePoint;
-using statusbar::MutableBuffer;
 using statusbar::MutableBufferWithStorage;
 
 namespace applicant_sm = mrp::applicant_sm;
@@ -601,12 +584,11 @@ class MvrpParticipantT
         for (auto& rec : vlans_) {
             mrp::dispatch_applicant_tx(rec, now);
         }
-        pdu_buffer_.rewind();
-        if (!append_pdu_header()) {
-            return;
+        auto const pdu =
+            mrp::write_pdu(pdu_buffer_, PDU_FORMAT, [&](mrp::PduWriter& messages) { write_vlan_message(messages, leave_all); });
+        if (!pdu.empty() && send_pdu_) {
+            (void)send_pdu_(pdu);
         }
-        append_vectors(leave_all);
-        finish_and_send_pdu();
     }
 
     /// Whether a transmit opportunity has a message to carry: an Applicant
@@ -630,77 +612,44 @@ class MvrpParticipantT
             vlans_, [](auto const& rec) { return applicant_sm::Def::wants_transmit(rec.applicant_sm.current_state()); });
     }
 
-    /// ProtocolVersion, AttributeType, AttributeLength.
-    [[nodiscard]] auto append_pdu_header() -> bool
+    /// The one Message of an MVRPDU, the VlanIdentifier vectors.
+    void write_vlan_message(mrp::PduWriter& pdu, bool const leave_all)
     {
-        return detail_mvrp::append_u8(pdu_buffer_, PROTOCOL_VERSION) &&
-            detail_mvrp::append_u8(pdu_buffer_, static_cast<uint8_t>(AttributeType::VlanIdentifier)) &&
-            detail_mvrp::append_u8(pdu_buffer_, static_cast<uint8_t>(AttributeLength::VlanIdentifier));
+        // What became of the Message asks nothing more: with no vector in it there is no PDU to send.
+        (void)pdu.message(static_cast<uint8_t>(AttributeType::VlanIdentifier), [&](mrp::PduMessageWriter& message) {
+            return write_vectors(message, leave_all);
+        });
     }
 
     /// The VectorAttributes: one of one value per attribute with a transmit
     /// pending, the first carrying the LeaveAllEvent when @p leave_all; a
     /// LeaveAll with nothing to declare as a vector of no values whose
-    /// FirstValue (VID 0) declares nothing.
-    void append_vectors(bool const leave_all)
+    /// FirstValue (VID 0) declares nothing. A vector that does not fit ends
+    /// the list: the ones before it go out, and its record and those after
+    /// it keep their transmit (IEEE 802.1Q 10.8.3.1 b).
+    [[nodiscard]] auto write_vectors(mrp::PduMessageWriter& message, bool const leave_all) -> Status
     {
-        bool leave_all_pending = leave_all;
         for (auto& rec : vlans_) {
-            if (!rec.applicant_ctx.tx_pending) {
-                continue;
-            }
-            if (!append_vlan_vector(rec, leave_all_pending)) {
+            bool const carries_leave_all = leave_all && message.vector_count() == 0;
+            if (rec.applicant_ctx.tx_pending && !write_vlan_vector(message, rec, carries_leave_all)) {
                 break;
             }
-            leave_all_pending = false;
         }
-        if (leave_all_pending) {
-            (void)(append_vector_header(true, 0) && append_first_value(VlanIdentifierFirstValue{}));
-        }
+        return leave_all && message.vector_count() == 0 ? message.leave_all() : success();
     }
 
     /// One VectorAttribute of one value for @p rec; the record's transmit is
     /// consumed once the whole vector is in the buffer.
-    [[nodiscard]] auto append_vlan_vector(AttributeRecord<VlanIdentifierFirstValue>& rec, bool const leave_all) -> bool
+    [[nodiscard]] auto write_vlan_vector(
+        mrp::PduMessageWriter& message, AttributeRecord<VlanIdentifierFirstValue>& rec, bool const leave_all) -> Status
     {
-        if (!append_vector_header(leave_all, 1) || !append_first_value(rec.first_value) || !append_event(rec)) {
-            return false;
+        auto const event = detail_mvrp::translate_sndmsg(rec.applicant_ctx.send_msg, rec.registrar_is_in());
+        auto const wrote =
+            message.vector(leave_all, 1, mrp::first_value_octets(rec.first_value), [event](size_t) { return event; });
+        if (wrote) {
+            rec.applicant_ctx.clear_outputs();
         }
-        rec.applicant_ctx.tx_pending = false;
-        rec.applicant_ctx.send_msg = applicant_sm::SendMessage::None;
-        rec.applicant_ctx.encode = applicant_sm::Encoding::None;
-        return true;
-    }
-
-    [[nodiscard]] auto append_vector_header(bool const leave_all, uint16_t const number_of_values) -> bool
-    {
-        mrp::VectorAttributeHeader vh{};
-        vh.set(leave_all, number_of_values);
-        return detail_mvrp::append_be16(pdu_buffer_, vh.vector_header.get());
-    }
-
-    [[nodiscard]] auto append_first_value(VlanIdentifierFirstValue const& fv) -> bool
-    {
-        std::array<uint8_t, 2> fv_buf{};
-        (void)store_unchecked(std::span<uint8_t>(fv_buf), fv);
-        return static_cast<bool>(pdu_buffer_.append(std::span<uint8_t const>(fv_buf)));
-    }
-
-    /// The one ThreePacked octet of a one-value vector: the record's event, then two Mt.
-    [[nodiscard]] auto append_event(AttributeRecord<VlanIdentifierFirstValue> const& rec) -> bool
-    {
-        auto const wire_event = detail_mvrp::translate_sndmsg(rec.applicant_ctx.send_msg, rec.registrar_is_in());
-        return detail_mvrp::append_u8(pdu_buffer_, mrp::pack3_events(wire_event, mrp::AttributeEvent::Mt, mrp::AttributeEvent::Mt));
-    }
-
-    /// The two EndMarks, then the PDU to whoever sends.
-    void finish_and_send_pdu()
-    {
-        (void)detail_mvrp::append_be16(pdu_buffer_, mrp::END_MARK);
-        (void)detail_mvrp::append_be16(pdu_buffer_, mrp::END_MARK);
-        if (send_pdu_) {
-            (void)send_pdu_(pdu_buffer_.get_span());
-        }
+        return wrote;
     }
 
     /// The record of @p vid, made when there is none and the table holds
