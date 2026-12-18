@@ -22,6 +22,7 @@ statusbar_add_module(
   statusbar::status
   statusbar::tsn
   TESTS
+  srp_mrp_api_drive_test.cpp
   srp_mrp_applicant_sm_test.cpp
   srp_mrp_registrar_sm_test.cpp
   srp_mrp_test.cpp
@@ -47,3 +48,5 @@ set_property(GLOBAL APPEND PROPERTY STATUSBAR_INSTALL_TARGETS srp_sm_tool)
 # Fuzz harnesses (built only when -DENABLE_FUZZING=ON; defaults ON for Clang).
 add_avb_fuzzer(${CMAKE_CURRENT_LIST_DIR}/srp_msrp_fuzzer.cpp)
 add_avb_fuzzer(${CMAKE_CURRENT_LIST_DIR}/srp_mvrp_fuzzer.cpp)
+add_avb_fuzzer(${CMAKE_CURRENT_LIST_DIR}/srp_msrp_api_fuzzer.cpp)
+add_avb_fuzzer(${CMAKE_CURRENT_LIST_DIR}/srp_mvrp_api_fuzzer.cpp)
