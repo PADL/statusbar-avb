@@ -1333,7 +1333,7 @@ void MsrpParticipantT<Limits>::receive_pdu(std::span<uint8_t const> pdu, TimePoi
     rx_leaveall_seen_ = false;
     RxVisitor visitor{{}, *this, now};
     mrp::PduRead const read = mrp::read_pdu(pdu, PDU_FORMAT, visitor);
-    if (read == mrp::PduRead::NotOurs) {  // another version is not ours
+    if (read == mrp::PduRead::Empty) {
         return;
     }
     malformed_pdu_count_ += mrp::is_malformed(read) ? 1 : 0;

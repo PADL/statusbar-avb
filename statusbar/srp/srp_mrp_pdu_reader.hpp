@@ -12,6 +12,13 @@
 /// An invalid field ends the read (Milan v1.3 4.2.7.1.2): what came before it
 /// has been handed to the visitor, nothing after it is, in that AttributeList
 /// or in any later Message.
+///
+/// A PDU of a higher ProtocolVersion than ours is read as one of ours (IEEE
+/// 802.1Q-2022 10.8.3.5 b), and none is lower than 0. A station of IEEE
+/// 802.1Q-2022 sends its MSRPDUs with ProtocolVersion 1 to every neighbour
+/// (35.2.2.3), the four attribute types of version 0 encoded as they always
+/// were; its Messages of the types version 1 adds are passed over by their
+/// AttributeListLength (10.8.3.5 c 1).
 
 #include "statusbar/srp/srp_mrp.hpp"
 
@@ -58,7 +65,7 @@ enum class PduRead : uint8_t
     Ended,      ///< at the PDU's EndMark
     RanOut,     ///< at the end of the PDU, which has no EndMark of its own
     Malformed,  ///< at an invalid field (or too short to hold an EndMark)
-    NotOurs,    ///< empty, or of another ProtocolVersion: nothing was read
+    Empty,      ///< no octets at all: nothing was read
 };
 
 /// Whether a PDU read as @p read counts as malformed.
@@ -164,8 +171,8 @@ class Reader
     /// The Messages in order, up to the PDU's EndMark or its end.
     [[nodiscard]] constexpr auto read() -> PduRead
     {
-        if (pdu_.empty() || pdu_[0] != PROTOCOL_VERSION) {
-            return PduRead::NotOurs;
+        if (pdu_.empty()) {
+            return PduRead::Empty;
         }
         if (pdu_.size() < 3) {  // the version and an EndMark at least
             return PduRead::Malformed;

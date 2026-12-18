@@ -329,14 +329,14 @@ class MvrpParticipantT
     {
         RxVisitor visitor{{}, *this, now};
         mrp::PduRead const read = mrp::read_pdu(pdu, PDU_FORMAT, visitor);
-        if (read == mrp::PduRead::NotOurs) {
+        if (read == mrp::PduRead::Empty) {
             return;
         }
         malformed_pdu_count_ += mrp::is_malformed(read) ? 1 : 0;
         port_.timers().start_join(now);
     }
 
-    /// Count of received MVRPDUs of our ProtocolVersion with an invalid field
+    /// Count of received MVRPDUs, of any ProtocolVersion, with an invalid field
     /// (IEEE 802.1Q-2022 10.8): too short to hold an EndMark, a Message or
     /// VectorAttribute that runs past its list or the PDU, or an AttributeEvent
     /// outside the six. What came before the field was processed and the rest

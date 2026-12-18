@@ -876,8 +876,7 @@ TEST(msrp_participant, follow_talker_capacity)
 
 // An MSRPDU with an invalid field is counted (IEEE 802.1Q-2022 10.8): one
 // whose AttributeList runs past its end, and one too short for an EndMark.
-// One read whole is not, nor one of another ProtocolVersion, which is not
-// ours to read.
+// One read whole is not, whatever its ProtocolVersion.
 TEST(msrp_participant, a_pdu_with_an_invalid_field_is_counted_as_malformed)
 {
     MsrpParticipant p{test_msrp_config(), 0x4444};
@@ -1369,14 +1368,19 @@ TEST(msrp_participant_decode, missing_endmark_within_attr_list)
     expect_pdu_ignored(p, pdu, clock);
 }
 
-TEST(msrp_participant_decode, wrong_protocol_version_skipped)
+// IEEE 802.1Q-2022 10.8.3.5 b: an MSRPDU of a higher ProtocolVersion is read
+// as one of ours. A bridge of that standard sends version 1 to every
+// neighbour (35.2.2.3), and its Domain has to be registered all the same.
+TEST(msrp_participant_decode, a_higher_protocol_version_is_read_as_ours)
 {
-    // Version 1 (only 0 is valid); decoder must not parse anything.
     MsrpParticipant p{test_msrp_config(), 0xa008};
     TestClock clock{};
     p.start(clock.now);
-    std::array<uint8_t, 5> pdu{0x01, 0x04, 0x04, 0x00, 0x09};
-    expect_pdu_ignored(p, pdu, clock);
+    // Version 1; a Domain message (SR class A, priority 3, VID 2, JoinIn); the PDU's EndMark.
+    std::vector<uint8_t> const pdu{0x01, 0x04, 0x04, 0x00, 0x09, 0x00, 0x01, 0x06, 0x03, 0x00, 0x02, 36, 0x00, 0x00, 0x00, 0x00};
+    p.receive_pdu(pdu, clock.now);
+    EXPECT_EQ(p.domain_count(), 1U);
+    EXPECT_EQ(p.malformed_pdu_count(), 0U);
 }
 
 TEST(msrp_participant_decode, unknown_attr_type_skipped)

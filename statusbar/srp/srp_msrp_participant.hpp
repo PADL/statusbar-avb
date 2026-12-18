@@ -527,7 +527,7 @@ class MsrpParticipantT
     /// peer's); a non-zero count means another station is declaring our StreamID.
     [[nodiscard]] auto foreign_declaration_conflict_count() const noexcept -> size_t { return foreign_declaration_conflict_count_; }
 
-    /// Count of received MSRPDUs of our ProtocolVersion with an invalid field
+    /// Count of received MSRPDUs, of any ProtocolVersion, with an invalid field
     /// (IEEE 802.1Q-2022 10.8): too short to hold an EndMark, a Message or
     /// VectorAttribute that runs past its list or the PDU, or an AttributeEvent
     /// outside the six. What came before the field was processed and the rest

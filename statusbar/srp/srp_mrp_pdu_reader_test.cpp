@@ -164,11 +164,31 @@ TEST(mrp_pdu_reader, a_vector_past_its_list_is_malformed_after_its_header)
     EXPECT_TRUE(r.seen.vectors.empty());
 }
 
-TEST(mrp_pdu_reader, another_version_or_nothing_is_not_ours_and_too_short_is_malformed)
+// IEEE 802.1Q-2022 10.8.3.5 b: a PDU of a higher ProtocolVersion is read as
+// one of ours. A station of that standard sends MSRP with version 1
+// (35.2.2.3): its Domain is read, and its Talker Enhanced Message, type 5,
+// which version 0 does not define, is passed over by its AttributeListLength
+// (10.8.3.5 c 1).
+TEST(mrp_pdu_reader, a_pdu_of_a_higher_protocol_version_is_read_as_ours)
 {
     Recorder r{};
-    EXPECT_EQ(read({}, msrp::PDU_FORMAT, r), PduRead::NotOurs);
-    EXPECT_EQ(read({0x01, 0x00, 0x00}, msrp::PDU_FORMAT, r), PduRead::NotOurs);
+    std::vector<uint8_t> const talker_enhanced{5, 40, 0x00, 0x05, 0x00, 0x01, 0xaa, 0xbb, 0xcc};
+    auto pdu = pdu_of({talker_enhanced, domain_message(), listener_message()});
+    pdu[0] = 0x01;
+    EXPECT_EQ(read(pdu, msrp::PDU_FORMAT, r), PduRead::Ended);
+    EXPECT_TRUE(r.seen.messages == (std::vector<uint8_t>{5, DOMAIN, LISTENER}));
+    EXPECT_EQ(r.seen.values.size(), 3U);
+    Recorder s{};
+    pdu[0] = 0xff;
+    EXPECT_EQ(read(pdu, msrp::PDU_FORMAT, s), PduRead::Ended);
+    EXPECT_EQ(s.seen.values.size(), 3U);
+}
+
+TEST(mrp_pdu_reader, nothing_is_empty_and_too_short_is_malformed)
+{
+    Recorder r{};
+    EXPECT_EQ(read({}, msrp::PDU_FORMAT, r), PduRead::Empty);
+    EXPECT_EQ(read({0x01}, msrp::PDU_FORMAT, r), PduRead::Malformed);
     EXPECT_EQ(read({0x00, 0x00}, msrp::PDU_FORMAT, r), PduRead::Malformed);
     EXPECT_EQ(read({0x00, 0x00, 0x00}, mvrp::PDU_FORMAT, r), PduRead::Ended);
     EXPECT_TRUE(mrp::is_malformed(PduRead::Malformed));
