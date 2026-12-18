@@ -114,6 +114,16 @@ struct PduValue
     uint8_t four_packed_event{0};  ///< 0 for a type without FourPackedEvents
 };
 
+/// The value at @p index of @p vector, which the caller keeps below the
+/// vector's NumberOfValues. Its event is as sent: it may be none of the six.
+[[nodiscard]] constexpr auto value_at(PduVector const& vector, uint16_t const index) noexcept -> PduValue
+{
+    AttributeEvent const event = nth_of_three(unpack3_events(vector.three_packed[index / 3]), index);
+    uint8_t const four =
+        vector.four_packed.empty() ? uint8_t{0} : nth_of_four(unpack4_declarations(vector.four_packed[index / 4]), index);
+    return PduValue{.index = index, .event = event, .four_packed_event = four};
+}
+
 /// A visitor that does nothing. A visitor derives from it and hides the
 /// calls it wants:
 /// - message(): each Message header, before its list is read;
@@ -153,15 +163,6 @@ struct MessageAt
 [[nodiscard]] constexpr auto is_attribute_event(AttributeEvent const event) noexcept -> bool
 {
     return static_cast<uint8_t>(event) <= static_cast<uint8_t>(AttributeEvent::Lv);
-}
-
-/// The value at @p index of @p vector, whose event has still to be checked.
-[[nodiscard]] constexpr auto value_at(PduVector const& vector, uint16_t const index) noexcept -> PduValue
-{
-    AttributeEvent const event = nth_of_three(unpack3_events(vector.three_packed[index / 3]), index);
-    uint8_t const four =
-        vector.four_packed.empty() ? uint8_t{0} : nth_of_four(unpack4_declarations(vector.four_packed[index / 4]), index);
-    return PduValue{.index = index, .event = event, .four_packed_event = four};
 }
 
 /// The walk of one PDU.

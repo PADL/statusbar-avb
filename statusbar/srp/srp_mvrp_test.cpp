@@ -955,10 +955,10 @@ TEST(mvrp_participant, tick_noop_before_deadline)
 }
 
 //
-// Pretty-print helpers (tsn_mvrp_format.hpp, tsn_mrp_format.hpp).
+// Pretty-print helpers (srp_mvrp_format.hpp, srp_mrp_format.hpp).
 // Capture a real PDU emitted by a declaring participant, then feed it
-// through the format helpers and verify non-empty output. Exercises
-// format_mvrp, format_mvrp_vector, and format_mrp_events.
+// through the format helpers and verify non-empty output. The text itself
+// is checked in srp_mrp_format_test.cpp.
 //
 
 TEST(mvrp_print, format_mvrp_of_declare_pdu)

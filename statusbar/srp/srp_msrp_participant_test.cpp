@@ -1198,10 +1198,9 @@ TEST(msrp_participant, leaveall_emits_pdu)
 }
 
 //
-// Pretty-print helpers (tsn_msrp_format.hpp, tsn_mrp_format.hpp).
+// Pretty-print helpers (srp_msrp_format.hpp, srp_mrp_format.hpp).
 // Capture a real MSRPDU, feed it through format_msrp, and verify
-// non-empty output. Exercises format_msrp, format_msrp_vector,
-// format_first_value, format_stream_id, and format_mrp_events.
+// non-empty output. The text itself is checked in srp_mrp_format_test.cpp.
 //
 
 TEST(msrp_print, format_msrp_of_declare_talker_advertise_pdu)

@@ -7,6 +7,7 @@
 #include "statusbar/ieee/ieee_ethernet_format.hpp"
 #include "statusbar/srp/srp_mrp.hpp"
 #include "statusbar/srp/srp_mrp_format.hpp"
+#include "statusbar/srp/srp_mrp_pdu_reader.hpp"
 #include "statusbar/srp/srp_msrp.hpp"
 #include "statusbar/tsn/tsn_stream_id.hpp"
 
@@ -16,6 +17,7 @@
 #include <iterator>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace statusbar::srp::msrp::detail {
 
@@ -114,125 +116,34 @@ auto format_first_value(OutputIt out, AttributeType attr_type, std::span<uint8_t
     return out;
 }
 
-/// Parse and format one MSRP VectorAttribute, advancing pos
-/// @return output iterator after formatting, or nullopt if truncated
-template <typename OutputIt>
-auto format_msrp_vector(OutputIt out, std::span<uint8_t const> payload, size_t& pos, AttributeType attr_type, uint8_t attr_length)
-    -> std::optional<OutputIt>
+/// What MSRP tells the MRPDU formatter (srp_mrp_format.hpp).
+struct MsrpText
 {
-    using namespace mrp;
+    static constexpr std::string_view name{"MSRP"};
 
-    if (pos + VectorAttributeHeader::LENGTH > payload.size()) {
-        return std::nullopt;
+    [[nodiscard]] static auto type_name(uint8_t const attribute_type) noexcept -> std::string_view
+    {
+        return attribute_type_name(static_cast<AttributeType>(attribute_type));
     }
 
-    VectorAttributeHeader vec_hdr;
-    (void)load_unchecked(payload.subspan(pos), &vec_hdr);
-    pos += VectorAttributeHeader::LENGTH;
-
-    bool const leave_all = vec_hdr.get_leave_all();
-    uint16_t const num_values = vec_hdr.get_number_of_values();
-
-    out = std::format_to(out, "    Vector: leave_all={} num_values={}\n", leave_all, num_values);
-
-    if (pos + attr_length > payload.size()) {
-        return std::format_to(out, "    MSRP truncated at FirstValue\n");
+    [[nodiscard]] static auto four_packed_name(uint8_t const four_packed_event) noexcept -> std::string_view
+    {
+        return listener_declaration_name(static_cast<ListenerDeclaration>(four_packed_event));
     }
 
-    out = format_first_value(out, attr_type, payload.subspan(pos), attr_length);
-    pos += attr_length;
-
-    size_t const num_event_octets = threepacked_octet_count(num_values);
-    bool const has_declarations = (attr_type == AttributeType::Listener);
-    size_t const num_decl_octets = has_declarations ? fourpacked_octet_count(num_values) : 0;
-    size_t const total_event_bytes = num_event_octets + num_decl_octets;
-
-    if (pos + total_event_bytes > payload.size()) {
-        return std::format_to(out, "    MSRP truncated at events\n");
+    template <typename OutputIt>
+    static auto format_first_value(OutputIt out, mrp::PduVector const& vector) -> OutputIt
+    {
+        return msrp::format_first_value(
+            out, static_cast<AttributeType>(vector.header.attribute_type), vector.first_value, vector.header.attribute_length);
     }
-
-    if (num_values > 0) {
-        out = format_mrp_events(out, num_values, payload.subspan(pos, total_event_bytes), has_declarations);
-    }
-    pos += total_event_bytes;
-
-    return out;
-}
+};
 
 /// Format an MSRP payload to an output iterator
 template <typename OutputIt>
 auto format_msrp(OutputIt out, std::span<uint8_t const> payload) -> OutputIt
 {
-    using namespace mrp;
-
-    if (payload.empty()) {
-        return std::format_to(out, "  MSRP payload empty\n");
-    }
-
-    // Protocol version (1 byte)
-    uint8_t const version = payload[0];
-    out = std::format_to(out, "  MSRP version={}\n", version);
-
-    size_t pos = 1;
-
-    // Parse messages until we hit the final EndMark
-    while (pos + 2 <= payload.size()) {
-        // Check for EndMark (end of all messages)
-        uint16_t const end_check = mrp::read_doublet_at(payload, pos);
-        if (end_check == END_MARK) {
-            out = std::format_to(out, "  [EndMark]\n");
-            break;
-        }
-
-        // AttributeListHeader (2 bytes)
-        if (pos + AttributeListHeader::LENGTH > payload.size()) {
-            return std::format_to(out, "  MSRP truncated at AttributeListHeader\n");
-        }
-
-        if (pos + AttributeListHeader::LENGTH + 2 > payload.size()) {
-            return std::format_to(out, "  MSRP truncated at AttributeListHeader\n");
-        }
-
-        AttributeListHeader attr_list_hdr;
-        (void)load_unchecked(payload.subspan(pos), &attr_list_hdr);
-        pos += AttributeListHeader::LENGTH;
-
-        // AttributeListLength (IEEE 802.1Q-2014 Clause 10.8.2.3): octet length of
-        // the AttributeList (vectors + trailing EndMark) that follows. It sits
-        // between AttributeLength and the first VectorHeader; skipping it shifts
-        // every subsequent field by two bytes and turns the whole decode to
-        // garbage. Consume it and use it to bound this message's vector walk.
-        uint16_t const attr_list_length = mrp::read_doublet_at(payload, pos);
-        pos += 2;
-        size_t const attr_list_end = std::min(pos + attr_list_length, payload.size());
-
-        auto const attr_type = static_cast<AttributeType>(attr_list_hdr.attribute_type.get());
-        uint8_t const attr_length = attr_list_hdr.attribute_length.get();
-
-        out = std::format_to(
-            out, "  Message: type={} ({}) length={}\n", attribute_type_name(attr_type), static_cast<int>(attr_type), attr_length);
-
-        // Parse VectorAttributes until EndMark (bounded by AttributeListLength)
-        while (pos + 2 <= attr_list_end) {
-            uint16_t const vec_end_check = mrp::read_doublet_at(payload, pos);
-            if (vec_end_check == END_MARK) {
-                pos += 2;
-                break;
-            }
-
-            auto result = format_msrp_vector(out, payload, pos, attr_type, attr_length);
-            if (!result) {
-                return std::format_to(out, "    MSRP truncated at VectorAttributeHeader\n");
-            }
-            out = *result;
-        }
-
-        // Realign to the message boundary the sender declared, so an under- or
-        // over-reading vector decode can't desync the outer message walk.
-        pos = attr_list_end;
-    }
-
-    return out;
+    return mrp::format_mrpdu<MsrpText>(out, payload, PDU_FORMAT);
 }
 
 }  // namespace statusbar::srp::msrp
