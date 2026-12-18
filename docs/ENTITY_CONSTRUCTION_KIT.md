@@ -898,7 +898,10 @@ entity's whatever its model and stay where they are: `entity-name`, the
 bridges last had registered for the entity's stream IDs.
 
 An entity that gives no `[entity] model_id` has the one derived from its
-model, which changes when the model does. A build that edits a model
+model, which changes when the model does. The ENTITY descriptor's
+firmware_version is not part of it: a packaged model carries its
+package's version there, and a release that leaves a model alone leaves
+its ID alone. A build that edits a model
 therefore starts that model's saved state afresh on such an entity; what
 was saved before is in `model-<the old ID>/` and can be copied back by
 hand where it still fits. An entity with a configured model ID keeps its

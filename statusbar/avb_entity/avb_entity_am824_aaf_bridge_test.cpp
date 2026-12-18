@@ -1010,6 +1010,72 @@ TEST(entity_model_id, a_derived_id_follows_the_blob_the_version_and_the_profile)
     EXPECT_EQ(derived_entity_model_id(blob, "2021", true), derived_entity_model_id(blob, "2021", true));
 }
 
+namespace {
+
+/// @p blob with @p text, zero filled, as its ENTITY descriptor's firmware_version: what a package
+/// of the release @p text names ships.
+auto with_firmware_version(std::vector<uint8_t> blob, std::string_view const text) -> std::vector<uint8_t>
+{
+    auto const field = firmware_version_in(blob);
+    auto const at = blob.begin() + (field.data() - blob.data());
+    std::fill_n(at, field.size(), uint8_t{0});
+    std::ranges::copy(text, at);
+    return blob;
+}
+
+/// @p blob with the octet at @p offset from the start of its firmware_version changed.
+auto changed_beside_the_version(std::vector<uint8_t> blob, std::ptrdiff_t const offset) -> std::vector<uint8_t>
+{
+    auto const field = firmware_version_in(blob);
+    blob[static_cast<size_t>((field.data() - blob.data()) + offset)] ^= 0x01U;
+    return blob;
+}
+
+}  // namespace
+
+// A packaged blob carries its package's version in the ENTITY descriptor's firmware_version, so an ID
+// that hashed it gave every model another ID in every release, and the state saved for the model was
+// set aside at each update. The ID is of the model: entity_audio_aaf.bin, served as Milan, has one.
+TEST(entity_model_id, a_derived_id_does_not_follow_the_firmware_version)
+{
+    auto const blob = config_with("entity_audio_aaf.bin").descriptor_storage_blob;
+    EXPECT_EQ(firmware_version_in(blob).size(), size_t{64});
+    auto const id = derived_entity_model_id(blob, "2021", true);
+    EXPECT_EQ(id.to_uint64(), uint64_t{0x70B3'D5ED'C231'C6BA});
+    for (std::string_view const release :
+         {"", "4.1.1", "4.1.3", "5.0.0", "a version of sixty-four octets, the whole of the field it is in!"}) {
+        EXPECT_EQ(derived_entity_model_id(with_firmware_version(blob, release), "2021", true), id);
+    }
+
+    // The octets on either side of the field are the model's.
+    EXPECT_TRUE(!(derived_entity_model_id(changed_beside_the_version(blob, -1), "2021", true) == id));
+    EXPECT_TRUE(!(derived_entity_model_id(changed_beside_the_version(blob, 64), "2021", true) == id));
+    EXPECT_TRUE(!(derived_entity_model_id(changed_beside_the_version(blob, 0), "2021", true) != id));
+    EXPECT_TRUE(!(derived_entity_model_id(changed_beside_the_version(blob, 63), "2021", true) != id));
+}
+
+// Releases 4.0.0 to 4.1.3 hashed the blob whole. The IDs they gave this model are known, so what an
+// entity saved under one is found again: the two pinned here are the IDs one node reported on 4.1.1
+// and on 4.1.3.
+TEST(entity_model_id, the_ids_earlier_releases_gave_a_model_are_known)
+{
+    auto const blob = config_with("entity_audio_aaf.bin").descriptor_storage_blob;
+    auto const earlier = earlier_derived_entity_model_ids(blob, "2021", true);
+    EXPECT_EQ(earlier.size(), size_t{6});
+    EXPECT_EQ(earlier[0].to_uint64(), uint64_t{0x70B3'D5ED'C2DA'9142});  // the blob as it is, "0.0.0-test"
+    EXPECT_EQ(earlier[1].to_uint64(), uint64_t{0x70B3'D5ED'C486'D616});  // 4.0.0
+    EXPECT_EQ(earlier[2].to_uint64(), uint64_t{0x70B3'D5ED'CDC1'CD52});  // 4.1.0
+    EXPECT_EQ(earlier[3].to_uint64(), uint64_t{0x70B3'D5ED'CAFC'CF1F});  // 4.1.1
+    EXPECT_EQ(earlier[4].to_uint64(), uint64_t{0x70B3'D5ED'C446'5487});  // 4.1.2
+    EXPECT_EQ(earlier[5].to_uint64(), uint64_t{0x70B3'D5ED'C557'F177});  // 4.1.3
+
+    // Whatever version the blob in hand carries, the releases' IDs are the same.
+    auto const of_another = earlier_derived_entity_model_ids(with_firmware_version(blob, "9.9.9"), "2021", true);
+    EXPECT_TRUE(std::equal(earlier.begin() + 1, earlier.end(), of_another.begin() + 1));
+    EXPECT_TRUE(!(of_another[0] == earlier[0]));
+    EXPECT_TRUE(!std::ranges::contains(earlier, derived_entity_model_id(blob, "2021", true)));
+}
+
 // The bridge's models each report an ID of their own when the configuration gives none, in the ENTITY
 // descriptor and so in ADP; one the configuration gives stands; and nothing a controller sets moves it.
 TEST(entity_model_id, each_model_reports_its_own_unless_the_configuration_gives_one)

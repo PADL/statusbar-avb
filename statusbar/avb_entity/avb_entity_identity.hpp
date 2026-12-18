@@ -8,6 +8,8 @@
 /// forget — a hardcoded entity_id makes two nodes running the same descriptor
 /// blob collide).
 
+#include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/buffer/span_utils.hpp"
@@ -17,7 +19,9 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -88,6 +92,46 @@ template <typename Bytes>
     return hash;
 }
 
+/// The ENTITY descriptor's firmware_version inside @p blob: empty where @p blob is no descriptor
+/// storage, or holds no whole ENTITY descriptor.
+[[nodiscard]] inline auto firmware_version_in(std::span<uint8_t const> const blob) noexcept -> std::span<uint8_t const>
+{
+    using atdecc::aem::DescriptorEntity;
+    auto const storage = atdecc::aem::DescriptorStorage::create(blob);
+    if (!storage.has_value()) {
+        return {};
+    }
+    auto const entity = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_ENTITY, 0);
+    bool const whole = entity.has_value() && entity->size() >= DescriptorEntity::LENGTH;
+    return whole ? entity->subspan(offsetof(DescriptorEntity, firmware_version), sizeof(DescriptorEntity::firmware_version))
+                 : std::span<uint8_t const>{};
+}
+
+/// 64-bit FNV-1a of @p blob read with @p firmware_version, zero filled, where its ENTITY
+/// descriptor's firmware_version is; of @p blob as it is where it has none.
+[[nodiscard]] inline auto model_hash(std::span<uint8_t const> const blob, std::string_view const firmware_version) noexcept
+    -> uint64_t
+{
+    auto const field = firmware_version_in(blob);
+    if (field.empty()) {
+        return fnv1a_64(blob);
+    }
+    std::array<uint8_t, sizeof(atdecc::aem::DescriptorEntity::firmware_version)> stand_in{};
+    std::ranges::copy_n(firmware_version.begin(), std::min(firmware_version.size(), stand_in.size()), stand_in.begin());
+    auto const before = blob.first(static_cast<size_t>(field.data() - blob.data()));
+    return fnv1a_64(blob.subspan(before.size() + field.size()), fnv1a_64(stand_in, fnv1a_64(before)));
+}
+
+/// DERIVED_MODEL_ID_PREFIX and 28 bits of @p model_hash, the ATDECC version and the profile.
+[[nodiscard]] inline auto derived_entity_model_id_of_hash(
+    uint64_t const model_hash, std::string_view const atdecc_version, bool const milan) noexcept -> ieee::Eui64
+{
+    std::string_view const profile = milan ? "milan" : "ieee";
+    uint64_t const hash = fnv1a_64(profile, fnv1a_64(atdecc_version, model_hash));
+    uint64_t const folded = (hash ^ (hash >> 28U) ^ (hash >> 56U)) & DERIVED_MODEL_ID_HASH_MASK;
+    return ieee::Eui64{}.from_uint64(DERIVED_MODEL_ID_PREFIX | folded);
+}
+
 /// An entity model ID for a model nobody gave one: DERIVED_MODEL_ID_PREFIX, then 28 bits of a hash of
 /// everything that decides the static model a controller reads: the descriptor @p blob, the
 /// @p atdecc_version its descriptors are sent in, and whether it is served under the Milan profile.
@@ -96,13 +140,34 @@ template <typename Bytes>
 /// one model), so two models must not share one and one model must keep its own: the same blob, version
 /// and profile give the same ID on every device and every start, and a change of any gives another.
 /// Nothing a controller can set (a name, a format, a sampling rate) is in the hash.
+///
+/// Nor is the ENTITY descriptor's firmware_version: a packaged blob carries its package's version
+/// there, the entity reports its own build's, and a model a new release leaves alone is the same
+/// model. The hash reads the field as empty.
 [[nodiscard]] inline auto derived_entity_model_id(
     std::span<uint8_t const> const blob, std::string_view const atdecc_version, bool const milan) noexcept -> ieee::Eui64
 {
-    std::string_view const profile = milan ? "milan" : "ieee";
-    uint64_t const hash = fnv1a_64(profile, fnv1a_64(atdecc_version, fnv1a_64(blob)));
-    uint64_t const folded = (hash ^ (hash >> 28U) ^ (hash >> 56U)) & DERIVED_MODEL_ID_HASH_MASK;
-    return ieee::Eui64{}.from_uint64(DERIVED_MODEL_ID_PREFIX | folded);
+    return derived_entity_model_id_of_hash(model_hash(blob, {}), atdecc_version, milan);
+}
+
+/// The releases whose derived IDs hashed the blob whole, firmware_version and all: every release
+/// gave every model another ID.
+inline constexpr std::array<std::string_view, 5> RELEASES_OF_WHOLE_BLOB_MODEL_IDS{"4.0.0", "4.1.0", "4.1.1", "4.1.2", "4.1.3"};
+
+/// The IDs this same model went by in those releases: one for the blob as it is (a blob that kept
+/// its firmware_version, as one not made by a package does), then one for each release's packaged
+/// blob, which differed from this one in that field alone. Saved state under one of them is this
+/// model's (EntityStateOwner::earlier_model_ids).
+[[nodiscard]] inline auto earlier_derived_entity_model_ids(
+    std::span<uint8_t const> const blob, std::string_view const atdecc_version, bool const milan) noexcept
+    -> std::array<ieee::Eui64, RELEASES_OF_WHOLE_BLOB_MODEL_IDS.size() + 1>
+{
+    std::array<ieee::Eui64, RELEASES_OF_WHOLE_BLOB_MODEL_IDS.size() + 1> ids{};
+    ids[0] = derived_entity_model_id_of_hash(fnv1a_64(blob), atdecc_version, milan);
+    for (size_t i = 0; i < RELEASES_OF_WHOLE_BLOB_MODEL_IDS.size(); ++i) {
+        ids[i + 1] = derived_entity_model_id_of_hash(model_hash(blob, RELEASES_OF_WHOLE_BLOB_MODEL_IDS[i]), atdecc_version, milan);
+    }
+    return ids;
 }
 
 /// The entity model ID @p config's entity reports: the one it gives ([entity] model_id), else the one
