@@ -128,12 +128,12 @@ TEST(mrp_pdu_writer, an_msrpdu_is_written_octet_for_octet)
         {DOMAIN, 4, 0x00, 0x09},         // AttributeType, AttributeLength, AttributeListLength
         {0x00, 0x02},                    // VectorHeader: two values
         {0x05, 0x02, 0x00, 0x02},        // FirstValue
-        {(0 * 36) + (1 * 6) + 4},        // New, JoinIn, and a place with no value
+        {(0 * 36) + (1 * 6) + 0},        // New, JoinIn, and a place with no value: 0
         {0x00, 0x00},                    // EndMark of the list
         {LISTENER, 8, 0x00, 0x0e},       // AttributeType, AttributeLength, AttributeListLength
         {0x00, 0x01},                    // VectorHeader: one value
         {1, 2, 3, 4, 5, 6, 0x00, 0x07},  // FirstValue
-        {(1 * 36) + (4 * 6) + 4},        // JoinIn, and two places with no value
+        {(1 * 36) + (0 * 6) + 0},        // JoinIn, and two places with no value: 0
         {2 << 6},                        // Ready, and three places with no value
         {0x00, 0x00},                    // EndMark of the list
         {0x00, 0x00},                    // EndMark of the PDU
@@ -153,9 +153,9 @@ TEST(mrp_pdu_writer, an_mvrpdu_has_no_attribute_list_length)
         {0x00},                    // ProtocolVersion
         {VLAN, 2},                 // AttributeType, AttributeLength
         {0x00, 0x01, 0x00, 0x02},  // one value, VID 2
-        {(1 * 36) + (4 * 6) + 4},  // JoinIn
+        {(1 * 36) + (0 * 6) + 0},  // JoinIn
         {0x20, 0x02, 0x00, 0x05},  // LeaveAll, two values, from VID 5
-        {(0 * 36) + (5 * 6) + 4},  // New, Lv
+        {(0 * 36) + (5 * 6) + 0},  // New, Lv
         {0x00, 0x00},              // EndMark of the list
         {0x00, 0x00},              // EndMark of the PDU
     });
@@ -218,7 +218,7 @@ TEST(mrp_pdu_writer, a_message_with_no_vector_leaves_the_messages_before_it)
         (void)w.message(VLAN, [](PduMessageWriter& m) { return one_vlan(m, VID_2); });
         EXPECT_TRUE(w.message(VLAN, [](PduMessageWriter&) { return success(); }) == PduMessageWrite::Empty);
     });
-    EXPECT_TRUE(pdu == (std::vector<uint8_t>{0x00, VLAN, 2, 0x00, 0x01, 0x00, 0x02, 64, 0x00, 0x00, 0x00, 0x00}));
+    EXPECT_TRUE(pdu == (std::vector<uint8_t>{0x00, VLAN, 2, 0x00, 0x01, 0x00, 0x02, 36, 0x00, 0x00, 0x00, 0x00}));
 }
 
 // One VLAN vector of one value makes a PDU of 12 octets: the version, the
@@ -252,7 +252,7 @@ TEST(mrp_pdu_writer, a_message_whose_vector_does_not_fit_is_dropped_whole)
     EXPECT_TRUE(second == PduMessageWrite::Written);
     auto const pdu = written(20, mvrp::PDU_FORMAT, two);
     EXPECT_TRUE(second == PduMessageWrite::Dropped);
-    EXPECT_TRUE(pdu == (std::vector<uint8_t>{0x00, VLAN, 2, 0x00, 0x01, 0x00, 0x02, 64, 0x00, 0x00, 0x00, 0x00}));
+    EXPECT_TRUE(pdu == (std::vector<uint8_t>{0x00, VLAN, 2, 0x00, 0x01, 0x00, 0x02, 36, 0x00, 0x00, 0x00, 0x00}));
 }
 
 // A body may stop at the vector that did not fit and keep the ones before

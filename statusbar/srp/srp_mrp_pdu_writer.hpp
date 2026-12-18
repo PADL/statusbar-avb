@@ -48,8 +48,9 @@ inline constexpr size_t LIST_LENGTH_LENGTH = 2;
 inline constexpr size_t MAX_LIST_LENGTH = 0xFFFF;
 
 /// What fills the places of a vector's last ThreePackedEvents that hold no
-/// value. A receiver ignores them (IEEE 802.1Q 10.8.2.10.1).
-inline constexpr AttributeEvent UNUSED_EVENT = AttributeEvent::Mt;
+/// value: "these values are encoded as the numeric value 0 on transmission
+/// and are ignored on receipt" (IEEE 802.1Q-2022 10.8.2.10.1).
+inline constexpr AttributeEvent UNUSED_EVENT{0};
 
 /// The octets of @p value as they go on the wire.
 template <class Wire>
