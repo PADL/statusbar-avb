@@ -13,6 +13,13 @@
 /// has been handed to the visitor, nothing after it is, in that AttributeList
 /// or in any later Message.
 ///
+/// The end of the PDU stands for an EndMark it does not hold (IEEE
+/// 802.1Q-2022 10.8.1.2 f, 10.8.3.4 a): a PDU that ends after a whole
+/// VectorAttribute, with no EndMark for its list or for itself, is read whole.
+/// One that ends inside a field is not: the cut field is invalid (10.8.3.4 b),
+/// and so is a single octet left over, which is neither an EndMark nor the
+/// start of anything.
+///
 /// A PDU of a higher ProtocolVersion than ours is read as one of ours (IEEE
 /// 802.1Q-2022 10.8.3.5 b), and none is lower than 0. A station of IEEE
 /// 802.1Q-2022 sends its MSRPDUs with ProtocolVersion 1 to every neighbour
@@ -44,7 +51,7 @@ struct PduFormat
     /// Whether each Message carries an AttributeListLength after its header
     /// (MSRP, IEEE 802.1Q 35.2.2.3). Without one a Message of a type the
     /// application does not define can be passed over only when its list is
-    /// empty, and the end of the PDU also ends a list.
+    /// empty.
     bool attribute_list_length{false};
     /// What the application itself asks of a vector whose fields are whole,
     /// which the reader cannot know: that its values stay in the range the
@@ -63,7 +70,7 @@ struct PduFormat
 enum class PduRead : uint8_t
 {
     Ended,      ///< at the PDU's EndMark
-    RanOut,     ///< at the end of the PDU, which has no EndMark of its own
+    RanOut,     ///< at the end of the PDU, which stands for the EndMark it lacks
     Malformed,  ///< at an invalid field (or too short to hold an EndMark)
     Empty,      ///< no octets at all: nothing was read
 };
@@ -183,7 +190,10 @@ class Reader
                 return PduRead::Malformed;
             }
         }
-        return pos + 2 <= pdu_.size() ? PduRead::Ended : PduRead::RanOut;
+        if (pos + 2 <= pdu_.size()) {
+            return PduRead::Ended;
+        }
+        return pos == pdu_.size() ? PduRead::RanOut : PduRead::Malformed;
     }
 
   private:
@@ -246,14 +256,18 @@ class Reader
 
     /// A type not defined is passed over whole; a defined one whose
     /// AttributeLength is short of its FirstValue is invalid, and so is a
-    /// list that ends without its EndMark.
+    /// list that ends without its EndMark, unless it ends where the PDU does.
     [[nodiscard]] constexpr auto read_counted_list(MessageAt const& at, std::span<uint8_t const> const list) -> bool
     {
         if (format_.first_value_length(at.message.attribute_type) == 0) {
             return true;
         }
+        if (!sized(at.message)) {
+            return false;
+        }
         size_t pos = at.list_begin;
-        return sized(at.message) && read_list(at.message, list, pos) == ListEnd::EndMark;
+        ListEnd const end = read_list(at.message, list, pos);
+        return end == ListEnd::EndMark || (end == ListEnd::RanOut && list.size() == pdu_.size());
     }
 
     //
@@ -286,6 +300,7 @@ class Reader
     //
 
     /// The vectors from @p pos up to the list's EndMark or the end of @p list.
+    /// One octet left at the end is invalid: it holds no VectorHeader.
     [[nodiscard]] constexpr auto read_list(PduMessage const& message, std::span<uint8_t const> const list, size_t& pos) -> ListEnd
     {
         while (pos + 2 <= list.size()) {
@@ -296,7 +311,7 @@ class Reader
                 return ListEnd::Invalid;
             }
         }
-        return ListEnd::RanOut;
+        return pos == list.size() ? ListEnd::RanOut : ListEnd::Invalid;
     }
 
     /// The vector at @p pos, which holds its header, with @p pos moved past

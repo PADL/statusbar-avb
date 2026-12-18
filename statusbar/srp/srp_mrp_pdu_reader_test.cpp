@@ -195,6 +195,9 @@ TEST(mrp_pdu_reader, nothing_is_empty_and_too_short_is_malformed)
     EXPECT_FALSE(mrp::is_malformed(PduRead::RanOut));
 }
 
+// IEEE 802.1Q-2022 10.8.1.2 f: "If the end of an MRPDU is encountered before
+// an EndMark is reached, then processing of the PDU is terminated as if an
+// EndMark had been reached."
 TEST(mrp_pdu_reader, a_pdu_without_its_end_mark_runs_out)
 {
     Recorder r{};
@@ -202,6 +205,45 @@ TEST(mrp_pdu_reader, a_pdu_without_its_end_mark_runs_out)
     pdu.resize(pdu.size() - 2);
     EXPECT_EQ(read(pdu, msrp::PDU_FORMAT, r), PduRead::RanOut);
     EXPECT_EQ(r.seen.values.size(), 2U);
+}
+
+// The same for an MSRP list: one that ends where the PDU does needs no
+// EndMark of its own. One that ends short of the PDU's end does.
+TEST(mrp_pdu_reader, an_msrp_list_needs_its_end_mark_unless_it_ends_where_the_pdu_does)
+{
+    Recorder r{};
+    std::vector<uint8_t> const no_end_mark{DOMAIN, 4, 0x00, 0x07, 0x00, 0x02, 0x05, 0x02, 0x00, 0x02, NEW_JOININ_MT};
+    auto at_the_end = pdu_of({no_end_mark});
+    at_the_end.resize(at_the_end.size() - 2);
+    EXPECT_EQ(read(at_the_end, msrp::PDU_FORMAT, r), PduRead::RanOut);
+    EXPECT_EQ(r.seen.values.size(), 2U);
+    Recorder s{};
+    EXPECT_EQ(read(pdu_of({no_end_mark}), msrp::PDU_FORMAT, s), PduRead::Malformed);
+    EXPECT_EQ(s.seen.values.size(), 2U);
+    Recorder u{};
+    EXPECT_EQ(read(pdu_of({no_end_mark, listener_message()}), msrp::PDU_FORMAT, u), PduRead::Malformed);
+    EXPECT_TRUE(u.seen.messages == (std::vector<uint8_t>{DOMAIN}));
+}
+
+// One octet left over is neither an EndMark nor the start of a Message or a
+// vector: the PDU is cut inside a field (IEEE 802.1Q-2022 10.8.3.4 b). What
+// was whole before it has been handed on.
+TEST(mrp_pdu_reader, one_octet_left_over_is_malformed)
+{
+    Recorder r{};
+    auto half_an_end_mark = pdu_of({domain_message()});
+    half_an_end_mark.pop_back();
+    EXPECT_EQ(read(half_an_end_mark, msrp::PDU_FORMAT, r), PduRead::Malformed);
+    EXPECT_EQ(r.seen.values.size(), 2U);
+    Recorder s{};
+    std::vector<uint8_t> const half_a_vector_header{0x00, VLAN, 2, 0x00, 0x01, 0x00, 0x64, 1 * 36, 0x00};
+    EXPECT_EQ(read(half_a_vector_header, mvrp::PDU_FORMAT, s), PduRead::Malformed);
+    EXPECT_EQ(s.seen.values.size(), 1U);
+    // An MSRP list that ends where the PDU does, a whole vector and one octet in it.
+    Recorder u{};
+    std::vector<uint8_t> const pdu{0x00, DOMAIN, 4, 0x00, 0x08, 0x00, 0x02, 0x05, 0x02, 0x00, 0x02, NEW_JOININ_MT, 0x00};
+    EXPECT_EQ(read(pdu, msrp::PDU_FORMAT, u), PduRead::Malformed);
+    EXPECT_EQ(u.seen.values.size(), 2U);
 }
 
 //
@@ -232,6 +274,8 @@ TEST(mrp_pdu_reader, an_mvrp_type_not_defined_passes_only_with_an_empty_list)
     EXPECT_TRUE(s.seen.values.empty());
 }
 
+// IEEE 802.1Q-2022 10.8.3.4 a: the PDU ends after a whole VectorAttribute,
+// which "is processed normally, and processing of the PDU terminates".
 TEST(mrp_pdu_reader, an_mvrp_list_cut_by_the_end_of_the_pdu_runs_out)
 {
     Recorder r{};
