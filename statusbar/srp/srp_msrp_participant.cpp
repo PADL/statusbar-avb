@@ -234,6 +234,7 @@ template <class Limits>
 void MsrpParticipantT<Limits>::stop() noexcept
 {
     port_.stop();
+    leaveall_owed_ = 0;
 }
 
 // ============================================================
@@ -1957,26 +1958,15 @@ void MsrpParticipantT<Limits>::build_and_send_pdu(TimePoint now, bool leave_all)
 }
 
 namespace {
-/// Whether any record of @p recs is about to re-declare something. The
-/// LeaveAll flag rides a vector with values when there is one: the empty
-/// LeaveAll vector (NumberOfValues=0) for a type we have no records of
-/// -- e.g. TalkerFailed on a pure talker -- once went out without its
-/// FirstValue, which IEEE 802.1Q-2022 10.8.2.8 f) requires there too, and a
-/// peer that read one consumed the following Listener/Domain messages'
-/// bytes, DESTROYING the rest of the PDU. A LeaveAll PDU must re-declare every
-/// active attribute in the same packet (IEEE 802.1Q 10.7.6.2); losing the
-/// Domain re-declaration makes the bridge treat our port as non-AVB and fail
-/// the talker with code 8.
-template <class Table>
-auto has_emittable(Table const& recs) -> bool
+/// The bit of leaveall_owed_ for the attribute type @p type.
+constexpr auto leaveall_bit(AttributeType const type) noexcept -> uint8_t
 {
-    for (auto const& r : recs) {
-        if (r.applicant_ctx.tx_pending && r.operation == Operation::Declare) {
-            return true;
-        }
-    }
-    return false;
+    return static_cast<uint8_t>(1U << static_cast<unsigned>(type));
 }
+
+/// Every MSRP attribute type owes a LeaveAll: what one sLA asks for.
+constexpr uint8_t LEAVEALL_EVERY_TYPE = leaveall_bit(AttributeType::TalkerAdvertise) | leaveall_bit(AttributeType::TalkerFailed) |
+    leaveall_bit(AttributeType::Listener) | leaveall_bit(AttributeType::Domain);
 
 /// The Applicant state of every record of @p recs, in order, into @p out.
 template <class Table, class Saved>
@@ -2003,13 +1993,15 @@ void restore_applicants_of(Table& recs, Saved const& saved)
 template <class Limits>
 void MsrpParticipantT<Limits>::encode_and_send_pdu(TimePoint now, bool leave_all)
 {
-    if (!leave_all && !transmit_owed()) {
+    if (leave_all) {
+        leaveall_owed_ = LEAVEALL_EVERY_TYPE;
+    }
+    if (leaveall_owed_ == 0 && !transmit_owed()) {
         return;
     }
     ApplicantSnapshot const before = snapshot_applicants();
-    bool la_remaining = false;
-    bool const any_message = transmit_pass_shedding_optional(before, leave_all, now, la_remaining);
-    finish_pdu(any_message, la_remaining);
+    bool const any_message = transmit_pass_shedding_optional(before, now);
+    finish_pdu(any_message);
 }
 
 namespace {
@@ -2032,7 +2024,7 @@ auto MsrpParticipantT<Limits>::transmit_owed() const noexcept -> bool
 template <class Limits>
 auto MsrpParticipantT<Limits>::snapshot_applicants() const -> ApplicantSnapshot
 {
-    ApplicantSnapshot snap{};
+    ApplicantSnapshot snap{.leaveall_owed = leaveall_owed_};
     save_applicants(talker_adv_, snap.talker_adv);
     save_applicants(talker_failed_, snap.talker_failed);
     save_applicants(listeners_, snap.listeners);
@@ -2047,6 +2039,7 @@ void MsrpParticipantT<Limits>::restore_applicants(ApplicantSnapshot const& befor
     restore_applicants_of(talker_failed_, before.talker_failed);
     restore_applicants_of(listeners_, before.listeners);
     restore_applicants_of(domains_, before.domains);
+    leaveall_owed_ = before.leaveall_owed;
 }
 
 /// The transmit pass, twice at most. First with every encoding; when a message
@@ -2057,15 +2050,14 @@ void MsrpParticipantT<Limits>::restore_applicants(ApplicantSnapshot const& befor
 /// message that does not fit even then has its Applicants rolled back and
 /// waits for the next join period.
 template <class Limits>
-auto MsrpParticipantT<Limits>::transmit_pass_shedding_optional(
-    ApplicantSnapshot const& before, bool leave_all, TimePoint now, bool& la_remaining) -> bool
+auto MsrpParticipantT<Limits>::transmit_pass_shedding_optional(ApplicantSnapshot const& before, TimePoint now) -> bool
 {
-    PassResult const full = transmit_pass(before, leave_all, now, /*shed_optional=*/false, la_remaining);
+    PassResult const full = transmit_pass(before, now, /*shed_optional=*/false);
     if (!full.skipped) {
         return full.any_message;
     }
     restore_applicants(before);
-    PassResult const required = transmit_pass(before, leave_all, now, /*shed_optional=*/true, la_remaining);
+    PassResult const required = transmit_pass(before, now, /*shed_optional=*/true);
     if (required.skipped) {
         port_.timers().start_join(now);
     }
@@ -2073,13 +2065,11 @@ auto MsrpParticipantT<Limits>::transmit_pass_shedding_optional(
 }
 
 /// One message per attribute type, each type's Applicants given tx! as its
-/// message is built, in the PDU's order. The LeaveAll flag rides the first
-/// message that re-declares a record (see has_emittable).
+/// message is built, in the PDU's order. Each type that owes a LeaveAll
+/// (leaveall_owed_) has it in its message.
 template <class Limits>
-auto MsrpParticipantT<Limits>::transmit_pass(
-    ApplicantSnapshot const& before, bool leave_all, TimePoint now, bool shed_optional, bool& la_remaining) -> PassResult
+auto MsrpParticipantT<Limits>::transmit_pass(ApplicantSnapshot const& before, TimePoint now, bool shed_optional) -> PassResult
 {
-    la_remaining = leave_all;
     size_t const skips_before = pdu_message_skip_count_;
     bool any_message = false;
     if (begin_pdu()) {
@@ -2088,7 +2078,6 @@ auto MsrpParticipantT<Limits>::transmit_pass(
             before.talker_adv,
             AttributeType::TalkerAdvertise,
             static_cast<uint8_t>(AttributeLength::TalkerAdvertise),
-            la_remaining,
             now,
             shed_optional);
         any_message |= transmit_attribute_type(
@@ -2096,7 +2085,6 @@ auto MsrpParticipantT<Limits>::transmit_pass(
             before.talker_failed,
             AttributeType::TalkerFailed,
             static_cast<uint8_t>(AttributeLength::TalkerFailed),
-            la_remaining,
             now,
             shed_optional);
         any_message |= transmit_attribute_type(
@@ -2104,17 +2092,10 @@ auto MsrpParticipantT<Limits>::transmit_pass(
             before.listeners,
             AttributeType::Listener,
             static_cast<uint8_t>(AttributeLength::Listener),
-            la_remaining,
             now,
             shed_optional);
         any_message |= transmit_attribute_type(
-            domains_,
-            before.domains,
-            AttributeType::Domain,
-            static_cast<uint8_t>(AttributeLength::Domain),
-            la_remaining,
-            now,
-            shed_optional);
+            domains_, before.domains, AttributeType::Domain, static_cast<uint8_t>(AttributeLength::Domain), now, shed_optional);
     }
     return PassResult{.any_message = any_message, .skipped = pdu_message_skip_count_ != skips_before};
 }
@@ -2142,13 +2123,7 @@ auto MsrpParticipantT<Limits>::begin_pdu() -> bool
 template <class Limits>
 template <class Table, class Saved>
 auto MsrpParticipantT<Limits>::transmit_attribute_type(
-    Table& records,
-    Saved const& before,
-    AttributeType type,
-    uint8_t attr_length,
-    bool& la_remaining,
-    TimePoint now,
-    bool shed_optional) -> bool
+    Table& records, Saved const& before, AttributeType type, uint8_t attr_length, TimePoint now, bool shed_optional) -> bool
 {
     for (auto& rec : records) {
         mrp::dispatch_applicant_tx(rec, now);
@@ -2157,10 +2132,11 @@ auto MsrpParticipantT<Limits>::transmit_attribute_type(
             rec.applicant_ctx.clear_outputs();
         }
     }
-    bool const carry_la = la_remaining && has_emittable(records);
+    uint8_t const bit = leaveall_bit(type);
+    bool const carry_la = (leaveall_owed_ & bit) != 0;
     bool const emitted = append_or_roll_back(records, before, type, attr_length, carry_la);
     if (carry_la && emitted) {
-        la_remaining = false;  // LeaveAll consumed by this non-empty message
+        leaveall_owed_ = static_cast<uint8_t>(leaveall_owed_ & ~bit);
     }
     return emitted;
 }
@@ -2181,17 +2157,10 @@ auto MsrpParticipantT<Limits>::append_or_roll_back(
     return emitted;
 }
 
-/// The PDU's tail: a LeaveAll still owed with nothing re-declared, the final
-/// EndMark, and the send.
+/// The PDU's tail: the final EndMark, and the send.
 template <class Limits>
-void MsrpParticipantT<Limits>::finish_pdu(bool any_message, bool la_remaining)
+void MsrpParticipantT<Limits>::finish_pdu(bool any_message)
 {
-    // Empty-database LeaveAll: we owe a LeaveAll but have nothing to re-declare.
-    // One empty LeaveAll vector is the whole of the PDU then.
-    if (la_remaining && !any_message) {
-        any_message |= append_attribute_message(
-            pdu_buffer_, talker_adv_, AttributeType::TalkerAdvertise, static_cast<uint8_t>(AttributeLength::TalkerAdvertise), true);
-    }
     if (!any_message) {
         return;
     }

@@ -289,10 +289,8 @@ auto build_vector_pdu(
 // Build a single-message MSRPDU whose one VectorAttribute carries LeaveAll and
 // no values, its ignored FirstValue still present (IEEE 802.1Q-2022 Clause
 // 10.8.2.8 f): a bridge port's LeaveAll when it declares nothing of the type.
-auto build_leave_all_pdu(AttributeType type, uint8_t attr_len) -> std::vector<uint8_t>
+void append_leave_all_message(std::vector<uint8_t>& pdu, AttributeType type, uint8_t attr_len)
 {
-    std::vector<uint8_t> pdu;
-    pdu.push_back(PROTOCOL_VERSION);
     pdu.push_back(static_cast<uint8_t>(type));
     pdu.push_back(attr_len);
     auto const list_len = static_cast<uint16_t>(2 + attr_len + 2);
@@ -304,6 +302,12 @@ auto build_leave_all_pdu(AttributeType type, uint8_t attr_len) -> std::vector<ui
     pdu.insert(pdu.end(), attr_len, 0x00);  // FirstValue, ignored
     pdu.push_back(0x00);
     pdu.push_back(0x00);  // attr-list EndMark
+}
+
+auto build_leave_all_pdu(AttributeType type, uint8_t attr_len) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> pdu{PROTOCOL_VERSION};
+    append_leave_all_message(pdu, type, attr_len);
     pdu.push_back(0x00);
     pdu.push_back(0x00);  // message EndMark
     return pdu;
@@ -362,6 +366,25 @@ auto vector_num_values(std::span<uint8_t const> pdu, AttributeType want) -> std:
 
 // Collect the AttributeType of every message in the PDU (walking by the message
 // AttributeListLength), so a corrupt/record-less message is visible.
+auto pdu_attribute_types(std::span<uint8_t const> pdu) -> std::vector<uint8_t>;
+
+// The AttributeType of every message of @p pdu whose first vector carries a
+// LeaveAll, in order.
+auto leaveall_types(std::span<uint8_t const> pdu) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> types{};
+    size_t p = 1;  // skip ProtocolVersion
+    while (p + 6 <= pdu.size() && pdu[p] != 0) {
+        size_t const list_len = (static_cast<size_t>(pdu[p + 2]) << 8) | pdu[p + 3];
+        uint16_t const vh = (static_cast<uint16_t>(pdu[p + 4]) << 8) | pdu[p + 5];
+        if (((vh >> 13) & 0x7) != 0) {
+            types.push_back(pdu[p]);
+        }
+        p += 4 + list_len;
+    }
+    return types;
+}
+
 auto pdu_attribute_types(std::span<uint8_t const> pdu) -> std::vector<uint8_t>
 {
     std::vector<uint8_t> types{};
@@ -501,26 +524,31 @@ TEST(msrp_participant, periodic_leaveall_is_transmitted)
     EXPECT_TRUE(saw_leaveall);  // our periodic LeaveAll is actually on the wire
 }
 
-TEST(msrp_participant, leaveall_pdu_redeclares_listener_and_omits_recordless_talkerfailed)
+TEST(msrp_participant, a_leaveall_reaches_every_attribute_type)
 {
-    // Regression: build_and_send_pdu attached the LeaveAll flag to EVERY attribute
-    // type, so a type with no records (TalkerFailed on a pure talker) emitted a
-    // standalone empty LeaveAll vector, then without the FirstValue it must have.
-    // Peers that read one (some AVB switches, tshark) consumed the bytes of
-    // the following Listener/Domain messages -- DESTROYING the re-declarations in
-    // the same PDU. Losing the Domain re-declaration makes a bridge fail the
-    // talker with code 8. The fired LeaveAll PDU must re-declare our Listener and
-    // must NOT carry a record-less TalkerFailed message.
+    // A received LeaveAll applies to the attributes of its message's type only
+    // (IEEE 802.1Q-2022 10.8.2.6, 10.7.5.20 b), so our LeaveAll rides a message
+    // of each of the four types: the first vector of one we re-declare in (our
+    // Listener here), an empty vector with its FirstValue for one we declare
+    // nothing of (TalkerFailed). It used to ride the first message only, and
+    // the peer re-checked one type of four. The PDU is read whole.
     MsrpParticipant a{test_msrp_config(), 0xa001};
+    MsrpParticipant b{test_msrp_config(), 0xb002};
     Fabric fab{};
     a.set_send_pdu(fab.make_a_sender());
     TestClock clock{};
     a.start(clock.now);
+    b.start(clock.now);
     (void)a.declare_talker_advertise(make_talker_adv(0xA001), clock.now);
     (void)a.declare_listener(make_stream_id(0xB001), ListenerDeclaration::Ready, clock.now);
-    fab.a_to_b.clear();
     a.tick(clock.advance(std::chrono::milliseconds(250)));
+    fab.a_to_b.clear();
     a.tick(clock.advance(std::chrono::seconds(20)));  // fire the LeaveAll timer
+    std::vector<uint8_t> const every_type{
+        static_cast<uint8_t>(AttributeType::TalkerAdvertise),
+        static_cast<uint8_t>(AttributeType::TalkerFailed),
+        static_cast<uint8_t>(AttributeType::Listener),
+        static_cast<uint8_t>(AttributeType::Domain)};
     bool found_la = false;
     for (auto const& pdu : fab.a_to_b) {
         auto const span = std::span<uint8_t const>(pdu.data(), pdu.size());
@@ -528,16 +556,12 @@ TEST(msrp_participant, leaveall_pdu_redeclares_listener_and_omits_recordless_tal
             continue;
         }
         found_la = true;
-        bool has_listener = false;
-        bool has_talker_failed = false;
-        for (uint8_t const t : pdu_attribute_types(span)) {
-            has_listener = has_listener || (t == static_cast<uint8_t>(AttributeType::Listener));
-            has_talker_failed = has_talker_failed || (t == static_cast<uint8_t>(AttributeType::TalkerFailed));
-        }
-        EXPECT_TRUE(has_listener);        // Listener still re-declared in the LeaveAll PDU
-        EXPECT_FALSE(has_talker_failed);  // no record-less TalkerFailed message corrupting the PDU
+        EXPECT_TRUE(leaveall_types(span) == every_type);
+        EXPECT_FALSE(test_support::listener_carried(span).empty());  // our Listener re-declared with it
+        b.receive_pdu(span, clock.now);
     }
     EXPECT_TRUE(found_la);
+    EXPECT_EQ(b.malformed_pdu_count(), 0U);
 }
 
 TEST(msrp_participant, received_leaveall_triggers_immediate_redeclare)
@@ -621,19 +645,13 @@ TEST(msrp_participant, registered_listener_redeclared_only_when_sticky_enabled)
             a.receive_pdu(std::span<uint8_t const>(pdu.data(), pdu.size()), clock.now);
         }
 
-        // Run a periodic + LeaveAll pass on a and see whether a Listener attribute
+        // Run a periodic + LeaveAll pass on a and see whether a Listener value
         // (the only one a could emit -- a never DECLARED a listener) goes out.
+        // The LeaveAll's own Listener message, an empty vector, carries none.
         fab.a_to_b.clear();
         a.tick(clock.advance(std::chrono::milliseconds(250)));
         a.tick(clock.advance(std::chrono::seconds(20)));
-        for (auto const& pdu : fab.a_to_b) {
-            for (uint8_t const t : pdu_attribute_types(std::span<uint8_t const>(pdu.data(), pdu.size()))) {
-                if (t == static_cast<uint8_t>(AttributeType::Listener)) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return !test_support::listener_carried(fab.a_to_b).empty();
     };
 
     EXPECT_FALSE(listener_echoed(false));  // default: registered listener never re-emitted
@@ -2487,10 +2505,11 @@ TEST(msrp_participant, a_leaveall_between_the_leave_and_the_new_declares_nothing
     EXPECT_EQ(a.find_talker_advertise(make_stream_id(1))->max_frame_size.get(), 150U);
 }
 
-// A port that declares nothing sends its LeaveAll in a vector of no values.
-// Its FirstValue is ignored and is there all the same, AttributeLength octets
-// of it (IEEE 802.1Q-2022 10.8.2.8 f): a peer that reads it, as ours does,
-// would otherwise find the PDU cut short.
+// A port that declares nothing sends its LeaveAll in a vector of no values,
+// one message of each attribute type (IEEE 802.1Q-2022 10.8.2.6). Its
+// FirstValue is ignored and is there all the same, AttributeLength octets of
+// it (10.8.2.8 f): a peer that reads it, as ours does, would otherwise find
+// the PDU cut short.
 TEST(msrp_participant, a_leaveall_with_nothing_declared_carries_an_empty_vector_with_its_first_value)
 {
     MsrpParticipant a{test_msrp_config(), 0xd100};
@@ -2499,8 +2518,13 @@ TEST(msrp_participant, a_leaveall_with_nothing_declared_carries_an_empty_vector_
     TestClock clock{};
     a.start(clock.now);
     a.tick(clock.advance(std::chrono::seconds(20)));  // past the leavealltimer
-    auto const expected =
-        build_leave_all_pdu(AttributeType::TalkerAdvertise, static_cast<uint8_t>(AttributeLength::TalkerAdvertise));
+    std::vector<uint8_t> expected{PROTOCOL_VERSION};
+    append_leave_all_message(expected, AttributeType::TalkerAdvertise, static_cast<uint8_t>(AttributeLength::TalkerAdvertise));
+    append_leave_all_message(expected, AttributeType::TalkerFailed, static_cast<uint8_t>(AttributeLength::TalkerFailed));
+    append_leave_all_message(expected, AttributeType::Listener, static_cast<uint8_t>(AttributeLength::Listener));
+    append_leave_all_message(expected, AttributeType::Domain, static_cast<uint8_t>(AttributeLength::Domain));
+    expected.push_back(0x00);
+    expected.push_back(0x00);  // message EndMark
     EXPECT_EQ(fab.a_to_b.size(), 1U);
     EXPECT_TRUE(!fab.a_to_b.empty() && fab.a_to_b.front() == expected);
 }

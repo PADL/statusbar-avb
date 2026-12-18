@@ -745,6 +745,12 @@ class MsrpParticipantT
     // Suppress-LeaveAll workaround (see set_suppress_leaveall). When true, we
     // never originate a LeaveAll; we only re-assert via the periodic timer.
     bool suppress_leaveall_{false};
+    // The attribute types (a bit at 1 << AttributeType) whose message still
+    // owes the LeaveAll of our last sLA. A LeaveAll applies on receipt to the
+    // attributes of its message's type only (IEEE 802.1Q-2022 10.8.2.6), so
+    // each type's message carries one; a message that did not fit carries its
+    // type's in a later PDU.
+    uint8_t leaveall_owed_{0};
     statusbar::sg14::inplace_vector<uint64_t, Limits::max_interesting_stream_ids> interesting_stream_ids_;
 
     // Set by decode_vector_attribute when a received PDU carries a LeaveAll;
@@ -1126,14 +1132,16 @@ class MsrpParticipantT
     /// without this a participant sent a PDU for every PDU it heard.
     [[nodiscard]] auto transmit_owed() const noexcept -> bool;
 
-    /// The Applicant state of every record as a transmit pass found it: what
-    /// a message skipped for space is rolled back to (transmit_attribute_type).
+    /// The Applicant state of every record as a transmit pass found it, and
+    /// the LeaveAlls it owed: what a message skipped for space is rolled back
+    /// to (transmit_attribute_type, transmit_pass_shedding_optional).
     struct ApplicantSnapshot
     {
         statusbar::sg14::inplace_vector<applicant_sm::Machine, Limits::max_talker_advertise> talker_adv;
         statusbar::sg14::inplace_vector<applicant_sm::Machine, Limits::max_talker_failed> talker_failed;
         statusbar::sg14::inplace_vector<applicant_sm::Machine, Limits::max_listeners> listeners;
         statusbar::sg14::inplace_vector<applicant_sm::Machine, Limits::max_domains> domains;
+        uint8_t leaveall_owed{0};
     };
     struct PassResult
     {
@@ -1142,24 +1150,16 @@ class MsrpParticipantT
     };
     [[nodiscard]] auto snapshot_applicants() const -> ApplicantSnapshot;
     void restore_applicants(ApplicantSnapshot const& before);
-    [[nodiscard]] auto transmit_pass_shedding_optional(
-        ApplicantSnapshot const& before, bool leave_all, TimePoint now, bool& la_remaining) -> bool;
-    [[nodiscard]] auto transmit_pass(
-        ApplicantSnapshot const& before, bool leave_all, TimePoint now, bool shed_optional, bool& la_remaining) -> PassResult;
+    [[nodiscard]] auto transmit_pass_shedding_optional(ApplicantSnapshot const& before, TimePoint now) -> bool;
+    [[nodiscard]] auto transmit_pass(ApplicantSnapshot const& before, TimePoint now, bool shed_optional) -> PassResult;
     [[nodiscard]] auto begin_pdu() -> bool;
     template <class Table, class Saved>
     [[nodiscard]] auto transmit_attribute_type(
-        Table& records,
-        Saved const& before,
-        AttributeType type,
-        uint8_t attr_length,
-        bool& la_remaining,
-        TimePoint now,
-        bool shed_optional) -> bool;
+        Table& records, Saved const& before, AttributeType type, uint8_t attr_length, TimePoint now, bool shed_optional) -> bool;
     template <class Table, class Saved>
     [[nodiscard]] auto append_or_roll_back(
         Table& records, Saved const& before, AttributeType type, uint8_t attr_length, bool carry_la) -> bool;
-    void finish_pdu(bool any_message, bool la_remaining);
+    void finish_pdu(bool any_message);
 
     template <typename RecordVec>
     auto append_attribute_message(
