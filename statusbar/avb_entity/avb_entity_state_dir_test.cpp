@@ -4,6 +4,7 @@
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 
 #include "statusbar/avb_entity/avb_entity_choices_test_support.hpp"
+#include "statusbar/avb_entity/avb_entity_user_names_file.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/test/test.hpp"
 
@@ -69,7 +70,201 @@ auto model_files_in(std::filesystem::path const& dir, std::string const& mark) -
     return found;
 }
 
+constexpr uint16_t IN = atdecc::aem::DESCRIPTOR_STREAM_INPUT;
+constexpr uint16_t OUT = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT;
+constexpr uint16_t CLOCK_DOMAIN_TYPE = atdecc::aem::DESCRIPTOR_CLOCK_DOMAIN;
+constexpr uint16_t CLOCK_SOURCE_TYPE = atdecc::aem::DESCRIPTOR_CLOCK_SOURCE;
+constexpr uint16_t CONTROL = atdecc::aem::DESCRIPTOR_CONTROL;
+
+/// The descriptors of a small model: two stream inputs, a stream output, a clock domain and its
+/// source, a control.
+constexpr std::array<ModelDescriptor, 6> OF_A{{
+    {.configuration = 0, .type = IN, .index = 0, .hash = 0xA0},
+    {.configuration = 0, .type = IN, .index = 1, .hash = 0xA1},
+    {.configuration = 0, .type = OUT, .index = 0, .hash = 0xA2},
+    {.configuration = 0, .type = CLOCK_DOMAIN_TYPE, .index = 0, .hash = 0xA3},
+    {.configuration = 0, .type = CLOCK_SOURCE_TYPE, .index = 0, .hash = 0xA4},
+    {.configuration = 0, .type = CONTROL, .index = 0, .hash = 0xA5},
+}};
+
+/// That model as an edit left it: its control changed and a second control added.
+constexpr std::array<ModelDescriptor, 7> OF_A_EDITED{{
+    OF_A[0],
+    OF_A[1],
+    OF_A[2],
+    OF_A[3],
+    OF_A[4],
+    {.configuration = 0, .type = CONTROL, .index = 0, .hash = 0xE5},
+    {.configuration = 0, .type = CONTROL, .index = 1, .hash = 0xE6},
+}};
+
+/// The names a controller gave: a group, stream input 0 and control 0.
+auto names_of_a() -> SavedUserNames
+{
+    SavedUserNames names{.group = atdecc::aem::AtdeccString{"Band"}};
+    names.objects.push_back({.descriptor_type = IN, .descriptor_index = 0, .name = atdecc::aem::AtdeccString{"Keys"}});
+    names.objects.push_back({.descriptor_type = CONTROL, .descriptor_index = 0, .name = atdecc::aem::AtdeccString{"Find me"}});
+    return names;
+}
+
+/// A directory of model A's: every kind saved, its names real ones, its descriptors recorded.
+auto dir_of_a(char const* const name) -> std::filesystem::path
+{
+    auto const dir = fresh_dir(name);
+    write_every_kind(dir, " of A");
+    write(dir / "user-names", serialize_user_names(names_of_a()));
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A, .descriptors = OF_A}).has_value());
+    return dir;
+}
+
 }  // namespace
+
+// The directory says which descriptors its files name: the record of the model they were saved for.
+TEST(avb_entity_state_dir, the_directory_records_the_descriptors_of_its_model)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    auto const dir = dir_of_a("statusbar-state-model-record");
+    EXPECT_EQ(text_of(dir / "descriptors"), serialize_model_descriptors(OF_A));
+
+    // The same model again writes nothing; a record that is not its own is put right.
+    auto const written = std::filesystem::last_write_time(dir / "descriptors");
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A, .descriptors = OF_A}).has_value());
+    EXPECT_TRUE(std::filesystem::last_write_time(dir / "descriptors") == written);
+    write(dir / "descriptors", "not a record");
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A, .descriptors = OF_A}).has_value());
+    EXPECT_EQ(text_of(dir / "descriptors"), serialize_model_descriptors(OF_A));
+
+    // A model whose descriptors are not known leaves the record alone, and writes none.
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A}).has_value());
+    EXPECT_EQ(text_of(dir / "descriptors"), serialize_model_descriptors(OF_A));
+    auto const bare = fresh_dir("statusbar-state-model-no-record");
+    EXPECT_TRUE(settle_entity_state_for_model(bare.string(), {.model_id = MODEL_A}).has_value());
+    EXPECT_FALSE(std::filesystem::exists(bare / "descriptors"));
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(bare);
+}
+
+// Files saved under an earlier ID of the model, from before there was a record, get one.
+TEST(avb_entity_state_dir, files_kept_under_an_earlier_id_get_their_record)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    auto const dir = fresh_dir("statusbar-state-model-earlier-record");
+    write_every_kind(dir, " of A");
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A}).has_value());
+    std::array const earlier{MODEL_A};
+    auto const settled =
+        settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B, .earlier_model_ids = earlier, .descriptors = OF_A});
+    EXPECT_EQ(*settled, (EntityStateModel{.previous = "70b3d5edc000000a", .under_earlier_id = true}));
+    EXPECT_EQ(text_of(dir / "descriptors"), serialize_model_descriptors(OF_A));
+    EXPECT_EQ(model_files_in(dir, " of A"), size_t{9});
+    std::filesystem::remove_all(dir);
+}
+
+// The model was edited: one control changed, one added. What names the streams and the clock still
+// fits and is carried over; the control's value does not; a name goes with its own object.
+TEST(avb_entity_state_dir, files_that_still_fit_an_edited_model_are_carried_over)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    auto const dir = dir_of_a("statusbar-state-model-carry");
+    auto const settled = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B, .descriptors = OF_A_EDITED});
+    EXPECT_TRUE(settled.has_value());
+    EXPECT_EQ(*settled, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = true, .carried_over = 8}));
+    EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000b\n"});
+    EXPECT_EQ(text_of(dir / "descriptors"), serialize_model_descriptors(OF_A_EDITED));
+
+    for (char const* const kind :
+         {"audio-mappings",
+          "clock-sources",
+          "listener-bindings",
+          "max-transit-times",
+          "milan-settings",
+          "sampling-rates",
+          "stream-formats"}) {
+        EXPECT_EQ(text_of(dir / kind), std::string{kind} + " of A");
+    }
+    EXPECT_FALSE(std::filesystem::exists(dir / "control-values"));
+    auto const names = parse_user_names(text_of(dir / "user-names"));
+    EXPECT_TRUE(names.has_value() && names->group.has_value() && names->objects.size() == 1);
+    EXPECT_EQ(names->objects[0].descriptor_type, IN);
+    EXPECT_TRUE(names->objects[0].name.value == atdecc::aem::AtdeccString{"Keys"}.value);
+
+    // What was set aside is whole: the copies took nothing from it.
+    EXPECT_EQ(model_files_in(dir / A_ASIDE, " of A"), size_t{8});
+    EXPECT_EQ(text_of(dir / A_ASIDE / "user-names"), serialize_user_names(names_of_a()));
+    EXPECT_EQ(text_of(dir / A_ASIDE / "descriptors"), serialize_model_descriptors(OF_A));
+    EXPECT_FALSE(std::filesystem::exists(dir / "control-values.tmp"));
+
+    // The next start is this model's own: nothing more is carried.
+    auto const again = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B, .descriptors = OF_A_EDITED});
+    EXPECT_EQ(*again, (EntityStateModel{.previous = "70b3d5edc000000b"}));
+    std::filesystem::remove_all(dir);
+}
+
+// A descriptor a kind names changed: that kind starts afresh, the others are carried.
+TEST(avb_entity_state_dir, a_kind_whose_descriptors_changed_is_not_carried_over)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    auto const dir = dir_of_a("statusbar-state-model-carry-some");
+    auto changed = OF_A;
+    changed[1].hash = 0xEE;  // stream input 1
+    auto const settled = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B, .descriptors = changed});
+    EXPECT_EQ(settled->carried_over, size_t{6});
+    for (char const* const kind : {"audio-mappings", "listener-bindings", "stream-formats"}) {
+        EXPECT_FALSE(std::filesystem::exists(dir / kind));
+    }
+    for (char const* const kind : {"clock-sources", "control-values", "max-transit-times", "milan-settings", "sampling-rates"}) {
+        EXPECT_EQ(text_of(dir / kind), std::string{kind} + " of A");
+    }
+    EXPECT_EQ(parse_user_names(text_of(dir / "user-names"))->objects.size(), size_t{2});  // neither name was input 1's
+    std::filesystem::remove_all(dir);
+}
+
+// With no record of the model the files were saved for, or none of the model of now, nothing can
+// be known to fit: all of it is set aside, as before there were records.
+TEST(avb_entity_state_dir, nothing_is_carried_over_without_both_records)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    auto const unrecorded = fresh_dir("statusbar-state-model-carry-no-record");
+    write_every_kind(unrecorded, " of A");
+    EXPECT_TRUE(settle_entity_state_for_model(unrecorded.string(), {.model_id = MODEL_A}).has_value());
+    auto const settled = settle_entity_state_for_model(unrecorded.string(), {.model_id = MODEL_B, .descriptors = OF_A});
+    EXPECT_EQ(*settled, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = true}));
+    EXPECT_EQ(model_files_in(unrecorded, " of A"), size_t{0});
+    EXPECT_EQ(model_files_in(unrecorded / A_ASIDE, " of A"), size_t{9});
+
+    auto const dir = dir_of_a("statusbar-state-model-carry-unknown-now");
+    auto const unknown = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B});
+    EXPECT_EQ(*unknown, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = true}));
+    EXPECT_EQ(model_files_in(dir, " of A"), size_t{0});
+    EXPECT_FALSE(std::filesystem::exists(dir / "descriptors"));
+    EXPECT_EQ(text_of(dir / A_ASIDE / "descriptors"), serialize_model_descriptors(OF_A));
+
+    // A record that does not parse is no record.
+    auto const corrupt = dir_of_a("statusbar-state-model-carry-corrupt");
+    write(corrupt / "descriptors", "statusbar-model-descriptors v1\n0 5 0 nonsense\n");
+    EXPECT_EQ(settle_entity_state_for_model(corrupt.string(), {.model_id = MODEL_B, .descriptors = OF_A})->carried_over, size_t{0});
+    for (auto const& made : {unrecorded, dir, corrupt}) {
+        std::filesystem::remove_all(made);
+    }
+}
+
+// A model that ran here before has files of its own: those come back, and nothing of the other
+// model's is laid over them.
+TEST(avb_entity_state_dir, a_model_with_files_of_its_own_carries_nothing_over)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    auto const dir = dir_of_a("statusbar-state-model-carry-own-first");
+    EXPECT_EQ(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B, .descriptors = OF_A})->carried_over, size_t{9});
+    write_every_kind(dir, " of B");
+
+    auto const back = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A, .descriptors = OF_A});
+    EXPECT_EQ(*back, (EntityStateModel{.previous = "70b3d5edc000000b", .set_aside = true}));
+    EXPECT_EQ(model_files_in(dir, " of A"), size_t{8});
+    EXPECT_EQ(text_of(dir / "user-names"), serialize_user_names(names_of_a()));
+    EXPECT_EQ(model_files_in(dir / B_ASIDE, " of B"), size_t{9});
+    EXPECT_FALSE(std::filesystem::exists(dir / A_ASIDE));
+    std::filesystem::remove_all(dir);
+}
 
 TEST(avb_entity_state_dir, the_files_of_one_model_are_the_nine_kinds_that_name_descriptors)
 {

@@ -6163,6 +6163,49 @@ TEST(avb_entity_kit_user_names, a_name_saved_under_the_id_an_earlier_release_gav
     }
 }
 
+// A build edited the model: one stream input reads otherwise, the rest is as it was. The model has
+// another ID and its saved files are set aside, but what names an unchanged descriptor is carried
+// over: the output keeps the name a controller gave it, and the edited input has its model's again.
+TEST(avb_entity_kit_user_names, a_name_is_carried_over_an_edit_of_the_model_with_its_unchanged_object)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    using namespace atdecc::aem;
+    OwnStateDir const dir;
+    NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
+    NameOf const input{.type = DESCRIPTOR_STREAM_INPUT};
+    auto audio = make_io_config(LISTENER_ID, "milan13");
+    audio.state_dir = dir.state.string();
+    audio.entity_model_id = Eui64{};
+    auto const entity_dir = dir.state / entity_state_dir_name(LISTENER_ID);
+    {
+        KitUnderTest kit{audio};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_EQ(name_command(kit, output, "Mix out").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(name_command(kit, input, "Mix in").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_EQ(name_command(kit, GROUP_NAME, "Band").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    auto edited = audio;
+    auto const descriptor =
+        *DescriptorStorage::create(audio.descriptor_storage_blob)->get_descriptor(0, DESCRIPTOR_STREAM_INPUT, 0);
+    auto const at =
+        static_cast<size_t>(descriptor.data() - audio.descriptor_storage_blob.data()) + offsetof(DescriptorStream, object_name);
+    edited.descriptor_storage_blob[at] = edited.descriptor_storage_blob[at] == 'X' ? 'Y' : 'X';
+    EXPECT_NE(entity_model_id_of(edited), entity_model_id_of(audio));
+
+    KitUnderTest kit{edited};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    EXPECT_EQ(name_command(kit, output).second, std::string{"Mix out"});
+    EXPECT_EQ(name_command(kit, GROUP_NAME).second, std::string{"Band"});
+    EXPECT_NE(name_command(kit, input).second, std::string{"Mix in"});
+    EXPECT_TRUE(name_command(kit, input).second.starts_with(edited.descriptor_storage_blob[at] == 'X' ? "X" : "Y"));
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    EXPECT_EQ(text_of(entity_dir / "model"), entity_state_dir_name(entity_model_id_of(edited)) + "\n");
+    auto const aside = entity_dir / ("model-" + entity_state_dir_name(entity_model_id_of(audio)));
+    EXPECT_EQ(parse_user_names(text_of(aside / "user-names"))->objects.size(), size_t{2});  // whole, where it was set aside
+    EXPECT_TRUE(std::filesystem::exists(aside / "descriptors") && std::filesystem::exists(entity_dir / "descriptors"));
+}
+
 TEST(avb_entity_kit_user_names, the_group_name_and_object_names_are_saved_and_in_force_again_after_a_restart)
 {
     SKIP_WITHOUT_STATE_STORE();

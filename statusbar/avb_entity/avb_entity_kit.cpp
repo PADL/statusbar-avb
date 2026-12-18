@@ -2162,7 +2162,19 @@ void AvbEntityKit::settle_state_for_model()
     }
     auto const earlier =
         earlier_derived_entity_model_ids(model_blob(config_), effective_atdecc_version(config_), is_milan_profile(config_));
-    note_state_model(settle_entity_state_for_model(dir, {.model_id = entity_model_id_of(config_), .earlier_model_ids = earlier}));
+    auto const descriptors =
+        model_descriptors_of(model_blob(config_), effective_atdecc_version(config_), is_milan_profile(config_));
+    note_state_model(settle_entity_state_for_model(
+        dir, {.model_id = entity_model_id_of(config_), .earlier_model_ids = earlier, .descriptors = descriptors}));
+}
+
+/// Say how many of the files set aside the model took a copy of, when it took any.
+void AvbEntityKit::note_carried_over(size_t const carried_over)
+{
+    if (carried_over > 0) {
+        host_.ctl_log().status(
+            "state: {} of them still fit this model and are carried over to it", static_cast<unsigned>(carried_over));
+    }
 }
 
 void AvbEntityKit::note_state_model(StatusValue<EntityStateModel> const& settled)
@@ -2176,6 +2188,7 @@ void AvbEntityKit::note_state_model(StatusValue<EntityStateModel> const& settled
         static constexpr size_t NAME_ROOM{ENTITY_STATE_OTHER_MODEL_PREFIX.size() + 16 + 1};
         std::string const aside = std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + settled->previous;
         host_.ctl_log().status("state: another model's saved files are set aside in {}", logging::embed<NAME_ROOM>(aside));
+        note_carried_over(settled->carried_over);
     } else if (settled->under_earlier_id) {
         host_.ctl_log().status(
             "state: the saved files are this model's, from when its ID was {}", logging::embed<17>(settled->previous));

@@ -889,7 +889,7 @@ any saved state is read, the kit holds the directory to its own model
 | has no `model` file (it was written before there was one, or is new) | keeps the files and writes `model` |
 | names this entity's model | nothing |
 | names an ID this same model went by in an earlier release | keeps the files, writes `model` with the ID of now, and says so in one status line |
-| names another model | moves that model's files to `model-<its ID>/` inside the directory, takes back the files this model left in `model-<this ID>/` on an earlier run, writes `model`, and says so in one status line |
+| names another model | moves that model's files to `model-<its ID>/` inside the directory, takes back the files this model left in `model-<this ID>/` on an earlier run, writes `model`, and says so in one status line. A model that left none takes a copy of each file set aside that still fits it (below), and when it takes any a second status line says how many |
 
 The files of one model are `audio-mappings`, `clock-sources`,
 `control-values`, `listener-bindings`, `max-transit-times`,
@@ -906,11 +906,43 @@ its ID alone. Releases 4.0.0 to 4.1.3 did hash it, so each of them gave
 every model another ID; the kit knows the IDs those releases gave its
 model (`earlier_derived_entity_model_ids()`), and files saved under one
 of them, in the directory or set aside in `model-<that ID>/`, are this
-model's. A build that edits a model
-therefore starts that model's saved state afresh on such an entity; what
-was saved before is in `model-<the old ID>/` and can be copied back by
-hand where it still fits. An entity with a configured model ID keeps its
-state through such an edit.
+model's.
+
+A build that edits a model gives it another ID, and most of what was
+saved still names the same descriptors. The file `descriptors` in the
+directory records the model the files were saved for: one line for each
+descriptor but the ENTITY, with a hash of its octets, the ATDECC version
+and the profile (`avb_entity_state_carry.hpp`). When the model changes
+and the new one has no files of its own, the kit copies over what still
+fits:
+
+| Kind | Carried over when |
+|---|---|
+| `listener-bindings` | every STREAM_INPUT the old model had is unchanged |
+| `stream-formats` | every STREAM_INPUT and STREAM_OUTPUT is |
+| `max-transit-times` | every STREAM_OUTPUT is |
+| `clock-sources` | every CLOCK_DOMAIN and CLOCK_SOURCE is |
+| `milan-settings` | every CLOCK_DOMAIN is |
+| `sampling-rates` | every AUDIO_UNIT is |
+| `control-values` | every CONTROL is |
+| `audio-mappings` | every STREAM_PORT_INPUT, STREAM_PORT_OUTPUT, AUDIO_CLUSTER, AUDIO_MAP, STREAM_INPUT and STREAM_OUTPUT is |
+| `user-names` | name by name: the group name always, an object's name when that object is unchanged |
+
+The new model may have more descriptors of a type than the old one had;
+one that the old model had and the new one lacks, or has otherwise,
+stops the kind. The copies are made after `model` is written, so a start
+cut short carries less and loses nothing, and the files in
+`model-<the old ID>/` stay whole: going back to the old build finds them
+as they were. The rule holds between any two models, an edit of one or
+another kind of node: what is carried names descriptors that read the
+same in both.
+
+Nothing is carried over from files with no `descriptors` record. A
+directory written by 4.1.3 or earlier has none until this build first
+starts as the same model, which writes it; until then what a changed
+model leaves in `model-<the old ID>/` can be copied back by hand where
+it still fits. An entity with a configured model ID keeps its state
+through an edit of its model, as before.
 
 ### Read-only controls and the host's readings
 

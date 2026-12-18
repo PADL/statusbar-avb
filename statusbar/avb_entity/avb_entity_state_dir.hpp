@@ -29,7 +29,10 @@
 /// An entity that starts as another model than `model` names sets the files
 /// of one model aside in that model's directory, and takes back its own from
 /// an earlier run (settle_entity_state_for_model). A model that went by
-/// another ID before knows its files by that ID too. What is the entity's
+/// another ID before knows its files by that ID too. A model with no files
+/// of its own takes a copy of those set aside that still fit it: the file
+/// `descriptors` records the model the files were saved for
+/// (avb_entity_state_carry.hpp). What is the entity's
 /// whatever its model stays where it is: its name, its MAAP blocks, and what
 /// its stream outputs last declared to the bridges.
 ///
@@ -38,6 +41,7 @@
 /// these files (avb_entity_state_store.cpp); none keeps nothing
 /// (avb_entity_state_store_none.cpp), for a board with no file system.
 
+#include "statusbar/avb_entity/avb_entity_state_carry.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/status/status.hpp"
 
@@ -125,6 +129,9 @@ inline constexpr std::string_view USER_NAMES{"user-names"};
 inline constexpr std::string_view ENTITY_STATE_MODEL_FILE{"model"};
 /// What the directory of another model's files is called, before that model's ID.
 inline constexpr std::string_view ENTITY_STATE_OTHER_MODEL_PREFIX{"model-"};
+/// The file of an entity's directory that records the descriptors of that model, which goes
+/// where the model's files go.
+inline constexpr std::string_view ENTITY_STATE_DESCRIPTORS_FILE{"descriptors"};
 
 /// The kinds of saved state that only the model they were saved for can use: each names
 /// descriptors by index. The other kinds are the entity's whatever model it runs.
@@ -148,6 +155,10 @@ struct EntityStateOwner
     /// IDs the same model went by before (earlier_derived_entity_model_ids): files saved under one
     /// of them are this model's.
     std::span<ieee::Eui64 const> earlier_model_ids{};
+    /// Its descriptors (model_descriptors_of): recorded beside its files, and what another
+    /// model's files are held to before any is carried over. Empty records nothing and takes
+    /// nothing.
+    std::span<ModelDescriptor const> descriptors{};
 };
 
 /// What settle_entity_state_for_model() found in an entity's directory.
@@ -160,6 +171,8 @@ struct EntityStateModel
     bool set_aside{false};
     /// The files were this model's, saved under an earlier ID of its own, and stay.
     bool under_earlier_id{false};
+    /// How many of the files set aside still fit this model and were copied back for it.
+    size_t carried_over{0};
 
     auto operator==(EntityStateModel const&) const noexcept -> bool = default;
 };
@@ -169,7 +182,9 @@ struct EntityStateModel
 /// are from before the directory said whose they were); files saved under an earlier ID of this
 /// model stay, and `model` names them by its ID of now; another model's files are set aside in
 /// `model-<its ID>`, and this model's own come back from `model-<this ID>`, or from the directory
-/// of an earlier ID of its own, when it left any.
+/// of an earlier ID of its own, when it left any. A model that left none takes a copy of each
+/// file set aside that still fits it (avb_entity_state_carry.hpp): the copies are made after
+/// `model` is written, so a start cut short carries less and loses nothing.
 /// Fails with what the file system said, and with io_error where `model` cannot be written
 /// (a directory that is not there).
 [[nodiscard]] auto settle_entity_state_for_model(std::string const& entity_dir, EntityStateOwner const& owner)

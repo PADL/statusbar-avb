@@ -82,16 +82,88 @@ auto write_model(std::filesystem::path const& dir, std::string const& model) -> 
     return written && closed ? std::error_code{} : std::make_error_code(std::errc::io_error);
 }
 
-/// Move each file of one model that is in @p from to @p to. The first failure ends it.
+/// Move the file @p name of @p from to @p to, where there is one and nothing failed before.
+void move_file(
+    std::filesystem::path const& from, std::filesystem::path const& to, std::string_view const name, std::error_code& error)
+{
+    if (!error && std::filesystem::exists(from / name, error)) {
+        std::filesystem::rename(from / name, to / name, error);
+    }
+}
+
+/// Move each file of one model that is in @p from to @p to, and the record of the model's
+/// descriptors with them. The first failure ends it.
 auto move_model_files(std::filesystem::path const& from, std::filesystem::path const& to) -> std::error_code
 {
     std::error_code error;
     for (auto const kind : ENTITY_STATE_KINDS_OF_ONE_MODEL) {
-        if (!error && std::filesystem::exists(from / kind, error)) {
-            std::filesystem::rename(from / kind, to / kind, error);
-        }
+        move_file(from, to, kind, error);
     }
+    move_file(from, to, ENTITY_STATE_DESCRIPTORS_FILE, error);
     return error;
+}
+
+/// The descriptors @p dir records of the model its files were saved for: none for no record, or
+/// one that does not parse.
+auto read_descriptors(std::filesystem::path const& dir) -> ModelDescriptors
+{
+    auto const text = listener_bindings_detail::read_file((dir / ENTITY_STATE_DESCRIPTORS_FILE).string());
+    auto parsed = parse_model_descriptors(text.value_or(std::string{}));
+    return parsed.has_value() ? std::move(*parsed) : ModelDescriptors{};
+}
+
+/// Make @p dir's record that of @p owner's model. Nothing to do for a model with none to
+/// record, or where the record is that already.
+auto record_descriptors(std::filesystem::path const& dir, EntityStateOwner const& owner) -> std::error_code
+{
+    if (owner.descriptors.empty() || std::ranges::equal(read_descriptors(dir), owner.descriptors)) {
+        return {};
+    }
+    auto const saved = listener_bindings_detail::save_text(
+        (dir / ENTITY_STATE_DESCRIPTORS_FILE).string(), serialize_model_descriptors(owner.descriptors));
+    return saved.has_value() ? std::error_code{} : saved.error();
+}
+
+/// Copy the file @p kind of @p from to @p to, whole or not at all: whether there was one and it
+/// got there.
+auto copy_kind(std::filesystem::path const& from, std::filesystem::path const& to, std::string_view const kind) -> bool
+{
+    auto const text = listener_bindings_detail::read_file((from / kind).string());
+    return text.has_value() && listener_bindings_detail::save_text((to / kind).string(), *text).has_value();
+}
+
+/// Save in @p dir the user names of @p aside that the model of @p now takes from the model of
+/// @p was (user_names_that_fit): whether there were any and they got there.
+auto carry_user_names(
+    std::filesystem::path const& aside,
+    std::filesystem::path const& dir,
+    std::span<ModelDescriptor const> const was,
+    std::span<ModelDescriptor const> const now) -> bool
+{
+    auto const saved = load_user_names((aside / ENTITY_STATE_KIND_CARRIED_BY_NAME).string());
+    if (!saved.has_value()) {
+        return false;
+    }
+    auto const fit = user_names_that_fit(*saved, was, now);
+    bool const any = fit.group.has_value() || !fit.objects.empty();
+    return any && save_user_names((dir / ENTITY_STATE_KIND_CARRIED_BY_NAME).string(), fit).has_value();
+}
+
+/// Copy to @p dir, for @p owner's model, each file of the model set aside in @p aside that still
+/// fits it. The files in @p aside stay as they are. How many were carried over: none where either
+/// model has no record of its descriptors.
+auto carry_over(std::filesystem::path const& aside, std::filesystem::path const& dir, EntityStateOwner const& owner) -> size_t
+{
+    auto const was = read_descriptors(aside);
+    if (was.empty() || owner.descriptors.empty()) {
+        return 0;
+    }
+    size_t carried = carry_user_names(aside, dir, was, owner.descriptors) ? 1U : 0U;
+    for (auto const& kind : ENTITY_STATE_KINDS_CARRIED_WHOLE) {
+        bool const fits = descriptors_unchanged(was, owner.descriptors, kind.types);
+        carried += fits && copy_kind(aside, dir, kind.kind) ? 1U : 0U;
+    }
+    return carried;
 }
 
 /// Take back into @p dir the files a model left in its own directory @p own, which goes when it
@@ -150,15 +222,6 @@ auto change_model(std::filesystem::path const& dir, std::string const& was, Enti
     return error ? error : take_back(own_directory(dir, owner), dir);
 }
 
-/// Make @p dir @p owner's: the files of another model it named, if any, change places with
-/// @p owner's own, and `model` says so last, so a start cut short is done again by the next.
-auto claim(std::filesystem::path const& dir, std::optional<std::string> const& others, EntityStateOwner const& owner)
-    -> std::error_code
-{
-    std::error_code const moved = others ? change_model(dir, *others, owner) : std::error_code{};
-    return moved ? moved : write_model(dir, entity_state_dir_name(owner.model_id));
-}
-
 /// What @p dir's `model` file says of its files, for the model @p owner. Nothing is changed.
 auto found_in(std::filesystem::path const& dir, EntityStateOwner const& owner) -> EntityStateModel
 {
@@ -171,19 +234,36 @@ auto found_in(std::filesystem::path const& dir, EntityStateOwner const& owner) -
         .under_earlier_id = under_earlier_id};
 }
 
+/// Make @p dir @p owner's, from what was @p found there: the files of another model change
+/// places with @p owner's own, the record says whose descriptors the files name, and `model`
+/// says whose they are last, so a start cut short is done again by the next.
+auto make_own(std::filesystem::path const& dir, EntityStateModel const& found, EntityStateOwner const& owner) -> std::error_code
+{
+    std::string const own = entity_state_dir_name(owner.model_id);
+    std::error_code error = found.set_aside ? change_model(dir, found.previous, owner) : std::error_code{};
+    error = error ? error : record_descriptors(dir, owner);
+    return error || found.previous == own ? error : write_model(dir, own);
+}
+
+/// Whether @p owner's model starts with no files: another model's are in @p dir, as @p found
+/// says, and it left none of its own to take back.
+auto starts_afresh(std::filesystem::path const& dir, EntityStateModel const& found, EntityStateOwner const& owner) -> bool
+{
+    std::error_code ignored;
+    return found.set_aside && !std::filesystem::exists(own_directory(dir, owner), ignored);
+}
+
 }  // namespace
 
 auto settle_entity_state_for_model(std::string const& entity_dir, EntityStateOwner const& owner) -> StatusValue<EntityStateModel>
 {
     std::filesystem::path const dir{entity_dir};
-    auto const found = found_in(dir, owner);
-    if (found.previous == entity_state_dir_name(owner.model_id)) {
-        return found;
-    }
-    auto const others = found.set_aside ? std::optional<std::string>{found.previous} : std::nullopt;
-    if (std::error_code const error = claim(dir, others, owner)) {
+    auto found = found_in(dir, owner);
+    bool const afresh = starts_afresh(dir, found, owner);
+    if (std::error_code const error = make_own(dir, found, owner)) {
         return failure(error);
     }
+    found.carried_over = afresh ? carry_over(directory_of(dir, found.previous), dir, owner) : 0;
     return found;
 }
 

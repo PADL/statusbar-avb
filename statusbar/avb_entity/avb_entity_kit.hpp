@@ -842,6 +842,8 @@ class AvbEntityKit
     void settle_state_for_model();
     /// Say in the log what settle_state_for_model() found, when it is worth a line.
     void note_state_model(StatusValue<EntityStateModel> const& settled);
+    /// Say in a status line how many files set aside the model took a copy of, when it took any.
+    void note_carried_over(size_t carried_over);
     [[nodiscard]] auto static_dest_mac_for(StreamKind kind) const noexcept -> ieee::Eui48;
     /// The descriptor storage handler's CONTROL, streaming and clock source hooks.
     void install_storage_hooks();
