@@ -25,6 +25,7 @@ statusbar_add_module(
   srp_mrp_api_drive_test.cpp
   srp_mrp_applicant_sm_test.cpp
   srp_mrp_pdu_reader_test.cpp
+  srp_mrp_pdu_writer_test.cpp
   srp_mrp_registrar_sm_test.cpp
   srp_mrp_test.cpp
   srp_msrp_participant_test.cpp
