@@ -83,7 +83,9 @@ struct Observer
     /// A VLAN registration was observed (first time or refresh).
     statusbar::sg14::inplace_function<void(uint16_t vid, mrp::Operation op), 64> on_vlan_registered;
 
-    /// A previously-registered VLAN was withdrawn (LvTimer expiry or received Lv).
+    /// A previously-registered VLAN was withdrawn: its Registrar went to Mt,
+    /// when the leavetimer started by a received Lv or LeaveAll expired, or
+    /// when the port restarted. Told once per registration.
     statusbar::sg14::inplace_function<void(uint16_t vid), 64> on_vlan_leave;
 };
 
@@ -695,19 +697,17 @@ class MvrpParticipantT
     }
 
     /// The Applicant and Registrar events of one received value, on its
-    /// record, and the observers told of what the Registrar made of it.
+    /// record, and the observers told of a registration. A received Lv only
+    /// starts the leavetimer (Table 10-4); the Leave is told when it expires
+    /// (on_leave_timer).
     void apply_rx_events(AttributeRecord<VlanIdentifierFirstValue>& rec, detail_mvrp::RxEvents const& rx, TimePoint now)
     {
-        uint16_t const vid = rec.first_value.get_vid();
-        bool const was_registered = (rec.registrar_sm.current_state() == registrar_sm::Def::State::In);
         mrp::dispatch_applicant(rec, rx.applicant, now);
         if (rx.registrar != registrar_sm::Def::Event::Count) {
             mrp::dispatch_registrar(rec, rx.registrar, now, port_.timers());
             auto const n = rec.registrar_ctx.notify;
             if (n == registrar_sm::Notify::New || n == registrar_sm::Notify::Join) {
-                notify_vlan_registered(vid, Operation::Register);
-            } else if (n == registrar_sm::Notify::Leave && was_registered) {
-                notify_vlan_leave(vid);
+                notify_vlan_registered(rec.first_value.get_vid(), Operation::Register);
             }
         }
     }

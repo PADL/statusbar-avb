@@ -30,10 +30,4 @@ void a_start_lvtimer(Context& ctx, TimePoint /*time*/) noexcept
     ctx.lvtimer_request = true;
 }
 
-void a_notify_lv_and_start_lvtimer(Context& ctx, TimePoint /*time*/) noexcept
-{
-    ctx.notify = Notify::Leave;
-    ctx.lvtimer_request = true;
-}
-
 }  // namespace statusbar::srp::mrp::registrar_sm

@@ -53,7 +53,7 @@ enum class Notify : uint8_t
     None = 0,  ///< no notification this pass
     New,       ///< first-time registration observed (rNew! from MT or LV)
     Join,      ///< refresh of an existing registration (rJoinIn/rJoinMt from MT or LV)
-    Leave,     ///< deregistration (LvTimer expiry, Flush, rLv! / rLA! / TxLA! / ReDeclare! from IN)
+    Leave,     ///< deregistration: LvTimer expiry in Lv, or Flush in In or Lv (Table 10-4)
 };
 
 /// Per-attribute Registrar state machine Context.
@@ -120,7 +120,6 @@ void a_notify_new(Context& ctx, TimePoint time) noexcept;
 void a_notify_join(Context& ctx, TimePoint time) noexcept;
 void a_notify_lv(Context& ctx, TimePoint time) noexcept;
 void a_start_lvtimer(Context& ctx, TimePoint time) noexcept;
-void a_notify_lv_and_start_lvtimer(Context& ctx, TimePoint time) noexcept;
 
 //
 // Transition table — IEEE 802.1Q-2014 Clause 10.7.8 Table 10-4.
@@ -168,21 +167,17 @@ constexpr void add_joins(TransitionTable<Def>& t)
 constexpr void add_leaves(TransitionTable<Def>& t)
 {
     // -----------------------------------------------------------------
-    // rLv! — mrp.c:943-961
-    // notify=Lv set unconditionally; state transition only for In.
+    // rLv!, rLA!, txLA! and Re-declare! share one row of IEEE 802.1Q-2022
+    // Table 10-4: In starts the leavetimer and goes to Lv; Lv and Mt do
+    // nothing. None of them sends a Lv indication: a registration ends
+    // only at leavetimer! or Flush!, so an Lv received is reported once,
+    // when its leavetimer expires.
     // -----------------------------------------------------------------
-    t.at(S::In, E::RLeave) = T::action<a_notify_lv_and_start_lvtimer>(S::Lv);
-    t.at(S::Lv, E::RLeave) = T::action<a_notify_lv>(S::Lv);  // self-loop with notify only
-    t.at(S::Mt, E::RLeave) = T::action<a_notify_lv>(S::Mt);  // self-loop with notify only
-
-    // -----------------------------------------------------------------
-    // rLA! and txLA! and ReDeclare! — mrp.c:946-961 (shared, no notify)
-    // State transition only for In; Lv and Mt are no-ops.
-    // -----------------------------------------------------------------
+    t.at(S::In, E::RLeave) = T::action<a_start_lvtimer>(S::Lv);
     t.at(S::In, E::RLeaveAll) = T::action<a_start_lvtimer>(S::Lv);
     t.at(S::In, E::TxLeaveAll) = T::action<a_start_lvtimer>(S::Lv);
     t.at(S::In, E::Redeclare) = T::action<a_start_lvtimer>(S::Lv);
-    // Lv, Mt for all three events: no entry = no-op
+    // Lv, Mt for all four events: no entry = no-op
 }
 
 /// leavetimer! and Flush!
@@ -197,12 +192,11 @@ constexpr void add_timer_and_flush(TransitionTable<Def>& t)
     t.at(S::Lv, E::LvTimer) = T::action<a_notify_lv>(S::Mt);
 
     // -----------------------------------------------------------------
-    // Flush — mrp.c:1017-1030
-    // All three states collapse to Mt with notify=Lv set unconditionally.
+    // Flush! (Table 10-4): In and Lv go to Mt with a Lv indication. Mt has
+    // nothing registered to end, so there it does nothing.
     // -----------------------------------------------------------------
     t.at(S::In, E::Flush) = T::action<a_notify_lv>(S::Mt);
     t.at(S::Lv, E::Flush) = T::action<a_notify_lv>(S::Mt);
-    t.at(S::Mt, E::Flush) = T::action<a_notify_lv>(S::Mt);  // self-loop with notify
 }
 
 }  // namespace table_rows

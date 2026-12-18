@@ -617,6 +617,8 @@ TEST(mvrp_participant, declare_emits_pdu)
     }
 }
 
+// A withdrawn VLAN is told to the observers once, when the leavetimer its Lv
+// started expires (IEEE 802.1Q-2022 Table 10-4), not when the Lv arrives.
 TEST(mvrp_participant, withdraw_notifies_leave)
 {
     MvrpParticipant a{test_mvrp_config(), 0xcc33};
@@ -627,9 +629,9 @@ TEST(mvrp_participant, withdraw_notifies_leave)
     MvrpTestClock c{};
     a.start(c.now);
     b.start(c.now);
-    std::optional<uint16_t> leave_vid{};
+    std::vector<uint16_t> left{};
     Observer obs{};
-    obs.on_vlan_leave = [&](uint16_t vid) { leave_vid = vid; };
+    obs.on_vlan_leave = [&](uint16_t vid) { left.push_back(vid); };
     b.subscribe(obs);
     (void)a.declare_vlan(200, c.now);
     auto t1 = c.advance(std::chrono::milliseconds(250));
@@ -639,12 +641,16 @@ TEST(mvrp_participant, withdraw_notifies_leave)
     auto t2 = c.advance(std::chrono::milliseconds(250));
     a.tick(t2);
     fab.deliver_a_to_b(b, t2);
-    auto t3 = c.advance(std::chrono::milliseconds(1100));
-    b.tick(t3);
-    EXPECT_TRUE(leave_vid.has_value());
-    if (leave_vid.has_value()) {
-        EXPECT_EQ(*leave_vid, 200);
+    EXPECT_TRUE(left.empty());  // the Lv only started B's leavetimer
+    for (int ms = 0; ms < 5000; ms += 10) {
+        auto const t = c.advance(std::chrono::milliseconds(10));
+        a.tick(t);
+        fab.deliver_a_to_b(b, t);
+        b.tick(t);
     }
+    EXPECT_EQ(left.size(), 1U);
+    EXPECT_TRUE(left.size() == 1 && left.front() == 200);
+    EXPECT_FALSE(b.is_vlan_registered(200));
 }
 
 // An MVRPDU with an invalid field is counted (IEEE 802.1Q-2022 10.8): one
@@ -713,17 +719,18 @@ struct MvrpLeaveRig
 
 // IEEE 802.1Q-2022 Table 10-7 by default: the Lv moves B's Registrar IN to LV
 // and its 1 s leavetimer (Clause 10.7.4.2) ends the registration, LV to MT.
+// The leave is told once, at the end (Table 10-4: rLv! sends no Lv).
 TEST(mvrp_participant, a_received_leave_runs_the_default_one_second_leavetimer)
 {
     MvrpLeaveRig rig{};
     EXPECT_TRUE(rig.b.mrp_timers() == srp::mrp::TimerConfig{});
     rig.declare_then_withdraw();
     EXPECT_FALSE(rig.b.is_vlan_registered(300));
-    EXPECT_EQ(rig.leaves, 1);  // the Lv: IN to LV
+    EXPECT_EQ(rig.leaves, 0);  // the Lv: IN to LV, nothing told yet
     rig.b.tick(rig.c.advance(std::chrono::milliseconds(500)));
-    EXPECT_EQ(rig.leaves, 1);  // inside the LeaveTime
+    EXPECT_EQ(rig.leaves, 0);  // inside the LeaveTime
     rig.b.tick(rig.c.advance(std::chrono::milliseconds(600)));
-    EXPECT_EQ(rig.leaves, 2);  // the leavetimer: LV to MT
+    EXPECT_EQ(rig.leaves, 1);  // the leavetimer: LV to MT
 }
 
 // Milan v1.3 4.2.7.1.1 Table 4.3 sets LeaveTime to 5 s for every MRP
@@ -736,11 +743,11 @@ TEST(mvrp_participant, a_five_second_leave_time_holds_the_registration_in_lv_for
     EXPECT_TRUE(rig.b.set_mrp_timers(milan));
     EXPECT_TRUE(rig.b.mrp_timers() == milan);
     rig.declare_then_withdraw();
-    EXPECT_EQ(rig.leaves, 1);  // the Lv: IN to LV
+    EXPECT_EQ(rig.leaves, 0);  // the Lv: IN to LV, nothing told yet
     rig.b.tick(rig.c.advance(std::chrono::milliseconds(4000)));
-    EXPECT_EQ(rig.leaves, 1);  // inside the 5 s LeaveTime
+    EXPECT_EQ(rig.leaves, 0);  // inside the 5 s LeaveTime
     rig.b.tick(rig.c.advance(std::chrono::milliseconds(1100)));
-    EXPECT_EQ(rig.leaves, 2);  // the leavetimer: LV to MT
+    EXPECT_EQ(rig.leaves, 1);  // the leavetimer: LV to MT
 }
 
 // A LeaveAll and a leave expiry in one tick: the LeaveAll moves every In

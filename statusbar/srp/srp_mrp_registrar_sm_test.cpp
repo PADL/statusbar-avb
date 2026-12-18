@@ -87,18 +87,37 @@ TEST(mrp_registrar_sm, rjoinin_from_mt_to_in_notifies_join)
 }
 
 //
-// rLv from In: transition to Lv, notify Leave, request lvtimer start
+// rLv from In: transition to Lv and request the lvtimer, with no Lv
+// indication: the registration ends when the leavetimer expires
+// (IEEE 802.1Q-2022 Table 10-4)
 //
 
-TEST(mrp_registrar_sm, rleave_from_in_to_lv_notifies_leave_and_arms_timer)
+TEST(mrp_registrar_sm, rleave_from_in_to_lv_arms_timer_without_notifying)
 {
     Walker w{};
     w.fire(Def::Event::UCT);   // -> Mt
     w.fire(Def::Event::RNew);  // Mt -> In
     w.fire(Def::Event::RLeave);
     EXPECT_EQ(static_cast<int>(w.machine.current_state()), static_cast<int>(Def::State::Lv));
-    EXPECT_EQ(static_cast<int>(w.ctx.notify), static_cast<int>(Notify::Leave));
+    EXPECT_EQ(static_cast<int>(w.ctx.notify), static_cast<int>(Notify::None));
     EXPECT_TRUE(w.ctx.lvtimer_request);
+}
+
+// rLv in Lv or Mt does nothing (Table 10-4: -x-)
+TEST(mrp_registrar_sm, rleave_in_lv_or_mt_does_nothing)
+{
+    Walker w{};
+    w.fire(Def::Event::UCT);     // -> Mt
+    w.fire(Def::Event::RLeave);  // Mt: nothing
+    EXPECT_EQ(static_cast<int>(w.machine.current_state()), static_cast<int>(Def::State::Mt));
+    EXPECT_EQ(static_cast<int>(w.ctx.notify), static_cast<int>(Notify::None));
+    EXPECT_FALSE(w.ctx.lvtimer_request);
+    w.fire(Def::Event::RNew);    // Mt -> In
+    w.fire(Def::Event::RLeave);  // In -> Lv
+    w.fire(Def::Event::RLeave);  // Lv: nothing
+    EXPECT_EQ(static_cast<int>(w.machine.current_state()), static_cast<int>(Def::State::Lv));
+    EXPECT_EQ(static_cast<int>(w.ctx.notify), static_cast<int>(Notify::None));
+    EXPECT_FALSE(w.ctx.lvtimer_request);
 }
 
 //
@@ -154,13 +173,14 @@ TEST(mrp_registrar_sm, flush_from_in_to_mt_notifies_leave)
     EXPECT_EQ(static_cast<int>(w.ctx.notify), static_cast<int>(Notify::Leave));
 }
 
-TEST(mrp_registrar_sm, flush_from_mt_self_loop_still_notifies_leave)
+// Flush in Mt: nothing was registered, so nothing ends (Table 10-4)
+TEST(mrp_registrar_sm, flush_in_mt_does_not_notify)
 {
     Walker w{};
     w.fire(Def::Event::UCT);  // -> Mt
     w.fire(Def::Event::Flush);
     EXPECT_EQ(static_cast<int>(w.machine.current_state()), static_cast<int>(Def::State::Mt));
-    EXPECT_EQ(static_cast<int>(w.ctx.notify), static_cast<int>(Notify::Leave));
+    EXPECT_EQ(static_cast<int>(w.ctx.notify), static_cast<int>(Notify::None));
 }
 
 TEST_MAIN(statusbar_srp, srp_mrp_registrar_sm_test)
