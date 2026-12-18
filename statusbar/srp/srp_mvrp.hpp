@@ -6,6 +6,7 @@
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/srp/srp_mrp.hpp"
+#include "statusbar/srp/srp_mrp_pdu_reader.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <array>
@@ -78,6 +79,14 @@ struct VlanIdentifierFirstValue
 };
 
 static_assert(sizeof(VlanIdentifierFirstValue) == 2);
+
+/// The FirstValue length of each MVRP attribute type, indexed by type
+/// (IEEE 802.1Q 11.2.3.1.5); 0 for a type MVRP does not define.
+inline constexpr std::array<uint8_t, 2> FIRST_VALUE_LENGTHS{0, VlanIdentifierFirstValue::LENGTH};
+
+/// How an MVRPDU is read (srp_mrp_pdu_reader.hpp): a Message has no
+/// AttributeListLength, and no type carries FourPackedEvents.
+inline constexpr mrp::PduFormat PDU_FORMAT{.first_value_lengths = FIRST_VALUE_LENGTHS};
 
 }  // namespace statusbar::srp::mvrp
 

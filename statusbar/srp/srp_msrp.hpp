@@ -6,6 +6,7 @@
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/srp/srp_mrp.hpp"
+#include "statusbar/srp/srp_mrp_pdu_reader.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/tsn/tsn_stream_id.hpp"
 
@@ -297,6 +298,19 @@ constexpr void increment_first_value(DomainFirstValue& fv) noexcept
     fv.sr_class_priority = static_cast<uint8_t>(fv.sr_class_priority.get() + 1);
 }
 
+/// The FirstValue length of each MSRP attribute type, indexed by type
+/// (IEEE 802.1Q Table 35-2); 0 for a type MSRP does not define.
+inline constexpr std::array<uint8_t, 5> FIRST_VALUE_LENGTHS{
+    0, TalkerAdvertiseFirstValue::LENGTH, TalkerFailedFirstValue::LENGTH, ListenerFirstValue::LENGTH, DomainFirstValue::LENGTH};
+
+/// How an MSRPDU is read (srp_mrp_pdu_reader.hpp): each Message carries an
+/// AttributeListLength (IEEE 802.1Q 35.2.2.3), and a Listener vector its
+/// Declaration Types as FourPackedEvents (35.2.2.7.2).
+inline constexpr mrp::PduFormat PDU_FORMAT{
+    .first_value_lengths = FIRST_VALUE_LENGTHS,
+    .four_packed_type = static_cast<uint8_t>(AttributeType::Listener),
+    .attribute_list_length = true};
+
 }  // namespace statusbar::srp::msrp
 
 // Serialization traits
@@ -320,4 +334,17 @@ struct statusbar::traits::is_serializable_wire_fixed_struct<statusbar::srp::msrp
 namespace statusbar::srp::msrp {
 using protocol::load_unchecked;
 using protocol::store_unchecked;
+
+/// The value at @p index of a vector whose FirstValue is @p first_value:
+/// the FirstValue incremented @p index times (IEEE 802.1Q 10.8.2.7).
+template <class FirstValue>
+[[nodiscard]] constexpr auto nth_value(std::span<uint8_t const> const first_value, uint16_t const index) noexcept -> FirstValue
+{
+    FirstValue fv{};
+    (void)load_unchecked(first_value, &fv);
+    for (uint16_t k = 0; k < index; ++k) {
+        increment_first_value(fv);
+    }
+    return fv;
+}
 }  // namespace statusbar::srp::msrp
