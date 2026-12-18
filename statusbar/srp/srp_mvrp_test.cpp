@@ -704,6 +704,84 @@ TEST(mvrp_participant, a_vector_whose_vids_pass_4094_registers_nothing)
     EXPECT_FALSE(p.is_vlan_registered(4090));
 }
 
+// IEEE 802.1Q-2022 11.2.3.1.7: "All MVRP Participants shall translate the
+// value 0 in a received message to the PVID of the receiving Port."
+namespace {
+
+/// An MVRPDU of one vector: @p values values from @p first_vid, JoinIn each.
+auto join_in_from(uint16_t const first_vid, uint8_t const values) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> pdu{
+        0x00, 0x01, 0x02, 0x00, values, static_cast<uint8_t>(first_vid >> 8U), static_cast<uint8_t>(first_vid)};
+    pdu.insert(pdu.end(), static_cast<size_t>((values + 2) / 3), 43);  // JoinIn in every place
+    pdu.insert(pdu.end(), {0x00, 0x00, 0x00, 0x00});
+    return pdu;
+}
+
+/// The VIDs a participant tells its observer are registered, in order.
+struct Registered
+{
+    explicit Registered(MvrpParticipant& p)
+    {
+        (void)p.subscribe(Observer{.on_vlan_registered = [this](uint16_t const vid, Operation) { vids.push_back(vid); }});
+    }
+    std::vector<uint16_t> vids{};
+};
+
+}  // namespace
+
+TEST(mvrp_participant, a_received_vid_0_names_the_pvid_of_the_port)
+{
+    auto config = test_mvrp_config();
+    config.pvid = 2;
+    MvrpParticipant p{config, 0x4547};
+    Registered registered{p};
+    MvrpTestClock c{};
+    p.start(c.now);
+    p.receive_pdu(join_in_from(0, 1), c.now);
+    EXPECT_TRUE(p.is_vlan_registered(2));
+    EXPECT_FALSE(p.is_vlan_registered(0));
+    EXPECT_EQ(p.vlan_count(), 1U);
+    EXPECT_TRUE(registered.vids == (std::vector<uint16_t>{2}));
+    EXPECT_EQ(p.malformed_pdu_count(), 0U);
+}
+
+// A port told no PVID has nothing to translate to: the value is passed by.
+// It is no invalid field, and the values after it in the vector are taken.
+TEST(mvrp_participant, a_received_vid_0_on_a_port_with_no_pvid_registers_nothing)
+{
+    MvrpParticipant p{test_mvrp_config(), 0x4548};
+    Registered registered{p};
+    MvrpTestClock c{};
+    p.start(c.now);
+    p.receive_pdu(join_in_from(0, 1), c.now);
+    EXPECT_EQ(p.vlan_count(), 0U);
+    EXPECT_FALSE(p.is_vlan_registered(0));
+    EXPECT_TRUE(registered.vids.empty());
+    EXPECT_EQ(p.malformed_pdu_count(), 0U);
+
+    p.receive_pdu(join_in_from(0, 3), c.now);
+    EXPECT_FALSE(p.is_vlan_registered(0));
+    EXPECT_TRUE(p.is_vlan_registered(1));
+    EXPECT_TRUE(p.is_vlan_registered(2));
+    EXPECT_EQ(p.vlan_count(), 2U);
+    EXPECT_EQ(p.malformed_pdu_count(), 0U);
+}
+
+// A PVID outside 1 through 4094 is no PVID.
+TEST(mvrp_participant, a_pvid_out_of_range_is_no_pvid)
+{
+    for (uint16_t const pvid : {uint16_t{0}, uint16_t{4095}, uint16_t{0x1002}}) {
+        auto config = test_mvrp_config();
+        config.pvid = pvid;
+        MvrpParticipant p{config, 0x4549};
+        MvrpTestClock c{};
+        p.start(c.now);
+        p.receive_pdu(join_in_from(0, 1), c.now);
+        EXPECT_EQ(p.vlan_count(), 0U);
+    }
+}
+
 namespace {
 
 /// A declares VLAN 300 to B, then withdraws it and B receives the Lv; B counts

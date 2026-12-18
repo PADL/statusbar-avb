@@ -73,6 +73,14 @@ struct MvrpConfig
     /// The MRP timer durations of this port (IEEE 802.1Q Table 10-7 by
     /// default; see also MvrpParticipant::set_mrp_timers).
     mrp::TimerConfig timers{};
+
+    /// The PVID of this port, 1 through 4094, when it has one. A received
+    /// value of 0 names it: "All MVRP Participants shall translate the value
+    /// 0 in a received message to the PVID of the receiving Port" (IEEE
+    /// 802.1Q-2022 11.2.3.1.7). A port told no PVID has nothing to translate
+    /// to, and a received value of 0 is passed by: it registers nothing, and
+    /// is no invalid field either.
+    std::optional<uint16_t> pvid{};
 };
 
 //
@@ -544,14 +552,27 @@ class MvrpParticipantT
         port_.dispatch_leaveall(mrp::leaveall_sm::Def::Event::RLeaveAll, now);
     }
 
-    void handle_rx_event(uint16_t vid, mrp::AttributeEvent event, TimePoint now)
+    /// The VID a received value of @p vid names: itself, but for 0, which
+    /// names the PVID of this port (IEEE 802.1Q-2022 11.2.3.1.7). nullopt for
+    /// a 0 on a port told no PVID, or one outside 1 through 4094.
+    [[nodiscard]] auto vid_named_by(uint16_t const vid) const noexcept -> std::optional<uint16_t>
+    {
+        if (vid != 0) {
+            return vid;
+        }
+        bool const has_pvid = config_.pvid.has_value() && *config_.pvid >= 1 && *config_.pvid <= MAX_VID;
+        return has_pvid ? config_.pvid : std::nullopt;
+    }
+
+    void handle_rx_event(uint16_t const received_vid, mrp::AttributeEvent event, TimePoint now)
     {
         auto const rx = detail_mvrp::rx_events_for(event);
-        if (rx.applicant == applicant_sm::Def::Event::Count) {
+        auto const vid = vid_named_by(received_vid);
+        if (rx.applicant == applicant_sm::Def::Event::Count || !vid) {
             return;
         }
         // A peer's VLAN with no record to be had is dropped in silence.
-        if (auto* const rec = find_or_create_vlan(vid, vlan_records_for_peer()); rec != nullptr) {
+        if (auto* const rec = find_or_create_vlan(*vid, vlan_records_for_peer()); rec != nullptr) {
             apply_rx_events(*rec, rx, now);
         }
     }
