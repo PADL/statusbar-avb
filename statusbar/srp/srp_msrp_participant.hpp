@@ -44,6 +44,7 @@
 #include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/srp/srp_mrp_attribute.hpp"
 #include "statusbar/srp/srp_mrp_participant.hpp"
+#include "statusbar/srp/srp_mrp_pdu_writer.hpp"
 #include "statusbar/srp/srp_msrp.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/tsn/tsn_error.hpp"
@@ -1133,18 +1134,17 @@ class MsrpParticipantT
     void restore_applicants(ApplicantSnapshot const& before);
     [[nodiscard]] auto transmit_pass_shedding_optional(ApplicantSnapshot const& before, TimePoint now) -> bool;
     [[nodiscard]] auto transmit_pass(ApplicantSnapshot const& before, TimePoint now, bool shed_optional) -> PassResult;
-    [[nodiscard]] auto begin_pdu() -> bool;
+    void transmit_every_type(mrp::PduWriter& pdu, ApplicantSnapshot const& before, TimePoint now, bool shed_optional);
     template <class Table, class Saved>
-    [[nodiscard]] auto transmit_attribute_type(
-        Table& records, Saved const& before, AttributeType type, uint8_t attr_length, TimePoint now, bool shed_optional) -> bool;
+    void transmit_attribute_type(
+        mrp::PduWriter& pdu, Table& records, Saved const& before, AttributeType type, TimePoint now, bool shed_optional);
     template <class Table, class Saved>
     [[nodiscard]] auto append_or_roll_back(
-        Table& records, Saved const& before, AttributeType type, uint8_t attr_length, bool carry_la) -> bool;
+        mrp::PduWriter& pdu, Table& records, Saved const& before, AttributeType type, bool carry_la) -> bool;
     void finish_pdu(bool any_message);
 
     template <typename RecordVec>
-    auto append_attribute_message(
-        MutableBuffer& out, RecordVec& records, AttributeType attr_type, uint8_t attr_length, bool include_leave_all) -> bool;
+    auto append_attribute_message(mrp::PduWriter& pdu, RecordVec& records, AttributeType attr_type, bool include_leave_all) -> bool;
 
     //
     // Lookup helpers (mutable). Return nullptr if the attribute does

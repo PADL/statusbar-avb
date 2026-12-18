@@ -13,10 +13,10 @@
 
 #include "statusbar/srp/srp_msrp_participant.hpp"
 
+#include "statusbar/srp/srp_mrp_pdu_writer.hpp"
 #include "statusbar/status/throw_or_abort.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstdio>  // stderr (diagnostic [srp-mrp] logging)
 #include <optional>
 #include <print>
@@ -49,7 +49,6 @@ inline auto registrar_state_name(registrar_sm::Def::State s) noexcept -> char co
 }
 
 using mrp::AttributeEvent;
-using mrp::VectorAttributeHeader;
 
 /// Translate an internal Applicant sndmsg (New/Join/In/Leave) into the
 /// wire-level AttributeEvent. The Join->JoinIn/JoinMt and In->In/Mt
@@ -111,36 +110,6 @@ void erase_if(Container& c, Pred pred)
     c.erase(std::remove_if(c.begin(), c.end(), pred), c.end());
 }
 
-/// Append a single byte to a MutableBuffer. Returns false if the
-/// buffer has no free space (caller should stop appending and emit
-/// whatever has been produced so far).
-[[nodiscard]] inline auto append_u8(MutableBuffer& buf, uint8_t value) noexcept -> bool
-{
-    std::array<uint8_t, 1> const src{value};
-    return static_cast<bool>(buf.append(std::span<uint8_t const>(src)));
-}
-
-/// Append a big-endian uint16 to a MutableBuffer.
-[[nodiscard]] inline auto append_be16(MutableBuffer& buf, uint16_t value) noexcept -> bool
-{
-    std::array<uint8_t, 2> const src{
-        static_cast<uint8_t>(value >> 8),
-        static_cast<uint8_t>(value & 0xFFU),
-    };
-    return static_cast<bool>(buf.append(std::span<uint8_t const>(src)));
-}
-
-/// @p count octets of zero, all of them or a failure.
-[[nodiscard]] inline auto append_zeros(MutableBuffer& buf, size_t const count) noexcept -> bool
-{
-    for (size_t i = 0; i < count; ++i) {
-        if (!append_u8(buf, 0)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 /// The Talker Failed a Talker Advertise becomes when the latency it reports
 /// has grown (IEEE 802.1Q 35.2.2.8.6): @p fv with Failure Code 7. An end
 /// station names no bridge in the failure.
@@ -157,14 +126,10 @@ void erase_if(Container& c, Pred pred)
 // Convenience using-declarations so method bodies can refer to the
 // mrp helpers and detail_msrp helpers unqualified, matching the
 // pre-templatization code.
-using detail_msrp::append_be16;
-using detail_msrp::append_u8;
-using detail_msrp::append_zeros;
 using detail_msrp::erase_if;
 using detail_msrp::rx_events_for;
 using detail_msrp::translate_sndmsg;
 using mrp::AttributeEvent;
-using mrp::VectorAttributeHeader;
 
 // ============================================================
 // Construction / lifecycle
@@ -1625,236 +1590,173 @@ void MsrpParticipantT<Limits>::handle_domain_rx(
 // PDU encode
 // ============================================================
 
-/// One attribute type's message into @p out. A message that would not fit whole
-/// is skipped and counted in pdu_message_skip_count_; append_or_roll_back sees
-/// the count move and puts the records' Applicants back as the pass found them,
-/// so the next pass dispatches tx! to them again (see transmit_attribute_type).
+namespace {
+
+/// Records that go into one VectorAttribute: @p length of them from
+/// @p begin. A length of 0 is no run.
+struct Run
+{
+    size_t begin{0};
+    size_t length{0};
+};
+
+/// Whether @p rec goes into this pass's message: its Applicant has a message
+/// to send, and the attribute is ours to send.
+///
+/// End-station MAD-only participant: only attributes WE declared
+/// (operation==Declare) are transmitted. Registered peer attributes
+/// (operation==Register) are tracked by the Registrar -- so we learn remote
+/// streams and can send Listener Ready -- but must never be re-declared on
+/// the wire. Re-declaring a registered attribute is the MAP (propagation)
+/// behaviour of a bridge port, not an end station: the observer applicant
+/// states (Ao/Qo) fire the *optional* sIn (a_tx_in_optional), which on a
+/// shared medium refreshes a shared registrar but on a point-to-point AVB
+/// link is pure noise -- and worse, makes the bridge see a second source for
+/// that StreamID and reject the reservation with TalkerFailed
+/// (SrClassPriorityMismatch).
+///
+/// Sticky-Listener exception: with @p redeclare_registered, registered
+/// attributes ARE re-emitted (the cfea332 echo, for the Listener type only
+/// -- safe because a Listener has no two-source conflict). See
+/// set_redeclare_registered_listeners() for the rationale (node-e -> the DSP
+/// processor).
+template <class Record>
+auto goes_out(Record const& rec, bool const redeclare_registered) noexcept -> bool
+{
+    return rec.applicant_ctx.tx_pending && (rec.operation == Operation::Declare || redeclare_registered);
+}
+
+/// The records after @p begin that share its vector: each one's FirstValue
+/// the one before it passed through increment_first_value() (the 35.1.11
+/// increment chain), and each one going out. 0 when @p begin is past the
+/// table.
+template <class Table>
+auto run_length_at(Table const& records, size_t const begin, bool const redeclare_registered) noexcept -> size_t
+{
+    if (begin >= records.size()) {
+        return 0;
+    }
+    size_t length = 1;
+    auto expected = records[begin].first_value;
+    increment_first_value(expected);
+    while (begin + length < records.size() && goes_out(records[begin + length], redeclare_registered) &&
+           records[begin + length].first_value == expected) {
+        ++length;
+        increment_first_value(expected);
+    }
+    return length;
+}
+
+/// The next run at or after @p from: a maximal sequence of records that go
+/// out and whose FirstValues chain. It becomes ONE VectorAttribute with
+/// NumberOfValues == its length; a record that cannot chain is a run of one.
+template <class Table>
+auto next_run(Table const& records, size_t const from, bool const redeclare_registered) noexcept -> Run
+{
+    size_t begin = from;
+    while (begin < records.size() && !goes_out(records[begin], redeclare_registered)) {
+        ++begin;
+    }
+    return Run{.begin = begin, .length = run_length_at(records, begin, redeclare_registered)};
+}
+
+/// The AttributeEvent @p rec's Applicant sends.
+template <class Record>
+auto event_of(Record const& rec) noexcept -> AttributeEvent
+{
+    bool reg_in = false;
+    if constexpr (requires { rec.registrar_is_in(); }) {
+        reg_in = rec.registrar_is_in();
+    }
+    return translate_sndmsg(rec.applicant_ctx.send_msg, reg_in);
+}
+
+/// The FourPackedType of @p rec: a Listener's Declaration Type, 0 for a
+/// record of any other type.
+template <class Record>
+auto four_packed_of(Record const& rec) noexcept -> uint8_t
+{
+    if constexpr (requires { rec.substate; }) {
+        return static_cast<uint8_t>(rec.substate);
+    } else {
+        return 0;
+    }
+}
+
+/// One VectorAttribute for @p run: its first record's FirstValue, then each
+/// record's event and, for a Listener, its Declaration Type. Once it is in,
+/// the records' transmits are consumed, so the next build does not send
+/// them again.
+template <class Table>
+auto write_run(mrp::PduMessageWriter& message, Table& records, Run const run, bool const leave_all) -> Status
+{
+    auto const wrote = message.vector(
+        leave_all,
+        run.length,
+        mrp::first_value_octets(records[run.begin].first_value),
+        [&](size_t const i) { return event_of(records[run.begin + i]); },
+        [&](size_t const i) { return four_packed_of(records[run.begin + i]); });
+    for (size_t i = 0; wrote && i < run.length; ++i) {
+        records[run.begin + i].applicant_ctx.clear_outputs();
+    }
+    return wrote;
+}
+
+/// One VectorAttribute per run of @p records, the first carrying the
+/// LeaveAll when @p leave_all. A LeaveAll with no run to ride goes out by
+/// itself: the "LeaveAll-only" case of an LvaTimer expiry on an empty table.
+template <class Table>
+auto write_runs(mrp::PduMessageWriter& message, Table& records, bool const redeclare_registered, bool const leave_all) -> Status
+{
+    for (Run run = next_run(records, 0, redeclare_registered); run.length != 0;
+         run = next_run(records, run.begin + run.length, redeclare_registered)) {
+        bool const first = message.vector_count() == 0;
+        if (auto const wrote = write_run(message, records, run, leave_all && first); !wrote) {
+            return wrote;
+        }
+    }
+    return leave_all && message.vector_count() == 0 ? message.leave_all() : success();
+}
+
+/// Clear the transmit a record has pending but does not send (a registered
+/// peer attribute whose observer applicant fired the optional sIn, a value
+/// of ours that has left and answers a LeaveAll from LO). No run takes it,
+/// so it is cleared here, whether a message is written or not, to keep the
+/// flag from lingering into the next pass: a held Talker Advertise reads a
+/// flag left set as its Lv still owed and never takes its new value.
+template <class Table>
+void drop_transmits_not_sent(Table& records, bool const redeclare_registered) noexcept
+{
+    for (auto& rec : records) {
+        if (rec.applicant_ctx.tx_pending && !goes_out(rec, redeclare_registered)) {
+            rec.applicant_ctx.clear_outputs();
+        }
+    }
+}
+
+}  // namespace
+
+/// One attribute type's Message into @p pdu, whole: the writer keeps room
+/// for its EndMark and the PDU's, and sets its AttributeListLength once its
+/// vectors are in. A Message that does not fit is taken out again and
+/// counted in pdu_message_skip_count_; append_or_roll_back sees the count
+/// move and puts the records' Applicants back as the pass found them, so the
+/// next pass dispatches tx! to them again (see transmit_attribute_type).
+/// False when no Message went in.
 template <class Limits>
 template <typename RecordVec>
 auto MsrpParticipantT<Limits>::append_attribute_message(
-    MutableBuffer& out, RecordVec& records, AttributeType attr_type, uint8_t attr_length, bool include_leave_all) -> bool
-{  // NOLINT(statusbar-block-statements): the length written first and the vectors after it walk the same runs
-    // Count how many records actually want to tx in this pass. End-station
-    // MAD-only participant: only attributes WE declared (operation==Declare) are
-    // transmitted. Registered peer attributes (operation==Register) are tracked
-    // by the Registrar -- so we learn remote streams and can send Listener Ready
-    // -- but must never be re-declared on the wire. Re-declaring a registered
-    // attribute is the MAP (propagation) behaviour of a bridge port, not an end
-    // station: the observer applicant states (Ao/Qo) fire the *optional* sIn
-    // (a_tx_in_optional), which on a shared medium refreshes a shared registrar
-    // but on a point-to-point AVB link is pure noise -- and worse, makes the
-    // bridge see a second source for that StreamID and reject the reservation
-    // with TalkerFailed (SrClassPriorityMismatch). So we never emit Register
-    // records; see the matching skip in the emit loop below.
-    //
-    // Sticky-Listener exception: when redeclare_registered_listeners_ is set,
-    // registered Listener attributes ARE re-emitted (the cfea332 echo, for the
-    // Listener type only -- safe because a Listener has no two-source conflict).
-    // See set_redeclare_registered_listeners() for the rationale (node-e -> the DSP processor).
-    bool const allow_register_redeclare = redeclare_registered_listeners_ && (attr_type == AttributeType::Listener);
-    auto const may_emit = [&](auto const& rec) { return rec.operation == Operation::Declare || allow_register_redeclare; };
-    // A run is a maximal sequence of records that (a) want to tx this pass, (b)
-    // we may emit, and (c) whose FirstValues form a 35.1.11 increment chain --
-    // each is the previous one passed through increment_first_value(). A run is
-    // coalesced into ONE VectorAttribute with NumberOfValues == run length (one
-    // ThreePackedEvent per value, plus one FourPackedDeclaration per value for
-    // Listener). Records that cannot chain emit as singleton vectors.
-    //
-    // next_run(recs, from, out_len) returns the start index of the next run at or
-    // after `from` (skipping not-pending / non-emittable records), or recs.size()
-    // when none remain; out_len receives the run length.
-    auto next_run = [&](auto const& recs, size_t from, size_t& out_len) -> size_t {
-        size_t const n = recs.size();
-        size_t i = from;
-        while (i < n && !(recs[i].applicant_ctx.tx_pending && may_emit(recs[i]))) {
-            ++i;
-        }
-        if (i >= n) {
-            out_len = 0;
-            return n;
-        }
-        size_t len = 1;
-        auto expected = recs[i].first_value;
-        increment_first_value(expected);
-        size_t j = i + 1;
-        while (j < n && recs[j].applicant_ctx.tx_pending && may_emit(recs[j]) && recs[j].first_value == expected) {
-            ++len;
-            increment_first_value(expected);
-            ++j;
-        }
-        out_len = len;
-        return i;
-    };
-
-    bool const is_listener_attr = (attr_type == AttributeType::Listener);
-
-    // The byte cost of one emitted run of length L, and the code that actually emits
-    // it, are defined as a pair right here so the size pass and the emit pass below
-    // cannot drift out of sync (the classic "two loops that must match" hazard). A run
-    // costs: VectorHeader(2) + FirstValue(attr_length) + ThreePackedEvents(ceil(L/3))
-    // [+ FourPackedDeclarations(ceil(L/4)) for Listener]. emit_run writes exactly that.
-    auto const run_encoded_size = [&](size_t run_len) -> size_t {
-        return size_t{2} + size_t{attr_length} + mrp::threepacked_octet_count(run_len) +
-            (is_listener_attr ? mrp::fourpacked_octet_count(run_len) : size_t{0});
-    };
-
-    // Emit one VectorAttribute for the run [s, s+run_len): the VectorAttributeHeader
-    // (leave_all_flag | num_values), the run's base FirstValue, the ThreePacked event
-    // octets (one AttributeEvent per value, Mt fillers in the last octet), and -- for
-    // Listener only -- the FourPacked declaration octets (Ignore fillers). Returns
-    // false if any append hit the buffer cap. Must write exactly run_encoded_size(L).
-    auto emit_run = [&](size_t s, size_t run_len, bool leave_all_flag) -> bool {
-        VectorAttributeHeader vh{};
-        vh.set(leave_all_flag, static_cast<uint16_t>(run_len));
-        if (!append_be16(out, vh.vector_header.get())) {
-            return false;
-        }
-        std::array<uint8_t, 64> fv_buf{};  // 34 bytes is the largest (TalkerFailed)
-        auto const fv_span = std::span<uint8_t>(fv_buf.data(), attr_length);
-        (void)store_unchecked(fv_span, records[s].first_value);
-        if (!static_cast<bool>(out.append(std::span<uint8_t const>(fv_span.data(), attr_length)))) {
-            return false;
-        }
-        auto event_at = [&](size_t k) -> AttributeEvent {
-            if (k >= run_len) {
-                return AttributeEvent::Mt;
-            }
-            auto const& rec = records[s + k];
-            bool reg_in = false;
-            if constexpr (requires { rec.registrar_is_in(); }) {
-                reg_in = rec.registrar_is_in();
-            }
-            return detail_msrp::translate_sndmsg(rec.applicant_ctx.send_msg, reg_in);
-        };
-        for (size_t o = 0; o < run_len; o += 3) {
-            if (!append_u8(out, mrp::pack3_events(event_at(o), event_at(o + 1), event_at(o + 2)))) {
-                return false;
-            }
-        }
-        if (is_listener_attr) {
-            auto decl_at = [&](size_t k) -> uint8_t {
-                if (k >= run_len) {
-                    return 0;
-                }
-                auto const& rec = records[s + k];
-                if constexpr (requires { rec.substate; }) {
-                    return static_cast<uint8_t>(rec.substate);
-                } else {
-                    return 0;
-                }
-            };
-            for (size_t o = 0; o < run_len; o += 4) {
-                if (!append_u8(out, mrp::pack4_declarations(decl_at(o), decl_at(o + 1), decl_at(o + 2), decl_at(o + 3)))) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    };
-
-    // Pre-compute AttributeListLength (IEEE 802.1Q-2014 Clause 10.8.2.3): byte count of
-    // the VectorAttributes plus the trailing EndMark (2 octets), summing run_encoded_size
-    // over the same runs the emit pass will write.
-    size_t attr_list_length = size_t{2};  // trailing EndMark
-    size_t run_count = 0;
-    for (size_t run_len = 0, s = next_run(records, 0, run_len); s < records.size(); s = next_run(records, s + run_len, run_len)) {
-        ++run_count;
-        attr_list_length += run_encoded_size(run_len);
-    }
-
-    // Clear stale tx flags on records we will NOT emit (registered peer
-    // attributes whose observer applicant fired the optional sIn, a value of
-    // ours that has left and answers a LeaveAll from LO). next_run skips them,
-    // so clear here, whether a message is written or not, to keep the flag from
-    // lingering into the next pass: a held Talker Advertise reads a flag left
-    // set as its Lv still owed and never takes its new value. See the
-    // count-loop comment above for why an end station never re-declares a
-    // registered attribute.
-    for (auto& rec : records) {
-        if (rec.applicant_ctx.tx_pending && !may_emit(rec)) {
-            rec.applicant_ctx.tx_pending = false;
-            rec.applicant_ctx.send_msg = applicant_sm::SendMessage::None;
-            rec.applicant_ctx.encode = applicant_sm::Encoding::None;
-        }
-    }
-
-    // If no attributes want to tx and we don't need to broadcast a
-    // LeaveAll, skip the whole message.
-    if (run_count == 0 && !include_leave_all) {
-        return false;
-    }
-    if (run_count == 0 && include_leave_all) {
-        // Empty-vector LeaveAll: VectorHeader(2) and a FirstValue, which is there though NumberOfValues
-        // is 0 and the receiver ignores it (IEEE 802.1Q-2022 10.8.2.8 f); no events.
-        attr_list_length += size_t{2} + attr_length;
-    }
-    if (attr_list_length > 0xFFFFU) {
-        return false;
-    }
-
-    // The WHOLE message must fit before we commit its header. The header writes
-    // attribute_list_length up front; if a later vector append then hit the buffer
-    // cap and we bailed mid-message, the header would promise more bytes than we
-    // wrote and a receiver seeking by attribute_list_length would read the next
-    // message as vector garbage. Message = attribute_type(1) + attribute_length(1) +
-    // attribute_list_length(2) + attribute_list(attr_list_length); reserve 2 more
-    // for the trailing PDU EndMark. If it won't fit, skip the whole message --
-    // tx_pending stays set on its records, so MRP retransmits it in a later PDU.
-    if ((size_t{4} + attr_list_length + size_t{2}) > out.available_space()) {
+    mrp::PduWriter& pdu, RecordVec& records, AttributeType attr_type, bool include_leave_all) -> bool
+{
+    bool const redeclare_registered = redeclare_registered_listeners_ && (attr_type == AttributeType::Listener);
+    drop_transmits_not_sent(records, redeclare_registered);
+    auto const wrote = pdu.message(static_cast<uint8_t>(attr_type), [&](mrp::PduMessageWriter& message) {
+        return write_runs(message, records, redeclare_registered, include_leave_all);
+    });
+    if (wrote == mrp::PduMessageWrite::Dropped) {
         ++pdu_message_skip_count_;
-        return false;
     }
-
-    // AttributeListHeader: attribute_type, attribute_length, attribute_list_length
-    if (!append_u8(out, static_cast<uint8_t>(attr_type))) {
-        return false;
-    }
-    if (!append_u8(out, attr_length)) {
-        return false;
-    }
-    if (!append_be16(out, static_cast<uint16_t>(attr_list_length))) {
-        return false;
-    }
-
-    // Emit one VectorAttribute per run (coalescing increment chains), or a single
-    // empty LeaveAll vector below if a LeaveAll is owed but nothing wants to tx.
-    // The LeaveAll flag rides the first vector emitted.
-    bool leave_all_emitted = !include_leave_all;
-    bool any_vector_emitted = false;
-
-    for (size_t run_len = 0, s = next_run(records, 0, run_len); s < records.size(); s = next_run(records, s + run_len, run_len)) {
-        // The LeaveAll flag rides the first vector emitted.
-        if (!emit_run(s, run_len, !leave_all_emitted)) {
-            return any_vector_emitted;
-        }
-        leave_all_emitted = true;
-        any_vector_emitted = true;
-
-        // Clear tx_pending across the whole run so the next build doesn't re-emit.
-        for (size_t k = 0; k < run_len; ++k) {
-            auto& rec = records[s + k];
-            rec.applicant_ctx.tx_pending = false;
-            rec.applicant_ctx.send_msg = applicant_sm::SendMessage::None;
-            rec.applicant_ctx.encode = applicant_sm::Encoding::None;
-        }
-    }
-
-    // If we needed to emit a LeaveAll but no attributes produced a tx,
-    // synthesize an empty-vector LeaveAll. This is the "LeaveAll-only"
-    // PDU case used on LvaTimer expiry when the database is empty.
-    if (include_leave_all && !any_vector_emitted) {
-        VectorAttributeHeader vh{};
-        vh.set(true, 0);  // leave_all flag set, num_values = 0
-        if (!append_be16(out, vh.vector_header.get()) || !append_zeros(out, attr_length)) {
-            return false;
-        }
-    }
-
-    // VectorAttribute list EndMark
-    if (!append_be16(out, mrp::END_MARK)) {
-        return any_vector_emitted || include_leave_all;
-    }
-    return true;
+    return wrote == mrp::PduMessageWrite::Written;
 }
 
 /// One transmit pass: the PDU, then whatever the PDU's going out has
@@ -1976,46 +1878,26 @@ auto MsrpParticipantT<Limits>::transmit_pass_shedding_optional(ApplicantSnapshot
 
 /// One message per attribute type, each type's Applicants given tx! as its
 /// message is built, in the PDU's order. Each type that owes a LeaveAll
-/// (leaveall_owed_) has it in its message.
+/// (leaveall_owed_) has it in its message. The PDU is built in the
+/// participant's pre-allocated buffer (no per-tx heap) and is whole when the
+/// pass returns: a pass that follows starts it again.
 template <class Limits>
 auto MsrpParticipantT<Limits>::transmit_pass(ApplicantSnapshot const& before, TimePoint now, bool shed_optional) -> PassResult
 {
     size_t const skips_before = pdu_message_skip_count_;
-    bool any_message = false;
-    if (begin_pdu()) {
-        any_message |= transmit_attribute_type(
-            talker_adv_,
-            before.talker_adv,
-            AttributeType::TalkerAdvertise,
-            static_cast<uint8_t>(AttributeLength::TalkerAdvertise),
-            now,
-            shed_optional);
-        any_message |= transmit_attribute_type(
-            talker_failed_,
-            before.talker_failed,
-            AttributeType::TalkerFailed,
-            static_cast<uint8_t>(AttributeLength::TalkerFailed),
-            now,
-            shed_optional);
-        any_message |= transmit_attribute_type(
-            listeners_,
-            before.listeners,
-            AttributeType::Listener,
-            static_cast<uint8_t>(AttributeLength::Listener),
-            now,
-            shed_optional);
-        any_message |= transmit_attribute_type(
-            domains_, before.domains, AttributeType::Domain, static_cast<uint8_t>(AttributeLength::Domain), now, shed_optional);
-    }
-    return PassResult{.any_message = any_message, .skipped = pdu_message_skip_count_ != skips_before};
+    auto const pdu = mrp::write_pdu(
+        pdu_buffer_, PDU_FORMAT, [&](mrp::PduWriter& messages) { transmit_every_type(messages, before, now, shed_optional); });
+    return PassResult{.any_message = !pdu.empty(), .skipped = pdu_message_skip_count_ != skips_before};
 }
 
-/// The PDU's head in the participant's pre-allocated buffer (no per-tx heap).
 template <class Limits>
-auto MsrpParticipantT<Limits>::begin_pdu() -> bool
+void MsrpParticipantT<Limits>::transmit_every_type(
+    mrp::PduWriter& pdu, ApplicantSnapshot const& before, TimePoint now, bool shed_optional)
 {
-    pdu_buffer_.rewind();
-    return append_u8(pdu_buffer_, PROTOCOL_VERSION);
+    transmit_attribute_type(pdu, talker_adv_, before.talker_adv, AttributeType::TalkerAdvertise, now, shed_optional);
+    transmit_attribute_type(pdu, talker_failed_, before.talker_failed, AttributeType::TalkerFailed, now, shed_optional);
+    transmit_attribute_type(pdu, listeners_, before.listeners, AttributeType::Listener, now, shed_optional);
+    transmit_attribute_type(pdu, domains_, before.domains, AttributeType::Domain, now, shed_optional);
 }
 
 /// One attribute type's share of a transmit pass: tx! to its Applicants, then
@@ -2032,8 +1914,8 @@ auto MsrpParticipantT<Limits>::begin_pdu() -> bool
 /// out: a value this port has withdrawn is not put on the wire again as Mt.
 template <class Limits>
 template <class Table, class Saved>
-auto MsrpParticipantT<Limits>::transmit_attribute_type(
-    Table& records, Saved const& before, AttributeType type, uint8_t attr_length, TimePoint now, bool shed_optional) -> bool
+void MsrpParticipantT<Limits>::transmit_attribute_type(
+    mrp::PduWriter& pdu, Table& records, Saved const& before, AttributeType type, TimePoint now, bool shed_optional)
 {
     for (auto& rec : records) {
         mrp::dispatch_applicant_tx(rec, now);
@@ -2044,11 +1926,10 @@ auto MsrpParticipantT<Limits>::transmit_attribute_type(
     }
     uint8_t const bit = leaveall_bit(type);
     bool const carry_la = (leaveall_owed_ & bit) != 0;
-    bool const emitted = append_or_roll_back(records, before, type, attr_length, carry_la);
+    bool const emitted = append_or_roll_back(pdu, records, before, type, carry_la);
     if (carry_la && emitted) {
         leaveall_owed_ = static_cast<uint8_t>(leaveall_owed_ & ~bit);
     }
-    return emitted;
 }
 
 /// The message into the PDU, or, when it did not fit, the Applicants back to
@@ -2056,10 +1937,10 @@ auto MsrpParticipantT<Limits>::transmit_attribute_type(
 template <class Limits>
 template <class Table, class Saved>
 auto MsrpParticipantT<Limits>::append_or_roll_back(
-    Table& records, Saved const& before, AttributeType type, uint8_t attr_length, bool carry_la) -> bool
+    mrp::PduWriter& pdu, Table& records, Saved const& before, AttributeType type, bool carry_la) -> bool
 {
     size_t const skips_before = pdu_message_skip_count_;
-    bool const emitted = append_attribute_message(pdu_buffer_, records, type, attr_length, carry_la);
+    bool const emitted = append_attribute_message(pdu, records, type, carry_la);
     if (pdu_message_skip_count_ != skips_before) {
         restore_applicants_of(records, before);
         return false;
@@ -2067,15 +1948,13 @@ auto MsrpParticipantT<Limits>::append_or_roll_back(
     return emitted;
 }
 
-/// The PDU's tail: the final EndMark, and the send.
+/// The PDU the pass built, to whoever sends.
 template <class Limits>
 void MsrpParticipantT<Limits>::finish_pdu(bool any_message)
 {
     if (!any_message) {
         return;
     }
-    // Final message EndMark
-    (void)append_be16(pdu_buffer_, mrp::END_MARK);
     if (send_pdu_) {
         (void)send_pdu_(pdu_buffer_.get_span());
     }
