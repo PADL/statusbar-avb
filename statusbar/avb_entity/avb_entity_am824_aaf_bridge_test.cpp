@@ -1076,6 +1076,40 @@ TEST(entity_model_id, the_ids_earlier_releases_gave_a_model_are_known)
     EXPECT_TRUE(!std::ranges::contains(earlier, derived_entity_model_id(blob, "2021", true)));
 }
 
+// What saved state records of a model: every descriptor but the ENTITY, each with a hash that follows
+// its octets, the ATDECC version and the profile, and nothing else.
+TEST(entity_model_id, the_descriptors_of_a_model_are_recorded_without_its_entity_descriptor)
+{
+    using namespace atdecc::aem;
+    auto const blob = config_with("entity_audio_aaf.bin").descriptor_storage_blob;
+    auto const recorded = model_descriptors_of(blob, "2021", true);
+    size_t in_blob = 0;
+    DescriptorStorage::create(blob)->for_every_descriptor(
+        [&in_blob](uint16_t, uint16_t, uint16_t, std::span<uint8_t const>) { ++in_blob; });
+    EXPECT_TRUE(in_blob > 20);
+    EXPECT_EQ(recorded.size(), in_blob - 1);
+    EXPECT_FALSE(std::ranges::contains(recorded, DESCRIPTOR_ENTITY, &ModelDescriptor::type));
+    EXPECT_TRUE(std::ranges::contains(recorded, DESCRIPTOR_STREAM_INPUT, &ModelDescriptor::type));
+
+    // A release's version string changes nothing of it; an octet of one descriptor changes that one.
+    EXPECT_TRUE(model_descriptors_of(with_firmware_version(blob, "9.9.9"), "2021", true) == recorded);
+    auto edited = blob;
+    auto const input = *DescriptorStorage::create(blob)->get_descriptor(0, DESCRIPTOR_STREAM_INPUT, 0);
+    edited[static_cast<size_t>(input.data() - blob.data()) + 4U] ^= 0x01U;  // in its object_name
+    auto const of_edited = model_descriptors_of(edited, "2021", true);
+    EXPECT_EQ(of_edited.size(), recorded.size());
+    EXPECT_EQ(std::ranges::count_if(of_edited, [&recorded](ModelDescriptor const& d) { return !holds_unchanged(recorded, d); }), 1);
+    EXPECT_FALSE(object_unchanged(recorded, of_edited, DESCRIPTOR_STREAM_INPUT, 0));
+    EXPECT_TRUE(object_unchanged(recorded, of_edited, DESCRIPTOR_STREAM_OUTPUT, 0));
+
+    // The version and the profile change what a controller reads of every descriptor.
+    for (auto const& other : {model_descriptors_of(blob, "2016", true), model_descriptors_of(blob, "2021", false)}) {
+        EXPECT_EQ(other.size(), recorded.size());
+        EXPECT_TRUE(std::ranges::none_of(other, [&recorded](ModelDescriptor const& d) { return holds_unchanged(recorded, d); }));
+    }
+    EXPECT_TRUE(model_descriptors_of({}, "2021", true).empty());
+}
+
 // The bridge's models each report an ID of their own when the configuration gives none, in the ENTITY
 // descriptor and so in ADP; one the configuration gives stands; and nothing a controller sets moves it.
 TEST(entity_model_id, each_model_reports_its_own_unless_the_configuration_gives_one)

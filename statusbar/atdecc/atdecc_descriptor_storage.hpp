@@ -240,6 +240,22 @@ class DescriptorStorage
         }
     }
 
+    /// Call @p fn(descriptor_type, configuration_index, descriptor_index, bytes)
+    /// for each descriptor the blob holds, of every type, in table order. The
+    /// bytes are empty for an entry whose bytes lie outside the blob.
+    template <typename Fn>
+    void for_every_descriptor(Fn&& fn) const
+    {
+        auto const count = static_cast<uint32_t>(header_.toc_count);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto const entry = toc_entry(i);
+            fn(static_cast<uint16_t>(entry.descriptor_type),
+               static_cast<uint16_t>(entry.configuration_index),
+               static_cast<uint16_t>(entry.descriptor_index),
+               bytes_of(entry));
+        }
+    }
+
     /// How many descriptors of @p type the blob holds, an index that several
     /// configurations share counted once: the room a table kept by descriptor
     /// index needs for them.

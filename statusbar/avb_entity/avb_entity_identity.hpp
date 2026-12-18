@@ -12,6 +12,7 @@
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
+#include "statusbar/avb_entity/avb_entity_state_carry.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/ieee/ieee_ethernet.hpp"
 #include "statusbar/logging/logging.hpp"
@@ -168,6 +169,30 @@ inline constexpr std::array<std::string_view, 5> RELEASES_OF_WHOLE_BLOB_MODEL_ID
         ids[i + 1] = derived_entity_model_id_of_hash(model_hash(blob, RELEASES_OF_WHOLE_BLOB_MODEL_IDS[i]), atdecc_version, milan);
     }
     return ids;
+}
+
+/// The descriptors of the model in @p blob as its saved state records them (ModelDescriptor,
+/// avb_entity_state_carry.hpp): each with a hash of its octets, of the @p atdecc_version it is
+/// sent in and of the profile, so a change of any of the three is a change of the descriptor.
+/// The ENTITY descriptor is left out: it holds what is the device's and the build's, and nothing
+/// saved for one model names it. Empty where @p blob is no descriptor storage.
+[[nodiscard]] inline auto model_descriptors_of(
+    std::span<uint8_t const> const blob, std::string_view const atdecc_version, bool const milan) -> ModelDescriptors
+{
+    ModelDescriptors found{};
+    auto const storage = atdecc::aem::DescriptorStorage::create(blob);
+    if (!storage.has_value()) {
+        return found;
+    }
+    std::string_view const profile = milan ? "milan" : "ieee";
+    storage->for_every_descriptor(
+        [&](uint16_t const type, uint16_t const configuration, uint16_t const index, std::span<uint8_t const> const bytes) {
+            if (type != atdecc::aem::DESCRIPTOR_ENTITY) {
+                uint64_t const hash = fnv1a_64(profile, fnv1a_64(atdecc_version, fnv1a_64(bytes)));
+                found.push_back({.configuration = configuration, .type = type, .index = index, .hash = hash});
+            }
+        });
+    return found;
 }
 
 /// The entity model ID @p config's entity reports: the one it gives ([entity] model_id), else the one
