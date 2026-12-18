@@ -3436,6 +3436,20 @@ TEST(msrp_participant, a_settled_declaration_goes_out_again_only_with_a_leaveall
     EXPECT_FALSE(test_support::listener_carried(fab.a_to_b).empty());
 }
 
+// start() gives the port periodicDisabled! (IEEE 802.1Q-2022 10.7.5.24), on
+// the first start and on every start after a stop: the earliest timer is
+// the leavealltimer (LeaveAllTime 10 s), never a periodictimer 1 s out.
+TEST(msrp_participant, a_start_leaves_no_periodictimer_running)
+{
+    MsrpParticipant a{test_msrp_config(), 0xaa12};
+    TestClock clock{};
+    a.start(clock.now);
+    EXPECT_TRUE(a.next_deadline() - clock.now > std::chrono::seconds(5));
+    a.stop();
+    a.start(clock.advance(std::chrono::seconds(1)));
+    EXPECT_TRUE(a.next_deadline() - clock.now > std::chrono::seconds(5));
+}
+
 //
 // Multi-value VectorAttribute decode (AVnu MSRP.End.c.35.1.11): a vector with
 // NumberOfValues > 1 carries ONE FirstValue; each subsequent value is the
