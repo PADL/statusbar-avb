@@ -49,7 +49,6 @@ inline auto registrar_state_name(registrar_sm::Def::State s) noexcept -> char co
 }
 
 using mrp::AttributeEvent;
-using mrp::AttributeListHeader;
 using mrp::VectorAttributeHeader;
 
 /// Translate an internal Applicant sndmsg (New/Join/In/Leave) into the
@@ -165,7 +164,6 @@ using detail_msrp::erase_if;
 using detail_msrp::rx_events_for;
 using detail_msrp::translate_sndmsg;
 using mrp::AttributeEvent;
-using mrp::AttributeListHeader;
 using mrp::VectorAttributeHeader;
 
 // ============================================================

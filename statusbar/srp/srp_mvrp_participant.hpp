@@ -92,7 +92,6 @@ struct Observer
 namespace detail_mvrp {
 
 using mrp::AttributeEvent;
-using mrp::AttributeListHeader;
 using mrp::VectorAttributeHeader;
 
 namespace applicant_sm = mrp::applicant_sm;
@@ -345,12 +344,12 @@ class MvrpParticipantT
     /// taken, as the same clause allows.
     void receive_pdu(std::span<uint8_t const> pdu, TimePoint now)
     {
-        if (pdu.empty() || pdu[0] != PROTOCOL_VERSION) {
+        RxVisitor visitor{{}, *this, now};
+        mrp::PduRead const read = mrp::read_pdu(pdu, PDU_FORMAT, visitor);
+        if (read == mrp::PduRead::NotOurs) {
             return;
         }
-        if (pdu.size() < 3 || !decode_messages(pdu, now)) {  // the version and an EndMark at least
-            ++malformed_pdu_count_;
-        }
+        malformed_pdu_count_ += mrp::is_malformed(read) ? 1 : 0;
         port_.timers().start_join(now);
     }
 
@@ -530,136 +529,28 @@ class MvrpParticipantT
 
     // --- PDU processing ---
 
-    /// The Messages of @p pdu, from the first: up to the PDU's EndMark, its end, or the first
-    /// invalid field, where the rest of the PDU is discarded.
-    /// False when an invalid field cut the PDU short (malformed_pdu_count).
-    [[nodiscard]] auto decode_messages(std::span<uint8_t const> pdu, TimePoint now) -> bool
+    /// What mrp::read_pdu() reads of a received MVRPDU (srp_mrp_pdu_reader.hpp), handed to the
+    /// participant. Nothing of a vector is acted on before its fields are known to be whole: then
+    /// its LeaveAll, then its events in order, each to the VID after the one before.
+    struct RxVisitor : mrp::PduVisitor
     {
-        size_t pos = 1;
-        while (pos + 2 <= pdu.size() && mrp::read_doublet_at(pdu, pos) != mrp::END_MARK) {
-            if (!decode_message(pdu, pos, now)) {
-                return false;
+        MvrpParticipantT& participant;
+        TimePoint now;
+
+        void vector(mrp::PduVector const& vector)
+        {
+            if (vector.header.leave_all) {
+                participant.receive_leave_all(now);
             }
         }
-        return true;
-    }
 
-    /// The Message at @p pos: its header, then its Vector Attribute list up to the list's
-    /// EndMark. False at an invalid field.
-    [[nodiscard]] auto decode_message(std::span<uint8_t const> pdu, size_t& pos, TimePoint now) -> bool
-    {
-        if (pos + detail_mvrp::AttributeListHeader::LENGTH > pdu.size()) {
-            return false;
+        void value(mrp::PduVector const& vector, mrp::PduValue const& value)
+        {
+            VlanIdentifierFirstValue first{};
+            (void)load_unchecked(vector.first_value, &first);
+            participant.handle_rx_event(static_cast<uint16_t>(first.get_vid() + value.index), value.event, now);
         }
-        auto const hdr = loaded<detail_mvrp::AttributeListHeader>(pdu.subspan(pos));
-        pos += detail_mvrp::AttributeListHeader::LENGTH;
-        bool const vlan = static_cast<AttributeType>(hdr.attribute_type.get()) == AttributeType::VlanIdentifier;
-        return vlan ? decode_vlan_list(hdr.attribute_length.get(), pdu, pos, now) : skip_unknown_list(pdu, pos);
-    }
-
-    /// The list of a Message of an attribute type this decoder does not know: it understands
-    /// VlanIdentifier only, so such a Message has to end at once with its EndMark. Any other
-    /// word there is an invalid field.
-    [[nodiscard]] static auto skip_unknown_list(std::span<uint8_t const> pdu, size_t& pos) -> bool
-    {
-        if (pos + 2 > pdu.size()) {
-            return true;  // the PDU ends here
-        }
-        if (mrp::read_doublet_at(pdu, pos) != mrp::END_MARK) {
-            return false;
-        }
-        pos += 2;
-        return true;
-    }
-
-    /// The Vector Attributes of a VlanIdentifier Message, up to the list's EndMark or the end of
-    /// the PDU. False at an invalid field.
-    [[nodiscard]] auto decode_vlan_list(uint8_t const attr_length, std::span<uint8_t const> pdu, size_t& pos, TimePoint now) -> bool
-    {
-        while (pos + 2 <= pdu.size()) {
-            if (mrp::read_doublet_at(pdu, pos) == mrp::END_MARK) {
-                pos += 2;
-                return true;
-            }
-            if (!decode_vector_attribute(attr_length, pdu, pos, now)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /// One Vector Attribute as its fields give it, before anything is done with it.
-    struct ReceivedVector
-    {
-        bool leave_all{false};
-        uint16_t number_of_values{0};
-        uint16_t first_vid{0};
-        std::span<uint8_t const> events{};
     };
-
-    /// The Vector Attribute at @p pos, with @p pos moved past it; nullopt when a field of it is
-    /// short or runs past the PDU.
-    [[nodiscard]] static auto parse_vector(uint8_t const attr_length, std::span<uint8_t const> payload, size_t& pos)
-        -> std::optional<ReceivedVector>
-    {
-        // The FirstValue is checked against its FIXED length, not the attr_length the PDU gives:
-        // a crafted attr_length under VlanIdentifierFirstValue::LENGTH near the end of the buffer
-        // would pass a `pos + attr_length` check and still read LENGTH octets past the packet.
-        size_t const first_value_at = pos + detail_mvrp::VectorAttributeHeader::LENGTH;
-        if (attr_length < VlanIdentifierFirstValue::LENGTH || first_value_at + attr_length > payload.size()) {
-            return std::nullopt;
-        }
-        auto const header = loaded<detail_mvrp::VectorAttributeHeader>(payload.subspan(pos));
-        auto const first_value = loaded<VlanIdentifierFirstValue>(payload.subspan(first_value_at));
-        pos = first_value_at + attr_length;
-        return vector_with_events(header.get_leave_all(), header.get_number_of_values(), first_value.get_vid(), payload, pos);
-    }
-
-    /// A @p Field loaded from the front of @p from, which the caller has checked holds one.
-    template <typename Field>
-    [[nodiscard]] static auto loaded(std::span<uint8_t const> const from) -> Field
-    {
-        Field field;
-        (void)load_unchecked(from, &field);
-        return field;
-    }
-
-    /// The vector whose events begin at @p pos, with @p pos moved past them; nullopt when they run past the PDU.
-    [[nodiscard]] static auto vector_with_events(
-        bool const leave_all,
-        uint16_t const number_of_values,
-        uint16_t const first_vid,
-        std::span<uint8_t const> payload,
-        size_t& pos) -> std::optional<ReceivedVector>
-    {
-        size_t const octets = mrp::threepacked_octet_count(number_of_values);
-        if (pos + octets > payload.size()) {
-            return std::nullopt;
-        }
-        ReceivedVector const vector{
-            .leave_all = leave_all,
-            .number_of_values = number_of_values,
-            .first_vid = first_vid,
-            .events = payload.subspan(pos, octets)};
-        pos += octets;
-        return vector;
-    }
-
-    /// One Vector Attribute: its LeaveAll, then its events in order. Nothing of it is acted on
-    /// before its fields are known to be whole. False at an invalid field: a field short or past
-    /// the PDU, or an event that is none of the six.
-    [[nodiscard]] auto decode_vector_attribute(uint8_t attr_length, std::span<uint8_t const> payload, size_t& pos, TimePoint now)
-        -> bool
-    {
-        auto const vector = parse_vector(attr_length, payload, pos);
-        if (!vector.has_value()) {
-            return false;
-        }
-        if (vector->leave_all) {
-            receive_leave_all(now);
-        }
-        return apply_vector_events(*vector, now);
-    }
 
     void receive_leave_all(TimePoint now)
     {
@@ -668,20 +559,6 @@ class MvrpParticipantT
             mrp::dispatch_registrar(rec, registrar_sm::Def::Event::RLeaveAll, now, port_.timers());
         }
         port_.dispatch_leaveall(mrp::leaveall_sm::Def::Event::RLeaveAll, now);
-    }
-
-    /// The events of @p vector applied in order, each to the VID after the one before. False at
-    /// the first that is none of the six AttributeEvents, with those before it applied.
-    [[nodiscard]] auto apply_vector_events(ReceivedVector const& vector, TimePoint now) -> bool
-    {
-        for (uint16_t i = 0; i < vector.number_of_values; ++i) {
-            mrp::AttributeEvent const event = mrp::nth_of_three(mrp::unpack3_events(vector.events[i / 3]), i);
-            if (detail_mvrp::rx_events_for(event).applicant == applicant_sm::Def::Event::Count) {
-                return false;
-            }
-            handle_rx_event(static_cast<uint16_t>(vector.first_vid + i), event, now);
-        }
-        return true;
     }
 
     void handle_rx_event(uint16_t vid, mrp::AttributeEvent event, TimePoint now)
