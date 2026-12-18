@@ -108,37 +108,83 @@ auto take_back(std::filesystem::path const& own, std::filesystem::path const& di
     return error;
 }
 
-/// @p dir's files are model @p was's and the entity is now @p model: set them aside in @p was's
-/// directory, and take back what @p model left in its own.
-auto change_model(std::filesystem::path const& dir, std::string const& was, std::string const& model) -> std::error_code
+/// The directory in @p dir of the files of the model named @p model.
+auto directory_of(std::filesystem::path const& dir, std::string const& model) -> std::filesystem::path
 {
-    std::error_code error;
-    auto const aside = dir / (std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + was);
-    std::filesystem::create_directory(aside, error);
-    error = error ? error : move_model_files(dir, aside);
-    return error ? error : take_back(dir / (std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + model), dir);
+    return dir / (std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + model);
 }
 
-/// Make @p dir model @p model's: the files of the model it named, if any, change places with
-/// @p model's own, and `model` says so last, so a start cut short is done again by the next.
-auto claim(std::filesystem::path const& dir, std::optional<std::string> const& was, std::string const& model) -> std::error_code
+/// Whether @p owner's model went by the ID @p name names.
+auto went_by(EntityStateOwner const& owner, std::string const& name) -> bool
 {
-    std::error_code const moved = was ? change_model(dir, *was, model) : std::error_code{};
-    return moved ? moved : write_model(dir, model);
+    return std::ranges::any_of(
+        owner.earlier_model_ids, [&name](ieee::Eui64 const& id) { return entity_state_dir_name(id) == name; });
+}
+
+/// The directory @p owner's model left files in on an earlier run: its own, else the first there is
+/// of an ID it went by before, else its own, which is not there.
+auto own_directory(std::filesystem::path const& dir, EntityStateOwner const& owner) -> std::filesystem::path
+{
+    std::error_code ignored;
+    auto const own = directory_of(dir, entity_state_dir_name(owner.model_id));
+    if (std::filesystem::exists(own, ignored)) {
+        return own;
+    }
+    for (auto const& earlier : owner.earlier_model_ids) {
+        if (auto const of_earlier = directory_of(dir, entity_state_dir_name(earlier));
+            std::filesystem::exists(of_earlier, ignored)) {
+            return of_earlier;
+        }
+    }
+    return own;
+}
+
+/// @p dir's files are model @p was's and the entity is now @p owner's: set them aside in @p was's
+/// directory, and take back what @p owner's model left in its own.
+auto change_model(std::filesystem::path const& dir, std::string const& was, EntityStateOwner const& owner) -> std::error_code
+{
+    std::error_code error;
+    auto const aside = directory_of(dir, was);
+    std::filesystem::create_directory(aside, error);
+    error = error ? error : move_model_files(dir, aside);
+    return error ? error : take_back(own_directory(dir, owner), dir);
+}
+
+/// Make @p dir @p owner's: the files of another model it named, if any, change places with
+/// @p owner's own, and `model` says so last, so a start cut short is done again by the next.
+auto claim(std::filesystem::path const& dir, std::optional<std::string> const& others, EntityStateOwner const& owner)
+    -> std::error_code
+{
+    std::error_code const moved = others ? change_model(dir, *others, owner) : std::error_code{};
+    return moved ? moved : write_model(dir, entity_state_dir_name(owner.model_id));
+}
+
+/// What @p dir's `model` file says of its files, for the model @p owner. Nothing is changed.
+auto found_in(std::filesystem::path const& dir, EntityStateOwner const& owner) -> EntityStateModel
+{
+    auto const was = read_model(dir);
+    bool const own = was == entity_state_dir_name(owner.model_id);
+    bool const under_earlier_id = !own && was.has_value() && went_by(owner, *was);
+    return EntityStateModel{
+        .previous = was.value_or(std::string{}),
+        .set_aside = was.has_value() && !own && !under_earlier_id,
+        .under_earlier_id = under_earlier_id};
 }
 
 }  // namespace
 
-auto settle_entity_state_for_model(std::string const& entity_dir, ieee::Eui64 const& model_id) -> StatusValue<EntityStateModel>
+auto settle_entity_state_for_model(std::string const& entity_dir, EntityStateOwner const& owner) -> StatusValue<EntityStateModel>
 {
     std::filesystem::path const dir{entity_dir};
-    std::string const model = entity_state_dir_name(model_id);
-    auto const was = read_model(dir);
-    std::error_code const error = was == model ? std::error_code{} : claim(dir, was, model);
-    if (error) {
+    auto const found = found_in(dir, owner);
+    if (found.previous == entity_state_dir_name(owner.model_id)) {
+        return found;
+    }
+    auto const others = found.set_aside ? std::optional<std::string>{found.previous} : std::nullopt;
+    if (std::error_code const error = claim(dir, others, owner)) {
         return failure(error);
     }
-    return EntityStateModel{.previous = was.value_or(std::string{}), .set_aside = was.has_value() && was != model};
+    return found;
 }
 
 auto entity_state_file_path(std::string const& entity_dir, std::string_view const name) -> std::string

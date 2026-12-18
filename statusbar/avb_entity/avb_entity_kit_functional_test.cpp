@@ -6131,6 +6131,38 @@ TEST(avb_entity_kit_user_names, a_name_saved_for_one_model_is_not_given_to_anoth
     EXPECT_TRUE(again.stop(CLOCK_TEST_START));
 }
 
+// Releases 4.0.0 to 4.1.3 derived a model's ID from its blob with the package's version in it, so an
+// entity updated from one of them finds its files under another ID than it has now. They are its own.
+TEST(avb_entity_kit_user_names, a_name_saved_under_the_id_an_earlier_release_gave_the_model_is_kept)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    using namespace atdecc::aem;
+    OwnStateDir const dir;
+    NameOf const output{.type = DESCRIPTOR_STREAM_OUTPUT};
+    auto audio = make_io_config(LISTENER_ID, "milan13");
+    audio.state_dir = dir.state.string();
+    audio.entity_model_id = Eui64{};
+    auto const entity_dir = dir.state / entity_state_dir_name(LISTENER_ID);
+    {
+        KitUnderTest kit{audio};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        EXPECT_EQ(name_command(kit, output, "Mix out").first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    auto const earlier =
+        earlier_derived_entity_model_ids(model_blob(audio), effective_atdecc_version(audio), is_milan_profile(audio));
+    for (auto const& was : earlier) {
+        EXPECT_NE(was, entity_model_id_of(audio));
+        std::ofstream{entity_dir / "model", std::ios::binary} << entity_state_dir_name(was) << "\n";
+        KitUnderTest updated{audio};
+        EXPECT_TRUE(updated.start(CLOCK_TEST_START));
+        EXPECT_EQ(name_command(updated, output).second, std::string{"Mix out"});
+        EXPECT_TRUE(updated.stop(CLOCK_TEST_START));
+        EXPECT_EQ(text_of(entity_dir / "model"), entity_state_dir_name(entity_model_id_of(audio)) + "\n");
+        EXPECT_FALSE(std::filesystem::exists(entity_dir / ("model-" + entity_state_dir_name(was))));
+    }
+}
+
 TEST(avb_entity_kit_user_names, the_group_name_and_object_names_are_saved_and_in_force_again_after_a_restart)
 {
     SKIP_WITHOUT_STATE_STORE();

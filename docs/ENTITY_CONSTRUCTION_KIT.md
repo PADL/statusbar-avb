@@ -888,6 +888,7 @@ any saved state is read, the kit holds the directory to its own model
 |---|---|
 | has no `model` file (it was written before there was one, or is new) | keeps the files and writes `model` |
 | names this entity's model | nothing |
+| names an ID this same model went by in an earlier release | keeps the files, writes `model` with the ID of now, and says so in one status line |
 | names another model | moves that model's files to `model-<its ID>/` inside the directory, takes back the files this model left in `model-<this ID>/` on an earlier run, writes `model`, and says so in one status line |
 
 The files of one model are `audio-mappings`, `clock-sources`,
@@ -901,7 +902,11 @@ An entity that gives no `[entity] model_id` has the one derived from its
 model, which changes when the model does. The ENTITY descriptor's
 firmware_version is not part of it: a packaged model carries its
 package's version there, and a release that leaves a model alone leaves
-its ID alone. A build that edits a model
+its ID alone. Releases 4.0.0 to 4.1.3 did hash it, so each of them gave
+every model another ID; the kit knows the IDs those releases gave its
+model (`earlier_derived_entity_model_ids()`), and files saved under one
+of them, in the directory or set aside in `model-<that ID>/`, are this
+model's. A build that edits a model
 therefore starts that model's saved state afresh on such an entity; what
 was saved before is in `model-<the old ID>/` and can be copied back by
 hand where it still fits. An entity with a configured model ID keeps its

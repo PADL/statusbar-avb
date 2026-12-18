@@ -59,7 +59,7 @@ auto entity_state_dir_exists(std::string const& /*entity_dir*/) -> bool
     return false;
 }
 
-auto settle_entity_state_for_model(std::string const& /*entity_dir*/, ieee::Eui64 const& /*model_id*/)
+auto settle_entity_state_for_model(std::string const& /*entity_dir*/, EntityStateOwner const& /*owner*/)
     -> StatusValue<EntityStateModel>
 {
     return EntityStateModel{};

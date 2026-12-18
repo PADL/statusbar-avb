@@ -2160,7 +2160,9 @@ void AvbEntityKit::settle_state_for_model()
     if (config_.state_dir.empty() || !entity_state_dir_exists(dir)) {
         return;  // nothing saved yet: entity_state_dir() claims the directory when it makes it
     }
-    note_state_model(settle_entity_state_for_model(dir, entity_model_id_of(config_)));
+    auto const earlier =
+        earlier_derived_entity_model_ids(model_blob(config_), effective_atdecc_version(config_), is_milan_profile(config_));
+    note_state_model(settle_entity_state_for_model(dir, {.model_id = entity_model_id_of(config_), .earlier_model_ids = earlier}));
 }
 
 void AvbEntityKit::note_state_model(StatusValue<EntityStateModel> const& settled)
@@ -2174,6 +2176,9 @@ void AvbEntityKit::note_state_model(StatusValue<EntityStateModel> const& settled
         static constexpr size_t NAME_ROOM{ENTITY_STATE_OTHER_MODEL_PREFIX.size() + 16 + 1};
         std::string const aside = std::string{ENTITY_STATE_OTHER_MODEL_PREFIX} + settled->previous;
         host_.ctl_log().status("state: another model's saved files are set aside in {}", logging::embed<NAME_ROOM>(aside));
+    } else if (settled->under_earlier_id) {
+        host_.ctl_log().status(
+            "state: the saved files are this model's, from when its ID was {}", logging::embed<17>(settled->previous));
     }
 }
 

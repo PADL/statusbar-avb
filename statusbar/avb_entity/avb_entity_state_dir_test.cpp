@@ -7,6 +7,7 @@
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/test/test.hpp"
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -31,8 +32,10 @@ auto fresh_dir(char const* const name) -> std::filesystem::path
 
 constexpr ieee::Eui64 MODEL_A{0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x0A};
 constexpr ieee::Eui64 MODEL_B{0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x0B};
+constexpr ieee::Eui64 MODEL_C{0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x0C};
 constexpr char const* A_ASIDE = "model-70b3d5edc000000a";
 constexpr char const* B_ASIDE = "model-70b3d5edc000000b";
+constexpr char const* C_ASIDE = "model-70b3d5edc000000c";
 
 void write(std::filesystem::path const& file, std::string const& text)
 {
@@ -90,7 +93,7 @@ TEST(avb_entity_state_dir, a_directory_no_model_had_claimed_keeps_its_files_and_
     SKIP_WITHOUT_STATE_STORE();
     auto const dir = fresh_dir("statusbar-state-model-adopt");
     write_every_kind(dir, " old");
-    auto const settled = settle_entity_state_for_model(dir.string(), MODEL_A);
+    auto const settled = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A});
     EXPECT_TRUE(settled.has_value());
     EXPECT_EQ(*settled, (EntityStateModel{.previous = "", .set_aside = false}));
     EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000a\n"});
@@ -98,7 +101,7 @@ TEST(avb_entity_state_dir, a_directory_no_model_had_claimed_keeps_its_files_and_
     EXPECT_FALSE(std::filesystem::exists(dir / A_ASIDE));
 
     // The same model again: nothing moves, and it says whose the files were.
-    auto const again = settle_entity_state_for_model(dir.string(), MODEL_A);
+    auto const again = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A});
     EXPECT_TRUE(again.has_value());
     EXPECT_EQ(*again, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = false}));
     EXPECT_EQ(model_files_in(dir, " old"), size_t{9});
@@ -110,9 +113,9 @@ TEST(avb_entity_state_dir, another_models_files_are_set_aside_and_what_is_the_en
     SKIP_WITHOUT_STATE_STORE();
     auto const dir = fresh_dir("statusbar-state-model-aside");
     write_every_kind(dir, " of A");
-    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), MODEL_A).has_value());
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A}).has_value());
 
-    auto const settled = settle_entity_state_for_model(dir.string(), MODEL_B);
+    auto const settled = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B});
     EXPECT_TRUE(settled.has_value());
     EXPECT_EQ(*settled, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = true}));
     EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000b\n"});
@@ -135,11 +138,11 @@ TEST(avb_entity_state_dir, a_model_that_comes_back_finds_its_own_files_again)
     auto const dir = fresh_dir("statusbar-state-model-back");
     write(dir / "user-names", "names of A");
     write(dir / "clock-sources", "sources of A");
-    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), MODEL_A).has_value());
-    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), MODEL_B).has_value());
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A}).has_value());
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B}).has_value());
     write(dir / "user-names", "names of B");
 
-    auto const back = settle_entity_state_for_model(dir.string(), MODEL_A);
+    auto const back = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A});
     EXPECT_TRUE(back.has_value());
     EXPECT_EQ(*back, (EntityStateModel{.previous = "70b3d5edc000000b", .set_aside = true}));
     EXPECT_EQ(text_of(dir / "user-names"), std::string{"names of A"});
@@ -148,6 +151,75 @@ TEST(avb_entity_state_dir, a_model_that_comes_back_finds_its_own_files_again)
     EXPECT_FALSE(std::filesystem::exists(dir / B_ASIDE / "clock-sources"));  // B saved none
     EXPECT_FALSE(std::filesystem::exists(dir / A_ASIDE));                    // emptied, so gone
     EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000a\n"});
+    std::filesystem::remove_all(dir);
+}
+
+// A model that went by another ID before (a release derived its ID otherwise) knows its files by
+// that ID: they stay where they are, and `model` names them by the ID of now.
+TEST(avb_entity_state_dir, files_saved_under_an_earlier_id_of_this_model_stay)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    auto const dir = fresh_dir("statusbar-state-model-earlier-id");
+    write_every_kind(dir, " of A");
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A}).has_value());
+
+    std::array const earlier{MODEL_C, MODEL_A};
+    auto const settled = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B, .earlier_model_ids = earlier});
+    EXPECT_TRUE(settled.has_value());
+    EXPECT_EQ(*settled, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = false, .under_earlier_id = true}));
+    EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000b\n"});
+    EXPECT_EQ(model_files_in(dir, " of A"), size_t{9});
+    EXPECT_FALSE(std::filesystem::exists(dir / A_ASIDE));
+    EXPECT_FALSE(std::filesystem::exists(dir / B_ASIDE));
+
+    // The next start finds its own ID there: nothing more to say.
+    auto const again = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B, .earlier_model_ids = earlier});
+    EXPECT_EQ(*again, (EntityStateModel{.previous = "70b3d5edc000000b", .set_aside = false, .under_earlier_id = false}));
+    std::filesystem::remove_all(dir);
+}
+
+// An ID the model never went by is another model's, whatever IDs it did go by.
+TEST(avb_entity_state_dir, files_saved_under_an_id_this_model_never_went_by_are_set_aside)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    auto const dir = fresh_dir("statusbar-state-model-not-earlier");
+    write_every_kind(dir, " of A");
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A}).has_value());
+
+    std::array const earlier{MODEL_C};
+    auto const settled = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B, .earlier_model_ids = earlier});
+    EXPECT_EQ(*settled, (EntityStateModel{.previous = "70b3d5edc000000a", .set_aside = true, .under_earlier_id = false}));
+    EXPECT_EQ(model_files_in(dir, " of A"), size_t{0});
+    EXPECT_EQ(model_files_in(dir / A_ASIDE, " of A"), size_t{9});
+    std::filesystem::remove_all(dir);
+}
+
+// The model's files were set aside under its earlier ID while another model ran: they come back.
+TEST(avb_entity_state_dir, a_model_takes_back_what_it_left_under_an_earlier_id)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    auto const dir = fresh_dir("statusbar-state-model-back-earlier");
+    write_every_kind(dir, " of A");
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_A}).has_value());
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_C}).has_value());
+    write(dir / "user-names", "user-names of C");
+
+    std::array const earlier{MODEL_A};
+    auto const settled = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B, .earlier_model_ids = earlier});
+    EXPECT_EQ(*settled, (EntityStateModel{.previous = "70b3d5edc000000c", .set_aside = true, .under_earlier_id = false}));
+    EXPECT_EQ(model_files_in(dir, " of A"), size_t{9});
+    EXPECT_EQ(text_of(dir / C_ASIDE / "user-names"), std::string{"user-names of C"});
+    EXPECT_FALSE(std::filesystem::exists(dir / A_ASIDE));
+    EXPECT_EQ(text_of(dir / "model"), std::string{"70b3d5edc000000b\n"});
+
+    // Files left under the ID of now come first: an earlier ID's are not looked for.
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_C}).has_value());
+    EXPECT_EQ(text_of(dir / "user-names"), std::string{"user-names of C"});
+    std::filesystem::create_directory(dir / A_ASIDE);
+    write(dir / A_ASIDE / "user-names", "stale");
+    EXPECT_TRUE(settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B, .earlier_model_ids = earlier}).has_value());
+    EXPECT_EQ(model_files_in(dir, " of A"), size_t{9});
+    EXPECT_EQ(text_of(dir / A_ASIDE / "user-names"), std::string{"stale"});
     std::filesystem::remove_all(dir);
 }
 
@@ -166,7 +238,7 @@ TEST(avb_entity_state_dir, a_model_file_that_names_no_model_is_as_good_as_none)
         auto const dir = fresh_dir("statusbar-state-model-garbled");
         write(dir / "model", text);
         write(dir / "user-names", "names");
-        auto const settled = settle_entity_state_for_model(dir.string(), MODEL_B);
+        auto const settled = settle_entity_state_for_model(dir.string(), {.model_id = MODEL_B});
         EXPECT_TRUE(settled.has_value());
         EXPECT_EQ(*settled, (EntityStateModel{.previous = "", .set_aside = false}));
         EXPECT_EQ(text_of(dir / "user-names"), std::string{"names"});
@@ -179,7 +251,7 @@ TEST(avb_entity_state_dir, a_directory_that_is_not_there_is_not_made_and_the_fai
 {
     SKIP_WITHOUT_STATE_STORE();
     auto const state = fresh_dir("statusbar-state-model-missing");
-    auto const settled = settle_entity_state_for_model((state / "absent").string(), MODEL_A);
+    auto const settled = settle_entity_state_for_model((state / "absent").string(), {.model_id = MODEL_A});
     EXPECT_FALSE(settled.has_value());
     EXPECT_EQ(settled.error(), std::make_error_code(std::errc::io_error));
     EXPECT_FALSE(std::filesystem::exists(state / "absent"));

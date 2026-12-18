@@ -28,7 +28,8 @@
 ///
 /// An entity that starts as another model than `model` names sets the files
 /// of one model aside in that model's directory, and takes back its own from
-/// an earlier run (settle_entity_state_for_model). What is the entity's
+/// an earlier run (settle_entity_state_for_model). A model that went by
+/// another ID before knows its files by that ID too. What is the entity's
 /// whatever its model stays where it is: its name, its MAAP blocks, and what
 /// its stream outputs last declared to the bridges.
 ///
@@ -45,6 +46,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -138,6 +140,16 @@ inline constexpr std::array ENTITY_STATE_KINDS_OF_ONE_MODEL{
     entity_state_file::USER_NAMES,
 };
 
+/// The model an entity runs, as its saved state knows it.
+struct EntityStateOwner
+{
+    /// Its entity model ID: whose the directory's files are, in its `model` file.
+    ieee::Eui64 model_id{};
+    /// IDs the same model went by before (earlier_derived_entity_model_ids): files saved under one
+    /// of them are this model's.
+    std::span<ieee::Eui64 const> earlier_model_ids{};
+};
+
 /// What settle_entity_state_for_model() found in an entity's directory.
 struct EntityStateModel
 {
@@ -146,17 +158,21 @@ struct EntityStateModel
     std::string previous{};
     /// The files were another model's and are set aside in its directory.
     bool set_aside{false};
+    /// The files were this model's, saved under an earlier ID of its own, and stay.
+    bool under_earlier_id{false};
 
     auto operator==(EntityStateModel const&) const noexcept -> bool = default;
 };
 
-/// Make the files of the entity directory @p entity_dir those of model @p model_id, before any of
+/// Make the files of the entity directory @p entity_dir those of the model @p owner, before any of
 /// them is read: a directory no model had claimed is this model's from now on, its files kept (they
-/// are from before the directory said whose they were); another model's files are set aside in
-/// `model-<its ID>`, and this model's own come back from `model-<this ID>` when it left any.
+/// are from before the directory said whose they were); files saved under an earlier ID of this
+/// model stay, and `model` names them by its ID of now; another model's files are set aside in
+/// `model-<its ID>`, and this model's own come back from `model-<this ID>`, or from the directory
+/// of an earlier ID of its own, when it left any.
 /// Fails with what the file system said, and with io_error where `model` cannot be written
 /// (a directory that is not there).
-[[nodiscard]] auto settle_entity_state_for_model(std::string const& entity_dir, ieee::Eui64 const& model_id)
+[[nodiscard]] auto settle_entity_state_for_model(std::string const& entity_dir, EntityStateOwner const& owner)
     -> StatusValue<EntityStateModel>;
 
 /// The path of the file @p name in the entity's directory @p entity_dir.
