@@ -3,7 +3,9 @@
 
 #include "statusbar/srp/srp_msrp_participant.hpp"
 
+#include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/srp/srp_mrp_pdu_writer.hpp"
 #include "statusbar/srp/srp_msrp_carried_test_support.hpp"
 #include "statusbar/srp/srp_msrp_format.hpp"
 #include "statusbar/test/test.hpp"
@@ -168,49 +170,53 @@ auto pdu_has_leaveall(std::span<uint8_t const> pdu) -> bool
 namespace mrp = statusbar::srp::mrp;
 using mrp::AttributeEvent;
 
+/// The MSRPDU @p body writes with the MRPDU writer, in a frame's room.
+template <class Body>
+auto msrpdu(Body&& body) -> std::vector<uint8_t>
+{
+    MutableBufferWithStorage<MsrpParticipant::MAX_PDU_BYTES> out{};
+    auto const pdu = mrp::write_pdu(out, PDU_FORMAT, std::forward<Body>(body));
+    EXPECT_TRUE(!pdu.empty());  // a vector the writer refused leaves no PDU
+    return {pdu.begin(), pdu.end()};
+}
+
 // Build a single-message MSRPDU carrying ONE VectorAttribute with the given base
 // FirstValue bytes, one AttributeEvent per value (num_values == events.size()),
-// and optional 4-packed Listener declarations. This is what a peer that
+// and, for a Listener, the 4-packed declarations. This is what a peer that
 // coalesces consecutive attributes into a multi-value vector puts on the wire.
 auto build_vector_pdu(
     AttributeType type,
-    uint8_t attr_len,
     std::span<uint8_t const> first_value,
     std::vector<AttributeEvent> const& events,
     std::vector<uint8_t> const& decls = {}) -> std::vector<uint8_t>
 {
-    auto const num_values = static_cast<uint16_t>(events.size());
-    size_t const event_octets = (static_cast<size_t>(num_values) + 2) / 3;
-    size_t const decl_octets = decls.empty() ? 0 : (static_cast<size_t>(num_values) + 3) / 4;
-    std::vector<uint8_t> pdu;
-    pdu.push_back(PROTOCOL_VERSION);
-    pdu.push_back(static_cast<uint8_t>(type));
-    pdu.push_back(attr_len);
-    auto const list_len = static_cast<uint16_t>(2 + attr_len + event_octets + decl_octets + 2);
-    pdu.push_back(static_cast<uint8_t>(list_len >> 8));
-    pdu.push_back(static_cast<uint8_t>(list_len & 0xFFU));
-    uint16_t const vh = mrp::calculate_vector_header(false, num_values);
-    pdu.push_back(static_cast<uint8_t>(vh >> 8));
-    pdu.push_back(static_cast<uint8_t>(vh & 0xFFU));
-    pdu.insert(pdu.end(), first_value.begin(), first_value.end());
-    auto event_at = [&](size_t k) { return k < events.size() ? events[k] : AttributeEvent::Mt; };
-    for (size_t o = 0; o < event_octets; ++o) {
-        pdu.push_back(mrp::pack3_events(event_at(o * 3), event_at((o * 3) + 1), event_at((o * 3) + 2)));
-    }
-    auto decl_at = [&](size_t k) -> uint8_t { return k < decls.size() ? decls[k] : 0; };
-    for (size_t o = 0; o < decl_octets; ++o) {
-        pdu.push_back(mrp::pack4_declarations(decl_at(o * 4), decl_at((o * 4) + 1), decl_at((o * 4) + 2), decl_at((o * 4) + 3)));
-    }
-    pdu.push_back(0x00);
-    pdu.push_back(0x00);  // attr-list EndMark
-    pdu.push_back(0x00);
-    pdu.push_back(0x00);  // message EndMark
-    return pdu;
+    return msrpdu([&](mrp::PduWriter& pdu) {
+        // msrpdu() checks that the Message went in.
+        (void)pdu.message(static_cast<uint8_t>(type), [&](mrp::PduMessageWriter& message) {
+            return message.vector(
+                false,
+                events.size(),
+                first_value,
+                [&](size_t const i) { return events[i]; },
+                [&](size_t const i) { return i < decls.size() ? decls[i] : uint8_t{0}; });
+        });
+    });
 }
 
-// Build a single-message MSRPDU whose one VectorAttribute carries LeaveAll and
-// no values, its ignored FirstValue still present (IEEE 802.1Q-2022 Clause
-// 10.8.2.8 f): a bridge port's LeaveAll when it declares nothing of the type.
+// A single-message MSRPDU whose one VectorAttribute carries LeaveAll and no
+// values: a bridge port's LeaveAll when it declares nothing of the type.
+auto build_leave_all_pdu(AttributeType type) -> std::vector<uint8_t>
+{
+    return msrpdu([&](mrp::PduWriter& pdu) {
+        // msrpdu() checks that the Message went in.
+        (void)pdu.message(static_cast<uint8_t>(type), [](mrp::PduMessageWriter& message) { return message.leave_all(); });
+    });
+}
+
+// One Message whose one VectorAttribute carries LeaveAll and no values, its
+// ignored FirstValue still present (IEEE 802.1Q-2022 Clause 10.8.2.8 f). It
+// is packed by hand, not with the MRPDU writer the participant uses, to be
+// what a test compares the participant's own octets with.
 void append_leave_all_message(std::vector<uint8_t>& pdu, AttributeType type, uint8_t attr_len)
 {
     pdu.push_back(static_cast<uint8_t>(type));
@@ -224,15 +230,6 @@ void append_leave_all_message(std::vector<uint8_t>& pdu, AttributeType type, uin
     pdu.insert(pdu.end(), attr_len, 0x00);  // FirstValue, ignored
     pdu.push_back(0x00);
     pdu.push_back(0x00);  // attr-list EndMark
-}
-
-auto build_leave_all_pdu(AttributeType type, uint8_t attr_len) -> std::vector<uint8_t>
-{
-    std::vector<uint8_t> pdu{PROTOCOL_VERSION};
-    append_leave_all_message(pdu, type, attr_len);
-    pdu.push_back(0x00);
-    pdu.push_back(0x00);  // message EndMark
-    return pdu;
 }
 
 // Collect the NumberOfValues of every VectorAttribute of the wanted AttributeType
@@ -704,7 +701,7 @@ struct ListenerLeaveRig
     /// A Listener LeaveAll from the bridge, which B does not see and so does not answer.
     void leave_all()
     {
-        auto const pdu = build_leave_all_pdu(AttributeType::Listener, static_cast<uint8_t>(AttributeLength::Listener));
+        auto const pdu = build_leave_all_pdu(AttributeType::Listener);
         a.receive_pdu(std::span<uint8_t const>(pdu), clock.now);
     }
     /// Milan's timers (v1.3 4.2.7.1.1 Table 4.3: LeaveTime 5 s) and instant leave (4.2.7.2.2).
@@ -2293,20 +2290,9 @@ TEST(msrp_participant, a_leaveall_between_the_leave_and_the_new_declares_nothing
     fab.a_to_b.clear();
 
     // A Talker Advertise message whose one vector is an empty LeaveAll.
-    uint16_t const vh = mrp::calculate_vector_header(true, 0);
-    std::vector<uint8_t> const leaveall{
-        PROTOCOL_VERSION,
-        static_cast<uint8_t>(AttributeType::TalkerAdvertise),
-        25,
-        0x00,
-        0x04,
-        static_cast<uint8_t>(vh >> 8),
-        static_cast<uint8_t>(vh & 0xFFU),
-        0x00,
-        0x00,
-        0x00,
-        0x00};
+    auto const leaveall = build_leave_all_pdu(AttributeType::TalkerAdvertise);
     a.receive_pdu(leaveall, clock.now);
+    EXPECT_EQ(a.malformed_pdu_count(), 0U);
     for (int i = 0; i < 8; ++i) {
         a.tick(clock.advance(std::chrono::milliseconds(250)));
     }
@@ -2837,20 +2823,20 @@ TEST(msrp_end_station, e3_3_a_talker_switching_between_failed_and_advertise_is_n
     std::array<uint8_t, 34> failed{};
     (void)store_unchecked(std::span<uint8_t>(failed), failed_value);
     // The test station declares one type for 20 s, a JoinMt a second.
-    auto const declare_for_20s = [&](AttributeType const type, uint8_t const length, std::span<uint8_t const> value) {
+    auto const declare_for_20s = [&](AttributeType const type, std::span<uint8_t const> value) {
         for (int second = 0; second < 20; ++second) {
-            auto const pdu = build_vector_pdu(type, length, value, {AttributeEvent::JoinMt});
+            auto const pdu = build_vector_pdu(type, value, {AttributeEvent::JoinMt});
             a.receive_pdu(std::span<uint8_t const>(pdu), clock.now);
             run(a, clock, 100);
         }
     };
 
-    declare_for_20s(AttributeType::TalkerFailed, 34, failed);
+    declare_for_20s(AttributeType::TalkerFailed, failed);
     EXPECT_NE(a.find_registered_talker_failed(sid), nullptr);
-    declare_for_20s(AttributeType::TalkerAdvertise, 25, advertise);
+    declare_for_20s(AttributeType::TalkerAdvertise, advertise);
     EXPECT_NE(a.find_registered_talker_advertise(sid), nullptr);
     EXPECT_EQ(a.find_registered_talker_failed(sid), nullptr);
-    declare_for_20s(AttributeType::TalkerFailed, 34, failed);
+    declare_for_20s(AttributeType::TalkerFailed, failed);
     EXPECT_NE(a.find_registered_talker_failed(sid), nullptr);
     EXPECT_EQ(a.find_registered_talker_advertise(sid), nullptr);
 
@@ -2896,14 +2882,14 @@ TEST(msrp_end_station, milan_an_advertise_left_and_declared_failed_in_one_pdu_is
         return pdu;
     };
 
-    auto const registered = build_vector_pdu(AttributeType::TalkerAdvertise, 25, advertise, {AttributeEvent::JoinMt});
+    auto const registered = build_vector_pdu(AttributeType::TalkerAdvertise, advertise, {AttributeEvent::JoinMt});
     b.receive_pdu(std::span<uint8_t const>(registered), clock.now);
     run(b, clock, 150);
     EXPECT_NE(b.find_registered_talker_advertise(sid), nullptr);
 
     auto const turned = two_messages(
-        build_vector_pdu(AttributeType::TalkerAdvertise, 25, advertise, {AttributeEvent::Lv}),
-        build_vector_pdu(AttributeType::TalkerFailed, 34, failed, {AttributeEvent::New}));
+        build_vector_pdu(AttributeType::TalkerAdvertise, advertise, {AttributeEvent::Lv}),
+        build_vector_pdu(AttributeType::TalkerFailed, failed, {AttributeEvent::New}));
     b.receive_pdu(std::span<uint8_t const>(turned), clock.now);
     run(b, clock, 150);
     std::vector<AttributeType> const expected{AttributeType::TalkerAdvertise, AttributeType::TalkerFailed};
@@ -2914,8 +2900,8 @@ TEST(msrp_end_station, milan_an_advertise_left_and_declared_failed_in_one_pdu_is
 
     // And back, the Failed's Lv after the Advertise's New: no Leave either.
     auto const back = two_messages(
-        build_vector_pdu(AttributeType::TalkerAdvertise, 25, advertise, {AttributeEvent::New}),
-        build_vector_pdu(AttributeType::TalkerFailed, 34, failed, {AttributeEvent::Lv}));
+        build_vector_pdu(AttributeType::TalkerAdvertise, advertise, {AttributeEvent::New}),
+        build_vector_pdu(AttributeType::TalkerFailed, failed, {AttributeEvent::Lv}));
     b.receive_pdu(std::span<uint8_t const>(back), clock.now);
     run(b, clock, 150);
     EXPECT_EQ(left, 0);
@@ -2957,8 +2943,8 @@ TEST(msrp_end_station, milan_a_failed_leave_is_held_when_every_advertise_leaves_
 
     auto const registered = messages(
         {build_vector_pdu(
-             AttributeType::TalkerAdvertise, 25, advertise, std::vector<AttributeEvent>(ADVERTISES, AttributeEvent::JoinMt)),
-         build_vector_pdu(AttributeType::TalkerFailed, 34, failed, {AttributeEvent::JoinMt})});
+             AttributeType::TalkerAdvertise, advertise, std::vector<AttributeEvent>(ADVERTISES, AttributeEvent::JoinMt)),
+         build_vector_pdu(AttributeType::TalkerFailed, failed, {AttributeEvent::JoinMt})});
     b.receive_pdu(std::span<uint8_t const>(registered), clock.now);
     run(b, clock, 150);
     EXPECT_NE(b.find_registered_talker_advertise(make_stream_id(0x0100)), nullptr);
@@ -2966,10 +2952,9 @@ TEST(msrp_end_station, milan_a_failed_leave_is_held_when_every_advertise_leaves_
     EXPECT_NE(b.find_registered_talker_failed(make_stream_id(0x0044)), nullptr);
 
     auto const all_leave = messages(
-        {build_vector_pdu(
-             AttributeType::TalkerAdvertise, 25, advertise, std::vector<AttributeEvent>(ADVERTISES, AttributeEvent::Lv)),
-         build_vector_pdu(AttributeType::TalkerFailed, 34, failed, {AttributeEvent::Lv}),
-         build_vector_pdu(AttributeType::TalkerFailed, 34, failed, {AttributeEvent::New})});
+        {build_vector_pdu(AttributeType::TalkerAdvertise, advertise, std::vector<AttributeEvent>(ADVERTISES, AttributeEvent::Lv)),
+         build_vector_pdu(AttributeType::TalkerFailed, failed, {AttributeEvent::Lv}),
+         build_vector_pdu(AttributeType::TalkerFailed, failed, {AttributeEvent::New})});
     b.receive_pdu(std::span<uint8_t const>(all_leave), clock.now);
     run(b, clock, 150);
     EXPECT_EQ(left.size(), ADVERTISES);
@@ -2993,7 +2978,7 @@ TEST(msrp_end_station, milan_a_leave_with_no_other_type_registered_is_still_told
     std::array<uint8_t, 25> first{};
     (void)store_unchecked(std::span<uint8_t>(first), make_talker_adv(0x0061));
     auto const receive = [&](std::vector<AttributeEvent> const& events) {
-        auto const pdu = build_vector_pdu(AttributeType::TalkerAdvertise, 25, first, events);
+        auto const pdu = build_vector_pdu(AttributeType::TalkerAdvertise, first, events);
         b.receive_pdu(std::span<uint8_t const>(pdu), clock.now);
         run(b, clock, 150);
     };
@@ -3023,7 +3008,7 @@ TEST(msrp_end_station, e3_5_two_talkers_in_one_vector_are_each_indicated_once)
     std::array<uint8_t, 25> stream_b{};
     (void)store_unchecked(std::span<uint8_t>(stream_b), stream_b_value);
     auto const receive = [&](std::span<uint8_t const> value, std::vector<AttributeEvent> const& events) {
-        auto const pdu = build_vector_pdu(AttributeType::TalkerAdvertise, 25, value, events);
+        auto const pdu = build_vector_pdu(AttributeType::TalkerAdvertise, value, events);
         a.receive_pdu(std::span<uint8_t const>(pdu), clock.now);
         run(a, clock, 150);
     };
@@ -3056,8 +3041,8 @@ TEST(msrp_end_station, milan_the_leave_time_is_five_seconds_and_an_instant_leave
     std::array<uint8_t, 25> value{};
     (void)store_unchecked(std::span<uint8_t>(value), make_talker_adv(0x0041));
     auto const sid = make_stream_id(0x0041);
-    auto const join = build_vector_pdu(AttributeType::TalkerAdvertise, 25, value, {AttributeEvent::JoinMt});
-    auto const lv = build_vector_pdu(AttributeType::TalkerAdvertise, 25, value, {AttributeEvent::Lv});
+    auto const join = build_vector_pdu(AttributeType::TalkerAdvertise, value, {AttributeEvent::JoinMt});
+    auto const lv = build_vector_pdu(AttributeType::TalkerAdvertise, value, {AttributeEvent::Lv});
 
     // Table 10-4 as written: the Lv starts the leavetimer, 5 s under Milan.
     a.receive_pdu(std::span<uint8_t const>(join), clock.now);
@@ -3100,9 +3085,9 @@ TEST(msrp_end_station, milan_what_follows_an_invalid_field_is_discarded_with_eve
     (void)store_unchecked(std::span<uint8_t>(later), make_talker_adv(0x0069));
     std::array<uint8_t, 8> listener{};
     (void)store_unchecked(std::span<uint8_t>(listener), ListenerFirstValue{.stream_id = make_stream_id(0x0065)});
-    auto good_first = message_of(build_vector_pdu(AttributeType::TalkerAdvertise, 25, first, {AttributeEvent::JoinMt}));
-    auto bad = message_of(build_vector_pdu(AttributeType::Listener, 8, listener, {AttributeEvent::JoinMt}, {2}));
-    auto good_later = message_of(build_vector_pdu(AttributeType::TalkerAdvertise, 25, later, {AttributeEvent::JoinMt}));
+    auto good_first = message_of(build_vector_pdu(AttributeType::TalkerAdvertise, first, {AttributeEvent::JoinMt}));
+    auto bad = message_of(build_vector_pdu(AttributeType::Listener, listener, {AttributeEvent::JoinMt}, {2}));
+    auto good_later = message_of(build_vector_pdu(AttributeType::TalkerAdvertise, later, {AttributeEvent::JoinMt}));
     bad[5] = 200;  // NumberOfValues: 200 values cannot be in this list
 
     std::vector<uint8_t> pdu{PROTOCOL_VERSION};
@@ -3130,7 +3115,6 @@ TEST(msrp_end_station, milan_the_values_after_an_invalid_event_are_discarded)
     (void)store_unchecked(std::span<uint8_t>(value), make_talker_adv(0x0071));
     auto pdu = build_vector_pdu(
         AttributeType::TalkerAdvertise,
-        25,
         value,
         {AttributeEvent::JoinMt, AttributeEvent::JoinMt, AttributeEvent::JoinMt, AttributeEvent::JoinMt, AttributeEvent::JoinMt});
     // The second three-packed octet (after the 5 header octets, the vector
@@ -3189,8 +3173,7 @@ TEST(msrp_participant, a_held_value_is_declared_as_its_hold_ends_when_only_the_p
     new_value.destination_address = ieee::Eui48{0x91, 0xe0, 0xf0, 0x00, 0x12, 0x35};
     EXPECT_TRUE(is_success(a.hold_talker_value_after_restart(old_value, clock.now)));
     EXPECT_TRUE(is_success(a.declare_talker_advertise(new_value, clock.now)));
-    auto const peer_leaveall =
-        build_leave_all_pdu(AttributeType::TalkerAdvertise, static_cast<uint8_t>(AttributeLength::TalkerAdvertise));
+    auto const peer_leaveall = build_leave_all_pdu(AttributeType::TalkerAdvertise);
     auto run_until = [&](std::chrono::milliseconds const until) {
         while (clock.now - started_at < until) {
             a.tick(clock.advance(std::chrono::milliseconds(125)));
@@ -3283,7 +3266,7 @@ TEST(msrp_participant_decode, talker_multi_value_increments_unique_id_and_dest_m
     auto const base = make_talker_adv(0x0001);
     std::array<uint8_t, 25> fv{};
     (void)store_unchecked(std::span<uint8_t>(fv), base);
-    auto const pdu = build_vector_pdu(AttributeType::TalkerAdvertise, 25, fv, {AttributeEvent::New, AttributeEvent::New});
+    auto const pdu = build_vector_pdu(AttributeType::TalkerAdvertise, fv, {AttributeEvent::New, AttributeEvent::New});
     p.receive_pdu(std::span<uint8_t const>(pdu.data(), pdu.size()), clock.now);
 
     EXPECT_EQ(p.talker_advertise_count(), 2u);
@@ -3308,7 +3291,7 @@ TEST(msrp_participant_decode, domain_multi_value_increments_class_id_and_priorit
     base.sr_class_vid = default_sr_class_vid;
     std::array<uint8_t, 4> fv{};
     (void)store_unchecked(std::span<uint8_t>(fv), base);
-    auto const pdu = build_vector_pdu(AttributeType::Domain, 4, fv, {AttributeEvent::New, AttributeEvent::New});
+    auto const pdu = build_vector_pdu(AttributeType::Domain, fv, {AttributeEvent::New, AttributeEvent::New});
     p.receive_pdu(std::span<uint8_t const>(pdu.data(), pdu.size()), clock.now);
 
     EXPECT_EQ(p.domain_count(), 2u);
@@ -3803,7 +3786,7 @@ auto talker_message(TalkerAdvertiseFirstValue const& fv, AttributeEvent const ev
 {
     std::array<uint8_t, 25> bytes{};
     (void)store_unchecked(std::span<uint8_t>(bytes), fv);  // the array is the value's length
-    return build_vector_pdu(AttributeType::TalkerAdvertise, 25, bytes, {event});
+    return build_vector_pdu(AttributeType::TalkerAdvertise, bytes, {event});
 }
 
 /// One TalkerFailed MSRPDU message: one value, one event.
@@ -3811,7 +3794,7 @@ auto talker_message(TalkerFailedFirstValue const& fv, AttributeEvent const event
 {
     std::array<uint8_t, TalkerFailedFirstValue::LENGTH> bytes{};
     (void)store_unchecked(std::span<uint8_t>(bytes), fv);  // the array is the value's length
-    return build_vector_pdu(AttributeType::TalkerFailed, TalkerFailedFirstValue::LENGTH, bytes, {event});
+    return build_vector_pdu(AttributeType::TalkerFailed, bytes, {event});
 }
 
 /// A participant with Milan's immediate leave, counting the Talker leaves it reports.
