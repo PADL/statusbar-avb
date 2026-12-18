@@ -2784,14 +2784,19 @@ TEST(nanoavb_srp_msrp, the_two_domains_are_declared_as_one_vector_of_two_values)
         handler.tick(now);
     }
     EXPECT_FALSE(sent.empty());
-    if (sent.empty() || sent.front().size() < 9) {
+    if (sent.empty()) {
         return;
     }
-    auto const& pdu = sent.front();
-    EXPECT_EQ(pdu[1], static_cast<uint8_t>(statusbar::srp::msrp::AttributeType::Domain));
-    EXPECT_EQ(((static_cast<unsigned>(pdu[5]) << 8) | pdu[6]) & 0x1FFFU, 2U);
-    EXPECT_EQ(pdu[7], statusbar::srp::msrp::SR_CLASS_B);
-    EXPECT_EQ(pdu[8], 2);
+    namespace support = statusbar::srp::msrp::test_support;
+    auto const messages = support::messages_carried(sent.front());
+    EXPECT_TRUE(
+        !messages.empty() && messages.front().attribute_type == static_cast<uint8_t>(statusbar::srp::msrp::AttributeType::Domain));
+    EXPECT_TRUE(
+        !messages.empty() && messages.front().vectors.size() == 1 && messages.front().vectors.front().number_of_values == 2);
+    auto const domains =
+        support::values_carried<statusbar::srp::msrp::DomainFirstValue>(sent.front(), statusbar::srp::msrp::AttributeType::Domain);
+    EXPECT_TRUE(!domains.empty() && domains.front().value.sr_class_id.get() == statusbar::srp::msrp::SR_CLASS_B);
+    EXPECT_TRUE(!domains.empty() && domains.front().value.sr_class_priority.get() == 2);
 }
 
 // An adoption follows a Class A Domain registered from the wire, whose record

@@ -42,6 +42,8 @@
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/srp/srp_msrp_carried_test_support.hpp"
+#include "statusbar/srp/srp_mvrp.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/test/test_data.hpp"
 
@@ -373,58 +375,54 @@ struct CarriedClassA
     bool declared{false};
 };
 
-/// The Class A Domain values of @p pdu, in order (IEEE 802.1Q 35.2.2.9: the Domain attribute is type 4, four
-/// octets, and the values of a vector count up from its FirstValue by one in class and priority).
+/// Whether @p event declares its value: New, JoinIn or JoinMt.
+auto declares(statusbar::srp::mrp::AttributeEvent const event) -> bool
+{
+    using statusbar::srp::mrp::AttributeEvent;
+    return event == AttributeEvent::New || event == AttributeEvent::JoinIn || event == AttributeEvent::JoinMt;
+}
+
+/// The Class A Domain values of @p pdu, in order, as a receiver reads them.
 auto class_a_domains_carried(std::span<uint8_t const> const pdu) -> std::vector<CarriedClassA>
 {
+    namespace msrp = statusbar::srp::msrp;
     std::vector<CarriedClassA> out{};
-    size_t pos = 1;
-    while (pos + 4 <= pdu.size() && (pdu[pos] != 0 || pdu[pos + 1] != 0)) {
-        uint8_t const type = pdu[pos];
-        size_t const length = pdu[pos + 1];
-        size_t const list_end = pos + 4 + ((size_t{pdu[pos + 2]} << 8U) | pdu[pos + 3]);
-        for (size_t v = pos + 4; type == 4 && v + 2 + length < list_end && (pdu[v] != 0 || pdu[v + 1] != 0);) {
-            size_t const values = ((size_t{pdu[v]} & 0x1FU) << 8U) | pdu[v + 1];
-            for (size_t k = 0; k < values; ++k) {
-                uint8_t const packed = pdu[v + 2 + length + (k / 3)];
-                uint8_t const event = k % 3 == 0 ? packed / 36 : (k % 3 == 1 ? (packed / 6) % 6 : packed % 6);
-                if (pdu[v + 2] + k == 6) {
-                    out.push_back(CarriedClassA{
-                        .priority = static_cast<uint8_t>(pdu[v + 3] + k),
-                        .vid = static_cast<uint16_t>((pdu[v + 4] << 8U) | pdu[v + 5]),
-                        .declared = event == 0 || event == 1 || event == 3});
-                }
-            }
-            v += 2 + length + ((values + 2) / 3);
+    for (auto const& carried : msrp::test_support::values_carried<msrp::DomainFirstValue>(pdu, msrp::AttributeType::Domain)) {
+        if (carried.value.sr_class_id.get() == msrp::SR_CLASS_A) {
+            out.push_back(CarriedClassA{
+                .priority = carried.value.sr_class_priority.get(),
+                .vid = carried.value.sr_class_vid.get(),
+                .declared = declares(carried.event)});
         }
-        pos = list_end;
     }
     return out;
 }
 
-/// One VID an MVRPDU carries, and whether its event declares it (IEEE 802.1Q 11.2.3.1.7: attribute type 1, two octets).
+/// One VID an MVRPDU carries, and whether its event declares it.
 struct CarriedVid
 {
     uint16_t vid{0};
     bool declared{false};
 };
 
+/// The VIDs of @p pdu, in order, as a receiver reads them (mrp::read_pdu with mvrp::PDU_FORMAT): each value
+/// of a vector is the VID after the one before (IEEE 802.1Q 11.2.3.1.7).
 auto vids_carried(std::span<uint8_t const> const pdu) -> std::vector<CarriedVid>
 {
-    std::vector<CarriedVid> out{};
-    size_t v = 3;  // version, attribute type, attribute length
-    while (pdu.size() >= 3 && pdu[1] == 1 && v + 4 < pdu.size() && (pdu[v] != 0 || pdu[v + 1] != 0)) {
-        size_t const values = ((size_t{pdu[v]} & 0x1FU) << 8U) | pdu[v + 1];
-        for (size_t k = 0; k < values; ++k) {
-            uint8_t const packed = pdu[v + 4 + (k / 3)];
-            uint8_t const event = k % 3 == 0 ? packed / 36 : (k % 3 == 1 ? (packed / 6) % 6 : packed % 6);
-            out.push_back(CarriedVid{
-                .vid = static_cast<uint16_t>(((pdu[v + 2] << 8U) | pdu[v + 3]) + k),
-                .declared = event == 0 || event == 1 || event == 3});
+    struct Visitor : statusbar::srp::mrp::PduVisitor
+    {
+        std::vector<CarriedVid> vids{};
+        void value(statusbar::srp::mrp::PduVector const& vector, statusbar::srp::mrp::PduValue const& value)
+        {
+            statusbar::srp::mvrp::VlanIdentifierFirstValue first{};
+            (void)statusbar::srp::mvrp::load_unchecked(vector.first_value, &first);
+            vids.push_back(
+                CarriedVid{.vid = static_cast<uint16_t>(first.get_vid() + value.index), .declared = declares(value.event)});
         }
-        v += 4 + ((values + 2) / 3);
-    }
-    return out;
+    };
+    Visitor visitor{};
+    (void)statusbar::srp::mrp::read_pdu(pdu, statusbar::srp::mvrp::PDU_FORMAT, visitor);
+    return visitor.vids;
 }
 
 }  // namespace

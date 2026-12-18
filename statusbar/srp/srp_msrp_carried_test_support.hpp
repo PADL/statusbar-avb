@@ -3,11 +3,13 @@
 // Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
 // SPDX-License-Identifier: MIT
 
-/// For tests that look at what an MSRP participant put on the wire: the
-/// Listener values of an MSRPDU, each with the event and the Declaration
-/// Type the sender attached to it.
+/// For tests that look at what an MSRP participant put on the wire. Each
+/// PDU is read with the reader the participants use (mrp::read_pdu with
+/// msrp::PDU_FORMAT), so a test sees the PDU as a receiver would: what
+/// follows an invalid field is not there.
 
 #include "statusbar/srp/srp_mrp.hpp"
+#include "statusbar/srp/srp_mrp_pdu_reader.hpp"
 #include "statusbar/srp/srp_msrp.hpp"
 
 #include <cstddef>
@@ -16,6 +18,70 @@
 #include <vector>
 
 namespace statusbar::srp::msrp::test_support {
+
+/// One Message as a PDU carried it: its type and the header of each of its
+/// whole vectors.
+struct CarriedMessage
+{
+    uint8_t attribute_type{0};
+    std::vector<mrp::PduVectorHeader> vectors{};
+};
+
+/// Every Message of the MSRPDU @p pdu, in wire order.
+[[nodiscard]] inline auto messages_carried(std::span<uint8_t const> const pdu) -> std::vector<CarriedMessage>
+{
+    struct Visitor : mrp::PduVisitor
+    {
+        std::vector<CarriedMessage> messages{};
+        void message(mrp::PduMessage const& message) { messages.push_back({.attribute_type = message.attribute_type}); }
+        void vector(mrp::PduVector const& vector) { messages.back().vectors.push_back(vector.header); }
+    };
+    Visitor visitor{};
+    (void)mrp::read_pdu(pdu, PDU_FORMAT, visitor);
+    return visitor.messages;
+}
+
+/// Whether the MSRPDU @p pdu reads whole, to its EndMark.
+[[nodiscard]] inline auto reads_whole(std::span<uint8_t const> const pdu) -> bool
+{
+    mrp::PduVisitor visitor{};
+    return mrp::read_pdu(pdu, PDU_FORMAT, visitor) == mrp::PduRead::Ended;
+}
+
+/// One value as a PDU carried it: the value (the vector's FirstValue
+/// incremented to its index) and its events.
+template <class FirstValue>
+struct CarriedValue
+{
+    FirstValue value{};
+    mrp::AttributeEvent event{};
+    uint8_t four_packed_event{0};
+};
+
+/// Every value of type @p type the MSRPDU @p pdu carries, in wire order.
+template <class FirstValue>
+[[nodiscard]] auto values_carried(std::span<uint8_t const> const pdu, AttributeType const type)
+    -> std::vector<CarriedValue<FirstValue>>
+{
+    struct Visitor : mrp::PduVisitor
+    {
+        AttributeType type{};
+        std::vector<CarriedValue<FirstValue>> values{};
+        void value(mrp::PduVector const& vector, mrp::PduValue const& value)
+        {
+            if (vector.header.attribute_type == static_cast<uint8_t>(type)) {
+                values.push_back(
+                    {.value = nth_value<FirstValue>(vector.first_value, value.index),
+                     .event = value.event,
+                     .four_packed_event = value.four_packed_event});
+            }
+        }
+    };
+    Visitor visitor{};
+    visitor.type = type;
+    (void)mrp::read_pdu(pdu, PDU_FORMAT, visitor);
+    return visitor.values;
+}
 
 /// One Listener value as a PDU carried it: the unique_id of its StreamID,
 /// its three-packed AttributeEvent and its four-packed Declaration Type.
@@ -26,62 +92,15 @@ struct CarriedListener
     ListenerDeclaration declaration{ListenerDeclaration::Ignore};
 };
 
-/// The octets of one Listener vector after its header: the FirstValue, the
-/// ThreePackedEvents and the FourPackedEvents of @p num_values values.
-[[nodiscard]] inline auto listener_vector_size(uint8_t const attr_len, uint16_t const num_values) noexcept -> size_t
-{
-    return attr_len + ((static_cast<size_t>(num_values) + 2) / 3) + ((static_cast<size_t>(num_values) + 3) / 4);
-}
-
-/// The values of one Listener vector, @p vector starting at its FirstValue.
-inline void append_listener_vector(
-    std::vector<CarriedListener>& out, std::span<uint8_t const> const vector, uint8_t const attr_len, uint16_t const num_values)
-{
-    auto const base_uid = static_cast<uint16_t>((static_cast<uint16_t>(vector[6]) << 8) | vector[7]);
-    auto const events = vector.subspan(attr_len, (static_cast<size_t>(num_values) + 2) / 3);
-    auto const declarations = vector.subspan(attr_len + events.size());
-    for (uint16_t i = 0; i < num_values; ++i) {
-        auto const declaration = mrp::nth_of_four(mrp::unpack4_declarations(declarations[i / 4]), i);
-        out.push_back(
-            {.unique_id = static_cast<uint16_t>(base_uid + i),
-             .event = mrp::nth_of_three(mrp::unpack3_events(events[i / 3]), i),
-             .declaration = static_cast<ListenerDeclaration>(declaration)});
-    }
-}
-
-/// The values of one Listener message, @p list being its AttributeList. A
-/// vector with no values (a LeaveAll with nothing to carry) has a FirstValue,
-/// which is ignored, and no events.
-inline void append_listener_message(std::vector<CarriedListener>& out, std::span<uint8_t const> const list, uint8_t const attr_len)
-{
-    size_t at = 0;
-    while (at + 2 <= list.size() && (list[at] != 0 || list[at + 1] != 0)) {
-        auto const num_values = static_cast<uint16_t>(((static_cast<uint16_t>(list[at]) << 8) | list[at + 1]) & 0x1FFF);
-        size_t const size = (num_values == 0) ? attr_len : listener_vector_size(attr_len, num_values);
-        if (at + 2 + size > list.size()) {
-            break;
-        }
-        if (num_values != 0) {
-            append_listener_vector(out, list.subspan(at + 2, size), attr_len, num_values);
-        }
-        at += 2 + size;
-    }
-}
-
 /// Every Listener value the MSRPDU @p pdu carries, in wire order.
 [[nodiscard]] inline auto listener_carried(std::span<uint8_t const> const pdu) -> std::vector<CarriedListener>
 {
     std::vector<CarriedListener> out{};
-    size_t at = pdu.empty() ? pdu.size() : 1;  // past the ProtocolVersion
-    while (at + 4 <= pdu.size() && pdu[at] != 0) {
-        size_t const list_end = at + 4 + ((static_cast<size_t>(pdu[at + 2]) << 8) | pdu[at + 3]);
-        if (list_end > pdu.size()) {
-            break;
-        }
-        if (pdu[at] == static_cast<uint8_t>(AttributeType::Listener)) {
-            append_listener_message(out, pdu.subspan(at + 4, list_end - at - 4), pdu[at + 1]);
-        }
-        at = list_end;
+    for (auto const& carried : values_carried<ListenerFirstValue>(pdu, AttributeType::Listener)) {
+        out.push_back(
+            {.unique_id = carried.value.stream_id.get_unique_id(),
+             .event = carried.event,
+             .declaration = static_cast<ListenerDeclaration>(carried.four_packed_event)});
     }
     return out;
 }

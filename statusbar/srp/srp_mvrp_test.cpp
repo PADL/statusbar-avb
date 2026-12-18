@@ -3,6 +3,7 @@
 
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/srp/srp_mrp_pdu_reader.hpp"
 #include "statusbar/srp/srp_mvrp_format.hpp"
 #include "statusbar/srp/srp_mvrp_participant.hpp"
 #include "statusbar/status/status.hpp"
@@ -802,15 +803,26 @@ TEST(mvrp_participant, a_leaveall_in_the_same_tick_does_not_expire_the_registrar
 
 namespace {
 
-/// The LeaveAllEvent bit of the first VectorAttribute of an MVRP PDU:
-/// ProtocolVersion, AttributeType, AttributeLength, then the VectorHeader
-/// (IEEE 802.1Q 10.8.2.6, bit 13 of the 16-bit header).
+/// The header of every whole VectorAttribute of an MVRP PDU, in wire order,
+/// as a receiver reads it (mrp::read_pdu with mvrp::PDU_FORMAT).
+auto vectors_carried(std::vector<uint8_t> const& pdu) -> std::vector<statusbar::srp::mrp::PduVectorHeader>
+{
+    struct Visitor : statusbar::srp::mrp::PduVisitor
+    {
+        std::vector<statusbar::srp::mrp::PduVectorHeader> vectors{};
+        void vector(statusbar::srp::mrp::PduVector const& vector) { vectors.push_back(vector.header); }
+    };
+    Visitor visitor{};
+    (void)statusbar::srp::mrp::read_pdu(std::span<uint8_t const>(pdu), statusbar::srp::mvrp::PDU_FORMAT, visitor);
+    return visitor.vectors;
+}
+
+/// The LeaveAllEvent of the first VectorAttribute of an MVRP PDU (IEEE
+/// 802.1Q 10.8.2.6).
 auto first_vector_has_leave_all(std::vector<uint8_t> const& pdu) -> bool
 {
-    if (pdu.size() < 5) {
-        return false;
-    }
-    return (pdu[3] & 0x20U) != 0U;
+    auto const vectors = vectors_carried(pdu);
+    return !vectors.empty() && vectors.front().leave_all;
 }
 
 }  // namespace
@@ -877,9 +889,9 @@ TEST(mvrp_participant, a_leaveall_with_declarations_sets_the_flag_on_the_first_v
         if (first_vector_has_leave_all(pdu)) {
             ++flagged_pdus;
             // Two VLANs, two vectors of one value each: only the first flagged.
-            // Each vector: header(2) + FirstValue(2) + one ThreePacked octet(1).
-            EXPECT_TRUE(pdu.size() >= 3 + 5 + 5);
-            EXPECT_EQ(pdu[3 + 5] & 0x20U, 0U);
+            auto const vectors = vectors_carried(pdu);
+            EXPECT_EQ(vectors.size(), 2U);
+            EXPECT_TRUE(vectors.size() == 2 && !vectors[1].leave_all && vectors[1].number_of_values == 1);
         }
     }
     EXPECT_EQ(flagged_pdus, size_t{1});

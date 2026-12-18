@@ -109,61 +109,14 @@ auto make_talker_adv(uint16_t uid) -> TalkerAdvertiseFirstValue
     return fv;
 }
 
-// Walk a raw MSRPDU and collect the unique_id of every TalkerAdvertise the PDU
-// actually carries on the wire -- regardless of the three-packed event
-// (Join/In/Mt). Used to assert an end station never re-declares a registered
-// peer's talker. The cursor resyncs at each message's AttributeListLength
-// boundary, so non-TalkerAdvertise messages are skipped wholesale.
+// The unique_id of every Talker Advertise value the PDU carries, whatever
+// its three-packed event (Join/In/Mt). Used to assert an end station never
+// re-declares a registered peer's talker.
 auto talker_advertise_unique_ids(std::span<uint8_t const> pdu) -> std::vector<uint16_t>
 {
     std::vector<uint16_t> ids{};
-    if (pdu.empty()) {
-        return ids;
-    }
-    size_t p = 1;  // skip ProtocolVersion
-    while (p + 4 <= pdu.size()) {
-        uint8_t const attr_type = pdu[p];
-        if (attr_type == 0) {
-            break;  // end of PDU
-        }
-        uint8_t const attr_len = pdu[p + 1];
-        size_t const list_len = (static_cast<size_t>(pdu[p + 2]) << 8) | pdu[p + 3];
-        p += 4;
-        size_t const list_end = p + list_len;
-        if (list_end > pdu.size()) {
-            break;
-        }
-        if (attr_type == static_cast<uint8_t>(AttributeType::TalkerAdvertise)) {
-            size_t vp = p;
-            while (vp + 2 <= list_end) {
-                uint16_t const vh = (static_cast<uint16_t>(pdu[vp]) << 8) | pdu[vp + 1];
-                vp += 2;
-                if (vh == 0) {
-                    break;  // EndMark
-                }
-                uint16_t const num_values = vh & 0x1FFF;
-                bool const leave_all = ((vh >> 13) & 0x7) != 0;
-                if (num_values == 0) {
-                    if (leave_all) {
-                        vp += attr_len;  // empty LeaveAll vector: a FirstValue to ignore, no events
-                        continue;
-                    }
-                    break;
-                }
-                if (vp + attr_len > list_end || attr_len < 8) {
-                    break;
-                }
-                // One FirstValue covers num_values consecutive stream_ids
-                // (the receiver increments the unique_id per index).
-                uint16_t const base_uid = (static_cast<uint16_t>(pdu[vp + 6]) << 8) | pdu[vp + 7];
-                for (uint16_t i = 0; i < num_values; ++i) {
-                    ids.push_back(static_cast<uint16_t>(base_uid + i));
-                }
-                vp += attr_len;
-                vp += (static_cast<size_t>(num_values) + 2) / 3;  // ThreePackedEvents
-            }
-        }
-        p = list_end;
+    for (auto const& carried : test_support::values_carried<TalkerAdvertiseFirstValue>(pdu, AttributeType::TalkerAdvertise)) {
+        ids.push_back(carried.value.stream_id.get_unique_id());
     }
     return ids;
 }
@@ -178,69 +131,38 @@ struct CarriedTalker
     uint16_t max_frame_size{0};
 };
 
-// Walk a raw MSRPDU and collect every Talker Advertise value it carries, in
-// wire order, with the event the sender attached to it. Same message walk as
-// talker_advertise_unique_ids(), reading the events as well.
+// Every Talker Advertise value the PDU carries, in wire order, with the
+// event the sender attached to it.
 auto talker_advertise_carried(std::span<uint8_t const> pdu) -> std::vector<CarriedTalker>
 {
     std::vector<CarriedTalker> out{};
-    size_t p = pdu.empty() ? pdu.size() : 1;  // skip ProtocolVersion
-    while (p + 4 <= pdu.size() && pdu[p] != 0) {
-        uint8_t const attr_type = pdu[p];
-        uint8_t const attr_len = pdu[p + 1];
-        size_t const list_end = p + 4 + ((static_cast<size_t>(pdu[p + 2]) << 8) | pdu[p + 3]);
-        size_t vp = p + 4;
-        if (list_end > pdu.size()) {
-            break;
-        }
-        while (attr_type == static_cast<uint8_t>(AttributeType::TalkerAdvertise) && vp + 2 <= list_end) {
-            uint16_t const vh = (static_cast<uint16_t>(pdu[vp]) << 8) | pdu[vp + 1];
-            uint16_t const num_values = vh & 0x1FFF;
-            vp += 2;
-            if (vh == 0 || num_values == 0 || vp + attr_len > list_end) {
-                break;  // EndMark, or an empty LeaveAll vector, the only one of its list
-            }
-            uint16_t const base_uid = (static_cast<uint16_t>(pdu[vp + 6]) << 8) | pdu[vp + 7];
-            uint16_t const max_frame_size = (static_cast<uint16_t>(pdu[vp + 16]) << 8) | pdu[vp + 17];
-            auto const events = pdu.subspan(vp + attr_len, (static_cast<size_t>(num_values) + 2) / 3);
-            for (uint16_t i = 0; i < num_values; ++i) {
-                auto const unpacked = statusbar::srp::mrp::unpack3_events(events[i / 3]);
-                auto const event = (i % 3 == 0) ? unpacked.first : (i % 3 == 1) ? unpacked.second : unpacked.third;
-                out.push_back({.unique_id = static_cast<uint16_t>(base_uid + i), .event = event, .max_frame_size = max_frame_size});
-            }
-            vp += attr_len + events.size();
-        }
-        p = list_end;
+    for (auto const& carried : test_support::values_carried<TalkerAdvertiseFirstValue>(pdu, AttributeType::TalkerAdvertise)) {
+        out.push_back(
+            {.unique_id = carried.value.stream_id.get_unique_id(),
+             .event = carried.event,
+             .max_frame_size = carried.value.max_frame_size.get()});
     }
     return out;
 }
 
-// True if any message in the PDU has its first vector header carrying the
-// LeaveAll event bits (top 3 bits of the 2-byte vector header).
+// The AttributeType of every message of @p pdu whose first vector carries a
+// LeaveAll, in order.
+auto leaveall_types(std::span<uint8_t const> pdu) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> types{};
+    for (auto const& message : test_support::messages_carried(pdu)) {
+        if (!message.vectors.empty() && message.vectors.front().leave_all) {
+            types.push_back(message.attribute_type);
+        }
+    }
+    return types;
+}
+
+// True if any message in the PDU has its first vector carrying the LeaveAll
+// event.
 auto pdu_has_leaveall(std::span<uint8_t const> pdu) -> bool
 {
-    if (pdu.empty()) {
-        return false;
-    }
-    size_t p = 1;  // skip ProtocolVersion
-    while (p + 4 <= pdu.size()) {
-        uint8_t const attr_type = pdu[p];
-        if (attr_type == 0) {
-            break;  // end of PDU
-        }
-        size_t const list_len = (static_cast<size_t>(pdu[p + 2]) << 8) | pdu[p + 3];
-        p += 4;
-        size_t const list_end = p + list_len;
-        if (list_end > pdu.size() || p + 2 > pdu.size()) {
-            break;
-        }
-        uint16_t const vh = (static_cast<uint16_t>(pdu[p]) << 8) | pdu[p + 1];
-        if (((vh >> 13) & 0x7) != 0) {
-            return true;  // LeaveAll event set on this message's first vector
-        }
-        p = list_end;
-    }
-    return false;
+    return !leaveall_types(pdu).empty();
 }
 
 namespace mrp = statusbar::srp::mrp;
@@ -315,91 +237,27 @@ auto build_leave_all_pdu(AttributeType type, uint8_t attr_len) -> std::vector<ui
 
 // Collect the NumberOfValues of every VectorAttribute of the wanted AttributeType
 // the PDU carries (skipping empty LeaveAll vectors), so a test can assert how a
-// run of declared attributes was packed on the wire. Listener vectors carry an
-// extra 4-packed declaration block per value, accounted for when advancing.
+// run of declared attributes was packed on the wire.
 auto vector_num_values(std::span<uint8_t const> pdu, AttributeType want) -> std::vector<uint16_t>
 {
     std::vector<uint16_t> out{};
-    if (pdu.empty()) {
-        return out;
-    }
-    bool const has_decls = (want == AttributeType::Listener);
-    size_t p = 1;  // skip ProtocolVersion
-    while (p + 4 <= pdu.size()) {
-        uint8_t const attr_type = pdu[p];
-        if (attr_type == 0) {
-            break;
-        }
-        uint8_t const attr_len = pdu[p + 1];
-        size_t const list_len = (static_cast<size_t>(pdu[p + 2]) << 8) | pdu[p + 3];
-        p += 4;
-        size_t const list_end = p + list_len;
-        if (list_end > pdu.size()) {
-            break;
-        }
-        if (attr_type == static_cast<uint8_t>(want)) {
-            size_t vp = p;
-            while (vp + 2 <= list_end) {
-                uint16_t const vh = (static_cast<uint16_t>(pdu[vp]) << 8) | pdu[vp + 1];
-                vp += 2;
-                if (vh == 0) {
-                    break;  // EndMark
-                }
-                uint16_t const num_values = vh & 0x1FFF;
-                bool const leave_all = ((vh >> 13) & 0x7) != 0;
-                if (num_values == 0) {
-                    if (leave_all) {
-                        vp += attr_len;  // empty LeaveAll vector: a FirstValue to ignore
-                        continue;
-                    }
-                    break;
-                }
-                out.push_back(num_values);
-                vp += attr_len + (static_cast<size_t>(num_values) + 2) / 3 +
-                    (has_decls ? (static_cast<size_t>(num_values) + 3) / 4 : 0);
+    for (auto const& message : test_support::messages_carried(pdu)) {
+        for (auto const& vector : message.vectors) {
+            if (message.attribute_type == static_cast<uint8_t>(want) && vector.number_of_values != 0) {
+                out.push_back(vector.number_of_values);
             }
         }
-        p = list_end;
     }
     return out;
 }
 
-// Collect the AttributeType of every message in the PDU (walking by the message
-// AttributeListLength), so a corrupt/record-less message is visible.
-auto pdu_attribute_types(std::span<uint8_t const> pdu) -> std::vector<uint8_t>;
-
-// The AttributeType of every message of @p pdu whose first vector carries a
-// LeaveAll, in order.
-auto leaveall_types(std::span<uint8_t const> pdu) -> std::vector<uint8_t>
-{
-    std::vector<uint8_t> types{};
-    size_t p = 1;  // skip ProtocolVersion
-    while (p + 6 <= pdu.size() && pdu[p] != 0) {
-        size_t const list_len = (static_cast<size_t>(pdu[p + 2]) << 8) | pdu[p + 3];
-        uint16_t const vh = (static_cast<uint16_t>(pdu[p + 4]) << 8) | pdu[p + 5];
-        if (((vh >> 13) & 0x7) != 0) {
-            types.push_back(pdu[p]);
-        }
-        p += 4 + list_len;
-    }
-    return types;
-}
-
+// Collect the AttributeType of every message in the PDU, so a corrupt or
+// record-less message is visible.
 auto pdu_attribute_types(std::span<uint8_t const> pdu) -> std::vector<uint8_t>
 {
     std::vector<uint8_t> types{};
-    if (pdu.empty()) {
-        return types;
-    }
-    size_t p = 1;  // skip ProtocolVersion
-    while (p + 4 <= pdu.size()) {
-        uint8_t const attr_type = pdu[p];
-        if (attr_type == 0) {
-            break;  // end of PDU
-        }
-        size_t const list_len = (static_cast<size_t>(pdu[p + 2]) << 8) | pdu[p + 3];
-        types.push_back(attr_type);
-        p += 4 + list_len;
+    for (auto const& message : test_support::messages_carried(pdu)) {
+        types.push_back(message.attribute_type);
     }
     return types;
 }
@@ -2098,38 +1956,17 @@ struct CarriedDomain
     statusbar::srp::mrp::AttributeEvent event{};
 };
 
-// Walk a raw MSRPDU and collect every Domain value it carries, in wire order,
-// with the event the sender attached to it (the 4-octet FirstValue is
-// SRclassID, SRclassPriority, SRclassVID).
+// Every Domain value the PDU carries, in wire order, with the event the
+// sender attached to it.
 auto domain_carried(std::span<uint8_t const> pdu) -> std::vector<CarriedDomain>
 {
     std::vector<CarriedDomain> out{};
-    size_t p = pdu.empty() ? pdu.size() : 1;  // skip ProtocolVersion
-    while (p + 4 <= pdu.size() && pdu[p] != 0) {
-        uint8_t const attr_type = pdu[p];
-        uint8_t const attr_len = pdu[p + 1];
-        size_t const list_end = p + 4 + ((static_cast<size_t>(pdu[p + 2]) << 8) | pdu[p + 3]);
-        size_t vp = p + 4;
-        if (list_end > pdu.size()) {
-            break;
-        }
-        while (attr_type == static_cast<uint8_t>(AttributeType::Domain) && vp + 2 <= list_end) {
-            uint16_t const vh = (static_cast<uint16_t>(pdu[vp]) << 8) | pdu[vp + 1];
-            uint16_t const num_values = vh & 0x1FFF;
-            vp += 2;
-            if (vh == 0 || num_values == 0 || vp + attr_len > list_end) {
-                break;
-            }
-            auto const events = pdu.subspan(vp + attr_len, (static_cast<size_t>(num_values) + 2) / 3);
-            auto const unpacked = statusbar::srp::mrp::unpack3_events(events[0]);
-            out.push_back(
-                {.sr_class_id = pdu[vp],
-                 .sr_class_priority = pdu[vp + 1],
-                 .sr_class_vid = static_cast<uint16_t>((static_cast<uint16_t>(pdu[vp + 2]) << 8) | pdu[vp + 3]),
-                 .event = unpacked.first});
-            vp += attr_len + events.size();
-        }
-        p = list_end;
+    for (auto const& carried : test_support::values_carried<DomainFirstValue>(pdu, AttributeType::Domain)) {
+        out.push_back(
+            {.sr_class_id = carried.value.sr_class_id.get(),
+             .sr_class_priority = carried.value.sr_class_priority.get(),
+             .sr_class_vid = carried.value.sr_class_vid.get(),
+             .event = carried.event});
     }
     return out;
 }
@@ -2223,33 +2060,12 @@ struct CarriedFailed
 auto talker_failed_carried(std::span<uint8_t const> pdu) -> std::vector<CarriedFailed>
 {
     std::vector<CarriedFailed> out{};
-    size_t p = pdu.empty() ? pdu.size() : 1;  // skip ProtocolVersion
-    while (p + 4 <= pdu.size() && pdu[p] != 0) {
-        uint8_t const attr_type = pdu[p];
-        uint8_t const attr_len = pdu[p + 1];
-        size_t const list_end = p + 4 + ((static_cast<size_t>(pdu[p + 2]) << 8) | pdu[p + 3]);
-        size_t vp = p + 4;
-        if (list_end > pdu.size()) {
-            break;
-        }
-        while (attr_type == static_cast<uint8_t>(AttributeType::TalkerFailed) && vp + 2 <= list_end) {
-            uint16_t const vh = (static_cast<uint16_t>(pdu[vp]) << 8) | pdu[vp + 1];
-            uint16_t const num_values = vh & 0x1FFF;
-            vp += 2;
-            if (vh == 0 || num_values == 0 || vp + attr_len > list_end) {
-                break;
-            }
-            auto const events = pdu.subspan(vp + attr_len, (static_cast<size_t>(num_values) + 2) / 3);
-            uint32_t const latency = (static_cast<uint32_t>(pdu[vp + 21]) << 24) | (static_cast<uint32_t>(pdu[vp + 22]) << 16) |
-                (static_cast<uint32_t>(pdu[vp + 23]) << 8) | pdu[vp + 24];
-            out.push_back(
-                {.unique_id = static_cast<uint16_t>((static_cast<uint16_t>(pdu[vp + 6]) << 8) | pdu[vp + 7]),
-                 .event = statusbar::srp::mrp::unpack3_events(events[0]).first,
-                 .accumulated_latency = latency,
-                 .failure_code = pdu[vp + 33]});
-            vp += attr_len + events.size();
-        }
-        p = list_end;
+    for (auto const& carried : test_support::values_carried<TalkerFailedFirstValue>(pdu, AttributeType::TalkerFailed)) {
+        out.push_back(
+            {.unique_id = carried.value.advertise.stream_id.get_unique_id(),
+             .event = carried.event,
+             .accumulated_latency = carried.value.advertise.accumulated_latency.get(),
+             .failure_code = carried.value.failure_code.get()});
     }
     return out;
 }
@@ -3644,31 +3460,12 @@ TEST(msrp_participant, domain_class_b_then_a_coalesce_and_round_trip)
 
 namespace {
 
-// Mirror of receive_pdu's bounds discipline: an MSRPDU is well-formed iff every
-// message fits within the buffer (its attribute_list_length never claims bytes
-// past the end -- the S1 truncation bug) and it terminates with an END_MARK.
+// An MSRPDU is well-formed iff a receiver reads it whole, to its EndMark: no
+// message claims bytes past the end (the S1 truncation bug), and every
+// vector in it is whole.
 auto msrpdu_well_formed(std::span<uint8_t const> pdu) -> bool
 {
-    if (pdu.empty()) {
-        return false;
-    }
-    size_t pos = 1;  // skip PROTOCOL_VERSION
-    while (pos + 2 <= pdu.size()) {
-        uint16_t const end_check = (static_cast<uint16_t>(pdu[pos]) << 8) | pdu[pos + 1];
-        if (end_check == 0) {
-            return true;  // END_MARK terminator
-        }
-        if (pos + 4 > pdu.size()) {
-            return false;  // header itself truncated
-        }
-        uint16_t const attr_list_length = (static_cast<uint16_t>(pdu[pos + 2]) << 8) | pdu[pos + 3];
-        size_t const msg_end = pos + 4 + attr_list_length;
-        if (msg_end > pdu.size()) {
-            return false;  // message claims more bytes than present -> truncated
-        }
-        pos = msg_end;
-    }
-    return false;  // ran off the end with no END_MARK
+    return test_support::reads_whole(pdu);
 }
 
 }  // namespace
