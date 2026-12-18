@@ -680,6 +680,30 @@ TEST(mvrp_participant, a_pdu_with_an_invalid_field_is_counted_as_malformed)
     EXPECT_EQ(p.malformed_pdu_count(), 2U);
 }
 
+// IEEE 802.1Q-2022 11.2.3.1.7: a VID is 0 through 4094. A vector of ten
+// values from VID 4090 counts up to 4099, and the 12 bits kept of that are
+// VID 3: it registers nothing, and the PDU is counted. The vector before it
+// in the same list is taken (Milan v1.3 4.2.7.1.2).
+TEST(mvrp_participant, a_vector_whose_vids_pass_4094_registers_nothing)
+{
+    MvrpParticipant p{test_mvrp_config(), 0x4546};
+    MvrpTestClock c{};
+    p.start(c.now);
+    std::vector<uint8_t> const pdu{0x00, 0x01, 0x02,            // version; VID Message
+                                   0x00, 0x01, 0x01, 0x2c, 36,  // one value: VID 300, JoinIn
+                                   0x00, 0x0a, 0x0f, 0xfa,      // ten values from VID 4090
+                                   43,   43,   43,   36,        // JoinIn for each
+                                   0x00, 0x00, 0x00, 0x00};
+    p.receive_pdu(pdu, c.now);
+    EXPECT_EQ(p.malformed_pdu_count(), 1U);
+    EXPECT_TRUE(p.is_vlan_registered(300));
+    EXPECT_EQ(p.vlan_count(), 1U);
+    for (uint16_t vid = 1; vid <= 5; ++vid) {
+        EXPECT_FALSE(p.is_vlan_registered(vid));
+    }
+    EXPECT_FALSE(p.is_vlan_registered(4090));
+}
+
 namespace {
 
 /// A declares VLAN 300 to B, then withdraws it and B receives the Lv; B counts

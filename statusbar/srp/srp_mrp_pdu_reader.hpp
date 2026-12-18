@@ -23,6 +23,8 @@
 
 namespace statusbar::srp::mrp {
 
+struct PduVector;
+
 /// What an MRP application tells the reader of its PDUs.
 struct PduFormat
 {
@@ -37,6 +39,11 @@ struct PduFormat
     /// application does not define can be passed over only when its list is
     /// empty, and the end of the PDU also ends a list.
     bool attribute_list_length{false};
+    /// What the application itself asks of a vector whose fields are whole,
+    /// which the reader cannot know: that its values stay in the range the
+    /// application defines, say. nullptr asks nothing. A vector turned down
+    /// holds an invalid field, and nothing of it is handed on.
+    bool (*vector_is_valid)(PduVector const& vector) noexcept {nullptr};
 
     /// The FirstValue length of @p attribute_type, 0 for a type not defined.
     [[nodiscard]] constexpr auto first_value_length(uint8_t const attribute_type) const noexcept -> size_t
@@ -99,7 +106,8 @@ struct PduValue
 /// - vector_header(): each vector's header, before its FirstValue and
 ///   events are known to be whole (an application may act on the LeaveAll
 ///   here, which precedes any invalid field in the vector);
-/// - vector(): each vector once its fields are known to be whole;
+/// - vector(): each vector once its fields are known to be whole and the
+///   application takes it (PduFormat::vector_is_valid);
 /// - value(): each value of a vector in order, up to the first event that
 ///   is none of the six.
 struct PduVisitor
@@ -285,8 +293,8 @@ class Reader
     }
 
     /// The vector at @p pos, which holds its header, with @p pos moved past
-    /// it. False when it cannot be sized, overruns @p list, or holds an event
-    /// that is none of the six.
+    /// it. False when it cannot be sized, overruns @p list, is one the
+    /// application turns down, or holds an event that is none of the six.
     [[nodiscard]] constexpr auto read_vector(PduMessage const& message, std::span<uint8_t const> const list, size_t& pos) -> bool
     {
         if (!sized(message)) {
@@ -296,7 +304,13 @@ class Reader
         pos += VectorAttributeHeader::LENGTH;
         visitor_.vector_header(header);
         auto const vector = vector_fields(header, list, pos);
-        return vector.has_value() && read_values(*vector);
+        return vector.has_value() && taken(*vector) && read_values(*vector);
+    }
+
+    /// Whether the application takes @p vector (PduFormat::vector_is_valid).
+    [[nodiscard]] constexpr auto taken(PduVector const& vector) const noexcept -> bool
+    {
+        return format_.vector_is_valid == nullptr || format_.vector_is_valid(vector);
     }
 
     [[nodiscard]] static constexpr auto vector_header_at(

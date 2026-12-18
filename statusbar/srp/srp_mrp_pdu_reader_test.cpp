@@ -231,4 +231,46 @@ TEST(mrp_pdu_reader, an_mvrp_vector_with_a_short_attribute_length_is_malformed)
     EXPECT_EQ(read(pdu_of({empty_list}), mvrp::PDU_FORMAT, s), PduRead::Ended);
 }
 
+// IEEE 802.1Q-2022 11.2.3.1.7: an MVRP value names a VID from 0 through 4094.
+// A vector whose values count up past it holds an invalid NumberOfValues, and
+// nothing of it is handed on: not the values still in range either.
+TEST(mrp_pdu_reader, an_mvrp_vector_whose_values_pass_the_last_vid_is_malformed)
+{
+    Recorder r{};
+    std::vector<uint8_t> const to_the_last{VLAN, 2, 0x00, 0x05, 0x0f, 0xfa, 1 * 43, 1 * 42, 0x00, 0x00};  // 4090 to 4094
+    EXPECT_EQ(read(pdu_of({to_the_last}), mvrp::PDU_FORMAT, r), PduRead::Ended);
+    EXPECT_EQ(r.seen.values.size(), 5U);
+    Recorder s{};
+    std::vector<uint8_t> const past_it{VLAN, 2, 0x00, 0x06, 0x0f, 0xfa, 1 * 43, 1 * 43, 0x00, 0x00};  // 4090 to 4095
+    EXPECT_EQ(read(pdu_of({past_it}), mvrp::PDU_FORMAT, s), PduRead::Malformed);
+    EXPECT_EQ(s.seen.headers.size(), 1U);
+    EXPECT_TRUE(s.seen.vectors.empty());
+    EXPECT_TRUE(s.seen.values.empty());
+}
+
+// The FirstValue is two octets and all of them count: 0x1002 is not VID 2.
+// Of a vector of no values, a LeaveAll's, the FirstValue is not looked at.
+TEST(mrp_pdu_reader, an_mvrp_first_value_past_the_last_vid_is_malformed_unless_the_vector_has_no_values)
+{
+    Recorder r{};
+    std::vector<uint8_t> const vid_4095{VLAN, 2, 0x00, 0x01, 0x0f, 0xff, 1 * 36, 0x00, 0x00};
+    EXPECT_EQ(read(pdu_of({vid_4095}), mvrp::PDU_FORMAT, r), PduRead::Malformed);
+    std::vector<uint8_t> const high_bits{VLAN, 2, 0x00, 0x01, 0x10, 0x02, 1 * 36, 0x00, 0x00};
+    EXPECT_EQ(read(pdu_of({high_bits}), mvrp::PDU_FORMAT, r), PduRead::Malformed);
+    EXPECT_TRUE(r.seen.values.empty());
+    std::vector<uint8_t> const leave_all{VLAN, 2, 0x20, 0x00, 0xff, 0xff, 0x00, 0x00};
+    EXPECT_EQ(read(pdu_of({leave_all}), mvrp::PDU_FORMAT, r), PduRead::Ended);
+    EXPECT_TRUE(r.seen.vectors.size() == 1 && r.seen.vectors[0].header.leave_all);
+}
+
+// The vectors before the one turned down are taken (Milan v1.3 4.2.7.1.2).
+TEST(mrp_pdu_reader, the_vectors_before_one_the_application_turns_down_are_handed_on)
+{
+    Recorder r{};
+    std::vector<uint8_t> const message{VLAN, 2, 0x00, 0x01, 0x00, 0x64, 1 * 36, 0x00, 0x01, 0x0f, 0xff, 1 * 36, 0x00, 0x00};
+    EXPECT_EQ(read(pdu_of({message, message}), mvrp::PDU_FORMAT, r), PduRead::Malformed);
+    EXPECT_EQ(r.seen.messages.size(), 1U);
+    EXPECT_EQ(r.seen.values.size(), 1U);
+}
+
 TEST_MAIN(statusbar_srp, srp_mrp_pdu_reader_test)
