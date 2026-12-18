@@ -49,16 +49,20 @@ struct Fabric
     }
     void deliver_a_to_b(MsrpParticipant& b, TimePoint now)
     {
+        size_t const malformed = b.malformed_pdu_count();
         for (auto const& pdu : a_to_b) {
             b.receive_pdu(std::span<uint8_t const>(pdu.data(), pdu.size()), now);
         }
+        EXPECT_EQ(b.malformed_pdu_count(), malformed);  // every PDU sent is read whole
         a_to_b.clear();
     }
     void deliver_b_to_a(MsrpParticipant& a, TimePoint now)
     {
+        size_t const malformed = a.malformed_pdu_count();
         for (auto const& pdu : b_to_a) {
             a.receive_pdu(std::span<uint8_t const>(pdu.data(), pdu.size()), now);
         }
+        EXPECT_EQ(a.malformed_pdu_count(), malformed);  // every PDU sent is read whole
         b_to_a.clear();
     }
 };
@@ -995,6 +999,33 @@ TEST(msrp_participant, follow_talker_capacity)
     EXPECT_TRUE(is_failure(p.follow_talker(make_stream_id(0x1000))));
     EXPECT_FALSE(p.follows_talker(make_stream_id(0x1000)));
     EXPECT_TRUE(is_success(p.follow_talker(make_stream_id(0))));
+}
+
+// An MSRPDU with an invalid field is counted (IEEE 802.1Q-2022 10.8): one
+// whose AttributeList runs past its end, and one too short for an EndMark.
+// One read whole is not, nor one of another ProtocolVersion, which is not
+// ours to read.
+TEST(msrp_participant, a_pdu_with_an_invalid_field_is_counted_as_malformed)
+{
+    MsrpParticipant p{test_msrp_config(), 0x4444};
+    TestClock clock{};
+    p.start(clock.now);
+    // One Domain message (SR class A, priority 3, VID 2, JoinIn), then the PDU's EndMark.
+    std::vector<uint8_t> const whole{0x00, 0x04, 0x04, 0x00, 0x09, 0x00, 0x01, 0x06, 0x03, 0x00, 0x02, 36, 0x00, 0x00, 0x00, 0x00};
+    p.receive_pdu(whole, clock.now);
+    EXPECT_EQ(p.malformed_pdu_count(), 0U);
+    EXPECT_EQ(p.domain_count(), 1U);
+
+    std::vector<uint8_t> const cut(whole.begin(), whole.begin() + 9);
+    p.receive_pdu(cut, clock.now);
+    EXPECT_EQ(p.malformed_pdu_count(), 1U);
+    p.receive_pdu(std::vector<uint8_t>{0x00, 0x00}, clock.now);
+    EXPECT_EQ(p.malformed_pdu_count(), 2U);
+
+    auto other = whole;
+    other[0] = 0x01;
+    p.receive_pdu(other, clock.now);
+    EXPECT_EQ(p.malformed_pdu_count(), 2U);
 }
 
 TEST(msrp_participant, unsubscribe_stops_notifications)

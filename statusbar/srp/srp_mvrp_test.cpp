@@ -203,16 +203,20 @@ struct MvrpFabric
     }
     void deliver_a_to_b(MvrpParticipant& b, TimePoint t)
     {
+        size_t const malformed = b.malformed_pdu_count();
         for (auto const& p : a_to_b) {
             b.receive_pdu(p, t);
         }
+        EXPECT_EQ(b.malformed_pdu_count(), malformed);  // every PDU sent is read whole
         a_to_b.clear();
     }
     void deliver_b_to_a(MvrpParticipant& a, TimePoint t)
     {
+        size_t const malformed = a.malformed_pdu_count();
         for (auto const& p : b_to_a) {
             a.receive_pdu(p, t);
         }
+        EXPECT_EQ(a.malformed_pdu_count(), malformed);  // every PDU sent is read whole
         b_to_a.clear();
     }
 };
@@ -641,6 +645,32 @@ TEST(mvrp_participant, withdraw_notifies_leave)
     if (leave_vid.has_value()) {
         EXPECT_EQ(*leave_vid, 200);
     }
+}
+
+// An MVRPDU with an invalid field is counted (IEEE 802.1Q-2022 10.8): one
+// whose VectorAttribute runs past its end, and one too short for an EndMark.
+// One read whole is not, nor one of another ProtocolVersion.
+TEST(mvrp_participant, a_pdu_with_an_invalid_field_is_counted_as_malformed)
+{
+    MvrpParticipant p{test_mvrp_config(), 0x4545};
+    MvrpTestClock c{};
+    p.start(c.now);
+    // One VID message (VID 300, JoinIn), then the PDU's EndMark.
+    std::vector<uint8_t> const whole{0x00, 0x01, 0x02, 0x00, 0x01, 0x01, 0x2c, 36, 0x00, 0x00, 0x00, 0x00};
+    p.receive_pdu(whole, c.now);
+    EXPECT_EQ(p.malformed_pdu_count(), 0U);
+    EXPECT_TRUE(p.is_vlan_registered(300));
+
+    std::vector<uint8_t> const cut(whole.begin(), whole.begin() + 6);
+    p.receive_pdu(cut, c.now);
+    EXPECT_EQ(p.malformed_pdu_count(), 1U);
+    p.receive_pdu(std::vector<uint8_t>{0x00, 0x00}, c.now);
+    EXPECT_EQ(p.malformed_pdu_count(), 2U);
+
+    auto other = whole;
+    other[0] = 0x01;
+    p.receive_pdu(other, c.now);
+    EXPECT_EQ(p.malformed_pdu_count(), 2U);
 }
 
 namespace {

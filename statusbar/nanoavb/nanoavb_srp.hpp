@@ -298,6 +298,9 @@ class MvrpHandler
     void keep_vlan_records(size_t const vlans) noexcept { participant_.set_own_vlan_records(vlans); }
     [[nodiscard]] auto vlan_records_kept() const noexcept -> size_t { return participant_.own_vlan_records(); }
 
+    /// MVRPDUs received with an invalid field (MvrpParticipant::malformed_pdu_count).
+    [[nodiscard]] auto malformed_pdu_count() const noexcept -> size_t { return participant_.malformed_pdu_count(); }
+
     /// Withdraw a VLAN registration, or stop waiting for the room to make it.
     /// A VLAN this port never registered is left as it is: there is nothing
     /// the call can fail on.
@@ -729,6 +732,9 @@ class MsrpHandler
     /// default, keeps nothing.
     void keep_talker_records(size_t const streams) noexcept { participant_.set_own_talker_advertise_records(streams); }
     [[nodiscard]] auto talker_records_kept() const noexcept -> size_t { return participant_.own_talker_advertise_records(); }
+
+    /// MSRPDUs received with an invalid field (MsrpParticipantT::malformed_pdu_count).
+    [[nodiscard]] auto malformed_pdu_count() const noexcept -> size_t { return participant_.malformed_pdu_count(); }
 
     /// Keep a Talker Advertise and a Talker Failed record of the
     /// participant's for each of the @p inputs stream inputs this port has.

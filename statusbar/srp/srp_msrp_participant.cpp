@@ -1331,11 +1331,13 @@ void MsrpParticipantT<Limits>::reclaim()
 template <class Limits>
 void MsrpParticipantT<Limits>::receive_pdu(std::span<uint8_t const> pdu, TimePoint now)
 {
-    if (pdu.size() < 3 || pdu[0] != PROTOCOL_VERSION) {  // version + EndMark at least; another version is not ours
+    if (pdu.empty() || pdu[0] != PROTOCOL_VERSION) {  // another version is not ours
         return;
     }
     rx_leaveall_seen_ = false;
-    decode_messages(pdu, now);
+    if (pdu.size() < 3 || !decode_messages(pdu, now)) {  // the version and an EndMark at least
+        ++malformed_pdu_count_;
+    }
     finish_receive(now);
 }
 
@@ -1343,13 +1345,14 @@ void MsrpParticipantT<Limits>::receive_pdu(std::span<uint8_t const> pdu, TimePoi
 /// 4.2.7.1.2: what precedes an invalid field has been processed; what follows
 /// it in the same AttributeList is discarded, and so is every later Message.
 template <class Limits>
-void MsrpParticipantT<Limits>::decode_messages(std::span<uint8_t const> pdu, TimePoint now)
+auto MsrpParticipantT<Limits>::decode_messages(std::span<uint8_t const> pdu, TimePoint now) -> bool
 {
     size_t pos = 1;
     bool valid = true;
     while (valid && pos + 2 <= pdu.size() && mrp::read_doublet_at(pdu, pos) != mrp::END_MARK) {
         valid = decode_message(pdu, pos, now);
     }
+    return valid;
 }
 
 /// The header of the Message at @p pos, or nullopt when the header or the

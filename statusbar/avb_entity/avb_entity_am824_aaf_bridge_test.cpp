@@ -951,6 +951,7 @@ TEST(am824_aaf_bridge, a_domain_adopted_on_interface_1_is_told_as_its_avb_info)
         msrp.tick(now);
         for (auto const& p : out) {
             msrp.receive_packet(p, now);
+            EXPECT_EQ(msrp.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         out.clear();
     }

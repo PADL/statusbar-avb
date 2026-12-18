@@ -526,6 +526,14 @@ class MsrpParticipantT
     /// peer's); a non-zero count means another station is declaring our StreamID.
     [[nodiscard]] auto foreign_declaration_conflict_count() const noexcept -> size_t { return foreign_declaration_conflict_count_; }
 
+    /// Count of received MSRPDUs of our ProtocolVersion with an invalid field
+    /// (IEEE 802.1Q-2022 10.8): too short to hold an EndMark, a Message or
+    /// VectorAttribute that runs past its list or the PDU, or an AttributeEvent
+    /// outside the six. What came before the field was processed and the rest
+    /// discarded (Milan v1.3 4.2.7.1.2). Zero on a link whose stations all
+    /// encode as the standard has it.
+    [[nodiscard]] auto malformed_pdu_count() const noexcept -> size_t { return malformed_pdu_count_; }
+
     // -------------------- PDU I/O --------------------
 
     /// Parse an inbound MSRPDU. The supplied span should cover the
@@ -710,6 +718,8 @@ class MsrpParticipantT
     size_t pdu_message_skip_count_{0};
     /// See foreign_declaration_conflict_count(): peer declared our StreamID.
     size_t foreign_declaration_conflict_count_{0};
+    /// See malformed_pdu_count(): MSRPDUs with an invalid field.
+    size_t malformed_pdu_count_{0};
 
     //
     // --- Observer subscriptions (slot-based, fixed capacity) ---
@@ -844,7 +854,8 @@ class MsrpParticipantT
         std::span<uint8_t const> events{};
         std::span<uint8_t const> declarations{};
     };
-    void decode_messages(std::span<uint8_t const> pdu, TimePoint now);
+    /// False when an invalid field cut the PDU short (malformed_pdu_count).
+    [[nodiscard]] auto decode_messages(std::span<uint8_t const> pdu, TimePoint now) -> bool;
     [[nodiscard]] static auto parse_message_header(std::span<uint8_t const> pdu, size_t pos) -> std::optional<RxMessage>;
     [[nodiscard]] auto decode_message(std::span<uint8_t const> pdu, size_t& pos, TimePoint now) -> bool;
     [[nodiscard]] auto decode_attribute_list(RxMessage const& message, std::span<uint8_t const> payload, TimePoint now) -> bool;

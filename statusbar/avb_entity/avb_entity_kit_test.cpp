@@ -232,6 +232,7 @@ void bridge_declares_domain(KitUnderTest& kit, DomainInfo const& domain)
         kit->host().components().msrp_handler.tick(now);
         for (auto const& p : out) {
             kit->host().components().msrp_handler.receive_packet(p, now);
+            EXPECT_EQ(kit->host().components().msrp_handler.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         out.clear();
     }
@@ -1168,6 +1169,7 @@ struct BridgeOverMsrp
         auto& msrp = kit->host().components().msrp_handler;
         for (auto const& p : std::exchange(out, {})) {
             msrp.receive_packet(p, now);
+            EXPECT_EQ(msrp.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         msrp.tick(now);
     }

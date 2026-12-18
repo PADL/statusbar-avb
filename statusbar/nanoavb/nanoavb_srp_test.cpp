@@ -359,6 +359,7 @@ TEST(nanoavb_srp_msrp, on_talker_listener_fires_when_listener_ready)
     auto pump = [&now](std::vector<std::vector<uint8_t>>& out, MsrpHandler<>& dst) {
         for (auto const& p : out) {
             dst.receive_packet(p, now);
+            EXPECT_EQ(dst.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         out.clear();
     };
@@ -416,6 +417,7 @@ TEST(nanoavb_srp_msrp, the_listener_state_hook_can_be_installed_alone)
         listener.tick(now);
         for (auto const& p : talker_out) {
             listener.receive_packet(p, now);
+            EXPECT_EQ(listener.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         talker_out.clear();
     }
@@ -482,6 +484,7 @@ TEST(nanoavb_srp_msrp, listener_attach_upgrades_when_talker_advertises)
     auto pump = [&now](std::vector<std::vector<uint8_t>>& out, MsrpHandler<>& dst) {
         for (auto const& p : out) {
             dst.receive_packet(p, now);
+            EXPECT_EQ(dst.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         out.clear();
     };
@@ -548,9 +551,11 @@ struct ListenerLink
     {
         for (auto const& p : std::exchange(talker_out, {})) {
             listener.receive_packet(p, now);
+            EXPECT_EQ(listener.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         for (auto const& p : std::exchange(listener_out, {})) {
             talker.receive_pdu(p, now);
+            EXPECT_EQ(talker.malformed_pdu_count(), 0U);  // every PDU sent is read whole
             listener_sent.push_back(p);
         }
     }
@@ -1030,9 +1035,11 @@ struct DomainWire
             device.tick(now);
             for (auto const& p : bridge_out) {
                 device.receive_packet(p, now);
+                EXPECT_EQ(device.malformed_pdu_count(), 0U);  // every PDU sent is read whole
             }
             for (auto const& p : device_out) {
                 bridge.receive_packet(p, now);
+                EXPECT_EQ(bridge.malformed_pdu_count(), 0U);  // every PDU sent is read whole
             }
             bridge_out.clear();
             device_out.clear();
@@ -1137,9 +1144,11 @@ TEST(nanoavb_srp_msrp, installing_the_sender_alone_keeps_the_hooks_installed_bef
         device.tick(wire.now);
         for (auto const& p : wire.bridge_out) {
             device.receive_packet(p, wire.now);
+            EXPECT_EQ(device.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         for (auto const& p : wire.device_out) {
             wire.bridge.receive_packet(p, wire.now);
+            EXPECT_EQ(wire.bridge.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         wire.bridge_out.clear();
         wire.device_out.clear();
@@ -1808,9 +1817,11 @@ struct TalkerLink
     {
         for (auto const& p : std::exchange(bridge_out, {})) {
             talker.receive_packet(p, now);
+            EXPECT_EQ(talker.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         for (auto const& p : std::exchange(talker_out, {})) {
             bridge.receive_pdu(p, now);
+            EXPECT_EQ(bridge.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
     }
 
@@ -2538,6 +2549,7 @@ struct FullNetwork
             more.tick(link.now);
             for (auto const& p : std::exchange(out, {})) {
                 link.listener.receive_packet(p, link.now);
+                EXPECT_EQ(link.listener.malformed_pdu_count(), 0U);  // every PDU sent is read whole
             }
         }
     }
@@ -2833,9 +2845,11 @@ TEST(nanoavb_srp_msrp, a_handler_built_with_no_observer_slot_still_hears_its_par
         listener.tick(link.now);
         for (auto const& p : std::exchange(link.talker_out, {})) {
             listener.receive_packet(p, link.now);
+            EXPECT_EQ(listener.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         for (auto const& p : std::exchange(out, {})) {
             link.talker.receive_pdu(p, link.now);
+            EXPECT_EQ(link.talker.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
     }
     EXPECT_EQ(listener.get_listener_stream(link.sid)->state, ListenerReservationState::Ready);

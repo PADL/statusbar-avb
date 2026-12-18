@@ -343,12 +343,22 @@ class MvrpParticipantT
     /// taken, as the same clause allows.
     void receive_pdu(std::span<uint8_t const> pdu, TimePoint now)
     {
-        if (pdu.size() < 3 || pdu[0] != PROTOCOL_VERSION) {
+        if (pdu.empty() || pdu[0] != PROTOCOL_VERSION) {
             return;
         }
-        decode_messages(pdu, now);
+        if (pdu.size() < 3 || !decode_messages(pdu, now)) {  // the version and an EndMark at least
+            ++malformed_pdu_count_;
+        }
         port_.timers().start_join(now);
     }
+
+    /// Count of received MVRPDUs of our ProtocolVersion with an invalid field
+    /// (IEEE 802.1Q-2022 10.8): too short to hold an EndMark, a Message or
+    /// VectorAttribute that runs past its list or the PDU, or an AttributeEvent
+    /// outside the six. What came before the field was processed and the rest
+    /// discarded (Milan v1.3 4.2.7.1.2). Zero on a link whose stations all
+    /// encode as the standard has it.
+    [[nodiscard]] auto malformed_pdu_count() const noexcept -> size_t { return malformed_pdu_count_; }
 
     // -------------------- Event loop --------------------
 
@@ -451,6 +461,8 @@ class MvrpParticipantT
     MvrpConfig config_;
     // VLAN records kept for the port's own declarations (set_own_vlan_records).
     size_t own_vlan_records_{0};
+    // See malformed_pdu_count(): MVRPDUs with an invalid field.
+    size_t malformed_pdu_count_{0};
     statusbar::sg14::inplace_vector<AttributeRecord<VlanIdentifierFirstValue>, Limits::max_vlans> vlans_;
     PortState port_;
     SendPduFn send_pdu_{};
@@ -518,14 +530,16 @@ class MvrpParticipantT
 
     /// The Messages of @p pdu, from the first: up to the PDU's EndMark, its end, or the first
     /// invalid field, where the rest of the PDU is discarded.
-    void decode_messages(std::span<uint8_t const> pdu, TimePoint now)
+    /// False when an invalid field cut the PDU short (malformed_pdu_count).
+    [[nodiscard]] auto decode_messages(std::span<uint8_t const> pdu, TimePoint now) -> bool
     {
         size_t pos = 1;
         while (pos + 2 <= pdu.size() && mrp::read_doublet_at(pdu, pos) != mrp::END_MARK) {
             if (!decode_message(pdu, pos, now)) {
-                return;
+                return false;
             }
         }
+        return true;
     }
 
     /// The Message at @p pos: its header, then its Vector Attribute list up to the list's

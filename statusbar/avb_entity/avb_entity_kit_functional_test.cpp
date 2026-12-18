@@ -276,6 +276,7 @@ void bridge_declares_domain(KitUnderTest& kit, DomainInfo const& domain, uint16_
         kit->host().components().msrp(avb_interface).tick(now);
         for (auto const& p : out) {
             kit->host().components().msrp(avb_interface).receive_packet(p, now);
+            EXPECT_EQ(kit->host().components().msrp(avb_interface).malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         out.clear();
     }
@@ -904,6 +905,7 @@ void bridge_declares_listener_ready(KitUnderTest& kit, nanoavb::StreamId const& 
         kit->host().components().msrp_handler.tick(now);
         for (auto const& p : std::exchange(out, {})) {
             kit->host().components().msrp_handler.receive_packet(p, now);
+            EXPECT_EQ(kit->host().components().msrp_handler.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
     }
 }
@@ -1060,9 +1062,11 @@ struct KitPair
             }
             for (auto const& packet : std::exchange(msrp_to_listener, {})) {
                 listener->host().components().msrp_handler.receive_packet(packet, now);
+                EXPECT_EQ(listener->host().components().msrp_handler.malformed_pdu_count(), 0U);  // every PDU sent is read whole
             }
             for (auto const& packet : std::exchange(msrp_to_talker, {})) {
                 talker->host().components().msrp_handler.receive_packet(packet, now);
+                EXPECT_EQ(talker->host().components().msrp_handler.malformed_pdu_count(), 0U);  // every PDU sent is read whole
             }
         }
     }
@@ -7871,6 +7875,7 @@ void bridge_on_interface_1_declares(KitUnderTest& kit, nanoavb::TalkerStreamSrpI
         msrp.tick(now);
         for (auto const& packet : out) {
             msrp.receive_packet(packet, now);
+            EXPECT_EQ(msrp.malformed_pdu_count(), 0U);  // every PDU sent is read whole
         }
         out.clear();
     }
