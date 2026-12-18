@@ -313,7 +313,7 @@ inline void add_srp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig
 {
     specs.add<bool>(
         "srp.redeclare_registered_listeners",
-        "Sticky-Listener MSRP workaround: re-declare REGISTERED Listener attributes every periodic/LeaveAll pass. "
+        "Sticky-Listener MSRP workaround: re-declare REGISTERED Listener attributes every LeaveAll pass. "
         "Needed when feeding a downstream listener through some AVB switches. Default off.",
         entity.redeclare_registered_listeners,
         [&entity](auto v) { entity.redeclare_registered_listeners = v; });

@@ -625,7 +625,7 @@ class MsrpParticipantT
     [[nodiscard]] auto pruning_enabled() const noexcept -> bool { return pruning_enabled_; }
 
     /// Sticky-Listener workaround. When enabled, REGISTERED (operation==Register)
-    /// Listener attributes are re-declared on every periodic/LeaveAll pass, not
+    /// Listener attributes are re-declared on every LeaveAll pass, not
     /// just our own declarations. This re-introduces, for the Listener type ONLY,
     /// the "sticky, never released" echo that cfea332 removed: an end station that
     /// is a TALKER holds a registered Listener record for its own stream (the
@@ -645,8 +645,9 @@ class MsrpParticipantT
 
     /// Suppress-LeaveAll workaround. When enabled, the periodic LeaveAll timer
     /// NEVER transmits a LeaveAll on the wire and never drives our applicants
-    /// into the leave/re-declare path: we just keep re-asserting our attributes
-    /// via the periodic (1 Hz JoinIn/JoinMt) timer and never RELEASE them. This
+    /// into the leave/re-declare path: our attributes are declared again only
+    /// when the peer's LeaveAll asks for it (MSRP has no Periodic
+    /// Transmission, IEEE 802.1Q-2022 5.18.3 c), and never RELEASED. This
     /// reproduces an earlier era (when a hardcoded leave_all_flag=false meant
     /// we never sent a LeaveAll) that fed a downstream listener through an AVB
     /// switch reliably. Hypothesis: the switch installs stream forwarding on a
@@ -743,7 +744,7 @@ class MsrpParticipantT
     // true, registered Listener attributes are re-declared like our own.
     bool redeclare_registered_listeners_{false};
     // Suppress-LeaveAll workaround (see set_suppress_leaveall). When true, we
-    // never originate a LeaveAll; we only re-assert via the periodic timer.
+    // never originate a LeaveAll.
     bool suppress_leaveall_{false};
     // The attribute types (a bit at 1 << AttributeType) whose message still
     // owes the LeaveAll of our last sLA. A LeaveAll applies on receipt to the
@@ -751,6 +752,9 @@ class MsrpParticipantT
     // each type's message carries one; a message that did not fit carries its
     // type's in a later PDU.
     uint8_t leaveall_owed_{0};
+    // The last tick() that looked at the waits (next_hold_end): a wait that
+    // ended by then is not a deadline again.
+    TimePoint holds_checked_at_{TimePoint::min()};
     statusbar::sg14::inplace_vector<uint64_t, Limits::max_interesting_stream_ids> interesting_stream_ids_;
 
     // Set by decode_vector_attribute when a received PDU carries a LeaveAll;
@@ -831,7 +835,10 @@ class MsrpParticipantT
     /// The scheduler's Leave slot from the Registrars still in Lv.
     void rearm_leave_timer() noexcept;
     void on_leaveall_timer(TimePoint now);
-    void on_periodic_timer(TimePoint now);
+    void withhold_leaveall(TimePoint now);
+    void give_applicants_tx_leaveall(TimePoint now);
+    [[nodiscard]] auto next_hold_end(TimePoint after) const noexcept -> TimePoint;
+    void end_holds(TimePoint now);
     /// The timers that expired in one tick(), each given its turn.
     void run_expired_timers(mrp::TimerScheduler::Expired const& expired, TimePoint now);
     /// IEEE 802.1Q Table 10-3: an Applicant that still has a message to send

@@ -200,7 +200,8 @@ struct MvrpCallbacks
 /// Does NOT directly send/receive packets - uses callback interface
 /// Milan's MRP timers (Milan v1.3 4.2.7.1.1, Table 4.3): joinTime 200 ms,
 /// LeaveTime 5000 ms, a leavealltimer of 10 to 15 s and a 1000 ms
-/// periodictimer. The long LeaveTime goes with the Registrar's instant leave
+/// periodictimer, which MVRP runs and MSRP does not (IEEE 802.1Q-2022
+/// 5.18.3 c: MSRP has no Periodic Transmission). The long LeaveTime goes with the Registrar's instant leave
 /// (4.2.7.2.2, set_instant_leave), which sees an explicit withdrawal at once.
 inline constexpr statusbar::srp::mrp::TimerConfig MILAN_MRP_TIMERS{
     .join_time = std::chrono::milliseconds{200},
@@ -678,7 +679,7 @@ class MsrpHandler
     }
 
     /// Sticky-Listener workaround passthrough. When enabled, registered Listener
-    /// attributes are re-declared on every periodic/LeaveAll pass so a bridge
+    /// attributes are re-declared on every LeaveAll pass so a bridge
     /// keeps the forwarding path to a downstream listener warm. Needed when
     /// feeding a downstream listener through an AVB switch (the strict
     /// end-station change silenced the echo).
@@ -686,9 +687,9 @@ class MsrpHandler
     void set_redeclare_registered_listeners(bool enabled) noexcept { participant_.set_redeclare_registered_listeners(enabled); }
 
     /// Suppress-LeaveAll workaround passthrough. When enabled, this participant
-    /// never originates a LeaveAll; it only re-asserts via the periodic timer.
-    /// Needed when feeding a downstream listener through an AVB switch whose
-    /// stream forwarding blinks when we send periodic LeaveAlls. See
+    /// never originates a LeaveAll; it declares again when the peer's LeaveAll
+    /// asks. Needed when feeding a downstream listener through an AVB switch
+    /// whose stream forwarding blinks when we send periodic LeaveAlls. See
     /// MsrpParticipant::set_suppress_leaveall.
     void set_suppress_leaveall(bool enabled) noexcept { participant_.set_suppress_leaveall(enabled); }
 

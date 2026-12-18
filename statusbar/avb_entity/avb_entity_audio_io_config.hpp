@@ -387,8 +387,8 @@ struct AvbEntityAudioIOConfig
     uint16_t vlan_id{2};
 
     /// Sticky-Listener MSRP workaround. When true, the MSRP participant
-    /// re-declares REGISTERED Listener attributes on every periodic/LeaveAll
-    /// pass (not just our own declarations), echoing a downstream listener's
+    /// re-declares REGISTERED Listener attributes on every LeaveAll pass (not
+    /// just our own declarations), echoing a downstream listener's
     /// Listener-Ready back toward the bridge so the bridge keeps the forwarding
     /// path to that listener warm. Needed when feeding a downstream listener
     /// through an AVB switch, where the strict end-station behaviour (never
@@ -399,8 +399,8 @@ struct AvbEntityAudioIOConfig
     bool redeclare_registered_listeners{false};
 
     /// Suppress-LeaveAll MSRP workaround. When true, the MSRP participant never
-    /// originates a periodic LeaveAll -- it only re-asserts its declarations via
-    /// the periodic timer and never releases them. This reproduces an earlier
+    /// originates a periodic LeaveAll -- it declares again only when the peer's
+    /// LeaveAll asks, and never releases its declarations. This reproduces an earlier
     /// era that fed a downstream listener through an AVB switch reliably; the
     /// switch appears to drop installed stream forwarding when our LeaveAll
     /// drives the reservation through Leaving, making the downstream audio blink.

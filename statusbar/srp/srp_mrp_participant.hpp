@@ -52,6 +52,12 @@ class PortState
     /// Stop all timers. The FSMs retain their current state.
     void stop() noexcept;
 
+    /// periodicDisabled! (IEEE 802.1Q-2022 10.7.5.24): the Periodic FSM to
+    /// Passive and its timer stopped, so no periodic! reaches the Applicants.
+    /// For an application that has no Periodic Transmission, as MSRP has none
+    /// (5.4.4 f, 5.18.3 c); call after each start().
+    void disable_periodic(TimePoint now);
+
     [[nodiscard]] auto timers() noexcept -> TimerScheduler& { return timers_; }
     [[nodiscard]] auto timers() const noexcept -> TimerScheduler const& { return timers_; }
 

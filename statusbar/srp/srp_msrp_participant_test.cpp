@@ -617,7 +617,7 @@ TEST(msrp_participant, registered_listener_redeclared_only_when_sticky_enabled)
     // downstream listener's Listener-Ready propagates back to it. By default
     // (cfea332) that registered Listener is NEVER re-emitted -- strict end-station
     // behaviour. With the workaround enabled it IS re-emitted on every
-    // periodic/LeaveAll pass (the echo that keeps a bridge forwarding our stream
+    // LeaveAll pass (the echo that keeps a bridge forwarding our stream
     // to a downstream listener). The Talker type is unaffected either way (no two-source
     // conflict allowed). This test exercises both flag states.
     auto listener_echoed = [](bool sticky) -> bool {
@@ -645,9 +645,9 @@ TEST(msrp_participant, registered_listener_redeclared_only_when_sticky_enabled)
             a.receive_pdu(std::span<uint8_t const>(pdu.data(), pdu.size()), clock.now);
         }
 
-        // Run a periodic + LeaveAll pass on a and see whether a Listener value
-        // (the only one a could emit -- a never DECLARED a listener) goes out.
-        // The LeaveAll's own Listener message, an empty vector, carries none.
+        // Run a LeaveAll pass on a and see whether a Listener value (the only
+        // one a could emit -- a never DECLARED a listener) goes out. The
+        // LeaveAll's own Listener message, an empty vector, carries none.
         fab.a_to_b.clear();
         a.tick(clock.advance(std::chrono::milliseconds(250)));
         a.tick(clock.advance(std::chrono::seconds(20)));
@@ -2826,7 +2826,7 @@ void run(MsrpParticipant& p, TestClock& clock, int const steps)
 }
 
 /// AVnu 35.e2.1 to 35.e2.5, observable b: New in the first two messages, one
-/// JoinTime (200 ms) apart, then JoinMt no later than the next periodictimer.
+/// JoinTime (200 ms) apart, then JoinMt.
 void expect_new_twice_then_joinmt(std::vector<TimedEvent> const& events)
 {
     EXPECT_TRUE(events.size() >= 3);
@@ -3331,7 +3331,8 @@ TEST(msrp_end_station, milan_the_values_after_an_invalid_event_are_discarded)
 }
 
 // Declaring the type that already stands changes nothing a peer has to act
-// on: it stays a Join (a second input attaching to the same stream does this).
+// on (a second input attaching to the same stream does this): no New, and,
+// with no Periodic Transmission in MSRP, nothing at all on the wire.
 TEST(msrp_participant, a_listener_redeclared_with_the_type_that_stands_is_not_new)
 {
     MsrpParticipant a{test_msrp_config(), 0xd103};
@@ -3351,12 +3352,7 @@ TEST(msrp_participant, a_listener_redeclared_with_the_type_that_stands_is_not_ne
     for (int i = 0; i < 12; ++i) {
         a.tick(clock.advance(std::chrono::milliseconds(250)));
     }
-    auto const carried = test_support::listener_carried(fab.a_to_b);
-    EXPECT_FALSE(carried.empty());
-    for (auto const& value : carried) {
-        EXPECT_TRUE(value.event != AttributeEvent::New && value.event != AttributeEvent::Lv);
-        EXPECT_TRUE(value.declaration == ListenerDeclaration::Ready);
-    }
+    EXPECT_TRUE(test_support::listener_carried(fab.a_to_b).empty());
 }
 
 // A value held after a restart is declared as its hold ends, also when only
@@ -3405,42 +3401,39 @@ TEST(msrp_participant, a_held_value_is_declared_as_its_hold_ends_when_only_the_p
     EXPECT_TRUE(declared_new);
 }
 
-TEST(msrp_participant, declared_attribute_reasserts_each_periodic)
+// MSRP has no Periodic Transmission (IEEE 802.1Q-2022 5.4.4 f, 5.18.3 c;
+// AVnu MRP.End.c.10.5.1): a settled declaration is not sent again until a
+// LeaveAll asks. It used to go out every second.
+TEST(msrp_participant, a_settled_declaration_goes_out_again_only_with_a_leaveall)
 {
-    // Regression (IEEE 802.1Q-2014 Clause 10.7.5.23): a declared attribute MUST
-    // keep being re-transmitted on the ~1 s PeriodicTransmissionTime
-    // (Applicant Qa -> Aa -> JoinIn) so a bridge/switch registrar stays fresh.
-    // The failure mode this guards: a participant that emits the initial
-    // declaration once and then goes silent lets the switch's registration age
-    // out, dropping the reserved stream. Over 5 s we must see multiple periodic
-    // re-assertions.
     MsrpParticipant a{test_msrp_config(), 0xaa11};
     Fabric fab{};
     a.set_send_pdu(fab.make_a_sender());
     TestClock clock{};
     a.start(clock.now);
-
     EXPECT_TRUE(is_success(a.declare_listener(make_stream_id(0x0001), ListenerDeclaration::Ready, clock.now)));
-
-    // Flush the initial New/JoinIn burst, then ignore it.
-    for (int i = 0; i < 10; ++i) {
-        a.tick(clock.advance(std::chrono::milliseconds(50)));
-    }
-
-    // Drive 20 s at 50 ms granularity — long enough to cross at least one
-    // LeaveAll cycle (10-15 s). Count re-assertions in the FINAL 5 s: a
-    // healthy participant keeps re-Joining (PeriodicTime = 1 s) and re-Joins
-    // after each LeaveAll, so the tail window must still carry traffic. A
-    // participant that goes silent after the first declaration (or drops the
-    // attribute on LeaveAll) emits 0 here.
-    for (int i = 0; i < 300; ++i) {
+    for (int i = 0; i < 20; ++i) {  // New, New, JoinMt (AVnu 35.e2)
         a.tick(clock.advance(std::chrono::milliseconds(50)));
     }
     fab.a_to_b.clear();
-    for (int i = 0; i < 100; ++i) {
+    EXPECT_TRUE(a.next_deadline() - clock.now > std::chrono::seconds(5));  // no periodictimer running
+
+    // 1 s to 9.5 s: short of the earliest LeaveAll (LeaveAllTime 10 s).
+    for (int i = 0; i < 170; ++i) {
         a.tick(clock.advance(std::chrono::milliseconds(50)));
     }
-    EXPECT_TRUE(fab.a_to_b.size() >= 3);
+    EXPECT_TRUE(fab.a_to_b.empty());
+
+    // By 20 s the LeaveAll has gone, and the Listener with it.
+    for (int i = 0; i < 210; ++i) {
+        a.tick(clock.advance(std::chrono::milliseconds(50)));
+    }
+    bool saw_leaveall = false;
+    for (auto const& pdu : fab.a_to_b) {
+        saw_leaveall = saw_leaveall || pdu_has_leaveall(std::span<uint8_t const>(pdu.data(), pdu.size()));
+    }
+    EXPECT_TRUE(saw_leaveall);
+    EXPECT_FALSE(test_support::listener_carried(fab.a_to_b).empty());
 }
 
 //
@@ -3951,7 +3944,7 @@ TEST(msrp_quiet_opportunity, two_on_one_lan_do_not_answer_each_other)
 {
     // They used to: each PDU heard was answered a JoinTime later with the
     // optional Joins of everything declared, about three PDUs a second from
-    // each, for ever. What is left is each one's periodic and LeaveAll.
+    // each, for ever. What is left is each one's LeaveAll.
     auto const seen = run_two_msrp_on_a_lan(60);
     EXPECT_TRUE(seen.from_a >= 4 && seen.from_a <= 80);
     EXPECT_TRUE(seen.from_b <= 80);
@@ -3971,8 +3964,7 @@ TEST(msrp_quiet_opportunity, an_opportunity_nobody_asked_for_sends_nothing)
     peer.start(clock.now);
     (void)a.declare_talker_advertise(make_talker_adv(0xA001), clock.now);
     (void)peer.declare_talker_advertise(make_talker_adv(0xB001), clock.now);
-    // 1.3 s: both have sent their News and their first periodic Join. Neither
-    // hears the other yet.
+    // 1.3 s: both have sent their News. Neither hears the other yet.
     for (int i = 0; i < 130; ++i) {
         auto const t = clock.advance(std::chrono::milliseconds{10});
         a.tick(t);
@@ -3984,7 +3976,7 @@ TEST(msrp_quiet_opportunity, an_opportunity_nobody_asked_for_sends_nothing)
 
     // A PDU arrives that asks nothing of us. One opportunity follows it, a
     // JoinTime later at most (finish_receive), and nothing goes out at it.
-    // 500 ms: past that opportunity and short of the next periodic.
+    // 500 ms: past that opportunity.
     a.receive_pdu(heard, clock.now);
     for (int i = 0; i < 50; ++i) {
         a.tick(clock.advance(std::chrono::milliseconds{10}));

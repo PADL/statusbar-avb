@@ -1988,7 +1988,7 @@ TEST(nanoavb_srp_msrp, an_address_in_conflict_withdraws_the_talker_and_its_repla
         link.run(1);
         EXPECT_FALSE(link.registered());
     }
-    link.run(16 * ROUNDS_PER_SECOND);  // the first PDU after the thirty seconds carries it
+    link.run(ROUNDS_PER_SECOND);  // declared as the thirty seconds end
     EXPECT_TRUE(link.registered());
     EXPECT_EQ(link.bridge.find_registered_talker_advertise(link.sid)->destination_address.to_uint64() & 0xFFU, 0x35U);
 }
@@ -2016,7 +2016,7 @@ TEST(nanoavb_srp_msrp, a_talker_restarted_with_another_address_holds_its_adverti
         link.run(1);
         EXPECT_FALSE(link.registered());
     }
-    link.run(16 * ROUNDS_PER_SECOND);  // the first PDU after the thirty seconds carries it
+    link.run(ROUNDS_PER_SECOND);  // declared as the thirty seconds end
     EXPECT_TRUE(link.registered());
     EXPECT_FALSE(link.talker.talker_held(link.sid));
     EXPECT_EQ(link.bridge.find_registered_talker_advertise(link.sid)->destination_address.to_uint64() & 0xFFU, 0x35U);
@@ -2993,7 +2993,7 @@ TEST(nanoavb_srp_msrp, a_talker_whose_latency_grew_fails_and_is_advertised_again
         EXPECT_EQ(link.state(), TalkerReservationState::Failed);
         EXPECT_EQ(reports.count(), told + 1);
 
-        link.run(16 * ROUNDS_PER_SECOND);  // the first PDU after the thirty seconds carries it
+        link.run(ROUNDS_PER_SECOND);  // declared as the thirty seconds end
         EXPECT_EQ(link.state(), TalkerReservationState::Advertising);
         EXPECT_EQ(failure_code(link), 0);
         EXPECT_EQ(registered_latency(link), 1000U);

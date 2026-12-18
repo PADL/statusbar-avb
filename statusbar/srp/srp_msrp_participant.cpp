@@ -227,7 +227,8 @@ template <class Limits>
 void MsrpParticipantT<Limits>::start(TimePoint now)
 {
     port_.start(now);
-    rearm_leave_timer();  // stop() dropped the slot; Registrars may still be in Lv
+    port_.disable_periodic(now);  // MSRP has no Periodic Transmission (IEEE 802.1Q-2022 5.18.3 c)
+    rearm_leave_timer();          // stop() dropped the slot; Registrars may still be in Lv
 }
 
 template <class Limits>
@@ -950,13 +951,21 @@ auto MsrpParticipantT<Limits>::declare_listener(tsn::StreamId const& stream_id, 
 /// "allows an Applicant to indicate a change in a stream reservation ...
 /// without having to issue both a withdrawal of the old attribute, and a
 /// declaration of the new". Only a declaration the port was not making is New.
+/// A quiet Applicant (QA, QP) takes no transition on Join! (Table 10-3), and
+/// MSRP has no periodic! of its own (5.18.3 c), so a changed type is given
+/// one periodic!: the event that has a quiet Applicant send its Join again.
 template <class Limits>
 void MsrpParticipantT<Limits>::declare_listener_type(ListenerRecord& rec, ListenerDeclaration decl, TimePoint now)
 {
+    bool const changed = rec.operation == Operation::Declare && rec.substate != decl;
     auto const event = mark_declared(rec);
     rec.substate = decl;
     rec.applicant_ctx.clear_outputs();
     rec.applicant_sm.handle_event(rec.applicant_ctx, event, now);
+    if (changed) {
+        rec.applicant_ctx.clear_outputs();
+        rec.applicant_sm.handle_event(rec.applicant_ctx, applicant_sm::Def::Event::Periodic, now);
+    }
 }
 
 template <class Limits>
@@ -1034,35 +1043,63 @@ void MsrpParticipantT<Limits>::forget_registered_domains()
 template <class Limits>
 auto MsrpParticipantT<Limits>::next_deadline() const noexcept -> TimePoint
 {
-    return port_.timers().next_deadline();
+    return std::min(port_.timers().next_deadline(), next_hold_end(holds_checked_at_));
+}
+
+/// The earliest end of a wait (pending_not_before) later than @p after, or
+/// TimePoint::max(). MSRP has no periodic! to look at the waits on its own.
+template <class Limits>
+auto MsrpParticipantT<Limits>::next_hold_end(TimePoint after) const noexcept -> TimePoint
+{
+    TimePoint earliest = TimePoint::max();
+    auto const fold = [&](auto const& table) {
+        for (auto const& rec : table) {
+            if (rec.pending_not_before.has_value() && *rec.pending_not_before > after) {
+                earliest = std::min(earliest, *rec.pending_not_before);
+            }
+        }
+    };
+    fold(talker_adv_);
+    fold(domains_);
+    return earliest;
 }
 
 template <class Limits>
 void MsrpParticipantT<Limits>::tick(TimePoint now)
 {
     auto const expired = port_.timers().tick(now);
-    if (!expired.any()) {
+    if (!expired.any() && next_hold_end(holds_checked_at_) > now) {
         return;
     }
     run_expired_timers(expired, now);
+    end_holds(now);
     reclaim();
     request_transmit_if_owed(now);
+}
+
+/// A wait that has ended lets its value be declared. One whose Lv is still
+/// owed is not reported again: the transmit pass that sends the Lv takes it.
+template <class Limits>
+void MsrpParticipantT<Limits>::end_holds(TimePoint now)
+{
+    if (next_hold_end(holds_checked_at_) <= now) {
+        holds_checked_at_ = now;
+        complete_pending_changes(now);
+    }
 }
 
 template <class Limits>
 void MsrpParticipantT<Limits>::run_expired_timers(mrp::TimerScheduler::Expired const& expired, TimePoint now)
 {
-    // Order matches mrp.c's dispatch loop ordering: LeaveAll first
-    // (triggers TxLA events on all attributes), then Leave (Registrar
-    // expiry), then Periodic, then Join (actual transmit).
+    // LeaveAll first (triggers TxLA events on all attributes), then Leave
+    // (Registrar expiry), then Join (actual transmit). No Periodic: MSRP has
+    // no Periodic Transmission (IEEE 802.1Q-2022 5.4.4 f, 5.18.3 c), so its
+    // timer is never armed (start).
     if (expired.leaveall) {
         on_leaveall_timer(now);
     }
     if (expired.leave) {
         on_leave_timer(now);
-    }
-    if (expired.periodic) {
-        on_periodic_timer(now);
     }
     if (expired.join) {
         on_join_timer(now);
@@ -1175,39 +1212,11 @@ void MsrpParticipantT<Limits>::on_leaveall_timer(TimePoint now)
     // declarations are RE-DECLARED in the LeaveAll PDU). After this, the next TX
     // pass includes the LeaveAll flag.
     port_.dispatch_leaveall(mrp::leaveall_sm::Def::Event::LvaTimer, now);
-
-    // Suppress-LeaveAll workaround: re-arm the FSM (done above) but never
-    // originate a LeaveAll and never drive our applicants into the leave path.
-    // We just keep re-asserting via the periodic timer -- the earlier "sticky,
-    // never release" behaviour that an AVB bridge needs for stable downstream
-    // forwarding. Consume the FSM's pending Tx so it does not get stuck Active,
-    // but pass leave_all=false so the bit never reaches the wire.
     if (suppress_leaveall_) {
-        port_.dispatch_leaveall(mrp::leaveall_sm::Def::Event::Tx, now);
-        build_and_send_pdu(now, /*leave_all=*/false);
+        withhold_leaveall(now);
         return;
     }
-
-    auto drive = [&](auto& records) {
-        for (auto& rec : records) {
-            mrp::dispatch_applicant(rec, applicant_sm::Def::Event::TxLeaveAll, now);
-            // Deliberately DO NOT drive our own Registrars to Lv on our OWN
-            // LeaveAll (the spec's In + TxLeaveAll -> Lv). That GC step assumes a
-            // peer re-declares the attribute within LeaveTime; a non-compliant
-            // bridge (an AVB switch that re-declares only on ITS own ~12 s
-            // LeaveAll, not in response to ours) does not, so we would age our own
-            // ACTIVELY-SERVED registration to Mt every LeaveAll period -- closing
-            // the talker gate (registrar not In) and freezing the stream. As an
-            // end-station MAD-only participant we let the peer's LeaveAll/Leave
-            // (RLeaveAll/RLeave) be the only thing that retires a registration; a
-            // received LeaveAll always arrives with the peer's re-declare in the
-            // same PDU, so it never strands us.
-        }
-    };
-    drive(talker_adv_);
-    drive(talker_failed_);
-    drive(listeners_);
-    drive(domains_);
+    give_applicants_tx_leaveall(now);
 
     // The LeaveAll FSM is now in Active; dispatch Tx so it transitions back to
     // Passive with tx_leaveall_pending=true, and emit the PDU WITH the LeaveAll
@@ -1217,26 +1226,42 @@ void MsrpParticipantT<Limits>::on_leaveall_timer(TimePoint now)
     build_and_send_pdu(now, lva_ctx.tx_leaveall_pending);
 }
 
+/// Suppress-LeaveAll workaround: the FSM is re-armed (on_leaveall_timer) but
+/// we never originate a LeaveAll and never drive our applicants into the
+/// leave path. Our declarations go out again when the peer's LeaveAll asks --
+/// the earlier "sticky, never release" behaviour that an AVB bridge needs for
+/// stable downstream forwarding. The FSM's pending Tx is consumed so it does
+/// not get stuck Active, and leave_all=false keeps the bit off the wire.
 template <class Limits>
-void MsrpParticipantT<Limits>::on_periodic_timer(TimePoint now)
+void MsrpParticipantT<Limits>::withhold_leaveall(TimePoint now)
 {
-    // Rearm the Periodic FSM (it requests a timer restart while Active).
-    port_.dispatch_periodic(mrp::periodic_sm::Def::Event::Periodic, now);
+    port_.dispatch_leaveall(mrp::leaveall_sm::Def::Event::Tx, now);
+    build_and_send_pdu(now, /*leave_all=*/false);
+}
 
-    // Fire Periodic on every attribute's Applicant.
+/// txLA! to every Applicant, so the LeaveAll PDU re-declares what we declare.
+///
+/// Deliberately NOT to our own Registrars (the spec's In + TxLeaveAll -> Lv).
+/// That GC step assumes a peer re-declares the attribute within LeaveTime; a
+/// non-compliant bridge (an AVB switch that re-declares only on ITS own ~12 s
+/// LeaveAll, not in response to ours) does not, so we would age our own
+/// ACTIVELY-SERVED registration to Mt every LeaveAll period -- closing the
+/// talker gate (registrar not In) and freezing the stream. As an end-station
+/// MAD-only participant we let the peer's LeaveAll/Leave (RLeaveAll/RLeave) be
+/// the only thing that retires a registration; a received LeaveAll always
+/// arrives with the peer's re-declare in the same PDU, so it never strands us.
+template <class Limits>
+void MsrpParticipantT<Limits>::give_applicants_tx_leaveall(TimePoint now)
+{
     auto drive = [&](auto& records) {
         for (auto& rec : records) {
-            mrp::dispatch_applicant(rec, applicant_sm::Def::Event::Periodic, now);
+            mrp::dispatch_applicant(rec, applicant_sm::Def::Event::TxLeaveAll, now);
         }
     };
     drive(talker_adv_);
     drive(talker_failed_);
     drive(listeners_);
     drive(domains_);
-
-    // Periodic state transitions (Qa -> Aa, Qp -> Ap) may imply tx;
-    // schedule the join timer to produce a PDU opportunity shortly.
-    port_.timers().start_join(now);
 }
 
 // ============================================================

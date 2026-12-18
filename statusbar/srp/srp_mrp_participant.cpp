@@ -31,6 +31,12 @@ void PortState::stop() noexcept
     timers_.stop_periodic();
 }
 
+void PortState::disable_periodic(TimePoint now)
+{
+    dispatch_periodic(periodic_sm::Def::Event::PeriodicDisable, now);
+    timers_.stop_periodic();
+}
+
 auto PortState::dispatch_leaveall(leaveall_sm::Def::Event event, TimePoint now) -> leaveall_sm::Context const&
 {
     lva_ctx_.clear_outputs();
