@@ -108,8 +108,14 @@ See `srp_mrp_applicant_sm.hpp` for the full table, cross-referenced to
   at which point the next TX pass sends the PDU with the LeaveAll
   flag set, then flips back to `Passive`.
 - The leavealltimer is drawn from LeaveAllTime to 1.5 times LeaveAllTime
-  (10 to 15 s, Clause 10.7.4.3), using a `TimerScheduler`-owned
-  `std::mt19937_64` seeded deterministically for tests.
+  (10 to 15 s, Clause 10.7.4.3), by a `SeededRandom` the `TimerScheduler`
+  owns. A scheduler given a seed draws the same durations on every run
+  and every system. One given none takes a seed of its own from the
+  program's global seed (core's `seed_from_global()`), so no two ports
+  draw the same durations: ports that did would fire their LeaveAlls
+  together. A test run has set the global seed, and a program that has
+  not gets one from `std::random_device` when its first scheduler is
+  made.
 
 ### Periodic Transmission FSM — `srp_mrp_periodic_sm.hpp`
 

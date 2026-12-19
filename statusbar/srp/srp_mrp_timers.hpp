@@ -21,12 +21,12 @@
 // default; a profile such as Milan sets its own.
 //
 
+#include "statusbar/seeded_random/seeded_random.hpp"
 #include "statusbar/sm/sm.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <optional>
-#include <random>
 
 namespace statusbar::srp::mrp {
 
@@ -73,8 +73,18 @@ class TimerScheduler
     static constexpr auto LEAVE_ALL_TIME_NOMINAL = std::chrono::milliseconds(10000);
     static constexpr auto PERIODIC_TIME = std::chrono::milliseconds(1000);
 
-    /// Construct with @p config's durations. Pass a nonzero seed for
-    /// deterministic tests; the default 0 seeds from std::random_device.
+    /// Construct with @p config's durations, and with the seed the
+    /// leavealltimer's random durations are drawn from.
+    ///
+    /// A @p seed other than 0 is used as given: it draws the same durations
+    /// on every run and every system. With 0, the default, the scheduler
+    /// takes a seed of its own from the program's global seed
+    /// (seed_from_global()), so no caller has to carry a seed down to it and
+    /// no two schedulers draw the same durations: ports that did would fire
+    /// their LeaveAlls together, which is what the random draw is there to
+    /// prevent. A test run has set the global seed, so its schedulers draw
+    /// the same durations every time. A program that has not set it gets
+    /// one from std::random_device the first time a scheduler is made.
     explicit TimerScheduler(uint64_t seed = 0, TimerConfig const& config = {});
 
     /// The durations the timers are armed with.
@@ -149,15 +159,15 @@ class TimerScheduler
     [[nodiscard]] auto tick(TimePoint now) noexcept -> Expired;
 
   private:
-    /// Uniform random interval in [leave_all_time_min, leave_all_time_max).
-    auto randomized_leaveall_duration() -> std::chrono::milliseconds;
+    /// A duration drawn from [leave_all_time_min, leave_all_time_max).
+    auto randomized_leaveall_duration() noexcept -> std::chrono::milliseconds;
 
     TimerConfig config_{};
     std::optional<TimePoint> join_{};
     std::optional<TimePoint> leave_{};
     std::optional<TimePoint> leaveall_{};
     std::optional<TimePoint> periodic_{};
-    std::mt19937_64 rng_;
+    SeededRandom random_;
 };
 
 }  // namespace statusbar::srp::mrp

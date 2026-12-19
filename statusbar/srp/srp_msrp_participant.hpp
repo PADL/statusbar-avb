@@ -277,9 +277,10 @@ class MsrpParticipantT
     /// Construct with an explicit capacity configuration. The config
     /// is validated; an invalid config will cause the constructor to
     /// throw std::system_error with tsn::TsnError::invalid_configuration.
-    /// The rng_seed is forwarded to the TimerScheduler for LeaveAll
-    /// interval randomization (pass nonzero for deterministic tests,
-    /// zero for std::random_device seeding).
+    /// The rng_seed is forwarded to the TimerScheduler, which draws the
+    /// LeaveAll intervals from it: a nonzero seed is used as given, and
+    /// with zero the scheduler takes a seed of its own from the program's
+    /// global seed.
     explicit MsrpParticipantT(MsrpConfig const& config, uint64_t rng_seed = 0);
 
     /// Set or replace the outbound PDU callback. Called by the

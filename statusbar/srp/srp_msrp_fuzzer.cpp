@@ -18,7 +18,8 @@ extern "C" int LLVMFuzzerTestOneInput(uint8_t const* data, size_t size)
     using statusbar::srp::msrp::MsrpConfig;
     using statusbar::srp::msrp::MsrpParticipant;
 
-    MsrpParticipant participant{MsrpConfig{}, 0};
+    // A seed of its own, so that an input draws the same timers every time it is run.
+    MsrpParticipant participant{MsrpConfig{}, 1};
     auto const now = statusbar::sm::TimePoint{} + std::chrono::seconds(1);
     participant.receive_pdu(std::span<uint8_t const>(data, size), now);
     return 0;

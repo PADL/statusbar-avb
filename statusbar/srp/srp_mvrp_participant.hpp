@@ -175,7 +175,10 @@ class MvrpParticipantT
     static constexpr size_t MAX_PDU_BYTES = 1500;
 
     /// Construct with an explicit capacity configuration. `rng_seed`
-    /// is forwarded to the TimerScheduler for LeaveAll randomization.
+    /// is forwarded to the TimerScheduler, which draws the LeaveAll
+    /// intervals from it: a nonzero seed is used as given, and with zero
+    /// the scheduler takes a seed of its own from the program's global
+    /// seed.
     ///
     /// Throws std::bad_alloc if config_.max_vlans > Limits::max_vlans
     /// or config_.max_observers > Limits::max_observers.

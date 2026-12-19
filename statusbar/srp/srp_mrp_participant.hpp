@@ -39,8 +39,9 @@ namespace statusbar::srp::mrp {
 class PortState
 {
   public:
-    /// Construct with optional deterministic RNG seed for tests, and the
-    /// durations its timers run on.
+    /// Construct with the seed of its TimerScheduler (0, the default: a
+    /// seed of its own from the program's global seed), and the durations
+    /// its timers run on.
     explicit PortState(uint64_t rng_seed = 0, TimerConfig const& timers = {});
 
     /// Run BEGIN! on the LeaveAll and Periodic FSMs and arm the initial

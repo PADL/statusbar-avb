@@ -3,18 +3,27 @@
 
 #include "statusbar/srp/srp_mrp_timers.hpp"
 
+#include "statusbar/seeded_random/seeded_random_global.hpp"
+
+#include <algorithm>
+#include <limits>
+
 namespace statusbar::srp::mrp {
 
-TimerScheduler::TimerScheduler(uint64_t seed, TimerConfig const& config)
+TimerScheduler::TimerScheduler(uint64_t const seed, TimerConfig const& config)
     : config_{config.valid() ? config : TimerConfig{}}
-    , rng_{seed != 0 ? seed : std::random_device{}()}
+    , random_{(seed != 0) ? seed : seed_from_global()}
 {}
 
-auto TimerScheduler::randomized_leaveall_duration() -> std::chrono::milliseconds
+auto TimerScheduler::randomized_leaveall_duration() noexcept -> std::chrono::milliseconds
 {
     // IEEE 802.1Q 10.7.4.3: a random value from LeaveAllTime to 1.5 times it.
-    std::uniform_int_distribution<int64_t> dist{config_.leave_all_time_min.count(), config_.leave_all_time_max.count() - 1};
-    return std::chrono::milliseconds(dist(rng_));
+    // The configuration is valid: both ends are positive and the top is above
+    // the bottom, so the width is positive and the subtraction cannot overflow.
+    int64_t const width = config_.leave_all_time_max.count() - config_.leave_all_time_min.count();
+    // One draw covers 2^32 - 1 ms, 49 days: a wider range is drawn from its first 49 days.
+    auto const count = static_cast<uint32_t>(std::min<int64_t>(width, std::numeric_limits<uint32_t>::max()));
+    return config_.leave_all_time_min + std::chrono::milliseconds{random_.below(count)};
 }
 
 //

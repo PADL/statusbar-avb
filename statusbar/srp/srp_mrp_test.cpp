@@ -3,11 +3,13 @@
 
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/seeded_random/seeded_random_global.hpp"
 #include "statusbar/srp/srp_mrp_participant.hpp"
 #include "statusbar/srp/srp_mrp_timers.hpp"
 #include "statusbar/srp/srp_mvrp.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/test/test.hpp"
+#include "statusbar/test/test_seed.hpp"
 #include "statusbar/tsn/tsn.hpp"
 #include "statusbar/tsn/tsn_error.hpp"
 
@@ -607,7 +609,7 @@ TEST(mrp_timer_scheduler, the_default_durations_are_the_standards)
 // Every leavealltimer is drawn from LeaveAllTime to 1.5 times LeaveAllTime.
 TEST(mrp_timer_scheduler, the_leavealltimer_runs_ten_to_fifteen_seconds)
 {
-    TimerScheduler ts{7};
+    TimerScheduler ts{};
     auto now = TimePoint{} + std::chrono::seconds(1);
     for (int i = 0; i < 200; ++i) {
         ts.arm_leaveall(now);
@@ -623,7 +625,7 @@ TEST(mrp_timer_scheduler, the_leavealltimer_runs_ten_to_fifteen_seconds)
 TEST(mrp_timer_scheduler, the_leavealltimer_draws_spread_over_its_range)
 {
     auto const spread = [](TimerConfig const& config) {
-        TimerScheduler ts{7, config};
+        TimerScheduler ts{0, config};
         auto const now = TimePoint{} + std::chrono::seconds(1);
         auto lo = config.leave_all_time_max;
         auto hi = std::chrono::milliseconds{0};
@@ -643,6 +645,88 @@ TEST(mrp_timer_scheduler, the_leavealltimer_draws_spread_over_its_range)
     configured.leave_all_time_min = std::chrono::milliseconds(2000);
     configured.leave_all_time_max = std::chrono::milliseconds(3000);
     spread(configured);
+}
+
+namespace {
+
+/// The first @p count leavealltimer durations a scheduler draws.
+template <size_t count>
+auto leaveall_draws(TimerScheduler& ts) -> std::array<std::chrono::milliseconds, count>
+{
+    auto const now = TimePoint{} + std::chrono::seconds(1);
+    std::array<std::chrono::milliseconds, count> drawn{};
+    for (auto& wait : drawn) {
+        ts.arm_leaveall(now);
+        wait = std::chrono::duration_cast<std::chrono::milliseconds>(ts.next_deadline() - now);
+    }
+    return drawn;
+}
+
+template <size_t count>
+auto leaveall_draws(uint64_t const seed, TimerConfig const& config = {}) -> std::array<std::chrono::milliseconds, count>
+{
+    TimerScheduler ts{seed, config};
+    return leaveall_draws<count>(ts);
+}
+
+}  // namespace
+
+// A scheduler given a seed uses it and reads nothing else: the same seed
+// draws the same leavealltimers, on every run.
+TEST(mrp_timer_scheduler, the_same_seed_draws_the_same_leavealltimers)
+{
+    EXPECT_TRUE(leaveall_draws<64>(1234) == leaveall_draws<64>(1234));
+    EXPECT_FALSE(leaveall_draws<8>(1234) == leaveall_draws<8>(1235));
+}
+
+// The draws of one seed are the same on every system: the generator and the
+// range draw are this project's own, not the standard library's. Pinned here
+// so that a system which drew anything else would show.
+TEST(mrp_timer_scheduler, the_leavealltimers_of_seed_42_are_these)
+{
+    using std::chrono::milliseconds;
+    std::array<milliseconds, 5> const expected{
+        milliseconds{13707}, milliseconds{10799}, milliseconds{11393}, milliseconds{11720}, milliseconds{10190}};
+    EXPECT_TRUE(leaveall_draws<5>(42) == expected);
+}
+
+// A scheduler given no seed takes one of its own from the program's global
+// seed. Ports that shared their draws would fire their LeaveAlls together,
+// which is what IEEE 802.1Q-2022 Clause 10.7.4.3 draws the timer to prevent.
+TEST(mrp_timer_scheduler, two_schedulers_given_no_seed_draw_different_leavealltimers)
+{
+    TimerScheduler msrp_port{};
+    TimerScheduler mvrp_port{};
+    EXPECT_FALSE(leaveall_draws<8>(msrp_port) == leaveall_draws<8>(mvrp_port));
+}
+
+// The test framework sets the global seed before every test, so a scheduler
+// given no seed draws the same durations in every run of a test, and
+// STATUSBAR_TEST_SEED moves them all.
+TEST(mrp_timer_scheduler, a_scheduler_given_no_seed_draws_what_the_global_seed_says)
+{
+    TimerScheduler first{};
+    TimerScheduler second{};
+    EXPECT_TRUE(leaveall_draws<8>(first) == leaveall_draws<8>(mixed_seed({test::seed(), 0})));
+    EXPECT_TRUE(leaveall_draws<8>(second) == leaveall_draws<8>(mixed_seed({test::seed(), 1})));
+
+    set_global_seed(5);
+    TimerScheduler from_five{};
+    set_global_seed(5);
+    TimerScheduler from_five_again{};
+    EXPECT_TRUE(leaveall_draws<8>(from_five) == leaveall_draws<8>(from_five_again));
+}
+
+// One draw covers 2^32 - 1 ms. A configured range wider than that is still
+// drawn from inside it.
+TEST(mrp_timer_scheduler, a_range_wider_than_one_draw_stays_in_range)
+{
+    TimerConfig wide{};
+    wide.leave_all_time_min = std::chrono::milliseconds(1);
+    wide.leave_all_time_max = std::chrono::hours(24 * 100);
+    for (auto const wait : leaveall_draws<200>(0, wide)) {
+        EXPECT_TRUE((wait >= wide.leave_all_time_min) && (wait < wide.leave_all_time_max));
+    }
 }
 
 // A profile's durations take effect as each timer is next armed, and an

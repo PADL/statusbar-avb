@@ -2736,7 +2736,8 @@ TEST(msrp_end_station, e2_7_after_a_received_leaveall_the_domain_is_sent_twice_w
 
     std::optional<TimePoint> peer_leaveall{};
     size_t delivered = 0;
-    for (int i = 0; i < 1200 && !peer_leaveall.has_value(); ++i) {
+    // The peer's LeaveAll comes 10 to 15 s after its start.
+    for (int i = 0; i < 1600 && !peer_leaveall.has_value(); ++i) {
         auto const now = clock.advance(std::chrono::milliseconds(10));
         peer.tick(now);
         a.tick(now);
