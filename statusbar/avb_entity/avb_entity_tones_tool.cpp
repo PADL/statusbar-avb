@@ -229,7 +229,7 @@ auto loop_then_stop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx,
     std::print("\nStarting main loop (Ctrl-C to stop)...\n\n");
     auto loop_result = run_main_loop(reactor, ctx, entity, config);
     entity.on_link_down(sm::TimePoint{std::chrono::steady_clock::now().time_since_epoch()});
-    (void)entity.stop();  // it was started: stop() refuses only an entity that is not running
+    (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
     avb_entity::print_final_status(entity, loop_result, config.tool.dump_stats_on_exit);
     return loop_result.exit_code;
 }
@@ -237,7 +237,7 @@ auto loop_then_stop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx,
 /// PTP was not set up (@p error), or a shutdown was asked for meanwhile: @p entity stopped, and the exit code.
 auto ptp_setup_failed(Entity& entity, std::error_code const& error) -> int
 {
-    (void)entity.stop();  // it was started: stop() refuses only an entity that is not running
+    (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
     if (realtime::is_shutdown_requested()) {
         return EXIT_SUCCESS;
     }
@@ -248,7 +248,7 @@ auto ptp_setup_failed(Entity& entity, std::error_code const& error) -> int
 /// Start @p entity on @p reactor: false, with the error printed, when it does not start.
 auto start_entity(Entity& entity, net::MessageReactor& reactor) -> bool
 {
-    auto const started = entity.start(reactor);
+    auto const started = entity.start(reactor, sm::Clock::now());
     if (!started) {
         std::print(stderr, "Error: Failed to start entity: {}\n", started.error().message());
     }

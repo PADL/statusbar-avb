@@ -44,7 +44,7 @@ class RawnetControllerService final
 
     void set_sink(ControllerServiceSink sink) override { sink_ = std::move(sink); }
 
-    void start() override { controller_.start(); }
+    void start() override { controller_.start(told()); }
 
     /// One override serves both bases: ControllerService::tick and
     /// net::Pollable::tick share the signature.
@@ -77,7 +77,7 @@ class RawnetControllerService final
 
     // ---- Discovery ---------------------------------------------------------
 
-    void discover_all() override { controller_.discover_all(); }
+    void discover_all() override { controller_.discover_all(told()); }
 
     [[nodiscard]] auto find_entity(Eui64 const& id) const -> DiscoveredEntity const* override
     {
@@ -90,55 +90,55 @@ class RawnetControllerService final
         Eui64 const& target, uint16_t command_code, std::span<uint8_t const> payload, AemCommandCompletion completion)
         -> bool override
     {
-        return controller_.send_aem_command(target, command_code, payload, std::move(completion));
+        return controller_.send_aem_command(target, command_code, payload, std::move(completion), told());
     }
 
     [[nodiscard]] auto aem_inflight_count() const -> size_t override { return controller_.aem_inflight_count(); }
 
     auto read_descriptor(Eui64 const& target, uint16_t desc_type, uint16_t desc_index) -> bool override
     {
-        return controller_.read_descriptor(target, desc_type, desc_index);
+        return controller_.read_descriptor(target, desc_type, desc_index, told());
     }
 
     auto register_unsolicited(Eui64 const& target, AemCommandCompletion completion) -> bool override
     {
-        return controller_.register_unsolicited(target, std::move(completion));
+        return controller_.register_unsolicited(target, std::move(completion), told());
     }
 
     auto set_identify(Eui64 const& target, bool on, AemCommandCompletion completion) -> bool override
     {
-        return controller_.set_identify(target, on, std::move(completion));
+        return controller_.set_identify(target, on, std::move(completion), told());
     }
 
     auto get_counters(Eui64 const& target, uint16_t desc_type, uint16_t desc_index) -> bool override
     {
-        return controller_.get_counters(target, desc_type, desc_index);
+        return controller_.get_counters(target, desc_type, desc_index, told());
     }
 
     auto set_stream_format(Eui64 const& target, uint16_t desc_type, uint16_t desc_index, uint64_t stream_format) -> bool override
     {
-        return controller_.set_stream_format(target, desc_type, desc_index, stream_format);
+        return controller_.set_stream_format(target, desc_type, desc_index, stream_format, told());
     }
 
     auto start_streaming(Eui64 const& target, uint16_t desc_type, uint16_t desc_index) -> bool override
     {
-        return controller_.start_streaming(target, desc_type, desc_index);
+        return controller_.start_streaming(target, desc_type, desc_index, told());
     }
 
     auto stop_streaming(Eui64 const& target, uint16_t desc_type, uint16_t desc_index) -> bool override
     {
-        return controller_.stop_streaming(target, desc_type, desc_index);
+        return controller_.stop_streaming(target, desc_type, desc_index, told());
     }
 
     auto set_clock_source(Eui64 const& target, uint16_t desc_index, uint16_t clock_source_index, AemCommandCompletion completion)
         -> bool override
     {
-        return controller_.set_clock_source(target, desc_index, clock_source_index, std::move(completion));
+        return controller_.set_clock_source(target, desc_index, clock_source_index, std::move(completion), told());
     }
 
     auto get_clock_source(Eui64 const& target, uint16_t desc_index, AemCommandCompletion completion) -> bool override
     {
-        return controller_.get_clock_source(target, desc_index, std::move(completion));
+        return controller_.get_clock_source(target, desc_index, std::move(completion), told());
     }
 
     auto set_signal_selector(
@@ -149,48 +149,54 @@ class RawnetControllerService final
         uint16_t signal_output,
         AemCommandCompletion completion) -> bool override
     {
-        return controller_.set_signal_selector(target, desc_index, signal_type, signal_index, signal_output, std::move(completion));
+        return controller_.set_signal_selector(
+            target, desc_index, signal_type, signal_index, signal_output, std::move(completion), told());
     }
 
     auto get_signal_selector(Eui64 const& target, uint16_t desc_index, AemCommandCompletion completion) -> bool override
     {
-        return controller_.get_signal_selector(target, desc_index, std::move(completion));
+        return controller_.get_signal_selector(target, desc_index, std::move(completion), told());
     }
 
     // ---- ACMP ---------------------------------------------------------------
 
     auto connect_stream(Eui64 const& talker, uint16_t talker_uid, Eui64 const& listener, uint16_t listener_uid) -> bool override
     {
-        return controller_.connect_stream(talker, talker_uid, listener, listener_uid);
+        return controller_.connect_stream(talker, talker_uid, listener, listener_uid, told());
     }
 
     auto disconnect_stream(Eui64 const& talker, uint16_t talker_uid, Eui64 const& listener, uint16_t listener_uid) -> bool override
     {
-        return controller_.disconnect_stream(talker, talker_uid, listener, listener_uid);
+        return controller_.disconnect_stream(talker, talker_uid, listener, listener_uid, told());
     }
 
     auto connect_tx_stream(Eui64 const& talker, uint16_t talker_uid, Eui64 const& listener, uint16_t listener_uid) -> bool override
     {
-        return controller_.connect_tx_stream(talker, talker_uid, listener, listener_uid);
+        return controller_.connect_tx_stream(talker, talker_uid, listener, listener_uid, told());
     }
 
     auto disconnect_tx_stream(Eui64 const& talker, uint16_t talker_uid, Eui64 const& listener, uint16_t listener_uid)
         -> bool override
     {
-        return controller_.disconnect_tx_stream(talker, talker_uid, listener, listener_uid);
+        return controller_.disconnect_tx_stream(talker, talker_uid, listener, listener_uid, told());
     }
 
     auto get_rx_state(Eui64 const& listener, uint16_t listener_uid) -> bool override
     {
-        return controller_.get_rx_state(listener, listener_uid);
+        return controller_.get_rx_state(listener, listener_uid, told());
     }
 
     auto get_tx_state(Eui64 const& talker, uint16_t talker_uid) -> bool override
     {
-        return controller_.get_tx_state(talker, talker_uid);
+        return controller_.get_tx_state(talker, talker_uid, told());
     }
 
   private:
+    /// The time a command is issued at. This service is the edge: its callers are a
+    /// person's or a script's commands, which carry no time, so each call reads the
+    /// clock once here and tells the controller.
+    [[nodiscard]] static auto told() -> sm::TimePoint { return sm::Clock::now(); }
+
     void wire_controller()
     {
         controller_.set_callbacks({

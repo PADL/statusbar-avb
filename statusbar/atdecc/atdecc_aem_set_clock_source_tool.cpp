@@ -101,8 +101,8 @@ class SetClockSourceHandler : public net::Pollable
             finish(2);
         };
         controller_.set_callbacks(std::move(callbacks));
-        controller_.start();
-        controller_.discover(config_.target_entity_id);
+        controller_.start(sm::Clock::now());
+        controller_.discover(config_.target_entity_id, sm::Clock::now());
     }
 
     [[nodiscard]] auto valid() const noexcept -> bool { return context_.fd() >= 0; }
@@ -172,7 +172,7 @@ class SetClockSourceHandler : public net::Pollable
         }
         command_sent_ = true;
 
-        if (config_.do_set) {
+        if (config_.do_set) {  // NOLINT(statusbar-block-statements) one command built in wire order and sent
             AemClockSourcePayload payload{};
             payload.descriptor_type = doublet_t{DESCRIPTOR_CLOCK_DOMAIN};
             payload.descriptor_index = doublet_t{config_.clock_domain_index};
@@ -184,8 +184,8 @@ class SetClockSourceHandler : public net::Pollable
                 to_string(config_.target_entity_id).view(),
                 config_.clock_domain_index,
                 config_.clock_source_index);
-            (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_SET_CLOCK_SOURCE, bytes);
-        } else {
+            (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_SET_CLOCK_SOURCE, bytes, {}, sm::Clock::now());
+        } else {  // NOLINT(statusbar-block-statements) one command built in wire order and sent
             AemGetClockSourceCommandPayload payload{};
             payload.descriptor_type = doublet_t{DESCRIPTOR_CLOCK_DOMAIN};
             payload.descriptor_index = doublet_t{config_.clock_domain_index};
@@ -195,7 +195,7 @@ class SetClockSourceHandler : public net::Pollable
                 "[clock] -> GET_CLOCK_SOURCE target={} clock_domain={}\n",
                 to_string(config_.target_entity_id).view(),
                 config_.clock_domain_index);
-            (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_CLOCK_SOURCE, bytes);
+            (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_CLOCK_SOURCE, bytes, {}, sm::Clock::now());
         }
     }
 

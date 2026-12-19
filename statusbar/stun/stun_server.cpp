@@ -158,7 +158,7 @@ auto ServerCore::build_success(
 }
 
 auto ServerCore::plan_reply(RegisterRequest const& req, statusbar::net::SocketAddress const& source, int64_t now_ns) -> ReplyPlan
-{
+{  // NOLINT(statusbar-block-statements) one reply planned in order: the session, its slot, the machine told, the answer
     auto* entry = find_session(req.session_id);
     if (entry == nullptr) {
         entry = allocate_session(req.session_id);
@@ -187,7 +187,7 @@ auto ServerCore::plan_reply(RegisterRequest const& req, statusbar::net::SocketAd
     entry->ctx.expiry_ns = now_ns + (static_cast<int64_t>(config_.session_expiry_ms) * 1'000'000LL);
 
     auto const ev = event_for_arrival(*entry, pick.is_new_arrival);
-    entry->sm.handle_event(entry->ctx, ev);
+    entry->sm.handle_event(entry->ctx, ev, sm::TimePoint{std::chrono::nanoseconds{now_ns}});
 
     bool const both_present = entry->ctx.first.present && entry->ctx.second.present;
     ServerSessionEntry const* peer = nullptr;
@@ -294,7 +294,7 @@ void ServerCore::expire_old(int64_t now_ns)
             any_live = true;
         }
         if (!any_live) {
-            entry.sm.handle_event(entry.ctx, ServerDef::Event::ExpireTick);
+            entry.sm.handle_event(entry.ctx, ServerDef::Event::ExpireTick, sm::TimePoint{std::chrono::nanoseconds{now_ns}});
             entry.occupied = false;
         }
     }

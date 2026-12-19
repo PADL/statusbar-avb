@@ -12,7 +12,7 @@ TEST(stun_client_sm, idle_to_registering_on_start)
     ClientStateMachine sm{};
     ClientContext ctx{};
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ClientDef::State::Idle));
-    sm.handle_event(ctx, ClientDef::Event::Start);
+    sm.handle_event(ctx, ClientDef::Event::Start, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ClientDef::State::Registering));
     EXPECT_TRUE(ctx.emit_send);
     EXPECT_EQ(ctx.retransmits, 0);
@@ -22,9 +22,9 @@ TEST(stun_client_sm, rto_increments_retransmits)
 {
     ClientStateMachine sm{};
     ClientContext ctx{};
-    sm.handle_event(ctx, ClientDef::Event::Start);
+    sm.handle_event(ctx, ClientDef::Event::Start, statusbar::sm::TimePoint{});
     ctx.emit_send = false;
-    sm.handle_event(ctx, ClientDef::Event::Rto);
+    sm.handle_event(ctx, ClientDef::Event::Rto, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ClientDef::State::Registering));
     EXPECT_EQ(ctx.retransmits, 1);
     EXPECT_TRUE(ctx.emit_send);
@@ -34,8 +34,8 @@ TEST(stun_client_sm, retry_budget_exhausted_fails)
 {
     ClientStateMachine sm{};
     ClientContext ctx{};
-    sm.handle_event(ctx, ClientDef::Event::Start);
-    sm.handle_event(ctx, ClientDef::Event::RetryBudgetExhausted);
+    sm.handle_event(ctx, ClientDef::Event::Start, statusbar::sm::TimePoint{});
+    sm.handle_event(ctx, ClientDef::Event::RetryBudgetExhausted, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ClientDef::State::Failed));
     EXPECT_TRUE(ctx.emit_failure);
 }
@@ -44,8 +44,8 @@ TEST(stun_client_sm, response_waiting_moves_to_waiting)
 {
     ClientStateMachine sm{};
     ClientContext ctx{};
-    sm.handle_event(ctx, ClientDef::Event::Start);
-    sm.handle_event(ctx, ClientDef::Event::ResponseWaiting);
+    sm.handle_event(ctx, ClientDef::Event::Start, statusbar::sm::TimePoint{});
+    sm.handle_event(ctx, ClientDef::Event::ResponseWaiting, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ClientDef::State::Waiting));
     EXPECT_EQ(ctx.retransmits, 0);
 }
@@ -54,10 +54,10 @@ TEST(stun_client_sm, refresh_tick_in_waiting_resends)
 {
     ClientStateMachine sm{};
     ClientContext ctx{};
-    sm.handle_event(ctx, ClientDef::Event::Start);
-    sm.handle_event(ctx, ClientDef::Event::ResponseWaiting);
+    sm.handle_event(ctx, ClientDef::Event::Start, statusbar::sm::TimePoint{});
+    sm.handle_event(ctx, ClientDef::Event::ResponseWaiting, statusbar::sm::TimePoint{});
     ctx.emit_send = false;
-    sm.handle_event(ctx, ClientDef::Event::RefreshTick);
+    sm.handle_event(ctx, ClientDef::Event::RefreshTick, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ClientDef::State::Registering));
     EXPECT_TRUE(ctx.emit_send);
 }
@@ -66,8 +66,8 @@ TEST(stun_client_sm, response_paired_moves_to_paired)
 {
     ClientStateMachine sm{};
     ClientContext ctx{};
-    sm.handle_event(ctx, ClientDef::Event::Start);
-    sm.handle_event(ctx, ClientDef::Event::ResponsePaired);
+    sm.handle_event(ctx, ClientDef::Event::Start, statusbar::sm::TimePoint{});
+    sm.handle_event(ctx, ClientDef::Event::ResponsePaired, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ClientDef::State::Paired));
     EXPECT_TRUE(ctx.reached_pairing);
 }
@@ -76,13 +76,13 @@ TEST(stun_client_sm, paired_refresh_loop)
 {
     ClientStateMachine sm{};
     ClientContext ctx{};
-    sm.handle_event(ctx, ClientDef::Event::Start);
-    sm.handle_event(ctx, ClientDef::Event::ResponsePaired);
+    sm.handle_event(ctx, ClientDef::Event::Start, statusbar::sm::TimePoint{});
+    sm.handle_event(ctx, ClientDef::Event::ResponsePaired, statusbar::sm::TimePoint{});
     ctx.emit_send = false;
-    sm.handle_event(ctx, ClientDef::Event::RefreshTick);
+    sm.handle_event(ctx, ClientDef::Event::RefreshTick, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ClientDef::State::Registering));
     EXPECT_TRUE(ctx.emit_send);
-    sm.handle_event(ctx, ClientDef::Event::ResponsePaired);
+    sm.handle_event(ctx, ClientDef::Event::ResponsePaired, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ClientDef::State::Paired));
 }
 

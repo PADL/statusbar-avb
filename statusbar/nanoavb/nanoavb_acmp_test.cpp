@@ -1326,9 +1326,9 @@ TEST(nanoavb_acmp_controller, connect_sends_command)
     };
 
     NanoAvbAcmpController controller{controller_id, callbacks};
-    controller.start();
+    controller.start(statusbar::sm::TimePoint{});
 
-    bool ok = controller.connect(talker_id, 0, listener_id, 0);
+    bool ok = controller.connect(talker_id, 0, listener_id, 0, statusbar::sm::TimePoint{});
     EXPECT_TRUE(ok);
     EXPECT_EQ(sent.size(), 1U);
     EXPECT_EQ(sent[0].message_type(), ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);
@@ -1350,9 +1350,9 @@ TEST(nanoavb_acmp_controller, disconnect_sends_command)
     };
 
     NanoAvbAcmpController controller{controller_id, callbacks};
-    controller.start();
+    controller.start(statusbar::sm::TimePoint{});
 
-    controller.disconnect(make_entity_id(0x02), 0, make_entity_id(0x03), 0);
+    controller.disconnect(make_entity_id(0x02), 0, make_entity_id(0x03), 0, statusbar::sm::TimePoint{});
     EXPECT_EQ(sent.size(), 1U);
     EXPECT_EQ(sent[0].message_type(), ACMP_MESSAGE_TYPE_DISCONNECT_RX_COMMAND);
 }
@@ -1369,8 +1369,8 @@ TEST(nanoavb_acmp_controller, receive_response)
     callbacks.on_response = [&](AcmpCommandResponse const& resp, statusbar::sm::TimePoint) { responses.push_back(resp); };
 
     NanoAvbAcmpController controller{controller_id, callbacks};
-    controller.start();
-    controller.connect(talker_id, 0, listener_id, 0);
+    controller.start(statusbar::sm::TimePoint{});
+    controller.connect(talker_id, 0, listener_id, 0, statusbar::sm::TimePoint{});
     EXPECT_EQ(controller.inflight_count(), 1U);
 
     // Build matching response
@@ -1395,7 +1395,7 @@ TEST(nanoavb_acmp_controller, unknown_response_ignored)
     callbacks.tx_command = [](AcmpCommandResponse const&) { return true; };
 
     NanoAvbAcmpController controller{controller_id, callbacks};
-    controller.start();
+    controller.start(statusbar::sm::TimePoint{});
 
     AcmpCommandResponse resp{};
     resp.set_message_type(ACMP_MESSAGE_TYPE_CONNECT_RX_RESPONSE);
@@ -1420,7 +1420,7 @@ TEST(nanoavb_acmp_controller, each_timeout_names_the_command_that_timed_out)
     };
 
     NanoAvbAcmpController controller{controller_id, callbacks};
-    controller.start();
+    controller.start(statusbar::sm::TimePoint{});
     auto const t0 = statusbar::sm::TimePoint{};
     EXPECT_TRUE(controller.connect(make_entity_id(0x02), 0, make_entity_id(0x03), 0, t0));
     EXPECT_TRUE(controller.connect(make_entity_id(0x04), 0, make_entity_id(0x05), 0, t0));
@@ -1453,8 +1453,8 @@ TEST(nanoavb_acmp_controller, get_rx_state_sends_command)
     };
 
     NanoAvbAcmpController controller{controller_id, callbacks};
-    controller.start();
-    controller.get_rx_state(make_entity_id(0x03), 0);
+    controller.start(statusbar::sm::TimePoint{});
+    controller.get_rx_state(make_entity_id(0x03), 0, statusbar::sm::TimePoint{});
 
     EXPECT_EQ(sent.size(), 1U);
     EXPECT_EQ(sent[0].message_type(), ACMP_MESSAGE_TYPE_GET_RX_STATE_COMMAND);

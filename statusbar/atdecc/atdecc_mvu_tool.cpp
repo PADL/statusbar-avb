@@ -122,8 +122,8 @@ class MvuSender : public net::Pollable
         // the socket opened, and main() reads it before the handler is run.
         (void)context_.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
         controller_.set_callbacks(discovery_callbacks());
-        controller_.start();
-        controller_.discover(config_.target_entity_id);
+        controller_.start(sm::Clock::now());
+        controller_.discover(config_.target_entity_id, sm::Clock::now());
     }
 
     [[nodiscard]] auto valid() const noexcept -> bool { return context_.fd() >= 0; }

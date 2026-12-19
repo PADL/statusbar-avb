@@ -21,7 +21,7 @@ TEST(stun_server_sm, empty_to_one_registered)
     ServerSessionContext ctx{};
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ServerDef::State::Empty));
     ctx.now_ns = 100;
-    sm.handle_event(ctx, ServerDef::Event::FirstRegister);
+    sm.handle_event(ctx, ServerDef::Event::FirstRegister, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ServerDef::State::OneRegistered));
     EXPECT_EQ(ctx.last_event_ns, 100);
 }
@@ -30,9 +30,9 @@ TEST(stun_server_sm, one_to_paired)
 {
     ServerSessionStateMachine sm{};
     ServerSessionContext ctx{};
-    sm.handle_event(ctx, ServerDef::Event::FirstRegister);
+    sm.handle_event(ctx, ServerDef::Event::FirstRegister, statusbar::sm::TimePoint{});
     ctx.now_ns = 200;
-    sm.handle_event(ctx, ServerDef::Event::SecondRegister);
+    sm.handle_event(ctx, ServerDef::Event::SecondRegister, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ServerDef::State::Paired));
     EXPECT_EQ(ctx.last_event_ns, 200);
 }
@@ -41,11 +41,11 @@ TEST(stun_server_sm, refresh_keeps_state)
 {
     ServerSessionStateMachine sm{};
     ServerSessionContext ctx{};
-    sm.handle_event(ctx, ServerDef::Event::FirstRegister);
-    sm.handle_event(ctx, ServerDef::Event::RefreshOne);
+    sm.handle_event(ctx, ServerDef::Event::FirstRegister, statusbar::sm::TimePoint{});
+    sm.handle_event(ctx, ServerDef::Event::RefreshOne, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ServerDef::State::OneRegistered));
-    sm.handle_event(ctx, ServerDef::Event::SecondRegister);
-    sm.handle_event(ctx, ServerDef::Event::RefreshTwo);
+    sm.handle_event(ctx, ServerDef::Event::SecondRegister, statusbar::sm::TimePoint{});
+    sm.handle_event(ctx, ServerDef::Event::RefreshTwo, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ServerDef::State::Paired));
 }
 
@@ -53,8 +53,8 @@ TEST(stun_server_sm, expire_one_to_expired)
 {
     ServerSessionStateMachine sm{};
     ServerSessionContext ctx{};
-    sm.handle_event(ctx, ServerDef::Event::FirstRegister);
-    sm.handle_event(ctx, ServerDef::Event::ExpireTick);
+    sm.handle_event(ctx, ServerDef::Event::FirstRegister, statusbar::sm::TimePoint{});
+    sm.handle_event(ctx, ServerDef::Event::ExpireTick, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ServerDef::State::Expired));
 }
 
@@ -62,9 +62,9 @@ TEST(stun_server_sm, expire_paired_to_expired)
 {
     ServerSessionStateMachine sm{};
     ServerSessionContext ctx{};
-    sm.handle_event(ctx, ServerDef::Event::FirstRegister);
-    sm.handle_event(ctx, ServerDef::Event::SecondRegister);
-    sm.handle_event(ctx, ServerDef::Event::ExpireTick);
+    sm.handle_event(ctx, ServerDef::Event::FirstRegister, statusbar::sm::TimePoint{});
+    sm.handle_event(ctx, ServerDef::Event::SecondRegister, statusbar::sm::TimePoint{});
+    sm.handle_event(ctx, ServerDef::Event::ExpireTick, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ServerDef::State::Expired));
 }
 

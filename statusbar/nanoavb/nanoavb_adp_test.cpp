@@ -1153,7 +1153,7 @@ TEST(nanoavb_adp_discovery, discover_all_sends)
     };
 
     NanoAvbAdpDiscovery discovery{callbacks};
-    discovery.discover_all();
+    discovery.discover_all(TimePoint{});
 
     EXPECT_EQ(sent.size(), 1U);
     EXPECT_TRUE(sent[0].is_entity_discover());

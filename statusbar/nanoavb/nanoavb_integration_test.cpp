@@ -199,7 +199,7 @@ struct IntegrationFixture
             .on_acmp_response = [](AcmpCommandResponse const&, sm::TimePoint) {},
             .on_acmp_timeout = [](AcmpCommandResponse const&, sm::TimePoint) {},
         });
-        controller.start();
+        controller.start(TimePoint{});
     }
 
     /// Run one round of entity advertise + relay + tick.
@@ -248,7 +248,7 @@ TEST(nanoavb_integration, read_entity_descriptor)
     f.run_discovery_round(1'000'000'000);
 
     // Send READ_DESCRIPTOR for ENTITY
-    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_ENTITY, 0));
+    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_ENTITY, 0, TimePoint{}));
     f.run_command_round(1'100'000'000);
 
     EXPECT_EQ(f.aem_responses.size(), 1u);
@@ -266,13 +266,13 @@ TEST(nanoavb_integration, read_stream_descriptors)
     f.run_discovery_round(1'000'000'000);
 
     // Read all 4 stream descriptors (2 outputs + 2 inputs)
-    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_STREAM_OUTPUT, 0));
+    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_STREAM_OUTPUT, 0, TimePoint{}));
     f.run_command_round(1'100'000'000);
-    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_STREAM_OUTPUT, 1));
+    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_STREAM_OUTPUT, 1, TimePoint{}));
     f.run_command_round(1'200'000'000);
-    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_STREAM_INPUT, 0));
+    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_STREAM_INPUT, 0, TimePoint{}));
     f.run_command_round(1'300'000'000);
-    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_STREAM_INPUT, 1));
+    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_STREAM_INPUT, 1, TimePoint{}));
     f.run_command_round(1'400'000'000);
 
     EXPECT_EQ(f.aem_responses.size(), 4u);
@@ -291,7 +291,7 @@ TEST(nanoavb_integration, read_nonexistent_descriptor_returns_error)
     f.run_discovery_round(1'000'000'000);
 
     // Read a stream index that doesn't exist
-    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_STREAM_OUTPUT, 99));
+    EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, DESCRIPTOR_STREAM_OUTPUT, 99, TimePoint{}));
     f.run_command_round(1'100'000'000);
 
     EXPECT_EQ(f.aem_responses.size(), 1u);
@@ -309,14 +309,14 @@ TEST(nanoavb_integration, identify_command)
 
     // Without AEM_IDENTIFY_CONTROL_INDEX_VALID in the ADPDU the controller
     // refuses to guess a control index.
-    EXPECT_FALSE(f.controller.set_identify(ENTITY_ID, true));
+    EXPECT_FALSE(f.controller.set_identify(ENTITY_ID, true, {}, TimePoint{}));
 
     // Identify is implemented as SET_CONTROL on the CONTROL descriptor at
     // the index advertised by the ADPDU's identify_control_index field.
     f.adp_advertiser.set_identify_control_index(0);
     f.adp_advertiser.notify_entity_changed();
     f.run_discovery_round(1'050'000'000);
-    EXPECT_TRUE(f.controller.set_identify(ENTITY_ID, true));
+    EXPECT_TRUE(f.controller.set_identify(ENTITY_ID, true, {}, TimePoint{}));
     f.run_command_round(1'100'000'000);
 
     EXPECT_EQ(f.aem_responses.size(), 1u);
@@ -336,7 +336,7 @@ TEST(nanoavb_integration, multiple_descriptor_reads_sequentially)
     uint16_t const desc_types[] = {DESCRIPTOR_ENTITY, DESCRIPTOR_CONFIGURATION, DESCRIPTOR_STREAM_OUTPUT, DESCRIPTOR_STREAM_INPUT};
     int64_t t = 1'100'000'000;
     for (auto dt : desc_types) {
-        EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, dt, 0));
+        EXPECT_TRUE(f.controller.read_descriptor(ENTITY_ID, dt, 0, TimePoint{}));
         f.run_command_round(t);
         t += 100'000'000;
     }

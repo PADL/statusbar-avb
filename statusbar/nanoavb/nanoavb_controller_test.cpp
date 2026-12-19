@@ -50,7 +50,7 @@ TEST(nanoavb_controller, discover_all_sends)
     };
 
     NanoAvbAemController controller{CONTROLLER_ID, callbacks};
-    controller.discover_all();
+    controller.discover_all(sm::TimePoint{});
 
     EXPECT_EQ(sent.size(), 1U);
 }
@@ -87,12 +87,12 @@ TEST(nanoavb_controller, connect_stream_sends_acmp)
     };
 
     NanoAvbAemController controller{CONTROLLER_ID, callbacks};
-    controller.start();
+    controller.start(sm::TimePoint{});
 
     Eui64 const talker{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x10};
     Eui64 const listener{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x20};
 
-    bool ok = controller.connect_stream(talker, 0, listener, 0);
+    bool ok = controller.connect_stream(talker, 0, listener, 0, sm::TimePoint{});
     EXPECT_TRUE(ok);
     EXPECT_EQ(controller.acmp_inflight_count(), 1U);
 }
@@ -115,11 +115,11 @@ TEST(nanoavb_controller, connect_command_is_2016_short_form)
     };
 
     NanoAvbAemController controller{CONTROLLER_ID, callbacks};
-    controller.start();
+    controller.start(sm::TimePoint{});
 
     Eui64 const talker{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x10};
     Eui64 const listener{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x20};
-    EXPECT_TRUE(controller.connect_stream(talker, 0, listener, 0));
+    EXPECT_TRUE(controller.connect_stream(talker, 0, listener, 0, sm::TimePoint{}));
 
     EXPECT_EQ(sent.size(), 1U);
     if (!sent.empty()) {
@@ -145,11 +145,11 @@ TEST(nanoavb_controller, send_aem_needs_discovered_mac)
     };
 
     NanoAvbAemController controller{CONTROLLER_ID, callbacks};
-    controller.start();
+    controller.start(sm::TimePoint{});
 
     // AEM command to unknown entity - should fail (no MAC)
     // The command will be queued but tx_command returns false
-    auto ok = controller.read_descriptor(TARGET_ID, 0x0000, 0x0000);
+    auto ok = controller.read_descriptor(TARGET_ID, 0x0000, 0x0000, sm::TimePoint{});
     // Command was accepted internally but send failed
     EXPECT_TRUE(ok);
     EXPECT_EQ(unicast_sent.size(), 0U);  // No packet sent because MAC unknown
@@ -165,7 +165,7 @@ TEST(nanoavb_controller, send_aem_after_discovery)
     };
 
     NanoAvbAemController controller{CONTROLLER_ID, callbacks};
-    controller.start();
+    controller.start(sm::TimePoint{});
 
     // Discover entity first
     AdpDu adp{};
@@ -174,7 +174,7 @@ TEST(nanoavb_controller, send_aem_after_discovery)
     controller.receive_adp(adp, TARGET_MAC, test_time(0));
 
     // Now AEM command should succeed
-    controller.read_descriptor(TARGET_ID, 0x0000, 0x0000);
+    controller.read_descriptor(TARGET_ID, 0x0000, 0x0000, sm::TimePoint{});
     EXPECT_EQ(unicast_sent.size(), 1U);
     EXPECT_EQ(controller.aem_inflight_count(), 1U);
 }
@@ -196,12 +196,12 @@ TEST(nanoavb_controller, another_entitys_response_with_our_sequence_id_completes
     };
 
     NanoAvbAemController controller{CONTROLLER_ID, callbacks};
-    controller.start();
+    controller.start(sm::TimePoint{});
     AdpDu adp{};
     adp.init_entity_available(TARGET_ID, 31);
     adp.available_index = 1;
     controller.receive_adp(adp, TARGET_MAC, test_time(0));
-    controller.read_descriptor(TARGET_ID, 0x0000, 0x0000);
+    controller.read_descriptor(TARGET_ID, 0x0000, 0x0000, sm::TimePoint{});
     EXPECT_EQ(unicast_sent.size(), 1U);
     EXPECT_EQ(controller.aem_inflight_count(), 1U);
 
@@ -248,7 +248,7 @@ TEST(nanoavb_controller, unsolicited_response_reaches_callback)
     };
 
     NanoAvbAemController controller{CONTROLLER_ID, callbacks};
-    controller.start();
+    controller.start(sm::TimePoint{});
 
     // An unsolicited SET_CONTROL response: the entity's own sequence
     // counter (no matching in-flight command), U bit set.
@@ -302,7 +302,7 @@ TEST(nanoavb_controller, a_response_longer_than_524_octets_is_handed_on_whole)
         body_seen.assign(data.begin(), data.end());
     };
     NanoAvbAemController controller{CONTROLLER_ID, callbacks};
-    controller.start();
+    controller.start(sm::TimePoint{});
 
     AemDu du{};
     du.init_response(

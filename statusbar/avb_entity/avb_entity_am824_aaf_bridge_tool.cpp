@@ -206,7 +206,7 @@ auto packet_period_ns(Entity const& entity) -> int64_t
 /// Start @p entity on @p reactor: false, with the error printed, when it does not start.
 auto start_entity(Entity& entity, net::MessageReactor& reactor) -> bool
 {
-    auto start_result = entity.start(reactor);
+    auto start_result = entity.start(reactor, sm::Clock::now());
     if (!start_result) {
         std::print(stderr, "Error: Failed to start entity: {}\n", start_result.error().message());
         return false;
@@ -219,7 +219,7 @@ auto start_entity(Entity& entity, net::MessageReactor& reactor) -> bool
 /// the exit code.
 auto ptp_setup_failed(Entity& entity, std::error_code const& error) -> int
 {
-    (void)entity.stop();  // it was started: stop() refuses only an entity that is not running
+    (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
     if (realtime::is_shutdown_requested()) {
         std::print("Shutdown requested during setup\n");
         return EXIT_SUCCESS;
@@ -232,7 +232,7 @@ auto ptp_setup_failed(Entity& entity, std::error_code const& error) -> int
 void stop_entity(Entity& entity)
 {
     entity.on_link_down(sm::TimePoint{std::chrono::steady_clock::now().time_since_epoch()});
-    (void)entity.stop();  // it was started: stop() refuses only an entity that is not running
+    (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
     std::print("Entity stopped.\n");
 }
 

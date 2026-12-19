@@ -396,7 +396,7 @@ TEST(am824_io_lifecycle, stop_without_start_fails)
     auto result = AvbEntityAm824IO::create(std::move(config));
     EXPECT_TRUE(result.has_value());
 
-    auto stop_result = (*result)->stop();
+    auto stop_result = (*result)->stop(SM_NOW);
     EXPECT_FALSE(stop_result.has_value());
 }
 

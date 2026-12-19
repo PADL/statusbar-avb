@@ -74,8 +74,8 @@ class GetCountersHandler : public net::Pollable
         // the socket opened, and main() reads it before the handler is run.
         (void)context_.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
         controller_.set_callbacks(controller_callbacks());
-        controller_.start();
-        controller_.discover(config_.target_entity_id);
+        controller_.start(sm::Clock::now());
+        controller_.discover(config_.target_entity_id, sm::Clock::now());
     }
 
     [[nodiscard]] auto valid() const noexcept -> bool { return context_.fd() >= 0; }
@@ -151,14 +151,14 @@ class GetCountersHandler : public net::Pollable
     }
 
     void send_get_counters()
-    {
+    {  // NOLINT(statusbar-block-statements) one command built in wire order and sent
         AemGetCountersCommandPayload payload{};
         payload.descriptor_type = doublet_t{config_.descriptor_type};
         payload.descriptor_index = doublet_t{config_.descriptor_index};
         std::array<uint8_t, AemGetCountersCommandPayload::LENGTH> bytes{};
         span_store(std::span{bytes}, payload);
         awaiting_response_ = true;
-        (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_COUNTERS, bytes);
+        (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_COUNTERS, bytes, {}, sm::Clock::now());
     }
 
     void on_counters(uint8_t status, std::span<uint8_t const> data)

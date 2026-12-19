@@ -711,7 +711,7 @@ auto setup_ptp(Config& config)
 /// it does not start.
 auto start_entity(avb_entity::AvbEntityStereoIO& entity, net::MessageReactor& reactor) -> bool
 {
-    auto start_result = entity.start(reactor);
+    auto start_result = entity.start(reactor, sm::Clock::now());
     if (!start_result) {
         std::print(stderr, "Error: Failed to start entity: {}\n", start_result.error().message());
         return false;
@@ -726,11 +726,11 @@ auto ptp_setup_failed(avb_entity::AvbEntityStereoIO& entity, std::error_code con
 {
     if (realtime::is_shutdown_requested()) {
         std::print("Shutdown requested during setup\n");
-        (void)entity.stop();  // it was started: stop() refuses only an entity that is not running
+        (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
         return EXIT_SUCCESS;
     }
     std::print(stderr, "Error: Failed to setup PTP: {}\n", error.message());
-    (void)entity.stop();  // it was started: stop() refuses only an entity that is not running
+    (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
     return EXIT_FAILURE;
 }
 
@@ -738,7 +738,7 @@ auto ptp_setup_failed(avb_entity::AvbEntityStereoIO& entity, std::error_code con
 void stop_entity(avb_entity::AvbEntityStereoIO& entity)
 {
     entity.on_link_down(TimePoint{std::chrono::steady_clock::now().time_since_epoch()});
-    (void)entity.stop();  // it was started: stop() refuses only an entity that is not running
+    (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
     std::print("Entity stopped.\n");
 }
 

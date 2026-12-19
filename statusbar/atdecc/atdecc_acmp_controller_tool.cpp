@@ -198,6 +198,12 @@ class AcmpControllerHandler : public Pollable
             resp = acmp_command_response_from_pdu(short_pdu);
         }
 
+        accept(resp);
+    }
+
+    /// Print a parsed response, and give it to the machine when it answers a command in flight.
+    void accept(AcmpCommandResponse const& resp)
+    {
         std::print("[RX] ");
         print_acmp(resp);
 
@@ -205,12 +211,12 @@ class AcmpControllerHandler : public Pollable
         if (controller_should_handle_response(ctx_, resp)) {
             ctx_.rcvd_cmd_resp = resp;
             ctx_.current_inflight_index = ctx_.find_inflight(resp);
-            sm_.handle_event(ctx_, ControllerEvent::RcvdResponse);
+            sm_.handle_event(ctx_, ControllerEvent::RcvdResponse, sm::Clock::now());
         }
     }
 
     void send_initial_command()
-    {
+    {  // NOLINT(statusbar-block-statements) one command's parameters, filled in order, then the machine told
         // Fill command parameters
         ctx_.command_params.message_type = message_type_;
         std::print("[CTRL] Sending {}\n", acmp_message_type_name(message_type_));
@@ -224,7 +230,7 @@ class AcmpControllerHandler : public Pollable
         ctx_.command_params.stream_vlan_id = 0;
 
         // Trigger the state machine
-        sm_.handle_event(ctx_, ControllerEvent::DoCommand);
+        sm_.handle_event(ctx_, ControllerEvent::DoCommand, sm::Clock::now());
     }
 
     auto send_command(AcmpCommandResponse const& cmd) -> bool

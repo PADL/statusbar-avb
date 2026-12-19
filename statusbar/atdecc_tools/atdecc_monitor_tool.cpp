@@ -344,7 +344,7 @@ class MonitorCore
         , auto_read_entity_{auto_read_entity}
     {
         wire_controller();
-        controller_.start();
+        controller_.start(sm::Clock::now());
     }
 
     void set_senders(SendMulticastFn send_mcast, SendUnicastFn send_unicast)
@@ -355,7 +355,7 @@ class MonitorCore
 
     /// Send initial ENTITY_DISCOVER broadcast. Call after set_senders in live
     /// mode. Skipped in pcap mode (no sender).
-    void discover_all() { controller_.discover_all(); }
+    void discover_all() { controller_.discover_all(sm::Clock::now()); }
 
     /// The controller, for a host that issues its own reads.
     [[nodiscard]] auto controller() noexcept -> nanoavb::NanoAvbAemController& { return controller_; }
@@ -403,7 +403,7 @@ class MonitorCore
                         callbacks_.on_entity_available(e);
                     }
                     if (auto_read_entity_) {
-                        controller_.read_descriptor(e.adpdu.entity_id, DESCRIPTOR_ENTITY, 0);
+                        controller_.read_descriptor(e.adpdu.entity_id, DESCRIPTOR_ENTITY, 0, sm::Clock::now());
                     }
                 },
             .on_entity_updated =
@@ -412,7 +412,7 @@ class MonitorCore
                         callbacks_.on_entity_updated(e);
                     }
                     if (auto_read_entity_) {
-                        controller_.read_descriptor(e.adpdu.entity_id, DESCRIPTOR_ENTITY, 0);
+                        controller_.read_descriptor(e.adpdu.entity_id, DESCRIPTOR_ENTITY, 0, sm::Clock::now());
                     }
                 },
             .on_entity_departing =
@@ -773,7 +773,7 @@ auto make_enumerator_hooks(MonitorCore*& core_ptr) -> EnumeratorHooks
 {
     EnumeratorHooks hooks{};
     hooks.read_descriptor = [&core_ptr](Eui64 const& t, uint16_t type, uint16_t index) {
-        return core_ptr != nullptr && core_ptr->controller().read_descriptor(t, type, index);
+        return core_ptr != nullptr && core_ptr->controller().read_descriptor(t, type, index, sm::Clock::now());
     };
     hooks.on_descriptor = [](Eui64 const& /*target*/, std::span<uint8_t const> body) {
         std::string out;

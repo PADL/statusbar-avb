@@ -114,7 +114,7 @@ TEST(nanoavb_base_srp, sr_class_defaults)
 TEST(nanoavb_base_builder, build_without_model_fails)
 {
     // Building without setting entity model should fail
-    auto result = NanoAvbComponentsBuilder{}.build();
+    auto result = NanoAvbComponentsBuilder{}.build(statusbar::sm::TimePoint{});
 
     EXPECT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), make_error_code(NanoAvbError::InvalidConfiguration));
@@ -130,7 +130,8 @@ TEST(nanoavb_base_builder, build_with_invalid_vlan_fails)
     model.set_entity(entity);
 
     // VLAN 0 is invalid
-    auto result = NanoAvbComponentsBuilder{}.with_entity_model(std::move(model)).with_default_vlan(0).build();
+    auto result =
+        NanoAvbComponentsBuilder{}.with_entity_model(std::move(model)).with_default_vlan(0).build(statusbar::sm::TimePoint{});
 
     EXPECT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), make_error_code(NanoAvbError::InvalidVlanId));
@@ -145,7 +146,7 @@ TEST(nanoavb_base_builder, build_with_model_succeeds)
     entity.entity_id = statusbar::ieee::Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
     model.set_entity(entity);
 
-    auto result = NanoAvbComponentsBuilder{}.with_entity_model(std::move(model)).build();
+    auto result = NanoAvbComponentsBuilder{}.with_entity_model(std::move(model)).build(statusbar::sm::TimePoint{});
 
     EXPECT_TRUE(result.has_value());
 }
@@ -169,7 +170,7 @@ TEST(nanoavb_base_builder, full_configuration)
                       .with_acmp_listener_streams(2)
                       .with_default_vlan(100)
                       .with_sr_class(DomainInfo{6, 3, 100})
-                      .build();
+                      .build(statusbar::sm::TimePoint{});
 
     EXPECT_TRUE(result.has_value());
     // build() now yields a unique_ptr<NanoAvbComponents> (non-movable type):

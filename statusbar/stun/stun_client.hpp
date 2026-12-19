@@ -107,6 +107,11 @@ class StunClientPollable : public statusbar::net::Pollable
     void emit_failure(std::error_code ec);
 
     [[nodiscard]] auto current_rto_ns() const noexcept -> int64_t;
+    /// tick()'s last part, for a Waiting or Paired client: re-register when the refresh interval has passed.
+    void tick_refresh(int64_t now_ns);
+    /// The time of the datagram or tick being handled, as the state machine
+    /// takes it: the reactor's count, which on_ready() and tick() were told.
+    [[nodiscard]] auto told() const noexcept -> sm::TimePoint { return sm::TimePoint{std::chrono::nanoseconds{ctx_.now_ns}}; }
 
     ClientConfig config_{};
     int fd_{-1};

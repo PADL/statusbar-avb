@@ -183,7 +183,7 @@ void StunClientPollable::handle_success(RegisterResponseSuccess const& success, 
             success.refresh_interval_ms);
     }
     if (success.state == SessionState::Paired) {
-        sm_.handle_event(ctx_, ClientDef::Event::ResponsePaired);
+        sm_.handle_event(ctx_, ClientDef::Event::ResponsePaired, told());
         last_paired_response_ns_ = now_ns;
         ctx_.refresh_interval_ms = success.refresh_interval_ms;
         if (!paired_callback_fired_ && config_.on_paired) {
@@ -193,15 +193,15 @@ void StunClientPollable::handle_success(RegisterResponseSuccess const& success, 
         return;
     }
     if (success.state == SessionState::Waiting) {
-        sm_.handle_event(ctx_, ClientDef::Event::ResponseWaiting);
+        sm_.handle_event(ctx_, ClientDef::Event::ResponseWaiting, told());
         ctx_.refresh_interval_ms = success.refresh_interval_ms;
         return;
     }
     if (success.state == SessionState::Expired) {
-        sm_.handle_event(ctx_, ClientDef::Event::ResponseSessionExpired);
+        sm_.handle_event(ctx_, ClientDef::Event::ResponseSessionExpired, told());
         return;
     }
-    sm_.handle_event(ctx_, ClientDef::Event::ResponseError);
+    sm_.handle_event(ctx_, ClientDef::Event::ResponseError, told());
 }
 
 void StunClientPollable::handle_error(RegisterResponseError const& err)
@@ -209,7 +209,7 @@ void StunClientPollable::handle_error(RegisterResponseError const& err)
     if (config_.verbose) {
         logging::console().debug("[stun-client] <- ERROR code={}", err.error_code);
     }
-    sm_.handle_event(ctx_, ClientDef::Event::ResponseError);
+    sm_.handle_event(ctx_, ClientDef::Event::ResponseError, told());
 }
 
 void StunClientPollable::handle_datagram(std::span<uint8_t const> datagram, int64_t now_ns)
@@ -264,7 +264,7 @@ void StunClientPollable::tick(int64_t now_ns)
     ctx_.now_ns = now_ns;
 
     if (sm_.current_state() == ClientDef::State::Idle) {
-        sm_.handle_event(ctx_, ClientDef::Event::Start);
+        sm_.handle_event(ctx_, ClientDef::Event::Start, told());
         apply_action_flags();
         return;
     }
@@ -281,15 +281,20 @@ void StunClientPollable::tick(int64_t now_ns)
         int64_t const elapsed = now_ns - request_sent_ns_;
         if (elapsed >= current_rto_ns()) {
             if (ctx_.retransmits >= config_.max_retransmits) {
-                sm_.handle_event(ctx_, ClientDef::Event::RetryBudgetExhausted);
+                sm_.handle_event(ctx_, ClientDef::Event::RetryBudgetExhausted, told());
             } else {
-                sm_.handle_event(ctx_, ClientDef::Event::Rto);
+                sm_.handle_event(ctx_, ClientDef::Event::Rto, told());
             }
             apply_action_flags();
         }
         return;
     }
 
+    tick_refresh(now_ns);
+}
+
+void StunClientPollable::tick_refresh(int64_t const now_ns)
+{
     // While Waiting, poll fast so pairing is discovered quickly after the
     // peer arrives (the server is reactive and never pushes Paired to an
     // idle waiter): re-register at the FASTER of our waiting-poll cap and
@@ -302,7 +307,7 @@ void StunClientPollable::tick(int64_t now_ns)
     }
     int64_t const refresh_ns = static_cast<int64_t>(interval_ms) * 1'000'000LL;
     if (now_ns - request_sent_ns_ >= refresh_ns) {
-        sm_.handle_event(ctx_, ClientDef::Event::RefreshTick);
+        sm_.handle_event(ctx_, ClientDef::Event::RefreshTick, told());
         apply_action_flags();
     }
 }

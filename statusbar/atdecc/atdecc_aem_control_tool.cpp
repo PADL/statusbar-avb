@@ -209,8 +209,8 @@ class AemControlHandler : public net::Pollable
             finish(EXIT_FAILURE);
         };
         controller_.set_callbacks(std::move(callbacks));
-        controller_.start();
-        controller_.discover(config_.target_entity_id);
+        controller_.start(sm::Clock::now());
+        controller_.discover(config_.target_entity_id, sm::Clock::now());
     }
 
     [[nodiscard]] auto valid() const noexcept -> bool { return context_.fd() >= 0; }
@@ -245,12 +245,13 @@ class AemControlHandler : public net::Pollable
     void tick(int64_t now_ns) override
     {
         controller_.tick(now_ns);
+        auto const now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
         if (start_ns_ == 0) {
             start_ns_ = now_ns;
         }
         if (!sent_read_ && controller_.find_entity(config_.target_entity_id) != nullptr) {
             sent_read_ = true;
-            (void)controller_.read_descriptor(config_.target_entity_id, DESCRIPTOR_CONTROL, config_.descriptor_index);
+            (void)controller_.read_descriptor(config_.target_entity_id, DESCRIPTOR_CONTROL, config_.descriptor_index, now);
         }
         // Follow-up commands are queued by the response callback and sent
         // here: send_aem_command re-enters handle_aem_response, so sending
@@ -258,7 +259,7 @@ class AemControlHandler : public net::Pollable
         if (pending_cmd_ != 0) {
             auto const cmd = pending_cmd_;
             pending_cmd_ = 0;
-            (void)controller_.send_aem_command(config_.target_entity_id, cmd, pending_payload_);
+            (void)controller_.send_aem_command(config_.target_entity_id, cmd, pending_payload_, {}, now);
         }
         if (!done_ && (now_ns - start_ns_) > config_.timeout_ms * 1'000'000) {
             std::print(stderr, "timed out ({} ms) — entity not discovered or no response\n", config_.timeout_ms);

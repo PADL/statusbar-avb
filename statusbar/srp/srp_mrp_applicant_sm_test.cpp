@@ -23,7 +23,7 @@ struct Walker
     void fire(Def::Event event)
     {
         ctx.clear_outputs();
-        machine.handle_event(ctx, event);
+        machine.handle_event(ctx, event, statusbar::sm::TimePoint{});
     }
 };
 

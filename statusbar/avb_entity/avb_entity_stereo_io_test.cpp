@@ -495,7 +495,7 @@ TEST(stereo_io_lifecycle, stop_without_start_fails)
     config.entity_id = Eui64{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
 
     AvbEntityStereoIO entity{config};
-    auto result = entity.stop();
+    auto result = entity.stop(SM_NOW);
     EXPECT_FALSE(result.has_value());
 }
 
