@@ -185,7 +185,7 @@ class MaapAddressAcquirer
         std::span<uint16_t const> const stream_indices,
         logging::Logger const log,
         ReadyFn on_addresses_ready,
-        sm::TimePoint const now = sm::Clock::now(),
+        sm::TimePoint const now,
         std::string_view const range_file = {},
         std::optional<int64_t> const realtime_ns = std::nullopt) -> Status
     {

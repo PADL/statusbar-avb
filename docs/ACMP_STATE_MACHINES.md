@@ -624,10 +624,11 @@ using Clock = std::chrono::steady_clock;
 // handler; the handler tells the machine.
 void on_ready(int64_t now_ns) { ... sm.handle_event(ctx, ControllerEvent::RcvdResponse, TimePoint{std::chrono::nanoseconds{now_ns}}); }
 
-// A command issued from outside any tick (a tool's keypress) takes the
-// default-argument form; a caller with a time in hand passes it.
-controller.connect(talker, 0, listener, 0);        // now = Clock::now()
-controller.connect(talker, 0, listener, 0, now);   // told
+// A caller with a time in hand passes it. A command issued from outside
+// any tick (a tool's keypress) reads the clock at the call, in the open:
+// no argument defaults to a clock read.
+controller.connect(talker, 0, listener, 0, now);           // told
+controller.connect(talker, 0, listener, 0, Clock::now());  // a tool's edge
 
 // Tests tell whatever time they like: no clock to mock.
 auto const test_time = Clock::time_point{} + std::chrono::milliseconds{1000};

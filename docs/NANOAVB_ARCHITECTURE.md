@@ -445,8 +445,11 @@ clock once per cycle and hands it to every handler (`on_ready(now_ns)` /
 and passes it to the protocol handler and the state machines, and every hook a
 machine fires from its actions carries that same time. Edges with no tick of
 their own take `now` as a parameter: `stop_control_plane(now)`,
-`on_link_up(now)`, and `NanoAvbComponentsBuilder::build()`, whose `now`
-defaults to `sm::Clock::now()` for a caller that holds no time.
+`on_link_up(now)`, and `NanoAvbComponentsBuilder::build(now)`. None of them
+has a default: a caller that holds no time reads its clock at the call, and
+a test names a fixed instant. A destructor is told no time, so an entity
+destroyed while it runs is stopped at the latest time its control plane was
+told (`AvbEntityHost::last_told()`: its start, then each tick).
 
 Media-side stamps and deadlines live on `CLOCK_MONOTONIC_RAW` and are told
 separately, typed; the two never mix. The policy, with its forms and

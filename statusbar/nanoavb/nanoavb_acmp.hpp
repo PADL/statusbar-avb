@@ -504,7 +504,7 @@ class NanoAvbAcmpController
     explicit NanoAvbAcmpController(Eui64 entity_id, AcmpControllerCallbacks callbacks = {}, size_t max_inflight = 16);
 
     /// Activate the state machine, told the time it starts at.
-    void start(TimePoint now = TimePoint::clock::now()) { sm_.handle_event(ctx_, ControllerEvent::UCT, now); }
+    void start(TimePoint now) { sm_.handle_event(ctx_, ControllerEvent::UCT, now); }
 
     /// Get the entity ID
     [[nodiscard]] auto entity_id() const noexcept -> Eui64 { return ctx_.my_id; }
@@ -518,39 +518,31 @@ class NanoAvbAcmpController
     // High-level command API
 
     /// Connect a talker to a listener
-    auto connect(
-        Eui64 talker_id, uint16_t talker_uid, Eui64 listener_id, uint16_t listener_uid, TimePoint now = TimePoint::clock::now())
-        -> bool;
+    auto connect(Eui64 talker_id, uint16_t talker_uid, Eui64 listener_id, uint16_t listener_uid, TimePoint now) -> bool;
 
     /// Disconnect a talker from a listener
-    auto disconnect(
-        Eui64 talker_id, uint16_t talker_uid, Eui64 listener_id, uint16_t listener_uid, TimePoint now = TimePoint::clock::now())
-        -> bool;
+    auto disconnect(Eui64 talker_id, uint16_t talker_uid, Eui64 listener_id, uint16_t listener_uid, TimePoint now) -> bool;
 
     /// Send a CONNECT_TX_COMMAND directly to the talker's ACMP state machine.
     /// Unlike connect() (which sends CONNECT_RX to the listener and lets the
     /// listener relay a TX command), this drives the talker side directly --
     /// needed by the supervise/self-heal path to re-establish a talker.
-    auto connect_tx(
-        Eui64 talker_id, uint16_t talker_uid, Eui64 listener_id, uint16_t listener_uid, TimePoint now = TimePoint::clock::now())
-        -> bool;
+    auto connect_tx(Eui64 talker_id, uint16_t talker_uid, Eui64 listener_id, uint16_t listener_uid, TimePoint now) -> bool;
 
     /// Send a DISCONNECT_TX_COMMAND directly to the talker's ACMP state machine.
     /// Clears the talker's per-listener connection (and its SRP registration)
     /// without going through the listener -- the clean half of a stale-stream
     /// reset.
-    auto disconnect_tx(
-        Eui64 talker_id, uint16_t talker_uid, Eui64 listener_id, uint16_t listener_uid, TimePoint now = TimePoint::clock::now())
-        -> bool;
+    auto disconnect_tx(Eui64 talker_id, uint16_t talker_uid, Eui64 listener_id, uint16_t listener_uid, TimePoint now) -> bool;
 
     /// Query listener connection state
-    auto get_rx_state(Eui64 listener_id, uint16_t listener_uid, TimePoint now = TimePoint::clock::now()) -> bool;
+    auto get_rx_state(Eui64 listener_id, uint16_t listener_uid, TimePoint now) -> bool;
 
     /// Query talker connection state
-    auto get_tx_state(Eui64 talker_id, uint16_t talker_uid, TimePoint now = TimePoint::clock::now()) -> bool;
+    auto get_tx_state(Eui64 talker_id, uint16_t talker_uid, TimePoint now) -> bool;
 
     /// Query a specific talker connection by index
-    auto get_tx_connection(Eui64 talker_id, uint16_t talker_uid, uint16_t index, TimePoint now = TimePoint::clock::now()) -> bool;
+    auto get_tx_connection(Eui64 talker_id, uint16_t talker_uid, uint16_t index, TimePoint now) -> bool;
 
     // Response/timeout processing
 

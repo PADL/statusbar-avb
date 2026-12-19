@@ -174,11 +174,11 @@ class AvbEntityAudioIO
     /// Start the entity and add handlers to reactor
     /// @param now The control-plane time the VLAN is registered at (a setup
     ///            edge: read once here unless the caller holds it)
-    [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now = sm::Clock::now()) -> Status;
+    [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now) -> Status;
 
     /// Stop the entity and clean up resources
     /// @param now The control-plane time the declarations are withdrawn at
-    [[nodiscard]] auto stop(TimePoint now = sm::Clock::now()) -> Status;
+    [[nodiscard]] auto stop(TimePoint now) -> Status;
 
     [[nodiscard]] auto is_running() const noexcept -> bool { return kit_.host().is_running(); }
     [[nodiscard]] auto is_ready() const noexcept -> bool { return kit_.host().is_ready(); }

@@ -78,9 +78,9 @@ class AvbEntityTones
     AvbEntityTones(CreateKey, AvbEntityAudioIOConfig config, AudioIoPlan plan, std::pmr::memory_resource* memory_resource);
 
     /// Start the entity, its handlers on @p reactor, at control-plane time @p now.
-    [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now = sm::Clock::now()) -> Status;
+    [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now) -> Status;
     /// Stop the entity at control-plane time @p now; not_connected when it is not running.
-    [[nodiscard]] auto stop(TimePoint now = sm::Clock::now()) -> Status;
+    [[nodiscard]] auto stop(TimePoint now) -> Status;
 
     /// Whether a packet's frames go on the wire (now) or are made and dropped for being late
     /// (TalkerStreams::drop_late): a device that runs each packet at the first wake at or after

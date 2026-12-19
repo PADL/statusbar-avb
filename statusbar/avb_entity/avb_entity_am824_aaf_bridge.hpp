@@ -138,8 +138,8 @@ class AvbEntityAm824AafBridge
         std::pmr::memory_resource* memory_resource);
     ~AvbEntityAm824AafBridge();
 
-    [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now = sm::Clock::now()) -> Status;
-    [[nodiscard]] auto stop(TimePoint now = sm::Clock::now()) -> Status { return kit_.stop(now); }
+    [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now) -> Status;
+    [[nodiscard]] auto stop(TimePoint now) -> Status { return kit_.stop(now); }
     [[nodiscard]] auto is_running() const noexcept -> bool { return kit_.host().is_running(); }
 
     [[nodiscard]] auto poll_timeout_ms(int const max_ms, int64_t const now_ns) const noexcept -> int

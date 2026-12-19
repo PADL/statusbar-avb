@@ -160,7 +160,7 @@ using AudioProcessCallback = statusbar::sg14::inplace_function<void(std::span<fl
 ///       reactor.poll(100);
 ///   }
 ///
-///   entity.stop();
+///   entity.stop(sm::Clock::now());
 /// @endcode
 class AvbEntityStereoIO
 {
@@ -207,12 +207,12 @@ class AvbEntityStereoIO
     /// @return Status indicating success or failure
     /// @param now The control-plane time the VLAN is registered at (a setup
     ///            edge: read once here unless the caller holds it)
-    [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now = sm::Clock::now()) -> Status;
+    [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now) -> Status;
 
     /// Stop the entity and clean up resources
     /// @return Status indicating success or failure
     /// @param now The control-plane time the declarations are withdrawn at
-    [[nodiscard]] auto stop(TimePoint now = sm::Clock::now()) -> Status;
+    [[nodiscard]] auto stop(TimePoint now) -> Status;
 
     /// Check if entity is running
     [[nodiscard]] auto is_running() const noexcept -> bool { return host_.is_running(); }

@@ -1089,7 +1089,7 @@ class NanoAvbComponentsBuilder
     /// @param now The control-plane time the default VLAN is registered at
     ///            (a setup edge: read once here unless the caller holds it).
     /// @return StatusValue containing a unique_ptr<NanoAvbComponents> or error
-    [[nodiscard]] auto build(sm::TimePoint now = sm::Clock::now()) -> StatusValue<std::unique_ptr<NanoAvbComponents>>;
+    [[nodiscard]] auto build(sm::TimePoint now) -> StatusValue<std::unique_ptr<NanoAvbComponents>>;
 
   private:
     EntityModel entity_model_{};

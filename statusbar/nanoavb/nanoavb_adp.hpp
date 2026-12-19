@@ -417,10 +417,10 @@ class NanoAvbAdpDiscovery
     void receive_adpdu(AdpDu const& adp, Eui48 const& src_mac, TimePoint now);
 
     /// Send broadcast ENTITY_DISCOVER
-    void discover_all(TimePoint now = TimePoint::clock::now());
+    void discover_all(TimePoint now);
 
     /// Send targeted ENTITY_DISCOVER for a specific entity
-    void discover(Eui64 const& target, TimePoint now = TimePoint::clock::now());
+    void discover(Eui64 const& target, TimePoint now);
 
     /// Periodic tick for entity expiry checking
     void tick(TimePoint now);

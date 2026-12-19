@@ -127,10 +127,10 @@ class AvbEntityKit
     /// VLAN registration and the MAAP acquisition start at: a setup edge, read
     /// once here unless the caller holds it. A failure once the streams began
     /// to open leaves those opened, as their hooks were told, until stop().
-    [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now = sm::Clock::now()) -> Status;
+    [[nodiscard]] auto start(net::MessageReactor& reactor, TimePoint now) -> Status;
     /// Stop the control plane (fails with not_connected when not running),
     /// withdrawing its declarations at @p now.
-    [[nodiscard]] auto stop(TimePoint now = sm::Clock::now()) -> Status;
+    [[nodiscard]] auto stop(TimePoint now) -> Status;
 
     // --- Event handlers (drive the shared SM stack) ---------------------------
     /// The link is up: the control plane's Link Up, and MAAP's
