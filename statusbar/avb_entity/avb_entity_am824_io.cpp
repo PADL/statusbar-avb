@@ -160,7 +160,8 @@ AvbEntityAm824IO::~AvbEntityAm824IO()
     (void)statusbar::catch_or_status(
         [&]() -> statusbar::Status {
             if (host_.is_running()) {
-                (void)stop();  // running (the line above): not running is all stop() refuses
+                // Nobody tells a destructor the time: the latest the control plane was told serves.
+                (void)stop(host_.last_told());  // running (the line above): not running is all stop() refuses
             }
             return {};
         },
@@ -211,7 +212,7 @@ auto AvbEntityAm824IO::bring_up_control_plane(net::MessageReactor& reactor, Time
     // attach this entity's stream-specific callbacks.
     gate_.set_logger(host_.ctl_log());
     listener_.set_logger(host_.ctl_log());
-    if (auto status = host_.start_control_plane(reactor, config_.interface_name); !status) {
+    if (auto status = host_.start_control_plane(reactor, config_.interface_name, now); !status) {
         return status;
     }
     wire_stream_callbacks();

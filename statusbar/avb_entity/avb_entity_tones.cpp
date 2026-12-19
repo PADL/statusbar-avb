@@ -73,7 +73,8 @@ AvbEntityTones::~AvbEntityTones()
     (void)statusbar::catch_or_status(
         [&]() -> statusbar::Status {
             if (is_running()) {
-                (void)stop();  // running (the line above): not running is all stop() refuses
+                // Nobody tells a destructor the time: the latest the control plane was told serves.
+                (void)stop(kit_.host().last_told());  // running (the line above): not running is all stop() refuses
             }
             return {};
         },

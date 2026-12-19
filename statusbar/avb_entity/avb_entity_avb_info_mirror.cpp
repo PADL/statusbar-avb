@@ -57,7 +57,14 @@ AvbInfoMirror::AvbInfoMirror(Config config, SendMulticastFn send_multicast, Send
             }
         };
     controller_.set_callbacks(std::move(callbacks));
-    controller_.start();
+}
+
+void AvbInfoMirror::start_once(sm::TimePoint const now)
+{
+    if (!started_) {
+        started_ = true;
+        controller_.start(now);
+    }
 }
 
 void AvbInfoMirror::receive_frame(ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, int64_t const now_ns)
@@ -65,6 +72,7 @@ void AvbInfoMirror::receive_frame(ieee::Eui48 const& src_mac, std::span<uint8_t 
     if (payload.empty()) {
         return;
     }
+    start_once(sm::TimePoint{std::chrono::nanoseconds{now_ns}});
     switch (payload[0]) {
         case avtp::AvtpSubtype::adp: {
             if (payload.size() < AdpDu::LENGTH) {
@@ -91,7 +99,7 @@ void AvbInfoMirror::on_target_available()
 void AvbInfoMirror::tick(int64_t const now_ns)
 {
     auto const now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-    controller_.tick(now_ns);
+    tick_controller(now_ns, now);
     if (!target_seen_) {
         if (last_discover_ns_ == 0 || now_ns - last_discover_ns_ >= config_.discover_interval_ns) {
             controller_.discover(config_.target_entity_id, now);
@@ -114,6 +122,12 @@ void AvbInfoMirror::tick(int64_t const now_ns)
         }
     }
     poll_interfaces(now_ns, now);
+}
+
+void AvbInfoMirror::tick_controller(int64_t const now_ns, sm::TimePoint const now)
+{
+    start_once(now);
+    controller_.tick(now_ns);
 }
 
 void AvbInfoMirror::poll_interfaces(int64_t const now_ns, sm::TimePoint const now)

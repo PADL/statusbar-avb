@@ -2251,7 +2251,7 @@ auto AvbEntityKit::bring_up_control_plane(net::MessageReactor& reactor, TimePoin
     }
     log_to_control_plane();
     follow_configured_grandmaster();
-    if (auto status = host_.start_control_plane(reactor, config_.interface_name); !status) {
+    if (auto status = host_.start_control_plane(reactor, config_.interface_name, now); !status) {
         return status;
     }
     attach_control_plane(now);

@@ -511,7 +511,8 @@ void AtdeccNetHandler::tick_acmp(sm::TimePoint const now)
 
 void AtdeccNetHandler::tick(int64_t now_ns)
 {
-    tick_protocols(sm::TimePoint{std::chrono::nanoseconds{now_ns}});
+    last_tick_time_ = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
+    tick_protocols(last_tick_time_);
     ++tick_count_;
 
     // Periodic status (wall-clock gated; emitted only when a logger is set).

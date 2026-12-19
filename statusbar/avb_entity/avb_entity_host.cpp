@@ -108,7 +108,8 @@ void AvbEntityHost::wire_identify_control()
 // Lifecycle
 //
 
-auto AvbEntityHost::start_control_plane(net::MessageReactor& reactor, std::string_view const interface_name) -> Status
+auto AvbEntityHost::start_control_plane(net::MessageReactor& reactor, std::string_view const interface_name, TimePoint const now)
+    -> Status
 {
     if (running_) {
         return failure(std::make_error_code(std::errc::already_connected));
@@ -116,7 +117,7 @@ auto AvbEntityHost::start_control_plane(net::MessageReactor& reactor, std::strin
     run(0).interface_name = std::string{interface_name};
     install_net_handlers(reactor);
     wire_net_handlers(reactor);
-    join_reactor(reactor);
+    join_reactor(reactor, now);
     return success();
 }
 
@@ -159,9 +160,10 @@ void AvbEntityHost::wire_net_handlers(net::MessageReactor& reactor)
     attach_gptp_source(reactor);
 }
 
-void AvbEntityHost::join_reactor(net::MessageReactor& reactor)
+void AvbEntityHost::join_reactor(net::MessageReactor& reactor, TimePoint const now)
 {
     running_ = true;
+    started_at_ = now;
     reactor_ = &reactor;
     // The AVB_INTERFACE descriptor reports the NIC we are actually on from
     // the start; a mirrored device's descriptors refine it as they arrive.
@@ -179,6 +181,17 @@ auto AvbEntityHost::stop_control_plane(TimePoint const now) -> Status
     reactor_ = nullptr;
     running_ = false;
     return success();
+}
+
+auto AvbEntityHost::last_told() const noexcept -> TimePoint
+{
+    auto latest = started_at_;
+    for (uint16_t i = 0; i < run_count_; ++i) {
+        if (auto const& handlers = runs_.at(i).net_handlers; handlers != nullptr) {
+            latest = std::max(latest, handlers->atdecc_handler().last_tick_time());
+        }
+    }
+    return latest;
 }
 
 void AvbEntityHost::withdraw_from_the_network(TimePoint const now)

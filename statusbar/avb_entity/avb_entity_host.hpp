@@ -149,7 +149,14 @@ class AvbEntityHost
     /// them to @p reactor, wire the (generic) state-machine callbacks, and mark the
     /// host running. Call this first from the entity's start(), then attach stream
     /// behavior + the data plane. Idempotent guard: fails if already running.
-    [[nodiscard]] auto start_control_plane(net::MessageReactor& reactor, std::string_view interface_name) -> Status;
+    [[nodiscard]] auto start_control_plane(net::MessageReactor& reactor, std::string_view interface_name, TimePoint now) -> Status;
+
+    /// The same for a caller that was told no time: the start time is then the epoch. It stays
+    /// only until the proxies that call it tell theirs. New code tells the time.
+    [[nodiscard]] auto start_control_plane(net::MessageReactor& reactor, std::string_view const interface_name) -> Status
+    {
+        return start_control_plane(reactor, interface_name, TimePoint{});
+    }
 
     /// Run the control plane on one more AVB interface too, network interface
     /// @p interface_name, the next index: before start_control_plane(), which
@@ -171,6 +178,12 @@ class AvbEntityHost
     [[nodiscard]] auto stop_control_plane(TimePoint now) -> Status;
 
     [[nodiscard]] auto is_running() const noexcept -> bool { return running_; }
+
+    /// The latest time the control plane was told: start_control_plane()'s, then each tick of its
+    /// handlers. It serves one caller, a destructor that finds the entity still running: nobody
+    /// can tell a destructor the time and it reads no clock, so it stops the entity at this one.
+    /// An owner that has the time calls stop(now) itself.
+    [[nodiscard]] auto last_told() const noexcept -> TimePoint;
 
     /// Drive this entity's OWN identify control (front-panel button, GPIO,
     /// software trigger): applies the value as a controller's SET_CONTROL would
@@ -542,7 +555,7 @@ class AvbEntityHost
     /// callbacks wired to them (the ptp4l client with them); the host running on @p reactor.
     void install_net_handlers(net::MessageReactor& reactor);
     void wire_net_handlers(net::MessageReactor& reactor);
-    void join_reactor(net::MessageReactor& reactor);
+    void join_reactor(net::MessageReactor& reactor, TimePoint now);
     /// The IEEE 1722.1 and the Milan halves of enable_listener_binding_persistence().
     void enable_fast_connect_persistence();
     void enable_milan_binding_persistence();
@@ -642,6 +655,7 @@ class AvbEntityHost
     std::string listener_bindings_path_{};  ///< see enable_listener_binding_persistence
     statusbar::sg14::inplace_function<void(), 64> on_milan_bindings_changed_{};
     bool running_{false};
+    TimePoint started_at_{};  ///< the time start_control_plane() was told; see last_told()
 
     // Each of AVB interface @p i:
     /// Start the ADP advertiser, the failure logged.

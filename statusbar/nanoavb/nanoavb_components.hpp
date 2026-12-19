@@ -472,6 +472,8 @@ class AtdeccNetHandler : public net::Pollable
 
     /// Get the current tick count
     [[nodiscard]] auto tick_count() const noexcept -> int64_t { return tick_count_; }
+    /// The time of the latest tick, as tick() was told it; the epoch before the first.
+    [[nodiscard]] auto last_tick_time() const noexcept -> sm::TimePoint { return last_tick_time_; }
 
     /// Set reference to PTP wake counter for status display
     /// @param counter Pointer to the TelemetryCounter for PTP wake telemetry
@@ -551,6 +553,7 @@ class AtdeccNetHandler : public net::Pollable
     statusbar::itc::TelemetryCounter<int64_t>* ptp_wake_count_{nullptr};
     std::optional<logging::Logger> logger_{};
     int64_t tick_count_{0};
+    sm::TimePoint last_tick_time_{};
     int64_t last_status_ns_{0};
     std::array<uint8_t, 2048> payload_buf_{};
 };

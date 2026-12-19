@@ -89,6 +89,11 @@ class AvbInfoMirror
     /// Re-poll each interface whose poll interval has elapsed (once the
     /// descriptors are read).
     void poll_interfaces(int64_t now_ns, sm::TimePoint now);
+    /// Tick the controller, its machines started first if this is the first tick.
+    void tick_controller(int64_t now_ns, sm::TimePoint now);
+    /// Start the controller's machines at the first time the mirror is told: its constructor is
+    /// told none, and reads no clock.
+    void start_once(sm::TimePoint now);
     void on_target_available();
     void handle_response(uint16_t cmd, uint8_t status, std::span<uint8_t const> sent, std::span<uint8_t const> data);
     void handle_read_descriptor(std::span<uint8_t const> sent, uint8_t status, std::span<uint8_t const> data);
@@ -98,6 +103,7 @@ class AvbInfoMirror
     Config config_;
     nanoavb::NanoAvbAemController controller_;
     UpdateFn on_update_{};
+    bool started_{false};  ///< see start_once()
     bool target_seen_{false};
     bool registered_{false};
     bool reading_{false};           ///< a READ_DESCRIPTOR is in flight
