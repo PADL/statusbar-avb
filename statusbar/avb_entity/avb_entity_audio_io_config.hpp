@@ -82,6 +82,12 @@ struct AvbEntityAudioIOConfig
     {
         std::string name{};
         std::optional<ieee::Eui48> mac{};
+        /// Its streams' AF_XDP queue on its own NIC; none: net_xdp_queue.
+        std::optional<uint32_t> xdp_queue{};
+        /// Where the XDP program for its own NIC is pinned; none: its NIC's directory
+        /// (XdpProgram::pin_path_for(name)) when net_xdp_pin_path is set, else not pinned.
+        /// The start refuses two interfaces pinning in one directory.
+        std::optional<std::string> xdp_pin_path{};
     };
     /// The network interfaces of AVB_INTERFACE 1, 2, ... in order; empty for
     /// an entity on interface_name alone. Each runs its own gPTP, ADP, MVRP and

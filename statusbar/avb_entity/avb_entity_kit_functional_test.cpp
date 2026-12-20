@@ -8746,6 +8746,98 @@ void bring_up_interface(KitUnderTest& kit, uint16_t const avb_interface, int64_t
 
 }  // namespace
 
+namespace {
+
+/// A two-interface kit on the xdp backend, interface 0 on queue 2 pinning at @p pin_path_0, interface 1
+/// on network interface "nosuch-if1" (a name a pin directory can carry).
+auto xdp_two_interface_config(std::string const& pin_path_0) -> AvbEntityAudioIOConfig
+{
+    auto config = two_interface_config("milan13");
+    config.net_backend = "xdp";
+    config.net_xdp_queue = 2;
+    config.net_xdp_pin_path = pin_path_0;
+    config.further_interfaces.back().name = "nosuch-if1";
+    return config;
+}
+
+/// What interface 1's stream port asked for, as @p kit said when it did not open on "nosuch-if1"; empty for none.
+[[nodiscard]] auto interface_1_port_refusal(KitUnderTest& kit) -> std::string
+{
+    auto const lines = ctl_lines_of(kit);
+    if (!any_line_has(lines, "stream port 1: xdp on nosuch-if1 did not open")) {
+        return {};
+    }
+    auto const line = std::ranges::find_if(lines, [](std::string const& l) { return l.contains("stream port 1: asked for"); });
+    return line != lines.end() ? *line : std::string{};
+}
+
+}  // namespace
+
+// Milan v1.3 8.3.4: each AVB interface is a NIC of its own, and the port interface 1 opens asks for
+// its own AF_XDP queue and pin directory, not interface 0's.
+TEST(avb_entity_kit_two_interfaces, a_further_interface_opens_its_port_on_its_own_xdp_queue_and_pin)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+    auto config = xdp_two_interface_config("/no-such-bpffs/xdp-0");
+    config.further_interfaces.back().xdp_queue = 5;
+    config.further_interfaces.back().xdp_pin_path = "/no-such-bpffs/xdp-1";
+    KitUnderTest kit{config};
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    auto const line = interface_1_port_refusal(kit);
+    EXPECT_TRUE(line.contains("queue 5 pin '/no-such-bpffs/xdp-1'"));
+    EXPECT_FALSE(line.contains("xdp-0"));
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{2}}));
+}
+
+// Told no queue and no pin of its own, interface 1 opens on net_xdp_queue, pinned in its own NIC's
+// directory while interface 0 pins, and not pinned while interface 0 does not.
+TEST(avb_entity_kit_two_interfaces, a_further_interface_told_none_pins_in_its_own_nics_directory)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+#if defined(__linux__) && defined(HAVE_XDP)
+    std::string const own{"queue 2 pin '/sys/fs/bpf/statusbar/nosuch-if1'"};
+#else
+    std::string const own{"queue 2 pin ''"};  // no XDP in this build: nothing to pin
+#endif
+    KitUnderTest pinned{xdp_two_interface_config("/no-such-bpffs/xdp-0")};
+    EXPECT_TRUE(pinned.start(TimePoint{seconds{1}}));
+    EXPECT_TRUE(interface_1_port_refusal(pinned).contains(own));
+    EXPECT_TRUE(pinned.stop(TimePoint{seconds{2}}));
+
+    KitUnderTest unpinned{xdp_two_interface_config("")};
+    EXPECT_TRUE(unpinned.start(TimePoint{seconds{1}}));
+    EXPECT_TRUE(interface_1_port_refusal(unpinned).contains("queue 2 pin ''"));
+    EXPECT_TRUE(unpinned.stop(TimePoint{seconds{2}}));
+}
+
+// One pin directory is one NIC's program: an interface told interface 0's would replace interface 0's
+// program on its next open, so the start refuses it.
+TEST(avb_entity_kit_two_interfaces, two_interfaces_pinning_in_one_directory_refuse_the_start)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    auto config = xdp_two_interface_config("/no-such-bpffs/xdp-0");
+    config.further_interfaces.back().xdp_pin_path = "/no-such-bpffs/xdp-0";
+    KitUnderTest kit{config};
+    EXPECT_FALSE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(any_line_has(ctl_lines_of(kit), "AVB_INTERFACE 1 pins its XDP program where AVB_INTERFACE 0 does"));
+}
+
+// An interface the host added and the configuration does not name has no NIC of its own: its stream
+// port is not opened, rather than opened on interface 0's NIC and queue.
+TEST(avb_entity_kit_two_interfaces, an_interface_the_configuration_does_not_name_opens_no_stream_port)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+    KitUnderTest kit{make_config(2, "milan13")};
+    EXPECT_TRUE(kit->host().add_avb_interface("no-such-interface-1").has_value());
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    EXPECT_TRUE(any_line_has(ctl_lines_of(kit), "stream port 1: no network interface configured for it; not opened"));
+    EXPECT_FALSE(kit->stream_port(1).valid());
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{2}}));
+}
+
 // Every interface's SRP takes the profile's rules and timers, the adoption of its network's Domain
 // among them (Milan v1.3 4.2.7.2.1, 8.3.5).
 TEST(avb_entity_kit_two_interfaces, each_interfaces_srp_takes_the_profile)
