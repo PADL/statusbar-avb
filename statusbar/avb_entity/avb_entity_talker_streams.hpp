@@ -672,6 +672,19 @@ struct TalkerStreams
         uint16_t frames,
         StreamRawRenderFn const& render,
         uint64_t launch_time_ns = 0) -> bool;
+    /// One raw audio AVTPDU (transmit_audio_raw): its first sample index, its presentation time (no offset added),
+    /// its frames (AM824 data blocks), and when it is due (StreamPort::launch_time; 0 untimed).
+    struct RawAudioPdu
+    {
+        uint64_t first_index{0};
+        uint64_t pts_ns{0};
+        uint16_t frames{0};
+        uint64_t launch_time_ns{0};
+    };
+    /// transmit_aaf_raw() or transmit_am824_raw(), whichever the stream's format is, read under the guard that
+    /// reformat_stream() holds, so a SET_STREAM_FORMAT between AAF and AM824 meets no AVTPDU half sent as the
+    /// other kind. Media-timer thread; true if sent. Nothing is sent for a CRF slot, otherwise as those.
+    [[nodiscard]] auto transmit_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const& pdu, StreamRawRenderFn const& render) -> bool;
     /// Send one IEC 61883-6 AM824 packet of @p frames data blocks, the first at sample index @p first_index
     /// presented at @p pts_ns, its payload filled by @p render (see serialize_am824_raw), due at
     /// @p launch_time_ns. Media-timer thread; true if sent. As transmit_aaf_raw otherwise.
@@ -970,6 +983,12 @@ struct TalkerStreams
     [[nodiscard]] auto mr_requests_for_slot(TalkerStreamSlot const& slot) const noexcept -> uint32_t;
     /// The restart requests and media clock re-anchors @p slot's mr would follow now.
     [[nodiscard]] auto restarts_now(TalkerStreamSlot const& slot) const noexcept -> std::pair<uint32_t, uint64_t>;
+    /// transmit_aaf_raw()'s and transmit_am824_raw()'s send through @p slot's serializer @p ctx, the guard held.
+    [[nodiscard]] auto send_aaf_raw(
+        TalkerStreamSlot& slot, avtp::AafStreamOutputContext& ctx, RawAudioPdu const& pdu, StreamRawRenderFn const& render) -> bool;
+    [[nodiscard]] auto send_am824_raw(
+        TalkerStreamSlot& slot, avtp::Am824StreamOutputContext& ctx, RawAudioPdu const& pdu, StreamRawRenderFn const& render)
+        -> bool;
     /// copy_numbering()'s copy, both guards held.
     void copy_slot_numbering(TalkerStreamSlot& from, TalkerStreamSlot& to) const noexcept;
     /// drop_late(): whether the frames made now are dropped, and how many were. The media thread sets it.
