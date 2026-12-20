@@ -8248,6 +8248,78 @@ TEST(avb_entity_kit_two_interfaces, redundant_inputs_alone_say_redundancy)
 // Milan v1.3 8.3.4: each AVB interface is its own gPTP end station. The talker's tu on an interface
 // follows that interface's Announce handler: interface 0 losing its grandmaster marks interface 0's
 // streams and leaves interface 1's as they are.
+// IEEE 802.1Q-2022 35.2.2.8.6: portTcMaxLatency is a port's. Each AVB interface is a port, with its own
+// queue and its own link, so a stream output counts the frames and the speed of the interface it is on.
+TEST(avb_entity_kit_two_interfaces, a_stream_output_declares_the_latency_of_its_own_interfaces_port)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    KitUnderTest kit{two_interface_config("milan13"), std::nullopt, second_stream_on_interface_1};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto const port_on = [&kit](uint16_t const avb_interface, uint32_t const link_mbps) {
+        TalkerPortLatency port{.link_mbps = link_mbps};
+        for (auto const& spec : kit.talker_specs()) {
+            if (spec.avb_interface_index == avb_interface) {
+                port.class_interval_octets += stream_interval_octets(kit->make_talker_srp_info(spec).max_frame_size, 1);
+            }
+        }
+        return port_tc_max_latency_ns(port);
+    };
+    // Told no speed: each interface takes the slowest link, with its own streams alone in the queue.
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(0), port_on(0, SLOWEST_STREAM_LINK_MBPS));
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(1), port_on(1, SLOWEST_STREAM_LINK_MBPS));
+
+    kit->tell_link_speed(0, 1000);
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(0), port_on(0, 1000));
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(1), port_on(1, SLOWEST_STREAM_LINK_MBPS));  // interface 0's is not interface 1's
+    kit->tell_link_speed(1, 100);
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(1), port_on(1, 100));
+    EXPECT_TRUE(port_on(1, 100) > port_on(0, 1000));  // the slower leg declares more, not interface 0's value
+    kit->tell_link_speed(2500);                       // the form without an interface is interface 0's
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(), port_on(0, 2500));
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(1), port_on(1, 100));
+
+    for (auto const& spec : kit.talker_specs()) {
+        uint32_t const declared = kit->talker_accumulated_latency_ns(spec.avb_interface_index);
+        EXPECT_EQ(kit->make_talker_srp_info(spec).accumulated_latency, declared);
+        auto const info = stream_info_of(StreamOf{.kit = kit, .index = spec.index, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT});
+        EXPECT_EQ(info.msrp_accumulated_latency.get(), declared);  // Milan v1.3 5.4.2.10.2: the value it announces
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
+// IEEE 1722.1-2021 7.4.16.2: in the 84 octets the field "is the value that is being advertised by the Talker
+// itself", and a stream output on AVB interface 1 advertises interface 1's.
+TEST(avb_entity_kit_two_interfaces, an_output_that_answers_in_84_octets_reports_its_own_interfaces_latency)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    KitUnderTest kit{two_interface_config("classic"), std::nullopt, second_stream_on_interface_1};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    kit->host().components().aem_handler.set_profile(nanoavb::AemCommandHandler::Profile::milan13);
+    kit->tell_link_speed(0, 1000);
+    kit->tell_link_speed(1, 100);
+    EXPECT_NE(kit->talker_accumulated_latency_ns(0), kit->talker_accumulated_latency_ns(1));
+    for (auto const& spec : kit.talker_specs()) {
+        auto const info = stream_info_of(StreamOf{.kit = kit, .index = spec.index, .type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT});
+        EXPECT_EQ(info.msrp_accumulated_latency.get(), kit->talker_accumulated_latency_ns(spec.avb_interface_index));
+    }
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
+TEST(avb_entity_kit_two_interfaces, a_link_speed_for_an_interface_the_kit_does_not_run_is_told_to_none)
+{
+    KitUnderTest kit{make_config(2, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    kit->tell_link_speed(1000);
+    uint32_t const gigabit = kit->talker_accumulated_latency_ns();
+    kit->tell_link_speed(nanoavb::MAX_AVB_INTERFACES, 100);
+    kit->tell_link_speed(1000, 1);  // a speed given where the interface goes
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(), gigabit);
+    // No stream output is on such an interface: what is left is the shares that are not the queue's.
+    TalkerPortLatency const empty{};
+    EXPECT_EQ(kit->talker_accumulated_latency_ns(nanoavb::MAX_AVB_INTERFACES), port_tc_max_latency_ns(empty));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
 TEST(avb_entity_kit_two_interfaces, each_interfaces_streams_carry_tu_by_its_own_grandmaster)
 {
     SKIP_WITHOUT_SECOND_AVB_INTERFACE();

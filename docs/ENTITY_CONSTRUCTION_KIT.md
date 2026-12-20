@@ -367,31 +367,39 @@ real-time clock, so a station draws another sequence of ranges on every
 boot). A kit told none seeds the draw from the MAC address alone and a
 status line says so.
 
-The speed of the link is told too: `tell_link_speed_of(entity)`, in the
-same header, reads the interface's speed and calls the entity's
-`tell_link_speed(mbps)`, and the loop calls it before each Link Up it
-tells the entity. The kit uses the speed for the AccumulatedLatency its
-stream outputs declare.
+The speed of each AVB interface's link is told too:
+`tell_link_speed_of(entity, i)`, in the same header, reads the speed of
+interface `i`'s network interface and calls the entity's
+`tell_link_speed(i, mbps)`, and the loop calls it before each Link Up of
+that interface it tells the entity. An entity with only
+`tell_link_speed(mbps)` is told interface 0's speed. The kit uses each
+speed for the AccumulatedLatency the stream outputs on that interface
+declare.
 
 ### The AccumulatedLatency a stream output declares
 
 IEEE 802.1Q-2022 35.2.2.8.6 has a talker start the AccumulatedLatency of
 its Talker attribute at its port's portTcMaxLatency, and each bridge add
-its own. The kit declares that sum for every stream output
-(`talker_accumulated_latency_ns()`, arithmetic in
-`avb_entity_talker_latency.hpp`):
+its own. The kit declares that sum for every stream output, worked for
+the AVB interface the stream is on
+(`talker_accumulated_latency_ns(avb_interface)`, arithmetic in
+`avb_entity_talker_latency.hpp`). Each AVB interface is a port of its
+own, so the two legs of a redundant pair each count their own port's
+frames and link speed:
 
 | Share of 35.2.2.8.6 | What the kit takes |
 |---|---|
-| a) the queue of the class | one interval's frames of all the entity's stream outputs: each TSpec frame size plus 42 octets of preamble, header, tag, check sequence and gap, at the link's speed |
+| a) the queue of the class | one interval's frames of all the stream outputs on the interface: each TSpec frame size plus 42 octets of preamble, header, tag, check sequence and gap, at the link's speed |
 | b) one frame of lower priority | 1542 octets (a tagged 1522-octet frame, preamble and gap) at the link's speed: 12,336 ns at 1 Gbit/s, 123,360 ns at 100 Mbit/s |
 | c) inside the device | `talker_internal_latency_ns`, 125,000 ns by default (one Class A interval): a bound taken, not one measured. An entity that knows its send path sets its own |
 | d) the link | 800 ns, the propagation delay past which a copper link is not asCapable (Milan v1.3 4.2.6.1.1) |
 | e) waiting for the medium | none: the link is full duplex |
 
-A kit told no link speed takes 100 Mbit/s, the slowest link a stream runs
-on, so that it never declares too little. An entity that does not forward
-`tell_link_speed()` therefore declares the 100 Mbit/s value on any link.
+An interface told no link speed takes 100 Mbit/s, the slowest link a
+stream runs on, so that it never declares too little. An entity that does
+not forward `tell_link_speed()` therefore declares the 100 Mbit/s value
+on any link, and one that forwards only `tell_link_speed(mbps)` declares
+it on every interface but 0.
 
 GET_STREAM_INFO of a stream output reports the same value as
 msrp_accumulated_latency wherever the response goes out in IEEE

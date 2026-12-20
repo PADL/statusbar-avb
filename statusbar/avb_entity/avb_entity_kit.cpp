@@ -1882,7 +1882,9 @@ auto AvbEntityKit::output_stream_info(uint16_t const index, atdecc::aem::AemStre
     // Talker attribute declares (7.4.16.2; Milan v1.3 5.4.2.10.2: "the value the talker announces").
     auto const milan = milan_source_stream_info(index);
     uint64_t const latency = talker_latency_field(
-        host_.components().aem_handler.stream_info_length(), talker_accumulated_latency_ns(), presentation_offset_ns(index));
+        host_.components().aem_handler.stream_info_length(),
+        talker_accumulated_latency_ns(host_.components().talker_stream_interface(index)),
+        presentation_offset_ns(index));
     bool const filled = fill_talker_stream_info(host_, index, latency, talker_->stream_stopped(index), milan, out);
     // No address of its own: withheld as IEEE 1722.1-2021 7.4.16.2 or Milan v1.3 Table 5.9 has it.
     if (filled && !talker_addresses_valid(index)) {
@@ -3261,7 +3263,7 @@ auto AvbEntityKit::make_talker_srp_info(StreamSpec const& spec) const -> nanoavb
     fill_talker_srp_identity(spec.index, info);
     info.max_interval_frames = TALKER_MAX_INTERVAL_FRAMES;
     info.max_frame_size = talker_max_frame_size(spec);
-    info.accumulated_latency = talker_accumulated_latency_ns();
+    info.accumulated_latency = talker_accumulated_latency_ns(spec.avb_interface_index);
     return info;
 }
 
@@ -3273,13 +3275,18 @@ auto AvbEntityKit::talker_max_frame_size(StreamSpec const& spec) const noexcept 
     return milan_profile() ? milan_srp_max_frame_size(spec.format) : srp_max_frame_size(spec.format);
 }
 
-auto AvbEntityKit::talker_accumulated_latency_ns() const noexcept -> uint32_t
+auto AvbEntityKit::talker_accumulated_latency_ns(uint16_t const avb_interface) const noexcept -> uint32_t
 {
-    // IEEE 802.1Q-2022 35.2.2.8.6: every stream output is of the one class, on the one port, so
-    // each has all the others' frames ahead of its own in the queue.
-    TalkerPortLatency port{.link_mbps = link_mbps_told_.value_or(0U), .internal_ns = config_.talker_internal_latency_ns};
+    // IEEE 802.1Q-2022 35.2.2.8.6: the stream outputs on one AVB interface are of the one class, on the one
+    // port, so each has the others' frames ahead of its own in the queue. Another interface's are in
+    // another port's queue, on a link of its own speed.
+    bool const run = avb_interface < link_mbps_told_.size();
+    TalkerPortLatency port{
+        .link_mbps = run ? link_mbps_told_[avb_interface].value_or(0U) : 0U, .internal_ns = config_.talker_internal_latency_ns};
     for (auto const& spec : talker_specs_) {
-        port.class_interval_octets += stream_interval_octets(talker_max_frame_size(spec), TALKER_MAX_INTERVAL_FRAMES);
+        if (spec.avb_interface_index == avb_interface) {
+            port.class_interval_octets += stream_interval_octets(talker_max_frame_size(spec), TALKER_MAX_INTERVAL_FRAMES);
+        }
     }
     return port_tc_max_latency_ns(port);
 }

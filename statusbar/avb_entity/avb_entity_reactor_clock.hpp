@@ -20,12 +20,14 @@
 /// The speed of the link is read by the loop as well, before each Link Up it
 /// tells the entity (tell_link_speed_of).
 
+#include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
 #include "statusbar/net/net_ethernet_port.hpp"
 #include "statusbar/net/net_interface_info.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 
 #include <cstdint>
+#include <string_view>
 
 namespace statusbar::avb_entity {
 
@@ -52,21 +54,39 @@ template <typename Entity>
     };
 }
 
-/// The speed of the link @p entity's streams go out on (entity.config().interface_name), read
-/// now and told to an entity that asks for it (tell_link_speed(mbps)). Nothing is told while
-/// the interface has no speed to give, as with its link down. The loop calls this before each
-/// Link Up it tells the entity, so the entity knows the speed when it declares its streams.
-/// The interface facts are Linux's: elsewhere nothing is read and nothing told.
+/// The speed of network interface @p interface_name, read now and told to @p entity as that of
+/// its AVB interface @p i (entity_tell_link_speed). Nothing is told while the interface has no
+/// speed to give, as with its link down. The interface facts are Linux's: elsewhere nothing is
+/// read and nothing told.
+template <typename Entity>
+void tell_link_speed_read(
+    [[maybe_unused]] Entity& entity, [[maybe_unused]] uint16_t const i, [[maybe_unused]] std::string_view const interface_name)
+{
+#if defined(__linux__)
+    if (auto const mbps = net::link_speed_mbps(interface_name); mbps.has_value()) {
+        entity_tell_link_speed(entity, i, *mbps);
+    }
+#endif
+}
+
+/// The speed of the link the streams of AVB interface @p i of @p entity go out on
+/// (entity_interface_name(entity, i)), read now and told to an entity that asks for it. The loop
+/// calls this before each Link Up of the interface it tells the entity, so the entity knows the
+/// speed when it declares the streams on it.
+template <typename Entity>
+void tell_link_speed_of(Entity& entity, uint16_t const i)
+{
+    tell_link_speed_read(entity, i, entity_interface_name(entity, i));
+}
+
+/// The same of AVB interface 0 (entity.config().interface_name), for an entity with
+/// tell_link_speed(mbps); nothing for one without.
 template <typename Entity>
 void tell_link_speed_of([[maybe_unused]] Entity& entity)
 {
-#if defined(__linux__)
     if constexpr (requires { entity.tell_link_speed(uint32_t{}); }) {
-        if (auto const mbps = net::link_speed_mbps(entity.config().interface_name); mbps.has_value()) {
-            entity.tell_link_speed(*mbps);
-        }
+        tell_link_speed_read(entity, 0, entity.config().interface_name);
     }
-#endif
 }
 
 }  // namespace statusbar::avb_entity

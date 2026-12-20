@@ -186,11 +186,19 @@ class AvbEntityKit
     /// the MAAP seed (IEEE 1722-2025 B.3.6.1) and never a timing reference. A kit told none seeds the address draw
     /// from the MAC address alone, the same on every boot. Reactor thread only.
     void tell_realtime(int64_t const realtime_ns) noexcept { realtime_told_ns_ = realtime_ns; }
-    /// The speed of the link the streams go out on, in Mbit/s, as the loop read it: told before each Link Up it
-    /// tells (tell_link_speed_of). It scales the AccumulatedLatency the stream outputs declare
-    /// (talker_accumulated_latency_ns). A kit told none takes the slowest link a stream runs on, 100 Mbit/s, so
-    /// that it never declares too little. Reactor thread only.
-    void tell_link_speed(uint32_t const mbps) noexcept { link_mbps_told_ = mbps; }
+    /// The speed of the link the streams of AVB interface @p avb_interface go out on, in Mbit/s, as the loop read
+    /// it: told before each Link Up of that interface it tells (tell_link_speed_of). It scales the
+    /// AccumulatedLatency that interface's stream outputs declare (talker_accumulated_latency_ns). An interface
+    /// told none takes the slowest link a stream runs on, 100 Mbit/s, so that it never declares too little. An
+    /// interface the kit does not run is told nothing. Reactor thread only.
+    void tell_link_speed(uint16_t const avb_interface, uint32_t const mbps) noexcept
+    {
+        if (avb_interface < link_mbps_told_.size()) {
+            link_mbps_told_[avb_interface] = mbps;
+        }
+    }
+    /// As above, of AVB interface 0.
+    void tell_link_speed(uint32_t const mbps) noexcept { tell_link_speed(0, mbps); }
     /// The gate's clock at reactor-clock @p now_ns: the pair last told, carried
     /// forward by the reactor clock. The two clocks' rates differ by parts per
     /// million and a cycle lasts milliseconds, so within the cycle it is the
@@ -548,10 +556,13 @@ class AvbEntityKit
     /// identity from ACMP's picture of the stream, VLAN and priority from the
     /// SR class domain in force (configured, or adopted from the wire).
     [[nodiscard]] auto make_talker_srp_info(StreamSpec const& spec) const -> nanoavb::TalkerStreamSrpInfo;
-    /// The AccumulatedLatency every stream output declares in its Talker attribute: the port's
-    /// portTcMaxLatency for the streams' class (IEEE 802.1Q-2022 35.2.2.8.6, avb_entity_talker_latency.hpp),
-    /// from the link speed told, the frames of all the stream outputs and the configured internal share.
-    [[nodiscard]] auto talker_accumulated_latency_ns() const noexcept -> uint32_t;
+    /// The AccumulatedLatency each stream output on AVB interface @p avb_interface declares in its Talker
+    /// attribute: that port's portTcMaxLatency for the streams' class (IEEE 802.1Q-2022 35.2.2.8.6,
+    /// avb_entity_talker_latency.hpp), from the link speed told of the interface, the frames of the stream
+    /// outputs on it and the configured internal share.
+    [[nodiscard]] auto talker_accumulated_latency_ns(uint16_t avb_interface) const noexcept -> uint32_t;
+    /// As above, of AVB interface 0.
+    [[nodiscard]] auto talker_accumulated_latency_ns() const noexcept -> uint32_t { return talker_accumulated_latency_ns(0); }
     /// Whether the entity answers to Milan v1.3 where it and IEEE 1722.1-2021
     /// differ: the configured atdecc_profile when there is one, else the
     /// model's (a Milan model does, any other does not).
@@ -1402,8 +1413,8 @@ class AvbEntityKit
     std::optional<uint32_t> crf_media_clock_events_seen_{};
     /// The local real-time clock last told (tell_realtime); unset when told none.
     std::optional<int64_t> realtime_told_ns_{};
-    /// The link's speed last told (tell_link_speed), in Mbit/s; unset when told none.
-    std::optional<uint32_t> link_mbps_told_{};
+    /// Each AVB interface's link speed last told (tell_link_speed), in Mbit/s; unset when told none.
+    std::array<std::optional<uint32_t>, nanoavb::MAX_AVB_INTERFACES> link_mbps_told_{};
     /// The TSpec frame size stream output @p spec is declared with.
     [[nodiscard]] auto talker_max_frame_size(StreamSpec const& spec) const noexcept -> uint16_t;
 

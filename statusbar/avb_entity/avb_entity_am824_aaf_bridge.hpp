@@ -153,6 +153,7 @@ class AvbEntityAm824AafBridge
     }
     void tell_realtime(int64_t const realtime_ns) noexcept { kit_.tell_realtime(realtime_ns); }
     void tell_link_speed(uint32_t const mbps) noexcept { kit_.tell_link_speed(mbps); }
+    void tell_link_speed(uint16_t const avb_interface, uint32_t const mbps) noexcept { kit_.tell_link_speed(avb_interface, mbps); }
     [[nodiscard]] auto is_ready() const noexcept -> bool { return kit_.host().is_ready(); }
     /// The entity's state: that of the AVB interface that has come furthest (AvbEntityHost::entity_state_string).
     [[nodiscard]] auto state_string() const -> std::string_view { return kit_.host().entity_state_string(); }

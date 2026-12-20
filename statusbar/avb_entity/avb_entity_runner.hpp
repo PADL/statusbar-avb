@@ -881,8 +881,8 @@ class EntityMainLoop
     void bring_link_up()
     {
         auto const startup_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
-        tell_link_speed_of(entity);
         for (uint16_t i = 0; i < avb_interfaces_of(entity); ++i) {
+            tell_link_speed_of(entity, i);
             entity_link_up(entity, i, startup_time);
             reactor.add(make_link_monitor(i));
         }
@@ -898,9 +898,7 @@ class EntityMainLoop
                 entity_link_down(entity, i, tp);
                 return;
             }
-            if (i == 0) {
-                tell_link_speed_of(entity);
-            }
+            tell_link_speed_of(entity, i);
             entity_link_up(entity, i, tp);
         });
     }

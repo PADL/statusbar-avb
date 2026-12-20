@@ -174,6 +174,39 @@ TEST(interface_watch, the_link_adapters_take_the_entitys_own_forms)
     EXPECT_TRUE(plain.seen == (std::vector<int>{1, 2}));
 }
 
+TEST(interface_watch, the_link_speed_is_told_in_the_entitys_own_form)
+{
+    using statusbar::avb_entity::entity_tell_link_speed;
+    struct Told
+    {
+        uint16_t avb_interface{0};
+        uint32_t mbps{0};
+        auto operator==(Told const&) const -> bool = default;
+    };
+    struct Indexed
+    {
+        std::vector<Told> told{};
+        void tell_link_speed(uint16_t const i, uint32_t const mbps) { told.push_back({.avb_interface = i, .mbps = mbps}); }
+        void tell_link_speed(uint32_t const mbps) { told.push_back({.avb_interface = 99, .mbps = mbps}); }
+    } indexed{};
+    entity_tell_link_speed(indexed, 0, 1000);
+    entity_tell_link_speed(indexed, 1, 100);
+    EXPECT_TRUE(indexed.told == (std::vector<Told>{{.avb_interface = 0, .mbps = 1000}, {.avb_interface = 1, .mbps = 100}}));
+    // An entity that takes one speed is told interface 0's, and never another interface's as its own.
+    struct Plain
+    {
+        std::vector<uint32_t> told{};
+        void tell_link_speed(uint32_t const mbps) { told.push_back(mbps); }
+    } plain{};
+    entity_tell_link_speed(plain, 1, 100);
+    entity_tell_link_speed(plain, 0, 1000);
+    EXPECT_TRUE(plain.told == (std::vector<uint32_t>{1000}));
+    struct Deaf
+    {
+    } deaf{};
+    entity_tell_link_speed(deaf, 0, 1000);  // compiles, and tells nothing
+}
+
 // The time offset reaches an entity that takes one, and is nothing to one that does not.
 TEST(interface_watch, the_time_offset_reaches_an_entity_that_takes_one)
 {

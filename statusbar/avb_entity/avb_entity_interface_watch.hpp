@@ -58,6 +58,22 @@ void entity_link_down(Entity& entity, uint16_t const i, sm::TimePoint const time
     }
 }
 
+/// The speed @p mbps of AVB interface @p i's link, told to an @p entity that asks for it: its
+/// tell_link_speed(i, mbps), or for interface 0 of one with no indexed form its tell_link_speed(mbps).
+/// Nothing to an entity with neither.
+template <typename Entity>
+void entity_tell_link_speed(
+    [[maybe_unused]] Entity& entity, [[maybe_unused]] uint16_t const i, [[maybe_unused]] uint32_t const mbps)
+{
+    if constexpr (requires { entity.tell_link_speed(uint16_t{}, uint32_t{}); }) {
+        entity.tell_link_speed(i, mbps);
+    } else if constexpr (requires { entity.tell_link_speed(uint32_t{}); }) {
+        if (i == 0) {
+            entity.tell_link_speed(mbps);
+        }
+    }
+}
+
 template <typename Entity>
 void entity_gptp_announce(Entity& entity, uint16_t const i, sm::TimePoint const time, bool const has_grandmaster)
 {
