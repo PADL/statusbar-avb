@@ -24,8 +24,8 @@
 ///     MyEntity(nanoavb::EntityModel model, Config cfg)
 ///         : host_{std::move(model), make_adp(cfg), /*talkers*/3, /*listeners_per*/4, /*listeners*/2} {}
 ///
-///     auto start(net::MessageReactor& r) -> Status {
-///         if (auto s = host_.start_control_plane(r, cfg_.interface_name); !s) return s;
+///     auto start(net::MessageReactor& r, TimePoint now) -> Status {
+///         if (auto s = host_.start_control_plane(r, cfg_.interface_name, now); !s) return s;
 ///         // attach your stream behavior via the hybrid API:
 ///         host_.set_advertise_streams([this](TimePoint t) { advertise_my_streams(t); });
 ///         host_.set_withdraw_streams([this](TimePoint t) { withdraw_my_streams(t); });
@@ -67,6 +67,7 @@
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/status/status.hpp"
+#include "statusbar/status/statusbar_deprecated.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -151,12 +152,15 @@ class AvbEntityHost
     /// behavior + the data plane. Idempotent guard: fails if already running.
     [[nodiscard]] auto start_control_plane(net::MessageReactor& reactor, std::string_view interface_name, TimePoint now) -> Status;
 
-    /// The same for a caller that was told no time: the start time is then the epoch. It stays
-    /// only until the proxies that call it tell theirs. New code tells the time.
+#if STATUSBAR_HAS_DEPRECATED_API()
+    /// The same for a caller that was told no time: the start time is then the epoch, however
+    /// late the times of the calls that follow are.
+    STATUSBAR_DEPRECATED("use start_control_plane(reactor, interface_name, now)")
     [[nodiscard]] auto start_control_plane(net::MessageReactor& reactor, std::string_view const interface_name) -> Status
     {
         return start_control_plane(reactor, interface_name, TimePoint{});
     }
+#endif
 
     /// Run the control plane on one more AVB interface too, network interface
     /// @p interface_name, the next index: before start_control_plane(), which

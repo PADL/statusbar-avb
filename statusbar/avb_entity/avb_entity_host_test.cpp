@@ -542,4 +542,20 @@ TEST(avb_entity_host_gptp, a_restarted_control_plane_follows_its_told_stack_agai
     }
 }
 
+#if STATUSBAR_HAS_DEPRECATED_API()
+// The start that is told no time starts the control plane at the epoch.
+TEST(avb_entity_host_start, a_start_told_no_time_is_at_the_epoch)
+{
+    auto const blob = make_interface_blob();
+    auto host = make_host_from_blob(blob);
+    statusbar::itc::StopToken stop{};
+    statusbar::net::MessageReactor reactor{stop, statusbar::net::monotonic_ns, 0};
+    STATUSBAR_ALLOW_DEPRECATED_BEGIN
+    EXPECT_TRUE(host->start_control_plane(reactor, "host-no-time0").has_value());
+    STATUSBAR_ALLOW_DEPRECATED_END
+    EXPECT_TRUE(host->last_told() == statusbar::sm::TimePoint{});
+    EXPECT_TRUE(host->stop_control_plane(statusbar::sm::TimePoint{}).has_value());
+}
+#endif
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_host_test)

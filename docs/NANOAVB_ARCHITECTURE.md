@@ -196,8 +196,8 @@ where the state machines meet the components. It owns:
 - four state machines: supervisor, gPTP, MVRP and MSRP talker;
 - two log channels, `ctl` (reactor thread) and `media` (media thread).
 
-`start_control_plane(reactor, interface_name)` makes the net handlers, calls
-`setup_nanoavb_callbacks()`, wires every state machine callback
+`start_control_plane(reactor, interface_name, now)` makes the net handlers,
+calls `setup_nanoavb_callbacks()`, wires every state machine callback
 (`wire_supervisor_callbacks()`, `wire_grandmaster_callbacks()`,
 `wire_gptp_callbacks()`, `wire_mvrp_callbacks()`, `wire_srp_callbacks()`)
 and joins the reactor. `stop_control_plane(now)` withdraws the MSRP
