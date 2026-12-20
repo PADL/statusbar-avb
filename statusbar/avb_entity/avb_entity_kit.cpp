@@ -1004,9 +1004,8 @@ auto AvbEntityKit::talker_hold_words(uint16_t const index, nanoavb::StreamId con
     }
     // A hold ends with the value declared, or, where the handler waits for a
     // listener, with nobody wanting the stream any more: then nothing went out.
-    bool const declared = stream != nullptr && stream->state == nanoavb::TalkerReservationState::Advertising;
-    return declared ? logging::lit("no longer held back: declared")
-                    : logging::lit("no longer held back: no listener wants the stream now");
+    return talker_msrp(index).talker_declared(stream_id) ? logging::lit("no longer held back: declared")
+                                                         : logging::lit("no longer held back: no listener wants the stream now");
 }
 
 void AvbEntityKit::save_talker_advertises(int64_t const now_ns)
@@ -1509,13 +1508,8 @@ auto AvbEntityKit::output_streaming(uint16_t const idx, RawTimePoint const now) 
 
 auto AvbEntityKit::talker_declared(uint16_t const idx) const noexcept -> bool
 {
-    auto const stream = host_.components().talker_stream(idx);
-    if (!stream.has_value()) {
-        return false;
-    }
-    auto const* const declared = host_.components().msrp_handler.get_talker_stream(srp_stream_id(stream->stream_id));
-    using State = nanoavb::TalkerReservationState;
-    return declared != nullptr && declared->state != State::Idle && declared->state != State::Waiting;
+    auto const* const spec = std::ranges::find(talker_specs_, idx, &StreamSpec::index);
+    return spec != talker_specs_.end() && talker_msrp(idx).talker_declared(make_talker_srp_info(*spec).stream_id);
 }
 
 auto AvbEntityKit::reshape_stream(bool const output, StreamSpec const& spec) -> Status
@@ -2919,9 +2913,9 @@ auto AvbEntityKit::talker_index_of(nanoavb::StreamId const& stream_id) const noe
 
 void AvbEntityKit::notify_talker_probe(uint16_t const idx, TimePoint const now)
 {
-    // Milan v1.3 4.3.3.1: a PROBE_TX_COMMAND for one of the stream outputs. The SRP handler
-    // declares the stream's Talker attribute for the next 15 seconds; a handler that does not
-    // wait for a listener ignores it.
+    // Milan v1.3 4.3.3.1: a PROBE_TX_COMMAND for one of the stream outputs. The MSRP of the
+    // stream's own interface declares its Talker attribute for the next 15 seconds; one that
+    // does not wait for a listener ignores it.
     auto const stream = is_talker_index(idx) ? host_.components().talker_stream(idx) : std::nullopt;
     if (!stream.has_value()) {
         return;
