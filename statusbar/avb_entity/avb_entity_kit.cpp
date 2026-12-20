@@ -3964,9 +3964,15 @@ auto AvbEntityKit::interface_stream_port_config(uint16_t const avb_interface, st
         .xdp_bind_mode = config_.net_xdp_bind_mode,
         .xdp_attach_mode = config_.net_xdp_attach_mode,
         .xdp_pin_path = pin_path,
-        .tx_launch_time = config_.stream_launch_time,
+        .tx_launch_time = launch_time_asked(avb_interface),
         .late_at_kick = config_.stream_late_at_kick,
     };
+}
+
+auto AvbEntityKit::launch_time_asked(uint16_t const avb_interface) const noexcept -> bool
+{
+    auto const* const further = further_interface(avb_interface);
+    return further != nullptr ? further->stream_launch_time.value_or(config_.stream_launch_time) : config_.stream_launch_time;
 }
 
 auto AvbEntityKit::start_control(net::MessageReactor& reactor, TimePoint const now) -> Status
@@ -4230,8 +4236,16 @@ void AvbEntityKit::open_interface_stream_port(uint16_t const avb_interface)
             logging::embed<16>(config.interface_name),
             logging::embed<38>(status.error().message()));
         host_.ctl_log().error(
-            "stream port {}: asked for queue {} pin '{}'", avb_interface, config.xdp_queue, logging::embed<48>(pin_path));
+            "stream port {}: asked for queue {} pin '{}'{}",
+            avb_interface,
+            config.xdp_queue,
+            logging::embed<48>(pin_path),
+            config.tx_launch_time ? logging::lit(", launch times") : logging::lit(""));
         return;
+    }
+    if (auto const refused = stream_port(avb_interface).launch_time_error()) {
+        host_.ctl_log().warning(
+            "stream port {}: no launch time ({}); frames untimed", avb_interface, logging::embed<40>(refused.message()));
     }
     host_.ctl_log().status("stream port {}: {}", avb_interface, logging::embed<48>(stream_port(avb_interface).describe()));
 }
