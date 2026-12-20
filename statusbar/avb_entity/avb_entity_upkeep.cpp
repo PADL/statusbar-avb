@@ -27,12 +27,19 @@ auto has_grandmaster(AvbEntityKit const& kit) -> bool
     return handlers != nullptr && handlers->gptp_handler().has_grandmaster();
 }
 
+/// The state the upkeep logs: interface 0's under EntityStateRule::furthest, the default; the entity's under every_ready.
+[[nodiscard]] auto logged_state(AvbEntityHost const& host) -> std::string_view
+{
+    return host.entity_state_rule() == EntityStateRule::every_ready ? host.entity_state_string() : host.state_string();
+}
+
 }  // namespace
 
 EntityUpkeep::EntityUpkeep(AvbEntityKit& kit, logging::LogSink& sink)
     : kit_{kit}
     , sink_{sink}
     , last_state_{kit.host().state_string()}
+    , last_logged_state_{logged_state(kit.host())}
 {
     (void)collector_.add(kit.host().ctl_log_channel());
     (void)collector_.add(kit.host().media_log_channel());
@@ -104,12 +111,15 @@ void EntityUpkeep::tick(int64_t const now_ns)
 
 void EntityUpkeep::notify_state(sm::TimePoint const now)
 {
-    state_since_ = state_since_.value_or(now);  // the first tick starts the first stay
-    if (auto const state = kit_.host().state_string(); state != last_state_) {
-        kit_.host().ctl_log().status("entity: {} -> {}", logging::static_str(last_state_), logging::static_str(state));
+    state_since_ = state_since_.value_or(now);                                  // the first tick starts the first stay
+    if (auto const state = kit_.host().state_string(); state != last_state_) {  // interface 0's: the Init watchdog's
         last_state_ = state;
         state_since_ = now;
         lock_timeout_reported_ = false;
+    }
+    if (auto const logged = logged_state(kit_.host()); logged != last_logged_state_) {
+        kit_.host().ctl_log().status("entity: {} -> {}", logging::static_str(last_logged_state_), logging::static_str(logged));
+        last_logged_state_ = logged;
     }
 }
 
