@@ -8385,6 +8385,48 @@ TEST(avb_entity_kit_two_interfaces, the_entity_is_ready_while_any_interface_is)
     EXPECT_TRUE(single.stop(TimePoint{seconds{4}}));
 }
 
+// With EntityStateRule::every_ready an entity on two networks that loses one reads Partial while the other
+// carries its streams, Ready only while both are, and Down when neither is up. One interface reads as before.
+TEST(avb_entity_kit_two_interfaces, every_ready_reads_partial_while_one_interface_is_down)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+    KitUnderTest kit{make_config(2, "milan13")};
+    auto& host = kit->host();
+    host.set_entity_state_rule(EntityStateRule::every_ready);
+    EXPECT_TRUE(host.add_avb_interface("no-such-interface-1").has_value());
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    auto const states = [&host] {
+        return std::array<std::string, 3>{
+            std::string{host.entity_state_string()}, std::string{host.state_string(0)}, std::string{host.state_string(1)}};
+    };
+    using States = std::array<std::string, 3>;
+    host.on_link_up(0, TimePoint{seconds{2}});
+    host.on_link_up(1, TimePoint{seconds{2}});
+    host.on_gptp_announce(1, TimePoint{seconds{3}}, true);
+    EXPECT_TRUE((states() == States{"Partial", "Init", "Ready"}));  // interface 0 still waits for gPTP
+    host.on_gptp_announce(0, TimePoint{seconds{3}}, true);
+    EXPECT_TRUE((states() == States{"Ready", "Ready", "Ready"}));
+
+    host.on_link_down(0, TimePoint{seconds{4}});  // interface 0's network fails; interface 1 streams on
+    EXPECT_TRUE((states() == States{"Partial", "Down", "Ready"}));
+    host.on_link_down(1, TimePoint{seconds{5}});
+    EXPECT_TRUE((states() == States{"Down", "Down", "Down"}));
+    host.on_link_up(0, TimePoint{seconds{6}});
+    EXPECT_TRUE((states() == States{"Init", "Init", "Down"}));  // none up: the furthest
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{7}}));
+
+    KitUnderTest single{make_config(2, "milan13")};
+    single->host().set_entity_state_rule(EntityStateRule::every_ready);
+    EXPECT_TRUE(single.start(TimePoint{seconds{1}}));
+    single->host().on_link_up(0, TimePoint{seconds{2}});
+    single->host().on_gptp_announce(0, TimePoint{seconds{3}}, true);
+    EXPECT_TRUE(single->host().entity_state_string() == "Ready");
+    single->host().on_link_down(0, TimePoint{seconds{4}});
+    EXPECT_TRUE(single->host().entity_state_string() == "Down");
+    EXPECT_TRUE(single.stop(TimePoint{seconds{5}}));
+}
+
 // The gPTP lock timeout and the ADP hold are of their interface.
 TEST(avb_entity_kit_two_interfaces, the_lock_timeout_and_the_adp_hold_are_of_their_interface)
 {
