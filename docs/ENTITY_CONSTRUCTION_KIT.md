@@ -1588,7 +1588,13 @@ The entity's state (`AvbEntityHost::entity_state_string()`, and
 `state_string()` of the entities that run on two interfaces) is that of
 the interface that has come furthest: Ready before Degraded before Init
 before Down. An entity that loses one network is Ready while the other
-is. `state_string(i)` is each interface's.
+is. A host told `EntityStateRule::every_ready`
+(`set_entity_state_rule()`) reads Partial then instead: Ready only while
+every interface is, Partial while some but not all are Ready, and the
+furthest state while none is. Partial is not a supervisor state: it
+says nothing of a grandmaster lost and streams held over (Degraded),
+and it also covers start-up, while one interface is Ready before the
+other. `state_string(i)` is each interface's.
 
 ## Constraints to preserve
 
