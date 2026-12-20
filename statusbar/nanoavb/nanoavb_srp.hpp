@@ -855,6 +855,15 @@ class MsrpHandler
         return participant_.hold_talker_value_after_restart(fv, now);
     }
 
+    /// Whether this port declares @p stream_id's Talker Advertise now. A stream that waits for a
+    /// listener is not, nor one a Talker Failed stands for (IEEE 802.1Q-2022 Clause 35.2.2.8.6).
+    [[nodiscard]] auto talker_declared(StreamId const& stream_id) const noexcept -> bool
+    {
+        auto const* talker = get_talker_stream(stream_id);
+        return talker != nullptr &&
+            (talker->state == TalkerReservationState::Advertising || talker->state == TalkerReservationState::Ready);
+    }
+
     /// Whether @p stream_id's Talker Advertise is held back: handed to
     /// talker_advertise() with parameters that have to wait out the value
     /// they replace. A stream so held has no Talker attribute of ours on the
