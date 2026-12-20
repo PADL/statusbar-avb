@@ -837,8 +837,14 @@ class AvbEntityKit
     /// check_talker_stream_indexes().
     [[nodiscard]] auto check_model() -> Status;
     /// Milan v1.3 8.3.1: a further AVB interface on the network interface of AVB_INTERFACE 0, or with its
-    /// MAC address, is refused. A MAC neither told nor readable (no such interface) is not compared.
+    /// MAC address, is refused. A MAC neither told nor readable (no such interface) is not compared. Two
+    /// interfaces pinning their XDP programs in one directory (interface_xdp_pin_path) are refused too.
     [[nodiscard]] auto check_distinct_interfaces() -> Status;
+    /// The interface before @p avb_interface with the same non-empty XDP pin path, nullopt for none.
+    [[nodiscard]] auto interface_sharing_pin_path(uint16_t avb_interface) const -> std::optional<uint16_t>;
+    /// The configuration of further AVB interface @p avb_interface; nullptr for interface 0 and for one
+    /// the configuration does not name (a host added it).
+    [[nodiscard]] auto further_interface(uint16_t avb_interface) const noexcept -> AvbEntityAudioIOConfig::FurtherInterface const*;
     /// AVB interface @p avb_interface's MAC where it is known: the one the configuration tells, else its NIC's.
     [[nodiscard]] auto known_interface_mac(uint16_t avb_interface) const -> std::optional<ieee::Eui48>;
     /// The MSRP of the AVB interface talker stream @p index is on (interface 0 for one the kit lacks).
@@ -861,8 +867,12 @@ class AvbEntityKit
     /// Interface 0's range file as configured (or in the state directory); a further interface's, that
     /// name with "." and the interface's index after it.
     [[nodiscard]] auto maap_range_file(uint16_t avb_interface) -> std::string;
-    /// open_stream_port() for AVB interface @p avb_interface.
+    /// open_stream_port() for AVB interface @p avb_interface: a port the host opened is kept, and one for an
+    /// interface the configuration does not name is not opened.
     void open_stream_port_on(uint16_t avb_interface);
+    /// Further AVB interface @p avb_interface's stream port opened on its own NIC, queue and pin directory;
+    /// a refusal is logged with what was asked, and the entity carries on without streams there.
+    void open_interface_stream_port(uint16_t avb_interface);
     /// The base of the stream IDs and MAAP of AVB interface @p avb_interface: its NIC's MAC (told,
     /// else read), else the entity id's high octets.
     [[nodiscard]] auto stream_base_mac(uint16_t avb_interface) const -> ieee::Eui48;
@@ -1514,8 +1524,13 @@ class AvbEntityKit
     // start() and stop() phases
     //
 
-    /// The stream port's configuration on @p backend, from the kit's.
-    [[nodiscard]] auto stream_port_config(std::string_view backend) const -> StreamPortConfig;
+    /// Where AVB interface @p avb_interface's stream port pins its XDP program: net_xdp_pin_path for
+    /// interface 0; a further interface's own, else its NIC's (XdpProgram::pin_path_for) when interface 0
+    /// pins, else none (empty). Empty for an interface the configuration does not name.
+    [[nodiscard]] auto interface_xdp_pin_path(uint16_t avb_interface) const -> std::string;
+    /// The stream port configuration of AVB interface @p avb_interface on the configured backend, pinning at
+    /// @p pin_path (interface_xdp_pin_path(), which must outlive the open): its own name and XDP queue.
+    [[nodiscard]] auto interface_stream_port_config(uint16_t avb_interface, std::string_view pin_path) const -> StreamPortConfig;
     /// The control plane up, its stream callbacks wired, the declarations started.
     [[nodiscard]] auto start_control(net::MessageReactor& reactor, TimePoint now) -> Status;
     /// A SET_CONTROL of CONTROL @p control_index the storage handler took: its bound handler's
