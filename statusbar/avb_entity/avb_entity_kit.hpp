@@ -1219,6 +1219,9 @@ class AvbEntityKit
     /// ListenerStreams::crf_media_clock_events() of the CRF input the media clock follows, nullopt
     /// while it follows none: the CRF clock source is not the one in force, or locates no CRF input.
     [[nodiscard]] auto crf_media_clock_events() const -> std::optional<uint32_t>;
+    /// Talker stream @p spec's media clock restart asked: of it, or, a redundant pair asked through a leg that is not
+    /// open, of its other leg (the pair counts restarts on one counter). Refused only when no leg of it is open.
+    void ask_media_clock_restart(StreamSpec const& spec);
     /// Each STREAM_OUTPUT of @p retimed restarts its media clock: mr toggles (IEEE 1722-2016 Clause 4.4.4.3).
     void restart_retimed_outputs(RetimedFormats const& retimed);
     /// Why Milan sink @p stream_index is stopping SRP, as its input's loss. Within stop_srp only.
