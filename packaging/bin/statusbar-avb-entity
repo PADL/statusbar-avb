@@ -5,11 +5,13 @@
 # program, configuration file, description). /etc/statusbar-avb/node.conf names
 # the one this node runs, and statusbar-avb-node.service runs it.
 #
-#   statusbar-avb-entity list          the kinds; * marks the one selected
-#   statusbar-avb-entity show          the kind selected ("none" for none)
-#   statusbar-avb-entity set <kind>    select <kind> and (re)start it
-#   statusbar-avb-entity set none      stop running an entity
-#   statusbar-avb-entity run           what statusbar-avb-node.service starts
+#   statusbar-avb-entity list              the kinds; * marks the one selected
+#   statusbar-avb-entity show              the kind selected ("none" for none)
+#   statusbar-avb-entity set <kind>        select <kind> and (re)start it
+#   statusbar-avb-entity set none          stop running an entity
+#   statusbar-avb-entity run               what statusbar-avb-node.service starts
+#   statusbar-avb-entity interface         the interface each configuration names
+#   statusbar-avb-entity interface <name>  name <name> in all of them, and for gPTP
 #
 # `set` writes node.conf, then enables statusbar-avb-node.service and restarts
 # it, and disables statusbar-avb-entity.service and
@@ -18,10 +20,18 @@
 # only enables the service. Edit node.conf by hand and restart
 # statusbar-avb-node.service for the same effect.
 #
+# The packaged configurations name the interface eth0. `interface <name>` sets
+# the top-level `interface` of every kind's configuration file, and
+# PTP_INTERFACE in gptp.service's defaults file where that file is installed,
+# then restarts those of gptp.service and the entity units that are running. A
+# second interface (interface_1) is left as it is. On a running system the
+# interface has to exist; in a chroot any well-formed name is taken.
+#
 # Environment, for tests: STATUSBAR_AVB_ETC (/etc/statusbar-avb),
 # STATUSBAR_AVB_ENTITIES (../share/statusbar-avb/entities.list beside this
 # program), STATUSBAR_AVB_BINDIR (this program's directory), SYSTEMCTL
-# (systemctl), SYSTEMD_RUN_DIR (/run/systemd/system).
+# (systemctl), SYSTEMD_RUN_DIR (/run/systemd/system), STATUSBAR_GPTP_DEFAULTS
+# (/etc/default/gptp), STATUSBAR_NET_DIR (/sys/class/net).
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -30,9 +40,12 @@ ENTITIES="${STATUSBAR_AVB_ENTITIES:-$here/../share/statusbar-avb/entities.list}"
 BINDIR="${STATUSBAR_AVB_BINDIR:-$here}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 SYSTEMD_RUN_DIR="${SYSTEMD_RUN_DIR:-/run/systemd/system}"
+GPTP_DEFAULTS="${STATUSBAR_GPTP_DEFAULTS:-/etc/default/gptp}"
+NET_DIR="${STATUSBAR_NET_DIR:-/sys/class/net}"
 NODE_CONF="$ETC/node.conf"
 NODE_UNIT=statusbar-avb-node.service
 OTHER_UNITS="statusbar-avb-entity.service statusbar-avb-tone-generator.service"
+GPTP_UNIT=gptp.service
 
 die() {
     echo "statusbar-avb-entity: $*" >&2
@@ -40,7 +53,7 @@ die() {
 }
 
 usage() {
-    sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # The registry's lines, comments and blank lines dropped.
@@ -123,6 +136,104 @@ cmd_run() {
     exec "$BINDIR/$1" --config-load="$ETC/$2"
 }
 
+# The configuration files of the registry's kinds that are installed, each once.
+config_files() {
+    kinds | awk '{ print $3 }' | sort -u | while read -r config; do
+        [ -f "$ETC/$config" ] && echo "$ETC/$config"
+    done
+    return 0
+}
+
+# The top-level `interface` line of a configuration is the first one before
+# any [section]. top_interface <configuration> prints that line, nothing
+# without one.
+top_interface() {
+    awk '/^\[/ { exit } /^interface[ \t]*=/ { print; exit }' "$1"
+}
+
+# interface_of <configuration>: the name its top-level `interface` gives.
+interface_of() {
+    top_interface "$1" | sed 's/^interface[ \t]*=[ \t]*//; s/[ \t]*#.*$//; s/[ \t]*$//' | tr -d "\"'"
+}
+
+gptp_interface() {
+    sed -n 's/^PTP_INTERFACE=//p' "$GPTP_DEFAULTS" | tail -1 | tr -d "\"' \t"
+}
+
+# rewrite <file>: the file's new text from standard input, its mode kept.
+rewrite() {
+    tmp="$1.tmp.$$"
+    cp -p "$1" "$tmp"
+    cat > "$tmp"
+    mv "$tmp" "$1"
+}
+
+show_interfaces() {
+    config_files | while read -r file; do
+        printf '%-24s %s\n' "$(basename "$file")" "$(interface_of "$file")"
+    done
+    if [ -f "$GPTP_DEFAULTS" ]; then
+        printf '%-24s %s\n' "gPTP ($GPTP_DEFAULTS)" "$(gptp_interface)"
+    fi
+}
+
+# A name the kernel could give an interface: 1 to 15 of letters, digits, . _ -
+well_formed_interface() {
+    case "$1" in
+        "" | *[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 15 ]
+}
+
+# name_in_config <configuration> <name>: its top-level `interface` line names <name>.
+name_in_config() {
+    awk -v name="$2" '
+        /^\[/ { sections = 1 }
+        !sections && !done && /^interface[ \t]*=/ { print "interface = \"" name "\""; done = 1; next }
+        { print }' "$1" | rewrite "$1"
+}
+
+# set_interface_in <name>: every file that names another interface now names
+# <name>. Prints the files it changed; a configuration with no top-level
+# `interface` line is said so and left as it is.
+set_interface_in() {
+    config_files | while read -r file; do
+        if [ -z "$(top_interface "$file")" ]; then
+            echo "statusbar-avb-entity: $file has no top-level interface line; left as it is" >&2
+        elif [ "$(interface_of "$file")" != "$1" ]; then
+            name_in_config "$file" "$1"
+            echo "$file"
+        fi
+    done
+    if [ -f "$GPTP_DEFAULTS" ] && [ "$(gptp_interface)" != "$1" ]; then
+        sed "s/^PTP_INTERFACE=.*/PTP_INTERFACE=$1/" "$GPTP_DEFAULTS" | rewrite "$GPTP_DEFAULTS"
+        echo "$GPTP_DEFAULTS"
+    fi
+}
+
+cmd_interface() {
+    if [ $# -eq 0 ]; then
+        show_interfaces
+        return 0
+    fi
+    [ $# -eq 1 ] || die "interface takes one name"
+    well_formed_interface "$1" || die "'$1' is not an interface name"
+    if [ -d "$SYSTEMD_RUN_DIR" ] && [ ! -e "$NET_DIR/$1" ]; then
+        die "no interface '$1' here (there are: $(ls "$NET_DIR" | tr '\n' ' '))"
+    fi
+    changed=$(set_interface_in "$1")
+    if [ -z "$changed" ]; then
+        echo "every configuration already names $1"
+        return 0
+    fi
+    echo "$changed" | sed "s/^/now names $1: /"
+    if [ -d "$SYSTEMD_RUN_DIR" ]; then
+        # shellcheck disable=SC2086
+        "$SYSTEMCTL" try-restart "$GPTP_UNIT" "$NODE_UNIT" $OTHER_UNITS
+        echo "restarted those of $GPTP_UNIT and the entity units that were running"
+    fi
+}
+
 [ $# -ge 1 ] || {
     usage
     exit 2
@@ -134,6 +245,7 @@ case "$command" in
     show) selected ;;
     set) cmd_set "$@" ;;
     run) cmd_run ;;
+    interface) cmd_interface "$@" ;;
     -h | --help | help) usage ;;
-    *) die "unknown command '$command' (list, show, set, run)" ;;
+    *) die "unknown command '$command' (list, show, set, run, interface)" ;;
 esac

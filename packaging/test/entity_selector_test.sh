@@ -95,6 +95,68 @@ expect_eq "hand-edited selection" audio-io "$(entity show)"
 printf 'ENTITY=gone\n' > "$T/etc/node.conf"
 if entity run > /dev/null 2>&1; then fail "run started an unlisted kind"; fi
 
+# --- interface: the network interface every configuration and gPTP name ---
+cp "$SRC"/packaging/etc/*.toml "$T/etc/"
+printf '# defaults\nPTP_INTERFACE=eth0\nSTEP_THRESHOLD=1.0\n' > "$T/gptp"
+mkdir -p "$T/net/eth0" "$T/net/end0" "$T/net/lo"
+export STATUSBAR_GPTP_DEFAULTS="$T/gptp"
+export STATUSBAR_NET_DIR="$T/net"
+configs() { grep -vE '^[[:space:]]*(#|$)' "$SRC/packaging/share/entities.list" | awk '{ print $3 }' | sort -u; }
+named() { entity interface | awk '{ print $NF }' | sort -u | tr '\n' ' '; }
+
+# As shipped, every configuration and gPTP name eth0.
+expect_eq "shipped interfaces" "eth0 " "$(named)"
+expect_eq "lines of interface" "$(($(configs | wc -l) + 1))" "$(entity interface | wc -l | tr -d ' ')"
+
+# On a running system each file has one line changed, and the units that run are restarted.
+running
+calls > /dev/null
+entity interface end0 > /dev/null
+for config in $(configs); do
+    expect_eq "$config interface" 'interface = "end0"' "$(grep '^interface' "$T/etc/$config")"
+    expect_eq "$config lines changed" 1 "$(diff "$SRC/packaging/etc/$config" "$T/etc/$config" | grep -c '^>')"
+done
+expect_eq "gPTP defaults" "# defaults;PTP_INTERFACE=end0;STEP_THRESHOLD=1.0;" "$(tr '\n' ';' < "$T/gptp")"
+expect_eq "systemctl calls for interface" \
+    "try-restart gptp.service statusbar-avb-node.service statusbar-avb-entity.service statusbar-avb-tone-generator.service;" \
+    "$(calls)"
+expect_eq "interfaces after" "end0 " "$(named)"
+# A second interface is left as it is.
+grep -q '^# interface_1 = "eth1"' "$T/etc/am824-aaf-bridge.toml" || fail "interface changed interface_1"
+
+# Asked for the interface in force, it changes and restarts nothing.
+entity interface end0 > /dev/null
+expect_eq "systemctl calls for the interface in force" "" "$(calls)"
+
+# An interface that is not there, and a name that could not be one, are refused and change nothing.
+for bad in eth9 "en 0" "a/b" "" 0123456789abcdef; do
+    if entity interface "$bad" > /dev/null 2>&1; then fail "interface accepted [$bad]"; fi
+done
+if entity interface end0 eth0 > /dev/null 2>&1; then fail "interface accepted two names"; fi
+expect_eq "interfaces after refusals" "end0 " "$(named)"
+expect_eq "systemctl calls for refused interfaces" "" "$(calls)"
+
+# In a chroot the interface need not exist, and nothing is restarted.
+chroot_like
+entity interface enp1s0 > /dev/null
+expect_eq "interfaces set in a chroot" "enp1s0 " "$(named)"
+# A name that could not be an interface's is refused there too.
+for bad in "en 0" "a/b" 0123456789abcdef; do
+    if entity interface "$bad" > /dev/null 2>&1; then fail "interface accepted [$bad] in a chroot"; fi
+done
+expect_eq "interfaces after refusals in a chroot" "enp1s0 " "$(named)"
+expect_eq "systemctl calls for interface in a chroot" "" "$(calls)"
+
+# Without gPTP's defaults file the configurations are still set. A line written by hand is
+# replaced whole, a key of the same name in a section is not, and a file with no such line is left.
+rm "$T/gptp"
+printf 'interface="eth7"   # by hand\n[ptp]\ninterface = "kept"\n' > "$T/etc/tones.toml"
+printf '# no interface here\n[ptp]\ninterface = "kept"\n' > "$T/etc/entity.toml"
+entity interface end0 > /dev/null 2> "$T/interface.err"
+expect_eq "a line written by hand" 'interface = "end0";[ptp];interface = "kept";' "$(tr '\n' ';' < "$T/etc/tones.toml")"
+expect_eq "a file with no line" '# no interface here;[ptp];interface = "kept";' "$(tr '\n' ';' < "$T/etc/entity.toml")"
+grep -q 'entity.toml has no top-level interface line' "$T/interface.err" || fail "a file with no interface line was not said"
+
 # The registry names only configurations the package ships and programs it builds.
 grep -vE '^[[:space:]]*(#|$)' "$SRC/packaging/share/entities.list" | while read -r kind program config description; do
     [ -f "$SRC/packaging/etc/$config" ] || fail "$kind: packaging/etc/$config does not exist"

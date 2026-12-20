@@ -475,7 +475,7 @@ The Debian runtime package (`statusbar-avb`) ships, beside the binaries above:
 | `/lib/systemd/system/statusbar-avb-entity.service` | Runs `statusbar-avb-audio-io --config-load=/etc/statusbar-avb/entity.toml`. Shipped **disabled**; `systemctl enable --now statusbar-avb-entity` after editing the conffile. Like the two units below it is ordered after `network.target` (and `gptp.service` where there is one), not `network-online.target`: an entity needs its link, not an IP address, and on a link with no DHCP server network-online would hold it back until the wait-online services time out. `Restart=on-failure` covers an interface that is not there yet. |
 | `/lib/systemd/system/statusbar-avb-tone-generator.service` | Runs `statusbar-avb-tone-generator --config-load=/etc/statusbar-avb/tone-generator.toml`. Shipped **disabled**, enabled the same way. |
 | `/lib/systemd/system/statusbar-avb-node.service` | Runs the entity kind `/etc/statusbar-avb/node.conf` selects, through `statusbar-avb-entity run`. Shipped **disabled** with `ENTITY=none`; conflicts with the two units above, so a node never runs two entities. See "Choosing the entity a node runs" below. |
-| `/usr/local/bin/statusbar-avb-entity` | Lists the entity kinds and selects one: `list`, `show`, `set <kind>`, `set none`. |
+| `/usr/local/bin/statusbar-avb-entity` | Lists the entity kinds and selects one: `list`, `show`, `set <kind>`, `set none`. Names the network interface in every configuration: `interface <name>`. |
 | `/etc/statusbar-avb/node.conf` | `ENTITY=<kind>`: the kind `statusbar-avb-node.service` runs. A dpkg conffile. |
 | `/usr/local/share/statusbar-avb/entities.list` | The selectable kinds: name, program, configuration file in `/etc/statusbar-avb/`, description. |
 | `/etc/statusbar-avb/entity.toml`, `/etc/statusbar-avb/audio-aaf.toml`, `/etc/statusbar-avb/audio-tones-aaf.toml`, `/etc/statusbar-avb/tone-generator.toml`, `/etc/statusbar-avb/am824-aaf-bridge.toml`, `/etc/statusbar-avb/am824-to-aaf-48k.toml` | The entities' configuration; dpkg conffiles, so site edits survive upgrades. Every key is the tool's flag of the same name. The shipped files hold generic defaults only (`interface = "eth0"`, the packaged model, the test tone); peers, keys and CPU pinning are left commented out. |
@@ -528,3 +528,17 @@ the model `entity_audio_tones_aaf.bin`, whose tones have controls, `am824-aaf-br
 from AM824 to AAF at 48 kHz, `tone-generator.toml`
 for the tone generator), so switching kinds keeps both. A new kind is one line
 in `entities.list` and its configuration file.
+
+The packaged configurations name the interface `eth0`. On a node whose
+Ethernet interface has another name, one command names it everywhere:
+
+```sh
+statusbar-avb-entity interface            # the interface each configuration names
+sudo statusbar-avb-entity interface end0
+```
+
+It sets the top-level `interface` of every kind's configuration file and
+`PTP_INTERFACE` in `/etc/default/gptp`, where the linuxptp4avb package has
+installed that file, then restarts those of `gptp.service` and the entity
+units that are running. A second interface (`interface_1`) is left as it is.
+On a running system the interface has to exist.

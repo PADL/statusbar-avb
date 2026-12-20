@@ -117,7 +117,10 @@ The packaged files name the Pi's interface and LED. Three settings change, in
 PTP_INTERFACE=end0
 ```
 
-With `eth0` left in place `gptp.service` restarts in a loop.
+With `eth0` left in place `gptp.service` restarts in a loop. Versions after
+4.2.1 set this and the `interface` of every entity configuration in one step,
+with `sudo statusbar-avb-entity interface end0`
+([TOOLS.md](TOOLS.md#choosing-the-entity-a-node-runs)).
 
 `/etc/statusbar-avb/tones.toml`:
 
