@@ -13,6 +13,7 @@
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/avtp/avtp_crf.hpp"
 #include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/test/test.hpp"
@@ -24,6 +25,7 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -1792,6 +1794,78 @@ TEST(talker_streams, what_the_port_refuses_is_counted_by_the_call_refused)
     EXPECT_TRUE(talker.port_refusals() == (PortRefusals{.tx_start = 1, .tx_commit = 2, .tx_flush = 1, .tx_end_cycle = 1}));
     talker.kick_tx();
     EXPECT_TRUE(talker.port_refusals() == (PortRefusals{.tx_start = 1, .tx_commit = 2, .tx_flush = 2, .tx_end_cycle = 1}));
+}
+
+// A frame the port would not take is counted by its cause as well where the port names one: a send
+// that would block (a raw socket's send buffer full), or no buffer space below it. Any other
+// refusal is in the count of all of them alone.
+TEST(talker_streams, a_refused_commit_is_counted_by_its_cause_where_the_port_names_one)
+{
+    using statusbar::avb_entity::PortRefusals;
+    using statusbar::avb_entity::StreamPort;
+    using statusbar::net::NetError;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* const slot = open_aaf_on(talker, 0, 0);
+    EXPECT_TRUE(slot != nullptr);
+    if (slot == nullptr) {
+        return;
+    }
+    std::vector<float> const audio(size_t{slot->aaf_samples} * 8U);
+    auto const send = [&] { talker.transmit_aaf(*slot, talker.presentation_for(*slot, 0), slot->aaf_samples, audio); };
+
+    port.test_port()->refuse_commits_with(NetError::would_block);
+    send();
+    send();
+    EXPECT_TRUE(talker.port_refusals() == (PortRefusals{.tx_commit = 2, .tx_commit_would_block = 2}));
+
+    port.test_port()->refuse_commits_with(NetError::no_buffer_space);
+    send();
+    EXPECT_TRUE(
+        talker.port_refusals() == (PortRefusals{.tx_commit = 3, .tx_commit_would_block = 2, .tx_commit_no_buffer_space = 1}));
+
+    port.test_port()->refuse_commits(true);  // send_failed: no cause named
+    send();
+    EXPECT_TRUE(
+        talker.port_refusals() == (PortRefusals{.tx_commit = 4, .tx_commit_would_block = 2, .tx_commit_no_buffer_space = 1}));
+
+    port.test_port()->refuse_commits(false);
+    send();
+    EXPECT_EQ(port.test_port()->tx_pending(), size_t{1});
+    EXPECT_TRUE(
+        talker.port_refusals() == (PortRefusals{.tx_commit = 4, .tx_commit_would_block = 2, .tx_commit_no_buffer_space = 1}));
+}
+
+// The status line of the refusals keeps the counts it always had in their order and ends with the
+// causes of the refused commits.
+TEST(talker_streams, the_refusals_line_ends_with_the_causes_of_the_refused_commits)
+{
+    using statusbar::avb_entity::PortRefusals;
+    statusbar::logging::LogChannel<4> channel{statusbar::logging::lit("test")};
+    avb_entity::log_port_refusals(
+        channel.logger(),
+        avb_entity::PORT_REFUSALS_IN_TELEMETRY,
+        PortRefusals{
+            .tx_start = 1,
+            .tx_commit = 9,
+            .tx_flush = 3,
+            .tx_end_cycle = 4,
+            .rx_end_cycle = 5,
+            .tx_commit_would_block = 6,
+            .tx_commit_no_buffer_space = 2});
+    auto const entry = channel.drain_one();
+    EXPECT_TRUE(entry.has_value());
+    if (statusbar::logging::compiled_in && entry.has_value()) {
+        EXPECT_EQ(
+            entry->message(),
+            std::string{"[stream-port] refused: tx_start=1 tx_commit=9 tx_flush=3 tx_end_cycle=4 rx_end_cycle=5 "
+                        "tx_commit_would_block=6 tx_commit_no_buffer_space=2"});
+    }
 }
 
 // A talker whose transmit is kicked by another thread leaves the flush to that thread: its own

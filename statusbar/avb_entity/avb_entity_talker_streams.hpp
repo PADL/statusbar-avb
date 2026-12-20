@@ -333,16 +333,18 @@ struct TalkerStreams
     /// Stream frames dropped for being late (drop_late). Any thread.
     [[nodiscard]] auto late_drops() const noexcept -> uint64_t { return late_drops_.load(std::memory_order_relaxed); }
     /// What the stream ports refused on the transmit path since this was made: AVTPDUs with no slot
-    /// (tx_start) or not taken (tx_commit), flushes (tx_flush) and ends of a cycle (end_cycle). The
-    /// thread that met a refusal counted it and went on; rx_end_cycle is the listener's and stays 0
-    /// here. Any thread.
+    /// (tx_start) or not taken (tx_commit, and of those the ones whose cause the port named), flushes
+    /// (tx_flush) and ends of a cycle (end_cycle). The thread that met a refusal counted it and went
+    /// on; rx_end_cycle is the listener's and stays 0 here. Any thread.
     [[nodiscard]] auto port_refusals() const noexcept -> PortRefusals
     {
         return PortRefusals{
             .tx_start = starts_refused_.load(std::memory_order_relaxed),
-            .tx_commit = commits_refused_.load(std::memory_order_relaxed),
+            .tx_commit = commits_refused_.all.load(std::memory_order_relaxed),
             .tx_flush = flushes_refused_.load(std::memory_order_relaxed),
-            .tx_end_cycle = cycle_ends_refused_.load(std::memory_order_relaxed)};
+            .tx_end_cycle = cycle_ends_refused_.load(std::memory_order_relaxed),
+            .tx_commit_would_block = commits_refused_.would_block.load(std::memory_order_relaxed),
+            .tx_commit_no_buffer_space = commits_refused_.no_buffer_space.load(std::memory_order_relaxed)};
     }
     /// The departure of the next stream frame of AVB interface @p avb_interface in the wake last told
     /// (tell_wake_time), counted: the k-th frame of the wake on that interface leaves k slots after the
@@ -726,7 +728,7 @@ struct TalkerStreams
     /// Calls a stream port refused, counted by the thread that made them (port_refusals): the media
     /// thread and the kicking thread both commit and flush, so each is a real add.
     std::atomic<uint64_t> starts_refused_{0};
-    std::atomic<uint64_t> commits_refused_{0};
+    CommitRefusalCounts commits_refused_{};
     std::atomic<uint64_t> flushes_refused_{0};
     std::atomic<uint64_t> cycle_ends_refused_{0};
     /// The held frames of AVB interface @p avb_interface due by @p now_ns, committed on @p port. The kicking thread.

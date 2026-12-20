@@ -731,7 +731,7 @@ void TalkerStreams::commit_stream_frame(
         tx_pcap_recorder_.record(slot.buffer.first(length), tap_gptp_ns);
     }
     // A frame the port will not take is counted and nothing more: this is the real-time path.
-    count_refusal(port.port().tx_commit(slot.handle, length), commits_refused_);
+    count_commit_refusal(port.port().tx_commit(slot.handle, length), commits_refused_);
 }
 
 auto TalkerStreams::streams_on(uint16_t const avb_interface) const noexcept -> uint32_t
