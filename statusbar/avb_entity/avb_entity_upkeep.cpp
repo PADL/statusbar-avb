@@ -77,6 +77,22 @@ void EntityUpkeep::attach(
     }
 }
 
+void EntityUpkeep::attach_interface(
+    net::MessageReactor& reactor, AvbEntityKit& kit, uint16_t const avb_interface, sm::TimePoint const now)
+{
+    tell_link_speed_of(kit, avb_interface);
+    kit.on_link_up(avb_interface, now);
+    auto on_change = [kit = &kit, avb_interface](bool const up, int64_t const now_ns) {
+        if (up) {
+            tell_link_speed_of(*kit, avb_interface);
+            kit->on_link_up(avb_interface, time_point_at(now_ns));
+            return;
+        }
+        kit->on_link_down(avb_interface, time_point_at(now_ns));
+    };
+    reactor.add(std::make_unique<net::LinkMonitor>(entity_interface_name(kit, avb_interface), std::move(on_change)));
+}
+
 void EntityUpkeep::tick(int64_t const now_ns)
 {
     auto const now = time_point_at(now_ns);
