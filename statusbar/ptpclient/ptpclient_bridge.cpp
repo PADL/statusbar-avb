@@ -26,6 +26,12 @@
 #include <utility>
 
 #if defined(__linux__)
+#    include <unistd.h>
+
+#    include <sys/eventfd.h>
+#endif
+
+#if defined(__linux__)
 #    include <sched.h>
 
 #    include <sys/resource.h>
@@ -203,6 +209,46 @@ auto PtpTimeBridge::start_sampling(PtpTimeReader ptp_reader, BridgeSamplingParam
     return start_sampling_impl(std::move(ptp_reader), params);
 }
 
+PtpTimeBridge::~PtpTimeBridge() noexcept
+{
+    stop_sampling();
+#if defined(__linux__)
+    if (step_fd_ >= 0) {
+        (void)::close(step_fd_);
+    }
+#endif
+}
+
+auto PtpTimeBridge::adopt_params(BridgeSamplingParams const& params) noexcept -> Status
+{
+    params_ = params;
+    set_reset_requested(false);
+    return open_step_wake();
+}
+
+auto PtpTimeBridge::open_step_wake() noexcept -> Status
+{
+#if defined(__linux__)
+    if (params_.step_report_ns > 0 && step_fd_ < 0) {
+        step_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    }
+    if (params_.step_report_ns > 0 && step_fd_ < 0) {
+        return failure(std::error_code{errno, std::system_category()});
+    }
+#endif
+    return success();
+}
+
+void PtpTimeBridge::clear_step_wake() noexcept
+{
+#if defined(__linux__)
+    uint64_t count = 0;
+    if (step_fd_ >= 0) {
+        (void)::read(step_fd_, &count, sizeof(count));
+    }
+#endif
+}
+
 void PtpTimeBridge::stop_sampling() noexcept
 {
     bool const was_running = exchange_running(false);
@@ -325,9 +371,11 @@ auto PtpTimeBridge::start_sampling_impl(PtpTimeReader ptp_reader, BridgeSampling
         return failure(PtpError::bridge_not_running);
     }
 
-    params_ = params;
+    if (auto adopted = adopt_params(params); !adopted) {
+        set_running(false);
+        return forward_failure(adopted);
+    }
     ptp_reader_ = std::move(ptp_reader);
-    set_reset_requested(false);
 
     sampler_thread_ = std::thread([this]() -> void { sampler_loop(); });
 
@@ -364,8 +412,7 @@ void PtpTimeBridge::sampler_loop_impl()
 
 auto PtpTimeBridge::begin_told_sampling(BridgeSamplingParams const& params) -> SamplerState
 {
-    params_ = params;
-    set_reset_requested(false);
+    (void)adopt_params(params);  // a told sampler reads its steps (for_each_step) whether or not step_fd() opened
     set_running(true);
     return new_sampler_state();
 }
@@ -411,6 +458,7 @@ auto PtpTimeBridge::telemetry() const noexcept -> BridgeTelemetry
         .reject_count = reject_count_.load(std::memory_order_relaxed),
         .step_count = step_count_.load(std::memory_order_relaxed),
         .last_step_residual_ns = last_step_residual_ns_.load(std::memory_order_relaxed),
+        .dropped_steps = dropped_steps_.load(std::memory_order_relaxed),
         .regression_overruns = regression_buffer_overruns(),
         .long_read_count = long_read_count_.load(std::memory_order_relaxed),
         .long_read_preempted = long_read_preempted_.load(std::memory_order_relaxed),
@@ -702,10 +750,60 @@ auto PtpTimeBridge::observe(SamplerState& state, Reading const& reading) -> bool
     if (!reading.phc) {
         return false;
     }
-    if (accept_phc_sample(state.phc_window, reading, state.worst_bracket) && state.phc_window.size() >= min_samples_for_fit()) {
+    follow_phc_sample(state, reading);
+    return true;
+}
+
+void PtpTimeBridge::follow_phc_sample(SamplerState& state, Reading const& reading)
+{
+    if (!accept_phc_sample(state.phc_window, reading, state.worst_bracket)) {
+        return;
+    }
+    int64_t const bracket_ns = std::abs(reading.raw_after_phc - reading.raw_before_phc);
+    watch_step(state.steps, (reading.raw_before_phc + reading.raw_after_phc) / 2, *reading.phc, bracket_ns);
+    if (state.phc_window.size() >= min_samples_for_fit()) {
         update_mapping(state);
     }
-    return true;
+}
+
+void PtpTimeBridge::watch_step(
+    SamplerState::StepWatch& watch, int64_t const raw_ns, int64_t const phc_ns, int64_t const bracket_ns) noexcept
+{
+    if (params_.step_report_ns <= 0 || bracket_ns > params_.step_report_ns / 4) {
+        return;  // off, or a read too loose to place a step by
+    }
+    // Against the last sample on the PHC's timescale: a jump seen once may be one bad read, so the next confirms it.
+    bool const compared = step_comparable(watch, raw_ns);
+    int64_t const moved = compared ? phc_ns - raw_ns - watch.base_offset_ns - watch.drift_over(raw_ns) : 0;
+    if (auto const candidate = std::exchange(watch.candidate, std::nullopt);
+        candidate && std::abs(moved - candidate->step_ns) < params_.step_report_ns / 2) {
+        report_step(*candidate);
+    } else if (std::abs(moved) >= params_.step_report_ns) {
+        watch.candidate = PhcStep{.step_ns = moved, .at_ns = phc_ns};
+        return;  // the base stays until the jump is confirmed or found a bad read
+    }
+    watch.rebase(raw_ns, phc_ns, regression_buffer_consume().rate);
+}
+
+auto PtpTimeBridge::step_comparable(SamplerState::StepWatch const& watch, int64_t const raw_ns) const noexcept -> bool
+{
+    int64_t const interval_ns = params_.sample_hz > 0 ? 1'000'000'000 / params_.sample_hz : 0;
+    return watch.primed && raw_ns - watch.base_raw_ns < MAX_STEP_GAP_SAMPLES * interval_ns;
+}
+
+void PtpTimeBridge::report_step(PhcStep const& step) noexcept
+{
+    reset_epoch();  // the line refitted on the stepped samples: the published time moves by the step, not slews
+    if (!steps_.try_publish(step)) {
+        dropped_steps_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+#if defined(__linux__)
+    uint64_t const one = 1;
+    if (step_fd_ >= 0) {
+        (void)::write(step_fd_, &one, sizeof(one));
+    }
+#endif
 }
 
 void PtpTimeBridge::update_mapping(SamplerState const& state)

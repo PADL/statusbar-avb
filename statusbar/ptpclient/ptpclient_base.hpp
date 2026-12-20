@@ -93,10 +93,13 @@ struct TimeMapping
 /// Configuration parameters for PTP time bridge sampling
 struct BridgeSamplingParams
 {
-    int sample_hz = 500;                    ///< Sampling frequency (200-1000 typical)
-    int window_size = 256;                  ///< Points used for regression
-    int64_t max_bracket_ns = 30'000;        ///< Reject sample if bracket > this (30us default)
-    int64_t step_threshold_ns = 200'000;    ///< Residual > this = step/discontinuity (200us)
+    int sample_hz = 500;                  ///< Sampling frequency (200-1000 typical)
+    int window_size = 256;                ///< Points used for regression
+    int64_t max_bracket_ns = 30'000;      ///< Reject sample if bracket > this (30us default)
+    int64_t step_threshold_ns = 200'000;  ///< Residual > this = step/discontinuity (200us)
+    /// 0: off. Else each step of the PHC against RAW of at least this, two samples in a row, is queued for
+    /// PtpTimeBridge::for_each_step(), wakes step_fd() and begins a new epoch, so the published line moves by it.
+    int64_t step_report_ns = 0;
     int64_t degrade_threshold_ns = 80'000;  ///< RMS > this = degraded quality (80us)
     double max_rate_ppm = 200.0;            ///< Max rate deviation from 1.0 in ppm
     int64_t wake_refine_spin_ns = 50'000;   ///< Final spin refinement for sleep (50us, 0 to disable)
@@ -141,6 +144,11 @@ struct BridgeSamplingParams
     [[nodiscard]] auto with_step_threshold_ns(int64_t ns) noexcept -> BridgeSamplingParams&
     {
         step_threshold_ns = ns;
+        return *this;
+    }
+    [[nodiscard]] auto with_step_report_ns(int64_t ns) noexcept -> BridgeSamplingParams&
+    {
+        step_report_ns = ns;
         return *this;
     }
     [[nodiscard]] auto with_degrade_threshold_ns(int64_t ns) noexcept -> BridgeSamplingParams&
