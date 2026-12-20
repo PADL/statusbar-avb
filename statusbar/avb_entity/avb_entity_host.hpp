@@ -310,6 +310,8 @@ class AvbEntityHost
     [[nodiscard]] auto entity_state_string() const -> std::string_view;
     /// How entity_state_string() reads several interfaces from now on: EntityStateRule::furthest by default.
     void set_entity_state_rule(EntityStateRule const rule) noexcept { entity_state_rule_ = rule; }
+    /// The rule entity_state_string() reads by (set_entity_state_rule()).
+    [[nodiscard]] auto entity_state_rule() const noexcept -> EntityStateRule { return entity_state_rule_; }
 
     // --- Control-plane access for the entity's stream wiring -------------------
     [[nodiscard]] auto components() noexcept -> nanoavb::NanoAvbComponents& { return components_; }

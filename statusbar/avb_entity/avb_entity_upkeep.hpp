@@ -51,7 +51,8 @@ class EntityUpkeep final : public net::Pollable
     void drain() { (void)collector_.poll(sink_); }
 
   private:
-    /// Log a change of the supervisor's state and restart the Init watchdog.
+    /// Log a change of interface 0's supervisor state, or of the entity's (AvbEntityHost::entity_state_string()) under
+    /// EntityStateRule::every_ready, and restart the Init watchdog on a change of interface 0's.
     void notify_state(sm::TimePoint now);
     /// A grandmaster regained under the same identity, and the gPTP lock watchdog.
     void watch_gptp(sm::TimePoint now);
@@ -59,7 +60,8 @@ class EntityUpkeep final : public net::Pollable
     AvbEntityKit& kit_;
     logging::LogSink& sink_;
     logging::LogCollector<MAX_LOG_CHANNELS> collector_;
-    std::string_view last_state_;
+    std::string_view last_state_;                 ///< interface 0's supervisor state, which the Init watchdog follows
+    std::string_view last_logged_state_;          ///< interface 0's or, under every_ready, the entity's, as last logged
     std::optional<sm::TimePoint> state_since_{};  ///< the stay in this state began; unset before the first tick
     bool lock_timeout_reported_{false};           ///< the gPTP watchdog fired in this stay in Init
     bool had_grandmaster_{false};
