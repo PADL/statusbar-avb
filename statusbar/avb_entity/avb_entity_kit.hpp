@@ -813,6 +813,9 @@ class AvbEntityKit
     /// Why the stream port carries no launch time although config.stream_launch_time
     /// asked for it (the NIC, kernel or probe refused it); empty otherwise.
     [[nodiscard]] auto stream_launch_time_error() const noexcept -> std::error_code { return stream_launch_time_error_; }
+    /// Whether AVB interface @p avb_interface's stream port asks for launch times when it opens: a further
+    /// interface's own stream_launch_time, else config.stream_launch_time.
+    [[nodiscard]] auto launch_time_asked(uint16_t avb_interface) const noexcept -> bool;
     /// The stream port, for what a host reads off it (backend, xdp counters,
     /// launch-time order). Acquire its Guard off the media thread.
     [[nodiscard]] auto stream_port(uint16_t const avb_interface = 0) noexcept -> StreamPort&
@@ -822,7 +825,10 @@ class AvbEntityKit
     /// The MAAP acquirer of the talker streams' addresses ("maap" address mode). Reactor thread. The kit
     /// installs its set_on_ready_changed() hook, which keeps the talker gates; a caller must not replace it.
     [[nodiscard]] auto maap(uint16_t const avb_interface = 0) noexcept -> MaapAddressAcquirer& { return maaps_.at(avb_interface); }
-    [[nodiscard]] auto stream_port() const noexcept -> StreamPort const& { return stream_ports_[0]; }
+    [[nodiscard]] auto stream_port(uint16_t const avb_interface = 0) const noexcept -> StreamPort const&
+    {
+        return stream_ports_.at(avb_interface);
+    }
 
     /// What the kit holds: the host, the stream paths, the per-stream tables (MemoryMap).
     void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
