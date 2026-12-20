@@ -244,9 +244,18 @@ calls with the wake's instant before each `transmit_if_due()`, passes
 that instant on (`TalkerStreams::tell_wake_time()`); each AVTPDU of the
 wake takes its tu at it. An instant never told is in no window, so a
 talker told no time sends tu only while no grandmaster is in force. The
-reactor thread writes the state, one `itc::SeqlockValue`, and the media
-thread reads it for each AVTPDU without a lock. A `TalkerStreams` used
-without the kit sends tu clear until it is told.
+reactor thread writes the state, one `itc::SeqlockValue` per AVB
+interface, and the media thread reads it for each AVTPDU without a lock.
+A `TalkerStreams` used without the kit sends tu clear until it is told.
+
+On two AVB interfaces each stream carries tu by the grandmaster of the
+interface it is on (Milan v1.3 8.3.4): the kit tells the talker of each
+interface's Announce handler apart (`notify_grandmaster_changed(i, now)`,
+`notify_grandmaster_lost(i)`). An interface that follows no grandmaster
+marks its own streams alone. A grandmaster that comes into force on
+interface 0 opens the window on every interface's streams, because the
+media clock is on interface 0's gPTP time and that time is about to
+move. The calls that name no interface tell every interface.
 
 mr (IEEE 1722-2016 Clause 4.4.4.3; Clause 10.4.3 for CRF) toggles on a
 media clock restart of the stream. The talker owes one on every stream
@@ -1453,11 +1462,31 @@ PHC that does not open, or a media clock that fell back to the system
 clock, leaves interface 1's streams on the media clock's time, and a
 line says so.
 
-Still to come:
+A stream input is on the interface its avb_interface_index names, and
+each interface's streams take the VLAN and priority of that interface's
+own Domain (8.3.5).
 
-- the stream inputs: a model with one off interface 0 does not start;
-- a VLAN per interface: every stream takes the VLAN of interface 0's
-  Domain, the only one adopted from the wire.
+The two inputs of a redundant pair (8.2.5, Annex D) render as one: each
+AVTPDU's presentation time is moved onto interface 0's timeline by the
+offset, the first copy to arrive is rendered, and the other network's
+copy of it is dropped. The merge is per AVTPDU, so it expects a talker
+that cuts both streams on the same sample boundaries.
+
+Interface 1's inputs join their pairs only while its offset can be
+trusted (`GptpOffsetGate`): measured, with a grandmaster on interface 1,
+and on one basis for a second, with no step followed and no grandmaster
+come into force on either network. A leg read through an offset in doubt
+could look newer than its pair and silence the leg that is right.
+Interface 0 losing its grandmaster starts no hold: its clock runs on, the
+offset stands, and interface 1's leg may be the only one left. The
+grandmaster interface 0 follows next starts the hold, and so does the
+step of its clock that follows.
+
+The entity's state (`AvbEntityHost::entity_state_string()`, and
+`state_string()` of the entities that run on two interfaces) is that of
+the interface that has come furthest: Ready before Degraded before Init
+before Down. An entity that loses one network is Ready while the other
+is. `state_string(i)` is each interface's.
 
 ## Constraints to preserve
 
