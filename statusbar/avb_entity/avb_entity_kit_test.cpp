@@ -433,8 +433,8 @@ struct MilanKit
     }
 
     /// A bridge port declaring a Listener @p decl for talker stream @p idx,
-    /// its MSRPDUs fed to the entity until registered.
-    void bridge_listener(uint16_t const idx, srp::msrp::ListenerDeclaration const decl)
+    /// its MSRPDUs fed to the MSRP of AVB interface @p avb_interface until registered.
+    void bridge_listener(uint16_t const idx, srp::msrp::ListenerDeclaration const decl, uint16_t const avb_interface = 0)
     {
         if (!bridge_started) {
             bridge_now = sm::Clock::now();
@@ -450,21 +450,22 @@ struct MilanKit
             bridge_now += std::chrono::milliseconds(250);
             bridge.tick(bridge_now);
             for (auto const& p : bridge_out) {
-                kit.host().components().msrp_handler.receive_packet(p, bridge_now);
+                kit.host().components().msrp(avb_interface).receive_packet(p, bridge_now);
             }
             bridge_out.clear();
         }
     }
 
-    /// The bridge port withdraws its Listener for talker stream @p idx.
-    void bridge_withdraw(uint16_t const idx)
+    /// The bridge port withdraws its Listener for talker stream @p idx, its MSRPDUs fed to the MSRP of
+    /// AVB interface @p avb_interface.
+    void bridge_withdraw(uint16_t const idx, uint16_t const avb_interface = 0)
     {
         bridge.withdraw_listener(sid(idx), bridge_now);
         for (int i = 0; i < 4; ++i) {
             bridge_now += std::chrono::milliseconds(250);
             bridge.tick(bridge_now);
             for (auto const& p : bridge_out) {
-                kit.host().components().msrp_handler.receive_packet(p, bridge_now);
+                kit.host().components().msrp(avb_interface).receive_packet(p, bridge_now);
             }
             bridge_out.clear();
         }
@@ -2685,12 +2686,12 @@ auto make_two_output_blob() -> std::vector<uint8_t>
     return w.write();
 }
 
-/// A Milan kit over the two-output model on two AVB interfaces, STREAM_OUTPUT 0 moved to AVB interface 1,
-/// accepting every format (its hook, as RateKit's).
+/// A kit over the two-output model on two AVB interfaces (Milan unless @p milan is false), STREAM_OUTPUT 0
+/// moved to AVB interface 1, accepting every format (its hook, as RateKit's).
 struct SecondInterfaceKit : MilanKit
 {
-    SecondInterfaceKit()
-        : MilanKit{true, 0x1D, true, make_two_output_blob(), std::nullopt, net::monotonic_ns, false, &on_two_interfaces}
+    explicit SecondInterfaceKit(bool const milan = true)
+        : MilanKit{milan, 0x1D, true, make_two_output_blob(), std::nullopt, net::monotonic_ns, false, &on_two_interfaces}
     {
         kit.set_on_stream_format_changed([](uint16_t, uint16_t, StreamFormatFields const&) { return atdecc::AEM_STATUS_SUCCESS; });
     }
@@ -2718,6 +2719,30 @@ struct SecondInterfaceKit : MilanKit
     {
         kit.on_link_up(avb_interface, now);
         kit.on_gptp_announce(avb_interface, now, true);
+    }
+    /// Output 0's record in interface 1's MSRP, null for none.
+    [[nodiscard]] auto output_0_record() -> nanoavb::TalkerStreamSrpInfo const*
+    {
+        return kit.host().components().msrp(1).get_talker_stream(kit.make_talker_srp_info(kit.talker_specs()[0]).stream_id);
+    }
+    /// Output 0 handed to interface 1's MSRP at @p now as the kit would, its AccumulatedLatency @p shift_ns off.
+    void hand_output_0_shifted(int32_t const shift_ns, sm::TimePoint const now)
+    {
+        auto info = kit.make_talker_srp_info(kit.talker_specs()[0]);
+        info.accumulated_latency = static_cast<uint32_t>(static_cast<int64_t>(info.accumulated_latency) + shift_ns);
+        EXPECT_TRUE(kit.host().components().msrp(1).talker_advertise(info, now).has_value());
+    }
+    /// The bridge's and interface 1's MRP clocks run for @p span, the bridge's MSRPDUs delivered.
+    void run_interface_1(std::chrono::milliseconds const span)
+    {
+        for (auto left = span; left > std::chrono::milliseconds{0}; left -= std::chrono::milliseconds{100}) {
+            bridge_now += std::chrono::milliseconds{100};
+            bridge.tick(bridge_now);
+            for (auto const& p : std::exchange(bridge_out, {})) {
+                kit.host().components().msrp(1).receive_packet(p, bridge_now);
+            }
+            kit.host().components().msrp(1).tick(bridge_now);
+        }
     }
 };
 
@@ -2768,6 +2793,95 @@ TEST(avb_entity_kit_formats, a_format_change_on_a_down_interface_is_declared_whe
     m.bring_up(1, sm::TimePoint{seconds{4}});
     EXPECT_TRUE(m.declared_frame_size(0, 1) != 0);
     EXPECT_TRUE(m.declared_frame_size(0, 1) != before);  // INT32 samples: the format in force
+}
+
+// A talker on interface 1 is declared by interface 1's MSRP. A classic one is declared once its
+// interface is Ready, so a Listener Ready registered there, with no ACMP connection to open the gate, makes
+// the stream streaming (Milan v1.2 Section 5.3.7.3): SET_MAX_TRANSIT_TIME is refused.
+TEST(avb_entity_kit_classic_talker, a_talker_is_declared_by_the_msrp_of_its_own_interface)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    SecondInterfaceKit m{false};
+    m.kit.set_on_presentation_offset_changed([](uint16_t, uint32_t) -> uint8_t { return atdecc::AEM_STATUS_SUCCESS; });
+    EXPECT_TRUE(m.kit.start(m.reactor, sm::Clock::now()).has_value());
+    EXPECT_FALSE(m.kit.talker_declared(0));
+    m.bring_up(1, sm::Clock::now());
+    EXPECT_TRUE(m.kit.talker_declared(0));
+    m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready, 1);
+    EXPECT_TRUE(m.kit.admitted_talker_streams(MilanKit::raw_now()).empty());  // no ACMP connection
+
+    atdecc::aem::AemSetMaxTransitTimePayload set{};
+    set.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
+    set.descriptor_index = uint16_t{0};
+    set.max_transit_time = uint64_t{3'000'000};
+    std::array<uint8_t, atdecc::aem::AemSetMaxTransitTimePayload::LENGTH> body{};
+    span_store(body, set);
+    auto const before = m.kit.presentation_offset_ns(0);
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, body).status, atdecc::AEM_STATUS_STREAM_IS_RUNNING);
+    EXPECT_EQ(m.kit.presentation_offset_ns(0), before);
+}
+
+// A PROBE_TX_COMMAND hands interface 1's MSRP a talker that is not declared, and leaves a declared one
+// alone (Milan v1.3 4.3.3.1): what that MSRP declares for it stays as it was.
+TEST(avb_entity_kit_classic_talker, a_probe_leaves_a_talker_declared_on_its_own_interface_alone)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    SecondInterfaceKit m{false};
+    auto const now = sm::Clock::now();
+    EXPECT_TRUE(m.kit.start(m.reactor, now).has_value());
+    m.bring_up(1, now);
+    EXPECT_TRUE(m.kit.talker_declared(0));
+    uint32_t const kit_latency = m.output_0_record()->accumulated_latency;
+    m.hand_output_0_shifted(-1000, now);  // a lower latency: still declared
+    EXPECT_TRUE(m.kit.talker_declared(0));
+
+    m.kit.notify_talker_probe(0, now);
+    auto const* const record = m.output_0_record();
+    EXPECT_TRUE(record != nullptr && record->accumulated_latency == kit_latency - 1000);  // not handed over again
+}
+
+// A Talker Failed standing for a latency that grew (IEEE 802.1Q-2022 Clause 35.2.2.8.6) is not a declared
+// Talker Advertise: a PROBE_TX_COMMAND hands the stream over again with its latency as it is now.
+TEST(avb_entity_kit_classic_talker, a_probe_refreshes_a_failed_talker_with_its_latency_now)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    SecondInterfaceKit m{false};
+    auto const now = sm::Clock::now();
+    EXPECT_TRUE(m.kit.start(m.reactor, now).has_value());
+    m.bring_up(1, now);
+    uint32_t const kit_latency = m.output_0_record()->accumulated_latency;
+    m.hand_output_0_shifted(1'000'000, now);
+    EXPECT_TRUE(m.output_0_record()->state == nanoavb::TalkerReservationState::Failed);
+    EXPECT_FALSE(m.kit.talker_declared(0));
+
+    m.kit.notify_talker_probe(0, now);
+    auto const* const record = m.output_0_record();
+    EXPECT_TRUE(record != nullptr && record->state == nanoavb::TalkerReservationState::Advertising);
+    EXPECT_EQ(record->accumulated_latency, kit_latency);
+    EXPECT_TRUE(m.kit.talker_declared(0));
+}
+
+// Milan v1.3 4.3.3.1 on interface 1: a talker there is declared once a probe arrives, stays declared
+// past the probe's 15 s while a listener registered on interface 1 wants it, and not once it leaves.
+TEST(avb_entity_kit_milan_talker, a_talker_on_its_own_interface_is_declared_while_wanted)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    SecondInterfaceKit m;
+    auto const now = sm::Clock::now();
+    EXPECT_TRUE(m.kit.start(m.reactor, now).has_value());
+    m.bring_up(1, now);
+    EXPECT_FALSE(m.kit.talker_declared(0));  // waiting for a listener
+
+    m.kit.notify_talker_probe(0, now);
+    m.kit.host().components().msrp(1).tick(now);
+    EXPECT_TRUE(m.kit.talker_declared(0));
+    m.bridge_listener(0, srp::msrp::ListenerDeclaration::Ready, 1);
+    m.run_interface_1(std::chrono::seconds{16});
+    EXPECT_TRUE(m.kit.talker_declared(0));  // past the probe: the listener holds it
+
+    m.bridge_withdraw(0, 1);
+    m.run_interface_1(std::chrono::seconds{1});
+    EXPECT_FALSE(m.kit.talker_declared(0));
 }
 
 // A held re-declaration waits on the stream's MAAP block as on its interface: dropped while the block is
