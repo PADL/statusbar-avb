@@ -717,6 +717,20 @@ class AvbEntityKit
             listener_->set_interface_time_offset(avb_interface, offset_ns);
         }
     }
+    /// Whether open CRF input @p stream_index's uncertain timestamps still go to its consumer
+    /// (ListenerStreams::follow_crf_through_uncertainty); off by default. False without the input. Any thread.
+    auto follow_crf_through_uncertainty(uint16_t const stream_index, bool const follow) noexcept -> bool
+    {
+        return listener_ && listener_->follow_crf_through_uncertainty(stream_index, follow);
+    }
+    /// The stream timeline the redundant pairs are rendered on stepped by @p step_ns
+    /// (ListenerStreams::notify_timeline_step); nothing for an entity with no stream inputs. Any thread.
+    void notify_timeline_step(int64_t const step_ns) noexcept
+    {
+        if (listener_) {
+            listener_->notify_timeline_step(step_ns);
+        }
+    }
     /// Whether the inputs on AVB interface @p avb_interface may be rendered by their redundant pairs
     /// (ListenerStreams::set_interface_usable): false while the interface's time offset is not to be
     /// trusted. Nothing for an entity with no stream inputs. Any thread.
