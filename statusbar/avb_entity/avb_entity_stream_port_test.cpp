@@ -9,13 +9,16 @@
 #include "statusbar/avb_entity/avb_entity_stream_port.hpp"
 
 #include "statusbar/avb_entity/avb_entity_stream_rx_handler.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/net/net_error.hpp"
+#include "statusbar/net/net_tc_launch_time.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 
 using namespace statusbar;
 using namespace statusbar::avb_entity;
@@ -63,6 +66,66 @@ TEST(stream_port, a_test_port_opens_in_process_and_captures_the_frames_sent)
     port.close();
     EXPECT_FALSE(port.valid());
     EXPECT_TRUE(port.test_port() == nullptr);
+}
+
+// The xdp backend's frames go to the queue it is bound to; every other backend's go wherever the
+// interface's priority map sends the stream priority.
+TEST(stream_port, the_frames_reach_a_queue_by_the_stream_priority_or_by_the_queue_xdp_is_bound_to)
+{
+    using net::EthernetBackend;
+    using net::tc::TxQueuePath;
+    StreamPortConfig const config{.stream_pcp = 2, .xdp_queue = 9};
+    auto const same = [](TxQueuePath const& a, TxQueuePath const& b) {
+        return (a.bound_queue == b.bound_queue) && (a.priority == b.priority);
+    };
+    EXPECT_TRUE(same(tx_queue_path_of(EthernetBackend::rawnet, config), TxQueuePath{.priority = 2}));
+    EXPECT_TRUE(same(tx_queue_path_of(EthernetBackend::mmap, config), TxQueuePath{.priority = 2}));
+    EXPECT_TRUE(same(tx_queue_path_of(EthernetBackend::driver, config), TxQueuePath{.priority = 2}));
+    EXPECT_TRUE(same(tx_queue_path_of(EthernetBackend::xdp, config), TxQueuePath{.bound_queue = 9, .priority = 2}));
+    StreamPortConfig const past_any_queue{.stream_pcp = 3, .xdp_queue = 0x12345};
+    EXPECT_TRUE(same(tx_queue_path_of(EthernetBackend::xdp, past_any_queue), TxQueuePath{.bound_queue = 0xFFFF, .priority = 3}));
+}
+
+// A closed port and a test port are on no interface: nothing is read, and they reach no queue.
+TEST(stream_port, a_closed_port_and_a_test_port_reach_no_timed_queue_without_asking)
+{
+    StreamPort port;
+    auto const closed = port.untimed_frames_reach();
+    EXPECT_TRUE(closed.has_value() && (!closed->has_value()));
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    auto const test = port.untimed_frames_reach();
+    EXPECT_TRUE(test.has_value() && (!test->has_value()));
+}
+
+// What is said of it: a warning that names the queue and the cure for a launch-time queue, nothing
+// for none, and a debug line where the queues could not be read.
+TEST(stream_port, a_timed_queue_the_frames_reach_untimed_is_warned_of)
+{
+    using Reached = StatusValue<std::optional<net::tc::TimedQueue>>;
+    logging::LogChannel<4> channel{logging::lit("test"), logging::LogLevel::Debug};
+    log_untimed_frames_reach(channel.logger(), "eth7", Reached{std::nullopt});
+    EXPECT_FALSE(channel.drain_one().has_value());
+
+    log_untimed_frames_reach(channel.logger(), "eth7", Reached{net::tc::TimedQueue{.queue = 9, .etf_delta_ns = 150'000}});
+    auto const warned = channel.drain_one();
+    EXPECT_TRUE(warned.has_value());
+    if (logging::compiled_in && warned.has_value()) {
+        EXPECT_TRUE(warned->level == logging::LogLevel::Warning);
+        EXPECT_EQ(
+            warned->message(),
+            std::string{"stream port on eth7: TX queue 9 is in launch-time mode (an offloaded etf, delta 150000 ns) and this "
+                        "port gives its frames no launch time: they will leave late and sends will be refused "
+                        "(tx_commit_would_block). Remove the etf, or send by a queue without one"});
+    }
+
+    log_untimed_frames_reach(channel.logger(), "eth7", Reached{failure(net::NetError::not_supported)});
+    auto const unread = channel.drain_one();
+    EXPECT_TRUE(unread.has_value());
+    if (logging::compiled_in && unread.has_value()) {
+        EXPECT_TRUE(unread->level == logging::LogLevel::Debug);
+        EXPECT_TRUE(unread->message().starts_with("stream port on eth7: its TX queues were not read"));
+    }
+    EXPECT_FALSE(channel.drain_one().has_value());
 }
 
 TEST(stream_port, build_stream_frame_writes_a_tagged_avtp_header_then_the_payload)

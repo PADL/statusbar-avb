@@ -297,6 +297,7 @@ void AvbEntityAm824IO::open_stream_port()
             "stream port: {}{}",
             logging::embed<48>(stream_port_.describe()),
             stream_port_.serialized() ? logging::lit(", TX and RX serialised") : logging::lit(""));
+        log_untimed_frames_reach(host_.ctl_log(), config_.interface_name, stream_port_.untimed_frames_reach());
     }
 }
 

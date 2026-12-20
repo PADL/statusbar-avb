@@ -33,15 +33,19 @@
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_spin_lock.hpp"
+#include "statusbar/logging/logging.hpp"
 #include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/net/net_any_ethernet_port.hpp"
 #include "statusbar/net/net_error.hpp"
+#include "statusbar/net/net_tc_launch_time.hpp"
 #include "statusbar/net/net_test_port.hpp"
 #include "statusbar/net/net_xdp_avtp_rules.hpp"
 #include "statusbar/status/status.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -58,6 +62,19 @@ struct StreamPortConfig
     /// The NIC queue the xdp backend binds to.
     uint32_t xdp_queue{0};
 };
+
+/// How the frames of a port opened on @p backend from @p config come to one of the interface's TX
+/// queues: the xdp backend's are bound to its queue, every other's go by the stream priority.
+[[nodiscard]] inline auto tx_queue_path_of(net::EthernetBackend const backend, StreamPortConfig const& config) noexcept
+    -> net::tc::TxQueuePath
+{
+    if (backend != net::EthernetBackend::xdp) {
+        return net::tc::TxQueuePath{.priority = config.stream_pcp};
+    }
+    // A queue past the last a class can name is no queue of the interface: it reaches none.
+    auto const queue = static_cast<uint16_t>(std::min(config.xdp_queue, uint32_t{0xFFFF}));
+    return net::tc::TxQueuePath{.bound_queue = queue, .priority = config.stream_pcp};
+}
 
 /// The 802.1Q-tagged AVTP header of a stream frame.
 [[nodiscard]] inline auto stream_frame_header(
@@ -140,6 +157,7 @@ class StreamPort
         serialize_ = status.has_value() && !port_.tx_rx_independent();
         if (status) {
             ++generation_;
+            tx_queue_path_ = tx_queue_path_of(*backend, config);
         }
         return status;
     }
@@ -176,6 +194,17 @@ class StreamPort
     /// Whether TX and RX go through Guard's lock.
     [[nodiscard]] auto serialized() const noexcept -> bool { return serialize_; }
 
+    /// The launch-time queue this port's frames reach with no launch time on them, or nullopt
+    /// (net::AnyEthernetPort::untimed_frames_reach, asked with the queue or priority this port was
+    /// opened to send by). Nullopt without asking for a closed port, a test port, a port that gives
+    /// its frames their launch time, and on a platform whose ports pass no queueing discipline.
+    /// Where it asks, it reads the interface's qdiscs through a socket of its own: for the thread
+    /// that opened the port, not for a real-time one.
+    [[nodiscard]] auto untimed_frames_reach() const -> StatusValue<std::optional<net::tc::TimedQueue>>
+    {
+        return port_.untimed_frames_reach(tx_queue_path_);
+    }
+
     /// The port. Take a Guard around any use from a thread that is not the
     /// only one using it.
     [[nodiscard]] auto port() noexcept -> net::AnyEthernetPort& { return port_; }
@@ -194,6 +223,31 @@ class StreamPort
     itc::SpinLock lock_{};
     bool serialize_{false};
     uint32_t generation_{0};
+    net::tc::TxQueuePath tx_queue_path_{};
 };
+
+/// What StreamPort::untimed_frames_reach() found for the port on @p interface_name, on @p log: a
+/// warning for a launch-time queue, a debug line for qdiscs that could not be read, and nothing for
+/// a port whose frames reach no such queue.
+inline void log_untimed_frames_reach(
+    logging::Logger log, std::string_view const interface_name, StatusValue<std::optional<net::tc::TimedQueue>> const& reached)
+{
+    if (!reached) {
+        log.debug(
+            "stream port on {}: its TX queues were not read, so a launch-time queue would go unnoticed: {}",
+            logging::embed<16>(interface_name),
+            logging::embed<40>(reached.error().message()));
+        return;
+    }
+    if (reached->has_value()) {
+        log.warning(
+            "stream port on {}: TX queue {} is in launch-time mode (an offloaded etf, delta {} ns) and this port gives "
+            "its frames no launch time: they will leave late and sends will be refused (tx_commit_would_block). Remove "
+            "the etf, or send by a queue without one",
+            logging::embed<16>(interface_name),
+            (*reached)->queue,
+            (*reached)->etf_delta_ns);
+    }
+}
 
 }  // namespace statusbar::avb_entity

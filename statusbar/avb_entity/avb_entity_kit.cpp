@@ -2767,6 +2767,7 @@ void AvbEntityKit::open_stream_port_on(uint16_t const avb_interface)
             avb_interface,
             logging::embed<48>(port.describe()),
             port.serialized() ? logging::lit(", TX and RX serialised") : logging::lit(""));
+        log_untimed_frames_reach(host_.ctl_log(), interface_name(avb_interface), port.untimed_frames_reach());
     }
 }
 
