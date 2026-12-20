@@ -1238,7 +1238,8 @@ class AvbEntityKit
     /// stream declaring afresh with the format in force when its interface is Ready. end_cycle() calls it.
     void run_held_work(int64_t now_ns);
     /// The storage handler's SET_STREAM_FORMAT and SET_SAMPLING_RATE hooks (the latter re-times AUDIO_UNIT 0's
-    /// streams at its rate through the former, all or none: docs/AVB_ENTITY_KIT.md).
+    /// streams at its rate through the former, all or none: docs/AVB_ENTITY_KIT.md). One of a redundant pair
+    /// changes both (Milan v1.3 Section 8.3.2.3.1).
     [[nodiscard]] auto change_stream_format(uint16_t descriptor_type, uint16_t descriptor_index, uint64_t format) -> uint8_t;
     /// Whether a SET_STREAM_FORMAT of @p type re-shapes the kit's engines (kit_data_plane, and for an
     /// input the entity's format hook); else on_stream_format_changed() applies.
@@ -1496,6 +1497,27 @@ class AvbEntityKit
         -> std::vector<nanoavb::DynamicAudioMapping>;
     /// change_stream_format() for a known stream whose format changes: checks, installs, announces.
     [[nodiscard]] auto reformat_stream(uint16_t type, StreamSpec& spec, StreamSpec const& updated) -> uint8_t;
+    /// The kit's spec of stream (@p type, @p index); null for a stream the kit does not run.
+    [[nodiscard]] auto kit_stream_spec(uint16_t type, uint16_t index) noexcept -> StreamSpec*;
+    /// reformat_stream() for one of a redundant pair (Milan v1.3 Section 8.3.2.3.1): both streams and both
+    /// descriptors change to @p format, or neither does; the peer's change notified after the response.
+    [[nodiscard]] auto reformat_pair(uint16_t type, StreamSpec& spec, StreamSpec& peer, uint64_t format) -> uint8_t;
+    /// reformat_pair()'s checks: the peer lists @p format and neither stream refuses it; SUCCESS if none refuses.
+    [[nodiscard]] auto pair_format_refusal(uint16_t type, StreamSpec const& spec, StreamSpec const& peer, uint64_t format) const
+        -> uint8_t;
+    /// reformat_pair()'s install: @p spec, then @p peer; @p spec put back when @p peer refuses.
+    [[nodiscard]] auto install_pair_format(uint16_t type, StreamSpec& spec, StreamSpec& peer, uint64_t format) -> uint8_t;
+    /// The commanded stream put back to @p original after its peer refused; where that is refused too, logged, and
+    /// its descriptor set to the format it is left at (the handler records nothing for a refused command).
+    void restore_commanded_format(uint16_t type, StreamSpec& spec, StreamSpec const& original);
+    /// A pair's peer alone changed to @p format, its commanded stream already at it (a pair left split): checked,
+    /// installed and announced as reformat_stream(), its descriptor following.
+    [[nodiscard]] auto reformat_peer(uint16_t type, StreamSpec& peer, uint64_t format) -> uint8_t;
+    /// Stream (@p type, @p index), not the commanded one, at @p format after its announcement: an input's descriptor set
+    /// (an output's announcement sets its own), its SET_STREAM_FORMAT notified after the response.
+    void follow_peer_descriptor(uint16_t type, uint16_t index, uint64_t format);
+    /// reformat_pair()'s announcements of both streams, their formats @p before (commanded, peer) and now.
+    void announce_pair_format(uint16_t type, std::pair<uint64_t, uint64_t> before, StreamSpec const& spec, StreamSpec const& peer);
     /// The AEM status refusing @p spec's change to @p updated (Milan v1.2 Section 5.4.2.7); SUCCESS if none.
     [[nodiscard]] auto stream_format_refusal(bool output, StreamSpec const& spec, StreamSpec const& updated) const -> uint8_t;
     /// Whether the port maps let a stream adopt @p updated (Milan v1.2 Section 5.4.2.27).
