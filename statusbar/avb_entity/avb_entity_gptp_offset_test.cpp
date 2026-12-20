@@ -97,9 +97,9 @@ TEST(gptp_offset_gate, an_interface_is_usable_once_its_offset_has_stood_for_the_
     EXPECT_TRUE(gate.tell(T0 + (5 * HOLD) + 10, true, basis));
 }
 
-// The offset's basis changes with a step the tracker followed and with a grandmaster change on either
-// network; each starts the hold again. A grandmaster change is known before the clock moves, and the
-// step that follows it starts the hold once more.
+// The offset's basis changes with a step the tracker followed and with a grandmaster that comes into
+// force on either network; each starts the hold again. A grandmaster change is known before the clock
+// moves, and the step that follows it starts the hold once more.
 TEST(gptp_offset_gate, a_step_or_a_grandmaster_change_on_either_network_starts_the_hold_again)
 {
     using statusbar::avb_entity::GptpOffsetGate;
@@ -127,6 +127,82 @@ TEST(gptp_offset_gate, a_step_or_a_grandmaster_change_on_either_network_starts_t
     EXPECT_FALSE(gate.tell((40 * HOLD) + (HOLD / 2), true, basis));
     EXPECT_FALSE(gate.tell(41 * HOLD, true, basis));
     EXPECT_TRUE(gate.tell((41 * HOLD) + (HOLD / 2), true, basis));
+}
+
+// Interface 0's network fails: its grandmaster is lost and interface 1's leg is the only one its pairs
+// have. Interface 0's clock runs on unstepped, so the offset stands and interface 1 stays usable
+// through the loss, for as long as it lasts.
+TEST(gptp_offset_gate, interface_0_losing_its_grandmaster_holds_nothing)
+{
+    using statusbar::avb_entity::GptpOffsetGate;
+    constexpr int64_t HOLD = GptpOffsetGate::HOLD_NS;
+    GptpOffsetGate::Basis basis{.steps = 0, .grandmaster_0 = 0xA0, .grandmaster = 0xB0};
+    GptpOffsetGate gate{};
+    EXPECT_FALSE(gate.tell(0, true, basis));
+    EXPECT_TRUE(gate.tell(HOLD, true, basis));
+
+    basis.grandmaster_0 = 0;  // interface 0 lost its grandmaster
+    EXPECT_TRUE(gate.tell(HOLD + 1, true, basis));
+    EXPECT_TRUE(gate.tell(HOLD + (HOLD / 2), true, basis));
+    EXPECT_TRUE(gate.tell(50 * HOLD, true, basis));
+}
+
+// The grandmaster interface 0 follows after a loss starts the hold, whether it is the one it had or
+// another: its clock is about to be moved onto that grandmaster's time.
+TEST(gptp_offset_gate, the_grandmaster_interface_0_follows_after_a_loss_starts_the_hold)
+{
+    using statusbar::avb_entity::GptpOffsetGate;
+    constexpr int64_t HOLD = GptpOffsetGate::HOLD_NS;
+    for (uint64_t const next : {uint64_t{0xA0}, uint64_t{0xA1}}) {
+        GptpOffsetGate::Basis basis{.steps = 0, .grandmaster_0 = 0xA0, .grandmaster = 0xB0};
+        GptpOffsetGate gate{};
+        EXPECT_FALSE(gate.tell(0, true, basis));
+        EXPECT_TRUE(gate.tell(HOLD, true, basis));
+        basis.grandmaster_0 = 0;
+        EXPECT_TRUE(gate.tell(2 * HOLD, true, basis));
+
+        basis.grandmaster_0 = next;
+        EXPECT_FALSE(gate.tell(3 * HOLD, true, basis));
+        EXPECT_FALSE(gate.tell((4 * HOLD) - 1, true, basis));
+        EXPECT_TRUE(gate.tell(4 * HOLD, true, basis));
+    }
+}
+
+// A hold that was running when interface 0 lost its grandmaster runs on to its end from where it
+// started: the loss neither ends it early nor starts it again.
+TEST(gptp_offset_gate, a_hold_under_way_runs_on_through_interface_0s_loss)
+{
+    using statusbar::avb_entity::GptpOffsetGate;
+    constexpr int64_t HOLD = GptpOffsetGate::HOLD_NS;
+    GptpOffsetGate::Basis basis{.steps = 0, .grandmaster_0 = 0xA0, .grandmaster = 0xB0};
+    GptpOffsetGate gate{};
+    EXPECT_FALSE(gate.tell(0, true, basis));
+    EXPECT_TRUE(gate.tell(HOLD, true, basis));
+
+    basis.steps = 1;  // a step followed: a hold starts
+    EXPECT_FALSE(gate.tell(10 * HOLD, true, basis));
+    basis.grandmaster_0 = 0;  // and interface 0 loses its grandmaster half way through it
+    EXPECT_FALSE(gate.tell((10 * HOLD) + (HOLD / 2), true, basis));
+    EXPECT_FALSE(gate.tell((11 * HOLD) - 1, true, basis));
+    EXPECT_TRUE(gate.tell(11 * HOLD, true, basis));
+}
+
+// Interface 1 losing its own grandmaster is another matter: its clock no longer follows the network
+// its streams are on. The runner tells the gate no measurement then; told the basis alone, the gate
+// holds as for any change of that grandmaster.
+TEST(gptp_offset_gate, the_interface_losing_its_own_grandmaster_starts_the_hold)
+{
+    using statusbar::avb_entity::GptpOffsetGate;
+    constexpr int64_t HOLD = GptpOffsetGate::HOLD_NS;
+    GptpOffsetGate::Basis basis{.steps = 0, .grandmaster_0 = 0xA0, .grandmaster = 0xB0};
+    GptpOffsetGate gate{};
+    EXPECT_FALSE(gate.tell(0, true, basis));
+    EXPECT_TRUE(gate.tell(HOLD, true, basis));
+
+    basis.grandmaster = 0;
+    EXPECT_FALSE(gate.tell(2 * HOLD, true, basis));
+    EXPECT_FALSE(gate.tell((3 * HOLD) - 1, true, basis));
+    EXPECT_TRUE(gate.tell(3 * HOLD, true, basis));
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_gptp_offset_test)

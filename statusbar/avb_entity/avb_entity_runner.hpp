@@ -835,7 +835,8 @@ class EntityMainLoop
 
     /// Interface 1's inputs are kept from their redundant pairs until its offset can be trusted
     /// (GptpOffsetGate): measured, with a grandmaster on interface 1, and on one basis for the gate's hold,
-    /// with no step followed and no grandmaster changed on either network.
+    /// with no step followed and no grandmaster come into force on either network. Interface 0 losing
+    /// its grandmaster holds nothing: interface 1's leg may then be the only one a pair has.
     void gate_interface_1(std::chrono::steady_clock::time_point const now, bool const measured)
     {
         GptpOffsetGate::Basis const basis{

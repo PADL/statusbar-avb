@@ -79,10 +79,14 @@ class GptpOffsetTracker
 
 /// Whether an AVB interface's inputs may be rendered by their redundant pairs, by the offset in force
 /// (ListenerStreams::set_interface_usable). The offset is trusted once it has been measured, cycle after
-/// cycle, on one unchanged basis for HOLD_NS: with no step followed and no grandmaster changed on either
-/// network. Until then a leg read by it could look newer than its pair and silence the leg that is right.
-/// A grandmaster change is known before the clock that follows it has moved, so the hold starts there
-/// and starts again at the step.
+/// cycle, on one unchanged basis for HOLD_NS: with no step followed and no grandmaster come into force
+/// on either network. Until then a leg read by it could look newer than its pair and silence the leg
+/// that is right. A grandmaster that comes into force is known before the clock that follows it has
+/// moved, so the hold starts there and starts again at the step.
+///
+/// Interface 0 losing its grandmaster starts no hold. Its clock runs on from where it was, so the
+/// offset measured against it stands, and that is when the other interface's leg of a pair may be the
+/// only one left. The grandmaster interface 0 follows next, the same one or another, starts the hold.
 ///
 /// Told the time: tell() takes a monotonic count the loop read.
 class GptpOffsetGate
@@ -107,14 +111,22 @@ class GptpOffsetGate
             since_.reset();
             return false;
         }
-        if (!since_ || !(basis == basis_)) {
+        if ((!since_) || changed(basis)) {
             since_ = now_ns;
-            basis_ = basis;
         }
-        return now_ns - *since_ >= HOLD_NS;
+        basis_ = basis;
+        return (now_ns - *since_) >= HOLD_NS;
     }
 
   private:
+    /// Whether @p basis is another than the one in force: a step followed, another grandmaster or none
+    /// on the interface itself, or a grandmaster come into force on interface 0.
+    [[nodiscard]] auto changed(Basis const& basis) const noexcept -> bool
+    {
+        bool const interface_0_follows_another = (basis.grandmaster_0 != basis_.grandmaster_0) && (basis.grandmaster_0 != 0);
+        return (basis.steps != basis_.steps) || (basis.grandmaster != basis_.grandmaster) || interface_0_follows_another;
+    }
+
     std::optional<int64_t> since_{};  ///< when the basis in force was first measured
     Basis basis_{};
 };
