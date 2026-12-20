@@ -146,7 +146,8 @@ class AvbEntityToneGenerator
     /// See AvbEntityKit::tell_link_speed.
     void tell_link_speed(uint32_t const mbps) noexcept { kit_.tell_link_speed(mbps); }
     [[nodiscard]] auto is_ready() const noexcept -> bool { return kit_.host().is_ready(); }
-    [[nodiscard]] auto state_string() const -> std::string_view { return kit_.host().state_string(); }
+    /// The entity's state: that of the AVB interface that has come furthest (AvbEntityHost::entity_state_string).
+    [[nodiscard]] auto state_string() const -> std::string_view { return kit_.host().entity_state_string(); }
     /// What the entity's stream ports refused on the real-time data path (AvbEntityKit::port_refusals).
     [[nodiscard]] auto port_refusals() const noexcept -> PortRefusals { return kit_.port_refusals(); }
     auto print_state() const -> void;

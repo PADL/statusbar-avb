@@ -7152,6 +7152,56 @@ TEST(avb_entity_kit_two_interfaces, each_interface_comes_up_on_its_own_link_and_
     EXPECT_EQ(departures(sent1), size_t{1});  // as after a Link Down on one (5.6.3.5.8)
 }
 
+// The entity's state is that of the interface that has come furthest. An entity on two networks that
+// loses one is Ready while the other is: its streams there flow.
+TEST(avb_entity_kit_two_interfaces, the_entity_is_ready_while_any_interface_is)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+    KitUnderTest kit{make_config(2, "milan13")};
+    auto& host = kit->host();
+    EXPECT_TRUE(host.add_avb_interface("no-such-interface-1").has_value());
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    // The entity's state, then interface 0's and interface 1's.
+    auto const states = [&host] {
+        return std::array<std::string, 3>{
+            std::string{host.entity_state_string()}, std::string{host.state_string(0)}, std::string{host.state_string(1)}};
+    };
+    using States = std::array<std::string, 3>;
+    EXPECT_TRUE(states()[0] == states()[1]);  // neither link is up: the state both are in
+
+    host.on_link_up(1, TimePoint{seconds{2}});
+    EXPECT_TRUE((states()[0] == "Init") && (states()[2] == "Init"));  // one waits for gPTP, the other for its link
+    host.on_link_up(0, TimePoint{seconds{2}});
+    host.on_gptp_announce(0, TimePoint{seconds{3}}, true);
+    host.on_gptp_announce(1, TimePoint{seconds{3}}, true);
+    EXPECT_TRUE((states() == States{"Ready", "Ready", "Ready"}));
+
+    host.on_link_down(0, TimePoint{seconds{4}});  // interface 0's network fails
+    EXPECT_TRUE((states() == States{"Ready", "Down", "Ready"}));
+    host.on_gptp_announce(1, TimePoint{seconds{5}}, false);  // and interface 1 loses its grandmaster
+    EXPECT_TRUE((states() == States{"Degraded", "Down", "Degraded"}));
+    host.on_link_up(0, TimePoint{seconds{6}});  // streams held over on 1 are further than a wait for gPTP on 0
+    EXPECT_TRUE((states() == States{"Degraded", "Init", "Degraded"}));
+    host.on_gptp_announce(0, TimePoint{seconds{7}}, true);
+    EXPECT_TRUE((states() == States{"Ready", "Ready", "Degraded"}));
+
+    host.on_link_down(1, TimePoint{seconds{8}});
+    EXPECT_TRUE((states() == States{"Ready", "Ready", "Down"}));
+    host.on_link_down(0, TimePoint{seconds{8}});
+    EXPECT_TRUE((states() == States{"Down", "Down", "Down"}));
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{9}}));
+
+    // On one interface the entity's state is that interface's.
+    KitUnderTest single{make_config(2, "milan13")};
+    EXPECT_TRUE(single.start(TimePoint{seconds{1}}));
+    single->host().on_link_up(0, TimePoint{seconds{2}});
+    EXPECT_TRUE(single->host().entity_state_string() == single->host().state_string());
+    single->host().on_gptp_announce(0, TimePoint{seconds{3}}, true);
+    EXPECT_TRUE(single->host().entity_state_string() == "Ready");
+    EXPECT_TRUE(single.stop(TimePoint{seconds{4}}));
+}
+
 // The gPTP lock timeout and the ADP hold are of their interface.
 TEST(avb_entity_kit_two_interfaces, the_lock_timeout_and_the_adp_hold_are_of_their_interface)
 {

@@ -127,7 +127,8 @@ class AvbEntityTones
     void tell_realtime(int64_t const realtime_ns) noexcept { kit_.tell_realtime(realtime_ns); }
     /// See AvbEntityKit::tell_link_speed.
     void tell_link_speed(uint32_t const mbps) noexcept { kit_.tell_link_speed(mbps); }
-    [[nodiscard]] auto state_string() const -> std::string_view { return kit_.host().state_string(); }
+    /// The entity's state: that of the AVB interface that has come furthest (AvbEntityHost::entity_state_string).
+    [[nodiscard]] auto state_string() const -> std::string_view { return kit_.host().entity_state_string(); }
     /// What the entity's stream ports refused on the real-time data path (AvbEntityKit::port_refusals).
     [[nodiscard]] auto port_refusals() const noexcept -> PortRefusals { return kit_.port_refusals(); }
     void print_state() const;

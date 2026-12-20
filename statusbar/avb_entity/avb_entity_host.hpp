@@ -242,6 +242,11 @@ class AvbEntityHost
     /// again.
     [[nodiscard]] auto streams_up(uint16_t avb_interface = 0) const noexcept -> bool;
     [[nodiscard]] auto state_string(uint16_t avb_interface = 0) const -> std::string_view;
+    /// The entity's state: that of the AVB interface that has come furthest, Ready before Degraded
+    /// before Init before Down before Start. Each interface is Ready on its own (Milan v1.3 8.3.4),
+    /// so an entity on two networks that loses one is Ready while the other is, its streams there
+    /// flowing. On one interface it is state_string().
+    [[nodiscard]] auto entity_state_string() const -> std::string_view;
 
     // --- Control-plane access for the entity's stream wiring -------------------
     [[nodiscard]] auto components() noexcept -> nanoavb::NanoAvbComponents& { return components_; }

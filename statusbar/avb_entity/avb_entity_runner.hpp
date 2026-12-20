@@ -999,7 +999,7 @@ class EntityMainLoop
         }
     }
 
-    // Interface 0's state this cycle, its changes logged.
+    // The entity's state this cycle, its changes logged.
     void watch_state()
     {
         auto const current_state = entity.state_string();
@@ -1214,12 +1214,24 @@ inline void format_media_duration_to(std::string& out, MainLoopResult const& res
 template <typename Entity>
 void print_final_entity_and_stats(Entity const& entity, MainLoopResult const& result, bool dump_stats);
 
+/// The entity's state and, for an entity on more than one AVB interface, each interface's.
+template <typename Entity>
+void print_entity_states(Entity const& entity)
+{
+    auto log = logging::console();
+    log.status("  Entity State:    {}", logging::static_str(entity.state_string()));
+    auto const count = avb_interfaces_of(entity);
+    for (uint16_t i = 0; (count > 1) && (i < count); ++i) {
+        log.status("  Interface {} State: {}", i, logging::static_str(entity_state(entity, i)));
+    }
+}
+
 template <typename Entity>
 void print_final_status(Entity const& entity, MainLoopResult const& result, bool const dump_stats)
 {
     auto log = logging::console();
     log.status("=== Final Status ===");
-    log.status("  Entity State:    {}", logging::static_str(entity.state_string()));
+    print_entity_states(entity);
     log.status("  Timer Recovery:  {}", result.recovery_count);
     log.status("  Missed Cycles:   {}", result.missed_cycles);
     print_final_entity_and_stats(entity, result, dump_stats);

@@ -712,23 +712,62 @@ auto AvbEntityHost::streams_up(uint16_t const avb_interface) const noexcept -> b
     return state == nanoavb::supervisor_sm::Def::State::Ready || state == nanoavb::supervisor_sm::Def::State::Degraded;
 }
 
-auto AvbEntityHost::state_string(uint16_t const avb_interface) const -> std::string_view
+namespace {
+
+using SupervisorState = nanoavb::supervisor_sm::Def::State;
+
+[[nodiscard]] auto state_name(SupervisorState const state) -> std::string_view
 {
-    using nanoavb::supervisor_sm::Def;
-    switch (run(avb_interface).supervisor.current_state()) {
-        case Def::State::Start:
+    switch (state) {
+        case SupervisorState::Start:
             return "Start";
-        case Def::State::Down:
+        case SupervisorState::Down:
             return "Down";
-        case Def::State::Init:
+        case SupervisorState::Init:
             return "Init";
-        case Def::State::Ready:
+        case SupervisorState::Ready:
             return "Ready";
-        case Def::State::Degraded:
+        case SupervisorState::Degraded:
             return "Degraded";
         default:
             return "Unknown";
     }
+}
+
+/// How far an interface in @p state has come: more is further (entity_state_string).
+[[nodiscard]] auto state_rank(SupervisorState const state) -> int
+{
+    switch (state) {
+        case SupervisorState::Ready:
+            return 4;
+        case SupervisorState::Degraded:
+            return 3;
+        case SupervisorState::Init:
+            return 2;
+        case SupervisorState::Down:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+}  // namespace
+
+auto AvbEntityHost::state_string(uint16_t const avb_interface) const -> std::string_view
+{
+    return state_name(run(avb_interface).supervisor.current_state());
+}
+
+auto AvbEntityHost::entity_state_string() const -> std::string_view
+{
+    auto furthest = run(0).supervisor.current_state();
+    for (size_t i = 1; i < avb_interface_count(); ++i) {
+        auto const state = run(static_cast<uint16_t>(i)).supervisor.current_state();
+        if (state_rank(state) > state_rank(furthest)) {
+            furthest = state;
+        }
+    }
+    return state_name(furthest);
 }
 
 //

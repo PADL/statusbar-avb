@@ -381,6 +381,31 @@ TEST(am824_aaf_bridge, a_redundant_pair_sends_the_same_audio_on_both_interfaces)
     EXPECT_TRUE(!primary.empty() && primary == secondary);
 }
 
+// The bridge's state is the entity's: Ready while either network's interface is, whichever it is.
+TEST(am824_aaf_bridge, the_bridge_on_two_interfaces_is_ready_while_either_is)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+    auto config = config_with("entity_am824_aaf_bridge_redundant.bin");
+    config.interface_mac = BridgeUnderTest::port_mac(0);
+    config.further_interfaces.push_back({.name = "no-such-interface-1", .mac = BridgeUnderTest::port_mac(1)});
+    BridgeUnderTest bridge{std::move(config), true};
+    EXPECT_TRUE(bridge.started());
+    for (uint16_t const i : {uint16_t{0}, uint16_t{1}}) {
+        bridge->on_link_up(i, sm::TimePoint{seconds{100}});
+        bridge->on_gptp_announce(i, sm::TimePoint{seconds{101}}, true);
+    }
+    EXPECT_TRUE(bridge->state_string() == "Ready");
+
+    bridge->on_link_down(0, sm::TimePoint{seconds{102}});  // interface 0's network fails
+    EXPECT_TRUE(bridge->state_string(0) == "Down");
+    EXPECT_TRUE(bridge->state_string(1) == "Ready");
+    EXPECT_TRUE(bridge->state_string() == "Ready");
+
+    bridge->on_link_down(1, sm::TimePoint{seconds{103}});
+    EXPECT_TRUE(bridge->state_string() == "Down");
+}
+
 namespace {
 
 /// The redundant bridge model, on two interfaces, its inputs left unconnected.
