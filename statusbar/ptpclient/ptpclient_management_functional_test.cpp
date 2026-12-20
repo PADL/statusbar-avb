@@ -18,10 +18,12 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <sys/socket.h>
@@ -97,6 +99,9 @@ struct Ptp4l
             if (message) {
                 seen.push_back(Received{message->management_id, message->action, message->transport_specific});
             }
+            if (auto const* const asked = message ? std::get_if<SubscribeEventsNp>(&message->data) : nullptr) {
+                subscription = *asked;
+            }
         }
     }
 
@@ -110,6 +115,7 @@ struct Ptp4l
 
     std::string path;
     int fd;
+    std::optional<SubscribeEventsNp> subscription;  ///< the last SUBSCRIBE_EVENTS_NP a client sent
     sockaddr_un from{};
     socklen_t from_length{0};
 };
@@ -133,6 +139,16 @@ auto held_subscription(uint16_t const duration_s, bool const cmlds = false) -> s
 }
 
 constexpr int64_t SECOND = 1'000'000'000;
+
+/// A TIME_STATUS_NP notification whose master offset is @p offset_ns.
+auto time_status_message(int64_t const offset_ns) -> std::vector<uint8_t>
+{
+    std::vector<uint8_t> data(TimeStatusNp::SIZE);
+    for (size_t i = 0; i < 8; ++i) {
+        data[i] = static_cast<uint8_t>(static_cast<uint64_t>(offset_ns) >> (56 - (8 * i)));
+    }
+    return response(management_id::time_status_np, data);
+}
 
 }  // namespace
 
@@ -268,6 +284,117 @@ TEST(ptp_management, client_receives_notifications)
     EXPECT_EQ(calls, after);
     EXPECT_TRUE(c.state().time_status.has_value());
     client->reset();
+    std::filesystem::remove_all(dir);
+}
+
+// With a servo stability rule the client subscribes to time_sync and reports the servo settled once the rule's
+// number of clock updates in a row are within its offset; a settled servo is unsettled only by an update beyond the
+// unsettle bound, and by a new parent or grandmaster. Its own grandmaster after a followed one is not settled.
+TEST(ptp_management, client_follows_servo_stability_from_time_sync)
+{
+    auto const dir = socket_dir("servo");
+    Ptp4l ptp4l{dir};
+    std::vector<std::optional<bool>> reported;
+    auto client = PtpManagementClient::create(
+        PtpManagementConfig{
+            .uds_address = ptp4l.path,
+            .servo_stability = ServoStability{.offset_ns = 1'000, .updates = 3, .unsettle_offset_ns = 20'000}},
+        [&](PtpManagementState const& state) { reported.push_back(state.servo_stable); });
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    c.handle(PARENT_RESPONSE, 10);  // following GM
+    (void)ptp4l.drain();
+    EXPECT_TRUE(ptp4l.subscription && ptp4l.subscription->has(ManagementEvent::time_sync));
+    EXPECT_TRUE(c.state().servo_stable == false);
+    size_t const before = reported.size();
+    c.handle(time_status_message(-900), 20);
+    c.handle(time_status_message(1'000), 21);
+    EXPECT_EQ(reported.size(), before);  // two of three: unsettled still, nothing to report
+    c.handle(time_status_message(40), 22);
+    EXPECT_TRUE(reported.size() == before + 1 && reported.back() == true);
+    c.handle(time_status_message(1'200), 23);  // a settled servo's outlier, inside the unsettle bound
+    EXPECT_TRUE(reported.size() == before + 1 && c.state().servo_stable == true);
+    c.handle(time_status_message(-50'000), 24);  // a step-sized offset
+    EXPECT_TRUE(reported.back() == false);
+    c.handle(time_status_message(5), 25);
+    c.handle(time_status_message(5), 26);
+    c.handle(time_status_message(5), 27);
+    EXPECT_TRUE(reported.back() == true);
+    auto via_other_port = std::vector<uint8_t>(PARENT_RESPONSE.begin() + 54, PARENT_RESPONSE.end());
+    via_other_port[9] ^= 0x01U;  // parentPortIdentity's portNumber: the same grandmaster through another parent
+    c.handle(response(management_id::parent_data_set, via_other_port), 28);
+    EXPECT_TRUE(reported.back() == false);
+    c.handle(time_status_message(5), 29);
+    c.handle(time_status_message(5), 30);
+    c.handle(time_status_message(5), 31);
+    EXPECT_TRUE(reported.back() == true);
+    ieee::Eui64 const other{0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x65, 0x43, 0x21};
+    c.handle(response(management_id::parent_data_set, parent_data(other)), 32);  // a new grandmaster: the servo again
+    EXPECT_TRUE(reported.back() == false);
+    ieee::Eui64 const own{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0xAA, 0xBB, 0xCC};
+    c.handle(response(management_id::parent_data_set, parent_data(own)), 40);  // its own, after following one
+    EXPECT_TRUE(c.state().status == PtpManagementStatus::no_grandmaster && c.state().servo_stable == false);
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
+// A ptp4l that has been its own grandmaster since it was found reads settled (nothing steers its clock); once it hears
+// a grandmaster it reads unsettled until the servo settles, so a LISTENING -> MASTER -> SLAVE re-lock opens nothing early.
+TEST(ptp_management, an_own_grandmaster_is_settled_only_until_another_is_followed)
+{
+    auto const dir = socket_dir("servo-own");
+    Ptp4l ptp4l{dir};
+    std::vector<std::optional<bool>> reported;
+    auto client = PtpManagementClient::create(
+        PtpManagementConfig{.uds_address = ptp4l.path, .servo_stability = ServoStability{.offset_ns = 1'000, .updates = 2}},
+        [&](PtpManagementState const& state) { reported.push_back(state.servo_stable); });
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    ieee::Eui64 const own{0x00, 0x1B, 0x21, 0xFF, 0xFE, 0xAA, 0xBB, 0xCC};
+    c.handle(response(management_id::parent_data_set, parent_data(own)), 10);  // LISTENING, then MASTER: its own
+    EXPECT_TRUE(c.state().status == PtpManagementStatus::no_grandmaster && c.state().servo_stable == true);
+    c.handle(PARENT_RESPONSE, 20);  // a grandmaster's Announce received: UNCALIBRATED, then SLAVE at the servo's first lock
+    EXPECT_TRUE(reported.back() == false);
+    c.handle(time_status_message(10), 21);
+    c.handle(time_status_message(10), 22);
+    EXPECT_TRUE(reported.back() == true);
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
+// A zero offset disables the rule, as linuxptp's servo_offset_threshold: nothing of it is subscribed or reported, and
+// no rule is the default. A negative offset, no updates or an unsettle bound under the offset is refused.
+TEST(ptp_management, a_zero_servo_offset_follows_nothing)
+{
+    auto const dir = socket_dir("servo-off");
+    Ptp4l ptp4l{dir};
+    for (auto const& rule : {ServoStability{}, ServoStability{.offset_ns = 0, .updates = 0}}) {
+        ptp4l.subscription.reset();
+        auto plain = PtpManagementClient::create(
+            PtpManagementConfig{.uds_address = ptp4l.path, .servo_stability = rule}, [](PtpManagementState const&) {});
+        EXPECT_TRUE(plain.has_value());
+        if (plain) {
+            (*plain)->handle(PARENT_RESPONSE, 10);
+            (void)ptp4l.drain();
+            (*plain)->handle(time_status_message(0), 20);
+            EXPECT_TRUE(ptp4l.subscription && !ptp4l.subscription->has(ManagementEvent::time_sync));
+            EXPECT_FALSE((*plain)->state().servo_stable.has_value());
+        }
+    }
+    for (auto const& rule :
+         {ServoStability{.offset_ns = -1},
+          ServoStability{.offset_ns = 1'000, .updates = 0},
+          ServoStability{.offset_ns = 1'000, .unsettle_offset_ns = 999}}) {
+        EXPECT_FALSE(PtpManagementClient::create(
+                         PtpManagementConfig{.uds_address = ptp4l.path, .servo_stability = rule}, [](PtpManagementState const&) {})
+                         .has_value());
+    }
     std::filesystem::remove_all(dir);
 }
 
