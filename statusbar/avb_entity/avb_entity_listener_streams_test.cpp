@@ -1363,6 +1363,193 @@ TEST(listener_two_interfaces, a_crf_pair_holds_at_once_when_both_networks_go_unc
     EXPECT_EQ(fed, 1);
 }
 
+// Milan v1.3 8.3.2.1.3 with a followed CRF pair: a leg with tu set never feeds the pair while the other leg feeds
+// it with certain timestamps, whichever arrives first; only with the other leg silent past PAIR_LEG_SILENT do the
+// uncertain timestamps feed it, and no hold is told. The secondary's own consumer, not followed, still holds.
+TEST(listener_two_interfaces, a_followed_crf_pair_accepts_uncertain_timestamps_only_from_a_leg_alone)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+    std::vector<uint64_t> fed{};
+    ls.set_crf(1, StreamCrfFn{[&fed](uint64_t const ts, uint16_t, int64_t, bool, uint32_t) { fed.push_back(ts); }});
+    int pair_holds = 0;
+    int secondary_holds = 0;
+    EXPECT_TRUE(ls.set_timestamp_hold(1, [&pair_holds] { ++pair_holds; }));
+    EXPECT_TRUE(ls.set_timestamp_hold(2, [&secondary_holds] { ++secondary_holds; }));
+    EXPECT_TRUE(ls.follow_crf_through_uncertainty(1, true));
+
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr uint64_t PERIOD = 2'000'000;
+    constexpr uint64_t SHIFTED = 7'000;  // the uncertain leg's stamps, a little off the trusted leg's
+    auto const at = [NOW](uint64_t const k) { return static_cast<uint64_t>(NOW.count()) + (k * PERIOD); };
+    auto const rx = [NOW](uint64_t const k) { return NOW + avtp::Nanoseconds{static_cast<int64_t>(k * PERIOD)}; };
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(0)), rx(0));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(0)), rx(0));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(1) + SHIFTED, false, true), rx(1));  // first, uncertain
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(1)), rx(1));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(2)), rx(2));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(2) + SHIFTED, false, true), rx(2));
+    EXPECT_TRUE((fed == std::vector<uint64_t>{at(0), at(1), at(2)}));
+    EXPECT_EQ(pair_holds, 0);
+    EXPECT_EQ(secondary_holds, 2);
+
+    // The primary's network fails: past PAIR_LEG_SILENT the secondary's uncertain timestamps feed the pair.
+    uint64_t const silent = static_cast<uint64_t>(ListenerStreams::PAIR_LEG_SILENT.count()) / PERIOD;
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(2 + silent) + SHIFTED, false, true), rx(2 + silent));
+    EXPECT_EQ(fed.size(), size_t{3});
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(3 + silent) + SHIFTED, false, true), rx(3 + silent));
+    EXPECT_TRUE(fed.size() == 4 && fed.back() == at(3 + silent) + SHIFTED);
+    EXPECT_EQ(pair_holds, 0);
+}
+
+// With both legs of a followed CRF pair uncertain (one grandmaster change seen on both networks), only the primary's
+// timestamps feed the pair, whichever arrives first, so the two legs' stamps never interleave; the secondary's feed it
+// once the primary is silent past PAIR_LEG_SILENT.
+TEST(listener_two_interfaces, a_followed_crf_pair_prefers_its_primary_when_both_legs_are_uncertain)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+    std::vector<uint64_t> fed{};
+    ls.set_crf(1, StreamCrfFn{[&fed](uint64_t const ts, uint16_t, int64_t, bool, uint32_t) { fed.push_back(ts); }});
+    EXPECT_TRUE(ls.follow_crf_through_uncertainty(1, true));
+
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr uint64_t PERIOD = 2'000'000;
+    constexpr uint64_t SHIFTED = 7'000;  // the secondary's stamps, a little off the primary's
+    auto const at = [NOW](uint64_t const k) { return static_cast<uint64_t>(NOW.count()) + (k * PERIOD); };
+    auto const rx = [NOW](uint64_t const k) { return NOW + avtp::Nanoseconds{static_cast<int64_t>(k * PERIOD)}; };
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(0)), rx(0));
+    for (uint64_t k = 1; k <= 3; ++k) {
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(k) + SHIFTED, false, true), rx(k));  // the secondary first
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(k), false, true), rx(k));
+    }
+    EXPECT_TRUE((fed == std::vector<uint64_t>{at(0), at(1), at(2), at(3)}));
+
+    uint64_t const silent = static_cast<uint64_t>(ListenerStreams::PAIR_LEG_SILENT.count()) / PERIOD;
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(4 + silent) + SHIFTED, false, true), rx(4 + silent));
+    EXPECT_TRUE(fed.size() == 5 && fed.back() == at(4 + silent) + SHIFTED);
+}
+
+// With both legs of a followed CRF pair uncertain and the primary's interface held out of the pairs
+// (set_interface_usable), the primary feeds the pair nothing, so it does not keep the secondary's uncertain timestamps
+// from it either.
+TEST(listener_two_interfaces, a_held_primary_leaves_a_followed_crf_pair_to_its_uncertain_secondary)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+    std::vector<uint64_t> fed{};
+    ls.set_crf(1, StreamCrfFn{[&fed](uint64_t const ts, uint16_t, int64_t, bool, uint32_t) { fed.push_back(ts); }});
+    EXPECT_TRUE(ls.follow_crf_through_uncertainty(1, true));
+    ls.set_interface_usable(0, false);
+
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr uint64_t PERIOD = 2'000'000;
+    constexpr uint64_t SHIFTED = 7'000;  // the secondary's stamps, a little off the primary's
+    auto const at = [NOW](uint64_t const k) { return static_cast<uint64_t>(NOW.count()) + (k * PERIOD); };
+    auto const rx = [NOW](uint64_t const k) { return NOW + avtp::Nanoseconds{static_cast<int64_t>(k * PERIOD)}; };
+    for (uint64_t k = 1; k <= 3; ++k) {
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(k), false, true), rx(k));  // the held primary first
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(k) + SHIFTED, false, true), rx(k));
+    }
+    EXPECT_TRUE((fed == std::vector<uint64_t>{at(1) + SHIFTED, at(2) + SHIFTED, at(3) + SHIFTED}));
+}
+
+// A step of the stream timeline either way, told after AVTPDUs on the stepped timeline arrived (notify_timeline_step):
+// a backward step left them older than the last the pair accepted, so neither leg fed it until told; a forward step's
+// went on. Told, the pair forgets its last presentation time and goes on from the next AVTPDU of either leg, the
+// other leg's copy refused, so neither step starves it. Untold, nothing is forgotten.
+TEST(listener_two_interfaces, a_crf_pair_told_a_timeline_step_late_accepts_the_stepped_timestamps)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    for (int64_t const step : {int64_t{-1'000'000'000}, int64_t{1'000'000'000}}) {
+        auto donor = make_two_interface_donor();
+        std::atomic<int64_t> gptp{0};
+        ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+        EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+        EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+        ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+        ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+        std::vector<uint64_t> fed{};
+        ls.set_crf(1, StreamCrfFn{[&fed](uint64_t const ts, uint16_t, int64_t, bool, uint32_t) { fed.push_back(ts); }});
+
+        constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+        constexpr uint64_t PERIOD = 2'000'000;
+        auto const at = [NOW](uint64_t const k) { return static_cast<uint64_t>(NOW.count()) + (k * PERIOD); };
+        auto const stepped = [&at, step](uint64_t const k) { return static_cast<uint64_t>(static_cast<int64_t>(at(k)) + step); };
+        auto const rx = [NOW](uint64_t const k) { return NOW + avtp::Nanoseconds{static_cast<int64_t>(k * PERIOD)}; };
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(0)), rx(0));
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(1)), rx(1));
+        for (uint64_t k = 2; k <= 3; ++k) {
+            ls.on_stream_rx_frame(crf_frame_at(STREAM_2, stepped(k)), rx(k));
+            ls.on_stream_rx_frame(crf_frame_at(STREAM_1, stepped(k)), rx(k));
+        }
+        auto expected =
+            step < 0 ? std::vector<uint64_t>{at(0), at(1)} : std::vector<uint64_t>{at(0), at(1), stepped(2), stepped(3)};
+        EXPECT_TRUE(fed == expected);
+        ls.notify_timeline_step(step);
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_1, stepped(4)), rx(4));
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_2, stepped(4)), rx(4));  // the other leg's copy
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_2, stepped(5)), rx(5));
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_1, stepped(5)), rx(5));
+        expected.push_back(stepped(4));
+        expected.push_back(stepped(5));
+        EXPECT_TRUE(fed == expected);
+    }
+}
+
+// After a backward timeline step is told, AVTPDUs still on the old timeline reach the pair first: the next one in
+// flight is rendered and the other leg's copy refused, and neither uses up the step, so the stepped AVTPDUs that follow,
+// older than both, are accepted from either leg with no starvation.
+TEST(listener_two_interfaces, old_timeline_avtpdus_after_a_backward_step_do_not_use_it_up)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+    std::vector<uint64_t> fed{};
+    ls.set_crf(1, StreamCrfFn{[&fed](uint64_t const ts, uint16_t, int64_t, bool, uint32_t) { fed.push_back(ts); }});
+
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr uint64_t PERIOD = 2'000'000;
+    constexpr int64_t STEP = -500'000'000;
+    auto const at = [NOW](uint64_t const k) { return static_cast<uint64_t>(NOW.count()) + (k * PERIOD); };
+    auto const stepped = [&at](uint64_t const k) { return static_cast<uint64_t>(static_cast<int64_t>(at(k)) + STEP); };
+    auto const rx = [NOW](uint64_t const k) { return NOW + avtp::Nanoseconds{static_cast<int64_t>(k * PERIOD)}; };
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(0)), rx(0));
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(1)), rx(1));
+    ls.notify_timeline_step(STEP);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(1)), rx(1));  // the other leg's copy, on the old timeline
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(2)), rx(2));  // the next, in flight on the old timeline
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(2)), rx(2));
+    for (uint64_t k = 3; k <= 5; ++k) {
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_1, stepped(k)), rx(k));
+        ls.on_stream_rx_frame(crf_frame_at(STREAM_2, stepped(k)), rx(k));  // the other leg's copy
+    }
+    EXPECT_TRUE((fed == std::vector<uint64_t>{at(0), at(1), at(2), stepped(3), stepped(4), stepped(5)}));
+}
+
 TEST(listener_consume, close_rx_keeps_the_consumers_for_the_next_open)
 {
     auto donor = make_donor();
@@ -2997,6 +3184,33 @@ TEST(listener_crf, uncertain_timestamps_and_the_free_wheel_time_after_them_feed_
     EXPECT_EQ(holds, 3 + within + 3);
     EXPECT_EQ(crf.counters().timestamp_uncertain.load(), 4U);
     EXPECT_EQ(crf.counters().frames_rx.load(), static_cast<uint32_t>(10 + 3 + within + 4 + 3));
+}
+
+// A consumer that keeps its media clock continuous across a grandmaster change itself follows a CRF input's
+// uncertain timestamps: with the input followed, those with tu and those in the free-wheel time after feed it and
+// no hold is told; they are still counted as uncertain. Unfollowed again, they are kept back as before.
+TEST(listener_crf, a_followed_crf_input_feeds_its_uncertain_timestamps)
+{
+    CrfInputUnderTest crf;
+    int holds = 0;
+    EXPECT_TRUE(crf.ls.set_timestamp_hold(1, [&holds] { ++holds; }));
+    EXPECT_FALSE(crf.ls.crf_uncertainty_followed(1));
+    EXPECT_FALSE(crf.ls.follow_crf_through_uncertainty(7, true));  // no such input
+    EXPECT_TRUE(crf.ls.follow_crf_through_uncertainty(1, true));
+    EXPECT_TRUE(crf.ls.crf_uncertainty_followed(1));
+    crf.receive(10);
+    crf.tu = true;
+    crf.receive(3);
+    crf.tu = false;
+    crf.receive(4);  // within the free-wheel time
+    EXPECT_EQ(crf.fed, 17);
+    EXPECT_EQ(holds, 0);
+    EXPECT_EQ(crf.counters().timestamp_uncertain.load(), 3U);
+    EXPECT_TRUE(crf.ls.follow_crf_through_uncertainty(1, false));
+    crf.tu = true;
+    crf.receive(2);
+    EXPECT_EQ(crf.fed, 17);
+    EXPECT_EQ(holds, 2);
 }
 
 TEST(listener_crf, the_lock_step_of_a_crf_input_is_judged_at_the_streams_rate_and_not_the_entitys)

@@ -720,16 +720,38 @@ auto ListenerStreams::set_timestamp_hold(uint16_t const stream_index, StreamHold
     return slot != nullptr;
 }
 
+auto ListenerStreams::follow_crf_through_uncertainty(uint16_t const stream_index, bool const follow) noexcept -> bool
+{
+    auto* const slot = slot_for(stream_index);
+    if (slot != nullptr) {
+        slot->crf_uncertainty_followed.store(follow, std::memory_order_relaxed);
+    }
+    return slot != nullptr;
+}
+
+auto ListenerStreams::crf_uncertainty_followed(uint16_t const stream_index) const noexcept -> bool
+{
+    auto const* const slot = slot_for(stream_index);
+    return slot != nullptr && slot->crf_uncertainty_followed.load(std::memory_order_relaxed);
+}
+
 auto ListenerStreams::timestamps_trusted(ListenerStreamSlot& slot, bool const tu, avtp::Nanoseconds const now) noexcept -> bool
 {
     if (tu) {
         slot.uncertain_until = now + FREEWHEEL_AFTER_TU;
     }
     bool const trusted = !slot.uncertain_until.has_value() || now >= *slot.uncertain_until;
+    slot.received_at = now;
     if (trusted) {
         slot.trusted_at = now;
     }
     return trusted;
+}
+
+auto ListenerStreams::primary_receiving(ListenerStreamSlot const& slot, avtp::Nanoseconds const timeline_now) noexcept -> bool
+{
+    auto const now = timeline_now + time_offset_of(slot);
+    return slot.pair_primary == &slot && slot.received_at.has_value() && now - *slot.received_at <= PAIR_LEG_SILENT;
 }
 
 auto ListenerStreams::leg_feeding(ListenerStreamSlot const& slot, avtp::Nanoseconds const timeline_now) noexcept -> bool
@@ -739,17 +761,43 @@ auto ListenerStreams::leg_feeding(ListenerStreamSlot const& slot, avtp::Nanoseco
     return !uncertain && slot.trusted_at.has_value() && now - *slot.trusted_at <= PAIR_LEG_SILENT;
 }
 
+namespace {
+
+/// Whether @p slot's consumer follows its uncertain CRF timestamps (follow_crf_through_uncertainty).
+[[nodiscard]] auto follows_uncertain(ListenerStreamSlot const& slot) noexcept -> bool
+{
+    return slot.crf_uncertainty_followed.load(std::memory_order_relaxed);
+}
+
+}  // namespace
+
 void ListenerStreams::hold_recovery(ListenerStreamSlot& slot, avtp::Nanoseconds const now)
 {
     auto* const primary = slot.pair_primary;
-    if (primary != &slot && slot.on_timestamp_hold) {
+    if (primary != &slot && slot.on_timestamp_hold && !follows_uncertain(slot)) {
         slot.on_timestamp_hold();  // an input in no pair, or a secondary's own consumer
     }
     // The pair's recovery goes on from its other input while that one feeds it; with neither feeding, it holds.
     bool const pair_starved = slot.pair_peer == nullptr || !leg_feeding(*slot.pair_peer, now - time_offset_of(slot));
-    if (primary != nullptr && pair_starved && primary->on_timestamp_hold) {
+    if (primary != nullptr && pair_starved && primary->on_timestamp_hold && !follows_uncertain(*primary)) {
         primary->on_timestamp_hold();
     }
+}
+
+auto ListenerStreams::crf_consumers(ListenerStreamSlot const& slot, bool const trusted, avtp::Nanoseconds const now) noexcept
+    -> CrfConsumers
+{
+    if (trusted) {
+        return {.own = true, .pair = true};
+    }
+    // An uncertain leg never feeds the pair over a leg that is feeding it; with both uncertain, the primary's feeds it.
+    // A leg held out of the pairs (set_interface_usable) feeds it nothing, so it is never first.
+    auto const* const primary = slot.pair_primary;
+    auto const* const peer = slot.pair_peer;
+    auto const timeline_now = now - time_offset_of(slot);
+    bool const peer_first =
+        peer != nullptr && leg_usable(*peer) && (leg_feeding(*peer, timeline_now) || primary_receiving(*peer, timeline_now));
+    return {.own = follows_uncertain(slot), .pair = primary != nullptr && follows_uncertain(*primary) && !peer_first};
 }
 
 void ListenerStreams::set_crf(uint16_t const stream_index, StreamCrfFn fn)
@@ -1516,13 +1564,13 @@ void ListenerStreams::deliver_crf_timestamps(
     if (!slot.crf) {
         return;  // no CRF input: the dispatcher sends none here, and a direct caller gets nothing
     }
-    // Uncertain timestamps (tu, and the free-wheel time after) reach no consumer: recovery holds its rate.
+    // Uncertain timestamps (tu, and the free-wheel time after) reach no consumer unless it follows them: recovery holds its rate.
     auto const now = avtp::Nanoseconds{gptp_now_ns};
     bool const trusted = timestamps_trusted(slot, pdu.tu(), now);
     if (!trusted) {
         hold_recovery(slot, now);
     }
-    hand_on_crf_timestamps(slot, pdu, timestamp_data, gptp_now_ns, trusted, window);
+    hand_on_crf_timestamps(slot, pdu, timestamp_data, gptp_now_ns, crf_consumers(slot, trusted, now), window);
 }
 
 namespace {
@@ -1551,12 +1599,12 @@ void ListenerStreams::hand_on_crf_timestamps(
     avtp::CrfPdu const& pdu,
     std::span<uint8_t const> const timestamp_data,
     int64_t const gptp_now_ns,
-    bool const trusted,
+    CrfConsumers const consumers,
     std::optional<CrfLeadWindow> const& window)
 {
     // A pair's primary hands its timestamps on as the pair's alone; any other input to its own consumer.
-    auto const own = trusted && slot.pair_primary != &slot ? std::optional{crf_source_for(slot, pdu)} : std::nullopt;
-    auto const pair = trusted ? pair_crf_delivery(slot, pdu, timestamp_data) : PairCrfDelivery{};
+    auto const own = consumers.own && slot.pair_primary != &slot ? std::optional{crf_source_for(slot, pdu)} : std::nullopt;
+    auto const pair = consumers.pair ? pair_crf_delivery(slot, pdu, timestamp_data) : PairCrfDelivery{};
     slot.crf->process_packet(
         pdu, timestamp_data, [&slot, own, &pair, &window, gptp_now_ns, mr = pdu.mr()](uint64_t const raw_ns, uint16_t index) {
             auto const ts_ns = consumed_crf_timestamp(window, raw_ns, gptp_now_ns);
@@ -1634,16 +1682,76 @@ void count_pair_disruption(
 
 }  // namespace
 
+auto ListenerStreams::crf_pair_primary(ListenerStreamSlot const& slot, std::span<uint8_t const> const timestamp_data) noexcept
+    -> ListenerStreamSlot*
+{
+    bool const usable = timestamp_data.size() >= avtp::CrfPdu::TIMESTAMP_SIZE && leg_usable(slot);
+    return usable ? slot.pair_primary : nullptr;  // else no timestamp, or an interface held out of the pairs
+}
+
+namespace {
+
+/// Where a CRF pair's AVTPDU at @p at, spanning @p span, lies after a timeline step of @p step not yet followed, against
+/// the pair's last presentation time @p last.
+enum class StepPlace : uint8_t
+{
+    old_timeline,    ///< a copy of the last, or the next on the old timeline: the step stays to be followed
+    stepped_onward,  ///< newer than the last on the stepped timeline, or nothing to forget: the step is followed
+    stepped_behind,  ///< older than the last on a backward step's timeline: the last is forgotten
+};
+
+[[nodiscard]] auto place_after_step(
+    std::optional<avtp::Nanoseconds> const last,
+    avtp::Nanoseconds const at,
+    avtp::Nanoseconds const span,
+    avtp::Nanoseconds const step) -> StepPlace
+{
+    if (!last || step >= avtp::Nanoseconds{0}) {
+        return StepPlace::stepped_onward;  // a forward step refuses no AVTPDU on its timeline
+    }
+    if (at < *last - (span / 2) && at >= *last + step - span) {
+        return StepPlace::stepped_behind;
+    }
+    bool const onward = at >= *last + (span / 2) && at < *last + span + (step / 2);  // nearer the stepped next than the old
+    return onward ? StepPlace::stepped_onward : StepPlace::old_timeline;
+}
+
+}  // namespace
+
+void ListenerStreams::follow_timeline_step(
+    ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span) noexcept
+{
+    uint32_t const steps = timeline_steps_.load(std::memory_order_acquire);
+    if (primary.pair_timeline_steps == steps) {
+        return;
+    }
+    auto const place =
+        place_after_step(primary.pair_last_pts, at, span, avtp::Nanoseconds{timeline_step_ns_.load(std::memory_order_acquire)});
+    if (place != StepPlace::old_timeline) {
+        primary.pair_timeline_steps = steps;
+    }
+    if (place == StepPlace::stepped_behind) {
+        primary.pair_last_pts.reset();
+    }
+}
+
+auto ListenerStreams::accept_pair_crf(
+    ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span, bool const mr) noexcept -> bool
+{
+    follow_timeline_step(primary, at, span);
+    return take_newer_crf(primary, at, span, mr);
+}
+
 auto ListenerStreams::pair_crf_delivery(
     ListenerStreamSlot& slot, avtp::CrfPdu const& pdu, std::span<uint8_t const> const timestamp_data) noexcept -> PairCrfDelivery
 {
-    auto* const primary = slot.pair_primary;
-    if (primary == nullptr || timestamp_data.size() < avtp::CrfPdu::TIMESTAMP_SIZE || !leg_usable(slot)) {
-        return {};  // no pair, no timestamp, or an interface held out of the pairs (set_interface_usable)
+    auto* const primary = crf_pair_primary(slot, timestamp_data);
+    if (primary == nullptr) {
+        return {};
     }
     int64_t const offset_ns = slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0;
-    auto const at = first_crf_timestamp(timestamp_data, avtp::Nanoseconds{offset_ns});
-    if (!at || !take_newer_crf(slot, *at, crf_pdu_span(slot.spec.format), pdu.mr())) {
+    avtp::Nanoseconds const at{first_crf_timestamp(timestamp_data) - offset_ns};
+    if (!accept_pair_crf(*primary, at, crf_pdu_span(slot.spec.format), pdu.mr()) || !primary->on_crf) {
         return {};
     }
     return {.to = primary, .source = source_for(*primary, primary->rx_stream_id.load()), .offset_ns = offset_ns};
