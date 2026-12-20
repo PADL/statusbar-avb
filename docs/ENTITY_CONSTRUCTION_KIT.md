@@ -1228,7 +1228,11 @@ Milan up to v1.2 gives its offset in msrp_accumulated_latency, told
 apart by the PDU length as Milan v1.3 5.4.2.10.2's note says (v1.2
 Figure 5.1's 56 octets; 1722.1-2013's 48 and 1722.1-2021's 84 carry the
 AccumulatedLatency there and are not used). Otherwise, and on an unbind
-or a rebind, it reports unknown.
+or a rebind, it reports unknown. A sink's talker is asked on the AVB
+interface the sink is on: each interface has its own reader, which finds
+the talker's MAC in that interface's discovery and sends and hears
+through that interface's ATDECC handler, so a sink on interface 1 is
+read whatever the state of interface 0.
 `upstream_transit_source_for()` says which command a value came from.
 `read_upstream_max_transit_time()` reads a settled sink's again, at the
 owner's choice: a SET_MAX_TRANSIT_TIME on a running binding is not

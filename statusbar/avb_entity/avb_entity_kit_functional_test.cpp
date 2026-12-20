@@ -7965,18 +7965,107 @@ constexpr Eui64 TALKER_STREAM_1{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x10, 0x00, 0x01};
 constexpr Eui48 TALKER_DEST_1{0x91, 0xE0, 0xF0, 0x00, 0xAA, 0x01};
 constexpr Eui64 SECONDARY_GM{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x00, 0x00, 0x01};
 
+/// The MAC REDUNDANT_TALKER's frames come from on interface 1's network.
+constexpr Eui48 REDUNDANT_TALKER_MAC{0x02, 0, 0, 0, 0, 0x10};
+
+/// One frame an ATDECC handler sent: where to, and its octets from the subtype on.
+struct SentFrame
+{
+    Eui48 dest{};
+    std::vector<uint8_t> octets{};
+};
+
+/// What AVB interface @p avb_interface's ATDECC handler of @p kit sends from here on is kept in @p sent.
+void tap_atdecc(KitUnderTest& kit, uint16_t const avb_interface, std::vector<SentFrame>& sent)
+{
+    kit->host()
+        .net_handlers(avb_interface)
+        ->atdecc_handler()
+        .set_send_tap([&sent](Eui48 const& dest, std::span<uint8_t const> const frame) {
+            sent.push_back(SentFrame{.dest = dest, .octets = {frame.begin(), frame.end()}});
+            return true;
+        });
+}
+
 /// The ACMP PDUs among the ATDECC @p frames.
-auto acmp_pdus(std::vector<std::vector<uint8_t>> const& frames) -> std::vector<atdecc::AcmpCommandResponse>
+auto acmp_pdus(std::vector<SentFrame> const& frames) -> std::vector<atdecc::AcmpCommandResponse>
 {
     std::vector<atdecc::AcmpCommandResponse> pdus{};
     for (auto const& frame : frames) {
-        if (frame.size() >= atdecc::AcmpDu::LENGTH && frame[0] == avtp::AvtpSubtype::acmp) {
+        if ((frame.octets.size() >= atdecc::AcmpDu::LENGTH) && (frame.octets[0] == avtp::AvtpSubtype::acmp)) {
             atdecc::AcmpDu du{};
-            span_load(du, std::span<uint8_t const>{frame});
+            span_load(du, std::span<uint8_t const>{frame.octets});
             pdus.push_back(atdecc::acmp_command_response_from_pdu(du));
         }
     }
     return pdus;
+}
+
+/// The GET_MAX_TRANSIT_TIME commands among the ATDECC @p frames.
+auto transit_time_reads(std::vector<SentFrame> const& frames) -> std::vector<SentFrame>
+{
+    std::vector<SentFrame> reads{};
+    for (auto const& frame : frames) {
+        if ((frame.octets.size() < atdecc::AemDu::LENGTH) || (frame.octets[0] != avtp::AvtpSubtype::aecp)) {
+            continue;
+        }
+        atdecc::AemDu header{};
+        span_load(header, std::span<uint8_t const>{frame.octets}.first(atdecc::AemDu::LENGTH));
+        if (header.command_code() == atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME) {
+            reads.push_back(frame);
+        }
+    }
+    return reads;
+}
+
+/// REDUNDANT_TALKER's ENTITY_AVAILABLE number @p available_index, heard by @p kit on interface 1 at @p now.
+void redundant_talker_advertises(KitUnderTest& kit, uint32_t const available_index, TimePoint const now)
+{
+    atdecc::AdpDu adp{};
+    adp.init_entity_available(REDUNDANT_TALKER, 5);
+    adp.available_index = available_index;
+    adp.gptp_grandmaster_id = gptp::ClockIdentity{SECONDARY_GM};
+    std::array<uint8_t, atdecc::AdpDu::LENGTH> frame{};
+    span_store(std::span<uint8_t>{frame}, adp);
+    kit->host().net_handlers(1)->atdecc_handler().dispatch_frame(ns_of(now), REDUNDANT_TALKER_MAC, frame);
+}
+
+/// Stream input @p input of @p kit, which is on AVB interface 1, bound to REDUNDANT_TALKER's stream output 1 and
+/// settled on its answer to the probe, which is looked for in @p sent_1 (interface 1's frames). Whether it probed.
+auto settle_input_on_interface_1(KitUnderTest& kit, uint16_t const input, std::vector<SentFrame> const& sent_1) -> bool
+{
+    using std::chrono::seconds;
+    auto& components = kit->host().components();
+    nanoavb::report_grandmaster(components, gptp::ClockIdentity{SECONDARY_GM}, 0, 1);  // interface 1's network
+    nanoavb::report_grandmaster(components, gptp::ClockIdentity{Eui64{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x00, 0x00, 0x09}}, 0, 0);
+    redundant_talker_advertises(kit, 1, TimePoint{seconds{2}});
+
+    atdecc::AcmpCommandResponse bind{};
+    bind.init_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);
+    bind.controller_entity_id = Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    bind.talker_entity_id = REDUNDANT_TALKER;
+    bind.talker_unique_id = 1;
+    bind.listener_entity_id = components.acmp_listener.entity_id();
+    bind.listener_unique_id = input;
+    receive_acmp(kit, bind, TimePoint{seconds{3}}, 0);  // a controller on the primary network binds the secondary sink
+    // Its talker's ADP heard on interface 1 discovers it, interface 1's grandmaster being the talker's (8.3.4).
+    redundant_talker_advertises(kit, 2, TimePoint{seconds{3}});
+    EXPECT_EQ(components.milan_acmp_listener->sink(input)->discovery_state(), atdecc::MilanDiscoveryState::TkDiscovered);
+
+    auto const pdus = acmp_pdus(sent_1);
+    auto const probe = std::ranges::find_if(
+        pdus, [](auto const& pdu) { return pdu.message_type() == atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND; });
+    EXPECT_TRUE(probe != pdus.end());  // discovered on interface 1's grandmaster: probed out of interface 1
+    if (probe == pdus.end()) {
+        return false;
+    }
+    auto answer = *probe;
+    answer.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
+    answer.stream_id = TALKER_STREAM_1;
+    answer.stream_dest_mac = TALKER_DEST_1;
+    answer.stream_vlan_id = 2;
+    receive_acmp(kit, answer, TimePoint{seconds{3}}, 1);
+    return true;
 }
 
 /// A bridge on interface 1's network registers @p talker's Talker Advertise with @p kit's MSRP there.
@@ -8017,51 +8106,11 @@ TEST(avb_entity_kit_two_interfaces, a_sink_on_interface_1_settles_on_what_interf
     auto& components = kit->host().components();
     auto const input = kit->listener_specs()[0].index;
     EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
-    std::vector<std::vector<uint8_t>> sent_1{};
-    kit->host().net_handlers(1)->atdecc_handler().set_send_tap([&sent_1](Eui48 const&, std::span<uint8_t const> const frame) {
-        sent_1.emplace_back(frame.begin(), frame.end());
-        return true;
-    });
-    nanoavb::report_grandmaster(components, gptp::ClockIdentity{SECONDARY_GM}, 0, 1);  // interface 1's network
-    nanoavb::report_grandmaster(components, gptp::ClockIdentity{Eui64{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x00, 0x00, 0x09}}, 0, 0);
-
-    atdecc::AdpDu adp{};
-    adp.init_entity_available(REDUNDANT_TALKER, 5);
-    adp.available_index = 1;
-    adp.gptp_grandmaster_id = gptp::ClockIdentity{SECONDARY_GM};
-    std::array<uint8_t, atdecc::AdpDu::LENGTH> adp_frame{};
-    span_store(std::span<uint8_t>{adp_frame}, adp);
-    kit->host().net_handlers(1)->atdecc_handler().dispatch_frame(
-        ns_of(TimePoint{seconds{2}}), Eui48{0x02, 0, 0, 0, 0, 0x10}, adp_frame);
-
-    atdecc::AcmpCommandResponse bind{};
-    bind.init_command(atdecc::ACMP_MESSAGE_TYPE_CONNECT_RX_COMMAND);
-    bind.controller_entity_id = Eui64{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
-    bind.talker_entity_id = REDUNDANT_TALKER;
-    bind.talker_unique_id = 1;
-    bind.listener_entity_id = components.acmp_listener.entity_id();
-    bind.listener_unique_id = input;
-    receive_acmp(kit, bind, TimePoint{seconds{3}}, 0);  // a controller on the primary network binds the secondary sink
-    // Its talker's ADP heard on interface 1 discovers it, interface 1's grandmaster being the talker's (8.3.4).
-    adp.available_index = 2;
-    span_store(std::span<uint8_t>{adp_frame}, adp);
-    kit->host().net_handlers(1)->atdecc_handler().dispatch_frame(
-        ns_of(TimePoint{seconds{3}}), Eui48{0x02, 0, 0, 0, 0, 0x10}, adp_frame);
-    EXPECT_EQ(components.milan_acmp_listener->sink(input)->discovery_state(), atdecc::MilanDiscoveryState::TkDiscovered);
-
-    auto const pdus = acmp_pdus(sent_1);
-    auto const probe = std::ranges::find_if(
-        pdus, [](auto const& pdu) { return pdu.message_type() == atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND; });
-    EXPECT_TRUE(probe != pdus.end());  // discovered on interface 1's grandmaster: probed out of interface 1
-    if (probe == pdus.end()) {
+    std::vector<SentFrame> sent_1{};
+    tap_atdecc(kit, 1, sent_1);
+    if (!settle_input_on_interface_1(kit, input, sent_1)) {
         return;
     }
-    auto answer = *probe;
-    answer.set_message_type(atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_RESPONSE);
-    answer.stream_id = TALKER_STREAM_1;
-    answer.stream_dest_mac = TALKER_DEST_1;
-    answer.stream_vlan_id = 2;
-    receive_acmp(kit, answer, TimePoint{seconds{3}}, 1);
     auto const* const sink = components.milan_acmp_listener->sink(input);
     EXPECT_EQ(sink->state(), atdecc::MilanSinkState::SettledNoRsv);
 
@@ -8087,6 +8136,63 @@ TEST(avb_entity_kit_two_interfaces, a_sink_on_interface_1_settles_on_what_interf
     span_load(info, std::span<uint8_t const>{out}.first(atdecc::aem::AemStreamInfoPayload::LENGTH));
     EXPECT_EQ(info.msrp_accumulated_latency.get(), 12'345U);
     EXPECT_TRUE(kit.stop(TimePoint{seconds{6}}));
+}
+
+// A stream input's talker is on that input's network. The offset of a sink on AVB interface 1 is read there: the
+// GET_MAX_TRANSIT_TIME goes out of interface 1 to the MAC interface 1's ADP learned, with interface 0 hearing no
+// talker at all, and the answer interface 1 receives is the one told.
+TEST(avb_entity_kit_two_interfaces, a_sink_on_interface_1_has_its_talkers_offset_read_through_interface_1)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+    KitUnderTest kit{
+        two_interface_config("milan13"), std::nullopt, {}, [](StreamSpecs& specs) { specs[0].avb_interface_index = 1; }};
+    auto const input = kit->listener_specs()[0].index;
+    std::vector<std::pair<uint16_t, std::optional<uint64_t>>> told{};
+    kit->set_on_upstream_max_transit_time(
+        [&told](uint16_t const index, std::optional<uint64_t> const ns) { told.emplace_back(index, ns); });
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    std::vector<SentFrame> sent_0{};
+    std::vector<SentFrame> sent_1{};
+    tap_atdecc(kit, 0, sent_0);
+    tap_atdecc(kit, 1, sent_1);
+    if (!settle_input_on_interface_1(kit, input, sent_1)) {
+        return;
+    }
+    for (uint16_t i = 0; i < 2; ++i) {
+        kit->host().net_handlers(i)->atdecc_handler().tick(ns_of(TimePoint{seconds{4}}));
+    }
+    EXPECT_TRUE(transit_time_reads(sent_0).empty());
+    auto const reads = transit_time_reads(sent_1);
+    EXPECT_EQ(reads.size(), size_t{1});
+    if (reads.size() != 1) {
+        return;
+    }
+    EXPECT_EQ(reads.front().dest, REDUNDANT_TALKER_MAC);
+
+    // The talker's answer, on interface 1: 2 ms.
+    auto const& asked_octets = reads.front().octets;
+    atdecc::AemDu header{};
+    span_load(header, std::span<uint8_t const>{asked_octets}.first(atdecc::AemDu::LENGTH));
+    atdecc::aem::AemGetMaxTransitTimeCommandPayload asked{};
+    span_load(
+        asked,
+        std::span<uint8_t const>{asked_octets}.subspan(
+            atdecc::AemDu::LENGTH, atdecc::aem::AemGetMaxTransitTimeCommandPayload::LENGTH));
+    EXPECT_EQ(asked.descriptor_index.get(), 1);  // the stream output it is bound to
+    atdecc::aem::AemSetMaxTransitTimePayload const body{
+        .descriptor_type = asked.descriptor_type, .descriptor_index = asked.descriptor_index, .max_transit_time = 2'000'000};
+    header.init_response(
+        atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME,
+        atdecc::AEM_STATUS_SUCCESS,
+        static_cast<uint16_t>(atdecc::AemDu::AEM_DATA_LENGTH + body.LENGTH));
+    std::vector<uint8_t> answer(atdecc::AemDu::LENGTH + atdecc::aem::AemSetMaxTransitTimePayload::LENGTH);
+    span_store(std::span<uint8_t>{answer}.first(atdecc::AemDu::LENGTH), header);
+    span_store(std::span<uint8_t>{answer}.subspan(atdecc::AemDu::LENGTH), body);
+    kit->host().net_handlers(1)->atdecc_handler().dispatch_frame(ns_of(TimePoint{seconds{4}}), REDUNDANT_TALKER_MAC, answer);
+    EXPECT_TRUE((!told.empty()) && (told.back() == std::pair{input, std::optional<uint64_t>{2'000'000}}));
+    EXPECT_TRUE(kit->upstream_transit_source_for(input) == TalkerTransitTimes::Source::max_transit_time);
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{5}}));
 }
 
 // The time offset of interface 1 reaches the talker and the listener alike.

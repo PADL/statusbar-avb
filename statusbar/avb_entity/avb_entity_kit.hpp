@@ -1167,16 +1167,21 @@ class AvbEntityKit
     [[nodiscard]] auto interface_1_ptp4l_uds() const -> std::string;
     /// The host takes the grandmaster from ptp4l, or from the Announces, as gptp_grandmaster_source says.
     void follow_configured_grandmaster();
-    /// The upstream offsets' reader for this start's ATDECC handler, when set_on_upstream_max_transit_time() asks.
+    /// The upstream offsets' readers, one for each AVB interface's ATDECC handler of this start, when
+    /// set_on_upstream_max_transit_time() asks.
     void attach_transit_times();
+    /// AVB interface @p avb_interface's reader made and served by its ATDECC handler; none without its handlers.
+    void attach_transit_times_on(uint16_t avb_interface);
+    /// The reader of the AVB interface stream input @p stream_index is on; nullptr with none.
+    [[nodiscard]] auto transit_times_of(uint16_t stream_index) const -> TalkerTransitTimes*;
     /// The reader asked for Milan sink @p stream_index: @p settling, or settled with its talker rediscovered.
     auto ask_transit_time(uint16_t stream_index, bool settling) -> bool;
     /// What follows the control plane's start, in order: the reader, the saved control state, the grandmaster.
     void attach_control_plane(TimePoint now);
     /// A reader that sends through @p handlers' ATDECC handler and finds a talker's MAC in their discovery database.
     [[nodiscard]] auto make_transit_times(nanoavb::NanoAvbNetHandlers& handlers) -> std::unique_ptr<TalkerTransitTimes>;
-    /// @p atdecc offers the reader its AEM responses and ticks it.
-    void serve_transit_times(nanoavb::AtdeccNetHandler& atdecc);
+    /// @p atdecc offers @p reader its AEM responses and ticks it.
+    static void serve_transit_times(nanoavb::AtdeccNetHandler& atdecc, TalkerTransitTimes& reader);
     /// The binding of Milan sink @p stream_index while it is settled, or @p settling; nullptr otherwise.
     [[nodiscard]] auto settled_binding(uint16_t stream_index, bool settling) const -> atdecc::MilanBinding const*;
     /// The talker told whether a grandmaster is in force on AVB interface @p avb_interface
@@ -1325,8 +1330,9 @@ class AvbEntityKit
     /// MAAP dynamic-address acquisition (active only in "maap"
     /// stream_address_mode; ready() defaults true for static MACs).
     std::array<MaapAddressAcquirer, nanoavb::MAX_AVB_INTERFACES> maaps_{};
-    UpstreamTransitFn on_upstream_transit_{};              ///< set_on_upstream_max_transit_time()
-    std::unique_ptr<TalkerTransitTimes> transit_times_{};  ///< this start's, its senders on its handler
+    UpstreamTransitFn on_upstream_transit_{};  ///< set_on_upstream_max_transit_time()
+    /// This start's, by AVB interface: each one's senders on its interface's handler.
+    std::array<std::unique_ptr<TalkerTransitTimes>, nanoavb::MAX_AVB_INTERFACES> transit_times_{};
     /// entity_state_dir()'s answer once asked for; unset before.
     std::optional<std::string> entity_state_dir_{};
     std::array<bool, nanoavb::MAX_AVB_INTERFACES> link_up_{};  ///< see link_up()

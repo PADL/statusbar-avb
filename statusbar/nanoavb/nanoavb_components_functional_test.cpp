@@ -413,7 +413,7 @@ TEST(nanoavb_components_acmp, the_ieee_pair_runs_unless_milan_is_chosen)
 }
 
 // set_controller_side(): an AECP PDU the side handles goes no further, one it leaves reaches the AEM handler, which
-// answers it; the side is ticked with the protocols
+// answers it; the side is ticked with the protocols, on AVB interface 1's handler as on interface 0's
 TEST(nanoavb_components_aecp, the_controller_side_is_offered_each_aecp_pdu_first)
 {
     auto components = two_stream_components();
@@ -447,6 +447,9 @@ TEST(nanoavb_components_aecp, the_controller_side_is_offered_each_aecp_pdu_first
     EXPECT_TRUE(offered == 2 && answered == 1);
     atdecc.handler.tick(2 * ONE_SECOND_NS);
     EXPECT_EQ(ticks, size_t{1});
+    atdecc.handler.set_avb_interface(1);
+    atdecc.handler.tick(3 * ONE_SECOND_NS);
+    EXPECT_EQ(ticks, size_t{2});
 }
 
 TEST(nanoavb_components_acmp, a_milan_entity_advertises_as_milan_asks)

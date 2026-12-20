@@ -1640,8 +1640,8 @@ void AvbEntityKit::wire_milan_listener_connections(nanoavb::NanoAvbMilanAcmpList
             ask_transit_time(stream_index, true);  // its talker's offset read (GET_MAX_TRANSIT_TIME)
         },
         [this](uint16_t stream_index, TimePoint now) {
-            if (transit_times_ != nullptr) {
-                transit_times_->forget(stream_index);
+            if (auto* const times = transit_times_of(stream_index); times != nullptr) {
+                times->forget(stream_index);
             }
             listener_->on_listener_disconnected(stream_index, now, milan_input_loss(stream_index));
         });
@@ -2290,15 +2290,33 @@ void AvbEntityKit::attach_control_plane(TimePoint const now)
 
 void AvbEntityKit::attach_transit_times()
 {
-    auto* const handlers = host_.net_handlers();
-    if (!on_upstream_transit_ || handlers == nullptr) {
+    if (!on_upstream_transit_) {
         return;
     }
-    transit_times_ = make_transit_times(*handlers);
-    serve_transit_times(handlers->atdecc_handler());
+    // A stream input's talker is asked on the network that input is on: its MAC is in that
+    // interface's discovery database, and its answer comes back to that interface's handler.
+    for (size_t i = 0; i < host_.avb_interface_count(); ++i) {
+        attach_transit_times_on(static_cast<uint16_t>(i));
+    }
     if (auto* const milan = host_.components().milan_acmp_listener.get(); milan != nullptr) {
         milan->set_on_talker_discovered([this](uint16_t const index, TimePoint) { ask_transit_time(index, false); });
     }
+}
+
+void AvbEntityKit::attach_transit_times_on(uint16_t const avb_interface)
+{
+    auto* const handlers = host_.net_handlers(avb_interface);
+    if (handlers == nullptr) {
+        return;
+    }
+    auto& times = transit_times_.at(avb_interface);
+    times = make_transit_times(*handlers);
+    serve_transit_times(handlers->atdecc_handler(), *times);
+}
+
+auto AvbEntityKit::transit_times_of(uint16_t const stream_index) const -> TalkerTransitTimes*
+{
+    return transit_times_.at(host_.components().listener_stream_interface(stream_index)).get();
 }
 
 auto AvbEntityKit::make_transit_times(nanoavb::NanoAvbNetHandlers& handlers) -> std::unique_ptr<TalkerTransitTimes>
@@ -2312,9 +2330,9 @@ auto AvbEntityKit::make_transit_times(nanoavb::NanoAvbNetHandlers& handlers) -> 
         [this](uint16_t const index, std::optional<uint64_t> const ns) { on_upstream_transit_(index, ns); });
 }
 
-void AvbEntityKit::serve_transit_times(nanoavb::AtdeccNetHandler& atdecc)
+void AvbEntityKit::serve_transit_times(nanoavb::AtdeccNetHandler& atdecc, TalkerTransitTimes& reader)
 {
-    auto* const times = transit_times_.get();
+    auto* const times = &reader;
     atdecc.set_controller_side({
         .on_aecp =
             [times](std::span<uint8_t const> const payload, TimePoint const now) { return times->receive_aecp(payload, now); },
@@ -2332,11 +2350,12 @@ auto AvbEntityKit::settled_binding(uint16_t const stream_index, bool const settl
 
 auto AvbEntityKit::ask_transit_time(uint16_t const stream_index, bool const settling) -> bool
 {
-    auto const* const binding = transit_times_ != nullptr ? settled_binding(stream_index, settling) : nullptr;
+    auto* const times = transit_times_of(stream_index);
+    auto const* const binding = (times != nullptr) ? settled_binding(stream_index, settling) : nullptr;
     if (binding == nullptr) {
         return false;
     }
-    transit_times_->ask(stream_index, binding->talker_entity_id, binding->talker_unique_id);
+    times->ask(stream_index, binding->talker_entity_id, binding->talker_unique_id);
     return true;
 }
 
@@ -2347,7 +2366,8 @@ auto AvbEntityKit::read_upstream_max_transit_time(uint16_t const stream_index) -
 
 auto AvbEntityKit::upstream_transit_source_for(uint16_t const stream_index) const -> std::optional<TalkerTransitTimes::Source>
 {
-    return transit_times_ != nullptr ? transit_times_->source_for(stream_index) : std::nullopt;
+    auto const* const times = transit_times_of(stream_index);
+    return (times != nullptr) ? times->source_for(stream_index) : std::nullopt;
 }
 
 void AvbEntityKit::follow_grandmaster()
@@ -3028,8 +3048,8 @@ void AvbEntityKit::end_start() noexcept
     // A stopped entity sees no link: counted as down, so that LINK_UP stays LINK_DOWN or one more
     // across the restart, whose Link Up counts it up again (Milan v1.3 5.3.6.3).
     count_link(false);
-    link_up_.fill(false);    // the next start()'s Link Up is a first one again
-    transit_times_.reset();  // its senders are the handler's, which the control plane's stop frees
+    link_up_.fill(false);  // the next start()'s Link Up is a first one again
+    transit_times_ = {};   // their senders are the handlers', which the control plane's stop frees
 }
 
 void AvbEntityKit::count_link(bool const up) noexcept
@@ -3495,8 +3515,11 @@ void AvbEntityKit::map_stream_paths(nanoavb::MemoryMap& map, std::string_view co
             map, map.block(at, "listener streams", sizeof(ListenerStreams), MemoryKind::fixed, "from the entity's resource"));
     }
     audio_maps_.map_memory(map, map.member(at, "dynamic audio maps", sizeof(audio_maps_), MemoryKind::fixed));
-    if (transit_times_ != nullptr) {
-        map.block(at, "talker transit times", sizeof(TalkerTransitTimes), MemoryKind::fixed, "made at start(), on the global heap");
+    for (auto const& times : transit_times_) {
+        if (times != nullptr) {
+            map.block(
+                at, "talker transit times", sizeof(TalkerTransitTimes), MemoryKind::fixed, "made at start(), on the global heap");
+        }
     }
 }
 

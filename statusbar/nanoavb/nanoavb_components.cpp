@@ -480,8 +480,11 @@ auto AtdeccNetHandler::send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
 void AtdeccNetHandler::tick_protocols(sm::TimePoint const now)
 {
     adp_advertiser_.tick(now);
+    if (controller_side_.on_tick) {
+        controller_side_.on_tick(now);  // this interface's own
+    }
     if (avb_interface_ == 0) {
-        tick_commands(now);
+        tick_commands(now);  // ACMP and AEM are the entity's: ticked once, by interface 0's handler
     }
     if (adp_discovery_ != nullptr) {
         adp_discovery_->tick(now);
@@ -490,9 +493,6 @@ void AtdeccNetHandler::tick_protocols(sm::TimePoint const now)
 
 void AtdeccNetHandler::tick_commands(sm::TimePoint const now)
 {
-    if (controller_side_.on_tick) {
-        controller_side_.on_tick(now);
-    }
     tick_acmp(now);
     aem_handler_.tick(now);  // AEM has LOCK / pending-acquire timeout checking
 }

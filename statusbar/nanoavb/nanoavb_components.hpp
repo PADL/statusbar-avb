@@ -449,7 +449,8 @@ class AtdeccNetHandler : public net::Pollable
 
     /// The entity's own controller side: @p on_aecp is offered each AECP PDU first and
     /// returns whether it handled it (an AEM response to this entity as a controller),
-    /// which then goes no further; @p on_tick runs with the protocols. Unset: nothing.
+    /// which then goes no further; @p on_tick runs with the protocols, on whichever AVB
+    /// interface this handler serves. Unset: nothing.
     struct ControllerSide
     {
         statusbar::sg14::inplace_function<bool(std::span<uint8_t const> payload, sm::TimePoint), 32> on_aecp{};
@@ -528,7 +529,7 @@ class AtdeccNetHandler : public net::Pollable
     /// Send an ACMP PDU of the Milan pair: through the router, else out of this handler.
     auto route_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool;
     void tick_protocols(sm::TimePoint now);
-    /// Tick what the handler that serves commands owns: the controller side, ACMP and AEM.
+    /// Tick what the entity has one of, whichever interface a command came in on: ACMP and AEM.
     void tick_commands(sm::TimePoint now);
     /// Tick the ACMP machines: the IEEE talker (its held CONNECT_TX commands) and the listener that runs.
     void tick_acmp(sm::TimePoint now);
