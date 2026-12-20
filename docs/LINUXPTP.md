@@ -156,6 +156,25 @@ port's PORT_DATA_SET, the followed port's CMLDS_INFO_NP and PARENT_DATA_SET too
 while ptp4l holds no subscription (it refuses one on the read-only socket; that
 refusal is not reported in `state().refused`).
 
+A client given an enabled `servo_stability` (a `ServoStability`: an offset and a
+number of updates, linuxptp's `servo_offset_threshold` and
+`servo_num_offset_values`, plus an unsettle bound) subscribes to `time_sync` and
+reports `state().servo_stable`. It turns true once that many TIME_STATUS_NP in a
+row carry a master offset within the offset, and false from one beyond the
+unsettle bound (0: the offset, linuxptp's own rule), from a new parent port or
+grandmaster (linuxptp resets its servo on a new best master), and from each start
+of a reachable spell. The wider unsettle bound keeps a settled servo's outliers
+from flapping a consumer; a step-sized offset still unsettles it. ptp4l as its own
+grandmaster reads settled, its clock steered by nothing, only until it has
+followed another grandmaster in the spell: after that, a re-lock (LISTENING, then
+MASTER, then SLAVE) reads unsettled until the servo settles. ptp4l reports a port
+SLAVE as soon as its servo first locks, just after its step, while it may still
+be pulling the clock's frequency hard and step again; this says when that has
+ended. A zero offset, the default, disables the rule as it disables linuxptp's:
+nothing is subscribed and `servo_stable` stays unset. A socket that refuses the
+subscription (`state().subscribed` false) brings no updates, so a followed
+grandmaster's servo never reads settled.
+
 A client given `path_trace_period_ns` also asks for PATH_TRACE_LIST (managementId
 0x2015, IEEE 802.1AS-2020 Clause 14.6) once a period and at each
 PARENT_DATA_SET: `state().path_trace` is its pathSequence, grandmaster first,
