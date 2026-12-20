@@ -37,6 +37,13 @@ class DevicePort final : public PhcFollowerPort
     PhcCrossTimestamp cross_;
 };
 
+/// `rate` as a rate offset in ppb, the form the servo is fed forward in.
+template <int Shift>
+[[nodiscard]] auto ppb_of(realtime::ScaledRate<Shift> const rate) noexcept -> double
+{
+    return static_cast<double>(rate.scaled()) * (1e9 / static_cast<double>(int64_t{1} << Shift));
+}
+
 }  // namespace
 
 auto open_phc_follower_port(std::string_view const phc0_path, std::string_view const followed_path, PhcDeviceConfig const config)
@@ -124,24 +131,51 @@ auto PhcFollower::held(int64_t const error_ns) noexcept -> Restep
     return Restep{.hold = over_ > 0 && over_ < params_.restep_count, .restart = over_ >= params_.restep_count};
 }
 
+auto PhcFollower::rate_allowed(double const rate_ppb) const noexcept -> bool
+{
+    return std::isfinite(rate_ppb) && (std::abs(rate_ppb) < params_.servo.max_frequency_ppb);
+}
+
+auto PhcFollower::failed_at(PhcFollowerStage const stage, std::error_code const error, PhcCrossSample const& pair) const noexcept
+    -> PhcFollowerSample
+{
+    return PhcFollowerSample{.pair = pair, .state = state(), .failed = stage, .error = error};
+}
+
 auto PhcFollower::sample(PhcLine const& line) noexcept -> PhcFollowerSample
 {
-    if (!std::isfinite(line.rate_offset_ppb) || std::abs(line.rate_offset_ppb) >= params_.servo.max_frequency_ppb) {
-        return PhcFollowerSample{
-            .state = state(), .failed = PhcFollowerStage::line, .error = std::make_error_code(std::errc::invalid_argument)};
+    if (!rate_allowed(line.rate_offset_ppb)) {
+        return failed_at(PhcFollowerStage::line, std::make_error_code(std::errc::invalid_argument));
+    }
+    auto const pair = port_->measure();
+    return pair ? onto(*pair, line.at(pair->phc0_ns), line.rate_offset_ppb) : failed_at(PhcFollowerStage::measure, pair.error());
+}
+
+auto PhcFollower::sample(Phc0ToFollowedPhc const& line) noexcept -> PhcFollowerSample
+{
+    double const rate_ppb = ppb_of(line.rate);
+    if (!rate_allowed(rate_ppb)) {
+        return failed_at(PhcFollowerStage::line, std::make_error_code(std::errc::invalid_argument));
     }
     auto const pair = port_->measure();
     if (!pair) {
-        return PhcFollowerSample{.state = state(), .failed = PhcFollowerStage::measure, .error = pair.error()};
+        return failed_at(PhcFollowerStage::measure, pair.error());
     }
-    PhcFollowerSample const measured{.pair = *pair, .error_ns = pair->phcd_ns - line.at(pair->phc0_ns)};
+    auto const target = line.at(Phc0Clock::from_ns(pair->phc0_ns));
+    return target ? onto(*pair, FollowedPhcClock::to_ns(*target), rate_ppb)
+                  : failed_at(PhcFollowerStage::line, std::make_error_code(std::errc::value_too_large), *pair);
+}
+
+auto PhcFollower::onto(PhcCrossSample const& pair, int64_t const target_ns, double const rate_ppb) noexcept -> PhcFollowerSample
+{
+    PhcFollowerSample const measured{.pair = pair, .error_ns = pair.phcd_ns - target_ns};
     if (servo_.state() == PhcServoState::frozen) {
         return PhcFollowerSample{.pair = measured.pair, .error_ns = measured.error_ns, .state = PhcServoState::frozen};
     }
-    return steer(measured, line);
+    return steer(measured, rate_ppb);
 }
 
-auto PhcFollower::steer(PhcFollowerSample sample, PhcLine const& line) noexcept -> PhcFollowerSample
+auto PhcFollower::steer(PhcFollowerSample sample, double const rate_ppb) noexcept -> PhcFollowerSample
 {
     Undo const undo{.servo = servo_, .over = over_};
     auto const restep = held(sample.error_ns);
@@ -150,7 +184,7 @@ auto PhcFollower::steer(PhcFollowerSample sample, PhcLine const& line) noexcept 
     }
     sample.restarted = restep.restart;
     sample.state = state();
-    return restep.hold ? sample : apply(servo_.sample(sample.error_ns, sample.pair.raw_ns, line.rate_offset_ppb), sample, undo);
+    return restep.hold ? sample : apply(servo_.sample(sample.error_ns, sample.pair.raw_ns, rate_ppb), sample, undo);
 }
 
 auto PhcFollower::apply(PhcServoAction const& action, PhcFollowerSample sample, Undo const& undo) noexcept -> PhcFollowerSample

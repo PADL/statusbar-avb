@@ -9,9 +9,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 using namespace statusbar;
@@ -114,6 +116,45 @@ auto error_now(Clocks const& clocks, PhcLine const& line) -> int64_t
     return std::llround(clocks.followed_ns) - line.at(std::llround(clocks.phc0_ns));
 }
 
+/// The same for a typed line: `n` samples onto it, one an interval; the last sample.
+auto run(PhcFollower& follower, Clocks& clocks, Phc0ToFollowedPhc const& line, int const n) -> PhcFollowerSample
+{
+    PhcFollowerSample last{};
+    for (int i = 0; i < n; ++i) {
+        last = follower.sample(line);
+        EXPECT_TRUE(last.ok());
+        clocks.advance();
+    }
+    return last;
+}
+
+/// The followed PHC less a typed `line` now; the line answers at every time these tests reach.
+auto error_now(Clocks const& clocks, Phc0ToFollowedPhc const& line) -> int64_t
+{
+    auto const target = line.at(Phc0Clock::from_ns(std::llround(clocks.phc0_ns)));
+    EXPECT_TRUE(target.has_value());
+    return std::llround(clocks.followed_ns) - FollowedPhcClock::to_ns(target.value_or(FollowedPhcClock::time_point{}));
+}
+
+/// A rate offset of `ppb`, which these tests keep inside the form's range.
+auto rate_of(int64_t const ppb) -> realtime::RateOffset
+{
+    auto const rate = realtime::rate_ppb(ppb);
+    EXPECT_TRUE(rate.has_value());
+    return rate.value_or(realtime::RateOffset{});
+}
+
+constexpr int64_t TWO_TO_30 = int64_t{1} << 30;
+
+/// A line whose rate is 2^-20 fast (953.7 ppb): 1024 ns gained in 2^30 ns of PHC0.
+constexpr Phc0ToFollowedPhc EXACT_LINE{
+    .phc0_anchor = Phc0Clock::from_ns(1'000'000'000),
+    .followed_anchor = FollowedPhcClock::from_ns(5'000'000'000),
+    .rate = realtime::RateOffset::from_scaled(1 << 21).value_or(realtime::RateOffset{})};
+
+static_assert(std::is_trivially_copyable_v<Phc0ToFollowedPhc>);
+static_assert(EXACT_LINE.at(Phc0Clock::from_ns(1'000'000'000)) == FollowedPhcClock::from_ns(5'000'000'000));
+
 }  // namespace
 
 TEST(PhcLine, a_line_maps_phc0_time_at_its_rate)
@@ -124,6 +165,56 @@ TEST(PhcLine, a_line_maps_phc0_time_at_its_rate)
     EXPECT_EQ(line.at(0), int64_t{3'999'900'000});
     auto const offset = PhcLine::offset_from_phc0(-250);
     EXPECT_EQ(offset.at(1'700'000'000'000'000'000), int64_t{1'700'000'000'000'000'000} - 250);
+}
+
+TEST(Phc0ToFollowedPhc, a_line_maps_phc0_time_at_its_rate)
+{
+    auto const anchor = int64_t{1'000'000'000};
+    auto const target = int64_t{5'000'000'000};
+    EXPECT_TRUE(EXACT_LINE.at(Phc0Clock::from_ns(anchor)) == FollowedPhcClock::from_ns(target));
+    EXPECT_TRUE(EXACT_LINE.at(Phc0Clock::from_ns(anchor + TWO_TO_30)) == FollowedPhcClock::from_ns(target + TWO_TO_30 + 1024));
+    EXPECT_TRUE(EXACT_LINE.at(Phc0Clock::from_ns(anchor - TWO_TO_30)) == FollowedPhcClock::from_ns(target - TWO_TO_30 - 1024));
+    // Past the 32-bit delta: the same line through the long multiply.
+    EXPECT_TRUE(
+        EXACT_LINE.at(Phc0Clock::from_ns(anchor + (TWO_TO_30 * 1000))) ==
+        FollowedPhcClock::from_ns(target + (TWO_TO_30 * 1000) + 1'024'000));
+}
+
+TEST(Phc0ToFollowedPhc, a_rate_in_ppb_is_the_nearest_step_and_its_term_is_rounded_down)
+{
+    // The nearest step to 100 ppm is 0.0002 ppb fast of it: 100 000.0002 ns gained in a second, and as much lost in
+    // the second before the anchor. Both are rounded down.
+    Phc0ToFollowedPhc const line{
+        .phc0_anchor = Phc0Clock::from_ns(1'000'000'000),
+        .followed_anchor = FollowedPhcClock::from_ns(5'000'000'000),
+        .rate = rate_of(100'000)};
+    EXPECT_TRUE(line.at(Phc0Clock::from_ns(2'000'000'000)) == FollowedPhcClock::from_ns(6'000'100'000));
+    EXPECT_TRUE(line.at(Phc0Clock::from_ns(0)) == FollowedPhcClock::from_ns(3'999'899'999));
+}
+
+TEST(Phc0ToFollowedPhc, an_offset_from_phc0_follows_phc0_itself)
+{
+    auto const offset = Phc0ToFollowedPhc::offset_from_phc0(realtime::Nanoseconds{-250});
+    EXPECT_TRUE(
+        offset.at(Phc0Clock::from_ns(1'700'000'000'000'000'000)) ==
+        FollowedPhcClock::from_ns(int64_t{1'700'000'000'000'000'000} - 250));
+    EXPECT_TRUE(offset == (Phc0ToFollowedPhc{.followed_anchor = FollowedPhcClock::from_ns(-250)}));
+}
+
+TEST(Phc0ToFollowedPhc, a_line_that_cannot_answer_says_nothing)
+{
+    constexpr int64_t MOST = std::numeric_limits<int64_t>::max();
+    // The time elapsed since the anchor does not fit.
+    Phc0ToFollowedPhc const far_anchor{.phc0_anchor = Phc0Clock::from_ns(-MOST)};
+    EXPECT_FALSE(far_anchor.at(Phc0Clock::from_ns(MOST)).has_value());
+    // It fits, and is longer than a rate is applied to (2^61 ns).
+    Phc0ToFollowedPhc const from_zero{};
+    EXPECT_FALSE(from_zero.at(Phc0Clock::from_ns(int64_t{1} << 62)).has_value());
+    EXPECT_TRUE(from_zero.at(Phc0Clock::from_ns(int64_t{1} << 61)).has_value());
+    // The followed PHC's time there does not fit.
+    Phc0ToFollowedPhc const high_target{.followed_anchor = FollowedPhcClock::from_ns(MOST - 10)};
+    EXPECT_TRUE(high_target.at(Phc0Clock::from_ns(10)) == FollowedPhcClock::from_ns(MOST));
+    EXPECT_FALSE(high_target.at(Phc0Clock::from_ns(11)).has_value());
 }
 
 TEST(PhcFollower, create_refuses_bad_parameters_and_a_null_port)
@@ -175,6 +266,95 @@ TEST(PhcFollower, a_follower_tracks_a_line_with_its_rate_fed_forward)
     EXPECT_EQ(clocks.steps, 0);  // 3 us: under the first step threshold
     // (1 - 12 ppm)(1 + f) = 1 + 50 ppm
     EXPECT_TRUE(std::abs(clocks.frequency_ppb - ((1.00005 / 0.999988 - 1.0) * 1e9)) < 200.0);
+}
+
+TEST(PhcFollower, a_follower_tracks_a_typed_line_with_its_rate_fed_forward)
+{
+    Clocks clocks{.natural_ppb = -12'000.0};
+    auto follower = make_follower(clocks);
+    Phc0ToFollowedPhc const line{
+        .phc0_anchor = Phc0Clock::from_ns(std::llround(clocks.phc0_ns)),
+        .followed_anchor = FollowedPhcClock::from_ns(std::llround(clocks.followed_ns) + 3'000),
+        .rate = rate_of(50'000)};
+    auto const last = run(follower, clocks, line, 320);
+    EXPECT_TRUE(last.state == PhcServoState::locked);
+    EXPECT_TRUE(std::abs(error_now(clocks, line)) < 100);
+    EXPECT_EQ(clocks.steps, 0);  // 3 us: under the first step threshold
+    // (1 - 12 ppm)(1 + f) = 1 + 50 ppm
+    EXPECT_TRUE(std::abs(clocks.frequency_ppb - ((1.00005 / 0.999988 - 1.0) * 1e9)) < 200.0);
+}
+
+TEST(PhcFollower, a_typed_line_and_a_plain_line_of_one_rate_steer_alike)
+{
+    Clocks plain_clocks{.natural_ppb = 7'000.0};
+    Clocks typed_clocks{.natural_ppb = 7'000.0};
+    auto plain_follower = make_follower(plain_clocks);
+    auto typed_follower = make_follower(typed_clocks);
+    PhcLine const plain{.anchor_ns = std::llround(plain_clocks.phc0_ns), .target_ns = std::llround(plain_clocks.followed_ns)};
+    Phc0ToFollowedPhc const typed{
+        .phc0_anchor = Phc0Clock::from_ns(plain.anchor_ns), .followed_anchor = FollowedPhcClock::from_ns(plain.target_ns)};
+    // At a ratio of exactly one neither line rounds anything: the two followers are given the same errors.
+    for (int i = 0; i < 320; ++i) {
+        auto const a = plain_follower.sample(plain);
+        auto const b = typed_follower.sample(typed);
+        EXPECT_EQ(a.error_ns, b.error_ns);
+        EXPECT_TRUE((a.state == b.state) && (a.stepped == b.stepped) && (a.steered == b.steered));
+        plain_clocks.advance();
+        typed_clocks.advance();
+    }
+    EXPECT_TRUE(plain_clocks.frequency_ppb == typed_clocks.frequency_ppb);
+    EXPECT_TRUE(typed_follower.state() == PhcServoState::locked);
+}
+
+TEST(PhcFollower, a_typed_lines_rate_is_fed_forward)
+{
+    Clocks clocks;
+    auto follower = make_follower(clocks);
+    (void)run(follower, clocks, Phc0ToFollowedPhc::offset_from_phc0(realtime::Nanoseconds{0}), 320);
+    EXPECT_TRUE(follower.state() == PhcServoState::locked);
+    double const before = clocks.frequency_ppb;
+    // The line turns 50 ppm fast from where the pair is now: the next sample's frequency carries the whole turn,
+    // before any error has built up for the servo to answer.
+    Phc0ToFollowedPhc const turned{
+        .phc0_anchor = Phc0Clock::from_ns(std::llround(clocks.phc0_ns)),
+        .followed_anchor = FollowedPhcClock::from_ns(std::llround(clocks.followed_ns)),
+        .rate = rate_of(50'000)};
+    EXPECT_TRUE(follower.sample(turned).ok());
+    EXPECT_TRUE(std::abs((clocks.frequency_ppb - before) - 50'000.0) < 500.0);
+}
+
+TEST(PhcFollower, a_typed_lines_rate_is_checked_against_the_devices_range)
+{
+    // The device allows 500 ppm: a line at 900 ppm, which the rate's form holds, is past the clamp in force.
+    Clocks clocks{.max_ppb = 500'000.0};
+    auto follower = make_follower(clocks);
+    Phc0ToFollowedPhc const fast{.rate = rate_of(900'000)};
+    auto const refused = follower.sample(fast);
+    EXPECT_TRUE(refused.failed == PhcFollowerStage::line);
+    EXPECT_TRUE(refused.error == std::make_error_code(std::errc::invalid_argument));
+    Phc0ToFollowedPhc const slow{.rate = rate_of(-900'000)};
+    EXPECT_TRUE(follower.sample(slow).failed == PhcFollowerStage::line);
+    EXPECT_EQ(clocks.steers, 0);  // nothing applied
+    Phc0ToFollowedPhc const within{.rate = rate_of(250'000)};
+    EXPECT_TRUE(follower.sample(within).ok());
+}
+
+TEST(PhcFollower, a_typed_line_with_no_answer_fails_the_sample_and_steers_nothing)
+{
+    Clocks clocks;
+    auto follower = make_follower(clocks);
+    Phc0ToFollowedPhc const line{.phc0_anchor = Phc0Clock::from_ns(-std::numeric_limits<int64_t>::max())};
+    auto const sample = follower.sample(line);
+    EXPECT_TRUE(sample.failed == PhcFollowerStage::line);
+    EXPECT_TRUE(sample.error == std::make_error_code(std::errc::value_too_large));
+    EXPECT_EQ(sample.pair.phc0_ns, std::llround(clocks.phc0_ns));  // the pair it measured is reported
+    EXPECT_EQ(sample.error_ns, int64_t{0});
+    EXPECT_FALSE(sample.steered);
+    EXPECT_EQ(clocks.steers, 0);
+    // The follower is as it was: a line that answers is followed from the start.
+    auto const good = Phc0ToFollowedPhc::offset_from_phc0(realtime::Nanoseconds{0});
+    (void)run(follower, clocks, good, 320);
+    EXPECT_TRUE(follower.state() == PhcServoState::locked);
 }
 
 TEST(PhcFollower, a_restep_after_lock_waits_for_its_count)

@@ -231,7 +231,13 @@ it to a `PhcServo` at the pair's own CLOCK_MONOTONIC_RAW instant (`raw_ns`) with
 the line's rate as its feed-forward, and applies the action: the frequency, then
 any step. A `PhcLine` is a target time at a PHC0 anchor and a rate offset in
 ppb (finite, else the sample is refused); `PhcLine::offset_from_phc0(offset_ns)`
-follows PHC0 itself with a constant calibration. A caller whose line is not
+follows PHC0 itself with a constant calibration. `Phc0ToFollowedPhc` is the
+same line as typed values, and `sample()` takes either. Its anchors are time
+points of two clock types, `Phc0Clock` and `FollowedPhcClock`, so one is never
+passed for the other; its rate is a `realtime::RateOffset` (steps of 2^-41,
+within about 976 ppm either way), so a rate the arithmetic cannot hold cannot
+be made; and its `at()` returns nothing when a step would not fit, which fails
+the sample at the line stage with nothing steered. A caller whose line is not
 running passes its rate as 0, or freezes the follower. The servo starts from the
 followed PHC's frequency and is clamped to the smaller of its parameters' range
 and the device's. `freeze()` steers nothing (the pair is still measured) until

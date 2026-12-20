@@ -9,11 +9,14 @@
 
 #include "statusbar/ptpclient/ptpclient_phc.hpp"
 #include "statusbar/ptpclient/ptpclient_phc_servo.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/realtime/realtime_scaled_rate.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <system_error>
 
@@ -43,6 +46,61 @@ struct PhcLine
 
     /// Field-wise equality.
     auto operator==(PhcLine const&) const noexcept -> bool = default;
+};
+
+/// Tag type for PHC0: the PHC a follower reads and never adjusts.
+struct Phc0ClockTag
+{};
+
+/// Tag type for the followed PHC: the one a follower steers.
+struct FollowedPhcClockTag
+{};
+
+/// PHC0's time. Its time_point is a different type from the followed PHC's, so neither is taken for the other.
+using Phc0Clock = realtime::Clock<Phc0ClockTag>;
+
+/// The followed PHC's time.
+using FollowedPhcClock = realtime::Clock<FollowedPhcClockTag>;
+
+/// What the followed PHC is steered onto, as typed values: `followed_anchor` at PHC0's `phc0_anchor`, advancing at
+/// `rate` against PHC0.
+///
+///     followed = followed_anchor + (phc0 - phc0_anchor) x ratio
+///
+/// The rate is a realtime::RateOffset: steps of 2^-41, from -975.6 ppm to +976.6 ppm. realtime::rate_ppb() makes one
+/// and returns nothing for a rate outside that range, so every line that exists has a rate its arithmetic holds. A
+/// line whose rate is at or past the servo's clamp is refused by PhcFollower::sample(). Following PHC0 itself, offset
+/// by a constant, is offset_from_phc0(). A plain value: trivially copyable, usable in a constant expression.
+struct Phc0ToFollowedPhc
+{
+    using Phc0Time = Phc0Clock::time_point;
+    using FollowedTime = FollowedPhcClock::time_point;
+
+    Phc0Time phc0_anchor{};          ///< PHC0's time at the anchor
+    FollowedTime followed_anchor{};  ///< the followed PHC's time there
+    realtime::RateOffset rate{};     ///< the line's rate against PHC0; a default one is a ratio of exactly one
+
+    /// The line at PHC0 time `phc0`, or nothing when a step of the arithmetic does not fit. Every step is asked about
+    /// before it is made. The rate term is rounded down, where PhcLine::at() rounds to the nearest.
+    [[nodiscard]] constexpr auto at(Phc0Time const phc0) const noexcept -> std::optional<FollowedTime>
+    {
+        using realtime::Nanoseconds;
+        std::optional<Nanoseconds> const elapsed =
+            realtime::checked_subtract(phc0.time_since_epoch(), phc0_anchor.time_since_epoch());
+        std::optional<Nanoseconds> const moved = elapsed ? realtime::scale(*elapsed, rate) : std::nullopt;
+        std::optional<Nanoseconds> const ns =
+            moved ? realtime::checked_add(followed_anchor.time_since_epoch(), *moved) : std::nullopt;
+        return ns ? std::optional{FollowedTime{*ns}} : std::nullopt;
+    }
+
+    /// PHC0's own time plus `offset` (a calibration of the pair).
+    [[nodiscard]] static constexpr auto offset_from_phc0(realtime::Nanoseconds const offset) noexcept -> Phc0ToFollowedPhc
+    {
+        return Phc0ToFollowedPhc{.phc0_anchor = {}, .followed_anchor = FollowedTime{offset}, .rate = {}};
+    }
+
+    /// Field-wise equality.
+    auto operator==(Phc0ToFollowedPhc const&) const noexcept -> bool = default;
 };
 
 /// The pair a follower steers: PHC0 read against the followed PHC, and the followed PHC's adjustment.
@@ -82,7 +140,8 @@ struct PhcFollowerParams
 enum class PhcFollowerStage : uint8_t
 {
     none,       ///< nothing failed
-    line,       ///< the line's rate is not finite, or at or past the servo's clamp (invalid_argument)
+    line,       ///< the line's rate is not finite, or at or past the servo's clamp (invalid_argument); or a
+                ///< Phc0ToFollowedPhc's arithmetic does not fit at the pair measured (value_too_large)
     measure,    ///< the pair could not be read
     frequency,  ///< the frequency was refused: nothing applied, the follower as before the sample
     step,       ///< the frequency was applied, the step refused: the first time the servo starts over (the step owed
@@ -122,6 +181,10 @@ class PhcFollower
     /// (PhcFollowerStage), the follower left as each stage says.
     [[nodiscard]] auto sample(PhcLine const& line) noexcept -> PhcFollowerSample;
 
+    /// The same onto a typed line. A line that has no answer at the pair's PHC0 time (Phc0ToFollowedPhc::at()) fails
+    /// the sample at PhcFollowerStage::line with the pair reported, and nothing is steered.
+    [[nodiscard]] auto sample(Phc0ToFollowedPhc const& line) noexcept -> PhcFollowerSample;
+
     /// The servo's state, except unlocked while a restep is being counted (a large error is not locked).
     [[nodiscard]] auto state() const noexcept -> PhcServoState;
     /// The servo, for its gains and frequency.
@@ -141,8 +204,15 @@ class PhcFollower
 
   private:
     PhcFollower(PhcFollowerParams const& params, std::unique_ptr<PhcFollowerPort> port, PhcServo const& servo) noexcept;
-    /// The servo's sample of `pair` onto `line`, applied.
-    [[nodiscard]] auto steer(PhcFollowerSample sample, PhcLine const& line) noexcept -> PhcFollowerSample;
+    /// Whether a line at `rate_ppb` may be followed: finite, and its magnitude below the servo's clamp.
+    [[nodiscard]] auto rate_allowed(double rate_ppb) const noexcept -> bool;
+    /// A sample that failed at `stage` with `error`, having measured `pair` (zero when nothing was measured).
+    [[nodiscard]] auto failed_at(PhcFollowerStage stage, std::error_code error, PhcCrossSample const& pair = {}) const noexcept
+        -> PhcFollowerSample;
+    /// `pair` against the line's time `target_ns` there: the error, then steered at `rate_ppb` unless frozen.
+    [[nodiscard]] auto onto(PhcCrossSample const& pair, int64_t target_ns, double rate_ppb) noexcept -> PhcFollowerSample;
+    /// The servo's sample of `sample`, the line's rate `rate_ppb` fed forward, applied.
+    [[nodiscard]] auto steer(PhcFollowerSample sample, double rate_ppb) noexcept -> PhcFollowerSample;
     /// Count `error_ns` against the restep rule (off while steps are refused): whether the sample is held, and whether
     /// it starts the servo over.
     struct Restep
