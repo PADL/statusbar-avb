@@ -8089,6 +8089,52 @@ TEST(avb_entity_kit_two_interfaces, redundant_inputs_alone_say_redundancy)
     EXPECT_EQ(flags & atdecc::MVU_FEATURE_REDUNDANCY, atdecc::MVU_FEATURE_REDUNDANCY);
 }
 
+// Milan v1.3 8.3.4: each AVB interface is its own gPTP end station. The talker's tu on an interface
+// follows that interface's Announce handler: interface 0 losing its grandmaster marks interface 0's
+// streams and leaves interface 1's as they are.
+TEST(avb_entity_kit_two_interfaces, each_interfaces_streams_carry_tu_by_its_own_grandmaster)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using Raw = TalkerStreams::RawTimePoint;
+    using std::chrono::seconds;
+    constexpr std::chrono::nanoseconds WINDOW{TalkerStreams::TU_AFTER_GM_CHANGE_NS};
+    KitUnderTest kit{two_interface_config("milan13"), std::nullopt, second_stream_on_interface_1};
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    auto const& talker = kit->talker();
+    gptp::AnnounceMessage announce{};
+    announce.init(1);
+    announce.grandmaster_identity = gptp::ClockIdentity{Eui64{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55}};
+    // The Announce of a grandmaster on AVB interface @p i in the reactor cycle told at @p cycle.
+    auto const announce_on = [&kit, &announce](uint16_t const i, int64_t const now_ns, Raw const cycle) {
+        kit->tell_cycle_time(now_ns, cycle);
+        kit->host().net_handlers(i)->gptp_handler().observe_announce(now_ns, announce);
+    };
+
+    // Neither interface follows a grandmaster yet.
+    EXPECT_TRUE(talker.timestamp_uncertain(0, Raw{seconds{50}}));
+    EXPECT_TRUE(talker.timestamp_uncertain(1, Raw{seconds{50}}));
+
+    announce_on(1, 2'000'000'000, Raw{seconds{100}});  // interface 1's network has one
+    EXPECT_TRUE(talker.timestamp_uncertain(1, Raw{seconds{100}}));
+    EXPECT_FALSE(talker.timestamp_uncertain(1, Raw{seconds{100}} + WINDOW));
+    EXPECT_TRUE(talker.timestamp_uncertain(0, Raw{seconds{100}} + WINDOW));  // interface 0 still follows none
+
+    announce_on(0, 3'000'000'000, Raw{seconds{200}});  // interface 0's too: the media clock's time will move
+    EXPECT_TRUE(talker.timestamp_uncertain(0, Raw{seconds{200}}));
+    EXPECT_TRUE(talker.timestamp_uncertain(1, Raw{seconds{200}}));
+    EXPECT_FALSE(talker.timestamp_uncertain(0, Raw{seconds{200}} + WINDOW));
+    EXPECT_FALSE(talker.timestamp_uncertain(1, Raw{seconds{200}} + WINDOW));
+
+    // Interface 0's Announces stop: its streams carry tu, interface 1's do not.
+    auto& announces_0 = kit->host().net_handlers(0)->gptp_handler();
+    announces_0.tick(3'000'000'000 + announces_0.announce_receipt_timeout_ns() + 1);
+    EXPECT_FALSE(announces_0.has_grandmaster());
+    EXPECT_TRUE(kit->host().net_handlers(1)->gptp_handler().has_grandmaster());
+    EXPECT_TRUE(talker.timestamp_uncertain(0, Raw{seconds{300}}));
+    EXPECT_FALSE(talker.timestamp_uncertain(1, Raw{seconds{300}}));
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{4}}));
+}
+
 // More further interfaces than the host runs: the entity does not start.
 TEST(avb_entity_kit_two_interfaces, more_interfaces_than_the_host_runs_refuse_the_start)
 {

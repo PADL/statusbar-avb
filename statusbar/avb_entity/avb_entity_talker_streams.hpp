@@ -244,40 +244,64 @@ struct TalkerStreams
     /// it, the reactor cycle's by notify_grandmaster_changed() and the media wake's by
     /// tell_wake_time().
     using RawTimePoint = realtime::MonotonicRawClock::time_point;
-    /// When the AVTPDUs carry tu: while no grandmaster is in force, and before RAW until_ns.
+    /// The AVB interface whose gPTP time the media clock is on: the timestamps of every stream are
+    /// made from it, those of another interface moved by set_interface_time_offset().
+    static constexpr uint16_t MEDIA_CLOCK_INTERFACE = 0;
+    /// When the AVTPDUs of one AVB interface's streams carry tu: while that interface follows no
+    /// grandmaster, and before RAW until_ns.
     struct TimestampUncertainty
     {
         bool grandmaster_lost{false};
         int64_t until_ns{0};
     };
-    /// A grandmaster came into force at @p now_ns, another or the first after none: tu for
-    /// TU_AFTER_GM_CHANGE_NS. @p now_ns is nanoseconds on the clock tu is timed on, the one the
-    /// wakes are told on; 0 is an instant never told and opens no window. Reactor thread, the
-    /// one writer.
-    void notify_grandmaster_changed(int64_t const now_ns) noexcept
+    /// A grandmaster came into force on AVB interface @p avb_interface at @p now_ns, another or
+    /// the first after none: tu on that interface's streams for TU_AFTER_GM_CHANGE_NS (Milan v1.3
+    /// 8.3.4: each interface is its own gPTP end station). On MEDIA_CLOCK_INTERFACE the time every
+    /// stream's timestamps are made from is about to move, so the streams of every other interface
+    /// carry tu for the same window, and one that follows no grandmaster still follows none.
+    /// @p now_ns is nanoseconds on the clock tu is timed on, the one the wakes are told on; 0 is an
+    /// instant never told and opens no window. An interface past nanoavb::MAX_AVB_INTERFACES is
+    /// ignored. Reactor thread, the one writer.
+    void notify_grandmaster_changed(uint16_t avb_interface, int64_t now_ns) noexcept;
+    /// The same, told the instant as a RawTimePoint.
+    void notify_grandmaster_changed(uint16_t const avb_interface, RawTimePoint const now) noexcept
     {
-        uncertainty_.store({.grandmaster_lost = false, .until_ns = now_ns == 0 ? 0 : now_ns + TU_AFTER_GM_CHANGE_NS});
+        notify_grandmaster_changed(avb_interface, RawTimePoint::clock::to_ns(now));
     }
+    /// AVB interface @p avb_interface follows no grandmaster: tu on its streams until it follows
+    /// one. The streams of the other interfaces are as they were, also when this is
+    /// MEDIA_CLOCK_INTERFACE: its clock runs on from where it was. Reactor thread, the one writer.
+    void notify_grandmaster_lost(uint16_t avb_interface) noexcept;
+    /// A grandmaster came into force on every AVB interface, for an owner on one network or one
+    /// that tells its interfaces apart nowhere: each is told as above.
+    void notify_grandmaster_changed(int64_t now_ns) noexcept;
     /// The same, told the instant as a RawTimePoint.
     void notify_grandmaster_changed(RawTimePoint const now) noexcept
     {
         notify_grandmaster_changed(RawTimePoint::clock::to_ns(now));
     }
-    /// No grandmaster is in force: tu until one is. Reactor thread, the one writer.
-    void notify_grandmaster_lost() noexcept { uncertainty_.store({.grandmaster_lost = true}); }
-    /// Whether an AVTPDU sent at @p now_ns, on the same clock, carries tu: never before the first
-    /// notify_grandmaster_*, and 0, an instant never told, is in no window, so a talker that is
-    /// told no time sends tu only while no grandmaster is in force. Any thread; lock-free
-    /// (itc::SeqlockValue), so the media thread too.
+    /// No AVB interface follows a grandmaster: tu on every stream until one does.
+    void notify_grandmaster_lost() noexcept;
+    /// Whether an AVTPDU of a stream on AVB interface @p avb_interface sent at @p now_ns, on the
+    /// same clock, carries tu: never before the first notify_grandmaster_*, and 0, an instant
+    /// never told, is in no window, so a talker that is told no time sends tu only while the
+    /// interface follows no grandmaster. False for an interface past nanoavb::MAX_AVB_INTERFACES.
+    /// Any thread; lock-free (itc::SeqlockValue), so the media thread too.
+    [[nodiscard]] auto timestamp_uncertain(uint16_t avb_interface, int64_t now_ns) const noexcept -> bool;
+    /// The same, asked with a RawTimePoint.
+    [[nodiscard]] auto timestamp_uncertain(uint16_t const avb_interface, RawTimePoint const now) const noexcept -> bool
+    {
+        return timestamp_uncertain(avb_interface, RawTimePoint::clock::to_ns(now));
+    }
+    /// The same of AVB interface 0.
     [[nodiscard]] auto timestamp_uncertain(int64_t const now_ns) const noexcept -> bool
     {
-        auto const uncertainty = uncertainty_.load();
-        return uncertainty.grandmaster_lost || (now_ns != 0 && now_ns < uncertainty.until_ns);
+        return timestamp_uncertain(uint16_t{0}, now_ns);
     }
-    /// The same, asked with a RawTimePoint.
+    /// The same of AVB interface 0, asked with a RawTimePoint.
     [[nodiscard]] auto timestamp_uncertain(RawTimePoint const now) const noexcept -> bool
     {
-        return timestamp_uncertain(RawTimePoint::clock::to_ns(now));
+        return timestamp_uncertain(uint16_t{0}, RawTimePoint::clock::to_ns(now));
     }
     /// Media thread: the RAW instant of the media wake now being served, as the wake was told
     /// it. Every AVTPDU sent in this wake takes its tu at that instant (wake_timestamp_uncertain()).
@@ -325,8 +349,14 @@ struct TalkerStreams
     /// wake, a slot being the window shared among the AVTPDUs the interface's streams owe in it, plus
     /// one spare at the end for a stream that owes an extra one (AAF at 44.1 kHz now and then). Media thread.
     [[nodiscard]] auto next_departure(uint16_t avb_interface) noexcept -> RawTimePoint;
-    /// The tu of an AVTPDU sent in the wake last told (tell_wake_time). Media thread.
-    [[nodiscard]] auto wake_timestamp_uncertain() const noexcept -> bool { return timestamp_uncertain(wake_now_); }
+    /// The tu of an AVTPDU of a stream on AVB interface @p avb_interface sent in the wake last told
+    /// (tell_wake_time). Media thread.
+    [[nodiscard]] auto wake_timestamp_uncertain(uint16_t const avb_interface) const noexcept -> bool
+    {
+        return timestamp_uncertain(avb_interface, wake_now_);
+    }
+    /// The same of AVB interface 0.
+    [[nodiscard]] auto wake_timestamp_uncertain() const noexcept -> bool { return wake_timestamp_uncertain(uint16_t{0}); }
 
     /// TX pcap capture knobs for open_tx (see TxPcapRecorder). Empty path =
     /// capture disabled.
@@ -632,8 +662,9 @@ struct TalkerStreams
     std::array<std::atomic<uint16_t>, nanoavb::MAX_AVB_INTERFACES> vlan_ids_{};
     std::array<std::atomic<uint8_t>, nanoavb::MAX_AVB_INTERFACES> stream_pcps_{};
     FramesChangedFn on_frames_changed_{};
-    /// When the AVTPDUs carry tu (notify_grandmaster_*): the reactor writes, the media thread reads.
-    itc::SeqlockValue<TimestampUncertainty> uncertainty_{};
+    /// When each AVB interface's AVTPDUs carry tu (notify_grandmaster_*): the reactor writes, the media
+    /// thread reads.
+    std::array<itc::SeqlockValue<TimestampUncertainty>, nanoavb::MAX_AVB_INTERFACES> uncertainty_{};
     /// The media wake now being served (tell_wake_time). Media thread only.
     RawTimePoint wake_now_{};
     /// set_tx_spreading(): the window, and per AVB interface the frames sent in the wake paced_wake_

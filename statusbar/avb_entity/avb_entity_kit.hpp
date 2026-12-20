@@ -1151,8 +1151,11 @@ class AvbEntityKit
     void restart_milan_sinks(TimePoint now);
     /// The gate and the listener log through the control plane's logger.
     void log_to_control_plane();
-    /// The talker's tu follows the grandmaster of this start's Announce handler, none at first.
+    /// The talker's tu on each AVB interface follows the grandmaster of that interface's Announce
+    /// handler of this start, none at first.
     void follow_grandmaster();
+    /// The same of AVB interface @p avb_interface alone.
+    void follow_grandmaster_of(uint16_t avb_interface);
     /// Where the TX kick runs, as the configuration says and the port allows, and the frames spread with it.
     void choose_tx_kick();
     /// The stream frames spread (stream_shaping), when the TX kick runs off the media tick
@@ -1176,8 +1179,9 @@ class AvbEntityKit
     void serve_transit_times(nanoavb::AtdeccNetHandler& atdecc);
     /// The binding of Milan sink @p stream_index while it is settled, or @p settling; nullptr otherwise.
     [[nodiscard]] auto settled_binding(uint16_t stream_index, bool settling) const -> atdecc::MilanBinding const*;
-    /// The talker told whether a grandmaster is in force (@p in_force), as of now.
-    void notify_talker_of_grandmaster(bool in_force) noexcept;
+    /// The talker told whether a grandmaster is in force on AVB interface @p avb_interface
+    /// (@p in_force), as of now.
+    void notify_talker_of_grandmaster(uint16_t avb_interface, bool in_force) noexcept;
     /// On config_.net_backend unless the host opened it already. Not fatal when it does not
     /// open: the entity keeps its control plane.
     void open_stream_port();
@@ -1243,7 +1247,8 @@ class AvbEntityKit
     // --- AVB_INTERFACE and CLOCK_DOMAIN counters (Milan v1.3 5.4.2.25) -------
     /// The link went @p up, as the Link Up or Link Down the kit takes says: LINK_UP or LINK_DOWN.
     void count_link(bool up) noexcept;
-    /// A change of grandmaster the Announce handler reports: GPTP_GM_CHANGED when one is in force.
+    /// A change of grandmaster interface 0's Announce handler reports: GPTP_GM_CHANGED when one is in
+    /// force.
     void count_grandmaster(bool in_force) noexcept;
     /// Whether CLOCK_DOMAIN 0's media clock is locked now: while the CRF input is the clock source
     /// in force, whether that input is locked on its stream; otherwise whether a grandmaster is in

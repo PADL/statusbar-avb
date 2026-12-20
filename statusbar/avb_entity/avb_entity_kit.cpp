@@ -2352,23 +2352,35 @@ auto AvbEntityKit::upstream_transit_source_for(uint16_t const stream_index) cons
 
 void AvbEntityKit::follow_grandmaster()
 {
-    // AVTP tu (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2) from the Announce
-    // handler's own observer, which an integrator's GptpAnnounceCallbacks do not replace.
-    auto& announces = host_.net_handlers()->gptp_handler();
-    announces.set_on_grandmaster_changed([this, &announces](int64_t) {
-        notify_talker_of_grandmaster(announces.has_grandmaster());
-        count_grandmaster(announces.has_grandmaster());
-    });
-    notify_talker_of_grandmaster(announces.has_grandmaster());
+    for (size_t i = 0; i < host_.avb_interface_count(); ++i) {
+        follow_grandmaster_of(static_cast<uint16_t>(i));
+    }
 }
 
-void AvbEntityKit::notify_talker_of_grandmaster(bool const in_force) noexcept
+void AvbEntityKit::follow_grandmaster_of(uint16_t const avb_interface)
+{
+    // AVTP tu (IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2) from each interface's
+    // Announce handler's own observer, which an integrator's GptpAnnounceCallbacks do not replace.
+    // Milan v1.3 8.3.4: each AVB interface is its own gPTP end station, so the streams of one carry
+    // tu by the grandmaster of that one.
+    auto& announces = host_.net_handlers(avb_interface)->gptp_handler();
+    announces.set_on_grandmaster_changed([this, &announces, avb_interface](int64_t) {
+        notify_talker_of_grandmaster(avb_interface, announces.has_grandmaster());
+        if (avb_interface == 0) {
+            count_grandmaster(announces.has_grandmaster());
+        }
+    });
+    notify_talker_of_grandmaster(avb_interface, announces.has_grandmaster());
+}
+
+void AvbEntityKit::notify_talker_of_grandmaster(uint16_t const avb_interface, bool const in_force) noexcept
 {
     if (in_force) {
-        talker_->notify_grandmaster_changed(gate_.told_time());  // the reactor cycle's instant, as the loop told it
+        // the reactor cycle's instant, as the loop told it
+        talker_->notify_grandmaster_changed(avb_interface, gate_.told_time());
         return;
     }
-    talker_->notify_grandmaster_lost();
+    talker_->notify_grandmaster_lost(avb_interface);
 }
 
 void AvbEntityKit::restore_srp_state(TimePoint const now)

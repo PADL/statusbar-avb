@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <thread>
 #include <vector>
@@ -764,6 +765,179 @@ TEST(talker_tu, an_avtpdu_takes_its_tu_at_the_wake_the_talker_was_told)
     talker.notify_grandmaster_changed(Raw{});
     talker.tell_wake_time(Raw{nanoseconds{1}});
     EXPECT_FALSE(talker.wake_timestamp_uncertain());
+}
+
+// Milan v1.3 8.3.4: each AVB interface is its own gPTP end station. An interface that follows no
+// grandmaster marks its own streams and no other's, the media clock's interface included: its clock
+// runs on, and the timestamps made from it for the other interface are as good as they were.
+TEST(talker_tu, an_interface_that_follows_no_grandmaster_marks_its_own_streams_alone)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using Raw = avb_entity::TalkerStreams::RawTimePoint;
+    using std::chrono::seconds;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, nullptr};
+
+    talker.notify_grandmaster_lost(avb_entity::TalkerStreams::MEDIA_CLOCK_INTERFACE);
+    EXPECT_TRUE(talker.timestamp_uncertain(0, Raw{seconds{100}}));
+    EXPECT_FALSE(talker.timestamp_uncertain(1, Raw{seconds{100}}));
+    EXPECT_FALSE(talker.timestamp_uncertain(1, int64_t{0}));
+
+    talker.notify_grandmaster_lost(1);
+    EXPECT_TRUE(talker.timestamp_uncertain(1, Raw{seconds{100}}));
+
+    talker.notify_grandmaster_changed(1, Raw{});  // interface 1 follows one again, told no time: no window
+    EXPECT_FALSE(talker.timestamp_uncertain(1, Raw{seconds{100}}));
+    EXPECT_TRUE(talker.timestamp_uncertain(0, Raw{seconds{100}}));  // interface 0 still follows none
+}
+
+// A grandmaster that comes into force on an interface opens the window on that interface's streams.
+// On the media clock's interface the time every timestamp is made from is about to move, so the
+// window opens on every interface, and one that follows no grandmaster still follows none.
+TEST(talker_tu, a_grandmaster_on_the_media_clocks_interface_opens_the_window_on_every_interface)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using Raw = avb_entity::TalkerStreams::RawTimePoint;
+    using std::chrono::nanoseconds;
+    using std::chrono::seconds;
+    constexpr nanoseconds WINDOW{avb_entity::TalkerStreams::TU_AFTER_GM_CHANGE_NS};
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, nullptr};
+
+    talker.notify_grandmaster_changed(1, Raw{seconds{10}});  // interface 1's own: its streams alone
+    EXPECT_TRUE(talker.timestamp_uncertain(1, Raw{seconds{10}}));
+    EXPECT_TRUE(talker.timestamp_uncertain(1, Raw{seconds{10}} + WINDOW - nanoseconds{1}));
+    EXPECT_FALSE(talker.timestamp_uncertain(1, Raw{seconds{10}} + WINDOW));
+    EXPECT_FALSE(talker.timestamp_uncertain(0, Raw{seconds{10}}));
+
+    talker.notify_grandmaster_changed(0, Raw{seconds{20}});  // the media clock's: every interface
+    for (uint16_t const i : {uint16_t{0}, uint16_t{1}}) {
+        EXPECT_TRUE(talker.timestamp_uncertain(i, Raw{seconds{20}}));
+        EXPECT_TRUE(talker.timestamp_uncertain(i, Raw{seconds{20}} + WINDOW - nanoseconds{1}));
+        EXPECT_FALSE(talker.timestamp_uncertain(i, Raw{seconds{20}} + WINDOW));
+    }
+
+    talker.notify_grandmaster_lost(1);
+    talker.notify_grandmaster_changed(0, Raw{seconds{30}});
+    EXPECT_TRUE(talker.timestamp_uncertain(1, Raw{seconds{30}} + WINDOW));  // it follows none, window or no window
+    EXPECT_FALSE(talker.timestamp_uncertain(0, Raw{seconds{30}} + WINDOW));
+
+    // A window interface 1 has is not cut short by a change on interface 0 that was told no time.
+    talker.notify_grandmaster_changed(1, Raw{seconds{40}});
+    talker.notify_grandmaster_changed(0, Raw{});
+    EXPECT_TRUE(talker.timestamp_uncertain(1, Raw{seconds{40}} + nanoseconds{1}));
+    EXPECT_FALSE(talker.timestamp_uncertain(0, Raw{seconds{40}} + nanoseconds{1}));
+}
+
+// The calls that name no interface tell every interface, as an owner on one network always did.
+TEST(talker_tu, the_calls_that_name_no_interface_tell_every_interface)
+{
+    using Raw = avb_entity::TalkerStreams::RawTimePoint;
+    using std::chrono::seconds;
+    constexpr std::chrono::nanoseconds WINDOW{avb_entity::TalkerStreams::TU_AFTER_GM_CHANGE_NS};
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, nullptr};
+    auto const all = [&talker](Raw const at) {
+        size_t uncertain = 0;
+        for (size_t i = 0; i < nanoavb::MAX_AVB_INTERFACES; ++i) {
+            uncertain += talker.timestamp_uncertain(static_cast<uint16_t>(i), at) ? 1U : 0U;
+        }
+        return uncertain;
+    };
+
+    talker.notify_grandmaster_lost();
+    EXPECT_EQ(all(Raw{seconds{5}}), nanoavb::MAX_AVB_INTERFACES);
+    talker.notify_grandmaster_changed(Raw{seconds{10}});
+    EXPECT_EQ(all(Raw{seconds{10}}), nanoavb::MAX_AVB_INTERFACES);
+    EXPECT_EQ(all(Raw{seconds{10}} + WINDOW), size_t{0});
+
+    // An interface the build has no room for: told nothing, and certain.
+    auto const past = static_cast<uint16_t>(nanoavb::MAX_AVB_INTERFACES);
+    talker.notify_grandmaster_lost(past);
+    talker.notify_grandmaster_changed(past, Raw{seconds{20}});
+    EXPECT_FALSE(talker.timestamp_uncertain(past, Raw{seconds{20}}));
+    EXPECT_EQ(all(Raw{seconds{20}}), size_t{0});
+}
+
+// The AVTPDUs of a stream carry the tu of the AVB interface the stream is on.
+TEST(talker_tu, an_avtpdu_carries_the_tu_of_its_streams_interface)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using statusbar::avb_entity::StreamPort;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96000}, mc, gptp_now, std::pmr::get_default_resource()};
+    StreamPort port0;
+    StreamPort port1;
+    EXPECT_TRUE(port0.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(
+        port1.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 2}, .interface_index = 2}).has_value());
+    EXPECT_TRUE(talker.open_tx(port0).has_value());
+    EXPECT_TRUE(talker.open_tx_on(1, port1).has_value());
+    avb_entity::StreamSpec on_0{};
+    on_0.index = 2;
+    on_0.format_word = 0x020702200200C000ULL;  // AAF 96k int32 8ch
+    on_0.format = avb_entity::decode_stream_format(on_0.format_word);
+    avb_entity::StreamSpec on_1 = on_0;
+    on_1.index = 3;
+    on_1.avb_interface_index = 1;
+    EXPECT_TRUE(talker.open_stream(on_0, {}, {}).has_value());
+    EXPECT_TRUE(talker.open_stream(on_1, {}, {}).has_value());
+    auto* const slot_0 = talker.slot_for(2);
+    auto* const slot_1 = talker.slot_for(3);
+    EXPECT_TRUE((slot_0 != nullptr) && (slot_1 != nullptr));
+    if ((slot_0 == nullptr) || (slot_1 == nullptr)) {
+        return;
+    }
+    std::vector<float> const audio(size_t{slot_0->aaf_samples} * on_0.format.channels);
+    // The tu of the next AVTPDU of the stream in @p slot, as it leaves @p port.
+    auto const tu_sent = [&talker, &audio](avb_entity::TalkerStreamSlot& slot, StreamPort& port) -> std::optional<bool> {
+        constexpr size_t TAGGED_HEADER_LENGTH = 18;
+        talker.transmit_aaf(slot, talker.presentation_for(slot, 0), slot.aaf_samples, audio);
+        auto const sent = port.test_port()->pop_tx();
+        if (!sent.has_value()) {
+            return std::nullopt;
+        }
+        auto const pdu = statusbar::avtp::aaf_parse_header(
+            std::span<uint8_t const>{sent->frame.data(), sent->frame.size()}.subspan(TAGGED_HEADER_LENGTH));
+        return pdu.has_value() ? std::optional{pdu->tu()} : std::nullopt;
+    };
+    EXPECT_TRUE(tu_sent(*slot_0, port0) == std::optional{false});
+    EXPECT_TRUE(tu_sent(*slot_1, port1) == std::optional{false});
+
+    talker.notify_grandmaster_lost(0);  // interface 0's network fails
+    EXPECT_TRUE(tu_sent(*slot_0, port0) == std::optional{true});
+    EXPECT_TRUE(tu_sent(*slot_1, port1) == std::optional{false});
+
+    talker.notify_grandmaster_changed(0, avb_entity::TalkerStreams::RawTimePoint{});
+    talker.notify_grandmaster_lost(1);  // and now interface 1's
+    EXPECT_TRUE(tu_sent(*slot_0, port0) == std::optional{false});
+    EXPECT_TRUE(tu_sent(*slot_1, port1) == std::optional{true});
+
+    // The same of a CRF stream on interface 1, and of the header a data plane beside the port is given.
+    avb_entity::StreamSpec crf{};
+    crf.index = 4;
+    crf.format_word = 0x041060010000BB80ULL;  // CRF 48k
+    crf.format = avb_entity::decode_stream_format(crf.format_word);
+    crf.avb_interface_index = 1;
+    EXPECT_TRUE(talker.open_stream(crf, {}, {}).has_value());
+    auto* const crf_slot = talker.slot_for(4);
+    EXPECT_TRUE(crf_slot != nullptr);
+    if (crf_slot == nullptr) {
+        return;
+    }
+    EXPECT_TRUE(talker.next_crf_header(*crf_slot).tu());
+    EXPECT_TRUE(talker.offload_header_for(*slot_1, false).tu);
+    EXPECT_FALSE(talker.offload_header_for(*slot_0, false).tu);
+    talker.notify_grandmaster_changed(1, avb_entity::TalkerStreams::RawTimePoint{});
+    talker.notify_grandmaster_lost(0);
+    EXPECT_FALSE(talker.next_crf_header(*crf_slot).tu());
+    EXPECT_FALSE(talker.offload_header_for(*slot_1, false).tu);
+    EXPECT_TRUE(talker.offload_header_for(*slot_0, false).tu);
 }
 
 TEST(talker_tx_counters, signal_presence_is_unreported_until_set_and_kept_to_sixty_channels)

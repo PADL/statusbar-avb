@@ -322,7 +322,7 @@ auto TalkerStreams::serialize_am824(
 void TalkerStreams::finish_am824(
     TalkerStreamSlot& slot, avtp::Am824Pdu& pdu, std::span<uint8_t> const frame, size_t const audio_bytes)
 {
-    pdu.stream_header.set_tu(wake_timestamp_uncertain());
+    pdu.stream_header.set_tu(wake_timestamp_uncertain(slot.spec.avb_interface_index));
     pdu.stream_header.set_mr(next_mr(slot));
     span_store(frame.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
     // AVB stream frames must be VLAN-tagged with the SR class VID + PCP so bridges
@@ -370,7 +370,7 @@ auto TalkerStreams::serialize_aaf(
 
 void TalkerStreams::finish_aaf(TalkerStreamSlot& slot, avtp::AafPdu& pdu, std::span<uint8_t> const frame, size_t const audio_bytes)
 {
-    pdu.set_tu(wake_timestamp_uncertain());
+    pdu.set_tu(wake_timestamp_uncertain(slot.spec.avb_interface_index));
     pdu.set_mr(next_mr(slot));
     span_store(frame.first(avtp::AafPdu::HEADER_LENGTH), pdu);
     send_audio_frame(slot, frame.first(avtp::AafPdu::HEADER_LENGTH + audio_bytes), pdu.tu(), pdu.mr());
@@ -444,11 +444,60 @@ void TalkerStreams::fill_crf_slot_timestamps(
     fill_crf_timestamps(media_clock_, base_index, sample_stride, n_ts, shift_ns, ts_data);
 }
 
+void TalkerStreams::notify_grandmaster_changed(uint16_t const avb_interface, int64_t const now_ns) noexcept
+{
+    if (avb_interface >= uncertainty_.size()) {
+        return;
+    }
+    int64_t const until_ns = now_ns == 0 ? 0 : now_ns + TU_AFTER_GM_CHANGE_NS;
+    uncertainty_.at(avb_interface).store({.grandmaster_lost = false, .until_ns = until_ns});
+    if (avb_interface != MEDIA_CLOCK_INTERFACE) {
+        return;
+    }
+    for (size_t other = 0; other < uncertainty_.size(); ++other) {
+        if (other != MEDIA_CLOCK_INTERFACE) {
+            auto told = uncertainty_.at(other).load();
+            told.until_ns = std::max(told.until_ns, until_ns);
+            uncertainty_.at(other).store(told);
+        }
+    }
+}
+
+void TalkerStreams::notify_grandmaster_lost(uint16_t const avb_interface) noexcept
+{
+    if (avb_interface < uncertainty_.size()) {
+        uncertainty_.at(avb_interface).store({.grandmaster_lost = true});
+    }
+}
+
+void TalkerStreams::notify_grandmaster_changed(int64_t const now_ns) noexcept
+{
+    for (size_t i = 0; i < uncertainty_.size(); ++i) {
+        notify_grandmaster_changed(static_cast<uint16_t>(i), now_ns);
+    }
+}
+
+void TalkerStreams::notify_grandmaster_lost() noexcept
+{
+    for (size_t i = 0; i < uncertainty_.size(); ++i) {
+        notify_grandmaster_lost(static_cast<uint16_t>(i));
+    }
+}
+
+auto TalkerStreams::timestamp_uncertain(uint16_t const avb_interface, int64_t const now_ns) const noexcept -> bool
+{
+    if (avb_interface >= uncertainty_.size()) {
+        return false;
+    }
+    auto const uncertainty = uncertainty_.at(avb_interface).load();
+    return uncertainty.grandmaster_lost || ((now_ns != 0) && (now_ns < uncertainty.until_ns));
+}
+
 auto TalkerStreams::next_crf_header(TalkerStreamSlot& slot) noexcept -> avtp::CrfPdu
 {
     avtp::CrfPdu pdu = crf_header_for(*slot.crf);
     pdu.set_sequence_num(slot.crf->sequence_num);
-    pdu.set_tu(wake_timestamp_uncertain());
+    pdu.set_tu(wake_timestamp_uncertain(slot.spec.avb_interface_index));
     pdu.set_mr(next_mr(slot));
     return pdu;
 }
@@ -975,7 +1024,7 @@ auto TalkerStreams::offload_header(TalkerStreamSlot& slot) noexcept -> OffloadHe
 
 auto TalkerStreams::offload_header_for(TalkerStreamSlot const& slot, bool const mr) const noexcept -> OffloadHeader
 {
-    return {.sequence_num = next_sequence_for(slot), .mr = mr, .tu = wake_timestamp_uncertain()};
+    return {.sequence_num = next_sequence_for(slot), .mr = mr, .tu = wake_timestamp_uncertain(slot.spec.avb_interface_index)};
 }
 
 auto TalkerStreams::notify_offload_sent(TalkerStreamSlot& slot, bool const gate_open, OffloadSent const& sent) noexcept
