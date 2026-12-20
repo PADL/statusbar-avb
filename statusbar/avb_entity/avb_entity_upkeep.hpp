@@ -36,6 +36,11 @@ class EntityUpkeep final : public net::Pollable
     /// link's speed first (tell_link_speed_of). Once, after the kit has started
     /// (the gPTP handler exists from then on).
     static void attach(net::MessageReactor& reactor, AvbEntityKit& kit, std::string_view interface_name, sm::TimePoint now);
+    /// The same link upkeep for AVB interface @p avb_interface of an entity on several: its first Link Up at
+    /// @p now and a LinkMonitor on its network interface (entity_interface_name), each Link Up told that
+    /// link's speed first (tell_link_speed_of). attach() does interface 0's; this is for each further one.
+    /// Once per interface, after the kit has started.
+    static void attach_interface(net::MessageReactor& reactor, AvbEntityKit& kit, uint16_t avb_interface, sm::TimePoint now);
 
     [[nodiscard]] auto fd() const noexcept -> int override { return -1; }
     void on_ready(int64_t /*now_ns*/) override {}
