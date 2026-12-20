@@ -547,6 +547,7 @@ void PtpManagementClient::apply(ManagementMessage const& message, int64_t const 
         apply_cmlds(*cmlds, message.source);
     } else if (auto const* time_status = std::get_if<TimeStatusNp>(&message.data)) {
         state_.time_status = *time_status;
+        count_servo_update(*time_status);
     } else if (auto const* settings = std::get_if<GrandmasterSettingsNp>(&message.data)) {
         apply_settings(*settings);
     } else if (auto const* subscription = std::get_if<SubscribeEventsNp>(&message.data)) {
@@ -582,6 +583,7 @@ void PtpManagementClient::apply_parent(ParentDataSet const& parent, gptp::ClockI
     record_parent(parent);
     bool const self = parent.grandmaster_identity.get() == sender.get();
     state_.status = self ? PtpManagementStatus::no_grandmaster : PtpManagementStatus::locked;
+    followed_grandmaster_ = followed_grandmaster_ || !self;
     // ptp4l as the grandmaster gives its parent data set its own priorities and clockQuality (IEEE 1588-2019
     // Table 30), and a change of them is notified there.
     fetch_own_data_set_unless(!self || !state_.default_data_set || grandmaster_is_as(parent, *state_.default_data_set));
@@ -589,6 +591,9 @@ void PtpManagementClient::apply_parent(ParentDataSet const& parent, gptp::ClockI
 
 void PtpManagementClient::record_parent(ParentDataSet const& parent)
 {
+    if (!state_.parent || state_.parent->parent_port_identity != parent.parent_port_identity) {
+        settled_updates_ = 0;  // linuxptp resets its servo on a new best master
+    }
     if (!state_.grandmaster || *state_.grandmaster != parent.grandmaster_identity) {
         follow_new_grandmaster();
     }
@@ -607,6 +612,7 @@ void PtpManagementClient::fetch_own_data_set_unless(bool const agrees)
 
 void PtpManagementClient::follow_new_grandmaster()
 {
+    settled_updates_ = 0;  // the servo starts again on a new grandmaster's time
     // A new parent (a notification): what ptp4l pushes nothing for may have changed with it.
     if (state_.parent) {
         std::array<uint16_t, 2> const ids{management_id::current_data_set, management_id::time_properties_data_set};
@@ -712,8 +718,28 @@ void PtpManagementClient::apply_subscription(SubscribeEventsNp const& held, int6
     }
 }
 
+void PtpManagementClient::count_servo_update(TimeStatusNp const& time_status)
+{
+    auto const& rule = config_.servo_stability;
+    if (!rule.enabled()) {
+        return;
+    }
+    auto const bound = settled_updates_ >= rule.updates ? rule.unsettle_bound_ns() : rule.offset_ns;  // hysteresis
+    bool const within = time_status.master_offset_ns >= -bound && time_status.master_offset_ns <= bound;
+    settled_updates_ = within ? static_cast<uint16_t>(std::min<uint32_t>(settled_updates_ + 1U, rule.updates)) : 0;
+}
+
+void PtpManagementClient::refresh_servo_stable()
+{
+    if (config_.servo_stability.enabled()) {
+        bool const own = state_.status == PtpManagementStatus::no_grandmaster && !followed_grandmaster_;
+        state_.servo_stable = own || settled_updates_ >= config_.servo_stability.updates;
+    }
+}
+
 void PtpManagementClient::publish_if_changed()
 {  // NOLINT(statusbar-block-statements): one reported field per statement
+    refresh_servo_stable();
     if (state_.status == reported_status_ && state_.grandmaster == reported_grandmaster_ && state_.error == reported_error_ &&
         state_.peer_mean_path_delay_ns == reported_peer_delay_ns_ && state_.port_state == reported_port_state_ &&
         state_.as_capable == reported_as_capable_ && state_.port_states == reported_port_states_ &&
@@ -721,9 +747,11 @@ void PtpManagementClient::publish_if_changed()
         state_.refused == reported_refused_ && state_.subscribed == reported_subscribed_ &&
         state_.time_properties == reported_time_properties_ && state_.default_data_set == reported_default_data_set_ &&
         state_.port_intervals == reported_port_intervals_ && state_.path_trace == reported_path_trace_ &&
-        state_.path_trace_refused == reported_path_trace_refused_ && state_.path_trace_awaited == reported_path_trace_awaited_) {
+        state_.path_trace_refused == reported_path_trace_refused_ && state_.path_trace_awaited == reported_path_trace_awaited_ &&
+        state_.servo_stable == reported_servo_stable_) {
         return;
     }
+    reported_servo_stable_ = state_.servo_stable;
     reported_default_data_set_ = state_.default_data_set;
     reported_port_intervals_ = state_.port_intervals;
     reported_path_trace_ = state_.path_trace;
@@ -770,6 +798,8 @@ void PtpManagementClient::forget_data_sets()
     std::error_code const error = state_.error;
     state_ = PtpManagementState{.follows_port = !config_.port_interface.empty(), .error = error};
     cmlds_seen_ = false;
+    settled_updates_ = 0;
+    followed_grandmaster_ = false;
 }
 
 void PtpManagementClient::forget(int64_t const now_ns)
@@ -875,13 +905,16 @@ void PtpManagementClient::renew_if_due(int64_t const now_ns)
 }
 
 auto PtpManagementClient::subscription() const noexcept -> SubscribeEventsNp
-{
+{  // NOLINT(statusbar-block-statements): one subscribed event per statement
     SubscribeEventsNp subscription = config_.events;
     subscription.duration_s = config_.subscription_duration_s;
     subscription.add(ManagementEvent::port_state);
     subscription.add(ManagementEvent::parent_data_set);
     if (!config_.port_interface.empty()) {
         subscription.add(ManagementEvent::cmlds);  // the followed port's asCapable
+    }
+    if (config_.servo_stability.enabled()) {
+        subscription.add(ManagementEvent::time_sync);  // each clock update's master offset
     }
     return subscription;
 }
@@ -940,11 +973,20 @@ PtpManagementClient::~PtpManagementClient()
 
 namespace {
 
+/// Whether @p rule is disabled, or enabled with updates to count and an unsettle bound no narrower than its offset.
+[[nodiscard]] constexpr auto valid_rule(ServoStability const& rule) noexcept -> bool
+{
+    if (rule.offset_ns < 0 || rule.unsettle_offset_ns < 0) {
+        return false;
+    }
+    return !rule.enabled() || (rule.updates > 0 && rule.unsettle_bound_ns() >= rule.offset_ns);
+}
+
 /// The address of ptp4l's socket in @p config, checking the rest of @p config.
 [[nodiscard]] auto server_address(PtpManagementConfig const& config) -> StatusValue<net::SocketAddress>
 {
     if (config.poll_period_ns <= 0 || config.retry_period_ns <= 0 || config.subscription_duration_s < 3 ||
-        config.subscription_duration_s == UINT16_MAX) {
+        config.subscription_duration_s == UINT16_MAX || !valid_rule(config.servo_stability)) {
         return failure(std::errc::invalid_argument);
     }
     auto server = net::SocketAddress::local(config.uds_address);  // absolute, no NUL, fits
