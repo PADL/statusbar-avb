@@ -15,6 +15,7 @@ Release notes are in the statusbar umbrella repository, under
 | [OWLM.md](OWLM.md) | One-way latency measurement: `statusbar-owlm-tool` and the `statusbar-owlm-analyze` subcommands |
 | [UDPTUN.md](UDPTUN.md) | The gPTP-timestamped UDP framework behind the tunnel and owlm |
 | [LINUXPTP.md](LINUXPTP.md) | The gPTP profile ptp4l runs on a node, and the `ptpclient` library that reads it |
+| [RADXA_ZERO_3E.md](RADXA_ZERO_3E.md) | Running an entity on a Radxa ZERO 3E: the settings that differ from a Raspberry Pi 5, a PREEMPT_RT kernel built with Armbian, cooling, and what was measured |
 | [GPS_MEDIA_CLOCK.md](GPS_MEDIA_CLOCK.md) | A media clock locked to GPS frequency at several sites over a WAN |
 | [YUBIKEY_AVB_KEY_SETUP.md](YUBIKEY_AVB_KEY_SETUP.md) | Setting up a YubiKey for the AVB crypto keys |
 | [pcap-analysis/README.md](pcap-analysis/README.md) | Analyzers for AVTP stream captures |
