@@ -9039,6 +9039,41 @@ TEST(avb_entity_kit_two_interfaces, upkeep_attaches_a_further_interface_s_link)
     EXPECT_FALSE(kit->link_up(0));
     EXPECT_TRUE(kit.stop(TimePoint{seconds{3}}));
 }
+
+// EntityUpkeep logs interface 0's state by default, as it always has, and the entity's under
+// EntityStateRule::every_ready: an entity on two networks that loses interface 0's link logs that
+// link's fall by default, and Partial, not Down, under every_ready while interface 1 streams on.
+TEST(avb_entity_kit_two_interfaces, upkeep_logs_interface_0_s_state_unless_every_ready)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+    auto const lines_under = [](EntityStateRule const rule) {
+        auto config = two_interface_config("classic");
+        config.further_interfaces.back().name = "lo";
+        KitUnderTest kit{std::move(config)};
+        kit->host().set_entity_state_rule(rule);
+        EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+        LinesSink sink{};
+        EntityUpkeep upkeep{*kit.operator->(), sink};
+        kit->on_link_up(0, TimePoint{seconds{2}});
+        kit->on_link_up(1, TimePoint{seconds{2}});
+        kit->on_gptp_announce(0, TimePoint{seconds{3}}, true);
+        kit->on_gptp_announce(1, TimePoint{seconds{3}}, true);
+        upkeep.tick(3'000'000'000);
+        kit->on_link_down(0, TimePoint{seconds{4}});  // interface 0's network fails; interface 1 streams on
+        upkeep.tick(4'000'000'000);
+        EXPECT_TRUE(kit.stop(TimePoint{seconds{5}}));
+        return sink.lines;
+    };
+    auto const by_default = lines_under(EntityStateRule::furthest);
+    EXPECT_TRUE(any_line_has(by_default, "entity: Ready -> "));
+    EXPECT_TRUE(any_line_has(by_default, " -> Down"));
+    EXPECT_FALSE(any_line_has(by_default, "Partial"));
+    auto const every_ready = lines_under(EntityStateRule::every_ready);
+    EXPECT_TRUE(any_line_has(every_ready, "entity: Ready -> Partial"));
+    EXPECT_FALSE(any_line_has(every_ready, " -> Down"));
+}
+
 // Each interface's MAAP acquirer probes on its own link and defends its own block (IEEE 1722-2025
 // Annex B on each network). A block defended releases its interface's ENTITY_AVAILABLE, opens the
 // gates of its streams, and hands that interface's MSRP its streams once the interface is Ready.
