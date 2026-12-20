@@ -859,7 +859,8 @@ constexpr int64_t REPORT_NS = 20'000;
 
 // ptp4l stepping the PHC by 50 us (which the fit only slews), 500 us and 1 s (which reset its epoch), either way: each
 // is queued once, confirmed by the next sample, its size within the PHC's rate over a sample and its instant the PHC's
-// time at the first sample on the stepped timescale; step_fd() is readable while one is queued
+// time at the first sample on the stepped timescale, its epoch the one its report began; step_fd() is readable while
+// one is queued
 TEST(ptp_bridge_steps, each_step_of_the_phc_is_reported_with_its_size_and_instant)
 {
     for (int64_t const step : {int64_t{50'000}, int64_t{-500'000}, int64_t{1'000'000'017}}) {
@@ -869,6 +870,7 @@ TEST(ptp_bridge_steps, each_step_of_the_phc_is_reported_with_its_size_and_instan
         phc.ppm = 20;
         feed(bridge, state, phc, 64);
         EXPECT_TRUE(steps_of_bridge(bridge).empty());
+        uint64_t const before = bridge.epoch();
         phc.phc_ns += step;
         int64_t const at = phc.reading_now(0).phc.value_or(0);
         feed(bridge, state, phc, 64);
@@ -881,6 +883,7 @@ TEST(ptp_bridge_steps, each_step_of_the_phc_is_reported_with_its_size_and_instan
         EXPECT_EQ(steps.size(), size_t{1});
         EXPECT_TRUE(!steps.empty() && std::abs(steps[0].step_ns - step) < 100);
         EXPECT_TRUE(!steps.empty() && steps[0].at_ns == at);
+        EXPECT_TRUE(!steps.empty() && steps[0].epoch > before && steps[0].epoch <= bridge.epoch());
         EXPECT_TRUE(steps_of_bridge(bridge).empty());
     }
 }

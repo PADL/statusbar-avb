@@ -240,6 +240,7 @@ TEST(ptp_bridge_mapping, get_mapping_returns_consistent_snapshot)
 TEST(ptp_timer, each_wake_carries_the_raw_instant_its_ptp_time_was_made_from)
 {
     PtpTimeBridge bridge;
+    bridge.reset_epoch();  // off epoch 0, so the wake's epoch is told, not defaulted
     auto state = bridge.begin_told_sampling(told_params());
     (void)tell_history_ending_now(bridge, state);
     EXPECT_TRUE(bridge.is_healthy());
@@ -250,6 +251,7 @@ TEST(ptp_timer, each_wake_carries_the_raw_instant_its_ptp_time_was_made_from)
     std::atomic<int64_t> raw_skew_ns{INT64_MIN};
     std::atomic<int64_t> ptp_skew_ns{INT64_MAX};
     std::atomic<int64_t> error_skew_ns{INT64_MAX};
+    std::atomic<uint64_t> wake_epoch{0};
     std::atomic<int> wakes{0};
     std::atomic<bool> told{false};
     auto timer = make_ptp_timer(
@@ -263,6 +265,7 @@ TEST(ptp_timer, each_wake_carries_the_raw_instant_its_ptp_time_was_made_from)
             raw_skew_ns.store(statusbar::realtime::read_monotonic_raw_ns() - raw_ns);
             ptp_skew_ns.store(bridge.from_raw_ns(raw_ns) - info->actual_time_ns());
             error_skew_ns.store(((info->actual_time - info->scheduled_time) - info->error).count());
+            wake_epoch.store(info->epoch);
             told.store(true);
             told.notify_all();
         },
@@ -274,10 +277,12 @@ TEST(ptp_timer, each_wake_carries_the_raw_instant_its_ptp_time_was_made_from)
     timer.stop();
 
     // The RAW instant is one the clock had reached, and the PTP time is that
-    // instant through the bridge's mapping, to the nanosecond.
+    // instant through the bridge's mapping, to the nanosecond, in its epoch.
     EXPECT_TRUE(raw_skew_ns.load() >= 0);
     EXPECT_EQ(ptp_skew_ns.load(), int64_t{0});
     EXPECT_EQ(error_skew_ns.load(), int64_t{0});
+    EXPECT_TRUE(bridge.epoch() > 0);
+    EXPECT_EQ(wake_epoch.load(), bridge.epoch());
     bridge.stop_sampling();
 }
 

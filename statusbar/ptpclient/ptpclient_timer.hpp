@@ -95,6 +95,9 @@ struct TimerWakeInfo
     /// Empty when the wake did not sleep (its deadline was already inside
     /// the window, or behind).
     std::optional<realtime::Nanoseconds> spin_headroom{};
+    /// The time bridge's epoch actual_time was converted in (PtpTimeBridge::epoch()): a step it reported
+    /// (PtpTimeBridge::PhcStep::epoch) is in actual_time from that epoch on.
+    uint64_t epoch{0};
 
     /// The same three as bare nanosecond counts, for a callback that prints
     /// or records them.
@@ -316,7 +319,8 @@ class PtpTimer : public PtpTimerBase
             .error = error,
             .wake_count = stats_.count(),
             .actual_raw = wake.raw,
-            .spin_headroom = headroom == NOT_SLEPT ? std::nullopt : std::optional{headroom}}));
+            .spin_headroom = headroom == NOT_SLEPT ? std::nullopt : std::optional{headroom},
+            .epoch = wake.epoch}));
         int64_t const periods_behind = advance_schedule(wake.ptp, next_wake);
         stats_.update_duration((realtime::read_monotonic_raw() - wake.raw).count(), periods_behind);
         return error;

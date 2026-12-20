@@ -350,6 +350,7 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     {
         int64_t step_ns{0};
         int64_t at_ns{0};
+        uint64_t epoch{0};  ///< the epoch the report began (epoch()): the published time is on the stepped timescale from it
     };
     /// A sample this many sample intervals or more after the step watch's base is not compared with it (the fitted rate
     /// may be stale over the gap): it becomes the base.
@@ -581,6 +582,7 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     {
         realtime::GptpClock0::time_point ptp{};
         realtime::MonotonicRawClock::time_point raw{};
+        uint64_t epoch{0};  ///< the epoch of the mapping ptp was converted through
     };
 
     /// Sleep until a PTP deadline: coarse clock_nanosleep on CLOCK_MONOTONIC

@@ -635,7 +635,7 @@ auto PtpTimeBridge::wake_times(TimeMapping const& before) noexcept -> StatusValu
     if (!wake_ptp) {
         return forward_failure(wake_ptp);
     }
-    return success(WakeTimes{.ptp = *wake_ptp, .raw = wake_raw});
+    return success(WakeTimes{.ptp = *wake_ptp, .raw = wake_raw, .epoch = before.epoch});
 }
 
 namespace {
@@ -794,7 +794,7 @@ auto PtpTimeBridge::step_comparable(SamplerState::StepWatch const& watch, int64_
 void PtpTimeBridge::report_step(PhcStep const& step) noexcept
 {
     reset_epoch();  // the line refitted on the stepped samples: the published time moves by the step, not slews
-    if (!steps_.try_publish(step)) {
+    if (!steps_.try_publish(PhcStep{.step_ns = step.step_ns, .at_ns = step.at_ns, .epoch = load_epoch()})) {
         dropped_steps_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
