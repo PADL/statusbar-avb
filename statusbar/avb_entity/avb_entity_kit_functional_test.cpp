@@ -1306,9 +1306,21 @@ TEST(avb_entity_kit_max_transit_time, without_an_entity_hook_the_kit_s_talker_sh
     EXPECT_EQ(uint64_t{kit->presentation_offset_ns(other)}, configured);
     EXPECT_EQ(kit->talker().presentation_shift(other), 0);
 
-    // "any value in the range between 0x0 and 0x7FFFFFFF nanoseconds" (Milan v1.3 5.3.7.6).
-    EXPECT_EQ(transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 0).first, atdecc::AEM_STATUS_SUCCESS);
-    EXPECT_EQ(kit->talker().presentation_shift(index), -1'000'000);
+    // IEEE 1722.1-2021 7.4.77.1: "Setting this field to zero (0) in the command causes the value of the
+    // Max Transit Time to be returned to the default value", and "The response always contains the
+    // current value".
+    auto const zero = transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 0);
+    EXPECT_EQ(zero.first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(zero.second, configured);
+    EXPECT_EQ(uint64_t{kit->presentation_offset_ns(index)}, configured);
+    EXPECT_EQ(kit->talker().presentation_shift(index), 0);
+    EXPECT_EQ(transit_time_command(kit, atdecc::AEM_COMMAND_GET_MAX_TRANSIT_TIME, index).second, configured);
+
+    // "any value in the range between 0x0 and 0x7FFFFFFF nanoseconds" (Milan v1.3 5.3.7.6): the
+    // least offset that is one, and the greatest.
+    EXPECT_EQ(transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 1).first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(kit->presentation_offset_ns(index), 1U);
+    EXPECT_EQ(kit->talker().presentation_shift(index), 1 - 1'000'000);
     EXPECT_EQ(
         transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 0x7FFFFFFF).first, atdecc::AEM_STATUS_SUCCESS);
     EXPECT_EQ(kit->talker().presentation_shift(index), int64_t{0x7FFFFFFF} - 1'000'000);
@@ -1383,6 +1395,14 @@ TEST(avb_entity_kit_max_transit_time, an_entity_hook_puts_a_new_offset_in_force_
     EXPECT_EQ(deferred.first, atdecc::AEM_STATUS_ENTITY_MISBEHAVING);
     EXPECT_EQ(deferred.second, uint64_t{1'500'000});
     EXPECT_EQ(kit->host().components().aem_handler.pending_command_count(), size_t{0});
+
+    // Zero asks for the default: the entity is told the configured offset, and that is the answer.
+    answer = atdecc::AEM_STATUS_SUCCESS;
+    auto const zero = transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 0);
+    EXPECT_EQ(zero.first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(zero.second, uint64_t{1'000'000});
+    EXPECT_TRUE(applied.back() == (std::pair<uint16_t, uint32_t>{index, 1'000'000}));
+    EXPECT_EQ(kit->presentation_offset_ns(index), 1'000'000U);
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
 }
 
@@ -6011,6 +6031,67 @@ TEST(avb_entity_kit_max_transit_time, only_the_stream_outputs_a_controller_set_h
         transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 3'000'000).first, atdecc::AEM_STATUS_SUCCESS);
     auto const file = dir.state / entity_state_dir_name(config.entity_id) / entity_state_file::MAX_TRANSIT_TIMES;
     EXPECT_EQ(text_of(file), "statusbar-max-transit-times v1\noutput " + std::to_string(index) + " 3000000\n");
+
+    // Set back to the default with zero, the stream output has no line again.
+    EXPECT_EQ(transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 0).first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(text_of(file), "statusbar-max-transit-times v1\n");
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_max_transit_time, an_offset_below_the_latency_the_stream_declares_is_put_in_force_and_said)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    uint16_t const index = kit.talker_specs().front().index;
+    uint32_t const declared = kit->talker_accumulated_latency_ns(kit.talker_specs().front().avb_interface_index);
+    constexpr std::string_view SAID = "is less than the";
+    EXPECT_TRUE(declared > 12'836U);
+    EXPECT_TRUE(kit->presentation_offset_covers_latency(index));  // the configured offset
+    (void)ctl_lines_of(kit);
+
+    // What one controller sent a talker on a direct cable: the transit time of the link alone.
+    auto const set = transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 12'836);
+    EXPECT_EQ(set.first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(kit->presentation_offset_ns(index), 12'836U);
+    EXPECT_FALSE(kit->presentation_offset_covers_latency(index));
+    EXPECT_TRUE(any_line_has(ctl_lines_of(kit), SAID));
+
+    // The bound is the declared latency itself: one nanosecond below it is short, and it is not.
+    EXPECT_EQ(
+        transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, declared - 1U).first,
+        atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_FALSE(kit->presentation_offset_covers_latency(index));
+    EXPECT_TRUE(any_line_has(ctl_lines_of(kit), SAID));
+    EXPECT_EQ(
+        transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, declared).first, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(kit->presentation_offset_covers_latency(index));
+    EXPECT_FALSE(any_line_has(ctl_lines_of(kit), SAID));
+
+    // An index that is no stream output's has nothing to cover.
+    EXPECT_TRUE(kit->presentation_offset_covers_latency(999));
+    EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+}
+
+TEST(avb_entity_kit_max_transit_time, a_saved_offset_below_the_declared_latency_is_said_again_at_the_start)
+{
+    SKIP_WITHOUT_STATE_STORE();
+    OwnStateDir const dir;
+    auto config = make_config(2, "classic");
+    config.state_dir = dir.state.string();
+    uint16_t index = 0;
+    {
+        KitUnderTest kit{config};
+        EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+        index = kit.talker_specs().front().index;
+        EXPECT_EQ(
+            transit_time_command(kit, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, index, 12'836).first, atdecc::AEM_STATUS_SUCCESS);
+        EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
+    }
+    KitUnderTest kit{config};
+    EXPECT_TRUE(kit.start(CLOCK_TEST_START));
+    EXPECT_EQ(kit->presentation_offset_ns(index), 12'836U);
+    EXPECT_FALSE(kit->presentation_offset_covers_latency(index));
+    EXPECT_TRUE(any_line_has(ctl_lines_of(kit), "is less than the"));
     EXPECT_TRUE(kit.stop(CLOCK_TEST_START));
 }
 

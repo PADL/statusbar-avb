@@ -1196,8 +1196,21 @@ auto AemCommandHandler::set_max_transit_time(
     if (status == AEM_STATUS_IN_PROGRESS) {
         return defer_command(AEM_COMMAND_SET_MAX_TRANSIT_TIME, echoed);  // finished by complete_pending_command()
     }
-    // The response echoes the command; a success is notified as it to the others (7.5.2).
+    answer_with_time_in_force(cmd, status, out_buffer);
+    // A success is notified as its response to the others (7.5.2).
     return settle_set(AEM_COMMAND_SET_MAX_TRANSIT_TIME, status, body, echoed, out_buffer);
+}
+
+void AemCommandHandler::answer_with_time_in_force(
+    AemSetMaxTransitTimePayload cmd, uint8_t const status, std::span<uint8_t> const out_buffer) const
+{
+    // IEEE 1722.1-2021 7.4.77.1: "The response always contains the current value". A command of
+    // zero puts the default back, and is answered with that default.
+    auto const in_force = callbacks_.get_presentation_offset(cmd.descriptor_index.get());
+    if ((status == AEM_STATUS_SUCCESS) && in_force) {
+        cmd.max_transit_time = uint64_t{*in_force};
+        span_store(out_buffer, cmd);
+    }
 }
 
 auto AemCommandHandler::handle_get_max_transit_time(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)

@@ -235,7 +235,7 @@ The name and max transit time commands take `--entity` and:
 |---|---|---|
 | `set-name` | `--descriptor-type` (a name like `STREAM_OUTPUT` or an integer; `ENTITY` by default), `--descriptor` (its index), `--name-index` (an ENTITY's 1 is its group name), `--name`, or `--default-name` for an empty name | SET_NAME |
 | `get-name` | the same three that name the descriptor | GET_NAME |
-| `set-max-transit-time` | `--descriptor` (the STREAM_OUTPUT index), `--max-transit-time-ns` | SET_MAX_TRANSIT_TIME |
+| `set-max-transit-time` | `--descriptor` (the STREAM_OUTPUT index), `--max-transit-time-ns` (0 asks the entity for its default) | SET_MAX_TRANSIT_TIME |
 | `get-max-transit-time` | `--descriptor` | GET_MAX_TRANSIT_TIME |
 
 Each prints the entity's answer with the name or the time it gave, the

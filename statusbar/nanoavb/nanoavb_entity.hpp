@@ -1186,6 +1186,8 @@ class AemCommandHandler
     /// SUCCESS when SET_MAX_TRANSIT_TIME @p cmd names a talker's offset within
     /// MILAN_PRESENTATION_OFFSET_MAX_NS; else the status it is refused with.
     [[nodiscard]] auto max_transit_time_refusal(AemSetMaxTransitTimePayload const& cmd) const -> uint8_t;
+    /// A SET_MAX_TRANSIT_TIME that succeeded is answered with the time now in force, in @p out_buffer.
+    void answer_with_time_in_force(AemSetMaxTransitTimePayload cmd, uint8_t status, std::span<uint8_t> out_buffer) const;
 
     /// Put SET_MAX_TRANSIT_TIME @p cmd, whose body is @p body, in force through the set hook:
     /// answered and notified on SUCCESS, deferred on IN_PROGRESS, else refused with the time in force.

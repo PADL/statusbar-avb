@@ -5502,9 +5502,11 @@ TEST(nanoavb_entity_get_as_path, a_changed_path_is_notified_to_every_registered_
 namespace {
 
 /// The talkers' presentation offsets: STREAM_OUTPUT 0 and 1, the set hook answering @p refusal when set.
+/// A set of zero puts DEFAULT_NS back, as IEEE 1722.1-2021 7.4.77.1 has it.
 struct OffsetStore
 {
-    std::array<uint32_t, 2> offsets{2'000'000, 2'000'000};
+    static constexpr uint32_t DEFAULT_NS = 2'000'000;
+    std::array<uint32_t, 2> offsets{DEFAULT_NS, DEFAULT_NS};
     std::optional<uint8_t> refusal{};
     int sets{0};
 
@@ -5519,7 +5521,7 @@ struct OffsetStore
                 if (refusal) {
                     return *refusal;
                 }
-                offsets.at(index) = offset_ns;
+                offsets.at(index) = offset_ns == 0 ? DEFAULT_NS : offset_ns;
                 return AEM_STATUS_SUCCESS;
             });
     }
@@ -5595,6 +5597,36 @@ TEST(nanoavb_entity_max_transit_time, a_set_is_put_in_force_answered_and_notifie
     EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_SET_MAX_TRANSIT_TIME, kMacA), 0);
     EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_SET_MAX_TRANSIT_TIME, kMacB), 1);
     EXPECT_EQ(transit_time_in(body_of(sends.back())), uint64_t{1'500'000});
+}
+
+// IEEE 1722.1-2021 7.4.77.1: "The response always contains the current value, that is it contains
+// the new value if the command succeeds". A zero puts the default back, so the default is the answer.
+TEST(nanoavb_entity_max_transit_time, a_set_is_answered_and_notified_with_the_time_now_in_force)
+{
+    SetAcceptingHandler app;
+    AemCommandHandler handler{app};
+    handler.set_entity_id(kEntity);
+    OffsetStore store;
+    store.offsets[1] = 1'500'000;
+    store.serve(handler);
+    std::vector<CapturedSend> sends;
+    capture_sends(handler, sends);
+    register_controller(handler, kEntity, kControllerA, kMacA);
+    register_controller(handler, kEntity, kControllerB, kMacB);
+    sends.clear();
+
+    inject_command(
+        handler,
+        kEntity,
+        kControllerA,
+        kMacA,
+        AEM_COMMAND_SET_MAX_TRANSIT_TIME,
+        max_transit_time_body(DESCRIPTOR_STREAM_OUTPUT, 1, 0));
+    EXPECT_EQ(store.offsets[1], OffsetStore::DEFAULT_NS);
+    EXPECT_EQ(header_of(sends.front()).status(), AEM_STATUS_SUCCESS);
+    EXPECT_EQ(transit_time_in(body_of(sends.front())), uint64_t{OffsetStore::DEFAULT_NS});
+    EXPECT_EQ(count_unsolicited(sends, AEM_COMMAND_SET_MAX_TRANSIT_TIME, kMacB), 1);
+    EXPECT_EQ(transit_time_in(body_of(sends.back())), uint64_t{OffsetStore::DEFAULT_NS});
 }
 
 // IEEE 1722.1-2021 Table 7-141: a hook that needs time answers IN_PROGRESS; the SET is held as

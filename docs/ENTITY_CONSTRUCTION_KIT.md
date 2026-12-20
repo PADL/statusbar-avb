@@ -1208,9 +1208,9 @@ that is not Milan. The wire structs are in `atdecc_aecp_mvu.hpp`:
 `MvuGetMediaClockReferenceInfoCommand`, `MvuMediaClockReferenceInfoPayload`,
 `MvuBindStream`, `MvuStreamInput` and `MvuGetStreamInputInfoExResponse`.
 
-GET_MAX_TRANSIT_TIME (IEEE 1722.1-2021 7.4.77) answers a stream output's
+GET_MAX_TRANSIT_TIME (IEEE 1722.1-2021 7.4.78) answers a stream output's
 presentation offset: the one above until a controller changes it.
-SET_MAX_TRANSIT_TIME (7.4.76) changes it for the one stream output. An
+SET_MAX_TRANSIT_TIME (7.4.77) changes it for the one stream output. An
 entity with a data plane of its own gives the kit
 `AvbEntityKit::set_on_presentation_offset_changed`, which puts the offset
 in force or refuses it (STREAM_IS_RUNNING while it cannot). Without the
@@ -1218,13 +1218,28 @@ hook the kit's own talker does it: the media clock carries the configured
 offset for every stream, and `TalkerStreams::set_presentation_shift()`
 moves the one stream's AVTP timestamps, or its CRF timestamps, by the
 difference. The kit refuses with STREAM_IS_RUNNING while the stream is on
-the wire (Milan v1.3 5.4.2.30) and takes any value from 0 to 0x7FFFFFFF ns
+the wire (Milan v1.3 5.4.2.30) and takes any value up to 0x7FFFFFFF ns
 (5.3.7.6). Either way an offset past 0x7FFFFFFF ns is BAD_ARGUMENTS, a
 refusal carries the time in force, and a change is notified. An offset a
 controller set is saved in `max-transit-times` and put back in force at
 the next start, through the same hook where the entity installed one:
 such an entity's hook is then called during `start()`, before the streams
 are opened.
+
+Zero is not an offset: it puts the configured offset back (IEEE
+1722.1-2021 7.4.77.1, "Setting this field to zero (0) in the command causes
+the value of the Max Transit Time to be returned to the default value").
+The response and the notification carry that offset, an entity's hook is
+told it, and the stream output's line leaves `max-transit-times`.
+
+A controller may set an offset less than the stream can meet. The kit puts
+it in force, since Milan allows any value, and warns in its log when the
+offset is less than the latency the stream declares
+(`talker_accumulated_latency_ns()` of its interface): a frame can then
+reach a listener after its presentation time. It says so again when it
+puts such a saved offset back at a start.
+`AvbEntityKit::presentation_offset_covers_latency()` answers the same
+question for an entity that wants to show it.
 
 A listener's side of it: `AvbEntityKit::set_on_upstream_max_transit_time`,
 set before start(), has each Milan sink's talker's offset read with

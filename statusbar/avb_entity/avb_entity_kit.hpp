@@ -379,12 +379,20 @@ class AvbEntityKit
     /// stream runs). Reactor thread. Without one, SET_MAX_TRANSIT_TIME answers
     /// NOT_SUPPORTED and the configured offset stays in force. The kit does not defer the
     /// SET: an IN_PROGRESS is answered ENTITY_MISBEHAVING and nothing is put in force.
+    /// A command of zero, which asks for the default (IEEE 1722.1-2021 7.4.77.1), is told
+    /// here as the configured offset.
     using PresentationOffsetFn = sg14::inplace_function<uint8_t(uint16_t idx, uint32_t offset_ns), 32>;
     void set_on_presentation_offset_changed(PresentationOffsetFn fn) noexcept { on_presentation_offset_changed_ = std::move(fn); }
     /// Talker stream @p idx's presentation time offset in nanoseconds, as GET_MAX_TRANSIT_TIME
-    /// and GET_STREAM_INFO report it: the configured one until a controller changes it, 0 for
-    /// an index that is no talker stream's. Reactor thread.
+    /// and GET_STREAM_INFO report it: the configured one until a controller changes it and again
+    /// once a controller sets zero, 0 for an index that is no talker stream's. Reactor thread.
     [[nodiscard]] auto presentation_offset_ns(uint16_t idx) const noexcept -> uint32_t;
+    /// Whether talker stream @p idx's presentation time offset is at least the latency the stream
+    /// declares (talker_accumulated_latency_ns() of its interface). A controller may set less:
+    /// "any value in the range between 0x0 and 0x7FFFFFFF nanoseconds" (Milan v1.3 5.3.7.6). The
+    /// kit puts it in force and warns in its log, since a frame can then reach a listener after
+    /// its presentation time. True for an index that is no talker stream's. Reactor thread.
+    [[nodiscard]] auto presentation_offset_covers_latency(uint16_t idx) const noexcept -> bool;
 
     // --- Upstream presentation time offset (IEEE 1722.1-2021 Clause 7.4.77) -----
     /// Stream input @p stream_index's talker's presentation time offset, ns (nullopt: unknown): read as its Milan sink
@@ -755,13 +763,20 @@ class AvbEntityKit
     [[nodiscard]] auto change_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
     /// @p offset_ns put in force for talker stream @p idx: through on_presentation_offset_changed_
     /// where the entity installed it, else by the kit's own talker (shift_presentation). The offset
-    /// is the stream's from then on when the status is SUCCESS.
+    /// is the stream's from then on when the status is SUCCESS. Zero is the configured offset.
     [[nodiscard]] auto apply_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
     /// apply_presentation_offset() to @p idx and, for one of a redundant pair, to its peer too, both or
     /// neither (Milan v1.3 8.3.2.3.2), the peer's change notified after the response.
     [[nodiscard]] auto apply_pair_presentation_offset(uint16_t idx, uint32_t offset_ns) -> uint8_t;
     /// The SET_MAX_TRANSIT_TIME notification of stream output @p idx's offset now.
     void notify_presentation_offset(uint16_t idx);
+    /// The offset every stream output has until a controller sets another: the configuration's,
+    /// or its profile's default.
+    [[nodiscard]] auto configured_presentation_offset_ns() const noexcept -> uint32_t;
+    /// The latency talker stream @p idx declares: talker_accumulated_latency_ns() of its interface.
+    [[nodiscard]] auto declared_latency_of_stream_ns(uint16_t idx) const noexcept -> uint32_t;
+    /// A line in the log when presentation_offset_covers_latency() is false of @p idx.
+    void warn_of_short_presentation_offset(uint16_t idx);
     /// The kit's own way: the talker shifts the stream's timestamps by the difference from the
     /// configured offset, which the media clock carries. STREAM_IS_RUNNING while the stream is on
     /// the wire (Milan v1.3 5.4.2.30), BAD_ARGUMENTS past 0x7FFFFFFF.
