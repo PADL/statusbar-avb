@@ -20,6 +20,7 @@
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_ptp4l_grandmaster.hpp"
+#include "statusbar/avb_entity/avb_entity_runner.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_formats_file.hpp"
@@ -8788,6 +8789,32 @@ TEST(avb_entity_kit_two_interfaces, a_further_interface_opens_its_port_on_its_ow
     EXPECT_TRUE(line.contains("queue 5 pin '/no-such-bpffs/xdp-1'"));
     EXPECT_FALSE(line.contains("xdp-0"));
     EXPECT_TRUE(kit.stop(TimePoint{seconds{2}}));
+}
+
+// A further interface's NIC may carry launch times where interface 0's has none, or the reverse: interface 1's port
+// asks for them as its own net.stream_launch_time_1 says, and as stream.launch_time when told nothing.
+TEST(avb_entity_kit_two_interfaces, a_further_interface_asks_for_launch_times_as_its_own_nic_has_them)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    auto const asked = [](bool const primary, std::string const& own) {
+        auto config = xdp_two_interface_config("");
+        config.stream_launch_time = primary;
+        args::ArgumentSpecs specs;
+        add_xdp_interface_1_arg_specs(specs, config);
+        toml::Table net;
+        net.set("stream_launch_time_1", toml::Value{own});
+        toml::Table root;
+        root.set("net", toml::Value{std::move(net)});
+        EXPECT_TRUE(specs.apply(root).has_value());
+        KitUnderTest kit{config};
+        EXPECT_EQ(kit->launch_time_asked(0), primary);
+        return kit->launch_time_asked(1);
+    };
+    EXPECT_TRUE(asked(false, "true"));
+    EXPECT_FALSE(asked(true, "false"));
+    EXPECT_TRUE(asked(true, ""));
+    EXPECT_FALSE(asked(false, ""));
+    EXPECT_FALSE(asked(false, "maybe"));
 }
 
 // Told no queue and no pin of its own, interface 1 opens on net_xdp_queue, pinned in its own NIC's

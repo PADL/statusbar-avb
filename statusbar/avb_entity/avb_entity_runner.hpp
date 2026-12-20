@@ -322,7 +322,8 @@ inline void add_milan_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConf
 
 /// The xdp backend's options beyond its queue: bind and attach modes, pin
 /// path and launch time.
-/// AVB interface 1's XDP queue and pin directory. Bound after interface_1 (add_identity_arg_specs), which they amend.
+/// AVB interface 1's XDP queue, pin directory and launch time. Bound after interface_1 (add_identity_arg_specs), which
+/// they amend.
 inline void add_xdp_interface_1_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
 {
     specs.add<std::string>(
@@ -348,6 +349,23 @@ inline void add_xdp_interface_1_arg_specs(args::ArgumentSpecs& specs, AvbEntityA
             if (!std::string_view{v}.empty() && !entity.further_interfaces.empty()) {
                 entity.further_interfaces.front().xdp_pin_path = std::string{v};
             }
+        });
+    specs.add<std::string>(
+        "net.stream_launch_time_1",
+        "Whether interface_1's stream port carries launch times, true or false, as its own NIC allows (default empty: "
+        "stream.launch_time)",
+        "",
+        [&entity](auto v) {
+            std::string_view const text{v};
+            if (text.empty() || entity.further_interfaces.empty()) {
+                return;
+            }
+            if (text != "true" && text != "false") {
+                std::println(
+                    stderr, "warning: net.stream_launch_time_1 '{}' is not true or false; keeping stream.launch_time", text);
+                return;
+            }
+            entity.further_interfaces.front().stream_launch_time = text == "true";
         });
 }
 
