@@ -1060,21 +1060,51 @@ void AvbEntityKit::write_talker_advertises(SavedTalkerAdvertises const& kept)
     }
 }
 
+namespace {
+
+/// Whether @p spec's media clock restart is asked through its redundant peer, which @p asked asks too: a pair's legs
+/// count restarts on one counter (TalkerStreams::toggle_media_clock_restart), so the pair is asked once, at its lower
+/// index, and a send between two asks cannot toggle it twice.
+template <class Asked>
+auto restart_asked_through_peer(StreamSpec const& spec, Asked const& asked) -> bool
+{
+    return spec.redundant_peer && *spec.redundant_peer < spec.index && asked(*spec.redundant_peer);
+}
+
+}  // namespace
+
 void AvbEntityKit::restart_media_clock(uint16_t const domain)
 {
     // IEEE 1722-2016 Clause 4.4.4.3: each stream the domain's media clock times toggles mr.
+    auto const timed = [this, domain](uint16_t const index) {
+        auto const* const spec = std::ranges::find(talker_specs_, index, &StreamSpec::index);
+        return spec != talker_specs_.end() && spec->clock_domain_index == domain;
+    };
     for (auto const& spec : talker_specs_) {
-        if (spec.clock_domain_index == domain) {
-            (void)talker_->toggle_media_clock_restart(spec.index);  // a stream not open has no AVTPDU to tell
+        if (spec.clock_domain_index == domain && !restart_asked_through_peer(spec, timed)) {
+            ask_media_clock_restart(spec);
         }
     }
 }
 
+void AvbEntityKit::ask_media_clock_restart(StreamSpec const& spec)
+{
+    if (talker_->toggle_media_clock_restart(spec.index) || !spec.redundant_peer) {
+        return;  // refused only for a stream not open: no AVTPDU to tell, and its next run starts clear
+    }
+    // A pair asked through a leg that is not open: through its other leg, which counts on the same counter.
+    (void)talker_->toggle_media_clock_restart(*spec.redundant_peer);  // refused: neither leg is open
+}
+
 void AvbEntityKit::restart_retimed_outputs(RetimedFormats const& retimed)
 {
-    for (auto const& r : retimed) {
-        if (r.type == DESCRIPTOR_STREAM_OUTPUT) {
-            (void)talker_->toggle_media_clock_restart(r.index);  // its media clock restarts (IEEE 1722-2016 Clause 4.4.4.3)
+    auto const retimed_output = [&retimed](uint16_t const index) {
+        return std::ranges::any_of(
+            retimed, [index](RetimedFormat const& r) { return r.type == DESCRIPTOR_STREAM_OUTPUT && r.index == index; });
+    };
+    for (auto const& spec : talker_specs_) {
+        if (retimed_output(spec.index) && !restart_asked_through_peer(spec, retimed_output)) {
+            ask_media_clock_restart(spec);  // its media clock restarts (IEEE 1722-2016 Clause 4.4.4.3)
         }
     }
 }
