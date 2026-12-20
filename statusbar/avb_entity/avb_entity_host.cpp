@@ -1106,13 +1106,16 @@ auto AvbEntityHost::state_string(uint16_t const avb_interface) const -> std::str
 auto AvbEntityHost::entity_state_string() const -> std::string_view
 {
     auto furthest = run(0).supervisor.current_state();
+    bool every_ready = furthest == SupervisorState::Ready;
     for (size_t i = 1; i < avb_interface_count(); ++i) {
         auto const state = run(static_cast<uint16_t>(i)).supervisor.current_state();
         if (state_rank(state) > state_rank(furthest)) {
             furthest = state;
         }
+        every_ready = every_ready && state == SupervisorState::Ready;
     }
-    return state_name(furthest);
+    bool const partly_ready = furthest == SupervisorState::Ready && !every_ready;
+    return entity_state_rule_ == EntityStateRule::every_ready && partly_ready ? "Partial" : state_name(furthest);
 }
 
 //

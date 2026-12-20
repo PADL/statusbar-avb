@@ -122,6 +122,13 @@ struct NotifiedAvbInfo
     std::optional<uint32_t> propagation_delay_ns{};
 };
 
+/// How AvbEntityHost::entity_state_string() reads an entity on more than one AVB interface.
+enum class EntityStateRule : uint8_t
+{
+    furthest,     ///< the state of the interface that has come furthest: Ready while any interface is
+    every_ready,  ///< Ready while every interface is, Partial while only some are Ready, else the furthest
+};
+
 /// The shared AVB entity control plane: state machines + NanoAvbComponents + net
 /// handlers + lifecycle. Owned by a concrete entity (composition). Non-copyable and
 /// non-movable (NanoAvbComponents pins itself), so build it in place in the entity's
@@ -297,8 +304,12 @@ class AvbEntityHost
     /// The entity's state: that of the AVB interface that has come furthest, Ready before Degraded
     /// before Init before Down before Start. Each interface is Ready on its own (Milan v1.3 8.3.4),
     /// so an entity on two networks that loses one is Ready while the other is, its streams there
-    /// flowing. On one interface it is state_string().
+    /// flowing. With EntityStateRule::every_ready it is Partial then (not a supervisor's Degraded, a
+    /// held-over grandmaster loss), Ready only while every interface is. On one interface it is
+    /// state_string().
     [[nodiscard]] auto entity_state_string() const -> std::string_view;
+    /// How entity_state_string() reads several interfaces from now on: EntityStateRule::furthest by default.
+    void set_entity_state_rule(EntityStateRule const rule) noexcept { entity_state_rule_ = rule; }
 
     // --- Control-plane access for the entity's stream wiring -------------------
     [[nodiscard]] auto components() noexcept -> nanoavb::NanoAvbComponents& { return components_; }
@@ -840,6 +851,7 @@ class AvbEntityHost
     std::string listener_bindings_path_{};                    ///< see enable_listener_binding_persistence
     nanoavb::AtdeccLocalPort::Config local_atdecc_socket_{};  ///< see set_local_atdecc_socket
     statusbar::sg14::inplace_function<void(), 64> on_milan_bindings_changed_{};
+    EntityStateRule entity_state_rule_{EntityStateRule::furthest};  ///< set_entity_state_rule()
     bool running_{false};
     TimePoint started_at_{};  ///< the time start_control_plane() was told; see last_told()
 
