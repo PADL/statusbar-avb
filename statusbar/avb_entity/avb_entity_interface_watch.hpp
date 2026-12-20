@@ -20,6 +20,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace statusbar::avb_entity {
@@ -105,6 +106,44 @@ template <typename Entity>
         return entity.state_string(i);
     } else {
         return entity.state_string();
+    }
+}
+
+/// The state of an entity and of each of its AVB interfaces, as read at one moment.
+struct EntityStates
+{
+    std::string_view entity{};
+    std::array<std::string_view, nanoavb::MAX_AVB_INTERFACES> interfaces{};
+    uint16_t interface_count{0};  ///< how many of `interfaces` the entity has
+
+    auto operator==(EntityStates const&) const -> bool = default;
+};
+
+/// @p entity's states now.
+template <typename Entity>
+[[nodiscard]] auto entity_states_of(Entity const& entity) -> EntityStates
+{
+    EntityStates states{.entity = entity.state_string()};
+    states.interface_count = static_cast<uint16_t>(std::min<size_t>(avb_interfaces_of(entity), nanoavb::MAX_AVB_INTERFACES));
+    for (uint16_t i = 0; i < states.interface_count; ++i) {
+        states.interfaces.at(i) = entity_state(entity, i);
+    }
+    return states;
+}
+
+/// Each state that differs between @p before and @p after, told to @p fn(avb_interface, from, to): the
+/// entity's own first, with no interface, then each AVB interface's of an entity on more than one. The one
+/// interface of any other entity is not told apart: its state is the entity's.
+template <typename Fn>
+void for_each_state_change(EntityStates const& before, EntityStates const& after, Fn&& fn)
+{
+    if (before.entity != after.entity) {
+        fn(std::optional<uint16_t>{}, before.entity, after.entity);
+    }
+    for (uint16_t i = 0; (after.interface_count > 1) && (i < after.interface_count); ++i) {
+        if (before.interfaces.at(i) != after.interfaces.at(i)) {
+            fn(std::optional<uint16_t>{i}, before.interfaces.at(i), after.interfaces.at(i));
+        }
     }
 }
 

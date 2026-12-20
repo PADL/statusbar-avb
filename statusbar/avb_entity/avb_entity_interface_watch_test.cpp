@@ -14,6 +14,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -44,7 +45,10 @@ struct TwoInterfaceEntity
     std::array<bool, 2> grandmasters{false, false};
     std::vector<Told> told{};
 
+    std::string_view state{"Down"};  ///< the entity's own
+
     [[nodiscard]] auto avb_interface_count() const -> size_t { return 2; }
+    [[nodiscard]] auto state_string() const -> std::string_view { return state; }
     [[nodiscard]] auto state_string(uint16_t const i) const -> std::string_view { return states.at(i); }
     [[nodiscard]] auto has_grandmaster(uint16_t const i) const -> bool { return grandmasters.at(i); }
     void on_gptp_announce(uint16_t const i, statusbar::sm::TimePoint, bool const has)
@@ -216,6 +220,93 @@ TEST(interface_watch, whether_an_interface_is_usable_reaches_an_entity_that_gate
     {
     } ignores{};
     entity_set_interface_usable(ignores, 1, false);  // compiles to nothing
+}
+
+namespace {
+
+/// One change for_each_state_change() told.
+struct Change
+{
+    std::optional<uint16_t> avb_interface{};
+    std::string_view from{};
+    std::string_view to{};
+    auto operator==(Change const&) const -> bool = default;
+};
+
+/// What changed from @p before to @p after, in the order told.
+auto changes(statusbar::avb_entity::EntityStates const& before, statusbar::avb_entity::EntityStates const& after)
+    -> std::vector<Change>
+{
+    std::vector<Change> told{};
+    statusbar::avb_entity::for_each_state_change(
+        before, after, [&told](std::optional<uint16_t> const i, std::string_view const from, std::string_view const to) {
+            told.push_back({.avb_interface = i, .from = from, .to = to});
+        });
+    return told;
+}
+
+}  // namespace
+
+// The states read at one moment are the entity's own and each interface's, and they stay what was read:
+// an interface taken down afterwards does not change them.
+TEST(interface_watch, the_states_read_are_those_of_the_moment)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using statusbar::avb_entity::entity_states_of;
+    TwoInterfaceEntity entity{};
+    entity.state = "Ready";
+    entity.states = {"Ready", "Init"};
+    auto const read = entity_states_of(entity);
+    EXPECT_EQ(read.entity, std::string_view{"Ready"});
+    EXPECT_EQ(read.interface_count, uint16_t{2});
+    EXPECT_EQ(read.interfaces.at(0), std::string_view{"Ready"});
+    EXPECT_EQ(read.interfaces.at(1), std::string_view{"Init"});
+    entity.states.at(0) = "Down";  // as a tool's stop does before the final status
+    EXPECT_EQ(read.interfaces.at(0), std::string_view{"Ready"});
+    EXPECT_TRUE(read != entity_states_of(entity));
+
+    OneInterfaceEntity one{};
+    one.state = "Init";
+    auto const read_one = entity_states_of(one);
+    EXPECT_EQ(read_one.entity, std::string_view{"Init"});
+    EXPECT_EQ(read_one.interface_count, uint16_t{1});
+    EXPECT_EQ(read_one.interfaces.at(0), std::string_view{"Init"});
+}
+
+// A change of the entity's state is told first and with no interface; of an entity on two interfaces each
+// interface's change is told with its index, and an interface that did not change is not told.
+TEST(interface_watch, each_changed_state_is_told_once_with_its_interface)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using statusbar::avb_entity::entity_states_of;
+    TwoInterfaceEntity entity{};
+    auto const down = entity_states_of(entity);
+    EXPECT_TRUE(changes(down, down).empty());
+
+    entity.states.at(1) = "Init";  // interface 1 alone: the entity's state stays
+    auto const one_up = entity_states_of(entity);
+    EXPECT_TRUE(changes(down, one_up) == (std::vector<Change>{{.avb_interface = uint16_t{1}, .from = "Down", .to = "Init"}}));
+
+    entity.state = "Ready";
+    entity.states = {"Init", "Ready"};
+    EXPECT_TRUE(
+        changes(one_up, entity_states_of(entity)) ==
+        (std::vector<Change>{
+            {.avb_interface = std::nullopt, .from = "Down", .to = "Ready"},
+            {.avb_interface = uint16_t{0}, .from = "Down", .to = "Init"},
+            {.avb_interface = uint16_t{1}, .from = "Init", .to = "Ready"}}));
+}
+
+// The one interface of an entity without the indexed forms is not told apart from the entity.
+TEST(interface_watch, an_entity_on_one_interface_tells_its_own_state_alone)
+{
+    using statusbar::avb_entity::entity_states_of;
+    OneInterfaceEntity entity{};
+    auto const down = entity_states_of(entity);
+    entity.state = "Init";
+    EXPECT_TRUE(
+        changes(down, entity_states_of(entity)) ==
+        (std::vector<Change>{{.avb_interface = std::nullopt, .from = "Down", .to = "Init"}}));
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_interface_watch_test)

@@ -550,6 +550,9 @@ struct MainLoopResult
     int64_t compensation_ns{0};
     int64_t recovery_count{0};
     int64_t missed_cycles{0};
+    /// The entity's state and each AVB interface's as the loop ended: read before the stop that follows the
+    /// loop takes the links down.
+    EntityStates states{};
 };
 
 /// Optional tool-specific extensions to run_entity_main_loop. All run on
@@ -783,6 +786,7 @@ class EntityMainLoop
         if (!start_result) {
             logging::console().error("Error: Failed to start timer: {}", logging::embed<48>(start_result.error().message()));
             result.exit_code = EXIT_FAILURE;
+            result.states = entity_states_of(entity);  // no loop runs: the states it would have started from
         }
         return start_result.has_value();
     }
@@ -792,7 +796,7 @@ class EntityMainLoop
     {
         bring_link_up();
         watch_interfaces();
-        last_state = entity.state_string();
+        last_states = entity_states_of(entity);
         last_telemetry_time = std::chrono::steady_clock::now();
         watch_grandmaster();
         collect_logs();
@@ -999,15 +1003,25 @@ class EntityMainLoop
         }
     }
 
-    // The entity's state this cycle, its changes logged.
+    // The entity's state this cycle and each AVB interface's, their changes logged.
     void watch_state()
     {
-        auto const current_state = entity.state_string();
-        if (current_state != last_state) {
-            if (tool.verbose) {
-                logging::console().status("State: {} -> {}", logging::static_str(last_state), logging::static_str(current_state));
-            }
-            last_state = current_state;
+        auto const states = entity_states_of(entity);
+        if (tool.verbose) {
+            for_each_state_change(last_states, states, log_state_change);
+        }
+        last_states = states;
+    }
+
+    /// One changed state said: the entity's, or AVB interface @p avb_interface's.
+    static void log_state_change(
+        std::optional<uint16_t> const avb_interface, std::string_view const from, std::string_view const to)
+    {
+        auto log = logging::console();
+        if (avb_interface.has_value()) {
+            log.status("Interface {} State: {} -> {}", *avb_interface, logging::static_str(from), logging::static_str(to));
+        } else {
+            log.status("State: {} -> {}", logging::static_str(from), logging::static_str(to));
         }
     }
 
@@ -1096,6 +1110,7 @@ class EntityMainLoop
     template <typename Timer>
     void collect_results(Timer& timer)
     {
+        result.states = entity_states_of(entity);
         result.wake_stats = timer.stats();
         result.media_duration = media_dur_stats.snapshot();
         result.media_duration_histogram = media_dur_hist.snapshot();
@@ -1155,7 +1170,7 @@ class EntityMainLoop
     itc::Published<int64_t> last_wake_error_ns;
 
     // What the loop last saw of the entity; set by begin_monitoring() after the link is up.
-    decltype(std::declval<Entity&>().state_string()) last_state{};
+    EntityStates last_states{};
     std::chrono::steady_clock::time_point last_telemetry_time{};
 
     logging::LogCollector<4> log_collector;
@@ -1215,14 +1230,12 @@ template <typename Entity>
 void print_final_entity_and_stats(Entity const& entity, MainLoopResult const& result, bool dump_stats);
 
 /// The entity's state and, for an entity on more than one AVB interface, each interface's.
-template <typename Entity>
-void print_entity_states(Entity const& entity)
+inline void print_entity_states(EntityStates const& states)
 {
     auto log = logging::console();
-    log.status("  Entity State:    {}", logging::static_str(entity.state_string()));
-    auto const count = avb_interfaces_of(entity);
-    for (uint16_t i = 0; (count > 1) && (i < count); ++i) {
-        log.status("  Interface {} State: {}", i, logging::static_str(entity_state(entity, i)));
+    log.status("  Entity State:    {}", logging::static_str(states.entity));
+    for (uint16_t i = 0; (states.interface_count > 1) && (i < states.interface_count); ++i) {
+        log.status("  Interface {} State: {}", i, logging::static_str(states.interfaces.at(i)));
     }
 }
 
@@ -1231,7 +1244,7 @@ void print_final_status(Entity const& entity, MainLoopResult const& result, bool
 {
     auto log = logging::console();
     log.status("=== Final Status ===");
-    print_entity_states(entity);
+    print_entity_states(result.states);  // as the loop ended: @p entity is stopped by now, its links taken down
     log.status("  Timer Recovery:  {}", result.recovery_count);
     log.status("  Missed Cycles:   {}", result.missed_cycles);
     print_final_entity_and_stats(entity, result, dump_stats);
