@@ -221,6 +221,23 @@ struct TimeStatusNp
     static constexpr size_t SIZE = TimeStatusNpPayload::LENGTH;
 };
 
+/// linuxptp's rule for a servo that has settled (servo_offset_threshold and servo_num_offset_values, SERVO_LOCKED_STABLE),
+/// read from ptp4l's TIME_STATUS_NP notifications (PtpManagementConfig::servo_stability), with a wider bound to leave it.
+struct ServoStability
+{
+    int64_t offset_ns{0};           ///< the most a settling master offset is off zero, either way, ns; 0: disabled (linuxptp's)
+    uint16_t updates{10};           ///< this many clock updates in a row within it settle the servo (linuxptp's default)
+    int64_t unsettle_offset_ns{0};  ///< only an update further off than this unsettles a settled servo; 0: offset_ns
+
+    /// Whether the rule is followed at all: a zero offset disables it, as it disables linuxptp's.
+    [[nodiscard]] constexpr auto enabled() const noexcept -> bool { return offset_ns != 0; }
+    /// The bound a settled servo's updates are held to.
+    [[nodiscard]] constexpr auto unsettle_bound_ns() const noexcept -> int64_t
+    {
+        return unsettle_offset_ns != 0 ? unsettle_offset_ns : offset_ns;
+    }
+};
+
 /// timeFlags of GRANDMASTER_SETTINGS_NP (the flags of TIME_PROPERTIES_DATA_SET).
 namespace time_flag {
 inline constexpr uint8_t leap_61 = 0x01;
@@ -417,6 +434,12 @@ struct PtpManagementState
     bool path_trace_awaited{false};
     /// ptp4l refused PATH_TRACE_LIST (a linuxptp without it): not asked again until ptp4l is found again.
     bool path_trace_refused{false};
+    /// With PtpManagementConfig::servo_stability enabled, whether ptp4l's clock is settled: its servo's last clock
+    /// updates were all within the rule's offset, and none since beyond its unsettle bound; or ptp4l has been its own
+    /// grandmaster (no_grandmaster: never steered) since it was found, having followed no other. False from each start
+    /// of a reachable spell, each new parent or grandmaster, and each own spell after a followed grandmaster, until
+    /// then; each change is reported. Nullopt with the rule disabled.
+    std::optional<bool> servo_stable;
     /// The latest TIME_STATUS_NP (time_sync notifications); kept, never reported by itself.
     std::optional<TimeStatusNp> time_status;
     /// The first send or receive error since the last answer (EACCES on a
@@ -448,6 +471,9 @@ struct PtpManagementConfig
     uint16_t subscription_duration_s{6};
     /// Between GETs of PATH_TRACE_LIST, also asked at each PARENT_DATA_SET; 0, the default, never asks.
     int64_t path_trace_period_ns{0};
+    /// Whether ptp4l's servo has settled is followed by this rule (PtpManagementState::servo_stable), time_sync
+    /// subscribed for it. The default, a zero offset: not followed.
+    ServoStability servo_stability{};
 };
 
 /// One initial fetch of ptp4l's data sets, then its SUBSCRIBE_EVENTS_NP notifications, polling only
@@ -458,11 +484,13 @@ class PtpManagementClient final : public net::Pollable
   public:
     /// Called on the reactor thread when the status, the grandmaster, the error, the followed port's
     /// peer delay, asCapable, state, delay mechanism or intervals, any port's state, the default data
-    /// set, the time properties, the grandmaster settings, a refusal, the subscription or the path trace changes.
+    /// set, the time properties, the grandmaster settings, a refusal, the subscription, the path trace or the servo's
+    /// stability changes.
     using Listener = sg14::inplace_function<void(PtpManagementState const&), 64>;
 
-    /// Bind the client's socket. Fails with invalid_argument for a bad
-    /// configuration, not_supported off Linux, or the socket's error.
+    /// Bind the client's socket. Fails with invalid_argument for a bad configuration (among them a servo stability
+    /// rule with a negative offset, no updates, or an unsettle bound under its offset), not_supported off Linux, or the
+    /// socket's error.
     [[nodiscard]] static auto create(PtpManagementConfig config, Listener listener)
         -> StatusValue<std::unique_ptr<PtpManagementClient>>;
 
@@ -520,6 +548,10 @@ class PtpManagementClient final : public net::Pollable
     void apply_cmlds(CmldsInfoNp const& cmlds, gptp::SourcePortIdentity const& sender);
     void apply_settings(GrandmasterSettingsNp const& settings);
     void apply_subscription(SubscribeEventsNp const& held, int64_t now_ns);
+    /// A TIME_STATUS_NP's master offset counted against the servo stability rule, when it is enabled.
+    void count_servo_update(TimeStatusNp const& time_status);
+    /// state_.servo_stable as the rule reads the clock now (unchanged with it disabled).
+    void refresh_servo_stable();
     void publish_if_changed();
     /// While unreachable: one GET PARENT_DATA_SET per transportSpecific not yet ruled out.
     void probe_if_due(int64_t now_ns);
@@ -585,6 +617,9 @@ class PtpManagementClient final : public net::Pollable
     std::optional<PathTraceList> reported_path_trace_;
     bool reported_path_trace_awaited_{false};
     bool reported_path_trace_refused_{false};
+    std::optional<bool> reported_servo_stable_;
+    uint16_t settled_updates_{0};       ///< clock updates in a row within the servo stability rule's offset
+    bool followed_grandmaster_{false};  ///< another clock was ptp4l's grandmaster in this reachable spell
     int64_t next_path_trace_ns_{0};
     std::array<uint8_t, 1500> buffer_{};
 };
