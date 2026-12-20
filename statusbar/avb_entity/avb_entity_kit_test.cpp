@@ -36,6 +36,7 @@
 #include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_blob_writer.hpp"
 #include "statusbar/nanoavb/nanoavb_components.hpp"
+#include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/nanoavb/nanoavb_srp.hpp"
 #include "statusbar/nanoavb/nanoavb_test_support.hpp"
 #include "statusbar/net/net_ethernet_port.hpp"
@@ -287,6 +288,9 @@ ieee::Eui64 const TEST_CONTROLLER{0x02, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x01
 
 struct MilanKit
 {
+    /// A fixture's change to the model's talker specs and the configuration, before the kit is built.
+    using Shape = void (*)(StreamSpecs& talkers, AvbEntityAudioIOConfig& config);
+
     explicit MilanKit(
         std::optional<bool> const milan,
         uint64_t const entity_low,
@@ -294,12 +298,13 @@ struct MilanKit
         std::vector<uint8_t> model = make_blob(1, 1),
         std::optional<uint16_t> const crf_clock_source = std::nullopt,
         net::ClockFn clock = net::monotonic_ns,
-        bool const signal_presence = false)
+        bool const signal_presence = false,
+        Shape const shape = nullptr)
         : blob{milan == false ? nanoavb::with_classic_profile(model) : std::move(model)}
         , storage{*atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{blob})}
         , talkers{*talker_stream_specs(storage, 0)}
         , listeners{*listener_stream_specs(storage, 0)}
-        , config{make_config(entity_low, gate, signal_presence, milan != false)}
+        , config{shaped(make_config(entity_low, gate, signal_presence, milan != false), talkers, shape)}
         , handler{storage, config.entity_id, ieee::Eui64{}, "1.0.0", "kit milan", std::nullopt, /*patch_avb_interface=*/false}
         , kit{config,
               handler,
@@ -335,6 +340,15 @@ struct MilanKit
         c.stream_address_mode = "static";
         c.milan = milan;          // a Milan model (entity.milan): milan13, and GET_MILAN_INFO to answer
         c.kit_data_plane = true;  // the kit's engines carry the audio: they re-time and route the identity
+        return c;
+    }
+
+    /// @p c, and the talker specs @p talkers, as @p shape (if any) changes them.
+    static auto shaped(AvbEntityAudioIOConfig c, StreamSpecs& talkers, Shape const shape) -> AvbEntityAudioIOConfig
+    {
+        if (shape != nullptr) {
+            shape(talkers, c);
+        }
         return c;
     }
 
@@ -2641,6 +2655,153 @@ TEST(avb_entity_kit_formats, a_format_change_re_advertises_one_output)
         m.aem_packet(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, 0, INT24_8CH_48K)),
         atdecc::AEM_STATUS_SUCCESS);
     EXPECT_TRUE(m.kit.stop(sm::Clock::now()).has_value());
+}
+
+namespace {
+
+/// Two AAF outputs at 48 kHz, each listing INT_24 8 ch (its current format) and the 8-channel Base format.
+auto make_two_output_blob() -> std::vector<uint8_t>
+{
+    nanoavb::AemBlobWriter w;
+    atdecc::aem::DescriptorEntity entity{};
+    entity.configurations_count = 1;
+    entity.talker_stream_sources = 2;
+    w.add(0, DESCRIPTOR_ENTITY, 0, make_const_span(entity));
+    atdecc::aem::DescriptorConfiguration const config{};
+    w.add(0, DESCRIPTOR_CONFIGURATION, 0, make_const_span(config));
+    for (uint16_t index = 0; index < 2; ++index) {
+        atdecc::aem::DescriptorStream stream{};
+        stream.descriptor_type = DESCRIPTOR_STREAM_OUTPUT;
+        stream.descriptor_index = index;
+        stream.current_format.from_uint64(INT24_8CH_48K);
+        (void)stream.push_stream_format(ieee::Eui64{}.from_uint64(INT24_8CH_48K));
+        (void)stream.push_stream_format(ieee::Eui64{}.from_uint64(base_format(48000, 8)));
+        w.add(0, DESCRIPTOR_STREAM_OUTPUT, index, wire(stream));
+    }
+    atdecc::aem::DescriptorAudioUnit unit{};
+    unit.current_sampling_rate = uint32_t{48000};
+    unit.sampling_rates_count = uint16_t{1};
+    unit.sampling_rates[0] = uint32_t{48000};
+    w.add(0, atdecc::aem::DESCRIPTOR_AUDIO_UNIT, 0, wire(unit));
+    return w.write();
+}
+
+/// A Milan kit over the two-output model on two AVB interfaces, STREAM_OUTPUT 0 moved to AVB interface 1,
+/// accepting every format (its hook, as RateKit's).
+struct SecondInterfaceKit : MilanKit
+{
+    SecondInterfaceKit()
+        : MilanKit{true, 0x1D, true, make_two_output_blob(), std::nullopt, net::monotonic_ns, false, &on_two_interfaces}
+    {
+        kit.set_on_stream_format_changed([](uint16_t, uint16_t, StreamFormatFields const&) { return atdecc::AEM_STATUS_SUCCESS; });
+    }
+
+    static void on_two_interfaces(StreamSpecs& talkers, AvbEntityAudioIOConfig& config)
+    {
+        talkers[0].avb_interface_index = 1;
+        config.interface_mac = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x20};
+        config.further_interfaces.push_back({.name = "kit-milan-test1", .mac = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x21}});
+    }
+    /// SET_STREAM_FORMAT of STREAM_OUTPUT @p idx to @p format: the status.
+    auto set_output_format(uint16_t const idx, uint64_t const format) -> uint8_t
+    {
+        return aem_command(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, idx, format)).status;
+    }
+    /// The frame size output @p idx's Talker Advertise declares on interface @p avb_interface's MSRP, 0 for none.
+    [[nodiscard]] auto declared_frame_size(uint16_t const idx, uint16_t const avb_interface) -> uint16_t
+    {
+        auto const id = kit.make_talker_srp_info(kit.talker_specs()[idx]).stream_id;
+        auto const* const stream = kit.host().components().msrp(avb_interface).get_talker_stream(id);
+        return stream != nullptr ? stream->max_frame_size : uint16_t{0};
+    }
+    /// Interface @p avb_interface to Ready at @p now: link up, gPTP locked.
+    void bring_up(uint16_t const avb_interface, sm::TimePoint const now)
+    {
+        kit.on_link_up(avb_interface, now);
+        kit.on_gptp_announce(avb_interface, now, true);
+    }
+};
+
+}  // namespace
+
+// The re-declaration a format change asks for goes to the MSRP of the stream's own interface, and
+// waits on that interface alone: output 0 on interface 1 re-advertises with interface 0 down, while
+// output 1's, on interface 0, is dropped.
+TEST(avb_entity_kit_formats, a_format_change_re_advertises_on_the_streams_own_interface)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+    SecondInterfaceKit m;
+    EXPECT_TRUE(m.kit.start(m.reactor, sm::TimePoint{seconds{1}}).has_value());
+    m.bring_up(1, sm::TimePoint{seconds{2}});
+    EXPECT_TRUE(m.kit.host().streams_up(1));
+    EXPECT_FALSE(m.kit.host().streams_up(0));
+    uint16_t const before = m.declared_frame_size(0, 1);
+    EXPECT_TRUE(before != 0);
+
+    EXPECT_EQ(m.set_output_format(0, base_format(48000, 8)), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(m.set_output_format(1, base_format(48000, 8)), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(m.declared_frame_size(0, 1), before);  // asked for, run at the next pass
+    m.kit.end_cycle(3'000'000'000);
+    EXPECT_TRUE(m.declared_frame_size(0, 1) != before);   // INT24 -> INT32 samples, re-declared on interface 1
+    EXPECT_EQ(m.declared_frame_size(1, 0), uint16_t{0});  // output 1's interface is down: not handed to its MSRP
+}
+
+// With interface 0 up and interface 1 down, output 0's re-declaration is dropped, and output 0 declares
+// the format in force when interface 1 comes up.
+TEST(avb_entity_kit_formats, a_format_change_on_a_down_interface_is_declared_when_it_comes_up)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+    SecondInterfaceKit m;
+    EXPECT_TRUE(m.kit.start(m.reactor, sm::TimePoint{seconds{1}}).has_value());
+    m.bring_up(0, sm::TimePoint{seconds{2}});
+    EXPECT_TRUE(m.kit.host().streams_up(0));
+    EXPECT_FALSE(m.kit.host().streams_up(1));
+    uint16_t const before = m.declared_frame_size(1, 0);  // output 1, on interface 0: INT24
+    EXPECT_TRUE(before != 0);
+
+    EXPECT_EQ(m.set_output_format(0, base_format(48000, 8)), atdecc::AEM_STATUS_SUCCESS);
+    m.kit.end_cycle(3'000'000'000);
+    EXPECT_EQ(m.declared_frame_size(0, 1), uint16_t{0});  // interface 1 is down: dropped, not handed to its MSRP
+    EXPECT_EQ(m.declared_frame_size(0, 0), uint16_t{0});  // nor to interface 0's
+
+    m.bring_up(1, sm::TimePoint{seconds{4}});
+    EXPECT_TRUE(m.declared_frame_size(0, 1) != 0);
+    EXPECT_TRUE(m.declared_frame_size(0, 1) != before);  // INT32 samples: the format in force
+}
+
+// A held re-declaration waits on the stream's MAAP block as on its interface: dropped while the block is
+// not defended, and the stream declares the format in force once it is (Milan v1.3 4.3.3.1).
+TEST(avb_entity_kit_formats, a_format_change_before_the_maap_block_is_defended_is_declared_with_it)
+{
+    constexpr int64_t SEC = 1'000'000'000;
+    MilanKit m{
+        true,
+        0x1E,
+        true,
+        make_two_output_blob(),
+        std::nullopt,
+        net::monotonic_ns,
+        false,
+        [](StreamSpecs&, AvbEntityAudioIOConfig& c) { c.stream_address_mode = "maap"; }};
+    m.kit.set_on_stream_format_changed([](uint16_t, uint16_t, StreamFormatFields const&) { return atdecc::AEM_STATUS_SUCCESS; });
+    kit_domain::HeldMaapPort port;
+    port.open(m.kit.maap());
+    EXPECT_TRUE(m.start_ready());
+    EXPECT_FALSE(m.kit.maap().ready());
+    auto const& msrp = m.kit.host().components().msrp_handler;
+
+    auto const body = format_body(DESCRIPTOR_STREAM_OUTPUT, 0, base_format(48000, 8));
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, body).status, atdecc::AEM_STATUS_SUCCESS);
+    m.kit.end_cycle(3 * SEC);
+    EXPECT_TRUE(msrp.get_talker_stream(m.sid(0)) == nullptr);  // no block: not handed to MSRP
+
+    port.defend(4 * SEC);
+    EXPECT_TRUE(m.kit.maap().ready());
+    auto const* const declared = msrp.get_talker_stream(m.sid(0));
+    auto const* const other = msrp.get_talker_stream(m.sid(1));  // output 1: INT_24, as output 0 was
+    EXPECT_TRUE(declared != nullptr && other != nullptr && declared->max_frame_size != other->max_frame_size);
 }
 
 // SET_STREAM_FORMAT accepts a listed format of the stream's kind at the kit's
