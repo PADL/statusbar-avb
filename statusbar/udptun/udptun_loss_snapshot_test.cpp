@@ -63,6 +63,12 @@ TEST(udptun_loss_snapshot, the_reporter_sees_one_publish_at_a_time)
             reads.fetch_add(1, std::memory_order_relaxed);
         }
     }};
+    // The publishes start once the reporter is reading. Without this a
+    // loaded host can run all of them before the reporter's thread is first
+    // scheduled, and nothing has been read when it is told to stop.
+    while (reads.load(std::memory_order_relaxed) == 0) {
+        std::this_thread::yield();
+    }
     for (uint64_t k = 1; k <= 200'000; ++k) {
         published.publish(
             LossSnapshot{.sent_total = k, .sent_at_cutoff = k, .recovered = k, .true_loss = k, .primary_received = k});
