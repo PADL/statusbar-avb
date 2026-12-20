@@ -88,6 +88,9 @@ struct AvbEntityAudioIOConfig
         /// (XdpProgram::pin_path_for(name)) when net_xdp_pin_path is set, else not pinned.
         /// The start refuses two interfaces pinning in one directory.
         std::optional<std::string> xdp_pin_path{};
+        /// Whether its stream port carries launch times (its own NIC's, which may have them where interface 0's
+        /// has none, or the reverse); none: stream_launch_time.
+        std::optional<bool> stream_launch_time{};
     };
     /// The network interfaces of AVB_INTERFACE 1, 2, ... in order; empty for
     /// an entity on interface_name alone. Each runs its own gPTP, ADP, MVRP and
