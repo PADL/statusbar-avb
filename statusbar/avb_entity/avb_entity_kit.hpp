@@ -373,7 +373,7 @@ class AvbEntityKit
         return std::ranges::contains(kept_controls_, control_index);
     }
 
-    // --- Presentation time offset (IEEE 1722.1-2021 Clauses 7.4.76, 7.4.77) ---
+    // --- Presentation time offset (IEEE 1722.1-2021 Clauses 7.4.77, 7.4.78) ---
     /// The entity puts talker stream @p idx's new presentation time offset in force in its
     /// data plane and answers an AEM status (STREAM_IS_RUNNING when it cannot while the
     /// stream runs). Reactor thread. Without one, SET_MAX_TRANSIT_TIME answers
@@ -394,7 +394,7 @@ class AvbEntityKit
     /// its presentation time. True for an index that is no talker stream's. Reactor thread.
     [[nodiscard]] auto presentation_offset_covers_latency(uint16_t idx) const noexcept -> bool;
 
-    // --- Upstream presentation time offset (IEEE 1722.1-2021 Clause 7.4.77) -----
+    // --- Upstream presentation time offset (IEEE 1722.1-2021 Clause 7.4.78) -----
     /// Stream input @p stream_index's talker's presentation time offset, ns (nullopt: unknown): read as its Milan sink
     /// settles and as its talker is rediscovered (TalkerTransitTimes: GET_MAX_TRANSIT_TIME, else a pre-1.3 Milan
     /// talker's GET_STREAM_INFO), unknown once it unsettles. Reactor thread.

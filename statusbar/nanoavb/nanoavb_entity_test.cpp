@@ -5496,7 +5496,7 @@ TEST(nanoavb_entity_get_as_path, a_changed_path_is_notified_to_every_registered_
 }
 
 //
-// SET_MAX_TRANSIT_TIME / GET_MAX_TRANSIT_TIME - IEEE 1722.1-2021 Clauses 7.4.76, 7.4.77
+// SET_MAX_TRANSIT_TIME / GET_MAX_TRANSIT_TIME - IEEE 1722.1-2021 Clauses 7.4.77, 7.4.78
 //
 
 namespace {

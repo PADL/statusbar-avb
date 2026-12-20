@@ -518,7 +518,7 @@ struct TalkerStreams
 
     /// Stream output @p stream_index presents its samples @p shift_ns later than the media clock
     /// has them (earlier when negative). The media clock carries one presentation time offset for
-    /// every stream; a stream given its own (SET_MAX_TRANSIT_TIME, IEEE 1722.1-2021 Clause 7.4.76)
+    /// every stream; a stream given its own (SET_MAX_TRANSIT_TIME, IEEE 1722.1-2021 Clause 7.4.77)
     /// is shifted by the difference, in its AVTP timestamps and in a CRF stream's timestamps
     /// alike. Any thread; the media thread reads it for each AVTPDU.
     void set_presentation_shift(uint16_t const stream_index, int64_t const shift_ns) noexcept

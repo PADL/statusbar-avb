@@ -232,7 +232,7 @@ class ControllerService
         return send_aem_command(target, atdecc::AEM_COMMAND_GET_NAME, buf, std::move(completion));
     }
 
-    /// SET_MAX_TRANSIT_TIME (Clause 7.4.76): the presentation time offset
+    /// SET_MAX_TRANSIT_TIME (Clause 7.4.77): the presentation time offset
     /// of STREAM_OUTPUT @p stream_output_index becomes @p max_transit_time_ns.
     /// A Milan entity takes 0 to 0x7FFFFFFF ns and refuses while the stream
     /// is running (Milan v1.3 5.4.2.30).
@@ -251,7 +251,7 @@ class ControllerService
         return send_aem_command(target, atdecc::AEM_COMMAND_SET_MAX_TRANSIT_TIME, buf, std::move(completion));
     }
 
-    /// GET_MAX_TRANSIT_TIME (Clause 7.4.77) of the same stream output.
+    /// GET_MAX_TRANSIT_TIME (Clause 7.4.78) of the same stream output.
     virtual auto get_max_transit_time(
         ieee::Eui64 const& target, uint16_t const stream_output_index, atdecc::AemCommandCompletion completion = {}) -> bool
     {

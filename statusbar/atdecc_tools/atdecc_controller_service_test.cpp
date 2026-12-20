@@ -511,7 +511,7 @@ TEST(controller_service_seam, a_group_name_is_set_as_name_one_and_a_long_name_is
     EXPECT_TRUE(sent.size() == aem::AemNamePayload::LENGTH && sent[5] == 1 && sent[8] == 'x' && sent[71] == 'x');
 }
 
-// SET_MAX_TRANSIT_TIME and GET_MAX_TRANSIT_TIME (Clauses 7.4.76, 7.4.77) of a STREAM_OUTPUT.
+// SET_MAX_TRANSIT_TIME and GET_MAX_TRANSIT_TIME (Clauses 7.4.77, 7.4.78) of a STREAM_OUTPUT.
 TEST(controller_service_seam, max_transit_time_actions_name_the_stream_output_and_the_time)
 {
     Harness h;

@@ -1252,7 +1252,7 @@ TEST(avb_entity_kit_as_path, a_new_path_trace_is_notified_after_the_gptp_callbac
 }
 
 //
-// SET_MAX_TRANSIT_TIME / GET_MAX_TRANSIT_TIME - IEEE 1722.1-2021 Clauses 7.4.76, 7.4.77
+// SET_MAX_TRANSIT_TIME / GET_MAX_TRANSIT_TIME - IEEE 1722.1-2021 Clauses 7.4.77, 7.4.78
 //
 
 namespace {

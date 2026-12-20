@@ -1040,7 +1040,7 @@ auto ControllerSimple::report_name_or_transit_time(
     uint16_t const cmd, std::string_view const name, uint8_t const status, std::span<uint8_t const> const data) -> bool
 {
     // GET/SET_MAX_TRANSIT_TIME: the time the entity answers with, which is the one in force
-    // when it refuses a SET as well (IEEE 1722.1-2021 Clause 7.4.76).
+    // when it refuses a SET as well (IEEE 1722.1-2021 Clause 7.4.77).
     bool const transit = cmd == AEM_COMMAND_GET_MAX_TRANSIT_TIME || cmd == AEM_COMMAND_SET_MAX_TRANSIT_TIME;
     if (transit && data.size() >= AemSetMaxTransitTimePayload::LENGTH) {
         report_transit_time(cmd, name, status, data);

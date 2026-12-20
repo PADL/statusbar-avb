@@ -144,12 +144,12 @@ using AsPath = statusbar::sg14::inplace_vector<Eui64, MAX_AS_PATH_LENGTH>;
 using GetAsPathFn = statusbar::sg14::inplace_function<bool(uint16_t descriptor_index, AsPath& path), 64>;
 
 /// STREAM_OUTPUT @p stream_output_index's presentation time offset in nanoseconds, the
-/// max_transit_time of IEEE 1722.1-2021 Clause 7.4.77, or nullopt when it is not one of
+/// max_transit_time of IEEE 1722.1-2021 Clause 7.4.78, or nullopt when it is not one of
 /// this entity's talker streams (answered NO_SUCH_DESCRIPTOR).
 using GetPresentationOffsetFn = statusbar::sg14::inplace_function<std::optional<uint32_t>(uint16_t stream_output_index), 64>;
 
 /// Put @p offset_ns in force as STREAM_OUTPUT @p stream_output_index's presentation time
-/// offset (Clause 7.4.76) and answer an AEM status: SUCCESS once in force, STREAM_IS_RUNNING
+/// offset (Clause 7.4.77) and answer an AEM status: SUCCESS once in force, STREAM_IS_RUNNING
 /// when it cannot change while the stream runs, NOT_SUPPORTED when the entity cannot change it,
 /// or IN_PROGRESS when it needs time, to finish with complete_pending_command() as a deferred SET.
 using SetPresentationOffsetFn = statusbar::sg14::inplace_function<uint8_t(uint16_t stream_output_index, uint32_t offset_ns), 64>;
@@ -1162,13 +1162,13 @@ class AemCommandHandler
     /// descriptor reference.
     [[nodiscard]] auto handle_reboot(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer) -> AemCommandResponse;
 
-    /// Handle SET_MAX_TRANSIT_TIME (7.4.76) through the presentation offset hooks: a STREAM_OUTPUT's
+    /// Handle SET_MAX_TRANSIT_TIME (7.4.77) through the presentation offset hooks: a STREAM_OUTPUT's
     /// offset, refused BAD_ARGUMENTS past MILAN_PRESENTATION_OFFSET_MAX_NS; answered, deferred and
     /// notified as a value SET is (handle_set_descriptor_value), a failure with the time in force.
     [[nodiscard]] auto handle_set_max_transit_time(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
         -> AemCommandResponse;
 
-    /// Handle GET_MAX_TRANSIT_TIME (7.4.77): a STREAM_OUTPUT's presentation time offset.
+    /// Handle GET_MAX_TRANSIT_TIME (7.4.78): a STREAM_OUTPUT's presentation time offset.
     [[nodiscard]] auto handle_get_max_transit_time(std::span<uint8_t const> command_data, std::span<uint8_t> out_buffer)
         -> AemCommandResponse;
 

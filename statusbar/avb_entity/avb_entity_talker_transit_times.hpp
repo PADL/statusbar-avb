@@ -3,7 +3,7 @@
 #pragma once
 
 /// TalkerTransitTimes: the presentation time offset of the talker each settled stream input listens to, read with
-/// GET_MAX_TRANSIT_TIME (IEEE 1722.1-2021 Clause 7.4.77; Milan v1.3 Section 5.4.2.31) on its STREAM_OUTPUT, so an
+/// GET_MAX_TRANSIT_TIME (IEEE 1722.1-2021 Clause 7.4.78; Milan v1.3 Section 5.4.2.31) on its STREAM_OUTPUT, so an
 /// owner can set the AccumulatedLatency the input registers (Milan v1.3 Section 5.4.2.10.1) against it.
 ///
 /// AEM commands as the entity itself (atdecc::AemControllerStateMachine: sequence ids, the timeout, the retry): the
