@@ -412,11 +412,12 @@ class AvbEntityKit
 
     // --- Talker Advertise declarations (Milan v1.3 Section 4.3.3.1) -----------
 
-    /// Whether talker stream @p idx's Talker Advertise is declared now: the MSRP handler's,
-    /// which under the Milan profile declares it only while a listener wants the stream.
+    /// Whether talker stream @p idx's Talker Advertise is declared now by the MSRP of the stream's own
+    /// interface (MsrpHandler::talker_declared), which under the Milan profile declares it only while a
+    /// listener wants the stream.
     [[nodiscard]] auto talker_declared(uint16_t idx) const noexcept -> bool;
     /// Reactor thread: a PROBE_TX_COMMAND for talker stream @p idx arrived at @p now (the
-    /// ACMP talker's on_probe lands here): the MSRP handler declares the stream for 15 s.
+    /// ACMP talker's on_probe lands here): the MSRP of the stream's own interface declares it for 15 s.
     void notify_talker_probe(uint16_t idx, TimePoint now);
     /// Reactor thread: the talker streams' MAAP addresses became valid (@p valid)
     /// or were lost to a conflict. Until valid, a Milan probe is answered
