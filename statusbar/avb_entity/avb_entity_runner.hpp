@@ -329,6 +329,35 @@ inline void add_milan_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConf
 
 /// The xdp backend's options beyond its queue: bind and attach modes, pin
 /// path and launch time.
+/// AVB interface 1's XDP queue and pin directory. Bound after interface_1 (add_identity_arg_specs), which they amend.
+inline void add_xdp_interface_1_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
+{
+    specs.add<std::string>(
+        "net.xdp_queue_1", "NIC queue of interface_1 for net.backend=xdp (default empty: net.xdp_queue)", "", [&entity](auto v) {
+            std::string_view const text{v};
+            if (text.empty() || entity.further_interfaces.empty()) {
+                return;
+            }
+            uint32_t queue = 0;
+            auto const [end, ec] = std::from_chars(text.data(), text.data() + text.size(), queue);
+            if (ec != std::errc{} || end != text.data() + text.size()) {
+                std::println(stderr, "warning: net.xdp_queue_1 '{}' is not a queue number; keeping net.xdp_queue", text);
+                return;
+            }
+            entity.further_interfaces.front().xdp_queue = queue;
+        });
+    specs.add<std::string>(
+        "net.xdp_pin_path_1",
+        "bpffs directory to pin interface_1's XDP program and maps in (default empty: its NIC's own directory when "
+        "net.xdp_pin_path is set, else not pinned)",
+        "",
+        [&entity](auto v) {
+            if (!std::string_view{v}.empty() && !entity.further_interfaces.empty()) {
+                entity.further_interfaces.front().xdp_pin_path = std::string{v};
+            }
+        });
+}
+
 inline void add_xdp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig& entity)
 {
     specs.add_choice(
@@ -354,6 +383,7 @@ inline void add_xdp_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConfig
         "bpffs directory to pin the XDP program and maps in (empty: not pinned)",
         entity.net_xdp_pin_path,
         [&entity](auto v) { entity.net_xdp_pin_path = std::string{v}; });
+    add_xdp_interface_1_arg_specs(specs, entity);
     specs.add<bool>(
         "stream.launch_time",
         "Open the xdp socket with TX metadata for launch times (net.backend=xdp); frames are timed once the host "
