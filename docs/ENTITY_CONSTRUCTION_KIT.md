@@ -1550,7 +1550,9 @@ every interface is, Partial while some but not all are Ready, and the
 furthest state while none is. Partial is not a supervisor state: it
 says nothing of a grandmaster lost and streams held over (Degraded),
 and it also covers start-up, while one interface is Ready before the
-other. `state_string(i)` is each interface's.
+other. `state_string(i)` is each interface's. `EntityUpkeep` logs
+interface 0's state (`entity: A -> B`), and the entity's under
+`every_ready`.
 
 ## Constraints to preserve
 
