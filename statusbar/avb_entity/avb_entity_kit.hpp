@@ -856,6 +856,9 @@ class AvbEntityKit
     /// The MSRP of the AVB interface talker stream @p index is on (interface 0 for one the kit lacks).
     [[nodiscard]] auto talker_msrp(uint16_t index) noexcept -> nanoavb::MsrpHandler<>&;
     [[nodiscard]] auto talker_msrp(uint16_t index) const noexcept -> nanoavb::MsrpHandler<> const&;
+    /// Whether talker stream @p idx may be declared now: the streams of its AVB interface are up and that
+    /// interface's MAAP block is defended (Milan v1.3 4.3.3.1). Reactor thread.
+    [[nodiscard]] auto talker_declarable(uint16_t idx) const noexcept -> bool;
     /// The MSRP of the talker stream whose StreamID is @p stream_id, interface 0's for none of them.
     [[nodiscard]] auto msrp_of_stream_id(nanoavb::StreamId const& stream_id) noexcept -> nanoavb::MsrpHandler<>&;
     /// The MAAP acquirer of the interface talker stream @p idx is on. Any thread (ready()).
@@ -1225,8 +1228,9 @@ class AvbEntityKit
     void restart_retimed_outputs(RetimedFormats const& retimed);
     /// Why Milan sink @p stream_index is stopping SRP, as its input's loss. Within stop_srp only.
     [[nodiscard]] auto milan_input_loss(uint16_t stream_index) const -> StreamInputLoss;
-    /// The work held for after a command's response: a listener goal saved, a TSpec an AEM hook changed
-    /// handed to MSRP at reactor-clock @p now_ns. end_cycle() calls it.
+    /// The work held for after a command's response: each TSpec an AEM hook changed, handed at reactor-clock
+    /// @p now_ns to the MSRP of the stream's own interface while talker_declarable(); dropped while not, the
+    /// stream declaring afresh with the format in force when its interface is Ready. end_cycle() calls it.
     void run_held_work(int64_t now_ns);
     /// The storage handler's SET_STREAM_FORMAT and SET_SAMPLING_RATE hooks (the latter re-times AUDIO_UNIT 0's
     /// streams at its rate through the former, all or none: docs/AVB_ENTITY_KIT.md).
