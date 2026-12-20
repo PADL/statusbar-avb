@@ -2912,6 +2912,36 @@ TEST(avb_entity_kit_formats, a_re_time_the_secondary_refuses_puts_the_primary_ba
     EXPECT_TRUE(m.output_runs(1, INT24_8CH_48K, avtp::AafFormat::int_24bit));
 }
 
+// A re-time restarts a redundant pair's media clock once (IEEE 1722-2016 Clause 4.4.4.3): its legs share one restart
+// count, so the kit asks the pair once and a send between two asks cannot toggle mr twice.
+TEST(avb_entity_kit_formats, a_re_time_asks_a_redundant_pair_one_restart)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    RedundantOutputsKit m{true};
+    EXPECT_TRUE(m.kit.start(m.reactor, sm::TimePoint{std::chrono::seconds{1}}).has_value());
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_SAMPLING_RATE, rate_body(96000)).status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(m.kit.talker().media_clock_restart_requests(0), uint32_t{1});
+    EXPECT_EQ(m.kit.talker().media_clock_restart_requests(1), uint32_t{1});
+}
+
+// A pair whose primary is closed and secondary open: a re-time's restart, asked of the pair through its lower leg, is
+// asked through the open one, and the secondary's mr toggles once.
+TEST(avb_entity_kit_formats, a_pair_with_its_primary_closed_restarts_through_its_secondary)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    RedundantOutputsKit m{true};
+    EXPECT_TRUE(m.kit.start(m.reactor, sm::TimePoint{std::chrono::seconds{1}}).has_value());
+    auto& talker = m.kit.talker();
+    talker.close_tx();
+    auto const& secondary = m.kit.talker_specs()[1];
+    EXPECT_TRUE(talker.open_stream(secondary, m.kit.make_talker_srp_info(secondary).stream_id, ieee::Eui48{}).has_value());
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_SAMPLING_RATE, rate_body(96000)).status, atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_EQ(talker.media_clock_restart_requests(1), uint32_t{1});
+    auto* const slot = talker.slot_for(1);
+    EXPECT_TRUE(slot != nullptr && talker.next_mr(*slot));  // toggled
+    EXPECT_TRUE(slot != nullptr && talker.next_mr(*slot));  // and held: once
+}
+
 // A talker on interface 1 is declared by interface 1's MSRP. A classic one is declared once its
 // interface is Ready, so a Listener Ready registered there, with no ACMP connection to open the gate, makes
 // the stream streaming (Milan v1.2 Section 5.3.7.3): SET_MAX_TRANSIT_TIME is refused.
