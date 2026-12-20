@@ -27,6 +27,7 @@
 #include "statusbar/avb_entity/avb_entity_stream_info.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
+#include "statusbar/avb_entity/avb_entity_upkeep.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
 #include "statusbar/avtp/avtp_common_header.hpp"
 #include "statusbar/avtp/avtp_crf.hpp"
@@ -8978,6 +8979,24 @@ TEST(avb_entity_kit_two_interfaces, a_probe_declares_the_stream_on_its_interface
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
 }
 
+// EntityUpkeep::attach_interface() gives a further AVB interface its first Link Up and its own link watch, as
+// attach() does interface 0's: interface 1 is up and interface 0 is not, until its own Link Up.
+TEST(avb_entity_kit_two_interfaces, upkeep_attaches_a_further_interface_s_link)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    using std::chrono::seconds;
+    auto config = two_interface_config("classic");
+    config.further_interfaces.back().name = "lo";  // a link watch needs an interface that exists
+    KitUnderTest kit{std::move(config)};
+    EXPECT_TRUE(kit.start(TimePoint{seconds{1}}));
+    itc::StopToken stop{};
+    net::MessageReactor reactor{stop, net::monotonic_ns, 0};
+    EXPECT_FALSE(kit->link_up(1));
+    EntityUpkeep::attach_interface(reactor, *kit.operator->(), 1, TimePoint{seconds{2}});
+    EXPECT_TRUE(kit->link_up(1));
+    EXPECT_FALSE(kit->link_up(0));
+    EXPECT_TRUE(kit.stop(TimePoint{seconds{3}}));
+}
 // Each interface's MAAP acquirer probes on its own link and defends its own block (IEEE 1722-2025
 // Annex B on each network). A block defended releases its interface's ENTITY_AVAILABLE, opens the
 // gates of its streams, and hands that interface's MSRP its streams once the interface is Ready.
