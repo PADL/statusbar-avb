@@ -383,6 +383,37 @@ void print_cycle_refusals()
         cycle_refusals.end_cycle.load(std::memory_order_relaxed));
 }
 
+/// The test signal of one packet: a ramp across its samples, rising for
+/// stream 0 and falling for stream 1, so a capture tells the two apart.
+[[nodiscard]] constexpr auto test_ramp(bool const rising) noexcept -> std::array<float, samples_per_packet>
+{
+    constexpr int half_packet = samples_per_packet / 2;
+    std::array<float, samples_per_packet> audio{};
+    for (int j = 0; j < samples_per_packet; ++j) {
+        int const step = rising ? (j - half_packet) : (samples_per_packet - (j - half_packet));
+        audio[j] = static_cast<float>(step) * audio_ramp_scale;
+    }
+    return audio;
+}
+
+/// One TX op of a tick: the status frame when its turn comes, then one
+/// packet of each stream, all carrying @p timestamp_ns. Each is queued
+/// and not flushed; one the TX ring has no room for is not sent.
+template <net::EthernetPort Port>
+void send_tx_op(Port& port, Config& config, int64_t const wake_count, int64_t const timestamp_ns)
+{
+    static constexpr std::array<float, samples_per_packet> audio0 = test_ramp(true);
+    static constexpr std::array<float, samples_per_packet> audio1 = test_ramp(false);
+
+    if ((wake_count & (jdks_status_send_interval - 1)) == 0) {
+        (void)send_jdks_status(port, timestamp_ns);
+    }
+
+    // Send both AVTP streams (zero-copy, queues packets without flushing)
+    (void)send_avtp_stream(port, config.avb_tx0, timestamp_ns, audio0);
+    (void)send_avtp_stream(port, config.avb_tx1, timestamp_ns, audio1);
+}
+
 /// Common packet timer callback logic — performs full TX cycle per tick:
 /// begin_cycle → send packets → TAP drain → flush → end_cycle
 /// @tparam ClockT The clock type for the timer event
@@ -396,27 +427,10 @@ auto make_packet_timer_callback(realtime::TripwireMonitor& tripwire_monitor, Con
 
         port.begin_cycle();
 
+        int64_t const scheduled_ns = ClockT::to_ns(event.scheduled.time);
         int64_t timestamp_offset = presentation_time_offset_ns;
         for (int i = 0; i < config.tx_ops_per_tick; ++i, timestamp_offset += tx_op_timestamp_step_ns) {
-            int64_t const timestamp_ns = event.scheduled_time_ns() + timestamp_offset;
-
-            constexpr int half_packet = samples_per_packet / 2;
-            std::array<float, samples_per_packet> audio0;
-            for (int j = 0; j < samples_per_packet; ++j) {
-                audio0[j] = static_cast<float>(j - half_packet) * audio_ramp_scale;
-            }
-            std::array<float, samples_per_packet> audio1;
-            for (int j = 0; j < samples_per_packet; ++j) {
-                audio1[j] = static_cast<float>(samples_per_packet - (j - half_packet)) * audio_ramp_scale;
-            }
-
-            if ((event.wake_count & (jdks_status_send_interval - 1)) == 0) {
-                (void)send_jdks_status(port, timestamp_ns);
-            }
-
-            // Send both AVTP streams (zero-copy, queues packets without flushing)
-            (void)send_avtp_stream(port, config.avb_tx0, timestamp_ns, audio0);
-            (void)send_avtp_stream(port, config.avb_tx1, timestamp_ns, audio1);
+            send_tx_op(port, config, event.wake_count, scheduled_ns + timestamp_offset);
         }
 
         end_tx_cycle(port, tap);

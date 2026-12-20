@@ -238,7 +238,7 @@ void send_packet(C const& codec, TxContext const& ctx, std::atomic<uint32_t>& se
 }
 
 /// RT-mode TX: the gPTP-domain target time comes from the realtime timer's scheduled
-/// deadline (event.scheduled_time_ns) rather than being computed from monotonic_raw +
+/// deadline (the event's scheduled.time) rather than being computed from monotonic_raw +
 /// bridge slope -- slightly cheaper (no slope multiply) and aligned to the scheduled
 /// tick. now_mraw is sampled before the sendto (vs after, previously) so it can be
 /// shared with emit_packet; the ~µs difference only shifts the redundancy/history
@@ -955,8 +955,8 @@ class Session
     void send_if_due(TxContext const& tx_ctx, int64_t const tx_interval_ns) noexcept
     {
         // Use the bridge's live master-clock reading, not
-        // event.scheduled_time. realtime::Timer's scheduled_time
-        // is anchored to adapter.now_ns() at run_loop start and
+        // the event's scheduled.time. realtime::Timer's scheduled
+        // time is anchored to adapter.now_ns() at run_loop start and
         // increments by period_ns each tick, but that anchor
         // doesn't track mid-run clock steps (the gPTP slave's
         // clock_settime fallback for large initial offsets
