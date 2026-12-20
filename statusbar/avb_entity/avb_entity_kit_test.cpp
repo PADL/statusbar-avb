@@ -2661,7 +2661,7 @@ TEST(avb_entity_kit_formats, a_format_change_re_advertises_one_output)
 namespace {
 
 /// Two AAF outputs at 48 kHz, each listing INT_24 8 ch (its current format) and the 8-channel Base format.
-auto make_two_output_blob() -> std::vector<uint8_t>
+auto make_two_output_blob(bool const multirate = false) -> std::vector<uint8_t>
 {
     nanoavb::AemBlobWriter w;
     atdecc::aem::DescriptorEntity entity{};
@@ -2677,12 +2677,16 @@ auto make_two_output_blob() -> std::vector<uint8_t>
         stream.current_format.from_uint64(INT24_8CH_48K);
         (void)stream.push_stream_format(ieee::Eui64{}.from_uint64(INT24_8CH_48K));
         (void)stream.push_stream_format(ieee::Eui64{}.from_uint64(base_format(48000, 8)));
+        if (multirate) {
+            (void)stream.push_stream_format(ieee::Eui64{}.from_uint64(INT24_8CH_96K));
+        }
         w.add(0, DESCRIPTOR_STREAM_OUTPUT, index, wire(stream));
     }
     atdecc::aem::DescriptorAudioUnit unit{};
     unit.current_sampling_rate = uint32_t{48000};
-    unit.sampling_rates_count = uint16_t{1};
+    unit.sampling_rates_count = static_cast<uint16_t>(multirate ? 2 : 1);
     unit.sampling_rates[0] = uint32_t{48000};
+    unit.sampling_rates[1] = static_cast<uint32_t>(multirate ? 96000 : 0);
     w.add(0, atdecc::aem::DESCRIPTOR_AUDIO_UNIT, 0, wire(unit));
     return w.write();
 }
@@ -2794,6 +2798,119 @@ TEST(avb_entity_kit_formats, a_format_change_on_a_down_interface_is_declared_whe
     m.bring_up(1, sm::TimePoint{seconds{4}});
     EXPECT_TRUE(m.declared_frame_size(0, 1) != 0);
     EXPECT_TRUE(m.declared_frame_size(0, 1) != before);  // INT32 samples: the format in force
+}
+
+namespace {
+
+/// A kit over the two-output model (at 48 and 96 kHz when `multirate`) with its outputs a redundant pair, output 1 on
+/// AVB interface 1, the entity's format hook recording each stream it is told of and refusing what `refuse` names.
+struct RedundantOutputsKit : MilanKit
+{
+    explicit RedundantOutputsKit(bool const multirate = false)
+        : MilanKit{true, 0x1E, true, make_two_output_blob(multirate), std::nullopt, net::monotonic_ns, false, &on_pair}
+    {
+        kit.set_on_stream_format_changed([this](uint16_t, uint16_t const index, StreamFormatFields const& fields) {
+            told.push_back(index);
+            return refuse && refuse(index, fields) ? atdecc::AEM_STATUS_BAD_ARGUMENTS : atdecc::AEM_STATUS_SUCCESS;
+        });
+        kit.set_on_unit_rate_changed(
+            [](uint32_t, std::span<AvbEntityKit::RetimedFormat const>) { return atdecc::AEM_STATUS_SUCCESS; });
+    }
+
+    static void on_pair(StreamSpecs& talkers, AvbEntityAudioIOConfig& config)
+    {
+        talkers[1].avb_interface_index = 1;
+        talkers[0].redundant_peer = talkers[1].index;
+        talkers[1].redundant_peer = talkers[0].index;
+        config.interface_mac = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x30};
+        config.further_interfaces.push_back({.name = "kit-milan-test1", .mac = ieee::Eui48{0x02, 0x00, 0x00, 0x00, 0x00, 0x31}});
+    }
+    /// SET_STREAM_FORMAT of STREAM_OUTPUT @p idx to @p format: the status.
+    auto set_output_format(uint16_t const idx, uint64_t const format) -> uint8_t
+    {
+        return aem_command(atdecc::AEM_COMMAND_SET_STREAM_FORMAT, format_body(DESCRIPTOR_STREAM_OUTPUT, idx, format)).status;
+    }
+    /// GET_STREAM_FORMAT of STREAM_OUTPUT @p idx: the format its descriptor reports.
+    auto output_format(uint16_t const idx) -> uint64_t
+    {
+        std::array<uint8_t, 4> const body{0x00, 0x06, 0x00, static_cast<uint8_t>(idx)};
+        auto const reply = aem_command(atdecc::AEM_COMMAND_GET_STREAM_FORMAT, body);
+        ieee::octlet_t word{};
+        span_load(word, std::span<uint8_t const>{reply.body}.subspan(offsetof(atdecc::aem::AemStreamFormatPayload, stream_format)));
+        return word.get();
+    }
+    /// Whether output @p idx runs @p format: its spec, its TX slot's serializer and its descriptor.
+    auto output_runs(uint16_t const idx, uint64_t const format, avtp::AafFormat const samples) -> bool
+    {
+        auto const* const slot = kit.talker().slot_for(idx);
+        return kit.talker_specs()[idx].format_word == format && slot != nullptr && slot->aaf && slot->aaf->format == samples &&
+            output_format(idx) == format;
+    }
+
+    std::vector<uint16_t> told;
+    std::function<bool(uint16_t, StreamFormatFields const&)> refuse;
+};
+
+}  // namespace
+
+// Milan v1.3 Section 8.3.2.3.1: with the kit's engines as the data plane, SET_STREAM_FORMAT on one of a redundant pair
+// re-shapes both streams, the entity told of each, and both descriptors report the format; refused for the peer,
+// neither stream changes.
+TEST(avb_entity_kit_formats, a_redundant_pair_changes_format_together)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    RedundantOutputsKit m;
+    EXPECT_TRUE(m.kit.start(m.reactor, sm::TimePoint{std::chrono::seconds{1}}).has_value());
+    EXPECT_TRUE(m.output_runs(0, INT24_8CH_48K, avtp::AafFormat::int_24bit));
+    EXPECT_TRUE(m.output_runs(1, INT24_8CH_48K, avtp::AafFormat::int_24bit));
+
+    m.refuse = [](uint16_t const index, StreamFormatFields const&) { return index == 1; };
+    EXPECT_EQ(m.set_output_format(0, base_format(48000, 8)), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_TRUE(m.output_runs(0, INT24_8CH_48K, avtp::AafFormat::int_24bit));
+    EXPECT_TRUE(m.output_runs(1, INT24_8CH_48K, avtp::AafFormat::int_24bit));
+
+    m.refuse = nullptr;
+    m.told.clear();
+    EXPECT_EQ(m.set_output_format(1, base_format(48000, 8)), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(m.told == std::vector<uint16_t>({1, 0}));
+    EXPECT_TRUE(m.output_runs(0, base_format(48000, 8), avtp::AafFormat::int_32bit));
+    EXPECT_TRUE(m.output_runs(1, base_format(48000, 8), avtp::AafFormat::int_32bit));
+}
+
+// The peer refuses a format and the commanded stream refuses being put back: that stream says what it runs (its
+// descriptor at the format it is left at), and a SET_STREAM_FORMAT of its peer to that format joins the pair again.
+TEST(avb_entity_kit_formats, a_pair_left_split_says_what_it_runs_and_joins_again)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    RedundantOutputsKit m;
+    EXPECT_TRUE(m.kit.start(m.reactor, sm::TimePoint{std::chrono::seconds{1}}).has_value());
+    m.refuse = [](uint16_t const index, StreamFormatFields const& fields) {
+        return index == 1 || fields.aaf_format == avtp::AafFormat::int_24bit;
+    };
+    EXPECT_EQ(m.set_output_format(0, base_format(48000, 8)), atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_TRUE(m.output_runs(0, base_format(48000, 8), avtp::AafFormat::int_32bit));
+    EXPECT_TRUE(m.output_runs(1, INT24_8CH_48K, avtp::AafFormat::int_24bit));
+
+    // The SET naming output 0's format in force is answered as it is (IEEE 1722.1-2021 Clause 7.4.9.1); the other leg's
+    // joins the pair.
+    m.refuse = nullptr;
+    EXPECT_EQ(m.set_output_format(1, base_format(48000, 8)), atdecc::AEM_STATUS_SUCCESS);
+    EXPECT_TRUE(m.output_runs(0, base_format(48000, 8), avtp::AafFormat::int_32bit));
+    EXPECT_TRUE(m.output_runs(1, base_format(48000, 8), avtp::AafFormat::int_32bit));
+}
+
+// A re-time the secondary refuses is undone stream by stream, as it was made, not through the pair: the primary goes
+// back to the unit's rate though its peer refuses every format.
+TEST(avb_entity_kit_formats, a_re_time_the_secondary_refuses_puts_the_primary_back)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    RedundantOutputsKit m{true};
+    EXPECT_TRUE(m.kit.start(m.reactor, sm::TimePoint{std::chrono::seconds{1}}).has_value());
+    m.refuse = [](uint16_t const index, StreamFormatFields const&) { return index == 1; };
+    EXPECT_EQ(m.aem_command(atdecc::AEM_COMMAND_SET_SAMPLING_RATE, rate_body(96000)).status, atdecc::AEM_STATUS_BAD_ARGUMENTS);
+    EXPECT_EQ(m.kit.sample_rate(), 48000U);
+    EXPECT_TRUE(m.output_runs(0, INT24_8CH_48K, avtp::AafFormat::int_24bit));
+    EXPECT_TRUE(m.output_runs(1, INT24_8CH_48K, avtp::AafFormat::int_24bit));
 }
 
 // A talker on interface 1 is declared by interface 1's MSRP. A classic one is declared once its

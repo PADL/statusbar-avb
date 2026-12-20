@@ -1520,15 +1520,112 @@ auto AvbEntityKit::change_stream_format(uint16_t const type, uint16_t const inde
     if (!engines_follow_format(type)) {
         return on_stream_format_changed(type, index, format);
     }
-    auto& specs = type == DESCRIPTOR_STREAM_OUTPUT ? talker_specs_ : listener_specs_;
-    auto* const spec = std::ranges::find(specs, index, &StreamSpec::index);
-    if (spec == specs.end()) {
+    auto* const spec = kit_stream_spec(type, index);
+    if (spec == nullptr) {
         return atdecc::AEM_STATUS_NOT_SUPPORTED;  // a stream the kit does not run
     }
-    if (spec->format_word == format) {
-        return atdecc::AEM_STATUS_SUCCESS;
+    // A re-time names each stream of the unit itself, both of a pair among them.
+    auto* const peer = retiming_ || !spec->redundant_peer ? nullptr : kit_stream_spec(type, *spec->redundant_peer);
+    if (spec->format_word == format) {  // a pair left split by a refused put-back (restore_commanded_format) joins again
+        return peer != nullptr && peer->format_word != format ? reformat_peer(type, *peer, format) : atdecc::AEM_STATUS_SUCCESS;
     }
-    return reformat_stream(type, *spec, with_format(*spec, format));
+    return peer != nullptr ? reformat_pair(type, *spec, *peer, format) : reformat_stream(type, *spec, with_format(*spec, format));
+}
+
+auto AvbEntityKit::kit_stream_spec(uint16_t const type, uint16_t const index) noexcept -> StreamSpec*
+{
+    auto& specs = type == DESCRIPTOR_STREAM_OUTPUT ? talker_specs_ : listener_specs_;
+    auto* const spec = std::ranges::find(specs, index, &StreamSpec::index);
+    return spec != specs.end() ? &*spec : nullptr;
+}
+
+auto AvbEntityKit::reformat_pair(uint16_t const type, StreamSpec& spec, StreamSpec& peer, uint64_t const format) -> uint8_t
+{
+    // Milan v1.3 Section 8.3.2.3.1: both streams of a redundant pair change to the format, or neither does.
+    if (auto const status = pair_format_refusal(type, spec, peer, format); status != atdecc::AEM_STATUS_SUCCESS) {
+        return status;
+    }
+    auto const before = std::pair{spec.format_word, peer.format_word};
+    if (auto const status = install_pair_format(type, spec, peer, format); status != atdecc::AEM_STATUS_SUCCESS) {
+        return status;
+    }
+    announce_pair_format(type, before, spec, peer);
+    return atdecc::AEM_STATUS_SUCCESS;
+}
+
+void AvbEntityKit::announce_pair_format(
+    uint16_t const type, std::pair<uint64_t, uint64_t> const before, StreamSpec const& spec, StreamSpec const& peer)
+{
+    announce_stream_format(type, before.first, spec);
+    announce_stream_format(type, before.second, peer);
+    follow_peer_descriptor(type, peer.index, peer.format_word);
+}
+
+auto AvbEntityKit::reformat_peer(uint16_t const type, StreamSpec& peer, uint64_t const format) -> uint8_t
+{
+    auto const status = reformat_stream(type, peer, with_format(peer, format));
+    if (status == atdecc::AEM_STATUS_SUCCESS) {
+        follow_peer_descriptor(type, peer.index, format);
+    }
+    return status;
+}
+
+void AvbEntityKit::follow_peer_descriptor(uint16_t const type, uint16_t const index, uint64_t const format)
+{
+    // An output's descriptor follows its announcement (announce_stream_format); an input's is set here. The handler
+    // records only the commanded stream's, so this one's change is notified after the response (Milan v1.3 8.3.2.3.1).
+    if (type == DESCRIPTOR_STREAM_INPUT) {
+        (void)storage_handler_.set_runtime_stream_format(
+            {.configuration_index = 0, .descriptor_type = type, .descriptor_index = index}, ieee::Eui64{}.from_uint64(format));
+    }
+    (void)format_notifications_.try_push_back({type, index});
+    notify_after_response();
+}
+
+auto AvbEntityKit::pair_format_refusal(
+    uint16_t const type, StreamSpec const& spec, StreamSpec const& peer, uint64_t const format) const -> uint8_t
+{
+    nanoavb::DescriptorRef const peer_ref{.configuration_index = 0, .descriptor_type = type, .descriptor_index = peer.index};
+    if (!storage_handler_.stream_format_listed(peer_ref, ieee::Eui64{}.from_uint64(format))) {
+        return atdecc::AEM_STATUS_NOT_SUPPORTED;
+    }
+    bool const output = type == DESCRIPTOR_STREAM_OUTPUT;
+    if (auto const status = stream_format_refusal(output, spec, with_format(spec, format)); status != atdecc::AEM_STATUS_SUCCESS) {
+        return status;
+    }
+    return stream_format_refusal(output, peer, with_format(peer, format));
+}
+
+auto AvbEntityKit::install_pair_format(uint16_t const type, StreamSpec& spec, StreamSpec& peer, uint64_t const format) -> uint8_t
+{
+    bool const output = type == DESCRIPTOR_STREAM_OUTPUT;
+    auto const original = spec;
+    if (auto const status = install_stream_format(type, output, spec, with_format(spec, format));
+        status != atdecc::AEM_STATUS_SUCCESS) {
+        return status;
+    }
+    auto const status = install_stream_format(type, output, peer, with_format(peer, format));
+    if (status != atdecc::AEM_STATUS_SUCCESS) {
+        restore_commanded_format(type, spec, original);  // the first put back: neither changes
+    }
+    return status;
+}
+
+void AvbEntityKit::restore_commanded_format(uint16_t const type, StreamSpec& spec, StreamSpec const& original)
+{
+    bool const output = type == DESCRIPTOR_STREAM_OUTPUT;
+    if (install_stream_format(type, output, spec, original) == atdecc::AEM_STATUS_SUCCESS) {
+        return;
+    }
+    host_.ctl_log().error(
+        "aem: {} stream {}: left at format {:016x}, its redundant peer refused it and {:016x} could not be put back",
+        output ? logging::lit("talker") : logging::lit("listener"),
+        spec.index,
+        spec.format_word,
+        original.format_word);
+    // Its descriptor says what it runs: the handler records nothing for a refused command.
+    announce_stream_format(type, original.format_word, spec);
+    follow_peer_descriptor(type, spec.index, spec.format_word);
 }
 
 auto AvbEntityKit::reformat_stream(uint16_t const type, StreamSpec& spec, StreamSpec const& updated) -> uint8_t
@@ -2180,9 +2277,9 @@ auto AvbEntityKit::retime_all(uint32_t const before, RetimedFormats const& retim
     for (size_t k = 0; k < retimed.size(); ++k) {
         if (auto const status = set_stream_word(retimed[k].type, retimed[k].index, retimed[k].to);
             status != atdecc::AEM_STATUS_SUCCESS) {
-            retiming_ = false;
             sample_rate_ = before;  // before the undo: the streams go back to the unit's rate
             undo_retimed(before, retimed, k);
+            retiming_ = false;  // after it: each stream goes back alone, as it was re-timed, not through its pair
             return status;
         }
     }
