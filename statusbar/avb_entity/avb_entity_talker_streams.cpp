@@ -653,9 +653,27 @@ auto TalkerStreams::transmit_aaf_raw(
     if (!entry.owns_lock() || !slot.aaf || port_ == nullptr || stream_stopped(slot.spec.index)) {
         return false;  // being re-shaped (reformat_stream), or not sending
     }
+    return send_aaf_raw(
+        slot,
+        *slot.aaf,
+        {.first_index = first_index, .pts_ns = pts_ns, .frames = frames, .launch_time_ns = launch_time_ns},
+        render);
+}
+
+auto TalkerStreams::send_aaf_raw(
+    TalkerStreamSlot& slot, avtp::AafStreamOutputContext& ctx, RawAudioPdu const& pdu, StreamRawRenderFn const& render) -> bool
+{
     // Not zeroed: serialize_aaf_raw writes every byte it sends.
-    return send_serialized(slot, *slot.aaf, MAX_AUDIO_PAYLOAD, launch_time_ns, [&](std::span<uint8_t> const frame) {
-        return serialize_aaf_raw(*slot.aaf, frame, frames, first_index, pts_ns, render, wake_timestamp_uncertain(slot.spec.avb_interface_index), next_mr(slot));
+    return send_serialized(slot, ctx, MAX_AUDIO_PAYLOAD, pdu.launch_time_ns, [&](std::span<uint8_t> const frame) {
+        return serialize_aaf_raw(
+            ctx,
+            frame,
+            pdu.frames,
+            pdu.first_index,
+            pdu.pts_ns,
+            render,
+            wake_timestamp_uncertain(slot.spec.avb_interface_index),
+            next_mr(slot));
     });
 }
 
@@ -701,11 +719,41 @@ auto TalkerStreams::transmit_am824_raw(
     if (!entry.owns_lock() || !slot.am824 || port_ == nullptr || stream_stopped(slot.spec.index)) {
         return false;  // being re-shaped (reformat_stream), or not sending
     }
+    return send_am824_raw(
+        slot,
+        *slot.am824,
+        {.first_index = first_index, .pts_ns = pts_ns, .frames = frames, .launch_time_ns = launch_time_ns},
+        render);
+}
+
+auto TalkerStreams::send_am824_raw(
+    TalkerStreamSlot& slot, avtp::Am824StreamOutputContext& ctx, RawAudioPdu const& pdu, StreamRawRenderFn const& render) -> bool
+{
     // Not zeroed: serialize_am824_raw writes every byte it sends.
-    return send_serialized(slot, *slot.am824, MAX_AUDIO_PAYLOAD, launch_time_ns, [&](std::span<uint8_t> const frame) {
+    return send_serialized(slot, ctx, MAX_AUDIO_PAYLOAD, pdu.launch_time_ns, [&](std::span<uint8_t> const frame) {
         return serialize_am824_raw(
-            *slot.am824, frame, frames, first_index, pts_ns, render, wake_timestamp_uncertain(slot.spec.avb_interface_index), next_mr(slot));
+            ctx,
+            frame,
+            pdu.frames,
+            pdu.first_index,
+            pdu.pts_ns,
+            render,
+            wake_timestamp_uncertain(slot.spec.avb_interface_index),
+            next_mr(slot));
     });
+}
+
+auto TalkerStreams::transmit_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const& pdu, StreamRawRenderFn const& render) -> bool
+{
+    std::unique_lock const entry{guards_[slot.spec.index], std::try_to_lock};
+    if (!entry.owns_lock() || port_ == nullptr || stream_stopped(slot.spec.index)) {
+        return false;  // being re-shaped (reformat_stream), or not sending
+    }
+    // The kind read under the guard: SET_STREAM_FORMAT may switch the stream between AAF and AM824.
+    if (slot.am824) {
+        return send_am824_raw(slot, *slot.am824, pdu, render);
+    }
+    return slot.aaf && send_aaf_raw(slot, *slot.aaf, pdu, render);
 }
 
 auto TalkerStreams::send_stream_frame(TalkerStreamSlot& slot, std::span<uint8_t const> const frame, uint64_t const launch_time_ns)
