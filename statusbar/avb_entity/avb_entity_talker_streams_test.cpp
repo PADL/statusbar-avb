@@ -2158,6 +2158,28 @@ TEST(talker_port, a_pair_counts_its_restarts_once)
     EXPECT_EQ(apart.talker.media_clock_restart_requests(0), uint32_t{0});
 }
 
+// A raw audio AVTPDU goes out as the stream's format is: AAF on an AAF stream, AM824 (IEC 61883) on an AM824 one; a
+// CRF stream sends none.
+TEST(talker_port, a_raw_audio_pdu_is_sent_as_the_stream_s_kind)
+{
+    TwoStreams two{{AAF_INT32_8CH_96K, AM824_8CH_48K}};
+    auto const slots = two.slots();
+    if (!slots) {
+        return;
+    }
+    auto const [aaf, am824] = *slots;
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    EXPECT_TRUE(two.talker.transmit_audio_raw(*aaf, {.first_index = 0, .pts_ns = 125'000, .frames = 12}, render));
+    EXPECT_TRUE(two.talker.transmit_audio_raw(*am824, {.first_index = 0, .pts_ns = 125'000, .frames = 6}, render));
+    EXPECT_EQ(two.next_pdu().front(), avtp::AvtpSubtype::aaf);
+    EXPECT_EQ(two.next_pdu().front(), avtp::AvtpSubtype::iec_61883_iidc);
+
+    TwoStreams crf{{CRF_48K, CRF_48K}};
+    auto const crf_slots = crf.slots();
+    EXPECT_TRUE(crf_slots && !crf.talker.transmit_audio_raw(*crf_slots->first, {.first_index = 0, .frames = 6}, render));
+    EXPECT_FALSE(crf.wire.pop_tx().has_value());
+}
+
 // Milan v1.3 Annex D: a redundant pair is one stream sent twice. A restart asked of one stream alone is owed by both,
 // so a copy of the other's numbering does not erase it: both toggle mr at one AVTPDU, once.
 TEST(talker_port, a_restart_asked_of_either_of_a_pair_toggles_both_once)
