@@ -77,6 +77,19 @@ auto pdus_carrying(TalkerTxCounters const& c, bool const mr, TalkerStreams::Offl
     return c.have_mr && c.last_mr == mr ? sent.pdus : 1U;
 }
 
+/// The counter a stream's media clock restarts are counted on: a redundant pair's lower index, so a restart asked of
+/// either leg is one restart of both (Milan v1.3 Annex D); else its own.
+auto restart_counter_for_spec(StreamSpec const& spec) noexcept -> uint16_t
+{
+    return spec.redundant_peer ? std::min(spec.index, *spec.redundant_peer) : spec.index;
+}
+
+/// Whether @p a and @p b are each other's redundant peers (StreamSpec::redundant_peer).
+auto redundant_pair(TalkerStreamSlot const& a, TalkerStreamSlot const& b) noexcept -> bool
+{
+    return a.spec.redundant_peer == b.spec.index && b.spec.redundant_peer == a.spec.index;
+}
+
 /// @p slot's serializer's next sequence_num.
 auto next_sequence_for(TalkerStreamSlot const& slot) noexcept -> uint8_t
 {
@@ -176,20 +189,32 @@ auto open_kind(TalkerStreamSlot& slot, StreamSpec const& spec, tsn::StreamId con
 /// carries (a format needing more is refused by its serializer).
 constexpr size_t MAX_AUDIO_PAYLOAD = net::MAX_ETHERNET_PAYLOAD;
 
+/// @p slot's running sample count: an AAF stream's samples, an AM824 stream's DBC; 0 for a CRF stream.
+auto running_samples_for_slot(TalkerStreamSlot const& slot) noexcept -> uint32_t
+{
+    if (slot.aaf) {
+        return slot.aaf->running_sample_count;
+    }
+    return slot.am824 ? slot.am824->running_dbc : 0U;
+}
+
+/// @p slot's audio serializer to count on from @p samples (an AM824 stream's DBC).
+void set_running_samples(TalkerStreamSlot& slot, uint32_t const samples) noexcept
+{
+    if (slot.aaf) {
+        slot.aaf->running_sample_count = samples;
+    }
+    if (slot.am824) {
+        slot.am824->running_dbc = samples;
+    }
+}
+
 /// The stream's sequence number and sample count (the AM824 DBC) from @p from into
-/// @p to's serializer, so that a re-shaped stream goes on.
+/// @p to's serializer, whatever kind each is, so that a re-shaped stream goes on.
 void carry_over(TalkerStreamSlot const& from, TalkerStreamSlot& to) noexcept
 {
-    uint8_t const sequence = from.aaf ? from.aaf->sequence_num : from.am824 ? from.am824->sequence_num : 0;
-    uint32_t const samples = from.aaf ? from.aaf->running_sample_count : from.am824 ? from.am824->running_dbc : 0;
-    if (to.aaf) {
-        to.aaf->sequence_num = sequence;
-        to.aaf->running_sample_count = samples;
-    }
-    if (to.am824) {
-        to.am824->sequence_num = sequence;
-        to.am824->running_dbc = samples;
-    }
+    set_sequence(to, next_sequence_for(from));
+    set_running_samples(to, running_samples_for_slot(from));
 }
 
 /// The tu and mr bits a sent AVTPDU's stream header carries.
@@ -262,7 +287,8 @@ auto TalkerStreams::reshape(TalkerStreamSlot& slot, StreamSpec const& spec) -> S
 void TalkerStreams::keep_opened(TalkerStreamSlot slot)
 {
     uint16_t const index = slot.spec.index;
-    slot.mr_requests_seen = mr_requests(index);  // a request made of an earlier run is not this one's
+    restart_counters_.at(index).store(restart_counter_for_spec(slot.spec), std::memory_order_relaxed);
+    slot.mr_requests_seen = mr_requests_for_slot(slot);  // a request made of an earlier run is not this one's
     slots_.push_back(std::move(slot));
     mark_open(index, true);  // last: a restart asked from here on is this run's
 }
@@ -841,13 +867,15 @@ auto TalkerStreams::toggle_media_clock_restart(uint16_t const stream_index) noex
     if (stream_index >= mr_requests_.size() || !stream_open_[stream_index].load(std::memory_order_acquire)) {
         return failure(std::errc::invalid_argument);
     }
-    (void)mr_requests_[stream_index].fetch_add(1, std::memory_order_relaxed);  // several writers: a real add
+    uint16_t const counter = restart_counters_[stream_index].load(std::memory_order_relaxed);  // set before the open flag
+    (void)mr_requests_.at(counter).fetch_add(1, std::memory_order_relaxed);                    // several writers: a real add
     return success();
 }
 
 auto TalkerStreams::media_clock_restart_requests(uint16_t const stream_index) const noexcept -> uint32_t
 {
-    return mr_requests(stream_index);
+    return stream_index < restart_counters_.size() ? mr_requests(restart_counters_[stream_index].load(std::memory_order_relaxed))
+                                                   : 0U;
 }
 
 auto TalkerStreams::set_signal_presence(uint16_t const stream_index, uint64_t const channels) noexcept -> Status
@@ -872,22 +900,53 @@ auto TalkerStreams::mr_requests(uint16_t const stream_index) const noexcept -> u
     return stream_index < mr_requests_.size() ? mr_requests_[stream_index].load(std::memory_order_relaxed) : 0U;
 }
 
-auto TalkerStreams::restart_owed(TalkerStreamSlot const& slot) const noexcept -> bool
+auto TalkerStreams::mr_requests_for_slot(TalkerStreamSlot const& slot) const noexcept -> uint32_t
 {
-    uint64_t const steps = media_clock_.step_count();
-    return mr_requests(slot.spec.index) != slot.mr_requests_seen || steps != slot.media_clock_steps.value_or(steps);
+    return mr_requests(restart_counter_for_spec(slot.spec));
+}
+
+auto TalkerStreams::restarts_now(TalkerStreamSlot const& slot) const noexcept -> std::pair<uint32_t, uint64_t>
+{
+    return {mr_requests_for_slot(slot), media_clock_.step_count()};
 }
 
 auto TalkerStreams::next_mr(TalkerStreamSlot& slot) noexcept -> bool
 {
-    slot.media_clock_steps = slot.media_clock_steps.value_or(media_clock_.step_count());  // the first AVTPDU's
-    if (slot.mr_hold == 0 && restart_owed(slot)) {
+    auto const [requests, steps] = std::exchange(slot.restarts_pinned, std::nullopt).value_or(restarts_now(slot));
+    slot.media_clock_steps = slot.media_clock_steps.value_or(steps);  // the first AVTPDU's
+    bool const owed = requests != slot.mr_requests_seen || steps != *slot.media_clock_steps;
+    if (slot.mr_hold == 0 && owed) {
         slot.mr = !slot.mr;
         slot.mr_hold = MR_HOLD_PDUS;
-        slot.mr_requests_seen = mr_requests(slot.spec.index);  // every restart so far: one toggle
-        slot.media_clock_steps = media_clock_.step_count();
+        slot.mr_requests_seen = requests;  // every restart so far: one toggle
+        slot.media_clock_steps = steps;
     }
     return slot.mr;
+}
+
+auto TalkerStreams::copy_numbering(TalkerStreamSlot& from, TalkerStreamSlot& to) noexcept -> bool
+{
+    if (!redundant_pair(from, to) || from.spec.index >= guards_.size() || to.spec.index >= guards_.size()) {
+        return false;
+    }
+    std::unique_lock const from_entry{guards_[from.spec.index], std::try_to_lock};
+    std::unique_lock const to_entry{guards_[to.spec.index], std::try_to_lock};
+    if (!from_entry.owns_lock() || !to_entry.owns_lock()) {
+        return false;  // being re-shaped (reformat_stream)
+    }
+    copy_slot_numbering(from, to);
+    return true;
+}
+
+void TalkerStreams::copy_slot_numbering(TalkerStreamSlot& from, TalkerStreamSlot& to) const noexcept
+{  // NOLINT(statusbar-block-statements): a many-field copy of the numbering, then the restarts both follow
+    carry_over(from, to);
+    to.mr_requests_seen = from.mr_requests_seen;  // a pair's restarts are one count (restart_counter_for_spec)
+    to.mr = from.mr;
+    to.mr_hold = from.mr_hold;
+    to.media_clock_steps = from.media_clock_steps;
+    from.restarts_pinned = restarts_now(from);
+    to.restarts_pinned = from.restarts_pinned;
 }
 
 void TalkerStreams::count_sent(TalkerStreamSlot& slot, bool const tu, bool const mr) noexcept

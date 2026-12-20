@@ -100,11 +100,16 @@ struct TalkerStreamSlot
     bool mr{false};
     /// AVTPDUs still to send before mr may toggle again (TalkerStreams::MR_HOLD_PDUS). Media thread.
     uint8_t mr_hold{0};
-    /// The media clock restart requests mr has followed (toggle_media_clock_restart). Media thread.
+    /// The media clock restart requests mr has followed (toggle_media_clock_restart), counted once for a
+    /// redundant pair (TalkerStreams::mr_requests_for_slot). Media thread.
     uint32_t mr_requests_seen{0};
     /// The media clock's re-anchors mr has followed (MediaClockGenerator::step_count), from the
     /// first AVTPDU on. Media thread.
     std::optional<uint64_t> media_clock_steps{};
+    /// The restart requests and media clock re-anchors this stream's next AVTPDU follows, pinned by
+    /// TalkerStreams::copy_numbering so a redundant pair's legs decide mr alike; none: read as it is made.
+    /// Media thread.
+    std::optional<std::pair<uint32_t, uint64_t>> restarts_pinned{};
 };
 
 /// What one STREAM_OUTPUT has sent, for GET_COUNTERS: its AVTPDUs, those with
@@ -175,6 +180,9 @@ struct TalkerStreams
             vlan_ids_.at(i).store(config_.vlan_id, std::memory_order_relaxed);
             stream_pcps_.at(i).store(config_.stream_pcp, std::memory_order_relaxed);
         }
+        for (size_t i = 0; i < restart_counters_.size(); ++i) {
+            restart_counters_.at(i).store(static_cast<uint16_t>(i), std::memory_order_relaxed);
+        }
     }
 
     /// What the talker holds (MemoryMap).
@@ -219,7 +227,9 @@ struct TalkerStreams
 
     /// A media clock restart on open STREAM_OUTPUT @p stream_index: mr toggles on its next AVTPDU,
     /// or the first after MR_HOLD_PDUS since the last toggle, and keeps its new state; requests
-    /// before then toggle it once. invalid_argument for a stream not open.
+    /// before then toggle it once. A redundant pair's legs count their requests on one counter, so a
+    /// restart asked of either toggles both, once (Milan v1.3 Annex D). invalid_argument for a stream
+    /// not open.
     ///
     /// Any thread, and several at once, a real-time one too: one atomic load and one atomic add,
     /// no lock, no clock, no system call. So a data plane that re-steps a media clock on its own
@@ -231,9 +241,17 @@ struct TalkerStreams
     /// over all its runs; 0 past MAX_ENTITY_STREAMS. Any thread.
     [[nodiscard]] auto media_clock_restart_requests(uint16_t stream_index) const noexcept -> uint32_t;
     /// The mr bit @p slot's next AVTPDU carries, toggled when a restart is owed (a request, or the
-    /// media clock re-anchored on a stepped gPTP timeline) and the hold is over. Media thread; call
-    /// once per AVTPDU sent (count_sent runs the hold down).
+    /// media clock re-anchored on a stepped gPTP timeline) and the hold is over, as pinned by
+    /// copy_numbering where it was. Media thread; call once per AVTPDU sent (count_sent runs the
+    /// hold down).
     [[nodiscard]] auto next_mr(TalkerStreamSlot& slot) noexcept -> bool;
+    /// @p to, the redundant peer of @p from (StreamSpec::redundant_peer, Milan v1.3 Annex D), numbered as @p from
+    /// is: its next AVTPDU carries the sequence_num, sample count (an AM824 stream's DBC) and mr that @p from's
+    /// would, whatever kind each is, with the same hold, restarts owed and media clock re-anchors followed. The
+    /// restarts both next AVTPDUs follow are pinned now, so a request landing between the two sends toggles
+    /// neither, and both at the next. False, changing nothing, for streams that are not each other's peers (their
+    /// restart counts are not one) or either being re-shaped (reformat_stream). Media thread.
+    [[nodiscard]] auto copy_numbering(TalkerStreamSlot& from, TalkerStreamSlot& to) noexcept -> bool;
 
     //
     // AVTP tu - IEEE 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2
@@ -828,6 +846,9 @@ struct TalkerStreams
     static constexpr uint64_t SIGNAL_PRESENCE_REPORTED = uint64_t{1} << 63U;
     /// Per-stream media clock restart requests, counted by whichever thread asks (toggle_media_clock_restart).
     std::array<std::atomic<uint32_t>, MAX_ENTITY_STREAMS> mr_requests_{};
+    /// The counter in mr_requests_ each STREAM_OUTPUT's restarts are counted on: its own, or a redundant pair's
+    /// lower index (restart_counter_for_spec), set before the stream is marked open.
+    std::array<std::atomic<uint16_t>, MAX_ENTITY_STREAMS> restart_counters_{};
     /// Whether STREAM_OUTPUT index is open: what toggle_media_clock_restart() may read on any
     /// thread, where slots_ is the opening thread's. Set by open_stream(), cleared by close_tx().
     std::array<std::atomic<bool>, MAX_ENTITY_STREAMS> stream_open_{};
@@ -838,8 +859,12 @@ struct TalkerStreams
     void keep_opened(TalkerStreamSlot slot);
     /// The requests counted for STREAM_OUTPUT @p stream_index, 0 past MAX_ENTITY_STREAMS.
     [[nodiscard]] auto mr_requests(uint16_t stream_index) const noexcept -> uint32_t;
-    /// Whether @p slot owes a toggle of mr: a request or a re-anchor it has not followed. Media thread.
-    [[nodiscard]] auto restart_owed(TalkerStreamSlot const& slot) const noexcept -> bool;
+    /// The restart requests @p slot's mr follows: its pair's one count, or its own stream's. The slot's thread.
+    [[nodiscard]] auto mr_requests_for_slot(TalkerStreamSlot const& slot) const noexcept -> uint32_t;
+    /// The restart requests and media clock re-anchors @p slot's mr would follow now.
+    [[nodiscard]] auto restarts_now(TalkerStreamSlot const& slot) const noexcept -> std::pair<uint32_t, uint64_t>;
+    /// copy_numbering()'s copy, both guards held.
+    void copy_slot_numbering(TalkerStreamSlot& from, TalkerStreamSlot& to) const noexcept;
     /// drop_late(): whether the frames made now are dropped, and how many were. The media thread sets it.
     bool dropping_late_{false};
     std::atomic<uint64_t> late_drops_{0};
