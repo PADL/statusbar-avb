@@ -482,7 +482,19 @@ class PtpTimeBridge : public PtpTimeBridgeBase
         realtime::MonotonicClock::time_point mono_deadline{};
         double mono_per_raw_slope{1.0};
         TimeMapping before{};
+        /// The longest the wake spins before its deadline. prepare_sleep()
+        /// gives the sampling parameters' wake_refine_spin_ns; a caller's
+        /// longest_spin (sleep_until_ptp()) may shorten it.
+        realtime::Nanoseconds spin_window{};
     };
+
+    /// Told form of a wake's spin window: @p configured, no longer than
+    /// @p longest_spin and never negative.
+    [[nodiscard]] static constexpr auto spin_window_within(
+        realtime::Nanoseconds const configured, realtime::Nanoseconds const longest_spin) noexcept -> realtime::Nanoseconds
+    {
+        return std::max(std::min(configured, longest_spin), realtime::Nanoseconds{0});
+    }
 
     /// Prepare for sleep: validate state and convert the PTP deadline into the
     /// RAW and (coarse) MONOTONIC domains.
@@ -492,15 +504,15 @@ class PtpTimeBridge : public PtpTimeBridgeBase
 
     /// Told form of the coarse sleep's target: the CLOCK_MONOTONIC instant
     /// to sleep to for @p plan, told that RAW now reads @p raw_now. It
-    /// is the plan's monotonic deadline less a guard: wake_refine_spin_ns
+    /// is the plan's monotonic deadline less a guard: the plan's spin window
     /// for the wakeup latency, plus the divergence CLOCK_MONOTONIC could
     /// accrue against RAW over the sleep at the line's rate. A target that
     /// is not ahead of CLOCK_MONOTONIC means no sleep, only the spin.
     [[nodiscard]] auto early_wake_monotonic(SleepPlan const& plan, realtime::MonotonicRawClock::time_point raw_now) const noexcept
         -> realtime::MonotonicClock::time_point;
 
-    /// Told form of the spin headroom: what was left of the spin window
-    /// (BridgeSamplingParams::wake_refine_spin_ns) when the coarse sleep to
+    /// Told form of the spin headroom: what was left of the plan's spin
+    /// window when the coarse sleep to
     /// @p mono_wake returned, told that RAW then read @p raw_after_sleep.
     /// The whole window when the kernel woke the thread on time, less as it
     /// woke it later, negative once the sleep overran the window: the wake
@@ -546,6 +558,15 @@ class PtpTimeBridge : public PtpTimeBridgeBase
         std::atomic<bool> const* keep_going = nullptr,
         realtime::Nanoseconds* spin_headroom = nullptr) noexcept -> StatusValue<WakeTimes>;
 
+    /// As above, with the wake's spin no longer than @p longest_spin. A
+    /// periodic caller passes a share of its period: a spin window as long
+    /// as the period would leave it no sleep at all.
+    [[nodiscard]] auto sleep_until_ptp(
+        realtime::GptpClock0::time_point ptp_deadline,
+        std::atomic<bool> const* keep_going,
+        realtime::Nanoseconds* spin_headroom,
+        realtime::Nanoseconds longest_spin) noexcept -> StatusValue<WakeTimes>;
+
     // Manual Epoch Control
 
     /// Force a new epoch (clears samples and marks unhealthy)
@@ -562,6 +583,9 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// Take one reading from the PHC reader and the system clocks.
     [[nodiscard]] auto take_reading() -> Reading;
 
+    /// prepare_sleep(), its spin window no longer than @p longest_spin.
+    [[nodiscard]] auto plan_sleep(realtime::GptpClock0::time_point ptp_deadline, realtime::Nanoseconds longest_spin) noexcept
+        -> StatusValue<SleepPlan>;
     /// The steps of sleep_until_ptp() after the plan.
     [[nodiscard]] static auto told_to_stop(std::atomic<bool> const* keep_going) noexcept -> bool;
     /// The coarse sleep on CLOCK_MONOTONIC, to the plan's early wake. No sleep

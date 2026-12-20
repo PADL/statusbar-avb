@@ -340,6 +340,15 @@ come back late. With the default window that is one yield per wake. Under
 of the same priority on it, so a timer thread alone on an isolated core gives
 up nothing with `--ptp.spin_yield_interval_ns=0` and saves that system call.
 
+A `PtpTimer` spins for no more than half its period (`longest_timer_spin()`),
+whatever the window: with the default window a timer faster than 100 us sleeps
+for half of each period. A window as long as the period would leave the timer
+no sleep at all. Its thread would hold a whole core, and a kernel that limits
+its realtime threads (`kernel.sched_rt_runtime_us`: the Armbian kernel of
+[RADXA_ZERO_3E.md](RADXA_ZERO_3E.md) does, the Raspberry Pi 5 kernel that
+`rtkernel` builds does not) stops such a thread for 50 ms of every second. A caller of `sleep_until_ptp()` sets the same limit for one sleep with
+its fourth argument.
+
 `sleep_until_ptp()` can report the **spin headroom** of each wake through its
 third argument: what was left of the spin window when the kernel sleep
 returned. It is the whole window when the kernel woke the thread on time and

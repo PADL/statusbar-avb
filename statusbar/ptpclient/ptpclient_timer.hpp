@@ -88,8 +88,9 @@ struct TimerWakeInfo
     /// takes the RAW clock (an RX drain, which tells it to the port).
     realtime::MonotonicRawClock::time_point actual_raw{};
 
-    /// What was left of the spin window (ptp.spin_ns) when the kernel sleep
-    /// before this wake returned: the window less how late the kernel woke
+    /// What was left of the spin window (ptp.spin_ns, or
+    /// longest_timer_spin() of the period when that is shorter) when the
+    /// kernel sleep before this wake returned: the window less how late the kernel woke
     /// the thread. Near the whole window on a quiet core; at or below zero
     /// the sleep overran the window and the wake was late by that much.
     /// Empty when the wake did not sleep (its deadline was already inside
@@ -105,6 +106,16 @@ struct TimerWakeInfo
     [[nodiscard]] constexpr auto actual_time_ns() const noexcept -> int64_t { return realtime::GptpClock0::to_ns(actual_time); }
     [[nodiscard]] constexpr auto error_ns() const noexcept -> int64_t { return error.count(); }
 };
+
+/// The longest a periodic timer of @p period spins before a wake: half the
+/// period. A spin window (ptp.spin_ns) as long as the period would leave the
+/// timer no sleep at all: its thread would hold a whole core, and a kernel
+/// that limits its realtime threads (kernel.sched_rt_runtime_us) stops such
+/// a thread for part of every second.
+[[nodiscard]] constexpr auto longest_timer_spin(realtime::Nanoseconds const period) noexcept -> realtime::Nanoseconds
+{
+    return period / 2;
+}
 
 //
 // PTP Timer
@@ -398,8 +409,8 @@ class PtpTimer : public PtpTimerBase
             }
 
             realtime::Nanoseconds headroom = NOT_SLEPT;
-            auto wake_result =
-                bridge_.sleep_until_ptp(next_wake + realtime::Nanoseconds{compensation_ns_}, running_flag_ptr(), &headroom);
+            auto wake_result = bridge_.sleep_until_ptp(
+                next_wake + realtime::Nanoseconds{compensation_ns_}, running_flag_ptr(), &headroom, longest_timer_spin(period()));
 
             if (!wake_result) {
                 if (!is_running_atomic()) {

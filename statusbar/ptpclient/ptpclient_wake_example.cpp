@@ -138,7 +138,11 @@ void stop_and_report(TimerT& timer, statusbar::ptpclient::PtpAppContext& ctx, in
     timer.stop();
     stop_sampling(ctx);
     print_report(timer.stats(), ctx.compensation_ns);
-    print_spin_headroom(timer.wake_headroom(), spin_window_ns);
+    // The window in force: a timer spins for no more than half its period.
+    auto const window = statusbar::ptpclient::PtpTimeBridge::spin_window_within(
+        statusbar::realtime::Nanoseconds{spin_window_ns},
+        statusbar::ptpclient::longest_timer_spin(statusbar::realtime::Nanoseconds{timer.period_ns()}));
+    print_spin_headroom(timer.wake_headroom(), window.count());
 }
 
 /// Run the timer on the PHC until a shutdown signal.

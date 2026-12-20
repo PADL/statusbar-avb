@@ -736,6 +736,61 @@ TEST(ptp_bridge_sleep, the_slew_term_of_the_early_wake_is_not_counted_as_headroo
     EXPECT_TRUE(abs_ns(bridge.spin_headroom(*plan, mono_wake, raw_at_wake + 20us) - 30us) <= 100);
 }
 
+TEST(ptp_bridge_sleep, the_plan_carries_the_configured_spin_window)
+{
+    PtpTimeBridge bridge;
+    auto params = told_params();
+    params.wake_refine_spin_ns = 50'000;
+    auto state = bridge.begin_told_sampling(params);
+    ToldPhc phc;
+    feed(bridge, state, phc, 64);
+
+    auto const plan = bridge.prepare_sleep(ptp(phc.phc_ns + 10'000'000LL));
+    EXPECT_TRUE(plan.has_value());
+    EXPECT_TRUE(plan->spin_window == 50us);
+}
+
+TEST(ptp_bridge_sleep, a_spin_window_is_no_longer_than_its_caller_allows_and_never_negative)
+{
+    EXPECT_TRUE(PtpTimeBridge::spin_window_within(50us, Nanoseconds::max()) == 50us);
+    EXPECT_TRUE(PtpTimeBridge::spin_window_within(50us, 25us) == 25us);
+    EXPECT_TRUE(PtpTimeBridge::spin_window_within(15us, 25us) == 15us);
+    EXPECT_TRUE(PtpTimeBridge::spin_window_within(50us, 0us) == 0us);
+    EXPECT_TRUE(PtpTimeBridge::spin_window_within(50us, -1us) == 0us);
+    EXPECT_TRUE(PtpTimeBridge::spin_window_within(-5us, 25us) == 0us);
+}
+
+TEST(ptp_bridge_sleep, a_shorter_spin_window_moves_the_early_wake_and_the_headroom_with_it)
+{
+    PtpTimeBridge bridge;
+    auto params = told_params();
+    params.wake_refine_spin_ns = 50'000;
+    auto state = bridge.begin_told_sampling(params);
+    ToldPhc phc;
+    feed(bridge, state, phc, 64);
+
+    auto plan = bridge.prepare_sleep(ptp(phc.phc_ns + 10'000'000LL));
+    EXPECT_TRUE(plan.has_value());
+    plan->spin_window = PtpTimeBridge::spin_window_within(plan->spin_window, 25us);
+
+    auto const mono_wake = bridge.early_wake_monotonic(*plan, raw(phc.raw_ns));
+    EXPECT_TRUE(mono_wake == plan->mono_deadline - 25us);
+    auto const on_time = plan->raw_deadline - 25us;
+    EXPECT_TRUE(bridge.spin_headroom(*plan, mono_wake, on_time) == 25us);
+    EXPECT_TRUE(bridge.spin_headroom(*plan, mono_wake, on_time + 10us) == 15us);
+    EXPECT_TRUE(bridge.spin_headroom(*plan, mono_wake, on_time + 40us) == -15us);
+}
+
+TEST(ptp_timer, a_timer_spins_for_no_more_than_half_its_period)
+{
+    EXPECT_TRUE(longest_timer_spin(50us) == 25us);
+    EXPECT_TRUE(longest_timer_spin(125us) == 62'500ns);
+    // The 50 us window is left whole from a period of 100 us up, and halved at 50 us.
+    EXPECT_TRUE(PtpTimeBridge::spin_window_within(50us, longest_timer_spin(125us)) == 50us);
+    EXPECT_TRUE(PtpTimeBridge::spin_window_within(50us, longest_timer_spin(100us)) == 50us);
+    EXPECT_TRUE(PtpTimeBridge::spin_window_within(50us, longest_timer_spin(50us)) == 25us);
+}
+
 //
 // Main test runner
 //

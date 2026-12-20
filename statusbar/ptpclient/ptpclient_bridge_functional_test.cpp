@@ -16,6 +16,7 @@
 
 #include <pthread.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -206,6 +207,26 @@ TEST(ptp_bridge_sleep, a_wake_that_never_slept_tells_no_headroom)
 
     EXPECT_TRUE(result.has_value());
     EXPECT_TRUE(headroom == untouched);
+}
+
+// One-sided, as the tests above: the headroom is the window less how late
+// the kernel woke the thread, so load can only make it less.
+TEST(ptp_bridge_sleep, a_real_sleep_leaves_no_more_headroom_than_the_spin_its_caller_allowed)
+{
+    PtpTimeBridge bridge;
+    auto params = told_params();
+    params.wake_refine_spin_ns = 200'000;
+    auto state = bridge.begin_told_sampling(params);
+    ToldPhc const phc = tell_history_ending_now(bridge, state);
+
+    constexpr Nanoseconds untouched{Nanoseconds::max()};
+    constexpr Nanoseconds longest_spin{20'000};
+    Nanoseconds headroom = untouched;
+    auto const result = bridge.sleep_until_ptp(ptp(phc.phc_ns + 5'000'000LL), nullptr, &headroom, longest_spin);
+
+    EXPECT_TRUE(result.has_value());
+    // A host that took 5 ms to get here did not sleep, and told no headroom.
+    EXPECT_TRUE(headroom == untouched || headroom <= longest_spin);
 }
 
 //
@@ -444,6 +465,48 @@ TEST(ptp_timer, a_timer_told_to_lock_memory_locks_what_its_own_thread_brought)
     bridge.stop_sampling();
     (void)statusbar::realtime::unlock_memory();
 #endif
+}
+
+// The share of the period is arithmetic (ptpclient_bridge_test.cpp); here it
+// is that the timer's own thread asks the bridge for it. One-sided: a late
+// kernel wake only leaves less headroom.
+TEST(ptp_timer, a_timer_s_wakes_leave_no_more_headroom_than_half_its_period)
+{
+    PtpTimeBridge bridge;
+    auto params = told_params();
+    params.wake_refine_spin_ns = 900'000;  // nearly the whole period
+    auto state = bridge.begin_told_sampling(params);
+    (void)tell_history_ending_now(bridge, state);
+
+    constexpr int WAKES = 20;
+    constexpr int64_t PERIOD_NS = 1'000'000;
+    std::atomic<int64_t> most_headroom_ns{INT64_MIN};
+    std::atomic<int> wakes{0};
+    std::atomic<bool> done{false};
+    auto timer = make_ptp_timer(
+        bridge,
+        PERIOD_NS,
+        [&](statusbar::StatusValue<TimerWakeInfo> const& info) {
+            if (!info || done.load()) {
+                return;
+            }
+            if (info->spin_headroom) {
+                most_headroom_ns.store(std::max(most_headroom_ns.load(), info->spin_headroom->count()));
+            }
+            if (wakes.fetch_add(1) + 1 >= WAKES) {
+                done.store(true);
+                done.notify_all();
+            }
+        },
+        0,
+        /*enable_realtime=*/false,
+        /*cpu_affinity=*/-1);
+    EXPECT_TRUE(timer.start().has_value());
+    done.wait(false);
+    timer.stop();
+
+    EXPECT_TRUE(most_headroom_ns.load() <= longest_timer_spin(Nanoseconds{PERIOD_NS}).count());
+    bridge.stop_sampling();
 }
 
 //

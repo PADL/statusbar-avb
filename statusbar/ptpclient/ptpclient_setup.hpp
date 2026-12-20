@@ -379,7 +379,8 @@ auto add_ptp_bridge_arg_specs(args::ArgumentSpecs& specs, Config& config) -> voi
     // marginal nodes).
     specs.add<int64_t>(
         "ptp.spin_ns",
-        "Busy-spin refinement window before each wake in ns (0 = no busy-wait)",
+        "Busy-spin refinement window before each wake in ns (0 = no busy-wait); a timer spins for no more than "
+        "half its period",
         config.sampling.wake_refine_spin_ns,
         [&](int64_t v) -> void { config.sampling.wake_refine_spin_ns = v; });
     // The spin gives the CPU up (sched_yield) at most once in this, never in its
@@ -455,7 +456,10 @@ template <typename OutputIt>
 auto format_ptp_bridge_help_to(OutputIt out) -> OutputIt
 {
     out = std::format_to(out, "  --ptp.threshold=NS      PTP sync threshold in ns (default: 50000)\n");
-    out = std::format_to(out, "  --ptp.spin_ns=NS        Busy-spin window before each wake in ns (0 = no busy-wait)\n");
+    out = std::format_to(
+        out,
+        "  --ptp.spin_ns=NS        Busy-spin window before each wake in ns (0 = no busy-wait);\n"
+        "                          a timer spins for no more than half its period\n");
     out = std::format_to(
         out, "  --ptp.holdover_drift_ppb=N  Growth of the PHC link's worst-case error while unread, in ppb (default: 15000)\n");
     return std::format_to(

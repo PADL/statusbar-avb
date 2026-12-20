@@ -269,7 +269,8 @@ auto PtpTimeBridge::prepare_sleep(realtime::GptpClock0::time_point const ptp_dea
         .raw_deadline = raw_deadline,
         .mono_deadline = raw_line_.to_monotonic(raw_deadline),
         .mono_per_raw_slope = raw_line_.consume().rate,
-        .before = before});
+        .before = before,
+        .spin_window = realtime::Nanoseconds{std::max<int64_t>(params_.wake_refine_spin_ns, 0)}});
 }
 
 auto PtpTimeBridge::early_wake_monotonic(SleepPlan const& plan, realtime::MonotonicRawClock::time_point const raw_now)
@@ -283,7 +284,7 @@ auto PtpTimeBridge::early_wake_monotonic(SleepPlan const& plan, realtime::Monoto
     // the RAW deadline. When phc2sys is calm the slew term is ~0 (minimal spin);
     // when it is railed at ±10% the term is ~10% of the sleep (a small spin).
     int64_t const sleep_dur = (plan.raw_deadline - raw_now).count();
-    int64_t const base_guard = std::max<int64_t>(params_.wake_refine_spin_ns, 0);
+    int64_t const base_guard = plan.spin_window.count();
     int64_t const slew_guard =
         sleep_dur > 0 ? static_cast<int64_t>(std::fabs(plan.mono_per_raw_slope - 1.0) * static_cast<double>(sleep_dur)) : 0;
     return plan.mono_deadline - realtime::Nanoseconds{base_guard + slew_guard};
@@ -485,7 +486,16 @@ auto PtpTimeBridge::sleep_until_ptp(
     std::atomic<bool> const* keep_going,
     realtime::Nanoseconds* const spin_headroom) noexcept -> StatusValue<WakeTimes>
 {
-    auto const plan = prepare_sleep(ptp_deadline);
+    return sleep_until_ptp(ptp_deadline, keep_going, spin_headroom, realtime::Nanoseconds::max());
+}
+
+auto PtpTimeBridge::sleep_until_ptp(
+    realtime::GptpClock0::time_point const ptp_deadline,
+    std::atomic<bool> const* keep_going,
+    realtime::Nanoseconds* const spin_headroom,
+    realtime::Nanoseconds const longest_spin) noexcept -> StatusValue<WakeTimes>
+{
+    auto const plan = plan_sleep(ptp_deadline, longest_spin);
     if (!plan) {
         return forward_failure(plan);
     }
@@ -503,6 +513,17 @@ auto PtpTimeBridge::sleep_until_ptp(
     return finish_sleep(*plan, keep_going, *headroom, spin_headroom);
 }
 
+auto PtpTimeBridge::plan_sleep(
+    realtime::GptpClock0::time_point const ptp_deadline, realtime::Nanoseconds const longest_spin) noexcept
+    -> StatusValue<SleepPlan>
+{
+    auto plan = prepare_sleep(ptp_deadline);
+    if (plan) {
+        plan->spin_window = spin_window_within(plan->spin_window, longest_spin);
+    }
+    return plan;
+}
+
 auto PtpTimeBridge::told_to_stop(std::atomic<bool> const* keep_going) noexcept -> bool
 {
     return keep_going != nullptr && !keep_going->load(std::memory_order_relaxed);
@@ -515,8 +536,7 @@ auto PtpTimeBridge::spin_headroom(
 {
     // The early wake is the window plus the slew term ahead of the deadline.
     // What is left to spin, less the slew term, is what is left of the window.
-    realtime::Nanoseconds const window{std::max<int64_t>(params_.wake_refine_spin_ns, 0)};
-    realtime::Nanoseconds const slew_term = (plan.mono_deadline - mono_wake) - window;
+    realtime::Nanoseconds const slew_term = (plan.mono_deadline - mono_wake) - plan.spin_window;
     return (plan.raw_deadline - raw_after_sleep) - slew_term;
 }
 

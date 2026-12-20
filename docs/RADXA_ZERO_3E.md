@@ -145,21 +145,25 @@ sudo statusbar-avb-entity set tones
 
 A timer sleeps until `ptp.spin_ns` before its deadline and busy-waits the rest
 ([PTP_WAKE_TIMING.md](PTP_WAKE_TIMING.md)). The default is 50000 ns, and the
-stream timer's period (`stream_rx.period_us`) is 50 µs. A timer whose period is
-no longer than the spin never sleeps, so its SCHED_FIFO thread takes a whole
-core.
+stream timer's period (`stream_rx.period_us`) is 50 µs.
 
-On this board the kernel's realtime throttle then stops that thread for 50 ms
-of every second (`kernel.sched_rt_runtime_us` is 950000). The stream has a gap
-of about 47 ms once a second, and `dmesg` shows:
+In 4.2.1 and earlier a timer whose period is no longer than the spin never
+sleeps, so its SCHED_FIFO thread takes a whole core. On this board the
+kernel's realtime throttle then stops that thread for 50 ms of every second
+(`kernel.sched_rt_runtime_us` is 950000). The stream has a gap of about 47 ms
+once a second, and `dmesg` shows:
 
 ```
 sched: RT throttling activated
 ```
 
-With `spin_ns = 15000` the thread sleeps for most of each period and the
-throttle never acts. Wakes are a little less exact: 2 to 3 µs late on the RT
-kernel, against a few tenths of a microsecond with a 35 µs spin.
+Later versions keep a timer's spin to half its period, so the default window
+no longer leaves a timer without a sleep. That was not run on this board.
+
+With `spin_ns = 15000`, which is what was run here, each thread sleeps for most
+of its period: the throttle never acts and the board makes less heat. Wakes
+are a little less exact: 2 to 3 µs late on the RT kernel, against a few tenths
+of a microsecond with a 35 µs spin.
 
 ## Build a PREEMPT_RT kernel
 
@@ -238,8 +242,8 @@ It follows what `rtkernel/new-variant.sh` sets for the Pi 5 and adds
 
 Armbian's own configuration keeps `RT_GROUP_SCHED` on (a later hook of its
 build sets it for containers), with `RT_GROUP_SCHED_DEFAULT_DISABLED`. The
-realtime throttle described above is therefore still in this kernel. Keep
-`spin_ns` below the timer period.
+realtime throttle described above is therefore still in this kernel. With
+4.2.1 and earlier, keep `spin_ns` below the timer period.
 
 ### Build
 
@@ -363,7 +367,7 @@ logs a lot. Watch it on a long run.
 | Symptom | Cause | What to do |
 |---|---|---|
 | `gptp.service` restarts in a loop | `PTP_INTERFACE=eth0` | Set it to `end0` |
-| A gap in the stream once a second; `RT throttling activated` in `dmesg` | A timer that never sleeps | Lower `ptp.spin_ns` below the timer period |
+| A gap in the stream once a second; `RT throttling activated` in `dmesg` | A timer that never sleeps (4.2.1 and earlier) | Lower `ptp.spin_ns` below the timer period |
 | Stalls of several milliseconds | Stock kernel, no CPU isolation | The RT kernel and the `isolcpus` arguments |
 | Missed cycles in bursts; the CPU clock keeps changing | Heat | A fan or a heatsink |
 | apt rejects the repository signatures | The clock is behind | Set the date |
