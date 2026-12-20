@@ -313,10 +313,16 @@ auto AvbEntityKit::check_model() -> Status
     return check_talker_stream_indexes();
 }
 
+auto AvbEntityKit::further_interface(uint16_t const avb_interface) const noexcept -> AvbEntityAudioIOConfig::FurtherInterface const*
+{
+    bool const further = avb_interface != 0 && avb_interface <= config_.further_interfaces.size();
+    return further ? &config_.further_interfaces[avb_interface - 1U] : nullptr;
+}
+
 auto AvbEntityKit::known_interface_mac(uint16_t const avb_interface) const -> std::optional<ieee::Eui48>
 {
-    bool const first = avb_interface == 0 || avb_interface > config_.further_interfaces.size();
-    auto const& told = first ? config_.interface_mac : config_.further_interfaces[avb_interface - 1U].mac;
+    auto const* const further = further_interface(avb_interface);
+    auto const& told = further == nullptr ? config_.interface_mac : further->mac;
     return told.has_value() ? told : net::interface_hardware_address(interface_name(avb_interface));
 }
 
@@ -336,8 +342,24 @@ auto AvbEntityKit::check_distinct_interfaces() -> Status
                 same_port ? logging::lit("network interface") : logging::lit("MAC address"));
             return failure(std::make_error_code(std::errc::invalid_argument));
         }
+        if (auto const shared = interface_sharing_pin_path(i)) {
+            host_.ctl_log().error("interfaces: AVB_INTERFACE {} pins its XDP program where AVB_INTERFACE {} does", i, *shared);
+            return failure(std::make_error_code(std::errc::invalid_argument));
+        }
     }
     return success();
+}
+
+auto AvbEntityKit::interface_sharing_pin_path(uint16_t const avb_interface) const -> std::optional<uint16_t>
+{
+    // One pin directory is one NIC's program: a second interface opening there would replace the first's.
+    auto const pin_path = interface_xdp_pin_path(avb_interface);
+    for (uint16_t i = 0; i < avb_interface && !pin_path.empty(); ++i) {
+        if (interface_xdp_pin_path(i) == pin_path) {
+            return i;
+        }
+    }
+    return std::nullopt;
 }
 
 auto AvbEntityKit::talker_msrp(uint16_t const index) noexcept -> nanoavb::MsrpHandler<>&
@@ -359,11 +381,11 @@ auto AvbEntityKit::msrp_of_stream_id(nanoavb::StreamId const& stream_id) noexcep
 
 auto AvbEntityKit::stream_base_mac(uint16_t const avb_interface) const -> ieee::Eui48
 {
-    if (avb_interface == 0 || avb_interface > config_.further_interfaces.size()) {
+    auto const* const further = further_interface(avb_interface);
+    if (further == nullptr) {
         return stream_base_mac_for(config_.interface_mac, config_.interface_name, config_.entity_id);
     }
-    auto const& further = config_.further_interfaces[avb_interface - 1U];
-    return stream_base_mac_for(further.mac, further.name, config_.entity_id);
+    return stream_base_mac_for(further->mac, further->name, config_.entity_id);
 }
 
 auto AvbEntityKit::runs_redundant_streams() const noexcept -> bool
@@ -3752,9 +3774,8 @@ auto AvbEntityKit::maap_range_file(uint16_t const avb_interface) -> std::string
 
 auto AvbEntityKit::interface_name(uint16_t const avb_interface) const noexcept -> std::string_view
 {
-    return avb_interface == 0 || avb_interface > config_.further_interfaces.size()
-        ? std::string_view{config_.interface_name}
-        : std::string_view{config_.further_interfaces[avb_interface - 1U].name};
+    auto const* const further = further_interface(avb_interface);
+    return further == nullptr ? std::string_view{config_.interface_name} : std::string_view{further->name};
 }
 
 auto AvbEntityKit::start(net::MessageReactor& reactor, TimePoint const now) -> Status
@@ -3777,16 +3798,45 @@ auto AvbEntityKit::start(net::MessageReactor& reactor, TimePoint const now) -> S
     return success();
 }
 
-auto AvbEntityKit::stream_port_config(std::string_view const backend) const -> StreamPortConfig
+namespace {
+
+/// The pin directory a further interface named @p name has by default: its own NIC's.
+auto per_nic_pin_path(std::string_view const name) -> std::string
 {
+#if defined(__linux__) && defined(HAVE_XDP)
+    return net::XdpProgram::pin_path_for(name);
+#else
+    (void)name;
+    return {};
+#endif
+}
+
+}  // namespace
+
+auto AvbEntityKit::interface_xdp_pin_path(uint16_t const avb_interface) const -> std::string
+{
+    auto const* const further = further_interface(avb_interface);
+    if (further == nullptr) {
+        return avb_interface == 0 ? config_.net_xdp_pin_path : std::string{};
+    }
+    if (further->xdp_pin_path) {
+        return *further->xdp_pin_path;
+    }
+    return config_.net_xdp_pin_path.empty() ? std::string{} : per_nic_pin_path(further->name);
+}
+
+auto AvbEntityKit::interface_stream_port_config(uint16_t const avb_interface, std::string_view const pin_path) const
+    -> StreamPortConfig
+{
+    auto const* const further = further_interface(avb_interface);
     return StreamPortConfig{
-        .backend = backend,
-        .interface_name = config_.interface_name,
+        .backend = config_.net_backend,
+        .interface_name = interface_name(avb_interface),
         .stream_pcp = config_.stream_pcp,
-        .xdp_queue = config_.net_xdp_queue,
+        .xdp_queue = further != nullptr ? further->xdp_queue.value_or(config_.net_xdp_queue) : config_.net_xdp_queue,
         .xdp_bind_mode = config_.net_xdp_bind_mode,
         .xdp_attach_mode = config_.net_xdp_attach_mode,
-        .xdp_pin_path = config_.net_xdp_pin_path,
+        .xdp_pin_path = pin_path,
         .tx_launch_time = config_.stream_launch_time,
         .late_at_kick = config_.stream_late_at_kick,
     };
@@ -4034,22 +4084,35 @@ void AvbEntityKit::open_stream_port_on(uint16_t const avb_interface)
         host_.ctl_log().status("stream port {}: {}, opened by the host", avb_interface, logging::embed<48>(port.describe()));
         return;
     }
-    auto config = stream_port_config(config_.net_backend);
-    config.interface_name = interface_name(avb_interface);
-    if (auto status = port.open_resolved(config); !status) {
-        host_.ctl_log().error(
-            "stream port {}: {} did not open: {}",
-            avb_interface,
-            logging::embed<8>(config_.net_backend),
-            logging::embed<40>(status.error().message()));
+    if (further_interface(avb_interface) == nullptr) {  // added by the host, not configured: no NIC of its own to open
+        host_.ctl_log().error("stream port {}: no network interface configured for it; not opened", avb_interface);
         return;
     }
-    host_.ctl_log().status("stream port {}: {}", avb_interface, logging::embed<48>(port.describe()));
+    open_interface_stream_port(avb_interface);
+}
+
+void AvbEntityKit::open_interface_stream_port(uint16_t const avb_interface)
+{
+    auto const pin_path = interface_xdp_pin_path(avb_interface);
+    auto const config = interface_stream_port_config(avb_interface, pin_path);
+    if (auto status = stream_port(avb_interface).open_resolved(config); !status) {
+        host_.ctl_log().error(
+            "stream port {}: {} on {} did not open: {}",
+            avb_interface,
+            logging::embed<8>(config_.net_backend),
+            logging::embed<16>(config.interface_name),
+            logging::embed<38>(status.error().message()));
+        host_.ctl_log().error(
+            "stream port {}: asked for queue {} pin '{}'", avb_interface, config.xdp_queue, logging::embed<48>(pin_path));
+        return;
+    }
+    host_.ctl_log().status("stream port {}: {}", avb_interface, logging::embed<48>(stream_port(avb_interface).describe()));
 }
 
 auto AvbEntityKit::open_configured_stream_port() -> Status
 {
-    auto opened = stream_ports_[0].open_resolved(stream_port_config(config_.net_backend));
+    auto const pin_path = interface_xdp_pin_path(0);
+    auto opened = stream_ports_[0].open_resolved(interface_stream_port_config(0, pin_path));
     stream_xdp_error_ = stream_ports_[0].xdp_error();
     stream_launch_time_error_ = stream_ports_[0].launch_time_error();
     return opened;
