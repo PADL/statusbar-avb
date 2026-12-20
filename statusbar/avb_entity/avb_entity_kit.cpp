@@ -372,6 +372,12 @@ auto AvbEntityKit::talker_msrp(uint16_t const index) const noexcept -> nanoavb::
     return host_.components().msrp(host_.components().talker_stream_interface(index));
 }
 
+auto AvbEntityKit::talker_declarable(uint16_t const idx) const noexcept -> bool
+{
+    auto const avb_interface = host_.components().talker_stream_interface(idx);
+    return host_.streams_up(avb_interface) && maaps_.at(avb_interface).ready();
+}
+
 auto AvbEntityKit::msrp_of_stream_id(nanoavb::StreamId const& stream_id) noexcept -> nanoavb::MsrpHandler<>&
 {
     auto const* const spec =
@@ -2930,7 +2936,7 @@ void AvbEntityKit::refresh_waiting_talker(uint16_t const idx, TimePoint const no
 {
     // IEEE 802.1Q-2022 Clause 35.2.2.8.6: a Talker about to be declared declares the port's latency as it is now.
     auto const* const spec = std::ranges::find(talker_specs_, idx, &StreamSpec::index);
-    if (host_.streams_up(host_.components().talker_stream_interface(idx)) && spec != talker_specs_.end() && !talker_declared(idx)) {
+    if (talker_declarable(idx) && spec != talker_specs_.end() && !talker_declared(idx)) {
         readvertise_talker(*spec, now);
     }
 }
@@ -4586,10 +4592,12 @@ void AvbEntityKit::run_held_work(int64_t const now_ns)
     if (!host_.is_running()) {
         return;
     }
-    // A TSpec an AEM hook changed (told no time), handed to MSRP at this pass's time.
     auto const pending = std::exchange(readvertise_pending_, {});
-    for (auto const& spec : pending.any() && host_.streams_up() ? std::span{talker_specs_} : std::span<StreamSpec const>{}) {
-        if (pending.test(spec.index)) {
+    if (pending.none()) {
+        return;
+    }
+    for (auto const& spec : talker_specs_) {
+        if (pending.test(spec.index) && talker_declarable(spec.index)) {
             readvertise_talker(spec, TimePoint{std::chrono::nanoseconds{now_ns}});
         }
     }
