@@ -8,6 +8,10 @@
 #include "statusbar/status/status.hpp"
 #include "statusbar/test/test.hpp"
 
+#if defined(__linux__)
+#    include <poll.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -833,6 +837,132 @@ TEST(ptp_bridge_spin, no_yield_in_the_last_10_us_before_the_deadline)
     EXPECT_TRUE(std::ranges::all_of(yields, [](int64_t const at) { return 45'000 - at > 10'000; }));
     EXPECT_FALSE(spin_yields_now(30us, 10us, 20us));
     EXPECT_TRUE(spin_yields_now(30us, 10'001ns, 20us));
+}
+
+//
+// Step reports - BridgeSamplingParams::step_report_ns
+//
+
+namespace {
+
+/// The steps the bridge has queued, in order.
+auto steps_of_bridge(PtpTimeBridge& bridge) -> std::vector<PtpTimeBridge::PhcStep>
+{
+    std::vector<PtpTimeBridge::PhcStep> steps;
+    bridge.for_each_step([&steps](PtpTimeBridge::PhcStep const& step) { steps.push_back(step); });
+    return steps;
+}
+
+constexpr int64_t REPORT_NS = 20'000;
+
+}  // namespace
+
+// ptp4l stepping the PHC by 50 us (which the fit only slews), 500 us and 1 s (which reset its epoch), either way: each
+// is queued once, confirmed by the next sample, its size within the PHC's rate over a sample and its instant the PHC's
+// time at the first sample on the stepped timescale; step_fd() is readable while one is queued
+TEST(ptp_bridge_steps, each_step_of_the_phc_is_reported_with_its_size_and_instant)
+{
+    for (int64_t const step : {int64_t{50'000}, int64_t{-500'000}, int64_t{1'000'000'017}}) {
+        PtpTimeBridge bridge;
+        auto state = bridge.begin_told_sampling(told_params().with_step_report_ns(REPORT_NS));
+        ToldPhc phc;
+        phc.ppm = 20;
+        feed(bridge, state, phc, 64);
+        EXPECT_TRUE(steps_of_bridge(bridge).empty());
+        phc.phc_ns += step;
+        int64_t const at = phc.reading_now(0).phc.value_or(0);
+        feed(bridge, state, phc, 64);
+#if defined(__linux__)
+        EXPECT_TRUE(bridge.step_fd() >= 0);
+        pollfd ready{.fd = bridge.step_fd(), .events = POLLIN, .revents = 0};
+        EXPECT_EQ(::poll(&ready, 1, 0), 1);
+#endif
+        auto const steps = steps_of_bridge(bridge);
+        EXPECT_EQ(steps.size(), size_t{1});
+        EXPECT_TRUE(!steps.empty() && std::abs(steps[0].step_ns - step) < 100);
+        EXPECT_TRUE(!steps.empty() && steps[0].at_ns == at);
+        EXPECT_TRUE(steps_of_bridge(bridge).empty());
+    }
+}
+
+// A grandmaster lost and regained (a step and its reverse 10 ms apart) is two steps with their own instants, never one
+// summed; one bad read and the PHC's rate are no step
+TEST(ptp_bridge_steps, a_flap_is_two_steps_and_a_bad_read_is_none)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params().with_step_report_ns(REPORT_NS));
+    ToldPhc phc;
+    phc.ppm = -40;
+    feed(bridge, state, phc, 64);
+    (void)bridge.observe(state, phc.next(REPORT_NS * 3));  // one read far off
+    feed(bridge, state, phc, 40);                          // out of the fit's window again
+    EXPECT_TRUE(steps_of_bridge(bridge).empty());
+    phc.phc_ns += 400'000'000;
+    feed(bridge, state, phc, 5);
+    phc.phc_ns -= 400'000'000;
+    int64_t const back_at = phc.reading_now(0).phc.value_or(0);
+    feed(bridge, state, phc, 5);
+    auto const steps = steps_of_bridge(bridge);
+    EXPECT_EQ(steps.size(), size_t{2});
+    EXPECT_TRUE(steps.size() == 2 && std::abs(steps[0].step_ns - 400'000'000) < 100);
+    EXPECT_TRUE(steps.size() == 2 && std::abs(steps[1].step_ns + 400'000'000) < 100 && steps[1].at_ns == back_at);
+}
+
+// Reads with brackets over a quarter of the report threshold, the PHC caught anywhere in them, place no step; nor does
+// a gap of 10 s without a reading over which the PHC's rate moved 2 ppm (the sample after it is a new base)
+TEST(ptp_bridge_steps, loose_reads_and_a_long_gap_are_no_step)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params().with_step_report_ns(REPORT_NS));
+    ToldPhc phc;
+    feed(bridge, state, phc, 64);
+    phc.bracket_ns = REPORT_NS;
+    for (int i = 0; i < 64; ++i) {
+        (void)bridge.observe(state, phc.next(((i % 3) - 1) * (REPORT_NS / 2)));
+    }
+    phc.bracket_ns = 400;
+    feed(bridge, state, phc, 64);
+    EXPECT_TRUE(steps_of_bridge(bridge).empty());
+    phc.raw_ns += 10'000'000'000;
+    phc.phc_ns += 10'000'000'000 + 20'000;  // 2 ppm over the gap
+    feed(bridge, state, phc, 64);
+    EXPECT_TRUE(steps_of_bridge(bridge).empty());
+}
+
+// A step the line would slew over its window moves the published time at once: its report begins a new epoch, and the
+// line refitted on the stepped samples gives the PHC's time, at its rate
+TEST(ptp_bridge_steps, the_published_time_moves_with_a_reported_step)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params().with_step_report_ns(REPORT_NS));
+    ToldPhc phc;
+    phc.ppm = 25;
+    feed(bridge, state, phc, 64);
+    uint64_t const epoch = bridge.epoch();
+    phc.phc_ns += 50'000;
+    feed(bridge, state, phc, 2);
+    EXPECT_EQ(steps_of_bridge(bridge).size(), size_t{1});
+    EXPECT_TRUE(bridge.epoch() > epoch);
+    feed(bridge, state, phc, 10);  // the healthy minimum on the stepped samples alone
+    int64_t const raw = phc.last_sample_raw_ns();
+    int64_t const truth =
+        phc.phc_ns - ToldPhc::SAMPLE_INTERVAL_NS - ((ToldPhc::SAMPLE_INTERVAL_NS * phc.ppm) / 1'000'000) + (phc.bracket_ns / 2);
+    EXPECT_TRUE(std::abs(bridge.from_raw_ns(raw) - truth) < 200);
+    int64_t const later = bridge.from_raw_ns(raw + 1'000'000'000) - bridge.from_raw_ns(raw);
+    EXPECT_TRUE(std::abs(later - 1'000'025'000) < 2'000);  // 25 ppm, undistorted
+}
+
+// Step reports are off by default: nothing is queued and there is no step_fd()
+TEST(ptp_bridge_steps, step_reports_are_off_by_default)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params());
+    ToldPhc phc;
+    feed(bridge, state, phc, 64);
+    phc.phc_ns += 1'000'000'000;
+    feed(bridge, state, phc, 64);
+    EXPECT_EQ(bridge.step_fd(), -1);
+    EXPECT_TRUE(steps_of_bridge(bridge).empty());
 }
 
 TEST_MAIN(statusbar_ptpclient, ptpclient_bridge_test)

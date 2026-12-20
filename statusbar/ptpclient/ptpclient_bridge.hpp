@@ -9,6 +9,7 @@
 /// fits the PHC against RAW by linear regression, and keeps the
 /// RAW<->CLOCK_MONOTONIC line the sleeps go through beside it.
 
+#include "statusbar/itc/itc_message_pipe.hpp"
 #include "statusbar/itc/itc_seqlock_value.hpp"
 #include "statusbar/ptpclient/ptpclient_base.hpp"
 #include "statusbar/realtime/realtime.hpp"
@@ -21,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -95,6 +97,7 @@ struct BridgeTelemetry
     uint64_t reject_count{0};          ///< readings given up: the PHC bracket was over max_bracket_ns
     uint64_t step_count{0};            ///< step/discontinuity epoch-resets (→ unhealthy)
     int64_t last_step_residual_ns{0};  ///< max_residual that triggered the last step
+    uint64_t dropped_steps{0};         ///< step reports a full queue had no room for (step_report_ns)
     uint64_t regression_overruns{0};
     /// PHC reads whose bracket was over the limit, each try counted, and of them by what made the read long,
     /// where the platform says (Reading::preemptions): the sampler thread was taken off the CPU during the
@@ -289,7 +292,7 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     using PtpTimeReader = statusbar::sg14::inplace_function<StatusValue<int64_t>(), 64>;
 
     PtpTimeBridge() noexcept = default;
-    ~PtpTimeBridge() noexcept { stop_sampling(); }
+    ~PtpTimeBridge() noexcept;
 
     // No copy
     PtpTimeBridge(PtpTimeBridge const&) = delete;
@@ -341,6 +344,31 @@ class PtpTimeBridge : public PtpTimeBridgeBase
         std::optional<uint64_t> preemptions{};
     };
 
+    /// A step of the PHC the sampler saw (BridgeSamplingParams::step_report_ns): its size, new minus old, and the
+    /// PHC's time at the first sample on the stepped timescale (the step lies between it and the sample before).
+    struct PhcStep
+    {
+        int64_t step_ns{0};
+        int64_t at_ns{0};
+    };
+    /// A sample this many sample intervals or more after the step watch's base is not compared with it (the fitted rate
+    /// may be stale over the gap): it becomes the base.
+    static constexpr int64_t MAX_STEP_GAP_SAMPLES = 4;
+    /// Steps held for the consumer; a full queue drops the newest (counted in BridgeTelemetry::dropped_steps).
+    static constexpr size_t STEP_QUEUE = 16;
+
+    /// Readable while a step is queued (with step reports on, from the first sampling); -1 otherwise. Linux.
+    [[nodiscard]] auto step_fd() const noexcept -> int { return step_fd_; }
+    /// Each step queued since the last call, in order, to @p fn; step_fd() is cleared first. One consumer thread.
+    template <typename Fn>
+    void for_each_step(Fn const& fn)
+    {
+        clear_step_wake();
+        while (auto const step = steps_.try_consume()) {
+            fn(*step);
+        }
+    }
+
     /// What the sampler carries from one reading to the next: the primary
     /// PHC<->RAW window and, over the same span, the tracker that keeps
     /// raw_line() for the sleeps.
@@ -358,6 +386,33 @@ class PtpTimeBridge : public PtpTimeBridgeBase
         /// window was started or last cleared. A fit is published as a fit
         /// of this epoch.
         uint64_t epoch{0};
+        /// The step reports' watch (BridgeSamplingParams::step_report_ns): the PHC less RAW at the last sample on
+        /// the PHC's timescale, and a jump seen once, reported when the next sample confirms it.
+        struct StepWatch
+        {
+            bool primed{false};
+            int64_t base_offset_ns{0};
+            int64_t base_raw_ns{0};
+            std::optional<PhcStep> candidate{};
+
+            double base_rate{1.0};  ///< the fitted PHC/RAW rate then: a jumped sample in the fit does not move it
+
+            /// The sample of the PHC's @p phc_ns at RAW's @p raw_ns, when the fitted rate was @p rate, the one to
+            /// compare the next with.
+            void rebase(int64_t const raw_ns, int64_t const phc_ns, double const rate) noexcept
+            {
+                primed = true;
+                base_offset_ns = phc_ns - raw_ns;
+                base_raw_ns = raw_ns;
+                base_rate = rate > 0.0 ? rate : 1.0;
+            }
+            /// The PHC's move against RAW from the base to RAW's @p raw_ns at the base's rate, ns.
+            [[nodiscard]] auto drift_over(int64_t const raw_ns) const noexcept -> int64_t
+            {
+                return std::llround((base_rate - 1.0) * static_cast<double>(raw_ns - base_raw_ns));
+            }
+        };
+        StepWatch steps{};
     };
 
     /// Set the bridge up to be told its readings instead of taking them on
@@ -600,6 +655,24 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// Samples the primary window needs before its fit is published.
     [[nodiscard]] auto min_samples_for_fit() const noexcept -> size_t;
 
+    /// The step watch of @p state told the PHC's @p phc_ns read at RAW's @p raw_ns: a jump of step_report_ns or more,
+    /// against RAW at the fitted rate, confirmed by the next sample, is queued and wakes step_fd() (sampler thread).
+    void watch_step(SamplerState::StepWatch& watch, int64_t raw_ns, int64_t phc_ns, int64_t bracket_ns) noexcept;
+    /// @p step queued and step_fd() woken, and a new epoch begun so the published line moves by it at once (sampler
+    /// thread).
+    void report_step(PhcStep const& step) noexcept;
+    /// Whether @p watch compares a sample at RAW's @p raw_ns with its base: one within MAX_STEP_GAP_SAMPLES of it; past
+    /// the gap the sample becomes the base (a sample with a bracket over a quarter of step_report_ns is never used).
+    [[nodiscard]] auto step_comparable(SamplerState::StepWatch const& watch, int64_t raw_ns) const noexcept -> bool;
+    /// A sampling's @p params in force, no reset requested, step_fd() opened when its step reports are on (its error).
+    [[nodiscard]] auto adopt_params(BridgeSamplingParams const& params) noexcept -> Status;
+    /// One reading's PHC sample: accepted into the window, watched for a step, the line refitted when enough are in.
+    void follow_phc_sample(SamplerState& state, Reading const& reading);
+    /// step_fd() opened when step reports are on and it is not yet; the eventfd's error when it cannot be.
+    [[nodiscard]] auto open_step_wake() noexcept -> Status;
+    /// step_fd()'s count read back to zero.
+    void clear_step_wake() noexcept;
+
     /// An empty sampler state of the bridge's present epoch.
     [[nodiscard]] auto new_sampler_state() -> SamplerState;
 
@@ -663,6 +736,9 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     std::array<std::atomic<uint64_t>, BRACKET_CLASSES> bracket_classes_{};  ///< every bracket by bracket_class()
     std::atomic<uint64_t> step_count_{0};                                   ///< step/discontinuity epoch-resets
     std::atomic<int64_t> last_step_residual_ns_{0};                         ///< max_residual that triggered the last step
+    itc::MessagePipe<PhcStep, STEP_QUEUE, itc::Policy::Fifo> steps_;        ///< sampler -> one consumer
+    std::atomic<uint64_t> dropped_steps_{0};                                ///< steps a full queue had no room for
+    int step_fd_{-1};                                                       ///< the eventfd step reports wake
 };
 
 }  // namespace statusbar::ptpclient
