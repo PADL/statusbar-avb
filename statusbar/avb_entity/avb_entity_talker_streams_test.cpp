@@ -12,6 +12,7 @@
 
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
+#include "statusbar/avtp/avtp_am824.hpp"
 #include "statusbar/avtp/avtp_crf.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/logging/logging.hpp"
@@ -2097,6 +2098,286 @@ TEST(talker_port, aaf_frame_is_the_tagged_frame_send_vlan_builds)
     EXPECT_TRUE(second.has_value());
     EXPECT_TRUE(same_bytes(second->frame, vlan_frame(std::span{expected}.first(len2), 0x123, 3)));
     EXPECT_EQ(slot->tx_packets, uint64_t{2});
+}
+
+namespace {
+
+/// The AVTPDU's mr bit and sequence_num of a frame the talker committed (tagged: the AVTPDU at octet 18).
+auto numbering_in_frame(std::span<uint8_t const> const frame) -> std::pair<bool, uint8_t>
+{
+    constexpr size_t AVTPDU = 18;
+    EXPECT_TRUE(frame.size() > AVTPDU + 2);
+    return frame.size() > AVTPDU + 2 ? std::pair{(frame[AVTPDU + 1] & 0x08U) != 0, frame[AVTPDU + 2]}
+                                     : std::pair{false, uint8_t{0}};
+}
+
+}  // namespace
+
+// A redundant pair: once numbered alike, each AVTPDU of one leg carries the sequence_num and mr of the other's, through
+// a restart asked of both and the hold after it; a slot named twice is refused.
+TEST(talker_port, a_stream_numbered_as_another_sends_its_sequence_and_mr_alike)
+{
+    avb_entity::StreamPort port;
+    auto& wire = open_test_port(port);
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 96'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+    auto first_spec = spec_of(0, 0x020702200200C000ULL);
+    auto second_spec = spec_of(1, 0x020702200200C000ULL);
+    first_spec.redundant_peer = 1;
+    second_spec.redundant_peer = 0;
+    EXPECT_TRUE(talker.open_stream(first_spec, kStreamId, kDest).has_value());
+    EXPECT_TRUE(talker.open_stream(second_spec, tsn::StreamId{kPortMac, 8}, kDest).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* const first = talker.slot_for(0);
+    auto* const second = talker.slot_for(1);
+    if (first == nullptr || second == nullptr) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    EXPECT_TRUE(talker.toggle_media_clock_restart(0).has_value());
+    for (uint64_t k = 0; k < 3; ++k) {  // the first goes ahead: mr toggled, sequence_num 3 on
+        EXPECT_TRUE(talker.transmit_aaf_raw(*first, k * 12, k * 125'000, 12, render));
+    }
+    while (wire.pop_tx()) {
+    }
+    EXPECT_TRUE(talker.copy_numbering(*first, *second));
+    EXPECT_TRUE(talker.toggle_media_clock_restart(0).has_value());
+    EXPECT_TRUE(talker.toggle_media_clock_restart(1).has_value());
+    bool toggled = false;
+    for (uint64_t k = 3; k < 3 + avb_entity::TalkerStreams::MR_HOLD_PDUS; ++k) {
+        EXPECT_TRUE(talker.transmit_aaf_raw(*first, k * 12, k * 125'000, 12, render));
+        EXPECT_TRUE(talker.transmit_aaf_raw(*second, k * 12, k * 125'000, 12, render));
+        auto const a = wire.pop_tx();
+        auto const b = wire.pop_tx();
+        EXPECT_TRUE(a && b && numbering_in_frame(a->frame) == numbering_in_frame(b->frame));
+        toggled = toggled || (a && !numbering_in_frame(a->frame).first);
+    }
+    EXPECT_TRUE(toggled);  // the restart asked of both toggled both at one AVTPDU, after the hold
+    EXPECT_FALSE(talker.copy_numbering(*first, *first));
+}
+
+namespace {
+
+constexpr uint64_t AM824_8CH_48K = 0x00A0020840000800ULL;
+constexpr uint64_t AAF_INT32_8CH_96K = 0x020702200200C000ULL;
+constexpr uint64_t CRF_48K = 0x041060010000BB80ULL;
+
+/// Two talker streams on one test port, as `formats` gives them, a redundant pair unless not `pair`.
+struct TwoStreams
+{
+    explicit TwoStreams(std::pair<uint64_t, uint64_t> const formats, bool const pair = true)
+        : wire{open_test_port(port)}
+    {
+        auto first_spec = spec_of(0, formats.first);
+        auto second_spec = spec_of(1, formats.second);
+        if (pair) {
+            first_spec.redundant_peer = 1;
+            second_spec.redundant_peer = 0;
+        }
+        EXPECT_TRUE(talker.open_stream(first_spec, kStreamId, kDest).has_value());
+        EXPECT_TRUE(talker.open_stream(second_spec, tsn::StreamId{kPortMac, 8}, kDest).has_value());
+        EXPECT_TRUE(talker.open_tx(port).has_value());
+    }
+
+    /// Both slots, or nothing when either did not open.
+    [[nodiscard]] auto slots() -> std::optional<std::pair<avb_entity::TalkerStreamSlot*, avb_entity::TalkerStreamSlot*>>
+    {
+        auto* const first = talker.slot_for(0);
+        auto* const second = talker.slot_for(1);
+        EXPECT_TRUE(first != nullptr && second != nullptr);
+        return first != nullptr && second != nullptr ? std::optional{std::pair{first, second}} : std::nullopt;
+    }
+    /// The AVTPDU of the next frame the port committed, empty for none.
+    auto next_pdu() -> std::vector<uint8_t>
+    {
+        auto const frame = wire.pop_tx();
+        EXPECT_TRUE(frame && frame->frame.size() > VLAN_HEADER_LENGTH + 4);
+        return frame ? std::vector<uint8_t>(frame->frame.begin() + VLAN_HEADER_LENGTH, frame->frame.end()) : std::vector<uint8_t>{};
+    }
+    void drop_sent()
+    {
+        while (wire.pop_tx()) {
+        }
+    }
+
+    avb_entity::StreamPort port;
+    net::TestPortContext& wire;
+    ptpclient::MediaClockGenerator const media_clock{};
+    std::atomic<int64_t> const last_gptp_ns{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000, .vlan_id = 2, .stream_pcp = 3},
+        media_clock,
+        last_gptp_ns,
+        std::pmr::get_default_resource()};
+};
+
+/// An AVTPDU's sequence_num (octet 2) and, for an AM824 one, its CIP DBC (IEC 61883-1: octet 3 of the CIP header).
+auto sequence_in_pdu(std::span<uint8_t const> const pdu) -> uint8_t
+{
+    return pdu.size() > 2 ? pdu[2] : uint8_t{0};
+}
+auto dbc_in_pdu(std::span<uint8_t const> const pdu) -> uint8_t
+{
+    constexpr size_t DBC = avtp::AvtpStreamHeader::LENGTH + 3;
+    return pdu.size() > DBC ? pdu[DBC] : uint8_t{0};
+}
+
+}  // namespace
+
+// AM824 streams sent as copies: once numbered alike, the copy's next AVTPDU carries the sequence_num and the DBC the
+// other's does (IEC 61883-6: the DBC counts data blocks sent).
+TEST(talker_port, an_am824_stream_numbered_as_another_carries_its_dbc)
+{
+    TwoStreams two{{AM824_8CH_48K, AM824_8CH_48K}};
+    auto const slots = two.slots();
+    if (!slots) {
+        return;
+    }
+    auto const [first, second] = *slots;
+    std::array<float, 6 * 8> const silence{};
+    for (int k = 0; k < 5; ++k) {
+        two.talker.transmit_am824(*first, realtime::GptpClock0::from_ns(k * 125'000LL), 6, silence);
+    }
+    two.drop_sent();
+    EXPECT_TRUE(two.talker.copy_numbering(*first, *second));
+    two.talker.transmit_am824(*first, realtime::GptpClock0::from_ns(625'000), 6, silence);
+    two.talker.transmit_am824(*second, realtime::GptpClock0::from_ns(625'000), 6, silence);
+    auto const a = two.next_pdu();
+    auto const b = two.next_pdu();
+    EXPECT_EQ(sequence_in_pdu(a), uint8_t{5});
+    EXPECT_EQ(sequence_in_pdu(b), sequence_in_pdu(a));
+    EXPECT_EQ(dbc_in_pdu(a), uint8_t{30});  // five AVTPDUs of six blocks
+    EXPECT_EQ(dbc_in_pdu(b), dbc_in_pdu(a));
+}
+
+// CRF streams sent as copies: once numbered alike, the copy's next AVTPDU carries the other's sequence_num.
+TEST(talker_port, a_crf_stream_numbered_as_another_carries_its_sequence)
+{
+    TwoStreams two{{CRF_48K, CRF_48K}};
+    auto const slots = two.slots();
+    if (!slots) {
+        return;
+    }
+    auto const [first, second] = *slots;
+    std::array<uint64_t, 1> const timestamp{1'000'000};
+    for (int k = 0; k < 4; ++k) {
+        EXPECT_TRUE(two.talker.transmit_crf_raw(*first, timestamp));
+    }
+    two.drop_sent();
+    EXPECT_TRUE(two.talker.copy_numbering(*first, *second));
+    EXPECT_TRUE(two.talker.transmit_crf_raw(*first, timestamp));
+    EXPECT_TRUE(two.talker.transmit_crf_raw(*second, timestamp));
+    auto const a = two.next_pdu();
+    EXPECT_EQ(sequence_in_pdu(a), uint8_t{4});
+    EXPECT_EQ(sequence_in_pdu(two.next_pdu()), sequence_in_pdu(a));
+}
+
+// Streams of two kinds (a re-shape between AAF and AM824 half done): the copy still carries the sequence_num, and the
+// AAF stream's sample count becomes the AM824 stream's DBC, as a re-shape carries them over.
+TEST(talker_port, a_stream_of_another_kind_numbered_as_another_carries_its_sequence_and_count)
+{
+    TwoStreams two{{AAF_INT32_8CH_96K, AM824_8CH_48K}};
+    auto const slots = two.slots();
+    if (!slots) {
+        return;
+    }
+    auto const [first, second] = *slots;
+    std::array<float, 12 * 8> const aaf_silence{};
+    for (int k = 0; k < 3; ++k) {
+        two.talker.transmit_aaf(*first, realtime::GptpClock0::from_ns(k * 125'000LL), 12, aaf_silence);
+    }
+    two.drop_sent();
+    EXPECT_EQ(first->aaf->running_sample_count, uint32_t{36});
+    EXPECT_TRUE(two.talker.copy_numbering(*first, *second));
+    std::array<float, 6 * 8> const silence{};
+    two.talker.transmit_am824(*second, realtime::GptpClock0::from_ns(375'000), 6, silence);
+    auto const b = two.next_pdu();
+    EXPECT_EQ(sequence_in_pdu(b), uint8_t{3});
+    EXPECT_EQ(dbc_in_pdu(b), uint8_t{36});
+}
+
+// A restart asked between the primary's AVTPDU and the secondary's, once both were numbered alike: neither toggles mr
+// at that AVTPDU, both toggle at the next, so the secondary is never an AVTPDU ahead (Milan v1.3 Annex D).
+TEST(talker_port, a_restart_asked_between_the_legs_sends_toggles_both_at_the_next_pdu)
+{
+    TwoStreams two{{AAF_INT32_8CH_96K, AAF_INT32_8CH_96K}};
+    auto const slots = two.slots();
+    if (!slots) {
+        return;
+    }
+    auto const [first, second] = *slots;
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    std::vector<std::pair<bool, bool>> mr;
+    for (uint64_t k = 0; k < 4; ++k) {
+        EXPECT_TRUE(two.talker.copy_numbering(*first, *second));
+        EXPECT_TRUE(two.talker.transmit_aaf_raw(*first, k * 12, k * 125'000, 12, render));
+        if (k == 1) {
+            EXPECT_TRUE(two.talker.toggle_media_clock_restart(0).has_value());
+        }
+        EXPECT_TRUE(two.talker.transmit_aaf_raw(*second, k * 12, k * 125'000, 12, render));
+        auto const a = two.next_pdu();
+        auto const b = two.next_pdu();
+        mr.emplace_back((a[1] & 0x08U) != 0, (b[1] & 0x08U) != 0);
+    }
+    EXPECT_TRUE(mr == (std::vector<std::pair<bool, bool>>{{false, false}, {false, false}, {true, true}, {true, true}}));
+}
+
+// Streams that are not each other's redundant peers count their restarts apart: one is never numbered as the other.
+TEST(talker_port, streams_that_are_not_a_pair_are_not_numbered_alike)
+{
+    TwoStreams two{{AAF_INT32_8CH_96K, AAF_INT32_8CH_96K}, false};
+    auto const slots = two.slots();
+    EXPECT_TRUE(slots && !two.talker.copy_numbering(*slots->first, *slots->second));
+}
+
+// A redundant pair's legs count their restarts on one counter: a restart asked of the secondary is the primary's too.
+TEST(talker_port, a_pair_counts_its_restarts_once)
+{
+    TwoStreams two{{AAF_INT32_8CH_96K, AAF_INT32_8CH_96K}};
+    EXPECT_TRUE(two.talker.toggle_media_clock_restart(1).has_value());
+    EXPECT_EQ(two.talker.media_clock_restart_requests(0), uint32_t{1});
+    EXPECT_EQ(two.talker.media_clock_restart_requests(1), uint32_t{1});
+    TwoStreams apart{{AAF_INT32_8CH_96K, AAF_INT32_8CH_96K}, false};
+    EXPECT_TRUE(apart.talker.toggle_media_clock_restart(1).has_value());
+    EXPECT_EQ(apart.talker.media_clock_restart_requests(0), uint32_t{0});
+}
+
+// Milan v1.3 Annex D: a redundant pair is one stream sent twice. A restart asked of one stream alone is owed by both,
+// so a copy of the other's numbering does not erase it: both toggle mr at one AVTPDU, once.
+TEST(talker_port, a_restart_asked_of_either_of_a_pair_toggles_both_once)
+{
+    TwoStreams two{{AAF_INT32_8CH_96K, AAF_INT32_8CH_96K}};
+    auto const slots = two.slots();
+    if (!slots) {
+        return;
+    }
+    auto const [first, second] = *slots;
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    auto const mr_changes = [&](uint16_t const asked) {
+        EXPECT_TRUE(two.talker.toggle_media_clock_restart(asked).has_value());
+        size_t changes = 0;
+        bool last = first->mr;
+        for (uint64_t k = 0; k < 2 * avb_entity::TalkerStreams::MR_HOLD_PDUS; ++k) {
+            EXPECT_TRUE(two.talker.copy_numbering(*first, *second));
+            EXPECT_TRUE(two.talker.transmit_aaf_raw(*first, k * 12, k * 125'000, 12, render));
+            EXPECT_TRUE(two.talker.transmit_aaf_raw(*second, k * 12, k * 125'000, 12, render));
+            auto const a = two.next_pdu();
+            auto const b = two.next_pdu();
+            EXPECT_TRUE(
+                a.size() > 1 && b.size() > 1 && sequence_in_pdu(a) == sequence_in_pdu(b) && (a[1] & 0x08U) == (b[1] & 0x08U));
+            changes += ((a[1] & 0x08U) != 0) != last ? 1U : 0U;
+            last = (a[1] & 0x08U) != 0;
+        }
+        return changes;
+    };
+    EXPECT_EQ(mr_changes(1), size_t{1});  // asked of the destination alone
+    EXPECT_EQ(mr_changes(0), size_t{1});  // asked of the source alone
 }
 
 namespace {
