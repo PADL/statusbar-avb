@@ -234,7 +234,8 @@ class AvbEntityKit
     /// Idempotent while the link is up (the probe is not restarted); a Link Down, or stop(), ends that state.
     ///
     /// Each takes the AVB interface the event is of (config.further_interfaces: 1 and on); the forms without one
-    /// are interface 0's. Each interface's MAAP acquirer follows its link; the AVB_INTERFACE counters, interface 0's.
+    /// are interface 0's. Each interface's MAAP acquirer follows its link; the AVB_INTERFACE counters, interface 0's;
+    /// its stream port's carrier (StreamPort::set_carrier()), each.
     void on_link_up(uint16_t avb_interface, TimePoint time);
     void on_link_down(uint16_t avb_interface, TimePoint time);
     void on_link_up(TimePoint const time) { on_link_up(0, time); }
