@@ -360,6 +360,30 @@ TEST(stream_port, at_the_kick_frames_kicked_elsewhere_are_forgotten_and_a_reset_
     EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{0});
 }
 
+// Without a carrier no frame counts late at the kick, however long the link was away (a driver may reset its queue
+// under the frames): they are forgotten unread. With the carrier back a frame kicked after its time counts again.
+TEST(stream_port, without_a_carrier_no_frame_counts_late_at_the_kick)
+{
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 4}}, true, /*late_at_kick=*/true).has_value());
+    int64_t phc = KICK_T;
+    port.set_phc_clock([&phc] { return phc; });
+    EXPECT_TRUE(port.carrier());
+    port.set_carrier(false);
+    EXPECT_TRUE(commit_timed(port, KICK_T + 50'000));
+    EXPECT_TRUE(commit_timed(port, KICK_T + 100'000));
+    phc = KICK_T + 53'000'000;  // kicked after an adapter reset
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{0});
+    EXPECT_FALSE(port.kick_check().holding());
+    EXPECT_EQ(port.test_port()->tx_flushes(), size_t{1});
+    port.set_carrier(true);
+    EXPECT_TRUE(commit_timed(port, KICK_T + 53'050'000));
+    phc = KICK_T + 53'060'000;
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});
+}
+
 // With a kick clock, the commits read the PHC clock (a reading cached at the tick's start) and the kick reads the kick
 // clock, once, with a frame held: a frame on time at the cached reading counts late at the kick clock's.
 TEST(stream_port, the_kick_is_checked_against_the_kick_clock_when_one_is_set)
