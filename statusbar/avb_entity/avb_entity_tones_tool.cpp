@@ -12,10 +12,10 @@
 //
 // Usage: statusbar-avb-tones --interface=eth0 --descriptor-storage=entity_audio_tones_aaf.bin
 //
-// This source makes two programs. Linked with avb_entity_tones_local_output_none.cpp it is
-// statusbar-avb-tones. Linked with avb_entity_tones_local_output_pipewire.cpp it is
+// This source makes two programs. Linked with avb_entity_tones_local_audio_none.cpp it is
+// statusbar-avb-tones. Linked with avb_entity_tones_local_audio_pipewire.cpp it is
 // statusbar-avb-tones-pipewire, which also plays what its outputs carry to a PipeWire sink
-// (avb_entity_tones_local_output.hpp).
+// (avb_entity_tones_local_audio.hpp).
 //
 // The main loop, the common arguments, PTP and the telemetry are the shared kit runner's
 // (avb_entity_runner.hpp).
@@ -23,7 +23,7 @@
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_runner.hpp"
 #include "statusbar/avb_entity/avb_entity_tones.hpp"
-#include "statusbar/avb_entity/avb_entity_tones_local_output.hpp"
+#include "statusbar/avb_entity/avb_entity_tones_local_audio.hpp"
 #include "statusbar/avb_entity/avb_entity_version.hpp"
 #include "statusbar/config/config.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -48,13 +48,13 @@ namespace {
 using namespace statusbar;
 using Entity = avb_entity::AvbEntityTones;
 
-using LocalOutput = avb_entity::TonesLocalOutput;
+using LocalAudio = avb_entity::TonesLocalAudio;
 
 struct Config
 {
     ptpclient::PtpAppConfig ptp_app;
     avb_entity::EntityToolOptions tool;
-    avb_entity::TonesLocalOutputOptions output;
+    avb_entity::TonesLocalAudioOptions local;
 
     avb_entity::AvbEntityAudioIOConfig entity{
         // entity_id / entity_name: derived from the interface and the host name in main() unless
@@ -107,12 +107,12 @@ void add_input_args(args::ArgumentSpecs& specs, Config& config)
         [&](auto v) { config.entity.input_mix_delay_ns = v; });
 }
 
-/// The audio's arguments: the tones, the inputs, and this build's local output.
+/// The audio's arguments: the tones, the inputs, and this build's local audio.
 void add_audio_args(args::ArgumentSpecs& specs, Config& config)
 {
     add_tone_args(specs, config);
     add_input_args(specs, config);
-    avb_entity::add_tones_local_output_args(specs, config.output);
+    avb_entity::add_tones_local_audio_args(specs, config.local);
 }
 
 auto build_arg_specs(Config& config) -> args::ArgumentSpecs
@@ -141,7 +141,7 @@ void print_usage(char const* program_name, args::ArgumentSpecs const& specs)
     std::string description{
         "AVB Entity Tones Tool\n"
         "Runs the tones of an audio model, each set by the model's tone controls, with its AAF inputs mixed in."};
-    description += avb_entity::tones_local_output_summary();
+    description += avb_entity::tones_local_audio_summary();
     config::default_print_usage(program_name, specs, description, examples);
     std::print(stderr, "\nPress Ctrl-C to stop.\n");
 }
@@ -228,34 +228,34 @@ auto packet_period_ns(Entity const& entity) -> int64_t
     return static_cast<int64_t>(avb_entity::ClassA96k::PACKET_INTERVAL_NS) * static_cast<int64_t>(entity.config().packets_per_wake);
 }
 
-/// What the shared runner's loop needs of this program: its entity, its options and its local output.
+/// What the shared runner's loop needs of this program: its entity, its options and its local audio.
 struct Run
 {
     Entity& entity;
     Config const& config;
-    LocalOutput& output;
+    LocalAudio& local;
 };
 
 /// The runner's shutdown, once the media timer has stopped: the TX kicker stopped, and the local
-/// output ended while it still holds audio.
+/// audio ended while it still holds audio.
 template <typename Kicker>
-void stop_kicker_and_output(Kicker& tx_kicker, LocalOutput& output)
+void stop_kicker_and_local_audio(Kicker& tx_kicker, LocalAudio& local)
 {
     (void)tx_kicker.stop();  // it is stopped either way: stop() refuses only a timer that is not running
-    output.stop();
+    local.stop();
 }
 
 /// The shared runner's main loop with the TX kicker around it (when the frames are spread), and the
-/// local output looked at each time round.
+/// local audio looked at each time round.
 auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, Run const& run) -> avb_entity::MainLoopResult
 {
     auto tx_kicker = avb_entity::make_tx_kicker(run.entity, ctx);
     avb_entity::start_tx_kicker(tx_kicker, run.entity, ctx);
-    auto& output = run.output;
+    auto& local = run.local;
     avb_entity::EntityRunnerHooks const hooks{
-        .poll = [&output]() { output.poll(sm::Clock::now()); },
-        .extra_telemetry = [&output]() { output.print_state(); },
-        .stop_timers = [&tx_kicker, &output]() { stop_kicker_and_output(tx_kicker, output); }};
+        .poll = [&local]() { local.poll(sm::Clock::now()); },
+        .extra_telemetry = [&local]() { local.print_state(); },
+        .stop_timers = [&tx_kicker, &local]() { stop_kicker_and_local_audio(tx_kicker, local); }};
     return avb_entity::run_entity_main_loop(reactor, ctx, run.entity, run.config.tool, packet_period_ns(run.entity), hooks);
 }
 
@@ -300,8 +300,8 @@ auto entity_ptp(Entity const& entity, Config& config) -> StatusValue<ptpclient::
 }
 
 /// @p entity on a reactor of its own: started, given PTP, run until shutdown and stopped, with
-/// @p output looked at as it runs. The exit code.
-auto run_entity(Entity& entity, Config& config, LocalOutput& output) -> int
+/// @p local looked at as it runs. The exit code.
+auto run_entity(Entity& entity, Config& config, LocalAudio& local) -> int
 {
     itc::StopToken shutdown_flag{};
     net::MessageReactor reactor{shutdown_flag, avb_entity::entity_reactor_clock(entity), 10};
@@ -312,21 +312,21 @@ auto run_entity(Entity& entity, Config& config, LocalOutput& output) -> int
     if (!ctx_result) {
         return ptp_setup_failed(entity, ctx_result.error());
     }
-    return loop_then_stop(reactor, *ctx_result, Run{.entity = entity, .config = config, .output = output});
+    return loop_then_stop(reactor, *ctx_result, Run{.entity = entity, .config = config, .local = local});
 }
 
-/// @p entity run with this build's local output, which is made first and ended after the entity has
+/// @p entity run with this build's local audio, which is made first and ended after the entity has
 /// stopped. The exit code.
-auto run_with_local_output(Entity& entity, Config& config) -> int
+auto run_with_local_audio(Entity& entity, Config& config) -> int
 {
-    auto output = avb_entity::make_tones_local_output(config.output, entity);
-    if (!output) {
-        std::print(stderr, "Error: Failed to make the local output: {}\n", output.error().message());
+    auto local = avb_entity::make_tones_local_audio(config.local, entity);
+    if (!local) {
+        std::print(stderr, "Error: Failed to make the local audio: {}\n", local.error().message());
         return EXIT_FAILURE;
     }
-    int const exit_code = run_entity(entity, config, **output);
-    (*output)->stop();  // an entity that did not get as far as its main loop left it running
-    (*output)->print_state();
+    int const exit_code = run_entity(entity, config, **local);
+    (*local)->stop();  // an entity that did not get as far as its main loop left it running
+    (*local)->print_state();
     return exit_code;
 }
 
@@ -341,7 +341,7 @@ auto make_and_run_entity(Config& config) -> int
         return EXIT_FAILURE;
     }
     print_entity_config(config, **entity_result);
-    return run_with_local_output(**entity_result, config);
+    return run_with_local_audio(**entity_result, config);
 }
 
 }  // namespace

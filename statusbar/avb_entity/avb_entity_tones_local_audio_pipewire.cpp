@@ -13,7 +13,7 @@
 #include "statusbar/audio_pipewire/audio_pipewire.hpp"
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_channel_fold.hpp"
-#include "statusbar/avb_entity/avb_entity_tones_local_output.hpp"
+#include "statusbar/avb_entity/avb_entity_tones_local_audio.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -59,7 +59,7 @@ auto ms_of(double const frames, uint32_t const rate_hz) noexcept -> double
     return (frames * 1000.0) / static_cast<double>(rate_hz);
 }
 
-class PipewireOutput final : public TonesLocalOutput
+class PipewireOutput final : public TonesLocalAudio
 {
   public:
     PipewireOutput(AvbEntityTones& entity, ChannelFold fold, std::unique_ptr<PipewirePlayback> playback, std::string sink)
@@ -215,7 +215,7 @@ void PipewireOutput::print_state() const
 
 /// The ring and its loop from @p options, at @p rate_hz: the library's own but for the rate, the
 /// channels and the fill.
-auto match_config(TonesLocalOutputOptions const& options, uint32_t const rate_hz) -> audio::RateMatchConfig
+auto match_config(TonesLocalAudioOptions const& options, uint32_t const rate_hz) -> audio::RateMatchConfig
 {
     auto match = PipewireRateMatchedConfig{}.match;
     match.sample_rate_hz = static_cast<int32_t>(rate_hz);
@@ -225,7 +225,7 @@ auto match_config(TonesLocalOutputOptions const& options, uint32_t const rate_hz
 }
 
 /// The playback's configuration from @p options, at @p entity's rate.
-auto playback_config(TonesLocalOutputOptions const& options, AvbEntityTones const& entity) -> PipewireRateMatchedConfig
+auto playback_config(TonesLocalAudioOptions const& options, AvbEntityTones const& entity) -> PipewireRateMatchedConfig
 {
     PipewireRateMatchedConfig config;
     config.match = match_config(options, entity.sample_rate_hz());
@@ -236,7 +236,7 @@ auto playback_config(TonesLocalOutputOptions const& options, AvbEntityTones cons
 }
 
 /// The fold of @p entity's channels onto the output's.
-auto fold_of(TonesLocalOutputOptions const& options, AvbEntityTones const& entity) -> StatusValue<ChannelFold>
+auto fold_of(TonesLocalAudioOptions const& options, AvbEntityTones const& entity) -> StatusValue<ChannelFold>
 {
     return ChannelFold::create(
         ChannelFoldConfig{
@@ -249,8 +249,8 @@ auto fold_of(TonesLocalOutputOptions const& options, AvbEntityTones const& entit
 
 /// The output of @p fold and @p playback, with @p entity telling it its audio.
 auto listening_output(
-    TonesLocalOutputOptions const& options, AvbEntityTones& entity, ChannelFold fold, std::unique_ptr<PipewirePlayback> playback)
-    -> StatusValue<std::unique_ptr<TonesLocalOutput>>
+    TonesLocalAudioOptions const& options, AvbEntityTones& entity, ChannelFold fold, std::unique_ptr<PipewirePlayback> playback)
+    -> StatusValue<std::unique_ptr<TonesLocalAudio>>
 {
     std::string sink = options.target.empty() ? std::string{"the default sink"} : options.target;
     auto output = std::make_unique<PipewireOutput>(entity, std::move(fold), std::move(playback), std::move(sink));
@@ -258,7 +258,7 @@ auto listening_output(
     if (!listening) {
         return failure(listening.error());
     }
-    return success(std::unique_ptr<TonesLocalOutput>{std::move(output)});
+    return success(std::unique_ptr<TonesLocalAudio>{std::move(output)});
 }
 
 }  // namespace
@@ -268,12 +268,12 @@ auto tones_program_name() noexcept -> char const*
     return "statusbar-avb-tones-pipewire";
 }
 
-auto tones_local_output_summary() noexcept -> char const*
+auto tones_local_audio_summary() noexcept -> char const*
 {
     return "\nWhat the entity's outputs carry is also played to a PipeWire sink, on every channel of it.";
 }
 
-void add_tones_local_output_args(args::ArgumentSpecs& specs, TonesLocalOutputOptions& options)
+void add_tones_local_audio_args(args::ArgumentSpecs& specs, TonesLocalAudioOptions& options)
 {
     specs.add<uint32_t>(
         "pipewire.channels",
@@ -297,8 +297,8 @@ void add_tones_local_output_args(args::ArgumentSpecs& specs, TonesLocalOutputOpt
         });
 }
 
-auto make_tones_local_output(TonesLocalOutputOptions const& options, AvbEntityTones& entity)
-    -> StatusValue<std::unique_ptr<TonesLocalOutput>>
+auto make_tones_local_audio(TonesLocalAudioOptions const& options, AvbEntityTones& entity)
+    -> StatusValue<std::unique_ptr<TonesLocalAudio>>
 {
     auto fold = fold_of(options, entity);
     if (!fold) {
