@@ -341,6 +341,38 @@ TEST(ptp_management, client_follows_servo_stability_from_time_sync)
     std::filesystem::remove_all(dir);
 }
 
+// Each TIME_STATUS_NP is told to the time status listener as it is handled, in order, repeats included, where the state
+// keeps only the latest and its listener hears nothing of it
+TEST(ptp_management, each_time_sync_notification_is_told_to_its_listener)
+{
+    auto const dir = socket_dir("time-status");
+    Ptp4l ptp4l{dir};
+    size_t reports = 0;
+    auto client = PtpManagementClient::create(
+        PtpManagementConfig{.uds_address = ptp4l.path, .servo_stability = ServoStability{.offset_ns = 1'000, .updates = 3}},
+        [&reports](PtpManagementState const&) { ++reports; });
+    EXPECT_TRUE(client.has_value());
+    if (!client) {
+        return;
+    }
+    auto& c = **client;
+    std::vector<int64_t> told;
+    c.set_time_status_listener([&told](TimeStatusNp const& status) { told.push_back(status.master_offset_ns); });
+    c.handle(PARENT_RESPONSE, 10);
+    size_t const before = reports;
+    for (int64_t const offset : {-5'000, -5'000, 300'000, 40}) {
+        c.handle(time_status_message(offset), 20);
+    }
+    EXPECT_TRUE((told == std::vector<int64_t>{-5'000, -5'000, 300'000, 40}));
+    EXPECT_TRUE(c.state().time_status && c.state().time_status->master_offset_ns == 40);
+    EXPECT_EQ(reports, before);  // the servo never settled: nothing else changed
+    c.set_time_status_listener({});
+    c.handle(time_status_message(7), 21);
+    EXPECT_EQ(told.size(), size_t{4});
+    client->reset();
+    std::filesystem::remove_all(dir);
+}
+
 // A ptp4l that has been its own grandmaster since it was found reads settled (nothing steers its clock); once it hears
 // a grandmaster it reads unsettled until the servo settles, so a LISTENING -> MASTER -> SLAVE re-lock opens nothing early.
 TEST(ptp_management, an_own_grandmaster_is_settled_only_until_another_is_followed)
