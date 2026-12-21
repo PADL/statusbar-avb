@@ -9,7 +9,9 @@
 # It is the `tones` kind at 48 kHz (see tones.toml: the same model, controls,
 # streams and Milan answers) with one thing added: the audio its stream outputs
 # carry, its eight tones with what its AAF inputs receive added, is also played
-# to a PipeWire sink of this host, an HDMI output for one.
+# to a PipeWire sink of this host, an HDMI output for one. With capture = true
+# below it also records from a PipeWire source of this host, a USB audio
+# interface's input for one, and adds that to its tones.
 #
 # Whose PipeWire: statusbar-avb-node.service runs as root and is told in
 # /etc/default/statusbar-avb-pipewire, which names a user's runtime directory.
@@ -55,8 +57,25 @@ talker_on_listener = true
 # target = ""
 # Milliseconds of audio held between the entity and PipeWire.
 # fill_ms = 22
-# The name other PipeWire programs show for the stream.
+# The name other PipeWire programs show for the stream; the capture's has
+# -capture after it.
 # node_name = "statusbar-avb-tones"
+#
+# What is captured from PipeWire and added to the tones at unity, on the stream
+# outputs and the sink alike. Off by default.
+# capture = false
+# Channels captured. They are spread onto the entity's eight: channel j gets
+# captured channel j mod N, so stereo puts left on the even channels and right
+# on the odd.
+# capture_channels = 2
+# The node.name of the source, as `wpctl inspect <id>` shows it. Empty follows
+# the user's default source. A named source is that source or none.
+# capture_target = ""
+# Milliseconds of audio held between PipeWire and the entity.
+# capture_fill_ms = 22
+# Record what a sink plays in place of a source: capture_target then names the
+# sink, and empty is the default sink.
+# capture_sink_monitor = false
 
 # The AAF inputs' audio, added to the tones; see tones.toml.
 # [mix]

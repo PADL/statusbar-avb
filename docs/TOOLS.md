@@ -47,7 +47,7 @@ A build with core's `STATUSBAR_LOGGING=OFF` compiles the diagnostics out.
 |---|---|---|
 | `statusbar-avb-audio-io` | Dual-format AVB entity: one AM824 and one AAF stream pair plus a CRF media clock. Streams a built-in test tone when nothing feeds it; optional inter-site UDP tunnel (`--udptun.*`). The entity the `statusbar-avb-entity` service runs. | Linux-only |
 | `statusbar-avb-tones` | The tones entity, for a device with no codec: the audio-tones-aaf model's tones on its AAF outputs, a CRF output, and what its AAF inputs receive added to the tones (input channel c to output channel c, the first eight channels of each); its CRF input sets the media clock rate when a controller selects it. The `tones` kind of `statusbar-avb-entity`. | Linux-only |
-| `statusbar-avb-tones-pipewire` | The tones entity again, which also plays what its stream outputs carry to a PipeWire sink, on every channel of the sink. Built only with `-DSTATUSBAR_AVB_ENABLE_PIPEWIRE=ON`, in the build tree; no package holds it. See "The tones entity to a PipeWire sink" below. | Linux-only |
+| `statusbar-avb-tones-pipewire` | The tones entity again, which also plays what its stream outputs carry to a PipeWire sink, on every channel of the sink, and with `--pipewire.capture` adds what PipeWire captures to its tones. Built only with `-DSTATUSBAR_AVB_ENABLE_PIPEWIRE=ON`; the `statusbar-avb-pipewire` package holds it. See "The tones entity to a PipeWire sink" below. | Linux-only |
 | `statusbar-avb-memory-map` | What the tones or audio entity holds once made from a model, part by part, as text, CSV or Markdown, and its budget check (MEMORY_BUDGET.md). Every platform. |
 | `statusbar-avb-tone-generator` | Talker-only entity: 8 channels of continuous sine tones (white piano keys from C4 by default) as AAF plus a CRF media clock, or AM824 + AAF + CRF, locked to gPTP. The entity the `statusbar-avb-tone-generator` service runs. | Linux-only |
 | `statusbar-avb-am824-aaf-bridge` | AM824 <-> AAF bridge, 96 kHz: an AM824 input's 8 channels out as AAF, an AAF input's (1 to 8) out as AM824, and a CRF output carrying the media clock, which follows the clock source a controller picks: the local clock (default), the AM824 input or the CRF input. The `am824-aaf-bridge` kind of `statusbar-avb-entity`. Its Mac-compatible model (`entity_am824_aaf_bridge_mac.bin`, model ID `70:b3:d5:ff:fe:ed:c0:05`) gives the AM824 input port a static AUDIO_MAP, which a Mac needs to send it audio, and keeps the AAF input's mappings dynamic; the shipped `am824-aaf-bridge.toml` holds the two lines that select it (`descriptor-storage` and `[entity] model_id`), commented out. With the model `entity_am824_to_aaf_48k.bin` it is the `am824-to-aaf-48k` kind: two AM824 inputs of 8 channels out as two AAF streams, 48 kHz, nothing the other way, CRF in and out, the media clock an AM824 input's unless a controller picks another. | Linux-only |
@@ -135,9 +135,11 @@ another). Its grandmaster comes from its own ptp4l's socket,
 `statusbar-avb-tones-pipewire` is `statusbar-avb-tones` with one thing
 added: the audio its stream outputs carry (the tones, with what the AAF
 inputs receive added) is also played to a PipeWire sink on the host, an
-HDMI output for one. It is the same entity on the network, with the same
-model and options. Its model is the 48 kHz one,
-`entity_audio_tones_aaf_48k.bin`, unless another is named.
+HDMI output for one. With `--pipewire.capture` it also takes audio from
+PipeWire and adds it to the tones (see "Capturing from PipeWire" below).
+It is the same entity on the network, with the same model and options.
+Its model is the 48 kHz one, `entity_audio_tones_aaf_48k.bin`, unless
+another is named.
 
 Build it with a statusbar-audio that has the PipeWire module:
 
@@ -194,6 +196,57 @@ PipeWire output: an input's sample reaches the sink's device 54.0 ms after its p
   presentation offset, fixed), the mean wait in the ring, and what
   PipeWire reports for its graph and the device's buffer. A display or a
   converter after the device adds its own, which is not in it.
+
+#### Capturing from PipeWire
+
+With `--pipewire.capture` the program also records from a PipeWire
+source, a USB audio interface's input for one, or from what a sink
+plays, and adds it to the tones of every packet at unity, before what
+the AAF inputs receive is added. The entity's stream outputs carry it,
+and so does its own PipeWire output. The tones stay: a controller turns
+them down with the tone controls where only the captured audio is
+wanted.
+
+```sh
+statusbar-avb-tones-pipewire --interface=eth0 --pipewire.capture \
+    --pipewire.capture_target=alsa_input.usb-0000-00.analog-stereo
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--pipewire.capture` | off | Capture from PipeWire and add it to the tones. |
+| `--pipewire.capture_channels` | 2 | Channels captured. They are spread onto the entity's eight so every one has content: channel j gets captured channel j mod N, so stereo puts left on the even channels and right on the odd. With more captured channels than the entity's, each entity channel takes the sum at a gain of one over the most any takes. |
+| `--pipewire.capture_target` | empty | The `node.name` of the source, as `wpctl inspect <id>` shows it. Empty follows the default source. A named source is that source or none, as the sink is. |
+| `--pipewire.capture_fill_ms` | 22 | Audio held between PipeWire and the entity. |
+| `--pipewire.capture_sink_monitor` | off | Record what a sink plays in place of a source: `--pipewire.capture_target` then names the sink, and empty is the default sink. |
+
+The capture stream is named after the playback one with `-capture`
+after it (`statusbar-avb-tones-capture`). The source's clock and the
+media clock are two clocks here too: a second rate-matched ring sits
+between them and steers PipeWire's resampler so it holds its fill. The
+capture is started, kept and tried again every 5 s as the playback is,
+and the entity's packets go out the same whatever it does: while the
+capture is not running each packet gets silence from it.
+
+Two more lines a second say what the input is doing:
+
+```
+PipeWire input: capturing  rate +7.9 ppm  fill 1057 (913 to 1149)  starts 1 underruns 0 too full 0 dropped 0 unspread 0 clipped 0
+PipeWire input: a sample the source's device took is in a packet made 54.0 ms later (PipeWire 21.3, ring 32.7)
+```
+
+- `rate`, `fill`, `starts`, `underruns`, `too full` and `dropped` are
+  the input ring's, as for the output; `dropped` counts captured audio
+  the ring had no room for.
+- `unspread` counts packets whose audio the capture could not be added
+  to, which should stay 0.
+- `clipped` counts samples that the tones and the capture together took
+  past full scale, which were clipped to it. Turn the tones or the
+  source down when it climbs.
+- The second line is how old a captured sample is when it goes into a
+  packet: what PipeWire reports for the device's buffer and its graph,
+  and the mean wait in the ring. The packet's presentation time is a
+  presentation offset after that.
 
 It comes in a package of its own, `statusbar-avb-pipewire`, so that
 `statusbar-avb` depends on no PipeWire library. Build the packages with
