@@ -4,13 +4,14 @@
 
 /// @file avb_entity_tones_local_audio.hpp
 /// @brief A tones program's audio on the host it runs on: where it plays what its entity's outputs
-/// carry.
+/// carry, and what it adds to the tones from there.
 ///
 /// A build of the tones program (avb_entity_tones_tool.cpp) has one local audio, chosen by the
 /// source it is linked with: none (avb_entity_tones_local_audio_none.cpp), which is
 /// statusbar-avb-tones, or PipeWire (avb_entity_tones_local_audio_pipewire.cpp), which is
 /// statusbar-avb-tones-pipewire. Its output is told each packet's audio by the entity
-/// (AvbEntityTones::set_on_output_audio), and it is looked at from the program's main loop.
+/// (AvbEntityTones::set_on_output_audio); its input, when it has one, adds to each packet's tones
+/// (AvbEntityTones::set_local_input). It is looked at from the program's main loop.
 
 #include "statusbar/args/args.hpp"
 #include "statusbar/avb_entity/avb_entity_tones.hpp"
@@ -36,6 +37,19 @@ struct TonesLocalAudioOptions
     uint32_t fill_ms{22};
     /// The name other programs show for the stream.
     std::string node_name{"statusbar-avb-tones"};
+
+    /// Whether there is an input: audio captured on the host, added to the tones at unity.
+    bool capture{false};
+    /// Channels captured. They are spread onto the entity's channels (ChannelSpread), so every one
+    /// has content: stereo puts left on the even channels and right on the odd.
+    uint32_t capture_channels{2};
+    /// The node.name of the source captured; empty for the default source.
+    std::string capture_target{};
+    /// The audio held between the input and the entity, in milliseconds.
+    uint32_t capture_fill_ms{22};
+    /// Whether what a sink plays is captured in place of a source: capture_target then names the
+    /// sink, and empty is the default sink.
+    bool capture_sink_monitor{false};
 };
 
 class TonesLocalAudio
@@ -62,7 +76,7 @@ class TonesLocalAudio
 
 /// The name of this build's program.
 [[nodiscard]] auto tones_program_name() noexcept -> char const*;
-/// One line, for the usage, on what this build's program plays to.
+/// A line or two, for the usage, on what this build's program plays to and captures.
 [[nodiscard]] auto tones_local_audio_summary() noexcept -> char const*;
 /// The arguments of this build's local audio added to @p specs, each read into @p options.
 void add_tones_local_audio_args(args::ArgumentSpecs& specs, TonesLocalAudioOptions& options);
