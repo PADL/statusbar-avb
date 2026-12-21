@@ -1062,6 +1062,22 @@ TEST(avb_entity_kit_maap, a_link_up_while_the_link_is_up_is_a_repeat_and_a_resta
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{8}}));
 }
 
+// A Link Down clears the carrier of the interface's stream port, so no frame counts late at its kicks while the link
+// is away (StreamPort::set_carrier()); the Link Up sets it again. The port has a carrier until told otherwise.
+TEST(avb_entity_kit, a_link_down_clears_the_carrier_of_its_stream_port)
+{
+    KitUnderTest kit{make_config(2, "milan13")};
+    EXPECT_TRUE(kit->stream_port().carrier());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    kit->on_link_up(TimePoint{std::chrono::seconds{2}});
+    EXPECT_TRUE(kit->stream_port().carrier());
+    kit->on_link_down(TimePoint{std::chrono::seconds{3}});
+    EXPECT_FALSE(kit->stream_port().carrier());
+    kit->on_link_up(TimePoint{std::chrono::seconds{4}});
+    EXPECT_TRUE(kit->stream_port().carrier());
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{5}}));
+}
+
 TEST(avb_entity_kit_maap, the_first_entity_available_waits_for_the_talker_addresses)
 {
     // A Milan listener that receives ENTITY_AVAILABLE while the block is still
