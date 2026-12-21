@@ -49,6 +49,17 @@ find_package(statusbar-audio REQUIRED)
 find_package(statusbar-core REQUIRED)
 find_package(statusbar-crypto REQUIRED)
 
+# The programs that play to PipeWire. The PipeWire dependency is
+# statusbar-audio's: they need one built with STATUSBAR_ENABLE_PIPEWIRE=ON.
+option(STATUSBAR_AVB_ENABLE_PIPEWIRE
+       "Build the entity programs that play through PipeWire" OFF)
+if(STATUSBAR_AVB_ENABLE_PIPEWIRE AND NOT TARGET statusbar::audio_pipewire)
+  message(
+    FATAL_ERROR
+      "STATUSBAR_AVB_ENABLE_PIPEWIRE needs a statusbar-audio built with STATUSBAR_ENABLE_PIPEWIRE=ON"
+  )
+endif()
+
 add_subdirectory(statusbar)
 
 # Export each module target under the short statusbar::<name> form, so dependent

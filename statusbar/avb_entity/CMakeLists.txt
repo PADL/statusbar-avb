@@ -224,7 +224,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(GLOBAL APPEND PROPERTY STATUSBAR_INSTALL_TARGETS
                                       avb_entity_tone_generator_tool)
 
-  add_executable(avb_entity_tones_tool avb_entity_tones_tool.cpp)
+  add_executable(avb_entity_tones_tool avb_entity_tones_tool.cpp
+                                       avb_entity_tones_local_output_none.cpp)
   target_link_libraries(avb_entity_tones_tool PRIVATE statusbar)
   # Default --descriptor-storage to the tones model shipped by the package
   # (generated in statusbar/tools/CMakeLists.txt).
@@ -237,6 +238,25 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                                                          statusbar-avb-tones)
   set_property(GLOBAL APPEND PROPERTY STATUSBAR_INSTALL_TARGETS
                                       avb_entity_tones_tool)
+
+  # The tones program again, playing what its outputs carry to a PipeWire sink
+  # as well (avb_entity_tones_local_output.hpp). Its model is the 48 kHz one
+  # unless another is named. Built in the build tree only: no package holds it
+  # yet.
+  if(STATUSBAR_AVB_ENABLE_PIPEWIRE)
+    add_executable(
+      avb_entity_tones_pipewire_tool avb_entity_tones_tool.cpp
+                                     avb_entity_tones_local_output_pipewire.cpp)
+    target_link_libraries(avb_entity_tones_pipewire_tool
+                          PRIVATE statusbar statusbar::audio_pipewire)
+    target_compile_definitions(
+      avb_entity_tones_pipewire_tool
+      PRIVATE
+        STATUSBAR_AVB_DEFAULT_TONES_BLOB="${CMAKE_INSTALL_FULL_DATADIR}/statusbar-avb/entity_audio_tones_aaf_48k.bin"
+    )
+    set_target_properties(avb_entity_tones_pipewire_tool
+                          PROPERTIES OUTPUT_NAME statusbar-avb-tones-pipewire)
+  endif()
 
   add_executable(avb_entity_am824_aaf_bridge_tool
                  avb_entity_am824_aaf_bridge_tool.cpp)

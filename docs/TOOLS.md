@@ -47,6 +47,7 @@ A build with core's `STATUSBAR_LOGGING=OFF` compiles the diagnostics out.
 |---|---|---|
 | `statusbar-avb-audio-io` | Dual-format AVB entity: one AM824 and one AAF stream pair plus a CRF media clock. Streams a built-in test tone when nothing feeds it; optional inter-site UDP tunnel (`--udptun.*`). The entity the `statusbar-avb-entity` service runs. | Linux-only |
 | `statusbar-avb-tones` | The tones entity, for a device with no codec: the audio-tones-aaf model's tones on its AAF outputs, a CRF output, and what its AAF inputs receive added to the tones (input channel c to output channel c, the first eight channels of each); its CRF input sets the media clock rate when a controller selects it. The `tones` kind of `statusbar-avb-entity`. | Linux-only |
+| `statusbar-avb-tones-pipewire` | The tones entity again, which also plays what its stream outputs carry to a PipeWire sink, on every channel of the sink. Built only with `-DSTATUSBAR_AVB_ENABLE_PIPEWIRE=ON`, in the build tree; no package holds it. See "The tones entity to a PipeWire sink" below. | Linux-only |
 | `statusbar-avb-memory-map` | What the tones or audio entity holds once made from a model, part by part, as text, CSV or Markdown, and its budget check (MEMORY_BUDGET.md). Every platform. |
 | `statusbar-avb-tone-generator` | Talker-only entity: 8 channels of continuous sine tones (white piano keys from C4 by default) as AAF plus a CRF media clock, or AM824 + AAF + CRF, locked to gPTP. The entity the `statusbar-avb-tone-generator` service runs. | Linux-only |
 | `statusbar-avb-am824-aaf-bridge` | AM824 <-> AAF bridge, 96 kHz: an AM824 input's 8 channels out as AAF, an AAF input's (1 to 8) out as AM824, and a CRF output carrying the media clock, which follows the clock source a controller picks: the local clock (default), the AM824 input or the CRF input. The `am824-aaf-bridge` kind of `statusbar-avb-entity`. Its Mac-compatible model (`entity_am824_aaf_bridge_mac.bin`, model ID `70:b3:d5:ff:fe:ed:c0:05`) gives the AM824 input port a static AUDIO_MAP, which a Mac needs to send it audio, and keeps the AAF input's mappings dynamic; the shipped `am824-aaf-bridge.toml` holds the two lines that select it (`descriptor-storage` and `[entity] model_id`), commented out. With the model `entity_am824_to_aaf_48k.bin` it is the `am824-to-aaf-48k` kind: two AM824 inputs of 8 channels out as two AAF streams, 48 kHz, nothing the other way, CRF in and out, the media clock an AM824 input's unless a controller picks another. | Linux-only |
@@ -128,6 +129,65 @@ another). Its grandmaster comes from its own ptp4l's socket,
 `--gptp.ptp4l_uds_1`, by default `/var/run/ptp4l-<interface_1>` (the
 `gptp@<interface_1>` instance of linuxptp4avb). "Two AVB interfaces" in
 `ENTITY_CONSTRUCTION_KIT.md` has what is done and what is still to come.
+
+### The tones entity to a PipeWire sink
+
+`statusbar-avb-tones-pipewire` is `statusbar-avb-tones` with one thing
+added: the audio its stream outputs carry (the tones, with what the AAF
+inputs receive added) is also played to a PipeWire sink on the host, an
+HDMI output for one. It is the same entity on the network, with the same
+model and options. Its model is the 48 kHz one,
+`entity_audio_tones_aaf_48k.bin`, unless another is named.
+
+Build it with a statusbar-audio that has the PipeWire module:
+
+```sh
+# statusbar-audio:  -DSTATUSBAR_ENABLE_PIPEWIRE=ON   (needs libpipewire-0.3-dev, 1.4.0 or later)
+# statusbar-avb:    -DSTATUSBAR_AVB_ENABLE_PIPEWIRE=ON
+statusbar-avb-tones-pipewire --interface=eth0
+statusbar-avb-tones-pipewire --interface=eth0 --pipewire.channels=8 \
+    --pipewire.target=alsa_output.platform-hdmi-sound.hdmi-stereo
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--pipewire.channels` | 2 | Channels played to. The entity's channels are folded onto them: channel i is added to output i mod N at a gain of one over the most channels any output takes (1/4 for eight onto two), so every output has content and a sum cannot pass full scale. A display takes 2, 6 or 8. |
+| `--pipewire.target` | empty | The `node.name` of the sink, as `wpctl inspect <id>` shows it. Empty follows the default sink. A named sink is that sink or none: while it is away nothing plays, and it plays when the sink comes. |
+| `--pipewire.fill_ms` | 22 | Audio held between the entity and PipeWire. It covers a late wake of either side. |
+| `--pipewire.node_name` | `statusbar-avb-tones` | The name other PipeWire programs show for the stream. |
+
+The entity's media clock and the sink's clock are two clocks. A
+rate-matched ring sits between them and steers PipeWire's resampler so
+the ring holds its fill (statusbar-audio's `AUDIO_PIPEWIRE_MODULE.md`).
+The entity's packets are made and sent the same whatever PipeWire does:
+
+- With no PipeWire to reach when the program starts, it says so once and
+  tries again every 5 s.
+- A stream that stops is started again when the main loop next looks,
+  and every 5 s after that until it starts. This has not been tried
+  against a PipeWire that stops while the entity runs.
+- The program runs as the user whose PipeWire it plays to, or is given
+  that user's socket: `XDG_RUNTIME_DIR=/run/user/<uid>`.
+
+With `--verbose` (the default) two lines a second say what the output is
+doing:
+
+```
+PipeWire output: playing  rate +12.4 ppm  fill 1058 (1049 to 1096)  starts 1 underruns 0 too full 0 dropped 0 unfolded 0
+PipeWire output: an input's sample reaches the sink's device 54.0 ms after its presentation time (handover +0.000, ring 32.7, PipeWire 21.3)
+```
+
+- `rate` is the media clock's rate against the sink's clock, as the ring
+  measures it. It swings by some hundreds of ppm for the first 10 to 20 s.
+- `fill` is the ring's fill at the low point of the sink's cycle, in
+  frames: the last, and the lowest and highest since it started.
+- `underruns` and `too full` count the times the output stopped and
+  started again; `dropped` counts packets the ring had no room for.
+- The second line adds up the time from an input sample's presentation
+  time to the sink's device: the handover (the mix delay less the
+  presentation offset, fixed), the mean wait in the ring, and what
+  PipeWire reports for its graph and the device's buffer. A display or a
+  converter after the device adds its own, which is not in it.
 
 ## ATDECC — control & inspection
 
