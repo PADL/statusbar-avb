@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <memory_resource>
 #include <optional>
 #include <print>
@@ -134,7 +135,7 @@ void PipewireOutput::poll(sm::TimePoint const now)
 void PipewireOutput::start_again()
 {
     if (said_ == Said::playing) {
-        std::println("PipeWire output: the stream stopped; starting it again");
+        std::println(stderr, "PipeWire output: the stream stopped; starting it again");
         said_ = Said::nothing;
     }
     playback_->stop();
@@ -149,10 +150,11 @@ void PipewireOutput::start_again()
 void PipewireOutput::say(Status const& started) const
 {
     if (started) {
-        std::println("PipeWire output: {} channels to {}", fold_.outputs(), sink_);
+        std::println(stderr, "PipeWire output: {} channels to {}", fold_.outputs(), sink_);
         return;
     }
     std::println(
+        stderr,
         "PipeWire output: not started ({}); the entity runs without it, and it is tried every {} s",
         started.error().message(),
         RETRY.count());
@@ -170,6 +172,7 @@ void PipewireOutput::print_ring() const
     auto const counts = playback_->ring().counts();
     auto const fill = playback_->ring().fill();
     std::println(
+        stderr,
         "PipeWire output: {}  rate {:+.1f} ppm  fill {} ({} to {})  starts {} underruns {} too full {} dropped {} unfolded {}{}",
         playback_->stream().is_running() ? "playing" : "not playing",
         (audio::rate_ratio(playback_->ring().rate()) - 1.0) * 1e6,
@@ -193,6 +196,7 @@ void PipewireOutput::print_delay() const
         (static_cast<double>(config.input_mix_delay_ns) - static_cast<double>(effective_presentation_offset_ns(config))) / 1e6;
     double const graph_ms = static_cast<double>(playback_->stream().timing().graph_delay.count()) / 1e6;
     std::println(
+        stderr,
         "PipeWire output: an input's sample reaches the sink's device {:.1f} ms after its presentation time "
         "(handover {:+.3f}, ring {:.1f}, PipeWire {:.1f})",
         handover_ms + ring_wait_ms() + graph_ms,

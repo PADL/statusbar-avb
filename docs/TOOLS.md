@@ -164,15 +164,19 @@ The entity's packets are made and sent the same whatever PipeWire does:
 - With no PipeWire to reach when the program starts, it says so once and
   tries again every 5 s.
 - A stream that stops is started again when the main loop next looks,
-  and every 5 s after that until it starts. This has not been tried
-  against a PipeWire that stops while the entity runs.
+  and every 5 s after that until it starts. When PipeWire itself stops
+  and comes back, the program says `the stream stopped; starting it
+  again`, then `not started`, and plays again at the first try that
+  finds PipeWire. For as long as that takes the ring is full and each
+  packet is counted in `dropped`, and the new stream finds the ring too
+  full once and starts it again: `starts` and `too full` go up by one.
 - The program runs as the user whose PipeWire it plays to, or is given
   that user's runtime directory:
   `PIPEWIRE_RUNTIME_DIR=/run/user/<uid>`. Root reaches a user's PipeWire
   that way.
 
-With `--verbose` (the default) two lines a second say what the output is
-doing:
+With `--verbose` (the default) two lines a second on standard error say
+what the output is doing:
 
 ```
 PipeWire output: playing  rate +12.4 ppm  fill 1058 (1049 to 1096)  starts 1 underruns 0 too full 0 dropped 0 unfolded 0
