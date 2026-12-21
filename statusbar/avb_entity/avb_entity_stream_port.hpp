@@ -356,7 +356,8 @@ class StreamPort
     /// The TX kick (net::AnyEthernetPort::tx_flush). With late_at_kick, after a kick that handed the
     /// frames over, the kick clock is read once (with a frame held) and each kicked after its time counts in
     /// kick_check(); a refused kick's frames wait for the next, a busy-polled zero-copy queue's are
-    /// forgotten (its NAPI thread sends them). Media thread, under the guard. Errors: the kick's.
+    /// forgotten (its NAPI thread sends them), and so are any kick's while the port has no carrier
+    /// (set_carrier()). Media thread, under the guard. Errors: the kick's.
     [[nodiscard]] auto tx_flush() -> Status
     {
         if (!stamper_.late_at_kick()) {
@@ -364,9 +365,16 @@ class StreamPort
         }
         uint64_t const kicks = kicks_made();
         auto flushed = port_.tx_flush();
-        stamper_.kicked(kick_for(kicks_made() != kicks), kick_clock_ ? kick_clock_ : phc_);
+        check_kick(kicks_made() != kicks);
         return flushed;
     }
+
+    /// Whether the interface has a carrier, as its link state says (AvbEntityKit::on_link_down()); true until told.
+    /// Without one no frame counts late at the kick: frames wait for the link, not the kick, and a driver may reset
+    /// its queue under them. Any thread.
+    void set_carrier(bool const up) noexcept { carrier_.store(up, std::memory_order_relaxed); }
+    /// The carrier set_carrier() last gave.
+    [[nodiscard]] auto carrier() const noexcept -> bool { return carrier_.load(std::memory_order_relaxed); }
 
     /// The cycle's frames were kicked by another thread (TalkerStreams::set_external_kick): with
     /// late_at_kick there is no kick here to check, so they are forgotten. Media thread.
@@ -404,6 +412,15 @@ class StreamPort
         }
         auto const* const test = port_.as<net::TestPortContext>();
         return test != nullptr ? test->tx_flushes() : 0;
+    }
+    /// The frames tx_flush()'s kick handed over (@p kicked) checked at it, or forgotten without a carrier.
+    void check_kick(bool const kicked) noexcept
+    {
+        if (!carrier()) {
+            stamper_.forget();
+            return;
+        }
+        stamper_.kicked(kick_for(kicked), kick_clock_ ? kick_clock_ : phc_);
     }
     /// What tx_flush()'s kick did, @p kicked when it handed the frames over: on a busy-polled zero-copy
     /// queue no kick sends them, its NAPI thread does.
@@ -463,6 +480,7 @@ class StreamPort
     net::ClockFn kick_clock_{};     ///< set_kick_clock()'s; empty: phc_
     net::LaunchStamper stamper_{};  ///< media thread; its counters any thread
     std::atomic<bool> reset_pending_{false};
+    std::atomic<bool> carrier_{true};      ///< set_carrier()'s
     std::error_code xdp_error_{};          ///< open_resolved()'s
     std::error_code launch_time_error_{};  ///< open_resolved()'s
     net::tc::TxQueuePath tx_queue_path_{};
