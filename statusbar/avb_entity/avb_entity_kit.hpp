@@ -842,6 +842,15 @@ class AvbEntityKit
             listener_->set_interface_usable(avb_interface, usable);
         }
     }
+    /// Whether held AVB interface @p avb_interface's CRF inputs still feed their pairs as the last resort
+    /// (ListenerStreams::set_interface_last_resort); off by default. Nothing for an entity with no stream inputs. Any
+    /// thread.
+    void set_interface_last_resort(uint16_t const avb_interface, bool const last_resort) noexcept
+    {
+        if (listener_ != nullptr) {
+            listener_->set_interface_last_resort(avb_interface, last_resort);
+        }
+    }
     [[nodiscard]] auto talker() const noexcept -> TalkerStreams const& { return *talker_; }
     /// What the entity's stream ports refused on the real-time data path, talker and listener
     /// (avb_entity_port_refusals.hpp). Counted there and shown by the entity's status. Any thread.
