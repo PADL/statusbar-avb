@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <variant>
 
 namespace statusbar::ptpclient {
@@ -487,6 +488,9 @@ class PtpManagementClient final : public net::Pollable
     /// set, the time properties, the grandmaster settings, a refusal, the subscription, the path trace or the servo's
     /// stability changes.
     using Listener = sg14::inplace_function<void(PtpManagementState const&), 64>;
+    /// Called on the reactor thread with each TIME_STATUS_NP ptp4l sends, in order, before the state is published:
+    /// what PtpManagementState::time_status keeps only the latest of.
+    using TimeStatusListener = sg14::inplace_function<void(TimeStatusNp const&), 64>;
 
     /// Bind the client's socket. Fails with invalid_argument for a bad configuration (among them a servo stability
     /// rule with a negative offset, no updates, or an unsettle bound under its offset), not_supported off Linux, or the
@@ -499,6 +503,9 @@ class PtpManagementClient final : public net::Pollable
     auto operator=(PtpManagementClient const&) -> PtpManagementClient& = delete;
 
     [[nodiscard]] auto state() const noexcept -> PtpManagementState const& { return state_; }
+    /// Tell @p listener each TIME_STATUS_NP from now on (an empty one: none, the default). The events must subscribe
+    /// time_sync (PtpManagementConfig::events, or a servo stability rule). Reactor thread.
+    void set_time_status_listener(TimeStatusListener listener) noexcept { time_status_listener_ = std::move(listener); }
 
     /// Handle one received message (on_ready's body; public for tests).
     void handle(std::span<uint8_t const> bytes, int64_t now_ns);
@@ -582,6 +589,7 @@ class PtpManagementClient final : public net::Pollable
 
     PtpManagementConfig config_;
     Listener listener_;
+    TimeStatusListener time_status_listener_;
     FileDescriptor fd_;
     net::SocketAddress server_;
     gptp::SourcePortIdentity source_{};
