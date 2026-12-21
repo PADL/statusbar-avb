@@ -406,6 +406,7 @@ void AvbEntityKit::on_link_up(uint16_t const avb_interface, TimePoint const time
     // MAAP first, the host after; each interface has its own acquirer, on its own link. A repeat Link Up
     // would restart the probe sequence. The first ENTITY_AVAILABLE goes once the block is defended (the acquirer's ready).
     auto& maap = maaps_.at(avb_interface);
+    stream_ports_.at(avb_interface).set_carrier(true);
     if (!std::exchange(link_up_.at(avb_interface), true)) {
         maap.port_operational(time);
         host_.hold_adp(avb_interface, !maap.ready());
@@ -419,6 +420,7 @@ void AvbEntityKit::on_link_up(uint16_t const avb_interface, TimePoint const time
 void AvbEntityKit::on_link_down(uint16_t const avb_interface, TimePoint const time)
 {
     link_up_.at(avb_interface) = false;
+    stream_ports_.at(avb_interface).set_carrier(false);  // its frames' lateness is not counted until the link is back
     if (avb_interface == 0) {
         count_link(false);
     }

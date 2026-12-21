@@ -103,7 +103,9 @@ the NIC's etf offload is the shaper's (SHAPER.md, "Launch time (etf)").
 default): a frame past its horizon counts in `out_of_window()` and, with
 `send_untimed`, goes untimed; without it the frame is dropped. With
 `send_untimed` a frame with no time wanted, or late at its commit, also goes
-untimed (`net::LaunchStamper`).
+untimed (`net::LaunchStamper`); without it such a frame is stamped the window's
+`untimed_lead_ns` past the PHC's reading (0 by default: at the reading), so a
+NIC that fetches it later does not find it behind its time.
 
 The ring backends hand a tick's frames to the NIC at `flush_tx()`'s kick, so a
 frame committed before its launch time can still reach the NIC after it and
@@ -118,7 +120,10 @@ frames wait for the next; a busy-polled zero-copy queue, or a kick on another
 thread (`set_external_kick`), has no kick here to check and its frames are
 forgotten. The kick clock is `set_kick_clock()`'s, for a host whose PHC clock
 is a reading cached for the tick, else the PHC clock, which must then read the
-clock itself.
+clock itself. While the interface has no carrier (`set_carrier()`, which the
+kit's `on_link_down()` and `on_link_up()` call) every kick's frames are
+forgotten too: they wait for the link, and a driver may reset its queue under
+them, so none counts late.
 
 ## SlotGuard
 
