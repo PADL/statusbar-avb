@@ -1,6 +1,7 @@
 # The AVB entity kinds statusbar-avb-entity can select. One per line:
 #   <kind>  <program in the bin directory>  <configuration in /etc/statusbar-avb>  <description>
 # A new kind is a new line and its configuration file.
+# A kind of another package is a line in a file of that package, entities.d/<name>.list.
 audio-io          statusbar-avb-audio-io          entity.toml            audio entity: talker and listener
 audio-aaf         statusbar-avb-audio-io          audio-aaf.toml         Milan audio entity: AAF and CRF each way
 audio-tones-aaf   statusbar-avb-audio-io          audio-tones-aaf.toml   Milan audio entity: AAF and CRF each way, a second AAF input with static mappings, eight tones with frequency, gain and mute controls

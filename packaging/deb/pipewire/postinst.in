@@ -1,0 +1,44 @@
+#!/bin/sh
+# postinst for the statusbar-avb-pipewire package.
+#
+# Grants its program the capabilities statusbar-avb's postinst grants that
+# package's programs (raw Ethernet, realtime threads, locked memory), so it
+# also runs by hand without root.
+#
+# dpkg replaces the program by rename, and a process of the old one runs on.
+# The node unit is restarted when its process is that old program. A first
+# install starts nothing, and neither does an upgrade together with
+# statusbar-avb, whose postinst has restarted the unit by then.
+#
+# @SETCAP_BINDIR@ is substituted by CMake to the package's install bindir.
+# Generated from packaging/deb/pipewire/postinst.in -- do not edit the
+# installed copy.
+set -e
+
+BINDIR="@SETCAP_BINDIR@"
+CAPS="cap_net_raw,cap_net_admin,cap_sys_nice,cap_ipc_lock=ep"
+PROGRAM="$BINDIR/statusbar-avb-tones-pipewire"
+
+case "$1" in
+    configure)
+        if ! command -v setcap >/dev/null 2>&1; then
+            echo "statusbar-avb-pipewire: 'setcap' not found (install libcap2-bin);" \
+                 "$PROGRAM will need root or a manual setcap." >&2
+        elif ! setcap "$CAPS" "$PROGRAM" 2>/dev/null; then
+            echo "statusbar-avb-pipewire: warning: setcap failed on $PROGRAM" >&2
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload 2>/dev/null || true
+            pid=$(systemctl show -p MainPID --value statusbar-avb-node.service \
+                2>/dev/null || true)
+            running=$(readlink "/proc/${pid:-0}/exe" 2>/dev/null || true)
+            if [ "$running" = "$PROGRAM (deleted)" ]; then
+                systemctl --quiet try-restart statusbar-avb-node.service \
+                    2>/dev/null || true
+            fi
+        fi
+        ;;
+    abort-upgrade | abort-remove | abort-deconfigure) ;;
+esac
+
+exit 0

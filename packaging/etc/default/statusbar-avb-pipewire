@@ -1,0 +1,12 @@
+# /etc/default/statusbar-avb-pipewire
+#
+# Whose PipeWire the entity that statusbar-avb-node.service runs plays to: the
+# runtime directory of that user, /run/user/<the number `id -u <user>` prints>.
+# The service runs as root and reaches that user's PipeWire through it.
+#
+# That user's PipeWire has to run with nobody logged in:
+#
+#     sudo loginctl enable-linger <user>
+#
+# After a change here: sudo systemctl restart statusbar-avb-node
+PIPEWIRE_RUNTIME_DIR=/run/user/1000

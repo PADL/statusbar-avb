@@ -1,0 +1,14 @@
+#!/bin/sh
+# postrm for the statusbar-avb-pipewire package: systemd forgets the drop-in
+# the package gave statusbar-avb-node.service.
+set -e
+
+case "$1" in
+    remove|purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl --quiet daemon-reload 2>/dev/null || true
+        fi
+        ;;
+esac
+
+exit 0

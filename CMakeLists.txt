@@ -167,6 +167,35 @@ if(NOT STATUSBAR_AGGREGATE_BUILD)
       DIRECTORY
       DESTINATION /var/lib/statusbar-avb
       COMPONENT runtime)
+
+    # ---- the programs that play to PipeWire (pipewire component) ----
+    # A package of their own, statusbar-avb-pipewire, so that statusbar-avb
+    # depends on no PipeWire library. It adds its kind to the selector with a
+    # list in entities.d, and tells statusbar-avb-node.service whose PipeWire
+    # with a drop-in that reads /etc/default/statusbar-avb-pipewire.
+    if(STATUSBAR_AVB_ENABLE_PIPEWIRE)
+      install(TARGETS avb_entity_tones_pipewire_tool
+              RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT pipewire)
+      install(
+        FILES ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/tones-pipewire.toml
+        DESTINATION /etc/statusbar-avb
+        COMPONENT pipewire)
+      install(
+        FILES
+          ${CMAKE_CURRENT_SOURCE_DIR}/packaging/etc/default/statusbar-avb-pipewire
+        DESTINATION /etc/default
+        COMPONENT pipewire)
+      install(
+        FILES
+          ${CMAKE_CURRENT_SOURCE_DIR}/packaging/share/entities.d/pipewire.list
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/statusbar-avb/entities.d
+        COMPONENT pipewire)
+      install(
+        FILES
+          ${CMAKE_CURRENT_SOURCE_DIR}/packaging/systemd/statusbar-avb-node.service.d/pipewire.conf
+        DESTINATION /lib/systemd/system/statusbar-avb-node.service.d
+        COMPONENT pipewire)
+    endif()
   endif()
 
   # ---- Python helpers (runtime component) ----
@@ -298,6 +327,37 @@ if(NOT STATUSBAR_AGGREGATE_BUILD)
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/prerm"
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/postrm"
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/conffiles")
+
+    # statusbar-avb-pipewire: the pipewire component. The PipeWire library it
+    # links is found for it (SHLIBDEPS); it names the daemon itself.
+    if(STATUSBAR_AVB_ENABLE_PIPEWIRE)
+      list(APPEND CPACK_COMPONENTS_ALL pipewire)
+      set(CPACK_COMPONENT_PIPEWIRE_DESCRIPTION
+          "AVB entities that also play their audio to a PipeWire sink")
+      set(CPACK_DEBIAN_PIPEWIRE_PACKAGE_NAME "statusbar-avb-pipewire")
+      set(CPACK_DEBIAN_PIPEWIRE_PACKAGE_DEPENDS
+          "statusbar-avb (>= ${PROJECT_VERSION}), pipewire, libcap2-bin")
+      set(CPACK_DEBIAN_PIPEWIRE_PACKAGE_RECOMMENDS "wireplumber")
+      set(CPACK_DEBIAN_PIPEWIRE_PACKAGE_SECTION "sound")
+      configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/pipewire/postinst.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/packaging/deb/pipewire/postinst" @ONLY)
+      file(
+        CHMOD
+        "${CMAKE_CURRENT_BINARY_DIR}/packaging/deb/pipewire/postinst"
+        PERMISSIONS
+        OWNER_READ
+        OWNER_WRITE
+        OWNER_EXECUTE
+        GROUP_READ
+        GROUP_EXECUTE
+        WORLD_READ
+        WORLD_EXECUTE)
+      set(CPACK_DEBIAN_PIPEWIRE_PACKAGE_CONTROL_EXTRA
+          "${CMAKE_CURRENT_BINARY_DIR}/packaging/deb/pipewire/postinst"
+          "${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/pipewire/postrm"
+          "${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/pipewire/conffiles")
+    endif()
   endif()
   include(CPack)
 endif()

@@ -1,0 +1,63 @@
+# /etc/statusbar-avb/tones-pipewire.toml
+#
+# Configuration for the tones entity that also plays to PipeWire, the
+# `tones-pipewire` kind of statusbar-avb-entity (from the
+# statusbar-avb-pipewire package): select it with
+#
+#     sudo statusbar-avb-entity set tones-pipewire
+#
+# It is the `tones` kind at 48 kHz (see tones.toml: the same model, controls,
+# streams and Milan answers) with one thing added: the audio its stream outputs
+# carry, its eight tones with what its AAF inputs receive added, is also played
+# to a PipeWire sink of this host, an HDMI output for one.
+#
+# Whose PipeWire: statusbar-avb-node.service runs as root and is told in
+# /etc/default/statusbar-avb-pipewire, which names a user's runtime directory.
+# That user's PipeWire has to run with nobody logged in
+# (`sudo loginctl enable-linger <user>`). While there is no PipeWire to reach,
+# the entity runs as the `tones` kind does and looks again every 5 s.
+#
+# Every option below maps 1:1 to a `statusbar-avb-tones-pipewire` command-line
+# flag: the CLI and this file share one config system. Run
+# `statusbar-avb-tones-pipewire --help` for the full list.
+
+# Network interface the entity binds to. `sudo statusbar-avb-entity interface
+# <name>` sets it here and in every other kind's file.
+interface = "eth0"
+
+# The entity model: examples/audio-tones-aaf-48k.json as the package compiled it.
+descriptor-storage = "/usr/local/share/statusbar-avb/entity_audio_tones_aaf_48k.bin"
+
+# A Milan device: it answers GET_MILAN_INFO and the other Milan commands.
+[entity]
+milan = true
+
+# The Milan profile with ACQUIRE_ENTITY answered SUCCESS for every controller,
+# as the audio-tones-aaf kind has it (see audio-tones-aaf.toml for why).
+[atdecc]
+profile = "milan13-shared-acquire"
+
+# The Raspberry Pi 5's green ACT LED shows the IDENTIFY control.
+[identify]
+led = "/sys/class/leds/ACT"
+
+[gate]
+# Send a stream only while a listener is connected to it.
+talker_on_listener = true
+
+# What is played to PipeWire. These are the defaults; uncomment to change one.
+# [pipewire]
+# Channels played to. The entity's eight channels are folded onto them: channel
+# i is added to output i mod N, at a quarter of its level for two outputs.
+# channels = 2
+# The node.name of the sink, as `wpctl inspect <id>` shows it. Empty follows
+# the user's default sink. A named sink is that sink or none.
+# target = ""
+# Milliseconds of audio held between the entity and PipeWire.
+# fill_ms = 22
+# The name other PipeWire programs show for the stream.
+# node_name = "statusbar-avb-tones"
+
+# The AAF inputs' audio, added to the tones; see tones.toml.
+# [mix]
+# delay_ns = 1000000

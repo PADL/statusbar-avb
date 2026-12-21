@@ -27,9 +27,14 @@
 # second interface (interface_1) is left as it is. On a running system the
 # interface has to exist; in a chroot any well-formed name is taken.
 #
+# Another package adds its kinds with a file of the same form in the directory
+# entities.d beside entities.list: <name>.list, read after entities.list in
+# name order. A kind entities.list names keeps its line there.
+#
 # Environment, for tests: STATUSBAR_AVB_ETC (/etc/statusbar-avb),
 # STATUSBAR_AVB_ENTITIES (../share/statusbar-avb/entities.list beside this
-# program), STATUSBAR_AVB_BINDIR (this program's directory), SYSTEMCTL
+# program), STATUSBAR_AVB_ENTITIES_D (entities.d beside that file),
+# STATUSBAR_AVB_BINDIR (this program's directory), SYSTEMCTL
 # (systemctl), SYSTEMD_RUN_DIR (/run/systemd/system), STATUSBAR_GPTP_DEFAULTS
 # (/etc/default/gptp), STATUSBAR_NET_DIR (/sys/class/net).
 set -eu
@@ -37,6 +42,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 ETC="${STATUSBAR_AVB_ETC:-/etc/statusbar-avb}"
 ENTITIES="${STATUSBAR_AVB_ENTITIES:-$here/../share/statusbar-avb/entities.list}"
+ENTITIES_D="${STATUSBAR_AVB_ENTITIES_D:-$(dirname "$ENTITIES")/entities.d}"
 BINDIR="${STATUSBAR_AVB_BINDIR:-$here}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 SYSTEMD_RUN_DIR="${SYSTEMD_RUN_DIR:-/run/systemd/system}"
@@ -56,10 +62,15 @@ usage() {
     sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
 }
 
-# The registry's lines, comments and blank lines dropped.
+# The registry's lines, comments and blank lines dropped: entities.list, then
+# each list in entities.d.
 kinds() {
     [ -r "$ENTITIES" ] || die "cannot read $ENTITIES"
-    grep -vE '^[[:space:]]*(#|$)' "$ENTITIES"
+    for list in "$ENTITIES" "$ENTITIES_D"/*.list; do
+        if [ -r "$list" ]; then
+            grep -vE '^[[:space:]]*(#|$)' "$list" || true
+        fi
+    done
 }
 
 # lookup <kind>: "<program> <config>" for <kind>, nothing if unknown.

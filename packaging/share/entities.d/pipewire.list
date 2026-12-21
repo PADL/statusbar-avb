@@ -1,0 +1,3 @@
+# The AVB entity kinds of the statusbar-avb-pipewire package, in the form of
+# entities.list: <kind>  <program>  <configuration>  <description>
+tones-pipewire  statusbar-avb-tones-pipewire  tones-pipewire.toml  Milan tones entity, 48 kHz, that also plays what its stream outputs carry to a PipeWire sink of the host, an HDMI output for one

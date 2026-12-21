@@ -241,8 +241,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
   # The tones program again, playing what its outputs carry to a PipeWire sink
   # as well (avb_entity_tones_local_output.hpp). Its model is the 48 kHz one
-  # unless another is named. Built in the build tree only: no package holds it
-  # yet.
+  # unless another is named. It is installed by the pipewire component, the
+  # statusbar-avb-pipewire package (see the top CMakeLists.txt).
   if(STATUSBAR_AVB_ENABLE_PIPEWIRE)
     add_executable(
       avb_entity_tones_pipewire_tool avb_entity_tones_tool.cpp

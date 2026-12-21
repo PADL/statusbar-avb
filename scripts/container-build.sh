@@ -36,6 +36,12 @@ case "$STATUSBAR_TOOLCHAIN" in
   *)   STATUSBAR_STATIC_CXX="${STATUSBAR_STATIC_CXX:-OFF}" ;;
 esac
 
+# STATUSBAR_ENABLE_PIPEWIRE=ON also builds the programs that play to PipeWire
+# and their package, statusbar-avb-pipewire. It needs the statusbar-audio
+# packages built with the same setting; statusbar-audio-dev then brings the
+# PipeWire headers into the container.
+STATUSBAR_ENABLE_PIPEWIRE="${STATUSBAR_ENABLE_PIPEWIRE:-OFF}"
+
 DEBIAN_VERSION="${DEBIAN_VERSION:-$_default_debian}"
 TARGET_PLATFORM="${TARGET_PLATFORM:-linux/arm64}"
 ENGINE="${CONTAINER_ENGINE:-podman}"
@@ -151,6 +157,7 @@ echo "=== building statusbar-$PKG .deb packages (Debian $DEBIAN_VERSION) ==="
   -e "PKG=$PKG" \
   -e "STATUSBAR_TOOLCHAIN=$STATUSBAR_TOOLCHAIN" \
   -e "STATUSBAR_STATIC_CXX=$STATUSBAR_STATIC_CXX" \
+  -e "STATUSBAR_ENABLE_PIPEWIRE=$STATUSBAR_ENABLE_PIPEWIRE" \
   -e "DEB_REVISION=$DEB_REVISION" \
   -e "PKG_VERSION=$PKG_VERSION" \
   "$IMAGE" bash -euo pipefail -c '
@@ -167,6 +174,7 @@ echo "=== building statusbar-$PKG .deb packages (Debian $DEBIAN_VERSION) ==="
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
       -DENABLE_FUZZING=OFF \
       -DENABLE_STATIC_CXX_RUNTIME="$STATUSBAR_STATIC_CXX" \
+      -DSTATUSBAR_AVB_ENABLE_PIPEWIRE="$STATUSBAR_ENABLE_PIPEWIRE" \
       ${PKG_VERSION:+-DSTATUSBAR_AVB_VERSION=$PKG_VERSION} \
       -DCMAKE_C_COMPILER_LAUNCHER=ccache \
       -DCMAKE_CXX_COMPILER_LAUNCHER=ccache

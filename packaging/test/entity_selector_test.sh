@@ -19,7 +19,7 @@ expect_eq() {  # expect_eq <what> <expected> <actual>
 
 mkdir -p "$T/etc" "$T/bin" "$T/run-systemd"
 cp "$SRC/packaging/etc/node.conf" "$T/etc/node.conf"
-for program in statusbar-avb-audio-io statusbar-avb-tones statusbar-avb-tone-generator; do
+for program in statusbar-avb-audio-io statusbar-avb-tones statusbar-avb-tone-generator statusbar-avb-added; do
     printf '#!/bin/sh\necho "%s $*"\n' "$program" > "$T/bin/$program"
     chmod +x "$T/bin/$program"
 done
@@ -95,13 +95,41 @@ expect_eq "hand-edited selection" audio-io "$(entity show)"
 printf 'ENTITY=gone\n' > "$T/etc/node.conf"
 if entity run > /dev/null 2>&1; then fail "run started an unlisted kind"; fi
 
+# --- entities.d: the kinds of other packages ---
+lists() { ls "$SRC"/packaging/share/entities.list "$SRC"/packaging/share/entities.d/*.list; }
+export STATUSBAR_AVB_ENTITIES_D="$T/entities.d"
+mkdir -p "$T/entities.d"
+shipped=$(entity list | grep -c '^[ *] [a-z]')
+
+# A list there adds its kinds after the package's own; other files are not read.
+printf '# another package\nadded  statusbar-avb-added  added.toml  a kind of another package\n' > "$T/entities.d/added.list"
+printf 'unread  statusbar-avb-added  unread.toml  not a list\n' > "$T/entities.d/README"
+expect_eq "kinds with a list added" "$((shipped + 1))" "$(entity list | grep -c '^[ *] [a-z]')"
+running
+entity set added > /dev/null
+calls > /dev/null
+expect_eq "run of an added kind" "statusbar-avb-added --config-load=$T/etc/added.toml" "$(entity run)"
+if entity set unread > /dev/null 2>&1; then fail "set accepted a kind from a file that is not a list"; fi
+
+# A kind the package's list names keeps its line there.
+printf 'tones  statusbar-avb-added  added.toml  a second line for tones\n' > "$T/entities.d/zz.list"
+entity set tones > /dev/null
+calls > /dev/null
+expect_eq "run of a kind named twice" "statusbar-avb-tones --config-load=$T/etc/tones.toml" "$(entity run)"
+
+# With the list gone, the selection it added fails to run.
+printf 'ENTITY=added\n' > "$T/etc/node.conf"
+rm "$T/entities.d/added.list" "$T/entities.d/zz.list"
+if entity run > /dev/null 2>&1; then fail "run started a kind whose list is gone"; fi
+unset STATUSBAR_AVB_ENTITIES_D
+
 # --- interface: the network interface every configuration and gPTP name ---
 cp "$SRC"/packaging/etc/*.toml "$T/etc/"
 printf '# defaults\nPTP_INTERFACE=eth0\nSTEP_THRESHOLD=1.0\n' > "$T/gptp"
 mkdir -p "$T/net/eth0" "$T/net/end0" "$T/net/lo"
 export STATUSBAR_GPTP_DEFAULTS="$T/gptp"
 export STATUSBAR_NET_DIR="$T/net"
-configs() { grep -vE '^[[:space:]]*(#|$)' "$SRC/packaging/share/entities.list" | awk '{ print $3 }' | sort -u; }
+configs() { lists | xargs grep -hvE '^[[:space:]]*(#|$)' | awk '{ print $3 }' | sort -u; }
 named() { entity interface | awk '{ print $NF }' | sort -u | tr '\n' ' '; }
 
 # As shipped, every configuration and gPTP name eth0.
@@ -157,16 +185,22 @@ expect_eq "a line written by hand" 'interface = "end0";[ptp];interface = "kept";
 expect_eq "a file with no line" '# no interface here;[ptp];interface = "kept";' "$(tr '\n' ';' < "$T/etc/entity.toml")"
 grep -q 'entity.toml has no top-level interface line' "$T/interface.err" || fail "a file with no interface line was not said"
 
-# The registry names only configurations the package ships and programs it builds.
-grep -vE '^[[:space:]]*(#|$)' "$SRC/packaging/share/entities.list" | while read -r kind program config description; do
-    [ -f "$SRC/packaging/etc/$config" ] || fail "$kind: packaging/etc/$config does not exist"
-    # The formatter may break a target's properties over two lines.
-    tr '\n' ' ' < "$SRC/statusbar/avb_entity/CMakeLists.txt" | grep -Eq "OUTPUT_NAME[[:space:]]+$program\)" ||
-        fail "$kind: no target builds $program"
-    [ -n "$description" ] || fail "$kind: no description"
-    # A configuration dpkg is not told of is replaced, edits and all, by an upgrade.
-    grep -qx "/etc/statusbar-avb/$config" "$SRC/packaging/deb/conffiles" ||
-        fail "$kind: packaging/deb/conffiles does not name $config"
+# A registry names only configurations its package ships and programs it builds.
+# A configuration dpkg is not told of is replaced, edits and all, by an upgrade.
+# check_registry <list> <the conffiles of its package>
+check_registry() {
+    grep -vE '^[[:space:]]*(#|$)' "$1" | while read -r kind program config description; do
+        [ -f "$SRC/packaging/etc/$config" ] || fail "$kind: packaging/etc/$config does not exist"
+        # The formatter may break a target's properties over two lines.
+        tr '\n' ' ' < "$SRC/statusbar/avb_entity/CMakeLists.txt" | grep -Eq "OUTPUT_NAME[[:space:]]+$program\)" ||
+            fail "$kind: no target builds $program"
+        [ -n "$description" ] || fail "$kind: no description"
+        grep -qx "/etc/statusbar-avb/$config" "$2" || fail "$kind: $2 does not name $config"
+    done
+}
+check_registry "$SRC/packaging/share/entities.list" "$SRC/packaging/deb/conffiles"
+for list in "$SRC"/packaging/share/entities.d/*.list; do
+    check_registry "$list" "$SRC/packaging/deb/$(basename "$list" .list)/conffiles"
 done
 
 echo "entity selector: all checks passed"

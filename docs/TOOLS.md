@@ -167,7 +167,9 @@ The entity's packets are made and sent the same whatever PipeWire does:
   and every 5 s after that until it starts. This has not been tried
   against a PipeWire that stops while the entity runs.
 - The program runs as the user whose PipeWire it plays to, or is given
-  that user's socket: `XDG_RUNTIME_DIR=/run/user/<uid>`.
+  that user's runtime directory:
+  `PIPEWIRE_RUNTIME_DIR=/run/user/<uid>`. Root reaches a user's PipeWire
+  that way.
 
 With `--verbose` (the default) two lines a second say what the output is
 doing:
@@ -188,6 +190,37 @@ PipeWire output: an input's sample reaches the sink's device 54.0 ms after its p
   presentation offset, fixed), the mean wait in the ring, and what
   PipeWire reports for its graph and the device's buffer. A display or a
   converter after the device adds its own, which is not in it.
+
+It comes in a package of its own, `statusbar-avb-pipewire`, so that
+`statusbar-avb` depends on no PipeWire library. Build the packages with
+`STATUSBAR_ENABLE_PIPEWIRE=ON ./scripts/container-build.sh`, for
+statusbar-audio and then for statusbar-avb. The package adds a kind to
+the selector, `tones-pipewire`, and installs:
+
+| Path | What it is |
+|---|---|
+| `/usr/local/bin/statusbar-avb-tones-pipewire` | The program. |
+| `/etc/statusbar-avb/tones-pipewire.toml` | The kind's configuration. A dpkg conffile. It names `eth0` as shipped: run `statusbar-avb-entity interface <name>` again after the install where the interface has another name. |
+| `/usr/local/share/statusbar-avb/entities.d/pipewire.list` | The kind's line for the selector. |
+| `/lib/systemd/system/statusbar-avb-node.service.d/pipewire.conf` | Has `statusbar-avb-node.service` read the file below. |
+| `/etc/default/statusbar-avb-pipewire` | `PIPEWIRE_RUNTIME_DIR=/run/user/1000`: whose PipeWire the service's entity plays to. A dpkg conffile. |
+
+On a node with no desktop, PipeWire and a session manager run for one
+user with nobody logged in, and the service, which runs as root, plays
+to that user's PipeWire:
+
+```sh
+sudo apt install pipewire wireplumber
+sudo loginctl enable-linger <user>        # the user's PipeWire starts at boot
+sudo usermod -aG audio,pipewire <user>    # the sound devices; realtime priority for PipeWire
+sudoedit /etc/default/statusbar-avb-pipewire    # /run/user/<the number `id -u <user>` prints>
+sudo statusbar-avb-entity set tones-pipewire
+journalctl -u statusbar-avb-node -f       # the two "PipeWire output:" lines
+```
+
+As that user, `wpctl status` lists the sinks and marks the default one,
+and `wpctl inspect <id>` shows a sink's `node.name` for
+`[pipewire] target`.
 
 ## ATDECC — control & inspection
 
@@ -587,7 +620,9 @@ Milan device with the model `entity_audio_aaf.bin`, `audio-tones-aaf.toml` for a
 the model `entity_audio_tones_aaf.bin`, whose tones have controls, `am824-aaf-bridge.toml` for the bridge, `am824-to-aaf-48k.toml` for the bridge
 from AM824 to AAF at 48 kHz, `tone-generator.toml`
 for the tone generator), so switching kinds keeps both. A new kind is one line
-in `entities.list` and its configuration file.
+in `entities.list` and its configuration file. Another package adds its kinds
+with a file of the same form beside it, `entities.d/<name>.list`, as
+`statusbar-avb-pipewire` does for `tones-pipewire`.
 
 The packaged configurations name the interface `eth0`. On a node whose
 Ethernet interface has another name, one command names it everywhere:
