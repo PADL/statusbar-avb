@@ -74,9 +74,7 @@ void Am824StreamOutputContext::build_packet_header(Am824Pdu& pdu, uint8_t sample
         pdu.set_syt_timestamp(0xFFFFU);
     }
 
-    // Advance state
-    running_dbc += samples_per_channel;
-    sequence_num = static_cast<uint8_t>((sequence_num + 1U) & 0xFFU);
+    advance_packet(samples_per_channel);
     ++packets_sent;
 }
 
