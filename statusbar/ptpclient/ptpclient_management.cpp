@@ -548,6 +548,9 @@ void PtpManagementClient::apply(ManagementMessage const& message, int64_t const 
     } else if (auto const* time_status = std::get_if<TimeStatusNp>(&message.data)) {
         state_.time_status = *time_status;
         count_servo_update(*time_status);
+        if (time_status_listener_) {
+            time_status_listener_(*time_status);
+        }
     } else if (auto const* settings = std::get_if<GrandmasterSettingsNp>(&message.data)) {
         apply_settings(*settings);
     } else if (auto const* subscription = std::get_if<SubscribeEventsNp>(&message.data)) {
