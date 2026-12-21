@@ -22,6 +22,8 @@ ARG DEBIAN_VERSION
 # clang present for that one object.
 ARG STATUSBAR_TOOLCHAIN=clang
 
+# libpipewire-0.3-dev is for the builds that turn the PipeWire option on
+# (STATUSBAR_ENABLE_PIPEWIRE). A build with the option off does not look at it.
 RUN if [ "$DEBIAN_VERSION" = "trixie" ]; then \
       echo "deb http://deb.debian.org/debian trixie-backports main" \
         > /etc/apt/sources.list.d/backports.list ; \
@@ -33,6 +35,7 @@ RUN if [ "$DEBIAN_VERSION" = "trixie" ]; then \
     dpkg-dev file ca-certificates \
     python3 python3-jsonschema \
     libasound2-dev libbpf-dev libxdp-dev libelf-dev zlib1g-dev \
+    libpipewire-0.3-dev \
     && if [ "$STATUSBAR_TOOLCHAIN" = "gcc" ]; then \
          apt-get install -y --no-install-recommends g++-16 \
          && update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-16 100 \
