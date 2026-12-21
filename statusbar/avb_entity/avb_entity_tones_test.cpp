@@ -306,4 +306,96 @@ TEST(tones_entity, the_tones_model_gives_each_of_eight_tones_its_three_controls)
     EXPECT_EQ((*entity)->channels(), size_t{8});
 }
 
+namespace {
+
+/// What an output audio function was told, over some packets.
+struct Heard
+{
+    size_t packets{0};
+    size_t frames{0};
+    size_t odd_sizes{0};  ///< packets whose audio was not their frames of eight channels
+    float peak{0.0F};
+
+    void take(std::span<float const> const audio, size_t const frames_now)
+    {
+        packets += 1;
+        frames += frames_now;
+        odd_sizes += audio.size() == (frames_now * 8) ? 0U : 1U;
+        for (float const s : audio) {
+            peak = std::max(peak, std::abs(s));
+        }
+    }
+};
+
+/// A tones entity's media timer on synthetic time: each packet at the time the one before said was
+/// due, the first at one second.
+struct MediaTimer
+{
+    AvbEntityTones& tones;
+    sm::TimePoint time{std::chrono::seconds{1}};
+
+    void run(int const packets)
+    {
+        for (int k = 0; k < packets; ++k) {
+            tones.process_audio(time, realtime::MonotonicRawClock::time_point{time.time_since_epoch()});
+            time = tones.next_packet_due().value_or(time);
+        }
+    }
+};
+
+}  // namespace
+
+// The output audio function is told every packet's audio, its frames of the model's eight channels,
+// with the tones in it: 800 packets of the 48 kHz model are a tenth of a second, 4,800 frames.
+TEST(tones_entity, the_output_audio_function_is_told_every_packets_audio)
+{
+    auto entity = AvbEntityTones::create(tones_config(tones_48k_blob()));
+    EXPECT_TRUE(entity.has_value());
+    if (!entity.has_value()) {
+        return;
+    }
+    Heard heard;
+    EXPECT_TRUE((*entity)->set_on_output_audio([&heard](std::span<float const> a, size_t f) { heard.take(a, f); }).has_value());
+    MediaTimer{**entity}.run(800);
+    EXPECT_EQ(heard.packets, size_t{800});
+    EXPECT_EQ(heard.frames, size_t{4800});
+    EXPECT_EQ(heard.odd_sizes, size_t{0});
+    EXPECT_TRUE((heard.peak > 0.01F) && (heard.peak <= 1.0F));
+}
+
+// An empty function ends the telling, and an entity never given one runs as before.
+TEST(tones_entity, an_empty_output_audio_function_ends_the_telling)
+{
+    auto entity = AvbEntityTones::create(tones_config(tones_48k_blob()));
+    EXPECT_TRUE(entity.has_value());
+    if (!entity.has_value()) {
+        return;
+    }
+    MediaTimer timer{**entity};
+    timer.run(8);
+    Heard heard;
+    EXPECT_TRUE((*entity)->set_on_output_audio([&heard](std::span<float const> a, size_t f) { heard.take(a, f); }).has_value());
+    timer.run(8);
+    EXPECT_EQ(heard.packets, size_t{8});
+    EXPECT_TRUE((*entity)->set_on_output_audio({}).has_value());
+    timer.run(8);
+    EXPECT_EQ(heard.packets, size_t{8});
+}
+
+// Being told the audio takes no room: the entity holds what it held when made.
+TEST(tones_entity, telling_the_output_audio_takes_no_room)
+{
+    Counting resource;
+    auto entity = AvbEntityTones::create(tones_config(tones_48k_blob()), &resource);
+    EXPECT_TRUE(entity.has_value());
+    if (!entity.has_value()) {
+        return;
+    }
+    size_t const made = resource.held();
+    Heard heard;
+    EXPECT_TRUE((*entity)->set_on_output_audio([&heard](std::span<float const> a, size_t f) { heard.take(a, f); }).has_value());
+    MediaTimer{**entity}.run(16);
+    EXPECT_EQ(resource.most(), made);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_tones_test)

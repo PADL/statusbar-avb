@@ -124,10 +124,31 @@ void AvbEntityTones::process_packet(
         return;
     }
     auto const audio = input_mix_.mix(media_clock_, tick.first_index, tones_.generate(samples), samples);
+    if (on_output_audio_) {
+        on_output_audio_(audio, samples);
+    }
+    transmit(tick, audio, raw_now);
+}
+
+void AvbEntityTones::transmit(
+    ptpclient::MediaClockGenerator::Emit const& tick,
+    std::span<float const> const audio,
+    realtime::MonotonicRawClock::time_point const raw_now)
+{
+    auto const samples = static_cast<size_t>(tick.samples);
     for (auto& slot : kit_.talker().slots_) {
         kit_.talker().transmit_if_due(slot, tick, kit_.talker_should_transmit(slot.spec.index, raw_now), samples, audio);
     }
     kit_.talker().flush_tx();
+}
+
+auto AvbEntityTones::set_on_output_audio(OutputAudioFn fn) noexcept -> Status
+{
+    if (is_running()) {
+        return failure(std::make_error_code(std::errc::device_or_resource_busy));
+    }
+    on_output_audio_ = std::move(fn);
+    return success();
 }
 
 auto AvbEntityTones::next_packet_due() const -> std::optional<TimePoint>

@@ -709,4 +709,21 @@ TEST(tones_equivalence, a_connected_registered_stream_carries_the_same_avtpdus)
     EXPECT_TRUE(same_frames("stream port calls", both.io.wire.port_calls, both.tones.wire.port_calls));
 }
 
+// The media thread reads the output audio function, so a running entity keeps the one it has: it is
+// set before the entity starts and again once it has stopped.
+TEST(tones_equivalence, a_running_entity_keeps_its_output_audio_function)
+{
+    Both both;
+    size_t told = 0;
+    auto const count = [&told](std::span<float const>, size_t) { told += 1; };
+    EXPECT_TRUE(both.tones->set_on_output_audio(count).has_value());
+    both.bring_up(START);
+    auto const refused = both.tones->set_on_output_audio({});
+    EXPECT_TRUE((!refused.has_value()) && (refused.error() == std::make_error_code(std::errc::device_or_resource_busy)));
+    both.tones->process_audio(START + std::chrono::seconds{1}, realtime::MonotonicRawClock::from_ns(1'000'000'000));
+    EXPECT_EQ(told, size_t{1});
+    EXPECT_TRUE(both.tones->stop(START + std::chrono::seconds{2}).has_value());
+    EXPECT_TRUE(both.tones->set_on_output_audio({}).has_value());
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_tones_equivalence_functional_test)

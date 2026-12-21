@@ -84,4 +84,4 @@ tones entity/kit/listener streams/input slots,29440
 tones entity/kit/listener streams/sample room,4352
 tones entity/kit/listener streams/(other members and padding),256
 tones entity/kit/(other members and padding),1536
-tones entity/(other members and padding),192
+tones entity/(other members and padding),256

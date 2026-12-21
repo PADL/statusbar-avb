@@ -31,6 +31,7 @@
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/status/status.hpp"
 
@@ -40,6 +41,7 @@
 #include <memory>
 #include <memory_resource>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace statusbar::avb_entity {
@@ -97,6 +99,16 @@ class AvbEntityTones
     /// @p send drop_late makes the packets and their tones, moves the media clock on and sends none
     /// of their frames.
     void process_audio(TimePoint time, realtime::MonotonicRawClock::time_point raw_now, PacketSend send = PacketSend::now);
+
+    /// What is told the audio of each packet: @p audio is @p frames frames, interleaved, channels()
+    /// wide, and holds until the function returns. It is the audio the stream outputs carry, the
+    /// tones with the inputs added, made whether or not an output is sending. Called on the media
+    /// thread, so it takes no lock and no room, and does not wait.
+    using OutputAudioFn = sg14::inplace_function<void(std::span<float const> audio, size_t frames), 32>;
+    /// Have @p fn told every packet's audio from now on, for an output on the host beside the
+    /// streams; an empty one ends it. The media thread reads the function, so it is set while the
+    /// entity is stopped: a running entity answers device_or_resource_busy and keeps what it had.
+    [[nodiscard]] auto set_on_output_audio(OutputAudioFn fn) noexcept -> Status;
     /// The gPTP time the next packet is due: when the media clock (gPTP time at r = 1, or the rate a
     /// selected CRF input recovers) has run one packet's samples past the last packet. A device that
     /// runs each packet at the time this gives, told that time, sends one packet's samples in each
@@ -233,6 +245,11 @@ class AvbEntityTones
     void connect_input_mix();
     /// The media clock told the packet's wake @p wake_ns: how many samples the packet has, and which.
     [[nodiscard]] auto advance_media_clock(uint64_t wake_ns) -> ptpclient::MediaClockGenerator::Emit;
+    /// The packet of @p tick, its audio @p audio, on every stream output that is due.
+    void transmit(
+        ptpclient::MediaClockGenerator::Emit const& tick,
+        std::span<float const> audio,
+        realtime::MonotonicRawClock::time_point raw_now);
 
     AvbEntityAudioIOConfig config_;
     std::pmr::memory_resource* mem_resource_;
@@ -249,6 +266,8 @@ class AvbEntityTones
     /// What the AAF inputs receive, added to the tones. Declared before kit_, whose listener hands it
     /// the inputs' samples.
     InputMix input_mix_;
+    /// set_on_output_audio(): told each packet's audio, when there is one.
+    OutputAudioFn on_output_audio_{};
     /// The blob-backed descriptor handler. Declared before kit_, which binds it.
     EntityIdentityDescriptorHandler handler_;
     /// The control plane, the stream paths and their wiring. Declared after what it holds by reference.
