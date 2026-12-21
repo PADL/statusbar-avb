@@ -592,7 +592,7 @@ struct TalkerStreams
         TalkerStreamSlot& slot, realtime::GptpClock0::time_point presentation, uint16_t samples, std::span<float const> src);
     /// Send one AAF packet of @p frames frames presented at @p pts_ns (no offset added), its payload raw wire bytes
     /// from @p render, due at @p launch_time_ns (StreamPort::launch_time). Media-timer thread; true if sent. Nothing
-    /// is sent, nor the sequence advanced, for a non-AAF slot, no port frame, or @p render false.
+    /// is sent, nor the sequence or mr moved, for a non-AAF slot, no port frame, or @p render false.
     [[nodiscard]] auto transmit_aaf_raw(
         TalkerStreamSlot& slot,
         uint64_t first_index,
@@ -613,6 +613,12 @@ struct TalkerStreams
     /// reformat_stream() holds, so a SET_STREAM_FORMAT between AAF and AM824 meets no AVTPDU half sent as the
     /// other kind. Media-timer thread; true if sent. Nothing is sent for a CRF slot, otherwise as those.
     [[nodiscard]] auto transmit_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const& pdu, StreamRawRenderFn const& render) -> bool;
+    /// One raw audio AVTPDU withheld, for a sender that lacks its samples: numbered as transmit_audio_raw() would
+    /// number it (the serializer's advance_packet()), its sequence_num and sample count (an AM824 stream's DBC) spent so
+    /// the stream's next AVTPDU shows the gap, but nothing sent or counted and mr left as it is. Media-timer thread;
+    /// false, changing nothing, wherever transmit_audio_raw() refuses before rendering: a CRF slot, re-shaping (the
+    /// guard held), stopped, no port for its interface, or a count of frames its serializer does not build.
+    [[nodiscard]] auto withhold_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const& pdu) noexcept -> bool;
     /// Send one IEC 61883-6 AM824 packet of @p frames data blocks, the first at sample index @p first_index
     /// presented at @p pts_ns, its payload filled by @p render (see serialize_am824_raw), due at
     /// @p launch_time_ns. Media-timer thread; true if sent. As transmit_aaf_raw otherwise.
