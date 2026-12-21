@@ -76,6 +76,13 @@ struct AafStreamOutputContext
     /// @param samples_per_channel  Number of samples in this packet
     /// @param gptp_now_ns          Current gPTP time
     void build_packet_header(AafPdu& pdu, uint16_t samples_per_channel, uint64_t gptp_now_ns) noexcept;
+    /// The numbering one packet of @p samples_per_channel spends, as build_packet_header() spends it: the sequence_num
+    /// and the running sample count move on. Also for a packet withheld rather than sent; packets_sent is not counted.
+    void advance_packet(uint16_t const samples_per_channel) noexcept
+    {
+        running_sample_count += samples_per_channel;
+        sequence_num = static_cast<uint8_t>((sequence_num + 1U) & 0xFFU);
+    }
 
     /// build_packet_header() told the time as a signed Nanoseconds value.
     ///
