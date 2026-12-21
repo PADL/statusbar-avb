@@ -65,6 +65,13 @@ struct Am824StreamOutputContext
     /// @param samples_per_channel  Number of samples in this packet (e.g. 5, 6, or 7)
     /// @param gptp_now_ns          Current gPTP time (used to compute presentation timestamp)
     void build_packet_header(Am824Pdu& pdu, uint8_t samples_per_channel, uint64_t gptp_now_ns) noexcept;
+    /// The numbering one packet of @p samples_per_channel data blocks spends, as build_packet_header() spends it: the
+    /// sequence_num and the DBC move on. Also for a packet withheld rather than sent; packets_sent is not counted.
+    void advance_packet(uint8_t const samples_per_channel) noexcept
+    {
+        running_dbc += samples_per_channel;
+        sequence_num = static_cast<uint8_t>((sequence_num + 1U) & 0xFFU);
+    }
 
     /// build_packet_header() told the time as a signed Nanoseconds value.
     ///
