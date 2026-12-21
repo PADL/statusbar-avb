@@ -217,6 +217,49 @@ void carry_over(TalkerStreamSlot const& from, TalkerStreamSlot& to) noexcept
     set_running_samples(to, running_samples_for_slot(from));
 }
 
+/// Whether a raw audio AVTPDU of @p frames is one @p slot's serializer builds: the checks serialize_am824_raw() and
+/// serialize_aaf_raw() make before they render.
+[[nodiscard]] auto raw_audio_fits(TalkerStreamSlot const& slot, uint16_t const frames) noexcept -> bool
+{
+    if (slot.am824) {
+        size_t const channels = slot.am824->config.channel_count;
+        return frames != 0 && frames <= avtp::Am824Pdu::MAX_SAMPLES_PER_PACKET && channels != 0 &&
+            avtp::Am824Pdu::HEADER_LENGTH + (size_t{frames} * channels * avtp::Am824Pdu::BYTES_PER_SAMPLE) <= MAX_AUDIO_PAYLOAD;
+    }
+    size_t const payload =
+        slot.aaf ? size_t{frames} * slot.aaf->channel_count * avtp::aaf_bytes_per_sample(slot.aaf->format) : size_t{0};
+    return payload != 0 && avtp::AafPdu::HEADER_LENGTH + payload <= MAX_AUDIO_PAYLOAD;
+}
+
+/// What TalkerStreams::next_mr() moves of a slot, kept so that an AVTPDU not sent leaves it as it was.
+struct MrState
+{
+    bool mr{false};
+    uint8_t hold{0};
+    uint32_t requests_seen{0};
+    std::optional<uint64_t> steps;
+    std::optional<std::pair<uint32_t, uint64_t>> pinned;
+};
+
+[[nodiscard]] auto mr_state_for_slot(TalkerStreamSlot const& slot) noexcept -> MrState
+{
+    return {
+        .mr = slot.mr,
+        .hold = slot.mr_hold,
+        .requests_seen = slot.mr_requests_seen,
+        .steps = slot.media_clock_steps,
+        .pinned = slot.restarts_pinned};
+}
+
+void restore_mr_state(TalkerStreamSlot& slot, MrState const& kept) noexcept
+{  // NOLINT(statusbar-block-statements): a many-field restore
+    slot.mr = kept.mr;
+    slot.mr_hold = kept.hold;
+    slot.mr_requests_seen = kept.requests_seen;
+    slot.media_clock_steps = kept.steps;
+    slot.restarts_pinned = kept.pinned;
+}
+
 /// The tu and mr bits a sent AVTPDU's stream header carries.
 struct PduFlags
 {
@@ -663,9 +706,10 @@ auto TalkerStreams::transmit_aaf_raw(
 auto TalkerStreams::send_aaf_raw(
     TalkerStreamSlot& slot, avtp::AafStreamOutputContext& ctx, RawAudioPdu const& pdu, StreamRawRenderFn const& render) -> bool
 {
-    // Not zeroed: serialize_aaf_raw writes every byte it sends.
+    // Not zeroed: serialize_aaf_raw writes every byte it sends. An AVTPDU not made (its render refused) moves no mr.
     return send_serialized(slot, ctx, MAX_AUDIO_PAYLOAD, pdu.launch_time_ns, [&](std::span<uint8_t> const frame) {
-        return serialize_aaf_raw(
+        auto const kept = mr_state_for_slot(slot);
+        size_t const length = serialize_aaf_raw(
             ctx,
             frame,
             pdu.frames,
@@ -674,6 +718,10 @@ auto TalkerStreams::send_aaf_raw(
             render,
             wake_timestamp_uncertain(slot.spec.avb_interface_index),
             next_mr(slot));
+        if (length == 0) {
+            restore_mr_state(slot, kept);
+        }
+        return length;
     });
 }
 
@@ -729,9 +777,10 @@ auto TalkerStreams::transmit_am824_raw(
 auto TalkerStreams::send_am824_raw(
     TalkerStreamSlot& slot, avtp::Am824StreamOutputContext& ctx, RawAudioPdu const& pdu, StreamRawRenderFn const& render) -> bool
 {
-    // Not zeroed: serialize_am824_raw writes every byte it sends.
+    // Not zeroed: serialize_am824_raw writes every byte it sends. An AVTPDU not made (its render refused) moves no mr.
     return send_serialized(slot, ctx, MAX_AUDIO_PAYLOAD, pdu.launch_time_ns, [&](std::span<uint8_t> const frame) {
-        return serialize_am824_raw(
+        auto const kept = mr_state_for_slot(slot);
+        size_t const length = serialize_am824_raw(
             ctx,
             frame,
             pdu.frames,
@@ -740,6 +789,10 @@ auto TalkerStreams::send_am824_raw(
             render,
             wake_timestamp_uncertain(slot.spec.avb_interface_index),
             next_mr(slot));
+        if (length == 0) {
+            restore_mr_state(slot, kept);
+        }
+        return length;
     });
 }
 
@@ -754,6 +807,20 @@ auto TalkerStreams::transmit_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const
         return send_am824_raw(slot, *slot.am824, pdu, render);
     }
     return slot.aaf && send_aaf_raw(slot, *slot.aaf, pdu, render);
+}
+
+auto TalkerStreams::withhold_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const& pdu) noexcept -> bool
+{
+    std::unique_lock const entry{guards_[slot.spec.index], std::try_to_lock};
+    if (!entry.owns_lock() || port_for(slot) == nullptr || stream_stopped(slot.spec.index) || !raw_audio_fits(slot, pdu.frames)) {
+        return false;  // being re-shaped (reformat_stream), not sending, or no AVTPDU it would send
+    }
+    if (slot.am824) {
+        slot.am824->advance_packet(static_cast<uint8_t>(pdu.frames));  // raw_audio_fits(): at most MAX_SAMPLES_PER_PACKET
+    } else if (slot.aaf) {
+        slot.aaf->advance_packet(pdu.frames);  // raw_audio_fits(): one of the two is engaged
+    }
+    return true;
 }
 
 auto TalkerStreams::send_stream_frame(TalkerStreamSlot& slot, std::span<uint8_t const> const frame, uint64_t const launch_time_ns)
