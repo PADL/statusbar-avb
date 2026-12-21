@@ -24,7 +24,7 @@ void AafStreamOutputContext::reset() noexcept
 }
 
 void AafStreamOutputContext::build_packet_header(AafPdu& pdu, uint16_t samples_per_channel, uint64_t gptp_now_ns) noexcept
-{
+{  // NOLINT(statusbar-block-statements): a header, built field by field
     pdu.init(stream_id, format, sample_rate, channel_count, bit_depth);
     pdu.set_sequence_num(sequence_num);
     pdu.set_dimensions(samples_per_channel, channel_count);
@@ -36,9 +36,7 @@ void AafStreamOutputContext::build_packet_header(AafPdu& pdu, uint16_t samples_p
     pdu.set_sp(false);
     pdu.set_avtp_timestamp(static_cast<uint32_t>(pts & 0xFFFF'FFFFU));
 
-    // Advance state
-    running_sample_count += samples_per_channel;
-    sequence_num = static_cast<uint8_t>((sequence_num + 1U) & 0xFFU);
+    advance_packet(samples_per_channel);
     ++packets_sent;
 }
 
