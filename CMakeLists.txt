@@ -292,7 +292,7 @@ if(NOT STATUSBAR_AGGREGATE_BUILD)
     # postinst (setcap, daemon-reload, and try-restart of a unit that was
     # running before an upgrade), prerm (stop the entity unit on remove, not on
     # upgrade -- see its comment), postrm (daemon-reload), and conffiles (mark
-    # /etc/statusbar-avb/entity.toml so per-site edits survive upgrades).
+    # every kind's configuration so per-site edits survive upgrades).
     set(CPACK_DEBIAN_RUNTIME_PACKAGE_CONTROL_EXTRA
         "${CMAKE_CURRENT_BINARY_DIR}/packaging/deb/postinst"
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/prerm"

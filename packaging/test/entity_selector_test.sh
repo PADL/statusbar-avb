@@ -164,6 +164,9 @@ grep -vE '^[[:space:]]*(#|$)' "$SRC/packaging/share/entities.list" | while read 
     tr '\n' ' ' < "$SRC/statusbar/avb_entity/CMakeLists.txt" | grep -Eq "OUTPUT_NAME[[:space:]]+$program\)" ||
         fail "$kind: no target builds $program"
     [ -n "$description" ] || fail "$kind: no description"
+    # A configuration dpkg is not told of is replaced, edits and all, by an upgrade.
+    grep -qx "/etc/statusbar-avb/$config" "$SRC/packaging/deb/conffiles" ||
+        fail "$kind: packaging/deb/conffiles does not name $config"
 done
 
 echo "entity selector: all checks passed"

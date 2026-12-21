@@ -1,6 +1,7 @@
 /etc/statusbar-avb/entity.toml
 /etc/statusbar-avb/audio-aaf.toml
 /etc/statusbar-avb/audio-tones-aaf.toml
+/etc/statusbar-avb/tones.toml
 /etc/statusbar-avb/tone-generator.toml
 /etc/statusbar-avb/am824-aaf-bridge.toml
 /etc/statusbar-avb/am824-to-aaf-48k.toml
