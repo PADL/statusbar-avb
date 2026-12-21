@@ -7,10 +7,26 @@
 #include "statusbar/status/catch_or_status.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <system_error>
 #include <utility>
 
 namespace statusbar::avb_entity {
+
+namespace {
+
+/// Every sample of @p audio clamped to full scale. How many were past it.
+auto clamp_to_full_scale(std::span<float> const audio) noexcept -> itc::Count
+{
+    itc::Count clipped = 0;
+    for (float& sample : audio) {
+        clipped += std::abs(sample) > 1.0F ? 1U : 0U;
+        sample = std::clamp(sample, -1.0F, 1.0F);
+    }
+    return clipped;
+}
+
+}  // namespace
 
 auto AvbEntityTones::create(AvbEntityAudioIOConfig config, std::pmr::memory_resource* const memory_resource)
     -> StatusValue<nanoavb::ModelPtr<AvbEntityTones>>
@@ -123,7 +139,7 @@ void AvbEntityTones::process_packet(
     if (samples == 0) {
         return;
     }
-    auto const audio = input_mix_.mix(media_clock_, tick.first_index, tones_.generate(samples), samples);
+    auto const audio = packet_audio(tick.first_index, samples);
     if (on_output_audio_) {
         on_output_audio_(audio, samples);
     }
@@ -149,6 +165,34 @@ auto AvbEntityTones::set_on_output_audio(OutputAudioFn fn) noexcept -> Status
     }
     on_output_audio_ = std::move(fn);
     return success();
+}
+
+auto AvbEntityTones::set_local_input(LocalInputFn fn) noexcept -> Status
+{
+    if (is_running()) {
+        return failure(std::make_error_code(std::errc::device_or_resource_busy));
+    }
+    local_input_ = std::move(fn);
+    return success();
+}
+
+auto AvbEntityTones::packet_audio(uint64_t const first_index, size_t const samples) -> std::span<float const>
+{
+    auto audio = tones_.generate(samples);
+    if (local_input_) {
+        audio = add_local_input(samples);
+    }
+    return input_mix_.mix(media_clock_, first_index, audio, samples);
+}
+
+auto AvbEntityTones::add_local_input(size_t const frames) -> std::span<float const>
+{
+    auto const audio = std::span<float>{tones_.buffer()}.first(frames * tones_.channels());
+    local_input_(audio, frames);
+    if (auto const clipped = clamp_to_full_scale(audio); clipped != 0) {
+        local_input_clips_.fetch_add(clipped, std::memory_order_relaxed);
+    }
+    return audio;
 }
 
 auto AvbEntityTones::next_packet_due() const -> std::optional<TimePoint>

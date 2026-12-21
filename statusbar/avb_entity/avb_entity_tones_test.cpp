@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +26,7 @@
 #include <memory_resource>
 #include <span>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 using namespace statusbar;
@@ -394,6 +396,122 @@ TEST(tones_entity, telling_the_output_audio_takes_no_room)
     size_t const made = resource.held();
     Heard heard;
     EXPECT_TRUE((*entity)->set_on_output_audio([&heard](std::span<float const> a, size_t f) { heard.take(a, f); }).has_value());
+    MediaTimer{**entity}.run(16);
+    EXPECT_EQ(resource.most(), made);
+}
+
+namespace {
+
+/// Every sample an output audio function was told, in order.
+struct Recorded
+{
+    std::vector<float> samples;
+
+    void take(std::span<float const> const audio, size_t) { samples.insert(samples.end(), audio.begin(), audio.end()); }
+};
+
+/// What the 48 kHz model's output audio function is told over @p packets packets, with @p input as
+/// the local input when it is given one.
+auto told_with(int const packets, AvbEntityTones::LocalInputFn input) -> Recorded
+{
+    Recorded recorded;
+    auto entity = AvbEntityTones::create(tones_config(tones_48k_blob()));
+    EXPECT_TRUE(entity.has_value());
+    if (!entity.has_value()) {
+        return recorded;
+    }
+    EXPECT_TRUE(
+        (*entity)->set_on_output_audio([&recorded](std::span<float const> a, size_t f) { recorded.take(a, f); }).has_value());
+    EXPECT_TRUE((*entity)->set_local_input(std::move(input)).has_value());
+    MediaTimer{**entity}.run(packets);
+    return recorded;
+}
+
+}  // namespace
+
+// The local input is told each packet's tones, its frames of the model's eight channels, and what it
+// adds is in the audio the outputs carry: the same entity with an input that adds an eighth to every
+// sample is told the tones and an eighth more, sample for sample.
+TEST(tones_entity, the_local_input_is_added_to_every_packet_before_the_output_audio_is_told)
+{
+    size_t odd_sizes = 0;
+    auto const plain = told_with(80, {});
+    auto const added = told_with(80, [&odd_sizes](std::span<float> const audio, size_t const frames) {
+        odd_sizes += audio.size() == (frames * 8) ? 0U : 1U;
+        for (float& s : audio) {
+            s += 0.125F;
+        }
+    });
+    EXPECT_EQ(odd_sizes, size_t{0});
+    EXPECT_EQ(plain.samples.size(), size_t{80 * 6 * 8});
+    EXPECT_EQ(added.samples.size(), plain.samples.size());
+    size_t differ = 0;
+    for (size_t i = 0; (i < plain.samples.size()) && (i < added.samples.size()); ++i) {
+        differ += std::abs((added.samples[i] - plain.samples[i]) - 0.125F) < 1e-6F ? 0U : 1U;
+    }
+    EXPECT_EQ(differ, size_t{0});
+}
+
+// What the local input adds past full scale is clamped to it, and every sample clamped is counted.
+TEST(tones_entity, what_the_local_input_takes_past_full_scale_is_clamped_and_counted)
+{
+    auto entity = AvbEntityTones::create(tones_config(tones_48k_blob()));
+    EXPECT_TRUE(entity.has_value());
+    if (!entity.has_value()) {
+        return;
+    }
+    Heard heard;
+    EXPECT_TRUE((*entity)->set_on_output_audio([&heard](std::span<float const> a, size_t f) { heard.take(a, f); }).has_value());
+    EXPECT_TRUE((*entity)
+                    ->set_local_input([](std::span<float> const audio, size_t) {
+                        for (float& s : audio) {
+                            s += 2.0F;
+                        }
+                    })
+                    .has_value());
+    MediaTimer{**entity}.run(80);
+    EXPECT_EQ(heard.frames, size_t{480});
+    EXPECT_TRUE(heard.peak <= 1.0F);
+    EXPECT_EQ((*entity)->local_input_clips(), itc::Count{480 * 8});
+}
+
+// An empty function ends the local input, and an entity never given one counts no clamps.
+TEST(tones_entity, an_empty_local_input_ends_it)
+{
+    auto entity = AvbEntityTones::create(tones_config(tones_48k_blob()));
+    EXPECT_TRUE(entity.has_value());
+    if (!entity.has_value()) {
+        return;
+    }
+    MediaTimer timer{**entity};
+    timer.run(8);
+    size_t told = 0;
+    EXPECT_TRUE((*entity)->set_local_input([&told](std::span<float>, size_t) { told += 1; }).has_value());
+    timer.run(8);
+    EXPECT_EQ(told, size_t{8});
+    EXPECT_TRUE((*entity)->set_local_input({}).has_value());
+    timer.run(8);
+    EXPECT_EQ(told, size_t{8});
+    EXPECT_EQ((*entity)->local_input_clips(), itc::Count{0});
+}
+
+// Adding the local input takes no room: the entity holds what it held when made.
+TEST(tones_entity, adding_the_local_input_takes_no_room)
+{
+    Counting resource;
+    auto entity = AvbEntityTones::create(tones_config(tones_48k_blob()), &resource);
+    EXPECT_TRUE(entity.has_value());
+    if (!entity.has_value()) {
+        return;
+    }
+    size_t const made = resource.held();
+    EXPECT_TRUE((*entity)
+                    ->set_local_input([](std::span<float> const audio, size_t) {
+                        for (float& s : audio) {
+                            s += 0.25F;
+                        }
+                    })
+                    .has_value());
     MediaTimer{**entity}.run(16);
     EXPECT_EQ(resource.most(), made);
 }

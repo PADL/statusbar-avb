@@ -26,6 +26,7 @@
 #include "statusbar/avb_entity/avb_entity_input_mix.hpp"
 #include "statusbar/avb_entity/avb_entity_kit.hpp"
 #include "statusbar/avb_entity/avb_entity_tone_set.hpp"
+#include "statusbar/itc/itc_counter.hpp"
 #include "statusbar/nanoavb/nanoavb.hpp"
 #include "statusbar/nanoavb/nanoavb_model_table.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
@@ -109,6 +110,22 @@ class AvbEntityTones
     /// streams; an empty one ends it. The media thread reads the function, so it is set while the
     /// entity is stopped: a running entity answers device_or_resource_busy and keeps what it had.
     [[nodiscard]] auto set_on_output_audio(OutputAudioFn fn) noexcept -> Status;
+    /// What adds a local input to each packet: @p audio is @p frames frames, interleaved, channels()
+    /// wide, holding the packet's tones, and the function adds its own samples to them. Called on
+    /// the media thread before the AAF inputs are added and before the output audio function is
+    /// told, so the stream outputs and the local output both carry what it added. It takes no lock
+    /// and no room, and does not wait.
+    using LocalInputFn = sg14::inplace_function<void(std::span<float> audio, size_t frames), 32>;
+    /// Have @p fn add an input on the host beside the streams to every packet from now on; an empty
+    /// one ends it. What it adds past full scale is clamped to it and counted
+    /// (local_input_clips()). The media thread reads the function, so it is set while the entity
+    /// is stopped: a running entity answers device_or_resource_busy and keeps what it had.
+    [[nodiscard]] auto set_local_input(LocalInputFn fn) noexcept -> Status;
+    /// Samples the local input took past full scale, clamped to it. Any thread.
+    [[nodiscard]] auto local_input_clips() const noexcept -> itc::Count
+    {
+        return local_input_clips_.load(std::memory_order_relaxed);
+    }
     /// The gPTP time the next packet is due: when the media clock (gPTP time at r = 1, or the rate a
     /// selected CRF input recovers) has run one packet's samples past the last packet. A device that
     /// runs each packet at the time this gives, told that time, sends one packet's samples in each
@@ -243,6 +260,12 @@ class AvbEntityTones
     [[nodiscard]] auto media_clock_config() const -> ptpclient::MediaClockGenerator::Config;
     /// Each AAF input's samples handed to the input mix as the listener decodes them.
     void connect_input_mix();
+    /// The audio of the packet of @p samples frames that begins at media clock sample @p first_index:
+    /// the tones, the local input added, then the AAF inputs.
+    [[nodiscard]] auto packet_audio(uint64_t first_index, size_t samples) -> std::span<float const>;
+    /// The local input added to the packet's tones, @p frames frames of them, in the tones' buffer,
+    /// and clamped to full scale. The packet's audio.
+    [[nodiscard]] auto add_local_input(size_t frames) -> std::span<float const>;
     /// The media clock told the packet's wake @p wake_ns: how many samples the packet has, and which.
     [[nodiscard]] auto advance_media_clock(uint64_t wake_ns) -> ptpclient::MediaClockGenerator::Emit;
     /// The packet of @p tick, its audio @p audio, on every stream output that is due.
@@ -268,6 +291,9 @@ class AvbEntityTones
     InputMix input_mix_;
     /// set_on_output_audio(): told each packet's audio, when there is one.
     OutputAudioFn on_output_audio_{};
+    /// set_local_input(): adds to each packet's tones, when there is one.
+    LocalInputFn local_input_{};
+    std::atomic<itc::Count> local_input_clips_{0};
     /// The blob-backed descriptor handler. Declared before kit_, which binds it.
     EntityIdentityDescriptorHandler handler_;
     /// The control plane, the stream paths and their wiring. Declared after what it holds by reference.

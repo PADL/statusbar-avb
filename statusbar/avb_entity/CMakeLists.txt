@@ -24,6 +24,7 @@ statusbar_add_module(
   avb_entity_audio_io.cpp
   avb_entity_audio_plan.cpp
   avb_entity_channel_fold.cpp
+  avb_entity_channel_spread.cpp
   avb_entity_memory_map.cpp
   avb_entity_tones.cpp
   avb_entity_tone_generator.cpp
@@ -101,6 +102,7 @@ statusbar_add_module(
   avb_entity_audio_io_test.cpp
   avb_entity_tones_test.cpp
   avb_entity_channel_fold_test.cpp
+  avb_entity_channel_spread_test.cpp
   avb_entity_memory_map_test.cpp
   avb_entity_tone_generator_test.cpp
   avb_entity_am824_aaf_bridge_test.cpp
