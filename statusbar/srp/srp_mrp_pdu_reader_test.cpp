@@ -40,7 +40,7 @@ auto read(std::vector<uint8_t> const& pdu, mrp::PduFormat const& format, Recorde
     return mrp::read_pdu(std::span<uint8_t const>(pdu), format, recorder);
 }
 
-constexpr uint8_t DOMAIN = static_cast<uint8_t>(msrp::AttributeType::Domain);
+constexpr uint8_t MSRP_DOMAIN = static_cast<uint8_t>(msrp::AttributeType::Domain);
 constexpr uint8_t LISTENER = static_cast<uint8_t>(msrp::AttributeType::Listener);
 constexpr uint8_t VLAN = static_cast<uint8_t>(mvrp::AttributeType::VlanIdentifier);
 constexpr uint8_t NEW_JOININ_MT = (0 * 36) + (1 * 6) + 4;  // New, JoinIn, Mt
@@ -49,7 +49,7 @@ constexpr uint8_t NO_SUCH_EVENT = 216;                     // its first event un
 /// An MSRP Domain Message of one vector: two values, New and JoinIn.
 auto domain_message() -> std::vector<uint8_t>
 {
-    return {DOMAIN, 4, 0x00, 0x09, 0x00, 0x02, 0x05, 0x02, 0x00, 0x02, NEW_JOININ_MT, 0x00, 0x00};
+    return {MSRP_DOMAIN, 4, 0x00, 0x09, 0x00, 0x02, 0x05, 0x02, 0x00, 0x02, NEW_JOININ_MT, 0x00, 0x00};
 }
 
 /// An MSRP Listener Message of one vector: one value, JoinIn, Ready.
@@ -76,7 +76,7 @@ TEST(mrp_pdu_reader, an_msrpdu_is_handed_on_message_by_message_and_value_by_valu
     Recorder r{};
     auto const pdu = pdu_of({domain_message(), listener_message()});  // the vectors seen are spans of it
     EXPECT_EQ(read(pdu, msrp::PDU_FORMAT, r), PduRead::Ended);
-    EXPECT_TRUE(r.seen.messages == (std::vector<uint8_t>{DOMAIN, LISTENER}));
+    EXPECT_TRUE(r.seen.messages == (std::vector<uint8_t>{MSRP_DOMAIN, LISTENER}));
     EXPECT_EQ(r.seen.vectors.size(), 2U);
     EXPECT_EQ(r.seen.values.size(), 3U);
     if (r.seen.vectors.size() == 2 && r.seen.values.size() == 3) {
@@ -96,7 +96,7 @@ TEST(mrp_pdu_reader, an_msrpdu_is_handed_on_message_by_message_and_value_by_valu
 TEST(mrp_pdu_reader, an_empty_leaveall_vector_has_its_first_value)
 {
     Recorder r{};
-    std::vector<uint8_t> const message{DOMAIN, 4, 0x00, 0x08, 0x20, 0x00, 0x06, 0x03, 0x00, 0x02, 0x00, 0x00};
+    std::vector<uint8_t> const message{MSRP_DOMAIN, 4, 0x00, 0x08, 0x20, 0x00, 0x06, 0x03, 0x00, 0x02, 0x00, 0x00};
     EXPECT_EQ(read(pdu_of({message}), msrp::PDU_FORMAT, r), PduRead::Ended);
     EXPECT_EQ(r.seen.vectors.size(), 1U);
     EXPECT_TRUE(!r.seen.vectors.empty() && r.seen.vectors[0].header.leave_all && r.seen.vectors[0].header.number_of_values == 0);
@@ -108,7 +108,7 @@ TEST(mrp_pdu_reader, an_empty_leaveall_vector_has_its_first_value)
 TEST(mrp_pdu_reader, an_empty_leaveall_vector_without_its_first_value_is_malformed)
 {
     Recorder r{};
-    std::vector<uint8_t> const message{DOMAIN, 4, 0x00, 0x04, 0x20, 0x00, 0x00, 0x00};
+    std::vector<uint8_t> const message{MSRP_DOMAIN, 4, 0x00, 0x04, 0x20, 0x00, 0x00, 0x00};
     EXPECT_EQ(read(pdu_of({message}), msrp::PDU_FORMAT, r), PduRead::Malformed);
     EXPECT_EQ(r.seen.headers.size(), 1U);
     EXPECT_TRUE(!r.seen.headers.empty() && r.seen.headers[0].leave_all);
@@ -120,14 +120,14 @@ TEST(mrp_pdu_reader, an_msrp_type_not_defined_is_passed_over_whole)
     Recorder r{};
     std::vector<uint8_t> const unknown{7, 4, 0x00, 0x04, 0x12, 0x34, 0x56, 0x78};
     EXPECT_EQ(read(pdu_of({unknown, domain_message()}), msrp::PDU_FORMAT, r), PduRead::Ended);
-    EXPECT_TRUE(r.seen.messages == (std::vector<uint8_t>{7, DOMAIN}));
+    EXPECT_TRUE(r.seen.messages == (std::vector<uint8_t>{7, MSRP_DOMAIN}));
     EXPECT_EQ(r.seen.values.size(), 2U);
 }
 
 TEST(mrp_pdu_reader, an_msrp_attribute_length_short_of_the_first_value_is_malformed)
 {
     Recorder r{};
-    std::vector<uint8_t> const short_length{DOMAIN, 3, 0x00, 0x02, 0x00, 0x00};
+    std::vector<uint8_t> const short_length{MSRP_DOMAIN, 3, 0x00, 0x02, 0x00, 0x00};
     EXPECT_EQ(read(pdu_of({short_length, domain_message()}), msrp::PDU_FORMAT, r), PduRead::Malformed);
     EXPECT_TRUE(r.seen.values.empty());
 }
@@ -140,7 +140,7 @@ TEST(mrp_pdu_reader, what_follows_an_invalid_event_is_not_handed_on)
     auto bad = domain_message();
     bad[10] = NO_SUCH_EVENT;
     EXPECT_EQ(read(pdu_of({domain_message(), bad, listener_message()}), msrp::PDU_FORMAT, r), PduRead::Malformed);
-    EXPECT_TRUE(r.seen.messages == (std::vector<uint8_t>{DOMAIN, DOMAIN}));
+    EXPECT_TRUE(r.seen.messages == (std::vector<uint8_t>{MSRP_DOMAIN, MSRP_DOMAIN}));
     EXPECT_EQ(r.seen.vectors.size(), 2U);
     EXPECT_EQ(r.seen.values.size(), 2U);
 }
@@ -176,7 +176,7 @@ TEST(mrp_pdu_reader, a_pdu_of_a_higher_protocol_version_is_read_as_ours)
     auto pdu = pdu_of({talker_enhanced, domain_message(), listener_message()});
     pdu[0] = 0x01;
     EXPECT_EQ(read(pdu, msrp::PDU_FORMAT, r), PduRead::Ended);
-    EXPECT_TRUE(r.seen.messages == (std::vector<uint8_t>{5, DOMAIN, LISTENER}));
+    EXPECT_TRUE(r.seen.messages == (std::vector<uint8_t>{5, MSRP_DOMAIN, LISTENER}));
     EXPECT_EQ(r.seen.values.size(), 3U);
     Recorder s{};
     pdu[0] = 0xff;
@@ -212,7 +212,7 @@ TEST(mrp_pdu_reader, a_pdu_without_its_end_mark_runs_out)
 TEST(mrp_pdu_reader, an_msrp_list_needs_its_end_mark_unless_it_ends_where_the_pdu_does)
 {
     Recorder r{};
-    std::vector<uint8_t> const no_end_mark{DOMAIN, 4, 0x00, 0x07, 0x00, 0x02, 0x05, 0x02, 0x00, 0x02, NEW_JOININ_MT};
+    std::vector<uint8_t> const no_end_mark{MSRP_DOMAIN, 4, 0x00, 0x07, 0x00, 0x02, 0x05, 0x02, 0x00, 0x02, NEW_JOININ_MT};
     auto at_the_end = pdu_of({no_end_mark});
     at_the_end.resize(at_the_end.size() - 2);
     EXPECT_EQ(read(at_the_end, msrp::PDU_FORMAT, r), PduRead::RanOut);
@@ -222,7 +222,7 @@ TEST(mrp_pdu_reader, an_msrp_list_needs_its_end_mark_unless_it_ends_where_the_pd
     EXPECT_EQ(s.seen.values.size(), 2U);
     Recorder u{};
     EXPECT_EQ(read(pdu_of({no_end_mark, listener_message()}), msrp::PDU_FORMAT, u), PduRead::Malformed);
-    EXPECT_TRUE(u.seen.messages == (std::vector<uint8_t>{DOMAIN}));
+    EXPECT_TRUE(u.seen.messages == (std::vector<uint8_t>{MSRP_DOMAIN}));
 }
 
 // One octet left over is neither an EndMark nor the start of a Message or a
@@ -241,7 +241,7 @@ TEST(mrp_pdu_reader, one_octet_left_over_is_malformed)
     EXPECT_EQ(s.seen.values.size(), 1U);
     // An MSRP list that ends where the PDU does, a whole vector and one octet in it.
     Recorder u{};
-    std::vector<uint8_t> const pdu{0x00, DOMAIN, 4, 0x00, 0x08, 0x00, 0x02, 0x05, 0x02, 0x00, 0x02, NEW_JOININ_MT, 0x00};
+    std::vector<uint8_t> const pdu{0x00, MSRP_DOMAIN, 4, 0x00, 0x08, 0x00, 0x02, 0x05, 0x02, 0x00, 0x02, NEW_JOININ_MT, 0x00};
     EXPECT_EQ(read(pdu, msrp::PDU_FORMAT, u), PduRead::Malformed);
     EXPECT_EQ(u.seen.values.size(), 2U);
 }

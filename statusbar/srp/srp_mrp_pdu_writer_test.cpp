@@ -34,7 +34,7 @@ namespace {
 
 constexpr uint8_t TALKER = static_cast<uint8_t>(msrp::AttributeType::TalkerAdvertise);
 constexpr uint8_t LISTENER = static_cast<uint8_t>(msrp::AttributeType::Listener);
-constexpr uint8_t DOMAIN = static_cast<uint8_t>(msrp::AttributeType::Domain);
+constexpr uint8_t MSRP_DOMAIN = static_cast<uint8_t>(msrp::AttributeType::Domain);
 constexpr uint8_t VLAN = static_cast<uint8_t>(mvrp::AttributeType::VlanIdentifier);
 
 constexpr std::array<uint8_t, 4> CLASS_5{0x05, 0x02, 0x00, 0x02};
@@ -116,7 +116,7 @@ auto listener_vector_of(size_t const count) -> std::vector<uint8_t>
 TEST(mrp_pdu_writer, an_msrpdu_is_written_octet_for_octet)
 {
     auto const pdu = written(FRAME, msrp::PDU_FORMAT, [](PduWriter& w) {
-        EXPECT_TRUE(w.message(DOMAIN, [](PduMessageWriter& m) {
+        EXPECT_TRUE(w.message(MSRP_DOMAIN, [](PduMessageWriter& m) {
             return m.vector(false, 2, CLASS_5, from({AttributeEvent::New, AttributeEvent::JoinIn}));
         }) == PduMessageWrite::Written);
         EXPECT_TRUE(w.message(LISTENER, [](PduMessageWriter& m) {
@@ -125,7 +125,7 @@ TEST(mrp_pdu_writer, an_msrpdu_is_written_octet_for_octet)
     });
     auto const expected = joined({
         {0x00},                          // ProtocolVersion
-        {DOMAIN, 4, 0x00, 0x09},         // AttributeType, AttributeLength, AttributeListLength
+        {MSRP_DOMAIN, 4, 0x00, 0x09},    // AttributeType, AttributeLength, AttributeListLength
         {0x00, 0x02},                    // VectorHeader: two values
         {0x05, 0x02, 0x00, 0x02},        // FirstValue
         {(0 * 36) + (1 * 6) + 0},        // New, JoinIn, and a place with no value: 0
@@ -165,7 +165,7 @@ TEST(mrp_pdu_writer, an_mvrpdu_has_no_attribute_list_length)
 TEST(mrp_pdu_writer, the_attribute_list_length_counts_every_vector_and_the_end_mark)
 {
     auto const pdu = written(FRAME, msrp::PDU_FORMAT, [](PduWriter& w) {
-        (void)w.message(DOMAIN, [](PduMessageWriter& m) {
+        (void)w.message(MSRP_DOMAIN, [](PduMessageWriter& m) {
             auto const join = [](size_t) { return AttributeEvent::JoinIn; };
             EXPECT_TRUE(is_success(m.vector(false, 1, CLASS_5, join)));
             EXPECT_TRUE(is_success(m.vector(false, 4, CLASS_5, join)));
@@ -233,8 +233,9 @@ TEST(mrp_pdu_writer, a_vector_goes_in_when_the_end_marks_after_it_fit_too)
 TEST(mrp_pdu_writer, an_msrp_vector_goes_in_when_the_end_marks_after_it_fit_too)
 {
     auto const one = [](PduWriter& w) {
-        (void)w.message(
-            DOMAIN, [](PduMessageWriter& m) { return m.vector(false, 1, CLASS_5, [](size_t) { return AttributeEvent::New; }); });
+        (void)w.message(MSRP_DOMAIN, [](PduMessageWriter& m) {
+            return m.vector(false, 1, CLASS_5, [](size_t) { return AttributeEvent::New; });
+        });
     };
     EXPECT_EQ(written(16, msrp::PDU_FORMAT, one).size(), 16U);  // 1 + 4 + 7 + 2 + 2
     EXPECT_TRUE(written(15, msrp::PDU_FORMAT, one).empty());
