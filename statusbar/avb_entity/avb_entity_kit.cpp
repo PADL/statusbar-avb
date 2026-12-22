@@ -3697,11 +3697,36 @@ auto AvbEntityKit::change_presentation_offset(uint16_t const idx, uint32_t const
     uint32_t const before = presentation_offset_ns(idx);
     auto const status = apply_pair_presentation_offset(idx, offset_ns);
     if (status == atdecc::AEM_STATUS_SUCCESS) {
-        host_.ctl_log().status("aem: talker stream {} presentation offset {} -> {} ns", idx, before, offset_ns);
+        host_.ctl_log().status("aem: talker stream {} presentation offset {} -> {} ns", idx, before, presentation_offset_ns(idx));
+        warn_of_short_presentation_offset(idx);
         // Milan v1.3 5.3.7.6: "The Presentation time offset shall be saved in a non-volatile memory".
         save_presentation_offsets();
     }
     return status;
+}
+
+auto AvbEntityKit::declared_latency_of_stream_ns(uint16_t const idx) const noexcept -> uint32_t
+{
+    auto const* const spec = std::ranges::find_if(talker_specs_, [idx](StreamSpec const& s) { return s.index == idx; });
+    return spec == talker_specs_.end() ? 0U : talker_accumulated_latency_ns(spec->avb_interface_index);
+}
+
+auto AvbEntityKit::presentation_offset_covers_latency(uint16_t const idx) const noexcept -> bool
+{
+    return (!is_talker_index(idx)) || (presentation_offset_ns(idx) >= declared_latency_of_stream_ns(idx));
+}
+
+void AvbEntityKit::warn_of_short_presentation_offset(uint16_t const idx)
+{
+    if (presentation_offset_covers_latency(idx)) {
+        return;
+    }
+    host_.ctl_log().warning(
+        "aem: talker stream {} presentation offset {} ns is less than the {} ns of latency the stream declares: its "
+        "frames can reach a listener after their presentation time",
+        idx,
+        presentation_offset_ns(idx),
+        declared_latency_of_stream_ns(idx));
 }
 
 auto AvbEntityKit::apply_pair_presentation_offset(uint16_t const idx, uint32_t const offset_ns) -> uint8_t
@@ -3738,13 +3763,16 @@ auto AvbEntityKit::apply_presentation_offset(uint16_t const idx, uint32_t const 
     if (config_.kit_data_plane && talker_declared(idx) && gate_.listener_admitted(idx, gate_.told_time())) {
         return atdecc::AEM_STATUS_STREAM_IS_RUNNING;
     }
-    if (offset_ns == presentation_offset_ns(idx)) {
+    // IEEE 1722.1-2021 7.4.77.1: "Setting this field to zero (0) in the command causes the value
+    // of the Max Transit Time to be returned to the default value."
+    uint32_t const wanted = offset_ns == 0 ? default_presentation_offset_ns() : offset_ns;
+    if (wanted == presentation_offset_ns(idx)) {
         return atdecc::AEM_STATUS_SUCCESS;
     }
     auto const status =
-        on_presentation_offset_changed_ ? on_presentation_offset_changed_(idx, offset_ns) : shift_presentation(idx, offset_ns);
+        on_presentation_offset_changed_ ? on_presentation_offset_changed_(idx, wanted) : shift_presentation(idx, wanted);
     if (status == atdecc::AEM_STATUS_SUCCESS) {
-        presentation_offset_ns_[idx].store(offset_ns, std::memory_order_relaxed);
+        presentation_offset_ns_[idx].store(wanted, std::memory_order_relaxed);
     }
     // The kit keeps no deferred offset to finish later: IN_PROGRESS is not an answer here.
     return status == atdecc::AEM_STATUS_IN_PROGRESS ? atdecc::AEM_STATUS_ENTITY_MISBEHAVING : status;
@@ -3800,6 +3828,7 @@ void AvbEntityKit::restore_presentation_offsets()
             one.stream_index,
             one.offset_ns,
             back ? logging::lit("back in force") : logging::lit("was saved and could not be put back in force"));
+        warn_of_short_presentation_offset(one.stream_index);
     }
 }
 
