@@ -11,6 +11,7 @@
 #include "statusbar/ptpclient/ptpclient_bridge.hpp"
 #include "statusbar/realtime/realtime.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/realtime/realtime_clock_line.hpp"
 #include "statusbar/status/catch_or_status.hpp"
 #include "statusbar/status/status.hpp"
 
@@ -401,10 +402,11 @@ class PtpTimer : public PtpTimerBase
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     continue;
                 }
-                // Sync (re)acquired: align to the next period boundary. now_ns()
-                // reads the authoritative RAW clock and converts via the bridge's
-                // PHC<->RAW mapping.
-                next_wake = next_boundary(realtime::GptpClock0::from_ns(bridge_.now_ns()));
+                // Sync (re)acquired: align to the next period boundary after
+                // the PHC time of one read of the authoritative RAW clock,
+                // converted through the bridge's PHC line.
+                realtime::LineClock<realtime::GptpClock0> const phc{bridge_.phc_line()};
+                next_wake = next_boundary(phc.from_raw(realtime::read_monotonic_raw()).time);
                 aligned = true;
             }
 

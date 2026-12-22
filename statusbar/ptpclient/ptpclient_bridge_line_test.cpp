@@ -3,11 +3,13 @@
 
 #include "statusbar/ptpclient/ptpclient.hpp"
 #include "statusbar/ptpclient/ptpclient_bridge_test_support.hpp"
+#include "statusbar/ptpclient/ptpclient_setup.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/realtime/realtime_clock_line.hpp"
 #include "statusbar/realtime/realtime_monotonic_line.hpp"
 #include "statusbar/realtime/realtime_monotonic_raw_line.hpp"
 #include "statusbar/realtime/realtime_scaled_rate.hpp"
+#include "statusbar/realtime/realtime_timer_schedule.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <array>
@@ -206,6 +208,15 @@ TEST(ptp_bridge_phc_line, a_rate_past_what_the_line_holds_claims_nothing)
     EXPECT_FALSE(bridge.phc_line().load().quality.is_bounded());
     EXPECT_EQ(bridge.phc_line().load().rate.scaled(), RateOffset::MAX_SCALED);
 }
+
+// A gPTP context of domain 0 offers its bridge's line as a timer's clock;
+// the line is on GptpClock0, so another domain's context does not.
+template <int DomainId>
+concept OffersLineClock = requires(GptpContext<DomainId> const& context) {
+    { context.line_clock() } -> statusbar::realtime::TimerClockType;
+};
+static_assert(OffersLineClock<0>);
+static_assert(!OffersLineClock<1>);
 
 //
 // Tests: PtpTimeBridge::monotonic_line(), the line the sleeps go by

@@ -29,8 +29,8 @@
 ///   auto guard = bridge.start_sampling(**client);
 ///   // ... wait for healthy mapping ...
 ///   if (bridge.is_healthy()) {
-///       realtime::ClockAdapter<realtime::GptpClock0, PtpTimeBridge> phc{bridge};
-///       auto const raw = phc.to_raw(deadline_ptp);   // typed, RAW the reference
+///       realtime::LineClock<realtime::GptpClock0> const phc{bridge.phc_line()};
+///       auto const raw = phc.to_raw(deadline_ptp);   // RAW the reference, with its bound
 ///       bridge.sleep_until_ptp(deadline_ptp);
 ///   }
 ///   // guard destructor stops sampling

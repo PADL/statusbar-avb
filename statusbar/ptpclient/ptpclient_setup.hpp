@@ -15,6 +15,7 @@
 #include "statusbar/ptpclient/ptpclient_linuxptp.hpp"
 #include "statusbar/ptpclient/ptpclient_ntpshm.hpp"
 #include "statusbar/realtime/realtime.hpp"
+#include "statusbar/realtime/realtime_clock_line.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/status/status.hpp"
 
@@ -294,7 +295,8 @@ struct PtpAppContext
 
 /// Ready-to-use gPTP context with clock adapter
 /// Contains initialized PTP context plus a ClockAdapter for a specific gPTP domain.
-/// The adapter references the bridge owned by this context.
+/// The adapter references the bridge owned by this context. For domain 0,
+/// line_clock() is the bridge's PHC line as a clock a timer is laid on.
 ///
 /// @tparam DomainId The gPTP domain ID (typically 0)
 template <int DomainId = 0>
@@ -312,6 +314,15 @@ struct GptpContext
         : ptp{std::move(ctx)}
         , adapter{*ptp.bridge}
     {}
+
+    /// The bridge's PHC line as a clock a Timer or an AnyTimer can be laid
+    /// on. The line is on GptpClock0, so this is for domain 0. It points at
+    /// the bridge, which ptp owns on the heap, as the adapter does.
+    [[nodiscard]] auto line_clock() const noexcept -> realtime::LineClock<realtime::GptpClock0>
+        requires(DomainId == 0)
+    {
+        return realtime::LineClock<realtime::GptpClock0>{ptp.bridge->phc_line()};
+    }
 
     // Move only. The adapter points at the bridge, which ptp owns on the
     // heap: a move hands the bridge on and the adapter still points at it.
