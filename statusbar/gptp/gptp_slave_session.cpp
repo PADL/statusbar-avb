@@ -291,20 +291,22 @@ void SlaveSession::dispatch(int fd, sm::TimePoint now)
         return;
     }
     int64_t rx_ns = 0;
-    bool const prefer_hw = !cfg_.software_timestamping;
-    ssize_t const payload_len = recv_gptp_frame(raw_fd_, payload_buf_, rx_ns, prefer_hw);
+    ssize_t const payload_len = recv_gptp_frame(raw_fd_, payload_buf_, rx_ns, /*prefer_hw=*/!cfg_.software_timestamping);
     if (payload_len <= 0) {
         return;
     }
     // The bridge's app-clock side of a Sync anchor: read once, here, the
     // earliest user-space instant after arrival, and told through the port
     // so the anchor pairs it with the FollowUp's master time.
-    int64_t const rx_app_ns = cfg_.bridge ? realtime::MonotonicRawClock::to_ns(bridge_.raw_now()) : 0;
+    int64_t const rx_app_ns = cfg_.bridge ? realtime::read_monotonic_raw_ns() : 0;
+    port_->receive_frame(
+        std::span<uint8_t const>(payload_buf_.data(), static_cast<size_t>(payload_len)), corrected_rx_ns(rx_ns), now, rx_app_ns);
+}
+
+auto SlaveSession::corrected_rx_ns(int64_t const rx_ns) const noexcept -> int64_t
+{
     bool const use_soft_clock_corrections = cfg_.software_timestamping || cfg_.phc_passthrough;
-    if (use_soft_clock_corrections && rx_ns != 0) {
-        rx_ns = soft_clock_.correct_timestamp(rx_ns);
-    }
-    port_->receive_frame(std::span<uint8_t const>(payload_buf_.data(), static_cast<size_t>(payload_len)), rx_ns, now, rx_app_ns);
+    return (use_soft_clock_corrections && (rx_ns != 0)) ? soft_clock_.correct_timestamp(rx_ns) : rx_ns;
 }
 
 void SlaveSession::tick(sm::TimePoint now)

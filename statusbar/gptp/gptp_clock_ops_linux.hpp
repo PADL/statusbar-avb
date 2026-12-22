@@ -57,7 +57,7 @@ namespace statusbar::gptp {
 /// timestamping accuracy.
 ///
 /// Use case: applications where master-time consumption stays inside
-/// the process (via `bridge.gptp_now()` / `correct_timestamp`) and
+/// the process (via `bridge.gptp_line()` / `correct_timestamp`) and
 /// the system PHC must not be touched (no ptp4l-style discipline).
 ///
 /// IMPORTANT: matching the SW factory's contract, the event loop must

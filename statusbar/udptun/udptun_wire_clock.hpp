@@ -90,9 +90,10 @@ inline constexpr int64_t DEFAULT_TAI_OFFSET_NS = 37'000'000'000LL;
     return [tai_offset_ns](int64_t /*mraw_ns*/) noexcept -> int64_t { return realtime_ns() + tai_offset_ns; };
 }
 
-/// Build a translator that forwards to `gptp::GptpTimeBridge::to_gptp`
-/// (offset-only translation; immune to per-sample rate noise from the
-/// gPTP servo's pull-in).
+/// Build a translator over a `gptp::GptpTimeBridge`: the closure converts
+/// through `bridge.gptp_offset_line()`, the bridge's offset-only line, with
+/// no clock read of its own (the same translation as `to_gptp`; it does not
+/// follow the fitted rate between Syncs).
 [[nodiscard]] auto make_gptp_slave_translator(gptp::GptpTimeBridge const& bridge) -> WireClock::Translator;
 
 /// Build a translator over a `ptpclient::PtpTimeBridge`. The bridge's

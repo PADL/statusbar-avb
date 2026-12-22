@@ -68,8 +68,8 @@ struct SlaveSessionConfig
     /// and used for SO_TIMESTAMPING, but the servo's phase / frequency
     /// corrections accumulate in a SoftClock instead of being applied
     /// to the PHC via clock_adjtime / clock_settime. The application
-    /// reads master-time via the bridge (`bridge.gptp_now()`), which
-    /// returns `raw_PHC + soft_clock.virtual_offset`.
+    /// reads master time through the bridge's line (`bridge.gptp_line()`),
+    /// anchored at each Sync on the master time the Sync carried.
     ///
     /// Use this mode when master-time consumption is contained inside
     /// the process and the system PHC must not be modified — e.g.
@@ -122,6 +122,11 @@ class SlaveSession
     [[nodiscard]] auto synced() const noexcept -> bool { return is_synced_.load(std::memory_order_relaxed); }
 
   private:
+    /// A receive stamp @p rx_ns as the port takes it: through the soft
+    /// clock in software timestamping and PHC passthrough, else as it came.
+    /// A stamp of 0 (none taken) stays 0.
+    [[nodiscard]] auto corrected_rx_ns(int64_t rx_ns) const noexcept -> int64_t;
+
     // start(), step by step: the interface, the timestamping mode, the port,
     // its observers, then running.
     [[nodiscard]] auto start_on_socket() -> bool;

@@ -10,8 +10,11 @@ namespace statusbar::udptun {
 
 auto make_gptp_slave_translator(gptp::GptpTimeBridge const& bridge) -> WireClock::Translator
 {
+    // The bridge's offset-only line: a RAW instant goes straight through it,
+    // and the translator reads no clock of its own.
     return [&bridge](int64_t mraw_ns) noexcept -> int64_t {
-        return realtime::GptpClock0::to_ns(bridge.to_gptp(realtime::MonotonicRawClock::from_ns(mraw_ns)));
+        return realtime::GptpClock0::to_ns(
+            bridge.gptp_offset_line().load().to_other(realtime::MonotonicRawClock::from_ns(mraw_ns)).time);
     };
 }
 

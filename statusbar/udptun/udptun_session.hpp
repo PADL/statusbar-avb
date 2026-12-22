@@ -764,9 +764,9 @@ class Session
     ///      --tx-interval-us=100000 means "drain RX every 1ms,
     ///      transmit every 100ms".
     ///
-    /// The clock source under the realtime::Timer differs by mode:
-    ///   - gptp-slave: ClockAdapter<GptpClock<0>, GptpSlaveClockSource>
-    ///                 backed by the in-process gPTP slave's bridge.
+    /// The clock under the realtime::Timer differs by mode:
+    ///   - gptp-slave: LineClock<GptpClock<0>> on the rated line of the
+    ///                 in-process gPTP slave's bridge.
     ///   - ptp4l:      LineClock<GptpClock<0>> on the PHC line of the
     ///                 regression bridge over /dev/ptpN.
     ///
@@ -794,8 +794,7 @@ class Session
         next_tx_gptp_ns_ = (tx_interval_ns > 0) ? (((start_master_ns / tx_interval_ns) + 1) * tx_interval_ns) : INT64_MAX;
 
         if (gptp_session_.has_value()) {
-            GptpSlaveClockSource clock_source{&*gptp_session_};
-            run_realtime_with_adapter(stop, tx_interval_ns, ClockAdapter<GptpClock<0>, GptpSlaveClockSource>{clock_source});
+            run_realtime_with_adapter(stop, tx_interval_ns, LineClock<GptpClock<0>>{gptp_session_->bridge().gptp_line()});
         } else if (ptp4l_ctx_.has_value()) {
             run_realtime_with_adapter(stop, tx_interval_ns, LineClock<GptpClock<0>>{ptp4l_ctx_->bridge->phc_line()});
         }
@@ -1485,14 +1484,14 @@ class Session
     /// synchronization and coasts in between and through a loss, so this
     /// never says "unsynchronized": it says how large the error may be.
     /// It is the quality of the line the wire clock stamps with: for the
-    /// gPTP slave that is the bridge's offset-only line (see
-    /// make_gptp_slave_translator), which drifts at the whole rate offset
-    /// once Syncs stop.
+    /// gPTP slave that is the bridge's offset-only line, gptp_offset_line()
+    /// (see make_gptp_slave_translator), which drifts at the whole rate
+    /// offset once Syncs stop.
     [[nodiscard]] auto link_quality() const noexcept -> realtime::ClockQuality
     {
 #if defined(__linux__)
         if (gptp_session_.has_value()) {
-            return gptp_session_->bridge().offset_quality();
+            return gptp_session_->bridge().gptp_offset_line().load().quality;
         }
         if (ptp4l_ctx_.has_value()) {
             return ptp4l_ctx_->bridge->phc_line().load().quality;
@@ -1555,20 +1554,21 @@ class Session
         clock_report_.publish(report);
     }
 
-    /// SPSC consumer. Reads the active time source's "now" once
-    /// (consuming the bridge's triple buffer in ptp4l mode) and
-    /// caches the result in cached_master_ns_ as a side effect so
+    /// Reads master time now once, a RAW read through the active
+    /// bridge's line (the gPTP slave's rated line, or ptp4l's PHC line),
+    /// and caches the result in cached_master_ns_ as a side effect so
     /// multi-reader callers can read it race-free. May only be
-    /// called from one thread at a time — the consumer position
-    /// transfers between the main thread (during setup / shutdown)
-    /// and the wan_timer thread (during steady-state operation).
-    /// Returns 0 in realtime mode (no master).
+    /// called from one thread at a time, the cache's one writer: the
+    /// writer transfers between the main thread (during setup /
+    /// shutdown) and the wan_timer thread (during steady-state
+    /// operation). Returns 0 in realtime mode (no master).
     [[nodiscard]] auto consume_master_ns() noexcept -> int64_t
     {
         int64_t value = 0;
 #if defined(__linux__)
         if (gptp_session_.has_value()) {
-            value = realtime::GptpClock0::to_ns(gptp_session_->bridge().gptp_now());
+            realtime::LineClock<realtime::GptpClock0> const gptp{gptp_session_->bridge().gptp_line()};
+            value = realtime::GptpClock0::to_ns(gptp.from_raw(realtime::read_monotonic_raw()).time);
         } else if (ptp4l_ctx_.has_value()) {
             realtime::LineClock<realtime::GptpClock0> const phc{ptp4l_ctx_->bridge->phc_line()};
             value = realtime::GptpClock0::to_ns(phc.from_raw(realtime::read_monotonic_raw()).time);

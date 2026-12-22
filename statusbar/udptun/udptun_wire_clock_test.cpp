@@ -50,6 +50,28 @@ TEST(wire_clock, gptp_slave_translator_forwards_to_to_gptp)
 // the RAW instant it is given, nothing else: with a default-constructed
 // PtpTimeBridge (rate=1.0, offset=0) it is the identity, exactly, and it
 // reads no clock of its own, so two calls with the same input agree.
+// The gPTP slave's translator is the bridge's offset-only line: with a rate
+// fitted (an app clock 50 ppm fast of master) it reads what to_gptp() does,
+// and not what the rated line reads 100 ms past the last Sync, 5 us away.
+TEST(wire_clock, gptp_slave_translator_follows_the_offset_line_not_the_rated_one)
+{
+    gptp::GptpTimeBridge bridge{};
+    int64_t master = 1'000'000'000'000;
+    int64_t app = 50'000'000'000;
+    for (int i = 0; i < 32; ++i) {
+        master += 125'000'000;
+        app += 125'006'250;
+        anchor(bridge, app, master);
+    }
+    auto translator = udptun::make_gptp_slave_translator(bridge);
+    int64_t const later = app + 100'000'000;
+    EXPECT_EQ(translator(later), to_gptp_ns(bridge, later));
+    EXPECT_EQ(
+        translator(later),
+        realtime::GptpClock0::to_ns(bridge.gptp_offset_line().load().to_other(realtime::MonotonicRawClock::from_ns(later)).time));
+    EXPECT_TRUE(std::abs(translator(later) - to_gptp_rated_ns(bridge, later)) > 4'000);
+}
+
 TEST(wire_clock, ptp4l_translator_is_the_bridge_raw_line)
 {
     ptpclient::PtpTimeBridge bridge{};
