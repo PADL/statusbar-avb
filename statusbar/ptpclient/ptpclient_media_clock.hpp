@@ -39,9 +39,13 @@
 
 #pragma once
 
+#include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/realtime/realtime_scaled_rate.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <type_traits>
 
 namespace statusbar::ptpclient {
 
@@ -53,6 +57,14 @@ class MediaClockGenerator
         double sample_rate_hz = 96000.0;
         std::uint64_t presentation_offset_ns = 1'000'000;  // 1 ms ahead of "now"
     };
+
+    /// A wake, and the time a sample is presented at: gPTP instants.
+    using TimePoint = realtime::GptpClock0::time_point;
+
+    /// The media clock's rate: gPTP nanoseconds per nominal nanosecond of the
+    /// media clock, less one, in steps of 2^-34 (0.058 ppb). It holds every rate
+    /// the ratio trackers accept (1000 ppm either way).
+    using Rate = realtime::WideRateOffset;
 
     MediaClockGenerator()
         : MediaClockGenerator(Config{})
@@ -173,6 +185,36 @@ class MediaClockGenerator
         return nearest_index(guess, presentation_ns);
     }
 
+    /// Drive once per media-timer wake, as advance() above: @p wake only paces
+    /// how many samples go this tick and never enters a timestamp. Told the
+    /// ratio @p rate stands for, advance() above emits the same.
+    Emit advance(TimePoint const wake, Rate const rate, std::uint32_t const nominal_samples)
+    {
+        return advance(static_cast<std::uint64_t>(realtime::GptpClock0::to_ns(wake)), ratio_of(rate), nominal_samples);
+    }
+
+    /// The time sample @p sample_index is presented at, the offset included:
+    /// what a packet whose first sample it is carries as its avtp_timestamp.
+    /// timestamp_for(), typed.
+    [[nodiscard]] TimePoint presentation_for(std::uint64_t const sample_index) const
+    {
+        return realtime::GptpClock0::from_ns(static_cast<std::int64_t>(timestamp_for(sample_index)));
+    }
+
+    /// The index of the sample presented nearest @p presentation. index_for(),
+    /// typed.
+    [[nodiscard]] std::int64_t index_for(TimePoint const presentation) const
+    {
+        return index_for(static_cast<std::uint64_t>(realtime::GptpClock0::to_ns(presentation)));
+    }
+
+    /// The time the media clock has run @p samples past the last packet, less
+    /// the offset. due_ns(), typed.
+    [[nodiscard]] TimePoint due(std::uint32_t const samples) const
+    {
+        return realtime::GptpClock0::from_ns(static_cast<std::int64_t>(due_ns(samples)));
+    }
+
     [[nodiscard]] std::uint64_t samples_emitted() const noexcept { return n_; }
 
     // The gPTP time at which the media clock has run @p samples samples past
@@ -206,6 +248,15 @@ class MediaClockGenerator
     static constexpr std::int64_t STEP_THRESHOLD_NS = 100'000'000;  // 100 ms
 
   private:
+    static_assert(std::is_same_v<Rate, realtime::ScaledRate<34>>, "ratio_of() takes a rate in steps of 2^-34");
+
+    // The ratio @p rate stands for. Exact: a scaled value times 2^-34, plus
+    // one, has at most 35 significant bits.
+    [[nodiscard]] static constexpr double ratio_of(Rate const rate) noexcept
+    {
+        return 1.0 + (static_cast<double>(rate.scaled()) / static_cast<double>(std::int64_t{1} << 34));
+    }
+
     // Set the per-sample slope from the GPS ratio, split into an exact integer-ns
     // part and a [0,1) ns fractional part. The (cheap) double math runs once per
     // advance(), keeping the per-packet path integer + real_t.

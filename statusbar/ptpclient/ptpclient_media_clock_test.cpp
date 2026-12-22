@@ -6,8 +6,13 @@
 
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 
+#include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/realtime/realtime_scaled_rate.hpp"
+#include "statusbar/seeded_random/seeded_random.hpp"
 #include "statusbar/test/test.hpp"
+#include "statusbar/test/test_seed.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <random>
@@ -20,7 +25,139 @@ namespace {
 constexpr double k_nominal_96k = 1e9 / 96000.0;                 // 10416.6667 ns/sample
 constexpr std::uint64_t k_base = 1'780'000'000'000'000'000ULL;  // GPS-like gPTP epoch
 constexpr std::uint64_t k_wake_ns = 125'000;                    // 12 samples @ 96 kHz (gPTP)
+
+using Rate = MediaClockGenerator::Rate;
+using statusbar::realtime::GptpClock0;
+
+/// The ratio @p rate stands for, worked out apart from the generator.
+[[nodiscard]] double ratio_of(Rate const rate)
+{
+    return 1.0 + std::ldexp(static_cast<double>(rate.scaled()), -34);
+}
+
+[[nodiscard]] GptpClock0::time_point gptp_at(std::uint64_t const ns)
+{
+    return GptpClock0::from_ns(static_cast<std::int64_t>(ns));
+}
+
+/// A rate within 1000 ppm either way, to the ppb.
+[[nodiscard]] Rate drawn_rate(statusbar::SeededRandom& rng)
+{
+    double const ppb = static_cast<double>(rng.below(2'000'001)) - 1'000'000.0;
+    return *statusbar::realtime::rate_from_ratio<34>(1.0 + (ppb * 1e-9));
+}
+
+/// A gPTP step of 1 s to a minute, either way.
+[[nodiscard]] std::int64_t drawn_step_ns(statusbar::SeededRandom& rng)
+{
+    std::int64_t const size = std::int64_t{1'000'000'000} * (1 + rng.below(60));
+    return (rng.below(2) == 0) ? size : -size;
+}
+
+/// A day of wakes 50 ms apart, each up to 5 us early or late, with a new
+/// rate each second and a gPTP step every eight hours, so the phase grows
+/// for hours between them. The wakes are well inside STEP_THRESHOLD_NS, so
+/// only the drawn steps are steps.
+class DrawnDay
+{
+  public:
+    static constexpr std::int64_t TICKS = 1'728'000;
+    static constexpr std::uint64_t STEPS = 3;
+    // 50 ms is 4800 samples at 96 kHz and 4805 with the rate 1000 ppm below
+    // one: a tick emits at most one more than nominal, so nominal is that.
+    static constexpr std::uint32_t NOMINAL = 4'805;
+
+    explicit DrawnDay(std::uint64_t const seed)
+        : rng_{seed}
+    {}
+
+    /// Tick @p k's wake, its rate and step drawn first.
+    [[nodiscard]] std::uint64_t wake_ns(std::int64_t const k)
+    {
+        rate_ = ((k % 20) == 0) ? drawn_rate(rng_) : rate_;
+        stepped_ns_ += ((k % 576'000) == 575'999) ? drawn_step_ns(rng_) : 0;
+        std::int64_t const late_ns = static_cast<std::int64_t>(rng_.below(10'001)) - 5'000;
+        return k_base + static_cast<std::uint64_t>((k * 50'000'000) + stepped_ns_ + late_ns);
+    }
+
+    [[nodiscard]] Rate rate() const noexcept { return rate_; }
+
+  private:
+    statusbar::SeededRandom rng_;
+    Rate rate_{};
+    std::int64_t stepped_ns_ = 0;
+};
+
+/// A generator driven by the old forms and one by the typed forms.
+struct GeneratorPair
+{
+    MediaClockGenerator old_forms;
+    MediaClockGenerator typed;
+};
+
+/// Whether the two present the packet's first sample and the next packet's
+/// at the same time, and find the same index near the latter.
+[[nodiscard]] bool presents_alike(GeneratorPair const& g, MediaClockGenerator::Emit const e)
+{
+    std::uint64_t const next = e.first_index + e.samples;
+    std::uint64_t const next_ns = g.old_forms.timestamp_for(next);
+    bool const same_first = g.typed.presentation_for(e.first_index) == gptp_at(g.old_forms.timestamp_for(e.first_index));
+    bool const same_next = g.typed.presentation_for(next) == gptp_at(next_ns);
+    bool const same_index = g.typed.index_for(gptp_at(next_ns + 3'000)) == g.old_forms.index_for(next_ns + 3'000);
+    return same_first && same_next && same_index;
+}
+
+/// One tick of both: whether they emit the same, present alike and give the
+/// same time for the next packet.
+[[nodiscard]] bool tick_alike(GeneratorPair& g, std::uint64_t const wake_ns, Rate const rate)
+{
+    auto const a = g.old_forms.advance(wake_ns, ratio_of(rate), DrawnDay::NOMINAL);
+    auto const b = g.typed.advance(gptp_at(wake_ns), rate, DrawnDay::NOMINAL);
+    bool const same_emit = (a.samples == b.samples) && (a.first_index == b.first_index);
+    bool const same_due = g.typed.due(DrawnDay::NOMINAL) == gptp_at(g.old_forms.due_ns(DrawnDay::NOMINAL));
+    return same_emit && same_due && presents_alike(g, b);
+}
 }  // namespace
+
+// The typed forms convert and call the old ones: told the ratio a Rate
+// stands for, the old forms give the same, to the sample and the
+// nanosecond, through a day of jittery wakes, rate changes and steps.
+TEST(media_clock_generator, the_typed_forms_give_what_the_old_ones_do_for_a_day)
+{
+    DrawnDay day{statusbar::test::seed()};
+    GeneratorPair g{};
+    int wrong = 0;
+    for (std::int64_t k = 0; k < DrawnDay::TICKS; ++k) {
+        std::uint64_t const wake = day.wake_ns(k);
+        wrong += static_cast<int>(!tick_alike(g, wake, day.rate()));
+    }
+    EXPECT_EQ(wrong, 0);
+    EXPECT_EQ(g.typed.step_count(), DrawnDay::STEPS);
+}
+
+// 1000 ppm fast, a word clock pulled 0.1 %: a RateOffset cannot hold it, and
+// the media clock's Rate can.
+TEST(media_clock_generator, a_typed_rate_past_what_802_1as_carries_is_followed)
+{
+    EXPECT_FALSE(statusbar::realtime::rate_from_ratio(1.001).has_value());
+    Rate const rate = *statusbar::realtime::rate_from_ratio<34>(1.001);
+    MediaClockGenerator mcg{};
+    auto const e = mcg.advance(gptp_at(k_base), rate, 12);
+    EXPECT_EQ(mcg.ns_per_sample(), k_nominal_96k * ratio_of(rate));
+    EXPECT_EQ((mcg.presentation_for(e.first_index + 96'000) - mcg.presentation_for(e.first_index)).count(), 1'001'000'000);
+}
+
+TEST(media_clock_generator, the_typed_index_for_inverts_presentation_for_and_due_is_one_offset_early)
+{
+    MediaClockGenerator mcg{};
+    auto const e = mcg.advance(gptp_at(k_base), *statusbar::realtime::rate_from_ratio<34>(1.000045), 12);
+    int wrong = 0;
+    for (std::uint64_t n = e.first_index; n <= e.first_index + e.samples; ++n) {
+        wrong += static_cast<int>(mcg.index_for(mcg.presentation_for(n)) != static_cast<std::int64_t>(n));
+    }
+    EXPECT_EQ(wrong, 0);
+    EXPECT_EQ(mcg.due(12), mcg.presentation_for(e.first_index + e.samples + 12) - std::chrono::milliseconds{1});
+}
 
 // The defining property: a JITTERY wake input must yield SMOOTH, near-linear
 // presentation timestamps -- that is the whole point (an audio interface recovers its
