@@ -357,22 +357,25 @@ void AvbEntityAm824AafBridge::process_audio(TimePoint const time, realtime::Mono
     auto const base_now_ns = static_cast<uint64_t>(time.time_since_epoch().count());
     uint64_t const packet_interval_ns = (static_cast<uint64_t>(samples_per_packet_) * 1'000'000'000ULL) / sample_rate_;
     for (size_t p = 0; p < config_.packets_per_wake; ++p) {
-        tick(base_now_ns + (static_cast<uint64_t>(p) * packet_interval_ns), raw_now);
+        uint64_t const wake_ns = base_now_ns + (static_cast<uint64_t>(p) * packet_interval_ns);
+        tick(realtime::GptpClock0::from_ns(static_cast<int64_t>(wake_ns)), raw_now);
     }
 }
 
-void AvbEntityAm824AafBridge::tick(uint64_t const wake_ns, realtime::MonotonicRawClock::time_point const raw_now)
+void AvbEntityAm824AafBridge::tick(
+    realtime::GptpClock0::time_point const wake, realtime::MonotonicRawClock::time_point const raw_now)
 {
-    last_gptp_ns_.store(static_cast<int64_t>(wake_ns), std::memory_order_relaxed);
-    last_media_rate_ = kit_.media_rate(1.0);
-    auto const emit = media_clock_.advance(wake_ns, last_media_rate_, samples_per_packet_);
+    last_gptp_ns_.store(realtime::GptpClock0::to_ns(wake), std::memory_order_relaxed);
+    auto const rate = kit_.media_rate(ptpclient::MediaClockGenerator::Rate{});
+    auto const emit = media_clock_.advance(wake, rate, samples_per_packet_);
     last_frames_ = std::min<size_t>(emit.samples, samples_per_packet_ + 1U);  // a buffer holds no more
-    pull_lanes(wake_ns);
+    pull_lanes(wake);
     transmit(emit, last_frames_, raw_now);
 }
 
-void AvbEntityAm824AafBridge::pull_lanes(uint64_t const wake_ns)
+void AvbEntityAm824AafBridge::pull_lanes(realtime::GptpClock0::time_point const wake)
 {
+    auto const wake_ns = static_cast<uint64_t>(realtime::GptpClock0::to_ns(wake));
     for (auto& r : lanes_) {
         r.lane.pull(r.out, last_frames_, wake_ns);
     }

@@ -225,7 +225,7 @@ class AvbEntityAm824AafBridge
 
     /// The rate the last tick ran the media clock at (AvbEntityKit::media_rate()): 1.0 under the
     /// local clock, the recovered rate under an input's clock source. Media thread.
-    [[nodiscard]] auto last_media_rate() const noexcept -> double { return last_media_rate_; }
+    [[nodiscard]] auto last_media_rate() const noexcept -> double { return media_clock_.ratio(); }
 
     [[nodiscard]] auto kit() noexcept -> AvbEntityKit& { return kit_; }
     [[nodiscard]] auto components() -> nanoavb::NanoAvbComponents& { return kit_.host().components(); }
@@ -242,9 +242,9 @@ class AvbEntityAm824AafBridge
 
   private:
     /// One packet's tick at gPTP time @p wake_ns.
-    void tick(uint64_t wake_ns, realtime::MonotonicRawClock::time_point raw_now);
+    void tick(realtime::GptpClock0::time_point wake, realtime::MonotonicRawClock::time_point raw_now);
     /// The last_frames_ of each lane due by @p wake_ns into its output's buffer.
-    void pull_lanes(uint64_t wake_ns);
+    void pull_lanes(realtime::GptpClock0::time_point wake);
     /// Each output of the tick @p tick of @p frames frames sent, if its gate is open.
     void transmit(ptpclient::MediaClockGenerator::Emit const& tick, size_t frames, realtime::MonotonicRawClock::time_point raw_now);
     /// The audio stream output @p index sends this tick: its route's, the secondary of a pair the same
@@ -274,7 +274,6 @@ class AvbEntityAm824AafBridge
     /// One per route, in routes()'s order: made in the constructor, its members not moved after.
     std::pmr::list<RouteLane> lanes_;
     size_t last_frames_{0};
-    double last_media_rate_{1.0};
 
     /// Declared before kit_, which binds them.
     std::atomic<int64_t> last_gptp_ns_{0};
