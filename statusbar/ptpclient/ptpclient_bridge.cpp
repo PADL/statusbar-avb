@@ -859,9 +859,10 @@ void PtpTimeBridge::follow_phc_sample(SamplerState& state, Reading const& readin
         return;
     }
     int64_t const bracket_ns = std::abs(reading.raw_after_phc - reading.raw_before_phc);
+    uint64_t const epoch = load_epoch();
     watch_step(state.steps, (reading.raw_before_phc + reading.raw_after_phc) / 2, *reading.phc, bracket_ns);
-    if (state.phc_window.size() >= min_samples_for_fit()) {
-        update_mapping(state);
+    if (load_epoch() == epoch && state.phc_window.size() >= min_samples_for_fit()) {
+        update_mapping(state);  // not on a new epoch: its window, stepped samples and all, is cleared at the next pass
     }
 }
 
