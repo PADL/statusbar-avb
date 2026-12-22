@@ -318,7 +318,8 @@ auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns) -> TunnelWake
 void AvbEntityAudioIO::process_packet(
     uint64_t const base_now_ns, size_t const p, TunnelWake const& tunnel, realtime::MonotonicRawClock::time_point const raw_now)
 {
-    auto const tick = advance_media_clock(base_now_ns + (static_cast<uint64_t>(p) * PACKET_INTERVAL_NS));
+    auto const tick = advance_media_clock(
+        realtime::GptpClock0::from_ns(static_cast<int64_t>(base_now_ns + (static_cast<uint64_t>(p) * PACKET_INTERVAL_NS))));
     auto const samples = static_cast<size_t>(tick.samples);
     if (samples == 0) {
         return;
@@ -328,11 +329,11 @@ void AvbEntityAudioIO::process_packet(
     emit_packet(tick, samples, raw_now);
 }
 
-auto AvbEntityAudioIO::advance_media_clock(uint64_t const wake_ns) -> ptpclient::MediaClockGenerator::Emit
+auto AvbEntityAudioIO::advance_media_clock(realtime::GptpClock0::time_point const wake) -> ptpclient::MediaClockGenerator::Emit
 {
     // Publish the gPTP media time so the RX thread can judge LATE/EARLY_TIMESTAMP
     // against gPTP (the reactor's own clock is monotonic, not gPTP).
-    last_gptp_ns_.store(static_cast<int64_t>(wake_ns), std::memory_order_relaxed);
+    last_gptp_ns_.store(realtime::GptpClock0::to_ns(wake), std::memory_order_relaxed);
 
     // Deterministic, GPS-rate-pinned media clock: how many samples to emit
     // this tick (nominal +/- 1, paced to GPS) and the jitter-free presentation
@@ -342,8 +343,7 @@ auto AvbEntityAudioIO::advance_media_clock(uint64_t const wake_ns) -> ptpclient:
     // the CRF-input clock source slaves the media clock to the recovered
     // remote rate (nominal 1.0 until the recovery locks); otherwise the
     // GPS-pinned tracker (or 1.0 when locked to gPTP) as before.
-    double const r = kit_.media_rate(rate_tracker_.r());
-    return media_clock_.advance(wake_ns, r, static_cast<uint32_t>(SAMPLES_PER_PACKET));
+    return media_clock_.advance(wake, kit_.media_rate(rate_tracker_.rate()), static_cast<uint32_t>(SAMPLES_PER_PACKET));
 }
 
 void AvbEntityAudioIO::tunnel_packet(TunnelWake const& tunnel, size_t const p, size_t const samples)

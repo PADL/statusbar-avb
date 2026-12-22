@@ -343,7 +343,7 @@ class AvbEntityAudioIO
     /// Packet @p p of the wake at @p base_now_ns: its audio made, given to the tunnel and transmitted.
     void process_packet(uint64_t base_now_ns, size_t p, TunnelWake const& tunnel, realtime::MonotonicRawClock::time_point raw_now);
     /// The media clock told the packet's wake @p wake_ns: how many samples the packet has, and which.
-    [[nodiscard]] auto advance_media_clock(uint64_t wake_ns) -> ptpclient::MediaClockGenerator::Emit;
+    [[nodiscard]] auto advance_media_clock(realtime::GptpClock0::time_point wake) -> ptpclient::MediaClockGenerator::Emit;
     /// Packet @p p's slot on the tunnel's TAI timeline: the egress fills the tones' buffer, the source sends.
     void tunnel_packet(TunnelWake const& tunnel, size_t p, size_t samples);
     /// The packet's audio to the audio callback and to each talker stream that is due.

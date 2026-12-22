@@ -12,6 +12,7 @@
 #include "statusbar/test/test.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 
 using statusbar::avb_entity::LinkWatch;
@@ -86,6 +87,23 @@ TEST(media_rate, tracks_positive_switch_vs_gps_rate)
     EXPECT_TRUE(est.valid);
     EXPECT_TRUE(t.r() > 1.0);
     EXPECT_TRUE(t.r() < 1.001);  // ~1.00005 expected
+}
+
+// rate() is r() to the nearest step of 2^-34, and exactly one before the first estimate
+TEST(media_rate, the_typed_rate_is_the_ratio_to_the_nearest_step)
+{
+    MediaClockRateTracker t;
+    EXPECT_EQ(t.rate().scaled(), 0);
+    uint64_t gps = 1'000'000'000ULL;
+    uint64_t gptp = 5'000'000'000ULL;
+    for (int i = 0; i < 200; ++i) {
+        (void)t.add_sample(gptp, gps);
+        gps += QUARTER_S;
+        gptp += QUARTER_S + 5'000;  // the switch runs 20 ppm fast
+    }
+    double const step = 1.0 / static_cast<double>(int64_t{1} << 34);
+    EXPECT_TRUE(t.rate().scaled() > 300'000);  // 20 ppm is 343'597 steps
+    EXPECT_TRUE(std::abs((static_cast<double>(t.rate().scaled()) * step) - (t.r() - 1.0)) <= step / 2);
 }
 
 TEST(media_rate, configure_resets_running_state)

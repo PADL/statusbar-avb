@@ -40,6 +40,7 @@
 #include "statusbar/ptpclient/ptpclient_tai_translator.hpp"  // GpsTaiTranslator
 #include "statusbar/realtime/realtime_accuracy_limit.hpp"    // AccuracyVerdict
 #include "statusbar/realtime/realtime_clock.hpp"             // ClockQuality
+#include "statusbar/realtime/realtime_scaled_rate.hpp"       // WideRateOffset
 
 #include <algorithm>
 #include <cstdint>
@@ -108,6 +109,13 @@ class MediaClockRateTracker
     /// value when GPS sampling is disabled (media_lock_to_gptp), since add_sample
     /// is then never called.
     [[nodiscard]] double r() const noexcept { return r_; }
+
+    /// r() for MediaClockGenerator::advance(), to the nearest step of 0.058 ppb. A rate of one for an r the type
+    /// cannot hold (beyond 11 %), which the ratio filter never gives.
+    [[nodiscard]] auto rate() const noexcept -> realtime::WideRateOffset
+    {
+        return realtime::rate_from_ratio<34>(r_).value_or(realtime::WideRateOffset{});
+    }
 
     /// True once there are enough GPS samples to map gPTP -> GPS-TAI for the tunnel.
     [[nodiscard]] bool has_tai_sample() const noexcept { return tai_.has_sample(); }
