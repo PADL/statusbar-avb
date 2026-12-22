@@ -1060,6 +1060,37 @@ TEST(ptp_bridge_steps, the_pass_that_confirms_a_step_fits_nothing_on_its_new_epo
     }
 }
 
+// step_fd() wakes once more, with no step queued, when the line is published bounded again after a withdrawal: after a
+// reported step and after a reset asked from outside, so a consumer settles on the new epoch as soon as it can
+TEST(ptp_bridge_steps, step_fd_wakes_once_the_line_is_bounded_again)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params().with_step_report_ns(REPORT_NS));
+    ToldPhc phc;
+    feed(bridge, state, phc, 64);
+    auto const readable = [&bridge] {
+        pollfd ready{.fd = bridge.step_fd(), .events = POLLIN, .revents = 0};
+        return ::poll(&ready, 1, 0) == 1;
+    };
+    auto const bounded_wake = [&](auto&& before) {
+        before();
+        int wakes = 0;
+        for (int i = 0; i < 64; ++i) {
+            (void)bridge.observe(state, phc.next());
+            if (readable()) {
+                bool const bounded = bridge.phc_line().load().quality.is_bounded();
+                size_t steps = 0;
+                bridge.for_each_step([&steps](PtpTimeBridge::PhcStep const&) { ++steps; });
+                wakes += bounded && steps == 0 ? 1 : 0;
+            }
+        }
+        return wakes;
+    };
+    EXPECT_EQ(bounded_wake([&] { phc.phc_ns += 500'000; }), 1);
+    EXPECT_EQ(bounded_wake([&] { bridge.reset_epoch(); }), 1);
+    EXPECT_EQ(bounded_wake([] {}), 0);  // nothing withdrawn: no wake
+}
+
 // Step reports are off by default: nothing is queued and there is no step_fd()
 TEST(ptp_bridge_steps, step_reports_are_off_by_default)
 {

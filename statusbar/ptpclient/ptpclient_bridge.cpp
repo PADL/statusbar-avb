@@ -971,6 +971,10 @@ void PtpTimeBridge::publish_phc_line(LinearFitResult const& fit, SamplerState co
     FittedLine fitted = fitted_line(state.phc_window, fit.slope);
     fitted.line.quality = phc_line_quality(fitted.line, state.phc_window, fitted.exact);
     phc_line_.store(fitted.line);
+    if (line_withdrawn_ && fitted.line.quality.is_bounded()) {
+        line_withdrawn_ = false;
+        (void)step_wake_.notify(1);  // bounded again on its epoch: a consumer of the reports settles on it now
+    }
 }
 
 auto PtpTimeBridge::phc_line_quality(Line const& line, TimingSampleWindow const& phc_window, bool const exact) const noexcept
@@ -992,6 +996,7 @@ void PtpTimeBridge::withdraw_phc_line(uint64_t const epoch) noexcept
     Line line = phc_line_.load();
     line.quality = realtime::ClockQuality{.epoch = epoch, .time_source = realtime::TimeSource::ptp};
     phc_line_.store(line);
+    line_withdrawn_ = true;
 }
 
 auto PtpTimeBridge::fit_bound(int64_t const miss_ns, TimingSampleWindow const& phc_window) const noexcept -> realtime::Nanoseconds

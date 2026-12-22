@@ -365,8 +365,8 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// Steps held for the consumer; a full queue drops the newest (counted in BridgeTelemetry::dropped_steps).
     static constexpr size_t STEP_QUEUE = 16;
 
-    /// Readable while a step is queued (with step reports on, from the first sampling); -1 otherwise. Poll it; never
-    /// read it: for_each_step() clears it.
+    /// Readable while a step is queued, and once when phc_line() is bounded again after a withdrawal (with step reports
+    /// on, from the first sampling); -1 otherwise. Poll it; never read it: for_each_step() clears it.
     [[nodiscard]] auto step_fd() const noexcept -> int { return step_wake_.read_fd(); }
     /// Each step queued since the last call, in order, to @p fn; step_fd() is cleared first. One consumer thread.
     template <typename Fn>
@@ -846,6 +846,7 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     itc::MessagePipe<PhcStep, STEP_QUEUE, itc::Policy::Fifo> steps_;        ///< sampler -> one consumer
     std::atomic<uint64_t> dropped_steps_{0};                                ///< steps a full queue had no room for
     net::NotificationPipe step_wake_{};                                     ///< step reports wake its read end, step_fd()
+    bool line_withdrawn_{false};  ///< sampler thread: phc_line() withdrawn and not yet published bounded again
 };
 
 }  // namespace statusbar::ptpclient
