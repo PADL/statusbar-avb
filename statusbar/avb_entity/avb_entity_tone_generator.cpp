@@ -365,13 +365,14 @@ void AvbEntityToneGenerator::process_audio(TimePoint time, realtime::MonotonicRa
         uint64_t const wake_ns = base_now_ns + (static_cast<uint64_t>(p) * packet_interval_ns);
         last_gptp_ns_.store(static_cast<int64_t>(wake_ns), std::memory_order_relaxed);
 
-        // Media clock rate: 1.0 (locked to gPTP) unless the CRF-input clock
+        // Media clock rate: one (locked to gPTP) unless the CRF-input clock
         // source is active and locked, in which case the recovered remote
         // rate slaves this entity's media clock to the far talker's (see
         // AvbEntityKit::media_rate). The avtp_timestamp comes from the
         // deterministic generator, not the jittery wake time.
-        double const r = kit_.media_rate(1.0);
-        auto const tick = media_clock_.advance(wake_ns, r, samples_per_packet_);
+        auto const rate = kit_.media_rate(ptpclient::MediaClockGenerator::Rate{});
+        auto const tick =
+            media_clock_.advance(realtime::GptpClock0::from_ns(static_cast<int64_t>(wake_ns)), rate, samples_per_packet_);
         auto const samples = static_cast<size_t>(tick.samples);
         if (samples == 0) {
             continue;
@@ -385,7 +386,7 @@ void AvbEntityToneGenerator::process_audio(TimePoint time, realtime::MonotonicRa
             }
         }
 
-        uint64_t const pts = media_clock_.timestamp_for(tick.first_index);
+        auto const pts = static_cast<uint64_t>(realtime::GptpClock0::to_ns(media_clock_.presentation_for(tick.first_index)));
         // Each stream renders its own source (bound render callback, else the
         // shared tone), gates on ITS OWN ACMP connection + reservation, and
         // emits per its kind (AM824 direct, AAF reframed, CRF decimated).
