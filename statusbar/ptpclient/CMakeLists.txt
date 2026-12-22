@@ -30,6 +30,7 @@ statusbar_add_module(
   statusbar::net
   TESTS
   ptpclient_base_test.cpp
+  ptpclient_bridge_line_test.cpp
   ptpclient_bridge_test.cpp
   ptpclient_freq_ratio_test.cpp
   ptpclient_interface_test.cpp

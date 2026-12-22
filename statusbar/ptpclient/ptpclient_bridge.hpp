@@ -6,12 +6,15 @@
 /// PTP Time Bridge module
 /// Provides PtpTimeBridge class for mapping between the PTP hardware clock and
 /// CLOCK_MONOTONIC_RAW, the timing reference. A background sampling thread
-/// fits the PHC against RAW by linear regression, and keeps the
-/// RAW<->CLOCK_MONOTONIC line the sleeps go through beside it.
+/// fits the PHC against RAW by linear regression and publishes the line it
+/// fits (phc_line()), and keeps the RAW<->CLOCK_MONOTONIC line the sleeps go
+/// through beside it (monotonic_line()).
 
 #include "statusbar/itc/itc_seqlock_value.hpp"
 #include "statusbar/ptpclient/ptpclient_base.hpp"
 #include "statusbar/realtime/realtime.hpp"
+#include "statusbar/realtime/realtime_clock_line.hpp"
+#include "statusbar/realtime/realtime_monotonic_line.hpp"
 #include "statusbar/realtime/realtime_monotonic_raw_line.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/stats/stats.hpp"
@@ -273,9 +276,10 @@ class SamplingGuard
 
 /// Bridge between the PTP hardware clock and the local timing reference,
 /// CLOCK_MONOTONIC_RAW. Maintains a continuously-updated linear mapping
-/// PHC = rate * RAW + offset using background sampling, plus the
-/// RAW<->CLOCK_MONOTONIC line (realtime::MonotonicRawLine) a sleeper needs
-/// to reach a RAW deadline through the kernel's CLOCK_MONOTONIC sleep.
+/// PHC = rate * RAW + offset using background sampling, published whole
+/// with its quality (phc_line()), plus the RAW<->CLOCK_MONOTONIC line
+/// (monotonic_line()) a sleeper needs to reach a RAW deadline through the
+/// kernel's CLOCK_MONOTONIC sleep.
 ///
 /// Usage:
 ///   PtpTimeBridge bridge;
@@ -285,6 +289,9 @@ class SamplingGuard
 class PtpTimeBridge : public PtpTimeBridgeBase
 {
   public:
+    /// The PHC as a line from CLOCK_MONOTONIC_RAW, its quality inside.
+    using Line = realtime::RawClockToClock<realtime::GptpClock0, realtime::RateOffset>;
+
     /// Function type for reading PTP time (abstracted from hardware)
     using PtpTimeReader = statusbar::sg14::inplace_function<StatusValue<int64_t>(), 64>;
 
@@ -342,17 +349,29 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     };
 
     /// What the sampler carries from one reading to the next: the primary
-    /// PHC<->RAW window and, over the same span, the tracker that keeps
-    /// raw_line() for the sleeps.
+    /// PHC<->RAW window and, over the same span, the trackers that keep
+    /// monotonic_line() for the sleeps and raw_line() beside it.
     struct SamplerState
     {
+        /// A state that keeps @p line only: monotonic_line() stands still.
         SamplerState(realtime::MonotonicRawLine& line, size_t window_size) noexcept
             : phc_window{window_size}
             , raw_tracker{line, window_size}
         {}
 
+        /// A state that keeps both lines from each reading.
+        SamplerState(
+            realtime::MonotonicRawLine& line,
+            realtime::PublishedLine<realtime::MonotonicLine>& monotonic_line,
+            size_t window_size) noexcept
+            : phc_window{window_size}
+            , raw_tracker{line, window_size}
+            , monotonic_tracker{std::in_place, monotonic_line, realtime::MonotonicLineConfig{}, window_size}
+        {}
+
         TimingSampleWindow phc_window;
         realtime::MonotonicRawTracker raw_tracker;
+        std::optional<realtime::MonotonicLineTracker> monotonic_tracker{};
         int64_t worst_bracket{0};
         /// The epoch the window's samples belong to: the bridge's when the
         /// window was started or last cleared. A fit is published as a fit
@@ -366,8 +385,10 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     [[nodiscard]] auto begin_told_sampling(BridgeSamplingParams const& params = {}) -> SamplerState;
 
     /// Told form of one sampler pass: feed the RAW<->MONOTONIC pair of
-    /// @p reading to the tracker, then accept its PHC half into the primary
-    /// window and refit when enough samples are in. One thread at a time.
+    /// @p reading to the trackers, then accept its PHC half into the primary
+    /// window and refit when enough samples are in. A reset asked for since
+    /// the last pass is taken first: phc_line() goes out with the new epoch and
+    /// no bound. One thread at a time: the one that publishes the lines.
     /// @return true if the PHC was read, false if that half was skipped
     auto observe(SamplerState& state, Reading const& reading) -> bool;
 
@@ -466,16 +487,39 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// A CLOCK_MONOTONIC instant on the PHC's clock: raw_line(), then the primary line.
     [[nodiscard]] auto from_monotonic(realtime::MonotonicClock::time_point mono) const noexcept -> realtime::GptpClock0::time_point;
 
-    /// The RAW<->CLOCK_MONOTONIC line the sampler keeps (seqlocked, read from
-    /// any thread; identity until the first sample). A sleeper derives the
-    /// CLOCK_MONOTONIC early-wake instant for a RAW deadline from it.
+    /// The RAW<->CLOCK_MONOTONIC line in its retiring form, fitted from the
+    /// same readings as monotonic_line() (seqlocked, read from any thread;
+    /// identity until the first sample). to_monotonic() and from_monotonic()
+    /// go through it; the sleeps go by monotonic_line().
     [[nodiscard]] auto raw_line() const noexcept -> realtime::MonotonicRawLine const& { return raw_line_; }
+
+    /// The PHC line, published by the sampler after each fit and read whole
+    /// from any thread. It is anchored at the newest sample and carries the
+    /// fitted rate, to a RateOffset's step. The old conversions (now_ns(),
+    /// from_raw_ns()) round that rate to a part per million through the
+    /// middle of the window, so they can be off the line by half a ppm of
+    /// the distance from there. Its quality is measured as quality()'s is,
+    /// against this line, without the old rounding in its drift: no bound
+    /// before the first healthy fit, after a step until the fit is healthy
+    /// again, while the fitted rate is held at the edge of max_rate_ppm, or
+    /// for a rate a RateOffset cannot hold. A step, and a reset_epoch()
+    /// taken by the sampler, publish it at once with the new epoch and no
+    /// bound. Identity, at epoch 0 and with no bound, until the first fit.
+    [[nodiscard]] auto phc_line() const noexcept -> realtime::PublishedLine<Line> const& { return phc_line_; }
+
+    /// The RAW<->CLOCK_MONOTONIC line the sampler keeps beside the PHC's,
+    /// read whole from any thread; identity with no bound until a fit. The
+    /// bridge's sleeps go by it.
+    [[nodiscard]] auto monotonic_line() const noexcept -> realtime::PublishedLine<realtime::MonotonicLine> const&
+    {
+        return monotonic_line_;
+    }
 
     /// Plan for one bracketed sleep: the PTP deadline expressed in both clock
     /// domains. raw_deadline (CLOCK_MONOTONIC_RAW) is authoritative — we spin to
-    /// it. mono_deadline (CLOCK_MONOTONIC, through raw_line()) is the coarse
-    /// early-wake target for clock_nanosleep. mono_per_raw_slope is the line's
-    /// rate and sizes the early-wake guard.
+    /// it. mono_deadline (CLOCK_MONOTONIC, through monotonic_line()) is the
+    /// coarse early-wake target for clock_nanosleep. mono_per_raw_slope is
+    /// that line's rate and sizes the early-wake guard.
     struct SleepPlan
     {
         realtime::MonotonicRawClock::time_point raw_deadline{};
@@ -541,7 +585,7 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     };
 
     /// Sleep until a PTP deadline: coarse clock_nanosleep on CLOCK_MONOTONIC
-    /// through raw_line(), then a spin on CLOCK_MONOTONIC_RAW to the deadline.
+    /// through monotonic_line(), then a spin on CLOCK_MONOTONIC_RAW to the deadline.
     /// @param ptp_deadline The instant to wake at, on the PHC's clock
     /// @param keep_going Optional: the caller's own running flag. Read before
     ///        the sleep and in the final spin to the deadline: once it is
@@ -569,7 +613,9 @@ class PtpTimeBridge : public PtpTimeBridgeBase
 
     // Manual Epoch Control
 
-    /// Force a new epoch (clears samples and marks unhealthy)
+    /// Force a new epoch: marks the bridge unhealthy at once, and asks the
+    /// sampler to clear its samples and publish phc_line() for the new epoch,
+    /// which it does at its next pass.
     void reset_epoch() noexcept;
 
     /// Diagnostic snapshot of sampler health (bracket distribution, rejects,
@@ -641,6 +687,31 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// sample of the sampler's window and for the epoch that window is of.
     void publish_fit_quality(LinearFitResult const& fit, SamplerState const& state);
 
+    /// Store the figures of @p fit the telemetry reports: its RMS residual
+    /// and the window's worst bracket.
+    void store_fit_figures(LinearFitResult const& fit, SamplerState const& state) noexcept;
+
+    /// Publish phc_line(): the line of @p fit anchored at the newest sample of
+    /// the sampler's window, with quality() measured against it.
+    void publish_phc_line(LinearFitResult const& fit, SamplerState const& state);
+
+    /// quality() for @p line: its bound measured against the line over
+    /// @p phc_window, none unless @p exact, and its drift without the old
+    /// conversions' rounding.
+    [[nodiscard]] auto phc_line_quality(Line const& line, TimingSampleWindow const& phc_window, bool exact) const noexcept
+        -> realtime::ClockQuality;
+
+    /// Publish phc_line() as it stands, at @p epoch and with no bound.
+    void withdraw_phc_line(uint64_t epoch) noexcept;
+
+    /// The bound at a fit of a line that misses the window's samples by at
+    /// most @p miss_ns: that, half the widest read bracket, and the
+    /// hardware's own error.
+    [[nodiscard]] auto fit_bound(int64_t miss_ns, TimingSampleWindow const& phc_window) const noexcept -> realtime::Nanoseconds;
+
+    /// Tell the RAW<->CLOCK_MONOTONIC trackers the pair of @p reading.
+    static void track_monotonic(SamplerState& state, Reading const& reading) noexcept;
+
     /// How far the fitted rate has been seen to move, in parts per billion:
     /// against the rate one full window of fits ago, and over the window
     /// before that. Fits a window apart share no samples.
@@ -650,6 +721,10 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// line may run half of one off the rate that was fitted. It is added
     /// to the drift bound whatever the deployment configures.
     static constexpr uint32_t PUBLISHED_RATE_ROUNDING_PPB = 500;
+
+    /// phc_line() carries the fitted rate to the nearest step of a
+    /// RateOffset, well inside a part per billion of it.
+    static constexpr uint32_t LINE_RATE_ROUNDING_PPB = 1;
 
     /// The fitted rate one window of fits ago (sampler thread only).
     struct RateCheckpoint
@@ -667,9 +742,15 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     // Thread (atomics are in base class)
     std::thread sampler_thread_;
 
-    // RAW<->CLOCK_MONOTONIC line: written by the sampler thread's tracker,
-    // read by any sleeper (prepare_sleep, to_monotonic, raw_line()).
+    // RAW<->CLOCK_MONOTONIC line, retiring form: written by the sampler
+    // thread's tracker, read by to_monotonic(), from_monotonic() and
+    // raw_line().
     realtime::MonotonicRawLine raw_line_;
+
+    // The PHC line and the RAW<->CLOCK_MONOTONIC line the sleeps go by:
+    // stored by the sampler thread, loaded whole by any thread.
+    realtime::PublishedLine<Line> phc_line_{Line{}};
+    realtime::PublishedLine<realtime::MonotonicLine> monotonic_line_{realtime::MonotonicLine{}};
 
     // Quality of the primary line: written by the sampler thread at each
     // fit with the epoch the fit is of, read by quality() beside the live

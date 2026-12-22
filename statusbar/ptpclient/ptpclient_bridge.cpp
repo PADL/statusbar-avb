@@ -23,6 +23,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #if defined(__linux__)
@@ -32,6 +33,106 @@
 #endif
 
 namespace statusbar::ptpclient {
+
+namespace {
+
+/// A line's rate as the slope the old SleepPlan carries.
+[[nodiscard]] auto slope_of(realtime::WideRateOffset const rate) noexcept -> double
+{
+    constexpr int WIDE_SHIFT = 34;
+    static_assert(std::is_same_v<realtime::WideRateOffset, realtime::ScaledRate<WIDE_SHIFT>>);
+    return 1.0 + std::ldexp(static_cast<double>(rate.scaled()), -WIDE_SHIFT);
+}
+
+/// A fitted slope as a RateOffset, to the nearest step; held at the form's
+/// edge when past it, and then not the slope that was fitted.
+struct HeldRate
+{
+    realtime::RateOffset rate{};
+    bool held_at_edge{false};
+};
+
+constexpr int RATE_OFFSET_SHIFT = 41;
+static_assert(std::is_same_v<realtime::RateOffset, realtime::ScaledRate<RATE_OFFSET_SHIFT>>);
+
+[[nodiscard]] auto rate_offset_of(double const slope) noexcept -> HeldRate
+{
+    if (!std::isfinite(slope)) {
+        return {.rate = realtime::RateOffset{}, .held_at_edge = true};
+    }
+    double const scaled = std::ldexp(slope - 1.0, RATE_OFFSET_SHIFT);
+    double const held = std::clamp(
+        scaled, static_cast<double>(realtime::RateOffset::MIN_SCALED), static_cast<double>(realtime::RateOffset::MAX_SCALED));
+    std::optional<realtime::RateOffset> const rate = realtime::RateOffset::from_scaled(static_cast<int32_t>(std::llround(held)));
+    return {.rate = rate.value_or(realtime::RateOffset{}), .held_at_edge = (held != scaled) || !rate.has_value()};
+}
+
+/// The fitted line's PHC time at @p raw_ns: through the middle of
+/// @p window at @p slope, as the fit is. Nothing when it does not fit.
+[[nodiscard]] auto fitted_ptp_at(TimingSampleWindow const& window, double const slope, int64_t const raw_ns) noexcept
+    -> std::optional<realtime::Nanoseconds>
+{
+    detail::FitCentre const centre = detail::fit_centre(window);
+    // The distance from the window's middle is short, so it may be a double.
+    double const along = static_cast<double>(raw_ns - centre.first_m) - centre.mean_dm;
+    double const from_first = centre.mean_dp + (slope * along);
+    if (!std::isfinite(from_first) || (std::fabs(from_first) > 1e18)) {
+        return std::nullopt;
+    }
+    return realtime::checked_add(realtime::Nanoseconds{centre.first_p}, realtime::Nanoseconds{std::llround(from_first)});
+}
+
+/// Empty the sampler's windows and trackers, and forget its worst bracket.
+void clear_windows(PtpTimeBridge::SamplerState& state) noexcept
+{
+    state.phc_window.clear();
+    state.raw_tracker.clear();
+    if (state.monotonic_tracker) {
+        state.monotonic_tracker->clear();
+    }
+    state.worst_bracket = 0;
+}
+
+/// The line of a fit at @p slope through @p window, anchored at its newest
+/// sample; exact when the anchor and the rate are the fit's.
+struct FittedLine
+{
+    PtpTimeBridge::Line line{};
+    bool exact{false};
+};
+
+[[nodiscard]] auto fitted_line(TimingSampleWindow const& window, double const slope) noexcept -> FittedLine
+{
+    TimeSample const& newest = window[window.size() - 1];
+    HeldRate const rate = rate_offset_of(slope);
+    std::optional<realtime::Nanoseconds> const at = fitted_ptp_at(window, slope, newest.monotonic_ns);
+    return {
+        .line =
+            {.raw_anchor = realtime::MonotonicRawClock::from_ns(newest.monotonic_ns),
+             .other_anchor = realtime::GptpClock0::from_ns(at ? at->count() : newest.ptp_ns),
+             .rate = rate.rate},
+        .exact = at.has_value() && !rate.held_at_edge};
+}
+
+/// The furthest any sample of @p window lies from @p line, in whole
+/// nanoseconds, or nothing when the line cannot convert one.
+[[nodiscard]] auto line_miss_ns(PtpTimeBridge::Line const& line, TimingSampleWindow const& window) noexcept
+    -> std::optional<int64_t>
+{
+    int64_t worst = 0;
+    for (size_t i = 0; i < window.size(); ++i) {
+        std::optional<realtime::Nanoseconds> const at = line.other_ns(realtime::MonotonicRawClock::from_ns(window[i].monotonic_ns));
+        std::optional<realtime::Nanoseconds> const miss =
+            at ? realtime::checked_subtract(*at, realtime::Nanoseconds{window[i].ptp_ns}) : std::nullopt;
+        if (!miss || (*miss == realtime::Nanoseconds::min())) {
+            return std::nullopt;
+        }
+        worst = std::max(worst, (miss->count() < 0) ? -miss->count() : miss->count());
+    }
+    return worst;
+}
+
+}  // namespace
 
 //
 // PtpTimeBridgeBase implementation
@@ -265,10 +366,13 @@ auto PtpTimeBridge::prepare_sleep(realtime::GptpClock0::time_point const ptp_dea
 
     // 2. RAW deadline -> coarse CLOCK_MONOTONIC deadline through the
     //    RAW<->MONOTONIC line, for clock_nanosleep; its rate sizes the guard.
+    //    A deadline the line cannot convert gives the line's anchor, which
+    //    is past: no sleep, only the spin.
+    realtime::MonotonicLine const line = monotonic_line_.load();
     return success(SleepPlan{
         .raw_deadline = raw_deadline,
-        .mono_deadline = raw_line_.to_monotonic(raw_deadline),
-        .mono_per_raw_slope = raw_line_.consume().rate,
+        .mono_deadline = line.to_other(raw_deadline).time,
+        .mono_per_raw_slope = slope_of(line.rate),
         .before = before,
         .spin_window = realtime::Nanoseconds{std::max<int64_t>(params_.wake_refine_spin_ns, 0)}});
 }
@@ -373,7 +477,7 @@ auto PtpTimeBridge::begin_told_sampling(BridgeSamplingParams const& params) -> S
 
 auto PtpTimeBridge::new_sampler_state() -> SamplerState
 {
-    SamplerState state{raw_line_, static_cast<size_t>(params_.window_size)};
+    SamplerState state{raw_line_, monotonic_line_, static_cast<size_t>(params_.window_size)};
     state.epoch = load_epoch();
     return state;
 }
@@ -703,22 +807,14 @@ void PtpTimeBridge::note_read_again(Reading const& first) noexcept
 auto PtpTimeBridge::observe(SamplerState& state, Reading const& reading) -> bool
 {
     if (exchange_reset_requested(false)) {
-        state.phc_window.clear();
-        state.raw_tracker.clear();
-        state.worst_bracket = 0;
+        clear_windows(state);
         // The request is taken before the epoch is read: a reset that
         // comes after this read asks again, and the window is cleared again.
         state.epoch = load_epoch();
         rate_checkpoint_ = {};
+        withdraw_phc_line(state.epoch);
     }
-    // The RAW<->MONOTONIC line does not depend on the PHC read: the tracker
-    // is told the pair at the RAW midpoint of the MONOTONIC bracket whatever
-    // the PHC did, so the sleeps have a fresh line even while unhealthy. The
-    // bracket goes with it: half of it is how well the pair is known.
-    (void)state.raw_tracker.push(
-        realtime::MonotonicRawClock::from_ns((reading.raw_after_phc + reading.raw_after_mono) / 2),
-        realtime::MonotonicClock::from_ns(reading.mono),
-        realtime::Nanoseconds{reading.raw_after_mono - reading.raw_after_phc});
+    track_monotonic(state, reading);
     if (!reading.phc) {
         return false;
     }
@@ -742,8 +838,8 @@ void PtpTimeBridge::update_mapping(SamplerState const& state)
         // Step detected: a new epoch, no bound and no health until both are
         // re-established on a cleared window.
         reset_epoch();
-        store_rms_residual_ns(static_cast<int64_t>(fit.rms_residual));
-        store_worst_bracket_ns(state.worst_bracket);
+        withdraw_phc_line(load_epoch());
+        store_fit_figures(fit, state);
         // Telemetry: this is the failure mode that hard-stalls the media timer.
         step_count_.fetch_add(1, std::memory_order_relaxed);
         last_step_residual_ns_.store(static_cast<int64_t>(fit.max_residual), std::memory_order_relaxed);
@@ -764,8 +860,7 @@ void PtpTimeBridge::publish_fit(LinearFitResult const& fit, SamplerState const& 
     // The quality goes out before the health: quality() claims a bound
     // only once the bridge has been healthy, and by then this one is in.
     publish_fit_quality(fit, state);
-    store_rms_residual_ns(static_cast<int64_t>(fit.rms_residual));
-    store_worst_bracket_ns(state.worst_bracket);
+    store_fit_figures(fit, state);
     store_sample_count(static_cast<int>(state.phc_window.size()));
 
     // Health is driven by the PRIMARY (PHC <-> RAW) fit residual. RAW is immune
@@ -776,6 +871,72 @@ void PtpTimeBridge::publish_fit(LinearFitResult const& fit, SamplerState const& 
         set_ever_healthy(true);
     } else {
         set_healthy(false);
+    }
+    // After the health: the line carries quality() as it now stands.
+    publish_phc_line(fit, state);
+}
+
+void PtpTimeBridge::store_fit_figures(LinearFitResult const& fit, SamplerState const& state) noexcept
+{
+    store_rms_residual_ns(static_cast<int64_t>(fit.rms_residual));
+    store_worst_bracket_ns(state.worst_bracket);
+}
+
+void PtpTimeBridge::publish_phc_line(LinearFitResult const& fit, SamplerState const& state)
+{
+    // The fitted slope, not the part per million the old conversions round
+    // it to. One a RateOffset cannot hold is held at its edge, and the line
+    // is then not the samples' line.
+    FittedLine fitted = fitted_line(state.phc_window, fit.slope);
+    fitted.line.quality = phc_line_quality(fitted.line, state.phc_window, fitted.exact);
+    phc_line_.store(fitted.line);
+}
+
+auto PtpTimeBridge::phc_line_quality(Line const& line, TimingSampleWindow const& phc_window, bool const exact) const noexcept
+    -> realtime::ClockQuality
+{
+    realtime::ClockQuality quality_now = quality();
+    std::optional<int64_t> const miss = line_miss_ns(line, phc_window);
+    bool const vouched = exact && miss.has_value() && quality_now.is_bounded();
+    quality_now.bound_at_sync = vouched ? fit_bound(*miss, phc_window) : realtime::UNBOUNDED_ACCURACY;
+    // The old conversions' rounding of the rate is not in this line; its
+    // own rate is within half a step of the fit.
+    quality_now.drift_bound_ppb =
+        (std::max(quality_now.drift_bound_ppb, PUBLISHED_RATE_ROUNDING_PPB) - PUBLISHED_RATE_ROUNDING_PPB) + LINE_RATE_ROUNDING_PPB;
+    return quality_now;
+}
+
+void PtpTimeBridge::withdraw_phc_line(uint64_t const epoch) noexcept
+{
+    Line line = phc_line_.load();
+    line.quality = realtime::ClockQuality{.epoch = epoch, .time_source = realtime::TimeSource::ptp};
+    phc_line_.store(line);
+}
+
+auto PtpTimeBridge::fit_bound(int64_t const miss_ns, TimingSampleWindow const& phc_window) const noexcept -> realtime::Nanoseconds
+{
+    int64_t widest_bracket = 0;
+    for (size_t i = 0; i < phc_window.size(); ++i) {
+        widest_bracket = std::max(widest_bracket, phc_window[i].bracket_ns);
+    }
+    return realtime::Nanoseconds{miss_ns + ((widest_bracket + 1) / 2) + std::max<int64_t>(params_.fixed_error_ns, 0)};
+}
+
+void PtpTimeBridge::track_monotonic(SamplerState& state, Reading const& reading) noexcept
+{
+    // The RAW<->MONOTONIC line does not depend on the PHC read: the trackers
+    // are told the pair at the RAW midpoint of the MONOTONIC bracket whatever
+    // the PHC did, so the sleeps have a fresh line even while unhealthy. The
+    // bracket goes with it: half of it is how well the pair is known.
+    realtime::MonotonicLineSample const pair{
+        .raw = realtime::MonotonicRawClock::from_ns((reading.raw_after_phc + reading.raw_after_mono) / 2),
+        .mono = realtime::MonotonicClock::from_ns(reading.mono)};
+    realtime::Nanoseconds const bracket{reading.raw_after_mono - reading.raw_after_phc};
+    (void)state.raw_tracker.push(pair.raw, pair.mono, bracket);
+    if (state.monotonic_tracker) {
+        // A fit refused for its rate leaves monotonic_line() as it stood;
+        // the next reading tries again.
+        (void)state.monotonic_tracker->push(pair, bracket);
     }
 }
 
@@ -788,12 +949,7 @@ void PtpTimeBridge::publish_fit_quality(LinearFitResult const& fit, SamplerState
     // and no bound is claimed for it. On top goes the error of this
     // machine's hardware that no fit shows (params_.fixed_error_ns).
     TimingSampleWindow const& phc_window = state.phc_window;
-    int64_t widest_bracket = 0;
-    for (size_t i = 0; i < phc_window.size(); ++i) {
-        widest_bracket = std::max(widest_bracket, phc_window[i].bracket_ns);
-    }
-    realtime::Nanoseconds const bound{
-        fit.published_miss_ns + ((widest_bracket + 1) / 2) + std::max<int64_t>(params_.fixed_error_ns, 0)};
+    realtime::Nanoseconds const bound = fit_bound(fit.published_miss_ns, phc_window);
     fit_quality_.store(
         {.synced_at = realtime::MonotonicRawClock::from_ns(phc_window[phc_window.size() - 1].monotonic_ns),
          .bound_at_sync = fit.clamped ? realtime::UNBOUNDED_ACCURACY : bound,
