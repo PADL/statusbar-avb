@@ -298,8 +298,8 @@ class StreamPort
         return xdp_socket != nullptr ? xdp_socket->tx_launch_time() : test_launch_time_;
     }
 
-    /// launch_time()'s answer for a frame past the window's horizon on a NIC without send_untimed
-    /// (net::LaunchWindow): the frame is dropped.
+    /// launch_time()'s answer for a frame the window (net::LaunchWindow) refuses on a NIC without send_untimed: past
+    /// its horizon, or with no clock reading under restart_unclocked. The frame is dropped.
     static constexpr int64_t LAUNCH_REFUSED = -1;
 
     /// The NIC's launch-time window (net::LaunchWindow) from the next frame; a frame past its horizon goes untimed
