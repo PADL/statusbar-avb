@@ -513,7 +513,7 @@ class AvbEntityKit
     /// its presentation time. True for an index that is no talker stream's. Reactor thread.
     [[nodiscard]] auto presentation_offset_covers_latency(uint16_t idx) const noexcept -> bool;
 
-    // --- Upstream presentation time offset (IEEE 1722.1-2021 Clause 7.4.77) -----
+    // --- Upstream presentation time offset (IEEE 1722.1-2021 Clause 7.4.78) -----
     /// Stream input @p stream_index's talker's presentation time offset, ns (nullopt: unknown): read as its Milan sink
     /// settles and as its talker is rediscovered (TalkerTransitTimes: GET_MAX_TRANSIT_TIME, else a pre-1.3 Milan
     /// talker's GET_STREAM_INFO), unknown once it unsettles. Reactor thread.
