@@ -27,12 +27,6 @@
 #include <utility>
 
 #if defined(__linux__)
-#    include <unistd.h>
-
-#    include <sys/eventfd.h>
-#endif
-
-#if defined(__linux__)
 #    include <sched.h>
 
 #    include <sys/resource.h>
@@ -313,11 +307,6 @@ auto PtpTimeBridge::start_sampling(PtpTimeReader ptp_reader, BridgeSamplingParam
 PtpTimeBridge::~PtpTimeBridge() noexcept
 {
     stop_sampling();
-#if defined(__linux__)
-    if (step_fd_ >= 0) {
-        (void)::close(step_fd_);
-    }
-#endif
 }
 
 auto PtpTimeBridge::adopt_params(BridgeSamplingParams const& params) noexcept -> Status
@@ -329,25 +318,19 @@ auto PtpTimeBridge::adopt_params(BridgeSamplingParams const& params) noexcept ->
 
 auto PtpTimeBridge::open_step_wake() noexcept -> Status
 {
-#if defined(__linux__)
-    if (params_.step_report_ns > 0 && step_fd_ < 0) {
-        step_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if ((params_.step_report_ns <= 0) || step_wake_.valid()) {
+        return success();
     }
-    if (params_.step_report_ns > 0 && step_fd_ < 0) {
+    step_wake_ = net::NotificationPipe::create();
+    if (!step_wake_.valid()) {
         return failure(std::error_code{errno, std::system_category()});
     }
-#endif
     return success();
 }
 
 void PtpTimeBridge::clear_step_wake() noexcept
 {
-#if defined(__linux__)
-    uint64_t count = 0;
-    if (step_fd_ >= 0) {
-        (void)::read(step_fd_, &count, sizeof(count));
-    }
-#endif
+    step_wake_.drain([](uint8_t const /*code*/) {});
 }
 
 void PtpTimeBridge::stop_sampling() noexcept
@@ -917,12 +900,8 @@ void PtpTimeBridge::report_step(PhcStep const& step) noexcept
         dropped_steps_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-#if defined(__linux__)
-    uint64_t const one = 1;
-    if (step_fd_ >= 0) {
-        (void)::write(step_fd_, &one, sizeof(one));
-    }
-#endif
+    // No pipe (reports off) or a full one: either way the consumer has nothing more to be woken for.
+    (void)step_wake_.notify(1);
 }
 
 void PtpTimeBridge::update_mapping(SamplerState const& state)

@@ -12,6 +12,7 @@
 
 #include "statusbar/itc/itc_message_pipe.hpp"
 #include "statusbar/itc/itc_seqlock_value.hpp"
+#include "statusbar/net/net_notify.hpp"
 #include "statusbar/ptpclient/ptpclient_base.hpp"
 #include "statusbar/realtime/realtime.hpp"
 #include "statusbar/realtime/realtime_clock_line.hpp"
@@ -364,8 +365,9 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// Steps held for the consumer; a full queue drops the newest (counted in BridgeTelemetry::dropped_steps).
     static constexpr size_t STEP_QUEUE = 16;
 
-    /// Readable while a step is queued (with step reports on, from the first sampling); -1 otherwise. Linux.
-    [[nodiscard]] auto step_fd() const noexcept -> int { return step_fd_; }
+    /// Readable while a step is queued (with step reports on, from the first sampling); -1 otherwise. Poll it; never
+    /// read it: for_each_step() clears it.
+    [[nodiscard]] auto step_fd() const noexcept -> int { return step_wake_.read_fd(); }
     /// Each step queued since the last call, in order, to @p fn; step_fd() is cleared first. One consumer thread.
     template <typename Fn>
     void for_each_step(Fn const& fn)
@@ -738,7 +740,7 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     [[nodiscard]] auto adopt_params(BridgeSamplingParams const& params) noexcept -> Status;
     /// One reading's PHC sample: accepted into the window, watched for a step, the line refitted when enough are in.
     void follow_phc_sample(SamplerState& state, Reading const& reading);
-    /// step_fd() opened when step reports are on and it is not yet; the eventfd's error when it cannot be.
+    /// step_fd() opened when step reports are on and it is not yet; the pipe's error when it cannot be.
     [[nodiscard]] auto open_step_wake() noexcept -> Status;
     /// step_fd()'s count read back to zero.
     void clear_step_wake() noexcept;
@@ -843,7 +845,7 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     std::atomic<int64_t> last_step_residual_ns_{0};                         ///< max_residual that triggered the last step
     itc::MessagePipe<PhcStep, STEP_QUEUE, itc::Policy::Fifo> steps_;        ///< sampler -> one consumer
     std::atomic<uint64_t> dropped_steps_{0};                                ///< steps a full queue had no room for
-    int step_fd_{-1};                                                       ///< the eventfd step reports wake
+    net::NotificationPipe step_wake_{};                                     ///< step reports wake its read end, step_fd()
 };
 
 }  // namespace statusbar::ptpclient

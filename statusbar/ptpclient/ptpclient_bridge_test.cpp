@@ -8,9 +8,7 @@
 #include "statusbar/status/status.hpp"
 #include "statusbar/test/test.hpp"
 
-#if defined(__linux__)
-#    include <poll.h>
-#endif
+#include <poll.h>
 
 #include <algorithm>
 #include <atomic>
@@ -927,16 +925,15 @@ TEST(ptp_bridge_steps, each_step_of_the_phc_is_reported_with_its_size_and_instan
         phc.phc_ns += step;
         int64_t const at = phc.reading_now(0).phc.value_or(0);
         feed(bridge, state, phc, 64);
-#if defined(__linux__)
         EXPECT_TRUE(bridge.step_fd() >= 0);
         pollfd ready{.fd = bridge.step_fd(), .events = POLLIN, .revents = 0};
         EXPECT_EQ(::poll(&ready, 1, 0), 1);
-#endif
         auto const steps = steps_of_bridge(bridge);
         EXPECT_EQ(steps.size(), size_t{1});
         EXPECT_TRUE(!steps.empty() && std::abs(steps[0].step_ns - step) < 100);
         EXPECT_TRUE(!steps.empty() && steps[0].at_ns == at);
         EXPECT_TRUE(steps_of_bridge(bridge).empty());
+        EXPECT_EQ(::poll(&ready, 1, 0), 0);  // read, the steps leave step_fd() quiet
     }
 }
 
