@@ -134,7 +134,8 @@ void AvbEntityTones::process_audio(
 void AvbEntityTones::process_packet(
     uint64_t const base_now_ns, size_t const p, realtime::MonotonicRawClock::time_point const raw_now)
 {
-    auto const tick = advance_media_clock(base_now_ns + (static_cast<uint64_t>(p) * PACKET_INTERVAL_NS));
+    auto const tick = advance_media_clock(
+        realtime::GptpClock0::from_ns(static_cast<int64_t>(base_now_ns + (static_cast<uint64_t>(p) * PACKET_INTERVAL_NS))));
     auto const samples = static_cast<size_t>(tick.samples);
     if (samples == 0) {
         return;
@@ -200,16 +201,16 @@ auto AvbEntityTones::next_packet_due() const -> std::optional<TimePoint>
     if (!media_clock_.anchored()) {
         return std::nullopt;
     }
-    auto const due_ns = media_clock_.due_ns(static_cast<uint32_t>(samples_per_packet_));
-    return TimePoint{std::chrono::nanoseconds{static_cast<int64_t>(due_ns)}};
+    return TimePoint{media_clock_.due(static_cast<uint32_t>(samples_per_packet_)).time_since_epoch()};
 }
 
-auto AvbEntityTones::advance_media_clock(uint64_t const wake_ns) -> ptpclient::MediaClockGenerator::Emit
+auto AvbEntityTones::advance_media_clock(realtime::GptpClock0::time_point const wake) -> ptpclient::MediaClockGenerator::Emit
 {
     // The RX path reads the media time as gPTP now (its LATE and EARLY timestamps).
-    last_gptp_ns_.store(static_cast<int64_t>(wake_ns), std::memory_order_relaxed);
+    last_gptp_ns_.store(realtime::GptpClock0::to_ns(wake), std::memory_order_relaxed);
     // gPTP time, or the rate a CRF input recovers when a controller has selected it (AvbEntityKit::media_rate).
-    return media_clock_.advance(wake_ns, kit_.media_rate(1.0), static_cast<uint32_t>(samples_per_packet_));
+    return media_clock_.advance(
+        wake, kit_.media_rate(ptpclient::MediaClockGenerator::Rate{}), static_cast<uint32_t>(samples_per_packet_));
 }
 
 void AvbEntityTones::print_state() const

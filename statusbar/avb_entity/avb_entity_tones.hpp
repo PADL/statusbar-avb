@@ -267,7 +267,7 @@ class AvbEntityTones
     /// and clamped to full scale. The packet's audio.
     [[nodiscard]] auto add_local_input(size_t frames) -> std::span<float const>;
     /// The media clock told the packet's wake @p wake_ns: how many samples the packet has, and which.
-    [[nodiscard]] auto advance_media_clock(uint64_t wake_ns) -> ptpclient::MediaClockGenerator::Emit;
+    [[nodiscard]] auto advance_media_clock(realtime::GptpClock0::time_point wake) -> ptpclient::MediaClockGenerator::Emit;
     /// The packet of @p tick, its audio @p audio, on every stream output that is due.
     void transmit(
         ptpclient::MediaClockGenerator::Emit const& tick,
