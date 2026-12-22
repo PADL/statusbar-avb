@@ -305,6 +305,17 @@ class AvbEntityKit
         }
         return base_r;
     }
+
+    /// media_rate() above, typed: the rate for MediaClockGenerator::advance(). @p base itself comes back while no
+    /// recovered clock is followed; a recovered rate is given to the nearest step, and one the type cannot hold
+    /// (beyond 11 %, which no recovery locks to) is not followed.
+    [[nodiscard]] auto media_rate(ptpclient::MediaClockGenerator::Rate const base) noexcept -> ptpclient::MediaClockGenerator::Rate
+    {
+        constexpr double STEP = 1.0 / static_cast<double>(int64_t{1} << 34);
+        double const ratio = media_rate(1.0 + (static_cast<double>(base.scaled()) * STEP));
+        return realtime::rate_from_ratio<34>(ratio).value_or(base);
+    }
+
     /// How far the media clock's next timestamp stood from the nearest event of the CRF stream's
     /// clock at the last media_rate(), in nanoseconds, positive for a media clock that is late;
     /// unset while nothing was compared (another clock source, no lock, the CRF stream stopped).

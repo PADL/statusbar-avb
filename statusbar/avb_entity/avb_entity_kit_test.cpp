@@ -2512,6 +2512,22 @@ TEST(avb_entity_kit_am824_clock, the_media_clock_follows_the_am824_talker_while_
     EXPECT_TRUE(kit->media_rate(1.0) == 1.0);
 }
 
+// The typed media_rate() gives the entity's own rate back untouched under the local clock, and the recovered
+// one, to a step of 0.058 ppb, while the AM824 clock source is in force.
+TEST(avb_entity_kit_am824_clock, the_typed_media_rate_follows_as_the_ratio_does)
+{
+    using Rate = statusbar::ptpclient::MediaClockGenerator::Rate;
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    double const ratio = 1.0 - 20e-6;
+    EXPECT_TRUE(feed_am824_timestamps(kit, 0, 2000, ratio));
+    auto const own = Rate::from_scaled(12'345).value_or(Rate{});
+    EXPECT_TRUE((kit->media_rate(own) == own) && (kit->media_rate(Rate{}) == Rate{}));
+    EXPECT_EQ(set_clock_source(kit, 1), atdecc::AEM_STATUS_SUCCESS);
+    double const followed = static_cast<double>(kit->media_rate(own).scaled()) / static_cast<double>(int64_t{1} << 34);
+    EXPECT_TRUE(std::abs(followed - (ratio - 1.0)) < 1e-7);
+}
+
 namespace {
 
 /// Bind a media timestamp consumer counting into @p calls at the AM824 input (0) of @p kit, then
