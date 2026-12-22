@@ -593,10 +593,13 @@ void AvbEntityStereoIO::process_audio(TimePoint time, realtime::MonotonicRawCloc
     // ingress against it for the STREAM_INPUT LATE/EARLY classification.
     last_gptp_ns_.store(gptp_now_ns, std::memory_order_relaxed);
 
-    // Advance the deterministic media clock (r=1.0, gPTP-locked -- stereo has no
+    // Advance the deterministic media clock (a rate of one, gPTP-locked -- stereo has no
     // separate GPS media clock). first_index anchors the smooth presentation
     // timestamp used for the re-transmitted packets (jitter-free, offset ahead).
-    auto const tick = media_clock_.advance(gptp_now, 1.0, static_cast<uint32_t>(SAMPLES_PER_PACKET));
+    auto const tick = media_clock_.advance(
+        realtime::GptpClock0::from_ns(gptp_now_ns),
+        ptpclient::MediaClockGenerator::Rate{},
+        static_cast<uint32_t>(SAMPLES_PER_PACKET));
     auto const pts_base = talker_.presentation_for(tick.first_index);
 
     // The gate is told this wake's RAW instant (its grace window's clock); decide

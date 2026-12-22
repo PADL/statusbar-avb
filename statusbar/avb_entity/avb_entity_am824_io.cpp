@@ -536,11 +536,11 @@ void AvbEntityAm824IO::process_audio(TimePoint time, realtime::MonotonicRawClock
     // transmission (gate_talker_on_listener defaults false, so should_transmit is
     // always true). A proper "stop after prolonged sync loss" gate (drift-budget /
     // asCapable model) is future work — see the gptp-sync-loss-drift-budget note.
-    auto const gptp_now = static_cast<uint64_t>(time.time_since_epoch().count());
+    realtime::GptpClock0::time_point const wake{time.time_since_epoch()};
 
-    // Advance the deterministic media clock (r=1.0, gPTP-locked). first_index anchors
+    // Advance the deterministic media clock (a rate of one, gPTP-locked). first_index anchors
     // the smooth presentation timestamp used for the transmitted packet.
-    auto const tick = media_clock_.advance(gptp_now, 1.0, static_cast<uint32_t>(SAMPLES_PER_PACKET));
+    auto const tick = media_clock_.advance(wake, ptpclient::MediaClockGenerator::Rate{}, static_cast<uint32_t>(SAMPLES_PER_PACKET));
     auto const pts = talker_.presentation_for(tick.first_index);
 
     // The gate is told this wake's RAW instant (its grace window's clock); decide
