@@ -1178,7 +1178,7 @@ auto TalkerStreams::commit_frame(
     uint64_t const launch_time_ns) -> bool
 {
     if (!port.stamp_launch_time(frame.handle, launch_time_ns)) {  // after the render: a refused render holds no place
-        (void)port.port().tx_cancel(frame.handle);                // past the window's horizon: dropped
+        (void)port.port().tx_cancel(frame.handle);  // the window refused it (past its horizon, or no clock reading): dropped
         return false;
     }
     auto const flags = sent_flags(frame.buffer.subspan(header, length));  // read now: the slot is the port's after the commit
@@ -1296,7 +1296,7 @@ auto TalkerStreams::start_timed(StreamPort& port, uint64_t const launch_time_ns)
 {
     int64_t const launch = port.launch_time(launch_time_ns);
     if (launch == StreamPort::LAUNCH_REFUSED) {
-        return failure(std::errc::result_out_of_range);  // past the window's horizon: StreamPort::out_of_window()
+        return failure(std::errc::result_out_of_range);  // the window refused it: past its horizon, or no clock reading
     }
     auto slot = port.port().tx_start(launch);
     if (!slot) {
