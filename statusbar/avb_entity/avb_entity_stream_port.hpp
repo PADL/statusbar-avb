@@ -352,6 +352,9 @@ class StreamPort
     [[nodiscard]] auto kick_check() const noexcept -> net::LaunchKickCheck const& { return stamper_.kick_check(); }
     /// Frames whose time lay past the window's horizon: sent untimed with send_untimed, else dropped. Any thread.
     [[nodiscard]] auto out_of_window() const noexcept -> uint64_t { return stamper_.out_of_window(); }
+    /// The launch times' stamper, for its counters (net::LaunchStamper: frames with no clock reading among them). Any
+    /// thread.
+    [[nodiscard]] auto launch_stamper() const noexcept -> net::LaunchStamper const& { return stamper_; }
 
     /// The TX kick (net::AnyEthernetPort::tx_flush). With late_at_kick, after a kick that handed the
     /// frames over, the kick clock is read once (with a frame held) and each kicked after its time counts in
