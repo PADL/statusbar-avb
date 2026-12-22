@@ -728,8 +728,8 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// The step watch of @p state told the PHC's @p phc_ns read at RAW's @p raw_ns: a jump of step_report_ns or more,
     /// against RAW at the fitted rate, confirmed by the next sample, is queued and wakes step_fd() (sampler thread).
     void watch_step(SamplerState::StepWatch& watch, int64_t raw_ns, int64_t phc_ns, int64_t bracket_ns) noexcept;
-    /// @p step queued and step_fd() woken, and a new epoch begun so the published line moves by it at once (sampler
-    /// thread).
+    /// @p step queued and step_fd() woken, and a new epoch begun so the published line moves by it at once; phc_line()
+    /// is published in the new epoch with no bound before the wake (sampler thread).
     void report_step(PhcStep const& step) noexcept;
     /// Whether @p watch compares a sample at RAW's @p raw_ns with its base: one within MAX_STEP_GAP_SAMPLES of it; past
     /// the gap the sample becomes the base (a sample with a bracket over a quarter of step_report_ns is never used).

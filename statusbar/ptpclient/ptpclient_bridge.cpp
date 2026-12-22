@@ -910,6 +910,9 @@ auto PtpTimeBridge::step_comparable(SamplerState::StepWatch const& watch, int64_
 void PtpTimeBridge::report_step(PhcStep const& step) noexcept
 {
     reset_epoch();  // the line refitted on the stepped samples: the published time moves by the step, not slews
+    // The line goes out in the new epoch with no bound before the wake: a consumer woken by the step reads that,
+    // whether or not this pass fits again.
+    withdraw_phc_line(load_epoch());
     if (!steps_.try_publish(step)) {
         dropped_steps_.fetch_add(1, std::memory_order_relaxed);
         return;

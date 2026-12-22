@@ -1007,6 +1007,33 @@ TEST(ptp_bridge_steps, the_published_time_moves_with_a_reported_step)
     EXPECT_TRUE(std::abs(later - 1'000'025'000) < 2'000);  // 25 ppm, undistorted
 }
 
+// A consumer woken by a step reads the line in the step's epoch with no bound. The second of a step and its reverse
+// 10 ms apart is confirmed while the window, cleared at the first, is too short for a fit: only the report itself can
+// tell the line.
+TEST(ptp_bridge_steps, a_step_reported_is_on_the_line_when_it_is_read)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params().with_step_report_ns(REPORT_NS));
+    ToldPhc phc;
+    phc.ppm = 20;
+    feed(bridge, state, phc, 64);
+    EXPECT_TRUE(bridge.phc_line().load().quality.is_bounded());
+    size_t seen = 0;
+    for (int64_t const step : {int64_t{400'000'000}, int64_t{-400'000'000}}) {
+        phc.phc_ns += step;
+        for (int i = 0; i < 5; ++i) {
+            (void)bridge.observe(state, phc.next());
+            if (!steps_of_bridge(bridge).empty()) {
+                ++seen;
+                auto const line = bridge.phc_line().load();
+                EXPECT_EQ(line.quality.epoch, bridge.telemetry().epoch);
+                EXPECT_FALSE(line.quality.is_bounded());
+            }
+        }
+    }
+    EXPECT_EQ(seen, size_t{2});
+}
+
 // Step reports are off by default: nothing is queued and there is no step_fd()
 TEST(ptp_bridge_steps, step_reports_are_off_by_default)
 {
