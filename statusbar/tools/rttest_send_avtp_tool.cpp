@@ -437,6 +437,32 @@ auto make_packet_timer_callback(realtime::TripwireMonitor& tripwire_monitor, Con
     };
 }
 
+/// Start the gPTP context (PTP client, bridge and its lines) the PTP packet
+/// timer runs on. Throws std::system_error on failure.
+auto start_gptp_context(Config const& config) -> ptpclient::GptpContext<0>
+{
+    if (config.verbose) {
+        std::print("Using PTP clock: driver={}, device={}\n", config.ptp_driver, config.ptp_device);
+    }
+    ptpclient::PtpAppConfig const ptp_config{
+        .driver_name = config.ptp_driver,
+        .device_path = config.ptp_device,
+        .sampling = config.ptp_sampling_params,
+        .verbose = config.verbose,
+        .lock_memory = false,  // Memory locking handled separately
+    };
+    auto gptp_result = ptpclient::setup_gptp_app<0>(ptp_config, realtime::is_shutdown_requested);
+    if (!gptp_result) {
+        statusbar::throw_or_abort(gptp_result.error());
+    }
+    if (config.verbose) {
+        auto mapping = gptp_result->ptp.bridge->get_mapping();
+        std::print(
+            "PTP bridge healthy (rate={:.6F}, offset={}ns, RMS={}ns)\n", mapping.rate, mapping.offset_ns, mapping.rms_residual_ns);
+    }
+    return std::move(*gptp_result);
+}
+
 /// Create packet timer with appropriate clock based on config
 /// Throws std::system_error on failure
 template <net::EthernetPort Port>
@@ -445,34 +471,9 @@ auto create_packet_timer(realtime::TripwireMonitor& tripwire_monitor, Config& co
 {
 #if defined(__linux__)
     if (config.use_ptp_clock) {
-        if (config.verbose) {
-            std::print("Using PTP clock: driver={}, device={}\n", config.ptp_driver, config.ptp_device);
-        }
+        auto gptp_ctx = start_gptp_context(config);
 
-        // Set up gPTP context (PTP client, bridge, and clock adapter)
-        ptpclient::PtpAppConfig ptp_config;
-        ptp_config.driver_name = config.ptp_driver;
-        ptp_config.device_path = config.ptp_device;
-        ptp_config.sampling = config.ptp_sampling_params;
-        ptp_config.verbose = config.verbose;
-        ptp_config.lock_memory = false;  // Memory locking handled separately
-
-        auto gptp_result = ptpclient::setup_gptp_app<0>(ptp_config, realtime::is_shutdown_requested);
-        if (!gptp_result) {
-            statusbar::throw_or_abort(gptp_result.error());
-        }
-        auto gptp_ctx = std::move(*gptp_result);
-
-        if (config.verbose) {
-            auto mapping = gptp_ctx.ptp.bridge->get_mapping();
-            std::print(
-                "PTP bridge healthy (rate={:.6F}, offset={}ns, RMS={}ns)\n",
-                mapping.rate,
-                mapping.offset_ns,
-                mapping.rms_residual_ns);
-        }
-
-        // Create packet timer with gPTP clock adapter from context
+        // Create the packet timer on the context's PHC line clock.
         // Note: gptp_ctx must be kept alive - we capture it in a shared_ptr
         auto gptp_ctx_ptr = std::make_shared<ptpclient::GptpContext<0>>(std::move(gptp_ctx));
         auto callback = make_packet_timer_callback<realtime::GptpClock<0>>(tripwire_monitor, config, port, tap);
@@ -480,7 +481,7 @@ auto create_packet_timer(realtime::TripwireMonitor& tripwire_monitor, Config& co
         // Wrap callback to capture gptp_ctx_ptr (keeping context alive)
         return realtime::AnyTimer::create(
             config.packet_timer,
-            std::move(gptp_ctx_ptr->adapter),
+            gptp_ctx_ptr->line_clock(),
             [gptp_ctx_ptr, cb = std::move(callback)](
                 realtime::TimerEvent<realtime::GptpClock<0>> const& event, stats::AtomicWakeStats::Snapshot const& stats) {
                 cb(event, stats);
