@@ -604,7 +604,7 @@ struct ToldHost
         if (from_start) {
             host->tell_gptp_from_start();
         }
-        started = host->start_control_plane(reactor, "host-told-test0").has_value();
+        started = host->start_control_plane(reactor, "host-told-test0", statusbar::sm::TimePoint{}).has_value();
     }
     ToldHost(ToldHost const&) = delete;
     auto operator=(ToldHost const&) -> ToldHost& = delete;
@@ -699,7 +699,7 @@ TEST(avb_entity_host_avb_info, get_avb_info_names_the_grandmaster_adp_names)
     auto const gm_b = statusbar::ieee::Eui64{}.from_uint64(0x0011'22FF'FE33'6677ULL);
     host->tell_gptp_from_start();  // a restart told by the stack from its start
     EXPECT_TRUE(host->stop_control_plane(statusbar::sm::TimePoint{}).has_value());
-    EXPECT_TRUE(host->start_control_plane(t.reactor, "host-told-test0").has_value());
+    EXPECT_TRUE(host->start_control_plane(t.reactor, "host-told-test0", statusbar::sm::TimePoint{}).has_value());
     t.report(gm_b);
     EXPECT_EQ(host->avb_info(0).gptp_grandmaster_id, gm_b);
     EXPECT_TRUE(same());
@@ -809,7 +809,7 @@ TEST(avb_entity_host_grandmaster, a_stack_told_from_the_start_stands_over_the_an
 
     // A restart: the stack's again from the start, none in force and unlocked until it names one.
     EXPECT_TRUE(host->stop_control_plane(statusbar::sm::TimePoint{}).has_value());
-    EXPECT_TRUE(host->start_control_plane(t.reactor, "host-told-test0").has_value());
+    EXPECT_TRUE(host->start_control_plane(t.reactor, "host-told-test0", statusbar::sm::TimePoint{}).has_value());
     host->on_link_up(statusbar::sm::TimePoint{});
     EXPECT_TRUE(host->net_handlers()->gptp_handler().grandmaster_source() == GrandmasterSource::followed);
     EXPECT_EQ(named_grandmaster(host), uint64_t{0});
