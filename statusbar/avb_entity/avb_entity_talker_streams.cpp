@@ -408,12 +408,13 @@ void fill_crf_timestamps(
 {
     // Timestamps come from the media clock, so the CRF conveys exactly our media
     // clock (event times, evenly spaced by sample_stride in the SAMPLE_RATE domain).
-    // timestamp_for() already carries the presentation offset (Open1722's CRF
+    // presentation_for() already carries the presentation offset (Open1722's CRF
     // talker likewise offsets by the max transit time); shift_ns moves a stream
     // that has an offset of its own.
     for (uint16_t i = 0; i < n_ts; ++i) {
-        uint64_t const ts = media_clock.timestamp_for(base_index + (static_cast<uint64_t>(i) * sample_stride));
-        (void)avtp::crf_set_timestamp(ts_data, i, ts + static_cast<uint64_t>(shift_ns));
+        auto const event = media_clock.presentation_for(base_index + (static_cast<uint64_t>(i) * sample_stride));
+        int64_t const ts_ns = realtime::GptpClock0::to_ns(event + realtime::Nanoseconds{shift_ns});
+        (void)avtp::crf_set_timestamp(ts_data, i, static_cast<uint64_t>(ts_ns));
     }
 }
 
@@ -435,7 +436,7 @@ void TalkerStreams::fill_crf_slot_timestamps(
     uint16_t const n_ts = slot.crf->timestamps_per_packet;
     uint16_t const interval = slot.crf->timestamp_interval;
     // Convert the DECLARED interval (in CRF base-frequency events) into the audio
-    // sample-index domain that media_clock_.timestamp_for() speaks. With a 48 kHz
+    // sample-index domain that media_clock_.presentation_for() speaks. With a 48 kHz
     // CRF base and 96 kHz audio, each declared CRF event spans SAMPLE_RATE/base
     // (= 2) audio samples, so the emitted timestamp VALUES stay spaced at
     // interval/base seconds regardless of the base we advertise.

@@ -148,7 +148,8 @@ class CrfPhaseFollower
         }
         // The remote clock's period on the local timeline: the generator's nominal one at the recovered rate.
         double const period_ns = (media_clock.ns_per_sample() / media_clock.ratio()) * est.r;
-        return crf_phase_error_ns(media_clock.timestamp_for(media_clock.samples_emitted()), est.anchor_timestamp_ns, period_ns);
+        int64_t const next_ns = realtime::GptpClock0::to_ns(media_clock.presentation_for(media_clock.samples_emitted()));
+        return crf_phase_error_ns(static_cast<uint64_t>(next_ns), est.anchor_timestamp_ns, period_ns);
     }
 
     /// The seconds since the last tick, none for the first and no more than MAX_TICK_S.

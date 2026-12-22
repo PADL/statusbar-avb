@@ -25,11 +25,11 @@ auto quarter_period_ns(uint32_t const sample_rate_hz) noexcept -> int64_t
     return sample_rate_hz == 0 ? 0 : std::llround(1e9 / (4.0 * static_cast<double>(sample_rate_hz)));
 }
 
-/// The phase of presentation time @p pts against @p clock's grid: how far it lies from the sample
+/// The phase of presentation time @p at against @p clock's grid: how far it lies from the sample
 /// the grid presents nearest it, in ns either way.
-auto phase_of(ptpclient::MediaClockGenerator const& clock, uint64_t const pts) noexcept -> int64_t
+auto phase_of(ptpclient::MediaClockGenerator const& clock, realtime::GptpClock0::time_point const at) noexcept -> int64_t
 {
-    return static_cast<int64_t>(pts - clock.timestamp_for(static_cast<uint64_t>(clock.index_for(pts))));
+    return (at - clock.presentation_for(static_cast<uint64_t>(clock.index_for(at)))).count();
 }
 
 void store_max(std::atomic<int32_t>& at, int32_t const value) noexcept
@@ -200,14 +200,14 @@ void InputMix::take_blocks(Lane& lane, ptpclient::MediaClockGenerator const& clo
 // lock check.
 void InputMix::place(Lane& lane, Block const& block, ptpclient::MediaClockGenerator const& clock) noexcept
 {
-    auto const pts = static_cast<uint64_t>(block.pts_ns);
+    auto const pts = realtime::GptpClock0::from_ns(block.pts_ns);
     if (!lane.lock.referenced) {
         lane.lock.reference_ns = phase_of(clock, pts);
         lane.lock.referenced = true;
     }
-    uint64_t const on_grid = pts - static_cast<uint64_t>(lane.lock.reference_ns);
+    auto const on_grid = pts - realtime::Nanoseconds{lane.lock.reference_ns};
     int64_t const index = clock.index_for(on_grid);
-    check_lock(lane, static_cast<int64_t>(on_grid - clock.timestamp_for(static_cast<uint64_t>(index))));
+    check_lock(lane, (on_grid - clock.presentation_for(static_cast<uint64_t>(index))).count());
     write(lane, block, index);
 }
 

@@ -504,7 +504,7 @@ struct TalkerStreams
     /// carries as its avtp_timestamp.
     [[nodiscard]] auto presentation_for(uint64_t const sample_index) const noexcept -> realtime::GptpClock0::time_point
     {
-        return realtime::GptpClock0::from_ns(static_cast<int64_t>(media_clock_.timestamp_for(sample_index)));
+        return media_clock_.presentation_for(sample_index);
     }
 
     /// The same for an AVTPDU of @p slot's stream: the media clock's time moved by the stream's

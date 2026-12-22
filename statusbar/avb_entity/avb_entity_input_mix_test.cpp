@@ -193,6 +193,23 @@ TEST(input_mix, each_input_sample_plays_exactly_d_later)
     }
 }
 
+// A talker whose samples stand a steady part of a period off this entity's grid, either way, keeps their
+// places: the phase its first packet had is taken off every packet's presentation time.
+TEST(input_mix, an_input_off_the_grid_plays_on_it)
+{
+    for (int64_t const phase_ns : {int64_t{4'000}, int64_t{-4'000}}) {  // of a period of 10'417 ns
+        Bench bench{1.0, 8};
+        size_t wrong = 0;
+        for (int k = 0; k < 200; ++k) {
+            bench.talk(bench.next_index() + TALKER_AHEAD, phase_ns);
+            auto const [first, out] = bench.step();
+            wrong += k > 40 ? mismatches(first, out) : 0U;
+        }
+        EXPECT_EQ(wrong, size_t{0});
+        EXPECT_TRUE(bench.mix().counts(0).locked);
+    }
+}
+
 // A channel that never comes plays silence, though the pipe's slot its packet is gathered in held
 // a full packet before (the pipe's slots are reused every 16 packets).
 TEST(input_mix, a_channel_that_never_comes_is_silent)
