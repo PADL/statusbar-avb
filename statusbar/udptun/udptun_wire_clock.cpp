@@ -19,8 +19,10 @@ auto make_ptp4l_translator(ptpclient::PtpTimeBridge const& bridge) -> WireClock:
 {
     // The bridge's reference clock is CLOCK_MONOTONIC_RAW, the clock the
     // wire timeline runs on, so a RAW instant goes straight through the
-    // primary PHC<->RAW line: the translator reads no clock of its own.
-    return [&bridge](int64_t mraw_ns) noexcept -> int64_t { return bridge.from_raw_ns(mraw_ns); };
+    // bridge's PHC line: the translator reads no clock of its own.
+    return [&bridge](int64_t mraw_ns) noexcept -> int64_t {
+        return realtime::GptpClock0::to_ns(bridge.phc_line().load().to_other(realtime::MonotonicRawClock::from_ns(mraw_ns)).time);
+    };
 }
 
 }  // namespace statusbar::udptun

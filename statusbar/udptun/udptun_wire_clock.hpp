@@ -97,8 +97,8 @@ inline constexpr int64_t DEFAULT_TAI_OFFSET_NS = 37'000'000'000LL;
 
 /// Build a translator over a `ptpclient::PtpTimeBridge`. The bridge's
 /// reference clock is CLOCK_MONOTONIC_RAW, the clock the wire timeline
-/// runs on, so the closure is `bridge.from_raw_ns(mraw_ns)`: the primary
-/// PHC<->RAW line, exact, with no clock read of its own.
+/// runs on, so the closure converts through `bridge.phc_line()`, the
+/// bridge's PHC line, with no clock read of its own.
 [[nodiscard]] auto make_ptp4l_translator(ptpclient::PtpTimeBridge const& bridge) -> WireClock::Translator;
 
 }  // namespace statusbar::udptun

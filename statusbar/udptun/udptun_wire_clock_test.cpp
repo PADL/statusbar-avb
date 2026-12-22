@@ -6,9 +6,12 @@
 #include "statusbar/gptp/gptp_time_bridge.hpp"
 #include "statusbar/gptp/gptp_time_bridge_test_support.hpp"
 #include "statusbar/ptpclient/ptpclient_bridge.hpp"
+#include "statusbar/ptpclient/ptpclient_bridge_test_support.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 
 using namespace statusbar;
 using namespace statusbar::gptp::test_support;
@@ -61,6 +64,23 @@ TEST(wire_clock, ptp4l_translator_is_the_bridge_raw_line)
     int64_t const mraw_now = udptun::monotonic_raw_ns();
     EXPECT_EQ(translator(mraw_now), bridge.from_raw_ns(mraw_now));
     EXPECT_EQ(translator(mraw_now), translator(mraw_now));
+}
+
+// After a fit the translator reads the bridge's PHC line, and is within a
+// nanosecond of the bare conversion, which rounds apart from it by that.
+TEST(wire_clock, ptp4l_translator_follows_the_bridges_phc_line)
+{
+    namespace told = statusbar::ptpclient::test_support;
+    ptpclient::PtpTimeBridge bridge{};
+    auto state = bridge.begin_told_sampling(told::told_params());
+    told::ToldPhc phc{.ppm = 37};
+    told::feed(bridge, state, phc, 64);
+
+    auto translator = udptun::make_ptp4l_translator(bridge);
+    int64_t const on_line = realtime::GptpClock0::to_ns(bridge.phc_line().load().to_other(told::raw(phc.raw_ns)).time);
+    EXPECT_EQ(translator(phc.raw_ns), on_line);
+    EXPECT_TRUE(std::abs(translator(phc.raw_ns) - bridge.from_raw_ns(phc.raw_ns)) <= 1);
+    EXPECT_TRUE(std::abs(translator(phc.raw_ns) - phc.phc_ns) <= 1);
 }
 
 TEST_MAIN(statusbar_udptun, udptun_wire_clock_test)

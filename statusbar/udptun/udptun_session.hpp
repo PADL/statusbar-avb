@@ -26,6 +26,7 @@
 #include "statusbar/net/net.hpp"
 #include "statusbar/ptpclient/ptpclient_tai_translator.hpp"
 #include "statusbar/realtime/realtime.hpp"
+#include "statusbar/realtime/realtime_clock_line.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/status/catch_or_status.hpp"
@@ -766,8 +767,8 @@ class Session
     /// The clock source under the realtime::Timer differs by mode:
     ///   - gptp-slave: ClockAdapter<GptpClock<0>, GptpSlaveClockSource>
     ///                 backed by the in-process gPTP slave's bridge.
-    ///   - ptp4l:      ClockAdapter<GptpClock<0>, PtpTimeBridge>
-    ///                 backed by the regression bridge over /dev/ptpN.
+    ///   - ptp4l:      LineClock<GptpClock<0>> on the PHC line of the
+    ///                 regression bridge over /dev/ptpN.
     ///
     /// A separate reporter thread polls stats every report_interval_us
     /// and prints — so the RT callback itself stays IO-free.
@@ -796,8 +797,7 @@ class Session
             GptpSlaveClockSource clock_source{&*gptp_session_};
             run_realtime_with_adapter(stop, tx_interval_ns, ClockAdapter<GptpClock<0>, GptpSlaveClockSource>{clock_source});
         } else if (ptp4l_ctx_.has_value()) {
-            run_realtime_with_adapter(
-                stop, tx_interval_ns, ClockAdapter<GptpClock<0>, ptpclient::PtpTimeBridge>{*ptp4l_ctx_->bridge});
+            run_realtime_with_adapter(stop, tx_interval_ns, LineClock<GptpClock<0>>{ptp4l_ctx_->bridge->phc_line()});
         }
     }
 
@@ -968,7 +968,7 @@ class Session
         // domain. The stamped PT, however, MUST go through the same
         // WireClock+mraw path that RX (ctx.clock.wire_ns(rx_mraw)) and
         // the gps-tai training sampler (master_clock_.wire_ns(mraw))
-        // use. Stamping it from consume_master_ns()/bridge->now_ns()
+        // use. Stamping it from consume_master_ns()
         // instead diverges from master_clock_.wire_ns(mraw) by a large,
         // PHC-epoch-dependent constant that does NOT cancel in fwd+rev
         // (it produced an impossible negative cross-site RTT on a-e —
@@ -1495,7 +1495,7 @@ class Session
             return gptp_session_->bridge().offset_quality();
         }
         if (ptp4l_ctx_.has_value()) {
-            return ptp4l_ctx_->bridge->quality();
+            return ptp4l_ctx_->bridge->phc_line().load().quality;
         }
 #endif
         return {};
@@ -1570,7 +1570,8 @@ class Session
         if (gptp_session_.has_value()) {
             value = realtime::GptpClock0::to_ns(gptp_session_->bridge().gptp_now());
         } else if (ptp4l_ctx_.has_value()) {
-            value = ptp4l_ctx_->bridge->now_ns();
+            realtime::LineClock<realtime::GptpClock0> const phc{ptp4l_ctx_->bridge->phc_line()};
+            value = realtime::GptpClock0::to_ns(phc.from_raw(realtime::read_monotonic_raw()).time);
         }
 #endif
         cached_master_ns_.publish(value);
