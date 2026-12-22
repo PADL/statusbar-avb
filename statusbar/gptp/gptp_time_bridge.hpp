@@ -25,6 +25,11 @@
 //   realtime::MonotonicRawClock::time_point play_at = bridge.from_gptp(presentation);
 //   realtime::MonotonicRawClock::time_point play_at = bridge.from_gptp_rated(presentation);
 //
+//   // Or through the line the bridge publishes, from any thread, with the
+//   // bound of the time it gives:
+//   realtime::LineClock<realtime::GptpClock0> const gptp{bridge.gptp_line()};
+//   realtime::BoundedTime<realtime::GptpClock0> const now = gptp.from_raw(raw_now);
+//
 // The bridge keeps a cached offset between the two clocks plus a rate
 // measurement. The rated conversions extrapolate from the last anchor
 // and hold sub-ns accuracy for typical drift rates and intervals up to
@@ -67,6 +72,13 @@
 // without limit once they stop. offset_quality() is that line's: whoever
 // converts with the offset alone judges that one.
 //
+// The lines as values. gptp_line() and gptp_offset_line() publish the same
+// two lines as realtime::RawClockToClock values, each with its quality
+// inside, anchored at the last anchor: a seqlock each, read whole by any
+// thread. gptp_line()'s rate is the fitted rate to a realtime::RateOffset's
+// step (2^-41, under half a part per trillion); a rate past what that holds
+// (976 ppm) is held at its edge and the line claims no bound.
+//
 // Thread safety: one writer (the thread that calls update(),
 // update_from_anchor() and refresh_offset()). The four fields of the rated
 // line (offset, rate_offset, prev_app, prev_gptp) are published together
@@ -83,6 +95,7 @@
 #include "statusbar/itc/itc_atomic_triple_buffer.hpp"
 #include "statusbar/itc/itc_seqlock_value.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/realtime/realtime_clock_line.hpp"
 #include "statusbar/sg14/inplace_function.h"
 
 #include <algorithm>
@@ -91,6 +104,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 namespace statusbar::gptp {
 
@@ -129,6 +143,9 @@ struct GptpTimeBridge
 
     using RawTimePoint = realtime::MonotonicRawClock::time_point;
     using GptpTimePoint = realtime::GptpClock0::time_point;
+    /// A line from CLOCK_MONOTONIC_RAW to gPTP master time, as the bridge
+    /// publishes its two.
+    using Line = realtime::RawClockToClock<realtime::GptpClock0, realtime::RateOffset>;
 
     /// Refresh the cached offset and rate. Call this from the event loop
     /// after each servo pass (every sync interval), or at least once
@@ -146,37 +163,8 @@ struct GptpTimeBridge
         // which is corrected on the next update().
         int64_t const app = get_app_time_ns();
         int64_t const gptp = get_gptp_time_ns();
-
-        int64_t new_ppt = rate_offset_ppt_.load(std::memory_order_relaxed);
-        if (have_previous_) {
-            int64_t const gptp_delta = gptp - prev_gptp_ns_.load(std::memory_order_relaxed);
-            int64_t const app_delta = app - prev_app_ns_.load(std::memory_order_relaxed);
-            int64_t const skew_ns = gptp_delta - app_delta;
-            // Detect a clock step on the gPTP side. Real natural drift
-            // is at most a few ms over an update interval (1000 ppm ×
-            // 1 s = 1 ms); a skew of 100+ ms in a single update means
-            // the gPTP clock was stepped (e.g. by the servo's
-            // phase_jump path). Skip the rate computation for this
-            // update so the rate doesn't spike — the previous rate
-            // estimate stays valid because the natural oscillator
-            // drift didn't actually change. Mirrors gptp_servo.cpp's
-            // suppress_for_negative_time_jump pattern.
-            constexpr int64_t step_detection_threshold_ns = 100'000'000;  // 100 ms
-            bool const looks_like_step =
-                (app_delta <= 0) || (skew_ns < -step_detection_threshold_ns) || (skew_ns > step_detection_threshold_ns);
-            if (!looks_like_step) {
-                // skew_ns is small by construction. The ratio
-                // (skew × 1e12 / app_delta) is the rate offset in
-                // ppt. Computed via double rather than int128 to stay
-                // portable; the precision concern that motivated int64
-                // ppt STORAGE doesn't apply here because the result
-                // (a small correction value) is far from 1.0, so all
-                // 15+ significant digits land in the meaningful range.
-                double const ppt_d = (static_cast<double>(skew_ns) * 1e12) / static_cast<double>(app_delta);
-                new_ppt = static_cast<int64_t>(ppt_d);
-            }
-        }
-        publish_anchor(app, gptp, new_ppt);
+        publish_anchor(app, gptp, rate_between_reads(app, gptp));
+        publish_lines();
     }
 
     /// Refresh the cached anchor + rate from one Sync+FollowUp pairing,
@@ -297,7 +285,23 @@ struct GptpTimeBridge
             .prev_app_ns = prev_app_ns_.load(std::memory_order_relaxed),
         });
         offset_ns_.store(gptp - app, std::memory_order_relaxed);
+        offset_line_.store(line_through(app, gptp, realtime::RateOffset{}, offset_quality_.load()));
     }
+
+    /// The rated line (to_gptp_rated / from_gptp_rated) as a value with its
+    /// quality, quality(), inside; published by the writer at each anchor,
+    /// update() and restart_timeline(), and read whole by any thread. It
+    /// passes through the last anchor at the fitted rate, to a RateOffset's
+    /// step. A rate past what a RateOffset holds is held at its edge, and the
+    /// line then claims no bound. refresh_offset() leaves it as it stood.
+    /// Identity, at epoch 0 and with no bound, until the first anchor or
+    /// update().
+    [[nodiscard]] auto gptp_line() const noexcept -> realtime::PublishedLine<Line> const& { return gptp_line_; }
+
+    /// The offset-only line (to_gptp / from_gptp) as a value: through the
+    /// same anchor at rate one, with offset_quality() inside. Published with
+    /// gptp_line(); refresh_offset() also moves it, to the pair it reads.
+    [[nodiscard]] auto gptp_offset_line() const noexcept -> realtime::PublishedLine<Line> const& { return offset_line_; }
 
     /// Convert a CLOCK_MONOTONIC_RAW instant to gPTP master time using
     /// only the cached offset (no rate compensation). Drift between
@@ -525,6 +529,91 @@ struct GptpTimeBridge
         realtime::ClockQuality const rated = known ? rated_quality(anchor_app_ns) : unknown;
         quality_.store(rated);
         offset_quality_.store(known ? offset_only(rated) : unknown);
+        publish_lines();
+    }
+
+    /// The rate of update()'s two reads against the last anchor, in ppt; the
+    /// rate held when there is no anchor yet or the reads show a step.
+    [[nodiscard]] auto rate_between_reads(int64_t const app, int64_t const gptp) const noexcept -> int64_t
+    {
+        int64_t const held = rate_offset_ppt_.load(std::memory_order_relaxed);
+        if (!have_previous_) {
+            return held;
+        }
+        int64_t const app_delta = app - prev_app_ns_.load(std::memory_order_relaxed);
+        int64_t const skew_ns = (gptp - prev_gptp_ns_.load(std::memory_order_relaxed)) - app_delta;
+        // Detect a clock step on the gPTP side. Real natural drift is at most
+        // a few ms over an update interval (1000 ppm x 1 s = 1 ms); a skew of
+        // 100+ ms in a single update means the gPTP clock was stepped (e.g. by
+        // the servo's phase_jump path). The rate is held so that it does not
+        // spike: the oscillator's drift did not change. Mirrors
+        // gptp_servo.cpp's suppress_for_negative_time_jump pattern. Otherwise
+        // skew_ns is small by construction, and the ratio
+        // (skew x 1e12 / app_delta) in double keeps all its significant
+        // digits, far from 1.0.
+        bool const looks_like_step = (app_delta <= 0) || (skew_ns < -STEP_THRESHOLD_NS) || (skew_ns > STEP_THRESHOLD_NS);
+        return looks_like_step ? held
+                               : static_cast<int64_t>((static_cast<double>(skew_ns) * 1e12) / static_cast<double>(app_delta));
+    }
+
+    /// A rate in ppt as a RateOffset, to the nearest step; whether it was
+    /// held at the form's edge, and is then not the rate that was fitted.
+    struct HeldRate
+    {
+        realtime::RateOffset rate{};
+        bool held_at_edge{false};
+    };
+
+    /// A ppt is 10^-12 of rate, 2^-12 x 5^-12; a RateOffset step is 2^-41.
+    static constexpr int64_t FIVE_TO_THE_12 = 244'140'625;
+    /// Past what a RateOffset holds, and short of where ppt x 2^29 overflows.
+    static constexpr int64_t EDGE_PPT = 1'000'000'000;
+
+    [[nodiscard]] static auto rate_offset_of_ppt(int64_t const ppt) noexcept -> HeldRate
+    {
+        // ppt x 2^41 / 10^12 = ppt x 2^29 / 5^12 steps, rounded half away from zero.
+        int64_t const shifted = std::clamp(ppt, -EDGE_PPT, EDGE_PPT) * (int64_t{1} << 29);
+        int64_t const steps = (shifted + ((shifted < 0) ? -(FIVE_TO_THE_12 / 2) : (FIVE_TO_THE_12 / 2))) / FIVE_TO_THE_12;
+        int64_t const held =
+            std::clamp(steps, int64_t{realtime::RateOffset::MIN_SCALED}, int64_t{realtime::RateOffset::MAX_SCALED});
+        std::optional<realtime::RateOffset> const rate = realtime::RateOffset::from_scaled(static_cast<int32_t>(held));
+        return {.rate = rate.value_or(realtime::RateOffset{}), .held_at_edge = (held != steps) || (!rate.has_value())};
+    }
+
+    /// The line through (@p app_ns, @p gptp_ns) at @p rate with @p quality.
+    [[nodiscard]] static auto line_through(
+        int64_t const app_ns,
+        int64_t const gptp_ns,
+        realtime::RateOffset const rate,
+        realtime::ClockQuality const& quality) noexcept -> Line
+    {
+        return {
+            .raw_anchor = realtime::MonotonicRawClock::from_ns(app_ns),
+            .other_anchor = realtime::GptpClock0::from_ns(gptp_ns),
+            .rate = rate,
+            .quality = quality};
+    }
+
+    /// Publish both lines through the last anchor, each with its quality as
+    /// it now stands.
+    void publish_lines() noexcept
+    {
+        int64_t const app = prev_app_ns_.load(std::memory_order_relaxed);
+        int64_t const gptp = prev_gptp_ns_.load(std::memory_order_relaxed);
+        HeldRate const rate = rate_offset_of_ppt(rate_offset_ppt_.load(std::memory_order_relaxed));
+        gptp_line_.store(line_through(app, gptp, rate.rate, rated_line_quality(rate.held_at_edge)));
+        offset_line_.store(line_through(app, gptp, realtime::RateOffset{}, offset_quality_.load()));
+    }
+
+    /// quality() for gptp_line(): as it stands, with no bound when the
+    /// line's rate was @p held at a RateOffset's edge.
+    [[nodiscard]] auto rated_line_quality(bool const held) const noexcept -> realtime::ClockQuality
+    {
+        realtime::ClockQuality quality = quality_.load();
+        if (held) {
+            quality.bound_at_sync = realtime::UNBOUNDED_ACCURACY;
+        }
+        return quality;
     }
 
     /// The configured fixed error, never negative.
@@ -598,6 +687,9 @@ struct GptpTimeBridge
     uint64_t epoch_{0};
     statusbar::itc::SeqlockValue<realtime::ClockQuality> quality_{realtime::ClockQuality{}};
     statusbar::itc::SeqlockValue<realtime::ClockQuality> offset_quality_{realtime::ClockQuality{}};
+    // The two lines as values (writer thread publishes, any thread reads).
+    realtime::PublishedLine<Line> gptp_line_{Line{}};
+    realtime::PublishedLine<Line> offset_line_{Line{}};
 };
 
 }  // namespace statusbar::gptp

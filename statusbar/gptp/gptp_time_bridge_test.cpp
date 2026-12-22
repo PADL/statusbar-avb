@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
+#include <optional>
 
 using namespace statusbar;
 using statusbar::gptp::GptpTimeBridge;
@@ -377,6 +379,196 @@ TEST(gptp_time_bridge_quality, when_syncs_stop_the_offset_only_bound_covers_what
     EXPECT_FALSE(offset_only.within(std::chrono::microseconds{100}, raw_later));
     // While Syncs arrived it was well inside it.
     EXPECT_TRUE(offset_only.within(std::chrono::microseconds{100}, offset_only.synced_at + std::chrono::milliseconds{125}));
+}
+
+//
+// The lines as values: gptp_line() and gptp_offset_line()
+//
+
+namespace {
+
+using statusbar::realtime::GptpClock0;
+using statusbar::realtime::RateOffset;
+using Line = GptpTimeBridge::Line;
+
+/// The master time @p line gives at RAW @p raw_ns; the most an int64_t holds
+/// when it cannot answer.
+auto line_at(Line const& line, int64_t const raw_ns) -> int64_t
+{
+    std::optional<Nanoseconds> const at = line.other_ns(MonotonicRawClock::from_ns(raw_ns));
+    return at ? at->count() : std::numeric_limits<int64_t>::max();
+}
+
+/// The two qualities say the same.
+auto same_quality(realtime::ClockQuality const& a, realtime::ClockQuality const& b) -> bool
+{
+    return (a.synced_at == b.synced_at) && (a.bound_at_sync == b.bound_at_sync) && (a.epoch == b.epoch) &&
+        (a.drift_bound_ppb == b.drift_bound_ppb) && (a.time_source == b.time_source);
+}
+
+/// Clocks the bridge reads through its hooks, for update() and refresh_offset().
+struct HookClocks
+{
+    int64_t app_ns{1'000'000'000};
+    int64_t gptp_ns{5'000'000'000};
+};
+
+void hook(GptpTimeBridge& bridge, HookClocks& clocks)
+{
+    bridge.get_app_time_ns = [&clocks]() { return clocks.app_ns; };
+    bridge.get_gptp_time_ns = [&clocks]() { return clocks.gptp_ns; };
+}
+
+}  // namespace
+
+TEST(gptp_time_bridge_lines, before_anything_both_lines_are_the_identity_and_claim_nothing)
+{
+    GptpTimeBridge const bridge{};
+    for (Line const& line : {bridge.gptp_line().load(), bridge.gptp_offset_line().load()}) {
+        EXPECT_EQ(line_at(line, 123'456'789), 123'456'789);
+        EXPECT_FALSE(line.quality.is_bounded());
+        EXPECT_EQ(line.quality.epoch, uint64_t{0});
+    }
+}
+
+TEST(gptp_time_bridge_lines, each_anchor_publishes_both_lines_through_it_with_their_qualities)
+{
+    GptpTimeBridge bridge{};
+    constexpr double app_ppm = 30.0;
+    int64_t const last_master = run_syncs(bridge, 20 * 8, app_ppm, [](int) { return int64_t{0}; });
+    int64_t const last_app = app_at(last_master, app_ppm);
+
+    Line const rated = bridge.gptp_line().load();
+    Line const offset = bridge.gptp_offset_line().load();
+    for (Line const& line : {rated, offset}) {
+        EXPECT_TRUE(line.raw_anchor == MonotonicRawClock::from_ns(last_app));
+        EXPECT_TRUE(line.other_anchor == GptpClock0::from_ns(last_master));
+    }
+    EXPECT_TRUE(rated.quality.is_bounded());
+    EXPECT_TRUE(same_quality(rated.quality, bridge.quality()));
+    EXPECT_TRUE(same_quality(offset.quality, bridge.offset_quality()));
+    EXPECT_TRUE(offset.rate == RateOffset{});
+}
+
+TEST(gptp_time_bridge_lines, the_rated_line_reads_as_the_rated_conversions_do)
+{
+    GptpTimeBridge bridge{};
+    constexpr double app_ppm = -45.0;
+    int64_t const last_master = run_syncs(bridge, 20 * 8, app_ppm, [](int) { return int64_t{0}; });
+    int64_t const last_app = app_at(last_master, app_ppm);
+    Line const line = bridge.gptp_line().load();
+    realtime::LineClock<GptpClock0> const gptp{bridge.gptp_line()};
+    for (int64_t const from_anchor : {int64_t{-500'000'000}, int64_t{0}, int64_t{62'500'000}, int64_t{500'000'000}}) {
+        int64_t const raw_ns = last_app + from_anchor;
+        EXPECT_TRUE(abs_ns(line_at(line, raw_ns) - to_gptp_rated_ns(bridge, raw_ns)) <= 1);
+        int64_t const master_ns = last_master + from_anchor;
+        int64_t const back = MonotonicRawClock::to_ns(gptp.to_raw(GptpClock0::from_ns(master_ns)).time);
+        EXPECT_TRUE(abs_ns(back - from_gptp_rated_ns(bridge, master_ns)) <= 2);
+    }
+}
+
+TEST(gptp_time_bridge_lines, the_offset_line_is_the_offset_only_conversion)
+{
+    GptpTimeBridge bridge{};
+    int64_t const last_master = run_syncs(bridge, 20 * 8, 30.0, [](int) { return int64_t{0}; });
+    Line const line = bridge.gptp_offset_line().load();
+    for (int64_t const raw_ns : {int64_t{0}, app_at(last_master, 30.0), app_at(last_master, 30.0) + 5'000'000'000}) {
+        EXPECT_EQ(line_at(line, raw_ns), to_gptp_ns(bridge, raw_ns));
+    }
+}
+
+TEST(gptp_time_bridge_lines, the_rate_is_the_fitted_rate_to_a_step)
+{
+    // update() twice, a second apart with 30 us more master time: exactly
+    // 30 ppm, 30'000'000 ppt, which is 30e6 x 2^41 / 10^12 = 65'970'697.67
+    // steps of a RateOffset.
+    GptpTimeBridge bridge{};
+    HookClocks clocks{};
+    hook(bridge, clocks);
+    bridge.update();
+    clocks.app_ns += 1'000'000'000;
+    clocks.gptp_ns += 1'000'030'000;
+    bridge.update();
+    EXPECT_EQ(bridge.rate_offset_ppt(), 30'000'000);
+    EXPECT_EQ(bridge.gptp_line().load().rate.scaled(), 65'970'698);
+    EXPECT_EQ(line_at(bridge.gptp_line().load(), clocks.app_ns), clocks.gptp_ns);
+
+    // And below one: -12'345'678 ppt over 1000 s is -27'148'432.6 steps.
+    clocks.app_ns += 1'000'000'000'000;
+    clocks.gptp_ns += 1'000'000'000'000 - 12'345'678;
+    bridge.update();
+    EXPECT_EQ(bridge.rate_offset_ppt(), -12'345'678);
+    EXPECT_EQ(bridge.gptp_line().load().rate.scaled(), -27'148'433);
+}
+
+TEST(gptp_time_bridge_lines, a_rate_past_what_the_line_holds_is_held_at_its_edge_and_claims_nothing)
+{
+    // A crystal 1200 ppm slow of master: the rate is fitted and quality()
+    // vouches for it, but a RateOffset holds 976 ppm.
+    GptpTimeBridge bridge{};
+    (void)run_syncs(bridge, 20 * 8, -1200.0, [](int) { return int64_t{0}; });
+    EXPECT_TRUE(bridge.rate_offset_ppt() > 1'100'000'000);
+    EXPECT_TRUE(bridge.quality().is_bounded());
+    Line const line = bridge.gptp_line().load();
+    EXPECT_EQ(line.rate.scaled(), RateOffset::MAX_SCALED);
+    EXPECT_FALSE(line.quality.is_bounded());
+    EXPECT_EQ(line.quality.epoch, bridge.quality().epoch);
+    EXPECT_TRUE(bridge.gptp_offset_line().load().quality.is_bounded());  // the offset line's rate is one
+}
+
+TEST(gptp_time_bridge_lines, a_new_timeline_is_published_at_once_and_claims_nothing)
+{
+    GptpTimeBridge bridge{};
+    (void)run_syncs(bridge, 20 * 8, 30.0, [](int) { return int64_t{0}; });
+    uint64_t const before = bridge.gptp_line().load().quality.epoch;
+    bridge.restart_timeline();
+    for (Line const& line : {bridge.gptp_line().load(), bridge.gptp_offset_line().load()}) {
+        EXPECT_EQ(line.quality.epoch, before + 1);
+        EXPECT_FALSE(line.quality.is_bounded());
+    }
+}
+
+TEST(gptp_time_bridge_lines, update_publishes_both_lines_through_the_reads_it_made)
+{
+    GptpTimeBridge bridge{};
+    HookClocks clocks{};
+    hook(bridge, clocks);
+    bridge.update();
+    for (Line const& line : {bridge.gptp_line().load(), bridge.gptp_offset_line().load()}) {
+        EXPECT_TRUE(line.raw_anchor == MonotonicRawClock::from_ns(clocks.app_ns));
+        EXPECT_TRUE(line.other_anchor == GptpClock0::from_ns(clocks.gptp_ns));
+    }
+}
+
+TEST(gptp_time_bridge_lines, refresh_offset_moves_the_offset_line_and_leaves_the_rated_one)
+{
+    GptpTimeBridge bridge{};
+    int64_t const last_master = run_syncs(bridge, 20 * 8, 30.0, [](int) { return int64_t{0}; });
+    Line const rated_before = bridge.gptp_line().load();
+    HookClocks clocks{.app_ns = app_at(last_master, 30.0) + 700'000'000, .gptp_ns = last_master + 700'000'000};
+    hook(bridge, clocks);
+    bridge.refresh_offset();
+    Line const offset = bridge.gptp_offset_line().load();
+    EXPECT_TRUE(offset.raw_anchor == MonotonicRawClock::from_ns(clocks.app_ns));
+    EXPECT_TRUE(offset.other_anchor == GptpClock0::from_ns(clocks.gptp_ns));
+    EXPECT_EQ(line_at(offset, clocks.app_ns + 1'000), to_gptp_ns(bridge, clocks.app_ns + 1'000));
+    Line const rated = bridge.gptp_line().load();
+    EXPECT_TRUE(rated.raw_anchor == rated_before.raw_anchor);
+    EXPECT_TRUE(rated.other_anchor == rated_before.other_anchor);
+    EXPECT_TRUE(rated.rate == rated_before.rate);
+}
+
+TEST(gptp_time_bridge_lines, a_line_clock_reads_master_time_with_its_bound)
+{
+    GptpTimeBridge bridge{};
+    constexpr double app_ppm = 30.0;
+    int64_t const last_master = run_syncs(bridge, 20 * 8, app_ppm, [](int) { return int64_t{0}; });
+    realtime::LineClock<GptpClock0> const gptp{bridge.gptp_line()};
+    auto const raw = MonotonicRawClock::from_ns(app_at(last_master + SYNC_INTERVAL_NS, app_ppm));
+    auto const now = gptp.from_raw(raw);
+    EXPECT_TRUE(abs_ns(GptpClock0::to_ns(now.time) - (last_master + SYNC_INTERVAL_NS)) <= 10);
+    EXPECT_TRUE(now.accuracy == bridge.quality().uncertainty(raw));
+    EXPECT_EQ(now.epoch, bridge.quality().epoch);
 }
 
 TEST_MAIN(statusbar_gptp, gptp_time_bridge_test)
