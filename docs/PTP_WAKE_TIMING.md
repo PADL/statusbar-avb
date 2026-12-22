@@ -418,3 +418,15 @@ their clocks: hold typed time through the adapter, which also reports the
 bridge's health and the worst-case accuracy of each conversion. The typed
 `to_monotonic()` / `from_monotonic()` pair goes through the RAW↔MONOTONIC
 line as well and exists for sleeping.
+
+### Step reports
+
+With `BridgeSamplingParams::step_report_ns` set, the sampler reports each step of the PHC against `CLOCK_MONOTONIC_RAW`
+(ptp4l stepping it onto a new grandmaster's time) for a consumer that moves what it fitted against the PHC. A jump of at
+least `step_report_ns` from the last sample, at the fitted rate then, is confirmed by the next sample. Reads with a
+bracket over a quarter of the threshold are never used, and a sample four or more intervals after the last becomes the
+new base. Each step is queued (16) with its size and the PHC's time at the first stepped sample. `step_fd()` (an eventfd)
+becomes readable, `for_each_step()` reads the steps, and the bridge begins a new epoch so the published line moves by the
+step. Two steps within one sampling interval are seen as one (their sum, or none when they cancel), and a step within a
+gap of four or more intervals is not reported (the fit's own step threshold still resets it).
+
