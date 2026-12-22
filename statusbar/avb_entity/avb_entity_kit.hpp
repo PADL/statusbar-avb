@@ -190,13 +190,9 @@ class AvbEntityKit
     /// it: told before each Link Up of that interface it tells (tell_link_speed_of). It scales the
     /// AccumulatedLatency that interface's stream outputs declare (talker_accumulated_latency_ns). An interface
     /// told none takes the slowest link a stream runs on, 100 Mbit/s, so that it never declares too little. An
-    /// interface the kit does not run is told nothing. Reactor thread only.
-    void tell_link_speed(uint16_t const avb_interface, uint32_t const mbps) noexcept
-    {
-        if (avb_interface < link_mbps_told_.size()) {
-            link_mbps_told_[avb_interface] = mbps;
-        }
-    }
+    /// interface the kit does not run is told nothing. Each tell is logged, with the latency the interface's stream
+    /// outputs then declare. Reactor thread only.
+    void tell_link_speed(uint16_t avb_interface, uint32_t mbps) noexcept;
     /// As above, of AVB interface 0.
     void tell_link_speed(uint32_t const mbps) noexcept { tell_link_speed(0, mbps); }
     /// The gate's clock at reactor-clock @p now_ns: the pair last told, carried

@@ -3311,6 +3311,19 @@ auto AvbEntityKit::talker_max_frame_size(StreamSpec const& spec) const noexcept 
     return milan_profile() ? milan_srp_max_frame_size(spec.format) : srp_max_frame_size(spec.format);
 }
 
+void AvbEntityKit::tell_link_speed(uint16_t const avb_interface, uint32_t const mbps) noexcept
+{
+    if (avb_interface >= link_mbps_told_.size()) {
+        return;
+    }
+    link_mbps_told_[avb_interface] = mbps;
+    host_.ctl_log().status(
+        "link: AVB interface {} told {} Mbit/s; its stream outputs declare an accumulated latency of {} ns",
+        avb_interface,
+        mbps,
+        talker_accumulated_latency_ns(avb_interface));
+}
+
 auto AvbEntityKit::talker_accumulated_latency_ns(uint16_t const avb_interface) const noexcept -> uint32_t
 {
     // IEEE 802.1Q-2022 35.2.2.8.6: the stream outputs on one AVB interface are of the one class, on the one

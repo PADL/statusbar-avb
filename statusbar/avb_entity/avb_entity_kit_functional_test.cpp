@@ -6479,6 +6479,23 @@ TEST(avb_entity_kit_talker_latency, a_stream_output_declares_its_ports_latency_f
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
 }
 
+TEST(avb_entity_kit_talker_latency, each_link_speed_told_is_logged_with_the_latency_then_declared)
+{
+    KitUnderTest kit{make_config(2, "milan13")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    (void)ctl_lines_of(kit);  // what the start said
+    kit->tell_link_speed(1000);
+    kit->tell_link_speed(1000);                              // the same speed again is a tell again
+    kit->tell_link_speed(nanoavb::MAX_AVB_INTERFACES, 100);  // an interface no kit runs is told nothing
+    std::string const told = std::format(
+        "link: AVB interface 0 told 1000 Mbit/s; its stream outputs declare an accumulated latency of {} ns",
+        kit->talker_accumulated_latency_ns());
+    auto const lines = ctl_lines_of(kit);
+    EXPECT_EQ(std::ranges::count_if(lines, [&told](std::string const& line) { return line.find(told) != std::string::npos; }), 2);
+    EXPECT_FALSE(any_line_has(lines, "told 100 Mbit/s"));
+    EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{2}}));
+}
+
 TEST(avb_entity_kit_talker_latency, the_configured_internal_share_is_part_of_what_is_declared)
 {
     auto config = make_config(2, "milan13");
