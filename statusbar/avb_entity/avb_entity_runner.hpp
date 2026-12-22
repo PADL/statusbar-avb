@@ -694,8 +694,8 @@ void entity_end_cycle(Entity& entity)
 template <typename Entity>
 auto tell_link_quality(Entity& entity, ptpclient::PtpTimeBridge const& bridge) -> void
 {
-    if constexpr (requires { entity.on_link_quality(bridge.quality()); }) {
-        entity.on_link_quality(bridge.quality());
+    if constexpr (requires { entity.on_link_quality(realtime::ClockQuality{}); }) {
+        entity.on_link_quality(bridge.phc_line().load().quality);
     }
 }
 
@@ -827,12 +827,15 @@ class EntityMainLoop
         gate_interface_1(now, measured);
     }
 
-    /// One reading of interface 1's offset, on @p clock's line and the media clock's.
+    /// One reading of interface 1's offset, on @p clock's PHC line and the media clock's.
     template <typename Clock>
     void measure_interface_1_offset(Clock const& clock)
     {
-        int64_t const raw_ns = realtime::MonotonicRawClock::to_ns(realtime::MonotonicRawClockAdapter::now());
-        int64_t const offset_ns = interface_1_offset.tell(ctx.bridge->from_raw_ns(raw_ns), clock.from_raw_ns(raw_ns));
+        realtime::MonotonicRawClock::time_point const raw = realtime::read_monotonic_raw();
+        realtime::GptpClock0::time_point const media = ctx.bridge->phc_line().load().to_other(raw).time;
+        realtime::GptpClock0::time_point const interface_1 = clock.phc_line().load().to_other(raw).time;
+        int64_t const offset_ns =
+            interface_1_offset.tell(realtime::GptpClock0::to_ns(media), realtime::GptpClock0::to_ns(interface_1));
         entity_set_interface_time_offset(entity, 1, offset_ns);
         note_interface_1_offset(offset_ns);
     }
