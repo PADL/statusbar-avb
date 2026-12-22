@@ -859,8 +859,11 @@ void PtpTimeBridge::follow_phc_sample(SamplerState& state, Reading const& readin
         return;
     }
     int64_t const bracket_ns = std::abs(reading.raw_after_phc - reading.raw_before_phc);
+    uint64_t const epoch = load_epoch();
     watch_step(state.steps, (reading.raw_before_phc + reading.raw_after_phc) / 2, *reading.phc, bracket_ns);
-    if (state.phc_window.size() >= min_samples_for_fit()) {
+    // A pass that began an epoch fits nothing: its window holds samples from both sides of the step until the next
+    // pass clears it.
+    if ((load_epoch() == epoch) && (state.phc_window.size() >= min_samples_for_fit())) {
         update_mapping(state);
     }
 }
@@ -893,8 +896,7 @@ auto PtpTimeBridge::step_comparable(SamplerState::StepWatch const& watch, int64_
 void PtpTimeBridge::report_step(PhcStep const& step) noexcept
 {
     reset_epoch();  // the line refitted on the stepped samples: the published time moves by the step, not slews
-    // The line goes out in the new epoch with no bound before the wake: a consumer woken by the step reads that,
-    // whether or not this pass fits again.
+    // The line goes out in the new epoch with no bound before the wake: a consumer woken by the step reads that.
     withdraw_phc_line(load_epoch());
     if (!steps_.try_publish(step)) {
         dropped_steps_.fetch_add(1, std::memory_order_relaxed);

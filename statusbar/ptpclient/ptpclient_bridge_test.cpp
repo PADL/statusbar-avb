@@ -1031,6 +1031,35 @@ TEST(ptp_bridge_steps, a_step_reported_is_on_the_line_when_it_is_read)
     EXPECT_EQ(seen, size_t{2});
 }
 
+// The pass that confirms a step fits nothing, so the line has no bound and the bridge no health when the step is read.
+// Steps of 50 us and 150 us are under the fit's 200 us residual threshold: a fit across them would pass for a good one.
+TEST(ptp_bridge_steps, the_pass_that_reports_a_step_fits_nothing)
+{
+    for (int64_t const step : {int64_t{50'000}, int64_t{150'000}, int64_t{1'000'000'000}}) {
+        PtpTimeBridge bridge;
+        auto state = bridge.begin_told_sampling(told_params().with_step_report_ns(REPORT_NS));
+        ToldPhc phc;
+        phc.ppm = 20;
+        feed(bridge, state, phc, 64);
+        uint64_t const before = bridge.phc_line().load().quality.epoch;
+        EXPECT_TRUE(bridge.phc_line().load().quality.is_bounded());
+        phc.phc_ns += step;
+        size_t reports = 0;
+        for (int i = 0; i < 8; ++i) {
+            (void)bridge.observe(state, phc.next());
+            bridge.for_each_step([&](PtpTimeBridge::PhcStep const& /*step*/) {
+                auto const line = bridge.phc_line().load();
+                EXPECT_TRUE(line.quality.epoch > before);
+                EXPECT_EQ(line.quality.epoch, bridge.epoch());
+                EXPECT_FALSE(line.quality.is_bounded());
+                EXPECT_FALSE(bridge.is_healthy());
+                ++reports;
+            });
+        }
+        EXPECT_EQ(reports, size_t{1});
+    }
+}
+
 // Step reports are off by default: nothing is queued and there is no step_fd()
 TEST(ptp_bridge_steps, step_reports_are_off_by_default)
 {
