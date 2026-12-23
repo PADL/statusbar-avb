@@ -111,6 +111,21 @@ struct TalkerStreamSlot
     /// TalkerStreams::copy_numbering so a redundant pair's legs decide mr alike; none: read as it is made.
     /// Media thread.
     std::optional<std::pair<uint32_t, uint64_t>> restarts_pinned{};
+    /// Withholds refused by the guard while the stream was re-shaped (TalkerStreams::withhold_audio_raw), numbered
+    /// before its next AVTPDU. Media thread.
+    uint32_t withholds_owed{0};
+    /// Their frames, which the sample count (an AM824 stream's DBC) moves by when they are numbered. Media thread.
+    uint32_t owed_frames{0};
+};
+
+/// What TalkerStreams::withhold_audio_raw() did: withheld now; owed (the guard held while the stream is re-shaped:
+/// numbered before its next AVTPDU); or refused, changing nothing (a CRF slot, no frames, stopped, no port for its
+/// interface, or a count of frames its serializer does not build).
+enum class WithholdOutcome : uint8_t
+{
+    withheld,
+    owed,
+    refused,
 };
 
 /// What one STREAM_OUTPUT has sent, for GET_COUNTERS: its AVTPDUs, those with
@@ -685,14 +700,15 @@ struct TalkerStreams
     };
     /// transmit_aaf_raw() or transmit_am824_raw(), whichever the stream's format is, read under the guard that
     /// reformat_stream() holds, so a SET_STREAM_FORMAT between AAF and AM824 meets no AVTPDU half sent as the
-    /// other kind. Media-timer thread; true if sent. Nothing is sent for a CRF slot, otherwise as those.
+    /// other kind; the withholds owed (withhold_audio_raw) are numbered first. Media-timer thread; true if sent.
+    /// Nothing is sent for a CRF slot, otherwise as those.
     [[nodiscard]] auto transmit_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const& pdu, StreamRawRenderFn const& render) -> bool;
     /// One raw audio AVTPDU withheld, for a sender that lacks its samples: numbered as transmit_audio_raw() would
-    /// number it (the serializer's advance_packet()), its sequence_num and sample count (an AM824 stream's DBC) spent so
-    /// the stream's next AVTPDU shows the gap, but nothing sent or counted and mr left as it is. Media-timer thread;
-    /// false, changing nothing, wherever transmit_audio_raw() refuses before rendering: a CRF slot, re-shaping (the
-    /// guard held), stopped, no port for its interface, or a count of frames its serializer does not build.
-    [[nodiscard]] auto withhold_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const& pdu) noexcept -> bool;
+    /// number it (the serializer's advance_packet()), so the stream's next AVTPDU shows the gap, but nothing sent or
+    /// counted and mr left as it is. Media-timer thread, the slot's only writer of its owed withholds. Owed while
+    /// re-shaping (the guard held): numbered first by the next transmit_audio_raw(), withhold_audio_raw() or
+    /// copy_numbering() from the slot. Refused, changing nothing, as WithholdOutcome says.
+    [[nodiscard]] auto withhold_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const& pdu) noexcept -> WithholdOutcome;
     /// Send one IEC 61883-6 AM824 packet of @p frames data blocks, the first at sample index @p first_index
     /// presented at @p pts_ns, its payload filled by @p render (see serialize_am824_raw), due at
     /// @p launch_time_ns. Media-timer thread; true if sent. As transmit_aaf_raw otherwise.

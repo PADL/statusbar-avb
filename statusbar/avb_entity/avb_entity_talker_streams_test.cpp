@@ -2503,7 +2503,9 @@ TEST(talker_port, a_withheld_raw_pdu_spends_its_numbering_and_sends_nothing)
     EXPECT_TRUE(two.talker.transmit_audio_raw(*aaf, {.first_index = 0, .pts_ns = 125'000, .frames = 12}, render));
     two.drop_sent();
     EXPECT_TRUE(two.talker.toggle_media_clock_restart(0).has_value());
-    EXPECT_TRUE(two.talker.withhold_audio_raw(*aaf, {.first_index = 12, .pts_ns = 250'000, .frames = 12}));
+    EXPECT_TRUE(
+        two.talker.withhold_audio_raw(*aaf, {.first_index = 12, .pts_ns = 250'000, .frames = 12}) ==
+        avb_entity::WithholdOutcome::withheld);
     EXPECT_FALSE(two.wire.pop_tx().has_value());
     EXPECT_TRUE(two.talker.transmit_audio_raw(*aaf, {.first_index = 24, .pts_ns = 375'000, .frames = 12}, render));
     auto const after = two.next_pdu();
@@ -2513,7 +2515,9 @@ TEST(talker_port, a_withheld_raw_pdu_spends_its_numbering_and_sends_nothing)
     EXPECT_EQ(aaf->tx_packets, uint64_t{2});
 
     EXPECT_TRUE(two.talker.transmit_audio_raw(*am824, {.first_index = 0, .pts_ns = 125'000, .frames = 6}, render));
-    EXPECT_TRUE(two.talker.withhold_audio_raw(*am824, {.first_index = 6, .pts_ns = 250'000, .frames = 6}));
+    EXPECT_TRUE(
+        two.talker.withhold_audio_raw(*am824, {.first_index = 6, .pts_ns = 250'000, .frames = 6}) ==
+        avb_entity::WithholdOutcome::withheld);
     EXPECT_EQ(am824->am824->running_dbc, uint32_t{12});
     two.drop_sent();
     EXPECT_TRUE(two.talker.transmit_audio_raw(*am824, {.first_index = 12, .pts_ns = 375'000, .frames = 6}, render));
@@ -2522,18 +2526,82 @@ TEST(talker_port, a_withheld_raw_pdu_spends_its_numbering_and_sends_nothing)
     EXPECT_EQ(dbc_in_pdu(am824_after), uint8_t{12});
 
     two.talker.set_stream_stopped(0, true);
-    EXPECT_FALSE(two.talker.withhold_audio_raw(*aaf, {.first_index = 36, .pts_ns = 500'000, .frames = 12}));
-    EXPECT_FALSE(two.talker.withhold_audio_raw(*am824, {.first_index = 18, .pts_ns = 500'000, .frames = 0}));
+    EXPECT_TRUE(
+        two.talker.withhold_audio_raw(*aaf, {.first_index = 36, .pts_ns = 500'000, .frames = 12}) ==
+        avb_entity::WithholdOutcome::refused);
+    EXPECT_TRUE(
+        two.talker.withhold_audio_raw(*am824, {.first_index = 18, .pts_ns = 500'000, .frames = 0}) ==
+        avb_entity::WithholdOutcome::refused);
     constexpr uint16_t AM824_TOO_MANY = avtp::Am824Pdu::MAX_SAMPLES_PER_PACKET + 1;
-    EXPECT_FALSE(two.talker.withhold_audio_raw(*am824, {.first_index = 18, .pts_ns = 500'000, .frames = AM824_TOO_MANY}));
+    EXPECT_TRUE(
+        two.talker.withhold_audio_raw(*am824, {.first_index = 18, .pts_ns = 500'000, .frames = AM824_TOO_MANY}) ==
+        avb_entity::WithholdOutcome::refused);
     two.talker.set_stream_stopped(0, false);
-    EXPECT_FALSE(two.talker.withhold_audio_raw(*aaf, {.first_index = 36, .pts_ns = 500'000, .frames = 1'000}));  // oversize
+    EXPECT_TRUE(
+        two.talker.withhold_audio_raw(*aaf, {.first_index = 36, .pts_ns = 500'000, .frames = 1'000}) ==
+        avb_entity::WithholdOutcome::refused);  // oversize
     EXPECT_EQ(aaf->aaf->sequence_num, uint8_t{3});
     EXPECT_EQ(am824->am824->sequence_num, uint8_t{3});
     TwoStreams crf{{CRF_48K, CRF_48K}};
     auto const crf_slots = crf.slots();
-    EXPECT_TRUE(crf_slots && !crf.talker.withhold_audio_raw(*crf_slots->first, {.first_index = 0, .frames = 6}));
+    EXPECT_TRUE(crf_slots.has_value());
+    if (crf_slots) {
+        auto const crf_outcome = crf.talker.withhold_audio_raw(*crf_slots->first, {.first_index = 0, .frames = 6});
+        EXPECT_TRUE(crf_outcome == avb_entity::WithholdOutcome::refused);
+    }
     EXPECT_TRUE(crf_slots && crf_slots->first->crf->sequence_num == 0);
+}
+
+// A withhold met while the stream's guard is held (a reshape under way, here a render of the stream itself, which holds
+// it) is owed, not dropped: the stream's next numbered AVTPDU spends every one owed first, so the next AVTPDU sent
+// carries the sequence_num and sample count as if each had been withheld in its place, whatever its size. A stopped
+// stream owes nothing, guard or not.
+TEST(talker_port, a_withhold_the_guard_refuses_is_owed_and_spent_first)
+{
+    TwoStreams two{{AAF_INT32_8CH_96K, AM824_8CH_48K}, false};
+    auto const slots = two.slots();
+    if (!slots) {
+        return;
+    }
+    auto* const aaf = slots->first;
+    if (!aaf->aaf) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    auto const& context = *aaf->aaf;
+    using avb_entity::WithholdOutcome;
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    auto owed = WithholdOutcome::refused;
+    avb_entity::StreamRawRenderFn const guarded = [&two, aaf, &owed](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) {
+        owed = two.talker.withhold_audio_raw(*aaf, {.first_index = 12, .pts_ns = 250'000, .frames = 12});
+        return false;  // nothing sent while the guard is held
+    };
+    auto stopped = WithholdOutcome::withheld;
+    avb_entity::StreamRawRenderFn const guarded_short =
+        [&two, aaf, &owed, &stopped](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) {
+            owed = two.talker.withhold_audio_raw(*aaf, {.first_index = 24, .pts_ns = 375'000, .frames = 7});
+            two.talker.set_stream_stopped(0, true);
+            stopped = two.talker.withhold_audio_raw(*aaf, {.first_index = 31, .pts_ns = 400'000, .frames = 12});
+            two.talker.set_stream_stopped(0, false);
+            return false;
+        };
+    EXPECT_TRUE(two.talker.transmit_audio_raw(*aaf, {.first_index = 0, .pts_ns = 125'000, .frames = 12}, render));
+    two.drop_sent();
+    EXPECT_FALSE(two.talker.transmit_audio_raw(*aaf, {.first_index = 12, .pts_ns = 250'000, .frames = 12}, guarded));
+    EXPECT_TRUE(owed == WithholdOutcome::owed);
+    EXPECT_EQ(context.sequence_num, uint8_t{1});  // owed, not yet numbered
+    // The next transmit spends the first before its render, which owes a shorter one; stopped, it owes nothing.
+    EXPECT_FALSE(two.talker.transmit_audio_raw(*aaf, {.first_index = 24, .pts_ns = 375'000, .frames = 7}, guarded_short));
+    EXPECT_TRUE(owed == WithholdOutcome::owed);
+    EXPECT_TRUE(stopped == WithholdOutcome::refused);
+    EXPECT_EQ(aaf->withholds_owed, uint32_t{1});
+    EXPECT_EQ(context.running_sample_count, uint32_t{24});
+    EXPECT_FALSE(two.wire.pop_tx().has_value());
+    EXPECT_TRUE(two.talker.transmit_audio_raw(*aaf, {.first_index = 31, .pts_ns = 500'000, .frames = 12}, render));
+    auto const after = two.next_pdu();
+    EXPECT_EQ(sequence_in_pdu(after), uint8_t{3});
+    EXPECT_EQ(context.running_sample_count, uint32_t{43});  // 12 sent, 12 and 7 owed, 12 sent
+    EXPECT_EQ(aaf->tx_packets, uint64_t{2});
 }
 
 // An AVTPDU whose render refuses (a sender withholding it) moves neither its numbering nor mr: a restart owed toggles mr
