@@ -34,6 +34,13 @@ namespace statusbar::avb_entity {
 /// points. What tells and reads a wake names this, and no gPTP domain.
 using MediaGptpClock = ptpclient::MediaClockGenerator::TimePoint::clock;
 
+/// One thread tells (the media thread); any thread reads, at any time. The wake is one count in a
+/// std::atomic<int64_t>, so a reader gets a whole value that was told, and this class takes no lock
+/// of its own. What a load costs is the platform's: one instruction where the processor has 64-bit
+/// atomics, and so never a wait; where it has none (ARMv7-M, built with STATUSBAR_ATOMIC64=lock),
+/// itc's short critical section around the two words (on Zephyr a kernel spinlock, which masks
+/// interrupts), held for a few instructions by whoever is in it.
+///
 /// @tparam Clock the clock the wakes are on (a realtime::Clock)
 template <typename Clock>
 class WakeTime
@@ -58,7 +65,7 @@ class WakeTime
     /// The media thread, first thing in each wake.
     void tell(time_point const wake) noexcept { told_ns_.store(Clock::to_ns(wake), std::memory_order_relaxed); }
 
-    /// The latest wake in nanoseconds, zero for none. Any thread.
+    /// The latest wake in nanoseconds, zero for none. Any thread, at any time: one or two atomic loads.
     [[nodiscard]] auto ns() const noexcept -> int64_t
     {
         int64_t const told = told_ns_.load(std::memory_order_relaxed);
@@ -68,7 +75,7 @@ class WakeTime
     /// ns(), spelled as the count this stands in for is read. The order is not used.
     [[nodiscard]] auto load(std::memory_order /*order*/) const noexcept -> int64_t { return ns(); }
 
-    /// The latest wake; nothing before the first. Any thread.
+    /// The latest wake; nothing before the first. Any thread, at any time: one or two atomic loads.
     [[nodiscard]] auto last() const noexcept -> std::optional<time_point>
     {
         int64_t const latest = ns();

@@ -448,7 +448,10 @@ struct ListenerStreams
     /// The gPTP time the reactor path stamps RX frames with: the media-timer wake
     /// (last_gptp_ns_). The RT-timer path passes its own, fresher wake time instead.
     [[nodiscard]] auto current_gptp_ns() const noexcept -> int64_t { return last_gptp_ns_.load(std::memory_order_relaxed); }
-    /// current_gptp_ns() as the time point it is: the media thread's latest wake, nothing before the first.
+    /// current_gptp_ns() as the time point it is: the media thread's latest wake, nothing before the
+    /// first. Safe from any thread at any time, while the media thread tells: it is one or two loads
+    /// of a 64-bit atomic and takes no lock of its own (WakeTime says what a load costs). What it
+    /// gives is a wake that was told, whole.
     [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point> { return last_gptp_ns_.last(); }
 
     /// Decode one received AVTP stream frame: match it to the slot whose

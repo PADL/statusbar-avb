@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <thread>
 
 using statusbar::avb_entity::MediaGptpClock;
 using statusbar::avb_entity::WakeTime;
@@ -81,6 +82,41 @@ TEST(wake_time, nothing_is_stored_into_the_count_of_one_that_is_only_told)
 }
 
 // The clock is a parameter: the wakes of a second gPTP domain are time points of that domain's clock.
+// Another thread reads while one thread tells: every wake read is one that was told, whole, and
+// none is older than the one read before it.
+TEST(wake_time, a_thread_reads_whole_wakes_in_order_while_another_tells)
+{
+    constexpr int64_t FIRST = 0x0123'4567'0000'0000;
+    constexpr int64_t STEP = 0x0000'0001'0000'0001;  // moves both halves, so half of one wake and half of the next shows
+    constexpr int64_t WAKES = 200'000;
+    WakeTime<MediaGptpClock> wake{WakeTime<MediaGptpClock>::never_stored()};
+    std::atomic<bool> done{false};
+    int64_t torn = 0;
+    int64_t backwards = 0;
+    int64_t read = 0;
+    std::thread reader{[&] {
+        int64_t before = 0;
+        while (!done.load(std::memory_order_acquire) || (read == 0)) {
+            int64_t const now = wake.ns();
+            if (now != 0) {
+                torn += (((now - FIRST) % STEP) != 0) || (now < FIRST) || (now > FIRST + (WAKES * STEP)) ? 1 : 0;
+                backwards += (now < before) ? 1 : 0;
+                before = now;
+                ++read;
+            }
+        }
+    }};
+    for (int64_t k = 0; k <= WAKES; ++k) {
+        wake.tell(MediaGptpClock::from_ns(FIRST + (k * STEP)));
+    }
+    done.store(true, std::memory_order_release);
+    reader.join();
+    EXPECT_EQ(torn, 0);
+    EXPECT_EQ(backwards, 0);
+    EXPECT_TRUE(read > 0);
+    EXPECT_TRUE(wake.last() == MediaGptpClock::from_ns(FIRST + (WAKES * STEP)));
+}
+
 TEST(wake_time, it_is_on_whichever_clock_it_is_made_for)
 {
     using Second = statusbar::realtime::GptpClock<1>;

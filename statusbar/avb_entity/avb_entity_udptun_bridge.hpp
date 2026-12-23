@@ -57,7 +57,9 @@ class EntityUdptunBridge : public StreamRxAudioSink
     /// clock runs on, what the audio the tunnel takes in is timed against until the next wake. A
     /// bridge made with the constructor that takes a count reads that count until this is first called.
     void tell_gptp_wake(MediaGptpClock::time_point const wake) noexcept { ingest_.tell_gptp_wake(wake); }
-    /// The wake last told (tell_gptp_wake()); nothing before the first. Any thread.
+    /// The wake last told (tell_gptp_wake()); nothing before the first. Safe from any thread at any
+    /// time, while the media thread tells: it is one or two loads of a 64-bit atomic and takes no
+    /// lock of its own (WakeTime says what a load costs). What it gives is a wake that was told, whole.
     [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point>
     {
         return ingest_.last_gptp_wake();

@@ -61,7 +61,9 @@ class UdptunIngestPath
 
     /// The media thread, first thing in each wake: the wake's gPTP time, what ingested audio is timed against.
     void tell_gptp_wake(MediaGptpClock::time_point const wake) noexcept { last_gptp_ns_.tell(wake); }
-    /// The wake last told (tell_gptp_wake()); nothing before the first. Any thread.
+    /// The wake last told (tell_gptp_wake()); nothing before the first. Safe from any thread at any
+    /// time, while the media thread tells: it is one or two loads of a 64-bit atomic and takes no
+    /// lock of its own (WakeTime says what a load costs). What it gives is a wake that was told, whole.
     [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point> { return last_gptp_ns_.last(); }
 
     UdptunIngestPath(UdptunIngestPath const&) = delete;
