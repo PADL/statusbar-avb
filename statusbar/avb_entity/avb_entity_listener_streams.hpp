@@ -58,6 +58,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace statusbar::avb_entity {
 
@@ -171,6 +172,9 @@ struct ListenerStreamSlot
     /// Per-stream media clock timestamps (set_media_timestamps): each valid AM824 timestamp with
     /// the sample it is of, for recovering the talker's media clock. AM824 slots only.
     StreamMediaTimestampFn on_media_timestamp{};
+    /// The typed consumer of either kind of input's timestamps (set_clock_timestamps), in place of
+    /// on_crf and on_media_timestamp: an input has one consumer. CRF and AM824 slots only.
+    StreamClockFn on_clock{};
     /// How often this input was given a stream or lost the one it had (publish_rx_stream): the
     /// reactor adds, the RX thread reads. A CONNECT repeated for the stream the input is on gives
     /// it nothing new and is not counted.
@@ -330,6 +334,14 @@ struct ListenerStreams
     /// more (AvbEntityKit::stream_recovery()). False, and nothing registered, for an open input
     /// at @p stream_index that is not AM824, or with no room left to keep it. RX-thread callback.
     [[nodiscard]] auto set_media_timestamps(uint16_t stream_index, StreamMediaTimestampFn fn) -> bool;
+
+    /// Register the consumer of STREAM_INPUT @p stream_index's media clock timestamps, typed, for a CRF
+    /// or an AM824 input alike: what set_crf() and set_media_timestamps() do for one of the two. An input
+    /// has one such consumer, the last registered by any of the three. Callable before the input exists,
+    /// as set_crf(): kept for @p stream_index until open_stream() opens a CRF or AM824 input there, and
+    /// kept by close_rx() for the next. Errors, with nothing registered: not_supported for an open input
+    /// of any other kind, no_buffer_space with no room left to keep it. RX-thread callback.
+    [[nodiscard]] auto set_clock_timestamps(uint16_t stream_index, StreamClockFn fn) -> Status;
 
     /// How often the media clock that CRF input @p stream_index carries restarted or was disrupted:
     /// the toggles of mr in its AVTPDUs, its interruptions, and the times it was given a stream or
@@ -560,7 +572,7 @@ struct ListenerStreams
     /// moved by @p offset_ns onto interface 0's timeline, under the pair's source.
     struct PairCrfDelivery
     {
-        StreamCrfFn* fn{nullptr};
+        ListenerStreamSlot* to{nullptr};
         uint32_t source{0};
         int64_t offset_ns{0};
     };
@@ -792,6 +804,12 @@ struct ListenerStreams
     /// The same for a Milan sink: it settled on what it probed.
     void log_settled(uint16_t stream_index, nanoavb::TalkerMatch const& probed, bool ready, bool joined);
 
+    /// As defer_crf(), for set_clock_timestamps(), in place of what was kept of either other form; false when there is no room.
+    [[nodiscard]] auto defer_clock(uint16_t stream_index, StreamClockFn fn) -> bool;
+    /// The media clock timestamp consumers kept for @p slot, newly opened, into it.
+    void bind_pending_clock(ListenerStreamSlot& slot);
+    /// The inputs' set_clock_timestamps() consumers, as they close, kept for the next at their index.
+    void keep_clock_consumers();
     /// Move a pending set_consume registration into its newly-opened slot.
     void bind_pending_consume(ListenerStreamSlot& slot);
     /// Keep a registration for a slot that does not exist (yet, or any more)
@@ -899,12 +917,17 @@ struct ListenerStreams
         StreamCrfFn fn{};
     };
     sg14::inplace_vector<PendingCrf, MAX_ENTITY_STREAMS> pending_crf_{};
-    struct PendingMediaTimestamps
+    /// What set_media_timestamps() or set_clock_timestamps() left for an index: an index keeps one of
+    /// the two, the later.
+    struct PendingClock
     {
         uint16_t stream_index{0};
-        StreamMediaTimestampFn fn{};
+        std::variant<std::monostate, StreamMediaTimestampFn, StreamClockFn> fn{};
     };
-    sg14::inplace_vector<PendingMediaTimestamps, MAX_ENTITY_STREAMS> pending_media_timestamps_{};
+    /// @p fn kept for @p stream_index in place of what was; false when there is no room.
+    template <typename Fn>
+    [[nodiscard]] auto keep_clock(uint16_t stream_index, Fn fn) -> bool;
+    sg14::inplace_vector<PendingClock, MAX_ENTITY_STREAMS> pending_clock_{};
     /// The last source generation source_for() handed out, over every slot: it outlives
     /// close_rx() and open_stream(), so a consumer kept across them sees a new source. RX thread.
     uint32_t crf_sources_{0};

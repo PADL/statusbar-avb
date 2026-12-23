@@ -380,6 +380,9 @@ void ListenerStreams::set_crf(uint16_t const stream_index, StreamCrfFn fn)
 {
     if (auto* slot = slot_for(stream_index); slot != nullptr) {
         slot->on_crf = std::move(fn);
+        if (slot->crf) {
+            slot->on_clock = {};
+        }
         return;
     }
     defer_crf(stream_index, std::move(fn));
@@ -392,38 +395,105 @@ auto ListenerStreams::set_media_timestamps(uint16_t const stream_index, StreamMe
             return false;
         }
         slot->on_media_timestamp = std::move(fn);
+        slot->on_clock = {};
         return true;
     }
     return defer_media_timestamps(stream_index, std::move(fn));
 }
 
-void ListenerStreams::defer_crf(uint16_t const stream_index, StreamCrfFn fn)
+template <typename Fn>
+auto ListenerStreams::keep_clock(uint16_t const stream_index, Fn fn) -> bool
 {
-    for (auto& pending : pending_crf_) {
-        if (pending.stream_index == stream_index) {
-            pending.fn = std::move(fn);
-            return;
-        }
+    auto const at = std::ranges::find(pending_clock_, stream_index, &PendingClock::stream_index);
+    if (at != pending_clock_.end()) {
+        at->fn = std::move(fn);
+        return true;
     }
-    if (pending_crf_.size() < MAX_ENTITY_STREAMS) {
-        pending_crf_.push_back(PendingCrf{.stream_index = stream_index, .fn = std::move(fn)});
+    return pending_clock_.try_push_back(PendingClock{.stream_index = stream_index, .fn = std::move(fn)}) != nullptr;
+}
+
+auto ListenerStreams::defer_clock(uint16_t const stream_index, StreamClockFn fn) -> bool
+{
+    bool const kept = keep_clock(stream_index, std::move(fn));
+    auto const crf = std::ranges::find(pending_crf_, stream_index, &PendingCrf::stream_index);
+    if (kept && crf != pending_crf_.end()) {
+        crf->fn = {};  // this one is in its place
     }
+    return kept;
 }
 
 auto ListenerStreams::defer_media_timestamps(uint16_t const stream_index, StreamMediaTimestampFn fn) -> bool
 {
-    for (auto& pending : pending_media_timestamps_) {
-        if (pending.stream_index == stream_index) {
-            pending.fn = std::move(fn);
-            return true;
+    return keep_clock(stream_index, std::move(fn));
+}
+
+void ListenerStreams::defer_crf(uint16_t const stream_index, StreamCrfFn fn)
+{
+    auto const clock = std::ranges::find(pending_clock_, stream_index, &PendingClock::stream_index);
+    if (clock != pending_clock_.end() && std::holds_alternative<StreamClockFn>(clock->fn)) {
+        clock->fn = {};  // this one is in its place
+    }
+    auto const at = std::ranges::find(pending_crf_, stream_index, &PendingCrf::stream_index);
+    if (at != pending_crf_.end()) {
+        at->fn = std::move(fn);
+        return;
+    }
+    (void)pending_crf_.try_push_back(PendingCrf{.stream_index = stream_index, .fn = std::move(fn)});  // full: as if not set
+}
+
+namespace {
+
+/// @p fn the consumer of @p slot's clock timestamps, in place of one of any form.
+void be_only_clock_consumer(ListenerStreamSlot& slot, StreamClockFn fn)
+{
+    slot.on_crf = {};
+    slot.on_media_timestamp = {};
+    slot.on_clock = std::move(fn);
+}
+
+}  // namespace
+
+auto ListenerStreams::set_clock_timestamps(uint16_t const stream_index, StreamClockFn fn) -> Status
+{
+    auto* const slot = slot_for(stream_index);
+    if (slot == nullptr) {
+        return defer_clock(stream_index, std::move(fn)) ? success() : failure(std::errc::no_buffer_space);
+    }
+    if (!slot->crf && !slot->am824) {
+        return failure(std::errc::not_supported);
+    }
+    be_only_clock_consumer(*slot, std::move(fn));
+    return success();
+}
+
+void ListenerStreams::keep_clock_consumers()
+{
+    for (auto& slot : slots_) {
+        if (slot.on_clock) {
+            (void)defer_clock(slot.spec.index, std::move(slot.on_clock));  // no room: as if not set
         }
     }
-    return pending_media_timestamps_.try_push_back(PendingMediaTimestamps{.stream_index = stream_index, .fn = std::move(fn)}) !=
-        nullptr;
+}
+
+void ListenerStreams::bind_pending_clock(ListenerStreamSlot& slot)
+{
+    auto const at = std::ranges::find(pending_clock_, slot.spec.index, &PendingClock::stream_index);
+    if (at == pending_clock_.end()) {
+        return;
+    }
+    // One for an input of another kind stays kept.
+    if (auto* const media = std::get_if<StreamMediaTimestampFn>(&at->fn); media != nullptr && slot.am824) {
+        slot.on_media_timestamp = std::move(*media);
+        at->fn = {};
+    } else if (auto* const clock = std::get_if<StreamClockFn>(&at->fn); clock != nullptr && (slot.am824 || slot.crf)) {
+        slot.on_clock = std::move(*clock);
+        at->fn = {};
+    }
 }
 
 void ListenerStreams::bind_pending_consume(ListenerStreamSlot& slot)
 {
+    bind_pending_clock(slot);
     for (auto& pending : pending_consume_) {
         if (pending.stream_index == slot.spec.index && pending.fn) {
             slot.consume = std::move(pending.fn);
@@ -437,14 +507,6 @@ void ListenerStreams::bind_pending_consume(ListenerStreamSlot& slot)
     for (auto& pending : pending_crf_) {
         if (pending.stream_index == slot.spec.index && pending.fn) {
             slot.on_crf = std::move(pending.fn);
-            pending.fn = {};
-            break;
-        }
-    }
-    // A media timestamp consumer is for an AM824 input; for any other it stays kept.
-    for (auto& pending : pending_media_timestamps_) {
-        if (pending.stream_index == slot.spec.index && pending.fn && slot.am824) {
-            slot.on_media_timestamp = std::move(pending.fn);
             pending.fn = {};
             break;
         }
@@ -549,6 +611,7 @@ void ListenerStreams::close_rx() noexcept
             (void)defer_media_timestamps(slot.spec.index, std::move(slot.on_media_timestamp));
         }
     }
+    keep_clock_consumers();
     slots_.clear();
     ports_.fill(nullptr);
 }
@@ -1250,6 +1313,27 @@ void ListenerStreams::deliver_crf_timestamps(
     slot.rx_samples.add(slot.crf->last_timestamp_count);
 }
 
+namespace {
+
+/// One CRF timestamp to @p slot's consumer, of either form.
+void tell_crf(
+    ListenerStreamSlot& slot, uint64_t const ts_ns, uint16_t const index, int64_t const rx_ns, bool const mr, uint32_t const source)
+{
+    if (slot.on_crf) {
+        slot.on_crf(ts_ns, index, rx_ns, mr, source);
+    }
+    if (slot.on_clock) {
+        slot.on_clock(StreamClockTimestamp{
+            .event = realtime::GptpClock0::from_ns(static_cast<int64_t>(ts_ns)),
+            .received = realtime::GptpClock0::from_ns(rx_ns),
+            .index = index,
+            .mr = mr,
+            .source = source});
+    }
+}
+
+}  // namespace
+
 void ListenerStreams::hand_on_crf_timestamps(
     ListenerStreamSlot& slot,
     avtp::CrfPdu const& pdu,
@@ -1264,12 +1348,13 @@ void ListenerStreams::hand_on_crf_timestamps(
         pdu, timestamp_data, [&slot, own, &pair, rx_ns = now.count(), mr = pdu.mr()](uint64_t ts_ns, uint16_t index) {
             // Each (CRF timestamp, local receive time) pair feeds media-clock
             // recovery via the registered consumer, with the PDU's mr and source.
-            if (own && slot.on_crf) {
-                slot.on_crf(ts_ns, index, rx_ns, mr, *own);
+            if (own) {
+                tell_crf(slot, ts_ns, index, rx_ns, mr, *own);
             }
-            if (pair.fn != nullptr) {
+            if (pair.to != nullptr) {
                 // The pair's consumer is on interface 0's timeline: the timestamp and the receive time both.
-                (*pair.fn)(
+                tell_crf(
+                    *pair.to,
                     ts_ns - static_cast<uint64_t>(pair.offset_ns),  // modulo 2^64: a later one in the AVTPDU may be any value
                     index,
                     rx_ns - pair.offset_ns,
@@ -1341,10 +1426,10 @@ auto ListenerStreams::pair_crf_delivery(
     }
     int64_t const offset_ns = slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0;
     auto const at = first_crf_timestamp(timestamp_data, avtp::Nanoseconds{offset_ns});
-    if (!at || !take_newer_crf(slot, *at, crf_pdu_span(slot.spec.format), pdu.mr()) || !primary->on_crf) {
+    if (!at || !take_newer_crf(slot, *at, crf_pdu_span(slot.spec.format), pdu.mr())) {
         return {};
     }
-    return {.fn = &primary->on_crf, .source = source_for(*primary, primary->rx_stream_id.load()), .offset_ns = offset_ns};
+    return {.to = primary, .source = source_for(*primary, primary->rx_stream_id.load()), .offset_ns = offset_ns};
 }
 
 auto ListenerStreams::crf_media_clock_events(uint16_t const stream_index) const noexcept -> std::optional<uint32_t>
@@ -1367,6 +1452,28 @@ auto ListenerStreams::crf_source_for(ListenerStreamSlot& slot, avtp::CrfPdu cons
     return source_for(slot, pdu.stream_id().to_uint64());
 }
 
+namespace {
+
+/// The timestamp @p pdu moved @p slot's anchor to, to the slot's consumer, of either form.
+void tell_media_timestamp(ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, avtp::Nanoseconds const now, uint32_t const source)
+{
+    auto const& ctx = *slot.am824;
+    bool const mr = pdu.stream_header.mr();
+    if (slot.on_media_timestamp) {
+        slot.on_media_timestamp(static_cast<uint64_t>(ctx.last_anchor_pts_ns), ctx.last_anchor_dbc, now.count(), mr, source);
+    }
+    if (slot.on_clock) {
+        slot.on_clock(StreamClockTimestamp{
+            .event = realtime::GptpClock0::from_ns(ctx.last_anchor_pts_ns),
+            .received = realtime::GptpClock0::from_ns(now.count()),
+            .index = ctx.last_anchor_dbc,
+            .mr = mr,
+            .source = source});
+    }
+}
+
+}  // namespace
+
 void ListenerStreams::deliver_media_timestamp(
     ListenerStreamSlot& slot, avtp::Am824Pdu const& pdu, avtp::Nanoseconds const now, uint32_t const anchors_before)
 {
@@ -1379,12 +1486,9 @@ void ListenerStreams::deliver_media_timestamp(
         return;
     }
     auto const& ctx = *slot.am824;
-    if (!slot.on_media_timestamp || ctx.timestamp_updates == anchors_before) {
-        return;
+    if (ctx.timestamp_updates != anchors_before) {
+        tell_media_timestamp(slot, pdu, now, source_for(slot, pdu.stream_id().to_uint64()));
     }
-    uint32_t const source = source_for(slot, pdu.stream_id().to_uint64());
-    slot.on_media_timestamp(
-        static_cast<uint64_t>(ctx.last_anchor_pts_ns), ctx.last_anchor_dbc, now.count(), pdu.stream_header.mr(), source);
 }
 
 auto ListenerStreams::source_for(ListenerStreamSlot& slot, uint64_t const stream_id) noexcept -> uint32_t
@@ -1950,7 +2054,7 @@ void ListenerStreams::map_memory(nanoavb::MemoryMap& map, std::string_view const
     map.member(
         at,
         "pending consumers",
-        sizeof(pending_consume_) + sizeof(pending_crf_) + sizeof(pending_media_timestamps_),
+        sizeof(pending_consume_) + sizeof(pending_crf_) + sizeof(pending_clock_),
         MemoryKind::build,
         "STATUSBAR_MAX_ENTITY_STREAMS");
     map.member(

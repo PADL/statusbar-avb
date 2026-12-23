@@ -32,6 +32,7 @@
 #include "statusbar/avtp/avtp_stream_format.hpp"
 #include "statusbar/avtp/avtp_types.hpp"
 #include "statusbar/nanoavb/nanoavb_base.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/srp/srp_capacity.hpp"
@@ -339,6 +340,22 @@ using StreamCrfFn = sg14::
 /// generation (ListenerStreams::set_media_timestamps). Runs on the reactor/RX thread.
 using StreamMediaTimestampFn =
     sg14::inplace_function<void(uint64_t timestamp_ns, uint32_t sample_index, int64_t rx_gptp_ns, bool mr, uint32_t source), 64>;
+
+/// One timestamp of a stream's media clock: of a CRF stream, or of an audio stream that counts its own
+/// samples (AM824). Both times are gPTP time of the input's own AVB interface; those of a redundant pair,
+/// which its primary's consumer is handed, are interface 0's.
+struct StreamClockTimestamp
+{
+    realtime::GptpClock0::time_point event{};     ///< when the event it is of happens
+    realtime::GptpClock0::time_point received{};  ///< when its AVTPDU was received
+    uint32_t index{0};                            ///< CRF: its place in the AVTPDU; AM824: the sample's count, which wraps at 2^32
+    bool mr{false};                               ///< the AVTPDU's mr bit (IEEE 1722-2016 Clause 10.4.3)
+    uint32_t source{0};                           ///< the source generation (ListenerStreams::crf_source_for), never 0
+};
+
+/// Per-stream media clock timestamps, of a CRF or an AM824 input
+/// (ListenerStreams::set_clock_timestamps). Runs on the reactor/RX thread.
+using StreamClockFn = sg14::inplace_function<void(StreamClockTimestamp const&), 64>;
 
 /// Told when a stream's timestamps are being kept from its media clock recovery because they are
 /// uncertain: the stream's AVTPDUs carry tu, or it is the free-wheel time after the last that did

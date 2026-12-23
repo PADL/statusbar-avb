@@ -623,22 +623,30 @@ wrapping) instead of rounding the time between them:
 A change of the sampling rate is counted in the new events. The CRF path is
 unchanged by any of this.
 
-#### A host's own consumer: set_crf() and set_media_timestamps()
+#### A host's own consumer: set_clock_timestamps()
 
 A host that follows a CRF or AM824 input itself registers its consumer
 before `start()`, and the kit then leaves that input alone:
 
 | Call | Input | What the kit does then |
 |---|---|---|
+| `ListenerStreams::set_clock_timestamps(index, fn)` | a CRF or AM824 input | `start()` binds no recovery to it |
 | `ListenerStreams::set_crf(index, fn)` | a CRF input | `start()` does not bind `crf_recovery()` to it |
 | `ListenerStreams::set_media_timestamps(index, fn)` | an AM824 input | `start()` does not bind `stream_recovery()` to it, and does no counted update on the RX thread for it |
 
-Both may be called before the input exists, which it does not until
+`set_clock_timestamps()` serves both kinds of input and hands its consumer
+one `StreamClockTimestamp` (`avb_entity_stream_spec.hpp`), whose times are
+gPTP time points. The other two pass the same values as loose integers. An
+input has one consumer: the last one set, in any of the three forms.
+
+All may be called before the input exists, which it does not until
 `start()` opens it. The consumer is kept for that index and
 `open_stream()` binds it when it opens an input of the right kind there: a
 media timestamp consumer only to an AM824 input, and it stays inert for an
 input of any other kind. `close_rx()` keeps it for the next
-`open_stream()`. `set_media_timestamps()` returns false, and registers
+`open_stream()`. For an open input of another kind, or when the list of
+kept consumers is full, `set_clock_timestamps()` returns an error and
+registers nothing. `set_media_timestamps()` returns false, and registers
 nothing, for an open input at that index that is not AM824, or when the
 list of kept consumers is full.
 

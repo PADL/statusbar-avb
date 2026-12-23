@@ -1785,6 +1785,229 @@ TEST(listener_media_timestamps, a_consumer_is_kept_across_close_rx_for_the_next_
     EXPECT_TRUE(calls_its_consumer(t.ls));
 }
 
+namespace {
+
+/// STREAM_INPUT 0 as Milan's CRF at 48 kHz, in no pair.
+auto crf_input_spec() -> StreamSpec
+{
+    StreamSpec spec{};
+    spec.index = 0;
+    spec.format_word = CRF_MILAN_48K;
+    spec.format = decode_stream_format(CRF_MILAN_48K);
+    return spec;
+}
+
+/// A typed consumer that counts its calls in @p calls.
+auto counting_clock_consumer(int& calls) -> StreamClockFn
+{
+    return [&calls](StreamClockTimestamp const&) { ++calls; };
+}
+
+/// Which consumer STREAM_INPUT @p index of @p ls holds: 'c' set_crf()'s, 'm' set_media_timestamps()'s, 't' the typed one.
+auto consumers_of(ListenerStreams const& ls, uint16_t const index) -> std::string
+{
+    auto const* const slot = ls.slot_for(index);
+    if (slot == nullptr) {
+        return "no input";
+    }
+    return std::string{slot->on_crf ? "c" : ""} + (slot->on_media_timestamp ? "m" : "") + (slot->on_clock ? "t" : "");
+}
+
+}  // namespace
+
+// One typed consumer serves either kind of input: kept for an index before its input exists, it is bound to the
+// CRF or AM824 input that opens there, and kept across close_rx().
+TEST(listener_clock_timestamps, a_consumer_is_kept_for_a_crf_or_am824_input_and_across_close_rx)
+{
+    for (StreamSpec const& spec : {am824_input_spec(), crf_input_spec()}) {
+        MediaTimestampListener t;
+        EXPECT_TRUE(t.ls.set_clock_timestamps(0, counting_clock_consumer(t.calls)).has_value());
+        EXPECT_TRUE(t.ls.open_stream(spec).has_value());
+        EXPECT_TRUE(consumers_of(t.ls, 0) == "t");
+        t.ls.close_rx();
+        EXPECT_TRUE(t.ls.open_stream(spec).has_value());
+        EXPECT_TRUE(consumers_of(t.ls, 0) == "t");
+    }
+}
+
+TEST(listener_clock_timestamps, an_input_of_another_kind_refuses_one_and_leaves_a_kept_one_kept)
+{
+    MediaTimestampListener t;
+    EXPECT_TRUE(t.ls.set_clock_timestamps(0, counting_clock_consumer(t.calls)).has_value());
+    EXPECT_TRUE(t.ls.open_stream(make_aaf_spec(0)).has_value());
+    EXPECT_TRUE(consumers_of(t.ls, 0).empty());
+    auto const refused = t.ls.set_clock_timestamps(0, counting_clock_consumer(t.calls));
+    EXPECT_TRUE(!refused.has_value() && refused.error() == std::errc::not_supported);
+    t.ls.close_rx();
+    EXPECT_TRUE(t.ls.open_stream(am824_input_spec()).has_value());
+    EXPECT_TRUE(consumers_of(t.ls, 0) == "t");
+}
+
+// Room is kept for one consumer an input, and setting it again needs no more.
+TEST(listener_clock_timestamps, no_room_to_keep_another_is_an_error)
+{
+    MediaTimestampListener t;
+    for (uint16_t index = 0; index < MAX_ENTITY_STREAMS; ++index) {
+        EXPECT_TRUE(t.ls.set_clock_timestamps(index, counting_clock_consumer(t.calls)).has_value());
+    }
+    auto const refused = t.ls.set_clock_timestamps(MAX_ENTITY_STREAMS, counting_clock_consumer(t.calls));
+    EXPECT_TRUE(!refused.has_value() && refused.error() == std::errc::no_buffer_space);
+    EXPECT_TRUE(t.ls.set_clock_timestamps(0, counting_clock_consumer(t.calls)).has_value());
+}
+
+// An input has one consumer, the last set in any form, whether it is open or not yet.
+TEST(listener_clock_timestamps, the_last_consumer_set_is_the_input_s_only_one)
+{
+    auto const crf = [](ListenerStreams& ls) { ls.set_crf(0, StreamCrfFn{[](uint64_t, uint16_t, int64_t, bool, uint32_t) {}}); };
+    auto const media = [](ListenerStreams& ls) {
+        EXPECT_TRUE(ls.set_media_timestamps(0, [](uint64_t, uint32_t, int64_t, bool, uint32_t) {}));
+    };
+    auto const typed = [](ListenerStreams& ls) {
+        EXPECT_TRUE(ls.set_clock_timestamps(0, [](StreamClockTimestamp const&) {}).has_value());
+    };
+    for (bool const open_first : {false, true}) {
+        for (bool const is_crf : {false, true}) {
+            auto const spec = is_crf ? crf_input_spec() : am824_input_spec();
+            auto const old_form = [&](ListenerStreams& ls) { is_crf ? crf(ls) : media(ls); };
+            for (bool const typed_last : {false, true}) {
+                MediaTimestampListener t;
+                EXPECT_TRUE(!open_first || t.ls.open_stream(spec).has_value());
+                typed_last ? old_form(t.ls) : typed(t.ls);
+                typed_last ? typed(t.ls) : old_form(t.ls);
+                EXPECT_TRUE(open_first || t.ls.open_stream(spec).has_value());
+                EXPECT_TRUE(consumers_of(t.ls, 0) == (typed_last ? "t" : (is_crf ? "c" : "m")));
+            }
+        }
+    }
+}
+
+// The typed consumer is told what the two older ones are: the event, the receive time, the index, mr and a source.
+TEST(listener_clock_timestamps, a_crf_timestamp_is_told_as_set_crf_tells_it)
+{
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    struct Told
+    {
+        uint64_t ts{0};
+        int64_t rx{0};
+        uint32_t index{99};
+        bool mr{false};
+        uint32_t source{0};
+        auto operator==(Told const&) const -> bool = default;
+    };
+    std::array<std::vector<Told>, 2> seen{};
+    for (bool const typed : {false, true}) {
+        MediaTimestampListener t;
+        auto& to = seen.at(typed ? 1 : 0);
+        EXPECT_TRUE(t.ls.open_stream(crf_input_spec()).has_value());
+        if (typed) {
+            EXPECT_TRUE(t.ls.set_clock_timestamps(
+                                0,
+                                [&to](StreamClockTimestamp const& c) {
+                                    to.push_back(
+                                        {.ts = static_cast<uint64_t>(realtime::GptpClock0::to_ns(c.event)),
+                                         .rx = realtime::GptpClock0::to_ns(c.received),
+                                         .index = c.index,
+                                         .mr = c.mr,
+                                         .source = c.source});
+                                })
+                            .has_value());
+        } else {
+            t.ls.set_crf(0, StreamCrfFn{[&to](uint64_t ts, uint16_t index, int64_t rx, bool mr, uint32_t source) {
+                             to.push_back({.ts = ts, .rx = rx, .index = index, .mr = mr, .source = source});
+                         }});
+        }
+        t.ls.set_interface_time_offset(0, 5'000);
+        t.ls.on_listener_connected(0, STREAM_2, GROUP, sm::TimePoint{});
+        for (int64_t k = 0; k < 4; ++k) {
+            auto const at = static_cast<uint64_t>(NOW.count() + 1'000'000 + (k * 2'000'000));
+            t.ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at, k >= 2), NOW + avtp::Nanoseconds{k * 2'000'000});
+        }
+    }
+    EXPECT_EQ(seen.at(0).size(), size_t{4});
+    EXPECT_TRUE(seen.at(0) == seen.at(1));
+    EXPECT_TRUE(seen.at(1).back().mr && (seen.at(1).back().source != 0) && (seen.at(1).back().index == 0));
+    EXPECT_EQ(seen.at(1).front().rx, NOW.count() + 5'000);
+}
+
+// The same of an AM824 input: the time its samples' count is of, when it came, and that count, which moves on.
+TEST(listener_clock_timestamps, an_am824_timestamp_is_told_as_set_media_timestamps_tells_it)
+{
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr avtp::Nanoseconds AHEAD{2'000'000};
+    constexpr int64_t PACKET_NS = 125'000;
+    std::vector<StreamClockTimestamp> typed{};
+    std::vector<StreamClockTimestamp> old{};
+    for (bool const is_typed : {false, true}) {
+        MediaTimestampListener t;
+        EXPECT_TRUE(t.ls.open_stream(am824_input_spec()).has_value());
+        if (is_typed) {
+            EXPECT_TRUE(t.ls.set_clock_timestamps(0, [&typed](StreamClockTimestamp const& c) { typed.push_back(c); }).has_value());
+        } else {
+            EXPECT_TRUE(t.ls.set_media_timestamps(0, [&old](uint64_t ts, uint32_t index, int64_t rx, bool mr, uint32_t source) {
+                old.push_back(
+                    {.event = realtime::GptpClock0::from_ns(static_cast<int64_t>(ts)),
+                     .received = realtime::GptpClock0::from_ns(rx),
+                     .index = index,
+                     .mr = mr,
+                     .source = source});
+            }));
+        }
+        t.ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+        avtp::Am824StreamOutputContext talker{tsn::StreamId{}, avtp::Am824SampleRate::rate_48_khz, 8, 0};
+        avtp::Am824Pdu pdu{};
+        pdu.init(tsn::StreamId{}, 8, avtp::Am824SampleRate::rate_48_khz);
+        for (int64_t k = 0; k < 16; ++k) {
+            std::array<uint8_t, avtp::Am824Pdu::HEADER_LENGTH + (6 * 8 * 4)> frame{};
+            auto const payload = std::span<uint8_t>{frame}.subspan(avtp::Am824Pdu::HEADER_LENGTH);
+            avtp::Nanoseconds const at{NOW.count() + (k * PACKET_NS)};
+            (void)avtp::am824_serialize_mbla(talker, pdu, payload, 6, at + AHEAD, [](uint8_t, std::span<float>) {});
+            pdu.stream_header.set_mr(k >= 8);
+            span_store(std::span<uint8_t>{frame}.first(avtp::Am824Pdu::HEADER_LENGTH), pdu);
+            span_copy(std::span<uint8_t>{frame}.subspan(4, 8), make_const_span(STREAM_1));
+            t.ls.on_stream_rx_frame(frame, at);
+        }
+    }
+    auto const same = [](StreamClockTimestamp const& a, StreamClockTimestamp const& b) {
+        bool const times = (a.event == b.event) && (a.received == b.received);
+        return times && (a.index == b.index) && (a.mr == b.mr) && (a.source == b.source);
+    };
+    EXPECT_TRUE((typed.size() > 8) && std::ranges::equal(typed, old, same));
+    if (typed.size() > 8) {
+        auto const lead = typed.back().event - typed.back().received;
+        EXPECT_TRUE((lead > realtime::Nanoseconds{1'000'000}) && (lead < realtime::Nanoseconds{3'000'000}));
+        EXPECT_TRUE((typed.back().index > typed.front().index) && typed.back().mr && !typed.front().mr);
+    }
+}
+
+// A redundant pair's typed consumer is told each AVTPDU once, from either network, on interface 0's timeline.
+TEST(listener_clock_timestamps, a_crf_pair_s_consumer_is_told_on_interface_0_s_timeline)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+    constexpr int64_t OFFSET = 700'000'000'000;
+    ls.set_interface_time_offset(1, OFFSET);
+    std::vector<StreamClockTimestamp> pair{};
+    std::vector<StreamClockTimestamp> own{};
+    EXPECT_TRUE(ls.set_clock_timestamps(1, [&pair](StreamClockTimestamp const& c) { pair.push_back(c); }).has_value());
+    EXPECT_TRUE(ls.set_clock_timestamps(2, [&own](StreamClockTimestamp const& c) { own.push_back(c); }).has_value());
+    auto const at = [NOW](int64_t const k) { return static_cast<uint64_t>(NOW.count() + (k * 2'000'000)); };
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, at(0)), NOW);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(0) + OFFSET), NOW);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, at(1) + OFFSET), NOW + avtp::Nanoseconds{2'000'000});  // the second network alone
+    EXPECT_TRUE(pair.size() == 2 && own.size() == 2);
+    EXPECT_TRUE(!pair.empty() && (realtime::GptpClock0::to_ns(pair.back().event) == static_cast<int64_t>(at(1))));
+    EXPECT_TRUE(!pair.empty() && (realtime::GptpClock0::to_ns(pair.back().received) == NOW.count() + 2'000'000));
+    EXPECT_TRUE(!own.empty() && (realtime::GptpClock0::to_ns(own.back().event) == static_cast<int64_t>(at(1)) + OFFSET));
+    EXPECT_TRUE(!own.empty() && (realtime::GptpClock0::to_ns(own.back().received) == NOW.count() + 2'000'000 + OFFSET));
+}
+
 // Milan v1.3 Table 5.6: the AM824 AVTPDU whose header the input refuses was the next of its stream all the same.
 // Its sequence_num and mr are followed, so the AVTPDU after it is in sequence and a toggle of mr in it is counted.
 TEST(listener_consume, a_refused_am824_avtpdu_keeps_its_place_in_the_sequence)

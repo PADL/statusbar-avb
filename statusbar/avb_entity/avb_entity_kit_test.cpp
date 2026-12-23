@@ -2432,6 +2432,23 @@ TEST(avb_entity_kit_crf, a_consumer_the_host_binds_before_start_is_kept)
     EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{0});
 }
 
+// The typed consumer claims an input as set_crf() does: start() binds no recovery to it.
+TEST(avb_entity_kit_crf, a_typed_consumer_the_host_binds_before_start_is_kept)
+{
+    KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
+    int host_calls = 0;
+    EXPECT_TRUE(kit->listener()->set_clock_timestamps(1, [&host_calls](StreamClockTimestamp const&) { ++host_calls; }).has_value());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto* const slot = kit->listener()->slot_for(1);
+    bool const kept = (slot != nullptr) && slot->on_clock && !slot->on_crf && !slot->on_timestamp_hold;
+    EXPECT_TRUE(kept);
+    if (kept) {
+        slot->on_clock(StreamClockTimestamp{.source = 1});
+    }
+    EXPECT_EQ(host_calls, 1);
+    EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{0});
+}
+
 namespace {
 
 /// A classic entity over the dual-format model (examples/dual.json): AM824, AAF and CRF inputs,
@@ -2551,6 +2568,15 @@ TEST(avb_entity_kit_am824_clock, a_consumer_the_host_binds_before_start_is_kept)
     EXPECT_TRUE(feed_am824_timestamps(kit, 0, 40, 1.0));
     EXPECT_EQ(host_calls, 40);
     EXPECT_EQ(kit->stream_recovery().estimate().samples, uint64_t{0});
+}
+
+TEST(avb_entity_kit_am824_clock, a_typed_consumer_the_host_binds_before_start_is_kept)
+{
+    KitUnderTest kit{dual_config(), /*crf_clock_source=*/2};
+    EXPECT_TRUE(kit->listener()->set_clock_timestamps(0, [](StreamClockTimestamp const&) {}).has_value());
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    auto const* const slot = kit->listener()->slot_for(0);
+    EXPECT_TRUE((slot != nullptr) && slot->on_clock && !slot->on_media_timestamp && !slot->on_timestamp_hold);
 }
 
 // With the input the host's, the media clock is left alone under that input's clock source: the
