@@ -535,7 +535,7 @@ the clock AVB_INTERFACE reports; DEFAULT_DATA_SET's clockIdentity, priorities
 and clockQuality, the clockQuality as GRANDMASTER_SETTINGS_NP last answered,
 both as PARENT_DATA_SET notifies them while ptp4l is its own grandmaster, and
 the followed port's number and intervals. It tells only reports
-`ptp4l_report_settled` accepts, keeping its last while ptp4l is unreachable or
+`ptpclient::ptp4l_report_settled` accepts, keeping its last while ptp4l is unreachable or
 has not yet told every port's state (DEFAULT_DATA_SET's numberPorts), as after
 each fetch. `gptp_grandmaster_source = "ptp4l"` follows the grandmaster ptp4l
 names by the same rule through the kit's own client, with the path from that

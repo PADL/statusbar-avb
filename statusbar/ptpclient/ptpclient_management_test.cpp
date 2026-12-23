@@ -46,6 +46,34 @@ TEST(ptp_management, the_clock_is_synchronized_by_a_slave_port_or_as_grandmaster
     EXPECT_FALSE(clock_synchronized(own));
 }
 
+// A report says what ptp4l has chosen once it answers and has said every port's state (DEFAULT_DATA_SET's
+// numberPorts): after a fetch the PORT_DATA_SETs come one by one, and a first port alone says nothing yet, whether
+// ptp4l follows a grandmaster (locked) or has none (no_grandmaster); an unreachable ptp4l, or one whose port count is
+// unknown, neither.
+TEST(ptp_management, a_report_is_settled_once_every_port_has_a_state)
+{
+    EXPECT_FALSE(ptp4l_report_settled(PtpManagementState{}));
+    PtpManagementState gone{.status = PtpManagementStatus::unreachable};
+    gone.default_data_set = DefaultDataSet{.number_ports = 1};
+    gone.port_states[0] = PortState::slave;
+    EXPECT_FALSE(ptp4l_report_settled(gone));
+    for (auto const status : {PtpManagementStatus::no_grandmaster, PtpManagementStatus::locked}) {
+        PtpManagementState state{.status = status};
+        state.default_data_set = DefaultDataSet{.number_ports = 2};
+        state.port_states[0] = PortState::listening;
+        state.port_states[1] = PortState::master;
+        EXPECT_TRUE(ptp4l_report_settled(state));
+        state.port_states = {};
+        EXPECT_FALSE(ptp4l_report_settled(state));  // a fetch under way: no port told yet
+        state.port_states[0] = PortState::faulty;
+        EXPECT_FALSE(ptp4l_report_settled(state));  // the first port alone
+        state.port_states[1] = PortState::master;
+        EXPECT_TRUE(ptp4l_report_settled(state));
+        state.default_data_set.reset();
+        EXPECT_FALSE(ptp4l_report_settled(state));
+    }
+}
+
 TEST(ptp_management, builds_a_pmc_get)
 {
     std::array<uint8_t, 64> out{};
