@@ -508,6 +508,16 @@ TEST(talker_streams, each_interface_has_its_port_and_a_flush_reaches_every_one)
         auto const event = [](auto const& data) { return statusbar::avtp::crf_get_timestamp(data, 0).value_or(0); };
         EXPECT_EQ(event(after) - event(before), static_cast<uint64_t>(int64_t{-3'000}));
         talker.set_interface_time_offset(1, 0);
+        // And the stream's own shift, with the offset: the events carry the sum of the two.
+        std::array<uint8_t, statusbar::avb_entity::TalkerStreams::MAX_CRF_FRAME> shifted{};
+        talker.set_presentation_shift(4, 250'000);
+        talker.fill_crf_slot_timestamps(*crf_slot, 480, shifted);
+        EXPECT_EQ(event(shifted) - event(before), uint64_t{250'000});
+        talker.set_interface_time_offset(1, -3'000);
+        talker.fill_crf_slot_timestamps(*crf_slot, 480, shifted);
+        EXPECT_EQ(event(shifted) - event(before), uint64_t{247'000});
+        talker.set_presentation_shift(4, 0);
+        talker.set_interface_time_offset(1, 0);
     }
 
     // Both bound: a flush ends the cycle of both ports and a kick flushes both.
