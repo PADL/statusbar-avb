@@ -365,8 +365,9 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// Steps held for the consumer; a full queue drops the newest (counted in BridgeTelemetry::dropped_steps).
     static constexpr size_t STEP_QUEUE = 16;
 
-    /// Readable while a step is queued (with step reports on, from the first sampling); -1 otherwise. Poll it; never
-    /// read it: for_each_step() clears it.
+    /// Readable while a step is queued, and once when phc_line() has a bound again after a withdrawal, with no step
+    /// queued (with step reports on, from the first sampling); -1 otherwise. Poll it; never read it: for_each_step()
+    /// clears it.
     [[nodiscard]] auto step_fd() const noexcept -> int { return step_wake_.read_fd(); }
     /// Each step queued since the last call, in order, to @p fn; step_fd() is cleared first. One consumer thread.
     template <typename Fn>
@@ -733,6 +734,8 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     /// @p step queued and step_fd() woken, and a new epoch begun so the published line moves by it at once; phc_line()
     /// is published in the new epoch with no bound before the wake (sampler thread).
     void report_step(PhcStep const& step) noexcept;
+    /// step_fd() made readable when step reports are on (sampler thread).
+    void wake_step_consumer() noexcept;
     /// Whether @p watch compares a sample at RAW's @p raw_ns with its base: one within MAX_STEP_GAP_SAMPLES of it; past
     /// the gap the sample becomes the base (a sample with a bracket over a quarter of step_report_ns is never used).
     [[nodiscard]] auto step_comparable(SamplerState::StepWatch const& watch, int64_t raw_ns) const noexcept -> bool;
@@ -846,6 +849,7 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     itc::MessagePipe<PhcStep, STEP_QUEUE, itc::Policy::Fifo> steps_;        ///< sampler -> one consumer
     std::atomic<uint64_t> dropped_steps_{0};                                ///< steps a full queue had no room for
     net::NotificationPipe step_wake_{};                                     ///< step reports wake its read end, step_fd()
+    bool line_withdrawn_{false};  ///< phc_line() withdrawn and not yet published with a bound (sampler thread)
 };
 
 }  // namespace statusbar::ptpclient

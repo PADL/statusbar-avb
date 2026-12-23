@@ -902,6 +902,11 @@ void PtpTimeBridge::report_step(PhcStep const& step) noexcept
         dropped_steps_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    wake_step_consumer();
+}
+
+void PtpTimeBridge::wake_step_consumer() noexcept
+{
     // No pipe (reports off) or a full one: either way the consumer has nothing more to be woken for.
     (void)step_wake_.notify(1);
 }
@@ -972,6 +977,10 @@ void PtpTimeBridge::publish_phc_line(LinearFitResult const& fit, SamplerState co
     FittedLine fitted = fitted_line(state.phc_window, fit.slope);
     fitted.line.quality = phc_line_quality(fitted.line, state.phc_window, fitted.exact);
     phc_line_.store(fitted.line);
+    if (line_withdrawn_ && fitted.line.quality.is_bounded()) {
+        line_withdrawn_ = false;
+        wake_step_consumer();  // the line can be used again in its epoch
+    }
 }
 
 auto PtpTimeBridge::phc_line_quality(Line const& line, TimingSampleWindow const& phc_window, bool const exact) const noexcept
@@ -993,6 +1002,7 @@ void PtpTimeBridge::withdraw_phc_line(uint64_t const epoch) noexcept
     Line line = phc_line_.load();
     line.quality = realtime::ClockQuality{.epoch = epoch, .time_source = realtime::TimeSource::ptp};
     phc_line_.store(line);
+    line_withdrawn_ = true;
 }
 
 auto PtpTimeBridge::fit_bound(int64_t const miss_ns, TimingSampleWindow const& phc_window) const noexcept -> realtime::Nanoseconds

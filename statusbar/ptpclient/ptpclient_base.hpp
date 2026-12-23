@@ -99,6 +99,7 @@ struct BridgeSamplingParams
     int64_t step_threshold_ns = 200'000;  ///< Residual > this = step/discontinuity (200us)
     /// 0: off. Else each step of the PHC against RAW of at least this, two samples in a row, is queued for
     /// PtpTimeBridge::for_each_step(), wakes step_fd() and begins a new epoch, so the published line moves by it.
+    /// step_fd() wakes again once the line has a bound after any withdrawal.
     int64_t step_report_ns = 0;
     int64_t degrade_threshold_ns = 80'000;  ///< RMS > this = degraded quality (80us)
     double max_rate_ppm = 200.0;            ///< Max rate deviation from 1.0 in ppm

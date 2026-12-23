@@ -1060,6 +1060,40 @@ TEST(ptp_bridge_steps, the_pass_that_reports_a_step_fits_nothing)
     }
 }
 
+// step_fd() wakes once more, with no step queued, when the line has a bound again after a withdrawal: a reported step's
+// or an outside reset's. With nothing withdrawn it stays quiet.
+TEST(ptp_bridge_steps, step_fd_wakes_once_the_line_has_a_bound_again)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params().with_step_report_ns(REPORT_NS));
+    ToldPhc phc;
+    feed(bridge, state, phc, 64);
+    auto const wakes_with_a_bound = [&] {
+        int wakes = 0;
+        for (int i = 0; i < 64; ++i) {
+            (void)bridge.observe(state, phc.next());
+            pollfd ready{.fd = bridge.step_fd(), .events = POLLIN, .revents = 0};
+            if (::poll(&ready, 1, 0) == 1) {
+                bool const bounded = bridge.phc_line().load().quality.is_bounded();
+                wakes += (steps_of_bridge(bridge).empty() && bounded) ? 1 : 0;
+            }
+        }
+        return wakes;
+    };
+    EXPECT_EQ(wakes_with_a_bound(), 0);
+    phc.phc_ns += 500'000;
+    EXPECT_EQ(wakes_with_a_bound(), 1);
+    bridge.reset_epoch();
+    EXPECT_EQ(wakes_with_a_bound(), 1);
+    EXPECT_EQ(wakes_with_a_bound(), 0);
+    phc.ppm = 300;  // past max_rate_ppm: the line is published, but with no bound
+    bridge.reset_epoch();
+    EXPECT_EQ(wakes_with_a_bound(), 0);
+    EXPECT_FALSE(bridge.phc_line().load().quality.is_bounded());
+    phc.ppm = 0;
+    EXPECT_EQ(wakes_with_a_bound(), 1);
+}
+
 // Step reports are off by default: nothing is queued and there is no step_fd()
 TEST(ptp_bridge_steps, step_reports_are_off_by_default)
 {
