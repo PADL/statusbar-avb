@@ -101,6 +101,10 @@ struct BridgeSamplingParams
     /// PtpTimeBridge::for_each_step(), wakes step_fd() and begins a new epoch, so the published line moves by it.
     /// step_fd() wakes again once the line has a bound after any withdrawal.
     int64_t step_report_ns = 0;
+    /// With step reports on, step_fd() also wakes once when a sampling's first line with a bound is published, as
+    /// for a bound returned after a withdrawal, so a consumer told by events learns the line can be used. Off: as
+    /// before, the first bound wakes nothing.
+    bool wake_at_first_bound = false;
     int64_t degrade_threshold_ns = 80'000;  ///< RMS > this = degraded quality (80us)
     double max_rate_ppm = 200.0;            ///< Max rate deviation from 1.0 in ppm
     int64_t wake_refine_spin_ns = 50'000;   ///< Final spin refinement for sleep (50us, 0 to disable)
@@ -150,6 +154,11 @@ struct BridgeSamplingParams
     [[nodiscard]] auto with_step_report_ns(int64_t ns) noexcept -> BridgeSamplingParams&
     {
         step_report_ns = ns;
+        return *this;
+    }
+    [[nodiscard]] auto with_wake_at_first_bound(bool wake) noexcept -> BridgeSamplingParams&
+    {
+        wake_at_first_bound = wake;
         return *this;
     }
     [[nodiscard]] auto with_degrade_threshold_ns(int64_t ns) noexcept -> BridgeSamplingParams&
