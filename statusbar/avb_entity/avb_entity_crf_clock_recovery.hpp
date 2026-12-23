@@ -137,8 +137,26 @@ class CrfPhaseFollower
     /// The longest step between two ticks the integral is advanced by.
     static constexpr double MAX_TICK_S = 0.01;
 
-    /// The rate to advance @p media_clock at in the tick at local gPTP time @p media_gptp_ns:
-    /// @p unlocked_rate while @p est is not locked, else the recovered rate, trimmed toward the
+    using Rate = ptpclient::MediaClockGenerator::Rate;
+    using TimePoint = realtime::GptpClock0::time_point;
+
+    /// The rate to advance @p media_clock at in the tick at local gPTP time @p tick: @p unlocked itself
+    /// while @p est is not locked, else the recovered rate, trimmed toward the remote clock's phase while
+    /// the estimate's last timestamp is fresh, to the nearest step. A rate that Rate cannot hold (some
+    /// 11 % off nominal, which no recovery locks to) is not followed: @p unlocked then too.
+    [[nodiscard]] auto rate(
+        CrfClockEstimate const& est,
+        Rate const unlocked,
+        ptpclient::MediaClockGenerator const& media_clock,
+        TimePoint const tick) noexcept -> Rate
+    {
+        constexpr double STEP = 1.0 / static_cast<double>(int64_t{1} << 34);
+        double const unlocked_ratio = 1.0 + (static_cast<double>(unlocked.scaled()) * STEP);  // exact
+        double const ratio = rate(est, unlocked_ratio, media_clock, realtime::GptpClock0::to_ns(tick));
+        return realtime::rate_from_ratio<34>(ratio).value_or(unlocked);
+    }
+
+    /// rate() above with ratios for rates and the time in nanoseconds: @p unlocked_rate while @p est is not locked, else the recovered rate, trimmed toward the
     /// remote clock's phase while the estimate's last timestamp is fresh.
     [[nodiscard]] auto rate(
         CrfClockEstimate const& est,

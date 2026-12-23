@@ -888,4 +888,47 @@ TEST(typed_recovery, a_rate_the_typed_form_cannot_hold_is_none)
     EXPECT_FALSE((CrfClockEstimate{.r = 1.0, .locked = false}.rate().has_value()));
 }
 
+namespace {
+
+/// @p rate as a ratio.
+auto ratio_of(CrfPhaseFollower::Rate const rate) -> double
+{
+    return 1.0 + (static_cast<double>(rate.scaled()) / 0x1p34);
+}
+
+}  // namespace
+
+// The typed rate() is the older one's to the nearest step, trim and all, tick for tick; and it leaves the
+// follower in the same state, or the two would part.
+TEST(typed_phase, the_typed_rate_is_the_ratio_to_the_nearest_step)
+{
+    Followed f{.ratio = 1.0 + 20e-6, .now = Followed::REMOTE_T0 + 5'000};
+    CrfPhaseFollower typed{};
+    CrfPhaseFollower old{};
+    auto const own = CrfPhaseFollower::Rate::from_scaled(-12'345).value_or(CrfPhaseFollower::Rate{});
+    double furthest = 0.0;
+    int trimmed = 0;
+    for (int k = 0; k < 40'000; ++k) {  // five seconds
+        f.tick();
+        auto const est = f.recovery.estimate();
+        double const ratio = old.rate(est, ratio_of(own), f.clock, f.now);
+        auto const rate = typed.rate(est, own, f.clock, realtime::GptpClock0::from_ns(f.now));
+        furthest = std::max(furthest, std::abs(ratio_of(rate) - ratio));
+        trimmed += (est.locked && (ratio != est.r)) ? 1 : 0;
+    }
+    EXPECT_TRUE(furthest <= 0x1p-35);
+    EXPECT_TRUE(trimmed > 30'000);
+    EXPECT_TRUE(typed.phase_error_ns() == old.phase_error_ns());
+}
+
+TEST(typed_phase, with_no_rate_to_follow_the_entitys_own_comes_back_as_it_was)
+{
+    Followed f{};
+    f.run(0.01);
+    auto const own = CrfPhaseFollower::Rate::from_scaled(-12'345).value_or(CrfPhaseFollower::Rate{});
+    auto const tick = realtime::GptpClock0::from_ns(f.now);
+    EXPECT_TRUE(f.follower.rate(CrfClockEstimate{.r = 1.01, .locked = false}, own, f.clock, tick) == own);
+    EXPECT_TRUE(f.follower.rate(CrfClockEstimate{.r = 1.5, .locked = true}, own, f.clock, tick) == own);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_crf_clock_recovery_test)

@@ -295,15 +295,7 @@ class AvbEntityKit
     /// recovery of its own, which runs whether or not the source is in force.
     [[nodiscard]] auto media_rate(double const base_r) noexcept -> double
     {
-        auto const active = active_clock_source_.load(std::memory_order_acquire);
-        int64_t const now_ns = media_gptp_ns_.load(std::memory_order_relaxed);
-        if (is_crf_clock_source(active)) {
-            return crf_phase_.rate(crf_recovery_.estimate(), base_r, media_clock_, now_ns);
-        }
-        if (auto* const clock = am824_clock_of(active); clock != nullptr) {
-            return clock->phase.rate(clock->recovery.estimate(), base_r, media_clock_, now_ns);
-        }
-        return base_r;
+        return followed_rate(base_r, media_gptp_ns_.load(std::memory_order_relaxed));
     }
 
     /// media_rate() above, typed: the rate for MediaClockGenerator::advance(). @p base itself comes back while no
@@ -311,9 +303,7 @@ class AvbEntityKit
     /// (beyond 11 %, which no recovery locks to) is not followed.
     [[nodiscard]] auto media_rate(ptpclient::MediaClockGenerator::Rate const base) noexcept -> ptpclient::MediaClockGenerator::Rate
     {
-        constexpr double STEP = 1.0 / static_cast<double>(int64_t{1} << 34);
-        double const ratio = media_rate(1.0 + (static_cast<double>(base.scaled()) * STEP));
-        return realtime::rate_from_ratio<34>(ratio).value_or(base);
+        return followed_rate(base, realtime::GptpClock0::from_ns(media_gptp_ns_.load(std::memory_order_relaxed)));
     }
 
     /// How far the media clock's next timestamp stood from the nearest event of the CRF stream's
@@ -1411,6 +1401,19 @@ class AvbEntityKit
         }
         auto const further = std::ranges::find_if(further_am824_clocks_, is_it);
         return further != further_am824_clocks_.end() ? &*further : nullptr;
+    }
+    /// media_rate(), in either form of the rate and of the tick's gPTP time @p tick (CrfPhaseFollower::rate).
+    template <typename Rate, typename Time>
+    [[nodiscard]] auto followed_rate(Rate const base, Time const tick) noexcept -> Rate
+    {
+        auto const active = active_clock_source_.load(std::memory_order_acquire);
+        if (is_crf_clock_source(active)) {
+            return crf_phase_.rate(crf_recovery_.estimate(), base, media_clock_, tick);
+        }
+        if (auto* const clock = am824_clock_of(active); clock != nullptr) {
+            return clock->phase.rate(clock->recovery.estimate(), base, media_clock_, tick);
+        }
+        return base;
     }
     /// The AM824 STREAM_INPUT that CLOCK_SOURCE @p source locates; nullopt when it is none of them.
     [[nodiscard]] auto am824_clock_input(uint16_t source) const noexcept -> std::optional<uint16_t>;
