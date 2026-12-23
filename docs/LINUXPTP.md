@@ -130,6 +130,10 @@ reports its PS_GRAND_MASTER as MASTER). linuxptp moves a port from SLAVE to
 UNCALIBRATED when its servo jumps or unlocks, and back once it locks again.
 ptp4l steps the clock before it dispatches the fault, so a host learns of a step
 just after it happens.
+`ptp4l_report_settled(state)` says whether a state says what ptp4l has chosen: it
+answers, and every port its DEFAULT_DATA_SET's numberPorts counts has a state.
+Mid-fetch, while the PORT_DATA_SETs arrive one by one, it is false, and a consumer
+keeps what it had.
 
 ### Notifications, polling and grandmaster settings
 
