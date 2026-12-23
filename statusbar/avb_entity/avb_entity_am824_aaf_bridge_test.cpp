@@ -833,6 +833,18 @@ TEST(am824_aaf_bridge, under_the_mac_model_the_am824_inputs_audio_reaches_the_aa
 
 // The AAF input's audio goes out on the AM824 output; an input of two channels fills the first two
 // and leaves the other six silent.
+// The bridge tells its kit each tick's gPTP time: none before the first tick, then that tick's.
+TEST(am824_aaf_bridge, a_tick_tells_the_kit_its_gptp_time)
+{
+    BridgeUnderTest bridge;
+    EXPECT_TRUE(bridge.started());
+    EXPECT_FALSE(bridge->kit().last_gptp_wake().has_value());
+    bridge.tick_at(NOW.count());
+    EXPECT_TRUE(bridge->kit().last_gptp_wake() == MediaGptpClock::from_ns(NOW.count()));
+    bridge.tick_at((NOW + AHEAD).count());
+    EXPECT_TRUE(bridge->kit().last_gptp_wake() == MediaGptpClock::from_ns((NOW + AHEAD).count()));
+}
+
 TEST(am824_aaf_bridge, an_aaf_input_of_two_channels_fills_two_of_the_am824_outputs_eight)
 {
     BridgeUnderTest bridge;

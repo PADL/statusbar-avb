@@ -262,10 +262,6 @@ class AvbEntityToneGenerator
     std::pmr::vector<float> audio_buffer_;
     std::pmr::vector<dsp::Oscillator<float>> oscillators_;
 
-    /// Latest gPTP time (ns) seen by the media timer (the kit's TalkerStreams
-    /// reads it). Declared before kit_ (the kit binds it).
-    std::atomic<int64_t> last_gptp_ns_{0};
-
     /// Deterministic presentation-timestamp generator. r is 1.0 (locked to
     /// gPTP) unless the CRF-input clock source is active and locked (see
     /// AvbEntityKit::media_rate). Declared before kit_ (the kit binds it).
@@ -279,7 +275,7 @@ class AvbEntityToneGenerator
     /// The Entity Construction Kit: control plane, talker/listener stream
     /// paths, transmit gate, MAAP, CRF clock slaving, CONTROL registry.
     /// Declared after the members it references (config_, handler_,
-    /// media_clock_, last_gptp_ns_, mem_resource_).
+    /// media_clock_, mem_resource_).
     AvbEntityKit kit_;
 
     /// Per-stream TX render bindings + their interleaved buffers, parallel to

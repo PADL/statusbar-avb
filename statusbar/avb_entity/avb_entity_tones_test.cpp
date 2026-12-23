@@ -142,6 +142,22 @@ TEST(tones_entity, a_made_entity_takes_no_more_room)
     EXPECT_EQ(resource.most(), made);
 }
 
+// The entity tells its kit each wake's gPTP time: none before the first wake, then that wake's.
+TEST(tones_entity, a_wake_tells_the_kit_its_gptp_time)
+{
+    auto entity = AvbEntityTones::create(tones_config());
+    EXPECT_TRUE(entity.has_value());
+    if (!entity.has_value()) {
+        return;
+    }
+    EXPECT_FALSE((*entity)->kit().last_gptp_wake().has_value());
+    (*entity)->process_audio(
+        sm::TimePoint{std::chrono::seconds{1}}, realtime::MonotonicRawClock::time_point{std::chrono::seconds{1}});
+    auto const told = (*entity)->kit().last_gptp_wake();
+    auto const wake = MediaGptpClock::from_ns(1'000'000'000);
+    EXPECT_TRUE(told.has_value() && (*told >= wake) && (*told < wake + std::chrono::milliseconds{1}));
+}
+
 /// The due times of @p blob's entity over 100 packets: see the test below.
 void expect_packets_due_125_us_apart(std::vector<uint8_t> const& blob)
 {

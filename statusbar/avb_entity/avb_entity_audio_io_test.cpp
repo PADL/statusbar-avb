@@ -517,6 +517,22 @@ TEST(audio_io_audio, process_audio_drives_both_formats)
     EXPECT_FALSE((*result)->is_running());
 }
 
+// The entity tells its kit each wake's gPTP time: none before the first wake, then that wake's.
+TEST(audio_io_audio, a_wake_tells_the_kit_its_gptp_time)
+{
+    auto blob = load_file(entity_audio_bin_path());
+    auto result = AvbEntityAudioIO::create(make_config_with_blob(std::move(blob)));
+    EXPECT_TRUE(result.has_value());
+    if (!result.has_value()) {
+        return;
+    }
+    EXPECT_FALSE((*result)->kit().last_gptp_wake().has_value());
+    (*result)->process_audio(SM_NOW, RAW_NOW);
+    auto const told = (*result)->kit().last_gptp_wake();
+    auto const wake = MediaGptpClock::from_ns(SM_NOW.time_since_epoch().count());
+    EXPECT_TRUE(told.has_value() && (*told >= wake) && (*told < wake + std::chrono::milliseconds{1}));
+}
+
 TEST(audio_io_state, initial_state)
 {
     auto blob = load_file(entity_audio_bin_path());

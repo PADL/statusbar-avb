@@ -411,11 +411,6 @@ class AvbEntityAudioIO
     // Stream data plane (one TX socket shared by both talkers)
     //
 
-    /// Latest gPTP time (ns) seen by the media timer; the RX thread reads it as
-    /// "gPTP now" (<=125 us stale) for LATE/EARLY_TIMESTAMP detection, since the
-    /// reactor's own clock is CLOCK_MONOTONIC, not gPTP.
-    std::atomic<int64_t> last_gptp_ns_{0};
-
     /// Deterministic, GPS-rate-pinned presentation-timestamp generator (shared by
     /// both talker streams -- they emit the same sample count per tick). The
     /// avtp_timestamp comes from this, not the jittery media-timer wake time, so a
@@ -452,10 +447,10 @@ class AvbEntityAudioIO
     /// collaborators behind it; refactor phase C): the entity talks to it only
     /// through methods (start/stop, punch_service, egress drain+fill,
     /// should_emit_silence, source_tick). Declared AFTER the members it references
-    /// (config_, rate_tracker_, tai_snapshot_, tones_, channels_, last_gptp_ns_)
+    /// (config_, rate_tracker_, tai_snapshot_, tones_, channels_)
     /// so those bind constructed and outlive it (it destructs first). Always allocated.
     std::unique_ptr<EntityUdptunBridge> udptun_{
-        std::make_unique<EntityUdptunBridge>(config_, rate_tracker_, tai_snapshot_, tones_.buffer(), channels_, last_gptp_ns_)};
+        std::make_unique<EntityUdptunBridge>(config_, rate_tracker_, tai_snapshot_, tones_.buffer(), channels_)};
 
     /// The blob-backed descriptor handler: serves the entity model, patches
     /// the runtime ENTITY / AVB_INTERFACE identity, carries the built-ins the
@@ -466,7 +461,7 @@ class AvbEntityAudioIO
     /// spec-shaped talker/listener stream paths, transmit gate, MAAP, CRF
     /// clock slaving, CONTROL registry, and all their wiring. Declared after
     /// the members it references (config_, handler_, media_clock_,
-    /// last_gptp_ns_, mem_resource_, udptun_ = the listener's audio sink);
+    /// mem_resource_, udptun_ = the listener's audio sink);
     /// initialized in the constructor's member-init list.
     AvbEntityKit kit_;
 };

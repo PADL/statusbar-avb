@@ -262,18 +262,18 @@ AvbEntityAm824AafBridge::AvbEntityAm824AafBridge(
     , mem_resource_{memory_resource}
     , lanes_{memory_resource}
     , handler_{std::move(handler)}
-    , kit_{
-          config_,
-          handler_,
-          talker_specs,
-          listener_specs,
-          sample_rate,
-          initial_clock_source,
-          crf_clock_source_index,
-          media_clock_,
-          last_gptp_ns_,
-          /*audio_sink=*/nullptr,
-          mem_resource_}
+    , kit_{AvbEntityKit::Params{
+          .config = config_,
+          .handler = handler_,
+          .talker_specs = talker_specs,
+          .listener_specs = listener_specs,
+          .sample_rate = sample_rate,
+          .initial_clock_source = initial_clock_source,
+          .crf_clock_source_index = crf_clock_source_index,
+          .media_clock = media_clock_,
+          .audio_sink = nullptr,
+          .memory_resource = mem_resource_,
+      }}
 {
     connect_lanes();
 }
@@ -365,7 +365,7 @@ void AvbEntityAm824AafBridge::process_audio(TimePoint const time, realtime::Mono
 void AvbEntityAm824AafBridge::tick(
     realtime::GptpClock0::time_point const wake, realtime::MonotonicRawClock::time_point const raw_now)
 {
-    last_gptp_ns_.store(realtime::GptpClock0::to_ns(wake), std::memory_order_relaxed);
+    kit_.tell_gptp_wake(wake);
     auto const rate = kit_.media_rate(ptpclient::MediaClockGenerator::Rate{});
     auto const emit = media_clock_.advance(wake, rate, samples_per_packet_);
     last_frames_ = std::min<size_t>(emit.samples, samples_per_packet_ + 1U);  // a buffer holds no more

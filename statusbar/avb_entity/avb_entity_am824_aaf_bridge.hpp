@@ -281,7 +281,6 @@ class AvbEntityAm824AafBridge
     size_t last_frames_{0};
 
     /// Declared before kit_, which binds them.
-    std::atomic<int64_t> last_gptp_ns_{0};
     ptpclient::MediaClockGenerator media_clock_;
     EntityIdentityDescriptorHandler handler_;
     AvbEntityKit kit_;

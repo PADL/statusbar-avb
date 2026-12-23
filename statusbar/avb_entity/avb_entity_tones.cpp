@@ -53,18 +53,18 @@ AvbEntityTones::AvbEntityTones(
     , media_clock_{media_clock_config()}
     , input_mix_{plan.listener_specs, plan.channels, sample_rate_hz_, InputMix::Config{.delay_ns = config_.input_mix_delay_ns}, mem_resource_}
     , handler_{std::move(plan.handler)}
-    , kit_{
-          config_,
-          handler_,
-          plan.talker_specs,
-          plan.listener_specs,
-          sample_rate_hz_,
-          plan.initial_clock_source,
-          plan.crf_clock_source,
-          media_clock_,
-          last_gptp_ns_,
-          nullptr,  // the inputs' audio goes nowhere
-          mem_resource_}
+    , kit_{AvbEntityKit::Params{
+          .config = config_,
+          .handler = handler_,
+          .talker_specs = plan.talker_specs,
+          .listener_specs = plan.listener_specs,
+          .sample_rate = sample_rate_hz_,
+          .initial_clock_source = plan.initial_clock_source,
+          .crf_clock_source_index = plan.crf_clock_source,
+          .media_clock = media_clock_,
+          .audio_sink = nullptr,  // the inputs' audio goes nowhere
+          .memory_resource = mem_resource_,
+      }}
 {
     tones_.start(kit_, ToneSet::Defaults{.frequency_hz = config_.tone_freq_hz, .amplitude = config_.tone_amplitude});
     connect_input_mix();
@@ -207,7 +207,7 @@ auto AvbEntityTones::next_packet_due() const -> std::optional<TimePoint>
 auto AvbEntityTones::advance_media_clock(realtime::GptpClock0::time_point const wake) -> ptpclient::MediaClockGenerator::Emit
 {
     // The RX path reads the media time as gPTP now (its LATE and EARLY timestamps).
-    last_gptp_ns_.store(realtime::GptpClock0::to_ns(wake), std::memory_order_relaxed);
+    kit_.tell_gptp_wake(wake);
     // gPTP time, or the rate a CRF input recovers when a controller has selected it (AvbEntityKit::media_rate).
     return media_clock_.advance(
         wake, kit_.media_rate(ptpclient::MediaClockGenerator::Rate{}), static_cast<uint32_t>(samples_per_packet_));

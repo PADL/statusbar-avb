@@ -211,18 +211,18 @@ AvbEntityToneGenerator::AvbEntityToneGenerator(
     , audio_buffer_((static_cast<size_t>(samples_per_packet_) + 1) * channels, 0.0F, mem_resource_)  // +1: gPTP pacing
     , oscillators_(channels, dsp::Oscillator<float>{}, mem_resource_)
     , handler_{std::move(handler)}
-    , kit_{
-          config_,
-          handler_,
-          specs,
-          listener_specs,
-          sample_rate,
-          initial_clock_source,
-          crf_clock_source_index,
-          media_clock_,
-          last_gptp_ns_,
-          /*audio_sink=*/nullptr,
-          mem_resource_}
+    , kit_{AvbEntityKit::Params{
+          .config = config_,
+          .handler = handler_,
+          .talker_specs = specs,
+          .listener_specs = listener_specs,
+          .sample_rate = sample_rate,
+          .initial_clock_source = initial_clock_source,
+          .crf_clock_source_index = crf_clock_source_index,
+          .media_clock = media_clock_,
+          .audio_sink = nullptr,
+          .memory_resource = mem_resource_,
+      }}
 {
     // Per-channel continuous sine: each channel is the next white piano key up
     // from base_midi_note (default C4). Amplitude is shared (config tone level).
@@ -363,7 +363,7 @@ void AvbEntityToneGenerator::process_audio(TimePoint time, realtime::MonotonicRa
     for (size_t p = 0; p < config_.packets_per_wake;
          ++p) {  // NOLINT(statusbar-block-statements) the media tick, pre-dates the gate
         uint64_t const wake_ns = base_now_ns + (static_cast<uint64_t>(p) * packet_interval_ns);
-        last_gptp_ns_.store(static_cast<int64_t>(wake_ns), std::memory_order_relaxed);
+        kit_.tell_gptp_wake(MediaGptpClock::from_ns(static_cast<int64_t>(wake_ns)));
 
         // Media clock rate: one (locked to gPTP) unless the CRF-input clock
         // source is active and locked, in which case the recovered remote

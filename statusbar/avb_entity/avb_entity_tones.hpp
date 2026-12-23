@@ -286,8 +286,6 @@ class AvbEntityTones
     size_t samples_per_packet_;
     /// The tones and the buffer each packet's audio is made in, shared by every talker stream.
     ToneSet tones_;
-    /// The latest gPTP time the media timer was told; the RX path reads it as gPTP now.
-    std::atomic<int64_t> last_gptp_ns_{0};
     /// The presentation timestamps of every talker stream, at the model's rate from creation (start()
     /// sets it again, fresh).
     ptpclient::MediaClockGenerator media_clock_;

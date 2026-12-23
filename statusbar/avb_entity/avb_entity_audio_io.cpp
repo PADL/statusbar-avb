@@ -124,18 +124,18 @@ AvbEntityAudioIO::AvbEntityAudioIO(
     , tones_{channels, SAMPLE_RATE, SAMPLES_PER_PACKET + 1, mem_resource_}  // +1: GPS pacing may emit nominal+1
     , handler_{std::move(handler)}  // The kit owns the control plane + stream paths + their wiring; the
     // listener delivers accepted stream audio to the tunnel (StreamRxAudioSink).
-    , kit_{
-          config_,
-          handler_,
-          talker_specs,
-          listener_specs,
-          SAMPLE_RATE,
-          initial_clock_source,
-          crf_clock_source_index,
-          media_clock_,
-          last_gptp_ns_,
-          udptun_.get(),
-          mem_resource_}
+    , kit_{AvbEntityKit::Params{
+          .config = config_,
+          .handler = handler_,
+          .talker_specs = talker_specs,
+          .listener_specs = listener_specs,
+          .sample_rate = SAMPLE_RATE,
+          .initial_clock_source = initial_clock_source,
+          .crf_clock_source_index = crf_clock_source_index,
+          .media_clock = media_clock_,
+          .audio_sink = udptun_.get(),
+          .memory_resource = mem_resource_,
+      }}
 {
     tones_.start(kit_, ToneSet::Defaults{.frequency_hz = config_.tone_freq_hz, .amplitude = config_.tone_amplitude});
 }
@@ -331,9 +331,10 @@ void AvbEntityAudioIO::process_packet(
 
 auto AvbEntityAudioIO::advance_media_clock(realtime::GptpClock0::time_point const wake) -> ptpclient::MediaClockGenerator::Emit
 {
-    // Publish the gPTP media time so the RX thread can judge LATE/EARLY_TIMESTAMP
-    // against gPTP (the reactor's own clock is monotonic, not gPTP).
-    last_gptp_ns_.store(realtime::GptpClock0::to_ns(wake), std::memory_order_relaxed);
+    // Tell the kit and the tunnel the wake's gPTP time, so the RX thread can judge
+    // LATE/EARLY_TIMESTAMP against gPTP (the reactor's own clock is monotonic, not gPTP).
+    kit_.tell_gptp_wake(wake);
+    udptun_->tell_gptp_wake(wake);
 
     // Deterministic, GPS-rate-pinned media clock: how many samples to emit
     // this tick (nominal +/- 1, paced to GPS) and the jitter-free presentation
