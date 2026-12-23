@@ -120,6 +120,7 @@ statusbar_add_module(
   avb_entity_milan_settings_file_test.cpp
   avb_entity_listener_bindings_test.cpp
   avb_entity_crf_clock_recovery_test.cpp
+  avb_entity_sequence_place_test.cpp
   avb_entity_timeline_move_test.cpp
   avb_entity_bridge_lane_test.cpp
   avb_entity_input_mix_test.cpp

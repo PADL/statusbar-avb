@@ -1510,6 +1510,14 @@ rendered and leaves the pair where it was, unless both networks were
 silent for as long; the pair moves there with the third in a row, from
 either network. A CRF pair takes its AVTPDUs by the same rule.
 
+Nearer than that, each network's `sequence_num` tells a wrong time from
+AVTPDUs that were lost (`SequencePlace`). Lost ones skip a
+`sequence_num`, and the next time moves on by the time of the ones
+missing. A time that moves on by anything else is out of place, and only
+that AVTPDU is left out. A CRF pair counts a disruption of its clock when
+AVTPDUs were lost on both networks, when `mr` toggled or when the time
+moved for good, and none for an AVTPDU that came with a wrong time.
+
 Interface 1's inputs join their pairs only while its offset can be
 trusted (`GptpOffsetGate`): measured, with a grandmaster on interface 1,
 and on one basis for a second, with no step followed and no grandmaster

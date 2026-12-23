@@ -39,12 +39,18 @@ class TimelineMove
         return (at_ns >= -MAX_TIME_NS) && (at_ns <= MAX_TIME_NS);
     }
 
+    /// How far apart two values are, whatever they are.
+    [[nodiscard]] static constexpr auto distance(int64_t const a, int64_t const b) noexcept -> uint64_t
+    {
+        auto const from = static_cast<uint64_t>(a);
+        auto const to = static_cast<uint64_t>(b);
+        return (b > a) ? (to - from) : (from - to);
+    }
+
     /// Whether @p at_ns is too far from @p last_ns to go on from it. Any two values.
     [[nodiscard]] static constexpr auto is_far(int64_t const last_ns, int64_t const at_ns) noexcept -> bool
     {
-        auto const last = static_cast<uint64_t>(last_ns);
-        auto const at = static_cast<uint64_t>(at_ns);
-        return ((at_ns > last_ns) ? (at - last) : (last - at)) > static_cast<uint64_t>(MAX_STEP_NS);
+        return distance(last_ns, at_ns) > static_cast<uint64_t>(MAX_STEP_NS);
     }
 
     /// Whether the time from @p last_ns to @p at_ns is about what the receiver's clock went on by

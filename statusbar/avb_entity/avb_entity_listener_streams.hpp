@@ -27,6 +27,7 @@
 
 #include "statusbar/avb_entity/avb_entity_input_routes.hpp"
 #include "statusbar/avb_entity/avb_entity_port_refusals.hpp"
+#include "statusbar/avb_entity/avb_entity_sequence_place.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_counters.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_port.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_sink.hpp"
@@ -114,9 +115,16 @@ struct ListenerStreamSlot
     bool pair_accepting{false};
     /// When the AVTPDU being offered was received, on the stream timeline. RX thread.
     avtp::Nanoseconds received{0};
+    /// The sequence_num of the AVTPDU being offered. RX thread.
+    uint8_t sequence{0};
+    /// On an input of a pair: which of its stream's AVTPDUs have a timestamp in its place. RX thread.
+    SequencePlace place{};
     /// On a pair's primary: the presentation time of the last AVTPDU the pair rendered (of a CRF pair,
     /// the first timestamp of the last it took). RX thread.
     std::optional<avtp::Nanoseconds> pair_last_pts{};
+    /// On a pair's primary: how far the pair's stream has been followed: pair_last_pts, or the place of an
+    /// AVTPDU after it that came with a wrong timestamp, and so was not lost. RX thread.
+    std::optional<avtp::Nanoseconds> pair_followed{};
     /// On a pair's primary: tells the pair moved to another place in time from one stray timestamp, which
     /// the pair takes no AVTPDU by. RX thread.
     TimelineMove pair_move{};

@@ -1077,6 +1077,77 @@ TEST(listener_two_interfaces, a_crf_pair_goes_on_after_a_stray_timestamp_and_fol
     }
 }
 
+// Milan v1.3 8.3.2.1.3: what disrupts a CRF pair's clock is AVTPDUs lost on both networks, which skip
+// sequence_num, or a time that moved for good. A wrong timestamp in the sequence, near or far, on one network
+// or on both, is neither: only that AVTPDU goes unused, and only while no other network has it right.
+TEST(listener_two_interfaces, a_crf_pair_tells_a_wrong_timestamp_from_lost_avtpdus)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    enum class Fault : uint8_t
+    {
+        none,
+        lost,
+        wrong,
+    };
+    struct Case
+    {
+        int64_t off{0};  ///< by how much a wrong timestamp is wrong
+        Fault first{Fault::none};
+        Fault second{Fault::none};
+        Fault before{Fault::none};  ///< of the AVTPDU before the faulty one, on both networks
+        size_t fed{40};
+        uint32_t disruptions{0};
+    };
+    constexpr int64_t MS = 1'000'000;
+    constexpr int64_t FAULTY = 20;
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr avtp::Nanoseconds PERIOD{2 * MS};
+    for (Case const& c :
+         {Case{},
+          Case{.first = Fault::lost},
+          Case{.first = Fault::lost, .second = Fault::lost, .fed = 39, .disruptions = 1},
+          Case{.off = 10 * MS, .first = Fault::wrong},
+          Case{.off = -10 * MS, .first = Fault::wrong},
+          Case{.off = 10 * MS, .first = Fault::wrong, .second = Fault::wrong, .fed = 39},
+          Case{.off = -10 * MS, .first = Fault::wrong, .second = Fault::wrong, .fed = 39},
+          Case{.off = 10'000 * MS, .first = Fault::wrong, .second = Fault::wrong, .fed = 39},
+          Case{.off = -10'000 * MS, .first = Fault::wrong, .second = Fault::wrong, .fed = 39},
+          Case{.off = 10 * MS, .first = Fault::wrong, .second = Fault::lost, .fed = 39},
+          Case{
+              .off = 10 * MS, .first = Fault::wrong, .second = Fault::wrong, .before = Fault::lost, .fed = 38, .disruptions = 1}}) {
+        auto donor = make_two_interface_donor();
+        std::atomic<int64_t> gptp{0};
+        ListenerStreams ls{1'000'000, 48'000, donor->components(), gptp, nullptr};
+        EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+        EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+        ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+        ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+        std::vector<uint64_t> fed{};
+        ls.set_crf(1, StreamCrfFn{[&fed](uint64_t const ts, uint16_t, int64_t, bool, uint32_t) { fed.push_back(ts); }});
+        auto const offer = [&ls, &c, NOW, PERIOD](ieee::Eui64 const& stream, int64_t const k, Fault const fault) {
+            if (fault == Fault::lost) {
+                return;
+            }
+            auto const at = NOW + (PERIOD * k) + avtp::Nanoseconds{fault == Fault::wrong ? c.off : 0};
+            auto frame = crf_frame_at(stream, static_cast<uint64_t>(at.count()));
+            frame.at(2) = static_cast<uint8_t>(k + 240);  // sequence_num, over its wrap
+            ls.on_stream_rx_frame(frame, NOW + (PERIOD * k));
+        };
+        uint32_t before = 0;
+        for (int64_t k = 0; k < 40; ++k) {
+            Fault const other = (k == (FAULTY - 1)) ? c.before : Fault::none;
+            offer(STREAM_2, k, k == FAULTY ? c.first : other);
+            offer(STREAM_1, k, k == FAULTY ? c.second : other);
+            before = k == 0 ? ls.crf_media_clock_events(1).value_or(0) : before;
+        }
+        EXPECT_EQ(fed.size(), c.fed);
+        EXPECT_EQ(ls.crf_media_clock_events(1).value_or(0) - before, c.disruptions);
+        EXPECT_TRUE(std::ranges::all_of(
+            fed, [NOW, PERIOD](uint64_t const ts) { return ((static_cast<int64_t>(ts) - NOW.count()) % PERIOD.count()) == 0; }));
+        EXPECT_TRUE(std::ranges::is_sorted(fed) && (fed.back() == static_cast<uint64_t>((NOW + (PERIOD * 39)).count())));
+    }
+}
+
 // Both networks silent for longer than a stray is told by, and one of them back: the pair takes its first
 // AVTPDU, for the time that went by is what its timestamp moved on by. It is one disruption.
 TEST(listener_two_interfaces, a_pair_goes_on_at_once_after_both_networks_were_silent)
@@ -1145,6 +1216,43 @@ TEST(listener_two_interfaces, an_audio_pair_goes_on_after_a_stray_presentation_t
         }
         EXPECT_TRUE(rendered.size() == 8 && rendered.at(3) == at(5) + stray && rendered.back() == at(9) + stray);
     }
+}
+
+// A presentation time 10 ms wrong is near enough to go on from, and the audio after it is good: the pair
+// leaves out that one AVTPDU of the 80 that would have looked old after it.
+TEST(listener_two_interfaces, an_audio_pair_leaves_out_one_avtpdu_with_a_near_wrong_time)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr avtp::Nanoseconds PACKET{125'000};
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    auto primary = make_aaf_spec(0);
+    primary.redundant_peer = 1;
+    auto secondary = make_aaf_spec(1);
+    secondary.avb_interface_index = 1;
+    secondary.redundant_peer = 0;
+    EXPECT_TRUE(ls.open_stream(primary).has_value());
+    EXPECT_TRUE(ls.open_stream(secondary).has_value());
+    ls.on_listener_connected(0, STREAM_1, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    std::vector<avtp::Nanoseconds> rendered{};
+    ls.set_consume_timed(0, [&rendered](uint8_t const ch, std::span<float const>, avtp::Nanoseconds const pts, avtp::Nanoseconds) {
+        if (ch == 0) {
+            rendered.push_back(pts);
+        }
+    });
+    AafTalker one{.stream_id = STREAM_1};
+    AafTalker two{.stream_id = STREAM_2};
+    auto const at = [NOW, PACKET](int64_t const k) { return NOW + avtp::Nanoseconds{2'000'000} + (PACKET * k); };
+    for (int64_t k = 0; k < 100; ++k) {
+        avtp::Nanoseconds const wrong{k == 10 ? 10'000'000 : 0};
+        ls.on_stream_rx_frame(one.packet(at(k) + wrong), NOW + (PACKET * k));
+        ls.on_stream_rx_frame(two.packet(at(k) + wrong), NOW + (PACKET * k));
+    }
+    EXPECT_EQ(rendered.size(), size_t{99});
+    EXPECT_TRUE(std::ranges::is_sorted(rendered) && (rendered.back() == at(99)));
 }
 
 // Milan v1.3 4.4.2.3 with 8.3.2.1.3: a CRF pair's clock is recovered from whichever stream is active. One
