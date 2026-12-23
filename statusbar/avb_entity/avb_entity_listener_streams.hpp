@@ -248,6 +248,15 @@ struct ListenerStreams
             ? interface_time_offset_ns_.at(avb_interface).load(std::memory_order_acquire)
             : 0;
     }
+    /// set_interface_time_offset() with the offset as the duration it is. Refused, changing nothing:
+    /// invalid_argument for an index past the last, result_out_of_range for an offset past
+    /// MAX_INTERFACE_TIME_OFFSET either way. What this refuses, the bare form leaves out.
+    [[nodiscard]] auto set_interface_time_offset(uint16_t avb_interface, realtime::Nanoseconds offset) noexcept -> Status;
+    /// interface_time_offset() as a duration: zero for an interface never told any.
+    [[nodiscard]] auto interface_offset(uint16_t const avb_interface) const noexcept -> realtime::Nanoseconds
+    {
+        return realtime::Nanoseconds{interface_time_offset(avb_interface)};
+    }
 
     /// What the listener holds (MemoryMap).
     void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;

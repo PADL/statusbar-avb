@@ -2310,6 +2310,38 @@ TEST(avb_entity_kit_crf, the_recovery_follows_the_input_the_crf_clock_source_loc
     EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{1});
 }
 
+// The listener takes an AVB interface's time offset as a duration and gives it back as one, and the
+// bare forms read the same value. One past its limit either way, or for an interface past the last,
+// is refused and changes nothing, in the bare form too.
+TEST(avb_entity_kit_crf, the_listener_takes_an_interface_s_time_offset_as_a_duration_and_refuses_one_past_its_limit)
+{
+    using statusbar::realtime::Nanoseconds;
+    KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
+    auto* const ls = kit->listener();
+    EXPECT_TRUE(ls != nullptr);
+    if (ls == nullptr) {
+        return;
+    }
+    EXPECT_TRUE(ls->interface_offset(0) == Nanoseconds{0});
+    EXPECT_TRUE(ls->set_interface_time_offset(0, Nanoseconds{-4'200}).has_value());
+    EXPECT_TRUE(ls->interface_offset(0) == Nanoseconds{-4'200});
+    EXPECT_EQ(ls->interface_time_offset(0), -4'200);
+    ls->set_interface_time_offset(0, 310);
+    EXPECT_TRUE(ls->interface_offset(0) == Nanoseconds{310});
+
+    for (int64_t const sign : {int64_t{1}, int64_t{-1}}) {
+        Nanoseconds const most = statusbar::avb_entity::MAX_INTERFACE_TIME_OFFSET * sign;
+        EXPECT_TRUE(ls->set_interface_time_offset(0, most).has_value());
+        auto const refused = ls->set_interface_time_offset(0, most + Nanoseconds{sign});
+        EXPECT_TRUE(!refused.has_value() && refused.error() == std::errc::result_out_of_range);
+        ls->set_interface_time_offset(0, (most + Nanoseconds{sign}).count());
+        EXPECT_TRUE(ls->interface_offset(0) == most);
+    }
+    auto const no_interface = ls->set_interface_time_offset(nanoavb::MAX_AVB_INTERFACES, Nanoseconds{7});
+    EXPECT_TRUE(!no_interface.has_value() && no_interface.error() == std::errc::invalid_argument);
+    EXPECT_TRUE(ls->interface_offset(nanoavb::MAX_AVB_INTERFACES) == Nanoseconds{0});
+}
+
 // Milan v1.3 4.4.2.3: the listener's media clock free-wheels while the stream's timestamps are uncertain.
 // start() binds the CRF recovery's hold to the input it follows: told to hold, it goes on from a timestamp
 // a second later with what it had, where with no hold timestamps that far apart start it afresh.

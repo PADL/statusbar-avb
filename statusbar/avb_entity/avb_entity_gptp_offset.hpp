@@ -20,8 +20,8 @@
 /// no reading (a PHC whose bridge is not healthy) the offset in force is
 /// held.
 ///
-/// Nanosecond counts stay in int64: the readings are subtracted before
-/// anything else is done with them.
+/// The readings are kept as int64 nanosecond counts: the two instants of a
+/// pair are subtracted before anything else is done with them.
 
 #include "statusbar/avb_entity/avb_entity_timeline_move.hpp"
 #include "statusbar/sg14/inplace_vector.h"
@@ -51,18 +51,32 @@ class GptpOffsetTracker
     /// leaves as it was.
     auto tell(int64_t const gptp0_ns, int64_t const gptp1_ns) noexcept -> int64_t
     {
-        int64_t const reading = gptp1_ns - gptp0_ns;
-        if (offset_ && is_far(*offset_, reading)) {
-            tell_far(reading);
-            return *offset_;
-        }
-        far_.clear();
-        take(reading);
+        tell_reading(gptp1_ns - gptp0_ns);
         return *offset_;
     }
 
-    /// The offset in force, nanoseconds to add to interface 0's gPTP time for the other's; nullopt
-    /// before the first reading.
+    /// One pair of readings at one instant, as the gPTP instants they are: the media clock's
+    /// interface, and the other. A pair whose difference cannot be held is left out. Returns the
+    /// offset in force after it, nothing while there is none.
+    auto tell(realtime::GptpClock0::time_point const media, realtime::GptpClock0::time_point const other) noexcept
+        -> std::optional<realtime::Nanoseconds>
+    {
+        auto const reading = realtime::checked_subtract(
+            realtime::Nanoseconds{realtime::GptpClock0::to_ns(other)}, realtime::Nanoseconds{realtime::GptpClock0::to_ns(media)});
+        if (reading) {
+            tell_reading(reading->count());
+        }
+        return offset();
+    }
+
+    /// The offset in force, to add to the media clock's gPTP time for the other interface's;
+    /// nothing before the first reading.
+    [[nodiscard]] auto offset() const noexcept -> std::optional<realtime::Nanoseconds>
+    {
+        return offset_ ? std::optional{realtime::Nanoseconds{*offset_}} : std::nullopt;
+    }
+
+    /// offset() in bare nanoseconds.
     [[nodiscard]] auto offset_ns() const noexcept -> std::optional<int64_t> { return offset_; }
 
     /// The steps followed so far.
@@ -73,6 +87,17 @@ class GptpOffsetTracker
     [[nodiscard]] static constexpr auto is_far(int64_t const a, int64_t const b) noexcept -> bool
     {
         return TimelineMove::distance(a, b) > static_cast<uint64_t>(STEP_NS);
+    }
+
+    /// One reading, the other interface's time less the media clock's.
+    void tell_reading(int64_t const reading) noexcept
+    {
+        if (offset_ && is_far(*offset_, reading)) {
+            tell_far(reading);
+            return;
+        }
+        far_.clear();
+        take(reading);
     }
 
     /// A reading far from the offset in force: kept beside the far ones before it while it goes

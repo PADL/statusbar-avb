@@ -512,44 +512,83 @@ struct TalkerStreams
     [[nodiscard]] auto presentation_for(TalkerStreamSlot const& slot, uint64_t const sample_index) const noexcept
         -> realtime::GptpClock0::time_point
     {
-        return presentation_for(sample_index) + realtime::Nanoseconds{presentation_shift(slot.spec.index)} +
-            realtime::Nanoseconds{interface_time_offset(slot.spec.avb_interface_index)};
+        return presentation_for(sample_index) + stream_shift(slot.spec.index) + interface_offset(slot.spec.avb_interface_index);
     }
 
     /// Stream output @p stream_index presents its samples @p shift_ns later than the media clock
     /// has them (earlier when negative). The media clock carries one presentation time offset for
     /// every stream; a stream given its own (SET_MAX_TRANSIT_TIME, IEEE 1722.1-2021 Clause 7.4.77)
     /// is shifted by the difference, in its AVTP timestamps and in a CRF stream's timestamps
-    /// alike. Any thread; the media thread reads it for each AVTPDU.
+    /// alike. Refused, changing nothing: invalid_argument for an index past the last,
+    /// result_out_of_range for a shift past MAX_PRESENTATION_SHIFT either way, so that the sum made
+    /// for each AVTPDU needs no check. Any thread; the media thread reads it for each AVTPDU.
+    [[nodiscard]] auto set_presentation_shift(uint16_t const stream_index, realtime::Nanoseconds const shift) noexcept -> Status
+    {
+        if (stream_index >= presentation_shift_ns_.size()) {
+            return failure(std::errc::invalid_argument);
+        }
+        if (!is_within(shift, MAX_PRESENTATION_SHIFT)) {
+            return failure(std::errc::result_out_of_range);
+        }
+        presentation_shift_ns_[stream_index].store(shift.count(), std::memory_order_release);
+        return success();
+    }
+    /// The same in bare nanoseconds. What the typed form refuses is left out.
     void set_presentation_shift(uint16_t const stream_index, int64_t const shift_ns) noexcept
     {
-        if (stream_index < presentation_shift_ns_.size()) {
-            presentation_shift_ns_[stream_index].store(shift_ns, std::memory_order_release);
-        }
+        // Nothing to tell a caller of this form: a refused shift changes nothing, as an index past the last never did.
+        (void)set_presentation_shift(stream_index, realtime::Nanoseconds{shift_ns});
     }
-    /// The shift of stream output @p stream_index, 0 for one never given any.
+    /// The shift of stream output @p stream_index, zero for one never given any.
+    [[nodiscard]] auto stream_shift(uint16_t const stream_index) const noexcept -> realtime::Nanoseconds
+    {
+        return realtime::Nanoseconds{
+            stream_index < presentation_shift_ns_.size() ? presentation_shift_ns_[stream_index].load(std::memory_order_acquire)
+                                                         : 0};
+    }
     /// AVB interface @p avb_interface's gPTP time less the media clock's, in nanoseconds (GptpOffsetTracker):
     /// the timestamps of the streams on that interface carry it, presentation times and CRF events alike,
     /// so that they are on that interface's gPTP time (Milan v1.3 8.3.4). Interface 0's is 0 until it is
     /// told, the media clock then being on interface 0's gPTP time; an owner whose media clock keeps a
     /// timeline of its own tells interface 0's offset from it as well (ListenerStreams has the same). An
-    /// index past the last is ignored. Any thread; the media thread reads it per AVTPDU.
+    /// Refused, changing nothing: invalid_argument for an index past the last, result_out_of_range
+    /// for an offset past MAX_INTERFACE_TIME_OFFSET either way. Any thread; the media thread reads
+    /// it per AVTPDU.
+    [[nodiscard]] auto set_interface_time_offset(uint16_t const avb_interface, realtime::Nanoseconds const offset) noexcept
+        -> Status
+    {
+        if (avb_interface >= interface_time_offset_ns_.size()) {
+            return failure(std::errc::invalid_argument);
+        }
+        if (!is_within(offset, MAX_INTERFACE_TIME_OFFSET)) {
+            return failure(std::errc::result_out_of_range);
+        }
+        interface_time_offset_ns_.at(avb_interface).store(offset.count(), std::memory_order_release);
+        return success();
+    }
+    /// The same in bare nanoseconds. What the typed form refuses is left out.
     void set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
     {
-        if (avb_interface < interface_time_offset_ns_.size()) {
-            interface_time_offset_ns_.at(avb_interface).store(offset_ns, std::memory_order_release);
-        }
+        // Nothing to tell a caller of this form: a refused offset changes nothing, as an index past the last never did.
+        (void)set_interface_time_offset(avb_interface, realtime::Nanoseconds{offset_ns});
     }
+    /// The offset of AVB interface @p avb_interface, zero for one never told any.
+    [[nodiscard]] auto interface_offset(uint16_t const avb_interface) const noexcept -> realtime::Nanoseconds
+    {
+        return realtime::Nanoseconds{
+            avb_interface < interface_time_offset_ns_.size()
+                ? interface_time_offset_ns_.at(avb_interface).load(std::memory_order_acquire)
+                : 0};
+    }
+    /// interface_offset() in bare nanoseconds.
     [[nodiscard]] auto interface_time_offset(uint16_t const avb_interface) const noexcept -> int64_t
     {
-        return avb_interface < interface_time_offset_ns_.size()
-            ? interface_time_offset_ns_.at(avb_interface).load(std::memory_order_acquire)
-            : 0;
+        return interface_offset(avb_interface).count();
     }
+    /// stream_shift() in bare nanoseconds.
     [[nodiscard]] auto presentation_shift(uint16_t const stream_index) const noexcept -> int64_t
     {
-        return stream_index < presentation_shift_ns_.size() ? presentation_shift_ns_[stream_index].load(std::memory_order_acquire)
-                                                            : 0;
+        return stream_shift(stream_index).count();
     }
 
     /// Serialize + send one packet on a specific slot from @p src (interleaved,

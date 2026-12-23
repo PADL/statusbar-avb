@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory_resource>
 #include <optional>
 #include <span>
@@ -136,6 +137,74 @@ TEST(talker_presentation, a_stream_given_a_shift_presents_that_much_later_and_th
     // No such stream: nothing kept.
     talker.set_presentation_shift(static_cast<uint16_t>(avb_entity::MAX_ENTITY_STREAMS), 7);
     EXPECT_EQ(talker.presentation_shift(static_cast<uint16_t>(avb_entity::MAX_ENTITY_STREAMS)), 0);
+}
+
+// A shift and an offset are durations, taken and given back as such, and the bare forms read the same
+// values. A stream on an interface with an offset carries both.
+TEST(talker_presentation, a_shift_and_an_offset_are_taken_and_given_as_durations)
+{
+    using realtime::Nanoseconds;
+    ptpclient::MediaClockGenerator mc{};
+    uint64_t const index = advance_media_clock(mc, /*t0_ns=*/1'000'000'000ULL, /*nominal=*/12, /*ticks=*/10);
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, nullptr};
+    avb_entity::TalkerStreamSlot three{};
+    three.spec.index = 3;
+    EXPECT_TRUE(talker.stream_shift(3) == Nanoseconds{0});
+    EXPECT_TRUE(talker.interface_offset(0) == Nanoseconds{0});
+
+    EXPECT_TRUE(talker.set_presentation_shift(3, Nanoseconds{-500'000}).has_value());
+    EXPECT_TRUE(talker.set_interface_time_offset(0, Nanoseconds{7'000}).has_value());
+    EXPECT_TRUE(talker.stream_shift(3) == Nanoseconds{-500'000});
+    EXPECT_TRUE(talker.interface_offset(0) == Nanoseconds{7'000});
+    EXPECT_EQ(talker.presentation_shift(3), -500'000);
+    EXPECT_EQ(talker.interface_time_offset(0), 7'000);
+    EXPECT_TRUE(talker.stream_shift(4) == Nanoseconds{0});
+    EXPECT_TRUE(talker.presentation_for(three, index) == talker.presentation_for(index) - Nanoseconds{493'000});
+
+    // What the bare forms are given reads back as a duration.
+    talker.set_presentation_shift(3, 250);
+    talker.set_interface_time_offset(0, -90);
+    EXPECT_TRUE(talker.stream_shift(3) == Nanoseconds{250});
+    EXPECT_TRUE(talker.interface_offset(0) == Nanoseconds{-90});
+}
+
+// The sum made for each AVTPDU is not checked, so what could overflow it is refused when it is set: a
+// shift or an offset past its limit, either way. The limit itself is taken. A refused one changes
+// nothing, in the bare form too, and neither does one for an index past the last.
+TEST(talker_presentation, a_shift_or_an_offset_past_its_limit_is_refused_and_changes_nothing)
+{
+    using realtime::Nanoseconds;
+    ptpclient::MediaClockGenerator mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, nullptr};
+    for (int64_t const sign : {int64_t{1}, int64_t{-1}}) {
+        Nanoseconds const most_shift = avb_entity::MAX_PRESENTATION_SHIFT * sign;
+        Nanoseconds const most_offset = avb_entity::MAX_INTERFACE_TIME_OFFSET * sign;
+        EXPECT_TRUE(talker.set_presentation_shift(3, most_shift).has_value());
+        EXPECT_TRUE(talker.set_interface_time_offset(0, most_offset).has_value());
+        auto const shift = talker.set_presentation_shift(3, most_shift + Nanoseconds{sign});
+        auto const offset = talker.set_interface_time_offset(0, most_offset + Nanoseconds{sign});
+        EXPECT_TRUE(!shift.has_value() && shift.error() == std::errc::result_out_of_range);
+        EXPECT_TRUE(!offset.has_value() && offset.error() == std::errc::result_out_of_range);
+        talker.set_presentation_shift(3, (most_shift + Nanoseconds{sign}).count());
+        talker.set_interface_time_offset(0, (most_offset + Nanoseconds{sign}).count());
+        EXPECT_TRUE(talker.stream_shift(3) == most_shift);
+        EXPECT_TRUE(talker.interface_offset(0) == most_offset);
+    }
+    talker.set_interface_time_offset(0, std::numeric_limits<int64_t>::min());
+    EXPECT_TRUE(talker.interface_offset(0) == -avb_entity::MAX_INTERFACE_TIME_OFFSET);
+
+    auto const no_stream = talker.set_presentation_shift(static_cast<uint16_t>(avb_entity::MAX_ENTITY_STREAMS), Nanoseconds{7});
+    auto const no_interface = talker.set_interface_time_offset(nanoavb::MAX_AVB_INTERFACES, Nanoseconds{7});
+    EXPECT_TRUE(!no_stream.has_value() && no_stream.error() == std::errc::invalid_argument);
+    EXPECT_TRUE(!no_interface.has_value() && no_interface.error() == std::errc::invalid_argument);
+    EXPECT_TRUE(talker.stream_shift(static_cast<uint16_t>(avb_entity::MAX_ENTITY_STREAMS)) == Nanoseconds{0});
+    EXPECT_TRUE(talker.interface_offset(nanoavb::MAX_AVB_INTERFACES) == Nanoseconds{0});
+
+    // The latest stream time moved by the most of both is the last time there is.
+    auto const last = avb_entity::MAX_STREAM_TIME + avb_entity::MAX_INTERFACE_TIME_OFFSET + avb_entity::MAX_PRESENTATION_SHIFT;
+    EXPECT_EQ(last.count(), std::numeric_limits<int64_t>::max());
 }
 
 // The regression itself: after the clock has been running ~1 s, a CRF PDU based

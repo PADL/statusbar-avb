@@ -230,6 +230,43 @@ TEST(interface_watch, the_time_offset_reaches_an_entity_that_takes_one)
     entity_set_interface_time_offset(ignores, 1, 5);  // compiles to nothing
 }
 
+// The time offset as a duration reaches an entity that takes it so, with what the entity says of it; one
+// that takes none says nothing against it.
+TEST(interface_watch, the_time_offset_as_a_duration_reaches_an_entity_and_its_answer_comes_back)
+{
+    using statusbar::avb_entity::entity_set_interface_time_offset;
+    using statusbar::realtime::Nanoseconds;
+    struct Takes
+    {
+        uint16_t avb_interface{0};
+        Nanoseconds offset{0};
+        int64_t bare_ns{0};
+        [[nodiscard]] auto set_interface_time_offset(uint16_t const i, Nanoseconds const told) noexcept -> statusbar::Status
+        {
+            if (told > Nanoseconds{1'000'000}) {
+                return statusbar::failure(std::errc::result_out_of_range);
+            }
+            avb_interface = i;
+            offset = told;
+            return statusbar::success();
+        }
+        void set_interface_time_offset(uint16_t, int64_t const ns) noexcept { bare_ns = ns; }
+    } takes{};
+    EXPECT_TRUE(entity_set_interface_time_offset(takes, 1, Nanoseconds{-4'200}).has_value());
+    EXPECT_EQ(takes.avb_interface, uint16_t{1});
+    EXPECT_TRUE(takes.offset == Nanoseconds{-4'200});
+    EXPECT_EQ(takes.bare_ns, int64_t{0});  // the duration went to the form that takes durations
+    auto const refused = entity_set_interface_time_offset(takes, 1, Nanoseconds{2'000'000});
+    EXPECT_TRUE(!refused.has_value() && refused.error() == std::errc::result_out_of_range);
+    EXPECT_TRUE(takes.offset == Nanoseconds{-4'200});
+    entity_set_interface_time_offset(takes, 1, int64_t{77});
+    EXPECT_EQ(takes.bare_ns, int64_t{77});
+    struct Ignores
+    {
+    } ignores{};
+    EXPECT_TRUE(entity_set_interface_time_offset(ignores, 1, Nanoseconds{5}).has_value());
+}
+
 // Whether an interface's inputs are usable reaches an entity that gates them, and is nothing to one that does not.
 TEST(interface_watch, whether_an_interface_is_usable_reaches_an_entity_that_gates_its_pairs)
 {

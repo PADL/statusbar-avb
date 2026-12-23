@@ -14,7 +14,9 @@
 /// the grandmaster edge and the gPTP lock timeout.
 
 #include "statusbar/nanoavb/nanoavb.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/status/status.hpp"
 
 #include <algorithm>
 #include <array>
@@ -96,6 +98,18 @@ void entity_timeout(Entity& entity, uint16_t const i, sm::TimePoint const time)
 
 /// AVB interface @p i's gPTP time less interface 0's, in nanoseconds, to @p entity's streams on it, for an
 /// entity that runs streams on more than one (set_interface_time_offset); nothing for any other.
+/// What the entity said of it; success from one that takes no offset.
+template <typename Entity>
+[[nodiscard]] auto entity_set_interface_time_offset(Entity& entity, uint16_t const i, realtime::Nanoseconds const offset) -> Status
+{
+    if constexpr (requires { entity.set_interface_time_offset(uint16_t{}, realtime::Nanoseconds{}); }) {
+        return entity.set_interface_time_offset(i, offset);
+    } else {
+        return success();
+    }
+}
+
+/// The same in bare nanoseconds, to an entity that takes them so.
 template <typename Entity>
 void entity_set_interface_time_offset(Entity& entity, uint16_t const i, int64_t const offset_ns)
 {

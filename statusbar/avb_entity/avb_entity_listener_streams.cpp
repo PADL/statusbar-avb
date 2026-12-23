@@ -107,9 +107,20 @@ void ListenerStreams::set_interface_usable(uint16_t const avb_interface, bool co
 
 void ListenerStreams::set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
 {
-    if (avb_interface < interface_time_offset_ns_.size()) {
-        interface_time_offset_ns_.at(avb_interface).store(offset_ns, std::memory_order_release);
+    // Nothing to tell a caller of this form: a refused offset changes nothing, as an index past the last never did.
+    (void)set_interface_time_offset(avb_interface, realtime::Nanoseconds{offset_ns});
+}
+
+auto ListenerStreams::set_interface_time_offset(uint16_t const avb_interface, realtime::Nanoseconds const offset) noexcept -> Status
+{
+    if (avb_interface >= interface_time_offset_ns_.size()) {
+        return failure(std::errc::invalid_argument);
     }
+    if (!is_within(offset, MAX_INTERFACE_TIME_OFFSET)) {
+        return failure(std::errc::result_out_of_range);
+    }
+    interface_time_offset_ns_.at(avb_interface).store(offset.count(), std::memory_order_release);
+    return success();
 }
 
 auto ListenerStreams::open_slot(StreamSpec const& spec) -> Status

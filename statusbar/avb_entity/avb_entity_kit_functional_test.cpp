@@ -8302,6 +8302,15 @@ TEST(avb_entity_kit_two_interfaces, the_time_offset_reaches_the_talker_and_the_l
     kit->set_interface_time_offset(1, -2'500);
     EXPECT_EQ(kit->talker().interface_time_offset(1), -2'500);
     EXPECT_TRUE(kit->listener() != nullptr && kit->listener()->interface_time_offset(1) == -2'500);
+    // As a duration it reaches both the same way, and one past the limit reaches neither.
+    using statusbar::realtime::Nanoseconds;
+    EXPECT_TRUE(kit->set_interface_time_offset(1, Nanoseconds{4'100}).has_value());
+    EXPECT_TRUE(kit->talker().interface_offset(1) == Nanoseconds{4'100});
+    EXPECT_TRUE(kit->listener() != nullptr && kit->listener()->interface_offset(1) == Nanoseconds{4'100});
+    auto const refused = kit->set_interface_time_offset(1, statusbar::avb_entity::MAX_INTERFACE_TIME_OFFSET + Nanoseconds{1});
+    EXPECT_TRUE(!refused.has_value() && refused.error() == std::errc::result_out_of_range);
+    EXPECT_TRUE(kit->talker().interface_offset(1) == Nanoseconds{4'100});
+    EXPECT_TRUE(kit->listener() != nullptr && kit->listener()->interface_offset(1) == Nanoseconds{4'100});
 
     // And whether interface 1's inputs may be rendered by their redundant pairs reaches the listener.
     EXPECT_TRUE(kit->listener() != nullptr && kit->listener()->interface_usable(1));

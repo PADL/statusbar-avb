@@ -834,10 +834,28 @@ class EntityMainLoop
         realtime::MonotonicRawClock::time_point const raw = realtime::read_monotonic_raw();
         realtime::GptpClock0::time_point const media = ctx.bridge->phc_line().load().to_other(raw).time;
         realtime::GptpClock0::time_point const interface_1 = clock.phc_line().load().to_other(raw).time;
-        int64_t const offset_ns =
-            interface_1_offset.tell(realtime::GptpClock0::to_ns(media), realtime::GptpClock0::to_ns(interface_1));
-        entity_set_interface_time_offset(entity, 1, offset_ns);
-        note_interface_1_offset(offset_ns);
+        if (auto const offset = interface_1_offset.tell(media, interface_1)) {
+            tell_interface_1_offset(*offset);
+        }
+    }
+
+    /// The offset in force to the entity's streams on interface 1, and a line for what is new of it.
+    void tell_interface_1_offset(realtime::Nanoseconds const offset)
+    {
+        Status const told = entity_set_interface_time_offset(entity, 1, offset);
+        note_interface_1_refusal(!told);
+        note_interface_1_offset(offset.count());
+    }
+
+    /// A line each time the entity begins to refuse interface 1's offset, or takes it again.
+    void note_interface_1_refusal(bool const refused)
+    {
+        if (interface_1_offset_refused == refused) {
+            return;
+        }
+        interface_1_offset_refused = refused;
+        logging::console().status(
+            "gPTP on AVB interface 1: the entity {} its offset", logging::static_str(refused ? "refuses" : "takes"));
     }
 
     /// Interface 1's inputs are kept from their redundant pairs until its offset can be trusted
@@ -1158,6 +1176,7 @@ class EntityMainLoop
     std::optional<bool> interface_1_usable_told{};
     uint64_t interface_1_steps_told{0};
     bool interface_1_offset_told{false};
+    bool interface_1_offset_refused{false};
 
     // Callback-duration histogram for the media timer: how long
     // process_audio() takes per wake (the timer's own stats() track only

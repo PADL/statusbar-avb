@@ -169,6 +169,11 @@ class AvbEntityToneGenerator
     [[nodiscard]] auto state_string(uint16_t const i) const -> std::string_view { return kit_.host().state_string(i); }
     [[nodiscard]] auto net_handlers(uint16_t const i) -> nanoavb::NanoAvbNetHandlers* { return kit_.host().net_handlers(i); }
     /// Interface @p i's gPTP time less interface 0's, for the timestamps of the streams on it (AvbEntityKit).
+    [[nodiscard]] auto set_interface_time_offset(uint16_t const i, realtime::Nanoseconds const offset) noexcept -> Status
+    {
+        return kit_.set_interface_time_offset(i, offset);
+    }
+    /// The same in bare nanoseconds. What the typed form refuses is left out.
     void set_interface_time_offset(uint16_t const i, int64_t const offset_ns) noexcept
     {
         kit_.set_interface_time_offset(i, offset_ns);

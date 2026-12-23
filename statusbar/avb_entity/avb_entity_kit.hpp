@@ -522,13 +522,20 @@ class AvbEntityKit
     /// reads there and the presentation times a redundant pair renders. The timeline is interface 0's gPTP
     /// time while interface 0's offset is left at 0; an owner with a timeline of its own tells interface
     /// 0's too, and holds the timeline through a step of the primary grandmaster by moving that offset
-    /// alone (ListenerStreams::set_interface_time_offset). Any thread.
+    /// alone (ListenerStreams::set_interface_time_offset). Refused, changing nothing, as the talker
+    /// refuses it: an index past the last, or an offset past MAX_INTERFACE_TIME_OFFSET. Any thread.
+    [[nodiscard]] auto set_interface_time_offset(uint16_t const avb_interface, realtime::Nanoseconds const offset) noexcept
+        -> Status
+    {
+        Status const told = talker_->set_interface_time_offset(avb_interface, offset);
+        // The listener takes what the talker takes: the two keep the same number of interfaces and the same limit.
+        return (told && (listener_ != nullptr)) ? listener_->set_interface_time_offset(avb_interface, offset) : told;
+    }
+    /// The same in bare nanoseconds. What the typed form refuses is left out.
     void set_interface_time_offset(uint16_t const avb_interface, int64_t const offset_ns) noexcept
     {
-        talker_->set_interface_time_offset(avb_interface, offset_ns);
-        if (listener_ != nullptr) {
-            listener_->set_interface_time_offset(avb_interface, offset_ns);
-        }
+        // Nothing to tell a caller of this form: a refused offset changes nothing, as an index past the last never did.
+        (void)set_interface_time_offset(avb_interface, realtime::Nanoseconds{offset_ns});
     }
     /// Whether the inputs on AVB interface @p avb_interface may be rendered by their redundant pairs
     /// (ListenerStreams::set_interface_usable): false while the interface's time offset is not to be

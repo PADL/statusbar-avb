@@ -156,6 +156,38 @@ TEST(gptp_offset, how_far_is_far)
     EXPECT_EQ(wide.steps(), uint64_t{1});
 }
 
+// The readings as the gPTP instants they are give the offset as a duration, the same one the bare
+// counts give. There is none before the first, and a pair whose difference cannot be held is left out.
+TEST(gptp_offset, readings_told_as_instants_give_the_offset_as_a_duration)
+{
+    using statusbar::realtime::GptpClock0;
+    using statusbar::realtime::Nanoseconds;
+    GptpOffsetTracker typed{};
+    GptpOffsetTracker bare{};
+    EXPECT_FALSE(typed.offset().has_value());
+    int64_t const jitter[] = {
+        -300, 0, 0, 100, -100, 40'000, 300, -200, 200, 5'000'000, 150, 9'000'000, 9'000'100, 9'000'050, 9'000'000};
+    int64_t k = 0;
+    for (auto const j : jitter) {
+        auto const told = typed.tell(GptpClock0::from_ns(at(k)), GptpClock0::from_ns(at(k) + 10'000 + j));
+        int64_t const bare_ns = bare.tell(at(k), at(k) + 10'000 + j);
+        EXPECT_TRUE(told == std::optional{Nanoseconds{bare_ns}});
+        EXPECT_TRUE(typed.offset() == told);
+        ++k;
+    }
+    EXPECT_EQ(typed.steps(), uint64_t{1});
+    EXPECT_EQ(typed.steps(), bare.steps());
+
+    // The two ends of time are further apart than a duration holds: that pair is as if it had not come.
+    GptpOffsetTracker wide{};
+    auto const first = GptpClock0::from_ns(std::numeric_limits<int64_t>::min());
+    auto const last = GptpClock0::from_ns(std::numeric_limits<int64_t>::max());
+    EXPECT_FALSE(wide.tell(first, last).has_value());
+    EXPECT_TRUE(wide.tell(GptpClock0::from_ns(at(0)), GptpClock0::from_ns(at(0) + 2'500)) == std::optional{Nanoseconds{2'500}});
+    EXPECT_TRUE(wide.tell(last, first) == std::optional{Nanoseconds{2'500}});
+    EXPECT_EQ(wide.steps(), uint64_t{0});
+}
+
 // Milan v1.3 Annex D: a redundant pair renders whichever network's AVTPDU comes first. An interface whose
 // offset is not yet to be trusted is kept from the pairs: until the offset has been measured on one
 // unchanged basis for the hold.

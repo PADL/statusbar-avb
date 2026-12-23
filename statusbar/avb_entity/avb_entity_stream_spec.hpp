@@ -41,11 +41,31 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
 
 namespace statusbar::avb_entity {
+
+/// The latest gPTP time a stream timestamp is made from or read as: just under 2^62 ns, in the
+/// year 2116.
+inline constexpr realtime::Nanoseconds MAX_STREAM_TIME{(int64_t{1} << 62U) - 1};
+/// The most a stream's presentation shift may be, either way: 2^33 ns, 8.6 s.
+inline constexpr realtime::Nanoseconds MAX_PRESENTATION_SHIFT{int64_t{1} << 33U};
+/// The most an AVB interface's time offset may be, either way. Any two gPTP times up to
+/// MAX_STREAM_TIME are less than this apart, bar the last 8.6 s.
+inline constexpr realtime::Nanoseconds MAX_INTERFACE_TIME_OFFSET{(int64_t{1} << 62U) - MAX_PRESENTATION_SHIFT.count()};
+// A time moved by the most of both still fits, so the sum made for each AVTPDU is not checked.
+static_assert(
+    MAX_STREAM_TIME.count() + MAX_INTERFACE_TIME_OFFSET.count() + MAX_PRESENTATION_SHIFT.count() ==
+    std::numeric_limits<int64_t>::max());
+
+/// Whether @p value is no further than @p most from zero, either way.
+[[nodiscard]] constexpr auto is_within(realtime::Nanoseconds const value, realtime::Nanoseconds const most) noexcept -> bool
+{
+    return (value >= -most) && (value <= most);
+}
 
 /// Stream kind decoded from the format word's AVTP subtype byte.
 enum class StreamKind : uint8_t
