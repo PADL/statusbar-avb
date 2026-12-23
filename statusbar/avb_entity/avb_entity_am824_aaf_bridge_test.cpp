@@ -26,6 +26,7 @@
 #include "statusbar/nanoavb/nanoavb_interfaces_test_support.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/test/test.hpp"
+#include "statusbar/test/test_temp_dir.hpp"
 
 #include <algorithm>
 #include <array>
@@ -732,9 +733,8 @@ TEST(am824_aaf_bridge, the_formats_a_pair_takes_are_both_saved)
     SKIP_WITHOUT_STATE_STORE();
     SKIP_WITHOUT_SECOND_AVB_INTERFACE();
     using atdecc::aem::DESCRIPTOR_STREAM_INPUT;
-    auto const dir = std::filesystem::temp_directory_path() / "statusbar_bridge_pair_formats_test";
-    std::filesystem::remove_all(dir);
-    std::filesystem::create_directories(dir);  // the package makes the state directory; the entity, its own in it
+    statusbar::test::TempDir const scratch{"bridge-pair-formats-test"};
+    auto const& dir = scratch.path();  // the package makes the state directory; the entity, its own in it
     auto config = redundant_bridge_config();
     config.state_dir = dir.string();
     BridgeUnderTest bridge{std::move(config), false, false};
@@ -755,7 +755,6 @@ TEST(am824_aaf_bridge, the_formats_a_pair_takes_are_both_saved)
         EXPECT_EQ(of(primary_in), two);
         EXPECT_EQ(of(secondary_in), two);
     }
-    std::filesystem::remove_all(dir);
 }
 
 // A format the peer's descriptor does not list is taken by neither (Milan v1.3 8.3.2.3.1).

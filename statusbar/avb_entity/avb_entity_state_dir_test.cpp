@@ -7,8 +7,10 @@
 #include "statusbar/avb_entity/avb_entity_user_names_file.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/test/test.hpp"
+#include "statusbar/test/test_temp_dir.hpp"
 
 #include <array>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -22,13 +24,12 @@ namespace {
 
 constexpr ieee::Eui64 ENTITY{0x2C, 0xCF, 0x67, 0xFF, 0xFE, 0x0A, 0x0B, 0x0C};
 
-/// An empty directory of this test's own under the temporary directory.
+/// An empty directory of this test's own under the temporary directory. What a test leaves of it
+/// goes when the test binary ends.
 auto fresh_dir(char const* const name) -> std::filesystem::path
 {
-    auto const dir = std::filesystem::temp_directory_path() / name;
-    std::filesystem::remove_all(dir);
-    std::filesystem::create_directories(dir);
-    return dir;
+    static std::deque<statusbar::test::TempDir> made;
+    return made.emplace_back(name).path();
 }
 
 constexpr ieee::Eui64 MODEL_A{0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x0A};

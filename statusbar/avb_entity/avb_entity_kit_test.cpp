@@ -38,6 +38,7 @@
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/test/test.hpp"
+#include "statusbar/test/test_temp_dir.hpp"
 
 #include <algorithm>
 #include <array>
@@ -338,10 +339,8 @@ TEST(avb_entity_kit_maap, the_range_file_holds_one_line_and_reads_back_what_was_
     EXPECT_FALSE(decode_maap_range("91e0f000fdff 2\n").has_value());  // runs off the pool's end
     EXPECT_TRUE(decode_maap_range("91e0f000fdff 1\n").has_value());
 
-    auto const dir = std::filesystem::temp_directory_path() / "statusbar-maap-range-test";
-    std::filesystem::create_directories(dir);
-    auto const path = (dir / "range").string();
-    std::filesystem::remove(path);
+    statusbar::test::TempDir const scratch{"maap-range-test"};
+    auto const path = (scratch.path() / "range").string();
     EXPECT_FALSE(load_maap_range(path).has_value());  // no file: a fresh draw
     EXPECT_TRUE(save_maap_range(path, range).has_value());
     EXPECT_TRUE(load_maap_range(path) == std::optional{range});
@@ -353,7 +352,6 @@ TEST(avb_entity_kit_maap, the_range_file_holds_one_line_and_reads_back_what_was_
         damaged << "not a range\n";
     }
     EXPECT_FALSE(load_maap_range(path).has_value());
-    std::filesystem::remove_all(dir);
 }
 
 // IEEE 1722-2025 Annex B.3: the streams have their addresses while the block is defended; each change of
