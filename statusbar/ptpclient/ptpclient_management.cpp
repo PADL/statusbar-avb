@@ -486,6 +486,16 @@ auto clock_synchronized(PtpManagementState const& state) noexcept -> bool
     return state.status == PtpManagementStatus::no_grandmaster && in(PortState::master) && !in(PortState::uncalibrated);
 }
 
+auto ptp4l_report_settled(PtpManagementState const& state) noexcept -> bool
+{
+    if (state.status == PtpManagementStatus::unreachable || !state.default_data_set.has_value()) {
+        return false;
+    }
+    auto const ports = std::min<size_t>(state.default_data_set->number_ports, MAX_PTP4L_PORTS);
+    return std::ranges::all_of(
+        std::span{state.port_states}.first(ports), [](std::optional<PortState> const& s) { return s.has_value(); });
+}
+
 void PtpManagementClient::notify_error(std::error_code const error)
 {
     if (!state_.error) {

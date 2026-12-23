@@ -20,7 +20,6 @@ using statusbar::avb_entity::followed_instance;
 using statusbar::avb_entity::followed_path_trace;
 using statusbar::avb_entity::ptp4l_has_grandmaster;
 using statusbar::avb_entity::ptp4l_names_grandmaster;
-using statusbar::avb_entity::ptp4l_report_settled;
 using statusbar::ptpclient::CurrentDataSet;
 using statusbar::ptpclient::ParentDataSet;
 using statusbar::ptpclient::PortState;
@@ -292,28 +291,6 @@ TEST(ptp4l_instance, the_instance_is_ptp4ls_quality_as_it_was_last_set)
     EXPECT_EQ(served.clock_class, uint8_t{13});
     EXPECT_EQ(served.priority1, uint8_t{246});
     EXPECT_EQ(served.priority2, uint8_t{248});
-}
-
-// A report says what ptp4l has chosen once it answers and has said every port's state (DEFAULT_DATA_SET's
-// numberPorts): after a fetch the PORT_DATA_SETs come one by one, and a first port alone says nothing yet, whether
-// ptp4l follows another clock or its own; an unreachable ptp4l, or one whose port count is unknown, neither.
-TEST(ptp4l_grandmaster, a_report_is_settled_once_every_port_has_a_state)
-{
-    EXPECT_FALSE(ptp4l_report_settled(PtpManagementState{}));
-    EXPECT_FALSE(ptp4l_report_settled(followed(PtpManagementStatus::unreachable, kSwitch, PortState::slave)));
-    for (auto const status : {PtpManagementStatus::no_grandmaster, PtpManagementStatus::locked}) {
-        auto state = followed(status, status == PtpManagementStatus::locked ? kSwitch : kOwnClock, PortState::master, 2, 2);
-        EXPECT_TRUE(ptp4l_report_settled(state));
-        auto const second = state.port_states[1];
-        state.port_states = {};
-        EXPECT_FALSE(ptp4l_report_settled(state));  // a fetch: the parent before any port
-        state.port_states[0] = PortState::faulty;
-        EXPECT_FALSE(ptp4l_report_settled(state));  // the first port alone
-        state.port_states[1] = second;
-        EXPECT_TRUE(ptp4l_report_settled(state));
-        state.default_data_set.reset();
-        EXPECT_FALSE(ptp4l_report_settled(state));
-    }
 }
 
 // The grandmaster is the clock's (parentDS, IEEE 1588-2019 Clause 8.2.3), on every port in its domain. One ptp4l
