@@ -48,6 +48,7 @@
 /// timestamps as counted rather than judging them from the time between.
 
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
+#include "statusbar/avb_entity/avb_entity_timeline_move.hpp"
 #include "statusbar/itc/itc_atomic_triple_buffer.hpp"
 #include "statusbar/ptpclient/ptpclient_freq_ratio.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
@@ -195,9 +196,13 @@ class CrfClockRecovery
         uint32_t event_rate_hz{48'000};
     };
 
-    /// Two timestamps further apart than this (PDUs lost, or the stream stopped and came back)
-    /// leave the count of events between them open: the estimate starts afresh.
-    static constexpr int64_t MAX_STEP_NS = 50'000'000;
+    /// Two timestamps further apart than this, either way, leave the count of events between them
+    /// open. When as much time went by between receiving them, the stream stopped and came back,
+    /// and the estimate starts afresh. Any other such timestamp is taken for a stray and ignored,
+    /// the estimate as it was; three in a row that go on from each other (TimelineMove) are the
+    /// stream in another place, after a step of the talker's gPTP time, and the estimate starts
+    /// afresh there.
+    static constexpr int64_t MAX_STEP_NS = TimelineMove::MAX_STEP_NS;
 
     /// The shortest step on_counted_timestamp() feeds the filter: an AM824 stream has a timestamp
     /// every SYT_INTERVAL samples (167 us at 96 kHz), and the filter is fed at the pace of a Milan
@@ -224,11 +229,12 @@ class CrfClockRecovery
 
     /// One received CRF timestamp with its local gPTP receive time. RX thread.
     /// A timestamp of the event the last one was of (or of an earlier one) is
-    /// counted and adds nothing to the rate.
+    /// counted and adds nothing to the rate. A stray one (MAX_STEP_NS) is as
+    /// if it had not come.
     void on_crf_timestamp(uint64_t const crf_timestamp_ns, int64_t const rx_gptp_ns)
     {
-        if (count_is_open(crf_timestamp_ns)) {
-            restart();
+        if (!has_place(crf_timestamp_ns, std::nullopt, rx_gptp_ns)) {
+            return;
         }
         ++samples_;
         count_events(crf_timestamp_ns);
@@ -240,13 +246,14 @@ class CrfClockRecovery
     /// @p event_index, a free-running count that wraps at 2^32 (an AM824 stream's samples, by its
     /// data block count), received at @p rx_gptp_ns. The events since the last timestamp are the
     /// difference of the two counts, so no jitter in the timestamps can miscount them. A count
-    /// that disagrees with the time between the two (the talker began its count again) starts
-    /// the estimate afresh, as a gap too long does. A timestamp of the event the last one was of,
-    /// or of an earlier time, is counted and adds nothing to the rate. RX thread.
+    /// that disagrees with the time between the two is taken as a timestamp too far away is: one
+    /// is a stray, three in a row that agree with each other are the talker's count begun again,
+    /// and the estimate starts afresh. A timestamp of the event the last one was of, or of an
+    /// earlier time, is counted and adds nothing to the rate. RX thread.
     void on_counted_timestamp(uint64_t const timestamp_ns, uint32_t const event_index, int64_t const rx_gptp_ns)
     {
-        if (count_is_open(timestamp_ns) || !count_agrees(timestamp_ns, event_index)) {
-            restart();
+        if (!has_place(timestamp_ns, event_index, rx_gptp_ns)) {
+            return;
         }
         ++samples_;
         take_counted(timestamp_ns, event_index);
@@ -299,7 +306,11 @@ class CrfClockRecovery
     /// timestamp, which is taken as the place to go on from: the time between is left out of the
     /// rate, and the filter is not started afresh however long it lasted. RX thread; any number of
     /// times.
-    void hold() noexcept { last_timestamp_ns_.reset(); }
+    void hold() noexcept
+    {
+        last_timestamp_ns_.reset();
+        forget_far();
+    }
 
     /// hold() as a ListenerStreams hold consumer: listener.set_timestamp_hold(index, recovery.make_hold()).
     /// The recovery must outlive the listener.
@@ -335,28 +346,101 @@ class CrfClockRecovery
         last_timestamp_ns_.reset();
         last_event_index_.reset();
         span_ = Span{};
+        forget_far();
     }
 
-    /// Whether the events between the last timestamp and @p timestamp_ns cannot be counted: the
-    /// two are too far apart, or the nominal rate changed in between.
-    [[nodiscard]] auto count_is_open(uint64_t const timestamp_ns) const noexcept -> bool
+    /// The far timestamps told so far are no row any more.
+    void forget_far() noexcept
     {
-        bool const far = last_timestamp_ns_.has_value() && static_cast<int64_t>(timestamp_ns - *last_timestamp_ns_) > MAX_STEP_NS;
-        return far || rate_in_use_hz_ != event_rate_hz_.load(std::memory_order_relaxed);
+        move_.clear();
+        far_.reset();
     }
 
-    /// Whether @p event_index lies about as far from the last count as @p timestamp_ns lies in time,
-    /// at the nominal rate: within a thousandth, and never fewer than two events (a clock is parts
-    /// per million off). Nothing to compare before the first, or with no rate to compare at.
-    [[nodiscard]] auto count_agrees(uint64_t const timestamp_ns, uint32_t const event_index) const noexcept -> bool
+    /// A timestamp as the stream gave it, with its count where the stream has one.
+    struct Told
     {
-        if (!last_timestamp_ns_.has_value() || !last_event_index_.has_value() || rate_in_use_hz_ == 0) {
+        uint64_t timestamp_ns{0};
+        std::optional<uint32_t> event_index{};
+        int64_t rx_gptp_ns{0};
+    };
+
+    /// Whether a timestamp is to be taken: it goes on from the last one, or it ends a gap or completes
+    /// a move and the estimate has started afresh for it. One that is not leaves everything as it was.
+    [[nodiscard]] auto has_place(
+        uint64_t const timestamp_ns, std::optional<uint32_t> const event_index, int64_t const rx_gptp_ns) noexcept -> bool
+    {
+        if (!TimelineMove::is_time(static_cast<int64_t>(timestamp_ns))) {
+            return false;
+        }
+        if (rate_in_use_hz_ != event_rate_hz_.load(std::memory_order_relaxed)) {
+            restart();
+        }
+        Told const told{.timestamp_ns = timestamp_ns, .event_index = event_index, .rx_gptp_ns = rx_gptp_ns};
+        bool const taken = goes_on_from(last_timestamp_ns_, last_event_index_, told) || ends_gap(told) || completes_move(told);
+        if (taken) {
+            forget_far();
+            last_rx_gptp_ns_ = rx_gptp_ns;
+        }
+        return taken;
+    }
+
+    /// Whether @p told is the first after a gap in the stream (TimelineMove::is_gap), and the
+    /// estimate started afresh if so.
+    [[nodiscard]] auto ends_gap(Told const& told) noexcept -> bool
+    {
+        auto const last = static_cast<int64_t>(last_timestamp_ns_.value_or(told.timestamp_ns));
+        auto const at = static_cast<int64_t>(told.timestamp_ns);
+        bool const gap = TimelineMove::is_far(last, at) && TimelineMove::is_gap(last, at, last_rx_gptp_ns_, told.rx_gptp_ns);
+        if (gap) {
+            restart();
+        }
+        return gap;
+    }
+
+    /// Whether the far timestamp @p told completes a move, and the estimate started afresh if so.
+    /// The timestamps of one AVTPDU come with one receive time and count once: they are one
+    /// packet's word.
+    [[nodiscard]] auto completes_move(Told const& told) noexcept -> bool
+    {
+        if (far_.has_value() && (far_->rx_gptp_ns == told.rx_gptp_ns)) {
+            return false;
+        }
+        if (far_.has_value() && !goes_on_from(far_->timestamp_ns, far_->event_index, told)) {
+            move_.clear();
+        }
+        far_ = told;
+        bool const moved = move_.confirms(static_cast<int64_t>(told.timestamp_ns));
+        if (moved) {
+            restart();
+        }
+        return moved;
+    }
+
+    /// Whether the events from a timestamp @p from_ns, of count @p from_index, to @p told can be
+    /// counted: the two are near in time and their counts agree with it. So from none at all.
+    [[nodiscard]] auto goes_on_from(
+        std::optional<uint64_t> const from_ns, std::optional<uint32_t> const from_index, Told const& told) const noexcept -> bool
+    {
+        if (!from_ns.has_value()) {
             return true;
         }
-        auto const step_ns = static_cast<int64_t>(timestamp_ns - *last_timestamp_ns_);
+        auto const from = static_cast<int64_t>(*from_ns);
+        auto const at = static_cast<int64_t>(told.timestamp_ns);
+        if (TimelineMove::is_far(from, at)) {
+            return false;
+        }
+        bool const counted = from_index.has_value() && told.event_index.has_value();
+        return !counted || count_agrees(at - from, *told.event_index - *from_index);
+    }
+
+    /// Whether @p events, a difference of two counts, is about what @p step_ns holds at the nominal
+    /// rate: within a thousandth, and never fewer than two events (a clock is parts per million
+    /// off). So with no rate to compare at.
+    [[nodiscard]] auto count_agrees(int64_t const step_ns, uint32_t const events) const noexcept -> bool
+    {
         double const expected = static_cast<double>(step_ns) * static_cast<double>(rate_in_use_hz_) * 1e-9;
-        auto const counted = static_cast<double>(static_cast<int32_t>(event_index - *last_event_index_));
-        return std::abs(counted - expected) <= std::max(2.0, std::abs(expected) * 1e-3);
+        auto const counted = static_cast<double>(static_cast<int32_t>(events));
+        return (rate_in_use_hz_ == 0) || (std::abs(counted - expected) <= std::max(2.0, std::abs(expected) * 1e-3));
     }
 
     /// The counted events from the last timestamp fed to @p timestamp_ns into the filter once they
@@ -433,6 +517,9 @@ class CrfClockRecovery
     uint32_t rate_in_use_hz_;
     std::optional<uint64_t> last_timestamp_ns_{};
     std::optional<uint32_t> last_event_index_{};  ///< the count of the last timestamp, on_counted_timestamp() only
+    TimelineMove move_{};
+    int64_t last_rx_gptp_ns_{0};  ///< when the last timestamp taken was received
+    std::optional<Told> far_{};   ///< the last timestamp that did not go on from last_timestamp_ns_, while there is a row
     Span span_{};
     uint64_t samples_{0};
     itc::AtomicTripleBuffer<Estimate> published_{};

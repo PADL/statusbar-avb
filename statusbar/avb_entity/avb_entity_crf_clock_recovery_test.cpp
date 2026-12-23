@@ -11,6 +11,7 @@
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -293,6 +294,102 @@ TEST(crf_recovery, timestamps_too_far_apart_to_count_between_start_the_estimate_
     EXPECT_TRUE(std::abs(f.recovery.estimate().r - f.ratio) < 1e-7);
 }
 
+namespace {
+
+/// The far timestamps a stray may be: 10 s and a year either way, just past the step, and values that
+/// are no gPTP time at all.
+constexpr std::array<uint64_t, 8> STRAY_OFFSETS{
+    10'000'000'000ULL,
+    0ULL - 10'000'000'000ULL,
+    31'536'000'000'000'000ULL,
+    0ULL - 31'536'000'000'000'000ULL,
+    55'000'000ULL,
+    0ULL - 55'000'000ULL,
+    1ULL << 63U,
+    (1ULL << 63U) - 1U};
+
+/// As CrfClockEstimate, field for field.
+[[nodiscard]] auto same_estimate(CrfClockEstimate const& a, CrfClockEstimate const& b) -> bool
+{
+    bool const rate = (a.r == b.r) && (a.locked == b.locked) && (a.samples == b.samples);
+    return rate && (a.filtered_offset_ns == b.filtered_offset_ns) && (a.anchor_timestamp_ns == b.anchor_timestamp_ns);
+}
+
+}  // namespace
+
+// One wrong timestamp, or two, is as if it had not come: the estimate is, bit for bit, the one of a
+// recovery that never saw it, then and ever after.
+TEST(crf_recovery, a_stray_timestamp_is_as_if_it_had_not_come)
+{
+    for (uint64_t const offset : STRAY_OFFSETS) {
+        CrfClockRecovery with{};
+        CrfClockRecovery without{};
+        int64_t rx = 1'795'000'000'000'000'000;
+        for (int i = 0; i < 2000; ++i, rx += kRxStep) {
+            auto const event = static_cast<uint64_t>(rx + 1'000'000 + ((rx % 1'000'000'000) / 20'000));
+            if (i % 100 == 50 || i % 100 == 51) {
+                with.on_crf_timestamp(event + offset, rx);
+                EXPECT_TRUE(same_estimate(with.estimate(), without.estimate()));
+                continue;
+            }
+            with.on_crf_timestamp(event, rx);
+            without.on_crf_timestamp(event, rx);
+        }
+        auto const est = with.estimate();
+        EXPECT_TRUE(est.locked);
+        EXPECT_TRUE(same_estimate(est, without.estimate()));
+    }
+}
+
+// Strays that agree with each other are still strays while good timestamps come between them.
+TEST(crf_recovery, wrong_timestamps_between_good_ones_are_no_move)
+{
+    CrfClockRecovery rec{};
+    drive(rec, 1.0, 1'000'000, 100);
+    for (int i = 0; i < 200; ++i) {
+        int64_t const rx = 1'000'000'000 + ((100 + int64_t{i}) * kRxStep);
+        rec.on_crf_timestamp(static_cast<uint64_t>(rx + 10'000'000'000), rx);
+        rec.on_crf_timestamp(static_cast<uint64_t>(rx + 1'000'000), rx + 1);
+        EXPECT_TRUE(rec.estimate().locked);
+    }
+    EXPECT_EQ(rec.estimate().samples, 300U);
+}
+
+// The timestamps of one AVTPDU are one packet's word: however many it carries, it makes no move.
+TEST(crf_recovery, one_avtpdu_of_wrong_timestamps_is_no_move)
+{
+    CrfClockRecovery rec{};
+    drive(rec, 1.0, 1'000'000, 100);
+    auto const before = rec.estimate();
+    for (int i = 0; i < 12; ++i) {
+        rec.on_crf_timestamp(static_cast<uint64_t>(60'000'000'000 + (int64_t{i} * 2'000)), 1'200'000'000);
+    }
+    EXPECT_TRUE(same_estimate(rec.estimate(), before));
+    drive(rec, 1.0, 1'000'000, 1, 1'000'000'000 + (101 * kRxStep));
+    EXPECT_TRUE(rec.estimate().locked);
+    EXPECT_EQ(rec.estimate().samples, before.samples + 1);
+}
+
+// A talker whose gPTP time steps, ahead or back, and stays there is followed from its third timestamp
+// there, at the rate it has there.
+TEST(crf_recovery, a_timeline_that_steps_and_stays_is_followed)
+{
+    for (int64_t const step : {int64_t{10'000'000'000}, int64_t{-10'000'000'000}, int64_t{-31'536'000'000'000'000}}) {
+        CrfClockRecovery rec{};
+        constexpr int64_t T0 = 1'795'000'000'000'000'000;
+        drive(rec, 1.0, 1'000'000, 500, T0);
+        EXPECT_TRUE(rec.estimate().locked);
+        for (int64_t i = 0; i < 1000; ++i) {
+            int64_t const rx = T0 + ((500 + i) * kRxStep);
+            int64_t const fast = (i * kRxStep * 80) / 1'000'000;  // 80 ppm fast from here on
+            rec.on_crf_timestamp(static_cast<uint64_t>(rx + 1'000'000 + step - fast), rx);
+        }
+        EXPECT_TRUE(rec.estimate().locked);
+        EXPECT_EQ(rec.estimate().samples, 998U);  // from the third on
+        EXPECT_TRUE(std::abs(rec.estimate().r - (1.0 - 80e-6)) < 1e-6);
+    }
+}
+
 // Milan v1.3 4.4.2.3: while a stream's timestamps are uncertain the listener's media clock free-wheels.
 // A recovery told to hold keeps the estimate it has published, locked at the rate recovered, through any
 // length of time with nothing fed, and goes on from the next timestamp without starting afresh. The same
@@ -353,7 +450,7 @@ TEST(crf_recovery, after_a_hold_a_changed_rate_is_followed_without_a_loss_of_loc
 
 // A stream that counts its own samples: after a hold the count may stand anywhere (the talker may have
 // begun it again) and is taken as it comes, where with no hold a count that disagrees with the time
-// starts the estimate afresh.
+// is a stray at first and starts the estimate afresh the third time.
 TEST(crf_recovery, a_hold_takes_a_counted_streams_next_count_as_it_comes)
 {
     auto const feed = [](CrfClockRecovery& rec, int64_t const t0, uint32_t const first_index, int const n) {
@@ -372,6 +469,8 @@ TEST(crf_recovery, a_hold_takes_a_counted_streams_next_count_as_it_comes)
     feed(not_held, 1'410'000'000, 7, 1);
     EXPECT_TRUE(held.estimate().locked);
     EXPECT_EQ(held.estimate().samples, 201U);
+    EXPECT_EQ(not_held.estimate().samples, 200U);
+    feed(not_held, 1'412'000'000, 7 + 96, 2);
     EXPECT_FALSE(not_held.estimate().locked);
     EXPECT_EQ(not_held.estimate().samples, 1U);
 }
@@ -625,12 +724,37 @@ TEST(counted_recovery, a_count_begun_again_starts_the_estimate_afresh)
     talker.send(rec, 3000);
     EXPECT_TRUE(rec.estimate().locked);
     talker.first_index += 1000;  // the count jumps; the time does not
+    talker.send(rec, 2);
+    EXPECT_TRUE(rec.estimate().locked);  // two may be strays
     talker.send(rec, 1);
     EXPECT_FALSE(rec.estimate().locked);
     EXPECT_EQ(rec.estimate().samples, 1U);
     talker.send(rec, 3000);
     EXPECT_TRUE(rec.estimate().locked);
     EXPECT_TRUE(std::abs(rec.estimate().r - talker.ratio) < 1e-7);
+}
+
+// A stray timestamp or a stray count of a counted stream is as if it had not come, too.
+TEST(counted_recovery, a_stray_timestamp_or_count_is_as_if_it_had_not_come)
+{
+    for (uint64_t const offset : STRAY_OFFSETS) {
+        auto with = recovery_at_96k();
+        auto without = recovery_at_96k();
+        CountedTalker talker{.ratio = 1.0 + 20e-6};
+        talker.send(with, 3000);
+        talker.sent = 0;
+        talker.send(without, 3000);
+        auto const [ts, index] = talker.timestamp(talker.sent);
+        auto const rx = static_cast<int64_t>(ts) - CountedTalker::LEAD_NS;
+        with.on_counted_timestamp(ts + offset, index, rx);
+        with.on_counted_timestamp(ts, index + 1000, rx + 1);
+        EXPECT_TRUE(same_estimate(with.estimate(), without.estimate()));
+        talker.send(with, 3000);
+        talker.sent = 3000;
+        talker.send(without, 3000);
+        EXPECT_TRUE(with.estimate().locked);
+        EXPECT_TRUE(same_estimate(with.estimate(), without.estimate()));
+    }
 }
 
 // Through the listener's media timestamp consumer: a toggled mr (IEEE 1722-2016 Clause 10.4.3)

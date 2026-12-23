@@ -552,7 +552,13 @@ tracks the gPTP time the timestamps span against the nominal time of the
 events counted. The time a PDU is received at is not used for the rate: a
 talker sends its PDUs at the pace of its own clock, so a timestamp and its
 receive time move together whatever that pace is. Two timestamps more than
-50 ms apart leave the count open and start the estimate afresh. The
+50 ms apart leave the count open. When as much time went by between
+receiving them, the stream stopped and came back, and the estimate starts
+afresh. Any other timestamp that far from the last one, ahead or back, is
+taken for a stray and treated as if it had not come: the estimate, its
+lock and its count stay as they were. Three AVTPDUs in a row that go on
+from each other there are a step of the talker's gPTP time, and the
+estimate starts afresh with the third. The
 nominal rate is the entity's sampling rate (`set_event_rate()`, which a
 change of the sampling rate calls).
 
@@ -605,8 +611,9 @@ between two timestamps as the difference of their sample indices (32 bits,
 wrapping) instead of rounding the time between them:
 
 - a count that disagrees with that time by more than a thousandth, or by
-  two events, means the talker began its count again, and the estimate
-  starts afresh, as after a gap that is too long;
+  two events, is a stray the same way, and three in a row that agree with
+  each other mean the talker began its count again: the estimate starts
+  afresh;
 - the filter is fed one step every 2 ms or more, a CRF stream's pace. An
   AM824 timestamp comes every 167 us at 96 kHz, where a microsecond of
   jitter would read as 12000 ppm; the samples in between are still counted;

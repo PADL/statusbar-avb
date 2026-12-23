@@ -55,7 +55,7 @@ audio entity/kit/stream offsets and flags,384
 audio entity/kit/admission, retiming, kept advertises,2688
 audio entity/kit/control bindings,2816
 audio entity/kit/MAAP acquirers,576
-audio entity/kit/CRF recovery,1152
+audio entity/kit/CRF recovery,1280
 audio entity/kit/host sensors,448
 audio entity/kit/counters,64
 audio entity/kit/clock sources,64

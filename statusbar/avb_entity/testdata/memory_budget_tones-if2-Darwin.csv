@@ -64,7 +64,7 @@ tones entity/kit/stream offsets and flags,384
 tones entity/kit/admission, retiming, kept advertises,2688
 tones entity/kit/control bindings,2816
 tones entity/kit/MAAP acquirers,576
-tones entity/kit/CRF recovery,1152
+tones entity/kit/CRF recovery,1280
 tones entity/kit/host sensors,448
 tones entity/kit/counters,64
 tones entity/kit/clock sources,64
