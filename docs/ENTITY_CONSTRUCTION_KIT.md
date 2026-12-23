@@ -1494,9 +1494,11 @@ networks need not follow one grandmaster. The streams of interface 1
 carry their timestamps on interface 1's gPTP time: the tools read the
 PHC behind `interface_1` (`ptp.device_1` names another) against the
 media clock's at one CLOCK_MONOTONIC_RAW instant each cycle, take the
-median of the last nine offsets, follow a step of more than 1 ms at
-once (a grandmaster change on one network), and add the offset to every
-timestamp of those streams (`TalkerStreams::set_interface_time_offset`).
+median of the last nine offsets, and add the offset to every timestamp
+of those streams (`TalkerStreams::set_interface_time_offset`). One
+reading more than 1 ms from the offset in force is left out, as if it
+had never come. Three in a row that agree are a step (a grandmaster
+change on one network), which is then followed.
 While either PHC's line is not healthy the offset in force is held. A
 PHC that does not open, or a media clock that fell back to the system
 clock, leaves interface 1's streams on the media clock's time, and a

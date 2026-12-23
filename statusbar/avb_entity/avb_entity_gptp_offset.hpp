@@ -13,13 +13,17 @@
 /// time moved by the offset between the two. The offset comes from readings
 /// of the two PHCs at one instant (PtpTimeBridge::from_raw_ns() of each at
 /// one CLOCK_MONOTONIC_RAW reading), which jitter by the readings' error: the
-/// offset in force is the median of the last few, and a step (a grandmaster
-/// change on one network) is followed at once. With no reading (a PHC whose
-/// bridge is not healthy) the offset in force is held.
+/// offset in force is the median of the last few. A reading far from it may
+/// be a step (a grandmaster change on one network) or merely wrong, so one
+/// on its own is treated as if it had never come: only CONFIRMING of them in
+/// a row, each near the one before, are a step, which is then followed. With
+/// no reading (a PHC whose bridge is not healthy) the offset in force is
+/// held.
 ///
 /// Nanosecond counts stay in int64: the readings are subtracted before
 /// anything else is done with them.
 
+#include "statusbar/avb_entity/avb_entity_timeline_move.hpp"
 #include "statusbar/sg14/inplace_vector.h"
 
 #include <algorithm>
@@ -35,24 +39,25 @@ class GptpOffsetTracker
   public:
     /// The readings the median is taken over.
     static constexpr size_t WINDOW = 9;
-    /// A reading this far from the offset in force is a step, followed at once: the readings before
-    /// it are dropped.
+    /// A reading further than this from the offset in force does not go on from it, and two far
+    /// readings further apart than this do not go on from each other.
     static constexpr int64_t STEP_NS = 1'000'000;
+    /// The far readings in a row that make a step. The offset in force is then their median, and
+    /// the readings before them are dropped.
+    static constexpr size_t CONFIRMING = 3;
 
     /// One pair of readings at one instant: interface 0's gPTP time and the other interface's, in
-    /// nanoseconds. Returns the offset in force after it.
+    /// nanoseconds. Returns the offset in force after it, which a far reading short of a step
+    /// leaves as it was.
     auto tell(int64_t const gptp0_ns, int64_t const gptp1_ns) noexcept -> int64_t
     {
         int64_t const reading = gptp1_ns - gptp0_ns;
-        if (offset_ && (reading - *offset_ > STEP_NS || *offset_ - reading > STEP_NS)) {
-            readings_.clear();
-            ++steps_;
+        if (offset_ && is_far(*offset_, reading)) {
+            tell_far(reading);
+            return *offset_;
         }
-        if (readings_.size() == WINDOW) {
-            readings_.erase(readings_.begin());
-        }
-        readings_.push_back(reading);
-        offset_ = median();
+        far_.clear();
+        take(reading);
         return *offset_;
     }
 
@@ -64,6 +69,47 @@ class GptpOffsetTracker
     [[nodiscard]] auto steps() const noexcept -> uint64_t { return steps_; }
 
   private:
+    /// Whether @p b does not go on from @p a. Any two values.
+    [[nodiscard]] static constexpr auto is_far(int64_t const a, int64_t const b) noexcept -> bool
+    {
+        return TimelineMove::distance(a, b) > static_cast<uint64_t>(STEP_NS);
+    }
+
+    /// A reading far from the offset in force: kept beside the far ones before it while it goes
+    /// on from them, and with CONFIRMING of them the step is followed.
+    void tell_far(int64_t const reading) noexcept
+    {
+        if ((!far_.empty()) && is_far(far_.back(), reading)) {
+            far_.clear();
+        }
+        far_.push_back(reading);
+        if (far_.size() == CONFIRMING) {
+            follow_step();
+        }
+    }
+
+    /// The far readings are the readings now.
+    void follow_step() noexcept
+    {
+        readings_.clear();
+        for (auto const reading : far_) {
+            readings_.push_back(reading);
+        }
+        far_.clear();
+        offset_ = median();
+        ++steps_;
+    }
+
+    /// @p reading into the window, the oldest out of a full one.
+    void take(int64_t const reading) noexcept
+    {
+        if (readings_.size() == WINDOW) {
+            readings_.erase(readings_.begin());
+        }
+        readings_.push_back(reading);
+        offset_ = median();
+    }
+
     [[nodiscard]] auto median() const noexcept -> int64_t
     {
         std::array<int64_t, WINDOW> sorted{};
@@ -73,6 +119,7 @@ class GptpOffsetTracker
     }
 
     sg14::inplace_vector<int64_t, WINDOW> readings_{};
+    sg14::inplace_vector<int64_t, CONFIRMING> far_{};  ///< the far readings in a row so far
     std::optional<int64_t> offset_{};
     uint64_t steps_{0};
 };

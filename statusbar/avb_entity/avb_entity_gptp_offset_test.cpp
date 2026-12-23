@@ -8,7 +8,9 @@
 
 #include "statusbar/test/test.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 using statusbar::avb_entity::GptpOffsetTracker;
@@ -55,21 +57,103 @@ TEST(gptp_offset, the_offset_is_the_median_of_the_last_readings)
     EXPECT_EQ(tracker.offset_ns().value_or(0), int64_t{12'000});
 }
 
-// A grandmaster change on one network steps the offset: followed at once, not over a window.
-TEST(gptp_offset, a_step_is_followed_at_once)
+// One reading far from the offset in force may be merely wrong: it is as if it had never come. The
+// offset, the window behind it and the count of steps are as they were.
+TEST(gptp_offset, a_lone_far_reading_is_left_out)
+{
+    GptpOffsetTracker tracker{};
+    int64_t k = 0;
+    for (; k < 9; ++k) {
+        (void)tracker.tell(at(k), at(k) + 37'000 + (k * 10));
+    }
+    int64_t const before = tracker.offset_ns().value_or(0);
+    EXPECT_EQ(before, int64_t{37'040});
+    for (int64_t const wrong : {int64_t{5'000'000}, int64_t{-37'000'000}, int64_t{3'600'000'000'000}}) {
+        EXPECT_EQ(tracker.tell(at(k), at(k) + 37'000 + wrong), before);
+        ++k;
+        // A good reading between two wrong ones: the window still holds the nine before the wrong one.
+        EXPECT_EQ(tracker.tell(at(k), at(k) + 37'040), before);
+        ++k;
+    }
+    EXPECT_EQ(tracker.steps(), uint64_t{0});
+}
+
+// A grandmaster change on one network steps the offset. The first two readings at the new place change
+// nothing; the third is the step, counted once, and the offset is where they are.
+TEST(gptp_offset, far_readings_in_a_row_are_a_step)
 {
     GptpOffsetTracker tracker{};
     for (int64_t k = 0; k < 9; ++k) {
         (void)tracker.tell(at(k), at(k) + 5'000);
     }
-    EXPECT_EQ(tracker.tell(at(9), at(9) - 37'000'000), int64_t{-37'000'000});
+    EXPECT_EQ(tracker.tell(at(9), at(9) - 37'000'100), int64_t{5'000});
+    EXPECT_EQ(tracker.tell(at(10), at(10) - 37'000'000), int64_t{5'000});
+    EXPECT_EQ(tracker.steps(), uint64_t{0});
+    EXPECT_EQ(tracker.tell(at(11), at(11) - 36'999'900), int64_t{-37'000'000});
     EXPECT_EQ(tracker.steps(), uint64_t{1});
-    // A reading one step's worth exactly from the offset in force is not a step, either way.
+    // The readings before the step are gone: the next one is the median of four with the three.
+    EXPECT_EQ(tracker.tell(at(12), at(12) - 36'999'800), int64_t{-36'999'900});
+    EXPECT_EQ(tracker.steps(), uint64_t{1});
+    EXPECT_EQ(GptpOffsetTracker::CONFIRMING, size_t{3});
+}
+
+// Far readings that do not go on from each other are each on their own, however many come.
+TEST(gptp_offset, far_readings_apart_from_each_other_are_no_step)
+{
+    GptpOffsetTracker tracker{};
+    (void)tracker.tell(at(0), at(0) + 5'000);
+    int64_t k = 1;
+    for (int64_t const wrong :
+         {int64_t{5'000'000}, int64_t{-8'000'000}, int64_t{20'000'000}, int64_t{12'000'000}, int64_t{-3'000'000}}) {
+        EXPECT_EQ(tracker.tell(at(k), at(k) + wrong), int64_t{5'000});
+        ++k;
+    }
+    EXPECT_EQ(tracker.steps(), uint64_t{0});
+    // Two that agree, then one that does not: the row begins again with it, and takes two more.
+    EXPECT_EQ(tracker.tell(at(k), at(k) + 9'000'000), int64_t{5'000});
+    EXPECT_EQ(tracker.tell(at(k + 1), at(k + 1) + 9'000'000), int64_t{5'000});
+    EXPECT_EQ(tracker.tell(at(k + 2), at(k + 2) + 30'000'000), int64_t{5'000});
+    EXPECT_EQ(tracker.tell(at(k + 3), at(k + 3) + 30'000'000), int64_t{5'000});
+    EXPECT_EQ(tracker.tell(at(k + 4), at(k + 4) + 30'000'000), int64_t{30'000'000});
+    EXPECT_EQ(tracker.steps(), uint64_t{1});
+}
+
+// A reading near the offset in force between far ones begins their row again: the far ones before it
+// do not count toward a step.
+TEST(gptp_offset, a_near_reading_begins_the_row_again)
+{
+    GptpOffsetTracker tracker{};
+    (void)tracker.tell(at(0), at(0) + 5'000);
+    EXPECT_EQ(tracker.tell(at(1), at(1) + 9'000'000), int64_t{5'000});
+    EXPECT_EQ(tracker.tell(at(2), at(2) + 9'000'000), int64_t{5'000});
+    EXPECT_EQ(tracker.tell(at(3), at(3) + 5'000), int64_t{5'000});
+    EXPECT_EQ(tracker.tell(at(4), at(4) + 9'000'000), int64_t{5'000});
+    EXPECT_EQ(tracker.tell(at(5), at(5) + 9'000'000), int64_t{5'000});
+    EXPECT_EQ(tracker.steps(), uint64_t{0});
+    EXPECT_EQ(tracker.tell(at(6), at(6) + 9'000'000), int64_t{9'000'000});
+    EXPECT_EQ(tracker.steps(), uint64_t{1});
+}
+
+// A reading one step's worth exactly from the offset in force is not far, either way, and one a
+// nanosecond past it is. Readings as far apart as two can be are compared without overflow.
+TEST(gptp_offset, how_far_is_far)
+{
     GptpOffsetTracker edge{};
     (void)edge.tell(at(0), at(0));
     EXPECT_EQ(edge.tell(at(1), at(1) + GptpOffsetTracker::STEP_NS), GptpOffsetTracker::STEP_NS);  // the median of two: the upper
     (void)edge.tell(at(2), at(2));
+    EXPECT_EQ(edge.tell(at(3), at(3) - GptpOffsetTracker::STEP_NS), int64_t{0});
+    EXPECT_EQ(edge.tell(at(4), at(4) + GptpOffsetTracker::STEP_NS + 1), int64_t{0});
+    EXPECT_EQ(edge.tell(at(5), at(5) - GptpOffsetTracker::STEP_NS - 1), int64_t{0});
     EXPECT_EQ(edge.steps(), uint64_t{0});
+
+    GptpOffsetTracker wide{};
+    int64_t const most = std::numeric_limits<int64_t>::max();
+    (void)wide.tell(0, most);
+    EXPECT_EQ(wide.tell(0, -most), most);
+    EXPECT_EQ(wide.tell(0, -most), most);
+    EXPECT_EQ(wide.tell(0, -most), -most);
+    EXPECT_EQ(wide.steps(), uint64_t{1});
 }
 
 // Milan v1.3 Annex D: a redundant pair renders whichever network's AVTPDU comes first. An interface whose
