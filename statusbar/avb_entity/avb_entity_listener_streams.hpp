@@ -770,7 +770,7 @@ struct ListenerStreams
     void follow_timeline_step(ListenerStreamSlot& primary, avtp::Nanoseconds at, avtp::Nanoseconds span) noexcept;
     /// Whether CRF pair @p primary accepts an AVTPDU at @p at, spanning @p span, mr @p mr, a timeline step followed
     /// first (follow_timeline_step, take_newer_crf). RX thread.
-    [[nodiscard]] auto accept_pair_crf(ListenerStreamSlot& primary, avtp::Nanoseconds at, avtp::Nanoseconds span, bool mr) noexcept
+    [[nodiscard]] auto accept_pair_crf(ListenerStreamSlot& slot, avtp::Nanoseconds at, avtp::Nanoseconds span, bool mr) noexcept
         -> bool;
     /// The PairCrfDelivery of @p slot's CRF AVTPDU @p pdu (timestamps @p timestamp_data), received at @p now
     /// on its interface's time: none for an input in no pair, or an AVTPDU the pair took already from the
