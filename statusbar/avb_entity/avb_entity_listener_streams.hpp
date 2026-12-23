@@ -31,6 +31,7 @@
 #include "statusbar/avb_entity/avb_entity_stream_port.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_sink.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
+#include "statusbar/avb_entity/avb_entity_timeline_move.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_input.hpp"
 #include "statusbar/avtp/avtp_am824_stream_input.hpp"
 #include "statusbar/avtp/avtp_crf_stream_input.hpp"
@@ -111,9 +112,14 @@ struct ListenerStreamSlot
     /// Whether the AVTPDU being offered is one the pair renders: newer than the last the pair rendered,
     /// and from a usable interface, decided at its first channel. RX thread.
     bool pair_accepting{false};
+    /// When the AVTPDU being offered was received, on the stream timeline. RX thread.
+    avtp::Nanoseconds received{0};
     /// On a pair's primary: the presentation time of the last AVTPDU the pair rendered (of a CRF pair,
     /// the first timestamp of the last it took). RX thread.
     std::optional<avtp::Nanoseconds> pair_last_pts{};
+    /// On a pair's primary: tells the pair moved to another place in time from one stray timestamp, which
+    /// the pair takes no AVTPDU by. RX thread.
+    TimelineMove pair_move{};
     /// On a CRF pair's primary: the mr bit of the last AVTPDU the pair took. RX thread.
     std::optional<bool> pair_last_mr{};
     /// On a CRF pair's primary: how often the AVTPDUs the pair took, from either network, toggled mr or

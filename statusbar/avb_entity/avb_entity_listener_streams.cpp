@@ -758,14 +758,14 @@ void offer_to(
 
 /// Whether a pair's AVTPDU presented at @p at, lasting @p span, is one its primary renders: the first,
 /// or one at least half an AVTPDU after the last rendered. The other input's copy of an AVTPDU already
-/// rendered is not: the two networks' timestamps of one AVTPDU differ by far less than half of it.
-[[nodiscard]] auto take_newer(ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span) -> bool
+/// rendered is not: the two networks' timestamps of one AVTPDU differ by far less than half of it. Nor is
+/// one with a stray time (TimelineMove), which would leave every AVTPDU after it looking old. One taken ends
+/// a row of strays: a network with a wrong time takes the pair nowhere while the other goes on.
+/// @p received is when it came, on the stream timeline.
+[[nodiscard]] auto take_newer(
+    ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span, avtp::Nanoseconds const received) -> bool
 {
-    bool const newer = !primary.pair_last_pts || at >= *primary.pair_last_pts + (span / 2);
-    if (newer) {
-        primary.pair_last_pts = at;
-    }
-    return newer;
+    return primary.pair_move.takes(primary.pair_last_pts, at, span / 2, received);
 }
 
 /// One decoded channel to the slot's consumers. An input of a redundant pair (Milan v1.3 8.2.5, Annex
@@ -789,8 +789,8 @@ void offer_audio(
     auto const at = pts - ListenerStreams::time_offset_of(slot);
     if (ch == 0) {
         // A leg whose interface is held is not asked: it must not move the pair's last presentation time.
-        slot.pair_accepting =
-            ListenerStreams::leg_usable(slot) && take_newer(*primary, at, period * static_cast<int64_t>(samples.size()));
+        slot.pair_accepting = ListenerStreams::leg_usable(slot) &&
+            take_newer(*primary, at, period * static_cast<int64_t>(samples.size()), slot.received);
     }
     if (slot.pair_accepting) {
         offer_to(*primary, ch, samples, at, period);
@@ -1026,6 +1026,7 @@ void ListenerStreams::offer_frame(ListenerStreamSlot& slot, std::span<uint8_t co
     // read against: the "now" a 32-bit avtp_timestamp is widened around, the LATE and EARLY bounds, and
     // the receive time its own consumers are handed. Two networks' grandmasters stand any distance apart,
     // and each interface's time is the stream timeline's plus its offset, interface 0's included.
+    slot.received = now;
     receive_frame(slot, frame, now + time_offset_of(slot));
 }
 
@@ -1234,7 +1235,7 @@ void ListenerStreams::hand_on_crf_timestamps(
             if (pair.fn != nullptr) {
                 // The pair's consumer is on interface 0's timeline: the timestamp and the receive time both.
                 (*pair.fn)(
-                    static_cast<uint64_t>(static_cast<int64_t>(ts_ns) - pair.offset_ns),
+                    ts_ns - static_cast<uint64_t>(pair.offset_ns),  // modulo 2^64: a later one in the AVTPDU may be any value
                     index,
                     rx_ns - pair.offset_ns,
                     mr,
@@ -1252,39 +1253,49 @@ namespace {
     return avtp::Nanoseconds{format.crf_base_frequency_hz != 0 ? events * 1'000'000'000 / format.crf_base_frequency_hz : 0};
 }
 
-/// A CRF pair's AVTPDU taken, its first timestamp @p at, spanning @p span, mr @p mr: one that toggles mr, or
-/// comes after a gap neither network filled, is a disruption of the pair's clock, counted on its primary.
-void count_pair_disruption(ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span, bool const mr)
+/// A CRF pair's AVTPDU taken after the one at @p last, its first timestamp @p at, spanning @p span, mr
+/// @p mr: one that toggles mr, or comes after a gap neither network filled or a move back in time, is a
+/// disruption of the pair's clock, counted on its primary.
+void count_pair_disruption(
+    ListenerStreamSlot& primary,
+    std::optional<avtp::Nanoseconds> const last,
+    avtp::Nanoseconds const at,
+    avtp::Nanoseconds const span,
+    bool const mr)
 {
-    auto const last = primary.pair_last_pts;
-    bool const gap = last && at > *last + span + (span / 2);
+    bool const gap = last && ((at > *last + span + (span / 2)) || (at < *last));
     bool const toggled = primary.pair_last_mr && *primary.pair_last_mr != mr;
     if (gap || toggled) {
         primary.pair_crf_events.fetch_add(1, std::memory_order_release);
     }
 }
 
-/// Whether a CRF pair takes an AVTPDU whose first timestamp is @p at, spanning @p span, mr @p mr: the first,
-/// or one at least half an AVTPDU after the last taken (take_newer).
+/// Whether a CRF pair takes an AVTPDU whose first timestamp is @p at, spanning @p span, mr @p mr, received
+/// at @p received, by take_newer().
 [[nodiscard]] auto take_newer_crf(
-    ListenerStreamSlot& primary, avtp::Nanoseconds const at, avtp::Nanoseconds const span, bool const mr) -> bool
+    ListenerStreamSlot& primary,
+    avtp::Nanoseconds const at,
+    avtp::Nanoseconds const span,
+    bool const mr,
+    avtp::Nanoseconds const received) -> bool
 {
     auto const last = primary.pair_last_pts;
-    if (last && at < *last + (span / 2)) {
+    if (!take_newer(primary, at, span, received)) {
         return false;
     }
-    count_pair_disruption(primary, at, span, mr);
-    primary.pair_last_pts = at;
+    count_pair_disruption(primary, last, at, span, mr);
     primary.pair_last_mr = mr;
     return true;
 }
 
-/// The first timestamp of a CRF AVTPDU's @p timestamp_data (at least one).
-[[nodiscard]] auto first_crf_timestamp(std::span<uint8_t const> const timestamp_data) -> int64_t
+/// The first timestamp of a CRF AVTPDU's @p timestamp_data (at least one) moved back by @p offset; nothing
+/// when that is past what a time can hold.
+[[nodiscard]] auto first_crf_timestamp(std::span<uint8_t const> const timestamp_data, avtp::Nanoseconds const offset)
+    -> std::optional<avtp::Nanoseconds>
 {
     ieee::octlet_t first{};
     span_load(first, timestamp_data.first(avtp::CrfPdu::TIMESTAMP_SIZE));
-    return static_cast<int64_t>(first.get());
+    return realtime::checked_subtract(avtp::Nanoseconds{static_cast<int64_t>(first.get())}, offset);
 }
 
 }  // namespace
@@ -1297,8 +1308,8 @@ auto ListenerStreams::pair_crf_delivery(
         return {};  // no pair, no timestamp, or an interface held out of the pairs (set_interface_usable)
     }
     int64_t const offset_ns = slot.time_offset_ns != nullptr ? slot.time_offset_ns->load(std::memory_order_acquire) : 0;
-    avtp::Nanoseconds const at{first_crf_timestamp(timestamp_data) - offset_ns};
-    if (!take_newer_crf(*primary, at, crf_pdu_span(slot.spec.format), pdu.mr()) || !primary->on_crf) {
+    auto const at = first_crf_timestamp(timestamp_data, avtp::Nanoseconds{offset_ns});
+    if (!at || !take_newer_crf(*primary, *at, crf_pdu_span(slot.spec.format), pdu.mr(), slot.received) || !primary->on_crf) {
         return {};
     }
     return {.fn = &primary->on_crf, .source = source_for(*primary, primary->rx_stream_id.load()), .offset_ns = offset_ns};

@@ -1504,7 +1504,11 @@ The two inputs of a redundant pair (8.2.5, Annex D) render as one: each
 AVTPDU's presentation time is moved onto interface 0's timeline by the
 offset, the first copy to arrive is rendered, and the other network's
 copy of it is dropped. The merge is per AVTPDU, so it expects a talker
-that cuts both streams on the same sample boundaries.
+that cuts both streams on the same sample boundaries. An AVTPDU whose
+time is more than 50 ms from the last one rendered, ahead or back, is not
+rendered and leaves the pair where it was, unless both networks were
+silent for as long; the pair moves there with the third in a row, from
+either network. A CRF pair takes its AVTPDUs by the same rule.
 
 Interface 1's inputs join their pairs only while its offset can be
 trusted (`GptpOffsetGate`): measured, with a grandmaster on interface 1,
