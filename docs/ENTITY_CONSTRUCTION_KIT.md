@@ -66,9 +66,9 @@ part it wants. In the code:
 - `AvbEntityKit::on_control_symbol(code, fn)` for a CONTROL symbol the
   loaded blob lacks is not an error: the handler is recorded and never
   fires. `ListenerStreams::set_consume()`, `set_consume_timed()`,
-  `set_crf()` and `set_media_timestamps()` for a stream input index the
-  model never declares stay pending and inert; `run_clock_source(symbol)`
-  for a clock source the model lacks binds nothing. Binding happens at
+  `set_clock_timestamps()`, `set_crf()` and `set_media_timestamps()` for a
+  stream input index the model never declares stay pending and inert;
+  `run_clock_source(symbol)` for a clock source the model lacks binds nothing. Binding happens at
   start or at dispatch, keyed by the blob's symbol table, never as a
   rejection at create time.
 - The other direction is tolerant too: a CONTROL with no registered
@@ -521,7 +521,7 @@ any other source it gives the entity's own rate. While one of the two is in
 force the clock domain is locked while that input is locked on its
 stream.
 
-A CRF stream input hands each timestamp to its `StreamCrfFn` with the mr
+A CRF stream input hands each timestamp to its consumer with the mr
 bit of the AVTPDU that carried it, so a consumer sees the talker's media
 clock restart as a toggle of mr (IEEE 1722-2016 Clause 10.4.3), and with a
 source generation. That is never 0 and new for the input's first AVTPDU,
@@ -579,8 +579,8 @@ alone. `crf_phase_error_ns()` of the kit gives the last distance compared.
 source locates, or the first CRF input when the entity names no CRF clock
 source. A CRF clock source that locates no CRF input binds it to none,
 since `media_rate()` follows that source alone. It leaves alone an input
-the host bound with `ListenerStreams::set_crf()` before `start()`, and
-the other CRF inputs are the host's.
+the host bound a consumer to before `start()` (below), and the other CRF
+inputs are the host's.
 
 The source chosen is saved in `clock-sources` (below) at each accepted
 SET_CLOCK_SOURCE and put back in force at the next start (Milan v1.3
@@ -603,7 +603,7 @@ recovered from the stream, held on its samples' phase by a
 An AM824 timestamp is the gPTP time of one sample, the SYT sample of IEEE
 1722-2016 Equation (7), and the input keeps an unwrapped count of data
 blocks, so the samples between two timestamps are known exactly.
-`ListenerStreams::set_media_timestamps()` hands each valid timestamp (one
+`ListenerStreams::set_clock_timestamps()` hands each valid timestamp (one
 that moved the input's anchor) to its consumer with the index of the sample
 it is of, the receive time, the mr bit and the source generation that CRF
 inputs get too. `CrfClockRecovery::on_counted_timestamp()` takes the events
@@ -617,8 +617,8 @@ wrapping) instead of rounding the time between them:
 - the filter is fed one step every 2 ms or more, a CRF stream's pace. An
   AM824 timestamp comes every 167 us at 96 kHz, where a microsecond of
   jitter would read as 12000 ppm; the samples in between are still counted;
-- `make_counted_consumer()` restarts the estimate on a toggled mr and on a
-  new source, as `make_consumer()` does for CRF.
+- `make_counted_clock_consumer()` restarts the estimate on a toggled mr and
+  on a new source, as `make_clock_consumer()` does for CRF.
 
 A change of the sampling rate is counted in the new events. The CRF path is
 unchanged by any of this.
@@ -652,17 +652,15 @@ list of kept consumers is full.
 
 A host that claims the AM824 input this way and reads `media_rate()` gets
 the nominal rate under that input's clock source: the kit's recovery hears
-nothing. Such a host follows the input with its own clock, and the
-consumer's arguments are those of `StreamMediaTimestampFn`
-(`avb_entity_stream_spec.hpp`):
+nothing. Such a host follows the input with its own clock:
 
 ```cpp
 // Before kit.start(): follow AM824 input 0 with a recovery of our own,
 // counting the stream's samples at the entity's rate. The recovery must
 // outlive the listener.
 CrfClockRecovery my_recovery{CrfClockRecovery::Config{.event_rate_hz = 96'000}};
-bool const kept = kit.listener()->set_media_timestamps(
-    0, my_recovery.make_counted_consumer());
+Status const kept = kit.listener()->set_clock_timestamps(
+    0, my_recovery.make_counted_clock_consumer());
 ```
 
 ### The AM824 <-> AAF bridge

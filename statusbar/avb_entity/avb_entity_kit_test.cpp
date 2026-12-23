@@ -2271,14 +2271,30 @@ auto crf_inputs_config(uint16_t const located = 1) -> AvbEntityAudioIOConfig
     return config;
 }
 
-/// Hand STREAM_INPUT @p index's CRF consumer one timestamp, as the RX path does; false with none bound.
+/// STREAM_INPUT @p slot's clock timestamp consumer told of event @p index at @p event_ns, received at
+/// @p received_ns, as the RX path tells it.
+void tell_clock(ListenerStreamSlot& slot, int64_t const event_ns, uint32_t const index, int64_t const received_ns)
+{
+    slot.on_clock(StreamClockTimestamp{
+        .event = realtime::GptpClock0::from_ns(event_ns),
+        .received = realtime::GptpClock0::from_ns(received_ns),
+        .index = index,
+        .source = 1});
+}
+
+/// Hand STREAM_INPUT @p index's consumer of CRF timestamps, of either form, one of them, as the RX path does; false
+/// with none bound.
 auto feed_crf(KitUnderTest& kit, uint16_t const index) -> bool
 {
     auto* const slot = kit->listener()->slot_for(index);
-    if (slot == nullptr || !slot->on_crf) {
+    if ((slot == nullptr) || (!slot->on_crf && !slot->on_clock)) {
         return false;
     }
-    slot->on_crf(1'000'000'000ULL, 0, 1'000'000'000, false, 1);
+    if (slot->on_crf) {
+        slot->on_crf(1'000'000'000ULL, 0, 1'000'000'000, false, 1);
+    } else {
+        tell_clock(*slot, 1'000'000'000, 0, 1'000'000'000);
+    }
     return true;
 }
 
@@ -2302,18 +2318,18 @@ TEST(avb_entity_kit_crf, the_recovery_is_told_to_hold_when_its_inputs_timestamps
     KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
     EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
     auto* const slot = kit->listener()->slot_for(1);
-    bool const bound = slot != nullptr && slot->on_crf && slot->on_timestamp_hold;
+    bool const bound = slot != nullptr && slot->on_clock && slot->on_timestamp_hold;
     EXPECT_TRUE(bound);
     if (!bound) {
         return;
     }
-    slot->on_crf(1'000'000'000ULL, 0, 1'000'000'000, false, 1);
-    slot->on_crf(1'002'000'000ULL, 0, 1'002'000'000, false, 1);
+    tell_clock(*slot, 1'000'000'000, 0, 1'000'000'000);
+    tell_clock(*slot, 1'002'000'000, 0, 1'002'000'000);
     slot->on_timestamp_hold();
-    slot->on_crf(2'002'000'000ULL, 0, 2'002'000'000, false, 1);
+    tell_clock(*slot, 2'002'000'000, 0, 2'002'000'000);
     EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{3});
 
-    slot->on_crf(3'002'000'000ULL, 0, 3'002'000'000, false, 1);  // as far again with no hold: afresh
+    tell_clock(*slot, 3'002'000'000, 0, 3'002'000'000);  // as far again with no hold: afresh
     EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{1});
 }
 
@@ -2461,17 +2477,22 @@ auto dual_config() -> AvbEntityAudioIOConfig
 }
 
 /// @p n timestamps of an AM824 talker at 48 kHz whose clock runs at @p ratio of nominal, one every
-/// SYT_INTERVAL (8) samples, into STREAM_INPUT @p index's media timestamp consumer; false with none bound.
+/// SYT_INTERVAL (8) samples, into STREAM_INPUT @p index's consumer of them, of either form; false for no AM824 input or with none bound.
 auto feed_am824_timestamps(KitUnderTest& kit, uint16_t const index, int const n, double const ratio) -> bool
 {
     auto* const slot = kit->listener()->slot_for(index);
-    if (slot == nullptr || !slot->on_media_timestamp) {
+    if ((slot == nullptr) || !slot->am824 || (!slot->on_media_timestamp && !slot->on_clock)) {
         return false;
     }
     for (int k = 0; k < n; ++k) {
         double const nominal_ns = static_cast<double>(k * 8) * 1e9 / 48'000.0;
         auto const ts = static_cast<uint64_t>(1'000'000'000LL + std::llround(nominal_ns * ratio));
-        slot->on_media_timestamp(ts, static_cast<uint32_t>(k * 8), static_cast<int64_t>(ts) - 1'000'000, false, 1);
+        auto const received = static_cast<int64_t>(ts) - 1'000'000;
+        if (slot->on_media_timestamp) {
+            slot->on_media_timestamp(ts, static_cast<uint32_t>(k * 8), received, false, 1);
+        } else {
+            tell_clock(*slot, static_cast<int64_t>(ts), static_cast<uint32_t>(k * 8), received);
+        }
     }
     return true;
 }

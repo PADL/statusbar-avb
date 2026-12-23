@@ -2855,8 +2855,8 @@ void AvbEntityKit::bind_crf_recovery(StreamSpec const& spec)
 {
     auto const* slot = listener_->slot_for(spec.index);
     if (slot != nullptr && !slot->on_crf && !slot->on_clock && crf_recovery_input() == spec.index) {
-        listener_->set_crf(spec.index, crf_recovery_.make_consumer());
-        (void)listener_->set_timestamp_hold(spec.index, crf_recovery_.make_hold());  // free-wheel on tu
+        (void)listener_->set_clock_timestamps(spec.index, crf_recovery_.make_clock_consumer());  // an open CRF input takes it
+        (void)listener_->set_timestamp_hold(spec.index, crf_recovery_.make_hold());              // free-wheel on tu
     }
 }
 
@@ -2865,7 +2865,8 @@ void AvbEntityKit::bind_stream_recovery(StreamSpec const& spec)
     auto const* slot = listener_->slot_for(spec.index);
     auto* const clock = am824_clock_at(spec.index);
     if (slot != nullptr && !slot->on_media_timestamp && !slot->on_clock && clock != nullptr) {
-        (void)listener_->set_media_timestamps(spec.index, clock->recovery.make_counted_consumer());
+        // The input is open and AM824: it takes the consumer.
+        (void)listener_->set_clock_timestamps(spec.index, clock->recovery.make_counted_clock_consumer());
         (void)listener_->set_timestamp_hold(spec.index, clock->recovery.make_hold());  // free-wheel on tu
     }
 }

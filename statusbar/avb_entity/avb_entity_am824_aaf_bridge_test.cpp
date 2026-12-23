@@ -47,6 +47,17 @@ using namespace statusbar::avb_entity;
 
 namespace {
 
+/// STREAM_INPUT @p slot's clock timestamp consumer told of event @p index at @p event_ns, received at
+/// @p received_ns, as the RX path tells it.
+void tell_clock(ListenerStreamSlot& slot, int64_t const event_ns, uint32_t const index, int64_t const received_ns)
+{
+    slot.on_clock(StreamClockTimestamp{
+        .event = realtime::GptpClock0::from_ns(event_ns),
+        .received = realtime::GptpClock0::from_ns(received_ns),
+        .index = index,
+        .source = 1});
+}
+
 auto load_file(std::filesystem::path const& path) -> std::vector<uint8_t>
 {
     std::ifstream in(path, std::ios::binary);
@@ -865,15 +876,15 @@ TEST(am824_aaf_bridge, the_media_clock_runs_at_the_am824_talkers_rate_under_its_
 {
     BridgeUnderTest bridge;
     auto* const slot = bridge->kit().listener()->slot_for(bridge->streams().am824_in);
-    EXPECT_TRUE(slot != nullptr && static_cast<bool>(slot->on_media_timestamp));
-    if (slot == nullptr || !slot->on_media_timestamp) {
+    EXPECT_TRUE(slot != nullptr && static_cast<bool>(slot->on_clock));
+    if (slot == nullptr || !slot->on_clock) {
         return;
     }
     double const ratio = 1.0 - 30e-6;
     for (int k = 0; k < 2000; ++k) {  // a third of a second of a 96 kHz talker 30 ppm slow, SYT_INTERVAL 16
         double const nominal_ns = static_cast<double>(k * 16) * 1e9 / 96'000.0;
         auto const ts = static_cast<uint64_t>(NOW.count() + std::llround(nominal_ns * ratio));
-        slot->on_media_timestamp(ts, static_cast<uint32_t>(k * 16), static_cast<int64_t>(ts) - AHEAD.count(), false, 1);
+        tell_clock(*slot, static_cast<int64_t>(ts), static_cast<uint32_t>(k * 16), static_cast<int64_t>(ts) - AHEAD.count());
     }
     bridge.tick_at(NOW.count());
     EXPECT_TRUE(bridge->last_media_rate() == 1.0);
@@ -897,14 +908,14 @@ TEST(am824_aaf_bridge, the_clock_sources_of_a_crf_pair_are_one_clock)
     EXPECT_TRUE(kit.is_crf_clock_source(2) && kit.is_crf_clock_source(3));
     EXPECT_FALSE(kit.is_crf_clock_source(0) || kit.is_crf_clock_source(1));
     auto* const slot = kit.listener()->slot_for(*bridge->streams().crf_in);
-    EXPECT_TRUE(slot != nullptr && static_cast<bool>(slot->on_crf));
-    if (slot == nullptr || !slot->on_crf) {
+    EXPECT_TRUE(slot != nullptr && static_cast<bool>(slot->on_clock));
+    if (slot == nullptr || !slot->on_clock) {
         return;
     }
     double const ratio = 1.0 - 30e-6;
     for (int k = 0; k < 200; ++k) {  // 0.4 s of a CRF talker 30 ppm slow, a timestamp each 2 ms
         auto const ts = static_cast<uint64_t>(NOW.count() + std::llround(static_cast<double>(k) * 2e6 * ratio));
-        slot->on_crf(ts, 0, static_cast<int64_t>(ts) - AHEAD.count(), false, 1);
+        tell_clock(*slot, static_cast<int64_t>(ts), 0, static_cast<int64_t>(ts) - AHEAD.count());
     }
     auto const restarts = [&kit, &bridge] { return kit.talker().media_clock_restart_requests(bridge->streams().aaf_out); };
     uint32_t const before = restarts();
@@ -1287,13 +1298,13 @@ auto is_silent(std::span<float const> const out) -> bool
 auto feed_48k_clock(BridgeUnderTest& bridge, uint16_t const index, double const ratio) -> bool
 {
     auto* const slot = bridge->kit().listener()->slot_for(index);
-    if (slot == nullptr || !slot->on_media_timestamp) {
+    if (slot == nullptr || !slot->on_clock) {
         return false;
     }
     for (int k = 0; k < 4000; ++k) {
         double const nominal_ns = static_cast<double>(k * 8) * 1e9 / 48'000.0;
         auto const ts = static_cast<uint64_t>(NOW.count() + std::llround(nominal_ns * ratio));
-        slot->on_media_timestamp(ts, static_cast<uint32_t>(k * 8), static_cast<int64_t>(ts) - AHEAD.count(), false, 1);
+        tell_clock(*slot, static_cast<int64_t>(ts), static_cast<uint32_t>(k * 8), static_cast<int64_t>(ts) - AHEAD.count());
     }
     return true;
 }

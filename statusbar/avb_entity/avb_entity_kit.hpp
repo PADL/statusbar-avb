@@ -483,7 +483,7 @@ class AvbEntityKit
     }
     /// The recovery start() binds to one CRF input, the one the CRF clock source locates, or the
     /// first with no CRF clock source; not where the host bound its own consumer with
-    /// ListenerStreams::set_crf() before start().
+    /// ListenerStreams::set_clock_timestamps() or set_crf() before start().
     [[nodiscard]] auto crf_recovery() noexcept -> CrfClockRecovery& { return crf_recovery_; }
     /// The CLOCK_SOURCE that is an INPUT_STREAM at an AM824 stream input, the first of the model's
     /// when it has more than one; nullopt for a model with none. Fixed at construction.
@@ -498,8 +498,8 @@ class AvbEntityKit
         return am824_clock_input(index).has_value();
     }
     /// The recovery start() binds to the AM824 input am824_clock_source() locates, unless the host
-    /// bound its own media timestamp consumer there with ListenerStreams::set_media_timestamps(),
-    /// which it may call before start() (the input need not exist yet), as set_crf().
+    /// bound its own consumer there with ListenerStreams::set_clock_timestamps() or
+    /// set_media_timestamps(), which it may call before start() (the input need not exist yet).
     [[nodiscard]] auto stream_recovery() noexcept -> CrfClockRecovery& { return first_am824_clock_.recovery; }
     /// The same of the AM824 input that CLOCK_SOURCE @p clock_source locates; nullptr for a source
     /// that is not one (is_am824_clock_source()).
