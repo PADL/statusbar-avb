@@ -42,6 +42,27 @@ namespace statusbar::avb_entity {
 class EntityUdptunBridge : public StreamRxAudioSink
 {
   public:
+    /// The constructor below for an entity that tells the bridge each wake's gPTP time
+    /// (tell_gptp_wake()) and gives it no count of it.
+    EntityUdptunBridge(
+        AvbEntityAudioIOConfig const& config,
+        MediaClockRateTracker const& rate_tracker,
+        itc::AtomicTripleBuffer<ptpclient::GpsTaiSnapshot>& tai_snapshot,
+        std::pmr::vector<float>& audio_buffer,
+        size_t const& channels) noexcept
+        : EntityUdptunBridge(config, rate_tracker, tai_snapshot, audio_buffer, channels, WakeTime<MediaGptpClock>::never_stored())
+    {}
+
+    /// The media thread, first thing in each wake: the wake's instant of the gPTP time the media
+    /// clock runs on, what the audio the tunnel takes in is timed against until the next wake. A
+    /// bridge made with the constructor that takes a count reads that count until this is first called.
+    void tell_gptp_wake(MediaGptpClock::time_point const wake) noexcept { ingest_.tell_gptp_wake(wake); }
+    /// The wake last told (tell_gptp_wake()); nothing before the first. Any thread.
+    [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point>
+    {
+        return ingest_.last_gptp_wake();
+    }
+
     EntityUdptunBridge(
         AvbEntityAudioIOConfig const& config,
         MediaClockRateTracker const& rate_tracker,

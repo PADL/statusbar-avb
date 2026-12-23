@@ -33,6 +33,7 @@
 #include "statusbar/avb_entity/avb_entity_stream_rx_sink.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avb_entity/avb_entity_timeline_move.hpp"
+#include "statusbar/avb_entity/avb_entity_wake_time.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_input.hpp"
 #include "statusbar/avtp/avtp_am824_stream_input.hpp"
 #include "statusbar/avtp/avtp_crf_stream_input.hpp"
@@ -222,6 +223,32 @@ struct ListenerStreams
         , slots_{std::min(max_streams, MAX_ENTITY_STREAMS), resource}
         , sample_room_(RX_FRAME_OCTETS / 2, resource)
     {}
+
+    /// The same, for a listener that is told each wake's gPTP time (tell_gptp_wake()) and given no count of it.
+    ListenerStreams(
+        uint32_t lock_tolerance_ns,
+        uint32_t sample_rate,
+        nanoavb::NanoAvbComponents& components,
+        StreamRxAudioSink* audio_sink,
+        size_t const max_streams = MAX_ENTITY_STREAMS,
+        std::pmr::memory_resource* const resource = std::pmr::get_default_resource())
+        : ListenerStreams(
+              lock_tolerance_ns,
+              sample_rate,
+              components,
+              WakeTime<MediaGptpClock>::never_stored(),
+              audio_sink,
+              max_streams,
+              resource)
+    {}
+
+    /// The media thread, first thing in each wake: the wake's instant of the gPTP time the media clock
+    /// runs on. It is the "now" of the frames the reactor path receives until the next wake. A listener made with the
+    /// constructor that takes a count reads that count until this is first called.
+    void tell_gptp_wake(MediaGptpClock::time_point const wake) noexcept { last_gptp_ns_.tell(wake); }
+
+    /// What accepted stream audio is handed to; nullptr = nothing.
+    [[nodiscard]] auto audio_sink() const noexcept -> StreamRxAudioSink* { return audio_sink_; }
 
     /// Add an RX slot shaped by @p spec, constructing the kind-matching
     /// deserializer. Pending set_consume(), set_consume_timed(), set_crf() and
@@ -421,6 +448,8 @@ struct ListenerStreams
     /// The gPTP time the reactor path stamps RX frames with: the media-timer wake
     /// (last_gptp_ns_). The RT-timer path passes its own, fresher wake time instead.
     [[nodiscard]] auto current_gptp_ns() const noexcept -> int64_t { return last_gptp_ns_.load(std::memory_order_relaxed); }
+    /// current_gptp_ns() as the time point it is: the media thread's latest wake, nothing before the first.
+    [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point> { return last_gptp_ns_.last(); }
 
     /// Decode one received AVTP stream frame: match it to the slot whose
     /// connected stream_id it carries (kind checked against the subtype),
@@ -841,7 +870,7 @@ struct ListenerStreams
         StreamInputCounters::margin_histogram_config_for(StreamInputCounters::DEFAULT_PRESENTATION_OFFSET_NS)};
     uint32_t sample_rate_;                    ///< stream sample rate (Hz) for the media-lock nominal step
     nanoavb::NanoAvbComponents& components_;  ///< for acmp_listener (connection state) + msrp_handler (reservation)
-    std::atomic<int64_t> const& last_gptp_ns_;
+    WakeTime<MediaGptpClock> last_gptp_ns_;
     /// Told what each input receives (set_on_input_changed). Reactor thread.
     InputChangedFn on_input_changed_{};
     /// Where accepted listener audio goes (today the WAN tunnel). The listener does

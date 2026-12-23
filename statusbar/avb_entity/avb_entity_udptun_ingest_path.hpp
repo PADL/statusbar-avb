@@ -19,6 +19,7 @@
 #include "statusbar/avb_entity/avb_entity_stream_rx_sink.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_format.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_telemetry.hpp"
+#include "statusbar/avb_entity/avb_entity_wake_time.hpp"
 #include "statusbar/avb_entity/log_sweep_generator.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_atomic_triple_buffer.hpp"
@@ -57,6 +58,11 @@ class UdptunIngestPath
         , transport_{transport}
         , telemetry_{std::move(telemetry)}
     {}
+
+    /// The media thread, first thing in each wake: the wake's gPTP time, what ingested audio is timed against.
+    void tell_gptp_wake(MediaGptpClock::time_point const wake) noexcept { last_gptp_ns_.tell(wake); }
+    /// The wake last told (tell_gptp_wake()); nothing before the first. Any thread.
+    [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point> { return last_gptp_ns_.last(); }
 
     UdptunIngestPath(UdptunIngestPath const&) = delete;
     auto operator=(UdptunIngestPath const&) -> UdptunIngestPath& = delete;
@@ -132,7 +138,7 @@ class UdptunIngestPath
     size_t const& channels_;
     MediaClockRateTracker const& rate_tracker_;
     itc::AtomicTripleBuffer<ptpclient::GpsTaiSnapshot>& tai_snapshot_;
-    std::atomic<int64_t> const& last_gptp_ns_;
+    WakeTime<MediaGptpClock> last_gptp_ns_;
     UdptunTransport& transport_;
     UdptunTelemetry telemetry_;
     std::optional<logging::Logger> ctl_log_{};

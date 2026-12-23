@@ -22,6 +22,7 @@
 #include "statusbar/avb_entity/avb_entity_port_refusals.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_port.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
+#include "statusbar/avb_entity/avb_entity_wake_time.hpp"
 #include "statusbar/avb_entity/tx_pcap_recorder.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
 #include "statusbar/avtp/avtp_am824_stream_output.hpp"
@@ -174,6 +175,21 @@ struct TalkerStreams
             stream_pcps_.at(i).store(config_.stream_pcp, std::memory_order_relaxed);
         }
     }
+
+    /// The same, for a talker that is told each wake's gPTP time (tell_gptp_wake()) and given no count of it.
+    TalkerStreams(
+        TalkerStreamsConfig const& config,
+        ptpclient::MediaClockGenerator const& media_clock,
+        std::pmr::memory_resource* memory_resource)
+        : TalkerStreams(config, media_clock, WakeTime<MediaGptpClock>::never_stored(), memory_resource)
+    {}
+
+    /// The media thread, first thing in each wake: the wake's instant of the gPTP time the media clock
+    /// runs on. It is the "now" of the frames it sends (the stamp of a captured frame) until the next wake. A talker made with the
+    /// constructor that takes a count reads that count until this is first called.
+    void tell_gptp_wake(MediaGptpClock::time_point const wake) noexcept { last_gptp_ns_.tell(wake); }
+    /// The wake last told (tell_gptp_wake()); nothing before the first. Any thread.
+    [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point> { return last_gptp_ns_.last(); }
 
     /// What the talker holds (MemoryMap).
     void map_memory(nanoavb::MemoryMap& map, std::string_view at) const;
@@ -792,7 +808,7 @@ struct TalkerStreams
     /// @p payload of @p slot held until its departure; false, counted, when it cannot be (its hold full).
     [[nodiscard]] auto hold(TalkerStreamSlot const& slot, std::span<uint8_t const> payload) noexcept -> bool;
     ptpclient::MediaClockGenerator const& media_clock_;
-    std::atomic<int64_t> const& last_gptp_ns_;
+    WakeTime<MediaGptpClock> last_gptp_ns_;
     std::pmr::memory_resource* mem_resource_;
 
     // Owned TX state.

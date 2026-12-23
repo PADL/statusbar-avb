@@ -2313,6 +2313,98 @@ TEST(avb_entity_kit_crf, the_recovery_follows_the_input_the_crf_clock_source_loc
     EXPECT_EQ(kit->crf_recovery().estimate().samples, uint64_t{1});
 }
 
+// The kit is told each wake's gPTP time and passes it on: the kit, its talker and its listener read
+// the wake it was told, none before the first, then the latest, the listener in the bare form too.
+TEST(avb_entity_kit_crf, the_kit_its_talker_and_its_listener_read_the_wake_the_kit_is_told)
+{
+    KitUnderTest kit{crf_inputs_config(), /*crf_clock_source=*/1};
+    auto* const ls = kit->listener();
+    EXPECT_TRUE(ls != nullptr);
+    if (ls == nullptr) {
+        return;
+    }
+    EXPECT_FALSE(ls->last_gptp_wake().has_value());
+    EXPECT_EQ(ls->current_gptp_ns(), 0);
+    auto const wake = MediaGptpClock::from_ns(40'000'125'000);
+    EXPECT_FALSE(kit->last_gptp_wake().has_value());
+    EXPECT_FALSE(kit->talker().last_gptp_wake().has_value());
+    kit->tell_gptp_wake(wake);
+    EXPECT_TRUE(kit->last_gptp_wake() == wake);
+    EXPECT_TRUE(kit->talker().last_gptp_wake() == wake);
+    EXPECT_TRUE(ls->last_gptp_wake() == wake);
+    EXPECT_EQ(ls->current_gptp_ns(), 40'000'125'000);
+    kit->tell_gptp_wake(wake + std::chrono::microseconds{125});
+    EXPECT_TRUE(ls->last_gptp_wake() == wake + std::chrono::microseconds{125});
+}
+
+namespace {
+
+/// A sink that keeps nothing: only its address matters.
+struct NamedSink : StreamRxAudioSink
+{
+    void on_listener_audio(uint16_t /*stream*/, StreamAudioFormat /*fmt*/, std::span<uint8_t const> /*payload*/) override {}
+};
+
+/// The default resource, counting what is asked of it.
+struct CountingResource : std::pmr::memory_resource
+{
+    size_t asked{0};
+
+  private:
+    auto do_allocate(size_t const bytes, size_t const alignment) -> void* override
+    {
+        ++asked;
+        return std::pmr::get_default_resource()->allocate(bytes, alignment);
+    }
+    void do_deallocate(void* const p, size_t const bytes, size_t const alignment) override
+    {
+        std::pmr::get_default_resource()->deallocate(p, bytes, alignment);
+    }
+    [[nodiscard]] auto do_is_equal(std::pmr::memory_resource const& other) const noexcept -> bool override
+    {
+        return this == &other;
+    }
+};
+
+}  // namespace
+
+// A kit made from AvbEntityKit::Params takes each member as the one it was named: the stream
+// outputs and inputs, the rate, the clock source at start, the CRF clock source, the sink and the
+// memory resource. It has been told no wake.
+TEST(avb_entity_kit_crf, a_kit_made_from_params_takes_each_member_as_named)
+{
+    auto const config = crf_inputs_config();
+    auto storage = *atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{config.descriptor_storage_blob});
+    EntityIdentityDescriptorHandler handler{
+        storage, config.entity_id, config.entity_model_id, "1.0", "kit test", std::nullopt, true};
+    StreamSpecs const talkers{*talker_stream_specs(storage, 0)};
+    StreamSpecs const listeners{*listener_stream_specs(storage, 0)};
+    EXPECT_TRUE(talkers.size() != listeners.size());  // so one given for the other shows
+    ptpclient::MediaClockGenerator media_clock;
+    NamedSink sink;
+    CountingResource resource;
+    AvbEntityKit const kit{AvbEntityKit::Params{
+        .config = config,
+        .handler = handler,
+        .talker_specs = talkers,
+        .listener_specs = listeners,
+        .sample_rate = 96'000,
+        .initial_clock_source = 1,
+        .crf_clock_source_index = std::optional<uint16_t>{1},
+        .media_clock = media_clock,
+        .audio_sink = &sink,
+        .memory_resource = &resource,
+    }};
+    EXPECT_EQ(kit.talker_specs().size(), talkers.size());
+    EXPECT_EQ(kit.listener_specs().size(), listeners.size());
+    EXPECT_EQ(kit.sample_rate(), uint32_t{96'000});
+    EXPECT_EQ(kit.active_clock_source(), uint16_t{1});
+    EXPECT_TRUE(kit.crf_clock_source_index() == uint16_t{1});
+    EXPECT_TRUE((kit.listener() != nullptr) && (kit.listener()->audio_sink() == &sink));
+    EXPECT_TRUE(resource.asked > 0);
+    EXPECT_FALSE(kit.last_gptp_wake().has_value());
+}
+
 // The listener takes an AVB interface's time offset as a duration and gives it back as one, and the
 // bare forms read the same value. One past its limit either way, or for an interface past the last,
 // is refused and changes nothing, in the bare form too.

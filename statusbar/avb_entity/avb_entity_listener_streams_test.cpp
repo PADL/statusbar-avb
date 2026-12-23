@@ -3862,4 +3862,33 @@ TEST(listener_routes, the_table_is_kept_by_stream_index_and_outlives_the_slots)
     EXPECT_TRUE(ls.channel_sources(0) == table);
 }
 
+// A listener given no count of the wake reads the wake it is told: none before the first, then the
+// latest, in the bare form too.
+TEST(listener_wake_time, a_listener_reads_the_wake_it_is_told)
+{
+    using statusbar::avb_entity::MediaGptpClock;
+    auto donor = make_donor();
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), nullptr};
+    EXPECT_FALSE(ls.last_gptp_wake().has_value());
+    EXPECT_EQ(ls.current_gptp_ns(), 0);
+    ls.tell_gptp_wake(MediaGptpClock::from_ns(40'000'125'000));
+    EXPECT_TRUE(ls.last_gptp_wake() == MediaGptpClock::from_ns(40'000'125'000));
+    EXPECT_EQ(ls.current_gptp_ns(), 40'000'125'000);
+}
+
+// One made with the entity's count reads that count, as before, until it is first told a wake.
+TEST(listener_wake_time, a_listener_made_with_a_count_reads_it_until_it_is_told)
+{
+    using statusbar::avb_entity::MediaGptpClock;
+    auto donor = make_donor();
+    std::atomic<int64_t> gptp{0};
+    ListenerStreams ls{1'000'000, 96'000, donor->components(), gptp, nullptr};
+    EXPECT_FALSE(ls.last_gptp_wake().has_value());
+    gptp.store(40'000'125'000);
+    EXPECT_EQ(ls.current_gptp_ns(), 40'000'125'000);
+    ls.tell_gptp_wake(MediaGptpClock::from_ns(50'000'000'000));
+    gptp.store(40'000'250'000);
+    EXPECT_EQ(ls.current_gptp_ns(), 50'000'000'000);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_listener_streams_test)

@@ -56,6 +56,11 @@ struct BridgeFixture
     {
         return EntityUdptunBridge{config, rate_tracker, tai_snapshot, audio_buffer, channels, last_gptp_ns};
     }
+    /// One that is told each wake's gPTP time and given no count of it.
+    auto make_told() -> EntityUdptunBridge
+    {
+        return EntityUdptunBridge{config, rate_tracker, tai_snapshot, audio_buffer, channels};
+    }
 };
 
 }  // namespace
@@ -81,6 +86,19 @@ TEST(udptun_bridge, silence_gate_off_when_not_configured)
     auto bridge = fx.make();
     bridge.ingest().build_state();
     EXPECT_FALSE(bridge.should_emit_silence(1'000'000'000));
+}
+
+TEST(udptun_bridge, a_bridge_is_made_with_no_count_of_the_wake_and_told_it)
+{
+    BridgeFixture fx{};
+    fx.config.udptun_silence_source = true;
+    auto bridge = fx.make_told();
+    EXPECT_FALSE(bridge.last_gptp_wake().has_value());
+    bridge.tell_gptp_wake(avb_entity::MediaGptpClock::from_ns(40'000'125'000));
+    EXPECT_TRUE(bridge.last_gptp_wake() == avb_entity::MediaGptpClock::from_ns(40'000'125'000));
+    EXPECT_FALSE(bridge.should_emit_silence(1'000'000'000));
+    bridge.ingest().build_state();
+    EXPECT_TRUE(bridge.should_emit_silence(1'000'000'000));
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_udptun_bridge_test)

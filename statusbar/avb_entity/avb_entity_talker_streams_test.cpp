@@ -358,6 +358,23 @@ TEST(talker_streams, an_aaf_slot_carries_its_format_s_frames_per_pdu)
     EXPECT_EQ(open(3, 0x020702200200C000ULL), 12U);  // 96k: unchanged
 }
 
+// --- A talker that is told each wake's gPTP time -----------------------------
+
+TEST(talker_streams, a_talker_is_made_with_no_count_of_the_wake_and_told_it)
+{
+    ptpclient::MediaClockGenerator const mc{};
+    statusbar::avb_entity::TalkerStreams talker{
+        statusbar::avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, std::pmr::get_default_resource()};
+    EXPECT_FALSE(talker.last_gptp_wake().has_value());
+    talker.tell_gptp_wake(statusbar::avb_entity::MediaGptpClock::from_ns(40'000'125'000));
+    EXPECT_TRUE(talker.last_gptp_wake() == statusbar::avb_entity::MediaGptpClock::from_ns(40'000'125'000));
+    statusbar::avb_entity::StreamSpec spec{};
+    spec.format_word = 0x0205022002006000ULL;
+    spec.format = statusbar::avb_entity::decode_stream_format(spec.format_word);
+    EXPECT_TRUE(talker.open_stream(spec, {}, {}).has_value());
+    EXPECT_TRUE(talker.slot_for(0) != nullptr);
+}
+
 // --- The TX kick hand-off, with no port behind it -----------------------------
 
 TEST(talker_streams, external_kick_needs_a_port)

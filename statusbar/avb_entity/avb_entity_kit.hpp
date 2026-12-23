@@ -40,6 +40,7 @@
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
 #include "statusbar/avb_entity/avb_entity_milan_settings_file.hpp"
+#include "statusbar/avb_entity/avb_entity_required.hpp"
 #include "statusbar/avb_entity/avb_entity_sampling_rates_file.hpp"
 #include "statusbar/avb_entity/avb_entity_save_pacer.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
@@ -55,6 +56,7 @@
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_transit_times.hpp"
 #include "statusbar/avb_entity/avb_entity_user_names_file.hpp"
+#include "statusbar/avb_entity/avb_entity_wake_time.hpp"
 #include "statusbar/nanoavb/nanoavb_aem_descriptor_storage_handler.hpp"
 #include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
@@ -118,6 +120,69 @@ class AvbEntityKit
     AvbEntityKit(AvbEntityKit&&) = delete;
     auto operator=(AvbEntityKit&&) -> AvbEntityKit& = delete;
     ~AvbEntityKit() = default;
+
+    /// What a kit is made from, each named where the kit is made (`AvbEntityKit::Params{.config =
+    /// ..., ...}`). Every member has to be given: one left out does not compile.
+    struct Params
+    {
+        /// The entity's configuration. The owning entity's: the kit binds it, so it outlives the kit.
+        AvbEntityAudioIOConfig const& config;
+        /// Serves the blob's descriptors and carries the built-ins the kit's lifecycle/CONTROL hooks
+        /// dispatch from. The owning entity's: the kit binds it, so it outlives the kit.
+        nanoavb::DescriptorStorageHandler& handler;
+        /// The stream outputs, in descriptor order.
+        Required<StreamSpecs> talker_specs;
+        /// The stream inputs, in descriptor order.
+        Required<StreamSpecs> listener_specs;
+        /// The media clock's nominal sample rate in Hz.
+        Required<uint32_t> sample_rate;
+        /// The CLOCK_DOMAIN's clock source index at start.
+        Required<uint16_t> initial_clock_source;
+        /// The clock source index that follows a CRF input; none where the model has no such source.
+        Required<std::optional<uint16_t>> crf_clock_source_index;
+        /// The entity's media clock. The owning entity's: the kit binds it, so it outlives the kit.
+        ptpclient::MediaClockGenerator& media_clock;
+        /// Receives accepted listener stream audio; nullptr = none.
+        Required<StreamRxAudioSink*> audio_sink;
+        /// What the kit's tables are held in.
+        Required<std::pmr::memory_resource*> memory_resource;
+    };
+
+    /// A kit of @p params, for an entity that tells the kit each wake's gPTP time
+    /// (tell_gptp_wake()): the constructor above takes a count of it instead.
+    explicit AvbEntityKit(Params const& params)
+        : AvbEntityKit(
+              params.config,
+              params.handler,
+              params.talker_specs.value,
+              params.listener_specs.value,
+              params.sample_rate.value,
+              params.initial_clock_source.value,
+              params.crf_clock_source_index.value,
+              params.media_clock,
+              WakeTime<MediaGptpClock>::never_stored(),
+              params.audio_sink.value,
+              params.memory_resource.value)
+    {}
+
+    /// The media thread, first thing in each wake, before media_rate() and before anything is sent
+    /// or drained in it: the wake's instant of the gPTP time the media clock runs on. The kit, its
+    /// talker and its listener take it as their "now" until the next wake (the rate followed, the
+    /// stamp of a captured frame, the reactor path's stream input counts). A kit made with the
+    /// constructor that takes a count reads that count until this is first called.
+    void tell_gptp_wake(MediaGptpClock::time_point const wake) noexcept
+    {
+        media_gptp_ns_.tell(wake);
+        talker_->tell_gptp_wake(wake);
+        if (listener_ != nullptr) {
+            listener_->tell_gptp_wake(wake);
+        }
+    }
+    /// The wake last told (tell_gptp_wake()); nothing before the first. Any thread.
+    [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point>
+    {
+        return media_gptp_ns_.last();
+    }
 
     /// Bring up the control plane and wire the whole kit: stream callbacks,
     /// MAAP (in "maap" address mode), the talker TX slots + socket (+ optional
@@ -1429,7 +1494,7 @@ class AvbEntityKit
     /// The media clock generator and the gPTP time of its last tick, as the constructor was
     /// handed them: what crf_phase_ compares the CRF stream's timestamps with.
     ptpclient::MediaClockGenerator const& media_clock_;
-    std::atomic<int64_t> const& media_gptp_ns_;
+    WakeTime<MediaGptpClock> media_gptp_ns_;
     /// The CLOCK_DOMAIN's active clock-source index. Written by the
     /// SET_CLOCK_SOURCE apply callback (reactor thread), read per tick by
     /// the media thread.
