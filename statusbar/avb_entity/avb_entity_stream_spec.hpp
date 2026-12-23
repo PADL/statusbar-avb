@@ -35,6 +35,7 @@
 #include "statusbar/avtp/avtp_types.hpp"
 #include "statusbar/nanoavb/nanoavb_base.hpp"
 #include "statusbar/net/net_interface_info.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/srp/srp_capacity.hpp"
