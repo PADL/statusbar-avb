@@ -294,19 +294,12 @@ struct ListenerStreams
     /// The same, for a listener that is told each wake's gPTP time (tell_gptp_wake()) and given no count of it.
     ListenerStreams(
         uint32_t lock_tolerance_ns,
-        uint32_t sample_rate,
         nanoavb::NanoAvbComponents& components,
         StreamRxAudioSink* audio_sink,
         size_t const max_streams = MAX_ENTITY_STREAMS,
         std::pmr::memory_resource* const resource = std::pmr::get_default_resource())
         : ListenerStreams(
-              lock_tolerance_ns,
-              sample_rate,
-              components,
-              WakeTime<MediaGptpClock>::never_stored(),
-              audio_sink,
-              max_streams,
-              resource)
+              lock_tolerance_ns, components, WakeTime<MediaGptpClock>::never_stored(), audio_sink, max_streams, resource)
     {}
 
     /// The media thread, first thing in each wake: the wake's instant of the gPTP time the media clock
