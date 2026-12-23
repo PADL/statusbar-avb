@@ -231,6 +231,43 @@ void carry_over(TalkerStreamSlot const& from, TalkerStreamSlot& to) noexcept
     return payload != 0 && avtp::AafPdu::HEADER_LENGTH + payload <= MAX_AUDIO_PAYLOAD;
 }
 
+/// @p slot's serializer moved past one raw audio AVTPDU of @p frames, which raw_audio_fits().
+void advance_raw_audio(TalkerStreamSlot& slot, uint16_t const frames) noexcept
+{
+    if (slot.am824) {
+        slot.am824->advance_packet(static_cast<uint8_t>(frames));  // raw_audio_fits(): at most MAX_SAMPLES_PER_PACKET
+    } else if (slot.aaf) {
+        slot.aaf->advance_packet(frames);  // raw_audio_fits(): one of the two is engaged
+    }
+}
+
+/// One withhold of @p frames owed by @p slot, whose guard is held elsewhere: numbered before its next AVTPDU.
+auto owe_withhold(TalkerStreamSlot& slot, uint16_t const frames) noexcept -> WithholdOutcome
+{
+    ++slot.withholds_owed;
+    slot.owed_frames += frames;
+    return WithholdOutcome::owed;
+}
+
+/// @p slot's owed withholds numbered, under its guard: one sequence_num each, and their frames on the sample count.
+void spend_owed_withholds(TalkerStreamSlot& slot) noexcept
+{
+    if (slot.withholds_owed != 0) {
+        set_sequence(slot, static_cast<uint8_t>(next_sequence_for(slot) + slot.withholds_owed));
+        set_running_samples(slot, running_samples_for_slot(slot) + slot.owed_frames);
+    }
+    slot.withholds_owed = 0;
+    slot.owed_frames = 0;
+}
+
+/// One withhold of @p frames, which raw_audio_fits(), numbered now on @p slot under its guard, after those owed.
+auto withhold_now(TalkerStreamSlot& slot, uint16_t const frames) noexcept -> WithholdOutcome
+{
+    spend_owed_withholds(slot);
+    advance_raw_audio(slot, frames);
+    return WithholdOutcome::withheld;
+}
+
 /// What TalkerStreams::next_mr() moves of a slot, kept so that an AVTPDU not sent leaves it as it was.
 struct MrState
 {
@@ -803,24 +840,23 @@ auto TalkerStreams::transmit_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const
         return false;  // being re-shaped (reformat_stream), or not sending
     }
     // The kind read under the guard: SET_STREAM_FORMAT may switch the stream between AAF and AM824.
+    spend_owed_withholds(slot);
     if (slot.am824) {
         return send_am824_raw(slot, *slot.am824, pdu, render);
     }
     return slot.aaf && send_aaf_raw(slot, *slot.aaf, pdu, render);
 }
 
-auto TalkerStreams::withhold_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const& pdu) noexcept -> bool
+auto TalkerStreams::withhold_audio_raw(TalkerStreamSlot& slot, RawAudioPdu const& pdu) noexcept -> WithholdOutcome
 {
+    if (slot.crf || pdu.frames == 0 || port_for(slot) == nullptr || stream_stopped(slot.spec.index)) {
+        return WithholdOutcome::refused;  // nothing to number, or not sending: never re-shaped to or from CRF
+    }
     std::unique_lock const entry{guards_[slot.spec.index], std::try_to_lock};
-    if (!entry.owns_lock() || port_for(slot) == nullptr || stream_stopped(slot.spec.index) || !raw_audio_fits(slot, pdu.frames)) {
-        return false;  // being re-shaped (reformat_stream), not sending, or no AVTPDU it would send
+    if (!entry.owns_lock()) {
+        return owe_withhold(slot, pdu.frames);  // being re-shaped (reformat_stream)
     }
-    if (slot.am824) {
-        slot.am824->advance_packet(static_cast<uint8_t>(pdu.frames));  // raw_audio_fits(): at most MAX_SAMPLES_PER_PACKET
-    } else if (slot.aaf) {
-        slot.aaf->advance_packet(pdu.frames);  // raw_audio_fits(): one of the two is engaged
-    }
-    return true;
+    return raw_audio_fits(slot, pdu.frames) ? withhold_now(slot, pdu.frames) : WithholdOutcome::refused;
 }
 
 auto TalkerStreams::send_stream_frame(TalkerStreamSlot& slot, std::span<uint8_t const> const frame, uint64_t const launch_time_ns)
@@ -1115,6 +1151,8 @@ auto TalkerStreams::copy_numbering(TalkerStreamSlot& from, TalkerStreamSlot& to)
 
 void TalkerStreams::copy_slot_numbering(TalkerStreamSlot& from, TalkerStreamSlot& to) const noexcept
 {  // NOLINT(statusbar-block-statements): a many-field copy of the numbering, then the restarts both follow
+    spend_owed_withholds(from);
+    to.withholds_owed = 0;  // its numbering is from's from here
     carry_over(from, to);
     to.mr_requests_seen = from.mr_requests_seen;  // a pair's restarts are one count (restart_counter_for_spec)
     to.mr = from.mr;
