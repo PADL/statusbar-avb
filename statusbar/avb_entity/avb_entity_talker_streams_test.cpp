@@ -782,6 +782,21 @@ TEST(talker_tu, set_for_a_quarter_second_after_a_grandmaster_change_and_while_no
     EXPECT_FALSE(talker.timestamp_uncertain(Raw{seconds{200}} + WINDOW));
 }
 
+// A grandmaster that comes into force so late that its window would end past the last instant there is:
+// the window ends there, and tu is set until then.
+TEST(talker_tu, a_window_that_would_end_past_the_last_instant_ends_there)
+{
+    using Raw = avb_entity::TalkerStreams::RawTimePoint;
+    using std::chrono::nanoseconds;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, nullptr};
+    Raw const late = Raw::max() - nanoseconds{1'000};
+    talker.notify_grandmaster_changed(late);
+    EXPECT_TRUE(talker.timestamp_uncertain(late));
+    EXPECT_TRUE(talker.timestamp_uncertain(Raw::max() - nanoseconds{1}));
+}
+
 // The calls that take nanoseconds are as they were: the same window, on whatever clock the caller
 // times tu on, with 0 for an instant never told.
 TEST(talker_tu, the_calls_that_take_nanoseconds_time_the_same_window)
@@ -1556,8 +1571,25 @@ TEST(talker_streams, the_frames_of_a_wake_are_spread_across_it_per_interface)
     EXPECT_FALSE(talker.tx_spreading());
     talker.set_tx_spreading(-5);  // no window: nothing to spread across
     EXPECT_FALSE(talker.tx_spreading());
+    // The window as a duration: none or less is no spreading, and one past the longest is the longest.
+    using Talker = avb_entity::TalkerStreams;
+    static_assert(Talker::CLASS_A_INTERVAL.count() == Talker::CLASS_A_INTERVAL_NS);
+    static_assert(Talker::TU_AFTER_GM_CHANGE.count() == Talker::TU_AFTER_GM_CHANGE_NS);
+    talker.set_tx_spreading(realtime::Nanoseconds{-5});
+    EXPECT_FALSE(talker.tx_spreading());
+    EXPECT_TRUE(talker.tx_spreading_window() == realtime::Nanoseconds{0});
+    talker.set_tx_spreading(Talker::CLASS_A_INTERVAL * 2);
+    EXPECT_TRUE(talker.tx_spreading());
+    EXPECT_TRUE(talker.tx_spreading_window() == realtime::Nanoseconds{250'000});
+    talker.set_tx_spreading(Talker::MAX_TX_SPREADING + realtime::Nanoseconds{1});
+    EXPECT_TRUE(talker.tx_spreading_window() == Talker::MAX_TX_SPREADING);
+    talker.set_tx_spreading(std::numeric_limits<int64_t>::max());
+    EXPECT_TRUE(talker.tx_spreading_window() == Talker::MAX_TX_SPREADING);
+    talker.set_tx_spreading(realtime::Nanoseconds{0});
+    EXPECT_FALSE(talker.tx_spreading());
     talker.set_tx_spreading(125'000);
     EXPECT_TRUE(talker.tx_spreading());
+    EXPECT_TRUE(talker.tx_spreading_window() == Talker::CLASS_A_INTERVAL);
 
     RawTimePoint const wake{std::chrono::seconds{5}};
     talker.tell_wake_time(wake);

@@ -1517,6 +1517,8 @@ TEST(avb_entity_kit_stream_port, the_stream_frames_are_spread_under_either_profi
     if (wire == nullptr || slot == nullptr) {
         return;
     }
+    // Two class intervals, for the two AVTPDUs of a stream a wake sends.
+    EXPECT_TRUE(kit->talker().tx_spreading_window() == TalkerStreams::CLASS_A_INTERVAL * 2);
     RawTimePoint const wake{std::chrono::seconds{3}};
     kit->talker().tell_wake_time(wake);
     std::vector<float> const audio(size_t{slot->aaf_samples} * slot->spec.format.channels);
@@ -1530,6 +1532,7 @@ TEST(avb_entity_kit_stream_port, the_stream_frames_are_spread_under_either_profi
     EXPECT_EQ((second - wake).count(), 250'000 / slots);
     kit->kick_from_media_tick();
     EXPECT_FALSE(kit->talker().tx_spreading());
+    EXPECT_TRUE(kit->talker().tx_spreading_window() == statusbar::realtime::Nanoseconds{0});
     EXPECT_TRUE(kit.stop(TimePoint{std::chrono::seconds{4}}));
 }
 

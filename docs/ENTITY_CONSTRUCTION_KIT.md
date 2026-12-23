@@ -230,7 +230,7 @@ TALKER_SIGNAL_PRESENCE (Table 5.17). The kit itself measures no signal.
 Every AVTPDU the talker sends, AM824, AAF and CRF alike, carries tu (IEEE
 1722-2016 Clause 4.4.4.7, Milan v1.3 Section 4.3.5.2) while no gPTP
 grandmaster is in force, and for 0.25 s after one comes into force
-(`TalkerStreams::TU_AFTER_GM_CHANGE_NS`, Milan v1.3 Annex B.1.1): another
+(`TalkerStreams::TU_AFTER_GM_CHANGE`, Milan v1.3 Annex B.1.1): another
 grandmaster, or the first after none. A start knows none until the first
 Announce. The kit follows the Announce handler's grandmaster through its
 own observer (`GptpAnnounceHandler::set_on_grandmaster_changed`), which an

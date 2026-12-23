@@ -238,7 +238,9 @@ struct TalkerStreams
     //
 
     /// How long every AVTPDU carries tu after a change of grandmaster (Milan v1.3 Annex B.1.1).
-    static constexpr int64_t TU_AFTER_GM_CHANGE_NS = 250'000'000;
+    static constexpr realtime::Nanoseconds TU_AFTER_GM_CHANGE{250'000'000};
+    /// TU_AFTER_GM_CHANGE in bare nanoseconds.
+    static constexpr int64_t TU_AFTER_GM_CHANGE_NS = TU_AFTER_GM_CHANGE.count();
     /// The clock tu is timed on, CLOCK_MONOTONIC_RAW: the one a media wake is told on, and not
     /// gPTP time, which may step at the change. The talker reads no clock: each instant is told
     /// it, the reactor cycle's by notify_grandmaster_changed() and the media wake's by
@@ -255,7 +257,7 @@ struct TalkerStreams
         int64_t until_ns{0};
     };
     /// A grandmaster came into force on AVB interface @p avb_interface at @p now_ns, another or
-    /// the first after none: tu on that interface's streams for TU_AFTER_GM_CHANGE_NS (Milan v1.3
+    /// the first after none: tu on that interface's streams for TU_AFTER_GM_CHANGE (Milan v1.3
     /// 8.3.4: each interface is its own gPTP end station). On MEDIA_CLOCK_INTERFACE the time every
     /// stream's timestamps are made from is about to move, so the streams of every other interface
     /// carry tu for the same window, and one that follows no grandmaster still follows none.
@@ -312,15 +314,30 @@ struct TalkerStreams
 
     // --- Shaping (Milan v1.3 4.3.4, IEEE 802.1Q 34.6.1) -------------------------------------
     /// The SR class A measurement interval (IEEE 802.1Q 34.4): the period a stream owes one AVTPDU in.
-    static constexpr int64_t CLASS_A_INTERVAL_NS = 125'000;
+    static constexpr realtime::Nanoseconds CLASS_A_INTERVAL{125'000};
+    /// CLASS_A_INTERVAL in bare nanoseconds.
+    static constexpr int64_t CLASS_A_INTERVAL_NS = CLASS_A_INTERVAL.count();
+    /// The longest window frames are spread across (set_tx_spreading): a wake's period is far under it.
+    static constexpr realtime::Nanoseconds MAX_TX_SPREADING{1'000'000'000};
     /// From now on the stream frames of one wake on one AVB interface are spread evenly across
-    /// @p window_ns, the wake's period. A Talker shapes each stream and its SR class (Milan v1.3 4.3.4):
+    /// @p window, the wake's period. A Talker shapes each stream and its SR class (Milan v1.3 4.3.4):
     /// every stream already sends one AVTPDU per class interval, and spreading keeps the class's frames
     /// from leaving back to back. Each frame is held with its departure (next_departure) until a kick at
     /// or after it (kick_tx) sends it, never before; how close to its departure it leaves is how often
-    /// the kicking thread wakes. 0 sends them at once, back to back. Spreading wants the kick on another
-    /// thread (set_external_kick). Before the media thread runs.
-    void set_tx_spreading(int64_t window_ns) noexcept { pacing_window_ns_ = std::max<int64_t>(0, window_ns); }
+    /// the kicking thread wakes. Zero or less sends them at once, back to back, and a window past
+    /// MAX_TX_SPREADING is that long. Spreading wants the kick on another thread (set_external_kick).
+    /// Before the media thread runs.
+    void set_tx_spreading(realtime::Nanoseconds const window) noexcept
+    {
+        pacing_window_ns_ = std::clamp(window, realtime::Nanoseconds{0}, MAX_TX_SPREADING).count();
+    }
+    /// The same in bare nanoseconds.
+    void set_tx_spreading(int64_t const window_ns) noexcept { set_tx_spreading(realtime::Nanoseconds{window_ns}); }
+    /// The window in force, zero when frames are not spread.
+    [[nodiscard]] auto tx_spreading_window() const noexcept -> realtime::Nanoseconds
+    {
+        return realtime::Nanoseconds{pacing_window_ns_};
+    }
     /// Whether stream frames are spread (set_tx_spreading).
     [[nodiscard]] auto tx_spreading() const noexcept -> bool { return pacing_window_ns_ > 0; }
     /// Frames sent at once, unspread, because their interface's hold was full. Any thread.

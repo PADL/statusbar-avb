@@ -323,7 +323,7 @@ class AvbEntityKit
     void kick_from_media_tick()
     {
         (void)talker_->set_external_kick(false);
-        talker_->set_tx_spreading(0);  // nothing left held: the media tick flushes what it commits
+        talker_->set_tx_spreading(realtime::Nanoseconds{0});  // nothing left held: the media tick flushes what it commits
     }
 
     /// The tool could not run the RX timer start() kept the handler for: hand

@@ -450,7 +450,10 @@ void TalkerStreams::notify_grandmaster_changed(uint16_t const avb_interface, int
     if (avb_interface >= uncertainty_.size()) {
         return;
     }
-    int64_t const until_ns = now_ns == 0 ? 0 : now_ns + TU_AFTER_GM_CHANGE_NS;
+    // A window that would end past the last instant there is ends there.
+    auto const end =
+        realtime::checked_add(realtime::Nanoseconds{now_ns}, TU_AFTER_GM_CHANGE).value_or(realtime::Nanoseconds::max());
+    int64_t const until_ns = now_ns == 0 ? 0 : end.count();
     uncertainty_.at(avb_interface).store({.grandmaster_lost = false, .until_ns = until_ns});
     if (avb_interface != MEDIA_CLOCK_INTERFACE) {
         return;
