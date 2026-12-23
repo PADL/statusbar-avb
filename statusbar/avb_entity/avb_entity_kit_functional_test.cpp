@@ -4854,7 +4854,7 @@ TEST(avb_entity_kit_ptp4l, avb_interface_reports_the_port_number_of_ptp4ls_port_
     auto client = ptpclient::PtpManagementClient::create(
         ptpclient::PtpManagementConfig{.uds_address = ptp4l.path, .port_interface = config.interface_name},
         [&](ptpclient::PtpManagementState const& state) {
-            if (avb_entity::ptp4l_report_settled(state)) {
+            if (ptpclient::ptp4l_report_settled(state)) {
                 kit->host().tell_gptp(
                     0, 5'000'000'000, avb_entity::followed_grandmaster(state, 0), {}, avb_entity::followed_instance(state));
             }

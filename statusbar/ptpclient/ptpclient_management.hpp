@@ -456,6 +456,11 @@ struct PtpManagementState
 /// grandmaster with a port in MASTER and none UNCALIBRATED. False while ptp4l is unreachable.
 [[nodiscard]] auto clock_synchronized(PtpManagementState const& state) noexcept -> bool;
 
+/// Whether ptp4l's @p state says what it has chosen: it answers, and has said every one of its ports' states
+/// (DEFAULT_DATA_SET's numberPorts). Not settled (unreachable, or a fetch whose PORT_DATA_SETs are still
+/// arriving one by one), a consumer keeps what it had.
+[[nodiscard]] auto ptp4l_report_settled(PtpManagementState const& state) noexcept -> bool;
+
 struct PtpManagementConfig
 {
     std::string uds_address{"/var/run/ptp4l"};  ///< ptp4l's uds_address; absolute
