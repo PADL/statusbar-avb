@@ -1094,6 +1094,39 @@ TEST(ptp_bridge_steps, step_fd_wakes_once_the_line_has_a_bound_again)
     EXPECT_EQ(wakes_with_a_bound(), 1);
 }
 
+// With wake_at_first_bound, step_fd() also wakes once, with no step queued, at the sampling's first line with a bound
+// and at no other; without step reports the switch opens no step_fd(). Without it the first bound wakes nothing, as
+// the test before shows.
+TEST(ptp_bridge_steps, step_fd_wakes_at_the_first_bound_when_asked)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params().with_step_report_ns(REPORT_NS).with_wake_at_first_bound(true));
+    ToldPhc phc;
+    int wakes = 0;
+    int first_bounded = -1;
+    int woken_at = -2;
+    for (int i = 0; i < 128; ++i) {
+        (void)bridge.observe(state, phc.next());
+        if (first_bounded < 0 && bridge.phc_line().load().quality.is_bounded()) {
+            first_bounded = i;
+        }
+        pollfd ready{.fd = bridge.step_fd(), .events = POLLIN, .revents = 0};
+        if (::poll(&ready, 1, 0) == 1) {
+            ++wakes;
+            woken_at = i;
+            EXPECT_TRUE(steps_of_bridge(bridge).empty());  // read: step_fd() is quiet again
+        }
+    }
+    EXPECT_EQ(wakes, 1);
+    EXPECT_TRUE(first_bounded >= 0);
+    EXPECT_EQ(woken_at, first_bounded);
+
+    PtpTimeBridge quiet;
+    auto quiet_state = quiet.begin_told_sampling(told_params().with_wake_at_first_bound(true));
+    feed(quiet, quiet_state, phc, 64);
+    EXPECT_EQ(quiet.step_fd(), -1);
+}
+
 // Step reports are off by default: nothing is queued and there is no step_fd()
 TEST(ptp_bridge_steps, step_reports_are_off_by_default)
 {
