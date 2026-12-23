@@ -18,7 +18,8 @@
 /// on its own is treated as if it had never come: only CONFIRMING of them in
 /// a row, each near the one before, are a step, which is then followed. With
 /// no reading (a PHC whose bridge is not healthy) the offset in force is
-/// held.
+/// held. A step of interface 0's time whose size its owner knows is told
+/// (tell_reference_step) and moves the offset with it, counting no step.
 ///
 /// The readings are kept as int64 nanosecond counts: the two instants of a
 /// pair are subtracted before anything else is done with them.
@@ -76,6 +77,20 @@ class GptpOffsetTracker
         return offset_ ? std::optional{realtime::Nanoseconds{*offset_}} : std::nullopt;
     }
 
+    /// Interface 0's gPTP time stepped by @p step (new minus old), a size its owner knows (its time
+    /// bridge reported it), told before any reading made after it: the offset in force and the window
+    /// move by -step, no step is counted, and far readings held are dropped. Returns the offset in
+    /// force; nothing changes before the first reading or for a step the readings cannot move by.
+    [[nodiscard]] auto tell_reference_step(realtime::Nanoseconds const step) noexcept -> std::optional<realtime::Nanoseconds>
+    {
+        if (offset_ && movable_by(*offset_, step.count())) {
+            offset_ = *offset_ - step.count();
+            move_window_by(step.count());
+            far_.clear();  // which side of the step each was read on is not known
+        }
+        return offset();
+    }
+
     /// offset() in bare nanoseconds.
     [[nodiscard]] auto offset_ns() const noexcept -> std::optional<int64_t> { return offset_; }
 
@@ -98,6 +113,23 @@ class GptpOffsetTracker
         }
         far_.clear();
         take(reading);
+    }
+
+    /// Whether @p offset_ns, the offset in force, and every reading held less @p step_ns can be held.
+    [[nodiscard]] auto movable_by(int64_t const offset_ns, int64_t const step_ns) const noexcept -> bool
+    {
+        auto const movable = [step_ns](int64_t const value) {
+            return realtime::checked_subtract(realtime::Nanoseconds{value}, realtime::Nanoseconds{step_ns}).has_value();
+        };
+        return movable(offset_ns) && std::ranges::all_of(readings_, movable);
+    }
+
+    /// Every reading held moved by -@p step_ns, which movable_by().
+    void move_window_by(int64_t const step_ns) noexcept
+    {
+        for (auto& reading : readings_) {
+            reading -= step_ns;
+        }
     }
 
     /// A reading far from the offset in force: kept beside the far ones before it while it goes
