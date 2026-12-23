@@ -190,13 +190,29 @@ class GptpOffsetTracker
 ///
 /// Interface 0 losing its grandmaster starts no hold. Its clock runs on from where it was, so the
 /// offset measured against it stands, and that is when the other interface's leg of a pair may be the
-/// only one left. The grandmaster interface 0 follows next, the same one or another, starts the hold.
+/// only one left. The grandmaster interface 0 follows next, the same one or another, starts the hold,
+/// unless the gate's Rules turn that off.
 ///
-/// Told the time: tell() takes a monotonic count the loop read.
+/// Told the time: tell() takes a monotonic count the loop read. An owner told by events rather than
+/// each cycle tells it at each event and once more at usable_at_ns().
 class GptpOffsetGate
 {
   public:
     static constexpr int64_t HOLD_NS = 1'000'000'000;
+
+    /// What restarts the hold beside a step and the interface's own grandmaster.
+    struct Rules
+    {
+        /// A grandmaster coming into force on interface 0 restarts it (the default). An owner may turn it off when
+        /// interface 0's time moves only by steps it tells the tracker (GptpOffsetTracker::tell_reference_step) or
+        /// by slews the tracker's window follows.
+        bool hold_on_interface_0_grandmaster{true};
+    };
+
+    GptpOffsetGate() noexcept = default;
+    explicit GptpOffsetGate(Rules const rules) noexcept
+        : rules_{rules}
+    {}
 
     /// What the offset in force rests on.
     struct Basis
@@ -222,15 +238,24 @@ class GptpOffsetGate
         return (now_ns - *since_) >= HOLD_NS;
     }
 
+    /// When the interface becomes usable if the basis last told stands: its start plus HOLD_NS; nullopt
+    /// before the first measured cycle and after an unmeasured one. Only tell() decides: tell it then.
+    [[nodiscard]] auto usable_at_ns() const noexcept -> std::optional<int64_t>
+    {
+        return since_.transform([](int64_t const since) { return since + HOLD_NS; });
+    }
+
   private:
     /// Whether @p basis is another than the one in force: a step followed, another grandmaster or none
-    /// on the interface itself, or a grandmaster come into force on interface 0.
+    /// on the interface itself, or a grandmaster come into force on interface 0 (Rules).
     [[nodiscard]] auto changed(Basis const& basis) const noexcept -> bool
     {
-        bool const interface_0_follows_another = (basis.grandmaster_0 != basis_.grandmaster_0) && (basis.grandmaster_0 != 0);
+        bool const interface_0_follows_another =
+            rules_.hold_on_interface_0_grandmaster && (basis.grandmaster_0 != basis_.grandmaster_0) && (basis.grandmaster_0 != 0);
         return (basis.steps != basis_.steps) || (basis.grandmaster != basis_.grandmaster) || interface_0_follows_another;
     }
 
+    Rules rules_{};
     std::optional<int64_t> since_{};  ///< when the basis in force was first measured
     Basis basis_{};
 };
