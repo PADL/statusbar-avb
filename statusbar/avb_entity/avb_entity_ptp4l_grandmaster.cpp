@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <limits>
 #include <optional>
-#include <span>
 #include <utility>
 
 namespace statusbar::avb_entity {
@@ -137,16 +136,6 @@ auto ptp4l_names_grandmaster(PtpManagementState const& state) noexcept -> bool
     }
     bool const own = state.status == PtpManagementStatus::no_grandmaster;
     return !own || (state.parent->grandmaster_priority1 != 255 && state.parent->grandmaster_clock_class != 255);
-}
-
-auto ptp4l_report_settled(PtpManagementState const& state) noexcept -> bool
-{
-    if (state.status == PtpManagementStatus::unreachable || !state.default_data_set.has_value()) {
-        return false;
-    }
-    auto const ports = std::min<size_t>(state.default_data_set->number_ports, ptpclient::MAX_PTP4L_PORTS);
-    return std::ranges::all_of(
-        std::span{state.port_states}.first(ports), [](std::optional<PortState> const& s) { return s.has_value(); });
 }
 
 auto followed_grandmaster(PtpManagementState const& state, uint8_t const domain) noexcept -> nanoavb::FollowedGrandmaster
