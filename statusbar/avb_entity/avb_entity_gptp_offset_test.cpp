@@ -399,4 +399,54 @@ TEST(gptp_offset_gate, the_interface_losing_its_own_grandmaster_starts_the_hold)
     EXPECT_TRUE(gate.tell(3 * HOLD, true, basis));
 }
 
+// An owner that tells the tracker every step of interface 0's time may turn interface 0's grandmaster rule off: a
+// grandmaster coming into force there starts no hold, while a counted step and the interface's own grandmaster still do.
+TEST(gptp_offset_gate, with_the_interface_0_rule_off_only_steps_and_its_own_grandmaster_hold)
+{
+    using statusbar::avb_entity::GptpOffsetGate;
+    constexpr int64_t HOLD = GptpOffsetGate::HOLD_NS;
+    GptpOffsetGate::Basis basis{.steps = 0, .grandmaster_0 = 0xA0, .grandmaster = 0xB0};
+    GptpOffsetGate gate{GptpOffsetGate::Rules{.hold_on_interface_0_grandmaster = false}};
+    EXPECT_FALSE(gate.tell(0, true, basis));
+    EXPECT_TRUE(gate.tell(HOLD, true, basis));
+
+    basis.grandmaster_0 = 0xA1;  // interface 0 follows another grandmaster: no hold
+    EXPECT_TRUE(gate.tell(2 * HOLD, true, basis));
+    basis.steps = 1;  // a counted step: held
+    EXPECT_FALSE(gate.tell(3 * HOLD, true, basis));
+    EXPECT_TRUE(gate.tell(4 * HOLD, true, basis));
+    basis.grandmaster = 0xB1;  // its own grandmaster: held
+    EXPECT_FALSE(gate.tell(5 * HOLD, true, basis));
+    EXPECT_TRUE(gate.tell(6 * HOLD, true, basis));
+
+    GptpOffsetGate defaults{};  // the default rule holds on interface 0's grandmaster, as before
+    GptpOffsetGate::Basis first{.steps = 0, .grandmaster_0 = 0xA0, .grandmaster = 0xB0};
+    EXPECT_FALSE(defaults.tell(0, true, first));
+    EXPECT_TRUE(defaults.tell(HOLD, true, first));
+    first.grandmaster_0 = 0xA1;
+    EXPECT_FALSE(defaults.tell(2 * HOLD, true, first));
+}
+
+// usable_at_ns() is the instant tell() first says usable on a standing basis, so an owner told by events arms one timer
+// there; a change of basis moves it, and an unmeasured cycle clears it.
+TEST(gptp_offset_gate, usable_at_is_when_tell_first_says_usable)
+{
+    using statusbar::avb_entity::GptpOffsetGate;
+    constexpr int64_t HOLD = GptpOffsetGate::HOLD_NS;
+    constexpr int64_t T0 = 7'000'000'000;
+    GptpOffsetGate::Basis basis{.steps = 0, .grandmaster_0 = 0xA0, .grandmaster = 0xB0};
+    GptpOffsetGate gate{};
+    EXPECT_FALSE(gate.usable_at_ns().has_value());
+    EXPECT_FALSE(gate.tell(T0, true, basis));
+    EXPECT_TRUE(gate.usable_at_ns() == std::optional<int64_t>{T0 + HOLD});
+    EXPECT_FALSE(gate.tell(T0 + HOLD - 1, true, basis));
+    EXPECT_TRUE(gate.tell(gate.usable_at_ns().value_or(0), true, basis));
+
+    basis.steps = 1;
+    EXPECT_FALSE(gate.tell(T0 + (2 * HOLD), true, basis));
+    EXPECT_TRUE(gate.usable_at_ns() == std::optional<int64_t>{T0 + (3 * HOLD)});
+    EXPECT_FALSE(gate.tell(T0 + (2 * HOLD) + 5, false, basis));
+    EXPECT_FALSE(gate.usable_at_ns().has_value());
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_gptp_offset_test)
