@@ -849,7 +849,8 @@ class PtpTimeBridge : public PtpTimeBridgeBase
     itc::MessagePipe<PhcStep, STEP_QUEUE, itc::Policy::Fifo> steps_;        ///< sampler -> one consumer
     std::atomic<uint64_t> dropped_steps_{0};                                ///< steps a full queue had no room for
     net::NotificationPipe step_wake_{};                                     ///< step reports wake its read end, step_fd()
-    bool line_withdrawn_{false};  ///< phc_line() withdrawn and not yet published with a bound (sampler thread)
+    bool line_withdrawn_{false};    ///< phc_line() withdrawn and not yet published with a bound (sampler thread)
+    bool first_bound_wake_{false};  ///< wake_at_first_bound and this sampling's line not yet published with a bound
 };
 
 }  // namespace statusbar::ptpclient

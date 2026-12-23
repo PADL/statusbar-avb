@@ -313,6 +313,7 @@ auto PtpTimeBridge::adopt_params(BridgeSamplingParams const& params) noexcept ->
 {
     params_ = params;
     set_reset_requested(false);
+    first_bound_wake_ = params.step_report_ns > 0 && params.wake_at_first_bound;  // before the sampler runs
     return open_step_wake();
 }
 
@@ -977,9 +978,10 @@ void PtpTimeBridge::publish_phc_line(LinearFitResult const& fit, SamplerState co
     FittedLine fitted = fitted_line(state.phc_window, fit.slope);
     fitted.line.quality = phc_line_quality(fitted.line, state.phc_window, fitted.exact);
     phc_line_.store(fitted.line);
-    if (line_withdrawn_ && fitted.line.quality.is_bounded()) {
+    if ((line_withdrawn_ || first_bound_wake_) && fitted.line.quality.is_bounded()) {
         line_withdrawn_ = false;
-        wake_step_consumer();  // the line can be used again in its epoch
+        first_bound_wake_ = false;
+        wake_step_consumer();  // the line can be used (again) in its epoch
     }
 }
 
