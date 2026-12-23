@@ -99,6 +99,14 @@ Outputs `MDPdelayMeasurement` with `mean_link_delay_ns` and
 `neighbor_rate_ratio`. Tracks `as_capable` via
 `lost_pdelay_resp_threshold`.
 
+An exchange whose link delay is above `neighbor_prop_delay_threshold_ns`
+or below `min_neighbor_prop_delay_ns`, or that carries a timestamp that
+is no time, counts as a lost one. It outputs nothing, and the link delay
+and the rate ratio stay as they were. `lost_pdelay_resp_threshold`
+exchanges in a row, lost or out of range, set `as_capable` false; the
+next good one sets it again. Milan v1.3 4.2.6.2.7 has a link delay from
+-80 ns to 0 keep asCapable, so the lower limit is -80 ns.
+
 When `PdelayMode::Disabled`, the FSM stays in `NotEnabled` and the
 port uses `config.manual_peer_delay_ns` / `manual_neighbor_rate_ratio`.
 
@@ -109,7 +117,9 @@ meanLinkDelay = ((t4 - t1) - neighborRateRatio × (t3 - t2)) / 2
 neighborRateRatio = (t1_curr - t1_prev) / (t2_curr - t2_prev)
 ```
 
-Both clamped to ±250 ppm from 1.0 by default.
+A ratio more than 250 ppm (by default) from 1.0 means that a clock was
+set between the two exchanges. It is not used, and the ratio before it
+stays.
 
 ### PortAnnounceReceive
 
@@ -209,6 +219,9 @@ Key fields:
 | `servo_integral_gain` | 0.0003 | 0.0003 | PI integral (OpenAvnu INTEGRAL) |
 | `servo_proportional_gain` | 1.0 | 1.0 | PI proportional (OpenAvnu PROPORTIONAL) |
 | `servo_ppm_limit` | 250.0 | 250.0 | Frequency clamp ±ppm |
+| `neighbor_prop_delay_threshold_ns` | 800 | 800 | Longest link delay taken (0: no limit) |
+| `min_neighbor_prop_delay_ns` | −80 | −80 | Shortest link delay taken |
+| `lost_pdelay_resp_threshold` | 3 | 3 | Lost or out of range in a row that drop asCapable |
 | `servo_phase_jump_threshold_ns` | 1e9 | 1e9 | Phase jump threshold (1 sec) |
 
 PHY delay compensation per link speed (default: 1G = 184/382 ns,

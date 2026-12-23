@@ -82,17 +82,24 @@ class MDPdelayReq
         /// GptpConfig::seq_id_as_capable_threshold.
         uint8_t seq_id_mismatch_threshold{2};
 
-        /// Consecutive missing Pdelay_Resps allowed before asCapable
-        /// is dropped. From GptpConfig::lost_pdelay_resp_threshold.
+        /// How many exchanges in a row, lost or with a stray link
+        /// delay, drop asCapable. From
+        /// GptpConfig::lost_pdelay_resp_threshold.
         uint16_t lost_response_threshold{3};
 
-        /// Rate ratio ±ppm clamp, from GptpConfig::servo_ppm_limit.
+        /// A rate ratio further than this from 1.0 (±ppm) is not used:
+        /// a clock was set between the two exchanges. From
+        /// GptpConfig::servo_ppm_limit.
         double max_rate_ratio_ppm{250.0};
 
-        /// Max mean link delay (ns) for the peer to be asCapable (802.1AS 11.2.2).
-        /// A successful exchange whose measured delay exceeds this still drops
-        /// asCapable. 0 = disabled. From GptpConfig::neighbor_prop_delay_threshold_ns.
+        /// Max mean link delay (ns) of an AVB link (802.1AS 11.2.2). An
+        /// exchange that measures more counts as lost. 0 = no limit.
+        /// From GptpConfig::neighbor_prop_delay_threshold_ns.
         int64_t neighbor_prop_delay_threshold_ns{0};
+
+        /// Min mean link delay (ns). An exchange that measures less
+        /// counts as lost. From GptpConfig::min_neighbor_prop_delay_ns.
+        int64_t min_neighbor_prop_delay_ns{-80};
     };
 
     explicit MDPdelayReq(Config const& config) noexcept
@@ -125,12 +132,15 @@ class MDPdelayReq
     void on_pdelay_req_tx_timestamp(uint16_t sequence_id, int64_t tx_ts_local_ns) noexcept;
 
     /// Called when a Pdelay_Resp arrives for a sequence id we sent.
+    /// One whose timestamp is no time is as if it had not come.
     void on_pdelay_resp(PdelayRespMessage const& msg, int64_t rx_ts_local_ns) noexcept;
 
     /// Called when the matching Pdelay_Resp_Follow_Up arrives. If
     /// the exchange is now complete, returns a valid measurement
     /// (the caller uses it to update the port's link delay / rate
-    /// ratio state).
+    /// ratio state). An exchange whose link delay is out of range
+    /// returns none: it counts as lost, and the rate ratio stays as
+    /// it was.
     [[nodiscard]] auto on_pdelay_resp_follow_up(PdelayRespFollowUpMessage const& msg) noexcept
         -> std::optional<MDPdelayMeasurement>;
 
@@ -147,7 +157,8 @@ class MDPdelayReq
     /// the Automotive pre-asCapable flag).
     [[nodiscard]] auto is_as_capable() const noexcept -> bool { return as_capable_; }
 
-    /// Consecutive lost Pdelay_Resp counter.
+    /// Exchanges in a row that gave no measurement: no response, or a
+    /// link delay out of range.
     [[nodiscard]] auto lost_response_count() const noexcept -> uint16_t { return lost_responses_; }
 
   private:
@@ -170,17 +181,41 @@ class MDPdelayReq
     };
     InFlight in_flight_{};
 
-    /// Previous completed exchange, for neighbor rate ratio calculation.
+    /// Previous measured exchange, for neighbor rate ratio calculation.
     std::optional<PdelayExchange> previous_completed_{};
 
     /// Latest neighborRateRatio estimate.
     double neighbor_rate_ratio_{1.0};
 
-    /// Consecutive lost-response counter.
+    /// See lost_response_count().
     uint16_t lost_responses_{0};
 
     /// Current asCapable state.
     bool as_capable_{false};
+
+    /// Whether a message of exchange @p sequence_id is the one to come in
+    /// @p state.
+    [[nodiscard]] auto awaits(State state, uint16_t sequence_id) const noexcept -> bool;
+
+    /// The exchange in flight has all its timestamps: what it measured, or
+    /// none when its link delay is out of range. It is complete either way.
+    [[nodiscard]] auto measure_in_flight() noexcept -> std::optional<MDPdelayMeasurement>;
+
+    /// The exchange in flight is a good one, of link delay @p link_delay_ns.
+    [[nodiscard]] auto complete_exchange_measured(int64_t link_delay_ns) noexcept -> MDPdelayMeasurement;
+
+    /// The neighborRateRatio with the exchange in flight: from it and the
+    /// previous one, or the latest when there is none or the two give a
+    /// ratio no clock has.
+    [[nodiscard]] auto rate_ratio_with_in_flight() const noexcept -> double;
+
+    /// Whether an AVB link can have the delay @p link_delay_ns.
+    [[nodiscard]] auto is_link_delay(int64_t link_delay_ns) const noexcept -> bool;
+
+    /// The exchange in flight measured a link delay out of range: it counts
+    /// as lost. In a row long enough to drop asCapable each is kept as the
+    /// previous one, so a peer that changed is measured from there.
+    void complete_exchange_stray() noexcept;
 
     /// Reset in-flight tracking for the current exchange.
     void reset_in_flight() noexcept;

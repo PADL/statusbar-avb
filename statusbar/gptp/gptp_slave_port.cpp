@@ -45,6 +45,7 @@ GptpSlavePort::GptpSlavePort(GptpConfig const& config, GptpClockOps ops, std::pm
           .lost_response_threshold = config_.lost_pdelay_resp_threshold,
           .max_rate_ratio_ppm = config_.servo_ppm_limit,
           .neighbor_prop_delay_threshold_ns = config_.neighbor_prop_delay_threshold_ns,
+          .min_neighbor_prop_delay_ns = config_.min_neighbor_prop_delay_ns,
       }}
     , servo_{config_}
     , observers_{memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource()}
@@ -480,6 +481,29 @@ void GptpSlavePort::handle_pdelay_resp_message(PdelayRespMessage const& msg, int
     pdelay_receipt_timeout_ = now + log2_interval_to_ns(config_.initial_log_pdelay_interval);
 }
 
+void GptpSlavePort::take_link_measurement(MDPdelayMeasurement const& meas)
+{
+    bool const moved = mean_link_delay_ns_ != meas.mean_link_delay_ns;
+    mean_link_delay_ns_ = meas.mean_link_delay_ns;
+    neighbor_rate_ratio_ = meas.neighbor_rate_ratio;
+    if (moved) {
+        notify_peer_delay_update(mean_link_delay_ns_, neighbor_rate_ratio_);
+    }
+}
+
+void GptpSlavePort::finish_pdelay_exchange(bool const prev_as_capable, TimePoint const now)
+{
+    // Reconcile the PortStateSM to any asCapable change from this exchange:
+    // acquired on the first success, or lost when this is one stray link delay
+    // too many in a row (802.1AS 11.2.2).
+    sync_as_capable(prev_as_capable, now);
+    // Cancel the receipt timeout — exchange completed (or failed cleanly).
+    pdelay_receipt_timeout_.reset();
+    // Re-arm the interval timer for the next exchange.
+    arm_pdelay_interval_timer(now);
+    publish_state_changes();
+}
+
 void GptpSlavePort::handle_pdelay_resp_follow_up_message(PdelayRespFollowUpMessage const& msg, TimePoint now)
 {
     if (config_.pdelay_mode != PdelayMode::Active) {
@@ -488,25 +512,9 @@ void GptpSlavePort::handle_pdelay_resp_follow_up_message(PdelayRespFollowUpMessa
     bool const prev_as_capable = md_pdelay_req_.is_as_capable();
     auto const meas = md_pdelay_req_.on_pdelay_resp_follow_up(msg);
     if (meas.has_value()) {
-        int64_t const prev_delay = mean_link_delay_ns_;
-
-        mean_link_delay_ns_ = meas->mean_link_delay_ns;
-        neighbor_rate_ratio_ = meas->neighbor_rate_ratio;
-
-        // Notify if link delay or asCapable changed.
-        if (mean_link_delay_ns_ != prev_delay || neighbor_rate_ratio_ != meas->neighbor_rate_ratio) {
-            notify_peer_delay_update(mean_link_delay_ns_, neighbor_rate_ratio_);
-        }
+        take_link_measurement(*meas);
     }
-    // Reconcile the PortStateSM to any asCapable change from this exchange:
-    // acquired on the first success, or lost if the measured link delay exceeded
-    // the neighbor-prop-delay threshold (802.1AS 11.2.2).
-    sync_as_capable(prev_as_capable, now);
-    // Cancel the receipt timeout — exchange completed (or failed cleanly).
-    pdelay_receipt_timeout_.reset();
-    // Re-arm the interval timer for the next exchange.
-    arm_pdelay_interval_timer(now);
-    publish_state_changes();
+    finish_pdelay_exchange(prev_as_capable, now);
 }
 
 void GptpSlavePort::sync_as_capable(bool const prev_as_capable, TimePoint const now)
@@ -518,8 +526,8 @@ void GptpSlavePort::sync_as_capable(bool const prev_as_capable, TimePoint const 
     if (now_as_capable) {
         drive_as_capable_acquired(now);  // false -> true
     } else {
-        // true -> false: too many lost Pdelay responses, or the measured link
-        // delay exceeded the neighbor-prop-delay threshold (802.1AS 11.2.2).
+        // true -> false: too many Pdelay exchanges in a row lost, or with a link
+        // delay out of range (802.1AS 11.2.2).
         port_state_sm_.handle_event(port_state_ctx_, port_state_sm::Def::Event::AsCapableLost, now);
     }
 }

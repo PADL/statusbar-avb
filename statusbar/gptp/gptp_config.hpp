@@ -150,10 +150,15 @@ struct GptpConfig
     // Protocol thresholds
     // ======================================================
 
-    /// Reject link delay measurements above this threshold. In Standard
-    /// profile this sets asCapable=false; in Automotive profile the
-    /// threshold is ignored (OpenAvnu ether_port.cpp:1820).
+    /// A link delay measured above this is taken for a stray and not
+    /// used, as if the exchange had been lost. lost_pdelay_resp_threshold
+    /// lost or stray ones in a row set asCapable=false. 0 = no upper limit.
     int64_t neighbor_prop_delay_threshold_ns{800};
+
+    /// A link delay measured below this is a stray in the same way. Small
+    /// errors in the PHY delays make a short cable read a little below
+    /// zero: Milan v1.3 4.2.6.2.7 has -80 ns to 0 keep asCapable.
+    int64_t min_neighbor_prop_delay_ns{-80};
 
     /// Whether to accept negative correctionField values. Standard
     /// rejects; Automotive accepts.

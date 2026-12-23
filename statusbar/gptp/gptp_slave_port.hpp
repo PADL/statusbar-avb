@@ -295,6 +295,10 @@ class GptpSlavePort
     void handle_pdelay_req_message(PdelayReqMessage const& msg, int64_t rx_hw_timestamp_ns, TimePoint now);
     void handle_pdelay_resp_message(PdelayRespMessage const& msg, int64_t rx_hw_timestamp_ns, TimePoint now);
     void handle_pdelay_resp_follow_up_message(PdelayRespFollowUpMessage const& msg, TimePoint now);
+    /// A good Pdelay exchange's link delay and rate are the port's; a link delay that moved is told.
+    void take_link_measurement(MDPdelayMeasurement const& meas);
+    /// A Pdelay exchange is over, good or not, asCapable having been @p prev_as_capable before it.
+    void finish_pdelay_exchange(bool prev_as_capable, TimePoint now);
     /// Dispatch the two AsCapableAcquired events the PortStateSM needs to traverse
     /// Initializing -> Listening -> Uncalibrated on a false->true asCapable edge. A
     /// single event only reaches Listening; a second is required or the port sticks

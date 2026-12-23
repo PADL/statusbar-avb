@@ -844,13 +844,14 @@ TEST(gptp_slave_port, report_tx_timestamp_does_not_crash_on_unknown_message)
 // ===========================================================================
 
 namespace {
-// Drive one full successful Pdelay exchange through MDPdelayReq with local
-// (t1,t4) and peer (t2,t3) timestamps in ns. link_delay = ((t4-t1)-(t3-t2))/2.
-void run_pdelay_exchange(MDPdelayReq& mdp, std::int64_t t1, std::int64_t t2, std::int64_t t3, std::int64_t t4)
+// Drive one full Pdelay exchange through MDPdelayReq with local (t1,t4) and peer (t2,t3) timestamps in
+// ns. link_delay = ((t4-t1)-(t3-t2))/2.
+auto run_pdelay_exchange(MDPdelayReq& mdp, std::int64_t t1, std::int64_t t2, std::int64_t t3, std::int64_t t4)
+    -> std::optional<MDPdelayMeasurement>
 {
     auto const seq = mdp.pdelay_interval_timer_expired();
     if (!seq.has_value()) {
-        return;
+        return std::nullopt;
     }
     mdp.on_pdelay_req_tx_timestamp(*seq, t1);
     PdelayRespMessage resp{};
@@ -862,22 +863,216 @@ void run_pdelay_exchange(MDPdelayReq& mdp, std::int64_t t1, std::int64_t t2, std
     fup.init(*seq);
     fup.response_origin_timestamp =
         Timestamp(static_cast<uint64_t>(t3 / 1'000'000'000LL), static_cast<uint32_t>(t3 % 1'000'000'000LL));
-    (void)mdp.on_pdelay_resp_follow_up(fup);
+    return mdp.on_pdelay_resp_follow_up(fup);
 }
-}  // namespace
 
-// A link delay beyond the neighbor-prop-delay threshold drops asCapable even
-// though the exchange itself succeeded (802.1AS 11.2.2).
-TEST(md_pdelay_req, link_delay_over_threshold_drops_as_capable)
+constexpr std::int64_t SECOND = 1'000'000'000;
+constexpr std::int64_t TURNAROUND = 10'000'000;  // the longest 802.1AS allows
+
+/// One exchange a second over a link of @p delay_ns, the peer's clock @p peer_offset_ns ahead of ours.
+struct PdelayLink
 {
     MDPdelayReq mdp{MDPdelayReq::Config{.lost_response_threshold = 3, .neighbor_prop_delay_threshold_ns = 800}};
-    mdp.enable();
-    // Under threshold: round_trip 1500, peer_delta 500 -> 500 ns.
-    run_pdelay_exchange(mdp, 1'000'000'000, 1'000'000'500, 1'000'001'000, 1'000'001'500);
-    EXPECT_TRUE(mdp.is_as_capable());
-    // Over threshold: round_trip 2500, peer_delta 500 -> 1000 ns > 800.
-    run_pdelay_exchange(mdp, 2'000'000'000, 2'000'000'500, 2'000'001'000, 2'000'002'500);
-    EXPECT_FALSE(mdp.is_as_capable());
+    std::int64_t at{SECOND};
+    std::int64_t peer_offset_ns{0};
+
+    PdelayLink() { mdp.enable(); }
+
+    auto measure(std::int64_t const delay_ns) -> std::optional<MDPdelayMeasurement>
+    {
+        at += SECOND;
+        std::int64_t const t2 = at + 500 + peer_offset_ns;
+        return run_pdelay_exchange(mdp, at, t2, t2 + TURNAROUND, at + TURNAROUND + (2 * delay_ns));
+    }
+};
+}  // namespace
+
+// One link delay out of range, over the threshold (802.1AS 11.2.2) or below Milan's -80 ns, is as if the
+// exchange had not come: nothing is measured, asCapable stays, and the next one is measured as ever.
+TEST(md_pdelay_req, a_stray_link_delay_is_as_if_it_had_not_come)
+{
+    for (std::int64_t const stray : {std::int64_t{801}, SECOND / 4, std::int64_t{-81}, -SECOND / 4}) {
+        PdelayLink link{};
+        EXPECT_TRUE(link.measure(500).has_value());
+        for (int i = 0; i < 5; ++i) {  // never three in a row
+            EXPECT_FALSE(link.measure(stray).has_value());
+            EXPECT_FALSE(link.measure(stray).has_value());
+            EXPECT_TRUE(link.mdp.is_as_capable());
+            auto const good = link.measure(500);
+            EXPECT_TRUE(good.has_value() && (good->mean_link_delay_ns == 500) && (good->neighbor_rate_ratio == 1.0));
+            EXPECT_EQ(link.mdp.lost_response_count(), 0);
+        }
+    }
+}
+
+TEST(md_pdelay_req, link_delays_out_of_range_in_a_row_drop_as_capable_and_a_good_one_brings_it_back)
+{
+    for (std::int64_t const bad : {std::int64_t{801}, std::int64_t{-81}}) {
+        PdelayLink link{};
+        EXPECT_FALSE(link.measure(bad).has_value());
+        EXPECT_FALSE(link.mdp.is_as_capable());  // nor does one give it
+        EXPECT_TRUE(link.measure(500).has_value());
+        (void)link.measure(bad);
+        (void)link.mdp.pdelay_interval_timer_expired();  // a lost response counts in the same row
+        link.mdp.on_pdelay_resp_receipt_timeout();
+        EXPECT_TRUE(link.mdp.is_as_capable());
+        (void)link.measure(bad);
+        EXPECT_FALSE(link.mdp.is_as_capable());
+        EXPECT_TRUE(link.measure(500).has_value());
+        EXPECT_TRUE(link.mdp.is_as_capable());
+    }
+}
+
+// Milan v1.3 4.2.6.2.7: "Negative Pdelay values between -80 ns and 0 ns shall not cause asCapable to be
+// set to false."
+TEST(md_pdelay_req, a_link_delay_just_below_zero_is_measured_and_keeps_as_capable)
+{
+    PdelayLink link{};
+    for (std::int64_t const delay : {-80, -1, 0, 800, -80, -80, -80, -80}) {
+        auto const meas = link.measure(delay);
+        EXPECT_TRUE(meas.has_value() && (meas->mean_link_delay_ns == delay));
+        EXPECT_TRUE(link.mdp.is_as_capable());
+    }
+}
+
+// The peer's clock is set between two exchanges, or in the middle of one: the two give a rate no clock
+// has. It is not used, so the link delay measured with the 10 ms turnaround stays right.
+TEST(md_pdelay_req, a_peer_that_sets_its_clock_keeps_its_link_delay_and_rate)
+{
+    for (std::int64_t const step : {3600 * SECOND, SECOND / 1000, -SECOND / 1000}) {
+        PdelayLink link{};
+        link.peer_offset_ns = 7200 * SECOND;
+        EXPECT_TRUE(link.measure(500).has_value());
+        link.peer_offset_ns += step;
+        for (int i = 0; i < 4; ++i) {
+            auto const meas = link.measure(500);
+            EXPECT_TRUE(meas.has_value() && (meas->mean_link_delay_ns == 500) && (meas->neighbor_rate_ratio == 1.0));
+        }
+        std::int64_t const at = link.at += SECOND;
+        std::int64_t const t2 = at + 500 + link.peer_offset_ns;
+        EXPECT_FALSE(run_pdelay_exchange(link.mdp, at, t2, t2 + TURNAROUND + step, at + TURNAROUND + 1000).has_value());
+        link.peer_offset_ns += step;
+        EXPECT_TRUE(link.measure(500).has_value());
+        EXPECT_TRUE(link.mdp.is_as_capable());
+    }
+}
+
+// A small step looks like a rate, and with a long turnaround that rate makes good link delays look bad.
+// The row of them ends: the next is measured from the last of the row.
+TEST(md_pdelay_req, a_row_of_strays_does_not_go_on_for_ever)
+{
+    PdelayLink link{};
+    link.mdp = MDPdelayReq{
+        MDPdelayReq::Config{.lost_response_threshold = 3, .max_rate_ratio_ppm = 1e9, .neighbor_prop_delay_threshold_ns = 800}};
+    link.mdp.enable();
+    link.peer_offset_ns = 7200 * SECOND;
+    EXPECT_TRUE(link.measure(500).has_value());
+    link.peer_offset_ns += 3600 * SECOND;
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_FALSE(link.measure(500).has_value());
+    }
+    EXPECT_FALSE(link.mdp.is_as_capable());
+    EXPECT_TRUE(link.measure(500).has_value());
+    EXPECT_TRUE(link.mdp.is_as_capable());
+}
+
+// A timestamp that is no time, in either message or the same one in both, is as if it had not come.
+TEST(md_pdelay_req, a_timestamp_that_is_no_time_is_as_if_it_had_not_come)
+{
+    constexpr std::uint64_t LATEST = (std::uint64_t{1} << 48U) - 1;
+    for (Timestamp const& bad : {Timestamp(2, 1'000'000'000U), Timestamp(2, 0xFFFF'FFFFU), Timestamp(LATEST, 0)}) {
+        for (int const where : {1, 2, 3}) {  // the response, the follow-up, both
+            PdelayLink link{};
+            EXPECT_TRUE(link.measure(500).has_value());
+            auto const seq = link.mdp.pdelay_interval_timer_expired();
+            std::int64_t const at = link.at += SECOND;
+            link.mdp.on_pdelay_req_tx_timestamp(*seq, at);
+            PdelayRespMessage resp{};
+            resp.init(*seq);
+            Timestamp const good(static_cast<std::uint64_t>(at / SECOND), 500);
+            resp.request_receipt_timestamp = (where != 2) ? bad : good;
+            link.mdp.on_pdelay_resp(resp, at + 1000);
+            PdelayRespFollowUpMessage fup{};
+            fup.init(*seq);
+            fup.response_origin_timestamp = (where != 1) ? bad : good;
+            EXPECT_FALSE(link.mdp.on_pdelay_resp_follow_up(fup).has_value());
+            EXPECT_TRUE(link.mdp.is_as_capable());
+            EXPECT_TRUE(link.measure(500).has_value());
+        }
+    }
+}
+
+namespace {
+/// A port that measures its link: each exchange() answers the Pdelay_Req the port sends next.
+struct MeasuringPort
+{
+    std::int64_t tx_ns{0};
+    std::uint16_t sent{0};
+    SoftwareOps sw{};
+    TestClock clock{};
+    GptpSlavePort port;
+
+    MeasuringPort()
+        : port{config(), ops()}
+    {
+        port.start(clock.now, true);
+    }
+
+    static auto config() -> GptpConfig
+    {
+        auto cfg = GptpConfig::standard_defaults();
+        cfg.phy_delay_1g = PhyDelay{};
+        return cfg;
+    }
+
+    auto ops() -> GptpClockOps
+    {
+        auto o = sw.make_ops();
+        o.send_frame = [this](std::span<uint8_t const>) -> TxResult {
+            ++sent;
+            return TxResult{.ok = true, .tx_timestamp_ns = tx_ns};
+        };
+        return o;
+    }
+
+    void exchange(std::int64_t const delay_ns)
+    {
+        tx_ns += SECOND;
+        port.tick(clock.advance(std::chrono::seconds(2)));
+        auto const peer = Timestamp(static_cast<std::uint64_t>(tx_ns / SECOND), 500);
+        PdelayRespMessage resp{};
+        resp.init(sent);
+        resp.request_receipt_timestamp = peer;
+        std::array<uint8_t, PdelayRespMessage::LENGTH> buf{};
+        (void)store_unchecked(std::span<uint8_t>(buf), resp);
+        port.receive_frame(std::span<uint8_t const>(buf), tx_ns + (2 * delay_ns), clock.now);
+        PdelayRespFollowUpMessage fup{};
+        fup.init(sent);
+        fup.response_origin_timestamp = peer;
+        std::array<uint8_t, PdelayRespFollowUpMessage::LENGTH> follow{};
+        (void)store_unchecked(std::span<uint8_t>(follow), fup);
+        port.receive_frame(std::span<uint8_t const>(follow), 0, clock.now);
+    }
+};
+}  // namespace
+
+// The port's link delay is what its servo corrects each Sync by: a stray one never gets there.
+TEST(gptp_slave_port, a_stray_link_delay_does_not_reach_the_ports_link_delay_or_as_capable)
+{
+    MeasuringPort link{};
+    link.exchange(500);
+    EXPECT_TRUE(link.port.as_capable());
+    EXPECT_EQ(link.port.mean_link_delay_ns(), 500);
+    for (std::int64_t const stray : {std::int64_t{50'000}, std::int64_t{-50'000}}) {
+        link.exchange(stray);
+        EXPECT_TRUE(link.port.as_capable());
+        EXPECT_EQ(link.port.mean_link_delay_ns(), 500);
+    }
+    link.exchange(50'000);
+    EXPECT_FALSE(link.port.as_capable());
+    link.exchange(400);
+    EXPECT_TRUE(link.port.as_capable());
+    EXPECT_EQ(link.port.mean_link_delay_ns(), 400);
 }
 
 // Consecutive lost responses past the threshold drop asCapable; a later success
@@ -887,7 +1082,7 @@ TEST(md_pdelay_req, lost_responses_drop_then_recover_as_capable)
 {
     MDPdelayReq mdp{MDPdelayReq::Config{.lost_response_threshold = 3, .neighbor_prop_delay_threshold_ns = 0}};
     mdp.enable();
-    run_pdelay_exchange(mdp, 1'000'000'000, 1'000'000'500, 1'000'001'000, 1'000'001'500);
+    (void)run_pdelay_exchange(mdp, 1'000'000'000, 1'000'000'500, 1'000'001'000, 1'000'001'500);
     EXPECT_TRUE(mdp.is_as_capable());
 
     for (int i = 0; i < 3; ++i) {
@@ -896,7 +1091,7 @@ TEST(md_pdelay_req, lost_responses_drop_then_recover_as_capable)
     }
     EXPECT_FALSE(mdp.is_as_capable());  // 3 losses >= threshold
 
-    run_pdelay_exchange(mdp, 3'000'000'000, 3'000'000'500, 3'000'001'000, 3'000'001'500);
+    (void)run_pdelay_exchange(mdp, 3'000'000'000, 3'000'000'500, 3'000'001'000, 3'000'001'500);
     EXPECT_TRUE(mdp.is_as_capable());  // recovered
 }
 

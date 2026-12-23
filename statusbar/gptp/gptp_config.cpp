@@ -75,6 +75,13 @@ static auto are_capacity_limits_valid(GptpConfig const& cfg) noexcept -> bool
     return cfg.max_pending_sync > 0 && cfg.max_pending_pdelay > 0 && cfg.max_observers > 0;
 }
 
+static auto are_link_figures_valid(GptpConfig const& cfg) noexcept -> bool
+{
+    // A neighborRateRatio of 0 or less would destroy the servo math, and the range of link delays must hold 0.
+    return (cfg.manual_neighbor_rate_ratio > 0.0) && (cfg.neighbor_prop_delay_threshold_ns >= 0) &&
+        (cfg.min_neighbor_prop_delay_ns <= 0);
+}
+
 auto GptpConfig::validate() const noexcept -> Status
 {
     // Log interval range per IEEE 802.1AS-2020 Clause 10.6.2.1:
@@ -98,14 +105,7 @@ auto GptpConfig::validate() const noexcept -> Status
         return failure(make_error_code(GptpError::InvalidConfiguration));
     }
 
-    // neighborRateRatio sanity check: 0 or negative would destroy the
-    // servo math.
-    if (manual_neighbor_rate_ratio <= 0.0) {
-        return failure(make_error_code(GptpError::InvalidConfiguration));
-    }
-
-    // neighbor_prop_delay_threshold_ns must be non-negative.
-    if (neighbor_prop_delay_threshold_ns < 0) {
+    if (!are_link_figures_valid(*this)) {
         return failure(make_error_code(GptpError::InvalidConfiguration));
     }
 
