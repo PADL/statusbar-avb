@@ -35,7 +35,7 @@
 /// timestamps fall on the remote clock's events (follows the phase).
 ///
 /// Threading: on_crf_timestamp() runs on the reactor/RX thread (wire it as a
-/// ListenerStreams StreamCrfFn via make_consumer()); estimate() is wait-free
+/// ListenerStreams StreamClockFn via make_clock_consumer()); estimate() is wait-free
 /// and safe from the SCHED_FIFO media thread (AtomicTripleBuffer publish/
 /// consume, single-writer single-reader).
 ///
@@ -52,6 +52,8 @@
 #include "statusbar/itc/itc_atomic_triple_buffer.hpp"
 #include "statusbar/ptpclient/ptpclient_freq_ratio.hpp"
 #include "statusbar/ptpclient/ptpclient_media_clock.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/realtime/realtime_scaled_rate.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -73,6 +75,25 @@ struct CrfClockEstimate
     uint64_t anchor_timestamp_ns{0};
     /// The local gPTP time it was received at: how old the anchor is.
     int64_t anchor_rx_gptp_ns{0};
+
+    /// r, in the form MediaClockGenerator::advance() takes, to the nearest step (0.058 ppb); unset while
+    /// the estimate is not locked, or for a rate that form cannot hold (some 11 % off nominal).
+    [[nodiscard]] auto rate() const noexcept -> std::optional<realtime::WideRateOffset>
+    {
+        return locked ? realtime::rate_from_ratio<34>(r) : std::nullopt;
+    }
+    /// The gPTP time of the remote clock's event the last timestamp was of; meaningless with no samples.
+    [[nodiscard]] auto anchor() const noexcept -> realtime::GptpClock0::time_point
+    {
+        return realtime::GptpClock0::from_ns(static_cast<int64_t>(anchor_timestamp_ns));
+    }
+    /// The gPTP time the anchor was received at.
+    [[nodiscard]] auto anchor_received() const noexcept -> realtime::GptpClock0::time_point
+    {
+        return realtime::GptpClock0::from_ns(anchor_rx_gptp_ns);
+    }
+    /// How far ahead of their receipt the timestamps are, smoothed: the talker's presentation lead.
+    [[nodiscard]] auto lead() const noexcept -> realtime::Nanoseconds { return realtime::Nanoseconds{filtered_offset_ns}; }
 };
 
 /// How far an event of the local media clock at @p media_timestamp_ns stands from the nearest
@@ -211,6 +232,7 @@ class CrfClockRecovery
     static constexpr int64_t MIN_COUNTED_STEP_NS = 2'000'000;
 
     using Estimate = CrfClockEstimate;
+    using TimePoint = realtime::GptpClock0::time_point;
 
     CrfClockRecovery()
         : CrfClockRecovery(Config{})
@@ -227,10 +249,16 @@ class CrfClockRecovery
     /// entity's sampling rate: the estimate starts afresh on the next timestamp. Any thread.
     void set_event_rate(uint32_t const hz) noexcept { event_rate_hz_.store(hz, std::memory_order_relaxed); }
 
-    /// One received CRF timestamp with its local gPTP receive time. RX thread.
-    /// A timestamp of the event the last one was of (or of an earlier one) is
+    /// One received CRF timestamp, the gPTP time @p event of an event of the remote clock, and the
+    /// gPTP time @p received its AVTPDU came at. RX thread. A timestamp of the event the last one was of (or of an earlier one) is
     /// counted and adds nothing to the rate. A stray one (MAX_STEP_NS) is as
     /// if it had not come.
+    void on_crf_timestamp(TimePoint const event, TimePoint const received)
+    {
+        on_crf_timestamp(static_cast<uint64_t>(realtime::GptpClock0::to_ns(event)), realtime::GptpClock0::to_ns(received));
+    }
+
+    /// on_crf_timestamp() above, both times in nanoseconds.
     void on_crf_timestamp(uint64_t const crf_timestamp_ns, int64_t const rx_gptp_ns)
     {
         if (!has_place(crf_timestamp_ns, std::nullopt, rx_gptp_ns)) {
@@ -242,14 +270,21 @@ class CrfClockRecovery
         publish(crf_timestamp_ns, rx_gptp_ns);
     }
 
-    /// One timestamp of a stream that counts its own events: the gPTP time @p timestamp_ns of event
+    /// One timestamp of a stream that counts its own events: the gPTP time @p event of event
     /// @p event_index, a free-running count that wraps at 2^32 (an AM824 stream's samples, by its
-    /// data block count), received at @p rx_gptp_ns. The events since the last timestamp are the
+    /// data block count), received at @p received. The events since the last timestamp are the
     /// difference of the two counts, so no jitter in the timestamps can miscount them. A count
     /// that disagrees with the time between the two is taken as a timestamp too far away is: one
     /// is a stray, three in a row that agree with each other are the talker's count begun again,
     /// and the estimate starts afresh. A timestamp of the event the last one was of, or of an
     /// earlier time, is counted and adds nothing to the rate. RX thread.
+    void on_counted_timestamp(TimePoint const event, uint32_t const event_index, TimePoint const received)
+    {
+        on_counted_timestamp(
+            static_cast<uint64_t>(realtime::GptpClock0::to_ns(event)), event_index, realtime::GptpClock0::to_ns(received));
+    }
+
+    /// on_counted_timestamp() above, both times in nanoseconds.
     void on_counted_timestamp(uint64_t const timestamp_ns, uint32_t const event_index, int64_t const rx_gptp_ns)
     {
         if (!has_place(timestamp_ns, event_index, rx_gptp_ns)) {
@@ -261,6 +296,28 @@ class CrfClockRecovery
         publish(timestamp_ns, rx_gptp_ns);
     }
 
+    /// This recovery as the ListenerStreams clock timestamp consumer of a CRF input, starting afresh on
+    /// its first timestamp, on each toggle of mr (IEEE 1722-2016 Clause 10.4.3) and on a new source
+    /// generation:
+    ///   listener.set_clock_timestamps(crf_input_index, recovery.make_clock_consumer());
+    /// The recovery must outlive the listener.
+    [[nodiscard]] auto make_clock_consumer() noexcept -> StreamClockFn
+    {
+        return [this, last_source = uint32_t{0}, last_mr = false](StreamClockTimestamp const& told) mutable {
+            follow_source(told.source, told.mr, last_source, last_mr);
+            on_crf_timestamp(told.event, told.received);
+        };
+    }
+
+    /// make_clock_consumer() for an AM824 input, whose timestamps come with their samples' count.
+    [[nodiscard]] auto make_counted_clock_consumer() noexcept -> StreamClockFn
+    {
+        return [this, last_source = uint32_t{0}, last_mr = false](StreamClockTimestamp const& told) mutable {
+            follow_source(told.source, told.mr, last_source, last_mr);
+            on_counted_timestamp(told.event, told.index, told.received);
+        };
+    }
+
     /// This recovery as a ListenerStreams media timestamp consumer of an AM824 input, starting
     /// afresh on its first timestamp, on each toggle of mr and on a new source generation, as
     /// make_consumer() does for a CRF input:
@@ -270,11 +327,7 @@ class CrfClockRecovery
     {
         return [this, last_source = uint32_t{0}, last_mr = false](
                    uint64_t ts_ns, uint32_t sample_index, int64_t rx_gptp_ns, bool mr, uint32_t source) mutable {
-            if (source != last_source || mr != last_mr) {
-                restart();  // also on this consumer's first timestamp: a source is never 0
-            }
-            last_source = source;
-            last_mr = mr;
+            follow_source(source, mr, last_source, last_mr);
             on_counted_timestamp(ts_ns, sample_index, rx_gptp_ns);
         };
     }
@@ -290,11 +343,7 @@ class CrfClockRecovery
     {
         return [this, last_source = uint32_t{0}, last_mr = false](
                    uint64_t ts_ns, uint16_t /*index*/, int64_t rx_gptp_ns, bool mr, uint32_t source) mutable {
-            if (source != last_source || mr != last_mr) {
-                restart();  // also on this consumer's first timestamp: a source is never 0
-            }
-            last_source = source;
-            last_mr = mr;
+            follow_source(source, mr, last_source, last_mr);
             on_crf_timestamp(ts_ns, rx_gptp_ns);
         };
     }
@@ -331,6 +380,17 @@ class CrfClockRecovery
     }
 
   private:
+    /// A consumer's timestamp of source generation @p source and mr bit @p mr is next: the estimate starts
+    /// afresh when either is not the consumer's last (so on its first timestamp: a source is never 0).
+    void follow_source(uint32_t const source, bool const mr, uint32_t& last_source, bool& last_mr) noexcept
+    {
+        if ((source != last_source) || (mr != last_mr)) {
+            restart();
+        }
+        last_source = source;
+        last_mr = mr;
+    }
+
     /// The timestamps since the estimate began: the gPTP time they span beyond the nominal time
     /// of the events counted, what is left of a nanosecond of that nominal time, and the lead.
     struct Span

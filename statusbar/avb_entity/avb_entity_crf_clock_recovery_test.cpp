@@ -9,12 +9,14 @@
 #include "statusbar/avb_entity/avb_entity_crf_clock_recovery.hpp"
 
 #include "statusbar/test/test.hpp"
+#include "statusbar/test/test_seed.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <random>
 
 using namespace statusbar;
 using namespace statusbar::avb_entity;
@@ -779,6 +781,111 @@ TEST(counted_recovery, the_counted_consumer_restarts_on_a_toggled_mr_and_a_new_s
     EXPECT_TRUE(rec.estimate().locked);
     feed(1, true, 2);
     EXPECT_EQ(rec.estimate().samples, 1U);
+}
+
+//
+// The typed forms: time points in, the estimate's own readers out
+//
+
+namespace {
+
+/// @p told through a consumer of either form, as ListenerStreams tells it.
+void tell(StreamClockFn& typed, StreamCrfFn& crf, StreamMediaTimestampFn& counted, StreamClockTimestamp const& told)
+{
+    auto const event = static_cast<uint64_t>(realtime::GptpClock0::to_ns(told.event));
+    int64_t const received = realtime::GptpClock0::to_ns(told.received);
+    typed(told);
+    if (crf) {
+        crf(event, static_cast<uint16_t>(told.index), received, told.mr, told.source);
+    }
+    if (counted) {
+        counted(event, told.index, received, told.mr, told.source);
+    }
+}
+
+/// A 48 kHz talker's timestamp @p k, one each 96 samples, now and then a stray, a repeat, a toggled mr, a
+/// new source or a stream that stopped for a second.
+auto told_of(int64_t const k, std::mt19937_64& random) -> StreamClockTimestamp
+{
+    int64_t const at = 1'000'000'000 + (k * 2'000'037) + ((k / 400) * 1'000'000'000) + static_cast<int64_t>(random() % 500);
+    int64_t const stray = ((random() % 50) == 0) ? 700'000'000 : 0;
+    int64_t const again = ((random() % 50) == 0) ? 2'000'037 : 0;
+    return {
+        .event = realtime::GptpClock0::from_ns(at + 2'000'000 + stray - again),
+        .received = realtime::GptpClock0::from_ns(at),
+        .index = static_cast<uint32_t>(k * 96) - ((again != 0) ? 96U : 0U),
+        .mr = ((k / 700) % 2) != 0,
+        .source = 1 + static_cast<uint32_t>(k / 1100)};
+}
+
+}  // namespace
+
+// Bit for bit: the typed consumer's estimate is the older one's after every timestamp, whatever comes.
+TEST(typed_recovery, the_typed_consumers_give_the_estimates_the_older_ones_do)
+{
+    for (bool const is_counted : {false, true}) {
+        std::mt19937_64 random{statusbar::test::seed()};
+        CrfClockRecovery typed{};
+        CrfClockRecovery old{};
+        auto to_typed = is_counted ? typed.make_counted_clock_consumer() : typed.make_clock_consumer();
+        auto to_crf = is_counted ? StreamCrfFn{} : old.make_consumer();
+        auto to_counted = is_counted ? old.make_counted_consumer() : StreamMediaTimestampFn{};
+        bool same = true;
+        int locked = 0;
+        for (int64_t k = 0; k < 3000; ++k) {
+            tell(to_typed, to_crf, to_counted, told_of(k, random));
+            auto const est = typed.estimate();
+            same = same && same_estimate(est, old.estimate());
+            locked += est.locked ? 1 : 0;
+        }
+        EXPECT_TRUE(same);
+        EXPECT_TRUE((locked > 2000) && (locked < 3000));  // it was lost on the way, and found again
+    }
+}
+
+// An AM824 consumer counts by the samples: a count that does not fit the time is a stray, which a CRF
+// consumer, whose index is a place in the AVTPDU, takes no notice of.
+TEST(typed_recovery, only_the_counted_consumer_reads_the_index)
+{
+    CrfClockRecovery crf{};
+    CrfClockRecovery counted{};
+    auto to_crf = crf.make_clock_consumer();
+    auto to_counted = counted.make_counted_clock_consumer();
+    for (int64_t k = 0; k < 2; ++k) {
+        auto const at = realtime::GptpClock0::from_ns(1'000'000'000 + (k * 2'000'000));
+        StreamClockTimestamp const told{.event = at, .received = at, .index = 0, .source = 1};
+        to_crf(told);
+        to_counted(told);
+    }
+    EXPECT_EQ(crf.estimate().samples, uint64_t{2});
+    EXPECT_EQ(counted.estimate().samples, uint64_t{1});
+}
+
+TEST(typed_recovery, the_readers_give_the_estimates_fields)
+{
+    CrfClockRecovery rec{};
+    auto const at = [](int64_t const ns) { return realtime::GptpClock0::from_ns(ns); };
+    double const ratio = 1.0 - 30e-6;
+    for (int64_t k = 0; k < 500; ++k) {
+        int64_t const rx = 1'000'000'000 + std::llround(static_cast<double>(k) * 2e6 * ratio);
+        rec.on_crf_timestamp(at(rx + 1'500'000), at(rx));
+        EXPECT_TRUE(rec.estimate().rate().has_value() == rec.estimate().locked);
+    }
+    auto const est = rec.estimate();
+    EXPECT_TRUE(est.locked && est.rate().has_value());
+    double const rate = static_cast<double>(est.rate().value_or(realtime::WideRateOffset{}).scaled()) / 0x1p34;
+    EXPECT_TRUE(std::abs(rate - (est.r - 1.0)) <= 0x1p-35);
+    EXPECT_TRUE(std::abs(rate - (ratio - 1.0)) < 1e-8);
+    int64_t const last_rx = 1'000'000'000 + std::llround(499.0 * 2e6 * ratio);
+    EXPECT_TRUE((est.anchor() == at(last_rx + 1'500'000)) && (est.anchor_received() == at(last_rx)));
+    EXPECT_TRUE(est.lead() == realtime::Nanoseconds{1'500'000});
+}
+
+TEST(typed_recovery, a_rate_the_typed_form_cannot_hold_is_none)
+{
+    EXPECT_FALSE((CrfClockEstimate{.r = 1.5, .locked = true}.rate().has_value()));
+    EXPECT_TRUE((CrfClockEstimate{.r = 1.0, .locked = true}.rate() == realtime::WideRateOffset{}));
+    EXPECT_FALSE((CrfClockEstimate{.r = 1.0, .locked = false}.rate().has_value()));
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_crf_clock_recovery_test)
