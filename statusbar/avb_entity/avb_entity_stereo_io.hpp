@@ -235,6 +235,7 @@ class AvbEntityStereoIO
     /// (entity_reactor_clock): what a Listener Ready of this cycle is stamped
     /// with (TalkerGate::tell_time). Reactor thread.
     void tell_cycle_time(int64_t /*now_ns*/, TalkerGate::RawTimePoint const raw_now) noexcept { gate_.tell_time(raw_now); }
+    void tell_cycle_time(sm::TimePoint /*now*/, TalkerGate::RawTimePoint const raw_now) noexcept { gate_.tell_time(raw_now); }
 
     /// The local real-time clock (nanoseconds since 1970-01-01 UTC) as the loop
     /// read it, told before start() (entity_reactor_clock does): the per-boot
@@ -247,6 +248,10 @@ class AvbEntityStereoIO
     [[nodiscard]] auto poll_timeout_ms(int const max_ms, int64_t const now_ns) const noexcept -> int
     {
         return addresses_.poll_timeout_ms(max_ms, now_ns);
+    }
+    [[nodiscard]] auto poll_timeout_ms(int const max_ms, sm::TimePoint const now) const noexcept -> int
+    {
+        return addresses_.poll_timeout_ms(max_ms, now);
     }
 
     /// The talker's addresses (MAAP or static), the talker stream, its transmit

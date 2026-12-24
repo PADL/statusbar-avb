@@ -146,10 +146,19 @@ class AvbEntityAm824AafBridge
     {
         return kit_.poll_timeout_ms(max_ms, now_ns);
     }
+    [[nodiscard]] auto poll_timeout_ms(int const max_ms, sm::TimePoint const now) const noexcept -> int
+    {
+        return kit_.poll_timeout_ms(max_ms, now);
+    }
     void end_cycle(int64_t const now_ns) { kit_.end_cycle(now_ns); }
+    void end_cycle(sm::TimePoint const now) { kit_.end_cycle(now); }
     void tell_cycle_time(int64_t const now_ns, AvbEntityKit::RawTimePoint const raw_now) noexcept
     {
         kit_.tell_cycle_time(now_ns, raw_now);
+    }
+    void tell_cycle_time(sm::TimePoint const now, AvbEntityKit::RawTimePoint const raw_now) noexcept
+    {
+        kit_.tell_cycle_time(now, raw_now);
     }
     void tell_realtime(int64_t const realtime_ns) noexcept { kit_.tell_realtime(realtime_ns); }
     void tell_link_speed(uint32_t const mbps) noexcept { kit_.tell_link_speed(mbps); }

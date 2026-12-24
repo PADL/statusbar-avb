@@ -493,7 +493,7 @@ class MainLoop
     {
         (void)log_collector.poll(log_sink);
         // At most 100 ms, and no later than the next MAAP probe or announce is due.
-        (void)reactor.poll_once(entity.poll_timeout_ms(100, net::monotonic_ns()));
+        (void)reactor.poll_once(entity.poll_timeout_ms(100, avb_entity::reactor_time(net::monotonic_ns())));
     }
 
     // Check for state changes to reset watchdog

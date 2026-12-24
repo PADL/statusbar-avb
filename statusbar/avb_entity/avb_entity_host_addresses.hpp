@@ -21,6 +21,7 @@
 
 #include "statusbar/avb_entity/avb_entity_host.hpp"
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
+#include "statusbar/avb_entity/avb_entity_reactor_time.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_gate.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
@@ -128,6 +129,11 @@ class HostTalkerAddresses
     [[nodiscard]] auto poll_timeout_ms(int const max_ms, int64_t const now_ns) const noexcept -> int
     {
         return avtp::MaapHandler::poll_timeout_ms(maap_.next_deadline_ns(), now_ns, max_ms);
+    }
+    /// poll_timeout_ms(max_ms, now_ns) told the reactor's clock as the time point @p now.
+    [[nodiscard]] auto poll_timeout_ms(int const max_ms, sm::TimePoint const now) const noexcept -> int
+    {
+        return poll_timeout_ms(max_ms, reactor_ns(now));
     }
 
     /// The multicast groups the entity's RX joins at start: @p configured under
