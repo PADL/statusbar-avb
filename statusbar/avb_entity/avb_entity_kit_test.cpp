@@ -44,6 +44,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -2772,6 +2773,115 @@ TEST(avb_entity_kit_am824_clock, each_am824_input_clock_source_is_followed)
     EXPECT_TRUE(std::abs(kit->media_rate(1.0) - slow) < 1e-7);
     EXPECT_EQ(set_clock_source(kit, 0), atdecc::AEM_STATUS_SUCCESS);
     EXPECT_TRUE(kit->media_rate(1.0) == 1.0);
+}
+
+namespace {
+
+/// A kit started with talker stream 1 connected and its grace running from ADMIT_T0 + 50 ms.
+void start_with_a_grace_running(KitUnderTest& kit)
+{
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    acmp_tx_command(kit, atdecc::ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND, 1);
+    kit->notify_listener_ready(talker_sid(kit, 1), true, ADMIT_T0);
+    kit->notify_listener_ready(talker_sid(kit, 1), false, ADMIT_T0 + std::chrono::milliseconds{50});
+}
+
+// The kit and the entities that forward to it take the cycle calls with the reactor's clock as a time
+// point, which is the form the loop calls where it exists.
+template <typename Entity>
+concept TakesTheCycleByTimePoint = requires(Entity& entity, Entity const& asked) {
+    entity.end_cycle(TimePoint{});
+    { asked.poll_timeout_ms(100, TimePoint{}) } -> std::same_as<int>;
+    entity.tell_cycle_time(TimePoint{}, AvbEntityKit::RawTimePoint{});
+};
+static_assert(TakesTheCycleByTimePoint<AvbEntityKit>);
+static_assert(TakesTheCycleByTimePoint<AvbEntityAudioIO>);
+static_assert(TakesTheCycleByTimePoint<AvbEntityToneGenerator>);
+
+}  // namespace
+
+// Each cycle call takes the reactor's clock as a time point or as the count of nanoseconds the reactor
+// hands out. Two kits driven alike, one by each form, answer alike at every step: through a counters'
+// interval, the pair carried forward, and the admission deadline.
+TEST(avb_entity_kit_cycle, a_kit_told_time_points_answers_as_one_told_counts)
+{
+    using std::chrono::milliseconds;
+    constexpr int64_t ms = 1'000'000;
+    KitUnderTest counted{make_config(2, "classic")};
+    KitUnderTest typed{make_config(2, "classic")};
+    start_with_a_grace_running(counted);
+    start_with_a_grace_running(typed);
+    auto const ends = ADMIT_T0 + milliseconds{50} + TalkerGate::GRACE;
+    int64_t const start_ns = 9'000'000'000;
+    auto const raw_start = ends - milliseconds{2000};
+    counted->tell_cycle_time(start_ns, raw_start);
+    typed->tell_cycle_time(reactor_time(start_ns), raw_start);
+    int deadlines_seen = 0;
+    for (int64_t t = start_ns; t <= start_ns + (2500 * ms); t += 7 * ms) {
+        EXPECT_TRUE(counted->raw_at(t) == typed->raw_at(reactor_time(t)));
+        EXPECT_EQ(counted->poll_timeout_ms(100, t), typed->poll_timeout_ms(100, reactor_time(t)));
+        EXPECT_EQ(counted->poll_timeout_ms(100, t, raw_start), typed->poll_timeout_ms(100, reactor_time(t), raw_start));
+        auto const deadline = typed->next_control_deadline();
+        EXPECT_EQ(counted->next_control_deadline_ns().has_value(), deadline.has_value());
+        EXPECT_EQ(counted->next_control_deadline_ns().value_or(0), deadline.has_value() ? reactor_ns(*deadline) : 0);
+        deadlines_seen += deadline.has_value() ? 1 : 0;
+        counted->end_cycle(t);
+        typed->end_cycle(reactor_time(t));
+        EXPECT_TRUE(counted->admission_deadline() == typed->admission_deadline());
+        auto const raw = typed->raw_at(reactor_time(t));
+        EXPECT_TRUE(counted->admitted_talker_streams(raw) == typed->admitted_talker_streams(raw));
+    }
+    EXPECT_TRUE(deadlines_seen > 300);                      // the counters' interval was running throughout
+    EXPECT_FALSE(typed->admission_deadline().has_value());  // the grace ended inside the run, and was served
+    EXPECT_TRUE(typed->admitted_talker_streams(ends).empty());
+}
+
+// The counters' interval ends COUNTERS_INTERVAL_NS after the cycle that began it, as a time point of
+// the reactor's clock, and the loop's wait is cut to what is left of it.
+TEST(avb_entity_kit_cycle, the_next_control_deadline_is_a_time_point_of_the_reactors_clock)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    auto const start = reactor_time(5'000'000'000);
+    auto const interval = std::chrono::nanoseconds{AvbEntityKit::COUNTERS_INTERVAL_NS};
+    EXPECT_FALSE(kit->next_control_deadline().has_value());
+    kit->end_cycle(start);
+    EXPECT_TRUE(kit->next_control_deadline() == start + interval);
+    EXPECT_EQ(kit->poll_timeout_ms(100, start + interval - std::chrono::milliseconds{50}), 50);
+    kit->end_cycle(start + interval - std::chrono::nanoseconds{1});  // not yet over
+    EXPECT_TRUE(kit->next_control_deadline() == start + interval);
+    kit->end_cycle(start + interval);  // over: the next one begins
+    EXPECT_TRUE(kit->next_control_deadline() == start + (2 * interval));
+}
+
+// The wait told a RAW instant is measured to the admission deadline from that instant; told the
+// reactor's clock alone, from the pair carried forward.
+TEST(avb_entity_kit_cycle, the_wait_is_measured_to_the_deadline_from_the_raw_instant_given)
+{
+    using std::chrono::milliseconds;
+    KitUnderTest kit{make_config(2, "classic")};
+    start_with_a_grace_running(kit);
+    auto const ends = ADMIT_T0 + milliseconds{50} + TalkerGate::GRACE;
+    auto const control = kit->next_control_deadline();
+    auto const now = control.value_or(reactor_time(10'000'000'000)) - std::chrono::seconds{1};  // no other deadline within 300 ms
+    kit->tell_cycle_time(now, ends - milliseconds{150});
+    EXPECT_EQ(kit->poll_timeout_ms(100, now), 100);  // 150 ms short of the deadline
+    EXPECT_EQ(kit->poll_timeout_ms(100, now + milliseconds{120}), 30);
+    EXPECT_EQ(kit->poll_timeout_ms(100, now + milliseconds{150}), 0);
+    EXPECT_EQ(kit->poll_timeout_ms(100, now, ends - milliseconds{50}), 50);
+    EXPECT_EQ(kit->poll_timeout_ms(100, now + milliseconds{120}, ends - milliseconds{80}), 80);
+    EXPECT_EQ(kit->poll_timeout_ms(100, now, ends), 0);
+}
+
+// The pair the loop tells as a time point is the pair raw_at() carries forward.
+TEST(avb_entity_kit_cycle, the_pair_told_as_a_time_point_is_carried_forward)
+{
+    KitUnderTest kit{make_config(2, "classic")};
+    EXPECT_TRUE(kit.start(TimePoint{std::chrono::seconds{1}}));
+    EXPECT_TRUE(kit->raw_at(reactor_time(5'000'000'000)) == AvbEntityKit::RawTimePoint{});  // told no pair
+    kit->tell_cycle_time(reactor_time(5'000'000'000), ADMIT_T0);
+    EXPECT_TRUE(kit->raw_at(reactor_time(5'000'000'000)) == ADMIT_T0);
+    EXPECT_TRUE(kit->raw_at(reactor_time(5'040'000'000)) == ADMIT_T0 + std::chrono::milliseconds{40});
+    EXPECT_TRUE(kit->raw_at(reactor_time(4'999'000'000)) == ADMIT_T0 - std::chrono::milliseconds{1});
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_kit_test)

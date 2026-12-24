@@ -40,6 +40,7 @@
 #include "statusbar/avb_entity/avb_entity_maap.hpp"
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
 #include "statusbar/avb_entity/avb_entity_milan_settings_file.hpp"
+#include "statusbar/avb_entity/avb_entity_reactor_time.hpp"
 #include "statusbar/avb_entity/avb_entity_required.hpp"
 #include "statusbar/avb_entity/avb_entity_sampling_rates_file.hpp"
 #include "statusbar/avb_entity/avb_entity_save_pacer.hpp"
@@ -292,6 +293,32 @@ class AvbEntityKit
     /// admission at raw_at(@p now_ns) on the gate's clock. The loop bounds its
     /// wait by poll_timeout_ms(), which counts both deadlines. Reactor thread only.
     void end_cycle(int64_t now_ns);
+
+    /// The cycle calls above with the reactor's clock as the time point it is: @p now is the instant
+    /// the count @p now_ns of the form beside each names (reactor_time), and each answers as that form
+    /// does. The loop calls these (entity_tell_cycle_time, entity_poll_timeout_ms, entity_end_cycle).
+    /// Reactor thread only.
+    [[nodiscard]] auto poll_timeout_ms(int const max_ms, TimePoint const now, TalkerGate::RawTimePoint const raw_now) const noexcept
+        -> int
+    {
+        return poll_timeout_ms(max_ms, reactor_ns(now), raw_now);
+    }
+    [[nodiscard]] auto poll_timeout_ms(int const max_ms, TimePoint const now) const noexcept -> int
+    {
+        return poll_timeout_ms(max_ms, reactor_ns(now));
+    }
+    void tell_cycle_time(TimePoint const now, TalkerGate::RawTimePoint const raw_now) noexcept
+    {
+        tell_cycle_time(reactor_ns(now), raw_now);
+    }
+    [[nodiscard]] auto raw_at(TimePoint const now) const noexcept -> TalkerGate::RawTimePoint { return raw_at(reactor_ns(now)); }
+    void end_cycle(TimePoint const now) { end_cycle(reactor_ns(now)); }
+    /// next_control_deadline_ns() as a time point of the reactor's clock.
+    [[nodiscard]] auto next_control_deadline() const noexcept -> std::optional<TimePoint>
+    {
+        auto const deadline_ns = next_control_deadline_ns();
+        return deadline_ns.has_value() ? std::optional<TimePoint>{reactor_time(*deadline_ns)} : std::nullopt;
+    }
 
     // --- Media-thread (RT) calls ----------------------------------------------
     /// Whether talker stream @p idx should put its AVTP stream on the wire this
