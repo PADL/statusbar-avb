@@ -18,6 +18,20 @@ auto make_gptp_slave_translator(gptp::GptpTimeBridge const& bridge) -> WireClock
     };
 }
 
+auto make_gptp_slave_line(gptp::GptpTimeBridge const& bridge) -> WireClock::Line
+{
+    return [&bridge](realtime::MonotonicRawClock::time_point const raw) noexcept -> BoundedWireTime {
+        return as_wire_time(bridge.gptp_offset_line().load().to_other(raw));
+    };
+}
+
+auto make_ptp4l_line(ptpclient::PtpTimeBridge const& bridge) -> WireClock::Line
+{
+    return [&bridge](realtime::MonotonicRawClock::time_point const raw) noexcept -> BoundedWireTime {
+        return as_wire_time(bridge.phc_line().load().to_other(raw));
+    };
+}
+
 auto make_ptp4l_translator(ptpclient::PtpTimeBridge const& bridge) -> WireClock::Translator
 {
     // The bridge's reference clock is CLOCK_MONOTONIC_RAW, the clock the
