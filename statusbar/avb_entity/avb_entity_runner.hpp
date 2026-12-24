@@ -22,12 +22,14 @@
 /// (avb_interface_count(), on_link_up(i, t), ..., state_string(i),
 /// net_handlers(i); avb_entity_interface_watch.hpp), with which every AVB
 /// interface gets a link monitor, a grandmaster watch and a lock timeout, and
-/// optionally poll_timeout_ms(max_ms, now_ns), which bounds each reactor
-/// wait by the entity's next control-plane deadline, end_cycle(now_ns),
+/// optionally poll_timeout_ms(max_ms, now), which bounds each reactor
+/// wait by the entity's next control-plane deadline, end_cycle(now),
 /// called once each reactor cycle after it was served (its counters'
 /// observation interval and its talker admission deadline), and
-/// tell_cycle_time(now_ns, raw_now), called by the reactor's clock
-/// (entity_reactor_clock) so that the entity itself reads none.
+/// tell_cycle_time(now, raw_now), called by the reactor's clock
+/// (entity_reactor_clock) so that the entity itself reads none. Each takes
+/// the reactor's clock as an sm::TimePoint; an entity that has only the
+/// older form of one, with a count of nanoseconds, is called with that.
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_gptp_offset.hpp"
@@ -672,11 +674,7 @@ constexpr int REACTOR_POLL_MS = 100;
 template <typename Entity>
 [[nodiscard]] auto entity_poll_timeout_ms(Entity const& entity, int const max_ms) -> int
 {
-    if constexpr (requires { entity.poll_timeout_ms(max_ms, int64_t{}); }) {
-        return entity.poll_timeout_ms(max_ms, net::monotonic_ns());
-    } else {
-        return max_ms;
-    }
+    return entity_poll_timeout_ms(entity, max_ms, net::monotonic_ns());
 }
 
 /// The end of a reactor cycle to @p entity, for an entity that asks for it
@@ -684,9 +682,7 @@ template <typename Entity>
 template <typename Entity>
 void entity_end_cycle(Entity& entity)
 {
-    if constexpr (requires { entity.end_cycle(int64_t{}); }) {
-        entity.end_cycle(net::monotonic_ns());
-    }
+    entity_end_cycle(entity, net::monotonic_ns());
 }
 
 /// Tell @p entity how well the media timer's clock link is known, when it

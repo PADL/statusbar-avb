@@ -21,6 +21,7 @@
 /// tells the entity (tell_link_speed_of).
 
 #include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
+#include "statusbar/avb_entity/avb_entity_reactor_time.hpp"
 #include "statusbar/net/net_ethernet_port.hpp"
 #include "statusbar/net/net_interface_info.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
@@ -33,8 +34,8 @@ namespace statusbar::avb_entity {
 
 /// The clock to give the net::MessageReactor that drives @p entity: the
 /// reactor's own clock (net::monotonic_ns), with an entity that asks for it
-/// (tell_cycle_time(now_ns, raw_now)) told that reading and
-/// CLOCK_MONOTONIC_RAW read at the same moment. @p entity outlives the reactor.
+/// (entity_tell_cycle_time) told that reading and CLOCK_MONOTONIC_RAW read at
+/// the same moment. @p entity outlives the reactor.
 ///
 /// Making it reads the local real-time clock once and tells an entity that
 /// asks for it (tell_realtime(realtime_ns)): the reactor is made before the
@@ -47,9 +48,7 @@ template <typename Entity>
     }
     return [&entity]() -> int64_t {
         int64_t const now_ns = net::monotonic_ns();
-        if constexpr (requires { entity.tell_cycle_time(now_ns, net::rx_clock_now()); }) {
-            entity.tell_cycle_time(now_ns, net::rx_clock_now());
-        }
+        entity_tell_cycle_time(entity, now_ns, net::rx_clock_now());
         return now_ns;
     };
 }
