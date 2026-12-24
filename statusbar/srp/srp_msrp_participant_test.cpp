@@ -1956,6 +1956,26 @@ TEST(msrp_participant, listener_registered_answers_for_a_peers_listener_of_any_d
     EXPECT_FALSE(talker.listener_registered(sid));
 }
 
+// IEEE 802.1Q-2022 Clause 35.2.2.7.2 a): a value whose FourPackedType is
+// Ignore is not defined in the MSRPDU. The Listeners around it register; it
+// makes no record, so no Listener is registered for its StreamID.
+TEST(msrp_participant, a_listener_value_marked_ignore_is_not_registered)
+{
+    MsrpParticipant talker{test_msrp_config(), 0xc017};
+    TestClock clock{};
+    talker.start(clock.now);
+    ListenerFirstValue const first{.stream_id = make_stream_id(0x0070)};
+    std::array const declarations{ListenerDeclaration::Ready, ListenerDeclaration::Ignore, ListenerDeclaration::AskingFailed};
+    talker.receive_pdu(listener_vector_pdu(first, declarations), clock.now);
+    EXPECT_EQ(talker.malformed_pdu_count(), 0U);
+
+    EXPECT_TRUE(talker.listener_permits_transmit(make_stream_id(0x0070)));
+    EXPECT_FALSE(talker.listener_registered(make_stream_id(0x0071)));
+    EXPECT_EQ(talker.find_listener(make_stream_id(0x0071)), nullptr);
+    EXPECT_TRUE(talker.listener_registered(make_stream_id(0x0072)));
+    EXPECT_EQ(talker.listener_count(), 2U);
+}
+
 namespace {
 
 /// One Domain value as a PDU carried it.
