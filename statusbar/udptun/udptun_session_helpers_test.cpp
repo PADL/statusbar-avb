@@ -297,4 +297,94 @@ TEST(session_helpers, the_ceiling_past_the_largest_time_is_not_summed)
     EXPECT_FALSE(udptun::presentation_time_plausible(-1, last));
 }
 
+// The grace for calling a packet missing is twice the longest round trip seen, and never under
+// 100 ms.
+TEST(session_helpers, the_grace_is_twice_the_longest_round_trip_with_a_floor)
+{
+    using realtime::Nanoseconds;
+    EXPECT_TRUE(udptun::rtt_grace(Nanoseconds{0}) == Nanoseconds{100'000'000});
+    EXPECT_TRUE(udptun::rtt_grace(Nanoseconds{-7}) == Nanoseconds{100'000'000});
+    EXPECT_TRUE(udptun::rtt_grace(Nanoseconds::min()) == Nanoseconds{100'000'000});  // nothing below zero is doubled
+    EXPECT_TRUE(udptun::rtt_grace(Nanoseconds{50'000'000}) == Nanoseconds{100'000'000});
+    EXPECT_TRUE(udptun::rtt_grace(Nanoseconds{50'000'001}) == Nanoseconds{100'000'002});
+    EXPECT_TRUE(udptun::rtt_grace(Nanoseconds{300'000'000}) == Nanoseconds{600'000'000});
+    EXPECT_EQ(udptun::rtt_grace_ns(300'000'000), int64_t{600'000'000});
+    EXPECT_EQ(udptun::rtt_grace_ns(0), int64_t{100'000'000});
+}
+
+// A round trip too long to double: the grace is the longest time there is, and nothing is
+// doubled that does not fit.
+TEST(session_helpers, a_round_trip_too_long_to_double_gives_the_longest_grace)
+{
+    using realtime::Nanoseconds;
+    constexpr int64_t half = std::numeric_limits<int64_t>::max() / 2;
+    EXPECT_TRUE(udptun::rtt_grace(Nanoseconds{half}) == Nanoseconds{2 * half});
+    EXPECT_TRUE(udptun::rtt_grace(Nanoseconds{half + 1}) == Nanoseconds::max());
+    EXPECT_TRUE(udptun::rtt_grace(Nanoseconds::max()) == Nanoseconds::max());
+    EXPECT_EQ(udptun::rtt_grace_ns(std::numeric_limits<int64_t>::max()), std::numeric_limits<int64_t>::max());
+}
+
+TEST(session_helpers, a_setting_in_microseconds_becomes_a_length_of_time)
+{
+    using realtime::Nanoseconds;
+    constexpr uint64_t most = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / 1'000U;
+    EXPECT_TRUE(udptun::interval_from_us(0) == Nanoseconds{0});
+    EXPECT_TRUE(udptun::interval_from_us(1'000) == Nanoseconds{1'000'000});
+    EXPECT_TRUE(udptun::interval_from_us(most) == Nanoseconds{static_cast<int64_t>(most * 1'000U)});
+    EXPECT_TRUE(udptun::interval_from_us(most + 1) == Nanoseconds::max());
+    EXPECT_TRUE(udptun::interval_from_us(std::numeric_limits<uint64_t>::max()) == Nanoseconds::max());
+}
+
+TEST(session_helpers, the_instant_after_another_stops_at_the_last_the_clock_holds)
+{
+    using realtime::MonotonicRawClock;
+    using realtime::Nanoseconds;
+    auto const at = MonotonicRawClock::from_ns(100);
+    EXPECT_TRUE(udptun::instant_after(at, Nanoseconds{50}) == MonotonicRawClock::from_ns(150));
+    EXPECT_TRUE(udptun::instant_after(at, Nanoseconds{-150}) == MonotonicRawClock::from_ns(-50));
+    EXPECT_TRUE(udptun::instant_after(at, Nanoseconds::max()) == MonotonicRawClock::time_point::max());
+    EXPECT_TRUE(
+        udptun::instant_after(MonotonicRawClock::time_point::max(), Nanoseconds{1}) == MonotonicRawClock::time_point::max());
+}
+
+TEST(session_helpers, the_presentation_time_is_the_wire_time_and_the_latency_after_it)
+{
+    using realtime::Nanoseconds;
+    using udptun::WireTimeline;
+    auto const wire = WireTimeline::from_ns(1'800'000'000'000'000'000);
+    auto const stamped = udptun::presentation_time_after(wire, Nanoseconds{5'000'000});
+    EXPECT_TRUE(stamped.has_value());
+    EXPECT_TRUE(*stamped == WireTimeline::from_ns(1'800'000'000'005'000'000));
+    EXPECT_TRUE(*udptun::presentation_time_after(wire, Nanoseconds{0}) == wire);
+    EXPECT_FALSE(udptun::presentation_time_after(wire, Nanoseconds::max()).has_value());
+    EXPECT_FALSE(
+        udptun::presentation_time_after(WireTimeline::from_ns(std::numeric_limits<int64_t>::max()), Nanoseconds{1}).has_value());
+}
+
+// From a packet's stamp to its arrival, with the latency its sender stamped ahead by put back.
+TEST(session_helpers, the_time_on_the_way_is_the_arrival_less_the_stamp_plus_what_was_added)
+{
+    using realtime::Nanoseconds;
+    using udptun::WireTimeline;
+    auto const stamp = WireTimeline::from_ns(1'800'000'000'005'000'000);
+    auto const arrival = WireTimeline::from_ns(1'800'000'000'003'000'000);  // 2 ms before its stamp
+    EXPECT_TRUE(udptun::time_on_the_way(stamp, arrival, Nanoseconds{5'000'000}) == std::optional{Nanoseconds{3'000'000}});
+    EXPECT_TRUE(udptun::time_on_the_way(stamp, arrival, Nanoseconds{0}) == std::optional{Nanoseconds{-2'000'000}});
+    EXPECT_TRUE(udptun::time_on_the_way(arrival, stamp, Nanoseconds{0}) == std::optional{Nanoseconds{2'000'000}});
+}
+
+TEST(session_helpers, a_time_on_the_way_that_cannot_be_held_is_none)
+{
+    using realtime::Nanoseconds;
+    using udptun::WireTimeline;
+    auto const first = WireTimeline::from_ns(std::numeric_limits<int64_t>::min());
+    auto const last = WireTimeline::from_ns(std::numeric_limits<int64_t>::max());
+    EXPECT_FALSE(udptun::time_on_the_way(first, last, Nanoseconds{0}).has_value());  // the difference
+    EXPECT_FALSE(udptun::time_on_the_way(last, first, Nanoseconds{0}).has_value());
+    auto const stamp = WireTimeline::from_ns(1'000);
+    auto const arrival = WireTimeline::from_ns(2'000);
+    EXPECT_FALSE(udptun::time_on_the_way(stamp, arrival, Nanoseconds::max()).has_value());  // the sum
+    EXPECT_TRUE(udptun::time_on_the_way(stamp, arrival, Nanoseconds::max() - Nanoseconds{1'000}).has_value());
+}
+
 TEST_MAIN(statusbar_udptun, udptun_session_helpers_test)

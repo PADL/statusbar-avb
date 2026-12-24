@@ -119,11 +119,62 @@ using SessionPollFds = sg14::inplace_vector<pollfd, 2>;
 /// observed max RTT. Two RTTs of headroom catches normal jitter while
 /// a 100 ms floor keeps the live counter stable on the very first
 /// report tick before any RTT samples have been recorded.
-[[nodiscard]] inline auto rtt_grace_ns(int64_t observed_max_rtt_ns) noexcept -> int64_t
+[[nodiscard]] constexpr auto rtt_grace(realtime::Nanoseconds const observed_max_rtt) noexcept -> realtime::Nanoseconds
 {
-    constexpr int64_t floor_ns = 100'000'000;  // 100 ms
-    int64_t const doubled = (observed_max_rtt_ns > 0) ? 2 * observed_max_rtt_ns : 0;
-    return (doubled > floor_ns) ? doubled : floor_ns;
+    constexpr realtime::Nanoseconds FLOOR{100'000'000};  // 100 ms
+    if (observed_max_rtt <= realtime::Nanoseconds::zero()) {
+        return FLOOR;
+    }
+    // Twice a round trip that cannot be doubled is the longest time there is.
+    auto const doubled = realtime::checked_add(observed_max_rtt, observed_max_rtt);
+    return std::max(doubled.value_or(realtime::Nanoseconds::max()), FLOOR);
+}
+
+/// The same in counts of nanoseconds, the form that came first.
+[[nodiscard]] constexpr auto rtt_grace_ns(int64_t const observed_max_rtt_ns) noexcept -> int64_t
+{
+    return rtt_grace(realtime::Nanoseconds{observed_max_rtt_ns}).count();
+}
+
+/// A length of time a setting gives in microseconds. One too long to hold
+/// in nanoseconds is the longest time there is.
+[[nodiscard]] constexpr auto interval_from_us(uint64_t const microseconds) noexcept -> realtime::Nanoseconds
+{
+    constexpr uint64_t MOST = static_cast<uint64_t>(realtime::Nanoseconds::max().count()) / 1'000U;
+    return (microseconds > MOST) ? realtime::Nanoseconds::max()
+                                 : realtime::Nanoseconds{static_cast<int64_t>(microseconds * 1'000U)};
+}
+
+/// The instant @p by after @p at. Where the clock cannot hold it, the last
+/// instant it can: a deadline there never comes.
+[[nodiscard]] constexpr auto instant_after(
+    realtime::MonotonicRawClock::time_point const at, realtime::Nanoseconds const by) noexcept
+    -> realtime::MonotonicRawClock::time_point
+{
+    auto const sum = realtime::checked_add(at.time_since_epoch(), by);
+    return sum ? realtime::MonotonicRawClock::time_point{*sum} : realtime::MonotonicRawClock::time_point::max();
+}
+
+/// The presentation time a packet is stamped with: the wire time it is
+/// sent at and the worst-case latency after it. Nothing when the wire's
+/// timeline cannot hold it.
+[[nodiscard]] constexpr auto presentation_time_after(WireTime const wire, realtime::Nanoseconds const worst_case_latency) noexcept
+    -> std::optional<WireTime>
+{
+    auto const sum = realtime::checked_add(wire.time_since_epoch(), worst_case_latency);
+    return sum ? std::optional<WireTime>{WireTime{*sum}} : std::nullopt;
+}
+
+/// How long after its stamp @p presentation_time a packet arrived at
+/// @p arrival, with @p added put back: the worst-case latency the sender
+/// stamped ahead by, which makes it the time on the way. Below zero when
+/// the packet was early. Nothing when the figure cannot be held.
+[[nodiscard]] constexpr auto time_on_the_way(
+    WireTime const presentation_time, WireTime const arrival, realtime::Nanoseconds const added) noexcept
+    -> std::optional<realtime::Nanoseconds>
+{
+    auto const lateness = realtime::checked_subtract(arrival.time_since_epoch(), presentation_time.time_since_epoch());
+    return lateness ? realtime::checked_add(*lateness, added) : std::nullopt;
 }
 
 /// Whether the WAN timer's thread locks the process's memory when it

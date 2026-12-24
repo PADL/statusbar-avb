@@ -229,4 +229,43 @@ TEST(owlm_session_drain, the_drain_after_stop_ends_on_the_time_it_is_told)
     EXPECT_TRUE(receiver.latency_range() == (LatencyRange{400'000, 400'000}));
 }
 
+// The same drain with its window as a length of time. Time moves 30 ms at each read and the
+// window is 50 ms: one pass.
+TEST(owlm_session_drain, the_drain_after_stop_takes_its_window_as_a_length_of_time)
+{
+    SocketReceiver receiver{};
+    auto const ctx = receiver.context();
+    receiver.arrive(0, 0);
+    int reads = 0;
+    int drains = 0;
+    udptun::drain_inflight_after_stop(
+        ctx.udp_fd,
+        realtime::Nanoseconds{50 * MILLISECOND},
+        [&reads]() noexcept { return raw_at(RAW_AT_PAIR + (reads++ * 30 * MILLISECOND)); },
+        [&]() noexcept {
+            ++drains;
+            udptun::drain_rx(receiver.codec, ctx, /*synced=*/true, raw_at(RAW_AT_PAIR + 400'000));
+        });
+    EXPECT_EQ(reads, 3);
+    EXPECT_EQ(drains, 1);
+    EXPECT_TRUE(receiver.latency_range() == (LatencyRange{400'000, 400'000}));
+}
+
+// A window of no time at all: the first read is already at its end, and the socket is left.
+TEST(owlm_session_drain, a_drain_window_of_no_time_reads_the_clock_and_stops)
+{
+    SocketReceiver receiver{};
+    auto const ctx = receiver.context();
+    receiver.arrive(0, 0);
+    int reads = 0;
+    int drains = 0;
+    udptun::drain_inflight_after_stop(
+        ctx.udp_fd,
+        realtime::Nanoseconds{0},
+        [&reads]() noexcept { return raw_at(RAW_AT_PAIR + (reads++ * MILLISECOND)); },
+        [&drains]() noexcept { ++drains; });
+    EXPECT_EQ(reads, 2);
+    EXPECT_EQ(drains, 0);
+}
+
 TEST_MAIN(statusbar_owlm, owlm_session_drain_functional_test)

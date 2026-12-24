@@ -24,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <span>
 
 using namespace statusbar;
@@ -351,6 +352,154 @@ TEST(owlm_session_told, the_first_packet_on_another_timeline_starts_the_loss_tra
     EXPECT_EQ(receiver.redundancy.pending_count(), size_t{0});
     EXPECT_EQ(receiver.redundancy.primary_received(), uint64_t{1});
     EXPECT_EQ(receiver.last_stamp.load(), int64_t{0});
+}
+
+// The typed send: the stamp is a time on the wire's timeline and the instant is on
+// CLOCK_MONOTONIC_RAW. The redundancy ring keeps both, each on its own clock, and the history
+// answers by the instant.
+TEST(owlm_session_told, a_packet_sent_at_a_wire_time_is_recorded_on_both_clocks)
+{
+    Sender sender{};
+    auto const ctx = sender.context();
+    auto const now = raw_at(RAW_AT_PAIR + (7 * MILLISECOND));
+    auto const scheduled = udptun::WireTimeline::from_ns(1'800'000'000 * SECOND);
+    udptun::send_packet_at(sender.codec, ctx, sender.sequence, scheduled, now);
+    EXPECT_EQ(sender.last_packet().tx_gptp_ns, (1'800'000'000 * SECOND) + WORST_CASE_LATENCY);
+    EXPECT_EQ(sender.last_stamp.load(), (1'800'000'000 * SECOND) + WORST_CASE_LATENCY);
+    EXPECT_EQ(sender.sequence.load(), uint32_t{1});
+    EXPECT_EQ(sender.history.sent_count_at_or_before(now), uint64_t{1});
+    EXPECT_EQ(sender.history.sent_count_at_or_before(now - Nanoseconds{1}), uint64_t{0});
+    auto const kept = sender.redundant.entry_at_or_before(now);
+    EXPECT_TRUE(kept.has_value());
+    EXPECT_TRUE(kept->record_time() == now);
+    EXPECT_TRUE(kept->stamp() == scheduled + Nanoseconds{WORST_CASE_LATENCY});
+    EXPECT_EQ(kept->sequence, uint32_t{0});
+}
+
+// A worst-case latency so long that the stamp is past the last time the wire's timeline holds:
+// no packet goes, no sequence number is used, nothing is recorded, and the send is counted with
+// the ones that failed. No sum is made that does not fit.
+TEST(owlm_session_told, a_stamp_the_wire_cannot_hold_is_not_sent)
+{
+    Sender sender{};
+    auto ctx = sender.context();
+    ctx.worst_case_latency_ns = std::numeric_limits<int64_t>::max();
+    udptun::send_packet(sender.codec, ctx, sender.sequence, true, raw_at(RAW_AT_PAIR));
+    udptun::send_packet_at_gptp(sender.codec, ctx, sender.sequence, UTC_AT_PAIR, raw_at(RAW_AT_PAIR));
+    EXPECT_EQ(sender.failures.load(), uint64_t{2});
+    EXPECT_EQ(sender.sequence.load(), uint32_t{0});
+    EXPECT_TRUE(sender.history.empty());
+    EXPECT_TRUE(sender.redundant.empty());
+    EXPECT_EQ(sender.last_stamp.load(), int64_t{0});
+    EXPECT_EQ(sender.last_packet().tx_gptp_ns, int64_t{0});
+}
+
+// A temporal shift that reaches back before the first instant the clock holds: no primary is
+// that old, and nothing is replayed. No difference is taken that does not fit.
+TEST(owlm_session_told, a_shift_back_past_the_start_of_the_clock_replays_nothing)
+{
+    Sender sender{};
+    sender.identity.redundant_enabled = true;
+    sender.identity.temporal_shift_ns = std::numeric_limits<int64_t>::max();
+    auto const ctx = sender.context();
+    udptun::send_packet(sender.codec, ctx, sender.sequence, true, raw_at(-5));
+    udptun::send_packet(sender.codec, ctx, sender.sequence, true, raw_at(-4));
+    EXPECT_EQ(sender.failures.load(), uint64_t{2});  // the two primaries and no replay
+    EXPECT_TRUE(sender.last_packet().sender_eui64 == sender.identity.primary_id);
+    Sender reversed{};
+    reversed.identity.redundant_enabled = true;
+    reversed.identity.temporal_shift_ns = std::numeric_limits<int64_t>::min();  // a shift forward that cannot be held
+    auto const reversed_ctx = reversed.context();
+    udptun::send_packet(reversed.codec, reversed_ctx, reversed.sequence, true, raw_at(RAW_AT_PAIR));
+    EXPECT_EQ(reversed.failures.load(), uint64_t{1});
+}
+
+// The typed receive is told the instant as a time on CLOCK_MONOTONIC_RAW and measures what the
+// counted form does.
+TEST(owlm_session_told, a_packet_received_at_a_typed_instant_measures_the_same)
+{
+    Receiver receiver{};
+    auto const ctx = receiver.context();
+    auto const bytes = receiver.packet(THEIR_MAC, 0, UTC_AT_PAIR + (1 * MILLISECOND) + WORST_CASE_LATENCY);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, bytes, /*synced=*/true, raw_at(RAW_AT_PAIR + (4 * MILLISECOND)));
+    EXPECT_EQ(receiver.remote_latency_max(), 3 * MILLISECOND);
+    EXPECT_EQ(receiver.last_stamp.load(), UTC_AT_PAIR + (1 * MILLISECOND) + WORST_CASE_LATENCY);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, bytes, /*synced=*/false, raw_at(RAW_AT_PAIR + (90 * MILLISECOND)));
+    EXPECT_EQ(receiver.remote_latency_max(), 3 * MILLISECOND);  // not measured while the clocks are not usable
+    EXPECT_EQ(receiver.tracker.dropped_invalid(), uint64_t{0});
+}
+
+// A latency setting so long that a packet's figure cannot be held: the packet is counted as
+// invalid and reaches nothing else, neither the scan reference nor the figures of its role.
+TEST(owlm_session_told, a_figure_that_cannot_be_held_drops_the_packet)
+{
+    Receiver receiver{};
+    auto ctx = receiver.context();
+    ctx.worst_case_latency_ns = std::numeric_limits<int64_t>::max();
+    auto const theirs = receiver.packet(THEIR_MAC, 0, UTC_AT_PAIR);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, theirs, true, raw_at(RAW_AT_PAIR + (4 * MILLISECOND)));
+    EXPECT_EQ(receiver.tracker.dropped_invalid(), uint64_t{1});
+    auto const ours = receiver.packet(OUR_MAC, 0, UTC_AT_PAIR);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, ours, true, raw_at(RAW_AT_PAIR + (4 * MILLISECOND)));
+    EXPECT_EQ(receiver.tracker.dropped_invalid(), uint64_t{2});
+    EXPECT_EQ(receiver.remote_latency_max(), INT64_MIN);
+    EXPECT_EQ(receiver.rtt.time_stats.snapshot().count, uint64_t{0});
+    EXPECT_EQ(receiver.redundancy.primary_received(), uint64_t{0});
+    EXPECT_EQ(receiver.last_stamp.load(), int64_t{0});
+}
+
+// The same for the offset between the two ends: it is added to a remote packet's figure only,
+// so one that cannot be added drops the remote packet and leaves our own measured.
+TEST(owlm_session_told, a_peer_offset_that_cannot_be_added_drops_the_remote_packet_only)
+{
+    Receiver receiver{};
+    auto const ctx = receiver.context(/*peer_tai_offset_ns=*/std::numeric_limits<int64_t>::max());
+    auto const theirs = receiver.packet(THEIR_MAC, 0, UTC_AT_PAIR + WORST_CASE_LATENCY);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, theirs, true, raw_at(RAW_AT_PAIR + (4 * MILLISECOND)));
+    EXPECT_EQ(receiver.tracker.dropped_invalid(), uint64_t{1});
+    EXPECT_EQ(receiver.remote_latency_max(), INT64_MIN);
+    auto const ours = receiver.packet(OUR_MAC, 0, UTC_AT_PAIR + WORST_CASE_LATENCY);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, ours, true, raw_at(RAW_AT_PAIR + (9 * MILLISECOND)));
+    EXPECT_EQ(receiver.tracker.dropped_invalid(), uint64_t{1});
+    EXPECT_EQ(receiver.rtt.time_stats.snapshot().max_ns, 9 * MILLISECOND);
+    EXPECT_EQ(receiver.redundancy.primary_received(), uint64_t{1});
+}
+
+// One of our own packets given straight to its figures, by the wire time it came back at: the
+// round trip is the arrival less the stamp with the worst-case latency put back. The counted
+// form gives the same.
+TEST(owlm_session_told, our_own_packet_is_routed_by_the_wire_time_it_came_back_at)
+{
+    Receiver receiver{};
+    auto const ctx = receiver.context();
+    auto const packet = receiver.codec.decode(receiver.packet(OUR_MAC, 0, UTC_AT_PAIR + WORST_CASE_LATENCY));
+    EXPECT_TRUE(packet.has_value());
+    auto const back_at = udptun::WireTimeline::from_ns(UTC_AT_PAIR + (6 * MILLISECOND));
+    udptun::route_self_pair_packet(receiver.codec, ctx, *packet, back_at, udptun::PacketRole::SelfPrimary);
+    EXPECT_EQ(receiver.rtt.time_stats.snapshot().max_ns, 6 * MILLISECOND);
+    EXPECT_EQ(receiver.redundancy.primary_received(), uint64_t{1});
+    auto const legacy = receiver.codec.decode(receiver.packet(OUR_MAC, 1, UTC_AT_PAIR + (3 * MILLISECOND) + WORST_CASE_LATENCY));
+    EXPECT_TRUE(legacy.has_value());
+    udptun::route_self_pair_packet(
+        receiver.codec, ctx, *legacy, int64_t{0}, UTC_AT_PAIR + (11 * MILLISECOND), udptun::PacketRole::SelfLegacy);
+    EXPECT_EQ(receiver.rtt.time_stats.snapshot().max_ns, 8 * MILLISECOND);
+    EXPECT_EQ(receiver.rtt.time_stats.snapshot().count, uint64_t{2});
+    EXPECT_EQ(receiver.redundancy.pending_count(), size_t{1});  // a legacy packet is not in the loss tracker
+}
+
+// A round trip that cannot be held leaves our own packet out of every figure: no sample is
+// made up for it, and the loss tracker does not hear of it.
+TEST(owlm_session_told, our_own_packet_with_a_round_trip_that_cannot_be_held_is_left_out)
+{
+    Receiver receiver{};
+    auto ctx = receiver.context();
+    ctx.worst_case_latency_ns = std::numeric_limits<int64_t>::max();
+    auto const packet = receiver.codec.decode(receiver.packet(OUR_MAC, 0, UTC_AT_PAIR));
+    EXPECT_TRUE(packet.has_value());
+    auto const back_at = udptun::WireTimeline::from_ns(UTC_AT_PAIR + (6 * MILLISECOND));
+    udptun::route_self_pair_packet(receiver.codec, ctx, *packet, back_at, udptun::PacketRole::SelfPrimary);
+    EXPECT_EQ(receiver.rtt.time_stats.snapshot().count, uint64_t{0});
+    EXPECT_EQ(receiver.redundancy.pending_count(), size_t{0});
 }
 
 TEST_MAIN(statusbar_owlm, owlm_session_told_test)

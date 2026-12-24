@@ -199,11 +199,44 @@ inline void follow_wire_timeline(
 template <Codec C>
 void send_redundant_replay(C const& codec, TxContext const& ctx, RedundantTxBuffer::Entry const& replay) noexcept
 {
-    codec.encode(ctx.tx_buf, ctx.tx.redundant_id, replay.sequence, replay.tx_gptp_ns, ctx.tx_interval_us);
+    codec.encode(ctx.tx_buf, ctx.tx.redundant_id, replay.sequence, WireTimeline::to_ns(replay.stamp()), ctx.tx_interval_us);
     ssize_t const sent =
         ::sendto(ctx.udp_fd, ctx.tx_buf.data(), ctx.tx_buf.size(), MSG_DONTWAIT, ctx.peer.sockaddr(), ctx.peer.length());
     if (sent < 0) {
         ctx.tx_failures.add();
+    }
+}
+
+/// Encode the primary numbered @p seq, stamped @p presentation_time, and
+/// send it. The buffer is zeroed when the session is made and the codec
+/// writes only the header, so the payload stays zero through the run.
+template <Codec C>
+void send_primary(C const& codec, TxContext const& ctx, uint32_t const seq, WireTime const presentation_time) noexcept
+{
+    codec.encode(ctx.tx_buf, ctx.tx.primary_id, seq, WireTimeline::to_ns(presentation_time), ctx.tx_interval_us);
+    ssize_t const sent =
+        ::sendto(ctx.udp_fd, ctx.tx_buf.data(), ctx.tx_buf.size(), MSG_DONTWAIT, ctx.peer.sockaddr(), ctx.peer.length());
+    if (sent < 0) {
+        ctx.tx_failures.add();
+    }
+}
+
+/// Send the redundant copy of the primary that went out one temporal shift
+/// before @p now. Nothing goes while the redundant stream is off, and for
+/// the first shift after the start, when no primary is that old yet.
+template <Codec C>
+void replay_shifted_redundant(C const& codec, TxContext const& ctx, realtime::MonotonicRawClock::time_point const now) noexcept
+{
+    if (!ctx.tx.redundant_enabled) {
+        return;
+    }
+    // An instant one shift back that the clock cannot hold is before every primary.
+    auto const target = realtime::checked_subtract(now.time_since_epoch(), realtime::Nanoseconds{ctx.tx.temporal_shift_ns});
+    if (!target.has_value()) {
+        return;
+    }
+    if (auto replay = ctx.redundant_buffer.entry_at_or_before(realtime::MonotonicRawClock::time_point{*target})) {
+        send_redundant_replay(codec, ctx, *replay);
     }
 }
 
@@ -218,41 +251,68 @@ void send_redundant_replay(C const& codec, TxContext const& ctx, RedundantTxBuff
 /// reordering within RTT is implicit. With worst_case_latency_ns == 0,
 /// PT collapses to the acquisition wall time and the receiver's
 /// "lateness" metric (rx_wall - PT) equals real one-way transit.
+/// Note the primary numbered @p seq as sent at @p now: the next packet
+/// takes the number after it, and the history says how many had gone by
+/// that instant.
+inline void note_primary_sent(
+    TxContext const& ctx,
+    std::atomic<uint32_t>& sequence,
+    uint32_t const seq,
+    realtime::MonotonicRawClock::time_point const now) noexcept
+{
+    sequence.store(seq + 1, std::memory_order_relaxed);
+    ctx.tx_history.record(now, seq + 1);
+}
+
 /// Shared TX tail for both send paths: publish the presentation time, encode +
 /// sendto the primary, record it for redundancy, replay the temporally-shifted
-/// redundant copy, and advance the sequence. @p now_mraw is the CLOCK_MONOTONIC_RAW
-/// timestamp used for the redundancy ring + tx history (the two entry points differ
-/// only in how they derive @p presentation_time_ns).
+/// redundant copy, and advance the sequence. @p presentation_time is on the
+/// wire's timeline and goes into the packet. @p now is the CLOCK_MONOTONIC_RAW
+/// instant the redundancy ring and the transmit history are kept against.
+/// The two are different clocks and cannot be passed in each other's place.
+template <Codec C>
+void emit_packet(
+    C const& codec,
+    TxContext const& ctx,
+    std::atomic<uint32_t>& sequence,
+    WireTime const presentation_time,
+    realtime::MonotonicRawClock::time_point const now) noexcept
+{
+    uint32_t const seq = sequence.load(std::memory_order_relaxed);
+    ctx.last_tx_pt_ns.publish(WireTimeline::to_ns(presentation_time));
+    send_primary(codec, ctx, seq, presentation_time);
+    ctx.redundant_buffer.record(now, seq, presentation_time);
+    replay_shifted_redundant(codec, ctx, now);
+    note_primary_sent(ctx, sequence, seq, now);
+}
+
+/// The same in counts of nanoseconds, the form that came first.
 template <Codec C>
 void emit_packet(
     C const& codec, TxContext const& ctx, std::atomic<uint32_t>& sequence, int64_t presentation_time_ns, int64_t now_mraw) noexcept
 {
-    ctx.last_tx_pt_ns.publish(presentation_time_ns);
+    emit_packet(codec, ctx, sequence, WireTimeline::from_ns(presentation_time_ns), realtime::MonotonicRawClock::from_ns(now_mraw));
+}
 
-    uint32_t const seq = sequence.load(std::memory_order_relaxed);
-    // The buffer is pre-zeroed at session construction; the codec touches only the
-    // header, so payload bytes stay at zero across the run. No per-tick re-fill.
-    codec.encode(ctx.tx_buf, ctx.tx.primary_id, seq, presentation_time_ns, ctx.tx_interval_us);
-    ssize_t const sent =
-        ::sendto(ctx.udp_fd, ctx.tx_buf.data(), ctx.tx_buf.size(), MSG_DONTWAIT, ctx.peer.sockaddr(), ctx.peer.length());
-    if (sent < 0) {
+/// Send a packet stamped @p scheduled, a wire time the caller made, plus
+/// the worst-case latency. @p now is the CLOCK_MONOTONIC_RAW instant the
+/// caller read just before the call; it times the redundancy ring and the
+/// transmit history. A stamp the wire's timeline cannot hold is not sent,
+/// and is counted with the sends that failed.
+template <Codec C>
+void send_packet_at(
+    C const& codec,
+    TxContext const& ctx,
+    std::atomic<uint32_t>& sequence,
+    WireTime const scheduled,
+    realtime::MonotonicRawClock::time_point const now) noexcept
+{
+    auto const presentation_time = presentation_time_after(scheduled, realtime::Nanoseconds{ctx.worst_case_latency_ns});
+    if (!presentation_time.has_value()) {
         ctx.tx_failures.add();
+        return;
     }
-    ctx.redundant_buffer.record(now_mraw, seq, presentation_time_ns);
-
-    // Send the redundant copy of the primary that was emitted `temporal_shift` ago.
-    // Skipped silently during the first shift_ms after startup when the buffer hasn't
-    // yet aged a packet that far.
-    if (ctx.tx.redundant_enabled) {
-        auto const target_ns = now_mraw - ctx.tx.temporal_shift_ns;
-        if (auto replay = ctx.redundant_buffer.entry_at_or_before(target_ns); replay.has_value()) {
-            send_redundant_replay(codec, ctx, *replay);
-        }
-    }
-
-    uint32_t const next_seq = seq + 1;
-    sequence.store(next_seq, std::memory_order_relaxed);
-    ctx.tx_history.record(now_mraw, next_seq);
+    emit_packet(codec, ctx, sequence, *presentation_time, now);
 }
 
 /// Told form: @p now is the CLOCK_MONOTONIC_RAW instant the caller read just
@@ -268,8 +328,7 @@ void send_packet(
     if (!synced) {
         return;  // no transmit while the clocks are outside the user's limits
     }
-    int64_t const presentation_time_ns = WireTimeline::to_ns(ctx.clock.wire(now).time) + ctx.worst_case_latency_ns;
-    emit_packet(codec, ctx, sequence, presentation_time_ns, realtime::MonotonicRawClock::to_ns(now));
+    send_packet_at(codec, ctx, sequence, ctx.clock.wire(now).time, now);
 }
 
 /// Asking form: reads CLOCK_MONOTONIC_RAW itself and sends at that instant.
@@ -279,11 +338,9 @@ void send_packet(C const& codec, TxContext const& ctx, std::atomic<uint32_t>& se
     send_packet(codec, ctx, sequence, synced, realtime::read_monotonic_raw());
 }
 
-/// RT-mode TX, told form: the packet is stamped with @p scheduled_gptp_ns,
-/// a wire time the caller made, plus the worst-case latency. @p now is the
-/// CLOCK_MONOTONIC_RAW instant the caller read just before the call; it
-/// times the redundancy ring and the transmit history, which work in
-/// milliseconds.
+/// send_packet_at() with the wire time as a count of nanoseconds, the form
+/// that came first. The time is whatever the wire's timeline is, which is
+/// gPTP time only where both ends follow one grandmaster.
 template <Codec C>
 void send_packet_at_gptp(
     C const& codec,
@@ -292,8 +349,7 @@ void send_packet_at_gptp(
     int64_t scheduled_gptp_ns,
     realtime::MonotonicRawClock::time_point const now) noexcept
 {
-    int64_t const presentation_time_ns = scheduled_gptp_ns + ctx.worst_case_latency_ns;
-    emit_packet(codec, ctx, sequence, presentation_time_ns, realtime::MonotonicRawClock::to_ns(now));
+    send_packet_at(codec, ctx, sequence, WireTimeline::from_ns(scheduled_gptp_ns), now);
 }
 
 /// Asking form: reads CLOCK_MONOTONIC_RAW itself for the ring and the history.
@@ -316,6 +372,50 @@ void send_packet_at_gptp(C const& codec, TxContext const& ctx, std::atomic<uint3
 /// (transit-out + transit-back), the sender adds its own WCL back —
 /// the receiver-half of the loop is also our own process, so WCL is
 /// known here.
+///
+/// This form is given the round trip @p rtt already worked out.
+template <Codec C>
+void route_self_measured(
+    C const& codec,
+    RxContext const& ctx,
+    typename C::DecodedPacket const& p,
+    PacketRole const role,
+    realtime::Nanoseconds const rtt) noexcept
+{
+    WireTime const presentation_time = WireTimeline::from_ns(codec.tx_gptp_ns(p));
+    if (role == PacketRole::SelfRedundant) {
+        if (ctx.self_redundancy.on_redundant(presentation_time)) {
+            ctx.rtt_stats.record(rtt.count());
+        }
+        return;
+    }
+    if (role == PacketRole::SelfPrimary) {
+        ctx.self_redundancy.on_primary(presentation_time);
+    }
+    // SelfPrimary and SelfLegacy both feed RTT.
+    ctx.rtt_stats.record(rtt.count());
+}
+
+/// One of our own packets, back at the wire time @p rx_wire. The round
+/// trip is worked out here; one that cannot be held leaves the packet out
+/// of every figure.
+template <Codec C>
+void route_self_pair_packet(
+    C const& codec,
+    RxContext const& ctx,
+    typename C::DecodedPacket const& p,
+    WireTime const rx_wire,
+    PacketRole const role) noexcept
+{
+    auto const rtt =
+        time_on_the_way(WireTimeline::from_ns(codec.tx_gptp_ns(p)), rx_wire, realtime::Nanoseconds{ctx.worst_case_latency_ns});
+    if (rtt.has_value()) {
+        route_self_measured(codec, ctx, p, role, *rtt);
+    }
+}
+
+/// The same with the arrival as counts of nanoseconds, the form that came
+/// first. The CLOCK_MONOTONIC_RAW count was never used.
 template <Codec C>
 void route_self_pair_packet(
     C const& codec,
@@ -325,19 +425,7 @@ void route_self_pair_packet(
     int64_t rx_gptp,
     PacketRole role) noexcept
 {
-    int64_t const presentation_time_ns = codec.tx_gptp_ns(p);
-    int64_t const rtt_ns = (rx_gptp - presentation_time_ns) + ctx.worst_case_latency_ns;
-    if (role == PacketRole::SelfRedundant) {
-        if (ctx.self_redundancy.on_redundant(presentation_time_ns)) {
-            ctx.rtt_stats.record(rtt_ns);
-        }
-        return;
-    }
-    if (role == PacketRole::SelfPrimary) {
-        ctx.self_redundancy.on_primary(presentation_time_ns);
-    }
-    // SelfPrimary and SelfLegacy both feed RTT.
-    ctx.rtt_stats.record(rtt_ns);
+    route_self_pair_packet(codec, ctx, p, WireTimeline::from_ns(rx_gptp), role);
 }
 
 /// Whether @p role is one of our own packets coming back.
@@ -363,88 +451,98 @@ template <Codec C>
 [[nodiscard]] auto rx_stamp_measurable(
     C const& codec, RxContext const& ctx, typename C::DecodedPacket const& pkt, BoundedWireTime const& rx_wire) noexcept -> bool
 {
-    if (!presentation_time_plausible(codec.tx_gptp_ns(pkt), WireTimeline::to_ns(rx_wire.time))) {
+    if (!presentation_time_plausible(WireTimeline::from_ns(codec.tx_gptp_ns(pkt)), rx_wire.time)) {
         return false;
     }
     bool const ours = is_self_role(codec.classify(pkt, ctx.my_pair_id));
     return !ours || (ctx.self_timeline == nullptr) || ctx.self_timeline->measurable(codec.sequence(pkt), rx_wire.epoch);
 }
 
-/// Measure one decoded packet whose stamp can be measured
-/// (rx_stamp_measurable) and dispatch it: the scan reference, the record
-/// for the CSV stream, and the figures of its role. Remote redundant
-/// duplicates are silently dropped to avoid double-counting in the
-/// per-source list.
-/// @param rx_mraw The CLOCK_MONOTONIC_RAW instant the packet was received at
-/// @param rx_gptp The wire time at that instant
+/// The figure a packet of @p role is recorded with: for one of our own,
+/// the round trip; for a remote one, the time on the way from the peer,
+/// with the offset between the two ends' TAI put in. Nothing when the
+/// figure cannot be held.
+[[nodiscard]] inline auto rx_latency(
+    RxContext const& ctx, PacketRole const role, WireTime const presentation_time, WireTime const rx_wire) noexcept
+    -> std::optional<realtime::Nanoseconds>
+{
+    auto const own = time_on_the_way(presentation_time, rx_wire, realtime::Nanoseconds{ctx.worst_case_latency_ns});
+    if (is_self_role(role) || !own.has_value()) {
+        return own;
+    }
+    return realtime::checked_add(*own, realtime::Nanoseconds{ctx.peer_tai_offset_ns});
+}
+
+/// Record one measured packet for the CSV stream and give it to the
+/// figures of its role. Remote redundant duplicates are recorded and then
+/// dropped, so one logical stream is not counted twice in the per-source
+/// list. The record and the per-source list hold counts of nanoseconds,
+/// which is where the typed times end.
 template <Codec C>
-void measure_rx_packet(
+void record_and_route(
     C const& codec,
     RxContext const& ctx,
     typename C::DecodedPacket const& pkt,
-    int64_t const rx_mraw,
-    int64_t const rx_gptp) noexcept
+    PacketRole const role,
+    WireTime const rx_wire,
+    realtime::Nanoseconds const latency) noexcept
 {
-    int64_t const presentation_time_ns = codec.tx_gptp_ns(pkt);
-    if (int64_t const prev = ctx.last_rx_pt_ns.load(); presentation_time_ns > prev) {
-        ctx.last_rx_pt_ns.publish(presentation_time_ns);
-    }
-    PacketRole const role = codec.classify(pkt, ctx.my_pair_id);
-
-    int64_t const latency_for_csv = [&]() -> int64_t {
-        switch (role) {
-            case PacketRole::SelfPrimary:
-            case PacketRole::SelfRedundant:
-            case PacketRole::SelfLegacy:
-                return (rx_gptp - presentation_time_ns) + ctx.worst_case_latency_ns;
-            // Remote roles — including RemoteRedundant, which is dropped from
-            // per-source observe but still recorded in the CSV stream.
-            case PacketRole::RemotePrimary:
-            case PacketRole::RemoteLegacy:
-            case PacketRole::RemoteRedundant:
-                return (rx_gptp - presentation_time_ns) + ctx.worst_case_latency_ns + ctx.peer_tai_offset_ns;
-        }
-        return 0;
-    }();
-
     ctx.csv_sink.append(UdpTunCsvRecord{
-        .rx_gptp_ns = rx_gptp,
-        .presentation_time_ns = presentation_time_ns,
-        .latency_ns = latency_for_csv,
+        .rx_gptp_ns = WireTimeline::to_ns(rx_wire),
+        .presentation_time_ns = codec.tx_gptp_ns(pkt),
+        .latency_ns = latency.count(),
         .sender_id = codec.sender_id(pkt),
         .sequence = codec.sequence(pkt),
         .interval_us = codec.announced_interval_us(pkt),
         .role = static_cast<uint8_t>(role),
         ._pad = {},
     });
-
-    switch (role) {
-        case PacketRole::SelfPrimary:
-        case PacketRole::SelfRedundant:
-        case PacketRole::SelfLegacy:
-            route_self_pair_packet(codec, ctx, pkt, rx_mraw, rx_gptp, role);
-            return;
-        case PacketRole::RemoteRedundant:
-            return;  // drop to avoid double-counting the same logical stream
-        case PacketRole::RemotePrimary:
-        case PacketRole::RemoteLegacy:
-            // latency_for_csv already holds this exact value for the remote roles.
-            ctx.tracker.observe(
-                codec.sender_id(pkt), codec.sequence(pkt), latency_for_csv, rx_gptp, codec.announced_interval_us(pkt));
-            return;
+    if (is_self_role(role)) {
+        route_self_measured(codec, ctx, pkt, role, latency);
+    } else if (role != PacketRole::RemoteRedundant) {
+        ctx.tracker.observe(
+            codec.sender_id(pkt),
+            codec.sequence(pkt),
+            latency.count(),
+            WireTimeline::to_ns(rx_wire),
+            codec.announced_interval_us(pkt));
     }
+}
+
+/// Measure one decoded packet whose stamp can be measured
+/// (rx_stamp_measurable) and dispatch it: the scan reference, the record
+/// for the CSV stream, and the figures of its role. A packet whose figure
+/// cannot be held is counted as invalid and changes nothing else.
+/// @param rx_wire The wire time the packet was received at
+template <Codec C>
+void measure_rx_packet(C const& codec, RxContext const& ctx, typename C::DecodedPacket const& pkt, WireTime const rx_wire) noexcept
+{
+    WireTime const presentation_time = WireTimeline::from_ns(codec.tx_gptp_ns(pkt));
+    PacketRole const role = codec.classify(pkt, ctx.my_pair_id);
+    auto const latency = rx_latency(ctx, role, presentation_time, rx_wire);
+    if (!latency.has_value()) {
+        ctx.tracker.increment_dropped_invalid();
+        return;
+    }
+    if (WireTimeline::to_ns(presentation_time) > ctx.last_rx_pt_ns.load()) {
+        ctx.last_rx_pt_ns.publish(WireTimeline::to_ns(presentation_time));
+    }
+    record_and_route(codec, ctx, pkt, role, rx_wire, *latency);
 }
 
 /// Decode one received datagram and dispatch it. Pre-sync packets are
 /// discarded (the wire-time source is unreliable before the first sync).
 /// A datagram that does not decode, or whose stamp cannot be measured
-/// (rx_stamp_measurable), is counted as invalid. `rx_mraw` is the
-/// CLOCK_MONOTONIC_RAW timestamp sampled at the start of the current
-/// drain loop; all packets in one drain share the same value. Drain
-/// quantisation is bounded by one wan_timer tick (default 1 ms).
+/// (rx_stamp_measurable), is counted as invalid. @p rx is the
+/// CLOCK_MONOTONIC_RAW instant the datagram is received at: the one the
+/// caller read for the whole drain, or for this datagram.
 template <Codec C>
 void process_one_rx_datagram(
-    C const& codec, RxContext const& ctx, std::span<uint8_t const> bytes, bool synced, int64_t rx_mraw) noexcept
+    C const& codec,
+    RxContext const& ctx,
+    std::span<uint8_t const> bytes,
+    bool synced,
+    realtime::MonotonicRawClock::time_point const rx) noexcept
 {
     if (!synced) {
         return;
@@ -454,12 +552,20 @@ void process_one_rx_datagram(
         ctx.tracker.increment_dropped_invalid();
         return;
     }
-    BoundedWireTime const rx_wire = ctx.clock.wire(realtime::MonotonicRawClock::from_ns(rx_mraw));
+    BoundedWireTime const rx_wire = ctx.clock.wire(rx);
     if (!rx_stamp_measurable(codec, ctx, *pkt_or, rx_wire)) {
         ctx.tracker.increment_dropped_invalid();
         return;
     }
-    measure_rx_packet(codec, ctx, *pkt_or, rx_mraw, WireTimeline::to_ns(rx_wire.time));
+    measure_rx_packet(codec, ctx, *pkt_or, rx_wire.time);
+}
+
+/// The same with the arrival as a count of nanoseconds, the form that came first.
+template <Codec C>
+void process_one_rx_datagram(
+    C const& codec, RxContext const& ctx, std::span<uint8_t const> bytes, bool synced, int64_t rx_mraw) noexcept
+{
+    process_one_rx_datagram(codec, ctx, bytes, synced, realtime::MonotonicRawClock::from_ns(rx_mraw));
 }
 
 /// One datagram taken from a socket.
@@ -553,8 +659,8 @@ void drain_rx(C const& codec, RxContext const& ctx, bool synced, ReceiveTime rec
         if (!datagram_admitted(ctx, src, taken.cut_short)) {
             continue;
         }
-        int64_t const rx_mraw = realtime::MonotonicRawClock::to_ns(receive_time());
-        process_one_rx_datagram(codec, ctx, std::span<uint8_t const>{buf}.first(static_cast<size_t>(taken.bytes)), synced, rx_mraw);
+        realtime::MonotonicRawClock::time_point const rx = receive_time();
+        process_one_rx_datagram(codec, ctx, std::span<uint8_t const>{buf}.first(static_cast<size_t>(taken.bytes)), synced, rx);
     }
 }
 
@@ -582,11 +688,12 @@ void drain_rx(C const& codec, RxContext const& ctx, bool synced) noexcept
 /// returns the CLOCK_MONOTONIC_RAW instant, for the window's end, and is
 /// called once at the start and once after each wait; @p drain empties the
 /// socket @p udp_fd, and is called each time the socket has something.
+/// @p window is how long the drain lasts.
 template <realtime::ReadsClock<realtime::MonotonicRawClock> ReadNow, std::invocable Drain>
-void drain_inflight_after_stop(int const udp_fd, int64_t const drain_ns, ReadNow read_now, Drain drain) noexcept
+void drain_inflight_after_stop(int const udp_fd, realtime::Nanoseconds const window, ReadNow read_now, Drain drain) noexcept
 {
-    int64_t const drain_until = realtime::MonotonicRawClock::to_ns(read_now()) + drain_ns;
-    while (realtime::MonotonicRawClock::to_ns(read_now()) < drain_until) {
+    realtime::MonotonicRawClock::time_point const drain_until = instant_after(read_now(), window);
+    while (read_now() < drain_until) {
         pollfd pfd{.fd = udp_fd, .events = POLLIN, .revents = 0};
         int const rv = ::poll(&pfd, 1, /*timeout_ms*/ 50);
         if ((rv > 0) && ((pfd.revents & POLLIN) != 0)) {
@@ -597,15 +704,29 @@ void drain_inflight_after_stop(int const udp_fd, int64_t const drain_ns, ReadNow
     }
 }
 
+/// The same with the window as a count of nanoseconds, the form that came first.
+template <realtime::ReadsClock<realtime::MonotonicRawClock> ReadNow, std::invocable Drain>
+void drain_inflight_after_stop(int const udp_fd, int64_t const drain_ns, ReadNow read_now, Drain drain) noexcept
+{
+    drain_inflight_after_stop(udp_fd, realtime::Nanoseconds{drain_ns}, std::move(read_now), std::move(drain));
+}
+
 /// The same drain, reading CLOCK_MONOTONIC_RAW itself.
 template <Codec C>
-void drain_inflight_after_stop(C const& codec, RxContext const& ctx, bool synced, int64_t drain_ns) noexcept
+void drain_inflight_after_stop(C const& codec, RxContext const& ctx, bool synced, realtime::Nanoseconds const window) noexcept
 {
     drain_inflight_after_stop(
         ctx.udp_fd,
-        drain_ns,
+        window,
         []() noexcept { return realtime::read_monotonic_raw(); },
         [&codec, &ctx, synced]() noexcept { drain_rx(codec, ctx, synced); });
+}
+
+/// The same with the window as a count of nanoseconds, the form that came first.
+template <Codec C>
+void drain_inflight_after_stop(C const& codec, RxContext const& ctx, bool synced, int64_t drain_ns) noexcept
+{
+    drain_inflight_after_stop(codec, ctx, synced, realtime::Nanoseconds{drain_ns});
 }
 
 // ---------------------------------------------------------------------------
@@ -809,7 +930,7 @@ class Session
         , tracker_{cfg_.latency_hist, cfg_.max_sources}
         , rtt_stats_{cfg_.latency_hist}
         , tx_buf_(codec_.header_size() + cfg_.payload_bytes, uint8_t{0})
-        , self_redundancy_{slot_width_ns_for_tracker(cfg_.tx_interval_us)}
+        , self_redundancy_{slot_width_for_tracker(cfg_.tx_interval_us)}
         , record_sink_{cfg_.csv_output_path, cfg_.bin_output_path, cfg_.bin_capacity_bytes}
     {
         adopt_identity(build_identity);
@@ -866,9 +987,8 @@ class Session
     /// @return False when a signal interrupted the wait: nothing to serve
     [[nodiscard]] auto poll_until_due(SessionPollFds& fds) noexcept -> bool
     {
-        int64_t const now_mraw = realtime::read_monotonic_raw_ns();
-        int64_t const earliest = std::min(tx_timer_.next_deadline_ns(), report_timer_.next_deadline_ns());
-        int const timeout_ms = deadline_to_poll_timeout_ms(now_mraw, earliest, /*max_ms=*/100);
+        auto const earliest = earlier_deadline(tx_timer_.next_deadline(), report_timer_.next_deadline());
+        int const timeout_ms = deadline_to_poll_timeout_ms(realtime::read_monotonic_raw(), earliest, /*max_ms=*/100);
         int const rv = ::poll(fds.data(), fds.size(), timeout_ms);
         return !(rv < 0 && errno == EINTR);
     }
@@ -879,7 +999,7 @@ class Session
     auto serve_ready(SessionPollFds const& fds, RxContext const& rx_ctx) noexcept -> bool
     {
         auto const now = std::chrono::steady_clock::now();
-        bool const usable = judge_clocks(realtime::read_monotonic_raw_ns());
+        bool const usable = judge_clocks(realtime::read_monotonic_raw());
         for (auto const& pfd : fds) {
             if ((pfd.revents & POLLIN) == 0) {
                 continue;
@@ -899,9 +1019,9 @@ class Session
     /// TX timer fired, the report when its timer did.
     void serve_timers(TxContext const& tx_ctx, RxContext const& rx_ctx, bool const usable) noexcept
     {
-        int64_t const now_mraw = realtime::read_monotonic_raw_ns();
-        periodic_samples(now_mraw);
-        if (tx_timer_.consume_due(now_mraw) > 0) {
+        realtime::MonotonicRawClock::time_point const timers_now = realtime::read_monotonic_raw();
+        periodic_samples(timers_now);
+        if (tx_timer_.consume_due(timers_now) > 0) {
             // The clocks are read whether or not a packet goes out: nothing
             // is sent while they are outside the user's limits.
             realtime::MonotonicRawClock::time_point const now = read_now();
@@ -909,7 +1029,7 @@ class Session
                 send_stamped(tx_ctx, rx_ctx, now);
             }
         }
-        if (report_timer_.consume_due(now_mraw) > 0) {
+        if (report_timer_.consume_due(timers_now) > 0) {
             handle_report_tick();
         }
     }
@@ -920,7 +1040,7 @@ class Session
     {
         BoundedWireTime const wire = clock_.wire(now);
         follow_wire_timeline(self_timeline_, rx_ctx, sequence_.load(std::memory_order_relaxed), wire.epoch);
-        send_packet_at_gptp(codec_, tx_ctx, sequence_, WireTimeline::to_ns(wire.time), now);
+        send_packet_at(codec_, tx_ctx, sequence_, wire.time, now);
     }
 
 #if defined(__linux__)
@@ -957,12 +1077,12 @@ class Session
             }
         }
 
-        int64_t const tx_interval_ns = static_cast<int64_t>(cfg_.tx_interval_us) * 1'000;
+        int64_t const tx_interval_ns = interval_from_us(cfg_.tx_interval_us).count();
 
         // The first TX is due at the next tx-interval boundary in master
         // time, and each one after it at the next. tx_interval_ns == 0
         // disables TX entirely (RX-only run).
-        tx_cursor_.start(realtime::GptpClock0::from_ns(consume_master_ns()), realtime::Nanoseconds{tx_interval_ns});
+        tx_cursor_.start(consume_master(), realtime::Nanoseconds{tx_interval_ns});
 
         if (gptp_session_.has_value()) {
             run_realtime_with_adapter(stop, tx_interval_ns, LineClock<GptpClock<0>>{gptp_session_->bridge().gptp_line()});
@@ -1068,7 +1188,7 @@ class Session
             return;  // wake threshold exceeded — abort this tick
         }
         bool const usable = drain_ready(rx_ctx);
-        periodic_samples(realtime::read_monotonic_raw_ns());
+        periodic_samples(realtime::read_monotonic_raw());
         if (tx_interval_ns > 0 && usable) {
             send_if_due(tx_ctx, rx_ctx);
         }
@@ -1090,7 +1210,7 @@ class Session
         statusbar::realtime::TripwireMonitor* monitor_ptr,
         statusbar::itc::StopToken& stop) -> std::optional<int64_t>
     {
-        if (monitor_ptr == nullptr || stop.stop_requested() || !judge_clocks(realtime::read_monotonic_raw_ns())) {
+        if (monitor_ptr == nullptr || stop.stop_requested() || !judge_clocks(realtime::read_monotonic_raw())) {
             return 0;
         }
         int64_t const tripwire_start_ns = observe_wake_and_handle_tripwire(*monitor_ptr, event);
@@ -1129,7 +1249,7 @@ class Session
         // domain. The stamped PT, however, MUST go through the same
         // WireClock path from a RAW instant that RX (ctx.clock.wire_ns(rx_mraw))
         // and the gps-tai training sampler (master_clock_.wire(pair.raw))
-        // use. Stamping it from consume_master_ns()
+        // use. Stamping it from consume_master()
         // instead diverges from master_clock_.wire(now) by a large,
         // PHC-epoch-dependent constant that does NOT cancel in fwd+rev
         // (it produced an impossible negative cross-site RTT on a-e —
@@ -1137,7 +1257,7 @@ class Session
         // In master mode clock_ and master_clock_ share one line, so
         // this also makes RT-mode TX match the portable polling path
         // (send_packet, which stamps via ctx.clock.wire(now)).
-        if (tx_cursor_.due(realtime::GptpClock0::from_ns(consume_master_ns()))) {
+        if (tx_cursor_.due(consume_master())) {
             send_stamped(tx_ctx, rx_ctx, read_now());
         }
     }
@@ -1280,29 +1400,35 @@ class Session
     }
 
     /// Stop the gPTP slave and drain any RX packets still in flight at
-    /// shutdown. `drain_ns` is typically the value returned by
-    /// `natural_drain_ns()`. Idempotent for the gptp stop; the drain
-    /// terminates early on a second SIGINT (EINTR on poll).
-    void drain_after_stop(int64_t drain_ns)
+    /// shutdown. @p window is how long the drain lasts, typically the
+    /// value returned by `natural_drain()`. Idempotent for the gptp stop;
+    /// the drain terminates early on a second SIGINT (EINTR on poll).
+    void drain_after_stop(realtime::Nanoseconds const window)
     {
         gptp_stop();
         // The stopped slave's bridge still converts, coasting: packets in
         // flight are measured for as long as it stays inside the limit.
-        bool const drain_synced = judge_clocks(realtime::read_monotonic_raw_ns());
+        bool const drain_synced = judge_clocks(realtime::read_monotonic_raw());
         RxContext const rx_ctx = build_rx_context();
         drain_inflight_after_stop(
             udp_.get(),
-            drain_ns,
+            window,
             []() noexcept { return realtime::read_monotonic_raw(); },
             [this, &rx_ctx, drain_synced]() noexcept { drain(rx_ctx, drain_synced); });
     }
 
+    /// The same with the window as a count of nanoseconds, the form that came first.
+    void drain_after_stop(int64_t drain_ns) { drain_after_stop(realtime::Nanoseconds{drain_ns}); }
+
     /// Two-RTT-plus-floor drain window derived from observed max RTT.
     /// Suitable input for `drain_after_stop`.
-    [[nodiscard]] auto natural_drain_ns() const noexcept -> int64_t
+    [[nodiscard]] auto natural_drain() const noexcept -> realtime::Nanoseconds
     {
-        return rtt_grace_ns(rtt_stats_.time_stats.snapshot().max_ns);
+        return rtt_grace(realtime::Nanoseconds{rtt_stats_.time_stats.snapshot().max_ns});
     }
+
+    /// The same as a count of nanoseconds, the form that came first.
+    [[nodiscard]] auto natural_drain_ns() const noexcept -> int64_t { return natural_drain().count(); }
 
     /// Print the live report (per-source lines + RTT line) to `out`. The
     /// run loop calls this on each report_tfd expiration via
@@ -1310,7 +1436,8 @@ class Session
     /// owning thread.
     void print_live_report(std::ostream& out)
     {
-        double const wall = static_cast<double>(realtime::read_monotonic_raw_ns() - start_mraw_) / 1e9;
+        // A short length of time, which a double holds well.
+        double const wall = std::chrono::duration<double>(realtime::read_monotonic_raw() - start_).count();
         auto const loss = live_loss_stats();
         bool const red_enabled = tx_state_.redundant_enabled;
         // Show wire-timeline time: master + the published TAI shift
@@ -1379,7 +1506,7 @@ class Session
     /// we sent; empty slots along the way count as true_loss.
     [[nodiscard]] auto final_redundancy() -> RedundancyDisplayStats
     {
-        self_redundancy_.flush_all(last_tx_pt_.load());
+        self_redundancy_.flush_all(WireTimeline::from_ns(last_tx_pt_.load()));
         return {
             .recovered = self_redundancy_.recovered(),
             .true_loss = self_redundancy_.true_loss(),
@@ -1408,6 +1535,10 @@ class Session
     [[nodiscard]] auto redundancy_enabled() const noexcept -> bool { return tx_state_.redundant_enabled; }
 
   private:
+    /// The master's clock, which the transmit cursor runs on: the one
+    /// place the session names which gPTP domain that is.
+    using MasterClock = realtime::GptpClock0;
+
     void setup_udp()
     {
         bool use_ipv6 = cfg_.ipv6;
@@ -1489,9 +1620,9 @@ class Session
     /// Slot width for the self-loopback redundancy tracker. In RX-only
     /// runs (tx_interval_us == 0) the tracker is dormant; we still need
     /// a positive slot_width for construction, so use a 1 ms placeholder.
-    [[nodiscard]] static auto slot_width_ns_for_tracker(uint64_t tx_interval_us) noexcept -> int64_t
+    [[nodiscard]] static auto slot_width_for_tracker(uint64_t const tx_interval_us) noexcept -> realtime::Nanoseconds
     {
-        return tx_interval_us > 0 ? static_cast<int64_t>(tx_interval_us) * 1'000 : int64_t{1'000'000};
+        return (tx_interval_us > 0) ? interval_from_us(tx_interval_us) : realtime::Nanoseconds{1'000'000};
     }
 
     void handle_report_tick()
@@ -1646,13 +1777,13 @@ class Session
 
     void arm_timers()
     {
-        start_mraw_ = realtime::read_monotonic_raw_ns();
+        start_ = realtime::read_monotonic_raw();
         if (cfg_.tx_interval_us > 0) {
-            int64_t const interval_ns = static_cast<int64_t>(cfg_.tx_interval_us) * 1'000;
-            tx_timer_.arm(start_mraw_ + interval_ns, interval_ns);
+            realtime::Nanoseconds const tx_interval = interval_from_us(cfg_.tx_interval_us);
+            tx_timer_.arm(instant_after(start_, tx_interval), tx_interval);
         }
-        int64_t const report_interval_ns = static_cast<int64_t>(cfg_.report_interval_us) * 1'000;
-        report_timer_.arm(start_mraw_ + report_interval_ns, report_interval_ns);
+        realtime::Nanoseconds const report_interval = interval_from_us(cfg_.report_interval_us);
+        report_timer_.arm(instant_after(start_, report_interval), report_interval);
     }
 
     /// The master's line for the configured time source. Without a master
@@ -1702,17 +1833,16 @@ class Session
         return {};
     }
 
-    /// Judge the session's clocks against its limits at @p now_mraw, on the
+    /// Judge the session's clocks against its limits at @p now, on the
     /// packet thread. This is the session's one question about its time
     /// source; it replaces the protocol's synchronized flag.
     /// @return Whether the session may measure and transmit
-    auto judge_clocks(int64_t const now_mraw) noexcept -> bool
+    auto judge_clocks(realtime::MonotonicRawClock::time_point const now) noexcept -> bool
     {
-        sample_utc(now_mraw);
-        bool const usable =
-            clock_gate_.judge(link_quality(), utc_tracker_.quality(), realtime::MonotonicRawClock::from_ns(now_mraw));
-        follow_link_timeline(now_mraw);
-        publish_clock_report(now_mraw);
+        sample_utc(now);
+        bool const usable = clock_gate_.judge(link_quality(), utc_tracker_.quality(), now);
+        follow_link_timeline(now);
+        publish_clock_report(now);
         return usable;
     }
 
@@ -1721,7 +1851,7 @@ class Session
     /// from the system clock: what the filter learned is dropped. A link
     /// that is usable and has no mapping yet gets its first sample here,
     /// before anything is stamped through it. No-op unless wire_clock_gps_tai.
-    void follow_link_timeline(int64_t const now_mraw) noexcept
+    void follow_link_timeline(realtime::MonotonicRawClock::time_point const now) noexcept
     {
         if (!cfg_.wire_clock_gps_tai) {
             return;
@@ -1730,27 +1860,27 @@ class Session
             tai_translator_.reset();
         }
         if (clock_gate_.link_usable() && !tai_translator_.has_sample()) {
-            take_tai_sample(now_mraw);
+            take_tai_sample(now);
         }
     }
 
     /// The system clock's own report of its error, read once a second when
     /// the wire timeline is made from that clock.
-    void sample_utc(int64_t const now_mraw) noexcept
+    void sample_utc(realtime::MonotonicRawClock::time_point const now) noexcept
     {
-        if (!clock_gate_.tracks_utc() || now_mraw < next_utc_sample_mraw_) {
+        if (!clock_gate_.tracks_utc() || (now < next_utc_sample_)) {
             return;
         }
-        next_utc_sample_mraw_ = now_mraw + utc_sample_interval_ns_;
+        next_utc_sample_ = instant_after(now, UTC_SAMPLE_INTERVAL);
         utc_tracker_.sample();
     }
 
-    void publish_clock_report(int64_t const now_mraw) noexcept
+    void publish_clock_report(realtime::MonotonicRawClock::time_point const now) noexcept
     {
-        if (now_mraw < next_clock_report_mraw_) {
+        if (now < next_clock_report_) {
             return;
         }
-        next_clock_report_mraw_ = now_mraw + loss_snapshot_interval_ns_;
+        next_clock_report_ = instant_after(now, LOSS_SNAPSHOT_INTERVAL);
         ClockReport report = clock_gate_.report();
         report.tai_self_corrections = tai_translator_.self_corrections();
         clock_report_.publish(report);
@@ -1763,29 +1893,29 @@ class Session
     /// called from one thread at a time, the cache's one writer: the
     /// writer transfers between the main thread (during setup /
     /// shutdown) and the wan_timer thread (during steady-state
-    /// operation). Returns 0 in realtime mode (no master).
-    [[nodiscard]] auto consume_master_ns() noexcept -> int64_t
+    /// operation). The clock's first instant in realtime mode (no master).
+    [[nodiscard]] auto consume_master() noexcept -> MasterClock::time_point
     {
-        int64_t value = 0;
+        MasterClock::time_point value{};
 #if defined(__linux__)
         if (gptp_session_.has_value()) {
-            realtime::LineClock<realtime::GptpClock0> const gptp{gptp_session_->bridge().gptp_line()};
-            value = realtime::GptpClock0::to_ns(gptp.from_raw(realtime::read_monotonic_raw()).time);
+            realtime::LineClock<MasterClock> const gptp{gptp_session_->bridge().gptp_line()};
+            value = gptp.from_raw(realtime::read_monotonic_raw()).time;
         } else if (ptp4l_ctx_.has_value()) {
-            realtime::LineClock<realtime::GptpClock0> const phc{ptp4l_ctx_->bridge->phc_line()};
-            value = realtime::GptpClock0::to_ns(phc.from_raw(realtime::read_monotonic_raw()).time);
+            realtime::LineClock<MasterClock> const phc{ptp4l_ctx_->bridge->phc_line()};
+            value = phc.from_raw(realtime::read_monotonic_raw()).time;
         }
 #endif
-        cached_master_ns_.publish(value);
+        cached_master_ns_.publish(MasterClock::to_ns(value));  // a count: the reports print it
         return value;
     }
 
     /// Multi-reader. Returns the value most recently stored by
-    /// consume_master_ns(). Single Published<int64_t>::load() —
+    /// consume_master(). Single Published<int64_t>::load() —
     /// race-free regardless of how many threads call it concurrently.
     /// Staleness: at most one wan_timer tick (~125 µs) behind the
     /// real-time master clock during steady-state operation; reads 0
-    /// before the first consume_master_ns() call.
+    /// before the first consume_master() call.
     [[nodiscard]] auto cached_master_ns() const noexcept -> int64_t { return cached_master_ns_.load(); }
 
     /// GPS-TAI sampler: rate-limited (4 Hz) paired read of the master
@@ -1799,10 +1929,10 @@ class Session
     /// master link is outside its limit.
     /// The packet thread's periodic bookkeeping: the TAI sampler and the live
     /// report's loss snapshot.
-    void periodic_samples(int64_t now_mraw) noexcept
+    void periodic_samples(realtime::MonotonicRawClock::time_point const now) noexcept
     {
-        tai_sample_tick(now_mraw);
-        publish_loss_snapshot(now_mraw);
+        tai_sample_tick(now);
+        publish_loss_snapshot(now);
     }
 
     /// The live report's TX-side figures, taken here on the thread that owns
@@ -1812,34 +1942,38 @@ class Session
     /// ticks. The scan reference is the latest observed PT from any RX, or,
     /// before the first self-loopback echo, the latest stamped PT, so empty
     /// slots are still retired.
-    void publish_loss_snapshot(int64_t now_mraw) noexcept
+    void publish_loss_snapshot(realtime::MonotonicRawClock::time_point const now) noexcept
     {
-        if (now_mraw < next_loss_snapshot_mraw_) {
+        if (now < next_loss_snapshot_) {
             return;
         }
-        next_loss_snapshot_mraw_ = now_mraw + loss_snapshot_interval_ns_;
-        int64_t const last_rx = last_rx_pt_.load();
-        int64_t const ref_pt = (last_rx != 0) ? last_rx : last_tx_pt_.load();
+        next_loss_snapshot_ = instant_after(now, LOSS_SNAPSHOT_INTERVAL);
+        int64_t const last_rx = last_rx_pt_.load();  // published as counts, where 0 is none yet
         loss_snapshot_.publish(take_loss_snapshot(
-            tx_history_, self_redundancy_, sequence_.load(std::memory_order_relaxed), now_mraw, natural_drain_ns(), ref_pt));
+            tx_history_,
+            self_redundancy_,
+            {.sent_total = sequence_.load(std::memory_order_relaxed),
+             .now = now,
+             .grace = natural_drain(),
+             .latest_pt = WireTimeline::from_ns((last_rx != 0) ? last_rx : last_tx_pt_.load())}));
     }
 
-    void tai_sample_tick(int64_t now_mraw) noexcept
+    void tai_sample_tick(realtime::MonotonicRawClock::time_point const now) noexcept
     {
         // A master link outside its limit is not learned from: its time
         // may be anything, and the filter would carry that into the
         // mapping long after the link came back.
-        if (!cfg_.wire_clock_gps_tai || now_mraw < next_tai_sample_mraw_ || !clock_gate_.link_usable()) {
+        if (!cfg_.wire_clock_gps_tai || (now < next_tai_sample_) || !clock_gate_.link_usable()) {
             return;
         }
-        take_tai_sample(now_mraw);
+        take_tai_sample(now);
     }
 
     /// One paired reading of the master timeline and the system clock into
     /// the GPS-TAI translator, on the loop thread.
-    void take_tai_sample(int64_t const now_mraw) noexcept
+    void take_tai_sample(realtime::MonotonicRawClock::time_point const now) noexcept
     {
-        next_tai_sample_mraw_ = now_mraw + tai_sample_interval_ns_;
+        next_tai_sample_ = instant_after(now, TAI_SAMPLE_INTERVAL);
         learn_tai(read_system_pair());
     }
 
@@ -1922,7 +2056,7 @@ class Session
     // two is populated based on cfg_.time_source.kind.
     std::optional<ptpclient::PtpAppContext> ptp4l_ctx_{};
 #endif
-    // Updated by consume_master_ns(); read by cached_master_ns().
+    // Updated by consume_master(); read by cached_master_ns().
     // Decouples the SPSC bridge consumer (wan_timer or main during
     // setup/shutdown) from multi-reader callers (reporter thread,
     // shutdown summary).
@@ -1943,8 +2077,8 @@ class Session
     /// callback or polling loop): tai_sample_tick() feeds it and the clock_
     /// closure reads it. No cross-thread use.
     ptpclient::GpsTaiTranslator tai_translator_{};
-    int64_t next_tai_sample_mraw_{0};
-    static constexpr int64_t tai_sample_interval_ns_ = 250'000'000;  // 4 Hz
+    realtime::MonotonicRawClock::time_point next_tai_sample_{};
+    static constexpr realtime::Nanoseconds TAI_SAMPLE_INTERVAL{250'000'000};  // 4 Hz
     /// (TAI − master) as of the last sampler update. Published for the
     /// reporter thread so the live report can show wire-timeline time
     /// without touching the Kalman state. 0 until the first sample (and
@@ -1953,17 +2087,17 @@ class Session
     /// The live report's TX-side figures as the packet thread last published
     /// them (publish_loss_snapshot); the reporter thread consumes.
     statusbar::itc::AtomicTripleBuffer<LossSnapshot> loss_snapshot_{};
-    int64_t next_loss_snapshot_mraw_{0};
-    static constexpr int64_t loss_snapshot_interval_ns_ = 50'000'000;  // 20 Hz
+    realtime::MonotonicRawClock::time_point next_loss_snapshot_{};
+    static constexpr realtime::Nanoseconds LOSS_SNAPSHOT_INTERVAL{50'000'000};  // 20 Hz
     /// The session's clocks against its limits. Packet thread only; the
     /// reporter reads what it publishes in clock_report_.
     ClockGate clock_gate_{};
     realtime::UtcClockQualityTracker utc_tracker_{realtime::UtcClockQualityTracker::Config{
         .drift_bound_ppb = cfg_.utc_holdover_drift_ppb, .fixed_error = realtime::Nanoseconds{cfg_.utc_fixed_error_ns}}};
-    int64_t next_utc_sample_mraw_{0};
-    static constexpr int64_t utc_sample_interval_ns_ = 1'000'000'000;  // the system updates its figure once a second
+    realtime::MonotonicRawClock::time_point next_utc_sample_{};
+    static constexpr realtime::Nanoseconds UTC_SAMPLE_INTERVAL{1'000'000'000};  // the system updates its figure once a second
     statusbar::itc::AtomicTripleBuffer<ClockReport> clock_report_{};
-    int64_t next_clock_report_mraw_{0};
+    realtime::MonotonicRawClock::time_point next_clock_report_{};
     net::SocketAddress peer_{};
     net::FileDescriptor udp_{-1};
     DeadlineTimer tx_timer_{};
@@ -1980,11 +2114,12 @@ class Session
     /// callback only; not accessed cross-thread. Started in
     /// run_realtime() at the first tx_interval boundary after session
     /// start.
-    TxCursor<realtime::GptpClock0> tx_cursor_{};
+    TxCursor<MasterClock> tx_cursor_{};
     /// Which of our own packets were stamped on the wire timeline we
     /// stamp on now. Packet thread only.
     SelfPacketTimeline self_timeline_{};
-    int64_t start_mraw_{0};
+    /// When the timers were armed: the start the live report counts from.
+    realtime::MonotonicRawClock::time_point start_{};
     /// Most recently stamped PT (set by send_packet via TxContext).
     /// Used as the upper bound for self_redundancy_.flush_all.
     statusbar::itc::Published<int64_t> last_tx_pt_{};
