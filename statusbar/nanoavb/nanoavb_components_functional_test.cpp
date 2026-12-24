@@ -1558,6 +1558,119 @@ TEST(nanoavb_two_interfaces, each_interface_advertises_its_own_grandmaster)
     EXPECT_TRUE(wired.components->adp(0).adpdu().gptp_grandmaster_id == kGmA);
 }
 
+namespace {
+
+/// Stream input N on AVB interface N, both bound to REMOTE_TALKER, whose advertisement on kGmA is heard on
+/// interface 1 alone at one second, good for ten, while this entity has no grandmaster.
+struct TwoWaitingInputs
+{
+    WiredOnTwoInterfaces wired{true};
+
+    explicit TwoWaitingInputs(bool const recheck)
+    {
+        auto& components = *wired.components;
+        auto& listener = *components.milan_acmp_listener;
+        listener.set_sink_interface_of([](uint16_t const stream) { return stream; });
+        listener.set_gptp_state([&components](uint16_t const avb_interface) {
+            auto const& own = components.adp(avb_interface).adpdu();
+            return atdecc::MilanGptpState{.grandmaster_id = own.gptp_grandmaster_id, .domain_number = own.gptp_domain_number.get()};
+        });
+        for (uint16_t input = 0; input < 2; ++input) {
+            EXPECT_TRUE(listener.restore_binding(
+                atdecc::MilanBinding{.listener_unique_id = input, .talker_entity_id = REMOTE_TALKER}, sm::TimePoint{}));
+        }
+        wired.primary.atdecc_handler().set_recheck_adp_on_grandmaster_change(recheck);
+        wired.secondary.atdecc_handler().set_recheck_adp_on_grandmaster_change(recheck);
+        advertise();
+        tick(2);
+    }
+
+    void advertise()
+    {
+        atdecc::AdpDu adp{};
+        adp.init_entity_available(REMOTE_TALKER, 5);
+        adp.gptp_grandmaster_id = kGmA;
+        std::array<uint8_t, atdecc::AdpDu::LENGTH> frame{};
+        span_store(std::span<uint8_t>{frame}, adp);
+        wired.secondary.atdecc_handler().dispatch_frame(ONE_SECOND_NS, PEER_MAC, frame);
+    }
+
+    void tick(int64_t const seconds)
+    {
+        wired.primary.atdecc_handler().tick(seconds * ONE_SECOND_NS);
+        wired.secondary.atdecc_handler().tick(seconds * ONE_SECOND_NS);
+    }
+
+    /// kGmA reported for both interfaces, by a caller that is not the Announce handler.
+    void both_on_the_talkers_grandmaster(uint8_t const domain = 0)
+    {
+        report_grandmaster(*wired.components, kGmA, domain, 0);
+        report_grandmaster(*wired.components, kGmA, domain, 1);
+    }
+
+    [[nodiscard]] auto discovered(uint16_t const input) const -> bool
+    {
+        return wired.components->milan_acmp_listener->sink(input)->discovery_state() == atdecc::MilanDiscoveryState::TkDiscovered;
+    }
+};
+
+}  // namespace
+
+// Milan v1.3 8.3.2.2, 8.3.4: what each interface heard is looked at again for the stream inputs of that interface,
+// at the first tick after its own grandmaster changed.
+TEST(nanoavb_two_interfaces, a_recheck_uses_what_its_own_interface_heard)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    TwoWaitingInputs rig{true};
+    EXPECT_FALSE(rig.discovered(1));
+    rig.both_on_the_talkers_grandmaster();
+    rig.tick(3);
+    EXPECT_FALSE(rig.discovered(0));  // nothing was heard on interface 0
+    EXPECT_TRUE(rig.discovered(1));
+}
+
+// The domain is half of what 5.6.4.5.1 step 1 compares: a change of it alone is looked at too.
+TEST(nanoavb_two_interfaces, a_recheck_follows_a_change_of_domain_alone)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    TwoWaitingInputs rig{true};
+    rig.both_on_the_talkers_grandmaster(1);
+    rig.tick(3);
+    EXPECT_FALSE(rig.discovered(1));
+    rig.both_on_the_talkers_grandmaster();
+    rig.tick(4);
+    EXPECT_TRUE(rig.discovered(1));
+}
+
+// The change is what is followed, not the state: a sink that starts to wait afterwards waits as the text says.
+TEST(nanoavb_two_interfaces, a_recheck_comes_once_with_the_change)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    TwoWaitingInputs rig{true};
+    rig.both_on_the_talkers_grandmaster();
+    rig.tick(3);
+    EXPECT_TRUE(rig.discovered(1));
+    EXPECT_TRUE(rig.wired.components->milan_acmp_listener->restore_binding(
+        atdecc::MilanBinding{.listener_unique_id = 1, .talker_entity_id = REMOTE_TALKER}, sm::TimePoint{std::chrono::seconds{3}}));
+    rig.tick(4);
+    EXPECT_FALSE(rig.discovered(1));
+}
+
+// Good for ten seconds from when it was heard, and no longer; and never looked at with the switch off.
+TEST(nanoavb_two_interfaces, a_recheck_takes_nothing_lapsed_and_nothing_with_the_switch_off)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    TwoWaitingInputs late{true};
+    late.both_on_the_talkers_grandmaster();
+    late.tick(11);
+    EXPECT_FALSE(late.discovered(1));
+
+    TwoWaitingInputs off{false};
+    off.both_on_the_talkers_grandmaster();
+    off.tick(3);
+    EXPECT_FALSE(off.discovered(1));
+}
+
 // IEEE 1722.1-2021 6.2.2.19: the ADPDU names the entity's IDENTIFY control, and 6.2.2.9 has
 // AEM_IDENTIFY_CONTROL_INDEX_VALID say that it does. An interface added after the control was found advertises
 // it as interface 0 does; an entity with no such control claims none on either.

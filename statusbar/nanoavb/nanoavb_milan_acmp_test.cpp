@@ -491,6 +491,60 @@ TEST(nanoavb_milan_listener, a_bind_is_given_what_was_heard_of_its_talker_before
     EXPECT_EQ(waiting.state(0), MilanSinkState::PrbWAvail);
 }
 
+// The entity's own grandmaster changes to the one its talker already named: a sink that waits for the
+// talker is given what was heard of it, and nothing is lost to a wait for its next advertisement.
+TEST(nanoavb_milan_listener, a_recheck_discovers_the_talker_whose_advertisement_was_ignored)
+{
+    using atdecc::MilanDiscoveryState;
+    ListenerRig rig;
+    EXPECT_TRUE(rig.listener.restore_binding(MilanBinding{.listener_unique_id = 0, .talker_entity_id = TALKER}, at(0)));
+    EXPECT_TRUE(rig.listener.restore_binding(MilanBinding{.listener_unique_id = 1, .talker_entity_id = SOMEONE_ELSE}, at(0)));
+    size_t asked = 0;
+    auto const heard = [&asked](Eui64 const& talker) -> std::optional<atdecc::MilanHeardAdvertisement> {
+        ++asked;
+        return talker == TALKER
+            ? std::optional{atdecc::MilanHeardAdvertisement{.adp = available(TALKER, 4), .valid_until = at(9000)}}
+            : std::nullopt;
+    };
+
+    rig.gptp.domain_number = 1;  // not there yet: 5.6.4.5.1 step 1 ignores it, then and in a recheck
+    rig.listener.receive_adpdu(available(TALKER, 4), at(100));
+    rig.listener.recheck_advertisements(0, heard, at(200));
+    EXPECT_EQ(rig.listener.sink(0)->discovery_state(), MilanDiscoveryState::TkNotDiscovered);
+
+    rig.gptp.domain_number = 0;
+    rig.listener.recheck_advertisements(0, heard, at(2100));
+    EXPECT_EQ(rig.listener.sink(0)->discovery_state(), MilanDiscoveryState::TkDiscovered);
+    EXPECT_EQ(rig.state(0), MilanSinkState::PrbWDelay);
+    EXPECT_EQ(rig.listener.sink(1)->discovery_state(), MilanDiscoveryState::TkNotDiscovered);
+    EXPECT_EQ(asked, size_t{4});  // the two bound sinks, twice; the unbound one names no talker
+
+    // It has been ageing since it was heard: with no more from the talker it is gone when its time is.
+    rig.listener.tick(at(8999));
+    EXPECT_EQ(rig.listener.sink(0)->discovery_state(), MilanDiscoveryState::TkDiscovered);
+    rig.listener.tick(at(9000));
+    EXPECT_EQ(rig.listener.sink(0)->discovery_state(), MilanDiscoveryState::TkNotDiscovered);
+}
+
+// One that has run out says nothing of the talker, and each interface's sinks are asked on its own.
+TEST(nanoavb_milan_listener, a_recheck_leaves_alone_what_has_run_out_and_other_interfaces)
+{
+    using atdecc::MilanDiscoveryState;
+    ListenerRig rig;
+    rig.listener.set_sink_interface_of([](uint16_t const stream) { return stream == 1 ? uint16_t{1} : uint16_t{0}; });
+    for (uint16_t sink = 0; sink < 2; ++sink) {
+        EXPECT_TRUE(rig.listener.restore_binding(MilanBinding{.listener_unique_id = sink, .talker_entity_id = TALKER}, at(0)));
+    }
+    auto const heard = [](Eui64 const&) {
+        return std::optional{atdecc::MilanHeardAdvertisement{.adp = available(TALKER, 4), .valid_until = at(3000)}};
+    };
+    rig.listener.recheck_advertisements(0, heard, at(3000));
+    EXPECT_EQ(rig.listener.sink(0)->discovery_state(), MilanDiscoveryState::TkNotDiscovered);
+    rig.listener.recheck_advertisements(1, heard, at(2999));
+    EXPECT_EQ(rig.listener.sink(0)->discovery_state(), MilanDiscoveryState::TkNotDiscovered);
+    EXPECT_EQ(rig.listener.sink(1)->discovery_state(), MilanDiscoveryState::TkDiscovered);
+}
+
 //
 // BIND_STREAM and UNBIND_STREAM (AECP MVU) - Milan v1.3 5.5.3.2
 //

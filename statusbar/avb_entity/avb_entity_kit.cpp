@@ -504,6 +504,8 @@ void AvbEntityKit::follow_grandmaster()
 {
     for (size_t i = 0; i < host_.avb_interface_count(); ++i) {
         follow_grandmaster_of(static_cast<uint16_t>(i));
+        host_.net_handlers(i)->atdecc_handler().set_recheck_adp_on_grandmaster_change(
+            config_.milan_recheck_adp_on_grandmaster_change);
     }
 }
 

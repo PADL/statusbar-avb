@@ -351,6 +351,14 @@ struct AvbEntityAudioIOConfig
     /// (5.4.4.1, Note). An atdecc_profile of "milan13" makes any model a Milan
     /// device, as if this were set.
     bool milan{false};
+    /// Under the Milan profile, look again at the last advertisement heard from
+    /// the talker of each stream input that waits for one, when this entity's
+    /// own gPTP grandmaster changes. Milan v1.3 5.6.4.5.1 ignores an
+    /// advertisement that names another grandmaster than the listener's and
+    /// does not look again: after a change of grandmaster that the talker
+    /// learnt first, the stream then waits for the talker's next
+    /// advertisement, some seconds. Off by default: the clause as written.
+    bool milan_recheck_adp_on_grandmaster_change{false};
     /// GET_MILAN_INFO features_flags, Table 5.17
     /// (TALKER_DYNAMIC_MAPPINGS_WHILE_RUNNING 2, TALKER_SIGNAL_PRESENCE 8).
     /// None by default: none is implemented. MVU_BINDING (4) is not set

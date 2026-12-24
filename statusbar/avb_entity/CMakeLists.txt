@@ -147,6 +147,7 @@ statusbar_add_module(
   avb_entity_input_mix_functional_test.cpp
   avb_entity_udptun_egress_functional_test.cpp
   avb_entity_udptun_sweep_functional_test.cpp
+  avb_entity_adp_recheck_functional_test.cpp
   FUNCTIONAL_TEST_DATA
   testdata/entity_tone.bin
   testdata/entity_audio.bin

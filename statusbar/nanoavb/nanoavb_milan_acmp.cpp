@@ -286,6 +286,19 @@ void NanoAvbMilanAcmpListener::receive_adpdu(atdecc::AdpDu const& adp, TimePoint
     }
 }
 
+void NanoAvbMilanAcmpListener::recheck_advertisements(uint16_t const avb_interface, HeardFn const& heard, TimePoint const now)
+{
+    auto const own = gptp_state_ ? gptp_state_(avb_interface) : atdecc::MilanGptpState{};
+    for (uint16_t index = 0; index < sinks_.size(); ++index) {
+        auto const& binding = sinks_[index].context().binding;
+        auto const last =
+            (binding.has_value() && (sink_interface(index) == avb_interface)) ? heard(binding->talker_entity_id) : std::nullopt;
+        if (last.has_value()) {
+            sinks_[index].on_advertisement_heard_earlier(last->adp, own, last->valid_until, now);
+        }
+    }
+}
+
 void NanoAvbMilanAcmpListener::on_srp_changed(TimePoint const now)
 {
     for (auto& each : sinks_) {
