@@ -9,9 +9,11 @@
 
 #include "statusbar/itc/itc_published.hpp"
 #include "statusbar/itc/itc_telemetry_counter.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace statusbar::avb_entity {
 
@@ -73,6 +75,18 @@ class UdptunTelemetry
     [[nodiscard]] auto last_real_ingest_tai() const noexcept -> itc::Published<int64_t> const&
     {
         return block_->last_real_ingest_tai;
+    }
+
+    /// When real tunnel audio was last taken in, on the tunnel's TAI timeline; nothing until some was.
+    [[nodiscard]] auto last_real_ingest() const noexcept -> std::optional<realtime::TaiClock::time_point>
+    {
+        int64_t const last = block_->last_real_ingest_tai.load();
+        return last == 0 ? std::nullopt : std::optional{realtime::TaiClock::from_ns(last)};
+    }
+    /// Real tunnel audio was taken in at @p seen.
+    void note_real_ingest(realtime::TaiClock::time_point const seen) noexcept
+    {
+        block_->last_real_ingest_tai.publish(realtime::TaiClock::to_ns(seen));
     }
 
     /// Do two handles alias the same counters?

@@ -10,9 +10,12 @@
 /// extraction (god-object phase 2): the buffer-agnostic, unit-testable byte
 /// conversions the ingest path uses, kept out of AvbEntityAudioIO.
 
+#include "statusbar/realtime/realtime_clock.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace statusbar::avb_entity {
@@ -51,6 +54,24 @@ inline auto udptun_am824_mbla_to_int32(std::span<uint8_t const> mbla, std::span<
     return last_real_ingest_tai_ns != 0 && now_tai_ns != 0 && (now_tai_ns - last_real_ingest_tai_ns) < window_ns;
 }
 
+/// How long after the last real tunnel audio the source still counts as streaming.
+inline constexpr realtime::Nanoseconds UDPTUN_STREAMING_WINDOW{100'000'000};
+
+/// The same rule for times: real tunnel audio was last taken in at @p last_real_ingest, less
+/// than @p window before @p now. Nothing taken in yet reads as not streaming, and so does a
+/// pair of times too far apart for their difference to fit.
+[[nodiscard]] constexpr auto udptun_source_streaming(
+    std::optional<realtime::TaiClock::time_point> const last_real_ingest,
+    realtime::TaiClock::time_point const now,
+    realtime::Nanoseconds const window = UDPTUN_STREAMING_WINDOW) noexcept -> bool
+{
+    if (!last_real_ingest.has_value()) {
+        return false;
+    }
+    auto const since = realtime::checked_subtract(now.time_since_epoch(), last_real_ingest->time_since_epoch());
+    return since.has_value() && (*since < window);
+}
+
 /// Sweep pacing: how many frames to emit this tick so the cumulative emitted
 /// count tracks elapsed TAI at @p sample_rate exactly — the ingest
 /// avtp_timestamp stays locked to TAI with zero drift and the far egress
@@ -59,8 +80,9 @@ inline auto udptun_am824_mbla_to_int32(std::span<uint8_t const> mbla, std::span<
 [[nodiscard]] constexpr auto udptun_sweep_frames_due(
     int64_t const elapsed_ns, uint64_t const frames_emitted, uint32_t const sample_rate, size_t const cap) noexcept -> size_t
 {
+    // Taken wide: in 64 bits the product overflows after about 27 hours at 96 kHz.
     auto const target =
-        (elapsed_ns > 0) ? static_cast<uint64_t>((elapsed_ns * static_cast<int64_t>(sample_rate)) / 1'000'000'000LL) : uint64_t{0};
+        (elapsed_ns > 0) ? static_cast<uint64_t>((static_cast<__int128>(elapsed_ns) * sample_rate) / 1'000'000'000) : uint64_t{0};
     if (target <= frames_emitted) {
         return 0;
     }

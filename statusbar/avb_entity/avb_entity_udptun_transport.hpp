@@ -21,6 +21,7 @@
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/net/net_address.hpp"
 #include "statusbar/net/net_socket.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sg14/inplace_function.h"
 
 #include <atomic>
@@ -36,18 +37,28 @@ namespace statusbar::avb_entity {
 
 class UdptunEgressPath;  // service() consults its self-heal; full type in the .cpp
 
-/// CLOCK_REALTIME as nanoseconds since epoch plus @p offset_ns -- i.e. a point on the
-/// TAI tunnel timeline (offset is TAI-UTC, default 37e9). Returns @p fallback if the
-/// clock read fails (does not happen on Linux in practice). Centralizes the ns
-/// arithmetic + the easy-to-forget offset that was repeated ~7 times across the entity
-/// data plane.
-[[nodiscard]] inline auto realtime_tai_ns(int64_t offset_ns, int64_t fallback = 0) noexcept -> int64_t
+/// The point on the tunnel's TAI timeline of the system clock reading @p utc: the reading
+/// moved by @p offset, the configured TAI - UTC. A sum that does not fit leaves the reading
+/// where it is.
+[[nodiscard]] constexpr auto tunnel_tai(realtime::UtcClock::time_point const utc, realtime::Nanoseconds const offset) noexcept
+    -> realtime::TaiClock::time_point
 {
-    timespec ts{};
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
-        return fallback;
-    }
-    return (static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL) + ts.tv_nsec + offset_ns;
+    auto const moved = realtime::checked_add(utc.time_since_epoch(), offset);
+    return realtime::TaiClock::from_ns(moved.value_or(utc.time_since_epoch()).count());
+}
+
+/// Asking form, for the owner of a loop or a start-up step: the system clock now, on the
+/// tunnel's TAI timeline (tunnel_tai()). It reads the clock through core.
+[[nodiscard]] inline auto read_tunnel_tai(realtime::Nanoseconds const offset) noexcept -> realtime::TaiClock::time_point
+{
+    return tunnel_tai(realtime::read_utc(), offset);
+}
+
+/// read_tunnel_tai() as a count of nanoseconds, with the offset as one. @p fallback was
+/// what a failed clock read gave and is not used: core's reader does not fail.
+[[nodiscard]] inline auto realtime_tai_ns(int64_t offset_ns, int64_t /*fallback*/ = 0) noexcept -> int64_t
+{
+    return realtime::TaiClock::to_ns(read_tunnel_tai(realtime::Nanoseconds{offset_ns}));
 }
 
 class UdptunTransport
@@ -112,6 +123,8 @@ class UdptunTransport
         return punch_service_should_run(punch_run_.load(), direct_shared_mode_);
     }
     void service(int64_t now_tai_ns);
+    /// service() told the system clock on the tunnel's TAI timeline as a time (read_tunnel_tai()).
+    void service(realtime::TaiClock::time_point const now) { service(realtime::TaiClock::to_ns(now)); }
 
     // --- Data-plane access (borrowed by the ingest/egress paths) --------------
     /// True when the TX socket exists (direct, shared, or installed by a punch).

@@ -12,6 +12,8 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <vector>
 
 using statusbar::avb_entity::udptun_am824_mbla_to_int32;
@@ -82,6 +84,23 @@ TEST(udptun_ingest, source_streaming_within_window)
     EXPECT_FALSE(udptun_source_streaming(now - 50'000'000, 0));     // no clock -> not streaming
 }
 
+// The same rule told times: nothing taken in is no streaming, and so is a pair of
+// times whose difference does not fit.
+TEST(udptun_ingest, source_streaming_told_times)
+{
+    using statusbar::avb_entity::udptun_source_streaming;
+    using Tai = statusbar::realtime::TaiClock;
+    auto const now = Tai::from_ns(1'780'000'000'000'000'000LL);
+    std::optional<Tai::time_point> const never{};
+    std::optional<Tai::time_point> const just_inside{now - statusbar::realtime::Nanoseconds{99'999'999}};
+    std::optional<Tai::time_point> const at_the_end{now - statusbar::realtime::Nanoseconds{100'000'000}};
+    std::optional<Tai::time_point> const out_of_reach{Tai::from_ns(std::numeric_limits<int64_t>::min())};
+    EXPECT_FALSE(udptun_source_streaming(never, now));
+    EXPECT_TRUE(udptun_source_streaming(just_inside, now));
+    EXPECT_FALSE(udptun_source_streaming(at_the_end, now));
+    EXPECT_FALSE(udptun_source_streaming(out_of_reach, now));
+}
+
 //
 // udptun_sweep_frames_due — TAI-locked sweep pacing (moved out of the entity's
 // process_audio in refactor phase C): cumulative frames track elapsed TAI at
@@ -105,5 +124,16 @@ TEST(udptun_ingest, sweep_pacing_tracks_elapsed_tai)
 }
 
 // Test runner
+
+// A sweep that has run for days is paced as one that has just begun: the frames due are
+// those of the last packet interval, where a 64-bit product had overflowed after 27 hours.
+TEST(udptun_ingest, sweep_frames_due_after_days)
+{
+    using statusbar::avb_entity::udptun_sweep_frames_due;
+    constexpr int64_t THREE_DAYS_NS = 3LL * 86'400 * 1'000'000'000;
+    constexpr uint64_t THREE_DAYS_FRAMES = 3ULL * 86'400 * 96'000;
+    EXPECT_EQ(udptun_sweep_frames_due(THREE_DAYS_NS, THREE_DAYS_FRAMES, 96'000, 48), size_t{0});
+    EXPECT_EQ(udptun_sweep_frames_due(THREE_DAYS_NS + 125'000, THREE_DAYS_FRAMES, 96'000, 48), size_t{12});
+}
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_udptun_ingest_test)

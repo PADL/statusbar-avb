@@ -16,7 +16,7 @@
 namespace statusbar::avb_entity {
 
 void UdptunIngestPath::build_state()
-{
+{  // NOLINT(statusbar-block-statements) every part of the ingest's state, set in order; pre-dates the gate
     // Our tunnel stream identity = the entity's EUI-64 with the redundancy flag bit
     // forced CLEAR, so the redundant copy (primary | UDPTUN_REDUN_BIT) is ALWAYS a
     // distinct stream_id even when the entity_id happens to have that bit set, and so
@@ -69,7 +69,7 @@ void UdptunIngestPath::build_state()
         config_.sweep_amplitude);
     seq_ = 0;
     anchored_ = false;
-    sweep_tai_anchor_ns_ = 0;
+    sweep_anchor_.reset();
     sweep_frames_emitted_ = 0;
     enable_ = true;
 
@@ -108,18 +108,17 @@ void UdptunIngestPath::build_state()
     }
 }
 
-auto UdptunIngestPath::ingest_gps_tai(int64_t const master_ns, bool const rt_caller) -> IngestTai
+auto UdptunIngestPath::ingest_gps_tai(bool const rt_caller) -> IngestTai
 {
+    // The mapping is asked at the wake last told. Before any wake there is none to ask at.
+    auto const wake = last_gptp_ns_.last();
     if (rt_caller) {
-        bool const have = rate_tracker_.has_tai_sample();
-        return {
-            .have_sample = have, .tai_ns = have ? rate_tracker_.tai_ns(master_ns) : 0, .tai_usable = rate_tracker_.tai_usable()};
+        auto const mapped = wake.has_value() ? rate_tracker_.tai(*wake) : std::nullopt;
+        return {.tai = mapped.has_value() ? std::optional{mapped->time} : std::nullopt, .tai_usable = rate_tracker_.tai_usable()};
     }
     auto const snap = tai_snapshot_.consume();  // reactor thread: sole consumer
-    return {
-        .have_sample = snap.have_sample,
-        .tai_ns = snap.have_sample ? ptpclient::tai_ns(snap, master_ns) : 0,
-        .tai_usable = snap.tai_usable};
+    auto const mapped = wake.has_value() ? ptpclient::tai(snap, *wake) : std::nullopt;
+    return {.tai = mapped.has_value() ? std::optional{mapped->time} : std::nullopt, .tai_usable = snap.tai_usable};
 }
 
 void UdptunIngestPath::send_encoded(
@@ -204,12 +203,11 @@ void UdptunIngestPath::ingest_audio(std::span<uint8_t const> const audio, bool c
     // silence-source gate stand down (the audio itself keeps the pinhole open and
     // is the single producer into the ingest). ONLY real listener audio stamps
     // this -- the silence filler must not, or the gate would read its own silence
-    // as "real audio" and suppress itself. CLOCK_REALTIME = same TAI base the media
-    // thread's checks read.
-    if (real_source) {
-        if (int64_t const rx_tai = realtime_tai_ns(config_.udptun_tai_offset_ns); rx_tai != 0) {
-            telemetry_.last_real_ingest_tai().publish(rx_tai);
-        }
+    // as "real audio" and suppress itself. The stamp is the time the media thread's
+    // latest wake told (tell_tunnel_time()), the same TAI base its checks read: no
+    // clock is read here. Before the first wake there is no time and no stamp.
+    if (auto const seen = tunnel_time_.last(); real_source && seen.has_value()) {
+        telemetry_.note_real_ingest(*seen);
     }
 
     // Single-producer handoff into the (non-thread-safe) reframer. The media RT
@@ -228,27 +226,22 @@ void UdptunIngestPath::ingest_audio(std::span<uint8_t const> const audio, bool c
     // Resolve the GPS-TAI mapping once for this ingest. On the reactor thread this
     // consumes the media-thread-published snapshot (never the live Kalman); on the
     // media thread (rt_caller) it reads the Kalman directly, which is coherent.
-    auto const gps_tai = ingest_gps_tai(last_gptp_ns_.load(std::memory_order_relaxed), rt_caller);
+    auto const gps_tai = ingest_gps_tai(rt_caller);
     // What these packets say about their timestamps: the tu bit is set while
     // the system clock the TAI is made from is outside config_.udptun_max_tai_error_ns.
     timestamp_uncertain_ = !gps_tai.tai_usable;
     if (!anchored_) {
         // Anchor the ingest timeline to GPS-TAI (gPTP master -> GPS-TAI), the same
         // clock that paces the source and that the egress plays on -- so the ingest
-        // avtp_timestamp is drift-free TAI. Fall back to raw CLOCK_REALTIME+offset
-        // until the translator has a sample.
-        int64_t anchor_tai_ns = 0;
-        if (gps_tai.have_sample) {
-            anchor_tai_ns = gps_tai.tai_ns;
-        } else {
-            timespec ts{};
-            if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
-                lock.unlock();
-                return;
-            }
-            anchor_tai_ns = (static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL) + ts.tv_nsec + config_.udptun_tai_offset_ns;
+        // avtp_timestamp is drift-free TAI. Until the translator has a sample, fall
+        // back to the system clock + offset as the latest wake told it; with neither
+        // there is nothing to anchor to, and the next packet asks again.
+        auto const anchor = gps_tai.tai.has_value() ? gps_tai.tai : tunnel_time_.last();
+        if (!anchor.has_value()) {
+            lock.unlock();
+            return;
         }
-        ingest_->start(anchor_tai_ns);
+        ingest_->start(*anchor);
         anchored_ = true;
     }
     // Discipline the free-running ingest TAI to the live GPS-TAI. The ingest counts
@@ -258,8 +251,8 @@ void UdptunIngestPath::ingest_audio(std::span<uint8_t const> const audio, bool c
     // ~500 ms/hour out of the far egress window (the AAF path stays locked because the DSP
     // processor follows our GPS-rate CRF). The slew is gentle, so the emitted timestamps stay
     // smooth. Only when the translator has a global-epoch sample.
-    if (gps_tai.have_sample) {
-        ingest_->discipline(gps_tai.tai_ns);
+    if (gps_tai.tai.has_value()) {
+        ingest_->discipline(*gps_tai.tai);
     }
     (void)ingest_->submit(
         audio.first(static_cast<size_t>(n_frames) * frame_bytes), n_frames, [this](auto const& pkt) { send(pkt.tai_ns, pkt.pcm); });
@@ -329,21 +322,24 @@ void UdptunIngestPath::ingest_sweep(size_t const frames)
     ingest_audio(std::span<uint8_t const>{sweep_buf_}.first(need), /*real_source=*/true, /*rt_caller=*/true);
 }
 
-void UdptunIngestPath::sweep_tick(int64_t const pkt_tai_ns)
+void UdptunIngestPath::sweep_tick(realtime::TaiClock::time_point const packet)
 {
     // Pace the sweep by the GPS-TAI tunnel clock: emit the cumulative frame count
     // implied by elapsed TAI (exactly SAMPLE_RATE frames per TAI second), so the
     // ingest avtp_timestamp stays locked to TAI with zero drift and the far egress
     // (playing on the same GPS-TAI clock) never under/over-runs.
-    if (!enable_ || pkt_tai_ns == 0) {
+    if (!enable_) {
         return;
     }
-    if (sweep_tai_anchor_ns_ == 0) {
-        sweep_tai_anchor_ns_ = pkt_tai_ns;
+    if (!sweep_anchor_.has_value()) {
+        sweep_anchor_ = packet;
     }
-    // Bound catch-up bursts to a few packets' worth per tick.
+    // Bound catch-up bursts to a few packets' worth per tick. A slot too far from
+    // the anchor for the time between them to fit has no frames due.
     size_t const cap = static_cast<size_t>(ClassA96k::SAMPLES_PER_PACKET) * 4;
-    size_t const n = udptun_sweep_frames_due(pkt_tai_ns - sweep_tai_anchor_ns_, sweep_frames_emitted_, ClassA96k::SAMPLE_RATE, cap);
+    auto const elapsed = realtime::checked_subtract(packet.time_since_epoch(), sweep_anchor_->time_since_epoch());
+    size_t const n = udptun_sweep_frames_due(
+        elapsed.value_or(realtime::Nanoseconds{0}).count(), sweep_frames_emitted_, ClassA96k::SAMPLE_RATE, cap);
     if (n > 0) {
         ingest_sweep(n);
         sweep_frames_emitted_ += n;

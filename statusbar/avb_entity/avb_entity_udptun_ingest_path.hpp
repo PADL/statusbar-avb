@@ -66,6 +66,17 @@ class UdptunIngestPath
     /// lock of its own (WakeTime says what a load costs). What it gives is a wake that was told, whole.
     [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point> { return last_gptp_ns_.last(); }
 
+    /// The media thread, once in each wake that the tunnel is in use: @p now is the system clock on the
+    /// tunnel's TAI timeline (read_tunnel_tai()). Audio taken in from here on is stamped as seen at
+    /// @p now, and anchored there while the TAI mapping has no pair, until the next wake tells another.
+    void tell_tunnel_time(realtime::TaiClock::time_point const now) noexcept { tunnel_time_.tell(now); }
+    /// The time last told (tell_tunnel_time()); nothing before the first. Safe from any thread at any
+    /// time, as last_gptp_wake() is.
+    [[nodiscard]] auto last_tunnel_time() const noexcept -> std::optional<realtime::TaiClock::time_point>
+    {
+        return tunnel_time_.last();
+    }
+
     UdptunIngestPath(UdptunIngestPath const&) = delete;
     auto operator=(UdptunIngestPath const&) -> UdptunIngestPath& = delete;
     UdptunIngestPath(UdptunIngestPath&&) = delete;
@@ -79,6 +90,12 @@ class UdptunIngestPath
     /// (the punch-worker path builds state long before a socket exists).
     void build_state();
     [[nodiscard]] auto enabled() const noexcept -> bool { return enable_; }
+    /// The TAI time of the next frame to be taken in; nothing before any was. For tests and
+    /// diagnostics on the thread that takes audio in: the time moves with the audio.
+    [[nodiscard]] auto running() const noexcept -> std::optional<realtime::TaiClock::time_point>
+    {
+        return (ingest_.has_value() && anchored_) ? ingest_->running() : std::nullopt;
+    }
 
     /// Fresh tunnel socket: drop the TAI anchor + sweep pacing state so both
     /// re-anchor on the new stream. Called by the transport's install hook,
@@ -86,7 +103,7 @@ class UdptunIngestPath
     void reanchor() noexcept
     {
         anchored_ = false;
-        sweep_tai_anchor_ns_ = 0;
+        sweep_anchor_.reset();
         sweep_frames_emitted_ = 0;
     }
 
@@ -100,11 +117,18 @@ class UdptunIngestPath
     /// transmits silence as if its listener source were sending zeros.
     void ingest_silence(size_t frames);
 
-    /// Media-thread test-sweep source for one packet slot at TAI @p pkt_tai_ns:
+    /// Media-thread test-sweep source for one packet slot at the TAI time @p packet:
     /// emits however many sweep frames elapsed TAI implies (bounded catch-up),
     /// so the ingest timestamps stay locked to TAI with zero drift (refactor
     /// phase C: this pacing moved here from AvbEntityAudioIO::process_audio).
-    void sweep_tick(int64_t pkt_tai_ns);
+    void sweep_tick(realtime::TaiClock::time_point packet);
+    /// sweep_tick() with the slot's time as a count of TAI nanoseconds; zero is no time and does nothing.
+    void sweep_tick(int64_t const pkt_tai_ns)
+    {
+        if (pkt_tai_ns != 0) {
+            sweep_tick(realtime::TaiClock::from_ns(pkt_tai_ns));
+        }
+    }
 
     /// Diagnostic: current size of the AM824->int32 transcode scratch (grows on
     /// the first oversized packet; a growth proves the AM824 path ran).
@@ -114,15 +138,15 @@ class UdptunIngestPath
     /// GPS-TAI mapping for the ingest anchor/discipline, resolved without racing
     /// the single-threaded Kalman. On the media thread (rt_caller) the Kalman is
     /// coherent (same thread as its writer) so read it directly; on the reactor
-    /// thread consume the latest published snapshot. Returns {have_sample, tai_ns}
-    /// and the media thread's verdict on the system clock behind the mapping.
+    /// thread consume the latest published snapshot. Gives TAI at the wake last
+    /// told, nothing while the mapping has no pair or no wake was told, and the
+    /// media thread's verdict on the system clock behind the mapping.
     struct IngestTai
     {
-        bool have_sample;
-        int64_t tai_ns;
+        std::optional<realtime::TaiClock::time_point> tai;
         bool tai_usable;
     };
-    [[nodiscard]] auto ingest_gps_tai(int64_t master_ns, bool rt_caller) -> IngestTai;
+    [[nodiscard]] auto ingest_gps_tai(bool rt_caller) -> IngestTai;
 
     void ingest_audio(std::span<uint8_t const> audio, bool real_source = true, bool rt_caller = false);
     void ingest_am824_as_int32(std::span<uint8_t const> mbla);
@@ -141,6 +165,8 @@ class UdptunIngestPath
     MediaClockRateTracker const& rate_tracker_;
     itc::AtomicTripleBuffer<ptpclient::GpsTaiSnapshot>& tai_snapshot_;
     WakeTime<MediaGptpClock> last_gptp_ns_;
+    /// The system clock on the tunnel's TAI timeline at the media thread's latest wake.
+    WakeTime<realtime::TaiClock> tunnel_time_{WakeTime<realtime::TaiClock>::never_stored()};
     UdptunTransport& transport_;
     UdptunTelemetry telemetry_;
     std::optional<logging::Logger> ctl_log_{};
@@ -177,7 +203,7 @@ class UdptunIngestPath
     // --- Sweep test source ----------------------------------------------------
     LogSweepGenerator sweep_gen_{};
     std::vector<uint8_t> sweep_buf_{};
-    int64_t sweep_tai_anchor_ns_{0};
+    std::optional<realtime::TaiClock::time_point> sweep_anchor_{};  ///< the first slot's time; none until one
     uint64_t sweep_frames_emitted_{0};
 
     /// AM824 MBLA -> int32 transcode scratch.

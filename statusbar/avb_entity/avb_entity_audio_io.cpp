@@ -283,36 +283,54 @@ void AvbEntityAudioIO::process_audio(TimePoint time, realtime::MonotonicRawClock
 
 auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns) -> TunnelWake
 {
+    if (!udptun_->wants_tunnel_time()) {
+        return TunnelWake{.playout = std::nullopt, .emit_silence = false};
+    }
+    // The system clock on the tunnel's TAI timeline (CLOCK_REALTIME + offset), read here once for
+    // the wake: the tunnel's watchdog, its silence gate and the audio the reactor takes in until
+    // the next wake all run on it.
+    auto const now = read_system_tai();
+    udptun_->tell_tunnel_time(now);
+
     // Inter-site rendezvous punch-retry (media-thread half): install a freshly
     // hole-punched socket staged by the worker and watchdog the RX. Runs before
     // the drain so a just-installed socket is drained this same wake.
     if (udptun_->punch_service_active()) {
-        udptun_->punch_service(realtime_tai_ns(config_.udptun_tai_offset_ns));
+        udptun_->punch_service(now);
     }
-
-    // Inter-site egress: drain the UDP socket and snapshot the TAI playout clock
-    // once per wake (CLOCK_REALTIME + offset). Done on this (media-timer) thread so
-    // AudioEgress stays single-threaded.
-    int64_t udptun_now_tai_ns = 0;
+    // Inter-site egress: drained on this (media-timer) thread so AudioEgress
+    // stays single-threaded.
     if (udptun_->egress_active()) {
-        udptun_->egress_drain_rx();
-        // Tunnel playout clock = GPS-TAI derived from the gPTP master via the TAI
-        // translator (NOT raw CLOCK_REALTIME): the gPTP PHC gives a smooth,
-        // jitter-free rate and the Kalman offset pins it to absolute GPS-TAI, so
-        // this matches the rate the far ingest stamps with -> zero buffer drift.
-        // Falls back to raw CLOCK_REALTIME+offset until the translator has a sample.
-        if (rate_tracker_.has_tai_sample()) {
-            udptun_now_tai_ns = rate_tracker_.tai_ns(static_cast<int64_t>(base_now_ns));
-        } else if (int64_t const t = realtime_tai_ns(config_.udptun_tai_offset_ns); t != 0) {
-            udptun_now_tai_ns = t;
-        }
+        udptun_->egress_drain_rx([this]() noexcept { return read_system_tai(); });
     }
 
     // Inter-site ingest silence-source gate (decided once per wake): keeps the
     // tunnel TX alive only while no real AVTP audio flows -- the moment real
     // audio arrives on the reactor thread, this media thread must stand down.
     // See EntityUdptunBridge::should_emit_silence for the full contract.
-    return TunnelWake{.now_tai_ns = udptun_now_tai_ns, .emit_silence = udptun_->should_emit_silence(udptun_now_tai_ns)};
+    return TunnelWake{
+        .playout = tunnel_playout(MediaGptpClock::from_ns(static_cast<int64_t>(base_now_ns)), now),
+        .emit_silence = udptun_->should_emit_silence(now)};
+}
+
+auto AvbEntityAudioIO::read_system_tai() const noexcept -> realtime::TaiClock::time_point
+{
+    return read_tunnel_tai(realtime::Nanoseconds{config_.udptun_tai_offset_ns});
+}
+
+auto AvbEntityAudioIO::tunnel_playout(MediaGptpClock::time_point const wake, realtime::TaiClock::time_point const system_now) const
+    -> std::optional<realtime::TaiClock::time_point>
+{
+    if (!udptun_->egress_active()) {
+        return std::nullopt;
+    }
+    // Tunnel playout clock = GPS-TAI derived from the gPTP master via the TAI
+    // translator (NOT raw CLOCK_REALTIME): the gPTP PHC gives a smooth,
+    // jitter-free rate and the Kalman offset pins it to absolute GPS-TAI, so
+    // this matches the rate the far ingest stamps with -> zero buffer drift.
+    // Falls back to raw CLOCK_REALTIME+offset until the translator has a sample.
+    auto const mapped = rate_tracker_.tai(wake);
+    return mapped.has_value() ? mapped->time : system_now;
 }
 
 void AvbEntityAudioIO::process_packet(
@@ -354,12 +372,12 @@ void AvbEntityAudioIO::tunnel_packet(TunnelWake const& tunnel, size_t const p, s
     // this presentation time (the talkers below then emit the received stream
     // instead of the test tone). Source: the TAI-paced test sweep or the
     // silence filler -- the pacing/gating lives in the bridge (phase C).
-    int64_t const udptun_pkt_tai =
-        (tunnel.now_tai_ns != 0) ? tunnel.now_tai_ns + (static_cast<int64_t>(p) * static_cast<int64_t>(PACKET_INTERVAL_NS)) : 0;
-    if (udptun_->egress_active() && udptun_pkt_tai != 0) {
-        udptun_->egress_fill(udptun_pkt_tai, samples);
+    auto packet = tunnel.playout;
+    if (packet.has_value()) {
+        *packet += realtime::Nanoseconds{static_cast<int64_t>(p) * static_cast<int64_t>(PACKET_INTERVAL_NS)};
+        udptun_->egress_fill(*packet, samples);
     }
-    udptun_->source_tick(udptun_pkt_tai, samples, tunnel.emit_silence);
+    udptun_->source_tick(packet, samples, tunnel.emit_silence);
 }
 
 void AvbEntityAudioIO::emit_packet(

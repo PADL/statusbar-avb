@@ -18,6 +18,8 @@
 #include "statusbar/avb_entity/avb_entity_udptun_telemetry.hpp"
 #include "statusbar/colbin/colbin_writer.hpp"
 #include "statusbar/logging/logging.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/realtime/realtime_clock_quality_tracker.hpp"
 #include "statusbar/udptun/udptun_aaf_v1_codec.hpp"
 #include "statusbar/udptun/udptun_audio_egress.hpp"
 
@@ -64,11 +66,32 @@ class UdptunEgressPath
     [[nodiscard]] auto active() const noexcept -> bool { return active_; }
 
     /// Drain the tunnel RX socket: decode each datagram and submit its PCM into
-    /// the WCL playout buffer; tally liveness + timing telemetry.
+    /// the WCL playout buffer; tally liveness + timing telemetry. @p read_now
+    /// gives the system clock on the tunnel's TAI timeline (read_tunnel_tai()).
+    /// It is asked once for each datagram, and only while the timing recorder
+    /// is open, so a recording keeps each datagram's own time of arrival.
+    template <realtime::ReadsClock<realtime::TaiClock> ReadNow>
+    void drain_rx(ReadNow read_now)
+    {
+        size_t const frame_bytes = static_cast<size_t>(channels_) * 4;
+        if (!drain_ready(frame_bytes)) {
+            return;
+        }
+        for (int guard = 0; guard < 512; ++guard) {  // bound the drain per tick
+            auto const len = receive_one();
+            if (!len.has_value()) {
+                break;
+            }
+            take_datagram(*len, frame_bytes, egress_colbin_ ? std::optional{read_now()} : std::nullopt);
+        }
+    }
+    /// Asking form of drain_rx(): it reads the system clock itself, through core.
     void drain_rx();
-    /// Play out @p samples frames due at TAI @p now_tai_ns into the entity's
+    /// Play out @p samples frames due at the TAI time @p playout into the entity's
     /// float audio buffer (missing frames become silence).
-    void fill(int64_t now_tai_ns, size_t samples);
+    void fill(realtime::TaiClock::time_point playout, size_t samples);
+    /// fill() with the time as a count of TAI nanoseconds.
+    void fill(int64_t const now_tai_ns, size_t const samples) { fill(realtime::TaiClock::from_ns(now_tai_ns), samples); }
 
     /// Fresh tunnel socket (transport install hook): drop any stale playout
     /// timeline so a re-punch never leaves the egress stuck emitting silence
@@ -97,15 +120,27 @@ class UdptunEgressPath
     void commit_colbin();
 
   private:
+    /// There is a socket to drain and state to drain it into.
+    [[nodiscard]] auto drain_ready(size_t frame_bytes) const noexcept -> bool;
+    /// Take one datagram off the socket into the scratch buffer, without waiting.
+    /// @return Its length; nothing when none waits
+    [[nodiscard]] auto receive_one() -> std::optional<size_t>;
     /// One received datagram: counted, decoded, queued for playout, and
-    /// written to the timing recorder when one is open.
-    void take_datagram(size_t len, size_t frame_bytes);
+    /// written to the timing recorder when one is open and @p received says
+    /// when the datagram came.
+    void take_datagram(size_t len, size_t frame_bytes, std::optional<realtime::TaiClock::time_point> received);
     /// @return The whole frames the datagram carried
     auto queue_for_playout(udptun::AafV1OverAnnexJCodec::DecodedPacket const& dec, size_t frame_bytes) -> uint16_t;
     void count_received(udptun::AafV1OverAnnexJCodec::DecodedPacket const& dec);
-    void record_timing(udptun::AafV1OverAnnexJCodec::DecodedPacket const& dec, uint16_t nf);
-    [[nodiscard]] auto timing_record(udptun::AafV1OverAnnexJCodec::DecodedPacket const& dec, int64_t rx_tai, uint16_t nf) const
-        -> udptun::UdpTunCsvRecord;
+    void record_timing(
+        udptun::AafV1OverAnnexJCodec::DecodedPacket const& dec,
+        uint16_t nf,
+        std::optional<realtime::TaiClock::time_point> received);
+    /// The recording's row for one packet. The packet's time is off the wire: one so far from
+    /// @p received that the time between them does not fit is no timing sample, and has no row.
+    [[nodiscard]] auto timing_record(
+        udptun::AafV1OverAnnexJCodec::DecodedPacket const& dec, realtime::TaiClock::time_point received, uint16_t nf) const
+        -> std::optional<udptun::UdpTunCsvRecord>;
     [[nodiscard]] auto role_of(uint64_t stream_id) const noexcept -> udptun::PacketRole;
 
     AvbEntityAudioIOConfig const& config_;

@@ -48,23 +48,50 @@ void EntityUdptunBridge::stop()
     egress_.commit_colbin();
 }
 
-auto EntityUdptunBridge::should_emit_silence(int64_t const now_tai_ns) const -> bool
+void EntityUdptunBridge::tell_tunnel_time(realtime::TaiClock::time_point const now) noexcept
+{
+    auto const before = ingest_.last_tunnel_time();
+    ingest_.tell_tunnel_time(now);
+    // The wake before is as old as a source that stopped streaming: the thread was held up.
+    bool const held_up = before.has_value() && !udptun_source_streaming(before, now);
+    if (held_up && udptun_source_streaming(telemetry_.last_real_ingest(), *before)) {
+        held_up_until_ = now;
+    }
+}
+
+auto EntityUdptunBridge::just_held_up(realtime::TaiClock::time_point const now) const noexcept -> bool
+{
+    // A clock set back puts now before the hold-up's end: that is not just after it.
+    return held_up_until_.has_value() && (now >= *held_up_until_) && udptun_source_streaming(held_up_until_, now);
+}
+
+auto EntityUdptunBridge::should_emit_silence(realtime::TaiClock::time_point const now) const -> bool
 {
     if (!ingest_.enabled() || !config_.udptun_silence_source) {
         return false;
     }
-    int64_t const now_tai = (now_tai_ns != 0) ? now_tai_ns : realtime_tai_ns(config_.udptun_tai_offset_ns);
-    return !udptun_source_streaming(telemetry_.last_real_ingest_tai().load(), now_tai);
+    return !udptun_source_streaming(telemetry_.last_real_ingest(), now) && !just_held_up(now);
 }
 
-void EntityUdptunBridge::source_tick(int64_t const pkt_tai_ns, size_t const samples, bool const emit_silence)
+auto EntityUdptunBridge::should_emit_silence(int64_t const now_tai_ns) const -> bool
+{
+    if (!ingest_.enabled() || !config_.udptun_silence_source) {
+        return false;  // decided without a clock
+    }
+    return should_emit_silence(
+        (now_tai_ns != 0) ? realtime::TaiClock::from_ns(now_tai_ns)
+                          : read_tunnel_tai(realtime::Nanoseconds{config_.udptun_tai_offset_ns}));
+}
+
+void EntityUdptunBridge::source_tick(
+    std::optional<realtime::TaiClock::time_point> const packet, size_t const samples, bool const emit_silence)
 {
     // Test-signal mode: the logarithmic sweep IS the tunnel source (silence
     // stands down; the sweep also stamps last_real_ingest so the keepalive
-    // stands down too). Without a tunnel clock this wake (pkt_tai_ns == 0) the
-    // sweep cannot pace, so fall through to the silence filler like before.
-    if (config_.sweep_enable && pkt_tai_ns != 0) {
-        ingest_.sweep_tick(pkt_tai_ns);
+    // stands down too). Without a playout time this wake the sweep cannot
+    // pace, so fall through to the silence filler like before.
+    if (config_.sweep_enable && packet.has_value()) {
+        ingest_.sweep_tick(*packet);
         return;
     }
     if (emit_silence) {
