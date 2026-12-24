@@ -635,15 +635,15 @@ template <typename Entity>
 {
     return ptpclient::make_ptp_timer(
         *ctx.bridge,
-        static_cast<int64_t>(entity.config().stream_tx_period_us) * 1'000,
+        {.period = statusbar::realtime::Nanoseconds{static_cast<int64_t>(entity.config().stream_tx_period_us) * 1'000},
+         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
+         .realtime_priority = ctx.enable_realtime,
+         .cpu = entity.config().stream_tx_cpu_affinity},
         [&entity](StatusValue<ptpclient::TimerWakeInfo> const& wake) {
             if (wake) {
                 entity.kick_stream_tx(wake->actual_raw);
             }
-        },
-        ctx.compensation_ns,
-        ctx.enable_realtime,
-        entity.config().stream_tx_cpu_affinity);
+        });
 }
 
 /// @p kicker started when stream_tx.kicker asks for it; one that will not start leaves the kick in the
@@ -766,11 +766,11 @@ class EntityMainLoop
     {
         return ptpclient::make_ptp_timer(
             *ctx.bridge,
-            packet_period_ns,
-            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); },
-            ctx.compensation_ns,
-            ctx.enable_realtime,
-            ctx.cpu_affinity);
+            {.period = statusbar::realtime::Nanoseconds{packet_period_ns},
+             .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
+             .realtime_priority = ctx.enable_realtime,
+             .cpu = ctx.cpu_affinity},
+            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); });
     }
 
     /// Start the media timer; false, with the exit code set, when it will not start.

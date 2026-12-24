@@ -42,6 +42,7 @@ statusbar_add_module(
   ptpclient_pulse_test.cpp
   ptpclient_tai_translator_test.cpp
   ptpclient_test.cpp
+  ptpclient_timer_test.cpp
   FUNCTIONAL_TESTS
   ptpclient_bridge_functional_test.cpp
   ptpclient_management_functional_test.cpp

@@ -513,7 +513,10 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
     int64_t const rx_period_ns = static_cast<int64_t>(entity.config().stream_rx_period_us) * 1'000;
     auto rx_timer = ptpclient::make_ptp_timer(
         *ctx.bridge,
-        rx_period_ns,
+        {.period = statusbar::realtime::Nanoseconds{rx_period_ns},
+         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
+         .realtime_priority = ctx.enable_realtime,
+         .cpu = entity.config().stream_rx_cpu_affinity},
         [&](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) {
             if (!wake_info) {
                 rx_timer_error_count.add(1);
@@ -527,10 +530,7 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
                 entity.kick_stream_tx(wake_info->actual_raw);
                 note_kick(k0, wake_info->error_ns());
             }
-        },
-        ctx.compensation_ns,
-        ctx.enable_realtime,
-        entity.config().stream_rx_cpu_affinity);
+        });
     rx_timer.set_lock_memory(ctx.lock_memory);
 
     // ---- Optional dedicated TX kicker timer (stream_tx.kicker) --------------------
@@ -541,7 +541,10 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
     int64_t const tx_period_ns = static_cast<int64_t>(entity.config().stream_tx_period_us) * 1'000;
     auto tx_kicker = ptpclient::make_ptp_timer(
         *ctx.bridge,
-        tx_period_ns,
+        {.period = statusbar::realtime::Nanoseconds{tx_period_ns},
+         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
+         .realtime_priority = ctx.enable_realtime,
+         .cpu = entity.config().stream_tx_cpu_affinity},
         [&](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) {
             if (!wake_info) {
                 tx_kick_error_count.add(1);
@@ -550,10 +553,7 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
             auto const cb_t0 = std::chrono::steady_clock::now();
             entity.kick_stream_tx(wake_info->actual_raw);
             note_kick(cb_t0, wake_info->error_ns());
-        },
-        ctx.compensation_ns,
-        ctx.enable_realtime,
-        entity.config().stream_tx_cpu_affinity);
+        });
     tx_kicker.set_lock_memory(ctx.lock_memory);
 
     bool const tx_kick = entity.config().stream_tx_kicker && !kick_in_rx;

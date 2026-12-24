@@ -150,7 +150,12 @@ auto run_wake_loop(statusbar::ptpclient::PtpAppContext& ctx, int64_t const spin_
 {
     std::print("\nStarting wake loop (Ctrl-C to stop)...\n\n");
     auto timer = statusbar::ptpclient::make_ptp_timer(
-        *ctx.bridge, ctx.period_ns, on_wake, ctx.compensation_ns, ctx.enable_realtime, ctx.cpu_affinity, ctx.threshold);
+        *ctx.bridge,
+        {.period = statusbar::realtime::Nanoseconds{ctx.period_ns},
+         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
+         .realtime_priority = ctx.enable_realtime,
+         .cpu = ctx.cpu_affinity},
+        on_wake);
     if (auto const started = timer.start(); !started) {
         std::print(stderr, "Error: Failed to start timer: {}\n", started.error().message());
         return EXIT_FAILURE;

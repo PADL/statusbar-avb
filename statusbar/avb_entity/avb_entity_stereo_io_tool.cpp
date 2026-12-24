@@ -313,11 +313,11 @@ class MainLoop
     {
         return ptpclient::make_ptp_timer(
             *ctx.bridge,
-            PACKET_PERIOD_NS,
-            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); },
-            ctx.compensation_ns,
-            ctx.enable_realtime,
-            ctx.cpu_affinity);
+            {.period = statusbar::realtime::Nanoseconds{PACKET_PERIOD_NS},
+             .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
+             .realtime_priority = ctx.enable_realtime,
+             .cpu = ctx.cpu_affinity},
+            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); });
     }
 
     // Start PTP timer; false, with the exit code set, when it will not start.
@@ -354,11 +354,11 @@ class MainLoop
         int64_t const RX_PERIOD_NS = static_cast<int64_t>(config.entity.stream_rx_period_us) * 1'000;
         return ptpclient::make_ptp_timer(
             *ctx.bridge,
-            RX_PERIOD_NS,
-            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_rx_wake(wake_info); },
-            ctx.compensation_ns,
-            ctx.enable_realtime,
-            config.entity.stream_rx_cpu_affinity);
+            {.period = statusbar::realtime::Nanoseconds{RX_PERIOD_NS},
+             .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
+             .realtime_priority = ctx.enable_realtime,
+             .cpu = config.entity.stream_rx_cpu_affinity},
+            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_rx_wake(wake_info); });
     }
 
     template <typename RxTimer>

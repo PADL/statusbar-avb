@@ -275,7 +275,10 @@ TEST(ptp_timer, each_wake_carries_the_raw_instant_its_ptp_time_was_made_from)
     std::atomic<bool> told{false};
     auto timer = make_ptp_timer(
         bridge,
-        1'000'000,
+        {.period = statusbar::realtime::Nanoseconds{1'000'000},
+         .compensation = statusbar::realtime::Nanoseconds{0},
+         .realtime_priority = /*enable_realtime=*/false,
+         .cpu = /*cpu_affinity=*/-1},
         [&](statusbar::StatusValue<TimerWakeInfo> const& info) {
             if (!info || wakes.fetch_add(1) != 0) {
                 return;
@@ -286,10 +289,7 @@ TEST(ptp_timer, each_wake_carries_the_raw_instant_its_ptp_time_was_made_from)
             error_skew_ns.store(((info->actual_time - info->scheduled_time) - info->error).count());
             told.store(true);
             told.notify_all();
-        },
-        0,
-        /*enable_realtime=*/false,
-        /*cpu_affinity=*/-1);
+        });
     EXPECT_TRUE(timer.start().has_value());
     told.wait(false);
     timer.stop();
@@ -436,7 +436,10 @@ TEST(ptp_timer, a_timer_told_to_lock_memory_locks_what_its_own_thread_brought)
     std::atomic<bool> told{false};
     auto timer = make_ptp_timer(
         bridge,
-        1'000'000,
+        {.period = statusbar::realtime::Nanoseconds{1'000'000},
+         .compensation = statusbar::realtime::Nanoseconds{0},
+         .realtime_priority = /*enable_realtime=*/false,
+         .cpu = /*cpu_affinity=*/-1},
         [&](statusbar::StatusValue<TimerWakeInfo> const& info) {
             if (!info || told.load()) {
                 return;
@@ -447,10 +450,7 @@ TEST(ptp_timer, a_timer_told_to_lock_memory_locks_what_its_own_thread_brought)
             allocation_locked.store(mapping_is_locked(allocation.get()) ? 1 : 0);
             told.store(true);
             told.notify_all();
-        },
-        0,
-        /*enable_realtime=*/false,
-        /*cpu_affinity=*/-1);
+        });
     EXPECT_FALSE(timer.locks_memory());
     timer.set_lock_memory(true);
     EXPECT_TRUE(timer.locks_memory());
@@ -485,7 +485,10 @@ TEST(ptp_timer, a_timer_s_wakes_leave_no_more_headroom_than_half_its_period)
     std::atomic<bool> done{false};
     auto timer = make_ptp_timer(
         bridge,
-        PERIOD_NS,
+        {.period = statusbar::realtime::Nanoseconds{PERIOD_NS},
+         .compensation = statusbar::realtime::Nanoseconds{0},
+         .realtime_priority = /*enable_realtime=*/false,
+         .cpu = /*cpu_affinity=*/-1},
         [&](statusbar::StatusValue<TimerWakeInfo> const& info) {
             if (!info || done.load()) {
                 return;
@@ -497,10 +500,7 @@ TEST(ptp_timer, a_timer_s_wakes_leave_no_more_headroom_than_half_its_period)
                 done.store(true);
                 done.notify_all();
             }
-        },
-        0,
-        /*enable_realtime=*/false,
-        /*cpu_affinity=*/-1);
+        });
     EXPECT_TRUE(timer.start().has_value());
     done.wait(false);
     timer.stop();

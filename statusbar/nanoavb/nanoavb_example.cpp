@@ -762,11 +762,11 @@ MainLoopResult run_main_loop(
     // Create PTP timer for realtime audio packet handling
     auto timer = statusbar::ptpclient::make_ptp_timer(
         *ctx.bridge,
-        ctx.period_ns,
-        PtpWakeHandler{ptp_wake_count, supervised, handlers, handlers.gptp_handler().has_grandmaster()},
-        ctx.compensation_ns,
-        ctx.enable_realtime,
-        ctx.cpu_affinity);
+        {.period = statusbar::realtime::Nanoseconds{ctx.period_ns},
+         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
+         .realtime_priority = ctx.enable_realtime,
+         .cpu = ctx.cpu_affinity},
+        PtpWakeHandler{ptp_wake_count, supervised, handlers, handlers.gptp_handler().has_grandmaster()});
     if (auto const started = timer.start(); !started) {
         std::print(stderr, "Error: Failed to start timer: {}\n", started.error().message());
         result.exit_code = EXIT_FAILURE;

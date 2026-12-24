@@ -7,6 +7,7 @@
 /// Provides PtpTimer class for periodic wake-ups synchronized to PTP time
 
 #include "statusbar/itc/itc_telemetry_counter.hpp"
+#include "statusbar/params/params_required.hpp"
 #include "statusbar/ptpclient/ptpclient_base.hpp"
 #include "statusbar/ptpclient/ptpclient_bridge.hpp"
 #include "statusbar/realtime/realtime.hpp"
@@ -34,6 +35,20 @@ using statusbar::failure;
 using statusbar::Status;
 using statusbar::StatusValue;
 using statusbar::success;
+
+/// What a PtpTimer is made with, each value by its name.
+struct PtpTimerParams
+{
+    /// The time from one wake to the next. Above zero, or start() refuses.
+    params::Required<realtime::Nanoseconds> period;
+    /// Added to each wake time. Below zero wakes earlier.
+    realtime::Nanoseconds compensation{0};
+    /// Run the timer thread at realtime priority (SCHED_FIFO).
+    bool realtime_priority{true};
+    /// The CPU the timer thread is pinned to. None unless told; a number below zero is none too,
+    /// as configurations write it.
+    std::optional<int> cpu{};
+};
 
 //
 // PtpTimerBase - Non-template base class for cross-thread state + telemetry
@@ -177,6 +192,19 @@ class PtpTimer : public PtpTimerBase
         , callback_{std::move(callback)}
     {}
 
+    /// A timer on @p bridge (which must stay valid while the timer runs) made with @p params, that
+    /// calls @p callback on each wake with StatusValue<TimerWakeInfo>.
+    PtpTimer(PtpTimeBridge& bridge, PtpTimerParams const& params, Callback callback) noexcept(
+        std::is_nothrow_move_constructible_v<Callback>)
+        : bridge_{bridge}
+        , period_ns_{params.period.value.count()}
+        , compensation_ns_{params.compensation.count()}
+        , enable_realtime_{params.realtime_priority}
+        , cpu_affinity_{params.cpu.value_or(-1)}
+        , threshold_{0}
+        , callback_{std::move(callback)}
+    {}
+
     ~PtpTimer() noexcept { stop(); }
 
     // No copy/move (has thread and references)
@@ -262,6 +290,18 @@ class PtpTimer : public PtpTimerBase
     /// Get configured compensation in nanoseconds
     [[nodiscard]] auto compensation_ns() const noexcept -> int64_t { return compensation_ns_; }
 
+    /// The time from one wake to the next.
+    [[nodiscard]] auto period() const noexcept -> realtime::Nanoseconds { return realtime::Nanoseconds{period_ns_}; }
+
+    /// What is added to each wake time; below zero wakes earlier.
+    [[nodiscard]] auto compensation() const noexcept -> realtime::Nanoseconds { return realtime::Nanoseconds{compensation_ns_}; }
+
+    /// The CPU the timer thread is pinned to, if any.
+    [[nodiscard]] auto cpu() const noexcept -> std::optional<int>
+    {
+        return (cpu_affinity_ >= 0) ? std::optional<int>{cpu_affinity_} : std::nullopt;
+    }
+
     /// Check if realtime priority is enabled
     [[nodiscard]] auto realtime_enabled() const noexcept -> bool { return enable_realtime_; }
 
@@ -302,8 +342,6 @@ class PtpTimer : public PtpTimerBase
         }
         return periods_behind;
     }
-
-    [[nodiscard]] auto period() const noexcept -> realtime::Nanoseconds { return realtime::Nanoseconds{period_ns_}; }
 
     /// The first period boundary after @p now on the PHC's clock.
     [[nodiscard]] auto next_boundary(PtpTimePoint const now) const noexcept -> PtpTimePoint
@@ -473,6 +511,15 @@ template <typename Callback>
 {
     return PtpTimer<std::decay_t<Callback>>{
         bridge, period_ns, std::forward<Callback>(callback), compensation_ns, enable_realtime, cpu_affinity, threshold};
+}
+
+/// A PtpTimer on @p bridge made with @p params, its callback's type deduced:
+/// `make_ptp_timer(bridge, {.period = std::chrono::microseconds{125}, .cpu = 3}, on_wake)`.
+template <typename Callback>
+[[nodiscard]] auto make_ptp_timer(PtpTimeBridge& bridge, PtpTimerParams const& params, Callback&& callback)
+    -> PtpTimer<std::decay_t<Callback>>
+{
+    return PtpTimer<std::decay_t<Callback>>{bridge, params, std::forward<Callback>(callback)};
 }
 
 }  // namespace statusbar::ptpclient

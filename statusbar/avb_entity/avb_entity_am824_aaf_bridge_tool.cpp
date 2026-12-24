@@ -319,11 +319,11 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
     RxTimerStats stats{};
     auto rx_timer = ptpclient::make_ptp_timer(
         *ctx.bridge,
-        static_cast<int64_t>(entity.config().stream_rx_period_us) * 1'000,
-        drain_into(entity, stats),
-        ctx.compensation_ns,
-        ctx.enable_realtime,
-        entity.config().stream_rx_cpu_affinity);
+        {.period = statusbar::realtime::Nanoseconds{static_cast<int64_t>(entity.config().stream_rx_period_us) * 1'000},
+         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
+         .realtime_priority = ctx.enable_realtime,
+         .cpu = entity.config().stream_rx_cpu_affinity},
+        drain_into(entity, stats));
     auto tx_kicker = avb_entity::make_tx_kicker(entity, ctx);
     start_timers(rx_timer, tx_kicker, entity, reactor, ctx);
     avb_entity::EntityRunnerHooks const hooks{
