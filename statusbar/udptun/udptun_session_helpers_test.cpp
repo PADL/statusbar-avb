@@ -201,4 +201,75 @@ TEST(session_helpers, configure_multicast_refused_the_ttl_still_turns_loopback_o
     EXPECT_TRUE(loop != nullptr && loop->int_value == 0);
 }
 
+// The window holds what it was asked for, between one anchor and its most.
+static_assert(udptun::BridgeStabilityWindow{16, 0, 0}.size() == 16);
+static_assert(udptun::BridgeStabilityWindow{0, 0, 0}.size() == 1);
+static_assert(udptun::BridgeStabilityWindow{-5, 0, 0}.size() == 1);
+static_assert(udptun::BridgeStabilityWindow{1000, 0, 0}.size() == udptun::BridgeStabilityWindow::MAX_SAMPLES);
+
+// A steady bridge is stable on the first anchor after the window has filled, and no sooner.
+TEST(bridge_stability, a_steady_bridge_is_stable_one_anchor_after_the_window_fills)
+{
+    udptun::BridgeStabilityWindow window{4, 3'000'000, 100'000};
+    for (int64_t anchor = 1; anchor <= 4; ++anchor) {
+        EXPECT_FALSE(window.add(anchor * 125'000'000, 50'000'000, 7'000'000'000));
+    }
+    // The rate and the offset are far from zero and steady: only their spread counts.
+    EXPECT_TRUE(window.add(5 * 125'000'000, 50'000'000, 7'000'000'000));
+}
+
+// No anchor yet, or the anchor already taken, is not a sample: the window does not fill on it.
+TEST(bridge_stability, the_same_anchor_twice_or_none_is_one_sample)
+{
+    udptun::BridgeStabilityWindow window{2, 3'000'000, 100'000};
+    EXPECT_FALSE(window.add(0, 0, 0));
+    EXPECT_FALSE(window.add(100, 0, 0));
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_FALSE(window.add(100, 0, 0));
+        EXPECT_FALSE(window.add(0, 0, 0));
+    }
+    EXPECT_FALSE(window.add(200, 0, 0));
+    EXPECT_TRUE(window.add(300, 0, 0));
+}
+
+// A rate spread at the limit is stable and one part over it is not; the same for the offset.
+TEST(bridge_stability, the_spreads_are_held_to_their_limits)
+{
+    auto const stable_with = [](int64_t const rate_step, int64_t const offset_step) -> bool {
+        udptun::BridgeStabilityWindow window{3, 3'000'000, 100'000};
+        (void)window.add(1, 0, 0);  // fills the window: the result is false by rule
+        (void)window.add(2, 0, 0);
+        (void)window.add(3, 0, 0);
+        return window.add(4, rate_step, offset_step);
+    };
+    EXPECT_TRUE(stable_with(3'000'000, 100'000));
+    EXPECT_FALSE(stable_with(3'000'001, 100'000));
+    EXPECT_FALSE(stable_with(3'000'000, 100'001));
+    EXPECT_TRUE(stable_with(-3'000'000, -100'000));
+    EXPECT_FALSE(stable_with(-3'000'001, 0));
+    EXPECT_FALSE(stable_with(0, -100'001));
+}
+
+// The window slides: a swing leaves it only when as many steady anchors as it holds have come after.
+TEST(bridge_stability, a_swing_keeps_the_bridge_unstable_until_it_has_left_the_window)
+{
+    udptun::BridgeStabilityWindow window{3, 3'000'000, 100'000};
+    int64_t anchor = 0;
+    for (int i = 0; i < 4; ++i) {
+        (void)window.add(++anchor, 0, 0);  // steady: stable on the fourth
+    }
+    EXPECT_FALSE(window.add(++anchor, 40'000'000, 0));  // a 40 ppm swing
+    EXPECT_FALSE(window.add(++anchor, 0, 0));
+    EXPECT_FALSE(window.add(++anchor, 0, 0));
+    EXPECT_TRUE(window.add(++anchor, 0, 0));  // the swing is the fourth back and is out
+}
+
+// A window of one anchor compares each anchor with itself: stable from the second on.
+TEST(bridge_stability, a_window_of_one_is_stable_from_the_second_anchor)
+{
+    udptun::BridgeStabilityWindow window{0, 0, 0};
+    EXPECT_FALSE(window.add(1, 5'000'000, 900));
+    EXPECT_TRUE(window.add(2, -5'000'000, -900));
+}
+
 TEST_MAIN(statusbar_udptun, udptun_session_helpers_test)

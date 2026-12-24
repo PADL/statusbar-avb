@@ -18,9 +18,12 @@
 
 #include <poll.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 
 #include <sys/socket.h>
@@ -129,5 +132,69 @@ using SessionPollFds = sg14::inplace_vector<pollfd, 2>;
     (void)time_source;
     return wan_timer_lock_memory;
 }
+
+/// The warm-up rule for a gPTP slave's time bridge: it is stable once the window is full of
+/// anchors and the next one finds the window's rates within @p rate_spread_ppt of each other and
+/// its offsets within @p offset_spread_ns. During the servo's pull-in the bridge's rate swings by
+/// tens of ppm from one anchor to the next, and a time made through it then is wrong by far more
+/// than a measurement can stand.
+class BridgeStabilityWindow
+{
+  public:
+    static constexpr size_t MAX_SAMPLES = 128;
+
+    /// @param samples how many anchors the window holds: at least 1, at most MAX_SAMPLES.
+    constexpr BridgeStabilityWindow(int const samples, int64_t const rate_spread_ppt, int64_t const offset_spread_ns) noexcept
+        : size_{static_cast<size_t>(std::clamp(samples, 1, static_cast<int>(MAX_SAMPLES)))}
+        , rate_spread_ppt_{rate_spread_ppt}
+        , offset_spread_ns_{offset_spread_ns}
+    {}
+
+    /// Takes what the bridge says now. An anchor of 0, or the one last taken, is no new sample.
+    /// @return true when this anchor is a new one, the window was already full, and its spreads
+    /// with this anchor in it are inside the limits.
+    [[nodiscard]] constexpr auto add(int64_t const anchor_gptp_ns, int64_t const rate_ppt, int64_t const offset_ns) noexcept -> bool
+    {
+        if ((anchor_gptp_ns == 0) || (anchor_gptp_ns == last_anchor_gptp_ns_)) {
+            return false;
+        }
+        last_anchor_gptp_ns_ = anchor_gptp_ns;
+        rates_ppt_[next_] = rate_ppt;
+        offsets_ns_[next_] = offset_ns;
+        next_ = (next_ + 1) % size_;
+        return was_full() && spreads_inside();
+    }
+
+    [[nodiscard]] constexpr auto size() const noexcept -> size_t { return size_; }
+
+  private:
+    /// Whether the window was full before this sample; counts the sample when it was not.
+    [[nodiscard]] constexpr auto was_full() noexcept -> bool
+    {
+        if (filled_ < size_) {
+            ++filled_;
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] constexpr auto spreads_inside() const noexcept -> bool
+    {
+        auto const rates = std::span{rates_ppt_}.first(size_);
+        auto const offsets = std::span{offsets_ns_}.first(size_);
+        auto const [rate_min, rate_max] = std::minmax_element(rates.begin(), rates.end());
+        auto const [offset_min, offset_max] = std::minmax_element(offsets.begin(), offsets.end());
+        return ((*rate_max - *rate_min) <= rate_spread_ppt_) && ((*offset_max - *offset_min) <= offset_spread_ns_);
+    }
+
+    size_t size_;
+    int64_t rate_spread_ppt_;
+    int64_t offset_spread_ns_;
+    std::array<int64_t, MAX_SAMPLES> rates_ppt_{};
+    std::array<int64_t, MAX_SAMPLES> offsets_ns_{};
+    size_t next_{0};
+    size_t filled_{0};
+    int64_t last_anchor_gptp_ns_{0};
+};
 
 }  // namespace statusbar::udptun

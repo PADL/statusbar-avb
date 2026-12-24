@@ -826,64 +826,55 @@ class Session
     /// @return true on warm-up success, false if `stop` fired first.
     [[nodiscard]] auto warmup_gptp_slave_bridge(statusbar::itc::StopToken& stop) -> bool
     {
-        constexpr size_t max_bridge_stable_samples = 128;
-        size_t const window_size = std::min(static_cast<size_t>(cfg_.bridge_stable_samples), max_bridge_stable_samples);
-        statusbar::sg14::inplace_vector<int64_t, max_bridge_stable_samples> rate_ring;
-        statusbar::sg14::inplace_vector<int64_t, max_bridge_stable_samples> offset_ring;
-        rate_ring.resize(window_size, 0);
-        offset_ring.resize(window_size, 0);
-        size_t ring_idx = 0;
-        size_t ring_filled = 0;
-        int64_t prev_anchor_gptp_ns = 0;
-        int64_t const rate_threshold_ppt = static_cast<int64_t>(cfg_.bridge_stable_rate_ppm * 1'000'000.0);
-        int64_t const offset_threshold_ns = cfg_.bridge_stable_offset_ns;
+        BridgeStabilityWindow window{
+            cfg_.bridge_stable_samples,
+            static_cast<int64_t>(cfg_.bridge_stable_rate_ppm * 1'000'000.0),
+            cfg_.bridge_stable_offset_ns};
         RxContext const rx_ctx = build_rx_context();
-        auto bridge_warmed_up = [&]() -> bool {
-            if (!gptp_session_->synced()) {
-                return false;
-            }
-            int64_t const cur_anchor = gptp_session_->bridge().last_anchor_gptp_ns();
-            if (cur_anchor == 0 || cur_anchor == prev_anchor_gptp_ns) {
-                return false;  // no new anchor since last sample
-            }
-            prev_anchor_gptp_ns = cur_anchor;
-            rate_ring[ring_idx] = gptp_session_->bridge().rate_offset_ppt();
-            offset_ring[ring_idx] = gptp_session_->bridge().offset();
-            ring_idx = (ring_idx + 1) % window_size;
-            if (ring_filled < window_size) {
-                ++ring_filled;
-                return false;  // window not yet full
-            }
-            auto const [rmin, rmax] = std::minmax_element(rate_ring.begin(), rate_ring.end());
-            auto const [omin, omax] = std::minmax_element(offset_ring.begin(), offset_ring.end());
-            int64_t const rate_spread = *rmax - *rmin;
-            int64_t const offset_spread = *omax - *omin;
-            return (rate_spread <= rate_threshold_ppt) && (offset_spread <= offset_threshold_ns);
-        };
-        while (!stop.stop_requested() && !bridge_warmed_up()) {
-            auto fds = build_session_pollfds();
-            int const rv = ::poll(fds.data(), fds.size(), /*timeout_ms*/ 50);
-            if (rv < 0 && errno == EINTR) {
-                continue;
-            }
-            auto const now = std::chrono::steady_clock::now();
-            for (auto const& pfd : fds) {
-                if ((pfd.revents & POLLIN) == 0) {
-                    continue;
-                }
-                if (gptp_dispatch_if_owned(pfd.fd, now)) {
-                    continue;
-                }
-                if (pfd.fd == udp_.get()) {
-                    // Drain RX even pre-sync to avoid kernel buffer
-                    // backup; process_one_rx_datagram discards
-                    // unsynced packets internally.
-                    drain_rx(codec_, rx_ctx, /*synced=*/false);
-                }
-            }
-            gptp_periodic_tick(now);
+        while (!stop.stop_requested() && !bridge_warmed_up(window)) {
+            warmup_poll_once(rx_ctx);
         }
         return !stop.stop_requested();
+    }
+
+    /// Gives @p window the bridge's latest anchor, once the slave is synced.
+    [[nodiscard]] auto bridge_warmed_up(BridgeStabilityWindow& window) -> bool
+    {
+        if (!gptp_session_->synced()) {
+            return false;
+        }
+        auto const& bridge = gptp_session_->bridge();
+        return window.add(bridge.last_anchor_gptp_ns(), bridge.rate_offset_ppt(), bridge.offset());
+    }
+
+    /// One poll of the warm-up, 50 ms at most: gPTP's sockets are served, and the tunnel's is
+    /// drained so the kernel's buffer does not back up. What is drained is discarded, since the
+    /// clocks are not usable yet.
+    void warmup_poll_once(RxContext const& rx_ctx)
+    {
+        auto fds = build_session_pollfds();
+        int const rv = ::poll(fds.data(), fds.size(), /*timeout_ms*/ 50);
+        if ((rv < 0) && (errno == EINTR)) {
+            return;
+        }
+        auto const now = std::chrono::steady_clock::now();
+        for (auto const& pfd : fds) {
+            warmup_serve(pfd, now, rx_ctx);
+        }
+        gptp_periodic_tick(now);
+    }
+
+    void warmup_serve(pollfd const& pfd, std::chrono::steady_clock::time_point const now, RxContext const& rx_ctx)
+    {
+        if ((pfd.revents & POLLIN) == 0) {
+            return;
+        }
+        if (gptp_dispatch_if_owned(pfd.fd, now)) {
+            return;
+        }
+        if (pfd.fd == udp_.get()) {
+            drain_rx(codec_, rx_ctx, /*synced=*/false);
+        }
     }
 
     /// One realtime-timer tick: tripwire wake-gate, drain gPTP + udp, periodic gPTP,
