@@ -1510,7 +1510,9 @@ void MsrpParticipantT<Limits>::handle_listener_rx(
     AttributeEvent wire_event,
     TimePoint now)
 {
-    if (attr_length < ListenerFirstValue::LENGTH) {
+    // IEEE 802.1Q-2022 Clause 35.2.2.7.2 a): an Ignore value is not defined in this MSRPDU and its
+    // AttributeEvent is ignored on receive; a bridge fills the gaps of a Listener vector with them.
+    if (attr_length < ListenerFirstValue::LENGTH || decl == ListenerDeclaration::Ignore) {
         return;
     }
     auto const fv = nth_value<ListenerFirstValue>(first_value_bytes, value_index);
