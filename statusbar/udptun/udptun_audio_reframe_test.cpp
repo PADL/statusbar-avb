@@ -134,4 +134,27 @@ TEST(audio_reframe_default, one_ms_packet_dimensions)
     EXPECT_EQ(rf.packet_bytes(), size_t{3072});  // 96 frames * 32 bytes
 }
 
+// The typed push holds the code: frames pushed with a time make the packets
+// frames pushed with a count make, and each packet gives its time both ways.
+TEST(audio_reframe_typed, a_time_makes_the_packets_a_count_makes)
+{
+    udptun::AudioReframer<256> counted{small_config()};
+    udptun::AudioReframer<256> typed{small_config()};
+    auto const frames = make_frames(/*start*/ 0, /*n*/ 10, counted.frame_bytes());
+    int64_t const first = 1'780'000'000'000'000'000LL;
+
+    std::vector<int64_t> counted_times;
+    std::vector<realtime::TaiClock::time_point> typed_times;
+    auto const counted_n = counted.push(first, frames, 10, [&](auto const& pkt) { counted_times.push_back(pkt.tai_ns); });
+    auto const typed_n =
+        typed.push(realtime::TaiClock::from_ns(first), frames, 10, [&](auto const& pkt) { typed_times.push_back(pkt.tai()); });
+
+    EXPECT_EQ(counted_n, size_t{2});
+    EXPECT_EQ(typed_n, size_t{2});
+    EXPECT_EQ(counted_times[1], first + 4'000);  // the second packet starts four frames on
+    EXPECT_TRUE(typed_times[0] == realtime::TaiClock::from_ns(counted_times[0]));
+    EXPECT_TRUE(typed_times[1] == realtime::TaiClock::from_ns(counted_times[1]));
+    EXPECT_EQ(counted.buffered_frames(), typed.buffered_frames());
+}
+
 TEST_MAIN(statusbar_udptun, udptun_audio_reframe_test)

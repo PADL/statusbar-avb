@@ -30,6 +30,7 @@
 /// per-slot PCM buffer (frames_per_packet · channels · bytes_per_sample must fit).
 
 #include "statusbar/container/container_presentation_slot_map.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 
 #include <array>
 #include <cstddef>
@@ -65,39 +66,36 @@ class AudioEgress
 
     /// Store a received packet (TAI of its first frame + interleaved PCM). The
     /// first accepted packet anchors the TAI→frame epoch. Returns false if the
-    /// packet does not fit MaxPacketBytes or maps before the epoch.
-    auto submit(int64_t const src_tai_ns, std::span<uint8_t const> const pcm, uint16_t const n_frames) -> bool
+    /// packet does not fit MaxPacketBytes or maps before the epoch. @p src comes
+    /// off the wire and may be any value: one too far from the epoch for a
+    /// frame index maps before it or lands in a slot no playout reads.
+    auto submit(realtime::TaiClock::time_point const src, std::span<uint8_t const> const pcm, uint16_t const n_frames) -> bool
     {
         if (!anchored_) {
-            epoch_tai_ns_ = src_tai_ns;
+            epoch_tai_ns_ = realtime::TaiClock::to_ns(src);
             anchored_ = true;
         }
         size_t const need = static_cast<size_t>(n_frames) * frame_bytes_;
         if (need == 0 || need > MaxPacketBytes || pcm.size() < need) {
             return false;
         }
-        int64_t const fpp = static_cast<int64_t>(cfg_.frames_per_packet);
-        int64_t const f = frame_for_tai(src_tai_ns);
-        // The sender emits on frame-per-packet boundaries; round to the nearest
-        // multiple (sign-correct: integer division truncates toward zero, which
-        // would round a negative frame the wrong way).
-        int64_t const frame_start = (f >= 0) ? (((f + (fpp / 2)) / fpp) * fpp) : -((((-f) + (fpp / 2)) / fpp) * fpp);
-        if (frame_start < 0) {
-            return false;
+        int64_t const frame_start = packet_start_of(frame_for(src));
+        if (frame_start >= 0) {
+            store_packet(frame_start, pcm.first(need), n_frames);
         }
-        Packet p{};
-        p.frame_start = frame_start;
-        p.n_frames = n_frames;
-        p.byte_len = static_cast<uint16_t>(need);
-        std::memcpy(p.bytes.data(), pcm.data(), need);
-        slots_.store(frame_start, p);
-        return true;
+        return frame_start >= 0;
     }
 
-    /// Produce `n_frames` of interleaved PCM into `out` for local time `now_tai_ns`.
+    /// submit() with the first frame's time as a count of TAI nanoseconds.
+    auto submit(int64_t const src_tai_ns, std::span<uint8_t const> const pcm, uint16_t const n_frames) -> bool
+    {
+        return submit(realtime::TaiClock::from_ns(src_tai_ns), pcm, n_frames);
+    }
+
+    /// Produce `n_frames` of interleaved PCM into `out` for the local time @p now.
     /// Frames present in the buffer are copied; missing/late frames are zero-filled
     /// (drop-to-0 concealment). Returns the count of frames filled with real audio.
-    auto playout(int64_t const now_tai_ns, std::span<uint8_t> out, uint16_t const n_frames) -> size_t
+    auto playout(realtime::TaiClock::time_point const now, std::span<uint8_t> out, uint16_t const n_frames) -> size_t
     {
         size_t const total = static_cast<size_t>(n_frames) * frame_bytes_;
         if (out.size() < total) {
@@ -107,58 +105,13 @@ class AudioEgress
         if (!anchored_) {
             return 0;
         }
-        int64_t const fpp = static_cast<int64_t>(cfg_.frames_per_packet);
-        // CONTIGUOUS read cursor. The caller reads a GPS-paced VARIABLE length each
-        // call (n_frames = nominal +/- 1) but on a FIXED-interval TAI grid. Anchoring
-        // every read at frame_for_tai(now - wcl) then TEARS: it skips a frame when
-        // n_frames < nominal and repeats one when n_frames > nominal -- a one-sample
-        // slip on every off-nominal tick (inaudible on a slow/low tone, an audible
-        // click on a fast one like 13 kHz). So advance the read position by the
-        // frames ACTUALLY read, and only re-anchor to the TAI target when the cursor
-        // has drifted far (tunnel re-establish, clock step, long-run drift) -- so a
-        // re-sync costs at most one slip and is rare, instead of one slip per tick.
-        int64_t const target = frame_for_tai(now_tai_ns - cfg_.wcl_ns);
-        int64_t const resync_frames = (static_cast<int64_t>(SlotCapacity) * fpp) / 2;  // ~half the ring
-        int64_t const drift = (read_cursor_ > target) ? (read_cursor_ - target) : (target - read_cursor_);
-        // Continue contiguously while the cursor is locked and close to TAI; else
-        // (un-locked startup, mid-stream underrun, or large drift) anchor to the TAI
-        // target. The cursor is only locked once real audio is actually read (below),
-        // so the pre-data startup silence never pins it to an empty region.
-        int64_t const base = (cursor_valid_ && drift <= resync_frames) ? read_cursor_ : target;
-        size_t real = 0;
-        std::optional<Packet> cur{};
-        int64_t cur_fs = std::numeric_limits<int64_t>::min();
-        for (uint16_t i = 0; i < n_frames; ++i) {
-            int64_t const f = base + static_cast<int64_t>(i);
-            if (f < 0) {
-                continue;
-            }
-            int64_t const fs = (f / fpp) * fpp;
-            if (fs != cur_fs) {
-                cur = slots_.load(f);
-                cur_fs = fs;
-            }
-            if (cur.has_value()) {
-                int64_t const off = f - cur->frame_start;
-                if (off >= 0 && off < static_cast<int64_t>(cur->n_frames)) {
-                    std::memcpy(
-                        out.data() + (static_cast<size_t>(i) * frame_bytes_),
-                        cur->bytes.data() + (static_cast<size_t>(off) * frame_bytes_),
-                        frame_bytes_);
-                    ++real;
-                }
-            }
-        }
-        // Lock + advance the cursor only after emitting real audio, so the pre-data
-        // startup window (and any mid-stream underrun, real==0) re-anchors to live
-        // data next time instead of pinning the cursor to an empty region.
-        if (real > 0) {
-            read_cursor_ = base + static_cast<int64_t>(n_frames);
-            cursor_valid_ = true;
-        } else {
-            cursor_valid_ = false;
-        }
-        return real;
+        return play_anchored(now, out, n_frames);
+    }
+
+    /// playout() with the local time as a count of TAI nanoseconds.
+    auto playout(int64_t const now_tai_ns, std::span<uint8_t> out, uint16_t const n_frames) -> size_t
+    {
+        return playout(realtime::TaiClock::from_ns(now_tai_ns), out, n_frames);
     }
 
     /// Drop all buffered packets and the TAI anchor so the next submit() re-anchors
@@ -175,13 +128,17 @@ class AudioEgress
     }
 
     /// Exact absolute frame index for a TAI time (round to nearest), via 128-bit
-    /// math so it never overflows over a long session.
+    /// math so it never overflows over a long session. The time is widened
+    /// before the epoch is taken from it, so any @p tai has a frame index.
+    [[nodiscard]] auto frame_for(realtime::TaiClock::time_point const tai) const noexcept -> int64_t
+    {
+        return frame_at(static_cast<__int128>(realtime::TaiClock::to_ns(tai)));
+    }
+
+    /// frame_for() of a count of TAI nanoseconds.
     [[nodiscard]] auto frame_for_tai(int64_t const tai_ns) const noexcept -> int64_t
     {
-        __int128 num = static_cast<__int128>(tai_ns - epoch_tai_ns_) * static_cast<__int128>(cfg_.sample_rate_hz);
-        __int128 const half = 500'000'000;  // 0.5 * 1e9 for round-to-nearest
-        num += (num >= 0) ? half : -half;
-        return static_cast<int64_t>(num / 1'000'000'000);
+        return frame_for(realtime::TaiClock::from_ns(tai_ns));
     }
 
   private:
@@ -192,6 +149,115 @@ class AudioEgress
         uint16_t byte_len{0};
         std::array<uint8_t, MaxPacketBytes> bytes{};
     };
+
+    /// The frame index of @p tai_ns, a count of TAI nanoseconds held wide so
+    /// that neither it nor its distance from the epoch can overflow.
+    [[nodiscard]] auto frame_at(__int128 const tai_ns) const noexcept -> int64_t
+    {
+        __int128 num = (tai_ns - static_cast<__int128>(epoch_tai_ns_)) * static_cast<__int128>(cfg_.sample_rate_hz);
+        __int128 const half = 500'000'000;  // 0.5 * 1e9 for round-to-nearest
+        num += (num >= 0) ? half : -half;
+        return static_cast<int64_t>(num / 1'000'000'000);
+    }
+
+    /// The first frame of the packet that frame @p f starts. The sender emits
+    /// on frame-per-packet boundaries; round to the nearest multiple
+    /// (sign-correct: integer division truncates toward zero, which would
+    /// round a negative frame the wrong way).
+    [[nodiscard]] auto packet_start_of(int64_t const f) const noexcept -> int64_t
+    {
+        int64_t const fpp = static_cast<int64_t>(cfg_.frames_per_packet);
+        return (f >= 0) ? (((f + (fpp / 2)) / fpp) * fpp) : -((((-f) + (fpp / 2)) / fpp) * fpp);
+    }
+
+    /// Keep @p pcm, whole frames that fit a slot, as the packet that starts at @p frame_start.
+    void store_packet(int64_t const frame_start, std::span<uint8_t const> const pcm, uint16_t const n_frames)
+    {
+        Packet p{};
+        p.frame_start = frame_start;
+        p.n_frames = n_frames;
+        p.byte_len = static_cast<uint16_t>(pcm.size());
+        std::memcpy(p.bytes.data(), pcm.data(), pcm.size());
+        slots_.store(frame_start, p);
+    }
+
+    /// playout() once there is an epoch and @p out holds silence.
+    auto play_anchored(realtime::TaiClock::time_point const now, std::span<uint8_t> const out, uint16_t const n_frames) -> size_t
+    {
+        // The playout time less the playout delay, taken wide.
+        __int128 const due = static_cast<__int128>(realtime::TaiClock::to_ns(now)) - static_cast<__int128>(cfg_.wcl_ns);
+        int64_t const base = read_base(frame_at(due));
+        size_t const real = copy_frames(base, out, n_frames);
+        // Lock + advance the cursor only after emitting real audio, so the pre-data
+        // startup window (and any mid-stream underrun, real==0) re-anchors to live
+        // data next time instead of pinning the cursor to an empty region.
+        cursor_valid_ = real > 0;
+        if (cursor_valid_) {
+            read_cursor_ = base + static_cast<int64_t>(n_frames);
+        }
+        return real;
+    }
+
+    /// The frame a read begins at, given the frame @p target that the TAI time asks for.
+    ///
+    /// CONTIGUOUS read cursor. The caller reads a GPS-paced VARIABLE length each
+    /// call (n_frames = nominal +/- 1) but on a FIXED-interval TAI grid. Anchoring
+    /// every read at the TAI target then TEARS: it skips a frame when
+    /// n_frames < nominal and repeats one when n_frames > nominal -- a one-sample
+    /// slip on every off-nominal tick (inaudible on a slow/low tone, an audible
+    /// click on a fast one like 13 kHz). So advance the read position by the
+    /// frames ACTUALLY read, and only re-anchor to the TAI target when the cursor
+    /// has drifted far (tunnel re-establish, clock step, long-run drift) -- so a
+    /// re-sync costs at most one slip and is rare, instead of one slip per tick.
+    ///
+    /// Continue contiguously while the cursor is locked and close to TAI; else
+    /// (un-locked startup, mid-stream underrun, or large drift) anchor to the TAI
+    /// target. The cursor is only locked once real audio is actually read, so the
+    /// pre-data startup silence never pins it to an empty region.
+    [[nodiscard]] auto read_base(int64_t const target) const noexcept -> int64_t
+    {
+        int64_t const resync_frames = (static_cast<int64_t>(SlotCapacity) * static_cast<int64_t>(cfg_.frames_per_packet)) / 2;
+        int64_t const drift = (read_cursor_ > target) ? (read_cursor_ - target) : (target - read_cursor_);
+        return (cursor_valid_ && (drift <= resync_frames)) ? read_cursor_ : target;
+    }
+
+    /// Copy the frames from @p base on that the buffer holds into @p out, which holds silence.
+    /// @return How many frames were copied
+    auto copy_frames(int64_t const base, std::span<uint8_t> const out, uint16_t const n_frames) const -> size_t
+    {
+        int64_t const fpp = static_cast<int64_t>(cfg_.frames_per_packet);
+        size_t real = 0;
+        std::optional<Packet> cur{};
+        int64_t cur_fs = std::numeric_limits<int64_t>::min();
+        for (uint16_t i = 0; i < n_frames; ++i) {
+            int64_t const f = base + static_cast<int64_t>(i);
+            if (f < 0) {
+                continue;
+            }
+            int64_t const fs = (f / fpp) * fpp;
+            if (fs != cur_fs) {
+                cur = slots_.load(f);
+                cur_fs = fs;
+            }
+            real += copy_frame(cur, f, out.subspan(static_cast<size_t>(i) * frame_bytes_, frame_bytes_));
+        }
+        return real;
+    }
+
+    /// Copy frame @p f into @p out when @p packet holds it.
+    /// @return 1 when it did, else 0
+    auto copy_frame(std::optional<Packet> const& packet, int64_t const f, std::span<uint8_t> const out) const -> size_t
+    {
+        if (!packet.has_value()) {
+            return 0;
+        }
+        int64_t const off = f - packet->frame_start;
+        if ((off < 0) || (off >= static_cast<int64_t>(packet->n_frames))) {
+            return 0;
+        }
+        std::memcpy(out.data(), packet->bytes.data() + (static_cast<size_t>(off) * frame_bytes_), frame_bytes_);
+        return 1;
+    }
 
     Config cfg_;
     size_t frame_bytes_;

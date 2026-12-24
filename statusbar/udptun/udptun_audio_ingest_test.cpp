@@ -6,6 +6,7 @@
 #include "statusbar/test/test.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -211,6 +212,84 @@ TEST(audio_ingest_discipline, emitted_timestamps_stay_monotonic)
     }
     EXPECT_TRUE(monotonic);
     EXPECT_TRUE(packets > size_t{900});  // ~1000 tunnel packets in 1 s
+}
+
+namespace {
+
+using Tai = realtime::TaiClock;
+
+/// The packet times an ingest gives for a second of 125 us batches, steered
+/// each batch toward a live time 172 ppm fast.
+template <typename Start, typename Discipline>
+auto packet_times(Start start, Discipline discipline) -> std::vector<int64_t>
+{
+    udptun::AudioIngest<4096> ing{config_96k_8ch()};
+    int64_t const anchor = 1'780'000'000'000'000'000LL;
+    start(ing, anchor);
+    auto const frames = zero_frames(12, 32);
+    std::vector<int64_t> times;
+    int64_t live = anchor;
+    for (int i = 0; i < 8000; ++i) {
+        live += 125'021;
+        discipline(ing, live);
+        ing.submit(frames, 12, [&](auto const& p) { times.push_back(p.tai_ns); });
+    }
+    return times;
+}
+
+}  // namespace
+
+// Before start() there is no running time; after it the running time is the anchor.
+TEST(audio_ingest_typed, the_running_time_is_nothing_before_start)
+{
+    udptun::AudioIngest<4096> ing{config_96k_8ch()};
+    EXPECT_FALSE(ing.running().has_value());
+    EXPECT_EQ(ing.running_tai_ns(), int64_t{0});
+    ing.start(Tai::from_ns(1'780'000'000'000'000'000LL));
+    EXPECT_TRUE(ing.running() == Tai::from_ns(1'780'000'000'000'000'000LL));
+    EXPECT_EQ(ing.running_tai_ns(), int64_t{1'780'000'000'000'000'000LL});
+}
+
+// The typed forms hold the code: an ingest started and steered with times
+// stamps its packets as one started and steered with counts does.
+TEST(audio_ingest_typed, times_stamp_what_counts_stamp)
+{
+    auto const counted = packet_times(
+        [](auto& ing, int64_t const anchor) { ing.start(anchor); }, [](auto& ing, int64_t const live) { ing.discipline(live); });
+    auto const typed = packet_times(
+        [](auto& ing, int64_t const anchor) { ing.start(Tai::from_ns(anchor)); },
+        [](auto& ing, int64_t const live) { ing.discipline(Tai::from_ns(live)); });
+    EXPECT_TRUE(counted.size() > size_t{900});
+    EXPECT_TRUE(counted == typed);
+}
+
+// A packet says its time both ways.
+TEST(audio_ingest_typed, a_packet_gives_its_time_as_a_time)
+{
+    udptun::AudioIngest<4096> ing{config_96k_8ch()};
+    ing.start(Tai::from_ns(1'780'000'000'000'000'000LL));
+    auto const frames = zero_frames(96, 32);
+    size_t packets = 0;
+    ing.submit(frames, 96, [&](auto const& p) {
+        EXPECT_TRUE(p.tai() == Tai::from_ns(1'780'000'000'000'000'000LL));
+        EXPECT_EQ(p.tai_ns, int64_t{1'780'000'000'000'000'000LL});
+        ++packets;
+    });
+    EXPECT_EQ(packets, size_t{1});
+}
+
+// A target so far from the running time that their difference does not fit is
+// no time at all: it steers nothing, where a wrapped difference would step.
+TEST(audio_ingest_typed, a_target_out_of_reach_steers_nothing)
+{
+    udptun::AudioIngest<4096> ing{config_96k_8ch()};
+    auto const anchor = Tai::from_ns(1'780'000'000'000'000'000LL);
+    ing.start(anchor);
+    ing.discipline(Tai::from_ns(std::numeric_limits<int64_t>::min()));
+    EXPECT_TRUE(ing.running() == anchor);
+    // One within reach still steers, by the clamp at most.
+    ing.discipline(anchor + realtime::Nanoseconds{1'000'000'000});
+    EXPECT_TRUE(ing.running() == anchor + realtime::Nanoseconds{50'000});
 }
 
 TEST_MAIN(statusbar_udptun, udptun_audio_ingest_test)

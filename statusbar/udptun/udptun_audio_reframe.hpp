@@ -24,6 +24,7 @@
 /// `MaxPacketBytes` bounds the embedded buffer: frames_per_packet * channels *
 /// bytes_per_sample must not exceed it (checked at construction).
 
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/status/statusbar_assert.hpp"
 
 #include <array>
@@ -54,6 +55,12 @@ class AudioReframer
     {
         int64_t tai_ns{0};
         std::span<uint8_t const> pcm{};
+
+        /// The TAI presentation time of the first frame: tai_ns as a time.
+        [[nodiscard]] constexpr auto tai() const noexcept -> realtime::TaiClock::time_point
+        {
+            return realtime::TaiClock::from_ns(tai_ns);
+        }
     };
 
     explicit AudioReframer(Config cfg) noexcept
@@ -73,11 +80,14 @@ class AudioReframer
     void reset() noexcept { fill_frames_ = 0; }
 
     /// Push `n_frames` interleaved PCM frames whose first frame is presented at
-    /// `first_frame_tai_ns`. Invokes `emit(Packet const&)` once per completed
+    /// @p first_frame. Invokes `emit(Packet const&)` once per completed
     /// packet. Returns the number of packets emitted.
     template <typename Emit>
-    auto push(int64_t const first_frame_tai_ns, std::span<uint8_t const> const interleaved, uint16_t const n_frames, Emit emit)
-        -> size_t
+    auto push(
+        realtime::TaiClock::time_point const first_frame,
+        std::span<uint8_t const> const interleaved,
+        uint16_t const n_frames,
+        Emit emit) -> size_t
     {
         size_t const have_bytes = interleaved.size();
         size_t const need_bytes = static_cast<size_t>(n_frames) * frame_bytes_;
@@ -85,7 +95,7 @@ class AudioReframer
         size_t emitted = 0;
         for (uint16_t i = 0; i < n_frames; ++i) {
             if (fill_frames_ == 0) {
-                packet_start_tai_ = first_frame_tai_ns + (static_cast<int64_t>(i) * cfg_.ns_per_frame);
+                packet_start_tai_ = realtime::TaiClock::to_ns(first_frame) + (static_cast<int64_t>(i) * cfg_.ns_per_frame);
             }
             std::memcpy(
                 buf_.data() + (static_cast<size_t>(fill_frames_) * frame_bytes_),
@@ -99,6 +109,15 @@ class AudioReframer
             }
         }
         return emitted;
+    }
+
+    /// push() with the first frame's presentation time as a count of TAI
+    /// nanoseconds.
+    template <typename Emit>
+    auto push(int64_t const first_frame_tai_ns, std::span<uint8_t const> const interleaved, uint16_t const n_frames, Emit emit)
+        -> size_t
+    {
+        return push(realtime::TaiClock::from_ns(first_frame_tai_ns), interleaved, n_frames, emit);
     }
 
   private:

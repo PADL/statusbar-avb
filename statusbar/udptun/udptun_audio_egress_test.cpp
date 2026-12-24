@@ -6,6 +6,7 @@
 #include "statusbar/test/test.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -211,6 +212,89 @@ TEST(audio_egress_contiguous, variable_read_len_no_tear)
     for (size_t i = 0; i < got.size(); ++i) {
         EXPECT_EQ(got[i], static_cast<uint8_t>(i));  // 0,1,2,...,19 -- no skip, no repeat
     }
+}
+
+namespace {
+
+using Tai = realtime::TaiClock;
+
+/// A time on the wire, in the range a real session has.
+constexpr int64_t SESSION_TAI_NS = 1'780'000'000'000'000'000LL;
+
+}  // namespace
+
+// The typed forms hold the code: an egress fed and read with times plays what
+// one fed and read with counts plays.
+TEST(audio_egress_typed, times_play_what_counts_play)
+{
+    Egress counted{small_config(/*wcl*/ 2'000'000)};
+    Egress typed{small_config(/*wcl*/ 2'000'000)};
+    std::vector<uint8_t> counted_out(size_t{4} * 4, 0);
+    std::vector<uint8_t> typed_out(size_t{4} * 4, 0);
+    for (int64_t packet = 0; packet < 6; ++packet) {
+        auto const pcm = make_packet(static_cast<uint8_t>(10 * (packet + 1)), 4, counted.frame_bytes());
+        int64_t const src = SESSION_TAI_NS + (packet * 4'000'000);
+        EXPECT_EQ(counted.submit(src, pcm, 4), typed.submit(Tai::from_ns(src), pcm, 4));
+        EXPECT_EQ(counted.frame_for_tai(src), typed.frame_for(Tai::from_ns(src)));
+        EXPECT_EQ(counted.playout(src, counted_out, 4), typed.playout(Tai::from_ns(src), typed_out, 4));
+        EXPECT_TRUE(counted_out == typed_out);
+    }
+    EXPECT_EQ(typed.frame_for(Tai::from_ns(SESSION_TAI_NS + 20'000'000)), int64_t{20});
+}
+
+// A source time comes off the wire and may be any value. One at either end of
+// the range has a frame index on the right side of the epoch, is refused or
+// stored without disturbing what plays, and overflows nothing.
+TEST(audio_egress_wire_time, a_source_time_at_either_end_of_the_range_has_a_frame)
+{
+    Egress eg{small_config(/*wcl*/ 0)};
+    auto const pcm = make_packet(50, 4, eg.frame_bytes());
+    EXPECT_TRUE(eg.submit(Tai::from_ns(SESSION_TAI_NS), pcm, 4));
+
+    auto const earliest = Tai::from_ns(std::numeric_limits<int64_t>::min());
+    auto const latest = Tai::from_ns(std::numeric_limits<int64_t>::max());
+    EXPECT_TRUE(eg.frame_for(earliest) < 0);
+    EXPECT_TRUE(eg.frame_for(latest) > 0);
+    EXPECT_FALSE(eg.submit(earliest, pcm, 4));  // before the epoch
+    (void)eg.submit(latest, pcm, 4);
+
+    std::vector<uint8_t> out(size_t{4} * 4, 0);
+    EXPECT_EQ(eg.playout(Tai::from_ns(SESSION_TAI_NS), out, 4), size_t{4});
+    EXPECT_EQ(out[0], uint8_t{50});
+}
+
+// The playout time less the playout delay is taken wide too: a local time at
+// the start of the range plays silence and overflows nothing.
+TEST(audio_egress_wire_time, a_playout_time_at_the_start_of_the_range_is_silence)
+{
+    Egress eg{small_config(/*wcl*/ 10'000'000)};
+    auto const pcm = make_packet(60, 4, eg.frame_bytes());
+    EXPECT_TRUE(eg.submit(Tai::from_ns(SESSION_TAI_NS), pcm, 4));
+    std::vector<uint8_t> out(size_t{4} * 4, 0xFF);
+    EXPECT_EQ(eg.playout(Tai::from_ns(std::numeric_limits<int64_t>::min()), out, 4), size_t{0});
+    EXPECT_EQ(out[0], uint8_t{0});
+}
+
+// A packet with fewer frames than a slot holds plays those and no more.
+TEST(audio_egress_slots, a_short_packet_plays_only_its_own_frames)
+{
+    Egress eg{small_config(/*wcl*/ 0)};
+    EXPECT_TRUE(eg.submit(Tai::from_ns(SESSION_TAI_NS), make_packet(70, 2, eg.frame_bytes()), 2));
+    std::vector<uint8_t> out(size_t{4} * 4, 0xFF);
+    EXPECT_EQ(eg.playout(Tai::from_ns(SESSION_TAI_NS), out, 4), size_t{2});
+    EXPECT_EQ(out[4], uint8_t{71});
+    EXPECT_EQ(out[8], uint8_t{0});
+}
+
+// A packet stamped a frame early belongs to the nearest packet boundary, not the one before.
+TEST(audio_egress_slots, a_packet_a_frame_early_is_kept_at_the_nearest_boundary)
+{
+    Egress eg{small_config(/*wcl*/ 0)};
+    EXPECT_TRUE(eg.submit(Tai::from_ns(SESSION_TAI_NS), make_packet(10, 4, eg.frame_bytes()), 4));
+    EXPECT_TRUE(eg.submit(Tai::from_ns(SESSION_TAI_NS + 7'000'000), make_packet(80, 4, eg.frame_bytes()), 4));
+    std::vector<uint8_t> out(size_t{4} * 4, 0);
+    EXPECT_EQ(eg.playout(Tai::from_ns(SESSION_TAI_NS + 8'000'000), out, 4), size_t{4});
+    EXPECT_EQ(out[0], uint8_t{80});
 }
 
 TEST_MAIN(statusbar_udptun, udptun_audio_egress_test)

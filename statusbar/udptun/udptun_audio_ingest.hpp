@@ -26,11 +26,13 @@
 /// Single-threaded. Call `start()` again (with a fresh anchor) on a stream
 /// restart / media-clock reset to re-anchor and drop any partial packet.
 
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/status/statusbar_assert.hpp"
 #include "statusbar/udptun/udptun_audio_reframe.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace statusbar::udptun {
@@ -56,17 +58,26 @@ class AudioIngest
         STATUSBAR_ASSERT(cfg_.sample_rate_hz > 0);
     }
 
-    /// Anchor the TAI timeline (read CLOCK_TAI at stream start) and drop any
-    /// partial packet. Until called, `submit` is a no-op.
-    void start(int64_t const anchor_tai_ns) noexcept
+    /// Anchor the TAI timeline at @p anchor, the TAI time of the stream's
+    /// start, and drop any partial packet. Until called, `submit` is a no-op.
+    void start(realtime::TaiClock::time_point const anchor) noexcept
     {
-        running_tai_ns_ = anchor_tai_ns;
+        running_tai_ns_ = realtime::TaiClock::to_ns(anchor);
         acc_num_ = 0;
         started_ = true;
         reframer_.reset();
     }
 
+    /// start() with the anchor as a count of TAI nanoseconds.
+    void start(int64_t const anchor_tai_ns) noexcept { start(realtime::TaiClock::from_ns(anchor_tai_ns)); }
+
     [[nodiscard]] auto started() const noexcept -> bool { return started_; }
+    /// The presentation time the next submitted frame gets; nothing before start().
+    [[nodiscard]] auto running() const noexcept -> std::optional<realtime::TaiClock::time_point>
+    {
+        return started_ ? std::optional{realtime::TaiClock::from_ns(running_tai_ns_)} : std::nullopt;
+    }
+    /// running() as a count of TAI nanoseconds, with zero before start().
     [[nodiscard]] auto running_tai_ns() const noexcept -> int64_t { return running_tai_ns_; }
 
     /// Steer the free-running presentation TAI toward an externally supplied live
@@ -82,13 +93,16 @@ class AudioIngest
     /// adjustment is sub-microsecond per call). Call once per submitted batch with
     /// the live GPS-TAI for "now". No-op before `start()`. Keeping `start()`'s
     /// anchor near the live TAI keeps the error tiny, so the clamp only guards
-    /// against pathological translator transients.
-    void discipline(int64_t const target_tai_ns) noexcept
+    /// against pathological translator transients. A target so far from the
+    /// running time that their difference does not fit is no time at all, and
+    /// the call steers nothing.
+    void discipline(realtime::TaiClock::time_point const target) noexcept
     {
-        if (!started_) {
+        auto const away = realtime::checked_subtract(target.time_since_epoch(), realtime::Nanoseconds{running_tai_ns_});
+        if (!started_ || !away.has_value()) {
             return;
         }
-        int64_t const err = target_tai_ns - running_tai_ns_;
+        int64_t const err = away->count();
         int64_t step = err / SLEW_DIVISOR;  // proportional, exponential convergence
         if (step > MAX_STEP_NS) {
             step = MAX_STEP_NS;
@@ -99,6 +113,9 @@ class AudioIngest
         }
         running_tai_ns_ += step;
     }
+
+    /// discipline() with the target as a count of TAI nanoseconds.
+    void discipline(int64_t const target_tai_ns) noexcept { discipline(realtime::TaiClock::from_ns(target_tai_ns)); }
 
     /// Push `n_frames` interleaved PCM frames captured contiguously from the
     /// local stream. The batch's first frame is stamped with the current running
@@ -111,7 +128,7 @@ class AudioIngest
         if (!started_) {
             return 0;
         }
-        size_t const emitted = reframer_.push(running_tai_ns_, interleaved, n_frames, sink);
+        size_t const emitted = reframer_.push(realtime::TaiClock::from_ns(running_tai_ns_), interleaved, n_frames, sink);
         advance_tai(n_frames);
         return emitted;
     }
