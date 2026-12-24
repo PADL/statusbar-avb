@@ -20,6 +20,7 @@
 /// is unit-testable with crafted frames. AvbInfoMirrorPort is the raw-socket
 /// Pollable that does this on a real interface.
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/avb_entity/avb_entity_reactor_time.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/nanoavb/nanoavb_controller.hpp"
 #include "statusbar/nanoavb/nanoavb_entity.hpp"
@@ -73,11 +74,20 @@ class AvbInfoMirror
     void set_on_update(UpdateFn fn) { on_update_ = std::move(fn); }
 
     /// Feed one received ATDECC frame (the AVTP payload after the Ethernet
-    /// header, as RawnetContext::recv delivers it).
-    void receive_frame(ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, int64_t now_ns);
+    /// header, as RawnetContext::recv delivers it), received at @p now on the
+    /// reactor's clock.
+    void receive_frame(ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, sm::TimePoint now);
+    /// receive_frame() with the reactor's clock as its count of nanoseconds.
+    void receive_frame(ieee::Eui48 const& src_mac, std::span<uint8_t const> const payload, int64_t const now_ns)
+    {
+        receive_frame(src_mac, payload, reactor_time(now_ns));
+    }
 
-    /// Drive discovery, the descriptor reads, registration and the polls.
-    void tick(int64_t now_ns);
+    /// Drive discovery, the descriptor reads, registration and the polls, at
+    /// @p now on the reactor's clock.
+    void tick(sm::TimePoint now);
+    /// tick() with the reactor's clock as its count of nanoseconds.
+    void tick(int64_t const now_ns) { tick(reactor_time(now_ns)); }
 
     [[nodiscard]] auto config() const noexcept -> Config const& { return config_; }
     [[nodiscard]] auto target_seen() const noexcept -> bool { return target_seen_; }
@@ -88,9 +98,12 @@ class AvbInfoMirror
     void wire_controller();
     /// Re-poll each interface whose poll interval has elapsed (once the
     /// descriptors are read).
-    void poll_interfaces(int64_t now_ns, sm::TimePoint now);
+    void poll_interfaces(sm::TimePoint now);
     /// Tick the controller, its machines started first if this is the first tick.
-    void tick_controller(int64_t now_ns, sm::TimePoint now);
+    void tick_controller(sm::TimePoint now);
+    /// Whether @p interval has passed at @p now since @p last, a reading of the reactor's clock
+    /// kept as its count of nanoseconds with 0 for none: none has always passed.
+    [[nodiscard]] static auto is_due(int64_t last_ns, int64_t interval_ns, sm::TimePoint now) noexcept -> bool;
     /// Start the controller's machines at the first time the mirror is told: its constructor is
     /// told none, and reads no clock.
     void start_once(sm::TimePoint now);
@@ -109,7 +122,7 @@ class AvbInfoMirror
     bool reading_{false};           ///< a READ_DESCRIPTOR is in flight
     uint16_t next_read_index_{0};   ///< the next AVB_INTERFACE index to read
     bool descriptors_done_{false};  ///< NO_SUCH_DESCRIPTOR reached
-    int64_t last_discover_ns_{0};
+    std::optional<sm::TimePoint> last_discover_{};
     std::array<Interface, MAX_INTERFACES> interfaces_{};
     size_t interface_count_{0};
 };
@@ -131,7 +144,7 @@ class AvbInfoMirrorPort : public net::Pollable
     // -- net::Pollable --
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
     void on_ready(int64_t now_ns) override;
-    void tick(int64_t now_ns) override { mirror_.tick(now_ns); }
+    void tick(int64_t now_ns) override { mirror_.tick(reactor_time(now_ns)); }
     [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
 
   private:

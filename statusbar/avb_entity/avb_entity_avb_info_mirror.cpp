@@ -67,12 +67,12 @@ void AvbInfoMirror::start_once(sm::TimePoint const now)
     }
 }
 
-void AvbInfoMirror::receive_frame(ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, int64_t const now_ns)
+void AvbInfoMirror::receive_frame(ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, sm::TimePoint const now)
 {
     if (payload.empty()) {
         return;
     }
-    start_once(sm::TimePoint{std::chrono::nanoseconds{now_ns}});
+    start_once(now);
     switch (payload[0]) {
         case avtp::AvtpSubtype::adp: {
             if (payload.size() < AdpDu::LENGTH) {
@@ -80,11 +80,11 @@ void AvbInfoMirror::receive_frame(ieee::Eui48 const& src_mac, std::span<uint8_t 
             }
             AdpDu adp{};
             span_load(adp, payload);
-            controller_.receive_adp(adp, src_mac, now_ns);
+            controller_.receive_adp(adp, src_mac, now);
             break;
         }
         case avtp::AvtpSubtype::aecp:
-            controller_.receive_aecp(payload, now_ns);
+            controller_.receive_aecp(payload, now);
             break;
         default:
             break;
@@ -96,14 +96,18 @@ void AvbInfoMirror::on_target_available()
     target_seen_ = true;
 }
 
-void AvbInfoMirror::tick(int64_t const now_ns)
+auto AvbInfoMirror::is_due(int64_t const last_ns, int64_t const interval_ns, sm::TimePoint const now) noexcept -> bool
 {
-    auto const now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-    tick_controller(now_ns, now);
+    return (last_ns == 0) || ((now - reactor_time(last_ns)) >= std::chrono::nanoseconds{interval_ns});
+}
+
+void AvbInfoMirror::tick(sm::TimePoint const now)
+{
+    tick_controller(now);
     if (!target_seen_) {
-        if (last_discover_ns_ == 0 || now_ns - last_discover_ns_ >= config_.discover_interval_ns) {
+        if ((!last_discover_.has_value()) || ((now - *last_discover_) >= std::chrono::nanoseconds{config_.discover_interval_ns})) {
             controller_.discover(config_.target_entity_id, now);
-            last_discover_ns_ = now_ns;
+            last_discover_ = now;
         }
         return;
     }
@@ -121,25 +125,25 @@ void AvbInfoMirror::tick(int64_t const now_ns)
             registered_ = true;
         }
     }
-    poll_interfaces(now_ns, now);
+    poll_interfaces(now);
 }
 
-void AvbInfoMirror::tick_controller(int64_t const now_ns, sm::TimePoint const now)
+void AvbInfoMirror::tick_controller(sm::TimePoint const now)
 {
     start_once(now);
-    controller_.tick(now_ns);
+    controller_.tick(now);
 }
 
-void AvbInfoMirror::poll_interfaces(int64_t const now_ns, sm::TimePoint const now)
+void AvbInfoMirror::poll_interfaces(sm::TimePoint const now)
 {
     if (!descriptors_done_) {
         return;
     }
     for (size_t i = 0; i < interface_count_; ++i) {
         auto& iface = interfaces_[i];
-        if (iface.last_poll_ns == 0 || now_ns - iface.last_poll_ns >= config_.poll_interval_ns) {
+        if (is_due(iface.last_poll_ns, config_.poll_interval_ns, now)) {
             if (controller_.get_avb_info(config_.target_entity_id, iface.index, now)) {
-                iface.last_poll_ns = now_ns;
+                iface.last_poll_ns = reactor_ns(now);
             }
         }
     }
@@ -284,7 +288,7 @@ void AvbInfoMirrorPort::on_ready(int64_t const now_ns)
         if (!result || *result <= 0) {
             break;
         }
-        mirror_.receive_frame(src_mac, {payload_buf_.data(), static_cast<size_t>(*result)}, now_ns);
+        mirror_.receive_frame(src_mac, {payload_buf_.data(), static_cast<size_t>(*result)}, reactor_time(now_ns));
     }
 }
 
