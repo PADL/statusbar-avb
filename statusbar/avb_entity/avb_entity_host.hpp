@@ -391,6 +391,13 @@ class AvbEntityHost
     void mirror_avb_info_from(
         ieee::Eui64 target_entity_id, ieee::Eui64 controller_entity_id, int64_t poll_interval_ns = 5'000'000'000);
 
+    /// mirror_avb_info_from() with the time between polls of the target as the length of time it is.
+    void mirror_avb_info_from(
+        ieee::Eui64 const target_entity_id, ieee::Eui64 const controller_entity_id, realtime::Nanoseconds const poll_interval)
+    {
+        mirror_avb_info_from(target_entity_id, controller_entity_id, int64_t{poll_interval.count()});
+    }
+
     /// Take AVB interface @p avb_interface's grandmaster (0 by default) from ptp4l, this host's gPTP
     /// instance on that interface, over its management socket (@p config), not from the gPTP Announces
     /// on the wire: ADP's gptp_grandmaster_id, GET_AVB_INFO and AS_PATH, and the grandmaster change
@@ -430,6 +437,12 @@ class AvbEntityHost
 
     /// The entity whose AVB interface state is mirrored, if any.
     [[nodiscard]] auto mirror_target() const noexcept -> std::optional<ieee::Eui64>;
+
+    /// The time between polls of the mirrored entity, if one is mirrored.
+    [[nodiscard]] auto mirror_poll_interval() const noexcept -> std::optional<realtime::Nanoseconds>
+    {
+        return mirror_config_.has_value() ? std::optional{realtime::Nanoseconds{mirror_config_->poll_interval_ns}} : std::nullopt;
+    }
 
     /// The GET_AVB_INFO answer for AVB_INTERFACE @p index: what controllers see.
     [[nodiscard]] auto avb_info(uint16_t index = 0) const -> nanoavb::AvbInfo;

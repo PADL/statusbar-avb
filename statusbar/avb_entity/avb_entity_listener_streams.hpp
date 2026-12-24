@@ -328,6 +328,17 @@ struct ListenerStreams
     /// slots open now, which it resets, and to those opened later. Default 1 ms.
     void set_presentation_offset_ns(uint64_t presentation_offset_ns);
 
+    /// set_presentation_offset_ns() with the offset as the length of time it is. Refused, changing
+    /// nothing, for an offset below zero.
+    [[nodiscard]] auto set_presentation_offset(realtime::Nanoseconds const presentation_offset) -> Status
+    {
+        if (presentation_offset < realtime::Nanoseconds::zero()) {
+            return failure(std::errc::result_out_of_range);
+        }
+        set_presentation_offset_ns(static_cast<uint64_t>(presentation_offset.count()));
+        return success();
+    }
+
     /// Print each input's presentation-margin report (late/early counts,
     /// margin and lateness statistics, histogram) to stdout. Exit report.
     void print_timing() const;

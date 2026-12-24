@@ -16,6 +16,8 @@
 ///
 /// It is told the time, and reads no clock.
 
+#include "statusbar/realtime/realtime_clock.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -25,9 +27,14 @@ namespace statusbar::avb_entity {
 class SavePacer
 {
   public:
-    /// At most one save in each @p period_ns.
+    /// At most one save in each @p period.
+    explicit constexpr SavePacer(realtime::Nanoseconds const period) noexcept
+        : period_ns_{period.count()}
+    {}
+
+    /// SavePacer for a period held as a count of nanoseconds.
     explicit constexpr SavePacer(int64_t const period_ns) noexcept
-        : period_ns_{period_ns}
+        : SavePacer{realtime::Nanoseconds{period_ns}}
     {}
 
     /// Something that is to be saved has changed.

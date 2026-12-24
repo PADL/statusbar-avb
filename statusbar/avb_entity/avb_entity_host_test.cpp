@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -557,5 +558,25 @@ TEST(avb_entity_host_start, a_start_told_no_time_is_at_the_epoch)
     EXPECT_TRUE(host->stop_control_plane(statusbar::sm::TimePoint{}).has_value());
 }
 #endif
+
+// The time between polls of a mirrored entity is told as the length of time it is, or as a count.
+TEST(avb_entity_host_mirror, the_poll_interval_is_taken_as_a_length_of_time_or_a_count)
+{
+    constexpr statusbar::ieee::Eui64 TARGET{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00, 0x10, 0x09};
+    constexpr statusbar::ieee::Eui64 CONTROLLER{0x00, 0x1C, 0xAB, 0x00, 0x00, 0x00, 0x20, 0x01};
+    auto const blob = make_interface_blob();
+    auto host = make_host_from_blob(blob);
+    EXPECT_FALSE(host->mirror_poll_interval().has_value());
+
+    host->mirror_avb_info_from(TARGET, CONTROLLER, std::chrono::seconds{2});
+    EXPECT_TRUE(host->mirror_target() == TARGET);
+    EXPECT_TRUE(host->mirror_poll_interval() == statusbar::realtime::Nanoseconds{2'000'000'000});
+
+    host->mirror_avb_info_from(TARGET, CONTROLLER, int64_t{750'000'000});
+    EXPECT_TRUE(host->mirror_poll_interval() == statusbar::realtime::Nanoseconds{750'000'000});
+
+    host->mirror_avb_info_from(TARGET, CONTROLLER);  // five seconds unless told
+    EXPECT_TRUE(host->mirror_poll_interval() == statusbar::realtime::Nanoseconds{5'000'000'000});
+}
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_host_test)

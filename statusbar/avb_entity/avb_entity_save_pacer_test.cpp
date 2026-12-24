@@ -5,6 +5,7 @@
 
 #include "statusbar/test/test.hpp"
 
+#include <chrono>
 #include <cstdint>
 
 using namespace statusbar;
@@ -108,5 +109,35 @@ TEST(save_pacer, a_reset_pacer_is_as_made)
     pacer.note_change();
     EXPECT_TRUE(pacer.take_due(START + MS));  // no save is remembered: not held back
 }
+
+//
+// The period as a length of time
+//
+
+namespace {
+
+/// The saves @p pacer makes when a change comes each @p every_ns and it is looked at with each, until
+/// @p for_ns has passed.
+constexpr auto saves_of(SavePacer pacer, int64_t const every_ns, int64_t const for_ns) -> int
+{
+    int saves = 0;
+    for (int64_t t = 0; t <= for_ns; t += every_ns) {
+        pacer.note_change();
+        saves += pacer.take_due(START + t) ? 1 : 0;
+    }
+    return saves;
+}
+
+}  // namespace
+
+// A pacer made with its period as a length of time paces as one made with the count.
+static_assert(saves_of(SavePacer{realtime::Nanoseconds{SECOND}}, 10 * MS, 10 * SECOND) == 11);
+static_assert(saves_of(SavePacer{std::chrono::milliseconds{250}}, 10 * MS, 1 * SECOND) == 5);
+static_assert(
+    saves_of(SavePacer{std::chrono::milliseconds{250}}, 10 * MS, 1 * SECOND) == saves_of(SavePacer{250 * MS}, 10 * MS, 1 * SECOND));
+static_assert(
+    saves_of(SavePacer{std::chrono::seconds{3}}, 1 * SECOND, 9 * SECOND) ==
+    saves_of(SavePacer{3 * SECOND}, 1 * SECOND, 9 * SECOND));
+static_assert(saves_of(SavePacer{std::chrono::seconds{3}}, 1 * SECOND, 9 * SECOND) == 4);
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_save_pacer_test)

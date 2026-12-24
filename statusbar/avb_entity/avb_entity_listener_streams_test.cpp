@@ -3891,4 +3891,33 @@ TEST(listener_wake_time, a_listener_made_with_a_count_reads_it_until_it_is_told)
     EXPECT_EQ(ls.current_gptp_ns(), 50'000'000'000);
 }
 
+// The setter that takes the presentation offset as a length of time sizes every input's margin
+// histogram as the one that takes a count does.
+TEST(listener_presentation_offset, the_typed_setter_sizes_the_histograms_as_the_counted_one_does)
+{
+    WiredSink typed;
+    WiredSink counted;
+    EXPECT_TRUE(typed.ls.set_presentation_offset(std::chrono::milliseconds{2}).has_value());
+    counted.ls.set_presentation_offset_ns(2'000'000);
+    auto const& a = typed.ls.slot_for(0)->counters.margin_histogram.config();
+    auto const& b = counted.ls.slot_for(0)->counters.margin_histogram.config();
+    EXPECT_TRUE((a.low_ns == b.low_ns) && (a.high_ns == b.high_ns) && (a.bin_width_ns == b.bin_width_ns));
+    // [-offset/2, +1.5 offset) in 128 bins.
+    EXPECT_EQ(a.low_ns, int64_t{-1'000'000});
+    EXPECT_EQ(a.high_ns, int64_t{3'000'000});
+    EXPECT_EQ(a.bin_width_ns, int64_t{31'250});
+}
+
+// An offset below zero is no presentation offset: refused, and the histograms stay as they were.
+TEST(listener_presentation_offset, an_offset_below_zero_is_refused_and_changes_nothing)
+{
+    WiredSink sink;
+    EXPECT_TRUE(sink.ls.set_presentation_offset(std::chrono::milliseconds{4}).has_value());
+    auto const refused = sink.ls.set_presentation_offset(realtime::Nanoseconds{-1});
+    EXPECT_TRUE(!refused.has_value() && (refused.error() == std::errc::result_out_of_range));
+    EXPECT_EQ(sink.ls.slot_for(0)->counters.margin_histogram.config().low_ns, int64_t{-2'000'000});
+    EXPECT_TRUE(sink.ls.set_presentation_offset(realtime::Nanoseconds::zero()).has_value());
+    EXPECT_EQ(sink.ls.slot_for(0)->counters.margin_histogram.config().low_ns, int64_t{0});
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_listener_streams_test)
