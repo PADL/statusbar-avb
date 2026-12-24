@@ -480,6 +480,7 @@ auto AtdeccNetHandler::send_acmp(atdecc::AcmpCommandResponse const& pdu) -> bool
 void AtdeccNetHandler::tick_protocols(sm::TimePoint const now)
 {
     adp_advertiser_.tick(now);
+    follow_own_gptp(now);
     if (controller_side_.on_tick) {
         controller_side_.on_tick(now);  // this interface's own
     }
@@ -667,6 +668,19 @@ auto AtdeccNetHandler::heard_advertisement_of(Eui64 const& talker) const -> std:
         return std::nullopt;
     }
     return atdecc::MilanHeardAdvertisement{.adp = entity->adpdu, .valid_until = entity->expiry_time};
+}
+
+void AtdeccNetHandler::follow_own_gptp(sm::TimePoint const now)
+{
+    auto const& adpdu = adp_advertiser_.adpdu();
+    auto const stated =
+        atdecc::MilanGptpState{.grandmaster_id = adpdu.gptp_grandmaster_id, .domain_number = adpdu.gptp_domain_number.get()};
+    bool const changed = (stated.grandmaster_id != own_gptp_.grandmaster_id) || (stated.domain_number != own_gptp_.domain_number);
+    own_gptp_ = stated;
+    if (changed && recheck_adp_on_grandmaster_change_ && (milan_listener_ != nullptr)) {
+        milan_listener_->recheck_advertisements(
+            avb_interface_, [this](Eui64 const& talker) { return heard_advertisement_of(talker); }, now);
+    }
 }
 
 void AtdeccNetHandler::dispatch_ieee_acmp(atdecc::AcmpCommandResponse const& pdu, sm::TimePoint const now)

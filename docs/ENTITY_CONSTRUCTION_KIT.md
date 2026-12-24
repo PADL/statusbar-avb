@@ -1157,6 +1157,8 @@ Milan controller uses to tell a Milan device from any other ATDECC entity,
 answers protocol_version 1, `milan.features_flags` (Table 5.17; 0 by
 default), `milan.certification_version` ("0.0.0.0" by default: none
 passed) and `milan.specification_version` ("1.3.0.0").
+`milan.recheck_adp_on_grandmaster_change` (off by default) is the Milan
+listener's; `MILAN_ACMP.md` has it under "Discovery state machine".
 
 The Milan profile makes any model a Milan device as well:
 `atdecc.profile = "milan13"` on a model without `entity.milan` answers the

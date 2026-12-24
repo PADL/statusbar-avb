@@ -340,6 +340,18 @@ class NanoAvbMilanAcmpListener
     /// talker on its own network alone (Milan v1.3 8.3.2.2), so that a network that fails is seen.
     void receive_adpdu(atdecc::AdpDu const& adp, TimePoint event_time, uint16_t avb_interface = 0);
 
+    /// The last ENTITY_AVAILABLE heard from @p talker that is still good; nothing when there is none.
+    using HeardFn = statusbar::sg14::inplace_function<std::optional<atdecc::MilanHeardAdvertisement>(Eui64 const& talker), 32>;
+
+    /// This entity's gPTP grandmaster on AVB interface @p avb_interface has changed. Milan v1.3
+    /// 5.6.4.5.1 step 1 ignores an advertisement that names another grandmaster than the listener's
+    /// own, and nothing in it looks again when the listener's own changes: a talker that learnt a new
+    /// grandmaster first, and said so before this entity knew it, stays undiscovered until its next
+    /// advertisement, seconds later. Here each sink of that interface that waits for its talker is
+    /// given what @p heard has of it, with the checks of 5.6.4.5.1 against the gPTP state as it is
+    /// now, and the time the advertisement has left (MilanSink::on_advertisement_heard_earlier).
+    void recheck_advertisements(uint16_t avb_interface, HeardFn const& heard, TimePoint now);
+
     /// What SRP registers may have changed: the settled sinks look again.
     void on_srp_changed(TimePoint now);
 

@@ -447,6 +447,13 @@ class AtdeccNetHandler : public net::Pollable
     using AcmpArrivalFn = statusbar::sg14::inplace_function<void(std::optional<uint16_t>), 32>;
     void set_acmp_arrival(AcmpArrivalFn fn) noexcept { acmp_arrival_ = std::move(fn); }
 
+    /// Whether a change of this entity's gPTP grandmaster or domain on this handler's AVB interface,
+    /// as its own ADP states them and whoever reported it, has the Milan stream inputs that wait for
+    /// their talkers given the last advertisement heard from each here, at the next tick
+    /// (NanoAvbMilanAcmpListener::recheck_advertisements). Off by default: Milan v1.3 5.6.4.5.1 as
+    /// written. Nothing where the IEEE listener runs.
+    void set_recheck_adp_on_grandmaster_change(bool const on) noexcept { recheck_adp_on_grandmaster_change_ = on; }
+
     /// The entity's own controller side: @p on_aecp is offered each AECP PDU first and
     /// returns whether it handled it (an AEM response to this entity as a controller),
     /// which then goes no further; @p on_tick runs with the protocols, on whichever AVB
@@ -505,6 +512,8 @@ class AtdeccNetHandler : public net::Pollable
     void dispatch_adp(ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, sm::TimePoint now);
     void dispatch_acmp(std::span<uint8_t const> payload, sm::TimePoint now);
     void dispatch_aecp(ieee::Eui48 const& src_mac, std::span<uint8_t const> payload, sm::TimePoint now);
+    /// See set_recheck_adp_on_grandmaster_change().
+    void follow_own_gptp(sm::TimePoint now);
     /// What an ADP message means for the listener side and the registered controllers.
     void note_adp(atdecc::AdpDu const& adp, sm::TimePoint now);
     void dispatch_ieee_acmp(atdecc::AcmpCommandResponse const& pdu, sm::TimePoint now);
@@ -544,6 +553,8 @@ class AtdeccNetHandler : public net::Pollable
     NanoAvbAcmpListener& acmp_listener_;    // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     AemCommandHandler& aem_handler_;        // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     NanoAvbAdpDiscovery* adp_discovery_{nullptr};
+    atdecc::MilanGptpState own_gptp_{};                  ///< what our ADP stated at the last tick (follow_own_gptp)
+    bool recheck_adp_on_grandmaster_change_{false};      ///< see set_recheck_adp_on_grandmaster_change
     NanoAvbMilanAcmpTalker* milan_talker_{nullptr};      ///< see set_milan_acmp
     NanoAvbMilanAcmpListener* milan_listener_{nullptr};  ///< see set_milan_acmp
     AcmpFilterFn acmp_filter_{};                         ///< see set_acmp_filter

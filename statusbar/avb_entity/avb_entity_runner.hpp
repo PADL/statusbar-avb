@@ -264,6 +264,13 @@ inline void add_milan_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOConf
         "given here.",
         entity.milan_features_flags,
         [&entity](auto v) { entity.milan_features_flags = v; });
+    specs.add<bool>(
+        "milan.recheck_adp_on_grandmaster_change",
+        "Under the Milan profile: when this entity's gPTP grandmaster changes, look again at the last advertisement heard "
+        "from the talker of each stream input that waits for one. Milan v1.3 5.6.4.5.1 ignores an advertisement that names "
+        "another grandmaster and waits for the next, some seconds later. Default off: the clause as written.",
+        entity.milan_recheck_adp_on_grandmaster_change,
+        [&entity](auto v) { entity.milan_recheck_adp_on_grandmaster_change = v; });
     specs.add<std::string>(
         "milan.certification_version",
         "The Milan certification passed, as dotted numbers ('1.2', '1.3.0.0'). Default 0.0.0.0: none.",

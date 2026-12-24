@@ -112,6 +112,19 @@ discovery machine as if it had arrived after the bind, with the checks of
 5.6.4.5.1 and the time to live it had when it was heard. With none held
 the sink waits, as the text says.
 
+An advertisement that names another grandmaster than this listener's is
+ignored (5.6.4.5.1 step 1), and the text does not look at it again when
+the listener's own grandmaster changes. After a change of grandmaster that
+the talker learnt first, a sink that waits for its talker then waits for
+the talker's next advertisement, seconds later. With
+`milan.recheck_adp_on_grandmaster_change = true` the sinks of the
+interface whose grandmaster changed are given their talkers' last
+ENTITY_AVAILABLE in the same way as after a bind
+(`NanoAvbMilanAcmpListener::recheck_advertisements`). The change is seen
+in what the entity's own ADP states, at the ATDECC handler's next tick, so
+it counts whoever reported it, and a change of domain counts as well. It is
+off by default: the clause as written.
+
 ### What the listener asks of the rest of the entity
 
 The machines know nothing of SRP, gPTP or AEM. `NanoAvbMilanAcmpListener`
@@ -123,6 +136,7 @@ takes each answer through a setter, and the entity kit supplies them:
 | Our gPTP grandmaster and domain (5.6.4.5.1) | `set_gptp_state` | what the entity's own ADP reports |
 | Which Talker attribute matches these parameters? (5.3.8.8) | `set_talker_registration` | `MsrpHandler::registered_talker()` with the sink's `TalkerMatch`: StreamID, destination address and VLAN |
 | Was its talker heard before the bind? | the `heard` argument of `receive_controller_command` and `receive_mvu_binding_command` | `AtdeccNetHandler`, from the ADP discovery it feeds |
+| Look again, our grandmaster changed | `recheck_advertisements()` | from the interface's `AtdeccNetHandler`, with `milan.recheck_adp_on_grandmaster_change` |
 | Look again, SRP changed | `on_srp_changed()` | from `MsrpHandler`'s `on_remote_talker` |
 | Start and stop the reservation | `AcmpListenerCallbacks::on_connect`, `on_disconnect` | `ListenerStreams`: MSRP Listener attach with the same `TalkerMatch`, multicast join |
 | Declare the VLANs of the settled sinks (4.4.1) | `set_on_sink_vlans_changed` | not the kit's: `NanoAvbComponents::use_milan_acmp()` gives the list to `MvrpHandler::set_sink_vlans()` |
