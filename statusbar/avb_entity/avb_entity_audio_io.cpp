@@ -321,7 +321,7 @@ auto AvbEntityAudioIO::read_system_tai() const noexcept -> realtime::TaiClock::t
 auto AvbEntityAudioIO::tunnel_playout(MediaGptpClock::time_point const wake, realtime::TaiClock::time_point const system_now) const
     -> std::optional<realtime::TaiClock::time_point>
 {
-    if (!udptun_->egress_active()) {
+    if (!udptun_->wants_slot_times()) {
         return std::nullopt;
     }
     // Tunnel playout clock = GPS-TAI derived from the gPTP master via the TAI
@@ -375,7 +375,7 @@ void AvbEntityAudioIO::tunnel_packet(TunnelWake const& tunnel, size_t const p, s
     auto packet = tunnel.playout;
     if (packet.has_value()) {
         *packet += realtime::Nanoseconds{static_cast<int64_t>(p) * static_cast<int64_t>(PACKET_INTERVAL_NS)};
-        udptun_->egress_fill(*packet, samples);
+        udptun_->egress_fill(*packet, samples);  // does nothing while the egress is off
     }
     udptun_->source_tick(packet, samples, tunnel.emit_silence);
 }

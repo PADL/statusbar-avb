@@ -201,6 +201,9 @@ class UdptunIngestPath
     std::vector<uint8_t> silence_buf_{};
 
     // --- Sweep test source ----------------------------------------------------
+    /// The most sweep frames one packet slot brings: a few packets' worth, so that a held-up
+    /// media thread catches up in bounded bursts. The sweep's buffer holds this many.
+    static constexpr size_t SWEEP_FRAMES_PER_SLOT = static_cast<size_t>(ClassA96k::SAMPLES_PER_PACKET) * 4;
     LogSweepGenerator sweep_gen_{};
     std::vector<uint8_t> sweep_buf_{};
     std::optional<realtime::TaiClock::time_point> sweep_anchor_{};  ///< the first slot's time; none until one

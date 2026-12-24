@@ -346,7 +346,7 @@ class AvbEntityAudioIO
 
   private:
     /// What one wake of the media timer settles for the inter-site tunnel before its packets: the TAI
-    /// playout time of the wake (none while the egress is off) and whether the tunnel's source sends silence.
+    /// playout time of the wake (none while nothing runs by it) and whether the tunnel's source sends silence.
     struct TunnelWake
     {
         std::optional<realtime::TaiClock::time_point> playout;
@@ -357,7 +357,7 @@ class AvbEntityAudioIO
     /// Reads the system clock, through core, on the tunnel's TAI timeline.
     [[nodiscard]] auto read_system_tai() const noexcept -> realtime::TaiClock::time_point;
     /// The tunnel's playout time at the gPTP time @p wake: the TAI mapping's, or @p system_now, the system
-    /// clock on the tunnel's TAI timeline, until the mapping has a pair. Nothing while the egress is off.
+    /// clock on the tunnel's TAI timeline, until the mapping has a pair. Nothing while neither the egress nor the test sweep runs by it.
     [[nodiscard]] auto tunnel_playout(MediaGptpClock::time_point wake, realtime::TaiClock::time_point system_now) const
         -> std::optional<realtime::TaiClock::time_point>;
     /// Packet @p p of the wake at @p base_now_ns: its audio made, given to the tunnel and transmitted.

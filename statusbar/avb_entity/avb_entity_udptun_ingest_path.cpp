@@ -58,9 +58,9 @@ void UdptunIngestPath::build_state()
     // ingest (see ingest_am824_as_int32); generously sized, grows if a
     // packet ever exceeds it. Same byte count per sample (4), so size like silence.
     am824_transcode_buf_.assign(static_cast<size_t>(ClassA96k::SAMPLES_PER_PACKET + 1) * channels_ * 4, 0);
-    // Test-signal sweep: same per-tick sizing as silence; configure the generator
-    // from the [sweep] config (logarithmic chirp on one channel).
-    sweep_buf_.assign(static_cast<size_t>(ClassA96k::SAMPLES_PER_PACKET + 1) * channels_ * 4, 0);
+    // Test-signal sweep: sized for the most frames one slot may bring; configure the
+    // generator from the [sweep] config (logarithmic chirp on one channel).
+    sweep_buf_.assign(SWEEP_FRAMES_PER_SLOT * channels_ * 4, 0);
     sweep_gen_.configure(
         config_.sweep_f_start_hz,
         config_.sweep_f_end_hz,
@@ -334,12 +334,10 @@ void UdptunIngestPath::sweep_tick(realtime::TaiClock::time_point const packet)
     if (!sweep_anchor_.has_value()) {
         sweep_anchor_ = packet;
     }
-    // Bound catch-up bursts to a few packets' worth per tick. A slot too far from
-    // the anchor for the time between them to fit has no frames due.
-    size_t const cap = static_cast<size_t>(ClassA96k::SAMPLES_PER_PACKET) * 4;
+    // A slot too far from the anchor for the time between them to fit has no frames due.
     auto const elapsed = realtime::checked_subtract(packet.time_since_epoch(), sweep_anchor_->time_since_epoch());
     size_t const n = udptun_sweep_frames_due(
-        elapsed.value_or(realtime::Nanoseconds{0}).count(), sweep_frames_emitted_, ClassA96k::SAMPLE_RATE, cap);
+        elapsed.value_or(realtime::Nanoseconds{0}).count(), sweep_frames_emitted_, ClassA96k::SAMPLE_RATE, SWEEP_FRAMES_PER_SLOT);
     if (n > 0) {
         ingest_sweep(n);
         sweep_frames_emitted_ += n;

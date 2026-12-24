@@ -311,6 +311,40 @@ TEST(udptun_told_time, the_sweep_is_paced_by_the_slots_times)
     EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (3 * FRAMES_LAST));
 }
 
+// A slot that finds the sweep behind, as after a held-up media thread, sends up to four packets'
+// worth, and the next ones the rest: every frame counted as sent is sent.
+TEST(udptun_told_time, a_sweep_that_fell_behind_catches_up_with_every_frame)
+{
+    SourceNode node{};
+    node.fx.config.sweep_enable = true;
+    node.bridge.tell_tunnel_time(SESSION);
+    node.bridge.source_tick(SESSION, FRAMES, /*emit_silence=*/false);
+    auto const behind = SESSION + (10 * FRAMES_LAST);
+    node.bridge.source_tick(behind, FRAMES, false);
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (4 * FRAMES_LAST));
+    node.bridge.source_tick(behind, FRAMES, false);
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (8 * FRAMES_LAST));
+    node.bridge.source_tick(behind, FRAMES, false);
+    EXPECT_TRUE(node.bridge.ingest().running() == behind);
+    node.bridge.source_tick(behind, FRAMES, false);
+    EXPECT_TRUE(node.bridge.ingest().running() == behind);  // caught up: nothing is due
+}
+
+// The sweep needs the slots' times on a node that only sends. A node with no sweep and
+// no egress has no use for them.
+TEST(udptun_told_time, a_sweep_wants_slot_times_with_no_egress)
+{
+    SourceNode node{};
+    EXPECT_FALSE(node.bridge.egress_active());
+    EXPECT_FALSE(node.bridge.wants_slot_times());
+    node.fx.config.sweep_enable = true;
+    EXPECT_TRUE(node.bridge.wants_slot_times());
+
+    BridgeFixture off{};
+    off.config.sweep_enable = true;  // a sweep and no tunnel to send it into
+    EXPECT_FALSE(off.make_told().wants_slot_times());
+}
+
 // The system clock on the tunnel's TAI timeline: moved by the configured offset, and left
 // where it is when the sum does not fit.
 TEST(udptun_told_time, the_system_clock_is_moved_by_the_configured_offset)

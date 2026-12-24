@@ -147,6 +147,12 @@ class EntityUdptunBridge : public StreamRxAudioSink
     void punch_service(int64_t const now_tai_ns) { transport_.service(now_tai_ns); }
 
     [[nodiscard]] auto egress_active() const noexcept -> bool { return egress_.active(); }
+    /// The packet slots of a wake need their TAI times: the egress plays by them, and so does the
+    /// test sweep that stands in for the tunnel's source, on a node that receives nothing too.
+    [[nodiscard]] auto wants_slot_times() const noexcept -> bool
+    {
+        return egress_active() || (config_.sweep_enable && ingest_.enabled());
+    }
     /// Take what has arrived from the peer. @p read_now gives the system clock on the tunnel's
     /// TAI timeline; it is asked for each datagram, and only while the timing recorder is open.
     template <realtime::ReadsClock<realtime::TaiClock> ReadNow>
