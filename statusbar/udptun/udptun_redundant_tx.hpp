@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "statusbar/udptun/udptun_monotonic_ring.hpp"
+#include "statusbar/udptun/udptun_wire_time.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -20,12 +21,37 @@ class RedundantTxBuffer
   public:
     static constexpr size_t capacity = 1024;
 
+    using time_point = realtime::MonotonicRawClock::time_point;
+
     struct Entry
     {
         int64_t record_time_mraw_ns{0};  ///< monotonic when this primary was sent
         uint32_t sequence{0};            ///< primary's sequence number
         int64_t tx_gptp_ns{0};           ///< gPTP timestamp baked into the primary payload
+
+        /// When this primary was sent, on CLOCK_MONOTONIC_RAW.
+        [[nodiscard]] constexpr auto record_time() const noexcept -> time_point
+        {
+            return realtime::MonotonicRawClock::from_ns(record_time_mraw_ns);
+        }
+
+        /// The wire time the primary was stamped with, which its redundant copy repeats.
+        [[nodiscard]] constexpr auto stamp() const noexcept -> WireTime { return WireTimeline::from_ns(tx_gptp_ns); }
     };
+
+    /// Note a primary sent at @p record_time, numbered @p sequence and
+    /// stamped @p stamp. The two times are on different clocks and cannot
+    /// be passed in each other's place.
+    void record(time_point const record_time, uint32_t const sequence, WireTime const stamp) noexcept
+    {
+        record(realtime::MonotonicRawClock::to_ns(record_time), sequence, WireTimeline::to_ns(stamp));
+    }
+
+    /// The primary sent last at or before @p target.
+    [[nodiscard]] auto entry_at_or_before(time_point const target) const noexcept -> std::optional<Entry>
+    {
+        return entry_at_or_before(realtime::MonotonicRawClock::to_ns(target));
+    }
 
     /// Append a primary-send record.
     void record(int64_t record_time_mraw_ns, uint32_t sequence, int64_t tx_gptp_ns) noexcept

@@ -3,6 +3,7 @@
 // Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
 // SPDX-License-Identifier: MIT
 
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/status/statusbar_assert.hpp"
 
 #include <array>
@@ -33,11 +34,32 @@ class MonotonicRing
   public:
     static constexpr size_t capacity = N;
 
+    /// The clock the entries are recorded against: the tunnel's own
+    /// CLOCK_MONOTONIC_RAW. The forms that take a count came first and
+    /// mean the same instants.
+    using time_point = realtime::MonotonicRawClock::time_point;
+
     struct Entry
     {
         int64_t timestamp_ns{0};
         Payload payload{};
+
+        /// When the entry was recorded.
+        [[nodiscard]] constexpr auto time() const noexcept -> time_point
+        {
+            return realtime::MonotonicRawClock::from_ns(timestamp_ns);
+        }
     };
+
+    /// Record @p payload at @p at. The caller feeds times that do not go back.
+    void record(time_point const at, Payload const& payload) noexcept { record(realtime::MonotonicRawClock::to_ns(at), payload); }
+
+    /// The entry recorded last at or before @p target, or nothing when the
+    /// ring is empty or everything it still holds is later.
+    [[nodiscard]] auto entry_at_or_before(time_point const target) const noexcept -> std::optional<Entry>
+    {
+        return entry_at_or_before(realtime::MonotonicRawClock::to_ns(target));
+    }
 
     void record(int64_t timestamp_ns, Payload const& payload) noexcept
     {

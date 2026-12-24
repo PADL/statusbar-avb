@@ -3,6 +3,7 @@
 
 #include "statusbar/udptun/udptun_monotonic_ring.hpp"
 
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <cstdint>
@@ -162,6 +163,24 @@ TEST(udptun_monotonic_ring, capacity_constant_matches_template_arg)
     static_assert(SmallRing::capacity == 4);
     using LargeRing = udptun::MonotonicRing<int, 1024>;
     static_assert(LargeRing::capacity == 1024);
+}
+
+// The typed forms record and look up by an instant of CLOCK_MONOTONIC_RAW, and mean the same
+// entries as the counted ones.
+TEST(udptun_monotonic_ring, records_and_finds_by_an_instant)
+{
+    using realtime::MonotonicRawClock;
+    SmallRing r;
+    r.record(MonotonicRawClock::from_ns(100), 1);
+    r.record(MonotonicRawClock::from_ns(200), 2);
+    r.record(300, 3);  // the counted form beside it
+    auto const found = r.entry_at_or_before(MonotonicRawClock::from_ns(250));
+    EXPECT_TRUE(found.has_value());
+    EXPECT_EQ(found->payload, uint32_t{2});
+    EXPECT_TRUE(found->time() == MonotonicRawClock::from_ns(200));
+    EXPECT_EQ(found->timestamp_ns, int64_t{200});
+    EXPECT_FALSE(r.entry_at_or_before(MonotonicRawClock::from_ns(99)).has_value());
+    EXPECT_EQ(r.entry_at_or_before(MonotonicRawClock::from_ns(300))->payload, uint32_t{3});
 }
 
 TEST_MAIN(statusbar_udptun, udptun_monotonic_ring_test)

@@ -26,6 +26,20 @@ class TxHistory
   public:
     static constexpr size_t capacity = 4096;
 
+    using time_point = realtime::MonotonicRawClock::time_point;
+
+    /// Note that @p sent_count packets had been sent by @p at. The caller
+    /// feeds times that do not go back.
+    void record(time_point const at, uint64_t const sent_count) noexcept { ring_.record(at, sent_count); }
+
+    /// How many packets had been sent by @p cutoff: 0 when the history is
+    /// empty or everything it still holds is later.
+    [[nodiscard]] auto sent_count_at_or_before(time_point const cutoff) const noexcept -> uint64_t
+    {
+        auto const e = ring_.entry_at_or_before(cutoff);
+        return e ? e->payload : uint64_t{0};
+    }
+
     /// Append (timestamp_ns, sent_count). Caller passes monotonically
     /// non-decreasing timestamps.
     void record(int64_t timestamp_ns, uint64_t sent_count) noexcept { ring_.record(timestamp_ns, sent_count); }

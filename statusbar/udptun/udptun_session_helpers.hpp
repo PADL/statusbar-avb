@@ -15,6 +15,7 @@
 #include "statusbar/net/net.hpp"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/udptun/udptun_time_source.hpp"
+#include "statusbar/udptun/udptun_wire_time.hpp"
 
 #include <poll.h>
 
@@ -69,10 +70,21 @@ inline void bind_to_device(int fd, std::string const& iface)
 /// is far above any worst-case-latency window yet rejects INT64-scale
 /// garbage; `rx_wire` is the receiver's local wire-clock ns for the
 /// datagram.
-[[nodiscard]] inline auto presentation_time_plausible(int64_t pt_ns, int64_t rx_wire_ns) noexcept -> bool
+[[nodiscard]] constexpr auto presentation_time_plausible(WireTime const pt, WireTime const rx_wire) noexcept -> bool
 {
-    constexpr int64_t max_ahead_ns = 5'000'000'000;  // 5 s
-    return pt_ns >= 0 && pt_ns <= rx_wire_ns + max_ahead_ns;
+    constexpr realtime::Nanoseconds MAX_AHEAD{5'000'000'000};  // 5 s
+    if (pt.time_since_epoch() < realtime::Nanoseconds::zero()) {
+        return false;
+    }
+    // With no latest time that can be held, every time that can be is before it.
+    auto const latest = realtime::checked_add(rx_wire.time_since_epoch(), MAX_AHEAD);
+    return !latest.has_value() || (pt.time_since_epoch() <= *latest);
+}
+
+/// The same question in counts of nanoseconds, the form that came first.
+[[nodiscard]] constexpr auto presentation_time_plausible(int64_t const pt_ns, int64_t const rx_wire_ns) noexcept -> bool
+{
+    return presentation_time_plausible(WireTimeline::from_ns(pt_ns), WireTimeline::from_ns(rx_wire_ns));
 }
 
 /// Join an IPv4 multicast group on `fd` and configure outgoing TTL +

@@ -4,10 +4,13 @@
 #include "statusbar/udptun/udptun_loss_snapshot.hpp"
 
 #include "statusbar/itc/itc_atomic_triple_buffer.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/test/test.hpp"
+#include "statusbar/udptun/udptun_wire_time.hpp"
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <thread>
 
 using namespace statusbar;
@@ -78,6 +81,59 @@ TEST(udptun_loss_snapshot, the_reporter_sees_one_publish_at_a_time)
 
     EXPECT_EQ(torn.load(), 0U);
     EXPECT_TRUE(reads.load() > 0U);
+}
+
+// The same figures asked for by name: an instant of CLOCK_MONOTONIC_RAW, a length of time and a
+// wire time, where the counted form takes three numbers side by side. The history is on RAW
+// time and the slots on wire time, here years apart as they are in a session.
+TEST(udptun_loss_snapshot, takes_the_figures_told_by_name)
+{
+    using realtime::MonotonicRawClock;
+    using realtime::Nanoseconds;
+    using udptun::WireTimeline;
+    constexpr int64_t ms = 1'000'000;
+    constexpr int64_t wire_base = 1'700'000'000'000'000'000;
+    udptun::TxHistory history{};
+    udptun::RedundantRxTracker redundancy{Nanoseconds{ms}};
+    for (int64_t i = 0; i < 10; ++i) {
+        history.record(MonotonicRawClock::from_ns(i * ms), static_cast<uint64_t>(i + 1));
+        if (i != 5 && i != 7) {
+            redundancy.on_primary(WireTimeline::from_ns(wire_base + (i * ms)));
+        }
+    }
+    EXPECT_TRUE(redundancy.on_redundant(WireTimeline::from_ns(wire_base + (5 * ms))));
+    auto const snap = udptun::take_loss_snapshot(
+        history,
+        redundancy,
+        {.sent_total = 10,
+         .now = MonotonicRawClock::from_ns(10 * ms),
+         .grace = Nanoseconds{3 * ms},
+         .latest_pt = WireTimeline::from_ns(wire_base + (12 * ms))});
+    EXPECT_EQ(snap.sent_total, 10U);
+    EXPECT_EQ(snap.sent_at_cutoff, 8U);
+    EXPECT_EQ(snap.primary_received, 8U);
+    EXPECT_EQ(snap.recovered, 1U);
+    EXPECT_EQ(snap.true_loss, 1U);
+}
+
+// A grace so long that the cutoff is before the first instant the clock can hold: no send is
+// that old, and no difference is taken that does not fit.
+TEST(udptun_loss_snapshot, a_cutoff_too_early_to_hold_is_before_every_send)
+{
+    using realtime::MonotonicRawClock;
+    using realtime::Nanoseconds;
+    udptun::TxHistory history{};
+    udptun::RedundantRxTracker redundancy{Nanoseconds{1'000'000}};
+    history.record(MonotonicRawClock::from_ns(std::numeric_limits<int64_t>::min()), 1);
+    auto const snap = udptun::take_loss_snapshot(
+        history,
+        redundancy,
+        {.sent_total = 1,
+         .now = MonotonicRawClock::from_ns(-5),
+         .grace = Nanoseconds{std::numeric_limits<int64_t>::max()},
+         .latest_pt = udptun::WireTimeline::from_ns(0)});
+    EXPECT_EQ(snap.sent_at_cutoff, 0U);
+    EXPECT_EQ(snap.sent_total, 1U);
 }
 
 TEST_MAIN(statusbar_udptun, udptun_loss_snapshot_test)

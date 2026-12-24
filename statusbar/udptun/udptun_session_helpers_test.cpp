@@ -10,7 +10,9 @@
 #include "statusbar/udptun/udptun_session_helpers.hpp"
 
 #include "statusbar/net/net.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/test/test.hpp"
+#include "statusbar/udptun/udptun_wire_time.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -270,6 +272,29 @@ TEST(bridge_stability, a_window_of_one_is_stable_from_the_second_anchor)
     udptun::BridgeStabilityWindow window{0, 0, 0};
     EXPECT_FALSE(window.add(1, 5'000'000, 900));
     EXPECT_TRUE(window.add(2, -5'000'000, -900));
+}
+
+// The typed form asks the same of two wire times.
+TEST(session_helpers, a_wire_time_is_plausible_from_zero_to_five_seconds_past_the_arrival)
+{
+    using udptun::WireTimeline;
+    auto const rx = WireTimeline::from_ns(1'800'000'000'000'000'000);
+    EXPECT_TRUE(udptun::presentation_time_plausible(WireTimeline::from_ns(0), rx));
+    EXPECT_TRUE(udptun::presentation_time_plausible(rx, rx));
+    EXPECT_TRUE(udptun::presentation_time_plausible(rx + realtime::Nanoseconds{5'000'000'000}, rx));
+    EXPECT_FALSE(udptun::presentation_time_plausible(rx + realtime::Nanoseconds{5'000'000'001}, rx));
+    EXPECT_FALSE(udptun::presentation_time_plausible(WireTimeline::from_ns(-1), rx));
+}
+
+// An arrival within five seconds of the largest time there is: the ceiling cannot be held, and
+// no sum is made that does not fit. Every time from zero up is before it.
+TEST(session_helpers, the_ceiling_past_the_largest_time_is_not_summed)
+{
+    constexpr int64_t last = std::numeric_limits<int64_t>::max();
+    EXPECT_TRUE(udptun::presentation_time_plausible(last, last));
+    EXPECT_TRUE(udptun::presentation_time_plausible(last, last - 4'000'000'000));
+    EXPECT_FALSE(udptun::presentation_time_plausible(last, last - 5'000'000'001));
+    EXPECT_FALSE(udptun::presentation_time_plausible(-1, last));
 }
 
 TEST_MAIN(statusbar_udptun, udptun_session_helpers_test)

@@ -3,6 +3,7 @@
 
 #include "statusbar/udptun/udptun_tx_history.hpp"
 
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/test/test.hpp"
 
 using namespace statusbar;
@@ -41,6 +42,18 @@ TEST(udptun_tx_history, ring_wraps_and_drops_oldest)
     EXPECT_EQ(h.sent_count_at_or_before(last_ts), uint64_t{udptun::TxHistory::capacity + 100});
 
     EXPECT_EQ(h.sent_count_at_or_before(0), uint64_t{0});
+}
+
+TEST(udptun_tx_history, records_and_counts_by_an_instant)
+{
+    using realtime::MonotonicRawClock;
+    udptun::TxHistory h;
+    h.record(MonotonicRawClock::from_ns(100), 1);
+    h.record(MonotonicRawClock::from_ns(200), 2);
+    EXPECT_EQ(h.sent_count_at_or_before(MonotonicRawClock::from_ns(99)), uint64_t{0});
+    EXPECT_EQ(h.sent_count_at_or_before(MonotonicRawClock::from_ns(150)), uint64_t{1});
+    EXPECT_EQ(h.sent_count_at_or_before(MonotonicRawClock::from_ns(200)), uint64_t{2});
+    EXPECT_EQ(h.sent_count_at_or_before(200), uint64_t{2});  // the counted form reads the same history
 }
 
 TEST_MAIN(statusbar_udptun, udptun_tx_history_test)

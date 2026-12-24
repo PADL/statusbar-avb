@@ -3,6 +3,7 @@
 
 #include "statusbar/udptun/udptun_redundant_rx.hpp"
 
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <cstdint>
@@ -354,6 +355,26 @@ TEST(udptun_redundant_rx, a_scan_after_a_restart_waits_for_the_first_arrival)
     t.scan(pt_of(5'000), 0);
     t.flush_all(pt_of(5'000));
     EXPECT_EQ(t.true_loss(), uint64_t{0});
+}
+
+// The typed forms: presentation times on the wire's timeline and lengths of time. They are the
+// same tracker as the counted forms.
+TEST(udptun_redundant_rx, arrivals_and_scans_by_a_wire_time)
+{
+    using udptun::WireTimeline;
+    udptun::RedundantRxTracker t{realtime::Nanoseconds{slot_ns}};
+    t.on_primary(WireTimeline::from_ns(pt_of(10)));
+    EXPECT_TRUE(t.on_redundant(WireTimeline::from_ns(pt_of(11))));
+    t.on_primary(WireTimeline::from_ns(pt_of(13)));                             // 12 missing
+    t.scan(WireTimeline::from_ns(pt_of(13)), realtime::Nanoseconds{pt_of(2)});  // cutoff 11: only 10 retired
+    EXPECT_EQ(t.pending_count(), size_t{2});
+    t.scan(WireTimeline::from_ns(pt_of(13)), realtime::Nanoseconds{0});
+    EXPECT_EQ(t.recovered(), uint64_t{1});
+    EXPECT_EQ(t.true_loss(), uint64_t{1});
+    t.flush_all(WireTimeline::from_ns(pt_of(14)));  // 13 held, 14 never came
+    EXPECT_EQ(t.primary_received(), uint64_t{2});
+    EXPECT_EQ(t.true_loss(), uint64_t{2});
+    EXPECT_EQ(t.pending_count(), size_t{0});
 }
 
 TEST_MAIN(statusbar_udptun, udptun_redundant_rx_test)

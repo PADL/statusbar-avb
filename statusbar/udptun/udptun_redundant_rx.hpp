@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "statusbar/container/container_presentation_slot_map.hpp"
+#include "statusbar/udptun/udptun_wire_time.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +57,30 @@ class RedundantRxTracker
     ///        maps to one slot; the retirement cursor steps by this
     ///        amount.
     explicit RedundantRxTracker(int64_t slot_width_ns) noexcept;
+
+    /// @param slot_width The sender's transmit interval: one presentation
+    ///        time in each, and one slot for it
+    explicit RedundantRxTracker(realtime::Nanoseconds const slot_width) noexcept
+        : RedundantRxTracker{slot_width.count()}
+    {}
+
+    /// A primary packet stamped @p pt arrived (see on_primary(int64_t)).
+    void on_primary(WireTime const pt) noexcept { on_primary(WireTimeline::to_ns(pt)); }
+
+    /// A redundant packet stamped @p pt arrived.
+    /// @return True when it is the first arrival of any kind for that time: it rescued a primary
+    [[nodiscard]] auto on_redundant(WireTime const pt) noexcept -> bool { return on_redundant(WireTimeline::to_ns(pt)); }
+
+    /// Retire every slot that lies at least @p grace behind @p latest_pt
+    /// (see scan(int64_t, int64_t)). A presentation time and a length of
+    /// time: the two cannot be passed in each other's place.
+    void scan(WireTime const latest_pt, realtime::Nanoseconds const grace) noexcept
+    {
+        scan(WireTimeline::to_ns(latest_pt), grace.count());
+    }
+
+    /// Retire every slot up to and including the one that owns @p end_pt.
+    void flush_all(WireTime const end_pt) noexcept { flush_all(WireTimeline::to_ns(end_pt)); }
 
     /// Record a primary arrival at presentation time `pt_ns`.
     /// Increments `primary_received()`. Idempotent within a slot —

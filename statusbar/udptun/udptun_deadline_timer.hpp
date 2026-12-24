@@ -10,17 +10,51 @@
 /// timeout. After `poll()` returns, the loop calls `consume_due` to
 /// retire any pending ticks.
 
+#include "statusbar/realtime/realtime_clock.hpp"
+
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <optional>
 
 namespace statusbar::udptun {
 
 /// A periodic deadline driven by monotonic time. Construct disabled by
 /// default; call `arm` to set the interval and starting time.
+///
+/// The times are CLOCK_MONOTONIC_RAW instants and the timer is told them:
+/// it reads no clock. The forms that take counts of nanoseconds came first
+/// and do the same.
 class DeadlineTimer
 {
   public:
+    using time_point = realtime::MonotonicRawClock::time_point;
+
     constexpr DeadlineTimer() noexcept = default;
+
+    /// Set the period and the time of the first firing. An interval of
+    /// zero or less leaves the timer disarmed.
+    /// @param first_fire When the timer first fires
+    /// @param interval The time from one firing to the next
+    constexpr void arm(time_point const first_fire, realtime::Nanoseconds const interval) noexcept
+    {
+        arm(realtime::MonotonicRawClock::to_ns(first_fire), interval.count());
+    }
+
+    /// When the timer fires next: nothing while it is disarmed.
+    [[nodiscard]] constexpr auto next_deadline() const noexcept -> std::optional<time_point>
+    {
+        return armed() ? std::optional<time_point>{realtime::MonotonicRawClock::from_ns(next_ns_)} : std::nullopt;
+    }
+
+    /// When @p now is at or past the deadline, move the deadline on by as
+    /// many intervals as have passed and say how many. Otherwise 0, and
+    /// nothing changes.
+    /// @param now The time now
+    [[nodiscard]] constexpr auto consume_due(time_point const now) noexcept -> int
+    {
+        return consume_due(realtime::MonotonicRawClock::to_ns(now));
+    }
 
     /// Set the period (in nanoseconds) and the wall time of the first
     /// firing. interval_ns == 0 leaves the timer disabled. After arm,
@@ -68,6 +102,13 @@ class DeadlineTimer
     int64_t next_ns_{disabled_value};
 };
 
+/// A length of time of zero or more in whole milliseconds, rounded up,
+/// without a sum that might not fit.
+[[nodiscard]] constexpr auto whole_milliseconds_up(realtime::Nanoseconds const length) noexcept -> int64_t
+{
+    return (length.count() / 1'000'000) + (((length.count() % 1'000'000) != 0) ? 1 : 0);
+}
+
 /// Compute the `poll()` timeout in milliseconds that fires the soonest
 /// among an arbitrary set of deadlines, clamped to `[0, max_ms]`. Pass
 /// each timer's `next_deadline_ns()` plus a default ceiling. Returns
@@ -77,15 +118,41 @@ class DeadlineTimer
     if (earliest_deadline_ns >= DeadlineTimer::disabled_value) {
         return max_ms;
     }
-    int64_t const remaining_ns = earliest_deadline_ns - now_ns;
-    if (remaining_ns <= 0) {
+    if (earliest_deadline_ns <= now_ns) {
         return 0;
     }
-    int64_t const remaining_ms = (remaining_ns + 999'999) / 1'000'000;
-    if (remaining_ms > static_cast<int64_t>(max_ms)) {
-        return max_ms;
+    // The deadline is after now. A distance too long to hold is longer than any wait.
+    auto const remaining = realtime::checked_subtract(realtime::Nanoseconds{earliest_deadline_ns}, realtime::Nanoseconds{now_ns});
+    int64_t const remaining_ms = remaining ? whole_milliseconds_up(*remaining) : std::numeric_limits<int64_t>::max();
+    return static_cast<int>(std::min(remaining_ms, static_cast<int64_t>(max_ms)));
+}
+
+/// The earlier of two deadlines, where either may be none (a disarmed
+/// timer's): none only when both are.
+[[nodiscard]] constexpr auto earlier_deadline(
+    std::optional<DeadlineTimer::time_point> const a, std::optional<DeadlineTimer::time_point> const b) noexcept
+    -> std::optional<DeadlineTimer::time_point>
+{
+    if (!a.has_value() || !b.has_value()) {
+        return a.has_value() ? a : b;
     }
-    return static_cast<int>(remaining_ms);
+    return std::min(*a, *b);
+}
+
+/// The `poll()` timeout in milliseconds that ends at @p earliest_deadline,
+/// rounded up and clamped to `[0, max_ms]`. With no deadline it is
+/// @p max_ms.
+/// @param now The time now
+/// @param earliest_deadline The soonest deadline among the timers, or none
+/// @param max_ms The longest wait
+[[nodiscard]] inline auto deadline_to_poll_timeout_ms(
+    DeadlineTimer::time_point const now,
+    std::optional<DeadlineTimer::time_point> const earliest_deadline,
+    int const max_ms) noexcept -> int
+{
+    using realtime::MonotonicRawClock;
+    int64_t const deadline_ns = earliest_deadline ? MonotonicRawClock::to_ns(*earliest_deadline) : DeadlineTimer::disabled_value;
+    return deadline_to_poll_timeout_ms(MonotonicRawClock::to_ns(now), deadline_ns, max_ms);
 }
 
 }  // namespace statusbar::udptun
