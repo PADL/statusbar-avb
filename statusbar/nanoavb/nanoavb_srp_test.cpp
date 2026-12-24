@@ -8,6 +8,7 @@
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/srp/srp_msrp_carried_test_support.hpp"
+#include "statusbar/srp/srp_msrp_test_support.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/tsn/tsn.hpp"
 
@@ -2615,6 +2616,29 @@ TEST(nanoavb_srp_msrp, a_listener_already_registered_declares_the_talker_without
     (void)link.talker.talker_advertise(link.info(), link.now);
     EXPECT_EQ(link.state(), TalkerReservationState::Advertising);
     link.run(ROUNDS_PER_SECOND);
+    EXPECT_TRUE(link.registered());
+}
+
+// A bridge's Listener vector with Ignore in our place (IEEE 802.1Q-2022 Clause
+// 35.2.2.7.2 a) wants nothing of us: the bridge never sees our Talker Advertise.
+// The same vector with a Ready there declares it.
+TEST(nanoavb_srp_msrp, an_ignore_in_a_bridges_listener_vector_declares_no_talker)
+{
+    using statusbar::srp::msrp::ListenerDeclaration;
+    TalkerLink link{};
+    (void)link.talker.talker_advertise(link.info(), link.now);
+    statusbar::srp::msrp::ListenerFirstValue const before_ours{
+        .stream_id = statusbar::tsn::StreamId{link.sid.get_system_address(), static_cast<uint16_t>(link.sid.get_unique_id() - 1)}};
+    std::array const gap{ListenerDeclaration::Ready, ListenerDeclaration::Ignore, ListenerDeclaration::Ready};
+    link.talker.receive_packet(statusbar::srp::msrp::listener_vector_pdu(before_ours, gap), link.now);
+    link.run(20 * ROUNDS_PER_SECOND);  // past the bridge's LeaveAll, which asks for every declaration again
+    EXPECT_EQ(link.state(), TalkerReservationState::Waiting);
+    EXPECT_FALSE(link.registered());
+
+    std::array const wanted{ListenerDeclaration::Ready, ListenerDeclaration::Ready, ListenerDeclaration::Ready};
+    link.talker.receive_packet(statusbar::srp::msrp::listener_vector_pdu(before_ours, wanted), link.now);
+    link.run(2);  // the tick that follows the demand, and the bridge's receipt of the declaration
+    EXPECT_EQ(link.state(), TalkerReservationState::Advertising);
     EXPECT_TRUE(link.registered());
 }
 
