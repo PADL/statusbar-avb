@@ -43,9 +43,11 @@
 #include "statusbar/udptun/udptun_redundant_rx.hpp"
 #include "statusbar/udptun/udptun_redundant_tx.hpp"
 #include "statusbar/udptun/udptun_report.hpp"
+#include "statusbar/udptun/udptun_self_timeline.hpp"
 #include "statusbar/udptun/udptun_session_helpers.hpp"
 #include "statusbar/udptun/udptun_stats.hpp"
 #include "statusbar/udptun/udptun_time_source.hpp"
+#include "statusbar/udptun/udptun_tx_cursor.hpp"
 #include "statusbar/udptun/udptun_tx_history.hpp"
 #include "statusbar/udptun/udptun_wire_clock.hpp"
 
@@ -164,7 +166,30 @@ struct RxContext
     /// self_redundancy_.scan. Atomic so the reporter thread can read
     /// it lockless from outside the RX-driving thread.
     statusbar::itc::Published<int64_t>& last_rx_pt_ns;
+    /// Which of our own packets can be measured when they come back (see
+    /// SelfPacketTimeline). One stamped before the wire clock moved to the
+    /// timeline it arrives on is discarded. Null measures every one.
+    SelfPacketTimeline const* self_timeline{nullptr};
 };
+
+/// The packet about to be sent, numbered @p sequence, is stamped on the
+/// wire timeline @p epoch. When that is another than the last packet's,
+/// what the receive side holds belongs to the old timeline: the loss
+/// tracker starts afresh and the scan reference is cleared. Our packets
+/// still on their way are discarded as they arrive (SelfPacketTimeline).
+/// @param timeline Which of our packets were stamped on which timeline
+/// @param rx The receive side of the same session
+/// @param sequence The sequence number of the packet about to be sent
+/// @param epoch The timeline of the wire time it is stamped with
+inline void follow_wire_timeline(
+    SelfPacketTimeline& timeline, RxContext const& rx, uint32_t const sequence, uint64_t const epoch) noexcept
+{
+    if (!timeline.stamped(sequence, epoch)) {
+        return;
+    }
+    rx.self_redundancy.restart();
+    rx.last_rx_pt_ns.publish(0);
+}
 
 /// Build and send the redundant copy: replays the primary's `sequence`
 /// and `presentation_time_ns` from `replay` but stamps with the
@@ -315,37 +340,52 @@ void route_self_pair_packet(
     ctx.rtt_stats.record(rtt_ns);
 }
 
-/// Decode one received datagram and dispatch it. Pre-sync packets are
-/// discarded (the wire-time source is unreliable before the first sync).
-/// Remote redundant duplicates are silently dropped to avoid
-/// double-counting in the per-source list. `rx_mraw` is the
-/// CLOCK_MONOTONIC_RAW timestamp sampled at the start of the current
-/// drain loop; all packets in one drain share the same value. Drain
-/// quantisation is bounded by one wan_timer tick (default 1 ms).
-template <Codec C>
-void process_one_rx_datagram(
-    C const& codec, RxContext const& ctx, std::span<uint8_t const> bytes, bool synced, int64_t rx_mraw) noexcept
+/// Whether @p role is one of our own packets coming back.
+[[nodiscard]] constexpr auto is_self_role(PacketRole const role) noexcept -> bool
 {
-    if (!synced) {
-        return;
+    return (role == PacketRole::SelfPrimary) || (role == PacketRole::SelfRedundant) || (role == PacketRole::SelfLegacy);
+}
+
+/// Whether the stamp of the decoded packet @p pkt can be measured against
+/// @p rx_wire, the wire time it arrived at.
+///
+/// Layer 2: the presentation time is attacker-controlled wire data. It keys
+/// the redundancy slot map (negative -> out-of-bounds index) and drives
+/// self_redundancy_.scan via last_rx_pt. Anything not plausibly a real
+/// GPS-TAI PT is turned away before it is used anywhere. (See
+/// presentation_time_plausible.)
+///
+/// Our own packet, stamped before the wire clock moved to the timeline it
+/// arrives on, is turned away too: its stamp and its arrival cannot be
+/// compared, and it must not reach the scan reference, the round trip
+/// figures or the loss tracker.
+template <Codec C>
+[[nodiscard]] auto rx_stamp_measurable(
+    C const& codec, RxContext const& ctx, typename C::DecodedPacket const& pkt, BoundedWireTime const& rx_wire) noexcept -> bool
+{
+    if (!presentation_time_plausible(codec.tx_gptp_ns(pkt), WireTimeline::to_ns(rx_wire.time))) {
+        return false;
     }
-    auto pkt_or = codec.decode(bytes);
-    if (!pkt_or.has_value()) {
-        ctx.tracker.increment_dropped_invalid();
-        return;
-    }
-    auto const& pkt = *pkt_or;
-    int64_t const rx_gptp = ctx.clock.wire_ns(rx_mraw);
+    bool const ours = is_self_role(codec.classify(pkt, ctx.my_pair_id));
+    return !ours || (ctx.self_timeline == nullptr) || ctx.self_timeline->measurable(codec.sequence(pkt), rx_wire.epoch);
+}
+
+/// Measure one decoded packet whose stamp can be measured
+/// (rx_stamp_measurable) and dispatch it: the scan reference, the record
+/// for the CSV stream, and the figures of its role. Remote redundant
+/// duplicates are silently dropped to avoid double-counting in the
+/// per-source list.
+/// @param rx_mraw The CLOCK_MONOTONIC_RAW instant the packet was received at
+/// @param rx_gptp The wire time at that instant
+template <Codec C>
+void measure_rx_packet(
+    C const& codec,
+    RxContext const& ctx,
+    typename C::DecodedPacket const& pkt,
+    int64_t const rx_mraw,
+    int64_t const rx_gptp) noexcept
+{
     int64_t const presentation_time_ns = codec.tx_gptp_ns(pkt);
-    // Layer 2: the presentation time is attacker-controlled wire data. It
-    // keys the redundancy slot map (negative -> out-of-bounds index) and
-    // drives self_redundancy_.scan via last_rx_pt (absurdly-future ->
-    // near-infinite loop). Reject anything not plausibly a real GPS-TAI PT
-    // before it is used anywhere. (See presentation_time_plausible.)
-    if (!presentation_time_plausible(presentation_time_ns, rx_gptp)) {
-        ctx.tracker.increment_dropped_invalid();
-        return;
-    }
     if (int64_t const prev = ctx.last_rx_pt_ns.load(); presentation_time_ns > prev) {
         ctx.last_rx_pt_ns.publish(presentation_time_ns);
     }
@@ -393,6 +433,33 @@ void process_one_rx_datagram(
                 codec.sender_id(pkt), codec.sequence(pkt), latency_for_csv, rx_gptp, codec.announced_interval_us(pkt));
             return;
     }
+}
+
+/// Decode one received datagram and dispatch it. Pre-sync packets are
+/// discarded (the wire-time source is unreliable before the first sync).
+/// A datagram that does not decode, or whose stamp cannot be measured
+/// (rx_stamp_measurable), is counted as invalid. `rx_mraw` is the
+/// CLOCK_MONOTONIC_RAW timestamp sampled at the start of the current
+/// drain loop; all packets in one drain share the same value. Drain
+/// quantisation is bounded by one wan_timer tick (default 1 ms).
+template <Codec C>
+void process_one_rx_datagram(
+    C const& codec, RxContext const& ctx, std::span<uint8_t const> bytes, bool synced, int64_t rx_mraw) noexcept
+{
+    if (!synced) {
+        return;
+    }
+    auto pkt_or = codec.decode(bytes);
+    if (!pkt_or.has_value()) {
+        ctx.tracker.increment_dropped_invalid();
+        return;
+    }
+    BoundedWireTime const rx_wire = ctx.clock.wire(realtime::MonotonicRawClock::from_ns(rx_mraw));
+    if (!rx_stamp_measurable(codec, ctx, *pkt_or, rx_wire)) {
+        ctx.tracker.increment_dropped_invalid();
+        return;
+    }
+    measure_rx_packet(codec, ctx, *pkt_or, rx_mraw, WireTimeline::to_ns(rx_wire.time));
 }
 
 /// One datagram taken from a socket.
@@ -791,7 +858,7 @@ class Session
                 continue;
             }
             bool const usable = serve_ready(fds, rx_ctx);
-            serve_timers(tx_ctx, usable);
+            serve_timers(tx_ctx, rx_ctx, usable);
         }
     }
 
@@ -830,16 +897,30 @@ class Session
 
     /// The polling loop's due work: the periodic samples, a packet when the
     /// TX timer fired, the report when its timer did.
-    void serve_timers(TxContext const& tx_ctx, bool const usable) noexcept
+    void serve_timers(TxContext const& tx_ctx, RxContext const& rx_ctx, bool const usable) noexcept
     {
         int64_t const now_mraw = realtime::read_monotonic_raw_ns();
         periodic_samples(now_mraw);
         if (tx_timer_.consume_due(now_mraw) > 0) {
-            send_packet(codec_, tx_ctx, sequence_, usable, read_now());
+            // The clocks are read whether or not a packet goes out: nothing
+            // is sent while they are outside the user's limits.
+            realtime::MonotonicRawClock::time_point const now = read_now();
+            if (usable) {
+                send_stamped(tx_ctx, rx_ctx, now);
+            }
         }
         if (report_timer_.consume_due(now_mraw) > 0) {
             handle_report_tick();
         }
+    }
+
+    /// Stamp one packet with the wire time at @p now and send it. The
+    /// wire time names its timeline, which is followed first.
+    void send_stamped(TxContext const& tx_ctx, RxContext const& rx_ctx, realtime::MonotonicRawClock::time_point const now) noexcept
+    {
+        BoundedWireTime const wire = clock_.wire(now);
+        follow_wire_timeline(self_timeline_, rx_ctx, sequence_.load(std::memory_order_relaxed), wire.epoch);
+        send_packet_at_gptp(codec_, tx_ctx, sequence_, WireTimeline::to_ns(wire.time), now);
     }
 
 #if defined(__linux__)
@@ -848,12 +929,12 @@ class Session
     /// deadlines, and never does IO. Each tick:
     ///   1. Non-blocking poll(timeout=0) over gPTP + udp fds; dispatch.
     ///   2. gptp_session_->tick(now) (no-op in ptp4l mode).
-    ///   3. If the scheduled master time has reached `next_tx_gptp_ns_`,
-    ///      send a primary + redundant pair and advance the cursor by
-    ///      cfg.tx_interval_us. This decouples the TX cadence from the
-    ///      tick cadence: --wan_timer.period_ns=1000000 plus
-    ///      --tx-interval-us=100000 means "drain RX every 1ms,
-    ///      transmit every 100ms".
+    ///   3. If the master time has reached the TX cursor, send a
+    ///      primary + redundant pair and move the cursor to the next
+    ///      multiple of cfg.tx_interval_us (see TxCursor). This
+    ///      decouples the TX cadence from the tick cadence:
+    ///      --wan_timer.period_ns=1000000 plus --tx-interval-us=100000
+    ///      means "drain RX every 1ms, transmit every 100ms".
     ///
     /// The clock under the realtime::Timer differs by mode:
     ///   - gptp-slave: LineClock<GptpClock<0>> on the rated line of the
@@ -878,11 +959,10 @@ class Session
 
         int64_t const tx_interval_ns = static_cast<int64_t>(cfg_.tx_interval_us) * 1'000;
 
-        // Anchor the first TX deadline at the next tx-interval boundary
-        // in master time. Subsequent TXs advance by tx_interval_ns each.
-        // tx_interval_ns == 0 disables TX entirely (RX-only run).
-        int64_t const start_master_ns = consume_master_ns();
-        next_tx_gptp_ns_ = (tx_interval_ns > 0) ? (((start_master_ns / tx_interval_ns) + 1) * tx_interval_ns) : INT64_MAX;
+        // The first TX is due at the next tx-interval boundary in master
+        // time, and each one after it at the next. tx_interval_ns == 0
+        // disables TX entirely (RX-only run).
+        tx_cursor_.start(realtime::GptpClock0::from_ns(consume_master_ns()), realtime::Nanoseconds{tx_interval_ns});
 
         if (gptp_session_.has_value()) {
             run_realtime_with_adapter(stop, tx_interval_ns, LineClock<GptpClock<0>>{gptp_session_->bridge().gptp_line()});
@@ -990,7 +1070,7 @@ class Session
         bool const usable = drain_ready(rx_ctx);
         periodic_samples(realtime::read_monotonic_raw_ns());
         if (tx_interval_ns > 0 && usable) {
-            send_if_due(tx_ctx, tx_interval_ns);
+            send_if_due(tx_ctx, rx_ctx);
         }
         duration_gate(event, monitor_ptr, stop, *tripwire_start_ns);
     }
@@ -1033,7 +1113,7 @@ class Session
 
     /// Send the next primary packet when the master clock has reached the
     /// TX cursor.
-    void send_if_due(TxContext const& tx_ctx, int64_t const tx_interval_ns) noexcept
+    void send_if_due(TxContext const& tx_ctx, RxContext const& rx_ctx) noexcept
     {
         // Use the bridge's live master-clock reading, not
         // the event's scheduled.time. realtime::Timer's scheduled
@@ -1057,11 +1137,8 @@ class Session
         // In master mode clock_ and master_clock_ share one line, so
         // this also makes RT-mode TX match the portable polling path
         // (send_packet, which stamps via ctx.clock.wire(now)).
-        int64_t const sched_gptp_ns = consume_master_ns();
-        if (sched_gptp_ns >= next_tx_gptp_ns_) {
-            realtime::MonotonicRawClock::time_point const now = read_now();
-            send_packet_at_gptp(codec_, tx_ctx, sequence_, WireTimeline::to_ns(clock_.wire(now).time), now);
-            next_tx_gptp_ns_ += tx_interval_ns;
+        if (tx_cursor_.due(realtime::GptpClock0::from_ns(consume_master_ns()))) {
+            send_stamped(tx_ctx, rx_ctx, read_now());
         }
     }
 
@@ -1405,6 +1482,7 @@ class Session
             .self_redundancy = self_redundancy_,
             .csv_sink = record_sink_.sink(),
             .last_rx_pt_ns = last_rx_pt_,
+            .self_timeline = &self_timeline_,
         };
     }
 
@@ -1898,11 +1976,14 @@ class Session
     RedundantRxTracker self_redundancy_;
     statusbar::itc::TelemetryCounter<uint64_t> tx_failures_{};
     std::atomic<uint32_t> sequence_{0};
-    /// Gptp-domain deadline for the next TX. Updated by the RT
-    /// callback only; not accessed cross-thread. Initialized in
-    /// run_realtime() to the first tx_interval boundary after
-    /// session start.
-    int64_t next_tx_gptp_ns_{INT64_MAX};
+    /// When the next TX is due on the master's clock. Used by the RT
+    /// callback only; not accessed cross-thread. Started in
+    /// run_realtime() at the first tx_interval boundary after session
+    /// start.
+    TxCursor<realtime::GptpClock0> tx_cursor_{};
+    /// Which of our own packets were stamped on the wire timeline we
+    /// stamp on now. Packet thread only.
+    SelfPacketTimeline self_timeline_{};
     int64_t start_mraw_{0};
     /// Most recently stamped PT (set by send_packet via TxContext).
     /// Used as the upper bound for self_redundancy_.flush_all.

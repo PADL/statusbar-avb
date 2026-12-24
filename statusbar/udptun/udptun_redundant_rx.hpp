@@ -32,15 +32,24 @@ namespace statusbar::udptun {
 /// Storage is `container::PresentationSlotMap<Coverage, capacity>`
 /// (Capacity × (8 + 1) bytes ≈ 72 KB). Caller-supplied `slot_width_ns`
 /// (= sender's tx_interval_ns) maps PTs to slot indices.
+///
+/// The slots not yet retired always lie within `capacity` slots of the
+/// retirement cursor. An arrival further ahead than that first retires
+/// the slots it would overwrite, so their outcomes are counted and not
+/// lost. Retiring any number of slots looks at `capacity` of them at
+/// most: the ones beyond hold nothing and are counted as lost in one
+/// step, so a presentation time far ahead of the cursor costs the same
+/// as one a little ahead.
+///
+/// The presentation times belong to one timeline. When the clock they
+/// are stamped from moves to another, restart() forgets the slots and
+/// the cursor and keeps the counts.
 class RedundantRxTracker
 {
   public:
     /// Slot map capacity. At slot_width = tx_interval = 1 ms this
     /// covers 8.192 s of recent PT history; at 100 ms intervals it
-    /// covers 819 s. Scan must be called frequently enough that the
-    /// retirement cursor advances at least one slot per `capacity`
-    /// slot_widths of real time, otherwise wrap-around will overwrite
-    /// un-retired slots and outcomes will be lost.
+    /// covers 819 s.
     static constexpr size_t capacity = 8192;
 
     /// @param slot_width_ns The sender's tx_interval_ns. Each PT-cycle
@@ -65,13 +74,21 @@ class RedundantRxTracker
     /// PT is at least `slot_width_ns_` past `(latest_pt_ns - grace_ns)`.
     /// Each retired slot tallies into one of: primary-only (already
     /// counted at receive — no extra count here), redundant-only
-    /// (++recovered_), or empty (++true_loss_).
+    /// (++recovered_), or empty (++true_loss_). The work is bounded by
+    /// `capacity` however far the cursor moves.
     void scan(int64_t latest_pt_ns, int64_t grace_ns) noexcept;
 
     /// Final flush. Walks the retirement cursor through every PT up to
     /// and including `end_pt_ns` (the sender's last stamped PT). Any
     /// expected slot left empty at end-of-run is counted as true loss.
+    /// Bounded as scan() is.
     void flush_all(int64_t end_pt_ns) noexcept;
+
+    /// The presentation times that come next are on another timeline.
+    /// The slots held and the cursor are forgotten: what was not yet
+    /// retired is not counted, and the next arrival starts the cursor
+    /// afresh. The counts stay.
+    void restart() noexcept;
 
     [[nodiscard]] auto primary_received() const noexcept -> uint64_t { return primary_received_; }
     [[nodiscard]] auto redundant_received() const noexcept -> uint64_t { return redundant_received_; }
@@ -86,14 +103,16 @@ class RedundantRxTracker
         bool redundant_received{false};
     };
 
-    [[nodiscard]] auto quantize(int64_t pt_ns) const noexcept -> int64_t { return (pt_ns / slot_width_ns_) * slot_width_ns_; }
+    /// The number of the slot that owns @p pt_ns, counted from time zero.
+    [[nodiscard]] auto slot_of(int64_t pt_ns) const noexcept -> int64_t { return pt_ns / slot_width_ns_; }
 
-    void retire_slot(int64_t pt_ns) noexcept;
-    void initialize_cursor_if_needed(int64_t pt_ns) noexcept;
+    void retire_slot(int64_t slot) noexcept;
+    void retire_up_to(int64_t end_slot) noexcept;
+    void make_room_for(int64_t pt_ns) noexcept;
 
     container::PresentationSlotMap<Coverage, capacity> map_;
     int64_t slot_width_ns_;
-    int64_t cursor_pt_{0};  ///< quantized PT of the next slot to retire
+    int64_t cursor_slot_{0};  ///< number of the next slot to retire
     bool cursor_initialized_{false};
     uint64_t primary_received_{0};
     uint64_t redundant_received_{0};

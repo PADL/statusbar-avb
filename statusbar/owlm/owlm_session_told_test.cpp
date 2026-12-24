@@ -112,6 +112,7 @@ struct Receiver
     udptun::LatencyStats rtt{stats::AtomicHistogramConfig{.low_ns = 0, .high_ns = 256 * MILLISECOND, .bin_width_ns = MILLISECOND}};
     udptun::RedundantRxTracker redundancy{MILLISECOND};
     itc::Published<int64_t> last_stamp{};
+    udptun::SelfPacketTimeline timeline{};
     owlm::OwlmCodec codec{};
 
     [[nodiscard]] auto context(int64_t const peer_tai_offset_ns = 0) -> udptun::RxContext
@@ -128,7 +129,16 @@ struct Receiver
             .rtt_stats = rtt,
             .self_redundancy = redundancy,
             .csv_sink = {},
-            .last_rx_pt_ns = last_stamp};
+            .last_rx_pt_ns = last_stamp,
+            .self_timeline = &timeline};
+    }
+
+    /// The wire clock moves to the timeline @p epoch: the same times, under another name.
+    void wire_moves_to(uint64_t const epoch)
+    {
+        wire.system.tell(
+            {.raw = raw_at(RAW_AT_PAIR),
+             .reading = {.time = UtcClock::from_ns(UTC_AT_PAIR), .accuracy = Nanoseconds{2'000}, .epoch = epoch}});
     }
 
     /// A packet from @p mac stamped @p stamp_ns, as bytes.
@@ -270,6 +280,77 @@ TEST(owlm_session_told, a_stamp_far_past_the_instant_told_is_dropped)
     udptun::process_one_rx_datagram(receiver.codec, ctx, bytes, true, RAW_AT_PAIR);
     EXPECT_EQ(receiver.tracker.dropped_invalid(), uint64_t{1});
     EXPECT_EQ(receiver.remote_latency_max(), INT64_MIN);
+}
+
+// Our own packet, stamped before the wire clock moved to another timeline and still on its way:
+// its stamp and its arrival are on different timelines. It is dropped before it reaches the
+// round trip figures, the loss tracker or the scan reference. The first packet stamped on the
+// new timeline is measured.
+TEST(owlm_session_told, our_own_packet_from_before_a_change_of_timeline_is_discarded)
+{
+    Receiver receiver{};
+    auto const ctx = receiver.context();
+    (void)receiver.timeline.stamped(6, 0);  // not a change: the first packet
+    receiver.wire_moves_to(1);
+    udptun::follow_wire_timeline(receiver.timeline, ctx, 7, 1);
+    auto const stale = receiver.packet(OUR_MAC, 6, UTC_AT_PAIR + WORST_CASE_LATENCY);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, stale, true, RAW_AT_PAIR + (9 * MILLISECOND));
+    EXPECT_EQ(receiver.tracker.dropped_invalid(), uint64_t{1});
+    EXPECT_EQ(receiver.redundancy.primary_received(), uint64_t{0});
+    EXPECT_EQ(receiver.rtt.time_stats.snapshot().count, uint64_t{0});
+    EXPECT_EQ(receiver.last_stamp.load(), int64_t{0});
+    auto const fresh = receiver.packet(OUR_MAC, 7, UTC_AT_PAIR + WORST_CASE_LATENCY);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, fresh, true, RAW_AT_PAIR + (9 * MILLISECOND));
+    EXPECT_EQ(receiver.tracker.dropped_invalid(), uint64_t{1});
+    EXPECT_EQ(receiver.redundancy.primary_received(), uint64_t{1});
+    EXPECT_EQ(receiver.rtt.time_stats.snapshot().max_ns, 9 * MILLISECOND);
+}
+
+// The wire clock has moved and we have not stamped on its new timeline yet: every packet of ours
+// that arrives was stamped on the old one.
+TEST(owlm_session_told, our_own_packet_arriving_before_we_stamp_on_the_new_timeline_is_discarded)
+{
+    Receiver receiver{};
+    auto const ctx = receiver.context();
+    (void)receiver.timeline.stamped(6, 0);  // not a change: the first packet
+    receiver.wire_moves_to(1);
+    auto const bytes = receiver.packet(OUR_MAC, 6, UTC_AT_PAIR + WORST_CASE_LATENCY);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, bytes, true, RAW_AT_PAIR + (9 * MILLISECOND));
+    EXPECT_EQ(receiver.tracker.dropped_invalid(), uint64_t{1});
+    EXPECT_EQ(receiver.redundancy.primary_received(), uint64_t{0});
+}
+
+// The other end's packets are stamped from its own clock: our change of timeline does not turn
+// them away.
+TEST(owlm_session_told, a_remote_packet_is_measured_across_our_change_of_timeline)
+{
+    Receiver receiver{};
+    auto const ctx = receiver.context();
+    (void)receiver.timeline.stamped(6, 0);  // not a change: the first packet
+    receiver.wire_moves_to(1);
+    auto const bytes = receiver.packet(THEIR_MAC, 0, UTC_AT_PAIR + (1 * MILLISECOND) + WORST_CASE_LATENCY);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, bytes, true, RAW_AT_PAIR + (4 * MILLISECOND));
+    EXPECT_EQ(receiver.remote_latency_max(), 3 * MILLISECOND);
+    EXPECT_EQ(receiver.tracker.dropped_invalid(), uint64_t{0});
+}
+
+// The first packet stamped on another timeline starts the loss tracker afresh and clears the
+// scan reference: both belonged to the old timeline. The counts stay, and a packet stamped on
+// the same timeline as the last changes nothing.
+TEST(owlm_session_told, the_first_packet_on_another_timeline_starts_the_loss_tracker_afresh)
+{
+    Receiver receiver{};
+    auto const ctx = receiver.context();
+    udptun::follow_wire_timeline(receiver.timeline, ctx, 0, 0);
+    auto const bytes = receiver.packet(OUR_MAC, 0, UTC_AT_PAIR + WORST_CASE_LATENCY);
+    udptun::process_one_rx_datagram(receiver.codec, ctx, bytes, true, RAW_AT_PAIR + (9 * MILLISECOND));
+    udptun::follow_wire_timeline(receiver.timeline, ctx, 1, 0);
+    EXPECT_EQ(receiver.redundancy.pending_count(), size_t{1});
+    EXPECT_EQ(receiver.last_stamp.load(), UTC_AT_PAIR + WORST_CASE_LATENCY);
+    udptun::follow_wire_timeline(receiver.timeline, ctx, 2, 1);
+    EXPECT_EQ(receiver.redundancy.pending_count(), size_t{0});
+    EXPECT_EQ(receiver.redundancy.primary_received(), uint64_t{1});
+    EXPECT_EQ(receiver.last_stamp.load(), int64_t{0});
 }
 
 TEST_MAIN(statusbar_owlm, owlm_session_told_test)
