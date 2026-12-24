@@ -27,6 +27,7 @@
 #include "statusbar/ptpclient/ptpclient_tai_translator.hpp"
 #include "statusbar/realtime/realtime.hpp"
 #include "statusbar/realtime/realtime_clock_line.hpp"
+#include "statusbar/realtime/realtime_clock_sample.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/status/catch_or_status.hpp"
@@ -61,6 +62,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
@@ -71,6 +73,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -185,7 +188,7 @@ void send_redundant_replay(C const& codec, TxContext const& ctx, RedundantTxBuff
 /// Skipped if `synced` is false (the clocks are outside the user's limits, see judge_clocks()).
 ///
 /// On-wire timestamp is the **presentation time**:
-/// `PT = wire_ns(now_mraw) + worst_case_latency_ns`. The receiver uses
+/// `PT = wire(now) + worst_case_latency_ns`. The receiver uses
 /// PT as the slot key in its redundancy / reordering tracker;
 /// reordering within RTT is implicit. With worst_case_latency_ns == 0,
 /// PT collapses to the acquisition wall time and the receiver's
@@ -227,29 +230,52 @@ void emit_packet(
     ctx.tx_history.record(now_mraw, next_seq);
 }
 
+/// Told form: @p now is the CLOCK_MONOTONIC_RAW instant the caller read just
+/// before the call, and the packet is stamped with the wire time there.
 template <Codec C>
-void send_packet(C const& codec, TxContext const& ctx, std::atomic<uint32_t>& sequence, bool synced) noexcept
+void send_packet(
+    C const& codec,
+    TxContext const& ctx,
+    std::atomic<uint32_t>& sequence,
+    bool synced,
+    realtime::MonotonicRawClock::time_point const now) noexcept
 {
     if (!synced) {
         return;  // no transmit while the clocks are outside the user's limits
     }
-    int64_t const now_mraw = monotonic_raw_ns();
-    int64_t const presentation_time_ns = ctx.clock.wire_ns(now_mraw) + ctx.worst_case_latency_ns;
-    emit_packet(codec, ctx, sequence, presentation_time_ns, now_mraw);
+    int64_t const presentation_time_ns = WireTimeline::to_ns(ctx.clock.wire(now).time) + ctx.worst_case_latency_ns;
+    emit_packet(codec, ctx, sequence, presentation_time_ns, realtime::MonotonicRawClock::to_ns(now));
 }
 
-/// RT-mode TX: the gPTP-domain target time comes from the realtime timer's scheduled
-/// deadline (the event's scheduled.time) rather than being computed from monotonic_raw +
-/// bridge slope -- slightly cheaper (no slope multiply) and aligned to the scheduled
-/// tick. now_mraw is sampled before the sendto (vs after, previously) so it can be
-/// shared with emit_packet; the ~µs difference only shifts the redundancy/history
-/// timestamp, which is millisecond-scale.
+/// Asking form: reads CLOCK_MONOTONIC_RAW itself and sends at that instant.
+template <Codec C>
+void send_packet(C const& codec, TxContext const& ctx, std::atomic<uint32_t>& sequence, bool synced) noexcept
+{
+    send_packet(codec, ctx, sequence, synced, realtime::read_monotonic_raw());
+}
+
+/// RT-mode TX, told form: the packet is stamped with @p scheduled_gptp_ns,
+/// a wire time the caller made, plus the worst-case latency. @p now is the
+/// CLOCK_MONOTONIC_RAW instant the caller read just before the call; it
+/// times the redundancy ring and the transmit history, which work in
+/// milliseconds.
+template <Codec C>
+void send_packet_at_gptp(
+    C const& codec,
+    TxContext const& ctx,
+    std::atomic<uint32_t>& sequence,
+    int64_t scheduled_gptp_ns,
+    realtime::MonotonicRawClock::time_point const now) noexcept
+{
+    int64_t const presentation_time_ns = scheduled_gptp_ns + ctx.worst_case_latency_ns;
+    emit_packet(codec, ctx, sequence, presentation_time_ns, realtime::MonotonicRawClock::to_ns(now));
+}
+
+/// Asking form: reads CLOCK_MONOTONIC_RAW itself for the ring and the history.
 template <Codec C>
 void send_packet_at_gptp(C const& codec, TxContext const& ctx, std::atomic<uint32_t>& sequence, int64_t scheduled_gptp_ns) noexcept
 {
-    int64_t const presentation_time_ns = scheduled_gptp_ns + ctx.worst_case_latency_ns;
-    int64_t const now_mraw = monotonic_raw_ns();
-    emit_packet(codec, ctx, sequence, presentation_time_ns, now_mraw);
+    send_packet_at_gptp(codec, ctx, sequence, scheduled_gptp_ns, realtime::read_monotonic_raw());
 }
 
 /// Self-loopback: this packet's pair-id matches our local pair-id, so
@@ -369,6 +395,58 @@ void process_one_rx_datagram(
     }
 }
 
+/// One datagram taken from a socket.
+struct TakenDatagram
+{
+    ssize_t bytes{0};       ///< what recvmsg() gave: 0 or less when there was none
+    bool cut_short{false};  ///< it was longer than the buffer, which holds only its start
+};
+
+/// Takes one datagram from @p fd into @p buf without waiting, and says in @p src
+/// where it came from. A datagram that did not fit is known by the mark the
+/// kernel puts in the message's flags. MSG_TRUNC is not passed in to ask for
+/// the whole length: not every system honours that, and one that does not
+/// gives the mark back on every datagram.
+[[nodiscard]] inline auto take_datagram(int const fd, std::span<uint8_t> const buf, net::SocketAddress& src) noexcept
+    -> TakenDatagram
+{
+    src.reset_length();
+    struct iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
+    struct msghdr msg{
+        .msg_name = src.sockaddr(),
+        .msg_namelen = static_cast<socklen_t>(sizeof(struct sockaddr_storage)),
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = nullptr,
+        .msg_controllen = 0,
+        .msg_flags = 0,
+    };
+    ssize_t const n = ::recvmsg(fd, &msg, MSG_DONTWAIT);
+    return {.bytes = n, .cut_short = (msg.msg_flags & MSG_TRUNC) != 0};
+}
+
+/// Whether a datagram from @p src goes on to the parser, counting it when it
+/// does not.
+[[nodiscard]] inline auto datagram_admitted(RxContext const& ctx, net::SocketAddress const& src, bool const cut_short) noexcept
+    -> bool
+{
+    // Layer 1 source-address gate: on a unicast tunnel the only
+    // legitimate sender is the configured peer. Drop anything else
+    // before it reaches the parser — this is the primary defense
+    // against off-path injection on the public-internet socket.
+    if (ctx.source_gate_enabled && !same_host(src, ctx.peer)) {
+        ctx.tracker.increment_dropped_invalid();
+        return false;
+    }
+    // The datagram was larger than our buffer; the bytes we can see are
+    // a prefix only, so we can't decode safely.
+    if (cut_short) {
+        ctx.tracker.increment_truncated();
+        return false;
+    }
+    return true;
+}
+
 /// Drain the UDP socket nonblocking-recvmsg loop. Each successfully
 /// received datagram goes through process_one_rx_datagram; recvmsg
 /// returning <= 0 (EAGAIN/EINTR or zero-length) ends the loop and
@@ -376,9 +454,9 @@ void process_one_rx_datagram(
 ///
 /// The buffer is sized for jumbo Ethernet (MTU ~9000) so OWLM and
 /// AAF-over-Annex-J consumers don't truncate on networks that allow
-/// large frames. MSG_TRUNC asks the kernel to report the full datagram
-/// length so we can detect truncation explicitly when a peer sends
-/// something even larger than that (and skip the partial decode).
+/// large frames. When a peer sends something even larger than that, the
+/// kernel marks the datagram as cut short, and it is counted and skipped
+/// (no partial decode).
 ///
 /// rx_mraw is sampled once per drain from CLOCK_MONOTONIC_RAW and used
 /// for every packet in the drain. We DO NOT use SO_TIMESTAMPNS_NEW /
@@ -389,65 +467,78 @@ void process_one_rx_datagram(
 /// is immune to wall-clock discontinuities. The cost is RX-time
 /// quantisation to the drain cadence — bounded by one wan_timer tick
 /// (default 1 ms), well below any inter-host transit time of interest.
-template <Codec C>
-void drain_rx(C const& codec, RxContext const& ctx, bool synced) noexcept
+///
+/// Reader form: @p receive_time is called once for each datagram, after the
+/// datagram has left the socket, and the datagram is received at the
+/// CLOCK_MONOTONIC_RAW instant it returns. A caller that wants one instant
+/// for the whole drain uses the told form below.
+template <Codec C, realtime::ReadsClock<realtime::MonotonicRawClock> ReceiveTime>
+void drain_rx(C const& codec, RxContext const& ctx, bool synced, ReceiveTime receive_time) noexcept
 {
     std::array<uint8_t, 9216> buf{};
-    int64_t const rx_mraw = monotonic_raw_ns();
 
     while (true) {
         net::SocketAddress src{};
-        src.reset_length();
-        struct iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
-        struct msghdr msg{
-            .msg_name = src.sockaddr(),
-            .msg_namelen = static_cast<socklen_t>(sizeof(struct sockaddr_storage)),
-            .msg_iov = &iov,
-            .msg_iovlen = 1,
-            .msg_control = nullptr,
-            .msg_controllen = 0,
-            .msg_flags = 0,
-        };
-        ssize_t const n = ::recvmsg(ctx.udp_fd, &msg, MSG_DONTWAIT | MSG_TRUNC);
-        if (n <= 0) {
+        TakenDatagram const taken = take_datagram(ctx.udp_fd, buf, src);
+        if (taken.bytes <= 0) {
             return;
         }
-        // Layer 1 source-address gate: on a unicast tunnel the only
-        // legitimate sender is the configured peer. Drop anything else
-        // before it reaches the parser — this is the primary defense
-        // against off-path injection on the public-internet socket.
-        if (ctx.source_gate_enabled && !same_host(src, ctx.peer)) {
-            ctx.tracker.increment_dropped_invalid();
+        if (!datagram_admitted(ctx, src, taken.cut_short)) {
             continue;
         }
-        auto const datagram_bytes = static_cast<size_t>(n);
-        if (datagram_bytes > buf.size()) {
-            // Kernel reports a datagram larger than our buffer; the bytes
-            // we can see are a prefix only, so we can't decode safely.
-            ctx.tracker.increment_truncated();
-            continue;
-        }
-        process_one_rx_datagram(codec, ctx, std::span<uint8_t const>(buf.data(), datagram_bytes), synced, rx_mraw);
+        int64_t const rx_mraw = realtime::MonotonicRawClock::to_ns(receive_time());
+        process_one_rx_datagram(codec, ctx, std::span<uint8_t const>{buf}.first(static_cast<size_t>(taken.bytes)), synced, rx_mraw);
     }
+}
+
+/// Told form: @p now is the CLOCK_MONOTONIC_RAW instant the caller read just
+/// before the call, and every datagram taken in this drain is received then.
+template <Codec C>
+void drain_rx(C const& codec, RxContext const& ctx, bool synced, realtime::MonotonicRawClock::time_point const now) noexcept
+{
+    drain_rx(codec, ctx, synced, [now]() noexcept { return now; });
+}
+
+/// Asking form: reads CLOCK_MONOTONIC_RAW itself, once, for the receive time.
+template <Codec C>
+void drain_rx(C const& codec, RxContext const& ctx, bool synced) noexcept
+{
+    drain_rx(codec, ctx, synced, realtime::read_monotonic_raw());
 }
 
 /// Post-Ctrl-C drain: keep accepting RX packets for one grace window
 /// so packets still in flight at stop can arrive before the final
 /// summary classifies them as missing. A second SIGINT (EINTR on poll)
 /// breaks the drain early.
-template <Codec C>
-void drain_inflight_after_stop(C const& codec, RxContext const& ctx, bool synced, int64_t drain_ns) noexcept
+///
+/// This is a loop of its own, so it is given what it needs: @p read_now
+/// returns the CLOCK_MONOTONIC_RAW instant, for the window's end, and is
+/// called once at the start and once after each wait; @p drain empties the
+/// socket @p udp_fd, and is called each time the socket has something.
+template <realtime::ReadsClock<realtime::MonotonicRawClock> ReadNow, std::invocable Drain>
+void drain_inflight_after_stop(int const udp_fd, int64_t const drain_ns, ReadNow read_now, Drain drain) noexcept
 {
-    int64_t const drain_until = monotonic_raw_ns() + drain_ns;
-    while (monotonic_raw_ns() < drain_until) {
-        pollfd pfd{.fd = ctx.udp_fd, .events = POLLIN, .revents = 0};
+    int64_t const drain_until = realtime::MonotonicRawClock::to_ns(read_now()) + drain_ns;
+    while (realtime::MonotonicRawClock::to_ns(read_now()) < drain_until) {
+        pollfd pfd{.fd = udp_fd, .events = POLLIN, .revents = 0};
         int const rv = ::poll(&pfd, 1, /*timeout_ms*/ 50);
-        if (rv > 0 && (pfd.revents & POLLIN) != 0) {
-            drain_rx(codec, ctx, synced);
-        } else if (rv < 0 && errno == EINTR) {
+        if ((rv > 0) && ((pfd.revents & POLLIN) != 0)) {
+            drain();
+        } else if ((rv < 0) && (errno == EINTR)) {
             break;
         }
     }
+}
+
+/// The same drain, reading CLOCK_MONOTONIC_RAW itself.
+template <Codec C>
+void drain_inflight_after_stop(C const& codec, RxContext const& ctx, bool synced, int64_t drain_ns) noexcept
+{
+    drain_inflight_after_stop(
+        ctx.udp_fd,
+        drain_ns,
+        []() noexcept { return realtime::read_monotonic_raw(); },
+        [&codec, &ctx, synced]() noexcept { drain_rx(codec, ctx, synced); });
 }
 
 // ---------------------------------------------------------------------------
@@ -708,7 +799,7 @@ class Session
     /// @return False when a signal interrupted the wait: nothing to serve
     [[nodiscard]] auto poll_until_due(SessionPollFds& fds) noexcept -> bool
     {
-        int64_t const now_mraw = monotonic_raw_ns();
+        int64_t const now_mraw = realtime::read_monotonic_raw_ns();
         int64_t const earliest = std::min(tx_timer_.next_deadline_ns(), report_timer_.next_deadline_ns());
         int const timeout_ms = deadline_to_poll_timeout_ms(now_mraw, earliest, /*max_ms=*/100);
         int const rv = ::poll(fds.data(), fds.size(), timeout_ms);
@@ -721,7 +812,7 @@ class Session
     auto serve_ready(SessionPollFds const& fds, RxContext const& rx_ctx) noexcept -> bool
     {
         auto const now = std::chrono::steady_clock::now();
-        bool const usable = judge_clocks(monotonic_raw_ns());
+        bool const usable = judge_clocks(realtime::read_monotonic_raw_ns());
         for (auto const& pfd : fds) {
             if ((pfd.revents & POLLIN) == 0) {
                 continue;
@@ -730,7 +821,7 @@ class Session
                 continue;
             }
             if (pfd.fd == udp_.get()) {
-                drain_rx(codec_, rx_ctx, usable);
+                drain(rx_ctx, usable);
             }
         }
         gptp_periodic_tick(now);
@@ -741,10 +832,10 @@ class Session
     /// TX timer fired, the report when its timer did.
     void serve_timers(TxContext const& tx_ctx, bool const usable) noexcept
     {
-        int64_t const now_mraw = monotonic_raw_ns();
+        int64_t const now_mraw = realtime::read_monotonic_raw_ns();
         periodic_samples(now_mraw);
         if (tx_timer_.consume_due(now_mraw) > 0) {
-            send_packet(codec_, tx_ctx, sequence_, usable);
+            send_packet(codec_, tx_ctx, sequence_, usable, read_now());
         }
         if (report_timer_.consume_due(now_mraw) > 0) {
             handle_report_tick();
@@ -873,7 +964,7 @@ class Session
             return;
         }
         if (pfd.fd == udp_.get()) {
-            drain_rx(codec_, rx_ctx, /*synced=*/false);
+            drain(rx_ctx, /*usable=*/false);
         }
     }
 
@@ -897,7 +988,7 @@ class Session
             return;  // wake threshold exceeded — abort this tick
         }
         bool const usable = drain_ready(rx_ctx);
-        periodic_samples(monotonic_raw_ns());
+        periodic_samples(realtime::read_monotonic_raw_ns());
         if (tx_interval_ns > 0 && usable) {
             send_if_due(tx_ctx, tx_interval_ns);
         }
@@ -919,7 +1010,7 @@ class Session
         statusbar::realtime::TripwireMonitor* monitor_ptr,
         statusbar::itc::StopToken& stop) -> std::optional<int64_t>
     {
-        if (monitor_ptr == nullptr || stop.stop_requested() || !judge_clocks(monotonic_raw_ns())) {
+        if (monitor_ptr == nullptr || stop.stop_requested() || !judge_clocks(realtime::read_monotonic_raw_ns())) {
             return 0;
         }
         int64_t const tripwire_start_ns = observe_wake_and_handle_tripwire(*monitor_ptr, event);
@@ -956,19 +1047,20 @@ class Session
         // we get correct PT values even after a discontinuity.
         // The TX cadence cursor stays in the master (bridge-now)
         // domain. The stamped PT, however, MUST go through the same
-        // WireClock+mraw path that RX (ctx.clock.wire_ns(rx_mraw)) and
-        // the gps-tai training sampler (master_clock_.wire_ns(mraw))
+        // WireClock path from a RAW instant that RX (ctx.clock.wire_ns(rx_mraw))
+        // and the gps-tai training sampler (master_clock_.wire(pair.raw))
         // use. Stamping it from consume_master_ns()
-        // instead diverges from master_clock_.wire_ns(mraw) by a large,
+        // instead diverges from master_clock_.wire(now) by a large,
         // PHC-epoch-dependent constant that does NOT cancel in fwd+rev
         // (it produced an impossible negative cross-site RTT on a-e —
         // see ptpclient_tai_translator_test tx_must_share_rx_master_source).
-        // In master mode clock_.wire_ns == master_clock_.wire_ns, so
+        // In master mode clock_ and master_clock_ share one line, so
         // this also makes RT-mode TX match the portable polling path
-        // (send_packet, which already stamps via ctx.clock.wire_ns).
+        // (send_packet, which stamps via ctx.clock.wire(now)).
         int64_t const sched_gptp_ns = consume_master_ns();
         if (sched_gptp_ns >= next_tx_gptp_ns_) {
-            send_packet_at_gptp(codec_, tx_ctx, sequence_, clock_.wire_ns(monotonic_raw_ns()));
+            realtime::MonotonicRawClock::time_point const now = read_now();
+            send_packet_at_gptp(codec_, tx_ctx, sequence_, WireTimeline::to_ns(clock_.wire(now).time), now);
             next_tx_gptp_ns_ += tx_interval_ns;
         }
     }
@@ -1119,9 +1211,13 @@ class Session
         gptp_stop();
         // The stopped slave's bridge still converts, coasting: packets in
         // flight are measured for as long as it stays inside the limit.
-        bool const drain_synced = judge_clocks(monotonic_raw_ns());
+        bool const drain_synced = judge_clocks(realtime::read_monotonic_raw_ns());
         RxContext const rx_ctx = build_rx_context();
-        drain_inflight_after_stop(codec_, rx_ctx, drain_synced, drain_ns);
+        drain_inflight_after_stop(
+            udp_.get(),
+            drain_ns,
+            []() noexcept { return realtime::read_monotonic_raw(); },
+            [this, &rx_ctx, drain_synced]() noexcept { drain(rx_ctx, drain_synced); });
     }
 
     /// Two-RTT-plus-floor drain window derived from observed max RTT.
@@ -1137,7 +1233,7 @@ class Session
     /// owning thread.
     void print_live_report(std::ostream& out)
     {
-        double const wall = static_cast<double>(monotonic_raw_ns() - start_mraw_) / 1e9;
+        double const wall = static_cast<double>(realtime::read_monotonic_raw_ns() - start_mraw_) / 1e9;
         auto const loss = live_loss_stats();
         bool const red_enabled = tx_state_.redundant_enabled;
         // Show wire-timeline time: master + the published TAI shift
@@ -1405,15 +1501,15 @@ class Session
         my_pair_id_ = built.second;
     }
 
-    /// The wire timeline: the master translator, the GPS-TAI mapping on
-    /// top of it when configured, and the gate that judges both clocks.
+    /// The wire timeline: the master's line, the GPS-TAI mapping on top of
+    /// it when configured, and the gate that judges both clocks.
     void setup_wire_clock()
     {
-        master_clock_.translate = build_wire_translator();
+        master_clock_.line = build_wire_line();
         if (cfg_.wire_clock_gps_tai) {
             compose_gps_tai_clock();
         } else {
-            clock_.translate = master_clock_.translate;
+            clock_.line = master_clock_.line;
         }
         clock_gate_ = ClockGate{ClockGate::Config{
             .max_link_error_ns = cfg_.max_clock_error_ns,
@@ -1427,16 +1523,52 @@ class Session
         tai_translator_ = ptpclient::GpsTaiTranslator{ptpclient::GpsTaiTranslator::Config{
             .tai_minus_utc_ns = cfg_.tai_minus_utc_ns,
         }};
-        // Compose master→TAI on top of the master translator. Captures
-        // only `this` (fits inplace_function); GpsTaiTranslator::tai_ns
-        // is identity until the first sample, and tai_sample_tick()
-        // feeds a sample on the very first loop tick — before any TX.
-        clock_.translate = [this](int64_t mraw_ns) -> int64_t { return tai_translator_.tai_ns(master_clock_.wire_ns(mraw_ns)); };
+        // Master to TAI on top of the master's line. Until the mapping has
+        // its first pair the time is the master's own, and
+        // tai_sample_tick() feeds one on the first loop tick, before any TX.
+        clock_.line = make_gps_tai_line(master_clock_, tai_translator_);
+    }
+
+    /// Empties the tunnel's socket. With a master link every datagram of the
+    /// drain is received at the instant the drain began, which is read here
+    /// (see drain_rx). Where the wire is stamped from the system clock, each
+    /// datagram is received at a reading of that clock taken after it left
+    /// the socket: a reading taken before could be earlier than the stamp
+    /// of a packet that was sent, and arrived, while the drain ran.
+    void drain(RxContext const& rx_ctx, bool const usable) noexcept
+    {
+        if (has_master_link()) {
+            drain_rx(codec_, rx_ctx, usable, realtime::read_monotonic_raw());
+            return;
+        }
+        drain_rx(codec_, rx_ctx, usable, [this]() noexcept { return read_now(); });
+    }
+
+    /// The loop's reading of CLOCK_MONOTONIC_RAW, for what it stamps next.
+    /// Where the wire is stamped from the system clock, the two clocks are
+    /// read together and the pair is told to the wire clock, so that the
+    /// wire time at the instant returned is the system clock's reading. On
+    /// the packet thread only.
+    [[nodiscard]] auto read_now() noexcept -> realtime::MonotonicRawClock::time_point
+    {
+        if (has_master_link()) {
+            return realtime::read_monotonic_raw();
+        }
+        realtime::ClockSample<realtime::UtcClock> const pair = read_system_pair();
+        system_line_.tell(pair);
+        return pair.raw;
+    }
+
+    /// The system clock and CLOCK_MONOTONIC_RAW read together, with how well
+    /// the system clock says it is known.
+    [[nodiscard]] auto read_system_pair() const noexcept -> realtime::ClockSample<realtime::UtcClock>
+    {
+        return realtime::read_clock_sample([]() noexcept { return realtime::read_utc(); }, utc_tracker_.quality());
     }
 
     void arm_timers()
     {
-        start_mraw_ = monotonic_raw_ns();
+        start_mraw_ = realtime::read_monotonic_raw_ns();
         if (cfg_.tx_interval_us > 0) {
             int64_t const interval_ns = static_cast<int64_t>(cfg_.tx_interval_us) * 1'000;
             tx_timer_.arm(start_mraw_ + interval_ns, interval_ns);
@@ -1445,19 +1577,20 @@ class Session
         report_timer_.arm(start_mraw_ + report_interval_ns, report_interval_ns);
     }
 
-    [[nodiscard]] auto build_wire_translator() -> WireClock::Translator
+    /// The master's line for the configured time source. Without a master
+    /// link the wire is stamped from the system clock, through the pair
+    /// read_now() tells.
+    [[nodiscard]] auto build_wire_line() -> WireClock::Line
     {
 #if defined(__linux__)
-        switch (cfg_.time_source.kind) {
-            case TimeSourceKind::GptpSlave:
-                return gptp_session_.has_value() ? make_gptp_slave_translator(gptp_session_->bridge()) : WireClock::Translator{};
-            case TimeSourceKind::Ptp4l:
-                return ptp4l_ctx_.has_value() ? make_ptp4l_translator(*ptp4l_ctx_->bridge) : WireClock::Translator{};
-            case TimeSourceKind::Realtime:
-                return WireClock::Translator{};
+        if (gptp_session_.has_value() && (cfg_.time_source.kind == TimeSourceKind::GptpSlave)) {
+            return make_gptp_slave_line(gptp_session_->bridge());
+        }
+        if (ptp4l_ctx_.has_value() && (cfg_.time_source.kind == TimeSourceKind::Ptp4l)) {
+            return make_ptp4l_line(*ptp4l_ctx_->bridge);
         }
 #endif
-        return WireClock::Translator{};
+        return make_system_clock_line(system_line_);
     }
 
     /// Whether a master clock link exists: the gPTP slave's bridge or the
@@ -1629,13 +1762,29 @@ class Session
     void take_tai_sample(int64_t const now_mraw) noexcept
     {
         next_tai_sample_mraw_ = now_mraw + tai_sample_interval_ns_;
-        int64_t const rt1 = realtime_ns();
-        int64_t const master = master_clock_.wire_ns(monotonic_raw_ns());
-        int64_t const rt2 = realtime_ns();
-        tai_translator_.add_sample(master, rt1 + ((rt2 - rt1) / 2));
+        learn_tai(read_system_pair());
+    }
+
+    /// Told form of the above: @p pair is the system clock and
+    /// CLOCK_MONOTONIC_RAW as they were read together. The master's time at
+    /// that instant and the system clock's reading go to the GPS-TAI
+    /// mapping, with how well each is known.
+    void learn_tai(realtime::ClockSample<realtime::UtcClock> const& pair) noexcept
+    {
+        if (!has_master_link()) {
+            system_line_.tell(pair);  // the master is the system clock: its time at the pair is the pair's
+        }
+        BoundedWireTime const master = master_clock_.wire(pair.raw);
+        ptpclient::GpsTaiPairQuality const quality{
+            .accuracy = accuracy_sum(pair.reading.accuracy, master.accuracy),
+            .drift_bound_ppb = utc_tracker_.quality().drift_bound_ppb,
+            .epoch = pair.reading.epoch};
+        // A pair the mapping refuses changes nothing in it; the next one comes a quarter of a second later.
+        (void)tai_translator_.add_sample(master.time, pair.reading.time, quality);
         // Race-free view of the master→TAI shift for the reporter thread
         // (which must not touch the single-threaded Kalman state).
-        last_tai_shift_ns_.publish(tai_translator_.tai_ns(master) - master);
+        int64_t const master_ns = WireTimeline::to_ns(master.time);
+        last_tai_shift_ns_.publish(tai_translator_.tai_ns(master_ns) - master_ns);
     }
 
     [[nodiscard]] auto build_session_pollfds() noexcept -> SessionPollFds
@@ -1704,8 +1853,12 @@ class Session
     TxIdentityPair tx_state_{};
     ieee::Eui64 my_pair_id_{};
     WireClock clock_{};
+    /// The system clock against CLOCK_MONOTONIC_RAW, told by read_now()
+    /// where the wire is stamped from it (no master link). Only touched on
+    /// the loop thread.
+    SystemClockLine system_line_{};
     /// Inner mraw→master mapping (gPTP slave / ptp4l bridge / realtime).
-    /// When wire_clock_gps_tai is off, clock_ holds the same translator;
+    /// When wire_clock_gps_tai is off, clock_ holds the same line;
     /// when on, clock_ composes tai_translator_ on top of this.
     WireClock master_clock_{};
     /// GPS-TAI translator state. Only touched on the loop thread (RT

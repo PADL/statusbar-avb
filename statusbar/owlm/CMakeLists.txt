@@ -20,7 +20,10 @@ statusbar_add_module(
   owlm_codec_test.cpp
   owlm_error_test.cpp
   owlm_eui64_test.cpp
-  owlm_packet_test.cpp)
+  owlm_packet_test.cpp
+  owlm_session_told_test.cpp
+  FUNCTIONAL_TESTS
+  owlm_session_drain_functional_test.cpp)
 
 # Fuzz harnesses (built only when -DENABLE_FUZZING=ON; defaults ON for Clang).
 # OWLM measurement packets arrive over UDP from an untrusted source.
