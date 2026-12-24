@@ -423,6 +423,141 @@ TEST(media_rate_order, a_pair_further_after_the_last_than_can_be_held_is_left_ou
 }
 
 //
+// The gPTP to TAI mapping with its worst-case error
+//
+
+namespace {
+
+using statusbar::realtime::TaiClock;
+
+/// What an error may grow by over @p apart_ns at 15 ppm and three of the deviations @p t's filter
+/// gives its own rate, rounded up to a whole part in 10^9.
+auto grown(MediaClockRateTracker const& t, int64_t const apart_ns) -> int64_t
+{
+    auto const rate = static_cast<uint32_t>(std::ceil(15'000 + (3.0 * t.tai_snapshot().freq_uncertainty_ppb)));
+    return statusbar::realtime::accumulated_drift(statusbar::realtime::Nanoseconds{apart_ns}, rate).count();
+}
+
+/// @p verdict with the system clock's reading known to 1.5 ms, drifting no faster than 15 ppm, on timeline 4.
+constexpr auto read_well(SystemClockVerdict verdict) -> SystemClockVerdict
+{
+    verdict.reading = {.accuracy = std::chrono::microseconds{1500}, .drift_bound_ppb = 15'000, .epoch = 4};
+    return verdict;
+}
+
+}  // namespace
+
+// Nothing before the first pair; then the time tai_ns() gives, with the error told with the pair.
+TEST(media_rate_tai, tai_is_the_counted_time_with_the_error_told_with_the_pair)
+{
+    Tracker t;
+    EXPECT_FALSE(t.tai(gptp_time(HOUR)).has_value());
+    for (uint64_t i = 0; i < 40; ++i) {
+        uint64_t const gptp = HOUR + (i * QUARTER_S);
+        (void)t.observe(gptp, (gptp + AHEAD) - (i * 12'500ULL), read_well(USABLE));
+    }
+    uint64_t const last = HOUR + (39 * QUARTER_S);
+    auto const at_pair = t.tai(gptp_time(last));
+    EXPECT_TRUE(at_pair.has_value());
+    EXPECT_EQ(TaiClock::to_ns(at_pair->time), t.tai_ns(static_cast<int64_t>(last)));
+    // The reading's 1.5 ms, and how far the filter's offset is from that pair's own.
+    auto const read_tai = static_cast<int64_t>(((last + AHEAD) - (39 * 12'500ULL)) + 37'000'000'000ULL);
+    int64_t const off_the_pair = std::llabs(TaiClock::to_ns(at_pair->time) - read_tai);
+    EXPECT_EQ(at_pair->accuracy.count(), 1'500'000 + off_the_pair);
+    EXPECT_TRUE((off_the_pair) < (int64_t{100'000}));
+    EXPECT_EQ(at_pair->epoch, uint64_t{4});
+    // Two seconds on: 30 us more for the clock's drift, and the filter's doubt of its rate.
+    auto const later = t.tai(gptp_time(last + (8 * QUARTER_S)));
+    EXPECT_EQ(TaiClock::to_ns(later->time), t.tai_ns(static_cast<int64_t>(last + (8 * QUARTER_S))));
+    EXPECT_EQ(later->accuracy.count(), at_pair->accuracy.count() + grown(t, 2'000'000'000));
+    EXPECT_TRUE(grown(t, 2'000'000'000) >= 30'000);
+}
+
+// While the system clock is outside the limit no pair is fed: the error goes on growing from the
+// last pair that was, whatever the readings not fed say of themselves.
+TEST(media_rate_tai, the_error_grows_from_the_last_pair_fed_while_none_is)
+{
+    Tracker t;
+    for (uint64_t i = 0; i < 40; ++i) {
+        uint64_t const gptp = HOUR + (i * QUARTER_S);
+        (void)t.observe(gptp, gptp + AHEAD, read_well(USABLE));
+    }
+    uint64_t const last = HOUR + (39 * QUARTER_S);
+    int64_t const at_pair = t.tai(gptp_time(last))->accuracy.count();
+    EXPECT_TRUE((at_pair) < (int64_t{1'500'000 + 1'000}));
+    SystemClockVerdict lost = OUTSIDE;
+    lost.reading = {.accuracy = std::chrono::microseconds{1}, .drift_bound_ppb = 0, .epoch = 4};
+    for (uint64_t i = 40; i < 440; ++i) {
+        uint64_t const gptp = HOUR + (i * QUARTER_S);
+        EXPECT_FALSE(t.observe(gptp, gptp + AHEAD, lost).has_value());
+    }
+    // 100 s after the last pair fed: 1.5 ms more.
+    auto const now = t.tai(gptp_time(last + (400 * QUARTER_S)));
+    EXPECT_EQ(now->accuracy.count(), at_pair + grown(t, 100'000'000'000));
+    EXPECT_TRUE(grown(t, 100'000'000'000) >= 1'500'000);
+}
+
+// A caller that says nothing of its readings gets the time and no claim, by either form.
+TEST(media_rate_tai, a_pair_with_no_word_on_its_quality_claims_no_accuracy)
+{
+    MediaClockRateTracker counts;
+    (void)counts.observe(HOUR, HOUR + AHEAD, USABLE);
+    auto const from_counts = counts.tai(gptp_time(HOUR));
+    EXPECT_TRUE(from_counts.has_value());
+    EXPECT_FALSE(from_counts->is_bounded());
+
+    MediaClockRateTracker points;
+    (void)points.add_sample(gptp_time(HOUR), utc_time(HOUR + AHEAD));
+    EXPECT_FALSE(points.tai(gptp_time(HOUR))->is_bounded());
+    (void)points.add_sample(gptp_time(HOUR + QUARTER_S), utc_time(HOUR + AHEAD + QUARTER_S), read_well(USABLE).reading);
+    EXPECT_TRUE(points.tai(gptp_time(HOUR + QUARTER_S))->within(std::chrono::milliseconds{2}));
+}
+
+// What the reactor thread evaluates from the published snapshot is what the media thread gets
+// from the tracker, and a restart leaves nothing until the next pair.
+TEST(media_rate_tai, the_snapshot_gives_what_the_tracker_gives)
+{
+    Tracker t;
+    for (uint64_t i = 0; i < 40; ++i) {
+        uint64_t const gptp = HOUR + (i * QUARTER_S);
+        (void)t.observe(gptp, (gptp + AHEAD) + (i * 9'000ULL), read_well(USABLE));
+    }
+    auto const at = gptp_time(HOUR + (41 * QUARTER_S));
+    auto const snapshot = t.tai_snapshot();
+    EXPECT_TRUE(ptpclient::tai(snapshot, at) == t.tai(at));
+    EXPECT_TRUE(snapshot.tai_usable);
+    EXPECT_TRUE(snapshot.pair.is_bounded());
+    t.restart();
+    EXPECT_FALSE(t.tai(at).has_value());
+    EXPECT_FALSE(ptpclient::tai(t.tai_snapshot(), at).has_value());
+}
+
+// The verdict made for a reading carries the entity's two answers as given, and the clock's
+// error at the instant read, its drift bound and its timeline.
+TEST(media_rate_tai, a_verdict_carries_the_quality_of_the_reading_it_is_on)
+{
+    using statusbar::realtime::MonotonicRawClock;
+    statusbar::realtime::ClockQuality const clock{
+        .synced_at = MonotonicRawClock::from_ns(50'000'000'000),
+        .bound_at_sync = statusbar::realtime::Nanoseconds{600'000},
+        .epoch = 9,
+        .drift_bound_ppb = 20'000,
+        .time_source = statusbar::realtime::TimeSource::ntp};
+    auto const verdict = SystemClockVerdict::of(USABLE.follow, true, clock, MonotonicRawClock::from_ns(51'000'000'000));
+    EXPECT_TRUE(verdict.follow.usable == USABLE.follow.usable);
+    EXPECT_TRUE(verdict.tai_usable);
+    EXPECT_EQ(verdict.reading.accuracy.count(), int64_t{600'000 + 20'000});
+    EXPECT_EQ(verdict.reading.drift_bound_ppb, clock.drift_bound_ppb);
+    EXPECT_EQ(verdict.reading.epoch, uint64_t{9});
+    // The two answers are each the caller's own: following is no vouching, nor the other way round.
+    EXPECT_FALSE(SystemClockVerdict::of(USABLE.follow, false, clock, MonotonicRawClock::from_ns(51'000'000'000)).tai_usable);
+    auto const vouched = SystemClockVerdict::of(OUTSIDE.follow, true, clock, MonotonicRawClock::from_ns(51'000'000'000));
+    EXPECT_TRUE(vouched.tai_usable && (vouched.follow.usable == OUTSIDE.follow.usable));
+    EXPECT_TRUE(USABLE.follow.usable != OUTSIDE.follow.usable);
+    EXPECT_FALSE(SystemClockVerdict::of(OUTSIDE.follow, false, {}, MonotonicRawClock::from_ns(0)).reading.is_bounded());
+}
+
+//
 // The forms that take counts of nanoseconds: what a caller that holds counts is given
 //
 

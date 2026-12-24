@@ -38,8 +38,15 @@
 /// The times of a pair are time points of their clocks: gPTP time on the media
 /// clock's own gPTP clock, the system clock's on UtcClock. Each function that
 /// takes one has a form beside it for a caller that holds counts of
-/// nanoseconds. The gPTP to TAI mapping (tai_ns(), tai_snapshot()) is in
-/// counts only.
+/// nanoseconds.
+///
+/// The gPTP to TAI mapping crosses clock domains: tai() gives TAI with its
+/// worst-case error, which is that of the last pair fed (told with the pair,
+/// SystemClockVerdict::reading) grown at that clock's drift bound over the
+/// gPTP time since. A pair handed in with no word on its quality leaves TAI
+/// claiming no accuracy. tai_ns() gives the same time as a count and no
+/// bound; tai_usable() is the entity's own verdict and does not come from
+/// the bound.
 ///
 /// The other clock of each pair is the media timer's: gPTP as the timer's
 /// clock link (the PHC bridge) maps it. LinkWatch holds what the entity is
@@ -70,7 +77,28 @@ struct SystemClockVerdict
 
     /// Against the tighter limit for vouching for a TAI timestamp made from it.
     bool tai_usable{false};
+
+    /// How well the reading itself was known, the link's error included: what the TAI mapping
+    /// trained from the pair carries as its bound. Unbounded when the caller says nothing.
+    ptpclient::GpsTaiPairQuality reading{};
+
+    /// The verdict on a reading of a system clock of quality @p clock taken at @p raw, with the
+    /// entity's two answers @p follow_it and @p vouch_for_tai.
+    [[nodiscard]] static constexpr auto of(
+        realtime::AccuracyVerdict const& follow_it,
+        bool const vouch_for_tai,
+        realtime::ClockQuality const& clock,
+        realtime::MonotonicRawClock::time_point const raw) noexcept -> SystemClockVerdict;
 };
+
+constexpr auto SystemClockVerdict::of(
+    realtime::AccuracyVerdict const& follow_it,
+    bool const vouch_for_tai,
+    realtime::ClockQuality const& clock,
+    realtime::MonotonicRawClock::time_point const raw) noexcept -> SystemClockVerdict
+{
+    return {.follow = follow_it, .tai_usable = vouch_for_tai, .reading = ptpclient::GpsTaiPairQuality::of(clock, raw)};
+}
 
 /// The media timer's clock link as the entity was last told it. Told the
 /// quality, told the time, single-threaded (the media thread).
@@ -139,6 +167,13 @@ class MediaClockRateTracker
     [[nodiscard]] bool has_tai_sample() const noexcept { return tai_.has_sample(); }
     [[nodiscard]] auto tai_ns(std::int64_t gptp_ns) const noexcept -> std::int64_t { return tai_.tai_ns(gptp_ns); }
 
+    /// TAI at @p gptp with its worst-case error and the system clock's timeline; nothing until
+    /// a pair has been fed. The time is tai_ns()'s.
+    [[nodiscard]] auto tai(GptpTime const gptp) const noexcept -> std::optional<realtime::BoundedTime<realtime::TaiClock>>
+    {
+        return tai_.tai(gptp);
+    }
+
     /// Trivially-copyable snapshot of the GPS-TAI translator state for
     /// cross-thread publication (itc). A consumer thread evaluates
     /// ptpclient::tai_ns(snapshot, gptp_ns) instead of touching the live
@@ -183,7 +218,7 @@ class MediaClockRateTracker
             last_read_ = gptp_now;
             return std::nullopt;
         }
-        return feed(gptp_now, utc_now);
+        return feed({.gptp = gptp_now, .utc = utc_now, .quality = clock.reading});
     }
     /// observe() for a pair held as counts of nanoseconds.
     auto observe(
@@ -210,9 +245,11 @@ class MediaClockRateTracker
     /// (pairs_left_out), unless it is the last of a run of NEW_TIMELINE_PAIRS,
     /// on which the filters start over.
     /// Returns the resulting estimate; the one there was when the pair is left out.
-    auto add_sample(GptpTime const gptp_now, UtcTime const utc_now) -> ptpclient::RatioEstimate
+    /// @param quality How well the system clock's reading was known; nothing claimed by default
+    auto add_sample(GptpTime const gptp_now, UtcTime const utc_now, ptpclient::GpsTaiPairQuality const& quality = {})
+        -> ptpclient::RatioEstimate
     {
-        auto const fed = feed(gptp_now, utc_now);
+        auto const fed = feed({.gptp = gptp_now, .utc = utc_now, .quality = quality});
         return fed.has_value() ? *fed : ratio_.estimate();
     }
     /// add_sample() for a pair held as counts of nanoseconds.
@@ -248,6 +285,14 @@ class MediaClockRateTracker
     void mark_logged(std::uint64_t const gptp_now_ns) noexcept { mark_logged(gptp_at(gptp_now_ns)); }
 
   private:
+    /// One reading of the two clocks and how well the system clock's was known.
+    struct Pair
+    {
+        GptpTime gptp;
+        UtcTime utc;
+        ptpclient::GpsTaiPairQuality quality;
+    };
+
     [[nodiscard]] static constexpr auto gptp_at(std::uint64_t const ns) noexcept -> GptpTime
     {
         return MediaGptpClock::from_ns(static_cast<std::int64_t>(ns));
@@ -304,27 +349,29 @@ class MediaClockRateTracker
     }
 
     /// add_sample(), with nothing where the pair was left out.
-    auto feed(GptpTime const gptp_now, UtcTime const utc_now) -> std::optional<ptpclient::RatioEstimate>
+    auto feed(Pair const& pair) -> std::optional<ptpclient::RatioEstimate>
     {
-        last_read_ = gptp_now;
-        auto const offset = realtime::checked_subtract(gptp_now.time_since_epoch(), utc_now.time_since_epoch());
+        last_read_ = pair.gptp;
+        auto const offset = realtime::checked_subtract(pair.gptp.time_since_epoch(), pair.utc.time_since_epoch());
         if (!offset.has_value()) {
             ++order_.left_out;
             return std::nullopt;
         }
-        if (!takes_in_order(gptp_now)) {
+        if (!takes_in_order(pair.gptp)) {
             return std::nullopt;
         }
-        return take(gptp_now, utc_now, *offset);
+        return take(pair, *offset);
     }
 
     /// The pair, @p offset its gPTP time less its system clock time, goes to both filters, and r
     /// follows the ratio's estimate once it has one.
-    auto take(GptpTime const gptp_now, UtcTime const utc_now, realtime::Nanoseconds const offset) -> ptpclient::RatioEstimate
+    auto take(Pair const& pair, realtime::Nanoseconds const offset) -> ptpclient::RatioEstimate
     {
-        ratio_.add(offset.count(), seconds_since_last(gptp_now));
-        tai_.add_sample(MediaGptpClock::to_ns(gptp_now), realtime::UtcClock::to_ns(utc_now));
-        last_sample_ = gptp_now;
+        ratio_.add(offset.count(), seconds_since_last(pair.gptp));
+        // A pair the mapping cannot hold is left out of it, and TAI goes on from the pairs before
+        // with its error growing.
+        (void)tai_.add_sample(pair.gptp, pair.utc, pair.quality);
+        last_sample_ = pair.gptp;
         return adopt(ratio_.estimate());
     }
 

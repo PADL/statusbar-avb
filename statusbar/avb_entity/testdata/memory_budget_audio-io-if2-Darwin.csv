@@ -76,4 +76,4 @@ audio entity/kit/listener streams/sample room,4352
 audio entity/kit/listener streams/(other members and padding),256
 audio entity/kit/(other members and padding),1536
 audio entity/inter-site tunnel,117888
-audio entity/(other members and padding),1344
+audio entity/(other members and padding),1536

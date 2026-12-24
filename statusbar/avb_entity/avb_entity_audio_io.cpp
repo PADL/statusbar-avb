@@ -415,7 +415,7 @@ auto AvbEntityAudioIO::read_system_clock() -> SystemClockReading
     auto const clock = clock_through_link(raw, utc);
     auto const tai = tai_limit_.judge(clock, raw);
     publish_system_clock(tai);
-    return {.utc = utc, .verdict = {.follow = follow_verdict(clock, raw), .tai_usable = tai.usable}};
+    return {.utc = utc, .verdict = SystemClockVerdict::of(follow_verdict(clock, raw), tai.usable, clock, raw)};
 }
 
 auto AvbEntityAudioIO::clock_through_link(
