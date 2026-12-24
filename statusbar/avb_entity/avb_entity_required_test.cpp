@@ -35,6 +35,8 @@ static_assert(!MadeWithoutTheRate<Two>);
 static_assert(!MadeFromNothing<Two>);
 static_assert(!std::is_default_constructible_v<Required<uint32_t>>);
 static_assert(!std::is_default_constructible_v<Required<std::optional<uint16_t>>>);
+// The entity library's name is core's template, not a second one.
+static_assert(std::is_same_v<Required<uint32_t>, statusbar::params::Required<uint32_t>>);
 
 }  // namespace
 
