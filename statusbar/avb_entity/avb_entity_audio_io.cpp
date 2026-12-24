@@ -483,13 +483,14 @@ void AvbEntityAudioIO::log_media_clock(ptpclient::RatioEstimate const& est, uint
     // RT media thread: deferred-formatting logger — never std::print here.
     kit_.host().media_log().status(
         "media-clock r(switch/GPS)={:.9f}  offset-slope={:+.3f} ppm  PHC-REALTIME={} ns  unc=+/-{:.1f} ppb  utc_error={} ns  "
-        "self_corrections={}",
+        "self_corrections={}  pairs_left_out={}",
         est.r,
         est.ppm(),
         static_cast<int64_t>(est.filtered_offset_ns),
         est.freq_uncertainty_ppb,
         udptun_->telemetry().utc_accuracy_ns().load(),
-        rate_tracker_.self_corrections());
+        rate_tracker_.self_corrections(),
+        rate_tracker_.pairs_left_out());
     rate_tracker_.mark_logged(gptp_now_ns);
 }
 

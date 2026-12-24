@@ -216,7 +216,144 @@ TEST(media_rate, a_step_of_the_system_clock_restarts_the_filters_and_keeps_the_r
     EXPECT_EQ(t.tai_ns(static_cast<std::int64_t>(gptp)), static_cast<std::int64_t>(gptp + STEP_NS) + 37'000'000'000LL);
 }
 
-// Test runner
+//
+// Pairs out of order: a gPTP time that is not after the last pair fed
+//
+
+namespace {
+
+/// @p t fed @p pairs pairs a quarter second apart from gPTP time @p from_ns on, the switch 50 ppm
+/// fast against a system clock @p ahead_ns ahead of gPTP time. The last estimate.
+auto follow_for(MediaClockRateTracker& t, uint64_t const from_ns, uint64_t const pairs, uint64_t const ahead_ns)
+    -> ptpclient::RatioEstimate
+{
+    ptpclient::RatioEstimate est{};
+    for (uint64_t i = 0; i < pairs; ++i) {
+        uint64_t const gptp = from_ns + (i * QUARTER_S);
+        est = t.add_sample(gptp, (gptp + ahead_ns) - (i * 12'500ULL));
+    }
+    return est;
+}
+
+constexpr uint64_t HOUR = 3'600'000'000'000ULL;
+constexpr uint64_t AHEAD = 1'000 * HOUR;
+
+}  // namespace
+
+// One pair whose gPTP time is before the last pair fed did not happen: nothing it says is
+// taken, and the pairs after it are followed as before.
+TEST(media_rate_order, a_lone_pair_before_the_last_is_left_out)
+{
+    MediaClockRateTracker t;
+    (void)follow_for(t, HOUR, 60, AHEAD);
+    double const r_before = t.r();
+    uint64_t const next = HOUR + (60 * QUARTER_S);
+    auto const tai_before = t.tai_ns(static_cast<int64_t>(next));
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{0});
+
+    // A reading 20 minutes back, against a system clock that says something else entirely.
+    auto const stray = t.observe(next - (HOUR / 3), 5, USABLE);
+    EXPECT_FALSE(stray.has_value());
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{1});
+    EXPECT_TRUE(t.r() == r_before);
+    EXPECT_EQ(t.tai_ns(static_cast<int64_t>(next)), tai_before);
+
+    auto const after = t.observe(next, (next + AHEAD) - (60 * 12'500ULL), USABLE);
+    EXPECT_TRUE(after.has_value());
+    EXPECT_TRUE(after->valid);
+    EXPECT_TRUE(std::abs(t.r() - r_before) < 1e-7);
+}
+
+// A pair at the very time of the last one is not after it.
+TEST(media_rate_order, a_pair_at_the_time_of_the_last_is_left_out)
+{
+    MediaClockRateTracker t;
+    (void)t.add_sample(HOUR, HOUR + AHEAD);
+    (void)t.add_sample(HOUR, HOUR + AHEAD + 40);
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{1});
+    (void)t.add_sample(HOUR + QUARTER_S, HOUR + AHEAD + QUARTER_S);
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{1});
+}
+
+// Stray pairs with a good one between them are each alone: the run never completes and the
+// filters keep what they have.
+TEST(media_rate_order, stray_pairs_apart_do_not_make_a_run)
+{
+    MediaClockRateTracker t;
+    (void)follow_for(t, HOUR, 60, AHEAD);
+    for (uint64_t i = 60; i < 70; ++i) {
+        uint64_t const gptp = HOUR + (i * QUARTER_S);
+        EXPECT_FALSE(t.observe(gptp - HOUR, 7, USABLE).has_value());
+        auto const good = t.observe(gptp, (gptp + AHEAD) - (i * 12'500ULL), USABLE);
+        EXPECT_TRUE(good.has_value() && good->valid);  // never started over
+    }
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{10});
+    EXPECT_TRUE(t.r() > 1.00004);
+}
+
+// gPTP time went back and nobody said so: the pairs of the new timeline are left out until
+// there is a run of them, and on the last of the run the filters start over on it, r held.
+TEST(media_rate_order, a_run_of_pairs_before_the_last_is_a_new_timeline)
+{
+    MediaClockRateTracker t;
+    (void)follow_for(t, 100 * HOUR, 60, AHEAD);
+    double const r_before = t.r();
+    EXPECT_TRUE(r_before > 1.00004);
+
+    uint64_t const back = 2 * HOUR;  // the new grandmaster's time: 98 hours earlier
+    for (uint32_t i = 0; i + 1 < MediaClockRateTracker::NEW_TIMELINE_PAIRS; ++i) {
+        uint64_t const gptp = back + (i * QUARTER_S);
+        EXPECT_FALSE(t.observe(gptp, gptp + AHEAD, USABLE).has_value());
+        EXPECT_TRUE(t.r() == r_before);
+    }
+    uint64_t const last = back + ((MediaClockRateTracker::NEW_TIMELINE_PAIRS - 1) * QUARTER_S);
+    auto const first = t.observe(last, last + AHEAD, USABLE);
+    EXPECT_TRUE(first.has_value());
+    EXPECT_FALSE(first->valid);  // one pair of the new timeline is no estimate yet
+    EXPECT_TRUE(t.r() == r_before);
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{MediaClockRateTracker::NEW_TIMELINE_PAIRS});
+    // The mapping is the new timeline's at once.
+    EXPECT_EQ(t.tai_ns(static_cast<int64_t>(last)), static_cast<int64_t>(last + AHEAD) + 37'000'000'000LL);
+
+    // And the new timeline is followed: the switch is now 50 ppm slow.
+    ptpclient::RatioEstimate est{};
+    for (uint64_t i = 1; i < 60; ++i) {
+        uint64_t const gptp = last + (i * QUARTER_S);
+        est = t.add_sample(gptp, gptp + AHEAD + (i * 12'500ULL));
+    }
+    EXPECT_TRUE(est.valid);
+    EXPECT_TRUE(t.r() < 0.99996);
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{MediaClockRateTracker::NEW_TIMELINE_PAIRS});
+}
+
+// The rate limit is measured from the last pair read, fed or left out. A time before that is
+// due, and after a pair is left out the next read is a quarter second after it.
+TEST(media_rate_order, the_next_read_is_a_quarter_second_after_a_pair_left_out)
+{
+    MediaClockRateTracker t;
+    (void)follow_for(t, 100 * HOUR, 4, AHEAD);
+    uint64_t const back = 2 * HOUR;
+    EXPECT_TRUE(t.should_sample(back));
+    (void)t.observe(back, back + AHEAD, USABLE);
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{1});
+    EXPECT_FALSE(t.should_sample(back + (QUARTER_S - 1)));
+    EXPECT_TRUE(t.should_sample(back + QUARTER_S));
+}
+
+// configure() begins the count again, and a restart ends a run.
+TEST(media_rate_order, configure_clears_the_count_and_a_restart_ends_a_run)
+{
+    MediaClockRateTracker t;
+    (void)follow_for(t, 100 * HOUR, 4, AHEAD);
+    (void)t.add_sample(HOUR, HOUR + AHEAD);
+    (void)t.add_sample(HOUR + QUARTER_S, HOUR + AHEAD);
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{2});
+    t.restart();  // an announced timeline: the next pair is its first, whatever its time
+    EXPECT_TRUE(t.observe(HOUR + (2 * QUARTER_S), HOUR + AHEAD, USABLE).has_value());
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{2});
+    t.configure(ptpclient::KalmanRatioTracker::Config{});
+    EXPECT_EQ(t.pairs_left_out(), uint64_t{0});
+}
 
 //
 // LinkWatch: the media timer's clock link as the entity is told it

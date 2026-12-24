@@ -29,6 +29,12 @@
 /// A step of the system clock is a different timeline; the filters start over
 /// on it and r again holds until they have an estimate.
 ///
+/// The pairs come in the order of their gPTP times. One whose gPTP time is not
+/// after the last pair fed cannot be right, and is treated as if it had not
+/// been read: left out and counted. A run of them is gPTP time on a new
+/// timeline that nobody announced, and on the last of the run the filters
+/// start over, as they do on an announced one.
+///
 /// The other clock of each pair is the media timer's: gPTP as the timer's
 /// clock link (the PHC bridge) maps it. LinkWatch holds what the entity is
 /// told of that link. Its worst-case error is added to the system clock's
@@ -101,8 +107,9 @@ class MediaClockRateTracker
         ratio_ = ptpclient::KalmanRatioTracker{cfg};
         r_ = 1.0;
         last_sample_ns_ = 0;
-        last_attempt_ns_ = 0;
+        last_read_ns_ = 0;
         last_log_ns_ = 0;
+        order_ = {};
     }
 
     /// r = switch_rate / GPS_rate. 1.0 until the first valid estimate — also the
@@ -140,8 +147,8 @@ class MediaClockRateTracker
     /// CLOCK_REALTIME syscall stays off the per-packet hot path.
     [[nodiscard]] bool should_sample(std::uint64_t gptp_now_ns) const noexcept
     {
-        std::uint64_t const last_read_ns = std::max(last_sample_ns_, last_attempt_ns_);
-        return last_read_ns == 0 || (gptp_now_ns - last_read_ns) >= SAMPLE_INTERVAL_NS;
+        // Measured from the last pair read, fed or not. A time before it is due: the count wraps.
+        return (last_read_ns_ == 0) || ((gptp_now_ns - last_read_ns_) >= SAMPLE_INTERVAL_NS);
     }
 
     /// One paired reading together with the caller's verdicts on the system
@@ -160,10 +167,10 @@ class MediaClockRateTracker
         }
         tai_usable_ = clock.tai_usable;
         if (!clock.follow.usable || !follow) {
-            last_attempt_ns_ = gptp_now_ns;
+            last_read_ns_ = gptp_now_ns;
             return std::nullopt;
         }
-        return add_sample(gptp_now_ns, utc_now_ns);
+        return feed(gptp_now_ns, utc_now_ns);
     }
 
     /// Start the filters over, as on a new timeline of the system clock. r
@@ -174,24 +181,29 @@ class MediaClockRateTracker
         ratio_.reset();
         tai_.reset();
         last_sample_ns_ = 0;
+        order_.run = 0;
     }
 
     /// Feed one (gPTP-master, GPS CLOCK_REALTIME) pair: updates the ratio Kalman
     /// (offset = gptp - gps), the TAI translator, r_, and the sample timestamp.
-    /// Returns the resulting estimate.
+    /// A pair whose gPTP time is not after the last pair fed is left out
+    /// (pairs_left_out), unless it is the last of a run of NEW_TIMELINE_PAIRS,
+    /// on which the filters start over.
+    /// Returns the resulting estimate; the one there was when the pair is left out.
     auto add_sample(std::uint64_t gptp_now_ns, std::uint64_t gps_now_ns) -> ptpclient::RatioEstimate
     {
-        auto const offset = static_cast<std::int64_t>(gptp_now_ns) - static_cast<std::int64_t>(gps_now_ns);
-        double const dt = (last_sample_ns_ != 0) ? static_cast<double>(gptp_now_ns - last_sample_ns_) * 1e-9 : 0.0;
-        ratio_.add(offset, dt);
-        tai_.add_sample(static_cast<std::int64_t>(gptp_now_ns), static_cast<std::int64_t>(gps_now_ns));
-        auto const est = ratio_.estimate();
-        if (est.valid) {
-            r_ = est.r;
-        }
-        last_sample_ns_ = gptp_now_ns;
-        return est;
+        auto const fed = feed(gptp_now_ns, gps_now_ns);
+        return fed.has_value() ? *fed : ratio_.estimate();
     }
+
+    /// Pairs left out because their gPTP time was not after the last pair fed,
+    /// since the tracker was last configured. Not zero means gPTP time, as the
+    /// media thread is told it, went back.
+    [[nodiscard]] auto pairs_left_out() const noexcept -> std::uint64_t { return order_.left_out; }
+
+    /// How many pairs in a row, each with a gPTP time not after the last pair
+    /// fed, are taken as a new timeline of gPTP time.
+    static constexpr std::uint32_t NEW_TIMELINE_PAIRS = 3;
 
     /// Times either filter (the ratio's, the TAI mapping's) found its samples
     /// persistently outside its gate and widened itself to follow them,
@@ -210,15 +222,68 @@ class MediaClockRateTracker
     void mark_logged(std::uint64_t gptp_now_ns) noexcept { last_log_ns_ = gptp_now_ns; }
 
   private:
+    /// Whether a pair read at @p gptp_now_ns is in order, or the last of a run
+    /// that is not, on which the filters have been started over.
+    [[nodiscard]] auto takes_in_order(std::uint64_t const gptp_now_ns) -> bool
+    {
+        if ((last_sample_ns_ == 0) || (gptp_now_ns > last_sample_ns_)) {
+            order_.run = 0;
+            return true;
+        }
+        ++order_.left_out;
+        ++order_.run;
+        if (order_.run < NEW_TIMELINE_PAIRS) {
+            return false;
+        }
+        restart();
+        return true;
+    }
+
+    /// add_sample(), with nothing where the pair was left out.
+    auto feed(std::uint64_t const gptp_now_ns, std::uint64_t const gps_now_ns) -> std::optional<ptpclient::RatioEstimate>
+    {
+        last_read_ns_ = gptp_now_ns;
+        if (!takes_in_order(gptp_now_ns)) {
+            return std::nullopt;
+        }
+        return take(gptp_now_ns, gps_now_ns);
+    }
+
+    /// The pair goes to both filters, and r follows the ratio's estimate once it has one.
+    auto take(std::uint64_t const gptp_now_ns, std::uint64_t const gps_now_ns) -> ptpclient::RatioEstimate
+    {
+        auto const offset = static_cast<std::int64_t>(gptp_now_ns) - static_cast<std::int64_t>(gps_now_ns);
+        double const dt = (last_sample_ns_ != 0) ? static_cast<double>(gptp_now_ns - last_sample_ns_) * 1e-9 : 0.0;
+        ratio_.add(offset, dt);
+        tai_.add_sample(static_cast<std::int64_t>(gptp_now_ns), static_cast<std::int64_t>(gps_now_ns));
+        last_sample_ns_ = gptp_now_ns;
+        return adopt(ratio_.estimate());
+    }
+
+    auto adopt(ptpclient::RatioEstimate const& est) noexcept -> ptpclient::RatioEstimate
+    {
+        if (est.valid) {
+            r_ = est.r;
+        }
+        return est;
+    }
+
     static constexpr std::uint64_t SAMPLE_INTERVAL_NS = 250'000'000;  // 0.25 s
     static constexpr std::uint64_t LOG_INTERVAL_NS = 5'000'000'000;   // 5 s
 
     ptpclient::KalmanRatioTracker ratio_{};
     ptpclient::GpsTaiTranslator tai_{};
     double r_{1.0};
-    std::uint64_t last_sample_ns_{0};   ///< the last pair fed
-    std::uint64_t last_attempt_ns_{0};  ///< the last pair read and not fed
+    std::uint64_t last_sample_ns_{0};  ///< the last pair fed
+    std::uint64_t last_read_ns_{0};    ///< the last pair read, fed or not
     std::uint64_t last_log_ns_{0};
+    /// Pairs whose gPTP time was not after the last pair fed.
+    struct OutOfOrder
+    {
+        std::uint32_t run{0};       ///< in a row, up to now
+        std::uint64_t left_out{0};  ///< since the tracker was configured
+    };
+    OutOfOrder order_{};
     bool tai_usable_{false};
 };
 
