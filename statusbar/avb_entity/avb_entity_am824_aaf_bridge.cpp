@@ -375,9 +375,8 @@ void AvbEntityAm824AafBridge::tick(
 
 void AvbEntityAm824AafBridge::pull_lanes(realtime::GptpClock0::time_point const wake)
 {
-    auto const wake_ns = static_cast<uint64_t>(realtime::GptpClock0::to_ns(wake));
     for (auto& r : lanes_) {
-        r.lane.pull(r.out, last_frames_, wake_ns);
+        r.lane.pull(r.out, last_frames_, wake);
     }
 }
 

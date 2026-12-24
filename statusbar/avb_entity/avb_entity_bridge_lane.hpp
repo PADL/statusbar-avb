@@ -25,9 +25,15 @@
 /// Nothing is counted while no stream arrives, nor before its first frames are due: the output is
 /// silence.
 ///
+/// A presentation time is an avtp::Nanoseconds and a tick's time a time point of the media clock's
+/// own gPTP clock. on_channel() and pull() each have a form beside them for a caller that holds a
+/// count of nanoseconds.
+///
 /// Threading: on_channel() on the RX thread; pull() and the FIFO on the media thread; the counters
 /// from any thread.
 
+#include "statusbar/avb_entity/avb_entity_wake_time.hpp"  // MediaGptpClock
+#include "statusbar/avtp/avtp_stream_common.hpp"          // avtp::Nanoseconds
 #include "statusbar/itc/itc_message_pipe.hpp"
 
 #include <algorithm>
@@ -35,6 +41,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace statusbar::avb_entity {
@@ -70,12 +77,12 @@ class BridgeLane
         : max_fill_frames_{std::min(config.max_fill_frames, FIFO_FRAMES)}
     {}
 
-    /// Channel @p ch of one received packet, its samples presented from @p pts_ns on. Channel 0
+    /// Channel @p ch of one received packet, its samples presented from @p pts on. Channel 0
     /// begins a packet and queues the last one. RX thread.
-    void on_channel(uint8_t const ch, std::span<float const> const samples, int64_t const pts_ns) noexcept
+    void on_channel(uint8_t const ch, std::span<float const> const samples, avtp::Nanoseconds const pts) noexcept
     {
         if (ch == 0) {
-            begin_block(samples.size(), pts_ns);
+            begin_block(samples.size(), pts);
         }
         if (!pending_active_ || ch >= CHANNELS) {
             return;
@@ -86,12 +93,18 @@ class BridgeLane
         }
     }
 
-    /// The frames of one tick at gPTP time @p now_ns into @p out (interleaved, CHANNELS lanes, at
+    /// on_channel() for a presentation time held as a count of nanoseconds.
+    void on_channel(uint8_t const ch, std::span<float const> const samples, int64_t const pts_ns) noexcept
+    {
+        on_channel(ch, samples, avtp::Nanoseconds{pts_ns});
+    }
+
+    /// The frames of one tick at gPTP time @p now into @p out (interleaved, CHANNELS lanes, at
     /// least @p frames of them): the blocks due by now taken in, then the oldest frames waiting,
     /// silence for what is missing. Media thread.
-    void pull(std::span<float> const out, size_t const frames, uint64_t const now_ns) noexcept
+    void pull(std::span<float> const out, size_t const frames, MediaGptpClock::time_point const now) noexcept
     {
-        take_due_blocks(now_ns);
+        take_due_blocks(now);
         size_t const got = pop_frames(out, frames);
         playing_ = playing_ || got > 0;
         if (got < frames) {
@@ -99,9 +112,15 @@ class BridgeLane
                 out.begin() + static_cast<std::ptrdiff_t>(got * CHANNELS),
                 out.begin() + static_cast<std::ptrdiff_t>(frames * CHANNELS),
                 0.0F);
-            count_underrun(frames - got, now_ns);
+            count_underrun(frames - got, now);
         }
         trim_to(max_fill_frames_);
+    }
+
+    /// pull() for a tick whose gPTP time is held as a count of nanoseconds.
+    void pull(std::span<float> const out, size_t const frames, uint64_t const now_ns) noexcept
+    {
+        pull(out, frames, MediaGptpClock::from_ns(static_cast<int64_t>(now_ns)));
     }
 
     /// Ticks that found fewer frames than they needed while a stream arrived. Any thread.
@@ -124,13 +143,13 @@ class BridgeLane
         uint32_t frames{0};
     };
 
-    /// The packet just ended queued, and a silent one of @p frames begun at @p pts_ns.
-    void begin_block(size_t const frames, int64_t const pts_ns) noexcept
+    /// The packet just ended queued, and a silent one of @p frames begun at @p pts.
+    void begin_block(size_t const frames, avtp::Nanoseconds const pts) noexcept
     {
         publish_pending();
         pending_ = Block{};
         pending_.frames = static_cast<uint32_t>(std::min(frames, MAX_BLOCK_FRAMES));
-        pending_pts_ns_ = pts_ns;
+        pending_pts_ = pts;
         pending_active_ = true;
     }
 
@@ -140,17 +159,26 @@ class BridgeLane
             return;
         }
         pending_active_ = false;
-        if (!pipe_.try_publish(static_cast<uint64_t>(pending_pts_ns_), pending_)) {
+        if (!pipe_.try_publish(static_cast<uint64_t>(pending_pts_.count()), pending_)) {
             blocks_dropped_.fetch_add(1, std::memory_order_relaxed);
         }
-        last_block_pts_ns_.store(pending_pts_ns_, std::memory_order_relaxed);
+        last_block_pts_ns_.store(pending_pts_.count(), std::memory_order_relaxed);
     }
 
-    void take_due_blocks(uint64_t const now_ns) noexcept
+    void take_due_blocks(MediaGptpClock::time_point const now) noexcept
     {
+        auto const now_ns = static_cast<uint64_t>(MediaGptpClock::to_ns(now));
         while (auto const block = pipe_.try_consume_due(now_ns)) {
             push_frames(*block);
         }
+    }
+
+    /// The presentation time of the last block queued, as the gPTP time it is due at; nothing
+    /// before the first. Any thread.
+    [[nodiscard]] auto last_block_due() const noexcept -> std::optional<MediaGptpClock::time_point>
+    {
+        int64_t const last = last_block_pts_ns_.load(std::memory_order_relaxed);
+        return (last == 0) ? std::nullopt : std::optional{MediaGptpClock::from_ns(last)};
     }
 
     /// A block's frames onto the FIFO, the oldest dropped first when it is full.
@@ -199,13 +227,13 @@ class BridgeLane
         drop_oldest(count_ - limit);
     }
 
-    /// @p missing frames a tick at @p now_ns lacked: a slip while a stream that has begun to play
+    /// @p missing frames a tick at @p now lacked: a slip while a stream that has begun to play
     /// out still arrives, nothing otherwise. A stream that stopped arriving begins again from its
     /// first frames.
-    void count_underrun(size_t const missing, uint64_t const now_ns) noexcept
+    void count_underrun(size_t const missing, MediaGptpClock::time_point const now) noexcept
     {
-        int64_t const last = last_block_pts_ns_.load(std::memory_order_relaxed);
-        if (last == 0 || static_cast<int64_t>(now_ns) - last > RECEIVING_NS) {
+        auto const last = last_block_due();
+        if (!last.has_value() || ((now - *last) > realtime::Nanoseconds{RECEIVING_NS})) {
             playing_ = false;
             return;
         }
@@ -220,7 +248,7 @@ class BridgeLane
 
     /// RX thread: the packet being gathered.
     Block pending_{};
-    int64_t pending_pts_ns_{0};
+    avtp::Nanoseconds pending_pts_{0};
     bool pending_active_{false};
 
     itc::MessagePipe<Block, PIPE_CAPACITY, itc::Policy::Timestamped> pipe_{};
@@ -232,6 +260,7 @@ class BridgeLane
     /// Whether frames of the stream arriving have been handed out (its startup is over).
     bool playing_{false};
 
+    /// The last block queued: its presentation time as a count of nanoseconds, zero for none.
     std::atomic<int64_t> last_block_pts_ns_{0};
     std::atomic<uint64_t> underruns_{0};
     std::atomic<uint64_t> underrun_frames_{0};

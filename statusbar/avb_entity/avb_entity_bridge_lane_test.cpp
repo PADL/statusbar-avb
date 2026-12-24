@@ -28,23 +28,45 @@ auto sample(int64_t const packet, size_t const frame, size_t const ch) -> float
     return static_cast<float>((packet * 1000) + static_cast<int64_t>(frame * 10) + static_cast<int64_t>(ch));
 }
 
+/// How a test hands the lane its times: as the presentation time and the time point they are, or
+/// as the counts of nanoseconds a caller may hold instead.
+enum class Hand : uint8_t
+{
+    typed,
+    counts
+};
+
 /// Packet @p packet of @p channels channels, presented at @p pts_ns, as the listener hands it.
-void send_packet(BridgeLane& lane, int64_t const packet, size_t const channels, int64_t const pts_ns, size_t const frames = FRAMES)
+void send_packet(
+    BridgeLane& lane,
+    int64_t const packet,
+    size_t const channels,
+    int64_t const pts_ns,
+    size_t const frames = FRAMES,
+    Hand const hand = Hand::typed)
 {
     for (size_t ch = 0; ch < channels; ++ch) {
         std::vector<float> s(frames);
         for (size_t i = 0; i < frames; ++i) {
             s[i] = sample(packet, i, ch);
         }
-        lane.on_channel(static_cast<uint8_t>(ch), s, pts_ns);
+        if (hand == Hand::typed) {
+            lane.on_channel(static_cast<uint8_t>(ch), s, avtp::Nanoseconds{pts_ns});
+        } else {
+            lane.on_channel(static_cast<uint8_t>(ch), s, pts_ns);
+        }
     }
 }
 
 /// A tick of @p frames at @p now_ns.
-auto pull(BridgeLane& lane, size_t const frames, int64_t const now_ns) -> std::vector<float>
+auto pull(BridgeLane& lane, size_t const frames, int64_t const now_ns, Hand const hand = Hand::typed) -> std::vector<float>
 {
     std::vector<float> out(frames * CH, -1.0F);
-    lane.pull(out, frames, static_cast<uint64_t>(now_ns));
+    if (hand == Hand::typed) {
+        lane.pull(out, frames, MediaGptpClock::from_ns(now_ns));
+    } else {
+        lane.pull(out, frames, static_cast<uint64_t>(now_ns));
+    }
     return out;
 }
 
@@ -200,6 +222,78 @@ TEST(bridge_lane, ticks_before_a_streams_first_frames_are_due_are_no_underrun)
     send_packet(lane, 101, CH, later + (2 * PACKET_NS));
     (void)pull(lane, FRAMES, later + (PACKET_NS / 2));  // back, its first frames not due yet
     EXPECT_EQ(lane.underruns(), 1U);
+}
+
+//
+// The forms that take counts of nanoseconds
+//
+
+namespace {
+
+/// Everything a lane hands out and counts over one run.
+struct Played
+{
+    std::vector<float> frames;
+    std::vector<uint64_t> counts;
+    auto operator==(Played const&) const -> bool = default;
+};
+
+void note(Played& played, BridgeLane const& lane, std::vector<float> const& out)
+{
+    played.frames.insert(played.frames.end(), out.begin(), out.end());
+    for (uint64_t const c :
+         {lane.underruns(),
+          lane.underrun_frames(),
+          lane.overruns(),
+          lane.overrun_frames(),
+          lane.blocks_dropped(),
+          uint64_t{lane.fill_frames()}}) {
+        played.counts.push_back(c);
+    }
+}
+
+/// One run with every kind of slip in it: ticks before the first frames are due, a talker on a
+/// slower clock (short packets), one on a faster clock (long packets, past the fill limit), a
+/// burst the pipe has no room for, and a stream that stops and comes back.
+auto run_of_slips(Hand const hand) -> Played
+{
+    BridgeLane lane{BridgeLane::Config{.max_fill_frames = 16}};
+    Played played;
+    int64_t p = 0;
+    int64_t now = T0 - (2 * PACKET_NS);
+    auto const ticks = [&](int const count, size_t const packet_frames, int const packets_a_tick) {
+        for (int i = 0; i < count; ++i, now += PACKET_NS) {
+            for (int k = 0; k < packets_a_tick; ++k, ++p) {
+                send_packet(lane, p, CH, T0 + (p * PACKET_NS), packet_frames, hand);
+            }
+            note(played, lane, pull(lane, FRAMES, now, hand));
+        }
+    };
+    ticks(8, FRAMES, 1);
+    ticks(12, 10, 1);
+    ticks(12, 15, 1);
+    ticks(2, FRAMES, static_cast<int>(BridgeLane::PIPE_CAPACITY) + 4);
+    ticks(6, FRAMES, 0);
+    now += 3 * BridgeLane::RECEIVING_NS;
+    p = (now - T0) / PACKET_NS;
+    ticks(8, FRAMES, 1);
+    return played;
+}
+
+}  // namespace
+
+// Tick for tick, a lane handed counts hands out the frames and counts the slips that one handed
+// the presentation times and time points does.
+TEST(bridge_lane_counts, a_lane_handed_counts_plays_what_one_handed_typed_times_plays)
+{
+    auto const typed = run_of_slips(Hand::typed);
+    auto const counts = run_of_slips(Hand::counts);
+    EXPECT_TRUE(typed == counts);
+    // The run is one that slips every way: the last counts are not all zero.
+    size_t const last = typed.counts.size() - 6;
+    EXPECT_TRUE(typed.counts[last] > 0);      // underruns
+    EXPECT_TRUE(typed.counts[last + 2] > 0);  // overruns
+    EXPECT_TRUE(typed.counts[last + 4] > 0);  // blocks dropped
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_bridge_lane_test)
