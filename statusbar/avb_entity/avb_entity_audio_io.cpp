@@ -274,7 +274,7 @@ void AvbEntityAudioIO::process_audio(TimePoint time, realtime::MonotonicRawClock
     // is fed to the ratio filter -- see Config::media_lock_to_gptp.
     // The system clock is judged either way: the tunnel's timestamps are made
     // from it even when the media clock does not follow it.
-    update_gps_ratio(base_now_ns);
+    update_gps_ratio(MediaGptpClock::from_ns(static_cast<int64_t>(base_now_ns)));
     auto const tunnel = tunnel_wake(base_now_ns);
     for (size_t p = 0; p < config_.packets_per_wake; ++p) {
         process_packet(base_now_ns, p, tunnel, raw_now);
@@ -386,7 +386,7 @@ void AvbEntityAudioIO::emit_packet(
     kit_.talker().flush_tx();
 }
 
-void AvbEntityAudioIO::update_gps_ratio(uint64_t gptp_now_ns)
+void AvbEntityAudioIO::update_gps_ratio(MediaClockRateTracker::GptpTime const gptp_now)
 {
     // Sample CLOCK_REALTIME (GPS, disciplined by chrony <- the GPS grandmaster)
     // against gPTP a few times per second; the rate tracker turns the offset
@@ -395,16 +395,16 @@ void AvbEntityAudioIO::update_gps_ratio(uint64_t gptp_now_ns)
     // so the clock reads stay off the per-packet hot path. A pair is fed only
     // while the system clock is within the entity's limit for following it:
     // outside it r holds.
-    if (!rate_tracker_.should_sample(gptp_now_ns)) {
+    if (!rate_tracker_.should_sample(gptp_now)) {
         return;
     }
     auto const clock = read_system_clock();
-    auto const est = rate_tracker_.observe(gptp_now_ns, clock.utc_ns, clock.verdict, !config_.media_lock_to_gptp);
+    auto const est = rate_tracker_.observe(gptp_now, clock.utc, clock.verdict, !config_.media_lock_to_gptp);
     // Publish the updated GPS-TAI mapping and the verdict for the reactor-thread
     // tunnel ingest, which must never read the single-threaded Kalman directly.
     tai_snapshot_.publish(rate_tracker_.tai_snapshot());
-    if (est && est->valid && rate_tracker_.should_log(gptp_now_ns)) {
-        log_media_clock(*est, gptp_now_ns);
+    if (est && est->valid && rate_tracker_.should_log(gptp_now)) {
+        log_media_clock(*est, gptp_now);
     }
 }
 
@@ -415,9 +415,7 @@ auto AvbEntityAudioIO::read_system_clock() -> SystemClockReading
     auto const clock = clock_through_link(raw, utc);
     auto const tai = tai_limit_.judge(clock, raw);
     publish_system_clock(tai);
-    return {
-        .utc_ns = static_cast<uint64_t>(realtime::UtcClock::to_ns(utc)),
-        .verdict = {.follow = follow_verdict(clock, raw), .tai_usable = tai.usable}};
+    return {.utc = utc, .verdict = {.follow = follow_verdict(clock, raw), .tai_usable = tai.usable}};
 }
 
 auto AvbEntityAudioIO::clock_through_link(
@@ -466,7 +464,7 @@ void AvbEntityAudioIO::log_tai_verdict(realtime::AccuracyVerdict const& tai)
         tai_limit_.record().excursions);
 }
 
-void AvbEntityAudioIO::log_media_clock(ptpclient::RatioEstimate const& est, uint64_t const gptp_now_ns)
+void AvbEntityAudioIO::log_media_clock(ptpclient::RatioEstimate const& est, MediaClockRateTracker::GptpTime const gptp_now)
 {
     // Live media-clock telemetry (rate-limited; runs on the media-timer
     // thread, so keep it to once every few seconds). Lets an operator SEE the
@@ -491,7 +489,7 @@ void AvbEntityAudioIO::log_media_clock(ptpclient::RatioEstimate const& est, uint
         udptun_->telemetry().utc_accuracy_ns().load(),
         rate_tracker_.self_corrections(),
         rate_tracker_.pairs_left_out());
-    rate_tracker_.mark_logged(gptp_now_ns);
+    rate_tracker_.mark_logged(gptp_now);
 }
 
 void AvbEntityAudioIO::map_memory(nanoavb::MemoryMap& map) const

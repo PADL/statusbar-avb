@@ -35,6 +35,12 @@
 /// timeline that nobody announced, and on the last of the run the filters
 /// start over, as they do on an announced one.
 ///
+/// The times of a pair are time points of their clocks: gPTP time on the media
+/// clock's own gPTP clock, the system clock's on UtcClock. Each function that
+/// takes one has a form beside it for a caller that holds counts of
+/// nanoseconds. The gPTP to TAI mapping (tai_ns(), tai_snapshot()) is in
+/// counts only.
+///
 /// The other clock of each pair is the media timer's: gPTP as the timer's
 /// clock link (the PHC bridge) maps it. LinkWatch holds what the entity is
 /// told of that link. Its worst-case error is added to the system clock's
@@ -42,13 +48,13 @@
 /// and a change of its timeline restarts the filters as a step of the system
 /// clock does.
 
+#include "statusbar/avb_entity/avb_entity_wake_time.hpp"     // MediaGptpClock
 #include "statusbar/ptpclient/ptpclient_freq_ratio.hpp"      // KalmanRatioTracker, RatioEstimate
 #include "statusbar/ptpclient/ptpclient_tai_translator.hpp"  // GpsTaiTranslator
 #include "statusbar/realtime/realtime_accuracy_limit.hpp"    // AccuracyVerdict
 #include "statusbar/realtime/realtime_clock.hpp"             // ClockQuality
 #include "statusbar/realtime/realtime_scaled_rate.hpp"       // WideRateOffset
 
-#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -99,6 +105,11 @@ class LinkWatch
 class MediaClockRateTracker
 {
   public:
+    /// gPTP time as the media thread is told it.
+    using GptpTime = MediaGptpClock::time_point;
+    /// The system clock's reading of a pair.
+    using UtcTime = realtime::UtcClock::time_point;
+
     MediaClockRateTracker() = default;
 
     /// (Re)configure the ratio Kalman and reset the running state.
@@ -106,9 +117,9 @@ class MediaClockRateTracker
     {
         ratio_ = ptpclient::KalmanRatioTracker{cfg};
         r_ = 1.0;
-        last_sample_ns_ = 0;
-        last_read_ns_ = 0;
-        last_log_ns_ = 0;
+        last_sample_.reset();
+        last_read_.reset();
+        last_log_.reset();
         order_ = {};
     }
 
@@ -145,11 +156,13 @@ class MediaClockRateTracker
 
     /// Rate-limit the GPS sampling to at most once per SAMPLE_INTERVAL so the
     /// CLOCK_REALTIME syscall stays off the per-packet hot path.
-    [[nodiscard]] bool should_sample(std::uint64_t gptp_now_ns) const noexcept
+    /// Measured from the last pair read, fed or not. gPTP time that went back is not waited for.
+    [[nodiscard]] bool should_sample(GptpTime const gptp_now) const noexcept
     {
-        // Measured from the last pair read, fed or not. A time before it is due: the count wraps.
-        return (last_read_ns_ == 0) || ((gptp_now_ns - last_read_ns_) >= SAMPLE_INTERVAL_NS);
+        return is_due(last_read_, gptp_now, SAMPLE_INTERVAL);
     }
+    /// should_sample() for a time held as a count of nanoseconds.
+    [[nodiscard]] bool should_sample(std::uint64_t const gptp_now_ns) const noexcept { return should_sample(gptp_at(gptp_now_ns)); }
 
     /// One paired reading together with the caller's verdicts on the system
     /// clock it was read from. The pair is fed only when the clock is inside
@@ -159,7 +172,7 @@ class MediaClockRateTracker
     /// @param follow False when the media clock is pinned to gPTP: the system
     ///        clock is still judged, for the tunnel's timestamps, but not followed
     /// @return The estimate when the pair was fed
-    auto observe(std::uint64_t gptp_now_ns, std::uint64_t utc_now_ns, SystemClockVerdict const& clock, bool follow = true)
+    auto observe(GptpTime const gptp_now, UtcTime const utc_now, SystemClockVerdict const& clock, bool const follow = true)
         -> std::optional<ptpclient::RatioEstimate>
     {
         if (clock.follow.timeline_changed) {
@@ -167,10 +180,17 @@ class MediaClockRateTracker
         }
         tai_usable_ = clock.tai_usable;
         if (!clock.follow.usable || !follow) {
-            last_read_ns_ = gptp_now_ns;
+            last_read_ = gptp_now;
             return std::nullopt;
         }
-        return feed(gptp_now_ns, utc_now_ns);
+        return feed(gptp_now, utc_now);
+    }
+    /// observe() for a pair held as counts of nanoseconds.
+    auto observe(
+        std::uint64_t const gptp_now_ns, std::uint64_t const utc_now_ns, SystemClockVerdict const& clock, bool const follow = true)
+        -> std::optional<ptpclient::RatioEstimate>
+    {
+        return observe(gptp_at(gptp_now_ns), utc_at(utc_now_ns), clock, follow);
     }
 
     /// Start the filters over, as on a new timeline of the system clock. r
@@ -180,7 +200,7 @@ class MediaClockRateTracker
     {
         ratio_.reset();
         tai_.reset();
-        last_sample_ns_ = 0;
+        last_sample_.reset();
         order_.run = 0;
     }
 
@@ -190,15 +210,21 @@ class MediaClockRateTracker
     /// (pairs_left_out), unless it is the last of a run of NEW_TIMELINE_PAIRS,
     /// on which the filters start over.
     /// Returns the resulting estimate; the one there was when the pair is left out.
-    auto add_sample(std::uint64_t gptp_now_ns, std::uint64_t gps_now_ns) -> ptpclient::RatioEstimate
+    auto add_sample(GptpTime const gptp_now, UtcTime const utc_now) -> ptpclient::RatioEstimate
     {
-        auto const fed = feed(gptp_now_ns, gps_now_ns);
+        auto const fed = feed(gptp_now, utc_now);
         return fed.has_value() ? *fed : ratio_.estimate();
     }
+    /// add_sample() for a pair held as counts of nanoseconds.
+    auto add_sample(std::uint64_t const gptp_now_ns, std::uint64_t const gps_now_ns) -> ptpclient::RatioEstimate
+    {
+        return add_sample(gptp_at(gptp_now_ns), utc_at(gps_now_ns));
+    }
 
-    /// Pairs left out because their gPTP time was not after the last pair fed,
-    /// since the tracker was last configured. Not zero means gPTP time, as the
-    /// media thread is told it, went back.
+    /// Pairs left out since the tracker was last configured because they could
+    /// not be right: a gPTP time not after the last pair fed, or two times too
+    /// far apart for their difference to be held. Not zero means gPTP time, as
+    /// the media thread is told it, went back.
     [[nodiscard]] auto pairs_left_out() const noexcept -> std::uint64_t { return order_.left_out; }
 
     /// How many pairs in a row, each with a gPTP time not after the last pair
@@ -215,18 +241,56 @@ class MediaClockRateTracker
     }
 
     /// Telemetry rate-limit (5 s) for the [media-clock] r/offset-slope line.
-    [[nodiscard]] bool should_log(std::uint64_t gptp_now_ns) const noexcept
-    {
-        return last_log_ns_ == 0 || (gptp_now_ns - last_log_ns_) >= LOG_INTERVAL_NS;
-    }
-    void mark_logged(std::uint64_t gptp_now_ns) noexcept { last_log_ns_ = gptp_now_ns; }
+    [[nodiscard]] bool should_log(GptpTime const gptp_now) const noexcept { return is_due(last_log_, gptp_now, LOG_INTERVAL); }
+    void mark_logged(GptpTime const gptp_now) noexcept { last_log_ = gptp_now; }
+    /// should_log() and mark_logged() for a time held as a count of nanoseconds.
+    [[nodiscard]] bool should_log(std::uint64_t const gptp_now_ns) const noexcept { return should_log(gptp_at(gptp_now_ns)); }
+    void mark_logged(std::uint64_t const gptp_now_ns) noexcept { mark_logged(gptp_at(gptp_now_ns)); }
 
   private:
-    /// Whether a pair read at @p gptp_now_ns is in order, or the last of a run
-    /// that is not, on which the filters have been started over.
-    [[nodiscard]] auto takes_in_order(std::uint64_t const gptp_now_ns) -> bool
+    [[nodiscard]] static constexpr auto gptp_at(std::uint64_t const ns) noexcept -> GptpTime
     {
-        if ((last_sample_ns_ == 0) || (gptp_now_ns > last_sample_ns_)) {
+        return MediaGptpClock::from_ns(static_cast<std::int64_t>(ns));
+    }
+    [[nodiscard]] static constexpr auto utc_at(std::uint64_t const ns) noexcept -> UtcTime
+    {
+        return realtime::UtcClock::from_ns(static_cast<std::int64_t>(ns));
+    }
+
+    /// The time from @p last to @p now; nothing where the two are too far apart for it to be held.
+    [[nodiscard]] static constexpr auto time_between(GptpTime const last, GptpTime const now) noexcept
+        -> std::optional<realtime::Nanoseconds>
+    {
+        return realtime::checked_subtract(now.time_since_epoch(), last.time_since_epoch());
+    }
+
+    /// Whether @p interval has passed at @p now since @p last. Due when there is no last, and when
+    /// @p now is before it or further from it than can be held.
+    [[nodiscard]] static constexpr auto is_due(
+        std::optional<GptpTime> const last, GptpTime const now, realtime::Nanoseconds const interval) noexcept -> bool
+    {
+        if (!last.has_value()) {
+            return true;
+        }
+        auto const since = time_between(*last, now);
+        return !since.has_value() || (*since < realtime::Nanoseconds::zero()) || (*since >= interval);
+    }
+
+    /// Whether @p gptp_now is after the last pair fed, by a time that can be held.
+    [[nodiscard]] auto is_after_last(GptpTime const gptp_now) const noexcept -> bool
+    {
+        if (!last_sample_.has_value()) {
+            return true;
+        }
+        auto const since = time_between(*last_sample_, gptp_now);
+        return since.has_value() && (*since > realtime::Nanoseconds::zero());
+    }
+
+    /// Whether a pair read at @p gptp_now is in order, or the last of a run
+    /// that is not, on which the filters have been started over.
+    [[nodiscard]] auto takes_in_order(GptpTime const gptp_now) -> bool
+    {
+        if (is_after_last(gptp_now)) {
             order_.run = 0;
             return true;
         }
@@ -240,24 +304,35 @@ class MediaClockRateTracker
     }
 
     /// add_sample(), with nothing where the pair was left out.
-    auto feed(std::uint64_t const gptp_now_ns, std::uint64_t const gps_now_ns) -> std::optional<ptpclient::RatioEstimate>
+    auto feed(GptpTime const gptp_now, UtcTime const utc_now) -> std::optional<ptpclient::RatioEstimate>
     {
-        last_read_ns_ = gptp_now_ns;
-        if (!takes_in_order(gptp_now_ns)) {
+        last_read_ = gptp_now;
+        auto const offset = realtime::checked_subtract(gptp_now.time_since_epoch(), utc_now.time_since_epoch());
+        if (!offset.has_value()) {
+            ++order_.left_out;
             return std::nullopt;
         }
-        return take(gptp_now_ns, gps_now_ns);
+        if (!takes_in_order(gptp_now)) {
+            return std::nullopt;
+        }
+        return take(gptp_now, utc_now, *offset);
     }
 
-    /// The pair goes to both filters, and r follows the ratio's estimate once it has one.
-    auto take(std::uint64_t const gptp_now_ns, std::uint64_t const gps_now_ns) -> ptpclient::RatioEstimate
+    /// The pair, @p offset its gPTP time less its system clock time, goes to both filters, and r
+    /// follows the ratio's estimate once it has one.
+    auto take(GptpTime const gptp_now, UtcTime const utc_now, realtime::Nanoseconds const offset) -> ptpclient::RatioEstimate
     {
-        auto const offset = static_cast<std::int64_t>(gptp_now_ns) - static_cast<std::int64_t>(gps_now_ns);
-        double const dt = (last_sample_ns_ != 0) ? static_cast<double>(gptp_now_ns - last_sample_ns_) * 1e-9 : 0.0;
-        ratio_.add(offset, dt);
-        tai_.add_sample(static_cast<std::int64_t>(gptp_now_ns), static_cast<std::int64_t>(gps_now_ns));
-        last_sample_ns_ = gptp_now_ns;
+        ratio_.add(offset.count(), seconds_since_last(gptp_now));
+        tai_.add_sample(MediaGptpClock::to_ns(gptp_now), realtime::UtcClock::to_ns(utc_now));
+        last_sample_ = gptp_now;
         return adopt(ratio_.estimate());
+    }
+
+    /// The interval the ratio filter is given with a pair at @p gptp_now, which is_after_last()
+    /// has let through: zero for the first pair of a timeline.
+    [[nodiscard]] auto seconds_since_last(GptpTime const gptp_now) const noexcept -> double
+    {
+        return last_sample_.has_value() ? (static_cast<double>((gptp_now - *last_sample_).count()) * 1e-9) : 0.0;
     }
 
     auto adopt(ptpclient::RatioEstimate const& est) noexcept -> ptpclient::RatioEstimate
@@ -268,15 +343,15 @@ class MediaClockRateTracker
         return est;
     }
 
-    static constexpr std::uint64_t SAMPLE_INTERVAL_NS = 250'000'000;  // 0.25 s
-    static constexpr std::uint64_t LOG_INTERVAL_NS = 5'000'000'000;   // 5 s
+    static constexpr realtime::Nanoseconds SAMPLE_INTERVAL{250'000'000};  // 0.25 s
+    static constexpr realtime::Nanoseconds LOG_INTERVAL{5'000'000'000};   // 5 s
 
     ptpclient::KalmanRatioTracker ratio_{};
     ptpclient::GpsTaiTranslator tai_{};
     double r_{1.0};
-    std::uint64_t last_sample_ns_{0};  ///< the last pair fed
-    std::uint64_t last_read_ns_{0};    ///< the last pair read, fed or not
-    std::uint64_t last_log_ns_{0};
+    std::optional<GptpTime> last_sample_{};  ///< the last pair fed
+    std::optional<GptpTime> last_read_{};    ///< the last pair read, fed or not
+    std::optional<GptpTime> last_log_{};
     /// Pairs whose gPTP time was not after the last pair fed.
     struct OutOfOrder
     {

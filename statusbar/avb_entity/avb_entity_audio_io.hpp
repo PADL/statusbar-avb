@@ -368,13 +368,13 @@ class AvbEntityAudioIO
     /// sampling CLOCK_REALTIME (GPS, via chrony) against the gPTP media time, and
     /// feed it to the deterministic media-clock generator. Runs on the media
     /// thread; cheap and rate-limited.
-    void update_gps_ratio(uint64_t gptp_now_ns);
+    void update_gps_ratio(MediaClockRateTracker::GptpTime gptp_now);
 
     /// The system clock read against the media thread's own counter, with the
     /// entity's verdict on it.
     struct SystemClockReading
     {
-        uint64_t utc_ns;
+        realtime::UtcClock::time_point utc;
         SystemClockVerdict verdict;
     };
     /// Read the system clock and judge it against the entity's two limits
@@ -397,7 +397,7 @@ class AvbEntityAudioIO
     /// One log line each time the verdict on the tunnel's TAI changes, and
     /// one for the first verdict.
     void log_tai_verdict(realtime::AccuracyVerdict const& tai);
-    void log_media_clock(ptpclient::RatioEstimate const& est, uint64_t gptp_now_ns);
+    void log_media_clock(ptpclient::RatioEstimate const& est, MediaClockRateTracker::GptpTime gptp_now);
     /// A configured limit in nanoseconds as an accuracy: negative takes any bounded clock.
     [[nodiscard]] static constexpr auto accuracy_limit_of(int64_t const max_error_ns) noexcept -> realtime::Nanoseconds
     {
