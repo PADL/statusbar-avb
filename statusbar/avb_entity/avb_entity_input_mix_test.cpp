@@ -97,9 +97,16 @@ class Bench
             for (size_t i = 0; i < frames; ++i) {
                 s[i] = talker_sample(first + static_cast<int64_t>(i), ch);
             }
-            mix_.on_channel(0, static_cast<uint8_t>(ch), s, pts);
+            if (counted_) {
+                mix_.on_channel(0, static_cast<uint8_t>(ch), s, pts);
+            } else {
+                mix_.on_channel(0, static_cast<uint8_t>(ch), s, avtp::Nanoseconds{pts});
+            }
         }
     }
+
+    /// Whether talk() hands each presentation time as a count of nanoseconds, the older form.
+    void hand_counts(bool const counted) { counted_ = counted; }
 
     /// The first index of the packet step() makes next.
     [[nodiscard]] auto next_index() const -> int64_t { return static_cast<int64_t>(clock_.samples_emitted()); }
@@ -126,6 +133,7 @@ class Bench
     InputMix mix_;
     std::vector<float> audio_;
     bool last_was_audio_{false};
+    bool counted_{false};
 };
 
 /// The samples of @p out (a packet beginning at @p first) that are not the talker's sample @p shift
@@ -208,6 +216,33 @@ TEST(input_mix, an_input_off_the_grid_plays_on_it)
         EXPECT_EQ(wrong, size_t{0});
         EXPECT_TRUE(bench.mix().counts(0).locked);
     }
+}
+
+// A presentation time handed as a count of nanoseconds is the same time: a talker that drifts across
+// the grid, loses lock and comes back plays sample for sample what it plays handed as a duration,
+// and counts the same.
+TEST(input_mix, a_time_handed_as_a_count_plays_the_same)
+{
+    Bench typed{1.0, 8};
+    Bench counted{1.0, 8};
+    counted.hand_counts(true);
+    size_t differing = 0;
+    for (int k = 0; k < 600; ++k) {
+        int64_t const phase_ns = (k > 200 && k < 400) ? (k - 200) * 60 : 0;  // out past the bound, then back
+        typed.talk(typed.next_index() + TALKER_AHEAD, phase_ns);
+        counted.talk(counted.next_index() + TALKER_AHEAD, phase_ns);
+        differing += typed.step() == counted.step() ? 0U : 1U;
+    }
+    EXPECT_EQ(differing, size_t{0});
+    auto const a = typed.mix().counts(0);
+    auto const b = counted.mix().counts(0);
+    EXPECT_TRUE(a.lock_losses > 0);  // the drift was seen
+    EXPECT_TRUE(a.locked);
+    EXPECT_EQ(a.lock_losses, b.lock_losses);
+    EXPECT_EQ(a.blocks_muted, b.blocks_muted);
+    EXPECT_EQ(a.frames_written, b.frames_written);
+    EXPECT_EQ(a.frames_late, b.frames_late);
+    EXPECT_EQ(b.locked, a.locked);
 }
 
 // A channel that never comes plays silence, though the pipe's slot its packet is gathered in held

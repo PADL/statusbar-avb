@@ -128,8 +128,15 @@ class InputMix
     [[nodiscard]] static auto aaf_input_count(StreamSpecs const& inputs) noexcept -> size_t;
 
     /// Channel @p channel of a packet received on input @p input, its samples presented from
-    /// @p pts_ns on. The input's last channel queues the packet. RX thread.
-    void on_channel(size_t input, uint8_t channel, std::span<float const> samples, int64_t pts_ns) noexcept;
+    /// @p pts on: the first sample's presentation time on the stream's timeline, as the listener
+    /// hands it (StreamTimedConsumeFn), which is the gPTP time the media clock runs on. The input's
+    /// last channel queues the packet. RX thread.
+    void on_channel(size_t input, uint8_t channel, std::span<float const> samples, avtp::Nanoseconds pts) noexcept;
+    /// on_channel() with the presentation time as a count of nanoseconds.
+    void on_channel(size_t const input, uint8_t const channel, std::span<float const> const samples, int64_t const pts_ns) noexcept
+    {
+        on_channel(input, channel, samples, avtp::Nanoseconds{pts_ns});
+    }
 
     /// The packet of @p frames frames that begins at media clock sample @p first_index, its audio
     /// @p audio (interleaved, the output channels): the inputs' samples first_index - D on added to
@@ -159,7 +166,7 @@ class InputMix
     /// One received packet, channel by channel: channel c's samples from samples[c * MAX_BLOCK_FRAMES].
     struct Block
     {
-        int64_t pts_ns{0};
+        avtp::Nanoseconds pts{0};
         uint32_t frames{0};
         std::array<float, MAX_CHANNELS * MAX_BLOCK_FRAMES> samples{};
     };
@@ -168,7 +175,7 @@ class InputMix
     /// has held since, and whether it plays. Media thread.
     struct LockState
     {
-        int64_t reference_ns{0};
+        realtime::Nanoseconds reference{0};
         bool referenced{false};
         uint32_t steady{0};
         bool playing{false};
@@ -218,7 +225,7 @@ class InputMix
     /// Whether any did.
     [[nodiscard]] auto mix_lanes(ptpclient::MediaClockGenerator const& clock, std::span<float const> audio, size_t frames) noexcept
         -> bool;
-    void begin_block(Lane& lane, size_t frames, int64_t pts_ns) noexcept;
+    void begin_block(Lane& lane, size_t frames, avtp::Nanoseconds pts) noexcept;
     /// Channel @p channel's @p samples copied into the pending packet; frames it lacks are silent.
     static void gather(Lane& lane, uint8_t channel, std::span<float const> samples) noexcept;
     /// The pending packet queued, the channels that never came silent.
@@ -227,8 +234,8 @@ class InputMix
     void align(int64_t read_at) noexcept;
     void take_blocks(Lane& lane, ptpclient::MediaClockGenerator const& clock) noexcept;
     void place(Lane& lane, Block const& block, ptpclient::MediaClockGenerator const& clock) noexcept;
-    /// The input's phase, @p deviation_ns from its reference, checked against the bound.
-    void check_lock(Lane& lane, int64_t deviation_ns) noexcept;
+    /// The input's phase, @p deviation from its reference, checked against the bound.
+    void check_lock(Lane& lane, realtime::Nanoseconds deviation) noexcept;
     void lose_lock(Lane& lane) noexcept;
     /// @p block's frames written to the buffer from sample @p index on, and counted.
     void write(Lane& lane, Block const& block, int64_t index) noexcept;

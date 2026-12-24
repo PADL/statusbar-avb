@@ -26,10 +26,11 @@ auto quarter_period_ns(uint32_t const sample_rate_hz) noexcept -> int64_t
 }
 
 /// The phase of presentation time @p at against @p clock's grid: how far it lies from the sample
-/// the grid presents nearest it, in ns either way.
-auto phase_of(ptpclient::MediaClockGenerator const& clock, realtime::GptpClock0::time_point const at) noexcept -> int64_t
+/// the grid presents nearest it, either way.
+auto phase_of(ptpclient::MediaClockGenerator const& clock, ptpclient::MediaClockGenerator::TimePoint const at) noexcept
+    -> realtime::Nanoseconds
 {
-    return (at - clock.presentation_for(static_cast<uint64_t>(clock.index_for(at)))).count();
+    return at - clock.presentation_for(static_cast<uint64_t>(clock.index_for(at)));
 }
 
 void store_max(std::atomic<int32_t>& at, int32_t const value) noexcept
@@ -83,14 +84,14 @@ InputMix::InputMix(
 // --- RX side ---------------------------------------------------------------------------------
 
 void InputMix::on_channel(
-    size_t const input, uint8_t const channel, std::span<float const> const samples, int64_t const pts_ns) noexcept
+    size_t const input, uint8_t const channel, std::span<float const> const samples, avtp::Nanoseconds const pts) noexcept
 {
     if (input >= lanes_.size()) {
         return;
     }
     auto& lane = lanes_[input];
     if (channel == 0) {
-        begin_block(lane, samples.size(), pts_ns);
+        begin_block(lane, samples.size(), pts);
     }
     if (lane.pending == nullptr || channel >= lane.spec.channels) {
         return;
@@ -109,7 +110,7 @@ void InputMix::gather(Lane& lane, uint8_t const channel, std::span<float const> 
     lane.received = static_cast<uint8_t>(lane.received | (1U << channel));
 }
 
-void InputMix::begin_block(Lane& lane, size_t const frames, int64_t const pts_ns) noexcept
+void InputMix::begin_block(Lane& lane, size_t const frames, avtp::Nanoseconds const pts) noexcept
 {
     if (lane.pending != nullptr) {
         publish(lane);  // its last channel never came: what came of it goes on
@@ -119,7 +120,7 @@ void InputMix::begin_block(Lane& lane, size_t const frames, int64_t const pts_ns
         lane.counters.blocks_dropped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    lane.pending->pts_ns = pts_ns;
+    lane.pending->pts = pts;
     lane.pending->frames = static_cast<uint32_t>(std::min(frames, MAX_BLOCK_FRAMES));
     lane.received = 0;
 }
@@ -200,20 +201,21 @@ void InputMix::take_blocks(Lane& lane, ptpclient::MediaClockGenerator const& clo
 // lock check.
 void InputMix::place(Lane& lane, Block const& block, ptpclient::MediaClockGenerator const& clock) noexcept
 {
-    auto const pts = realtime::GptpClock0::from_ns(block.pts_ns);
+    // The stream's timeline is the gPTP time the media clock runs on.
+    auto const pts = ptpclient::MediaClockGenerator::TimePoint{block.pts};
     if (!lane.lock.referenced) {
-        lane.lock.reference_ns = phase_of(clock, pts);
+        lane.lock.reference = phase_of(clock, pts);
         lane.lock.referenced = true;
     }
-    auto const on_grid = pts - realtime::Nanoseconds{lane.lock.reference_ns};
+    auto const on_grid = pts - lane.lock.reference;
     int64_t const index = clock.index_for(on_grid);
-    check_lock(lane, (on_grid - clock.presentation_for(static_cast<uint64_t>(index))).count());
+    check_lock(lane, on_grid - clock.presentation_for(static_cast<uint64_t>(index)));
     write(lane, block, index);
 }
 
-void InputMix::check_lock(Lane& lane, int64_t const deviation_ns) noexcept
+void InputMix::check_lock(Lane& lane, realtime::Nanoseconds const deviation) noexcept
 {
-    if (std::llabs(deviation_ns) > lock_bound_ns_) {
+    if (std::llabs(deviation.count()) > lock_bound_ns_) {
         lose_lock(lane);
         lane.counters.blocks_muted.fetch_add(1, std::memory_order_relaxed);
         return;
