@@ -41,6 +41,7 @@ statusbar_add_module(
   udptun_report_test.cpp
   udptun_self_timeline_test.cpp
   udptun_stats_test.cpp
+  udptun_time_setting_test.cpp
   udptun_tx_cursor_test.cpp
   udptun_tx_history_test.cpp
   udptun_wire_clock_test.cpp
