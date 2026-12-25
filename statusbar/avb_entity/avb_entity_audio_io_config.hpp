@@ -143,8 +143,9 @@ struct AvbEntityAudioIOConfig
     // Inter-site UDPTUN ingest (TX). When enabled and a peer is set, audio
     // received on the AAF listener (stream 1, interleaved int32) is reframed into
     // 1 ms packets and sent to the peer as AAF-v1 over IEEE-1722 Annex J UDP. Each
-    // packet's avtp_timestamp is the sample's TAI presentation time, sourced as
-    // CLOCK_REALTIME + udptun_tai_offset_ns (no PTP/PHC involvement); the far end
+    // packet's avtp_timestamp is the sample's TAI presentation time, from the entity's
+    // gPTP to TAI mapping, or from the tunnel's time reference while that mapping has no
+    // pair (by default the system clock moved by udptun_tai_offset_ns); the far end
     // presents at tai + its worst-case-latency. The local AVB streams are
     // unchanged. See statusbar/udptun/udptun_audio_ingest.hpp.
     /// Enable the inter-site UDPTUN ingest TX path.
@@ -153,7 +154,7 @@ struct AvbEntityAudioIOConfig
     std::string udptun_peer_host{};
     /// Far-site UDP port (IEEE 1722 Annex J continuous default 17220).
     uint16_t udptun_peer_port{17220};
-    /// TAI − UTC offset (ns) applied to CLOCK_REALTIME to form the TAI timeline.
+    /// TAI − UTC offset (ns) added to the system clock's time to form the TAI timeline.
     int64_t udptun_tai_offset_ns{37'000'000'000};
 
     /// Which listener stream feeds the tunnel: 0 = AM824 (stream 0), 1 = AAF
@@ -195,7 +196,7 @@ struct AvbEntityAudioIOConfig
     bool udptun_silence_source{true};
 
     /// Optional .colbin path: the egress records one row per received tunnel
-    /// packet -- rx_TAI (CLOCK_REALTIME + tai_offset at drain), the packet's TAI
+    /// packet -- rx_TAI (the time reference at the wake that drained it), the packet's TAI
     /// presentation time, latency = rx_TAI - PT, and sequence -- in the owlm
     /// UdpTunCsvRecord schema, so statusbar-owlm-analyze reads/plots it
     /// directly. Empty disables.

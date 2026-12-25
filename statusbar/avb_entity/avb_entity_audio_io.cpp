@@ -177,13 +177,21 @@ auto AvbEntityAudioIO::start(net::MessageReactor& reactor, TimePoint const now) 
         return status;
     }
 
+    start_tunnel();
+    return success();
+}
+
+void AvbEntityAudioIO::start_tunnel()
+{
     // Inter-site UDPTUN (optional; any failure is non-fatal -- the entity runs
     // its local AVB streams normally without the tunnel). The bridge selects
     // the establishment path (STUN punch worker / direct-shared / per-direction
     // direct sockets) from the config.
     udptun_->start();
-
-    return success();
+    if (config_.udptun_enable || config_.udptun_egress) {
+        kit_.host().ctl_log().status(
+            "udptun: absolute time from the time reference '{}'", logging::embed<32>(tunnel_clock_.name()));
+    }
 }
 
 auto AvbEntityAudioIO::stop(TimePoint const now) -> Status
@@ -233,13 +241,14 @@ void AvbEntityAudioIO::print_state() const
         channels_);
     log_streams(log, kit_);
     log.status(
-        "  egress[resets={} repunch={}] | tunnel-clock[utc_error_ns={} excursions={} tu_tx={} tu_rx={}]",
+        "  egress[resets={} repunch={}] | tunnel-clock[utc_error_ns={} excursions={} tu_tx={} tu_rx={} wakes_with_no_time={}]",
         udptun_->telemetry().egress_reset_count().load(),
         udptun_->telemetry().egress_repunch_count().load(),
         udptun_->telemetry().utc_accuracy_ns().load(),
         udptun_->telemetry().utc_excursions().load(),
         udptun_->telemetry().tx_uncertain().load(),
-        udptun_->telemetry().rx_uncertain().load());
+        udptun_->telemetry().rx_uncertain().load(),
+        udptun_->telemetry().wakes_with_no_time().load());
     if (auto const* listener = kit_.listener(); listener != nullptr) {
         listener->print_timing();
     }
@@ -286,12 +295,9 @@ auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns, realtime::Monoton
     if (!udptun_->wants_tunnel_time()) {
         return TunnelWake{.playout = std::nullopt, .emit_silence = false};
     }
-    // The system clock on the tunnel's TAI timeline (CLOCK_REALTIME + offset), read here once for
-    // the wake: it anchors the audio the reactor takes in until the next wake while the TAI mapping
-    // has no pair. The tunnel's watchdog, its keepalive and its silence gate measure elapsed time
-    // from the wake's own instant, which no step of the system clock moves.
-    auto const now = read_system_tai();
-    udptun_->tell_tunnel_time(raw_now, now);
+    // The tunnel's watchdog, its keepalive and its silence gate measure elapsed time from the wake's
+    // own instant, which no step of an absolute clock moves.
+    auto const now = tell_tunnel_wake(raw_now);
 
     // Inter-site rendezvous punch-retry (media-thread half): install a freshly
     // hole-punched socket staged by the worker and watchdog the RX. Runs before
@@ -302,7 +308,7 @@ auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns, realtime::Monoton
     // Inter-site egress: drained on this (media-timer) thread so AudioEgress
     // stays single-threaded.
     if (udptun_->egress_active()) {
-        udptun_->egress_drain_rx([this]() noexcept { return read_system_tai(); });
+        udptun_->egress_drain_rx(now);
     }
 
     // Inter-site ingest silence-source gate (decided once per wake): keeps the
@@ -314,12 +320,24 @@ auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns, realtime::Monoton
         .emit_silence = udptun_->should_emit_silence(raw_now)};
 }
 
-auto AvbEntityAudioIO::read_system_tai() const noexcept -> realtime::TaiClock::time_point
+auto AvbEntityAudioIO::tell_tunnel_wake(realtime::MonotonicRawClock::time_point const raw_now)
+    -> std::optional<realtime::TaiClock::time_point>
 {
-    return read_tunnel_tai(realtime::Nanoseconds{config_.udptun_tai_offset_ns});
+    // The tunnel's time reference is served here and asked for the wake's TAI: it anchors the audio
+    // the reactor takes in until the next wake while the TAI mapping has no pair, and the punch worker
+    // works out its rendezvous window from it. There is none while the reference is not ready or its
+    // clock is on the move.
+    auto const now = tunnel_clock_.at_wake(raw_now);
+    udptun_->tell_tunnel_time(raw_now, now);
+    if (!now.has_value()) {
+        auto telemetry = udptun_->telemetry();
+        telemetry.wakes_with_no_time().publish(tunnel_clock_.wakes_with_no_time());
+    }
+    return now;
 }
 
-auto AvbEntityAudioIO::tunnel_playout(MediaGptpClock::time_point const wake, realtime::TaiClock::time_point const system_now) const
+auto AvbEntityAudioIO::tunnel_playout(
+    MediaGptpClock::time_point const wake, std::optional<realtime::TaiClock::time_point> const stand_in) const
     -> std::optional<realtime::TaiClock::time_point>
 {
     if (!udptun_->wants_slot_times()) {
@@ -329,9 +347,9 @@ auto AvbEntityAudioIO::tunnel_playout(MediaGptpClock::time_point const wake, rea
     // translator (NOT raw CLOCK_REALTIME): the gPTP PHC gives a smooth,
     // jitter-free rate and the Kalman offset pins it to absolute GPS-TAI, so
     // this matches the rate the far ingest stamps with -> zero buffer drift.
-    // Falls back to raw CLOCK_REALTIME+offset until the translator has a sample.
+    // Until the translator has a sample it is the tunnel's time reference at the wake.
     auto const mapped = rate_tracker_.tai(wake);
-    return mapped.has_value() ? mapped->time : system_now;
+    return mapped.has_value() ? std::optional{mapped->time} : stand_in;
 }
 
 void AvbEntityAudioIO::process_packet(

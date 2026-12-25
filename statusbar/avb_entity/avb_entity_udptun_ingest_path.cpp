@@ -98,7 +98,7 @@ void UdptunIngestPath::build_state()
     char const* const frag = (datagram > 1472) ? "  *** > MTU: WILL IP-FRAGMENT ***" : "";
     if (ctl_log_) {
         ctl_log_->status(
-            "udptun: ingest AAF int32 ({} ch)  ({} frames / {} us, {}-byte datagram{})  TAI = realtime + {} ns",
+            "udptun: ingest AAF int32 ({} ch)  ({} frames / {} us, {}-byte datagram{})  system clock to TAI {} ns",
             channels_,
             frames,
             interval_us,
@@ -198,7 +198,7 @@ void UdptunIngestPath::ingest_audio(std::span<uint8_t const> const audio, bool c
     // `audio` is the raw network-order payload of the received stream packet
     // (4-byte samples: AAF int32, or AM824 24-in-32). It is carried opaquely by
     // the tunnel and re-emitted at the far end, so there is no float round-trip.
-    // TAI is anchored to CLOCK_REALTIME + offset on the first packet, then the
+    // TAI is anchored on the first packet, to the TAI mapping or to the time the wake told, then the
     // ingest advances it by exact frame duration (drift-free).
     if (!enable_ || !ingest_) {
         return;

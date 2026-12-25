@@ -81,9 +81,19 @@ void UdptunEgressPath::build_state()
     }
 }
 
-void UdptunEgressPath::drain_rx()
+void UdptunEgressPath::drain_rx(std::optional<realtime::TaiClock::time_point> const arrival)
 {
-    drain_rx([this]() noexcept { return read_tunnel_tai(realtime::Nanoseconds{config_.udptun_tai_offset_ns}); });
+    size_t const frame_bytes = static_cast<size_t>(channels_) * 4;
+    if (!drain_ready(frame_bytes)) {
+        return;
+    }
+    for (int guard = 0; guard < 512; ++guard) {  // bound the drain per tick
+        auto const len = receive_one();
+        if (!len.has_value()) {
+            break;
+        }
+        take_datagram(*len, frame_bytes, arrival);
+    }
 }
 
 auto UdptunEgressPath::drain_ready(size_t const frame_bytes) const noexcept -> bool
@@ -138,7 +148,7 @@ void UdptunEgressPath::record_timing(
     std::optional<realtime::TaiClock::time_point> const received)
 {
     // Per-packet timing: latency = local rx TAI - the packet's TAI
-    // presentation time. Same TAI basis (CLOCK_REALTIME + tai_offset) the
+    // presentation time. Same TAI basis (the entity's time reference) the
     // ingest stamps with, so both ends share one absolute timeline.
     if (!egress_colbin_ || !received.has_value()) {
         return;

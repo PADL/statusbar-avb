@@ -67,27 +67,11 @@ class UdptunEgressPath
     [[nodiscard]] auto active() const noexcept -> bool { return active_; }
 
     /// Drain the tunnel RX socket: decode each datagram and submit its PCM into
-    /// the WCL playout buffer; tally liveness + timing telemetry. @p read_now
-    /// gives the system clock on the tunnel's TAI timeline (read_tunnel_tai()).
-    /// It is asked once for each datagram, and only while the timing recorder
-    /// is open, so a recording keeps each datagram's own time of arrival.
-    template <realtime::ReadsClock<realtime::TaiClock> ReadNow>
-    void drain_rx(ReadNow read_now)
-    {
-        size_t const frame_bytes = static_cast<size_t>(channels_) * 4;
-        if (!drain_ready(frame_bytes)) {
-            return;
-        }
-        for (int guard = 0; guard < 512; ++guard) {  // bound the drain per tick
-            auto const len = receive_one();
-            if (!len.has_value()) {
-                break;
-            }
-            take_datagram(*len, frame_bytes, egress_colbin_ ? std::optional{read_now()} : std::nullopt);
-        }
-    }
-    /// Asking form of drain_rx(): it reads the system clock itself, through core.
-    void drain_rx();
+    /// the WCL playout buffer; tally liveness + timing telemetry. @p arrival is
+    /// the time of the wake that drains, on the tunnel's TAI timeline: the
+    /// timing recorder writes it for each datagram of the drain, which is as
+    /// near as a datagram's arrival is known. With none, nothing is recorded.
+    void drain_rx(std::optional<realtime::TaiClock::time_point> arrival);
     /// Play out @p samples frames due at the TAI time @p playout into the entity's
     /// float audio buffer (missing frames become silence).
     void fill(realtime::TaiClock::time_point playout, size_t samples);

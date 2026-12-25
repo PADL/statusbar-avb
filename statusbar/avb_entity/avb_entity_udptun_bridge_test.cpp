@@ -409,14 +409,40 @@ TEST(udptun_told_time, a_sweep_wants_slot_times_with_no_egress)
     EXPECT_FALSE(off.make_told().wants_slot_times());
 }
 
-// The system clock on the tunnel's TAI timeline: moved by the configured offset, and left
-// where it is when the sum does not fit.
-TEST(udptun_told_time, the_system_clock_is_moved_by_the_configured_offset)
+// A wake whose time reference has no time to give tells its instant and no TAI. The TAI told
+// before is forgotten: audio is then neither stamped nor anchored by it, and the wake's
+// instant still counts.
+TEST(udptun_told_time, a_wake_with_no_time_forgets_the_time_told_before)
 {
-    using avb_entity::tunnel_tai;
-    auto const utc = realtime::UtcClock::from_ns(1'779'999'963'000'000'000LL);
-    EXPECT_TRUE(tunnel_tai(utc, Nanoseconds{37'000'000'000}) == SESSION);
-    EXPECT_TRUE(tunnel_tai(utc, Nanoseconds{std::numeric_limits<int64_t>::max()}) == Tai::from_ns(1'779'999'963'000'000'000LL));
+    SourceNode node{};
+    node.tell(SESSION);
+    auto const later = SESSION + Nanoseconds{1'000'000};
+    node.bridge.tell_tunnel_time(SourceNode::instant(later), std::nullopt);
+    EXPECT_FALSE(node.bridge.last_tunnel_time().has_value());
+    EXPECT_TRUE(node.bridge.last_tunnel_instant() == SourceNode::instant(later));
+    node.hear_audio();
+    EXPECT_FALSE(node.bridge.telemetry().last_real_ingest().has_value());
+    EXPECT_FALSE(node.bridge.ingest().running().has_value());
+    // The next wake with a time anchors the next packet.
+    node.tell(later);
+    node.hear_audio();
+    EXPECT_TRUE(node.bridge.ingest().running() == later + FRAMES_LAST);
+}
+
+// A mapping with a pair needs no time from the wake: audio is anchored to the mapping.
+TEST(udptun_told_time, a_mapping_with_a_pair_anchors_in_a_wake_with_no_time)
+{
+    SourceNode node{};
+    auto const wake = avb_entity::MediaGptpClock::from_ns(40'000'000'000);
+    (void)node.fx.rate_tracker.add_sample(wake, realtime::UtcClock::from_ns(1'779'999'000'000'000'000LL));
+    node.fx.tai_snapshot.publish(node.fx.rate_tracker.tai_snapshot());
+    auto const mapped = node.fx.rate_tracker.tai(wake);
+    EXPECT_TRUE(mapped.has_value());
+
+    node.bridge.tell_gptp_wake(wake);
+    node.bridge.tell_tunnel_time(UP, std::nullopt);
+    node.hear_audio();
+    EXPECT_TRUE(node.bridge.ingest().running() == mapped->time + FRAMES_LAST);
 }
 
 //

@@ -35,6 +35,7 @@
 #include "statusbar/avb_entity/avb_entity_tone_controls.hpp"
 #include "statusbar/avb_entity/avb_entity_tone_set.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_bridge.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_clock.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/avtp/avtp_maap_handler.hpp"
 #include "statusbar/gptp/gptp.hpp"
@@ -52,6 +53,7 @@
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/tsn/tsn.hpp"
+#include "statusbar/udptun/udptun_system_clock_reference.hpp"
 
 #include <array>
 #include <atomic>
@@ -303,6 +305,20 @@ class AvbEntityAudioIO
         kit_.host().set_log_verbosity(v);
         udptun_->worker_log_channel().set_verbosity(v);
     }
+    /// The inter-site tunnel's time reference, in place of the one the entity made for itself:
+    /// the system clock carried on CLOCK_MONOTONIC_RAW and moved by the configured TAI offset.
+    /// For a target whose hardware has a better clock. Its wire time is TAI. Before the entity
+    /// starts, and never after.
+    void set_tunnel_time_reference(std::unique_ptr<udptun::TimeReference> reference) noexcept
+    {
+        tunnel_clock_.replace(std::move(reference));
+    }
+    /// Wakes of the media thread in which the tunnel's time reference had no time to give: it was
+    /// not ready, or its clock was on the move. Any thread.
+    [[nodiscard]] auto tunnel_wakes_with_no_time() const noexcept -> uint64_t
+    {
+        return udptun_->telemetry().wakes_with_no_time().load();
+    }
     /// The udptun punch worker's log channel (its own producer thread).
     [[nodiscard]] auto udptun_log_channel() noexcept -> logging::LogChannelBase& { return udptun_->worker_log_channel(); }
     [[nodiscard]] auto config() const noexcept -> AvbEntityAudioIOConfig const& { return config_; }
@@ -354,12 +370,17 @@ class AvbEntityAudioIO
     };
     /// The tunnel's work once per wake: the punch service, the egress drain and its playout time.
     /// @p raw_now is the wake's instant, which the tunnel measures its elapsed time from.
+    /// Brings the tunnel up as the configuration asks, and logs which time reference it runs by.
+    void start_tunnel();
     [[nodiscard]] auto tunnel_wake(uint64_t base_now_ns, realtime::MonotonicRawClock::time_point raw_now) -> TunnelWake;
-    /// Reads the system clock, through core, on the tunnel's TAI timeline.
-    [[nodiscard]] auto read_system_tai() const noexcept -> realtime::TaiClock::time_point;
-    /// The tunnel's playout time at the gPTP time @p wake: the TAI mapping's, or @p system_now, the system
-    /// clock on the tunnel's TAI timeline, until the mapping has a pair. Nothing while neither the egress nor the test sweep runs by it.
-    [[nodiscard]] auto tunnel_playout(MediaGptpClock::time_point wake, realtime::TaiClock::time_point system_now) const
+    /// Serves the tunnel's time reference and tells the tunnel the wake at @p raw_now: its instant,
+    /// and its TAI when the reference has one. A wake with none is counted in the tunnel's telemetry.
+    /// @return The wake's TAI by the reference, if it has one
+    auto tell_tunnel_wake(realtime::MonotonicRawClock::time_point raw_now) -> std::optional<realtime::TaiClock::time_point>;
+    /// The tunnel's playout time at the gPTP time @p wake: the TAI mapping's, or @p stand_in, the time
+    /// reference's at the wake, until the mapping has a pair. Nothing while neither the egress nor the
+    /// test sweep runs by it, and nothing while there is neither a pair nor a stand-in.
+    [[nodiscard]] auto tunnel_playout(MediaGptpClock::time_point wake, std::optional<realtime::TaiClock::time_point> stand_in) const
         -> std::optional<realtime::TaiClock::time_point>;
     /// Packet @p p of the wake at @p base_now_ns: its audio made, given to the tunnel and transmitted.
     void process_packet(uint64_t base_now_ns, size_t p, TunnelWake const& tunnel, realtime::MonotonicRawClock::time_point raw_now);
@@ -458,6 +479,14 @@ class AvbEntityAudioIO
     /// path so it never touches the single-threaded Kalman directly. SPSC:
     /// media = producer, reactor = sole consumer.
     itc::AtomicTripleBuffer<ptpclient::GpsTaiSnapshot> tai_snapshot_{};
+
+    /// The inter-site tunnel's absolute time: one time reference, served and asked in the media
+    /// thread's wake (tunnel_wake()). Until set_tunnel_time_reference() hands in another it is the
+    /// system clock on the tunnel's TAI timeline.
+    TunnelClock tunnel_clock_{udptun::make_system_clock_reference(udptun::SystemClockReferenceSettings{
+        .holdover_drift_ppb = config_.utc_holdover_drift_ppb,
+        .fixed_error = realtime::Nanoseconds{config_.utc_fixed_error_ns},
+        .wire_offset = realtime::Nanoseconds{config_.udptun_tai_offset_ns}})};
 
     /// The inter-site WAN tunnel facade (transport / ingest / egress
     /// collaborators behind it; refactor phase C): the entity talks to it only

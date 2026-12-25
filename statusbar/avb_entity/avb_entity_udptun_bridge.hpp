@@ -116,8 +116,9 @@ class EntityUdptunBridge : public StreamRxAudioSink
     //     in. All elapsed time is measured between such instants: the punch service's keepalive
     //     and watchdog, the egress self-heal and the silence gate. A step of the system clock
     //     or of gPTP time moves none of them.
-    //   - the system clock on the tunnel's TAI timeline (read_tunnel_tai()), in the same call.
-    //     It anchors the audio taken in between wakes while the TAI mapping has no pair.
+    //   - the entity's time reference at that instant, on the tunnel's TAI timeline, in the same
+    //     call. It anchors the audio taken in between wakes while the TAI mapping has no pair, and
+    //     the hole-punch worker works out the rendezvous window from it.
     //   - each packet slot's playout time on the TAI timeline, which the entity takes from its
     //     gPTP to TAI mapping once that has a pair, so it runs at the rate the far end stamped with.
 
@@ -127,18 +128,19 @@ class EntityUdptunBridge : public StreamRxAudioSink
         return punch_service_active() || egress_active() || ingest_.enabled();
     }
     /// The media thread, in each wake that wants_tunnel_time(), before the other per-wake calls:
-    /// @p raw is the wake's instant and @p tai the system clock on the tunnel's TAI timeline.
-    /// Audio that the reactor takes in from here on is stamped as seen at @p raw, and anchored at
-    /// @p tai while the TAI mapping has no pair, until the next wake tells another. Nothing in
-    /// the tunnel reads a clock for it.
+    /// @p raw is the wake's instant and @p tai the entity's time reference there, on the tunnel's
+    /// TAI timeline; nothing while the reference has no time to give. Audio that the reactor takes
+    /// in from here on is stamped as seen at @p raw, and anchored at @p tai while the TAI mapping
+    /// has no pair, until the next wake tells another. The punch worker carries the last @p tai
+    /// forward. Nothing in the tunnel reads an absolute clock.
     ///
     /// When the media thread was held up for a streaming window or more, audio the reactor took in
     /// meanwhile carries the instant told before that, and looks old at @p raw. If the source was
     /// streaming then, the silence gate stays shut for one window from @p raw: long enough for a
     /// source that still streams to be stamped anew.
-    void tell_tunnel_time(TunnelInstant raw, realtime::TaiClock::time_point tai) noexcept;
-    /// The TAI time last told (tell_tunnel_time()); nothing before the first. Safe from any thread
-    /// at any time, as last_gptp_wake() is.
+    void tell_tunnel_time(TunnelInstant raw, std::optional<realtime::TaiClock::time_point> tai) noexcept;
+    /// The TAI time last told (tell_tunnel_time()); nothing before the first, and nothing after a
+    /// wake that told none. Safe from any thread at any time, as last_gptp_wake() is.
     [[nodiscard]] auto last_tunnel_time() const noexcept -> std::optional<realtime::TaiClock::time_point>
     {
         return ingest_.last_tunnel_time();
@@ -161,15 +163,9 @@ class EntityUdptunBridge : public StreamRxAudioSink
     {
         return egress_active() || (config_.sweep_enable && ingest_.enabled());
     }
-    /// Take what has arrived from the peer. @p read_now gives the system clock on the tunnel's
-    /// TAI timeline; it is asked for each datagram, and only while the timing recorder is open.
-    template <realtime::ReadsClock<realtime::TaiClock> ReadNow>
-    void egress_drain_rx(ReadNow read_now)
-    {
-        egress_.drain_rx(std::move(read_now));
-    }
-    /// Asking form of egress_drain_rx(): the tunnel reads the system clock itself, through core.
-    void egress_drain_rx() { egress_.drain_rx(); }
+    /// Take what has arrived from the peer. @p arrival is the wake's time on the tunnel's TAI
+    /// timeline, which the timing recorder writes for each datagram; nothing when the wake has none.
+    void egress_drain_rx(std::optional<realtime::TaiClock::time_point> const arrival) { egress_.drain_rx(arrival); }
     /// Play @p samples frames due at the TAI time @p playout into the entity's audio buffer.
     void egress_fill(realtime::TaiClock::time_point const playout, size_t const samples) { egress_.fill(playout, samples); }
     /// egress_fill() with the time as a count of TAI nanoseconds.

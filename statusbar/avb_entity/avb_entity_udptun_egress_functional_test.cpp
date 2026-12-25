@@ -93,9 +93,10 @@ auto row_of(colbin::Reader const& reader, uint64_t const index) -> udptun::UdpTu
 
 }  // namespace
 
-// Each datagram of one drain has its own time in the recording. One whose own time is
-// too far away for a latency to fit has no row, and is counted as received all the same.
-TEST(udptun_egress_drain, a_recording_has_each_datagrams_own_time)
+// Each datagram of a drain is recorded at the time of the wake that drained it. One whose
+// own time is too far away for a latency to fit has no row, and is counted as received all
+// the same.
+TEST(udptun_egress_drain, a_recording_has_the_wakes_time_for_each_datagram)
 {
     test::TempDir const scratch{"udptun-egress-drain"};
     auto const file = scratch.path() / "timing.colbin";
@@ -105,13 +106,11 @@ TEST(udptun_egress_drain, a_recording_has_each_datagrams_own_time)
     EXPECT_TRUE(loop.send(8, std::numeric_limits<int64_t>::min()));
     EXPECT_TRUE(loop.send(9, SENT_NS + 458'333));
 
-    int64_t asked = 0;
-    auto const read_now = [&asked]() { return Tai::from_ns(SENT_NS + (++asked * 1'000'000)); };
+    auto const wake = Tai::from_ns(SENT_NS + 1'000'000);
     while ((loop.telemetry.rx_packets().load() < 3) && loop.readable()) {
-        loop.path.drain_rx(read_now);
+        loop.path.drain_rx(wake);
     }
     EXPECT_EQ(loop.telemetry.rx_packets().load(), uint64_t{3});
-    EXPECT_EQ(asked, int64_t{3});
     loop.path.commit_colbin();
 
     auto const reader = colbin::Reader::open(file);
@@ -119,22 +118,40 @@ TEST(udptun_egress_drain, a_recording_has_each_datagrams_own_time)
     EXPECT_EQ(reader->row_count(), uint64_t{2});
     EXPECT_EQ(row_of(*reader, 0).sequence & 0xFFU, uint32_t{7});
     EXPECT_EQ(row_of(*reader, 0).latency_ns, int64_t{1'000'000});
-    EXPECT_EQ(row_of(*reader, 1).rx_gptp_ns, SENT_NS + 3'000'000);
-    EXPECT_EQ(row_of(*reader, 1).latency_ns, int64_t{3'000'000 - 458'333});
+    EXPECT_EQ(row_of(*reader, 1).rx_gptp_ns, SENT_NS + 1'000'000);
+    EXPECT_EQ(row_of(*reader, 1).latency_ns, int64_t{1'000'000 - 458'333});
 }
 
-// With no recording the drain asks for no time.
-TEST(udptun_egress_drain, no_recording_asks_for_no_time)
+// A wake with no time takes what arrived all the same, and records none of it.
+TEST(udptun_egress_drain, a_wake_with_no_time_takes_the_datagrams_and_records_none)
+{
+    test::TempDir const scratch{"udptun-egress-drain"};
+    auto const file = scratch.path() / "timing.colbin";
+    Loopback loop{file.string()};
+    EXPECT_TRUE(loop.opened);
+    EXPECT_TRUE(loop.send(1, SENT_NS));
+    EXPECT_TRUE(loop.send(2, SENT_NS + 458'333));
+    while ((loop.telemetry.rx_packets().load() < 2) && loop.readable()) {
+        loop.path.drain_rx(std::nullopt);
+    }
+    EXPECT_EQ(loop.telemetry.rx_packets().load(), uint64_t{2});
+    loop.path.commit_colbin();
+
+    auto const reader = colbin::Reader::open(file);
+    EXPECT_TRUE(reader.has_value());
+    EXPECT_EQ(reader->row_count(), uint64_t{0});
+}
+
+// With no recording a drain takes what arrived.
+TEST(udptun_egress_drain, with_no_recording_a_drain_takes_what_arrived)
 {
     Loopback loop{""};
     EXPECT_TRUE(loop.opened);
     EXPECT_TRUE(loop.send(1, SENT_NS));
-    int64_t asked = 0;
     while ((loop.telemetry.rx_packets().load() < 1) && loop.readable()) {
-        loop.path.drain_rx([&asked]() { return Tai::from_ns(++asked); });
+        loop.path.drain_rx(Tai::from_ns(SENT_NS));
     }
     EXPECT_EQ(loop.telemetry.rx_packets().load(), uint64_t{1});
-    EXPECT_EQ(asked, int64_t{0});
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_udptun_egress_functional_test)

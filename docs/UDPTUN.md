@@ -276,6 +276,22 @@ With an option off, the offer function is still there and offers nothing,
 so the program is written once; asking for a name that was not offered is
 an error, and `TimeReferenceMenu::names()` says what could be asked for.
 
+The audio entity's tunnel is handed a reference too. `AvbEntityAudioIO`
+makes the `realtime` reference for itself, with the entity's
+`udptun_tai_offset_ns` as the wire offset, so its wire time is TAI, and
+`set_tunnel_time_reference()` hands it another before it starts: one for a
+board whose hardware has a better clock. The media thread's wake serves the
+reference and asks it for the TAI of the wake's instant (`TunnelClock`).
+That time anchors audio taken in while the entity's gPTP to TAI mapping has
+no pair, is what the egress timing file records for the datagrams a wake
+drains, and tells the hole-punch worker which 15 s rendezvous window it is
+in: the worker carries the last time told forward on `CLOCK_MONOTONIC_RAW`
+(`ToldTunnelTai`, `punch_window_at()`). While the reference is not ready, or
+its clock is on the move, a wake tells no time: audio then waits for the
+mapping, and the worker goes on from the last time told. The entity's
+state line counts such wakes (`wakes_with_no_time`). Nothing in the
+entity's tunnel reads an absolute clock.
+
 The session's realtime loop needs nothing of the reference: its timer is on
 `CLOCK_MONOTONIC_RAW`, and it runs with any of them when
 `SessionConfig::wan_timer.period_ns` is above zero. A wake asks the reference

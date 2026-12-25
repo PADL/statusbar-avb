@@ -175,7 +175,10 @@ follows it. Do not cache the delta and walk away.
    have a new estimate, and so does a new timeline of the link (the PHC was
    stepped). The receiver counts packets that arrive with `tu` set
    and plays them as any other. The entity's state line shows the figures:
-   `tunnel-clock[utc_error_ns=… excursions=… tu_tx=… tu_rx=…]`. The media log
+   `tunnel-clock[utc_error_ns=… excursions=… tu_tx=… tu_rx=…
+   wakes_with_no_time=…]`. The last counts the wakes in which the tunnel's
+   time reference had no time to give: it was not ready yet, or its clock was
+   on the move. The media log
    has one `tunnel-clock:` line for the first verdict and one for each change,
    and the periodic `media-clock` line ends with the current `utc_error` and
    `self_corrections`, the times either filter found its samples persistently

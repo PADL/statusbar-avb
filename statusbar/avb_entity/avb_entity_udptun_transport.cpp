@@ -10,6 +10,7 @@
 #include "statusbar/avb_entity/avb_entity_udptun_egress_path.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_ingest.hpp"
 #include "statusbar/net/net_util.hpp"
+#include "statusbar/realtime/realtime.hpp"
 #include "statusbar/status/catch_or_status.hpp"
 #include "statusbar/stun/stun_rendezvous.hpp"
 
@@ -23,6 +24,15 @@
 #include <sys/socket.h>
 
 namespace statusbar::avb_entity {
+
+namespace {
+
+/// The punch worker's nap while it waits for a window, or for the time to be told.
+constexpr std::chrono::milliseconds PUNCH_NAP{200};
+/// Its nap while the tunnel is up and it waits to be asked for a fresh punch.
+constexpr std::chrono::milliseconds PUNCH_HOLD_NAP{250};
+
+}  // namespace
 
 auto UdptunTransport::open_tx_socket() -> bool
 {
@@ -199,127 +209,147 @@ void UdptunTransport::stop_punch_worker()
 
 void UdptunTransport::udptun_punch_loop()
 {
-    using namespace std::chrono_literals;
-
     // The punch worker is its own producer thread context: log through the
     // transport's dedicated channel, never the ctl channel (SPSC contract).
     auto wlog = worker_log_channel_.logger();
+    auto const inputs = punch_inputs(wlog);
+    // Both peers attempt the SAME session id within each window, derived from the
+    // tunnel's TAI (the window's number overwrites the id's high 8 bytes).
+    // Aligning attempts to window boundaries lands both nodes in the handshake
+    // together with no external orchestration, and rotating the id every window
+    // avoids stale STUN-server state. The tunnel, once up, persists; the worker
+    // only re-punches when the media-thread watchdog (service()) reports lost data.
+    while (inputs.has_value() && punch_run_.load()) {
+        auto const now = worker_tai_now();
+        if (now.has_value()) {
+            punch_in_window(*inputs, punch_window_at(*now), wlog);
+        } else {
+            std::this_thread::sleep_for(PUNCH_NAP);  // no wake has told the time yet
+        }
+    }
+}
 
-    // Parse the static rendezvous inputs once.
-    stun::SessionId base{};
-    if (!net::parse_hex_into(config_.udptun_rendezvous_session_id, std::span<uint8_t>{base.bytes})) {
+auto UdptunTransport::worker_tai_now() const noexcept -> std::optional<realtime::TaiClock::time_point>
+{
+    return told_tai_.at(realtime::read_monotonic_raw());
+}
+
+auto UdptunTransport::punch_inputs(logging::Logger& wlog) const -> std::optional<PunchInputs>
+{
+    PunchInputs inputs{};
+    inputs.responder = (config_.udptun_rendezvous_role == "responder");
+    auto const server = punch_keys_into(inputs, wlog) ? punch_server(wlog) : std::nullopt;
+    if (!server.has_value()) {
+        return std::nullopt;
+    }
+    inputs.server = *server;
+    return inputs;
+}
+
+auto UdptunTransport::punch_keys_into(PunchInputs& inputs, logging::Logger& wlog) const -> bool
+{
+    if (!net::parse_hex_into(config_.udptun_rendezvous_session_id, std::span<uint8_t>{inputs.base.bytes})) {
         wlog.error("punch: rendezvous-session-id must be 32 hex chars");
-        return;
+        return false;
     }
-    statusbar::crypto::Aes128SivKey key{};
-    if (!net::parse_hex_into(config_.udptun_rendezvous_key, std::span<uint8_t>{key.data})) {
+    if (!net::parse_hex_into(config_.udptun_rendezvous_key, std::span<uint8_t>{inputs.key.data})) {
         wlog.error("punch: rendezvous-key must be 64 hex chars");
-        return;
+        return false;
     }
+    return true;
+}
+
+auto UdptunTransport::punch_server(logging::Logger& wlog) const -> std::optional<net::SocketAddress>
+{
     std::string host{};
     std::string port{};
     if (!net::split_host_port(config_.udptun_rendezvous_server, host, port)) {
         wlog.error("punch: rendezvous-server must be HOST:PORT");
-        return;
+        return std::nullopt;
     }
-    auto server_addr = net::SocketAddress::from_string(host, port, net::SocketDatagram);
-    if (!server_addr) {
+    auto server = net::SocketAddress::from_string(host, port, net::SocketDatagram);
+    if (!server) {
         wlog.error("punch: cannot resolve rendezvous server '{}:{}'", logging::embed<40>(host), logging::embed<8>(port));
+    }
+    return server ? std::optional{*server} : std::nullopt;
+}
+
+auto UdptunTransport::punch_config(PunchInputs const& inputs, PunchWindow const& window) const -> stun::RendezvousConfig
+{
+    auto const sid = punch_session_id(inputs.base, window.number);
+    return {
+        .server_address = inputs.server,
+        .session_id = sid,
+        .client_eui64 = punch_client_eui(sid, inputs.responder),
+        .role = inputs.responder ? stun::Role::Responder : stun::Role::Initiator,
+        .shared_key = inputs.key,
+        // Ephemeral local port (0), NOT udptun_listen_port. In rendezvous mode the
+        // hole-punched socket is SHARED for TX+RX and the peer endpoint is learned
+        // from the STUN XOR-MAPPED-ADDRESS, so the local port is immaterial to the
+        // data plane. Pinning a fixed port (e.g. 17220 -- also used by the direct
+        // and egress paths) invites an endpoint-dependent / reused NAT mapping whose
+        // STUN-observed external port differs from the peer-facing pinhole, breaking
+        // the punch. An ephemeral port gets a fresh mapping and reports the true
+        // reflexive (matches the proven stun-client tool, which binds ephemeral).
+        .local_port = 0,
+        .local_interface = config_.interface_name,
+        .timeout_ms = punch_timeout_ms(window.left),
+    };
+}
+
+void UdptunTransport::punch_in_window(PunchInputs const& inputs, PunchWindow const& window, logging::Logger& wlog)
+{
+    auto result = stun::perform_rendezvous(punch_config(inputs, window));
+    if (!punch_run_.load()) {
         return;
     }
-    bool const responder = (config_.udptun_rendezvous_role == "responder");
+    if (result) {
+        stage_and_hold(std::move(result->socket), result->peer_reflexive_address, window.number, wlog);
+    } else {
+        wlog.status("punch: window {} no pair (errno {}) -- retry next window", window.number, result.error().value());
+    }
+    // The next attempt is at the next window's start, so both peers fire together.
+    sleep_to_next_window();
+}
 
-    // Both peers attempt the SAME session id within each WINDOW, derived from the
-    // shared GPS-NTP TAI clock (window counter overwrites the id's high 8 bytes).
-    // Aligning attempts to window boundaries lands both nodes in the handshake
-    // together with no external orchestration, and rotating the id every window
-    // avoids stale STUN-server state -- exactly what owlm's harness achieves with a
-    // fresh id per retry. The tunnel, once up, persists; the worker only re-punches
-    // when the media-thread watchdog (service()) reports lost data.
-    constexpr int64_t WINDOW_NS = 15'000'000'000LL;  // 15 s rendezvous window
+void UdptunTransport::stage_and_hold(
+    net::FileDescriptor socket, net::SocketAddress const& peer, int64_t const window, logging::Logger& wlog)
+{
+    // Make the hole-punched socket non-blocking here on the (non-RT) worker
+    // thread, before handing it to the media thread -- so the RT path never
+    // touches socket options.
+    if (auto const s = net::set_nonblocking(socket.get()); !s) {
+        wlog.error("punch: set_nonblocking(staged socket) failed: errno {}", s.error().value());
+    }
+    stage(std::move(socket), peer);
+    punch_retry_.publish(false);
+    wlog.status(
+        "punch: paired (window {}) peer={} -- handing socket to media thread", window, logging::embed<48>(peer.to_string()));
+    // Hold while the tunnel is up; the media thread sets punch_retry_
+    // if RX never starts or a live stream stalls, prompting a fresh punch.
+    while (punch_run_.load() && !punch_retry_.load()) {
+        std::this_thread::sleep_for(PUNCH_HOLD_NAP);
+    }
+    punch_retry_.publish(false);
+}
 
-    auto tai_now = [this]() -> int64_t { return realtime_tai_ns(config_.udptun_tai_offset_ns); };
+void UdptunTransport::stage(net::FileDescriptor socket, net::SocketAddress const& peer)
+{
+    std::scoped_lock const lk(stage_mutex_);
+    staged_fd_ = std::move(socket);
+    staged_peer_ = peer;
+    staged_ready_ = true;
+}
 
-    while (punch_run_.load()) {
-        int64_t const now = tai_now();
-        int64_t const window = (now > 0) ? now / WINDOW_NS : 0;
-        int64_t const into_window = now - (window * WINDOW_NS);
-        int64_t const remain_ms = (WINDOW_NS - into_window) / 1'000'000LL;
-
-        stun::SessionId sid = base;
-        for (int i = 0; i < 8; ++i) {
-            sid.bytes[i] = static_cast<uint8_t>((window >> (8 * (7 - i))) & 0xFF);
-        }
-        // Placeholder EUI-64 from session id + role byte; the server only needs
-        // the two peers' EUI-64s to differ (mirrors owlm's perform_rendezvous_into).
-        ieee::Eui64 client_eui{};
-        auto eui_span = client_eui.span();
-        for (size_t i = 0; i < eui_span.size(); ++i) {
-            eui_span[i] = sid.bytes[i];
-        }
-        eui_span[0] = responder ? 0x02U : 0x01U;
-
-        stun::RendezvousConfig rcfg{
-            .server_address = *server_addr,
-            .session_id = sid,
-            .client_eui64 = client_eui,
-            .role = responder ? stun::Role::Responder : stun::Role::Initiator,
-            .shared_key = key,
-            // Ephemeral local port (0), NOT udptun_listen_port. In rendezvous mode the
-            // hole-punched socket is SHARED for TX+RX and the peer endpoint is learned
-            // from the STUN XOR-MAPPED-ADDRESS, so the local port is immaterial to the
-            // data plane. Pinning a fixed port (e.g. 17220 -- also used by the direct
-            // and egress paths) invites an endpoint-dependent / reused NAT mapping whose
-            // STUN-observed external port differs from the peer-facing pinhole, breaking
-            // the punch. An ephemeral port gets a fresh mapping and reports the true
-            // reflexive (matches the proven stun-client tool, which binds ephemeral).
-            .local_port = 0,
-            .local_interface = config_.interface_name,
-            .timeout_ms = static_cast<uint32_t>(std::clamp<int64_t>(remain_ms - 1000, 3000, 12000)),
-        };
-
-        auto result = stun::perform_rendezvous(rcfg);
-        if (!punch_run_.load()) {
-            break;
-        }
-        if (result) {
-            // Make the hole-punched socket non-blocking here on the (non-RT) worker
-            // thread, before handing it to the media thread — so the RT path never
-            // touches socket options.
-            if (auto const s = net::set_nonblocking(result->socket.get()); !s) {
-                wlog.error("punch: set_nonblocking(staged socket) failed: errno {}", s.error().value());
-            }
-            {
-                std::scoped_lock const lk(stage_mutex_);
-                staged_fd_ = std::move(result->socket);
-                staged_peer_ = result->peer_reflexive_address;
-                staged_ready_ = true;
-            }
-            punch_retry_.publish(false);
-            wlog.status(
-                "punch: paired (window {}) peer={} -- handing socket to media thread",
-                window,
-                logging::embed<48>(result->peer_reflexive_address.to_string()));
-            // Hold while the tunnel is up; the media thread sets punch_retry_
-            // if RX never starts or a live stream stalls, prompting a fresh punch.
-            while (punch_run_.load() && !punch_retry_.load()) {
-                std::this_thread::sleep_for(250ms);
-            }
-            punch_retry_.publish(false);
-        } else {
-            wlog.status("punch: window {} no pair (errno {}) -- retry next window", window, result.error().value());
-        }
-
-        // Align the next attempt to the next window boundary so both peers fire
-        // together; sleep in small chunks for responsive shutdown.
-        int64_t const t2 = tai_now();
-        int64_t const next_boundary = (((t2 > 0 ? t2 : 0) / WINDOW_NS) + 1) * WINDOW_NS;
-        int64_t sleep_ns = next_boundary - t2;
-        while (punch_run_.load() && sleep_ns > 0) {
-            int64_t const chunk = std::min<int64_t>(sleep_ns, 200'000'000LL);
-            std::this_thread::sleep_for(std::chrono::nanoseconds(chunk));
-            sleep_ns -= chunk;
-        }
+void UdptunTransport::sleep_to_next_window()
+{
+    // In short naps, for a responsive shutdown.
+    auto const now = worker_tai_now();
+    auto left = now.has_value() ? punch_window_at(*now).left : realtime::Nanoseconds{PUNCH_NAP};
+    while (punch_run_.load() && (left > realtime::Nanoseconds::zero())) {
+        auto const nap = std::min(left, realtime::Nanoseconds{PUNCH_NAP});
+        std::this_thread::sleep_for(nap);
+        left = punch_wait_after(left, nap);
     }
 }
 

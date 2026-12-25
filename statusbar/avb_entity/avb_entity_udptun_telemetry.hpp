@@ -71,6 +71,9 @@ class UdptunTelemetry
     /// times this node's system clock left the limit for vouching for a TAI timestamp
     [[nodiscard]] auto utc_excursions() noexcept -> itc::Published<uint64_t>& { return block_->utc_excursions; }
     [[nodiscard]] auto utc_excursions() const noexcept -> itc::Published<uint64_t> const& { return block_->utc_excursions; }
+    /// wakes of the media thread in which the tunnel's time reference had no time to give
+    [[nodiscard]] auto wakes_with_no_time() noexcept -> itc::Published<uint64_t>& { return block_->wakes_with_no_time; }
+    [[nodiscard]] auto wakes_with_no_time() const noexcept -> itc::Published<uint64_t> const& { return block_->wakes_with_no_time; }
     /// last real tunnel-audio ingest TAI (ns)
     [[nodiscard]] auto last_real_ingest_tai() noexcept -> itc::Published<int64_t>& { return block_->last_real_ingest_tai; }
     [[nodiscard]] auto last_real_ingest_tai() const noexcept -> itc::Published<int64_t> const&
@@ -116,6 +119,7 @@ class UdptunTelemetry
         itc::TelemetryCounter<uint64_t> rx_uncertain{};
         itc::Published<int64_t> utc_accuracy_ns{-1};
         itc::Published<uint64_t> utc_excursions{};
+        itc::Published<uint64_t> wakes_with_no_time{};
         itc::Published<int64_t> last_real_ingest_tai{};
         itc::Published<int64_t> last_real_ingest_raw{};
     };

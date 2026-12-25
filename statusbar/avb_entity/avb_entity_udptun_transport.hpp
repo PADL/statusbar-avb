@@ -18,6 +18,7 @@
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_telemetry.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_told_tai.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_watch.hpp"
 #include "statusbar/itc/itc_published.hpp"
 #include "statusbar/itc/itc_spin_lock.hpp"
@@ -26,6 +27,7 @@
 #include "statusbar/net/net_socket.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/sg14/inplace_function.h"
+#include "statusbar/stun/stun_rendezvous.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -40,28 +42,28 @@ namespace statusbar::avb_entity {
 
 class UdptunEgressPath;  // service() consults its self-heal; full type in the .cpp
 
-/// The point on the tunnel's TAI timeline of the system clock reading @p utc: the reading
-/// moved by @p offset, the configured TAI - UTC. A sum that does not fit leaves the reading
-/// where it is.
-[[nodiscard]] constexpr auto tunnel_tai(realtime::UtcClock::time_point const utc, realtime::Nanoseconds const offset) noexcept
-    -> realtime::TaiClock::time_point
+/// The session identifier both ends of a tunnel try in rendezvous window @p number: @p sid
+/// with the window's number, most significant octet first, over its first eight octets. A new
+/// identifier in each window keeps stale state at the server out of the way.
+[[nodiscard]] constexpr auto punch_session_id(stun::SessionId sid, int64_t const number) noexcept -> stun::SessionId
 {
-    auto const moved = realtime::checked_add(utc.time_since_epoch(), offset);
-    return realtime::TaiClock::from_ns(moved.value_or(utc.time_since_epoch()).count());
+    for (int i = 0; i < 8; ++i) {
+        sid.bytes[i] = static_cast<uint8_t>((number >> (8 * (7 - i))) & 0xFF);
+    }
+    return sid;
 }
 
-/// Asking form, for the owner of a loop or a start-up step: the system clock now, on the
-/// tunnel's TAI timeline (tunnel_tai()). It reads the clock through core.
-[[nodiscard]] inline auto read_tunnel_tai(realtime::Nanoseconds const offset) noexcept -> realtime::TaiClock::time_point
+/// The EUI-64 one end shows the rendezvous server: the first octets of @p sid, with the role
+/// in the first of them. The server needs only that the two ends' differ.
+[[nodiscard]] inline auto punch_client_eui(stun::SessionId const& sid, bool const responder) noexcept -> ieee::Eui64
 {
-    return tunnel_tai(realtime::read_utc(), offset);
-}
-
-/// read_tunnel_tai() as a count of nanoseconds, with the offset as one. @p fallback was
-/// what a failed clock read gave and is not used: core's reader does not fail.
-[[nodiscard]] inline auto realtime_tai_ns(int64_t offset_ns, int64_t /*fallback*/ = 0) noexcept -> int64_t
-{
-    return realtime::TaiClock::to_ns(read_tunnel_tai(realtime::Nanoseconds{offset_ns}));
+    ieee::Eui64 eui{};
+    auto octets = eui.span();
+    for (size_t i = 0; i < octets.size(); ++i) {
+        octets[i] = sid.bytes[i];
+    }
+    octets[0] = responder ? 0x02U : 0x01U;
+    return eui;
 }
 
 class UdptunTransport
@@ -129,6 +131,14 @@ class UdptunTransport
     {
         return punch_service_should_run(punch_run_.load(), direct_shared_mode_);
     }
+    /// The media thread, in each wake with tunnel work: the TAI @p tai belongs to the wake's
+    /// instant @p raw. The punch worker carries the last such pair forward on
+    /// CLOCK_MONOTONIC_RAW to know which rendezvous window it is in. A wake with no @p tai
+    /// leaves the last pair as it is.
+    void tell_tunnel_time(TunnelInstant const raw, std::optional<realtime::TaiClock::time_point> const tai) noexcept
+    {
+        told_tai_.tell(raw, tai);
+    }
     /// The media thread, each wake that punch_service_active(): @p now is the wake's instant.
     /// Installs a socket the worker staged, sends the keepalive when one is due, and takes the
     /// tunnel down for a fresh punch when the peer is gone or the egress cannot recover.
@@ -151,7 +161,35 @@ class UdptunTransport
     [[nodiscard]] auto direct_shared() const noexcept -> bool { return direct_shared_mode_; }
 
   private:
+    /// What the punch worker takes from the configuration, parsed once.
+    struct PunchInputs
+    {
+        stun::SessionId base{};
+        crypto::Aes128SivKey key{};
+        net::SocketAddress server{};
+        bool responder{false};
+    };
+
+    /// The punch worker's thread: one rendezvous in each window until a pair is made, held while
+    /// the tunnel is up, and again when the media thread asks. It waits while no wake has told the time.
     void udptun_punch_loop();
+    /// The worker's inputs; nothing when one of them does not parse, which is logged.
+    [[nodiscard]] auto punch_inputs(logging::Logger& wlog) const -> std::optional<PunchInputs>;
+    [[nodiscard]] auto punch_keys_into(PunchInputs& inputs, logging::Logger& wlog) const -> bool;
+    [[nodiscard]] auto punch_server(logging::Logger& wlog) const -> std::optional<net::SocketAddress>;
+    /// What one rendezvous in @p window asks of the server.
+    [[nodiscard]] auto punch_config(PunchInputs const& inputs, PunchWindow const& window) const -> stun::RendezvousConfig;
+    /// One rendezvous in @p window, and the wait for the next window after it.
+    void punch_in_window(PunchInputs const& inputs, PunchWindow const& window, logging::Logger& wlog);
+    /// A pair was made: the socket is handed to the media thread, and the worker holds until
+    /// the media thread asks for a fresh punch.
+    void stage_and_hold(net::FileDescriptor socket, net::SocketAddress const& peer, int64_t window, logging::Logger& wlog);
+    void stage(net::FileDescriptor socket, net::SocketAddress const& peer);
+    /// Sleeps, in short naps, to the start of the next window by the time last told.
+    void sleep_to_next_window();
+    /// The worker's thread: the tunnel's TAI now, by the pair a wake last told and a reading
+    /// of CLOCK_MONOTONIC_RAW. Nothing before the first pair.
+    [[nodiscard]] auto worker_tai_now() const noexcept -> std::optional<realtime::TaiClock::time_point>;
     /// open_shared_socket()'s steps: the peer from the configuration, a socket of its family,
     /// and that socket bound to the listen port and made non-blocking. Each logs what failed.
     [[nodiscard]] auto resolve_shared_peer() -> bool;
@@ -199,6 +237,7 @@ class UdptunTransport
     net::SocketAddress staged_peer_{};  ///< guarded by stage_mutex_
     bool staged_ready_{false};          ///< guarded by stage_mutex_
     itc::Published<bool> punch_retry_{};
+    ToldTunnelTai told_tai_{};   ///< media tells, the worker asks
     UdptunTunnelWatch watch_{};  ///< media: the marks on the socket in use
 
     sg14::inplace_function<void(TunnelInstant), 32> on_socket_installed_{};

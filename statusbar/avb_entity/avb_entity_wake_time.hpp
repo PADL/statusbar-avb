@@ -65,6 +65,9 @@ class WakeTime
     /// The media thread, first thing in each wake.
     void tell(time_point const wake) noexcept { told_ns_.store(Clock::to_ns(wake), std::memory_order_relaxed); }
 
+    /// What was told no longer holds: until the next tell() there is none, as before the first.
+    void forget() noexcept { told_ns_.store(0, std::memory_order_relaxed); }
+
     /// The latest wake in nanoseconds, zero for none. Any thread, at any time: one or two atomic loads.
     [[nodiscard]] auto ns() const noexcept -> int64_t
     {
