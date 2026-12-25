@@ -10,6 +10,7 @@
 /// extraction (god-object phase 2): the buffer-agnostic, unit-testable byte
 /// conversions the ingest path uses, kept out of AvbEntityAudioIO.
 
+#include "statusbar/avb_entity/avb_entity_udptun_watch.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <type_traits>
 
 namespace statusbar::avb_entity {
 
@@ -57,19 +59,17 @@ inline auto udptun_am824_mbla_to_int32(std::span<uint8_t const> mbla, std::span<
 /// How long after the last real tunnel audio the source still counts as streaming.
 inline constexpr realtime::Nanoseconds UDPTUN_STREAMING_WINDOW{100'000'000};
 
-/// The same rule for times: real tunnel audio was last taken in at @p last_real_ingest, less
-/// than @p window before @p now. Nothing taken in yet reads as not streaming, and so does a
-/// pair of times too far apart for their difference to fit.
+/// The same rule for times of one clock: real tunnel audio was last taken in at
+/// @p last_real_ingest, less than @p window before @p now. Nothing taken in yet reads as not
+/// streaming, and so does a pair of times too far apart for their difference to fit. The
+/// tunnel asks it of instants of the clock it measures elapsed time on (TunnelInstant).
+template <UdptunTimePoint TimePoint>
 [[nodiscard]] constexpr auto udptun_source_streaming(
-    std::optional<realtime::TaiClock::time_point> const last_real_ingest,
-    realtime::TaiClock::time_point const now,
+    std::optional<std::type_identity_t<TimePoint>> const last_real_ingest,
+    TimePoint const now,
     realtime::Nanoseconds const window = UDPTUN_STREAMING_WINDOW) noexcept -> bool
 {
-    if (!last_real_ingest.has_value()) {
-        return false;
-    }
-    auto const since = realtime::checked_subtract(now.time_since_epoch(), last_real_ingest->time_since_epoch());
-    return since.has_value() && (*since < window);
+    return udptun_within(last_real_ingest, now, window);
 }
 
 /// Sweep pacing: how many frames to emit this tick so the cumulative emitted

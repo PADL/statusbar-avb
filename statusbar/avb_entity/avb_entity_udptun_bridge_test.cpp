@@ -16,6 +16,8 @@
 
 #include "statusbar/avb_entity/avb_entity_udptun_bridge.hpp"
 
+#include "statusbar/avb_entity/avb_entity_udptun_egress_path.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_transport.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <atomic>
@@ -44,6 +46,9 @@ TEST(udptun_bridge, punch_service_gate_covers_direct_shared)
 }
 
 namespace {
+
+/// An instant for a gate that is asked before anything was told: which one does not matter.
+constexpr auto ANY_INSTANT = realtime::MonotonicRawClock::from_ns(1'000'000'000);
 
 /// Owns the references the bridge binds, so a bridge can be built in a test.
 struct BridgeFixture
@@ -75,11 +80,11 @@ TEST(udptun_bridge, silence_gate_requires_armed_and_configured_ingest)
     auto bridge = fx.make();
 
     // Ingest not armed (no build_state): never emit silence, configured or not.
-    EXPECT_FALSE(bridge.should_emit_silence(1'000'000'000));
+    EXPECT_FALSE(bridge.should_emit_silence(ANY_INSTANT));
 
     bridge.ingest().build_state();
     // Armed + configured + no real audio ever ingested -> the filler runs.
-    EXPECT_TRUE(bridge.should_emit_silence(1'000'000'000));
+    EXPECT_TRUE(bridge.should_emit_silence(ANY_INSTANT));
 }
 
 TEST(udptun_bridge, silence_gate_off_when_not_configured)
@@ -88,7 +93,7 @@ TEST(udptun_bridge, silence_gate_off_when_not_configured)
     fx.config.udptun_silence_source = false;  // listener-sourced node: keepalive covers idle
     auto bridge = fx.make();
     bridge.ingest().build_state();
-    EXPECT_FALSE(bridge.should_emit_silence(1'000'000'000));
+    EXPECT_FALSE(bridge.should_emit_silence(ANY_INSTANT));
 }
 
 TEST(udptun_bridge, a_bridge_is_made_with_no_count_of_the_wake_and_told_it)
@@ -99,22 +104,27 @@ TEST(udptun_bridge, a_bridge_is_made_with_no_count_of_the_wake_and_told_it)
     EXPECT_FALSE(bridge.last_gptp_wake().has_value());
     bridge.tell_gptp_wake(avb_entity::MediaGptpClock::from_ns(40'000'125'000));
     EXPECT_TRUE(bridge.last_gptp_wake() == avb_entity::MediaGptpClock::from_ns(40'000'125'000));
-    EXPECT_FALSE(bridge.should_emit_silence(1'000'000'000));
+    EXPECT_FALSE(bridge.should_emit_silence(ANY_INSTANT));
     bridge.ingest().build_state();
-    EXPECT_TRUE(bridge.should_emit_silence(1'000'000'000));
+    EXPECT_TRUE(bridge.should_emit_silence(ANY_INSTANT));
 }
 
 //
 // The tunnel is told the time: tell_tunnel_time() in each wake is the only clock
-// the audio taken in between wakes and the silence gate know.
+// the audio taken in between wakes and the silence gate know. It tells two: the
+// wake's instant, which elapsed time is measured from, and the system clock on the
+// TAI timeline, which anchors audio.
 //
 
 namespace {
 
 using Tai = realtime::TaiClock;
+using Raw = realtime::MonotonicRawClock;
 using realtime::Nanoseconds;
 
 constexpr Tai::time_point SESSION = Tai::from_ns(1'780'000'000'000'000'000LL);
+/// The instant of the wake at SESSION: the machine has been up for a day.
+constexpr Raw::time_point UP = Raw::from_ns(86'400'000'000'000LL);
 constexpr Nanoseconds MS{1'000'000};
 /// Twelve frames at 96 kHz, less than one tunnel packet, so nothing is sent.
 constexpr size_t FRAMES = 12;
@@ -143,12 +153,20 @@ struct SourceNode
         std::vector<uint8_t> const payload(FRAMES * fx.channels * 4, 0x11);
         bridge.on_listener_audio(1, avb_entity::StreamAudioFormat::aaf_int32, payload);
     }
-    /// One wake at @p now: tell the time, ask the gate.
-    auto wake(Tai::time_point const now) -> bool
+    /// The instant of the wake that a steady system clock would read @p steady at.
+    [[nodiscard]] static auto instant(Tai::time_point const steady) -> Raw::time_point { return UP + (steady - SESSION); }
+    /// Tell the wake that a steady system clock would read @p steady at. The system clock the
+    /// tunnel is told has been stepped by system_step.
+    void tell(Tai::time_point const steady) { bridge.tell_tunnel_time(instant(steady), steady + system_step); }
+    /// One wake: tell the time, ask the gate.
+    auto wake(Tai::time_point const steady) -> bool
     {
-        bridge.tell_tunnel_time(now);
-        return bridge.should_emit_silence(now);
+        tell(steady);
+        return bridge.should_emit_silence(instant(steady));
     }
+
+    /// How far the system clock has been stepped from steady time.
+    Nanoseconds system_step{0};
 };
 
 }  // namespace
@@ -157,10 +175,12 @@ struct SourceNode
 TEST(udptun_told_time, audio_is_stamped_and_anchored_at_the_wake_last_told)
 {
     SourceNode node{};
-    node.bridge.tell_tunnel_time(SESSION);
+    node.tell(SESSION);
     node.hear_audio();
     EXPECT_TRUE(node.bridge.last_tunnel_time() == SESSION);
+    EXPECT_TRUE(node.bridge.last_tunnel_instant() == UP);
     EXPECT_TRUE(node.bridge.telemetry().last_real_ingest() == SESSION);
+    EXPECT_TRUE(node.bridge.telemetry().last_real_ingest_instant() == UP);
     EXPECT_TRUE(node.bridge.ingest().running() == SESSION + FRAMES_LAST);
 }
 
@@ -170,10 +190,12 @@ TEST(udptun_told_time, audio_before_the_first_wake_is_neither_stamped_nor_anchor
     SourceNode node{};
     node.hear_audio();
     EXPECT_FALSE(node.bridge.last_tunnel_time().has_value());
+    EXPECT_FALSE(node.bridge.last_tunnel_instant().has_value());
     EXPECT_FALSE(node.bridge.telemetry().last_real_ingest().has_value());
+    EXPECT_FALSE(node.bridge.telemetry().last_real_ingest_instant().has_value());
     EXPECT_FALSE(node.bridge.ingest().running().has_value());
     // The first packet after a wake is.
-    node.bridge.tell_tunnel_time(SESSION);
+    node.tell(SESSION);
     node.hear_audio();
     EXPECT_TRUE(node.bridge.ingest().running() == SESSION + FRAMES_LAST);
 }
@@ -191,11 +213,11 @@ TEST(udptun_told_time, a_mapping_with_a_pair_anchors_in_place_of_the_system_cloc
     EXPECT_TRUE(mapped.has_value());
 
     node.bridge.tell_gptp_wake(wake);
-    node.bridge.tell_tunnel_time(SESSION);
+    node.tell(SESSION);
     node.hear_audio();
     EXPECT_TRUE(node.bridge.ingest().running() == mapped->time + FRAMES_LAST);
-    // The stamp that the gate reads stays on the system clock.
-    EXPECT_TRUE(node.bridge.telemetry().last_real_ingest() == SESSION);
+    // The stamp that the gate reads is the wake's instant.
+    EXPECT_TRUE(node.bridge.telemetry().last_real_ingest_instant() == UP);
 }
 
 // The gate is shut while audio comes, and opens one window after the last of it.
@@ -246,8 +268,8 @@ TEST(udptun_told_time, an_idle_source_is_filled_at_once_after_a_hold_up)
     EXPECT_TRUE(node.wake(SESSION + (500 * MS)));
 }
 
-// A clock set back to before the hold-up's end does not keep the gate shut.
-TEST(udptun_told_time, a_clock_set_back_after_a_hold_up_does_not_hold_the_gate)
+// An instant from before the hold-up's end does not keep the gate shut.
+TEST(udptun_told_time, an_instant_before_a_hold_ups_end_does_not_hold_the_gate)
 {
     SourceNode node{};
     EXPECT_TRUE(node.wake(SESSION));
@@ -256,16 +278,58 @@ TEST(udptun_told_time, a_clock_set_back_after_a_hold_up_does_not_hold_the_gate)
     EXPECT_TRUE(node.wake(SESSION + (300 * MS)));
 }
 
-// The counted forms and the typed ones give one answer.
-TEST(udptun_told_time, a_count_and_a_time_ask_the_gate_the_same)
+namespace {
+
+/// What the gate said at each millisecond of one run: a source streams for 300 ms from SESSION
+/// and then stops, and the run goes on to 600 ms. The system clock is stepped by @p step
+/// 150 ms into the run, while the source streams, and stepped back by as much at 350 ms,
+/// inside the window after the source's last audio.
+auto gate_over_a_run(Nanoseconds const step) -> std::vector<bool>
 {
     SourceNode node{};
-    node.bridge.tell_tunnel_time(SESSION);
-    node.hear_audio();
-    for (int64_t const ms : {0, 50, 99, 100, 101}) {
-        auto const now = SESSION + (ms * MS);
-        EXPECT_EQ(node.bridge.should_emit_silence(now), node.bridge.should_emit_silence(Tai::to_ns(now)));
+    std::vector<bool> said{};
+    for (int64_t ms = 0; ms < 600; ++ms) {
+        node.system_step = ((ms >= 150) && (ms < 350)) ? step : Nanoseconds{0};
+        said.push_back(node.wake(SESSION + (ms * MS)));
+        if (ms < 300) {
+            node.hear_audio();
+        }
     }
+    return said;
+}
+
+}  // namespace
+
+// The gate measures from the wakes' instants: a system clock stepped ten seconds either
+// way, and back, changes nothing it says.
+TEST(udptun_told_time, the_gate_does_not_follow_a_step_of_the_system_clock)
+{
+    auto const steady = gate_over_a_run(Nanoseconds{0});
+    // Open before any audio, shut while it streams and for one window after, then open.
+    EXPECT_TRUE(steady.at(0));
+    for (size_t ms = 1; ms < 399; ++ms) {
+        EXPECT_FALSE(steady.at(ms));
+    }
+    for (size_t ms = 399; ms < 600; ++ms) {
+        EXPECT_TRUE(steady.at(ms));
+    }
+    EXPECT_TRUE(gate_over_a_run(Nanoseconds{-10'000'000'000}) == steady);
+    EXPECT_TRUE(gate_over_a_run(Nanoseconds{10'000'000'000}) == steady);
+}
+
+// A step of the system clock between two wakes is not a hold-up of the media thread.
+TEST(udptun_told_time, a_step_of_the_system_clock_is_not_a_hold_up)
+{
+    SourceNode node{};
+    EXPECT_TRUE(node.wake(SESSION));  // idle: the gate is open
+    node.system_step = Nanoseconds{10'000'000'000};
+    EXPECT_TRUE(node.wake(SESSION + MS));  // and stays open: no hold-up shut it
+    node.hear_audio();
+    node.system_step = Nanoseconds{-10'000'000'000};
+    EXPECT_FALSE(node.wake(SESSION + (2 * MS)));
+    // The audio was stamped at the wake 1 ms in: the gate opens one window after that.
+    EXPECT_FALSE(node.wake(SESSION + (100 * MS)));
+    EXPECT_TRUE(node.wake(SESSION + (101 * MS)));
 }
 
 // The silence the tunnel makes for itself is not audio from the source: it leaves no stamp,
@@ -297,7 +361,7 @@ TEST(udptun_told_time, the_sweep_is_paced_by_the_slots_times)
 {
     SourceNode node{};
     node.fx.config.sweep_enable = true;
-    node.bridge.tell_tunnel_time(SESSION);
+    node.tell(SESSION);
     node.bridge.source_tick(SESSION, FRAMES, /*emit_silence=*/false);
     EXPECT_FALSE(node.bridge.ingest().running().has_value());  // no time has passed at the anchor
     node.bridge.source_tick(SESSION + FRAMES_LAST, FRAMES, false);
@@ -317,7 +381,7 @@ TEST(udptun_told_time, a_sweep_that_fell_behind_catches_up_with_every_frame)
 {
     SourceNode node{};
     node.fx.config.sweep_enable = true;
-    node.bridge.tell_tunnel_time(SESSION);
+    node.tell(SESSION);
     node.bridge.source_tick(SESSION, FRAMES, /*emit_silence=*/false);
     auto const behind = SESSION + (10 * FRAMES_LAST);
     node.bridge.source_tick(behind, FRAMES, false);
@@ -353,6 +417,74 @@ TEST(udptun_told_time, the_system_clock_is_moved_by_the_configured_offset)
     auto const utc = realtime::UtcClock::from_ns(1'779'999'963'000'000'000LL);
     EXPECT_TRUE(tunnel_tai(utc, Nanoseconds{37'000'000'000}) == SESSION);
     EXPECT_TRUE(tunnel_tai(utc, Nanoseconds{std::numeric_limits<int64_t>::max()}) == Tai::from_ns(1'779'999'963'000'000'000LL));
+}
+
+//
+// The egress self-heal, asked at the wakes' instants: it resets the playout anchor when
+// decoded audio arrives and none is played, and gives up after three resets.
+//
+
+namespace {
+
+/// An egress with its state built and no socket. Nothing is played: fill() is never called.
+struct SilentEgress
+{
+    SilentEgress()
+    {
+        config.udptun_egress = true;
+        path.build_state();
+    }
+    /// One more audio datagram was decoded, and the self-heal is asked at @p now.
+    auto heal(Raw::time_point const now, bool const allow_escalate) -> bool
+    {
+        telemetry.rx_packets().add(1);
+        return path.self_heal(now, allow_escalate);
+    }
+
+    avb_entity::AvbEntityAudioIOConfig config{};
+    size_t channels{8};
+    std::pmr::vector<float> audio_buffer{};
+    avb_entity::UdptunTelemetry telemetry{};
+    avb_entity::UdptunTransport transport{config, telemetry};
+    avb_entity::UdptunEgressPath path{config, channels, audio_buffer, transport, telemetry};
+};
+
+constexpr Nanoseconds HEAL_STEP = avb_entity::UdptunEgressHeal::SILENT_LIMIT + Nanoseconds{1};
+
+}  // namespace
+
+TEST(udptun_egress_self_heal, audio_with_none_played_resets_twice_and_then_asks_for_a_fresh_tunnel)
+{
+    SilentEgress egress{};
+    egress.path.on_fresh_tunnel(UP);
+    EXPECT_FALSE(egress.heal(UP + MS, true));
+    EXPECT_EQ(egress.telemetry.egress_reset_count().load(), uint64_t{0});
+    EXPECT_FALSE(egress.heal(UP + HEAL_STEP, true));
+    EXPECT_EQ(egress.telemetry.egress_reset_count().load(), uint64_t{1});
+    EXPECT_FALSE(egress.heal(UP + (2 * HEAL_STEP), true));
+    EXPECT_EQ(egress.telemetry.egress_reset_count().load(), uint64_t{2});
+    EXPECT_TRUE(egress.heal(UP + (3 * HEAL_STEP), true));
+    EXPECT_EQ(egress.telemetry.egress_reset_count().load(), uint64_t{2});  // asking is not a reset
+}
+
+TEST(udptun_egress_self_heal, a_socket_with_no_worker_resets_and_never_asks)
+{
+    SilentEgress egress{};
+    egress.path.on_fresh_tunnel(UP);
+    for (int64_t n = 1; n <= 6; ++n) {
+        EXPECT_FALSE(egress.heal(UP + (n * HEAL_STEP), /*allow_escalate=*/false));
+    }
+    EXPECT_EQ(egress.telemetry.egress_reset_count().load(), uint64_t{6});
+}
+
+// An egress that is off heals nothing.
+TEST(udptun_egress_self_heal, an_egress_that_is_off_does_nothing)
+{
+    SilentEgress egress{};
+    avb_entity::UdptunEgressPath off{egress.config, egress.channels, egress.audio_buffer, egress.transport, egress.telemetry};
+    egress.telemetry.rx_packets().add(1);
+    EXPECT_FALSE(off.self_heal(UP + (100 * HEAL_STEP), true));
+    EXPECT_EQ(egress.telemetry.egress_reset_count().load(), uint64_t{0});
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_udptun_bridge_test)

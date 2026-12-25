@@ -66,10 +66,18 @@ class UdptunIngestPath
     /// lock of its own (WakeTime says what a load costs). What it gives is a wake that was told, whole.
     [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point> { return last_gptp_ns_.last(); }
 
-    /// The media thread, once in each wake that the tunnel is in use: @p now is the system clock on the
-    /// tunnel's TAI timeline (read_tunnel_tai()). Audio taken in from here on is stamped as seen at
-    /// @p now, and anchored there while the TAI mapping has no pair, until the next wake tells another.
-    void tell_tunnel_time(realtime::TaiClock::time_point const now) noexcept { tunnel_time_.tell(now); }
+    /// The media thread, once in each wake that the tunnel is in use: the wake's instant @p raw, and
+    /// @p tai, the system clock on the tunnel's TAI timeline (read_tunnel_tai()). Audio taken in from
+    /// here on is stamped as seen at @p raw, and anchored at @p tai while the TAI mapping has no pair,
+    /// until the next wake tells another.
+    void tell_tunnel_time(TunnelInstant const raw, realtime::TaiClock::time_point const tai) noexcept
+    {
+        tunnel_instant_.tell(raw);
+        tunnel_time_.tell(tai);
+    }
+    /// The instant last told (tell_tunnel_time()); nothing before the first. Safe from any thread at
+    /// any time, as last_gptp_wake() is.
+    [[nodiscard]] auto last_tunnel_instant() const noexcept -> std::optional<TunnelInstant> { return tunnel_instant_.last(); }
     /// The time last told (tell_tunnel_time()); nothing before the first. Safe from any thread at any
     /// time, as last_gptp_wake() is.
     [[nodiscard]] auto last_tunnel_time() const noexcept -> std::optional<realtime::TaiClock::time_point>
@@ -149,6 +157,8 @@ class UdptunIngestPath
     [[nodiscard]] auto ingest_gps_tai(bool rt_caller) -> IngestTai;
 
     void ingest_audio(std::span<uint8_t const> audio, bool real_source = true, bool rt_caller = false);
+    /// Real audio from the source was taken in: stamped with the instant and the time last told, if any were.
+    void stamp_real_ingest() noexcept;
     void ingest_am824_as_int32(std::span<uint8_t const> mbla);
     void ingest_sweep(size_t frames);
     void send(int64_t tai_ns, std::span<uint8_t const> pcm);
@@ -167,6 +177,8 @@ class UdptunIngestPath
     WakeTime<MediaGptpClock> last_gptp_ns_;
     /// The system clock on the tunnel's TAI timeline at the media thread's latest wake.
     WakeTime<realtime::TaiClock> tunnel_time_{WakeTime<realtime::TaiClock>::never_stored()};
+    /// The instant of the media thread's latest wake: what elapsed time is measured from.
+    WakeTime<realtime::MonotonicRawClock> tunnel_instant_{WakeTime<realtime::MonotonicRawClock>::never_stored()};
     UdptunTransport& transport_;
     UdptunTelemetry telemetry_;
     std::optional<logging::Logger> ctl_log_{};

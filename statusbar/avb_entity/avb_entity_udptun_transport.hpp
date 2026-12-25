@@ -11,11 +11,14 @@
 /// direct / direct-shared socket setup, the async STUN punch-retry worker, and
 /// the media-thread service() that installs a freshly hole-punched socket,
 /// sends the NAT keepalive, watches RX liveness, and tears down for a re-punch.
+/// service() is told each wake's instant and measures all its elapsed time
+/// from such instants (UdptunTunnelWatch); it reads no clock.
 /// The ingest/egress paths borrow the sockets through send()/rx_fd()/tx_lock();
 /// they never own them. Diagnostics stay in the shared UdptunTelemetry.
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_telemetry.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_watch.hpp"
 #include "statusbar/itc/itc_published.hpp"
 #include "statusbar/itc/itc_spin_lock.hpp"
 #include "statusbar/logging/logging.hpp"
@@ -83,8 +86,12 @@ class UdptunTransport
     /// Fresh-tunnel hook, fired by service() the moment a staged hole-punched
     /// socket is installed — INSIDE the stage+tx locks, so the ingest re-anchor
     /// and egress reset it performs are never interleaved with a send. Must be
-    /// plain field writes (RT media thread).
-    void set_on_socket_installed(sg14::inplace_function<void(int64_t), 32> fn) noexcept { on_socket_installed_ = std::move(fn); }
+    /// plain field writes (RT media thread). It is given the instant of the wake
+    /// that installed the socket.
+    void set_on_socket_installed(sg14::inplace_function<void(TunnelInstant), 32> fn) noexcept
+    {
+        on_socket_installed_ = std::move(fn);
+    }
     /// The egress path whose self-heal service() consults (nullptr = none).
     void set_egress(UdptunEgressPath* egress) noexcept { egress_ = egress; }
 
@@ -122,9 +129,10 @@ class UdptunTransport
     {
         return punch_service_should_run(punch_run_.load(), direct_shared_mode_);
     }
-    void service(int64_t now_tai_ns);
-    /// service() told the system clock on the tunnel's TAI timeline as a time (read_tunnel_tai()).
-    void service(realtime::TaiClock::time_point const now) { service(realtime::TaiClock::to_ns(now)); }
+    /// The media thread, each wake that punch_service_active(): @p now is the wake's instant.
+    /// Installs a socket the worker staged, sends the keepalive when one is due, and takes the
+    /// tunnel down for a fresh punch when the peer is gone or the egress cannot recover.
+    void service(TunnelInstant now);
 
     // --- Data-plane access (borrowed by the ingest/egress paths) --------------
     /// True when the TX socket exists (direct, shared, or installed by a punch).
@@ -144,6 +152,19 @@ class UdptunTransport
 
   private:
     void udptun_punch_loop();
+    /// open_shared_socket()'s steps: the peer from the configuration, a socket of its family,
+    /// and that socket bound to the listen port and made non-blocking. Each logs what failed.
+    [[nodiscard]] auto resolve_shared_peer() -> bool;
+    [[nodiscard]] auto make_shared_socket() -> bool;
+    [[nodiscard]] auto bind_shared_socket() -> bool;
+    /// service()'s steps. A socket the worker staged becomes the tunnel's, at the wake's instant.
+    void install_staged(TunnelInstant now);
+    /// The staged socket and peer taken over. The caller holds stage_mutex_ and tx_lock_.
+    void adopt_staged_socket() noexcept;
+    /// An idle source that makes no silence sends a bare datagram to open and hold the NAT pinhole.
+    void send_keepalive_if_due(TunnelInstant now) noexcept;
+    /// Takes the tunnel down for a fresh punch when the egress self-heal escalates or the peer is gone.
+    void repunch_if_gone(TunnelInstant now);
     /// Close the tunnel socket and wake the worker for a fresh window punch
     /// (counted in telemetry). RT path: count, don't print (the worker logs the
     /// ensuing re-punch).
@@ -178,13 +199,9 @@ class UdptunTransport
     net::SocketAddress staged_peer_{};  ///< guarded by stage_mutex_
     bool staged_ready_{false};          ///< guarded by stage_mutex_
     itc::Published<bool> punch_retry_{};
-    int64_t install_tai_ns_{0};     ///< media: when current socket installed (0 = none)
-    uint64_t rx_baseline_{0};       ///< media: any-rx snapshot for liveness
-    int64_t last_rx_ns_{0};         ///< media: last time any-rx advanced
-    bool saw_data_{false};          ///< media: any datagram since this install
-    int64_t last_keepalive_ns_{0};  ///< media: last keepalive send TAI (rate limit)
+    UdptunTunnelWatch watch_{};  ///< media: the marks on the socket in use
 
-    sg14::inplace_function<void(int64_t), 32> on_socket_installed_{};
+    sg14::inplace_function<void(TunnelInstant), 32> on_socket_installed_{};
     UdptunEgressPath* egress_{nullptr};
 };
 

@@ -16,6 +16,7 @@
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_telemetry.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_watch.hpp"
 #include "statusbar/colbin/colbin_writer.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
@@ -96,25 +97,25 @@ class UdptunEgressPath
     /// Fresh tunnel socket (transport install hook): drop any stale playout
     /// timeline so a re-punch never leaves the egress stuck emitting silence
     /// (it re-anchors on the first packet of the new stream), and reset the
-    /// egress-silence watchdog baselines.
-    void on_fresh_tunnel(int64_t now_tai_ns) noexcept
+    /// egress-silence watchdog baselines. @p now is the instant of the wake that installed it.
+    void on_fresh_tunnel(TunnelInstant const now) noexcept
     {
         if (egress_) {
             egress_->reset();
         }
-        play_baseline_ = real_frames_;
-        last_play_ns_ = now_tai_ns;
+        heal_.fresh_tunnel(now, real_frames_);
     }
 
-    /// Egress-anchor self-heal, run per media wake by the transport service.
-    /// Detects DECODED tunnel AUDIO arriving while the egress emits no real
-    /// audio for a sustained window — a stale playout timeline (the
-    /// punch->egress startup race that can leave a node silent until a 2nd
-    /// restart) — and reset()s it so it re-anchors on the next packet. Returns
-    /// true to ESCALATE: several resets did not recover while audio kept
-    /// arriving, so only a fresh tunnel can fix it (@p allow_escalate is false
-    /// on a DIRECT-SHARED socket, which has no punch worker to re-create one).
-    [[nodiscard]] auto self_heal(int64_t now_tai_ns, bool allow_escalate) -> bool;
+    /// Egress-anchor self-heal, run per media wake by the transport service at
+    /// the wake's instant @p now. Detects DECODED tunnel AUDIO arriving while
+    /// the egress emits no real audio for a sustained window — a stale playout
+    /// timeline (the punch->egress startup race that can leave a node silent
+    /// until a 2nd restart) — and reset()s it so it re-anchors on the next
+    /// packet. Returns true to ESCALATE: several resets did not recover while
+    /// audio kept arriving, so only a fresh tunnel can fix it (@p allow_escalate
+    /// is false on a DIRECT-SHARED socket, which has no punch worker to
+    /// re-create one). The rule and its times are UdptunEgressHeal's.
+    [[nodiscard]] auto self_heal(TunnelInstant now, bool allow_escalate) -> bool;
 
     /// Commit + close the optional per-packet timing recorder (entity stop()).
     void commit_colbin();
@@ -158,12 +159,8 @@ class UdptunEgressPath
     std::optional<statusbar::colbin::Writer> egress_colbin_{};
 
     // --- Watchdog state (media thread) -----------------------------------------
-    uint64_t real_frames_{0};        ///< cumulative real (non-concealed) egress frames
-    uint64_t play_baseline_{0};      ///< watchdog snapshot of the above
-    int64_t last_play_ns_{0};        ///< last time real egress frames advanced
-    uint64_t audio_rx_baseline_{0};  ///< watchdog snapshot of telemetry rx_packets
-    int64_t last_audio_ns_{0};       ///< last time decoded tunnel audio arrived
-    int reset_streak_{0};            ///< consecutive resets without recovery
+    uint64_t real_frames_{0};  ///< cumulative real (non-concealed) egress frames
+    UdptunEgressHeal heal_{};  ///< the self-heal's marks
 };
 
 }  // namespace statusbar::avb_entity

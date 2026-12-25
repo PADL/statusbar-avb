@@ -208,52 +208,19 @@ void UdptunEgressPath::fill(realtime::TaiClock::time_point const playout, size_t
         std::span<uint8_t const>{egress_pcm_}.first(need), std::span<float>{audio_buffer_}, channels_, samples);
 }
 
-auto UdptunEgressPath::self_heal(int64_t const now_tai_ns, bool const allow_escalate) -> bool
+auto UdptunEgressPath::self_heal(TunnelInstant const now, bool const allow_escalate) -> bool
 {
     if (!egress_) {
         return false;
     }
-    uint64_t const audio_rx = telemetry_.rx_packets().load();
-    if (audio_rx != audio_rx_baseline_) {
-        audio_rx_baseline_ = audio_rx;
-        last_audio_ns_ = now_tai_ns;
-    }
-    if (real_frames_ != play_baseline_) {
-        play_baseline_ = real_frames_;  // egress producing audio -> healthy
-        last_play_ns_ = now_tai_ns;
-        reset_streak_ = 0;  // recovered -> clear the escalation streak
-    } else if ((now_tai_ns - last_audio_ns_ < 1'000'000'000LL) && (now_tai_ns - last_play_ns_ > 2'000'000'000LL)) {
-        last_play_ns_ = now_tai_ns;  // grace before re-checking
-        // This catches DECODED tunnel AUDIO arriving while the egress emits no real
-        // audio for a sustained window -- i.e. the playout timeline is stale (the
-        // punch->egress startup race that can leave a node silent until a 2nd
-        // restart). Gated on real audio (the telemetry rx_packets counter, decoded)
-        // not keepalives, so an idle tunnel doesn't trip it; the ~22 ms WCL startup
-        // gap is far shorter than the 2 s window.
-        //
-        // A bare anchor reset recovers the common punch->egress startup race in
-        // one shot. But if decoded audio keeps arriving and the egress STILL
-        // plays nothing after several resets, the timeline itself is unworkable
-        // -- e.g. the far end restarted onto a higher-latency re-punched path, so
-        // transit now exceeds WCL and the read position permanently sits ahead of
-        // the newest arrived packet. No anchor reset can fix that; only a fresh
-        // tunnel can (a lower-latency re-punch, or the far end settling). The
-        // plain stall teardown in the transport never fires here because data is
-        // still flowing -- so escalate to a re-punch ourselves, which is what a
-        // manual restart did by hand (observed: 1090 fruitless resets, then a
-        // restart fixed it). constexpr threshold ~= reset cadence (2 s) * count.
-        // RT path: never std::print here (stderr I/O can block/alloc on the media
-        // thread). The transport bumps an atomic counter; print_state() surfaces
-        // it off-thread.
-        constexpr int kEgressResetEscalate = 3;
-        if (allow_escalate && ++reset_streak_ >= kEgressResetEscalate) {
-            reset_streak_ = 0;
-            return true;  // transport tears down + re-punches
-        }
+    // RT path: nothing is printed here. A reset is counted, and print_state() shows the count
+    // from another thread.
+    auto const verdict = heal_.judge(now, telemetry_.rx_packets().load(), real_frames_, allow_escalate);
+    if (verdict == UdptunEgressHeal::Verdict::reset) {
         telemetry_.egress_reset_count().add(1);
         egress_->reset();
     }
-    return false;
+    return verdict == UdptunEgressHeal::Verdict::escalate;  // the transport tears down and punches again
 }
 
 void UdptunEgressPath::commit_colbin()

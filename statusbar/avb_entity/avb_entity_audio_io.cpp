@@ -275,28 +275,29 @@ void AvbEntityAudioIO::process_audio(TimePoint time, realtime::MonotonicRawClock
     // The system clock is judged either way: the tunnel's timestamps are made
     // from it even when the media clock does not follow it.
     update_gps_ratio(MediaGptpClock::from_ns(static_cast<int64_t>(base_now_ns)));
-    auto const tunnel = tunnel_wake(base_now_ns);
+    auto const tunnel = tunnel_wake(base_now_ns, raw_now);
     for (size_t p = 0; p < config_.packets_per_wake; ++p) {
         process_packet(base_now_ns, p, tunnel, raw_now);
     }
 }
 
-auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns) -> TunnelWake
+auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns, realtime::MonotonicRawClock::time_point const raw_now) -> TunnelWake
 {
     if (!udptun_->wants_tunnel_time()) {
         return TunnelWake{.playout = std::nullopt, .emit_silence = false};
     }
     // The system clock on the tunnel's TAI timeline (CLOCK_REALTIME + offset), read here once for
-    // the wake: the tunnel's watchdog, its silence gate and the audio the reactor takes in until
-    // the next wake all run on it.
+    // the wake: it anchors the audio the reactor takes in until the next wake while the TAI mapping
+    // has no pair. The tunnel's watchdog, its keepalive and its silence gate measure elapsed time
+    // from the wake's own instant, which no step of the system clock moves.
     auto const now = read_system_tai();
-    udptun_->tell_tunnel_time(now);
+    udptun_->tell_tunnel_time(raw_now, now);
 
     // Inter-site rendezvous punch-retry (media-thread half): install a freshly
     // hole-punched socket staged by the worker and watchdog the RX. Runs before
     // the drain so a just-installed socket is drained this same wake.
     if (udptun_->punch_service_active()) {
-        udptun_->punch_service(now);
+        udptun_->punch_service(raw_now);
     }
     // Inter-site egress: drained on this (media-timer) thread so AudioEgress
     // stays single-threaded.
@@ -310,7 +311,7 @@ auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns) -> TunnelWake
     // See EntityUdptunBridge::should_emit_silence for the full contract.
     return TunnelWake{
         .playout = tunnel_playout(MediaGptpClock::from_ns(static_cast<int64_t>(base_now_ns)), now),
-        .emit_silence = udptun_->should_emit_silence(now)};
+        .emit_silence = udptun_->should_emit_silence(raw_now)};
 }
 
 auto AvbEntityAudioIO::read_system_tai() const noexcept -> realtime::TaiClock::time_point

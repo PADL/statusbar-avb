@@ -7,6 +7,7 @@
 /// @brief Inter-site tunnel telemetry as a value handle whose copies alias
 /// one counter block.
 
+#include "statusbar/avb_entity/avb_entity_udptun_watch.hpp"
 #include "statusbar/itc/itc_published.hpp"
 #include "statusbar/itc/itc_telemetry_counter.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
@@ -83,10 +84,18 @@ class UdptunTelemetry
         int64_t const last = block_->last_real_ingest_tai.load();
         return last == 0 ? std::nullopt : std::optional{realtime::TaiClock::from_ns(last)};
     }
-    /// Real tunnel audio was taken in at @p seen.
-    void note_real_ingest(realtime::TaiClock::time_point const seen) noexcept
+    /// The instant real tunnel audio was last taken in, to measure elapsed time from; nothing until
+    /// some was. A count of zero stands for nothing: the clock is at zero only as the machine starts.
+    [[nodiscard]] auto last_real_ingest_instant() const noexcept -> std::optional<TunnelInstant>
     {
-        block_->last_real_ingest_tai.publish(realtime::TaiClock::to_ns(seen));
+        int64_t const last = block_->last_real_ingest_raw.load();
+        return last == 0 ? std::nullopt : std::optional{realtime::MonotonicRawClock::from_ns(last)};
+    }
+    /// Real tunnel audio was taken in at the instant @p seen, which is @p tai on the tunnel's TAI timeline.
+    void note_real_ingest(TunnelInstant const seen, realtime::TaiClock::time_point const tai) noexcept
+    {
+        block_->last_real_ingest_raw.publish(realtime::MonotonicRawClock::to_ns(seen));
+        block_->last_real_ingest_tai.publish(realtime::TaiClock::to_ns(tai));
     }
 
     /// Do two handles alias the same counters?
@@ -108,6 +117,7 @@ class UdptunTelemetry
         itc::Published<int64_t> utc_accuracy_ns{-1};
         itc::Published<uint64_t> utc_excursions{};
         itc::Published<int64_t> last_real_ingest_tai{};
+        itc::Published<int64_t> last_real_ingest_raw{};
     };
     std::shared_ptr<Block> block_;
 };

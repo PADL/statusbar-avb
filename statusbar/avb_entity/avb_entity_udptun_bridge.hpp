@@ -83,9 +83,9 @@ class EntityUdptunBridge : public StreamRxAudioSink
         // Fresh tunnel socket: re-anchor the ingest TAI + reset the egress playout
         // timeline. Fired by the transport inside the stage+tx locks (see
         // UdptunTransport::set_on_socket_installed).
-        transport_.set_on_socket_installed([this](int64_t const now_tai_ns) {
+        transport_.set_on_socket_installed([this](TunnelInstant const now) {
             ingest_.reanchor();
-            egress_.on_fresh_tunnel(now_tai_ns);
+            egress_.on_fresh_tunnel(now);
         });
     }
 
@@ -111,40 +111,48 @@ class EntityUdptunBridge : public StreamRxAudioSink
 
     // --- Media-thread per-wake calls -------------------------------------------
     //
-    // The tunnel is told two times, both on its TAI timeline:
-    //   - the system clock (read_tunnel_tai()), once in each wake that the tunnel has work in.
-    //     The punch service's watchdog, the silence gate and the audio taken in between wakes
-    //     run on it, so a step of gPTP time cannot make the watchdog take the tunnel down.
-    //   - each packet slot's playout time, which the entity takes from its gPTP to TAI mapping
-    //     once that has a pair, so it runs at the rate the far end stamped with.
+    // The tunnel is told three times:
+    //   - the wake's instant on CLOCK_MONOTONIC_RAW, once in each wake that the tunnel has work
+    //     in. All elapsed time is measured between such instants: the punch service's keepalive
+    //     and watchdog, the egress self-heal and the silence gate. A step of the system clock
+    //     or of gPTP time moves none of them.
+    //   - the system clock on the tunnel's TAI timeline (read_tunnel_tai()), in the same call.
+    //     It anchors the audio taken in between wakes while the TAI mapping has no pair.
+    //   - each packet slot's playout time on the TAI timeline, which the entity takes from its
+    //     gPTP to TAI mapping once that has a pair, so it runs at the rate the far end stamped with.
 
-    /// The tunnel has work in a wake, so the wake reads the system clock for it (tell_tunnel_time()).
+    /// The tunnel has work in a wake, so the wake tells it the time (tell_tunnel_time()).
     [[nodiscard]] auto wants_tunnel_time() const noexcept -> bool
     {
         return punch_service_active() || egress_active() || ingest_.enabled();
     }
     /// The media thread, in each wake that wants_tunnel_time(), before the other per-wake calls:
-    /// @p now is the system clock on the tunnel's TAI timeline. Audio that the reactor takes in
-    /// from here on is stamped as seen at @p now, and anchored there while the TAI mapping has no
-    /// pair, until the next wake tells another. Nothing in the tunnel reads a clock for it.
+    /// @p raw is the wake's instant and @p tai the system clock on the tunnel's TAI timeline.
+    /// Audio that the reactor takes in from here on is stamped as seen at @p raw, and anchored at
+    /// @p tai while the TAI mapping has no pair, until the next wake tells another. Nothing in
+    /// the tunnel reads a clock for it.
     ///
     /// When the media thread was held up for a streaming window or more, audio the reactor took in
-    /// meanwhile carries the time told before that, and looks old at @p now. If the source was
-    /// streaming then, the silence gate stays shut for one window from @p now: long enough for a
+    /// meanwhile carries the instant told before that, and looks old at @p raw. If the source was
+    /// streaming then, the silence gate stays shut for one window from @p raw: long enough for a
     /// source that still streams to be stamped anew.
-    void tell_tunnel_time(realtime::TaiClock::time_point now) noexcept;
-    /// The time last told (tell_tunnel_time()); nothing before the first. Safe from any thread at
-    /// any time, as last_gptp_wake() is.
+    void tell_tunnel_time(TunnelInstant raw, realtime::TaiClock::time_point tai) noexcept;
+    /// The TAI time last told (tell_tunnel_time()); nothing before the first. Safe from any thread
+    /// at any time, as last_gptp_wake() is.
     [[nodiscard]] auto last_tunnel_time() const noexcept -> std::optional<realtime::TaiClock::time_point>
     {
         return ingest_.last_tunnel_time();
     }
+    /// The instant last told (tell_tunnel_time()); nothing before the first. Safe from any thread
+    /// at any time.
+    [[nodiscard]] auto last_tunnel_instant() const noexcept -> std::optional<TunnelInstant>
+    {
+        return ingest_.last_tunnel_instant();
+    }
 
     [[nodiscard]] auto punch_service_active() const noexcept -> bool { return transport_.punch_service_active(); }
-    /// Install a socket the punch worker staged, and watch the tunnel, at the system time @p now.
-    void punch_service(realtime::TaiClock::time_point const now) { transport_.service(now); }
-    /// punch_service() with the time as a count of TAI nanoseconds.
-    void punch_service(int64_t const now_tai_ns) { transport_.service(now_tai_ns); }
+    /// Install a socket the punch worker staged, and watch the tunnel, at the wake's instant @p now.
+    void punch_service(TunnelInstant const now) { transport_.service(now); }
 
     [[nodiscard]] auto egress_active() const noexcept -> bool { return egress_.active(); }
     /// The packet slots of a wake need their TAI times: the egress plays by them, and so does the
@@ -176,11 +184,8 @@ class EntityUdptunBridge : public StreamRxAudioSink
     /// ahead) and racing its non-thread-safe state. Mirrors the keepalive
     /// `streaming` predicate (one shared definition: udptun_source_streaming)
     /// so real audio always wins and is forwarded cleanly to the peer.
-    /// @p now is the time this wake told (tell_tunnel_time()).
-    [[nodiscard]] auto should_emit_silence(realtime::TaiClock::time_point now) const -> bool;
-    /// Asking form, with a count of TAI nanoseconds: zero asks the system clock,
-    /// through core, and any other count is judged as given.
-    [[nodiscard]] auto should_emit_silence(int64_t now_tai_ns) const -> bool;
+    /// @p now is the instant this wake told (tell_tunnel_time()).
+    [[nodiscard]] auto should_emit_silence(TunnelInstant now) const -> bool;
 
     /// The tunnel source for one packet slot at the TAI time @p packet (none =
     /// no playout time this wake): the TAI-paced test sweep when [sweep] is
@@ -209,7 +214,7 @@ class EntityUdptunBridge : public StreamRxAudioSink
 
   private:
     /// @p now is within a streaming window after the wake that ended a hold-up (tell_tunnel_time()).
-    [[nodiscard]] auto just_held_up(realtime::TaiClock::time_point now) const noexcept -> bool;
+    [[nodiscard]] auto just_held_up(TunnelInstant now) const noexcept -> bool;
 
     AvbEntityAudioIOConfig const& config_;
     /// Tunnel telemetry counters; shared with the entity's print_state.
@@ -218,7 +223,7 @@ class EntityUdptunBridge : public StreamRxAudioSink
     UdptunIngestPath ingest_;
     UdptunEgressPath egress_;
     /// Media thread: the wake that ended the last hold-up during which the source may have streamed.
-    std::optional<realtime::TaiClock::time_point> held_up_until_{};
+    std::optional<TunnelInstant> held_up_until_{};
 };
 
 }  // namespace statusbar::avb_entity

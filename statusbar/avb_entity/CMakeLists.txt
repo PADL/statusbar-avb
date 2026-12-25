@@ -130,6 +130,7 @@ statusbar_add_module(
   avb_entity_media_rate_test.cpp
   avb_entity_udptun_egress_test.cpp
   avb_entity_udptun_ingest_test.cpp
+  avb_entity_udptun_watch_test.cpp
   avb_entity_stream_rx_sink_test.cpp
   avb_entity_aaf_reframe_test.cpp
   tx_pcap_recorder_test.cpp
@@ -140,6 +141,7 @@ statusbar_add_module(
   avb_entity_tones_equivalence_functional_test.cpp
   avb_entity_input_mix_functional_test.cpp
   avb_entity_udptun_egress_functional_test.cpp
+  avb_entity_udptun_transport_functional_test.cpp
   avb_entity_udptun_sweep_functional_test.cpp
   FUNCTIONAL_TEST_DATA
   testdata/entity_tone.bin

@@ -184,6 +184,15 @@ void UdptunIngestPath::replay_redundant(size_t const pcm_bytes)
     }
 }
 
+void UdptunIngestPath::stamp_real_ingest() noexcept
+{
+    auto const seen = tunnel_instant_.last();
+    auto const tai = tunnel_time_.last();
+    if (seen.has_value() && tai.has_value()) {
+        telemetry_.note_real_ingest(*seen, *tai);
+    }
+}
+
 void UdptunIngestPath::ingest_audio(std::span<uint8_t const> const audio, bool const real_source, bool const rt_caller)
 {  // NOLINT(statusbar-block-statements) one packet's ingest, anchor to send, in order; pre-dates the gate
     // `audio` is the raw network-order payload of the received stream packet
@@ -203,11 +212,11 @@ void UdptunIngestPath::ingest_audio(std::span<uint8_t const> const audio, bool c
     // silence-source gate stand down (the audio itself keeps the pinhole open and
     // is the single producer into the ingest). ONLY real listener audio stamps
     // this -- the silence filler must not, or the gate would read its own silence
-    // as "real audio" and suppress itself. The stamp is the time the media thread's
-    // latest wake told (tell_tunnel_time()), the same TAI base its checks read: no
+    // as "real audio" and suppress itself. The stamp is the instant the media thread's
+    // latest wake told (tell_tunnel_time()), the one its checks measure from: no
     // clock is read here. Before the first wake there is no time and no stamp.
-    if (auto const seen = tunnel_time_.last(); real_source && seen.has_value()) {
-        telemetry_.note_real_ingest(*seen);
+    if (real_source) {
+        stamp_real_ingest();
     }
 
     // Single-producer handoff into the (non-thread-safe) reframer. The media RT

@@ -353,7 +353,8 @@ class AvbEntityAudioIO
         bool emit_silence;
     };
     /// The tunnel's work once per wake: the punch service, the egress drain and its playout time.
-    [[nodiscard]] auto tunnel_wake(uint64_t base_now_ns) -> TunnelWake;
+    /// @p raw_now is the wake's instant, which the tunnel measures its elapsed time from.
+    [[nodiscard]] auto tunnel_wake(uint64_t base_now_ns, realtime::MonotonicRawClock::time_point raw_now) -> TunnelWake;
     /// Reads the system clock, through core, on the tunnel's TAI timeline.
     [[nodiscard]] auto read_system_tai() const noexcept -> realtime::TaiClock::time_point;
     /// The tunnel's playout time at the gPTP time @p wake: the TAI mapping's, or @p system_now, the system

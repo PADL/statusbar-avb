@@ -53,7 +53,7 @@ auto UdptunTransport::open_tx_socket() -> bool
     return true;
 }
 
-auto UdptunTransport::open_shared_socket() -> bool
+auto UdptunTransport::resolve_shared_peer() -> bool
 {
     auto addr = net::SocketAddress::from_string(config_.udptun_peer_host, std::to_string(config_.udptun_peer_port));
     if (!addr) {
@@ -64,6 +64,11 @@ auto UdptunTransport::open_shared_socket() -> bool
         return false;
     }
     peer_ = *addr;
+    return true;
+}
+
+auto UdptunTransport::make_shared_socket() -> bool
+{
     int const fd = ::socket(peer_.family(), SOCK_DGRAM, 0);
     if (fd < 0) {
         if (ctl_log_) {
@@ -77,36 +82,44 @@ auto UdptunTransport::open_shared_socket() -> bool
             ctl_log_->warning("udptun: set_reuse_addr failed (continuing): errno {}", s.error().value());
         }
     }
+    return true;
+}
+
+auto UdptunTransport::bind_shared_socket() -> bool
+{
     auto const bind_addr = (peer_.family() == AF_INET6) ? net::SocketAddress::ipv6_any(config_.udptun_listen_port)
                                                         : net::SocketAddress::ipv4_any(config_.udptun_listen_port);
-    if (::bind(fd, bind_addr.sockaddr(), bind_addr.length()) != 0) {
+    if (::bind(fd_.get(), bind_addr.sockaddr(), bind_addr.length()) != 0) {
         if (ctl_log_) {
             ctl_log_->error("udptun: shared bind :{} failed", config_.udptun_listen_port);
         }
         fd_ = net::FileDescriptor{};
         return false;
     }
-    if (auto const s = net::set_nonblocking(fd); !s) {
+    if (auto const s = net::set_nonblocking(fd_.get()); !s) {
         if (ctl_log_) {
             ctl_log_->error("udptun: set_nonblocking failed: errno {}", s.error().value());
         }
         fd_ = net::FileDescriptor{};
         return false;
     }
+    return true;
+}
+
+auto UdptunTransport::open_shared_socket() -> bool
+{
+    if (!resolve_shared_peer() || !make_shared_socket() || !bind_shared_socket()) {
+        return false;
+    }
     shared_socket_ = true;
+    // A DIRECT-SHARED node that is momentarily idle (no ingest audio) must still
+    // send the ~1 ms keepalive to hold its NAT pinhole open, or the peer's packets
+    // are dropped and the tunnel is one-directional until this node happens to
+    // transmit. The STUN punch arms the service's watch at the worker's socket
+    // hand-off, which never happens here: service() arms it at its first wake,
+    // with the wake's instant. (The STUN-only teardown/re-punch paths in the
+    // service are gated off by direct_shared_mode_.)
     direct_shared_mode_ = true;
-    // Arm service()'s keepalive: a DIRECT-SHARED node that is momentarily idle
-    // (no ingest audio) must still send the ~1 ms keepalive to hold its NAT
-    // pinhole open, or the peer's packets are dropped and the tunnel is
-    // one-directional until this node happens to transmit. The STUN punch only
-    // armed this via the worker's socket hand-off, which never happens here --
-    // so set the install timestamp ourselves. (The STUN-only teardown/re-punch
-    // paths in the service are gated off by direct_shared_mode_.)
-    int64_t const tai = realtime_tai_ns(config_.udptun_tai_offset_ns, 1);
-    install_tai_ns_ = tai;
-    last_rx_ns_ = tai;
-    rx_baseline_ = telemetry_.any_rx().load();
-    saw_data_ = true;  // shared socket is "up" at bind; no STUN first-data grace
     if (ctl_log_) {
         ctl_log_->status(
             "udptun: direct-peer shared socket :{} <-> {} (bidirectional hole-punch, no STUN)",
@@ -319,103 +332,95 @@ void UdptunTransport::teardown_for_repunch()
     }
     shared_socket_ = false;
     rendezvous_active_ = false;
-    install_tai_ns_ = 0;
+    watch_.clear();
     punch_retry_.publish(true);  // wake the worker for a fresh window punch
 }
 
-void UdptunTransport::service(int64_t now_tai_ns)
+void UdptunTransport::adopt_staged_socket() noexcept
 {
-    // 1) Install a staged hole-punched socket (worker -> media handoff). Only this
-    // (media) thread ever assigns fd_ during operation.
-    {
-        std::scoped_lock const lk(stage_mutex_);
-        if (staged_ready_) {
-            // Exclude the reactor-thread send while we swap the socket + peer.
-            // Lock order stage_mutex_ -> tx_lock_ is the only site taking
-            // both; the send takes only tx_lock_, staging only stage_mutex_.
-            std::scoped_lock const ig(tx_lock_);
-            fd_ = std::move(staged_fd_);
-            peer_ = staged_peer_;
-            staged_ready_ = false;
-            // (socket was already set non-blocking by the worker before staging)
-            shared_socket_ = true;
-            rendezvous_active_ = true;
-            install_tai_ns_ = now_tai_ns;
-            rx_baseline_ = telemetry_.any_rx().load();
-            last_rx_ns_ = now_tai_ns;
-            saw_data_ = false;
-            // Fresh tunnel: the bridge's hook re-anchors the ingest TAI and resets
-            // the egress playout timeline (so a re-punch never leaves it stuck
-            // emitting silence) + the egress-silence watchdog baselines.
-            // No std::print on the RT media thread: the non-RT punch worker already
-            // logs "paired ... peer=" just before handing the socket over.
-            if (on_socket_installed_) {
-                on_socket_installed_(now_tai_ns);
-            }
-        }
-    }
+    fd_ = std::move(staged_fd_);
+    peer_ = staged_peer_;
+    staged_ready_ = false;
+    // (socket was already set non-blocking by the worker before staging)
+    shared_socket_ = true;
+    rendezvous_active_ = true;
+}
 
-    if (install_tai_ns_ == 0 || fd_.get() < 0) {
-        return;  // no active tunnel socket
+void UdptunTransport::install_staged(TunnelInstant const now)
+{
+    // Worker -> media handoff. Only this (media) thread ever assigns fd_ during operation.
+    std::scoped_lock const lk(stage_mutex_);
+    if (!staged_ready_) {
+        return;
     }
-
-    // 1b) Keepalive: a silence_source node already streams continuously, but a node
-    // whose tunnel source is a (possibly-disconnected) AVB listener sends nothing
-    // when idle -- so its NAT pinhole never opens and the punch can't complete until
-    // audio happens to start. Emit a tiny raw datagram (NOT through the codec, so no
-    // cross-thread ingest race) straight to the peer while idle, so both pinholes
-    // open and stay warm; real audio takes over seamlessly when it arrives. The far
-    // end drops the bad decode but still counts it as tunnel liveness (any_rx).
-    if (!config_.udptun_silence_source) {
-        int64_t const last_audio = telemetry_.last_real_ingest_tai().load();
-        bool const streaming = udptun_source_streaming(last_audio, now_tai_ns);
-        // ~1 ms cadence (matches owlm's proven punch rate + the ~2000 pkt/s real
-        // audio that opened the pinhole on hardware). A slow keepalive (e.g. 50 ms)
-        // refreshes a mapping but does NOT reliably open one on these home NATs.
-        if (!streaming && (now_tai_ns - last_keepalive_ns_ > 1'000'000LL)) {
-            last_keepalive_ns_ = now_tai_ns;
-            std::array<uint8_t, 16> ka{};  // bare keepalive; opens/holds the NAT pinhole
-            send(ka);
-        }
+    // Exclude the reactor-thread send while we swap the socket + peer.
+    // Lock order stage_mutex_ -> tx_lock_ is the only site taking
+    // both; the send takes only tx_lock_, staging only stage_mutex_.
+    std::scoped_lock const ig(tx_lock_);
+    adopt_staged_socket();
+    watch_.install(now, telemetry_.any_rx().load(), /*heard=*/false);
+    // Fresh tunnel: the bridge's hook re-anchors the ingest TAI and resets
+    // the egress playout timeline (so a re-punch never leaves it stuck
+    // emitting silence) + the egress-silence watchdog baselines.
+    // No std::print on the RT media thread: the non-RT punch worker already
+    // logs "paired ... peer=" just before handing the socket over.
+    if (on_socket_installed_) {
+        on_socket_installed_(now);
     }
+}
 
-    // 2) Watchdog liveness via ANY received datagram (audio OR keepalive) -- the far
-    // end's packets prove the punch actually opened (STUN pairing alone does not).
-    // Counting keepalives keeps an idle-but-open pinhole warm, so when real audio
-    // starts it flows immediately instead of waiting on a fresh punch. No first
-    // packet within the grace window, or a live tunnel going silent, tears the
-    // socket down and asks the worker to re-punch.
-    uint64_t const rx = telemetry_.any_rx().load();
-    if (rx != rx_baseline_) {
-        rx_baseline_ = rx;
-        last_rx_ns_ = now_tai_ns;
-        saw_data_ = true;
+void UdptunTransport::send_keepalive_if_due(TunnelInstant const now) noexcept
+{
+    // A silence_source node already streams continuously, but a node whose tunnel
+    // source is a (possibly-disconnected) AVB listener sends nothing when idle -- so
+    // its NAT pinhole never opens and the punch can't complete until audio happens to
+    // start. Emit a tiny raw datagram (NOT through the codec, so no cross-thread
+    // ingest race) straight to the peer while idle, so both pinholes open and stay
+    // warm; real audio takes over seamlessly when it arrives. The far end drops the
+    // bad decode but still counts it as tunnel liveness (any_rx).
+    if (config_.udptun_silence_source) {
+        return;
     }
+    bool const streaming = udptun_source_streaming(telemetry_.last_real_ingest_instant(), now);
+    if (watch_.take_keepalive(streaming, now)) {
+        std::array<uint8_t, 16> const ka{};  // bare keepalive; opens/holds the NAT pinhole
+        send(ka);
+    }
+}
 
-    // 2b) Egress-anchor self-heal (see UdptunEgressPath::self_heal): a true return
+void UdptunTransport::repunch_if_gone(TunnelInstant const now)
+{
+    // Egress-anchor self-heal (see UdptunEgressPath::self_heal): a true return
     // means several anchor resets did not recover playout while decoded audio kept
     // arriving -- escalate to a re-punch (STUN tunnel only; a DIRECT-SHARED socket
     // has no punch worker to re-create it, so self_heal never escalates there).
-    if (egress_ != nullptr && egress_->self_heal(now_tai_ns, /*allow_escalate=*/!direct_shared_mode_)) {
+    bool const stale = (egress_ != nullptr) && egress_->self_heal(now, /*allow_escalate=*/!direct_shared_mode_);
+    // Only the STUN tunnel tears down + re-punches when the peer is gone; DIRECT-SHARED
+    // has no worker to re-punch, and its keepalive keeps the pinhole warm so it
+    // re-converges on its own when the peer comes back.
+    if (stale || (watch_.dead(now) && !direct_shared_mode_)) {
         teardown_for_repunch();
-        return;  // socket gone; nothing else to service this tick
     }
+}
 
-    // A residential-NAT hole-punch can take tens of seconds to actually open even
-    // when it will succeed, so give first data a generous window before giving up
-    // (tearing down too early kills a punch that was about to come through). Once a
-    // stream is live, a much shorter stall triggers a re-punch.
-    constexpr int64_t GRACE_NS = 45'000'000'000LL;  // first data must arrive within 45 s of install
-    constexpr int64_t STALL_NS = 8'000'000'000LL;   // a live stream silent this long -> re-punch
-    int64_t const since_install = now_tai_ns - install_tai_ns_;
-    int64_t const since_rx = now_tai_ns - last_rx_ns_;
-    bool const dead = (!saw_data_ && since_install > GRACE_NS) || (saw_data_ && since_rx > STALL_NS);
-    // Only the STUN tunnel tears down + re-punches on a stall; DIRECT-SHARED has no
-    // worker to re-punch, and its keepalive keeps the pinhole warm so it re-converges
-    // on its own when the peer comes back.
-    if (dead && !direct_shared_mode_) {
-        teardown_for_repunch();
+void UdptunTransport::service(TunnelInstant const now)
+{
+    install_staged(now);
+    // A direct shared socket is up from its bind and has no hand-off: its watch starts at the
+    // first wake, with the peer taken as heard, so there is no first datagram to wait for.
+    if (direct_shared_mode_ && !watch_.installed() && (fd_.get() >= 0)) {
+        watch_.install(now, telemetry_.any_rx().load(), /*heard=*/true);
     }
+    if (!watch_.installed() || (fd_.get() < 0)) {
+        return;  // no active tunnel socket
+    }
+    send_keepalive_if_due(now);
+    // Liveness is ANY received datagram (audio OR keepalive) -- the far end's packets
+    // prove the punch actually opened (STUN pairing alone does not). Counting
+    // keepalives keeps an idle-but-open pinhole warm, so when real audio starts it
+    // flows immediately instead of waiting on a fresh punch.
+    watch_.note_received(telemetry_.any_rx().load(), now);
+    repunch_if_gone(now);
 }
 
 }  // namespace statusbar::avb_entity
