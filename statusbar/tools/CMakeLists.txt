@@ -333,6 +333,13 @@ add_test(
     sh "${CMAKE_CURRENT_LIST_DIR}/../../packaging/test/entity_selector_test.sh"
     "${CMAKE_CURRENT_LIST_DIR}/../..")
 
+# statusbar-gps-ntp (packaging/bin) against a scratch chrony directory and a
+# stand-in chronyc.
+add_test(
+  NAME statusbar/avb/gps_ntp
+  COMMAND sh "${CMAKE_CURRENT_LIST_DIR}/../../packaging/test/gps_ntp_test.sh"
+          "${CMAKE_CURRENT_LIST_DIR}/../..")
+
 # --- L2 ADPDU send probe (Linux: AF_PACKET, diagnoses PACKET_QDISC_BYPASS) ---
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -66,6 +66,17 @@ CLOCK_REALTIME with no contention. (If HW-timestamped frequency is ever needed: 
 a 2nd ptp4l on UDP in `free_running` measure-only mode and feed its GPS-vs-PHC
 offset to a custom servo. More code; overkill for frequency-only.)
 
+### How chronyd polls the GPS server
+The per-sample jitter matters more for time-of-day than for frequency. With
+chronyd's usual poll of a local server, every 16 to 64 s, the system clock
+wandered 15 us rms against the PHC on one node, and two nodes following the
+same server disagreed by 26 to 176 us. Polled sixteen times a second with a
+median filter over 64 answers (`minpoll -4 maxpoll -4 filter 64`), the same
+clock wandered 0.4 us rms and the two nodes agreed within 8 us.
+`statusbar-gps-ntp set <server>` writes that line; see
+[TOOLS.md](TOOLS.md#the-sites-gps-ntp-server). The fast poll needs the
+`filter`: once a second without it is worse than the slow poll.
+
 ## Media-clock generation (the marriage)
 
 The Pi5 **produces audio samples at the measured GPS rate** but **stamps
@@ -126,7 +137,7 @@ follows it. Do not cache the delta and walk away.
      on the switch's oscillator at the last known ratio. The limit is loose on
      purpose: a rate is as good from a clock tens of milliseconds off, and the
      kernel's own figure climbs by half a millisecond every second between
-     chronyd's updates (32 ms over a 64 s poll). It tells a disciplined clock
+     chronyd's updates (32 ms over a 64 s poll, 2 ms with an update every 4 s). It tells a disciplined clock
      from one that never synchronized or has had no server for most of a day.
    - `udptun.max_tai_error_us` (default 3 000, three milliseconds) for
      vouching for a TAI timestamp. Outside it every tunnel packet carries the

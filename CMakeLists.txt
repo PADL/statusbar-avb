@@ -158,6 +158,16 @@ if(NOT STATUSBAR_AGGREGATE_BUILD)
       DESTINATION ${CMAKE_INSTALL_DATADIR}/statusbar-avb
       COMPONENT runtime)
 
+    # ---- GPS NTP server for chrony (runtime component) ----
+    # The tunnel gateway and statusbar-owlm-tool take absolute time from the
+    # system clock; statusbar-gps-ntp gives chrony the site's GPS NTP server
+    # with a fast, filtered poll. The server differs per site, so nothing is set
+    # at install.
+    install(
+      PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/packaging/bin/statusbar-gps-ntp
+      DESTINATION ${CMAKE_INSTALL_BINDIR}
+      COMPONENT runtime)
+
     # ---- state directory (runtime component) ----
     # Where the entities of this machine keep what must outlast a restart, each
     # in a directory of its own named by its entity ID

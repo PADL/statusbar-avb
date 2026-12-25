@@ -626,6 +626,7 @@ The Debian runtime package (`statusbar-avb`) ships, beside the binaries above:
 | `/lib/systemd/system/statusbar-avb-tone-generator.service` | Runs `statusbar-avb-tone-generator --config-load=/etc/statusbar-avb/tone-generator.toml`. Shipped **disabled**, enabled the same way. |
 | `/lib/systemd/system/statusbar-avb-node.service` | Runs the entity kind `/etc/statusbar-avb/node.conf` selects, through `statusbar-avb-entity run`. Shipped **disabled** with `ENTITY=none`; conflicts with the two units above, so a node never runs two entities. See "Choosing the entity a node runs" below. |
 | `/usr/local/bin/statusbar-avb-entity` | Lists the entity kinds and selects one: `list`, `show`, `set <kind>`, `set none`. Names the network interface in every configuration: `interface <name>`. |
+| `/usr/local/bin/statusbar-gps-ntp` | Points chrony at the site's GPS NTP server with a fast, filtered poll: `show`, `set <server>`, `remove`. See [The site's GPS NTP server](#the-sites-gps-ntp-server). |
 | `/etc/statusbar-avb/node.conf` | `ENTITY=<kind>`: the kind `statusbar-avb-node.service` runs. A dpkg conffile. |
 | `/usr/local/share/statusbar-avb/entities.list` | The selectable kinds: name, program, configuration file in `/etc/statusbar-avb/`, description. |
 | `/etc/statusbar-avb/entity.toml`, `/etc/statusbar-avb/audio-aaf.toml`, `/etc/statusbar-avb/audio-tones-aaf.toml`, `/etc/statusbar-avb/tone-generator.toml`, `/etc/statusbar-avb/am824-aaf-bridge.toml`, `/etc/statusbar-avb/am824-to-aaf-48k.toml` | The entities' configuration; dpkg conffiles, so site edits survive upgrades. Every key is the tool's flag of the same name. The shipped files hold generic defaults only (`interface = "eth0"`, the packaged model, the test tone); peers, keys and CPU pinning are left commented out. |
@@ -694,3 +695,55 @@ It sets the top-level `interface` of every kind's configuration file and
 installed that file, then restarts those of `gptp.service` and the entity
 units that are running. A second interface (`interface_1`) is left as it is.
 On a running system the interface has to exist.
+
+## The site's GPS NTP server
+
+The tunnel gateway and `statusbar-owlm-tool --wire-clock=gps-tai` take
+absolute time from the system clock, which chrony holds to the site's GPS NTP
+server. Two sites agree as well as their system clocks do, so how chrony
+polls that server matters. One command sets it:
+
+```sh
+statusbar-gps-ntp show                    # the server lines in chrony's files, and chrony's own list
+sudo statusbar-gps-ntp set gps.example    # poll it sixteen times a second
+sudo statusbar-gps-ntp remove             # take that line out again
+```
+
+`set` writes one line to `/etc/chrony/sources.d/statusbar-gps.sources` and has
+the running chrony reload its sources; chrony is not restarted:
+
+```
+server gps.example iburst prefer minpoll -4 maxpoll -4 filter 64
+```
+
+chrony then asks the server sixteen times a second, takes the median of 64
+answers and corrects the clock every four seconds. A node stamps NTP packets
+in software, so one answer carries tens of microseconds of jitter, and the
+median of 64 carries very little. The `filter` is what makes the fast poll
+work: polled once a second without it, chrony steers on that jitter and the
+clock is worse than with the slow poll. Measured on one node against its own
+hardware clock, twenty minutes each:
+
+| chrony's poll of the GPS server | Wander of the system clock (rms) | Its rate over 10 s (rms) |
+|---|---|---|
+| every 16 to 64 s | 15.5 us | 280 ppb |
+| once a second, no `filter` | 22.0 us | 3600 ppb |
+| once a second, `filter 64` | 1.7 us | 162 ppb |
+| sixteen a second, `filter 64` | 0.4 us | 20 ppb |
+
+Two nodes on one LAN that follow the same GPS server disagreed by 26 to
+176 us over ten minutes with the slow poll, and by less than 8 us with the
+line above.
+
+chrony polls faster than once a second only a server that answers within
+10 ms, so the server has to be on the local network. A server polled that fast
+is selected about 75 s after it is added.
+
+Where another of chrony's files already names the server, `set` says which
+file and line and changes nothing: a server named twice is refused by
+chrony. `set --take-over <server>` comments those lines out, keeps the file
+as it was beside it (`<file>.before-statusbar-gps-ntp`), and goes on. A
+server the running chrony already follows is replaced with the other sources
+held offline, so the clock coasts until the server is selected again and is
+not pulled to a server on the internet meanwhile. The package sets nothing at
+install, since the server differs per site.

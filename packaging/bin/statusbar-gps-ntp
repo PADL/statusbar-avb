@@ -1,0 +1,208 @@
+#!/bin/sh
+# statusbar-gps-ntp: point chrony at this site's GPS NTP server.
+#
+# The tunnel gateway and statusbar-owlm-tool take absolute time from the
+# system clock, which chrony holds to the site's GPS NTP server. How steady
+# that clock is sets how well two sites agree.
+#
+#   statusbar-gps-ntp show             the server lines in chrony's files, and the running chrony's view
+#   statusbar-gps-ntp set <server>     poll <server> sixteen times a second, and reload chrony's sources
+#   statusbar-gps-ntp remove           take the line this program wrote out again
+#
+# `set` writes one line to sources.d/statusbar-gps.sources in chrony's
+# directory:
+#
+#   server <server> iburst prefer minpoll -4 maxpoll -4 filter 64
+#
+# chrony then asks the server sixteen times a second, takes the median of 64
+# answers and corrects the clock every four seconds. One answer carries tens
+# of microseconds of jitter, since the node stamps it in software; the median
+# of many does not. A fast poll without `filter` steers on that jitter and
+# makes the clock worse. chrony polls faster than once a second only a server
+# that answers within 10 ms, so the server has to be on the local network.
+#
+# Where another of chrony's files already names <server>, `set` says which
+# and changes nothing. `set --take-over <server>` puts "# statusbar-gps-ntp: "
+# before each such line, after keeping a copy of the file beside it
+# (<file>.before-statusbar-gps-ntp), and then goes on.
+#
+# chrony is not restarted. A server the running chrony already follows is
+# replaced with the other sources held offline, so the clock coasts for the
+# minute or so until the server is selected again, and is not pulled to a
+# server on the internet meanwhile. Where chrony is not running (a chroot
+# building an image) only the file is written.
+#
+# Environment, for tests: STATUSBAR_CHRONY_DIR (/etc/chrony), CHRONYC
+# (chronyc), STATUSBAR_GPS_NTP_WAIT (150: the most seconds to wait for chrony
+# to select the server).
+set -eu
+
+CHRONY_DIR="${STATUSBAR_CHRONY_DIR:-/etc/chrony}"
+CHRONYC="${CHRONYC:-chronyc}"
+WAIT_S="${STATUSBAR_GPS_NTP_WAIT:-150}"
+SOURCES_DIR="$CHRONY_DIR/sources.d"
+OURS="$SOURCES_DIR/statusbar-gps.sources"
+OPTIONS="iburst prefer minpoll -4 maxpoll -4 filter 64"
+MARK="# statusbar-gps-ntp: "
+KEPT=before-statusbar-gps-ntp
+
+die() {
+    echo "statusbar-gps-ntp: $*" >&2
+    exit 1
+}
+
+usage() {
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# chrony's files that can name a source, ours left out.
+chrony_files() {
+    for f in "$CHRONY_DIR/chrony.conf" "$CHRONY_DIR"/conf.d/*.conf "$SOURCES_DIR"/*.sources; do
+        [ -f "$f" ] || continue
+        [ "$f" = "$OURS" ] || echo "$f"
+    done
+}
+
+# A host name or an address: nothing a shell or chrony would read as more.
+well_formed_server() {
+    case "$1" in
+        '' | -* | *[!A-Za-z0-9.:_-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# The lines of file $2 that name $1 as a source, with their line numbers.
+lines_naming() {
+    awk -v server="$1" '($1 == "server" || $1 == "peer" || $1 == "pool") && $2 == server { print FNR ": " $0 }' "$2"
+}
+
+# The files that name $1 as a source.
+files_naming() {
+    chrony_files | while read -r f; do
+        [ -z "$(lines_naming "$1" "$f")" ] || echo "$f"
+    done
+}
+
+# Each line of file $2 that names $1 gets the mark; the file as it was is
+# kept beside it, once.
+comment_out() {
+    [ -e "$2.$KEPT" ] || cp -p "$2" "$2.$KEPT"
+    awk -v server="$1" -v mark="$MARK" '
+        ($1 == "server" || $1 == "peer" || $1 == "pool") && $2 == server { print mark $0; next }
+        { print }' "$2" > "$2.new"
+    cat "$2.new" > "$2"
+    rm -f "$2.new"
+    echo "$2: the line naming $1 is commented out; the file as it was is $2.$KEPT"
+}
+
+running() {
+    "$CHRONYC" -n tracking > /dev/null 2>&1
+}
+
+# How the running chrony marks $1 in its list of sources: "^*" once selected;
+# nothing when it has no such source.
+state_of() {
+    "$CHRONYC" -n sources 2> /dev/null | awk -v server="$1" '$2 == server { print $1; exit }'
+}
+
+wait_for_selection() {
+    waited=0
+    while [ "$waited" -lt "$WAIT_S" ]; do
+        case "$(state_of "$1")" in *'*'*) return 0 ;; esac
+        sleep 1
+        waited=$((waited + 1))
+    done
+    case "$(state_of "$1")" in *'*'*) return 0 ;; esac
+    return 1
+}
+
+# The running chrony takes the files' sources. A server it already follows
+# goes with the other sources held offline, and they come back online
+# whatever happens after.
+apply_to_running() {
+    replaced=$(state_of "$1")
+    if [ -n "$replaced" ]; then
+        "$CHRONYC" offline > /dev/null
+        trap '"$CHRONYC" online > /dev/null' EXIT
+        "$CHRONYC" delete "$1" > /dev/null 2>&1 || true
+    fi
+    "$CHRONYC" reload sources > /dev/null
+    [ -z "${2:-}" ] || {
+        echo "waiting for chrony to select $1 (a server polled faster than once a second takes about 75 s)"
+        wait_for_selection "$1" || echo "chrony has not selected $1 after $WAIT_S s: see 'statusbar-gps-ntp show'" >&2
+    }
+    if [ -n "$replaced" ]; then
+        "$CHRONYC" online > /dev/null
+        trap - EXIT
+    fi
+}
+
+cmd_show() {
+    for f in $(chrony_files) "$OURS"; do
+        [ -f "$f" ] || continue
+        awk -v file="$f" '$1 == "server" || $1 == "peer" || $1 == "pool" { print file ": " $0 }' "$f"
+    done
+    if running; then
+        "$CHRONYC" -n sources
+    else
+        echo "chrony is not running here"
+    fi
+}
+
+cmd_set() {
+    take_over=no
+    [ "${1:-}" != --take-over ] || {
+        take_over=yes
+        shift
+    }
+    [ $# -eq 1 ] || die "set takes one server"
+    well_formed_server "$1" || die "'$1' is not a host name or an address"
+    [ -d "$CHRONY_DIR" ] || die "no $CHRONY_DIR here: is chrony installed?"
+    grep -q "^sourcedir[[:space:]]\{1,\}$SOURCES_DIR[[:space:]]*\$" "$CHRONY_DIR/chrony.conf" 2> /dev/null ||
+        die "$CHRONY_DIR/chrony.conf has no line 'sourcedir $SOURCES_DIR'"
+    named=$(files_naming "$1")
+    if [ -n "$named" ] && [ "$take_over" = no ]; then
+        for f in $named; do
+            lines_naming "$1" "$f" | sed "s|^|$f:|" >&2
+        done
+        die "$1 is already named there; nothing changed ('set --take-over $1' comments those lines out)"
+    fi
+    for f in $named; do
+        comment_out "$1" "$f"
+    done
+    mkdir -p "$SOURCES_DIR"
+    echo "server $1 $OPTIONS" > "$OURS"
+    echo "$OURS: server $1 $OPTIONS"
+    if running; then
+        apply_to_running "$1" wait
+        "$CHRONYC" -n sources | awk -v server="$1" 'NR <= 2 || $2 == server'
+    else
+        echo "chrony is not running here: it reads the file when it starts"
+    fi
+}
+
+cmd_remove() {
+    [ $# -eq 0 ] || die "remove takes nothing"
+    [ -f "$OURS" ] || die "there is no $OURS"
+    server=$(awk '$1 == "server" { print $2; exit }' "$OURS")
+    rm -f "$OURS"
+    echo "$OURS is removed"
+    if running; then
+        "$CHRONYC" reload sources > /dev/null
+        echo "chrony no longer follows $server"
+    fi
+}
+
+[ $# -ge 1 ] || {
+    usage
+    exit 2
+}
+command="$1"
+shift
+case "$command" in
+    show) cmd_show ;;
+    set) cmd_set "$@" ;;
+    remove) cmd_remove "$@" ;;
+    -h | --help | help) usage ;;
+    *) die "unknown command '$command' (show, set, remove)" ;;
+esac
