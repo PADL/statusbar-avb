@@ -1537,9 +1537,11 @@ class Session
     auto judge_clocks(realtime::MonotonicRawClock::time_point const now) noexcept -> bool
     {
         TimeReferenceQuality const quality = reference_->quality();
-        bool const usable = clock_gate_.judge(quality.link, quality.utc, now);
+        bool const inside = clock_gate_.judge(quality.link, quality.utc, now);
         publish_clock_report(now, quality);
-        return usable;
+        // A reference whose mapping is not settled gives a time that may be
+        // anywhere, whatever limits are set.
+        return inside && quality.mapping_settled;
     }
 
     /// The gate's report and the mapping's figures, for the reporter thread.
@@ -1549,9 +1551,18 @@ class Session
             return;
         }
         next_clock_report_ = instant_after(now, LOSS_SNAPSHOT_INTERVAL);
+        clock_report_.publish(clock_report_with(quality));
+    }
+
+    /// The gate's report with the figures of the reference's mapping.
+    [[nodiscard]] auto clock_report_with(TimeReferenceQuality const& quality) const noexcept -> ClockReport
+    {
         ClockReport report = clock_gate_.report();
         report.tai_self_corrections = quality.mapping_self_corrections;
-        clock_report_.publish(report);
+        report.mapping_steps = quality.mapping_steps;
+        report.mapping_far_pairs = quality.mapping_far_pairs;
+        report.mapping_settled = quality.mapping_settled;
+        return report;
     }
 
     /// The wire time at @p raw, which is also kept for the reports. May

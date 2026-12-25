@@ -119,43 +119,144 @@ TEST(time_reference_menu, the_system_clock_is_offered_as_realtime)
     EXPECT_EQ(menu.names(), std::string{"realtime"});
 }
 
-// The system clock reference has no master link, is ready at once, and its wire time is the
-// system clock's at the instant asked for.
-TEST(system_clock_reference, the_wire_time_is_the_system_clock_carried_to_the_instant_asked_for)
+// One pass of the loop that owns the reference, at RAW instant @p ns: the made-up clock reads
+// that instant, and the reference is served there.
+void pass_at(SystemUnderTest& sut, int64_t const ns)
+{
+    sut.clock->raw = raw_at(ns);
+    sut.reference->service(raw_at(ns));
+}
+
+// Passes every 50 ms from @p from_ns up to and not including @p to_ns.
+void passes(SystemUnderTest& sut, int64_t const from_ns, int64_t const to_ns)
+{
+    for (int64_t ns = from_ns; ns < to_ns; ns += 50 * MILLISECOND) {
+        pass_at(sut, ns);
+    }
+}
+
+// The system clock reference has no master link. It takes a pair at its first pass and then one
+// every quarter second, and is ready with the third.
+TEST(system_clock_reference, it_is_ready_after_three_pairs_a_quarter_second_apart)
 {
     SystemUnderTest sut{};
-    sut.clock->raw = raw_at(100 * SECOND);
-    sut.reference->service(raw_at(100 * SECOND));
-
     EXPECT_EQ(sut.reference->name(), std::string_view{"realtime"});
-    EXPECT_TRUE(sut.reference->ready());
     EXPECT_TRUE(sut.reference->wait_on().empty());
+    EXPECT_FALSE(sut.reference->ready());
+    EXPECT_FALSE(sut.reference->quality().mapping_settled);
 
-    int const pairs_before = sut.clock->pairs_read;
-    auto const at_pair = sut.reference->wire(raw_at(100 * SECOND));
-    EXPECT_EQ(sut.clock->pairs_read, pairs_before + 1);
-    EXPECT_EQ(udptun::WireTimeline::to_ns(at_pair.time), UTC_AHEAD + (100 * SECOND));
+    pass_at(sut, 100 * SECOND);
+    EXPECT_FALSE(sut.reference->ready());
+    int const read_at_first = sut.clock->pairs_read;
+    pass_at(sut, (100 * SECOND) + (249 * MILLISECOND));
+    EXPECT_EQ(sut.clock->pairs_read, read_at_first);
+    pass_at(sut, (100 * SECOND) + (250 * MILLISECOND));
+    EXPECT_EQ(sut.clock->pairs_read, read_at_first + 1);
+    EXPECT_FALSE(sut.reference->ready());
+    EXPECT_TRUE(sut.reference->quality().mapping_settled);
+    pass_at(sut, (100 * SECOND) + (499 * MILLISECOND));
+    EXPECT_FALSE(sut.reference->ready());
+    pass_at(sut, (100 * SECOND) + (500 * MILLISECOND));
+    EXPECT_TRUE(sut.reference->ready());
+}
 
-    // An instant a little before the pair is that much before on the wire.
-    auto const earlier = sut.reference->wire(raw_at((100 * SECOND) - 250'000));
-    EXPECT_EQ(udptun::WireTimeline::to_ns(earlier.time), UTC_AHEAD + (100 * SECOND) - 250'000);
-    EXPECT_TRUE(earlier.accuracy >= at_pair.accuracy);
+// The wire time is the system clock's at the instant asked for, carried there from what the
+// pairs taught: asking for it reads no clock.
+TEST(system_clock_reference, the_wire_time_is_the_system_clocks_and_asking_reads_no_clock)
+{
+    SystemUnderTest sut{};
+    passes(sut, 100 * SECOND, 110 * SECOND);
+    int const read_before = sut.clock->pairs_read;
+
+    auto const now = sut.reference->wire(raw_at(110 * SECOND));
+    EXPECT_EQ(udptun::WireTimeline::to_ns(now.time), UTC_AHEAD + (110 * SECOND));
+    EXPECT_FALSE(now.accuracy == realtime::UNBOUNDED_ACCURACY);
+    EXPECT_EQ(now.epoch, uint64_t{0});
+    auto const earlier = sut.reference->wire(raw_at((110 * SECOND) - 250'000));
+    EXPECT_EQ(udptun::WireTimeline::to_ns(earlier.time), UTC_AHEAD + (110 * SECOND) - 250'000);
+    EXPECT_EQ(sut.clock->pairs_read, read_before);
 }
 
 TEST(system_clock_reference, its_quality_is_the_system_clocks_and_it_has_no_link)
 {
     SystemUnderTest sut{{.holdover_drift_ppb = 2'000, .fixed_error = Nanoseconds{300}}};
-    sut.clock->raw = raw_at(100 * SECOND);
     sut.clock->report = {.synchronized = true, .max_error = Nanoseconds{5'000}};
-    sut.reference->service(raw_at(100 * SECOND));
+    passes(sut, 100 * SECOND, 101 * SECOND);
 
     auto const quality = sut.reference->quality();
     EXPECT_FALSE(quality.has_link);
     EXPECT_TRUE(quality.tracks_utc);
     EXPECT_FALSE(quality.line_overruns.has_value());
     EXPECT_EQ(quality.mapping_self_corrections, uint64_t{0});
+    EXPECT_EQ(quality.mapping_steps, uint64_t{0});
+    EXPECT_EQ(quality.mapping_far_pairs, uint64_t{0});
+    EXPECT_TRUE(quality.mapping_settled);
     EXPECT_EQ(quality.utc.bound_at_sync.count(), int64_t{5'300});
     EXPECT_EQ(quality.utc.drift_bound_ppb, uint32_t{2'000});
+    EXPECT_EQ(quality.utc.epoch, uint64_t{0});
+}
+
+// A system clock set 5 ms ahead: two pairs change nothing, and the third makes the step. The
+// wire time is then on a new timeline, which the quality names too, and 5 ms ahead.
+TEST(system_clock_reference, a_step_of_the_system_clock_is_a_new_timeline)
+{
+    SystemUnderTest sut{};
+    passes(sut, 100 * SECOND, 110 * SECOND);
+    sut.clock->utc_ahead_of_raw = Nanoseconds{UTC_AHEAD + (5 * MILLISECOND)};
+
+    passes(sut, 110 * SECOND, (110 * SECOND) + (500 * MILLISECOND));
+    auto const coasting = sut.reference->wire(raw_at((110 * SECOND) + (400 * MILLISECOND)));
+    EXPECT_EQ(coasting.epoch, uint64_t{0});
+    EXPECT_EQ(udptun::WireTimeline::to_ns(coasting.time), UTC_AHEAD + (110 * SECOND) + (400 * MILLISECOND));
+    EXPECT_EQ(sut.reference->quality().mapping_far_pairs, uint64_t{2});
+    EXPECT_TRUE(sut.reference->quality().mapping_settled);
+
+    passes(sut, (110 * SECOND) + (500 * MILLISECOND), 111 * SECOND);
+    auto const stepped = sut.reference->wire(raw_at(111 * SECOND));
+    EXPECT_EQ(stepped.epoch, uint64_t{1});
+    EXPECT_EQ(udptun::WireTimeline::to_ns(stepped.time), UTC_AHEAD + (5 * MILLISECOND) + (111 * SECOND));
+    auto const quality = sut.reference->quality();
+    EXPECT_EQ(quality.mapping_steps, uint64_t{1});
+    EXPECT_EQ(quality.utc.epoch, uint64_t{1});
+    EXPECT_TRUE(quality.mapping_settled);
+}
+
+// A system clock on the move, 20 ms further off at each pair: from the third pair the reference
+// says its mapping is not settled, and its wire time claims nothing.
+TEST(system_clock_reference, a_system_clock_on_the_move_is_not_settled)
+{
+    SystemUnderTest sut{};
+    passes(sut, 100 * SECOND, 110 * SECOND);
+    for (int pair = 1; pair <= 6; ++pair) {
+        sut.clock->utc_ahead_of_raw = Nanoseconds{UTC_AHEAD + ((20 * MILLISECOND) * pair)};
+        pass_at(sut, (110 * SECOND) + ((250 * MILLISECOND) * (pair - 1)));
+        EXPECT_EQ(sut.reference->quality().mapping_settled, pair < 3);
+    }
+    EXPECT_TRUE(sut.reference->wire(raw_at(112 * SECOND)).accuracy == realtime::UNBOUNDED_ACCURACY);
+    EXPECT_EQ(sut.reference->quality().mapping_steps, uint64_t{0});
+}
+
+// With an offset the wire time is the system clock's moved by it, as TAI is, and the name says so.
+TEST(system_clock_reference, with_an_offset_the_wire_time_is_moved_and_the_name_says_so)
+{
+    SystemUnderTest sut{{.wire_offset = Nanoseconds{37 * SECOND}}};
+    EXPECT_EQ(sut.reference->name(), std::string_view{"gps-tai over realtime"});
+    passes(sut, 100 * SECOND, 110 * SECOND);
+    auto const now = sut.reference->wire(raw_at(110 * SECOND));
+    EXPECT_EQ(udptun::WireTimeline::to_ns(now.time), UTC_AHEAD + (37 * SECOND) + (110 * SECOND));
+}
+
+// How far the last pair was from the mapping is part of what the reference says of the clock.
+TEST(system_clock_reference, a_pair_off_the_mapping_widens_what_it_says_of_the_clock)
+{
+    SystemUnderTest sut{};
+    sut.clock->report = {.synchronized = true, .max_error = Nanoseconds{5'000}};
+    passes(sut, 100 * SECOND, 110 * SECOND);
+    EXPECT_EQ(sut.reference->quality().utc.bound_at_sync.count(), int64_t{5'000});
+    sut.clock->utc_ahead_of_raw = Nanoseconds{UTC_AHEAD + 200'000};
+    pass_at(sut, 110 * SECOND);
+    EXPECT_TRUE(sut.reference->quality().utc.bound_at_sync.count() >= int64_t{5'000 + 190'000});
+    EXPECT_EQ(sut.reference->quality().mapping_far_pairs, uint64_t{0});
 }
 
 // The keeper updates its figure once a second, so that is how often it is asked: at the first

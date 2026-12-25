@@ -66,6 +66,29 @@ void print_utc(std::ostream& out, ClockReport const& report)
     }
 }
 
+/// Whether the session measures and sends: its clocks are inside their
+/// limits and the reference's mapping holds.
+[[nodiscard]] auto measured_by(ClockReport const& report) -> bool
+{
+    return report.usable && report.mapping_settled;
+}
+
+/// The figures of the reference's mapping that are worth a word: its
+/// self-corrections, steps and far pairs where there were any, and that it
+/// is not settled where it is not.
+void print_mapping(std::ostream& out, ClockReport const& report)
+{
+    if (report.tai_self_corrections > 0) {
+        std::format_to(Out{out}, "  tai filter self-corrections {}", report.tai_self_corrections);
+    }
+    if ((report.mapping_steps > 0) || (report.mapping_far_pairs > 0)) {
+        std::format_to(Out{out}, "  clock steps {} far pairs {}", report.mapping_steps, report.mapping_far_pairs);
+    }
+    if (!report.mapping_settled) {
+        std::format_to(Out{out}, "  clock on the move");
+    }
+}
+
 }  // namespace
 
 void print_clock_report(std::ostream& out, ClockReport const& report)
@@ -81,10 +104,8 @@ void print_clock_report(std::ostream& out, ClockReport const& report)
     if (report.tracks_utc) {
         print_utc(out, report);
     }
-    if (report.tai_self_corrections > 0) {
-        std::format_to(Out{out}, "  tai filter self-corrections {}", report.tai_self_corrections);
-    }
-    std::format_to(Out{out}, "{}\n", report.usable ? "" : "  NOT USABLE: nothing measured or sent");
+    print_mapping(out, report);
+    std::format_to(Out{out}, "{}\n", measured_by(report) ? "" : "  NOT USABLE: nothing measured or sent");
 }
 
 }  // namespace statusbar::udptun

@@ -57,6 +57,15 @@ struct ClockReport
     /// link moved in a way the filter had not allowed for. The session
     /// fills it in; 0 when the wire timeline is not GPS-TAI.
     uint64_t tai_self_corrections{0};
+    /// Steps of the system clock that the reference's mapping followed,
+    /// each one a new timeline. The session fills it in.
+    uint64_t mapping_steps{0};
+    /// Pairs far from where that mapping expected them that changed
+    /// nothing. The session fills it in.
+    uint64_t mapping_far_pairs{0};
+    /// Whether that mapping holds: false while the system clock is on the
+    /// move, when nothing is measured or sent. The session fills it in.
+    bool mapping_settled{true};
     bool has_link{false};
     bool tracks_utc{false};
     bool usable{false};

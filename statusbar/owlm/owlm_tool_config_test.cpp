@@ -264,6 +264,29 @@ TEST(owlm_tool_config, the_gps_tai_mapping_is_slow_unless_the_options_tune_it)
     EXPECT_TRUE(tuned.jerk_psd == 1e-2);
 }
 
+// The system clock reference takes a step only after three far pairs, follows the system clock as
+// slowly as the mapping to TAI does unless the options tune it, and makes TAI itself where
+// --wire-clock=gps-tai asks for it.
+TEST(owlm_tool_config, the_system_clock_reference_maps_slowly_and_makes_tai_itself)
+{
+    Config cli{};
+    cli.tai_minus_utc_ns = 38'000'000'000;
+    auto const utc = owlm::tool::build_reference_settings(cli).system_clock;
+    EXPECT_EQ(utc.wire_offset.count(), int64_t{0});
+    EXPECT_TRUE(utc.mapping_filter.meas_noise_ns == udptun::MAPPING_MEAS_NOISE_NS);
+    EXPECT_TRUE(utc.mapping_filter.jerk_psd == udptun::MAPPING_JERK_PSD);
+    EXPECT_EQ(utc.mapping_filter.step_run, 3U);
+
+    cli.wire_clock_gps_tai = true;
+    cli.gps_tai_meas_noise_ns = 200.0;
+    cli.gps_tai_jerk_psd = 1e-2;
+    auto const tai = owlm::tool::build_reference_settings(cli).system_clock;
+    EXPECT_EQ(tai.wire_offset.count(), int64_t{38'000'000'000});
+    EXPECT_TRUE(tai.mapping_filter.meas_noise_ns == 200.0);
+    EXPECT_TRUE(tai.mapping_filter.jerk_psd == 1e-2);
+    EXPECT_EQ(tai.mapping_filter.step_run, 3U);
+}
+
 // The audio profile sets the packet, and where no timer period was given, four wakes for each
 // packet and the same five seconds before the first.
 TEST(owlm_tool_config, the_audio_profile_sets_the_packet_and_four_wakes_for_each)

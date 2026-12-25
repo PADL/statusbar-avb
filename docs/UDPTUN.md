@@ -29,7 +29,8 @@ inter-site tunnel (`udptun_aaf_v1_codec.hpp`, used by
 | `udptun_identity.{hpp,cpp}` | `read_mac_from_interface`, `TxIdentityPair`, `print_eui64_banner` |
 | `udptun_time_reference.{hpp,cpp}` | `TimeReference`, `TimeReferenceQuality`, `TimeReferenceMenu`: where a session's absolute time comes from |
 | `udptun_system_clock.{hpp,cpp}` | `SystemClock`, `KernelSystemClock`, `SystemClockWatch`: the system clock as a reference reads it |
-| `udptun_system_clock_reference.{hpp,cpp}` | the `realtime` reference: the system clock |
+| `udptun_system_clock_mapping.{hpp,cpp}` | `SystemClockMapping`: `CLOCK_MONOTONIC_RAW` to the system clock, learned from pairs; one far pair changes nothing, a run of them is a step and a new timeline |
+| `udptun_system_clock_reference.{hpp,cpp}` | the `realtime` reference: the system clock through that mapping |
 | `udptun_gptp_slave_reference.{hpp,cpp}` | the `gptp-slave` reference: this program's own gPTP slave (build option) |
 | `udptun_ptp4l_reference.{hpp,cpp}` | the `ptp4l` reference: a PHC that ptp4l keeps (build option) |
 | `udptun_gps_tai_reference.{hpp,cpp}` | `GpsTaiReference`: another reference's time mapped to TAI through the system clock |
@@ -255,10 +256,18 @@ references do:
 |---|---|---|
 | `gptp-slave` | this program's own gPTP slave, read through its bridge | `STATUSBAR_AVB_UDPTUN_GPTP_SLAVE_REFERENCE` (on by default on Linux) |
 | `ptp4l` | a PHC that ptp4l keeps, read through a regression bridge | `STATUSBAR_AVB_UDPTUN_PHC_REFERENCE` (on by default on Linux) |
-| `realtime` | the system clock | always |
+| `realtime` | the system clock, as `CLOCK_MONOTONIC_RAW` mapped to it | always |
 
-`GpsTaiReference` wraps any of them and maps its time to TAI through pairs
-of that time and the system clock.
+`GpsTaiReference` wraps one with a master link and maps its time to TAI
+through pairs of that time and the system clock. The `realtime` reference
+makes TAI itself, from `SystemClockReferenceSettings::wire_offset`.
+
+The `realtime` reference takes a pair of the two clocks every quarter second
+from `service()` and tells it to a `SystemClockMapping`. `wire()` is
+arithmetic on what the mapping holds and reads no clock. A step of the
+system clock raises the epoch of the wire time. While the system clock is
+on the move the reference's quality has `mapping_settled` false, and the
+session neither sends nor measures, whatever its limits are.
 
 A program offers what its build has to a `TimeReferenceMenu`
 (`offer_gptp_slave_reference()`, `offer_ptp4l_reference()`,
@@ -307,7 +316,9 @@ grandmaster, a step) what the filter learned is dropped, and the first sample
 of the new timeline is taken before anything is stamped through the mapping.
 `ClockReport::tai_self_corrections` counts the times the filter found its
 samples persistently outside its gate and widened itself to follow them; the
-report line shows the count once it is not zero.
+report line shows the count once it is not zero. `mapping_steps`,
+`mapping_far_pairs` and `mapping_settled` are the `realtime` reference's
+word on its own mapping, shown in the same line.
 
 For RTT measurement against a reflector, the sender's wire_ns appears
 on both ends of the interval (it stamps tx, then receives its own echo

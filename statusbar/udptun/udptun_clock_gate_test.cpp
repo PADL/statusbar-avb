@@ -184,6 +184,27 @@ TEST(udptun_clock_gate, the_report_line_says_when_the_tai_filter_had_to_correct_
     EXPECT_TRUE(line_of(report).find("tai filter self-corrections 2") != std::string::npos);
 }
 
+// The mapping's steps and far pairs are in the line where there were any, and a mapping that is
+// not settled says the clock is on the move and that nothing is measured, whatever the gate found.
+TEST(udptun_clock_gate, the_report_line_says_what_the_references_mapping_did)
+{
+    ClockGate gate{ClockGate::Config{.has_link = false, .tracks_utc = true}};
+    (void)gate.judge(link_synced_at(0s), utc_rated(1500us, 0s), raw(0s));
+    auto report = gate.report();
+    EXPECT_TRUE(report.usable);
+    EXPECT_TRUE(line_of(report).find("clock steps") == std::string::npos);
+    EXPECT_TRUE(line_of(report).find("on the move") == std::string::npos);
+    EXPECT_FALSE(line_of(report).ends_with("NOT USABLE: nothing measured or sent\n"));
+
+    report.mapping_far_pairs = 3;
+    EXPECT_TRUE(line_of(report).find("clock steps 0 far pairs 3") != std::string::npos);
+    report.mapping_steps = 1;
+    EXPECT_TRUE(line_of(report).find("clock steps 1 far pairs 3") != std::string::npos);
+    report.mapping_settled = false;
+    EXPECT_TRUE(line_of(report).find("clock on the move") != std::string::npos);
+    EXPECT_TRUE(line_of(report).ends_with("NOT USABLE: nothing measured or sent\n"));
+}
+
 TEST(udptun_clock_gate, a_session_that_judges_no_clock_prints_no_line)
 {
     EXPECT_TRUE(line_of(ClockGate{}.report()).empty());

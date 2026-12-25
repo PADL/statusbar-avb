@@ -25,18 +25,6 @@
 
 namespace statusbar::udptun {
 
-/// The tuning of the filter that learns the mapping. A time daemon corrects
-/// the system clock every few seconds to a minute, and each correction moves
-/// the clock by microseconds to tens of microseconds. The master's time is
-/// steadier than that over the same span. So one pair counts for little, a
-/// measurement noise of 20 us, and the rate of the offset is slow to
-/// change: the mapping then takes from the system clock where it sits over
-/// about five minutes and keeps the master's steadiness inside that. The
-/// filter's own defaults follow the system clock within about ten seconds,
-/// which carries each correction of the time daemon into the wire time.
-inline constexpr double MAPPING_MEAS_NOISE_NS{20'000.0};
-inline constexpr double MAPPING_JERK_PSD{1e-7};
-
 struct GpsTaiReferenceSettings
 {
     /// TAI minus UTC, applied by hand: 37 s since 2017-01-01.
@@ -53,7 +41,8 @@ struct GpsTaiReferenceSettings
     /// An error of the system clock that the daemon's own report does not
     /// show, added to its bound at every update.
     realtime::Nanoseconds utc_fixed_error{0};
-    /// The tuning of the filter that learns the mapping.
+    /// The tuning of the filter that learns the mapping: the slow one, so
+    /// the master keeps its steadiness (see MAPPING_MEAS_NOISE_NS).
     ptpclient::KalmanRatioTracker::Config mapping_filter{.meas_noise_ns = MAPPING_MEAS_NOISE_NS, .jerk_psd = MAPPING_JERK_PSD};
 };
 
@@ -109,7 +98,6 @@ class GpsTaiReference final : public TimeReference
     WireClock master_clock_;
     WireClock::Line line_{make_gps_tai_line(master_clock_, mapping_)};
     realtime::MonotonicRawClock::time_point last_pair_at_{};
-    realtime::Nanoseconds shift_{0};
     bool has_link_;
 };
 

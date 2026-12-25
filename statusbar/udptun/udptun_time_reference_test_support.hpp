@@ -18,9 +18,9 @@
 
 namespace statusbar::udptun {
 
-/// A system clock that reads what the test says. Each pair is exact: the
-/// reading belongs to `raw` with no bracket, so its accuracy is the
-/// quality's own there.
+/// A system clock that reads what the test says. A pair is exact unless the
+/// test gives it a read error: the reading belongs to `raw`, known to
+/// `read_error`, which is half the bracket a real read would have had.
 class MadeUpSystemClock final : public SystemClock
 {
   public:
@@ -30,18 +30,20 @@ class MadeUpSystemClock final : public SystemClock
     /// What the system clock reads then, less that instant's count.
     realtime::Nanoseconds utc_ahead_of_raw{0};
 
+    /// How well the next pair's reading is placed on RAW.
+    realtime::Nanoseconds read_error{0};
+
     /// What the keeper says.
     realtime::ClockErrorReport report{.synchronized = true, .max_error = realtime::Nanoseconds{1'000}};
 
     int pairs_read{0};
     int reports_read{0};
 
-    [[nodiscard]] auto read_pair(realtime::ClockQuality const& quality) noexcept
-        -> realtime::ClockSample<realtime::UtcClock> override
+    [[nodiscard]] auto read_pair() noexcept -> realtime::RawSample<realtime::UtcClock::time_point> override
     {
         ++pairs_read;
         auto const utc = realtime::UtcClock::from_ns(realtime::MonotonicRawClock::to_ns(raw) + utc_ahead_of_raw.count());
-        return realtime::clock_sample_between(raw, utc, raw, quality);
+        return {.when = {.time = raw, .accuracy = read_error, .epoch = 0}, .value = utc};
     }
 
     [[nodiscard]] auto read_report() noexcept -> realtime::ClockErrorReport override

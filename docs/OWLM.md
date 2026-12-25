@@ -105,11 +105,27 @@ sanity check), pass `--time-source=realtime`. Behaviour:
 
 - the gPTP slave session is skipped entirely (no PHC, no raw sockets,
   no `CAP_NET_RAW`);
-- packet PT (the `tx_gptp_ns` field) and `rx_gptp_ns` are read
-  directly from `CLOCK_REALTIME`;
+- packet PT (the `tx_gptp_ns` field) and `rx_gptp_ns` are the system
+  clock's time, made from `CLOCK_MONOTONIC_RAW` through a mapping. The
+  mapping is learned from pairs of the two clocks, four a second, each the
+  best of three readings. A stamp reads no clock, and the mapping follows
+  the system clock slowly, as the mapping to TAI does (see
+  [How well the clocks are known](#how-well-the-clocks-are-known));
+- one pair far from where the mapping expects it changes nothing. Three in
+  a row at one new offset, 1.25 ms or more away, are a step of the system
+  clock: the mapping moves there and the stamps are on a new timeline, so
+  the loss tracker starts over and the session's own packets from before
+  the step are left out, as at a grandmaster change. Three in a row that
+  keep moving are a clock on the move, as during a fast slew by the time
+  daemon: nothing is sent or measured until the pairs settle, and that
+  ends with a step;
+- a run starts when the mapping has its first three pairs, half a second
+  in;
 - there is no master clock link to judge, so nothing holds TX/RX back on
   its account; with `--max-utc-error-us` set, the system clock's own error
   figure is the limit and the session stops while it is outside;
+- with `--wire-clock=gps-tai` the same mapping makes TAI: the stamps are
+  the system clock's time plus `--tai-minus-utc-ns`, with no master in it;
 - the EUI-64 is built from the MAC of `--owlm-interface` (or
   `--gptp-interface` if the former is empty);
 - with `--wan_timer.period_ns` above zero, which the default of 1 ms is,
@@ -336,6 +352,13 @@ clock it had not allowed for); the clock line then also shows
 `tai filter self-corrections N`. One or two at the start of a run are
 harmless. A count that keeps climbing means the system clock or the link is
 moving in steps.
+
+With `--time-source=realtime` the mapping is from `CLOCK_MONOTONIC_RAW` to
+the system clock, and the same two options tune it. The clock line then
+shows `clock steps N far pairs M` once either is not zero: the steps of the
+system clock that were followed, each a new timeline, and the pairs that
+were far from the mapping and changed nothing. While the system clock is on
+the move it shows `clock on the move` and `NOT USABLE`.
 
 The realtime timer is on `CLOCK_MONOTONIC_RAW`, at each end by that end's
 own count. A packet's receive time is the wake that read it, so a one-way

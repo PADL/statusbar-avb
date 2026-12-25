@@ -5,9 +5,9 @@
 
 namespace statusbar::udptun {
 
-auto KernelSystemClock::read_pair(realtime::ClockQuality const& quality) noexcept -> realtime::ClockSample<realtime::UtcClock>
+auto KernelSystemClock::read_pair() noexcept -> realtime::RawSample<realtime::UtcClock::time_point>
 {
-    return realtime::read_clock_sample([]() noexcept { return realtime::read_utc(); }, quality);
+    return realtime::read_raw_sample([]() noexcept { return realtime::read_utc(); }, tries_);
 }
 
 auto KernelSystemClock::read_report() noexcept -> realtime::ClockErrorReport

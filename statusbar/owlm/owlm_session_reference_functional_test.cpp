@@ -210,7 +210,13 @@ struct Rig
 /// arrives is measured. Both start again when the link is back inside.
 /// @param interface An interface with a MAC address
 /// @param wan_timer_period_ns The realtime timer's period, or zero for the polling loop
-void stops_while_the_reference_is_outside_the_limit(std::string const& interface, int64_t const wan_timer_period_ns)
+/// A change to what a made-up reference says of itself.
+using Change = void (*)(udptun::MadeUpReference&);
+
+/// The session sends and measures, then @p unfit makes the reference unfit to measure by for 40
+/// passes, in which nothing is sent or measured, and @p fit_again brings both back.
+void stops_while_the_reference_is_unfit(
+    std::string const& interface, int64_t const wan_timer_period_ns, Change const unfit, Change const fit_again)
 {
     Rig rig{interface, {.wan_timer_period_ns = wan_timer_period_ns}};
     enum class Phase
@@ -228,8 +234,8 @@ void stops_while_the_reference_is_outside_the_limit(std::string const& interface
 
     rig.run([&]() {
         if ((phase == Phase::inside) && (rig.far.received >= 3) && (rig.measured() >= 2)) {
-            // This pass is judged after this call returns, so it is already outside.
-            rig.reference.answers.link = link_quality(LINK_LIMIT + 1, 0);
+            // This pass is judged after this call returns, so it is already unfit.
+            unfit(rig.reference);
             sent_going_outside = rig.session->sent_count();
             measured_going_outside = rig.measured();
             outside_until_pass = rig.passes + 40;
@@ -237,7 +243,7 @@ void stops_while_the_reference_is_outside_the_limit(std::string const& interface
         } else if ((phase == Phase::outside) && (rig.passes >= outside_until_pass)) {
             sent_while_outside = rig.session->sent_count() - sent_going_outside;
             measured_while_outside = rig.measured() - measured_going_outside;
-            rig.reference.answers.link = link_quality(1'000, 0);
+            fit_again(rig.reference);
             phase = Phase::back_inside;
         }
         return (phase == Phase::back_inside) && (rig.session->sent_count() >= (sent_going_outside + 3)) &&
@@ -249,6 +255,25 @@ void stops_while_the_reference_is_outside_the_limit(std::string const& interface
     EXPECT_EQ(measured_while_outside, uint64_t{0});
     EXPECT_TRUE(rig.session->sent_count() >= (sent_going_outside + 3));
     EXPECT_TRUE(rig.measured() >= (measured_going_outside + 2));
+}
+
+void stops_while_the_reference_is_outside_the_limit(std::string const& interface, int64_t const wan_timer_period_ns)
+{
+    stops_while_the_reference_is_unfit(
+        interface,
+        wan_timer_period_ns,
+        [](udptun::MadeUpReference& reference) { reference.answers.link = link_quality(LINK_LIMIT + 1, 0); },
+        [](udptun::MadeUpReference& reference) { reference.answers.link = link_quality(1'000, 0); });
+}
+
+/// The link stays inside its limit throughout: only the reference's word on its mapping changes.
+void stops_while_the_mapping_is_not_settled(std::string const& interface, int64_t const wan_timer_period_ns)
+{
+    stops_while_the_reference_is_unfit(
+        interface,
+        wan_timer_period_ns,
+        [](udptun::MadeUpReference& reference) { reference.answers.mapping_settled = false; },
+        [](udptun::MadeUpReference& reference) { reference.answers.mapping_settled = true; });
 }
 
 /// The reference moves to a new timeline @p step away. The session goes on sending, stamped on
@@ -317,6 +342,8 @@ TEST(owlm_session_reference, a_reference_inside_the_limit_is_sent_and_measured_b
     }
     Rig rig{*interface};
     rig.reference.answers.mapping_self_corrections = 7;
+    rig.reference.answers.mapping_steps = 2;
+    rig.reference.answers.mapping_far_pairs = 5;
     rig.run([&rig]() { return (rig.far.received >= 5) && (rig.measured() >= 3); });
 
     // The report carries what the reference said of itself, and the gate's verdict on it.
@@ -326,6 +353,9 @@ TEST(owlm_session_reference, a_reference_inside_the_limit_is_sent_and_measured_b
     EXPECT_TRUE(report.usable);
     EXPECT_EQ(report.link_limit_ns, LINK_LIMIT);
     EXPECT_EQ(report.tai_self_corrections, uint64_t{7});
+    EXPECT_EQ(report.mapping_steps, uint64_t{2});
+    EXPECT_EQ(report.mapping_far_pairs, uint64_t{5});
+    EXPECT_TRUE(report.mapping_settled);
     EXPECT_TRUE(rig.session->sent_count() >= 5);
     EXPECT_EQ(rig.session->tx_failures(), uint64_t{0});
     EXPECT_TRUE(rig.reference.services >= rig.passes);
@@ -351,6 +381,26 @@ TEST(owlm_session_reference, a_reference_outside_the_limit_stops_the_realtime_lo
         SKIP("no interface with a MAC address to name the session from");
     }
     stops_while_the_reference_is_outside_the_limit(*interface, MILLISECOND);
+}
+
+// A reference whose mapping is not settled gives a time that may be anywhere. Its link is inside
+// the limit all the while, and still nothing is sent or measured until the mapping holds again.
+TEST(owlm_session_reference, a_reference_whose_mapping_is_not_settled_is_not_measured_by)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    stops_while_the_mapping_is_not_settled(*interface, /*wan_timer_period_ns=*/0);
+}
+
+TEST(owlm_session_reference, a_mapping_that_is_not_settled_stops_the_realtime_loop_too)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    stops_while_the_mapping_is_not_settled(*interface, MILLISECOND);
 }
 
 TEST(owlm_session_reference, a_new_timeline_of_the_reference_is_followed)

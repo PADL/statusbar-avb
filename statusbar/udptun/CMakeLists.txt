@@ -35,6 +35,7 @@ statusbar_add_module(
   udptun_identity.cpp
   ${_udptun_ptp4l_reference}
   udptun_system_clock.cpp
+  udptun_system_clock_mapping.cpp
   udptun_system_clock_reference.cpp
   udptun_time_reference.cpp
   udptun_per_source_tracker.cpp
@@ -72,6 +73,7 @@ statusbar_add_module(
   udptun_report_test.cpp
   udptun_self_timeline_test.cpp
   udptun_stats_test.cpp
+  udptun_system_clock_mapping_test.cpp
   udptun_time_reference_test.cpp
   udptun_time_setting_test.cpp
   udptun_tx_cursor_test.cpp

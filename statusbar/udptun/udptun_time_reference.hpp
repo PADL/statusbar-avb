@@ -51,13 +51,22 @@ struct TimeReferenceQuality
     /// Whether the wire time is made from the system clock.
     bool tracks_utc{false};
 
-    /// Times the mapping to TAI found itself wrong and widened its own
+    /// Times the reference's mapping found itself wrong and widened its own
     /// uncertainty. Zero without a mapping.
     uint64_t mapping_self_corrections{0};
 
-    /// What the mapping to TAI added to the master's time at its last pair.
-    /// Zero without a mapping, and before its first pair.
-    realtime::Nanoseconds mapping_shift{0};
+    /// Steps of the system clock that the mapping followed, each one a new
+    /// timeline. Zero without a mapping that follows steps.
+    uint64_t mapping_steps{0};
+
+    /// Pairs far from where the mapping expected them that changed
+    /// nothing. Zero without a mapping that counts them.
+    uint64_t mapping_far_pairs{0};
+
+    /// Whether the mapping holds. False while the clock it is learned from
+    /// is on the move, and until it has a rate: the wire time is then not
+    /// to be measured by. True without a mapping.
+    bool mapping_settled{true};
 
     /// Publishes of the link's line that replaced one nobody had read yet.
     /// Nothing without a link.

@@ -279,9 +279,11 @@ void report_after_run(OwlmSession& session, Config const& cli)
     return menu;
 }
 
-/// The time reference the options name, from the ones this build offers,
-/// with the GPS-TAI mapping on top of it when --wire-clock=gps-tai asks.
-/// A name this build does not offer is an error that says which it does.
+/// The time reference the options name, from the ones this build offers.
+/// When --wire-clock=gps-tai asks, a reference with a master link gets the
+/// GPS-TAI mapping on top of it. One without is the system clock, whose own
+/// settings already make its time TAI. A name this build does not offer is
+/// an error that says which it does.
 [[nodiscard]] auto make_reference(Config const& cli, ReferenceSettings const& settings)
     -> statusbar::StatusValue<std::unique_ptr<udptun::TimeReference>>
 {
@@ -290,7 +292,7 @@ void report_after_run(OwlmSession& session, Config const& cli)
         std::println(stderr, "error: this build has no time source '{}'; it has: {}", cli.time_source, menu.names());
     }
     auto reference = menu.make(cli.time_source);
-    if (reference && cli.wire_clock_gps_tai) {
+    if (reference && cli.wire_clock_gps_tai && (*reference)->quality().has_link) {
         return std::make_unique<udptun::GpsTaiReference>(
             std::move(*reference), std::make_unique<udptun::KernelSystemClock>(), settings.gps_tai);
     }

@@ -47,7 +47,6 @@ auto GpsTaiReference::quality() const noexcept -> TimeReferenceQuality
         .has_link = of_master.has_link,
         .tracks_utc = true,
         .mapping_self_corrections = mapping_.self_corrections(),
-        .mapping_shift = shift_,
         .line_overruns = of_master.line_overruns};
 }
 
@@ -78,10 +77,6 @@ void GpsTaiReference::learn(realtime::ClockSample<realtime::UtcClock> const& pai
         .epoch = pair.reading.epoch};
     // A pair the mapping refuses changes nothing in it; the next one comes a quarter of a second later.
     (void)mapping_.add_sample(master.time, pair.reading.time, quality);
-    int64_t const master_ns = WireTimeline::to_ns(master.time);
-    auto const shift =
-        realtime::checked_subtract(realtime::Nanoseconds{mapping_.tai_ns(master_ns)}, realtime::Nanoseconds{master_ns});
-    shift_ = shift.value_or(realtime::Nanoseconds::zero());
 }
 
 auto GpsTaiReference::master_at(realtime::ClockSample<realtime::UtcClock> const& pair) noexcept -> BoundedWireTime

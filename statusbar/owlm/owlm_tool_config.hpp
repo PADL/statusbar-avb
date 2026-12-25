@@ -580,6 +580,22 @@ inline void apply_packet_profile(Config& cli) noexcept
     }
 }
 
+/// The system clock reference's settings from the options. Where
+/// --wire-clock=gps-tai asks for TAI, the reference's own offset makes it:
+/// its one mapping then serves both, and the mapping's two tuning options
+/// are its own.
+[[nodiscard]] inline auto build_system_clock_settings(Config const& cli) -> ::statusbar::udptun::SystemClockReferenceSettings
+{
+    return {
+        .holdover_drift_ppb = utc_drift_ppb(cli),
+        .fixed_error = utc_fixed_error(cli),
+        .wire_offset = ::statusbar::realtime::Nanoseconds{cli.wire_clock_gps_tai ? cli.tai_minus_utc_ns : 0},
+        .mapping_filter = {
+            .meas_noise_ns = cli.gps_tai_meas_noise_ns,
+            .jerk_psd = cli.gps_tai_jerk_psd,
+            .step_run = ::statusbar::udptun::SystemClockMapping::STEP_RUN}};
+}
+
 /// Every reference's settings from the options. The PHC client's go
 /// through as they are: its setup brings the bridge up and waits for it to
 /// be healthy.
@@ -588,7 +604,7 @@ inline void apply_packet_profile(Config& cli) noexcept
     return {
         .gptp_slave = build_gptp_slave_settings(cli),
         .ptp4l = {.app = cli.ptp4l},
-        .system_clock = {.holdover_drift_ppb = utc_drift_ppb(cli), .fixed_error = utc_fixed_error(cli)},
+        .system_clock = build_system_clock_settings(cli),
         .gps_tai =
             {.tai_minus_utc = ::statusbar::realtime::Nanoseconds{cli.tai_minus_utc_ns},
              .max_link_error = ::statusbar::udptun::ClockGate::limit_of(max_clock_error_ns(cli)),

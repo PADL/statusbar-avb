@@ -125,7 +125,6 @@ TEST(gps_tai_reference, before_its_first_pair_the_time_is_the_masters_and_nothin
     EXPECT_TRUE(wire.accuracy == realtime::UNBOUNDED_ACCURACY);
     EXPECT_EQ(wire.epoch, uint64_t{2});
     EXPECT_EQ(rig.reference->name(), std::string_view{"gps-tai over made-up"});
-    EXPECT_EQ(rig.reference->quality().mapping_shift.count(), int64_t{0});
 }
 
 // One pair gives the offset and no rate, so the time is TAI and the mapping claims nothing yet.
@@ -151,7 +150,6 @@ TEST(gps_tai_reference, the_first_pass_takes_a_pair_and_the_second_pair_bounds_t
     auto const quality = rig.reference->quality();
     EXPECT_TRUE(quality.has_link);
     EXPECT_TRUE(quality.tracks_utc);
-    EXPECT_TRUE(std::abs(quality.mapping_shift.count() - (UTC_AHEAD + TAI_MINUS_UTC - MASTER_AHEAD)) <= 1);
     EXPECT_EQ(quality.link.bound_at_sync.count(), int64_t{400});
     EXPECT_EQ(quality.utc.bound_at_sync.count(), int64_t{1'000});
 }
@@ -262,7 +260,6 @@ TEST(gps_tai_reference, a_master_with_no_link_is_learned_from_the_pair_itself)
     auto const quality = rig.reference->quality();
     EXPECT_FALSE(quality.has_link);
     EXPECT_TRUE(quality.tracks_utc);
-    EXPECT_TRUE(std::abs(quality.mapping_shift.count() - TAI_MINUS_UTC) <= 1);
 }
 
 // Two rigs that differ only in the master's error: the claim differs by that error twice over,

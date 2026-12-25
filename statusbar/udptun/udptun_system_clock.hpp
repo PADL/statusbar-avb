@@ -7,12 +7,28 @@
 /// taken together with CLOCK_MONOTONIC_RAW, and what the clock's keeper says
 /// of it. KernelSystemClock reads the real clock. A test hands a reference
 /// one of its own, and the reference's logic then runs on made-up time.
+///
+/// Also the tuning of a filter that learns a mapping from such pairs.
 
 #include "statusbar/realtime/realtime.hpp"
 #include "statusbar/realtime/realtime_clock_quality_tracker.hpp"
 #include "statusbar/realtime/realtime_clock_sample.hpp"
 
 namespace statusbar::udptun {
+
+/// The tuning of a filter that learns a mapping to the system clock from
+/// pairs. A time daemon corrects the system clock every few seconds to a
+/// minute, and each correction moves the clock by microseconds to tens of
+/// microseconds. The clock the pairs are taken against, a gPTP master or
+/// CLOCK_MONOTONIC_RAW, is steadier than that over the same span. So one
+/// pair counts for little, a measurement noise of 20 us, and the rate of the
+/// offset is slow to change: the mapping then takes from the system clock
+/// where it sits over about five minutes and keeps the other clock's
+/// steadiness inside that. The filter's own defaults follow the system
+/// clock within about ten seconds, which carries each correction of the
+/// time daemon into the wire time.
+inline constexpr double MAPPING_MEAS_NOISE_NS{20'000.0};
+inline constexpr double MAPPING_JERK_PSD{1e-7};
 
 /// Where a reference gets the system clock from.
 class SystemClock
@@ -25,10 +41,10 @@ class SystemClock
     SystemClock(SystemClock&&) = delete;
     auto operator=(SystemClock&&) -> SystemClock& = delete;
 
-    /// The system clock and CLOCK_MONOTONIC_RAW read together.
-    /// @param quality How well the system clock is known, which the pair carries
-    [[nodiscard]] virtual auto read_pair(realtime::ClockQuality const& quality) noexcept
-        -> realtime::ClockSample<realtime::UtcClock> = 0;
+    /// The system clock and CLOCK_MONOTONIC_RAW read together: what the
+    /// system clock read, and the RAW instant that belongs to, known to
+    /// half the bracket of the read.
+    [[nodiscard]] virtual auto read_pair() noexcept -> realtime::RawSample<realtime::UtcClock::time_point> = 0;
 
     /// What the clock's keeper, the time daemon, says of it now.
     [[nodiscard]] virtual auto read_report() noexcept -> realtime::ClockErrorReport = 0;
@@ -38,9 +54,17 @@ class SystemClock
 class KernelSystemClock final : public SystemClock
 {
   public:
-    [[nodiscard]] auto read_pair(realtime::ClockQuality const& quality) noexcept
-        -> realtime::ClockSample<realtime::UtcClock> override;
+    /// @param tries How many readings of the system clock a pair is chosen
+    /// from: the one with the narrowest bracket is the pair
+    explicit KernelSystemClock(uint32_t const tries = 1) noexcept
+        : tries_{tries}
+    {}
+
+    [[nodiscard]] auto read_pair() noexcept -> realtime::RawSample<realtime::UtcClock::time_point> override;
     [[nodiscard]] auto read_report() noexcept -> realtime::ClockErrorReport override;
+
+  private:
+    uint32_t tries_;
 };
 
 /// A system clock and how well it is known. The keeper's report is asked
@@ -72,15 +96,19 @@ class SystemClockWatch
         }
         asked_ = true;
         last_asked_ = now;
-        tracker_.observe(clock_->read_pair(tracker_.quality()), clock_->read_report());
+        tracker_.observe(read_pair(), clock_->read_report());
     }
 
     /// The system clock and CLOCK_MONOTONIC_RAW read together now, with how
     /// well the clock is known.
     [[nodiscard]] auto read_pair() noexcept -> realtime::ClockSample<realtime::UtcClock>
     {
-        return clock_->read_pair(tracker_.quality());
+        return realtime::clock_sample_of(clock_->read_pair(), tracker_.quality());
     }
+
+    /// The pair as it was read, with nothing said of how well the clock is
+    /// known: for an owner that judges the read apart from the clock.
+    [[nodiscard]] auto read_sample() noexcept -> realtime::RawSample<realtime::UtcClock::time_point> { return clock_->read_pair(); }
 
     /// How well the system clock is known.
     [[nodiscard]] auto quality() const noexcept -> realtime::ClockQuality { return tracker_.quality(); }
