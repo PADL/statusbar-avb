@@ -198,6 +198,7 @@ networks.
 | `--time-source {gptp-slave,ptp4l,realtime}` | `gptp-slave` | Where wire time comes from: the built-in gPTP slave on `--gptp-interface`, a PHC that ptp4l keeps in sync (`--ptp.*` options), or `CLOCK_REALTIME` with no grandmaster. A build offers the ones it has; naming one it does not have is an error that lists them |
 | `--wire-clock {master,gps-tai}` | `master`    | Timeline of the on-wire timestamps: the time source's own, or absolute TAI made from the system clock (needed between sites whose grandmasters are not on TAI) |
 | `--tai-minus-utc-ns NS`    | `37000000000`    | TAI − UTC, applied with `--wire-clock=gps-tai`             |
+| `--gps-tai-meas-noise-ns NS`, `--gps-tai-jerk-psd Q` | `20000`, `1e-7` | Tuning of the filter that learns the mapping to TAI with `--wire-clock=gps-tai`: how far one pair of the two clocks is taken to be off, and how fast the offset's rate may change. The defaults follow the system clock over about five minutes |
 | `--payload-bytes N`        | `0`              | Pad bytes after the 32-byte header                         |
 | `--mcast-ttl N`            | `1`              | `IP_MULTICAST_TTL` for multicast peers                     |
 | `--dscp N`                 | `46` (EF)        | DSCP value (0–63); pass `-1` to disable. Wi-Fi maps EF→AC_VO |
@@ -316,7 +317,15 @@ the sum of both sites' bounds, and usually far better.
 With `--wire-clock=gps-tai` the mapping from the master timeline to TAI is
 learned from pairs of the two clocks, four a second. It is learned only while
 the link is inside its limit, and it starts over when the link moves to a new
-timeline. The filter widens itself when it finds its samples persistently
+timeline. The mapping follows the system clock slowly, over about five
+minutes: a time daemon moves the system clock by microseconds at each
+correction, the master's time is steadier than that over the same span, and
+a mapping that followed every correction would carry it into the wire time.
+`--gps-tai-meas-noise-ns` and `--gps-tai-jerk-psd` tune it; `200` and `1e-2`
+follow the system clock within about ten seconds. The slow mapping removes
+the short movements only. Where the system clock itself sits is chrony's
+work: see [The site's GPS NTP server](TOOLS.md#the-sites-gps-ntp-server) for
+the poll that holds it within a few microseconds. The filter widens itself when it finds its samples persistently
 outside its gate (a seed taken from a bad reading, a slew of the system
 clock it had not allowed for); the clock line then also shows
 `tai filter self-corrections N`. One or two at the start of a run are

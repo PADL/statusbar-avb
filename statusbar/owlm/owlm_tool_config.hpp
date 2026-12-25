@@ -108,6 +108,11 @@ struct Config
     /// TAI − UTC in ns, applied manually (37 s since 2017-01-01). Only
     /// used with --wire-clock=gps-tai.
     int64_t tai_minus_utc_ns{37'000'000'000LL};
+    /// The measurement noise, in nanoseconds, and the white-jerk process
+    /// noise of the filter that learns the mapping to TAI. Only used with
+    /// --wire-clock=gps-tai.
+    double gps_tai_meas_noise_ns{::statusbar::udptun::MAPPING_MEAS_NOISE_NS};
+    double gps_tai_jerk_psd{::statusbar::udptun::MAPPING_JERK_PSD};
     /// Largest worst-case error of the master clock link to measure on, in
     /// microseconds. Negative takes any bounded link.
     int64_t max_clock_error_us{::statusbar::udptun::DEFAULT_MAX_CLOCK_ERROR_NS / 1'000};
@@ -307,6 +312,20 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
         "force since 2017-01-01). The kernel's TAI offset is never consulted.",
         37'000'000'000LL,
         [&](auto v) { c.tai_minus_utc_ns = v; });
+    s.add<double>(
+        "gps-tai-meas-noise-ns",
+        "How far one pair of the master's time and the system clock is taken to be off, in nanoseconds, by the "
+        "filter that learns the mapping of --wire-clock=gps-tai. Larger makes the mapping follow the system "
+        "clock more slowly. The default, with --gps-tai-jerk-psd's, follows it over about five minutes, so a "
+        "time daemon's corrections do not reach the wire time.",
+        ::statusbar::udptun::MAPPING_MEAS_NOISE_NS,
+        [&](auto v) { c.gps_tai_meas_noise_ns = v; });
+    s.add<double>(
+        "gps-tai-jerk-psd",
+        "White-jerk process noise of the filter that learns the mapping of --wire-clock=gps-tai. Smaller "
+        "makes the mapping follow the system clock more slowly.",
+        ::statusbar::udptun::MAPPING_JERK_PSD,
+        [&](auto v) { c.gps_tai_jerk_psd = v; });
     s.add<int64_t>(
         "max-clock-error-us",
         "Largest worst-case error of the master clock link (gPTP slave or ptp4l PHC bridge) to "
@@ -530,7 +549,8 @@ struct ReferenceSettings
             {.tai_minus_utc = ::statusbar::realtime::Nanoseconds{cli.tai_minus_utc_ns},
              .max_link_error = ::statusbar::udptun::ClockGate::limit_of(max_clock_error_ns(cli)),
              .utc_holdover_drift_ppb = utc_drift_ppb(cli),
-             .utc_fixed_error = utc_fixed_error(cli)},
+             .utc_fixed_error = utc_fixed_error(cli),
+             .mapping_filter = {.meas_noise_ns = cli.gps_tai_meas_noise_ns, .jerk_psd = cli.gps_tai_jerk_psd}},
     };
 }
 

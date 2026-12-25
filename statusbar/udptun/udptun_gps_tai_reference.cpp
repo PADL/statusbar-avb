@@ -14,7 +14,8 @@ GpsTaiReference::GpsTaiReference(
     , watch_{*clock_, {.drift_bound_ppb = settings.utc_holdover_drift_ppb, .fixed_error = settings.utc_fixed_error}}
     , name_{std::string{"gps-tai over "} + std::string{master_->name()}}
     , link_limit_{settings.max_link_error}
-    , mapping_{ptpclient::GpsTaiTranslator::Config{.tai_minus_utc_ns = settings.tai_minus_utc.count()}}
+    , mapping_{ptpclient::GpsTaiTranslator::Config{
+          .tai_minus_utc_ns = settings.tai_minus_utc.count(), .kalman = settings.mapping_filter}}
     , master_clock_{.line = [master = master_.get()](realtime::MonotonicRawClock::time_point const raw) noexcept {
         return master->wire(raw);
     }}

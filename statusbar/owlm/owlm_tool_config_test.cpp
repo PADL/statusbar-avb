@@ -247,6 +247,23 @@ TEST(owlm_tool_config, the_gps_tai_mapping_learns_inside_the_sessions_link_limit
     EXPECT_EQ(owlm::tool::build_reference_settings(cli).gps_tai.max_link_error.count(), int64_t{0});
 }
 
+// The mapping to TAI follows the system clock slowly unless the options say otherwise.
+TEST(owlm_tool_config, the_gps_tai_mapping_is_slow_unless_the_options_tune_it)
+{
+    Config cli{};
+    auto const as_set = owlm::tool::build_reference_settings(cli).gps_tai.mapping_filter;
+    EXPECT_TRUE(as_set.meas_noise_ns == udptun::MAPPING_MEAS_NOISE_NS);
+    EXPECT_TRUE(as_set.jerk_psd == udptun::MAPPING_JERK_PSD);
+    EXPECT_TRUE(as_set.meas_noise_ns == 20'000.0);
+    EXPECT_TRUE(as_set.jerk_psd == 1e-7);
+
+    cli.gps_tai_meas_noise_ns = 200.0;
+    cli.gps_tai_jerk_psd = 1e-2;
+    auto const tuned = owlm::tool::build_reference_settings(cli).gps_tai.mapping_filter;
+    EXPECT_TRUE(tuned.meas_noise_ns == 200.0);
+    EXPECT_TRUE(tuned.jerk_psd == 1e-2);
+}
+
 TEST(owlm_tool_config, the_session_is_named_from_the_slaves_interface_with_the_slave_and_the_tunnels_otherwise)
 {
     owlm::tool::Config cli{};

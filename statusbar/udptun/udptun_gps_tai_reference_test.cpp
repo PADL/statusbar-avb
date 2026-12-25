@@ -11,9 +11,12 @@
 #include "statusbar/test/test.hpp"
 #include "statusbar/udptun/udptun_time_reference_test_support.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <numbers>
 #include <utility>
 
 using namespace statusbar;
@@ -50,6 +53,11 @@ struct Rig
     std::unique_ptr<udptun::GpsTaiReference> reference{};
 
     explicit Rig(bool const has_link = true)
+        : Rig{has_link, udptun::GpsTaiReferenceSettings{}.mapping_filter}
+    {}
+
+    /// With the mapping's filter tuned as @p filter says.
+    Rig(bool const has_link, ptpclient::KalmanRatioTracker::Config const& filter)
     {
         auto made_up_master = std::make_unique<udptun::MadeUpReference>();
         master = made_up_master.get();
@@ -64,7 +72,7 @@ struct Rig
             std::move(made_up_master),
             std::move(made_up_clock),
             udptun::GpsTaiReferenceSettings{
-                .tai_minus_utc = Nanoseconds{TAI_MINUS_UTC}, .max_link_error = Nanoseconds{LINK_LIMIT}});
+                .tai_minus_utc = Nanoseconds{TAI_MINUS_UTC}, .max_link_error = Nanoseconds{LINK_LIMIT}, .mapping_filter = filter});
     }
 
     /// One pass of the owner's loop at @p ns, with the system clock read at that instant.
@@ -83,6 +91,29 @@ struct Rig
         return udptun::WireTimeline::to_ns(reference->wire(raw_at(ns)).time) - (ns + UTC_AHEAD + TAI_MINUS_UTC);
     }
 };
+
+/// Ten minutes of passes a quarter second apart over a system clock that a time daemon keeps
+/// right on average and moves @p swing each way about once a minute, and a master that gains
+/// @p master_gain_ppm on it.
+/// @return The furthest the wire time was from TAI in the last five minutes
+[[nodiscard]] auto furthest_from_tai(Rig& rig, int64_t const swing, int64_t const master_gain_ppm) -> int64_t
+{
+    constexpr int64_t QUARTER_SECOND = SECOND / 4;
+    constexpr double CORRECTION_CYCLE_S = 64.0;
+    int64_t furthest = 0;
+    for (int64_t step = 0; step < 2'400; ++step) {
+        int64_t const since_start = step * QUARTER_SECOND;
+        double const turns = (static_cast<double>(since_start) * 1e-9) / CORRECTION_CYCLE_S;
+        auto const moved = std::llround(static_cast<double>(swing) * std::sin(2.0 * std::numbers::pi * turns));
+        rig.clock->utc_ahead_of_raw = Nanoseconds{UTC_AHEAD + moved};
+        rig.master->ahead_of_raw = Nanoseconds{MASTER_AHEAD + ((since_start / 1'000'000) * master_gain_ppm)};
+        rig.pass(START + since_start);
+        if (step >= 1'200) {
+            furthest = std::max<int64_t>(furthest, std::abs(rig.off_tai(START + since_start)));
+        }
+    }
+    return furthest;
+}
 
 }  // namespace
 
@@ -264,6 +295,31 @@ TEST(gps_tai_reference, the_system_clocks_growth_and_hidden_error_are_its_settin
     reference.service(raw_at(START));
     EXPECT_EQ(reference.quality().utc.bound_at_sync.count(), int64_t{1'000 + 300});
     EXPECT_EQ(reference.quality().utc.drift_bound_ppb, uint32_t{2'000});
+}
+
+// A time daemon's corrections move the system clock tens of microseconds, back and forth. The
+// master does not move with them, and the mapping keeps the master's steadiness: five minutes
+// in, the wire time moves less than half as far as the clock does, and less the longer it has
+// run. With the filter's own tuning the mapping follows the system clock, and the wire time
+// moves as far as the clock does.
+TEST(gps_tai_reference, a_time_daemons_corrections_do_not_reach_the_wire_time)
+{
+    constexpr int64_t SWING = 30'000;
+    Rig rig{};
+    int64_t const as_set = furthest_from_tai(rig, SWING, 0);
+    EXPECT_TRUE((as_set * 2) <= SWING);
+
+    Rig following{true, ptpclient::KalmanRatioTracker::Config{}};
+    int64_t const filters_own = furthest_from_tai(following, SWING, 0);
+    EXPECT_TRUE((filters_own * 5) >= (SWING * 4));
+}
+
+// A site's grandmaster runs tens of parts per million off GPS. The slow mapping learns that
+// rate too: with a system clock that does not move, the wire time is TAI.
+TEST(gps_tai_reference, a_master_that_gains_on_the_system_clock_is_still_mapped_to_tai)
+{
+    Rig rig{};
+    EXPECT_TRUE(furthest_from_tai(rig, 0, 40) <= 100);
 }
 
 TEST(gps_tai_reference, the_masters_own_parts_pass_through)
