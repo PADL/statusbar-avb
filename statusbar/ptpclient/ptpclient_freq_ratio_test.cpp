@@ -441,6 +441,84 @@ TEST(kalman_step_run, an_offset_that_cannot_be_subtracted_is_not_taken)
     EXPECT_TRUE(off_the_line(kf, 201) < 100);
 }
 
+//
+// add() with the sample's own error: a sample is far only beyond a step's size and that error.
+//
+
+// A sample 5 ms from the prediction whose own error is 6 ms may be where the
+// filter expects it: it is not far, whatever the run is, and makes no step.
+TEST(kalman_sample_error, a_sample_inside_its_own_error_is_not_far)
+{
+    auto kf = locked(3);
+    kf.add(synth_offset(k_rate, 200) + k_far, k_dt, 6'000'000.0);
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{0});
+    EXPECT_EQ(kf.steps(), std::uint64_t{0});
+    EXPECT_TRUE(kf.estimate().valid);
+
+    auto at_once = locked(1);
+    at_once.add(synth_offset(k_rate, 200) + k_far, k_dt, 6'000'000.0);
+    EXPECT_EQ(at_once.steps(), std::uint64_t{0});
+    EXPECT_TRUE(at_once.estimate().valid);
+}
+
+// The error is added to a step's size, 1.25 ms here, and to nothing else: a
+// sample 5 ms off with 3.7 ms of error is still far, and with 3.8 ms it is not.
+TEST(kalman_sample_error, the_error_is_added_to_a_steps_size)
+{
+    auto kf = locked(3);
+    kf.add(synth_offset(k_rate, 200) + k_far, k_dt, 3'700'000.0);
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{1});
+    kf.add(synth_offset(k_rate, 201) + k_far, k_dt, 3'800'000.0);
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{1});
+}
+
+// An error that is negative, or is no number, counts as none.
+TEST(kalman_sample_error, an_error_that_is_negative_or_no_number_counts_as_none)
+{
+    auto kf = locked(3);
+    kf.add(synth_offset(k_rate, 200) + k_far, k_dt, -1e15);
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{1});
+    kf.add(synth_offset(k_rate, 201) + k_far, k_dt, std::nan(""));
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{2});
+    kf.add(synth_offset(k_rate, 202) + k_far, k_dt, -std::numeric_limits<double>::infinity());
+    EXPECT_EQ(kf.steps(), std::uint64_t{1});
+}
+
+// Far samples agree with each other within a step's size and the error of the
+// later one. Three that sit 3 ms apart do not agree as they are, and the filter
+// is left unsettled. With 2 ms of error each they do, and they make a step.
+TEST(kalman_sample_error, far_samples_agree_within_their_own_error)
+{
+    constexpr std::int64_t FAR = 50'000'000;
+    constexpr std::int64_t APART = 3'000'000;
+    auto exact = locked(3);
+    auto wide = locked(3);
+    for (int k = 200; k < 203; ++k) {
+        std::int64_t const offset = synth_offset(k_rate, k) + FAR + (APART * (k - 200));
+        exact.add(offset, k_dt);
+        wide.add(offset, k_dt, 2'000'000.0);
+    }
+    EXPECT_EQ(exact.steps(), std::uint64_t{0});
+    EXPECT_TRUE(exact.unsettled());
+    EXPECT_EQ(wide.steps(), std::uint64_t{1});
+    EXPECT_FALSE(wide.unsettled());
+}
+
+// The form without an error is the form with none.
+TEST(kalman_sample_error, no_error_given_is_an_error_of_none)
+{
+    auto plain = locked(3);
+    auto told = locked(3);
+    for (int k = 200; k < 260; ++k) {
+        std::int64_t const offset = synth_offset(k_rate, k) + (((k % 7) == 0) ? k_far : 0);
+        double const a = plain.add(offset, k_dt);
+        double const b = told.add(offset, k_dt, 0.0);
+        EXPECT_TRUE((std::isnan(a) && std::isnan(b)) || (a == b));
+    }
+    EXPECT_EQ(plain.far_samples(), told.far_samples());
+    EXPECT_EQ(plain.estimate().filtered_offset_ns, told.estimate().filtered_offset_ns);
+}
+
 TEST(ratio_estimate, helpers)
 {
     RatioEstimate e;

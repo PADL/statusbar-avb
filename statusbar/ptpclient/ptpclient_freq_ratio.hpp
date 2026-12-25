@@ -203,7 +203,17 @@ class KalmanRatioTracker
 
     // Returns the normalized innovation; NaN if the sample was gated (outlier),
     // was far from the prediction, or the filter re-based on a step.
-    double add(std::int64_t offset_ns, double dt_s)
+    double add(std::int64_t offset_ns, double dt_s) { return add(offset_ns, dt_s, 0.0); }
+
+    /// add() for a sample whose own error is known, as half the bracket of a
+    /// paired clock read is. A sample is far, and one far sample agrees with
+    /// the one before it, only beyond a step's size and this error together:
+    /// a read that was interrupted is then no step, however late it came.
+    /// @param offset_ns The sample
+    /// @param dt_s The time since the sample before it, in seconds
+    /// @param sample_error_ns The worst-case error of the sample itself; one
+    /// that is negative or is no number counts as none
+    double add(std::int64_t offset_ns, double dt_s, double sample_error_ns)
     {
         if (!have_base_) {
             return first_sample(offset_ns);
@@ -216,7 +226,7 @@ class KalmanRatioTracker
         if (dt_s <= 0) {
             return 0.0;  // can't use a sample without a positive time delta
         }
-        return n_ == 1 ? seed(offset_ns, z, dt_s) : follow(offset_ns, z, dt_s);
+        return n_ == 1 ? seed(offset_ns, z, dt_s) : follow(offset_ns, z, dt_s, allowed_for(sample_error_ns));
     }
 
     /// Times the filter found a run of samples outside its gate and widened
@@ -339,10 +349,10 @@ class KalmanRatioTracker
 
     /// Every sample after the seed: one a step's size from the prediction is
     /// far, anything else is predicted to and then taken or gated.
-    double follow(std::int64_t offset_ns, double z, double dt_s)
+    double follow(std::int64_t offset_ns, double z, double dt_s, double sample_error_ns)
     {
-        if (is_step(z, dt_s)) {
-            return far_sample(offset_ns, z, dt_s);
+        if (is_step(z, dt_s, sample_error_ns)) {
+            return far_sample(offset_ns, z, dt_s, sample_error_ns);
         }
         forget_far_run();
         last_z_ = z;
@@ -358,11 +368,15 @@ class KalmanRatioTracker
     // corrupted while CLOCK_REALTIME was still converging at boot. So
     // RE-ACQUIRE: re-base to this sample and re-seed the frequency from the
     // clean post-step regime.
-    [[nodiscard]] bool is_step(double z, double dt_s) const
+    [[nodiscard]] bool is_step(double z, double dt_s, double sample_error_ns) const
     {
         double const predicted_phase = x_[0] + (dt_s * x_[1]) + (0.5 * dt_s * dt_s * x_[2]);
-        return std::abs(z - predicted_phase) > step_size(dt_s);
+        return std::abs(z - predicted_phase) > (step_size(dt_s) + sample_error_ns);
     }
+
+    /// The sample error the far test allows for: what add() was told, and
+    /// nothing where that is negative or is no number.
+    [[nodiscard]] static double allowed_for(double sample_error_ns) { return (sample_error_ns > 0.0) ? sample_error_ns : 0.0; }
 
     /// More than this between two readings @p dt_s apart is no frequency.
     [[nodiscard]] double step_size(double dt_s) const { return step_floor_ns_ + (max_freq_ns_per_s_ * dt_s); }
@@ -373,9 +387,9 @@ class KalmanRatioTracker
     /// that nothing is taken, and the filter coasts over the sample's time.
     /// The first of a run has no far sample before it, and starts the count
     /// at one whatever it is compared with.
-    double far_sample(std::int64_t offset_ns, double z, double dt_s)
+    double far_sample(std::int64_t offset_ns, double z, double dt_s, double sample_error_ns)
     {
-        bool const agrees = std::abs(z - last_z_) <= step_size(dt_s);
+        bool const agrees = std::abs(z - last_z_) <= (step_size(dt_s) + sample_error_ns);
         agreeing_in_a_row_ = agrees ? next_in_run(agreeing_in_a_row_) : std::uint8_t{1};
         far_in_a_row_ = next_in_run(far_in_a_row_);
         last_z_ = z;
