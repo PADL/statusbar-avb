@@ -6,19 +6,14 @@
 /// OWLM-specific TxIdentityPair construction helper. Bridges the
 /// EUI-64 identity scheme defined in `owlm_eui64.hpp` to the generic
 /// `udptun::TxIdentityPair` consumed by `udptun::Session<C>`.
-///
-/// Linux-gated because `udptun::TxIdentityPair` lives in a Linux-only
-/// header (`udptun_identity.hpp` pulls in gptp::SlaveSession).
 
-#if defined(__linux__)
+#include "statusbar/ieee/ieee.hpp"
+#include "statusbar/owlm/owlm_eui64.hpp"
+#include "statusbar/udptun/udptun_identity.hpp"
+#include "statusbar/udptun/udptun_time_setting.hpp"
 
-#    include "statusbar/ieee/ieee.hpp"
-#    include "statusbar/owlm/owlm_eui64.hpp"
-#    include "statusbar/udptun/udptun_identity.hpp"
-#    include "statusbar/udptun/udptun_time_setting.hpp"
-
-#    include <cstdint>
-#    include <utility>
+#include <cstdint>
+#include <utility>
 
 namespace statusbar::owlm {
 
@@ -58,5 +53,3 @@ struct TxIdentityParams
 }
 
 }  // namespace statusbar::owlm
-
-#endif  // __linux__

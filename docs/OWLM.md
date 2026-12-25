@@ -195,7 +195,7 @@ networks.
 | `--no-redundant`           | off              | Disable the default dual-stream redundancy                 |
 | `--temporal-shift-ms MS`   | `10`             | Delay between primary and its redundant copy               |
 | `--worst-case-latency-ms MS` | `60`           | Offset between acquisition time and the presentation time stamped on the wire |
-| `--time-source {gptp-slave,ptp4l,realtime}` | `gptp-slave` | Where wire time comes from: the built-in gPTP slave on `--gptp-interface`, a PHC that ptp4l keeps in sync (`--ptp.*` options), or `CLOCK_REALTIME` with no grandmaster |
+| `--time-source {gptp-slave,ptp4l,realtime}` | `gptp-slave` | Where wire time comes from: the built-in gPTP slave on `--gptp-interface`, a PHC that ptp4l keeps in sync (`--ptp.*` options), or `CLOCK_REALTIME` with no grandmaster. A build offers the ones it has; naming one it does not have is an error that lists them |
 | `--wire-clock {master,gps-tai}` | `master`    | Timeline of the on-wire timestamps: the time source's own, or absolute TAI made from the system clock (needed between sites whose grandmasters are not on TAI) |
 | `--tai-minus-utc-ns NS`    | `37000000000`    | TAI − UTC, applied with `--wire-clock=gps-tai`             |
 | `--payload-bytes N`        | `0`              | Pad bytes after the 32-byte header                         |

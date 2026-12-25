@@ -24,7 +24,6 @@
 #include "statusbar/itc/itc_telemetry_counter.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/net/net.hpp"
-#include "statusbar/ptpclient/ptpclient_tai_translator.hpp"
 #include "statusbar/realtime/realtime.hpp"
 #include "statusbar/realtime/realtime_clock_line.hpp"
 #include "statusbar/realtime/realtime_clock_sample.hpp"
@@ -46,15 +45,10 @@
 #include "statusbar/udptun/udptun_self_timeline.hpp"
 #include "statusbar/udptun/udptun_session_helpers.hpp"
 #include "statusbar/udptun/udptun_stats.hpp"
-#include "statusbar/udptun/udptun_time_source.hpp"
+#include "statusbar/udptun/udptun_time_reference.hpp"
 #include "statusbar/udptun/udptun_tx_cursor.hpp"
 #include "statusbar/udptun/udptun_tx_history.hpp"
 #include "statusbar/udptun/udptun_wire_clock.hpp"
-
-#if defined(__linux__)
-#    include "statusbar/gptp/gptp_slave_session.hpp"
-#    include "statusbar/udptun/udptun_gptp_clock_source.hpp"
-#endif
 
 #include <poll.h>
 #include <unistd.h>
@@ -766,61 +760,29 @@ struct SessionConfig
     /// packets, never to RTT or self-redundancy.
     int64_t peer_tai_offset_ns{0};
 
-    /// Translate the wire timeline to absolute GPS-TAI. The master clock
-    /// (ptp4l-fed PHC / gPTP slave) keeps its ns-class short-term
-    /// stability, but its epoch is whatever the local (free-running
-    /// switch) GM advertises — NOT TAI. When enabled, a
-    /// ptpclient::GpsTaiTranslator tracks (master − CLOCK_REALTIME) with
-    /// a 3-state Kalman filter (CLOCK_REALTIME is chrony-disciplined to
-    /// the site's GPS NTP source) and every on-wire timestamp — PT on TX,
-    /// rx_gptp on RX — is mapped master→TAI. Two sites doing the same
-    /// thing share one absolute timeline, so cross-site one-way latency
-    /// is directly meaningful. In realtime mode the master IS
-    /// CLOCK_REALTIME, so this degenerates to "+ tai_minus_utc_ns" (UTC
-    /// wire → TAI wire). Neither ptp4l, the PHC, nor kernel TAI is
-    /// touched.
-    bool wire_clock_gps_tai{false};
-
-    /// TAI − UTC in ns, applied manually (37 s, in force since
-    /// 2017-01-01). Only used when wire_clock_gps_tai is set.
-    int64_t tai_minus_utc_ns{37'000'000'000LL};
-
     /// The largest worst-case error of the master clock link (the gPTP
     /// slave's bridge, or the ptp4l PHC bridge) the session measures and
     /// transmits on. The link keeps converting with the rate and offset it
     /// had when synchronization is interrupted, and its error grows from
     /// then; the session runs on until the error passes this limit, and
     /// resumes when synchronization brings it back inside. Negative takes
-    /// any bounded link. Not consulted by the realtime time source, which
-    /// has no master link.
+    /// any bounded link. Not consulted with a time reference that has no
+    /// master link.
     int64_t max_clock_error_ns{DEFAULT_MAX_CLOCK_ERROR_NS};
 
     /// The largest worst-case error of the system clock the session runs
-    /// on, when the wire timeline is made from it (wire_clock_gps_tai, or
-    /// the realtime time source). 0 reports the bound without enforcing
-    /// one: a figure measured on one machine's own clock does not depend
-    /// on it, only a figure compared across sites does.
+    /// on, when the time reference makes the wire timeline from it. 0
+    /// reports the bound without enforcing one: a figure measured on one
+    /// machine's own clock does not depend on it, only a figure compared
+    /// across sites does.
     int64_t max_utc_error_ns{0};
-
-    /// How fast the system clock's worst-case error grows from the last
-    /// update by its time daemon, in parts per billion.
-    uint32_t utc_holdover_drift_ppb{realtime::DEFAULT_HOLDOVER_DRIFT_PPB};
-
-    /// An error of the system clock that its own report does not show, in
-    /// nanoseconds, added to its bound at every update: what lies between
-    /// the time source and this clock that the time daemon does not
-    /// measure. See realtime::UtcClockQualityTracker::Config::fixed_error.
-    int64_t utc_fixed_error_ns{0};
 
     // Payload size past the codec header.
     uint32_t payload_bytes{0};
 
-    // Wire-time source: gPTP slave (default), ptp4l-fed PHC, or
-    // CLOCK_REALTIME. The Session sets up the source in its
-    // constructor — doing it inside Session (rather than handing in a
-    // pre-emplaced optional) avoids moving non-movable resources like
-    // gptp::SlaveSession.
-    TimeSourceConfig time_source{};
+    /// The interface whose MAC address names this end: the session's TX
+    /// identities are built from it.
+    std::string mac_interface{};
 
     // Tracking caps + histogram config.
     size_t max_sources{32};
@@ -843,25 +805,11 @@ struct SessionConfig
     /// std::nullopt = no tripwire monitor, no diagnostics.
     std::optional<realtime::TraceConfig> trace{};
 
-    /// Bridge-stability gate. Bootstrap waits indefinitely (until
-    /// stop) for the gPTP↔mraw bridge to produce N consecutive anchor
-    /// refreshes whose rate_offset_ppt and offset both stay within
-    /// the configured spread thresholds. Until this gate releases,
-    /// the realtime timer doesn't start, so no OWLM TX happens with
-    /// a stale or wandering bridge mapping.
-    /// Defaults: 16 samples, 3.0 ppm rate spread, 100 µs offset spread.
-    /// Field testing on RPi5 shows the bridge has unsmoothed
-    /// per-sample rate noise with periodic bursts to ±15 ppm; clean
-    /// stretches sit around 1–2 ppm spread. 3 ppm separates the two.
-    int bridge_stable_samples{16};
-    double bridge_stable_rate_ppm{3.0};
-    int64_t bridge_stable_offset_ns{100'000};
-
-    /// Realtime timer for the WAN transport loop (Linux + gPTP only).
-    /// When `period_ns > 0` and gPTP is locked, Session::run() drives
-    /// the poll loop from a `realtime::Timer` thread aligned to the
-    /// gPTP clock domain. Each tick: drain RX, dispatch gPTP fds, tick
-    /// gPTP, optionally TX. Decoupled from `tx_interval_us` — TX fires
+    /// Realtime timer for the WAN transport loop. When `period_ns > 0`
+    /// and the time reference has a line for a timer to sleep on,
+    /// Session::run() drives the loop from a `realtime::Timer` thread
+    /// aligned to the master's clock. Each tick: serve the reference,
+    /// drain RX, optionally TX. Decoupled from `tx_interval_us` — TX fires
     /// only every `tx_interval_us / (wan_timer.period_ns / 1000)`
     /// ticks. `period_ns == 0` falls back to the portable poll loop
     /// driven by DeadlineTimer + monotonic clock. The `name` field is
@@ -892,7 +840,8 @@ struct SessionConfig
 
 /// Single-threaded udptun session. Owns every per-run resource that used
 /// to live on the stack of a tool's `run_normal` (UDP socket, periodic
-/// timerfds, RX/TX trackers, redundancy buffers, gPTP slave). Provides
+/// timerfds, RX/TX trackers, redundancy buffers). Its absolute time comes
+/// from the TimeReference it is handed, which it does not own. Provides
 /// `run(stop)` to drive the poll loop, `drain_after_stop` for
 /// post-shutdown RX drain, and report/finalize methods that surface the
 /// accumulated stats.
@@ -914,19 +863,17 @@ class Session
     using IdentityBuilder = statusbar::sg14::inplace_function<std::pair<TxIdentityPair, ieee::Eui64>(ieee::Eui48 const&), 64>;
 
     /// Construct a fully-initialised session. Performs (in order):
-    ///   1. local-identity discovery — starts a gPTP slave session if
-    ///      configured, or reads the MAC directly via SIOCGIFHWADDR.
+    ///   1. local-identity discovery: the MAC of `cfg.mac_interface`.
     ///   2. codec-specific identity construction via `build_identity`.
-    ///   3. UDP socket bind + multicast setup if `peer` is multicast.
-    ///   4. periodic timerfd creation for TX (if tx_interval_us > 0)
-    ///      and the report ticker.
-    /// Throws std::system_error on any step's failure. The gPTP slave
-    /// session is owned in place as a member; SlaveSession is
-    /// non-movable, which is why it's set up inside the constructor
-    /// rather than passed in.
-    Session(SessionConfig cfg, C codec, IdentityBuilder build_identity)
+    ///   3. the wire clock and the gate, from what @p reference says it has.
+    ///   4. UDP socket bind + multicast setup if `peer` is multicast.
+    ///   5. the timers for TX (if tx_interval_us > 0) and the report.
+    /// Throws std::system_error on any step's failure.
+    /// @param reference Where absolute time comes from; it must outlive the session
+    Session(SessionConfig cfg, C codec, TimeReference& reference, IdentityBuilder build_identity)
         : cfg_{std::move(cfg)}
         , codec_{std::move(codec)}
+        , reference_{&reference}
         , tracker_{cfg_.latency_hist, cfg_.max_sources}
         , rtt_stats_{cfg_.latency_hist}
         , tx_buf_(codec_.header_size() + cfg_.payload_bytes, uint8_t{0})
@@ -948,26 +895,24 @@ class Session
     Session(Session&&) = delete;
     auto operator=(Session&&) -> Session& = delete;
 
-    /// Drive the session loop until `stop` is set. On Linux with a
-    /// configured wan_timer (period_ns > 0) and a master-clock source
-    /// (gptp-slave or ptp4l), dispatches to the realtime::Timer-driven
-    /// path (run_realtime). Otherwise falls through to the portable
-    /// DeadlineTimer + poll loop (run_polling).
+    /// Drive the session loop until `stop` is set. With a configured
+    /// wan_timer (period_ns > 0) and a time reference that has a line for
+    /// a timer to sleep on, that is the realtime::Timer-driven path
+    /// (run_realtime). Otherwise it is the DeadlineTimer + poll loop
+    /// (run_polling).
     void run(statusbar::itc::StopToken& stop)
     {
-#if defined(__linux__)
-        if (cfg_.wan_timer.period_ns > 0 && (gptp_session_.has_value() || ptp4l_ctx_.has_value())) {
+        if ((cfg_.wan_timer.period_ns > 0) && (reference_->timer_line() != nullptr)) {
             run_realtime(stop);
             return;
         }
-#endif
         run_polling(stop);
     }
 
     /// Portable polling loop: build pollfd array, poll() with the
     /// nearest DeadlineTimer's deadline as timeout, dispatch any ready
-    /// fds, fire any due timers. Used on macOS and on Linux when
-    /// wan_timer.period_ns == 0 or gPTP isn't available.
+    /// fds, fire any due timers. Used when wan_timer.period_ns == 0 or
+    /// the time reference has no line for a timer.
     void run_polling(statusbar::itc::StopToken& stop)
     {
         TxContext const tx_ctx = build_tx_context();
@@ -993,26 +938,26 @@ class Session
         return !(rv < 0 && errno == EINTR);
     }
 
-    /// Judge the clocks, then dispatch every ready fd: gPTP to the slave,
-    /// the UDP socket to the RX drain. Ends with the slave's periodic tick.
+    /// One pass over what poll() found: the time reference does its own
+    /// work, the clocks are judged, and the tunnel's socket is drained when
+    /// it has something to read.
     /// @return The verdict on the clocks, for what the caller does next
     auto serve_ready(SessionPollFds const& fds, RxContext const& rx_ctx) noexcept -> bool
     {
-        auto const now = std::chrono::steady_clock::now();
-        bool const usable = judge_clocks(realtime::read_monotonic_raw());
-        for (auto const& pfd : fds) {
-            if ((pfd.revents & POLLIN) == 0) {
-                continue;
-            }
-            if (gptp_dispatch_if_owned(pfd.fd, now)) {
-                continue;
-            }
-            if (pfd.fd == udp_.get()) {
-                drain(rx_ctx, usable);
-            }
+        realtime::MonotonicRawClock::time_point const now = realtime::read_monotonic_raw();
+        reference_->service(now);
+        bool const usable = judge_clocks(now);
+        if (udp_readable(fds)) {
+            drain(rx_ctx, usable);
         }
-        gptp_periodic_tick(now);
         return usable;
+    }
+
+    /// Whether poll() found the tunnel's socket readable.
+    [[nodiscard]] auto udp_readable(SessionPollFds const& fds) const noexcept -> bool
+    {
+        return std::ranges::any_of(
+            fds, [this](pollfd const& pfd) { return (pfd.fd == udp_.get()) && ((pfd.revents & POLLIN) != 0); });
     }
 
     /// The polling loop's due work: the periodic samples, a packet when the
@@ -1024,7 +969,7 @@ class Session
         if (tx_timer_.consume_due(timers_now) > 0) {
             // The clocks are read whether or not a packet goes out: nothing
             // is sent while they are outside the user's limits.
-            realtime::MonotonicRawClock::time_point const now = read_now();
+            realtime::MonotonicRawClock::time_point const now = realtime::read_monotonic_raw();
             if (usable) {
                 send_stamped(tx_ctx, rx_ctx, now);
             }
@@ -1043,12 +988,11 @@ class Session
         send_packet_at(codec_, tx_ctx, sequence_, wire.time, now);
     }
 
-#if defined(__linux__)
     /// Realtime-timer-driven loop. The `realtime::Timer` runs in its
     /// own SCHED_FIFO thread, fires the callback at master-clock-aligned
     /// deadlines, and never does IO. Each tick:
-    ///   1. Non-blocking poll(timeout=0) over gPTP + udp fds; dispatch.
-    ///   2. gptp_session_->tick(now) (no-op in ptp4l mode).
+    ///   1. Non-blocking poll(timeout=0) over the reference's fds and udp.
+    ///   2. The time reference's own work, then the drain.
     ///   3. If the master time has reached the TX cursor, send a
     ///      primary + redundant pair and move the cursor to the next
     ///      multiple of cfg.tx_interval_us (see TxCursor). This
@@ -1056,25 +1000,19 @@ class Session
     ///      --wan_timer.period_ns=1000000 plus --tx-interval-us=100000
     ///      means "drain RX every 1ms, transmit every 100ms".
     ///
-    /// The clock under the realtime::Timer differs by mode:
-    ///   - gptp-slave: LineClock<GptpClock<0>> on the rated line of the
-    ///                 in-process gPTP slave's bridge.
-    ///   - ptp4l:      LineClock<GptpClock<0>> on the PHC line of the
-    ///                 regression bridge over /dev/ptpN.
+    /// The clock under the realtime::Timer is the master's, through the
+    /// line the time reference gives for it (TimeReference::timer_line()).
     ///
     /// A separate reporter thread polls stats every report_interval_us
     /// and prints — so the RT callback itself stays IO-free.
     void run_realtime(statusbar::itc::StopToken& stop)
     {
-        using namespace statusbar::realtime;
-
-        // gptp-slave needs a bridge-stable warmup before the timer
-        // starts; ptp4l mode skips it because setup_ptp_app_with_fallback
-        // already blocked until the regression bridge is healthy.
-        if (gptp_session_.has_value()) {
-            if (!warmup_gptp_slave_bridge(stop)) {
-                return;  // stop requested mid-warmup
-            }
+        // The timer starts once the reference has settled. A time made
+        // through a reference that is still pulling in is wrong by far
+        // more than a measurement can stand, on the sender's PT and on
+        // the receiver's arrival time alike.
+        if (!wait_until_ready(stop)) {
+            return;  // stop requested first
         }
 
         int64_t const tx_interval_ns = interval_from_us(cfg_.tx_interval_us).count();
@@ -1084,61 +1022,24 @@ class Session
         // disables TX entirely (RX-only run).
         tx_cursor_.start(consume_master(), realtime::Nanoseconds{tx_interval_ns});
 
-        if (gptp_session_.has_value()) {
-            run_realtime_with_adapter(stop, tx_interval_ns, LineClock<GptpClock<0>>{gptp_session_->bridge().gptp_line()});
-        } else if (ptp4l_ctx_.has_value()) {
-            run_realtime_with_adapter(stop, tx_interval_ns, LineClock<GptpClock<0>>{ptp4l_ctx_->bridge->phc_line()});
-        }
+        run_realtime_with_adapter(stop, tx_interval_ns, realtime::LineClock<MasterClock>{*reference_->timer_line()});
     }
 
-    /// gptp-slave-specific bootstrap: drive gPTP to sync from the main
-    /// thread before spawning the realtime timer. realtime::Timer's
-    /// wait_until_ready blocks the timer thread until the adapter is
-    /// healthy — but the adapter only becomes healthy when gPTP
-    /// processes incoming messages, and those are processed via
-    /// gptp_session_->dispatch() which the RT callback owns. Without
-    /// this bootstrap, the timer would wait for sync forever while
-    /// gPTP messages piled up undrained.
-    ///
-    /// Exit condition: the bridge has produced N consecutive anchor
-    /// refreshes whose cached rate_offset_ppt and offset stay inside
-    /// the configured spreads. The gptp::GptpTimeBridge stores the
-    /// most recent sample's rate without any smoothing, so during the
-    /// servo's initial pull-in (or after a clock_settime fallback)
-    /// the cached rate can swing tens of ppm sample-to-sample. Calls
-    /// to to_gptp_rated()/from_gptp_rated() during that window
-    /// translate timestamps wrong by milliseconds-to-seconds, which
-    /// corrupts both PT (sender side) and rx_gptp (receiver side)
-    /// for OWLM measurement. We block here until the rolling window
-    /// of `bridge_stable_samples` recent samples has spread inside
-    /// `bridge_stable_rate_ppm` and `bridge_stable_offset_ns`. Block
-    /// forever until satisfied — Ctrl-C still exits via `stop`.
-    ///
-    /// @return true on warm-up success, false if `stop` fired first.
-    [[nodiscard]] auto warmup_gptp_slave_bridge(statusbar::itc::StopToken& stop) -> bool
+    /// Serves the time reference from this thread until it is ready. The
+    /// realtime timer cannot do it: its thread would wait for the
+    /// reference, and the reference only settles while it is served. Blocks
+    /// for as long as that takes; a stop request ends it.
+    /// @return true once the reference is ready, false if `stop` fired first.
+    [[nodiscard]] auto wait_until_ready(statusbar::itc::StopToken& stop) -> bool
     {
-        BridgeStabilityWindow window{
-            cfg_.bridge_stable_samples,
-            static_cast<int64_t>(cfg_.bridge_stable_rate_ppm * 1'000'000.0),
-            cfg_.bridge_stable_offset_ns};
         RxContext const rx_ctx = build_rx_context();
-        while (!stop.stop_requested() && !bridge_warmed_up(window)) {
+        while (!stop.stop_requested() && !reference_->ready()) {
             warmup_poll_once(rx_ctx);
         }
         return !stop.stop_requested();
     }
 
-    /// Gives @p window the bridge's latest anchor, once the slave is synced.
-    [[nodiscard]] auto bridge_warmed_up(BridgeStabilityWindow& window) -> bool
-    {
-        if (!gptp_session_->synced()) {
-            return false;
-        }
-        auto const& bridge = gptp_session_->bridge();
-        return window.add(bridge.last_anchor_gptp_ns(), bridge.rate_offset_ppt(), bridge.offset());
-    }
-
-    /// One poll of the warm-up, 50 ms at most: gPTP's sockets are served, and the tunnel's is
+    /// One poll of the wait, 50 ms at most: the reference is served, and the tunnel's socket is
     /// drained so the kernel's buffer does not back up. What is drained is discarded, since the
     /// clocks are not usable yet.
     void warmup_poll_once(RxContext const& rx_ctx)
@@ -1148,28 +1049,14 @@ class Session
         if ((rv < 0) && (errno == EINTR)) {
             return;
         }
-        auto const now = std::chrono::steady_clock::now();
-        for (auto const& pfd : fds) {
-            warmup_serve(pfd, now, rx_ctx);
-        }
-        gptp_periodic_tick(now);
-    }
-
-    void warmup_serve(pollfd const& pfd, std::chrono::steady_clock::time_point const now, RxContext const& rx_ctx)
-    {
-        if ((pfd.revents & POLLIN) == 0) {
-            return;
-        }
-        if (gptp_dispatch_if_owned(pfd.fd, now)) {
-            return;
-        }
-        if (pfd.fd == udp_.get()) {
+        reference_->service(realtime::read_monotonic_raw());
+        if (udp_readable(fds)) {
             drain(rx_ctx, /*usable=*/false);
         }
     }
 
-    /// One realtime-timer tick: tripwire wake-gate, drain gPTP + udp, periodic gPTP,
-    /// GPS-TAI training sample, and (when synced and past the TX cursor) send the next
+    /// One realtime-timer tick: tripwire wake-gate, the time reference's work, the udp
+    /// drain, and (when the clocks are usable and past the TX cursor) send the next
     /// primary packet, then the tripwire duration-gate. Extracted verbatim from the
     /// timer callback so run_realtime_with_adapter reads as setup + run + teardown; the
     /// former lambda captures are now explicit parameters. @p monitor_ptr is null when
@@ -1220,9 +1107,9 @@ class Session
         return tripwire_start_ns;
     }
 
-    /// Drain gPTP + udp non-blocking. timeout_ms=0 means "tell me what's
-    /// ready right now"; the timer already slept to the deadline. In ptp4l
-    /// mode the gPTP helpers are no-ops (gptp_session_ is empty).
+    /// Serve the reference and drain udp, non-blocking. timeout_ms=0 means
+    /// "tell me what's ready right now"; the timer already slept to the
+    /// deadline.
     /// @return The verdict on the clocks
     auto drain_ready(RxContext const& rx_ctx) noexcept -> bool
     {
@@ -1235,30 +1122,20 @@ class Session
     /// TX cursor.
     void send_if_due(TxContext const& tx_ctx, RxContext const& rx_ctx) noexcept
     {
-        // Use the bridge's live master-clock reading, not
-        // the event's scheduled.time. realtime::Timer's scheduled
-        // time is anchored to adapter.now_ns() at run_loop start and
-        // increments by period_ns each tick, but that anchor
-        // doesn't track mid-run clock steps (the gPTP slave's
-        // clock_settime fallback for large initial offsets
-        // bypasses the bridge offset; ptp4l-fed PHC step is
-        // similar). The live read is always in the current
-        // time domain — at the cost of a clock read per send,
-        // we get correct PT values even after a discontinuity.
-        // The TX cadence cursor stays in the master (bridge-now)
-        // domain. The stamped PT, however, MUST go through the same
-        // WireClock path from a RAW instant that RX (ctx.clock.wire_ns(rx_mraw))
-        // and the gps-tai training sampler (master_clock_.wire(pair.raw))
-        // use. Stamping it from consume_master()
-        // instead diverges from master_clock_.wire(now) by a large,
-        // PHC-epoch-dependent constant that does NOT cancel in fwd+rev
-        // (it produced an impossible negative cross-site RTT on a-e —
-        // see ptpclient_tai_translator_test tx_must_share_rx_master_source).
-        // In master mode clock_ and master_clock_ share one line, so
-        // this also makes RT-mode TX match the portable polling path
-        // (send_packet, which stamps via ctx.clock.wire(now)).
+        // Use the line's live master-clock reading, not the event's
+        // scheduled.time. realtime::Timer's scheduled time is anchored
+        // when its loop starts and increments by period_ns each tick,
+        // and that anchor does not follow a step of the master's clock
+        // mid-run. The live reading is always in the current time domain.
+        // The TX cadence cursor stays on the master's clock. The stamped
+        // PT, however, MUST come from the same TimeReference::wire() of a
+        // RAW instant that RX uses. Stamping it from consume_master()
+        // instead diverges from wire(now) by a large, PHC-epoch-dependent
+        // constant that does NOT cancel in fwd+rev (it produced an
+        // impossible negative cross-site RTT on a-e, see
+        // ptpclient_tai_translator_test tx_must_share_rx_master_source).
         if (tx_cursor_.due(consume_master())) {
-            send_stamped(tx_ctx, rx_ctx, read_now());
+            send_stamped(tx_ctx, rx_ctx, realtime::read_monotonic_raw());
         }
     }
 
@@ -1279,9 +1156,7 @@ class Session
 
     /// Templated body of run_realtime: builds the realtime::Timer,
     /// spawns the reporter thread, idle-waits for stop. The adapter
-    /// type encodes which clock source drives the timer (gptp-slave
-    /// or ptp4l); everything else (callback body, tripwire wiring,
-    /// reporter cadence) is identical across modes.
+    /// is the clock the timer sleeps on.
     template <typename AdapterT>
     void run_realtime_with_adapter(statusbar::itc::StopToken& stop, int64_t tx_interval_ns, AdapterT adapter)
     {
@@ -1292,9 +1167,6 @@ class Session
         TimerConfig tcfg = cfg_.wan_timer;
         tcfg.name = "udptun_rt";
         tcfg.period_ns = cfg_.wan_timer.period_ns;
-        // The ptp4l source's ptp.no-mlock reaches the timer too: it must not
-        // lock the process's memory that the setup was told to leave alone.
-        tcfg.lock_memory = wan_timer_locks_memory(cfg_.time_source, cfg_.wan_timer.lock_memory);
 
         // Optional tripwire monitor — owned here, lives until this
         // method returns. Callback captures by pointer (nullptr when
@@ -1363,18 +1235,15 @@ class Session
             print_timer_stats(timer);
         }
     }
-#endif
 
   public:
-    /// Diagnostic counters from the active time-source bridge's
-    /// AtomicTripleBuffer-protected state — `(rate, offset_ns)` for
-    /// ptp4l mode, `(offset, ppt, prev_gptp, prev_app)` for gptp-slave
-    /// mode. `overruns` counts publishes that overwrote a still-
-    /// unconsumed prior publish. Non-zero is expected and benign: the
-    /// sampler publishes at ~500 Hz while the RT-timer consumer reads
-    /// at ~8 kHz, so most "overruns" just mean the wan_timer didn't
-    /// happen to consume between two sample publishes. `available` is
-    /// false in realtime mode (no bridge at all).
+    /// How often the time reference's line to its master's clock was
+    /// published over a value that nobody had read yet, as the reference
+    /// reports it in quality(). More than none is expected and harmless:
+    /// a line is published some 500 times a second and the timer reads it
+    /// when it wakes, so most of these only say the timer did not happen
+    /// to read between two publishes. `available` is false for a reference
+    /// that keeps no such line, the system clock's for one.
     struct BridgeBufferStats
     {
         uint64_t overruns{0};
@@ -1382,32 +1251,19 @@ class Session
     };
     [[nodiscard]] auto bridge_buffer_stats() const noexcept -> BridgeBufferStats
     {
-#if defined(__linux__)
-        if (ptp4l_ctx_.has_value()) {
-            return {
-                .overruns = ptp4l_ctx_->bridge->regression_buffer_overruns(),
-                .available = true,
-            };
-        }
-        if (gptp_session_.has_value()) {
-            return {
-                .overruns = gptp_session_->bridge().rated_buffer_overruns(),
-                .available = true,
-            };
-        }
-#endif
-        return {};
+        auto const overruns = reference_->quality().line_overruns;
+        return {.overruns = overruns.value_or(0), .available = overruns.has_value()};
     }
 
-    /// Stop the gPTP slave and drain any RX packets still in flight at
-    /// shutdown. @p window is how long the drain lasts, typically the
-    /// value returned by `natural_drain()`. Idempotent for the gptp stop;
-    /// the drain terminates early on a second SIGINT (EINTR on poll).
+    /// Stop the time reference's own work and drain any RX packets still
+    /// in flight at shutdown. @p window is how long the drain lasts,
+    /// typically the value returned by `natural_drain()`. The drain
+    /// terminates early on a second SIGINT (EINTR on poll).
     void drain_after_stop(realtime::Nanoseconds const window)
     {
-        gptp_stop();
-        // The stopped slave's bridge still converts, coasting: packets in
-        // flight are measured for as long as it stays inside the limit.
+        reference_->stop();
+        // A stopped reference still converts, coasting: packets in flight
+        // are measured for as long as it stays inside the limit.
         bool const drain_synced = judge_clocks(realtime::read_monotonic_raw());
         RxContext const rx_ctx = build_rx_context();
         drain_inflight_after_stop(
@@ -1519,12 +1375,10 @@ class Session
     /// `std::nullopt` for run_polling or before `run()` finishes.
     /// Histograms are accumulated every tick regardless of `trace`, so
     /// the snapshot is always meaningful when present.
-#if defined(__linux__)
     [[nodiscard]] auto latest_wake_stats() const noexcept -> std::optional<statusbar::stats::AtomicWakeStats::Snapshot> const&
     {
         return latest_wake_stats_;
     }
-#endif
 
     [[nodiscard]] auto sent_count() const noexcept -> uint32_t { return sequence_.load(std::memory_order_relaxed); }
     [[nodiscard]] auto tx_failures() const noexcept -> uint64_t { return tx_failures_.load(); }
@@ -1631,76 +1485,11 @@ class Session
         print_live_report(std::cout);
     }
 
-    /// Wire the configured time source (gptp-slave, ptp4l, realtime)
-    /// into the session in a single place so the rest of the class
-    /// doesn't sprinkle `#if defined(__linux__)` everywhere. On
-    /// non-Linux platforms only the realtime path is supported;
-    /// gptp-slave and ptp4l fall back to it with a warning.
-    [[nodiscard]] auto bring_up_local_identity() -> std::optional<ieee::Eui48>
-    {
-#if defined(__linux__)
-        switch (cfg_.time_source.kind) {
-            case TimeSourceKind::GptpSlave:
-                return setup_local_identity(cfg_.time_source.identity, gptp_session_);
-            case TimeSourceKind::Ptp4l:
-                return bring_up_ptp4l();
-            case TimeSourceKind::Realtime:
-                return read_mac_for_non_gptp_modes();
-        }
-        return std::nullopt;
-#else
-        return read_mac_for_non_gptp_modes();
-#endif
-    }
-
-#if defined(__linux__)
-    [[nodiscard]] auto bring_up_ptp4l() -> std::optional<ieee::Eui48>
-    {
-        // Bound the wait for the ptp4l PHC bridge to become healthy. wait_for_healthy()
-        // has its timeout disabled by default (0) and was handed an always-false abort
-        // predicate, so an unhealthy /dev/ptp0 (e.g. ptp4l not disciplining the PHC) made
-        // it loop forever. Because bring_up_ptp4l() runs in the Session constructor —
-        // before run_normal() installs the stop signal and arms the --duration-s watchdog —
-        // that hang ignored both Ctrl-C and the run deadline while the already-bound UDP
-        // socket backed up (the 41-minute zombie holding the port). Fail fast: once the
-        // deadline passes is_shutdown() returns true, so setup_ptp_app_with_fallback()
-        // returns the error without falling back to the system clock, the ctor fails, and
-        // owlm exits non-zero.
-        constexpr auto health_timeout = std::chrono::seconds{30};
-        auto const health_deadline = std::chrono::steady_clock::now() + health_timeout;
-        auto ctx_or = ptpclient::setup_ptp_app_with_fallback(
-            cfg_.time_source.ptp4l, [health_deadline]() noexcept { return std::chrono::steady_clock::now() >= health_deadline; });
-        if (!ctx_or) {
-            logging::console().error("ptp4l: setup_ptp_app_with_fallback failed: {}", logging::embed<48>(ctx_or.error().message()));
-            return std::nullopt;
-        }
-        ptp4l_ctx_.emplace(std::move(*ctx_or));
-        return read_mac_for_non_gptp_modes();
-    }
-#endif
-
-    [[nodiscard]] auto read_mac_for_non_gptp_modes() -> std::optional<ieee::Eui48>
-    {
-        std::string iface = cfg_.time_source.mac_interface;
-#if defined(__linux__)
-        if (iface.empty()) {
-            iface = cfg_.time_source.identity.fallback_interface.empty()
-                ? cfg_.time_source.identity.gptp_session_config.interface
-                : cfg_.time_source.identity.fallback_interface;
-        }
-#else
-        if (iface.empty()) {
-            iface = cfg_.time_source.identity.fallback_interface;
-        }
-#endif
-        return read_mac_from_interface(iface);
-    }
-
-    /// Bring up the time source, learn the local MAC and let the caller's
-    /// builder name the session's TX identities from it.
+    /// Learn the local MAC from the configured interface and let the
+    /// caller's builder name the session's TX identities from it.
     void adopt_identity(IdentityBuilder const& build_identity)
     {
-        auto mac = bring_up_local_identity();
+        auto mac = read_mac_from_interface(cfg_.mac_interface);
         if (!mac) {
             statusbar::throw_or_abort(std::errc::io_error, "local identity setup failed");
         }
@@ -1710,69 +1499,35 @@ class Session
         my_pair_id_ = built.second;
     }
 
-    /// The wire timeline: the master's line, the GPS-TAI mapping on top of
-    /// it when configured, and the gate that judges both clocks.
+    /// The wire timeline is the time reference's, and the gate judges what
+    /// the reference says it has: a master link, the system clock, or both.
     void setup_wire_clock()
     {
-        master_clock_.line = build_wire_line();
-        if (cfg_.wire_clock_gps_tai) {
-            compose_gps_tai_clock();
-        } else {
-            clock_.line = master_clock_.line;
-        }
+        clock_.line = [reference = reference_](realtime::MonotonicRawClock::time_point const raw) noexcept {
+            return reference->wire(raw);
+        };
+        TimeReferenceQuality const has = reference_->quality();
+        has_link_ = has.has_link;
         clock_gate_ = ClockGate{ClockGate::Config{
             .max_link_error_ns = cfg_.max_clock_error_ns,
             .max_utc_error_ns = cfg_.max_utc_error_ns,
-            .has_link = has_master_link(),
-            .tracks_utc = cfg_.wire_clock_gps_tai || !has_master_link()}};
-    }
-
-    void compose_gps_tai_clock()
-    {
-        tai_translator_ = ptpclient::GpsTaiTranslator{ptpclient::GpsTaiTranslator::Config{
-            .tai_minus_utc_ns = cfg_.tai_minus_utc_ns,
-        }};
-        // Master to TAI on top of the master's line. Until the mapping has
-        // its first pair the time is the master's own, and
-        // tai_sample_tick() feeds one on the first loop tick, before any TX.
-        clock_.line = make_gps_tai_line(master_clock_, tai_translator_);
+            .has_link = has.has_link,
+            .tracks_utc = has.tracks_utc}};
     }
 
     /// Empties the tunnel's socket. With a master link every datagram of the
     /// drain is received at the instant the drain began, which is read here
     /// (see drain_rx). Where the wire is stamped from the system clock, each
-    /// datagram is received at a reading of that clock taken after it left
-    /// the socket: a reading taken before could be earlier than the stamp
-    /// of a packet that was sent, and arrived, while the drain ran.
+    /// datagram is received at an instant read after it left the socket: one
+    /// read before could be earlier than the stamp of a packet that was
+    /// sent, and arrived, while the drain ran.
     void drain(RxContext const& rx_ctx, bool const usable) noexcept
     {
-        if (has_master_link()) {
+        if (has_link_) {
             drain_rx(codec_, rx_ctx, usable, realtime::read_monotonic_raw());
             return;
         }
-        drain_rx(codec_, rx_ctx, usable, [this]() noexcept { return read_now(); });
-    }
-
-    /// The loop's reading of CLOCK_MONOTONIC_RAW, for what it stamps next.
-    /// Where the wire is stamped from the system clock, the two clocks are
-    /// read together and the pair is told to the wire clock, so that the
-    /// wire time at the instant returned is the system clock's reading. On
-    /// the packet thread only.
-    [[nodiscard]] auto read_now() noexcept -> realtime::MonotonicRawClock::time_point
-    {
-        if (has_master_link()) {
-            return realtime::read_monotonic_raw();
-        }
-        realtime::ClockSample<realtime::UtcClock> const pair = read_system_pair();
-        system_line_.tell(pair);
-        return pair.raw;
-    }
-
-    /// The system clock and CLOCK_MONOTONIC_RAW read together, with how well
-    /// the system clock says it is known.
-    [[nodiscard]] auto read_system_pair() const noexcept -> realtime::ClockSample<realtime::UtcClock>
-    {
-        return realtime::read_clock_sample([]() noexcept { return realtime::read_utc(); }, utc_tracker_.quality());
+        drain_rx(codec_, rx_ctx, usable, []() noexcept { return realtime::read_monotonic_raw(); });
     }
 
     void arm_timers()
@@ -1786,126 +1541,45 @@ class Session
         report_timer_.arm(instant_after(start_, report_interval), report_interval);
     }
 
-    /// The master's line for the configured time source. Without a master
-    /// link the wire is stamped from the system clock, through the pair
-    /// read_now() tells.
-    [[nodiscard]] auto build_wire_line() -> WireClock::Line
-    {
-#if defined(__linux__)
-        if (gptp_session_.has_value() && (cfg_.time_source.kind == TimeSourceKind::GptpSlave)) {
-            return make_gptp_slave_line(gptp_session_->bridge());
-        }
-        if (ptp4l_ctx_.has_value() && (cfg_.time_source.kind == TimeSourceKind::Ptp4l)) {
-            return make_ptp4l_line(*ptp4l_ctx_->bridge);
-        }
-#endif
-        return make_system_clock_line(system_line_);
-    }
-
-    /// Whether a master clock link exists: the gPTP slave's bridge or the
-    /// ptp4l PHC bridge. The realtime time source has none.
-    [[nodiscard]] auto has_master_link() const noexcept -> bool
-    {
-#if defined(__linux__)
-        return gptp_session_.has_value() || ptp4l_ctx_.has_value();
-#else
-        return false;
-#endif
-    }
-
-    /// How well the master link is known now. It is refreshed at each
-    /// synchronization and coasts in between and through a loss, so this
-    /// never says "unsynchronized": it says how large the error may be.
-    /// It is the quality of the line the wire clock stamps with: for the
-    /// gPTP slave that is the bridge's offset-only line, gptp_offset_line()
-    /// (see make_gptp_slave_translator), which drifts at the whole rate
-    /// offset once Syncs stop.
-    [[nodiscard]] auto link_quality() const noexcept -> realtime::ClockQuality
-    {
-#if defined(__linux__)
-        if (gptp_session_.has_value()) {
-            return gptp_session_->bridge().gptp_offset_line().load().quality;
-        }
-        if (ptp4l_ctx_.has_value()) {
-            return ptp4l_ctx_->bridge->phc_line().load().quality;
-        }
-#endif
-        return {};
-    }
-
     /// Judge the session's clocks against its limits at @p now, on the
     /// packet thread. This is the session's one question about its time
-    /// source; it replaces the protocol's synchronized flag.
+    /// reference; it replaces the protocol's synchronized flag.
     /// @return Whether the session may measure and transmit
     auto judge_clocks(realtime::MonotonicRawClock::time_point const now) noexcept -> bool
     {
-        sample_utc(now);
-        bool const usable = clock_gate_.judge(link_quality(), utc_tracker_.quality(), now);
-        follow_link_timeline(now);
-        publish_clock_report(now);
+        TimeReferenceQuality const quality = reference_->quality();
+        bool const usable = clock_gate_.judge(quality.link, quality.utc, now);
+        publish_clock_report(now, quality);
         return usable;
     }
 
-    /// Keep the GPS-TAI mapping to the master link it was learned from. A
-    /// link on a new timeline (a new grandmaster, a step) has a new offset
-    /// from the system clock: what the filter learned is dropped. A link
-    /// that is usable and has no mapping yet gets its first sample here,
-    /// before anything is stamped through it. No-op unless wire_clock_gps_tai.
-    void follow_link_timeline(realtime::MonotonicRawClock::time_point const now) noexcept
-    {
-        if (!cfg_.wire_clock_gps_tai) {
-            return;
-        }
-        if (clock_gate_.link_timeline_changed()) {
-            tai_translator_.reset();
-        }
-        if (clock_gate_.link_usable() && !tai_translator_.has_sample()) {
-            take_tai_sample(now);
-        }
-    }
-
-    /// The system clock's own report of its error, read once a second when
-    /// the wire timeline is made from that clock.
-    void sample_utc(realtime::MonotonicRawClock::time_point const now) noexcept
-    {
-        if (!clock_gate_.tracks_utc() || (now < next_utc_sample_)) {
-            return;
-        }
-        next_utc_sample_ = instant_after(now, UTC_SAMPLE_INTERVAL);
-        utc_tracker_.sample();
-    }
-
-    void publish_clock_report(realtime::MonotonicRawClock::time_point const now) noexcept
+    /// The gate's report and the mapping's figures, for the reporter thread.
+    void publish_clock_report(realtime::MonotonicRawClock::time_point const now, TimeReferenceQuality const& quality) noexcept
     {
         if (now < next_clock_report_) {
             return;
         }
         next_clock_report_ = instant_after(now, LOSS_SNAPSHOT_INTERVAL);
         ClockReport report = clock_gate_.report();
-        report.tai_self_corrections = tai_translator_.self_corrections();
+        report.tai_self_corrections = quality.mapping_self_corrections;
         clock_report_.publish(report);
+        last_tai_shift_ns_.publish(quality.mapping_shift.count());
     }
 
-    /// Reads master time now once, a RAW read through the active
-    /// bridge's line (the gPTP slave's rated line, or ptp4l's PHC line),
-    /// and caches the result in cached_master_ns_ as a side effect so
-    /// multi-reader callers can read it race-free. May only be
-    /// called from one thread at a time, the cache's one writer: the
-    /// writer transfers between the main thread (during setup /
+    /// Reads master time now once, a RAW read through the time
+    /// reference's timer line, and caches the result in cached_master_ns_
+    /// as a side effect so multi-reader callers can read it race-free. May
+    /// only be called from one thread at a time, the cache's one writer:
+    /// the writer transfers between the main thread (during setup /
     /// shutdown) and the wan_timer thread (during steady-state
-    /// operation). The clock's first instant in realtime mode (no master).
+    /// operation). The clock's first instant where the reference has no
+    /// such line.
     [[nodiscard]] auto consume_master() noexcept -> MasterClock::time_point
     {
         MasterClock::time_point value{};
-#if defined(__linux__)
-        if (gptp_session_.has_value()) {
-            realtime::LineClock<MasterClock> const gptp{gptp_session_->bridge().gptp_line()};
-            value = gptp.from_raw(realtime::read_monotonic_raw()).time;
-        } else if (ptp4l_ctx_.has_value()) {
-            realtime::LineClock<MasterClock> const phc{ptp4l_ctx_->bridge->phc_line()};
-            value = phc.from_raw(realtime::read_monotonic_raw()).time;
+        if (TimeReference::TimerLine const* const line = reference_->timer_line(); line != nullptr) {
+            value = realtime::LineClock<MasterClock>{*line}.from_raw(realtime::read_monotonic_raw()).time;
         }
-#endif
         cached_master_ns_.publish(MasterClock::to_ns(value));  // a count: the reports print it
         return value;
     }
@@ -1918,22 +1592,9 @@ class Session
     /// before the first consume_master() call.
     [[nodiscard]] auto cached_master_ns() const noexcept -> int64_t { return cached_master_ns_.load(); }
 
-    /// GPS-TAI sampler: rate-limited (4 Hz) paired read of the master
-    /// timeline vs CLOCK_REALTIME, fed to the Kalman translator. The
-    /// realtime reads bracket the master read; their midpoint is the
-    /// paired UTC instant. Runs on the loop thread (RT callback or
-    /// polling loop) so the translator stays single-threaded. The
-    /// master read goes through master_clock_ (mraw→master mapping; no
-    /// PHC syscall in ptp4l mode), the same timeline the RX path and
-    /// the RT scheduler use. No-op unless wire_clock_gps_tai, and while the
-    /// master link is outside its limit.
-    /// The packet thread's periodic bookkeeping: the TAI sampler and the live
-    /// report's loss snapshot.
-    void periodic_samples(realtime::MonotonicRawClock::time_point const now) noexcept
-    {
-        tai_sample_tick(now);
-        publish_loss_snapshot(now);
-    }
+    /// The packet thread's periodic bookkeeping: the live report's loss
+    /// snapshot.
+    void periodic_samples(realtime::MonotonicRawClock::time_point const now) noexcept { publish_loss_snapshot(now); }
 
     /// The live report's TX-side figures, taken here on the thread that owns
     /// the TX history and the redundancy tracker and published whole for the
@@ -1958,104 +1619,18 @@ class Session
              .latest_pt = WireTimeline::from_ns((last_rx != 0) ? last_rx : last_tx_pt_.load())}));
     }
 
-    void tai_sample_tick(realtime::MonotonicRawClock::time_point const now) noexcept
-    {
-        // A master link outside its limit is not learned from: its time
-        // may be anything, and the filter would carry that into the
-        // mapping long after the link came back.
-        if (!cfg_.wire_clock_gps_tai || (now < next_tai_sample_) || !clock_gate_.link_usable()) {
-            return;
-        }
-        take_tai_sample(now);
-    }
-
-    /// One paired reading of the master timeline and the system clock into
-    /// the GPS-TAI translator, on the loop thread.
-    void take_tai_sample(realtime::MonotonicRawClock::time_point const now) noexcept
-    {
-        next_tai_sample_ = instant_after(now, TAI_SAMPLE_INTERVAL);
-        learn_tai(read_system_pair());
-    }
-
-    /// Told form of the above: @p pair is the system clock and
-    /// CLOCK_MONOTONIC_RAW as they were read together. The master's time at
-    /// that instant and the system clock's reading go to the GPS-TAI
-    /// mapping, with how well each is known.
-    void learn_tai(realtime::ClockSample<realtime::UtcClock> const& pair) noexcept
-    {
-        if (!has_master_link()) {
-            system_line_.tell(pair);  // the master is the system clock: its time at the pair is the pair's
-        }
-        BoundedWireTime const master = master_clock_.wire(pair.raw);
-        ptpclient::GpsTaiPairQuality const quality{
-            .accuracy = accuracy_sum(pair.reading.accuracy, master.accuracy),
-            .drift_bound_ppb = utc_tracker_.quality().drift_bound_ppb,
-            .epoch = pair.reading.epoch};
-        // A pair the mapping refuses changes nothing in it; the next one comes a quarter of a second later.
-        (void)tai_translator_.add_sample(master.time, pair.reading.time, quality);
-        // Race-free view of the master→TAI shift for the reporter thread
-        // (which must not touch the single-threaded Kalman state).
-        int64_t const master_ns = WireTimeline::to_ns(master.time);
-        last_tai_shift_ns_.publish(tai_translator_.tai_ns(master_ns) - master_ns);
-    }
-
+    /// What poll() waits on: the tunnel's socket and the time reference's.
     [[nodiscard]] auto build_session_pollfds() noexcept -> SessionPollFds
     {
-#if defined(__linux__)
-        return build_pollfds(gptp_session_, udp_.get());
-#else
-        return build_pollfds_udp_only(udp_.get());
-#endif
-    }
-
-    [[nodiscard]] auto gptp_dispatch_if_owned(int fd, std::chrono::steady_clock::time_point now) -> bool
-    {
-#if defined(__linux__)
-        if (gptp_session_.has_value() && gptp_session_->owns_fd(fd)) {
-            gptp_session_->dispatch(fd, now);
-            return true;
-        }
-        return false;
-#else
-        (void)fd;
-        (void)now;
-        return false;
-#endif
-    }
-
-    void gptp_periodic_tick(std::chrono::steady_clock::time_point now)
-    {
-#if defined(__linux__)
-        if (gptp_session_.has_value()) {
-            gptp_session_->tick(now);
-        }
-#else
-        (void)now;
-#endif
-    }
-
-    void gptp_stop()
-    {
-#if defined(__linux__)
-        if (gptp_session_.has_value()) {
-            gptp_session_->stop();
-        }
-#endif
+        return build_pollfds(udp_.get(), reference_->wait_on());
     }
 
     SessionConfig cfg_;
     C codec_;
-#if defined(__linux__)
-    // gPTP slave session is owned in place — SlaveSession is non-movable
-    // (deletes both copy and move), so its address must stay stable for
-    // Session's lifetime. setup_local_identity emplaces into this
-    // optional during construction.
-    std::optional<gptp::SlaveSession> gptp_session_{};
-    // Ptp4l mode owns a PtpAppContext (client + bridge + sampling
-    // guard). Mutually exclusive with gptp_session_; only one of the
-    // two is populated based on cfg_.time_source.kind.
-    std::optional<ptpclient::PtpAppContext> ptp4l_ctx_{};
-#endif
+    /// Where absolute time comes from. Not owned: it outlives the session.
+    TimeReference* reference_;
+    /// Whether the reference has a master link, as it said at construction.
+    bool has_link_{false};
     // Updated by consume_master(); read by cached_master_ns().
     // Decouples the SPSC bridge consumer (wan_timer or main during
     // setup/shutdown) from multi-reader callers (reporter thread,
@@ -2065,24 +1640,9 @@ class Session
     TxIdentityPair tx_state_{};
     ieee::Eui64 my_pair_id_{};
     WireClock clock_{};
-    /// The system clock against CLOCK_MONOTONIC_RAW, told by read_now()
-    /// where the wire is stamped from it (no master link). Only touched on
-    /// the loop thread.
-    SystemClockLine system_line_{};
-    /// Inner mraw→master mapping (gPTP slave / ptp4l bridge / realtime).
-    /// When wire_clock_gps_tai is off, clock_ holds the same line;
-    /// when on, clock_ composes tai_translator_ on top of this.
-    WireClock master_clock_{};
-    /// GPS-TAI translator state. Only touched on the loop thread (RT
-    /// callback or polling loop): tai_sample_tick() feeds it and the clock_
-    /// closure reads it. No cross-thread use.
-    ptpclient::GpsTaiTranslator tai_translator_{};
-    realtime::MonotonicRawClock::time_point next_tai_sample_{};
-    static constexpr realtime::Nanoseconds TAI_SAMPLE_INTERVAL{250'000'000};  // 4 Hz
-    /// (TAI − master) as of the last sampler update. Published for the
-    /// reporter thread so the live report can show wire-timeline time
-    /// without touching the Kalman state. 0 until the first sample (and
-    /// always 0 with wire_clock_gps_tai off).
+    /// What the time reference's mapping to TAI adds to the master's time,
+    /// as the reference last said. Published for the reporter thread so the
+    /// live report can show wire-timeline time. 0 without a mapping.
     statusbar::itc::Published<int64_t> last_tai_shift_ns_{};
     /// The live report's TX-side figures as the packet thread last published
     /// them (publish_loss_snapshot); the reporter thread consumes.
@@ -2092,10 +1652,6 @@ class Session
     /// The session's clocks against its limits. Packet thread only; the
     /// reporter reads what it publishes in clock_report_.
     ClockGate clock_gate_{};
-    realtime::UtcClockQualityTracker utc_tracker_{realtime::UtcClockQualityTracker::Config{
-        .drift_bound_ppb = cfg_.utc_holdover_drift_ppb, .fixed_error = realtime::Nanoseconds{cfg_.utc_fixed_error_ns}}};
-    realtime::MonotonicRawClock::time_point next_utc_sample_{};
-    static constexpr realtime::Nanoseconds UTC_SAMPLE_INTERVAL{1'000'000'000};  // the system updates its figure once a second
     statusbar::itc::AtomicTripleBuffer<ClockReport> clock_report_{};
     realtime::MonotonicRawClock::time_point next_clock_report_{};
     net::SocketAddress peer_{};
@@ -2134,12 +1690,10 @@ class Session
     /// signals the writer to drain and exit; `csv_writer_error_` holds
     /// the first errno seen (0 = healthy). All addresses are stable for
     /// the run since Session is non-movable; RxContext borrows pointers.
-#if defined(__linux__)
     /// Final snapshot of the realtime timer's wake/duration stats. Set
     /// at the end of run_realtime_with_adapter (after timer.stop), so
     /// callers can read it once `run()` has returned.
     std::optional<statusbar::stats::AtomicWakeStats::Snapshot> latest_wake_stats_{};
-#endif
     // Per-packet CSV/colbin recorder (SPSC ring + writer thread). Declared last so it
     // is the last member constructed (thread starts after everything it might race) and
     // the first destroyed (thread stops before the state it reads goes away).

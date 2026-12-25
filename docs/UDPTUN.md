@@ -26,7 +26,13 @@ inter-site tunnel (`udptun_aaf_v1_codec.hpp`, used by
 | `udptun_session_helpers.{hpp,cpp}` | Linux helpers — `bind_to_device`, `is_ipv4_multicast`, `configure_multicast`, `build_pollfds`, `rtt_grace_ns` |
 | `udptun_reflect.hpp` | `ReflectStats`, `ReflectConfig`, `print_reflect_summary`, `drain_reflect_rx<C>`, `run_reflect<C>` |
 | `udptun_report.{hpp,cpp}` | `TxLossStats`, `RedundancyDisplayStats`, `print_live_report`, `print_final_summary` |
-| `udptun_identity.{hpp,cpp}` | `LocalIdentityConfig`, `setup_local_identity`, `TxIdentityPair`, `print_eui64_banner` |
+| `udptun_identity.{hpp,cpp}` | `read_mac_from_interface`, `TxIdentityPair`, `print_eui64_banner` |
+| `udptun_time_reference.{hpp,cpp}` | `TimeReference`, `TimeReferenceQuality`, `TimeReferenceMenu`: where a session's absolute time comes from |
+| `udptun_system_clock.{hpp,cpp}` | `SystemClock`, `KernelSystemClock`, `SystemClockWatch`: the system clock as a reference reads it |
+| `udptun_system_clock_reference.{hpp,cpp}` | the `realtime` reference: the system clock |
+| `udptun_gptp_slave_reference.{hpp,cpp}` | the `gptp-slave` reference: this program's own gPTP slave (build option) |
+| `udptun_ptp4l_reference.{hpp,cpp}` | the `ptp4l` reference: a PHC that ptp4l keeps (build option) |
+| `udptun_gps_tai_reference.{hpp,cpp}` | `GpsTaiReference`: another reference's time mapped to TAI through the system clock |
 | `udptun_clock_gate.{hpp,cpp}` | `ClockGate`, `ClockReport`, `print_clock_report`, `DEFAULT_MAX_CLOCK_ERROR_NS`: the session's verdict on its master link and on the system clock |
 | `udptun_wire_clock.hpp` | `WireClock`, `monotonic_raw_ns`, `realtime_ns` |
 | `udptun_stats.{hpp,cpp}` | `LatencyStats`, `percentile_from_histogram` |
@@ -97,12 +103,11 @@ distinguished by EUI-64 mid bytes).
 
 A consumer wires up:
 
-1. Resolve the local identity (gPTP slave session if available, MAC
-   read otherwise):
+1. Make the time reference and read the MAC address that names this
+   end. A `udptun::Session` does both steps 3 to 6 itself and takes the
+   reference and the interface to read (see "Time references" below):
    ```cpp
-   udptun::LocalIdentityConfig idcfg{ /* no_gptp, fallback_iface, gptp_session_config */ };
-   std::optional<gptp::SlaveSession> session;
-   auto local_mac = udptun::setup_local_identity(idcfg, session);
+   auto local_mac = udptun::read_mac_from_interface("eth0");
    ```
 
 2. Build the TX identity pair (primary and redundant):
@@ -229,6 +234,43 @@ the slot indexed by their PT regardless of arrival order.
   directly. Both endpoints rely on NTP for rough alignment — fine for
   ms-level RTT, acceptable for one-way LAN measurement.
 
+### Time references
+
+A session measures every interval on `CLOCK_MONOTONIC_RAW`, which it reads
+itself. Absolute time it is handed: a `udptun::TimeReference`
+(`udptun_time_reference.hpp`) that the program makes and owns, and the
+session's constructor takes. The session asks it four things:
+
+- `wire(raw)`: the wire time at a RAW instant, its worst-case error, and
+  the timeline it is on;
+- `service(raw)`, once in each pass of the loop: the reference serves its
+  own sockets and takes a reading when one is due;
+- `quality()`: how well it is known now, which the session's gate judges;
+- `ready()`: whether it has settled enough for the realtime loop to start.
+
+The session builds no time source and reads no absolute clock. The
+references do:
+
+| Name | Reference | Built when |
+|---|---|---|
+| `gptp-slave` | this program's own gPTP slave, read through its bridge | `STATUSBAR_AVB_UDPTUN_GPTP_SLAVE_REFERENCE` (on by default on Linux) |
+| `ptp4l` | a PHC that ptp4l keeps, read through a regression bridge | `STATUSBAR_AVB_UDPTUN_PHC_REFERENCE` (on by default on Linux) |
+| `realtime` | the system clock | always |
+
+`GpsTaiReference` wraps any of them and maps its time to TAI through pairs
+of that time and the system clock.
+
+A program offers what its build has to a `TimeReferenceMenu`
+(`offer_gptp_slave_reference()`, `offer_ptp4l_reference()`,
+`offer_system_clock_reference()`) and its configuration picks one by name.
+With an option off, the offer function is still there and offers nothing,
+so the program is written once; asking for a name that was not offered is
+an error, and `TimeReferenceMenu::names()` says what could be asked for.
+
+A reference with a line for a timer to sleep on (`timer_line()`: the gPTP
+slave and the PHC) lets the session run its realtime loop; without one the
+session polls.
+
 ### When the session trusts its clocks
 
 A session does not ask its time source whether it is synchronized. It asks
@@ -238,9 +280,12 @@ how large the worst-case error is and compares that with its configuration
 | `SessionConfig` field | Default | Clock judged |
 |---|---|---|
 | `max_clock_error_ns` | 100 000 (100 µs) | the master link: the gPTP slave's bridge or the ptp4l PHC bridge. Negative takes any bounded link; 0 is met by no link |
-| `max_utc_error_ns` | 0 (reported, not enforced) | the system clock, when the wire timeline is made from it (`wire_clock_gps_tai`, or the realtime time source). On this field alone 0 is not a limit of zero |
-| `utc_holdover_drift_ppb` | 15 000 | how fast the system clock's error grows from its time daemon's last update |
-| `utc_fixed_error_ns` | 0 | an error of the system clock that its own report does not show, added to its bound at every update: what lies between the time source and this clock |
+| `max_utc_error_ns` | 0 (reported, not enforced) | the system clock, when the time reference makes the wire timeline from it (the GPS-TAI reference, or the `realtime` reference). On this field alone 0 is not a limit of zero |
+
+How fast the system clock's error grows, and the error its own report does
+not show, are settings of the references that read that clock
+(`SystemClockReferenceSettings`, `GpsTaiReferenceSettings`): 15 000 ppb and 0
+by default.
 
 Inside its limits the session measures and transmits; outside them it does
 neither, exactly as it used to while unsynchronized. The difference is when
@@ -250,9 +295,10 @@ when the error passes the limit. `Session::clock_report()` returns the
 current bounds and the record of excursions, and `print_clock_report()`
 writes them as the report's last line.
 
-The GPS-TAI mapping (`wire_clock_gps_tai`) is learned from the master link, so
-it follows the link's verdict. While the link is outside its limit no sample
-is fed to the filter. When the link moves to another timeline (a new
+The GPS-TAI mapping (`GpsTaiReference`) is learned from the master link, so
+it follows the link's verdict, which the reference reaches itself with the
+session's own limit (`GpsTaiReferenceSettings::max_link_error`). While the
+link is outside its limit no sample is fed to the filter. When the link moves to another timeline (a new
 grandmaster, a step) what the filter learned is dropped, and the first sample
 of the new timeline is taken before anything is stamped through the mapping.
 `ClockReport::tai_self_corrections` counts the times the filter found its

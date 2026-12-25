@@ -14,7 +14,6 @@
 
 #include "statusbar/net/net.hpp"
 #include "statusbar/sg14/inplace_vector.h"
-#include "statusbar/udptun/udptun_time_source.hpp"
 #include "statusbar/udptun/udptun_wire_time.hpp"
 
 #include <poll.h>
@@ -28,12 +27,6 @@
 #include <string>
 
 #include <sys/socket.h>
-
-#if defined(__linux__)
-namespace statusbar::gptp {
-class SlaveSession;
-}
-#endif
 
 namespace statusbar::udptun {
 
@@ -100,20 +93,15 @@ using SetSocketOptionFn = int (*)(int fd, int level, int name, void const* value
 [[nodiscard]] auto configure_multicast(
     int fd, std::string const& iface, net::SocketAddress const& group, int ttl, SetSocketOptionFn set_option) -> bool;
 
-/// The pollfd set for one session loop iteration. Capped at 2 (gptp +
-/// udp); the templated session loop drives its periodic ticks via
-/// DeadlineTimer rather than additional poll fds.
-using SessionPollFds = sg14::inplace_vector<pollfd, 2>;
+/// The pollfd set for one session loop iteration: the tunnel's socket and
+/// the sockets of the session's time reference. The session's periodic
+/// ticks come from DeadlineTimer, not from more poll fds.
+using SessionPollFds = sg14::inplace_vector<pollfd, 4>;
 
-#if defined(__linux__)
-/// Build the pollfd set for a session loop iteration. Order is:
-/// gPTP session fds (if any), then udp_fd.
-[[nodiscard]] auto build_pollfds(std::optional<gptp::SlaveSession> const& session, int udp_fd) noexcept -> SessionPollFds;
-#endif
-
-/// gPTP-less variant for non-Linux builds and Linux --no-gptp runs.
-/// Always returns exactly one entry: udp_fd.
-[[nodiscard]] auto build_pollfds_udp_only(int udp_fd) noexcept -> SessionPollFds;
+/// Build the pollfd set for a session loop iteration: @p udp_fd first, so
+/// it is always there, then as many of @p reference_fds as there is room
+/// for.
+[[nodiscard]] auto build_pollfds(int udp_fd, std::span<int const> reference_fds) noexcept -> SessionPollFds;
 
 /// Choose a grace window for "missing" packet accounting based on the
 /// observed max RTT. Two RTTs of headroom catches normal jitter while
@@ -175,25 +163,6 @@ using SessionPollFds = sg14::inplace_vector<pollfd, 2>;
 {
     auto const lateness = realtime::checked_subtract(arrival.time_since_epoch(), presentation_time.time_since_epoch());
     return lateness ? realtime::checked_add(*lateness, added) : std::nullopt;
-}
-
-/// Whether the WAN timer's thread locks the process's memory when it
-/// starts (realtime::TimerConfig::lock_memory). @p wan_timer_lock_memory
-/// is the timer's own setting (wan_timer.lock_memory). With the ptp4l time
-/// source, memory locking is the PTP setup's: it locks the whole process
-/// once unless told not to (ptp.no-mlock), and a timer that locked again
-/// behind that flag would undo it, so the flag rules there. The other
-/// sources have no such step and the timer's own setting stands.
-[[nodiscard]] inline auto wan_timer_locks_memory(TimeSourceConfig const& time_source, bool const wan_timer_lock_memory) noexcept
-    -> bool
-{
-#if defined(__linux__)
-    if (time_source.kind == TimeSourceKind::Ptp4l) {
-        return wan_timer_lock_memory && time_source.ptp4l.lock_memory;
-    }
-#endif
-    (void)time_source;
-    return wan_timer_lock_memory;
 }
 
 /// The warm-up rule for a gPTP slave's time bridge: it is stable once the window is full of

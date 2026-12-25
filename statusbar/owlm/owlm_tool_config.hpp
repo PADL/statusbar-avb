@@ -4,36 +4,32 @@
 // SPDX-License-Identifier: MIT
 
 // owlm_tool_config — Config struct, CLI parsing, and helpers that
-// map a Config into udptun::SessionConfig / TimeSourceConfig.
-//
-// Linux-only because the embedded types (realtime::TimerConfig,
-// realtime::TraceConfig, gptp::Profile-coupled session config,
-// ptpclient::PtpAppConfig, the udptun time-source flavours) come from
-// Linux-only modules. When/if those gain macOS support or stand-ins,
-// the guard here can be relaxed and a portable subset can compile on
-// other platforms. See docs/OWLM.md for the protocol/CLI spec.
+// map a Config into udptun::SessionConfig and the time references' settings.
+// See docs/OWLM.md for the protocol/CLI spec.
 
-#if defined(__linux__)
+#include "statusbar/args/args_spec.hpp"
+#include "statusbar/gptp/gptp_config.hpp"
+#include "statusbar/ptpclient/ptpclient_setup.hpp"
+#include "statusbar/realtime/realtime_timer_config.hpp"
+#include "statusbar/realtime/realtime_tripwire.hpp"
+#include "statusbar/safe_arith/safe_arith.hpp"
+#include "statusbar/udptun/udptun_gps_tai_reference.hpp"
+#include "statusbar/udptun/udptun_gptp_slave_reference.hpp"
+#include "statusbar/udptun/udptun_ptp4l_reference.hpp"
+#include "statusbar/udptun/udptun_session.hpp"
+#include "statusbar/udptun/udptun_system_clock_reference.hpp"
+#include "statusbar/udptun/udptun_time_reference.hpp"
+#include "statusbar/udptun/udptun_time_setting.hpp"
 
-#    include "statusbar/args/args_spec.hpp"
-#    include "statusbar/gptp/gptp_config.hpp"
-#    include "statusbar/ptpclient/ptpclient_setup.hpp"
-#    include "statusbar/realtime/realtime_timer_config.hpp"
-#    include "statusbar/realtime/realtime_tripwire.hpp"
-#    include "statusbar/safe_arith/safe_arith.hpp"
-#    include "statusbar/udptun/udptun_session.hpp"
-#    include "statusbar/udptun/udptun_time_setting.hpp"
-#    include "statusbar/udptun/udptun_time_source.hpp"
-
-#    include <algorithm>
-#    include <array>
-#    include <chrono>
-#    include <cstdint>
-#    include <ctime>
-#    include <limits>
-#    include <optional>
-#    include <string>
-#    include <string_view>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <ctime>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace statusbar::owlm::tool {
 
@@ -51,17 +47,6 @@ enum class Mode
 [[nodiscard]] inline auto parse_profile(std::string_view s) noexcept -> ::statusbar::gptp::Profile
 {
     return (s == "automotive") ? ::statusbar::gptp::Profile::AvnuAutomotive : ::statusbar::gptp::Profile::Standard;
-}
-
-[[nodiscard]] inline auto parse_time_source(std::string_view s) noexcept -> ::statusbar::udptun::TimeSourceKind
-{
-    if (s == "ptp4l") {
-        return ::statusbar::udptun::TimeSourceKind::Ptp4l;
-    }
-    if (s == "realtime") {
-        return ::statusbar::udptun::TimeSourceKind::Realtime;
-    }
-    return ::statusbar::udptun::TimeSourceKind::GptpSlave;
 }
 
 struct Config
@@ -173,13 +158,13 @@ struct Config
     /// stop flag the signal handlers raise; drain, summary, and CSV
     /// flush all run as usual).
     double duration_s{0.0};
-    /// Wire-time source selector. `gptp-slave` (default) uses
-    /// statusbar's own pure-C++ gPTP slave; `ptp4l` consumes a kernel
-    /// PHC kept in sync by an external ptp4l/phc2sys daemon (mirrors
-    /// rttest_send_avtp's --use-ptp-clock path); `realtime` skips any
-    /// master clock and stamps with CLOCK_REALTIME (replaces the old
-    /// --no-gptp flag).
-    ::statusbar::udptun::TimeSourceKind time_source{::statusbar::udptun::TimeSourceKind::GptpSlave};
+    /// The name of the time reference the wire time comes from.
+    /// `gptp-slave` (default) is statusbar's own pure-C++ gPTP slave;
+    /// `ptp4l` is a kernel PHC kept in sync by an external ptp4l/phc2sys
+    /// daemon (mirrors rttest_send_avtp's --use-ptp-clock path);
+    /// `realtime` has no master clock and stamps with CLOCK_REALTIME
+    /// (replaces the old --no-gptp flag). A build offers the ones it has.
+    std::string time_source{::statusbar::udptun::GPTP_SLAVE_REFERENCE_NAME};
     /// Ptp4l-mode: PTP client / bridge / sampling settings (consumed
     /// only when --time-source=ptp4l). Mirrors rttest's --ptp.* flags.
     ::statusbar::ptpclient::PtpAppConfig ptp4l{};
@@ -301,7 +286,7 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
         "both endpoints are NTP-synced (replaces the old --no-gptp flag).",
         {"gptp-slave", "ptp4l", "realtime"},
         "gptp-slave",
-        [&](auto v) { c.time_source = parse_time_source(v); });
+        [&](auto v) { c.time_source = std::string{v}; });
     s.add_choice(
         "wire-clock",
         "Timeline the on-wire timestamps live in. 'master' (default) stamps the raw time-source "
@@ -468,40 +453,105 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
     return s;
 }
 
-[[nodiscard]] inline auto build_time_source_config(Config const& cli) -> ::statusbar::udptun::TimeSourceConfig
+/// The settings of every time reference the tool can offer, and of the
+/// GPS-TAI mapping. The menu's makers keep pointers into it, so it outlives
+/// the menu.
+struct ReferenceSettings
 {
-    ::statusbar::udptun::TimeSourceConfig cfg{};
-    cfg.kind = cli.time_source;
-    cfg.mac_interface = cli.owlm_interface;
+    ::statusbar::udptun::GptpSlaveReferenceSettings gptp_slave{};
+    ::statusbar::udptun::Ptp4lReferenceSettings ptp4l{};
+    ::statusbar::udptun::SystemClockReferenceSettings system_clock{};
+    ::statusbar::udptun::GpsTaiReferenceSettings gps_tai{};
+};
 
-    // gptp-slave inputs: populate even when not in gptp-slave mode so
-    // setting just --time-source=ptp4l on a config that already
-    // specified --gptp-interface doesn't surprise on later toggle.
-    cfg.identity.fallback_interface = cli.owlm_interface;
-    cfg.identity.gptp_session_config.interface = cli.gptp_interface;
-    cfg.identity.gptp_session_config.profile = cli.profile;
-    cfg.identity.gptp_session_config.software_timestamping = cli.software_timestamping;
-    cfg.identity.gptp_session_config.manual_peer_delay_ns = cli.manual_peer_delay_ns;
-    cfg.identity.gptp_session_config.phase_jump_threshold_ns = cli.phase_jump_threshold_ns;
-    cfg.identity.gptp_session_config.servo_kp = cli.servo_kp;
-    cfg.identity.gptp_session_config.servo_ki = cli.servo_ki;
-    cfg.identity.gptp_session_config.bridge = true;  // the wire timeline is read through it
-    // One figure for the master link, whichever source it is: the gPTP
-    // slave's bridge takes the PHC bridge's (--ptp.holdover_drift_ppb).
-    cfg.identity.gptp_session_config.holdover_drift_ppb = cli.ptp4l.sampling.holdover_drift_ppb;
-    cfg.identity.gptp_session_config.fixed_error_ns = cli.ptp4l.sampling.fixed_error_ns;
-    cfg.identity.gptp_session_config.verbose = cli.gptp_verbose;
-    // owlm consumes master-time only via the bridge; nothing else on
-    // the system needs the PHC disciplined, so keep PHC raw and let
-    // SoftClock track the offset internally. Avoids the PHC-step
-    // discontinuity that wrecked the realtime::Timer's scheduled_time
-    // anchor at first lock.
-    cfg.identity.gptp_session_config.phc_passthrough = true;
+/// The gPTP slave's settings from the options.
+///
+/// The slave keeps its bridge, since the wire timeline is read through it.
+/// One figure serves the master link whichever source it is, so the slave's
+/// bridge takes the PHC bridge's (--ptp.holdover_drift_ppb,
+/// --ptp.fixed_error_ns). The PHC is passed through: owlm consumes master
+/// time only through the bridge and nothing else on the system needs the
+/// PHC disciplined, so the PHC stays raw and the slave's SoftClock tracks
+/// the offset. That avoids the PHC step at first lock, which wrecked the
+/// realtime timer's scheduled-time anchor.
+[[nodiscard]] inline auto build_gptp_slave_settings(Config const& cli) -> ::statusbar::udptun::GptpSlaveReferenceSettings
+{
+    return {
+        .slave =
+            {.interface = cli.gptp_interface,
+             .profile = cli.profile,
+             .software_timestamping = cli.software_timestamping,
+             .manual_peer_delay_ns = cli.manual_peer_delay_ns,
+             .phase_jump_threshold_ns = cli.phase_jump_threshold_ns,
+             .servo_kp = cli.servo_kp,
+             .servo_ki = cli.servo_ki,
+             .bridge = true,
+             .verbose = cli.gptp_verbose,
+             .holdover_drift_ppb = cli.ptp4l.sampling.holdover_drift_ppb,
+             .fixed_error_ns = cli.ptp4l.sampling.fixed_error_ns,
+             .phc_passthrough = true},
+        .stable_samples = cli.bridge_stable_samples,
+        .stable_rate_ppm = cli.bridge_stable_rate_ppm,
+        .stable_offset_ns = cli.bridge_stable_offset_ns,
+    };
+}
 
-    // ptp4l inputs: pass through verbatim. setup_ptp_app_with_fallback
-    // handles bridge bring-up and waiting for healthy.
-    cfg.ptp4l = cli.ptp4l;
-    return cfg;
+/// How fast the system clock's error grows, as the options give it. A
+/// figure above what the setting holds is the largest it holds.
+[[nodiscard]] inline auto utc_drift_ppb(Config const& cli) noexcept -> uint32_t
+{
+    return static_cast<uint32_t>(std::min<uint64_t>(cli.utc_holdover_drift_ppb, UINT32_MAX));
+}
+
+/// The system clock's error that its own report does not show, as the
+/// options give it. An error below zero is none.
+[[nodiscard]] inline auto utc_fixed_error(Config const& cli) noexcept -> ::statusbar::realtime::Nanoseconds
+{
+    return ::statusbar::realtime::Nanoseconds{std::max<int64_t>(cli.utc_fixed_error_ns, 0)};
+}
+
+/// The largest worst-case error of the master link the session measures
+/// by, in nanoseconds; below zero is any bounded link.
+[[nodiscard]] inline auto max_clock_error_ns(Config const& cli) noexcept -> int64_t
+{
+    return (cli.max_clock_error_us < 0) ? -1 : ::statusbar::udptun::setting_ns_held(cli.max_clock_error_us, 1'000);
+}
+
+/// Every reference's settings from the options. The PHC client's go
+/// through as they are: its setup brings the bridge up and waits for it to
+/// be healthy.
+[[nodiscard]] inline auto build_reference_settings(Config const& cli) -> ReferenceSettings
+{
+    return {
+        .gptp_slave = build_gptp_slave_settings(cli),
+        .ptp4l = {.app = cli.ptp4l},
+        .system_clock = {.holdover_drift_ppb = utc_drift_ppb(cli), .fixed_error = utc_fixed_error(cli)},
+        .gps_tai =
+            {.tai_minus_utc = ::statusbar::realtime::Nanoseconds{cli.tai_minus_utc_ns},
+             .max_link_error = ::statusbar::udptun::ClockGate::limit_of(max_clock_error_ns(cli)),
+             .utc_holdover_drift_ppb = utc_drift_ppb(cli),
+             .utc_fixed_error = utc_fixed_error(cli)},
+    };
+}
+
+/// The interface whose MAC address names this end. With the gPTP slave it
+/// is the slave's interface, as it always was; otherwise the tunnel's, or
+/// the slave's when no tunnel interface was given.
+[[nodiscard]] inline auto mac_interface(Config const& cli) -> std::string
+{
+    bool const slave = (cli.time_source == ::statusbar::udptun::GPTP_SLAVE_REFERENCE_NAME);
+    return (slave || cli.owlm_interface.empty()) ? cli.gptp_interface : cli.owlm_interface;
+}
+
+/// Whether the WAN timer's thread locks the process's memory. With the PHC
+/// reference the PHC setup's own flag rules (--ptp.no-mlock); otherwise
+/// the timer's own setting stands.
+[[nodiscard]] inline auto wan_timer_locks_memory(Config const& cli, ReferenceSettings const& references) noexcept -> bool
+{
+    if (cli.time_source == ::statusbar::udptun::PTP4L_REFERENCE_NAME) {
+        return ::statusbar::udptun::timer_locks_memory_beside_ptp4l(references.ptp4l, cli.wan_timer.lock_memory);
+    }
+    return cli.wan_timer.lock_memory;
 }
 
 /// Megabytes as bytes. A count too large to hold is the largest there is.
@@ -555,15 +605,9 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
     cfg.report_interval_us = cli.report_interval_us;
     cfg.worst_case_latency_ns = setting_ns_held(cli.worst_case_latency_ms, 1'000'000);
     cfg.peer_tai_offset_ns = cli.peer_tai_offset_ns;
-    cfg.wire_clock_gps_tai = cli.wire_clock_gps_tai;
-    cfg.tai_minus_utc_ns = cli.tai_minus_utc_ns;
-    cfg.max_clock_error_ns = (cli.max_clock_error_us < 0) ? -1 : setting_ns_held(cli.max_clock_error_us, 1'000);
+    cfg.max_clock_error_ns = max_clock_error_ns(cli);
     cfg.max_utc_error_ns = (cli.max_utc_error_us > 0) ? setting_ns_held(cli.max_utc_error_us, 1'000) : 0;
-    cfg.utc_holdover_drift_ppb = static_cast<uint32_t>(std::min<uint64_t>(cli.utc_holdover_drift_ppb, UINT32_MAX));
-    cfg.utc_fixed_error_ns = std::max<int64_t>(cli.utc_fixed_error_ns, 0);
-    cfg.bridge_stable_samples = cli.bridge_stable_samples;
-    cfg.bridge_stable_rate_ppm = cli.bridge_stable_rate_ppm;
-    cfg.bridge_stable_offset_ns = cli.bridge_stable_offset_ns;
+    cfg.mac_interface = mac_interface(cli);
     cfg.payload_bytes = cli.payload_bytes;
     cfg.max_sources = cli.max_sources;
     cfg.latency_hist = {.low_ns = cli.hist_low_ns, .high_ns = cli.hist_high_ns, .bin_width_ns = cli.hist_bucket_ns};
@@ -586,6 +630,7 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
         }
     }
     cfg.wan_timer = cli.wan_timer;
+    cfg.wan_timer.lock_memory = wan_timer_locks_memory(cli, build_reference_settings(cli));
     if (cli.enable_tripwire) {
         cfg.trace = cli.trace;
     }
@@ -593,5 +638,3 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
 }
 
 }  // namespace statusbar::owlm::tool
-
-#endif  // __linux__

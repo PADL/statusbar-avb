@@ -10,12 +10,14 @@
 
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/owlm/owlm_tx_identity.hpp"
+#include "statusbar/realtime/realtime_accuracy_limit.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 
 using namespace statusbar;
@@ -170,6 +172,130 @@ TEST(owlm_tool_config, the_redundant_copy_is_shifted_by_the_option_in_nanosecond
     auto const single = owlm::build_tx_identity(mac, {.redundant = false, .legacy_mid = 0xFFFE, .temporal_shift_ms = 10});
     EXPECT_FALSE(single.first.redundant_enabled);
     EXPECT_EQ(single.first.temporal_shift_ns, int64_t{0});
+}
+
+TEST(owlm_tool_config, the_gptp_slave_takes_its_settings_from_the_options)
+{
+    owlm::tool::Config cli{};
+    cli.gptp_interface = "eth7";
+    cli.software_timestamping = true;
+    cli.ptp4l.sampling.holdover_drift_ppb = 2'500;
+    cli.ptp4l.sampling.fixed_error_ns = 80;
+    cli.bridge_stable_samples = 24;
+    cli.bridge_stable_rate_ppm = 1.5;
+    cli.bridge_stable_offset_ns = 40'000;
+    auto const settings = owlm::tool::build_reference_settings(cli).gptp_slave;
+    EXPECT_EQ(settings.slave.interface, std::string{"eth7"});
+    EXPECT_TRUE(settings.slave.software_timestamping);
+    EXPECT_TRUE(settings.slave.bridge);           // the wire time is read through it
+    EXPECT_TRUE(settings.slave.phc_passthrough);  // the PHC is left alone
+    EXPECT_EQ(settings.slave.holdover_drift_ppb, uint32_t{2'500});
+    EXPECT_EQ(settings.slave.fixed_error_ns, int64_t{80});
+    EXPECT_EQ(settings.stable_samples, 24);
+    EXPECT_EQ(settings.stable_rate_ppm, 1.5);
+    EXPECT_EQ(settings.stable_offset_ns, int64_t{40'000});
+}
+
+TEST(owlm_tool_config, the_phc_client_takes_its_settings_as_they_are)
+{
+    owlm::tool::Config cli{};
+    cli.ptp4l.device_path = "/dev/ptp3";
+    cli.ptp4l.lock_memory = false;
+    auto const settings = owlm::tool::build_reference_settings(cli).ptp4l;
+    EXPECT_EQ(settings.app.device_path, std::string{"/dev/ptp3"});
+    EXPECT_FALSE(settings.app.lock_memory);
+    EXPECT_EQ(settings.healthy_within.count(), int64_t{30'000'000'000});
+}
+
+TEST(owlm_tool_config, the_system_clocks_growth_reaches_both_references_that_read_it)
+{
+    owlm::tool::Config cli{};
+    cli.utc_holdover_drift_ppb = 2'000;
+    cli.utc_fixed_error_ns = 300;
+    cli.tai_minus_utc_ns = 38'000'000'000;
+    auto const settings = owlm::tool::build_reference_settings(cli);
+    EXPECT_EQ(settings.system_clock.holdover_drift_ppb, uint32_t{2'000});
+    EXPECT_EQ(settings.system_clock.fixed_error.count(), int64_t{300});
+    EXPECT_EQ(settings.gps_tai.utc_holdover_drift_ppb, uint32_t{2'000});
+    EXPECT_EQ(settings.gps_tai.utc_fixed_error.count(), int64_t{300});
+    EXPECT_EQ(settings.gps_tai.tai_minus_utc.count(), int64_t{38'000'000'000});
+}
+
+TEST(owlm_tool_config, a_growth_too_large_is_the_largest_held_and_an_error_below_zero_is_none)
+{
+    owlm::tool::Config cli{};
+    cli.utc_holdover_drift_ppb = uint64_t{UINT32_MAX} + 1;
+    cli.utc_fixed_error_ns = -5;
+    auto const settings = owlm::tool::build_reference_settings(cli);
+    EXPECT_EQ(settings.system_clock.holdover_drift_ppb, UINT32_MAX);
+    EXPECT_EQ(settings.system_clock.fixed_error.count(), int64_t{0});
+    EXPECT_EQ(settings.gps_tai.utc_holdover_drift_ppb, UINT32_MAX);
+    EXPECT_EQ(settings.gps_tai.utc_fixed_error.count(), int64_t{0});
+}
+
+// The GPS-TAI mapping learns from the master link only while the link is inside the limit the
+// session itself measures by.
+TEST(owlm_tool_config, the_gps_tai_mapping_learns_inside_the_sessions_link_limit)
+{
+    owlm::tool::Config cli{};
+    cli.max_clock_error_us = 50;
+    EXPECT_EQ(owlm::tool::build_reference_settings(cli).gps_tai.max_link_error.count(), int64_t{50'000});
+    EXPECT_EQ(owlm::tool::build_session_config(cli).max_clock_error_ns, int64_t{50'000});
+    cli.max_clock_error_us = -1;
+    EXPECT_TRUE(owlm::tool::build_reference_settings(cli).gps_tai.max_link_error == realtime::AccuracyLimit::ANY_BOUNDED);
+    cli.max_clock_error_us = 0;
+    EXPECT_EQ(owlm::tool::build_reference_settings(cli).gps_tai.max_link_error.count(), int64_t{0});
+}
+
+TEST(owlm_tool_config, the_session_is_named_from_the_slaves_interface_with_the_slave_and_the_tunnels_otherwise)
+{
+    owlm::tool::Config cli{};
+    cli.gptp_interface = "eth0";
+    cli.owlm_interface = "eth1";
+    cli.time_source = "gptp-slave";
+    EXPECT_EQ(owlm::tool::build_session_config(cli).mac_interface, std::string{"eth0"});
+    cli.time_source = "ptp4l";
+    EXPECT_EQ(owlm::tool::build_session_config(cli).mac_interface, std::string{"eth1"});
+    cli.time_source = "realtime";
+    EXPECT_EQ(owlm::tool::build_session_config(cli).mac_interface, std::string{"eth1"});
+    cli.owlm_interface.clear();
+    EXPECT_EQ(owlm::tool::build_session_config(cli).mac_interface, std::string{"eth0"});
+}
+
+TEST(owlm_tool_config, the_wan_timer_locks_memory_on_its_own_setting_without_the_phc)
+{
+    owlm::tool::Config cli{};
+    cli.ptp4l.lock_memory = false;  // not looked at: no PHC setup locks the process
+    for (auto const* const source : {"gptp-slave", "realtime"}) {
+        cli.time_source = source;
+        cli.wan_timer.lock_memory = true;
+        EXPECT_TRUE(owlm::tool::build_session_config(cli).wan_timer.lock_memory);
+        cli.wan_timer.lock_memory = false;
+        EXPECT_FALSE(owlm::tool::build_session_config(cli).wan_timer.lock_memory);
+    }
+}
+
+// The PHC setup locks the process once, or not at all with ptp.no-mlock; the timer must not lock
+// behind that flag.
+TEST(owlm_tool_config, ptp_no_mlock_keeps_the_wan_timer_from_locking_memory)
+{
+    owlm::tool::Config cli{};
+    cli.time_source = "ptp4l";
+    cli.ptp4l.lock_memory = true;
+    cli.wan_timer.lock_memory = true;
+    EXPECT_TRUE(owlm::tool::build_session_config(cli).wan_timer.lock_memory);
+    cli.wan_timer.lock_memory = false;
+    EXPECT_FALSE(owlm::tool::build_session_config(cli).wan_timer.lock_memory);
+    cli.ptp4l.lock_memory = false;
+    cli.wan_timer.lock_memory = true;
+    EXPECT_FALSE(owlm::tool::build_session_config(cli).wan_timer.lock_memory);
+}
+
+TEST(owlm_tool_config, the_time_source_is_the_gptp_slave_unless_another_is_named)
+{
+    owlm::tool::Config const cli{};
+    EXPECT_EQ(cli.time_source, std::string{"gptp-slave"});
+    EXPECT_FALSE(cli.wire_clock_gps_tai);
 }
 
 TEST_MAIN(statusbar_owlm, owlm_tool_config_test)

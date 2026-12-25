@@ -1,12 +1,42 @@
 # Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
 # SPDX-License-Identifier: MIT
 
+# The time references that need a platform's library. Each option says whether
+# this build offers the reference; off, a source that offers nothing is built in
+# its place, so a program asks for it the same way either way. Both are on where
+# the gPTP slave and the PHC client exist.
+set(_udptun_has_ptp_libraries OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(_udptun_has_ptp_libraries ON)
+endif()
+option(STATUSBAR_AVB_UDPTUN_GPTP_SLAVE_REFERENCE
+       "udptun offers its own gPTP slave as a time reference"
+       ${_udptun_has_ptp_libraries})
+option(STATUSBAR_AVB_UDPTUN_PHC_REFERENCE
+       "udptun offers a PHC kept by ptp4l as a time reference"
+       ${_udptun_has_ptp_libraries})
+
+set(_udptun_gptp_slave_reference udptun_gptp_slave_reference_none.cpp)
+if(STATUSBAR_AVB_UDPTUN_GPTP_SLAVE_REFERENCE)
+  set(_udptun_gptp_slave_reference udptun_gptp_slave_reference.cpp)
+endif()
+set(_udptun_ptp4l_reference udptun_ptp4l_reference_none.cpp)
+if(STATUSBAR_AVB_UDPTUN_PHC_REFERENCE)
+  set(_udptun_ptp4l_reference udptun_ptp4l_reference.cpp)
+endif()
+
 statusbar_add_module(
   NAME
   udptun
   SOURCES
   udptun_clock_gate.cpp
+  udptun_gps_tai_reference.cpp
+  ${_udptun_gptp_slave_reference}
   udptun_identity.cpp
+  ${_udptun_ptp4l_reference}
+  udptun_system_clock.cpp
+  udptun_system_clock_reference.cpp
+  udptun_time_reference.cpp
   udptun_per_source_tracker.cpp
   udptun_redundant_rx.cpp
   udptun_report.cpp
@@ -33,6 +63,7 @@ statusbar_add_module(
   TESTS
   udptun_clock_gate_test.cpp
   udptun_deadline_timer_test.cpp
+  udptun_gps_tai_reference_test.cpp
   udptun_monotonic_ring_test.cpp
   udptun_per_source_tracker_test.cpp
   udptun_redundant_rx_test.cpp
@@ -41,6 +72,7 @@ statusbar_add_module(
   udptun_report_test.cpp
   udptun_self_timeline_test.cpp
   udptun_stats_test.cpp
+  udptun_time_reference_test.cpp
   udptun_time_setting_test.cpp
   udptun_tx_cursor_test.cpp
   udptun_tx_history_test.cpp

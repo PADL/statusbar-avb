@@ -674,8 +674,8 @@ struct GptpTimeBridge
     std::atomic<int64_t> prev_app_ns_{0};
     // Triple-buffered rated snapshot. Single writer (update /
     // update_from_anchor / refresh_offset, all called from the
-    // event-loop thread); single consumer (the RT timer thread via
-    // GptpSlaveClockSource). Replaces the previous rated_seq_ seqlock.
+    // event-loop thread); single consumer (the RT timer thread).
+    // Replaces the previous rated_seq_ seqlock.
     mutable statusbar::itc::AtomicTripleBuffer<RatedSnapshot> rated_buffer_{};
     // The anchor window update_from_anchor fits the rate over (writer thread only).
     std::array<Anchor, ANCHOR_WINDOW> anchors_{};

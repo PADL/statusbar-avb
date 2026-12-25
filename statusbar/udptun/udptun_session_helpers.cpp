@@ -11,16 +11,9 @@
 #include <cstring>
 
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
-
-#if defined(__linux__)
-#    include "statusbar/gptp/gptp_slave_session.hpp"
-
-#    include <net/if.h>
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
-#    include <net/if.h>
-#endif
 
 namespace statusbar::udptun {
 
@@ -131,25 +124,15 @@ auto configure_multicast_sending(
 
 }  // namespace
 
-#if defined(__linux__)
-auto build_pollfds(std::optional<gptp::SlaveSession> const& session, int udp_fd) noexcept -> SessionPollFds
+auto build_pollfds(int const udp_fd, std::span<int const> const reference_fds) noexcept -> SessionPollFds
 {
-    SessionPollFds fds;
-    if (session.has_value()) {
-        for (int const gfd : session->poll_fds()) {
-            if (fds.try_push_back(pollfd{.fd = gfd, .events = POLLIN, .revents = 0}) == nullptr) {
-                break;
-            }
+    SessionPollFds fds{pollfd{.fd = udp_fd, .events = POLLIN, .revents = 0}};
+    for (int const fd : reference_fds) {
+        if (fds.try_push_back(pollfd{.fd = fd, .events = POLLIN, .revents = 0}) == nullptr) {
+            break;
         }
     }
-    (void)fds.try_push_back(pollfd{.fd = udp_fd, .events = POLLIN, .revents = 0});
     return fds;
-}
-#endif
-
-auto build_pollfds_udp_only(int udp_fd) noexcept -> SessionPollFds
-{
-    return SessionPollFds{pollfd{.fd = udp_fd, .events = POLLIN, .revents = 0}};
 }
 
 }  // namespace statusbar::udptun

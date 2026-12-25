@@ -139,15 +139,18 @@ class ClockGate
             .usable = usable_};
     }
 
-  private:
-    /// The verdict on a clock the session does not depend on.
-    static constexpr realtime::AccuracyVerdict NOTHING_TO_JUDGE{
-        .usable = true, .timeline_changed = false, .accuracy = realtime::Nanoseconds::zero()};
-
+    /// A limit on the master link as a length of time: a setting below zero
+    /// asks for any bounded link.
+    /// @param max_error_ns The setting, as Config::max_link_error_ns
     [[nodiscard]] static constexpr auto limit_of(int64_t const max_error_ns) noexcept -> realtime::Nanoseconds
     {
         return max_error_ns < 0 ? realtime::AccuracyLimit::ANY_BOUNDED : realtime::Nanoseconds{max_error_ns};
     }
+
+  private:
+    /// The verdict on a clock the session does not depend on.
+    static constexpr realtime::AccuracyVerdict NOTHING_TO_JUDGE{
+        .usable = true, .timeline_changed = false, .accuracy = realtime::Nanoseconds::zero()};
 
     [[nodiscard]] static constexpr auto ns_of(realtime::Nanoseconds const accuracy) noexcept -> int64_t
     {

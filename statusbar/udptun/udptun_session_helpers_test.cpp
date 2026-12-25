@@ -14,6 +14,9 @@
 #include "statusbar/test/test.hpp"
 #include "statusbar/udptun/udptun_wire_time.hpp"
 
+#include <poll.h>
+
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -84,34 +87,24 @@ TEST(session_helpers, presentation_time_accepts_realistic)
     EXPECT_TRUE(udptun::presentation_time_plausible(rx, rx));
 }
 
-TEST(session_helpers, the_wan_timer_locks_memory_on_its_own_setting_with_a_gptp_source)
+TEST(session_helpers, poll_waits_on_the_tunnel_socket_and_the_reference_sockets)
 {
-    // No ptp4l setup locks the process for a gPTP-slave session: the
-    // timer's wan_timer.lock_memory is the only say.
-    udptun::TimeSourceConfig ts{};
-    ts.kind = udptun::TimeSourceKind::GptpSlave;
-    EXPECT_TRUE(udptun::wan_timer_locks_memory(ts, true));
-    EXPECT_FALSE(udptun::wan_timer_locks_memory(ts, false));
-    ts.kind = udptun::TimeSourceKind::Realtime;
-    EXPECT_TRUE(udptun::wan_timer_locks_memory(ts, true));
+    std::array<int, 2> const reference_fds{11, 12};
+    auto const fds = udptun::build_pollfds(7, reference_fds);
+    EXPECT_EQ(fds.size(), size_t{3});
+    EXPECT_EQ(fds[0].fd, 7);
+    EXPECT_EQ(fds[1].fd, 11);
+    EXPECT_EQ(fds[2].fd, 12);
+    EXPECT_EQ(fds[2].events, short{POLLIN});
+    EXPECT_EQ(udptun::build_pollfds(7, {}).size(), size_t{1});
 }
 
-TEST(session_helpers, ptp_no_mlock_keeps_the_wan_timer_from_locking_memory)
+TEST(session_helpers, more_reference_sockets_than_there_is_room_for_leave_the_tunnel_socket_in)
 {
-#if defined(__linux__)
-    // The ptp4l setup locks the process once, or not at all with
-    // ptp.no-mlock; the timer must not lock behind that flag.
-    udptun::TimeSourceConfig ts{};
-    ts.kind = udptun::TimeSourceKind::Ptp4l;
-    ts.ptp4l.lock_memory = true;
-    EXPECT_TRUE(udptun::wan_timer_locks_memory(ts, true));
-    EXPECT_FALSE(udptun::wan_timer_locks_memory(ts, false));
-    ts.ptp4l.lock_memory = false;
-    EXPECT_FALSE(udptun::wan_timer_locks_memory(ts, true));
-    EXPECT_FALSE(udptun::wan_timer_locks_memory(ts, false));
-#else
-    SKIP("the ptp4l time source is Linux-only");
-#endif
+    std::array<int, 6> const reference_fds{11, 12, 13, 14, 15, 16};
+    auto const fds = udptun::build_pollfds(7, reference_fds);
+    EXPECT_EQ(fds.size(), fds.capacity());
+    EXPECT_EQ(fds[0].fd, 7);
 }
 
 //

@@ -33,6 +33,7 @@
 #    include <fstream>
 #    include <iostream>
 #    include <iterator>
+#    include <memory>
 #    include <optional>
 #    include <print>
 #    include <span>
@@ -268,20 +269,60 @@ void report_after_run(OwlmSession& session, Config const& cli)
     }
 }
 
-/// One session from its start to its final report.
-[[nodiscard]] auto run_session(udptun::SessionConfig scfg, Config const& cli) -> statusbar::Status
+/// The time references this build offers, under their names.
+[[nodiscard]] auto references_offered(ReferenceSettings const& settings) -> udptun::TimeReferenceMenu
+{
+    udptun::TimeReferenceMenu menu{};
+    udptun::offer_gptp_slave_reference(menu, settings.gptp_slave);
+    udptun::offer_ptp4l_reference(menu, settings.ptp4l);
+    udptun::offer_system_clock_reference(menu, settings.system_clock);
+    return menu;
+}
+
+/// The time reference the options name, from the ones this build offers,
+/// with the GPS-TAI mapping on top of it when --wire-clock=gps-tai asks.
+/// A name this build does not offer is an error that says which it does.
+[[nodiscard]] auto make_reference(Config const& cli, ReferenceSettings const& settings)
+    -> statusbar::StatusValue<std::unique_ptr<udptun::TimeReference>>
+{
+    udptun::TimeReferenceMenu const menu = references_offered(settings);
+    if (!menu.offers(cli.time_source)) {
+        std::println(stderr, "error: this build has no time source '{}'; it has: {}", cli.time_source, menu.names());
+    }
+    auto reference = menu.make(cli.time_source);
+    if (reference && cli.wire_clock_gps_tai) {
+        return std::make_unique<udptun::GpsTaiReference>(
+            std::move(*reference), std::make_unique<udptun::KernelSystemClock>(), settings.gps_tai);
+    }
+    return reference;
+}
+
+/// One session on @p reference from its start to its final report.
+void run_session_on(udptun::TimeReference& reference, udptun::SessionConfig scfg, Config const& cli)
 {
     owlm::TxIdentityParams const id_params{
         .redundant = cli.redundant,
         .legacy_mid = cli.id_mid,
         .temporal_shift_ms = cli.temporal_shift_ms,
     };
-    OwlmSession session{std::move(scfg), owlm::OwlmCodec{}, [&id_params](ieee::Eui48 const& mac) {
+    OwlmSession session{std::move(scfg), owlm::OwlmCodec{}, reference, [&id_params](ieee::Eui48 const& mac) {
                             return owlm::build_tx_identity(mac, id_params);
                         }};
     run_until_stopped(session, cli);
     session.drain_after_stop(session.natural_drain());
     report_after_run(session, cli);
+}
+
+/// The time reference the options name, then one session on it. The
+/// reference outlives the session, and the settings outlive both.
+[[nodiscard]] auto run_session(udptun::SessionConfig scfg, Config const& cli) -> statusbar::Status
+{
+    ReferenceSettings const settings = build_reference_settings(cli);
+    auto reference = make_reference(cli, settings);
+    if (!reference) {
+        return std::unexpected{reference.error()};
+    }
+    run_session_on(**reference, std::move(scfg), cli);
     return statusbar::Status{};
 }
 
@@ -290,7 +331,6 @@ void report_after_run(OwlmSession& session, Config const& cli)
 [[nodiscard]] auto session_config_for(Config const& cli, net::FileDescriptor socket) -> udptun::SessionConfig
 {
     udptun::SessionConfig scfg = build_session_config(cli);
-    scfg.time_source = build_time_source_config(cli);
     scfg.preopened_udp = std::move(socket);
     return scfg;
 }
