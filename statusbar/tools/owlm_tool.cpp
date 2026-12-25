@@ -404,13 +404,7 @@ int main(int argc, char** argv)
     if (!cli_result) {
         return statusbar::config::handled_builtin_command(cli_result) ? 0 : 1;
     }
-    // --packet-profile presets must be applied AFTER parsing: the arg framework
-    // runs every unset option's default callback after the explicit ones, which
-    // would clobber a callback that tried to set payload-bytes/tx-interval-us.
-    if (cli.packet_profile_audio) {
-        cli.payload_bytes = 1420;  // 1452-byte datagram - 32-byte OWLM header
-        cli.tx_interval_us = 458;  // 44 frames @ 96 kHz
-    }
+    apply_packet_profile(cli);
     return run_checked(cli);
 }
 

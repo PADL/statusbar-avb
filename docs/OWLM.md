@@ -222,7 +222,7 @@ networks.
 | `--bridge-stable-rate-ppm PPM` | `3.0`        | Largest rate spread allowed across that window             |
 | `--bridge-stable-offset-ns NS` | `100000`     | Largest offset spread allowed across that window           |
 | `--peer-tai-offset-ns NS`  | `0`              | Constant correction added to one-way latency from the peer (positive when the peer's clock leads); never applied to RTT |
-| `--packet-profile {default,audio-8ch-96k}` | `default` | `audio-8ch-96k` sets `--payload-bytes=1420 --tx-interval-us=458`: a 1452-byte datagram at ~2180 packets/s, the size and rate of an 8-channel 96 kHz AAF tunnel |
+| `--packet-profile {default,audio-8ch-96k}` | `default` | `audio-8ch-96k` sets `--payload-bytes=1420 --tx-interval-us=458`: a 1452-byte datagram at ~2180 packets/s, the size and rate of an 8-channel 96 kHz AAF tunnel. Where no `--wan_timer.period_ns` is given it also sets that to `114500`, four wakes for each packet |
 | `--csv-output PATH`        | off              | Per-packet CSV (see below)                                 |
 | `--bin-output PATH`        | off              | Per-packet `.colbin` (see below)                           |
 | `--colbin-max-mb N`        | `0` (auto)       | Size of the `.colbin` file                                 |
@@ -331,6 +331,14 @@ clock it had not allowed for); the clock line then also shows
 `tai filter self-corrections N`. One or two at the start of a run are
 harmless. A count that keeps climbing means the system clock or the link is
 moving in steps.
+
+A packet's receive time is the wake of the realtime timer that read it,
+so a one-way latency carries the wait for that wake: anything from nothing to
+one `--wan_timer.period_ns`. A wake is also the chance to send, taken when a
+packet is due. With `--packet-profile=audio-8ch-96k` the period is a quarter
+of the packet interval, 114.5 us, unless one is given. On a LAN between two
+nodes that reads 113 to 116 us one way at the median, where a 458 us period
+reads 450 us.
 
 Hardware timestamping on the UDP NIC is *not* used — its PHC drifts
 independently of the gPTP NIC's PHC, and bridging across two PHCs

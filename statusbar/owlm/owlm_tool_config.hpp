@@ -83,9 +83,7 @@ struct Config
     uint16_t id_mid{0xFFFE};
     uint32_t payload_bytes{0};
     // Set by --packet-profile=audio-8ch-96k; applied post-parse (see
-    // apply_packet_profile) because the arg framework runs every unset option's
-    // default callback after explicit ones, which would clobber a callback-set
-    // payload_bytes/tx_interval_us.
+    // apply_packet_profile).
     bool packet_profile_audio{false};
     int mcast_ttl{1};
     int dscp{46};  // EF — interactive low-latency; Wi-Fi maps this to AC_VO
@@ -381,7 +379,10 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
         "packet-profile",
         "Preset packet size + rate (overrides payload-bytes/tx-interval-us, applied post-parse). 'audio-8ch-96k' -> "
         "payload-bytes=1420 + tx-interval-us=458: a 1452-byte UDP datagram at ~2180 pps, matching the AAF-v1/AnnexJ "
-        "8ch/96kHz inter-site audio tunnel (44 frames/packet, single Ethernet MTU). 'default' = no preset.",
+        "8ch/96kHz inter-site audio tunnel (44 frames/packet, single Ethernet MTU). It also sets "
+        "--wan_timer.period_ns=114500, four wakes for each packet, where no period was given: a packet is read "
+        "at the first wake after it arrives, so the latency measured carries at most that long a wait. "
+        "'default' = no preset.",
         {"default", "audio-8ch-96k"},
         "default",
         [&](auto v) { c.packet_profile_audio = (v == std::string_view{"audio-8ch-96k"}); });
@@ -534,6 +535,51 @@ struct ReferenceSettings
 [[nodiscard]] inline auto max_clock_error_ns(Config const& cli) noexcept -> int64_t
 {
     return (cli.max_clock_error_us < 0) ? -1 : ::statusbar::udptun::setting_ns_held(cli.max_clock_error_us, 1'000);
+}
+
+/// The packets of --packet-profile=audio-8ch-96k: a 1452-byte datagram less
+/// the 32-byte header, one every 44 frames at 96 kHz.
+inline constexpr uint32_t AUDIO_PROFILE_PAYLOAD_BYTES{1420};
+inline constexpr uint64_t AUDIO_PROFILE_TX_INTERVAL_US{458};
+/// Wakes of the WAN timer for each of the profile's packets. A packet is
+/// read at the first wake after it arrives, so the measured latency carries
+/// up to one period of waiting; and a wake is a chance to send, taken when a
+/// packet is due.
+inline constexpr int64_t AUDIO_PROFILE_WAKES_PER_PACKET{4};
+inline constexpr int64_t AUDIO_PROFILE_TIMER_PERIOD_NS{
+    (static_cast<int64_t>(AUDIO_PROFILE_TX_INTERVAL_US) * 1'000) / AUDIO_PROFILE_WAKES_PER_PACKET};
+static_assert(
+    (AUDIO_PROFILE_TIMER_PERIOD_NS * AUDIO_PROFILE_WAKES_PER_PACKET) ==
+    (static_cast<int64_t>(AUDIO_PROFILE_TX_INTERVAL_US) * 1'000));
+/// The WAN timer's period and first wake as the options leave them when
+/// none is given.
+inline constexpr int64_t DEFAULT_WAN_TIMER_PERIOD_NS{1'000'000};
+inline constexpr int64_t DEFAULT_WAN_TIMER_START_OFFSET_CYCLES{5'000};
+/// The profile's wait before the first wake, in its own periods: as long as
+/// the tool's own.
+inline constexpr int64_t AUDIO_PROFILE_START_OFFSET_CYCLES{
+    (DEFAULT_WAN_TIMER_PERIOD_NS * DEFAULT_WAN_TIMER_START_OFFSET_CYCLES) / AUDIO_PROFILE_TIMER_PERIOD_NS};
+
+/// What --packet-profile=audio-8ch-96k sets, after the options are parsed:
+/// the option framework runs every unset option's default after the ones
+/// given, which would undo a profile applied while parsing. The packet's
+/// size and interval are the profile's whatever else was given. The timer's
+/// period becomes the profile's where it was left at the tool's own, and so
+/// does the wait before the first wake, kept the same length of time.
+inline void apply_packet_profile(Config& cli) noexcept
+{
+    if (!cli.packet_profile_audio) {
+        return;
+    }
+    cli.payload_bytes = AUDIO_PROFILE_PAYLOAD_BYTES;
+    cli.tx_interval_us = AUDIO_PROFILE_TX_INTERVAL_US;
+    if (cli.wan_timer.period_ns != DEFAULT_WAN_TIMER_PERIOD_NS) {
+        return;
+    }
+    cli.wan_timer.period_ns = AUDIO_PROFILE_TIMER_PERIOD_NS;
+    if (cli.wan_timer.start_offset_cycles == DEFAULT_WAN_TIMER_START_OFFSET_CYCLES) {
+        cli.wan_timer.start_offset_cycles = AUDIO_PROFILE_START_OFFSET_CYCLES;
+    }
 }
 
 /// Every reference's settings from the options. The PHC client's go

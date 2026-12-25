@@ -264,6 +264,58 @@ TEST(owlm_tool_config, the_gps_tai_mapping_is_slow_unless_the_options_tune_it)
     EXPECT_TRUE(tuned.jerk_psd == 1e-2);
 }
 
+// The audio profile sets the packet, and where no timer period was given, four wakes for each
+// packet and the same five seconds before the first.
+TEST(owlm_tool_config, the_audio_profile_sets_the_packet_and_four_wakes_for_each)
+{
+    Config cli{};
+    EXPECT_EQ(cli.wan_timer.period_ns, owlm::tool::DEFAULT_WAN_TIMER_PERIOD_NS);
+    EXPECT_EQ(cli.wan_timer.start_offset_cycles, owlm::tool::DEFAULT_WAN_TIMER_START_OFFSET_CYCLES);
+    cli.packet_profile_audio = true;
+    owlm::tool::apply_packet_profile(cli);
+    EXPECT_EQ(cli.payload_bytes, uint32_t{1'420});
+    EXPECT_EQ(cli.tx_interval_us, uint64_t{458});
+    EXPECT_EQ(cli.wan_timer.period_ns, int64_t{114'500});
+    EXPECT_EQ(cli.wan_timer.period_ns * 4, int64_t{458'000});
+    EXPECT_EQ(cli.wan_timer.start_offset_cycles, int64_t{43'668});
+}
+
+// A period that was given is kept, the portable loop's zero too, and its first wake with it.
+TEST(owlm_tool_config, the_audio_profile_keeps_a_timer_period_that_was_given)
+{
+    for (int64_t const given : {int64_t{0}, int64_t{458'000}, int64_t{250'000}}) {
+        Config cli{};
+        cli.packet_profile_audio = true;
+        cli.wan_timer.period_ns = given;
+        owlm::tool::apply_packet_profile(cli);
+        EXPECT_EQ(cli.wan_timer.period_ns, given);
+        EXPECT_EQ(cli.wan_timer.start_offset_cycles, int64_t{5'000});
+        EXPECT_EQ(cli.tx_interval_us, uint64_t{458});
+    }
+}
+
+// A first wake that was given is kept when the profile sets the period.
+TEST(owlm_tool_config, the_audio_profile_keeps_a_first_wake_that_was_given)
+{
+    Config cli{};
+    cli.packet_profile_audio = true;
+    cli.wan_timer.start_offset_cycles = 2;
+    owlm::tool::apply_packet_profile(cli);
+    EXPECT_EQ(cli.wan_timer.period_ns, int64_t{114'500});
+    EXPECT_EQ(cli.wan_timer.start_offset_cycles, int64_t{2});
+}
+
+TEST(owlm_tool_config, without_the_audio_profile_nothing_is_set)
+{
+    Config cli{};
+    cli.payload_bytes = 64;
+    owlm::tool::apply_packet_profile(cli);
+    EXPECT_EQ(cli.payload_bytes, uint32_t{64});
+    EXPECT_EQ(cli.tx_interval_us, uint64_t{100'000});
+    EXPECT_EQ(cli.wan_timer.period_ns, int64_t{1'000'000});
+    EXPECT_EQ(cli.wan_timer.start_offset_cycles, int64_t{5'000});
+}
+
 TEST(owlm_tool_config, the_session_is_named_from_the_slaves_interface_with_the_slave_and_the_tunnels_otherwise)
 {
     owlm::tool::Config cli{};
