@@ -46,11 +46,15 @@ auto SystemClockReference::pair_due(realtime::MonotonicRawClock::time_point cons
     return (!since.has_value()) || (*since >= PAIR_INTERVAL);
 }
 
+auto make_system_clock_reference(SystemClockReferenceSettings const& settings) -> std::unique_ptr<TimeReference>
+{
+    return std::make_unique<SystemClockReference>(std::make_unique<KernelSystemClock>(SystemClockReference::PAIR_TRIES), settings);
+}
+
 void offer_system_clock_reference(TimeReferenceMenu& menu, SystemClockReferenceSettings const& settings)
 {
     menu.offer(SystemClockReference::NAME, [&settings]() -> StatusValue<std::unique_ptr<TimeReference>> {
-        return std::make_unique<SystemClockReference>(
-            std::make_unique<KernelSystemClock>(SystemClockReference::PAIR_TRIES), settings);
+        return make_system_clock_reference(settings);
     });
 }
 

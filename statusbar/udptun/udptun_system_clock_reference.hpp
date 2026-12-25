@@ -91,6 +91,10 @@ class SystemClockReference final : public TimeReference
     bool pair_taken_{false};
 };
 
+/// The system clock as the operating system keeps it, as a time reference.
+/// @param settings How its error grows and how it is mapped
+[[nodiscard]] auto make_system_clock_reference(SystemClockReferenceSettings const& settings) -> std::unique_ptr<TimeReference>;
+
 /// Offer the system clock under SystemClockReference::NAME.
 /// @param settings How its error grows and how it is mapped; it must outlive @p menu
 void offer_system_clock_reference(TimeReferenceMenu& menu, SystemClockReferenceSettings const& settings);
