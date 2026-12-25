@@ -297,4 +297,21 @@ TEST(audio_egress_slots, a_packet_a_frame_early_is_kept_at_the_nearest_boundary)
     EXPECT_EQ(out[0], uint8_t{80});
 }
 
+// locked(): the egress has a place to read on from once a read brought real audio, and none
+// after a read that found no audio.
+TEST(audio_egress_locked, a_read_that_brings_audio_locks_and_one_that_finds_none_does_not)
+{
+    Egress eg{small_config(0)};
+    EXPECT_TRUE(eg.submit(0, make_packet(10, 4, eg.frame_bytes()), 4));
+    EXPECT_TRUE(eg.submit(8'000'000, make_packet(30, 4, eg.frame_bytes()), 4));
+    std::vector<uint8_t> out(size_t{4} * 4, 0xAA);
+    EXPECT_FALSE(eg.locked());
+    EXPECT_EQ(eg.playout(0, out, 4), size_t{4});
+    EXPECT_TRUE(eg.locked());
+    EXPECT_EQ(eg.playout(4'000'000, out, 4), size_t{0});  // frames 4 to 7 never came
+    EXPECT_FALSE(eg.locked());
+    EXPECT_EQ(eg.playout(8'000'000, out, 4), size_t{4});
+    EXPECT_TRUE(eg.locked());
+}
+
 TEST_MAIN(statusbar_udptun, udptun_audio_egress_test)

@@ -292,4 +292,29 @@ TEST(audio_ingest_typed, a_target_out_of_reach_steers_nothing)
     EXPECT_TRUE(ing.running() == anchor + realtime::Nanoseconds{50'000});
 }
 
+// away_from(): how far a target is ahead of the running time, which discipline() steers a part
+// of away. Asking changes nothing.
+TEST(audio_ingest_away, a_target_is_ahead_of_the_running_time_by_what_is_between_them)
+{
+    udptun::AudioIngest<4096> ing{config_96k_8ch()};
+    int64_t const anchor = 1'780'000'000'000'000'000LL;
+    EXPECT_FALSE(ing.away_from(realtime::TaiClock::from_ns(anchor)).has_value());  // before start()
+    ing.start(anchor);
+    EXPECT_TRUE(ing.away_from(realtime::TaiClock::from_ns(anchor + 640)) == realtime::Nanoseconds{640});
+    EXPECT_TRUE(ing.away_from(realtime::TaiClock::from_ns(anchor - 5)) == realtime::Nanoseconds{-5});
+    EXPECT_TRUE(ing.away_from(realtime::TaiClock::from_ns(anchor)) == realtime::Nanoseconds{0});
+    EXPECT_EQ(ing.running_tai_ns(), anchor);
+    // The running time moves with the audio, and the answer with it.
+    ing.submit(zero_frames(12, 32), 12, [](auto const&) {});
+    EXPECT_TRUE(ing.away_from(realtime::TaiClock::from_ns(anchor)) == realtime::Nanoseconds{-125'000});
+}
+
+// A target too far from the running time for the difference to fit has no answer.
+TEST(audio_ingest_away, a_target_out_of_reach_has_no_answer)
+{
+    udptun::AudioIngest<4096> ing{config_96k_8ch()};
+    ing.start(int64_t{1'780'000'000'000'000'000LL});
+    EXPECT_FALSE(ing.away_from(realtime::TaiClock::from_ns(std::numeric_limits<int64_t>::min())).has_value());
+}
+
 TEST_MAIN(statusbar_udptun, udptun_audio_ingest_test)

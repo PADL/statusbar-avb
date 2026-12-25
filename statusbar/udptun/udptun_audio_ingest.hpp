@@ -114,6 +114,15 @@ class AudioIngest
         running_tai_ns_ += step;
     }
 
+    /// How far @p target is ahead of the running time: the error discipline()
+    /// steers a part of away. Nothing before `start()`, and nothing for a
+    /// target too far from the running time for the difference to fit.
+    [[nodiscard]] auto away_from(realtime::TaiClock::time_point const target) const noexcept -> std::optional<realtime::Nanoseconds>
+    {
+        return started_ ? realtime::checked_subtract(target.time_since_epoch(), realtime::Nanoseconds{running_tai_ns_})
+                        : std::nullopt;
+    }
+
     /// discipline() with the target as a count of TAI nanoseconds.
     void discipline(int64_t const target_tai_ns) noexcept { discipline(realtime::TaiClock::from_ns(target_tai_ns)); }
 

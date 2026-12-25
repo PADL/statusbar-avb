@@ -114,6 +114,10 @@ class AudioEgress
         return playout(realtime::TaiClock::from_ns(now_tai_ns), out, n_frames);
     }
 
+    /// Whether the read cursor is locked: the last playout() brought real audio,
+    /// and reads go on from where it ended.
+    [[nodiscard]] auto locked() const noexcept -> bool { return cursor_valid_; }
+
     /// Drop all buffered packets and the TAI anchor so the next submit() re-anchors
     /// a fresh epoch on the next packet. Use when the inter-site tunnel (re)opens or
     /// a new stream begins, so a stale timeline can never leave the egress stuck
