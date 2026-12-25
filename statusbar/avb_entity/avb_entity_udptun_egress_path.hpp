@@ -16,6 +16,7 @@
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_telemetry.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_told_tai.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_watch.hpp"
 #include "statusbar/colbin/colbin_writer.hpp"
 #include "statusbar/logging/logging.hpp"
@@ -72,6 +73,10 @@ class UdptunEgressPath
     /// timing recorder writes it for each datagram of the drain, which is as
     /// near as a datagram's arrival is known. With none, nothing is recorded.
     void drain_rx(std::optional<realtime::TaiClock::time_point> arrival);
+    /// Play out @p samples frames into the entity's float audio buffer, for a packet slot whose
+    /// time by the entity's tunnel clock is @p slot (missing frames become silence). A slot with
+    /// no time is all silence, and the egress keeps the place it has.
+    void fill(TunnelTai const& slot, size_t samples);
     /// Play out @p samples frames due at the TAI time @p playout into the entity's
     /// float audio buffer (missing frames become silence).
     void fill(realtime::TaiClock::time_point playout, size_t samples);
@@ -127,6 +132,16 @@ class UdptunEgressPath
         udptun::AafV1OverAnnexJCodec::DecodedPacket const& dec, realtime::TaiClock::time_point received, uint16_t nf) const
         -> std::optional<udptun::UdpTunCsvRecord>;
     [[nodiscard]] auto role_of(uint64_t stream_id) const noexcept -> udptun::PacketRole;
+    /// The bytes @p samples frames take in the egress's buffer; zero while the egress is off or
+    /// the buffer has no room for them.
+    [[nodiscard]] auto fill_bytes(size_t samples) const noexcept -> size_t;
+    /// Read @p samples frames, @p need bytes, for the packet slot @p slot into the egress's buffer:
+    /// at the slot's time, or silence for a slot with none (fill()).
+    /// @return How many of the frames are real audio
+    [[nodiscard]] auto read_slot(TunnelTai const& slot, size_t need, size_t samples) -> size_t;
+    /// A read of @p samples frames brought @p real frames of real audio into the egress's buffer:
+    /// count it, and hand the frames to the entity's audio buffer.
+    void played(bool was_locked, size_t real, size_t samples);
 
     AvbEntityAudioIOConfig const& config_;
     size_t const& channels_;

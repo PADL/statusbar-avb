@@ -48,11 +48,11 @@ void EntityUdptunBridge::stop()
     egress_.commit_colbin();
 }
 
-void EntityUdptunBridge::tell_tunnel_time(TunnelInstant const raw, std::optional<realtime::TaiClock::time_point> const tai) noexcept
+void EntityUdptunBridge::tell_tunnel_time(TunnelInstant const raw, TunnelTai const& tai) noexcept
 {
     auto const before = ingest_.last_tunnel_instant();
     ingest_.tell_tunnel_time(raw, tai);
-    transport_.tell_tunnel_time(raw, tai);
+    transport_.tell_tunnel_time(raw, tai.time);
     // The wake before is as old as a source that stopped streaming: the thread was held up.
     bool const held_up = before.has_value() && !udptun_source_streaming(before, raw);
     if (held_up && udptun_source_streaming(telemetry_.last_real_ingest_instant(), *before)) {
@@ -79,8 +79,8 @@ void EntityUdptunBridge::source_tick(
 {
     // Test-signal mode: the logarithmic sweep IS the tunnel source (silence
     // stands down; the sweep also stamps last_real_ingest so the keepalive
-    // stands down too). Without a playout time this wake the sweep cannot
-    // pace, so fall through to the silence filler like before.
+    // stands down too). Without a time this wake the sweep cannot pace, so
+    // fall through to the silence filler like before.
     if (config_.sweep_enable && packet.has_value()) {
         ingest_.sweep_tick(*packet);
         return;

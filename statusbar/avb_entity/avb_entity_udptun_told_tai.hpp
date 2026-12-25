@@ -10,6 +10,10 @@
 /// its own thread and long after a wake: it gets the last pair told, carried
 /// forward on CLOCK_MONOTONIC_RAW, which it reads itself. It reads no absolute
 /// clock.
+///
+/// TunnelTai is what a wake is given: the time, whether the reference
+/// vouches for it, and whether it is the held one (TunnelHold) in place of
+/// a time of the reference's own.
 
 #include "statusbar/avb_entity/avb_entity_udptun_watch.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
@@ -21,6 +25,70 @@
 #include <optional>
 
 namespace statusbar::avb_entity {
+
+/// The tunnel's TAI at one instant, as the entity's tunnel clock gave it.
+struct TunnelTai
+{
+    /// The time; nothing while there is none to give
+    std::optional<realtime::TaiClock::time_point> time{};
+
+    /// The reference's worst-case error for the time is within the tunnel's
+    /// limit (Config::udptun_max_tai_error_ns). Never set with no time.
+    bool certain{false};
+
+    /// The time is the held one: the last the reference vouched for, carried
+    /// on by CLOCK_MONOTONIC_RAW. Never set with no time, and never with
+    /// `certain`.
+    bool held{false};
+
+    /// What a wake was given.
+    enum class Kind : uint8_t
+    {
+        none,     ///< no time
+        vouched,  ///< a time the reference vouches for
+        held,     ///< the held time
+        doubted,  ///< the reference's own time, not vouched for
+    };
+
+    /// Which of them this is.
+    [[nodiscard]] constexpr auto kind() const noexcept -> Kind
+    {
+        if (!time.has_value()) {
+            return Kind::none;
+        }
+        if (certain) {
+            return Kind::vouched;
+        }
+        return held ? Kind::held : Kind::doubted;
+    }
+
+    /// A time the reference vouches for.
+    [[nodiscard]] static constexpr auto vouched(realtime::TaiClock::time_point const tai) noexcept -> TunnelTai
+    {
+        return {.time = tai, .certain = true};
+    }
+
+    /// A time the reference gives and does not vouch for.
+    [[nodiscard]] static constexpr auto doubted(realtime::TaiClock::time_point const tai) noexcept -> TunnelTai
+    {
+        return {.time = tai, .certain = false};
+    }
+
+    /// The held time, in place of one the reference vouches for.
+    [[nodiscard]] static constexpr auto held_at(realtime::TaiClock::time_point const tai) noexcept -> TunnelTai
+    {
+        return {.time = tai, .certain = false, .held = true};
+    }
+
+    /// The same reading @p later on: a packet slot's time from its wake's. No time when this has
+    /// none, and when the later time is out of the clock's reach.
+    [[nodiscard]] constexpr auto later_by(realtime::Nanoseconds const later) const noexcept -> TunnelTai
+    {
+        auto const moved = time.has_value() ? realtime::checked_add(time->time_since_epoch(), later) : std::nullopt;
+        return moved.has_value() ? TunnelTai{.time = realtime::TaiClock::time_point{*moved}, .certain = certain, .held = held}
+                                 : TunnelTai{};
+    }
+};
 
 /// TAI as a wake last told it, asked at any later instant from any thread.
 /// One atomic holds TAI less CLOCK_MONOTONIC_RAW, so what is read is always

@@ -11,6 +11,7 @@
 #include "statusbar/avb_entity/avb_entity_udptun_transport.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 
+#include <algorithm>
 #include <array>
 #include <span>
 
@@ -195,27 +196,68 @@ auto UdptunEgressPath::role_of(uint64_t const stream_id) const noexcept -> udptu
     return (stream_id & UDPTUN_REDUN_BIT) != 0 ? udptun::PacketRole::RemoteRedundant : udptun::PacketRole::RemotePrimary;
 }
 
+void UdptunEgressPath::fill(TunnelTai const& slot, size_t const samples)
+{
+    size_t const need = fill_bytes(samples);
+    if (need == 0) {
+        return;
+    }
+    bool const was_locked = egress_->locked();
+    played(was_locked, read_slot(slot, need, samples), samples);
+}
+
+auto UdptunEgressPath::read_slot(TunnelTai const& slot, size_t const need, size_t const samples) -> size_t
+{
+    auto const out = std::span<uint8_t>{egress_pcm_}.first(need);
+    if (slot.time.has_value()) {
+        return egress_->playout(*slot.time, out, static_cast<uint16_t>(samples));
+    }
+    // Nothing to read by: silence, and the place the egress has is left as it is.
+    std::fill(out.begin(), out.end(), uint8_t{0});
+    return 0;
+}
+
 void UdptunEgressPath::fill(realtime::TaiClock::time_point const playout, size_t const samples)
 {
-    if (!egress_) {
+    size_t const need = fill_bytes(samples);
+    if (need == 0) {
         return;
     }
-    size_t const frame_bytes = static_cast<size_t>(channels_) * 4;
-    size_t const need = samples * frame_bytes;
-    if (egress_pcm_.size() < need) {
-        return;
-    }
+    bool const was_locked = egress_->locked();
+    size_t const real = egress_->playout(playout, std::span<uint8_t>{egress_pcm_}.first(need), static_cast<uint16_t>(samples));
+    played(was_locked, real, samples);
+}
+
+auto UdptunEgressPath::fill_bytes(size_t const samples) const noexcept -> size_t
+{
+    size_t const need = samples * static_cast<size_t>(channels_) * 4;
+    return (egress_ && (egress_pcm_.size() >= need)) ? need : 0;
+}
+
+void UdptunEgressPath::played(bool const was_locked, size_t const real, size_t const samples)
+{
     // Count frames the egress filled with REAL audio (vs zero-fill concealment) so
     // the punch-service watchdog can tell "tunnel delivering but egress silent"
     // (stale anchor) from "tunnel genuinely idle". Media-thread only -> plain add.
-    real_frames_ += egress_->playout(playout, std::span<uint8_t>{egress_pcm_}.first(need), static_cast<uint16_t>(samples));
+    real_frames_ += real;
+    // What a listener hears of it: silence in a stream that was playing, and each time the
+    // egress found its place.
+    if (was_locked && (real < samples)) {
+        telemetry_.egress_silent_frames().add(samples - real);
+    }
+    if (!was_locked && egress_->locked()) {
+        telemetry_.egress_locks().add(1);
+    }
     // Interleaved int32 (network byte order) -> float audio_buffer_. Missing
-    // frames were zero-filled by playout(), so underrun becomes silence. The
+    // frames were zero-filled by the read, so underrun becomes silence. The
     // conversion is a pure, testable seam (avb_entity_udptun_egress.hpp) that
     // takes the destination as an out-span, so this path never touches the
     // byte order itself.
     udptun_egress_deinterleave_to_float(
-        std::span<uint8_t const>{egress_pcm_}.first(need), std::span<float>{audio_buffer_}, channels_, samples);
+        std::span<uint8_t const>{egress_pcm_}.first(samples * static_cast<size_t>(channels_) * 4),
+        std::span<float>{audio_buffer_},
+        channels_,
+        samples);
 }
 
 auto UdptunEgressPath::self_heal(TunnelInstant const now, bool const allow_escalate) -> bool

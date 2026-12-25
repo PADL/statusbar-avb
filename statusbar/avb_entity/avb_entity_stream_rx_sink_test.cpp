@@ -26,7 +26,6 @@
 
 using statusbar::avb_entity::AvbEntityAudioIOConfig;
 using statusbar::avb_entity::EntityUdptunBridge;
-using statusbar::avb_entity::MediaClockRateTracker;
 using statusbar::avb_entity::StreamAudioFormat;
 
 namespace {
@@ -35,16 +34,11 @@ namespace {
 struct BridgeFixture
 {
     AvbEntityAudioIOConfig config{};
-    MediaClockRateTracker rate_tracker{};
-    statusbar::itc::AtomicTripleBuffer<statusbar::ptpclient::GpsTaiSnapshot> tai_snapshot{};
     std::pmr::vector<float> audio_buffer{};
     size_t channels{8};
     std::atomic<int64_t> last_gptp_ns{0};
 
-    auto make() -> EntityUdptunBridge
-    {
-        return EntityUdptunBridge{config, rate_tracker, tai_snapshot, audio_buffer, channels, last_gptp_ns};
-    }
+    auto make() -> EntityUdptunBridge { return EntityUdptunBridge{config, audio_buffer, channels, last_gptp_ns}; }
 };
 
 // An MBLA payload larger than the pre-sized transcode scratch (one media tick =

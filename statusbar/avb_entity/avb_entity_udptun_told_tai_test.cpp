@@ -177,4 +177,82 @@ TEST(udptun_punch_window, the_two_ends_show_the_server_identifiers_that_differ_i
     }
 }
 
+// TunnelTai: the tunnel clock's time at an instant, whether the reference vouches for it, and
+// whether it is the held one.
+TEST(udptun_tunnel_tai, no_time_is_not_vouched_for)
+{
+    avb_entity::TunnelTai const none{};
+    EXPECT_FALSE(none.time.has_value());
+    EXPECT_FALSE(none.certain);
+    EXPECT_FALSE(none.held);
+}
+
+TEST(udptun_tunnel_tai, a_vouched_time_is_given_as_one)
+{
+    auto const at = realtime::TaiClock::from_ns(1'780'000'000'000'000'000LL);
+    auto const tai = avb_entity::TunnelTai::vouched(at);
+    EXPECT_TRUE(tai.time == at);
+    EXPECT_TRUE(tai.certain);
+    EXPECT_FALSE(tai.held);
+}
+
+TEST(udptun_tunnel_tai, a_doubted_time_is_given_and_is_not_vouched_for)
+{
+    auto const at = realtime::TaiClock::from_ns(1'780'000'000'000'000'000LL);
+    auto const tai = avb_entity::TunnelTai::doubted(at);
+    EXPECT_TRUE(tai.time == at);
+    EXPECT_FALSE(tai.certain);
+    EXPECT_FALSE(tai.held);
+}
+
+TEST(udptun_tunnel_tai, a_held_time_is_given_and_is_not_vouched_for)
+{
+    auto const at = realtime::TaiClock::from_ns(1'780'000'000'000'000'000LL);
+    auto const tai = avb_entity::TunnelTai::held_at(at);
+    EXPECT_TRUE(tai.time == at);
+    EXPECT_FALSE(tai.certain);
+    EXPECT_TRUE(tai.held);
+}
+
+// A packet slot's time is its wake's moved on, vouched for as the wake's was.
+TEST(udptun_tunnel_tai, a_later_time_keeps_what_the_reference_said_of_it)
+{
+    auto const at = realtime::TaiClock::from_ns(1'780'000'000'000'000'000LL);
+    auto const slot = avb_entity::TunnelTai::vouched(at).later_by(realtime::Nanoseconds{375'000});
+    EXPECT_TRUE(slot.time == at + realtime::Nanoseconds{375'000});
+    EXPECT_TRUE(slot.certain);
+    auto const doubted = avb_entity::TunnelTai::doubted(at).later_by(realtime::Nanoseconds{125'000});
+    EXPECT_TRUE(doubted.time == at + realtime::Nanoseconds{125'000});
+    EXPECT_FALSE(doubted.certain);
+    EXPECT_FALSE(doubted.held);
+    auto const held = avb_entity::TunnelTai::held_at(at).later_by(realtime::Nanoseconds{125'000});
+    EXPECT_TRUE(held.time == at + realtime::Nanoseconds{125'000});
+    EXPECT_TRUE(held.held);
+    EXPECT_FALSE(held.certain);
+    EXPECT_FALSE(avb_entity::TunnelTai{}.later_by(realtime::Nanoseconds{125'000}).time.has_value());
+}
+
+// A later time the clock cannot hold is no time, and nothing is vouched for.
+TEST(udptun_tunnel_tai, a_later_time_out_of_reach_is_no_time)
+{
+    auto const last = realtime::TaiClock::from_ns(std::numeric_limits<int64_t>::max() - 10);
+    auto const slot = avb_entity::TunnelTai::vouched(last).later_by(realtime::Nanoseconds{125'000});
+    EXPECT_FALSE(slot.time.has_value());
+    EXPECT_FALSE(slot.certain);
+    EXPECT_FALSE(avb_entity::TunnelTai::held_at(last).later_by(realtime::Nanoseconds{125'000}).held);
+}
+
+// The four kinds of time a wake is given.
+TEST(udptun_tunnel_tai, a_time_says_which_kind_it_is)
+{
+    auto const at = realtime::TaiClock::from_ns(1'780'000'000'000'000'000LL);
+    EXPECT_TRUE(avb_entity::TunnelTai{}.kind() == avb_entity::TunnelTai::Kind::none);
+    EXPECT_TRUE(avb_entity::TunnelTai::vouched(at).kind() == avb_entity::TunnelTai::Kind::vouched);
+    EXPECT_TRUE(avb_entity::TunnelTai::held_at(at).kind() == avb_entity::TunnelTai::Kind::held);
+    EXPECT_TRUE(avb_entity::TunnelTai::doubted(at).kind() == avb_entity::TunnelTai::Kind::doubted);
+    // A slot's time is the kind its wake's is.
+    EXPECT_TRUE(
+        avb_entity::TunnelTai::held_at(at).later_by(realtime::Nanoseconds{125'000}).kind() == avb_entity::TunnelTai::Kind::held);
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_udptun_told_tai_test)

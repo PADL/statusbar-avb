@@ -143,9 +143,8 @@ struct AvbEntityAudioIOConfig
     // Inter-site UDPTUN ingest (TX). When enabled and a peer is set, audio
     // received on the AAF listener (stream 1, interleaved int32) is reframed into
     // 1 ms packets and sent to the peer as AAF-v1 over IEEE-1722 Annex J UDP. Each
-    // packet's avtp_timestamp is the sample's TAI presentation time, from the entity's
-    // gPTP to TAI mapping, or from the tunnel's time reference while that mapping has no
-    // pair (by default the system clock moved by udptun_tai_offset_ns); the far end
+    // packet's avtp_timestamp is the sample's TAI presentation time, by the tunnel's time
+    // reference (by default the system clock moved by udptun_tai_offset_ns); the far end
     // presents at tai + its worst-case-latency. The local AVB streams are
     // unchanged. See statusbar/udptun/udptun_audio_ingest.hpp.
     /// Enable the inter-site UDPTUN ingest TX path.
@@ -569,15 +568,15 @@ struct AvbEntityAudioIOConfig
     /// The largest worst-case error of the system clock (the operating
     /// system's own figure, set by the time daemon and coasted here through a
     /// loss of its server) at which the entity still follows that clock's
-    /// rate. Inside it the media-clock ratio and the tunnel's TAI mapping are
-    /// trained from the clock; outside it they hold what they had. Negative
-    /// takes any bounded clock.
+    /// rate. Inside it the media-clock ratio is trained from the clock;
+    /// outside it the ratio holds what it had. Negative takes any bounded clock.
     int64_t max_utc_error_ns{DEFAULT_MAX_UTC_ERROR_NS};
 
-    /// The largest worst-case error of the system clock at which the tunnel's
-    /// talker vouches for the TAI timestamps it makes from that clock. Outside
-    /// it the packets carry the tu (timestamp uncertain) bit; the audio and
-    /// the timestamps are sent as before. Negative takes any bounded clock.
+    /// The largest worst-case error of the tunnel's time reference at which
+    /// the tunnel vouches for that reference's time. Outside it the audio
+    /// runs by the last time that was vouched for, held on
+    /// CLOCK_MONOTONIC_RAW, and the talker's packets carry the tu (timestamp
+    /// uncertain) bit. Negative takes any bounded time.
     int64_t udptun_max_tai_error_ns{DEFAULT_MAX_TAI_ERROR_NS};
 
     /// How fast the system clock's error may grow while its time daemon has

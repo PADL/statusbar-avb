@@ -241,14 +241,23 @@ void AvbEntityAudioIO::print_state() const
         channels_);
     log_streams(log, kit_);
     log.status(
-        "  egress[resets={} repunch={}] | tunnel-clock[utc_error_ns={} excursions={} tu_tx={} tu_rx={} wakes_with_no_time={}]",
+        "  egress[resets={} repunch={}] | tunnel-clock[utc_error_ns={} excursions={} tu_tx={} tu_rx={} wakes_with_no_time={} "
+        "wakes_uncertain={}]",
         udptun_->telemetry().egress_reset_count().load(),
         udptun_->telemetry().egress_repunch_count().load(),
         udptun_->telemetry().utc_accuracy_ns().load(),
         udptun_->telemetry().utc_excursions().load(),
         udptun_->telemetry().tx_uncertain().load(),
         udptun_->telemetry().rx_uncertain().load(),
-        udptun_->telemetry().wakes_with_no_time().load());
+        udptun_->telemetry().wakes_with_no_time().load(),
+        udptun_->telemetry().wakes_uncertain().load());
+    log.status(
+        "  tunnel-audio[wakes_held={} egress_locks={} egress_silent_frames={} ingest_away_ns={} ingest_far_steers={}]",
+        udptun_->telemetry().wakes_held().load(),
+        udptun_->telemetry().egress_locks().load(),
+        udptun_->telemetry().egress_silent_frames().load(),
+        udptun_->telemetry().ingest_away_ns().load(),
+        udptun_->telemetry().ingest_far_steers().load());
     if (auto const* listener = kit_.listener(); listener != nullptr) {
         listener->print_timing();
     }
@@ -293,7 +302,7 @@ void AvbEntityAudioIO::process_audio(TimePoint time, realtime::MonotonicRawClock
 auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns, realtime::MonotonicRawClock::time_point const raw_now) -> TunnelWake
 {
     if (!udptun_->wants_tunnel_time()) {
-        return TunnelWake{.playout = std::nullopt, .emit_silence = false};
+        return TunnelWake{.playout = {}, .emit_silence = false};
     }
     // The tunnel's watchdog, its keepalive and its silence gate measure elapsed time from the wake's
     // own instant, which no step of an absolute clock moves.
@@ -308,48 +317,62 @@ auto AvbEntityAudioIO::tunnel_wake(uint64_t const base_now_ns, realtime::Monoton
     // Inter-site egress: drained on this (media-timer) thread so AudioEgress
     // stays single-threaded.
     if (udptun_->egress_active()) {
-        udptun_->egress_drain_rx(now);
+        udptun_->egress_drain_rx(now.time);
     }
 
     // Inter-site ingest silence-source gate (decided once per wake): keeps the
     // tunnel TX alive only while no real AVTP audio flows -- the moment real
     // audio arrives on the reactor thread, this media thread must stand down.
     // See EntityUdptunBridge::should_emit_silence for the full contract.
+    // The packet slots run by the tunnel clock's time at the wake's own instant: the egress plays
+    // by it and the test sweep is paced by it. No gPTP time is in it, so a change of grandmaster
+    // does not move the tunnel's audio.
     return TunnelWake{
-        .playout = tunnel_playout(MediaGptpClock::from_ns(static_cast<int64_t>(base_now_ns)), now),
-        .emit_silence = udptun_->should_emit_silence(raw_now)};
+        .playout = udptun_->wants_slot_times() ? now : TunnelTai{}, .emit_silence = udptun_->should_emit_silence(raw_now)};
 }
 
-auto AvbEntityAudioIO::tell_tunnel_wake(realtime::MonotonicRawClock::time_point const raw_now)
-    -> std::optional<realtime::TaiClock::time_point>
+auto AvbEntityAudioIO::tell_tunnel_wake(realtime::MonotonicRawClock::time_point const raw_now) -> TunnelTai
 {
-    // The tunnel's time reference is served here and asked for the wake's TAI: it anchors the audio
-    // the reactor takes in until the next wake while the TAI mapping has no pair, and the punch worker
-    // works out its rendezvous window from it. There is none while the reference is not ready or its
-    // clock is on the move.
+    // The tunnel's time reference is served here and the tunnel clock asked for the wake's TAI.
+    // The audio the reactor takes in until the next wake is anchored to it and steered toward it,
+    // and the punch worker works out its rendezvous window from it. While the reference does not
+    // vouch for a time of its own, because its clock is on the move or its worst-case error is
+    // over the tunnel's limit, the time is the one last vouched for, held on RAW.
     auto const now = tunnel_clock_.at_wake(raw_now);
     udptun_->tell_tunnel_time(raw_now, now);
-    if (!now.has_value()) {
-        auto telemetry = udptun_->telemetry();
-        telemetry.wakes_with_no_time().publish(tunnel_clock_.wakes_with_no_time());
+    if (!now.certain) {
+        publish_tunnel_clock_counts();
     }
+    log_tunnel_vouch(now, raw_now);
     return now;
 }
 
-auto AvbEntityAudioIO::tunnel_playout(
-    MediaGptpClock::time_point const wake, std::optional<realtime::TaiClock::time_point> const stand_in) const
-    -> std::optional<realtime::TaiClock::time_point>
+void AvbEntityAudioIO::log_tunnel_vouch(TunnelTai const& now, realtime::MonotonicRawClock::time_point const raw_now)
 {
-    if (!udptun_->wants_slot_times()) {
-        return std::nullopt;
+    auto const kind = now.kind();
+    bool const news = (!tai_kind_logged_.has_value()) || (*tai_kind_logged_ != kind);
+    if ((!news) || (raw_now < next_vouch_log_)) {
+        return;
     }
-    // Tunnel playout clock = GPS-TAI derived from the gPTP master via the TAI
-    // translator (NOT raw CLOCK_REALTIME): the gPTP PHC gives a smooth,
-    // jitter-free rate and the Kalman offset pins it to absolute GPS-TAI, so
-    // this matches the rate the far ingest stamps with -> zero buffer drift.
-    // Until the translator has a sample it is the tunnel's time reference at the wake.
-    auto const mapped = rate_tracker_.tai(wake);
-    return mapped.has_value() ? std::optional{mapped->time} : stand_in;
+    tai_kind_logged_ = kind;
+    next_vouch_log_ = vouch_log_after(raw_now);
+    // RT media thread: deferred-formatting logger.
+    kit_.host().media_log().status(
+        "tunnel-clock: TAI timestamps {}  time {}  limit={} ns  wakes_with_no_time={} wakes_uncertain={} wakes_held={}",
+        logging::static_str(now.certain ? "vouched for (tu=0)" : "NOT vouched for (tu=1)"),
+        logging::static_str(tunnel_time_kind(now)),
+        config_.udptun_max_tai_error_ns,
+        tunnel_clock_.wakes_with_no_time(),
+        tunnel_clock_.wakes_uncertain(),
+        tunnel_clock_.wakes_held());
+}
+
+void AvbEntityAudioIO::publish_tunnel_clock_counts()
+{
+    auto telemetry = udptun_->telemetry();
+    telemetry.wakes_with_no_time().publish(tunnel_clock_.wakes_with_no_time());
+    telemetry.wakes_uncertain().publish(tunnel_clock_.wakes_uncertain());
+    telemetry.wakes_held().publish(tunnel_clock_.wakes_held());
 }
 
 void AvbEntityAudioIO::process_packet(
@@ -389,14 +412,14 @@ void AvbEntityAudioIO::tunnel_packet(TunnelWake const& tunnel, size_t const p, s
     // Inter-site tunnel, this packet's slot on the TAI timeline (now + p*125us).
     // Egress: replace the oscillator content with the de-tunneled audio for
     // this presentation time (the talkers below then emit the received stream
-    // instead of the test tone). Source: the TAI-paced test sweep or the
-    // silence filler -- the pacing/gating lives in the bridge (phase C).
-    auto packet = tunnel.playout;
-    if (packet.has_value()) {
-        *packet += realtime::Nanoseconds{static_cast<int64_t>(p) * static_cast<int64_t>(PACKET_INTERVAL_NS)};
-        udptun_->egress_fill(*packet, samples);  // does nothing while the egress is off
-    }
-    udptun_->source_tick(packet, samples, tunnel.emit_silence);
+    // instead of the test tone). Source: the test sweep or the silence filler
+    // -- the pacing/gating lives in the bridge (phase C).
+    // The slot's time is the tunnel clock's: the held one while the reference does not vouch for
+    // its own, so the egress and the source keep to a clock through such a spell.
+    auto const slot =
+        tunnel.playout.later_by(realtime::Nanoseconds{static_cast<int64_t>(p) * static_cast<int64_t>(PACKET_INTERVAL_NS)});
+    udptun_->egress_fill(slot, samples);  // does nothing while the egress is off
+    udptun_->source_tick(slot.time, samples, tunnel.emit_silence);
 }
 
 void AvbEntityAudioIO::emit_packet(
@@ -427,8 +450,8 @@ void AvbEntityAudioIO::update_gps_ratio(MediaClockRateTracker::GptpTime const gp
 {
     // Sample CLOCK_REALTIME (GPS, disciplined by chrony <- the GPS grandmaster)
     // against gPTP a few times per second; the rate tracker turns the offset
-    // slope into r = switch/GPS, which pins the media-clock rate, and feeds the
-    // same pair to its GPS-TAI translator for the tunnel timeline. Rate-limited
+    // slope into r = switch/GPS, which pins the media-clock rate. The tunnel's
+    // timeline is not made here: it comes from the tunnel's time reference. Rate-limited
     // so the clock reads stay off the per-packet hot path. A pair is fed only
     // while the system clock is within the entity's limit for following it:
     // outside it r holds.
@@ -437,9 +460,6 @@ void AvbEntityAudioIO::update_gps_ratio(MediaClockRateTracker::GptpTime const gp
     }
     auto const clock = read_system_clock();
     auto const est = rate_tracker_.observe(gptp_now, clock.utc, clock.verdict, !config_.media_lock_to_gptp);
-    // Publish the updated GPS-TAI mapping and the verdict for the reactor-thread
-    // tunnel ingest, which must never read the single-threaded Kalman directly.
-    tai_snapshot_.publish(rate_tracker_.tai_snapshot());
     if (est && est->valid && rate_tracker_.should_log(gptp_now)) {
         log_media_clock(*est, gptp_now);
     }
@@ -482,23 +502,6 @@ void AvbEntityAudioIO::publish_system_clock(realtime::AccuracyVerdict const& tai
     auto telemetry = udptun_->telemetry();
     telemetry.utc_accuracy_ns().publish(tai.accuracy == realtime::UNBOUNDED_ACCURACY ? -1 : tai.accuracy.count());
     telemetry.utc_excursions().publish(tai_limit_.record().excursions);
-    log_tai_verdict(tai);
-}
-
-void AvbEntityAudioIO::log_tai_verdict(realtime::AccuracyVerdict const& tai)
-{
-    if (tai_verdict_logged_ && tai.usable == tai_vouched_) {
-        return;
-    }
-    tai_verdict_logged_ = true;
-    tai_vouched_ = tai.usable;
-    // RT media thread: deferred-formatting logger. -1 ns is an unbounded error.
-    kit_.host().media_log().status(
-        "tunnel-clock: TAI timestamps {}  clock error={} ns  limit={} ns  excursions={}",
-        logging::static_str(tai.usable ? "vouched for (tu=0)" : "NOT vouched for (tu=1)"),
-        tai.accuracy == realtime::UNBOUNDED_ACCURACY ? int64_t{-1} : tai.accuracy.count(),
-        config_.udptun_max_tai_error_ns,
-        tai_limit_.record().excursions);
 }
 
 void AvbEntityAudioIO::log_media_clock(ptpclient::RatioEstimate const& est, MediaClockRateTracker::GptpTime const gptp_now)

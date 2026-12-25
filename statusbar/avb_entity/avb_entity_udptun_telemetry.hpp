@@ -74,6 +74,30 @@ class UdptunTelemetry
     /// wakes of the media thread in which the tunnel's time reference had no time to give
     [[nodiscard]] auto wakes_with_no_time() noexcept -> itc::Published<uint64_t>& { return block_->wakes_with_no_time; }
     [[nodiscard]] auto wakes_with_no_time() const noexcept -> itc::Published<uint64_t> const& { return block_->wakes_with_no_time; }
+    /// wakes of the media thread in which the tunnel's time was not vouched for
+    [[nodiscard]] auto wakes_uncertain() noexcept -> itc::Published<uint64_t>& { return block_->wakes_uncertain; }
+    [[nodiscard]] auto wakes_uncertain() const noexcept -> itc::Published<uint64_t> const& { return block_->wakes_uncertain; }
+    /// those of them in which the tunnel went by the time it held from the last one vouched for
+    [[nodiscard]] auto wakes_held() noexcept -> itc::Published<uint64_t>& { return block_->wakes_held; }
+    [[nodiscard]] auto wakes_held() const noexcept -> itc::Published<uint64_t> const& { return block_->wakes_held; }
+    /// frames the egress played as silence while its read cursor was locked
+    [[nodiscard]] auto egress_silent_frames() noexcept -> itc::TelemetryCounter<uint64_t>& { return block_->egress_silent_frames; }
+    [[nodiscard]] auto egress_silent_frames() const noexcept -> itc::TelemetryCounter<uint64_t> const&
+    {
+        return block_->egress_silent_frames;
+    }
+    /// times the egress locked its read cursor: the first, and one after each time it lost it
+    [[nodiscard]] auto egress_locks() noexcept -> itc::TelemetryCounter<uint64_t>& { return block_->egress_locks; }
+    [[nodiscard]] auto egress_locks() const noexcept -> itc::TelemetryCounter<uint64_t> const& { return block_->egress_locks; }
+    /// how far the reference's time was ahead of the ingest's own at the last steer, in ns
+    [[nodiscard]] auto ingest_away_ns() noexcept -> itc::Published<int64_t>& { return block_->ingest_away_ns; }
+    [[nodiscard]] auto ingest_away_ns() const noexcept -> itc::Published<int64_t> const& { return block_->ingest_away_ns; }
+    /// steers of the ingest by more than a source's drift explains: the reference's time moved
+    [[nodiscard]] auto ingest_far_steers() noexcept -> itc::TelemetryCounter<uint64_t>& { return block_->ingest_far_steers; }
+    [[nodiscard]] auto ingest_far_steers() const noexcept -> itc::TelemetryCounter<uint64_t> const&
+    {
+        return block_->ingest_far_steers;
+    }
     /// last real tunnel-audio ingest TAI (ns)
     [[nodiscard]] auto last_real_ingest_tai() noexcept -> itc::Published<int64_t>& { return block_->last_real_ingest_tai; }
     [[nodiscard]] auto last_real_ingest_tai() const noexcept -> itc::Published<int64_t> const&
@@ -94,11 +118,14 @@ class UdptunTelemetry
         int64_t const last = block_->last_real_ingest_raw.load();
         return last == 0 ? std::nullopt : std::optional{realtime::MonotonicRawClock::from_ns(last)};
     }
-    /// Real tunnel audio was taken in at the instant @p seen, which is @p tai on the tunnel's TAI timeline.
-    void note_real_ingest(TunnelInstant const seen, realtime::TaiClock::time_point const tai) noexcept
+    /// Real tunnel audio was taken in at the instant @p seen, which is @p tai on the tunnel's TAI
+    /// timeline. With no @p tai the instant is noted and the TAI noted before stays.
+    void note_real_ingest(TunnelInstant const seen, std::optional<realtime::TaiClock::time_point> const tai) noexcept
     {
         block_->last_real_ingest_raw.publish(realtime::MonotonicRawClock::to_ns(seen));
-        block_->last_real_ingest_tai.publish(realtime::TaiClock::to_ns(tai));
+        if (tai.has_value()) {
+            block_->last_real_ingest_tai.publish(realtime::TaiClock::to_ns(*tai));
+        }
     }
 
     /// Do two handles alias the same counters?
@@ -120,6 +147,12 @@ class UdptunTelemetry
         itc::Published<int64_t> utc_accuracy_ns{-1};
         itc::Published<uint64_t> utc_excursions{};
         itc::Published<uint64_t> wakes_with_no_time{};
+        itc::Published<uint64_t> wakes_uncertain{};
+        itc::Published<uint64_t> wakes_held{};
+        itc::TelemetryCounter<uint64_t> egress_silent_frames{};
+        itc::TelemetryCounter<uint64_t> egress_locks{};
+        itc::Published<int64_t> ingest_away_ns{};
+        itc::TelemetryCounter<uint64_t> ingest_far_steers{};
         itc::Published<int64_t> last_real_ingest_tai{};
         itc::Published<int64_t> last_real_ingest_raw{};
     };

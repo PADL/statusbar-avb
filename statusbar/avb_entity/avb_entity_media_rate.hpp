@@ -4,13 +4,14 @@
 // SPDX-License-Identifier: MIT
 
 /// @file avb_entity_media_rate.hpp
-/// @brief MediaClockRateTracker — pins the media-clock rate to GPS and exposes
-/// the gPTP -> GPS-TAI mapping the inter-site tunnel needs.
+/// @brief MediaClockRateTracker — pins the media-clock rate to GPS, and keeps
+/// a gPTP -> GPS-TAI mapping from the same pairs.
 ///
 /// Samples the gPTP-master vs CLOCK_REALTIME(GPS) pair a few times a second and
 /// turns the offset slope into r = switch_rate / GPS_rate (which pins the media
-/// clock), while feeding the same pair to a GPS-TAI translator for the tunnel
-/// timeline. The CLOCK_REALTIME read and the telemetry print stay in the caller
+/// clock), while feeding the same pair to a GPS-TAI translator. The entity's
+/// tunnel does not run by that translator: its times come from its own time
+/// reference. The CLOCK_REALTIME read and the telemetry print stay in the caller
 /// (I/O); this class is the pure numeric core + rate-limit bookkeeping, pulled
 /// out of AvbEntityAudioIO so it is unit-testable. The Kalman ratio filter and
 /// the TAI translator are themselves separately tested ptpclient units.
@@ -24,8 +25,9 @@
 ///     only has to tell a disciplined clock from one that never was or has
 ///     been left alone for hours. Outside it no pair is fed and r holds the
 ///     value it had, so the media clock coasts on the last ratio it trusted.
-///   - the tighter limit for vouching for a TAI timestamp made from it, which
-///     the tunnel's talker puts on the wire as the tu bit.
+///   - the tighter limit for vouching for a TAI timestamp made from it. The
+///     entity shows how often the clock was outside it; the tunnel's tu bit
+///     comes from the tunnel's own time reference.
 /// A step of the system clock is a different timeline; the filters start over
 /// on it and r again holds until they have an estimate.
 ///

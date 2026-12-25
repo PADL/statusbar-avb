@@ -319,6 +319,12 @@ class AvbEntityAudioIO
     {
         return udptun_->telemetry().wakes_with_no_time().load();
     }
+    /// Wakes of the media thread in which the tunnel's time was not vouched for: the time
+    /// reference had none of its own, or one whose worst-case error was over the tunnel's limit.
+    /// Any thread.
+    [[nodiscard]] auto tunnel_wakes_uncertain() const noexcept -> uint64_t { return udptun_->telemetry().wakes_uncertain().load(); }
+    /// Those of them in which the tunnel went by the time it held from the last one vouched for. Any thread.
+    [[nodiscard]] auto tunnel_wakes_held() const noexcept -> uint64_t { return udptun_->telemetry().wakes_held().load(); }
     /// The udptun punch worker's log channel (its own producer thread).
     [[nodiscard]] auto udptun_log_channel() noexcept -> logging::LogChannelBase& { return udptun_->worker_log_channel(); }
     [[nodiscard]] auto config() const noexcept -> AvbEntityAudioIOConfig const& { return config_; }
@@ -361,11 +367,12 @@ class AvbEntityAudioIO
     void rx_to_reactor(net::MessageReactor& reactor) { kit_.rx_to_reactor(reactor); }
 
   private:
-    /// What one wake of the media timer settles for the inter-site tunnel before its packets: the TAI
-    /// playout time of the wake (none while nothing runs by it) and whether the tunnel's source sends silence.
+    /// What one wake of the media timer settles for the inter-site tunnel before its packets: the
+    /// wake's time by the tunnel's time reference (no time while nothing runs by it, or while the
+    /// reference has none) and whether the tunnel's source sends silence.
     struct TunnelWake
     {
-        std::optional<realtime::TaiClock::time_point> playout;
+        TunnelTai playout;
         bool emit_silence;
     };
     /// The tunnel's work once per wake: the punch service, the egress drain and its playout time.
@@ -374,14 +381,32 @@ class AvbEntityAudioIO
     void start_tunnel();
     [[nodiscard]] auto tunnel_wake(uint64_t base_now_ns, realtime::MonotonicRawClock::time_point raw_now) -> TunnelWake;
     /// Serves the tunnel's time reference and tells the tunnel the wake at @p raw_now: its instant,
-    /// and its TAI when the reference has one. A wake with none is counted in the tunnel's telemetry.
-    /// @return The wake's TAI by the reference, if it has one
-    auto tell_tunnel_wake(realtime::MonotonicRawClock::time_point raw_now) -> std::optional<realtime::TaiClock::time_point>;
-    /// The tunnel's playout time at the gPTP time @p wake: the TAI mapping's, or @p stand_in, the time
-    /// reference's at the wake, until the mapping has a pair. Nothing while neither the egress nor the
-    /// test sweep runs by it, and nothing while there is neither a pair nor a stand-in.
-    [[nodiscard]] auto tunnel_playout(MediaGptpClock::time_point wake, std::optional<realtime::TaiClock::time_point> stand_in) const
-        -> std::optional<realtime::TaiClock::time_point>;
+    /// and its TAI by the tunnel clock when there is one. A wake with none, and one whose time
+    /// the reference does not vouch for, is counted in the tunnel's telemetry.
+    /// @return The wake's TAI by the tunnel clock
+    auto tell_tunnel_wake(realtime::MonotonicRawClock::time_point raw_now) -> TunnelTai;
+    /// The tunnel clock's counts of wakes by kind, to the telemetry.
+    void publish_tunnel_clock_counts();
+    /// One log line for the first wake's verdict on the tunnel's TAI, whether the reference vouches
+    /// for it and whether it is the held time, and one when a later wake's differs from the last
+    /// one logged: at the most one line in VOUCH_LOG_INTERVAL, so a reference whose error wavers
+    /// about the limit cannot fill the log.
+    void log_tunnel_vouch(TunnelTai const& now, realtime::MonotonicRawClock::time_point raw_now);
+    /// What kind of time @p now is, for that line.
+    [[nodiscard]] static constexpr auto tunnel_time_kind(TunnelTai const& now) noexcept -> char const*
+    {
+        if (!now.time.has_value()) {
+            return "not given";
+        }
+        return now.held ? "held" : "given";
+    }
+    /// The earliest instant of the next such line after one logged at @p logged.
+    [[nodiscard]] static constexpr auto vouch_log_after(realtime::MonotonicRawClock::time_point const logged) noexcept
+        -> realtime::MonotonicRawClock::time_point
+    {
+        auto const next = realtime::checked_add(logged.time_since_epoch(), VOUCH_LOG_INTERVAL);
+        return next.has_value() ? realtime::MonotonicRawClock::time_point{*next} : logged;
+    }
     /// Packet @p p of the wake at @p base_now_ns: its audio made, given to the tunnel and transmitted.
     void process_packet(uint64_t base_now_ns, size_t p, TunnelWake const& tunnel, realtime::MonotonicRawClock::time_point raw_now);
     /// The media clock told the packet's wake @p wake_ns: how many samples the packet has, and which.
@@ -422,9 +447,6 @@ class AvbEntityAudioIO
     [[nodiscard]] auto follow_verdict(realtime::ClockQuality const& clock, realtime::MonotonicRawClock::time_point raw)
         -> realtime::AccuracyVerdict;
     void publish_system_clock(realtime::AccuracyVerdict const& tai);
-    /// One log line each time the verdict on the tunnel's TAI changes, and
-    /// one for the first verdict.
-    void log_tai_verdict(realtime::AccuracyVerdict const& tai);
     void log_media_clock(ptpclient::RatioEstimate const& est, MediaClockRateTracker::GptpTime gptp_now);
     /// A configured limit in nanoseconds as an accuracy: negative takes any bounded clock.
     [[nodiscard]] static constexpr auto accuracy_limit_of(int64_t const max_error_ns) noexcept -> realtime::Nanoseconds
@@ -470,32 +492,28 @@ class AvbEntityAudioIO
     /// The media timer's clock link as last told (on_link_quality).
     LinkWatch link_{};
     realtime::MonotonicRawClock::time_point next_utc_report_{};
-    bool tai_verdict_logged_{false};
-    bool tai_vouched_{false};
+    std::optional<TunnelTai::Kind> tai_kind_logged_{};
+    realtime::MonotonicRawClock::time_point next_vouch_log_{};
+    static constexpr realtime::Nanoseconds VOUCH_LOG_INTERVAL{1'000'000'000};
     static constexpr realtime::Nanoseconds UTC_REPORT_INTERVAL{1'000'000'000};
-
-    /// Latest GPS-TAI translator snapshot, published by update_gps_ratio on the
-    /// media thread and consumed by the tunnel bridge's reactor-thread ingest
-    /// path so it never touches the single-threaded Kalman directly. SPSC:
-    /// media = producer, reactor = sole consumer.
-    itc::AtomicTripleBuffer<ptpclient::GpsTaiSnapshot> tai_snapshot_{};
 
     /// The inter-site tunnel's absolute time: one time reference, served and asked in the media
     /// thread's wake (tunnel_wake()). Until set_tunnel_time_reference() hands in another it is the
     /// system clock on the tunnel's TAI timeline.
-    TunnelClock tunnel_clock_{udptun::make_system_clock_reference(udptun::SystemClockReferenceSettings{
-        .holdover_drift_ppb = config_.utc_holdover_drift_ppb,
-        .fixed_error = realtime::Nanoseconds{config_.utc_fixed_error_ns},
-        .wire_offset = realtime::Nanoseconds{config_.udptun_tai_offset_ns}})};
+    TunnelClock tunnel_clock_{
+        udptun::make_system_clock_reference(udptun::SystemClockReferenceSettings{
+            .holdover_drift_ppb = config_.utc_holdover_drift_ppb,
+            .fixed_error = realtime::Nanoseconds{config_.utc_fixed_error_ns},
+            .wire_offset = realtime::Nanoseconds{config_.udptun_tai_offset_ns}}),
+        accuracy_limit_of(config_.udptun_max_tai_error_ns)};
 
     /// The inter-site WAN tunnel facade (transport / ingest / egress
     /// collaborators behind it; refactor phase C): the entity talks to it only
     /// through methods (start/stop, punch_service, egress drain+fill,
     /// should_emit_silence, source_tick). Declared AFTER the members it references
-    /// (config_, rate_tracker_, tai_snapshot_, tones_, channels_)
+    /// (config_, tones_, channels_)
     /// so those bind constructed and outlive it (it destructs first). Always allocated.
-    std::unique_ptr<EntityUdptunBridge> udptun_{
-        std::make_unique<EntityUdptunBridge>(config_, rate_tracker_, tai_snapshot_, tones_.buffer(), channels_)};
+    std::unique_ptr<EntityUdptunBridge> udptun_{std::make_unique<EntityUdptunBridge>(config_, tones_.buffer(), channels_)};
 
     /// The blob-backed descriptor handler: serves the entity model, patches
     /// the runtime ENTITY / AVB_INTERFACE identity, carries the built-ins the

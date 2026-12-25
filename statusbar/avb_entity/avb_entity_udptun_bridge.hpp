@@ -20,14 +20,12 @@
 /// process_audio. The entity never reaches into tunnel members.
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
-#include "statusbar/avb_entity/avb_entity_media_rate.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_sink.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_egress_path.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_format.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_ingest_path.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_telemetry.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_transport.hpp"
-#include "statusbar/itc/itc_atomic_triple_buffer.hpp"
 #include "statusbar/logging/logging.hpp"
 
 #include <atomic>
@@ -46,13 +44,8 @@ class EntityUdptunBridge : public StreamRxAudioSink
   public:
     /// The constructor below for an entity that tells the bridge each wake's gPTP time
     /// (tell_gptp_wake()) and gives it no count of it.
-    EntityUdptunBridge(
-        AvbEntityAudioIOConfig const& config,
-        MediaClockRateTracker const& rate_tracker,
-        itc::AtomicTripleBuffer<ptpclient::GpsTaiSnapshot>& tai_snapshot,
-        std::pmr::vector<float>& audio_buffer,
-        size_t const& channels) noexcept
-        : EntityUdptunBridge(config, rate_tracker, tai_snapshot, audio_buffer, channels, WakeTime<MediaGptpClock>::never_stored())
+    EntityUdptunBridge(AvbEntityAudioIOConfig const& config, std::pmr::vector<float>& audio_buffer, size_t const& channels) noexcept
+        : EntityUdptunBridge(config, audio_buffer, channels, WakeTime<MediaGptpClock>::never_stored())
     {}
 
     /// The media thread, first thing in each wake: the wake's instant of the gPTP time the media
@@ -69,14 +62,12 @@ class EntityUdptunBridge : public StreamRxAudioSink
 
     EntityUdptunBridge(
         AvbEntityAudioIOConfig const& config,
-        MediaClockRateTracker const& rate_tracker,
-        itc::AtomicTripleBuffer<ptpclient::GpsTaiSnapshot>& tai_snapshot,
         std::pmr::vector<float>& audio_buffer,
         size_t const& channels,
         std::atomic<int64_t> const& last_gptp_ns) noexcept
         : config_{config}
         , transport_{config, telemetry_}
-        , ingest_{config, channels, rate_tracker, tai_snapshot, last_gptp_ns, transport_, telemetry_}
+        , ingest_{config, channels, last_gptp_ns, transport_, telemetry_}
         , egress_{config, channels, audio_buffer, transport_, telemetry_}
     {
         transport_.set_egress(&egress_);
@@ -116,11 +107,13 @@ class EntityUdptunBridge : public StreamRxAudioSink
     //     in. All elapsed time is measured between such instants: the punch service's keepalive
     //     and watchdog, the egress self-heal and the silence gate. A step of the system clock
     //     or of gPTP time moves none of them.
-    //   - the entity's time reference at that instant, on the tunnel's TAI timeline, in the same
-    //     call. It anchors the audio taken in between wakes while the TAI mapping has no pair, and
-    //     the hole-punch worker works out the rendezvous window from it.
-    //   - each packet slot's playout time on the TAI timeline, which the entity takes from its
-    //     gPTP to TAI mapping once that has a pair, so it runs at the rate the far end stamped with.
+    //   - the entity's tunnel clock at that instant, on the tunnel's TAI timeline, and whether
+    //     the time reference vouches for it, in the same call. The audio taken in between wakes
+    //     is anchored to it and steered toward it; the hole-punch worker works out the rendezvous
+    //     window from it. While the reference does not vouch for its time it is the held one
+    //     (TunnelHold).
+    //   - each packet slot's playout time, which is that same time moved on by the slot's place
+    //     in the wake. The egress reads by it and the sweep paces by it.
 
     /// The tunnel has work in a wake, so the wake tells it the time (tell_tunnel_time()).
     [[nodiscard]] auto wants_tunnel_time() const noexcept -> bool
@@ -128,22 +121,28 @@ class EntityUdptunBridge : public StreamRxAudioSink
         return punch_service_active() || egress_active() || ingest_.enabled();
     }
     /// The media thread, in each wake that wants_tunnel_time(), before the other per-wake calls:
-    /// @p raw is the wake's instant and @p tai the entity's time reference there, on the tunnel's
-    /// TAI timeline; nothing while the reference has no time to give. Audio that the reactor takes
-    /// in from here on is stamped as seen at @p raw, and anchored at @p tai while the TAI mapping
-    /// has no pair, until the next wake tells another. The punch worker carries the last @p tai
-    /// forward. Nothing in the tunnel reads an absolute clock.
+    /// @p raw is the wake's instant and @p tai the entity's tunnel clock there, on the tunnel's
+    /// TAI timeline; no time while there is none to give. Audio that the reactor takes in from
+    /// here on is stamped as seen at @p raw, and is anchored at and steered toward @p tai, until
+    /// the next wake tells another. The punch worker carries the last time told forward. Nothing
+    /// in the tunnel reads an absolute clock.
     ///
     /// When the media thread was held up for a streaming window or more, audio the reactor took in
     /// meanwhile carries the instant told before that, and looks old at @p raw. If the source was
     /// streaming then, the silence gate stays shut for one window from @p raw: long enough for a
     /// source that still streams to be stamped anew.
-    void tell_tunnel_time(TunnelInstant raw, std::optional<realtime::TaiClock::time_point> tai) noexcept;
+    void tell_tunnel_time(TunnelInstant raw, TunnelTai const& tai) noexcept;
     /// The TAI time last told (tell_tunnel_time()); nothing before the first, and nothing after a
     /// wake that told none. Safe from any thread at any time, as last_gptp_wake() is.
     [[nodiscard]] auto last_tunnel_time() const noexcept -> std::optional<realtime::TaiClock::time_point>
     {
         return ingest_.last_tunnel_time();
+    }
+    /// The TAI of the instant @p raw as the punch worker works it out from the last time told,
+    /// vouched for or not; nothing before the first. Safe from any thread at any time.
+    [[nodiscard]] auto punch_worker_time_at(TunnelInstant const raw) const noexcept -> std::optional<realtime::TaiClock::time_point>
+    {
+        return transport_.told_tunnel_time_at(raw);
     }
     /// The instant last told (tell_tunnel_time()); nothing before the first. Safe from any thread
     /// at any time.
@@ -166,6 +165,9 @@ class EntityUdptunBridge : public StreamRxAudioSink
     /// Take what has arrived from the peer. @p arrival is the wake's time on the tunnel's TAI
     /// timeline, which the timing recorder writes for each datagram; nothing when the wake has none.
     void egress_drain_rx(std::optional<realtime::TaiClock::time_point> const arrival) { egress_.drain_rx(arrival); }
+    /// Play @p samples frames into the entity's audio buffer, for a packet slot whose time by the
+    /// entity's tunnel clock is @p slot. A slot with no time plays silence.
+    void egress_fill(TunnelTai const& slot, size_t const samples) { egress_.fill(slot, samples); }
     /// Play @p samples frames due at the TAI time @p playout into the entity's audio buffer.
     void egress_fill(realtime::TaiClock::time_point const playout, size_t const samples) { egress_.fill(playout, samples); }
     /// egress_fill() with the time as a count of TAI nanoseconds.
@@ -184,7 +186,7 @@ class EntityUdptunBridge : public StreamRxAudioSink
     [[nodiscard]] auto should_emit_silence(TunnelInstant now) const -> bool;
 
     /// The tunnel source for one packet slot at the TAI time @p packet (none =
-    /// no playout time this wake): the TAI-paced test sweep when [sweep] is
+    /// no time this wake): the TAI-paced test sweep when [sweep] is
     /// enabled, else @p samples of silence when the silence gate is open.
     /// Media thread; replaces the pacing block that lived in process_audio.
     void source_tick(std::optional<realtime::TaiClock::time_point> packet, size_t samples, bool emit_silence);

@@ -54,21 +54,13 @@ constexpr auto ANY_INSTANT = realtime::MonotonicRawClock::from_ns(1'000'000'000)
 struct BridgeFixture
 {
     avb_entity::AvbEntityAudioIOConfig config{};
-    avb_entity::MediaClockRateTracker rate_tracker{};
-    itc::AtomicTripleBuffer<ptpclient::GpsTaiSnapshot> tai_snapshot{};
     std::pmr::vector<float> audio_buffer{};
     size_t channels{8};
     std::atomic<int64_t> last_gptp_ns{0};
 
-    auto make() -> EntityUdptunBridge
-    {
-        return EntityUdptunBridge{config, rate_tracker, tai_snapshot, audio_buffer, channels, last_gptp_ns};
-    }
+    auto make() -> EntityUdptunBridge { return EntityUdptunBridge{config, audio_buffer, channels, last_gptp_ns}; }
     /// One that is told each wake's gPTP time and given no count of it.
-    auto make_told() -> EntityUdptunBridge
-    {
-        return EntityUdptunBridge{config, rate_tracker, tai_snapshot, audio_buffer, channels};
-    }
+    auto make_told() -> EntityUdptunBridge { return EntityUdptunBridge{config, audio_buffer, channels}; }
 };
 
 }  // namespace
@@ -157,7 +149,31 @@ struct SourceNode
     [[nodiscard]] static auto instant(Tai::time_point const steady) -> Raw::time_point { return UP + (steady - SESSION); }
     /// Tell the wake that a steady system clock would read @p steady at. The system clock the
     /// tunnel is told has been stepped by system_step.
-    void tell(Tai::time_point const steady) { bridge.tell_tunnel_time(instant(steady), steady + system_step); }
+    void tell(Tai::time_point const steady)
+    {
+        bridge.tell_tunnel_time(instant(steady), avb_entity::TunnelTai::vouched(steady + system_step));
+    }
+    /// Tell the same wake with a time the reference does not vouch for.
+    void tell_doubted(Tai::time_point const steady)
+    {
+        bridge.tell_tunnel_time(instant(steady), avb_entity::TunnelTai::doubted(steady + system_step));
+    }
+    /// Tell the same wake with the time the tunnel holds.
+    void tell_held(Tai::time_point const steady)
+    {
+        bridge.tell_tunnel_time(instant(steady), avb_entity::TunnelTai::held_at(steady + system_step));
+    }
+    /// One sweep slot at @p slot. Its wake tells the time the stamps have reached, so the steering
+    /// finds nothing to do and the stamps show the sweep's count of frames alone.
+    void sweep_at(Tai::time_point const slot)
+    {
+        if (auto const reached = bridge.ingest().running()) {
+            bridge.tell_tunnel_time(instant(slot), avb_entity::TunnelTai::vouched(*reached));
+        }
+        bridge.source_tick(slot, FRAMES, /*emit_silence=*/false);
+    }
+    /// Tell the same wake with no time.
+    void tell_no_time(Tai::time_point const steady) { bridge.tell_tunnel_time(instant(steady), avb_entity::TunnelTai{}); }
     /// One wake: tell the time, ask the gate.
     auto wake(Tai::time_point const steady) -> bool
     {
@@ -200,24 +216,110 @@ TEST(udptun_told_time, audio_before_the_first_wake_is_neither_stamped_nor_anchor
     EXPECT_TRUE(node.bridge.ingest().running() == SESSION + FRAMES_LAST);
 }
 
-// Once the media thread has published a mapping with a pair, audio is anchored to
-// the mapping at the gPTP time of the wake, not to the system clock's time.
-TEST(udptun_told_time, a_mapping_with_a_pair_anchors_in_place_of_the_system_clock)
+// A time the reference vouches for steers the stamps: a 64th of how far it is ahead of them
+// with each batch of audio, and how far is published.
+TEST(udptun_told_time, a_vouched_time_steers_the_stamps_toward_it)
 {
     SourceNode node{};
-    auto const wake = avb_entity::MediaGptpClock::from_ns(40'000'000'000);
-    auto const utc = realtime::UtcClock::from_ns(1'779'999'000'000'000'000LL);
-    (void)node.fx.rate_tracker.add_sample(wake, utc);
-    node.fx.tai_snapshot.publish(node.fx.rate_tracker.tai_snapshot());
-    auto const mapped = node.fx.rate_tracker.tai(wake);
-    EXPECT_TRUE(mapped.has_value());
-
-    node.bridge.tell_gptp_wake(wake);
     node.tell(SESSION);
     node.hear_audio();
-    EXPECT_TRUE(node.bridge.ingest().running() == mapped->time + FRAMES_LAST);
-    // The stamp that the gate reads is the wake's instant.
-    EXPECT_TRUE(node.bridge.telemetry().last_real_ingest_instant() == UP);
+    EXPECT_FALSE(node.bridge.ingest().stamps_uncertain());
+    node.tell(SESSION + FRAMES_LAST + Nanoseconds{64'000});
+    node.hear_audio();
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (2 * FRAMES_LAST) + Nanoseconds{1'000});
+    EXPECT_EQ(node.bridge.telemetry().ingest_away_ns().load(), int64_t{64'000});
+    EXPECT_EQ(node.bridge.telemetry().ingest_far_steers().load(), uint64_t{0});
+}
+
+// A time that moved by more than a source's drift explains is steered toward at the most the
+// ingest allows, 50 us a batch, and counted. One millisecond is not yet far, and more is.
+TEST(udptun_told_time, a_time_that_moved_far_is_steered_toward_at_the_clamp_and_counted)
+{
+    SourceNode node{};
+    node.tell(SESSION);
+    node.hear_audio();
+    node.tell(SESSION + FRAMES_LAST + (1 * MS));
+    node.hear_audio();
+    EXPECT_EQ(node.bridge.telemetry().ingest_far_steers().load(), uint64_t{0});
+    auto const before = *node.bridge.ingest().running();
+    node.tell(before + (5 * MS));
+    node.hear_audio();
+    EXPECT_TRUE(node.bridge.ingest().running() == before + Nanoseconds{50'000} + FRAMES_LAST);
+    EXPECT_EQ(node.bridge.telemetry().ingest_far_steers().load(), uint64_t{1});
+    // Behind is far as well as ahead.
+    node.tell(before - (5 * MS));
+    node.hear_audio();
+    EXPECT_EQ(node.bridge.telemetry().ingest_far_steers().load(), uint64_t{2});
+}
+
+// A time that is not vouched for, the held one or the reference's own, anchors and steers as a
+// vouched one does: the stamps keep to the clock the tunnel has. What differs is that the packets
+// say uncertain.
+TEST(udptun_told_time, a_time_that_is_not_vouched_for_anchors_and_steers_and_says_uncertain)
+{
+    SourceNode node{};
+    node.tell_doubted(SESSION);
+    node.hear_audio();
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + FRAMES_LAST);
+    EXPECT_TRUE(node.bridge.ingest().stamps_uncertain());
+    node.tell_held(SESSION + FRAMES_LAST + Nanoseconds{64'000});
+    node.hear_audio();
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (2 * FRAMES_LAST) + Nanoseconds{1'000});
+    EXPECT_TRUE(node.bridge.ingest().stamps_uncertain());
+    EXPECT_EQ(node.bridge.telemetry().ingest_away_ns().load(), int64_t{64'000});
+    node.tell_doubted(SESSION + (2 * FRAMES_LAST) + Nanoseconds{1'000} + Nanoseconds{6'400});
+    node.hear_audio();
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (3 * FRAMES_LAST) + Nanoseconds{1'100});
+    // Vouched for again, the packets no longer say uncertain.
+    node.tell(SESSION + (3 * FRAMES_LAST) + Nanoseconds{1'100});
+    node.hear_audio();
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (4 * FRAMES_LAST) + Nanoseconds{1'100});
+    EXPECT_FALSE(node.bridge.ingest().stamps_uncertain());
+}
+
+// A wake with no time stops nothing that is running: audio that has a timeline is taken in and
+// stamped by the count of frames, unsteered, and its packets say uncertain.
+TEST(udptun_told_time, a_wake_with_no_time_leaves_running_audio_to_its_count)
+{
+    SourceNode node{};
+    node.tell(SESSION);
+    node.hear_audio();
+    node.tell_no_time(SESSION + (7 * MS));
+    node.hear_audio();
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (2 * FRAMES_LAST));
+    EXPECT_TRUE(node.bridge.ingest().stamps_uncertain());
+    node.hear_audio();
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (3 * FRAMES_LAST));
+}
+
+// Audio that goes on through wakes with no time is still the source streaming: it is noted at
+// each such wake's instant, so the silence filler stays stood down and adds no frames to it.
+// The TAI of the last audio that had one stays as it was.
+TEST(udptun_told_time, audio_through_wakes_with_no_time_keeps_the_silence_filler_stood_down)
+{
+    SourceNode node{};
+    node.tell(SESSION);
+    node.hear_audio();
+    for (int64_t wake = 1; wake <= 300; ++wake) {
+        auto const at = SESSION + (wake * MS);
+        node.tell_no_time(at);
+        node.hear_audio();
+        EXPECT_FALSE(node.bridge.should_emit_silence(SourceNode::instant(at)));
+    }
+    EXPECT_TRUE(node.bridge.telemetry().last_real_ingest_instant() == SourceNode::instant(SESSION + (300 * MS)));
+    EXPECT_TRUE(node.bridge.telemetry().last_real_ingest() == SESSION);
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (301 * FRAMES_LAST));
+}
+
+// Audio that has no timeline yet, in wakes with no time, is not sent and is not noted as the
+// source streaming: the silence gate and the keepalive go on as with no source.
+TEST(udptun_told_time, audio_that_waits_for_a_time_is_not_noted_as_streaming)
+{
+    SourceNode node{};
+    node.tell_no_time(SESSION);
+    node.hear_audio();
+    EXPECT_FALSE(node.bridge.telemetry().last_real_ingest_instant().has_value());
+    EXPECT_TRUE(node.bridge.should_emit_silence(SourceNode::instant(SESSION)));
 }
 
 // The gate is shut while audio comes, and opens one window after the last of it.
@@ -355,42 +457,98 @@ TEST(udptun_told_time, a_tunnel_that_is_off_wants_no_time)
 }
 
 // The sweep paces by the slots' times: the first anchors it, and each after it brings
-// the frames elapsed since. A slot with no time falls to the silence filler, and one
-// out of reach brings none.
+// the frames elapsed since. One out of reach brings none. Each slot's wake tells the time
+// the stamps have reached, here and in the sweep tests after this one, so the stamps show
+// the count of frames alone, with no steering on top.
 TEST(udptun_told_time, the_sweep_is_paced_by_the_slots_times)
 {
     SourceNode node{};
     node.fx.config.sweep_enable = true;
     node.tell(SESSION);
-    node.bridge.source_tick(SESSION, FRAMES, /*emit_silence=*/false);
+    node.sweep_at(SESSION);
     EXPECT_FALSE(node.bridge.ingest().running().has_value());  // no time has passed at the anchor
-    node.bridge.source_tick(SESSION + FRAMES_LAST, FRAMES, false);
+    node.sweep_at(SESSION + FRAMES_LAST);
     EXPECT_TRUE(node.bridge.ingest().running() == SESSION + FRAMES_LAST);
     node.bridge.source_tick(Tai::from_ns(std::numeric_limits<int64_t>::min()), FRAMES, false);
     EXPECT_TRUE(node.bridge.ingest().running() == SESSION + FRAMES_LAST);
     // Nor did that slot count frames as sent: the next one brings its own.
-    node.bridge.source_tick(SESSION + (2 * FRAMES_LAST), FRAMES, false);
+    node.sweep_at(SESSION + (2 * FRAMES_LAST));
     EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (2 * FRAMES_LAST));
-    node.bridge.source_tick(std::nullopt, FRAMES, /*emit_silence=*/true);
-    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (3 * FRAMES_LAST));
 }
 
-// A slot that finds the sweep behind, as after a held-up media thread, sends up to four packets'
-// worth, and the next ones the rest: every frame counted as sent is sent.
+// A slot with no time brings no sweep: there is nothing to pace by. The slot goes to the silence
+// filler when its gate is open, and the next slot with a time brings the sweep's frames for all
+// the time since, so the sweep's count keeps to the clock.
+TEST(udptun_told_time, a_slot_with_no_time_brings_no_sweep_and_the_next_with_one_makes_it_up)
+{
+    SourceNode node{};
+    node.fx.config.sweep_enable = true;
+    node.tell(SESSION);
+    node.sweep_at(SESSION);
+    node.sweep_at(SESSION + FRAMES_LAST);
+    node.bridge.source_tick(std::nullopt, FRAMES, /*emit_silence=*/false);
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + FRAMES_LAST);
+    node.sweep_at(SESSION + (3 * FRAMES_LAST));
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (3 * FRAMES_LAST));
+    // A slot of the sweep's is the sweep's alone, also with the gate open.
+    node.bridge.tell_tunnel_time(
+        SourceNode::instant(SESSION + (3 * FRAMES_LAST)), avb_entity::TunnelTai::vouched(SESSION + (3 * FRAMES_LAST)));
+    node.bridge.source_tick(SESSION + (3 * FRAMES_LAST), FRAMES, /*emit_silence=*/true);
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (3 * FRAMES_LAST));
+    // With the gate open a slot with no time is the silence filler's.
+    node.bridge.tell_tunnel_time(
+        SourceNode::instant(SESSION + (4 * FRAMES_LAST)), avb_entity::TunnelTai::vouched(SESSION + (3 * FRAMES_LAST)));
+    node.bridge.source_tick(std::nullopt, FRAMES, /*emit_silence=*/true);
+    EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (4 * FRAMES_LAST));
+}
+
+// A fresh tunnel socket starts the sweep over: its next slot anchors it and brings no frames,
+// as a first slot does.
+TEST(udptun_told_time, a_fresh_socket_starts_the_sweep_over)
+{
+    SourceNode node{};
+    node.fx.config.sweep_enable = true;
+    node.tell(SESSION);
+    node.sweep_at(SESSION);
+    node.sweep_at(SESSION + FRAMES_LAST);
+    node.bridge.ingest().reanchor();
+    auto const fresh = SESSION + (40 * MS);
+    node.tell(fresh);
+    node.sweep_at(fresh);
+    EXPECT_FALSE(node.bridge.ingest().running().has_value());
+    node.sweep_at(fresh + FRAMES_LAST);
+    EXPECT_TRUE(node.bridge.ingest().running() == fresh + FRAMES_LAST);
+}
+
+// A sweep that never had a time cannot start: the slot falls to the silence filler, which has
+// nothing to anchor to either.
+TEST(udptun_told_time, a_sweep_that_never_had_a_time_does_not_start)
+{
+    SourceNode node{};
+    node.fx.config.sweep_enable = true;
+    node.tell_no_time(SESSION);
+    node.bridge.source_tick(std::nullopt, FRAMES, /*emit_silence=*/true);
+    EXPECT_FALSE(node.bridge.ingest().running().has_value());
+    EXPECT_FALSE(node.bridge.telemetry().last_real_ingest_instant().has_value());
+}
+
+// A slot that finds the sweep behind, as after wakes the media thread missed, sends up to four
+// packets' worth, and the next ones the rest: every frame counted as sent is sent. It is the same
+// whether the slots' times are the reference's or the held one.
 TEST(udptun_told_time, a_sweep_that_fell_behind_catches_up_with_every_frame)
 {
     SourceNode node{};
     node.fx.config.sweep_enable = true;
     node.tell(SESSION);
-    node.bridge.source_tick(SESSION, FRAMES, /*emit_silence=*/false);
+    node.sweep_at(SESSION);
     auto const behind = SESSION + (10 * FRAMES_LAST);
-    node.bridge.source_tick(behind, FRAMES, false);
+    node.sweep_at(behind);
     EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (4 * FRAMES_LAST));
-    node.bridge.source_tick(behind, FRAMES, false);
+    node.sweep_at(behind);
     EXPECT_TRUE(node.bridge.ingest().running() == SESSION + (8 * FRAMES_LAST));
-    node.bridge.source_tick(behind, FRAMES, false);
+    node.sweep_at(behind);
     EXPECT_TRUE(node.bridge.ingest().running() == behind);
-    node.bridge.source_tick(behind, FRAMES, false);
+    node.sweep_at(behind);
     EXPECT_TRUE(node.bridge.ingest().running() == behind);  // caught up: nothing is due
 }
 
@@ -409,6 +567,24 @@ TEST(udptun_told_time, a_sweep_wants_slot_times_with_no_egress)
     EXPECT_FALSE(off.make_told().wants_slot_times());
 }
 
+// The punch worker gets each wake's time, vouched for or not, and carries it forward: a rendezvous
+// window is 15 s long, so a time a few milliseconds out still names the right one. A wake with no
+// time leaves the worker the last pair told.
+TEST(udptun_told_time, the_punch_worker_goes_by_the_last_time_told_vouched_for_or_not)
+{
+    SourceNode node{};
+    EXPECT_FALSE(node.bridge.punch_worker_time_at(UP).has_value());
+    node.tell(SESSION);
+    EXPECT_TRUE(node.bridge.punch_worker_time_at(UP + (2 * MS)) == SESSION + (2 * MS));
+    node.tell_doubted(SESSION + (5 * MS));
+    EXPECT_TRUE(node.bridge.punch_worker_time_at(UP + (5 * MS)) == SESSION + (5 * MS));
+    node.system_step = 3 * MS;
+    node.tell_doubted(SESSION + (6 * MS));
+    EXPECT_TRUE(node.bridge.punch_worker_time_at(UP + (6 * MS)) == SESSION + (9 * MS));
+    node.tell_no_time(SESSION + (7 * MS));
+    EXPECT_TRUE(node.bridge.punch_worker_time_at(UP + (8 * MS)) == SESSION + (11 * MS));
+}
+
 // A wake whose time reference has no time to give tells its instant and no TAI. The TAI told
 // before is forgotten: audio is then neither stamped nor anchored by it, and the wake's
 // instant still counts.
@@ -417,7 +593,7 @@ TEST(udptun_told_time, a_wake_with_no_time_forgets_the_time_told_before)
     SourceNode node{};
     node.tell(SESSION);
     auto const later = SESSION + Nanoseconds{1'000'000};
-    node.bridge.tell_tunnel_time(SourceNode::instant(later), std::nullopt);
+    node.tell_no_time(later);
     EXPECT_FALSE(node.bridge.last_tunnel_time().has_value());
     EXPECT_TRUE(node.bridge.last_tunnel_instant() == SourceNode::instant(later));
     node.hear_audio();
@@ -427,22 +603,6 @@ TEST(udptun_told_time, a_wake_with_no_time_forgets_the_time_told_before)
     node.tell(later);
     node.hear_audio();
     EXPECT_TRUE(node.bridge.ingest().running() == later + FRAMES_LAST);
-}
-
-// A mapping with a pair needs no time from the wake: audio is anchored to the mapping.
-TEST(udptun_told_time, a_mapping_with_a_pair_anchors_in_a_wake_with_no_time)
-{
-    SourceNode node{};
-    auto const wake = avb_entity::MediaGptpClock::from_ns(40'000'000'000);
-    (void)node.fx.rate_tracker.add_sample(wake, realtime::UtcClock::from_ns(1'779'999'000'000'000'000LL));
-    node.fx.tai_snapshot.publish(node.fx.rate_tracker.tai_snapshot());
-    auto const mapped = node.fx.rate_tracker.tai(wake);
-    EXPECT_TRUE(mapped.has_value());
-
-    node.bridge.tell_gptp_wake(wake);
-    node.bridge.tell_tunnel_time(UP, std::nullopt);
-    node.hear_audio();
-    EXPECT_TRUE(node.bridge.ingest().running() == mapped->time + FRAMES_LAST);
 }
 
 //

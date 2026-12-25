@@ -136,10 +136,10 @@ void add_media_clock_args(args::ArgumentSpecs& specs, Config& config)
         [&](auto v) { config.entity.max_utc_error_ns = v < 0 ? -1 : v * 1'000; });
     specs.add<int64_t>(
         "udptun.max_tai_error_us",
-        "Largest worst-case error of the system clock, in microseconds, at which the tunnel's talker vouches "
-        "for its TAI timestamps. Outside it tunnel packets carry the tu (timestamp uncertain) bit; audio and "
-        "timestamps are sent as before. The error judged is the system clock's with that of the media timer's "
-        "PHC link added. Negative takes any bounded clock; 0 is met by no clock, so every packet carries tu",
+        "Largest worst-case error of the tunnel's time reference, in microseconds, at which the tunnel vouches "
+        "for that reference's time. Outside it the audio runs by the last time that was vouched for, held on "
+        "CLOCK_MONOTONIC_RAW, and the talker's packets carry the tu (timestamp uncertain) bit. Negative takes "
+        "any bounded time; 0 is met by no time, so no time is vouched for or held",
         config.entity.udptun_max_tai_error_ns / 1'000,
         [&](auto v) { config.entity.udptun_max_tai_error_ns = v < 0 ? -1 : v * 1'000; });
     specs.add<uint64_t>(
@@ -451,10 +451,10 @@ void print_entity_clocking(auto const& ecfg)
         ecfg.packets_per_wake > 1 ? " -- NON-strict Class A shaping" : "");
     std::print("Lock Tolerance:   {} ns\n", ecfg.lock_tolerance_ns);
     // Pinned to gPTP the system clock is not followed, but it is still read
-    // and judged: the tunnel's TAI timestamps are made from it either way.
+    // and judged, and its error is still shown in the state line.
     std::print(
         "Media clock rate: {}\n",
-        ecfg.media_lock_to_gptp ? "r=1.0 PINNED to gPTP (system clock not followed, still judged for the tunnel)"
+        ecfg.media_lock_to_gptp ? "r=1.0 PINNED to gPTP (system clock not followed, still judged)"
                                 : "r=gPTP/CLOCK_REALTIME (GPS-rate-pinned)");
 }
 

@@ -139,6 +139,12 @@ class UdptunTransport
     {
         told_tai_.tell(raw, tai);
     }
+    /// The TAI of the instant @p raw as the punch worker works it out: the last pair told, carried
+    /// forward. Nothing before the first pair. Safe from any thread at any time.
+    [[nodiscard]] auto told_tunnel_time_at(TunnelInstant const raw) const noexcept -> std::optional<realtime::TaiClock::time_point>
+    {
+        return told_tai_.at(raw);
+    }
     /// The media thread, each wake that punch_service_active(): @p now is the wake's instant.
     /// Installs a socket the worker staged, sends the keepalive when one is due, and takes the
     /// tunnel down for a fresh punch when the peer is gone or the egress cannot recover.

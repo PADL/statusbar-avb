@@ -13,16 +13,21 @@
 /// silence filler, and the logarithmic test sweep with its TAI pacing). The
 /// tunnel socket is borrowed from UdptunTransport (send()/tx_lock()); the
 /// ingest never owns it.
+///
+/// The TAI the audio is stamped with comes from the entity's tunnel clock,
+/// as the media thread's wake tells it (tell_tunnel_time()). The first audio
+/// is anchored to it, the stamps then advance by counting frames, and they
+/// are steered toward it. While the time reference does not vouch for its
+/// time the wake tells the held one, and the packets carry the tu bit.
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
-#include "statusbar/avb_entity/avb_entity_media_rate.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_rx_sink.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_format.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_telemetry.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_told_tai.hpp"
 #include "statusbar/avb_entity/avb_entity_wake_time.hpp"
 #include "statusbar/avb_entity/log_sweep_generator.hpp"
 #include "statusbar/ieee/ieee.hpp"
-#include "statusbar/itc/itc_atomic_triple_buffer.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/udptun/udptun_aaf_v1_codec.hpp"
 #include "statusbar/udptun/udptun_audio_ingest.hpp"
@@ -45,15 +50,11 @@ class UdptunIngestPath
     UdptunIngestPath(
         AvbEntityAudioIOConfig const& config,
         size_t const& channels,
-        MediaClockRateTracker const& rate_tracker,
-        itc::AtomicTripleBuffer<ptpclient::GpsTaiSnapshot>& tai_snapshot,
         std::atomic<int64_t> const& last_gptp_ns,
         UdptunTransport& transport,
         UdptunTelemetry telemetry) noexcept
         : config_{config}
         , channels_{channels}
-        , rate_tracker_{rate_tracker}
-        , tai_snapshot_{tai_snapshot}
         , last_gptp_ns_{last_gptp_ns}
         , transport_{transport}
         , telemetry_{std::move(telemetry)}
@@ -67,15 +68,17 @@ class UdptunIngestPath
     [[nodiscard]] auto last_gptp_wake() const noexcept -> std::optional<MediaGptpClock::time_point> { return last_gptp_ns_.last(); }
 
     /// The media thread, once in each wake that the tunnel is in use: the wake's instant @p raw, and
-    /// @p tai, the entity's time reference at that instant on the tunnel's TAI timeline. Audio taken in
-    /// from here on is stamped as seen at @p raw, and anchored at @p tai while the TAI mapping has no
-    /// pair, until the next wake tells another. A wake whose reference has no time to give tells none:
-    /// the time told before is forgotten, and audio then waits for the mapping or for a later wake.
-    void tell_tunnel_time(TunnelInstant const raw, std::optional<realtime::TaiClock::time_point> const tai) noexcept
+    /// @p tai, the entity's tunnel clock at that instant on the tunnel's TAI timeline. Audio taken in
+    /// from here on is stamped as seen at @p raw, and is anchored at and steered toward @p tai, until
+    /// the next wake tells another. A wake with no time to give tells none: the time told before is
+    /// forgotten. Audio that is anchored then goes on by its count of frames, and audio that is not
+    /// waits for a wake with a time.
+    void tell_tunnel_time(TunnelInstant const raw, TunnelTai const& tai) noexcept
     {
         tunnel_instant_.tell(raw);
-        if (tai.has_value()) {
-            tunnel_time_.tell(*tai);
+        tunnel_time_vouched_.store(tai.certain, std::memory_order_relaxed);
+        if (tai.time.has_value()) {
+            tunnel_time_.tell(*tai.time);
         } else {
             tunnel_time_.forget();
         }
@@ -109,6 +112,11 @@ class UdptunIngestPath
     {
         return (ingest_.has_value() && anchored_) ? ingest_->running() : std::nullopt;
     }
+
+    /// Whether the packets being made carry the tu bit: the time reference did not vouch for the
+    /// time of the wake the last audio was taken in after. For tests and diagnostics on the thread
+    /// that takes audio in.
+    [[nodiscard]] auto stamps_uncertain() const noexcept -> bool { return timestamp_uncertain_; }
 
     /// Fresh tunnel socket: drop the TAI anchor + sweep pacing state so both
     /// re-anchor on the new stream. Called by the transport's install hook,
@@ -148,18 +156,21 @@ class UdptunIngestPath
     [[nodiscard]] auto am824_transcode_bytes() const noexcept -> size_t { return am824_transcode_buf_.size(); }
 
   private:
-    /// GPS-TAI mapping for the ingest anchor/discipline, resolved without racing
-    /// the single-threaded Kalman. On the media thread (rt_caller) the Kalman is
-    /// coherent (same thread as its writer) so read it directly; on the reactor
-    /// thread consume the latest published snapshot. Gives TAI at the wake last
-    /// told, nothing while the mapping has no pair or no wake was told, and the
-    /// media thread's verdict on the system clock behind the mapping.
-    struct IngestTai
+    /// A steer by more than this is no drift of a source's media clock: the reference's time moved.
+    static constexpr realtime::Nanoseconds FAR_STEER{1'000'000};
+
+    /// The reference's time as the latest wake told it, and whether it was vouched for. The two are
+    /// two loads: across a wake the flag may be the next wake's, which costs one packet's steer.
+    [[nodiscard]] auto told_tunnel_tai() const noexcept -> TunnelTai
     {
-        std::optional<realtime::TaiClock::time_point> tai;
-        bool tai_usable;
-    };
-    [[nodiscard]] auto ingest_gps_tai(bool rt_caller) -> IngestTai;
+        auto const time = tunnel_time_.last();
+        return {.time = time, .certain = time.has_value() && tunnel_time_vouched_.load(std::memory_order_relaxed)};
+    }
+    /// The timeline of @p ingest starts at @p told when it has not started. Under the tx lock.
+    /// @return Whether the ingest has a timeline: not while it has none and @p told has no time
+    [[nodiscard]] auto anchor_at(udptun::AudioIngest<>& ingest, TunnelTai const& told) -> bool;
+    /// Steer the timeline of @p ingest toward the time @p told has. Under the tx lock.
+    void steer_toward(udptun::AudioIngest<>& ingest, TunnelTai const& told);
 
     void ingest_audio(std::span<uint8_t const> audio, bool real_source = true, bool rt_caller = false);
     /// Real audio from the source was taken in: stamped with the instant and the time last told, if any were.
@@ -177,11 +188,11 @@ class UdptunIngestPath
 
     AvbEntityAudioIOConfig const& config_;
     size_t const& channels_;
-    MediaClockRateTracker const& rate_tracker_;
-    itc::AtomicTripleBuffer<ptpclient::GpsTaiSnapshot>& tai_snapshot_;
     WakeTime<MediaGptpClock> last_gptp_ns_;
     /// The entity's time reference, on the tunnel's TAI timeline, at the media thread's latest wake.
     WakeTime<realtime::TaiClock> tunnel_time_{WakeTime<realtime::TaiClock>::never_stored()};
+    /// Whether the reference vouched for the time of the media thread's latest wake.
+    std::atomic<bool> tunnel_time_vouched_{false};
     /// The instant of the media thread's latest wake: what elapsed time is measured from.
     WakeTime<realtime::MonotonicRawClock> tunnel_instant_{WakeTime<realtime::MonotonicRawClock>::never_stored()};
     UdptunTransport& transport_;
@@ -195,8 +206,8 @@ class UdptunIngestPath
     ieee::Eui64 stream_id_{};
     uint32_t seq_{0};
     bool anchored_{false};
-    /// The tu bit of the packets being made now: set while the system clock the
-    /// TAI comes from is outside the limit for vouching for it (or not yet judged).
+    /// The tu bit of the packets being made now: set while the time reference
+    /// does not vouch for the time the latest wake told, or told none.
     /// Written and read under the tunnel's tx lock.
     bool timestamp_uncertain_{true};
 

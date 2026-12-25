@@ -96,6 +96,7 @@ statusbar_add_module(
   avb_entity_talker_streams_test.cpp
   avb_entity_udptun_bridge_test.cpp
   avb_entity_udptun_clock_test.cpp
+  avb_entity_udptun_hold_test.cpp
   avb_entity_udptun_told_tai_test.cpp
   avb_entity_user_names_file_test.cpp
   avb_entity_wake_time_test.cpp

@@ -140,9 +140,16 @@ follows it. Do not cache the delta and walk away.
      chronyd's updates (32 ms over a 64 s poll, 2 ms with an update every 4 s). It tells a disciplined clock
      from one that never synchronized or has had no server for most of a day.
    - `udptun.max_tai_error_us` (default 3 000, three milliseconds) for
-     vouching for a TAI timestamp. Outside it every tunnel packet carries the
-     AVTPDU `tu` (timestamp uncertain) bit; the audio and the timestamps are
-     sent as before. Three milliseconds is enough between sites: the relative
+     running the tunnel's audio by the time. This limit is held against the
+     worst-case error of the tunnel's own time reference, which by default is
+     the system clock, so the figure is the same one. Inside it the talker's
+     timestamps are steered toward the reference's time and the playout reads
+     by it. Outside it the tunnel goes on by the last time the reference
+     vouched for, held on `CLOCK_MONOTONIC_RAW`: the audio keeps to that
+     clock, every tunnel packet carries the AVTPDU `tu` (timestamp
+     uncertain) bit, and a clock that is being corrected moves no audio
+     while its error is over the limit. Three milliseconds is enough between
+     sites: the relative
      phase across the internet does not need the accuracy a gPTP network
      keeps, only to stay well under the tunnel's worst-case latency, while
      the rate at both ends has to be accurate. chronyd rates a GPS receiver
@@ -159,27 +166,45 @@ follows it. Do not cache the delta and walk away.
 
    Each limit can be set negative, which takes any bounded clock. Zero is a
    limit no clock meets: `media.max_utc_error_us=0` never follows the system
-   clock, and `udptun.max_tai_error_us=0` sets `tu` on every packet.
+   clock, and with `udptun.max_tai_error_us=0` the reference's time is never
+   vouched for, so nothing is held: the audio runs by the reference's own time
+   and every packet carries `tu`.
 
-   The error held against both limits is the system clock's with the media
-   timer link's added. The gPTP time of each pair comes through that link (the
-   PHC bridge, PHC against `CLOCK_MONOTONIC_RAW`), and a TAI timestamp is made
-   from both clocks. The link's share is a few microseconds while the PHC is
+   The error held against the limit for following the rate is the system
+   clock's with the media timer link's added. The gPTP time of each pair comes
+   through that link (the PHC bridge, PHC against `CLOCK_MONOTONIC_RAW`). The
+   link's share is a few microseconds while the PHC is
    being read, with `ptp.fixed_error_ns` (this machine's hardware figure,
    default 0) on top, and grows at `ptp.holdover_drift_ppb` when it is not; a link
    that claims no bound (before its first healthy fit, after a step of the
    PHC, or with the PHC slewed past the bridge's rate window) leaves none, so
-   `r` holds and `tu` is set until it is fitted again.
+   `r` holds until it is fitted again. No gPTP time is in the tunnel's
+   timestamps or its playout time, so the link has no share in the tunnel's
+   limit, and a change of grandmaster does not move the tunnel's audio.
 
    A step of the system clock restarts the filters and keeps `r` until they
    have a new estimate, and so does a new timeline of the link (the PHC was
    stepped). The receiver counts packets that arrive with `tu` set
-   and plays them as any other. The entity's state line shows the figures:
-   `tunnel-clock[utc_error_ns=… excursions=… tu_tx=… tu_rx=…
-   wakes_with_no_time=…]`. The last counts the wakes in which the tunnel's
-   time reference had no time to give: it was not ready yet, or its clock was
-   on the move. The media log
-   has one `tunnel-clock:` line for the first verdict and one for each change,
+   and plays them as any other. The entity's state shows the figures in two
+   lines: `tunnel-clock[utc_error_ns=… excursions=… tu_tx=… tu_rx=…
+   wakes_with_no_time=… wakes_uncertain=…]` and `tunnel-audio[wakes_held=…
+   egress_locks=… egress_silent_frames=… ingest_away_ns=…
+   ingest_far_steers=…]`.
+   `utc_error_ns` and `excursions` are the system clock's with the link's
+   share, against the tunnel's limit. `wakes_with_no_time` counts the wakes
+   in which the tunnel had no time at all: its reference was not ready yet,
+   and had vouched for none before. `wakes_uncertain` counts the wakes whose
+   time was not vouched for, and `wakes_held` those of them that went by the
+   held time. `egress_locks` counts
+   the times the playout found its place in the received audio, and
+   `egress_silent_frames` the frames of silence played while it had one.
+   `ingest_away_ns` is how far the tunnel's time was ahead of the talker's
+   timestamps at the last steer, and `ingest_far_steers` counts the steers
+   that found them more than 1 ms apart, which no drift of a source's media
+   clock explains: the tunnel's time moved, or wakes were missed. The media log
+   has one `tunnel-clock:` line for the first wake's verdict and one for each
+   change of it, between a time that is vouched for, held, given and not
+   vouched for, and none (at the most one a second),
    and the periodic `media-clock` line ends with the current `utc_error` and
    `self_corrections`, the times either filter found its samples persistently
    outside its gate and widened itself to follow them. A count that climbs

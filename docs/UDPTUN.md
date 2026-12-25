@@ -282,15 +282,53 @@ makes the `realtime` reference for itself, with the entity's
 `set_tunnel_time_reference()` hands it another before it starts: one for a
 board whose hardware has a better clock. The media thread's wake serves the
 reference and asks it for the TAI of the wake's instant (`TunnelClock`).
-That time anchors audio taken in while the entity's gPTP to TAI mapping has
-no pair, is what the egress timing file records for the datagrams a wake
-drains, and tells the hole-punch worker which 15 s rendezvous window it is
-in: the worker carries the last time told forward on `CLOCK_MONOTONIC_RAW`
-(`ToldTunnelTai`, `punch_window_at()`). While the reference is not ready, or
-its clock is on the move, a wake tells no time: audio then waits for the
-mapping, and the worker goes on from the last time told. The entity's
-state line counts such wakes (`wakes_with_no_time`). Nothing in the
-entity's tunnel reads an absolute clock.
+The tunnel's audio runs by that time, and by no other clock:
+
+- Audio taken in is anchored to it. The timestamps then advance by the
+  count of frames and are steered toward it, a 64th of the difference with
+  each batch of audio and at the most 50 us a batch.
+- Each packet slot of the wake plays out the audio due at that time moved on
+  by the slot's place in the wake. The test sweep is paced by the same time.
+- It is what the egress timing file records for the datagrams a wake drains.
+- It tells the hole-punch worker which 15 s rendezvous window it is in: the
+  worker carries the last time told forward on `CLOCK_MONOTONIC_RAW`
+  (`ToldTunnelTai`, `punch_window_at()`).
+
+A wake's time is vouched for while the reference's worst-case error is within
+`udptun_max_tai_error_ns` (`udptun.max_tai_error_us`, default 3 ms). The
+reference does not vouch while it is not ready, while its clock is on the
+move, and while its error is over the limit. The tunnel then goes on by the
+last time that was vouched for, held as a line on `CLOCK_MONOTONIC_RAW`
+(`TunnelHold`), which nothing that happens to the system clock moves:
+
+- The line is anchored at each vouched wake. Its rate against
+  `CLOCK_MONOTONIC_RAW` is measured over 30 s stretches of vouched time on
+  one timeline of the reference; until the first is over it runs at that
+  clock's own rate.
+- The held time's worst-case error is the last vouched time's, growing by
+  10 ppm of the time since against a measured rate and 100 ppm otherwise.
+- A wake that is not vouched for gets the better known of the held time and
+  the reference's own, and no time only when there is neither, which is
+  before the reference first has one. Once the reference's own time was the
+  better known it is the one given until the reference vouches again, so
+  the audio is not taken from one to the other and back.
+
+The audio does the same by a time that is not vouched for as by one that is:
+the timestamps are steered toward it, the playout reads by it and the sweep
+is paced by it, so a wake that the media thread missed is made up at the
+next. What differs is that the packets carry the `tu` (timestamp uncertain)
+bit. In a wake with no time, audio that has no timeline yet waits, running
+audio is stamped by the count of frames, the playout plays silence and keeps
+its place, and the hole-punch worker goes on from the last time told.
+
+The entity's state line counts the wakes (`wakes_with_no_time`,
+`wakes_uncertain`), and a second line, `tunnel-audio[…]`, shows what the audio
+did: `wakes_held` (the wakes that went by the held time), `egress_locks` (the
+times the playout found its place), `egress_silent_frames` (silence played
+while it had one), `ingest_away_ns` (how far the tunnel's time was ahead of
+the timestamps at the last steer) and `ingest_far_steers` (steers that found
+them more than 1 ms apart). Nothing in the entity's tunnel reads an absolute
+clock, and no gPTP time is in the tunnel's audio path.
 
 The session's realtime loop needs nothing of the reference: its timer is on
 `CLOCK_MONOTONIC_RAW`, and it runs with any of them when
