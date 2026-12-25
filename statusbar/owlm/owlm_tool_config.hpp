@@ -20,12 +20,18 @@
 #    include "statusbar/ptpclient/ptpclient_setup.hpp"
 #    include "statusbar/realtime/realtime_timer_config.hpp"
 #    include "statusbar/realtime/realtime_tripwire.hpp"
+#    include "statusbar/safe_arith/safe_arith.hpp"
 #    include "statusbar/udptun/udptun_session.hpp"
+#    include "statusbar/udptun/udptun_time_setting.hpp"
 #    include "statusbar/udptun/udptun_time_source.hpp"
 
 #    include <algorithm>
+#    include <array>
+#    include <chrono>
 #    include <cstdint>
 #    include <ctime>
+#    include <limits>
+#    include <optional>
 #    include <string>
 #    include <string_view>
 
@@ -216,7 +222,7 @@ struct Config
 };
 
 inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
-{
+{  // NOLINT(statusbar-block-statements) the option list: one call for each option
     ::statusbar::args::ArgumentSpecs s;
 
     s.add_device("gptp-interface", "gPTP network interface", "eth0", [&](auto v) { c.gptp_interface = std::string{v}; });
@@ -237,7 +243,7 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
     s.add<uint64_t>(
         "tx-interval-us", "Microseconds between transmits (0 = RX only)", 100'000, [&](auto v) { c.tx_interval_us = v; });
     s.add<uint64_t>("report-interval-ms", "Live summary print cadence in milliseconds", 1'000, [&](auto v) {
-        c.report_interval_us = v * 1'000;
+        c.report_interval_us = ::statusbar::udptun::microseconds_from_ms(v);
     });
     s.add<uint16_t>(
         "id-mid", "Middle 2 bytes of EUI-64 (legacy single-stream mode; ignored when --redundant is on)", 0xFFFE, [&](auto v) {
@@ -498,8 +504,45 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
     return cfg;
 }
 
-[[nodiscard]] inline auto build_session_config(Config const& cli) -> ::statusbar::udptun::SessionConfig
+/// Megabytes as bytes. A count too large to hold is the largest there is.
+[[nodiscard]] constexpr auto bytes_from_megabytes(uint64_t const megabytes) noexcept -> uint64_t
 {
+    constexpr uint64_t PER_MB = 1024ULL * 1024ULL;
+    return ::statusbar::can_multiply(megabytes, PER_MB) ? (megabytes * PER_MB) : std::numeric_limits<uint64_t>::max();
+}
+
+/// How long the run lasts, from --duration-s. Nothing for a run that goes
+/// on until it is stopped, which is what zero and anything below it ask for.
+[[nodiscard]] inline auto run_duration(Config const& cli) noexcept -> std::optional<::statusbar::realtime::Nanoseconds>
+{
+    return (cli.duration_s > 0.0) ? ::statusbar::udptun::setting_from_seconds(cli.duration_s) : std::nullopt;
+}
+
+/// The name of the first option whose length of time cannot be held as
+/// nanoseconds, or nothing when all of them can. The tool does not start
+/// on one: build_session_config() would hold it at the longest time there
+/// is, which is not what was asked for.
+[[nodiscard]] inline auto first_time_out_of_range(Config const& cli) noexcept -> std::optional<std::string_view>
+{
+    using ::statusbar::udptun::signed_count;
+    std::array<::statusbar::udptun::TimeSetting, 6> const settings{{
+        {.name = "tx-interval-us", .count = signed_count(cli.tx_interval_us), .ns_per_unit = 1'000},
+        {.name = "report-interval-ms", .count = signed_count(cli.report_interval_us), .ns_per_unit = 1'000},
+        {.name = "temporal-shift-ms", .count = cli.temporal_shift_ms, .ns_per_unit = 1'000'000},
+        {.name = "worst-case-latency-ms", .count = cli.worst_case_latency_ms, .ns_per_unit = 1'000'000},
+        {.name = "max-clock-error-us", .count = cli.max_clock_error_us, .ns_per_unit = 1'000},
+        {.name = "max-utc-error-us", .count = cli.max_utc_error_us, .ns_per_unit = 1'000},
+    }};
+    if (auto const named = ::statusbar::udptun::first_time_setting_out_of_range(settings); named.has_value()) {
+        return named;
+    }
+    bool const duration_too_long = (cli.duration_s > 0.0) && !run_duration(cli).has_value();
+    return duration_too_long ? std::optional<std::string_view>{"duration-s"} : std::nullopt;
+}
+
+[[nodiscard]] inline auto build_session_config(Config const& cli) -> ::statusbar::udptun::SessionConfig
+{  // NOLINT(statusbar-block-statements) one table: each option copied to the session's setting of the same name
+    using ::statusbar::udptun::setting_ns_held;
     ::statusbar::udptun::SessionConfig cfg{};
     cfg.interface = cli.owlm_interface;
     cfg.peer_host = cli.peer_host;
@@ -510,12 +553,12 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
     cfg.mcast_ttl = cli.mcast_ttl;
     cfg.tx_interval_us = cli.tx_interval_us;
     cfg.report_interval_us = cli.report_interval_us;
-    cfg.worst_case_latency_ns = cli.worst_case_latency_ms * 1'000'000;
+    cfg.worst_case_latency_ns = setting_ns_held(cli.worst_case_latency_ms, 1'000'000);
     cfg.peer_tai_offset_ns = cli.peer_tai_offset_ns;
     cfg.wire_clock_gps_tai = cli.wire_clock_gps_tai;
     cfg.tai_minus_utc_ns = cli.tai_minus_utc_ns;
-    cfg.max_clock_error_ns = cli.max_clock_error_us < 0 ? -1 : cli.max_clock_error_us * 1'000;
-    cfg.max_utc_error_ns = cli.max_utc_error_us > 0 ? cli.max_utc_error_us * 1'000 : 0;
+    cfg.max_clock_error_ns = (cli.max_clock_error_us < 0) ? -1 : setting_ns_held(cli.max_clock_error_us, 1'000);
+    cfg.max_utc_error_ns = (cli.max_utc_error_us > 0) ? setting_ns_held(cli.max_utc_error_us, 1'000) : 0;
     cfg.utc_holdover_drift_ppb = static_cast<uint32_t>(std::min<uint64_t>(cli.utc_holdover_drift_ppb, UINT32_MAX));
     cfg.utc_fixed_error_ns = std::max<int64_t>(cli.utc_fixed_error_ns, 0);
     cfg.bridge_stable_samples = cli.bridge_stable_samples;
@@ -533,10 +576,12 @@ inline auto build_arg_specs(Config& c) -> ::statusbar::args::ArgumentSpecs
     // (redundant), 48 B/row, ×1.25 headroom.
     if (!cfg.bin_output_path.empty()) {
         if (cli.colbin_max_mb > 0) {
-            cfg.bin_capacity_bytes = cli.colbin_max_mb * 1024ULL * 1024ULL;
-        } else if (cli.duration_s > 0.0) {
+            cfg.bin_capacity_bytes = bytes_from_megabytes(cli.colbin_max_mb);
+        } else if (auto const duration = run_duration(cli); duration.has_value()) {
             double const rows_per_s = (96000.0 / 44.0) * 2.0;
-            auto const bytes = static_cast<uint64_t>(cli.duration_s * rows_per_s * 48.0 * 1.25);
+            // run_duration() gives at most 9.2e9 seconds, so the product is far below what the cast can hold.
+            double const seconds = std::chrono::duration<double>{*duration}.count();
+            auto const bytes = static_cast<uint64_t>(seconds * rows_per_s * 48.0 * 1.25);
             cfg.bin_capacity_bytes = std::max(bytes, udptun::default_colbin_capacity_bytes);
         }
     }

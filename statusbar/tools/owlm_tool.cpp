@@ -33,6 +33,7 @@
 #    include <fstream>
 #    include <iostream>
 #    include <iterator>
+#    include <optional>
 #    include <print>
 #    include <span>
 #    include <string>
@@ -166,20 +167,149 @@ int run_reflect(Config const& cli)
     return true;
 }
 
-int run_normal(Config const& cli_const)
-{
-    Config cli = cli_const;  // mutable copy: rendezvous fills in peer_host/peer_port
-    net::FileDescriptor preopened_socket{};
+using OwlmSession = udptun::Session<owlm::OwlmCodec>;
 
+/// Raises @p stop once @p limit has passed since the call, unless something
+/// else raises it first. It waits on the stop flag, so it wakes at once when
+/// stop is requested from any other path.
+void watch_duration(statusbar::itc::StopToken& stop, realtime::Nanoseconds const limit)
+{
+    // Two readings of one clock that only runs forward: their difference is
+    // never below zero and always fits. The limit is compared, never added.
+    auto const start = std::chrono::steady_clock::now();
+    while (!stop.stop_requested()) {
+        if ((std::chrono::steady_clock::now() - start) >= limit) {
+            std::println(stderr, "[owlm] --duration-s deadline reached; initiating graceful shutdown");
+            stop.request_stop();
+            return;
+        }
+        (void)stop.wait_for_stop(std::chrono::milliseconds(100));
+    }
+}
+
+/// The --duration-s watchdog: a side thread that raises the same stop flag
+/// SIGINT raises once @p limit has passed. No thread without a limit.
+[[nodiscard]] auto start_duration_watchdog(statusbar::itc::StopToken& stop, std::optional<realtime::Nanoseconds> const limit)
+    -> std::thread
+{
+    if (!limit.has_value()) {
+        return {};
+    }
+    // Guard the thread entry: an exception escaping a std::thread body
+    // (e.g. std::println on an I/O error) calls std::terminate.
+    return std::thread{
+        [&stop, limit]() { statusbar::run_guarded("owlm duration-watchdog", [&stop, limit]() { watch_duration(stop, *limit); }); }};
+}
+
+/// Runs @p session until it is stopped: by a signal, by the session itself,
+/// or by the --duration-s deadline.
+void run_until_stopped(OwlmSession& session, Config const& cli)
+{
+    udptun::print_eui64_banner("OWLM", session.tx_state(), cli.temporal_shift_ms);
+    auto& stop = statusbar::itc::install_stop_signal();
+    std::thread duration_watchdog = start_duration_watchdog(stop, run_duration(cli));
+    session.run(stop);
+
+    // session.run() has returned. The watchdog will have exited
+    // either because it called request_stop() itself (deadline
+    // reached) or because stop was requested from another path
+    // (signal handler, session.run's own exit) and the watchdog's
+    // next wait_for_stop returned true.
+    if (duration_watchdog.joinable()) {
+        duration_watchdog.join();
+    }
+}
+
+/// Dump the realtime-timer histograms if requested. Snapshot is
+/// populated only on the realtime-timer code path (gPTP / ptp4l +
+/// wan_timer.period_ns > 0); polling path leaves it empty.
+void write_wake_histograms(OwlmSession& session, Config const& cli)
+{
+    if (auto const& ws = session.latest_wake_stats(); ws.has_value()) {
+        if (!cli.wan_timer_wake_stats_csv_path.empty()) {
+            (void)write_histogram_csv(cli.wan_timer_wake_stats_csv_path, ws->error_histogram);
+        }
+        if (!cli.wan_timer_duration_stats_csv_path.empty()) {
+            (void)write_histogram_csv(cli.wan_timer_duration_stats_csv_path, ws->duration_histogram);
+        }
+    } else if (!cli.wan_timer_wake_stats_csv_path.empty() || !cli.wan_timer_duration_stats_csv_path.empty()) {
+        std::println(
+            stderr,
+            "warning: no wake-stats snapshot available — the realtime timer didn't run (gPTP not "
+            "ready or --wan_timer.period_ns=0). Skipping histogram CSV output.");
+    }
+}
+
+/// What is printed and written once the run has ended and the drain is done.
+void report_after_run(OwlmSession& session, Config const& cli)
+{
+    session.print_final_summary(std::cout, "OWLM");
+
+    // Report overrun counter from the active bridge's
+    // AtomicTripleBuffer. Non-zero is benign — it just means the
+    // sampler (~500 Hz) published a new sample before the wan_timer
+    // consumer (~8 kHz) got around to reading the previous one,
+    // which is normal at these rates. There's no "did the race
+    // fire" counter to track because the triple buffer makes that
+    // race structurally impossible.
+    if (auto const buf = session.bridge_buffer_stats(); buf.available) {
+        std::println(std::cout, "[owlm] bridge buffer: overruns={}", buf.overruns);
+    }
+    write_wake_histograms(session, cli);
+    if (auto const st = session.flush_csv(); !st) {
+        std::println(stderr, "warning: CSV flush failed: {}", st.error().message());
+    }
+    if (auto const dropped = session.csv_records_dropped(); dropped > 0) {
+        std::println(
+            stderr,
+            "warning: csv_records_dropped={} — the CSV writer thread fell behind disk; "
+            "reduce --tx-interval-us or move --csv-output to faster storage",
+            dropped);
+    }
+}
+
+/// One session from its start to its final report.
+[[nodiscard]] auto run_session(udptun::SessionConfig scfg, Config const& cli) -> statusbar::Status
+{
+    owlm::TxIdentityParams const id_params{
+        .redundant = cli.redundant,
+        .legacy_mid = cli.id_mid,
+        .temporal_shift_ms = cli.temporal_shift_ms,
+    };
+    OwlmSession session{std::move(scfg), owlm::OwlmCodec{}, [&id_params](ieee::Eui48 const& mac) {
+                            return owlm::build_tx_identity(mac, id_params);
+                        }};
+    run_until_stopped(session, cli);
+    session.drain_after_stop(session.natural_drain());
+    report_after_run(session, cli);
+    return statusbar::Status{};
+}
+
+/// The session's configuration from the options, with the socket a
+/// rendezvous opened.
+[[nodiscard]] auto session_config_for(Config const& cli, net::FileDescriptor socket) -> udptun::SessionConfig
+{
+    udptun::SessionConfig scfg = build_session_config(cli);
+    scfg.time_source = build_time_source_config(cli);
+    scfg.preopened_udp = std::move(socket);
+    return scfg;
+}
+
+/// What comes before the session: the rendezvous where one is asked for
+/// (it fills in the peer in @p cli and opens @p preopened_socket), the
+/// check that there is a peer to send to, and the process's realtime
+/// preparation. False when the run cannot start; the reason is printed.
+[[nodiscard]] auto prepare_run(Config& cli, net::FileDescriptor& preopened_socket) -> bool
+{
     if (!cli.rendezvous_server.empty()) {
         if (!perform_rendezvous_into(cli, preopened_socket)) {
-            return 1;
+            return false;
         }
     }
 
     if (cli.tx_interval_us > 0 && cli.peer_host.empty()) {
         std::println(stderr, "error: --peer or --rendezvous-server is required when --tx-interval-us > 0");
-        return 1;
+        return false;
     }
 
     // lock_future=true: on low-RAM systems with active swap, any heap
@@ -192,111 +322,36 @@ int run_normal(Config const& cli_const)
         // Trace must observe the same CPU the realtime timer thread runs on.
         cli.trace.cpu = cli.wan_timer.cpu;
     }
+    return true;
+}
 
-    udptun::SessionConfig scfg = build_session_config(cli);
-    scfg.time_source = build_time_source_config(cli);
-    scfg.preopened_udp = std::move(preopened_socket);
-
-    owlm::TxIdentityParams const id_params{
-        .redundant = cli.redundant,
-        .legacy_mid = cli.id_mid,
-        .temporal_shift_ms = cli.temporal_shift_ms,
-    };
+int run_normal(Config const& cli_const)
+{
+    Config cli = cli_const;  // mutable copy: rendezvous fills in peer_host/peer_port
+    net::FileDescriptor preopened_socket{};
+    if (!prepare_run(cli, preopened_socket)) {
+        return 1;
+    }
 
     auto const result = statusbar::catch_or_status(
-        [&]() -> statusbar::Status {
-            udptun::Session<owlm::OwlmCodec> session{std::move(scfg), owlm::OwlmCodec{}, [&id_params](ieee::Eui48 const& mac) {
-                                                         return owlm::build_tx_identity(mac, id_params);
-                                                     }};
-            udptun::print_eui64_banner("OWLM", session.tx_state(), cli.temporal_shift_ms);
-
-            auto& stop = statusbar::itc::install_stop_signal();
-
-            // Optional --duration-s watchdog: a side thread that raises the
-            // same stop flag SIGINT raises once the wall-clock deadline is
-            // reached. Uses stop.wait_for_stop() so the watchdog wakes
-            // immediately when stop is requested from any other path.
-            // No-op when duration_s <= 0.
-            std::thread duration_watchdog;
-            if (cli.duration_s > 0.0) {
-                auto const dur_ns = static_cast<int64_t>(cli.duration_s * 1e9);
-                duration_watchdog = std::thread{[&stop, dur_ns]() {
-                    // Guard the thread entry: an exception escaping a std::thread
-                    // body (e.g. std::println on an I/O error) calls std::terminate.
-                    statusbar::run_guarded("owlm duration-watchdog", [&stop, dur_ns]() {
-                        auto const deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds{dur_ns};
-                        while (!stop.stop_requested()) {
-                            if (std::chrono::steady_clock::now() >= deadline) {
-                                std::println(stderr, "[owlm] --duration-s deadline reached; initiating graceful shutdown");
-                                stop.request_stop();
-                                return;
-                            }
-                            (void)stop.wait_for_stop(std::chrono::milliseconds(100));
-                        }
-                    });
-                }};
-            }
-
-            session.run(stop);
-
-            // session.run() has returned. The watchdog will have exited
-            // either because it called request_stop() itself (deadline
-            // reached) or because stop was requested from another path
-            // (signal handler, session.run's own exit) and the watchdog's
-            // next wait_for_stop returned true.
-            if (duration_watchdog.joinable()) {
-                duration_watchdog.join();
-            }
-
-            session.drain_after_stop(session.natural_drain_ns());
-            session.print_final_summary(std::cout, "OWLM");
-
-            // Report overrun counter from the active bridge's
-            // AtomicTripleBuffer. Non-zero is benign — it just means the
-            // sampler (~500 Hz) published a new sample before the wan_timer
-            // consumer (~8 kHz) got around to reading the previous one,
-            // which is normal at these rates. There's no "did the race
-            // fire" counter to track because the triple buffer makes that
-            // race structurally impossible.
-            if (auto const buf = session.bridge_buffer_stats(); buf.available) {
-                std::println(std::cout, "[owlm] bridge buffer: overruns={}", buf.overruns);
-            }
-
-            // Dump the realtime-timer histograms if requested. Snapshot is
-            // populated only on the realtime-timer code path (gPTP / ptp4l +
-            // wan_timer.period_ns > 0); polling path leaves it empty.
-            if (auto const& ws = session.latest_wake_stats(); ws.has_value()) {
-                if (!cli.wan_timer_wake_stats_csv_path.empty()) {
-                    (void)write_histogram_csv(cli.wan_timer_wake_stats_csv_path, ws->error_histogram);
-                }
-                if (!cli.wan_timer_duration_stats_csv_path.empty()) {
-                    (void)write_histogram_csv(cli.wan_timer_duration_stats_csv_path, ws->duration_histogram);
-                }
-            } else if (!cli.wan_timer_wake_stats_csv_path.empty() || !cli.wan_timer_duration_stats_csv_path.empty()) {
-                std::println(
-                    stderr,
-                    "warning: no wake-stats snapshot available — the realtime timer didn't run (gPTP not "
-                    "ready or --wan_timer.period_ns=0). Skipping histogram CSV output.");
-            }
-
-            if (auto const st = session.flush_csv(); !st) {
-                std::println(stderr, "warning: CSV flush failed: {}", st.error().message());
-            }
-            if (auto const dropped = session.csv_records_dropped(); dropped > 0) {
-                std::println(
-                    stderr,
-                    "warning: csv_records_dropped={} — the CSV writer thread fell behind disk; "
-                    "reduce --tx-interval-us or move --csv-output to faster storage",
-                    dropped);
-            }
-            return statusbar::Status{};
-        },
+        [&]() -> statusbar::Status { return run_session(session_config_for(cli, std::move(preopened_socket)), cli); },
         std::errc::io_error);
     if (!result) {
         std::println(stderr, "error: {}", result.error().message());
         return 1;
     }
     return 0;
+}
+
+/// Runs the tool in the mode asked for. It does not start on an option whose
+/// length of time cannot be held as nanoseconds.
+int run_checked(Config const& cli)
+{
+    if (auto const named = first_time_out_of_range(cli); named.has_value()) {
+        std::println(stderr, "error: --{} is too long a time to hold as nanoseconds", *named);
+        return 1;
+    }
+    return (cli.mode == Mode::Reflect) ? run_reflect(cli) : run_normal(cli);
 }
 
 }  // namespace
@@ -316,7 +371,7 @@ int main(int argc, char** argv)
         cli.payload_bytes = 1420;  // 1452-byte datagram - 32-byte OWLM header
         cli.tx_interval_us = 458;  // 44 frames @ 96 kHz
     }
-    return (cli.mode == Mode::Reflect) ? run_reflect(cli) : run_normal(cli);
+    return run_checked(cli);
 }
 
 #else

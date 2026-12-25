@@ -15,6 +15,7 @@
 #    include "statusbar/ieee/ieee.hpp"
 #    include "statusbar/owlm/owlm_eui64.hpp"
 #    include "statusbar/udptun/udptun_identity.hpp"
+#    include "statusbar/udptun/udptun_time_setting.hpp"
 
 #    include <cstdint>
 #    include <utility>
@@ -25,6 +26,8 @@ namespace statusbar::owlm {
 /// the dual-stream primary/redundant pair (default OWLM behaviour);
 /// `legacy_mid` is consulted only when `redundant=false` and selects the
 /// EUI-64 mid bytes for the single-stream backwards-compat sender.
+/// A `temporal_shift_ms` too large to hold as nanoseconds is the longest
+/// shift there is (udptun::setting_ns_held()).
 struct TxIdentityParams
 {
     bool redundant{true};
@@ -44,7 +47,7 @@ struct TxIdentityParams
         s.primary_id = make_owlm_eui64(mac, PRIMARY_MID_BYTES);
         s.redundant_id = make_owlm_eui64(mac, REDUNDANT_MID_BYTES);
         s.redundant_enabled = true;
-        s.temporal_shift_ns = p.temporal_shift_ms * 1'000'000;
+        s.temporal_shift_ns = udptun::setting_ns_held(p.temporal_shift_ms, 1'000'000);
     } else {
         s.primary_id = make_owlm_eui64(mac, p.legacy_mid);
         s.redundant_id = s.primary_id;
