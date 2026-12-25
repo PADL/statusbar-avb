@@ -27,6 +27,15 @@ constexpr Nanoseconds AHEAD{1'779'999'400'000'000'000LL};
 /// The largest worst-case error of a time the tunnel's clock vouches for.
 constexpr Nanoseconds LIMIT{3'000'000};
 
+constexpr Nanoseconds SECOND{1'000'000'000};
+constexpr Nanoseconds MS{1'000'000};
+
+/// The TAI at @p raw of a clock that is @p ahead of RAW.
+constexpr auto by_raw(Raw::time_point const raw, Nanoseconds const ahead) -> Tai::time_point
+{
+    return Tai::from_ns(Raw::to_ns(raw) + ahead.count());
+}
+
 /// A tunnel clock over a made-up reference that the test keeps hold of.
 struct Fixture
 {
@@ -220,13 +229,13 @@ TEST(udptun_tunnel_clock, once_the_references_own_time_is_given_it_stays_the_one
 TEST(udptun_tunnel_clock, a_vouched_time_after_a_held_spell_is_the_references_own_and_is_held_from_then)
 {
     Fixture fx{};
+    fx.reference->epoch = 7;
     EXPECT_TRUE(fx.clock->at_wake(UP).certain);
     fx.reference->answers.mapping_settled = false;
     EXPECT_TRUE(fx.clock->at_wake(UP + Nanoseconds{1'000'000'000}).held);
     // Settled again, on a clock that is 2 ms from where it was.
     fx.reference->answers.mapping_settled = true;
     fx.reference->ahead_of_raw = AHEAD + Nanoseconds{2'000'000};
-    fx.reference->epoch = 1;
     auto const back = fx.clock->at_wake(UP + Nanoseconds{2'000'000'000});
     EXPECT_TRUE(back.certain);
     EXPECT_FALSE(back.held);
@@ -239,6 +248,127 @@ TEST(udptun_tunnel_clock, a_vouched_time_after_a_held_spell_is_the_references_ow
     auto const held = fx.clock->at_wake(UP + Nanoseconds{3'000'000'000});
     EXPECT_TRUE(held.held);
     EXPECT_TRUE(held.time == Tai::from_ns(Raw::to_ns(UP) + 3'000'000'000 + AHEAD.count() + 2'000'000));
+}
+
+// A reference whose clock was set wrong goes on vouching for it for a while. So a new timeline of
+// the reference's is not followed at once: the tunnel goes on by the held time until the new
+// timeline has been within the limit in every wake for NEW_TIMELINE_RUN.
+TEST(udptun_tunnel_clock, a_new_timeline_is_not_followed_until_it_has_run_long_enough)
+{
+    Fixture fx{};
+    EXPECT_TRUE(fx.clock->at_wake(UP).certain);
+    fx.reference->ahead_of_raw = AHEAD + 5 * MS;
+    fx.reference->epoch = 1;
+    auto const first = fx.clock->at_wake(UP + SECOND);
+    EXPECT_TRUE(first.held);
+    EXPECT_FALSE(first.certain);
+    EXPECT_TRUE(first.time == by_raw(UP + SECOND, AHEAD));
+    EXPECT_TRUE(fx.clock->at_wake(UP + SECOND + TunnelClock::NEW_TIMELINE_RUN - Nanoseconds{1}).held);
+    EXPECT_EQ(fx.clock->wakes_held(), uint64_t{2});
+    EXPECT_EQ(fx.clock->wakes_uncertain(), uint64_t{2});
+    // At the run's length the new timeline is followed, and it is the one held from then.
+    auto const taken = fx.clock->at_wake(UP + SECOND + TunnelClock::NEW_TIMELINE_RUN);
+    EXPECT_TRUE(taken.certain);
+    EXPECT_TRUE(taken.time == by_raw(UP + SECOND + TunnelClock::NEW_TIMELINE_RUN, AHEAD + 5 * MS));
+    EXPECT_TRUE(fx.clock->hold().on_timeline(1));
+    EXPECT_TRUE(fx.clock->at_wake(UP + (12 * SECOND)).certain);
+}
+
+// The run is of wakes within the limit, one after another: a wake that is not starts it over.
+TEST(udptun_tunnel_clock, a_wake_over_the_limit_starts_the_new_timelines_run_over)
+{
+    Fixture fx{};
+    EXPECT_TRUE(fx.clock->at_wake(UP).certain);
+    fx.reference->ahead_of_raw = AHEAD + 5 * MS;
+    fx.reference->epoch = 1;
+    EXPECT_TRUE(fx.clock->at_wake(UP + SECOND).held);
+    fx.reference->accuracy = 6 * MS;
+    EXPECT_TRUE(fx.clock->at_wake(UP + (6 * SECOND)).held);
+    fx.reference->accuracy = Nanoseconds{100};
+    EXPECT_TRUE(fx.clock->at_wake(UP + (7 * SECOND)).held);
+    // Ten seconds from the first wake of the timeline, and not from the one the run started over at.
+    EXPECT_TRUE(fx.clock->at_wake(UP + (11 * SECOND)).held);
+    EXPECT_TRUE(fx.clock->at_wake(UP + (17 * SECOND) - Nanoseconds{1}).held);
+    EXPECT_TRUE(fx.clock->at_wake(UP + (17 * SECOND)).certain);
+}
+
+// So does a wake on yet another timeline: the run is of one timeline.
+TEST(udptun_tunnel_clock, another_new_timeline_starts_the_run_over)
+{
+    Fixture fx{};
+    EXPECT_TRUE(fx.clock->at_wake(UP).certain);
+    fx.reference->epoch = 1;
+    EXPECT_TRUE(fx.clock->at_wake(UP + SECOND).held);
+    fx.reference->epoch = 2;
+    EXPECT_TRUE(fx.clock->at_wake(UP + (8 * SECOND)).held);
+    EXPECT_TRUE(fx.clock->at_wake(UP + (11 * SECOND)).held);
+    EXPECT_TRUE(fx.clock->at_wake(UP + (18 * SECOND) - Nanoseconds{1}).held);
+    EXPECT_TRUE(fx.clock->at_wake(UP + (18 * SECOND)).certain);
+    EXPECT_TRUE(fx.clock->hold().on_timeline(2));
+}
+
+// A time on the timeline held is followed at once, and ends the run of a new one: when that new
+// timeline comes again its run starts from there.
+TEST(udptun_tunnel_clock, the_held_timeline_is_followed_at_once_and_ends_a_new_ones_run)
+{
+    Fixture fx{};
+    EXPECT_TRUE(fx.clock->at_wake(UP).certain);
+    fx.reference->epoch = 1;
+    EXPECT_TRUE(fx.clock->at_wake(UP + SECOND).held);
+    fx.reference->epoch = 0;
+    EXPECT_TRUE(fx.clock->at_wake(UP + (2 * SECOND)).certain);
+    fx.reference->epoch = 1;
+    EXPECT_TRUE(fx.clock->at_wake(UP + (9 * SECOND)).held);
+    EXPECT_TRUE(fx.clock->at_wake(UP + (12 * SECOND)).held);
+    EXPECT_TRUE(fx.clock->at_wake(UP + (19 * SECOND)).certain);
+}
+
+// The tunnel waits for a new timeline only while the held time is within the limit itself. Once
+// the held time's own worst-case error has grown over it, a time within the limit is followed at
+// once. Here the held line runs at RAW's own rate: 100 ppm of 29 s is 2.9 ms, of 31 s 3.1 ms.
+TEST(udptun_tunnel_clock, a_new_timeline_is_followed_at_once_when_the_held_time_is_over_the_limit)
+{
+    Fixture fx{};
+    EXPECT_TRUE(fx.clock->at_wake(UP).certain);
+    fx.reference->ahead_of_raw = AHEAD + 5 * MS;
+    fx.reference->epoch = 1;
+    fx.reference->answers.mapping_settled = false;
+    EXPECT_TRUE(fx.clock->at_wake(UP + (28 * SECOND)).held);
+    fx.reference->answers.mapping_settled = true;
+    EXPECT_TRUE(fx.clock->at_wake(UP + (29 * SECOND)).held);
+    auto const taken = fx.clock->at_wake(UP + (31 * SECOND));
+    EXPECT_TRUE(taken.certain);
+    EXPECT_TRUE(taken.time == by_raw(UP + (31 * SECOND), AHEAD + 5 * MS));
+}
+
+// A clock that is set 5 ms wrong, vouched for another four seconds, doubted while it is brought
+// back and vouched for again where it was: no time the tunnel gives has moved. The line was
+// measured before, so the held time is known well enough all the way.
+TEST(udptun_tunnel_clock, a_clock_set_wrong_and_brought_back_moves_no_time_the_tunnel_gives)
+{
+    Fixture fx{};
+    EXPECT_TRUE(fx.clock->at_wake(UP).certain);
+    auto const start = UP + avb_entity::TunnelHold::RATE_SPAN;
+    EXPECT_TRUE(fx.clock->at_wake(start).certain);
+    EXPECT_TRUE(fx.clock->hold().rate_ppb() == int64_t{0});
+    bool unmoved = true;
+    bool vouched_on_the_way = false;
+    for (int64_t second = 1; second <= 36; ++second) {
+        bool const wrong = second <= 4;
+        bool const doubted = (second > 4) && (second <= 26);
+        fx.reference->ahead_of_raw = (second <= 26) ? (AHEAD + 5 * MS) : AHEAD;
+        fx.reference->accuracy = doubted ? (6 * MS) : Nanoseconds{100};
+        fx.reference->epoch = wrong ? 1 : (doubted ? 2 : 3);
+        auto const tai = fx.clock->at_wake(start + (second * SECOND));
+        unmoved = unmoved && (tai.time == by_raw(start + (second * SECOND), AHEAD));
+        vouched_on_the_way = vouched_on_the_way || tai.certain;
+    }
+    EXPECT_TRUE(unmoved);
+    EXPECT_FALSE(vouched_on_the_way);
+    // Ten seconds after the reference vouched again, the tunnel does.
+    auto const back = fx.clock->at_wake(start + (37 * SECOND));
+    EXPECT_TRUE(back.certain);
+    EXPECT_TRUE(back.time == by_raw(start + (37 * SECOND), AHEAD));
 }
 
 // A time that is not vouched for is never held: the hold stays at the last vouched one.

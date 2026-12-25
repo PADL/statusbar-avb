@@ -46,6 +46,19 @@ TEST(udptun_tunnel_hold, nothing_is_held_before_a_time_is_kept)
     EXPECT_FALSE(hold.holding());
     EXPECT_FALSE(hold.at(UP).is_bounded());
     EXPECT_FALSE(hold.rate_ppb().has_value());
+    EXPECT_FALSE(hold.on_timeline(0));
+}
+
+// The timeline held is the one the last kept time was on.
+TEST(udptun_tunnel_hold, the_timeline_held_is_the_last_kept_times)
+{
+    TunnelHold hold{};
+    hold.keep(UP, vouched(T0, 3));
+    EXPECT_TRUE(hold.on_timeline(3));
+    EXPECT_FALSE(hold.on_timeline(0));
+    hold.keep(UP + SECOND, vouched(T0 + SECOND, 4));
+    EXPECT_TRUE(hold.on_timeline(4));
+    EXPECT_FALSE(hold.on_timeline(3));
 }
 
 // Until a stretch has measured a rate the held time goes on at RAW's own, and its error grows

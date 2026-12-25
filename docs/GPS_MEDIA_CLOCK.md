@@ -148,8 +148,11 @@ follows it. Do not cache the delta and walk away.
      vouched for, held on `CLOCK_MONOTONIC_RAW`: the audio keeps to that
      clock, every tunnel packet carries the AVTPDU `tu` (timestamp
      uncertain) bit, and a clock that is being corrected moves no audio
-     while its error is over the limit. Three milliseconds is enough between
-     sites: the relative
+     while its error is over the limit. A new timeline of the reference's,
+     as after a step of the system clock, is followed only once it has been
+     within the limit for 10 s, so a clock that is set wrong and corrected
+     within that time moves no audio either (docs/UDPTUN.md). Three
+     milliseconds is enough between sites: the relative
      phase across the internet does not need the accuracy a gPTP network
      keeps, only to stay well under the tunnel's worst-case latency, while
      the rate at both ends has to be accurate. chronyd rates a GPS receiver

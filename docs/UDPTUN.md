@@ -313,6 +313,19 @@ last time that was vouched for, held as a line on `CLOCK_MONOTONIC_RAW`
   better known it is the one given until the reference vouches again, so
   the audio is not taken from one to the other and back.
 
+A reference whose clock was set wrong goes on vouching for it until its own
+error figure catches up, which takes the time daemon a poll. So the tunnel
+does not follow a new timeline of the reference's at once. It goes on by the
+held time, with `tu` set, until the new timeline has been within the limit in
+every wake for 10 s (`TunnelClock::NEW_TIMELINE_RUN`), or until the held
+time's own worst-case error is over the limit, whichever is first. A wake over
+the limit, or one on yet another timeline, starts the 10 s over. A clock that
+is set wrong and corrected within that time moves no audio; one that is set
+right is followed 10 s late. The first time the reference ever vouches for is
+taken at once, since nothing is held then. The 10 s is longer than the 4 s
+poll that `statusbar-gps-ntp` sets up; a time daemon that polls more slowly
+than that vouches for a wrong clock for longer than the tunnel waits.
+
 The audio does the same by a time that is not vouched for as by one that is:
 the timestamps are steered toward it, the playout reads by it and the sweep
 is paced by it, so a wake that the media thread missed is made up at the

@@ -371,6 +371,40 @@ TEST(udptun_sweep, a_clock_on_the_move_does_not_reach_the_audio_while_the_tunnel
     EXPECT_TRUE(node.entity->stop(START + std::chrono::seconds{2}).has_value());
 }
 
+// A clock that is set wrong is vouched for until the time daemon has looked again. The reference's
+// time jumps 5 ms on a new timeline and stays within the limit for two seconds, is doubted for a
+// second, and is back where it was on a third timeline. The tunnel follows none of it: the sweep
+// keeps its pace and its stamps all the way, and its packets say uncertain.
+TEST(udptun_sweep, a_clock_set_wrong_and_brought_back_does_not_reach_the_audio)
+{
+    RunningNode node{};
+    EXPECT_TRUE(node.entity != nullptr);
+    EXPECT_TRUE(node.before.size() >= 4);
+
+    auto last = node.before;
+    bool steady = true;
+    for (int run = 0; run < 8; ++run) {
+        bool const wrong = run < 4;
+        bool const doubted = (run >= 4) && (run < 6);
+        node.reference->ahead_of_raw = (run < 6) ? (TAI_AHEAD + realtime::Nanoseconds{5'000'000}) : TAI_AHEAD;
+        node.reference->accuracy = doubted ? realtime::Nanoseconds{6'000'000} : realtime::Nanoseconds{100};
+        node.reference->epoch = wrong ? 1 : (doubted ? 2 : 3);
+        auto const heard = node.run();
+        auto const spacing = spacing_off(heard);
+        steady = steady && follows(last, heard) && (spacing.first > -100) && (spacing.second < 100);
+        steady = steady && std::ranges::all_of(heard, &Heard::uncertain) && (heard.size() <= (node.before.size() + 2));
+        last = heard;
+    }
+    EXPECT_TRUE(steady);
+    EXPECT_EQ(node.entity->tunnel_wakes_held(), static_cast<uint64_t>(8 * WAKES));
+    EXPECT_EQ(node.entity->tunnel_wakes_with_no_time(), uint64_t{0});
+    // The last packet's stamp is where a clock that never moved puts it.
+    int64_t const last_wake = TAI_AHEAD.count() + (((9 * WAKES) - 1) * 125'000);
+    int64_t const behind = last_wake - last.back().time;
+    EXPECT_TRUE((behind > -PACKET_NS) && (behind < (2 * PACKET_NS)));
+    EXPECT_TRUE(node.entity->stop(START + std::chrono::seconds{2}).has_value());
+}
+
 // A reference that has never vouched for its time holds nothing. Its own time, over the limit,
 // is then what the tunnel runs by: the sweep is sent, and every packet says uncertain.
 TEST(udptun_sweep, a_reference_that_never_vouched_runs_the_sweep_by_its_own_time)

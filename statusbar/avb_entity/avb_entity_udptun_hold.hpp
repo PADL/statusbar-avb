@@ -60,8 +60,7 @@ class TunnelHold
     /// the rate once it is RATE_SPAN long. On another timeline the stretch starts over here.
     void keep(TunnelInstant const raw, Reading const& vouched) noexcept
     {
-        bool const same_timeline = holding_ && (line_.quality.epoch == vouched.epoch);
-        if (same_timeline) {
+        if (on_timeline(vouched.epoch)) {
             measure(raw, vouched.time);
         } else {
             mark_ = Mark{.raw = raw, .tai = vouched.time};
@@ -76,6 +75,12 @@ class TunnelHold
 
     /// Whether a time is held.
     [[nodiscard]] auto holding() const noexcept -> bool { return holding_; }
+
+    /// Whether a time is held and @p epoch is the reference's timeline it was kept on.
+    [[nodiscard]] auto on_timeline(uint64_t const epoch) const noexcept -> bool
+    {
+        return holding_ && (line_.quality.epoch == epoch);
+    }
 
     /// The rate the line runs at against RAW, less one, in parts per billion rounded toward zero;
     /// nothing until a stretch has measured one.
