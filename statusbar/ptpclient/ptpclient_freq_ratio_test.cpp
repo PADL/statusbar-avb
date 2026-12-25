@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 
 using namespace statusbar::ptpclient;
@@ -237,6 +238,207 @@ TEST(kalman_ratio_tracker, the_ninth_sample_outside_the_gate_is_taken)
     EXPECT_FALSE(std::isnan(kf.add(synth_offset(kR, 208) + 50'000, k_dt)));
     EXPECT_EQ(kf.self_corrections(), std::uint64_t{1});
     EXPECT_TRUE(std::llabs(kf.estimate().filtered_offset_ns - (synth_offset(kR, 208) + 50'000)) < 500);
+}
+
+//
+// Config::step_run: how many far samples in a row, at one new offset, make a step.
+//
+
+namespace {
+
+constexpr double k_rate = 1.000045;  // +45 ppm
+/// 5 ms: four times a step's size at four samples a second (1 ms + 1000 ppm of 0.25 s).
+constexpr std::int64_t k_far = 5'000'000;
+
+/// A filter locked on k_rate over samples 0 to 199.
+KalmanRatioTracker locked(unsigned step_run)
+{
+    KalmanRatioTracker kf{KalmanRatioTracker::Config{.meas_noise_ns = 50.0, .jerk_psd = 1e-3, .step_run = step_run}};
+    for (int k = 0; k < 200; ++k) {
+        kf.add(synth_offset(k_rate, k), k_dt);
+    }
+    return kf;
+}
+
+/// How far the filter's offset is from the true line at sample @p k, moved by @p moved.
+std::int64_t off_the_line(KalmanRatioTracker const& kf, int k, std::int64_t moved = 0)
+{
+    return std::llabs(kf.estimate().filtered_offset_ns - (synth_offset(k_rate, k) + moved));
+}
+
+}  // namespace
+
+// The setting's default is what the filter always did: the first far sample re-acquires.
+TEST(kalman_step_run, by_default_one_far_sample_is_a_step)
+{
+    EXPECT_EQ(KalmanRatioTracker::Config{}.step_run, 1U);
+    auto kf = locked(1);
+    EXPECT_EQ(kf.steps(), std::uint64_t{0});
+    EXPECT_TRUE(std::isnan(kf.add(synth_offset(k_rate, 200) + k_far, k_dt)));
+    EXPECT_EQ(kf.steps(), std::uint64_t{1});
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{0});
+    EXPECT_FALSE(kf.unsettled());
+    EXPECT_FALSE(kf.estimate().valid);  // re-acquiring
+}
+
+// A run of none is a run of one.
+TEST(kalman_step_run, a_run_of_zero_is_a_run_of_one)
+{
+    auto kf = locked(0);
+    EXPECT_TRUE(std::isnan(kf.add(synth_offset(k_rate, 200) + k_far, k_dt)));
+    EXPECT_EQ(kf.steps(), std::uint64_t{1});
+    EXPECT_FALSE(kf.unsettled());
+}
+
+// With a run of three, one far sample did not happen: the estimate stays on the
+// true line, the rate is what it was, and the samples after it are taken.
+TEST(kalman_step_run, one_far_sample_changes_nothing)
+{
+    auto kf = locked(3);
+    double const rate_before = kf.estimate().ppm();
+    EXPECT_TRUE(std::isnan(kf.add(synth_offset(k_rate, 200) + k_far, k_dt)));
+    EXPECT_TRUE(kf.estimate().valid);
+    EXPECT_FALSE(kf.unsettled());
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{1});
+    EXPECT_EQ(kf.steps(), std::uint64_t{0});
+    EXPECT_TRUE(off_the_line(kf, 200) < 100);  // nanoseconds, where the far sample was 5 ms off
+    EXPECT_TRUE(std::fabs(kf.estimate().ppm() - rate_before) < 0.001);
+    EXPECT_EQ(kf.estimate().offset_ns, synth_offset(k_rate, 200) + k_far);  // the raw reading is reported as read
+    for (int k = 201; k < 300; ++k) {
+        EXPECT_FALSE(std::isnan(kf.add(synth_offset(k_rate, k), k_dt)));
+    }
+    EXPECT_TRUE(off_the_line(kf, 299) < 100);
+    EXPECT_EQ(kf.self_corrections(), std::uint64_t{0});
+}
+
+// Two far samples and then a near one are no step either.
+TEST(kalman_step_run, two_far_samples_are_no_step)
+{
+    auto kf = locked(3);
+    EXPECT_TRUE(std::isnan(kf.add(synth_offset(k_rate, 200) + k_far, k_dt)));
+    EXPECT_TRUE(std::isnan(kf.add(synth_offset(k_rate, 201) + k_far, k_dt)));
+    EXPECT_TRUE(kf.estimate().valid);
+    EXPECT_FALSE(std::isnan(kf.add(synth_offset(k_rate, 202), k_dt)));
+    EXPECT_EQ(kf.steps(), std::uint64_t{0});
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{2});
+    EXPECT_TRUE(off_the_line(kf, 202) < 100);
+    // The run starts again: two more far samples are still no step.
+    EXPECT_TRUE(std::isnan(kf.add(synth_offset(k_rate, 203) + k_far, k_dt)));
+    EXPECT_TRUE(std::isnan(kf.add(synth_offset(k_rate, 204) + k_far, k_dt)));
+    EXPECT_EQ(kf.steps(), std::uint64_t{0});
+    EXPECT_TRUE(kf.estimate().valid);
+}
+
+// Three far samples at one new offset are a step: the filter re-acquires at the
+// third, and tracks the new offset at the true rate.
+TEST(kalman_step_run, three_far_samples_at_one_offset_are_a_step)
+{
+    auto kf = locked(3);
+    EXPECT_TRUE(std::isnan(kf.add(synth_offset(k_rate, 200) + k_far, k_dt)));
+    EXPECT_TRUE(std::isnan(kf.add(synth_offset(k_rate, 201) + k_far, k_dt)));
+    EXPECT_EQ(kf.steps(), std::uint64_t{0});
+    EXPECT_TRUE(kf.estimate().valid);
+    EXPECT_TRUE(std::isnan(kf.add(synth_offset(k_rate, 202) + k_far, k_dt)));
+    EXPECT_EQ(kf.steps(), std::uint64_t{1});
+    EXPECT_FALSE(kf.estimate().valid);
+    EXPECT_FALSE(kf.unsettled());
+    for (int k = 203; k < 400; ++k) {
+        kf.add(synth_offset(k_rate, k) + k_far, k_dt);
+    }
+    EXPECT_TRUE(kf.estimate().valid);
+    EXPECT_TRUE(std::fabs(kf.estimate().ppm() - 45.0) < 1.0);
+    EXPECT_TRUE(off_the_line(kf, 399, k_far) < 10'000);
+    EXPECT_EQ(kf.steps(), std::uint64_t{1});
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{2});
+}
+
+// A clock on the move, 20 ms further off at each sample: after three samples
+// the estimate is not valid, and no step is made while it moves. Once three
+// samples agree the filter re-acquires there.
+TEST(kalman_step_run, a_clock_on_the_move_is_not_valid_until_it_settles)
+{
+    auto kf = locked(3);
+    auto const moved = [](int k) { return std::int64_t{20'000'000} * std::min(k - 199, 15); };  // settles at 300 ms from sample 214
+    kf.add(synth_offset(k_rate, 200) + moved(200), k_dt);
+    kf.add(synth_offset(k_rate, 201) + moved(201), k_dt);
+    EXPECT_TRUE(kf.estimate().valid);
+    EXPECT_FALSE(kf.unsettled());
+    for (int k = 202; k <= 215; ++k) {
+        kf.add(synth_offset(k_rate, k) + moved(k), k_dt);
+        EXPECT_TRUE(kf.unsettled());
+        EXPECT_FALSE(kf.estimate().valid);
+        EXPECT_EQ(kf.steps(), std::uint64_t{0});
+    }
+    // Samples 214, 215 and 216 are at one offset.
+    kf.add(synth_offset(k_rate, 216) + moved(216), k_dt);
+    EXPECT_EQ(kf.steps(), std::uint64_t{1});
+    EXPECT_FALSE(kf.unsettled());
+    for (int k = 217; k < 420; ++k) {
+        kf.add(synth_offset(k_rate, k) + moved(k), k_dt);
+    }
+    EXPECT_TRUE(kf.estimate().valid);
+    EXPECT_TRUE(std::fabs(kf.estimate().ppm() - 45.0) < 1.0);
+    EXPECT_TRUE(off_the_line(kf, 419, 300'000'000) < 10'000);
+    EXPECT_EQ(kf.steps(), std::uint64_t{1});
+}
+
+// A clock that moved away and came back is tracked again from the first sample
+// that is where the filter expects it, with no step.
+TEST(kalman_step_run, a_clock_that_comes_back_is_tracked_again_with_no_step)
+{
+    auto kf = locked(3);
+    for (int k = 200; k < 206; ++k) {
+        kf.add(synth_offset(k_rate, k) + (std::int64_t{20'000'000} * (k - 199)), k_dt);
+    }
+    EXPECT_TRUE(kf.unsettled());
+    EXPECT_FALSE(kf.estimate().valid);
+    EXPECT_FALSE(std::isnan(kf.add(synth_offset(k_rate, 206), k_dt)));
+    EXPECT_FALSE(kf.unsettled());
+    EXPECT_TRUE(kf.estimate().valid);
+    EXPECT_EQ(kf.steps(), std::uint64_t{0});
+    EXPECT_TRUE(off_the_line(kf, 206) < 100);
+    EXPECT_TRUE(std::fabs(kf.estimate().ppm() - 45.0) < 1.0);
+}
+
+// Far samples that do not agree with each other never make a step, however many
+// there are: from the third on the filter stays unsettled.
+TEST(kalman_step_run, far_samples_that_disagree_never_make_a_step)
+{
+    auto kf = locked(3);
+    for (int k = 200; k < 800; ++k) {
+        kf.add(synth_offset(k_rate, k) + (((k % 2) == 0) ? k_far : -k_far), k_dt);
+        EXPECT_EQ(kf.unsettled(), k >= 202);
+    }
+    EXPECT_EQ(kf.steps(), std::uint64_t{0});
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{600});
+}
+
+// reset() forgets a run of far samples.
+TEST(kalman_step_run, reset_forgets_the_run)
+{
+    auto kf = locked(3);
+    for (int k = 200; k < 204; ++k) {
+        kf.add(synth_offset(k_rate, k) + (((k % 2) == 0) ? k_far : -k_far), k_dt);
+    }
+    EXPECT_TRUE(kf.unsettled());
+    kf.reset();
+    EXPECT_FALSE(kf.unsettled());
+}
+
+// An offset too far from the filter's base for their difference to fit in 64
+// bits is no reading of two clocks: it is not taken and not reported, and the
+// filter goes on.
+TEST(kalman_step_run, an_offset_that_cannot_be_subtracted_is_not_taken)
+{
+    auto kf = locked(3);
+    EXPECT_TRUE(std::isnan(kf.add(std::numeric_limits<std::int64_t>::min(), k_dt)));
+    EXPECT_TRUE(kf.estimate().valid);
+    EXPECT_EQ(kf.estimate().offset_ns, synth_offset(k_rate, 199));
+    EXPECT_EQ(kf.far_samples(), std::uint64_t{0});
+    EXPECT_EQ(kf.steps(), std::uint64_t{0});
+    EXPECT_TRUE(off_the_line(kf, 200) < 100);  // it coasted over the sample's time
+    EXPECT_FALSE(std::isnan(kf.add(synth_offset(k_rate, 201), k_dt)));
+    EXPECT_TRUE(off_the_line(kf, 201) < 100);
 }
 
 TEST(ratio_estimate, helpers)

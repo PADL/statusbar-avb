@@ -21,6 +21,9 @@
 
 #pragma once
 
+#include "statusbar/safe_arith/safe_arith.hpp"
+
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -167,6 +170,21 @@ class KalmanRatioTracker
         // within a few samples and keeps its frequency as the starting point.
         // At four samples a second, eight is two seconds.
         unsigned persistent_outliers = 8;
+
+        // How many step-sized samples in a row, all at one new offset, make a
+        // step. With 1 the first such sample re-acquires at once. That is right
+        // where the samples are trusted, and wrong where one of them can be a
+        // bad read of a clock: the filter then throws away a good estimate for
+        // a value that did not happen. With more than 1 a far sample changes
+        // nothing and is counted (far_samples()), and the filter coasts on what
+        // it knows. When this many in a row agree with each other, each within
+        // a step's size of the one before, the clocks did step and the filter
+        // re-acquires at the last of them (steps()). A run this long that has
+        // not settled is a clock on the move, as a time daemon's fast slew is:
+        // the estimate is then not valid (unsettled()) until the samples settle
+        // and make a step, or come back to where the filter expects them.
+        // None counts as 1, and more than 255 as 255.
+        unsigned step_run = 1;
     };
 
     KalmanRatioTracker()
@@ -180,16 +198,20 @@ class KalmanRatioTracker
         , max_freq_ns_per_s_{c.max_freq_ppm * 1e3}  // ppm * 1e-6 * 1e9 ns/s
         , step_floor_ns_{c.step_floor_ns}
         , persistent_outliers_{c.persistent_outliers}
+        , step_run_{static_cast<std::uint8_t>(std::clamp(c.step_run, 1U, 255U))}
     {}
 
-    // Returns the normalized innovation; NaN if the sample was gated (outlier)
-    // or the filter re-based on a step.
+    // Returns the normalized innovation; NaN if the sample was gated (outlier),
+    // was far from the prediction, or the filter re-based on a step.
     double add(std::int64_t offset_ns, double dt_s)
     {
-        last_offset_ = offset_ns;
         if (!have_base_) {
             return first_sample(offset_ns);
         }
+        if (!can_subtract(offset_ns, base_)) {
+            return unusable(dt_s);
+        }
+        last_offset_ = offset_ns;
         double const z = static_cast<double>(offset_ns - base_);
         if (dt_s <= 0) {
             return 0.0;  // can't use a sample without a positive time delta
@@ -201,19 +223,28 @@ class KalmanRatioTracker
     /// its own uncertainty to follow them (see Config::persistent_outliers).
     [[nodiscard]] std::uint64_t self_corrections() const noexcept { return self_corrections_; }
 
+    /// Times the filter took the clocks to have stepped and re-acquired (see
+    /// Config::step_run). Each one starts a new timeline: an offset from
+    /// before it and one from after it are not on the same line.
+    [[nodiscard]] std::uint64_t steps() const noexcept { return steps_; }
+
+    /// Samples a step's size or more from the prediction that changed nothing:
+    /// the filter coasted past them. Always zero with Config::step_run of 1.
+    [[nodiscard]] std::uint64_t far_samples() const noexcept { return far_samples_; }
+
+    /// A run of far samples as long as a step's has not settled at one offset:
+    /// the clocks are on the move and the estimate is not valid. Never with
+    /// Config::step_run of 1.
+    [[nodiscard]] bool unsettled() const noexcept { return far_in_a_row_ >= step_run_; }
+
     [[nodiscard]] RatioEstimate estimate() const
     {
         RatioEstimate e;
         e.offset_ns = last_offset_;
-        if (n_ < 2) {  // valid once the frequency has been seeded
-            e.filtered_offset_ns = last_offset_;
-            return e;
+        e.filtered_offset_ns = last_offset_;
+        if ((n_ >= 2) && !unsettled()) {  // valid once the frequency has been seeded
+            fill_tracked(e);
         }
-        e.filtered_offset_ns = base_ + static_cast<std::int64_t>(std::llround(x_[0]));
-        e.r = 1.0 + (x_[1] * 1e-9);
-        e.freq_uncertainty_ppb = std::sqrt(P_[1][1] > 0 ? P_[1][1] : 0.0);  // ns/s == ppb
-        e.drift_ppm_per_hr = x_[2] * 1e-9 * 3600.0 * 1e6;
-        e.valid = true;
         return e;
     }
 
@@ -224,6 +255,7 @@ class KalmanRatioTracker
         have_base_ = false;
         n_ = 0;
         forget_rejections();
+        forget_far_run();
     }
 
   private:
@@ -231,10 +263,32 @@ class KalmanRatioTracker
 
     double first_sample(std::int64_t offset_ns)
     {
+        last_offset_ = offset_ns;
         rebase(offset_ns);
         have_base_ = true;
         n_ = 1;
         return 0.0;
+    }
+
+    /// What estimate() gives while the filter tracks.
+    void fill_tracked(RatioEstimate& e) const
+    {
+        e.filtered_offset_ns = base_ + static_cast<std::int64_t>(std::llround(x_[0]));
+        e.r = 1.0 + (x_[1] * 1e-9);
+        e.freq_uncertainty_ppb = std::sqrt(P_[1][1] > 0 ? P_[1][1] : 0.0);  // ns/s == ppb
+        e.drift_ppm_per_hr = x_[2] * 1e-9 * 3600.0 * 1e6;
+        e.valid = true;
+    }
+
+    /// An offset too far from the base for the difference to fit in 64 bits is
+    /// no reading of two clocks. It is not taken, and a tracking filter coasts
+    /// over its time.
+    double unusable(double dt_s)
+    {
+        if ((n_ >= 2) && (dt_s > 0)) {
+            predict(dt_s);
+        }
+        return std::nan("");
     }
 
     /// The relative coordinate restarts at this sample.
@@ -283,15 +337,15 @@ class KalmanRatioTracker
         return P;
     }
 
-    /// Every sample after the seed: a step re-acquires, anything else is
-    /// predicted to and then taken or gated.
+    /// Every sample after the seed: one a step's size from the prediction is
+    /// far, anything else is predicted to and then taken or gated.
     double follow(std::int64_t offset_ns, double z, double dt_s)
     {
         if (is_step(z, dt_s)) {
-            return reacquire(offset_ns);
+            return far_sample(offset_ns, z, dt_s);
         }
+        forget_far_run();
         last_z_ = z;
-        ++n_;
         predict(dt_s);
         return take(z, dt_s);
     }
@@ -307,18 +361,74 @@ class KalmanRatioTracker
     [[nodiscard]] bool is_step(double z, double dt_s) const
     {
         double const predicted_phase = x_[0] + (dt_s * x_[1]) + (0.5 * dt_s * dt_s * x_[2]);
-        double const step_ns = step_floor_ns_ + (max_freq_ns_per_s_ * dt_s);
-        return std::abs(z - predicted_phase) > step_ns;
+        return std::abs(z - predicted_phase) > step_size(dt_s);
+    }
+
+    /// More than this between two readings @p dt_s apart is no frequency.
+    [[nodiscard]] double step_size(double dt_s) const { return step_floor_ns_ + (max_freq_ns_per_s_ * dt_s); }
+
+    /// One sample far from the prediction. It counts toward a step when it is
+    /// within a step's size of the far sample before it. A run of step_run_
+    /// such samples is a step: the filter re-acquires at this one. Short of
+    /// that nothing is taken, and the filter coasts over the sample's time.
+    /// The first of a run has no far sample before it, and starts the count
+    /// at one whatever it is compared with.
+    double far_sample(std::int64_t offset_ns, double z, double dt_s)
+    {
+        bool const agrees = std::abs(z - last_z_) <= step_size(dt_s);
+        agreeing_in_a_row_ = agrees ? next_in_run(agreeing_in_a_row_) : std::uint8_t{1};
+        far_in_a_row_ = next_in_run(far_in_a_row_);
+        last_z_ = z;
+        if (agreeing_in_a_row_ >= step_run_) {
+            return reacquire(offset_ns);
+        }
+        return coast_past(dt_s);
+    }
+
+    /// A far sample that changed nothing: counted, and the prediction moved on.
+    double coast_past(double dt_s)
+    {
+        count(far_samples_);
+        predict(dt_s);
+        return std::nan("");
     }
 
     double reacquire(std::int64_t offset_ns)
+    {
+        start_again_at(offset_ns);
+        count(steps_);
+        forget_rejections();
+        forget_far_run();
+        return std::nan("");  // signal: re-based on a step (not an update)
+    }
+
+    /// The state of a filter whose first sample was @p offset_ns.
+    void start_again_at(std::int64_t offset_ns)
     {
         rebase(offset_ns);  // the relative coordinate restarts at 0
         x_ = {0.0, 0.0, 0.0};
         P_ = init_P();
         n_ = 1;  // re-seed the frequency on the next sample
-        forget_rejections();
-        return std::nan("");  // signal: re-based on a step (not an update)
+    }
+
+    /// One more of what @p total counts. A count at the end of its range stays there.
+    static void count(std::uint32_t& total)
+    {
+        if (can_add(total, std::uint32_t{1})) {
+            total += 1U;
+        }
+    }
+
+    /// A run one sample longer than @p length, held at step_run_: no rule asks for more.
+    [[nodiscard]] std::uint8_t next_in_run(std::uint8_t length) const
+    {
+        return (length < step_run_) ? static_cast<std::uint8_t>(length + 1U) : step_run_;
+    }
+
+    void forget_far_run()
+    {
+        far_in_a_row_ = 0;
+        agreeing_in_a_row_ = 0;
     }
 
     /// One predicted-to sample: an update, a gated outlier, or the end of a
@@ -467,9 +577,14 @@ class KalmanRatioTracker
     std::uint64_t self_corrections_ = 0;
     std::int64_t base_ = 0;
     std::int64_t last_offset_ = 0;
-    double last_z_ = 0.0;  // previous relative offset (for the 2-sample seed)
+    double last_z_ = 0.0;  // previous relative offset: the seed's first of two, and a far run's latest
     bool have_base_ = false;
-    std::uint64_t n_ = 0;
+    std::uint8_t n_ = 0;                  // 0: no sample yet; 1: a base, the frequency not seeded; 2: tracking
+    std::uint8_t step_run_;               // Config::step_run, from 1 to 255
+    std::uint8_t far_in_a_row_ = 0;       // far samples since the last near one, held at step_run_
+    std::uint8_t agreeing_in_a_row_ = 0;  // of those, the latest that each agree with the one before
+    std::uint32_t steps_ = 0;
+    std::uint32_t far_samples_ = 0;
 };
 
 }  // namespace statusbar::ptpclient
