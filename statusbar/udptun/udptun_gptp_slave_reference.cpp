@@ -75,7 +75,6 @@ class GptpSlaveReference final : public TimeReference
     }
 
     /// The bridge's rated line.
-    [[nodiscard]] auto timer_line() const noexcept -> TimerLine const* override { return &slave_.bridge().gptp_line(); }
 
   private:
     using PollFds = sg14::inplace_vector<pollfd, 4>;

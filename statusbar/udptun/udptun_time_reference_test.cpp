@@ -119,8 +119,8 @@ TEST(time_reference_menu, the_system_clock_is_offered_as_realtime)
     EXPECT_EQ(menu.names(), std::string{"realtime"});
 }
 
-// The system clock reference has no master link and no line for a timer, is ready at once, and
-// its wire time is the system clock's at the instant asked for.
+// The system clock reference has no master link, is ready at once, and its wire time is the
+// system clock's at the instant asked for.
 TEST(system_clock_reference, the_wire_time_is_the_system_clock_carried_to_the_instant_asked_for)
 {
     SystemUnderTest sut{};
@@ -129,7 +129,6 @@ TEST(system_clock_reference, the_wire_time_is_the_system_clock_carried_to_the_in
 
     EXPECT_EQ(sut.reference->name(), std::string_view{"realtime"});
     EXPECT_TRUE(sut.reference->ready());
-    EXPECT_TRUE(sut.reference->timer_line() == nullptr);
     EXPECT_TRUE(sut.reference->wait_on().empty());
 
     int const pairs_before = sut.clock->pairs_read;

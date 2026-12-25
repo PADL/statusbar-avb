@@ -70,12 +70,6 @@ struct TimeReferenceQuality
 class TimeReference
 {
   public:
-    /// The clock of the line a realtime timer sleeps on (timer_line()).
-    using TimerClock = realtime::GptpClock0;
-
-    /// A published line from CLOCK_MONOTONIC_RAW to TimerClock.
-    using TimerLine = realtime::PublishedLine<realtime::LineClock<TimerClock>::line_type>;
-
     TimeReference() = default;
     virtual ~TimeReference() = default;
     TimeReference(TimeReference const&) = delete;
@@ -110,13 +104,6 @@ class TimeReference
     /// The run is over: the reference ends its own protocol work. wire() and
     /// quality() go on answering, coasting on what was known.
     virtual void stop() noexcept = 0;
-
-    /// The line from CLOCK_MONOTONIC_RAW to the master's clock, for a
-    /// realtime timer that sleeps on the master's time and a send cursor
-    /// that runs on it. Null where the reference has no such line; the
-    /// session then runs its polling loop. This part goes when the timer
-    /// runs on CLOCK_MONOTONIC_RAW.
-    [[nodiscard]] virtual auto timer_line() const noexcept -> TimerLine const* = 0;
 };
 
 /// The time references a program offers, each under a name. What is offered

@@ -47,8 +47,6 @@ class Ptp4lReference final : public TimeReference
 
     void stop() noexcept override {}
 
-    [[nodiscard]] auto timer_line() const noexcept -> TimerLine const* override { return &context_.bridge->phc_line(); }
-
   private:
     ptpclient::PtpAppContext context_;
     WireClock::Line line_{make_ptp4l_line(*context_.bridge)};

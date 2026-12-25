@@ -805,14 +805,13 @@ struct SessionConfig
     /// std::nullopt = no tripwire monitor, no diagnostics.
     std::optional<realtime::TraceConfig> trace{};
 
-    /// Realtime timer for the WAN transport loop. When `period_ns > 0`
-    /// and the time reference has a line for a timer to sleep on,
-    /// Session::run() drives the loop from a `realtime::Timer` thread
-    /// aligned to the master's clock. Each tick: serve the reference,
-    /// drain RX, optionally TX. Decoupled from `tx_interval_us` — TX fires
-    /// only every `tx_interval_us / (wan_timer.period_ns / 1000)`
-    /// ticks. `period_ns == 0` falls back to the portable poll loop
-    /// driven by DeadlineTimer + monotonic clock. The `name` field is
+    /// Realtime timer for the WAN transport loop. When `period_ns > 0`,
+    /// Session::run() drives the loop from a `realtime::Timer` thread on
+    /// CLOCK_MONOTONIC_RAW, with any time reference. Each tick: serve the
+    /// reference, drain RX, and send when the wire time has reached the
+    /// next multiple of `tx_interval_us`, so a packet leaves up to one
+    /// period after its multiple. `period_ns == 0` falls back to the
+    /// portable poll loop driven by DeadlineTimer. The `name` field is
     /// overridden internally to "udptun_rt"; everything else (cpu,
     /// priority, busy_wait, histograms…) is honored.
     realtime::TimerConfig wan_timer{.period_ns = 1'000'000};
@@ -896,13 +895,12 @@ class Session
     auto operator=(Session&&) -> Session& = delete;
 
     /// Drive the session loop until `stop` is set. With a configured
-    /// wan_timer (period_ns > 0) and a time reference that has a line for
-    /// a timer to sleep on, that is the realtime::Timer-driven path
-    /// (run_realtime). Otherwise it is the DeadlineTimer + poll loop
-    /// (run_polling).
+    /// wan_timer (period_ns > 0) that is the realtime::Timer-driven path
+    /// (run_realtime), whatever the time reference. Otherwise it is the
+    /// DeadlineTimer + poll loop (run_polling).
     void run(statusbar::itc::StopToken& stop)
     {
-        if ((cfg_.wan_timer.period_ns > 0) && (reference_->timer_line() != nullptr)) {
+        if (cfg_.wan_timer.period_ns > 0) {
             run_realtime(stop);
             return;
         }
@@ -911,8 +909,7 @@ class Session
 
     /// Portable polling loop: build pollfd array, poll() with the
     /// nearest DeadlineTimer's deadline as timeout, dispatch any ready
-    /// fds, fire any due timers. Used when wan_timer.period_ns == 0 or
-    /// the time reference has no line for a timer.
+    /// fds, fire any due timers. Used when wan_timer.period_ns == 0.
     void run_polling(statusbar::itc::StopToken& stop)
     {
         TxContext const tx_ctx = build_tx_context();
@@ -979,29 +976,41 @@ class Session
         }
     }
 
-    /// Stamp one packet with the wire time at @p now and send it. The
-    /// wire time names its timeline, which is followed first.
+    /// Stamp one packet with the wire time at @p now and send it.
     void send_stamped(TxContext const& tx_ctx, RxContext const& rx_ctx, realtime::MonotonicRawClock::time_point const now) noexcept
     {
-        BoundedWireTime const wire = clock_.wire(now);
+        send_at(tx_ctx, rx_ctx, wire_at(now), now);
+    }
+
+    /// Send one packet stamped @p wire, the wire time at @p now. The wire
+    /// time names its timeline, which is followed first.
+    void send_at(
+        TxContext const& tx_ctx,
+        RxContext const& rx_ctx,
+        BoundedWireTime const& wire,
+        realtime::MonotonicRawClock::time_point const now) noexcept
+    {
         follow_wire_timeline(self_timeline_, rx_ctx, sequence_.load(std::memory_order_relaxed), wire.epoch);
         send_packet_at(codec_, tx_ctx, sequence_, wire.time, now);
     }
 
     /// Realtime-timer-driven loop. The `realtime::Timer` runs in its
-    /// own SCHED_FIFO thread, fires the callback at master-clock-aligned
-    /// deadlines, and never does IO. Each tick:
+    /// own SCHED_FIFO thread, fires the callback at deadlines one period
+    /// apart on CLOCK_MONOTONIC_RAW, and never does IO. Each tick:
     ///   1. Non-blocking poll(timeout=0) over the reference's fds and udp.
     ///   2. The time reference's own work, then the drain.
-    ///   3. If the master time has reached the TX cursor, send a
+    ///   3. If the wire time has reached the TX cursor, send a
     ///      primary + redundant pair and move the cursor to the next
     ///      multiple of cfg.tx_interval_us (see TxCursor). This
     ///      decouples the TX cadence from the tick cadence:
     ///      --wan_timer.period_ns=1000000 plus --tx-interval-us=100000
     ///      means "drain RX every 1ms, transmit every 100ms".
     ///
-    /// The clock under the realtime::Timer is the master's, through the
-    /// line the time reference gives for it (TimeReference::timer_line()).
+    /// The timer needs nothing of the time reference, so this loop runs
+    /// with any of them. The ticks slide against the wire time at the rate
+    /// the two clocks differ, and a packet leaves at the first tick at or
+    /// after its multiple: up to one period late, with the true time of
+    /// that tick as its stamp.
     ///
     /// A separate reporter thread polls stats every report_interval_us
     /// and prints — so the RT callback itself stays IO-free.
@@ -1017,12 +1026,12 @@ class Session
 
         int64_t const tx_interval_ns = interval_from_us(cfg_.tx_interval_us).count();
 
-        // The first TX is due at the next tx-interval boundary in master
+        // The first TX is due at the next tx-interval boundary in wire
         // time, and each one after it at the next. tx_interval_ns == 0
         // disables TX entirely (RX-only run).
-        tx_cursor_.start(consume_master(), realtime::Nanoseconds{tx_interval_ns});
+        tx_cursor_.start(wire_at(realtime::read_monotonic_raw()).time, realtime::Nanoseconds{tx_interval_ns});
 
-        run_realtime_with_adapter(stop, tx_interval_ns, realtime::LineClock<MasterClock>{*reference_->timer_line()});
+        run_realtime_with_adapter(stop, tx_interval_ns, realtime::MonotonicRawClockAdapter{});
     }
 
     /// Serves the time reference from this thread until it is ready. The
@@ -1083,11 +1092,9 @@ class Session
     }
 
     /// The tripwire's wake check, at the entry of a tick. Suppressed when
-    /// either:
-    ///   - stop flag is set (shutdown drain may be slow / blocked),
-    ///   - the master clock is outside the session's limit (never
-    ///     synchronized, on a new timeline, or coasting for too long:
-    ///     the wake error says nothing until it is back inside).
+    /// the stop flag is set (shutdown drain may be slow / blocked). The
+    /// timer is on CLOCK_MONOTONIC_RAW, so a late wake is one whatever the
+    /// time reference is doing.
     /// @return The tripwire's start time for duration_gate(), 0 when the
     ///         check was suppressed, or nothing when the wake threshold was
     ///         exceeded and the tick is to be abandoned
@@ -1097,7 +1104,7 @@ class Session
         statusbar::realtime::TripwireMonitor* monitor_ptr,
         statusbar::itc::StopToken& stop) -> std::optional<int64_t>
     {
-        if (monitor_ptr == nullptr || stop.stop_requested() || !judge_clocks(realtime::read_monotonic_raw())) {
+        if ((monitor_ptr == nullptr) || stop.stop_requested()) {
             return 0;
         }
         int64_t const tripwire_start_ns = observe_wake_and_handle_tripwire(*monitor_ptr, event);
@@ -1118,24 +1125,18 @@ class Session
         return serve_ready(fds, rx_ctx);
     }
 
-    /// Send the next primary packet when the master clock has reached the
-    /// TX cursor.
+    /// Send the next primary packet when the wire time has reached the TX
+    /// cursor. The cursor is asked with the wire time of one
+    /// CLOCK_MONOTONIC_RAW instant, read here, and a packet that is due
+    /// carries that same time as its stamp: it comes from the
+    /// TimeReference::wire() that RX uses, so the two ends' stamps and
+    /// arrival times are on one timeline.
     void send_if_due(TxContext const& tx_ctx, RxContext const& rx_ctx) noexcept
     {
-        // Use the line's live master-clock reading, not the event's
-        // scheduled.time. realtime::Timer's scheduled time is anchored
-        // when its loop starts and increments by period_ns each tick,
-        // and that anchor does not follow a step of the master's clock
-        // mid-run. The live reading is always in the current time domain.
-        // The TX cadence cursor stays on the master's clock. The stamped
-        // PT, however, MUST come from the same TimeReference::wire() of a
-        // RAW instant that RX uses. Stamping it from consume_master()
-        // instead diverges from wire(now) by a large, PHC-epoch-dependent
-        // constant that does NOT cancel in fwd+rev (it produced an
-        // impossible negative cross-site RTT on a-e, see
-        // ptpclient_tai_translator_test tx_must_share_rx_master_source).
-        if (tx_cursor_.due(consume_master())) {
-            send_stamped(tx_ctx, rx_ctx, realtime::read_monotonic_raw());
+        realtime::MonotonicRawClock::time_point const now = realtime::read_monotonic_raw();
+        BoundedWireTime const wire = wire_at(now);
+        if (tx_cursor_.due(wire.time)) {
+            send_at(tx_ctx, rx_ctx, wire, now);
         }
     }
 
@@ -1296,17 +1297,9 @@ class Session
         double const wall = std::chrono::duration<double>(realtime::read_monotonic_raw() - start_).count();
         auto const loss = live_loss_stats();
         bool const red_enabled = tx_state_.redundant_enabled;
-        // Show wire-timeline time: master + the published TAI shift
-        // (0 unless --wire-clock=gps-tai), so the printed gptp_ns matches
-        // what actually goes on the wire.
+        // The printed gptp_ns is the wire time the packet thread last made.
         ::statusbar::udptun::print_live_report(
-            out,
-            wall,
-            tracker_,
-            &rtt_stats_,
-            &loss.tx,
-            red_enabled ? &loss.redundancy : nullptr,
-            cached_master_ns() + last_tai_shift_ns_.load());
+            out, wall, tracker_, &rtt_stats_, &loss.tx, red_enabled ? &loss.redundancy : nullptr, last_wire_ns());
         print_clock_report(out, clock_report_.consume());
     }
 
@@ -1354,7 +1347,7 @@ class Session
         bool const red_enabled = tx_state_.redundant_enabled;
         RedundancyDisplayStats const red = red_enabled ? final_redundancy() : RedundancyDisplayStats{};
         ::statusbar::udptun::print_final_summary(
-            out, label, tracker_, &rtt_stats_, &tx, red_enabled ? &red : nullptr, cached_master_ns() + last_tai_shift_ns_.load());
+            out, label, tracker_, &rtt_stats_, &tx, red_enabled ? &red : nullptr, last_wire_ns());
         print_clock_report(out, clock_report_.consume());
     }
 
@@ -1389,10 +1382,6 @@ class Session
     [[nodiscard]] auto redundancy_enabled() const noexcept -> bool { return tx_state_.redundant_enabled; }
 
   private:
-    /// The master's clock, which the transmit cursor runs on: the one
-    /// place the session names which gPTP domain that is.
-    using MasterClock = realtime::GptpClock0;
-
     void setup_udp()
     {
         bool use_ipv6 = cfg_.ipv6;
@@ -1563,34 +1552,22 @@ class Session
         ClockReport report = clock_gate_.report();
         report.tai_self_corrections = quality.mapping_self_corrections;
         clock_report_.publish(report);
-        last_tai_shift_ns_.publish(quality.mapping_shift.count());
     }
 
-    /// Reads master time now once, a RAW read through the time
-    /// reference's timer line, and caches the result in cached_master_ns_
-    /// as a side effect so multi-reader callers can read it race-free. May
-    /// only be called from one thread at a time, the cache's one writer:
-    /// the writer transfers between the main thread (during setup /
-    /// shutdown) and the wan_timer thread (during steady-state
-    /// operation). The clock's first instant where the reference has no
-    /// such line.
-    [[nodiscard]] auto consume_master() noexcept -> MasterClock::time_point
+    /// The wire time at @p raw, which is also kept for the reports. May
+    /// only be called from one thread at a time, the kept value's one
+    /// writer: the thread that called run() before the realtime timer
+    /// starts and after it stops, and the timer's thread in between.
+    [[nodiscard]] auto wire_at(realtime::MonotonicRawClock::time_point const raw) noexcept -> BoundedWireTime
     {
-        MasterClock::time_point value{};
-        if (TimeReference::TimerLine const* const line = reference_->timer_line(); line != nullptr) {
-            value = realtime::LineClock<MasterClock>{*line}.from_raw(realtime::read_monotonic_raw()).time;
-        }
-        cached_master_ns_.publish(MasterClock::to_ns(value));  // a count: the reports print it
-        return value;
+        BoundedWireTime const wire = clock_.wire(raw);
+        last_wire_ns_.publish(WireTimeline::to_ns(wire.time));  // a count: the reports print it
+        return wire;
     }
 
-    /// Multi-reader. Returns the value most recently stored by
-    /// consume_master(). Single Published<int64_t>::load() —
-    /// race-free regardless of how many threads call it concurrently.
-    /// Staleness: at most one wan_timer tick (~125 µs) behind the
-    /// real-time master clock during steady-state operation; reads 0
-    /// before the first consume_master() call.
-    [[nodiscard]] auto cached_master_ns() const noexcept -> int64_t { return cached_master_ns_.load(); }
+    /// The wire time wire_at() last made, for any thread: 0 before the
+    /// first. With the realtime timer sending it is at most one tick old.
+    [[nodiscard]] auto last_wire_ns() const noexcept -> int64_t { return last_wire_ns_.load(); }
 
     /// The packet thread's periodic bookkeeping: the live report's loss
     /// snapshot.
@@ -1631,19 +1608,13 @@ class Session
     TimeReference* reference_;
     /// Whether the reference has a master link, as it said at construction.
     bool has_link_{false};
-    // Updated by consume_master(); read by cached_master_ns().
-    // Decouples the SPSC bridge consumer (wan_timer or main during
-    // setup/shutdown) from multi-reader callers (reporter thread,
-    // shutdown summary).
-    statusbar::itc::Published<int64_t> cached_master_ns_{};
+    /// Written by wire_at() on the packet thread; read by last_wire_ns()
+    /// on the reporter thread and for the shutdown summary.
+    statusbar::itc::Published<int64_t> last_wire_ns_{};
     ieee::Eui48 local_mac_{};
     TxIdentityPair tx_state_{};
     ieee::Eui64 my_pair_id_{};
     WireClock clock_{};
-    /// What the time reference's mapping to TAI adds to the master's time,
-    /// as the reference last said. Published for the reporter thread so the
-    /// live report can show wire-timeline time. 0 without a mapping.
-    statusbar::itc::Published<int64_t> last_tai_shift_ns_{};
     /// The live report's TX-side figures as the packet thread last published
     /// them (publish_loss_snapshot); the reporter thread consumes.
     statusbar::itc::AtomicTripleBuffer<LossSnapshot> loss_snapshot_{};
@@ -1666,11 +1637,10 @@ class Session
     RedundantRxTracker self_redundancy_;
     statusbar::itc::TelemetryCounter<uint64_t> tx_failures_{};
     std::atomic<uint32_t> sequence_{0};
-    /// When the next TX is due on the master's clock. Used by the RT
-    /// callback only; not accessed cross-thread. Started in
-    /// run_realtime() at the first tx_interval boundary after session
-    /// start.
-    TxCursor<MasterClock> tx_cursor_{};
+    /// When the next TX is due in wire time. Used by the RT callback
+    /// only; not accessed cross-thread. Started in run_realtime() at the
+    /// first tx_interval boundary after session start.
+    TxCursor<WireTimeline> tx_cursor_{};
     /// Which of our own packets were stamped on the wire timeline we
     /// stamp on now. Packet thread only.
     SelfPacketTimeline self_timeline_{};

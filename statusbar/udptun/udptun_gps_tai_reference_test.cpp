@@ -325,9 +325,7 @@ TEST(gps_tai_reference, a_master_that_gains_on_the_system_clock_is_still_mapped_
 TEST(gps_tai_reference, the_masters_own_parts_pass_through)
 {
     Rig rig{};
-    realtime::PublishedLine<realtime::LineClock<udptun::TimeReference::TimerClock>::line_type> const line{};
     rig.master->sockets = {7, 9};
-    rig.master->line = &line;
     rig.master->is_ready = false;
     rig.master->answers.line_overruns = 4;
 
@@ -336,7 +334,6 @@ TEST(gps_tai_reference, the_masters_own_parts_pass_through)
     EXPECT_TRUE(rig.reference->ready());
     EXPECT_EQ(rig.reference->wait_on().size(), size_t{2});
     EXPECT_EQ(rig.reference->wait_on()[1], 9);
-    EXPECT_TRUE(rig.reference->timer_line() == &line);
     EXPECT_TRUE(rig.reference->quality().line_overruns == std::optional<uint64_t>{4});
 
     rig.pass(START);

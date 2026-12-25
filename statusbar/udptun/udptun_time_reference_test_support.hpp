@@ -62,7 +62,6 @@ class MadeUpReference final : public TimeReference
     TimeReferenceQuality answers{.has_link = true};
     bool is_ready{true};
     std::vector<int> sockets{};
-    TimerLine const* line{nullptr};
 
     /// Called at the end of each service(), on the thread that serves: a
     /// test that runs a whole session does its own part of each pass here.
@@ -97,7 +96,6 @@ class MadeUpReference final : public TimeReference
     [[nodiscard]] auto quality() const noexcept -> TimeReferenceQuality override { return answers; }
     [[nodiscard]] auto wait_on() const noexcept -> std::span<int const> override { return sockets; }
     void stop() noexcept override { ++stops; }
-    [[nodiscard]] auto timer_line() const noexcept -> TimerLine const* override { return line; }
 };
 
 }  // namespace statusbar::udptun

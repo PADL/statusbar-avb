@@ -87,7 +87,6 @@ class GpsTaiReference final : public TimeReference
     [[nodiscard]] auto quality() const noexcept -> TimeReferenceQuality override;
     [[nodiscard]] auto wait_on() const noexcept -> std::span<int const> override { return master_->wait_on(); }
     void stop() noexcept override { master_->stop(); }
-    [[nodiscard]] auto timer_line() const noexcept -> TimerLine const* override { return master_->timer_line(); }
 
   private:
     /// The verdict on a master with no link: there is nothing to wait for.

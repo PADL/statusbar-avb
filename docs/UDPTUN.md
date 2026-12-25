@@ -267,9 +267,13 @@ With an option off, the offer function is still there and offers nothing,
 so the program is written once; asking for a name that was not offered is
 an error, and `TimeReferenceMenu::names()` says what could be asked for.
 
-A reference with a line for a timer to sleep on (`timer_line()`: the gPTP
-slave and the PHC) lets the session run its realtime loop; without one the
-session polls.
+The session's realtime loop needs nothing of the reference: its timer is on
+`CLOCK_MONOTONIC_RAW`, and it runs with any of them when
+`SessionConfig::wan_timer.period_ns` is above zero. A wake asks the reference
+for the wire time and sends when that has reached the next multiple of the
+packet interval, so a packet leaves up to one timer period after its
+multiple, stamped with the time it left. With a period of zero the session
+polls.
 
 ### When the session trusts its clocks
 

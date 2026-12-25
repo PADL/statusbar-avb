@@ -20,17 +20,19 @@
 #include "statusbar/owlm/owlm_packet.hpp"
 #include "statusbar/owlm/owlm_tx_identity.hpp"
 #include "statusbar/realtime/realtime.hpp"
-#include "statusbar/realtime/realtime_clock_line.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/udptun/udptun_session.hpp"
 #include "statusbar/udptun/udptun_time_reference_test_support.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <net/if.h>
 #include <sys/socket.h>
@@ -99,7 +101,8 @@ struct FarEnd
     owlm::OwlmCodec codec{};
     uint32_t sequence{0};
     int received{0};
-    int64_t last_stamp{0};  ///< the presentation time of the last packet the session sent
+    int64_t last_stamp{0};          ///< the presentation time of the last packet the session sent
+    std::vector<int64_t> stamps{};  ///< the presentation time of every packet the session sent, in order
 
     FarEnd() { EXPECT_TRUE(net::set_nonblocking(socket.fd.get()).has_value()); }
 
@@ -112,6 +115,7 @@ struct FarEnd
             auto const packet = codec.decode(std::span<uint8_t const>{bytes.data(), static_cast<size_t>(got)});
             EXPECT_TRUE(packet.has_value() && (packet->sender_eui64 == from));
             last_stamp = packet.has_value() ? packet->tx_gptp_ns : last_stamp;
+            stamps.push_back(last_stamp);
             ++received;
         }
     }
@@ -132,6 +136,16 @@ struct FarEnd
     }
 };
 
+/// What a test sets of a Rig before its session is made.
+struct RigSettings
+{
+    int64_t wan_timer_period_ns{0};  ///< the realtime timer's period, or zero for the polling loop
+    uint64_t tx_interval_us{1'000};
+    /// What the reference says of itself. The session asks once, when it is made, whether there
+    /// is a master link and whether the wire time is made from the system clock.
+    udptun::TimeReferenceQuality answers{.link = link_quality(1'000, 0), .has_link = true};
+};
+
 /// A session over loopback with a made-up reference, and the far end it talks to.
 struct Rig
 {
@@ -142,22 +156,22 @@ struct Rig
     int passes{0};
     bool ran_out_of_passes{false};
 
-    explicit Rig(std::string const& mac_interface, int64_t const wan_timer_period_ns = 0)
+    explicit Rig(std::string const& mac_interface, RigSettings const& settings = {})
     {
         reference.ahead_of_raw = Nanoseconds{WIRE_AHEAD};
-        reference.answers = {.link = link_quality(1'000, 0), .has_link = true};
+        reference.answers = settings.answers;
         LoopbackSocket ours{};
         far.session_address = net::SocketAddress::ipv4(127, 0, 0, 1, ours.port);
         udptun::SessionConfig cfg{};
         cfg.peer_host = "127.0.0.1";
         cfg.peer_port = far.socket.port;
-        cfg.tx_interval_us = 1'000;
+        cfg.tx_interval_us = settings.tx_interval_us;
         cfg.report_interval_us = 3'600'000'000ULL;  // no report during a test
         cfg.worst_case_latency_ns = WORST_CASE_LATENCY;
         cfg.max_clock_error_ns = LINK_LIMIT;
         cfg.mac_interface = mac_interface;
         cfg.preopened_udp = std::move(ours.fd);
-        cfg.wan_timer = {.period_ns = wan_timer_period_ns, .cpu = -1, .lock_memory = false};
+        cfg.wan_timer = {.period_ns = settings.wan_timer_period_ns, .cpu = -1, .lock_memory = false};
         session = std::make_unique<Session>(std::move(cfg), owlm::OwlmCodec{}, reference, [](ieee::Eui48 const& mac) {
             return owlm::build_tx_identity(mac, {.redundant = false});
         });
@@ -192,43 +206,13 @@ struct Rig
     }
 };
 
-}  // namespace
-
-TEST(owlm_session_reference, a_reference_inside_the_limit_is_sent_and_measured_by)
+/// While the reference's link is outside the session's limit nothing is sent and nothing that
+/// arrives is measured. Both start again when the link is back inside.
+/// @param interface An interface with a MAC address
+/// @param wan_timer_period_ns The realtime timer's period, or zero for the polling loop
+void stops_while_the_reference_is_outside_the_limit(std::string const& interface, int64_t const wan_timer_period_ns)
 {
-    auto const interface = interface_with_a_mac();
-    if (!interface.has_value()) {
-        SKIP("no interface with a MAC address to name the session from");
-    }
-    Rig rig{*interface};
-    rig.reference.answers.mapping_self_corrections = 7;
-    rig.run([&rig]() { return (rig.far.received >= 5) && (rig.measured() >= 3); });
-
-    // The report carries what the reference said of itself, and the gate's verdict on it.
-    auto const report = rig.session->clock_report();
-    EXPECT_TRUE(report.has_link);
-    EXPECT_FALSE(report.tracks_utc);
-    EXPECT_TRUE(report.usable);
-    EXPECT_EQ(report.link_limit_ns, LINK_LIMIT);
-    EXPECT_EQ(report.tai_self_corrections, uint64_t{7});
-    EXPECT_TRUE(rig.session->sent_count() >= 5);
-    EXPECT_EQ(rig.session->tx_failures(), uint64_t{0});
-    EXPECT_TRUE(rig.reference.services >= rig.passes);
-    // What the session sent is stamped from the reference: its time there, and the latency after.
-    int64_t const now_on_the_wire = MonotonicRawClock::to_ns(realtime::read_monotonic_raw()) + WIRE_AHEAD + WORST_CASE_LATENCY;
-    EXPECT_TRUE(rig.far.last_stamp > WIRE_AHEAD);
-    EXPECT_TRUE(rig.far.last_stamp <= now_on_the_wire);
-}
-
-// While the reference's link is outside the session's limit nothing is sent and nothing that
-// arrives is measured. Both start again when the link is back inside.
-TEST(owlm_session_reference, a_reference_outside_the_limit_stops_the_session_until_it_is_back_inside)
-{
-    auto const interface = interface_with_a_mac();
-    if (!interface.has_value()) {
-        SKIP("no interface with a MAC address to name the session from");
-    }
-    Rig rig{*interface};
+    Rig rig{interface, {.wan_timer_period_ns = wan_timer_period_ns}};
     enum class Phase
     {
         inside,
@@ -267,16 +251,14 @@ TEST(owlm_session_reference, a_reference_outside_the_limit_stops_the_session_unt
     EXPECT_TRUE(rig.measured() >= (measured_going_outside + 2));
 }
 
-// The reference moves to a new timeline a thousand seconds ahead. The session goes on sending,
-// stamped on the new timeline, and goes on measuring what arrives stamped on it.
-TEST(owlm_session_reference, a_new_timeline_of_the_reference_is_followed)
+/// The reference moves to a new timeline @p step away. The session goes on sending, stamped on
+/// the new timeline, and goes on measuring what arrives stamped on it.
+/// @param interface An interface with a MAC address
+/// @param wan_timer_period_ns The realtime timer's period, or zero for the polling loop
+/// @param step How far the new timeline is ahead of the old one; behind it when negative
+void follows_a_new_timeline(std::string const& interface, int64_t const wan_timer_period_ns, int64_t const step)
 {
-    auto const interface = interface_with_a_mac();
-    if (!interface.has_value()) {
-        SKIP("no interface with a MAC address to name the session from");
-    }
-    constexpr int64_t STEP = 1'000 * SECOND;
-    Rig rig{*interface};
+    Rig rig{interface, {.wan_timer_period_ns = wan_timer_period_ns}};
     bool moved = false;
     uint32_t sent_at_the_move = 0;
     uint64_t measured_at_the_move = 0;
@@ -287,7 +269,7 @@ TEST(owlm_session_reference, a_new_timeline_of_the_reference_is_followed)
             stamp_before_the_move = rig.far.last_stamp;
             sent_at_the_move = rig.session->sent_count();
             measured_at_the_move = rig.measured();
-            rig.reference.ahead_of_raw = Nanoseconds{WIRE_AHEAD + STEP};
+            rig.reference.ahead_of_raw = Nanoseconds{WIRE_AHEAD + step};
             rig.reference.epoch = 1;
             rig.reference.answers.link = link_quality(1'000, 1);
             moved = true;
@@ -298,12 +280,120 @@ TEST(owlm_session_reference, a_new_timeline_of_the_reference_is_followed)
     });
 
     EXPECT_TRUE(moved);
-    EXPECT_TRUE(rig.far.last_stamp >= (stamp_before_the_move + STEP));
-    EXPECT_TRUE(rig.far.last_stamp < (stamp_before_the_move + STEP + (600 * SECOND)));
+    EXPECT_TRUE(rig.far.last_stamp >= (stamp_before_the_move + step));
+    EXPECT_TRUE(rig.far.last_stamp < (stamp_before_the_move + step + (600 * SECOND)));
     EXPECT_TRUE(rig.measured() >= (measured_at_the_move + 2));
 }
 
-// With a line for a timer, the session runs its realtime loop, and that loop does not start
+/// The live report gives the wire time the session last made, as `gptp_ns=` on each source's
+/// line: a time on the reference's timeline, no later than now.
+/// @param interface An interface with a MAC address
+/// @param wan_timer_period_ns The realtime timer's period, or zero for the polling loop
+void reports_the_wire_time(std::string const& interface, int64_t const wan_timer_period_ns)
+{
+    Rig rig{interface, {.wan_timer_period_ns = wan_timer_period_ns}};
+    rig.run([&rig]() { return (rig.far.received >= 5) && (rig.measured() >= 3); });
+
+    std::ostringstream report{};
+    rig.session->print_live_report(report);
+    std::string const text = report.str();
+    std::string const label{"gptp_ns="};
+    size_t const found = text.find(label);
+    EXPECT_TRUE(found != std::string::npos);
+    int64_t const reported = std::stoll(text.substr(found + label.size()));
+    int64_t const now_on_the_wire = MonotonicRawClock::to_ns(realtime::read_monotonic_raw()) + WIRE_AHEAD;
+    EXPECT_TRUE(reported > WIRE_AHEAD);
+    EXPECT_TRUE(reported <= now_on_the_wire);
+    EXPECT_TRUE(reported >= (rig.far.stamps.front() - WORST_CASE_LATENCY));
+}
+
+}  // namespace
+
+TEST(owlm_session_reference, a_reference_inside_the_limit_is_sent_and_measured_by)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    Rig rig{*interface};
+    rig.reference.answers.mapping_self_corrections = 7;
+    rig.run([&rig]() { return (rig.far.received >= 5) && (rig.measured() >= 3); });
+
+    // The report carries what the reference said of itself, and the gate's verdict on it.
+    auto const report = rig.session->clock_report();
+    EXPECT_TRUE(report.has_link);
+    EXPECT_FALSE(report.tracks_utc);
+    EXPECT_TRUE(report.usable);
+    EXPECT_EQ(report.link_limit_ns, LINK_LIMIT);
+    EXPECT_EQ(report.tai_self_corrections, uint64_t{7});
+    EXPECT_TRUE(rig.session->sent_count() >= 5);
+    EXPECT_EQ(rig.session->tx_failures(), uint64_t{0});
+    EXPECT_TRUE(rig.reference.services >= rig.passes);
+    // What the session sent is stamped from the reference: its time there, and the latency after.
+    int64_t const now_on_the_wire = MonotonicRawClock::to_ns(realtime::read_monotonic_raw()) + WIRE_AHEAD + WORST_CASE_LATENCY;
+    EXPECT_TRUE(rig.far.last_stamp > WIRE_AHEAD);
+    EXPECT_TRUE(rig.far.last_stamp <= now_on_the_wire);
+}
+
+TEST(owlm_session_reference, a_reference_outside_the_limit_stops_the_session_until_it_is_back_inside)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    stops_while_the_reference_is_outside_the_limit(*interface, /*wan_timer_period_ns=*/0);
+}
+
+TEST(owlm_session_reference, a_reference_outside_the_limit_stops_the_realtime_loop_until_it_is_back_inside)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    stops_while_the_reference_is_outside_the_limit(*interface, MILLISECOND);
+}
+
+TEST(owlm_session_reference, a_new_timeline_of_the_reference_is_followed)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    follows_a_new_timeline(*interface, /*wan_timer_period_ns=*/0, 1'000 * SECOND);
+}
+
+TEST(owlm_session_reference, a_new_timeline_behind_the_old_one_is_followed)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    follows_a_new_timeline(*interface, /*wan_timer_period_ns=*/0, -1'000 * SECOND);
+}
+
+// The realtime loop's sends are counted on the wire time, so a wire time that jumps ahead brings
+// one packet at once and the cadence goes on from there.
+TEST(owlm_session_reference, the_realtime_loop_follows_a_new_timeline)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    follows_a_new_timeline(*interface, MILLISECOND, 1'000 * SECOND);
+}
+
+// A wire time that jumps back leaves the next send a thousand seconds away on the old count. The
+// realtime loop counts again from the new time.
+TEST(owlm_session_reference, the_realtime_loop_follows_a_new_timeline_behind_the_old_one)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    follows_a_new_timeline(*interface, MILLISECOND, -1'000 * SECOND);
+}
+
+// With a timer period above zero the session runs its realtime loop, and that loop does not start
 // until the reference says it is ready: until then the session serves the reference from the
 // thread that called run(), and sends nothing.
 TEST(owlm_session_reference, the_realtime_loop_waits_for_the_reference_to_be_ready)
@@ -312,16 +402,7 @@ TEST(owlm_session_reference, the_realtime_loop_waits_for_the_reference_to_be_rea
     if (!interface.has_value()) {
         SKIP("no interface with a MAC address to name the session from");
     }
-    // The master's clock for the timer: RAW and WIRE_AHEAD, at RAW's own rate.
-    udptun::TimeReference::TimerLine line{};
-    MonotonicRawClock::time_point const anchor = realtime::read_monotonic_raw();
-    line.store(
-        {.raw_anchor = anchor,
-         .other_anchor = udptun::TimeReference::TimerClock::from_ns(MonotonicRawClock::to_ns(anchor) + WIRE_AHEAD),
-         .quality = link_quality(1'000, 0)});
-
-    Rig rig{*interface, /*wan_timer_period_ns=*/MILLISECOND};
-    rig.reference.line = &line;
+    Rig rig{*interface, {.wan_timer_period_ns = MILLISECOND}};
     rig.reference.is_ready = false;
     constexpr int READY_AT_PASS = 8;
     uint32_t sent_before_ready = 0;
@@ -341,6 +422,77 @@ TEST(owlm_session_reference, the_realtime_loop_waits_for_the_reference_to_be_rea
     EXPECT_EQ(received_before_ready, 0);
     EXPECT_TRUE(rig.session->sent_count() >= 3);
     EXPECT_TRUE(rig.session->latest_wake_stats().has_value());
+}
+
+// The realtime loop's timer is on CLOCK_MONOTONIC_RAW and a packet leaves at the first wake at
+// or after a multiple of the interval in wire time. Here the wire time's multiples fall half an
+// interval from CLOCK_MONOTONIC_RAW's, the interval is twenty wakes long, and every stamp is a
+// send time with the worst-case latency after it. So each packet is in a later interval than the
+// one before it, and the packet that left soonest after its multiple left within a quarter of an
+// interval of it, which is five wakes: a send counted on CLOCK_MONOTONIC_RAW would never be
+// nearer than half an interval.
+TEST(owlm_session_reference, the_realtime_loop_sends_on_the_wire_times_multiples_of_the_interval)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    constexpr int64_t INTERVAL = 20 * MILLISECOND;
+    Rig rig{*interface, {.wan_timer_period_ns = MILLISECOND, .tx_interval_us = 20'000}};
+    rig.reference.ahead_of_raw = Nanoseconds{WIRE_AHEAD + (INTERVAL / 2)};
+
+    rig.run([&rig]() { return rig.far.stamps.size() >= 6; });
+
+    int64_t soonest_after_its_multiple = INTERVAL;
+    int64_t interval_before = 0;
+    for (int64_t const stamp : rig.far.stamps) {
+        int64_t const sent = stamp - WORST_CASE_LATENCY;
+        EXPECT_TRUE((sent / INTERVAL) > interval_before);
+        interval_before = sent / INTERVAL;
+        soonest_after_its_multiple = std::min(soonest_after_its_multiple, sent % INTERVAL);
+    }
+    EXPECT_TRUE(rig.far.stamps.size() >= 6);
+    EXPECT_TRUE(soonest_after_its_multiple < (INTERVAL / 4));
+}
+
+// A reference with no master link, whose wire time is made from the system clock, runs the
+// realtime loop like any other.
+TEST(owlm_session_reference, the_realtime_loop_runs_on_a_reference_with_no_master_link)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    Rig rig{
+        *interface,
+        {.wan_timer_period_ns = MILLISECOND, .answers = {.utc = link_quality(1'000, 0), .has_link = false, .tracks_utc = true}}};
+
+    rig.run([&rig]() { return (rig.far.received >= 5) && (rig.measured() >= 3); });
+
+    auto const report = rig.session->clock_report();
+    EXPECT_FALSE(report.has_link);
+    EXPECT_TRUE(report.tracks_utc);
+    EXPECT_TRUE(rig.session->sent_count() >= 5);
+    EXPECT_TRUE(rig.measured() >= 3);
+    EXPECT_TRUE(rig.session->latest_wake_stats().has_value());
+}
+
+TEST(owlm_session_reference, the_report_gives_the_wire_time_last_made)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    reports_the_wire_time(*interface, /*wan_timer_period_ns=*/0);
+}
+
+TEST(owlm_session_reference, the_realtime_loops_report_gives_the_wire_time_last_made)
+{
+    auto const interface = interface_with_a_mac();
+    if (!interface.has_value()) {
+        SKIP("no interface with a MAC address to name the session from");
+    }
+    reports_the_wire_time(*interface, MILLISECOND);
 }
 
 TEST(owlm_session_reference, the_run_ends_by_stopping_the_reference_and_it_still_answers)

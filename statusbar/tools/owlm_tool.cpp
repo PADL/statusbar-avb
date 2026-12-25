@@ -222,8 +222,8 @@ void run_until_stopped(OwlmSession& session, Config const& cli)
 }
 
 /// Dump the realtime-timer histograms if requested. Snapshot is
-/// populated only on the realtime-timer code path (gPTP / ptp4l +
-/// wan_timer.period_ns > 0); polling path leaves it empty.
+/// populated only on the realtime-timer code path (wan_timer.period_ns
+/// > 0, with any time source); polling path leaves it empty.
 void write_wake_histograms(OwlmSession& session, Config const& cli)
 {
     if (auto const& ws = session.latest_wake_stats(); ws.has_value()) {
@@ -236,8 +236,8 @@ void write_wake_histograms(OwlmSession& session, Config const& cli)
     } else if (!cli.wan_timer_wake_stats_csv_path.empty() || !cli.wan_timer_duration_stats_csv_path.empty()) {
         std::println(
             stderr,
-            "warning: no wake-stats snapshot available — the realtime timer didn't run (gPTP not "
-            "ready or --wan_timer.period_ns=0). Skipping histogram CSV output.");
+            "warning: no wake-stats snapshot available — the realtime timer didn't run (the time source "
+            "was not ready or --wan_timer.period_ns=0). Skipping histogram CSV output.");
     }
 }
 

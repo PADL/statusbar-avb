@@ -49,7 +49,6 @@ class SystemClockReference final : public TimeReference
     [[nodiscard]] auto quality() const noexcept -> TimeReferenceQuality override;
     [[nodiscard]] auto wait_on() const noexcept -> std::span<int const> override { return {}; }
     void stop() noexcept override {}
-    [[nodiscard]] auto timer_line() const noexcept -> TimerLine const* override { return nullptr; }
 
   private:
     std::unique_ptr<SystemClock> clock_;

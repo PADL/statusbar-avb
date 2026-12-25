@@ -177,15 +177,13 @@ struct Config
     double bridge_stable_rate_ppm{3.0};        ///< Max rate spread across window (ppm)
     int64_t bridge_stable_offset_ns{100'000};  ///< Max offset spread across window (ns)
 
-    /// Realtime timer for the WAN transport loop (Linux + gPTP only).
-    /// Default period 1 ms (was --rt-tick-us=1000). Set period_ns=0 to
-    /// fall back to the portable polling loop. cpu/priority/busy_wait
-    /// are configurable via --wan_timer.* and TOML [wan_timer].
-    /// start_offset_cycles defaults to 5000 (5 s at 1 ms period) so the
-    /// gPTP servo + mraw↔gPTP bridge have time to settle before the
-    /// first scheduled wake — otherwise the first deadline can land in
-    /// the past, causing a multi-second wake-error and a spurious
-    /// tripwire fire on tick 0.
+    /// Realtime timer for the WAN transport loop, on CLOCK_MONOTONIC_RAW
+    /// with any time source. Default period 1 ms (was --rt-tick-us=1000).
+    /// Set period_ns=0 to fall back to the portable polling loop.
+    /// cpu/priority/busy_wait are configurable via --wan_timer.* and TOML
+    /// [wan_timer]. start_offset_cycles defaults to 5000 (5 s at 1 ms
+    /// period): the first wake, and so the first packet, is that long
+    /// after the time source is ready.
     ::statusbar::realtime::TimerConfig wan_timer{.period_ns = 1'000'000, .start_offset_cycles = 5'000};
 
     /// Tripwire / wake-latency / callback-duration diagnostics for the

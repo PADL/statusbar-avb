@@ -111,7 +111,12 @@ sanity check), pass `--time-source=realtime`. Behaviour:
   its account; with `--max-utc-error-us` set, the system clock's own error
   figure is the limit and the session stops while it is outside;
 - the EUI-64 is built from the MAC of `--owlm-interface` (or
-  `--gptp-interface` if the former is empty).
+  `--gptp-interface` if the former is empty);
+- with `--wan_timer.period_ns` above zero, which the default of 1 ms is,
+  the run uses the realtime timer thread on `--wan_timer.cpu`, as the
+  other time sources do. Keep that CPU apart from any other realtime
+  thread's. `--wan_timer.period_ns=0` gives the poll loop, which starts
+  no such thread.
 
 RTT measurement is fully accurate in this mode (same clock on both
 the tx and rx stamps). For one-way measurement between two hosts the
@@ -332,13 +337,15 @@ clock it had not allowed for); the clock line then also shows
 harmless. A count that keeps climbing means the system clock or the link is
 moving in steps.
 
-A packet's receive time is the wake of the realtime timer that read it,
-so a one-way latency carries the wait for that wake: anything from nothing to
-one `--wan_timer.period_ns`. A wake is also the chance to send, taken when a
-packet is due. With `--packet-profile=audio-8ch-96k` the period is a quarter
-of the packet interval, 114.5 us, unless one is given. On a LAN between two
-nodes that reads 113 to 116 us one way at the median, where a 458 us period
-reads 450 us.
+The realtime timer is on `CLOCK_MONOTONIC_RAW`, at each end by that end's
+own count. A packet's receive time is the wake that read it, so a one-way
+latency carries the wait for that wake: anything from nothing to one
+`--wan_timer.period_ns`, and the least latency of a run is the one nearest
+the path's own. A wake is also the chance to send: a packet leaves at the
+first wake at or after a multiple of `--tx-interval-us` in wire time, up to
+one period after it, and its stamp is the time it left. With
+`--packet-profile=audio-8ch-96k` the period is a quarter of the packet
+interval, 114.5 us, unless one is given.
 
 Hardware timestamping on the UDP NIC is *not* used — its PHC drifts
 independently of the gPTP NIC's PHC, and bridging across two PHCs
@@ -583,8 +590,8 @@ statusbar-owlm-analyze gaps B.colbin --worst-case-latency-ms=25 --min-dropped=2 
   `--wan_timer.error_histogram.*` / `--wan_timer.duration_histogram.*`
   (defaults: −10 µs … +200 µs / 5 µs bins for wake error, 0 … +200 µs
   / 5 µs bins for callback duration). Only populated on the
-  realtime-timer code path (gPTP slave or ptp4l with
-  `--wan_timer.period_ns > 0`); polling fallback prints a warning and
+  realtime-timer code path (`--wan_timer.period_ns > 0`, with any time
+  source); polling fallback prints a warning and
   skips the CSV.
 - `--wan_timer.lock_memory=false` keeps the realtime timer's thread from
   calling `mlockall` when it starts (the default locks the whole
