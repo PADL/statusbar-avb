@@ -48,7 +48,7 @@ namespace {
 }  // namespace
 
 auto perform_rendezvous(RendezvousConfig const& cfg) -> std::expected<RendezvousResult, std::error_code>
-{
+{  // NOLINT(statusbar-block-statements) one rendezvous in order: the client, its socket, the wait, the result
     if (!cfg.server_address.valid()) {
         return std::unexpected(make_error_code(StunError::NoServerAddress));
     }
@@ -108,10 +108,10 @@ auto perform_rendezvous(RendezvousConfig const& cfg) -> std::expected<Rendezvous
     StunClientPollable* client_raw = client.get();
     reactor.add(std::move(client));
 
+    // Two readings of one clock that only runs forward: their difference is
+    // never below zero and always fits.
     auto const start = std::chrono::steady_clock::now();
-    auto const deadline = start + std::chrono::milliseconds(cfg.timeout_ms);
-
-    while (!paired && !failed && std::chrono::steady_clock::now() < deadline) {
+    while (!paired && !failed && !rendezvous_timed_out(std::chrono::steady_clock::now() - start, cfg.timeout_ms)) {
         reactor.poll_once(50);
     }
 

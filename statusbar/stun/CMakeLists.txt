@@ -26,6 +26,7 @@ statusbar_add_module(
   stun_client_sm_test.cpp
   stun_message_test.cpp
   stun_register_test.cpp
+  stun_rendezvous_test.cpp
   stun_server_sm_test.cpp
   FUNCTIONAL_TESTS
   stun_loopback_functional_test.cpp

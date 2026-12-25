@@ -17,6 +17,7 @@
 #include "statusbar/stun/stun_constants.hpp"
 #include "statusbar/stun/stun_types.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -72,6 +73,20 @@ struct RendezvousResult
     /// The peer's EUI-64 as it registered with the server.
     statusbar::ieee::Eui64 peer_eui64{};
 };
+
+/// Whether a wait that has lasted @p elapsed has used up @p timeout_ms.
+///
+/// The time that has passed is counted in whole milliseconds and compared
+/// with the timeout as it was given. The timeout is never scaled to a finer
+/// unit and never added to a clock's reading, so no timeout, however long,
+/// can overflow. A timeout of zero or less has always been used up.
+/// @param elapsed The time since the wait began: the difference of two readings of one steady clock
+/// @param timeout_ms RendezvousConfig::timeout_ms
+[[nodiscard]] constexpr auto rendezvous_timed_out(
+    std::chrono::steady_clock::duration const elapsed, int64_t const timeout_ms) noexcept -> bool
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() >= timeout_ms;
+}
 
 /// Run a rendezvous session to completion. Blocks (driving an internal
 /// poll loop) until either the server pairs us with our peer or the
