@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -360,15 +361,16 @@ class StreamPort
     /// frames over, the kick clock is read once (with a frame held) and each kicked after its time counts in
     /// kick_check(); a refused kick's frames wait for the next, a busy-polled zero-copy queue's are
     /// forgotten (its NAPI thread sends them), and so are any kick's while the port has no carrier
-    /// (set_carrier()). Media thread, under the guard. Errors: the kick's.
+    /// (set_carrier()) and a kick refused with ENETDOWN's (the adapter down, as igc is through a reset).
+    /// Media thread, under the guard. Errors: the kick's.
     [[nodiscard]] auto tx_flush() -> Status
     {
         if (!stamper_.late_at_kick()) {
             return port_.tx_flush();
         }
-        uint64_t const kicks = kicks_made();
+        auto const before = kick_counts();
         auto flushed = port_.tx_flush();
-        check_kick(kicks_made() != kicks);
+        check_kick(before, kick_counts());
         return flushed;
     }
 
@@ -407,23 +409,39 @@ class StreamPort
     }
 
   private:
-    /// Kicks that handed the frames over: the xdp socket's accepted kicks, a test port's flushes.
-    [[nodiscard]] auto kicks_made() const noexcept -> uint64_t
+    /// The kicks so far: those that handed the frames over, those refused and the last refusal's errno.
+    struct KickCounts
+    {
+        uint64_t accepted{0};
+        uint64_t refused{0};
+        int refusal_errno{0};
+    };
+    /// The xdp socket's kicks, a test port's flushes.
+    [[nodiscard]] auto kick_counts() const noexcept -> KickCounts
     {
         if (auto const* const xdp_socket = xdp(); xdp_socket != nullptr) {
-            return xdp_socket->stats().tx_kicks();
+            auto const& stats = xdp_socket->stats();
+            return {
+                .accepted = stats.tx_kicks(),
+                .refused = stats.tx_flush_transient + stats.tx_flush_failed,
+                .refusal_errno = stats.tx_flush_errno};
         }
         auto const* const test = port_.as<net::TestPortContext>();
-        return test != nullptr ? test->tx_flushes() : 0;
+        if (test == nullptr) {
+            return {};
+        }
+        return {.accepted = test->tx_flushes(), .refused = test->tx_flush_refusals(), .refusal_errno = test->tx_flush_errno()};
     }
-    /// The frames tx_flush()'s kick handed over (@p kicked) checked at it, or forgotten without a carrier.
-    void check_kick(bool const kicked) noexcept
+    /// The frames tx_flush()'s kick (counts @p before, then @p after) handed over checked at it; forgotten without a
+    /// carrier, or when the kick was refused with ENETDOWN: they wait for the adapter, not the kick, and its reset drops them.
+    void check_kick(KickCounts const& before, KickCounts const& after) noexcept
     {
-        if (!carrier()) {
+        bool const adapter_down = after.refused != before.refused && after.refusal_errno == ENETDOWN;
+        if (!carrier() || adapter_down) {
             stamper_.forget();
             return;
         }
-        stamper_.kicked(kick_for(kicked), kick_clock_ ? kick_clock_ : phc_);
+        stamper_.kicked(kick_for(after.accepted != before.accepted), kick_clock_ ? kick_clock_ : phc_);
     }
     /// What tx_flush()'s kick did, @p kicked when it handed the frames over: on a busy-polled zero-copy
     /// queue no kick sends them, its NAPI thread does.
