@@ -123,7 +123,9 @@ is a reading cached for the tick, else the PHC clock, which must then read the
 clock itself. While the interface has no carrier (`set_carrier()`, which the
 kit's `on_link_down()` and `on_link_up()` call) every kick's frames are
 forgotten too: they wait for the link, and a driver may reset its queue under
-them, so none counts late.
+them, so none counts late. A kick refused with ENETDOWN forgets its frames too:
+the adapter is down (igc resets on a carrier loss with frames pending), possibly
+before the kit hears of the carrier loss.
 
 ## SlotGuard
 
