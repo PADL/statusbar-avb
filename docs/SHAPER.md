@@ -116,6 +116,12 @@ cbs from its streams (Annex L, L-11, no class A interfering), or a placeholder
 at 10% (`class_b_targets`, `CLASS_B_PLACEHOLDER_PERCENT`); on igb/igc class B
 uses queue 0 (`make_queue_layout(..., SrClasses::b)`), as igc accepts queue 1's
 cbs only after queue 0's. `both` keeps `cbs_targets()`' shared placeholders.
+`ShaperConfig::steer_class_priorities` (true by default) is what maps each class's
+PCP to its queue. A port whose streams go out on an AF_XDP socket bound to class A's
+queue needs no priority there: with it false every PCP is on the legacy TC, the class
+queues keep their TCs, cbs and etf, and only the frames bound to them reach them. Other
+software's frames sent at priority 3 (an AF_PACKET tool with SO_PRIORITY 3) then go to
+the legacy queues instead of queueing untimed behind the socket's launch times.
 The table is for a port that shapes both classes:
 
 | Event | Requests | Resets (igb) |

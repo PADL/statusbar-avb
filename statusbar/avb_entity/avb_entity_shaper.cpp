@@ -194,7 +194,8 @@ auto mqprio_for(
     uint8_t const class_a_pcp,
     uint8_t const class_b_pcp,
     uint8_t const ptp_priority,
-    SrClasses const classes) noexcept -> StatusValue<net::tc::MqprioQdisc>
+    SrClasses const classes,
+    bool const steer_classes) noexcept -> StatusValue<net::tc::MqprioQdisc>
 {  // NOLINT(statusbar-block-statements): one line per mqprio field
     auto const status =
         layout.ptp_queue ? validate_priorities(class_a_pcp, class_b_pcp, ptp_priority) : validate_pcps(class_a_pcp, class_b_pcp);
@@ -205,8 +206,8 @@ auto mqprio_for(
     q.major = major;
     q.num_tc = 3;
     q.prio_tc_map.fill(LEGACY_TC);
-    q.prio_tc_map[class_b_pcp] = runs_class_b(classes) ? CLASS_B_TC : LEGACY_TC;
-    q.prio_tc_map[class_a_pcp] = runs_class_a(classes) ? CLASS_A_TC : LEGACY_TC;
+    q.prio_tc_map[class_b_pcp] = steer_classes && runs_class_b(classes) ? CLASS_B_TC : LEGACY_TC;
+    q.prio_tc_map[class_a_pcp] = steer_classes && runs_class_a(classes) ? CLASS_A_TC : LEGACY_TC;
     q.count[LEGACY_TC] = layout.legacy_count;
     q.offset[LEGACY_TC] = layout.legacy_offset;
     q.count[CLASS_B_TC] = 1;
@@ -406,7 +407,11 @@ auto ShaperQdiscs::parent_of(uint16_t const queue) const noexcept -> uint32_t
 }
 
 auto ShaperQdiscs::install(
-    int const ifindex, std::string_view const name, net::tc::MqprioQdisc const& mqprio, QueueLayout const& layout) -> Status
+    int const ifindex,
+    std::string_view const name,
+    net::tc::MqprioQdisc const& mqprio,
+    QueueLayout const& layout,
+    SrClasses const classes) -> Status
 {  // NOLINT(statusbar-block-statements): the members a new root resets, one line each
     if (installed_) {
         return success();
@@ -418,8 +423,7 @@ auto ShaperQdiscs::install(
     ifindex_ = ifindex;
     major_ = mqprio.major;
     layout_ = layout;
-    class_a_mapped_ = std::ranges::contains(mqprio.prio_tc_map, CLASS_A_TC);
-    class_b_mapped_ = std::ranges::contains(mqprio.prio_tc_map, CLASS_B_TC);
+    classes_ = classes;
     installed_ = true;
     reused_ = *reused;
     cbs_refused_a_ = cbs_refused_b_ = false;
@@ -743,8 +747,8 @@ void ShaperQdiscs::remove_cbs()
     // whatever was recorded, grafting the default qdisc (deleting an mqprio child leaves
     // noop_qdisc). See docs/SHAPER.md.
     for (uint16_t const queue : {layout_.class_b_queue, layout_.class_a_queue}) {
-        if (queue == layout_.class_b_queue ? !class_b_mapped_ : !class_a_mapped_) {
-            continue;  // nothing maps to it, so no cbs went there
+        if (queue == layout_.class_b_queue ? !runs_class_b(classes_) : !runs_class_a(classes_)) {
+            continue;  // no class runs on it, so no cbs went there
         }
         if (auto status = tc_.replace_kind(ifindex_, parent_of(queue), "pfifo_fast"); !status) {
             log_.warning("shaper: removing the cbs on queue {} failed: errno {}", queue, status.error().value());
@@ -885,8 +889,14 @@ auto PortShaper::install(ShaperPort const& port) -> Status
 auto PortShaper::install_layout(ShaperPort const& port, QueueLayout const& layout) -> Status
 {
     // A class the port does not run (Milan: class B) has its PCP on the legacy TC, so its queue carries nothing.
-    auto const mqprio =
-        mqprio_for(layout, config_.qdisc_major, class_a_pcp_, DEFAULT_CLASS_B_PCP, config_.ptp_priority, config_.classes);
+    auto const mqprio = mqprio_for(
+        layout,
+        config_.qdisc_major,
+        class_a_pcp_,
+        DEFAULT_CLASS_B_PCP,
+        config_.ptp_priority,
+        config_.classes,
+        config_.steer_class_priorities);
     if (!mqprio) {
         return failure(mqprio.error());
     }
@@ -896,7 +906,7 @@ auto PortShaper::install_layout(ShaperPort const& port, QueueLayout const& layou
             return status;
         }
     }
-    return qdiscs_.install(port.ifindex, config_.interface_name, *mqprio, layout);
+    return qdiscs_.install(port.ifindex, config_.interface_name, *mqprio, layout, config_.classes);
 }
 
 void PortShaper::settle(std::string driver, QueueLayout const& layout)
