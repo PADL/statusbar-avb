@@ -15,6 +15,7 @@
 #include "statusbar/test/test.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -358,6 +359,34 @@ TEST(stream_port, at_the_kick_frames_kicked_elsewhere_are_forgotten_and_a_reset_
     port.reset_counters();
     EXPECT_TRUE(port.end_cycle().has_value());
     EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{0});
+}
+
+// A kick refused with ENETDOWN (the adapter down through a reset, before its carrier loss is told) forgets its frames
+// unread: they wait for the adapter, not the kick. One refused otherwise (EAGAIN) keeps them for the next kick, which
+// counts a frame kicked after its time late.
+TEST(stream_port, frames_at_a_kick_refused_while_the_adapter_is_down_are_not_late)
+{
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 5}}, true, /*late_at_kick=*/true).has_value());
+    int64_t phc = KICK_T;
+    port.set_phc_clock([&phc] { return phc; });
+    port.test_port()->refuse_flushes_with_errno(ENETDOWN);
+    EXPECT_TRUE(commit_timed(port, KICK_T + 50'000));
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_FALSE(port.kick_check().holding());
+    port.test_port()->refuse_flushes_with_errno(0);
+    phc = KICK_T + 45'000'000;  // the first kick the adapter accepts after its reset
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{0});
+    port.test_port()->refuse_flushes_with_errno(EAGAIN);
+    EXPECT_TRUE(commit_timed(port, KICK_T + 45'050'000));
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_TRUE(port.kick_check().holding());
+    port.test_port()->refuse_flushes_with_errno(0);
+    phc = KICK_T + 45'060'000;
+    EXPECT_TRUE(port.tx_flush().has_value());
+    EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});
+    EXPECT_EQ(port.test_port()->tx_flush_refusals(), size_t{2});
 }
 
 // Without a carrier no frame counts late at the kick, however long the link was away (a driver may reset its queue
