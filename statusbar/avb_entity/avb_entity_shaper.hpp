@@ -295,6 +295,10 @@ class ShaperQdiscs
     [[nodiscard]] auto uninstall() -> Status;
     /// Forget the installation and leave the qdiscs as they are.
     void release() noexcept;
+    /// After uninstall(): the root the last install() replaced on @p name, another's (net::tc::is_foreign_root()),
+    /// laid again (net::tc::lay_foreign_root()) and forgotten, logged either way; nothing where it replaced none,
+    /// the kernel's own or a root of ours an earlier run left. Errors: lay_foreign_root()'s.
+    [[nodiscard]] auto lay_replaced_root(std::string_view name) -> Status;
 
     [[nodiscard]] auto installed() const noexcept -> bool { return installed_; }
     /// Whether install() kept a root that was already in place.
@@ -358,8 +362,9 @@ class ShaperQdiscs
     [[nodiscard]] auto parent_of(uint16_t queue) const noexcept -> uint32_t;
     /// Lay @p mqprio as the root on @p ifindex, keeping one already laid so: whether it was kept.
     [[nodiscard]] auto put_root(int ifindex, std::string_view name, net::tc::MqprioQdisc const& mqprio) -> StatusValue<bool>;
-    /// Delete @p current, the root, if it is another handle's mqprio or taprio (net::tc::remove_other_tc_root),
-    /// which replaced in place would clear our TC map as it goes. Errors: the netlink errno.
+    /// Record @p current, the root, for lay_replaced_root() when it is another's, then delete it if it is another
+    /// handle's mqprio or taprio (net::tc::remove_other_tc_root), which replaced in place would clear our TC
+    /// map as it goes. Errors: the netlink errno.
     [[nodiscard]] auto clear_foreign_root(
         int ifindex, std::string_view name, StatusValue<net::tc::QdiscInfo> const& current, uint16_t major) -> Status;
     /// Replace the root with @p mqprio; on EINVAL delete our own handle's @p current root, its classes
@@ -379,6 +384,7 @@ class ShaperQdiscs
     int ifindex_{0};
     uint16_t major_{0};
     QueueLayout layout_{};
+    std::optional<net::tc::QdiscInfo> replaced_root_{};  ///< lay_replaced_root()'s
     uint32_t link_mbps_{0};
     bool installed_{false};
     bool reused_{false};
@@ -415,8 +421,9 @@ struct ShaperConfig
     uint16_t qdisc_major{0x9000};
     /// The link speed assumed while the kernel has never reported one.
     uint32_t fallback_link_mbps{1000};
-    /// shutdown() removes the mqprio and its cbs (an adapter reset on igb/igc). false (the default)
-    /// parks each class's cbs at its placeholder for the next install() to keep.
+    /// shutdown() removes the mqprio and its cbs (an adapter reset on igb/igc) and lays again the root
+    /// install() replaced (ShaperQdiscs::lay_replaced_root()). false (the default) parks each class's cbs at
+    /// its placeholder for the next install() to keep.
     bool restore_qdisc{false};
     /// etf on class A's queue, under its cbs or alone (launch_time_mode()): on only with the streams on an
     /// AF_XDP socket there carrying launch times, as etf drops AF_PACKET frames; off removes a leftover one.
@@ -479,10 +486,11 @@ class PortShaper final : public net::Pollable
     /// Program the cbs for the TSpecs given and the current link speed now. A no-op success before
     /// install(). Errors: the first netlink failure (each is logged).
     [[nodiscard]] auto reprogram() -> Status;
-    /// Remove the cbs and delete the mqprio root. A no-op success when not installed.
+    /// Remove the cbs and delete the mqprio root; the root install() replaced is laid again only by a
+    /// restoring shutdown(). A no-op success when not installed.
     [[nodiscard]] auto uninstall() -> Status;
-    /// uninstall() if config.restore_qdisc, else program the placeholders and leave the qdiscs in
-    /// place (failures are logged). Idempotent.
+    /// uninstall() and the root install() replaced laid again if config.restore_qdisc, else program the
+    /// placeholders and leave the qdiscs in place (failures are logged). Idempotent.
     void shutdown();
 
     // net::Pollable: tick-only.

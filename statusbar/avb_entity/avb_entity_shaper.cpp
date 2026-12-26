@@ -453,7 +453,9 @@ auto ShaperQdiscs::put_root(int const ifindex, std::string_view const name, net:
 auto ShaperQdiscs::clear_foreign_root(
     int const ifindex, std::string_view const name, StatusValue<net::tc::QdiscInfo> const& current, uint16_t const major) -> Status
 {
-    if (current && current->kind_name() == "mqprio" && net::tc::handle_major(current->handle) != major) {
+    bool const foreign = current && net::tc::is_foreign_root(*current, major);
+    replaced_root_ = foreign ? std::optional{*current} : std::nullopt;
+    if (foreign && current->kind_name() == "mqprio") {
         clear_root_classes(ifindex, *current);
     }
     auto const removed = current ? net::tc::remove_other_tc_root(tc_, ifindex, *current, major) : StatusValue<bool>{false};
@@ -649,6 +651,26 @@ auto ShaperQdiscs::program_one(
     return success();
 }
 
+auto ShaperQdiscs::lay_replaced_root(std::string_view const name) -> Status
+{
+    auto const replaced = std::exchange(replaced_root_, std::nullopt);
+    if (!replaced) {
+        return success();
+    }
+    auto laid = net::tc::lay_foreign_root(tc_, ifindex_, *replaced);
+    if (!laid) {
+        log_.warning(
+            "shaper: the {} root ours replaced not laid again on {}: errno {}",
+            logging::embed<16>(replaced->kind_name()),
+            logging::embed<16>(name),
+            laid.error().value());
+        return laid;
+    }
+    log_.status(
+        "shaper: laid the {} root ours replaced again on {}", logging::embed<16>(replaced->kind_name()), logging::embed<16>(name));
+    return laid;
+}
+
 auto ShaperQdiscs::uninstall() -> Status
 {
     if (!installed_) {
@@ -779,7 +801,8 @@ void PortShaper::shutdown()
     }
     dirty_ = false;
     if (config_.restore_qdisc) {
-        (void)uninstall();  // logged
+        (void)uninstall();                                        // logged
+        (void)qdiscs_.lay_replaced_root(config_.interface_name);  // logged
         return;
     }
     park();
