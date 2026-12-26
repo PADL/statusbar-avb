@@ -1473,6 +1473,48 @@ TEST(port_shaper, shutdown_parks_or_restores)
     EXPECT_TRUE(restored_tc.drain() == Requests({"replace 9000:1 pfifo_fast", "del root 9000:"}));
 }
 
+// A restoring shutdown lays again the root install() replaced: another kind by name, another's mqprio with the
+// layout read. A parking one leaves ours, and a root of ours an earlier run left has nothing behind it to lay.
+TEST(port_shaper, a_restoring_shutdown_lays_the_replaced_root_again)
+{
+    logging::LogChannel<64> channel{logging::lit("test")};
+    ShaperConfig const restoring{.interface_name = "port-shaper0", .restore_qdisc = true};
+    RecordingTc fq_tc{};
+    fq_tc.root = qdisc_info(net::tc::make_handle(0x8001, 0), net::tc::ROOT, "fq_codel");
+    PortShaper fq{restoring, channel.logger(), fq_tc};
+    EXPECT_TRUE(fq.install(igb_port()).has_value());
+    (void)fq_tc.drain();
+    fq.shutdown();
+    EXPECT_TRUE(fq_tc.drain() == Requests({"replace 9000:1 pfifo_fast", "del root 9000:", "replace ffff:ffff fq_codel"}));
+
+    net::tc::MqprioQdisc theirs = igb_mqprio();
+    theirs.major = 0x8002;
+    RecordingTc mqprio_tc{};
+    mqprio_tc.root = mqprio_root(net::tc::make_handle(0x8002, 0), theirs);
+    PortShaper replacing{restoring, channel.logger(), mqprio_tc};
+    EXPECT_TRUE(replacing.install(igb_port()).has_value());
+    (void)mqprio_tc.drain();
+    replacing.shutdown();
+    EXPECT_TRUE(mqprio_tc.drain().back() == "replace root mqprio 8002:");
+
+    RecordingTc parked_tc{};
+    parked_tc.root = qdisc_info(net::tc::make_handle(0x8001, 0), net::tc::ROOT, "fq_codel");
+    PortShaper parked{ShaperConfig{.interface_name = "port-shaper0"}, channel.logger(), parked_tc};
+    EXPECT_TRUE(parked.install(igb_port()).has_value());
+    (void)parked_tc.drain();
+    parked.shutdown();
+    EXPECT_TRUE(
+        std::ranges::none_of(parked_tc.drain(), [](std::string const& r) { return r.find("fq_codel") != std::string::npos; }));
+
+    RecordingTc left_tc{};
+    left_tc.root = qdisc_info(net::tc::make_handle(0x9000, 0), net::tc::ROOT, "mqprio");
+    PortShaper again{restoring, channel.logger(), left_tc};
+    EXPECT_TRUE(again.install(igb_port()).has_value());
+    (void)left_tc.drain();
+    again.shutdown();
+    EXPECT_TRUE(left_tc.drain() == Requests({"replace 9000:1 pfifo_fast", "del root 9000:"}));
+}
+
 #endif
 
 TEST(shaper_errors, messages)
