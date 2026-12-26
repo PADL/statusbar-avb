@@ -124,7 +124,7 @@ The table is for a port that shapes both classes:
 | a stream admitted, withdrawn, link speed change | cbs A and/or B changed in place | 0 |
 | shutdown, `restore_qdisc = false` (default) | both cbs set to their placeholders; root left | 0 |
 | restart onto that root | the root kept; both cbs changed in place | 0 |
-| shutdown, `restore_qdisc = true` | pfifo_fast on B, on A; root deleted | 1 (the last cbs) |
+| shutdown, `restore_qdisc = true` | pfifo_fast on B, on A; root deleted; the root install() replaced laid again | 1 (the last cbs) |
 | start after that, or after a reboot | as a first start | 1 |
 | our handle with another layout (a changed queue override) | root deleted and replaced, cbs added | 1 or 2 (the driver's reset work may coalesce the off and on switches) |
 
@@ -253,7 +253,9 @@ changes costs one reprogramming and a renegotiated link is corrected within a
 second. `EntityShaper::tick()` also recomputes the admitted streams' TSpecs and
 gives them to the `PortShaper` when they changed: with the gate off a stopped,
 still admitted output may change format. `shutdown()` unregisters the hook and, when `restore_qdisc` is set,
-uninstalls; otherwise (the default) it parks the cbs at their placeholders
+uninstalls and lays again the root `install()` replaced: another's mqprio with the layout read, another kind by
+name with its default options (`net::tc::lay_foreign_root()`); a taprio, whose schedule is not read, is left at
+the kernel's default and logged, and a root of ours an earlier run parked has nothing behind it; otherwise (the default) it parks the cbs at their placeholders
 and leaves the qdiscs for the next start. The destructor unregisters too. The
 kit must outlive the shaper. The requests themselves are `ShaperQdiscs`, over
 `net::tc::TcControl`; its tests record them, and a `PortShaper` built over a
