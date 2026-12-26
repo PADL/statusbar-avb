@@ -142,14 +142,16 @@ inline constexpr uint8_t PTP_TC = 3;
 #if defined(__linux__)
 /// The mqprio root for @p layout, handle @p major:0, hw 0: the PCP of each class in @p classes on its TC (a
 /// class not run: its PCP on TC0, its queue idle), @p ptp_priority on PTP_TC with a PTP queue (num_tc 4,
-/// else 3), the rest on TC0. Errors: ShaperError::bad_priority.
+/// else 3), the rest on TC0. Without @p steer_classes every PCP is on TC0 and the class queues carry only
+/// frames bound to them (ShaperConfig::steer_class_priorities). Errors: ShaperError::bad_priority.
 [[nodiscard]] auto mqprio_for(
     QueueLayout const& layout,
     uint16_t major,
     uint8_t class_a_pcp = DEFAULT_CLASS_A_PCP,
     uint8_t class_b_pcp = DEFAULT_CLASS_B_PCP,
     uint8_t ptp_priority = DEFAULT_PTP_PRIORITY,
-    SrClasses classes = SrClasses::both) noexcept -> StatusValue<net::tc::MqprioQdisc>;
+    SrClasses classes = SrClasses::both,
+    bool steer_classes = true) noexcept -> StatusValue<net::tc::MqprioQdisc>;
 #endif
 
 //
@@ -273,11 +275,15 @@ class ShaperQdiscs
   public:
     ShaperQdiscs(net::tc::TcControl& tc, logging::Logger log) noexcept;
 
-    /// Lay the mqprio root down on @p ifindex for @p layout. An identical root is kept with its cbs;
-    /// anything else is replaced, and EINVAL (our handle on another layout) deletes and retries
-    /// once. Errors: the netlink errno.
-    [[nodiscard]] auto install(int ifindex, std::string_view name, net::tc::MqprioQdisc const& mqprio, QueueLayout const& layout)
-        -> Status;
+    /// Lay the mqprio root down on @p ifindex for @p layout, its queues carrying the SR classes in @p classes.
+    /// An identical root is kept with its cbs; anything else is replaced, and EINVAL (our handle on another
+    /// layout) deletes and retries once. Errors: the netlink errno.
+    [[nodiscard]] auto install(
+        int ifindex,
+        std::string_view name,
+        net::tc::MqprioQdisc const& mqprio,
+        QueueLayout const& layout,
+        SrClasses classes = SrClasses::both) -> Status;
     /// Put @p targets on the SR-class queues, class A's first, each only when changed; always a cbs
     /// replace; an empty class's queue is left as it is. A refusal (EOPNOTSUPP, EINVAL) is logged once and
     /// ends that class's requests, not an error. Errors: the first other netlink failure (each is logged).
@@ -388,10 +394,9 @@ class ShaperQdiscs
     uint32_t link_mbps_{0};
     bool installed_{false};
     bool reused_{false};
-    bool cbs_refused_a_{false};  ///< class A's cbs refused (EOPNOTSUPP): no class is programmed
-    bool cbs_refused_b_{false};  ///< class B's alone refused: class A's is still programmed
-    bool class_a_mapped_{true};  ///< some priority maps to class A's TC (else its queue carries nothing)
-    bool class_b_mapped_{true};  ///< some priority maps to class B's TC (else its queue carries nothing)
+    bool cbs_refused_a_{false};           ///< class A's cbs refused (EOPNOTSUPP): no class is programmed
+    bool cbs_refused_b_{false};           ///< class B's alone refused: class A's is still programmed
+    SrClasses classes_{SrClasses::both};  ///< the classes run (a class not run: its queue carries nothing, no cbs)
     CbsParameters class_a_{};
     CbsParameters class_b_{};
     uint16_t cbs_major_a_{0};  ///< class A's cbs handle major (cbs_major()); 0 until chosen
@@ -433,6 +438,10 @@ struct ShaperConfig
     int32_t etf_delta_ns{DEFAULT_ETF_DELTA_NS};
     /// The skb priority mapped to the PTP queue (the layout's ptp_queue): ptp4l's socket_priority.
     uint8_t ptp_priority{DEFAULT_PTP_PRIORITY};
+    /// Each class's PCP mapped to its queue (the default), so an AF_PACKET stream socket's SO_PRIORITY lands
+    /// there. false: every PCP on the legacy TC, the class queues carrying only frames bound to them (an
+    /// AF_XDP socket's) and shaped alike, so no other software's frames queue behind their cbs or etf.
+    bool steer_class_priorities{true};
 };
 
 /// The most frame sizes in each SR class a PortShaper sizes its shaper for: streams of one MaxFrameSize are
