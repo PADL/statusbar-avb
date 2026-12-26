@@ -159,6 +159,17 @@ TEST(shaper_mqprio, igb_four_queues)
     EXPECT_FALSE(q.offload);
 }
 
+// Without steering every priority is on TC0, class A's PCP included; the class queues keep their TCs.
+TEST(shaper_mqprio, without_steering_no_priority_reaches_a_class_queue)
+{
+    auto const made = mqprio_for(*make_queue_layout("igb", 4), 0x9000, 3, 2, 7, SrClasses::both, false);
+    EXPECT_TRUE(made.has_value());
+    std::array<uint8_t, 16> const map{0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0};
+    EXPECT_TRUE(made->prio_tc_map == map);
+    std::array<uint16_t, 16> const offset{3, 1, 0, 2};
+    EXPECT_TRUE(made->offset == offset);
+}
+
 // The request on the wire, byte for byte: what core's net_tc_qdisc_test checks for the same command,
 // `tc qdisc replace dev <if3> root handle 9000: mqprio num_tc 4 map 0 0 1 2 0 0 0 3 0 0 0 0 0 0 0 0
 // queues 1@3 1@1 1@0 1@2 hw 0`. Every PortShaper lays it, with cbs, etf or both under it.
@@ -1471,6 +1482,25 @@ TEST(port_shaper, shutdown_parks_or_restores)
     restored.shutdown();
     // Class A only: nothing maps to class B's queue, so no cbs is there to remove.
     EXPECT_TRUE(restored_tc.drain() == Requests({"replace 9000:1 pfifo_fast", "del root 9000:"}));
+}
+
+// A port that steers no priority onto class A's queue still shapes it: its cbs goes on at install and comes off
+// at a restoring shutdown, the mqprio laid with class A's PCP on the legacy TC.
+TEST(port_shaper, a_class_queue_no_priority_reaches_is_still_shaped)
+{
+    logging::LogChannel<64> channel{logging::lit("test")};
+    RecordingTc tc{};
+    PortShaper shaper{
+        ShaperConfig{.interface_name = "port-shaper0", .restore_qdisc = true, .steer_class_priorities = false},
+        channel.logger(),
+        tc};
+    auto const streams = aaf_and_crf();
+    EXPECT_TRUE(shaper.program(streams).has_value());
+    EXPECT_TRUE(shaper.install(igb_port()).has_value());
+    auto const installed = tc.drain();
+    EXPECT_TRUE(std::ranges::contains(installed, std::string{"replace 9000:1 cbs 9001: idleslope 19136"}));
+    shaper.shutdown();
+    EXPECT_TRUE(tc.drain() == Requests({"replace 9000:1 pfifo_fast", "del root 9000:"}));
 }
 
 // A restoring shutdown lays again the root install() replaced: another kind by name, another's mqprio with the
