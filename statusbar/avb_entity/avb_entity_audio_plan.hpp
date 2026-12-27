@@ -12,7 +12,9 @@
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_egress.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_format.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_ingest.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <cstddef>
@@ -53,13 +55,32 @@ struct AudioIoPlan
 /// stream format's narrower field) and its blob parses.
 [[nodiscard]] auto checked_audio_storage(AvbEntityAudioIOConfig const& config) -> StatusValue<atdecc::aem::DescriptorStorage>;
 
+/// Whether the tunnel @p config asks for can carry an entity of @p channels channels at
+/// @p sample_rate_hz: the packets its ingest makes fit the ingest's buffer when the ingest is asked for
+/// (udptun_enable, udptun_ingest_config()), and the packets its egress looks for fit a slot when the
+/// egress is (udptun_egress, udptun_egress_config()). A tunnel that is not asked for fits any entity.
+[[nodiscard]] inline auto udptun_packets_fit(
+    AvbEntityAudioIOConfig const& config, size_t const channels, uint32_t const sample_rate_hz) noexcept -> bool
+{
+    auto const ingest = udptun_ingest_config(channels, udptun_ingest_frames(config.udptun_frames_per_packet), sample_rate_hz);
+    auto const egress = udptun_egress_config(
+        {.channels = channels,
+         .frames = udptun_egress_frames(config.udptun_frames_per_packet),
+         .sample_rate_hz = sample_rate_hz,
+         .wcl_ns = config.udptun_wcl_ns});
+    bool const ingest_fits = (!config.udptun_enable) || ingest.has_value();
+    bool const egress_fits = (!config.udptun_egress) || egress.has_value();
+    return ingest_fits && egress_fits;
+}
+
 /// The plan of @p config's entity from @p storage: each stream of the model, at the model's index, in
 /// this kind's own format for the stream's kind (AM824, AAF or CRF; a stream of another kind is left
 /// out) at the model's sample rate, the CLOCK_DOMAIN's authored clock source, the one its CRF input
 /// stands behind, the channel count and the sample rate. invalid_argument when the model's audio
 /// streams differ in rate or declare one this kind does not run (is_class_a_audio_rate); a model with
-/// no audio stream runs at ClassA96k::SAMPLE_RATE. The descriptor handler's run-time tables take
-/// their room from @p resource.
+/// no audio stream runs at ClassA96k::SAMPLE_RATE. message_size when @p config asks for a tunnel whose
+/// packets, udptun_frames_per_packet frames of the model's channels, do not fit (udptun_packets_fit).
+/// The descriptor handler's run-time tables take their room from @p resource.
 [[nodiscard]] auto plan_audio_io(
     AvbEntityAudioIOConfig const& config,
     atdecc::aem::DescriptorStorage const& storage,

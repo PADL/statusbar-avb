@@ -12,15 +12,45 @@
 
 #include "statusbar/avb_entity/avb_entity_udptun_watch.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
+#include "statusbar/udptun/udptun_audio_ingest.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <type_traits>
 
 namespace statusbar::avb_entity {
+
+/// The frames in a tunnel packet the ingest makes when its configuration names none (0).
+inline constexpr uint16_t UDPTUN_INGEST_DEFAULT_FRAMES = 48;
+
+/// The frames in each tunnel packet the ingest makes: @p configured, or the default for 0.
+[[nodiscard]] constexpr auto udptun_ingest_frames(uint16_t const configured) noexcept -> uint16_t
+{
+    return (configured > 0) ? configured : UDPTUN_INGEST_DEFAULT_FRAMES;
+}
+
+/// The ingest's configuration for tunnel packets of @p frames frames of @p channels channels of
+/// int32 at @p sample_rate_hz. Nothing when the count of channels is more than 16 bits hold, or when
+/// such a packet does not fit the ingest's buffer (udptun::AudioIngest::fits()). The ingest and its
+/// codec are made only from what this gives, so the channel count they hold is the entity's own.
+[[nodiscard]] constexpr auto udptun_ingest_config(
+    size_t const channels, uint16_t const frames, uint32_t const sample_rate_hz) noexcept
+    -> std::optional<udptun::AudioIngest<>::Config>
+{
+    if (channels > std::numeric_limits<uint16_t>::max()) {
+        return std::nullopt;
+    }
+    udptun::AudioIngest<>::Config const ic{
+        .channels = static_cast<uint16_t>(channels),
+        .sample_rate_hz = sample_rate_hz,
+        .bytes_per_sample = 4,
+        .tunnel_frames_per_packet = frames};
+    return udptun::AudioIngest<>::fits(ic) ? std::optional{ic} : std::nullopt;
+}
 
 /// Transcode AM824 MBLA data blocks to AAF-style int32 PCM into `out`.
 ///

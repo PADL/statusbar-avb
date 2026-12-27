@@ -25,7 +25,15 @@ void UdptunIngestPath::build_state()
     stream_id_.from_uint64(config_.entity_id.to_uint64() & ~UDPTUN_REDUN_BIT);
     redundant_id_.from_uint64(stream_id_.to_uint64() | UDPTUN_REDUN_BIT);
 
-    uint16_t const frames = config_.udptun_frames_per_packet > 0 ? config_.udptun_frames_per_packet : 48;
+    uint16_t const frames = udptun_ingest_frames(config_.udptun_frames_per_packet);
+    auto const ic = udptun_ingest_config(channels_, frames, ClassA96k::SAMPLE_RATE);
+    if (!ic.has_value()) {
+        // A packet the ingest's buffer cannot hold: nothing is built and the ingest stays off.
+        if (ctl_log_) {
+            ctl_log_->error("udptun: ingest off: a packet of {} frames of {} channels does not fit its buffer", frames, channels_);
+        }
+        return;
+    }
     auto const interval_us = static_cast<uint32_t>((static_cast<uint64_t>(frames) * 1'000'000ULL) / ClassA96k::SAMPLE_RATE);
 
     udptun::AafV1OverAnnexJCodec::Config cc{};
@@ -36,18 +44,13 @@ void UdptunIngestPath::build_state()
     cc.redundant_stream_id.from_uint64(config_.udptun_redundant ? redundant_id_.to_uint64() : stream_id_.to_uint64());
     cc.format = ClassA96k::AAF_FORMAT;
     cc.sample_rate = ClassA96k::AAF_SAMPLE_RATE;
-    cc.channels = static_cast<uint16_t>(channels_);
+    cc.channels = ic->channels;
     cc.bit_depth = ClassA96k::AAF_BIT_DEPTH;
     cc.samples_per_packet = frames;
     cc.interval_us = interval_us;
     codec_.emplace(cc);
 
-    udptun::AudioIngest<>::Config ic{};
-    ic.channels = static_cast<uint16_t>(channels_);
-    ic.sample_rate_hz = ClassA96k::SAMPLE_RATE;
-    ic.bytes_per_sample = 4;
-    ic.tunnel_frames_per_packet = frames;
-    ingest_.emplace(ic);
+    ingest_.emplace(*ic);
 
     size_t const datagram = udptun::AafV1OverAnnexJCodec::header_size() + codec_->payload_bytes();
     txbuf_.assign(datagram, 0);

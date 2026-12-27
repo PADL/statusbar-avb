@@ -22,10 +22,12 @@
 /// at a discontinuity to drop the partial packet and re-anchor.
 ///
 /// `MaxPacketBytes` bounds the embedded buffer: frames_per_packet * channels *
-/// bytes_per_sample must not exceed it (checked at construction).
+/// bytes_per_sample must not exceed it. `fits()` says whether a configuration
+/// keeps to that, and whoever makes a reframer from values it was given asks
+/// it first and does not start on a configuration that does not fit. A
+/// reframer made from one all the same takes no frames in and makes no packet.
 
 #include "statusbar/realtime/realtime_clock.hpp"
-#include "statusbar/status/statusbar_assert.hpp"
 
 #include <array>
 #include <cstddef>
@@ -63,16 +65,25 @@ class AudioReframer
         }
     };
 
+    /// Whether a reframer can be made from @p cfg: a packet of it,
+    /// frames_per_packet x channels x bytes_per_sample octets, has at least
+    /// one octet and fits MaxPacketBytes. The product of three 16-bit counts
+    /// is formed in 64 bits, where it cannot wrap.
+    [[nodiscard]] static constexpr auto fits(Config const& cfg) noexcept -> bool
+    {
+        uint64_t const packet_bytes = uint64_t{cfg.frames_per_packet} * cfg.channels * cfg.bytes_per_sample;
+        return (packet_bytes > 0) && (packet_bytes <= MaxPacketBytes);
+    }
+
     explicit AudioReframer(Config cfg) noexcept
         : cfg_{cfg}
         , frame_bytes_{static_cast<size_t>(cfg.channels) * cfg.bytes_per_sample}
-        , packet_bytes_{static_cast<size_t>(cfg.frames_per_packet) * frame_bytes_}
-    {
-        STATUSBAR_ASSERT((cfg_.channels > 0) && (cfg_.frames_per_packet > 0) && (cfg_.bytes_per_sample > 0));
-        STATUSBAR_ASSERT((packet_bytes_ <= MaxPacketBytes) && "AudioReframer: packet exceeds MaxPacketBytes");
-    }
+        , packet_bytes_{fits(cfg) ? (static_cast<size_t>(cfg.frames_per_packet) * frame_bytes_) : 0}
+    {}
 
     [[nodiscard]] auto frame_bytes() const noexcept -> size_t { return frame_bytes_; }
+    /// The octets in a packet; 0 for a reframer whose configuration does not
+    /// fit (fits()), which makes none.
     [[nodiscard]] auto packet_bytes() const noexcept -> size_t { return packet_bytes_; }
     [[nodiscard]] auto buffered_frames() const noexcept -> uint16_t { return fill_frames_; }
 
@@ -81,7 +92,9 @@ class AudioReframer
 
     /// Push `n_frames` interleaved PCM frames whose first frame is presented at
     /// @p first_frame. Invokes `emit(Packet const&)` once per completed
-    /// packet. Returns the number of packets emitted.
+    /// packet. Returns the number of packets emitted. A push whose octets are
+    /// fewer than its frames need, and any push to a reframer whose
+    /// configuration does not fit (fits()), takes nothing in and returns 0.
     template <typename Emit>
     auto push(
         realtime::TaiClock::time_point const first_frame,
@@ -89,9 +102,10 @@ class AudioReframer
         uint16_t const n_frames,
         Emit emit) -> size_t
     {
-        size_t const have_bytes = interleaved.size();
         size_t const need_bytes = static_cast<size_t>(n_frames) * frame_bytes_;
-        STATUSBAR_ASSERT(have_bytes >= need_bytes);
+        if ((packet_bytes_ == 0) || (interleaved.size() < need_bytes)) {
+            return 0;
+        }
         size_t emitted = 0;
         for (uint16_t i = 0; i < n_frames; ++i) {
             if (fill_frames_ == 0) {

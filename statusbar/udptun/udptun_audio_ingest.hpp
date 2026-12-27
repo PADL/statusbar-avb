@@ -27,7 +27,6 @@
 /// restart / media-clock reset to re-anchor and drop any partial packet.
 
 #include "statusbar/realtime/realtime_clock.hpp"
-#include "statusbar/status/statusbar_assert.hpp"
 #include "statusbar/udptun/udptun_audio_reframe.hpp"
 
 #include <cstddef>
@@ -51,12 +50,21 @@ class AudioIngest
 
     using Packet = typename AudioReframer<MaxPacketBytes>::Packet;
 
+    /// Whether an ingest can be made from @p cfg: its sample rate is above
+    /// zero, and a tunnel packet of it fits the reframer's buffer
+    /// (AudioReframer::fits()). Whoever makes an ingest from values it was
+    /// given asks this first and does not start on a configuration that does
+    /// not fit; an ingest made from one all the same takes nothing in.
+    [[nodiscard]] static constexpr auto fits(Config const& cfg) noexcept -> bool
+    {
+        return (cfg.sample_rate_hz > 0) && AudioReframer<MaxPacketBytes>::fits(make_reframer_config(cfg));
+    }
+
     explicit AudioIngest(Config cfg) noexcept
         : cfg_{cfg}
         , reframer_{make_reframer_config(cfg)}
-    {
-        STATUSBAR_ASSERT(cfg_.sample_rate_hz > 0);
-    }
+        , usable_{fits(cfg)}
+    {}
 
     /// Anchor the TAI timeline at @p anchor, the TAI time of the stream's
     /// start, and drop any partial packet. Until called, `submit` is a no-op.
@@ -130,11 +138,12 @@ class AudioIngest
     /// local stream. The batch's first frame is stamped with the current running
     /// TAI; the running TAI then advances by the exact duration of the batch.
     /// Invokes `sink(Packet const&)` for each completed inter-site packet.
-    /// Returns the number of packets emitted (0 before `start()`).
+    /// Returns the number of packets emitted (0 before `start()`, and 0 from
+    /// an ingest whose configuration does not fit, which takes nothing in).
     template <typename Sink>
     auto submit(std::span<uint8_t const> const interleaved, uint16_t const n_frames, Sink sink) -> size_t
     {
-        if (!started_) {
+        if ((!started_) || (!usable_)) {
             return 0;
         }
         size_t const emitted = reframer_.push(realtime::TaiClock::from_ns(running_tai_ns_), interleaved, n_frames, sink);
@@ -150,7 +159,7 @@ class AudioIngest
     static constexpr int64_t SLEW_DIVISOR = 64;
     static constexpr int64_t MAX_STEP_NS = 50'000;  // 50 us safety clamp per call
 
-    static auto make_reframer_config(Config const& c) noexcept -> typename AudioReframer<MaxPacketBytes>::Config
+    static constexpr auto make_reframer_config(Config const& c) noexcept -> typename AudioReframer<MaxPacketBytes>::Config
     {
         typename AudioReframer<MaxPacketBytes>::Config rc{};
         rc.channels = c.channels;
@@ -158,7 +167,8 @@ class AudioIngest
         rc.bytes_per_sample = c.bytes_per_sample;
         // Intra-batch per-frame stamp (only matters if a packet boundary falls
         // mid-batch); the exact running TAI corrects at every batch boundary.
-        rc.ns_per_frame = static_cast<int64_t>(1'000'000'000LL / c.sample_rate_hz);
+        // A rate of zero has no frame time: fits() is false for it.
+        rc.ns_per_frame = (c.sample_rate_hz > 0) ? static_cast<int64_t>(1'000'000'000LL / c.sample_rate_hz) : 0;
         return rc;
     }
 
@@ -173,6 +183,8 @@ class AudioIngest
 
     Config cfg_;
     AudioReframer<MaxPacketBytes> reframer_;
+    /// fits(cfg_): the divisions by the sample rate are made only when it holds.
+    bool usable_;
     int64_t running_tai_ns_{0};
     int64_t acc_num_{0};
     bool started_{false};

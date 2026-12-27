@@ -317,4 +317,35 @@ TEST(audio_ingest_away, a_target_out_of_reach_has_no_answer)
     EXPECT_FALSE(ing.away_from(realtime::TaiClock::from_ns(std::numeric_limits<int64_t>::min())).has_value());
 }
 
+// An ingest is made for a sample rate above zero and a packet that fits the reframer's buffer.
+TEST(audio_ingest_fits, a_rate_of_zero_or_a_packet_too_large_is_refused)
+{
+    using Ingest = udptun::AudioIngest<4096>;
+    EXPECT_TRUE(Ingest::fits(config_96k_8ch()));
+    EXPECT_TRUE(Ingest::fits({.channels = 8, .sample_rate_hz = 96'000, .bytes_per_sample = 4, .tunnel_frames_per_packet = 128}));
+    EXPECT_FALSE(Ingest::fits({.channels = 8, .sample_rate_hz = 96'000, .bytes_per_sample = 4, .tunnel_frames_per_packet = 129}));
+    EXPECT_FALSE(Ingest::fits({.channels = 24, .sample_rate_hz = 96'000, .bytes_per_sample = 4, .tunnel_frames_per_packet = 44}));
+    EXPECT_FALSE(Ingest::fits({.channels = 8, .sample_rate_hz = 0, .bytes_per_sample = 4, .tunnel_frames_per_packet = 96}));
+    EXPECT_FALSE(Ingest::fits({.channels = 0, .sample_rate_hz = 96'000, .bytes_per_sample = 4, .tunnel_frames_per_packet = 96}));
+    EXPECT_FALSE(Ingest::fits({.channels = 8, .sample_rate_hz = 96'000, .bytes_per_sample = 4, .tunnel_frames_per_packet = 0}));
+}
+
+// An ingest made from a configuration that does not fit takes nothing in, started or not.
+TEST(audio_ingest_fits, an_ingest_that_does_not_fit_takes_nothing_in)
+{
+    for (auto const& bad :
+         {udptun::AudioIngest<4096>::Config{
+              .channels = 8, .sample_rate_hz = 96'000, .bytes_per_sample = 4, .tunnel_frames_per_packet = 1023},
+          udptun::AudioIngest<4096>::Config{
+              .channels = 8, .sample_rate_hz = 0, .bytes_per_sample = 4, .tunnel_frames_per_packet = 96}}) {
+        udptun::AudioIngest<4096> ing{bad};
+        ing.start(int64_t{1'000'000'000});
+        auto const frames = zero_frames(2046, 32);
+        size_t emits = 0;
+        EXPECT_EQ(ing.submit(frames, 2046, [&](auto const&) { ++emits; }), size_t{0});
+        EXPECT_EQ(emits, size_t{0});
+        EXPECT_EQ(ing.running_tai_ns(), int64_t{1'000'000'000});
+    }
+}
+
 TEST_MAIN(statusbar_udptun, udptun_audio_ingest_test)

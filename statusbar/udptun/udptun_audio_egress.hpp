@@ -28,6 +28,9 @@
 /// `submit` (draining packets handed over from the RX thread via an SPSC queue)
 /// and `playout`. Pure: no I/O, no clocks, no heap. `MaxPacketBytes` bounds the
 /// per-slot PCM buffer (frames_per_packet · channels · bytes_per_sample must fit).
+/// `fits()` says whether a configuration keeps to that, and whoever makes an
+/// egress from values it was given asks it first. An egress made from one that
+/// does not fit keeps no packet and plays silence.
 
 #include "statusbar/container/container_presentation_slot_map.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
@@ -55,10 +58,22 @@ class AudioEgress
         int64_t wcl_ns{20'000'000};  // playout delay; MUST be <= ring depth (SlotCapacity*frames_per_packet/Fs)
     };
 
+    /// Whether an egress can be made from @p cfg: a packet of it,
+    /// frames_per_packet x channels x bytes_per_sample octets, has at least
+    /// one octet and fits MaxPacketBytes. A count of zero frames in a packet,
+    /// which the frame arithmetic divides by, is none that fits. The product
+    /// of three 16-bit counts is formed in 64 bits, where it cannot wrap.
+    [[nodiscard]] static constexpr auto fits(Config const& cfg) noexcept -> bool
+    {
+        uint64_t const packet_bytes = uint64_t{cfg.frames_per_packet} * cfg.channels * cfg.bytes_per_sample;
+        return (packet_bytes > 0) && (packet_bytes <= MaxPacketBytes);
+    }
+
     explicit AudioEgress(Config cfg) noexcept
         : cfg_{cfg}
         , frame_bytes_{static_cast<size_t>(cfg.channels) * cfg.bytes_per_sample}
-        , slots_{static_cast<int64_t>(cfg.frames_per_packet)}
+        , slots_{fits(cfg) ? static_cast<int64_t>(cfg.frames_per_packet) : int64_t{1}}
+        , usable_{fits(cfg)}
     {}
 
     [[nodiscard]] auto frame_bytes() const noexcept -> size_t { return frame_bytes_; }
@@ -68,15 +83,17 @@ class AudioEgress
     /// first accepted packet anchors the TAI→frame epoch. Returns false if the
     /// packet does not fit MaxPacketBytes or maps before the epoch. @p src comes
     /// off the wire and may be any value: one too far from the epoch for a
-    /// frame index maps before it or lands in a slot no playout reads.
+    /// frame index maps before it or lands in a slot no playout reads. An
+    /// egress whose configuration does not fit (fits()) keeps none and is
+    /// never anchored.
     auto submit(realtime::TaiClock::time_point const src, std::span<uint8_t const> const pcm, uint16_t const n_frames) -> bool
     {
-        if (!anchored_) {
+        if (usable_ && (!anchored_)) {
             epoch_tai_ns_ = realtime::TaiClock::to_ns(src);
             anchored_ = true;
         }
         size_t const need = static_cast<size_t>(n_frames) * frame_bytes_;
-        if ((need == 0) || (need > MaxPacketBytes) || (pcm.size() < need)) {
+        if (!can_keep(need, pcm.size())) {
             return false;
         }
         int64_t const frame_start = packet_start_of(frame_for(src));
@@ -153,6 +170,15 @@ class AudioEgress
         uint16_t byte_len{0};
         std::array<uint8_t, MaxPacketBytes> bytes{};
     };
+
+    /// Whether a packet of @p need octets, of which @p have came, is one to
+    /// keep: the egress is one that keeps packets, and the packet has an
+    /// octet, fits a slot and came whole.
+    [[nodiscard]] auto can_keep(size_t const need, size_t const have) const noexcept -> bool
+    {
+        bool const fits_a_slot = (need > 0) && (need <= MaxPacketBytes);
+        return usable_ && fits_a_slot && (have >= need);
+    }
 
     /// The frame index of @p tai_ns, a count of TAI nanoseconds held wide so
     /// that neither it nor its distance from the epoch can overflow.
@@ -266,6 +292,8 @@ class AudioEgress
     Config cfg_;
     size_t frame_bytes_;
     container::PresentationSlotMap<Packet, SlotCapacity> slots_;
+    /// fits(cfg_): packets are kept, and frames_per_packet divided by, only when it holds.
+    bool usable_;
     int64_t epoch_tai_ns_{0};
     bool anchored_{false};
     // Contiguous playout cursor (see playout()): the absolute frame index of the

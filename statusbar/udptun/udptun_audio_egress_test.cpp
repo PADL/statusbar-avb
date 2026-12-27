@@ -44,6 +44,34 @@ auto make_packet(uint8_t start_byte, uint16_t n_frames, size_t frame_bytes) -> s
 }  // namespace
 
 // Before any submit, playout is all silence and reports 0 real frames.
+// An egress is made for a packet that has at least an octet and fits a slot.
+TEST(audio_egress_fits, a_packet_fits_a_slot_or_the_configuration_is_refused)
+{
+    EXPECT_TRUE(Egress::fits(small_config(0)));
+    EXPECT_TRUE(Egress::fits({.channels = 2, .sample_rate_hz = 1000, .bytes_per_sample = 2, .frames_per_packet = 16}));   // 64
+    EXPECT_FALSE(Egress::fits({.channels = 2, .sample_rate_hz = 1000, .bytes_per_sample = 2, .frames_per_packet = 17}));  // 68
+    EXPECT_FALSE(Egress::fits({.channels = 2, .sample_rate_hz = 1000, .bytes_per_sample = 2, .frames_per_packet = 0}));
+    EXPECT_FALSE(Egress::fits({.channels = 0, .sample_rate_hz = 1000, .bytes_per_sample = 2, .frames_per_packet = 4}));
+    EXPECT_FALSE(Egress::fits({.channels = 65535, .sample_rate_hz = 1000, .bytes_per_sample = 65535, .frames_per_packet = 65535}));
+
+    // The tunnel's own slots: 8 channels of int32 take 48 frames and not 49.
+    using Tunnel = udptun::AudioEgress<>;
+    EXPECT_TRUE(Tunnel::fits({.channels = 8, .bytes_per_sample = 4, .frames_per_packet = 48}));
+    EXPECT_FALSE(Tunnel::fits({.channels = 8, .bytes_per_sample = 4, .frames_per_packet = 49}));
+}
+
+// An egress made with no frames in a packet keeps nothing and plays silence: it divides by no zero.
+TEST(audio_egress_fits, an_egress_that_does_not_fit_keeps_nothing_and_plays_silence)
+{
+    Egress eg{{.channels = 2, .sample_rate_hz = 1000, .bytes_per_sample = 2, .frames_per_packet = 0}};
+    std::vector<uint8_t> const pcm(16, 0x55);
+    EXPECT_FALSE(eg.submit(int64_t{1'000'000'000}, pcm, 4));
+    EXPECT_FALSE(eg.anchored());
+    std::vector<uint8_t> out(16, 0xAA);
+    EXPECT_EQ(eg.playout(int64_t{1'000'000'000}, out, 4), size_t{0});
+    EXPECT_TRUE(out == std::vector<uint8_t>(16, 0));
+}
+
 TEST(audio_egress_empty, silence_before_anchor)
 {
     Egress eg{small_config(0)};

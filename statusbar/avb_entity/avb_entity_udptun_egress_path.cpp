@@ -33,20 +33,23 @@ namespace {
 }  // namespace
 
 void UdptunEgressPath::build_state()
-{
-    uint16_t const frames = config_.udptun_frames_per_packet > 0 ? config_.udptun_frames_per_packet : 44;
-    udptun::AudioEgress<>::Config ec{};
-    ec.channels = static_cast<uint16_t>(channels_);
-    ec.sample_rate_hz = ClassA96k::SAMPLE_RATE;
-    ec.bytes_per_sample = 4;
-    ec.frames_per_packet = frames;
-    ec.wcl_ns = config_.udptun_wcl_ns;
-    egress_.emplace(ec);
+{  // NOLINT(statusbar-block-statements) every part of the egress's state, set in order; pre-dates the gate
+    uint16_t const frames = udptun_egress_frames(config_.udptun_frames_per_packet);
+    auto const ec = udptun_egress_config(
+        {.channels = channels_, .frames = frames, .sample_rate_hz = ClassA96k::SAMPLE_RATE, .wcl_ns = config_.udptun_wcl_ns});
+    if (!ec.has_value()) {
+        // A packet no slot of the egress can hold: nothing is built and the egress stays off.
+        if (ctl_log_) {
+            ctl_log_->error("udptun: egress off: a packet of {} frames of {} channels does not fit a slot", frames, channels_);
+        }
+        return;
+    }
+    egress_.emplace(*ec);
 
     udptun::AafV1OverAnnexJCodec::Config dc{};
     dc.format = ClassA96k::AAF_FORMAT;
     dc.sample_rate = ClassA96k::AAF_SAMPLE_RATE;
-    dc.channels = static_cast<uint16_t>(channels_);
+    dc.channels = ec->channels;
     dc.bit_depth = ClassA96k::AAF_BIT_DEPTH;
     dc.samples_per_packet = frames;
     egress_codec_.emplace(dc);

@@ -15,12 +15,52 @@
 
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/udptun/udptun_audio_egress.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <span>
 
 namespace statusbar::avb_entity {
+
+/// The frames in a tunnel packet the egress looks for when its configuration names none (0).
+inline constexpr uint16_t UDPTUN_EGRESS_DEFAULT_FRAMES = 44;
+
+/// The frames in each tunnel packet the egress looks for: @p configured, or the default for 0.
+[[nodiscard]] constexpr auto udptun_egress_frames(uint16_t const configured) noexcept -> uint16_t
+{
+    return (configured > 0) ? configured : UDPTUN_EGRESS_DEFAULT_FRAMES;
+}
+
+/// What an egress is made from: the packets it keeps, the rate they play at and the playout delay.
+struct UdptunEgressNeeds
+{
+    size_t channels;
+    uint16_t frames;
+    uint32_t sample_rate_hz;
+    int64_t wcl_ns;
+};
+
+/// The egress's configuration for tunnel packets of @p needs.frames frames of @p needs.channels
+/// channels of int32. Nothing when the count of channels is more than 16 bits hold, or when such a
+/// packet does not fit a slot of the egress (udptun::AudioEgress::fits()). The egress and its codec
+/// are made only from what this gives, so the channel count they hold is the entity's own.
+[[nodiscard]] constexpr auto udptun_egress_config(UdptunEgressNeeds const& needs) noexcept
+    -> std::optional<udptun::AudioEgress<>::Config>
+{
+    if (needs.channels > std::numeric_limits<uint16_t>::max()) {
+        return std::nullopt;
+    }
+    udptun::AudioEgress<>::Config const ec{
+        .channels = static_cast<uint16_t>(needs.channels),
+        .sample_rate_hz = needs.sample_rate_hz,
+        .bytes_per_sample = 4,
+        .frames_per_packet = needs.frames,
+        .wcl_ns = needs.wcl_ns};
+    return udptun::AudioEgress<>::fits(ec) ? std::optional{ec} : std::nullopt;
+}
 
 /// De-interleave `samples` frames of interleaved 32-bit big-endian (network
 /// byte order) PCM from `pcm_be` into normalized float in `out`, channel-major

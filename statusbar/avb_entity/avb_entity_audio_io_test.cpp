@@ -181,6 +181,62 @@ TEST(audio_io_aaf, format_constants)
 // Entity construction from the dual-format blob
 //
 
+// The model has 8 channels of int32: an ingest packet holds 4096 octets, 128 frames, and an egress
+// slot 1536 octets, 48 frames.
+TEST(audio_io_create, a_tunnel_whose_packets_do_not_fit_is_refused)
+{
+    auto const blob = load_file(entity_audio_bin_path());
+    struct Case
+    {
+        bool ingest;
+        bool egress;
+        uint16_t frames;
+        bool made;
+    };
+    for (auto const& c :
+         {Case{true, false, 44, true},
+          Case{true, false, 128, true},
+          Case{true, false, 129, false},
+          Case{true, false, 1023, false},
+          Case{false, true, 48, true},
+          Case{false, true, 49, false},
+          Case{true, true, 48, true},
+          Case{true, true, 128, false},
+          Case{false, false, 1023, true}}) {
+        auto config = make_config_with_blob(blob);
+        config.udptun_enable = c.ingest;
+        config.udptun_egress = c.egress;
+        config.udptun_frames_per_packet = c.frames;
+        auto const result = AvbEntityAudioIO::create(std::move(config));
+        EXPECT_EQ(result.has_value(), c.made);
+        EXPECT_TRUE(c.made || (result.error() == std::make_error_code(std::errc::message_size)));
+    }
+}
+
+TEST(audio_io_create, tunnel_packets_fit_when_each_part_asked_for_can_hold_them)
+{
+    AvbEntityAudioIOConfig config{};
+    // No tunnel asked for: any entity fits.
+    EXPECT_TRUE(udptun_packets_fit(config, 8, 96'000));
+    EXPECT_TRUE(udptun_packets_fit(config, 70'000, 96'000));
+    // The default of 44 frames: an ingest takes 23 channels and not 24, an egress 8 and not 9.
+    config.udptun_enable = true;
+    EXPECT_TRUE(udptun_packets_fit(config, 23, 96'000));
+    EXPECT_FALSE(udptun_packets_fit(config, 24, 96'000));
+    EXPECT_FALSE(udptun_packets_fit(config, 65'537, 96'000));  // not taken as 1 channel
+    EXPECT_FALSE(udptun_packets_fit(config, 0, 96'000));
+    EXPECT_FALSE(udptun_packets_fit(config, 8, 0));
+    config.udptun_egress = true;
+    EXPECT_TRUE(udptun_packets_fit(config, 8, 96'000));
+    EXPECT_FALSE(udptun_packets_fit(config, 9, 96'000));
+    config.udptun_enable = false;
+    EXPECT_FALSE(udptun_packets_fit(config, 65'544, 96'000));  // not taken as 8 channels
+    // No count of frames named: the ingest makes packets of 48, the egress looks for 44.
+    config.udptun_frames_per_packet = 0;
+    EXPECT_TRUE(udptun_packets_fit(config, 8, 96'000));
+    EXPECT_FALSE(udptun_packets_fit(config, 9, 96'000));
+}
+
 TEST(audio_io_create, dual_blob_succeeds)
 {
     auto blob = load_file(entity_audio_bin_path());

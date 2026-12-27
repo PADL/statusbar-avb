@@ -157,4 +157,53 @@ TEST(audio_reframe_typed, a_time_makes_the_packets_a_count_makes)
     EXPECT_EQ(counted.buffered_frames(), typed.buffered_frames());
 }
 
+// A packet is frames_per_packet x channels x bytes_per_sample octets. A reframer is made for one that
+// has at least an octet and fits its buffer, and for no other.
+TEST(audio_reframe_fits, a_packet_fits_the_buffer_or_the_configuration_is_refused)
+{
+    using Reframer = udptun::AudioReframer<256>;
+    EXPECT_TRUE(Reframer::fits(small_config()));
+    EXPECT_TRUE(Reframer::fits({.channels = 8, .frames_per_packet = 8, .bytes_per_sample = 4}));   // 256 octets
+    EXPECT_FALSE(Reframer::fits({.channels = 8, .frames_per_packet = 9, .bytes_per_sample = 4}));  // 288
+    EXPECT_FALSE(Reframer::fits({.channels = 65535, .frames_per_packet = 65535, .bytes_per_sample = 65535}));
+    EXPECT_FALSE(Reframer::fits({.channels = 0, .frames_per_packet = 4, .bytes_per_sample = 2}));
+    EXPECT_FALSE(Reframer::fits({.channels = 2, .frames_per_packet = 0, .bytes_per_sample = 2}));
+    EXPECT_FALSE(Reframer::fits({.channels = 2, .frames_per_packet = 4, .bytes_per_sample = 0}));
+
+    // The tunnel's own buffer: 8 channels of int32 take 128 frames, and 24 channels do not take 44.
+    using Tunnel = udptun::AudioReframer<>;
+    EXPECT_TRUE(Tunnel::fits({.channels = 8, .frames_per_packet = 128, .bytes_per_sample = 4}));
+    EXPECT_FALSE(Tunnel::fits({.channels = 8, .frames_per_packet = 129, .bytes_per_sample = 4}));
+    EXPECT_FALSE(Tunnel::fits({.channels = 8, .frames_per_packet = 1023, .bytes_per_sample = 4}));
+    EXPECT_TRUE(Tunnel::fits({.channels = 23, .frames_per_packet = 44, .bytes_per_sample = 4}));
+    EXPECT_FALSE(Tunnel::fits({.channels = 24, .frames_per_packet = 44, .bytes_per_sample = 4}));
+}
+
+// A reframer made from a configuration that does not fit takes no frames in and makes no packet.
+TEST(audio_reframe_fits, a_reframer_whose_packet_does_not_fit_takes_nothing_in)
+{
+    // 100 frames of 8 octets is 800 octets a packet, in a 256 octet buffer.
+    udptun::AudioReframer<256> rf{{.channels = 2, .frames_per_packet = 100, .bytes_per_sample = 4, .ns_per_frame = 1000}};
+    auto const frames = make_frames(/*start*/ 1, /*n*/ 200, rf.frame_bytes());
+    size_t emits = 0;
+    EXPECT_EQ(rf.push(5'000, frames, 200, [&](auto const&) { ++emits; }), size_t{0});
+    EXPECT_EQ(emits, size_t{0});
+    EXPECT_EQ(rf.buffered_frames(), uint16_t{0});
+    EXPECT_EQ(rf.packet_bytes(), size_t{0});
+}
+
+// A push that says it brings more frames than its octets hold brings none.
+TEST(audio_reframe_fits, a_push_short_of_its_frames_takes_nothing_in)
+{
+    udptun::AudioReframer<256> rf{small_config()};
+    auto const frames = make_frames(/*start*/ 0, /*n*/ 4, rf.frame_bytes());
+    size_t emits = 0;
+    EXPECT_EQ(rf.push(5'000, frames, 5, [&](auto const&) { ++emits; }), size_t{0});
+    EXPECT_EQ(rf.push(5'000, std::span<uint8_t const>{frames}.first(15), 4, [&](auto const&) { ++emits; }), size_t{0});
+    EXPECT_EQ(emits, size_t{0});
+    EXPECT_EQ(rf.buffered_frames(), uint16_t{0});
+    EXPECT_EQ(rf.push(5'000, frames, 4, [&](auto const&) { ++emits; }), size_t{1});
+    EXPECT_EQ(emits, size_t{1});
+}
+
 TEST_MAIN(statusbar_udptun, udptun_audio_reframe_test)

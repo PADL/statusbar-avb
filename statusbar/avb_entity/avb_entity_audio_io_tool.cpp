@@ -707,6 +707,9 @@ auto main(int argc, char** argv) -> int
     auto entity_result = avb_entity::AvbEntityAudioIO::create(std::move(config.entity));
     if (!entity_result) {
         std::print(stderr, "Error: Failed to create entity: {}\n", entity_result.error().message());
+        if (entity_result.error() == std::errc::message_size) {
+            std::print(stderr, "Error: --udptun.frames_per_packet frames of the model's channels do not fit a tunnel packet\n");
+        }
         return EXIT_FAILURE;
     }
     auto& entity = **entity_result;

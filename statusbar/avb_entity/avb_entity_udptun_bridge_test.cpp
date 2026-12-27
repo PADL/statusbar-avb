@@ -79,6 +79,24 @@ TEST(udptun_bridge, silence_gate_requires_armed_and_configured_ingest)
     EXPECT_TRUE(bridge.should_emit_silence(ANY_INSTANT));
 }
 
+// 129 frames of 8 channels of int32 is 4128 octets, more than the ingest's 4096: no ingest is built.
+TEST(udptun_bridge, an_ingest_whose_packet_does_not_fit_is_not_built)
+{
+    BridgeFixture fx{};
+    fx.config.udptun_silence_source = true;
+    fx.config.udptun_frames_per_packet = 129;
+    auto bridge = fx.make();
+    bridge.ingest().build_state();
+    EXPECT_FALSE(bridge.ingest().enabled());
+    EXPECT_FALSE(bridge.should_emit_silence(ANY_INSTANT));
+
+    BridgeFixture most{};
+    most.config.udptun_frames_per_packet = 128;
+    auto fits = most.make();
+    fits.ingest().build_state();
+    EXPECT_TRUE(fits.ingest().enabled());
+}
+
 TEST(udptun_bridge, silence_gate_off_when_not_configured)
 {
     BridgeFixture fx{};
@@ -671,6 +689,23 @@ TEST(udptun_egress_self_heal, an_egress_that_is_off_does_nothing)
     egress.telemetry.rx_packets().add(1);
     EXPECT_FALSE(off.self_heal(UP + (100 * HEAL_STEP), true));
     EXPECT_EQ(egress.telemetry.egress_reset_count().load(), uint64_t{0});
+}
+
+// 49 frames of 8 channels of int32 is 1568 octets, more than an egress slot's 1536: no egress is built.
+TEST(udptun_egress_self_heal, an_egress_whose_packet_does_not_fit_is_not_built)
+{
+    SilentEgress egress{};
+    EXPECT_TRUE(egress.path.active());  // the default of 44 frames fits
+
+    egress.config.udptun_frames_per_packet = 49;
+    avb_entity::UdptunEgressPath wide{egress.config, egress.channels, egress.audio_buffer, egress.transport, egress.telemetry};
+    wide.build_state();
+    EXPECT_FALSE(wide.active());
+
+    egress.config.udptun_frames_per_packet = 48;
+    avb_entity::UdptunEgressPath most{egress.config, egress.channels, egress.audio_buffer, egress.transport, egress.telemetry};
+    most.build_state();
+    EXPECT_TRUE(most.active());
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_udptun_bridge_test)

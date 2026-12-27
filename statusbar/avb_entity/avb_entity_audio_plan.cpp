@@ -108,9 +108,12 @@ struct ModelStreams
     AvbEntityAudioIOConfig const& config,
     DescriptorStorage const& storage,
     std::pmr::memory_resource* const resource,
-    ModelStreams const& model) -> AudioIoPlan
+    ModelStreams const& model) -> StatusValue<AudioIoPlan>
 {
     size_t const channels = channels_from_storage(storage, 2);
+    if (!udptun_packets_fit(config, channels, model.sample_rate_hz)) {
+        return failure(std::make_error_code(std::errc::message_size));
+    }
     auto const listener_specs = stream_specs_of(config, channels, model.listeners, model.sample_rate_hz);
     // The CLOCK_DOMAIN's authored default selection, and the source its CRF input stands behind.
     return AudioIoPlan{
