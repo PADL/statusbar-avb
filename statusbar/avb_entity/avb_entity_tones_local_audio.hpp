@@ -14,6 +14,7 @@
 /// (AvbEntityTones::set_local_input). It is looked at from the program's main loop.
 
 #include "statusbar/args/args.hpp"
+#include "statusbar/avb_entity/avb_entity_option_range.hpp"
 #include "statusbar/avb_entity/avb_entity_tones.hpp"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/status/status.hpp"
@@ -25,6 +26,10 @@
 namespace statusbar::avb_entity {
 
 /// What the command line says of the local audio. A build with none takes none of it.
+/// The most audio held between the entity and the host's audio, in milliseconds. At any rate the
+/// entity runs, that many milliseconds of frames is a count an int32_t holds.
+inline constexpr uint32_t MAX_LOCAL_AUDIO_FILL_MS = 10'000;
+
 struct TonesLocalAudioOptions
 {
     /// Channels played to. The entity's channels are folded onto them (ChannelFold), so every one
@@ -50,6 +55,10 @@ struct TonesLocalAudioOptions
     /// Whether what a sink plays is captured in place of a source: capture_target then names the
     /// sink, and empty is the default sink.
     bool capture_sink_monitor{false};
+
+    /// The first option given a value outside its range (avb_entity_option_range.hpp): the tool
+    /// does not start when one is named.
+    OptionRangeNote option_range{};
 };
 
 class TonesLocalAudio

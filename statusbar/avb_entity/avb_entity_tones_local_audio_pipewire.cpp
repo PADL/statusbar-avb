@@ -59,7 +59,8 @@ enum class Said : uint8_t
     not_started,
 };
 
-/// @p ms milliseconds of audio at @p rate_hz, in frames.
+/// @p ms milliseconds of audio at @p rate_hz, in frames. A fill is no more than
+/// MAX_LOCAL_AUDIO_FILL_MS (its option's range), so the count is one an int32_t holds.
 auto frames_of(double const ms, uint32_t const rate_hz) noexcept -> int32_t
 {
     return static_cast<int32_t>((ms * static_cast<double>(rate_hz)) / 1000.0);
@@ -550,7 +551,9 @@ void add_output_args(args::ArgumentSpecs& specs, TonesLocalAudioOptions& options
         "pipewire.fill_ms",
         "Milliseconds of audio held between the entity and PipeWire, which cover a late wake of either",
         options.fill_ms,
-        [&options](auto v) { options.fill_ms = v; });
+        [&options](auto v) {
+            options.fill_ms = option_in_range(options.option_range, "pipewire.fill_ms", v, 0, MAX_LOCAL_AUDIO_FILL_MS);
+        });
     specs.add<std::string>(
         "pipewire.node_name",
         "The name other PipeWire programs show for the stream; the capture's has -capture after it",
@@ -580,7 +583,10 @@ void add_capture_args(args::ArgumentSpecs& specs, TonesLocalAudioOptions& option
         "pipewire.capture_fill_ms",
         "Milliseconds of audio held between PipeWire and the entity, which cover a late wake of either",
         options.capture_fill_ms,
-        [&options](auto v) { options.capture_fill_ms = v; });
+        [&options](auto v) {
+            options.capture_fill_ms =
+                option_in_range(options.option_range, "pipewire.capture_fill_ms", v, 0, MAX_LOCAL_AUDIO_FILL_MS);
+        });
     specs.add<bool>(
         "pipewire.capture_sink_monitor",
         "Capture what a sink plays in place of a source: pipewire.capture_target names the sink, empty for the default one",

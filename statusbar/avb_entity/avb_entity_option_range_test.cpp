@@ -11,6 +11,7 @@
 #include "statusbar/avb_entity/avb_entity_blob_file.hpp"
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
 #include "statusbar/avb_entity/avb_entity_runner.hpp"
+#include "statusbar/avb_entity/avb_entity_tones_local_audio.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/test/test_temp_dir.hpp"
 #include "statusbar/toml/toml_value.hpp"
@@ -140,6 +141,19 @@ TEST(option_range, the_runner_notes_a_core_number_an_int_does_not_hold)
 
     auto const wrapped = config_given("stream_rx", "cpu", int64_t{4'294'967'298});
     EXPECT_TRUE(wrapped.option_range.first == std::string_view{"stream_rx.cpu"});
+}
+
+// The most fill, at the fastest rate an entity runs, is a count of frames an int32_t holds.
+TEST(option_range, the_most_local_audio_fill_is_a_count_of_frames_an_int32_holds)
+{
+    uint64_t const frames = (uint64_t{avb_entity::MAX_LOCAL_AUDIO_FILL_MS} * 192'000) / 1000;
+    EXPECT_TRUE(frames <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()));
+    OptionRangeNote note{};
+    EXPECT_EQ(avb_entity::option_in_range(note, "pipewire.fill_ms", uint32_t{22}, 0, avb_entity::MAX_LOCAL_AUDIO_FILL_MS), 22U);
+    EXPECT_TRUE(note.first.empty());
+    EXPECT_EQ(
+        avb_entity::option_in_range(note, "pipewire.fill_ms", uint32_t{44'739'243}, 0, avb_entity::MAX_LOCAL_AUDIO_FILL_MS), 0U);
+    EXPECT_TRUE(note.first == std::string_view{"pipewire.fill_ms"});
 }
 
 TEST(blob_file, the_size_of_a_file_is_read_when_it_is_known_and_a_models)

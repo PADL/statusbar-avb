@@ -200,6 +200,10 @@ auto read_command_line(int const argc, char** const argv, Config& config) -> std
     if (!cli_result) {
         return config::handled_builtin_command(cli_result) ? 0 : 1;
     }
+    if (avb_entity::report_option_out_of_range(config.entity.option_range) ||
+        avb_entity::report_option_out_of_range(config.local.option_range)) {
+        return EXIT_FAILURE;
+    }
     return report_missing(missing_argument(config), argv[0], specs);
 }
 
@@ -355,9 +359,6 @@ auto main(int argc, char** argv) -> int
     use_the_reactor_for_rx(config);
     if (auto const done = read_command_line(argc, argv, config)) {
         return *done;
-    }
-    if (avb_entity::report_option_out_of_range(config.entity.option_range)) {
-        return EXIT_FAILURE;
     }
     if (!prepare_entity_config(config)) {
         return EXIT_FAILURE;
