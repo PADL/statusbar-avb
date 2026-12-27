@@ -88,7 +88,8 @@ struct AudioIoPlan
 /// streams differ in rate or declare one this kind does not run (is_class_a_audio_rate); a model with
 /// no audio stream runs at ClassA96k::SAMPLE_RATE. message_size when @p config asks for a tunnel whose
 /// packets, udptun_frames_per_packet frames of the model's channels, do not fit (udptun_packets_fit),
-/// and invalid_argument when its redundant copy cannot be sent (udptun_redundancy_fits).
+/// and invalid_argument when its redundant copy cannot be sent (udptun_redundancy_fits) or the model's
+/// stream port has more channels than a stream of one of its kinds can be made with (stream_frame_fits).
 /// The descriptor handler's run-time tables take their room from @p resource.
 [[nodiscard]] auto plan_audio_io(
     AvbEntityAudioIOConfig const& config,

@@ -43,6 +43,7 @@
 #include <cstdio>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <span>
@@ -61,11 +62,27 @@ using namespace statusbar::nanoavb;
 // Factory method
 //
 
+namespace {
+
+/// The model's storage: its blob parses, and its stream port has no more channels than the octet an
+/// AM824 stream sends its count in (invalid_argument otherwise). With it, the count is the same
+/// in the stream's format, in each AVTPDU and in the frame size the stream reserves.
+auto checked_am824_storage(AvbEntityAm824IOConfig const& config) -> StatusValue<DescriptorStorage>
+{
+    auto storage = DescriptorStorage::create(model_blob(config));
+    if (storage && (channels_from_storage(*storage, 2) > std::numeric_limits<uint8_t>::max())) {
+        return failure(std::make_error_code(std::errc::invalid_argument));
+    }
+    return storage;
+}
+
+}  // namespace
+
 auto AvbEntityAm824IO::create(AvbEntityAm824IOConfig config, std::pmr::memory_resource* memory_resource)
     -> StatusValue<std::unique_ptr<AvbEntityAm824IO>>
 {
     // Step 1: Validate the descriptor storage blob
-    auto storage_result = DescriptorStorage::create(model_blob(config));
+    auto storage_result = checked_am824_storage(config);
     if (!storage_result) {
         return failure(storage_result.error());
     }

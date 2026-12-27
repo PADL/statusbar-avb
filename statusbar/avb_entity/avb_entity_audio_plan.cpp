@@ -8,6 +8,7 @@
 #include "statusbar/avtp/avtp.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <ranges>
 #include <system_error>
@@ -29,6 +30,7 @@ namespace {
     StreamFormatFields format{
         .kind = kind,
         .sample_rate_hz = sample_rate_hz,
+        // In range: plan_of() refuses a count 16 bits do not hold (plan_refusal).
         .channels = static_cast<uint16_t>(channels),
         .bit_depth = kind == StreamKind::aaf ? ClassA96k::AAF_BIT_DEPTH : uint8_t{24},
         .aaf_format = ClassA96k::AAF_FORMAT};
@@ -104,6 +106,33 @@ struct ModelStreams
     uint32_t sample_rate_hz;
 };
 
+/// Why no entity is planned from @p config for a model of @p channels channels at @p sample_rate_hz:
+/// the channels are more than the 16 bits a stream's format holds them in, the tunnel asked for
+/// cannot carry them, or its redundant copy cannot be sent. Nothing when it can be planned.
+[[nodiscard]] auto plan_refusal(AvbEntityAudioIOConfig const& config, size_t const channels, uint32_t const sample_rate_hz) noexcept
+    -> std::optional<std::errc>
+{
+    if (channels > std::numeric_limits<uint16_t>::max()) {
+        return std::errc::invalid_argument;
+    }
+    if (!udptun_packets_fit(config, channels, sample_rate_hz)) {
+        return std::errc::message_size;
+    }
+    return udptun_redundancy_fits(config) ? std::nullopt : std::optional{std::errc::invalid_argument};
+}
+
+/// Every stream of @p specs is in a format a stream can be made in.
+[[nodiscard]] auto formats_fit(StreamSpecs const& specs) noexcept -> bool
+{
+    return std::ranges::all_of(specs, [](StreamSpec const& spec) { return stream_frame_fits(spec.format); });
+}
+
+/// Every stream input of @p specs is in a format it can be opened in.
+[[nodiscard]] auto inputs_fit(StreamSpecs const& specs) noexcept -> bool
+{
+    return std::ranges::all_of(specs, [](StreamSpec const& spec) { return stream_input_fits(spec.format); });
+}
+
 [[nodiscard]] auto plan_of(
     AvbEntityAudioIOConfig const& config,
     DescriptorStorage const& storage,
@@ -111,17 +140,22 @@ struct ModelStreams
     ModelStreams const& model) -> StatusValue<AudioIoPlan>
 {
     size_t const channels = channels_from_storage(storage, 2);
-    if (!udptun_packets_fit(config, channels, model.sample_rate_hz)) {
-        return failure(std::make_error_code(std::errc::message_size));
-    }
-    if (!udptun_redundancy_fits(config)) {
-        return failure(std::make_error_code(std::errc::invalid_argument));
+    if (auto const refusal = plan_refusal(config, channels, model.sample_rate_hz)) {
+        return failure(std::make_error_code(*refusal));
     }
     auto const listener_specs = stream_specs_of(config, channels, model.listeners, model.sample_rate_hz);
+    auto const talker_specs = stream_specs_of(config, channels, model.talkers, model.sample_rate_hz);
+    // The model's channel count is refused here when a stream of it cannot be made
+    // (stream_frame_fits, stream_input_fits). Past this, the count fits the 16 bits a format holds
+    // it in, the octet an AM824 stream sends it in and the ten bits of an AAF one, each frame's
+    // size fits 16 bits, and each channel of a stream input has a lane.
+    if ((!inputs_fit(listener_specs)) || (!formats_fit(talker_specs))) {
+        return failure(std::make_error_code(std::errc::invalid_argument));
+    }
     // The CLOCK_DOMAIN's authored default selection, and the source its CRF input stands behind.
     return AudioIoPlan{
         .handler = identity_handler(config, storage, resource),
-        .talker_specs = stream_specs_of(config, channels, model.talkers, model.sample_rate_hz),
+        .talker_specs = talker_specs,
         .listener_specs = listener_specs,
         .initial_clock_source = authored_clock_source(storage),
         .crf_clock_source = crf_input_clock_source(storage, listener_specs),

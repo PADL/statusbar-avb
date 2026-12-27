@@ -446,4 +446,106 @@ TEST(stream_spec_frames, a_held_frame_has_room_for_the_largest_its_interface_sen
     EXPECT_TRUE((both[0] > 0) && (both[1] > 0));
 }
 
+// AAF 48 kHz INT_32, 862 channels, 18 samples a frame: with the sample of headroom the frame is
+// 24 + 4 x 862 x 19 = 65536 octets, one more than 16 bits say. It used to be reserved as 0.
+constexpr uint64_t AAF_48K_862CH_18SPF = 0x02050220D7812000ULL;
+
+TEST(stream_spec_frames, a_format_fits_when_its_kind_holds_its_channels_and_16_bits_its_frame)
+{
+    EXPECT_TRUE(stream_frame_fits(decode_stream_format(AAF_96K_INT32_8CH)));
+    EXPECT_TRUE(stream_frame_fits(decode_stream_format(AM824_48K_8CH)));
+    EXPECT_TRUE(stream_frame_fits(decode_stream_format(CRF_MILAN_48K)));
+    EXPECT_TRUE(stream_frame_fits(StreamFormatFields{}));  // of no kind: no stream is made of it
+
+    auto aaf = decode_stream_format(AAF_48K_862CH_18SPF);
+    EXPECT_EQ(aaf.channels, uint16_t{862});
+    EXPECT_FALSE(stream_frame_fits(aaf));
+    aaf.channels = 861;  // 24 + 4 x 861 x 19 = 65460
+    EXPECT_TRUE(stream_frame_fits(aaf));
+    EXPECT_EQ(srp_max_frame_size(aaf), uint16_t{65460});
+
+    // The ten bits of an AAF AVTPDU hold 1023 channels, the octet of an AM824 one 255.
+    auto wide = decode_stream_format(AAF_96K_INT32_8CH);
+    wide.aaf_samples_per_frame = 1;
+    wide.channels = 1023;
+    EXPECT_TRUE(stream_frame_fits(wide));
+    wide.channels = 1024;
+    EXPECT_FALSE(stream_frame_fits(wide));
+    auto am824 = decode_stream_format(AM824_48K_8CH);
+    am824.channels = 255;
+    EXPECT_TRUE(stream_frame_fits(am824));
+    am824.channels = 256;
+    EXPECT_FALSE(stream_frame_fits(am824));
+}
+
+/// AAF_96K_INT32_8CH with @p channels channels.
+constexpr auto aaf_96k_of(uint64_t const channels) noexcept -> uint64_t
+{
+    return (AAF_96K_INT32_8CH & ~avtp::AAF_STREAM_FORMAT_CHANNELS_MASK) | (channels << 22);
+}
+
+/// The stream table of a model of one stream of @p descriptor_type in the AAF format @p word, which it also lists.
+auto table_of_one(uint16_t const descriptor_type, uint64_t const word) -> StatusValue<StreamSpecs>
+{
+    nanoavb::AemBlobWriter writer;
+    atdecc::aem::DescriptorStream d{.descriptor_type = descriptor_type};
+    d.current_format = ieee::Eui64{}.from_uint64(word);
+    if (!d.push_stream_format(d.current_format)) {
+        return failure(std::errc::not_enough_memory);
+    }
+    auto const octets = make_const_span(d).first(d.wire_size());
+    writer.add(0, descriptor_type, 0, std::vector<uint8_t>(octets.begin(), octets.end()));
+    auto const blob = writer.write();
+    auto const storage = atdecc::aem::DescriptorStorage::create(blob);
+    if (!storage) {
+        return failure(storage.error());
+    }
+    return (descriptor_type == atdecc::aem::DESCRIPTOR_STREAM_INPUT) ? listener_stream_specs(*storage, 0)
+                                                                     : talker_stream_specs(*storage, 0);
+}
+
+// A consumer of a stream input is told its channel by an octet. An input of 300 channels offered
+// channel 256 as lane 0, over the stream's audio.
+TEST(stream_spec_frames, a_stream_input_fits_when_each_of_its_channels_has_a_lane)
+{
+    auto format = decode_stream_format(aaf_96k_of(256));
+    EXPECT_EQ(format.channels, uint16_t{256});
+    EXPECT_TRUE(stream_input_fits(format));
+    format.channels = 257;
+    EXPECT_TRUE(stream_frame_fits(format));  // a stream output can be made of it
+    EXPECT_FALSE(stream_input_fits(format));
+    format.channels = 1024;  // more than an AAF AVTPDU says: no stream at all
+    EXPECT_FALSE(stream_input_fits(format));
+}
+
+TEST(stream_spec_frames, a_model_with_a_stream_input_of_more_channels_than_lanes_is_refused)
+{
+    auto const widest = table_of_one(atdecc::aem::DESCRIPTOR_STREAM_INPUT, aaf_96k_of(256));
+    EXPECT_TRUE(widest.has_value());
+    EXPECT_TRUE(refused(table_of_one(atdecc::aem::DESCRIPTOR_STREAM_INPUT, aaf_96k_of(257))));
+    // A stream output's channels are not given to consumers by lane: the same format is one it is in.
+    EXPECT_TRUE(table_of_one(atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, aaf_96k_of(257)).has_value());
+}
+
+TEST(stream_spec_frames, a_model_with_a_format_whose_frame_does_not_fit_is_refused)
+{
+    std::array const fits{Output{.format = AAF_96K_INT32_8CH}};
+    EXPECT_TRUE(talker_specs_of(1, fits).has_value());
+    std::array const current{Output{.format = AAF_48K_862CH_18SPF}};
+    EXPECT_TRUE(refused(talker_specs_of(1, current)));
+
+    // The same for a format the stream lists and is not in: a controller can set it.
+    nanoavb::AemBlobWriter writer;
+    atdecc::aem::DescriptorStream d{.descriptor_type = atdecc::aem::DESCRIPTOR_STREAM_OUTPUT};
+    d.current_format = ieee::Eui64{}.from_uint64(AAF_96K_INT32_8CH);
+    EXPECT_TRUE(d.push_stream_format(d.current_format));
+    EXPECT_TRUE(d.push_stream_format(ieee::Eui64{}.from_uint64(AAF_48K_862CH_18SPF)));
+    auto const octets = make_const_span(d).first(d.wire_size());
+    writer.add(0, atdecc::aem::DESCRIPTOR_STREAM_OUTPUT, 0, std::vector<uint8_t>(octets.begin(), octets.end()));
+    auto const blob = writer.write();
+    auto const storage = atdecc::aem::DescriptorStorage::create(blob);
+    EXPECT_TRUE(storage.has_value());
+    EXPECT_TRUE(storage.has_value() && refused(talker_stream_specs(*storage, 0)));
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_stream_spec_test)

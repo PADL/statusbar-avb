@@ -262,6 +262,21 @@ inline constexpr uint16_t MAX_AAF_INPUT_CHANNELS = 64;
     return both_aaf && same_but_channels && channels_ok && (!avtp::AafStreamFormat::from_u64(word).ut());
 }
 
+/// Whether a stream can be made in @p format: its channels are a count its kind's packets hold (ten
+/// bits in an AAF AVTPDU, the octet of an AM824 one), and its largest frame, with the one sample of
+/// headroom srp_max_frame_size() adds, is a size 16 bits hold. A CRF format, and one of no kind this
+/// entity runs, always is. For a format that is, srp_max_frame_size() and milan_srp_max_frame_size()
+/// give the frame's own size and a stream is opened with the format's own channel count.
+[[nodiscard]] auto stream_frame_fits(StreamFormatFields const& format) noexcept -> bool;
+
+/// The most channels a stream input is opened with. A consumer is told which channel it is given by an
+/// octet, the lane, so a channel past the 256th is one no consumer can be given.
+inline constexpr uint16_t MAX_STREAM_INPUT_CHANNELS = 256;
+
+/// Whether a stream input can be opened in @p format: a stream can be made in it (stream_frame_fits())
+/// and each of its channels has a lane.
+[[nodiscard]] auto stream_input_fits(StreamFormatFields const& format) noexcept -> bool;
+
 /// The MSRP TSpec max_frame_size implied by @p format at the Class A cadence:
 /// L2 payload bytes of the largest AVTP frame the stream can emit. Audio
 /// kinds reserve one extra sample per channel over the nominal cadence — the

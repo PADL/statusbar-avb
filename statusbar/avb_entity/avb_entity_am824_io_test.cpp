@@ -83,6 +83,18 @@ auto served_entity(AvbEntityAm824IO& entity) -> atdecc::aem::DescriptorEntity
     return desc;
 }
 
+/// @p blob with the first AUDIO_CLUSTER of its STREAM_PORT_INPUT 0 given @p channels channels.
+auto with_first_cluster_channels(std::vector<uint8_t> blob, uint16_t const channels) -> std::vector<uint8_t>
+{
+    auto const storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{blob});
+    auto const port = load_descriptor<atdecc::aem::DescriptorStreamPort>(*storage, 0, atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0);
+    auto const cluster = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER, port->base_cluster.get());
+    auto const at =
+        static_cast<size_t>(cluster->data() - blob.data()) + offsetof(atdecc::aem::DescriptorAudioCluster, channel_count);
+    span_store(std::span<uint8_t>{blob}.subspan(at, 2), ieee::doublet_t{channels});
+    return blob;
+}
+
 }  // namespace
 
 TEST(am824_io_create, valid_blob_succeeds)
@@ -92,6 +104,19 @@ TEST(am824_io_create, valid_blob_succeeds)
     auto config = make_config_with_blob(std::move(blob));
     auto result = AvbEntityAm824IO::create(std::move(config));
     EXPECT_TRUE(result.has_value());
+}
+
+// The model's port has one cluster of eight channels. An AM824 stream sends its count in an octet:
+// 256 channels went out as 0, and 1365 reserved a frame of 16 octets.
+TEST(am824_io_create, a_model_with_more_channels_than_an_octet_holds_is_refused)
+{
+    auto const blob = load_file(simple2_bin_path());
+    EXPECT_TRUE(AvbEntityAm824IO::create(make_config_with_blob(with_first_cluster_channels(blob, 8))).has_value());
+    for (uint16_t const channels : {uint16_t{256}, uint16_t{300}, uint16_t{1365}, uint16_t{65535}}) {
+        auto const result = AvbEntityAm824IO::create(make_config_with_blob(with_first_cluster_channels(blob, channels)));
+        EXPECT_FALSE(result.has_value());
+        EXPECT_TRUE((!result.has_value()) && (result.error() == std::make_error_code(std::errc::invalid_argument)));
+    }
 }
 
 TEST(am824_io_create, empty_blob_fails)

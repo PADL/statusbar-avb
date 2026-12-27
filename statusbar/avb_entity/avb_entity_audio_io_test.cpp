@@ -72,6 +72,18 @@ auto entity_audio_bin_path() -> std::filesystem::path
     return std::filesystem::path{__FILE__}.parent_path() / "testdata" / "entity_audio.bin";
 }
 
+/// @p blob with the first AUDIO_CLUSTER of its STREAM_PORT_INPUT 0 given @p channels channels.
+auto with_first_cluster_channels(std::vector<uint8_t> blob, uint16_t const channels) -> std::vector<uint8_t>
+{
+    auto const storage = atdecc::aem::DescriptorStorage::create(std::span<uint8_t const>{blob});
+    auto const port = load_descriptor<atdecc::aem::DescriptorStreamPort>(*storage, 0, atdecc::aem::DESCRIPTOR_STREAM_PORT_INPUT, 0);
+    auto const cluster = storage->get_descriptor(0, atdecc::aem::DESCRIPTOR_AUDIO_CLUSTER, port->base_cluster.get());
+    auto const at =
+        static_cast<size_t>(cluster->data() - blob.data()) + offsetof(atdecc::aem::DescriptorAudioCluster, channel_count);
+    span_store(std::span<uint8_t>{blob}.subspan(at, 2), ieee::doublet_t{channels});
+    return blob;
+}
+
 auto make_config_with_blob(std::vector<uint8_t> blob) -> AvbEntityAudioIOConfig
 {
     AvbEntityAudioIOConfig config{};
@@ -210,6 +222,20 @@ TEST(audio_io_create, a_tunnel_whose_packets_do_not_fit_is_refused)
         auto const result = AvbEntityAudioIO::create(std::move(config));
         EXPECT_EQ(result.has_value(), c.made);
         EXPECT_TRUE(c.made || (result.error() == std::make_error_code(std::errc::message_size)));
+    }
+}
+
+// The model's input port is eight clusters of one channel. Its AM824 stream sends the count in an
+// octet, its AAF stream in ten bits, and the format holds it in 16.
+TEST(audio_io_create, a_model_with_more_channels_than_its_streams_can_say_is_refused)
+{
+    auto const blob = load_file(entity_audio_bin_path());
+    EXPECT_TRUE(AvbEntityAudioIO::create(make_config_with_blob(with_first_cluster_channels(blob, 1))).has_value());
+    // 256 channels went out as 0 on the AM824 stream, 300 as 44, and 65537 opened streams of 1.
+    for (uint16_t const first : {uint16_t{249}, uint16_t{293}, uint16_t{1017}, uint16_t{65530}}) {
+        auto const result = AvbEntityAudioIO::create(make_config_with_blob(with_first_cluster_channels(blob, first)));
+        EXPECT_FALSE(result.has_value());
+        EXPECT_TRUE((!result.has_value()) && (result.error() == std::make_error_code(std::errc::invalid_argument)));
     }
 }
 

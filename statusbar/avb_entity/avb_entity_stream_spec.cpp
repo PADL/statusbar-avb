@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <limits>
 #include <system_error>
 
 namespace statusbar::avb_entity {
@@ -52,6 +53,25 @@ auto streams_on_known_interfaces(StreamSpecs const& specs, size_t const interfac
         std::ranges::all_of(specs, [interfaces](StreamSpec const& s) { return s.avb_interface_index < interfaces; });
 }
 
+/// The format @p desc is in is one its stream is opened in: for a stream input, one whose channels
+/// each have a lane.
+auto current_format_fits(DescriptorStream const& desc, uint16_t const descriptor_type) -> bool
+{
+    auto const current = decode_stream_format(desc.current_format.to_uint64());
+    return (descriptor_type == atdecc::aem::DESCRIPTOR_STREAM_INPUT) ? stream_input_fits(current) : stream_frame_fits(current);
+}
+
+/// Every format of @p desc, its current one and each it lists, is one a stream can be made in, and
+/// the current one is one a stream of @p descriptor_type is opened in.
+auto formats_fit(DescriptorStream const& desc, uint16_t const descriptor_type) -> bool
+{
+    bool fits = current_format_fits(desc, descriptor_type);
+    for (size_t f = 0; fits && (f < desc.held_format_count()); ++f) {
+        fits = stream_frame_fits(decode_stream_format(desc.stream_formats.at(f).to_uint64()));
+    }
+    return fits;
+}
+
 auto stream_table(atdecc::aem::DescriptorStorage const& storage, uint16_t const config_idx, uint16_t const descriptor_type)
     -> StatusValue<StreamSpecs>
 {
@@ -65,6 +85,12 @@ auto stream_table(atdecc::aem::DescriptorStorage const& storage, uint16_t const 
             // More streams than the data plane composes: refuse loudly rather
             // than silently shaping the entity smaller than its model claims.
             return failure(std::errc::result_out_of_range);
+        }
+        if (!formats_fit(*desc, descriptor_type)) {
+            // A format whose frame is larger than 16 bits say is refused here, so that a frame size
+            // made from any format of the table (tspec_frame_size) is the frame's own. So is a
+            // stream input in a format of more channels than there are lanes.
+            return failure(std::errc::invalid_argument);
         }
         specs.push_back(spec_of(index, *desc));
     }
@@ -155,6 +181,26 @@ auto tspec_frame_size(StreamFormatFields const& format, uint32_t const extra_sam
 }
 
 }  // namespace
+
+auto stream_frame_fits(StreamFormatFields const& format) noexcept -> bool
+{
+    if (format.kind == StreamKind::am824) {
+        // With no more channels than an octet holds, the largest AM824 frame is far below 16 bits.
+        return format.channels <= std::numeric_limits<uint8_t>::max();
+    }
+    if (format.kind != StreamKind::aaf) {
+        return true;
+    }
+    // At most 1023 samples a frame and one of headroom: the count fits 16 bits.
+    auto const samples = static_cast<uint16_t>(aaf_samples_per_pdu(format) + 1);
+    size_t const frame = avtp::aaf_packet_size(format.aaf_format, format.channels, samples);
+    return (format.channels <= avtp::AafPdu::MAX_CHANNELS) && (frame <= std::numeric_limits<uint16_t>::max());
+}
+
+auto stream_input_fits(StreamFormatFields const& format) noexcept -> bool
+{
+    return stream_frame_fits(format) && (format.channels <= MAX_STREAM_INPUT_CHANNELS);
+}
 
 auto srp_max_frame_size(StreamFormatFields const& format) noexcept -> uint16_t
 {
