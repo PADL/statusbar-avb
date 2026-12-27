@@ -99,7 +99,7 @@ static void print_address_tracker(char const* mode, AddressTracker const& trk)
 }
 
 static void print_conversation_report(ConversationStats const& conv, uint64_t capture_start_us)
-{
+{  // NOLINT(statusbar-block-statements) a long block that waits for a split
     std::println(
         "\n--- AA Conversation: controller={} -> target={} ---\n",
         ieee::to_string(conv.controller).view(),
@@ -152,7 +152,7 @@ static void print_conversation_report(ConversationStats const& conv, uint64_t ca
     if (!conv.retransmit_details.empty()) {
         std::println("\n  Retransmit details:");
         for (auto const& r : conv.retransmit_details) {
-            double const t = static_cast<double>(r.time_us - capture_start_us) / 1e6;
+            double const t = capture_seconds_between(capture_start_us, r.time_us);
             std::println(
                 "    seq={} at {:.3f}s (retransmitted {}x, response after {:.1f}us)",
                 r.sequence_id,
@@ -165,7 +165,7 @@ static void print_conversation_report(ConversationStats const& conv, uint64_t ca
     if (!conv.errors.empty()) {
         std::println("\n  Errors:");
         for (auto const& e : conv.errors) {
-            double const t = static_cast<double>(e.time_us - capture_start_us) / 1e6;
+            double const t = capture_seconds_between(capture_start_us, e.time_us);
             std::println("    seq={} at {:.3f}s {} {}", e.sequence_id, t, aa_status_name(e.status), e.detail);
         }
     }
@@ -173,7 +173,7 @@ static void print_conversation_report(ConversationStats const& conv, uint64_t ca
     if (!conv.unanswered.empty()) {
         std::println("\n  Unanswered commands:");
         for (auto const& u : conv.unanswered) {
-            double const t = static_cast<double>(u.send_time_us - capture_start_us) / 1e6;
+            double const t = capture_seconds_between(capture_start_us, u.send_time_us);
             std::println("    seq={} at {:.3f}s ({})", u.sequence_id, t, format_tlv_detail(u));
         }
     }
@@ -183,11 +183,11 @@ static void print_conversation_report(ConversationStats const& conv, uint64_t ca
 static void print_store_times(UploadSession const& session)
 {
     if ((session.store_complete_time_us > 0) && (session.store_request_time_us > 0)) {
-        double const s = static_cast<double>(session.store_complete_time_us - session.store_request_time_us) / 1e6;
+        double const s = capture_seconds_between(session.store_request_time_us, session.store_complete_time_us);
         std::println("    Store time:          {:.3f}s", s);
     }
     if ((session.store_complete_time_us > 0) && (session.upload_start_time_us > 0)) {
-        double const s = static_cast<double>(session.store_complete_time_us - session.upload_start_time_us) / 1e6;
+        double const s = capture_seconds_between(session.upload_start_time_us, session.store_complete_time_us);
         std::println("    Total time:          {:.3f}s", s);
     }
 }
@@ -363,8 +363,8 @@ static void print_report(
     uint32_t aa_packets,
     uint32_t aem_packets,
     uint64_t last_time_us)
-{
-    double const duration_s = static_cast<double>(last_time_us - state.capture_start_us) / 1e6;
+{  // NOLINT(statusbar-block-statements) a long block that waits for a split
+    double const duration_s = capture_seconds_between(state.capture_start_us, last_time_us);
     std::println("=== AECP Address Access & Upload Analysis ===\n");
     std::println(
         "Capture: {} ({} packets, {:.3f}s duration, {} AA packets, {} AEM operation packets)",

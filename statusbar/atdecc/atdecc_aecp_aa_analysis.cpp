@@ -3,6 +3,8 @@
 
 #include "statusbar/atdecc/atdecc_aecp_aa_analysis.hpp"
 
+#include "statusbar/safe_arith/safe_arith.hpp"
+
 #include <format>
 #include <string_view>
 
@@ -16,13 +18,13 @@ using namespace statusbar::atdecc::aem;
 
 void UploadSession::log_timeline(uint64_t time_us, uint64_t capture_start_us, std::string msg)
 {
-    double const t = static_cast<double>(time_us - capture_start_us) / 1e6;
+    double const t = capture_seconds_between(capture_start_us, time_us);
     timeline.push_back(std::format("{:.6f}s  {}", t, msg));
 }
 
 void UploadSession::log_issue(uint64_t time_us, uint64_t capture_start_us, std::string msg)
 {
-    double const t = static_cast<double>(time_us - capture_start_us) / 1e6;
+    double const t = capture_seconds_between(capture_start_us, time_us);
     issues.push_back(std::format("{:.3f}s  {}", t, msg));
 }
 
@@ -62,7 +64,7 @@ auto upload_phase_name(UploadPhase p) -> std::string_view
 static void record_backward(
     AddressTracker& trk, uint16_t seq_id, uint64_t time_us, uint64_t capture_start_us, std::string_view mode_name, uint64_t address)
 {
-    double const time_s = static_cast<double>(time_us - capture_start_us) / 1e6;
+    double const time_s = capture_seconds_between(capture_start_us, time_us);
     trk.issues.push_back(std::format(
         "seq={} at {:.3f}s: {} backward 0x{:X} -> 0x{:X} (delta -{})",
         seq_id,
@@ -76,7 +78,7 @@ static void record_backward(
 static void record_overlap(
     AddressTracker& trk, uint16_t seq_id, uint64_t time_us, uint64_t capture_start_us, std::string_view mode_name, uint64_t address)
 {
-    double const time_s = static_cast<double>(time_us - capture_start_us) / 1e6;
+    double const time_s = capture_seconds_between(capture_start_us, time_us);
     trk.issues.push_back(std::format(
         "seq={} at {:.3f}s: {} overlap at 0x{:X} (expected 0x{:X}, overlap {} bytes)",
         seq_id,
@@ -90,7 +92,7 @@ static void record_overlap(
 static void record_gap(
     AddressTracker& trk, uint16_t seq_id, uint64_t time_us, uint64_t capture_start_us, std::string_view mode_name, uint64_t address)
 {
-    double const time_s = static_cast<double>(time_us - capture_start_us) / 1e6;
+    double const time_s = capture_seconds_between(capture_start_us, time_us);
     trk.issues.push_back(std::format(
         "seq={} at {:.3f}s: {} gap 0x{:X}..0x{:X} ({} bytes)",
         seq_id,
@@ -99,6 +101,22 @@ static void record_gap(
         trk.expected_next,
         address,
         address - trk.expected_next));
+}
+
+static void record_past_the_end(
+    AddressTracker& trk, uint16_t seq_id, uint64_t time_us, uint64_t capture_start_us, std::string_view mode_name, uint64_t address)
+{
+    double const time_s = capture_seconds_between(capture_start_us, time_us);
+    trk.issues.push_back(
+        std::format("seq={} at {:.3f}s: {} at 0x{:X} runs past the end of the address space", seq_id, time_s, mode_name, address));
+}
+
+/// @p trk has seen the TLV at @p address of @p length octets. The caller tested that the sum does not wrap.
+static void remember_tlv(AddressTracker& trk, uint64_t address, uint16_t length)
+{
+    trk.last_address = address;
+    trk.last_length = length;
+    trk.expected_next = address + length;
 }
 
 void update_address_tracker(
@@ -110,12 +128,16 @@ void update_address_tracker(
     uint64_t capture_start_us,
     std::string_view mode_name)
 {
+    // The address and the length are a captured frame's: a TLV that ends past the last address is
+    // noted and left out, and the tracker stays as it was.
+    if (!can_add(address, uint64_t{length})) {
+        record_past_the_end(trk, seq_id, time_us, capture_start_us, mode_name, address);
+        return;
+    }
     trk.total_bytes += length;
     if (!trk.has_first) {
         trk.first_address = address;
-        trk.last_address = address;
-        trk.last_length = length;
-        trk.expected_next = address + length;
+        remember_tlv(trk, address, length);
         trk.has_first = true;
         return;
     }
@@ -129,9 +151,7 @@ void update_address_tracker(
         trk.gap_count++;
         record_gap(trk, seq_id, time_us, capture_start_us, mode_name, address);
     }
-    trk.last_address = address;
-    trk.last_length = length;
-    trk.expected_next = address + length;
+    remember_tlv(trk, address, length);
 }
 
 // ---------------------------------------------------------------------------
@@ -328,12 +348,14 @@ static void record_error_in_uploads(AnalysisState& state, PendingCommand const& 
 }
 
 void process_aa_response(ConversationStats& conv, AnalysisState& state, AecpAaDu const& pdu, uint64_t capture_us)
-{
+{  // NOLINT(statusbar-block-statements) a long block that waits for a split
     uint16_t const seq = pdu.common.sequence_id.get();
     PendingKey const pkey{.controller = pdu.common.controller_entity_id, .sequence_id = seq};
 
+    // A response stamped before its command (the record times are a capture file's) is not taken
+    // as that command's response: the command goes on waiting, and no response time is made.
     auto it = state.pending.find(pkey);
-    if (it == state.pending.end()) {
+    if ((it == state.pending.end()) || (capture_us < it->second.send_time_us)) {
         return;
     }
 

@@ -26,6 +26,14 @@ namespace statusbar::atdecc {
 
 using ieee::Eui64;
 
+/// Seconds from the record time @p from_us to the record time @p to_us, both in microseconds;
+/// negative when @p to_us is the earlier one. The times are a capture file's, and its records
+/// need not be in time order: the smaller is taken from the larger, so nothing wraps.
+[[nodiscard]] constexpr auto capture_seconds_between(uint64_t const from_us, uint64_t const to_us) noexcept -> double
+{
+    return to_us >= from_us ? (static_cast<double>(to_us - from_us) / 1e6) : -(static_cast<double>(from_us - to_us) / 1e6);
+}
+
 // ---------------------------------------------------------------------------
 // Pending command tracking
 // ---------------------------------------------------------------------------
