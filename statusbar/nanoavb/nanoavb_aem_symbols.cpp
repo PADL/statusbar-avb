@@ -19,6 +19,13 @@ namespace {
 
 using Key = std::tuple<std::uint16_t, std::uint16_t, std::uint16_t>;  // config, type, index
 
+/// @p count when the descriptors [base, base + count) all have a 16-bit index, else 0: a range
+/// that runs past the last index is a damaged descriptor's, and names nothing.
+std::uint16_t indexable_count(std::uint16_t base, std::uint16_t count)
+{
+    return descriptor_range_fits(base, count) ? count : std::uint16_t{0};
+}
+
 /// Short segment names for configuration-level descriptor types; anything
 /// absent falls back to t<hex>.
 std::string type_segment(std::uint16_t type)
@@ -166,7 +173,7 @@ struct Walker
     void claim_controls(std::uint16_t config, std::string const& owner, std::uint16_t base, std::uint16_t count)
     {
         std::map<std::string, unsigned> ordinals;
-        for (std::uint16_t i = 0; i < count; ++i) {
+        for (std::uint16_t i = 0; i < indexable_count(base, count); ++i) {
             auto index = std::uint16_t(base + i);
             auto const* raw = find(config, DESCRIPTOR_CONTROL, index);
             if ((raw == nullptr) || symbols.contains(Key{config, DESCRIPTOR_CONTROL, index})) {
@@ -196,7 +203,7 @@ struct Walker
         std::uint16_t base,
         std::uint16_t count)
     {
-        for (std::uint16_t i = 0; i < count; ++i) {
+        for (std::uint16_t i = 0; i < indexable_count(base, count); ++i) {
             (void)claim(config, type, std::uint16_t(base + i), owner + "/" + segment + std::to_string(i));
         }
     }
@@ -215,7 +222,7 @@ struct Walker
         std::uint16_t cluster_type,
         std::uint16_t map_type)
     {
-        for (std::uint16_t p = 0; p < count; ++p) {
+        for (std::uint16_t p = 0; p < indexable_count(base, count); ++p) {
             auto port_index = std::uint16_t(base + p);
             auto const* raw = find(config, port_type, port_index);
             if (raw == nullptr) {
@@ -249,7 +256,7 @@ struct Walker
         unsigned unit_ordinal,
         std::uint16_t cluster_type,
         std::uint16_t map_type)
-    {
+    {  // NOLINT(statusbar-block-statements) a long block that waits for a split
         auto const* raw = find(config, unit_type, unit_index);
         if (raw == nullptr) {
             return;
@@ -263,17 +270,13 @@ struct Walker
         // CONTROL_BLOCKs claim their control ranges first, so a control's
         // symbol is scoped to its strip and adding a strip does not
         // renumber another strip's controls.
-        for (std::uint16_t b = 0; b < unit.number_of_control_blocks.get(); ++b) {
+        for (std::uint16_t b = 0; b < indexable_count(unit.base_control_block.get(), unit.number_of_control_blocks.get()); ++b) {
             auto block_index = std::uint16_t(unit.base_control_block.get() + b);
             auto const* block_raw = find(config, DESCRIPTOR_CONTROL_BLOCK, block_index);
             if (block_raw == nullptr) {
                 continue;
             }
-            auto block_symbol = unit_symbol + "/cb" + std::to_string(b);
-            (void)claim(config, DESCRIPTOR_CONTROL_BLOCK, block_index, block_symbol);
-            DescriptorControlBlock block;
-            span_load_padded(block, block_raw->bytes);
-            claim_controls(config, block_symbol, block.base_control.get(), block.number_of_controls.get());
+            claim_block(config, block_index, unit_symbol + "/cb" + std::to_string(b), *block_raw);
         }
 
         // Unit-owned controls outside every block.
@@ -345,7 +348,8 @@ struct Walker
 
         std::map<std::string, unsigned> matrix_ordinals;
         unsigned signal_ordinal = 0;
-        for (std::uint16_t m = 0; m < unit.number_of_matrices.get(); ++m) {
+        std::uint16_t const matrices = indexable_count(unit.base_matrix.get(), unit.number_of_matrices.get());
+        for (std::uint16_t m = 0; m < matrices; ++m) {  // NOLINT(statusbar-block-statements) a long block that waits for a split
             auto matrix_index = std::uint16_t(unit.base_matrix.get() + m);
             auto const* matrix_raw = find(config, DESCRIPTOR_MATRIX, matrix_index);
             if (matrix_raw == nullptr) {
@@ -359,7 +363,7 @@ struct Walker
 
             // MATRIX_SIGNALs are claimed through the matrices referencing
             // them; shared source lists claim once, in walk order.
-            for (std::uint16_t s = 0; s < matrix.number_of_sources.get(); ++s) {
+            for (std::uint16_t s = 0; s < indexable_count(matrix.base_source.get(), matrix.number_of_sources.get()); ++s) {
                 auto signal_index = std::uint16_t(matrix.base_source.get() + s);
                 if (claim(
                         config, DESCRIPTOR_MATRIX_SIGNAL, signal_index, unit_symbol + "/mxsig" + std::to_string(signal_ordinal))) {

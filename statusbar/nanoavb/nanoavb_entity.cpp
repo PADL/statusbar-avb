@@ -1767,7 +1767,8 @@ auto AemCommandHandler::read_model_descriptor(uint16_t const type, uint16_t cons
 auto AemCommandHandler::port_model(uint16_t const port_type, uint16_t const port_index, PortModel& model) const -> bool
 {
     auto const port = read_model_descriptor<DescriptorStreamPort>(port_type, port_index);
-    if (!port) {
+    // A cluster range that runs past the last descriptor index is a damaged model's: no port.
+    if ((!port) || (!descriptor_range_fits(port->base_cluster.get(), port->number_of_clusters.get()))) {
         return false;
     }
     model = PortModel{

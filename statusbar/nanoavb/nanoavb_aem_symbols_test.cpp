@@ -317,6 +317,76 @@ TEST(aem_symbols, ports_clusters_maps_and_mixers_walk_under_the_unit)
     expect(DESCRIPTOR_STREAM_PORT_INPUT, 7, "orphan/000e/7", true);
 }
 
+// A unit whose ranges run past the last 16-bit descriptor index names nothing in them: the indexes
+// do not come round to 0 and take descriptors that are another owner's.
+TEST(aem_symbols, a_range_that_runs_past_the_last_index_claims_nothing)
+{
+    TestModel m;
+    DescriptorEntity e;
+    m.add(DESCRIPTOR_ENTITY, 0, make_const_span(e));
+    DescriptorConfiguration cfg;
+    (void)cfg.push_descriptor_count({.descriptor_type = DESCRIPTOR_AUDIO_UNIT, .count = 1});
+    (void)cfg.push_descriptor_count({.descriptor_type = DESCRIPTOR_CONTROL, .count = 1});
+    m.add(DESCRIPTOR_CONFIGURATION, 0, make_const_span(cfg).first(cfg.wire_size()));
+    DescriptorAudioUnit unit;
+    unit.number_of_controls = 2;
+    unit.base_control = 0xFFFF;
+    unit.number_of_control_blocks = 2;
+    unit.base_control_block = 0xFFFF;
+    unit.number_of_stream_input_ports = 2;
+    unit.base_stream_input_port = 0xFFFF;
+    unit.number_of_mixers = 2;
+    unit.base_mixer = 0xFFFF;
+    unit.number_of_matrices = 2;
+    unit.base_matrix = 0xFFFF;
+    m.add(DESCRIPTOR_AUDIO_UNIT, 0, make_const_span(unit).first(unit.wire_size()));
+    m.add_control(0, CONTROL_TYPE_GAIN);  // the configuration's own
+    DescriptorControlBlock block;
+    m.add(DESCRIPTOR_CONTROL_BLOCK, 0, make_const_span(block));
+    DescriptorStreamPort port;
+    m.add(DESCRIPTOR_STREAM_PORT_INPUT, 0, make_const_span(port));
+    DescriptorMixer mixer;
+    m.add(DESCRIPTOR_MIXER, 0, make_const_span(mixer));
+    DescriptorMatrix matrix;
+    m.add(DESCRIPTOR_MATRIX, 0, make_const_span(matrix));
+
+    auto symbols = derive_aem_symbols(m.descriptors);
+    auto symbol_of = [&](std::uint16_t type) {
+        auto const* s = find_symbol(symbols, type, 0);
+        return s != nullptr ? s->symbol : std::string{};
+    };
+    EXPECT_TRUE(symbol_of(DESCRIPTOR_CONTROL) == "cfg0/ctl:gain/0");
+    EXPECT_TRUE(symbol_of(DESCRIPTOR_CONTROL_BLOCK) == "orphan/0025/0");
+    EXPECT_TRUE(symbol_of(DESCRIPTOR_STREAM_PORT_INPUT) == "orphan/000e/0");
+    EXPECT_TRUE(symbol_of(DESCRIPTOR_MIXER) == "orphan/001c/0");
+    EXPECT_TRUE(symbol_of(DESCRIPTOR_MATRIX) == "orphan/001d/0");
+}
+
+// The same for the ranges a stream port and a matrix name.
+TEST(aem_symbols, a_ports_or_a_matrixs_range_past_the_last_index_claims_nothing)
+{
+    TestModel m;
+    m.stream_input_ports = 1;
+    m.finish();
+    DescriptorStreamPort port;
+    port.descriptor_type = DESCRIPTOR_STREAM_PORT_INPUT;
+    port.number_of_clusters = 2;
+    port.base_cluster = 0xFFFF;
+    port.number_of_maps = 2;
+    port.base_map = 0xFFFF;
+    m.add(DESCRIPTOR_STREAM_PORT_INPUT, 0, make_const_span(port));
+    DescriptorAudioCluster cluster;
+    m.add(DESCRIPTOR_AUDIO_CLUSTER, 0, make_const_span(cluster));
+    DescriptorAudioMap map;
+    m.add(DESCRIPTOR_AUDIO_MAP, 0, make_const_span(map).first(map.wire_size()));
+
+    auto symbols = derive_aem_symbols(m.descriptors);
+    auto const* cluster_symbol = find_symbol(symbols, DESCRIPTOR_AUDIO_CLUSTER, 0);
+    auto const* map_symbol = find_symbol(symbols, DESCRIPTOR_AUDIO_MAP, 0);
+    EXPECT_TRUE((cluster_symbol != nullptr) && cluster_symbol->orphan);
+    EXPECT_TRUE((map_symbol != nullptr) && map_symbol->orphan);
+}
+
 TEST(aem_symbols, unregistered_vendor_control_types_keep_their_eui64)
 {
     // The registry names every unregistered non-standard control_type

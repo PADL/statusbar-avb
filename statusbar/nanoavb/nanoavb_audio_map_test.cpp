@@ -77,8 +77,9 @@ class Model final : public AemEntityHandler
         if ((id.ref.descriptor_type != DESCRIPTOR_STREAM_PORT_INPUT) || (id.ref.descriptor_index > 2)) {
             return false;
         }
-        std::array<uint16_t, 3> const base{0, 4, 5};
-        desc.number_of_clusters = static_cast<uint16_t>(id.ref.descriptor_index == 0 ? 4 : 1);
+        std::array<uint16_t, 3> const base{0, input_1_base_cluster, 5};
+        std::array<uint16_t, 3> const clusters{4, input_1_clusters, 1};
+        desc.number_of_clusters = clusters.at(id.ref.descriptor_index);
         desc.base_cluster = base.at(id.ref.descriptor_index);
         desc.port_flags = id.ref.descriptor_index == 0 ? port0_flags : uint16_t{0};
         desc.number_of_maps = static_cast<uint16_t>(id.ref.descriptor_index == 2 ? 1 : 0);
@@ -137,6 +138,9 @@ class Model final : public AemEntityHandler
     std::vector<DynamicAudioMapping> added_on_set;
     uint32_t unit_rate{48000};
     uint16_t port0_flags{0};
+    /// STREAM_PORT_INPUT 1's cluster range.
+    uint16_t input_1_base_cluster{4};
+    uint16_t input_1_clusters{1};
     uint16_t output_flags{0};
     /// STREAM_INPUT 0 and 1 name each other as redundant peers.
     bool input_peers{false};
@@ -856,6 +860,18 @@ TEST(nanoavb_audio_map, a_ports_cluster_sizes_are_told_in_cluster_order)
     EXPECT_FALSE(b.aem.port_cluster_channels(DESCRIPTOR_STREAM_PORT_INPUT, 3).has_value());
     EXPECT_FALSE(b.aem.port_cluster_channels(DESCRIPTOR_AUDIO_UNIT, 0).has_value());
     EXPECT_FALSE(b.aem.port_cluster_channels(DESCRIPTOR_STREAM_INPUT, 0).has_value());
+}
+
+// A port whose cluster range runs past the last 16-bit descriptor index is no port to map: its
+// second cluster is not AUDIO_CLUSTER 0.
+TEST(nanoavb_audio_map, a_port_whose_clusters_run_past_the_last_index_is_refused)
+{
+    Bench b;
+    b.model.input_1_base_cluster = 0xFFFF;
+    b.model.input_1_clusters = 2;
+    EXPECT_FALSE(b.aem.port_cluster_channels(DESCRIPTOR_STREAM_PORT_INPUT, 1).has_value());
+    b.model.input_1_clusters = 1;  // the last index alone is a range that fits
+    EXPECT_TRUE(b.aem.port_cluster_channels(DESCRIPTOR_STREAM_PORT_INPUT, 1).has_value());
 }
 
 // IEEE 1722.1-2021 7.2.19 and Milan v1.3 Section 5.4.2.27: an input port holds at most one

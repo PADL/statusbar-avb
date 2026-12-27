@@ -34,6 +34,7 @@ statusbar_add_module(
   statusbar::gptp
   statusbar::ieee
   statusbar::net
+  statusbar::safe_arith
   statusbar::sm
   statusbar::srp
   statusbar::status

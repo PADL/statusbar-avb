@@ -337,6 +337,18 @@ struct DescriptorRef
     auto operator<=>(DescriptorRef const&) const noexcept = default;
 };
 
+/// How many descriptor indexes there are: an index is 16 bits.
+inline constexpr uint32_t DESCRIPTOR_INDEX_COUNT = 0x10000;
+
+/// Whether the @p count descriptors from index @p base on all have an index.
+/// A range that an owner names by a base and a count (base_control and
+/// number_of_controls, base_cluster and number_of_clusters, ...) is tested
+/// with this before an index is made from it.
+[[nodiscard]] constexpr auto descriptor_range_fits(uint16_t const base, uint16_t const count) noexcept -> bool
+{
+    return (uint32_t{base} + uint32_t{count}) <= DESCRIPTOR_INDEX_COUNT;
+}
+
 /// Identifies one of the named fields of a descriptor for use with
 /// GET_NAME and SET_NAME (IEEE 1722.1 Clause 7.4.17, 7.4.18).
 ///

@@ -224,6 +224,19 @@ TEST(aem_descriptor_sensor_map, oversized_count_is_clamped_not_overrun)
     EXPECT_EQ(ok.wire_size(), DescriptorSensorMap::LENGTH + (3 * sizeof(SensorMapping)));
 }
 
+// A range of descriptor indexes fits when its last index is a 16-bit index.
+TEST(aem_descriptor_ref, a_range_fits_when_its_last_index_is_16_bits)
+{
+    using namespace aem;
+    EXPECT_TRUE(descriptor_range_fits(0, 0));
+    EXPECT_TRUE(descriptor_range_fits(0, 0xFFFF));
+    EXPECT_TRUE(descriptor_range_fits(0xFFFF, 0));
+    EXPECT_TRUE(descriptor_range_fits(0xFFFF, 1));
+    EXPECT_FALSE(descriptor_range_fits(0xFFFF, 2));
+    EXPECT_FALSE(descriptor_range_fits(2, 0xFFFF));
+    EXPECT_FALSE(descriptor_range_fits(0xFFFF, 0xFFFF));
+}
+
 TEST(aem_descriptor_avb_interface, struct_size_2021)
 {
     using namespace aem;

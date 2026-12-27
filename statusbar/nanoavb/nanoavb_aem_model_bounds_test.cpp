@@ -80,4 +80,17 @@ TEST(aem_model_bounds, a_sensor_map_with_too_many_mappings_is_served_cut_to_what
     EXPECT_EQ(got.number_of_mappings.get(), DescriptorSensorMap::MAX_MAPPINGS);
 }
 
+// The octets of a MATRIX grid are counted in 32 bits and refused when 32 bits cannot hold them: a
+// grid of 2^32 + 4096 octets is not kept as one of 4096.
+TEST(aem_model_bounds, a_matrix_grid_whose_octets_pass_32_bits_is_not_kept)
+{
+    constexpr uint32_t MOST = 4096;
+    EXPECT_EQ(matrix_grid_octets(16U * 16U, 4, MOST), 1024U);
+    EXPECT_EQ(matrix_grid_octets(32U * 32U, 4, MOST), 4096U);
+    EXPECT_EQ(matrix_grid_octets(32U * 32U, 8, MOST), 0U);
+    EXPECT_EQ(matrix_grid_octets(17408U * 61681U, 4, MOST), 0U);  // 2^32 + 4096 octets
+    EXPECT_EQ(matrix_grid_octets(0xFFFFU * 0xFFFFU, 8, MOST), 0U);
+    EXPECT_EQ(matrix_grid_octets(0, 4, MOST), 0U);
+}
+
 TEST_MAIN(statusbar_nanoavb, nanoavb_aem_model_bounds_test)

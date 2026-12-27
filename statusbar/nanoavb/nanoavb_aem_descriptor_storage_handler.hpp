@@ -54,6 +54,7 @@
 #include "statusbar/nanoavb/nanoavb_aem_entity_handler.hpp"
 #include "statusbar/nanoavb/nanoavb_memory_map.hpp"
 #include "statusbar/nanoavb/nanoavb_model_table.hpp"
+#include "statusbar/safe_arith/safe_arith.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
 
@@ -108,6 +109,15 @@ using atdecc::aem::SignalSource;
 ///             return true;
 ///         }
 ///     };
+/// The octets a MATRIX grid of @p cells cells of @p elem octets each takes, or 0 for a grid of more
+/// than @p most octets. The count is made in 32 bits and tested before it is made, so it is the
+/// same where size_t is 32 bits wide.
+[[nodiscard]] constexpr auto matrix_grid_octets(uint32_t const cells, uint32_t const elem, uint32_t const most) noexcept -> uint32_t
+{
+    bool const fits = can_multiply(cells, elem) && ((cells * elem) <= most);
+    return fits ? (cells * elem) : 0;
+}
+
 class DescriptorStorageHandler : public AemEntityHandler
 {
   public:
@@ -1666,10 +1676,10 @@ class DescriptorStorageHandler : public AemEntityHandler
             return 0;
         }
         auto const value_type = matrix_value_type(desc);
-        size_t const elem = atdecc::aem::control_value_element_size(value_type);
-        size_t const bytes = size_t{read_u16(desc, MATRIX_WIDTH_FIELD)} * read_u16(desc, MATRIX_HEIGHT_FIELD) * elem;
-        bool const kept = atdecc::aem::is_linear_value_type(value_type) && (bytes <= MAX_MATRIX_VALUE_BYTES);
-        return kept ? static_cast<uint32_t>(bytes) : 0;
+        auto const elem = static_cast<uint32_t>(atdecc::aem::control_value_element_size(value_type));
+        // Two 16-bit counts: their product fits 32 bits.
+        uint32_t const cells = uint32_t{read_u16(desc, MATRIX_WIDTH_FIELD)} * uint32_t{read_u16(desc, MATRIX_HEIGHT_FIELD)};
+        return atdecc::aem::is_linear_value_type(value_type) ? matrix_grid_octets(cells, elem, MAX_MATRIX_VALUE_BYTES) : 0;
     }
 
     /// A state for each MATRIX the model declares, with the room its grid needs (the most of any
