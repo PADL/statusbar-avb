@@ -24,6 +24,9 @@ auto NtpShmErrorCategory::message(int ev) const -> std::string
 
 auto NtpShmReader::open(int segment) noexcept -> StatusValue<NtpShmReader>
 {
+    if (!is_ntpshm_segment(segment)) {
+        return std::unexpected(make_error_code(NtpShmError::attach_failed));
+    }
     // Obtain the SysV shared memory ID for the NTP SHM segment.
     // Key is NTPSHM_KEY_BASE + segment index (e.g. 0x4E545030 for NTP0).
     int const shmid = ::shmget(NTPSHM_KEY_BASE + segment, sizeof(NtpShmSegment), 0600);
@@ -55,13 +58,28 @@ namespace {
 
 /// The two timestamps of @p shm as they stand, in nanoseconds. The caller
 /// reads the segment's count before and after to know that they belong to
-/// one sample.
-[[nodiscard]] auto timestamps_of(NtpShmSegment const& shm) noexcept -> NtpShmSample
+/// one sample. The segment is written by another process: a timestamp that
+/// is no time (is_kernel_time()) is no sample.
+[[nodiscard]] auto timestamps_of(NtpShmSegment const& shm) noexcept -> StatusValue<NtpShmSample>
 {
-    NtpShmSample sample;
-    sample.ptp_ns = static_cast<int64_t>(shm.clock_timestamp_sec) * NS_PER_SEC + shm.clock_timestamp_nsec;
-    sample.local_ns = static_cast<int64_t>(shm.receive_timestamp_sec) * NS_PER_SEC + shm.receive_timestamp_nsec;
-    return sample;
+    auto const ptp_ns = kernel_time_ns(shm.clock_timestamp_sec, shm.clock_timestamp_nsec);
+    auto const local_ns = kernel_time_ns(shm.receive_timestamp_sec, shm.receive_timestamp_nsec);
+    if ((!ptp_ns.has_value()) || (!local_ns.has_value())) {
+        return std::unexpected(make_error_code(NtpShmError::no_valid_sample));
+    }
+    return success(NtpShmSample{.ptp_ns = *ptp_ns, .local_ns = *local_ns});
+}
+
+/// The PTP time when CLOCK_REALTIME reads @p now, through @p sample; no
+/// sample when the reading is no time or the PTP time cannot be formed.
+[[nodiscard]] auto ptp_time_at(NtpShmSample const& sample, timespec const& now) noexcept -> StatusValue<int64_t>
+{
+    auto const now_ns = kernel_time_ns(now.tv_sec, now.tv_nsec);
+    auto const ptp_ns = now_ns.has_value() ? time_through_pair_ns(sample.ptp_ns, sample.local_ns, *now_ns) : std::nullopt;
+    if (!ptp_ns.has_value()) {
+        return std::unexpected(make_error_code(NtpShmError::no_valid_sample));
+    }
+    return success(*ptp_ns);
 }
 
 }  // namespace
@@ -74,11 +92,11 @@ auto NtpShmReader::read_sample() const noexcept -> StatusValue<NtpShmSample>
             continue;
         }
 
-        NtpShmSample const sample = timestamps_of(*shm_);
+        auto const sample = timestamps_of(*shm_);
 
         int const c2 = shm_->count;
         if ((c2 == c1) && (shm_->valid != 0)) {
-            return success(sample);
+            return sample;
         }
     }
     return std::unexpected(make_error_code(NtpShmError::no_valid_sample));
@@ -91,13 +109,9 @@ auto NtpShmReader::get_ptp_time_ns() const noexcept -> StatusValue<int64_t>
         return forward_failure(sample_result);
     }
 
-    int64_t const offset_ns = sample_result->local_ns - sample_result->ptp_ns;
-
     timespec now{};
     ::clock_gettime(CLOCK_REALTIME, &now);
-    int64_t const now_ns = (static_cast<int64_t>(now.tv_sec) * NS_PER_SEC) + now.tv_nsec;
-
-    return success(now_ns - offset_ns);
+    return ptp_time_at(*sample_result, now);
 }
 
 }  // namespace statusbar::gptp

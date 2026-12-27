@@ -37,6 +37,7 @@
 
 #if defined(__linux__)
 
+#    include "statusbar/gptp/gptp_ntpshm_values.hpp"
 #    include "statusbar/sg14/inplace_function.h"
 #    include "statusbar/status/status.hpp"
 
@@ -133,7 +134,8 @@ class NtpShmReader
 {
   public:
     /// Attach to NTP SHM segment (read-only)
-    /// @param segment Segment index (0 = NTP0, 1 = NTP1, etc.)
+    /// @param segment Segment index (0 = NTP0, 1 = NTP1, etc.); one that is
+    ///        no segment's index (is_ntpshm_segment()) is not attached to
     [[nodiscard]] static auto open(int segment = 0) noexcept -> StatusValue<NtpShmReader>;
 
     ~NtpShmReader() noexcept

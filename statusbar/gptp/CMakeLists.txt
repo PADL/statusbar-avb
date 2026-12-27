@@ -32,6 +32,7 @@ statusbar_add_module(
   statusbar::status
   statusbar::tsn
   TESTS
+  gptp_ntpshm_values_test.cpp
   gptp_servo_test.cpp
   gptp_slave_port_test.cpp
   gptp_slave_session_test.cpp

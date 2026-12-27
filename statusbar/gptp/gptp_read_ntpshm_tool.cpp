@@ -14,6 +14,7 @@
 #    include "gptp_ntpshm.hpp"
 
 #    include <cstdlib>
+#    include <optional>
 #    include <print>
 #    include <string_view>
 
@@ -41,6 +42,8 @@ void print_usage(FILE* out, char const* prog)
     std::println(out, "default 0 (key NTP0 = 0x{:08x}). --help prints this.", NTPSHM_KEY_BASE);
 }
 
+/// Prints @p sample and the PTP time now. Each of a sample's times is below
+/// 2^62 (NtpShmReader::read_sample), so their difference fits 64 bits.
 void print_times(NtpShmSample const& sample, int64_t const ptp_now_ns)
 {
     int64_t const offset_ns = sample.local_ns - sample.ptp_ns;
@@ -66,6 +69,18 @@ auto report(NtpShmReader& reader) -> int
     return 0;
 }
 
+/// Attaches to @p segment, an index a reader attaches to, and reports it.
+auto report_segment(int const segment) -> int
+{
+    auto reader_result = NtpShmReader::open(segment);
+    if (!reader_result) {
+        std::println(
+            stderr, "SHM segment 0x{:08x} not found. Is ptp4l running with clock_servo ntpshm?", NTPSHM_KEY_BASE + segment);
+        return 1;
+    }
+    return report(*reader_result);
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -74,14 +89,12 @@ int main(int argc, char** argv)
         print_usage(stdout, argv[0]);
         return 0;
     }
-    int const segment = (argc > 1) ? std::atoi(argv[1]) : 0;
-    auto reader_result = NtpShmReader::open(segment);
-    if (!reader_result) {
-        std::println(
-            stderr, "SHM segment 0x{:08x} not found. Is ptp4l running with clock_servo ntpshm?", NTPSHM_KEY_BASE + segment);
+    auto const segment = (argc > 1) ? ntpshm_segment_of(argv[1]) : std::optional<int>{0};
+    if (!segment.has_value()) {
+        std::println(stderr, "Error: segment is an index from 0 to {}", NTPSHM_MAX_SEGMENT);
         return 1;
     }
-    return report(*reader_result);
+    return report_segment(*segment);
 }
 
 #else
