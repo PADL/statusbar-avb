@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -570,6 +571,7 @@ void ControllerTuiApp::confirm_text_entry()
         entry_->text.clear();  // not a count of nanoseconds, or not a port and its mappings: start the line again
         return;
     }
+    owe_first_map_answer(*action);
     pending_actions_.push_back(*action);
     end_text_entry(sending_status());
 }
@@ -607,8 +609,17 @@ void ControllerTuiApp::read_audio_map_again(CommandCompletedEvent const& event)
 {
     auto const type = static_cast<uint16_t>((event.response[0] << 8U) | event.response[1]);
     auto const index = static_cast<uint16_t>((event.response[2] << 8U) | event.response[3]);
-    pending_actions_.push_back(
-        ControllerAction{.kind = ControllerActionKind::GetAudioMap, .request = map_request(event.entity_id, type, index, 0)});
+    ControllerAction const read{.kind = ControllerActionKind::GetAudioMap, .request = map_request(event.entity_id, type, index, 0)};
+    owe_first_map_answer(read);
+    pending_actions_.push_back(read);
+}
+
+void ControllerTuiApp::owe_first_map_answer(ControllerAction const& action) noexcept
+{
+    bool const first_map = (action.kind == ControllerActionKind::GetAudioMap) && (action.request.map_index == 0);
+    if (first_map && (first_map_reads_ < std::numeric_limits<uint32_t>::max())) {
+        ++first_map_reads_;
+    }
 }
 
 auto ControllerTuiApp::entity_name_of(ieee::Eui64 const& id) const -> std::string
@@ -626,7 +637,7 @@ void ControllerTuiApp::show_audio_map(CommandCompletedEvent const& event)
 {
     std::span<uint8_t const> const data{event.response.data(), event.response.size()};
     auto const header = audio_map_header_of(data);
-    if (!header.has_value()) {
+    if ((!header.has_value()) || (!takes_map_answer(event.entity_id, *header))) {
         return;
     }
     open_map_view(event.entity_id, *header);
@@ -634,11 +645,27 @@ void ControllerTuiApp::show_audio_map(CommandCompletedEvent const& event)
     ask_for_next_map(event.entity_id, *header);
 }
 
+auto ControllerTuiApp::shows_map_of(ieee::Eui64 const& entity, uint16_t const port_type, uint16_t const port_index) const noexcept
+    -> bool
+{
+    return shown_map_ && (shown_map_->entity_id == entity) && (shown_map_->port_type == port_type) &&
+        (shown_map_->port_index == port_index);
+}
+
+auto ControllerTuiApp::takes_map_answer(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header) -> bool
+{
+    bool const shown = shows_map_of(entity, header.descriptor_type.get(), header.descriptor_index.get());
+    bool const taken = map_answer_is_taken(header.map_index.get(), first_map_reads_, shown ? shown_map_->asked_map : std::nullopt);
+    if (taken && (header.map_index.get() == 0)) {
+        --first_map_reads_;
+    }
+    return taken;
+}
+
 void ControllerTuiApp::open_map_view(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header)
 {
     ShownMap const map{.entity_id = entity, .port_type = header.descriptor_type.get(), .port_index = header.descriptor_index.get()};
-    bool const same = shown_map_ && (shown_map_->entity_id == entity) && (shown_map_->port_type == map.port_type) &&
-        (shown_map_->port_index == map.port_index);
+    bool const same = shows_map_of(entity, map.port_type, map.port_index);
     // Map 0 starts the view; a later map belongs to the view of its port, and to no other.
     if ((header.map_index.get() != 0) && same && entity_detail_) {
         return;
@@ -669,11 +696,12 @@ void ControllerTuiApp::add_map_lines(atdecc::aem::AemAudioMapResponseHeader cons
 
 void ControllerTuiApp::ask_for_next_map(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header)
 {
-    auto const next = static_cast<uint16_t>(header.map_index.get() + 1);
-    if (next < header.number_of_maps.get()) {
+    auto const next = map_after(header.map_index.get(), header.number_of_maps.get());
+    shown_map_->asked_map = next;
+    if (next) {
         pending_actions_.push_back(ControllerAction{
             .kind = ControllerActionKind::GetAudioMap,
-            .request = map_request(entity, header.descriptor_type.get(), header.descriptor_index.get(), next)});
+            .request = map_request(entity, header.descriptor_type.get(), header.descriptor_index.get(), *next)});
     }
 }
 
@@ -1186,7 +1214,7 @@ auto format_header_row(StreamRow const& row, int width) -> std::string
 }
 
 auto format_stream_row(StreamRow const& row, bool is_cursor, bool is_pending, int width) -> std::string
-{
+{  // NOLINT(statusbar-block-statements) a long block that waits for a split
     char kind_char = (row.kind == StreamRowKind::Talker) ? 'T' : 'L';
     // Layout: "  > * Tnn  stream_name  format"
     // Indented under its header. Prefix "  > * Tnn  " = 11 chars.
@@ -1205,7 +1233,7 @@ auto format_stream_row(StreamRow const& row, bool is_cursor, bool is_pending, in
         if (sname.size() > name_cap) {
             sname.resize(name_cap);
         }
-        size_t const fmt_cap = static_cast<size_t>(remaining) - sname.size() - 2;  // -2 for separator
+        size_t const fmt_cap = stream_row_format_columns(static_cast<size_t>(remaining), sname.size());
         if (fmt.size() > fmt_cap) {
             fmt.resize(fmt_cap);
         }

@@ -1480,11 +1480,163 @@ TEST(controller_app_maps, a_line_that_is_no_port_and_mappings_sends_nothing_and_
     }
 }
 
-TEST(controller_app_maps, an_audio_map_the_entity_answered_is_shown_and_its_later_maps_are_asked_for)
+/// Have @p app ask for the first audio map of port 0 of the entity under the cursor, as 'm' and
+/// Enter do, and take the read away: the view then takes one answer of a first map.
+void ask_for_a_map(ControllerTuiApp& app)
+{
+    app.handle_key('m');
+    app.handle_key(KEY_ENTER);
+    (void)app.take_pending_actions();
+}
+
+/// A GET_AUDIO_MAP answer of STREAM_PORT_INPUT 1 of Both C: map @p map_index of @p number_of_maps,
+/// with one mapping.
+auto map_answer(uint16_t const map_index, uint16_t const number_of_maps) -> CommandCompletedEvent
+{
+    auto const high = [](uint16_t const v) { return static_cast<uint8_t>(v >> 8U); };
+    auto const low = [](uint16_t const v) { return static_cast<uint8_t>(v & 0xFFU); };
+    return completed(
+        BOTH_C,
+        atdecc::AEM_COMMAND_GET_AUDIO_MAP,
+        atdecc::AEM_STATUS_SUCCESS,
+        {0x00,
+         0x0e,
+         0x00,
+         0x01,
+         high(map_index),
+         low(map_index),
+         high(number_of_maps),
+         low(number_of_maps),
+         0x00,
+         0x01,
+         0x00,
+         0x00,
+         0,
+         1,
+         0,
+         1,
+         0,
+         0,
+         0,
+         0});
+}
+
+// The map after a map is the next index while the port has one; the map after map 65535 is none.
+TEST(controller_app_maps, the_map_after_a_map_is_none_at_the_last_map_and_at_the_last_index)
+{
+    EXPECT_TRUE(map_after(0, 2) == std::optional<uint16_t>{1});
+    EXPECT_FALSE(map_after(1, 2).has_value());
+    EXPECT_FALSE(map_after(0, 0).has_value());
+    EXPECT_TRUE(map_after(0xFFFD, 0xFFFF) == std::optional<uint16_t>{0xFFFE});
+    EXPECT_FALSE(map_after(0xFFFE, 0xFFFF).has_value());
+    EXPECT_FALSE(map_after(0xFFFF, 0xFFFF).has_value());
+    EXPECT_FALSE(map_after(0xFFFF, 1).has_value());
+}
+
+// A first map is taken only when a read of one is owed an answer; a later map only when it is the
+// one asked for.
+TEST(controller_app_maps, an_answer_is_taken_only_when_it_is_of_a_map_that_was_asked_for)
+{
+    EXPECT_TRUE(map_answer_is_taken(0, 1, std::nullopt));
+    EXPECT_TRUE(map_answer_is_taken(0, 2, std::optional<uint16_t>{1}));
+    EXPECT_FALSE(map_answer_is_taken(0, 0, std::nullopt));
+    EXPECT_FALSE(map_answer_is_taken(0, 0, std::optional<uint16_t>{1}));
+    EXPECT_TRUE(map_answer_is_taken(1, 0, std::optional<uint16_t>{1}));
+    EXPECT_FALSE(map_answer_is_taken(1, 0, std::optional<uint16_t>{2}));
+    EXPECT_FALSE(map_answer_is_taken(1, 5, std::nullopt));
+    EXPECT_FALSE(map_answer_is_taken(0xFFFF, 1, std::optional<uint16_t>{0}));
+}
+
+// An answer nobody asked for opens no view and asks for nothing.
+TEST(controller_app_maps, an_answer_of_a_first_map_that_was_not_asked_for_is_left_out)
 {
     ControllerTuiApp app{};
     app.update_entities(make_test_entities());
     (void)app.take_pending_actions();
+    app.handle_event(map_answer(0, 2));
+    EXPECT_TRUE((app.mode() == ControllerMode::Normal) && (app.entity_detail() == nullptr));
+    EXPECT_TRUE(app.take_pending_actions().empty());
+    // Two reads asked for: two answers are taken, and a third is not.
+    ask_for_a_map(app);
+    ask_for_a_map(app);
+    app.handle_event(map_answer(0, 1));
+    app.handle_event(map_answer(0, 1));
+    EXPECT_EQ(detail_lines(app).size(), size_t{2});
+    app.handle_key(KEY_ESCAPE);
+    app.handle_event(map_answer(0, 1));
+    EXPECT_TRUE(app.entity_detail() == nullptr);
+}
+
+// A stream row's format gets what the name and the two columns after it leave, and nothing in a
+// row too narrow for them: 1 - 0 - 2 and 2 - 1 - 2 are no column counts.
+TEST(controller_app_rows, a_row_too_narrow_for_a_name_and_its_separator_has_no_format_columns)
+{
+    EXPECT_EQ(stream_row_format_columns(20, 10), size_t{8});
+    EXPECT_EQ(stream_row_format_columns(3, 1), size_t{0});
+    EXPECT_EQ(stream_row_format_columns(2, 1), size_t{0});
+    EXPECT_EQ(stream_row_format_columns(1, 0), size_t{0});
+    EXPECT_EQ(stream_row_format_columns(2, 0), size_t{0});
+    EXPECT_EQ(stream_row_format_columns(4, 9), size_t{0});
+}
+
+// An answer that says it is map 65535 has no map after it: 65535 + 1 is not map 0, and the first
+// map is not read again.
+TEST(controller_app_maps, an_answer_of_map_65535_has_no_map_after_it_to_ask_for)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    ask_for_a_map(app);
+    app.handle_event(map_answer(0xFFFF, 1));
+    EXPECT_TRUE(app.take_pending_actions().empty());
+}
+
+// An entity that answers every read with the first map is asked for the second map once. Its
+// second answer is not the map asked for: nothing more is read and nothing is added to the view.
+TEST(controller_app_maps, an_entity_that_never_moves_on_from_the_first_map_is_not_read_without_end)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    ask_for_a_map(app);
+    app.handle_event(map_answer(0, 2));
+    auto const second = action_of(app.take_pending_actions(), ControllerActionKind::GetAudioMap);
+    EXPECT_TRUE(second.has_value() && (second->request.map_index == 1));
+    EXPECT_EQ(detail_lines(app).size(), size_t{2});
+    for (int i = 0; i < 3; ++i) {
+        app.handle_event(map_answer(0, 2));
+        EXPECT_TRUE(app.take_pending_actions().empty());
+        EXPECT_EQ(detail_lines(app).size(), size_t{2});
+    }
+}
+
+// An entity that answers every later read with the same later map: that map is taken once, the
+// one after it is asked for once, and a repeat of it adds no line and asks for nothing.
+TEST(controller_app_maps, an_entity_that_repeats_a_later_map_is_not_read_without_end)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    ask_for_a_map(app);
+    app.handle_event(map_answer(0, 3));
+    (void)app.take_pending_actions();
+    app.handle_event(map_answer(1, 3));
+    auto const third = action_of(app.take_pending_actions(), ControllerActionKind::GetAudioMap);
+    EXPECT_TRUE(third.has_value() && (third->request.map_index == 2));
+    EXPECT_EQ(detail_lines(app).size(), size_t{3});
+    for (int i = 0; i < 3; ++i) {
+        app.handle_event(map_answer(1, 3));
+        EXPECT_TRUE(app.take_pending_actions().empty());
+        EXPECT_EQ(detail_lines(app).size(), size_t{3});
+    }
+    // The map that was asked for is still taken when it comes, and ends the read.
+    app.handle_event(map_answer(2, 3));
+    EXPECT_EQ(detail_lines(app).size(), size_t{4});
+    EXPECT_TRUE(app.take_pending_actions().empty());
+}
+
+TEST(controller_app_maps, an_audio_map_the_entity_answered_is_shown_and_its_later_maps_are_asked_for)
+{
+    ControllerTuiApp app{};
+    app.update_entities(make_test_entities());
+    ask_for_a_map(app);
 
     // STREAM_PORT_INPUT 1 of Both C: map 0 of 2 with two mappings.
     app.handle_event(completed(
@@ -1526,6 +1678,7 @@ TEST(controller_app_maps, an_output_ports_map_reads_stream_from_cluster_and_an_e
 {
     ControllerTuiApp app{};
     app.update_entities(make_test_entities());
+    ask_for_a_map(app);
     app.handle_event(completed(
         TALKER_A, atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::AEM_STATUS_SUCCESS, {0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00,
                                                                                   0x01, 0x00, 0x01, 0x00, 0x00, 0,    0,
@@ -1536,6 +1689,8 @@ TEST(controller_app_maps, an_output_ports_map_reads_stream_from_cluster_and_an_e
 
     // A port with no mapping, of an entity the lists do not have: it is named by its ID.
     Eui64 const stranger{0x02, 0x00, 0x00, 0xff, 0xfe, 0x00, 0x00, 0x09};
+    app.handle_key(KEY_ESCAPE);
+    ask_for_a_map(app);
     app.handle_event(completed(
         stranger,
         atdecc::AEM_COMMAND_GET_AUDIO_MAP,
@@ -1584,10 +1739,13 @@ TEST(controller_app_maps, mappings_the_entity_took_have_their_ports_map_read_aga
     EXPECT_TRUE(app.take_pending_actions().empty());
 }
 
-TEST(controller_app_maps, a_later_map_of_another_port_than_the_one_shown_starts_its_own_view)
+// A later map is added to the view only when the view asked for it: one of another port than the
+// one shown is left out, and so is one that comes after the descriptors took the pane back.
+TEST(controller_app_maps, a_later_map_the_view_did_not_ask_for_is_left_out)
 {
     ControllerTuiApp app{};
     app.update_entities(make_test_entities());
+    ask_for_a_map(app);
     app.handle_event(
         completed(BOTH_C, atdecc::AEM_COMMAND_GET_AUDIO_MAP, atdecc::AEM_STATUS_SUCCESS, {0x00, 0x0e, 0x00, 0x01, 0x00, 0x00, 0x00,
                                                                                           0x02, 0x00, 0x01, 0x00, 0x00, 0,    1,
@@ -1599,15 +1757,18 @@ TEST(controller_app_maps, a_later_map_of_another_port_than_the_one_shown_starts_
                                                                                           0,    5,    0,    5,    0,    0}));
     EXPECT_TRUE(
         (detail_lines(app) ==
-         std::vector<std::string>{"Audio map of STREAM_PORT_INPUT 0", "  cluster 5 channel 0  <-  stream 0 channel 5"}));
-    // The descriptors of an entity take the pane back, and a map read after them starts anew.
+         std::vector<std::string>{"Audio map of STREAM_PORT_INPUT 1", "  cluster 0 channel 0  <-  stream 1 channel 1"}));
+    // The descriptors of an entity take the pane back: the map the view had asked for is no
+    // longer taken, and the pane keeps the descriptors.
     app.handle_event(EntityDetailReadyEvent{.detail = EntityDetail{.entity_id = BOTH_C, .name = "Both C", .lines = {}}});
-    app.handle_event(completed(
-        BOTH_C,
-        atdecc::AEM_COMMAND_GET_AUDIO_MAP,
-        atdecc::AEM_STATUS_SUCCESS,
-        {0x00, 0x0e, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00}));
-    EXPECT_TRUE((detail_lines(app) == std::vector<std::string>{"Audio map of STREAM_PORT_INPUT 0", "  (no mapping)"}));
+    app.handle_event(map_answer(1, 2));
+    EXPECT_TRUE((app.entity_detail() != nullptr) && (app.entity_detail()->name == "Both C"));
+    EXPECT_TRUE(detail_lines(app).empty());
+    // A first map that is asked for after them starts a view anew.
+    app.handle_key(KEY_ESCAPE);
+    ask_for_a_map(app);
+    app.handle_event(map_answer(0, 1));
+    EXPECT_EQ(detail_lines(app).size(), size_t{2});
 }
 
 TEST(controller_app_rows, stream_names_and_formats_in_rows)

@@ -17,6 +17,7 @@
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/tui/tui.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -56,6 +57,43 @@ struct TextEntry
     std::string text;                             ///< typed so far
     ControllerMode back{ControllerMode::Normal};  ///< the mode to return to
 };
+
+/// The columns a stream row has for its format, after a name of @p name_columns and the two
+/// columns between the name and the format. None when the row, as narrow as the terminal makes
+/// it, has no room for the name and those two.
+[[nodiscard]] constexpr auto stream_row_format_columns(size_t const row_columns, size_t const name_columns) noexcept -> size_t
+{
+    constexpr size_t SEPARATOR_COLUMNS = 2;
+    if ((name_columns > row_columns) || ((row_columns - name_columns) < SEPARATOR_COLUMNS)) {
+        return 0;
+    }
+    return row_columns - name_columns - SEPARATOR_COLUMNS;
+}
+
+/// The map after map @p map_index of a stream port with @p number_of_maps of them, or nothing
+/// when that was the last. Both numbers come from a GET_AUDIO_MAP answer, so the sum is formed
+/// in 32 bits: the map after map 65535 is no map, and never map 0.
+[[nodiscard]] constexpr auto map_after(uint16_t const map_index, uint16_t const number_of_maps) noexcept -> std::optional<uint16_t>
+{
+    uint32_t const next = uint32_t{map_index} + 1;
+    return (next < number_of_maps) ? std::optional{static_cast<uint16_t>(next)} : std::nullopt;
+}
+
+/// Whether the map view takes a GET_AUDIO_MAP answer that says it is of map @p answered. A first
+/// map is taken when a read of a first map is owed an answer. A later map is taken when it is the
+/// one the view asked for of the port it shows. Any other answer is of a map nobody asked for, and
+/// an entity that sends one is not read further.
+/// @param first_reads_owed How many reads of a first map have been asked for and not yet answered.
+/// @param asked_of_port The later map the view asked for of the answer's port; unset when the
+///        view shows another port, or asked for no later map.
+[[nodiscard]] constexpr auto map_answer_is_taken(
+    uint16_t const answered, uint32_t const first_reads_owed, std::optional<uint16_t> const asked_of_port) noexcept -> bool
+{
+    if (answered == 0) {
+        return first_reads_owed > 0;
+    }
+    return asked_of_port.has_value() && (*asked_of_port == answered);
+}
 
 /// Which pane currently has focus (cursor + key input).
 enum class Focus : uint8_t
@@ -149,14 +187,23 @@ class ControllerTuiApp
     /// A SET_NAME the entity took: its descriptor is read again, so the lists show the new name.
     void read_descriptor_again(CommandCompletedEvent const& event);
     /// A GET_AUDIO_MAP answer into the detail pane, one line a mapping: map 0 opens the view, a
-    /// later map of the same port is added to it, and the map after it is asked for.
+    /// later map of the same port is added to it, and the map after it is asked for. An answer
+    /// of a map that was not asked for is left out (map_answer_is_taken()).
     void show_audio_map(CommandCompletedEvent const& event);
+    /// Whether the map view takes the answer @p header is of; a first map that is taken is no
+    /// longer owed.
+    [[nodiscard]] auto takes_map_answer(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header) -> bool;
+    /// Whether the map view shows stream port (@p port_type, @p port_index) of @p entity.
+    [[nodiscard]] auto shows_map_of(ieee::Eui64 const& entity, uint16_t port_type, uint16_t port_index) const noexcept -> bool;
+    /// Count @p action as a read whose answer the map view will take, when it is a read of a first map.
+    void owe_first_map_answer(ControllerAction const& action) noexcept;
     /// Make the detail pane the map view of the port @p header names, unless it is that already
     /// and @p header is of a later map than the first.
     void open_map_view(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header);
     /// The mappings one GET_AUDIO_MAP answer carries, as lines of the map view; "(no mapping)" after the last map of a port with none.
     void add_map_lines(atdecc::aem::AemAudioMapResponseHeader const& header, std::span<uint8_t const> mappings);
-    /// GET_AUDIO_MAP of the map after the one @p header is of, when the port has one.
+    /// GET_AUDIO_MAP of the map after the one @p header is of, when the port has one. The view
+    /// then takes that map and no other.
     void ask_for_next_map(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header);
     /// An ADD_AUDIO_MAPPINGS or REMOVE_AUDIO_MAPPINGS the entity took: its port's map is read again.
     void read_audio_map_again(CommandCompletedEvent const& event);
@@ -270,9 +317,14 @@ class ControllerTuiApp
         ieee::Eui64 entity_id{};
         uint16_t port_type{0};
         uint16_t port_index{0};
-        uint16_t mappings{0};
+        /// Mappings listed so far: 65535 maps of one answer's worth each are far inside 32 bits.
+        uint32_t mappings{0};
+        /// The later map the view asked for and has not been answered; unset when it asked for none.
+        std::optional<uint16_t> asked_map;
     };
     std::optional<ShownMap> shown_map_;
+    /// Reads of a first map asked for and not yet answered.
+    uint32_t first_map_reads_{0};
     /// The status that arrived while a line was being typed: shown again when the entry ends.
     std::string status_behind_entry_;
     size_t detail_scroll_{0};
