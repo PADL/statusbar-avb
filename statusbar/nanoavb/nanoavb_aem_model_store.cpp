@@ -7,6 +7,8 @@
 #include "statusbar/nanoavb/nanoavb_aem_fingerprint.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 
@@ -26,19 +28,31 @@ bool write_file(std::string const& path, std::span<std::uint8_t const> bytes)
     return (fclose(f) == 0) && (n == bytes.size());
 }
 
-std::optional<std::vector<std::uint8_t>> read_file(std::string const& path)
+/// Everything left to read in @p f, nullopt when that is more than @p max_octets. No more than
+/// @p max_octets and one buffer are read from a file that holds more.
+std::optional<std::vector<std::uint8_t>> read_rest(FILE* const f, std::size_t const max_octets)
 {
-    FILE* f = fopen(path.c_str(), "rb");
+    std::vector<std::uint8_t> out;
+    std::array<std::uint8_t, 16384> buf{};
+    for (std::size_t n = fread(buf.data(), 1, buf.size(), f); n > 0; n = fread(buf.data(), 1, buf.size(), f)) {
+        // out never holds more than max_octets, so the room left does not wrap.
+        if (n > (max_octets - out.size())) {
+            return std::nullopt;
+        }
+        out.insert(out.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+    return out;
+}
+
+/// The whole of @p path, nullopt when it cannot be opened or holds more than @p max_octets.
+std::optional<std::vector<std::uint8_t>> read_file(std::string const& path, std::size_t const max_octets)
+{
+    FILE* const f = fopen(path.c_str(), "rb");
     if (f == nullptr) {
         return std::nullopt;
     }
-    std::vector<std::uint8_t> out;
-    char buf[16384];
-    std::size_t n = 0;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
-        out.insert(out.end(), buf, buf + n);
-    }
-    fclose(f);
+    auto out = read_rest(f, max_octets);
+    (void)fclose(f);  // read only: nothing a failed close could lose
     return out;
 }
 
@@ -113,7 +127,12 @@ std::vector<AemSymbol> parse_symbols(std::string_view text)
 }  // namespace
 
 AemModelStore::AemModelStore(std::string directory)
+    : AemModelStore{std::move(directory), DEFAULT_MAX_FILE_OCTETS}
+{}
+
+AemModelStore::AemModelStore(std::string directory, std::size_t const max_file_octets)
     : directory_(std::move(directory))
+    , max_file_octets_{max_file_octets}
 {
     std::error_code ec;
     fs::create_directories(directory_, ec);
@@ -168,12 +187,12 @@ bool AemModelStore::contains(std::string_view fingerprint) const
 
 std::optional<std::vector<std::uint8_t>> AemModelStore::load_blob(std::string_view fingerprint) const
 {
-    return read_file(blob_path(fingerprint));
+    return read_file(blob_path(fingerprint), max_file_octets_);
 }
 
 std::optional<std::vector<AemSymbol>> AemModelStore::load_symbols(std::string_view fingerprint) const
 {
-    auto bytes = read_file(symbols_path(fingerprint));
+    auto bytes = read_file(symbols_path(fingerprint), max_file_octets_);
     if (!bytes) {
         return std::nullopt;
     }
@@ -185,8 +204,9 @@ std::vector<std::string> AemModelStore::list() const
 {
     std::vector<std::string> out;
     std::error_code ec;
-    for (auto const& entry : fs::directory_iterator(directory_, ec)) {
-        auto path = entry.path();
+    // The walk is stepped with the error code: a directory that cannot be read on ends the list.
+    for (fs::directory_iterator entry{directory_, ec}; (!ec) && (entry != fs::directory_iterator{}); entry.increment(ec)) {
+        auto path = entry->path();
         if (path.extension() == ".aem") {
             out.push_back(path.stem().string());
         }

@@ -5,6 +5,7 @@
 
 #include "statusbar/nanoavb/nanoavb_aem_symbols.hpp"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>
@@ -25,7 +26,15 @@ namespace statusbar::nanoavb {
 class AemModelStore
 {
   public:
+    /// The most octets one file of the store is read to when the store's maker names no other
+    /// number. A stored model is a few hundred kilobytes; a file in the directory that holds more
+    /// than the ceiling is read as a file that is not there, and not taken into memory first.
+    static constexpr std::size_t DEFAULT_MAX_FILE_OCTETS = std::size_t{16} * 1024 * 1024;
+
     explicit AemModelStore(std::string directory);
+
+    /// A store that reads no file of more than @p max_file_octets.
+    AemModelStore(std::string directory, std::size_t max_file_octets);
 
     /// Fingerprints the descriptor set, writes the blob and its derived
     /// symbol table (skipping both when the fingerprint is already
@@ -49,6 +58,7 @@ class AemModelStore
     std::string symbols_path(std::string_view fingerprint) const;
 
     std::string directory_;
+    std::size_t max_file_octets_{DEFAULT_MAX_FILE_OCTETS};
 };
 
 }  // namespace statusbar::nanoavb

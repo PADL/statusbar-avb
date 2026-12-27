@@ -14,8 +14,12 @@
 
 #include <unistd.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <vector>
 
 using namespace statusbar;
 using namespace statusbar::atdecc::aem;
@@ -120,5 +124,64 @@ TEST(aem_model_store, a_symbol_line_with_a_number_past_16_bits_is_left_out)
 //
 // Test Runner
 //
+
+//
+// A file of the store is read only up to a ceiling
+//
+
+TEST(aem_model_store, a_blob_up_to_the_store_s_ceiling_is_loaded_and_one_octet_more_is_not)
+{
+    test::TempDir const dir{"aem-store-test"};
+    AemModelStore const store{dir.path().string(), 40000};
+    {
+        std::ofstream at{dir.path() / "at.aem", std::ios::binary};
+        at << std::string(40000, 'm');
+        std::ofstream past{dir.path() / "past.aem", std::ios::binary};
+        past << std::string(40001, 'm');
+    }
+    auto const loaded = store.load_blob("at");
+    EXPECT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded.value_or(std::vector<std::uint8_t>{}).size(), std::size_t{40000});
+    EXPECT_FALSE(store.load_blob("past").has_value());
+    EXPECT_FALSE(store.load_blob("absent").has_value());
+}
+
+TEST(aem_model_store, a_symbols_file_past_the_ceiling_is_not_loaded)
+{
+    test::TempDir const dir{"aem-store-test"};
+    {
+        std::ofstream out{dir.path() / "fp.symbols.tsv"};
+        out << "# aem-symbols v1\n"
+            << "0\t001a\t7\tcfg0/ctl:gain/0\tok\n"
+            << std::string(1000, '\n');
+    }
+    AemModelStore const roomy{dir.path().string(), 2000};
+    EXPECT_TRUE(roomy.load_symbols("fp").has_value());
+    AemModelStore const tight{dir.path().string(), 1000};
+    EXPECT_FALSE(tight.load_symbols("fp").has_value());
+}
+
+TEST(aem_model_store, a_store_made_without_a_number_reads_to_the_default_ceiling)
+{
+    test::TempDir const dir{"aem-store-test"};
+    AemModelStore const store{dir.path().string()};
+    {
+        std::ofstream at{dir.path() / "at.aem", std::ios::binary};
+        at << std::string(AemModelStore::DEFAULT_MAX_FILE_OCTETS, 'm');
+        std::ofstream past{dir.path() / "past.aem", std::ios::binary};
+        past << std::string(AemModelStore::DEFAULT_MAX_FILE_OCTETS + 1, 'm');
+    }
+    EXPECT_TRUE(store.load_blob("at").has_value());
+    EXPECT_FALSE(store.load_blob("past").has_value());
+    EXPECT_EQ(store.list().size(), std::size_t{2});
+}
+
+TEST(aem_model_store, the_list_of_a_directory_that_is_not_there_is_empty)
+{
+    test::TempDir const dir{"aem-store-test"};
+    AemModelStore const store{dir.path().string()};
+    std::filesystem::remove_all(dir.path());
+    EXPECT_TRUE(store.list().empty());
+}
 
 TEST_MAIN(statusbar_nanoavb, nanoavb_aem_model_store_test)
