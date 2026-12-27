@@ -3,11 +3,27 @@
 
 #include "statusbar/ptpclient/ptpclient_linuxptp.hpp"
 
+#include "statusbar/gptp/gptp_time_util.hpp"
 #include "statusbar/status/throw_or_abort.hpp"
 
 #if defined(__linux__)
 
 namespace statusbar::ptpclient {
+
+namespace {
+
+/// @p ts in nanoseconds since the epoch; result_out_of_range when the clock's
+/// reading is no time (gptp::is_kernel_time()).
+[[nodiscard]] auto time_of(timespec const& ts) noexcept -> StatusValue<int64_t>
+{
+    auto const ns = gptp::kernel_time_ns(ts.tv_sec, ts.tv_nsec);
+    if (!ns.has_value()) {
+        return failure(std::errc::result_out_of_range);
+    }
+    return success(*ns);
+}
+
+}  // namespace
 
 LinuxPtpClient::LinuxPtpClient(std::string_view device_path)
 {
@@ -104,10 +120,7 @@ auto LinuxPtpClient::get_time_ns() const noexcept -> StatusValue<int64_t>
         return failure(std::error_code(errno, std::system_category()));
     }
 
-    // Convert to nanoseconds since epoch
-    int64_t const ns = (static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL) + static_cast<int64_t>(ts.tv_nsec);
-
-    return success(ns);
+    return time_of(ts);
 }
 
 auto LinuxPtpClient::get_capabilities() const noexcept -> StatusValue<ptp_clock_caps>

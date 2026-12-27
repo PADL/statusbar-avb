@@ -15,6 +15,7 @@
 
 #if defined(__linux__)
 
+#    include "statusbar/gptp/gptp_time_util.hpp"
 #    include "statusbar/ptpclient/ptpclient_freq_ratio.hpp"
 
 #    include <fcntl.h>
@@ -38,9 +39,10 @@ clockid_t fd_to_clockid(int fd)
 {
     return static_cast<clockid_t>((~static_cast<unsigned>(fd) << 3) | 3u);
 }
-std::int64_t to_i64(timespec const& t)
+// A clock's reading in ns; nothing when it is no time (gptp::is_kernel_time()).
+std::optional<std::int64_t> to_i64(timespec const& t)
 {
-    return (static_cast<std::int64_t>(t.tv_sec) * 1'000'000'000LL) + t.tv_nsec;
+    return statusbar::gptp::kernel_time_ns(t.tv_sec, t.tv_nsec);
 }
 
 struct Reading
@@ -48,6 +50,23 @@ struct Reading
     std::int64_t offset_ns;  // PHC - GPS
     timespec gps;            // CLOCK_REALTIME bracket midpoint (for dt)
 };
+
+// The reading a PHC time between two CLOCK_REALTIME times makes; nothing when one of
+// the three is no time. Each time is below 2^62 ns, so the sum of two and the
+// difference of two fit 64 bits.
+std::optional<Reading> reading_of(
+    std::optional<std::int64_t> const g1, std::optional<std::int64_t> const p, std::optional<std::int64_t> const g2)
+{
+    if ((!g1.has_value()) || (!g2.has_value())) {
+        return std::nullopt;
+    }
+    if (!p.has_value()) {
+        return std::nullopt;
+    }
+    std::int64_t const mid = (*g1 + *g2) / 2;
+    timespec gps{.tv_sec = static_cast<time_t>(mid / 1'000'000'000LL), .tv_nsec = static_cast<long>(mid % 1'000'000'000LL)};
+    return Reading{.offset_ns = *p - mid, .gps = gps};
+}
 
 // Bracket the PHC read with two CLOCK_REALTIME reads; midpoint REALTIME so PHC
 // and GPS are aligned to within the (~us) bracket window.
@@ -59,9 +78,7 @@ std::optional<Reading> read_sample(int fd, clockid_t phc_clk)
         return std::nullopt;
     }
     clock_gettime(CLOCK_REALTIME, &g2);
-    std::int64_t const mid = (to_i64(g1) + to_i64(g2)) / 2;
-    timespec gps{.tv_sec = static_cast<time_t>(mid / 1'000'000'000LL), .tv_nsec = static_cast<long>(mid % 1'000'000'000LL)};
-    return Reading{.offset_ns = to_i64(p) - mid, .gps = gps};
+    return reading_of(to_i64(g1), to_i64(p), to_i64(g2));
 }
 
 double dt_seconds(timespec const& now, timespec const& prev)
@@ -241,11 +258,12 @@ int main(int argc, char** argv)
         return 0;
     }
     Options const o = parse_options(argc, argv);
-    // sample_hz drives 1e9/sample_hz (sleep) and 1.0/sample_hz (report accumulator);
-    // a non-positive value yields inf/an invalid tv_nsec, so the sleep returns EINVAL
-    // and the loop spins. Reject it up front.
-    if (o.sample_hz <= 0.0) {
-        std::fprintf(stderr, "Error: --sample-hz must be positive\n");
+    // sample_hz drives 1e9/sample_hz (sleep) and 1.0/sample_hz (report accumulator).
+    // The sleep is one of under a second, in whole nanoseconds: a rate of 1 Hz or
+    // less, one past 1 GHz, or no number gives a tv_nsec the sleep refuses or a long
+    // does not hold. Reject it up front.
+    if (!statusbar::ptpclient::is_sample_rate_hz(o.sample_hz)) {
+        std::fprintf(stderr, "Error: --sample-hz must be more than 1 and no more than 1e9\n");
         return 1;
     }
     int const fd = open(o.dev.c_str(), O_RDWR);

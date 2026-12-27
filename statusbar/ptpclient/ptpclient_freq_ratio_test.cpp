@@ -528,6 +528,21 @@ TEST(ratio_estimate, helpers)
     EXPECT_TRUE(std::fabs(e.phc_ns_per_sample(96000.0) - 10417.135) < 0.1);
 }
 
+// The tool sleeps 1e9 / rate nanoseconds between samples, as a long below a second.
+TEST(ptpclient_freq_ratio, a_sample_rate_is_more_than_1_hz_and_no_more_than_1_ghz)
+{
+    EXPECT_TRUE(is_sample_rate_hz(4.0));
+    EXPECT_TRUE(is_sample_rate_hz(1.5));
+    EXPECT_TRUE(is_sample_rate_hz(1e9));
+    EXPECT_FALSE(is_sample_rate_hz(1.0));  // a sleep of a whole second is not one below a second
+    EXPECT_FALSE(is_sample_rate_hz(0.0));
+    EXPECT_FALSE(is_sample_rate_hz(-4.0));
+    EXPECT_FALSE(is_sample_rate_hz(1e-10));  // 1e19 ns: past what a long holds
+    EXPECT_FALSE(is_sample_rate_hz(2e9));    // no whole nanosecond between samples
+    EXPECT_FALSE(is_sample_rate_hz(std::numeric_limits<double>::quiet_NaN()));
+    EXPECT_FALSE(is_sample_rate_hz(std::numeric_limits<double>::infinity()));
+}
+
 //
 // Main test runner
 //

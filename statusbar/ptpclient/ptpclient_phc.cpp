@@ -3,6 +3,8 @@
 
 #include "statusbar/ptpclient/ptpclient_phc.hpp"
 
+#include "statusbar/gptp/gptp_time_util.hpp"
+
 #if defined(__linux__)
 #    include "statusbar/net/net_socket.hpp"
 
@@ -24,11 +26,44 @@
 
 namespace statusbar::ptpclient {
 
+auto is_phc_bracket(PhcBracket const& bracket) noexcept -> bool
+{
+    return gptp::is_time_ns(bracket.before_ns) && gptp::is_time_ns(bracket.phc_ns) && gptp::is_time_ns(bracket.after_ns);
+}
+
+auto is_phc_reading(PhcReading const& reading) noexcept -> bool
+{
+    return gptp::is_time_ns(reading.raw_ns) && gptp::is_time_ns(reading.phc_ns) && gptp::is_time_ns(reading.width_ns);
+}
+
+auto bracket_of(
+    std::optional<int64_t> const before_ns, std::optional<int64_t> const phc_ns, std::optional<int64_t> const after_ns) noexcept
+    -> PhcBracket
+{
+    constexpr PhcBracket NOT_ORDERED{.before_ns = 1, .phc_ns = 0, .after_ns = 0};
+    if (!phc_ns.has_value()) {
+        return NOT_ORDERED;
+    }
+    bool const ends = before_ns.has_value() && after_ns.has_value();
+    return ends ? PhcBracket{.before_ns = *before_ns, .phc_ns = *phc_ns, .after_ns = *after_ns} : NOT_ORDERED;
+}
+
+auto reading_of(std::optional<int64_t> const raw_ns, std::optional<int64_t> const phc_ns) noexcept -> StatusValue<PhcReading>
+{
+    if ((!raw_ns.has_value()) || (!phc_ns.has_value())) {
+        return failure(std::errc::invalid_argument);
+    }
+    return PhcReading{.raw_ns = *raw_ns, .phc_ns = *phc_ns, .width_ns = 0};
+}
+
 auto narrowest_bracket(std::span<PhcBracket const> const brackets) noexcept -> std::optional<PhcReading>
 {
     std::optional<PhcReading> best;
     for (PhcBracket const& b : brackets) {
-        int64_t const width = b.after_ns - b.before_ns;
+        if (!is_phc_bracket(b)) {
+            continue;
+        }
+        int64_t const width = b.after_ns - b.before_ns;  // of two times: it fits
         if ((width < 0) || (best && (width >= best->width_ns))) {
             continue;
         }
@@ -40,6 +75,10 @@ auto narrowest_bracket(std::span<PhcBracket const> const brackets) noexcept -> s
 auto cross_timestamp(PhcReading const& first0, PhcReading const& phcd, PhcReading const& second0) noexcept
     -> StatusValue<PhcCrossSample>
 {
+    // Readings hold times, each below 2^62: no difference or sum of them here leaves 64 bits.
+    if (!std::ranges::all_of(std::array{first0, phcd, second0}, is_phc_reading)) {
+        return failure(std::errc::invalid_argument);
+    }
     int64_t const span = second0.raw_ns - first0.raw_ns;
     int64_t const into = phcd.raw_ns - first0.raw_ns;
     if ((span <= 0) || (into < 0) || (into > span)) {
@@ -124,14 +163,16 @@ struct SysOffsetExtended
 static_assert(sizeof(SysOffsetExtended) == sizeof(ptp_sys_offset_extended));
 static_assert(sizeof(clockid_t) == sizeof(unsigned int));
 
-[[nodiscard]] constexpr auto to_ns(ptp_clock_time const& t) noexcept -> int64_t
+/// @p t in ns; none when it is no time (gptp::is_kernel_time()).
+[[nodiscard]] constexpr auto to_ns(ptp_clock_time const& t) noexcept -> std::optional<int64_t>
 {
-    return (t.sec * NS_PER_SECOND) + t.nsec;
+    return gptp::kernel_time_ns(t.sec, t.nsec);
 }
 
-[[nodiscard]] auto to_ns(timespec const& t) noexcept -> int64_t
+/// @p t in ns; none when it is no time (gptp::is_kernel_time()).
+[[nodiscard]] auto to_ns(timespec const& t) noexcept -> std::optional<int64_t>
 {
-    return (static_cast<int64_t>(t.tv_sec) * NS_PER_SECOND) + t.tv_nsec;
+    return gptp::kernel_time_ns(t.tv_sec, t.tv_nsec);
 }
 
 /// The kernel's FD_TO_CLOCKID.
@@ -146,7 +187,7 @@ static_assert(sizeof(clockid_t) == sizeof(unsigned int));
     if (::ioctl(fd, PTP_SYS_OFFSET_PRECISE, &precise) != 0) {
         return failure(net::errno_code());
     }
-    return PhcReading{.raw_ns = to_ns(precise.sys_monoraw), .phc_ns = to_ns(precise.device), .width_ns = 0};
+    return reading_of(to_ns(precise.sys_monoraw), to_ns(precise.device));
 }
 
 /// The narrowest of @p brackets as a reading; invalid_argument when none is valid.
@@ -159,8 +200,8 @@ static_assert(sizeof(clockid_t) == sizeof(unsigned int));
     return *best;
 }
 
-/// CLOCK_MONOTONIC_RAW now, in ns.
-[[nodiscard]] auto monoraw_ns() noexcept -> int64_t
+/// CLOCK_MONOTONIC_RAW now, in ns; none when the reading is no time.
+[[nodiscard]] auto monoraw_ns() noexcept -> std::optional<int64_t>
 {
     timespec t{};
     ::clock_gettime(CLOCK_MONOTONIC_RAW, &t);
@@ -186,8 +227,7 @@ static_assert(sizeof(clockid_t) == sizeof(unsigned int));
     }
     std::array<PhcBracket, MAX_SAMPLES> brackets{};
     for (size_t i = 0; i < static_cast<size_t>(samples); ++i) {
-        brackets[i] =
-            PhcBracket{.before_ns = to_ns(offset.ts[i][0]), .phc_ns = to_ns(offset.ts[i][1]), .after_ns = to_ns(offset.ts[i][2])};
+        brackets[i] = bracket_of(to_ns(offset.ts[i][0]), to_ns(offset.ts[i][1]), to_ns(offset.ts[i][2]));
     }
     return best_of(std::span{brackets}.first(static_cast<size_t>(samples)));
 }
@@ -197,12 +237,12 @@ static_assert(sizeof(clockid_t) == sizeof(unsigned int));
     clockid_t const clock = fd_to_clockid(fd);
     std::array<PhcBracket, MAX_SAMPLES> brackets{};
     for (size_t i = 0; i < static_cast<size_t>(samples); ++i) {
-        int64_t const before_ns = monoraw_ns();
+        auto const before_ns = monoraw_ns();
         timespec phc{};
         if (::clock_gettime(clock, &phc) != 0) {
             return failure(net::errno_code());
         }
-        brackets[i] = PhcBracket{.before_ns = before_ns, .phc_ns = to_ns(phc), .after_ns = monoraw_ns()};
+        brackets[i] = bracket_of(before_ns, to_ns(phc), monoraw_ns());
     }
     return best_of(std::span{brackets}.first(static_cast<size_t>(samples)));
 }

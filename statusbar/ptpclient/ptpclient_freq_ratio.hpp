@@ -50,6 +50,13 @@ struct RatioEstimate
     [[nodiscard]] double phc_ns_per_sample(double fs) const { return r * 1e9 / fs; }
 };
 
+// Whether hz is a rate samples are taken at with one sleep of under a second, in whole
+// nanoseconds, between them: more than 1 Hz and no more than 1 GHz. A NaN is not.
+[[nodiscard]] constexpr bool is_sample_rate_hz(double const hz) noexcept
+{
+    return (hz > 1.0) && (hz <= 1e9);
+}
+
 // --- Sliding-window OLS slope of (PHC-GPS offset) vs GPS time ---
 class OlsRatioTracker
 {

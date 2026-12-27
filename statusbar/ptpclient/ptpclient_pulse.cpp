@@ -3,6 +3,8 @@
 
 #include "statusbar/ptpclient/ptpclient_pulse.hpp"
 
+#include "statusbar/gptp/gptp_time_util.hpp"
+
 #if defined(__linux__)
 #    include "statusbar/net/net_socket.hpp"
 
@@ -107,7 +109,10 @@ void ExttsReader::on_ready(int64_t const now_ns)
     for (size_t i = 0; i < count; ++i) {
         ptp_extts_event const& event = events.at(i);
         if ((event.index == channel_) && on_event_) {
-            on_event_((event.t.sec * SECOND_NS) + event.t.nsec, now_ns);
+            // An event whose time is no time (gptp::is_kernel_time()) is not told.
+            if (auto const at_ns = gptp::kernel_time_ns(event.t.sec, event.t.nsec); at_ns.has_value()) {
+                on_event_(*at_ns, now_ns);
+            }
         }
     }
 }

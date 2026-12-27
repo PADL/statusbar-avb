@@ -45,11 +45,30 @@ struct PhcCrossSample
     int64_t uncertainty_ns{0};
 };
 
-/// The narrowest well-ordered bracket of `brackets` as a reading; empty if none is ordered.
+/// Whether each of `bracket`'s three times is a time: 0 or later and before 2^62 ns
+/// (gptp::is_time_ns()), so that the difference of two of them fits 64 bits.
+[[nodiscard]] auto is_phc_bracket(PhcBracket const& bracket) noexcept -> bool;
+
+/// Whether `reading`'s two times are times as is_phc_bracket() takes them, and its width is one
+/// too: what narrowest_bracket() and reading_of() give.
+[[nodiscard]] auto is_phc_reading(PhcReading const& reading) noexcept -> bool;
+
+/// The bracket three times from the kernel make. With one that is no time (nullopt, as
+/// gptp::kernel_time_ns() gives it) the bracket is one narrowest_bracket() passes over.
+[[nodiscard]] auto bracket_of(
+    std::optional<int64_t> before_ns, std::optional<int64_t> phc_ns, std::optional<int64_t> after_ns) noexcept -> PhcBracket;
+
+/// A hardware cross-timestamp's two times from the kernel as a reading of no width;
+/// invalid_argument when one of them is no time.
+[[nodiscard]] auto reading_of(std::optional<int64_t> raw_ns, std::optional<int64_t> phc_ns) noexcept -> StatusValue<PhcReading>;
+
+/// The narrowest well-ordered bracket of `brackets` as a reading; empty if none is ordered. A
+/// bracket with a time that is no time (is_phc_bracket()) is passed over.
 [[nodiscard]] auto narrowest_bracket(std::span<PhcBracket const> brackets) noexcept -> std::optional<PhcReading>;
 
 /// PHC0 interpolated at `phcd`'s instant between `first0` and `second0`. Fails with
-/// invalid_argument unless first0.raw_ns <= phcd.raw_ns <= second0.raw_ns and first0 < second0.
+/// invalid_argument unless first0.raw_ns <= phcd.raw_ns <= second0.raw_ns and first0 < second0,
+/// and unless each of the three is a reading (is_phc_reading()).
 [[nodiscard]] auto cross_timestamp(PhcReading const& first0, PhcReading const& phcd, PhcReading const& second0) noexcept
     -> StatusValue<PhcCrossSample>;
 
