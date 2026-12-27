@@ -341,6 +341,7 @@ template <class FirstValue>
 [[nodiscard]] constexpr auto nth_value(std::span<uint8_t const> const first_value, uint16_t const index) noexcept -> FirstValue
 {
     FirstValue fv{};
+    // NOLINTNEXTLINE(statusbar-unchecked-calls) the caller tests the attribute length against FirstValue::LENGTH first
     (void)load_unchecked(first_value, &fv);
     for (uint16_t k = 0; k < index; ++k) {
         increment_first_value(fv);

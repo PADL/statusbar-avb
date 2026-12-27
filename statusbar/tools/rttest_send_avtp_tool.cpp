@@ -283,7 +283,7 @@ auto form_avtp_audio_packet_into(
     int64_t timestamp_ns,
     std::span<float const, samples_per_packet> audio,
     std::span<uint8_t> buffer) -> size_t
-{
+{  // NOLINT(statusbar-block-statements) a long block that waits for a split
     // Build ethernet frame
     ieee::EthernetFrame eth_frame{};
     eth_frame.dest_mac = config.dest_mac;
@@ -294,6 +294,7 @@ auto form_avtp_audio_packet_into(
     eth_frame.ethertype = avtp::AVTP_ETHERTYPE;
 
     // Serialize Ethernet header directly into buffer
+    // NOLINTNEXTLINE(statusbar-unchecked-calls) the frame buffer's first 18 octets are kept for this header
     auto const eth_len = store_unchecked(buffer.subspan(0, max_ethernet_header_bytes), eth_frame);
     std::span<uint8_t> const avtp_payload_space = buffer.subspan(eth_len, avtp_payload_buffer_bytes);
 

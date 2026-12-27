@@ -541,6 +541,7 @@ class MvrpParticipantT
         void value(mrp::PduVector const& vector, mrp::PduValue const& value)
         {
             VlanIdentifierFirstValue first{};
+            // NOLINTNEXTLINE(statusbar-unchecked-calls) read_pdu() hands over no first value shorter than its type's length
             (void)load_unchecked(vector.first_value, &first);
             participant.handle_rx_event(static_cast<uint16_t>(first.get_vid() + value.index), value.event, now);
         }

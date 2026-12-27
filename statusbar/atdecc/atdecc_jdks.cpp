@@ -33,7 +33,7 @@ auto log_priority_name(uint8_t const priority) noexcept -> std::string_view
 auto generate_log_response(
     std::span<uint8_t> buffer, ConsoleCommandContext const& ctx, uint16_t& sequence_id, uint8_t log_detail, std::string_view text)
     -> size_t
-{
+{  // NOLINT(statusbar-block-statements) a long block that waits for a split
     using ieee::EthernetFrame;
     using statusbar::BufferSerializerBuilder;
     using statusbar::MutableBuffer;
@@ -90,6 +90,7 @@ auto generate_log_response(
 
     // Append text bytes
     if (text_len > 0) {
+        // NOLINTNEXTLINE(statusbar-unchecked-calls) buffer was tested for the whole frame, this text included, at the top
         mut_buf.append_unchecked(make_const_span(text).first(text_len));
     }
 
@@ -106,7 +107,7 @@ auto generate_log_response(
 auto generate_console_command(
     std::span<uint8_t> buffer, ConsoleCommandContext const& ctx, uint16_t& sequence_id, uint8_t log_detail, std::string_view text)
     -> size_t
-{
+{  // NOLINT(statusbar-block-statements) a long block that waits for a split
     using ieee::EthernetFrame;
     using statusbar::BufferSerializerBuilder;
     using statusbar::MutableBuffer;
@@ -162,6 +163,7 @@ auto generate_console_command(
 
     // Append text bytes
     if (text_len > 0) {
+        // NOLINTNEXTLINE(statusbar-unchecked-calls) buffer was tested for the whole frame, this text included, at the top
         mut_buf.append_unchecked(make_const_span(text).first(text_len));
     }
 

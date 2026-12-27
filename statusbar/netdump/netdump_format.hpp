@@ -244,7 +244,7 @@ auto format_avtp_ethertype(OutputIt out, std::span<uint8_t const> payload) -> Ou
 
 /// Format an Ethernet frame to an output iterator
 template <typename OutputIt>
-auto format_frame(OutputIt out, std::span<uint8_t const> frame) -> OutputIt
+auto format_frame(OutputIt out, std::span<uint8_t const> const frame) -> OutputIt
 {
     using namespace ieee;
     using namespace ieee::protocols;

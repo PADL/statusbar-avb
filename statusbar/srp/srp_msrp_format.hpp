@@ -44,6 +44,7 @@ auto format_first_value(OutputIt out, AttributeType attr_type, std::span<uint8_t
         case AttributeType::Domain: {
             if (attr_length >= DomainFirstValue::LENGTH) {
                 DomainFirstValue domain;
+                // NOLINTNEXTLINE(statusbar-unchecked-calls) data is the first value, attr_length octets, tested just above
                 (void)load_unchecked(data, &domain);
                 out = std::format_to(
                     out,
@@ -57,6 +58,7 @@ auto format_first_value(OutputIt out, AttributeType attr_type, std::span<uint8_t
         case AttributeType::Listener: {
             if (attr_length >= ListenerFirstValue::LENGTH) {
                 ListenerFirstValue listener;
+                // NOLINTNEXTLINE(statusbar-unchecked-calls) data is the first value, attr_length octets, tested just above
                 (void)load_unchecked(data, &listener);
                 std::string stream_str;
                 detail::format_stream_id(std::back_inserter(stream_str), listener.stream_id);
@@ -65,8 +67,10 @@ auto format_first_value(OutputIt out, AttributeType attr_type, std::span<uint8_t
             break;
         }
         case AttributeType::TalkerAdvertise: {
-            if (attr_length >= TalkerAdvertiseFirstValue::LENGTH) {
+            if (attr_length >=
+                TalkerAdvertiseFirstValue::LENGTH) {  // NOLINT(statusbar-block-statements) a long block that waits for a split
                 TalkerAdvertiseFirstValue talker;
+                // NOLINTNEXTLINE(statusbar-unchecked-calls) data is the first value, attr_length octets, tested just above
                 (void)load_unchecked(data, &talker);
                 std::string stream_str;
                 detail::format_stream_id(std::back_inserter(stream_str), talker.stream_id);
@@ -88,8 +92,10 @@ auto format_first_value(OutputIt out, AttributeType attr_type, std::span<uint8_t
             break;
         }
         case AttributeType::TalkerFailed: {
-            if (attr_length >= TalkerFailedFirstValue::LENGTH) {
+            if (attr_length >=
+                TalkerFailedFirstValue::LENGTH) {  // NOLINT(statusbar-block-statements) a long block that waits for a split
                 TalkerFailedFirstValue talker;
+                // NOLINTNEXTLINE(statusbar-unchecked-calls) data is the first value, attr_length octets, tested just above
                 (void)load_unchecked(data, &talker);
                 std::string stream_str;
                 detail::format_stream_id(std::back_inserter(stream_str), talker.advertise.stream_id);

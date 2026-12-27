@@ -57,7 +57,8 @@ template <class Wire>
 [[nodiscard]] auto octets_of(Wire const& value) noexcept -> std::array<uint8_t, sizeof(Wire)>
 {
     std::array<uint8_t, sizeof(Wire)> octets{};
-    (void)store_unchecked(std::span<uint8_t>(octets), value);  // the array is the value's size
+    // NOLINTNEXTLINE(statusbar-unchecked-calls) the array is the value's size
+    (void)store_unchecked(std::span<uint8_t>(octets), value);
     return octets;
 }
 
@@ -65,7 +66,9 @@ template <class Wire>
 template <class Wire>
 void put(MutableBuffer& out, Wire const& value) noexcept
 {
-    (void)store_unchecked(out.span_of_available_space(sizeof(Wire)), value);  // the span is the value's size
+    // NOLINTNEXTLINE(statusbar-unchecked-calls) each step of the writer tests for the room before it puts
+    (void)store_unchecked(out.span_of_available_space(sizeof(Wire)), value);
+    // NOLINTNEXTLINE(statusbar-unchecked-calls) each step of the writer tests for the room before it puts
     (void)out.advance_unchecked(sizeof(Wire));
 }
 
@@ -75,6 +78,7 @@ inline void put_zeros(MutableBuffer& out, size_t const count) noexcept
     for (auto& octet : out.span_of_available_space(count)) {
         octet = 0;
     }
+    // NOLINTNEXTLINE(statusbar-unchecked-calls) each step of the writer tests for the room before it puts
     (void)out.advance_unchecked(count);
 }
 
@@ -218,6 +222,7 @@ class PduMessageWriter
     void put_vector_head(bool const leave_all, size_t const number_of_values, std::span<uint8_t const> const first_value) noexcept
     {
         detail_pdu_writer::put(out_, vector_header(leave_all, number_of_values));
+        // NOLINTNEXTLINE(statusbar-unchecked-calls) vector_fits() passed for this first value before the head is put
         out_.append_unchecked(first_value);
     }
 

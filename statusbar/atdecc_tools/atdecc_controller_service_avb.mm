@@ -104,6 +104,7 @@ auto snapshot_of(AVB17221Entity* entity) -> EntitySnapshot
     s.association_id = entity.associationID;
     s.local = entity.isLocalEntity;
     if (entity.macAddresses.count > 0) {
+        // NOLINTNEXTLINE(statusbar-unchecked-calls) the span is made of the six octets an AVBMACAddress holds
         (void)ieee::load_unchecked(std::span<uint8_t const>{entity.macAddresses[0].bytes, Eui48::LENGTH}, &s.mac);
     }
     return s;

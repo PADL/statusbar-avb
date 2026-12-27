@@ -44,7 +44,7 @@ auto format_hex_dump(OutputIt out, std::span<uint8_t const> data) -> OutputIt
 /// @param out Output iterator to write formatted text to
 /// @param payload Raw AVTP payload bytes starting at the subtype byte
 template <typename OutputIt>
-auto format_atdecc(OutputIt out, std::span<uint8_t const> payload) -> OutputIt
+auto format_atdecc(OutputIt out, std::span<uint8_t const> const payload) -> OutputIt
 {
     if (payload.empty()) {
         return std::format_to(out, "  AVTP payload empty\n");

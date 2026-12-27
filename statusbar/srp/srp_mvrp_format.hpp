@@ -32,6 +32,7 @@ struct MvrpText
     static auto format_first_value(OutputIt out, mrp::PduVector const& vector) -> OutputIt
     {
         VlanIdentifierFirstValue vlan;
+        // NOLINTNEXTLINE(statusbar-unchecked-calls) read_pdu() hands over no first value shorter than its type's length
         (void)load_unchecked(vector.first_value, &vlan);
         return std::format_to(out, "      VlanIdentifier: vid={}\n", vlan.get_vid());
     }

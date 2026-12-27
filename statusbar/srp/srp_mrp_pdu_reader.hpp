@@ -212,6 +212,7 @@ class Reader
     [[nodiscard]] constexpr auto message_at(size_t const pos) const noexcept -> PduMessage
     {
         AttributeListHeader header;
+        // NOLINTNEXTLINE(statusbar-unchecked-calls) each caller tests that a message header remains at pos
         (void)load_unchecked(pdu_.subspan(pos), &header);
         return PduMessage{.attribute_type = header.attribute_type.get(), .attribute_length = header.attribute_length.get()};
     }
@@ -340,6 +341,7 @@ class Reader
         PduMessage const& message, std::span<uint8_t const> const list, size_t const pos) noexcept -> PduVectorHeader
     {
         VectorAttributeHeader header;
+        // NOLINTNEXTLINE(statusbar-unchecked-calls) read_list() goes on only while a vector header remains at pos
         (void)load_unchecked(list.subspan(pos), &header);
         return PduVectorHeader{
             .attribute_type = message.attribute_type,
