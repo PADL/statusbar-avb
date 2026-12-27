@@ -9,6 +9,7 @@ statusbar_add_module(
   DEPS
   statusbar::avtp
   statusbar::buffer
+  statusbar::safe_arith
   statusbar::tsn
   TESTS
   avtp_tools_test.cpp)

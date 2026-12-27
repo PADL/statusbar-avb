@@ -21,6 +21,7 @@
 #include "statusbar/avtp/avtp_types.hpp"
 #include "statusbar/avtp_tools/avtp_audio_detect.hpp"
 #include "statusbar/avtp_tools/avtp_audio_stream_decoder.hpp"
+#include "statusbar/avtp_tools/avtp_number_text.hpp"
 #include "statusbar/config/config.hpp"
 #include "statusbar/pcap/pcap.hpp"
 #include "statusbar/status/catch_or_status.hpp"
@@ -53,38 +54,7 @@ struct ToolConfig
     bool verbose{true};
 };
 
-// Accumulates digits in the given base (10 or 16) into out. False at the
-// first character that is not a digit of that base.
-[[nodiscard]] auto parse_digits(std::string_view digits, int base, uint64_t& out) -> bool
-{
-    out = 0;
-    for (char const c : digits) {
-        int digit = -1;
-        if ((c >= '0') && (c <= '9')) {
-            digit = c - '0';
-        } else if ((base == 16) && (c >= 'a') && (c <= 'f')) {
-            digit = 10 + (c - 'a');
-        } else if ((base == 16) && (c >= 'A') && (c <= 'F')) {
-            digit = 10 + (c - 'A');
-        }
-        if ((digit < 0) || (digit >= base)) {
-            return false;
-        }
-        out = out * static_cast<uint64_t>(base) + static_cast<uint64_t>(digit);
-    }
-    return true;
-}
-
-[[nodiscard]] auto parse_hex_or_decimal_u64(std::string_view s, uint64_t& out) -> bool
-{
-    if (s.empty()) {
-        return false;
-    }
-    if ((s.size() > 2) && (s[0] == '0') && ((s[1] == 'x') || (s[1] == 'X'))) {
-        return parse_digits(s.substr(2), 16, out);
-    }
-    return parse_digits(s, 10, out);
-}
+using avtp_tools::parse_hex_or_decimal_u64;
 
 auto build_arg_specs(ToolConfig& c) -> args::ArgumentSpecs
 {

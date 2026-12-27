@@ -8,6 +8,7 @@
 #include "statusbar/avtp_tools/avtp_audio_detect.hpp"
 #include "statusbar/avtp_tools/avtp_audio_stream_decoder.hpp"
 #include "statusbar/avtp_tools/avtp_channel_interleaver.hpp"
+#include "statusbar/avtp_tools/avtp_number_text.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/test/test.hpp"
 #include "statusbar/tsn/tsn.hpp"
@@ -20,6 +21,32 @@
 #include <vector>
 
 using namespace statusbar::avtp_tools;
+
+// A number in decimal, or in hex after 0x, up to the largest 64 bits hold.
+TEST(avtp_number_text, a_number_that_fits_64_bits_is_read)
+{
+    using statusbar::avtp_tools::parse_hex_or_decimal_u64;
+    uint64_t value = 0;
+    EXPECT_TRUE(parse_hex_or_decimal_u64("4094", value) && (value == 4094));
+    EXPECT_TRUE(parse_hex_or_decimal_u64("0x91E0F000FE000001", value) && (value == 0x91E0'F000'FE00'0001ULL));
+    EXPECT_TRUE(parse_hex_or_decimal_u64("18446744073709551615", value) && (value == 0xFFFF'FFFF'FFFF'FFFFULL));
+    EXPECT_TRUE(parse_hex_or_decimal_u64("0xffffffffffffffff", value) && (value == 0xFFFF'FFFF'FFFF'FFFFULL));
+    EXPECT_FALSE(parse_hex_or_decimal_u64("", value));
+    EXPECT_FALSE(parse_hex_or_decimal_u64("12a", value));
+}
+
+// A number past 64 bits is no number: 2^64 + 1 is not 1, and a 17-digit hex stream ID is not the
+// stream its last 16 digits name.
+TEST(avtp_number_text, a_number_past_64_bits_is_refused)
+{
+    using statusbar::avtp_tools::parse_hex_or_decimal_u64;
+    uint64_t value = 0;
+    EXPECT_FALSE(parse_hex_or_decimal_u64("18446744073709551616", value));
+    EXPECT_FALSE(parse_hex_or_decimal_u64("18446744073709551617", value));
+    EXPECT_FALSE(parse_hex_or_decimal_u64("99999999999999999999999999", value));
+    EXPECT_FALSE(parse_hex_or_decimal_u64("0x191E0F000FE000001", value));
+    EXPECT_FALSE(parse_hex_or_decimal_u64("0x10000000000000000", value));
+}
 
 TEST(avtp_audio_detect, kind_name_matches_enum)
 {
