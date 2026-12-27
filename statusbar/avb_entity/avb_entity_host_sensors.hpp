@@ -37,6 +37,7 @@
 
 #include "statusbar/atdecc/atdecc_aem_control_values.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_bindings.hpp"
+#include "statusbar/safe_arith/safe_arith.hpp"
 
 #include <algorithm>
 #include <array>
@@ -119,7 +120,8 @@ inline constexpr size_t CPU_TIME_FIELDS_NEEDED = 4;
 inline constexpr size_t CPU_IDLE_FIELD = 3;
 inline constexpr size_t CPU_IOWAIT_FIELD = 4;
 
-/// The times the fields of one `cpu<N>` line add up to; nullopt for fewer fields than a line has.
+/// The times the fields of one `cpu<N>` line add up to; nullopt for fewer fields than a line has,
+/// and for fields whose sum 64 bits do not hold, which no kernel's counters are.
 [[nodiscard]] constexpr auto times_of_fields(std::string_view fields) noexcept -> std::optional<CpuTimes>
 {
     CpuTimes times{};
@@ -129,9 +131,12 @@ inline constexpr size_t CPU_IOWAIT_FIELD = 4;
         if (!field.has_value()) {
             break;
         }
+        if (!can_add(times.total, *field)) {
+            return std::nullopt;
+        }
         bool const idle = (taken == CPU_IDLE_FIELD) || (taken == CPU_IOWAIT_FIELD);
         times.total += *field;
-        times.busy += idle ? 0 : *field;
+        times.busy += idle ? 0 : *field;  // no more than the total, which fits
     }
     return taken >= CPU_TIME_FIELDS_NEEDED ? std::optional{times} : std::nullopt;
 }
@@ -187,7 +192,7 @@ inline constexpr int64_t ALL_OF_IT_MILLIPERCENT = 100'000;
 /// How busy a CPU was between two readings of its times, in thousandths of a percent, 0 to 100000:
 /// the share of the time that passed that it was not idle, to the nearest. nullopt when no time
 /// passed between them, or the counters went back (the CPU went offline and came back, and counts
-/// from nothing again).
+/// from nothing again), or so much time passed that the share cannot be formed in 64 bits.
 [[nodiscard]] constexpr auto cpu_usage_millipercent(CpuTimes const& before, CpuTimes const& now) noexcept -> std::optional<int64_t>
 {
     if ((now.total <= before.total) || (now.busy < before.busy)) {
@@ -196,7 +201,11 @@ inline constexpr int64_t ALL_OF_IT_MILLIPERCENT = 100'000;
     uint64_t const total = now.total - before.total;
     // More busy time than time is the counters read while they moved: all of it, and no more.
     uint64_t const busy = std::min(now.busy - before.busy, total);
-    return static_cast<int64_t>(((busy * static_cast<uint64_t>(ALL_OF_IT_MILLIPERCENT)) + (total / 2)) / total);
+    auto const scale = static_cast<uint64_t>(ALL_OF_IT_MILLIPERCENT);
+    if ((!can_multiply(busy, scale)) || (!can_add(busy * scale, total / 2))) {
+        return std::nullopt;
+    }
+    return static_cast<int64_t>(((busy * scale) + (total / 2)) / total);
 }
 
 namespace host_sensors_detail {

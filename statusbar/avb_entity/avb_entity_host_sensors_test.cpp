@@ -131,6 +131,28 @@ TEST(host_sensors_cpu, there_is_no_usage_when_no_time_passed_or_the_counters_wen
 // A reading goes into an INT16 item in the scale its control's units give: with a power of ten of -1
 // the item is tenths, the nearest of them, so a controller shows 318.8 for 3188. The reading is in
 // thousandths, whole numbers, and so is the arithmetic: a half goes away from nothing, every time.
+// A file that is not the kernel's can hold any numbers: fields whose sum wraps are no times, and two
+// readings too far apart for the share to be formed give no usage.
+TEST(host_sensors_cpu, times_and_a_usage_that_64_bits_do_not_hold_are_no_reading)
+{
+    auto const cpus = parse_proc_stat("cpu0 18446744073709551615 18446744073709551615 0 0\n"
+                                      "cpu1 18446744073709551615 0 0 0\n"
+                                      "cpu2 9223372036854775808 0 0 9223372036854775808\n");
+    EXPECT_FALSE(cpus.at(0).has_value());
+    EXPECT_TRUE(cpus.at(1).has_value() && (cpus.at(1)->total == 18446744073709551615ULL));
+    EXPECT_FALSE(cpus.at(2).has_value());
+
+    // 2e14 busy ticks times 100000 is past 64 bits.
+    EXPECT_FALSE(cpu_usage_millipercent({}, CpuTimes{.busy = 200'000'000'000'000, .total = 400'000'000'000'000}).has_value());
+    // The product fits and the half of the total added to it does not.
+    EXPECT_FALSE(
+        cpu_usage_millipercent({}, CpuTimes{.busy = 184'467'440'737'095, .total = 18'446'744'073'709'551'615ULL}).has_value());
+    // 1.84e14 ticks, some 58000 years of them, is still a share that is formed.
+    EXPECT_TRUE(
+        cpu_usage_millipercent({}, CpuTimes{.busy = 184'000'000'000'000, .total = 184'000'000'000'000}) == ALL_OF_IT_MILLIPERCENT);
+    EXPECT_TRUE(cpu_usage_millipercent({}, CpuTimes{.busy = 46'000'000'000'000, .total = 184'000'000'000'000}) == int64_t{25'000});
+}
+
 TEST(host_sensors, a_reading_is_the_nearest_whole_number_of_its_controls_scale)
 {
     EXPECT_EQ(reading_item(318'828, -1), int16_t{3188});
