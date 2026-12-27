@@ -156,10 +156,12 @@ auto acmp_command_response_to_pdu(AcmpCommandResponse const& resp, AcmpDu& pdu) 
 
 auto acmp_serialize_2016(AcmpCommandResponse const& resp, std::span<uint8_t> buffer) noexcept -> std::span<uint8_t const>
 {
+    if (buffer.size() < AcmpDu2021::LENGTH) {
+        return {};
+    }
     // UDP-encapsulated ACMP needs the extended IP fields; serialize the full PDU.
     if (resp.is_udp()) {
-        size_t const n = protocol::store_unchecked(buffer, resp);
-        return buffer.subspan(0, n);
+        return buffer.subspan(0, protocol::store_unchecked(buffer, resp));
     }
     // L2 ACMP: emit the pre-2021 56-byte (control_data_length=44) form for max
     // device interop. acmp_command_response_to_pdu copies the cdl header bytes
@@ -167,8 +169,7 @@ auto acmp_serialize_2016(AcmpCommandResponse const& resp, std::span<uint8_t> buf
     AcmpDu pdu{};
     acmp_command_response_to_pdu(resp, pdu);
     pdu.set_control_data_length(AcmpDu::DATA_LENGTH);
-    size_t const n = protocol::store_unchecked(buffer, pdu);
-    return buffer.subspan(0, n);
+    return buffer.subspan(0, protocol::store_unchecked(buffer, pdu));
 }
 
 }  // namespace statusbar::atdecc

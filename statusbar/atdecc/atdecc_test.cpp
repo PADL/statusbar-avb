@@ -1813,6 +1813,19 @@ TEST(acmp_l2_serialize, non_udp_emits_short_form)
     EXPECT_EQ(got.sequence_id.get(), 7);
 }
 
+TEST(acmp_l2_serialize, a_buffer_shorter_than_the_long_form_gets_nothing)
+{
+    AcmpCommandResponse resp;
+    resp.init_command(ACMP_MESSAGE_TYPE_CONNECT_TX_COMMAND);
+
+    std::array<uint8_t, AcmpDu2021::LENGTH> buf{};
+    buf.fill(0xA5);
+    auto wire = acmp_serialize_2016(resp, std::span<uint8_t>{buf}.first(AcmpDu2021::LENGTH - 1));
+
+    EXPECT_TRUE(wire.empty());
+    EXPECT_TRUE(std::ranges::all_of(buf, [](uint8_t const octet) { return octet == 0xA5; }));
+}
+
 TEST(acmp_l2_serialize, udp_emits_extended_form)
 {
     AcmpCommandResponse resp;
