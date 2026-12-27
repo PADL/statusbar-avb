@@ -40,6 +40,7 @@ statusbar_add_module(
   statusbar::checksum
   statusbar::ieee
   statusbar::ip
+  statusbar::safe_arith
   statusbar::sm
   statusbar::status
   statusbar::tsn

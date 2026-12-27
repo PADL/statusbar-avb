@@ -27,6 +27,7 @@
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/ieee/ieee_ethernet_format.hpp"
 #include "statusbar/pcap/pcap.hpp"
+#include "statusbar/safe_arith/safe_arith.hpp"
 #include "statusbar/status/catch_or_status.hpp"
 #include "statusbar/tsn/tsn_stream_id_format.hpp"
 
@@ -161,21 +162,21 @@ struct GptpClockState
             if ((hdr.sequence_id == last_sync_seq) && (payload.size() >= FollowUpMessage::LENGTH)) {
                 FollowUpMessage fup{};
                 span_load(fup, payload);
-                uint64_t const gptp_ns =
-                    (fup.precise_origin_timestamp.seconds() * 1'000'000'000ULL) + fup.precise_origin_timestamp.nanos();
-                int64_t const capture_ns = static_cast<int64_t>(last_sync_capture_us) * 1000;
-                offset_ns = static_cast<int64_t>(gptp_ns) - capture_ns;
-                has_offset = true;
+                auto const offset = avtp::capture_clock_offset_ns(
+                    fup.precise_origin_timestamp.seconds(), fup.precise_origin_timestamp.nanos(), last_sync_capture_us);
+                if (offset) {
+                    offset_ns = *offset;
+                    has_offset = true;
+                }
             }
         }
     }
 
-    [[nodiscard]] auto to_gptp_ns(uint64_t capture_time_us) const noexcept -> uint64_t
+    /// The gPTP time of a record captured at @p capture_time_us, the capture time itself until a
+    /// Follow_Up has set the offset. Nothing when the file's timestamp gives no usable time.
+    [[nodiscard]] auto to_gptp_ns(uint64_t capture_time_us) const noexcept -> std::optional<uint64_t>
     {
-        if (!has_offset) {
-            return capture_time_us * 1000;
-        }
-        return static_cast<uint64_t>((static_cast<int64_t>(capture_time_us) * 1000) + offset_ns);
+        return avtp::capture_time_with_offset_ns(capture_time_us, has_offset ? offset_ns : 0);
     }
 };
 
@@ -218,7 +219,8 @@ struct PcapLoopState
 }
 
 /// One captured frame, after its 802.1Q tag: gPTP feeds the clock, the wanted AVTPDUs
-/// go to @p on_avtp with the recovered gPTP time, everything else is counted and dropped.
+/// go to @p on_avtp with the recovered gPTP time, everything else is counted and dropped. So is
+/// a wanted AVTPDU whose record carries a timestamp no gPTP time can be had from.
 template <typename OnAvtp>
 void handle_capture_frame(
     RetransmitConfig const& cfg,
@@ -239,7 +241,9 @@ void handle_capture_frame(
         return;
     }
     ++st.stats.matched;
-    on_avtp(inner.payload, st.gptp.to_gptp_ns(capture_us), capture_us, writer);
+    if (auto const gptp_now = st.gptp.to_gptp_ns(capture_us); gptp_now) {
+        on_avtp(inner.payload, *gptp_now, capture_us, writer);
+    }
 }
 
 /// Common capture reading loop. Parses Ethernet headers (through any 802.1Q tag),
@@ -528,10 +532,11 @@ struct CrfRetransmitState
 
         in_ctx.process_packet(in_pdu, ts_data, [&](uint64_t, uint16_t) {});
 
-        // Anchor output to input timing on first packet
+        // Anchor output to input timing on first packet. A captured timestamp so large that the
+        // offset cannot be added to it anchors nothing.
         if (!out_ctx.started) {
             auto first_ts = crf_get_timestamp(ts_data, 0);
-            if (first_ts) {
+            if (first_ts && can_add(*first_ts, cfg.presentation_offset)) {
                 out_ctx.next_timestamp_ns = *first_ts + cfg.presentation_offset;
                 out_ctx.started = true;
             }

@@ -593,9 +593,12 @@ auto run_pcap_file(MonitorCore& core, std::string const& path) -> bool
                 return;
             }
             ++seen.avtp;
-            g_pcap_now_ns = static_cast<int64_t>(timestamp_us) * 1000;
-            core.dispatch_frame(g_pcap_now_ns, sa, std::span<uint8_t const>{payload.data(), payload.size()});
-            core.tick(g_pcap_now_ns);
+            // A record whose timestamp is past what the monitor's clock holds is left out.
+            if (auto const now_ns = avtp::capture_time_ns(timestamp_us); now_ns) {
+                g_pcap_now_ns = *now_ns;
+                core.dispatch_frame(g_pcap_now_ns, sa, std::span<uint8_t const>{payload.data(), payload.size()});
+                core.tick(g_pcap_now_ns);
+            }
         });
     if (!walk) {
         std::println(stderr, "Error: capture '{}', after {} packets: {}", path, seen.packets, walk.error().message());
