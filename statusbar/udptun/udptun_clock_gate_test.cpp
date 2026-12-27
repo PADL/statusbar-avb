@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -209,6 +210,23 @@ TEST(udptun_clock_gate, a_session_that_judges_no_clock_prints_no_line)
 {
     EXPECT_TRUE(line_of(ClockGate{}.report()).empty());
     EXPECT_TRUE(line_of(ClockReport{.has_link = true}).find("link unbounded") != std::string::npos);
+}
+
+// A limit is an option's value: any count of nanoseconds an int64_t holds is printed as itself,
+// rounded up to a tenth.
+TEST(udptun_clock_gate, the_report_line_prints_a_limit_of_any_size)
+{
+    ClockGate gate{ClockGate::Config{.has_link = true}};
+    (void)gate.judge(link_synced_at(0s), ClockQuality{}, raw(0s));
+    auto report = gate.report();
+    report.link_limit_ns = 922'337'203'685'478'000;  // times 10 it is past an int64_t
+    EXPECT_TRUE(line_of(report).find("(limit +/-922337203685.5 ms,") != std::string::npos);
+    report.link_limit_ns = std::numeric_limits<int64_t>::max();
+    EXPECT_TRUE(line_of(report).find("(limit +/-9223372036854.8 ms,") != std::string::npos);
+    report.link_limit_ns = 100'000;
+    EXPECT_TRUE(line_of(report).find("(limit +/-100.0 us,") != std::string::npos);
+    report.link_limit_ns = 1'470'001;
+    EXPECT_TRUE(line_of(report).find("(limit +/-1.5 ms,") != std::string::npos);
 }
 
 TEST_MAIN(statusbar_udptun, udptun_clock_gate_test)

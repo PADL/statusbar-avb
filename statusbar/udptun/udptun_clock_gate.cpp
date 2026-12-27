@@ -23,8 +23,11 @@ void print_accuracy(std::ostream& out, int64_t const accuracy_ns)
     }
     bool const in_ms = accuracy_ns >= 1'000'000;
     int64_t const unit_ns = in_ms ? 1'000'000 : 1'000;
-    int64_t const tenths = ((accuracy_ns * 10) + (unit_ns - 1)) / unit_ns;  // rounded up: a bound never reads low
-    std::format_to(Out{out}, "+/-{}.{} {}", tenths / 10, tenths % 10, in_ms ? "ms" : "us");
+    // Rounded up, a bound never reads low. The whole units and the rest of them are taken apart
+    // first, so that no step is larger than the bound itself, whatever an option made it.
+    int64_t const part_tenths = (((accuracy_ns % unit_ns) * 10) + (unit_ns - 1)) / unit_ns;  // 0 to 10
+    int64_t const units = (accuracy_ns / unit_ns) + (part_tenths / 10);
+    std::format_to(Out{out}, "+/-{}.{} {}", units, part_tenths % 10, in_ms ? "ms" : "us");
 }
 
 void print_tenths_of_seconds(std::ostream& out, int64_t const ns)
