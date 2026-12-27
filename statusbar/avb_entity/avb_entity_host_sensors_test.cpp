@@ -4,8 +4,11 @@
 #include "statusbar/avb_entity/avb_entity_host_sensors.hpp"
 
 #include "statusbar/test/test.hpp"
+#include "statusbar/test/test_temp_dir.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -254,6 +257,91 @@ TEST(host_sensors, a_file_that_is_not_there_gives_no_reading)
     EXPECT_FALSE(read_hwmon_temperature_millikelvin("/no/such/directory/hwmon", "cpu_thermal").has_value());
     EXPECT_TRUE(read_cpu_times("") == CpuTimesByNumber{});
     EXPECT_TRUE(read_cpu_times("/no/such/directory/stat") == CpuTimesByNumber{});
+}
+
+//
+// A file is read only up to a ceiling
+//
+
+namespace {
+
+// A file of `octets` octets of `fill` in a directory of the test's own, and its path.
+auto file_of(statusbar::test::TempDir const& dir, size_t const octets, char const fill = '7') -> std::string
+{
+    std::string const path = (dir.path() / "file").string();
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    out << std::string(octets, fill);
+    return path;
+}
+
+}  // namespace
+
+TEST(state_file_ceiling, a_file_up_to_the_ceiling_is_read_whole_and_one_octet_more_is_not_read)
+{
+    statusbar::test::TempDir const dir{"statusbar-state-file"};
+    auto const whole = listener_bindings_detail::read_file(file_of(dir, 1000), 1000);
+    EXPECT_TRUE(whole.has_value());
+    EXPECT_EQ(whole.value_or("").size(), size_t{1000});
+    EXPECT_FALSE(listener_bindings_detail::read_file(file_of(dir, 1001), 1000).has_value());
+    EXPECT_TRUE(listener_bindings_detail::read_file(file_of(dir, 0), 0).has_value());
+    EXPECT_FALSE(listener_bindings_detail::read_file(file_of(dir, 1), 0).has_value());
+}
+
+TEST(state_file_ceiling, the_ceiling_holds_at_the_edges_of_the_read_buffer)
+{
+    statusbar::test::TempDir const dir{"statusbar-state-file"};
+    EXPECT_TRUE(listener_bindings_detail::read_file(file_of(dir, 512), 512).has_value());
+    EXPECT_FALSE(listener_bindings_detail::read_file(file_of(dir, 513), 512).has_value());
+    EXPECT_TRUE(listener_bindings_detail::read_file(file_of(dir, 1024), 1024).has_value());
+    EXPECT_FALSE(listener_bindings_detail::read_file(file_of(dir, 1024), 1023).has_value());
+}
+
+TEST(state_file_ceiling, a_file_of_saved_state_is_held_to_its_own_ceiling)
+{
+    statusbar::test::TempDir const dir{"statusbar-state-file"};
+    EXPECT_TRUE(listener_bindings_detail::read_file(file_of(dir, listener_bindings_detail::MAX_STATE_FILE_OCTETS)).has_value());
+    EXPECT_FALSE(
+        listener_bindings_detail::read_file(file_of(dir, listener_bindings_detail::MAX_STATE_FILE_OCTETS + 1)).has_value());
+}
+
+TEST(state_file_ceiling, a_path_that_names_an_endless_device_is_given_up_at_the_ceiling)
+{
+    EXPECT_FALSE(listener_bindings_detail::read_file("/dev/zero", 4096).has_value());
+    EXPECT_FALSE(listener_bindings_detail::read_file("/dev/zero").has_value());
+}
+
+namespace {
+
+// A file that starts with `text` and is filled with `fill` to `octets` octets, and its path.
+auto file_starting(statusbar::test::TempDir const& dir, std::string_view const text, size_t const octets, char const fill)
+    -> std::string
+{
+    std::string const path = (dir.path() / "file").string();
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    out << text << std::string(octets - text.size(), fill);
+    return path;
+}
+
+}  // namespace
+
+TEST(state_file_ceiling, a_temperature_file_is_read_up_to_the_sensor_ceiling_and_no_further)
+{
+    statusbar::test::TempDir const dir{"statusbar-sensor-file"};
+    // A temperature and blank space after it: a file the parser takes at any length it is given.
+    EXPECT_TRUE(read_temperature_millikelvin(file_starting(dir, "45000\n", MAX_SENSOR_FILE_OCTETS, ' ')).has_value());
+    EXPECT_FALSE(read_temperature_millikelvin(file_starting(dir, "45000\n", MAX_SENSOR_FILE_OCTETS + 1, ' ')).has_value());
+    EXPECT_FALSE(read_temperature_millikelvin("/dev/zero").has_value());
+}
+
+TEST(state_file_ceiling, a_cpu_times_file_is_read_up_to_the_sensor_ceiling_and_no_further)
+{
+    statusbar::test::TempDir const dir{"statusbar-sensor-file"};
+    // One CPU's line and empty lines after it.
+    auto const at_the_ceiling = read_cpu_times(file_starting(dir, "cpu0 1 2 3 4 5 6 7 8\n", MAX_SENSOR_FILE_OCTETS, '\n'));
+    EXPECT_TRUE(at_the_ceiling[0].has_value());
+    auto const past_it = read_cpu_times(file_starting(dir, "cpu0 1 2 3 4 5 6 7 8\n", MAX_SENSOR_FILE_OCTETS + 1, '\n'));
+    EXPECT_FALSE(past_it[0].has_value());
+    EXPECT_FALSE(read_cpu_times("/dev/zero")[0].has_value());
 }
 
 TEST_MAIN(statusbar_avb_entity, avb_entity_host_sensors_test)

@@ -145,27 +145,44 @@ template <typename T>
     return bindings.try_push_back(*binding) != nullptr ? std::errc{} : std::errc::result_out_of_range;
 }
 
-/// Everything left to read in @p f.
-[[nodiscard]] inline auto read_rest(std::FILE* const f) -> std::string
+/// The most octets a file of saved state is read to. The files hold a line for each stream or
+/// each descriptor of one entity, a few kilobytes; a path that names something else, a device
+/// that never ends or a file left to grow, is not taken into memory to find that out.
+inline constexpr size_t MAX_STATE_FILE_OCTETS = size_t{1024} * 1024;
+
+/// Everything left to read in @p f, nullopt when that is more than @p max_octets. No more than
+/// @p max_octets and one buffer are read from a file that holds more.
+[[nodiscard]] inline auto read_rest(std::FILE* const f, size_t const max_octets) -> std::optional<std::string>
 {
     std::string text;
     char buf[512];
     for (size_t n = std::fread(buf, 1, sizeof(buf), f); n > 0; n = std::fread(buf, 1, sizeof(buf), f)) {
+        // text never holds more than max_octets, so the room left does not wrap.
+        if (n > (max_octets - text.size())) {
+            return std::nullopt;
+        }
         text.append(buf, n);
     }
     return text;
 }
 
-/// The whole of @p path, nullopt when it cannot be opened.
-[[nodiscard]] inline auto read_file(std::string const& path) -> std::optional<std::string>
+/// The whole of @p path, nullopt when it cannot be opened or holds more than @p max_octets.
+[[nodiscard]] inline auto read_file(std::string const& path, size_t const max_octets) -> std::optional<std::string>
 {
     std::FILE* const f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
         return std::nullopt;
     }
-    std::string text = read_rest(f);
+    auto text = read_rest(f, max_octets);
     (void)std::fclose(f);
     return text;
+}
+
+/// The whole of a file of saved state, nullopt when it cannot be opened or holds more than
+/// MAX_STATE_FILE_OCTETS.
+[[nodiscard]] inline auto read_file(std::string const& path) -> std::optional<std::string>
+{
+    return read_file(path, MAX_STATE_FILE_OCTETS);
 }
 
 /// Write @p text to @p tmp. False when any of it did not get there.

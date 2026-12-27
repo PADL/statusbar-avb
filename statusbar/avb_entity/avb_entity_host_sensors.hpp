@@ -281,11 +281,15 @@ namespace host_sensors_detail {
     return names;
 }
 
+/// The most octets a sensor's file is read to: a temperature, a monitor's name, or the CPU times
+/// in the form of /proc/stat. A file that holds more is read as a sensor that gives no value.
+inline constexpr size_t MAX_SENSOR_FILE_OCTETS = size_t{64} * 1024;
+
 /// The temperature the file @p path holds, in thousandths of a kelvin; nullopt when there is no such
 /// file or it does not hold a temperature.
 [[nodiscard]] inline auto read_temperature_millikelvin(std::string const& path) -> std::optional<int64_t>
 {
-    auto const text = listener_bindings_detail::read_file(path);
+    auto const text = listener_bindings_detail::read_file(path, MAX_SENSOR_FILE_OCTETS);
     auto const millidegrees = text.has_value() ? parse_millidegrees_celsius(*text) : std::nullopt;
     return millidegrees.has_value() ? std::optional{millikelvin_of(*millidegrees)} : std::nullopt;
 }
@@ -297,7 +301,7 @@ namespace host_sensors_detail {
     std::error_code ignored{};
     std::filesystem::directory_iterator monitors{hwmon_dir, ignored};
     for (; (!name.empty()) && (!ignored) && (monitors != std::filesystem::directory_iterator{}); monitors.increment(ignored)) {
-        auto const said = listener_bindings_detail::read_file((monitors->path() / "name").string());
+        auto const said = listener_bindings_detail::read_file((monitors->path() / "name").string(), MAX_SENSOR_FILE_OCTETS);
         if (said.has_value() && (trimmed(*said) == name)) {
             return (monitors->path() / "temp1_input").string();
         }
@@ -317,7 +321,7 @@ namespace host_sensors_detail {
 /// The CPU times the file @p path holds, in the form of /proc/stat; every CPU nullopt when there is no such file.
 [[nodiscard]] inline auto read_cpu_times(std::string const& path) -> CpuTimesByNumber
 {
-    auto const text = listener_bindings_detail::read_file(path);
+    auto const text = listener_bindings_detail::read_file(path, MAX_SENSOR_FILE_OCTETS);
     return text.has_value() ? parse_proc_stat(*text) : CpuTimesByNumber{};
 }
 
