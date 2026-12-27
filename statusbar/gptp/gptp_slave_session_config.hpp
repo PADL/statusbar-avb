@@ -15,6 +15,24 @@
 
 namespace statusbar::gptp {
 
+/// The largest fixed error and the largest manual peer delay an option gives a session: one second
+/// each, far past any link's, and small enough that a sum with a time or a measured error is in range.
+inline constexpr int64_t MAX_FIXED_ERROR_NS = 1'000'000'000;
+inline constexpr int64_t MAX_MANUAL_PEER_DELAY_NS = 1'000'000'000;
+
+/// Whether @p ns is a fixed error an option may give. One below zero counts as none, as before.
+[[nodiscard]] constexpr auto fixed_error_in_range(int64_t const ns) noexcept -> bool
+{
+    return ns <= MAX_FIXED_ERROR_NS;
+}
+
+/// Whether @p ns is a manual peer delay an option may give. One below zero asks for the measured
+/// delay, as before.
+[[nodiscard]] constexpr auto manual_peer_delay_in_range(int64_t const ns) noexcept -> bool
+{
+    return ns <= MAX_MANUAL_PEER_DELAY_NS;
+}
+
 struct SlaveSessionConfig
 {
     std::string interface{"eth0"};

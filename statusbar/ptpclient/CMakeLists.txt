@@ -40,6 +40,7 @@ statusbar_add_module(
   ptpclient_phc_servo_test.cpp
   ptpclient_phc_test.cpp
   ptpclient_pulse_test.cpp
+  ptpclient_setup_test.cpp
   ptpclient_tai_translator_test.cpp
   ptpclient_test.cpp
   ptpclient_timer_test.cpp

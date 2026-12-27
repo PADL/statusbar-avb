@@ -3,6 +3,7 @@
 
 #include "statusbar/gptp/gptp_time_bridge.hpp"
 
+#include "statusbar/gptp/gptp_slave_session_config.hpp"
 #include "statusbar/gptp/gptp_time_bridge_test_support.hpp"
 #include "statusbar/test/test.hpp"
 
@@ -222,6 +223,32 @@ TEST(gptp_time_bridge_quality, the_hardwares_own_error_is_added_to_both_bounds)
     negative.fixed_error_ns = -80;
     (void)run_syncs(negative, 20 * 8, 30.0, no_jitter);
     EXPECT_TRUE(negative.quality().bound_at_sync == plain.quality().bound_at_sync);
+}
+
+// The fixed error is a setting: one that 64 bits do not hold together with a miss leaves the lines
+// with no bound, which no accuracy limit takes.
+TEST(gptp_time_bridge_quality, a_fixed_error_that_cannot_be_added_to_a_miss_leaves_no_bound)
+{
+    GptpTimeBridge bridge{};
+    bridge.fixed_error_ns = std::numeric_limits<int64_t>::max();
+    (void)run_syncs(bridge, 20 * 8, 30.0, [](int const i) { return int64_t{(i % 2) * 100}; });
+    EXPECT_TRUE(bridge.quality().bound_at_sync == realtime::UNBOUNDED_ACCURACY);
+    EXPECT_TRUE(bridge.offset_quality().bound_at_sync == realtime::UNBOUNDED_ACCURACY);
+}
+
+TEST(gptp_slave_session_config, a_fixed_error_and_a_manual_peer_delay_are_no_more_than_a_second)
+{
+    EXPECT_TRUE(gptp::fixed_error_in_range(0));
+    EXPECT_TRUE(gptp::fixed_error_in_range(-80));  // counts as none
+    EXPECT_TRUE(gptp::fixed_error_in_range(gptp::MAX_FIXED_ERROR_NS));
+    EXPECT_FALSE(gptp::fixed_error_in_range(gptp::MAX_FIXED_ERROR_NS + 1));
+    EXPECT_FALSE(gptp::fixed_error_in_range(std::numeric_limits<int64_t>::max()));
+
+    EXPECT_TRUE(gptp::manual_peer_delay_in_range(-1));  // the measured delay
+    EXPECT_TRUE(gptp::manual_peer_delay_in_range(500'000));
+    EXPECT_TRUE(gptp::manual_peer_delay_in_range(gptp::MAX_MANUAL_PEER_DELAY_NS));
+    EXPECT_FALSE(gptp::manual_peer_delay_in_range(gptp::MAX_MANUAL_PEER_DELAY_NS + 1));
+    EXPECT_FALSE(gptp::manual_peer_delay_in_range(std::numeric_limits<int64_t>::max()));
 }
 
 TEST(gptp_time_bridge_quality, the_deployment_sets_the_drift_it_coasts_at)

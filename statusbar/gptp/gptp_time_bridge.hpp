@@ -96,6 +96,7 @@
 #include "statusbar/itc/itc_seqlock_value.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/realtime/realtime_clock_line.hpp"
+#include "statusbar/safe_arith/safe_arith.hpp"
 #include "statusbar/sg14/inplace_function.h"
 
 #include <algorithm>
@@ -619,12 +620,19 @@ struct GptpTimeBridge
     /// The configured fixed error, never negative.
     [[nodiscard]] auto fixed_error() const noexcept -> int64_t { return fixed_error_ns > 0 ? fixed_error_ns : 0; }
 
+    /// The bound a worst miss of @p miss_ns and the fixed error make together; no bound when 64
+    /// bits do not hold their sum.
+    [[nodiscard]] auto bound_of(int64_t const miss_ns) const noexcept -> realtime::Nanoseconds
+    {
+        return can_add(miss_ns, fixed_error()) ? realtime::Nanoseconds{miss_ns + fixed_error()} : realtime::UNBOUNDED_ACCURACY;
+    }
+
     /// The rated line's quality as of the anchor at @p anchor_app_ns.
     [[nodiscard]] auto rated_quality(int64_t const anchor_app_ns) const noexcept -> realtime::ClockQuality
     {
         return {
             .synced_at = realtime::MonotonicRawClock::from_ns(anchor_app_ns),
-            .bound_at_sync = realtime::Nanoseconds{worst_miss_ns(&Anchor::miss_ns) + fixed_error()},
+            .bound_at_sync = bound_of(worst_miss_ns(&Anchor::miss_ns)),
             .epoch = epoch_,
             .drift_bound_ppb = std::max(holdover_drift_ppb, rate_spread_ppb()),
             .time_source = time_source};
@@ -638,7 +646,7 @@ struct GptpTimeBridge
         int64_t const ppt = rate_offset_ppt_.load(std::memory_order_relaxed);
         int64_t const drift_ppb = int64_t{rated.drift_bound_ppb} + (((ppt < 0 ? -ppt : ppt) + 999) / 1000);
         realtime::ClockQuality quality = rated;
-        quality.bound_at_sync = realtime::Nanoseconds{worst_miss_ns(&Anchor::offset_miss_ns) + fixed_error()};
+        quality.bound_at_sync = bound_of(worst_miss_ns(&Anchor::offset_miss_ns));
         quality.drift_bound_ppb = drift_ppb > int64_t{UINT32_MAX} ? UINT32_MAX : static_cast<uint32_t>(drift_ppb);
         return quality;
     }

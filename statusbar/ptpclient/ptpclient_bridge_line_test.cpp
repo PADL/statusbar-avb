@@ -117,6 +117,18 @@ TEST(ptp_bridge_phc_line, it_carries_the_fitted_rate_where_the_old_forms_round_i
     EXPECT_TRUE((bridge.phc_line().load().quality.bound_at_sync + Nanoseconds{10}) <= bridge.quality().bound_at_sync);
 }
 
+// The fixed error is a setting: one that 64 bits do not hold together with what was measured
+// leaves the bridge and its line with no bound, which no accuracy limit takes.
+TEST(ptp_bridge_phc_line, a_fixed_error_that_cannot_be_added_to_what_was_measured_leaves_no_bound)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params().with_fixed_error_ns(std::numeric_limits<int64_t>::max()));
+    ToldPhc phc{.ppm = 37};
+    feed(bridge, state, phc, 64);
+    EXPECT_TRUE(bridge.quality().bound_at_sync == statusbar::realtime::UNBOUNDED_ACCURACY);
+    EXPECT_TRUE(bridge.phc_line().load().quality.bound_at_sync == statusbar::realtime::UNBOUNDED_ACCURACY);
+}
+
 TEST(ptp_bridge_phc_line, its_quality_is_the_bridges_measured_against_the_line)
 {
     PtpTimeBridge bridge;

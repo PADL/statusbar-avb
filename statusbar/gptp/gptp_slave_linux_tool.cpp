@@ -32,6 +32,7 @@
 #    include <print>
 #    include <span>
 #    include <string>
+#    include <string_view>
 
 using namespace statusbar;
 using namespace statusbar::gptp;
@@ -147,9 +148,22 @@ void resolve_config(Config& config)
     config.profile = (config.profile_str == "automotive") ? Profile::AvnuAutomotive : Profile::Standard;
 }
 
+/// The first option of @p cli whose value is outside the range it can have
+/// (gptp_slave_session_config.hpp), or none.
+auto option_out_of_range(Config const& cli) -> std::optional<std::string_view>
+{
+    if (!manual_peer_delay_in_range(cli.manual_peer_delay_ns)) {
+        return std::string_view{"manual-peer-delay"};
+    }
+    if (!fixed_error_in_range(cli.fixed_error_ns)) {
+        return std::string_view{"fixed-error-ns"};
+    }
+    return std::nullopt;
+}
+
 /// Parse the command line into @p cli and resolve its derived fields. Gives
 /// the exit code when the program ends here: 0 after a built-in command such
-/// as --help, 1 after a bad argument.
+/// as --help, 1 after a bad argument or an option outside its range.
 auto parse_command_line(int argc, char** argv, Config& cli) -> std::optional<int>
 {
     auto specs = build_arg_specs(cli);
@@ -158,6 +172,10 @@ auto parse_command_line(int argc, char** argv, Config& cli) -> std::optional<int
         return statusbar::config::handled_builtin_command(cli_result) ? 0 : 1;
     }
     resolve_config(cli);
+    if (auto const named = option_out_of_range(cli); named.has_value()) {
+        std::println(stderr, "Error: --{} has a value outside the range it can have", *named);
+        return 1;
+    }
     return std::nullopt;
 }
 

@@ -390,4 +390,28 @@ TEST(owlm_tool_config, the_time_source_is_the_gptp_slave_unless_another_is_named
     EXPECT_FALSE(cli.wire_clock_gps_tai);
 }
 
+TEST(owlm_tool_config, an_option_outside_the_range_it_can_have_is_named)
+{
+    auto const named_of = [](Config const& cli) { return owlm::tool::first_option_out_of_range(cli).value_or(std::string_view{}); };
+    Config cli{};
+    EXPECT_EQ(named_of(cli), std::string_view{});
+    cli.tx_interval_us = std::numeric_limits<uint32_t>::max();
+    cli.manual_peer_delay_ns = gptp::MAX_MANUAL_PEER_DELAY_NS;
+    cli.ptp4l.sampling.fixed_error_ns = gptp::MAX_FIXED_ERROR_NS;
+    EXPECT_EQ(named_of(cli), std::string_view{});
+
+    // 2^32 + 1 microseconds between transmits would go out in packets that say 1.
+    cli.tx_interval_us = 4'294'967'297;
+    EXPECT_EQ(named_of(cli), std::string_view{"tx-interval-us"});
+    cli.tx_interval_us = 100'000;
+    cli.manual_peer_delay_ns = gptp::MAX_MANUAL_PEER_DELAY_NS + 1;
+    EXPECT_EQ(named_of(cli), std::string_view{"manual-peer-delay"});
+    cli.manual_peer_delay_ns = -1;
+    cli.ptp4l.sampling.fixed_error_ns = MOST;
+    EXPECT_EQ(named_of(cli), std::string_view{"ptp.fixed_error_ns"});
+    cli.ptp4l.sampling.fixed_error_ns = 0;
+    cli.ptp4l.option_out_of_range = "ptp.cpu";
+    EXPECT_EQ(named_of(cli), std::string_view{"ptp.cpu"});
+}
+
 TEST_MAIN(statusbar_owlm, owlm_tool_config_test)

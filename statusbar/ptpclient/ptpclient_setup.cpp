@@ -82,7 +82,7 @@ void load_ptp_timing_config(config::Config const& toml_config, PtpAppConfig& con
     // Timer configuration
     config.period_ns = toml_config.get_integer("ptp.period", 1'000'000);
     config.compensation_ns = toml_config.get_integer("ptp.compensation", 0);
-    config.cpu_affinity = static_cast<int>(toml_config.get_integer("ptp.cpu", 3));
+    config.cpu_affinity = ptp_option_as_int(config.option_out_of_range, "ptp.cpu", toml_config.get_integer("ptp.cpu", 3));
     config.enable_realtime = !toml_config.get_boolean("ptp.no-rt", false);
 }
 
@@ -90,9 +90,11 @@ void load_ptp_timing_config(config::Config const& toml_config, PtpAppConfig& con
 void load_ptp_sampling_config(config::Config const& toml_config, PtpAppConfig& config)
 {
     // Sampling parameters (use defaults, allow override)
-    config.sampling.sample_hz = static_cast<int>(toml_config.get_integer("ptp.sample-hz", 500));
-    config.sampling.window_size = static_cast<int>(toml_config.get_integer("ptp.window-size", 256));
-    config.sampling.min_samples_for_healthy = static_cast<int>(toml_config.get_integer("ptp.min-samples", 32));
+    std::string_view& noted = config.option_out_of_range;
+    config.sampling.sample_hz = ptp_option_as_int(noted, "ptp.sample-hz", toml_config.get_integer("ptp.sample-hz", 500));
+    config.sampling.window_size = ptp_option_as_int(noted, "ptp.window-size", toml_config.get_integer("ptp.window-size", 256));
+    config.sampling.min_samples_for_healthy =
+        ptp_option_as_int(noted, "ptp.min-samples", toml_config.get_integer("ptp.min-samples", 32));
 
     // Behavior
     config.verbose = !toml_config.get_boolean("ptp.quiet", false);

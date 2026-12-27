@@ -386,9 +386,14 @@ int run_normal(Config const& cli_const)
 }
 
 /// Runs the tool in the mode asked for. It does not start on an option whose
-/// length of time cannot be held as nanoseconds.
+/// length of time cannot be held as nanoseconds, or whose value is outside
+/// the range it can have.
 int run_checked(Config const& cli)
 {
+    if (auto const named = first_option_out_of_range(cli); named.has_value()) {
+        std::println(stderr, "error: --{} has a value outside the range it can have", *named);
+        return 1;
+    }
     if (auto const named = first_time_out_of_range(cli); named.has_value()) {
         std::println(stderr, "error: --{} is too long a time to hold as nanoseconds", *named);
         return 1;

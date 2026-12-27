@@ -6,6 +6,7 @@
 
 #include "statusbar/ptpclient/ptpclient_bridge.hpp"
 
+#include "statusbar/gptp/gptp_time_util.hpp"
 #include "statusbar/ptpclient/ptpclient.hpp"
 #include "statusbar/realtime/realtime_base.hpp"
 #include "statusbar/status/catch_or_status.hpp"
@@ -1011,7 +1012,10 @@ auto PtpTimeBridge::fit_bound(int64_t const miss_ns, TimingSampleWindow const& p
     for (size_t i = 0; i < phc_window.size(); ++i) {
         widest_bracket = std::max(widest_bracket, phc_window[i].bracket_ns);
     }
-    return realtime::Nanoseconds{miss_ns + ((widest_bracket + 1) / 2) + std::max<int64_t>(params_.fixed_error_ns, 0)};
+    // No bound when 64 bits do not hold the sum: the fixed error is a setting, of any size.
+    auto const bound =
+        gptp::checked_sum_ns(miss_ns, (widest_bracket / 2) + (widest_bracket % 2), std::max<int64_t>(params_.fixed_error_ns, 0));
+    return bound.has_value() ? realtime::Nanoseconds{*bound} : realtime::UNBOUNDED_ACCURACY;
 }
 
 void PtpTimeBridge::track_monotonic(SamplerState& state, Reading const& reading) noexcept

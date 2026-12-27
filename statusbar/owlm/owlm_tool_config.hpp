@@ -670,6 +670,24 @@ inline void apply_packet_profile(Config& cli) noexcept
     return duration_too_long ? std::optional<std::string_view>{"duration-s"} : std::nullopt;
 }
 
+/// The name of the first option whose value is outside the range it can have, or nothing when
+/// none is: an interval between transmits that the 32 bits a packet says it in do not hold, a
+/// manual peer delay or a fixed error past the most a gPTP session takes
+/// (gptp_slave_session_config.hpp), or a PTP option that was noted as it was read. The tool does
+/// not start on one.
+[[nodiscard]] inline auto first_option_out_of_range(Config const& cli) noexcept -> std::optional<std::string_view>
+{
+    using Check = std::pair<std::string_view, bool>;
+    std::array<Check, 4> const checks{{
+        {"tx-interval-us", cli.tx_interval_us <= std::numeric_limits<uint32_t>::max()},
+        {"manual-peer-delay", ::statusbar::gptp::manual_peer_delay_in_range(cli.manual_peer_delay_ns)},
+        {"ptp.fixed_error_ns", ::statusbar::gptp::fixed_error_in_range(cli.ptp4l.sampling.fixed_error_ns)},
+        {cli.ptp4l.option_out_of_range, cli.ptp4l.option_out_of_range.empty()},
+    }};
+    auto const bad = std::ranges::find(checks, false, &Check::second);
+    return (bad != checks.end()) ? std::optional<std::string_view>{bad->first} : std::nullopt;
+}
+
 [[nodiscard]] inline auto build_session_config(Config const& cli) -> ::statusbar::udptun::SessionConfig
 {  // NOLINT(statusbar-block-statements) one table: each option copied to the session's setting of the same name
     using ::statusbar::udptun::setting_ns_held;

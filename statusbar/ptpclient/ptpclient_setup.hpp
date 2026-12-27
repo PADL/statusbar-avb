@@ -8,6 +8,7 @@
 /// Provides diagnostic output and error handling for common setup tasks
 
 #include "statusbar/config/config.hpp"
+#include "statusbar/gptp/gptp_slave_session_config.hpp"
 #include "statusbar/logging/logging.hpp"
 #include "statusbar/ptpclient/ptpclient_base.hpp"
 #include "statusbar/ptpclient/ptpclient_bridge.hpp"
@@ -26,6 +27,7 @@
 #include <format>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <print>
 #include <string>
@@ -273,7 +275,40 @@ struct PtpAppConfig
 
     /// The network interface whose PHC device_path "auto" reads; the entity tools set it to theirs.
     std::string interface_name{};
+
+    /// The first PTP option given a value outside the range it can have, or empty: the options
+    /// note it here as they are read, and open_app_context() does not start on one.
+    std::string_view option_out_of_range{};
 };
+
+/// Notes @p name in @p noted as an option given a value outside its range; the first noted is kept.
+constexpr void note_ptp_option(std::string_view& noted, std::string_view const name) noexcept
+{
+    noted = noted.empty() ? name : noted;
+}
+
+/// @p value as the int the option @p name is kept in. One an int does not hold is noted in
+/// @p noted and 0 is given, which is not used: the program does not start.
+[[nodiscard]] constexpr auto ptp_option_as_int(std::string_view& noted, std::string_view const name, int64_t const value) noexcept
+    -> int
+{
+    bool const held = (value >= std::numeric_limits<int>::min()) && (value <= std::numeric_limits<int>::max());
+    if (!held) {
+        note_ptp_option(noted, name);
+    }
+    return held ? static_cast<int>(value) : 0;
+}
+
+/// @p value as the fixed error --ptp.fixed_error_ns gives: one below zero is none, and one past
+/// the most a bridge takes (gptp::MAX_FIXED_ERROR_NS) is noted in @p noted.
+[[nodiscard]] constexpr auto ptp_fixed_error_option(std::string_view& noted, int64_t const value) noexcept -> int64_t
+{
+    if (!gptp::fixed_error_in_range(value)) {
+        note_ptp_option(noted, "ptp.fixed_error_ns");
+        return 0;
+    }
+    return std::max<int64_t>(value, 0);
+}
 
 /// Ready-to-use PTP application context
 /// Contains initialized client, bridge, and active sampling guard
@@ -381,8 +416,9 @@ auto add_ptp_timer_arg_specs(args::ArgumentSpecs& specs, Config& config) -> void
     specs.add<int64_t>("ptp.compensation", "Compensation offset in ns (negative = wake earlier)", 0, [&](int64_t v) -> void {
         config.compensation_ns = v;
     });
-    specs.add<int64_t>(
-        "ptp.cpu", "Timer thread CPU core affinity", 3, [&](int64_t v) -> void { config.cpu_affinity = static_cast<int>(v); });
+    specs.add<int64_t>("ptp.cpu", "Timer thread CPU core affinity", 3, [&](int64_t v) -> void {
+        config.cpu_affinity = ptp_option_as_int(config.option_out_of_range, "ptp.cpu", v);
+    });
     specs.add_flag("ptp.no-rt", "Disable realtime priority", [&](bool v) -> void { config.enable_realtime = !v; });
     specs.add_flag("ptp.no-mlock", "Disable memory locking", [&](bool v) -> void { config.lock_memory = !v; });
     specs.add_flag("ptp.quiet", "Suppress verbose output", [&](bool v) -> void { config.verbose = !v; });
@@ -425,7 +461,7 @@ auto add_ptp_bridge_arg_specs(args::ArgumentSpecs& specs, Config& config) -> voi
         "this machine's hardware figure (the PHC's offset from its master, PHY asymmetry, timestamp granularity; "
         "default 0)",
         config.sampling.fixed_error_ns,
-        [&](int64_t v) -> void { config.sampling.fixed_error_ns = std::max<int64_t>(v, 0); });
+        [&](int64_t v) -> void { config.sampling.fixed_error_ns = ptp_fixed_error_option(config.option_out_of_range, v); });
 }
 
 /// Build argument specifications for PTP CLI options with lambda binding
@@ -566,9 +602,16 @@ inline void follow_device_switches(PtpAppContext& ctx)
 }
 
 /// Open the application's PTP client and build the context around it; a
-/// verbose start reports the client.
+/// verbose start reports the client. Nothing is opened for a configuration
+/// with an option outside its range: the option is named and the error is
+/// invalid_argument.
 [[nodiscard]] inline auto open_app_context(PtpAppConfig const& config) -> StatusValue<PtpAppContext>
 {
+    if (!config.option_out_of_range.empty()) {
+        logging::console().error(
+            "Error: --{} has a value outside the range it can have", logging::embed<48>(config.option_out_of_range));
+        return failure(std::errc::invalid_argument);
+    }
     auto client_result = create_client(PtpSetupConfig{
         .driver_name = config.driver_name,
         .device_path = config.device_path,
@@ -700,8 +743,8 @@ template <typename ShutdownCheck>
     auto ctx_result = setup_ptp_app(config, is_shutdown);
 
     if (!ctx_result) {
-        // If shutdown was requested, propagate the error
-        if (is_shutdown()) {
+        // If shutdown was requested, or an option is outside its range, propagate the error
+        if (is_shutdown() || (!config.option_out_of_range.empty())) {
             return ctx_result;
         }
 
