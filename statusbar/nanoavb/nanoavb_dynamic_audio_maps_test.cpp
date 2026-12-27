@@ -6,6 +6,7 @@
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/test/test.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory_resource>
 #include <span>
@@ -137,6 +138,41 @@ TEST(nanoavb_dynamic_audio_maps, a_store_made_first_takes_its_room_when_told_it)
     EXPECT_EQ(maps.room(), (DynamicAudioMapRoom{.total = 2, .port = 2}));
     EXPECT_TRUE(maps.replace(DESCRIPTOR_STREAM_PORT_INPUT, 0, std::vector<DynamicAudioMapping>{m(0, 0, 0), m(0, 1, 1)}));
     EXPECT_EQ(maps.next().capacity(), size_t{2});
+}
+
+//
+// The room a model asks for is held to a number before it is taken
+//
+
+TEST(nanoavb_dynamic_audio_maps, room_within_a_ceiling_is_left_as_asked)
+{
+    EXPECT_EQ(room_within(DynamicAudioMapRoom{.total = 5, .port = 3}, 5), (DynamicAudioMapRoom{.total = 5, .port = 3}));
+    EXPECT_EQ(room_within(DynamicAudioMapRoom{}, 100), DynamicAudioMapRoom{});
+}
+
+TEST(nanoavb_dynamic_audio_maps, room_past_a_ceiling_is_cut_to_it_and_a_port_to_the_whole)
+{
+    EXPECT_EQ(room_within(DynamicAudioMapRoom{.total = 6, .port = 3}, 5), (DynamicAudioMapRoom{.total = 5, .port = 3}));
+    EXPECT_EQ(room_within(DynamicAudioMapRoom{.total = 600, .port = 300}, 5), (DynamicAudioMapRoom{.total = 5, .port = 5}));
+    EXPECT_EQ(room_within(DynamicAudioMapRoom{.total = SIZE_MAX, .port = SIZE_MAX}, 0), DynamicAudioMapRoom{});
+}
+
+TEST(nanoavb_dynamic_audio_maps, a_store_takes_no_more_room_than_its_owner_s_number)
+{
+    DynamicAudioMaps maps{std::pmr::get_default_resource()};
+    maps.make_room(DynamicAudioMapRoom{.total = SIZE_MAX, .port = SIZE_MAX}, 4);
+    EXPECT_EQ(maps.room(), (DynamicAudioMapRoom{.total = 4, .port = 4}));
+}
+
+TEST(nanoavb_dynamic_audio_maps, a_model_that_asks_for_half_a_billion_mappings_gets_the_default_room)
+{
+    DynamicAudioMapRoom const asked{.total = 536'000'000, .port = 33'000'000};
+    DynamicAudioMaps const made_with_it{asked};
+    EXPECT_EQ(made_with_it.room(), (DynamicAudioMapRoom{.total = MAX_DYNAMIC_AUDIO_MAPPINGS, .port = MAX_DYNAMIC_AUDIO_MAPPINGS}));
+
+    DynamicAudioMaps told_later{std::pmr::get_default_resource()};
+    told_later.make_room(asked);
+    EXPECT_EQ(told_later.room(), (DynamicAudioMapRoom{.total = MAX_DYNAMIC_AUDIO_MAPPINGS, .port = MAX_DYNAMIC_AUDIO_MAPPINGS}));
 }
 
 TEST_MAIN(statusbar_nanoavb, nanoavb_dynamic_audio_maps_test)

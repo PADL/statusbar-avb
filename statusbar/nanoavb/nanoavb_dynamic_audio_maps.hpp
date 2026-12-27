@@ -60,6 +60,21 @@ struct DynamicAudioMapRoom
     auto operator<=>(DynamicAudioMapRoom const&) const noexcept = default;
 };
 
+/// The most mappings a store makes room for when its owner names no other number.
+///
+/// The room an entity asks for is a sum over its model: the channels of every cluster of every port
+/// with dynamic mappings. The model is a file, so the sum is held to a number before room is taken
+/// for it: a model with one damaged channel count does not take the entity's memory. The number is for
+/// one entity, and is 64 streams of 64 channels; an entity that maps more names its own to make_room().
+inline constexpr size_t MAX_DYNAMIC_AUDIO_MAPPINGS = 4'096;
+
+/// @p room held to @p max_total mappings over every port. One port's set is no larger than the whole.
+[[nodiscard]] constexpr auto room_within(DynamicAudioMapRoom const room, size_t const max_total) noexcept -> DynamicAudioMapRoom
+{
+    size_t const total = std::min(room.total, max_total);
+    return DynamicAudioMapRoom{.total = total, .port = std::min(room.port, total)};
+}
+
 class DynamicAudioMaps
 {
   public:
@@ -93,12 +108,18 @@ class DynamicAudioMaps
 
     /// Take room for @p room now, from the resource the store was made with: once, by an owner that
     /// learns the room after the store is made (an entity, from its model). It holds no mapping then.
-    void make_room(DynamicAudioMapRoom const room)
+    /// Room is taken for no more than MAX_DYNAMIC_AUDIO_MAPPINGS mappings; room() says what was taken.
+    void make_room(DynamicAudioMapRoom const room) { make_room(room, MAX_DYNAMIC_AUDIO_MAPPINGS); }
+
+    /// As above, for no more than @p max_total mappings: an owner with a larger or a smaller model
+    /// than the default allows names its own number. A set past the room taken is refused as any
+    /// set past a store's room is.
+    void make_room(DynamicAudioMapRoom const room, size_t const max_total)
     {
-        room_ = room;
-        keys_.reserve(room.total);
-        mappings_.reserve(room.total);
-        next_ = Mappings{room.port, resource_};
+        room_ = room_within(room, max_total);
+        keys_.reserve(room_.total);
+        mappings_.reserve(room_.total);
+        next_ = Mappings{room_.port, resource_};
     }
 
     /// The room the store was made with.
