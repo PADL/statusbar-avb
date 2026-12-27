@@ -27,6 +27,7 @@ statusbar_add_module(
   statusbar::ieee
   statusbar::itc
   statusbar::realtime
+  statusbar::safe_arith
   statusbar::sm
   statusbar::status
   statusbar::tsn

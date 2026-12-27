@@ -4,11 +4,71 @@
 #include "statusbar/gptp/gptp_servo.hpp"
 
 #include "statusbar/gptp/gptp_time_util.hpp"
+#include "statusbar/safe_arith/safe_arith.hpp"
 
 #include <algorithm>
 #include <cmath>
 
 namespace statusbar::gptp {
+
+namespace {
+
+/// The rate the link delay is scaled by to count it on the master's clock:
+/// the FollowUp Information TLV's cumulative rate offset (2^-41 units,
+/// 802.1AS-2020 Clause 11.4.4.3) when there is one, over the neighbor rate
+/// ratio when that is above zero.
+[[nodiscard]] auto master_local_rate(MDSyncReceiveIndication const& ind, double const neighbor_rate_ratio) noexcept -> double
+{
+    double const cumulative = ind.has_follow_up_tlv
+        ? 1.0 + (static_cast<double>(ind.cumulative_scaled_rate_offset) / static_cast<double>(1LL << 41))
+        : 1.0;
+    return (neighbor_rate_ratio > 0.0) ? (cumulative / neighbor_rate_ratio) : cumulative;
+}
+
+/// The link delay scaled by @p rate, to the nearest nanosecond; none when
+/// the product is no number or is not within TIME_LIMIT_NS of zero.
+[[nodiscard]] auto scaled_link_delay_ns(int64_t const mean_link_delay_ns, double const rate) noexcept -> std::optional<int64_t>
+{
+    constexpr auto LIMIT = static_cast<double>(TIME_LIMIT_NS);
+    double const scaled = static_cast<double>(mean_link_delay_ns) * rate;
+    // A NaN fails both comparisons.
+    bool const in_range = (scaled > -LIMIT) && (scaled < LIMIT);
+    return in_range ? std::optional<int64_t>{static_cast<int64_t>(std::llround(scaled))} : std::nullopt;
+}
+
+/// @p origin_ns + @p delay_ns + @p correction_ns; none when a sum does not
+/// fit 64 bits or the whole is no time.
+[[nodiscard]] auto time_sum_ns(int64_t const origin_ns, int64_t const delay_ns, int64_t const correction_ns) noexcept
+    -> std::optional<int64_t>
+{
+    if ((!can_add(origin_ns, delay_ns)) || (!can_add(origin_ns + delay_ns, correction_ns))) {
+        return std::nullopt;
+    }
+    int64_t const sum = origin_ns + delay_ns + correction_ns;
+    return is_time_ns(sum) ? std::optional<int64_t>{sum} : std::nullopt;
+}
+
+}  // namespace
+
+auto ServoLoop::master_time_at_sync(
+    MDSyncReceiveIndication const& ind, int64_t const mean_link_delay_ns, double const neighbor_rate_ratio) noexcept
+    -> std::optional<int64_t>
+{
+    auto const origin_ns = wire_time_ns(ind.precise_origin_timestamp);
+    auto const delay_ns = scaled_link_delay_ns(mean_link_delay_ns, master_local_rate(ind, neighbor_rate_ratio));
+    if ((!origin_ns.has_value()) || (!delay_ns.has_value())) {
+        return std::nullopt;
+    }
+    return time_sum_ns(*origin_ns, *delay_ns, ind.correction_field_ns);
+}
+
+auto ServoLoop::can_process(
+    MDSyncReceiveIndication const& ind, int64_t const mean_link_delay_ns, double const neighbor_rate_ratio) const noexcept -> bool
+{
+    auto const master_ns = master_time_at_sync(ind, mean_link_delay_ns, neighbor_rate_ratio);
+    return master_ns.has_value() && can_subtract(*master_ns, ind.sync_rx_local_ns) &&
+        can_subtract(ind.sync_rx_local_ns, previous_local_ns_);
+}
 
 auto ServoLoop::suppress_for_negative_time_jump(ServoOutput& out, int64_t corrected_master_ns, int64_t sync_rx_local_ns) noexcept
     -> ServoOutput

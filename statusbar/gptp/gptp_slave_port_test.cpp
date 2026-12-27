@@ -1239,4 +1239,184 @@ TEST(gptp_slave_port, sync_from_non_grandmaster_source_is_dropped)
     EXPECT_TRUE(port.is_synchronized());
 }
 
+// ===========================================================================
+// A Sync and Follow_Up whose times cannot be formed are as if they had not come
+// ===========================================================================
+
+namespace {
+
+/// The latest preciseOriginTimestamp that is a time: one nanosecond short of 2^62 ns.
+auto latest_time() -> Timestamp
+{
+    return Timestamp(4611686017U, 999'999'999U);
+}
+
+auto sync_with_correction(uint16_t seq_id, int64_t correction_raw, SourcePortIdentity const& source) -> SyncMessage
+{
+    SyncMessage sync{};
+    sync.init(seq_id);
+    sync.header.source_port_identity = source;
+    sync.header.log_message_interval = static_cast<uint8_t>(-3);
+    sync.header.set_correction_field(correction_raw);
+    return sync;
+}
+
+auto follow_up_with(uint16_t seq_id, Timestamp origin, int64_t correction_raw, SourcePortIdentity const& source) -> FollowUpMessage
+{
+    FollowUpMessage fup{};
+    fup.init(seq_id);
+    fup.precise_origin_timestamp = origin;
+    fup.header.set_correction_field(correction_raw);
+    fup.header.source_port_identity = source;
+    return fup;
+}
+
+/// One Sync and its Follow_Up as the octets a port receives.
+struct WirePair
+{
+    std::array<uint8_t, SyncMessage::LENGTH> sync{};
+    std::array<uint8_t, FollowUpMessage::LENGTH> follow_up{};
+};
+
+auto wire_pair(uint16_t seq_id, int64_t sync_correction_raw, Timestamp origin, int64_t follow_up_correction_raw) -> WirePair
+{
+    WirePair pair{};
+    auto const gm = gm_port_identity();
+    (void)store_unchecked(std::span<uint8_t>(pair.sync), sync_with_correction(seq_id, sync_correction_raw, gm));
+    (void)store_unchecked(std::span<uint8_t>(pair.follow_up), follow_up_with(seq_id, origin, follow_up_correction_raw, gm));
+    return pair;
+}
+
+}  // namespace
+
+TEST(gptp_time_util, a_time_is_zero_or_later_and_before_two_to_the_62)
+{
+    EXPECT_TRUE(is_time_ns(0));
+    EXPECT_TRUE(is_time_ns(TIME_LIMIT_NS - 1));
+    EXPECT_FALSE(is_time_ns(TIME_LIMIT_NS));
+    EXPECT_FALSE(is_time_ns(-1));
+    EXPECT_FALSE(is_time_ns(INT64_MIN));
+    EXPECT_FALSE(is_time_ns(INT64_MAX));
+}
+
+TEST(gptp_time_util, a_timestamp_off_the_wire_is_a_time_or_none)
+{
+    EXPECT_EQ(wire_time_ns(Timestamp(0, 0)).value_or(-1), 0);
+    EXPECT_EQ(wire_time_ns(Timestamp(2, 999'999'999U)).value_or(-1), 2'999'999'999LL);
+    EXPECT_EQ(wire_time_ns(latest_time()).value_or(-1), 4'611'686'017'999'999'999LL);
+    EXPECT_TRUE(is_time_ns(wire_time_ns(latest_time()).value_or(-1)));
+    EXPECT_FALSE(wire_time_ns(Timestamp(4611686018U, 0)).has_value());
+    EXPECT_FALSE(wire_time_ns(Timestamp(9223372037U, 0)).has_value());
+    EXPECT_FALSE(wire_time_ns(Timestamp((std::uint64_t{1} << 48U) - 1, 999'999'999U)).has_value());
+    EXPECT_FALSE(wire_time_ns(Timestamp(0, 1'000'000'000U)).has_value());
+    EXPECT_FALSE(wire_time_ns(Timestamp(0, 0xFFFF'FFFFU)).has_value());
+}
+
+// A preciseOriginTimestamp with a second or more of nanoseconds, or at 2^62 ns or later, is no time. The Follow_Up
+// that carries it leaves the Sync waiting, and a Follow_Up with a time still pairs with it.
+TEST(md_sync_receive, a_follow_up_whose_time_is_no_time_is_as_if_it_had_not_come)
+{
+    constexpr std::uint64_t LATEST_SECONDS = (std::uint64_t{1} << 48U) - 1;
+    auto const gm = gm_port_identity();
+    for (Timestamp const& bad :
+         {Timestamp(2, 1'000'000'000U),
+          Timestamp(2, 0xFFFF'FFFFU),
+          Timestamp(4611686018U, 0),
+          Timestamp(9223372037U, 0),
+          Timestamp(LATEST_SECONDS, 0)}) {
+        MDSyncReceive rx{};
+        rx.on_sync(sync_with_correction(7, 0, gm), 1000);
+        EXPECT_FALSE(rx.on_follow_up(follow_up_with(7, bad, 0, gm), {}).has_value());
+        EXPECT_TRUE(rx.has_pending_sync());
+        EXPECT_EQ(static_cast<int>(rx.state()), static_cast<int>(MDSyncReceive::State::WaitingForFollowUp));
+        auto const ind = rx.on_follow_up(follow_up_with(7, latest_time(), 0, gm), {});
+        EXPECT_TRUE(ind.has_value());
+        EXPECT_FALSE(rx.has_pending_sync());
+    }
+}
+
+// The two correctionFields are summed before they are scaled. A pair whose sum does not fit 64 bits has no
+// correction: the Follow_Up leaves the Sync waiting.
+TEST(md_sync_receive, corrections_whose_sum_does_not_fit_are_as_if_the_follow_up_had_not_come)
+{
+    struct Case
+    {
+        int64_t sync_raw;
+        int64_t follow_up_raw;
+    };
+    auto const gm = gm_port_identity();
+    for (Case const& bad :
+         {Case{INT64_MAX, 0x10000},
+          Case{INT64_MAX, 1},
+          Case{INT64_MIN, -1},
+          Case{INT64_MAX, INT64_MAX},
+          Case{INT64_MIN, INT64_MIN}}) {
+        MDSyncReceive rx{};
+        rx.on_sync(sync_with_correction(9, bad.sync_raw, gm), 1000);
+        EXPECT_FALSE(rx.on_follow_up(follow_up_with(9, Timestamp(100, 0), bad.follow_up_raw, gm), {}).has_value());
+        EXPECT_TRUE(rx.has_pending_sync());
+        auto const ind = rx.on_follow_up(follow_up_with(9, Timestamp(100, 0), 0, gm), {});
+        EXPECT_TRUE(ind.has_value());
+    }
+    // The widest sums that fit are taken, scaled to nanoseconds.
+    for (Case const& good : {Case{INT64_MAX, 0}, Case{INT64_MIN, 0}, Case{INT64_MAX, INT64_MIN}, Case{0x30000, 0x20000}}) {
+        MDSyncReceive rx{};
+        rx.on_sync(sync_with_correction(9, good.sync_raw, gm), 1000);
+        auto const ind = rx.on_follow_up(follow_up_with(9, Timestamp(100, 0), good.follow_up_raw, gm), {});
+        EXPECT_TRUE(ind.has_value());
+        EXPECT_EQ(ind->correction_field_ns, (good.sync_raw + good.follow_up_raw) >> 16);
+    }
+}
+
+// A pair off the wire whose master time cannot be formed does nothing: no step, no frequency change, no observer
+// call, and the port does not synchronize on it. The next pair with a time synchronizes the port as usual.
+TEST(gptp_slave_port, a_pair_whose_master_time_cannot_be_formed_changes_nothing)
+{
+    WirePair const bad_pairs[] = {
+        wire_pair(1, 0, Timestamp(9223372037U, 0), 0),         // seconds x 1e9 is past 64 bits
+        wire_pair(2, 0, Timestamp(4611686018U, 0), 0),         // the first that is no time
+        wire_pair(3, 0, Timestamp(2, 1'000'000'000U), 0),      // a second of nanoseconds
+        wire_pair(4, INT64_MAX, Timestamp(2, 0), 0x10000),     // the corrections' sum is past 64 bits
+        wire_pair(5, 0, latest_time(), int64_t{1} << 46),      // time + correction is no time
+        wire_pair(6, 0, latest_time(), 0),                     // time + link delay is no time
+        wire_pair(7, -(int64_t{1} << 46), Timestamp(0, 0), 0)  // before time 0
+    };
+    SoftwareOps sw;
+    auto cfg = GptpConfig::avnu_automotive_slave_defaults();
+    cfg.pdelay_mode = PdelayMode::Disabled;
+    cfg.manual_peer_delay_ns = 500'000'000;
+    GptpSlavePort port{cfg, sw.make_ops()};
+    TestClock clock;
+    port.start(clock.now, true);
+
+    int sync_updates = 0;
+    int anchors = 0;
+    Observer obs{};
+    obs.on_sync_update = [&](int64_t, double) { ++sync_updates; };
+    obs.on_anchor_update = [&](int64_t, int64_t, int64_t, double) { ++anchors; };
+    (void)port.subscribe(obs);
+
+    for (WirePair const& pair : bad_pairs) {
+        auto const at = clock.advance(std::chrono::milliseconds(125));
+        sw.current_time_ns += 125'000'000LL;
+        port.receive_frame(std::span<uint8_t const>(pair.sync), sw.current_time_ns, at);
+        port.receive_frame(std::span<uint8_t const>(pair.follow_up), 0, at);
+        EXPECT_EQ(sync_updates, 0);
+        EXPECT_EQ(anchors, 0);
+        EXPECT_EQ(sw.phase_jump_count, 0);
+        EXPECT_EQ(sw.freq_adjust_count, 0);
+        EXPECT_FALSE(port.is_synchronized());
+        EXPECT_EQ(port.last_master_offset_ns(), 0);
+    }
+
+    auto const at = clock.advance(std::chrono::milliseconds(125));
+    sw.current_time_ns += 125'000'000LL;
+    WirePair const good = wire_pair(8, 0, Timestamp(3, 0), 0);
+    port.receive_frame(std::span<uint8_t const>(good.sync), sw.current_time_ns, at);
+    port.receive_frame(std::span<uint8_t const>(good.follow_up), 0, at);
+    EXPECT_EQ(sync_updates, 1);
+    EXPECT_EQ(anchors, 1);
+    EXPECT_TRUE(port.is_synchronized());
+}
+
 TEST_MAIN(statusbar_gptp, gptp_slave_port_test)

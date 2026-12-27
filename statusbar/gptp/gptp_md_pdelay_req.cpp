@@ -7,21 +7,6 @@
 
 namespace statusbar::gptp {
 
-namespace {
-
-/// A peer's timestamp in nanoseconds; none when it is no time: a second or more of nanoseconds, or past
-/// 2^62 ns, where the difference of two could overflow.
-[[nodiscard]] auto peer_time_ns(Timestamp const& ts) noexcept -> std::optional<int64_t>
-{
-    constexpr uint64_t MAX_SECONDS = (uint64_t{1} << 62U) / 1'000'000'000U;
-    if ((ts.nanos() >= 1'000'000'000U) || (ts.seconds() >= MAX_SECONDS)) {
-        return std::nullopt;
-    }
-    return ts_to_ns(ts);
-}
-
-}  // namespace
-
 void MDPdelayReq::enable() noexcept
 {
     state_ = State::Initial;
@@ -79,7 +64,7 @@ void MDPdelayReq::on_pdelay_resp(PdelayRespMessage const& msg, int64_t rx_ts_loc
     if (!awaits(State::WaitingForPdelayResp, msg.header.sequence_id)) {
         return;
     }
-    if (auto const t2 = peer_time_ns(msg.request_receipt_timestamp)) {
+    if (auto const t2 = wire_time_ns(msg.request_receipt_timestamp)) {
         in_flight_.ex.t2_req_rx_peer_ns = *t2;
         in_flight_.have_t2 = true;
         in_flight_.ex.t4_resp_rx_local_ns = rx_ts_local_ns;
@@ -93,7 +78,7 @@ auto MDPdelayReq::on_pdelay_resp_follow_up(PdelayRespFollowUpMessage const& msg)
     if (!awaits(State::WaitingForPdelayRespFollowUp, msg.header.sequence_id)) {
         return std::nullopt;
     }
-    auto const t3 = peer_time_ns(msg.response_origin_timestamp);
+    auto const t3 = wire_time_ns(msg.response_origin_timestamp);
     auto const have_all_timestamps = in_flight_.have_t1 && in_flight_.have_t2 && t3.has_value() && in_flight_.have_t4;
     if (!have_all_timestamps) {
         // Missing a timestamp — can't compute; fail the exchange.

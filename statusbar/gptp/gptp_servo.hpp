@@ -108,10 +108,30 @@ class ServoLoop
         previous_local_ns_ = 0;
     }
 
+    /// The master time at a Sync's arrival, as process() forms it: the
+    /// preciseOriginTimestamp, plus the link delay scaled to the master's
+    /// rate, plus the correctionField. None when the timestamp is no time
+    /// (wire_time_ns()), when the scaled link delay is no number or is not
+    /// within TIME_LIMIT_NS of zero, or when the sum is no time
+    /// (is_time_ns()).
+    [[nodiscard]] static auto master_time_at_sync(
+        MDSyncReceiveIndication const& ind, int64_t mean_link_delay_ns, double neighbor_rate_ratio) noexcept
+        -> std::optional<int64_t>;
+
+    /// Whether process() can take this pair: its master time can be formed
+    /// (master_time_at_sync()), and so can that time's distance from the
+    /// Sync's local arrival time and the local time's distance from the
+    /// previous pair's. A pair whose values came off the wire is asked
+    /// about here first, and dropped when this is false; process() itself
+    /// does not ask.
+    [[nodiscard]] auto can_process(
+        MDSyncReceiveIndication const& ind, int64_t mean_link_delay_ns, double neighbor_rate_ratio) const noexcept -> bool;
+
     /// Consume one completed Sync+FollowUp pair plus the current best
     /// estimate of meanLinkDelay (from MDPdelayReq or from config
     /// when Pdelay is disabled). Returns the adjustment the
-    /// participant should apply via GptpClockOps.
+    /// participant should apply via GptpClockOps. The pair is one
+    /// can_process() is true for.
     [[nodiscard]] auto process(MDSyncReceiveIndication const& ind, int64_t mean_link_delay_ns, double neighbor_rate_ratio) noexcept
         -> ServoOutput;
 

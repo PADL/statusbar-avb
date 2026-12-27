@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 
 namespace statusbar::gptp {
 
@@ -35,6 +36,29 @@ inline auto ts_to_ns(Timestamp const& ts) noexcept -> int64_t
     int64_t const secs = static_cast<int64_t>(ts.seconds());
     int64_t const ns = static_cast<int64_t>(ts.nanos());
     return (secs * 1'000'000'000LL) + ns;
+}
+
+/// One past the latest time, in nanoseconds, that this module takes from a
+/// message or from the kernel: 2^62. The difference of two times below it
+/// fits 64 bits.
+inline constexpr int64_t TIME_LIMIT_NS = int64_t{1} << 62U;
+
+/// Whether @p ns is a time: 0 or later, and before TIME_LIMIT_NS.
+[[nodiscard]] constexpr auto is_time_ns(int64_t const ns) noexcept -> bool
+{
+    return (ns >= 0) && (ns < TIME_LIMIT_NS);
+}
+
+/// A message's timestamp in nanoseconds; none when it is no time: a second
+/// or more of nanoseconds, or seconds that are not below the whole seconds
+/// in TIME_LIMIT_NS.
+[[nodiscard]] inline auto wire_time_ns(Timestamp const& ts) noexcept -> std::optional<int64_t>
+{
+    constexpr uint64_t MAX_SECONDS = static_cast<uint64_t>(TIME_LIMIT_NS) / 1'000'000'000U;
+    if ((ts.nanos() >= 1'000'000'000U) || (ts.seconds() >= MAX_SECONDS)) {
+        return std::nullopt;
+    }
+    return ts_to_ns(ts);
 }
 
 }  // namespace statusbar::gptp

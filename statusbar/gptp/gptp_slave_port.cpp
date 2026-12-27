@@ -392,6 +392,10 @@ void GptpSlavePort::handle_follow_up_message(FollowUpMessage const& msg, std::sp
     if (!indication.has_value()) {
         return;
     }
+    // A pair whose times cannot be formed is as if it had not come.
+    if (!servo_.can_process(*indication, mean_link_delay_ns_, neighbor_rate_ratio_)) {
+        return;
+    }
     // Feed the servo.
     auto const out = servo_.process(*indication, mean_link_delay_ns_, neighbor_rate_ratio_);
 

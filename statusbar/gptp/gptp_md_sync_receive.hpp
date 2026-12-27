@@ -22,7 +22,9 @@
 #include "statusbar/gptp/gptp_base.hpp"
 #include "statusbar/gptp/gptp_header.hpp"
 #include "statusbar/gptp/gptp_messages.hpp"
+#include "statusbar/gptp/gptp_time_util.hpp"
 #include "statusbar/gptp/gptp_tlv.hpp"
+#include "statusbar/safe_arith/safe_arith.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -138,7 +140,8 @@ class MDSyncReceive
     /// Process a received FollowUp message plus the trailing TLV bytes
     /// (if any). Returns a valid indication iff the FollowUp's
     /// sequence id matches the pending Sync AND the source port
-    /// identity matches.
+    /// identity matches AND its preciseOriginTimestamp is a time and
+    /// the two correctionFields can be summed.
     ///
     /// @param follow_up                 The parsed 44-byte FollowUp.
     /// @param trailing_bytes_after_44   Bytes after the FollowUp's
@@ -148,33 +151,13 @@ class MDSyncReceive
     [[nodiscard]] auto on_follow_up(FollowUpMessage const& follow_up, std::span<uint8_t const> trailing_bytes_after_44) noexcept
         -> std::optional<MDSyncReceiveIndication>
     {
-        if (state_ != State::WaitingForFollowUp) {
+        // A FollowUp that does not pair with the pending Sync, or whose
+        // time or correction cannot be formed, is as if it had not come:
+        // the Sync goes on waiting, since the real FollowUp may still come.
+        if ((!pairs_with_pending(follow_up)) || (!has_time_and_correction(follow_up))) {
             return std::nullopt;
         }
-        if (!pending_valid_) {
-            return std::nullopt;
-        }
-        if (follow_up.header.sequence_id != pending_.sequence_id) {
-            // Mismatched FollowUp — drop the pair, stay in WaitingForFollowUp
-            // since the caller may retry the real FollowUp later.
-            return std::nullopt;
-        }
-        if (follow_up.header.source_port_identity != pending_.source_port_identity) {
-            return std::nullopt;
-        }
-
-        MDSyncReceiveIndication ind{};
-        ind.sequence_id = pending_.sequence_id;
-        ind.source_port_identity = pending_.source_port_identity;
-        ind.precise_origin_timestamp = follow_up.precise_origin_timestamp;
-        ind.sync_rx_local_ns = pending_.sync_rx_local_ns;
-        ind.log_message_interval = pending_.log_message_interval;
-
-        // Total correctionField = Sync header correction + FollowUp
-        // header correction. Both are 16.16 fixed-point ns on the wire.
-        // Convert to integer ns by >> 16.
-        int64_t const total_correction_raw = pending_.sync_correction_raw + follow_up.header.correction_field();
-        ind.correction_field_ns = total_correction_raw >> 16;
+        MDSyncReceiveIndication ind = indication_of(follow_up);
 
         // Parse the FollowUp Information TLV if present.
         if (trailing_bytes_after_44.size() >= FollowUpInformationTLV::LENGTH) {
@@ -209,6 +192,39 @@ class MDSyncReceive
     [[nodiscard]] auto pending_sequence_id() const noexcept -> uint16_t { return pending_.sequence_id; }
 
   private:
+    /// Whether @p follow_up is the FollowUp of the pending Sync: one is
+    /// pending, and the sequence id and the source port identity match.
+    [[nodiscard]] auto pairs_with_pending(FollowUpMessage const& follow_up) const noexcept -> bool
+    {
+        return (state_ == State::WaitingForFollowUp) && pending_valid_ && (follow_up.header.sequence_id == pending_.sequence_id) &&
+            (follow_up.header.source_port_identity == pending_.source_port_identity);
+    }
+
+    /// Whether @p follow_up's preciseOriginTimestamp is a time
+    /// (wire_time_ns()) and its correctionField can be added to the
+    /// pending Sync's in 64 bits.
+    [[nodiscard]] auto has_time_and_correction(FollowUpMessage const& follow_up) const noexcept -> bool
+    {
+        return wire_time_ns(follow_up.precise_origin_timestamp).has_value() &&
+            can_add(pending_.sync_correction_raw, follow_up.header.correction_field());
+    }
+
+    /// The indication of the pending Sync paired with @p follow_up, before
+    /// the FollowUp Information TLV. has_time_and_correction() holds.
+    [[nodiscard]] auto indication_of(FollowUpMessage const& follow_up) const noexcept -> MDSyncReceiveIndication
+    {
+        // Total correctionField = Sync header correction + FollowUp
+        // header correction. Both are 16.16 fixed-point ns on the wire.
+        // Convert to integer ns by >> 16.
+        return {
+            .sequence_id = pending_.sequence_id,
+            .source_port_identity = pending_.source_port_identity,
+            .precise_origin_timestamp = follow_up.precise_origin_timestamp,
+            .correction_field_ns = (pending_.sync_correction_raw + follow_up.header.correction_field()) >> 16,
+            .sync_rx_local_ns = pending_.sync_rx_local_ns,
+            .log_message_interval = pending_.log_message_interval};
+    }
+
     State state_{State::Idle};
 
     struct Pending
