@@ -235,6 +235,34 @@ TEST(am824_v1, get_audio_payload)
     EXPECT_TRUE(empty.empty());
 }
 
+// A received header can declare more data blocks than 8 bits count: 300 mono blocks are 300, and
+// 256 are not none.
+TEST(am824_v1, a_sample_count_past_255_is_not_cut_to_8_bits)
+{
+    Am824V1Pdu pdu{};
+    StreamId sid(Eui48(0x00, 0x11, 0x22, 0x33, 0x44, 0x55), 0x0001);
+    pdu.init(sid, 1, Am824SampleRate::rate_48_khz);
+    pdu.set_stream_data_length(static_cast<uint16_t>(Cip61883Header::LENGTH + (300 * 4)));
+    EXPECT_EQ(pdu.sample_count(), 300);
+    pdu.set_stream_data_length(static_cast<uint16_t>(Cip61883Header::LENGTH + (256 * 4)));
+    EXPECT_EQ(pdu.sample_count(), 256);
+}
+
+// stream_data_length counts the CIP header, which the 48-octet header already covers: the audio is
+// the declared length less those 8 octets, and what follows it in the frame is padding.
+TEST(am824_v1, get_audio_payload_is_the_declared_audio_without_the_padding)
+{
+    Am824V1Pdu pdu{};
+    StreamId sid(Eui48(0x00, 0x11, 0x22, 0x33, 0x44, 0x55), 0x0001);
+    pdu.init(sid, 2, Am824SampleRate::rate_48_khz);
+    pdu.set_dimensions(2, 2);
+    std::array<uint8_t, Am824V1Pdu::HEADER_LENGTH + 32> buf{};
+    span_store(buf, pdu);
+    EXPECT_TRUE(am824_v1_parse_header(std::span<uint8_t const>(buf)).has_value());
+    auto const payload = am824_v1_get_audio_payload(std::span<uint8_t const>(buf));
+    EXPECT_EQ(payload.size(), 16U);
+}
+
 TEST(am824_v1, format_to_output)
 {
     Am824V1Pdu pdu{};
