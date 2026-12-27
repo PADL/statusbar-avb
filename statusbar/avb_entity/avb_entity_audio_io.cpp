@@ -14,6 +14,7 @@
 #include "statusbar/avb_entity/avb_entity_audio_plan.hpp"
 #include "statusbar/avb_entity/avb_entity_descriptor_helpers.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_refusal.hpp"
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/logging/logging.hpp"
@@ -75,6 +76,28 @@ void log_stream_counters(logging::Logger log, logging::StrLit const kind, TxSlot
         rx != nullptr ? rx->rx_bad.load() : 0);
 }
 
+/// The plan of @p config's entity (plan_audio_io) when this kind can run it. This kind runs at
+/// AvbEntityAudioIO::SAMPLE_RATE only: its packet loop, its AM824 path and the UDP tunnel are fixed to
+/// it (ClassA96k), so a model at another rate is refused with invalid_argument, not run at the wrong
+/// one. The tunnel @p config asks for has to be one that can be made for the model's channels too
+/// (udptun_refusal).
+[[nodiscard]] auto runnable_plan(
+    AvbEntityAudioIOConfig const& config, atdecc::aem::DescriptorStorage const& storage, std::pmr::memory_resource* const resource)
+    -> StatusValue<AudioIoPlan>
+{
+    auto plan = plan_audio_io(config, storage, resource);
+    if (!plan) {
+        return plan;
+    }
+    if (plan->sample_rate_hz != AvbEntityAudioIO::SAMPLE_RATE) {
+        return failure(std::make_error_code(std::errc::invalid_argument));
+    }
+    if (auto const refusal = udptun_refusal(config, plan->channels, plan->sample_rate_hz)) {
+        return failure(std::make_error_code(*refusal));
+    }
+    return plan;
+}
+
 }  // namespace
 
 auto AvbEntityAudioIO::create(AvbEntityAudioIOConfig config, std::pmr::memory_resource* memory_resource)
@@ -85,11 +108,9 @@ auto AvbEntityAudioIO::create(AvbEntityAudioIOConfig config, std::pmr::memory_re
         return failure(storage_result.error());
     }
     auto plan =
-        plan_audio_io(config, *storage_result, memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource());
-    if ((!plan) || (plan->sample_rate_hz != SAMPLE_RATE)) {
-        // This entity runs at SAMPLE_RATE only: its packet loop, its AM824 path and the UDP tunnel are
-        // fixed to it (ClassA96k). A model at another rate is refused, not run at the wrong one.
-        return failure(plan ? std::make_error_code(std::errc::invalid_argument) : plan.error());
+        runnable_plan(config, *storage_result, memory_resource != nullptr ? memory_resource : std::pmr::get_default_resource());
+    if (!plan) {
+        return failure(plan.error());
     }
     auto entity = std::make_unique<AvbEntityAudioIO>(
         AvbEntityAudioIO::CreateKey{},

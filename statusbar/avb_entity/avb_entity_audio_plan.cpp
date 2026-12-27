@@ -106,21 +106,6 @@ struct ModelStreams
     uint32_t sample_rate_hz;
 };
 
-/// Why no entity is planned from @p config for a model of @p channels channels at @p sample_rate_hz:
-/// the channels are more than the 16 bits a stream's format holds them in, the tunnel asked for
-/// cannot carry them, or its redundant copy cannot be sent. Nothing when it can be planned.
-[[nodiscard]] auto plan_refusal(AvbEntityAudioIOConfig const& config, size_t const channels, uint32_t const sample_rate_hz) noexcept
-    -> std::optional<std::errc>
-{
-    if (channels > std::numeric_limits<uint16_t>::max()) {
-        return std::errc::invalid_argument;
-    }
-    if (!udptun_packets_fit(config, channels, sample_rate_hz)) {
-        return std::errc::message_size;
-    }
-    return udptun_redundancy_fits(config) ? std::nullopt : std::optional{std::errc::invalid_argument};
-}
-
 /// Every stream of @p specs is in a format a stream can be made in.
 [[nodiscard]] auto formats_fit(StreamSpecs const& specs) noexcept -> bool
 {
@@ -140,8 +125,9 @@ struct ModelStreams
     ModelStreams const& model) -> StatusValue<AudioIoPlan>
 {
     size_t const channels = channels_from_storage(storage, 2);
-    if (auto const refusal = plan_refusal(config, channels, model.sample_rate_hz)) {
-        return failure(std::make_error_code(*refusal));
+    // More channels than the 16 bits a stream's format holds them in.
+    if (channels > std::numeric_limits<uint16_t>::max()) {
+        return failure(std::make_error_code(std::errc::invalid_argument));
     }
     auto const listener_specs = stream_specs_of(config, channels, model.listeners, model.sample_rate_hz);
     auto const talker_specs = stream_specs_of(config, channels, model.talkers, model.sample_rate_hz);

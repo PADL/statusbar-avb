@@ -15,6 +15,7 @@
 #include "statusbar/atdecc/atdecc_aem_children.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
 #include "statusbar/avb_entity/avb_entity_tone_controls.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_refusal.hpp"
 #include "statusbar/avtp/avtp_aaf.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_input.hpp"
 #include "statusbar/avtp/avtp_aaf_stream_output.hpp"
@@ -223,6 +224,33 @@ TEST(audio_io_create, a_tunnel_whose_packets_do_not_fit_is_refused)
         EXPECT_EQ(result.has_value(), c.made);
         EXPECT_TRUE(c.made || (result.error() == std::make_error_code(std::errc::message_size)));
     }
+}
+
+// The plan is shared with kinds of entity that have no tunnel, so it plans a model whatever tunnel the
+// configuration asks for. The kind that has a tunnel asks udptun_refusal() of the plan.
+TEST(audio_io_create, the_plan_says_nothing_of_a_tunnel_and_the_refusal_names_why)
+{
+    auto config = make_config_with_blob(load_file(entity_audio_bin_path()));
+    config.udptun_enable = true;
+    config.udptun_frames_per_packet = 1023;
+    auto const storage = checked_audio_storage(config);
+    EXPECT_TRUE(storage.has_value());
+    if (!storage.has_value()) {
+        return;
+    }
+    auto const plan = plan_audio_io(config, *storage);
+    EXPECT_TRUE(plan.has_value());
+    if (!plan.has_value()) {
+        return;
+    }
+    EXPECT_TRUE(udptun_refusal(config, plan->channels, plan->sample_rate_hz) == std::optional{std::errc::message_size});
+    config.udptun_frames_per_packet = 44;
+    EXPECT_TRUE(udptun_refusal(config, plan->channels, plan->sample_rate_hz) == std::nullopt);
+    config.udptun_redundant = true;
+    config.udptun_temporal_shift_ms = -1;
+    EXPECT_TRUE(udptun_refusal(config, plan->channels, plan->sample_rate_hz) == std::optional{std::errc::invalid_argument});
+    config.udptun_enable = false;
+    EXPECT_TRUE(udptun_refusal(config, plan->channels, plan->sample_rate_hz) == std::nullopt);
 }
 
 // The model's input port is eight clusters of one channel. Its AM824 stream sends the count in an
