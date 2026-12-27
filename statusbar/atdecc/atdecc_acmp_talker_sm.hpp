@@ -7,6 +7,7 @@
 /// Implements the ATDECC Talker state machine for managing listener connections
 
 #include "statusbar/atdecc/atdecc_acmp.hpp"
+#include "statusbar/atdecc/atdecc_acmp_capacity.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
@@ -50,7 +51,7 @@ enum class TalkerEvent : uint8_t
 /// Talker state machine context - holds all state and callbacks
 /// @tparam MaxStreams Compile-time capacity for talker streams
 /// @tparam MaxConnectedListeners Compile-time capacity for connected listeners per stream
-template <size_t MaxStreams = 32, size_t MaxConnectedListeners = 32>
+template <size_t MaxStreams = AcmpStreamCapacity, size_t MaxConnectedListeners = 32>
 struct TalkerContext
 {
     using Clock = std::chrono::steady_clock;

@@ -7,6 +7,7 @@
 /// Implements the ATDECC Listener state machine for managing stream connections
 
 #include "statusbar/atdecc/atdecc_acmp.hpp"
+#include "statusbar/atdecc/atdecc_acmp_capacity.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/sg14/inplace_vector.h"
@@ -52,7 +53,7 @@ enum class ListenerEvent : uint8_t
 
 /// Listener state machine context - holds all state and callbacks
 /// @tparam MaxStreams Compile-time capacity for listener streams
-template <size_t MaxStreams = 32>
+template <size_t MaxStreams = AcmpStreamCapacity>
 struct ListenerContext
 {
     using Clock = std::chrono::steady_clock;

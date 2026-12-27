@@ -28,10 +28,10 @@ tones entity/kit/host/components/AEM command handler/queued notifications,6528
 tones entity/kit/host/components/AEM command handler/mirrored body,1600
 tones entity/kit/host/components/AEM command handler/media clock reference info,320
 tones entity/kit/host/components/AEM command handler/(other members and padding),1856
-tones entity/kit/host/components/ACMP talker/connections,12224
+tones entity/kit/host/components/ACMP talker/connections,12992
 tones entity/kit/host/components/ACMP talker/held connects,3776
 tones entity/kit/host/components/ACMP talker/(other members and padding),512
-tones entity/kit/host/components/ACMP listener/sinks,2112
+tones entity/kit/host/components/ACMP listener/sinks,2176
 tones entity/kit/host/components/ACMP listener/fast connect goals,448
 tones entity/kit/host/components/ACMP listener/(other members and padding),576
 tones entity/kit/host/components/MVRP/VLANs,128

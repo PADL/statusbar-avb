@@ -19,10 +19,10 @@ audio entity/kit/host/components/AEM command handler/queued notifications,6528
 audio entity/kit/host/components/AEM command handler/mirrored body,1600
 audio entity/kit/host/components/AEM command handler/media clock reference info,320
 audio entity/kit/host/components/AEM command handler/(other members and padding),1856
-audio entity/kit/host/components/ACMP talker/connections,12224
+audio entity/kit/host/components/ACMP talker/connections,12992
 audio entity/kit/host/components/ACMP talker/held connects,3776
 audio entity/kit/host/components/ACMP talker/(other members and padding),512
-audio entity/kit/host/components/ACMP listener/sinks,2112
+audio entity/kit/host/components/ACMP listener/sinks,2176
 audio entity/kit/host/components/ACMP listener/fast connect goals,448
 audio entity/kit/host/components/ACMP listener/(other members and padding),576
 audio entity/kit/host/components/MVRP/VLANs,128

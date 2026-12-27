@@ -39,6 +39,7 @@ statusbar_add_module(
   statusbar::ip
   statusbar::safe_arith
   statusbar::sm
+  statusbar::srp
   statusbar::status
   statusbar::tsn
   TESTS

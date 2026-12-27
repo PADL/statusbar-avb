@@ -7,10 +7,12 @@
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/sm/sm.hpp"
+#include "statusbar/srp/srp_capacity.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <source_location>
@@ -1836,5 +1838,31 @@ TEST(listener_helper, event_for_talker_response)
 //
 // Test Runner
 //
+
+//
+// The contexts have a place for every stream the build allows an entity
+//
+
+TEST(acmp_capacity, the_capacity_is_at_least_the_build_s_streams_and_never_under_32)
+{
+    EXPECT_TRUE(AcmpStreamCapacity >= statusbar::srp::MAX_ENTITY_STREAMS);
+    EXPECT_TRUE(AcmpStreamCapacity >= size_t{32});
+}
+
+TEST(acmp_capacity, a_talker_context_is_made_for_the_most_streams_of_a_model)
+{
+    TalkerContext<> const most{statusbar::srp::MAX_ENTITY_STREAMS, 4};
+    EXPECT_EQ(most.max_streams(), statusbar::srp::MAX_ENTITY_STREAMS);
+    TalkerContext<> const full{AcmpStreamCapacity, 1};
+    EXPECT_EQ(full.max_streams(), AcmpStreamCapacity);
+}
+
+TEST(acmp_capacity, a_listener_context_is_made_for_the_most_streams_of_a_model)
+{
+    ListenerContext<> const most{statusbar::srp::MAX_ENTITY_STREAMS};
+    EXPECT_EQ(most.max_streams(), statusbar::srp::MAX_ENTITY_STREAMS);
+    ListenerContext<> const full{AcmpStreamCapacity};
+    EXPECT_EQ(full.max_streams(), AcmpStreamCapacity);
+}
 
 TEST_MAIN(statusbar_atdecc, atdecc_acmp_sm_test)
