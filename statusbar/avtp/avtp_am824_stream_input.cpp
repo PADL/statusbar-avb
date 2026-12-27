@@ -67,7 +67,10 @@ auto Am824StreamInputContext::compute_base_pts() const noexcept -> Nanoseconds
     if (!has_valid_anchor) {
         return Nanoseconds::zero();
     }
-    int64_t const dbc_delta = static_cast<int64_t>(running_dbc) - static_cast<int64_t>(last_anchor_dbc);
+    // Both counts are 32 bits wide and wrap after 2^32 data blocks, by intent. Their difference
+    // is taken in 32 bits and read as signed: the anchor is at most a few packets behind the
+    // running count, or ahead of it by the SYT index, far inside 2^31 blocks either way.
+    int64_t const dbc_delta = static_cast<int32_t>(running_dbc - last_anchor_dbc);
     // Summed on unsigned counts, as it always was: no overflow to undefined behaviour.
     uint64_t const sum = static_cast<uint64_t>(last_anchor_pts_ns) +
         static_cast<uint64_t>(dbc_delta * static_cast<int64_t>(config.sample_period_ns));

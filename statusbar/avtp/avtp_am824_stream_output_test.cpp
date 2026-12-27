@@ -77,6 +77,26 @@ TEST(am824_stream_output_ctx, header_first_packet_has_timestamp)
     EXPECT_EQ(pdu.syt_timestamp(), am824_presentation_to_syt(expected_pts));
 }
 
+// The count of data blocks sent is 32 bits wide and wraps after 2^32 blocks. A packet that starts 6
+// blocks before the wrap has its SYT boundary on the block after it: the timestamp is that
+// block's time, 6 sample periods after the packet's first block.
+TEST(am824_stream_output_ctx, a_timestamp_on_the_block_after_the_count_wraps_is_that_blocks_time)
+{
+    StreamId sid{};
+    Am824StreamOutputContext ctx{sid, Am824SampleRate::rate_48_khz, 2, 2'000'000};
+    Am824Pdu pdu{};
+    pdu.init(sid, 2, Am824SampleRate::rate_48_khz);
+    ctx.running_dbc = 0xFFFF'FFFAU;
+
+    ctx.build_packet_header(pdu, 8, 100'000'000U);
+
+    EXPECT_TRUE(pdu.tv());
+    uint64_t const expected_pts = 100'000'000U + 2'000'000U + (6U * 20833U);
+    EXPECT_EQ(pdu.avtp_timestamp(), static_cast<uint32_t>(expected_pts & 0xFFFF'FFFFU));
+    EXPECT_EQ(pdu.syt_timestamp(), am824_presentation_to_syt(expected_pts));
+    EXPECT_EQ(ctx.running_dbc, 2U);
+}
+
 TEST(am824_stream_output_ctx, syt_encodes_presentation_time)
 {
     // 62500 ns into a 125 us cycle -> cycle_offset = 1536 (half of 3072)

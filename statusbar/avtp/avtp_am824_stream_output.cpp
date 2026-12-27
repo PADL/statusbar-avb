@@ -20,7 +20,7 @@ void Am824StreamOutputContext::reset() noexcept
 }
 
 void Am824StreamOutputContext::build_packet_header(Am824Pdu& pdu, uint8_t samples_per_channel, uint64_t gptp_now_ns) noexcept
-{
+{  // NOLINT(statusbar-block-statements): a header, built field by field
     pdu.set_stream_id(stream_id);
     pdu.set_sequence_num(sequence_num);
     pdu.set_dimensions(samples_per_channel, config.channel_count);
@@ -48,12 +48,15 @@ void Am824StreamOutputContext::build_packet_header(Am824Pdu& pdu, uint8_t sample
         }
     }
 
-    if (tv) {
+    if (tv) {  // NOLINT(statusbar-block-statements) a long block that waits for a split
         // Presentation time = current gPTP time + presentation offset,
         // adjusted to the exact data block position.
         // The base presentation time is for running_dbc; ts_dbc may be offset.
         uint64_t const base_pts = gptp_now_ns + presentation_offset_ns;
-        int64_t const dbc_offset = static_cast<int64_t>(ts_dbc) - static_cast<int64_t>(running_dbc);
+        // Both counts are 32 bits wide and wrap after 2^32 data blocks, by intent. Their
+        // difference is taken in 32 bits and read as signed: ts_dbc is a block of this packet,
+        // less than 256 blocks after running_dbc.
+        int64_t const dbc_offset = static_cast<int32_t>(ts_dbc - running_dbc);
         uint64_t const pts = base_pts + static_cast<uint64_t>(dbc_offset * static_cast<int64_t>(config.sample_period_ns));
 
         // Store lower 32 bits as the AVTP timestamp, and the same presentation

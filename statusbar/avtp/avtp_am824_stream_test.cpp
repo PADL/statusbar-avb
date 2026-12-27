@@ -306,6 +306,37 @@ TEST(am824_stream_pts, anchor_with_nonzero_index)
     EXPECT_EQ(base, 2'000'000U - 4U * 20833U);
 }
 
+// The data block counts are 32 bits wide and wrap after 2^32 blocks, 24.855 h at 48 kHz. An anchor
+// taken 8 blocks before the wrap and a count just after it are 8 blocks apart, and the time is 8
+// sample periods after the anchor.
+TEST(am824_stream_pts, base_pts_when_the_block_count_wraps_after_the_anchor)
+{
+    Am824StreamInputContext ctx{Am824SampleRate::rate_48_khz, 2};
+    ctx.update_dbc(0xF8);
+    ctx.running_dbc = 0xFFFF'FFF8U;
+    ++ctx.packets_received;
+    // DBC 0xF8 is on a SYT boundary: index 0, the anchor is this block.
+    ctx.update_timestamp(true, 1'000'000U, 0xF8, 1'000'000U);
+    EXPECT_EQ(ctx.last_anchor_dbc, 0xFFFF'FFF8U);
+
+    ctx.update_dbc(0x00);
+    EXPECT_EQ(ctx.running_dbc, 0U);
+    ctx.update_timestamp(false, 0, 0x00, 1'166'000U);
+    EXPECT_EQ(ctx.compute_base_pts_ns(), 1'000'000U + (8U * 20833U));
+}
+
+// The anchor is ahead of the count by the SYT index. With the count 4 blocks before the wrap and
+// index 4 the anchor's count wraps to 0, and the time is still 4 sample periods before the anchor.
+TEST(am824_stream_pts, base_pts_when_the_anchor_is_ahead_across_the_wrap)
+{
+    Am824StreamInputContext ctx{Am824SampleRate::rate_48_khz, 2};
+    ctx.update_dbc(0xFC);
+    ctx.running_dbc = 0xFFFF'FFFCU;
+    ctx.update_timestamp(true, 2'000'000U, 0xFC, 2'000'000U);
+    EXPECT_EQ(ctx.last_anchor_dbc, 0U);
+    EXPECT_EQ(ctx.compute_base_pts_ns(), 2'000'000U - (4U * 20833U));
+}
+
 TEST(am824_stream_pts, timestamp_reconstruction_across_32bit_wrap)
 {
     // Test that a 32-bit AVTP timestamp near the wrap boundary is correctly
