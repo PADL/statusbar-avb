@@ -112,7 +112,10 @@ auto build_arg_specs(Config& config) -> args::ArgumentSpecs
         "MIDI note number of the lowest channel's white key (default 60 = C4). Each channel takes the next white "
         "key up, so 8 channels span C4..C5.",
         static_cast<uint64_t>(config.base_midi_note),
-        [&](auto v) { config.base_midi_note = static_cast<uint8_t>(v & 0x7FULL); });
+        [&](auto v) {
+            config.base_midi_note =
+                static_cast<uint8_t>(avb_entity::option_in_range(config.entity.option_range, "tone.base_note", v, 0, 127));
+        });
     specs.add_choice(
         "streams",
         "Stream set: 'all' = AM824 + AAF + CRF (3 outputs); 'aaf' = a single 8-ch AAF stream; 'aaf+crf' = AAF audio "
@@ -387,6 +390,9 @@ auto main(int argc, char** argv) -> int
     Config config = default_config();
     if (auto const done = read_command_line(argc, argv, config)) {
         return *done;
+    }
+    if (avb_entity::report_option_out_of_range(config.entity.option_range)) {
+        return EXIT_FAILURE;
     }
     if (!prepare_entity_config(config)) {
         return EXIT_FAILURE;

@@ -17,6 +17,7 @@
 #include "statusbar/avb_entity/avb_entity_udptun_bridge.hpp"
 
 #include "statusbar/avb_entity/avb_entity_udptun_egress_path.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_ingest.hpp"
 #include "statusbar/avb_entity/avb_entity_udptun_transport.hpp"
 #include "statusbar/test/test.hpp"
 
@@ -95,6 +96,24 @@ TEST(udptun_bridge, an_ingest_whose_packet_does_not_fit_is_not_built)
     auto fits = most.make();
     fits.ingest().build_state();
     EXPECT_TRUE(fits.ingest().enabled());
+}
+
+// A redundant copy held back by a time below zero: no ring is sized and no ingest is built.
+TEST(udptun_bridge, an_ingest_whose_redundant_shift_is_out_of_range_is_not_built)
+{
+    for (int64_t const shift_ms : {int64_t{-5}, int64_t{-1}, avb_entity::UDPTUN_MAX_TEMPORAL_SHIFT_MS + 1}) {
+        BridgeFixture fx{};
+        fx.config.udptun_redundant = true;
+        fx.config.udptun_temporal_shift_ms = shift_ms;
+        auto bridge = fx.make();
+        bridge.ingest().build_state();
+        EXPECT_FALSE(bridge.ingest().enabled());
+    }
+    BridgeFixture fx{};
+    fx.config.udptun_redundant = true;
+    auto bridge = fx.make();
+    bridge.ingest().build_state();
+    EXPECT_TRUE(bridge.ingest().enabled());
 }
 
 TEST(udptun_bridge, silence_gate_off_when_not_configured)

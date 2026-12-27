@@ -213,6 +213,35 @@ TEST(audio_io_create, a_tunnel_whose_packets_do_not_fit_is_refused)
     }
 }
 
+TEST(audio_io_create, a_redundant_copy_whose_shift_is_out_of_range_is_refused)
+{
+    auto const blob = load_file(entity_audio_bin_path());
+    AvbEntityAudioIOConfig plain{};
+    plain.udptun_temporal_shift_ms = -5;
+    EXPECT_TRUE(udptun_redundancy_fits(plain));  // no ingest, no copy: the shift is not used
+    plain.udptun_enable = true;
+    EXPECT_TRUE(udptun_redundancy_fits(plain));
+    plain.udptun_redundant = true;
+    EXPECT_FALSE(udptun_redundancy_fits(plain));
+    plain.udptun_enable = false;
+    EXPECT_TRUE(udptun_redundancy_fits(plain));
+
+    for (int64_t const shift_ms : {int64_t{-5}, int64_t{-1}, int64_t{10'001}, int64_t{9'223'372'036'854'776}}) {
+        auto config = make_config_with_blob(blob);
+        config.udptun_enable = true;
+        config.udptun_redundant = true;
+        config.udptun_temporal_shift_ms = shift_ms;
+        auto const result = AvbEntityAudioIO::create(std::move(config));
+        EXPECT_FALSE(result.has_value());
+        EXPECT_TRUE((!result.has_value()) && (result.error() == std::make_error_code(std::errc::invalid_argument)));
+    }
+    auto config = make_config_with_blob(blob);
+    config.udptun_enable = true;
+    config.udptun_redundant = true;
+    config.udptun_temporal_shift_ms = 10'000;
+    EXPECT_TRUE(AvbEntityAudioIO::create(std::move(config)).has_value());
+}
+
 TEST(audio_io_create, tunnel_packets_fit_when_each_part_asked_for_can_hold_them)
 {
     AvbEntityAudioIOConfig config{};

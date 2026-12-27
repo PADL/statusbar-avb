@@ -20,6 +20,7 @@
 // - MVRP/MSRP stream reservation
 
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
+#include "statusbar/avb_entity/avb_entity_option_range.hpp"
 #include "statusbar/avb_entity/avb_entity_reactor_clock.hpp"
 #include "statusbar/avb_entity/avb_entity_stereo_io.hpp"
 #include "statusbar/avb_entity/avb_entity_version.hpp"
@@ -65,6 +66,9 @@ struct Config
 {
     // PTP timer configuration
     ptpclient::PtpAppConfig ptp_app;
+
+    // The first option given a value outside its range (avb_entity_option_range.hpp)
+    avb_entity::OptionRangeNote option_range{};
 
     // AVB Entity configuration
     avb_entity::AvbEntityStereoIOConfig entity{
@@ -149,7 +153,9 @@ void add_stream_rx_options(args::ArgumentSpecs& specs, Config& config)
         "stream_rx.cpu",
         "CPU core for the RX timer thread (stream_rx.rt_timer); isolated + distinct from the media timer",
         static_cast<int64_t>(config.entity.stream_rx_cpu_affinity),
-        [&](auto v) { config.entity.stream_rx_cpu_affinity = static_cast<int>(v); });
+        [&](auto v) {
+            config.entity.stream_rx_cpu_affinity = avb_entity::option_as<int>(config.option_range, "stream_rx.cpu", v);
+        });
     specs.add<uint64_t>(
         "stream_rx.period_us",
         "RX drain tick period in microseconds (stream_rx.rt_timer). Default 50",
@@ -790,6 +796,9 @@ auto main(int argc, char** argv) -> int
     Config config;
     if (auto const done = read_command_line(argc, argv, config)) {
         return *done;
+    }
+    if (avb_entity::report_option_out_of_range(config.option_range)) {
+        return EXIT_FAILURE;
     }
     // Per-node-unique entity_id (NIC MAC -> modified EUI-64) + hostname name,
     // unless overridden by --entity.id / --entity.name.

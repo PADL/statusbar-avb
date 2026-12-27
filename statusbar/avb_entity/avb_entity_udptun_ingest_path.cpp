@@ -35,6 +35,14 @@ void UdptunIngestPath::build_state()
         return;
     }
     auto const interval_us = static_cast<uint32_t>((static_cast<uint64_t>(frames) * 1'000'000ULL) / ClassA96k::SAMPLE_RATE);
+    auto const redun_depth = udptun_redundant_depth(config_.udptun_temporal_shift_ms, interval_us);
+    if (config_.udptun_redundant && (!redun_depth.has_value())) {
+        // A shift no ring can be sized for: nothing is built and the ingest stays off.
+        if (ctl_log_) {
+            ctl_log_->error("udptun: ingest off: temporal_shift {} ms is outside its range", config_.udptun_temporal_shift_ms);
+        }
+        return;
+    }
 
     udptun::AafV1OverAnnexJCodec::Config cc{};
     cc.stream_id.from_uint64(stream_id_.to_uint64());
@@ -80,10 +88,8 @@ void UdptunIngestPath::build_state()
     // (interval_us each), pre-sizing each slot's PCM buffer so the replay path never
     // allocates. redundant_id_ was derived above (distinct by UDPTUN_REDUN_BIT).
     if (config_.udptun_redundant) {
-        int64_t const shift_us = config_.udptun_temporal_shift_ms * 1000;
-        redun_depth_ = std::max<size_t>(1, static_cast<size_t>(shift_us / std::max<uint32_t>(1, interval_us)));
-        size_t const ring_sz = redun_depth_ + 4;
-        redun_ring_.assign(ring_sz, RedunSlot{});
+        redun_depth_ = *redun_depth;
+        redun_ring_.assign(redun_depth_ + 4, RedunSlot{});
         size_t const pcm_bytes = codec_->payload_bytes();
         for (auto& s : redun_ring_) {
             s.pcm.assign(pcm_bytes, 0);

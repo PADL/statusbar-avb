@@ -19,7 +19,9 @@
 
 #include "statusbar/avb_entity/avb_entity_audio_io.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
+#include "statusbar/avb_entity/avb_entity_option_range.hpp"
 #include "statusbar/avb_entity/avb_entity_runner.hpp"
+#include "statusbar/avb_entity/avb_entity_udptun_ingest.hpp"
 #include "statusbar/avb_entity/avb_entity_version.hpp"
 #include "statusbar/config/config.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -101,7 +103,9 @@ void add_sweep_args(args::ArgumentSpecs& specs, Config& config)
         "sweep.channel",
         "Channel index carrying the sweep; others silent (default 0 = first)",
         static_cast<uint32_t>(config.entity.sweep_channel),
-        [&](auto v) { config.entity.sweep_channel = static_cast<uint16_t>(v); });
+        [&](auto v) {
+            config.entity.sweep_channel = avb_entity::option_as<uint16_t>(config.entity.option_range, "sweep.channel", v);
+        });
     specs.add<double>(
         "sweep.amplitude",
         "Sweep amplitude 0..1 full scale (default 0.5)",
@@ -133,7 +137,10 @@ void add_media_clock_args(args::ArgumentSpecs& specs, Config& config)
         "holds. The default is loose (one second): a rate is as good from a clock tens of milliseconds off. "
         "Negative takes any bounded clock; 0 is met by no clock, so the ratio never follows",
         config.entity.max_utc_error_ns / 1'000,
-        [&](auto v) { config.entity.max_utc_error_ns = v < 0 ? -1 : v * 1'000; });
+        [&](auto v) {
+            config.entity.max_utc_error_ns =
+                (v < 0) ? -1 : avb_entity::option_scaled(config.entity.option_range, "media.max_utc_error_us", v, 1'000);
+        });
     specs.add<int64_t>(
         "udptun.max_tai_error_us",
         "Largest worst-case error of the tunnel's time reference, in microseconds, at which the tunnel vouches "
@@ -141,7 +148,10 @@ void add_media_clock_args(args::ArgumentSpecs& specs, Config& config)
         "CLOCK_MONOTONIC_RAW, and the talker's packets carry the tu (timestamp uncertain) bit. Negative takes "
         "any bounded time; 0 is met by no time, so no time is vouched for or held",
         config.entity.udptun_max_tai_error_ns / 1'000,
-        [&](auto v) { config.entity.udptun_max_tai_error_ns = v < 0 ? -1 : v * 1'000; });
+        [&](auto v) {
+            config.entity.udptun_max_tai_error_ns =
+                (v < 0) ? -1 : avb_entity::option_scaled(config.entity.option_range, "udptun.max_tai_error_us", v, 1'000);
+        });
     specs.add<uint64_t>(
         "media.utc_holdover_drift_ppb",
         "How fast the system clock's worst-case error grows while its time daemon has no server, in parts per "
@@ -172,7 +182,9 @@ void add_stream_rx_args(args::ArgumentSpecs& specs, Config& config)
         "stream_rx.cpu",
         "CPU core for the RX timer thread (stream_rx.rt_timer). Should be isolated + distinct from the media timer",
         static_cast<int64_t>(config.entity.stream_rx_cpu_affinity),
-        [&](auto v) { config.entity.stream_rx_cpu_affinity = static_cast<int>(v); });
+        [&](auto v) {
+            config.entity.stream_rx_cpu_affinity = avb_entity::option_as<int>(config.entity.option_range, "stream_rx.cpu", v);
+        });
     specs.add<uint64_t>(
         "stream_rx.period_us",
         "RX drain tick period in microseconds (stream_rx.rt_timer). Default 50 (2.5x the 125us packet interval)",
@@ -194,7 +206,9 @@ void add_stream_tx_args(args::ArgumentSpecs& specs, Config& config)
         "stream_tx.cpu",
         "CPU core for the TX kicker thread (stream_tx.kicker). An isolated core; may share the RX timer's",
         static_cast<int64_t>(config.entity.stream_tx_cpu_affinity),
-        [&](auto v) { config.entity.stream_tx_cpu_affinity = static_cast<int>(v); });
+        [&](auto v) {
+            config.entity.stream_tx_cpu_affinity = avb_entity::option_as<int>(config.entity.option_range, "stream_tx.cpu", v);
+        });
     specs.add<bool>(
         "stream_tx.kick_in_rx_timer",
         "Issue the TX kick from the RX drain timer's callback (stream_rx.rt_timer) instead of a kicker timer of its "
@@ -226,17 +240,25 @@ void add_tunnel_ingest_args(args::ArgumentSpecs& specs, Config& config)
         "udptun.port",
         "Far-site UDPTUN UDP port (IEEE 1722 Annex J continuous default 17220)",
         static_cast<uint64_t>(config.entity.udptun_peer_port),
-        [&](auto v) { config.entity.udptun_peer_port = static_cast<uint16_t>(v & 0xFFFFULL); });
+        [&](auto v) {
+            config.entity.udptun_peer_port = avb_entity::option_as<uint16_t>(config.entity.option_range, "udptun.port", v);
+        });
     specs.add<uint64_t>(
         "udptun.tai_offset_ns",
         "TAI - UTC offset in ns added to CLOCK_REALTIME to form the TAI tunnel timeline (default 37e9)",
         static_cast<uint64_t>(config.entity.udptun_tai_offset_ns),
-        [&](auto v) { config.entity.udptun_tai_offset_ns = static_cast<int64_t>(v); });
+        [&](auto v) {
+            config.entity.udptun_tai_offset_ns = static_cast<int64_t>(avb_entity::option_in_range(
+                config.entity.option_range, "udptun.tai_offset_ns", v, 0, avb_entity::UDPTUN_MAX_TAI_OFFSET_NS));
+        });
     specs.add<uint64_t>(
         "udptun.source_stream",
         "Listener stream feeding the tunnel: 0 = AM824 (stream 0), 1 = AAF int32 (stream 1, default)",
         static_cast<uint64_t>(config.entity.udptun_source_stream),
-        [&](auto v) { config.entity.udptun_source_stream = static_cast<uint16_t>(v & 0x1ULL); });
+        [&](auto v) {
+            config.entity.udptun_source_stream =
+                static_cast<uint16_t>(avb_entity::option_in_range(config.entity.option_range, "udptun.source_stream", v, 0, 1));
+        });
 }
 
 /// The inter-site tunnel's egress: what it receives and when it plays it.
@@ -252,12 +274,16 @@ void add_tunnel_egress_args(args::ArgumentSpecs& specs, Config& config)
         "udptun.listen",
         "UDP port the egress binds to receive far-site packets (Annex J continuous default 17220)",
         static_cast<uint64_t>(config.entity.udptun_listen_port),
-        [&](auto v) { config.entity.udptun_listen_port = static_cast<uint16_t>(v & 0xFFFFULL); });
+        [&](auto v) {
+            config.entity.udptun_listen_port = avb_entity::option_as<uint16_t>(config.entity.option_range, "udptun.listen", v);
+        });
     specs.add<uint64_t>(
         "udptun.wcl_ns",
         "Egress worst-case-latency / playout delay in ns (de-jitter buffer depth; default 25e6 = 25 ms)",
         static_cast<uint64_t>(config.entity.udptun_wcl_ns),
-        [&](auto v) { config.entity.udptun_wcl_ns = static_cast<int64_t>(v); });
+        [&](auto v) {
+            config.entity.udptun_wcl_ns = avb_entity::option_as<int64_t>(config.entity.option_range, "udptun.wcl_ns", v);
+        });
 }
 
 /// The tunnel's rendezvous through a STUN server.
@@ -318,7 +344,10 @@ void add_tunnel_packet_args(args::ArgumentSpecs& specs, Config& config)
         "96 kHz with redundancy (~180 MiB of rows + headroom). Size it for your run; on a tmpfs/RAM path it is reserved "
         "in RAM up front",
         config.entity.udptun_egress_colbin_max_bytes / (1024ULL * 1024ULL),
-        [&](auto v) { config.entity.udptun_egress_colbin_max_bytes = static_cast<uint64_t>((v < 1) ? 1 : v) * 1024ULL * 1024ULL; });
+        [&](auto v) {
+            config.entity.udptun_egress_colbin_max_bytes =
+                avb_entity::option_scaled(config.entity.option_range, "udptun.egress_colbin_max_mb", (v < 1) ? 1 : v, 1024 * 1024);
+        });
     specs.add<bool>(
         "udptun.redundant",
         "Send a temporally-shifted redundant copy of every ingest packet (owlm-style): same sequence + TAI, a distinct "
@@ -330,7 +359,10 @@ void add_tunnel_packet_args(args::ArgumentSpecs& specs, Config& config)
         "udptun.temporal_shift_ms",
         "Delay (ms) between a primary and its redundant copy (default 5). Only used with --udptun.redundant",
         config.entity.udptun_temporal_shift_ms,
-        [&](auto v) { config.entity.udptun_temporal_shift_ms = v; });
+        [&](auto v) {
+            config.entity.udptun_temporal_shift_ms = avb_entity::option_in_range(
+                config.entity.option_range, "udptun.temporal_shift_ms", v, 0, avb_entity::UDPTUN_MAX_TEMPORAL_SHIFT_MS);
+        });
 }
 
 /// The test tone.
@@ -673,6 +705,9 @@ auto main(int argc, char** argv) -> int
         return config::handled_builtin_command(cli_result) ? 0 : 1;
     }
 
+    if (avb_entity::report_option_out_of_range(config.entity.option_range)) {
+        return EXIT_FAILURE;
+    }
     if (config.entity.interface_name.empty()) {
         std::print(stderr, "Error: --interface=<iface> is required\n");
         print_usage(argv[0], specs);

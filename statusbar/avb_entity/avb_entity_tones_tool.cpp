@@ -356,6 +356,9 @@ auto main(int argc, char** argv) -> int
     if (auto const done = read_command_line(argc, argv, config)) {
         return *done;
     }
+    if (avb_entity::report_option_out_of_range(config.entity.option_range)) {
+        return EXIT_FAILURE;
+    }
     if (!prepare_entity_config(config)) {
         return EXIT_FAILURE;
     }

@@ -73,13 +73,22 @@ struct AudioIoPlan
     return ingest_fits && egress_fits;
 }
 
+/// Whether the redundant copy @p config asks of the tunnel's ingest can be sent: none is asked for, or
+/// udptun_temporal_shift_ms is a time a copy can be held back by (udptun_redundant_depth()).
+[[nodiscard]] inline auto udptun_redundancy_fits(AvbEntityAudioIOConfig const& config) noexcept -> bool
+{
+    bool const asked_for = config.udptun_enable && config.udptun_redundant;
+    return (!asked_for) || udptun_redundant_depth(config.udptun_temporal_shift_ms, 1).has_value();
+}
+
 /// The plan of @p config's entity from @p storage: each stream of the model, at the model's index, in
 /// this kind's own format for the stream's kind (AM824, AAF or CRF; a stream of another kind is left
 /// out) at the model's sample rate, the CLOCK_DOMAIN's authored clock source, the one its CRF input
 /// stands behind, the channel count and the sample rate. invalid_argument when the model's audio
 /// streams differ in rate or declare one this kind does not run (is_class_a_audio_rate); a model with
 /// no audio stream runs at ClassA96k::SAMPLE_RATE. message_size when @p config asks for a tunnel whose
-/// packets, udptun_frames_per_packet frames of the model's channels, do not fit (udptun_packets_fit).
+/// packets, udptun_frames_per_packet frames of the model's channels, do not fit (udptun_packets_fit),
+/// and invalid_argument when its redundant copy cannot be sent (udptun_redundancy_fits).
 /// The descriptor handler's run-time tables take their room from @p resource.
 [[nodiscard]] auto plan_audio_io(
     AvbEntityAudioIOConfig const& config,

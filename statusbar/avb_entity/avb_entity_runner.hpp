@@ -32,9 +32,11 @@
 /// older form of one, with a count of nanoseconds, is called with that.
 
 #include "statusbar/avb_entity/avb_entity_audio_io_config.hpp"
+#include "statusbar/avb_entity/avb_entity_blob_file.hpp"
 #include "statusbar/avb_entity/avb_entity_gptp_offset.hpp"
 #include "statusbar/avb_entity/avb_entity_histogram_csv.hpp"
 #include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
+#include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
 #include "statusbar/avb_entity/avb_entity_reactor_clock.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
@@ -77,17 +79,17 @@
 
 namespace statusbar::avb_entity {
 
-/// Load a whole file (the descriptor blob) into memory; empty on failure.
+/// Load a whole file (the descriptor blob) into memory; empty on failure, and for a file whose size
+/// is not known or is more than a model's (blob_file_size()).
 [[nodiscard]] inline auto load_blob_file(std::filesystem::path const& path) -> std::vector<uint8_t>
 {
     std::ifstream file{path, std::ios::binary | std::ios::ate};
-    if (!file) {
+    auto const size = file ? blob_file_size(file.tellg()) : std::nullopt;
+    if (!size.has_value()) {
         return {};
     }
-    auto const size = file.tellg();
-    file.seekg(0);
-    std::vector<uint8_t> data(static_cast<size_t>(size));
-    statusbar::stream_read(file, data);
+    std::vector<uint8_t> data(*size);
+    statusbar::stream_read(file.seekg(0), data);
     return data;
 }
 
@@ -362,7 +364,10 @@ inline void add_stream_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIOCon
         "AVTP presentation-time offset added to gPTP time to form the stream timestamp (ns). 0 = the profile's default: "
         "2000000 under the Milan profile, 1000000 otherwise",
         entity.presentation_offset_ns,
-        [&entity](auto v) { entity.presentation_offset_ns = v; });
+        [&entity](auto v) {
+            entity.presentation_offset_ns =
+                option_in_range(entity.option_range, "presentation_offset_ns", v, 0, MAX_PRESENTATION_OFFSET_NS);
+        });
     specs.add<uint32_t>(
         "talker_internal_latency_ns",
         "The entity's own share of the MSRP AccumulatedLatency its stream outputs declare (ns): the worst-case time from "
@@ -455,7 +460,7 @@ inline void add_stream_rx_arg_specs(args::ArgumentSpecs& specs, AvbEntityAudioIO
         "stream_rx.cpu",
         "CPU core for the RX timer thread (stream_rx.rt_timer); isolated, and not the media timer's",
         static_cast<int64_t>(entity.stream_rx_cpu_affinity),
-        [&entity](auto v) { entity.stream_rx_cpu_affinity = static_cast<int>(v); });
+        [&entity](auto v) { entity.stream_rx_cpu_affinity = option_as<int>(entity.option_range, "stream_rx.cpu", v); });
     specs.add<uint64_t>(
         "stream_rx.period_us",
         "RX timer period in microseconds, 5 to 1000 (stream_rx.rt_timer). With stream.shaping=spread its wake also "

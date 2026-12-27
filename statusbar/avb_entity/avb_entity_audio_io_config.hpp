@@ -7,6 +7,7 @@
 /// @brief Configuration for AvbEntityAudioIO, in its own header so the
 /// EntityUdptunBridge can hold a config_ ref without an include cycle.
 
+#include "statusbar/avb_entity/avb_entity_option_range.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_latency.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/nanoavb/nanoavb_memory_map.hpp"
@@ -51,6 +52,10 @@ struct AvbEntityAudioIOConfig
 
     /// Entity Model ID (EUI-64) - identifies the entity model/class
     ieee::Eui64 entity_model_id{};
+
+    /// The first option a tool's setters were given a value outside its range for
+    /// (avb_entity_option_range.hpp): the tool does not start when one is named.
+    OptionRangeNote option_range{};
 
     /// Descriptor storage blob (serialized AEM descriptors; must declare 2
     /// stream inputs and 2 stream outputs), held by the configuration: what

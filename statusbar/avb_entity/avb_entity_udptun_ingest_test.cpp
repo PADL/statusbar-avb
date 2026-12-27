@@ -136,4 +136,36 @@ TEST(udptun_ingest, sweep_frames_due_after_days)
     EXPECT_EQ(udptun_sweep_frames_due(THREE_DAYS_NS + 125'000, THREE_DAYS_FRAMES, 96'000, 48), size_t{12});
 }
 
+// 5 ms of 44-frame packets (458 us apart) is 10 packets.
+TEST(udptun_ingest, a_redundant_copy_is_held_back_by_the_packets_in_its_shift)
+{
+    EXPECT_TRUE(statusbar::avb_entity::udptun_redundant_depth(5, 458) == size_t{10});
+    EXPECT_TRUE(statusbar::avb_entity::udptun_redundant_depth(0, 458) == size_t{1});  // at least one packet
+    EXPECT_TRUE(statusbar::avb_entity::udptun_redundant_depth(5, 0) == size_t{5000});
+    EXPECT_TRUE(
+        statusbar::avb_entity::udptun_redundant_depth(statusbar::avb_entity::UDPTUN_MAX_TEMPORAL_SHIFT_MS, 10) ==
+        size_t{1'000'000});
+}
+
+// -5 ms used to ask for a ring of 2^64 - 6 slots, and 9223372036854776 ms overflowed.
+TEST(udptun_ingest, a_shift_below_zero_or_beyond_the_longest_has_no_depth)
+{
+    EXPECT_FALSE(statusbar::avb_entity::udptun_redundant_depth(-1, 458).has_value());
+    EXPECT_FALSE(statusbar::avb_entity::udptun_redundant_depth(-5, 458).has_value());
+    EXPECT_FALSE(
+        statusbar::avb_entity::udptun_redundant_depth(statusbar::avb_entity::UDPTUN_MAX_TEMPORAL_SHIFT_MS + 1, 458).has_value());
+    EXPECT_FALSE(statusbar::avb_entity::udptun_redundant_depth(9'223'372'036'854'776, 458).has_value());
+    EXPECT_FALSE(statusbar::avb_entity::udptun_redundant_depth(std::numeric_limits<int64_t>::min(), 458).has_value());
+}
+
+TEST(udptun_ingest, the_ingest_configuration_is_given_only_for_a_packet_that_fits)
+{
+    auto const fits = statusbar::avb_entity::udptun_ingest_config(8, 128, 96'000);
+    EXPECT_TRUE(fits.has_value() && (fits->channels == 8) && (fits->tunnel_frames_per_packet == 128));
+    EXPECT_FALSE(statusbar::avb_entity::udptun_ingest_config(8, 129, 96'000).has_value());
+    EXPECT_FALSE(statusbar::avb_entity::udptun_ingest_config(65'537, 44, 96'000).has_value());
+    EXPECT_EQ(statusbar::avb_entity::udptun_ingest_frames(0), uint16_t{48});
+    EXPECT_EQ(statusbar::avb_entity::udptun_ingest_frames(44), uint16_t{44});
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_udptun_ingest_test)

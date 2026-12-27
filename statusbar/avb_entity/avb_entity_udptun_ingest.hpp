@@ -24,6 +24,27 @@
 
 namespace statusbar::avb_entity {
 
+/// The longest a redundant copy is held back after its primary, in milliseconds.
+inline constexpr int64_t UDPTUN_MAX_TEMPORAL_SHIFT_MS = 10'000;
+
+/// The most that is added to the system clock to make the tunnel's TAI timeline, in nanoseconds.
+/// TAI is 37 seconds ahead of UTC and gains a second at each leap second; a system clock's time plus
+/// this is still a time.
+inline constexpr int64_t UDPTUN_MAX_TAI_OFFSET_NS = 1'000'000'000'000;
+
+/// The packets a redundant copy is held back by: @p shift_ms milliseconds of packets @p interval_us
+/// microseconds apart, at least one. Nothing when @p shift_ms is below zero or above
+/// UDPTUN_MAX_TEMPORAL_SHIFT_MS: within them the count of microseconds fits.
+[[nodiscard]] constexpr auto udptun_redundant_depth(int64_t const shift_ms, uint32_t const interval_us) noexcept
+    -> std::optional<size_t>
+{
+    if ((shift_ms < 0) || (shift_ms > UDPTUN_MAX_TEMPORAL_SHIFT_MS)) {
+        return std::nullopt;
+    }
+    int64_t const packets = (shift_ms * 1000) / std::max<int64_t>(1, int64_t{interval_us});
+    return std::max<size_t>(1, static_cast<size_t>(packets));
+}
+
 /// The frames in a tunnel packet the ingest makes when its configuration names none (0).
 inline constexpr uint16_t UDPTUN_INGEST_DEFAULT_FRAMES = 48;
 

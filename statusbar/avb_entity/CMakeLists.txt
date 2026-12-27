@@ -65,6 +65,7 @@ statusbar_add_module(
   statusbar::pcap
   statusbar::ptpclient
   statusbar::realtime
+  statusbar::safe_arith
   statusbar::sm
   statusbar::stats
   statusbar::status
@@ -133,6 +134,7 @@ statusbar_add_module(
   avb_entity_media_rate_test.cpp
   avb_entity_udptun_egress_test.cpp
   avb_entity_udptun_ingest_test.cpp
+  avb_entity_option_range_test.cpp
   avb_entity_udptun_watch_test.cpp
   avb_entity_stream_rx_sink_test.cpp
   avb_entity_aaf_reframe_test.cpp
