@@ -7,6 +7,7 @@
 
 #    include "statusbar/buffer/span_utils.hpp"
 #    include "statusbar/gptp/gptp_base.hpp"
+#    include "statusbar/gptp/gptp_time_util.hpp"
 #    include "statusbar/ieee/ieee.hpp"
 #    include "statusbar/logging/logging.hpp"
 #    include "statusbar/net/net_posix_util.hpp"
@@ -228,10 +229,15 @@ auto extract_so_timestamping_ns(struct msghdr const& msg, bool prefer_hw) -> int
 {
     for (auto* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(const_cast<struct msghdr*>(&msg), cmsg)) {
         if ((cmsg->cmsg_level == SOL_SOCKET) && (cmsg->cmsg_type == SO_TIMESTAMPING)) {
+            // A message too short to hold the three stamps carries no timestamp.
+            if (cmsg->cmsg_len < CMSG_LEN(3 * sizeof(struct timespec))) {
+                return 0;
+            }
             auto const* ts = net::cmsg_data_as<struct timespec>(cmsg);
             // ts[0] = software (CLOCK_REALTIME), ts[1] = deprecated, ts[2] = raw hardware
             int const slot = prefer_hw ? 2 : 0;
-            return (ts[slot].tv_sec * 1'000'000'000LL) + ts[slot].tv_nsec;
+            // A stamp that is no time (kernel_time_ns()) is no timestamp.
+            return kernel_time_ns(ts[slot].tv_sec, ts[slot].tv_nsec).value_or(0);
         }
     }
     return 0;
@@ -314,7 +320,7 @@ auto clock_realtime_ns() -> int64_t
 {
     struct timespec ts{};
     clock_gettime(CLOCK_REALTIME, &ts);
-    return (ts.tv_sec * 1'000'000'000LL) + ts.tv_nsec;
+    return kernel_time_ns(ts.tv_sec, ts.tv_nsec).value_or(0);
 }
 
 auto compute_poll_timeout_ms(sm::TimePoint deadline, sm::TimePoint now, int cap_ms) -> int
@@ -323,7 +329,7 @@ auto compute_poll_timeout_ms(sm::TimePoint deadline, sm::TimePoint now, int cap_
         return cap_ms;
     }
     auto const remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-    return std::max(0, std::min(static_cast<int>(remaining.count()), cap_ms));
+    return static_cast<int>(std::max<int64_t>(0, std::min<int64_t>(remaining.count(), cap_ms)));
 }
 
 }  // namespace statusbar::gptp

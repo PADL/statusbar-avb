@@ -65,7 +65,9 @@ struct GptpInterfaceInfo
 
 /// Extract an SO_TIMESTAMPING timestamp from a recvmsg cmsg chain.
 /// @param prefer_hw  If true, read ts[2] (RAW_HARDWARE); otherwise ts[0] (SOFTWARE).
-/// Returns nanoseconds, or 0 if no timestamp cmsg was found.
+/// Returns nanoseconds, or 0 if no timestamp cmsg was found, the one found
+/// is too short to hold its three stamps, or the stamp is no time
+/// (kernel_time_ns()).
 [[nodiscard]] auto extract_so_timestamping_ns(struct msghdr const& msg, bool prefer_hw) -> int64_t;
 
 /// Receive a gPTP frame and extract its RX timestamp.
@@ -77,7 +79,8 @@ struct GptpInterfaceInfo
 ///                   take the software one.
 [[nodiscard]] auto recv_gptp_frame(int sock_fd, std::span<uint8_t> payload_out, int64_t& rx_ns_out, bool prefer_hw) -> ssize_t;
 
-/// Read CLOCK_REALTIME as nanoseconds. Used by the SW timestamping path.
+/// Read CLOCK_REALTIME as nanoseconds; 0 when the reading is no time
+/// (kernel_time_ns()). Used by the SW timestamping path.
 [[nodiscard]] auto clock_realtime_ns() -> int64_t;
 
 /// Compute a poll() timeout from the port's next deadline, capped.

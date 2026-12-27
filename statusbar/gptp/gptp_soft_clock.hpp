@@ -31,8 +31,12 @@
 // ±1 ms accuracy of software timestamping this is not needed.
 //
 
+#include "statusbar/gptp/gptp_time_util.hpp"
+#include "statusbar/safe_arith/safe_arith.hpp"
+
 #include <atomic>
 #include <cstdint>
+#include <optional>
 
 namespace statusbar::gptp {
 
@@ -48,14 +52,15 @@ class SoftClock
     ///
     /// Must be called on every RX/TX timestamp BEFORE the value
     /// enters the GptpSlavePort's receive_frame or report_tx_timestamp.
+    ///
+    /// Returns 0, which the receive and transmit paths take as "no
+    /// timestamp", when the corrected time cannot be formed in 64 bits.
     [[nodiscard]] auto correct_timestamp(int64_t raw_ns) const noexcept -> int64_t
     {
         int64_t const off = offset_ns_.load(std::memory_order_relaxed);
-        double const rate = rate_ppb_.load(std::memory_order_relaxed);
-        int64_t const base = rate_base_ns_.load(std::memory_order_relaxed);
-        int64_t const elapsed = raw_ns - base;
-        int64_t const rate_correction = static_cast<int64_t>(static_cast<double>(elapsed) * rate * 1e-9);
-        return raw_ns + off + rate_correction;
+        auto const rate_correction = rate_correction_at(raw_ns);
+        auto const corrected = rate_correction.has_value() ? checked_sum_ns(raw_ns, off, *rate_correction) : std::nullopt;
+        return corrected.value_or(0);
     }
 
     /// Get the current best estimate of PTP master time. Reads the
@@ -67,23 +72,32 @@ class SoftClock
 
     /// Called by the servo's adjust_phase_ns callback. Steps the
     /// virtual clock forward (positive) or backward (negative) by
-    /// the given number of nanoseconds.
+    /// the given number of nanoseconds. A step whose new offset cannot
+    /// be formed in 64 bits is not taken: the offset stays as it was.
     void adjust_phase(int64_t delta_ns, int64_t current_raw_ns) noexcept
     {
         // Freeze the rate-accumulated offset into the base offset so
         // the rate correction restarts cleanly from the new base point.
-        freeze_rate_into_offset(current_raw_ns);
-        offset_ns_.store(offset_ns_.load(std::memory_order_relaxed) + delta_ns, std::memory_order_relaxed);
+        if (!freeze_rate_into_offset(current_raw_ns)) {
+            return;
+        }
+        int64_t const off = offset_ns_.load(std::memory_order_relaxed);
+        if (can_add(off, delta_ns)) {
+            offset_ns_.store(off + delta_ns, std::memory_order_relaxed);
+        }
     }
 
     /// Called by the servo's adjust_frequency_ppb callback. Sets the
     /// virtual clock's frequency offset relative to the raw system
     /// clock. Positive ppb means "my virtual clock runs faster than
-    /// the raw clock" (PTP master is ahead, so speed up).
+    /// the raw clock" (PTP master is ahead, so speed up). The rate
+    /// stays as it was when what the old rate gathered cannot be kept
+    /// (freeze_rate_into_offset()).
     void adjust_frequency(double ppb, int64_t current_raw_ns) noexcept
     {
-        freeze_rate_into_offset(current_raw_ns);
-        rate_ppb_.store(ppb, std::memory_order_relaxed);
+        if (freeze_rate_into_offset(current_raw_ns)) {
+            rate_ppb_.store(ppb, std::memory_order_relaxed);
+        }
     }
 
     /// Current virtual offset in ns (for diagnostic display).
@@ -101,17 +115,36 @@ class SoftClock
     }
 
   private:
-    /// Collapse the accumulated rate correction into the base offset
-    /// so that `correct_timestamp` returns the same value before and
-    /// after the rate changes.
-    void freeze_rate_into_offset(int64_t current_raw_ns) noexcept
+    /// The rate's part of the correction at @p raw_ns: the time since
+    /// the rate's base, times the rate. None when that time does not fit
+    /// 64 bits, or the product is no number or does not convert
+    /// (converts_to_ns()).
+    [[nodiscard]] auto rate_correction_at(int64_t const raw_ns) const noexcept -> std::optional<int64_t>
     {
         double const rate = rate_ppb_.load(std::memory_order_relaxed);
         int64_t const base = rate_base_ns_.load(std::memory_order_relaxed);
-        int64_t const elapsed = current_raw_ns - base;
-        int64_t const accumulated = static_cast<int64_t>(static_cast<double>(elapsed) * rate * 1e-9);
-        offset_ns_.store(offset_ns_.load(std::memory_order_relaxed) + accumulated, std::memory_order_relaxed);
+        if (!can_subtract(raw_ns, base)) {
+            return std::nullopt;
+        }
+        double const correction = static_cast<double>(raw_ns - base) * rate * 1e-9;
+        return converts_to_ns(correction) ? std::optional<int64_t>{static_cast<int64_t>(correction)} : std::nullopt;
+    }
+
+    /// Collapse the accumulated rate correction into the base offset
+    /// so that `correct_timestamp` returns the same value before and
+    /// after the rate changes. Returns false, with the offset and the
+    /// base as they were, when the correction or the new offset cannot
+    /// be formed in 64 bits.
+    [[nodiscard]] auto freeze_rate_into_offset(int64_t current_raw_ns) noexcept -> bool
+    {
+        auto const accumulated = rate_correction_at(current_raw_ns);
+        int64_t const off = offset_ns_.load(std::memory_order_relaxed);
+        if ((!accumulated.has_value()) || (!can_add(off, *accumulated))) {
+            return false;
+        }
+        offset_ns_.store(off + *accumulated, std::memory_order_relaxed);
         rate_base_ns_.store(current_raw_ns, std::memory_order_relaxed);
+        return true;
     }
 
     /// Additive offset from raw clock to virtual clock, in ns.

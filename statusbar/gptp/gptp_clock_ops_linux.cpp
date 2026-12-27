@@ -8,6 +8,7 @@
 #    include "statusbar/buffer/span_utils.hpp"
 #    include "statusbar/gptp/gptp_base.hpp"
 #    include "statusbar/gptp/gptp_linux_socket.hpp"
+#    include "statusbar/gptp/gptp_time_util.hpp"
 #    include "statusbar/ieee/ieee.hpp"
 #    include "statusbar/logging/logging.hpp"
 #    include "statusbar/net/net_posix_util.hpp"
@@ -43,6 +44,17 @@ namespace {
 auto fd_to_clockid(int fd) -> clockid_t
 {
     return ((~static_cast<clockid_t>(fd)) << 3) | 3;
+}
+
+/// The reading of clock @p clock_id in nanoseconds; 0 when the clock cannot
+/// be read or its reading is no time (kernel_time_ns()).
+[[nodiscard]] auto clock_time_ns(clockid_t const clock_id) -> int64_t
+{
+    struct timespec ts{};
+    if (clock_gettime(clock_id, &ts) != 0) {
+        return 0;
+    }
+    return kernel_time_ns(ts.tv_sec, ts.tv_nsec).value_or(0);
 }
 
 /// adjust_phase_ns's step as (sec, nsec) with nsec in [0, 1e9): a naive split
@@ -84,8 +96,12 @@ void set_phc_to_target(clockid_t const phc_clock_id, int64_t const phase_ns, int
             logging::embed<40>(std::strerror(adj_errno)));
         return;
     }
-    int64_t const target_ns = (cur.tv_sec * 1'000'000'000LL) + cur.tv_nsec + phase_ns;
-    struct timespec const target = timespec_of(target_ns);
+    // A reading that is no time, or a target that is none, leaves the clock as it is.
+    auto const target_ns = stepped_time_ns(kernel_time_ns(cur.tv_sec, cur.tv_nsec), phase_ns);
+    if (!target_ns.has_value()) {
+        return;
+    }
+    struct timespec const target = timespec_of(*target_ns);
     if (clock_settime(phc_clock_id, &target) != 0) {
         logging::console().error(
             "[gptp] adjust_phase_ns({} ns) fallback clock_settime failed: errno={} ({})",
@@ -285,11 +301,7 @@ auto make_linux_phc_clock_ops(int raw_sock_fd, int phc_fd, std::string ifname, i
     // ---------------------------------------------------------------
     // 1. get_local_time_ns — read the NIC's PTP hardware clock
     // ---------------------------------------------------------------
-    ops.get_local_time_ns = [phc_clock_id]() -> int64_t {
-        struct timespec ts{};
-        clock_gettime(phc_clock_id, &ts);
-        return (ts.tv_sec * 1'000'000'000LL) + ts.tv_nsec;
-    };
+    ops.get_local_time_ns = [phc_clock_id]() -> int64_t { return clock_time_ns(phc_clock_id); };
 
     // ---------------------------------------------------------------
     // 2. send_frame — transmit gPTP payload, harvest HW TX timestamp
@@ -377,10 +389,7 @@ auto make_linux_phc_passthrough_ops(
 
     // 1. get_local_time_ns — raw PHC + SoftClock virtual offset.
     ops.get_local_time_ns = [phc_clock_id, &soft_clock]() -> int64_t {
-        struct timespec ts{};
-        clock_gettime(phc_clock_id, &ts);
-        int64_t const raw = (ts.tv_sec * 1'000'000'000LL) + ts.tv_nsec;
-        return soft_clock.correct_timestamp(raw);
+        return soft_clock.correct_timestamp(clock_time_ns(phc_clock_id));
     };
 
     // 2. send_frame — same as the disciplined HW path, but the
@@ -412,18 +421,12 @@ auto with_passthrough_adjust_ops(GptpClockOps ops, clockid_t const phc_clock_id,
 {
     // 3. adjust_phase_ns — virtual offset, no PHC modification.
     ops.adjust_phase_ns = [phc_clock_id, &soft_clock](int64_t phase_ns) {
-        struct timespec ts{};
-        clock_gettime(phc_clock_id, &ts);
-        int64_t const raw_now = (ts.tv_sec * 1'000'000'000LL) + ts.tv_nsec;
-        soft_clock.adjust_phase(phase_ns, raw_now);
+        soft_clock.adjust_phase(phase_ns, clock_time_ns(phc_clock_id));
     };
 
     // 4. adjust_frequency_ppb — virtual rate, no clock_adjtime.
     ops.adjust_frequency_ppb = [phc_clock_id, &soft_clock](double ppb) {
-        struct timespec ts{};
-        clock_gettime(phc_clock_id, &ts);
-        int64_t const raw_now = (ts.tv_sec * 1'000'000'000LL) + ts.tv_nsec;
-        soft_clock.adjust_frequency(ppb, raw_now);
+        soft_clock.adjust_frequency(ppb, clock_time_ns(phc_clock_id));
     };
 
     return ops;

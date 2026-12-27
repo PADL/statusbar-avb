@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory_resource>
 #include <optional>
 
@@ -1310,6 +1311,63 @@ TEST(gptp_time_util, a_timestamp_off_the_wire_is_a_time_or_none)
     EXPECT_FALSE(wire_time_ns(Timestamp((std::uint64_t{1} << 48U) - 1, 999'999'999U)).has_value());
     EXPECT_FALSE(wire_time_ns(Timestamp(0, 1'000'000'000U)).has_value());
     EXPECT_FALSE(wire_time_ns(Timestamp(0, 0xFFFF'FFFFU)).has_value());
+}
+
+TEST(gptp_time_util, a_kernel_time_is_a_time_or_none)
+{
+    constexpr int64_t LAST_SECOND = (TIME_LIMIT_NS / 1'000'000'000LL) - 1;
+    EXPECT_EQ(kernel_time_ns(0, 0).value_or(-1), 0);
+    EXPECT_EQ(kernel_time_ns(1'700'000'000, 123'456'789).value_or(-1), 1'700'000'000'123'456'789LL);
+    EXPECT_EQ(kernel_time_ns(LAST_SECOND, 999'999'999).value_or(-1), 4'611'686'017'999'999'999LL);
+    EXPECT_TRUE(is_kernel_time(LAST_SECOND, 999'999'999));
+    EXPECT_FALSE(is_kernel_time(LAST_SECOND + 1, 0));
+    EXPECT_FALSE(kernel_time_ns(LAST_SECOND + 1, 0).has_value());
+    EXPECT_FALSE(kernel_time_ns(9223372037LL, 0).has_value());
+    EXPECT_FALSE(kernel_time_ns(INT64_MAX, 0).has_value());
+    EXPECT_FALSE(kernel_time_ns(-1, 0).has_value());
+    EXPECT_FALSE(kernel_time_ns(INT64_MIN, 0).has_value());
+    EXPECT_FALSE(kernel_time_ns(5, -1).has_value());
+    EXPECT_FALSE(kernel_time_ns(5, 1'000'000'000).has_value());
+    EXPECT_FALSE(kernel_time_ns(5, INT64_MAX).has_value());
+}
+
+TEST(gptp_time_util, a_double_converts_to_nanoseconds_within_two_to_the_62)
+{
+    EXPECT_TRUE(converts_to_ns(0.0));
+    EXPECT_TRUE(converts_to_ns(4.6e18));
+    EXPECT_TRUE(converts_to_ns(-4.6e18));
+    EXPECT_FALSE(converts_to_ns(4611686018427387904.0));
+    EXPECT_FALSE(converts_to_ns(-4611686018427387904.0));
+    EXPECT_FALSE(converts_to_ns(1e30));
+    EXPECT_FALSE(converts_to_ns(std::numeric_limits<double>::infinity()));
+    EXPECT_FALSE(converts_to_ns(-std::numeric_limits<double>::infinity()));
+    EXPECT_FALSE(converts_to_ns(std::numeric_limits<double>::quiet_NaN()));
+}
+
+TEST(gptp_time_util, a_sum_of_three_is_checked_at_each_step)
+{
+    EXPECT_EQ(checked_sum_ns(1, 2, 3).value_or(-1), 6);
+    EXPECT_EQ(checked_sum_ns(INT64_MAX - 3, 1, 2).value_or(-1), INT64_MAX);
+    EXPECT_EQ(checked_sum_ns(INT64_MIN + 3, -1, -2).value_or(-1), INT64_MIN);
+    EXPECT_FALSE(checked_sum_ns(INT64_MAX, 1, 0).has_value());
+    EXPECT_FALSE(checked_sum_ns(INT64_MAX - 1, 1, 1).has_value());
+    EXPECT_FALSE(checked_sum_ns(INT64_MIN, -1, 0).has_value());
+    EXPECT_FALSE(checked_sum_ns(INT64_MIN + 1, -1, -1).has_value());
+    // A sum on the way that does not fit is refused even when the whole would.
+    EXPECT_FALSE(checked_sum_ns(INT64_MAX, 1, -1).has_value());
+}
+
+TEST(gptp_time_util, a_time_is_stepped_to_a_time_or_none)
+{
+    EXPECT_EQ(stepped_time_ns(1000, 5).value_or(-1), 1005);
+    EXPECT_EQ(stepped_time_ns(1000, -1000).value_or(-1), 0);
+    EXPECT_EQ(stepped_time_ns(0, TIME_LIMIT_NS - 1).value_or(-1), TIME_LIMIT_NS - 1);
+    EXPECT_FALSE(stepped_time_ns(std::nullopt, 5).has_value());
+    EXPECT_FALSE(stepped_time_ns(1000, -1001).has_value());
+    EXPECT_FALSE(stepped_time_ns(1, TIME_LIMIT_NS - 1).has_value());
+    EXPECT_FALSE(stepped_time_ns(1000, INT64_MAX).has_value());
+    EXPECT_FALSE(stepped_time_ns(1000, INT64_MIN).has_value());
+    EXPECT_FALSE(stepped_time_ns(-1000, INT64_MIN).has_value());
 }
 
 // A preciseOriginTimestamp with a second or more of nanoseconds, or at 2^62 ns or later, is no time. The Follow_Up

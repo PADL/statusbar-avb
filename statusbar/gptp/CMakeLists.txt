@@ -35,6 +35,7 @@ statusbar_add_module(
   gptp_servo_test.cpp
   gptp_slave_port_test.cpp
   gptp_slave_session_test.cpp
+  gptp_soft_clock_test.cpp
   gptp_test.cpp
   gptp_time_bridge_test.cpp
   FUNCTIONAL_TESTS

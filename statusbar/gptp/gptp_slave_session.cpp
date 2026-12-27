@@ -194,9 +194,7 @@ auto SlaveSession::start_observing(Observer obs) -> bool
     if (cfg_.bridge) {
         bridge_.get_gptp_time_ns = [this]() -> int64_t {
             if (cfg_.software_timestamping) {
-                struct timespec ts{};
-                clock_gettime(CLOCK_REALTIME, &ts);
-                return soft_clock_.get_ptp_time_ns((ts.tv_sec * 1'000'000'000LL) + ts.tv_nsec);
+                return soft_clock_.get_ptp_time_ns(clock_realtime_ns());
             }
             return ops_.get_local_time_ns ? ops_.get_local_time_ns() : 0;
         };

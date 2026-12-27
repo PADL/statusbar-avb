@@ -6,6 +6,7 @@
 /// Shared gPTP time utilities used by multiple translation units.
 
 #include "statusbar/gptp/gptp_base.hpp"
+#include "statusbar/safe_arith/safe_arith.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -59,6 +60,51 @@ inline constexpr int64_t TIME_LIMIT_NS = int64_t{1} << 62U;
         return std::nullopt;
     }
     return ts_to_ns(ts);
+}
+
+/// Whether @p sec seconds and @p nsec nanoseconds, as a kernel's timespec
+/// holds a clock reading or a packet's timestamp, are a time: neither is
+/// negative, the nanoseconds are less than a second, and the seconds are
+/// below the whole seconds in TIME_LIMIT_NS.
+[[nodiscard]] constexpr auto is_kernel_time(int64_t const sec, int64_t const nsec) noexcept -> bool
+{
+    constexpr int64_t MAX_SECONDS = TIME_LIMIT_NS / 1'000'000'000LL;
+    return (sec >= 0) && (sec < MAX_SECONDS) && (nsec >= 0) && (nsec < 1'000'000'000LL);
+}
+
+/// A kernel's clock reading or packet timestamp in nanoseconds; none when
+/// it is no time (is_kernel_time()).
+[[nodiscard]] constexpr auto kernel_time_ns(int64_t const sec, int64_t const nsec) noexcept -> std::optional<int64_t>
+{
+    return is_kernel_time(sec, nsec) ? std::optional<int64_t>{(sec * 1'000'000'000LL) + nsec} : std::nullopt;
+}
+
+/// Whether @p ns, a count of nanoseconds held in a double, is a number
+/// within TIME_LIMIT_NS of zero, so that it converts to int64. A NaN is not.
+[[nodiscard]] constexpr auto converts_to_ns(double const ns) noexcept -> bool
+{
+    constexpr auto LIMIT = static_cast<double>(TIME_LIMIT_NS);
+    return (ns > -LIMIT) && (ns < LIMIT);
+}
+
+/// @p a + @p b + @p c; none when a sum on the way does not fit 64 bits.
+[[nodiscard]] constexpr auto checked_sum_ns(int64_t const a, int64_t const b, int64_t const c) noexcept -> std::optional<int64_t>
+{
+    if ((!can_add(a, b)) || (!can_add(a + b, c))) {
+        return std::nullopt;
+    }
+    return a + b + c;
+}
+
+/// @p time_ns moved by @p step_ns; none when there is no time to move, the
+/// sum does not fit 64 bits, or the result is no time (is_time_ns()).
+[[nodiscard]] constexpr auto stepped_time_ns(std::optional<int64_t> const time_ns, int64_t const step_ns) noexcept
+    -> std::optional<int64_t>
+{
+    if ((!time_ns.has_value()) || (!can_add(*time_ns, step_ns))) {
+        return std::nullopt;
+    }
+    return is_time_ns(*time_ns + step_ns) ? std::optional<int64_t>{*time_ns + step_ns} : std::nullopt;
 }
 
 }  // namespace statusbar::gptp
