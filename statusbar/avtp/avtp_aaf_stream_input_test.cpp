@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <vector>
 
 using namespace statusbar;
@@ -161,6 +163,61 @@ TEST(aaf_stream_input_pts, extrapolated_pts)
     uint64_t const expected = 1'000'000U + 6U * 20833U;
     EXPECT_EQ(ctx.compute_pts_ns(), expected);
     ctx.advance_samples(6);
+}
+
+// A talker that sends one timestamp and none after it lets the count of samples since it grow.
+// Past 2^32 samples (24.855 h at 48 kHz) the time still follows the anchor.
+TEST(aaf_stream_input_pts, the_time_holds_when_the_samples_since_a_timestamp_pass_32_bits)
+{
+    AafStreamInputContext ctx{AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24};
+    auto pdu = build_aaf_pdu(AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24, 6, true, 1'000'000U, 0);
+    ctx.process_packet_header(pdu, 1'000'000U);
+    ctx.samples_since_ts = 0xFFFF'FFF0U;
+    ctx.advance_samples(48);
+    uint64_t const samples = 0x1'0000'0020ULL;
+    EXPECT_TRUE(ctx.has_valid_timestamp);
+    EXPECT_EQ(ctx.compute_pts_ns(), 1'000'000U + (samples * 20833U));
+}
+
+// The duration of a count of samples is formed only when the product stays inside 64 bits.
+TEST(aaf_stream_input_pts, the_duration_of_samples_is_formed_only_when_it_fits)
+{
+    constexpr uint64_t MOST = std::numeric_limits<uint64_t>::max();
+    EXPECT_TRUE(samples_duration_ns(6, 20833) == std::optional<uint64_t>{6 * 20833});
+    EXPECT_TRUE(samples_duration_ns(0, 20833) == std::optional<uint64_t>{0});
+    EXPECT_TRUE(samples_duration_ns(MOST / 20833, 20833) == std::optional<uint64_t>{(MOST / 20833) * 20833});
+    EXPECT_FALSE(samples_duration_ns((MOST / 20833) + 1, 20833).has_value());
+    EXPECT_FALSE(samples_duration_ns(MOST, 2).has_value());
+}
+
+// The count of samples since a timestamp grows by a packet's samples only while the count and
+// its duration stay inside 64 bits.
+TEST(aaf_stream_input_pts, the_samples_since_a_timestamp_stop_where_their_duration_cannot_be_formed)
+{
+    constexpr uint64_t MOST = std::numeric_limits<uint64_t>::max();
+    EXPECT_TRUE(samples_since_timestamp(10, 6, 20833) == std::optional<uint64_t>{16});
+    EXPECT_FALSE(samples_since_timestamp(MOST - 5, 6, 1).has_value());
+    EXPECT_TRUE(samples_since_timestamp((MOST / 20833) - 6, 6, 20833) == std::optional<uint64_t>{MOST / 20833});
+    EXPECT_FALSE(samples_since_timestamp((MOST / 20833) - 5, 6, 20833).has_value());
+}
+
+// A count so large that the next packet's time cannot be formed drops the anchor: the context
+// has no valid timestamp and gives time zero, as before the first one, and the next timestamp
+// from the talker anchors it again.
+TEST(aaf_stream_input_pts, a_count_too_large_for_a_time_drops_the_anchor_until_the_next_timestamp)
+{
+    AafStreamInputContext ctx{AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24};
+    auto pdu = build_aaf_pdu(AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24, 6, true, 1'000'000U, 0);
+    ctx.process_packet_header(pdu, 1'000'000U);
+    ctx.samples_since_ts = std::numeric_limits<uint64_t>::max() / 20833;
+    ctx.advance_samples(6);
+    EXPECT_FALSE(ctx.has_valid_timestamp);
+    EXPECT_EQ(ctx.compute_pts_ns(), 0U);
+
+    ctx.process_packet_header(pdu, 1'000'000U);
+    EXPECT_TRUE(ctx.has_valid_timestamp);
+    EXPECT_EQ(ctx.samples_since_ts, 0U);
+    EXPECT_EQ(ctx.compute_pts_ns(), 1'000'000U);
 }
 
 TEST(aaf_stream_input_pts, timestamp_reconstruction_across_wrap)

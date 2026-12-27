@@ -53,7 +53,7 @@ struct AafStreamInputContext
     uint8_t last_sequence_num{0};
     int64_t last_pts_ns{0};        ///< Last reconstructed full presentation time (signed, see Nanoseconds)
     int64_t last_gptp_time_ns{0};  ///< Approximate time of the last received packet, on the stream's timeline
-    uint32_t samples_since_ts{0};  ///< Samples received since last valid timestamp
+    uint64_t samples_since_ts{0};  ///< Samples received since last valid timestamp
     bool has_valid_timestamp{false};
 
     // Statistics
@@ -88,13 +88,16 @@ struct AafStreamInputContext
     [[nodiscard]] auto compute_pts_ns() const noexcept -> uint64_t;
 
     /// compute_pts_ns() as a signed Nanoseconds value: the presentation time
-    /// of the first sample in the current packet, zero before any timestamp.
+    /// of the first sample in the current packet, zero before any timestamp
+    /// and zero when the samples since the timestamp are too many for a time.
     [[nodiscard]] auto compute_pts() const noexcept -> Nanoseconds;
 
     /// The time between two samples.
     [[nodiscard]] auto sample_period() const noexcept -> Nanoseconds { return Nanoseconds{static_cast<int64_t>(sample_period_ns)}; }
 
-    /// Advance the sample counter after processing a packet's audio data.
+    /// Advance the sample counter after processing a packet's audio data. When the
+    /// time of the next packet can no longer be formed from the count the context
+    /// has no valid timestamp, as before the first one, until a talker sends one.
     /// @param sample_count Number of samples per channel in the packet just processed
     void advance_samples(uint16_t sample_count) noexcept;
 };

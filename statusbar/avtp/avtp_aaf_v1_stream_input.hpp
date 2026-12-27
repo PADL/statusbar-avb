@@ -16,8 +16,10 @@
 #include "statusbar/avtp/avtp_aaf_stream_input.hpp"
 #include "statusbar/avtp/avtp_aaf_v1.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <span>
 
 namespace statusbar::avtp {
@@ -40,7 +42,7 @@ struct AafV1StreamInputContext
     uint32_t last_sequence_num{0};
     int64_t last_pts_ns{0};        ///< Last valid 64-bit presentation timestamp (direct from packet; signed, see Nanoseconds)
     int64_t last_gptp_time_ns{0};  ///< Approximate time of the last received packet, on the stream's timeline
-    uint32_t samples_since_ts{0};  ///< Samples received since last valid timestamp
+    uint64_t samples_since_ts{0};  ///< Samples received since last valid timestamp
     bool has_valid_timestamp{false};
     ClockIdentity last_grandmaster{};  ///< Last seen PTP grandmaster identity
     bool grandmaster_changed{false};   ///< Set when grandmaster changes between packets
@@ -109,10 +111,12 @@ void aaf_v1_stream_deserialize(
         return;
     }
 
-    uint16_t const samples = static_cast<uint16_t>(payload.size() / (bps * channels));
-    if ((samples == 0) || (samples > MaxSamples)) {
+    // The count is tested as the payload gives it, and cut to 16 bits only once it is known to fit.
+    size_t const sample_frames = payload.size() / (bps * channels);
+    if ((sample_frames == 0) || (sample_frames > std::min<size_t>(MaxSamples, std::numeric_limits<uint16_t>::max()))) {
         return;
     }
+    uint16_t const samples = static_cast<uint16_t>(sample_frames);
 
     ctx.process_packet_header(pdu, gptp_now_ns);
 

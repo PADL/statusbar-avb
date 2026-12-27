@@ -80,16 +80,27 @@ auto AafV1StreamInputContext::compute_pts() const noexcept -> Nanoseconds
     if (!has_valid_timestamp) {
         return Nanoseconds::zero();
     }
+    // The count of samples since the timestamp grows for as long as a talker sends no other:
+    // zero, as before any timestamp, when its duration cannot be formed.
+    auto const since_ts_ns = samples_duration_ns(samples_since_ts, sample_period_ns);
+    if (!since_ts_ns) {
+        return Nanoseconds::zero();
+    }
     // The stored time is the 64-bit wire field as it came. The sum is made on
     // unsigned counts, where it cannot overflow into undefined behaviour
     // whatever a talker sent; for any true time the result is the same.
-    uint64_t const sum = static_cast<uint64_t>(last_pts_ns) + (static_cast<uint64_t>(samples_since_ts) * sample_period_ns);
+    uint64_t const sum = static_cast<uint64_t>(last_pts_ns) + *since_ts_ns;
     return Nanoseconds{static_cast<int64_t>(sum)};
 }
 
 void AafV1StreamInputContext::advance_samples(uint16_t sample_count) noexcept
 {
-    samples_since_ts += sample_count;
+    auto const samples = samples_since_timestamp(samples_since_ts, sample_count, sample_period_ns);
+    if (!samples) {
+        has_valid_timestamp = false;
+        return;
+    }
+    samples_since_ts = *samples;
 }
 
 }  // namespace statusbar::avtp

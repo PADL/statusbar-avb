@@ -9,8 +9,11 @@
 /// 32 bits of the gPTP time in nanoseconds. Both AM824 and AAF streams need to
 /// reconstruct the full 64-bit gPTP-domain value using an approximate receive time.
 
+#include "statusbar/safe_arith/safe_arith.hpp"
+
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <ratio>
 
 namespace statusbar::avtp {
@@ -66,5 +69,31 @@ using Nanoseconds = std::chrono::duration<int64_t, std::nano>;
 /// @param now            Approximate time on the stream's timeline when the packet was received
 /// @return The full presentation time
 [[nodiscard]] auto reconstruct_avtp_timestamp(uint32_t avtp_timestamp, Nanoseconds now) noexcept -> Nanoseconds;
+
+/// The nanoseconds @p samples sample periods take. A listener counts the samples since the last
+/// timestamp a talker sent, and a talker that sends no further timestamp lets that count grow
+/// without limit, so the product is tested first.
+/// @param period_ns One sample period in nanoseconds.
+/// @return Nothing when the product is past 64 bits.
+[[nodiscard]] constexpr auto samples_duration_ns(uint64_t const samples, uint64_t const period_ns) noexcept
+    -> std::optional<uint64_t>
+{
+    if (!can_multiply(samples, period_ns)) {
+        return std::nullopt;
+    }
+    return samples * period_ns;
+}
+
+/// @p samples and the @p more of one packet, as the count of samples since a timestamp.
+/// @return Nothing when the count is past 64 bits or its duration cannot be formed
+///         (samples_duration_ns()): the timestamp it is counted from is then of no further use.
+[[nodiscard]] constexpr auto samples_since_timestamp(uint64_t const samples, uint16_t const more, uint64_t const period_ns) noexcept
+    -> std::optional<uint64_t>
+{
+    if ((!can_add(samples, uint64_t{more})) || (!can_multiply(samples + more, period_ns))) {
+        return std::nullopt;
+    }
+    return samples + more;
+}
 
 }  // namespace statusbar::avtp
