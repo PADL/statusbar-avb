@@ -91,6 +91,7 @@ statusbar_add_module(
   avtp_maap_test.cpp
   avtp_ntscf_test.cpp
   avtp_ntscf_v1_test.cpp
+  avtp_option_check_test.cpp
   avtp_tscf_test.cpp
   avtp_tscf_v1_test.cpp
   avtp_maap_sm_test.cpp

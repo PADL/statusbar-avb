@@ -25,6 +25,7 @@
 #include "statusbar/atdecc/atdecc_aecp_mvu.hpp"
 #include "statusbar/atdecc/atdecc_mvu_request.hpp"
 #include "statusbar/avtp/avtp.hpp"
+#include "statusbar/avtp/avtp_option_check.hpp"
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/config/config.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -75,6 +76,8 @@ struct Config
     uint16_t stream_input{0};
     uint16_t talker_stream{0};
     bool streaming_wait{false};
+    /// Names an option whose number is no descriptor index.
+    statusbar::avtp::OptionCheck options;
 };
 
 /// The command @p config asks for, with @p sequence_id.
@@ -304,13 +307,13 @@ void add_party_arg_specs(Config& config, statusbar::args::ArgumentSpecs& specs)
 void add_stream_arg_specs(Config& config, statusbar::args::ArgumentSpecs& specs)
 {
     specs.add<int64_t>("stream-input", "STREAM_INPUT index of the target (bind, unbind, stream-input-info)", 0, [&](auto v) {
-        config.stream_input = static_cast<uint16_t>(v);
+        config.stream_input = config.options.narrow<uint16_t>("stream-input", v);
     });
     specs.add<Eui64>("talker-entity-id", "bind: the talker's Entity ID (EUI-64)", config.talker_entity_id, [&](auto v) {
         config.talker_entity_id = v;
     });
     specs.add<int64_t>("talker-stream", "bind: the talker's STREAM_OUTPUT index", 0, [&](auto v) {
-        config.talker_stream = static_cast<uint16_t>(v);
+        config.talker_stream = config.options.narrow<uint16_t>("talker-stream", v);
     });
     specs.add<bool>("streaming-wait", "bind: bind the stream input stopped (STREAMING_WAIT)", false, [&](auto v) {
         config.streaming_wait = v;
@@ -378,6 +381,20 @@ auto run(Config const& config) -> int
     return exit_code;
 }
 
+/// True when the options can be run: each number within its range, and nothing the command needs
+/// missing. Says what is wrong otherwise.
+auto options_usable(Config const& config) -> bool
+{
+    if (statusbar::avtp::report_refused_option(config.options)) {
+        return false;
+    }
+    auto const problem = missing(config);
+    if (!problem.empty()) {
+        std::print(stderr, "Error: {}\n\n", problem);
+    }
+    return problem.empty();
+}
+
 }  // namespace
 
 auto main(int argc, char** argv) -> int
@@ -388,8 +405,7 @@ auto main(int argc, char** argv) -> int
     if (!cli_result) {
         return statusbar::config::handled_builtin_command(cli_result) ? 0 : 1;
     }
-    if (auto const problem = missing(config); !problem.empty()) {
-        std::print(stderr, "Error: {}\n\n", problem);
+    if (!options_usable(config)) {
         print_usage(argv[0], specs);
         return EXIT_FAILURE;
     }

@@ -363,6 +363,10 @@ struct Am824RetransmitState
 
 auto retransmit_am824(RetransmitConfig const& cfg) -> int
 {
+    if (cfg.channels > Am824Pdu::MAX_CHANNELS) {
+        std::println(stderr, "Error: --channels is more than the {} an AM824 stream here carries", Am824Pdu::MAX_CHANNELS);
+        return EXIT_FAILURE;
+    }
     Am824RetransmitState state{cfg};
 
     auto const stats = run_pcap_loop(

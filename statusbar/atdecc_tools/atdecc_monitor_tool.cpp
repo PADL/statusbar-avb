@@ -664,7 +664,7 @@ auto build_arg_specs(MonitorConfig& config) -> args::ArgumentSpecs
             }
         });
     specs.add<double>("enumerate-secs", "Overall timeout for --enumerate (seconds)", config.enumerate_secs, [&](auto v) {
-        config.enumerate_secs = v;
+        config.enumerate_secs = config.options.within<double>("enumerate-secs", v, 0.0, avtp::OPTION_SECONDS_MAX);
     });
     return specs;
 }
@@ -876,7 +876,7 @@ auto run_enumerate(MonitorConfig const& config) -> int
 }  // namespace
 
 int main(int argc, char* argv[])
-{
+{  // NOLINT(statusbar-block-statements) the tool's main, in order; pre-dates the gate
     using namespace statusbar;
 
     MonitorConfig config;
@@ -885,6 +885,9 @@ int main(int argc, char* argv[])
     auto cli_result = config::parse_cli_args(argc, argv, specs, print_usage, "statusbar-atdecc-monitor");
     if (!cli_result) {
         return config::handled_builtin_command(cli_result) ? 0 : 1;
+    }
+    if (atdecc_tools::report_refused_common_option(config)) {
+        return 1;
     }
 
     bool const has_iface = !config.interface_name.empty();

@@ -36,6 +36,7 @@
 #include "statusbar/atdecc_tools/atdecc_ctl_ops.hpp"
 #include "statusbar/atdecc_tools/atdecc_tools_common.hpp"
 #include "statusbar/avtp/avtp.hpp"
+#include "statusbar/avtp/avtp_option_check.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
@@ -43,6 +44,7 @@
 #include "statusbar/net/net_rawnet.hpp"
 #include "statusbar/toml/toml.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -111,6 +113,7 @@ struct Config
     int64_t watch_ms{0};       // supervise: >0 => loop forever, sleeping this long between passes
     bool once{true};           // supervise: single pass (default); watch-ms>0 overrides
     bool trace{false};         // connect/disconnect: print a per-leg ACMP handshake verdict
+    avtp::OptionCheck options;  // names an option whose number is outside what it is used as
 };
 
 /// Options: the command, where it runs and the entities it names.
@@ -169,7 +172,9 @@ void add_op_specs(args::ArgumentSpecs& specs, Config& config)
         "Discovery window in ms; 0 picks it: 1500, or 13000 for a list without --entity. An entity the command names is "
         "waited for beyond it, up to 13 s after the start",
         0,
-        [&](auto v) { config.discover_ms = v; });
+        [&](auto v) {
+            config.discover_ms = config.options.within<int64_t>("discover-ms", std::max<int64_t>(v, 0), 0, avtp::OPTION_MS_MAX);
+        });
     specs.add<int64_t>("clock-domain", "CLOCK_DOMAIN index (clock-source ops)", 0, [&](auto v) { config.clock_domain = v; });
     specs.add<int64_t>("clock-source", "CLOCK_SOURCE index (set-clock-source)", 0, [&](auto v) { config.clock_source = v; });
 }
@@ -243,7 +248,7 @@ void add_supervise_and_trace_specs(args::ArgumentSpecs& specs, Config& config)
         config.interval_ms = v;
     });
     specs.add<int64_t>("watch-ms", "supervise: if >0, loop forever sleeping this long between passes (ms)", 0, [&](auto v) {
-        config.watch_ms = v;
+        config.watch_ms = config.options.within<int64_t>("watch-ms", std::max<int64_t>(v, 0), 0, avtp::OPTION_MS_MAX);
     });
     specs.add_flag("once", "supervise: run a single pass (default; ignored when --watch-ms>0)", [&](auto v) { config.once = v; });
     specs.add_flag(
@@ -1599,6 +1604,20 @@ auto run_controller(Config config) -> int
     return pollable ? run_with_controller(config, std::move(pollable)) : 1;
 }
 
+/// True when the options can be run: each number within its range and the interface named. Says
+/// what is wrong otherwise.
+auto options_usable(Config const& config) -> bool
+{
+    if (avtp::report_refused_option(config.options)) {
+        return false;
+    }
+    if (config.interface_name.empty()) {
+        std::println(stderr, "Error: --interface is required");
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -1609,9 +1628,5 @@ int main(int argc, char* argv[])
     if (!cli_result) {
         return config::handled_builtin_command(cli_result) ? 0 : 1;
     }
-    if (config.interface_name.empty()) {
-        std::println(stderr, "Error: --interface is required");
-        return 1;
-    }
-    return run_controller(config);
+    return options_usable(config) ? run_controller(config) : 1;
 }

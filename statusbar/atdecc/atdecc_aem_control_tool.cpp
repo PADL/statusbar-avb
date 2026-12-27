@@ -32,6 +32,7 @@
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc/atdecc_format.hpp"
 #include "statusbar/avtp/avtp.hpp"
+#include "statusbar/avtp/avtp_option_check.hpp"
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/config/config.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -74,6 +75,8 @@ struct Config
     bool raw{false};
     std::vector<double> set_values;
     int64_t timeout_ms{5000};
+    /// Names an option whose number is outside what it is used as.
+    statusbar::avtp::OptionCheck options;
 };
 
 /// Parse a comma-separated list of numbers ("-3.0,1.5,0").
@@ -461,9 +464,11 @@ void add_target_specs(statusbar::args::ArgumentSpecs& specs, Config& config)
     specs.add<Eui64>(
         "target-entity-id", "Target Entity ID (EUI-64)", config.target_entity_id, [&](auto v) { config.target_entity_id = v; });
     specs.add<int64_t>("descriptor-index", "CONTROL descriptor index (default 0)", 0, [&](auto v) {
-        config.descriptor_index = static_cast<uint16_t>(v);
+        config.descriptor_index = config.options.narrow<uint16_t>("descriptor-index", v);
     });
-    specs.add<int64_t>("timeout-ms", "Overall deadline (default 5000)", 5000, [&](auto v) { config.timeout_ms = v; });
+    specs.add<int64_t>("timeout-ms", "Overall deadline (default 5000)", 5000, [&](auto v) {
+        config.timeout_ms = config.options.within<int64_t>("timeout-ms", v, 0, statusbar::avtp::OPTION_MS_MAX);
+    });
 }
 
 /// The options about the values: what to set, and in which scale they are shown and taken.
@@ -502,6 +507,10 @@ void take_set_values(Config& config, std::string const& set_text)
 /// True when the options a run cannot do without are present; says what is required otherwise.
 auto required_options_present(Config const& config, char const* prog, statusbar::args::ArgumentSpecs const& specs) -> bool
 {
+    if (statusbar::avtp::report_refused_option(config.options)) {
+        print_usage(prog, specs);
+        return false;
+    }
     if (config.interface_name.empty() || (!config.target_entity_id.is_set()) || (config.do_set && config.set_values.empty())) {
         std::print(stderr, "Error: --interface and --target-entity-id are required (--set needs values)\n\n");
         print_usage(prog, specs);

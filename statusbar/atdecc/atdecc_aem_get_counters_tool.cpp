@@ -22,6 +22,7 @@
 #include "statusbar/atdecc/atdecc_counters_poll.hpp"
 #include "statusbar/atdecc/atdecc_format.hpp"
 #include "statusbar/avtp/avtp.hpp"
+#include "statusbar/avtp/avtp_option_check.hpp"
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/config/config.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -60,6 +61,8 @@ struct Config
     uint16_t descriptor_index{0};
     int64_t interval_ms{1000};
     int64_t count{0};  // 0 = run forever
+    /// Names an option whose number is outside what it is used as.
+    statusbar::avtp::OptionCheck options;
 };
 
 class GetCountersHandler : public net::Pollable
@@ -275,13 +278,14 @@ void add_target_args(statusbar::args::ArgumentSpecs& specs, Config& config)
         "interface", "Network interface (e.g., en0, eth0)", "", [&](auto v) { config.interface_name = std::string{v}; });
     specs.add<Eui64>(
         "target-entity-id", "Target Entity ID (EUI-64)", config.target_entity_id, [&](auto v) { config.target_entity_id = v; });
-    specs.add<int64_t>(
-        "descriptor-index", "Descriptor index (default 0)", 0, [&](auto v) { config.descriptor_index = static_cast<uint16_t>(v); });
+    specs.add<int64_t>("descriptor-index", "Descriptor index (default 0)", 0, [&](auto v) {
+        config.descriptor_index = config.options.narrow<uint16_t>("descriptor-index", v);
+    });
     specs.add<int64_t>(
         "descriptor-type",
         "Descriptor type (default 0x0005 STREAM_INPUT; 0x0006 STREAM_OUTPUT, 0x0009 AVB_INTERFACE, 0x0024 CLOCK_DOMAIN, 0 ENTITY)",
         DESCRIPTOR_STREAM_INPUT,
-        [&](auto v) { config.descriptor_type = static_cast<uint16_t>(v); });
+        [&](auto v) { config.descriptor_type = config.options.narrow<uint16_t>("descriptor-type", v); });
 }
 
 auto build_arg_specs(Config& config) -> statusbar::args::ArgumentSpecs
@@ -289,7 +293,7 @@ auto build_arg_specs(Config& config) -> statusbar::args::ArgumentSpecs
     statusbar::args::ArgumentSpecs specs;
     add_target_args(specs, config);
     specs.add<int64_t>("interval-ms", "Poll interval in milliseconds (default 1000)", 1000, [&](auto v) {
-        config.interval_ms = (v < 50) ? 50 : v;
+        config.interval_ms = (v < 50) ? 50 : config.options.within<int64_t>("interval-ms", v, 50, statusbar::avtp::OPTION_MS_MAX);
     });
     specs.add<int64_t>("count", "Stop after N polls (0 = run until Ctrl-C)", 0, [&](auto v) { config.count = v; });
     return specs;
@@ -339,6 +343,20 @@ auto run_reactor(itc::StopToken& stop, std::unique_ptr<GetCountersHandler> handl
 
 }  // namespace
 
+/// True when the options can be run: each number within its range, and the options a run cannot do
+/// without present. Says what is wrong otherwise.
+auto options_usable(Config const& config) -> bool
+{
+    if (statusbar::avtp::report_refused_option(config.options)) {
+        return false;
+    }
+    if (config.interface_name.empty() || (!config.target_entity_id.is_set())) {
+        std::print(stderr, "Error: --interface and --target-entity-id are required\n\n");
+        return false;
+    }
+    return true;
+}
+
 auto main(int argc, char** argv) -> int
 {
     Config config;
@@ -349,8 +367,7 @@ auto main(int argc, char** argv) -> int
         return statusbar::config::handled_builtin_command(cli_result) ? 0 : 1;
     }
 
-    if (config.interface_name.empty() || (!config.target_entity_id.is_set())) {
-        std::print(stderr, "Error: --interface and --target-entity-id are required\n\n");
+    if (!options_usable(config)) {
         print_usage(argv[0], specs);
         return EXIT_FAILURE;
     }

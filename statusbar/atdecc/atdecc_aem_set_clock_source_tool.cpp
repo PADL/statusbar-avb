@@ -23,6 +23,7 @@
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc/atdecc_format.hpp"
 #include "statusbar/avtp/avtp.hpp"
+#include "statusbar/avtp/avtp_option_check.hpp"
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/config/config.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -65,6 +66,8 @@ struct Config
     bool do_set{true};  // SET (true) vs GET (false)
     uint16_t clock_domain_index{0};
     uint16_t clock_source_index{0};
+    /// Names an option whose number is no descriptor index.
+    statusbar::avtp::OptionCheck options;
 };
 
 class SetClockSourceHandler : public net::Pollable
@@ -236,10 +239,10 @@ class SetClockSourceHandler : public net::Pollable
 void add_clock_index_specs(statusbar::args::ArgumentSpecs& specs, Config& config)
 {
     specs.add<int64_t>("clock-domain-index", "CLOCK_DOMAIN descriptor index (default 0)", 0, [&](auto v) {
-        config.clock_domain_index = static_cast<uint16_t>(v);
+        config.clock_domain_index = config.options.narrow<uint16_t>("clock-domain-index", v);
     });
     specs.add<int64_t>("clock-source-index", "Clock source index to select (SET only)", 0, [&](auto v) {
-        config.clock_source_index = static_cast<uint16_t>(v);
+        config.clock_source_index = config.options.narrow<uint16_t>("clock-source-index", v);
     });
 }
 
@@ -291,6 +294,20 @@ auto run_command(Config const& config) -> int
 
 }  // namespace
 
+/// True when the options can be run: each number within its range, and the options a run cannot do
+/// without present. Says what is wrong otherwise.
+auto options_usable(Config const& config) -> bool
+{
+    if (statusbar::avtp::report_refused_option(config.options)) {
+        return false;
+    }
+    if (config.interface_name.empty() || (!config.target_entity_id.is_set())) {
+        std::print(stderr, "Error: --interface and --target-entity-id are required\n\n");
+        return false;
+    }
+    return true;
+}
+
 auto main(int argc, char** argv) -> int
 {
     Config config;
@@ -301,8 +318,7 @@ auto main(int argc, char** argv) -> int
         return statusbar::config::handled_builtin_command(cli_result) ? 0 : 1;
     }
 
-    if (config.interface_name.empty() || (!config.target_entity_id.is_set())) {
-        std::print(stderr, "Error: --interface and --target-entity-id are required\n\n");
+    if (!options_usable(config)) {
         print_usage(argv[0], specs);
         return EXIT_FAILURE;
     }

@@ -6,6 +6,7 @@
 /// Shared utilities for the ATDECC CLI tool collection
 
 #include "statusbar/avtp/avtp.hpp"
+#include "statusbar/avtp/avtp_option_check.hpp"
 #include "statusbar/config/config.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/net/net_rawnet.hpp"
@@ -54,6 +55,8 @@ struct CommonConfig
     int64_t instance{0};
     Eui64 controller_entity_id{};
     bool entity_id_override{false};
+    /// Names an option whose number is outside what it is used as.
+    avtp::OptionCheck options;
 };
 
 /// Parse an EUI-64 string (xx:xx:xx:xx:xx:xx:xx:xx) into an Eui64
@@ -139,6 +142,17 @@ inline void add_common_arg_specs(args::ArgumentSpecs& specs, CommonConfig& confi
     auto id = make_controller_entity_id(rawnet.my_mac(), tool_id, static_cast<uint8_t>(config.instance));
     rawnet.close();
     return statusbar::success(id);
+}
+
+/// Says on stderr which option of @p config a tool cannot use: the first its check was given and
+/// refused, or else an --instance that is not an octet. A tool calls this once its command line is
+/// parsed.
+/// @return true when an option was refused: the tool does not start.
+[[nodiscard]] inline auto report_refused_common_option(CommonConfig& config) -> bool
+{
+    // Only the note is wanted: the instance is cut to its octet where the entity ID is made.
+    (void)config.options.narrow<uint8_t>("instance", config.instance);
+    return avtp::report_refused_option(config.options);
 }
 
 }  // namespace statusbar::atdecc_tools
