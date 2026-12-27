@@ -329,6 +329,18 @@ TEST(nanoavb_entity_model_clock_dom, add_and_get)
     EXPECT_EQ((*get_result)->object_name.as_string_view(), "Clock Domain 0");
 }
 
+// A CLOCK_DOMAIN given with a count larger than it holds is handed back whole and no longer.
+TEST(nanoavb_entity_model_clock_dom, a_count_past_what_the_descriptor_holds_is_not_read_past)
+{
+    EntityModel model;
+    DescriptorClockDomain cd{};
+    cd.clock_sources_count = static_cast<uint16_t>(DescriptorClockDomain::MAX_CLOCK_SOURCES + 1);
+    EXPECT_TRUE(model.add_clock_domain(cd).has_value());
+    auto const raw = model.get_descriptor_raw(DESCRIPTOR_CLOCK_DOMAIN, 0);
+    EXPECT_TRUE(raw.has_value());
+    EXPECT_EQ(raw->size(), sizeof(DescriptorClockDomain));
+}
+
 //
 // Locale Descriptor Tests
 //

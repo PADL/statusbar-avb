@@ -167,6 +167,63 @@ TEST(aem_descriptor_stream, the_redundant_offset_is_placed_at_the_end_of_the_for
     EXPECT_EQ(big.redundant_offset.get(), 138U + (DescriptorStream::MAX_STREAM_FORMATS * 8U));
 }
 
+// A CLOCK_DOMAIN, VIDEO_MAP or SENSOR_MAP whose count is larger than its inline array holds (a
+// corrupt blob) has a wire_size() within the struct, and clamp_trailer_count() cuts the count to
+// what is served.
+TEST(aem_descriptor_clock_domain, oversized_count_is_clamped_not_overrun)
+{
+    using namespace aem;
+    DescriptorClockDomain d{};
+    d.clock_sources_count = static_cast<uint16_t>(DescriptorClockDomain::MAX_CLOCK_SOURCES + 1);
+    EXPECT_EQ(d.wire_size(), sizeof(DescriptorClockDomain));
+    d.clock_sources_count = static_cast<uint16_t>(0xFFFF);
+    EXPECT_EQ(d.wire_size(), sizeof(DescriptorClockDomain));
+    d.clamp_trailer_count();
+    EXPECT_EQ(d.clock_sources_count.get(), DescriptorClockDomain::MAX_CLOCK_SOURCES);
+
+    DescriptorClockDomain ok{};
+    ok.clock_sources_count = static_cast<uint16_t>(3);
+    ok.clamp_trailer_count();
+    EXPECT_EQ(ok.clock_sources_count.get(), 3U);
+    EXPECT_EQ(ok.wire_size(), DescriptorClockDomain::LENGTH + (3 * sizeof(doublet_t)));
+}
+
+TEST(aem_descriptor_video_map, oversized_count_is_clamped_not_overrun)
+{
+    using namespace aem;
+    DescriptorVideoMap d{};
+    d.number_of_mappings = static_cast<uint16_t>(DescriptorVideoMap::MAX_MAPPINGS + 1);
+    EXPECT_EQ(d.wire_size(), sizeof(DescriptorVideoMap));
+    d.number_of_mappings = static_cast<uint16_t>(0xFFFF);
+    EXPECT_EQ(d.wire_size(), sizeof(DescriptorVideoMap));
+    d.clamp_trailer_count();
+    EXPECT_EQ(d.number_of_mappings.get(), DescriptorVideoMap::MAX_MAPPINGS);
+
+    DescriptorVideoMap ok{};
+    ok.number_of_mappings = static_cast<uint16_t>(3);
+    ok.clamp_trailer_count();
+    EXPECT_EQ(ok.number_of_mappings.get(), 3U);
+    EXPECT_EQ(ok.wire_size(), DescriptorVideoMap::LENGTH + (3 * sizeof(VideoMapping)));
+}
+
+TEST(aem_descriptor_sensor_map, oversized_count_is_clamped_not_overrun)
+{
+    using namespace aem;
+    DescriptorSensorMap d{};
+    d.number_of_mappings = static_cast<uint16_t>(DescriptorSensorMap::MAX_MAPPINGS + 1);
+    EXPECT_EQ(d.wire_size(), sizeof(DescriptorSensorMap));
+    d.number_of_mappings = static_cast<uint16_t>(0xFFFF);
+    EXPECT_EQ(d.wire_size(), sizeof(DescriptorSensorMap));
+    d.clamp_trailer_count();
+    EXPECT_EQ(d.number_of_mappings.get(), DescriptorSensorMap::MAX_MAPPINGS);
+
+    DescriptorSensorMap ok{};
+    ok.number_of_mappings = static_cast<uint16_t>(3);
+    ok.clamp_trailer_count();
+    EXPECT_EQ(ok.number_of_mappings.get(), 3U);
+    EXPECT_EQ(ok.wire_size(), DescriptorSensorMap::LENGTH + (3 * sizeof(SensorMapping)));
+}
+
 TEST(aem_descriptor_avb_interface, struct_size_2021)
 {
     using namespace aem;

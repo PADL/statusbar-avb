@@ -1666,10 +1666,21 @@ struct DescriptorVideoMap
     // No defaulted operator<=>: unused tail entries in `mappings` would
     // corrupt comparisons. See DescriptorAudioMap for the same rationale.
 
-    /// On-wire size: fixed header plus 8 bytes per populated mapping.
+    /// On-wire size: fixed header plus 8 bytes per populated mapping. Count
+    /// clamped to capacity so a corrupt/future-larger count can never make
+    /// this exceed sizeof(*this).
     [[nodiscard]] auto wire_size() const noexcept -> size_t
     {
-        return LENGTH + (static_cast<size_t>(number_of_mappings.get()) * sizeof(VideoMapping));
+        size_t const n = std::min(static_cast<size_t>(number_of_mappings.get()), MAX_MAPPINGS);
+        return LENGTH + (n * sizeof(VideoMapping));
+    }
+
+    /// Clamp number_of_mappings to capacity (serve a valid truncated descriptor).
+    constexpr void clamp_trailer_count() noexcept
+    {
+        if (static_cast<size_t>(number_of_mappings.get()) > MAX_MAPPINGS) {
+            number_of_mappings = static_cast<uint16_t>(MAX_MAPPINGS);
+        }
     }
 
     /// View of the populated mappings (length = number_of_mappings).
@@ -1740,10 +1751,21 @@ struct DescriptorSensorMap
     // No defaulted operator<=>: unused tail entries in `mappings` would
     // corrupt comparisons. See DescriptorAudioMap for the same rationale.
 
-    /// On-wire size: fixed header plus 6 bytes per populated mapping.
+    /// On-wire size: fixed header plus 6 bytes per populated mapping. Count
+    /// clamped to capacity so a corrupt/future-larger count can never make
+    /// this exceed sizeof(*this).
     [[nodiscard]] auto wire_size() const noexcept -> size_t
     {
-        return LENGTH + (static_cast<size_t>(number_of_mappings.get()) * sizeof(SensorMapping));
+        size_t const n = std::min(static_cast<size_t>(number_of_mappings.get()), MAX_MAPPINGS);
+        return LENGTH + (n * sizeof(SensorMapping));
+    }
+
+    /// Clamp number_of_mappings to capacity (serve a valid truncated descriptor).
+    constexpr void clamp_trailer_count() noexcept
+    {
+        if (static_cast<size_t>(number_of_mappings.get()) > MAX_MAPPINGS) {
+            number_of_mappings = static_cast<uint16_t>(MAX_MAPPINGS);
+        }
     }
 
     /// View of the populated mappings (length = number_of_mappings).
@@ -2164,9 +2186,20 @@ struct DescriptorClockDomain
     // first `clock_sources_count` entries explicitly.
 
     /// On-wire size: fixed header plus 2 bytes per populated clock_source entry.
+    /// Count clamped to capacity so a corrupt/future-larger count can never
+    /// make this exceed sizeof(*this).
     [[nodiscard]] auto wire_size() const noexcept -> size_t
     {
-        return LENGTH + (static_cast<size_t>(clock_sources_count.get()) * sizeof(doublet_t));
+        size_t const n = std::min(static_cast<size_t>(clock_sources_count.get()), MAX_CLOCK_SOURCES);
+        return LENGTH + (n * sizeof(doublet_t));
+    }
+
+    /// Clamp clock_sources_count to capacity (serve a valid truncated descriptor).
+    constexpr void clamp_trailer_count() noexcept
+    {
+        if (static_cast<size_t>(clock_sources_count.get()) > MAX_CLOCK_SOURCES) {
+            clock_sources_count = static_cast<uint16_t>(MAX_CLOCK_SOURCES);
+        }
     }
 
     /// View of the populated clock_source entries (length = clock_sources_count).
