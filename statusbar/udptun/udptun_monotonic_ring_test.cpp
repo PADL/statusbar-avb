@@ -183,4 +183,18 @@ TEST(udptun_monotonic_ring, records_and_finds_by_an_instant)
     EXPECT_EQ(r.entry_at_or_before(MonotonicRawClock::from_ns(300))->payload, uint32_t{3});
 }
 
+TEST(udptun_monotonic_ring, a_timestamp_before_the_last_is_not_recorded_and_is_counted)
+{
+    SmallRing r;
+    r.record(100, 7U);
+    r.record(99, 8U);
+    r.record(100, 9U);
+
+    EXPECT_EQ(r.size(), size_t{2});
+    EXPECT_EQ(r.refused_backward(), uint64_t{1});
+    auto const found = r.entry_at_or_before(100);
+    EXPECT_TRUE(found.has_value());
+    EXPECT_EQ(found.value_or(SmallRing::Entry{}).payload, 9U);
+}
+
 TEST_MAIN(statusbar_udptun, udptun_monotonic_ring_test)

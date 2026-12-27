@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT
 
 #include "statusbar/realtime/realtime_clock.hpp"
-#include "statusbar/status/statusbar_assert.hpp"
 
 #include <array>
 #include <cstddef>
@@ -63,17 +62,13 @@ class MonotonicRing
 
     void record(int64_t timestamp_ns, Payload const& payload) noexcept
     {
-        // Backward-scan lookup in entry_at_or_before relies on entries
-        // being stored in non-decreasing timestamp order. The hot-path
-        // sources (TX timer, RX timestamping) feed monotonic_raw_ns()
-        // which is non-decreasing by definition; this assert catches a
-        // wiring mistake in debug builds without paying for the check
-        // in release.
-        // clang-format off
-        // Long STATUSBAR_ASSERT — clang-19 leaves it on one line, clang-22+
-        // wants to wrap it. Wrap-off keeps both versions consistent.
-        STATUSBAR_ASSERT(((size_ == 0) || (timestamp_ns >= last_recorded_ts_ns_)) && "MonotonicRing: timestamps must be non-decreasing");
-        // clang-format on
+        // The backward scan in entry_at_or_before() relies on entries
+        // stored in non-decreasing timestamp order. A timestamp before
+        // the last one recorded is not stored: it is counted.
+        if ((size_ != 0) && (timestamp_ns < last_recorded_ts_ns_)) {
+            ++refused_backward_;
+            return;
+        }
         entries_[next_write_] = Entry{.timestamp_ns = timestamp_ns, .payload = payload};
         last_recorded_ts_ns_ = timestamp_ns;
         next_write_ = (next_write_ + 1) % capacity;
@@ -102,11 +97,16 @@ class MonotonicRing
     [[nodiscard]] auto empty() const noexcept -> bool { return size_ == 0; }
     [[nodiscard]] auto size() const noexcept -> size_t { return size_; }
 
+    /// How many records were offered with a timestamp before the last one
+    /// recorded, and not stored.
+    [[nodiscard]] auto refused_backward() const noexcept -> uint64_t { return refused_backward_; }
+
   private:
     std::array<Entry, capacity> entries_{};
     size_t next_write_{0};
     size_t size_{0};
-    int64_t last_recorded_ts_ns_{0};  ///< only consulted from the debug-build assert
+    int64_t last_recorded_ts_ns_{0};
+    uint64_t refused_backward_{0};
 };
 
 }  // namespace statusbar::udptun
