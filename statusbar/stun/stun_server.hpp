@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -39,6 +40,14 @@ struct ServerConfig
     /// default so unit tests stay quiet.
     bool verbose{false};
 };
+
+/// @p ms as an interval a ServerConfig holds: none for one below zero or past the 32 bits a
+/// REGISTER response says it in.
+[[nodiscard]] constexpr auto server_interval_ms(int64_t const ms) noexcept -> std::optional<uint32_t>
+{
+    bool const held = (ms >= 0) && (ms <= int64_t{std::numeric_limits<uint32_t>::max()});
+    return held ? std::optional<uint32_t>{static_cast<uint32_t>(ms)} : std::nullopt;
+}
 
 namespace detail {
 

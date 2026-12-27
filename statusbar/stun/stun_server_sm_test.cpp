@@ -140,4 +140,16 @@ TEST(stun_server_core_mixed, mismatched_family_pair_is_rejected)
     }
 }
 
+// An interval comes from an option as 64 bits and is held, and sent, in 32.
+TEST(stun_server_config, an_interval_is_held_when_32_bits_say_it_and_none_when_not)
+{
+    EXPECT_TRUE(server_interval_ms(0) == uint32_t{0});
+    EXPECT_TRUE(server_interval_ms(60'000) == uint32_t{60'000});
+    EXPECT_TRUE(server_interval_ms(4'294'967'295) == uint32_t{4'294'967'295});
+    EXPECT_FALSE(server_interval_ms(4'294'967'296).has_value());  // cut to 32 bits it is 0
+    EXPECT_FALSE(server_interval_ms(-1).has_value());             // cut to 32 bits it is 49.7 days
+    EXPECT_FALSE(server_interval_ms(INT64_MAX).has_value());
+    EXPECT_FALSE(server_interval_ms(INT64_MIN).has_value());
+}
+
 TEST_MAIN(statusbar_stun, stun_server_sm_test)

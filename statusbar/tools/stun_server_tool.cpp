@@ -66,14 +66,32 @@ void print_usage(char const* prog, statusbar::args::ArgumentSpecs const& specs)
     statusbar::config::default_print_usage(prog, specs, "STUN rendezvous server. --port and --key are required.");
 }
 
+// The option whose interval a server's configuration does not hold (stun::server_interval_ms),
+// or none.
+auto interval_out_of_range(Config const& cli) -> std::optional<std::string_view>
+{
+    if (!stun::server_interval_ms(cli.refresh_interval_ms).has_value()) {
+        return std::string_view{"refresh-interval-ms"};
+    }
+    if (!stun::server_interval_ms(cli.session_expiry_ms).has_value()) {
+        return std::string_view{"session-expiry-ms"};
+    }
+    return std::nullopt;
+}
+
 // Parses the command line into cli. Returns the exit code when the run ends here (a
-// built-in command handled, an argument error, the key missing); nullopt to go on.
+// built-in command handled, an argument error, an interval outside its range, the key
+// missing); nullopt to go on.
 auto parse_arguments(int argc, char** argv, Config& cli) -> std::optional<int>
 {
     auto specs = build_arg_specs(cli);
     auto cli_result = statusbar::config::parse_cli_args(argc, argv, specs, print_usage, "statusbar-stun-server-tool");
     if (!cli_result) {
         return statusbar::config::handled_builtin_command(cli_result) ? 0 : 1;
+    }
+    if (auto const named = interval_out_of_range(cli); named.has_value()) {
+        std::println(stderr, "error: --{} has a value outside the range it can have", *named);
+        return 1;
     }
     if (cli.key_hex.empty()) {
         std::println(stderr, "error: --key is required");
@@ -96,6 +114,7 @@ auto make_server_config(Config const& cli, statusbar::crypto::Aes128SivKey const
     return stun::ServerConfig{
         .bind_port = cli.port,
         .shared_key = key,
+        // parse_arguments() goes on only with intervals that 32 bits hold.
         .refresh_interval_ms = static_cast<uint32_t>(cli.refresh_interval_ms),
         .session_expiry_ms = static_cast<uint32_t>(cli.session_expiry_ms),
         .verbose = cli.verbose,
