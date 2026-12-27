@@ -47,6 +47,21 @@ TEST(aaf_v1_stream_input_ctx, reset)
 // 32-bit sequence gap detection
 // ============================================================================
 
+TEST(aaf_v1_stream_input_seq, a_gap_is_still_counted_after_the_most_packets_the_count_holds)
+{
+    AafV1StreamInputContext ctx{AafFormat::float_32bit, AafSampleRate::rate_48_khz, 2, 32};
+    AafV1Pdu pdu{};
+    StreamId sid{};
+    pdu.init(sid, AafFormat::float_32bit, AafSampleRate::rate_48_khz, 2, 32);
+    ctx.packets_received = std::numeric_limits<uint32_t>::max();
+    ctx.last_sequence_num = 7;
+    pdu.set_sequence_num(8);
+    ctx.process_packet_header(pdu, 1000);
+    pdu.set_sequence_num(10);
+    ctx.process_packet_header(pdu, 2000);
+    EXPECT_EQ(ctx.sequence_gaps, 1U);
+}
+
 TEST(aaf_v1_stream_input_seq, no_gap)
 {
     AafV1StreamInputContext ctx{AafFormat::float_32bit, AafSampleRate::rate_48_khz, 2, 32};

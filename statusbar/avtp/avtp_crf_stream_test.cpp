@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 using namespace statusbar;
@@ -96,6 +97,22 @@ static auto build_crf_timestamps(std::vector<uint64_t> const& timestamps) -> std
         (void)crf_set_timestamp(std::span{data}, i, timestamps[i]);
     }
     return data;
+}
+
+TEST(crf_stream_input_process, a_gap_is_still_counted_after_the_most_packets_the_count_holds)
+{
+    CrfStreamInputContext ctx{CrfType::audio_sample, 48000, CrfPull::multiply_1_0, 1};
+    CrfPdu pdu{};
+    StreamId sid{};
+    pdu.init_audio_sample(sid, 48000, CrfPull::multiply_1_0, 1, 1);
+    auto ts_data = build_crf_timestamps({1'000'000'000ULL});
+    ctx.packets_received = std::numeric_limits<uint32_t>::max();
+    ctx.last_sequence_num = 7;
+    pdu.set_sequence_num(8);
+    ctx.process_packet(pdu, std::span{ts_data}, [](uint64_t, uint16_t) {});
+    pdu.set_sequence_num(10);
+    ctx.process_packet(pdu, std::span{ts_data}, [](uint64_t, uint16_t) {});
+    EXPECT_EQ(ctx.sequence_gaps, 1U);
 }
 
 TEST(crf_stream_input_process, single_packet_6_timestamps)

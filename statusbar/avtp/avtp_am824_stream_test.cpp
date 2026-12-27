@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 using namespace statusbar;
@@ -449,6 +450,21 @@ static auto quadlet_bytes(uint8_t label, uint32_t payload24) -> std::array<uint8
 // ============================================================================
 // process_packet_header
 // ============================================================================
+
+// The count of packets is also how the context knows a first packet, which seeds the running block
+// count from the 8-bit DBC. The most packets the count holds must not make the next one a first.
+TEST(am824_stream_ctx, the_block_count_runs_on_after_the_most_packets_the_count_holds)
+{
+    Am824StreamInputContext ctx{Am824SampleRate::rate_48_khz, 2};
+    ctx.packets_received = std::numeric_limits<uint32_t>::max();
+    ctx.running_dbc = 0x0001'2300U;
+    ctx.last_dbc = 0x00;
+    ctx.last_sequence_num = 7;
+    ctx.process_packet_header(build_am824_pdu(2, 6, 0x06, false, 0, 8), 6, 1'000'000U);
+    ctx.process_packet_header(build_am824_pdu(2, 6, 0x0C, false, 0, 10), 6, 1'125'000U);
+    EXPECT_EQ(ctx.running_dbc, 0x0001'230CU);
+    EXPECT_EQ(ctx.sequence_gaps, 1U);
+}
 
 TEST(am824_stream_ctx, process_packet_header)
 {

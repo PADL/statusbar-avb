@@ -13,6 +13,7 @@
 ///   IEEE Std 1722-2016 Section 10 (Clock Reference Format)
 
 #include "statusbar/avtp/avtp_crf.hpp"
+#include "statusbar/avtp/avtp_stream_common.hpp"
 
 #include <cstdint>
 #include <span>
@@ -66,7 +67,7 @@ struct CrfStreamInputContext
     ///                       Called for each timestamp in the packet.
     template <typename TimestampCallback>
     void process_packet(CrfPdu const& pdu, std::span<uint8_t const> timestamp_data, TimestampCallback const& on_timestamp)
-    {
+    {  // NOLINT(statusbar-block-statements) a long block that waits for a split
         // Update config from packet if this is first packet
         if (packets_received == 0) {
             type = pdu.get_crf_type();
@@ -97,7 +98,7 @@ struct CrfStreamInputContext
         last_timestamp_count = actual_count;
         total_timestamps_received += actual_count;
         has_valid_data = (actual_count > 0);
-        ++packets_received;
+        packets_received = packets_counted(packets_received);
     }
 
     /// Get the nominal clock period in nanoseconds (1/frequency * 10^9)

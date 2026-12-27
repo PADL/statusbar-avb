@@ -39,7 +39,7 @@ void AafV1StreamInputContext::process_packet_header(AafV1Pdu const& pdu, Nanosec
     if (pdu.tv()) {
         take_timestamp(pdu);
     }
-    ++packets_received;
+    packets_received = packets_counted(packets_received);
 }
 
 void AafV1StreamInputContext::update_sequence_num(uint32_t const seq_num) noexcept

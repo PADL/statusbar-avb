@@ -136,6 +136,29 @@ static auto build_float32_payload(uint16_t channels, uint16_t samples, float val
 // Timestamp handling
 // ============================================================================
 
+// A listener context reads a count of zero as "no packet yet", so the count must not come back to
+// zero: at 8000 packets a second a count that wraps would in a little over six days.
+TEST(avtp_stream_common, the_count_of_packets_holds_at_its_highest_value)
+{
+    constexpr uint32_t MOST = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(packets_counted(0), 1U);
+    EXPECT_EQ(packets_counted(41), 42U);
+    EXPECT_EQ(packets_counted(MOST - 1), MOST);
+    EXPECT_EQ(packets_counted(MOST), MOST);
+}
+
+TEST(aaf_stream_input_seq, a_gap_is_still_counted_after_the_most_packets_the_count_holds)
+{
+    AafStreamInputContext ctx{AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24};
+    ctx.packets_received = std::numeric_limits<uint32_t>::max();
+    ctx.last_sequence_num = 7;
+    auto const next = build_aaf_pdu(AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24, 6, false, 0, 8);
+    ctx.process_packet_header(next, 1'000'000U);
+    auto const late = build_aaf_pdu(AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24, 6, false, 0, 10);
+    ctx.process_packet_header(late, 1'125'000U);
+    EXPECT_EQ(ctx.sequence_gaps, 1U);
+}
+
 TEST(aaf_stream_input_pts, first_packet_with_timestamp)
 {
     AafStreamInputContext ctx{AafFormat::int_24bit, AafSampleRate::rate_48_khz, 2, 24};

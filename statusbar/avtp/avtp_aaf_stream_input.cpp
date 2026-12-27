@@ -55,7 +55,7 @@ void AafStreamInputContext::process_packet_header(AafPdu const& pdu, Nanoseconds
         ++timestamp_updates;
     }
 
-    ++packets_received;
+    packets_received = packets_counted(packets_received);
 }
 
 auto AafStreamInputContext::compute_pts_ns() const noexcept -> uint64_t

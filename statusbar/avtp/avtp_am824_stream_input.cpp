@@ -99,7 +99,7 @@ void Am824StreamInputContext::process_packet_header(Am824Pdu const& pdu, size_t 
     update_sequence_num(pdu.sequence_num());
     update_dbc(dbc);
     update_timestamp(pdu.tv(), pdu.avtp_timestamp(), dbc, now);
-    ++packets_received;
+    packets_received = packets_counted(packets_received);
 }
 
 }  // namespace statusbar::avtp

@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <ratio>
 
@@ -69,6 +70,14 @@ using Nanoseconds = std::chrono::duration<int64_t, std::nano>;
 /// @param now            Approximate time on the stream's timeline when the packet was received
 /// @return The full presentation time
 [[nodiscard]] auto reconstruct_avtp_timestamp(uint32_t avtp_timestamp, Nanoseconds now) noexcept -> Nanoseconds;
+
+/// @p count with one more packet counted. The count holds at its highest value and does not wrap:
+/// a listener context reads a count of zero as "no packet yet", and a count that came back to
+/// zero would make the next packet a first packet again.
+[[nodiscard]] constexpr auto packets_counted(uint32_t const count) noexcept -> uint32_t
+{
+    return (count == std::numeric_limits<uint32_t>::max()) ? count : (count + 1U);
+}
 
 /// The nanoseconds @p samples sample periods take. A listener counts the samples since the last
 /// timestamp a talker sent, and a talker that sends no further timestamp lets that count grow
