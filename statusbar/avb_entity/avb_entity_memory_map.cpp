@@ -5,6 +5,7 @@
 
 #include "statusbar/nanoavb/nanoavb_capacity.hpp"
 #include "statusbar/srp/srp_capacity.hpp"
+#include "statusbar/text/text_number.hpp"
 
 #include <algorithm>
 #include <format>
@@ -177,7 +178,8 @@ auto standard_library() -> std::string_view
 #endif
 }
 
-/// The budget lines of @p budget: each part's path and the bytes it may hold.
+/// The budget lines of @p budget: each part's path and the bytes it may hold. A line whose bytes are
+/// not a whole number is no budget line, so its part is one the budget does not name.
 auto budget_lines(std::string_view const budget) -> std::vector<std::pair<std::string, size_t>>
 {
     std::vector<std::pair<std::string, size_t>> lines;
@@ -185,7 +187,10 @@ auto budget_lines(std::string_view const budget) -> std::vector<std::pair<std::s
         std::string_view const line{piece.begin(), piece.end()};
         auto const comma = line.rfind(',');
         if ((!line.empty()) && (line.front() != '#') && (comma != std::string_view::npos)) {
-            lines.emplace_back(std::string{line.substr(0, comma)}, std::stoull(std::string{line.substr(comma + 1)}));
+            auto const bytes = statusbar::text::whole_number<size_t>(line.substr(comma + 1));
+            if (bytes) {
+                lines.emplace_back(std::string{line.substr(0, comma)}, *bytes);
+            }
         }
     }
     return lines;

@@ -89,4 +89,18 @@ TEST(memory_map, a_budget_names_the_part_that_grew)
     EXPECT_FALSE(check_memory_budget(sample(), budget, "another build").same_build);
 }
 
+// A budget is a file in the source tree, and a line of it can be damaged by hand.
+TEST(memory_map, a_budget_line_whose_bytes_are_not_a_number_is_a_part_the_budget_does_not_name)
+{
+    auto const budget = write_memory_budget(sample(), "test", 5);
+    std::string const damaged = budget.substr(0, budget.rfind(',') + 1) + "many\n";
+    auto const check = check_memory_budget(sample(), damaged, "test");
+    EXPECT_TRUE(check.same_build);
+    EXPECT_TRUE(check.over.empty());
+    EXPECT_EQ(check.new_parts.size(), size_t{1});
+
+    std::string const trailing = budget.substr(0, budget.rfind('\n')) + "bytes\n";
+    EXPECT_EQ(check_memory_budget(sample(), trailing, "test").new_parts.size(), size_t{1});
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_memory_map_test)

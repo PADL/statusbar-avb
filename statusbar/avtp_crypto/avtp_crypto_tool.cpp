@@ -32,6 +32,7 @@
 #include "statusbar/crypto/sha/sha512_hw.hpp"
 #include "statusbar/crypto/util/crypto_backend.hpp"
 #include "statusbar/crypto/util/crypto_util_internal.hpp"
+#include "statusbar/text/text_number.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -650,24 +651,20 @@ static void cmd_hkdf_extract(int argc, char** argv)
     std::println("");
 }
 
-/// Whether strtol's reading of an HKDF output length cannot be used: nothing
-/// was parsed, text follows the number, or it is outside 1..255*32.
-static auto is_invalid_hkdf_length(char const* str, char const* end, long val) -> bool
-{
-    return (end == str) || (*end != '\0') || (val <= 0) || (val > (255L * 32));
-}
+/// The most octets HKDF-SHA256 gives: 255 blocks of the hash.
+static constexpr size_t MOST_HKDF_OCTETS = size_t{255} * 32;
 
 /// The HKDF output length that `text` gives. A length that cannot be used
 /// ends the tool with an error that names `command`.
 static auto hkdf_length_arg(char const* text, char const* command) -> size_t
 {
-    char* endptr = nullptr;
-    long const length = std::strtol(text, &endptr, 10);
-    if (is_invalid_hkdf_length(text, endptr, length)) {
-        std::println(stderr, "error: {} length must be 1..{}", command, 255L * 32);
+    // A text that is not a whole number is refused as a length of zero is.
+    size_t const length = statusbar::text::whole_number<size_t>(text).value_or(0);
+    if ((length < 1) || (length > MOST_HKDF_OCTETS)) {
+        std::println(stderr, "error: {} length must be 1..{}", command, MOST_HKDF_OCTETS);
         std::exit(1);
     }
-    return static_cast<size_t>(length);
+    return length;
 }
 
 /// Print the output keying material in hex, or end the tool with an error

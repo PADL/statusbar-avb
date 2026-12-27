@@ -40,6 +40,7 @@
 #include "statusbar/nanoavb/nanoavb_controller.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/text/text_number.hpp"
 
 #include <algorithm>
 #include <array>
@@ -79,8 +80,9 @@ struct Config
     statusbar::avtp::OptionCheck options;
 };
 
-/// Parse a comma-separated list of numbers ("-3.0,1.5,0").
-[[nodiscard]] auto parse_values(std::string_view text) -> std::vector<double>
+/// Parse a comma-separated list of numbers ("-3.0,1.5,0"). Nothing when an item is not a number: a
+/// control is not set to zero for a word.
+[[nodiscard]] auto parse_values(std::string_view text) -> std::optional<std::vector<double>>
 {
     std::vector<double> out;
     size_t at = 0;
@@ -89,9 +91,13 @@ struct Config
         if (comma == std::string_view::npos) {
             comma = text.size();
         }
-        auto item = std::string(text.substr(at, comma - at));
+        auto const item = text.substr(at, comma - at);
         if (!item.empty()) {
-            out.push_back(std::strtod(item.c_str(), nullptr));
+            auto const number = statusbar::text::real_number(item);
+            if (!number) {
+                return std::nullopt;
+            }
+            out.push_back(*number);
         }
         at = comma + 1;
     }
@@ -495,13 +501,21 @@ void print_usage(char const* prog, statusbar::args::ArgumentSpecs const& specs)
     statusbar::config::default_print_usage(prog, specs, "", examples);
 }
 
-/// Take the text of --set into the configuration as the values to set.
-void take_set_values(Config& config, std::string const& set_text)
+/// Take the text of --set into the configuration as the values to set. False, with the reason
+/// printed, when the text is not a list of numbers.
+auto take_set_values(Config& config, std::string const& set_text) -> bool
 {
-    if (!set_text.empty()) {
-        config.do_set = true;
-        config.set_values = parse_values(set_text);
+    if (set_text.empty()) {
+        return true;
     }
+    auto values = parse_values(set_text);
+    if (!values) {
+        std::print(stderr, "--set takes numbers with commas between them; '{}' is not that\n", set_text);
+        return false;
+    }
+    config.do_set = true;
+    config.set_values = std::move(*values);
+    return true;
 }
 
 /// True when the options a run cannot do without are present; says what is required otherwise.
@@ -530,7 +544,9 @@ auto configure(int argc, char** argv, Config& config) -> std::optional<int>
     if (!cli_result) {
         return statusbar::config::handled_builtin_command(cli_result) ? 0 : 1;
     }
-    take_set_values(config, set_text);
+    if (!take_set_values(config, set_text)) {
+        return EXIT_FAILURE;
+    }
     return required_options_present(config, argv[0], specs) ? std::nullopt : std::optional<int>{EXIT_FAILURE};
 }
 

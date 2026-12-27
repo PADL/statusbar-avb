@@ -40,6 +40,7 @@
 #include "statusbar/config/config.hpp"
 #include "statusbar/ieee/ieee_ethernet.hpp"
 #include "statusbar/status/throw_or_abort.hpp"
+#include "statusbar/text/text_number.hpp"
 
 #include <unistd.h>
 
@@ -127,7 +128,11 @@ void add_frame_options(statusbar::args::ArgumentSpecs& specs, Config& c)
         }
     });
     specs.add<std::string>("ethertype", "EtherType (0xNNNN)", "0x22f0", [&](auto v) {
-        c.ethertype = static_cast<uint16_t>(std::strtoul(std::string{v}.c_str(), nullptr, 0));
+        auto const ethertype = statusbar::text::whole_number<uint16_t>(v, statusbar::text::Digits::hex);
+        if (!ethertype) {
+            statusbar::throw_or_abort(std::errc::invalid_argument, "invalid --ethertype");
+        }
+        c.ethertype = *ethertype;
     });
     specs.add_flag("compare", "Run bypass=0 then bypass=1 back-to-back", [&](auto v) { c.compare = v; });
     specs.add_flag("verbose", "Hexdump the frame", [&](auto v) { c.verbose = v; });

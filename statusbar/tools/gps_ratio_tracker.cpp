@@ -17,6 +17,7 @@
 
 #    include "statusbar/gptp/gptp_time_util.hpp"
 #    include "statusbar/ptpclient/ptpclient_freq_ratio.hpp"
+#    include "statusbar/text/text_number.hpp"
 
 #    include <fcntl.h>
 #    include <unistd.h>
@@ -131,15 +132,27 @@ void print_usage(FILE* out, char const* prog)
         prog);
 }
 
+// The number the value of option @p a gives. A value that is not a number ends the tool: an estimator
+// run with a knob read as zero looks like a run.
+auto number_of(std::string const& a, char const* value) -> double
+{
+    auto const number = statusbar::text::real_number(value);
+    if (!number) {
+        fprintf(stderr, "%s: '%s' is not a number\n", a.c_str(), value);
+        std::exit(2);
+    }
+    return *number;
+}
+
 // The second half of the option set: the Kalman estimator's own knobs.
 void parse_kalman_option(std::string const& a, char const* value, KalmanRatioTracker::Config& kc)
 {
     if (a == "--meas-noise-ns") {
-        kc.meas_noise_ns = atof(value);
+        kc.meas_noise_ns = number_of(a, value);
     } else if (a == "--jerk-psd") {
-        kc.jerk_psd = atof(value);
+        kc.jerk_psd = number_of(a, value);
     } else if (a == "--gate") {
-        kc.gate_sigmas = atof(value);
+        kc.gate_sigmas = number_of(a, value);
     }
 }
 
@@ -150,13 +163,13 @@ void parse_option(std::string const& a, char const* value, Options& o)
     } else if (a == "--filter") {
         o.filter = value;
     } else if (a == "--report-s") {
-        o.report_s = atof(value);
+        o.report_s = number_of(a, value);
     } else if (a == "--sample-hz") {
-        o.sample_hz = atof(value);
+        o.sample_hz = number_of(a, value);
     } else if (a == "--fs") {
-        o.fs = atof(value);
+        o.fs = number_of(a, value);
     } else if (a == "--window-s") {
-        o.window_s = atof(value);
+        o.window_s = number_of(a, value);
     } else {
         parse_kalman_option(a, value, o.kc);
     }
