@@ -198,6 +198,24 @@ static auto make_blob_of_two_configurations() -> std::vector<uint8_t>
     return make_blob_listing(entries);
 }
 
+// The count of configurations is a 16-bit number, so the highest configuration a table may name is
+// 0xFFFE. A table that names 0xFFFF has no count, and the blob is refused.
+TEST(descriptor_storage_create, a_table_naming_a_configuration_past_the_count_is_refused)
+{
+    std::array<DescriptorStorageTocEntry, 2> entries{{
+        {.descriptor_type = DESCRIPTOR_CONTROL, .descriptor_index = 0, .configuration_index = 0},
+        {.descriptor_type = DESCRIPTOR_CONTROL, .descriptor_index = 0, .configuration_index = 0xFFFE},
+    }};
+    auto const last = make_blob_listing(entries);
+    auto const storage = DescriptorStorage::create(std::span<uint8_t const>(last));
+    EXPECT_TRUE(storage.has_value());
+    EXPECT_EQ(storage->get_configuration_count(), 0xFFFFU);
+
+    entries[1].configuration_index = 0xFFFF;
+    auto const past = make_blob_listing(entries);
+    EXPECT_FALSE(DescriptorStorage::create(std::span<uint8_t const>(past)).has_value());
+}
+
 // The room a table kept by descriptor index needs: each index once, whichever configurations have it.
 TEST(descriptor_storage_count, an_index_two_configurations_share_counts_once)
 {

@@ -10,10 +10,12 @@
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/test/test.hpp"
+#include "statusbar/test/test_temp_dir.hpp"
 
 #include <unistd.h>
 
 #include <filesystem>
+#include <fstream>
 
 using namespace statusbar;
 using namespace statusbar::atdecc::aem;
@@ -84,6 +86,35 @@ TEST(aem_model_store, store_load_list_round_trip)
 
     EXPECT_FALSE(store.load_blob("no-such-fingerprint").has_value());
     std::filesystem::remove_all(dir);
+}
+
+// A line of a symbols file whose configuration, type or index is no 16-bit number is left out: it
+// is not read as that number cut to 16 bits.
+TEST(aem_model_store, a_symbol_line_with_a_number_past_16_bits_is_left_out)
+{
+    test::TempDir const dir{"aem-store-test"};
+    AemModelStore const store(dir.path().string());
+    {
+        std::ofstream out(dir.path() / "fp.symbols.tsv");
+        out << "# aem-symbols v1\n"
+            << "0\t001a\t7\tcfg0/ctl:gain/0\tok\n"
+            << "65535\tffff\t65535\tlast\torphan\n"
+            << "65536\t001a\t1\tconfiguration-past\tok\n"
+            << "70000\t001a\t2\tconfiguration-wraps\tok\n"
+            << "0\t1001a\t3\ttype-past\tok\n"
+            << "0\t001a\t65536\tindex-past\tok\n"
+            << "0\t001a\t4294967296\tindex-wraps-32\tok\n"
+            << "0\t001a\t18446744073709551616\tindex-wraps-64\tok\n"
+            << "-1\t001a\t5\tnegative\tok\n"
+            << "0\t001a\t8\tcfg0/ctl:gain/1\tok\n";
+    }
+    auto const symbols = store.load_symbols("fp");
+    EXPECT_TRUE(symbols.has_value());
+    EXPECT_EQ(symbols->size(), 3U);
+    EXPECT_TRUE((symbols->size() == 3U) && (symbols->at(0).descriptor_index == 7) && (symbols->at(2).descriptor_index == 8));
+    bool const last = (symbols->size() == 3U) && (symbols->at(1).configuration == 0xFFFF) &&
+        (symbols->at(1).descriptor_type == 0xFFFF) && (symbols->at(1).descriptor_index == 0xFFFF) && symbols->at(1).orphan;
+    EXPECT_TRUE(last);
 }
 
 //

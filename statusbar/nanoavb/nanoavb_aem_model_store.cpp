@@ -52,11 +52,23 @@ struct SymbolLineFields
     char flag[16]{};
 };
 
-/// The symbol one line of a symbols file describes, or nothing when the line does not hold all five fields.
+/// The most a configuration, a descriptor type or a descriptor index of a symbols file is.
+constexpr unsigned SYMBOL_FIELD_MAX = 0xFFFF;
+
+/// Whether the three numbers of @p f are each a 16-bit number.
+bool fields_fit(SymbolLineFields const& f)
+{
+    return (f.config <= SYMBOL_FIELD_MAX) && (f.type <= SYMBOL_FIELD_MAX) && (f.index <= SYMBOL_FIELD_MAX);
+}
+
+/// The symbol one line of a symbols file describes, or nothing when the line does not hold all five fields
+/// with one tab between them, or a number of it is more than 16 bits hold. A number is read from at most the
+/// 5 decimal or 4 hexadecimal digits a 16-bit number has, and a digit after those is not the tab that follows.
 std::optional<AemSymbol> parse_symbol_line(std::string_view line)
 {
     SymbolLineFields f;
-    if (sscanf(std::string(line).c_str(), "%u\t%x\t%u\t%127[^\t]\t%15s", &f.config, &f.type, &f.index, f.symbol, f.flag) != 5) {
+    char const* const format = "%5u%*1[\t]%4x%*1[\t]%5u%*1[\t]%127[^\t]%*1[\t]%15s";
+    if ((sscanf(std::string(line).c_str(), format, &f.config, &f.type, &f.index, f.symbol, f.flag) != 5) || (!fields_fit(f))) {
         return std::nullopt;
     }
     return AemSymbol{

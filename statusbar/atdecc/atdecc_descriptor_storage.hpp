@@ -133,7 +133,12 @@ class DescriptorStorage
             return failure(BufferError::insufficient_data);
         }
 
-        return success(DescriptorStorage{blob, header});
+        // The count of configurations is 16 bits: a table that names the last index has no count.
+        DescriptorStorage const storage{blob, header};
+        if (storage.names_configuration(UNCOUNTED_CONFIGURATION)) {
+            return failure(BufferError::invalid_offset);
+        }
+        return success(storage);
     }
 
     [[nodiscard]] auto get_descriptor(uint16_t configuration, uint16_t type, uint16_t index) const noexcept
@@ -204,6 +209,8 @@ class DescriptorStorage
         return failure(BufferError::invalid_offset);
     }
 
+    /// One more than the highest configuration index the table names; 0 for an empty table.
+    /// create() refused a table that names UNCOUNTED_CONFIGURATION, so the count fits 16 bits.
     [[nodiscard]] auto get_configuration_count() const noexcept -> uint16_t
     {
         uint16_t max_config = 0;
@@ -274,10 +281,25 @@ class DescriptorStorage
     }
 
   private:
+    /// The configuration index a table may not name: one more than it is not a 16-bit count.
+    static constexpr uint16_t UNCOUNTED_CONFIGURATION = 0xFFFF;
+
     explicit DescriptorStorage(std::span<uint8_t const> blob, DescriptorStorageHeader header)
         : blob_{blob}
         , header_{header}
     {}
+
+    /// Whether a table entry is of configuration @p configuration.
+    [[nodiscard]] auto names_configuration(uint16_t const configuration) const noexcept -> bool
+    {
+        auto const count = static_cast<uint32_t>(header_.toc_count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (static_cast<uint16_t>(toc_entry(i).configuration_index) == configuration) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /// Table entry @p i; create() checked that the table lies inside the blob.
     [[nodiscard]] auto toc_entry(uint32_t const i) const noexcept -> DescriptorStorageTocEntry
