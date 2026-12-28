@@ -19,7 +19,6 @@
 #include "statusbar/net/net_rawnet.hpp"
 #include "statusbar/tui/tui.hpp"
 
-#include <chrono>
 #include <cstdint>
 #include <iterator>
 #include <memory>
@@ -37,17 +36,6 @@ using namespace statusbar::net;
 using atdecc_tools::CommonConfig;
 using atdecc_tools::ControllerTuiApp;
 using atdecc_tools::StreamRequest;
-
-// ---------------------------------------------------------------------------
-// Timestamps
-// ---------------------------------------------------------------------------
-
-auto const g_start_time = std::chrono::steady_clock::now();
-
-auto elapsed_ns() -> int64_t
-{
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_start_time).count();
-}
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -133,7 +121,8 @@ int main(int argc, char* argv[])
 
     // Set up reactor
     auto& stop = statusbar::itc::install_stop_signal();
-    MessageReactor reactor{stop, elapsed_ns, 10};
+    // The clock the controller's service stamps its commands with, so that they time out.
+    MessageReactor reactor{stop, statusbar::net::monotonic_ns, 10};
     reactor.add(std::move(pollable));
 
     // The lists show as many streams of an entity as the controller keeps.
@@ -141,7 +130,7 @@ int main(int argc, char* argv[])
     app.set_limits(g_tui_limits);
 
     // Main loop
-    while (!stop.stop_requested()) {
+    while (!stop.stop_requested()) {  // NOLINT(statusbar-block-statements) a long block that waits for a split
         reactor.poll_once(50);
 
         int key = tui.read_key();
@@ -152,7 +141,7 @@ int main(int argc, char* argv[])
         }
 
         // Dispatch actions emitted by the TUI to the business layer
-        auto const now_ns = elapsed_ns();
+        auto const now_ns = statusbar::net::monotonic_ns();
         for (auto const& action : app.take_pending_actions()) {
             pollable_ptr->dispatch(action, now_ns);
         }

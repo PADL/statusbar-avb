@@ -47,7 +47,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <format>
 #include <iterator>
@@ -80,11 +79,9 @@ using atdecc_tools::Op;
 using atdecc_tools::OpKind;
 using atdecc_tools::StatusChangedEvent;
 
-auto const g_start_time = std::chrono::steady_clock::now();
-auto elapsed_ns() -> int64_t
-{
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_start_time).count();
-}
+/// When the program started, on the reactor's clock. That clock is the one the controller's service
+/// stamps its commands with, so that they time out.
+int64_t const g_start_ns = statusbar::net::monotonic_ns();
 
 struct Config
 {
@@ -295,8 +292,8 @@ void print_usage(char const* prog, args::ArgumentSpecs const& specs)
 template <typename DoneFn, typename EventFn>
 auto pump(MessageReactor& reactor, ControllerSimple& ctrl, int64_t budget_ms, DoneFn done, EventFn on_event) -> bool
 {
-    int64_t const deadline = elapsed_ns() + (budget_ms * 1'000'000);
-    while (elapsed_ns() < deadline) {
+    int64_t const deadline = statusbar::net::monotonic_ns() + (budget_ms * 1'000'000);
+    while (statusbar::net::monotonic_ns() < deadline) {
         reactor.poll_once(20);
         for (auto const& ev : ctrl.drain_events()) {
             if (auto const* const reached = std::get_if<atdecc_tools::LimitReachedEvent>(&ev)) {
@@ -343,7 +340,7 @@ auto snapshot_with(MessageReactor& reactor, ControllerSimple& ctrl, std::vector<
     -> std::vector<EntityDisplayInfo>
 {
     auto const missing = [&] { return atdecc_tools::unknown_entities(names, ctrl.get_display_entities()); };
-    int64_t const left_ms = atdecc_tools::named_entity_wait_left_ms(elapsed_ns() / 1'000'000);
+    int64_t const left_ms = atdecc_tools::named_entity_wait_left_ms((statusbar::net::monotonic_ns() - g_start_ns) / 1'000'000);
     if ((left_ms > 0) && (!missing().empty())) {
         std::println(stderr, "discovery: {} not seen yet, waiting up to {} ms more", listed(missing()), left_ms);
         (void)pump(reactor, ctrl, left_ms, [&] { return missing().empty(); }, [](auto const&) {});
@@ -524,7 +521,7 @@ class HandshakeWatch
         // stream is idempotent.
         constexpr int kAttempts = 4;
         for (int attempt = 0; (attempt < kAttempts) && (!answer_); ++attempt) {
-            ctrl.dispatch(action, elapsed_ns());
+            ctrl.dispatch(action, statusbar::net::monotonic_ns());
             (void)pump(reactor, ctrl, 2500, [this] { return answer_.has_value(); }, [this](auto const& ev) { on_event(ev); });
         }
     }
@@ -622,7 +619,7 @@ auto make_identify_action(Op const& op, Eui64 const& entity) -> ControllerAction
 /// the same event).
 auto send_identify(MessageReactor& reactor, ControllerSimple& ctrl, ControllerAction const& action) -> bool
 {
-    ctrl.dispatch(action, elapsed_ns());
+    ctrl.dispatch(action, statusbar::net::monotonic_ns());
     atdecc_tools::CommandCompletedEvent done_ev{};
     if (!await_command(reactor, ctrl, AEM_COMMAND_SET_CONTROL, done_ev)) {
         std::println("  FAILED (no completion within 5s)");
@@ -661,7 +658,7 @@ auto complete_command(
     uint16_t cmd_code,
     std::string (*describe)(atdecc_tools::CommandCompletedEvent const&)) -> bool
 {
-    ctrl.dispatch(action, elapsed_ns());
+    ctrl.dispatch(action, statusbar::net::monotonic_ns());
     atdecc_tools::CommandCompletedEvent done_ev{};
     if (!await_command(reactor, ctrl, cmd_code, done_ev)) {
         std::println("  FAILED (no completion within 5s)");
@@ -817,7 +814,7 @@ auto leg_connected(
     bool connected_here = false;
     constexpr int kAttempts = 3;
     for (int attempt = 0; (attempt < kAttempts) && (!got); ++attempt) {
-        ctrl.query_rx_state(listener_eid, listener_uid, elapsed_ns());
+        ctrl.query_rx_state(listener_eid, listener_uid, statusbar::net::monotonic_ns());
         (void)pump(
             reactor,
             ctrl,
@@ -845,7 +842,7 @@ void connect_leg(
     uint16_t talker_uid,
     Eui64 const& listener_eid,
     uint16_t listener_uid)
-{
+{  // NOLINT(statusbar-block-statements) a long block that waits for a split
     using atdecc_tools::ControllerAction;
     using atdecc_tools::ControllerActionKind;
 
@@ -855,7 +852,7 @@ void connect_leg(
     a.request.talker_unique_id = talker_uid;
     a.request.listener_entity_id = listener_eid;
     a.request.listener_unique_id = listener_uid;
-    ctrl.dispatch(a, elapsed_ns());
+    ctrl.dispatch(a, statusbar::net::monotonic_ns());
     (void)pump(reactor, ctrl, 500, [] { return false; }, [](auto const&) {});
 }
 
@@ -900,7 +897,7 @@ auto discover_entities(MessageReactor& reactor, ControllerSimple& ctrl, Config c
     if (lists_every_entity(config)) {
         std::println(stderr, "discovery: listening {} ms for every entity to answer (--discover-ms sets it)", config.discover_ms);
     }
-    ctrl.dispatch(discover_action(), elapsed_ns());
+    ctrl.dispatch(discover_action(), statusbar::net::monotonic_ns());
     (void)pump(reactor, ctrl, config.discover_ms, [] { return false; }, [](auto const&) {});
     return snapshot_with(reactor, ctrl, named_entities(config));
 }
@@ -999,7 +996,7 @@ auto ask_rx_state(MessageReactor& reactor, ControllerSimple& ctrl, RxSink const&
     std::optional<std::string> text;
     constexpr int kAttempts = 3;
     for (int attempt = 0; (attempt < kAttempts) && (!text); ++attempt) {
-        ctrl.query_rx_state(s.id, s.uid, elapsed_ns());
+        ctrl.query_rx_state(s.id, s.uid, statusbar::net::monotonic_ns());
         (void)pump(
             reactor,
             ctrl,
@@ -1050,7 +1047,7 @@ auto ask_tx_state(MessageReactor& reactor, ControllerSimple& ctrl, Eui64 const& 
     std::optional<std::string> text;
     constexpr int kAttempts = 3;
     for (int attempt = 0; (attempt < kAttempts) && (!text); ++attempt) {
-        ctrl.query_tx_state(tid, uid, elapsed_ns());
+        ctrl.query_tx_state(tid, uid, statusbar::net::monotonic_ns());
         (void)pump(
             reactor,
             ctrl,
@@ -1102,7 +1099,7 @@ auto run_query_command(
 {
     // ----- list -----
     if (config.command == "list") {
-        if (!config.entity.empty()) {
+        if (!config.entity.empty()) {  // NOLINT(statusbar-block-statements) a long block that waits for a split
             auto const eid = resolve_or_report(config.entity, snap);
             if (!eid) {
                 return 1;
@@ -1110,7 +1107,7 @@ auto run_query_command(
             atdecc_tools::ControllerAction read{};
             read.kind = atdecc_tools::ControllerActionKind::ReadEntityDescriptors;
             read.request.talker_entity_id = *eid;
-            ctrl->dispatch(read, elapsed_ns());
+            ctrl->dispatch(read, statusbar::net::monotonic_ns());
             bool got = false;
             (void)pump(
                 reactor,
@@ -1148,7 +1145,7 @@ auto run_query_command(
     }
 
     // ----- validate (AEM model compliance) -----
-    if (config.command == "validate") {
+    if (config.command == "validate") {  // NOLINT(statusbar-block-statements) a long block that waits for a split
         if (config.entity.empty()) {
             std::println(stderr, "Error: --entity=<name> is required for validate");
             return 1;
@@ -1161,7 +1158,7 @@ auto run_query_command(
         atdecc_tools::ControllerAction read{};
         read.kind = atdecc_tools::ControllerActionKind::ReadEntityDescriptors;
         read.request.talker_entity_id = *eid;
-        ctrl->dispatch(read, elapsed_ns());
+        ctrl->dispatch(read, statusbar::net::monotonic_ns());
         bool crawled = false;
         (void)pump(
             reactor,
@@ -1425,7 +1422,7 @@ auto run_supervise(Config const& config, MessageReactor& reactor, ControllerSimp
             supervise_pass(reactor, ctrl, *ops);
             // Re-discover between passes so newly-(re)appeared entities resolve.
             (void)pump(reactor, ctrl, config.watch_ms, [&] { return stop.stop_requested(); }, [](auto const&) {});
-            ctrl.dispatch(discover_action(), elapsed_ns());
+            ctrl.dispatch(discover_action(), statusbar::net::monotonic_ns());
             (void)pump(reactor, ctrl, config.discover_ms, [] { return false; }, [](auto const&) {});
         }
         return 0;
@@ -1511,7 +1508,7 @@ auto send_value_command(
     -> bool
 {
     std::println("{} ...", value_command_label(config));
-    ctrl.dispatch(action, elapsed_ns());
+    ctrl.dispatch(action, statusbar::net::monotonic_ns());
     atdecc_tools::CommandCompletedEvent done{};
     if (!await_command(reactor, ctrl, code, done)) {
         std::println("  FAILED (no completion within 5s)");
@@ -1600,7 +1597,7 @@ auto run_with_controller(Config const& config, std::unique_ptr<ControllerSimple>
 {
     auto* ctrl = pollable.get();
     auto& stop = statusbar::itc::install_stop_signal();
-    MessageReactor reactor{stop, elapsed_ns, 10};
+    MessageReactor reactor{stop, statusbar::net::monotonic_ns, 10};
     reactor.add(std::move(pollable));
     return run_command(config, reactor, ctrl, stop);
 }
