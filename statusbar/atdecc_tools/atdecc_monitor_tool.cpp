@@ -15,6 +15,7 @@
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc/atdecc_format.hpp"
 #include "statusbar/atdecc_tools/atdecc_enumerator.hpp"
+#include "statusbar/atdecc_tools/atdecc_limit_options.hpp"
 #include "statusbar/atdecc_tools/atdecc_tools_common.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/avtp/avtp_capture_walk.hpp"
@@ -117,6 +118,10 @@ auto pcap_now_ns() -> int64_t
 }
 using NowFn = int64_t (*)();
 NowFn g_now_fn = elapsed_ns;
+
+// What the command line allows to be kept (--max-...).
+size_t g_max_connections = 4096;
+atdecc_tools::EnumeratorLimits g_enumerator_limits{};
 
 auto ts() -> std::string
 {
@@ -500,7 +505,11 @@ class MonitorCore
             .connection_count = acmp.connection_count.get(),
         };
         StreamKey const key{acmp.listener_entity_id, acmp.listener_unique_id.get()};
-        active_streams_[key] = conn;
+        if ((active_streams_.size() < g_max_connections) || active_streams_.contains(key)) {
+            active_streams_[key] = conn;
+        } else if (refused_connections_++ == 0) {
+            std::println(stderr, "more than {} connections: the others are shown but not kept", g_max_connections);
+        }
         if (callbacks_.on_stream_connected) {
             callbacks_.on_stream_connected(acmp, conn);
         }
@@ -518,6 +527,7 @@ class MonitorCore
     nanoavb::NanoAvbAemController controller_;
     MonitorCallbacks callbacks_;
     StreamMap active_streams_;
+    uint64_t refused_connections_{0};
     SendMulticastFn send_mcast_;
     SendUnicastFn send_unicast_;
     bool show_descriptors_;
@@ -669,6 +679,21 @@ auto build_arg_specs(MonitorConfig& config) -> args::ArgumentSpecs
     specs.add<double>("enumerate-secs", "Overall timeout for --enumerate (seconds)", config.enumerate_secs, [&](auto v) {
         config.enumerate_secs = config.options.within<double>("enumerate-secs", v, 0.0, avtp::OPTION_SECONDS_MAX);
     });
+    atdecc_tools::add_limit_spec(specs, config.options, "max-connections", "Most stream connections kept", g_max_connections);
+    atdecc_tools::add_limit_spec(
+        specs, config.options, "max-entities", "Most entities --enumerate walks", g_enumerator_limits.entities);
+    atdecc_tools::add_limit_spec(
+        specs,
+        config.options,
+        "max-descriptors-per-type",
+        "Most descriptors of one type --enumerate reads from an entity's configuration",
+        g_enumerator_limits.descriptors_per_type);
+    atdecc_tools::add_limit_spec(
+        specs,
+        config.options,
+        "max-descriptors-per-entity",
+        "Most descriptors --enumerate reads from an entity",
+        g_enumerator_limits.descriptors_per_entity);
     return specs;
 }
 
@@ -813,7 +838,7 @@ class EnumerateSession
     static constexpr int64_t QUIET_NS = 2'500'000'000;  // no-new-entity window for enumerate-all
 
     explicit EnumerateSession(std::optional<Eui64> target)
-        : enumerator_{target, QUIET_NS, make_enumerator_hooks(core_ptr_)}
+        : enumerator_{target, QUIET_NS, make_enumerator_hooks(core_ptr_), g_enumerator_limits}
     {}
 
     auto run(Eui64 const& controller_id, RawnetContext rawnet, double enumerate_secs) -> int

@@ -34,6 +34,7 @@
 #include "statusbar/atdecc/atdecc.hpp"
 #include "statusbar/atdecc_tools/atdecc_controller_simple.hpp"
 #include "statusbar/atdecc_tools/atdecc_ctl_ops.hpp"
+#include "statusbar/atdecc_tools/atdecc_limit_options.hpp"
 #include "statusbar/atdecc_tools/atdecc_tools_common.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/avtp/avtp_option_check.hpp"
@@ -114,6 +115,7 @@ struct Config
     bool once{true};           // supervise: single pass (default); watch-ms>0 overrides
     bool trace{false};         // connect/disconnect: print a per-leg ACMP handshake verdict
     avtp::OptionCheck options;  // names an option whose number is outside what it is used as
+    atdecc_tools::ControllerLimits limits;
 };
 
 /// Options: the command, where it runs and the entities it names.
@@ -257,13 +259,19 @@ void add_supervise_and_trace_specs(args::ArgumentSpecs& specs, Config& config)
         });
 }
 
+void add_command_specs(args::ArgumentSpecs& specs, Config& config)
+{
+    add_op_specs(specs, config);
+    add_descriptor_command_specs(specs, config);
+}
+
 auto build_arg_specs(Config& config) -> args::ArgumentSpecs
 {
     args::ArgumentSpecs specs;
     add_target_specs(specs, config);
-    add_op_specs(specs, config);
-    add_descriptor_command_specs(specs, config);
+    add_command_specs(specs, config);
     add_supervise_and_trace_specs(specs, config);
+    atdecc_tools::add_controller_limit_specs(specs, config.options, config.limits);
     return specs;
 }
 
@@ -291,6 +299,9 @@ auto pump(MessageReactor& reactor, ControllerSimple& ctrl, int64_t budget_ms, Do
     while (elapsed_ns() < deadline) {
         reactor.poll_once(20);
         for (auto const& ev : ctrl.drain_events()) {
+            if (auto const* const reached = std::get_if<atdecc_tools::LimitReachedEvent>(&ev)) {
+                std::println(stderr, "{}", atdecc_tools::to_string(*reached));
+            }
             on_event(ev);
         }
         if (done()) {
@@ -1565,7 +1576,7 @@ auto make_controller_as(Config const& config, Eui64 const& id) -> std::unique_pt
         std::println(stderr, "Error: {}", backend_error);
         return nullptr;
     }
-    return std::make_unique<ControllerSimple>(std::move(service));
+    return std::make_unique<ControllerSimple>(std::move(service), config.limits);
 }
 
 /// The controller on the interface @p config names; null, with the reason

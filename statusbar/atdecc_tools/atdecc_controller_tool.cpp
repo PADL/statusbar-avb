@@ -10,6 +10,7 @@
 #include "statusbar/atdecc_tools/atdecc_controller_service.hpp"
 #include "statusbar/atdecc_tools/atdecc_controller_simple.hpp"
 #include "statusbar/atdecc_tools/atdecc_controller_tui.hpp"
+#include "statusbar/atdecc_tools/atdecc_limit_options.hpp"
 #include "statusbar/atdecc_tools/atdecc_tools_common.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -54,10 +55,15 @@ auto elapsed_ns() -> int64_t
 
 std::string g_backend{atdecc_tools::default_controller_backend()};
 
+atdecc_tools::ControllerLimits g_limits{};
+atdecc_tools::ControllerTuiLimits g_tui_limits{};
+
 auto build_arg_specs(CommonConfig& config) -> args::ArgumentSpecs
 {
     args::ArgumentSpecs specs;
     atdecc_tools::add_common_arg_specs(specs, config);
+    atdecc_tools::add_controller_limit_specs(specs, config.options, g_limits);
+    atdecc_tools::add_limit_spec(specs, config.options, "max-connections", "Most connections listed", g_tui_limits.connections);
     specs.add_choice(
         "backend",
         "Controller backend: raw (own state machines over the 0x22F0 raw socket) or avb (macOS AVB framework; required "
@@ -109,7 +115,7 @@ int main(int argc, char* argv[])
         std::println(stderr, "Error: {}", backend_error);
         return 1;
     }
-    auto pollable = std::make_unique<atdecc_tools::ControllerSimple>(std::move(service));
+    auto pollable = std::make_unique<atdecc_tools::ControllerSimple>(std::move(service), g_limits);
     auto* pollable_ptr = pollable.get();
     // Interactive UI: keep live RX-state fresh by auto-probing GET_RX_STATE on
     // discovery. (One-shot tools leave this off to avoid in-flight starvation.)
@@ -129,6 +135,10 @@ int main(int argc, char* argv[])
     auto& stop = statusbar::itc::install_stop_signal();
     MessageReactor reactor{stop, elapsed_ns, 10};
     reactor.add(std::move(pollable));
+
+    // The lists show as many streams of an entity as the controller keeps.
+    g_tui_limits.streams_per_entity = g_limits.streams_per_entity;
+    app.set_limits(g_tui_limits);
 
     // Main loop
     while (!stop.stop_requested()) {

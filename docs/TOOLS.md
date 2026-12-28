@@ -306,6 +306,25 @@ are found through the base index and count their owner gives
 (`atdecc_aem_children.hpp`). An entity that counts them as well has each
 read once.
 
+An entity says how many descriptors, streams and connections it has in
+16-bit numbers, so each of these tools has limits on what it keeps. What is
+past one is refused, counted and told, and what is kept stays as it is:
+
+| Option | Default | Tools |
+|---|---|---|
+| `--max-descriptors-per-type` | 60000 | `atdecc-ctl`, `atdecc-controller`, `atdecc-monitor` |
+| `--max-descriptors-per-configuration` | 100000 | `atdecc-ctl`, `atdecc-controller` |
+| `--max-descriptors-per-entity` | 100000 | `atdecc-monitor --enumerate` |
+| `--max-streams-per-entity` | 256 | `atdecc-ctl`, `atdecc-controller` |
+| `--max-connections` | 4096 | `atdecc-controller`, `atdecc-monitor` |
+| `--max-entities` | 1024 | `atdecc-monitor --enumerate` |
+
+A program that uses the classes sets the same limits when it makes one:
+`ControllerSimple` takes a `ControllerLimits`, `ControllerTuiApp` a
+`ControllerTuiLimits` and `Enumerator` an `EnumeratorLimits`
+(`atdecc_controller_limits.hpp`). The controller tells of a limit it reached
+with a `LimitReachedEvent`, once for each entity and limit.
+
 ```sh
 statusbar-atdecc-ctl --interface=eth0 --command=list
 statusbar-atdecc-ctl --interface=eth0 --command=connect --talker=node-a:0 --listener=node-d:0 --trace
