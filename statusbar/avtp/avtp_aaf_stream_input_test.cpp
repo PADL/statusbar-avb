@@ -607,4 +607,22 @@ TEST(aaf_frames_to_width, nothing_is_written_when_it_does_not_fit_or_a_count_is_
     EXPECT_TRUE(std::ranges::all_of(out, [](uint8_t octet) { return octet == 0xEE; }));
 }
 
+// AES3 has a sample size on the wire and no decoder here: its packets are not taken, on any of the
+// three calls, so no callback is handed a scratch the decoder left as it was.
+TEST(aaf_stream_input_safety, a_packet_of_a_format_with_no_decoder_is_not_taken)
+{
+    AafStreamInputContext ctx{AafFormat::aes3_32bit, AafSampleRate::rate_48_khz, 2, 24};
+    auto const pdu = build_aaf_pdu(AafFormat::aes3_32bit, AafSampleRate::rate_48_khz, 2, 24, 6, true, 1'000'000U, 0);
+    std::vector<uint8_t> const payload(size_t{2} * 6 * 4, uint8_t{0x55});
+    std::vector<float> scratch(12, 0.5f);
+    size_t calls = 0;
+    auto const count = [&](uint8_t, std::span<float>, auto, auto) { ++calls; };
+
+    aaf_stream_deserialize(ctx, pdu, std::span{payload}, uint64_t{1'000'000}, count);
+    aaf_stream_deserialize(ctx, pdu, std::span{payload}, Nanoseconds{1'000'000}, count);
+    aaf_stream_deserialize_with(ctx, pdu, std::span{payload}, Nanoseconds{1'000'000}, count, std::span{scratch});
+    EXPECT_EQ(calls, size_t{0});
+    EXPECT_EQ(ctx.packets_received, 0U);
+}
+
 TEST_MAIN(statusbar_avtp, avtp_aaf_stream_input_test)

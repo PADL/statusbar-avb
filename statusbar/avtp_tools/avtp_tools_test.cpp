@@ -520,4 +520,29 @@ TEST(avtp_audio_stream_decoder, a_32_channel_packet_with_its_header_right_is_dec
     EXPECT_EQ(frames, size_t{6});
 }
 
+// AES3 samples have a size on the wire and no decoder: a capture that starts with them is refused with
+// the format's name, and the first packet of a format there is a decoder for starts the stream.
+TEST(avtp_audio_stream_decoder, an_aes3_first_packet_is_refused_and_a_later_pcm_one_is_decoded)
+{
+    auto const pcm = aaf_packet_32ch_int32();
+    auto aes3 = pcm;
+    aes3[16] = static_cast<uint8_t>(statusbar::avtp::AafFormat::aes3_32bit);
+    AvtpAudioStreamDecoder dec;
+    std::string said;
+    size_t frames = 0;
+    dec.set_diagnostic([&](std::string_view m) { said.assign(m); });
+    dec.set_sink([&](AvtpAudioSamples const& s) -> bool {
+        frames += s.frames;
+        return true;
+    });
+
+    EXPECT_EQ(dec.feed(std::span<uint8_t const>(aes3)).status, FeedStatus::format_error);
+    EXPECT_FALSE(dec.initialized());
+    EXPECT_EQ(frames, size_t{0});
+    EXPECT_TRUE(said.find("unusable format (format=AES3") != std::string::npos);
+
+    EXPECT_EQ(dec.feed(std::span<uint8_t const>(pcm)).status, FeedStatus::ok);
+    EXPECT_EQ(frames, size_t{6});
+}
+
 TEST_MAIN(statusbar_avtp_tools, avtp_tools_test)

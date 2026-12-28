@@ -75,6 +75,14 @@ enum class AafFormat : uint8_t
     }
 }
 
+/// The octets of one sample of a format this library has a codec for, 0 for any other: AES3 has a
+/// size on the wire (aaf_bytes_per_sample()) and no codec, so none of its samples can be decoded.
+/// @param format The AAF sample format code
+[[nodiscard]] constexpr auto aaf_codec_bytes_per_sample(AafFormat const format) noexcept -> size_t
+{
+    return format == AafFormat::aes3_32bit ? 0 : aaf_bytes_per_sample(format);
+}
+
 /// Get default bit_depth for a given format
 /// @param format The AAF sample format code
 [[nodiscard]] constexpr auto aaf_default_bit_depth(AafFormat const format) noexcept -> uint8_t

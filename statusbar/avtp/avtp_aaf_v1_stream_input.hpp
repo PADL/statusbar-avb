@@ -149,7 +149,7 @@ template <size_t MaxChannels, size_t MaxSamples>
 [[nodiscard]] constexpr auto aaf_v1_samples_in_packet(AafV1StreamInputContext const& ctx, size_t const payload_size) noexcept
     -> size_t
 {
-    size_t const bps = aaf_bytes_per_sample(ctx.format);
+    size_t const bps = aaf_codec_bytes_per_sample(ctx.format);
     if (!is_valid_aaf_deserialize_params<MaxChannels>(ctx.channel_count, bps)) {
         return 0;
     }

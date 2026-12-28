@@ -70,7 +70,8 @@ auto AvtpAudioStreamDecoder::initialize_aaf(avtp::AafPdu const& pdu) -> bool
 {
     read_aaf_format(format_, pdu);
 
-    if ((format_.sample_rate_hz == 0) || (format_.channel_count == 0) || (avtp::aaf_bytes_per_sample(format_.aaf_format) == 0)) {
+    if ((format_.sample_rate_hz == 0) || (format_.channel_count == 0) ||
+        (avtp::aaf_codec_bytes_per_sample(format_.aaf_format) == 0)) {
         if (diagnostic_) {
             diagnostic_(std::format(
                 "first AAF packet has unusable format (format={}, nsr={}, channels={})",

@@ -313,6 +313,20 @@ TEST(avtp_nanoseconds, an_aaf_v1_packet_built_and_read_on_the_signed_time_keeps_
     EXPECT_EQ(listener.packets_received, 1U);
 }
 
+TEST(avtp_nanoseconds, an_aaf_v1_packet_of_a_format_with_no_decoder_is_not_taken)
+{
+    AafV1StreamInputContext listener{AafFormat::aes3_32bit, AafSampleRate::rate_48_khz, 2, 24};
+    AafV1Pdu const pdu{};
+    std::array<uint8_t, 6 * 2 * 4> const payload{};
+    int calls = 0;
+    aaf_v1_stream_deserialize(
+        listener, pdu, std::span{payload}, Nanoseconds{TAI_SCALE}, [&](uint8_t, std::span<float>, Nanoseconds, Nanoseconds) {
+            ++calls;
+        });
+    EXPECT_EQ(calls, 0);
+    EXPECT_EQ(listener.packets_received, 0U);
+}
+
 TEST(avtp_nanoseconds, an_aaf_v1_wire_timestamp_at_the_top_of_its_range_is_extrapolated_without_overflow)
 {
     // The 64-bit field comes off the wire unchecked. A talker that sends the

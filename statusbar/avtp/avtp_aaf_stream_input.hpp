@@ -165,14 +165,14 @@ struct AafStreamInputContext
 }
 
 /// The shape of a packet the deserializer accepts: its samples per channel, 0 when it
-/// is empty, malformed for the context or over the scratch's capacity. The scratch is
+/// is empty, malformed for the context, of a format with no codec or over the scratch's capacity. The scratch is
 /// one block of MaxChannels * MaxSamples floats shared by all channels, so the bound is
 /// on the packet's sample total, not on samples per channel: a mono int16 packet filling
 /// an Ethernet frame (738 samples) fits as well as 64 channels of 11.
 template <size_t MaxChannels, size_t MaxSamples>
 [[nodiscard]] constexpr auto aaf_samples_in_packet(AafStreamInputContext const& ctx, size_t payload_size) noexcept -> size_t
 {
-    size_t const bps = aaf_bytes_per_sample(ctx.format);
+    size_t const bps = aaf_codec_bytes_per_sample(ctx.format);
     if (!is_valid_aaf_deserialize_params<MaxChannels>(ctx.channel_count, bps)) {
         return 0;
     }
@@ -207,7 +207,7 @@ template <size_t MaxChannels, size_t MaxSamples>
 inline void aaf_decode_lanes(
     std::span<uint8_t const> payload, AafFormat format, uint16_t channels, size_t samples, std::span<float> lanes) noexcept
 {
-    (void)decode_aaf_lanes(payload, format, channels, samples, lanes);  // the callers checked the sizes
+    (void)decode_aaf_lanes(payload, format, channels, samples, lanes);  // the callers checked the sizes and the format
 }
 
 /// Deserialize AAF audio stream — decodes any PCM format to float per-channel
@@ -246,11 +246,11 @@ void aaf_stream_deserialize(
 }
 
 /// The samples per channel of a packet of @p payload_size octets whose samples @p scratch_floats floats
-/// hold: 0 when it is empty, malformed for the context or more than that.
+/// hold: 0 when it is empty, malformed for the context, of a format with no codec or more than that.
 [[nodiscard]] constexpr auto aaf_samples_that_fit(
     AafStreamInputContext const& ctx, size_t payload_size, size_t scratch_floats) noexcept -> size_t
 {
-    size_t const bps = aaf_bytes_per_sample(ctx.format);
+    size_t const bps = aaf_codec_bytes_per_sample(ctx.format);
     if ((bps == 0) || (ctx.channel_count == 0)) {
         return 0;
     }
