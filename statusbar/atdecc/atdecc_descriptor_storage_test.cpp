@@ -5,10 +5,15 @@
 
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
 
+#include "statusbar/atdecc/atdecc_descriptor_storage_file.hpp"
 #include "statusbar/test/test.hpp"
+#include "statusbar/test/test_temp_dir.hpp"
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
@@ -542,6 +547,33 @@ TEST(descriptor_storage_safety, descriptor_offset_past_end)
     EXPECT_TRUE(storage.has_value());
     auto desc = storage->get_descriptor(0, 0, 0);
     EXPECT_FALSE(desc.has_value());
+}
+
+TEST(descriptor_storage_file, a_size_is_taken_when_it_is_known_and_a_blobs)
+{
+    constexpr std::streamoff MOST = MAX_DESCRIPTOR_STORAGE_FILE_BYTES;
+    EXPECT_TRUE(descriptor_storage_file_size(0) == size_t{0});
+    EXPECT_TRUE(descriptor_storage_file_size(MOST) == static_cast<size_t>(MOST));
+    EXPECT_FALSE(descriptor_storage_file_size(MOST + 1).has_value());
+    EXPECT_FALSE(descriptor_storage_file_size(-1).has_value());
+    EXPECT_FALSE(descriptor_storage_file_size(std::numeric_limits<std::streamoff>::max()).has_value());
+}
+
+// The large file is sparse: it has a size and no content on the disk.
+TEST(descriptor_storage_file, a_file_is_loaded_whole_and_a_missing_or_too_large_one_is_an_error)
+{
+    test::TempDir const scratch{"descriptor-storage-file-test"};
+    auto const path = scratch.path() / "model.aem";
+    std::ofstream{path, std::ios::binary} << "model";
+    auto const loaded = load_descriptor_storage_file(path);
+    EXPECT_TRUE(loaded.has_value() && (*loaded == std::vector<uint8_t>({'m', 'o', 'd', 'e', 'l'})));
+
+    auto const missing = load_descriptor_storage_file(scratch.path() / "none.aem");
+    EXPECT_TRUE((!missing.has_value()) && (missing.error() == std::errc::no_such_file_or_directory));
+
+    std::filesystem::resize_file(path, static_cast<uintmax_t>(MAX_DESCRIPTOR_STORAGE_FILE_BYTES) + 1);
+    auto const refused = load_descriptor_storage_file(path);
+    EXPECT_TRUE((!refused.has_value()) && (refused.error() == std::errc::file_too_large));
 }
 
 TEST_MAIN(statusbar_atdecc, atdecc_descriptor_storage_test)

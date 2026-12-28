@@ -6,16 +6,13 @@
 
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc/atdecc_descriptor_storage.hpp"
-#include "statusbar/buffer/stream_utils.hpp"
+#include "statusbar/atdecc/atdecc_descriptor_storage_file.hpp"
 
 #include <cstdint>
 #include <cstdlib>
-#include <fstream>
-#include <optional>
 #include <print>
 #include <span>
 #include <string_view>
-#include <vector>
 
 using namespace statusbar::atdecc::aem;
 
@@ -86,19 +83,6 @@ void print_usage(FILE* out, char const* prog)
     std::println(out, "with its size, and every string symbol. --help prints this.");
 }
 
-auto read_file(char const* path) -> std::optional<std::vector<uint8_t>>
-{
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) {
-        std::println(stderr, "Error: cannot open '{}'", path);
-        return std::nullopt;
-    }
-    std::vector<uint8_t> data(static_cast<size_t>(file.tellg()));
-    file.seekg(0);
-    statusbar::stream_read(file, data);
-    return data;
-}
-
 void dump_descriptors(DescriptorStorage const& storage, uint16_t const config_count)
 {
     // Entity descriptor is always config 0
@@ -158,8 +142,9 @@ void dump_storage(DescriptorStorage const& storage, size_t const blob_size)
 
 auto dump_file(char const* path) -> int
 {
-    auto const data = read_file(path);
+    auto const data = load_descriptor_storage_file(path);
     if (!data) {
+        std::println(stderr, "Error: cannot read '{}': {}", path, data.error().message());
         return 1;
     }
     auto result = DescriptorStorage::create(std::span<uint8_t const>(*data));

@@ -6,24 +6,21 @@
 /// @file avb_entity_blob_file.hpp
 /// @brief How much of a model's file a tool loads.
 
+#include "statusbar/atdecc/atdecc_descriptor_storage_file.hpp"
+
 #include <cstddef>
 #include <ios>
 #include <optional>
 
 namespace statusbar::avb_entity {
 
-/// The largest file a model is loaded from, in octets. A model is some tens of kilobytes; what
-/// reports more than this is not one, and no room is asked for it.
-inline constexpr std::streamoff MAX_BLOB_FILE_BYTES = std::streamoff{64} * 1024 * 1024;
+/// The largest file a model is loaded from, in octets.
+inline constexpr std::streamoff MAX_BLOB_FILE_BYTES = atdecc::aem::MAX_DESCRIPTOR_STORAGE_FILE_BYTES;
 
-/// The octets to read of a file whose end is at @p end, the position of a stream opened at its end.
-/// Nothing when the position is not known (below zero) or is past MAX_BLOB_FILE_BYTES.
+/// The octets to read of a file whose end is at @p end: atdecc::aem::descriptor_storage_file_size().
 [[nodiscard]] constexpr auto blob_file_size(std::streamoff const end) noexcept -> std::optional<size_t>
 {
-    if ((end < 0) || (end > MAX_BLOB_FILE_BYTES)) {
-        return std::nullopt;
-    }
-    return static_cast<size_t>(end);
+    return atdecc::aem::descriptor_storage_file_size(end);
 }
 
 }  // namespace statusbar::avb_entity
