@@ -12,17 +12,16 @@
 /// what keeps the ControllerService contract's "all sink callbacks and
 /// completions are delivered single-threaded" promise on such backends.
 ///
-/// Implementation: a self-pipe plus a mutex-guarded task queue. post()
+/// Implementation: a net::NotificationPipe plus a mutex-guarded task queue. post()
 /// is safe from any thread; on_ready() must only run on the reactor
 /// thread (the Pollable contract already guarantees that).
 
 #include "statusbar/net/net_message_reactor.hpp"
+#include "statusbar/net/net_notify.hpp"
 #include "statusbar/sg14/inplace_function.h"
+#include "statusbar/status/status.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
-#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -39,29 +38,8 @@ class ReactorMarshal final : public net::Pollable
     static constexpr size_t TASK_CAPACITY = 768;
     using Task = statusbar::sg14::inplace_function<void(), TASK_CAPACITY>;
 
-    ReactorMarshal()
-    {
-        std::array<int, 2> fds{-1, -1};
-        if (::pipe(fds.data()) != 0) {
-            return;
-        }
-        rd_ = fds[0];
-        wr_ = fds[1];
-        for (int const fd : fds) {
-            (void)::fcntl(fd, F_SETFL, O_NONBLOCK);
-            (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
-        }
-    }
-
-    ~ReactorMarshal() override
-    {
-        if (rd_ >= 0) {
-            ::close(rd_);
-        }
-        if (wr_ >= 0) {
-            ::close(wr_);
-        }
-    }
+    ReactorMarshal() = default;
+    ~ReactorMarshal() override = default;
 
     ReactorMarshal(ReactorMarshal const&) = delete;
     auto operator=(ReactorMarshal const&) -> ReactorMarshal& = delete;
@@ -69,7 +47,10 @@ class ReactorMarshal final : public net::Pollable
     auto operator=(ReactorMarshal&&) -> ReactorMarshal& = delete;
 
     /// True when the wakeup pipe opened successfully.
-    [[nodiscard]] auto valid() const noexcept -> bool { return (rd_ >= 0) && (wr_ >= 0); }
+    [[nodiscard]] auto valid() const noexcept -> bool { return pipe_.valid(); }
+
+    /// Success for a valid marshal, otherwise why its wakeup pipe did not open.
+    [[nodiscard]] auto open_status() const noexcept -> Status { return pipe_.open_status(); }
 
     /// Queue @p task for execution on the reactor thread. Safe from any
     /// thread. A full pipe is harmless (the queue still grows; any byte
@@ -80,8 +61,7 @@ class ReactorMarshal final : public net::Pollable
             std::lock_guard<std::mutex> const lock{mutex_};
             queue_.push_back(std::move(task));
         }
-        uint8_t const wake = 1;
-        (void)::write(wr_, &wake, 1);
+        (void)pipe_.notify(WAKE);  // false is a full pipe, or one that never opened (valid())
     }
 
     /// Number of tasks waiting (diagnostic; racy by nature).
@@ -93,14 +73,12 @@ class ReactorMarshal final : public net::Pollable
 
     // ---- Pollable (reactor thread) ----------------------------------------
 
-    [[nodiscard]] auto fd() const noexcept -> int override { return rd_; }
+    [[nodiscard]] auto fd() const noexcept -> int override { return pipe_.read_fd(); }
 
     void on_ready(int64_t /*now_ns*/) override
     {
         // Drain the wakeup bytes, then run every queued task, in order.
-        std::array<uint8_t, 64> sink{};
-        while (::read(rd_, sink.data(), sink.size()) > 0) {
-        }
+        pipe_.drain([](uint8_t /*wake*/) {});
         std::vector<Task> tasks;
         {
             std::lock_guard<std::mutex> const lock{mutex_};
@@ -116,8 +94,9 @@ class ReactorMarshal final : public net::Pollable
     [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
 
   private:
-    int rd_{-1};
-    int wr_{-1};
+    static constexpr uint8_t WAKE = 1;
+
+    net::NotificationPipe pipe_{net::NotificationPipe::create()};
     mutable std::mutex mutex_;
     std::vector<Task> queue_;
 };

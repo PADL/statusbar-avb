@@ -9,12 +9,17 @@
 
 #include "statusbar/test/test.hpp"
 
+#include <fcntl.h>
 #include <poll.h>
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <system_error>
 #include <thread>
 #include <vector>
+
+#include <sys/resource.h>
 
 using statusbar::atdecc_tools::ReactorMarshal;
 
@@ -27,7 +32,38 @@ auto wait_readable(int const fd, int const timeout_ms) -> bool
     return (::poll(&p, 1, timeout_ms) == 1) && ((p.revents & POLLIN) != 0);
 }
 
+/// A marshal made while the process may open no more descriptors.
+auto marshal_without_descriptors() -> std::unique_ptr<ReactorMarshal>
+{
+    rlimit before{};
+    EXPECT_EQ(::getrlimit(RLIMIT_NOFILE, &before), 0);
+    rlimit none = before;
+    none.rlim_cur = 0;
+    EXPECT_EQ(::setrlimit(RLIMIT_NOFILE, &none), 0);
+    auto marshal = std::make_unique<ReactorMarshal>();
+    EXPECT_EQ(::setrlimit(RLIMIT_NOFILE, &before), 0);
+    return marshal;
+}
+
 }  // namespace
+
+TEST(reactor_marshal, a_marshal_without_its_pipe_says_why)
+{
+    auto const marshal = marshal_without_descriptors();
+    EXPECT_FALSE(marshal->valid());
+    EXPECT_TRUE((!marshal->open_status()) && (marshal->open_status().error() == std::errc::too_many_files_open));
+    // A post is kept and wakes nobody.
+    marshal->post([] {});
+    EXPECT_EQ(marshal->pending(), 1U);
+}
+
+TEST(reactor_marshal, its_descriptor_is_closed_in_a_program_the_process_starts)
+{
+    ReactorMarshal const marshal;
+    EXPECT_TRUE(marshal.open_status().has_value());
+    EXPECT_TRUE((::fcntl(marshal.fd(), F_GETFD) & FD_CLOEXEC) != 0);
+    EXPECT_TRUE((::fcntl(marshal.fd(), F_GETFL) & O_NONBLOCK) != 0);
+}
 
 TEST(reactor_marshal, posts_wake_and_run_in_order)
 {
