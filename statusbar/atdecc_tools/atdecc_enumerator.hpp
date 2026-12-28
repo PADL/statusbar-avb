@@ -22,10 +22,13 @@
 #include "statusbar/atdecc/atdecc_aem_children.hpp"
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc_tools/atdecc_controller_limits.hpp"
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/sg14/inplace_function.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -38,12 +41,8 @@
 
 namespace statusbar::atdecc_tools {
 
-// Defensive caps against a hostile/corrupt CONFIGURATION descriptor: real
-// entities have at most tens of most descriptor types and far fewer than 108
-// types, so these bound enumeration hard (a raw 65535 x 65535 would otherwise
-// be ~4 billion enqueues).
-constexpr uint16_t ENUMERATOR_MAX_DESCRIPTORS_PER_TYPE = 60000;  // a 55k-CONTROL processor proxy is a real model
-constexpr uint16_t ENUMERATOR_MAX_DESCRIPTOR_TYPES = 108;        // total AVDECC descriptor types
+/// The entries a descriptor_counts table has room for.
+constexpr uint16_t ENUMERATOR_MAX_DESCRIPTOR_TYPES = 108;
 
 /// The big-endian doublet at `off` in `b`, or 0 when `b` is too short.
 [[nodiscard]] inline auto be16_at(std::span<uint8_t const> b, size_t off) -> uint16_t
@@ -77,10 +76,13 @@ class Enumerator
     /// @param target  walk only this entity (and finish as soon as its tree is
     ///                walked); nullopt walks every discovered entity and waits
     ///                out `quiet_ns` without a new one before finishing.
-    Enumerator(std::optional<ieee::Eui64> target, int64_t quiet_ns, EnumeratorHooks hooks)
+    /// @param limits  how much is walked: what is past a limit is not read,
+    ///                is counted in refused(), and is told on stderr once.
+    Enumerator(std::optional<ieee::Eui64> target, int64_t quiet_ns, EnumeratorHooks hooks, EnumeratorLimits limits = {})
         : target_filter_{target}
         , quiet_ns_{quiet_ns}
         , hooks_{std::move(hooks)}
+        , limits_{limits}
     {}
 
     /// An entity is available or updated: register it and queue its ENTITY
@@ -93,14 +95,12 @@ class Enumerator
         if (target_filter_ && (!eui_eq(id, *target_filter_))) {
             return;
         }
-        last_discovery_ns_ = now_ns;
-        if (targets_.emplace(id, TargetState{}).second) {
-            std::println(
-                "\n=== entity {}  caps=[{}] ===",
-                ieee::to_string(id).view(),
-                atdecc::entity_capabilities_to_string(e.adpdu.entity_capabilities.get()));
+        if (!registered(e)) {
+            refuse_entity();
+            return;
         }
-        enqueue(id, atdecc::aem::DESCRIPTOR_ENTITY, 0);
+        last_discovery_ns_ = now_ns;
+        enqueue_all(targets_[id], id, atdecc::aem::DESCRIPTOR_ENTITY, 1);
     }
 
     /// A final AEM response. Every READ_DESCRIPTOR on this controller is one
@@ -167,6 +167,12 @@ class Enumerator
 
     [[nodiscard]] auto entity_count() const noexcept -> size_t { return targets_.size(); }
 
+    /// Descriptors not read, and entities not walked, because of a limit.
+    [[nodiscard]] auto refused() const noexcept -> uint64_t { return refused_; }
+
+    /// Reads queued and not issued yet.
+    [[nodiscard]] auto queued() const noexcept -> size_t { return queue_.size(); }
+
     /// Reads issued and not yet answered or timed out.
     [[nodiscard]] auto outstanding() const noexcept -> int { return outstanding_; }
 
@@ -177,6 +183,7 @@ class Enumerator
         bool seen_config{false};
         /// From each descriptor read to the ones it owns.
         atdecc::aem::DescriptorChildWalk owned;
+        size_t reads{0};  ///< descriptors queued so far, over the whole entity
         bool told_cut_short{false};
     };
     using ReadKey = std::tuple<ieee::Eui64, uint16_t, uint16_t>;
@@ -198,10 +205,74 @@ class Enumerator
         }
     }
 
-    void enqueue(ieee::Eui64 const& t, uint16_t type, uint16_t index)
+    void refuse_entity()
     {
-        if (queued_.insert(ReadKey{t, type, index}).second) {
-            queue_.push_back({t, type, index});
+        if (refused_++ == 0) {
+            std::println(stderr, "[enum] more than {} entities: the others are not walked", limits_.entities);
+        }
+    }
+
+    /// @p count descriptors of @p t are not read.
+    void refuse(TargetState& state, ieee::Eui64 const& t, size_t count)
+    {
+        refused_ += count;
+        if (!std::exchange(state.told_cut_short, true)) {
+            std::println(
+                stderr,
+                "[enum] entity {}: more descriptors than are read (limits: {} of a type, {} in all); the walk is cut short",
+                ieee::to_string(t).view(),
+                limits_.descriptors_per_type,
+                limits_.descriptors_per_entity);
+        }
+    }
+
+    /// Whether @p e is one of the entities walked: known, or begun here while there is room.
+    auto registered(atdecc::DiscoveredEntity const& e) -> bool
+    {
+        ieee::Eui64 const id = e.adpdu.entity_id;
+        if (targets_.contains(id)) {
+            return true;
+        }
+        if (targets_.size() >= limits_.entities) {
+            return false;
+        }
+        targets_[id].owned =
+            atdecc::aem::DescriptorChildWalk::for_reads(limits_.descriptors_per_entity, limits_.descriptors_per_type);
+        std::println(
+            "\n=== entity {}  caps=[{}] ===",
+            ieee::to_string(id).view(),
+            atdecc::entity_capabilities_to_string(e.adpdu.entity_capabilities.get()));
+        return true;
+    }
+
+    /// Queue the read of one descriptor, once. False when the entity has had
+    /// all the reads it is allowed.
+    auto enqueue(ieee::Eui64 const& t, uint16_t type, uint16_t index) -> bool
+    {
+        ReadKey const key{t, type, index};
+        if (queued_.contains(key)) {
+            return true;
+        }
+        auto& state = targets_[t];
+        bool const room = state.reads < limits_.descriptors_per_entity;
+        if (room) {
+            ++state.reads;
+            queued_.insert(key);
+            queue_.push_back(key);
+        }
+        return room;
+    }
+
+    /// Queue descriptors 0 to @p count - 1 of @p type, up to the limits.
+    void enqueue_all(TargetState& state, ieee::Eui64 const& t, uint16_t type, uint16_t count)
+    {
+        size_t const wanted = std::min<size_t>(count, limits_.descriptors_per_type);
+        size_t index = 0;
+        while ((index < wanted) && enqueue(t, type, static_cast<uint16_t>(index))) {
+            ++index;
+        }
+        if (index < count) {
+            refuse(state, t, count - index);
         }
     }
 
@@ -236,12 +307,13 @@ class Enumerator
     /// counts listed as well is queued once: enqueue() knows it.
     void expand_owned(TargetState& state, ieee::Eui64 const& target, std::span<uint8_t const> body)
     {
-        state.owned.descriptor(body, [this, &target](uint16_t const type, uint16_t const index) { enqueue(target, type, index); });
-        if (state.owned.exhausted() && (!std::exchange(state.told_cut_short, true))) {
-            std::println(
-                stderr,
-                "[enum] entity {}: its descriptors name more owned descriptors than are followed; the walk is cut short",
-                ieee::to_string(target).view());
+        state.owned.descriptor(body, [this, &state, &target](uint16_t const type, uint16_t const index) {
+            if (!enqueue(target, type, index)) {
+                refuse(state, target, 1);
+            }
+        });
+        if (state.owned.exhausted()) {
+            refuse(state, target, 0);
         }
     }
 
@@ -251,40 +323,38 @@ class Enumerator
         // configurations_count at offset 308 of the ENTITY descriptor.
         uint16_t const n_configs = be16_at(body, 308);
         trace("[enum] ENTITY n_configs={}", n_configs);
-        for (uint16_t c = 0; c < n_configs; ++c) {
-            enqueue(target, atdecc::aem::DESCRIPTOR_CONFIGURATION, c);
-        }
+        enqueue_all(state, target, atdecc::aem::DESCRIPTOR_CONFIGURATION, n_configs);
     }
 
     void expand_configuration(TargetState& state, ieee::Eui64 const& target, std::span<uint8_t const> body)
     {
         state.seen_config = true;
         // descriptor_counts: count at offset 70, table offset at 72. Both
-        // counts are untrusted uint16 -- bound them so a hostile CONFIGURATION
-        // can't drive ~4 billion enqueues (M2 DoS).
+        // counts are the entity's word: the table's is cut to the room a
+        // table has, each entry's to the limits.
         uint16_t const counts = std::min<uint16_t>(be16_at(body, 70), ENUMERATOR_MAX_DESCRIPTOR_TYPES);
         uint16_t const off = std::max<uint16_t>(be16_at(body, 72), 74);
         for (uint16_t i = 0; i < counts; ++i) {
-            enqueue_counted(target, body, static_cast<size_t>(off) + (static_cast<size_t>(i) * 4));
+            enqueue_counted(state, target, body, static_cast<size_t>(off) + (static_cast<size_t>(i) * 4));
         }
     }
 
     /// Queue the reads for the descriptor_counts entry at `base`.
-    void enqueue_counted(ieee::Eui64 const& target, std::span<uint8_t const> body, size_t base)
+    void enqueue_counted(TargetState& state, ieee::Eui64 const& target, std::span<uint8_t const> body, size_t base)
     {
         uint16_t const t = be16_at(body, base);
-        uint16_t const cnt = std::min<uint16_t>(be16_at(body, base + 2), ENUMERATOR_MAX_DESCRIPTORS_PER_TYPE);
+        uint16_t const cnt = be16_at(body, base + 2);
         if ((t == atdecc::aem::DESCRIPTOR_ENTITY) || (t == atdecc::aem::DESCRIPTOR_CONFIGURATION)) {
             return;  // already covered; avoid recursion
         }
-        for (uint16_t k = 0; k < cnt; ++k) {
-            enqueue(target, t, k);
-        }
+        enqueue_all(state, target, t, cnt);
     }
 
     std::optional<ieee::Eui64> target_filter_;
     int64_t quiet_ns_;
     EnumeratorHooks hooks_;
+    EnumeratorLimits limits_;
+    uint64_t refused_{0};
     int64_t last_discovery_ns_{0};
     std::map<ieee::Eui64, TargetState> targets_;
     std::deque<ReadKey> queue_;

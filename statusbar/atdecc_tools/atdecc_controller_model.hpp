@@ -12,6 +12,7 @@
 
 #include "statusbar/atdecc/atdecc_acmp_types.hpp"
 #include "statusbar/atdecc/atdecc_aecp_aem_controller.hpp"
+#include "statusbar/atdecc_tools/atdecc_controller_limits.hpp"
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/sg14/inplace_vector.h"
 
@@ -295,6 +296,7 @@ using ControllerEvent = std::variant<
     CountersReadyEvent,
     AcmpTraceEvent,
     AcmpCommandCompletedEvent,
-    UnsolicitedEvent>;
+    UnsolicitedEvent,
+    LimitReachedEvent>;
 
 }  // namespace statusbar::atdecc_tools

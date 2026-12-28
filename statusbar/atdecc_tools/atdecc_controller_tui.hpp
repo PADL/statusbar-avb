@@ -127,7 +127,10 @@ struct StreamRow
 class ControllerTuiApp
 {
   public:
-    ControllerTuiApp();
+    explicit ControllerTuiApp(ControllerTuiLimits limits = {});
+
+    /// The limits from now on: what is already listed stays.
+    void set_limits(ControllerTuiLimits const& limits) { limits_ = limits; }
 
     /// Replace the entity list with a fresh snapshot. Rebuilds the flat
     /// stream row list (one row per talker source + one per listener sink).
@@ -164,6 +167,8 @@ class ControllerTuiApp
     [[nodiscard]] auto entity_detail() const noexcept -> EntityDetail const* { return entity_detail_ ? &*entity_detail_ : nullptr; }
     [[nodiscard]] auto detail_scroll() const noexcept -> size_t { return detail_scroll_; }
     [[nodiscard]] auto connection_count() const noexcept -> size_t { return connections_.size(); }
+    /// Connections not listed because the list was full.
+    [[nodiscard]] auto refused_connections() const noexcept -> uint64_t { return refused_connections_; }
     /// The line being typed, nullptr outside ControllerMode::TextEntry.
     [[nodiscard]] auto text_entry() const noexcept -> TextEntry const* { return entry_ ? &*entry_ : nullptr; }
 
@@ -201,6 +206,8 @@ class ControllerTuiApp
     /// and @p header is of a later map than the first.
     void open_map_view(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header);
     /// The mappings one GET_AUDIO_MAP answer carries, as lines of the map view; "(no mapping)" after the last map of a port with none.
+    /// Whether the audio map on show has as many mappings as are listed.
+    [[nodiscard]] auto map_view_is_full() const noexcept -> bool;
     void add_map_lines(atdecc::aem::AemAudioMapResponseHeader const& header, std::span<uint8_t const> mappings);
     /// GET_AUDIO_MAP of the map after the one @p header is of, when the port has one. The view
     /// then takes that map and no other.
@@ -234,6 +241,8 @@ class ControllerTuiApp
     /// back to the talker pane.
     void submit_pending_selection();
     void cancel_selection();
+    /// The stream rows an entity that says it has @p streams gets.
+    [[nodiscard]] auto rows_of(uint16_t streams) const -> size_t;
     void rebuild_rows(std::span<EntityDisplayInfo const> entities);
     void disconnect_selected_connection();
 
@@ -297,6 +306,7 @@ class ControllerTuiApp
     void render_connection_cell(tui::TerminalTui& tui, size_t row_abs_idx, int width) const;
     [[nodiscard]] auto is_pending_talker_row(StreamRow const& r) const noexcept -> bool;
 
+    ControllerTuiLimits limits_;
     std::vector<ControllerAction> pending_actions_;
     std::vector<StreamRow> talker_rows_;
     std::vector<StreamRow> listener_rows_;
@@ -309,6 +319,7 @@ class ControllerTuiApp
     size_t connection_cursor_{0};
     std::optional<StreamRequest> pending_;
     std::vector<ActiveConnection> connections_;
+    uint64_t refused_connections_{0};
     std::optional<EntityDetail> entity_detail_;
     std::optional<TextEntry> entry_;
     /// The stream port whose audio map the detail pane shows; unset while it shows descriptors.

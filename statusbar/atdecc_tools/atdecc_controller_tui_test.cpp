@@ -1799,4 +1799,86 @@ TEST(controller_app_rows, stream_names_and_formats_in_rows)
     EXPECT_EQ(l_rows[1].format, "AM824 48k 8ch");
 }
 
+/// The connection of listener input @p sink of Both C to Talker A.
+auto connection_of(uint16_t const sink) -> ConnectionAddedEvent
+{
+    ActiveConnection conn{};
+    conn.talker_entity_id = TALKER_A;
+    conn.listener_entity_id = BOTH_C;
+    conn.listener_unique_id = sink;
+    return ConnectionAddedEvent{conn};
+}
+
+TEST(controller_app_limits, an_entity_that_says_it_has_65535_streams_gets_rows_up_to_the_limit)
+{
+    ControllerTuiApp app{{.streams_per_entity = 3}};
+    std::vector<EntityDisplayInfo> const entities{EntityDisplayInfo{
+        .entity_id = TALKER_A,
+        .talker_stream_sources = 65535,
+        .listener_stream_sinks = 3,
+        .has_talker = true,
+        .has_listener = true}};
+    app.update_entities(entities);
+    // A header, then the streams.
+    EXPECT_EQ(app.talker_rows().size(), size_t{1 + 3});
+    EXPECT_EQ(app.listener_rows().size(), size_t{1 + 3});
+
+    ControllerTuiApp by_default{};
+    by_default.update_entities(entities);
+    EXPECT_EQ(by_default.talker_rows().size(), size_t{1 + 256});
+    by_default.set_limits({.streams_per_entity = 5});
+    by_default.update_entities(entities);
+    EXPECT_EQ(by_default.talker_rows().size(), size_t{1 + 5});
+}
+
+TEST(controller_app_limits, a_full_connection_list_keeps_what_it_has_and_counts_the_rest)
+{
+    ControllerTuiApp app{{.connections = 2}};
+    app.handle_event(connection_of(0));
+    app.handle_event(connection_of(1));
+    app.handle_event(connection_of(2));
+    EXPECT_EQ(app.connection_count(), size_t{2});
+    EXPECT_EQ(app.refused_connections(), uint64_t{1});
+    EXPECT_EQ(app.status_message(), std::string_view{"The connection list is full: 2 connections, 1 not listed"});
+
+    // An input that is listed is listed anew, and one that is removed makes room.
+    app.handle_event(connection_of(1));
+    EXPECT_EQ(app.refused_connections(), uint64_t{1});
+    app.handle_event(ConnectionRemovedEvent{.listener_entity_id = BOTH_C, .listener_unique_id = 0});
+    app.handle_event(connection_of(2));
+    EXPECT_EQ(app.connection_count(), size_t{2});
+    EXPECT_EQ(app.refused_connections(), uint64_t{1});
+}
+
+TEST(controller_app_limits, an_audio_map_is_listed_up_to_the_limit_and_no_later_map_is_asked_for)
+{
+    ControllerTuiApp app{{.mappings = 2}};
+    app.update_entities(make_test_entities());
+    ask_for_a_map(app);
+    app.handle_event(map_answer(0, 65535));
+    EXPECT_TRUE(action_of(app.take_pending_actions(), ControllerActionKind::GetAudioMap).has_value());
+    app.handle_event(map_answer(1, 65535));
+    EXPECT_TRUE(app.take_pending_actions().empty());
+    EXPECT_EQ(detail_lines(app).size(), size_t{1 + 2 + 1});
+    EXPECT_EQ(detail_lines(app).back(), std::string{"  (the list ends at 2 mappings)"});
+}
+
+TEST(controller_app_limits, an_audio_map_of_exactly_the_limit_is_whole)
+{
+    ControllerTuiApp app{{.mappings = 2}};
+    app.update_entities(make_test_entities());
+    ask_for_a_map(app);
+    app.handle_event(map_answer(0, 2));
+    (void)app.take_pending_actions();
+    app.handle_event(map_answer(1, 2));
+    EXPECT_EQ(detail_lines(app).size(), size_t{1 + 2});
+}
+
+TEST(controller_app_limits, a_limit_the_controller_reached_is_the_status)
+{
+    ControllerTuiApp app{};
+    app.handle_event(LimitReachedEvent{.entity_id = TALKER_A, .limit = ControllerLimit::StreamsPerEntity, .maximum = 256});
+    EXPECT_TRUE(app.status_message().ends_with("the limit streams-per-entity is 256"));
+}
+
 TEST_MAIN(statusbar_atdecc_tools, atdecc_controller_tui_test)

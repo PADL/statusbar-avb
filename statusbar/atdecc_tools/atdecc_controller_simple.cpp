@@ -34,22 +34,13 @@ using namespace statusbar::atdecc::aem;
 using namespace statusbar::ieee;
 using namespace statusbar::net;
 
-// Defensive cap on how many descriptors of one type a (possibly hostile or corrupt)
-// entity's CONFIGURATION can make us enumerate. A wire count near 65535 across ~108
-// descriptor types would otherwise drive millions of set inserts + queue pushes
-// (hundreds of MB) -- a DoS from a single discovered entity. Real AVDECC entities
-// have at most tens of any descriptor type, so this is far above anything genuine.
-// Nadia-CP-scale: 55,268 CONTROLs is a real model (the RZ proxy's full
-// design). Descriptor indices are uint16 on the wire; the cap bounds
-// crafted-response vector growth (M2 DoS) and enumeration effort.
-constexpr uint16_t MAX_DESCRIPTORS_PER_TYPE = 60000;
-
-ControllerSimple::ControllerSimple(RawnetContext context, Eui64 controller_id)
-    : ControllerSimple{make_rawnet_controller_service(std::move(context), controller_id)}
+ControllerSimple::ControllerSimple(RawnetContext context, Eui64 controller_id, ControllerLimits limits)
+    : ControllerSimple{make_rawnet_controller_service(std::move(context), controller_id), limits}
 {}
 
-ControllerSimple::ControllerSimple(std::unique_ptr<ControllerService> service)
+ControllerSimple::ControllerSimple(std::unique_ptr<ControllerService> service, ControllerLimits limits)
     : service_{std::move(service)}
+    , limits_{limits}
 {
     wire_service();
     service_->start();
@@ -126,13 +117,25 @@ void ControllerSimple::fill_from_record(EntityDisplayInfo& info, EntityRecord co
     }
 }
 
+namespace {
+
+/// @p count, or @p limit when that is less.
+auto count_within(uint16_t const count, size_t const limit) -> uint16_t
+{
+    return static_cast<uint16_t>(std::min<size_t>(count, limit));
+}
+
+}  // namespace
+
 auto ControllerSimple::display_info_of(ieee::Eui64 const& id, atdecc::AdpDu const& adp) const -> EntityDisplayInfo
 {
-    EntityDisplayInfo info{};
-    info.entity_id = id;
-    info.has_talker = adp.has_talker_capability(talker_capabilities::IMPLEMENTED);
-    info.has_listener = adp.has_listener_capability(listener_capabilities::IMPLEMENTED);
+    EntityDisplayInfo info{
+        .entity_id = id,
+        .has_talker = adp.has_talker_capability(talker_capabilities::IMPLEMENTED),
+        .has_listener = adp.has_listener_capability(listener_capabilities::IMPLEMENTED)};
     fill_from_record(info, find_entity(id), adp);
+    info.talker_stream_sources = count_within(info.talker_stream_sources, limits_.streams_per_entity);
+    info.listener_stream_sinks = count_within(info.listener_stream_sinks, limits_.streams_per_entity);
     return info;
 }
 
@@ -163,24 +166,31 @@ auto ControllerSimple::drain_events() -> std::vector<ControllerEvent>
 
 namespace {
 
+/// Adds the first @p streams descriptors of stream type @p type to @p keys, up to @p max_streams.
+void add_stream_keys(
+    std::set<std::pair<uint16_t, uint16_t>>& keys, uint16_t const type, uint16_t const streams, size_t const max_streams)
+{
+    uint16_t const shown = count_within(streams, max_streams);
+    for (uint16_t i = 0; i < shown; ++i) {
+        keys.emplace(type, i);
+    }
+}
+
 /// The descriptors an EntityDetail is built from: ENTITY, CONFIGURATION,
 /// AVB_INTERFACE, CLOCK_SOURCE and CLOCK_DOMAIN, plus one STREAM_OUTPUT per
-/// advertised talker source and one STREAM_INPUT per listener sink.
-auto detail_descriptor_keys(DiscoveredEntity const* entity) -> std::set<std::pair<uint16_t, uint16_t>>
+/// advertised talker source and one STREAM_INPUT per listener sink, up to
+/// @p max_streams of each.
+auto detail_descriptor_keys(DiscoveredEntity const* entity, size_t const max_streams) -> std::set<std::pair<uint16_t, uint16_t>>
 {
-    uint16_t const n_talkers = (entity != nullptr) ? entity->adpdu.talker_stream_sources.get() : uint16_t{0};
-    uint16_t const n_listeners = (entity != nullptr) ? entity->adpdu.listener_stream_sinks.get() : uint16_t{0};
     std::set<std::pair<uint16_t, uint16_t>> keys{
         {DESCRIPTOR_ENTITY, 0},
         {DESCRIPTOR_CONFIGURATION, 0},
         {DESCRIPTOR_AVB_INTERFACE, 0},
         {DESCRIPTOR_CLOCK_SOURCE, 0},
         {DESCRIPTOR_CLOCK_DOMAIN, 0}};
-    for (uint16_t i = 0; i < n_talkers; ++i) {
-        keys.emplace(DESCRIPTOR_STREAM_OUTPUT, i);
-    }
-    for (uint16_t i = 0; i < n_listeners; ++i) {
-        keys.emplace(DESCRIPTOR_STREAM_INPUT, i);
+    if (entity != nullptr) {
+        add_stream_keys(keys, DESCRIPTOR_STREAM_OUTPUT, entity->adpdu.talker_stream_sources.get(), max_streams);
+        add_stream_keys(keys, DESCRIPTOR_STREAM_INPUT, entity->adpdu.listener_stream_sinks.get(), max_streams);
     }
     return keys;
 }
@@ -191,13 +201,13 @@ void ControllerSimple::fetch_entity_descriptors(Eui64 entity_id, int64_t /*now_n
 {
     EntityDetailBuilder builder{};
     builder.entity_id = entity_id;
-    builder.expected = detail_descriptor_keys(service_->find_entity(entity_id));
+    builder.expected = detail_descriptor_keys(service_->find_entity(entity_id), limits_.streams_per_entity);
 
     // Seed from cache for descriptors the background discovery has already
     // fetched; enqueue the rest through the unified queue, which respects
     // the AEM inflight cap and retries. Sending them all directly here used
     // to overflow the 8-slot inflight tracker and silently drop responses.
-    auto& rec = entities_[entity_id];
+    auto& rec = record_of(entity_id);
     for (auto const& [type, index] : builder.expected) {
         auto const data_it = rec.descriptor_cache.find({type, index});
         if (data_it != rec.descriptor_cache.end()) {
@@ -812,29 +822,91 @@ void ControllerSimple::entity_updated(DiscoveredEntity const& e)
     enqueue_descriptor_read(id, DESCRIPTOR_ENTITY, 0);
 }
 
+void ControllerSimple::entity_added(DiscoveredEntity const& e)
+{
+    auto const& id = e.adpdu.entity_id;
+    forget_replaced_entities();
+    if (std::find(known_entity_ids_.begin(), known_entity_ids_.end(), id) == known_entity_ids_.end()) {
+        known_entity_ids_.push_back(id);
+    }
+    last_available_index_[id] = e.adpdu.available_index.get();
+    // Route the initial ENTITY descriptor read through the unified queue. This
+    // is the seed of the descriptor crawl.
+    enqueue_descriptor_read(id, DESCRIPTOR_ENTITY, 0);
+    queue_rx_state_for_entity(e.adpdu);
+}
+
+void ControllerSimple::entity_gone(Eui64 const& id)
+{
+    std::erase(known_entity_ids_, id);
+    last_available_index_.erase(id);
+    std::erase_if(rx_state_query_queue_, [&id](auto const& query) { return query.first == id; });
+    forget_entity_metadata(id);
+}
+
+void ControllerSimple::forget_replaced_entities()
+{
+    auto replaced = known_entity_ids_;
+    std::erase_if(replaced, [this](Eui64 const& id) { return service_->find_entity(id) != nullptr; });
+    for (auto const& id : replaced) {
+        entity_gone(id);
+    }
+}
+
+auto ControllerSimple::maximum_of(ControllerLimit const limit) const noexcept -> size_t
+{
+    switch (limit) {
+        case ControllerLimit::DescriptorsPerType:
+            return limits_.descriptors_per_type;
+        case ControllerLimit::DescriptorsPerConfiguration:
+            return limits_.descriptors_per_configuration;
+        case ControllerLimit::StreamsPerEntity:
+            return limits_.streams_per_entity;
+    }
+    return 0;
+}
+
+auto ControllerSimple::record_of(Eui64 const& id) -> EntityRecord&
+{
+    auto const [it, begun] = entities_.try_emplace(id);
+    if (begun) {
+        it->second.owned = DescriptorChildWalk::for_reads(limits_.descriptors_per_configuration, limits_.descriptors_per_type);
+    }
+    return it->second;
+}
+
+void ControllerSimple::refuse(Eui64 const& id, ControllerLimit const limit, size_t const count)
+{
+    auto const which = static_cast<size_t>(limit);
+    refused_[which] += count;
+    if (!std::exchange(record_of(id).told_limit[which], true)) {
+        pending_events_.emplace_back(LimitReachedEvent{.entity_id = id, .limit = limit, .maximum = maximum_of(limit)});
+    }
+}
+
+auto ControllerSimple::descriptors_cut_short(Eui64 const& id) const -> bool
+{
+    auto const* const rec = find_entity(id);
+    return (rec != nullptr) &&
+        (rec->told_limit[static_cast<size_t>(ControllerLimit::DescriptorsPerType)] ||
+         rec->told_limit[static_cast<size_t>(ControllerLimit::DescriptorsPerConfiguration)]);
+}
+
+auto ControllerSimple::streams_kept(Eui64 const& id, uint16_t const count) -> uint16_t
+{
+    uint16_t const kept = count_within(count, limits_.streams_per_entity);
+    if (kept < count) {
+        refuse(id, ControllerLimit::StreamsPerEntity, static_cast<size_t>(count) - kept);
+    }
+    return kept;
+}
+
 void ControllerSimple::wire_service()
 {
     service_->set_sink({
-        .on_entity_added =
-            [this](DiscoveredEntity const& e) {
-                auto const& id = e.adpdu.entity_id;
-                if (std::find(known_entity_ids_.begin(), known_entity_ids_.end(), id) == known_entity_ids_.end()) {
-                    known_entity_ids_.push_back(id);
-                }
-                last_available_index_[id] = e.adpdu.available_index.get();
-                // Route the initial ENTITY descriptor read through the
-                // unified queue. This is the seed of the descriptor crawl.
-                enqueue_descriptor_read(id, DESCRIPTOR_ENTITY, 0);
-                queue_rx_state_for_entity(e.adpdu);
-            },
+        .on_entity_added = [this](DiscoveredEntity const& e) { entity_added(e); },
         .on_entity_updated = [this](DiscoveredEntity const& e) { entity_updated(e); },
-        .on_entity_departed =
-            [this](Eui64 id) {
-                known_entity_ids_.erase(
-                    std::remove(known_entity_ids_.begin(), known_entity_ids_.end(), id), known_entity_ids_.end());
-                last_available_index_.erase(id);
-                forget_entity_metadata(id);
-            },
+        .on_entity_departed = [this](Eui64 id) { entity_gone(id); },
         .on_aem_response =
             [this](
                 Eui64 target, uint16_t cmd, uint8_t status, std::span<uint8_t const> sent_payload, std::span<uint8_t const> data) {
@@ -909,6 +981,17 @@ void ControllerSimple::query_tx_state(Eui64 talker_id, uint16_t unique_id, int64
     service_->get_tx_state(talker_id, unique_id);
 }
 
+namespace {
+
+/// The stream inputs @p adp says a listener has; none where it says it is no listener.
+auto sinks_announced(AdpDu const& adp) -> uint16_t
+{
+    bool const has_listener = (adp.listener_capabilities.get() & listener_capabilities::IMPLEMENTED) != 0;
+    return has_listener ? adp.listener_stream_sinks.get() : uint16_t{0};
+}
+
+}  // namespace
+
 void ControllerSimple::queue_rx_state_for_entity(AdpDu const& adp)
 {
     // Auto-probing is opt-in (set_auto_probe_rx_state). When off, discovery and
@@ -919,12 +1002,11 @@ void ControllerSimple::queue_rx_state_for_entity(AdpDu const& adp)
     if (!auto_probe_rx_state_) {
         return;
     }
-    auto const listener_sinks = adp.listener_stream_sinks.get();
-    auto const has_listener = (adp.listener_capabilities.get() & listener_capabilities::IMPLEMENTED) != 0;
-    if ((!has_listener) || (listener_sinks == 0)) {
-        return;
-    }
-    for (uint16_t i = 0; i < listener_sinks; ++i) {
+    // What is still queued of the entity from before is asked for again here,
+    // so that the queue holds each of its sinks once.
+    std::erase_if(rx_state_query_queue_, [&adp](auto const& query) { return query.first == adp.entity_id; });
+    uint16_t const kept = streams_kept(adp.entity_id, sinks_announced(adp));
+    for (uint16_t i = 0; i < kept; ++i) {
         rx_state_query_queue_.push_back({adp.entity_id, i});
     }
 }
@@ -1180,7 +1262,8 @@ void ControllerSimple::handle_read_descriptor_response(
     // response's echoed descriptor_type/index when returning NO_SUCH_DESCRIPTOR,
     // which would otherwise prevent us from clearing the pending query and
     // cause an infinite retry loop.
-    if (sent_payload.size() < AemReadDescriptorCommandPayload::LENGTH) {
+    // An answer that arrives after its entity was forgotten starts no new record.
+    if ((sent_payload.size() < AemReadDescriptorCommandPayload::LENGTH) || (find_entity(target) == nullptr)) {
         return;
     }
     AemReadDescriptorCommandPayload sent_cmd{};
@@ -1229,7 +1312,9 @@ void ControllerSimple::feed_detail_builder(EntityRecord& rec, ReadDescriptorAnsw
 void ControllerSimple::follow_descriptor_answer(Eui64 const& target, ReadDescriptorAnswer const& answer)
 {
     if ((answer.type == DESCRIPTOR_STREAM_INPUT) || (answer.type == DESCRIPTOR_STREAM_OUTPUT)) {
-        handle_stream_descriptor_response(target, answer.status, answer.type, answer.index, answer.payload);
+        if (answer.index < limits_.streams_per_entity) {
+            handle_stream_descriptor_response(target, answer.status, answer.type, answer.index, answer.payload);
+        }
         return;
     }
     if (answer.type == DESCRIPTOR_STRINGS) {
@@ -1277,44 +1362,42 @@ void ControllerSimple::enqueue_owned_descriptor_reads(Eui64 const& target, std::
     // only a read that is new is taken from the configuration's budget.
     auto& rec = entities_[target];
     rec.owned.descriptor(desc_payload, [this, &target, &rec](uint16_t const type, uint16_t const index) {
-        if ((rec.read_budget > 0) && enqueue_descriptor_read(target, type, index)) {
-            --rec.read_budget;
+        if (rec.requested_descriptors.contains({type, index})) {
+            return;
         }
+        if (rec.read_budget == 0) {
+            refuse(target, ControllerLimit::DescriptorsPerConfiguration, 1);
+            return;
+        }
+        enqueue_descriptor_read(target, type, index);
+        --rec.read_budget;
     });
-    if ((rec.owned.exhausted() || (rec.read_budget == 0)) && (!std::exchange(rec.told_owned_cut_short, true))) {
-        std::print(
-            stderr,
-            "[atdecc] entity {}: its descriptors name more owned descriptors than are followed (cap: {} per configuration)\n",
-            ieee::to_string(target).view(),
-            MAX_DESCRIPTORS_PER_CONFIGURATION);
+    if (rec.owned.exhausted()) {
+        refuse(target, ControllerLimit::DescriptorsPerConfiguration, 0);
     }
 }
 
-namespace {
-
-/// How many of a descriptor_counts entry's descriptors the crawl reads: the
-/// advertised count, bounded per type and by what is left of the
-/// configuration's budget, which the read count is taken from. A bound that
-/// bites is noted on stderr; real entities never reach either.
-auto bounded_read_count(uint16_t const entry_type, uint16_t const entry_count, size_t& budget) -> uint16_t
+auto ControllerSimple::reads_kept(Eui64 const& target, uint16_t const entry_type, uint16_t const entry_count) -> uint16_t
 {
-    auto const read_count = static_cast<uint16_t>(std::min<size_t>({entry_count, MAX_DESCRIPTORS_PER_TYPE, budget}));
-    budget -= read_count;
-    if (read_count < entry_count) {
-        std::print(
-            stderr,
-            "[atdecc] entity advertises {} descriptors of type 0x{:04x}; enumerating only {} (caps: {} per type, {} per "
-            "configuration)\n",
-            entry_count,
-            entry_type,
-            read_count,
-            MAX_DESCRIPTORS_PER_TYPE,
-            ControllerSimple::MAX_DESCRIPTORS_PER_CONFIGURATION);
+    bool const is_stream = (entry_type == DESCRIPTOR_STREAM_INPUT) || (entry_type == DESCRIPTOR_STREAM_OUTPUT);
+    uint16_t const wanted = is_stream ? streams_kept(target, entry_count) : entry_count;
+    size_t const of_type = std::min<size_t>(wanted, limits_.descriptors_per_type);
+    if (of_type < wanted) {
+        refuse(target, ControllerLimit::DescriptorsPerType, wanted - of_type);
     }
-    return read_count;
+    return static_cast<uint16_t>(taken_from_budget(target, of_type));
 }
 
-}  // namespace
+auto ControllerSimple::taken_from_budget(Eui64 const& target, size_t const wanted) -> size_t
+{
+    size_t& budget = entities_[target].read_budget;
+    size_t const taken = std::min(wanted, budget);
+    budget -= taken;
+    if (taken < wanted) {
+        refuse(target, ControllerLimit::DescriptorsPerConfiguration, wanted - taken);
+    }
+    return taken;
+}
 
 void ControllerSimple::note_stream_counts(EntityDescriptorCounts& counts, uint16_t const entry_type, uint16_t const entry_count)
 {
@@ -1329,20 +1412,19 @@ auto ControllerSimple::enqueue_configuration_reads(Eui64 const& target, Descript
     -> EntityDescriptorCounts
 {
     EntityDescriptorCounts counts{};
-    // One budget for the whole configuration: the per-type bound alone let
+    // One budget for the whole configuration: the per-type limit alone let
     // one CONFIGURATION enqueue 108 x 60000 reads (and as many set inserts)
     // synchronously inside a single response callback. What the counts leave
     // of it is for the descriptors their owners name
     // (enqueue_owned_descriptor_reads).
-    size_t& budget = entities_[target].read_budget;
-    budget = MAX_DESCRIPTORS_PER_CONFIGURATION;
+    entities_[target].read_budget = limits_.descriptors_per_configuration;
     // Walk the descriptor_counts table in declaration order, enqueueing
     // a READ_DESCRIPTOR for every (type, index) the entity advertises.
     // The unified queue dedupes against EntityRecord::requested_descriptors.
     for (auto const& entry : cfg.used_descriptor_counts()) {
         auto const entry_type = entry.descriptor_type.get();
         note_stream_counts(counts, entry_type, entry.count.get());
-        auto const read_count = bounded_read_count(entry_type, entry.count.get(), budget);
+        auto const read_count = reads_kept(target, entry_type, entry.count.get());
         for (uint16_t idx = 0; idx < read_count; ++idx) {
             enqueue_descriptor_read(target, entry_type, idx);
             if ((entry_type == DESCRIPTOR_STREAM_INPUT) || (entry_type == DESCRIPTOR_STREAM_OUTPUT)) {
@@ -1567,9 +1649,9 @@ void ControllerSimple::handle_get_stream_format_response(
         return;
     }
     auto const [desc_type, idx] = *requested;
-    // We only ever ask about indices below the cap; never resize a vector to
-    // ~64K entries on a crafted request echo (M2 DoS).
-    if (idx < MAX_DESCRIPTORS_PER_TYPE) {
+    // A text is kept for the streams within the limit, and for an entity that
+    // has a record.
+    if ((idx < limits_.streams_per_entity) && (find_entity(target) != nullptr)) {
         stream_format_slot(entities_[target], desc_type, idx) = stream_format_text(status, data);
     }
     clear_pending_format_query(target, desc_type, idx);
@@ -1606,7 +1688,7 @@ void ControllerSimple::enqueue_stream_format_query(Eui64 const& target, uint16_t
 auto ControllerSimple::enqueue_descriptor_read(Eui64 const& target, uint16_t desc_type, uint16_t desc_index) -> bool
 {
     // Dedupe against the per-entity already-requested set.
-    auto& seen = entities_[target].requested_descriptors;
+    auto& seen = record_of(target).requested_descriptors;
     if (!seen.insert(std::make_pair(desc_type, desc_index)).second) {
         return false;  // already requested (in queue, in flight, or already received)
     }

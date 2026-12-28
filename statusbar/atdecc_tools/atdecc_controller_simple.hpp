@@ -20,6 +20,7 @@
 #include "statusbar/atdecc/atdecc_aem_children.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
 #include "statusbar/atdecc_tools/atdecc_aem_validate.hpp"
+#include "statusbar/atdecc_tools/atdecc_controller_limits.hpp"
 #include "statusbar/atdecc_tools/atdecc_controller_model.hpp"
 #include "statusbar/atdecc_tools/atdecc_controller_service.hpp"
 #include "statusbar/ieee/ieee.hpp"
@@ -44,14 +45,6 @@ namespace statusbar::atdecc_tools {
 class ControllerSimple : public net::Pollable
 {
   public:
-    /// The most READ_DESCRIPTORs one CONFIGURATION descriptor can enqueue, over
-    /// all its descriptor types together and the descriptors those own (a
-    /// unit's stream ports, a port's clusters). Above the largest real model (a
-    /// 55k-CONTROL processor proxy) and far below what a corrupt or hostile
-    /// descriptor_counts table (108 types x 60000) could otherwise demand in
-    /// one response callback.
-    static constexpr size_t MAX_DESCRIPTORS_PER_CONFIGURATION = 100'000;
-
     /// The slots of the AEM inflight table kept free for a command a user asks for. Descriptor
     /// reads and stream format queries, which the controller sends on its own, fill the others.
     /// Without them a command sent while entities are still being read finds the table full and
@@ -90,10 +83,10 @@ class ControllerSimple : public net::Pollable
     };
 
     /// Convenience: construct on the raw-socket backend.
-    ControllerSimple(net::RawnetContext context, ieee::Eui64 controller_id);
+    ControllerSimple(net::RawnetContext context, ieee::Eui64 controller_id, ControllerLimits limits = {});
 
     /// Construct on any ControllerService backend (tests, other platforms).
-    explicit ControllerSimple(std::unique_ptr<ControllerService> service);
+    explicit ControllerSimple(std::unique_ptr<ControllerService> service, ControllerLimits limits = {});
 
     // Pollable interface
     [[nodiscard]] auto fd() const noexcept -> int override;
@@ -168,6 +161,22 @@ class ControllerSimple : public net::Pollable
     /// that is never answered stays counted.
     [[nodiscard]] auto queued_descriptor_reads(ieee::Eui64 const& id) const noexcept -> size_t;
 
+    /// What the controller keeps for each entity.
+    [[nodiscard]] auto limits() const noexcept -> ControllerLimits const& { return limits_; }
+
+    /// Descriptors and streams refused so far because @p limit was reached.
+    [[nodiscard]] auto refused(ControllerLimit limit) const noexcept -> uint64_t { return refused_[static_cast<size_t>(limit)]; }
+
+    /// Whether some of entity @p id's descriptors are not read because a limit
+    /// was reached: what its CONFIGURATION counts will not all be cached.
+    [[nodiscard]] auto descriptors_cut_short(ieee::Eui64 const& id) const -> bool;
+
+    /// Entities the controller holds a record for (a diagnostic).
+    [[nodiscard]] auto entity_records() const noexcept -> size_t { return entities_.size(); }
+
+    /// GET_RX_STATE queries waiting to be sent (a diagnostic).
+    [[nodiscard]] auto queued_rx_state_queries() const noexcept -> size_t { return rx_state_query_queue_.size(); }
+
     /// GET_STREAM_FORMAT queries still awaiting an answer (a diagnostic).
     [[nodiscard]] auto pending_stream_format_queries() const noexcept -> size_t { return stream_format_queries_.size(); }
 
@@ -183,6 +192,22 @@ class ControllerSimple : public net::Pollable
     /// refused before reaching the state machine (e.g. entity unknown).
     void emit_command_send_failure(ieee::Eui64 const& target, uint16_t command_type);
 
+    /// An ENTITY_AVAILABLE from an entity not known before.
+    void entity_added(atdecc::DiscoveredEntity const& e);
+    /// Forget the entity: it departed, or the backend holds it no longer.
+    void entity_gone(ieee::Eui64 const& id);
+    /// Forget each entity the backend no longer holds. Its table has a fixed
+    /// size: a new entity takes the slot of the one heard longest ago, and
+    /// that one is not told as departed.
+    void forget_replaced_entities();
+    /// Up to @p wanted reads taken from what the configuration may still queue; the rest are refused.
+    auto taken_from_budget(ieee::Eui64 const& target, size_t wanted) -> size_t;
+    /// @p count of @p id's descriptors or streams were refused at @p limit.
+    void refuse(ieee::Eui64 const& id, ControllerLimit limit, size_t count);
+    /// The value of @p limit.
+    [[nodiscard]] auto maximum_of(ControllerLimit limit) const noexcept -> size_t;
+    /// How many of @p count streams are kept; the others are refused.
+    [[nodiscard]] auto streams_kept(ieee::Eui64 const& id, uint16_t count) -> uint16_t;
     void forget_entity_metadata(ieee::Eui64 const& id);
     void queue_rx_state_for_entity(atdecc::AdpDu const& adp);
     auto make_active_connection(atdecc::AcmpDu const& acmp) -> ActiveConnection;
@@ -256,12 +281,13 @@ class ControllerSimple : public net::Pollable
     void send_next_stream_format_query(int64_t now_ns);
 
     /// Parse a CONFIGURATION descriptor's descriptor_counts table and queue
-    /// READ_DESCRIPTOR for every entry, in declaration order, within
-    /// MAX_DESCRIPTORS_PER_CONFIGURATION. Also queues GET_STREAM_FORMAT for
-    /// stream descriptors.
+    /// READ_DESCRIPTOR for every entry, in declaration order, within the
+    /// limits. Also queues GET_STREAM_FORMAT for stream descriptors.
     void handle_configuration_descriptor_response(ieee::Eui64 const& target, std::span<uint8_t const> desc_payload);
 
     std::unique_ptr<ControllerService> service_;
+    ControllerLimits limits_;
+    std::array<uint64_t, CONTROLLER_LIMIT_COUNT> refused_{};
 
     // Auto GET_RX_STATE probing on discovery. OFF by default so one-shot commands
     // (connect/list) don't saturate the ACMP in-flight window; the TUI opts in.
@@ -381,12 +407,13 @@ class ControllerSimple : public net::Pollable
         // {0,0} (controller-only entity) is distinguished from "not yet read".
         std::optional<EntityDescriptorCounts> descriptor_counts;
         // READ_DESCRIPTORs the configuration may still enqueue: set to
-        // MAX_DESCRIPTORS_PER_CONFIGURATION when it is read, taken from by its
-        // descriptor_counts and then by each descriptor an owner names.
+        // ControllerLimits::descriptors_per_configuration when it is read, taken
+        // from by its descriptor_counts and then by each descriptor an owner names.
         size_t read_budget{0};
+        // The limits an event was raised for already.
+        std::array<bool, CONTROLLER_LIMIT_COUNT> told_limit{};
         // From each descriptor read to the ones it owns.
         statusbar::atdecc::aem::DescriptorChildWalk owned;
-        bool told_owned_cut_short{false};
     };
     std::map<ieee::Eui64, EntityRecord> entities_;
 
@@ -394,6 +421,9 @@ class ControllerSimple : public net::Pollable
     /// returns the stream counts it saw.
     auto enqueue_configuration_reads(ieee::Eui64 const& target, statusbar::atdecc::aem::DescriptorConfiguration const& cfg)
         -> EntityDescriptorCounts;
+    /// How many of the @p entry_count descriptors of @p entry_type the crawl
+    /// reads, taken from the configuration's budget; the others are refused.
+    [[nodiscard]] auto reads_kept(ieee::Eui64 const& target, uint16_t entry_type, uint16_t entry_count) -> uint16_t;
     static void note_stream_counts(EntityDescriptorCounts& counts, uint16_t entry_type, uint16_t entry_count);
     /// The format text slot for one stream descriptor, grown to hold it.
     static auto stream_format_slot(EntityRecord& rec, uint16_t desc_type, uint16_t idx) -> std::string&;
@@ -441,6 +471,8 @@ class ControllerSimple : public net::Pollable
     /// Send the queued GET_STREAM_FORMAT at @p i and move the cursor past it.
     void send_stream_format_query_at(size_t i, int64_t now_ns);
 
+    /// The record for @p id, begun if there is none.
+    [[nodiscard]] auto record_of(ieee::Eui64 const& id) -> EntityRecord&;
     /// The record for @p id, or nullptr if the entity is unknown. Read-side helper
     /// for the many `if (found) use field` call sites.
     [[nodiscard]] auto find_entity(ieee::Eui64 const& id) const -> EntityRecord const*

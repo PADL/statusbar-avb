@@ -72,8 +72,8 @@ struct Walk
     int printed{0};
     Enumerator e;
 
-    Walk()
-        : e{ENTITY_A, 0, hooks()}
+    explicit Walk(EnumeratorLimits limits = {})
+        : e{ENTITY_A, 0, hooks(), limits}
     {}
 
     /// Issue what is queued: the (type, index) of each read that went out.
@@ -257,6 +257,67 @@ TEST(atdecc_enumerator, a_refused_read_is_kept_and_not_counted)
     EXPECT_EQ(refusals, 2);
     EXPECT_EQ(e.outstanding(), 0);
     EXPECT_FALSE(e.finished(0));
+}
+
+TEST(atdecc_enumerator, a_configuration_is_read_up_to_the_limit_of_a_type)
+{
+    Walk w{{.descriptors_per_type = 6}};
+    w.read_to_configuration({{DESCRIPTOR_CONTROL, 65535}, {DESCRIPTOR_MATRIX, 5}});
+    EXPECT_EQ(w.e.queued(), size_t{6 + 5});
+    EXPECT_EQ(w.e.refused(), uint64_t{65535 - 6});
+}
+
+TEST(atdecc_enumerator, a_table_full_of_the_largest_counts_queues_the_limit)
+{
+    Walk w;
+    std::vector<std::pair<uint16_t, uint16_t>> entries;
+    for (uint16_t type = 0x1000; entries.size() < 108; ++type) {
+        entries.emplace_back(type, uint16_t{65535});
+    }
+    w.read_to_configuration(entries);
+    EXPECT_EQ(w.e.queued() + 2, EnumeratorLimits{}.descriptors_per_entity);
+}
+
+TEST(atdecc_enumerator, an_entity_of_65535_configurations_is_read_up_to_the_limit)
+{
+    Walk w{{.descriptors_per_entity = 100}};
+    DiscoveredEntity entity{};
+    entity.adpdu.entity_id = ENTITY_A;
+    w.e.on_entity(entity, 0);
+    (void)w.pump();
+    auto ent = Walk::one_configuration_entity();
+    put_be16(ent, AemReadDescriptorResponsePayload::LENGTH + 308, 65535);
+    w.answer(ent);
+    EXPECT_EQ(w.e.queued(), size_t{99});
+    EXPECT_EQ(w.e.refused(), uint64_t{65535 - 99});
+}
+
+TEST(atdecc_enumerator, owned_descriptors_past_the_limit_are_refused)
+{
+    Walk w{{.descriptors_per_entity = 4}};
+    w.read_to_configuration({{DESCRIPTOR_AUDIO_UNIT, 1}});
+    (void)w.pump();
+    DescriptorAudioUnit unit{};
+    unit.number_of_stream_output_ports = ieee::doublet_t{3};
+    w.answer(response_with(unit));
+    EXPECT_TRUE(w.pump() == (Reads{{DESCRIPTOR_STREAM_PORT_OUTPUT, 0}}));
+    EXPECT_EQ(w.e.refused(), uint64_t{2});
+}
+
+TEST(atdecc_enumerator, entities_past_the_limit_are_not_walked)
+{
+    EnumeratorHooks h{};
+    h.read_descriptor = [](Eui64 const&, uint16_t, uint16_t) { return true; };
+    Enumerator e{std::nullopt, 0, h, {.entities = 2}};
+    for (uint64_t i = 1; i <= 5; ++i) {
+        DiscoveredEntity entity{};
+        entity.adpdu.entity_id.from_uint64(i);
+        e.on_entity(entity, 0);
+        e.on_entity(entity, 1);
+    }
+    EXPECT_EQ(e.entity_count(), size_t{2});
+    EXPECT_EQ(e.queued(), size_t{2});
+    EXPECT_EQ(e.refused(), uint64_t{3 * 2});
 }
 
 TEST_MAIN(statusbar_atdecc_tools, atdecc_enumerator_test)

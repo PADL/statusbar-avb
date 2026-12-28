@@ -101,6 +101,10 @@ class DescriptorChildWalk
         , index_limit_{index_limit}
     {}
 
+    /// The walk for a reader that takes at most @p reads descriptors of the
+    /// entity and @p per_type of one type: four steps for each read.
+    [[nodiscard]] static auto for_reads(size_t reads, size_t per_type) noexcept -> DescriptorChildWalk;
+
     /// @p descriptor of the entity was read: tell @p visit of every descriptor
     /// it owns. A stream port whose unit is not known yet is held, and its
     /// descriptors are told when the unit is read.

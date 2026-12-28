@@ -4,9 +4,11 @@
 #include "statusbar/atdecc/atdecc_aem_children.hpp"
 
 #include "statusbar/buffer/span_utils.hpp"
+#include "statusbar/safe_arith/safe_arith.hpp"
 
 #include <algorithm>
 #include <array>
+#include <limits>
 
 namespace statusbar::atdecc::aem {
 
@@ -165,6 +167,13 @@ auto range_under_unit(DescriptorRange range, uint16_t const unit_type) noexcept 
         range.type = static_cast<uint16_t>(range.type + unit_type_offset(unit_type));
     }
     return range;
+}
+
+auto DescriptorChildWalk::for_reads(size_t const reads, size_t const per_type) noexcept -> DescriptorChildWalk
+{
+    constexpr size_t STEPS_PER_READ = 4;
+    size_t const steps = can_multiply(reads, STEPS_PER_READ) ? (reads * STEPS_PER_READ) : std::numeric_limits<size_t>::max();
+    return DescriptorChildWalk{steps, static_cast<uint16_t>(std::min<size_t>(per_type, std::numeric_limits<uint16_t>::max()))};
 }
 
 void DescriptorChildWalk::descriptor(std::span<uint8_t const> const descriptor, Visit const& visit)

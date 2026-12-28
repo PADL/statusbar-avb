@@ -26,7 +26,9 @@ namespace statusbar::atdecc_tools {
 // Construction
 // ---------------------------------------------------------------------------
 
-ControllerTuiApp::ControllerTuiApp() = default;
+ControllerTuiApp::ControllerTuiApp(ControllerTuiLimits limits)
+    : limits_{limits}
+{}
 
 auto ControllerTuiApp::take_pending_actions() -> std::vector<ControllerAction>
 {
@@ -39,6 +41,11 @@ auto ControllerTuiApp::take_pending_actions() -> std::vector<ControllerAction>
 // Public mutators
 // ---------------------------------------------------------------------------
 
+auto ControllerTuiApp::rows_of(uint16_t const streams) const -> size_t
+{
+    return std::min<size_t>(streams, limits_.streams_per_entity);
+}
+
 void ControllerTuiApp::rebuild_rows(std::span<EntityDisplayInfo const> entities)
 {
     talker_rows_.clear();
@@ -48,7 +55,7 @@ void ControllerTuiApp::rebuild_rows(std::span<EntityDisplayInfo const> entities)
         if (e.has_talker && (e.talker_stream_sources > 0)) {
             StreamRow header{.kind = StreamRowKind::Header, .entity_id = e.entity_id, .stream_index = 0, .entity_name = name};
             talker_rows_.push_back(std::move(header));
-            for (uint16_t i = 0; i < e.talker_stream_sources; ++i) {
+            for (uint16_t i = 0; i < rows_of(e.talker_stream_sources); ++i) {
                 StreamRow row{.kind = StreamRowKind::Talker, .entity_id = e.entity_id, .stream_index = i, .entity_name = name};
                 if (i < e.talker_stream_names.size()) {
                     row.stream_name = e.talker_stream_names[i];
@@ -62,7 +69,7 @@ void ControllerTuiApp::rebuild_rows(std::span<EntityDisplayInfo const> entities)
         if (e.has_listener && (e.listener_stream_sinks > 0)) {
             StreamRow header{.kind = StreamRowKind::Header, .entity_id = e.entity_id, .stream_index = 0, .entity_name = name};
             listener_rows_.push_back(std::move(header));
-            for (uint16_t i = 0; i < e.listener_stream_sinks; ++i) {
+            for (uint16_t i = 0; i < rows_of(e.listener_stream_sinks); ++i) {
                 StreamRow row{.kind = StreamRowKind::Listener, .entity_id = e.entity_id, .stream_index = i, .entity_name = name};
                 if (i < e.listener_stream_names.size()) {
                     row.stream_name = e.listener_stream_names[i];
@@ -678,14 +685,22 @@ void ControllerTuiApp::open_map_view(ieee::Eui64 const& entity, atdecc::aem::Aem
     shown_map_ = map;
 }
 
+auto ControllerTuiApp::map_view_is_full() const noexcept -> bool
+{
+    return shown_map_ && (shown_map_->mappings >= limits_.mappings);
+}
+
 void ControllerTuiApp::add_map_lines(atdecc::aem::AemAudioMapResponseHeader const& header, std::span<uint8_t const> mappings)
 {
-    for (; mappings.size() >= atdecc::aem::AemAudioMapping::LENGTH;
+    for (; (mappings.size() >= atdecc::aem::AemAudioMapping::LENGTH) && (!map_view_is_full());
          mappings = mappings.subspan(atdecc::aem::AemAudioMapping::LENGTH)) {
         entity_detail_->lines.push_back(mapping_line(header.descriptor_type.get(), mappings));
         ++shown_map_->mappings;
     }
     bool const last = (header.map_index.get() + 1) >= header.number_of_maps.get();
+    if (map_view_is_full() && ((!mappings.empty()) || (!last))) {
+        entity_detail_->lines.push_back(DetailLine{.text = std::format("  (the list ends at {} mappings)", limits_.mappings)});
+    }
     if (last && (shown_map_->mappings == 0)) {
         entity_detail_->lines.push_back(DetailLine{.text = "  (no mapping)"});
     }
@@ -696,7 +711,7 @@ void ControllerTuiApp::add_map_lines(atdecc::aem::AemAudioMapResponseHeader cons
 
 void ControllerTuiApp::ask_for_next_map(ieee::Eui64 const& entity, atdecc::aem::AemAudioMapResponseHeader const& header)
 {
-    auto const next = map_after(header.map_index.get(), header.number_of_maps.get());
+    auto const next = map_view_is_full() ? std::nullopt : map_after(header.map_index.get(), header.number_of_maps.get());
     shown_map_->asked_map = next;
     if (next) {
         pending_actions_.push_back(ControllerAction{
@@ -886,6 +901,8 @@ void ControllerTuiApp::handle_event(ControllerEvent const& event)
                 set_status(e.status);
             } else if constexpr (std::is_same_v<T, CommandCompletedEvent>) {
                 on_command_completed(e);
+            } else if constexpr (std::is_same_v<T, LimitReachedEvent>) {
+                set_status(to_string(e));
             }
         },
         event);
@@ -904,6 +921,12 @@ void ControllerTuiApp::on_connection_added(ActiveConnection conn)
         }
     }
     on_connection_removed(conn.listener_entity_id, conn.listener_unique_id);
+    if (connections_.size() >= limits_.connections) {
+        ++refused_connections_;
+        set_status(
+            std::format("The connection list is full: {} connections, {} not listed", connections_.size(), refused_connections_));
+        return;
+    }
     auto it = std::lower_bound(connections_.begin(), connections_.end(), conn);
     connections_.insert(it, std::move(conn));
     dirty_ = true;

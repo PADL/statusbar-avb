@@ -148,6 +148,35 @@ class FakeControllerService final : public ControllerService
         }
     }
 
+    /// A listener whose ADPDU says it has @p sinks stream inputs.
+    void add_listener(Eui64 const& id, uint16_t const sinks)
+    {
+        DiscoveredEntity e{};
+        e.adpdu.entity_id = id;
+        e.adpdu.listener_capabilities.set_flag(atdecc::listener_capabilities::IMPLEMENTED);
+        e.adpdu.listener_stream_sinks = sinks;
+        e.valid = true;
+        entities_.push_back(e);
+        sink_.on_entity_added(entities_.back());
+    }
+
+    /// The table gives the entity's slot to another: nothing is told of it.
+    void replace_silently(Eui64 const& id)
+    {
+        std::erase_if(entities_, [&id](DiscoveredEntity const& e) { return e.adpdu.entity_id == id; });
+    }
+
+    /// The entity announces itself again, with @p available_index.
+    void announce(Eui64 const& id, uint32_t const available_index)
+    {
+        for (auto& e : entities_) {
+            if (e.adpdu.entity_id == id) {
+                e.adpdu.available_index = available_index;
+                sink_.on_entity_updated(e);
+            }
+        }
+    }
+
     /// An entity whose ADPDU says it has an IDENTIFY control, at @p control_index.
     void add_entity_with_identify(Eui64 const& id, uint16_t control_index)
     {
@@ -181,11 +210,11 @@ struct Harness
     FakeControllerService* fake{};
     std::unique_ptr<ControllerSimple> ctrl;
 
-    Harness()
+    explicit Harness(atdecc_tools::ControllerLimits limits = {})
     {
         auto svc = std::make_unique<FakeControllerService>();
         fake = svc.get();
-        ctrl = std::make_unique<ControllerSimple>(std::move(svc));
+        ctrl = std::make_unique<ControllerSimple>(std::move(svc), limits);
     }
 };
 
@@ -783,7 +812,7 @@ TEST(controller_service_seam, entity_detail_counts_only_the_descriptors_it_asked
     }
 }
 
-// One CONFIGURATION cannot enqueue more than MAX_DESCRIPTORS_PER_CONFIGURATION
+// One CONFIGURATION cannot enqueue more than descriptors_per_configuration
 // reads: the per-type cap alone let 108 types x 60000 reads be enqueued
 // synchronously inside one response callback.
 TEST(controller_service_seam, a_configuration_enqueues_at_most_the_per_configuration_budget)
@@ -797,7 +826,7 @@ TEST(controller_service_seam, a_configuration_enqueues_at_most_the_per_configura
     auto const body = configuration_body({{aem::DESCRIPTOR_CONTROL, 60000}, {aem::DESCRIPTOR_MATRIX, 60000}});
     respond_read_descriptor(sink, ENTITY_A, aem::DESCRIPTOR_CONFIGURATION, 0, AEM_STATUS_SUCCESS, body);
 
-    EXPECT_EQ(h.ctrl->queued_descriptor_reads() - before, ControllerSimple::MAX_DESCRIPTORS_PER_CONFIGURATION);
+    EXPECT_EQ(h.ctrl->queued_descriptor_reads() - before, ControllerLimits{}.descriptors_per_configuration);
 }
 
 // The controller's own reads leave slots of the inflight table for a command a user asks for.
@@ -949,7 +978,7 @@ TEST(controller_service_seam, owned_descriptors_are_read_within_what_the_counts_
     auto& sink = h.fake->sink();
     // The counts take all of the budget but two reads.
     auto const left = uint16_t{2};
-    auto const second = static_cast<uint16_t>(ControllerSimple::MAX_DESCRIPTORS_PER_CONFIGURATION - 60000 - left);
+    auto const second = static_cast<uint16_t>(ControllerLimits{}.descriptors_per_configuration - 60000 - left);
     auto const counts = configuration_body({{aem::DESCRIPTOR_CONTROL, 60000}, {aem::DESCRIPTOR_MATRIX_SIGNAL, second}});
     respond_read_descriptor(sink, ENTITY_A, aem::DESCRIPTOR_CONFIGURATION, 0, AEM_STATUS_SUCCESS, counts);
     auto const before = h.ctrl->queued_descriptor_reads();
@@ -958,6 +987,199 @@ TEST(controller_service_seam, owned_descriptors_are_read_within_what_the_counts_
     locale.number_of_strings = ieee::doublet_t{0xFFFF};
     respond_read_descriptor(sink, ENTITY_A, aem::DESCRIPTOR_LOCALE, 0, AEM_STATUS_SUCCESS, octets(locale));
     EXPECT_EQ(h.ctrl->queued_descriptor_reads() - before, size_t{left});
+}
+
+/// The LimitReachedEvents among what the controller has to tell.
+auto drain_limits(Harness& h) -> std::vector<atdecc_tools::LimitReachedEvent>
+{
+    std::vector<atdecc_tools::LimitReachedEvent> reached;
+    for (auto const& event : h.ctrl->drain_events()) {
+        if (auto const* const e = std::get_if<atdecc_tools::LimitReachedEvent>(&event)) {
+            reached.push_back(*e);
+        }
+    }
+    return reached;
+}
+
+/// Deliver ENTITY_A's CONFIGURATION listing @p entries.
+void respond_configuration(Harness& h, std::vector<std::pair<uint16_t, uint16_t>> const& entries)
+{
+    respond_read_descriptor(
+        h.fake->sink(), ENTITY_A, aem::DESCRIPTOR_CONFIGURATION, 0, AEM_STATUS_SUCCESS, configuration_body(entries));
+}
+
+TEST(controller_limits, the_descriptors_of_one_type_past_the_limit_are_refused_counted_and_told_once)
+{
+    Harness h{{.descriptors_per_type = 10}};
+    h.fake->add_entity(ENTITY_A);
+    auto const before = h.ctrl->queued_descriptor_reads();
+    respond_configuration(h, {{aem::DESCRIPTOR_CONTROL, 11}, {aem::DESCRIPTOR_MATRIX, 13}, {aem::DESCRIPTOR_JACK_INPUT, 10}});
+
+    EXPECT_EQ(h.ctrl->queued_descriptor_reads() - before, size_t{30});
+    EXPECT_EQ(h.ctrl->refused(ControllerLimit::DescriptorsPerType), uint64_t{1 + 3});
+    EXPECT_TRUE(h.ctrl->descriptors_cut_short(ENTITY_A));
+    EXPECT_EQ(h.ctrl->refused(ControllerLimit::DescriptorsPerConfiguration), uint64_t{0});
+    auto const told = drain_limits(h);
+    EXPECT_EQ(told.size(), size_t{1});
+    EXPECT_TRUE((told[0].limit == ControllerLimit::DescriptorsPerType) && (told[0].entity_id == ENTITY_A));
+    EXPECT_EQ(told[0].maximum, size_t{10});
+}
+
+TEST(controller_limits, the_descriptors_of_a_configuration_past_the_limit_are_refused)
+{
+    Harness h{{.descriptors_per_configuration = 15}};
+    h.fake->add_entity(ENTITY_A);
+    auto const before = h.ctrl->queued_descriptor_reads();
+    respond_configuration(h, {{aem::DESCRIPTOR_CONTROL, 9}, {aem::DESCRIPTOR_MATRIX, 9}});
+
+    EXPECT_EQ(h.ctrl->queued_descriptor_reads() - before, size_t{15});
+    EXPECT_EQ(h.ctrl->refused(ControllerLimit::DescriptorsPerConfiguration), uint64_t{3});
+    EXPECT_TRUE(h.ctrl->descriptors_cut_short(ENTITY_A));
+    EXPECT_FALSE(h.ctrl->descriptors_cut_short(ENTITY_B));
+    auto const told = drain_limits(h);
+    EXPECT_EQ(told.size(), size_t{1});
+    EXPECT_TRUE(told[0].limit == ControllerLimit::DescriptorsPerConfiguration);
+    EXPECT_EQ(atdecc_tools::controller_limit_name(told[0].limit), std::string_view{"descriptors-per-configuration"});
+}
+
+TEST(controller_limits, owned_descriptors_past_the_limit_are_refused_and_one_read_already_is_not_counted)
+{
+    Harness h{{.descriptors_per_configuration = 3}};
+    h.fake->add_entity(ENTITY_A);
+    respond_configuration(h, {{aem::DESCRIPTOR_AUDIO_UNIT, 1}, {aem::DESCRIPTOR_STREAM_PORT_OUTPUT, 1}});
+    respond_read_descriptor(
+        h.fake->sink(), ENTITY_A, aem::DESCRIPTOR_AUDIO_UNIT, 0, AEM_STATUS_SUCCESS, audio_unit_with_output_ports(4));
+
+    // Ports 0 to 3: 0 was listed by the counts, 1 takes the last read, 2 and 3 are refused.
+    EXPECT_EQ(h.ctrl->refused(ControllerLimit::DescriptorsPerConfiguration), uint64_t{2});
+    EXPECT_EQ(drain_limits(h).size(), size_t{1});
+}
+
+TEST(controller_limits, streams_past_the_limit_are_not_shown_read_or_asked_about)
+{
+    Harness h{{.streams_per_entity = 4}};
+    h.ctrl->set_auto_probe_rx_state(true);
+    h.fake->add_listener(ENTITY_A, 65535);
+
+    auto const shown = h.ctrl->get_display_entities();
+    EXPECT_EQ(shown.size(), size_t{1});
+    EXPECT_EQ(shown[0].listener_stream_sinks, uint16_t{4});
+    EXPECT_EQ(h.ctrl->queued_rx_state_queries(), size_t{4});
+    EXPECT_EQ(h.ctrl->refused(ControllerLimit::StreamsPerEntity), uint64_t{65531});
+    EXPECT_FALSE(h.ctrl->descriptors_cut_short(ENTITY_A));
+    EXPECT_EQ(drain_limits(h).size(), size_t{1});
+
+    auto const before = h.ctrl->queued_descriptor_reads();
+    respond_configuration(h, {{aem::DESCRIPTOR_STREAM_INPUT, 5}, {aem::DESCRIPTOR_STREAM_OUTPUT, 6}});
+    EXPECT_EQ(h.ctrl->queued_descriptor_reads() - before, size_t{8});
+    EXPECT_EQ(h.ctrl->pending_stream_format_queries(), size_t{8});
+    EXPECT_EQ(h.ctrl->get_display_entities()[0].talker_stream_sources, uint16_t{4});
+    EXPECT_TRUE(drain_limits(h).empty());
+}
+
+TEST(controller_limits, a_stream_answer_past_the_limit_keeps_no_name_and_no_format)
+{
+    Harness h{{.streams_per_entity = 4}};
+    h.fake->add_entity(ENTITY_A);
+    auto const answer = [&h](uint16_t const index) {
+        respond_read_descriptor(
+            h.fake->sink(), ENTITY_A, aem::DESCRIPTOR_STREAM_INPUT, index, AEM_STATUS_NO_SUCH_DESCRIPTOR, descriptor_body(0, 0));
+        aem::AemGetStreamFormatCommandPayload asked{};
+        asked.descriptor_type = ieee::doublet_t{aem::DESCRIPTOR_STREAM_INPUT};
+        asked.descriptor_index = ieee::doublet_t{index};
+        h.fake->sink().on_aem_response(
+            ENTITY_A, AEM_COMMAND_GET_STREAM_FORMAT, AEM_STATUS_NO_SUCH_DESCRIPTOR, octets(asked), std::span<uint8_t const>{});
+    };
+    answer(65535);
+    answer(4);
+    EXPECT_TRUE(h.ctrl->get_display_entities()[0].listener_stream_names.empty());
+    EXPECT_TRUE(h.ctrl->get_display_entities()[0].listener_stream_formats.empty());
+    answer(3);
+    EXPECT_EQ(h.ctrl->get_display_entities()[0].listener_stream_names.size(), size_t{4});
+    EXPECT_EQ(h.ctrl->get_display_entities()[0].listener_stream_formats.size(), size_t{4});
+}
+
+TEST(controller_limits, the_detail_of_an_entity_asks_for_the_streams_within_the_limit)
+{
+    Harness h{{.streams_per_entity = 4}};
+    h.fake->add_listener(ENTITY_A, 65535);
+    auto const before = h.ctrl->queued_descriptor_reads();
+    h.ctrl->fetch_entity_descriptors(ENTITY_A, 0);
+    // CONFIGURATION, AVB_INTERFACE, CLOCK_SOURCE, CLOCK_DOMAIN and four streams; ENTITY was asked for.
+    EXPECT_EQ(h.ctrl->queued_descriptor_reads() - before, size_t{8});
+}
+
+TEST(controller_limits, an_entity_that_reboots_again_and_again_is_asked_for_each_sink_once)
+{
+    Harness h;
+    h.ctrl->set_auto_probe_rx_state(true);
+    h.fake->add_listener(ENTITY_A, 20);
+    h.fake->add_listener(ENTITY_B, 7);
+    for (uint32_t i = 0; i < 100; ++i) {
+        h.fake->announce(ENTITY_A, (i + 1) % 2);
+        h.ctrl->queue_rx_state_for_all();
+    }
+    EXPECT_EQ(h.ctrl->queued_rx_state_queries(), size_t{27});
+
+    h.fake->sink().on_entity_departed(ENTITY_A);
+    EXPECT_EQ(h.ctrl->queued_rx_state_queries(), size_t{7});
+}
+
+TEST(controller_limits, an_entity_whose_slot_another_took_is_forgotten)
+{
+    Harness h;
+    h.ctrl->set_auto_probe_rx_state(true);
+    for (uint64_t i = 1; i <= 500; ++i) {
+        auto const id = Eui64{}.from_uint64(i);
+        h.fake->add_listener(id, 3);
+        h.fake->replace_silently(id);
+    }
+    h.fake->add_listener(ENTITY_A, 3);
+    EXPECT_EQ(h.ctrl->entity_records(), size_t{1});
+    EXPECT_EQ(h.ctrl->queued_descriptor_reads(), size_t{1});
+    EXPECT_EQ(h.ctrl->queued_rx_state_queries(), size_t{3});
+}
+
+TEST(controller_limits, an_answer_from_an_entity_that_left_starts_no_record)
+{
+    Harness h;
+    h.fake->add_entity(ENTITY_A);
+    h.fake->replace_silently(ENTITY_A);
+    h.fake->sink().on_entity_departed(ENTITY_A);
+    EXPECT_EQ(h.ctrl->entity_records(), size_t{0});
+
+    respond_configuration(h, {{aem::DESCRIPTOR_CONTROL, 40}});
+    aem::AemGetStreamFormatCommandPayload asked{};
+    asked.descriptor_type = ieee::doublet_t{aem::DESCRIPTOR_STREAM_INPUT};
+    h.fake->sink().on_aem_response(
+        ENTITY_A, AEM_COMMAND_GET_STREAM_FORMAT, AEM_STATUS_SUCCESS, octets(asked), std::span<uint8_t const>{});
+    EXPECT_EQ(h.ctrl->entity_records(), size_t{0});
+    EXPECT_EQ(h.ctrl->queued_descriptor_reads(), size_t{0});
+}
+
+TEST(controller_limits, a_limit_is_told_again_after_the_entity_rebooted)
+{
+    Harness h{{.descriptors_per_type = 1}};
+    h.fake->add_entity(ENTITY_A);
+    h.fake->announce(ENTITY_A, 5);
+    respond_configuration(h, {{aem::DESCRIPTOR_CONTROL, 2}});
+    respond_configuration(h, {{aem::DESCRIPTOR_CONTROL, 2}});
+    EXPECT_EQ(drain_limits(h).size(), size_t{1});
+    h.fake->announce(ENTITY_A, 1);
+    respond_configuration(h, {{aem::DESCRIPTOR_CONTROL, 2}});
+    auto const told = drain_limits(h);
+    EXPECT_EQ(told.size(), size_t{1});
+    EXPECT_TRUE(atdecc_tools::to_string(told[0]).ends_with("has more than is kept: the limit descriptors-per-type is 1"));
+}
+
+TEST(controller_limits, a_program_sets_its_own_and_the_others_keep_their_defaults)
+{
+    Harness h{{.streams_per_entity = 1000}};
+    EXPECT_EQ(h.ctrl->limits().streams_per_entity, size_t{1000});
+    EXPECT_EQ(h.ctrl->limits().descriptors_per_type, size_t{60000});
+    EXPECT_EQ(h.ctrl->limits().descriptors_per_configuration, size_t{100000});
+    h.fake->add_listener(ENTITY_A, 1000);
+    EXPECT_EQ(h.ctrl->get_display_entities()[0].listener_stream_sinks, uint16_t{1000});
 }
 
 // A GET_STREAM_FORMAT response is keyed on the request it answers. Entities
