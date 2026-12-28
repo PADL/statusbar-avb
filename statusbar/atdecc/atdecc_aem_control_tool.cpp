@@ -40,6 +40,7 @@
 #include "statusbar/nanoavb/nanoavb_controller.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/status/status.hpp"
 #include "statusbar/text/text_number.hpp"
 
 #include <algorithm>
@@ -54,6 +55,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -193,16 +195,34 @@ void encode_element(uint16_t value_type, double value, std::vector<uint8_t>& out
 class AemControlHandler : public net::Pollable
 {
   public:
-    AemControlHandler(Config const& config, itc::StopToken& stop, int& exit_code)
+    /// Passkey that gates the public constructor: only AemControlHandler can mint one, so every
+    /// one is made by create(), while std::make_unique can still reach the constructor.
+    class CreateKey
+    {
+        CreateKey() = default;
+        friend class AemControlHandler;
+    };
+
+    /// Open the socket on the configured interface, and make the handler that owns it.
+    /// @return The handler, never null, or the error the socket's open gave.
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code)
+        -> StatusValue<std::unique_ptr<AemControlHandler>>
+    {
+        RawnetContext context;
+        if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
+            return forward_failure(opened);
+        }
+        return std::make_unique<AemControlHandler>(CreateKey{}, config, stop, exit_code, std::move(context));
+    }
+
+    /// Call create(), which supplies the key and an open @p context.
+    AemControlHandler(CreateKey, Config const& config, itc::StopToken& stop, int& exit_code, RawnetContext context)
         : config_{config}
         , stop_{stop}
         , exit_code_{exit_code}
+        , context_{std::move(context)}
         , controller_{MY_CONTROLLER_ENTITY_ID}
-    {  // NOLINT(statusbar-block-statements) long constructor, waits for a split: socket, callbacks, controller set-up
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and main() reads it before the handler is run.
-        (void)context_.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
-
+    {  // NOLINT(statusbar-block-statements) long constructor, waits for a split: callbacks, controller set-up
         nanoavb::AemControllerEntityCallbacks callbacks;
         callbacks.send_atdecc_multicast = [this](std::span<uint8_t const> packet) -> bool {
             return context_.send(&ATDECC_MULTICAST_MAC, packet).has_value();
@@ -223,7 +243,6 @@ class AemControlHandler : public net::Pollable
         controller_.discover(config_.target_entity_id, sm::Clock::now());
     }
 
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.fd() >= 0; }
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
     [[nodiscard]] auto finished() const noexcept -> bool override { return done_; }
 
@@ -444,7 +463,7 @@ class AemControlHandler : public net::Pollable
     Config config_;
     itc::StopToken& stop_;
     int& exit_code_;
-    RawnetContext context_{};
+    RawnetContext context_;
     nanoavb::NanoAvbAemController controller_;
     std::array<uint8_t, 2048> payload_buf_{};
     uint16_t value_type_{0};
@@ -563,12 +582,16 @@ auto run_control(Config const& config) -> int
 {
     auto& stop = statusbar::itc::install_stop_signal();
     int exit_code = EXIT_SUCCESS;
-    auto handler_ptr = std::make_unique<AemControlHandler>(config, stop, exit_code);
-    if (!handler_ptr->valid()) {
-        std::print(stderr, "Error: Failed to open raw socket on '{}' (needs root/cap_net_raw)\n", config.interface_name);
+    auto handler_ptr = AemControlHandler::create(config, stop, exit_code);
+    if (!handler_ptr) {
+        std::print(
+            stderr,
+            "Error: Failed to open raw socket on '{}': {} (raw sockets need root/cap_net_raw)\n",
+            config.interface_name,
+            handler_ptr.error().message());
         return EXIT_FAILURE;
     }
-    run_in_reactor(stop, std::move(handler_ptr));
+    run_in_reactor(stop, std::move(*handler_ptr));
     return exit_code;
 }
 

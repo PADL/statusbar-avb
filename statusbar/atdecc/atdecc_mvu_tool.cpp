@@ -33,6 +33,7 @@
 #include "statusbar/nanoavb/nanoavb_controller.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/status/status.hpp"
 
 #include <array>
 #include <cstdint>
@@ -114,22 +115,39 @@ auto sequence_from_clock() -> uint16_t
 class MvuSender : public net::Pollable
 {
   public:
-    MvuSender(Config const& config, itc::StopToken& stop, int& exit_code_out)
+    /// Passkey that gates the public constructor: only MvuSender can mint one, so every
+    /// one is made by create(), while std::make_unique can still reach the constructor.
+    class CreateKey
+    {
+        CreateKey() = default;
+        friend class MvuSender;
+    };
+
+    /// Open the socket on the configured interface, and make the handler that owns it.
+    /// @return The handler, never null, or the error the socket's open gave.
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code_out)
+        -> StatusValue<std::unique_ptr<MvuSender>>
+    {
+        RawnetContext context;
+        if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
+            return forward_failure(opened);
+        }
+        return std::make_unique<MvuSender>(CreateKey{}, config, stop, exit_code_out, std::move(context));
+    }
+
+    /// Call create(), which supplies the key and an open @p context.
+    MvuSender(CreateKey, Config const& config, itc::StopToken& stop, int& exit_code_out, RawnetContext context)
         : config_{config}
         , stop_{stop}
         , exit_code_{exit_code_out}
+        , context_{std::move(context)}
         , controller_{config.controller_entity_id}
         , request_{request_for(config, sequence_from_clock())}
     {
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and main() reads it before the handler is run.
-        (void)context_.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
         controller_.set_callbacks(discovery_callbacks());
         controller_.start(sm::Clock::now());
         controller_.discover(config_.target_entity_id, sm::Clock::now());
     }
-
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.fd() >= 0; }
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
 
@@ -282,7 +300,7 @@ class MvuSender : public net::Pollable
     Config config_;
     itc::StopToken& stop_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
     int& exit_code_;        // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
-    RawnetContext context_{};
+    RawnetContext context_;
     nanoavb::NanoAvbAemController controller_;
     MvuRequest request_;
     std::array<uint8_t, 2048> payload_buf_{};
@@ -372,12 +390,16 @@ auto run(Config const& config) -> int
 {
     auto& stop = statusbar::itc::install_stop_signal();
     int exit_code = EXIT_NO_ANSWER;
-    auto sender = std::make_unique<MvuSender>(config, stop, exit_code);
-    if (!sender->valid()) {
-        std::print(stderr, "Error: Failed to open raw socket on '{}' (needs root/cap_net_raw)\n", config.interface_name);
+    auto sender = MvuSender::create(config, stop, exit_code);
+    if (!sender) {
+        std::print(
+            stderr,
+            "Error: Failed to open raw socket on '{}': {} (raw sockets need root/cap_net_raw)\n",
+            config.interface_name,
+            sender.error().message());
         return EXIT_FAILURE;
     }
-    run_to_the_end(stop, std::move(sender));
+    run_to_the_end(stop, std::move(*sender));
     return exit_code;
 }
 

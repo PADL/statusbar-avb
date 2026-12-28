@@ -31,6 +31,7 @@
 #include "statusbar/nanoavb/nanoavb_controller.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/status/status.hpp"
 #include "statusbar/status/throw_or_abort.hpp"
 
 #include <array>
@@ -43,6 +44,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace {
 
@@ -73,16 +75,34 @@ struct Config
 class SetClockSourceHandler : public net::Pollable
 {
   public:
-    SetClockSourceHandler(Config const& config, itc::StopToken& stop, int& exit_code_out)
+    /// Passkey that gates the public constructor: only SetClockSourceHandler can mint one, so every
+    /// one is made by create(), while std::make_unique can still reach the constructor.
+    class CreateKey
+    {
+        CreateKey() = default;
+        friend class SetClockSourceHandler;
+    };
+
+    /// Open the socket on the configured interface, and make the handler that owns it.
+    /// @return The handler, never null, or the error the socket's open gave.
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code_out)
+        -> StatusValue<std::unique_ptr<SetClockSourceHandler>>
+    {
+        RawnetContext context;
+        if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
+            return forward_failure(opened);
+        }
+        return std::make_unique<SetClockSourceHandler>(CreateKey{}, config, stop, exit_code_out, std::move(context));
+    }
+
+    /// Call create(), which supplies the key and an open @p context.
+    SetClockSourceHandler(CreateKey, Config const& config, itc::StopToken& stop, int& exit_code_out, RawnetContext context)
         : config_{config}
         , stop_{stop}
         , exit_code_{exit_code_out}
+        , context_{std::move(context)}
         , controller_{MY_CONTROLLER_ENTITY_ID}
-    {  // NOLINT(statusbar-block-statements) long constructor, waits for a split: socket, callbacks, controller set-up
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and main() reads it before the handler is run.
-        (void)context_.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
-
+    {  // NOLINT(statusbar-block-statements) long constructor, waits for a split: callbacks, controller set-up
         nanoavb::AemControllerEntityCallbacks callbacks;
         callbacks.send_atdecc_multicast = [this](std::span<uint8_t const> packet) -> bool {
             return context_.send(&ATDECC_MULTICAST_MAC, packet).has_value();
@@ -108,7 +128,6 @@ class SetClockSourceHandler : public net::Pollable
         controller_.discover(config_.target_entity_id, sm::Clock::now());
     }
 
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.fd() >= 0; }
     [[nodiscard]] auto my_mac() const noexcept -> Eui48 const& { return context_.my_mac(); }
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
@@ -227,7 +246,7 @@ class SetClockSourceHandler : public net::Pollable
     Config config_;
     itc::StopToken& stop_;
     int& exit_code_;
-    RawnetContext context_{};
+    RawnetContext context_;
     nanoavb::NanoAvbAemController controller_;
     std::array<uint8_t, 2048> payload_buf_{};
     int64_t start_ns_{0};
@@ -283,12 +302,16 @@ auto run_command(Config const& config) -> int
 {
     auto& stop = statusbar::itc::install_stop_signal();
     int exit_code = 0;
-    auto handler_ptr = std::make_unique<SetClockSourceHandler>(config, stop, exit_code);
-    if (!handler_ptr->valid()) {
-        std::print(stderr, "Error: Failed to open raw socket on '{}' (needs root/cap_net_raw)\n", config.interface_name);
+    auto handler_ptr = SetClockSourceHandler::create(config, stop, exit_code);
+    if (!handler_ptr) {
+        std::print(
+            stderr,
+            "Error: Failed to open raw socket on '{}': {} (raw sockets need root/cap_net_raw)\n",
+            config.interface_name,
+            handler_ptr.error().message());
         return EXIT_FAILURE;
     }
-    run_in_reactor(stop, std::move(handler_ptr));
+    run_in_reactor(stop, std::move(*handler_ptr));
     return exit_code;
 }
 

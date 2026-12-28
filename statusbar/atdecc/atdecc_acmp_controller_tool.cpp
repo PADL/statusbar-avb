@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -80,29 +81,38 @@ struct LoggingObserver
 class AcmpControllerHandler : public Pollable
 {
   public:
-    AcmpControllerHandler(
-        itc::StopToken& stop,
-        int& exit_code_out,
-        std::string_view interface_name,
-        bool do_connect,
-        uint8_t message_type,
-        Eui64 talker_id,
-        uint16_t talker_uid,
-        Eui64 listener_id,
-        uint16_t listener_uid)
+    /// Passkey that gates the public constructor: only AcmpControllerHandler can mint one, so every
+    /// one is made by create(), while std::make_unique can still reach the constructor.
+    class CreateKey
+    {
+        CreateKey() = default;
+        friend class AcmpControllerHandler;
+    };
+
+    /// Open the socket on the configured interface, and make the handler that owns it.
+    /// @return The handler, never null, or the error the socket's open gave.
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code_out)
+        -> StatusValue<std::unique_ptr<AcmpControllerHandler>>
+    {
+        RawnetContext context;
+        if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
+            return forward_failure(opened);
+        }
+        return std::make_unique<AcmpControllerHandler>(CreateKey{}, config, stop, exit_code_out, std::move(context));
+    }
+
+    /// Call create(), which supplies the key and an open @p context.
+    AcmpControllerHandler(CreateKey, Config const& config, itc::StopToken& stop, int& exit_code_out, RawnetContext context)
         : stop_{stop}
         , exit_code_{exit_code_out}
-        , do_connect_{do_connect}
-        , message_type_{message_type}
-        , talker_id_{talker_id}
-        , talker_uid_{talker_uid}
-        , listener_id_{listener_id}
-        , listener_uid_{listener_uid}
-    {  // NOLINT(statusbar-block-statements) long constructor, waits for a split: socket, ACMP context, callbacks, banner
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and main() reads it before the handler is run.
-        (void)context_.open(interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
-
+        , context_{std::move(context)}
+        , do_connect_{config.do_connect}
+        , message_type_{config.message_type}
+        , talker_id_{config.talker_entity_id}
+        , talker_uid_{config.talker_uid}
+        , listener_id_{config.listener_entity_id}
+        , listener_uid_{config.listener_uid}
+    {  // NOLINT(statusbar-block-statements) long constructor, waits for a split: ACMP context, callbacks, banner
         // Initialize context
         ctx_.my_id = MY_CONTROLLER_ENTITY_ID;
 
@@ -162,8 +172,6 @@ class AcmpControllerHandler : public Pollable
     }
 
     [[nodiscard]] auto finished() const noexcept -> bool override { return done_; }
-
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.fd() >= 0; }
 
     [[nodiscard]] auto my_mac() const noexcept -> Eui48 const& { return context_.my_mac(); }
 
@@ -325,7 +333,7 @@ class AcmpControllerHandler : public Pollable
 
     itc::StopToken& stop_;
     int& exit_code_;
-    RawnetContext context_{};
+    RawnetContext context_;
     std::array<uint8_t, 2048> payload_buf_{};
     ControllerContext ctx_{16};
     AcmpControllerStateMachine<LoggingObserver> sm_{LoggingObserver{}};
@@ -469,44 +477,41 @@ void print_listening(std::string_view interface_name, Eui48 const& mac)
     std::print("{})\n\n", mac_str);
 }
 
-/// Run the handler in a reactor until it stops. False, with the reason printed, when its socket never opened.
-auto run_handler(itc::StopToken& stop, std::string_view interface_name, std::unique_ptr<AcmpControllerHandler> handler_ptr) -> bool
+/// Run the handler in a reactor until it stops.
+void run_handler(itc::StopToken& stop, std::string_view interface_name, std::unique_ptr<AcmpControllerHandler> handler_ptr)
 {
-    if (!handler_ptr->valid()) {
-        std::print(stderr, "Error: Failed to open raw socket on interface '{}'\n", interface_name);
-        std::print(stderr, "       (May require root/sudo or appropriate capabilities)\n");
-        return false;
-    }
     print_listening(interface_name, handler_ptr->my_mac());
 
     // Create reactor and run (reactor takes ownership of handler)
     MessageReactor reactor{stop, monotonic_ns, 100};
     reactor.add(std::move(handler_ptr));
     reactor.run();
-    return true;
 }
 
 /// Send the configured command and wait for its end. The reactor stops as soon as the command completes
 /// (or its overall deadline elapses); the handler writes the exit code before then.
+auto send_and_wait(Config const& config) -> int
+{
+    auto& stop = statusbar::itc::install_stop_signal();
+    int exit_code = 0;
+    auto handler_ptr = AcmpControllerHandler::create(config, stop, exit_code);
+    if (!handler_ptr) {
+        std::print(
+            stderr,
+            "Error: Failed to open raw socket on '{}': {} (raw sockets need root/cap_net_raw)\n",
+            config.interface_name,
+            handler_ptr.error().message());
+        return EXIT_FAILURE;
+    }
+    run_handler(stop, config.interface_name, std::move(*handler_ptr));
+    return exit_code;
+}
+
+/// Say what the configured command is, then send it.
 auto run_command(Config const& config) -> int
 {
     print_banner(config);
-    auto& stop = statusbar::itc::install_stop_signal();
-    int exit_code = 0;
-    auto handler_ptr = std::make_unique<AcmpControllerHandler>(
-        stop,
-        exit_code,
-        config.interface_name,
-        config.do_connect,
-        config.message_type,
-        config.talker_entity_id,
-        config.talker_uid,
-        config.listener_entity_id,
-        config.listener_uid);
-    if (!run_handler(stop, config.interface_name, std::move(handler_ptr))) {
-        return EXIT_FAILURE;
-    }
-    return exit_code;
+    return send_and_wait(config);
 }
 
 }  // namespace

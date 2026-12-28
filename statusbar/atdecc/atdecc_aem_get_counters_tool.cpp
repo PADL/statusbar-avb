@@ -30,6 +30,7 @@
 #include "statusbar/nanoavb/nanoavb_controller.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/status/status.hpp"
 #include "statusbar/status/throw_or_abort.hpp"
 
 #include <unistd.h>
@@ -43,6 +44,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace {
 
@@ -68,20 +70,36 @@ struct Config
 class GetCountersHandler : public net::Pollable
 {
   public:
-    GetCountersHandler(Config const& config, itc::StopToken& stop)
+    /// Passkey that gates the public constructor: only GetCountersHandler can mint one, so every
+    /// one is made by create(), while std::make_unique can still reach the constructor.
+    class CreateKey
+    {
+        CreateKey() = default;
+        friend class GetCountersHandler;
+    };
+
+    /// Open the socket on the configured interface, and make the handler that owns it.
+    /// @return The handler, never null, or the error the socket's open gave.
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop) -> StatusValue<std::unique_ptr<GetCountersHandler>>
+    {
+        RawnetContext context;
+        if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
+            return forward_failure(opened);
+        }
+        return std::make_unique<GetCountersHandler>(CreateKey{}, config, stop, std::move(context));
+    }
+
+    /// Call create(), which supplies the key and an open @p context.
+    GetCountersHandler(CreateKey, Config const& config, itc::StopToken& stop, RawnetContext context)
         : config_{config}
         , stop_{stop}
+        , context_{std::move(context)}
         , controller_{counters_controller_id(static_cast<uint32_t>(::getpid()))}
     {
-        // A constructor has nobody to hand the result to. valid() says whether
-        // the socket opened, and main() reads it before the handler is run.
-        (void)context_.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC);
         controller_.set_callbacks(controller_callbacks());
         controller_.start(sm::Clock::now());
         controller_.discover(config_.target_entity_id, sm::Clock::now());
     }
-
-    [[nodiscard]] auto valid() const noexcept -> bool { return context_.fd() >= 0; }
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
 
@@ -261,7 +279,7 @@ class GetCountersHandler : public net::Pollable
 
     Config config_;
     itc::StopToken& stop_;
-    RawnetContext context_{};
+    RawnetContext context_;
     nanoavb::NanoAvbAemController controller_;
     std::array<uint8_t, 2048> payload_buf_{};
     std::array<uint32_t, 32> prev_counters_{};
@@ -324,13 +342,17 @@ auto run(Config const& config) -> int
 {
     print_start(config);
     auto& stop = statusbar::itc::install_stop_signal();
-    auto handler_ptr = std::make_unique<GetCountersHandler>(config, stop);
-    if (!handler_ptr->valid()) {
-        std::print(stderr, "Error: Failed to open raw socket on '{}' (needs root/cap_net_raw)\n", config.interface_name);
+    auto handler_ptr = GetCountersHandler::create(config, stop);
+    if (!handler_ptr) {
+        std::print(
+            stderr,
+            "Error: Failed to open raw socket on '{}': {} (raw sockets need root/cap_net_raw)\n",
+            config.interface_name,
+            handler_ptr.error().message());
         return EXIT_FAILURE;
     }
 
-    return run_reactor(stop, std::move(handler_ptr));
+    return run_reactor(stop, std::move(*handler_ptr));
 }
 
 auto run_reactor(itc::StopToken& stop, std::unique_ptr<GetCountersHandler> handler) -> int
