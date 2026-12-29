@@ -3,7 +3,13 @@
 
 #include "statusbar/stun/stun_client_sm.hpp"
 
+#include "statusbar/stun/stun_client.hpp"
 #include "statusbar/test/test.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <new>
 
 using namespace statusbar::stun;
 
@@ -84,6 +90,17 @@ TEST(stun_client_sm, paired_refresh_loop)
     EXPECT_TRUE(ctx.emit_send);
     sm.handle_event(ctx, ClientDef::Event::ResponsePaired, statusbar::sm::TimePoint{});
     EXPECT_EQ(static_cast<int>(sm.current_state()), static_cast<int>(ClientDef::State::Paired));
+}
+
+TEST(stun_client_config, the_timeouts_are_the_constants_unless_they_are_given)
+{
+    // Built over memory that is not zero, as a config on a used stack is.
+    alignas(ClientConfig) std::array<uint8_t, sizeof(ClientConfig)> room{};
+    room.fill(0x11);
+    auto* const config = new (room.data()) ClientConfig{.role = Role::Responder};
+    EXPECT_EQ(config->initial_rto_ms, int64_t{500});
+    EXPECT_EQ(config->max_retransmits, 6);
+    std::destroy_at(config);
 }
 
 TEST_MAIN(statusbar_stun, stun_client_sm_test)

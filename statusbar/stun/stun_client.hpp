@@ -46,8 +46,9 @@ struct ClientConfig
     statusbar::crypto::Aes128SivKey shared_key{};
     OnPairedFn on_paired{};
     OnFailureFn on_failure{};
-    int64_t initial_rto_ms{initial_rto_ms};
-    int max_retransmits{max_retransmits};
+    // Qualified: inside the struct the bare name is the member itself.
+    int64_t initial_rto_ms{stun::initial_rto_ms};
+    int max_retransmits{stun::max_retransmits};
     /// How often to re-REGISTER while Waiting for the peer (ms). Short by
     /// design so pairing is discovered within ~1s of the peer arriving;
     /// distinct from the server-dictated post-pairing keepalive refresh.
