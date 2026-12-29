@@ -912,6 +912,7 @@ class MsrpParticipantT
             return;
         }
         FirstValue fv;
+        // NOLINTNEXTLINE(statusbar-unchecked-calls) the first value is attr_length octets, tested just above
         (void)load_unchecked(first_value_bytes, &fv);
         for (uint16_t k = 0; k < value_index; ++k) {
             increment_first_value(fv);
